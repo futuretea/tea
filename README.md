@@ -1,0 +1,202 @@
+# `@futuretea/tea`
+
+Open-source CLI wrapper and extension kit built on top of [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`1.9.0`, never patched or forked).
+
+`tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Plan mode, Git write auth, secret drop, protected paths), a generic external Gate CLI engine, an explicitly-trusted read-only workflow adapter protocol, and role-capable isolated subagents with per-role model and effort overrides.
+
+## Requirements
+
+- Node.js `>= 22.19.0`
+- pnpm `>= 10` (for local development)
+
+## Installation
+
+### Global install (once published to npm)
+
+```bash
+npm install -g @futuretea/tea
+# or
+pnpm add -g @futuretea/tea
+```
+
+### Local source install (for development)
+
+```bash
+pnpm install
+pnpm build
+
+# Option A: link globally via pnpm
+pnpm link --global
+
+# Option B: symlink directly into a directory already on your PATH
+ln -sf "$(pwd)/dist/cli/main.js" ~/.local/bin/tea
+```
+
+## Quick Start
+
+```bash
+# Initialize isolated ~/.tea profile (does NOT silently read ~/.pi/agent)
+tea init
+
+# Optional: explicitly copy existing Pi auth.json with 0600 permissions
+tea init --import-pi-auth
+
+# Authenticate a provider (or launch `tea` and run `/login` interactively)
+tea auth login <provider> [--api-key]
+
+# Verify environment, Pi runtime, profile, gates, mounts, and trust ledger
+tea doctor
+
+# Pass through directly to Pi (100% compatible with Pi flags & subcommands)
+tea --version
+tea
+```
+
+### Environment Variables
+
+| Variable | Purpose |
+|----------|---------|
+| `TEA_HOME` | Override isolated profile directory (default `~/.tea`, injected as `PI_CODING_AGENT_DIR`). |
+| `TEA_CONFIG` | Override shared config path (default `<TEA_HOME>/tea.config.json`). |
+| `TEA_PI_BIN` | Override bundled Pi binary with a custom local executable path. |
+
+## Layered Configuration
+
+Configuration layers merge in ascending priority:
+
+1. **Built-in defaults** (includes optional `tea-guard` gate preset with `onMissing: "warn"`).
+2. **Shared/team layer**: `<TEA_HOME>/tea.config.json` (or `TEA_CONFIG`).
+3. **User local layer**: `<TEA_HOME>/tea.local.json`.
+4. **Repository layer**: `<repo>/.tea/config.json` (evaluated strictly in-memory per `(teaHome, cwd)` and never synced into `<TEA_HOME>/settings.json`).
+
+Security sanitization on Layer 4 (`<repo>/.tea/config.json`):
+- Only top-level `gates`, `adapters`, and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
+- Repository `gates[]`, `adapters[]`, and `protectedPaths[]` are strictly monotonic: they cannot disable or weaken higher-trust rules declared in Layers 1–3. Any new or command-modified repository gate is flagged `requiresTrust: true` and blocked until approved via `tea trust approve <id>`.
+
+## Public Extension Contracts
+
+### 1. External Rules & Skills Mounting (Read-Only, Non-Invasive)
+
+Configure external Markdown rules and skill directories in `tea.config.json` or `tea.local.json` without copying or mutating source files:
+
+```json
+{
+  "mounts": {
+    "packs": ["~/team-workflow-pack"],
+    "rules": ["~/team-rules/coding-standards.md"],
+    "skills": ["~/team-skills"],
+    "agents": ["~/team-agents"],
+    "skillTiers": [
+      { "match": { "nameListFile": "~/team-profiles/core.txt" }, "tier": "always" },
+      { "match": { "nameGlob": "experimental-*" }, "tier": "disabled" },
+      { "match": { "nameGlob": "*" }, "tier": "manual" }
+    ],
+    "skillBudget": { "maxAlwaysCount": 30, "maxAlwaysChars": 16000 }
+  },
+  "guardrails": {
+    "protectedPaths": [
+      { "glob": "**/.state/v1/**/state.json", "reason": "Use the controller CLI to update managed state." }
+    ]
+  },
+  "subagents": {
+    "defaultCapability": "readonly",
+    "profiles": {
+      "review": { "capability": "readonly-shell", "model": "provider/model-id", "effort": "high" },
+      "verify": { "capability": "shell" },
+      "coding": { "capability": "write" }
+    }
+  }
+}
+```
+
+- `mounts.packs`: mount any directory following the conventional `rules/*.md` + `skills/` + `agents/` layout in one line (read-only, non-invasive; Layer 2–3 only).
+- `always` (default): injected into system prompt and invocable via `/skill:<name>`.
+- `manual`: hidden from `<available_skills>` (`disableModelInvocation = true`) while keeping `/skill:<name>` available.
+- `disabled`: excluded from discovery/prompt and blocked on `/skill:<name>`.
+- `nameListFile`: plain-text manifest (supports `#` comments and `@include <name>` relative to the file's directory).
+- `skillBudget`: non-blocking advisory warning in `tea doctor` and on session start when `always` skills exceed thresholds.
+- `guardrails.protectedPaths`: synchronously blocks `write`/`edit` and shell-level write/delete commands targeting matching paths while allowing reads and controller CLI invocations.
+
+### 2. External Gate CLI Contract (`0` / `1` / `2`)
+
+Any CLI tool following the standard exit-code contract can be wired into `before_settle`, `pre_commit`, or `/gate`:
+- Exit `0`: passed
+- Exit `1`: policy/code violation (blocks; triggers bounded auto-remediation before settle)
+- Exit `2` / other non-zero / timeout: environment or config error (fail-closed)
+- `ENOENT`: warns non-blockingly only when `onMissing: "warn"` (such as the default `tea-guard` preset); otherwise blocks
+
+In-session commands:
+- `/plan [on|off|status]` — toggle Plan read-only guardrail mode
+- `/git-allow [--once|status|clear]` — authorize one Git write operation
+- `/gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]]` — run gates or issue a single-use audited bypass
+
+### 3. Read-Only Workflow Adapter Protocol & Unified Trust Ledger
+
+Adapters communicate strictly via read-only JSON over stdin/stdout (`protocolVersion: "1"`, hooks: `status`, `prompt`, `verify`) and never gain host write tools.
+
+Before any adapter or repository-declared custom gate executes, `tea` verifies its canonical path, command argv, and script SHA-256 against `<TEA_HOME>/trust-ledger.json` (fail-closed on missing entry, 1-byte drift, symlink swap, or corrupt ledger):
+
+```bash
+tea trust list
+tea trust approve <adapter-or-gate-id>
+tea trust revoke <key-or-id-or-path>
+```
+
+### 4. Isolated Role-Capable Subagents
+
+Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description` + role body) via `mounts.agents` and assign per-role capability policies via `subagents.profiles` (Layers 2–3 only; Layer 4 project configs cannot mount agents or escalate capabilities):
+
+- **Fail-closed default**: every agent defaults to `readonly` (`read`/`grep`/`find`/`ls` only). Agent card frontmatter never self-escalates tools.
+- **Configured capability tiers**:
+  - `readonly`: `read`/`grep`/`find`/`ls`
+  - `readonly-shell`: `read`/`grep`/`find`/`ls`/`bash` with Plan read-only command guards forced on (allows `git diff`/`git log`/`pnpm test` while blocking mutating shell commands, `edit`/`write`, and `git commit`)
+  - `shell`: `read`/`grep`/`find`/`ls`/`bash` (no `edit`/`write`; inherits `protectedPaths`, `gitWriteAuth`, `planReadonly`)
+  - `write`: `read`/`grep`/`find`/`ls`/`edit`/`write`/`bash` (inherits `protectedPaths`, `secretDrop`, `gitWriteAuth`, `planReadonly`, and propagates mutations to parent `before_settle` gates)
+- **Per-role model & effort overrides**: configure optional `model` (`"<provider>/<modelId>"` or bare `"<modelId>"`) and `effort` (`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`, inheriting the parent session's model and thinking level when omitted). Missing or unauthenticated configured models fail closed instead of silently falling back to the parent model.
+- **Strict isolation**: every subagent runs in-memory (`SessionManager.inMemory()`, `SettingsManager.inMemory(..., { projectTrusted: false })`, non-nested, zero ambient skills/extensions/context files, hard turn cap `20` and timeout cap `300s`).
+- **On-demand skill grants**: pass `skills: ["<skill-name>"]` to `subagent` to inject only the requested allowed skills (respects `skillTiers`; `disabled` skills are rejected).
+- Tools & commands: `subagent` (`agent`, `prompt`, `skills`), `readonly_subagent` (always clamped to read-only), and `/subagent [@<agent>] <prompt>` / `/subagent list`.
+
+### 5. Optional Starter Pack (`tea-stack`)
+
+If you want a ready-made, low-token-tax rule + skill + reviewer workflow out of the box, clone [`futuretea/tea-stack`](https://github.com/futuretea/tea-stack) and mount it via `mounts.packs` in `~/.tea/tea.config.json`:
+
+```json
+{
+  "mounts": {
+    "packs": ["~/tea-stack"]
+  },
+  "subagents": {
+    "defaultCapability": "readonly",
+    "profiles": {
+      "code-reviewer": {
+        "capability": "readonly-shell",
+        "model": "provider/model-id",
+        "effort": "high"
+      }
+    }
+  }
+}
+```
+
+## Security Boundaries & Known Limitations
+
+- **Upstream Pi Integrity**: `@futuretea/tea` is an independent open-source launcher and extension kit that invokes the unmodified upstream `@earendil-works/pi-coding-agent` runtime without forking or patching Pi core. Provider authentication and subscription usage remain governed by upstream Pi and each model provider's terms of service.
+- **Profile Isolation**: `tea` never silently reads or mutates `~/.pi/agent`.
+- **Secret Redaction**: High-confidence secrets (PEM private keys, AWS/GitHub/API/Slack tokens) are blocked before file writes without echoing plaintext.
+- **Known Limitation (Command Pattern Guardrails)**: Plan read-only mode and Git write interception inspect tool names and shell command text without building a full OS sandbox or POSIX shell AST interpreter. Indirect mutations hidden inside opaque helper scripts rely on repository permissions and external pre-commit/before-settle gates.
+
+## Development & Offline Verification
+
+```bash
+pnpm build
+pnpm run typecheck
+pnpm test
+pnpm run self-check
+```
+
+Optional local anti-leak guard: create a gitignored `.tea-local-denylist` (one pattern per line) and run `node scripts/pre-commit-leak-guard.mjs` before committing.
+
+## License
+
+[MIT](./LICENSE)

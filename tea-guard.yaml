@@ -1,0 +1,43 @@
+# tea-guard v1 configuration for @futuretea/tea
+version: 1
+extends_defaults: true
+
+size:
+  exclude_tests: true
+
+docs:
+  paths:
+    - "README.md"
+
+structure:
+  paths: ["src/**"]
+  forbid_dir_names: ["utils", "common", "misc", "helpers", "shared"]
+  max_files_per_dir: 15
+  max_subdirs_per_dir: 8
+  max_depth: 4
+
+primitives:
+  - name: fs-atomic-lock
+    entry: "src/core/fs-atomic.ts"
+    forbid_imports:
+      - "proper-lockfile"
+
+graph:
+  no_cycles:
+    - granularity: file
+  layer_stacks:
+    - name: tea-layers
+      scope: "src/**"
+      exclude: ["src/index.ts"]
+      layers:
+        - name: core
+          paths: ["src/core/**"]
+          allow_same_layer: true
+        - name: cli
+          paths: ["src/cli/**"]
+          allow_same_layer: true
+          can_import: ["core"]
+        - name: extensions
+          paths: ["src/extensions/**"]
+          allow_same_layer: true
+          can_import: ["core"]

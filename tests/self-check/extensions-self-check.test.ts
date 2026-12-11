@@ -1,0 +1,806 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type {
+  AgentBeforeSettleEvent,
+  BeforeAgentStartEvent,
+  ExtensionAPI,
+  ExtensionContext,
+  InputEvent,
+  ResourcesDiscoverEvent,
+  Skill,
+  ToolCallEvent,
+  ToolResultEvent,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+interface MockHarness {
+  pi: ExtensionAPI;
+  handlers: Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>;
+  commands: Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>;
+  tools: Map<string, { name: string }>;
+  entries: Array<{ type: "custom"; customType: string; data: unknown }>;
+  notifications: Array<{ message: string; level: string }>;
+  statuses: Map<string, string>;
+  makeCtx(cwd: string, options?: { hasUI?: boolean; confirmResult?: boolean }): ExtensionContext;
+  emit(eventName: string, event: unknown, ctx: ExtensionContext): Promise<unknown[]>;
+  runCommand(name: string, args: string, ctx: ExtensionContext): Promise<void>;
+}
+
+function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
+  const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+  const tools = new Map<string, { name: string }>();
+  const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
+  const notifications: Array<{ message: string; level: string }> = [];
+  const statuses = new Map<string, string>();
+
+  const pi = {
+    on(event: string, handler: (e: unknown, ctx: ExtensionContext) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {};
+    },
+    registerCommand(name: string, opts: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+      commands.set(name, opts);
+    },
+    registerTool(tool: { name: string }) {
+      tools.set(tool.name, tool);
+    },
+    appendEntry(customType: string, data?: unknown) {
+      entries.push({ type: "custom", customType, data });
+    },
+  } as unknown as ExtensionAPI;
+
+  registerTeaBuiltinExtensions(pi, env);
+
+  const makeCtx = (cwd: string, options: { hasUI?: boolean; confirmResult?: boolean } = {}): ExtensionContext =>
+    ({
+      cwd,
+      mode: "tui",
+      hasUI: options.hasUI ?? false,
+      sessionManager: {
+        getSessionId: () => "self-check-session",
+        getEntries: () => [...entries],
+      },
+      ui: {
+        notify: (message: string, level = "info") => {
+          notifications.push({ message, level });
+        },
+        confirm: async () => options.confirmResult ?? false,
+        setStatus: (key: string, text: string | undefined) => {
+          if (text === undefined) statuses.delete(key);
+          else statuses.set(key, text);
+        },
+      },
+    }) as unknown as ExtensionContext;
+
+  const emit = async (eventName: string, event: unknown, ctx: ExtensionContext) => {
+    const results: unknown[] = [];
+    for (const h of handlers.get(eventName) ?? []) {
+      results.push(await h(event, ctx));
+    }
+    return results;
+  };
+
+  const runCommand = async (name: string, args: string, ctx: ExtensionContext) => {
+    const cmd = commands.get(name);
+    if (!cmd) throw new Error(`Command /${name} not registered`);
+    await cmd.handler(args, ctx);
+  };
+
+  return { pi, handlers, commands, tools, entries, notifications, statuses, makeCtx, emit, runCommand };
+}
+
+describe("offline Pi 1.9.0 extensions self-check suite", () => {
+  it("registers builtin commands/tools and handles zero-mount & 3-tier mounted skills idempotently across /reload (S3, Seam #2)", async () => {
+    const teaHome = makeTempDir("tea-sc-mounts-home-");
+    const repo = makeTempDir("tea-sc-mounts-repo-");
+    const extDir = makeTempDir("tea-sc-mounts-ext-");
+
+    // Zero-mount check first
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const harness = createMockExtensionHarness(env);
+    expect(harness.tools.has("readonly_subagent")).toBe(true);
+    expect(harness.commands.has("plan")).toBe(true);
+    expect(harness.commands.has("gate")).toBe(true);
+    expect(harness.commands.has("git-allow")).toBe(true);
+    expect(harness.commands.has("adapter")).toBe(true);
+    expect(harness.commands.has("subagent")).toBe(true);
+
+    const ctx = harness.makeCtx(repo);
+    const zeroDiscover = await harness.emit(
+      "resources_discover",
+      { type: "resources_discover", cwd: repo, reason: "startup" } satisfies ResourcesDiscoverEvent,
+      ctx,
+    );
+    expect((zeroDiscover[0] as { skillPaths: string[] }).skillPaths).toEqual([]);
+
+    // Now configure external rule + 3 skills (always / manual / disabled)
+    const ruleFile = join(extDir, "team-rules.md");
+    writeFileSync(ruleFile, "# External Rules\nAlways keep diffs minimal.\n", "utf8");
+
+    const mkSkill = (name: string, fm: string) => {
+      const dir = join(extDir, "skills", name);
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, "SKILL.md");
+      writeFileSync(file, `---\nname: ${name}\n${fm}\n---\n# ${name}\n`, "utf8");
+      return realpathSync(file);
+    };
+    const alwaysPath = mkSkill("alpha-skill", "mode: core");
+    const manualPath = mkSkill("beta-skill", "mode: ondemand");
+    const disabledPath = mkSkill("gamma-skill", "mode: off");
+    // Native Pi skill outside mounted dir, disabled strictly via frontmatter
+    const nativeSkillDir = join(repo, ".agents", "skills", "native-off");
+    mkdirSync(nativeSkillDir, { recursive: true });
+    const nativeOffPath = join(nativeSkillDir, "SKILL.md");
+    writeFileSync(nativeOffPath, "---\nname: native-off\nmode: off\n---\n# native-off\n", "utf8");
+
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: {
+          rules: [ruleFile],
+          skills: [join(extDir, "skills")],
+          skillTiers: [
+            { match: { frontmatter: { mode: "off" } }, tier: "disabled" },
+            { match: { frontmatter: { mode: "ondemand" } }, tier: "manual" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    // Reload discovers always + manual only (excludes disabled)
+    const reloadDiscover = await harness.emit(
+      "resources_discover",
+      { type: "resources_discover", cwd: repo, reason: "reload" } satisfies ResourcesDiscoverEvent,
+      ctx,
+    );
+    const skillPaths = (reloadDiscover[0] as { skillPaths: string[] }).skillPaths;
+    expect(skillPaths).toContain(alwaysPath);
+    expect(skillPaths).toContain(manualPath);
+    expect(skillPaths).not.toContain(disabledPath);
+
+    // before_agent_start mutates contextFiles & skills idempotently
+    const promptOpts = {
+      cwd: repo,
+      contextFiles: [] as Array<{ path: string; content: string }>,
+      skills: [
+        { name: "alpha-skill", description: "a", filePath: alwaysPath, baseDir: extDir, sourceInfo: {} as never, disableModelInvocation: false },
+        { name: "beta-skill", description: "b", filePath: manualPath, baseDir: extDir, sourceInfo: {} as never, disableModelInvocation: false },
+        { name: "gamma-skill", description: "g", filePath: disabledPath, baseDir: extDir, sourceInfo: {} as never, disableModelInvocation: false },
+        { name: "native-off", description: "n", filePath: nativeOffPath, baseDir: nativeSkillDir, sourceInfo: {} as never, disableModelInvocation: false },
+      ] as Skill[],
+      sections: {} as Record<string, string>,
+      selectedTools: [],
+      hiddenTools: [],
+      toolSnippets: {},
+      toolGuidelines: {},
+      promptGuidelines: [],
+      appendSystemPrompt: "",
+    };
+
+    const basEvent = {
+      type: "before_agent_start",
+      prompt: "hello",
+      systemPrompt: "",
+      systemPromptOptions: promptOpts,
+    } as unknown as BeforeAgentStartEvent;
+
+    await harness.emit("before_agent_start", basEvent, ctx);
+    await harness.emit("before_agent_start", basEvent, ctx); // Second run verifies idempotency!
+
+    expect(promptOpts.contextFiles).toHaveLength(1);
+    expect(promptOpts.skills.map((s) => s.name)).toEqual(["alpha-skill", "beta-skill"]);
+    expect(promptOpts.skills.find((s) => s.name === "alpha-skill")?.disableModelInvocation).toBe(false);
+    expect(promptOpts.skills.find((s) => s.name === "beta-skill")?.disableModelInvocation).toBe(true);
+
+    // Input hook blocks /skill:gamma-skill AND native-off (disabled via frontmatter), but allows /skill:beta-skill
+    const blockedInput = await harness.emit(
+      "input",
+      { type: "input", text: "/skill:gamma-skill run", source: "interactive" } satisfies InputEvent,
+      ctx,
+    );
+    expect(blockedInput).toContainEqual({ action: "handled" });
+
+    const blockedNativeInput = await harness.emit(
+      "input",
+      { type: "input", text: "/skill:native-off run", source: "interactive" } satisfies InputEvent,
+      ctx,
+    );
+    expect(blockedNativeInput).toContainEqual({ action: "handled" });
+
+    const allowedInput = await harness.emit(
+      "input",
+      { type: "input", text: "/skill:beta-skill run", source: "interactive" } satisfies InputEvent,
+      ctx,
+    );
+    expect(allowedInput).not.toContainEqual({ action: "handled" });
+  });
+
+  it("enforces Plan mode, Git commit auth->gate->token order, single-use bypass audit, and settle loop-breaker (S4, S7, Seams #3 & #4)", async () => {
+    const teaHome = makeTempDir("tea-sc-guard-home-");
+    const repo = makeTempDir("tea-sc-guard-repo-");
+    const failGateScript = join(repo, "always-fail-gate.mjs");
+    writeFileSync(failGateScript, `process.stdout.write("violation: bad code"); process.exit(1);\n`, "utf8");
+
+    // Configure failing local gate (trusted local layer)
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({
+        gates: [
+          {
+            id: "local-fail-gate",
+            command: [process.execPath, failGateScript],
+            triggers: ["pre_commit", "before_settle"],
+            timeoutMs: 3000,
+            enabled: true,
+            onMissing: "block",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const harness = createMockExtensionHarness(env);
+    const ctx = harness.makeCtx(repo, { hasUI: false });
+
+    // S4: /plan on blocks edit & mutating bash & git commit
+    await harness.runCommand("plan", "on", ctx);
+    const editBlocked = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "1", toolName: "edit", input: { path: "a.ts", oldText: "a", newText: "b" } } as unknown as ToolCallEvent,
+      ctx,
+    );
+    expect(editBlocked.some((r) => (r as { block?: boolean } | undefined)?.block === true)).toBe(true);
+
+    const redirectBlocked = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "2", toolName: "bash", input: { command: "echo x > a.txt" } } as unknown as ToolCallEvent,
+      ctx,
+    );
+    expect(redirectBlocked.some((r) => (r as { block?: boolean } | undefined)?.block === true)).toBe(true);
+
+    // Turn off plan; git commit without /git-allow still blocked
+    await harness.runCommand("plan", "off", ctx);
+    const gitBlockedNoAuth = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "3", toolName: "bash", input: { command: 'git commit -m "wip"' } } as unknown as ToolCallEvent,
+      ctx,
+    );
+    expect(gitBlockedNoAuth.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("guard-git-write-auth"))).toBe(true);
+
+    // Seam #3: /git-allow --once passes auth, then hits failing pre_commit gate -> MUST NOT consume git-allow token!
+    await harness.runCommand("git-allow", "--once", ctx);
+    const gitBlockedByGate = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "4", toolName: "bash", input: { command: 'git commit -m "wip"' } } as unknown as ToolCallEvent,
+      ctx,
+    );
+    expect(gitBlockedByGate.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("pre_commit gate blocked"))).toBe(true);
+
+    // S7: Issue single-use bypass -> git-allow token is STILL intact from Seam #3, so first commit now passes and writes audit!
+    await harness.runCommand("gate", 'bypass --once "hotfix verification"', ctx);
+    const gitAllowedBypass = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "5", toolName: "bash", input: { command: 'git commit -m "hotfix"' } } as unknown as ToolCallEvent,
+      ctx,
+    );
+    expect(gitAllowedBypass.some((r) => (r as { block?: boolean } | undefined)?.block === true)).toBe(false);
+    expect(harness.entries.some((e) => e.customType === "tea-gate-audit")).toBe(true);
+
+    // Second commit: re-grant git-allow, bypass token is ALREADY spent -> blocked by pre_commit gate!
+    await harness.runCommand("git-allow", "--once", ctx);
+    const gitBlockedSecond = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "6", toolName: "bash", input: { command: 'git commit -m "second"' } } as unknown as ToolCallEvent,
+      ctx,
+    );
+    expect(gitBlockedSecond.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("pre_commit gate blocked"))).toBe(true);
+
+    // Seam #4: agent_before_settle skips aborted or non-mutated runs, and enforces dual loop breaker on mutated runs
+    const settleBase = (outcome: "completed" | "aborted" | "error"): AgentBeforeSettleEvent =>
+      ({
+        type: "agent_before_settle",
+        outcome,
+        entries: [],
+        continue: false,
+        context: {} as never,
+      }) as AgentBeforeSettleEvent;
+
+    // No mutation -> skipped
+    const skipNoMutation = await harness.emit("agent_before_settle", settleBase("completed"), ctx);
+    expect(skipNoMutation.every((r) => r === undefined)).toBe(true);
+
+    // Record mutation via tool_result
+    await harness.emit(
+      "tool_result",
+      { type: "tool_result", toolCallId: "w1", toolName: "write", input: { path: "x.ts", content: "1" }, content: [], isError: false, details: undefined } as unknown as ToolResultEvent,
+      ctx,
+    );
+
+    // outcome === "aborted" -> MUST skip even with mutation
+    const skipAborted = await harness.emit("agent_before_settle", settleBase("aborted"), ctx);
+    expect(skipAborted.every((r) => r === undefined)).toBe(true);
+
+    // outcome === "completed" -> attempt 1 & 2 continue: true, attempt 3 hits consecutiveSameSummary > 2 -> continue: false!
+    const s1 = (await harness.emit("agent_before_settle", settleBase("completed"), ctx)).find(Boolean) as { continue?: boolean };
+    const s2 = (await harness.emit("agent_before_settle", settleBase("completed"), ctx)).find(Boolean) as { continue?: boolean };
+    const s3 = (await harness.emit("agent_before_settle", settleBase("completed"), ctx)).find(Boolean) as { continue?: boolean };
+    expect(s1.continue).toBe(true);
+    expect(s2.continue).toBe(true);
+    expect(s3.continue).toBe(false);
+  });
+
+  it("enforces adapter trust interactive approval and validates promptSection names (Seam #5)", async () => {
+    const teaHome = makeTempDir("tea-sc-adapter-home-");
+    const repo = makeTempDir("tea-sc-adapter-repo-");
+    const script = join(repo, "adapter.mjs");
+    writeFileSync(
+      script,
+      `
+      let buf = "";
+      process.stdin.on("data", (d) => (buf += d));
+      process.stdin.on("end", () => {
+        const req = JSON.parse(buf);
+        process.stdout.write(JSON.stringify({
+          ok: true,
+          statusText: "ready",
+          promptSection: { name: "workflow_meta", content: "hook=" + req.hook }
+        }));
+      });
+      `,
+      "utf8",
+    );
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    writeFileSync(
+      join(repo, ".tea", "config.json"),
+      JSON.stringify({
+        adapters: [
+          { id: "sample", scriptPath: "./adapter.mjs", command: [process.execPath, "./adapter.mjs"], hooks: ["status", "prompt"] },
+        ],
+      }),
+      "utf8",
+    );
+
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const harness = createMockExtensionHarness(env);
+
+    // Non-interactive -> fail-closed (does not inject section)
+    const nonInteractiveCtx = harness.makeCtx(repo, { hasUI: false });
+    const sectionsNonInteractive: Record<string, string> = {};
+    await harness.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "hi",
+        systemPrompt: "",
+        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [], sections: sectionsNonInteractive },
+      } as unknown as BeforeAgentStartEvent,
+      nonInteractiveCtx,
+    );
+    expect(sectionsNonInteractive.workflow_meta).toBeUndefined();
+
+    // Interactive confirm -> approves SHA-256 and injects validated promptSection
+    const interactiveCtx = harness.makeCtx(repo, { hasUI: true, confirmResult: true });
+    const sectionsInteractive: Record<string, string> = {};
+    await harness.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "hi",
+        systemPrompt: "",
+        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [], sections: sectionsInteractive },
+      } as unknown as BeforeAgentStartEvent,
+      interactiveCtx,
+    );
+    expect(sectionsInteractive.workflow_meta).toBe("hook=prompt");
+  });
+
+  it("emits skillBudget advisory on session_start, blocks Turn-1 native disabled skill, and enforces global + repo protectedPaths", async () => {
+    const teaHome = makeTempDir("tea-sc-p2-home-");
+    const repo = makeTempDir("tea-sc-p2-repo-");
+    const extDir = makeTempDir("tea-sc-p2-ext-");
+
+    for (const s of ["s-one", "s-two"]) {
+      const d = join(extDir, "skills", s);
+      mkdirSync(d, { recursive: true });
+      writeFileSync(join(d, "SKILL.md"), `---\nname: ${s}\ndescription: Desc for ${s}\n---\n# ${s}\n`, "utf8");
+    }
+    // Native Pi skill disabled solely by frontmatter, tested on Turn 1 BEFORE before_agent_start
+    const nativeDir = join(repo, ".pi", "skills", "turn1-off");
+    mkdirSync(nativeDir, { recursive: true });
+    writeFileSync(join(nativeDir, "SKILL.md"), "---\nname: turn1-off\nmode: off\n---\n# off\n", "utf8");
+
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: {
+          rules: [],
+          skills: [join(extDir, "skills")],
+          skillTiers: [{ match: { frontmatter: { mode: "off" } }, tier: "disabled" }],
+          skillBudget: { maxAlwaysCount: 1, maxAlwaysChars: 5000 },
+        },
+        guardrails: {
+          protectedPaths: [{ glob: "**/.state/v1/**/state.json", reason: "Use state CLI." }],
+        },
+      }),
+      "utf8",
+    );
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    writeFileSync(join(repo, ".tea", "config.json"), JSON.stringify({ protectedPaths: [".github/workflows/**"] }), "utf8");
+
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const harness = createMockExtensionHarness(env);
+    const ctx = harness.makeCtx(repo);
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+    expect(harness.notifications.some((n) => n.level === "warning" && n.message.includes("budget exceeded"))).toBe(true);
+
+    // Turn-1 input check BEFORE any before_agent_start fires
+    const turn1Blocked = await harness.emit(
+      "input",
+      { type: "input", text: "/skill:turn1-off go", source: "interactive" } satisfies InputEvent,
+      ctx,
+    );
+    expect(turn1Blocked).toContainEqual({ action: "handled" });
+
+    // Frontmatter-allowed skill followed by wildcard disabled rule MUST NOT be falsely blocked on /skill:<name>
+    const fmHome = makeTempDir("tea-sc-fm-home-");
+    const fmSkills = join(extDir, "fm-skills");
+    mkdirSync(join(fmSkills, "core-ok"), { recursive: true });
+    writeFileSync(join(fmSkills, "core-ok", "SKILL.md"), "---\nname: core-ok\nmode: core\n---\n# ok\n", "utf8");
+    writeFileSync(
+      join(fmHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: {
+          rules: [],
+          skills: [fmSkills],
+          skillTiers: [
+            { match: { frontmatter: { mode: "core" } }, tier: "always" },
+            { match: { nameGlob: "*" }, tier: "disabled" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    const fmHarness = createMockExtensionHarness({ ...process.env, TEA_HOME: fmHome });
+    const fmAllowed = await fmHarness.emit(
+      "input",
+      { type: "input", text: "/skill:core-ok run", source: "interactive" } satisfies InputEvent,
+      fmHarness.makeCtx(repo),
+    );
+    expect(fmAllowed).not.toContainEqual({ action: "handled" });
+
+    // Global protectedPath blocks write, allows controller CLI
+    const writeStateBlocked = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "p1", toolName: "write", input: { path: ".state/v1/r1/state.json", content: "{}" } } as unknown as ToolCallEvent,
+      ctx,
+    );
+    expect(writeStateBlocked.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("guard-protected-paths"))).toBe(true);
+
+    const cliAllowed = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "p2", toolName: "bash", input: { command: "node scripts/ctl.js run --file .state/v1/r1/state.json" } } as unknown as ToolCallEvent,
+      ctx,
+    );
+    expect(cliAllowed.some((r) => (r as { block?: boolean } | undefined)?.block === true)).toBe(false);
+
+    // Layer 4 repo-appended protectedPath blocks edit on .github/workflows/ci.yml
+    const repoProtectedBlocked = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "p3", toolName: "edit", input: { path: ".github/workflows/ci.yml", edits: [{ oldText: "a", newText: "b" }] } } as unknown as ToolCallEvent,
+      ctx,
+    );
+    expect(repoProtectedBlocked.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("guard-protected-paths"))).toBe(true);
+  });
+
+  it("injects mounted agent catalog into before_agent_start, rejects unknown subagent roles, and propagates subagent mutations to settle gates", async () => {
+    const teaHome = makeTempDir("tea-sc-agents-home-");
+    const repo = makeTempDir("tea-sc-agents-repo-");
+    const agentsDir = join(repo, "agents-fixture");
+    mkdirSync(agentsDir, { recursive: true });
+    writeFileSync(
+      join(agentsDir, "research.md"),
+      "---\nname: research\ndescription: Read-only fact finder\n---\nFind facts.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(agentsDir, "coding.md"),
+      "---\nname: coding\ndescription: Scoped coder\n---\nWrite code.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: { agents: [agentsDir] },
+        subagents: {
+          defaultCapability: "readonly",
+          profiles: { coding: "write" },
+        },
+        gates: [
+          {
+            id: "fail-gate",
+            command: [process.execPath, "-e", "process.stderr.write('gate violation\\n'); process.exit(1)"],
+            triggers: ["before_settle"],
+            enabled: true,
+            onMissing: "block",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    expect(harness.tools.has("subagent")).toBe(true);
+    expect(harness.tools.has("readonly_subagent")).toBe(true);
+    const ctx = harness.makeCtx(repo);
+
+    // 1. before_agent_start injects compact [tea-agents] catalog via structured sections without returning forceSystemPrompt
+    const agentSections: Record<string, string> = {};
+    const beforeResults = await harness.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "hi",
+        systemPrompt: "BASE_PROMPT",
+        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [], sections: agentSections },
+      } as unknown as BeforeAgentStartEvent,
+      ctx,
+    );
+    expect(beforeResults.every((r) => !(r as { systemPrompt?: string } | undefined)?.systemPrompt)).toBe(true);
+    expect(agentSections.tea_agents).toContain("[tea-agents]");
+    expect(agentSections.tea_agents).toContain("research [readonly]");
+    expect(agentSections.tea_agents).toContain("coding [write]");
+
+    // 2. Unknown agent name fails explicitly with available list, and /subagent @coding without prompt warns cleanly
+    const subagentTool = harness.tools.get("subagent") as {
+      execute: (id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, c: ExtensionContext) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+    };
+    const unknownRes = await subagentTool.execute("u1", { agent: "nonexistent", prompt: "test" }, undefined, undefined, ctx);
+    expect(unknownRes.isError).toBe(true);
+    expect(unknownRes.content[0]?.text).toContain('Unknown agent "nonexistent"');
+    expect(unknownRes.content[0]?.text).toContain("coding [write]");
+
+    const prevNotifies = harness.notifications.length;
+    await harness.runCommand("subagent", "@coding", ctx);
+    expect(harness.notifications.slice(prevNotifies).some((n) => n.message.includes("Usage: /subagent @<agent> <prompt>"))).toBe(true);
+
+    // 2b. readonly_subagent clamps a write-profiled agent strictly to readonly (verify via unknown-agent / abort path)
+    const readonlyTool = harness.tools.get("readonly_subagent") as {
+      execute: (id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, c: ExtensionContext) => Promise<{ content: Array<{ text: string }>; details?: { capability?: string } }>;
+    };
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const clampedRes = await readonlyTool.execute("ro1", { agent: "coding", prompt: "inspect" }, preAborted.signal, undefined, ctx);
+    expect(clampedRes.details?.capability).toBe("readonly");
+
+    // 3. subagent tool_result with details.mutated === true triggers before_settle gate
+    await harness.emit(
+      "tool_result",
+      { type: "tool_result", toolCallId: "sub1", toolName: "subagent", input: { agent: "coding", prompt: "edit" }, content: [], isError: false, details: { mutated: true } } as unknown as ToolResultEvent,
+      ctx,
+    );
+    const settleRes = (
+      await harness.emit(
+        "agent_before_settle",
+        {
+          type: "agent_before_settle",
+          outcome: "completed",
+          entries: [],
+          continue: false,
+          context: {} as never,
+        } as AgentBeforeSettleEvent,
+        ctx,
+      )
+    ).find(Boolean) as { continue?: boolean } | undefined;
+    expect(settleRes?.continue).toBe(true);
+  });
+
+  it("enforces fail-closed model resolution for configured review subagent and forwards resolved model & effort", async () => {
+    const teaHome = makeTempDir("tea-sc-rev-model-home-");
+    const repo = makeTempDir("tea-sc-rev-model-repo-");
+    const agentsDir = join(repo, "agents-review");
+    mkdirSync(agentsDir, { recursive: true });
+    writeFileSync(
+      join(agentsDir, "code-review.md"),
+      "---\nname: code-review\ndescription: Dedicated reviewer\n---\nReview carefully.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: { agents: [agentsDir] },
+        subagents: {
+          defaultCapability: "readonly",
+          profiles: {
+            "code-review": {
+              model: "prov/review-strong",
+              effort: "xhigh",
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    const sections: Record<string, string> = {};
+    const baseCtx = harness.makeCtx(repo);
+    await harness.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "hi",
+        systemPrompt: "BASE",
+        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [], sections },
+      } as unknown as BeforeAgentStartEvent,
+      baseCtx,
+    );
+    expect(sections.tea_agents).toContain("code-review [readonly, model=prov/review-strong, effort=xhigh]");
+
+    const subagentTool = harness.tools.get("subagent") as {
+      execute: (
+        id: string,
+        params: Record<string, unknown>,
+        signal: AbortSignal | undefined,
+        onUpdate: unknown,
+        c: ExtensionContext,
+      ) => Promise<{
+        content: Array<{ text: string }>;
+        details?: { capability?: string; model?: string; effort?: string; effortPolicy?: string };
+        isError?: boolean;
+      }>;
+    };
+
+    // 1. Missing model in registry -> MUST fail closed (never silently fall back to parent model!)
+    const missingCtx = {
+      ...baseCtx,
+      model: { provider: "parent", id: "parent-model" },
+      modelRegistry: {
+        getAll: () => [{ provider: "parent", id: "parent-model" }],
+        hasConfiguredAuth: () => true,
+      },
+    } as unknown as ExtensionContext;
+    const missingRes = await subagentTool.execute("m1", { agent: "code-review", prompt: "review" }, undefined, undefined, missingCtx);
+    expect(missingRes.isError).toBe(true);
+    expect(missingRes.content[0]?.text).toContain("prov/review-strong");
+    expect(missingRes.content[0]?.text).toContain("was not found");
+
+    // 2. Model present & authenticated -> resolves configured model + effort (verified via pre-aborted fast path)
+    const authedCtx = {
+      ...baseCtx,
+      model: { provider: "parent", id: "parent-model" },
+      modelRegistry: {
+        getAll: () => [
+          { provider: "parent", id: "parent-model" },
+          { provider: "prov", id: "review-strong" },
+        ],
+        hasConfiguredAuth: (m: { provider: string }) => m.provider === "prov",
+      },
+    } as unknown as ExtensionContext;
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const resolvedRes = await subagentTool.execute("m2", { agent: "code-review", prompt: "review" }, preAborted.signal, undefined, authedCtx);
+    expect(resolvedRes.isError).toBeUndefined();
+    expect(resolvedRes.details?.capability).toBe("readonly");
+    expect(resolvedRes.details?.model).toBe("prov/review-strong");
+    expect(resolvedRes.details?.effort).toBe("xhigh");
+    expect(resolvedRes.details?.effortPolicy).toBe("profile_override");
+    expect(resolvedRes.content[0]?.text).toContain("model=prov/review-strong effort=xhigh");
+
+    // 3. readonly_subagent also honors configured model & effort while clamping capability to readonly,
+    //    and omitted profile effort inherits parent ctx.thinkingLevel (inherit_parent)
+    const readonlyTool = harness.tools.get("readonly_subagent") as typeof subagentTool;
+    const roReviewRes = await readonlyTool.execute("m3", { agent: "code-review", prompt: "review" }, preAborted.signal, undefined, authedCtx);
+    expect(roReviewRes.details?.capability).toBe("readonly");
+    expect(roReviewRes.details?.model).toBe("prov/review-strong");
+    expect(roReviewRes.details?.effort).toBe("xhigh");
+
+    const inheritCtx = { ...authedCtx, thinkingLevel: "medium" } as unknown as ExtensionContext;
+    const inheritRes = await subagentTool.execute("m4", { prompt: "default task" }, preAborted.signal, undefined, inheritCtx);
+    expect(inheritRes.details?.effort).toBe("medium");
+    expect(inheritRes.details?.effortPolicy).toBe("inherit_parent");
+  });
+
+  it("mounts rules, skills, and agents from mounts.packs and supports readonly-shell reviewer profile", async () => {
+    const teaHome = makeTempDir("tea-sc-pack-home-");
+    const repo = makeTempDir("tea-sc-pack-repo-");
+    const packDir = join(repo, "starter-pack");
+    mkdirSync(join(packDir, "rules"), { recursive: true });
+    mkdirSync(join(packDir, "skills", "review-code"), { recursive: true });
+    mkdirSync(join(packDir, "agents"), { recursive: true });
+
+    writeFileSync(join(packDir, "rules", "AGENTS.md"), "# Pack Baseline Rules\n", "utf8");
+    writeFileSync(
+      join(packDir, "skills", "review-code", "SKILL.md"),
+      "---\nname: review-code\ndescription: Evidence-based review\n---\n# Review\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(packDir, "agents", "code-reviewer.md"),
+      "---\nname: code-reviewer\ndescription: Independent reviewer\n---\nAudit diff read-only.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: { packs: [packDir] },
+        subagents: {
+          defaultCapability: "readonly",
+          profiles: {
+            "code-reviewer": { capability: "readonly-shell" },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    const ctx = harness.makeCtx(repo);
+
+    const discover = await harness.emit(
+      "resources_discover",
+      { type: "resources_discover", cwd: repo, reason: "startup" } as unknown as ResourcesDiscoverEvent,
+      ctx,
+    );
+    const skillPaths = discover.flatMap((r) => (r as { skillPaths?: string[] } | undefined)?.skillPaths ?? []);
+    expect(skillPaths.some((p) => p.endsWith("review-code/SKILL.md"))).toBe(true);
+
+    const contextFiles: Array<{ path: string; content: string }> = [];
+    const sections: Record<string, string> = {};
+    await harness.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "hi",
+        systemPrompt: "BASE",
+        systemPromptOptions: { cwd: repo, contextFiles, skills: [], sections },
+      } as unknown as BeforeAgentStartEvent,
+      ctx,
+    );
+    expect(contextFiles.some((f) => f.content.includes("# Pack Baseline Rules"))).toBe(true);
+    expect(sections.tea_agents).toContain("code-reviewer [readonly-shell]");
+
+    // readonly_subagent still strictly clamps a readonly-shell profile to readonly (no bash)
+    const readonlyTool = harness.tools.get("readonly_subagent") as {
+      execute: (
+        id: string,
+        params: Record<string, unknown>,
+        signal: AbortSignal | undefined,
+        onUpdate: unknown,
+        c: ExtensionContext,
+      ) => Promise<{ details?: { capability?: string } }>;
+    };
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const clampedRoShell = await readonlyTool.execute(
+      "ro-pack-1",
+      { agent: "code-reviewer", prompt: "inspect" },
+      preAborted.signal,
+      undefined,
+      ctx,
+    );
+    expect(clampedRoShell.details?.capability).toBe("readonly");
+  });
+});

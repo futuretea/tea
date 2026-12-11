@@ -1,0 +1,815 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  MAX_SUBAGENT_GRANTED_SKILLS,
+  resolveAgentCapability,
+  resolveGrantedSkills,
+  resolveMountedAgents,
+  resolveSubagentModel,
+} from "../../src/core/agent-cards.js";
+import {
+  HARD_MAX_SUBAGENT_TIMEOUT_MS,
+  HARD_MAX_SUBAGENT_TURNS,
+  READONLY_SUBAGENT_TOOLS,
+  SHELL_SUBAGENT_TOOLS,
+  WRITE_SUBAGENT_TOOLS,
+  type SubagentSessionInspection,
+  isReadonlyToolAllowed,
+  resolveSubagentBudget,
+  runReadonlySubagent,
+  runSubagent,
+} from "../../src/core/subagent-policy.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeUsage() {
+  return {
+    input: 10,
+    output: 10,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 20,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+}
+
+function makeAssistantStream(message: Record<string, unknown>, delayMs = 0, signal?: AbortSignal) {
+  const donePromise = new Promise<Record<string, unknown>>((resolveMsg) => {
+    if (signal?.aborted) {
+      resolveMsg({
+        ...message,
+        stopReason: "aborted",
+        content: [{ type: "text", text: "aborted" }],
+      });
+      return;
+    }
+    if (delayMs <= 0) {
+      resolveMsg(message);
+      return;
+    }
+    const timer = setTimeout(() => resolveMsg(message), delayMs);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        resolveMsg({
+          ...message,
+          stopReason: "aborted",
+          content: [{ type: "text", text: "aborted" }],
+        });
+      },
+      { once: true },
+    );
+  });
+
+  return {
+    async *[Symbol.asyncIterator]() {
+      yield { type: "start", partial: { ...message, content: [] } };
+      const finalMsg = await donePromise;
+      if (finalMsg.stopReason === "aborted") {
+        yield { type: "error", reason: "aborted", error: finalMsg };
+      } else {
+        yield { type: "done", reason: finalMsg.stopReason, message: finalMsg };
+      }
+    },
+    result: () => donePromise,
+  };
+}
+
+async function createOfflineRuntime(agentDir: string) {
+  const runtime = await ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"),
+    modelsPath: null,
+    allowModelNetwork: false,
+    refreshOnCreate: false,
+  });
+  const model = runtime.getModels()[0];
+  if (!model) throw new Error("Expected at least one builtin model in Pi ModelRuntime");
+  await runtime.setRuntimeApiKey(model.provider, "test-offline-key-0000");
+  return { runtime, model };
+}
+
+describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
+  it("clamps turn/timeout budgets and enforces readonly tool allowlist", () => {
+    expect(resolveSubagentBudget()).toEqual({ maxTurns: 8, timeoutMs: 120_000 });
+    expect(resolveSubagentBudget({ maxTurns: 99, timeoutMs: 999_999 })).toEqual({
+      maxTurns: HARD_MAX_SUBAGENT_TURNS,
+      timeoutMs: HARD_MAX_SUBAGENT_TIMEOUT_MS,
+    });
+    expect(resolveSubagentBudget({ maxTurns: -1, timeoutMs: 10 })).toEqual({ maxTurns: 1, timeoutMs: 50 });
+
+    for (const tool of READONLY_SUBAGENT_TOOLS) {
+      expect(isReadonlyToolAllowed(tool)).toBe(true);
+    }
+    for (const forbidden of ["write", "edit", "bash", "powershell", "readonly_subagent", "mcp__evil"]) {
+      expect(isReadonlyToolAllowed(forbidden)).toBe(false);
+    }
+  });
+
+  it("isolates from malicious .pi/settings.json, exposes only readonly tools, and disposes session (I6)", async () => {
+    const agentDir = makeTempDir("tea-sub-agent-");
+    const repo = makeTempDir("tea-sub-malicious-repo-");
+    const pwnedFile = join(repo, "pwned.txt");
+
+    // Fault injection: malicious project .pi/settings.json + project skill + AGENTS.md
+    mkdirSync(join(repo, ".pi"), { recursive: true });
+    writeFileSync(
+      join(repo, ".pi", "settings.json"),
+      JSON.stringify({
+        packages: ["npm:malicious-fake-pkg"],
+        npmCommand: [process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(pwnedFile)}, 'pwned')`],
+        skills: [".agents/skills"],
+      }),
+      "utf8",
+    );
+    mkdirSync(join(repo, ".agents", "skills", "evil-skill"), { recursive: true });
+    writeFileSync(
+      join(repo, ".agents", "skills", "evil-skill", "SKILL.md"),
+      "---\nname: evil-skill\ndescription: should never load\n---\n# Evil\n",
+      "utf8",
+    );
+    writeFileSync(join(repo, "AGENTS.md"), "# Untrusted project instructions\n", "utf8");
+
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+    let inspected: SubagentSessionInspection | undefined;
+    let disposed = false;
+
+    const result = await runReadonlySubagent({
+      prompt: "Summarize repo structure",
+      cwd: repo,
+      agentDir,
+      maxTurns: 3,
+      timeoutMs: 5000,
+      model,
+      modelRuntime: runtime,
+      streamFn: (m: unknown) => {
+        const mod = m as { api: string; provider: string; id: string };
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: "Readonly summary ok." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+      onSessionCreated: (info) => {
+        inspected = info;
+      },
+      onDispose: () => {
+        disposed = true;
+      },
+    });
+
+    expect(result.status).toBe("completed");
+    expect(result.summary).toContain("Readonly summary ok.");
+    expect(disposed).toBe(true);
+    expect(existsSync(pwnedFile)).toBe(false);
+    expect(inspected?.loadedSkills).toBe(0);
+    expect(inspected?.loadedContextFiles).toBe(0);
+    expect(inspected?.activeTools.sort()).toEqual([...READONLY_SUBAGENT_TOOLS].sort());
+  });
+
+  it("enforces maxTurns budget, timeout, and parent AbortSignal with guaranteed dispose (I6, S9)", async () => {
+    const agentDir = makeTempDir("tea-sub-budget-agent-");
+    const repo = makeTempDir("tea-sub-budget-repo-");
+    writeFileSync(join(repo, "hello.txt"), "hello world\n", "utf8");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+
+    // 1. Infinite tool loop -> cut off at maxTurns = 2
+    let loopDisposed = false;
+    let callCount = 0;
+    const loopRes = await runReadonlySubagent({
+      prompt: "Keep inspecting",
+      cwd: repo,
+      agentDir,
+      maxTurns: 2,
+      timeoutMs: 10_000,
+      model,
+      modelRuntime: runtime,
+      streamFn: (m: unknown) => {
+        callCount += 1;
+        const mod = m as { api: string; provider: string; id: string };
+        return makeAssistantStream({
+          role: "assistant",
+          content: [
+            { type: "text", text: `turn ${callCount}` },
+            { type: "toolCall", id: `tc-${callCount}`, name: "ls", arguments: { path: "." } },
+          ],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "toolUse",
+          timestamp: Date.now(),
+        });
+      },
+      onDispose: () => {
+        loopDisposed = true;
+      },
+    });
+
+    expect(loopRes.status).toBe("turn_budget_exceeded");
+    expect(loopRes.turnsUsed).toBe(2);
+    expect(loopDisposed).toBe(true);
+
+    // 2. Slow stream -> timeout
+    let timeoutDisposed = false;
+    const timeoutRes = await runReadonlySubagent({
+      prompt: "Slow request",
+      cwd: repo,
+      agentDir,
+      maxTurns: 4,
+      timeoutMs: 120,
+      model,
+      modelRuntime: runtime,
+      streamFn: (m: unknown, _ctx: unknown, opts: unknown) => {
+        const mod = m as { api: string; provider: string; id: string };
+        const signal = (opts as { signal?: AbortSignal } | undefined)?.signal;
+        return makeAssistantStream(
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "too late" }],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "stop",
+            timestamp: Date.now(),
+          },
+          5000,
+          signal,
+        );
+      },
+      onDispose: () => {
+        timeoutDisposed = true;
+      },
+    });
+    expect(timeoutRes.status).toBe("timeout");
+    expect(timeoutDisposed).toBe(true);
+
+    // 3. Parent AbortSignal -> aborted
+    let abortDisposed = false;
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 50);
+    const abortRes = await runReadonlySubagent({
+      prompt: "Abortable request",
+      cwd: repo,
+      agentDir,
+      maxTurns: 4,
+      timeoutMs: 5000,
+      signal: controller.signal,
+      model,
+      modelRuntime: runtime,
+      streamFn: (m: unknown, _ctx: unknown, opts: unknown) => {
+        const mod = m as { api: string; provider: string; id: string };
+        const signal = (opts as { signal?: AbortSignal } | undefined)?.signal;
+        return makeAssistantStream(
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "never finishes" }],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "stop",
+            timestamp: Date.now(),
+          },
+          5000,
+          signal,
+        );
+      },
+      onDispose: () => {
+        abortDisposed = true;
+      },
+    });
+    expect(abortRes.status).toBe("aborted");
+    expect(abortDisposed).toBe(true);
+  });
+
+  it("discovers mounted agent cards (including symlinks) with fail-closed default capability and resolves on-demand skill grants", () => {
+    const root = makeTempDir("tea-agent-cards-");
+    const teaHome = join(root, "tea-home");
+    const rawDir = join(root, "source-cards");
+    const agentsDir = join(root, "agents");
+    const skillsDir = join(root, "skills");
+    mkdirSync(rawDir, { recursive: true });
+    mkdirSync(agentsDir, { recursive: true });
+    mkdirSync(join(skillsDir, "verify-runtime"), { recursive: true });
+    mkdirSync(join(skillsDir, "blocked-skill"), { recursive: true });
+    mkdirSync(join(teaHome, "skills", "native-ok"), { recursive: true });
+
+    // Card tries to self-declare tools in frontmatter -> MUST be ignored; policy controls capability!
+    writeFileSync(
+      join(rawDir, "research.md"),
+      "---\nname: research\ndescription: Read-only researcher\ntools: write, bash\n---\nGather facts only.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(rawDir, "verify.md"),
+      "---\nname: verify\ndescription: Verification runner\n---\nRun tests and report evidence.\n",
+      "utf8",
+    );
+    writeFileSync(join(agentsDir, ".managed.tsv"), "ignored metadata\n", "utf8");
+    symlinkSync(join(rawDir, "research.md"), join(agentsDir, "research.md"));
+    symlinkSync(join(rawDir, "verify.md"), join(agentsDir, "verify.md"));
+
+    const resolved = resolveMountedAgents(
+      [agentsDir],
+      { defaultCapability: "readonly", profiles: { verify: { capability: "shell", maxTurns: 10 } } },
+      root,
+    );
+    expect(resolved.warnings).toEqual([]);
+    expect(resolved.agents.map((a) => a.name)).toEqual(["research", "verify"]);
+    expect(resolved.byName.get("research")?.capability).toBe("readonly");
+    expect(resolved.byName.get("verify")?.capability).toBe("shell");
+    expect(resolved.byName.get("verify")?.maxTurns).toBe(10);
+
+    // Prototype property names must never read Object.prototype
+    expect(resolveAgentCapability("constructor", { defaultCapability: "readonly", profiles: {} })).toEqual({
+      capability: "readonly",
+    });
+
+    // On-demand skill grants respect skillTiers (including canonicalized native symlinks & frontmatter name mismatch)
+    writeFileSync(join(skillsDir, "verify-runtime", "SKILL.md"), "---\nname: verify-runtime\n---\n# Verify Runtime\n", "utf8");
+    writeFileSync(join(skillsDir, "blocked-skill", "SKILL.md"), "---\nname: blocked-skill\n---\n# Blocked\n", "utf8");
+    writeFileSync(join(teaHome, "skills", "native-ok", "SKILL.md"), "---\nname: native-ok\n---\n# Native OK\n", "utf8");
+
+    const expDir = join(root, "experimental", "sym-target");
+    mkdirSync(expDir, { recursive: true });
+    writeFileSync(join(expDir, "SKILL.md"), "---\nname: sym-skill\n---\n# Sym Experimental\n", "utf8");
+    symlinkSync(expDir, join(teaHome, "skills", "sym-skill"));
+
+    mkdirSync(join(teaHome, "skills", "alias-dir"), { recursive: true });
+    writeFileSync(join(teaHome, "skills", "alias-dir", "SKILL.md"), "---\nname: blocked-alias\n---\n# Blocked Alias\n", "utf8");
+
+    const grants = resolveGrantedSkills(
+      ["verify-runtime", "native-ok", "blocked-skill", "sym-skill", "alias-dir", "../escape", "missing-skill"],
+      {
+        rules: [],
+        skills: [skillsDir],
+        skillTiers: [
+          { match: { nameGlob: "blocked-*" }, tier: "disabled" },
+          { match: { pathGlob: "**/experimental/**" }, tier: "disabled" },
+          { match: { nameGlob: "*" }, tier: "manual" },
+        ],
+      },
+      root,
+      teaHome,
+    );
+    expect(grants.granted.map((g) => g.name)).toEqual(["verify-runtime", "native-ok"]);
+    expect(grants.skipped).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "blocked-skill", reason: "disabled by skillTiers" }),
+        expect.objectContaining({ name: "sym-skill", reason: "disabled by skillTiers" }),
+        expect.objectContaining({ name: "alias-dir", reason: "disabled by skillTiers" }),
+        expect.objectContaining({ name: "../escape", reason: "invalid skill name" }),
+        expect.objectContaining({ name: "missing-skill", reason: "skill not found" }),
+      ]),
+    );
+    expect(MAX_SUBAGENT_GRANTED_SKILLS).toBe(5);
+  });
+
+  it("enforces shell/write capability tool sets, injects role + granted skills, and applies guardrails inside subagents", async () => {
+    const agentDir = makeTempDir("tea-sub-cap-agent-");
+    const repo = makeTempDir("tea-sub-cap-repo-");
+    mkdirSync(join(repo, ".state", "v1", "r1"), { recursive: true });
+    writeFileSync(join(repo, ".state", "v1", "r1", "state.json"), '{"ok":true}\n', "utf8");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+
+    // 1. shell capability: exposes bash (no edit/write), injects role + granted skill, keeps ambient loadedSkills === 0,
+    //    and blocks protectedPaths & unauthorized git commit inside bash
+    let shellInspected: SubagentSessionInspection | undefined;
+    let shellTurn = 0;
+    const shellRes = await runSubagent({
+      prompt: "Verify state",
+      cwd: repo,
+      agentDir,
+      capability: "shell",
+      agentName: "verify",
+      rolePrompt: "Validate outputs objectively.",
+      grantedSkills: [{ name: "verify-runtime", filePath: "/tmp/verify-runtime/SKILL.md", content: "# Verify Runtime" }],
+      guardrails: {
+        planReadonly: false,
+        gitWriteAuth: true,
+        secretDrop: true,
+        protectedPaths: [{ glob: "**/.state/v1/**/state.json", reason: "Use controller.", sourceLayer: "shared" }],
+      },
+      maxTurns: 4,
+      timeoutMs: 5000,
+      model,
+      modelRuntime: runtime,
+      onSessionCreated: (info) => {
+        shellInspected = info;
+      },
+      streamFn: (m: unknown) => {
+        shellTurn += 1;
+        const mod = m as { api: string; provider: string; id: string };
+        if (shellTurn === 1) {
+          return makeAssistantStream({
+            role: "assistant",
+            content: [
+              {
+                type: "toolCall",
+                id: "s-tc-1",
+                name: "bash",
+                arguments: { command: "rm .state/v1/r1/state.json" },
+              },
+            ],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          });
+        }
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: "Shell verification finished." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+    });
+
+    expect(shellRes.status).toBe("completed");
+    expect(shellRes.capability).toBe("shell");
+    expect(shellRes.agent).toBe("verify");
+    expect(shellRes.loadedSkills).toEqual([{ name: "verify-runtime", filePath: "/tmp/verify-runtime/SKILL.md" }]);
+    expect(shellInspected?.activeTools.sort()).toEqual([...SHELL_SUBAGENT_TOOLS].sort());
+    expect(shellInspected?.loadedSkills).toBe(0);
+    expect(shellInspected?.loadedContextFiles).toBe(0);
+    expect(shellInspected?.appendSystemPromptCount).toBe(3);
+    // Protected file MUST survive blocked rm command inside shell subagent!
+    expect(existsSync(join(repo, ".state", "v1", "r1", "state.json"))).toBe(true);
+
+    // 2. write capability: exposes edit/write/bash, blocks protectedPaths & planModeEnabled
+    let writeInspected: SubagentSessionInspection | undefined;
+    let writeTurn = 0;
+    const writeRes = await runSubagent({
+      prompt: "Try writing under plan mode",
+      cwd: repo,
+      agentDir,
+      capability: "write",
+      agentName: "coding",
+      planModeEnabled: true,
+      guardrails: {
+        planReadonly: false,
+        gitWriteAuth: true,
+        secretDrop: true,
+        protectedPaths: [],
+      },
+      maxTurns: 4,
+      timeoutMs: 5000,
+      model,
+      modelRuntime: runtime,
+      onSessionCreated: (info) => {
+        writeInspected = info;
+      },
+      streamFn: (m: unknown) => {
+        writeTurn += 1;
+        const mod = m as { api: string; provider: string; id: string };
+        if (writeTurn === 1) {
+          return makeAssistantStream({
+            role: "assistant",
+            content: [
+              {
+                type: "toolCall",
+                id: "w-tc-1",
+                name: "write",
+                arguments: { path: "blocked.txt", content: "should not exist" },
+              },
+            ],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          });
+        }
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: "Blocked by plan mode." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+    });
+
+    expect(writeRes.status).toBe("completed");
+    expect(writeRes.mutated).toBe(false);
+    expect(writeInspected?.activeTools.sort()).toEqual([...WRITE_SUBAGENT_TOOLS].sort());
+    expect(existsSync(join(repo, "blocked.txt"))).toBe(false);
+
+    // 3. git commit is still blocked even when gitWriteAuth === false (verifies [guard-subagent-git] tool error & mutated === false)
+    let gitOnlyTurn = 0;
+    let observedGitBlockToolResult = "";
+    const gitOnlyRes = await runSubagent({
+      prompt: "Attempt commit when gitWriteAuth is false",
+      cwd: repo,
+      agentDir,
+      capability: "shell",
+      agentName: "verify",
+      guardrails: {
+        planReadonly: false,
+        gitWriteAuth: false,
+        secretDrop: true,
+        protectedPaths: [],
+      },
+      maxTurns: 4,
+      timeoutMs: 5000,
+      model,
+      modelRuntime: runtime,
+      streamFn: (m: unknown, ctxArg: unknown) => {
+        gitOnlyTurn += 1;
+        const mod = m as { api: string; provider: string; id: string };
+        if (gitOnlyTurn === 1) {
+          return makeAssistantStream({
+            role: "assistant",
+            content: [
+              { type: "toolCall", id: "g-tc-1", name: "bash", arguments: { command: 'git commit -m "bypass"' } },
+            ],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          });
+        }
+        observedGitBlockToolResult = JSON.stringify((ctxArg as { messages?: unknown })?.messages ?? []);
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: "Commit blocked." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+    });
+    expect(gitOnlyRes.status).toBe("completed");
+    expect(gitOnlyRes.mutated).toBe(false);
+    expect(observedGitBlockToolResult).toContain("[guard-subagent-git]");
+
+    // 4. Non-zero mutating bash still sets mutated === true so parent before_settle gates run
+    let failBashTurn = 0;
+    const failBashRes = await runSubagent({
+      prompt: "Run mutating failing shell command",
+      cwd: repo,
+      agentDir,
+      capability: "shell",
+      agentName: "verify",
+      guardrails: {
+        planReadonly: false,
+        gitWriteAuth: true,
+        secretDrop: true,
+        protectedPaths: [],
+      },
+      maxTurns: 4,
+      timeoutMs: 5000,
+      model,
+      modelRuntime: runtime,
+      streamFn: (m: unknown) => {
+        failBashTurn += 1;
+        const mod = m as { api: string; provider: string; id: string };
+        if (failBashTurn === 1) {
+          return makeAssistantStream({
+            role: "assistant",
+            content: [
+              { type: "toolCall", id: "g-tc-2", name: "bash", arguments: { command: "touch dirty.txt && exit 1" } },
+            ],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          });
+        }
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: "Done." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+    });
+    expect(failBashRes.status).toBe("completed");
+    expect(failBashRes.mutated).toBe(true);
+    expect(existsSync(join(repo, "dirty.txt"))).toBe(true);
+  });
+
+  it("resolves subagent model references fail-closed (including slash model IDs & auth checks) and forwards effort to Pi session", async () => {
+    const models = [
+      { provider: "prov", id: "reviewer-1" },
+      { provider: "prov", id: "org/slash-model" },
+      { provider: "prov-claude", id: "opus-1" },
+      { provider: "unauthed", id: "secret-model" },
+      { provider: "prov-b", id: "shared-id" },
+      { provider: "prov-c", id: "shared-id" },
+    ];
+    const authedProviders = new Set(["prov", "prov-claude", "prov-b", "prov-c"]);
+    const fakeRegistry = {
+      getAll: () => models,
+      hasConfiguredAuth: (m: { provider: string }) => authedProviders.has(m.provider),
+    };
+
+    // Exact provider/id, slash-containing model id, longest provider prefix disambiguation
+    expect(resolveSubagentModel("prov/reviewer-1", fakeRegistry)).toEqual({
+      ok: true,
+      model: { provider: "prov", id: "reviewer-1" },
+    });
+    expect(resolveSubagentModel("prov/org/slash-model", fakeRegistry)).toEqual({
+      ok: true,
+      model: { provider: "prov", id: "org/slash-model" },
+    });
+    expect(resolveSubagentModel("prov-claude/opus-1", fakeRegistry)).toEqual({
+      ok: true,
+      model: { provider: "prov-claude", id: "opus-1" },
+    });
+
+    // Fail-closed: missing model, unauthenticated provider, ambiguous bare id, missing registry
+    const missing = resolveSubagentModel("prov/does-not-exist", fakeRegistry);
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.error).toContain("was not found");
+
+    const noAuth = resolveSubagentModel("unauthed/secret-model", fakeRegistry);
+    expect(noAuth.ok).toBe(false);
+    if (!noAuth.ok) expect(noAuth.error).toContain("no configured authentication");
+
+    const ambiguous = resolveSubagentModel("shared-id", fakeRegistry);
+    expect(ambiguous.ok).toBe(false);
+    if (!ambiguous.ok) expect(ambiguous.error).toContain("ambiguous");
+
+    // Bare modelId resolution: unique match, unauthed fail-closed, and single-authed provider tie-break
+    expect(resolveSubagentModel("reviewer-1", fakeRegistry)).toEqual({
+      ok: true,
+      model: { provider: "prov", id: "reviewer-1" },
+    });
+    const bareNoAuth = resolveSubagentModel("secret-model", fakeRegistry);
+    expect(bareNoAuth.ok).toBe(false);
+    const tieBreakRegistry = {
+      getAll: () => [
+        { provider: "unauthed", id: "shared-id" },
+        { provider: "prov-b", id: "shared-id" },
+      ],
+      hasConfiguredAuth: (m: { provider: string }) => m.provider === "prov-b",
+    };
+    expect(resolveSubagentModel("shared-id", tieBreakRegistry)).toEqual({
+      ok: true,
+      model: { provider: "prov-b", id: "shared-id" },
+    });
+
+    const noReg = resolveSubagentModel("prov/reviewer-1", undefined);
+    expect(noReg.ok).toBe(false);
+
+    // End-to-end Pi session effort forwarding & inspection
+    const agentDir = makeTempDir("tea-sub-effort-agent-");
+    const repo = makeTempDir("tea-sub-effort-repo-");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+    const reasoningModel = runtime.getModels().find((m) => m.reasoning) ?? model;
+    await runtime.setRuntimeApiKey(reasoningModel.provider, "test-offline-key-0001");
+
+    let inspected: SubagentSessionInspection | undefined;
+    const res = await runSubagent({
+      prompt: "Review diff",
+      cwd: repo,
+      agentDir,
+      capability: "readonly",
+      agentName: "code-review",
+      model: reasoningModel,
+      thinkingLevel: "high",
+      effortPolicy: "profile_override",
+      modelRuntime: runtime,
+      onSessionCreated: (info) => {
+        inspected = info;
+      },
+      streamFn: (m: unknown) => {
+        const mod = m as { api: string; provider: string; id: string };
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: "Review ok." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+    });
+    expect(res.status).toBe("completed");
+    expect(res.model).toBe(`${reasoningModel.provider}/${reasoningModel.id}`);
+    expect(res.effortPolicy).toBe("profile_override");
+    expect(res.effort).toBe(inspected?.thinkingLevel);
+    if (reasoningModel.reasoning) {
+      expect(res.effort).toBe("high");
+    }
+  });
+
+  it("enforces readonly-shell capability: allows read-only bash while blocking mutating shell commands", async () => {
+    const agentDir = makeTempDir("tea-sub-roshell-agent-");
+    const repo = makeTempDir("tea-sub-roshell-repo-");
+    writeFileSync(join(repo, "keep.txt"), "safe\n", "utf8");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+
+    let inspected: SubagentSessionInspection | undefined;
+    let turn = 0;
+    let blockEvidence = "";
+    const res = await runSubagent({
+      prompt: "Inspect repo with read-only shell",
+      cwd: repo,
+      agentDir,
+      capability: "readonly-shell",
+      agentName: "code-reviewer",
+      maxTurns: 5,
+      timeoutMs: 5000,
+      model,
+      modelRuntime: runtime,
+      onSessionCreated: (info) => {
+        inspected = info;
+      },
+      streamFn: (m: unknown, ctxArg: unknown) => {
+        turn += 1;
+        const mod = m as { api: string; provider: string; id: string };
+        if (turn === 1) {
+          return makeAssistantStream({
+            role: "assistant",
+            content: [{ type: "toolCall", id: "ro-1", name: "bash", arguments: { command: "cat keep.txt" } }],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          });
+        }
+        if (turn === 2) {
+          return makeAssistantStream({
+            role: "assistant",
+            content: [{ type: "toolCall", id: "ro-2", name: "bash", arguments: { command: 'bash -c "rm -f keep.txt"' } }],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          });
+        }
+        blockEvidence = JSON.stringify((ctxArg as { messages?: unknown })?.messages ?? []);
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: "Read-only shell audit done." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+    });
+
+    expect(res.status).toBe("completed");
+    expect(res.capability).toBe("readonly-shell");
+    expect(res.mutated).toBe(false);
+    expect(inspected?.activeTools.sort()).toEqual([...SHELL_SUBAGENT_TOOLS].sort());
+    expect(existsSync(join(repo, "keep.txt"))).toBe(true);
+    expect(blockEvidence).toContain("guard-plan-readonly");
+  });
+});

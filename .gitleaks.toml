@@ -1,0 +1,11 @@
+title = "@futuretea/tea gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore build output and lockfiles"
+paths = [
+  '''^dist/''',
+  '''^pnpm-lock\.yaml$''',
+]

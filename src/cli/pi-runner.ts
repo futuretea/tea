@@ -1,0 +1,138 @@
+import { spawn } from "node:child_process";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { getPackageDir } from "@earendil-works/pi-coding-agent";
+import { resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
+
+export const PI_BUILTIN_SUBCOMMANDS = new Set<string>([
+  "auth",
+  "config",
+  "mcp",
+  "install",
+  "remove",
+  "uninstall",
+  "update",
+  "list",
+]);
+
+export interface ResolvedPiExecutable {
+  command: string;
+  prefixArgs: string[];
+  source: "TEA_PI_BIN" | "bundled";
+  displayPath: string;
+}
+
+export function extractLeadingSubcommand(userArgs: readonly string[]): string | undefined {
+  let i = 0;
+  while (i < userArgs.length) {
+    const arg = userArgs[i];
+    if (!arg) break;
+    if (arg === "--agent-dir") {
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith("--agent-dir=")) {
+      i += 1;
+      continue;
+    }
+    return arg;
+  }
+  return undefined;
+}
+
+export function shouldInjectBuiltinExtension(userArgs: readonly string[]): boolean {
+  const first = extractLeadingSubcommand(userArgs);
+  return !(first !== undefined && PI_BUILTIN_SUBCOMMANDS.has(first));
+}
+
+export function resolvePiExecutable(env: NodeJS.ProcessEnv = process.env): ResolvedPiExecutable {
+  const override = env.TEA_PI_BIN?.trim();
+  if (override) {
+    return {
+      command: override,
+      prefixArgs: [],
+      source: "TEA_PI_BIN",
+      displayPath: override,
+    };
+  }
+  const cliJsPath = join(getPackageDir(), "dist", "bundle", "cli.js");
+  return {
+    command: process.execPath,
+    prefixArgs: [cliJsPath],
+    source: "bundled",
+    displayPath: cliJsPath,
+  };
+}
+
+export function resolveBuiltinExtensionEntry(): string {
+  return fileURLToPath(new URL("../extensions/index.js", import.meta.url));
+}
+
+export async function runPiPassthrough(
+  userArgs: readonly string[],
+  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<number> {
+  const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+  const teaHome = resolveTeaHome(env);
+
+  const syncResult = await syncGlobalPiSettings(teaHome, env);
+  for (const warn of syncResult.warnings) {
+    process.stderr.write(`[tea] warning: ${warn}\n`);
+  }
+
+  const piExec = resolvePiExecutable(env);
+  const injectExt = shouldInjectBuiltinExtension(userArgs);
+  const extEntry = resolveBuiltinExtensionEntry();
+  const finalArgs = injectExt
+    ? [...piExec.prefixArgs, "-e", extEntry, ...userArgs]
+    : [...piExec.prefixArgs, ...userArgs];
+
+  const childEnv: NodeJS.ProcessEnv = {
+    ...env,
+    PI_CODING_AGENT_DIR: teaHome,
+    TEA_HOME: teaHome,
+  };
+
+  return await new Promise<number>((resolveCode) => {
+    const child = spawn(piExec.command, finalArgs, {
+      cwd,
+      env: childEnv,
+      stdio: "inherit",
+      shell: false,
+    });
+
+    const forwardSigInt = () => child.kill("SIGINT");
+    const forwardSigTerm = () => child.kill("SIGTERM");
+    process.on("SIGINT", forwardSigInt);
+    process.on("SIGTERM", forwardSigTerm);
+
+    const cleanup = () => {
+      process.off("SIGINT", forwardSigInt);
+      process.off("SIGTERM", forwardSigTerm);
+    };
+
+    child.on("error", (err) => {
+      cleanup();
+      process.stderr.write(`[tea] failed to launch Pi (${piExec.displayPath}): ${err.message}\n`);
+      resolveCode(1);
+    });
+
+    child.on("close", (code, signal) => {
+      cleanup();
+      if (typeof code === "number") {
+        resolveCode(code);
+        return;
+      }
+      if (signal === "SIGINT") {
+        resolveCode(130);
+        return;
+      }
+      if (signal === "SIGTERM") {
+        resolveCode(143);
+        return;
+      }
+      resolveCode(1);
+    });
+  });
+}

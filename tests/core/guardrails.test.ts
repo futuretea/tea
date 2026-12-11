@@ -1,0 +1,287 @@
+import { describe, expect, it } from "vitest";
+import {
+  detectGitWriteSubcommand,
+  evaluateToolCallGuardrail,
+  isShellMutatingCommand,
+  scanHighConfidenceSecrets,
+} from "../../src/core/guardrails.js";
+
+const DEFAULT_CFG = { planReadonly: false, gitWriteAuth: true, secretDrop: true };
+
+describe("runtime guardrails engine", () => {
+  it("blocks write, edit, and mutating shell commands in Plan read-only mode while allowing read-only shell", () => {
+    const planState = { planModeEnabled: true, gitWriteAuthorizedOnce: false };
+
+    const editDecision = evaluateToolCallGuardrail(
+      { toolName: "edit", input: { path: "a.ts", oldText: "1", newText: "2" } },
+      DEFAULT_CFG,
+      planState,
+    );
+    expect(editDecision.action).toBe("block");
+
+    const writeDecision = evaluateToolCallGuardrail(
+      { toolName: "write", input: { path: "a.ts", content: "hello" } },
+      DEFAULT_CFG,
+      planState,
+    );
+    expect(writeDecision.action).toBe("block");
+
+    const redirDecision = evaluateToolCallGuardrail(
+      { toolName: "bash", input: { command: "echo x > a.txt" } },
+      DEFAULT_CFG,
+      planState,
+    );
+    expect(redirDecision.action).toBe("block");
+
+    const readonlyDecision = evaluateToolCallGuardrail(
+      { toolName: "bash", input: { command: "git status && ls -la" } },
+      DEFAULT_CFG,
+      planState,
+    );
+    expect(readonlyDecision.action).toBe("allow");
+    expect(isShellMutatingCommand("git status --short")).toBe(false);
+    expect(isShellMutatingCommand("sed -i 's/a/b/' file.txt")).toBe(true);
+  });
+
+  it("blocks unauthorized git write commands including global git flags and compound chains", () => {
+    const normalState = { planModeEnabled: false, gitWriteAuthorizedOnce: false };
+
+    for (const cmd of [
+      'git commit -m "wip"',
+      'git -C /tmp/repo -c user.name=bot commit -m "test"',
+      "git --git-dir=.git --work-tree=. push origin main",
+      "echo ok && git tag v1.0.0",
+      'echo "$(git commit -m nested)"',
+      "git reset --hard HEAD~1",
+      "git rebase main",
+    ]) {
+      const detected = detectGitWriteSubcommand(cmd);
+      expect(detected.isGitWrite).toBe(true);
+      const res = evaluateToolCallGuardrail({ toolName: "bash", input: { command: cmd } }, DEFAULT_CFG, normalState);
+      expect(res.action).toBe("block");
+    }
+
+    // Compound command combining another git write and git commit MUST still report isGitCommit=true
+    const compoundCommit = detectGitWriteSubcommand('git merge --no-commit feature && git commit -m "merged"');
+    expect(compoundCommit.isGitWrite).toBe(true);
+    expect(compoundCommit.isGitCommit).toBe(true);
+
+    expect(detectGitWriteSubcommand("git log -n 5 --oneline").isGitWrite).toBe(false);
+
+    const allowed = evaluateToolCallGuardrail(
+      { toolName: "bash", input: { command: 'git commit -m "ok"' } },
+      DEFAULT_CFG,
+      { planModeEnabled: false, gitWriteAuthorizedOnce: true },
+    );
+    expect(allowed.action).toBe("allow");
+    if (allowed.action === "allow") {
+      expect(allowed.gitCommitMatched).toBe(true);
+      expect(allowed.gitWriteMatched).toBe(true);
+    }
+  });
+
+  it("blocks high-confidence secrets in write/edit and never echoes plaintext secret in block reason (I5)", () => {
+    const syntheticPem = ["-----BEGIN ", "EC PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890\n-----END ", "EC PRIVATE KEY-----"].join("");
+    const syntheticAws = ["AKIA", "9988776655443322"].join("");
+    const syntheticGh = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
+
+    expect(scanHighConfidenceSecrets(syntheticPem)).toContain("secret/pem-private-key");
+    expect(scanHighConfidenceSecrets(syntheticAws)).toContain("secret/aws-access-key");
+    expect(scanHighConfidenceSecrets(syntheticGh)).toContain("secret/github-token");
+
+    for (const payload of [syntheticPem, syntheticAws, syntheticGh]) {
+      const res = evaluateToolCallGuardrail(
+        { toolName: "write", input: { path: "creds.txt", content: `value=${payload}\n` } },
+        DEFAULT_CFG,
+        { planModeEnabled: false, gitWriteAuthorizedOnce: false },
+      );
+      expect(res.action).toBe("block");
+      if (res.action === "block") {
+        expect(res.reason).not.toContain(payload);
+        expect(res.reason).not.toContain("MIIEpAIBAAKCAQEA");
+        expect(res.reason).not.toContain("9988776655443322");
+        expect(res.reason).not.toContain("AbCdEfGhIjKlMnOpQrSt");
+      }
+    }
+
+    // Real Pi 1.9.0 EditToolInput shape: { path, edits: [{ oldText, newText }] }
+    const multiEditRes = evaluateToolCallGuardrail(
+      {
+        toolName: "edit",
+        input: {
+          path: "app.ts",
+          edits: [
+            { oldText: "const a = 1;", newText: "const a = 2;" },
+            { oldText: "const k = '';", newText: `const k = "${syntheticAws}";` },
+          ],
+        },
+      },
+      DEFAULT_CFG,
+      { planModeEnabled: false, gitWriteAuthorizedOnce: false },
+    );
+    expect(multiEditRes.action).toBe("block");
+    if (multiEditRes.action === "block") {
+      expect(multiEditRes.ruleId).toBe("guard-secret-drop");
+      expect(multiEditRes.reason).not.toContain(syntheticAws);
+    }
+
+    // Stringified JSON edits and legacy flat newText remain defended too
+    const stringifiedEditRes = evaluateToolCallGuardrail(
+      {
+        toolName: "edit",
+        input: {
+          path: "app.ts",
+          edits: JSON.stringify([{ oldText: "t", newText: `token=${syntheticGh}` }]),
+        },
+      },
+      DEFAULT_CFG,
+      { planModeEnabled: false, gitWriteAuthorizedOnce: false },
+    );
+    expect(stringifiedEditRes.action).toBe("block");
+    if (stringifiedEditRes.action === "block") {
+      expect(stringifiedEditRes.reason).not.toContain(syntheticGh);
+    }
+
+    const legacyFlatEditRes = evaluateToolCallGuardrail(
+      { toolName: "edit", input: { path: "app.ts", oldText: "const k = '';", newText: `const k = "${syntheticAws}";` } },
+      DEFAULT_CFG,
+      { planModeEnabled: false, gitWriteAuthorizedOnce: false },
+    );
+    expect(legacyFlatEditRes.action).toBe("block");
+    if (legacyFlatEditRes.action === "block") {
+      expect(legacyFlatEditRes.reason).not.toContain(syntheticAws);
+    }
+  });
+
+  it("blocks direct write/edit and shell writers/deleters on protectedPaths while allowing reads and controller CLI invocations", () => {
+    const cfg = {
+      ...DEFAULT_CFG,
+      protectedPaths: [
+        {
+          glob: "**/.state/v1/**/state.json",
+          reason: "Use the state controller CLI instead of editing state.json directly.",
+          sourceLayer: "shared" as const,
+        },
+        {
+          glob: ".github/workflows/**",
+          reason: "Workflow changes require manual review.",
+          sourceLayer: "project" as const,
+        },
+      ],
+    };
+    const normalState = { planModeEnabled: false, gitWriteAuthorizedOnce: false };
+
+    // Direct write & edit blocked (both relative and absolute paths)
+    const writeBlocked = evaluateToolCallGuardrail(
+      { toolName: "write", cwd: "/repo", input: { path: ".state/v1/run-1/state.json", content: "{}" } },
+      cfg,
+      normalState,
+    );
+    expect(writeBlocked.action).toBe("block");
+    if (writeBlocked.action === "block") {
+      expect(writeBlocked.ruleId).toBe("guard-protected-paths");
+      expect(writeBlocked.reason).toContain("state controller CLI");
+    }
+
+    const editAbsBlocked = evaluateToolCallGuardrail(
+      {
+        toolName: "edit",
+        cwd: "/repo",
+        input: { path: "/repo/.github/workflows/ci.yml", edits: [{ oldText: "a", newText: "b" }] },
+      },
+      cfg,
+      normalState,
+    );
+    expect(editAbsBlocked.action).toBe("block");
+
+    // Shell direct writers, deleters, fd redirections, sed/perl variants, quoted inline scripts, and compound attacks blocked
+    for (const cmd of [
+      "echo '{}' > .state/v1/run-1/state.json",
+      "echo '{}'>.state/v1/run-1/state.json",
+      "echo '{}' 1> .state/v1/run-1/state.json",
+      "cmd 2> .state/v1/run-1/state.json",
+      "echo '{}' &> .state/v1/run-1/state.json",
+      "rm -f .state/v1/run-1/state.json",
+      'echo "$(rm .state/v1/run-1/state.json)"',
+      "git rm .github/workflows/ci.yml",
+      "git -C /repo mv .state/v1/run-1/state.json /tmp/x",
+      'bash -c "rm -f .state/v1/run-1/state.json"',
+      "sh -c 'rm .state/v1/run-1/state.json'",
+      "sed -i 's/a/b/' .state/v1/run-1/state.json",
+      "sed --in-place 's/a/b/' .state/v1/run-1/state.json",
+      "sed -Ei 's/a/b/' .state/v1/run-1/state.json",
+      "perl -pie 's/a/b/' .state/v1/run-1/state.json",
+      "cat tmp.json | tee .state/v1/run-1/state.json",
+      "node -e \"require('fs').writeFileSync('.state/v1/run-1/state.json', '{}')\"",
+      "python3 -c \"import pathlib; pathlib.Path('.state/v1/run-1/state.json').write_text('{}')\"",
+      "node scripts/controller.js complete --run .state/v1/run-1/state.json && rm .state/v1/run-1/state.json",
+    ]) {
+      const res = evaluateToolCallGuardrail({ toolName: "bash", cwd: "/repo", input: { command: cmd } }, cfg, normalState);
+      expect(res.action).toBe("block");
+      if (res.action === "block") {
+        expect(res.ruleId).toBe("guard-protected-paths");
+      }
+    }
+
+    // Legitimate reads (even with writer-like path segments/fd redirects) & controller CLI scripts with -c/-e args MUST pass
+    for (const safeCmd of [
+      "cat .state/v1/run-1/state.json",
+      "cat .state/v1/run-1/state.json 2>&1",
+      'bash -c "cat .state/v1/run-1/state.json"',
+      "cat .github/workflows/install.yml",
+      "grep status .state/v1/tee-run/state.json",
+      "node scripts/controller.js complete -c prod.json --run .state/v1/run-1/state.json --revision 5",
+      "python3 scripts/controller.py run -e prod .state/v1/run-1/state.json",
+      "jq .status .state/v1/run-1/state.json",
+    ]) {
+      const res = evaluateToolCallGuardrail({ toolName: "bash", cwd: "/repo", input: { command: safeCmd } }, cfg, normalState);
+      expect(res.action).toBe("allow");
+    }
+
+    // Plan read-only / readonly-shell mutating command detection covers fd redirects, nested shells, inline evals, git mutators, and avoids false positives
+    for (const mutating of [
+      "echo hi>out.txt",
+      "echo hi >/dev/null.txt",
+      "cmd 2>err.log",
+      "cmd &>all.log",
+      "sed --in-place 's/a/b/' src/a.ts",
+      "dd if=/dev/zero of=out.bin",
+      'bash -c "rm -f src/a.ts"',
+      "sh -ce 'echo x > out.txt'",
+      'bash -o errexit -c "rm -f src/a.ts"',
+      'bash -c \'bash -c "bash -c \\"bash -c \\\\\\"bash -c echo\\\\\\"\\""\'',
+      'node -e "require(\'fs\').writeFileSync(\'x\', \'y\')"',
+      'python3 -c "open(\'x\', \'w\').write(\'y\')"',
+      "find . -name '*.tmp' -delete",
+      "git restore src/a.ts",
+      "git stash",
+      "git branch -D old-branch",
+      'git -c "user.name=a b" add .',
+      "git config user.name foo",
+    ]) {
+      expect(isShellMutatingCommand(mutating)).toBe(true);
+    }
+    for (const readonlyCmd of [
+      "git diff HEAD~1",
+      "git diff install.sh",
+      "cat install.sh",
+      "git log -p install.sh",
+      'git log --format="%h -> %s" -n 5',
+      'grep "=>" src/core/guardrails.ts',
+      'grep "0>1" src/core/guardrails.ts',
+      'rg "rm" src/',
+      "git status --short",
+      "git stash list",
+      "git branch -a",
+      "git config --list",
+      "pnpm test",
+      "echo ok 2>&1",
+      "echo ok >/dev/null",
+      "echo ok >> /dev/null",
+      "echo ok >| /dev/null",
+      'bash -c "git status"',
+    ]) {
+      expect(isShellMutatingCommand(readonlyCmd)).toBe(false);
+    }
+  });
+});

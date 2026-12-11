@@ -1,0 +1,161 @@
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { shouldInjectBuiltinExtension } from "../../src/cli/pi-runner.js";
+
+const CLI_ENTRY = resolve("dist/cli/main.js");
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("tea CLI isolation, Pi 1.9.0 passthrough, init, doctor, and trust", () => {
+  it("correctly decides when to inject -e vs passthrough Pi built-in management subcommands (Seam #1)", () => {
+    expect(shouldInjectBuiltinExtension([])).toBe(true);
+    expect(shouldInjectBuiltinExtension(["--version"])).toBe(true);
+    expect(shouldInjectBuiltinExtension(["-p", "hello"])).toBe(true);
+    expect(shouldInjectBuiltinExtension(["auth", "--help"])).toBe(false);
+    expect(shouldInjectBuiltinExtension(["--agent-dir", "/tmp/x", "auth", "login"])).toBe(false);
+    expect(shouldInjectBuiltinExtension(["--agent-dir=/tmp/x", "config"])).toBe(false);
+    expect(shouldInjectBuiltinExtension(["mcp", "list"])).toBe(false);
+    expect(shouldInjectBuiltinExtension(["install", "npm:foo"])).toBe(false);
+  });
+
+  it("isolates TEA_HOME from ~/.pi/agent and passes through --version and auth --help to Pi 1.9.0 (S1, I2)", () => {
+    const fakeHome = makeTempDir("tea-cli-home-");
+    const teaHome = join(fakeHome, "isolated-tea-profile");
+    const legacyPiDir = join(fakeHome, ".pi", "agent");
+    mkdirSync(legacyPiDir, { recursive: true });
+    writeFileSync(join(legacyPiDir, "auth.json"), JSON.stringify({ provider: "legacy-only-do-not-read" }), "utf8");
+
+    const env = { ...process.env, HOME: fakeHome, TEA_HOME: teaHome };
+
+    const verRes = spawnSync(process.execPath, [CLI_ENTRY, "--version"], { env, encoding: "utf8", timeout: 15_000 });
+    expect(verRes.status).toBe(0);
+    expect(verRes.stdout).toMatch(/1\.9\.0/);
+
+    const authHelpRes = spawnSync(process.execPath, [CLI_ENTRY, "auth", "--help"], { env, encoding: "utf8", timeout: 15_000 });
+    expect(authHelpRes.status).toBe(0);
+    expect(`${authHelpRes.stdout}\n${authHelpRes.stderr}`).toMatch(/auth/i);
+
+    const doctorRes = spawnSync(process.execPath, [CLI_ENTRY, "doctor", "--json"], { env, encoding: "utf8", timeout: 15_000 });
+    expect(doctorRes.status).toBe(0);
+    const report = JSON.parse(doctorRes.stdout) as {
+      ok: boolean;
+      pi: { version: string };
+      profile: { teaHome: string; authConfigured: boolean };
+    };
+    expect(report.ok).toBe(true);
+    expect(report.pi.version).toMatch(/1\.9\.0/);
+    expect(report.profile.teaHome).toBe(teaHome);
+    expect(report.profile.authConfigured).toBe(false);
+    expect(existsSync(join(teaHome, "auth.json"))).toBe(false);
+  });
+
+  it("refuses silent auth import on non-interactive tea init and copies with 0600 on --import-pi-auth (S2, I2)", () => {
+    const fakeHome = makeTempDir("tea-init-home-");
+    const teaHome = join(fakeHome, "tea-profile");
+    const legacyPiDir = join(fakeHome, ".pi", "agent");
+    const legacyAuthPath = join(legacyPiDir, "auth.json");
+    mkdirSync(legacyPiDir, { recursive: true });
+    const legacyContent = JSON.stringify({ synthetic: "explicit-import-test" });
+    writeFileSync(legacyAuthPath, legacyContent, "utf8");
+
+    const env = { ...process.env, HOME: fakeHome, TEA_HOME: teaHome };
+
+    // 1. Non-interactive init must NOT import legacy auth
+    const initNoImport = spawnSync(process.execPath, [CLI_ENTRY, "init"], { env, encoding: "utf8", timeout: 10_000 });
+    expect(initNoImport.status).toBe(0);
+    expect(initNoImport.stdout).toContain("--import-pi-auth");
+    expect(existsSync(join(teaHome, "auth.json"))).toBe(false);
+
+    // 2. Explicit --import-pi-auth copies with 0600 and leaves legacy file untouched
+    const initImport = spawnSync(process.execPath, [CLI_ENTRY, "init", "--import-pi-auth"], {
+      env,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect(initImport.status).toBe(0);
+    const importedPath = join(teaHome, "auth.json");
+    expect(existsSync(importedPath)).toBe(true);
+    expect(readFileSync(importedPath, "utf8")).toBe(legacyContent);
+    expect(statSync(importedPath).mode & 0o777).toBe(0o600);
+    expect(readFileSync(legacyAuthPath, "utf8")).toBe(legacyContent);
+  });
+
+  it("supports TEA_PI_BIN override and tea trust approve/list/revoke CLI (S8, Seam #1)", () => {
+    const fakeHome = makeTempDir("tea-bin-home-");
+    const teaHome = join(fakeHome, "tea-profile");
+    const repo = makeTempDir("tea-bin-repo-");
+
+    // Fake Pi bin that echoes PI_CODING_AGENT_DIR and argv
+    const fakePi = join(fakeHome, "fake-pi.mjs");
+    writeFileSync(
+      fakePi,
+      `#!${process.execPath}\nconsole.log(JSON.stringify({ agentDir: process.env.PI_CODING_AGENT_DIR, argv: process.argv.slice(2) }));\n`,
+      "utf8",
+    );
+    chmodSync(fakePi, 0o755);
+
+    const env = { ...process.env, HOME: fakeHome, TEA_HOME: teaHome, TEA_PI_BIN: fakePi };
+
+    // Session args get -e <ext>
+    const sessionRun = spawnSync(process.execPath, [CLI_ENTRY, "-p", "hi"], { cwd: repo, env, encoding: "utf8" });
+    expect(sessionRun.status).toBe(0);
+    const sessionOut = JSON.parse(sessionRun.stdout) as { agentDir: string; argv: string[] };
+    expect(sessionOut.agentDir).toBe(teaHome);
+    expect(sessionOut.argv[0]).toBe("-e");
+    expect(sessionOut.argv.slice(2)).toEqual(["-p", "hi"]);
+
+    // Built-in subcommand skips -e
+    const authRun = spawnSync(process.execPath, [CLI_ENTRY, "auth", "status"], { cwd: repo, env, encoding: "utf8" });
+    expect(authRun.status).toBe(0);
+    const authOut = JSON.parse(authRun.stdout) as { agentDir: string; argv: string[] };
+    expect(authOut.agentDir).toBe(teaHome);
+    expect(authOut.argv).toEqual(["auth", "status"]);
+
+    // tea trust approve / list / revoke
+    const adapterScript = join(repo, "sample-adapter.mjs");
+    writeFileSync(adapterScript, `process.stdout.write(JSON.stringify({ ok: true }));\n`, "utf8");
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    writeFileSync(
+      join(repo, ".tea", "config.json"),
+      JSON.stringify({
+        adapters: [{ id: "sample-adapter", scriptPath: "./sample-adapter.mjs", command: [process.execPath, "./sample-adapter.mjs"], hooks: ["status"] }],
+      }),
+      "utf8",
+    );
+
+    const approveRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "approve", "sample-adapter"], {
+      cwd: repo,
+      env,
+      encoding: "utf8",
+    });
+    expect(approveRes.status).toBe(0);
+    expect(approveRes.stdout).toContain("Approved:");
+
+    const listRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "list"], { cwd: repo, env, encoding: "utf8" });
+    expect(listRes.status).toBe(0);
+    expect(listRes.stdout).toContain("sample-adapter");
+
+    const revokeRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "revoke", "sample-adapter"], {
+      cwd: repo,
+      env,
+      encoding: "utf8",
+    });
+    expect(revokeRes.status).toBe(0);
+    expect(revokeRes.stdout).toContain("Revoked");
+  });
+});
