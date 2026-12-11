@@ -11,7 +11,7 @@ Open-source CLI wrapper and extension kit built on top of [`@earendil-works/pi-c
 
 ## Installation
 
-### Global install (once published to npm)
+### Global install (npm)
 
 ```bash
 npm install -g @futuretea/tea

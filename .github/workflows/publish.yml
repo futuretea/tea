@@ -1,0 +1,112 @@
+name: Publish Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify build, tests, leak checks, and tarball without publishing to npm"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish-npm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.19"
+          registry-url: "https://registry.npmjs.org"
+          cache: pnpm
+
+      - name: Validate release ref, version, and dist-tag
+        id: release
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          DRY_RUN="false"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_DRY_RUN}" = "true" ]; then
+            DRY_RUN="true"
+          fi
+          echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
+
+          PKG_VER="$(node -p "require('./package.json').version")"
+          if ! [[ "$PKG_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver version in package.json: $PKG_VER" >&2
+            exit 1
+          fi
+
+          if [ "$DRY_RUN" = "false" ]; then
+            if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+              echo "Refusing to publish from non-tag ref (${GITHUB_REF}). Push a v<version> tag or run workflow_dispatch with dry_run=true." >&2
+              exit 1
+            fi
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [ "$TAG_VER" != "$PKG_VER" ]; then
+              echo "Tag version ($TAG_VER) does not match package.json version ($PKG_VER)" >&2
+              exit 1
+            fi
+          fi
+
+          if [[ "$PKG_VER" == *-* ]]; then
+            echo "dist_tag=next" >> "$GITHUB_OUTPUT"
+          else
+            echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build, typecheck, test, pack preview, and leak guard
+        run: |
+          pnpm build && pnpm run typecheck && pnpm test && pnpm run self-check
+          npm pack --dry-run
+          git ls-files -z | xargs -0 node scripts/pre-commit-leak-guard.mjs --files
+
+      - name: Run gitleaks secret scan on repo history and packed tarball
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="8.30.1"
+          GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          GITLEAKS_TARBALL="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/gitleaks.XXXXXX")"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${GITLEAKS_TARBALL}" \
+            -o "${WORK_DIR}/${GITLEAKS_TARBALL}"
+          echo "${GITLEAKS_SHA256}  ${WORK_DIR}/${GITLEAKS_TARBALL}" | sha256sum -c -
+          tar -xzf "${WORK_DIR}/${GITLEAKS_TARBALL}" -C "${WORK_DIR}" gitleaks
+
+          "${WORK_DIR}/gitleaks" detect --source . --config .gitleaks.toml --redact --no-banner
+
+          PKG_TGZ="$(npm pack --pack-destination "${WORK_DIR}" --silent | tail -n 1)"
+          mkdir -p "${WORK_DIR}/unpacked"
+          tar -xzf "${WORK_DIR}/${PKG_TGZ}" -C "${WORK_DIR}/unpacked"
+          "${WORK_DIR}/gitleaks" dir "${WORK_DIR}/unpacked/package" --redact --no-banner
+
+      - name: Publish to npm
+        if: steps.release.outputs.dry_run != 'true'
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "Missing NPM_TOKEN repository secret. Add a granular npm publish token as secrets.NPM_TOKEN in GitHub repo settings." >&2
+            exit 1
+          fi
+          npm publish --access public --tag "${NPM_DIST_TAG}" --ignore-scripts
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_DIST_TAG: ${{ steps.release.outputs.dist_tag }}
