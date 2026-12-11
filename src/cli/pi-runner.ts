@@ -68,6 +68,22 @@ export function resolveBuiltinExtensionEntry(): string {
   return fileURLToPath(new URL("../extensions/index.js", import.meta.url));
 }
 
+export function buildPiChildEnv(
+  teaHome: string,
+  piSource: ResolvedPiExecutable["source"],
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = {
+    ...env,
+    PI_CODING_AGENT_DIR: teaHome,
+    TEA_HOME: teaHome,
+  };
+  if (piSource === "bundled" && env.PI_SKIP_VERSION_CHECK === undefined) {
+    childEnv.PI_SKIP_VERSION_CHECK = "1";
+  }
+  return childEnv;
+}
+
 export async function runPiPassthrough(
   userArgs: readonly string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
@@ -88,11 +104,7 @@ export async function runPiPassthrough(
     ? [...piExec.prefixArgs, "-e", extEntry, ...userArgs]
     : [...piExec.prefixArgs, ...userArgs];
 
-  const childEnv: NodeJS.ProcessEnv = {
-    ...env,
-    PI_CODING_AGENT_DIR: teaHome,
-    TEA_HOME: teaHome,
-  };
+  const childEnv = buildPiChildEnv(teaHome, piExec.source, env);
 
   return await new Promise<number>((resolveCode) => {
     const child = spawn(piExec.command, finalArgs, {

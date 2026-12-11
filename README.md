@@ -1,6 +1,6 @@
 # `@futuretea/tea`
 
-Open-source CLI wrapper and extension kit built on top of [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`1.9.0`, never patched or forked).
+Open-source CLI wrapper and extension kit built on top of [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`1.9.1`, never patched or forked).
 
 `tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Plan mode, Git write auth, secret drop, protected paths), a generic external Gate CLI engine, an explicitly-trusted read-only workflow adapter protocol, and role-capable isolated subagents with per-role model and effort overrides.
 

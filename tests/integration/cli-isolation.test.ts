@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { shouldInjectBuiltinExtension } from "../../src/cli/pi-runner.js";
+import { buildPiChildEnv, shouldInjectBuiltinExtension } from "../../src/cli/pi-runner.js";
 
 const CLI_ENTRY = resolve("dist/cli/main.js");
 const tempDirs: string[] = [];
@@ -21,7 +21,7 @@ afterEach(() => {
   }
 });
 
-describe("tea CLI isolation, Pi 1.9.0 passthrough, init, doctor, and trust", () => {
+describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () => {
   it("correctly decides when to inject -e vs passthrough Pi built-in management subcommands (Seam #1)", () => {
     expect(shouldInjectBuiltinExtension([])).toBe(true);
     expect(shouldInjectBuiltinExtension(["--version"])).toBe(true);
@@ -33,7 +33,23 @@ describe("tea CLI isolation, Pi 1.9.0 passthrough, init, doctor, and trust", () 
     expect(shouldInjectBuiltinExtension(["install", "npm:foo"])).toBe(false);
   });
 
-  it("isolates TEA_HOME from ~/.pi/agent and passes through --version and auth --help to Pi 1.9.0 (S1, I2)", () => {
+  it("suppresses Pi self-update prompt by default only for bundled Pi and honors explicit overrides", () => {
+    const bundledDefault = buildPiChildEnv("/tmp/tea-home", "bundled", { PATH: "/usr/bin" });
+    expect(bundledDefault.PI_CODING_AGENT_DIR).toBe("/tmp/tea-home");
+    expect(bundledDefault.TEA_HOME).toBe("/tmp/tea-home");
+    expect(bundledDefault.PI_SKIP_VERSION_CHECK).toBe("1");
+
+    const bundledOptIn = buildPiChildEnv("/tmp/tea-home", "bundled", {
+      PATH: "/usr/bin",
+      PI_SKIP_VERSION_CHECK: "",
+    });
+    expect(bundledOptIn.PI_SKIP_VERSION_CHECK).toBe("");
+
+    const externalOverride = buildPiChildEnv("/tmp/tea-home", "TEA_PI_BIN", { PATH: "/usr/bin" });
+    expect(externalOverride.PI_SKIP_VERSION_CHECK).toBeUndefined();
+  });
+
+  it("isolates TEA_HOME from ~/.pi/agent and passes through --version and auth --help to Pi 1.9.1 (S1, I2)", () => {
     const fakeHome = makeTempDir("tea-cli-home-");
     const teaHome = join(fakeHome, "isolated-tea-profile");
     const legacyPiDir = join(fakeHome, ".pi", "agent");
@@ -44,7 +60,7 @@ describe("tea CLI isolation, Pi 1.9.0 passthrough, init, doctor, and trust", () 
 
     const verRes = spawnSync(process.execPath, [CLI_ENTRY, "--version"], { env, encoding: "utf8", timeout: 15_000 });
     expect(verRes.status).toBe(0);
-    expect(verRes.stdout).toMatch(/1\.9\.0/);
+    expect(verRes.stdout).toMatch(/1\.9\.1/);
 
     const authHelpRes = spawnSync(process.execPath, [CLI_ENTRY, "auth", "--help"], { env, encoding: "utf8", timeout: 15_000 });
     expect(authHelpRes.status).toBe(0);
@@ -58,7 +74,7 @@ describe("tea CLI isolation, Pi 1.9.0 passthrough, init, doctor, and trust", () 
       profile: { teaHome: string; authConfigured: boolean };
     };
     expect(report.ok).toBe(true);
-    expect(report.pi.version).toMatch(/1\.9\.0/);
+    expect(report.pi.version).toMatch(/1\.9\.1/);
     expect(report.profile.teaHome).toBe(teaHome);
     expect(report.profile.authConfigured).toBe(false);
     expect(existsSync(join(teaHome, "auth.json"))).toBe(false);
