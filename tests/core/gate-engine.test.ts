@@ -1,6 +1,7 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import type { GateConfig } from "../../src/core/config-layers.js";
 import {
@@ -10,11 +11,11 @@ import {
   runSingleGate,
 } from "../../src/core/gate-engine.js";
 import {
-  approveTrust,
-  computeGateTrustTarget,
-  listTrustedEntries,
-  revokeTrust,
-  verifyTrust,
+  approveProjectTrust,
+  getTrustStorePath,
+  listTrustedProjects,
+  revokeProjectTrust,
+  verifyProjectTrust,
 } from "../../src/core/trust-ledger.js";
 
 const tempDirs: string[] = [];
@@ -132,14 +133,22 @@ describe("external gate CLI engine and single-use audited bypass", () => {
     expect(untrustedSuite.bypassed).toBe(false);
     expect(existsSync(markerFile)).toBe(false);
 
-    const target = computeGateTrustTarget(gate, repo);
-    expect("error" in target).toBe(false);
-    if (!("error" in target)) await approveTrust(teaHome, target);
+    approveProjectTrust(teaHome, repo);
 
     const trusted = await runSingleGate(gate, { teaHome, cwd: repo, trigger: "pre_commit" });
     expect(trusted.status).toBe("passed");
     expect(trusted.blocked).toBe(false);
     expect(existsSync(markerFile)).toBe(true);
+
+    // Editing the script inside an already trusted project continues to run without re-approval
+    writeFileSync(
+      gateScript,
+      `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(markerFile)}, "updated"); process.exit(0);\n`,
+      "utf8",
+    );
+    const updatedRun = await runSingleGate(gate, { teaHome, cwd: repo, trigger: "pre_commit" });
+    expect(updatedRun.status).toBe("passed");
+    expect(updatedRun.blocked).toBe(false);
   });
 
   it("enforces single-use audited bypass, rejects empty reason, fails closed on audit error, and blocks replay (I4)", async () => {
@@ -214,141 +223,84 @@ describe("external gate CLI engine and single-use audited bypass", () => {
     expect(audits).toHaveLength(1);
   });
 
-  it("enforces SHA-256 trust ledger drift, symlink swap, argv drift, corrupt ledger fail-closed, and list/revoke", async () => {
+  it("shares Pi ProjectTrustStore (<TEA_HOME>/trust.json) with ancestor inheritance, symlink canonicalization, revoke override, and fail-closed corruption handling", async () => {
     const teaHome = makeTempDir("tea-gate-trust-home-");
-    const repo = makeTempDir("tea-gate-trust-repo-");
-    const scriptA = join(repo, "gate-a.mjs");
-    const scriptB = join(repo, "gate-b.mjs");
-    const linkPath = join(repo, "gate-link.mjs");
+    const parentDir = makeTempDir("tea-gate-trust-parent-");
+    const repo = join(parentDir, "repo-a");
+    const siblingRepo = join(parentDir, "repo-b");
+    const repoLink = join(parentDir, "repo-a-link");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(siblingRepo, { recursive: true });
+    symlinkSync(repo, repoLink);
 
-    writeFileSync(scriptA, "process.exit(0);\n", "utf8");
-    writeFileSync(scriptB, "process.exit(0);\n// altered\n", "utf8");
-    symlinkSync(scriptA, linkPath);
+    // Unapproved by default without creating trust.json
+    expect(verifyProjectTrust(teaHome, repo).status).toBe("untrusted");
+    expect(existsSync(getTrustStorePath(teaHome))).toBe(false);
 
-    const gate: GateConfig = {
-      id: "repo-gate",
-      command: [process.execPath, "./gate-link.mjs"],
-      triggers: ["pre_commit"],
-      timeoutMs: 5000,
-      enabled: true,
-      onMissing: "block",
-      sourceLayer: "project",
-      requiresTrust: true,
-    };
+    // Approve via tea -> stored in Pi's trust.json and matches symlinked cwd too
+    approveProjectTrust(teaHome, repo);
+    expect(verifyProjectTrust(teaHome, repo).status).toBe("trusted");
+    expect(verifyProjectTrust(teaHome, repoLink).status).toBe("trusted");
+    expect(new ProjectTrustStore(teaHome).get(repo)).toBe(true);
+    expect(listTrustedProjects(teaHome).entries).toEqual([{ path: realpathSync(repo), decision: true }]);
 
-    const target = computeGateTrustTarget(gate, repo);
-    expect("error" in target).toBe(false);
-    if ("error" in target) return;
+    // Direct revoke deletes exact entry -> untrusted again
+    const directRevoke = revokeProjectTrust(teaHome, repoLink);
+    expect(directRevoke.revoked).toBe(true);
+    expect(directRevoke.mode).toBe("removed");
+    expect(verifyProjectTrust(teaHome, repo).status).toBe("untrusted");
 
-    expect(verifyTrust(teaHome, target).status).toBe("untrusted");
-    await approveTrust(teaHome, target);
-    expect(verifyTrust(teaHome, target).status).toBe("trusted");
-    expect(listTrustedEntries(teaHome).entries).toHaveLength(1);
+    // Trusting parent via Pi's native ProjectTrustStore trusts child repos automatically
+    new ProjectTrustStore(teaHome).set(parentDir, true);
+    expect(verifyProjectTrust(teaHome, repo).status).toBe("trusted");
+    expect(verifyProjectTrust(teaHome, siblingRepo).status).toBe("trusted");
 
-    // 1-byte script drift -> hash_drift
-    writeFileSync(scriptA, "process.exit(0);\n ", "utf8");
-    const driftedTarget = computeGateTrustTarget(gate, repo);
-    expect("error" in driftedTarget).toBe(false);
-    if (!("error" in driftedTarget)) {
-      expect(verifyTrust(teaHome, driftedTarget).status).toBe("hash_drift");
-    }
+    // Revoking child repo under a trusted parent writes explicit false override without untrusting sibling
+    const childRevoke = revokeProjectTrust(teaHome, repo);
+    expect(childRevoke.revoked).toBe(true);
+    expect(childRevoke.mode).toBe("overridden_untrusted");
+    expect(verifyProjectTrust(teaHome, repo).status).toBe("untrusted");
+    expect(verifyProjectTrust(teaHome, siblingRepo).status).toBe("trusted");
 
-    // Symlink swap -> hash_drift
-    unlinkSync(linkPath);
-    symlinkSync(scriptB, linkPath);
-    const swappedTarget = computeGateTrustTarget(gate, repo);
-    expect("error" in swappedTarget).toBe(false);
-    if (!("error" in swappedTarget)) {
-      expect(verifyTrust(teaHome, swappedTarget).status).toBe("hash_drift");
-    }
+    // Approving both parent and child then revoking child still ensures child ends up untrusted
+    approveProjectTrust(teaHome, repo);
+    expect(verifyProjectTrust(teaHome, repo).status).toBe("trusted");
+    const doubleRevoke = revokeProjectTrust(teaHome, repo);
+    expect(doubleRevoke.revoked).toBe(true);
+    expect(doubleRevoke.mode).toBe("overridden_untrusted");
+    expect(verifyProjectTrust(teaHome, repo).status).toBe("untrusted");
 
-    // Argv modification -> hash_drift
-    const alteredTarget = computeGateTrustTarget({ ...gate, command: [process.execPath, "./gate-link.mjs", "--extra"] }, repo);
-    expect("error" in alteredTarget).toBe(false);
-    if (!("error" in alteredTarget)) {
-      expect(verifyTrust(teaHome, alteredTarget).status).toBe("hash_drift");
-    }
+    // Non-existent path and regular files are rejected on approve AND revoke under a trusted ancestor (no bogus false entries!)
+    const fileUnderParent = join(siblingRepo, "script.mjs");
+    writeFileSync(fileUnderParent, "process.exit(0);\n", "utf8");
+    expect(() => approveProjectTrust(teaHome, join(parentDir, "missing-dir"))).toThrow(/not found/);
+    expect(() => revokeProjectTrust(teaHome, join(siblingRepo, "typo-gate-id"))).toThrow(/not found/);
+    expect(() => revokeProjectTrust(teaHome, fileUnderParent)).toThrow(/not a directory/);
+    expect(listTrustedProjects(teaHome).entries.some((e) => e.path.includes("typo-gate-id") || e.path.includes("script.mjs"))).toBe(false);
 
-    // Revoke by relative script path against explicit cwd -> untrusted
-    const revoked = await revokeTrust(teaHome, "./gate-a.mjs", repo);
-    expect(revoked).toBe(true);
-    expect(verifyTrust(teaHome, target).status).toBe("untrusted");
+    // Revoking an already-deleted directory whose exact path WAS stored in trust.json cleans it up
+    const doomedRepo = join(parentDir, "doomed-repo");
+    mkdirSync(doomedRepo, { recursive: true });
+    const doomedReal = realpathSync(doomedRepo);
+    approveProjectTrust(teaHome, doomedRepo);
+    rmSync(doomedRepo, { recursive: true, force: true });
+    // Revoke parent first so doomedRepo is only trusted via its exact stored entry
+    revokeProjectTrust(teaHome, parentDir);
+    const cleanupRevoke = revokeProjectTrust(teaHome, doomedReal);
+    expect(cleanupRevoke.revoked).toBe(true);
+    expect(cleanupRevoke.mode).toBe("removed");
 
-    // Direct executable + positional data file MUST hash executable AND data file (preventing bypass via gate.sh edit)
-    const directExec = join(repo, "gate.sh");
-    const dataFile = join(repo, "data.json");
-    writeFileSync(directExec, "#!/bin/sh\nexit 0\n", "utf8");
-    writeFileSync(dataFile, '{"ok":true}\n', "utf8");
-    const directGate: GateConfig = {
-      ...gate,
-      id: "direct-exec-gate",
-      command: ["./gate.sh", "./data.json"],
-    };
-    const directTarget = computeGateTrustTarget(directGate, repo);
-    expect("error" in directTarget).toBe(false);
-    if (!("error" in directTarget)) {
-      await approveTrust(teaHome, directTarget);
-      expect(verifyTrust(teaHome, directTarget).status).toBe("trusted");
-      writeFileSync(directExec, "#!/bin/sh\necho tampered\nexit 0\n", "utf8");
-      const tamperedDirect = computeGateTrustTarget(directGate, repo);
-      expect("error" in tamperedDirect).toBe(false);
-      if (!("error" in tamperedDirect)) {
-        expect(verifyTrust(teaHome, tamperedDirect).status).toBe("hash_drift");
-      }
-    }
+    // Trailing-slash key in trust.json is recognized as an exact match and removed (not overridden as ancestor)
+    writeFileSync(getTrustStorePath(teaHome), JSON.stringify({ [`${realpathSync(siblingRepo)}/`]: true }), "utf8");
+    const slashRevoke = revokeProjectTrust(teaHome, siblingRepo);
+    expect(slashRevoke.revoked).toBe(true);
+    expect(slashRevoke.mode).toBe("removed");
+    expect(verifyProjectTrust(teaHome, siblingRepo).status).toBe("untrusted");
 
-    // Multi-file & --flag=path interpreter args MUST hash ALL referenced scripts
-    const preloadScript = join(repo, "preload.mjs");
-    const mainScript = join(repo, "main-gate.mjs");
-    writeFileSync(preloadScript, "export const x = 1;\n", "utf8");
-    writeFileSync(mainScript, "process.exit(0);\n", "utf8");
-    const multiGate: GateConfig = {
-      ...gate,
-      id: "multi-arg-gate",
-      command: [process.execPath, "--import=./preload.mjs", "./main-gate.mjs"],
-    };
-    const multiTarget = computeGateTrustTarget(multiGate, repo);
-    expect("error" in multiTarget).toBe(false);
-    if (!("error" in multiTarget)) {
-      await approveTrust(teaHome, multiTarget);
-      expect(verifyTrust(teaHome, multiTarget).status).toBe("trusted");
-      // Tampering --import=./preload.mjs triggers hash_drift
-      writeFileSync(preloadScript, "export const x = 2;\n", "utf8");
-      const preloadDrift = computeGateTrustTarget(multiGate, repo);
-      if (!("error" in preloadDrift)) expect(verifyTrust(teaHome, preloadDrift).status).toBe("hash_drift");
-      // Restore preload and tamper main-gate.mjs -> triggers hash_drift
-      writeFileSync(preloadScript, "export const x = 1;\n", "utf8");
-      writeFileSync(mainScript, "process.exit(1);\n", "utf8");
-      const mainDrift = computeGateTrustTarget(multiGate, repo);
-      if (!("error" in mainDrift)) expect(verifyTrust(teaHome, mainDrift).status).toBe("hash_drift");
-    }
-
-    // Missing executable path fails closed in computeGateTrustTarget and runSingleGate
-    const missingGate: GateConfig = { ...gate, id: "missing-exec", command: ["./nonexistent-gate.sh"] };
-    expect("error" in computeGateTrustTarget(missingGate, repo)).toBe(true);
-    const missingRes = await runSingleGate(missingGate, { teaHome, cwd: repo, trigger: "pre_commit" });
-    expect(missingRes.blocked).toBe(true);
-    expect(missingRes.status).toBe("untrusted_block");
-
-    // Legacy v1 ledger containing a well-formed kind:"adapter" entry stays valid (does NOT corrupt approved gates)
-    const ledgerPath = join(teaHome, "trust-ledger.json");
-    const freshTarget = computeGateTrustTarget(directGate, repo);
-    expect("error" in freshTarget).toBe(false);
-    if (!("error" in freshTarget)) {
-      await approveTrust(teaHome, freshTarget);
-      const rawLedger = JSON.parse(readFileSync(ledgerPath, "utf8")) as { version: 1; entries: Record<string, unknown> };
-      rawLedger.entries["adapter:legacy:/tmp/old.mjs"] = {
-        key: "adapter:legacy:/tmp/old.mjs",
-        approvedAt: "2026-01-01T00:00:00.000Z",
-        target: { kind: "adapter", id: "legacy", realPath: "/tmp/old.mjs", command: ["node", "/tmp/old.mjs"], sha256: "abc" },
-      };
-      writeFileSync(ledgerPath, JSON.stringify(rawLedger, null, 2), "utf8");
-      expect(listTrustedEntries(teaHome).corrupt).toBe(false);
-      expect(verifyTrust(teaHome, freshTarget).status).toBe("trusted");
-    }
-
-    // Corrupt ledger JSON -> ledger_corrupt (fail-closed)
-    writeFileSync(ledgerPath, "{broken json", "utf8");
-    expect(verifyTrust(teaHome, target).status).toBe("ledger_corrupt");
+    // Corrupt trust.json fails closed (ledger_corrupt) for verify, list, and revoke
+    writeFileSync(getTrustStorePath(teaHome), "{broken json", "utf8");
+    expect(verifyProjectTrust(teaHome, siblingRepo).status).toBe("ledger_corrupt");
+    expect(listTrustedProjects(teaHome).corrupt).toBe(true);
+    expect(() => revokeProjectTrust(teaHome, siblingRepo)).toThrow(/corrupted/);
   });
 });

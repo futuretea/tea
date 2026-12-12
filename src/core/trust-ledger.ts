@@ -1,308 +1,190 @@
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
-import type { GateConfig } from "./config-schema.js";
-import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicWx } from "./fs-atomic.js";
+import { dirname, join, resolve } from "node:path";
+import { ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 
-export interface TrustFileDigest {
-  realPath: string;
-  sha256: string;
-}
-
-export type TrustTarget = {
-  kind: "gate";
-  id: string;
-  repoRealPath: string;
-  command: string[];
-  fileDigests?: TrustFileDigest[];
-  /** Legacy single-file fields kept optional for backward-compatible reading of v1 ledgers. */
-  scriptRealPath?: string;
-  sha256?: string;
-};
-
-export interface TrustLedgerEntry {
-  key: string;
-  target: TrustTarget;
-  approvedAt: string;
-}
-
-interface TrustLedgerFile {
-  version: 1;
-  entries: Record<string, TrustLedgerEntry>;
+export interface TrustProjectEntry {
+  path: string;
+  decision: boolean;
 }
 
 export interface TrustCheckResult {
-  status: "trusted" | "untrusted" | "hash_drift" | "ledger_corrupt" | "target_missing";
-  targetKey: string;
+  status: "trusted" | "untrusted" | "ledger_corrupt";
+  repoRealPath: string;
+  matchedPath?: string;
   displaySummary: string;
-  computedTarget?: TrustTarget;
   reason?: string;
+}
+
+export interface RevokeTrustResult {
+  revoked: boolean;
+  repoRealPath: string;
+  mode: "removed" | "overridden_untrusted" | "none";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function sha256File(filePath: string): string {
-  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+function stripBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
-function isRegularFile(filePath: string): boolean {
-  try {
-    return statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
+function normalizePathForCompare(targetPath: string): string {
+  const resolved = resolve(targetPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-function sameStringArray(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((item, idx) => item === b[idx]);
+function sameNormalizedPath(a: string, b: string): boolean {
+  return normalizePathForCompare(a) === normalizePathForCompare(b);
 }
 
-function getLedgerPath(teaHome: string): string {
-  return join(teaHome, "trust-ledger.json");
+export function getTrustStorePath(teaHome: string): string {
+  return join(resolve(teaHome), "trust.json");
 }
 
-export function getTrustTargetKey(target: TrustTarget): string {
-  return `gate:${target.repoRealPath}:${target.id}`;
-}
-
-export function formatTrustSummary(target: TrustTarget): string {
-  const digests = normalizeFileDigests(target);
-  const digestPart =
-    digests.length > 0 ? ` | files=[${digests.map((d) => `${d.realPath}@sha256:${d.sha256}`).join(", ")}]` : "";
-  return `gate ${target.id} | repo=${target.repoRealPath} | cmd=${JSON.stringify(target.command)}${digestPart}`;
-}
-
-function isValidFileDigest(value: unknown): value is TrustFileDigest {
-  return isRecord(value) && typeof value.realPath === "string" && typeof value.sha256 === "string";
-}
-
-function isLegacyAdapterTarget(value: unknown): boolean {
-  return (
-    isRecord(value) &&
-    value.kind === "adapter" &&
-    typeof value.id === "string" &&
-    typeof value.realPath === "string" &&
-    typeof value.sha256 === "string" &&
-    Array.isArray(value.command) &&
-    value.command.every((c) => typeof c === "string")
-  );
-}
-
-function isValidTrustTarget(value: unknown): value is TrustTarget {
-  if (!isRecord(value) || !Array.isArray(value.command) || !value.command.every((c) => typeof c === "string")) {
-    return false;
-  }
-  if (value.kind !== "gate") return false;
-  const validOpt =
-    (value.scriptRealPath === undefined || typeof value.scriptRealPath === "string") &&
-    (value.sha256 === undefined || typeof value.sha256 === "string") &&
-    (value.fileDigests === undefined || (Array.isArray(value.fileDigests) && value.fileDigests.every(isValidFileDigest)));
-  return typeof value.id === "string" && typeof value.repoRealPath === "string" && validOpt;
-}
-
-function normalizeFileDigests(target: TrustTarget): TrustFileDigest[] {
-  if (Array.isArray(target.fileDigests) && target.fileDigests.length > 0) {
-    return target.fileDigests;
-  }
-  if (target.scriptRealPath && target.sha256) {
-    return [{ realPath: target.scriptRealPath, sha256: target.sha256 }];
-  }
-  return [];
-}
-
-function readLedger(teaHome: string): { ledger: TrustLedgerFile; corrupt: boolean } {
-  const ledgerPath = getLedgerPath(teaHome);
-  if (!existsSync(ledgerPath)) {
-    return { ledger: { version: 1, entries: {} }, corrupt: false };
+function resolveCanonicalDir(dirPath: string): { path?: string; error?: string } {
+  const abs = resolve(dirPath);
+  if (!existsSync(abs)) {
+    return { error: `Project directory not found: ${abs}` };
   }
   try {
-    const parsed: unknown = JSON.parse(readFileSync(ledgerPath, "utf8"));
-    if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.entries)) {
-      return { ledger: { version: 1, entries: {} }, corrupt: true };
+    if (!statSync(abs).isDirectory()) {
+      return { error: `Project path is not a directory: ${abs}` };
     }
-    const entries: Record<string, TrustLedgerEntry> = {};
-    for (const [key, rawEntry] of Object.entries(parsed.entries)) {
-      if (!isRecord(rawEntry) || typeof rawEntry.key !== "string" || typeof rawEntry.approvedAt !== "string") {
-        return { ledger: { version: 1, entries: {} }, corrupt: true };
-      }
-      if (isLegacyAdapterTarget(rawEntry.target)) {
-        // Gracefully ignore well-formed legacy v1 adapter entries so existing gate approvals remain usable.
-        continue;
-      }
-      if (!isValidTrustTarget(rawEntry.target)) {
-        return { ledger: { version: 1, entries: {} }, corrupt: true };
-      }
-      entries[key] = { key: rawEntry.key, target: rawEntry.target, approvedAt: rawEntry.approvedAt };
-    }
-    return { ledger: { version: 1, entries }, corrupt: false };
-  } catch {
-    return { ledger: { version: 1, entries: {} }, corrupt: true };
-  }
-}
-
-function extractArgPathCandidate(arg: string): string | null {
-  if (!arg) return null;
-  if (arg.startsWith("-")) {
-    const eqIdx = arg.indexOf("=");
-    if (eqIdx > 0 && eqIdx + 1 < arg.length) {
-      return arg.slice(eqIdx + 1);
-    }
-    return null;
-  }
-  return arg;
-}
-
-function collectGateFilePaths(command: string[], cwd: string): { paths?: string[]; error?: string } {
-  const first = command[0];
-  if (!first) return { error: "Gate command is empty" };
-
-  const seen = new Set<string>();
-  if (first.includes("/") || first.includes("\\")) {
-    const resolvedFirst = resolve(cwd, first);
-    if (!isRegularFile(resolvedFirst)) {
-      return { error: `Gate executable path not found: ${resolvedFirst}` };
-    }
-    seen.add(realpathSync(resolvedFirst));
-  }
-
-  for (const arg of command.slice(1)) {
-    const candidateRaw = extractArgPathCandidate(arg);
-    if (!candidateRaw) continue;
-    const candidate = resolve(cwd, candidateRaw);
-    if (isRegularFile(candidate)) {
-      seen.add(realpathSync(candidate));
-    }
-  }
-
-  return { paths: [...seen].sort() };
-}
-
-export function computeGateTrustTarget(gate: GateConfig, cwd: string): TrustTarget | { error: string } {
-  if (!gate.command || gate.command.length === 0) {
-    return { error: `Gate '${gate.id}' has an empty command` };
-  }
-  try {
-    const repoRealPath = realpathSync(resolve(cwd));
-    const collected = collectGateFilePaths(gate.command, cwd);
-    if (collected.error) return { error: collected.error };
-    const fileDigests = (collected.paths ?? []).map((realPath) => ({
-      realPath,
-      sha256: sha256File(realPath),
-    }));
-    return {
-      kind: "gate",
-      id: gate.id,
-      repoRealPath,
-      command: [...gate.command],
-      ...(fileDigests.length > 0 ? { fileDigests } : {}),
-    };
+    return { path: realpathSync(abs) };
   } catch (err) {
-    return { error: `Failed to compute gate trust target: ${err instanceof Error ? err.message : String(err)}` };
+    return { error: `Failed to resolve project directory '${abs}': ${err instanceof Error ? err.message : String(err)}` };
   }
 }
 
-function targetsMatch(stored: TrustTarget, current: TrustTarget): boolean {
-  if (stored.kind !== current.kind || stored.id !== current.id) return false;
-  if (stored.repoRealPath !== current.repoRealPath) return false;
-  if (!sameStringArray(stored.command, current.command)) return false;
-  const storedDigests = normalizeFileDigests(stored);
-  const currentDigests = normalizeFileDigests(current);
-  if (storedDigests.length !== currentDigests.length) return false;
-  return storedDigests.every(
-    (entry, idx) =>
-      entry.realPath === currentDigests[idx]?.realPath && entry.sha256 === currentDigests[idx]?.sha256,
-  );
+export function listTrustedProjects(teaHome: string): { entries: TrustProjectEntry[]; corrupt: boolean } {
+  const trustPath = getTrustStorePath(teaHome);
+  if (!existsSync(trustPath)) {
+    return { entries: [], corrupt: false };
+  }
+  try {
+    const parsed: unknown = JSON.parse(stripBom(readFileSync(trustPath, "utf8")));
+    if (!isRecord(parsed)) {
+      return { entries: [], corrupt: true };
+    }
+    const entries: TrustProjectEntry[] = [];
+    for (const key of Object.keys(parsed).sort()) {
+      const value = parsed[key];
+      if (value !== true && value !== false && value !== null) {
+        return { entries: [], corrupt: true };
+      }
+      if (typeof value === "boolean") {
+        entries.push({ path: key, decision: value });
+      }
+    }
+    return { entries, corrupt: false };
+  } catch {
+    return { entries: [], corrupt: true };
+  }
 }
 
-export function verifyTrust(teaHome: string, target: TrustTarget): TrustCheckResult {
-  const targetKey = getTrustTargetKey(target);
-  const displaySummary = formatTrustSummary(target);
-  const { ledger, corrupt } = readLedger(teaHome);
-
-  if (corrupt) {
-    return {
-      status: "ledger_corrupt",
-      targetKey,
-      displaySummary,
-      computedTarget: target,
-      reason: `Trust ledger at ${getLedgerPath(teaHome)} is corrupted; refusing to execute (fail-closed).`,
-    };
-  }
-  const entry = ledger.entries[targetKey];
-  if (!entry) {
+export function verifyProjectTrust(teaHome: string, cwd: string): TrustCheckResult {
+  const resolved = resolveCanonicalDir(cwd);
+  if (resolved.error || !resolved.path) {
+    const fallback = resolve(cwd);
     return {
       status: "untrusted",
-      targetKey,
-      displaySummary,
-      computedTarget: target,
-      reason: `Target is not approved in trust ledger. Run 'tea trust approve' to review and trust: ${displaySummary}`,
+      repoRealPath: fallback,
+      displaySummary: `project ${fallback}`,
+      reason: resolved.error ?? `Project directory could not be resolved: ${fallback}`,
     };
   }
-  if (!targetsMatch(entry.target, target)) {
+
+  const repoRealPath = resolved.path;
+  const displaySummary = `project ${repoRealPath}`;
+  const trustPath = getTrustStorePath(teaHome);
+  if (!existsSync(trustPath)) {
     return {
-      status: "hash_drift",
-      targetKey,
+      status: "untrusted",
+      repoRealPath,
       displaySummary,
-      computedTarget: target,
-      reason: `Trust drift detected for '${target.id}' (script SHA-256 or command changed). Re-approval required.`,
+      reason: `Project path is not trusted. Run 'tea trust approve' in ${repoRealPath} (or trust this folder in Pi).`,
     };
   }
-  return { status: "trusted", targetKey, displaySummary, computedTarget: target };
-}
 
-export async function approveTrust(teaHome: string, target: TrustTarget): Promise<void> {
-  const ledgerPath = getLedgerPath(teaHome);
-  createIfMissingAtomicWx(ledgerPath, `${JSON.stringify({ version: 1, entries: {} }, null, 2)}\n`);
-  const release = await acquireFileLockWithBackoff(ledgerPath, 20);
   try {
-    const { ledger, corrupt } = readLedger(teaHome);
-    if (corrupt) {
-      throw new Error(`Cannot approve trust while ledger at ${ledgerPath} is corrupted. Fix or remove it first.`);
+    const entry = new ProjectTrustStore(teaHome).getEntry(repoRealPath);
+    if (entry?.decision === true) {
+      return {
+        status: "trusted",
+        repoRealPath,
+        matchedPath: entry.path,
+        displaySummary,
+      };
     }
-    const key = getTrustTargetKey(target);
-    ledger.entries[key] = { key, target, approvedAt: new Date().toISOString() };
-    atomicWriteJsonFile(ledgerPath, ledger);
-  } finally {
-    release();
+    return {
+      status: "untrusted",
+      repoRealPath,
+      matchedPath: entry?.path,
+      displaySummary,
+      reason:
+        entry?.decision === false
+          ? `Project path is explicitly marked untrusted (${entry.path}). Run 'tea trust approve' to trust it.`
+          : `Project path is not trusted. Run 'tea trust approve' in ${repoRealPath} (or trust this folder in Pi).`,
+    };
+  } catch (err) {
+    return {
+      status: "ledger_corrupt",
+      repoRealPath,
+      displaySummary,
+      reason: `Trust store at ${trustPath} is corrupted (${err instanceof Error ? err.message : String(err)}); refusing to execute (fail-closed).`,
+    };
   }
 }
 
-export async function revokeTrust(teaHome: string, keyOrPath: string, cwd: string = process.cwd()): Promise<boolean> {
-  const ledgerPath = getLedgerPath(teaHome);
-  if (!existsSync(ledgerPath)) return false;
-  const release = await acquireFileLockWithBackoff(ledgerPath, 20);
-  try {
-    const { ledger, corrupt } = readLedger(teaHome);
-    if (corrupt) {
-      throw new Error(`Cannot revoke trust while ledger at ${ledgerPath} is corrupted.`);
-    }
-    let resolvedCandidate: string | null = null;
-    try {
-      resolvedCandidate = realpathSync(resolve(cwd, keyOrPath));
-    } catch {
-      resolvedCandidate = null;
-    }
-    let removed = false;
-    for (const [key, entry] of Object.entries(ledger.entries)) {
-      const digests = normalizeFileDigests(entry.target);
-      const pathMatch = digests.some(
-        (d) => d.realPath === keyOrPath || (resolvedCandidate !== null && d.realPath === resolvedCandidate),
-      );
-      if (key === keyOrPath || entry.target.id === keyOrPath || pathMatch) {
-        delete ledger.entries[key];
-        removed = true;
-      }
-    }
-    if (removed) atomicWriteJsonFile(ledgerPath, ledger);
-    return removed;
-  } finally {
-    release();
+export function approveProjectTrust(teaHome: string, dirPath: string): { repoRealPath: string } {
+  const resolved = resolveCanonicalDir(dirPath);
+  if (resolved.error || !resolved.path) {
+    throw new Error(resolved.error ?? `Invalid project directory: ${dirPath}`);
   }
+  new ProjectTrustStore(teaHome).set(resolved.path, true);
+  return { repoRealPath: resolved.path };
 }
 
-export function listTrustedEntries(teaHome: string): { entries: TrustLedgerEntry[]; corrupt: boolean } {
-  const { ledger, corrupt } = readLedger(teaHome);
-  return { entries: Object.values(ledger.entries), corrupt };
+export function revokeProjectTrust(teaHome: string, dirPath: string): RevokeTrustResult {
+  const existingDir = resolveCanonicalDir(dirPath);
+  const repoRealPath = existingDir.path ?? resolve(dirPath);
+  const trustPath = getTrustStorePath(teaHome);
+
+  if (!existsSync(trustPath)) {
+    if (existingDir.error) {
+      throw new Error(existingDir.error);
+    }
+    return { revoked: false, repoRealPath, mode: "none" };
+  }
+
+  const { entries, corrupt } = listTrustedProjects(teaHome);
+  if (corrupt) {
+    throw new Error(`Cannot revoke trust while trust store at ${trustPath} is corrupted. Fix or remove it first.`);
+  }
+
+  const store = new ProjectTrustStore(teaHome);
+  const exactEntry = entries.find((e) => sameNormalizedPath(e.path, repoRealPath));
+  if (exactEntry?.decision === true) {
+    const parent = dirname(repoRealPath);
+    const hasTrustedAncestor = parent !== repoRealPath && store.getEntry(parent)?.decision === true;
+    if (hasTrustedAncestor) {
+      store.set(repoRealPath, false);
+      return { revoked: true, repoRealPath, mode: "overridden_untrusted" };
+    }
+    store.set(exactEntry.path, null);
+    return { revoked: true, repoRealPath, mode: "removed" };
+  }
+
+  if (existingDir.error || !existingDir.path) {
+    throw new Error(existingDir.error ?? `Invalid project directory: ${dirPath}`);
+  }
+
+  const inherited = store.getEntry(repoRealPath);
+  if (inherited?.decision === true) {
+    store.set(repoRealPath, false);
+    return { revoked: true, repoRealPath, mode: "overridden_untrusted" };
+  }
+
+  return { revoked: false, repoRealPath, mode: "none" };
 }

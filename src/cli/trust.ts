@@ -1,12 +1,70 @@
+import { resolve } from "node:path";
 import { resolveEffectiveConfig, resolveTeaHome } from "../core/config-layers.js";
 import {
-  approveTrust,
-  computeGateTrustTarget,
-  formatTrustSummary,
-  listTrustedEntries,
-  revokeTrust,
-  verifyTrust,
+  approveProjectTrust,
+  getTrustStorePath,
+  listTrustedProjects,
+  revokeProjectTrust,
+  verifyProjectTrust,
 } from "../core/trust-ledger.js";
+
+function handleTrustList(teaHome: string, cwd: string, env: NodeJS.ProcessEnv): number {
+  const { entries, corrupt } = listTrustedProjects(teaHome);
+  if (corrupt) {
+    process.stderr.write(`[tea trust] Trust store at ${getTrustStorePath(teaHome)} is corrupted.\n`);
+    return 1;
+  }
+  if (entries.length === 0) {
+    process.stdout.write(`[tea trust] No project trust entries in ${getTrustStorePath(teaHome)}.\n`);
+  } else {
+    for (const entry of entries) {
+      process.stdout.write(`- [${entry.decision ? "trusted" : "untrusted"}] ${entry.path}\n`);
+    }
+  }
+
+  const { effective } = resolveEffectiveConfig(teaHome, cwd, env);
+  const repoGates = effective.gates.filter((g) => g.requiresTrust);
+  if (repoGates.length > 0) {
+    const check = verifyProjectTrust(teaHome, cwd);
+    if (check.status !== "trusted") {
+      const ids = repoGates.map((g) => g.id).join(", ");
+      process.stdout.write(`[pending] ${check.status}: ${check.displaySummary} (repo gates: ${ids})\n`);
+    }
+  }
+  return 0;
+}
+
+function handleTrustApprove(teaHome: string, rawPath: string | undefined, cwd: string): number {
+  const targetDir = rawPath ? resolve(cwd, rawPath) : cwd;
+  try {
+    const { repoRealPath } = approveProjectTrust(teaHome, targetDir);
+    process.stdout.write(`[tea trust] Approved project: ${repoRealPath}\n`);
+    return 0;
+  } catch (err) {
+    process.stderr.write(`[tea trust] ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
+
+function handleTrustRevoke(teaHome: string, rawPath: string | undefined, cwd: string): number {
+  const targetDir = rawPath ? resolve(cwd, rawPath) : cwd;
+  try {
+    const result = revokeProjectTrust(teaHome, targetDir);
+    if (result.revoked) {
+      const detail =
+        result.mode === "overridden_untrusted"
+          ? "marked untrusted (overrides trusted ancestor)"
+          : "removed from trust store";
+      process.stdout.write(`[tea trust] Revoked project trust for '${result.repoRealPath}' (${detail}).\n`);
+      return 0;
+    }
+    process.stdout.write(`[tea trust] No active trust entry found for '${result.repoRealPath}'.\n`);
+    return 1;
+  } catch (err) {
+    process.stderr.write(`[tea trust] ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
 
 export async function runTrustCommand(
   args: readonly string[],
@@ -15,72 +73,12 @@ export async function runTrustCommand(
 ): Promise<number> {
   const teaHome = resolveTeaHome(env);
   const sub = args[0] ?? "list";
+  const rawPath = args[1]?.trim();
 
-  if (sub === "list") {
-    const { entries, corrupt } = listTrustedEntries(teaHome);
-    if (corrupt) {
-      process.stderr.write(`[tea trust] Trust ledger at ${teaHome}/trust-ledger.json is corrupted.\n`);
-      return 1;
-    }
-    if (entries.length === 0) {
-      process.stdout.write(`[tea trust] No approved trust entries.\n`);
-    } else {
-      for (const entry of entries) {
-        process.stdout.write(`- ${entry.key}\n  ${formatTrustSummary(entry.target)} (approved ${entry.approvedAt})\n`);
-      }
-    }
+  if (sub === "list" && args.length <= 1) return handleTrustList(teaHome, cwd, env);
+  if (sub === "approve" && args.length <= 2) return handleTrustApprove(teaHome, rawPath, cwd);
+  if (sub === "revoke" && args.length <= 2) return handleTrustRevoke(teaHome, rawPath, cwd);
 
-    const { effective } = resolveEffectiveConfig(teaHome, cwd, env);
-    for (const gate of effective.gates) {
-      if (!gate.requiresTrust) continue;
-      const target = computeGateTrustTarget(gate, cwd);
-      if (!("error" in target)) {
-        const check = verifyTrust(teaHome, target);
-        if (check.status !== "trusted") {
-          process.stdout.write(`[pending] ${check.status}: ${check.displaySummary}\n`);
-        }
-      }
-    }
-    return 0;
-  }
-
-  if (sub === "approve") {
-    const id = args[1]?.trim();
-    if (!id) {
-      process.stderr.write("Usage: tea trust approve <gate-id>\n");
-      return 1;
-    }
-    const { effective } = resolveEffectiveConfig(teaHome, cwd, env);
-    const gate = effective.gates.find((g) => g.id === id && g.requiresTrust);
-    if (gate) {
-      const target = computeGateTrustTarget(gate, cwd);
-      if ("error" in target) {
-        process.stderr.write(`[tea trust] ${target.error}\n`);
-        return 1;
-      }
-      await approveTrust(teaHome, target);
-      process.stdout.write(`[tea trust] Approved: ${formatTrustSummary(target)}\n`);
-      return 0;
-    }
-    process.stderr.write(`[tea trust] No trust-requiring project gate found with id '${id}' in ${cwd}.\n`);
-    return 1;
-  }
-
-  if (sub === "revoke") {
-    const target = args[1]?.trim();
-    if (!target) {
-      process.stderr.write("Usage: tea trust revoke <key|id|script-path>\n");
-      return 1;
-    }
-    const removed = await revokeTrust(teaHome, target, cwd);
-    if (removed) {
-      process.stdout.write(`[tea trust] Revoked trust for '${target}'.\n`);
-      return 0;
-    }
-    process.stderr.write(`[tea trust] No matching trust entry found for '${target}'.\n`);
-    return 1;
-  }
-
-  process.stderr.write("Usage: tea trust <list|approve <id>|revoke <key|id|path>>\n");
+  process.stderr.write("Usage: tea trust <list|approve [path]|revoke [path]>\n");
   return 1;
 }

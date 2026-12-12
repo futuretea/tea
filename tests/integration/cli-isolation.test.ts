@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -154,7 +154,7 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(authOut.agentDir).toBe(teaHome);
     expect(authOut.argv).toEqual(["auth", "status"]);
 
-    // tea trust approve / list / revoke for repo-scoped project gate
+    // tea trust list (pending) -> approve -> list (trusted) -> revoke for repo-scoped project gate
     const gateScript = join(repo, "sample-gate.mjs");
     writeFileSync(gateScript, `process.exit(0);\n`, "utf8");
     mkdirSync(join(repo, ".tea"), { recursive: true });
@@ -166,25 +166,39 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
       "utf8",
     );
 
-    const approveRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "approve", "sample-gate"], {
+    const pendingRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "list"], { cwd: repo, env, encoding: "utf8" });
+    expect(pendingRes.status).toBe(0);
+    expect(pendingRes.stdout).toContain("[pending] untrusted");
+    expect(pendingRes.stdout).toContain("sample-gate");
+
+    const approveRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "approve"], {
       cwd: repo,
       env,
       encoding: "utf8",
     });
     expect(approveRes.status).toBe(0);
-    expect(approveRes.stdout).toContain("Approved:");
+    expect(approveRes.stdout).toContain("Approved project:");
 
     const listRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "list"], { cwd: repo, env, encoding: "utf8" });
     expect(listRes.status).toBe(0);
-    expect(listRes.stdout).toContain("sample-gate");
+    expect(listRes.stdout).toContain(`[trusted] ${realpathSync(repo)}`);
+    expect(listRes.stdout).not.toContain("[pending]");
 
-    const revokeRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "revoke", "sample-gate"], {
+    const revokeRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "revoke"], {
       cwd: repo,
       env,
       encoding: "utf8",
     });
     expect(revokeRes.status).toBe(0);
-    expect(revokeRes.stdout).toContain("Revoked");
+    expect(revokeRes.stdout).toContain("Revoked project trust");
+
+    const extraArgRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "approve", repo, "extra"], {
+      cwd: repo,
+      env,
+      encoding: "utf8",
+    });
+    expect(extraArgRes.status).toBe(1);
+    expect(extraArgRes.stderr).toContain("Usage: tea trust");
   });
 
   it("loads bundled Tea, pi-btw, and @narumitw/pi-plan-mode extensions cleanly together in Pi 1.9.1 without errors", async () => {

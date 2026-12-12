@@ -21,7 +21,7 @@
 
 - **Architecture & complexity gate**: `tea-guard check --format agent` exits `0` (layer isolation `cli/extensions -> core`, zero file cycles, `fs-atomic-lock` primitive compliance, file/function size & complexity limits).
 - **Build, types, unit/integration & offline Pi self-check**: `pnpm build && pnpm run typecheck && pnpm test && pnpm run self-check` all pass.
-- **Contract sync check**: Any change to module layers, config sanitization, trust ledger, guardrails, subagent policy, or Pi launcher boundaries updates `CONTRACT.md` in the same change.
+- **Contract sync check**: Any change to module layers, config sanitization, project trust store, guardrails, subagent policy, or Pi launcher boundaries updates `CONTRACT.md` in the same change.
 - **Release & open-source hygiene pass** (mandatory for `package.json`, `.github/workflows/**`, `README.md`, or publish changes):
   - Independent read-only review required before publishing.
   - `npm pack --dry-run` confirms no `.map`, `tests/`, `scripts/`, `.github/`, contract files, or dotfiles enter the tarball.
@@ -29,7 +29,7 @@
 
 ## Severity Calibration (Deltas vs Generic P0/P1/P2)
 
-- **P0 (Blocker)**: Any Layer 4 privilege escalation or monotonic guardrail weakening; Trust Ledger bypass; subagent capability/model fail-open; prompt clobbering via `before_agent_start` `return { systemPrompt }` or `forceSystemPrompt`; secret, private path, or private repo reference leaking into tracked files or npm tarballs; publish workflow capable of pushing untagged branches or prereleases to npm `latest`.
+- **P0 (Blocker)**: Any Layer 4 privilege escalation or monotonic guardrail weakening; Project Trust bypass; subagent capability/model fail-open; prompt clobbering via `before_agent_start` `return { systemPrompt }` or `forceSystemPrompt`; secret, private path, or private repo reference leaking into tracked files or npm tarballs; publish workflow capable of pushing untagged branches or prereleases to npm `latest`.
 - **P1 (Significant)**: Breaking idempotency across `/reload`; `git commit` auth/gate/token ordering regression; shell parser false positives on common read-only commands (`git diff`, `grep`, `>> /dev/null`); `tea-guard` boundary/complexity violation; `CONTRACT.md` drift after boundary/primitive edits.
 - **P2 (Deferrable)**: Optional CI action SHA pinning; tarball size optimizations that do not affect correctness or leaks; non-normative doc wording.
 

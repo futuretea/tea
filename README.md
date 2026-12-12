@@ -2,7 +2,7 @@
 
 Open-source CLI wrapper and extension kit built on top of [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`1.9.1`, never patched or forked).
 
-`tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Read-only guard, Git write auth, secret drop, protected paths), a generic external Gate CLI engine with SHA-256 project-gate trust verification, role-capable isolated subagents (single + parallel read-only) with per-role model and effort overrides, plus bundled `/btw` side conversations and `/plan` collaborative planning.
+`tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Read-only guard, Git write auth, secret drop, protected paths), a generic external Gate CLI engine backed by Pi's native project-path trust store, role-capable isolated subagents (single + parallel read-only) with per-role model and effort overrides, plus bundled `/btw` side conversations and `/plan` collaborative planning.
 
 ## Requirements
 
@@ -44,7 +44,7 @@ tea init --import-pi-auth
 # Authenticate a provider (or launch `tea` and run `/login` interactively)
 tea auth login <provider> [--api-key]
 
-# Verify environment, Pi runtime, profile, gates, mounts, and trust ledger
+# Verify environment, Pi runtime, profile, gates, mounts, and project trust
 tea doctor
 
 # Pass through directly to Pi (100% compatible with Pi flags & subcommands)
@@ -71,7 +71,7 @@ Configuration layers merge in ascending priority:
 
 Security sanitization on Layer 4 (`<repo>/.tea/config.json`):
 - Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
-- Repository `gates[]` and `protectedPaths[]` are strictly monotonic: they cannot disable or weaken higher-trust rules declared in Layers 1–3. Any new or command-modified repository gate is flagged `requiresTrust: true` and blocked until approved via `tea trust approve <id>`.
+- Repository `gates[]` and `protectedPaths[]` are strictly monotonic: they cannot disable or weaken higher-trust rules declared in Layers 1–3. Any new or command-modified repository gate is flagged `requiresTrust: true` and blocked until the project path is trusted via `tea trust approve` (or Pi's project trust prompt).
 
 ## Public Extension Contracts
 
@@ -130,14 +130,14 @@ In-session commands:
 - `/git-allow [--once|status|clear]` — authorize one Git write operation
 - `/gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]]` — run gates or issue a single-use audited bypass
 
-### 3. Project Gate Trust Ledger
+### 3. Project Trust (`<TEA_HOME>/trust.json`)
 
-Before any repository-declared custom gate executes, `tea` verifies its canonical repo path, command argv, and script SHA-256 against `<TEA_HOME>/trust-ledger.json` (fail-closed on missing entry, 1-byte drift, symlink swap, or corrupt ledger):
+Before any repository-declared custom gate executes, `tea` verifies that the repository path (or a trusted ancestor folder) is explicitly approved in Pi's native `ProjectTrustStore` (`<TEA_HOME>/trust.json`, fail-closed on missing/untrusted entries or corrupt store). Projects already trusted in Pi's TUI are honored automatically; editing gate scripts inside a trusted repo does not require re-approval:
 
 ```bash
 tea trust list
-tea trust approve <gate-id>
-tea trust revoke <key-or-id-or-path>
+tea trust approve [path]
+tea trust revoke [path]
 ```
 
 ### 4. Isolated Role-Capable Subagents

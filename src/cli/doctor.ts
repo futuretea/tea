@@ -9,11 +9,7 @@ import {
   type SubagentEffort,
 } from "../core/config-layers.js";
 import { type SkillBudgetReport, resolveExternalMounts } from "../core/mounts.js";
-import {
-  computeGateTrustTarget,
-  listTrustedEntries,
-  verifyTrust,
-} from "../core/trust-ledger.js";
+import { listTrustedProjects, verifyProjectTrust } from "../core/trust-ledger.js";
 import { resolvePiExecutable } from "./pi-runner.js";
 
 export interface DoctorReport {
@@ -73,6 +69,25 @@ function probeBinaryOnPath(bin: string, cwd: string, env: NodeJS.ProcessEnv): bo
   return probe.status === 0;
 }
 
+function buildGateReports(
+  gates: ReturnType<typeof resolveEffectiveConfig>["effective"]["gates"],
+  teaHome: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): DoctorReport["gates"] {
+  const projectTrustStatus = gates.some((g) => g.requiresTrust)
+    ? verifyProjectTrust(teaHome, cwd).status
+    : undefined;
+  return gates.map((gate) => ({
+    id: gate.id,
+    enabled: gate.enabled,
+    onMissing: gate.onMissing,
+    requiresTrust: gate.requiresTrust,
+    trustStatus: gate.requiresTrust ? projectTrustStatus : undefined,
+    binaryFound: probeBinaryOnPath(gate.command[0] ?? "", cwd, env),
+  }));
+}
+
 export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.env): DoctorReport {
   const teaHome = resolveTeaHome(env);
   const nodeVersion = process.versions.node;
@@ -98,24 +113,8 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
     undefined,
     effective.mounts.packs,
   );
-  const ledgerInfo = listTrustedEntries(teaHome);
-
-  const gates = effective.gates.map((gate) => {
-    const bin = gate.command[0] ?? "";
-    let trustStatus: string | undefined;
-    if (gate.requiresTrust) {
-      const target = computeGateTrustTarget(gate, cwd);
-      trustStatus = "error" in target ? `error(${target.error})` : verifyTrust(teaHome, target).status;
-    }
-    return {
-      id: gate.id,
-      enabled: gate.enabled,
-      onMissing: gate.onMissing,
-      requiresTrust: gate.requiresTrust,
-      trustStatus,
-      binaryFound: probeBinaryOnPath(bin, cwd, env),
-    };
-  });
+  const ledgerInfo = listTrustedProjects(teaHome);
+  const gates = buildGateReports(effective.gates, teaHome, cwd, env);
 
   const ok = nodeOk && piOk && !ledgerInfo.corrupt;
   return {
@@ -150,7 +149,10 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
       protectedPathsCount: effective.guardrails.protectedPaths?.length ?? 0,
     },
     gates,
-    trustLedger: { entriesCount: ledgerInfo.entries.length, corrupt: ledgerInfo.corrupt },
+    trustLedger: {
+      entriesCount: ledgerInfo.entries.filter((e) => e.decision).length,
+      corrupt: ledgerInfo.corrupt,
+    },
   };
 }
 

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import type { GateConfig, GateTrigger } from "./config-layers.js";
-import { type TrustCheckResult, computeGateTrustTarget, verifyTrust } from "./trust-ledger.js";
+import { type TrustCheckResult, verifyProjectTrust } from "./trust-ledger.js";
 
 export type GateStatus =
   | "passed"
@@ -124,19 +124,7 @@ export async function runSingleGate(gate: GateConfig, ctx: GateRunContext): Prom
   const start = Date.now();
 
   if (gate.requiresTrust) {
-    const target = computeGateTrustTarget(gate, ctx.cwd);
-    if ("error" in target) {
-      return {
-        gateId: gate.id,
-        status: "untrusted_block",
-        blocked: true,
-        exitCode: null,
-        summary: `Untrusted project gate '${gate.id}' blocked: ${target.error}`,
-        output: target.error,
-        durationMs: Date.now() - start,
-      };
-    }
-    const trustCheck = verifyTrust(ctx.teaHome, target);
+    const trustCheck = verifyProjectTrust(ctx.teaHome, ctx.cwd);
     if (trustCheck.status !== "trusted") {
       return {
         gateId: gate.id,
