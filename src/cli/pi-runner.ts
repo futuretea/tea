@@ -94,12 +94,24 @@ export function resolveBundledPlanExtensionEntry(): string | undefined {
   }
 }
 
+export function resolveBundledGoalExtensionEntry(): string | undefined {
+  try {
+    const pkgJsonPath = requireFromHere.resolve("@narumitw/pi-goal/package.json");
+    const entry = join(dirname(pkgJsonPath), "dist", "index.ts");
+    return existsSync(entry) ? entry : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function resolveBuiltinExtensionEntries(): string[] {
   const entries = [resolveBuiltinExtensionEntry()];
   const btwEntry = resolveBundledBtwExtensionEntry();
   if (btwEntry) entries.push(btwEntry);
   const planEntry = resolveBundledPlanExtensionEntry();
   if (planEntry) entries.push(planEntry);
+  const goalEntry = resolveBundledGoalExtensionEntry();
+  if (goalEntry) entries.push(goalEntry);
   return entries;
 }
 

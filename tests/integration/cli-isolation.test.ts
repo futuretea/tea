@@ -8,6 +8,7 @@ import {
   buildPiChildEnv,
   formatTeaResumeCommand,
   resolveBundledBtwExtensionEntry,
+  resolveBundledGoalExtensionEntry,
   resolveBundledPlanExtensionEntry,
   resolveBuiltinExtensionEntries,
   shouldInjectBuiltinExtension,
@@ -135,7 +136,7 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
 
     const env = { ...process.env, HOME: fakeHome, TEA_HOME: teaHome, TEA_PI_BIN: fakePi };
 
-    // Session args get -e <tea-ext>, -e <pi-btw/extensions/btw.ts>, and -e <@narumitw/pi-plan-mode/dist/index.ts>
+    // Session args get -e <tea-ext>, -e <pi-btw>, -e <@narumitw/pi-plan-mode>, and -e <@narumitw/pi-goal>
     const sessionRun = spawnSync(process.execPath, [CLI_ENTRY, "-p", "hi"], { cwd: repo, env, encoding: "utf8" });
     expect(sessionRun.status).toBe(0);
     const sessionOut = JSON.parse(sessionRun.stdout) as { agentDir: string; argv: string[] };
@@ -146,7 +147,9 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(sessionOut.argv[3]).toMatch(/pi-btw\/extensions\/btw\.ts$/);
     expect(sessionOut.argv[4]).toBe("-e");
     expect(sessionOut.argv[5]).toMatch(/@narumitw\/pi-plan-mode\/dist\/index\.ts$/);
-    expect(sessionOut.argv.slice(6)).toEqual(["-p", "hi"]);
+    expect(sessionOut.argv[6]).toBe("-e");
+    expect(sessionOut.argv[7]).toMatch(/@narumitw\/pi-goal\/dist\/index\.ts$/);
+    expect(sessionOut.argv.slice(8)).toEqual(["-p", "hi"]);
 
     // Built-in subcommand skips -e
     const authRun = spawnSync(process.execPath, [CLI_ENTRY, "auth", "status"], { cwd: repo, env, encoding: "utf8" });
@@ -202,7 +205,7 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(extraArgRes.stderr).toContain("Usage: tea trust");
   });
 
-  it("loads bundled Tea, pi-btw, and @narumitw/pi-plan-mode extensions cleanly together in Pi 1.9.1 without errors", async () => {
+  it("loads bundled Tea, pi-btw, @narumitw/pi-plan-mode, and @narumitw/pi-goal extensions cleanly together in Pi 1.9.1 without errors", async () => {
     const btwEntry = resolveBundledBtwExtensionEntry();
     expect(btwEntry).toBeDefined();
     expect(btwEntry).toMatch(/pi-btw\/extensions\/btw\.ts$/);
@@ -210,6 +213,10 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     const planEntry = resolveBundledPlanExtensionEntry();
     expect(planEntry).toBeDefined();
     expect(planEntry).toMatch(/@narumitw\/pi-plan-mode\/dist\/index\.ts$/);
+
+    const goalEntry = resolveBundledGoalExtensionEntry();
+    expect(goalEntry).toBeDefined();
+    expect(goalEntry).toMatch(/@narumitw\/pi-goal\/dist\/index\.ts$/);
 
     const teaHome = makeTempDir("tea-bundled-load-home-");
     const repo = makeTempDir("tea-bundled-load-repo-");
@@ -239,6 +246,9 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(commandNames.has("btw:ask")).toBe(true);
     expect(commandNames.has("btw:tangent")).toBe(true);
     expect(commandNames.has("plan")).toBe(true);
+    expect(commandNames.has("goal")).toBe(true);
+    expect(commandNames.has("clear")).toBe(true);
+    expect(commandNames.has("effort")).toBe(true);
     expect(commandNames.has("readonly")).toBe(true);
     expect(commandNames.has("gate")).toBe(true);
     expect(commandNames.has("git-allow")).toBe(true);
@@ -253,6 +263,8 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(reloadedCommands.has("btw")).toBe(true);
     expect(reloadedCommands.has("btw:ask")).toBe(true);
     expect(reloadedCommands.has("plan")).toBe(true);
+    expect(reloadedCommands.has("goal")).toBe(true);
+    expect(reloadedCommands.has("clear")).toBe(true);
     expect(reloadedCommands.has("readonly")).toBe(true);
     expect(reloadedCommands.has("subagent")).toBe(true);
     expect(reloadedCommands.has("effort")).toBe(true);

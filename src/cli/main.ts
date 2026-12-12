@@ -25,7 +25,7 @@ const TEA_MAIN_HELP = [
   "  /effort [<level>|status]                Switch main session reasoning effort (alias for /thinking)",
   "  /subagent [history|resume|list|help]    Inspect, resume, or run isolated subagents",
   "  /subagent-model, /subagent-effort       Switch subagent model/effort for this session",
-  "  /plan, /btw:ask                         Bundled collaborative plan mode & read-only side chat",
+  "  /plan, /goal, /btw:ask                  Bundled plan mode, autonomous /goal & read-only side chat",
   "",
   "Environment variables:",
   "  TEA_HOME      Override profile directory (default ~/.tea)",
