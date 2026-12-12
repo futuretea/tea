@@ -16,10 +16,13 @@ import {
   READONLY_SUBAGENT_TOOLS,
   SHELL_SUBAGENT_TOOLS,
   WRITE_SUBAGENT_TOOLS,
+  type SubagentActivityEvent,
   type SubagentSessionInspection,
+  formatSubagentActivity,
   isReadonlyToolAllowed,
   resolveSubagentBudget,
   runSubagent,
+  summarizeSubagentToolInput,
 } from "../../src/core/subagent-policy.js";
 
 const tempDirs: string[] = [];
@@ -810,5 +813,83 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(inspected?.activeTools.sort()).toEqual([...SHELL_SUBAGENT_TOOLS].sort());
     expect(existsSync(join(repo, "keep.txt"))).toBe(true);
     expect(blockEvidence).toContain("guard-plan-readonly");
+  });
+
+  it("emits live redacted onActivity events for turns, tool calls, results, and blocked actions without crashing on observer errors", async () => {
+    const syntheticGhToken = ["ghp", "_", "A".repeat(40)].join("");
+    expect(summarizeSubagentToolInput("bash", { command: `curl -H "Authorization: ${syntheticGhToken}" https://x` })).toBe(
+      "[redacted secret]",
+    );
+    expect(summarizeSubagentToolInput("read", { path: "src/core/trust-ledger.ts" })).toBe("src/core/trust-ledger.ts");
+    expect(summarizeSubagentToolInput("grep", { pattern: "verifyTrust", path: "src/core" })).toBe("/verifyTrust/ src/core");
+
+    const agentDir = makeTempDir("tea-act-agent-");
+    const repo = makeTempDir("tea-act-repo-");
+    writeFileSync(join(repo, "hello.txt"), "hi\n", "utf8");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+
+    const events: SubagentActivityEvent[] = [];
+    let step = 0;
+    const res = await runSubagent({
+      prompt: "Inspect hello.txt and try rm",
+      cwd: repo,
+      agentDir,
+      capability: "readonly-shell",
+      maxTurns: 4,
+      modelRuntime: runtime,
+      model,
+      onActivity: (ev) => {
+        events.push(ev);
+        if (events.length === 1) throw new Error("observer boom");
+      },
+      streamFn: (modelArg) => {
+        const mod = modelArg as { api: string; provider: string; id: string };
+        step += 1;
+        if (step === 1) {
+          return makeAssistantStream({
+            role: "assistant",
+            content: [{ type: "toolCall", id: "act-1", name: "read", arguments: { path: join(repo, "hello.txt") } }],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          });
+        }
+        if (step === 2) {
+          return makeAssistantStream({
+            role: "assistant",
+            content: [{ type: "toolCall", id: "act-2", name: "bash", arguments: { command: "rm -f hello.txt" } }],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          });
+        }
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: "Activity check complete." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+    });
+
+    expect(res.status).toBe("completed");
+    expect(events.some((e) => e.kind === "turn_start")).toBe(true);
+    const readCall = events.find((e) => e.kind === "tool_call" && e.toolName === "read");
+    expect(readCall?.detail).toContain("hello.txt");
+    expect(events.some((e) => e.kind === "tool_result" && e.toolName === "read" && e.isError === false)).toBe(true);
+    const blockedEv = events.find((e) => e.kind === "tool_blocked" && e.toolName === "bash");
+    expect(blockedEv?.detail).toContain("guard-plan-readonly");
+    expect(formatSubagentActivity(readCall!)).toMatch(/^turn \d+\/4 · read /);
+    expect(formatSubagentActivity(blockedEv!)).toContain("blocked bash:");
   });
 });

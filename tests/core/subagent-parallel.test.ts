@@ -262,4 +262,30 @@ describe("parallel read-only subagent orchestration", () => {
       expect(tools).not.toContain("edit");
     }
   });
+
+  it("streams per-task lastActivity into parallel progress snapshots and survives observer errors", async () => {
+    const renderedSnapshots: string[] = [];
+    let progressCalls = 0;
+
+    const res = await runParallelReadonlySubagents({
+      maxConcurrency: 2,
+      tasks: [
+        { id: "rev-1", request: { prompt: "a", cwd: "/tmp", agentDir: "/tmp", agentName: "code-review" } },
+        { id: "rev-2", request: { prompt: "b", cwd: "/tmp", agentDir: "/tmp", agentName: "security" } },
+      ],
+      onProgress: (snapshot) => {
+        progressCalls += 1;
+        renderedSnapshots.push(formatParallelSubagentProgress(snapshot));
+        if (progressCalls === 2) throw new Error("ui glitch");
+      },
+      runner: async (req) => {
+        req.onActivity?.({ kind: "tool_call", turn: 2, maxTurns: 8, toolName: "read", detail: "src/index.ts" });
+        return makeBaseResult(req);
+      },
+    });
+
+    expect(res.completed).toBe(2);
+    expect(res.failed).toBe(0);
+    expect(renderedSnapshots.some((text) => text.includes("running — turn 2/8 · read src/index.ts"))).toBe(true);
+  });
 });

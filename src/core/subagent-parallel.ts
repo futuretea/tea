@@ -1,6 +1,13 @@
 import { formatModelRef } from "./agent-cards.js";
 import type { SubagentCapability } from "./config-schema.js";
-import { type SubagentRequest, type SubagentResult, type SubagentRunStatus, runSubagent } from "./subagent-policy.js";
+import {
+  type SubagentActivityEvent,
+  type SubagentRequest,
+  type SubagentResult,
+  type SubagentRunStatus,
+  formatSubagentActivity,
+  runSubagent,
+} from "./subagent-policy.js";
 
 export const DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY = 3;
 export const HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY = 4;
@@ -21,6 +28,7 @@ export interface ParallelTaskProgressItem {
   agent?: string;
   capability: ParallelReadonlyCapability;
   state: ParallelTaskLiveState;
+  lastActivity?: string;
   turnsUsed?: number;
   durationMs?: number;
 }
@@ -135,6 +143,17 @@ async function executeParallelTaskItem(args: {
       capability: args.capability,
       planModeEnabled: true,
       signal: args.signal ?? args.task.request.signal,
+      onActivity: (event: SubagentActivityEvent) => {
+        args.liveItem.lastActivity = formatSubagentActivity(event);
+        args.emitProgress();
+        if (!args.task.request.onActivity) return;
+        try {
+          args.task.request.onActivity(event);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          process.stderr.write(`[tea] parallel subagent activity observer error: ${msg}\n`);
+        }
+      },
     });
   } catch (err) {
     result = {
@@ -174,7 +193,15 @@ export async function runParallelReadonlySubagents(
     state: "queued",
   }));
   const orderedOutcomes: Array<ParallelSubagentTaskOutcome | undefined> = new Array(input.tasks.length);
-  const emitProgress = () => input.onProgress?.(buildProgressSnapshot(liveItems));
+  const emitProgress = () => {
+    if (!input.onProgress) return;
+    try {
+      input.onProgress(buildProgressSnapshot(liveItems));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[tea] parallel subagent progress observer error: ${msg}\n`);
+    }
+  };
   emitProgress();
 
   let cursor = 0;
@@ -216,6 +243,9 @@ export function formatParallelSubagentProgress(progress: ParallelSubagentsProgre
   const header = `[parallel_readonly_subagents] ${progress.completed}/${progress.total} completed (${progress.running} running, ${progress.queued} queued, ${progress.failed} failed)`;
   const lines = progress.tasks.map((task) => {
     const role = task.agent ? `@${task.agent}` : "default";
+    if (task.state === "running" && task.lastActivity) {
+      return `- [${task.id}] ${role} [${task.capability}]: running — ${task.lastActivity}`;
+    }
     const meta = task.durationMs !== undefined ? ` (${task.turnsUsed ?? 0} turns, ${task.durationMs}ms)` : "";
     return `- [${task.id}] ${role} [${task.capability}]: ${task.state}${meta}`;
   });

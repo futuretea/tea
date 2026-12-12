@@ -10,6 +10,13 @@ import {
 import { type GrantedSkillContent, formatModelRef } from "./agent-cards.js";
 import type { GuardrailsConfig, SubagentCapability, SubagentEffort } from "./config-schema.js";
 import { detectGitWriteSubcommand, evaluateToolCallGuardrail, isShellMutatingCommand } from "./guardrails.js";
+import {
+  type SubagentActivityEvent,
+  formatSubagentActivity,
+  summarizeSubagentToolInput,
+} from "./subagent-activity.js";
+
+export { type SubagentActivityEvent, formatSubagentActivity, summarizeSubagentToolInput };
 
 export const READONLY_SUBAGENT_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const SHELL_SUBAGENT_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
@@ -82,6 +89,7 @@ export interface SubagentRequest {
   /** Optional deterministic stream function override for offline tests. */
   streamFn?: (...args: unknown[]) => unknown;
   onSessionCreated?: (info: SubagentSessionInspection) => void;
+  onActivity?: (event: SubagentActivityEvent) => void;
   onDispose?: () => void;
 }
 
@@ -261,6 +269,16 @@ function recordSubagentMutation(toolName: string, input: Record<string, unknown>
   }
 }
 
+function emitActivitySafe(request: SubagentRequest, event: SubagentActivityEvent): void {
+  if (!request.onActivity) return;
+  try {
+    request.onActivity(event);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[tea] subagent activity observer error: ${msg}\n`);
+  }
+}
+
 function createSubagentPolicyExtension(
   request: SubagentRequest,
   capability: SubagentCapability,
@@ -271,6 +289,8 @@ function createSubagentPolicyExtension(
   triggerAbort: () => void,
 ): (pi: ExtensionAPI) => void {
   const blockedToolCallIds = new Set<string>();
+  const currentTurn = () => Math.min(maxTurns, tracker.turnsUsed + 1);
+
   return (pi: ExtensionAPI) => {
     pi.on("tool_call", (event) => {
       const reason = evaluateSubagentToolBlock(
@@ -281,14 +301,38 @@ function createSubagentPolicyExtension(
         allowedToolSet,
         effectiveGuardrails,
       );
-      if (!reason) return undefined;
-      blockedToolCallIds.add(event.toolCallId);
-      return { block: true, reason };
+      if (reason) {
+        blockedToolCallIds.add(event.toolCallId);
+        emitActivitySafe(request, {
+          kind: "tool_blocked",
+          turn: currentTurn(),
+          maxTurns,
+          toolName: event.toolName,
+          detail: reason,
+        });
+        return { block: true, reason };
+      }
+      emitActivitySafe(request, {
+        kind: "tool_call",
+        turn: currentTurn(),
+        maxTurns,
+        toolName: event.toolName,
+        detail: summarizeSubagentToolInput(event.toolName, event.input),
+      });
+      return undefined;
     });
 
     pi.on("tool_result", (event) => {
       if (blockedToolCallIds.delete(event.toolCallId)) return undefined;
-      recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, Boolean(event.isError), tracker);
+      const isError = Boolean(event.isError);
+      recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, tracker);
+      emitActivitySafe(request, {
+        kind: "tool_result",
+        turn: currentTurn(),
+        maxTurns,
+        toolName: event.toolName,
+        isError,
+      });
       return undefined;
     });
 
@@ -296,7 +340,9 @@ function createSubagentPolicyExtension(
       if (tracker.turnsUsed >= maxTurns) {
         tracker.turnBudgetExceeded = true;
         triggerAbort();
+        return;
       }
+      emitActivitySafe(request, { kind: "turn_start", turn: currentTurn(), maxTurns });
     });
 
     pi.on("turn_end", (event) => {

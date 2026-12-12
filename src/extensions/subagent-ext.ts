@@ -32,9 +32,11 @@ import {
   DEFAULT_SUBAGENT_TIMEOUT_MS,
   HARD_MAX_SUBAGENT_TIMEOUT_MS,
   HARD_MAX_SUBAGENT_TURNS,
+  type SubagentActivityEvent,
   type SubagentEffortPolicy,
   type SubagentRequest,
   type SubagentResult,
+  formatSubagentActivity,
   runSubagent,
 } from "../core/subagent-policy.js";
 
@@ -254,6 +256,26 @@ function loadSubagentRuntimeContext(cwd: string, env: NodeJS.ProcessEnv): {
   return { teaHome, effective, mounted };
 }
 
+function createSingleActivityUpdater(
+  toolLabel: string,
+  roleLabel: string,
+  capability: SubagentCapability,
+  onUpdate: ((partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void) | undefined,
+): ((event: SubagentActivityEvent) => void) | undefined {
+  if (!onUpdate) return undefined;
+  const recent: string[] = [];
+  return (event) => {
+    const line = formatSubagentActivity(event);
+    if (event.kind !== "turn_start" || recent.length === 0) {
+      recent.push(line);
+      if (recent.length > 4) recent.shift();
+    }
+    const header = `[${toolLabel}] Running ${roleLabel} [${capability}] (turn ${event.turn}/${event.maxTurns})`;
+    const body = recent.map((item) => `- ${item}`).join("\n");
+    onUpdate({ content: [{ type: "text", text: `${header}\n${body}` }], details: event });
+  };
+}
+
 async function executeConfiguredSubagent(args: {
   task: SingleTaskInput;
   mode: CapabilityClampMode;
@@ -279,12 +301,14 @@ async function executeConfiguredSubagent(args: {
   }
 
   const roleLabel = prepared.request.agentName ? `@${prepared.request.agentName}` : "default";
+  const capability = prepared.request.capability ?? "readonly";
   args.onUpdate?.({
-    content: [{ type: "text", text: `[${args.toolLabel}] Running ${roleLabel} [${prepared.request.capability ?? "readonly"}]...` }],
+    content: [{ type: "text", text: `[${args.toolLabel}] Running ${roleLabel} [${capability}]...` }],
     details: undefined,
   });
 
-  const result = await runSubagent(prepared.request);
+  const onActivity = createSingleActivityUpdater(args.toolLabel, roleLabel, capability, args.onUpdate);
+  const result = await runSubagent({ ...prepared.request, onActivity });
   return { text: formatSubagentOutput(args.toolLabel, result, prepared.skipped), result };
 }
 
