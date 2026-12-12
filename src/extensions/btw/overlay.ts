@@ -506,7 +506,7 @@ export class TeaBtwOverlay {
   }
 
   private renderInputRow(innerWidth: number): string {
-    const promptGlyph = this.theme.bold(this.theme.fg("accent", ">"));
+    const promptGlyph = this.theme.fg("dim", ">");
     const prefix = ` ${promptGlyph} `;
     const budget = Math.max(1, innerWidth - 4);
     if (!this.draft && !this.focused) {
@@ -528,7 +528,7 @@ export class TeaBtwOverlay {
     const clipped = truncateAnsiToWidth(content, innerWidth);
     const pad = " ".repeat(Math.max(0, innerWidth - measureVisibleWidth(clipped)));
     if (borderless) return `${clipped}${pad}`;
-    const bar = this.theme.fg("border", "│");
+    const bar = this.theme.fg("dim", "│");
     return `${bar}${clipped}${pad}${bar}`;
   }
 
@@ -562,14 +562,14 @@ export class TeaBtwOverlay {
     const headerRow = alignRowWithDroppableHint(titleLeft, hintRight, innerWidth);
 
     const topBorder = borderless
-      ? this.theme.fg("border", "─".repeat(innerWidth))
-      : this.theme.fg("border", `┌${"─".repeat(innerWidth)}┐`);
+      ? this.theme.fg("dim", "─".repeat(innerWidth))
+      : this.theme.fg("dim", `┌${"─".repeat(innerWidth)}┐`);
     const rule = borderless
-      ? this.theme.fg("border", "─".repeat(innerWidth))
-      : this.theme.fg("border", `├${"─".repeat(innerWidth)}┤`);
+      ? this.theme.fg("dim", "─".repeat(innerWidth))
+      : this.theme.fg("dim", `├${"─".repeat(innerWidth)}┤`);
     const bottomBorder = borderless
-      ? this.theme.fg("border", "─".repeat(innerWidth))
-      : this.theme.fg("border", `└${"─".repeat(innerWidth)}┘`);
+      ? this.theme.fg("dim", "─".repeat(innerWidth))
+      : this.theme.fg("dim", `└${"─".repeat(innerWidth)}┘`);
 
     const lines = [topBorder, this.frameRow(headerRow, innerWidth, borderless), rule];
     for (const line of visible) lines.push(this.frameRow(line, innerWidth, borderless));

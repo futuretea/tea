@@ -2036,13 +2036,16 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(editor?.embedWorkingStatus).toBe(true);
 
     const stripTestMarkers = (line: string): string =>
-      stripAnsi(line.replace(/\x1b_[^\x07]*\x07/g, "")).replace(/<\/?(?:b|accent|warning)>/g, "");
+      stripAnsi(line.replace(/\x1b_[^\x07]*\x07/g, "")).replace(/<\/?(?:b|accent|warning|dim)>/g, "");
 
-    // Single-line prompt renders colored accent '>' with 1-col left margin and exact outer width
+    // Single-line prompt renders neutral monochrome '>' and borders with 1-col left margin and exact outer width
     editor?.setText("hello world");
     const singleLines = editor?.render(40) ?? [];
     expect(singleLines).toHaveLength(3);
-    expect(singleLines[1]).toContain("<b><accent>></accent></b>");
+    expect(singleLines[0]).toContain("<dim>");
+    expect(singleLines[1]).toContain("<dim>></dim>");
+    expect(singleLines[1]).not.toContain("<accent>");
+    expect(singleLines[2]).toContain("<dim>");
     expect(stripTestMarkers(singleLines[1] ?? "")).toMatch(/^ > hello world/);
     for (const line of singleLines) {
       expect(measureVisibleWidth(stripTestMarkers(line))).toBe(40);
@@ -2055,10 +2058,11 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(stripTestMarkers(multiLines[1] ?? "")).toMatch(/^ > line one/);
     expect(stripTestMarkers(multiLines[2] ?? "")).toMatch(/^   line two/);
 
-    // Bash-mode input tints '>' with warning color
+    // Bash-mode input keeps neutral monochrome '>' without bright color tint
     editor?.setText("!git status");
     const bashLines = editor?.render(40) ?? [];
-    expect(bashLines[1]).toContain("<b><warning>></warning></b>");
+    expect(bashLines[1]).toContain("<dim>></dim>");
+    expect(bashLines[1]).not.toContain("<warning>");
 
     // Non-zero editorPaddingX shrinks gutter to 2 cols so prompt stays single-spaced
     editor?.setPaddingX(1);

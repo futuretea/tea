@@ -144,18 +144,31 @@ export class TeaPromptEditor extends CustomEditor {
 
   private buildPromptPrefix(gutterWidth: number): string {
     const uiTheme = this.getUiTheme();
-    const isBash = this.getText().startsWith("!");
-    const glyph = uiTheme ? uiTheme.bold(uiTheme.fg(isBash ? "warning" : "accent", ">")) : ">";
+    const glyph = uiTheme ? uiTheme.fg("dim", ">") : ">";
     return gutterWidth === 3 ? ` ${glyph} ` : ` ${glyph}`;
+  }
+
+  private withNeutralBorderColor<T>(fn: () => T): T {
+    const uiTheme = this.getUiTheme();
+    if (!uiTheme) return fn();
+    const prev = this.borderColor;
+    this.borderColor = (text: string) => uiTheme.fg("dim", text);
+    try {
+      return fn();
+    } finally {
+      this.borderColor = prev;
+    }
   }
 
   protected override renderTopBorder(width: number, hiddenLineCount: number): string {
     this.lastHiddenTop = hiddenLineCount;
-    return super.renderTopBorder(this.outerWidth > 0 ? this.outerWidth : width, hiddenLineCount);
+    const targetWidth = this.outerWidth > 0 ? this.outerWidth : width;
+    return this.withNeutralBorderColor(() => super.renderTopBorder(targetWidth, hiddenLineCount));
   }
 
   protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
-    const rendered = super.renderBottomBorder(this.outerWidth > 0 ? this.outerWidth : width, hiddenLineCount);
+    const targetWidth = this.outerWidth > 0 ? this.outerWidth : width;
+    const rendered = this.withNeutralBorderColor(() => super.renderBottomBorder(targetWidth, hiddenLineCount));
     this.lastBottomBorder = rendered;
     return rendered;
   }
