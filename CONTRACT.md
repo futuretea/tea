@@ -1,0 +1,51 @@
+# `@futuretea/tea` Repository Contract
+
+Normative architecture boundaries, single-entry primitives, and invariants for `@futuretea/tea`. Keep this document in sync with code in the same change whenever boundaries or primitives change.
+
+## Module Boundaries & Dependency Graph
+
+Enforced by `tea-guard.yaml` (`tea-layers`, file-level `no_cycles`, directory hygiene under `src/**`):
+
+```mermaid
+flowchart TD
+    INDEX["src/index.ts (public package exports)"]
+    CLI["src/cli/** (CLI entry, init, doctor, trust, Pi launcher)"]
+    EXT["src/extensions/** (Pi ExtensionAPI hooks & commands)"]
+    CORE["src/core/** (config, mounts, guardrails, gates, trust, subagents, fs-atomic)"]
+    PI["@earendil-works/pi-coding-agent (upstream runtime, unpatched)"]
+
+    INDEX --> CLI
+    INDEX --> EXT
+    INDEX --> CORE
+    CLI --> CORE
+    EXT --> CORE
+    CLI -. "passthrough spawn" .-> PI
+    CORE -. "SDK / types" .-> PI
+```
+
+- `src/core/**` MUST NOT import from `src/cli/**` or `src/extensions/**`.
+- `src/cli/**` and `src/extensions/**` MAY import from `src/core/**` and same-layer modules, and MUST NOT import from each other.
+- Zero file-level import cycles across `src/**` (`tea-guard` `no_cycles: file`).
+- Forbidden utility dump directories under `src/**`: `utils`, `common`, `misc`, `helpers`, `shared`.
+- Upstream `@earendil-works/pi-coding-agent` is NEVER forked or patched; all behavior layers via CLI passthrough, `ExtensionAPI`, and Pi SDK.
+
+## Existing Primitives & Single Gates
+
+| Primitive | Single Entry Path | Invariant Enforced | Forbidden Bypass | Enforcement |
+| --- | --- | --- | --- | --- |
+| Atomic FS & Lock | `src/core/fs-atomic.ts` (`createIfMissingAtomicWx`, `atomicWriteJsonFile`, `acquireFileLockWithBackoff`) | Exclusive create (`wx`), temp+rename atomic JSON writes, backoff-retried file locks for shared state (`trust-ledger.json`, `settings.json`). | Direct `proper-lockfile` imports or non-atomic `writeFileSync` on shared state. | Static gate (`tea-guard.yaml` primitive `fs-atomic-lock`) + tests |
+| 4-Layer Config & Sanitization | `src/core/config-layers.ts` (`resolveTeaHome`, `resolveEffectiveConfig`, `syncGlobalPiSettings`) | `TEA_HOME` (`~/.tea`) never silently reads `~/.pi/agent`; Layer 4 (`.tea/config.json`) cannot mount rules/skills/agents/packs, cannot weaken higher-trust guardrails/protectedPaths/gates/adapters, and marks new/command-modified repo gates `requiresTrust: true`. | Reading `.tea/config.json`, `tea.config.json`, or `~/.pi/agent/*` directly from CLI/extensions instead of `resolveEffectiveConfig` / `resolveTeaHome`. | Unit tests (`tests/core/config-layers.test.ts`) + review |
+| Trust Ledger | `src/core/trust-ledger.ts` (`computeGateTrustTarget`, `computeAdapterTrustTarget`, `verifyTrust`, `approveTrust`, `revokeTrust`) | Fail-closed SHA-256 content/argv verification before spawning any workflow adapter (all layers) or trust-requiring repo gate; corrupt ledger denies execution. | Spawning any workflow adapter or trust-requiring repo gate child process without passing `verifyTrust(...)`. | Unit & self-check tests (`tests/core/gate-engine.test.ts`, `tests/core/workflow-adapter.test.ts`, `tests/self-check/extensions-self-check.test.ts`) + review |
+| Runtime Guardrails & Shell Parser | `src/core/guardrails.ts` + `src/core/protected-paths.ts` (`evaluateToolCallGuardrail`, `isShellMutatingCommand`, `detectGitWriteSubcommand`, `findProtectedPathHitForFile`, `findProtectedPathHitInCommand`) | Synchronous `tool_call` enforcement for Plan read-only, Git write auth, high-confidence secret drop, and `protectedPaths`; quote-aware redirection + command-position parsing, with fail-closed nesting depth in `isShellMutatingCommand` (`src/core/guardrails.ts`). | Ad-hoc regexes on raw bash strings or bypassing `evaluateToolCallGuardrail` in extensions or subagents. | Unit/self-check tests (`tests/core/guardrails.test.ts`, `tests/self-check/extensions-self-check.test.ts`) + review |
+| External Gate Engine & Bypass Audit | `src/core/gate-engine.ts` (`runGatesForTrigger`, `GateBypassManager`) | Generic `0/1/2` CLI contract (`before_settle`, `pre_commit`, `manual`); `git commit` enforces strict order `auth verified -> pre_commit gate -> consume once-token`; single-use bypass requires non-empty reason and writes audit record. | Consuming git-auth or bypass tokens before `pre_commit` gates succeed, or executing untrusted repo gates. | Unit/self-check tests (`tests/core/gate-engine.test.ts`, `tests/self-check/extensions-self-check.test.ts`) + review |
+| Read-Only Mounts & Skill Tiers | `src/core/mounts.ts` (`expandMountPacks`, `resolveExternalMounts`, `loadNameListFile`, `evaluateSkillTier`) | Non-invasive read-only mounting of `rules`, `skills`, `agents`, and `packs`; deterministic `always`/`manual`/`disabled` tiering with realpath + canonical frontmatter name checks and Turn-1 disabled-skill blocking. | Copying/mutating external mount files into `TEA_HOME`, or overriding Pi's prompt via `before_agent_start` `return { systemPrompt }` / `event.systemPromptOptions.forceSystemPrompt` instead of structured `systemPromptOptions` fields (`contextFiles`, `skills`, `sections.*`). | Unit/self-check tests (`tests/core/mounts.test.ts`, `tests/self-check/extensions-self-check.test.ts`) + review |
+| Isolated Role-Capable Subagents | `src/core/agent-cards.ts` + `src/core/subagent-policy.ts` (`resolveMountedAgents`, `resolveGrantedSkills`, `resolveSubagentModel`, `runSubagent`) | In-memory isolated Pi SDK session (`createSubagentIsolationSettings`), strict capability ceilings (`readonly`, `readonly-shell`, `shell`, `write`), fail-closed `model` & auth resolution (never silently downgrades configured model), bounded granted skills (cannot bypass `disabled`), enforced `gitWriteAuth` & `protectedPaths`, and mutation propagation to parent settle gates. | Calling `createAgentSession` directly outside `runSubagent`, silently falling back to parent model on configured-model failure, or bypassing `resolveGrantedSkills`. | Unit/self-check tests (`tests/core/subagent-policy.test.ts`, `tests/self-check/extensions-self-check.test.ts`) + review |
+| Pi Launcher & Env Isolation | `src/cli/pi-runner.ts` (`resolvePiExecutable`, `shouldInjectBuiltinExtension`, `buildPiChildEnv`, `runPiPassthrough`) | Isolates `PI_CODING_AGENT_DIR=TEA_HOME`; passes Pi built-in management subcommands (`auth`, `config`, `mcp`, `install`, `remove`, `uninstall`, `update`, `list`) without `-e`; defaults `PI_SKIP_VERSION_CHECK=1` only for `bundled` Pi unless explicitly overridden. | Injecting `-e` on Pi built-in management subcommands, leaking `~/.pi/agent`, or overriding `PI_SKIP_VERSION_CHECK` for `TEA_PI_BIN`. | Integration tests (`tests/integration/cli-isolation.test.ts`) + review |
+
+## Extension & Global Invariants
+
+- **Progressive customization & context hygiene**: Prefer configuration or read-only external `mounts` (`rules`, `skills`, `agents`, `packs`) over adding built-in extensions or tools. Register a custom tool in `src/extensions/**` only when deterministic runtime behavior is required; declare all tool parameter schemas with `typebox` (never untyped objects) and keep default prompt/tool footprint minimal.
+- **`/reload` idempotency**: Every extension registered under `src/extensions/**` MUST be idempotent across `/reload`—no duplicate rules/skills/sections injection, no leaked process-global listeners or state, and no prompt clobbering via `return { systemPrompt }` or `event.systemPromptOptions.forceSystemPrompt`.
+- **Deterministic adapter prompt sections**: Workflow adapter prompt section names MUST match `SYSTEM_PROMPT_SECTION_NAME` (`^[a-z][a-z0-9_-]*$`) and MUST NOT equal `"preamble"` (`src/core/workflow-adapter.ts`, `src/extensions/adapter-ext.ts`).
+- **Open-source hygiene**: Zero references to private repositories, private model providers, personal paths (`/Users/...`), or private workflow scripts anywhere in tracked files or published tarballs.
+- **Tarball boundary**: `package.json` `files` ships only `dist` (excluding `dist/**/*.map`), `README.md`, and `LICENSE`; repository contracts (`CONTRACT.md`, `REVIEW.md`, `AGENTS.md`), tests, scripts, and `.github/` stay out of npm tarballs.
