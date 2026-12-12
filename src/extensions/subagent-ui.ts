@@ -451,32 +451,138 @@ export function persistRunHistory(
   return { ...publicResult, runId: saved.id };
 }
 
+interface SubagentRenderContextLike {
+  state?: Record<string, unknown>;
+  outputPad?: number;
+  invalidate?: () => void;
+}
+
+export interface SubagentBlinkController {
+  isFilled(): boolean;
+  track(key: object | undefined, active: boolean, invalidate?: () => void): void;
+  stop(): void;
+  activeCount(): number;
+}
+
+export function createSubagentBlinkController(): SubagentBlinkController {
+  let filled = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const activeInvalidators = new Map<object, () => void>();
+
+  const stop = (): void => {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+    activeInvalidators.clear();
+    filled = false;
+  };
+
+  const track = (key: object | undefined, active: boolean, invalidate?: () => void): void => {
+    if (key) {
+      if (active && invalidate) activeInvalidators.set(key, invalidate);
+      else activeInvalidators.delete(key);
+    }
+    if (activeInvalidators.size === 0) {
+      stop();
+      return;
+    }
+    if (timer !== null) return;
+    timer = setInterval(() => {
+      if (activeInvalidators.size === 0) {
+        stop();
+        return;
+      }
+      filled = !filled;
+      for (const cb of activeInvalidators.values()) cb();
+    }, 500);
+    timer.unref?.();
+  };
+
+  return {
+    isFilled: () => filled,
+    track,
+    stop,
+    activeCount: () => activeInvalidators.size,
+  };
+}
+
 export function renderSubagentCallComponent(
   args: { agent?: string; prompt?: string; resume?: string } | undefined,
   theme: unknown,
+  context?: unknown,
+  blink?: SubagentBlinkController,
 ): PlainRenderComponent {
-  return makeLinesComponent((w) => renderSubagentCallLines(args, w, theme as FooterThemeAdapter));
+  const ctx = (context ?? {}) as SubagentRenderContextLike;
+  const state = ctx.state;
+  if (blink && !state?.__teaHasSubagentResult) {
+    blink.track(state, true, ctx.invalidate);
+  }
+  return makeLinesComponent((w) => {
+    if (state?.__teaHasSubagentResult) return [];
+    return renderSubagentCallLines(args, w, theme as FooterThemeAdapter, {
+      padX: ctx.outputPad ?? 1,
+      runningFilled: blink?.isFilled() ?? false,
+    });
+  });
 }
 
 export function renderSubagentResultComponent(
   result: ToolResultLike,
   options: SubagentRenderOptions,
   theme: unknown,
+  context?: unknown,
+  blink?: SubagentBlinkController,
 ): PlainRenderComponent {
-  return makeLinesComponent((w) => renderSubagentResultLines(result, options, w, theme as FooterThemeAdapter));
+  const ctx = (context ?? {}) as SubagentRenderContextLike;
+  if (ctx.state) ctx.state.__teaHasSubagentResult = true;
+  blink?.track(ctx.state, options.isPartial, ctx.invalidate);
+  return makeLinesComponent((w) =>
+    renderSubagentResultLines(
+      result,
+      { ...options, padX: ctx.outputPad ?? 1, runningFilled: blink?.isFilled() ?? false },
+      w,
+      theme as FooterThemeAdapter,
+    ),
+  );
 }
 
 export function renderParallelCallComponent(
   args: { tasks?: ReadonlyArray<{ id?: string; agent?: string }> } | undefined,
   theme: unknown,
+  context?: unknown,
+  blink?: SubagentBlinkController,
 ): PlainRenderComponent {
-  return makeLinesComponent((w) => renderParallelCallLines(args, w, theme as FooterThemeAdapter));
+  const ctx = (context ?? {}) as SubagentRenderContextLike;
+  const state = ctx.state;
+  if (blink && !state?.__teaHasSubagentResult) {
+    blink.track(state, true, ctx.invalidate);
+  }
+  return makeLinesComponent((w) => {
+    if (state?.__teaHasSubagentResult) return [];
+    return renderParallelCallLines(args, w, theme as FooterThemeAdapter, {
+      padX: ctx.outputPad ?? 1,
+      runningFilled: blink?.isFilled() ?? false,
+    });
+  });
 }
 
 export function renderParallelResultComponent(
   result: ToolResultLike,
   options: SubagentRenderOptions,
   theme: unknown,
+  context?: unknown,
+  blink?: SubagentBlinkController,
 ): PlainRenderComponent {
-  return makeLinesComponent((w) => renderParallelResultLines(result, options, w, theme as FooterThemeAdapter));
+  const ctx = (context ?? {}) as SubagentRenderContextLike;
+  if (ctx.state) ctx.state.__teaHasSubagentResult = true;
+  blink?.track(ctx.state, options.isPartial, ctx.invalidate);
+  return makeLinesComponent((w) =>
+    renderParallelResultLines(
+      result,
+      { ...options, padX: ctx.outputPad ?? 1, runningFilled: blink?.isFilled() ?? false },
+      w,
+      theme as FooterThemeAdapter,
+    ),
+  );
 }

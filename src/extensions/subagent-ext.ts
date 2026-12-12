@@ -50,6 +50,8 @@ import {
   renderSubagentCallComponent,
   renderSubagentResultComponent,
   resolveResumeTarget,
+  type SubagentBlinkController,
+  createSubagentBlinkController,
   syncActiveSubagentsWidget,
 } from "./subagent-ui.js";
 import { registerSubagentOverrideCommands } from "./subagent-override-commands.js";
@@ -455,6 +457,7 @@ function registerParallelReadonlySubagentsTool(
   env: NodeJS.ProcessEnv,
   activeRuns: Map<string, ActiveSubagentWidgetEntry>,
   historyStore: SubagentRunHistoryStore,
+  blink: SubagentBlinkController,
 ): void {
   pi.registerTool({
     name: "parallel_readonly_subagents",
@@ -465,8 +468,9 @@ function registerParallelReadonlySubagentsTool(
     parameters: ParallelReadonlySubagentsParams,
     annotations: { readOnlyHint: true },
     executionMode: "parallel",
-    renderCall: renderParallelCallComponent,
-    renderResult: renderParallelResultComponent,
+    renderShell: "self",
+    renderCall: (args, theme, context) => renderParallelCallComponent(args, theme, context, blink),
+    renderResult: (result, options, theme, context) => renderParallelResultComponent(result, options, theme, context, blink),
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       const outcome = await executeParallelReadonlySubagents({
         tasks: params.tasks,
@@ -493,6 +497,7 @@ function registerSingleSubagentTool(
   env: NodeJS.ProcessEnv,
   activeRuns: Map<string, ActiveSubagentWidgetEntry>,
   historyStore: SubagentRunHistoryStore,
+  blink: SubagentBlinkController,
 ): void {
   pi.registerTool({
     name: "subagent",
@@ -502,8 +507,9 @@ function registerSingleSubagentTool(
     promptSnippet: "Run or resume an isolated subagent (optionally selecting a mounted agent role and granting specific skills on demand).",
     parameters: SubagentParams,
     executionMode: "sequential",
-    renderCall: renderSubagentCallComponent,
-    renderResult: renderSubagentResultComponent,
+    renderShell: "self",
+    renderCall: (args, theme, context) => renderSubagentCallComponent(args, theme, context, blink),
+    renderResult: (result, options, theme, context) => renderSubagentResultComponent(result, options, theme, context, blink),
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       const outcome = await executeConfiguredSubagent({
         task: params,
@@ -530,9 +536,11 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
   const activeRuns = new Map<string, ActiveSubagentWidgetEntry>();
   const historyStore = new SubagentRunHistoryStore();
   const completionCache = createCompletionCache();
+  const blink = createSubagentBlinkController();
   const loadRuntime = (cwd: string) => loadSubagentRuntimeContext(cwd, env);
 
   pi.on("session_start", (_event, ctx) => {
+    blink.stop();
     activeRuns.clear();
     historyStore.clear();
     syncActiveSubagentsWidget(ctx, activeRuns);
@@ -545,7 +553,10 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
     return undefined;
   });
 
+  pi.on("agent_end", () => blink.stop());
+
   pi.on("session_shutdown", (_event, ctx) => {
+    blink.stop();
     activeRuns.clear();
     historyStore.clear();
     completionCache.roles = [];
@@ -554,8 +565,8 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
     syncSubagentOverridesStatus(ctx, createEmptySessionOverrides());
   });
 
-  registerSingleSubagentTool(pi, env, activeRuns, historyStore);
-  registerParallelReadonlySubagentsTool(pi, env, activeRuns, historyStore);
+  registerSingleSubagentTool(pi, env, activeRuns, historyStore, blink);
+  registerParallelReadonlySubagentsTool(pi, env, activeRuns, historyStore, blink);
   registerSubagentOverrideCommands({ pi, env, completionCache, loadRuntime });
 
   pi.registerCommand("subagent", {

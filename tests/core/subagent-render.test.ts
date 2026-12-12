@@ -81,8 +81,10 @@ describe("subagent activity log and tree card renderer", () => {
 
   it("renders single subagent call, streaming tree card (+N earlier), collapsed card, and expanded card cleanly across widths", () => {
     const callLines = renderSubagentCallLines({ agent: "code-review", prompt: "Audit src/core/trust-ledger.ts" }, 90, THEME);
-    expect(stripAnsi(callLines[0] ?? "")).toContain("Agent(code-review)");
+    expect(stripAnsi(callLines[0] ?? "")).toContain("○ Running @code-review");
     expect(stripAnsi(callLines[0] ?? "")).toContain("Audit src/core/trust-ledger.ts");
+    const callFilled = renderSubagentCallLines({ agent: "code-review", prompt: "Audit" }, 90, THEME, { runningFilled: true });
+    expect(callFilled[0]).toContain("\x1b[33m●\x1b[0m");
 
     const progress: SubagentLiveProgress = {
       kind: "subagent_progress",
@@ -110,8 +112,7 @@ describe("subagent activity log and tree card renderer", () => {
       100,
       THEME,
     );
-    expect(stripAnsi(streaming[0] ?? "")).toContain("Agent(code-review)");
-    expect(stripAnsi(streaming[0] ?? "")).toContain("running");
+    expect(stripAnsi(streaming[0] ?? "")).toContain("○ Running @code-review");
     expect(stripAnsi(streaming[0] ?? "")).toContain("4.2s");
     expect(stripAnsi(streaming[1] ?? "")).toContain("+2 earlier tool uses");
     expect(stripAnsi(streaming[4] ?? "")).toContain("bash git diff HEAD~1");
@@ -140,13 +141,13 @@ describe("subagent activity log and tree card renderer", () => {
       100,
       THEME,
     );
-    expect(collapsed).toHaveLength(2);
-    expect(stripAnsi(collapsed[0] ?? "")).toContain("done");
+    expect(collapsed).toHaveLength(1);
+    expect(collapsed[0]).toContain("\x1b[32m●\x1b[0m");
+    expect(stripAnsi(collapsed[0] ?? "")).toContain("Ran @code-review");
     expect(stripAnsi(collapsed[0] ?? "")).toContain("4 tools");
     expect(stripAnsi(collapsed[0] ?? "")).toContain("14k tok");
     expect(stripAnsi(collapsed[0] ?? "")).toContain("[mutated]");
-    expect(stripAnsi(collapsed[0] ?? "")).toContain("Ctrl+O expand");
-    expect(stripAnsi(collapsed[1] ?? "")).toContain("No P0/P1 findings.");
+    expect(stripAnsi(collapsed[0] ?? "")).toContain("No P0/P1 findings.");
 
     const expanded = renderSubagentResultLines(
       { content: [{ type: "text", text: "raw" }], details: settled },
@@ -174,7 +175,7 @@ describe("subagent activity log and tree card renderer", () => {
 
   it("renders parallel tree cards (streaming, collapsed, expanded) and transient active widget within width bounds", () => {
     const pCall = renderParallelCallLines({ tasks: [{ id: "rev", agent: "code-review" }, { id: "sec", agent: "security" }] }, 80, THEME);
-    expect(stripAnsi(pCall[0] ?? "")).toContain("Parallel Agents (2)");
+    expect(stripAnsi(pCall[0] ?? "")).toContain("○ Running 2 agents (rev, sec)");
 
     const liveProgress: ParallelSubagentsProgress = {
       total: 3,

@@ -1,0 +1,406 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  type BtwSideSession,
+  type BtwThreadMode,
+  createBtwSideSession,
+  formatBtwHandoffThread,
+} from "../../core/btw/side-session.js";
+import { resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers.js";
+import { readSessionReadonlyMode } from "../subagent-ext.js";
+import { type BtwOverlayTheme, TeaBtwOverlay } from "./overlay.js";
+
+interface OverlayHandleLike {
+  focus(): void;
+  unfocus(): void;
+  isFocused(): boolean;
+  setHidden(hidden: boolean): void;
+  hide(): void;
+}
+
+interface UiWithOverlay {
+  custom?: <T>(
+    factory: (tui: { requestRender(): void }, theme: BtwOverlayTheme, keybindings: unknown, done: (v: T) => void) => TeaBtwOverlay,
+    options?: {
+      overlay?: boolean;
+      overlayOptions?: () => Record<string, unknown>;
+      onHandle?: (handle: OverlayHandleLike) => void;
+    },
+  ) => Promise<T>;
+}
+
+class BtwSessionSupersededError extends Error {
+  constructor() {
+    super("BTW side session superseded before initialization completed.");
+  }
+}
+
+interface PendingSessionEntry {
+  readonly mode: BtwThreadMode;
+  readonly gen: number;
+  readonly promise: Promise<BtwSideSession>;
+}
+
+interface BtwController {
+  session: BtwSideSession | null;
+  pendingSession: PendingSessionEntry | null;
+  sessionGen: number;
+  overlay: TeaBtwOverlay | null;
+  handle: OverlayHandleLike | null;
+  closeDone: (() => void) | null;
+  openingOverlay: boolean;
+  widthMode: "window" | "full";
+  activeMode: BtwThreadMode;
+  activeCtx: ExtensionContext | null;
+}
+
+function resolveMetaLabel(ctx: ExtensionContext | null, pi: ExtensionAPI): string {
+  const model = ctx?.model as { id?: string } | undefined;
+  const level = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined;
+  return [model?.id, level && level !== "off" ? level : undefined].filter(Boolean).join(" · ");
+}
+
+function resolveOverlayOptions(widthMode: "window" | "full"): Record<string, unknown> {
+  if (widthMode === "full") {
+    return { width: "100%", anchor: "bottom-center" };
+  }
+  const cols = process.stdout.columns;
+  const width =
+    typeof cols === "number" && cols > 0
+      ? Math.min(112, Math.max(50, Math.floor(cols * 0.86)))
+      : "86%";
+  return { width, minWidth: 50, anchor: "bottom-center", margin: { bottom: 1 } };
+}
+
+function closeOverlay(ctrl: BtwController, keepOverlayInstance = false): void {
+  const done = ctrl.closeDone;
+  const overlay = ctrl.overlay;
+  ctrl.closeDone = null;
+  ctrl.handle = null;
+  ctrl.openingOverlay = false;
+  if (!keepOverlayInstance) {
+    ctrl.overlay = null;
+    overlay?.dispose();
+  }
+  done?.();
+}
+
+function disposeAll(ctrl: BtwController): void {
+  ctrl.sessionGen += 1;
+  ctrl.pendingSession = null;
+  closeOverlay(ctrl);
+  ctrl.session?.dispose();
+  ctrl.session = null;
+  ctrl.activeCtx = null;
+}
+
+function createSideSessionPromise(
+  ctrl: BtwController,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  mode: BtwThreadMode,
+  gen: number,
+): Promise<BtwSideSession> {
+  const teaHome = resolveTeaHome(env);
+  const readLivePolicy = () => {
+    const liveCtx = ctrl.activeCtx ?? ctx;
+    return {
+      guardrails: resolveEffectiveConfig(teaHome, liveCtx.cwd, env).effective.guardrails,
+      readonlyModeEnabled: readSessionReadonlyMode(liveCtx),
+    };
+  };
+  const initialPolicy = readLivePolicy();
+  const sm = ctx.sessionManager as { getEntries?: () => unknown[]; getLeafId?: () => string | null };
+  const mainEntries = typeof sm.getEntries === "function" ? sm.getEntries() : [];
+  const mainLeafId = typeof sm.getLeafId === "function" ? sm.getLeafId() : null;
+
+  return createBtwSideSession({
+    cwd: ctx.cwd,
+    agentDir: teaHome,
+    mode,
+    guardrails: initialPolicy.guardrails,
+    readonlyModeEnabled: initialPolicy.readonlyModeEnabled,
+    resolvePolicy: readLivePolicy,
+    model: ctx.model,
+    thinkingLevel: typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined,
+    mainEntries,
+    mainLeafId,
+    onEvent: (ev) => ctrl.overlay?.pushStreamEvent(ev),
+  }).then((created) => {
+    if (ctrl.sessionGen !== gen) {
+      created.dispose();
+      throw new BtwSessionSupersededError();
+    }
+    ctrl.session = created;
+    if (ctrl.pendingSession?.gen === gen) ctrl.pendingSession = null;
+    return created;
+  }, (err) => {
+    if (ctrl.pendingSession?.gen === gen) ctrl.pendingSession = null;
+    throw err;
+  });
+}
+
+async function ensureSideSession(
+  ctrl: BtwController,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  mode: BtwThreadMode,
+  forceFresh: boolean,
+): Promise<BtwSideSession> {
+  ctrl.activeCtx = ctx;
+  if (!forceFresh && ctrl.session && ctrl.session.mode === mode) return ctrl.session;
+  if (!forceFresh && ctrl.pendingSession && ctrl.pendingSession.mode === mode) return ctrl.pendingSession.promise;
+
+  const replacing = forceFresh || ctrl.session !== null || ctrl.pendingSession !== null;
+  ctrl.sessionGen += 1;
+  const gen = ctrl.sessionGen;
+  ctrl.pendingSession = null;
+  ctrl.session?.dispose();
+  ctrl.session = null;
+  ctrl.activeMode = mode;
+  ctrl.overlay?.setMode(mode);
+  if (replacing) ctrl.overlay?.clearTranscript();
+
+  const promise = createSideSessionPromise(ctrl, pi, ctx, env, mode, gen);
+  ctrl.pendingSession = { mode, gen, promise };
+  return promise;
+}
+
+function submitQuestionInBackground(
+  ctrl: BtwController,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  mode: BtwThreadMode,
+  question: string,
+  forceFresh: boolean,
+): void {
+  if (!forceFresh && ctrl.session?.isBusy()) return;
+  void ensureSideSession(ctrl, pi, ctx, env, mode, forceFresh)
+    .then((side) => side.ask(question))
+    .catch((err) => {
+      if (err instanceof BtwSessionSupersededError) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (ctrl.overlay) ctrl.overlay.pushStreamEvent({ kind: "error", text: msg });
+      else ctx.ui.notify(msg, "error");
+    });
+}
+
+function mountOverlayCustomUi(
+  ctrl: BtwController,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  mode: BtwThreadMode,
+  existingOverlay: TeaBtwOverlay | null,
+): void {
+  const ui = ctx.ui as unknown as UiWithOverlay;
+  if (!ctx.hasUI || typeof ui.custom !== "function") return;
+  ctrl.openingOverlay = true;
+  const mountGen = ctrl.sessionGen;
+
+  void ui
+    .custom<void>(
+      (tui, theme, _keybindings, done) => {
+        ctrl.closeDone = () => done(undefined);
+        if (existingOverlay) {
+          existingOverlay.setMode(mode);
+          existingOverlay.resumeBlink();
+          ctrl.overlay = existingOverlay;
+          return existingOverlay;
+        }
+        const overlay = new TeaBtwOverlay(tui, theme, mode, {
+          onSubmit: (text) => {
+            const targetCtx = ctrl.activeCtx ?? ctx;
+            submitQuestionInBackground(ctrl, pi, targetCtx, env, ctrl.activeMode, text, false);
+          },
+          onAbortOrClose: () => {
+            if (ctrl.session?.isBusy()) {
+              void ctrl.session.abort().catch(() => undefined);
+              return;
+            }
+            closeOverlay(ctrl);
+          },
+          onUnfocus: () => ctrl.handle?.unfocus(),
+          onToggleWidth: () => {
+            ctrl.widthMode = ctrl.widthMode === "window" ? "full" : "window";
+            const preserved = ctrl.overlay;
+            closeOverlay(ctrl, true);
+            mountOverlayCustomUi(ctrl, pi, ctrl.activeCtx ?? ctx, env, ctrl.activeMode, preserved);
+          },
+          getWidthMode: () => ctrl.widthMode,
+          getMetaLabel: () => resolveMetaLabel(ctrl.activeCtx ?? ctx, pi),
+          isBusy: () => ctrl.session?.isBusy() ?? false,
+        });
+        ctrl.overlay = overlay;
+        return overlay;
+      },
+      {
+        overlay: true,
+        overlayOptions: () => resolveOverlayOptions(ctrl.widthMode),
+        onHandle: (handle) => {
+          ctrl.openingOverlay = false;
+          if (ctrl.sessionGen !== mountGen) {
+            handle.hide();
+            return;
+          }
+          ctrl.handle = handle;
+        },
+      },
+    )
+    .catch((err) => {
+      ctrl.openingOverlay = false;
+      ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+    });
+}
+
+function ensureOverlayOpen(
+  ctrl: BtwController,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  mode: BtwThreadMode,
+): void {
+  ctrl.activeCtx = ctx;
+  ctrl.activeMode = mode;
+  if (ctrl.overlay && ctrl.handle) {
+    ctrl.overlay.setMode(mode);
+    ctrl.handle.setHidden(false);
+    ctrl.handle.focus();
+    return;
+  }
+  if (ctrl.openingOverlay) return;
+  mountOverlayCustomUi(ctrl, pi, ctx, env, mode, null);
+}
+
+async function handleBtwAskStyleCommand(
+  ctrl: BtwController,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  mode: BtwThreadMode,
+  rawArgs: string,
+  forceFresh: boolean,
+): Promise<void> {
+  const question = rawArgs.trim();
+  if (!ctx.hasUI) {
+    if (!question) {
+      ctx.ui.notify("Pass a question inline when running /btw outside interactive TUI.", "warning");
+      return;
+    }
+    const side = await ensureSideSession(ctrl, pi, ctx, env, mode, forceFresh);
+    const answer = await side.ask(question);
+    ctx.ui.notify(answer || "(no answer)", "info");
+    return;
+  }
+  ensureOverlayOpen(ctrl, pi, ctx, env, mode);
+  if (question) {
+    submitQuestionInBackground(ctrl, pi, ctx, env, mode, question, forceFresh);
+  } else if (forceFresh || (ctrl.session && ctrl.session.mode !== mode)) {
+    void ensureSideSession(ctrl, pi, ctx, env, mode, forceFresh).catch((err) => {
+      if (err instanceof BtwSessionSupersededError) return;
+      ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+    });
+  }
+}
+
+async function handleBtwHandoff(ctrl: BtwController, pi: ExtensionAPI, ctx: ExtensionContext, summarize: boolean): Promise<void> {
+  if (ctrl.session?.isBusy()) {
+    ctx.ui.notify("Wait for the current BTW turn to finish (or press Esc to stop) before handing off.", "warning");
+    return;
+  }
+  const exchanges = ctrl.session?.getExchanges() ?? [];
+  if (exchanges.length === 0) {
+    ctx.ui.notify("No BTW side conversation to inject yet.", "warning");
+    return;
+  }
+  let payload = "";
+  if (summarize && ctrl.session) {
+    ctx.ui.notify("Summarizing BTW thread...", "info");
+    payload = await ctrl.session.summarize();
+  } else {
+    payload = formatBtwHandoffThread(exchanges);
+  }
+  if (!payload.trim()) {
+    ctx.ui.notify("BTW summary was empty; nothing injected.", "warning");
+    return;
+  }
+  closeOverlay(ctrl);
+  pi.sendUserMessage(`[BTW side conversation handoff]\n\n${payload}`, { deliverAs: "followUp" });
+  ctx.ui.notify(summarize ? "Injected BTW summary into main session." : "Injected BTW thread into main session.", "info");
+}
+
+function registerBtwSlashCommands(pi: ExtensionAPI, ctrl: BtwController, env: NodeJS.ProcessEnv): void {
+  const askSpecs: ReadonlyArray<{ name: string; description: string; mode: BtwThreadMode; fresh: boolean }> = [
+    { name: "btw", description: "Continue a guarded side conversation in a Tea-styled overlay: /btw [question]", mode: "contextual", fresh: false },
+    { name: "side", description: "Alias for /btw: continue a guarded side conversation", mode: "contextual", fresh: false },
+    { name: "btw:ask", description: "Ask a read-only side question (read/grep/find/ls only): /btw:ask [question]", mode: "readonly", fresh: false },
+    { name: "btw:tangent", description: "Start a contextless side conversation: /btw:tangent [question]", mode: "tangent", fresh: true },
+    { name: "btw:new", description: "Start a fresh BTW side thread with current main-session context: /btw:new [question]", mode: "contextual", fresh: true },
+  ];
+  for (const spec of askSpecs) {
+    pi.registerCommand(spec.name, {
+      description: spec.description,
+      async handler(args, ctx) {
+        await handleBtwAskStyleCommand(ctrl, pi, ctx, env, spec.mode, args, spec.fresh);
+      },
+    });
+  }
+  pi.registerCommand("btw:clear", {
+    description: "Dismiss the BTW overlay and clear the current side thread",
+    async handler(_args, ctx) {
+      disposeAll(ctrl);
+      ctx.ui.notify("Cleared BTW side conversation.", "info");
+    },
+  });
+  pi.registerCommand("btw:inject", {
+    description: "Inject the BTW side conversation into the main agent",
+    async handler(_args, ctx) {
+      await handleBtwHandoff(ctrl, pi, ctx, false);
+    },
+  });
+  pi.registerCommand("btw:summarize", {
+    description: "Summarize the BTW side conversation and inject it into the main agent",
+    async handler(_args, ctx) {
+      await handleBtwHandoff(ctrl, pi, ctx, true);
+    },
+  });
+}
+
+export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+  const ctrl: BtwController = {
+    session: null,
+    pendingSession: null,
+    sessionGen: 0,
+    overlay: null,
+    handle: null,
+    closeDone: null,
+    openingOverlay: false,
+    widthMode: "window",
+    activeMode: "contextual",
+    activeCtx: null,
+  };
+
+  pi.on("session_start", (_event, ctx) => {
+    disposeAll(ctrl);
+    ctrl.activeCtx = ctx;
+  });
+  pi.on("session_shutdown", () => disposeAll(ctrl));
+
+  registerBtwSlashCommands(pi, ctrl, env);
+
+  if (typeof pi.registerShortcut === "function") {
+    pi.registerShortcut("alt+/", {
+      description: "Toggle focus between main session and BTW overlay",
+      handler(ctx) {
+        if (!ctrl.handle) {
+          ensureOverlayOpen(ctrl, pi, ctx, env, ctrl.activeMode);
+          return;
+        }
+        if (ctrl.handle.isFocused()) ctrl.handle.unfocus();
+        else ctrl.handle.focus();
+      },
+    });
+  }
+}

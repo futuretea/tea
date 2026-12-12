@@ -199,7 +199,13 @@ function formatDiffStatsSuffix(diffStats: { readonly added: number; readonly rem
   return { plain, styled };
 }
 
-function formatFailedToolBulletLine(last: ToolGroupNode, safeWidth: number, pad: string, theme: ToolTimelineTheme): string {
+function formatFailedToolBulletLine(
+  last: ToolGroupNode,
+  safeWidth: number,
+  pad: string,
+  theme: ToolTimelineTheme,
+  showExpandHint = true,
+): string {
   const failVerb =
     last.category === "run"
       ? "Ran"
@@ -211,8 +217,10 @@ function formatFailedToolBulletLine(last: ToolGroupNode, safeWidth: number, pad:
   const dot = theme.fg("error", "●");
   const headPlain = `${pad}● ${failVerb}`;
   const headStyled = `${pad}${dot} ${theme.fg("toolTitle", failVerb)}`;
-  const tailPlain = " failed (ctrl+o to expand)";
-  const tailStyled = ` ${theme.fg("error", "failed")} ${theme.fg("dim", "(ctrl+o to expand)")}`;
+  const tailPlain = showExpandHint ? " failed (ctrl+o to expand)" : " failed";
+  const tailStyled = showExpandHint
+    ? ` ${theme.fg("error", "failed")} ${theme.fg("dim", "(ctrl+o to expand)")}`
+    : ` ${theme.fg("error", "failed")}`;
   const innerBudget = safeWidth - measureVisibleWidth(headPlain) - measureVisibleWidth(tailPlain) - 3;
   if (innerBudget >= 6 && last.label) {
     const clipped = clipInsideParens(last.label, innerBudget);
@@ -223,6 +231,7 @@ function formatFailedToolBulletLine(last: ToolGroupNode, safeWidth: number, pad:
 
 export interface ToolBulletRenderOptions {
   readonly runningFilled?: boolean;
+  readonly showExpandHint?: boolean;
 }
 
 export function formatGroupedToolBulletLine(
@@ -235,7 +244,7 @@ export function formatGroupedToolBulletLine(
   const safeWidth = Math.max(1, Math.floor(width));
   const pad = " ".repeat(Math.max(0, padX));
   const last = nodes[nodes.length - 1]!;
-  if (last.isError) return formatFailedToolBulletLine(last, safeWidth, pad, theme);
+  if (last.isError) return formatFailedToolBulletLine(last, safeWidth, pad, theme, options.showExpandHint);
 
   const anyPartial = nodes.some((n) => n.isPartial);
   const { action, rawDetail, repeatSuffix, diffStats } = buildGroupHeaderAndDetail(nodes, anyPartial);
@@ -326,6 +335,11 @@ export class ToolTimelineGroupTracker {
 
   getGroupMembers(groupId: number): ToolGroupNode[] {
     return this.nodes.filter((n) => n.groupId === groupId);
+  }
+
+  getGroupMembersForId(id: string): ToolGroupNode[] {
+    const node = this.byId.get(id);
+    return node ? this.getGroupMembers(node.groupId) : [];
   }
 
   hasPartialNodes(): boolean {

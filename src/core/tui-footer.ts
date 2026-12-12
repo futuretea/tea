@@ -56,7 +56,7 @@ export interface TeaFooterRenderInput {
   extensionStatuses: ReadonlyMap<string, string>;
 }
 
-const ANSI_ESCAPE_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~])/g;
+const ANSI_ESCAPE_RE = /\x1b(?:[\]_][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~])/g;
 const MIN_ELAPSED_MS = 100;
 const CHARS_PER_TOKEN_ESTIMATE = 4;
 

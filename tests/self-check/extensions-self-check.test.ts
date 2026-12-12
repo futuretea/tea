@@ -14,6 +14,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
+import { TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
 import { countDiffLineStats } from "../../src/extensions/compact-tools-ext.js";
 import { formatCompactThinkingLine, formatGroupedToolBulletLine } from "../../src/extensions/tool-timeline-group.js";
 import { TeaPromptEditor } from "../../src/extensions/prompt-editor-ext.js";
@@ -1175,8 +1176,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(typeof parTool.renderCall).toBe("function");
     expect(typeof parTool.renderResult).toBe("function");
 
-    expect(subTool.renderCall?.({ agent: "research", prompt: "check footer" }, plainTheme).render(80)[0]).toContain("Agent(research)");
-    expect(parTool.renderCall?.({ tasks: [{ id: "a" }, { id: "b" }] }, plainTheme).render(80)[0]).toContain("Parallel Agents (2)");
+    expect(subTool.renderCall?.({ agent: "research", prompt: "check footer" }, plainTheme).render(80)[0]).toContain("○ Running @research (check footer)");
+    expect(parTool.renderCall?.({ tasks: [{ id: "a" }, { id: "b" }] }, plainTheme).render(80)[0]).toContain("○ Running 2 agents (a, b)");
 
     const preAborted = new AbortController();
     preAborted.abort();
@@ -1188,9 +1189,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(resObj.details?.messages).toBeUndefined();
 
     const renderedCard = subTool.renderResult?.(res, { expanded: false, isPartial: false }, plainTheme).render(90) ?? [];
-    expect(renderedCard[0]).toContain("Agent(subagent)");
-    expect(renderedCard[0]).toContain("#subagent-1");
+    expect(renderedCard[0]).toContain("● Ran @subagent");
     expect(renderedCard[0]).toContain("aborted");
+    expect(renderedCard.join("\n")).toContain("#subagent-1");
 
     // parallel_readonly_subagents records child runIds and strips raw messages from details
     const parRes = await parTool.execute(
@@ -2072,5 +2073,145 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     installedFactory = customSentinel;
     await harness.emit("session_start", { type: "session_start" }, ctxUi);
     expect(installedFactory).toBe(customSentinel);
+  });
+
+  it("registers Tea-native /btw commands and renders overlay matching main-session > prompt, single-line thinking, 4-state grouped tools, and turn timing", async () => {
+    const teaHome = makeTempDir("tea-sc-btw-home-");
+    const repo = makeTempDir("tea-sc-btw-repo-");
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+
+    for (const cmd of ["btw", "side", "btw:ask", "btw:tangent", "btw:new", "btw:clear", "btw:inject", "btw:summarize"]) {
+      expect(harness.commands.has(cmd)).toBe(true);
+    }
+
+    const btwTheme = {
+      fg: (c: string, s: string) =>
+        c === "accent" ? `\x1b[36m${s}\x1b[0m` : c === "success" ? `\x1b[32m${s}\x1b[0m` : c === "error" ? `\x1b[31m${s}\x1b[0m` : `\x1b[2m${s}\x1b[0m`,
+      bold: (s: string) => `\x1b[1m${s}\x1b[0m`,
+    };
+    let renders = 0;
+    let submitted = "";
+    const overlay = new TeaBtwOverlay(
+      { requestRender: () => { renders += 1; } },
+      btwTheme,
+      "readonly",
+      {
+        onSubmit: (t) => { submitted = t; },
+        onAbortOrClose: () => {},
+        onUnfocus: () => {},
+        onToggleWidth: () => {},
+        getWidthMode: () => "window",
+        getMetaLabel: () => "test-model · high",
+        isBusy: () => false,
+      },
+    );
+
+    overlay.pushStreamEvent({ kind: "user", text: "What does auth.ts do?" });
+    overlay.pushStreamEvent({ kind: "thinking_delta", text: "Inspecting auth helper paths first." });
+    overlay.pushStreamEvent({ kind: "tool", tool: { kind: "tool_start", toolCallId: "t1", toolName: "read", args: { path: "src/auth.ts" } } });
+    overlay.pushStreamEvent({ kind: "tool", tool: { kind: "tool_end", toolCallId: "t1", toolName: "read", isError: false } });
+    overlay.pushStreamEvent({ kind: "tool", tool: { kind: "tool_start", toolCallId: "t2", toolName: "read", args: { path: "src/index.ts" } } });
+    overlay.pushStreamEvent({ kind: "tool", tool: { kind: "tool_end", toolCallId: "t2", toolName: "read", isError: false } });
+    overlay.pushStreamEvent({ kind: "text_delta", text: "It validates **tokens** cleanly." });
+    overlay.pushStreamEvent({ kind: "agent_end", durationMs: 2400, steps: 2, toolCalls: 2, outcome: "completed" });
+
+    const lines = overlay.render(76);
+    for (const line of lines) {
+      expect(measureVisibleWidth(line)).toBe(76);
+    }
+    const plain = lines.map((l) => stripAnsi(l)).join("\n");
+    expect(plain).toContain("BTW · read-only");
+    expect(plain).toContain(" > What does auth.ts do?");
+    expect(plain).toContain("○ Thought (Inspecting auth helper paths first.)");
+    expect(plain).toContain("● Explored 2 files (auth.ts, index.ts)");
+    expect(plain).toContain("It validates tokens cleanly.");
+    expect(plain).toContain("✦ Brewed for 2.4s · 2 steps · 2 tools");
+    expect(plain).not.toContain("[YOU]");
+    expect(plain).not.toContain("[THINKING]");
+    expect(plain).not.toContain("[TOOL]");
+    expect(renders).toBeGreaterThan(0);
+
+    // Failed tool line inside BTW overlay omits non-functional (ctrl+o to expand)
+    overlay.pushStreamEvent({ kind: "tool", tool: { kind: "tool_start", toolCallId: "t3", toolName: "bash", args: { command: "false" } } });
+    overlay.pushStreamEvent({ kind: "tool", tool: { kind: "tool_end", toolCallId: "t3", toolName: "bash", isError: true } });
+    const failedPlain = overlay.render(76).map((l) => stripAnsi(l)).join("\n");
+    expect(failedPlain).toContain("● Ran (false) failed");
+    expect(failedPlain).not.toContain("ctrl+o to expand");
+
+    // Focused composer with CURSOR_MARKER (\x1b_pi:c\x07) preserves exact 76-col box width even on long drafts
+    let busy = false;
+    let aborted = 0;
+    let toggledWidth = 0;
+    const focusedOverlay = new TeaBtwOverlay(
+      { requestRender: () => {} },
+      btwTheme,
+      "contextual",
+      {
+        onSubmit: (t) => { submitted = t; },
+        onAbortOrClose: () => { aborted += 1; },
+        onUnfocus: () => {},
+        onToggleWidth: () => { toggledWidth += 1; },
+        getWidthMode: () => "window",
+        getMetaLabel: () => "test-model",
+        isBusy: () => busy,
+      },
+    );
+    focusedOverlay.focused = true;
+    focusedOverlay.handleInput("\x1b[200~hello\nworld\x1b[201~");
+    const focusedLines = focusedOverlay.render(76);
+    for (const line of focusedLines) {
+      expect(measureVisibleWidth(line)).toBe(76);
+    }
+    expect(focusedLines.some((l) => l.includes("\x1b_pi:c\x07"))).toBe(true);
+    expect(stripAnsi(focusedLines.join("\n"))).not.toContain("_pi:c");
+
+    // Enter while busy does not wipe draft or submit; Enter when idle submits normalized paste
+    busy = true;
+    submitted = "";
+    focusedOverlay.handleInput("\x1b[13u");
+    expect(submitted).toBe("");
+    busy = false;
+    focusedOverlay.handleInput("\x1b[13u");
+    expect(submitted).toBe("hello world");
+
+    // Kitty CSI-u Escape and Alt+W work cleanly
+    focusedOverlay.handleInput("\x1b[27u");
+    focusedOverlay.handleInput("\x1b[119;3u");
+    expect(aborted).toBe(1);
+    expect(toggledWidth).toBe(1);
+
+    // Narrow terminal width never overflows requested width
+    for (const line of focusedOverlay.render(12)) {
+      expect(measureVisibleWidth(line)).toBe(12);
+    }
+    focusedOverlay.dispose();
+    overlay.dispose();
+
+    // Subagent renderShell: "self", renderCall/renderResult dedup, and per-registration blink cleanup
+    const subTool = harness.tools.get("subagent");
+    expect((subTool as { renderShell?: string } | undefined)?.renderShell).toBe("self");
+    const sharedState: Record<string, unknown> = {};
+    let invalidated = 0;
+    const callComp = (subTool as { renderCall?: (a: unknown, t: unknown, c: unknown) => { render(w: number): string[] } }).renderCall?.(
+      { agent: "research", prompt: "inspect" },
+      btwTheme,
+      { state: sharedState, invalidate: () => { invalidated += 1; } },
+    );
+    expect(stripAnsi(callComp?.render(80).join("\n") ?? "")).toContain("Running @research");
+    const resultComp = (subTool as { renderResult?: (r: unknown, o: unknown, t: unknown, c: unknown) => { render(w: number): string[] } }).renderResult?.(
+      { content: [{ type: "text", text: "ok" }], details: { status: "completed", agent: "research", capability: "readonly", model: "m", durationMs: 500, turnsUsed: 1, toolCalls: 1, summary: "done", mutated: false, truncated: false, grantedSkills: [] } },
+      { expanded: false, isPartial: false },
+      btwTheme,
+      { state: sharedState, invalidate: () => { invalidated += 1; } },
+    );
+    expect(sharedState.__teaHasSubagentResult).toBe(true);
+    expect(callComp?.render(80)).toEqual([]);
+    expect(stripAnsi(resultComp?.render(80).join("\n") ?? "")).toContain("● Ran @research");
+    await harness.emit("agent_end", { type: "agent_end" }, harness.makeCtx(repo));
+    expect(invalidated).toBe(0);
+
+    // /btw:clear notifies cleanly
+    await harness.runCommand("btw:clear", "", harness.makeCtx(repo));
+    expect(harness.notifications.at(-1)?.message).toContain("Cleared BTW");
   });
 });

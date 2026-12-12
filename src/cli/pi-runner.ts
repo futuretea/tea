@@ -74,16 +74,6 @@ export function resolveBuiltinExtensionEntry(): string {
   return fileURLToPath(new URL("../extensions/index.js", import.meta.url));
 }
 
-export function resolveBundledBtwExtensionEntry(): string | undefined {
-  try {
-    const pkgJsonPath = requireFromHere.resolve("pi-btw/package.json");
-    const entry = join(dirname(pkgJsonPath), "extensions", "btw.ts");
-    return existsSync(entry) ? entry : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export function resolveBundledPlanExtensionEntry(): string | undefined {
   try {
     const pkgJsonPath = requireFromHere.resolve("@narumitw/pi-plan-mode/package.json");
@@ -106,8 +96,6 @@ export function resolveBundledGoalExtensionEntry(): string | undefined {
 
 export function resolveBuiltinExtensionEntries(): string[] {
   const entries = [resolveBuiltinExtensionEntry()];
-  const btwEntry = resolveBundledBtwExtensionEntry();
-  if (btwEntry) entries.push(btwEntry);
   const planEntry = resolveBundledPlanExtensionEntry();
   if (planEntry) entries.push(planEntry);
   const goalEntry = resolveBundledGoalExtensionEntry();

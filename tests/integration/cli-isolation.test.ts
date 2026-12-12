@@ -7,7 +7,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   buildPiChildEnv,
   formatTeaResumeCommand,
-  resolveBundledBtwExtensionEntry,
   resolveBundledGoalExtensionEntry,
   resolveBundledPlanExtensionEntry,
   resolveBuiltinExtensionEntries,
@@ -136,7 +135,7 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
 
     const env = { ...process.env, HOME: fakeHome, TEA_HOME: teaHome, TEA_PI_BIN: fakePi };
 
-    // Session args get -e <tea-ext>, -e <pi-btw>, -e <@narumitw/pi-plan-mode>, and -e <@narumitw/pi-goal>
+    // Session args get -e <tea-ext>, -e <@narumitw/pi-plan-mode>, and -e <@narumitw/pi-goal>
     const sessionRun = spawnSync(process.execPath, [CLI_ENTRY, "-p", "hi"], { cwd: repo, env, encoding: "utf8" });
     expect(sessionRun.status).toBe(0);
     const sessionOut = JSON.parse(sessionRun.stdout) as { agentDir: string; argv: string[] };
@@ -144,12 +143,10 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(sessionOut.argv[0]).toBe("-e");
     expect(sessionOut.argv[1]).toMatch(/dist\/extensions\/index\.js$/);
     expect(sessionOut.argv[2]).toBe("-e");
-    expect(sessionOut.argv[3]).toMatch(/pi-btw\/extensions\/btw\.ts$/);
+    expect(sessionOut.argv[3]).toMatch(/@narumitw\/pi-plan-mode\/dist\/index\.ts$/);
     expect(sessionOut.argv[4]).toBe("-e");
-    expect(sessionOut.argv[5]).toMatch(/@narumitw\/pi-plan-mode\/dist\/index\.ts$/);
-    expect(sessionOut.argv[6]).toBe("-e");
-    expect(sessionOut.argv[7]).toMatch(/@narumitw\/pi-goal\/dist\/index\.ts$/);
-    expect(sessionOut.argv.slice(8)).toEqual(["-p", "hi"]);
+    expect(sessionOut.argv[5]).toMatch(/@narumitw\/pi-goal\/dist\/index\.ts$/);
+    expect(sessionOut.argv.slice(6)).toEqual(["-p", "hi"]);
 
     // Built-in subcommand skips -e
     const authRun = spawnSync(process.execPath, [CLI_ENTRY, "auth", "status"], { cwd: repo, env, encoding: "utf8" });
@@ -205,11 +202,7 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(extraArgRes.stderr).toContain("Usage: tea trust");
   });
 
-  it("loads bundled Tea, pi-btw, @narumitw/pi-plan-mode, and @narumitw/pi-goal extensions cleanly together in Pi 1.9.1 without errors", async () => {
-    const btwEntry = resolveBundledBtwExtensionEntry();
-    expect(btwEntry).toBeDefined();
-    expect(btwEntry).toMatch(/pi-btw\/extensions\/btw\.ts$/);
-
+  it("loads Tea built-in (including native /btw), @narumitw/pi-plan-mode, and @narumitw/pi-goal extensions cleanly together in Pi 1.9.1 without errors", async () => {
     const planEntry = resolveBundledPlanExtensionEntry();
     expect(planEntry).toBeDefined();
     expect(planEntry).toMatch(/@narumitw\/pi-plan-mode\/dist\/index\.ts$/);

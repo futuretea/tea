@@ -2,7 +2,7 @@
 
 Open-source CLI wrapper and extension kit built on top of [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`1.9.1`, never patched or forked).
 
-`tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Read-only guard, Git write auth, secret drop, protected paths), a generic external Gate CLI engine backed by Pi's native project-path trust store, role-capable isolated subagents (single + parallel read-only) with per-role model and effort overrides, plus bundled `/plan` collaborative planning, `/goal` autonomous loops, and `/btw` side conversations.
+`tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Read-only guard, Git write auth, secret drop, protected paths), a generic external Gate CLI engine backed by Pi's native project-path trust store, role-capable isolated subagents (single + parallel read-only) with per-role model and effort overrides, a built-in guarded `/btw` side-chat overlay, plus bundled `/plan` collaborative planning and `/goal` autonomous loops.
 
 ## Requirements
 
@@ -83,7 +83,7 @@ tea
 | `/subagent-effort [@<role>] [<effort> \| clear [--all] \| status] [--save \| --save=local]` | Switch reasoning effort for newly dispatched subagents |
 | `/plan [start \| <prompt>]` | Bundled collaborative plan mode (`@narumitw/pi-plan-mode`) |
 | `/goal [<objective> \| status \| pause \| resume \| clear]` | Bundled autonomous single-objective goal loop (`@narumitw/pi-goal`, explicit `goal_complete`/`goal_blocked`/`goal_wait` tools) |
-| `/btw:ask <question>` | Bundled read-only side conversation (`pi-btw`, `Alt+/` toggles focus) |
+| `/btw:ask <question>` | Built-in guarded read-only side conversation (`Alt+/` toggles focus, `Alt+W` toggles width; `/btw` for contextual; enforces live Tea guardrails, `/readonly`, and `git commit` block, while `before_settle` gate propagation remains scoped to main-session turns and subagents) |
 
 ### Environment Variables
 
@@ -190,16 +190,17 @@ Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description
 - **Same-session `resume` & history inspector**: every completed run (including children of `parallel_readonly_subagents`) receives a session-scoped run ID (e.g. `code-review-1`). Pass `resume: "code-review-1"` to `subagent` (or run `/subagent resume code-review-1 <prompt>`) to continue the same conversation with a fresh turn budget while enforcing current guardrails and role ceilings; run `/subagent` or `/subagent history [id]` to inspect recent session runs.
 - Tools & commands: `subagent` (`executionMode: "sequential"`, supports `agent`, `prompt`, `resume`, `skills`), `parallel_readonly_subagents` (`executionMode: "parallel"`, bounded read-only batch), `/subagent [@<agent>] <prompt>` / `/subagent resume <id> <prompt>` / `/subagent history [id]` / `/subagent list`, plus `/subagent-model` and `/subagent-effort`.
 
-### 5. Bundled Community Workflows: `/plan`, `/goal` & `/btw`
+### 5. Built-In `/btw` & Bundled Community Workflows (`/plan`, `/goal`)
 
-`tea` bundles three MIT-licensed Pi 1.x extensions via Pi's native `-e` mechanism (all isolated to `<TEA_HOME>` via Pi's `getAgentDir()`):
+- **Multi-Turn Side Conversations (`/btw`)** — built-in Tea-native overlay sharing the main session's colored `>` prompt, single-line thinking, 4-state grouped bullet tool timeline, and turn duration summaries (`Alt+/` switches focus, `Alt+W` toggles width):
+  - `/btw:ask [question]`: **recommended default** — inherits main-session context and restricts tools strictly to read-only (`read`/`grep`/`find`/`ls`).
+  - `/btw [question]` (alias `/side`), `/btw:new [question]`, `/btw:tangent [question]` (contextless): contextual or fresh side session governed by Tea's guardrails (`/readonly`, `protectedPaths`, `secretDrop`, `git commit` block).
+  - `/btw:inject` / `/btw:summarize` / `/btw:clear`: hand off the side thread or its summary back to the main agent, or clear the thread.
+
+`tea` also bundles two MIT-licensed Pi 1.x extensions via Pi's native `-e` mechanism (both isolated to `<TEA_HOME>` via Pi's `getAgentDir()`):
 
 - **Collaborative Plan Mode (`/plan`)** — bundled [`@narumitw/pi-plan-mode`](https://github.com/narumiruna/pi-extensions) (MIT): run `/plan`, `/plan start`, or `/plan <prompt>` to explore a codebase read-only, answer structured clarifying questions, review a private Markdown draft plan, and hand off to same-session or fresh-session implementation upon approval (config at `<TEA_HOME>/pi-plan-mode.json`). Distinct from Tea's hard `/readonly` guardrail.
 - **Autonomous Goal Loop (`/goal`)** — bundled [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions) (MIT): run `/goal <objective>` to keep Pi advancing a single session-scoped objective across settled idle boundaries until it explicitly calls `goal_complete`, `goal_blocked`, or `goal_wait`, or hits configurable safety/token limits (run `/goal` for interactive manager & settings at `<TEA_HOME>/pi-goal.json`). All tool calls run in the main session and remain governed by Tea's guardrails and gates.
-- **Multi-Turn Side Conversations (`/btw`)** — bundled [`pi-btw`](https://github.com/dbachelder/pi-btw) (MIT): hold multi-turn side conversations in a floating overlay without polluting the main transcript (`Alt+/` switches focus):
-  - `/btw:ask <question>`: **recommended default** — inherits main-session context and restricts tools strictly to read-only (`read`/`grep`/`find`/`ls`).
-  - `/btw <question>` (alias `/side`), `/btw:new [question]`, `/btw:tangent <question>` (contextless): full side sub-session with `read`/`bash`/`edit`/`write` (runs outside Tea's `guard-gate-ext`; see Security Boundaries below).
-  - `/btw:summarize` / `/btw:inject` / `/btw:clear` / `/btw:model` / `/btw:thinking`: condense or hand results back to the main agent, or use a cheaper/faster model in the side thread.
 
 ### 6. Optional Starter Pack (`tea-stack`)
 
@@ -228,7 +229,7 @@ If you want a ready-made, low-token-tax rule + skill + reviewer workflow out of 
 - **Upstream Pi Integrity**: `@futuretea/tea` is an independent open-source launcher and extension kit that invokes the unmodified upstream `@earendil-works/pi-coding-agent` runtime without forking or patching Pi core. Provider authentication and subscription usage remain governed by upstream Pi and each model provider's terms of service.
 - **Profile Isolation**: `tea` never silently reads or mutates `~/.pi/agent`.
 - **Secret Redaction**: High-confidence secrets (PEM private keys, AWS/GitHub/API/Slack tokens) are blocked before file writes without echoing plaintext.
-- **Bundled `/btw`, `/plan` & `/goal` Guardrail Boundary**: `/btw`, `/side`, `/btw:new`, and `/btw:tangent` run inside `pi-btw`'s own child session with `read`/`bash`/`edit`/`write` **outside** Tea's `guard-gate-ext` (Read-only guard, `protectedPaths`, `secretDrop`, `gitWriteAuth`, and parent `before_settle` gate propagation are not enforced; `btw.json` reads `<TEA_HOME>/btw.json` and Pi-trusted `<repo>/.pi/btw.json`). Use `/btw:ask` for read-only side questions, or Tea's `subagent` / `parallel_readonly_subagents` when Tea guardrails must apply. Bundled `@narumitw/pi-plan-mode` (`/plan`, config at `<TEA_HOME>/pi-plan-mode.json`) manages its own private Markdown draft while keeping project files read-only; if Tea's `/readonly on` is simultaneously enabled, Tea's `guard-gate-ext` blocks writes globally until `/readonly off`. Bundled `@narumitw/pi-goal` (`/goal`, config at `<TEA_HOME>/pi-goal.json`) executes inside the main Pi session so Tea's guardrails and gates remain enforced, while automatic continuations can trigger repeated paid model turns up to configured safety/budget limits.
+- **Built-In `/btw` & Bundled `/plan` / `/goal` Guardrail Boundary**: Tea's built-in `/btw` side sessions enforce Tea's live `evaluateToolCallGuardrail` (`/readonly`, `protectedPaths`, `secretDrop`, `gitWriteAuth`) and unconditionally block `git commit`, while `/btw:ask` further restricts tools strictly to read-only (`read`/`grep`/`find`/`ls`); `before_settle` gate mutation propagation remains scoped to main-session turns and subagents rather than interactive `/btw` side chats. Bundled `@narumitw/pi-plan-mode` (`/plan`, config at `<TEA_HOME>/pi-plan-mode.json`) manages its own private Markdown draft while keeping project files read-only; if Tea's `/readonly on` is simultaneously enabled, Tea's `guard-gate-ext` blocks writes globally until `/readonly off`. Bundled `@narumitw/pi-goal` (`/goal`, config at `<TEA_HOME>/pi-goal.json`) executes inside the main Pi session so Tea's guardrails and gates remain enforced, while automatic continuations can trigger repeated paid model turns up to configured safety/budget limits.
 - **Known Limitation (Command Pattern Guardrails)**: Read-only mode and Git write interception inspect tool names and shell command text without building a full OS sandbox or POSIX shell AST interpreter. Indirect mutations hidden inside opaque helper scripts rely on repository permissions and external pre-commit/before-settle gates.
 
 ## Development & Offline Verification
