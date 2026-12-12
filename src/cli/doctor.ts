@@ -10,7 +10,6 @@ import {
 } from "../core/config-layers.js";
 import { type SkillBudgetReport, resolveExternalMounts } from "../core/mounts.js";
 import {
-  computeAdapterTrustTarget,
   computeGateTrustTarget,
   listTrustedEntries,
   verifyTrust,
@@ -41,12 +40,6 @@ export interface DoctorReport {
     requiresTrust: boolean;
     trustStatus?: string;
     binaryFound: boolean;
-  }>;
-  adapters: Array<{
-    id: string;
-    enabled: boolean;
-    hooks: string[];
-    trustStatus: string;
   }>;
   trustLedger: { entriesCount: number; corrupt: boolean };
 }
@@ -124,17 +117,6 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
     };
   });
 
-  const adapters = effective.adapters.map((adapter) => {
-    const target = computeAdapterTrustTarget(adapter, cwd);
-    const trustStatus = "error" in target ? `error(${target.error})` : verifyTrust(teaHome, target).status;
-    return {
-      id: adapter.id,
-      enabled: adapter.enabled,
-      hooks: [...adapter.hooks],
-      trustStatus,
-    };
-  });
-
   const ok = nodeOk && piOk && !ledgerInfo.corrupt;
   return {
     ok,
@@ -168,7 +150,6 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
       protectedPathsCount: effective.guardrails.protectedPaths?.length ?? 0,
     },
     gates,
-    adapters,
     trustLedger: { entriesCount: ledgerInfo.entries.length, corrupt: ledgerInfo.corrupt },
   };
 }
@@ -211,9 +192,6 @@ export async function runDoctorCommand(
     lines.push(
       `  * gate ${g.id}: enabled=${g.enabled} onMissing=${g.onMissing} bin=${g.binaryFound ? "found" : "missing"}${g.trustStatus ? ` trust=${g.trustStatus}` : ""}`,
     );
-  }
-  for (const a of report.adapters) {
-    lines.push(`  * adapter ${a.id}: enabled=${a.enabled} hooks=[${a.hooks.join(",")}] trust=${a.trustStatus}`);
   }
   for (const w of [...report.config.warnings, ...report.mounts.warnings]) {
     lines.push(`  ! warning: ${w}`);

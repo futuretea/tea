@@ -1,7 +1,6 @@
 export type SourceLayer = "default" | "shared" | "local" | "project";
 export type SkillTier = "always" | "manual" | "disabled";
 export type GateTrigger = "before_settle" | "pre_commit" | "manual";
-export type AdapterHook = "status" | "prompt" | "verify";
 export type SubagentCapability = "readonly" | "readonly-shell" | "shell" | "write";
 export type SubagentEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
@@ -68,17 +67,6 @@ export interface GateConfig {
   requiresTrust: boolean;
 }
 
-export interface AdapterConfig {
-  id: string;
-  scriptPath: string;
-  command: string[];
-  hooks: AdapterHook[];
-  timeoutMs: number;
-  enabled: boolean;
-  sourceLayer: SourceLayer;
-  requiresTrust: boolean;
-}
-
 export interface TeaEffectiveConfig {
   teaHome: string;
   piSettings: Record<string, unknown>;
@@ -86,7 +74,6 @@ export interface TeaEffectiveConfig {
   guardrails: GuardrailsConfig;
   subagents: SubagentsConfig;
   gates: GateConfig[];
-  adapters: AdapterConfig[];
 }
 
 export interface ConfigResolveResult {

@@ -2,8 +2,6 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  type AdapterConfig,
-  type AdapterHook,
   type ConfigResolveResult,
   DEFAULT_SKILL_BUDGET,
   type GateConfig,
@@ -27,9 +25,8 @@ import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicW
 export * from "./config-schema.js";
 
 const NON_EXECUTABLE_PI_KEY_SET = new Set<string>(NON_EXECUTABLE_PI_KEYS);
-const PROJECT_ALLOWED_TOP_LEVEL_KEYS = new Set<string>(["gates", "adapters", "protectedPaths"]);
+const PROJECT_ALLOWED_TOP_LEVEL_KEYS = new Set<string>(["gates", "protectedPaths"]);
 const VALID_TRIGGERS = new Set<GateTrigger>(["before_settle", "pre_commit", "manual"]);
-const VALID_ADAPTER_HOOKS = new Set<AdapterHook>(["status", "prompt", "verify"]);
 const VALID_SUBAGENT_CAPABILITIES = new Set<SubagentCapability>(["readonly", "readonly-shell", "shell", "write"]);
 const VALID_SUBAGENT_EFFORT_SET = new Set<SubagentEffort>(VALID_SUBAGENT_EFFORTS);
 const SAFE_PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -95,30 +92,6 @@ function normalizeGateEntry(raw: unknown, layer: SourceLayer): Partial<GateConfi
   if (typeof raw.enabled === "boolean") out.enabled = raw.enabled;
   if (raw.onMissing === "warn" || raw.onMissing === "block") out.onMissing = raw.onMissing;
   return out;
-}
-
-function normalizeAdapterEntry(raw: unknown, layer: SourceLayer): AdapterConfig | null {
-  if (!isRecord(raw) || typeof raw.id !== "string" || !raw.id.trim()) return null;
-  if (typeof raw.scriptPath !== "string" || !raw.scriptPath.trim()) return null;
-  const command = normalizeStringArray(raw.command);
-  if (command.length === 0) return null;
-  const hooks = Array.isArray(raw.hooks)
-    ? raw.hooks.filter((h): h is AdapterHook => typeof h === "string" && VALID_ADAPTER_HOOKS.has(h as AdapterHook))
-    : (["status", "prompt", "verify"] as AdapterHook[]);
-  const timeoutMs =
-    typeof raw.timeoutMs === "number" && Number.isFinite(raw.timeoutMs) && raw.timeoutMs > 0
-      ? Math.floor(raw.timeoutMs)
-      : 10_000;
-  return {
-    id: raw.id.trim(),
-    scriptPath: raw.scriptPath.trim(),
-    command,
-    hooks: hooks.length > 0 ? [...new Set(hooks)] : ["status"],
-    timeoutMs,
-    enabled: typeof raw.enabled === "boolean" ? raw.enabled : true,
-    sourceLayer: layer,
-    requiresTrust: true,
-  };
 }
 
 function mergeGlobalPiSettings(target: Record<string, unknown>, raw: unknown, warnings: string[], layerName: string): void {
@@ -329,17 +302,6 @@ function mergeGlobalGates(effective: TeaEffectiveConfig, raw: unknown, layer: "s
   }
 }
 
-function mergeGlobalAdapters(effective: TeaEffectiveConfig, raw: unknown, layer: "shared" | "local"): void {
-  if (!Array.isArray(raw)) return;
-  for (const entry of raw) {
-    const adapter = normalizeAdapterEntry(entry, layer);
-    if (!adapter) continue;
-    const idx = effective.adapters.findIndex((a) => a.id === adapter.id);
-    if (idx >= 0) effective.adapters[idx] = adapter;
-    else effective.adapters.push(adapter);
-  }
-}
-
 function mergeGlobalLayer(
   effective: TeaEffectiveConfig,
   raw: Record<string, unknown>,
@@ -351,7 +313,6 @@ function mergeGlobalLayer(
   mergeSubagents(effective.subagents, raw.subagents, warnings);
   mergeGuardrails(effective, raw.guardrails, layer);
   mergeGlobalGates(effective, raw.gates, layer);
-  mergeGlobalAdapters(effective, raw.adapters, layer);
 }
 
 function sanitizeAndMergeProjectLayer(
@@ -408,26 +369,6 @@ function sanitizeAndMergeProjectLayer(
     }
   }
 
-  if (Array.isArray(raw.adapters)) {
-    for (const entry of raw.adapters) {
-      const adapter = normalizeAdapterEntry(entry, "project");
-      if (!adapter) continue;
-      const existing = effective.adapters.find((a) => a.id === adapter.id);
-      if (existing && existing.sourceLayer !== "project") {
-        warnings.push(
-          `Security strip: project config cannot disable or override higher-trust adapter "${adapter.id}"`,
-        );
-        continue;
-      }
-      if (existing) {
-        const idx = effective.adapters.indexOf(existing);
-        effective.adapters[idx] = adapter;
-      } else {
-        effective.adapters.push(adapter);
-      }
-    }
-  }
-
   if (Array.isArray(raw.protectedPaths)) {
     const list = effective.guardrails.protectedPaths ?? [];
     for (const entry of raw.protectedPaths) {
@@ -456,7 +397,6 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     guardrails: { planReadonly: false, gitWriteAuth: true, secretDrop: true, protectedPaths: [] },
     subagents: { defaultCapability: "readonly", profiles: {} },
     gates: [{ ...DEFAULT_TEA_GUARD_GATE, command: [...DEFAULT_TEA_GUARD_GATE.command], triggers: [...DEFAULT_TEA_GUARD_GATE.triggers] }],
-    adapters: [],
   };
 
   const sharedPath = env.TEA_CONFIG?.trim() ? resolve(env.TEA_CONFIG.trim()) : join(teaHome, "tea.config.json");

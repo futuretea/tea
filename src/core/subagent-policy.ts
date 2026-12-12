@@ -21,7 +21,6 @@ export const SUBAGENT_ALWAYS_EXCLUDED_TOOLS = [
   "tool_search",
   "mcp__*",
   "subagent",
-  "readonly_subagent",
   "parallel_readonly_subagents",
 ] as const;
 
@@ -34,7 +33,6 @@ export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
   "tool_search",
   "mcp__*",
   "subagent",
-  "readonly_subagent",
   "parallel_readonly_subagents",
 ] as const;
 
@@ -64,10 +62,16 @@ export interface SubagentSessionInspection {
   thinkingLevel?: string;
 }
 
-export interface ReadonlySubagentRequest {
+export interface SubagentRequest {
   prompt: string;
   cwd: string;
   agentDir: string;
+  capability?: SubagentCapability;
+  agentName?: string;
+  rolePrompt?: string;
+  grantedSkills?: ReadonlyArray<GrantedSkillContent>;
+  guardrails?: GuardrailsConfig;
+  planModeEnabled?: boolean;
   maxTurns?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -81,32 +85,20 @@ export interface ReadonlySubagentRequest {
   onDispose?: () => void;
 }
 
-export interface SubagentRequest extends ReadonlySubagentRequest {
-  capability?: SubagentCapability;
-  agentName?: string;
-  rolePrompt?: string;
-  grantedSkills?: ReadonlyArray<GrantedSkillContent>;
-  guardrails?: GuardrailsConfig;
-  planModeEnabled?: boolean;
-}
-
-export interface ReadonlySubagentResult {
+export interface SubagentResult {
   status: SubagentRunStatus;
   summary: string;
   turnsUsed: number;
   durationMs: number;
   toolsAllowed: readonly string[];
+  capability: SubagentCapability;
+  agent?: string;
   model?: string;
   effort?: string;
   effortPolicy?: SubagentEffortPolicy;
-  error?: string;
-}
-
-export interface SubagentResult extends ReadonlySubagentResult {
-  capability: SubagentCapability;
-  agent?: string;
   loadedSkills: Array<{ name: string; filePath: string }>;
   mutated: boolean;
+  error?: string;
 }
 
 export function resolveSubagentBudget(input?: { maxTurns?: number; timeoutMs?: number }): SubagentBudget {
@@ -514,8 +506,4 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
       request.onDispose?.();
     }
   }
-}
-
-export async function runReadonlySubagent(request: ReadonlySubagentRequest): Promise<ReadonlySubagentResult> {
-  return runSubagent({ ...request, capability: "readonly" });
 }

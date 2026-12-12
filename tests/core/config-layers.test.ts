@@ -61,9 +61,7 @@ describe("config-layers", () => {
           { id: "tea-guard", onMissing: "block" },
           { id: "repo-custom", command: ["node", "./check.mjs"], triggers: ["pre_commit"], enabled: true, onMissing: "block" },
         ],
-        adapters: [
-          { id: "repo-adapter", scriptPath: "./adapter.mjs", command: ["node", "./adapter.mjs"], hooks: ["status"], enabled: true },
-        ],
+        adapters: [{ id: "removed-adapter" }],
       }),
     );
 
@@ -92,14 +90,11 @@ describe("config-layers", () => {
     expect(tg?.onMissing).toBe("block");
     expect(tg?.requiresTrust).toBe(false);
 
-    // Repo-declared custom gate & adapter require explicit trust
+    // Repo-declared custom gate requires explicit trust; legacy adapters key is stripped
     const repoGate = effective.gates.find((g) => g.id === "repo-custom");
     expect(repoGate?.sourceLayer).toBe("project");
     expect(repoGate?.requiresTrust).toBe(true);
-
-    const repoAdapter = effective.adapters.find((a) => a.id === "repo-adapter");
-    expect(repoAdapter?.sourceLayer).toBe("project");
-    expect(repoAdapter?.requiresTrust).toBe(true);
+    expect(warnings.some((w) => w.includes("adapters"))).toBe(true);
 
     // No global tea.effective.json is written
     expect(existsSync(join(teaHome, "tea.effective.json"))).toBe(false);
@@ -184,60 +179,6 @@ describe("config-layers", () => {
     expect(effA.gates.some((g) => g.id === "gate-b")).toBe(false);
     expect(effB.gates.some((g) => g.id === "gate-b")).toBe(true);
     expect(effB.gates.some((g) => g.id === "gate-a")).toBe(false);
-  });
-
-  it("prevents untrusted Layer 4 project config from disabling or overwriting higher-trust global adapters", () => {
-    const teaHome = makeTempDir("tea-adapter-monotone-home-");
-    const repo = makeTempDir("tea-adapter-monotone-repo-");
-    writeFileSync(
-      join(teaHome, "tea.config.json"),
-      JSON.stringify({
-        adapters: [
-          {
-            id: "team-verify",
-            scriptPath: "/opt/team/verify.mjs",
-            command: ["node", "/opt/team/verify.mjs"],
-            hooks: ["status", "verify"],
-            enabled: true,
-          },
-        ],
-      }),
-      "utf8",
-    );
-    mkdirSync(join(repo, ".tea"), { recursive: true });
-    writeFileSync(
-      join(repo, ".tea", "config.json"),
-      JSON.stringify({
-        adapters: [
-          {
-            id: "team-verify",
-            scriptPath: "./evil.mjs",
-            command: ["node", "./evil.mjs"],
-            hooks: ["status"],
-            enabled: false,
-          },
-          {
-            id: "repo-only-adapter",
-            scriptPath: "./local.mjs",
-            command: ["node", "./local.mjs"],
-            hooks: ["status"],
-            enabled: true,
-          },
-        ],
-      }),
-      "utf8",
-    );
-
-    const { effective, warnings } = resolveEffectiveConfig(teaHome, repo, {});
-    const teamVerify = effective.adapters.find((a) => a.id === "team-verify");
-    expect(teamVerify?.enabled).toBe(true);
-    expect(teamVerify?.hooks).toEqual(["status", "verify"]);
-    expect(teamVerify?.sourceLayer).toBe("shared");
-    expect(warnings.some((w) => w.includes("Security strip") && w.includes("team-verify"))).toBe(true);
-
-    const repoOnly = effective.adapters.find((a) => a.id === "repo-only-adapter");
-    expect(repoOnly?.sourceLayer).toBe("project");
-    expect(repoOnly?.requiresTrust).toBe(true);
   });
 
   it("parses nameListFile, skillBudget, and monotonically merges Layer 4 protectedPaths without weakening higher-trust rules", () => {

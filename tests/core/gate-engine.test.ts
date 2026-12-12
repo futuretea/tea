@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,7 +9,13 @@ import {
   runGatesForTrigger,
   runSingleGate,
 } from "../../src/core/gate-engine.js";
-import { approveTrust, computeGateTrustTarget } from "../../src/core/trust-ledger.js";
+import {
+  approveTrust,
+  computeGateTrustTarget,
+  listTrustedEntries,
+  revokeTrust,
+  verifyTrust,
+} from "../../src/core/trust-ledger.js";
 
 const tempDirs: string[] = [];
 
@@ -206,5 +212,143 @@ describe("external gate CLI engine and single-use audited bypass", () => {
     expect(replayRun.blocked).toBe(true);
     expect(replayRun.bypassed).toBe(false);
     expect(audits).toHaveLength(1);
+  });
+
+  it("enforces SHA-256 trust ledger drift, symlink swap, argv drift, corrupt ledger fail-closed, and list/revoke", async () => {
+    const teaHome = makeTempDir("tea-gate-trust-home-");
+    const repo = makeTempDir("tea-gate-trust-repo-");
+    const scriptA = join(repo, "gate-a.mjs");
+    const scriptB = join(repo, "gate-b.mjs");
+    const linkPath = join(repo, "gate-link.mjs");
+
+    writeFileSync(scriptA, "process.exit(0);\n", "utf8");
+    writeFileSync(scriptB, "process.exit(0);\n// altered\n", "utf8");
+    symlinkSync(scriptA, linkPath);
+
+    const gate: GateConfig = {
+      id: "repo-gate",
+      command: [process.execPath, "./gate-link.mjs"],
+      triggers: ["pre_commit"],
+      timeoutMs: 5000,
+      enabled: true,
+      onMissing: "block",
+      sourceLayer: "project",
+      requiresTrust: true,
+    };
+
+    const target = computeGateTrustTarget(gate, repo);
+    expect("error" in target).toBe(false);
+    if ("error" in target) return;
+
+    expect(verifyTrust(teaHome, target).status).toBe("untrusted");
+    await approveTrust(teaHome, target);
+    expect(verifyTrust(teaHome, target).status).toBe("trusted");
+    expect(listTrustedEntries(teaHome).entries).toHaveLength(1);
+
+    // 1-byte script drift -> hash_drift
+    writeFileSync(scriptA, "process.exit(0);\n ", "utf8");
+    const driftedTarget = computeGateTrustTarget(gate, repo);
+    expect("error" in driftedTarget).toBe(false);
+    if (!("error" in driftedTarget)) {
+      expect(verifyTrust(teaHome, driftedTarget).status).toBe("hash_drift");
+    }
+
+    // Symlink swap -> hash_drift
+    unlinkSync(linkPath);
+    symlinkSync(scriptB, linkPath);
+    const swappedTarget = computeGateTrustTarget(gate, repo);
+    expect("error" in swappedTarget).toBe(false);
+    if (!("error" in swappedTarget)) {
+      expect(verifyTrust(teaHome, swappedTarget).status).toBe("hash_drift");
+    }
+
+    // Argv modification -> hash_drift
+    const alteredTarget = computeGateTrustTarget({ ...gate, command: [process.execPath, "./gate-link.mjs", "--extra"] }, repo);
+    expect("error" in alteredTarget).toBe(false);
+    if (!("error" in alteredTarget)) {
+      expect(verifyTrust(teaHome, alteredTarget).status).toBe("hash_drift");
+    }
+
+    // Revoke by relative script path against explicit cwd -> untrusted
+    const revoked = await revokeTrust(teaHome, "./gate-a.mjs", repo);
+    expect(revoked).toBe(true);
+    expect(verifyTrust(teaHome, target).status).toBe("untrusted");
+
+    // Direct executable + positional data file MUST hash executable AND data file (preventing bypass via gate.sh edit)
+    const directExec = join(repo, "gate.sh");
+    const dataFile = join(repo, "data.json");
+    writeFileSync(directExec, "#!/bin/sh\nexit 0\n", "utf8");
+    writeFileSync(dataFile, '{"ok":true}\n', "utf8");
+    const directGate: GateConfig = {
+      ...gate,
+      id: "direct-exec-gate",
+      command: ["./gate.sh", "./data.json"],
+    };
+    const directTarget = computeGateTrustTarget(directGate, repo);
+    expect("error" in directTarget).toBe(false);
+    if (!("error" in directTarget)) {
+      await approveTrust(teaHome, directTarget);
+      expect(verifyTrust(teaHome, directTarget).status).toBe("trusted");
+      writeFileSync(directExec, "#!/bin/sh\necho tampered\nexit 0\n", "utf8");
+      const tamperedDirect = computeGateTrustTarget(directGate, repo);
+      expect("error" in tamperedDirect).toBe(false);
+      if (!("error" in tamperedDirect)) {
+        expect(verifyTrust(teaHome, tamperedDirect).status).toBe("hash_drift");
+      }
+    }
+
+    // Multi-file & --flag=path interpreter args MUST hash ALL referenced scripts
+    const preloadScript = join(repo, "preload.mjs");
+    const mainScript = join(repo, "main-gate.mjs");
+    writeFileSync(preloadScript, "export const x = 1;\n", "utf8");
+    writeFileSync(mainScript, "process.exit(0);\n", "utf8");
+    const multiGate: GateConfig = {
+      ...gate,
+      id: "multi-arg-gate",
+      command: [process.execPath, "--import=./preload.mjs", "./main-gate.mjs"],
+    };
+    const multiTarget = computeGateTrustTarget(multiGate, repo);
+    expect("error" in multiTarget).toBe(false);
+    if (!("error" in multiTarget)) {
+      await approveTrust(teaHome, multiTarget);
+      expect(verifyTrust(teaHome, multiTarget).status).toBe("trusted");
+      // Tampering --import=./preload.mjs triggers hash_drift
+      writeFileSync(preloadScript, "export const x = 2;\n", "utf8");
+      const preloadDrift = computeGateTrustTarget(multiGate, repo);
+      if (!("error" in preloadDrift)) expect(verifyTrust(teaHome, preloadDrift).status).toBe("hash_drift");
+      // Restore preload and tamper main-gate.mjs -> triggers hash_drift
+      writeFileSync(preloadScript, "export const x = 1;\n", "utf8");
+      writeFileSync(mainScript, "process.exit(1);\n", "utf8");
+      const mainDrift = computeGateTrustTarget(multiGate, repo);
+      if (!("error" in mainDrift)) expect(verifyTrust(teaHome, mainDrift).status).toBe("hash_drift");
+    }
+
+    // Missing executable path fails closed in computeGateTrustTarget and runSingleGate
+    const missingGate: GateConfig = { ...gate, id: "missing-exec", command: ["./nonexistent-gate.sh"] };
+    expect("error" in computeGateTrustTarget(missingGate, repo)).toBe(true);
+    const missingRes = await runSingleGate(missingGate, { teaHome, cwd: repo, trigger: "pre_commit" });
+    expect(missingRes.blocked).toBe(true);
+    expect(missingRes.status).toBe("untrusted_block");
+
+    // Legacy v1 ledger containing a well-formed kind:"adapter" entry stays valid (does NOT corrupt approved gates)
+    const ledgerPath = join(teaHome, "trust-ledger.json");
+    const freshTarget = computeGateTrustTarget(directGate, repo);
+    expect("error" in freshTarget).toBe(false);
+    if (!("error" in freshTarget)) {
+      await approveTrust(teaHome, freshTarget);
+      const rawLedger = JSON.parse(readFileSync(ledgerPath, "utf8")) as { version: 1; entries: Record<string, unknown> };
+      rawLedger.entries["adapter:legacy:/tmp/old.mjs"] = {
+        key: "adapter:legacy:/tmp/old.mjs",
+        approvedAt: "2026-01-01T00:00:00.000Z",
+        target: { kind: "adapter", id: "legacy", realPath: "/tmp/old.mjs", command: ["node", "/tmp/old.mjs"], sha256: "abc" },
+      };
+      writeFileSync(ledgerPath, JSON.stringify(rawLedger, null, 2), "utf8");
+      expect(listTrustedEntries(teaHome).corrupt).toBe(false);
+      expect(verifyTrust(teaHome, freshTarget).status).toBe("trusted");
+    }
+
+    // Corrupt ledger JSON -> ledger_corrupt (fail-closed)
+    writeFileSync(ledgerPath, "{broken json", "utf8");
+    expect(verifyTrust(teaHome, target).status).toBe("ledger_corrupt");
   });
 });

@@ -7,6 +7,5 @@ export * from "./core/mounts.js";
 export * from "./core/subagent-parallel.js";
 export * from "./core/subagent-policy.js";
 export * from "./core/trust-ledger.js";
-export * from "./core/workflow-adapter.js";
 export { registerTeaBuiltinExtensions } from "./extensions/index.js";
 export { runCli } from "./cli/main.js";

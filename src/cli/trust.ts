@@ -1,7 +1,6 @@
 import { resolveEffectiveConfig, resolveTeaHome } from "../core/config-layers.js";
 import {
   approveTrust,
-  computeAdapterTrustTarget,
   computeGateTrustTarget,
   formatTrustSummary,
   listTrustedEntries,
@@ -32,15 +31,6 @@ export async function runTrustCommand(
     }
 
     const { effective } = resolveEffectiveConfig(teaHome, cwd, env);
-    for (const adapter of effective.adapters) {
-      const target = computeAdapterTrustTarget(adapter, cwd);
-      if (!("error" in target)) {
-        const check = verifyTrust(teaHome, target);
-        if (check.status !== "trusted") {
-          process.stdout.write(`[pending] ${check.status}: ${check.displaySummary}\n`);
-        }
-      }
-    }
     for (const gate of effective.gates) {
       if (!gate.requiresTrust) continue;
       const target = computeGateTrustTarget(gate, cwd);
@@ -57,21 +47,10 @@ export async function runTrustCommand(
   if (sub === "approve") {
     const id = args[1]?.trim();
     if (!id) {
-      process.stderr.write("Usage: tea trust approve <adapter-or-gate-id>\n");
+      process.stderr.write("Usage: tea trust approve <gate-id>\n");
       return 1;
     }
     const { effective } = resolveEffectiveConfig(teaHome, cwd, env);
-    const adapter = effective.adapters.find((a) => a.id === id);
-    if (adapter) {
-      const target = computeAdapterTrustTarget(adapter, cwd);
-      if ("error" in target) {
-        process.stderr.write(`[tea trust] ${target.error}\n`);
-        return 1;
-      }
-      await approveTrust(teaHome, target);
-      process.stdout.write(`[tea trust] Approved: ${formatTrustSummary(target)}\n`);
-      return 0;
-    }
     const gate = effective.gates.find((g) => g.id === id && g.requiresTrust);
     if (gate) {
       const target = computeGateTrustTarget(gate, cwd);
@@ -83,7 +62,7 @@ export async function runTrustCommand(
       process.stdout.write(`[tea trust] Approved: ${formatTrustSummary(target)}\n`);
       return 0;
     }
-    process.stderr.write(`[tea trust] No adapter or trust-requiring project gate found with id '${id}' in ${cwd}.\n`);
+    process.stderr.write(`[tea trust] No trust-requiring project gate found with id '${id}' in ${cwd}.\n`);
     return 1;
   }
 
@@ -93,7 +72,7 @@ export async function runTrustCommand(
       process.stderr.write("Usage: tea trust revoke <key|id|script-path>\n");
       return 1;
     }
-    const removed = await revokeTrust(teaHome, target);
+    const removed = await revokeTrust(teaHome, target, cwd);
     if (removed) {
       process.stdout.write(`[tea trust] Revoked trust for '${target}'.\n`);
       return 0;

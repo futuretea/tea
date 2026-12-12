@@ -2,7 +2,7 @@
 
 Open-source CLI wrapper and extension kit built on top of [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`1.9.1`, never patched or forked).
 
-`tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Plan mode, Git write auth, secret drop, protected paths), a generic external Gate CLI engine, an explicitly-trusted read-only workflow adapter protocol, and role-capable isolated subagents with per-role model and effort overrides.
+`tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Plan mode, Git write auth, secret drop, protected paths), a generic external Gate CLI engine with SHA-256 project-gate trust verification, and role-capable isolated subagents (single + parallel read-only) with per-role model and effort overrides.
 
 ## Requirements
 
@@ -70,8 +70,8 @@ Configuration layers merge in ascending priority:
 4. **Repository layer**: `<repo>/.tea/config.json` (evaluated strictly in-memory per `(teaHome, cwd)` and never synced into `<TEA_HOME>/settings.json`).
 
 Security sanitization on Layer 4 (`<repo>/.tea/config.json`):
-- Only top-level `gates`, `adapters`, and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
-- Repository `gates[]`, `adapters[]`, and `protectedPaths[]` are strictly monotonic: they cannot disable or weaken higher-trust rules declared in Layers 1–3. Any new or command-modified repository gate is flagged `requiresTrust: true` and blocked until approved via `tea trust approve <id>`.
+- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
+- Repository `gates[]` and `protectedPaths[]` are strictly monotonic: they cannot disable or weaken higher-trust rules declared in Layers 1–3. Any new or command-modified repository gate is flagged `requiresTrust: true` and blocked until approved via `tea trust approve <id>`.
 
 ## Public Extension Contracts
 
@@ -130,15 +130,13 @@ In-session commands:
 - `/git-allow [--once|status|clear]` — authorize one Git write operation
 - `/gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]]` — run gates or issue a single-use audited bypass
 
-### 3. Read-Only Workflow Adapter Protocol & Unified Trust Ledger
+### 3. Project Gate Trust Ledger
 
-Adapters communicate strictly via read-only JSON over stdin/stdout (`protocolVersion: "1"`, hooks: `status`, `prompt`, `verify`) and never gain host write tools.
-
-Before any adapter or repository-declared custom gate executes, `tea` verifies its canonical path, command argv, and script SHA-256 against `<TEA_HOME>/trust-ledger.json` (fail-closed on missing entry, 1-byte drift, symlink swap, or corrupt ledger):
+Before any repository-declared custom gate executes, `tea` verifies its canonical repo path, command argv, and script SHA-256 against `<TEA_HOME>/trust-ledger.json` (fail-closed on missing entry, 1-byte drift, symlink swap, or corrupt ledger):
 
 ```bash
 tea trust list
-tea trust approve <adapter-or-gate-id>
+tea trust approve <gate-id>
 tea trust revoke <key-or-id-or-path>
 ```
 
@@ -156,7 +154,7 @@ Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description
 - **Strict isolation**: every subagent runs in-memory (`SessionManager.inMemory()`, `SettingsManager.inMemory(..., { projectTrusted: false })`, non-nested, zero ambient skills/extensions/context files, hard turn cap `20` and timeout cap `300s`).
 - **On-demand skill grants**: pass `skills: ["<skill-name>"]` to `subagent` to inject only the requested allowed skills (respects `skillTiers`; `disabled` skills are rejected).
 - **Parallel read-only fan-out**: call `parallel_readonly_subagents` with `tasks: [...]` (1–6 tasks, default concurrency 3 / hard cap 4) for concurrent code/security/structure reviews with live TUI progress updates and deterministic ordered summaries. Mounted `readonly` and `readonly-shell` roles are preserved under `planReadonly` guardrails; `shell`/`write` roles are clamped to `readonly`.
-- Tools & commands: `subagent` (`executionMode: "sequential"`, supports `agent`, `prompt`, `skills`), `readonly_subagent` (`executionMode: "parallel"`, strictly `readonly`), `parallel_readonly_subagents` (`executionMode: "parallel"`, bounded read-only batch), and `/subagent [@<agent>] <prompt>` / `/subagent list`.
+- Tools & commands: `subagent` (`executionMode: "sequential"`, supports `agent`, `prompt`, `skills`), `parallel_readonly_subagents` (`executionMode: "parallel"`, bounded read-only batch), and `/subagent [@<agent>] <prompt>` / `/subagent list`.
 
 ### 5. Optional Starter Pack (`tea-stack`)
 

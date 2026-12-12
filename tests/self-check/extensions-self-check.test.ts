@@ -118,11 +118,13 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     // Zero-mount check first
     const env = { ...process.env, TEA_HOME: teaHome };
     const harness = createMockExtensionHarness(env);
-    expect(harness.tools.has("readonly_subagent")).toBe(true);
+    expect(harness.tools.has("subagent")).toBe(true);
+    expect(harness.tools.has("parallel_readonly_subagents")).toBe(true);
+    expect(harness.tools.has("readonly_subagent")).toBe(false);
     expect(harness.commands.has("plan")).toBe(true);
     expect(harness.commands.has("gate")).toBe(true);
     expect(harness.commands.has("git-allow")).toBe(true);
-    expect(harness.commands.has("adapter")).toBe(true);
+    expect(harness.commands.has("adapter")).toBe(false);
     expect(harness.commands.has("subagent")).toBe(true);
 
     const ctx = harness.makeCtx(repo);
@@ -351,71 +353,6 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(s3.continue).toBe(false);
   });
 
-  it("enforces adapter trust interactive approval and validates promptSection names (Seam #5)", async () => {
-    const teaHome = makeTempDir("tea-sc-adapter-home-");
-    const repo = makeTempDir("tea-sc-adapter-repo-");
-    const script = join(repo, "adapter.mjs");
-    writeFileSync(
-      script,
-      `
-      let buf = "";
-      process.stdin.on("data", (d) => (buf += d));
-      process.stdin.on("end", () => {
-        const req = JSON.parse(buf);
-        process.stdout.write(JSON.stringify({
-          ok: true,
-          statusText: "ready",
-          promptSection: { name: "workflow_meta", content: "hook=" + req.hook }
-        }));
-      });
-      `,
-      "utf8",
-    );
-    mkdirSync(join(repo, ".tea"), { recursive: true });
-    writeFileSync(
-      join(repo, ".tea", "config.json"),
-      JSON.stringify({
-        adapters: [
-          { id: "sample", scriptPath: "./adapter.mjs", command: [process.execPath, "./adapter.mjs"], hooks: ["status", "prompt"] },
-        ],
-      }),
-      "utf8",
-    );
-
-    const env = { ...process.env, TEA_HOME: teaHome };
-    const harness = createMockExtensionHarness(env);
-
-    // Non-interactive -> fail-closed (does not inject section)
-    const nonInteractiveCtx = harness.makeCtx(repo, { hasUI: false });
-    const sectionsNonInteractive: Record<string, string> = {};
-    await harness.emit(
-      "before_agent_start",
-      {
-        type: "before_agent_start",
-        prompt: "hi",
-        systemPrompt: "",
-        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [], sections: sectionsNonInteractive },
-      } as unknown as BeforeAgentStartEvent,
-      nonInteractiveCtx,
-    );
-    expect(sectionsNonInteractive.workflow_meta).toBeUndefined();
-
-    // Interactive confirm -> approves SHA-256 and injects validated promptSection
-    const interactiveCtx = harness.makeCtx(repo, { hasUI: true, confirmResult: true });
-    const sectionsInteractive: Record<string, string> = {};
-    await harness.emit(
-      "before_agent_start",
-      {
-        type: "before_agent_start",
-        prompt: "hi",
-        systemPrompt: "",
-        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [], sections: sectionsInteractive },
-      } as unknown as BeforeAgentStartEvent,
-      interactiveCtx,
-    );
-    expect(sectionsInteractive.workflow_meta).toBe("hook=prompt");
-  });
-
   it("emits skillBudget advisory on session_start, blocks Turn-1 native disabled skill, and enforces global + repo protectedPaths", async () => {
     const teaHome = makeTempDir("tea-sc-p2-home-");
     const repo = makeTempDir("tea-sc-p2-repo-");
@@ -553,7 +490,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
 
     const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
     expect(harness.tools.has("subagent")).toBe(true);
-    expect(harness.tools.has("readonly_subagent")).toBe(true);
+    expect(harness.tools.has("parallel_readonly_subagents")).toBe(true);
+    expect(harness.tools.has("readonly_subagent")).toBe(false);
     const ctx = harness.makeCtx(repo);
 
     // 1. before_agent_start injects compact [tea-agents] catalog via structured sections without returning forceSystemPrompt
@@ -585,15 +523,6 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const prevNotifies = harness.notifications.length;
     await harness.runCommand("subagent", "@coding", ctx);
     expect(harness.notifications.slice(prevNotifies).some((n) => n.message.includes("Usage: /subagent @<agent> <prompt>"))).toBe(true);
-
-    // 2b. readonly_subagent clamps a write-profiled agent strictly to readonly (verify via unknown-agent / abort path)
-    const readonlyTool = harness.tools.get("readonly_subagent") as {
-      execute: (id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, c: ExtensionContext) => Promise<{ content: Array<{ text: string }>; details?: { capability?: string } }>;
-    };
-    const preAborted = new AbortController();
-    preAborted.abort();
-    const clampedRes = await readonlyTool.execute("ro1", { agent: "coding", prompt: "inspect" }, preAborted.signal, undefined, ctx);
-    expect(clampedRes.details?.capability).toBe("readonly");
 
     // 3. subagent tool_result with details.mutated === true triggers before_settle gate
     await harness.emit(
@@ -709,13 +638,27 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(resolvedRes.details?.effortPolicy).toBe("profile_override");
     expect(resolvedRes.content[0]?.text).toContain("model=prov/review-strong effort=xhigh");
 
-    // 3. readonly_subagent also honors configured model & effort while clamping capability to readonly,
+    // 3. parallel_readonly_subagents also honors configured model & effort,
     //    and omitted profile effort inherits parent ctx.thinkingLevel (inherit_parent)
-    const readonlyTool = harness.tools.get("readonly_subagent") as typeof subagentTool;
-    const roReviewRes = await readonlyTool.execute("m3", { agent: "code-review", prompt: "review" }, preAborted.signal, undefined, authedCtx);
-    expect(roReviewRes.details?.capability).toBe("readonly");
-    expect(roReviewRes.details?.model).toBe("prov/review-strong");
-    expect(roReviewRes.details?.effort).toBe("xhigh");
+    const parallelTool = harness.tools.get("parallel_readonly_subagents") as {
+      execute: (
+        id: string,
+        params: Record<string, unknown>,
+        signal: AbortSignal | undefined,
+        onUpdate: unknown,
+        c: ExtensionContext,
+      ) => Promise<{ details?: { results?: Array<{ result: { capability?: string; model?: string; effort?: string } }> } }>;
+    };
+    const parReviewRes = await parallelTool.execute(
+      "m3",
+      { tasks: [{ agent: "code-review", prompt: "review" }] },
+      preAborted.signal,
+      undefined,
+      authedCtx,
+    );
+    expect(parReviewRes.details?.results?.[0]?.result.capability).toBe("readonly");
+    expect(parReviewRes.details?.results?.[0]?.result.model).toBe("prov/review-strong");
+    expect(parReviewRes.details?.results?.[0]?.result.effort).toBe("xhigh");
 
     const inheritCtx = { ...authedCtx, thinkingLevel: "medium" } as unknown as ExtensionContext;
     const inheritRes = await subagentTool.execute("m4", { prompt: "default task" }, preAborted.signal, undefined, inheritCtx);
@@ -781,27 +724,6 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     );
     expect(contextFiles.some((f) => f.content.includes("# Pack Baseline Rules"))).toBe(true);
     expect(sections.tea_agents).toContain("code-reviewer [readonly-shell]");
-
-    // readonly_subagent still strictly clamps a readonly-shell profile to readonly (no bash)
-    const readonlyTool = harness.tools.get("readonly_subagent") as {
-      execute: (
-        id: string,
-        params: Record<string, unknown>,
-        signal: AbortSignal | undefined,
-        onUpdate: unknown,
-        c: ExtensionContext,
-      ) => Promise<{ details?: { capability?: string } }>;
-    };
-    const preAborted = new AbortController();
-    preAborted.abort();
-    const clampedRoShell = await readonlyTool.execute(
-      "ro-pack-1",
-      { agent: "code-reviewer", prompt: "inspect" },
-      preAborted.signal,
-      undefined,
-      ctx,
-    );
-    expect(clampedRoShell.details?.capability).toBe("readonly");
   });
 
   it("enforces executionMode, preflight fail-closed, capability clamping, progress updates, and settle-gate propagation for parallel_readonly_subagents", async () => {
@@ -841,9 +763,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
     const ctx = harness.makeCtx(repo);
 
-    // 1. Execution modes & annotations are correctly declared on all 3 subagent tools
+    // 1. Execution modes & annotations are correctly declared on subagent tools
     const subTool = harness.tools.get("subagent") as { executionMode?: string };
-    const roTool = harness.tools.get("readonly_subagent") as { executionMode?: string; annotations?: { readOnlyHint?: boolean } };
     const parTool = harness.tools.get("parallel_readonly_subagents") as {
       executionMode?: string;
       annotations?: { readOnlyHint?: boolean };
@@ -861,8 +782,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     };
 
     expect(subTool.executionMode).toBe("sequential");
-    expect(roTool.executionMode).toBe("parallel");
-    expect(roTool.annotations?.readOnlyHint).toBe(true);
+    expect(harness.tools.has("readonly_subagent")).toBe(false);
     expect(parTool.executionMode).toBe("parallel");
     expect(parTool.annotations?.readOnlyHint).toBe(true);
 

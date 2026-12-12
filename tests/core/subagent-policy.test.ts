@@ -19,7 +19,6 @@ import {
   type SubagentSessionInspection,
   isReadonlyToolAllowed,
   resolveSubagentBudget,
-  runReadonlySubagent,
   runSubagent,
 } from "../../src/core/subagent-policy.js";
 
@@ -117,7 +116,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     for (const tool of READONLY_SUBAGENT_TOOLS) {
       expect(isReadonlyToolAllowed(tool)).toBe(true);
     }
-    for (const forbidden of ["write", "edit", "bash", "powershell", "readonly_subagent", "mcp__evil"]) {
+    for (const forbidden of ["write", "edit", "bash", "powershell", "subagent", "parallel_readonly_subagents", "mcp__evil"]) {
       expect(isReadonlyToolAllowed(forbidden)).toBe(false);
     }
   });
@@ -150,7 +149,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     let inspected: SubagentSessionInspection | undefined;
     let disposed = false;
 
-    const result = await runReadonlySubagent({
+    const result = await runSubagent({
       prompt: "Summarize repo structure",
       cwd: repo,
       agentDir,
@@ -197,7 +196,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     // 1. Infinite tool loop -> cut off at maxTurns = 2
     let loopDisposed = false;
     let callCount = 0;
-    const loopRes = await runReadonlySubagent({
+    const loopRes = await runSubagent({
       prompt: "Keep inspecting",
       cwd: repo,
       agentDir,
@@ -233,7 +232,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
 
     // 2. Slow stream -> timeout
     let timeoutDisposed = false;
-    const timeoutRes = await runReadonlySubagent({
+    const timeoutRes = await runSubagent({
       prompt: "Slow request",
       cwd: repo,
       agentDir,
@@ -270,7 +269,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     let abortDisposed = false;
     const controller = new AbortController();
     setTimeout(() => controller.abort(), 50);
-    const abortRes = await runReadonlySubagent({
+    const abortRes = await runSubagent({
       prompt: "Abortable request",
       cwd: repo,
       agentDir,

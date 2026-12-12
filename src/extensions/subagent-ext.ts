@@ -65,30 +65,6 @@ const SubagentParams = Type.Object({
   ),
 });
 
-const ReadonlySubagentParams = Type.Object({
-  agent: Type.Optional(
-    Type.String({
-      description: "Optional mounted agent role name (always clamped to read-only tools).",
-    }),
-  ),
-  prompt: Type.String({ description: "Read-only research or review task prompt for the isolated subagent." }),
-  skills: Type.Optional(
-    Type.Array(Type.String(), {
-      description: "Optional skill names to grant on demand (disabled skills are rejected).",
-    }),
-  ),
-  maxTurns: Type.Optional(
-    Type.Number({
-      description: `Maximum agent turns (default ${DEFAULT_SUBAGENT_MAX_TURNS}, hard cap ${HARD_MAX_SUBAGENT_TURNS}).`,
-    }),
-  ),
-  timeoutMs: Type.Optional(
-    Type.Number({
-      description: `Hard timeout in milliseconds (default ${DEFAULT_SUBAGENT_TIMEOUT_MS}, hard cap ${HARD_MAX_SUBAGENT_TIMEOUT_MS}).`,
-    }),
-  ),
-});
-
 const ParallelSubagentTaskItemParams = Type.Object({
   id: Type.Optional(Type.String({ description: "Optional short label for this task in progress and summary output." })),
   agent: Type.Optional(
@@ -127,7 +103,7 @@ const ParallelReadonlySubagentsParams = Type.Object({
   ),
 });
 
-type CapabilityClampMode = "configured" | "strict-readonly" | "parallel-readonly";
+type CapabilityClampMode = "configured" | "parallel-readonly";
 
 interface SingleTaskInput {
   agent?: string;
@@ -200,7 +176,6 @@ function resolveEffectiveCapability(
   defaultCapability: SubagentCapability,
 ): SubagentCapability {
   const base = cardCapability ?? defaultCapability;
-  if (mode === "strict-readonly") return "readonly";
   if (mode === "parallel-readonly") return clampParallelReadonlyCapability(base);
   return base;
 }
@@ -502,33 +477,6 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
         task: params,
         mode: "configured",
         toolLabel: "subagent",
-        signal,
-        onUpdate,
-        ctx,
-        env,
-      });
-      return {
-        content: [{ type: "text", text: outcome.text }],
-        details: outcome.result,
-        ...(outcome.isError ? { isError: true } : {}),
-      };
-    },
-  });
-
-  pi.registerTool({
-    name: "readonly_subagent",
-    label: "Read-Only Subagent",
-    description:
-      "Runs an isolated, non-nested read-only Pi subagent (read/grep/find/ls only) with strict turn and timeout budgets.",
-    promptSnippet: "Run an isolated read-only subagent for parallel code research or independent verification.",
-    parameters: ReadonlySubagentParams,
-    annotations: { readOnlyHint: true },
-    executionMode: "parallel",
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const outcome = await executeConfiguredSubagent({
-        task: params,
-        mode: "strict-readonly",
-        toolLabel: "readonly_subagent",
         signal,
         onUpdate,
         ctx,

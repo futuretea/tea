@@ -142,19 +142,19 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(authOut.agentDir).toBe(teaHome);
     expect(authOut.argv).toEqual(["auth", "status"]);
 
-    // tea trust approve / list / revoke
-    const adapterScript = join(repo, "sample-adapter.mjs");
-    writeFileSync(adapterScript, `process.stdout.write(JSON.stringify({ ok: true }));\n`, "utf8");
+    // tea trust approve / list / revoke for repo-scoped project gate
+    const gateScript = join(repo, "sample-gate.mjs");
+    writeFileSync(gateScript, `process.exit(0);\n`, "utf8");
     mkdirSync(join(repo, ".tea"), { recursive: true });
     writeFileSync(
       join(repo, ".tea", "config.json"),
       JSON.stringify({
-        adapters: [{ id: "sample-adapter", scriptPath: "./sample-adapter.mjs", command: [process.execPath, "./sample-adapter.mjs"], hooks: ["status"] }],
+        gates: [{ id: "sample-gate", command: [process.execPath, "./sample-gate.mjs"], triggers: ["pre_commit"], onMissing: "block" }],
       }),
       "utf8",
     );
 
-    const approveRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "approve", "sample-adapter"], {
+    const approveRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "approve", "sample-gate"], {
       cwd: repo,
       env,
       encoding: "utf8",
@@ -164,9 +164,9 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
 
     const listRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "list"], { cwd: repo, env, encoding: "utf8" });
     expect(listRes.status).toBe(0);
-    expect(listRes.stdout).toContain("sample-adapter");
+    expect(listRes.stdout).toContain("sample-gate");
 
-    const revokeRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "revoke", "sample-adapter"], {
+    const revokeRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "revoke", "sample-gate"], {
       cwd: repo,
       env,
       encoding: "utf8",

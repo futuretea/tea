@@ -258,7 +258,6 @@ describe("parallel read-only subagent orchestration", () => {
     for (const tools of activeToolSets) {
       expect(tools).not.toContain("parallel_readonly_subagents");
       expect(tools).not.toContain("subagent");
-      expect(tools).not.toContain("readonly_subagent");
       expect(tools).not.toContain("write");
       expect(tools).not.toContain("edit");
     }
