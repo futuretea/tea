@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -802,5 +802,132 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       ctx,
     );
     expect(clampedRoShell.details?.capability).toBe("readonly");
+  });
+
+  it("enforces executionMode, preflight fail-closed, capability clamping, progress updates, and settle-gate propagation for parallel_readonly_subagents", async () => {
+    const teaHome = makeTempDir("tea-parallel-ext-home-");
+    const repo = makeTempDir("tea-parallel-ext-repo-");
+    const agentsDir = join(teaHome, "agents");
+    mkdirSync(agentsDir, { recursive: true });
+    writeFileSync(join(agentsDir, "code-reviewer.md"), "---\nname: code-reviewer\ndescription: Code review\n---\nReview code.\n", "utf8");
+    writeFileSync(join(agentsDir, "coding.md"), "---\nname: coding\ndescription: Coder\n---\nImplement changes.\n", "utf8");
+    writeFileSync(join(agentsDir, "sec-reviewer.md"), "---\nname: sec-reviewer\ndescription: Security review\n---\nAudit security.\n", "utf8");
+
+    const gateLog = join(repo, "parallel-gate.log");
+    const gateScript = join(repo, "parallel-gate.mjs");
+    writeFileSync(
+      gateScript,
+      `import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(gateLog)}, "hit\\n"); process.exit(0);\n`,
+      "utf8",
+    );
+
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: { agents: [agentsDir] },
+        subagents: {
+          defaultCapability: "readonly",
+          profiles: {
+            "code-reviewer": { capability: "readonly-shell" },
+            coding: { capability: "write" },
+            "sec-reviewer": { capability: "readonly", model: "missing-provider/sec-model" },
+          },
+        },
+        gates: [{ id: "parallel-settle", command: [process.execPath, gateScript], triggers: ["before_settle"] }],
+      }),
+      "utf8",
+    );
+
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    const ctx = harness.makeCtx(repo);
+
+    // 1. Execution modes & annotations are correctly declared on all 3 subagent tools
+    const subTool = harness.tools.get("subagent") as { executionMode?: string };
+    const roTool = harness.tools.get("readonly_subagent") as { executionMode?: string; annotations?: { readOnlyHint?: boolean } };
+    const parTool = harness.tools.get("parallel_readonly_subagents") as {
+      executionMode?: string;
+      annotations?: { readOnlyHint?: boolean };
+      execute: (
+        id: string,
+        params: Record<string, unknown>,
+        signal: AbortSignal | undefined,
+        onUpdate: ((partial: { content: Array<{ type: string; text: string }>; details: unknown }) => void) | undefined,
+        c: ExtensionContext,
+      ) => Promise<{
+        content: Array<{ text: string }>;
+        isError?: boolean;
+        details?: { results?: Array<{ id: string; result: { capability: string; status: string } }> };
+      }>;
+    };
+
+    expect(subTool.executionMode).toBe("sequential");
+    expect(roTool.executionMode).toBe("parallel");
+    expect(roTool.annotations?.readOnlyHint).toBe(true);
+    expect(parTool.executionMode).toBe("parallel");
+    expect(parTool.annotations?.readOnlyHint).toBe(true);
+
+    // 2. Preflight fails closed on unknown agent or unresolved configured model without spawning any session
+    const unknownRes = await parTool.execute(
+      "p1",
+      { tasks: [{ agent: "code-reviewer", prompt: "ok" }, { agent: "ghost", prompt: "bad" }] },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(unknownRes.isError).toBe(true);
+    expect(unknownRes.content[0]?.text).toContain('Unknown agent "ghost"');
+
+    const modelFailCtx = {
+      ...ctx,
+      modelRegistry: { getAll: () => [], hasConfiguredAuth: () => false },
+    } as unknown as ExtensionContext;
+    const unauthModelRes = await parTool.execute(
+      "p2",
+      { tasks: [{ agent: "sec-reviewer", prompt: "audit" }] },
+      undefined,
+      undefined,
+      modelFailCtx,
+    );
+    expect(unauthModelRes.isError).toBe(true);
+    expect(unauthModelRes.content[0]?.text).toContain("missing-provider/sec-model");
+
+    // 3. Preserves readonly-shell on code-reviewer, clamps write on coding to readonly, deduplicates task IDs, and streams onUpdate
+    const updates: string[] = [];
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const clampedRes = await parTool.execute(
+      "p3",
+      {
+        tasks: [
+          { id: "dup", agent: "code-reviewer", prompt: "diff audit" },
+          { id: "dup", agent: "coding", prompt: "code audit" },
+        ],
+      },
+      preAborted.signal,
+      (partial) => updates.push(partial.content[0]?.text ?? ""),
+      ctx,
+    );
+    expect(clampedRes.details?.results?.map((r) => r.id)).toEqual(["dup", "dup#2"]);
+    expect(clampedRes.details?.results?.[0]?.result.capability).toBe("readonly-shell");
+    expect(clampedRes.details?.results?.[1]?.result.capability).toBe("readonly");
+    expect(updates.some((u) => u.includes("[parallel_readonly_subagents]"))).toBe(true);
+
+    // 4. parallel_readonly_subagents tool_result with details.mutated === true triggers before_settle gate even when isError is true
+    await harness.emit("agent_start", { type: "agent_start" }, ctx);
+    await harness.emit(
+      "tool_result",
+      {
+        type: "tool_result",
+        toolCallId: "par1",
+        toolName: "parallel_readonly_subagents",
+        input: { tasks: [] },
+        content: [],
+        isError: true,
+        details: { mutated: true },
+      } as unknown as ToolResultEvent,
+      ctx,
+    );
+    await harness.emit("agent_before_settle", { type: "agent_before_settle", outcome: "completed" }, ctx);
+    expect(readFileSync(gateLog, "utf8")).toContain("hit");
   });
 });

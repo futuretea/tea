@@ -22,6 +22,7 @@ export const SUBAGENT_ALWAYS_EXCLUDED_TOOLS = [
   "mcp__*",
   "subagent",
   "readonly_subagent",
+  "parallel_readonly_subagents",
 ] as const;
 
 export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
@@ -34,6 +35,7 @@ export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
   "mcp__*",
   "subagent",
   "readonly_subagent",
+  "parallel_readonly_subagents",
 ] as const;
 
 const READONLY_TOOL_SET = new Set<string>(READONLY_SUBAGENT_TOOLS);

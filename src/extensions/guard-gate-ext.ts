@@ -12,6 +12,7 @@ import {
 } from "../core/guardrails.js";
 
 const PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
+const SUBAGENT_MUTATION_TOOLS = new Set(["subagent", "parallel_readonly_subagents"]);
 const GATE_AUDIT_ENTRY_TYPE = "tea-gate-audit";
 const MAX_CONSECUTIVE_SAME_SUMMARY = 2;
 const MAX_TOTAL_AUTO_CONTINUE = 3;
@@ -149,6 +150,13 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
   });
 
   pi.on("tool_result", (event) => {
+    if (SUBAGENT_MUTATION_TOOLS.has(event.toolName)) {
+      const details = event.details as { mutated?: unknown } | undefined;
+      if (details?.mutated === true) {
+        hasMutationThisRun = true;
+      }
+      return undefined;
+    }
     if (event.isError) return undefined;
     if (event.toolName === "write" || event.toolName === "edit") {
       hasMutationThisRun = true;
@@ -160,12 +168,6 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
         hasMutationThisRun = true;
       }
       return undefined;
-    }
-    if (event.toolName === "subagent") {
-      const details = event.details as { mutated?: unknown } | undefined;
-      if (details?.mutated === true) {
-        hasMutationThisRun = true;
-      }
     }
     return undefined;
   });

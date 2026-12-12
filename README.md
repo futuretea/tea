@@ -155,7 +155,8 @@ Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description
 - **Per-role model & effort overrides**: configure optional `model` (`"<provider>/<modelId>"` or bare `"<modelId>"`) and `effort` (`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`, inheriting the parent session's model and thinking level when omitted). Missing or unauthenticated configured models fail closed instead of silently falling back to the parent model.
 - **Strict isolation**: every subagent runs in-memory (`SessionManager.inMemory()`, `SettingsManager.inMemory(..., { projectTrusted: false })`, non-nested, zero ambient skills/extensions/context files, hard turn cap `20` and timeout cap `300s`).
 - **On-demand skill grants**: pass `skills: ["<skill-name>"]` to `subagent` to inject only the requested allowed skills (respects `skillTiers`; `disabled` skills are rejected).
-- Tools & commands: `subagent` (`agent`, `prompt`, `skills`), `readonly_subagent` (always clamped to read-only), and `/subagent [@<agent>] <prompt>` / `/subagent list`.
+- **Parallel read-only fan-out**: call `parallel_readonly_subagents` with `tasks: [...]` (1–6 tasks, default concurrency 3 / hard cap 4) for concurrent code/security/structure reviews with live TUI progress updates and deterministic ordered summaries. Mounted `readonly` and `readonly-shell` roles are preserved under `planReadonly` guardrails; `shell`/`write` roles are clamped to `readonly`.
+- Tools & commands: `subagent` (`executionMode: "sequential"`, supports `agent`, `prompt`, `skills`), `readonly_subagent` (`executionMode: "parallel"`, strictly `readonly`), `parallel_readonly_subagents` (`executionMode: "parallel"`, bounded read-only batch), and `/subagent [@<agent>] <prompt>` / `/subagent list`.
 
 ### 5. Optional Starter Pack (`tea-stack`)
 

@@ -410,7 +410,7 @@ export function formatAgentProfileBadge(agent: Pick<DiscoveredAgentCard, "capabi
 export function formatAgentCatalogSection(agents: readonly DiscoveredAgentCard[]): string | null {
   if (agents.length === 0) return null;
   const lines = [
-    "[tea-agents] Available subagent roles via the `subagent` tool (pass `agent: \"<name>\"` and optional `skills: [\"<skill>\"]`):",
+    "[tea-agents] Available subagent roles via `subagent` or `parallel_readonly_subagents` (pass `agent: \"<name>\"` and optional `skills: [\"<skill>\"]`):",
     ...agents.map((a) => `- ${a.name} [${formatAgentProfileBadge(a)}]${a.description ? `: ${a.description}` : ""}`),
   ];
   return lines.join("\n");

@@ -1,0 +1,249 @@
+import { formatModelRef } from "./agent-cards.js";
+import type { SubagentCapability } from "./config-schema.js";
+import { type SubagentRequest, type SubagentResult, type SubagentRunStatus, runSubagent } from "./subagent-policy.js";
+
+export const DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY = 3;
+export const HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY = 4;
+export const HARD_MAX_PARALLEL_SUBAGENT_TASKS = 6;
+
+export type ParallelReadonlyCapability = "readonly" | "readonly-shell";
+
+export interface ParallelSubagentTaskSpec {
+  id: string;
+  request: SubagentRequest;
+  skippedSkills?: Array<{ name: string; reason: string }>;
+}
+
+export type ParallelTaskLiveState = "queued" | "running" | SubagentRunStatus;
+
+export interface ParallelTaskProgressItem {
+  id: string;
+  agent?: string;
+  capability: ParallelReadonlyCapability;
+  state: ParallelTaskLiveState;
+  turnsUsed?: number;
+  durationMs?: number;
+}
+
+export interface ParallelSubagentsProgress {
+  total: number;
+  queued: number;
+  running: number;
+  completed: number;
+  failed: number;
+  tasks: ParallelTaskProgressItem[];
+}
+
+export interface ParallelSubagentTaskOutcome {
+  id: string;
+  result: SubagentResult;
+  skippedSkills: Array<{ name: string; reason: string }>;
+}
+
+export interface ParallelReadonlySubagentsRequest {
+  tasks: ReadonlyArray<ParallelSubagentTaskSpec>;
+  maxConcurrency?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: ParallelSubagentsProgress) => void;
+  /** Optional runner override for deterministic unit testing. */
+  runner?: (req: SubagentRequest) => Promise<SubagentResult>;
+}
+
+export interface ParallelReadonlySubagentsResult {
+  total: number;
+  completed: number;
+  failed: number;
+  maxConcurrency: number;
+  durationMs: number;
+  mutated: boolean;
+  results: ParallelSubagentTaskOutcome[];
+}
+
+export function clampParallelReadonlyCapability(capability: SubagentCapability | undefined): ParallelReadonlyCapability {
+  return capability === "readonly-shell" ? "readonly-shell" : "readonly";
+}
+
+export function resolveParallelConcurrency(requested?: number): number {
+  if (typeof requested !== "number" || !Number.isFinite(requested)) {
+    return DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY;
+  }
+  return Math.max(1, Math.min(HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY, Math.floor(requested)));
+}
+
+function makeAbortedResult(task: ParallelSubagentTaskSpec, capability: ParallelReadonlyCapability): SubagentResult {
+  return {
+    status: "aborted",
+    summary: "",
+    turnsUsed: 0,
+    durationMs: 0,
+    toolsAllowed: capability === "readonly-shell" ? ["read", "grep", "find", "ls", "bash"] : ["read", "grep", "find", "ls"],
+    capability,
+    agent: task.request.agentName,
+    model: formatModelRef(task.request.model),
+    effort: task.request.thinkingLevel,
+    effortPolicy: task.request.effortPolicy,
+    loadedSkills: (task.request.grantedSkills ?? []).map((s) => ({ name: s.name, filePath: s.filePath })),
+    mutated: false,
+  };
+}
+
+function buildProgressSnapshot(items: readonly ParallelTaskProgressItem[]): ParallelSubagentsProgress {
+  let queued = 0;
+  let running = 0;
+  let completed = 0;
+  let failed = 0;
+  for (const item of items) {
+    if (item.state === "queued") queued += 1;
+    else if (item.state === "running") running += 1;
+    else if (item.state === "completed") completed += 1;
+    else failed += 1;
+  }
+  return {
+    total: items.length,
+    queued,
+    running,
+    completed,
+    failed,
+    tasks: items.map((item) => ({ ...item })),
+  };
+}
+
+async function executeParallelTaskItem(args: {
+  task: ParallelSubagentTaskSpec;
+  capability: ParallelReadonlyCapability;
+  liveItem: ParallelTaskProgressItem;
+  signal: AbortSignal | undefined;
+  executeSubagent: (req: SubagentRequest) => Promise<SubagentResult>;
+  emitProgress: () => void;
+}): Promise<ParallelSubagentTaskOutcome> {
+  if (args.signal?.aborted) {
+    const aborted = makeAbortedResult(args.task, args.capability);
+    args.liveItem.state = "aborted";
+    args.liveItem.turnsUsed = 0;
+    args.liveItem.durationMs = 0;
+    args.emitProgress();
+    return { id: args.task.id, result: aborted, skippedSkills: args.task.skippedSkills ?? [] };
+  }
+
+  args.liveItem.state = "running";
+  args.emitProgress();
+
+  let result: SubagentResult;
+  try {
+    result = await args.executeSubagent({
+      ...args.task.request,
+      capability: args.capability,
+      planModeEnabled: true,
+      signal: args.signal ?? args.task.request.signal,
+    });
+  } catch (err) {
+    result = {
+      ...makeAbortedResult(args.task, args.capability),
+      status: "error",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  args.liveItem.state = result.status;
+  args.liveItem.turnsUsed = result.turnsUsed;
+  args.liveItem.durationMs = result.durationMs;
+  args.emitProgress();
+  return { id: args.task.id, result, skippedSkills: args.task.skippedSkills ?? [] };
+}
+
+export async function runParallelReadonlySubagents(
+  input: ParallelReadonlySubagentsRequest,
+): Promise<ParallelReadonlySubagentsResult> {
+  const start = Date.now();
+  if (input.tasks.length === 0) {
+    throw new Error("parallel_readonly_subagents requires at least 1 task.");
+  }
+  if (input.tasks.length > HARD_MAX_PARALLEL_SUBAGENT_TASKS) {
+    throw new Error(
+      `parallel_readonly_subagents accepts at most ${HARD_MAX_PARALLEL_SUBAGENT_TASKS} tasks (received ${input.tasks.length}).`,
+    );
+  }
+
+  const maxConcurrency = resolveParallelConcurrency(input.maxConcurrency);
+  const executeSubagent = input.runner ?? runSubagent;
+  const clampedCapabilities = input.tasks.map((t) => clampParallelReadonlyCapability(t.request.capability));
+  const liveItems: ParallelTaskProgressItem[] = input.tasks.map((task, idx) => ({
+    id: task.id,
+    agent: task.request.agentName,
+    capability: clampedCapabilities[idx] ?? "readonly",
+    state: "queued",
+  }));
+  const orderedOutcomes: Array<ParallelSubagentTaskOutcome | undefined> = new Array(input.tasks.length);
+  const emitProgress = () => input.onProgress?.(buildProgressSnapshot(liveItems));
+  emitProgress();
+
+  let cursor = 0;
+  const runWorker = async (): Promise<void> => {
+    while (cursor < input.tasks.length) {
+      const idx = cursor;
+      cursor += 1;
+      const task = input.tasks[idx];
+      const liveItem = liveItems[idx];
+      if (!task || !liveItem) continue;
+      orderedOutcomes[idx] = await executeParallelTaskItem({
+        task,
+        capability: clampedCapabilities[idx] ?? "readonly",
+        liveItem,
+        signal: input.signal,
+        executeSubagent,
+        emitProgress,
+      });
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(maxConcurrency, input.tasks.length) }, () => runWorker()));
+
+  const results = orderedOutcomes.filter((item): item is ParallelSubagentTaskOutcome => item !== undefined);
+  const completed = results.filter((item) => item.result.status === "completed").length;
+
+  return {
+    total: results.length,
+    completed,
+    failed: results.length - completed,
+    maxConcurrency,
+    durationMs: Date.now() - start,
+    mutated: results.some((item) => item.result.mutated),
+    results,
+  };
+}
+
+export function formatParallelSubagentProgress(progress: ParallelSubagentsProgress): string {
+  const header = `[parallel_readonly_subagents] ${progress.completed}/${progress.total} completed (${progress.running} running, ${progress.queued} queued, ${progress.failed} failed)`;
+  const lines = progress.tasks.map((task) => {
+    const role = task.agent ? `@${task.agent}` : "default";
+    const meta = task.durationMs !== undefined ? ` (${task.turnsUsed ?? 0} turns, ${task.durationMs}ms)` : "";
+    return `- [${task.id}] ${role} [${task.capability}]: ${task.state}${meta}`;
+  });
+  return `${header}\n${lines.join("\n")}`;
+}
+
+export function formatParallelSubagentOutput(res: ParallelReadonlySubagentsResult): string {
+  const header = `[parallel_readonly_subagents] total=${res.total} completed=${res.completed} failed=${res.failed} concurrency=${res.maxConcurrency} durationMs=${res.durationMs}`;
+  const blocks = res.results.map(({ id, result, skippedSkills }) => {
+    const meta = [
+      `## [${id}]`,
+      result.agent ? `agent=${result.agent}` : undefined,
+      `capability=${result.capability}`,
+      result.model ? `model=${result.model}` : undefined,
+      result.effort ? `effort=${result.effort}` : undefined,
+      `status=${result.status}`,
+      `turns=${result.turnsUsed}`,
+      `durationMs=${result.durationMs}`,
+      result.loadedSkills.length > 0 ? `skills=${result.loadedSkills.map((s) => s.name).join(",")}` : undefined,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const warnings =
+      skippedSkills.length > 0
+        ? `\nSkipped skills: ${skippedSkills.map((s) => `${s.name} (${s.reason})`).join(", ")}`
+        : "";
+    const body = result.summary || result.error || "(no summary returned)";
+    return `${meta}${warnings}\n\n${body}`;
+  });
+  return `${header}\n\n${blocks.join("\n\n---\n\n")}`;
+}
