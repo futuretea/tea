@@ -185,6 +185,16 @@ function sliceDraftAroundCursor(draft: string, cursorPos: number, budget: number
   return { before: visibleBefore, after: afterChars.slice(0, end).join("") };
 }
 
+const COMPACT_BTW_KINDS = new Set<BtwBlock["kind"]>(["thinking", "tool", "error"]);
+
+function needsBtwBlankSeparator(prevKind: BtwBlock["kind"] | null, nextKind: BtwBlock["kind"]): boolean {
+  if (prevKind === null) return false;
+  if (COMPACT_BTW_KINDS.has(prevKind) && (COMPACT_BTW_KINDS.has(nextKind) || nextKind === "timing")) {
+    return false;
+  }
+  return true;
+}
+
 function overlayTitle(mode: BtwThreadMode): string {
   if (mode === "readonly") return "BTW · read-only";
   if (mode === "tangent") return "BTW · tangent";
@@ -374,15 +384,17 @@ export class TeaBtwOverlay {
       ];
     }
     const out: string[] = [];
-    const pushBlock = (lines: string[]) => {
+    let prevKind: BtwBlock["kind"] | null = null;
+    const pushBlock = (kind: BtwBlock["kind"], lines: string[]) => {
       if (lines.length === 0) return;
-      if (out.length > 0) out.push("");
+      if (needsBtwBlankSeparator(prevKind, kind)) out.push("");
       out.push(...lines);
+      prevKind = kind;
     };
     const now = Date.now();
     for (const block of this.blocks) {
       if (block.kind === "user") {
-        pushBlock(renderUserLines(block.text, innerWidth, this.theme));
+        pushBlock("user", renderUserLines(block.text, innerWidth, this.theme));
       } else if (block.kind === "thinking") {
         const dur = (block.endedAt ?? now) - block.startedAt;
         const line = formatCompactThinkingLine(block.text, {
@@ -390,17 +402,17 @@ export class TeaBtwOverlay {
           durationMs: dur,
           availableWidth: Math.max(20, innerWidth - 1),
         });
-        pushBlock([` ${this.theme.fg("dim", line)}`]);
+        pushBlock("thinking", [` ${this.theme.fg("dim", line)}`]);
       } else if (block.kind === "tool") {
         if (!this.tracker.isGroupLeader(block.toolCallId)) continue;
         const line = this.renderToolBlockLine(block.toolCallId, innerWidth);
-        if (line) pushBlock([line]);
+        if (line) pushBlock("tool", [line]);
       } else if (block.kind === "assistant") {
-        pushBlock(renderMarkdownLines(block.text, innerWidth, this.theme, block.streaming));
+        pushBlock("assistant", renderMarkdownLines(block.text, innerWidth, this.theme, block.streaming));
       } else if (block.kind === "error") {
-        pushBlock([` ${this.theme.fg("error", `● Error: ${block.text}`)}`]);
+        pushBlock("error", [` ${this.theme.fg("error", `● Error: ${block.text}`)}`]);
       } else if (block.kind === "timing") {
-        pushBlock([formatTurnTimingLine(block.data, innerWidth, this.theme)]);
+        pushBlock("timing", [formatTurnTimingLine(block.data, innerWidth, this.theme)]);
       }
     }
     return out;

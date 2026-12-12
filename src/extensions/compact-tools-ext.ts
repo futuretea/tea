@@ -208,18 +208,19 @@ function buildBulletTimelineRenderers(
       });
       syncBlinkTimer(state, tracker);
 
-      if (!state.compact || tracker.isGroupExpanded(id)) {
+      if (!state.compact || tracker.isEpochExpanded(id)) {
         return delegateBaseCall(base, toolName, args, t, ctx) as never;
       }
 
       return makeLinesComponent((width) => {
-        if (!tracker.isGroupLeader(id)) return [];
-        const members = tracker.getGroupMembers(node.groupId);
-        return [
-          formatGroupedToolBulletLine(members.length > 0 ? members : [node], width, ctx.outputPad, t, {
+        if (!tracker.isEpochLeader(id)) return [];
+        const groups = tracker.getEpochGroups(node.epoch);
+        const targetGroups = groups.length > 0 ? groups : [[node]];
+        return targetGroups.map((members) =>
+          formatGroupedToolBulletLine(members, width, ctx.outputPad, t, {
             runningFilled: state.runningBlinkFilled,
           }),
-        ];
+        );
       }) as never;
     },
     renderResult(result, options, theme, context) {
@@ -240,7 +241,7 @@ function buildBulletTimelineRenderers(
       });
       syncBlinkTimer(state, tracker);
 
-      if (!state.compact || tracker.isGroupExpanded(id)) {
+      if (!state.compact || tracker.isEpochExpanded(id)) {
         return delegateBaseResult(base, res, options, t, ctx) as never;
       }
       return makeLinesComponent(() => []) as never;
@@ -303,7 +304,10 @@ function handleAssistantMessageUpdate(
   const ev = event.assistantMessageEvent as { type?: unknown; delta?: unknown } | undefined;
   const evType = ev?.type;
   if (evType === "thinking_delta") {
-    if (state.thinkingStartedAt === null) state.thinkingStartedAt = now();
+    if (state.thinkingStartedAt === null) {
+      state.thinkingStartedAt = now();
+      if (tracker.hasNodesInCurrentEpoch()) tracker.bumpEpoch();
+    }
     return;
   }
   const endsThinking = evType === "text_delta" || evType === "toolcall_start" || evType === "toolcall_delta";
@@ -329,7 +333,9 @@ function handleAssistantMessageEnd(
     const thinkingText = extractThinkingTextFromMessage(message);
     if (thinkingText) tracker.recordThinkingDuration(thinkingText, Math.max(0, end - state.thinkingStartedAt));
   }
-  if (messageHasVisibleText(message)) tracker.bumpEpoch();
+  if (messageHasVisibleText(message) || (extractThinkingTextFromMessage(message) && tracker.hasNodesInCurrentEpoch())) {
+    tracker.bumpEpoch();
+  }
 }
 
 function wireTimelineEvents(
@@ -350,6 +356,9 @@ function wireTimelineEvents(
   pi.on("session_shutdown", () => stopBlinkTimer(state));
   pi.on("agent_end", () => stopBlinkTimer(state));
   pi.on("agent_start", () => tracker.bumpEpoch());
+  pi.on("tool_execution_start", (event) => {
+    if (SKIP_TOOLS.has(event.toolName) && tracker.hasNodesInCurrentEpoch()) tracker.bumpEpoch();
+  });
 
   pi.on("message_start", (event) => {
     if ((event.message as { role?: unknown } | undefined)?.role !== "assistant") return;

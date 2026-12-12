@@ -1674,11 +1674,13 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       isError: false,
       outputPad: 1,
     });
+    expect(read1.render(100)).toEqual([]);
     expect(e1.render(100)).toEqual([]);
     expect(e2.render(100)).toEqual([]);
-    expect(stripAnsi(e3.render(100)[0] ?? "")).toBe(
+    expect(e3.render(100).map((l) => stripAnsi(l))).toEqual([
+      " ● Explored 1 file (settings-defaults.js)",
       " ● Edited 3 files (prompt-editor-ext.ts, index.ts, extensions-self-check.test.ts)",
-    );
+    ]);
 
     // Consecutive bash commands with shared prefix collapse to "×N"; diverse commands show "+N · <latest>"
     const bashWrapped = resolver("bash", () => baseMock) as typeof readWrapped;
@@ -1702,8 +1704,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       isError: false,
       outputPad: 1,
     });
+    expect(e3.render(90)).toEqual([]);
     expect(b1.render(90)).toEqual([]);
-    expect(stripAnsi(b2.render(90)[0] ?? "")).toMatch(/^ ● Ran 2 commands \(node -e ' const fs =.*\.\.\. ×2\)$/);
+    expect(stripAnsi(b2.render(90).at(-1) ?? "")).toMatch(/^ ● Ran 2 commands \(node -e ' const fs =.*\.\.\. ×2\)$/);
 
     // Diverse bash commands show "+N · <latest>"
     const bDiv = bashWrapped.renderCall({ command: 'grep -rn "setEditorComponent" src/' }, ansiTheme, {
@@ -1716,9 +1719,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       isError: false,
       outputPad: 1,
     });
-    expect(stripAnsi(bDiv.render(90)[0] ?? "")).toBe(' ● Ran 3 commands (+2 · grep -rn "setEditorComponent" src/)');
+    expect(stripAnsi(bDiv.render(90).at(-1) ?? "")).toBe(' ● Ran 3 commands (+2 · grep -rn "setEditorComponent" src/)');
 
-    // Failed bash splits out of the prior success group and preserves "failed (ctrl+o to expand)" at narrow width
+    // Failed bash splits out of the prior success group and stacks tightly on the next line without blank spacer
     const b3State: Record<string, unknown> = {};
     const b3Call = bashWrapped.renderCall({ command: "pnpm build && pnpm run typecheck && pnpm test && pnpm run self-check" }, ansiTheme, {
       toolCallId: "bash-3",
@@ -1736,9 +1739,12 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       ansiTheme,
       { toolCallId: "bash-3", state: b3State, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: true, outputPad: 1 },
     );
-    // Prior 3 successes become visible again; failed command stands alone
-    expect(stripAnsi(bDiv.render(90)[0] ?? "")).toContain("Ran 3 commands");
-    const failedNarrow = b3Call.render(56)[0] ?? "";
+    // Epoch leader renders all 4 tightly stacked lines with zero blank lines between groups
+    expect(bDiv.render(90)).toEqual([]);
+    const stackedLines = b3Call.render(90);
+    expect(stackedLines).toHaveLength(4);
+    expect(stripAnsi(stackedLines[2] ?? "")).toContain("Ran 3 commands");
+    const failedNarrow = b3Call.render(56).at(-1) ?? "";
     expect(failedNarrow).toContain("\x1b[31m●\x1b[0m");
     expect(failedNarrow).toContain("\x1b[31mfailed\x1b[0m");
     expect(stripAnsi(failedNarrow)).toContain("failed (ctrl+o to expand)");
@@ -2124,6 +2130,11 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(plain).toContain(" > What does auth.ts do?");
     expect(plain).toContain("○ Thought (Inspecting auth helper paths first.)");
     expect(plain).toContain("● Explored 2 files (auth.ts, index.ts)");
+    // Consecutive thinking + tool rows stack tightly without a blank line between them
+    const plainLines = lines.map((l) => stripAnsi(l));
+    const thoughtIdx = plainLines.findIndex((l) => l.includes("○ Thought"));
+    const toolIdx = plainLines.findIndex((l) => l.includes("● Explored 2 files"));
+    expect(toolIdx).toBe(thoughtIdx + 1);
     expect(plain).toContain("It validates tokens cleanly.");
     expect(plain).toContain("✦ Brewed for 2.4s · 2 steps · 2 tools");
     expect(plain).not.toContain("[YOU]");

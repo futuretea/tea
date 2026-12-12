@@ -333,6 +333,31 @@ export class ToolTimelineGroupTracker {
     });
   }
 
+  hasNodesInCurrentEpoch(): boolean {
+    const last = this.nodes[this.nodes.length - 1];
+    return last !== undefined && last.epoch === this.epoch;
+  }
+
+  getEpochNodes(epoch: number): ToolGroupNode[] {
+    return this.nodes.filter((n) => n.epoch === epoch);
+  }
+
+  getEpochGroups(epoch: number): ToolGroupNode[][] {
+    const groups: ToolGroupNode[][] = [];
+    const byGroup = new Map<number, ToolGroupNode[]>();
+    for (const node of this.nodes) {
+      if (node.epoch !== epoch) continue;
+      let list = byGroup.get(node.groupId);
+      if (!list) {
+        list = [];
+        byGroup.set(node.groupId, list);
+        groups.push(list);
+      }
+      list.push(node);
+    }
+    return groups;
+  }
+
   getGroupMembers(groupId: number): ToolGroupNode[] {
     return this.nodes.filter((n) => n.groupId === groupId);
   }
@@ -347,12 +372,25 @@ export class ToolTimelineGroupTracker {
   }
 
   invalidatePartialLeaders(): void {
-    const partialGroupIds = new Set(this.nodes.filter((n) => n.isPartial).map((n) => n.groupId));
-    for (const groupId of partialGroupIds) {
-      const members = this.getGroupMembers(groupId);
+    const partialEpochs = new Set(this.nodes.filter((n) => n.isPartial).map((n) => n.epoch));
+    for (const epoch of partialEpochs) {
+      const members = this.getEpochNodes(epoch);
       const leader = members[members.length - 1];
       leader?.invalidate?.();
     }
+  }
+
+  isEpochLeader(id: string): boolean {
+    const node = this.byId.get(id);
+    if (!node) return true;
+    const members = this.getEpochNodes(node.epoch);
+    return members.length === 0 || members[members.length - 1]?.id === id;
+  }
+
+  isEpochExpanded(id: string): boolean {
+    const node = this.byId.get(id);
+    if (!node) return false;
+    return this.getEpochNodes(node.epoch).some((n) => n.expanded);
   }
 
   isGroupLeader(id: string): boolean {
@@ -390,13 +428,14 @@ export class ToolTimelineGroupTracker {
 
     if (!prevError && existing.isError) {
       const oldSiblings = this.getGroupMembers(existing.groupId).filter((n) => n.id !== existing.id);
-      if (oldSiblings.length > 0) {
-        existing.groupId = this.nextGroupId++;
-        this.scheduleInvalidate(oldSiblings);
-      }
+      if (oldSiblings.length > 0) existing.groupId = this.nextGroupId++;
     }
+    const epochNodes = this.getEpochNodes(existing.epoch);
     if (prevExpanded !== existing.expanded) {
-      this.scheduleInvalidate(this.getGroupMembers(existing.groupId), existing.id);
+      this.scheduleInvalidate(epochNodes, existing.id);
+    } else {
+      const leader = epochNodes[epochNodes.length - 1];
+      if (leader && leader.id !== existing.id) this.scheduleInvalidate([leader]);
     }
     return existing;
   }
@@ -416,12 +455,8 @@ export class ToolTimelineGroupTracker {
 
     const category = classifyToolCategory(input.toolName);
     const prev = this.nodes[this.nodes.length - 1];
-    const canJoinPrev =
-      prev !== undefined &&
-      prev.epoch === this.epoch &&
-      prev.category === category &&
-      !prev.isError &&
-      !input.isError;
+    const sameEpoch = prev !== undefined && prev.epoch === this.epoch;
+    const canJoinPrev = sameEpoch && prev.category === category && !prev.isError && !input.isError;
     const groupId = canJoinPrev ? prev.groupId : this.nextGroupId++;
 
     const created: ToolGroupNode = {
@@ -440,7 +475,7 @@ export class ToolTimelineGroupTracker {
     this.nodes.push(created);
     this.byId.set(created.id, created);
 
-    if (canJoinPrev) this.scheduleInvalidate([prev]);
+    if (sameEpoch) this.scheduleInvalidate([prev]);
     return created;
   }
 }
