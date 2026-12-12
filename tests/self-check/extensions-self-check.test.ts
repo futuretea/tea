@@ -14,7 +14,9 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
-import { buildCompactToolSummaryRows, countDiffLineStats } from "../../src/extensions/compact-tools-ext.js";
+import { countDiffLineStats } from "../../src/extensions/compact-tools-ext.js";
+import { formatCompactThinkingLine, formatGroupedToolBulletLine } from "../../src/extensions/tool-timeline-group.js";
+import { TeaPromptEditor } from "../../src/extensions/prompt-editor-ext.js";
 import { renderTeaStartupHeaderLines } from "../../src/extensions/startup-header-ext.js";
 import {
   TURN_TIMING_ENTRY_TYPE,
@@ -61,6 +63,10 @@ interface MockHarness {
   footerFactories: Array<unknown>;
   workingMessages: Array<string | undefined>;
   toolRenderers: Array<(toolName: string, next: () => unknown) => unknown>;
+  markdownTransformers: Array<{
+    transformer: (markdown: string, context: { messageType: string; isStreaming: boolean; availableWidth: number }) => string;
+    messageTypes?: readonly string[];
+  }>;
   entryRenderers: Map<string, (entry: unknown, options: unknown, theme: unknown) => { render(width: number): string[]; invalidate(): void } | undefined>;
   getThinkingLevel(): string;
   makeCtx(
@@ -89,6 +95,10 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
   const footerFactories: Array<unknown> = [];
   const workingMessages: Array<string | undefined> = [];
   const toolRenderers: Array<(toolName: string, next: () => unknown) => unknown> = [];
+  const markdownTransformers: Array<{
+    transformer: (markdown: string, context: { messageType: string; isStreaming: boolean; availableWidth: number }) => string;
+    messageTypes?: readonly string[];
+  }> = [];
   const entryRenderers = new Map<string, (entry: unknown, options: unknown, theme: unknown) => { render(width: number): string[]; invalidate(): void } | undefined>();
   let thinkingLevel = "high";
 
@@ -107,6 +117,12 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     },
     registerToolRenderer(resolver: (toolName: string, next: () => unknown) => unknown) {
       toolRenderers.push(resolver);
+    },
+    registerMarkdownTransformer(
+      transformer: (markdown: string, context: { messageType: string; isStreaming: boolean; availableWidth: number }) => string,
+      options?: { messageTypes?: readonly string[] },
+    ) {
+      markdownTransformers.push({ transformer, messageTypes: options?.messageTypes });
     },
     registerEntryRenderer(
       customType: string,
@@ -201,6 +217,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     footerFactories,
     workingMessages,
     toolRenderers,
+    markdownTransformers,
     entryRenderers,
     getThinkingLevel: () => thinkingLevel,
     makeCtx,
@@ -1538,42 +1555,48 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(existsSync(hintFile)).toBe(false);
   });
 
-  it("compacts noisy built-in and MCP tool previews by default while delegating full output on expand, error, or /tools verbose", async () => {
+  it("renders minimal grouped bullet tool timeline & compact thinking by default while delegating full output on expand or /tools verbose", async () => {
     const teaHome = makeTempDir("tea-sc-tools-home-");
     const repo = makeTempDir("tea-sc-tools-repo-");
     const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
     const ctx = harness.makeCtx(repo);
 
     expect(countDiffLineStats("  1 a\n- 2 old\n+ 2 new1\n+ 3 new2")).toEqual({ added: 2, removed: 1 });
-    const grepRow = buildCompactToolSummaryRows(
-      "grep",
-      { content: [{ type: "text", text: "src/a.ts:1:foo\nsrc/a.ts:5:bar\nsrc/b.ts:9:baz" }], details: { matchLimitReached: 100 } },
-      { isPartial: false },
-    )[0];
-    expect(grepRow).toEqual({
-      text: "3 matches across 2 files",
-      truncated: true,
-      rightHint: "Ctrl+O expand",
-    });
+    expect(
+      formatCompactThinkingLine("Target testing paths require coverage for extension hooks managing prompt editor lifecycles.", {
+        isStreaming: false,
+        durationMs: 104_000,
+        availableWidth: 64,
+      }),
+    ).toMatch(/^○ Thought for 1m 44s \(Target testing paths.+\.\.\.\)$/);
 
-    // 1-line bash omits noisy Ctrl+O hint; multi-line bash shows count + duration + droppable rightHint
-    const bashSingle = buildCompactToolSummaryRows("bash", { content: [{ type: "text", text: "ok" }] }, { isPartial: false })[0];
-    expect(bashSingle?.rightHint).toBeUndefined();
-    const bashMulti = buildCompactToolSummaryRows(
-      "bash",
-      { content: [{ type: "text", text: "line 1\nline 2\nline 3\n中文构建通过" }] },
-      { isPartial: false, durationMs: 1200 },
-    )[0];
-    expect(bashMulti?.text).toContain("中文构建通过");
-    expect(bashMulti?.meta).toBe("+3 lines  1.2s");
-    expect(bashMulti?.rightHint).toBe("Ctrl+O expand");
+    // 4-state dot palette & tense transitions: thinking (○), running (○ <-> yellow ●, Running), success (green ●, Ran), error (red ●, failed)
+    const dotTheme = {
+      fg: (c: string, s: string) => `<${c}>${s}</${c}>`,
+      bold: (s: string) => s,
+    };
+    const runningNode = {
+      id: "r1",
+      toolName: "bash",
+      category: "run" as const,
+      epoch: 0,
+      label: "pnpm test",
+      isPartial: true,
+      isError: false,
+      expanded: false,
+      groupId: 1,
+    };
+    expect(formatGroupedToolBulletLine([runningNode], 80, 1, dotTheme, { runningFilled: false })).toContain("<dim>○</dim> <toolTitle>Running</toolTitle>");
+    expect(formatGroupedToolBulletLine([runningNode], 80, 1, dotTheme, { runningFilled: true })).toContain("<warning>●</warning> <toolTitle>Running</toolTitle>");
+    expect(formatGroupedToolBulletLine([{ ...runningNode, isPartial: false }], 80, 1, dotTheme)).toContain("<success>●</success> <toolTitle>Ran</toolTitle>");
+    expect(formatGroupedToolBulletLine([{ ...runningNode, isPartial: false, isError: true }], 80, 1, dotTheme)).toContain("<error>●</error> <toolTitle>Ran</toolTitle>");
 
     expect(harness.toolRenderers).toHaveLength(1);
     const resolver = harness.toolRenderers[0]!;
     const ansiTheme = {
       fg: (c: string, s: string) =>
         c === "success" ? `\x1b[32m${s}\x1b[0m` : c === "error" ? `\x1b[31m${s}\x1b[0m` : c === "warning" ? `\x1b[33m${s}\x1b[0m` : s,
-      bg: (_c: string, s: string) => s,
+      bg: (_c: string, s: string) => `[BG:${s}]`,
       bold: (s: string) => s,
     };
     let baseCallCount = 0;
@@ -1589,106 +1612,22 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       },
     };
 
-    // Skipped tools and custom third-party renderers pass through untouched
-    expect(resolver("read", () => baseMock)).toBe(baseMock);
+    // Subagent tools and custom third-party renderers pass through untouched; read is now bullet-compacted
     expect(resolver("subagent", () => baseMock)).toBe(baseMock);
+    expect(resolver("parallel_readonly_subagents", () => baseMock)).toBe(baseMock);
     expect(resolver("custom_ext_tool", () => baseMock)).toBe(baseMock);
 
-    // edit renders compact 1-line call + semantic green/red +/- summary with right-aligned droppable hint
-    const editWrapped = resolver("edit", () => baseMock) as {
+    const readWrapped = resolver("read", () => baseMock) as {
+      renderShell?: string;
       renderCall: (a: unknown, t: unknown, c: unknown) => { render(w: number): string[] };
       renderResult: (r: unknown, o: unknown, t: unknown, c: unknown) => { render(w: number): string[] };
     };
-    const editState: Record<string, unknown> = {};
-    const editCallLines = editWrapped
-      .renderCall({ path: "src/foo.ts" }, ansiTheme, {
-        state: editState,
-        cwd: repo,
-        argsComplete: true,
-        isPartial: false,
-        expanded: false,
-        isError: false,
-        outputPad: 1,
-      })
-      .render(80);
-    expect(editCallLines).toHaveLength(1);
-    expect(editCallLines[0]).toContain("edit src/foo.ts");
-    expect(baseCallCount).toBe(0);
+    expect(readWrapped.renderShell).toBe("self");
 
-    const editResWide = editWrapped
-      .renderResult(
-        { content: [{ type: "text", text: "ok" }], details: { diff: "- 1 a\n+ 1 b\n+ 2 c" } },
-        { expanded: false, isPartial: false },
-        ansiTheme,
-        { state: editState, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: false, outputPad: 1 },
-      )
-      .render(80);
-    expect(editResWide[0]).toContain("\x1b[32m+2\x1b[0m");
-    expect(editResWide[0]).toContain("\x1b[31m-1\x1b[0m");
-    expect(stripAnsi(editResWide[0] ?? "")).toContain("Ctrl+O diff");
-    expect(baseResultCount).toBe(0);
-
-    // write omits Ctrl+O while streaming and right-aligns it once complete; narrow widths drop hint cleanly
-    const writeWrapped = resolver("write", () => baseMock) as {
-      renderCall: (a: unknown, t: unknown, c: unknown) => { render(w: number): string[] };
-    };
-    const writeStreaming = writeWrapped
-      .renderCall({ path: "src/long/module/path.ts", content: "a\nb\nc" }, ansiTheme, {
-        state: {},
-        cwd: repo,
-        argsComplete: false,
-        isPartial: true,
-        expanded: false,
-        isError: false,
-        outputPad: 1,
-      })
-      .render(80);
-    expect(stripAnsi(writeStreaming[0] ?? "")).toContain("3 lines...");
-    expect(stripAnsi(writeStreaming[0] ?? "")).not.toContain("Ctrl+O");
-
-    const grepWrapped = resolver("grep", () => baseMock) as {
-      renderResult: (r: unknown, o: unknown, t: unknown, c: unknown) => { render(w: number): string[] };
-    };
-    const grepComp = grepWrapped.renderResult(
-      { content: [{ type: "text", text: "src/a.ts:1:foo\nsrc/b.ts:2:bar" }], details: { matchLimitReached: 50 } },
-      { expanded: false, isPartial: false },
-      ansiTheme,
-      { state: {}, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: false, outputPad: 1 },
-    );
-    expect(grepComp.render(80)[0]).toContain("\x1b[33m[truncated]\x1b[0m");
-
-    // Width invariance and anti-slop across 48 / 60 / 80 / 110 cols (no overflow, no em dash, no double middot)
-    const bashWrapped = resolver("bash", () => baseMock) as {
-      renderResult: (r: unknown, o: unknown, t: unknown, c: unknown) => { render(w: number): string[] };
-    };
-    const bashComp = bashWrapped.renderResult(
-      { content: [{ type: "text", text: "step 1\nstep 2\n中文构建通过：全部校验完成" }], details: { truncation: { truncated: true } } },
-      { expanded: false, isPartial: false },
-      ansiTheme,
-      { state: {}, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: false, durationMs: 1400, outputPad: 1 },
-    );
-    for (const width of [48, 60, 80, 110]) {
-      for (const line of [...grepComp.render(width), ...bashComp.render(width)]) {
-        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(width);
-        const plain = stripAnsi(line);
-        expect(plain).not.toContain("—");
-        expect(plain.split("·").length - 1).toBeLessThanOrEqual(1);
-      }
-    }
-
-    // Expanded or error immediately delegates to base
-    editWrapped.renderResult(
-      { content: [{ type: "text", text: "boom" }] },
-      { expanded: false, isPartial: false },
-      ansiTheme,
-      { state: editState, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: true, outputPad: 1 },
-    );
-    expect(baseResultCount).toBe(1);
-
-    // /tools verbose switches back to base and persists across session_start (/reload)
-    await harness.runCommand("tools", "verbose", ctx);
-    editWrapped.renderCall({ path: "src/foo.ts" }, ansiTheme, {
-      state: editState,
+    // Explored 1 file (settings-defaults.js) without background slab
+    const read1 = readWrapped.renderCall({ path: "src/settings-defaults.js" }, ansiTheme, {
+      toolCallId: "read-1",
+      state: {},
       cwd: repo,
       argsComplete: true,
       isPartial: false,
@@ -1696,7 +1635,179 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       isError: false,
       outputPad: 1,
     });
+    const read1Line = read1.render(80)[0] ?? "";
+    expect(stripAnsi(read1Line)).toBe(" ● Explored 1 file (settings-defaults.js)");
+    expect(read1Line).not.toContain("[BG:");
+    expect(baseCallCount).toBe(0);
+
+    // Consecutive edit/write calls group cleanly into "Edited 3 files (...)" and hide earlier members
+    const editWrapped = resolver("edit", () => baseMock) as typeof readWrapped;
+    const writeWrapped = resolver("write", () => baseMock) as typeof readWrapped;
+    const e1 = writeWrapped.renderCall({ path: "src/extensions/prompt-editor-ext.ts", content: "x" }, ansiTheme, {
+      toolCallId: "edit-1",
+      state: {},
+      cwd: repo,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      isError: false,
+      outputPad: 1,
+    });
+    const e2 = editWrapped.renderCall({ path: "src/extensions/index.ts" }, ansiTheme, {
+      toolCallId: "edit-2",
+      state: {},
+      cwd: repo,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      isError: false,
+      outputPad: 1,
+    });
+    const e3 = editWrapped.renderCall({ path: "tests/self-check/extensions-self-check.test.ts" }, ansiTheme, {
+      toolCallId: "edit-3",
+      state: {},
+      cwd: repo,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      isError: false,
+      outputPad: 1,
+    });
+    expect(e1.render(100)).toEqual([]);
+    expect(e2.render(100)).toEqual([]);
+    expect(stripAnsi(e3.render(100)[0] ?? "")).toBe(
+      " ● Edited 3 files (prompt-editor-ext.ts, index.ts, extensions-self-check.test.ts)",
+    );
+
+    // Consecutive bash commands with shared prefix collapse to "×N"; diverse commands show "+N · <latest>"
+    const bashWrapped = resolver("bash", () => baseMock) as typeof readWrapped;
+    const b1 = bashWrapped.renderCall({ command: "node -e ' const fs = require(\"fs\"); console.log(1); '" }, ansiTheme, {
+      toolCallId: "bash-1",
+      state: {},
+      cwd: repo,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      isError: false,
+      outputPad: 1,
+    });
+    const b2 = bashWrapped.renderCall({ command: "node -e ' const fs = require(\"fs\"); console.log(2); '" }, ansiTheme, {
+      toolCallId: "bash-2",
+      state: {},
+      cwd: repo,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      isError: false,
+      outputPad: 1,
+    });
+    expect(b1.render(90)).toEqual([]);
+    expect(stripAnsi(b2.render(90)[0] ?? "")).toMatch(/^ ● Ran 2 commands \(node -e ' const fs =.*\.\.\. ×2\)$/);
+
+    // Diverse bash commands show "+N · <latest>"
+    const bDiv = bashWrapped.renderCall({ command: 'grep -rn "setEditorComponent" src/' }, ansiTheme, {
+      toolCallId: "bash-div",
+      state: {},
+      cwd: repo,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      isError: false,
+      outputPad: 1,
+    });
+    expect(stripAnsi(bDiv.render(90)[0] ?? "")).toBe(' ● Ran 3 commands (+2 · grep -rn "setEditorComponent" src/)');
+
+    // Failed bash splits out of the prior success group and preserves "failed (ctrl+o to expand)" at narrow width
+    const b3State: Record<string, unknown> = {};
+    const b3Call = bashWrapped.renderCall({ command: "pnpm build && pnpm run typecheck && pnpm test && pnpm run self-check" }, ansiTheme, {
+      toolCallId: "bash-3",
+      state: b3State,
+      cwd: repo,
+      argsComplete: true,
+      isPartial: true,
+      expanded: false,
+      isError: false,
+      outputPad: 1,
+    });
+    bashWrapped.renderResult(
+      { content: [{ type: "text", text: "error" }] },
+      { expanded: false, isPartial: false },
+      ansiTheme,
+      { toolCallId: "bash-3", state: b3State, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: true, outputPad: 1 },
+    );
+    // Prior 3 successes become visible again; failed command stands alone
+    expect(stripAnsi(bDiv.render(90)[0] ?? "")).toContain("Ran 3 commands");
+    const failedNarrow = b3Call.render(56)[0] ?? "";
+    expect(failedNarrow).toContain("\x1b[31m●\x1b[0m");
+    expect(failedNarrow).toContain("\x1b[31mfailed\x1b[0m");
+    expect(stripAnsi(failedNarrow)).toContain("failed (ctrl+o to expand)");
+    expect(measureVisibleWidth(failedNarrow)).toBeLessThanOrEqual(56);
+
+    // Width invariance across 48 / 60 / 80 / 110 cols and secret redaction
+    const fakeSecret = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
+    const secretBash = bashWrapped.renderCall({ command: `curl -H "Authorization: Bearer ${fakeSecret}" https://example.com` }, ansiTheme, {
+      toolCallId: "bash-secret",
+      state: {},
+      cwd: repo,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      isError: false,
+      outputPad: 1,
+    });
+    for (const width of [48, 60, 80, 110]) {
+      for (const line of [...e3.render(width), ...b3Call.render(width), ...secretBash.render(width)]) {
+        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(width);
+        expect(stripAnsi(line)).not.toContain(fakeSecret);
+      }
+    }
+
+    // Thinking markdown transformer compacts to single-line "○ Thought (...)" in compact mode
+    const thinkingReg = harness.markdownTransformers.find((t) => t.messageTypes?.includes("assistant-thinking"));
+    expect(thinkingReg).toBeDefined();
+    const compactThinking = thinkingReg!.transformer("First line of thought.\n\nSecond line of thought.", {
+      messageType: "assistant-thinking",
+      isStreaming: false,
+      availableWidth: 72,
+    });
+    expect(compactThinking).toMatch(/^○ Thought \(First line of thought\. Second line of thought\.\)$/);
+
+    // Expanded (Ctrl+O) immediately delegates to Pi base renderers
+    editWrapped.renderCall({ path: "src/foo.ts" }, ansiTheme, {
+      toolCallId: "edit-expanded",
+      state: {},
+      cwd: repo,
+      argsComplete: true,
+      isPartial: false,
+      expanded: true,
+      isError: false,
+      outputPad: 1,
+    });
     expect(baseCallCount).toBe(1);
+    editWrapped.renderResult(
+      { content: [{ type: "text", text: "ok" }] },
+      { expanded: true, isPartial: false },
+      ansiTheme,
+      { toolCallId: "edit-expanded", state: {}, cwd: repo, argsComplete: true, isPartial: false, expanded: true, isError: false, outputPad: 1 },
+    );
+    expect(baseResultCount).toBe(1);
+
+    // /tools verbose switches back to base and disables compact thinking; persists across session_start (/reload)
+    await harness.runCommand("tools", "verbose", ctx);
+    expect(
+      thinkingReg!.transformer("Raw\n\nthinking", { messageType: "assistant-thinking", isStreaming: false, availableWidth: 72 }),
+    ).toBe("Raw\n\nthinking");
+    editWrapped.renderCall({ path: "src/foo.ts" }, ansiTheme, {
+      toolCallId: "edit-verbose",
+      state: {},
+      cwd: repo,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      isError: false,
+      outputPad: 1,
+    });
+    expect(baseCallCount).toBe(2);
 
     const reloadedHarness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
     reloadedHarness.entries.push(...harness.entries);
@@ -1877,5 +1988,89 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(newSessionCalls).toBe(2);
     expect(harness.notifications.at(-1)?.level).toBe("warning");
     expect(harness.notifications.at(-1)?.message).toContain("Usage: /clear");
+  });
+
+  it("installs TeaPromptEditor with colored > prompt gutter, exact width accounting, and multiline alignment", async () => {
+    const teaHome = makeTempDir("tea-sc-editor-home-");
+    const repo = makeTempDir("tea-sc-editor-repo-");
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+
+    let installedFactory: ((tui: unknown, editorTheme: unknown, keybindings: unknown) => TeaPromptEditor) | undefined;
+    const styledTheme = {
+      fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
+      bold: (text: string) => `<b>${text}</b>`,
+    };
+    const ctxUi = harness.makeCtx(repo, { hasUI: true });
+    Object.assign(ctxUi.ui as unknown as Record<string, unknown>, {
+      theme: styledTheme,
+      getEditorComponent: () => installedFactory,
+      setEditorComponent: (factory: typeof installedFactory) => {
+        installedFactory = factory;
+      },
+    });
+
+    await harness.emit("session_start", { type: "session_start" }, ctxUi);
+    expect(installedFactory).toBeTypeOf("function");
+
+    const fakeTui = { terminal: { rows: 30, columns: 80 }, requestRender: () => {} };
+    const fakeEditorTheme = {
+      borderColor: (s: string) => s,
+      selectList: {
+        selectedPrefix: (s: string) => s,
+        selectedText: (s: string) => s,
+        description: (s: string) => s,
+        scrollInfo: (s: string) => s,
+        noMatch: (s: string) => s,
+      },
+    };
+    const fakeKeybindings = { matches: () => false };
+    const editor = installedFactory?.(fakeTui, fakeEditorTheme, fakeKeybindings);
+    expect(editor).toBeInstanceOf(TeaPromptEditor);
+    expect(editor?.embedWorkingStatus).toBe(true);
+
+    const stripTestMarkers = (line: string): string =>
+      stripAnsi(line.replace(/\x1b_[^\x07]*\x07/g, "")).replace(/<\/?(?:b|accent|warning)>/g, "");
+
+    // Single-line prompt renders colored accent '>' with 1-col left margin and exact outer width
+    editor?.setText("hello world");
+    const singleLines = editor?.render(40) ?? [];
+    expect(singleLines).toHaveLength(3);
+    expect(singleLines[1]).toContain("<b><accent>></accent></b>");
+    expect(stripTestMarkers(singleLines[1] ?? "")).toMatch(/^ > hello world/);
+    for (const line of singleLines) {
+      expect(measureVisibleWidth(stripTestMarkers(line))).toBe(40);
+    }
+
+    // Multiline input aligns continuation lines cleanly under text column
+    editor?.setText("line one\nline two");
+    const multiLines = editor?.render(40) ?? [];
+    expect(multiLines).toHaveLength(4);
+    expect(stripTestMarkers(multiLines[1] ?? "")).toMatch(/^ > line one/);
+    expect(stripTestMarkers(multiLines[2] ?? "")).toMatch(/^   line two/);
+
+    // Bash-mode input tints '>' with warning color
+    editor?.setText("!git status");
+    const bashLines = editor?.render(40) ?? [];
+    expect(bashLines[1]).toContain("<b><warning>></warning></b>");
+
+    // Non-zero editorPaddingX shrinks gutter to 2 cols so prompt stays single-spaced
+    editor?.setPaddingX(1);
+    editor?.setText("padded");
+    const paddedLines = editor?.render(40) ?? [];
+    expect(stripTestMarkers(paddedLines[1] ?? "")).toMatch(/^ > padded/);
+    for (const line of paddedLines) {
+      expect(measureVisibleWidth(stripTestMarkers(line))).toBe(40);
+    }
+
+    // Ultra-narrow width falls back cleanly without throwing
+    editor?.setPaddingX(0);
+    const narrowLines = editor?.render(6) ?? [];
+    expect(narrowLines.length).toBeGreaterThanOrEqual(3);
+
+    // Does not clobber a pre-existing custom editor component
+    const customSentinel = () => editor as TeaPromptEditor;
+    installedFactory = customSentinel;
+    await harness.emit("session_start", { type: "session_start" }, ctxUi);
+    expect(installedFactory).toBe(customSentinel);
   });
 });

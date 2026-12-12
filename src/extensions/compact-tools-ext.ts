@@ -1,16 +1,28 @@
-import { homedir } from "node:os";
-import { isAbsolute, relative } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { clipRedactedPreview } from "../core/subagent-activity.js";
-import { alignRowWithDroppableHint, formatSubagentDuration, makeLinesComponent } from "../core/subagent-render.js";
+import { makeLinesComponent } from "../core/subagent-render.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
+import {
+  ToolTimelineGroupTracker,
+  countDiffLineStats,
+  extractToolTargetLabel,
+  formatCompactThinkingLine,
+  formatGroupedToolBulletLine,
+} from "./tool-timeline-group.js";
+
+export { countDiffLineStats };
 
 const TOOLS_DISPLAY_ENTRY_TYPE = "tea-tools-display";
-const COMPACT_BUILTINS = new Set(["edit", "write", "grep", "find", "ls", "bash", "powershell"]);
-const SKIP_TOOLS = new Set(["read", "subagent", "parallel_readonly_subagents"]);
+const RUNNING_BLINK_INTERVAL_MS = 500;
+const COMPACT_BUILTINS = new Set(["read", "edit", "write", "grep", "find", "ls", "bash", "powershell"]);
+const SKIP_TOOLS = new Set(["subagent", "parallel_readonly_subagents"]);
 
 interface CompactToolsState {
   compact: boolean;
+  runningBlinkFilled: boolean;
+  blinkTimer: ReturnType<typeof setInterval> | null;
+  thinkingStartedAt: number | null;
+  thinkingEndedAt: number | null;
+  sawTextInMessage: boolean;
 }
 
 interface ThemeLike {
@@ -25,6 +37,7 @@ interface RenderResultLike {
 }
 
 interface RenderContextLike {
+  toolCallId?: string;
   args?: Record<string, unknown>;
   state: Record<string, unknown>;
   cwd: string;
@@ -34,15 +47,13 @@ interface RenderContextLike {
   isError: boolean;
   durationMs?: number;
   outputPad: number;
+  invalidate?: () => void;
   lastComponent?: unknown;
 }
 
-export interface CompactSummaryRow {
-  readonly text: string;
-  readonly diffStats?: { readonly added: number; readonly removed: number };
-  readonly meta?: string;
-  readonly truncated?: boolean;
-  readonly rightHint?: string;
+interface RenderableComponent {
+  render(width: number): string[];
+  invalidate?(): void;
 }
 
 function restoreCompactMode(ctx: ExtensionContext): boolean {
@@ -67,174 +78,58 @@ function extractResultText(result: RenderResultLike): string {
     .join("\n");
 }
 
-function countNonEmptyLines(text: string): string[] {
-  return text
-    .split(/\r?\n/)
-    .map((line) => line.trimEnd())
-    .filter((line) => line.trim().length > 0);
-}
-
-function formatDisplayPath(rawPath: unknown, cwd: string): string {
-  if (typeof rawPath !== "string" || !rawPath.trim()) return "(path)";
-  const trimmed = rawPath.trim();
-  if (isAbsolute(trimmed)) {
-    const rel = relative(cwd, trimmed);
-    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) return rel;
-    const home = homedir();
-    if (home && trimmed.startsWith(home)) return `~${trimmed.slice(home.length)}`;
-  }
-  return trimmed;
-}
-
-export function countDiffLineStats(diff: string): { added: number; removed: number } {
-  let added = 0;
-  let removed = 0;
-  for (const line of diff.split(/\r?\n/)) {
-    if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
-    else if (line.startsWith("-") && !line.startsWith("---")) removed += 1;
-  }
-  return { added, removed };
-}
-
-function isResultTruncated(details: unknown): boolean {
-  if (!details || typeof details !== "object") return false;
-  const d = details as {
-    truncation?: { truncated?: boolean };
-    matchLimitReached?: number;
-    resultLimitReached?: number;
-    entryLimitReached?: number;
-  };
-  return Boolean(d.matchLimitReached || d.resultLimitReached || d.entryLimitReached || d.truncation?.truncated);
-}
-
-function formatMetaTokens(extraCount: number, durationMs: number | undefined): string | undefined {
-  const parts: string[] = [];
-  if (extraCount > 0) parts.push(`+${extraCount} ${extraCount === 1 ? "line" : "lines"}`);
-  if (typeof durationMs === "number" && durationMs >= 200) parts.push(formatSubagentDuration(durationMs));
-  return parts.length > 0 ? parts.join("  ") : undefined;
-}
-
-function buildCountRow(count: number, singular: string, plural: string, emptyText: string, truncated: boolean): CompactSummaryRow[] {
-  if (count === 0) return [{ text: emptyText }];
-  return [{ text: `${count} ${count === 1 ? singular : plural}`, truncated, rightHint: "Ctrl+O expand" }];
-}
-
-function buildGrepRow(lines: readonly string[], truncated: boolean): CompactSummaryRow[] {
-  if (lines.length === 0) return [{ text: "No matches" }];
-  const files = new Set(lines.map((l) => l.split(":")[0]).filter(Boolean));
-  const fileLabel = files.size > 0 ? ` across ${files.size} ${files.size === 1 ? "file" : "files"}` : "";
-  return [
-    {
-      text: `${lines.length} ${lines.length === 1 ? "match" : "matches"}${fileLabel}`,
-      truncated,
-      rightHint: "Ctrl+O expand",
-    },
-  ];
-}
-
-function buildEditRow(details: unknown): CompactSummaryRow[] {
+function extractEditDiffStats(toolName: string, details: unknown): { added: number; removed: number } | undefined {
+  if (toolName !== "edit") return undefined;
   const diff = (details as { diff?: unknown } | undefined)?.diff;
-  if (typeof diff === "string" && diff.length > 0) {
-    return [{ text: "lines", diffStats: countDiffLineStats(diff), rightHint: "Ctrl+O diff" }];
-  }
-  return [{ text: "Edited", rightHint: "Ctrl+O diff" }];
+  return typeof diff === "string" && diff.length > 0 ? countDiffLineStats(diff) : undefined;
 }
 
-function buildShellRows(
-  lines: readonly string[],
-  isPartial: boolean,
-  truncated: boolean,
-  durationMs: number | undefined,
-): CompactSummaryRow[] {
-  if (isPartial) {
-    if (lines.length === 0) return [{ text: "running..." }];
-    return lines.slice(-2).map((l) => ({ text: clipRedactedPreview(l, 120) }));
-  }
-  if (lines.length === 0) return [{ text: "(no output)", meta: formatMetaTokens(0, durationMs) }];
-  const tail = clipRedactedPreview(lines[lines.length - 1] ?? "", 100);
-  const extra = lines.length - 1;
-  return [
-    {
-      text: tail,
-      meta: formatMetaTokens(extra, durationMs),
-      truncated,
-      rightHint: extra > 0 || truncated ? "Ctrl+O expand" : undefined,
-    },
-  ];
+function resolveCallId(toolName: string, ctx: RenderContextLike): string {
+  if (typeof ctx.toolCallId === "string" && ctx.toolCallId.trim()) return ctx.toolCallId;
+  const existing = ctx.state.__teaSynthToolCallId;
+  if (typeof existing === "string") return existing;
+  const created = `${toolName}-${Math.random().toString(36).slice(2, 10)}`;
+  ctx.state.__teaSynthToolCallId = created;
+  return created;
 }
 
-function buildGenericRow(lines: readonly string[], truncated: boolean, durationMs: number | undefined): CompactSummaryRow[] {
-  if (lines.length === 0) return [{ text: "(no output)" }];
-  const head = clipRedactedPreview(lines[0] ?? "", 100);
-  const extra = lines.length - 1;
-  return [
-    {
-      text: head,
-      meta: formatMetaTokens(extra, durationMs),
-      truncated,
-      rightHint: extra > 0 || truncated ? "Ctrl+O expand" : undefined,
-    },
-  ];
-}
-
-export function buildCompactToolSummaryRows(
-  toolName: string,
-  result: RenderResultLike,
-  options: { isPartial: boolean; durationMs?: number },
-): CompactSummaryRow[] {
-  const lines = countNonEmptyLines(extractResultText(result));
-  const truncated = isResultTruncated(result.details);
-
-  if (toolName === "grep") return buildGrepRow(lines, truncated);
-  if (toolName === "find") return buildCountRow(lines.length, "file", "files", "No files found", truncated);
-  if (toolName === "ls") return buildCountRow(lines.length, "entry", "entries", "(empty directory)", truncated);
-  if (toolName === "edit") return buildEditRow(result.details);
-  if (toolName === "bash" || toolName === "powershell") return buildShellRows(lines, options.isPartial, truncated, options.durationMs);
-  return buildGenericRow(lines, truncated, options.durationMs);
-}
-
-function renderSummaryRowLine(row: CompactSummaryRow, width: number, theme: ThemeLike): string {
-  const safeWidth = Math.max(1, Math.floor(width));
-  const parts: string[] = [];
-  if (row.diffStats) {
-    parts.push(`${theme.fg("success", `+${row.diffStats.added}`)} ${theme.fg("error", `-${row.diffStats.removed}`)} ${theme.fg("dim", row.text)}`);
-  } else {
-    parts.push(theme.fg("muted", row.text));
-  }
-  if (row.meta) parts.push(theme.fg("dim", row.meta));
-  if (row.truncated) parts.push(theme.fg("warning", "[truncated]"));
-  const left = `  ${theme.fg("dim", "⎿")} ${parts.join("  ")}`;
-  const rightHint = row.rightHint ? theme.fg("dim", row.rightHint) : "";
-  return alignRowWithDroppableHint(left, rightHint, safeWidth);
-}
-
-function makeBgLineComponent(
-  renderRow: (innerWidth: number) => string,
-  bgKey: "toolPendingBg" | "toolSuccessBg" | "toolErrorBg",
-  padX: number,
+function wrapBoxedDelegate(
+  component: RenderableComponent,
+  ctx: RenderContextLike,
   theme: ThemeLike,
-) {
+): RenderableComponent {
+  const bgKey = ctx.isPartial ? "toolPendingBg" : ctx.isError ? "toolErrorBg" : "toolSuccessBg";
   return makeLinesComponent((width) => {
     const safeWidth = Math.max(1, Math.floor(width));
-    const pad = " ".repeat(Math.max(0, padX));
+    const pad = " ".repeat(Math.max(0, ctx.outputPad));
     const innerWidth = Math.max(1, safeWidth - pad.length * 2);
-    const content = truncateAnsiToWidth(renderRow(innerWidth), innerWidth);
-    const fillLen = Math.max(0, safeWidth - pad.length - measureVisibleWidth(content));
-    const full = `${pad}${content}${" ".repeat(fillLen)}`;
-    return [theme.bg ? theme.bg(bgKey, full) : full];
+    const rendered = component.render(innerWidth);
+    return rendered.map((line) => {
+      const clipped = truncateAnsiToWidth(line, innerWidth);
+      const fill = " ".repeat(Math.max(0, safeWidth - pad.length - measureVisibleWidth(clipped)));
+      const full = `${pad}${clipped}${fill}`;
+      return theme.bg ? theme.bg(bgKey, full) : full;
+    });
   });
 }
 
-function makeCompactSummaryLinesComponent(rows: readonly CompactSummaryRow[], theme: ThemeLike) {
-  return makeLinesComponent((width) => rows.map((row) => renderSummaryRowLine(row, width, theme)));
-}
-
-function delegateBaseCall(base: ToolRenderers | undefined, args: unknown, theme: ThemeLike, context: RenderContextLike) {
-  if (!base?.renderCall) return undefined;
-  const baseCtx = { ...context, lastComponent: context.state.__teaBaseCallComp };
-  const comp = (base.renderCall as (a: unknown, t: unknown, c: unknown) => unknown)(args, theme, baseCtx);
-  context.state.__teaBaseCallComp = comp;
-  return comp;
+function delegateBaseCall(
+  base: ToolRenderers | undefined,
+  toolName: string,
+  args: unknown,
+  theme: ThemeLike,
+  ctx: RenderContextLike,
+): RenderableComponent {
+  if (!base?.renderCall) {
+    const fallback = makeLinesComponent((width) => [
+      truncateAnsiToWidth(`${theme.fg("toolTitle", theme.bold(toolName))} ${theme.fg("dim", extractToolTargetLabel(toolName, args))}`, Math.max(1, width)),
+    ]);
+    return wrapBoxedDelegate(fallback, ctx, theme);
+  }
+  const baseCtx = { ...ctx, lastComponent: ctx.state.__teaBaseCallComp };
+  const comp = (base.renderCall as (a: unknown, t: unknown, c: unknown) => RenderableComponent)(args, theme, baseCtx);
+  ctx.state.__teaBaseCallComp = comp;
+  return base.renderShell === "self" ? comp : wrapBoxedDelegate(comp, ctx, theme);
 }
 
 function delegateBaseResult(
@@ -242,95 +137,113 @@ function delegateBaseResult(
   result: RenderResultLike,
   options: { expanded: boolean; isPartial: boolean },
   theme: ThemeLike,
-  context: RenderContextLike,
-) {
+  ctx: RenderContextLike,
+): RenderableComponent {
   if (!base?.renderResult) {
     const raw = extractResultText(result);
     const allLines = raw ? raw.split(/\r?\n/) : [];
-    const color = context.isError ? "error" : "toolOutput";
-    return makeLinesComponent((width) =>
+    const color = ctx.isError ? "error" : "toolOutput";
+    const fallback = makeLinesComponent((width) =>
       allLines.map((line) => truncateAnsiToWidth(theme.fg(color, line), Math.max(1, width))),
     );
+    return wrapBoxedDelegate(fallback, ctx, theme);
   }
-  const baseCtx = { ...context, lastComponent: context.state.__teaBaseResultComp };
-  const comp = (base.renderResult as (r: unknown, o: unknown, t: unknown, c: unknown) => unknown)(result, options, theme, baseCtx);
-  context.state.__teaBaseResultComp = comp;
-  return comp;
+  const baseCtx = { ...ctx, lastComponent: ctx.state.__teaBaseResultComp };
+  const comp = (base.renderResult as (r: unknown, o: unknown, t: unknown, c: unknown) => RenderableComponent)(
+    result,
+    options,
+    theme,
+    baseCtx,
+  );
+  ctx.state.__teaBaseResultComp = comp;
+  return base.renderShell === "self" ? comp : wrapBoxedDelegate(comp, ctx, theme);
 }
 
-function buildCompactEditRenderers(base: ToolRenderers, state: CompactToolsState): ToolRenderers {
-  return {
-    ...base,
-    renderCall(args, theme, context) {
-      const ctx = context as unknown as RenderContextLike;
-      if (!state.compact || ctx.expanded || ctx.isError) {
-        return delegateBaseCall(base, args, theme as unknown as ThemeLike, ctx) as never;
-      }
-      const t = theme as unknown as ThemeLike;
-      const rawPath = (args as Record<string, unknown> | undefined)?.file_path ?? (args as Record<string, unknown> | undefined)?.path;
-      const pathLabel = formatDisplayPath(rawPath, ctx.cwd);
-      const bgKey = ctx.isPartial ? "toolPendingBg" : "toolSuccessBg";
-      return makeBgLineComponent(
-        (innerWidth) => truncateAnsiToWidth(`${t.fg("toolTitle", t.bold("edit"))} ${t.fg("accent", pathLabel)}`, innerWidth),
-        bgKey,
-        ctx.outputPad,
-        t,
-      ) as never;
-    },
-    renderResult(result, options, theme, context) {
-      const ctx = context as unknown as RenderContextLike;
-      if (!state.compact || options.expanded || ctx.isError) {
-        return delegateBaseResult(base, result as RenderResultLike, options, theme as unknown as ThemeLike, ctx) as never;
-      }
-      const t = theme as unknown as ThemeLike;
-      const rows = buildCompactToolSummaryRows("edit", result as RenderResultLike, { isPartial: options.isPartial, durationMs: ctx.durationMs });
-      const row = rows[0] ?? { text: "Edited", rightHint: "Ctrl+O diff" };
-      return makeBgLineComponent((innerWidth) => renderSummaryRowLine(row, innerWidth, t), "toolSuccessBg", ctx.outputPad, t) as never;
-    },
-  };
+function stopBlinkTimer(state: CompactToolsState): void {
+  if (state.blinkTimer !== null) {
+    clearInterval(state.blinkTimer);
+    state.blinkTimer = null;
+  }
+  state.runningBlinkFilled = false;
 }
 
-function buildCompactWriteRenderers(base: ToolRenderers, state: CompactToolsState): ToolRenderers {
-  return {
-    ...base,
-    renderCall(args, theme, context) {
-      const ctx = context as unknown as RenderContextLike;
-      if (!state.compact || ctx.expanded || ctx.isError) {
-        return delegateBaseCall(base, args, theme as unknown as ThemeLike, ctx) as never;
-      }
-      const t = theme as unknown as ThemeLike;
-      const rec = (args as Record<string, unknown> | undefined) ?? {};
-      const pathLabel = formatDisplayPath(rec.file_path ?? rec.path, ctx.cwd);
-      const content = typeof rec.content === "string" ? rec.content : "";
-      const lineCount = content ? content.split(/\r?\n/).length : 0;
-      const countText = !ctx.argsComplete ? `${lineCount} lines...` : `${lineCount} ${lineCount === 1 ? "line" : "lines"}`;
-      const left = `${t.fg("toolTitle", t.bold("write"))} ${t.fg("accent", pathLabel)}  ${t.fg("dim", countText)}`;
-      const rightHint = ctx.argsComplete ? t.fg("dim", "Ctrl+O expand") : "";
-      return makeLinesComponent((width) => [alignRowWithDroppableHint(left, rightHint, Math.max(1, width))]) as never;
-    },
-    renderResult(result, options, theme, context) {
-      const ctx = context as unknown as RenderContextLike;
-      if (!state.compact || options.expanded || ctx.isError) {
-        return delegateBaseResult(base, result as RenderResultLike, options, theme as unknown as ThemeLike, ctx) as never;
-      }
-      return makeLinesComponent(() => []) as never;
-    },
-  };
+function syncBlinkTimer(state: CompactToolsState, tracker: ToolTimelineGroupTracker): void {
+  if (!state.compact || !tracker.hasPartialNodes()) {
+    stopBlinkTimer(state);
+    return;
+  }
+  if (state.blinkTimer !== null) return;
+  state.blinkTimer = setInterval(() => {
+    if (!state.compact || !tracker.hasPartialNodes()) {
+      stopBlinkTimer(state);
+      return;
+    }
+    state.runningBlinkFilled = !state.runningBlinkFilled;
+    tracker.invalidatePartialLeaders();
+  }, RUNNING_BLINK_INTERVAL_MS);
+  state.blinkTimer.unref?.();
 }
 
-function buildCompactResultOnlyRenderers(toolName: string, base: ToolRenderers | undefined, state: CompactToolsState): ToolRenderers {
+function buildBulletTimelineRenderers(
+  toolName: string,
+  base: ToolRenderers | undefined,
+  state: CompactToolsState,
+  tracker: ToolTimelineGroupTracker,
+): ToolRenderers {
   return {
     ...(base ?? {}),
+    renderShell: "self",
+    renderCall(args, theme, context) {
+      const ctx = context as unknown as RenderContextLike;
+      const t = theme as unknown as ThemeLike;
+      const id = resolveCallId(toolName, ctx);
+      const node = tracker.upsert({
+        id,
+        toolName,
+        label: extractToolTargetLabel(toolName, args),
+        isPartial: ctx.isPartial,
+        isError: ctx.isError,
+        expanded: ctx.expanded,
+        invalidate: ctx.invalidate,
+      });
+      syncBlinkTimer(state, tracker);
+
+      if (!state.compact || tracker.isGroupExpanded(id)) {
+        return delegateBaseCall(base, toolName, args, t, ctx) as never;
+      }
+
+      return makeLinesComponent((width) => {
+        if (!tracker.isGroupLeader(id)) return [];
+        const members = tracker.getGroupMembers(node.groupId);
+        return [
+          formatGroupedToolBulletLine(members.length > 0 ? members : [node], width, ctx.outputPad, t, {
+            runningFilled: state.runningBlinkFilled,
+          }),
+        ];
+      }) as never;
+    },
     renderResult(result, options, theme, context) {
       const ctx = context as unknown as RenderContextLike;
-      if (!state.compact || options.expanded || ctx.isError) {
-        return delegateBaseResult(base, result as RenderResultLike, options, theme as unknown as ThemeLike, ctx) as never;
-      }
-      const rows = buildCompactToolSummaryRows(toolName, result as RenderResultLike, {
+      const t = theme as unknown as ThemeLike;
+      const res = result as RenderResultLike;
+      const id = resolveCallId(toolName, ctx);
+      const diffStats = extractEditDiffStats(toolName, res.details);
+      tracker.upsert({
+        id,
+        toolName,
+        label: ctx.args ? extractToolTargetLabel(toolName, ctx.args) : undefined,
         isPartial: options.isPartial,
-        durationMs: ctx.durationMs,
+        isError: ctx.isError,
+        expanded: options.expanded,
+        invalidate: ctx.invalidate,
+        diffStats,
       });
-      return makeCompactSummaryLinesComponent(rows, theme as unknown as ThemeLike) as never;
+      syncBlinkTimer(state, tracker);
+
+      if (!state.compact || tracker.isGroupExpanded(id)) {
+        return delegateBaseResult(base, res, options, t, ctx) as never;
+      }
+      return makeLinesComponent(() => []) as never;
     },
   };
 }
@@ -338,7 +251,10 @@ function buildCompactResultOnlyRenderers(toolName: string, base: ToolRenderers |
 function handleToolsDisplayCommand(pi: ExtensionAPI, state: CompactToolsState, args: string, ctx: ExtensionContext): void {
   const sub = args.trim().toLowerCase();
   if (sub === "status") {
-    ctx.ui.notify(`Tool output display mode: ${state.compact ? "compact (1-2 lines, Ctrl+O expand)" : "verbose (Pi default)"}.`, "info");
+    ctx.ui.notify(
+      `Tool output display mode: ${state.compact ? "compact (grouped bullet timeline, Ctrl+O expand)" : "verbose (Pi default)"}.`,
+      "info",
+    );
     return;
   }
   if (sub === "help" || sub === "-h" || sub === "--help") {
@@ -350,42 +266,153 @@ function handleToolsDisplayCommand(pi: ExtensionAPI, state: CompactToolsState, a
     return;
   }
   state.compact = sub === "compact" ? true : sub === "verbose" || sub === "default" ? false : !state.compact;
+  if (!state.compact) stopBlinkTimer(state);
   pi.appendEntry(TOOLS_DISPLAY_ENTRY_TYPE, { compact: state.compact });
   ctx.ui.notify(
     state.compact
-      ? "Tool output mode: compact (errors and Ctrl+O still show full output)."
+      ? "Tool output mode: compact (grouped bullet timeline; Ctrl+O or click expands)."
       : "Tool output mode: verbose (Pi built-in previews).",
     "info",
   );
 }
 
-export function registerCompactToolsExtension(pi: ExtensionAPI): void {
-  const state: CompactToolsState = { compact: true };
+function extractThinkingTextFromMessage(message: unknown): string {
+  const content = (message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((b): b is { type: string; thinking?: unknown } => Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "thinking"))
+    .map((b) => (typeof b.thinking === "string" ? b.thinking.trim() : ""))
+    .filter(Boolean)
+    .join("\n\n");
+}
 
+function messageHasVisibleText(message: unknown): boolean {
+  const content = (message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content)) return false;
+  return content.some(
+    (b) => Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string" && ((b as { text: string }).text.trim().length > 0)),
+  );
+}
+
+function handleAssistantMessageUpdate(
+  event: { assistantMessageEvent?: unknown },
+  state: CompactToolsState,
+  tracker: ToolTimelineGroupTracker,
+  now: () => number,
+): void {
+  const ev = event.assistantMessageEvent as { type?: unknown; delta?: unknown } | undefined;
+  const evType = ev?.type;
+  if (evType === "thinking_delta") {
+    if (state.thinkingStartedAt === null) state.thinkingStartedAt = now();
+    return;
+  }
+  const endsThinking = evType === "text_delta" || evType === "toolcall_start" || evType === "toolcall_delta";
+  if (endsThinking && state.thinkingStartedAt !== null && state.thinkingEndedAt === null) {
+    state.thinkingEndedAt = now();
+  }
+  const hasVisibleDelta = evType === "text_delta" && typeof ev?.delta === "string" && ev.delta.trim().length > 0;
+  if (hasVisibleDelta && !state.sawTextInMessage) {
+    state.sawTextInMessage = true;
+    tracker.bumpEpoch();
+  }
+}
+
+function handleAssistantMessageEnd(
+  message: unknown,
+  state: CompactToolsState,
+  tracker: ToolTimelineGroupTracker,
+  now: () => number,
+): void {
+  if ((message as { role?: unknown } | undefined)?.role !== "assistant") return;
+  if (state.thinkingStartedAt !== null) {
+    const end = state.thinkingEndedAt ?? now();
+    const thinkingText = extractThinkingTextFromMessage(message);
+    if (thinkingText) tracker.recordThinkingDuration(thinkingText, Math.max(0, end - state.thinkingStartedAt));
+  }
+  if (messageHasVisibleText(message)) tracker.bumpEpoch();
+}
+
+function wireTimelineEvents(
+  pi: ExtensionAPI,
+  state: CompactToolsState,
+  tracker: ToolTimelineGroupTracker,
+  now: () => number,
+): void {
   pi.on("session_start", (_event, ctx) => {
+    stopBlinkTimer(state);
     state.compact = restoreCompactMode(ctx);
+    state.thinkingStartedAt = null;
+    state.thinkingEndedAt = null;
+    state.sawTextInMessage = false;
+    tracker.reset();
   });
+
+  pi.on("session_shutdown", () => stopBlinkTimer(state));
+  pi.on("agent_end", () => stopBlinkTimer(state));
+  pi.on("agent_start", () => tracker.bumpEpoch());
+
+  pi.on("message_start", (event) => {
+    if ((event.message as { role?: unknown } | undefined)?.role !== "assistant") return;
+    state.thinkingStartedAt = null;
+    state.thinkingEndedAt = null;
+    state.sawTextInMessage = false;
+  });
+
+  pi.on("message_update", (event) => handleAssistantMessageUpdate(event, state, tracker, now));
+  pi.on("message_end", (event) => handleAssistantMessageEnd(event.message, state, tracker, now));
+}
+
+export function registerCompactToolsExtension(pi: ExtensionAPI, now: () => number = () => Date.now()): void {
+  const state: CompactToolsState = {
+    compact: true,
+    runningBlinkFilled: false,
+    blinkTimer: null,
+    thinkingStartedAt: null,
+    thinkingEndedAt: null,
+    sawTextInMessage: false,
+  };
+  const tracker = new ToolTimelineGroupTracker();
+
+  wireTimelineEvents(pi, state, tracker, now);
 
   if (typeof pi.registerToolRenderer === "function") {
     pi.registerToolRenderer((toolName, next) => {
       const base = next();
       if (SKIP_TOOLS.has(toolName)) return base;
-      if (toolName === "edit" && base) return buildCompactEditRenderers(base, state);
-      if (toolName === "write" && base) return buildCompactWriteRenderers(base, state);
-      if (COMPACT_BUILTINS.has(toolName)) return buildCompactResultOnlyRenderers(toolName, base, state);
-      if (!base?.renderResult) return buildCompactResultOnlyRenderers(toolName, base, state);
+      if (COMPACT_BUILTINS.has(toolName) || !base?.renderResult) {
+        return buildBulletTimelineRenderers(toolName, base, state, tracker);
+      }
       return base;
     });
   }
 
+  if (typeof pi.registerMarkdownTransformer === "function") {
+    pi.registerMarkdownTransformer(
+      (markdown, context) => {
+        if (!state.compact) return markdown;
+        const durationMs = context.isStreaming
+          ? state.thinkingStartedAt !== null
+            ? Math.max(0, now() - state.thinkingStartedAt)
+            : undefined
+          : tracker.lookupThinkingDuration(markdown);
+        return formatCompactThinkingLine(markdown, {
+          isStreaming: context.isStreaming,
+          durationMs,
+          availableWidth: context.availableWidth,
+        });
+      },
+      { messageTypes: ["assistant-thinking"] },
+    );
+  }
+
   pi.registerCommand("tools", {
-    description: "Toggle compact tool output previews (default: compact; Ctrl+O expands): /tools [compact|verbose|status]",
+    description: "Toggle grouped bullet tool timeline (default: compact; Ctrl+O expands): /tools [compact|verbose|status]",
     getArgumentCompletions(prefix) {
       if (prefix.includes(" ")) return null;
       const needle = prefix.trim().toLowerCase();
       const opts = [
-        { value: "compact", label: "compact", description: "1-2 line tool summaries (default)" },
-        { value: "verbose", label: "verbose", description: "Pi built-in multi-line previews" },
+        { value: "compact", label: "compact", description: "Grouped single-line bullet timeline (default)" },
+        { value: "verbose", label: "verbose", description: "Pi built-in multi-line boxed previews" },
         { value: "status", label: "status", description: "Show current tool output mode" },
       ].filter((item) => item.value.startsWith(needle));
       return opts.length > 0 ? opts : null;

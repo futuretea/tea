@@ -1,0 +1,432 @@
+import { basename } from "node:path";
+import { clipRedactedPreview } from "../core/subagent-activity.js";
+import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
+import { formatTurnDuration } from "./working-status-ext.js";
+
+export type ToolGroupCategory = "explore" | "edit" | "run" | `tool:${string}`;
+
+export interface ToolTimelineTheme {
+  fg(color: string, text: string): string;
+  bold(text: string): string;
+}
+
+export interface ToolGroupNode {
+  readonly id: string;
+  readonly toolName: string;
+  readonly category: ToolGroupCategory;
+  readonly epoch: number;
+  label: string;
+  diffStats?: { readonly added: number; readonly removed: number };
+  isPartial: boolean;
+  isError: boolean;
+  expanded: boolean;
+  invalidate?: () => void;
+  groupId: number;
+}
+
+const EXPLORE_TOOLS = new Set(["read", "ls", "find", "grep"]);
+const EDIT_TOOLS = new Set(["edit", "write"]);
+const RUN_TOOLS = new Set(["bash", "powershell"]);
+const MAX_THINKING_CACHE = 64;
+
+export function classifyToolCategory(toolName: string): ToolGroupCategory {
+  if (EXPLORE_TOOLS.has(toolName)) return "explore";
+  if (EDIT_TOOLS.has(toolName)) return "edit";
+  if (RUN_TOOLS.has(toolName)) return "run";
+  return `tool:${toolName}`;
+}
+
+export function countDiffLineStats(diff: string): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
+    else if (line.startsWith("-") && !line.startsWith("---")) removed += 1;
+  }
+  return { added, removed };
+}
+
+function normalizeInlineText(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+function shortPathLabel(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) return "(file)";
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  return basename(trimmed) || trimmed;
+}
+
+function extractPatternLabel(rec: Record<string, unknown>, isGrep: boolean): string {
+  const pattern = typeof rec.pattern === "string" ? normalizeInlineText(rec.pattern) : "";
+  if (!pattern) return shortPathLabel(rec.path);
+  const clipped = clipRedactedPreview(pattern, 48);
+  return isGrep ? `/${clipped}/` : clipped;
+}
+
+function extractCommandLabel(rec: Record<string, unknown>, fallback: string): string {
+  const cmd = typeof rec.command === "string" ? normalizeInlineText(rec.command) : "";
+  return cmd ? clipRedactedPreview(cmd, 180) : fallback;
+}
+
+function extractGenericTargetLabel(rec: Record<string, unknown>, fallback: string): string {
+  const keys = ["path", "file_path", "query", "url", "command", "pattern"] as const;
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim()) {
+      return clipRedactedPreview(normalizeInlineText(val), 100);
+    }
+  }
+  return fallback;
+}
+
+const TARGET_LABEL_EXTRACTORS: Readonly<Record<string, (rec: Record<string, unknown>, toolName: string) => string>> = {
+  read: (rec) => shortPathLabel(rec.file_path ?? rec.path),
+  edit: (rec) => shortPathLabel(rec.file_path ?? rec.path),
+  write: (rec) => shortPathLabel(rec.file_path ?? rec.path),
+  ls: (rec) => shortPathLabel(rec.file_path ?? rec.path),
+  find: (rec) => extractPatternLabel(rec, false),
+  grep: (rec) => extractPatternLabel(rec, true),
+  bash: (rec, name) => extractCommandLabel(rec, name),
+  powershell: (rec, name) => extractCommandLabel(rec, name),
+};
+
+export function extractToolTargetLabel(toolName: string, args: unknown): string {
+  const rec = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+  const extractor = TARGET_LABEL_EXTRACTORS[toolName];
+  return extractor ? extractor(rec, toolName) : extractGenericTargetLabel(rec, toolName);
+}
+
+function clipInsideParens(raw: string, maxInnerWidth: number): string {
+  if (maxInnerWidth <= 0) return "";
+  if (measureVisibleWidth(raw) <= maxInnerWidth) return raw;
+  return truncateAnsiToWidth(raw, maxInnerWidth, "...");
+}
+
+function buildUniqueLabelsSummary(labels: readonly string[]): { uniqueCount: number; preview: string } {
+  const counts = new Map<string, number>();
+  for (const label of labels) {
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  const entries = Array.from(counts.entries());
+  const parts = entries.map(([label, count]) => (count > 1 ? `${label} ×${count}` : label));
+  return { uniqueCount: entries.length, preview: parts.join(", ") };
+}
+
+function sharedCommandPrefix(commands: readonly string[]): string | undefined {
+  if (commands.length < 2) return undefined;
+  const first = commands[0] ?? "";
+  let prefixLen = first.length;
+  for (let i = 1; i < commands.length; i += 1) {
+    const cur = commands[i] ?? "";
+    const limit = Math.min(prefixLen, cur.length);
+    let j = 0;
+    while (j < limit && first[j] === cur[j]) j += 1;
+    prefixLen = j;
+    if (prefixLen < 12) return undefined;
+  }
+  const prefix = first.slice(0, Math.min(prefixLen, 24)).trimEnd();
+  return prefix.length >= 12 ? prefix : undefined;
+}
+
+function buildRunGroupSummary(
+  nodes: readonly ToolGroupNode[],
+  anyPartial: boolean,
+): { action: string; rawDetail: string; repeatSuffix?: string } {
+  const last = nodes[nodes.length - 1]!;
+  const count = nodes.length;
+  if (count === 1) return { action: anyPartial ? "Running" : "Ran", rawDetail: last.label };
+  const labels = nodes.map((n) => n.label);
+  const verb = anyPartial ? `Running ${count} commands` : `Ran ${count} commands`;
+  if (labels.every((l) => l === labels[0]) && last.label) {
+    return { action: verb, rawDetail: last.label, repeatSuffix: ` ×${count}` };
+  }
+  const shared = sharedCommandPrefix(labels);
+  if (shared) {
+    return { action: verb, rawDetail: shared, repeatSuffix: `... ×${count}` };
+  }
+  return { action: verb, rawDetail: `+${count - 1} · ${last.label}` };
+}
+
+function buildEditGroupSummary(
+  nodes: readonly ToolGroupNode[],
+  anyPartial: boolean,
+): { action: string; rawDetail: string; diffStats?: { readonly added: number; readonly removed: number } } {
+  const last = nodes[nodes.length - 1]!;
+  const { uniqueCount, preview } = buildUniqueLabelsSummary(nodes.map((n) => n.label));
+  const noun = uniqueCount === 1 ? "file" : "files";
+  const verb = anyPartial ? `Editing ${uniqueCount} ${noun}` : `Edited ${uniqueCount} ${noun}`;
+  return { action: verb, rawDetail: preview, diffStats: nodes.length === 1 ? last.diffStats : undefined };
+}
+
+function buildExploreGroupSummary(
+  nodes: readonly ToolGroupNode[],
+  anyPartial: boolean,
+): { action: string; rawDetail: string } {
+  const last = nodes[nodes.length - 1]!;
+  const count = nodes.length;
+  const { uniqueCount, preview } = buildUniqueLabelsSummary(nodes.map((n) => n.label));
+  if (nodes.every((n) => n.toolName === "read")) {
+    const noun = uniqueCount === 1 ? "file" : "files";
+    return { action: `${anyPartial ? "Exploring" : "Explored"} ${uniqueCount} ${noun}`, rawDetail: preview };
+  }
+  if (count === 1 && last.toolName === "grep") return { action: anyPartial ? "Searching" : "Searched", rawDetail: last.label };
+  if (count === 1 && last.toolName === "find") return { action: anyPartial ? "Finding" : "Found", rawDetail: last.label };
+  const noun = count === 1 ? "item" : "items";
+  return { action: `${anyPartial ? "Exploring" : "Explored"} ${count} ${noun}`, rawDetail: preview };
+}
+
+function buildGroupHeaderAndDetail(nodes: readonly ToolGroupNode[], anyPartial: boolean): {
+  action: string;
+  rawDetail: string;
+  repeatSuffix?: string;
+  diffStats?: { readonly added: number; readonly removed: number };
+} {
+  const last = nodes[nodes.length - 1]!;
+  if (last.category === "run") return buildRunGroupSummary(nodes, anyPartial);
+  if (last.category === "edit") return buildEditGroupSummary(nodes, anyPartial);
+  if (last.category === "explore") return buildExploreGroupSummary(nodes, anyPartial);
+
+  const count = nodes.length;
+  const toolLabel = last.toolName;
+  const prefix = anyPartial ? "Running" : "Ran";
+  const action = count > 1 ? `${prefix} ${toolLabel} ×${count}` : `${prefix} ${toolLabel}`;
+  return { action, rawDetail: last.label === toolLabel ? "" : last.label };
+}
+
+function formatDiffStatsSuffix(diffStats: { readonly added: number; readonly removed: number }, theme: ToolTimelineTheme): { plain: string; styled: string } {
+  const plain = ` +${diffStats.added} -${diffStats.removed}`;
+  const styled = ` ${theme.fg("success", `+${diffStats.added}`)} ${theme.fg("error", `-${diffStats.removed}`)}`;
+  return { plain, styled };
+}
+
+function formatFailedToolBulletLine(last: ToolGroupNode, safeWidth: number, pad: string, theme: ToolTimelineTheme): string {
+  const failVerb =
+    last.category === "run"
+      ? "Ran"
+      : last.category === "edit"
+        ? "Edited"
+        : last.category === "explore"
+          ? "Explored"
+          : `Ran ${last.toolName}`;
+  const dot = theme.fg("error", "●");
+  const headPlain = `${pad}● ${failVerb}`;
+  const headStyled = `${pad}${dot} ${theme.fg("toolTitle", failVerb)}`;
+  const tailPlain = " failed (ctrl+o to expand)";
+  const tailStyled = ` ${theme.fg("error", "failed")} ${theme.fg("dim", "(ctrl+o to expand)")}`;
+  const innerBudget = safeWidth - measureVisibleWidth(headPlain) - measureVisibleWidth(tailPlain) - 3;
+  if (innerBudget >= 6 && last.label) {
+    const clipped = clipInsideParens(last.label, innerBudget);
+    return `${headStyled} ${theme.fg("dim", `(${clipped})`)}${tailStyled}`;
+  }
+  return truncateAnsiToWidth(`${headStyled}${tailStyled}`, safeWidth);
+}
+
+export interface ToolBulletRenderOptions {
+  readonly runningFilled?: boolean;
+}
+
+export function formatGroupedToolBulletLine(
+  nodes: readonly ToolGroupNode[],
+  width: number,
+  padX: number,
+  theme: ToolTimelineTheme,
+  options: ToolBulletRenderOptions = {},
+): string {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const pad = " ".repeat(Math.max(0, padX));
+  const last = nodes[nodes.length - 1]!;
+  if (last.isError) return formatFailedToolBulletLine(last, safeWidth, pad, theme);
+
+  const anyPartial = nodes.some((n) => n.isPartial);
+  const { action, rawDetail, repeatSuffix, diffStats } = buildGroupHeaderAndDetail(nodes, anyPartial);
+  const runningGlyph = options.runningFilled ? theme.fg("warning", "●") : theme.fg("dim", "○");
+  const dot = anyPartial ? runningGlyph : theme.fg("success", "●");
+  const headPlain = `${pad}${anyPartial && !options.runningFilled ? "○" : "●"} ${action}`;
+  const headStyled = `${pad}${dot} ${theme.fg("toolTitle", action)}`;
+
+  if (!rawDetail && !diffStats) {
+    return truncateAnsiToWidth(headStyled, safeWidth);
+  }
+
+  const stats = diffStats ? formatDiffStatsSuffix(diffStats, theme) : undefined;
+  const fixedSuffixLen = (repeatSuffix ? measureVisibleWidth(repeatSuffix) : 0) + (stats ? stats.plain.length : 0);
+  const innerBudget = safeWidth - measureVisibleWidth(headPlain) - 3 - fixedSuffixLen;
+  if (innerBudget < 4) {
+    return truncateAnsiToWidth(`${headStyled}${stats ? stats.styled : ""}`, safeWidth);
+  }
+
+  const detailText = repeatSuffix
+    ? `${clipInsideParens(rawDetail, innerBudget)}${repeatSuffix}`
+    : clipInsideParens(rawDetail, innerBudget);
+  const parens = `${theme.fg("dim", `(${detailText}`)}${stats ? stats.styled : ""}${theme.fg("dim", ")")}`;
+  return `${headStyled} ${parens}`;
+}
+
+export function formatCompactThinkingLine(
+  markdown: string,
+  options: { isStreaming: boolean; durationMs?: number; availableWidth: number },
+): string {
+  const flat = normalizeInlineText(markdown.replace(/^[#>*`\-\s]+/gm, " "));
+  const durationLabel =
+    typeof options.durationMs === "number" && options.durationMs >= 1000
+      ? ` for ${formatTurnDuration(options.durationMs)}`
+      : "";
+  const header = options.isStreaming ? `○ Thinking${durationLabel}` : `○ Thought${durationLabel}`;
+  if (!flat) return header;
+
+  const safeWidth = Math.max(24, Math.floor(options.availableWidth));
+  const innerBudget = safeWidth - measureVisibleWidth(header) - 3;
+  if (innerBudget < 10) return header;
+  return `${header} (${clipInsideParens(flat, innerBudget)})`;
+}
+
+export class ToolTimelineGroupTracker {
+  private readonly nodes: ToolGroupNode[] = [];
+  private readonly byId = new Map<string, ToolGroupNode>();
+  private readonly thinkingDurations = new Map<string, number>();
+  private epoch = 0;
+  private nextGroupId = 1;
+
+  reset(): void {
+    this.nodes.length = 0;
+    this.byId.clear();
+    this.thinkingDurations.clear();
+    this.epoch = 0;
+    this.nextGroupId = 1;
+  }
+
+  bumpEpoch(): void {
+    this.epoch += 1;
+  }
+
+  recordThinkingDuration(markdown: string, durationMs: number): void {
+    const key = normalizeInlineText(markdown).slice(0, 96);
+    if (!key) return;
+    if (this.thinkingDurations.size >= MAX_THINKING_CACHE) {
+      const oldest = this.thinkingDurations.keys().next().value;
+      if (oldest !== undefined) this.thinkingDurations.delete(oldest);
+    }
+    this.thinkingDurations.set(key, Math.max(0, durationMs));
+  }
+
+  lookupThinkingDuration(markdown: string): number | undefined {
+    const key = normalizeInlineText(markdown).slice(0, 96);
+    return key ? this.thinkingDurations.get(key) : undefined;
+  }
+
+  private scheduleInvalidate(targets: ReadonlyArray<ToolGroupNode>, excludeId?: string): void {
+    const callbacks = targets
+      .filter((n) => n.id !== excludeId && typeof n.invalidate === "function")
+      .map((n) => n.invalidate!);
+    if (callbacks.length === 0) return;
+    queueMicrotask(() => {
+      for (const cb of callbacks) cb();
+    });
+  }
+
+  getGroupMembers(groupId: number): ToolGroupNode[] {
+    return this.nodes.filter((n) => n.groupId === groupId);
+  }
+
+  hasPartialNodes(): boolean {
+    return this.nodes.some((n) => n.isPartial);
+  }
+
+  invalidatePartialLeaders(): void {
+    const partialGroupIds = new Set(this.nodes.filter((n) => n.isPartial).map((n) => n.groupId));
+    for (const groupId of partialGroupIds) {
+      const members = this.getGroupMembers(groupId);
+      const leader = members[members.length - 1];
+      leader?.invalidate?.();
+    }
+  }
+
+  isGroupLeader(id: string): boolean {
+    const node = this.byId.get(id);
+    if (!node) return true;
+    const members = this.getGroupMembers(node.groupId);
+    return members.length === 0 || members[members.length - 1]?.id === id;
+  }
+
+  isGroupExpanded(id: string): boolean {
+    const node = this.byId.get(id);
+    if (!node) return false;
+    return this.getGroupMembers(node.groupId).some((n) => n.expanded);
+  }
+
+  private updateExistingNode(
+    existing: ToolGroupNode,
+    input: {
+      label?: string;
+      isPartial: boolean;
+      isError: boolean;
+      expanded: boolean;
+      invalidate?: () => void;
+      diffStats?: { readonly added: number; readonly removed: number };
+    },
+  ): ToolGroupNode {
+    const prevExpanded = existing.expanded;
+    const prevError = existing.isError;
+    if (input.label !== undefined) existing.label = input.label;
+    existing.isPartial = input.isPartial;
+    existing.isError = input.isError;
+    existing.expanded = input.expanded;
+    if (input.invalidate) existing.invalidate = input.invalidate;
+    if (input.diffStats) existing.diffStats = input.diffStats;
+
+    if (!prevError && existing.isError) {
+      const oldSiblings = this.getGroupMembers(existing.groupId).filter((n) => n.id !== existing.id);
+      if (oldSiblings.length > 0) {
+        existing.groupId = this.nextGroupId++;
+        this.scheduleInvalidate(oldSiblings);
+      }
+    }
+    if (prevExpanded !== existing.expanded) {
+      this.scheduleInvalidate(this.getGroupMembers(existing.groupId), existing.id);
+    }
+    return existing;
+  }
+
+  upsert(input: {
+    id: string;
+    toolName: string;
+    label?: string;
+    isPartial: boolean;
+    isError: boolean;
+    expanded: boolean;
+    invalidate?: () => void;
+    diffStats?: { readonly added: number; readonly removed: number };
+  }): ToolGroupNode {
+    const existing = this.byId.get(input.id);
+    if (existing) return this.updateExistingNode(existing, input);
+
+    const category = classifyToolCategory(input.toolName);
+    const prev = this.nodes[this.nodes.length - 1];
+    const canJoinPrev =
+      prev !== undefined &&
+      prev.epoch === this.epoch &&
+      prev.category === category &&
+      !prev.isError &&
+      !input.isError;
+    const groupId = canJoinPrev ? prev.groupId : this.nextGroupId++;
+
+    const created: ToolGroupNode = {
+      id: input.id,
+      toolName: input.toolName,
+      category,
+      epoch: this.epoch,
+      label: input.label ?? input.toolName,
+      diffStats: input.diffStats,
+      isPartial: input.isPartial,
+      isError: input.isError,
+      expanded: input.expanded,
+      invalidate: input.invalidate,
+      groupId,
+    };
+    this.nodes.push(created);
+    this.byId.set(created.id, created);
+
+    if (canJoinPrev) this.scheduleInvalidate([prev]);
+    return created;
+  }
+}

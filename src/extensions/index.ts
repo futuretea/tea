@@ -4,6 +4,7 @@ import { registerCompactToolsExtension } from "./compact-tools-ext.js";
 import { registerEffortExtension } from "./effort-ext.js";
 import { registerGuardGateExtension } from "./guard-gate-ext.js";
 import { registerMountsExtension } from "./mounts-ext.js";
+import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
 import { registerStartupHeaderExtension } from "./startup-header-ext.js";
 import { registerSubagentExtension } from "./subagent-ext.js";
 import { registerTuiFooterExtension } from "./tui-footer-ext.js";
@@ -16,6 +17,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerClearExtension(pi);
   registerEffortExtension(pi);
   registerCompactToolsExtension(pi);
+  registerPromptEditorExtension(pi);
   registerStartupHeaderExtension(pi, env);
   registerTuiFooterExtension(pi, env);
   registerWorkingStatusExtension(pi);
