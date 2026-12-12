@@ -1,8 +1,12 @@
 import { spawn } from "node:child_process";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
+
+const requireFromHere = createRequire(import.meta.url);
 
 export const PI_BUILTIN_SUBCOMMANDS = new Set<string>([
   "auth",
@@ -68,6 +72,23 @@ export function resolveBuiltinExtensionEntry(): string {
   return fileURLToPath(new URL("../extensions/index.js", import.meta.url));
 }
 
+export function resolveBundledBtwExtensionEntry(): string | undefined {
+  try {
+    const pkgJsonPath = requireFromHere.resolve("pi-btw/package.json");
+    const entry = join(dirname(pkgJsonPath), "extensions", "btw.ts");
+    return existsSync(entry) ? entry : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveBuiltinExtensionEntries(): string[] {
+  const entries = [resolveBuiltinExtensionEntry()];
+  const btwEntry = resolveBundledBtwExtensionEntry();
+  if (btwEntry) entries.push(btwEntry);
+  return entries;
+}
+
 export function buildPiChildEnv(
   teaHome: string,
   piSource: ResolvedPiExecutable["source"],
@@ -99,10 +120,8 @@ export async function runPiPassthrough(
 
   const piExec = resolvePiExecutable(env);
   const injectExt = shouldInjectBuiltinExtension(userArgs);
-  const extEntry = resolveBuiltinExtensionEntry();
-  const finalArgs = injectExt
-    ? [...piExec.prefixArgs, "-e", extEntry, ...userArgs]
-    : [...piExec.prefixArgs, ...userArgs];
+  const extArgs = injectExt ? resolveBuiltinExtensionEntries().flatMap((entry) => ["-e", entry]) : [];
+  const finalArgs = [...piExec.prefixArgs, ...extArgs, ...userArgs];
 
   const childEnv = buildPiChildEnv(teaHome, piExec.source, env);
 

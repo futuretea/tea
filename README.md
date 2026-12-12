@@ -156,7 +156,15 @@ Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description
 - **Parallel read-only fan-out**: call `parallel_readonly_subagents` with `tasks: [...]` (1–6 tasks, default concurrency 3 / hard cap 4) for concurrent code/security/structure reviews with live TUI progress updates and deterministic ordered summaries. Mounted `readonly` and `readonly-shell` roles are preserved under `planReadonly` guardrails; `shell`/`write` roles are clamped to `readonly`.
 - Tools & commands: `subagent` (`executionMode: "sequential"`, supports `agent`, `prompt`, `skills`), `parallel_readonly_subagents` (`executionMode: "parallel"`, bounded read-only batch), and `/subagent [@<agent>] <prompt>` / `/subagent list`.
 
-### 5. Optional Starter Pack (`tea-stack`)
+### 5. Multi-Turn `/btw` Side Conversations (Bundled `pi-btw`)
+
+`tea` bundles [`pi-btw`](https://github.com/dbachelder/pi-btw) (MIT) via Pi's native `-e` mechanism so you can hold multi-turn side conversations in a floating overlay without polluting the main session transcript (`Alt+/` switches focus between the BTW overlay and main editor):
+
+- `/btw:ask <question>`: **recommended default** — inherits main-session context and restricts tools strictly to read-only (`read`/`grep`/`find`/`ls`).
+- `/btw <question>` (alias `/side`), `/btw:new [question]`, `/btw:tangent <question>` (contextless): full side sub-session with `read`/`bash`/`edit`/`write` (note: runs outside Tea's `guard-gate-ext`; see Security Boundaries below).
+- `/btw:summarize` / `/btw:inject` / `/btw:clear` / `/btw:model` / `/btw:thinking`: condense or hand results back to the main agent, or use a cheaper/faster model in the side thread.
+
+### 6. Optional Starter Pack (`tea-stack`)
 
 If you want a ready-made, low-token-tax rule + skill + reviewer workflow out of the box, clone [`futuretea/tea-stack`](https://github.com/futuretea/tea-stack) and mount it via `mounts.packs` in `~/.tea/tea.config.json`:
 
@@ -183,6 +191,7 @@ If you want a ready-made, low-token-tax rule + skill + reviewer workflow out of 
 - **Upstream Pi Integrity**: `@futuretea/tea` is an independent open-source launcher and extension kit that invokes the unmodified upstream `@earendil-works/pi-coding-agent` runtime without forking or patching Pi core. Provider authentication and subscription usage remain governed by upstream Pi and each model provider's terms of service.
 - **Profile Isolation**: `tea` never silently reads or mutates `~/.pi/agent`.
 - **Secret Redaction**: High-confidence secrets (PEM private keys, AWS/GitHub/API/Slack tokens) are blocked before file writes without echoing plaintext.
+- **Bundled `/btw` Guardrail Boundary**: `/btw`, `/side`, `/btw:new`, and `/btw:tangent` run inside `pi-btw`'s own child session with `read`/`bash`/`edit`/`write` **outside** Tea's `guard-gate-ext` (Plan mode, `protectedPaths`, `secretDrop`, `gitWriteAuth`, and parent `before_settle` gate propagation are not enforced; `btw.json` reads `<TEA_HOME>/btw.json` and Pi-trusted `<repo>/.pi/btw.json`). Use `/btw:ask` for read-only side questions, or Tea's `subagent` / `parallel_readonly_subagents` when Tea guardrails must apply.
 - **Known Limitation (Command Pattern Guardrails)**: Plan read-only mode and Git write interception inspect tool names and shell command text without building a full OS sandbox or POSIX shell AST interpreter. Indirect mutations hidden inside opaque helper scripts rely on repository permissions and external pre-commit/before-settle gates.
 
 ## Development & Offline Verification

@@ -14,6 +14,9 @@ importers:
       minimatch:
         specifier: ^11.0.9
         version: 11.0.12
+      pi-btw:
+        specifier: 0.9.1
+        version: 0.9.1(@earendil-works/pi-ai@1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.1))(@earendil-works/pi-coding-agent@1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1))(@earendil-works/pi-tui@1.9.1)
       proper-lockfile:
         specifier: ^4.1.2
         version: 4.1.2
@@ -746,6 +749,13 @@ packages:
 
   pathe@2.0.3:
     resolution: {integrity: sha512-WUjGcAqP1gQacoQe+OBJsFA7Ld4DyXuUIjZ5cc75cLHvJ7dtNsTugphxIADwspS+AraAUePCKrSVtPLFj/F88w==}
+
+  pi-btw@0.9.1:
+    resolution: {integrity: sha512-e3dI4NAFweXk2YmnfJ+72AYjpoTr7gEFBrQeT4XsvgZlO65CVJstXcuID+3o/cEVA9K3G3xPq8pdpTtHqUF0QA==}
+    peerDependencies:
+      '@earendil-works/pi-ai': '>=0.85.1 <2'
+      '@earendil-works/pi-coding-agent': '>=0.85.1 <2'
+      '@earendil-works/pi-tui': '>=0.85.1 <2'
 
   picocolors@1.1.1:
     resolution: {integrity: sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA==}
@@ -1739,6 +1749,12 @@ snapshots:
   path-key@3.1.1: {}
 
   pathe@2.0.3: {}
+
+  pi-btw@0.9.1(@earendil-works/pi-ai@1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.1))(@earendil-works/pi-coding-agent@1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1))(@earendil-works/pi-tui@1.9.1):
+    dependencies:
+      '@earendil-works/pi-ai': 1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.1)
+      '@earendil-works/pi-coding-agent': 1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1)
+      '@earendil-works/pi-tui': 1.9.1
 
   picocolors@1.1.1: {}
 
