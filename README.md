@@ -129,6 +129,7 @@ In-session commands:
 - `/readonly [on|off|status]` — toggle session read-only guardrail mode (no arg toggles; shows `[READONLY]` in status bar and injects `sections.tea_readonly`)
 - `/git-allow [--once|status|clear]` — authorize one Git write operation
 - `/gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]]` — run gates or issue a single-use audited bypass
+- `/footer [on|off|status]` — toggle Tea's theme-native custom TUI footer (live `tok/s` throughput, color-coded context window bar `▰▰▰▰▱▱▱▱`, model/thinking level, git branch, and extension status badges)
 
 ### 3. Project Trust (`<TEA_HOME>/trust.json`)
 

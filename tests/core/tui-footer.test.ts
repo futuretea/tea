@@ -1,0 +1,295 @@
+import { describe, expect, it } from "vitest";
+import {
+  type FooterThemeAdapter,
+  type FooterThemeColor,
+  TokenRateTracker,
+  extractSessionUsageTotals,
+  formatCompactTokens,
+  measureVisibleWidth,
+  renderTeaFooterLines,
+  stripAnsi,
+  truncateAnsiToWidth,
+} from "../../src/core/tui-footer.js";
+
+const COLOR_CODES: Record<FooterThemeColor, string> = {
+  accent: "36",
+  border: "90",
+  borderAccent: "36",
+  borderMuted: "90",
+  success: "32",
+  error: "31",
+  warning: "33",
+  muted: "37",
+  dim: "2",
+  text: "0",
+};
+
+const COLOR_THEME: FooterThemeAdapter = {
+  fg(color: FooterThemeColor, text: string) {
+    return `\x1b[${COLOR_CODES[color]}m${text}\x1b[0m`;
+  },
+  bold(text: string) {
+    return `\x1b[1m${text}\x1b[0m`;
+  },
+};
+
+describe("tui-footer core", () => {
+  it("tracks live streaming tok/s (excluding TTFT), prefers exact usage.output, and preserves last rate after turn", () => {
+    let now = 1000;
+    const tracker = new TokenRateTracker(() => now);
+
+    expect(tracker.getSnapshot()).toEqual({ active: false, tokensPerSec: null, estimated: false, ttftMs: null });
+
+    // Request starts at t=1000, first token arrives at t=1500 (TTFT = 500ms)
+    tracker.onStreamStart();
+    now = 1500;
+    tracker.onStreamDelta("abcd".repeat(10)); // 40 chars ~= 10 tokens
+    now = 2500; // 1.0s since first token
+    tracker.onStreamDelta("abcd".repeat(30)); // +120 chars -> total 160 chars ~= 40 tokens
+    const midSnap = tracker.getSnapshot();
+    expect(midSnap.active).toBe(true);
+    expect(midSnap.estimated).toBe(true);
+    expect(midSnap.ttftMs).toBe(500);
+    expect(midSnap.tokensPerSec).toBeCloseTo(40, 1);
+
+    // Provider starts reporting exact output tokens
+    now = 3500; // 2.0s since first token
+    tracker.onStreamDelta("", 120);
+    const exactMid = tracker.getSnapshot();
+    expect(exactMid.estimated).toBe(false);
+    expect(exactMid.tokensPerSec).toBeCloseTo(60, 1);
+
+    // Final message ends at t=4000 (2.5s since first token) with 200 output tokens -> 80 tok/s
+    now = 4000;
+    tracker.onStreamEnd(200);
+    const doneSnap = tracker.getSnapshot();
+    expect(doneSnap.active).toBe(false);
+    expect(doneSnap.estimated).toBe(false);
+    expect(doneSnap.tokensPerSec).toBeCloseTo(80, 1);
+
+    // Aborted empty turn preserves previous valid rate instead of zeroing it
+    now = 5000;
+    tracker.onStreamStart();
+    now = 5200;
+    tracker.onStreamEnd(0);
+    expect(tracker.getSnapshot().tokensPerSec).toBeCloseTo(80, 1);
+
+    tracker.reset();
+    expect(tracker.getSnapshot().tokensPerSec).toBeNull();
+  });
+
+  it("extracts cumulative session usage totals and latest cache hit rate", () => {
+    const totals = extractSessionUsageTotals([
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          usage: { input: 1000, output: 200, cacheRead: 3000, cacheWrite: 0, cost: { total: 0.012 } },
+        },
+      },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          usage: { input: 200, output: 300, cacheRead: 1800, cacheWrite: 0, cost: { total: 0.008 } },
+        },
+      },
+      { type: "usage", usage: { input: 100, output: 50, cost: { total: 0.005 } } },
+    ]);
+
+    expect(totals.input).toBe(1300);
+    expect(totals.output).toBe(550);
+    expect(totals.cacheRead).toBe(4800);
+    expect(totals.cost).toBeCloseTo(0.025, 5);
+    expect(totals.latestCacheHitRate).toBeCloseTo(90, 1);
+    expect(formatCompactTokens(84_600)).toBe("85k");
+    expect(formatCompactTokens(4_250)).toBe("4.3k");
+  });
+
+  it("renders color-coded context bar, live tok/s, model/thinking, and extension statuses without ever exceeding width", () => {
+    const statuses = new Map<string, string>([
+      ["tea-readonly", "[READONLY]"],
+      ["plan-mode", "PLAN"],
+    ]);
+
+    const normalLines = renderTeaFooterLines(
+      {
+        width: 110,
+        cwd: "/Users/dev/project",
+        homeDir: "/Users/dev",
+        gitBranch: "main",
+        provider: "anthropic",
+        modelId: "claude-sonnet-4",
+        modelSupportsReasoning: true,
+        thinkingLevel: "high",
+        availableProviderCount: 2,
+        usageTotals: { input: 12400, output: 3100, cacheRead: 45000, cacheWrite: 0, cost: 0.042, latestCacheHitRate: 88 },
+        contextUsage: { tokens: 84600, contextWindow: 200000, percent: 42.3 },
+        tokenRate: { active: true, tokensPerSec: 84.2, estimated: false, ttftMs: 420 },
+        extensionStatuses: statuses,
+      },
+      COLOR_THEME,
+    );
+
+    expect(normalLines).toHaveLength(4);
+    expect(stripAnsi(normalLines[1] ?? "")).toContain("~/project");
+    expect(stripAnsi(normalLines[1] ?? "")).toContain("(main)");
+    expect(stripAnsi(normalLines[1] ?? "")).toContain("claude-sonnet-4");
+    expect(normalLines[1]).toContain("\x1b[33mhigh\x1b[0m");
+    expect(stripAnsi(normalLines[2] ?? "")).toContain("84.2 tok/s");
+    expect(normalLines[2]).toContain("\x1b[32m▰▰▰\x1b[0m");
+    expect(stripAnsi(normalLines[2] ?? "")).toContain(" 42% (85k/200k)");
+    expect(stripAnsi(normalLines[3] ?? "")).toContain("PLAN");
+    expect(normalLines[3]).toContain("\x1b[33m[READONLY]\x1b[0m");
+    // Anti-slop: no em dash, no decorative diamond, no ambiguous-width lightning emoji
+    for (const line of normalLines) {
+      expect(stripAnsi(line)).not.toMatch(/[—◆⚡]/);
+    }
+
+    // Warning (>=70%) and error (>=90%) context thresholds + post-compaction unknown (?)
+    const warnLines = renderTeaFooterLines(
+      {
+        width: 100,
+        cwd: "/repo",
+        gitBranch: null,
+        usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        contextUsage: { tokens: 150000, contextWindow: 200000, percent: 75 },
+        tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
+        extensionStatuses: new Map(),
+      },
+      COLOR_THEME,
+    );
+    expect(warnLines[2]).toContain("\x1b[33m▰▰▰▰▰▰\x1b[0m");
+    expect(stripAnsi(warnLines[2] ?? "")).toContain("-- tok/s");
+
+    const errLines = renderTeaFooterLines(
+      {
+        width: 100,
+        cwd: "/repo",
+        gitBranch: null,
+        usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        contextUsage: { tokens: 190000, contextWindow: 200000, percent: 95 },
+        tokenRate: { active: false, tokensPerSec: 125.4, estimated: true, ttftMs: null },
+        extensionStatuses: new Map(),
+      },
+      COLOR_THEME,
+    );
+    expect(errLines[2]).toContain("\x1b[31m▰▰▰▰▰▰▰▰\x1b[0m");
+    expect(stripAnsi(errLines[2] ?? "")).toContain("~125 tok/s");
+
+    // Path truncation preserves the leaf repo directory name rather than keeping only boring prefix
+    const deepPathLines = renderTeaFooterLines(
+      {
+        width: 72,
+        cwd: "/Users/dev/org/deeply/nested/workspace/my-target-repo",
+        homeDir: "/Users/dev",
+        gitBranch: "main",
+        modelId: "claude-sonnet-4",
+        modelSupportsReasoning: true,
+        thinkingLevel: "high",
+        usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        contextUsage: { tokens: 10000, contextWindow: 200000, percent: 5 },
+        tokenRate: { active: true, tokensPerSec: 8.4, estimated: false, ttftMs: 200 },
+        extensionStatuses: new Map(),
+      },
+      COLOR_THEME,
+    );
+    expect(stripAnsi(deepPathLines[1] ?? "")).toContain("my-target-repo");
+    expect(stripAnsi(deepPathLines[1] ?? "")).toContain("(main)");
+    expect(measureVisibleWidth(deepPathLines[1] ?? "")).toBeLessThanOrEqual(72);
+
+    // Tabular stability: Turn-0 empty stats vs populated stats, and 1/2/3-digit tok/s keep tok/s pinned to the exact same column
+    const rateA = stripAnsi(
+      renderTeaFooterLines(
+        {
+          width: 100,
+          cwd: "/repo",
+          gitBranch: null,
+          usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+          contextUsage: { tokens: 80000, contextWindow: 200000, percent: 40 },
+          tokenRate: { active: true, tokensPerSec: 8.4, estimated: false, ttftMs: 100 },
+          extensionStatuses: new Map(),
+        },
+        COLOR_THEME,
+      )[2] ?? "",
+    );
+    const rateB = stripAnsi(
+      renderTeaFooterLines(
+        {
+          width: 100,
+          cwd: "/repo",
+          gitBranch: null,
+          usageTotals: { input: 12000, output: 3000, cacheRead: 40000, cacheWrite: 0, cost: 0.05, latestCacheHitRate: 85 },
+          contextUsage: { tokens: 80000, contextWindow: 200000, percent: 40 },
+          tokenRate: { active: true, tokensPerSec: 125.4, estimated: true, ttftMs: 100 },
+          extensionStatuses: new Map(),
+        },
+        COLOR_THEME,
+      )[2] ?? "",
+    );
+    expect(rateA.indexOf("tok/s")).toBe(rateB.indexOf("tok/s"));
+    expect(rateA.indexOf("tok/s")).toBeGreaterThan(50);
+
+    // Narrow 60-col drops trailing stat segments cleanly without mid-token truncation
+    const narrowRow2 = stripAnsi(
+      renderTeaFooterLines(
+        {
+          width: 60,
+          cwd: "/repo",
+          gitBranch: null,
+          usageTotals: { input: 98000, output: 24000, cacheRead: 310000, cacheWrite: 0, cost: 0.41, latestCacheHitRate: 76 },
+          contextUsage: { tokens: 188000, contextWindow: 200000, percent: 94 },
+          tokenRate: { active: true, tokensPerSec: 125.4, estimated: true, ttftMs: 410 },
+          extensionStatuses: new Map(),
+        },
+        COLOR_THEME,
+      )[2] ?? "",
+    );
+    expect(narrowRow2).not.toContain("…");
+    expect(measureVisibleWidth(narrowRow2)).toBeLessThanOrEqual(60);
+
+    const unknownCtxLines = renderTeaFooterLines(
+      {
+        width: 100,
+        cwd: "/repo",
+        gitBranch: null,
+        usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        contextUsage: { tokens: null, contextWindow: 200000, percent: null },
+        tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
+        extensionStatuses: new Map(),
+      },
+      COLOR_THEME,
+    );
+    expect(stripAnsi(unknownCtxLines[2] ?? "")).toContain("?/200k");
+
+    // Width invariance across narrow and CJK inputs (never exceed width!)
+    for (const w of [32, 48, 72, 120]) {
+      const lines = renderTeaFooterLines(
+        {
+          width: w,
+          cwd: "/very/long/nested/workspace/path/中文目录/subproject",
+          gitBranch: "feature/very-long-branch-name",
+          sessionName: "中文会话测试名称",
+          provider: "provider-long",
+          modelId: "claude-opus-4-6-extended",
+          modelSupportsReasoning: true,
+          thinkingLevel: "xhigh",
+          availableProviderCount: 3,
+          usageTotals: { input: 120000, output: 45000, cacheRead: 900000, cacheWrite: 5000, cost: 1.234, latestCacheHitRate: 92 },
+          contextUsage: { tokens: 120000, contextWindow: 200000, percent: 60 },
+          tokenRate: { active: true, tokensPerSec: 92.5, estimated: true, ttftMs: 300 },
+          extensionStatuses: statuses,
+        },
+        COLOR_THEME,
+      );
+      for (const line of lines) {
+        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+      }
+    }
+
+    // Truncating ANSI text resets escape cleanly
+    const truncated = truncateAnsiToWidth("\x1b[31mhello world\x1b[0m", 6);
+    expect(measureVisibleWidth(truncated)).toBeLessThanOrEqual(6);
+    expect(truncated).toContain("\x1b[0m");
+  });
+});

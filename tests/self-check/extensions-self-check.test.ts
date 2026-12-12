@@ -39,6 +39,7 @@ interface MockHarness {
   entries: Array<{ type: "custom"; customType: string; data: unknown }>;
   notifications: Array<{ message: string; level: string }>;
   statuses: Map<string, string>;
+  footerFactories: Array<unknown>;
   makeCtx(cwd: string, options?: { hasUI?: boolean; confirmResult?: boolean }): ExtensionContext;
   emit(eventName: string, event: unknown, ctx: ExtensionContext): Promise<unknown[]>;
   runCommand(name: string, args: string, ctx: ExtensionContext): Promise<void>;
@@ -51,6 +52,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
   const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
   const notifications: Array<{ message: string; level: string }> = [];
   const statuses = new Map<string, string>();
+  const footerFactories: Array<unknown> = [];
 
   const pi = {
     on(event: string, handler: (e: unknown, ctx: ExtensionContext) => unknown) {
@@ -68,6 +70,9 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     appendEntry(customType: string, data?: unknown) {
       entries.push({ type: "custom", customType, data });
     },
+    getThinkingLevel() {
+      return "high";
+    },
   } as unknown as ExtensionAPI;
 
   registerTeaBuiltinExtensions(pi, env);
@@ -77,6 +82,8 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
       cwd,
       mode: "tui",
       hasUI: options.hasUI ?? false,
+      model: { provider: "test-prov", id: "test-model", reasoning: true },
+      getContextUsage: () => ({ tokens: 80_000, contextWindow: 200_000, percent: 40 }),
       sessionManager: {
         getSessionId: () => "self-check-session",
         getEntries: () => [...entries],
@@ -89,6 +96,9 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
         setStatus: (key: string, text: string | undefined) => {
           if (text === undefined) statuses.delete(key);
           else statuses.set(key, text);
+        },
+        setFooter: (factory: unknown) => {
+          footerFactories.push(factory);
         },
       },
     }) as unknown as ExtensionContext;
@@ -107,7 +117,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     await cmd.handler(args, ctx);
   };
 
-  return { pi, handlers, commands, tools, entries, notifications, statuses, makeCtx, emit, runCommand };
+  return { pi, handlers, commands, tools, entries, notifications, statuses, footerFactories, makeCtx, emit, runCommand };
 }
 
 describe("offline Pi 1.9.0 extensions self-check suite", () => {
@@ -128,6 +138,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(harness.commands.has("git-allow")).toBe(true);
     expect(harness.commands.has("adapter")).toBe(false);
     expect(harness.commands.has("subagent")).toBe(true);
+    expect(harness.commands.has("footer")).toBe(true);
 
     const ctx = harness.makeCtx(repo);
     const zeroDiscover = await harness.emit(
@@ -960,5 +971,73 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     );
     await harness.emit("agent_before_settle", { type: "agent_before_settle", outcome: "completed" }, ctx);
     expect(readFileSync(gateLog, "utf8")).toContain("hit");
+  });
+
+  it("installs custom TUI footer on UI session_start, streams live tok/s and context bar, preserves extension statuses, and toggles via /footer", async () => {
+    const teaHome = makeTempDir("tea-sc-footer-home-");
+    const repo = makeTempDir("tea-sc-footer-repo-");
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    const ctx = harness.makeCtx(repo, { hasUI: true });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+    expect(harness.footerFactories).toHaveLength(1);
+    const factory = harness.footerFactories[0] as (
+      tui: { requestRender(): void },
+      theme: { fg(c: string, t: string): string; bold(t: string): string },
+      footerData: {
+        getGitBranch(): string | null;
+        getExtensionStatuses(): ReadonlyMap<string, string>;
+        getAvailableProviderCount(): number;
+        onBranchChange(cb: () => void): () => void;
+      },
+    ) => { render(w: number): string[]; invalidate(): void; dispose?(): void };
+
+    let renderRequests = 0;
+    let unsubscribed = false;
+    const component = factory(
+      { requestRender: () => { renderRequests += 1; } },
+      { fg: (_c, t) => t, bold: (t) => t },
+      {
+        getGitBranch: () => "main",
+        getExtensionStatuses: () => harness.statuses,
+        getAvailableProviderCount: () => 2,
+        onBranchChange: () => () => { unsubscribed = true; },
+      },
+    );
+
+    await harness.runCommand("readonly", "on", ctx);
+    await harness.emit("message_start", { type: "message_start", message: { role: "assistant" } }, ctx);
+    await harness.emit(
+      "message_update",
+      {
+        type: "message_update",
+        message: { role: "assistant" },
+        assistantMessageEvent: { type: "text_delta", delta: "hello world ".repeat(10), partial: { role: "assistant", usage: { output: 40 } } },
+      },
+      ctx,
+    );
+    const streamingLines = component.render(100);
+    expect(renderRequests).toBeGreaterThanOrEqual(1);
+    expect(streamingLines[1]).toContain("(main)");
+    expect(streamingLines[1]).toContain("test-model");
+    expect(streamingLines[2]).toContain("tok/s");
+    expect(streamingLines[2]).toContain("40% (80k/200k)");
+    expect(streamingLines[3]).toContain("[READONLY]");
+
+    await harness.emit(
+      "message_end",
+      { type: "message_end", message: { role: "assistant", usage: { output: 80 } } },
+      ctx,
+    );
+    const settledLines = component.render(100);
+    expect(settledLines[2]).toContain("tok/s");
+
+    // /footer off restores Pi built-in footer (passes undefined to setFooter)
+    component.dispose?.();
+    expect(unsubscribed).toBe(true);
+    await harness.runCommand("footer", "off", ctx);
+    expect(harness.footerFactories[harness.footerFactories.length - 1]).toBeUndefined();
+    await harness.runCommand("footer", "on", ctx);
+    expect(typeof harness.footerFactories[harness.footerFactories.length - 1]).toBe("function");
   });
 });

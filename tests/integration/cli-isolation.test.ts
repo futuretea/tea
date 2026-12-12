@@ -242,6 +242,7 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(commandNames.has("gate")).toBe(true);
     expect(commandNames.has("git-allow")).toBe(true);
     expect(commandNames.has("subagent")).toBe(true);
+    expect(commandNames.has("footer")).toBe(true);
 
     // Reload a second time to verify idempotent reload with zero errors
     await loader.reload();
@@ -253,5 +254,6 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(reloadedCommands.has("plan")).toBe(true);
     expect(reloadedCommands.has("readonly")).toBe(true);
     expect(reloadedCommands.has("subagent")).toBe(true);
+    expect(reloadedCommands.has("footer")).toBe(true);
   });
 });

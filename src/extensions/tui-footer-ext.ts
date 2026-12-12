@@ -1,0 +1,237 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  type FooterThemeAdapter,
+  type FooterUsageTotals,
+  TokenRateTracker,
+  extractSessionUsageTotals,
+  renderTeaFooterLines,
+} from "../core/tui-footer.js";
+
+const STREAM_RENDER_THROTTLE_MS = 100;
+
+interface CachedUsage {
+  sessionId: string;
+  entryCount: number;
+  totals: FooterUsageTotals;
+}
+
+interface FooterDataView {
+  getGitBranch(): string | null;
+  getExtensionStatuses(): ReadonlyMap<string, string>;
+  getAvailableProviderCount(): number;
+  onBranchChange(cb: () => void): () => void;
+}
+
+interface FooterComponentInstance {
+  render(width: number): string[];
+  invalidate(): void;
+  dispose?(): void;
+}
+
+interface UiWithFooter {
+  setFooter?: (
+    factory: ((tui: { requestRender(): void }, theme: FooterThemeAdapter, footerData: FooterDataView) => FooterComponentInstance) | undefined,
+  ) => void;
+}
+
+interface FooterControllerState {
+  readonly rateTracker: TokenRateTracker;
+  enabled: boolean;
+  activeCtx: ExtensionContext | null;
+  requestRender: (() => void) | null;
+  throttleTimer: ReturnType<typeof setTimeout> | null;
+  cachedUsage: CachedUsage | null;
+}
+
+function readAssistantOutputTokens(message: unknown): number | undefined {
+  if (!message || typeof message !== "object") return undefined;
+  const m = message as { role?: unknown; usage?: { output?: unknown } };
+  if (m.role !== "assistant") return undefined;
+  return typeof m.usage?.output === "number" ? m.usage.output : undefined;
+}
+
+function extractDeltaFromAssistantEvent(ev: unknown): { delta: string; partialOutput?: number } {
+  if (!ev || typeof ev !== "object") return { delta: "" };
+  const e = ev as { type?: unknown; delta?: unknown; partial?: unknown };
+  const partialOutput = readAssistantOutputTokens(e.partial);
+  if (e.type === "text_delta" || e.type === "thinking_delta" || e.type === "toolcall_delta") {
+    return { delta: typeof e.delta === "string" ? e.delta : "", partialOutput };
+  }
+  return { delta: "", partialOutput };
+}
+
+function readCachedUsageTotals(ctx: ExtensionContext, prev: CachedUsage | null): CachedUsage {
+  const entries = ctx.sessionManager.getEntries();
+  const sessionId = ctx.sessionManager.getSessionId();
+  if (prev && prev.sessionId === sessionId && prev.entryCount === entries.length) {
+    return prev;
+  }
+  return {
+    sessionId,
+    entryCount: entries.length,
+    totals: extractSessionUsageTotals(entries),
+  };
+}
+
+function clearRenderThrottle(state: FooterControllerState): void {
+  if (state.throttleTimer !== null) {
+    clearTimeout(state.throttleTimer);
+    state.throttleTimer = null;
+  }
+}
+
+function scheduleFooterRender(state: FooterControllerState, immediate = false): void {
+  if (!state.requestRender) return;
+  if (immediate) {
+    clearRenderThrottle(state);
+    state.requestRender();
+    return;
+  }
+  if (state.throttleTimer !== null) return;
+  state.throttleTimer = setTimeout(() => {
+    state.throttleTimer = null;
+    state.requestRender?.();
+  }, STREAM_RENDER_THROTTLE_MS);
+}
+
+function buildFooterComponent(
+  pi: ExtensionAPI,
+  state: FooterControllerState,
+  initialCtx: ExtensionContext,
+  tui: { requestRender(): void },
+  theme: FooterThemeAdapter,
+  footerData: FooterDataView,
+): FooterComponentInstance {
+  state.requestRender = () => tui.requestRender();
+  const unsubBranch = footerData.onBranchChange(() => tui.requestRender());
+
+  return {
+    invalidate() {},
+    dispose() {
+      clearRenderThrottle(state);
+      state.requestRender = null;
+      unsubBranch();
+    },
+    render(width: number): string[] {
+      const currentCtx = state.activeCtx ?? initialCtx;
+      state.cachedUsage = readCachedUsageTotals(currentCtx, state.cachedUsage);
+      const sm = currentCtx.sessionManager as { getSessionName?: () => string | undefined };
+      const sessionName = typeof sm.getSessionName === "function" ? sm.getSessionName() : undefined;
+      const contextUsage = typeof currentCtx.getContextUsage === "function" ? currentCtx.getContextUsage() : undefined;
+      const thinkingLevel = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined;
+      const model = currentCtx.model as { id?: string; provider?: string; reasoning?: boolean } | undefined;
+
+      return renderTeaFooterLines(
+        {
+          width,
+          cwd: currentCtx.cwd,
+          homeDir: process.env.HOME || process.env.USERPROFILE,
+          gitBranch: footerData.getGitBranch(),
+          sessionName,
+          provider: model?.provider,
+          modelId: model?.id,
+          modelSupportsReasoning: model?.reasoning,
+          thinkingLevel,
+          availableProviderCount: footerData.getAvailableProviderCount(),
+          usageTotals: state.cachedUsage.totals,
+          contextUsage,
+          tokenRate: state.rateTracker.getSnapshot(),
+          extensionStatuses: footerData.getExtensionStatuses(),
+        },
+        theme,
+      );
+    },
+  };
+}
+
+function applyFooterInstall(pi: ExtensionAPI, state: FooterControllerState, ctx: ExtensionContext): void {
+  state.activeCtx = ctx;
+  if (!ctx.hasUI) return;
+  const ui = ctx.ui as UiWithFooter;
+  if (typeof ui.setFooter !== "function") return;
+  if (!state.enabled) {
+    clearRenderThrottle(state);
+    state.requestRender = null;
+    ui.setFooter(undefined);
+    return;
+  }
+  ui.setFooter((tui, theme, footerData) => buildFooterComponent(pi, state, ctx, tui, theme, footerData));
+}
+
+function handleFooterCommand(pi: ExtensionAPI, state: FooterControllerState, args: string, ctx: ExtensionContext): void {
+  const sub = args.trim().toLowerCase();
+  if (sub === "status") {
+    ctx.ui.notify(`Tea custom TUI footer is currently ${state.enabled ? "ON" : "OFF"}.`, "info");
+    return;
+  }
+  if (sub !== "" && sub !== "on" && sub !== "off") {
+    ctx.ui.notify("Usage: /footer [on|off|status]", "warning");
+    return;
+  }
+  state.enabled = sub === "on" ? true : sub === "off" ? false : !state.enabled;
+  applyFooterInstall(pi, state, ctx);
+  ctx.ui.notify(state.enabled ? "Tea custom TUI footer enabled." : "Restored Pi built-in footer.", "info");
+}
+
+export function registerTuiFooterExtension(pi: ExtensionAPI): void {
+  const state: FooterControllerState = {
+    rateTracker: new TokenRateTracker(),
+    enabled: true,
+    activeCtx: null,
+    requestRender: null,
+    throttleTimer: null,
+    cachedUsage: null,
+  };
+
+  pi.on("session_start", (_event, ctx) => {
+    state.rateTracker.reset();
+    state.cachedUsage = null;
+    applyFooterInstall(pi, state, ctx);
+  });
+
+  pi.on("session_shutdown", () => {
+    clearRenderThrottle(state);
+    state.requestRender = null;
+    state.activeCtx = null;
+  });
+
+  pi.on("message_start", (event, ctx) => {
+    state.activeCtx = ctx;
+    const msg = event.message as { role?: unknown } | undefined;
+    if (msg?.role === "assistant") {
+      state.rateTracker.onStreamStart();
+      scheduleFooterRender(state, true);
+    }
+  });
+
+  pi.on("message_update", (event, ctx) => {
+    state.activeCtx = ctx;
+    const { delta, partialOutput } = extractDeltaFromAssistantEvent(event.assistantMessageEvent);
+    if (delta.length > 0 || (partialOutput !== undefined && partialOutput > 0)) {
+      state.rateTracker.onStreamDelta(delta, partialOutput);
+      scheduleFooterRender(state, false);
+    }
+  });
+
+  pi.on("message_end", (event, ctx) => {
+    state.activeCtx = ctx;
+    const msg = event.message as { role?: unknown } | undefined;
+    if (msg?.role === "assistant") {
+      state.rateTracker.onStreamEnd(readAssistantOutputTokens(event.message));
+      scheduleFooterRender(state, true);
+    }
+  });
+
+  pi.on("agent_end", (_event, ctx) => {
+    state.activeCtx = ctx;
+    state.rateTracker.onStreamEnd();
+    scheduleFooterRender(state, true);
+  });
+
+  pi.registerCommand("footer", {
+    description: "Toggle Tea custom TUI footer (live tok/s & context bar): /footer [on|off|status]",
+    async handler(args, ctx) {
+      handleFooterCommand(pi, state, args, ctx);
+    },
+  });
+}
