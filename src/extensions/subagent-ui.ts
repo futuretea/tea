@@ -24,7 +24,9 @@ import {
   type PlainRenderComponent,
   type SubagentRenderOptions,
   type ToolResultLike,
+  formatRelativeAge,
   formatSubagentDuration,
+  formatSubagentStatusMeta,
   makeLinesComponent,
   renderActiveSubagentsWidgetLines,
   renderParallelCallLines,
@@ -168,26 +170,39 @@ export function createSingleActivityUpdater(args: {
   };
 }
 
-export function formatHistorySummaryLine(entry: SubagentRunHistoryEntry): string {
+export function formatHistorySummaryLine(entry: SubagentRunHistoryEntry, nowMs: number = Date.now()): string {
+  const statusLabel = formatSubagentStatusMeta(entry.status).label;
   const tok = sumSubagentUsageTokens(entry.usage);
-  const tokPart = tok > 0 ? ` · ${formatCompactTokens(tok)} tok` : "";
+  const badges = [
+    entry.mutated ? "[mutated]" : undefined,
+    entry.resumedCount > 0 ? `${entry.resumedCount + 1}x` : undefined,
+  ].filter(Boolean);
+  const metrics = [
+    `${entry.toolCalls}t`,
+    tok > 0 ? formatCompactTokens(tok) : undefined,
+    formatSubagentDuration(entry.durationMs),
+    formatRelativeAge(entry.completedAt, nowMs),
+  ].filter(Boolean);
   const preview = clipRedactedPreview(entry.summary || entry.prompt, 64);
-  return `${entry.id} [${entry.capability}] · ${entry.status} · ${entry.toolCalls}t${tokPart} · ${formatSubagentDuration(entry.durationMs)} | ${preview}`;
+  const badgePart = badges.length > 0 ? ` ${badges.join(" ")}` : "";
+  return `#${entry.id} [${entry.capability}]  ${statusLabel}${badgePart}  ${metrics.join(" ")}  ·  ${preview}`;
 }
 
-export function formatHistoryEntryDetail(entry: SubagentRunHistoryEntry): string {
+export function formatHistoryEntryDetail(entry: SubagentRunHistoryEntry, nowMs: number = Date.now()): string {
   const tok = sumSubagentUsageTokens(entry.usage);
+  const statusLabel = formatSubagentStatusMeta(entry.status).label;
   const header = [
     `[subagent history] #${entry.id}`,
     `role=${entry.role}`,
     `capability=${entry.capability}`,
     entry.model ? `model=${entry.model}` : undefined,
     entry.effort ? `effort=${entry.effort}` : undefined,
-    `status=${entry.status}`,
+    `status=${statusLabel}`,
     `turns=${entry.turnsUsed}`,
     `tools=${entry.toolCalls}`,
     tok > 0 ? `tokens=${formatCompactTokens(tok)}` : undefined,
     `duration=${formatSubagentDuration(entry.durationMs)}`,
+    `updated=${formatRelativeAge(entry.completedAt, nowMs)}`,
     entry.resumedCount > 0 ? `resumed=${entry.resumedCount}x` : undefined,
     entry.mutated ? "mutated=true" : undefined,
   ]

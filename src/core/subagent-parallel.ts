@@ -143,13 +143,19 @@ function applyParallelTaskActivity(liveItem: ParallelTaskProgressItem, event: Su
   }
 }
 
+function formatParallelBody(summary: string, error: string | undefined): string {
+  if (summary && error) return `${summary}\n\nError: ${error}`;
+  if (error) return `Error: ${error}`;
+  return summary;
+}
+
 function applyParallelTaskOutcome(liveItem: ParallelTaskProgressItem, result: SubagentResult): void {
   liveItem.state = result.status;
   liveItem.turnsUsed = result.turnsUsed;
   liveItem.toolCalls = result.toolCalls ?? liveItem.toolCalls ?? 0;
   liveItem.totalTokens = sumSubagentUsageTokens(result.usage) || liveItem.totalTokens || 0;
   liveItem.durationMs = result.durationMs;
-  liveItem.summaryPreview = clipRedactedPreview(result.summary || result.error || "", 120) || undefined;
+  liveItem.summaryPreview = clipRedactedPreview(result.error ? `Error: ${result.error}` : result.summary || "", 120) || undefined;
 }
 
 function forwardTaskActivity(observer: ((event: SubagentActivityEvent) => void) | undefined, event: SubagentActivityEvent): void {
@@ -315,7 +321,7 @@ export function formatParallelSubagentOutput(res: ParallelReadonlySubagentsResul
       skippedSkills.length > 0
         ? `\nSkipped skills: ${skippedSkills.map((s) => `${s.name} (${s.reason})`).join(", ")}`
         : "";
-    const body = result.summary || result.error || "(no summary returned)";
+    const body = formatParallelBody(result.summary, result.error) || "(no summary returned)";
     return `${meta}${warnings}\n\n${body}`;
   });
   return `${header}\n\n${blocks.join("\n\n---\n\n")}`;

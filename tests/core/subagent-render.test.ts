@@ -266,7 +266,50 @@ describe("subagent activity log and tree card renderer", () => {
     expect(widget).toHaveLength(1);
     expect(stripAnsi(widget[0] ?? "")).toContain("Subagents (1 active):");
     expect(measureVisibleWidth(widget[0] ?? "")).toBeLessThanOrEqual(60);
-    expect(formatSubagentDuration(65_000)).toBe("1m5s");
+
+    // 2+ active subagents expand to clean tree rows so none are cut off on narrow terminals
+    const multiWidget = renderActiveSubagentsWidgetLines(
+      [
+        { id: "1", role: "code-review", detail: "read src/core/subagent-policy.ts", startedAt: 1000 },
+        { id: "2", role: "parallel(3)", detail: "1/3 done, 2 running", startedAt: 2000 },
+      ],
+      70,
+      THEME,
+      () => 9400,
+    );
+    expect(multiWidget).toHaveLength(3);
+    expect(stripAnsi(multiWidget[1] ?? "")).toContain("├─ code-review");
+    expect(stripAnsi(multiWidget[2] ?? "")).toContain("└─ parallel(3)");
+    for (const line of multiWidget) {
+      expect(measureVisibleWidth(line)).toBeLessThanOrEqual(70);
+    }
+
+    // Tabular duration formatting never produces 60.0s or 1m60s
+    expect(formatSubagentDuration(59_990)).toBe("1m00s");
+    expect(formatSubagentDuration(65_000)).toBe("1m05s");
+    expect(formatSubagentDuration(119_990)).toBe("2m00s");
+
+    // Narrow 56-col settled header drops Ctrl+O hint before ever truncating status or [mutated]
+    const narrowMutated: SubagentResult = {
+      status: "turn_budget_exceeded",
+      runId: "code-review-12",
+      resumedFrom: "code-review-12",
+      agent: "code-review",
+      capability: "readonly-shell",
+      summary: "Checked auth.ts",
+      turnsUsed: 8,
+      durationMs: 65_200,
+      toolsAllowed: ["read", "bash"],
+      loadedSkills: [],
+      mutated: true,
+      toolCalls: 14,
+      usage: { input: 9400, output: 2800, cacheRead: 22100, cacheWrite: 0, cost: 0.08 },
+      steps: [],
+    };
+    const narrowLines = renderSubagentResultLines({ content: [], details: narrowMutated }, { isPartial: false, expanded: false }, 56, THEME);
+    expect(stripAnsi(narrowLines[0] ?? "")).toContain("max-turns");
+    expect(stripAnsi(narrowLines[0] ?? "")).toContain("[mutated]");
+    expect(measureVisibleWidth(narrowLines[0] ?? "")).toBeLessThanOrEqual(56);
   });
 
   it("extracts resumable messages safely (trimming trailing incomplete toolCall/toolResult/aborted turns) and bounds SubagentRunHistoryStore", () => {
