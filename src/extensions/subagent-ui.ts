@@ -132,6 +132,7 @@ export function createSingleActivityUpdater(args: {
 }): (event: SubagentActivityEvent) => void {
   const log = new SubagentActivityLog();
   let currentTurn = 1;
+  let latestUsage = createEmptySubagentUsage();
   return (event) => {
     currentTurn = event.turn;
     if (event.kind === "tool_call") log.recordToolCall(event.toolName ?? "tool", event.detail, event.toolCallId);
@@ -140,8 +141,9 @@ export function createSingleActivityUpdater(args: {
     } else if (event.kind === "tool_result") {
       log.recordToolResult(event.toolName ?? "tool", Boolean(event.isError), event.toolCallId);
     }
+    if (event.usage) latestUsage = { ...event.usage };
 
-    const usage = event.usage ?? log.getUsage();
+    const usage = { ...latestUsage };
     const activityLine = formatSubagentActivity(event);
     if (event.kind !== "usage_update") {
       const detail = event.toolName ? `${event.toolName}${event.detail ? ` ${event.detail}` : ""}` : "thinking";
@@ -216,10 +218,14 @@ export function formatHistoryEntryDetail(entry: SubagentRunHistoryEntry, nowMs: 
   return `${header}${stepLines}\n\n${entry.summary || "(no summary)"}${resumeHint}`;
 }
 
+const SUBAGENT_USAGE =
+  "Usage: /subagent [@<agent>] <prompt> | resume <run-id> <prompt> | history [id] | list | help";
+
 async function handleHistorySubcommand(
   rawArg: string,
   ctx: ExtensionContext,
   historyStore: SubagentRunHistoryStore,
+  loadMounted?: () => ResolvedAgentCards,
 ): Promise<void> {
   const targetId = rawArg.trim();
   if (targetId) {
@@ -234,7 +240,9 @@ async function handleHistorySubcommand(
 
   const entries = historyStore.list();
   if (entries.length === 0) {
-    ctx.ui.notify("No subagent runs recorded in this session yet.", "info");
+    const mountedCount = loadMounted ? loadMounted().agents.length : 0;
+    const mountedHint = mountedCount > 0 ? ` (${mountedCount} mounted agents; run /subagent list to view)` : "";
+    ctx.ui.notify(`No subagent runs recorded in this session yet${mountedHint}.\n${SUBAGENT_USAGE}`, "info");
     return;
   }
 
@@ -331,9 +339,13 @@ export async function handleSubagentSlashCommand(args: {
   runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean }>;
 }): Promise<void> {
   const trimmed = args.rawArgs.trim();
+  if (trimmed === "help" || trimmed === "--help" || trimmed === "-h") {
+    args.ctx.ui.notify(SUBAGENT_USAGE, "info");
+    return;
+  }
   const historyMatch = /^history(?:\s+([\s\S]*))?$/.exec(trimmed);
   if (!trimmed || historyMatch) {
-    await handleHistorySubcommand(historyMatch?.[1]?.trim() ?? "", args.ctx, args.historyStore);
+    await handleHistorySubcommand(historyMatch?.[1]?.trim() ?? "", args.ctx, args.historyStore, args.loadMounted);
     return;
   }
   if (trimmed === "list") {

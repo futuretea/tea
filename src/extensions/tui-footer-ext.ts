@@ -8,6 +8,22 @@ import {
 } from "../core/tui-footer.js";
 
 const STREAM_RENDER_THROTTLE_MS = 100;
+const FOOTER_MODE_ENTRY_TYPE = "tea-footer-mode";
+
+function restoreFooterEnabled(ctx: ExtensionContext): boolean {
+  let enabled = true;
+  try {
+    for (const entry of ctx.sessionManager.getEntries()) {
+      if (entry.type === "custom" && entry.customType === FOOTER_MODE_ENTRY_TYPE) {
+        const data = entry.data as { enabled?: unknown } | undefined;
+        if (typeof data?.enabled === "boolean") enabled = data.enabled;
+      }
+    }
+  } catch {
+    return enabled;
+  }
+  return enabled;
+}
 
 interface CachedUsage {
   sessionId: string;
@@ -169,6 +185,7 @@ function handleFooterCommand(pi: ExtensionAPI, state: FooterControllerState, arg
     return;
   }
   state.enabled = sub === "on" ? true : sub === "off" ? false : !state.enabled;
+  pi.appendEntry(FOOTER_MODE_ENTRY_TYPE, { enabled: state.enabled });
   applyFooterInstall(pi, state, ctx);
   ctx.ui.notify(state.enabled ? "Tea custom TUI footer enabled." : "Restored Pi built-in footer.", "info");
 }
@@ -184,6 +201,7 @@ export function registerTuiFooterExtension(pi: ExtensionAPI): void {
   };
 
   pi.on("session_start", (_event, ctx) => {
+    state.enabled = restoreFooterEnabled(ctx);
     state.rateTracker.reset();
     state.cachedUsage = null;
     applyFooterInstall(pi, state, ctx);

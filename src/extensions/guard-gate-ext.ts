@@ -23,27 +23,50 @@ const GATE_AUDIT_ENTRY_TYPE = "tea-gate-audit";
 const MAX_CONSECUTIVE_SAME_SUMMARY = 2;
 const MAX_TOTAL_AUTO_CONTINUE = 3;
 
-function parseBypassCommandArgs(raw: string): { reason?: string; triggerScope: BypassTriggerScope; error?: string } {
+const GATE_USAGE =
+  'Usage: /gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]|bypass clear]';
+
+type ParsedBypassCommand =
+  | { action: "clear" }
+  | { action: "issue"; reason: string; triggerScope: BypassTriggerScope }
+  | { action: "error"; error: string };
+
+function parseBypassCommandArgs(raw: string): ParsedBypassCommand {
   const trimmed = raw.trim();
-  if (!trimmed.startsWith("bypass")) return { triggerScope: "any", error: "Not a bypass subcommand" };
-  let rest = trimmed.slice("bypass".length).trim();
-  if (!rest.startsWith("--once")) {
-    return { triggerScope: "any", error: "Usage: /gate bypass --once <reason> [--trigger pre_commit|before_settle]" };
+  const bypassMatch = /^bypass(?:\s+([\s\S]*))?$/.exec(trimmed);
+  if (!bypassMatch) return { action: "error", error: GATE_USAGE };
+  let rest = (bypassMatch[1] ?? "").trim();
+  if (rest === "clear") return { action: "clear" };
+  if (!/^--once(?:\s|$)/.test(rest)) {
+    return { action: "error", error: GATE_USAGE };
   }
   rest = rest.slice("--once".length).trim();
 
   let triggerScope: BypassTriggerScope = "any";
-  const triggerMatch = /--trigger(?:=|\s+)(pre_commit|before_settle)\b/.exec(rest);
-  if (triggerMatch) {
-    triggerScope = triggerMatch[1] as BypassTriggerScope;
-    rest = `${rest.slice(0, triggerMatch.index)} ${rest.slice(triggerMatch.index + triggerMatch[0].length)}`.trim();
+  const triggerPattern = /(?:^|\s)--trigger(?:=(\S*)|\s+(\S+))?/g;
+  const triggerMatches = [...rest.matchAll(triggerPattern)];
+  if (triggerMatches.length > 1) {
+    return { action: "error", error: "Only one --trigger flag may be specified (pre_commit or before_settle)." };
+  }
+  if (triggerMatches.length === 1 && triggerMatches[0]) {
+    const match = triggerMatches[0];
+    const value = match[1] ?? match[2] ?? "";
+    if (value !== "pre_commit" && value !== "before_settle") {
+      return {
+        action: "error",
+        error: `Invalid --trigger value "${value || "(missing)"}". Expected "pre_commit" or "before_settle" (underscore, not hyphen).`,
+      };
+    }
+    triggerScope = value;
+    const start = match.index ?? 0;
+    rest = `${rest.slice(0, start)} ${rest.slice(start + match[0].length)}`.trim();
   }
 
   const unquoted = rest.replace(/^["']|["']$/g, "").trim();
   if (!unquoted) {
-    return { triggerScope, error: "Bypass requires a non-empty reason: /gate bypass --once \"<reason>\"" };
+    return { action: "error", error: 'Bypass requires a non-empty reason: /gate bypass --once "<reason>"' };
   }
-  return { reason: unquoted, triggerScope };
+  return { action: "issue", reason: unquoted, triggerScope };
 }
 
 function restoreReadonlyMode(ctx: ExtensionContext): boolean {
@@ -140,11 +163,12 @@ function didToolResultMutateWorkspace(
     const details = event.details as { mutated?: unknown } | undefined;
     return details?.mutated === true;
   }
-  if (event.isError) return false;
   if (event.toolName === "write" || event.toolName === "edit") {
+    if (event.isError) return false;
     return !isBundledPlanDraftPath(event.input as Record<string, unknown> | undefined, cwd, env);
   }
   if (event.toolName === "bash" || event.toolName === "powershell") {
+    // Non-zero bash exit (e.g. `sed -i ... && failing-test`) can still have mutated workspace files.
     const input = event.input as Record<string, unknown> | undefined;
     const cmd = typeof input?.command === "string" ? input.command : "";
     return Boolean(cmd && isShellMutatingCommand(cmd));
@@ -182,238 +206,296 @@ function applyReadonlyCommand(
   return next;
 }
 
-export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
-  let readonlyModeEnabled = false;
-  let gitWriteAuthorizedOnce = false;
-  let hasMutationThisRun = false;
-  let totalAutoContinue = 0;
-  let consecutiveSameSummary = 0;
-  let lastBlockedSummary = "";
-  const bypassManager = new GateBypassManager();
+interface GuardGateRuntimeState {
+  readonlyModeEnabled: boolean;
+  gitWriteAuthorizedOnce: boolean;
+  hasMutationThisRun: boolean;
+  totalAutoContinue: number;
+  consecutiveSameSummary: number;
+  lastBlockedSummary: string;
+  readonly blockedToolCallIds: Set<string>;
+  readonly bypassManager: GateBypassManager;
+}
 
-  const resetRunTracking = () => {
-    hasMutationThisRun = false;
-    totalAutoContinue = 0;
-    consecutiveSameSummary = 0;
-    lastBlockedSummary = "";
-  };
+function resetRunTracking(state: GuardGateRuntimeState): void {
+  state.hasMutationThisRun = false;
+  state.totalAutoContinue = 0;
+  state.consecutiveSameSummary = 0;
+  state.lastBlockedSummary = "";
+  state.blockedToolCallIds.clear();
+}
 
-  pi.on("session_start", (_event, ctx) => {
-    readonlyModeEnabled = restoreReadonlyMode(ctx);
-    resetRunTracking();
-    syncReadonlyUiAndPrompt(ctx, isEffectiveReadonlyActive(readonlyModeEnabled, ctx.cwd, env));
-  });
+function resetSessionAuthState(state: GuardGateRuntimeState): void {
+  state.gitWriteAuthorizedOnce = false;
+  state.bypassManager.clear();
+}
 
-  pi.on("before_agent_start", (event, ctx) => {
-    resetRunTracking();
-    syncReadonlyUiAndPrompt(
-      ctx,
-      isEffectiveReadonlyActive(readonlyModeEnabled, ctx.cwd, env),
-      event.systemPromptOptions,
-    );
-    return undefined;
-  });
+async function resolveGitAuthorizationAndCommit(args: {
+  event: { toolName: string; input?: unknown };
+  decision: ReturnType<typeof evaluateToolCallGuardrail>;
+  state: GuardGateRuntimeState;
+  ctx: ExtensionContext;
+}): Promise<{ blocked?: { block: true; reason: string }; usedOnceToken: boolean; isGitCommit: boolean }> {
+  const { event, decision, state, ctx } = args;
+  const input = (event.input ?? {}) as Record<string, unknown>;
+  const cmd = typeof input.command === "string" ? input.command : "";
 
-  pi.on("agent_settled", () => {
-    resetRunTracking();
-  });
-
-  pi.on("tool_call", async (event, ctx) => {
-    const teaHome = resolveTeaHome(env);
-    const { effective } = resolveEffectiveConfig(teaHome, ctx.cwd, env);
-    const input = (event.input ?? {}) as Record<string, unknown>;
-
-    const decision = evaluateToolCallGuardrail(
-      { toolName: event.toolName, input, cwd: ctx.cwd },
-      effective.guardrails,
-      { readonlyModeEnabled, gitWriteAuthorizedOnce },
-    );
-
-    let usedOnceToken = false;
-    let isGitCommit = false;
-
-    if (decision.action === "block") {
-      if (decision.ruleId === "guard-git-write-auth" && ctx.hasUI) {
-        const cmd = typeof input.command === "string" ? input.command : "";
-        const confirmed = await ctx.ui.confirm(
-          "Authorize Git write operation?",
-          `Command: ${cmd}\n\nAllow this single Git write command?`,
-        );
-        if (!confirmed) {
-          return { block: true, reason: decision.reason };
-        }
-        isGitCommit = detectGitWriteSubcommand(cmd).isGitCommit;
-      } else {
-        return { block: true, reason: decision.reason };
-      }
-    } else {
-      usedOnceToken = Boolean(decision.gitWriteMatched && gitWriteAuthorizedOnce);
-      isGitCommit = Boolean(decision.gitCommitMatched);
-      if (!isGitCommit && (event.toolName === "bash" || event.toolName === "powershell")) {
-        const cmd = typeof input.command === "string" ? input.command : "";
-        isGitCommit = detectGitWriteSubcommand(cmd).isGitCommit;
-      }
-    }
-
-    // Seam #3: git commit order MUST be: auth verified -> pre_commit gate -> consume once-token.
-    if (isGitCommit) {
-      const suite = await runGatesForTrigger(
-        effective.gates,
-        { teaHome, cwd: ctx.cwd, trigger: "pre_commit", env },
-        {
-          manager: bypassManager,
-          writeAudit: (record) => pi.appendEntry(GATE_AUDIT_ENTRY_TYPE, record),
-        },
+  if (decision.action === "block") {
+    if (decision.ruleId === "guard-git-write-auth" && ctx.hasUI) {
+      const confirmed = await ctx.ui.confirm(
+        "Authorize Git write operation?",
+        `Command: ${cmd}\n\nAllow this single Git write command?`,
       );
-      for (const r of suite.results) {
-        if (r.status === "missing_warn") ctx.ui.notify(r.summary, "warning");
-      }
-      if (suite.blocked) {
-        return {
-          block: true,
-          reason: `[pre_commit gate blocked]\n${suite.summary}\nUse /gate bypass --once "<reason>" --trigger pre_commit only when justified.`,
-        };
-      }
+      if (!confirmed) return { blocked: { block: true, reason: decision.reason }, usedOnceToken: false, isGitCommit: false };
+      return { usedOnceToken: false, isGitCommit: detectGitWriteSubcommand(cmd).isGitCommit };
     }
+    return { blocked: { block: true, reason: decision.reason }, usedOnceToken: false, isGitCommit: false };
+  }
 
-    if (usedOnceToken) {
-      gitWriteAuthorizedOnce = false;
-    }
-    return undefined;
-  });
+  const usedOnceToken = Boolean(decision.gitWriteMatched && state.gitWriteAuthorizedOnce);
+  let isGitCommit = Boolean(decision.gitCommitMatched);
+  if (!isGitCommit && (event.toolName === "bash" || event.toolName === "powershell") && cmd) {
+    isGitCommit = detectGitWriteSubcommand(cmd).isGitCommit;
+  }
+  return { usedOnceToken, isGitCommit };
+}
 
-  pi.on("tool_result", (event, ctx) => {
-    if (didToolResultMutateWorkspace(event, ctx.cwd, env)) {
-      hasMutationThisRun = true;
-    }
-    return undefined;
-  });
+async function handleGuardToolCall(
+  pi: ExtensionAPI,
+  event: { toolCallId?: string; toolName: string; input?: unknown },
+  ctx: ExtensionContext,
+  state: GuardGateRuntimeState,
+  env: NodeJS.ProcessEnv,
+): Promise<{ block: true; reason: string } | undefined> {
+  const teaHome = resolveTeaHome(env);
+  const { effective } = resolveEffectiveConfig(teaHome, ctx.cwd, env);
+  const input = (event.input ?? {}) as Record<string, unknown>;
+  const decision = evaluateToolCallGuardrail(
+    { toolName: event.toolName, input, cwd: ctx.cwd },
+    effective.guardrails,
+    { readonlyModeEnabled: state.readonlyModeEnabled, gitWriteAuthorizedOnce: state.gitWriteAuthorizedOnce },
+  );
 
-  pi.on("agent_before_settle", async (event, ctx) => {
-    // Seam #4: skip when outcome !== "completed" or no mutation happened in this run.
-    if (event.outcome !== "completed" || !hasMutationThisRun) {
-      return undefined;
-    }
+  const auth = await resolveGitAuthorizationAndCommit({ event, decision, state, ctx });
+  if (auth.blocked) {
+    if (event.toolCallId) state.blockedToolCallIds.add(event.toolCallId);
+    return auth.blocked;
+  }
 
-    const teaHome = resolveTeaHome(env);
-    const { effective } = resolveEffectiveConfig(teaHome, ctx.cwd, env);
+  // Seam #3: git commit order MUST be: auth verified -> pre_commit gate -> consume once-token.
+  if (auth.isGitCommit) {
     const suite = await runGatesForTrigger(
       effective.gates,
-      { teaHome, cwd: ctx.cwd, trigger: "before_settle", env },
-      {
-        manager: bypassManager,
-        writeAudit: (record) => pi.appendEntry(GATE_AUDIT_ENTRY_TYPE, record),
-      },
+      { teaHome, cwd: ctx.cwd, trigger: "pre_commit", env },
+      { manager: state.bypassManager, writeAudit: (record) => pi.appendEntry(GATE_AUDIT_ENTRY_TYPE, record) },
     );
-
     for (const r of suite.results) {
       if (r.status === "missing_warn") ctx.ui.notify(r.summary, "warning");
     }
-
-    if (!suite.blocked) {
-      consecutiveSameSummary = 0;
-      lastBlockedSummary = "";
-      return undefined;
-    }
-
-    consecutiveSameSummary = suite.summary === lastBlockedSummary ? consecutiveSameSummary + 1 : 1;
-    lastBlockedSummary = suite.summary;
-
-    const canAutoContinue =
-      consecutiveSameSummary <= MAX_CONSECUTIVE_SAME_SUMMARY &&
-      totalAutoContinue < MAX_TOTAL_AUTO_CONTINUE;
-
-    if (canAutoContinue) {
-      totalAutoContinue += 1;
+    if (suite.blocked) {
+      if (event.toolCallId) state.blockedToolCallIds.add(event.toolCallId);
       return {
-        entries: [
-          ...event.entries,
-          {
-            type: "custom_message",
-            customType: "tea-gate-remediation",
-            content: `External gate failed before settle (attempt ${totalAutoContinue}/${MAX_TOTAL_AUTO_CONTINUE}). Fix the issue and retry:\n${suite.summary}`,
-            display: true,
-          },
-        ],
-        continue: true,
+        block: true,
+        reason: `[pre_commit gate blocked]\n${suite.summary}\nUse /gate bypass --once "<reason>" --trigger pre_commit only when justified.`,
       };
     }
+  }
 
-    const blockedMsg =
-      `External gate blocked settlement after loop-breaker limit (${totalAutoContinue} auto-continues).\n` +
-      `${suite.summary}\n` +
-      `To override once with audit: /gate bypass --once "<reason>"`;
-    ctx.ui.notify(blockedMsg, "error");
+  if (auth.usedOnceToken) state.gitWriteAuthorizedOnce = false;
+  return undefined;
+}
+
+async function handleBeforeSettle(
+  pi: ExtensionAPI,
+  event: { outcome: string; entries: unknown[] },
+  ctx: ExtensionContext,
+  state: GuardGateRuntimeState,
+  env: NodeJS.ProcessEnv,
+): Promise<{ entries: unknown[]; continue: boolean } | undefined> {
+  if (event.outcome !== "completed" || !state.hasMutationThisRun) return undefined;
+  const teaHome = resolveTeaHome(env);
+  const { effective } = resolveEffectiveConfig(teaHome, ctx.cwd, env);
+  const suite = await runGatesForTrigger(
+    effective.gates,
+    { teaHome, cwd: ctx.cwd, trigger: "before_settle", env },
+    { manager: state.bypassManager, writeAudit: (record) => pi.appendEntry(GATE_AUDIT_ENTRY_TYPE, record) },
+  );
+  for (const r of suite.results) {
+    if (r.status === "missing_warn") ctx.ui.notify(r.summary, "warning");
+  }
+  if (!suite.blocked) {
+    state.consecutiveSameSummary = 0;
+    state.lastBlockedSummary = "";
+    return undefined;
+  }
+
+  state.consecutiveSameSummary = suite.summary === state.lastBlockedSummary ? state.consecutiveSameSummary + 1 : 1;
+  state.lastBlockedSummary = suite.summary;
+  const canAutoContinue =
+    state.consecutiveSameSummary <= MAX_CONSECUTIVE_SAME_SUMMARY && state.totalAutoContinue < MAX_TOTAL_AUTO_CONTINUE;
+
+  if (canAutoContinue) {
+    state.totalAutoContinue += 1;
     return {
       entries: [
         ...event.entries,
         {
           type: "custom_message",
-          customType: "tea-gate-blocked",
-          content: blockedMsg,
+          customType: "tea-gate-remediation",
+          content: `External gate failed before settle (attempt ${state.totalAutoContinue}/${MAX_TOTAL_AUTO_CONTINUE}). Fix the issue and retry:\n${suite.summary}`,
           display: true,
         },
       ],
-      continue: false,
+      continue: true,
     };
+  }
+
+  const blockedMsg =
+    `External gate blocked settlement after loop-breaker limit (${state.totalAutoContinue} auto-continues).\n` +
+    `${suite.summary}\n` +
+    `To override once with audit: /gate bypass --once "<reason>"`;
+  ctx.ui.notify(blockedMsg, "error");
+  return {
+    entries: [
+      ...event.entries,
+      { type: "custom_message", customType: "tea-gate-blocked", content: blockedMsg, display: true },
+    ],
+    continue: false,
+  };
+}
+
+function handleGitAllowSlashCommand(args: string, ctx: ExtensionContext, state: GuardGateRuntimeState): void {
+  const sub = args.trim().toLowerCase();
+  if (sub === "--once" || sub === "once" || sub === "") {
+    state.gitWriteAuthorizedOnce = true;
+    ctx.ui.notify("Authorized next single Git write command in this session.", "info");
+    return;
+  }
+  if (sub === "clear") {
+    state.gitWriteAuthorizedOnce = false;
+    ctx.ui.notify("Cleared pending single-use Git write authorization.", "info");
+    return;
+  }
+  if (sub === "status") {
+    ctx.ui.notify(`Git write one-time auth: ${state.gitWriteAuthorizedOnce ? "READY" : "NONE"}.`, "info");
+    return;
+  }
+  ctx.ui.notify("Usage: /git-allow [--once|status|clear]", "warning");
+}
+
+async function handleGateSlashCommand(
+  args: string,
+  ctx: ExtensionContext,
+  state: GuardGateRuntimeState,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  const trimmed = args.trim();
+  const teaHome = resolveTeaHome(env);
+  const { effective } = resolveEffectiveConfig(teaHome, ctx.cwd, env);
+
+  if (/^bypass(?:\s|$)/.test(trimmed)) {
+    const parsed = parseBypassCommandArgs(trimmed);
+    if (parsed.action === "error") {
+      ctx.ui.notify(parsed.error, "warning");
+      return;
+    }
+    if (parsed.action === "clear") {
+      state.bypassManager.clear();
+      ctx.ui.notify("Cleared pending single-use gate bypass.", "info");
+      return;
+    }
+    const token = state.bypassManager.issueOnce(parsed.reason, parsed.triggerScope);
+    ctx.ui.notify(
+      `Issued single-use gate bypass (scope=${token.triggerScope}, reason="${token.reason}"). Audit will be logged on consumption.`,
+      "warning",
+    );
+    return;
+  }
+
+  if (trimmed === "status") {
+    const active = state.bypassManager.getActive();
+    const gateNames = effective.gates
+      .map((g) => `${g.id}(${g.enabled ? "on" : "off"},${g.triggers.join("+")},${g.onMissing})`)
+      .join(", ");
+    ctx.ui.notify(
+      `Gates: ${gateNames || "none"} | Pending bypass: ${active ? `${active.triggerScope} ("${active.reason}")` : "none"}`,
+      "info",
+    );
+    return;
+  }
+
+  if (trimmed === "" || trimmed === "run") {
+    const suite = await runGatesForTrigger(effective.gates, { teaHome, cwd: ctx.cwd, trigger: "manual", env });
+    ctx.ui.notify(suite.summary, suite.blocked ? "error" : "info");
+    return;
+  }
+
+  ctx.ui.notify(GATE_USAGE, "warning");
+}
+
+export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+  const state: GuardGateRuntimeState = {
+    readonlyModeEnabled: false,
+    gitWriteAuthorizedOnce: false,
+    hasMutationThisRun: false,
+    totalAutoContinue: 0,
+    consecutiveSameSummary: 0,
+    lastBlockedSummary: "",
+    blockedToolCallIds: new Set<string>(),
+    bypassManager: new GateBypassManager(),
+  };
+
+  pi.on("session_start", (_event, ctx) => {
+    state.readonlyModeEnabled = restoreReadonlyMode(ctx);
+    resetRunTracking(state);
+    resetSessionAuthState(state);
+    syncReadonlyUiAndPrompt(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env));
   });
+
+  pi.on("session_shutdown", () => {
+    resetRunTracking(state);
+    resetSessionAuthState(state);
+  });
+
+  pi.on("before_agent_start", (event, ctx) => {
+    resetRunTracking(state);
+    syncReadonlyUiAndPrompt(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env), event.systemPromptOptions);
+    return undefined;
+  });
+
+  pi.on("agent_settled", () => {
+    resetRunTracking(state);
+  });
+
+  pi.on("tool_call", (event, ctx) => handleGuardToolCall(pi, event, ctx, state, env));
+
+  pi.on("tool_result", (event, ctx) => {
+    if (event.toolCallId && state.blockedToolCallIds.delete(event.toolCallId)) return undefined;
+    if (didToolResultMutateWorkspace(event, ctx.cwd, env)) state.hasMutationThisRun = true;
+    return undefined;
+  });
+
+  pi.on("agent_before_settle", (event, ctx) => handleBeforeSettle(pi, event, ctx, state, env) as never);
 
   pi.registerCommand("readonly", {
     description: "Toggle session read-only guardrail mode: /readonly [on|off|status]",
     async handler(args, ctx) {
-      readonlyModeEnabled = applyReadonlyCommand(pi, args, readonlyModeEnabled, ctx, env);
+      state.readonlyModeEnabled = applyReadonlyCommand(pi, args, state.readonlyModeEnabled, ctx, env);
     },
   });
 
   pi.registerCommand("git-allow", {
     description: "Authorize one Git write command in this session: /git-allow [--once|status|clear]",
     async handler(args, ctx) {
-      const sub = args.trim().toLowerCase();
-      if (sub === "--once" || sub === "once" || sub === "") {
-        gitWriteAuthorizedOnce = true;
-        ctx.ui.notify("Authorized next single Git write command in this session.", "info");
-      } else if (sub === "clear") {
-        gitWriteAuthorizedOnce = false;
-        ctx.ui.notify("Cleared pending single-use Git write authorization.", "info");
-      } else {
-        ctx.ui.notify(`Git write one-time auth: ${gitWriteAuthorizedOnce ? "READY" : "NONE"}.`, "info");
-      }
+      handleGitAllowSlashCommand(args, ctx, state);
     },
   });
 
   pi.registerCommand("gate", {
-    description: "Run external gates or issue audited single-use bypass: /gate [run|status|bypass --once <reason>]",
+    description:
+      'Run external gates or manage audited single-use bypass: /gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]|bypass clear]',
     async handler(args, ctx) {
-      const trimmed = args.trim();
-      const teaHome = resolveTeaHome(env);
-      const { effective } = resolveEffectiveConfig(teaHome, ctx.cwd, env);
-
-      if (trimmed.startsWith("bypass")) {
-        const parsed = parseBypassCommandArgs(trimmed);
-        if (parsed.error || !parsed.reason) {
-          ctx.ui.notify(parsed.error ?? "Invalid bypass command", "warning");
-          return;
-        }
-        const token = bypassManager.issueOnce(parsed.reason, parsed.triggerScope);
-        ctx.ui.notify(
-          `Issued single-use gate bypass (scope=${token.triggerScope}, reason="${token.reason}"). Audit will be logged on consumption.`,
-          "warning",
-        );
-        return;
-      }
-
-      if (trimmed === "status") {
-        const active = bypassManager.getActive();
-        const gateNames = effective.gates.map((g) => `${g.id}(${g.enabled ? "on" : "off"},${g.onMissing})`).join(", ");
-        ctx.ui.notify(
-          `Gates: ${gateNames || "none"} | Pending bypass: ${active ? `${active.triggerScope} ("${active.reason}")` : "none"}`,
-          "info",
-        );
-        return;
-      }
-
-      const suite = await runGatesForTrigger(effective.gates, { teaHome, cwd: ctx.cwd, trigger: "manual", env });
-      ctx.ui.notify(suite.summary, suite.blocked ? "error" : "info");
+      await handleGateSlashCommand(args, ctx, state, env);
     },
   });
 }

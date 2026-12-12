@@ -256,4 +256,68 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(reloadedCommands.has("subagent")).toBe(true);
     expect(reloadedCommands.has("footer")).toBe(true);
   });
+
+  it("provides zero-side-effect --help, rejects unknown flags, handles empty {} auth.json, and renders plain tea doctor + exit 1 on corrupt trust", () => {
+    const fakeHome = makeTempDir("tea-help-home-");
+    const untouchedTeaHome = join(fakeHome, "never-created-tea-home");
+    const envUntouched = { ...process.env, HOME: fakeHome, TEA_HOME: untouchedTeaHome };
+
+    // 1. All --help invocations exit 0 to stdout with zero filesystem writes
+    for (const argv of [["--help"], ["init", "--help"], ["doctor", "--help"], ["trust", "--help"], ["trust", "approve", "--help"]]) {
+      const res = spawnSync(process.execPath, [CLI_ENTRY, ...argv], { env: envUntouched, encoding: "utf8", timeout: 10_000 });
+      expect(res.status).toBe(0);
+      expect(res.stdout).toMatch(/Usage:/);
+      expect(existsSync(untouchedTeaHome)).toBe(false);
+    }
+
+    // Unknown flags on init/doctor exit 1 without mutating disk
+    const badInit = spawnSync(process.execPath, [CLI_ENTRY, "init", "--import-auth"], { env: envUntouched, encoding: "utf8" });
+    expect(badInit.status).toBe(1);
+    expect(badInit.stderr).toContain("Unknown option");
+    expect(existsSync(untouchedTeaHome)).toBe(false);
+
+    const badDoctor = spawnSync(process.execPath, [CLI_ENTRY, "doctor", "--bad-flag"], { env: envUntouched, encoding: "utf8" });
+    expect(badDoctor.status).toBe(1);
+    expect(badDoctor.stderr).toContain("Unknown option");
+
+    // 2. tea init prints executable login hint and rejects --import-pi-auth when legacy auth is absent
+    const teaHome = join(fakeHome, "active-tea-home");
+    const env = { ...process.env, HOME: fakeHome, TEA_HOME: teaHome };
+    const initFresh = spawnSync(process.execPath, [CLI_ENTRY, "init"], { env, encoding: "utf8" });
+    expect(initFresh.status).toBe(0);
+    expect(initFresh.stdout).toContain("tea auth login <provider>");
+    expect(initFresh.stdout).toContain("/login");
+
+    const missingImport = spawnSync(process.execPath, [CLI_ENTRY, "init", "--import-pi-auth"], { env, encoding: "utf8" });
+    expect(missingImport.status).toBe(1);
+    expect(missingImport.stderr).toContain("file not found");
+
+    // 3. Empty {} auth.json (created by failed `pi auth login`) is treated as missing by doctor and overwritable by --import-pi-auth
+    writeFileSync(join(teaHome, "auth.json"), "{}", "utf8");
+    const plainDoctor = spawnSync(process.execPath, [CLI_ENTRY, "doctor"], { env, encoding: "utf8", timeout: 15_000 });
+    expect(plainDoctor.status).toBe(0);
+    expect(plainDoctor.stdout).toContain("tea doctor (OK)");
+    expect(plainDoctor.stdout).toContain("auth=missing");
+    expect(plainDoctor.stdout).toContain("Config sources:");
+    expect(plainDoctor.stdout).toContain("Guardrails: readonly=off");
+    expect(plainDoctor.stdout).toContain("> next:");
+
+    const legacyPiDir = join(fakeHome, ".pi", "agent");
+    mkdirSync(legacyPiDir, { recursive: true });
+    writeFileSync(join(legacyPiDir, "auth.json"), JSON.stringify({ demoProvider: { type: "api_key", key: "ok" } }), "utf8");
+    const importOverEmpty = spawnSync(process.execPath, [CLI_ENTRY, "init", "--import-pi-auth"], { env, encoding: "utf8" });
+    expect(importOverEmpty.status).toBe(0);
+    expect(importOverEmpty.stdout).toContain("Imported auth.json");
+
+    // 4. Corrupt trust.json causes plain tea doctor and --json to exit 1 with CORRUPT (fail-closed)
+    writeFileSync(join(teaHome, "trust.json"), "{corrupt-json", "utf8");
+    const corruptText = spawnSync(process.execPath, [CLI_ENTRY, "doctor"], { env, encoding: "utf8", timeout: 15_000 });
+    expect(corruptText.status).toBe(1);
+    expect(corruptText.stdout).toContain("ISSUES DETECTED");
+    expect(corruptText.stdout).toContain("CORRUPT (fail-closed)");
+
+    const corruptJson = spawnSync(process.execPath, [CLI_ENTRY, "doctor", "--json"], { env, encoding: "utf8", timeout: 15_000 });
+    expect(corruptJson.status).toBe(1);
+    expect((JSON.parse(corruptJson.stdout) as { ok: boolean }).ok).toBe(false);
+  });
 });

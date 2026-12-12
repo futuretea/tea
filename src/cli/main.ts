@@ -6,6 +6,32 @@ import { runInitCommand } from "./init.js";
 import { runPiPassthrough } from "./pi-runner.js";
 import { runTrustCommand } from "./trust.js";
 
+const TEA_MAIN_HELP = [
+  "Usage: tea [command] [options]",
+  "",
+  "Tea CLI commands:",
+  "  tea init [--import-pi-auth]             Initialize isolated profile (~/.tea)",
+  "  tea doctor [--json]                     Verify Node, Pi, profile, mounts, gates, and trust",
+  "  tea trust <list|approve|revoke> [path]  Manage project trust for repo gates",
+  "  tea [pi-args...]                        Launch Pi with Tea extensions (100% Pi passthrough)",
+  "",
+  "In-session slash commands:",
+  "  /readonly [on|off|status]               Toggle session read-only guardrail",
+  "  /git-allow [--once|status|clear]        Authorize one Git write command",
+  "  /gate [run|status|bypass ...]           Run external gates or manage audited bypass",
+  "  /footer [on|off|status]                 Toggle custom TUI footer (tok/s & context bar)",
+  "  /subagent [history|resume|list|help]    Inspect, resume, or run isolated subagents",
+  "  /subagent-model, /subagent-effort       Switch subagent model/effort for this session",
+  "  /plan, /btw:ask                         Bundled collaborative plan mode & read-only side chat",
+  "",
+  "Environment variables:",
+  "  TEA_HOME      Override profile directory (default ~/.tea)",
+  "  TEA_CONFIG    Override shared config file (<TEA_HOME>/tea.config.json)",
+  "  TEA_PI_BIN    Override bundled Pi executable path",
+  "",
+  "Run 'tea <command> --help' for command options, or 'tea auth --help' for Pi auth commands.",
+].join("\n");
+
 export async function runCli(
   argv: readonly string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
@@ -14,6 +40,10 @@ export async function runCli(
   const env = options.env ?? process.env;
   const cmd = argv[0];
 
+  if (cmd === "--help" || cmd === "-h" || cmd === "help") {
+    process.stdout.write(`${TEA_MAIN_HELP}\n`);
+    return 0;
+  }
   if (cmd === "init") {
     return await runInitCommand(argv.slice(1), env);
   }

@@ -47,10 +47,39 @@ tea auth login <provider> [--api-key]
 # Verify environment, Pi runtime, profile, gates, mounts, and project trust
 tea doctor
 
+# View Tea CLI commands, env vars, and slash commands (zero side effects)
+tea --help
+
 # Pass through directly to Pi (100% compatible with Pi flags & subcommands)
 tea --version
 tea
 ```
+
+## Command Reference
+
+### CLI Commands
+
+| Command | Purpose |
+|---|---|
+| `tea init [--import-pi-auth]` | Initialize isolated `<TEA_HOME>` (`~/.tea`) without silently reading `~/.pi/agent` |
+| `tea doctor [--json]` | Inspect Node, Pi runtime, profile, config sources, mounts, guardrails, gates, and trust |
+| `tea trust <list\|approve [path]\|revoke [path]>` | Manage `<TEA_HOME>/trust.json` project approvals for repo gates |
+| `tea --help` / `tea <cmd> --help` | Print zero-side-effect help for Tea CLI or owned subcommands |
+| `tea [pi-args...]` | Pass through directly to bundled Pi (e.g. `tea --version`, `tea auth login <provider>`) |
+
+### In-Session Slash Commands
+
+| Command | Purpose |
+|---|---|
+| `/readonly [on\|off\|status]` | Toggle hard session read-only guardrail (shows `[READONLY]` in footer, persisted across `/reload`) |
+| `/git-allow [--once\|status\|clear]` | Authorize or clear one Git write command in the current session |
+| `/gate [run\|status\|bypass --once "<reason>" [--trigger pre_commit\|before_settle]\|bypass clear]` | Run external gates or issue/clear a single-use audited bypass |
+| `/footer [on\|off\|status]` | Toggle Tea's theme-native TUI footer (live `tok/s`, context bar, persisted across `/reload`) |
+| `/subagent [@<agent>] <prompt> \| resume <id> <prompt> \| history [id] \| list \| help` | Run, resume, or inspect isolated subagents in the current session |
+| `/subagent-model [@<role>] [<model> \| clear [--all] \| status] [--save \| --save=local]` | Switch model for newly dispatched subagents (interactive picker or config save) |
+| `/subagent-effort [@<role>] [<effort> \| clear [--all] \| status] [--save \| --save=local]` | Switch reasoning effort for newly dispatched subagents |
+| `/plan [start \| <prompt>]` | Bundled collaborative plan mode (`@narumitw/pi-plan-mode`) |
+| `/btw:ask <question>` | Bundled read-only side conversation (`pi-btw`, `Alt+/` toggles focus) |
 
 ### Environment Variables
 
@@ -127,13 +156,7 @@ Any CLI tool following the standard exit-code contract can be wired into `before
 - Exit `2` / other non-zero / timeout: environment or config error (fail-closed)
 - `ENOENT`: warns non-blockingly only when `onMissing: "warn"` (such as the default `tea-guard` preset); otherwise blocks
 
-In-session commands:
-- `/readonly [on|off|status]` — toggle session read-only guardrail mode (no arg toggles; shows `[READONLY]` in status bar and injects `sections.tea_readonly`)
-- `/git-allow [--once|status|clear]` — authorize one Git write operation
-- `/gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]]` — run gates or issue a single-use audited bypass
-- `/footer [on|off|status]` — toggle Tea's theme-native custom TUI footer (live `tok/s` throughput, color-coded context window bar `▰▰▰▰▱▱▱▱`, model/thinking level, git branch, and extension status badges)
-- `/subagent-model [@<role>] [<model> | clear [--all] | status] [--save | --save=local]` — switch model for newly dispatched subagents (default slot or specific mounted `@<role>`, interactive picker when no value is given, optionally persisted to `tea.config.json` or `tea.local.json`)
-- `/subagent-effort [@<role>] [off|minimal|low|medium|high|xhigh|max | clear [--all] | status] [--save | --save=local]` — switch reasoning effort for newly dispatched subagents (same precedence, interactive picker, and optional config persistence)
+In-session gate commands: `/gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]|bypass clear]` (see [Command Reference](#command-reference) for all CLI and slash commands).
 
 ### 3. Project Trust (`<TEA_HOME>/trust.json`)
 

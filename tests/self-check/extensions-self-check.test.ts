@@ -15,7 +15,7 @@ import type {
 import { afterEach, describe, expect, it } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
 import { readSessionReadonlyMode } from "../../src/extensions/subagent-ext.js";
-import { clampCapabilityCeiling, resolveResumeTarget } from "../../src/extensions/subagent-ui.js";
+import { clampCapabilityCeiling, persistRunHistory, resolveResumeTarget } from "../../src/extensions/subagent-ui.js";
 import { SubagentRunHistoryStore } from "../../src/core/subagent-activity.js";
 
 const tempDirs: string[] = [];
@@ -1028,7 +1028,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(renderRequests).toBeGreaterThanOrEqual(1);
     expect(streamingLines[1]).toContain("(main)");
     expect(streamingLines[1]).toContain("test-model");
-    expect(streamingLines[2]).toContain("tok/s");
+    expect(streamingLines[2]).toMatch(/\d+(?:\.\d+)?\s+tok\/s/);
+    expect(streamingLines[2]).not.toContain("-- tok/s");
+    expect(streamingLines[2]).not.toContain("... tok/s");
     expect(streamingLines[2]).toContain("40% (80k/200k)");
     expect(streamingLines[3]).toContain("[READONLY]");
 
@@ -1038,13 +1040,21 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       ctx,
     );
     const settledLines = component.render(100);
-    expect(settledLines[2]).toContain("tok/s");
+    expect(settledLines[2]).toMatch(/\d+(?:\.\d+)?\s+tok\/s/);
+    expect(settledLines[2]).not.toContain("-- tok/s");
+    expect(settledLines[2]).not.toContain("... tok/s");
+    expect(settledLines[2]).not.toContain("~");
 
-    // /footer off restores Pi built-in footer (passes undefined to setFooter)
+    // /footer off persists across simulated /reload (session_start entry replay)
     component.dispose?.();
     expect(unsubscribed).toBe(true);
     await harness.runCommand("footer", "off", ctx);
     expect(harness.footerFactories[harness.footerFactories.length - 1]).toBeUndefined();
+    const reloadHarness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    reloadHarness.entries.push(...harness.entries);
+    await reloadHarness.emit("session_start", { type: "session_start", reason: "reload" }, reloadHarness.makeCtx(repo, { hasUI: true }));
+    expect(reloadHarness.footerFactories[reloadHarness.footerFactories.length - 1]).toBeUndefined();
+
     await harness.runCommand("footer", "on", ctx);
     expect(typeof harness.footerFactories[harness.footerFactories.length - 1]).toBe("function");
 
@@ -1057,6 +1067,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const parTool = harness.tools.get("parallel_readonly_subagents") as {
       renderCall?: (args: Record<string, unknown>, theme: unknown) => { render(w: number): string[] };
       renderResult?: (res: unknown, opts: { expanded: boolean; isPartial: boolean }, theme: unknown) => { render(w: number): string[] };
+      execute: (id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, c: ExtensionContext) => Promise<unknown>;
     };
     const plainTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
     expect(typeof subTool.renderCall).toBe("function");
@@ -1132,16 +1143,193 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(clampCapabilityCeiling("write", "readonly-shell")).toBe("readonly-shell");
     expect(clampCapabilityCeiling("readonly", "write")).toBe("readonly");
 
+    // persistRunHistory on resumedId updates history, stamps resumedFrom, and strips raw messages from public details
+    const resumedPublic = persistRunHistory(
+      store,
+      {
+        status: "completed",
+        summary: "follow-up ok",
+        turnsUsed: 1,
+        durationMs: 120,
+        toolsAllowed: ["read"],
+        capability: "readonly",
+        agent: "research",
+        loadedSkills: [],
+        mutated: false,
+        messages: [
+          { role: "user", content: "inspect" },
+          { role: "assistant", content: [{ type: "text", text: "follow-up ok" }], stopReason: "stop" },
+        ],
+      },
+      { prompt: "follow up", cwd: repo, resumedId: saved.id },
+    );
+    expect(resumedPublic.runId).toBe(saved.id);
+    expect(resumedPublic.resumedFrom).toBe(saved.id);
+    expect(resumedPublic.messages).toBeUndefined();
+    expect(store.get(saved.id)?.resumedCount).toBe(1);
+
+    // Extension-level subagent resume & /subagent help/resume wiring
+    const unknownResume = (await subTool.execute("r-unk", { resume: "does-not-exist", prompt: "continue" }, undefined, undefined, ctx)) as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+    };
+    expect(unknownResume.isError).toBe(true);
+    expect(unknownResume.content[0]?.text).toContain("Unknown subagent run");
+
+    const emptyResume = (await subTool.execute("r-empty", { resume: "subagent-1", prompt: "continue" }, undefined, undefined, ctx)) as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+    };
+    expect(emptyResume.isError).toBe(true);
+    expect(emptyResume.content[0]?.text).toContain("no resumable conversation history");
+
+    const beforeHelpNotifies = harness.notifications.length;
+    await harness.runCommand("subagent", "help", ctx);
+    expect(harness.notifications.slice(beforeHelpNotifies).some((n) => n.message.includes("Usage: /subagent"))).toBe(true);
+
+    const beforeSlashResume = harness.notifications.length;
+    await harness.runCommand("subagent", "resume nonexistent follow up", ctx);
+    expect(harness.notifications.slice(beforeSlashResume).some((n) => n.message.includes("Unknown subagent run"))).toBe(true);
+
     // session_start and session_shutdown both clear history so prior runs cannot leak across sessions
     await harness.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
     const postReset = harness.notifications.length;
     await harness.runCommand("subagent", "history", ctx);
-    expect(harness.notifications.slice(postReset).some((n) => n.message.includes("No subagent runs recorded"))).toBe(true);
+    expect(harness.notifications.slice(postReset).some((n) => n.message.includes("No subagent runs recorded") && n.message.includes("Usage: /subagent"))).toBe(true);
 
     await subTool.execute("r2", { prompt: "post-start check" }, preAborted.signal, undefined, ctx);
     await harness.emit("session_shutdown", { type: "session_shutdown" }, ctx);
     const postShutdown = harness.notifications.length;
     await harness.runCommand("subagent", "history", ctx);
     expect(harness.notifications.slice(postShutdown).some((n) => n.message.includes("No subagent runs recorded"))).toBe(true);
+  });
+
+  it("enforces fail-closed /gate bypass parsing, session token reset, interactive confirm -> pre_commit order, failing bash mutation tracking, and Turn-1 frontmatter.name blocking", async () => {
+    const teaHome = makeTempDir("tea-guard-sec-home-");
+    const repo = makeTempDir("tea-guard-sec-repo-");
+    const failScript = join(repo, "always-fail.mjs");
+    writeFileSync(failScript, 'process.stderr.write("gate-failed\\n"); process.exit(1);\n', "utf8");
+    const nativeSkillDir = join(teaHome, "skills", "alias-dir");
+    mkdirSync(nativeSkillDir, { recursive: true });
+    writeFileSync(join(nativeSkillDir, "SKILL.md"), "---\nname: blocked-alias\ndescription: test\n---\nbody\n", "utf8");
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: {
+          skillTiers: [{ match: { nameGlob: "blocked-*" }, tier: "disabled" }],
+        },
+        gates: [
+          {
+            id: "pre-commit-fail",
+            command: [process.execPath, failScript],
+            triggers: ["pre_commit", "before_settle", "manual"],
+            onMissing: "block",
+            enabled: true,
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const harness = createMockExtensionHarness(env);
+
+    // 1. Turn-1 /skill:<name> blocks native skill even when directory name differs from frontmatter.name
+    const ctxNonUi = harness.makeCtx(repo, { hasUI: false });
+    const dirBlocked = await harness.emit("input", { type: "input", text: "/skill:alias-dir run" } as InputEvent, ctxNonUi);
+    expect(dirBlocked.some((r) => (r as { action?: string } | undefined)?.action === "handled")).toBe(true);
+    const fmBlocked = await harness.emit("input", { type: "input", text: "/skill:blocked-alias run" } as InputEvent, ctxNonUi);
+    expect(fmBlocked.some((r) => (r as { action?: string } | undefined)?.action === "handled")).toBe(true);
+
+    // 2. /gate bypass rejects typo --trigger pre-commit, supports bypass clear, and rejects unknown /gate & /git-allow subcommands
+    const n0 = harness.notifications.length;
+    await harness.runCommand("gate", 'bypass --once "hotfix" --trigger pre-commit', ctxNonUi);
+    expect(harness.notifications.slice(n0).some((n) => n.message.includes('Invalid --trigger value "pre-commit"'))).toBe(true);
+    await harness.runCommand("gate", "status", ctxNonUi);
+    expect(harness.notifications[harness.notifications.length - 1]?.message).toContain("Pending bypass: none");
+
+    await harness.runCommand("gate", 'bypass --once "hotfix" --trigger pre_commit', ctxNonUi);
+    await harness.runCommand("gate", "bypass clear", ctxNonUi);
+    await harness.runCommand("gate", "status", ctxNonUi);
+    expect(harness.notifications[harness.notifications.length - 1]?.message).toContain("Pending bypass: none");
+
+    const nUnknown = harness.notifications.length;
+    await harness.runCommand("gate", "unknown-subcmd", ctxNonUi);
+    expect(harness.notifications.slice(nUnknown).some((n) => n.message.includes("Usage: /gate"))).toBe(true);
+    await harness.runCommand("git-allow", "unknown-subcmd", ctxNonUi);
+    expect(harness.notifications[harness.notifications.length - 1]?.message).toContain("Usage: /git-allow");
+
+    // 3. Pending /git-allow --once and /gate bypass --once clear on session_start and session_shutdown
+    await harness.runCommand("git-allow", "--once", ctxNonUi);
+    await harness.runCommand("gate", 'bypass --once "temp"', ctxNonUi);
+    await harness.emit("session_start", { type: "session_start", reason: "new" }, ctxNonUi);
+    await harness.runCommand("git-allow", "status", ctxNonUi);
+    expect(harness.notifications[harness.notifications.length - 1]?.message).toContain("NONE");
+    await harness.runCommand("gate", "status", ctxNonUi);
+    expect(harness.notifications[harness.notifications.length - 1]?.message).toContain("Pending bypass: none");
+
+    await harness.runCommand("git-allow", "--once", ctxNonUi);
+    await harness.emit("session_shutdown", { type: "session_shutdown" }, ctxNonUi);
+    await harness.runCommand("git-allow", "status", ctxNonUi);
+    expect(harness.notifications[harness.notifications.length - 1]?.message).toContain("NONE");
+
+    // 4. Interactive hasUI:true ctx.ui.confirm: denial blocks without pre_commit; approval still enforces pre_commit gate
+    const ctxDeny = harness.makeCtx(repo, { hasUI: true, confirmResult: false });
+    const denied = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "git-1", toolName: "bash", input: { command: 'git commit -m "x"' } } as ToolCallEvent,
+      ctxDeny,
+    );
+    expect(denied.some((r) => (r as { block?: boolean; reason?: string } | undefined)?.block === true && (r as { reason?: string }).reason?.includes("guard-git-write-auth"))).toBe(true);
+
+    const ctxAllow = harness.makeCtx(repo, { hasUI: true, confirmResult: true });
+    const confirmedThenGateBlocked = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "git-2", toolName: "bash", input: { command: 'git commit -m "x"' } } as ToolCallEvent,
+      ctxAllow,
+    );
+    expect(confirmedThenGateBlocked.some((r) => (r as { block?: boolean; reason?: string } | undefined)?.block === true && (r as { reason?: string }).reason?.includes("[pre_commit gate blocked]"))).toBe(true);
+
+    await harness.runCommand("gate", 'bypass --once "verified" --trigger pre_commit', ctxAllow);
+    const confirmedAndBypassed = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "git-3", toolName: "bash", input: { command: 'git commit -m "x"' } } as ToolCallEvent,
+      ctxAllow,
+    );
+    expect(confirmedAndBypassed.every((r) => !(r as { block?: boolean } | undefined)?.block)).toBe(true);
+
+    // 5. Blocked bash does NOT mark mutation, while executed failing mutating bash (isError: true) triggers before_settle
+    await harness.emit(
+      "before_agent_start",
+      { type: "before_agent_start", prompt: "x", systemPrompt: "BASE", systemPromptOptions: { cwd: repo, contextFiles: [], skills: [] } } as unknown as BeforeAgentStartEvent,
+      ctxNonUi,
+    );
+    // Blocked tool call (git-blocked) -> tool_result must NOT trigger before_settle
+    const blockedCall = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "git-blocked", toolName: "bash", input: { command: 'git commit -m "blocked"' } } as ToolCallEvent,
+      ctxNonUi,
+    );
+    expect(blockedCall.some((r) => (r as { block?: boolean } | undefined)?.block === true)).toBe(true);
+    await harness.emit(
+      "tool_result",
+      { type: "tool_result", toolCallId: "git-blocked", toolName: "bash", input: { command: "touch ignored.txt" }, isError: true } as unknown as ToolResultEvent,
+      ctxNonUi,
+    );
+    const settleAfterBlocked = await harness.emit("agent_before_settle", { type: "agent_before_settle", outcome: "completed", entries: [] } as unknown as AgentBeforeSettleEvent, ctxNonUi);
+    expect(settleAfterBlocked.every((r) => r === undefined)).toBe(true);
+
+    // Unblocked failing mutating bash -> MUST trigger before_settle gate
+    await harness.emit(
+      "tool_result",
+      { type: "tool_result", toolCallId: "bash-fail-1", toolName: "bash", input: { command: "touch dirty.txt && exit 1" }, isError: true } as unknown as ToolResultEvent,
+      ctxNonUi,
+    );
+    const settleAfterFailingBash = await harness.emit(
+      "agent_before_settle",
+      { type: "agent_before_settle", outcome: "completed", entries: [] } as unknown as AgentBeforeSettleEvent,
+      ctxNonUi,
+    );
+    expect(settleAfterFailingBash.some((r) => (r as { continue?: boolean } | undefined)?.continue === true)).toBe(true);
   });
 });

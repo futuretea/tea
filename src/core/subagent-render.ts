@@ -127,16 +127,53 @@ function formatStepLine(step: SubagentStepRecord, width: number, theme: FooterTh
   return alignRow(left, right, width);
 }
 
-function formatExpandedBodyLines(text: string, width: number, theme: FooterThemeAdapter, indent = "  "): string[] {
-  const rawLines = text.split(/\r?\n/);
-  const out: string[] = [];
-  const limit = Math.min(rawLines.length, EXPANDED_MAX_BODY_LINES);
-  for (let i = 0; i < limit; i += 1) {
-    const line = rawLines[i] ?? "";
-    out.push(truncateAnsiToWidth(`${indent}${theme.fg("text", line)}`, width));
+function wrapLineToWidth(line: string, maxWidth: number): string[] {
+  if (maxWidth <= 1 || !line) return [line];
+  if (measureVisibleWidth(line) <= maxWidth) return [line];
+
+  const wrapped: string[] = [];
+  let remaining = line;
+  while (remaining.length > 0 && measureVisibleWidth(remaining) > maxWidth) {
+    let acc = 0;
+    let fitIdx = 0;
+    let lastBreakIdx = -1;
+    for (let i = 0; i < remaining.length; ) {
+      const cp = remaining.codePointAt(i);
+      if (cp === undefined) break;
+      const step = cp > 0xffff ? 2 : 1;
+      const ch = remaining.slice(i, i + step);
+      const w = measureVisibleWidth(ch);
+      if (acc + w > maxWidth) break;
+      acc += w;
+      i += step;
+      fitIdx = i;
+      if (ch === " " || ch === "\t") lastBreakIdx = i;
+    }
+    const splitAt = lastBreakIdx > 0 ? lastBreakIdx : Math.max(1, fitIdx);
+    wrapped.push(remaining.slice(0, splitAt).trimEnd());
+    remaining = remaining.slice(splitAt).replace(/^[ \t]+/, "");
   }
-  if (rawLines.length > EXPANDED_MAX_BODY_LINES) {
-    out.push(truncateAnsiToWidth(`${indent}${theme.fg("dim", `+${rawLines.length - EXPANDED_MAX_BODY_LINES} more lines`)}`, width));
+  if (remaining.length > 0 || wrapped.length === 0) wrapped.push(remaining);
+  return wrapped;
+}
+
+function formatExpandedBodyLines(text: string, width: number, theme: FooterThemeAdapter, indent = "  "): string[] {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const contentWidth = Math.max(1, safeWidth - measureVisibleWidth(indent));
+  const wrappedLines: string[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    for (const part of wrapLineToWidth(rawLine, contentWidth)) {
+      wrappedLines.push(part);
+    }
+  }
+  const out: string[] = [];
+  const limit = Math.min(wrappedLines.length, EXPANDED_MAX_BODY_LINES);
+  for (let i = 0; i < limit; i += 1) {
+    const line = wrappedLines[i] ?? "";
+    out.push(truncateAnsiToWidth(`${indent}${theme.fg("text", line)}`, safeWidth));
+  }
+  if (wrappedLines.length > EXPANDED_MAX_BODY_LINES) {
+    out.push(truncateAnsiToWidth(`${indent}${theme.fg("dim", `+${wrappedLines.length - EXPANDED_MAX_BODY_LINES} more lines`)}`, safeWidth));
   }
   return out;
 }

@@ -246,8 +246,8 @@ export class TokenRateTracker {
     if (this.firstTokenMs === null) {
       return {
         active: true,
-        tokensPerSec: this.lastRate,
-        estimated: this.lastEstimated,
+        tokensPerSec: null,
+        estimated: false,
         ttftMs: this.lastTtftMs,
       };
     }
@@ -351,7 +351,7 @@ function formatTokenRate(rate: TokenRateSnapshot, theme: FooterThemeAdapter): st
   if (rate.tokensPerSec === null || !Number.isFinite(rate.tokensPerSec)) {
     return rate.active ? theme.fg("accent", "  ... tok/s") : theme.fg("dim", "   -- tok/s");
   }
-  const numeric = rate.tokensPerSec >= 100 ? Math.round(rate.tokensPerSec).toString() : rate.tokensPerSec.toFixed(1);
+  const numeric = rate.tokensPerSec >= 99.95 ? Math.round(rate.tokensPerSec).toString() : rate.tokensPerSec.toFixed(1);
   const value = `${rate.estimated ? "~" : ""}${numeric}`.padStart(5, " ");
   const label = `${value} tok/s`;
   if (rate.active) {

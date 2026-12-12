@@ -23,6 +23,7 @@ import {
   measureVisibleWidth,
   stripAnsi,
 } from "../../src/core/tui-footer.js";
+import { createSingleActivityUpdater } from "../../src/extensions/subagent-ui.js";
 
 const COLOR_CODES: Record<FooterThemeColor, string> = {
   accent: "36",
@@ -409,5 +410,54 @@ describe("subagent activity log and tree card renderer", () => {
     expect(stripAnsi(errCollapsed[1] ?? "")).toContain("Error: provider 503");
     expect(errExpanded.map(stripAnsi).join("\n")).toContain("Partial interim output");
     expect(errExpanded.map(stripAnsi).join("\n")).toContain("Error: provider 503");
+  });
+
+  it("soft-wraps long ASCII and CJK paragraphs on Ctrl+O expansion without losing text, and preserves live usage across non-usage events", () => {
+    const longProse =
+      "Verified authentication middleware across src/cli/init.ts and src/extensions/guard-gate-ext.ts; confirmed zero credential leakage and full session boundary cleanup. " +
+      "同时检查了中文长段落在窄终端宽度下的软折行表现，确保按 Ctrl+O 展开后所有结论文本都能完整阅读而不被裁切。";
+    const settledLong: SubagentResult = {
+      status: "completed",
+      summary: longProse,
+      turnsUsed: 2,
+      durationMs: 2400,
+      toolsAllowed: ["read"],
+      capability: "readonly",
+      agent: "code-review",
+      loadedSkills: [],
+      mutated: false,
+      toolCalls: 1,
+      steps: [{ toolName: "read", detail: "src/cli/init.ts", status: "done", durationMs: 30 }],
+    };
+    const wrapped = renderSubagentResultLines({ content: [], details: settledLong }, { isPartial: false, expanded: true }, 60, THEME);
+    for (const line of wrapped) {
+      expect(measureVisibleWidth(line)).toBeLessThanOrEqual(60);
+    }
+    const joined = wrapped.map((l) => stripAnsi(l).trim()).join(" ");
+    expect(joined).toContain("full session boundary cleanup.");
+    expect(joined).toContain("完整阅读而不被裁切。");
+
+    // createSingleActivityUpdater preserves cumulative usage across subsequent tool_call / tool_result / turn_start events
+    const updates: SubagentLiveProgress[] = [];
+    const details: string[] = [];
+    const onActivity = createSingleActivityUpdater({
+      toolLabel: "subagent",
+      role: "code-review",
+      capability: "readonly",
+      maxTurns: 4,
+      startedAt: 1000,
+      onUpdate: (partial) => updates.push(partial.details as SubagentLiveProgress),
+      onDetailChange: (d) => details.push(d),
+    });
+    onActivity({ kind: "usage_update", turn: 1, maxTurns: 4, usage: { input: 4000, output: 1000, cacheRead: 9000, cacheWrite: 0, cost: 0.02 } });
+    onActivity({ kind: "turn_start", turn: 2, maxTurns: 4 });
+    onActivity({ kind: "tool_call", turn: 2, maxTurns: 4, toolCallId: "c1", toolName: "read", detail: "src/a.ts" });
+    onActivity({ kind: "tool_result", turn: 2, maxTurns: 4, toolCallId: "c1", toolName: "read", isError: false });
+    expect(updates).toHaveLength(4);
+    for (const u of updates) {
+      expect(sumSubagentUsageTokens(u.usage)).toBe(14_000);
+    }
+    expect(updates[3]?.steps[0]?.status).toBe("done");
+    expect(details).toContain("read src/a.ts");
   });
 });

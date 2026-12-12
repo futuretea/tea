@@ -451,6 +451,62 @@ function buildSubagentResult(args: {
   };
 }
 
+async function initializeSubagentSession(args: {
+  request: SubagentRequest;
+  capability: SubagentCapability;
+  tools: readonly string[];
+  excludedTools: readonly string[];
+  policyExtension: (pi: ExtensionAPI) => void;
+  tracker: SubagentRunTracker;
+  requestedModelRef: string | undefined;
+}): Promise<{ session: AgentSession; seededMessageCount: number }> {
+  const { request, capability, tools, excludedTools, policyExtension, tracker, requestedModelRef } = args;
+  const settingsManager = createSubagentIsolationSettings();
+  const appendSections = buildAppendSections(request, capability, tools);
+  const loader = new DefaultResourceLoader({
+    cwd: request.cwd,
+    agentDir: request.agentDir,
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    appendSystemPrompt: [],
+    appendSystemPromptOverride: () => appendSections,
+    extensionFactories: [policyExtension],
+  });
+  await loader.reload();
+
+  const sessionManager = createSeededSessionManager(request.cwd, request.resumeMessages);
+  const created = await createAgentSession({
+    cwd: request.cwd,
+    agentDir: request.agentDir,
+    modelRuntime: request.modelRuntime,
+    model: request.model as never,
+    thinkingLevel: request.thinkingLevel as never,
+    tools: [...tools],
+    excludeTools: [...excludedTools],
+    resourceLoader: loader,
+    sessionManager,
+    settingsManager,
+  });
+  const { session } = created;
+  const seededMessageCount = session.messages.length;
+  const agentWithStream = session.agent as unknown as { streamFunction: (...a: unknown[]) => unknown };
+  agentWithStream.streamFunction = wrapAbortAwareStreamFn(request.streamFn ?? agentWithStream.streamFunction, tracker);
+
+  request.onSessionCreated?.({
+    activeTools: session.getActiveToolNames(),
+    loadedSkills: loader.getSkills().skills.length,
+    loadedContextFiles: loader.getAgentsFiles().agentsFiles.length,
+    appendSystemPromptCount: loader.getAppendSystemPrompt().length,
+    model: formatModelRef(session.model) ?? requestedModelRef,
+    thinkingLevel: session.thinkingLevel,
+  });
+  return { session, seededMessageCount };
+}
+
 export async function runSubagent(request: SubagentRequest): Promise<SubagentResult> {
   const start = Date.now();
   const capability: SubagentCapability = request.capability ?? "readonly";
@@ -465,6 +521,7 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
 
   let session: AgentSession | undefined;
   let seededMessageCount = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const tracker: SubagentRunTracker = {
     turnsUsed: 0,
     turnBudgetExceeded: false,
@@ -473,8 +530,10 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
     mutated: false,
     activityLog: new SubagentActivityLog(),
   };
-  const triggerAbort = () => {
-    if (session) void session.abort();
+  const triggerAbort = () => { if (session) void session.abort(); };
+  const onParentAbort = () => {
+    tracker.abortedByParent = true;
+    triggerAbort();
   };
   const effectiveGuardrails: GuardrailsConfig = request.guardrails ?? {
     readonly: false,
@@ -483,104 +542,35 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
     protectedPaths: [],
   };
   const policyExtension = createSubagentPolicyExtension(
-    request,
-    capability,
-    new Set<string>(tools),
-    effectiveGuardrails,
-    budget.maxTurns,
-    tracker,
-    triggerAbort,
+    request, capability, new Set<string>(tools), effectiveGuardrails, budget.maxTurns, tracker, triggerAbort,
   );
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const onParentAbort = () => {
-    tracker.abortedByParent = true;
-    triggerAbort();
-  };
-
+  // Register parent abort listener BEFORE async init so cancellations during reload/createAgentSession are never lost.
+  request.signal?.addEventListener("abort", onParentAbort, { once: true });
   try {
-    const settingsManager = createSubagentIsolationSettings();
-    const appendSections = buildAppendSections(request, capability, tools);
-    const loader = new DefaultResourceLoader({
-      cwd: request.cwd,
-      agentDir: request.agentDir,
-      settingsManager,
-      noExtensions: true,
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      appendSystemPrompt: [],
-      appendSystemPromptOverride: () => appendSections,
-      extensionFactories: [policyExtension],
+    const initialized = await initializeSubagentSession({
+      request, capability, tools, excludedTools, policyExtension, tracker, requestedModelRef,
     });
-    await loader.reload();
+    session = initialized.session;
+    seededMessageCount = initialized.seededMessageCount;
 
-    const sessionManager = createSeededSessionManager(request.cwd, request.resumeMessages);
+    if (request.signal?.aborted || tracker.abortedByParent) {
+      tracker.abortedByParent = true;
+      return buildSubagentResult({
+        status: "aborted", start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount,
+      });
+    }
 
-    const created = await createAgentSession({
-      cwd: request.cwd,
-      agentDir: request.agentDir,
-      modelRuntime: request.modelRuntime,
-      model: request.model as never,
-      thinkingLevel: request.thinkingLevel as never,
-      tools: [...tools],
-      excludeTools: [...excludedTools],
-      resourceLoader: loader,
-      sessionManager,
-      settingsManager,
-    });
-    session = created.session;
-    seededMessageCount = session.messages.length;
-
-    const agentWithStream = session.agent as unknown as { streamFunction: (...args: unknown[]) => unknown };
-    agentWithStream.streamFunction = wrapAbortAwareStreamFn(request.streamFn ?? agentWithStream.streamFunction, tracker);
-
-    const effectiveModelRef = formatModelRef(session.model) ?? requestedModelRef;
-    const effectiveEffort = session.thinkingLevel;
-
-    request.onSessionCreated?.({
-      activeTools: session.getActiveToolNames(),
-      loadedSkills: loader.getSkills().skills.length,
-      loadedContextFiles: loader.getAgentsFiles().agentsFiles.length,
-      appendSystemPromptCount: loader.getAppendSystemPrompt().length,
-      model: effectiveModelRef,
-      thinkingLevel: effectiveEffort,
-    });
-
-    request.signal?.addEventListener("abort", onParentAbort, { once: true });
-    timer = setTimeout(() => {
-      tracker.timedOut = true;
-      triggerAbort();
-    }, budget.timeoutMs);
-
+    timer = setTimeout(() => { tracker.timedOut = true; triggerAbort(); }, budget.timeoutMs);
     await session.prompt(request.prompt, { expandPromptTemplates: false });
-
     return buildSubagentResult({
       status: resolveRunStatus(tracker, "completed"),
-      start,
-      tools,
-      capability,
-      request,
-      loadedSkills,
-      requestedModelRef,
-      tracker,
-      session,
-      seededMessageCount,
+      start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount,
     });
   } catch (err) {
     return buildSubagentResult({
       status: resolveRunStatus(tracker, "error"),
-      start,
-      tools,
-      capability,
-      request,
-      loadedSkills,
-      requestedModelRef,
-      tracker,
-      session,
-      seededMessageCount,
-      err,
+      start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount, err,
     });
   } finally {
     if (timer) clearTimeout(timer);

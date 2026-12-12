@@ -28,7 +28,7 @@ function handleTrustList(teaHome: string, cwd: string, env: NodeJS.ProcessEnv): 
     const check = verifyProjectTrust(teaHome, cwd);
     if (check.status !== "trusted") {
       const ids = repoGates.map((g) => g.id).join(", ");
-      process.stdout.write(`[pending] ${check.status}: ${check.displaySummary} (repo gates: ${ids})\n`);
+      process.stdout.write(`[pending] ${check.status}: ${check.displaySummary} (repo gates: ${ids}) | run: tea trust approve\n`);
     }
   }
   return 0;
@@ -58,7 +58,7 @@ function handleTrustRevoke(teaHome: string, rawPath: string | undefined, cwd: st
       process.stdout.write(`[tea trust] Revoked project trust for '${result.repoRealPath}' (${detail}).\n`);
       return 0;
     }
-    process.stdout.write(`[tea trust] No active trust entry found for '${result.repoRealPath}'.\n`);
+    process.stderr.write(`[tea trust] No active trust entry found for '${result.repoRealPath}'.\n`);
     return 1;
   } catch (err) {
     process.stderr.write(`[tea trust] ${err instanceof Error ? err.message : String(err)}\n`);
@@ -66,19 +66,32 @@ function handleTrustRevoke(teaHome: string, rawPath: string | undefined, cwd: st
   }
 }
 
+const TRUST_USAGE =
+  "Usage: tea trust <list|approve [path]|revoke [path]>\n\n" +
+  "Manage project-path trust entries in <TEA_HOME>/trust.json for repository-declared gates.\n\n" +
+  "Commands:\n" +
+  "  list              List trusted/untrusted project entries and pending repo gates (default)\n" +
+  "  approve [path]    Approve project directory (defaults to current working directory)\n" +
+  "  revoke [path]     Revoke trust for project directory (defaults to current working directory)\n";
+
 export async function runTrustCommand(
   args: readonly string[],
   cwd: string = process.cwd(),
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<number> {
+  if (args.includes("--help") || args.includes("-h")) {
+    process.stdout.write(TRUST_USAGE);
+    return 0;
+  }
+
   const teaHome = resolveTeaHome(env);
   const sub = args[0] ?? "list";
   const rawPath = args[1]?.trim();
 
   if (sub === "list" && args.length <= 1) return handleTrustList(teaHome, cwd, env);
-  if (sub === "approve" && args.length <= 2) return handleTrustApprove(teaHome, rawPath, cwd);
-  if (sub === "revoke" && args.length <= 2) return handleTrustRevoke(teaHome, rawPath, cwd);
+  if (sub === "approve" && args.length <= 2 && !rawPath?.startsWith("-")) return handleTrustApprove(teaHome, rawPath, cwd);
+  if (sub === "revoke" && args.length <= 2 && !rawPath?.startsWith("-")) return handleTrustRevoke(teaHome, rawPath, cwd);
 
-  process.stderr.write("Usage: tea trust <list|approve [path]|revoke [path]>\n");
+  process.stderr.write(TRUST_USAGE);
   return 1;
 }

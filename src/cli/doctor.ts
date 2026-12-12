@@ -10,6 +10,7 @@ import {
 } from "../core/config-layers.js";
 import { type SkillBudgetReport, resolveExternalMounts } from "../core/mounts.js";
 import { listTrustedProjects, verifyProjectTrust } from "../core/trust-ledger.js";
+import { hasConfiguredAuthFile } from "./init.js";
 import { resolvePiExecutable } from "./pi-runner.js";
 
 export interface DoctorReport {
@@ -27,6 +28,9 @@ export interface DoctorReport {
     warnings: string[];
   };
   guardrails: {
+    readonly: boolean;
+    gitWriteAuth: boolean;
+    secretDrop: boolean;
     protectedPathsCount: number;
   };
   gates: Array<{
@@ -124,7 +128,7 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
     profile: {
       teaHome,
       settingsExists: existsSync(join(teaHome, "settings.json")),
-      authConfigured: existsSync(join(teaHome, "auth.json")),
+      authConfigured: hasConfiguredAuthFile(join(teaHome, "auth.json")),
     },
     config: { sources, warnings: configWarnings },
     mounts: {
@@ -146,6 +150,9 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
       warnings: [...new Set([...mounts.warnings, ...mountedAgents.warnings])],
     },
     guardrails: {
+      readonly: effective.guardrails.readonly,
+      gitWriteAuth: effective.guardrails.gitWriteAuth,
+      secretDrop: effective.guardrails.secretDrop,
       protectedPathsCount: effective.guardrails.protectedPaths?.length ?? 0,
     },
     gates,
@@ -162,43 +169,100 @@ function formatMountsLine(mounts: DoctorReport["mounts"]): string {
   return `- Mounts: ${packPart}rules=${mounts.rulesCount} | ${skillPart} | agents=${mounts.agents.length} | alwaysChars=${mounts.budget.alwaysChars}/${mounts.budget.maxAlwaysChars}`;
 }
 
+const DOCTOR_USAGE =
+  "Usage: tea doctor [--json]\n\n" +
+  "Verify Node, Pi runtime, profile isolation, config layers, mounts, guardrails, gates, and project trust.\n\n" +
+  "Options:\n" +
+  "  --json      Output machine-readable JSON report\n" +
+  "  -h, --help  Show this help message\n";
+
+function parseDoctorArgs(args: readonly string[]): { help: boolean; json: boolean; unknown?: string } {
+  let json = false;
+  for (const arg of args) {
+    if (arg === "-h" || arg === "--help") return { help: true, json: false };
+    if (arg === "--json") {
+      json = true;
+      continue;
+    }
+    return { help: false, json: false, unknown: arg };
+  }
+  return { help: false, json };
+}
+
+function collectDoctorNextSteps(report: DoctorReport): string[] {
+  const steps: string[] = [];
+  if (!report.profile.settingsExists) {
+    steps.push("Run 'tea init' to initialize your isolated profile.");
+  }
+  if (!report.profile.authConfigured) {
+    steps.push("Run 'tea auth login <provider> [--api-key]' (or launch 'tea' and run '/login').");
+  }
+  if (report.gates.some((g) => g.requiresTrust && g.trustStatus && g.trustStatus !== "trusted")) {
+    steps.push("Run 'tea trust approve' to authorize repository gates in this project.");
+  }
+  if (report.trustLedger.corrupt) {
+    steps.push(`Inspect or repair corrupted trust store at ${join(report.profile.teaHome, "trust.json")}.`);
+  }
+  return steps;
+}
+
+function formatDoctorHeaderLines(report: DoctorReport): string[] {
+  const g = report.guardrails;
+  const onOff = (flag: boolean) => (flag ? "on" : "off");
+  return [
+    `tea doctor (${report.ok ? "OK" : "ISSUES DETECTED"})`,
+    `- Node: ${report.node.version} (${report.node.ok ? "ok" : "requires >=22.19.0"})`,
+    `- Pi: ${report.pi.version ?? "unavailable"} [${report.pi.source}] (${report.pi.ok ? "ok" : "requires >=1.9.0"})`,
+    `- Profile (TEA_HOME): ${report.profile.teaHome} | settings=${report.profile.settingsExists ? "yes" : "no"} | auth=${report.profile.authConfigured ? "configured" : "missing"}`,
+    `- Config sources: ${report.config.sources.length > 0 ? report.config.sources.join(", ") : "defaults only"}`,
+    formatMountsLine(report.mounts),
+    `- Guardrails: readonly=${onOff(g.readonly)} | gitWriteAuth=${onOff(g.gitWriteAuth)} | secretDrop=${onOff(g.secretDrop)} | protectedPaths=${g.protectedPathsCount}`,
+    `- Trust Ledger: ${report.trustLedger.corrupt ? "CORRUPT (fail-closed)" : `${report.trustLedger.entriesCount} approved entries`}`,
+  ];
+}
+
+function formatDoctorReportLines(report: DoctorReport): string[] {
+  const lines = formatDoctorHeaderLines(report);
+  if (report.mounts.agents.length > 0) {
+    lines.push(`  * agents: ${report.mounts.agents.map((a) => `${a.name}[${formatAgentProfileBadge(a)}]`).join(", ")}`);
+  }
+  if (report.mounts.budget.exceeded && report.mounts.budget.warning) {
+    lines.push(`  ! advisory: ${report.mounts.budget.warning}`);
+  }
+  for (const gate of report.gates) {
+    const trustPart = gate.trustStatus ? ` trust=${gate.trustStatus}` : "";
+    lines.push(`  * gate ${gate.id}: enabled=${gate.enabled} onMissing=${gate.onMissing} bin=${gate.binaryFound ? "found" : "missing"}${trustPart}`);
+  }
+  for (const w of [...report.config.warnings, ...report.mounts.warnings]) {
+    lines.push(`  ! warning: ${w}`);
+  }
+  for (const step of collectDoctorNextSteps(report)) {
+    lines.push(`  > next: ${step}`);
+  }
+  return lines;
+}
+
 export async function runDoctorCommand(
   args: readonly string[],
   cwd: string = process.cwd(),
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<number> {
+  const parsed = parseDoctorArgs(args);
+  if (parsed.help) {
+    process.stdout.write(DOCTOR_USAGE);
+    return 0;
+  }
+  if (parsed.unknown) {
+    process.stderr.write(`[tea doctor] Unknown option: ${parsed.unknown}\n${DOCTOR_USAGE}`);
+    return 1;
+  }
+
   const report = buildDoctorReport(cwd, env);
-  if (args.includes("--json")) {
+  if (parsed.json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     return report.ok ? 0 : 1;
   }
 
-  const lines: string[] = [
-    `tea doctor (${report.ok ? "OK" : "ISSUES DETECTED"})`,
-    `- Node: ${report.node.version} (${report.node.ok ? "ok" : "requires >=22.19.0"})`,
-    `- Pi: ${report.pi.version ?? "unavailable"} [${report.pi.source}] (${report.pi.ok ? "ok" : "requires >=1.9.0"})`,
-    `- Profile (TEA_HOME): ${report.profile.teaHome} | settings=${report.profile.settingsExists ? "yes" : "no"} | auth=${report.profile.authConfigured ? "configured" : "missing"}`,
-    formatMountsLine(report.mounts),
-    `- Guardrails: protectedPaths=${report.guardrails.protectedPathsCount}`,
-    `- Trust Ledger: ${report.trustLedger.corrupt ? "CORRUPT (fail-closed)" : `${report.trustLedger.entriesCount} approved entries`}`,
-  ];
-  if (report.mounts.agents.length > 0) {
-    const agentList = report.mounts.agents.map((a) => `${a.name}[${formatAgentProfileBadge(a)}]`).join(", ");
-    lines.push(`  * agents: ${agentList}`);
-  }
-  if (report.mounts.budget.exceeded && report.mounts.budget.warning) {
-    lines.push(`  ! advisory: ${report.mounts.budget.warning}`);
-  }
-
-  for (const g of report.gates) {
-    lines.push(
-      `  * gate ${g.id}: enabled=${g.enabled} onMissing=${g.onMissing} bin=${g.binaryFound ? "found" : "missing"}${g.trustStatus ? ` trust=${g.trustStatus}` : ""}`,
-    );
-  }
-  for (const w of [...report.config.warnings, ...report.mounts.warnings]) {
-    lines.push(`  ! warning: ${w}`);
-  }
-
-  process.stdout.write(`${lines.join("\n")}\n`);
+  process.stdout.write(`${formatDoctorReportLines(report).join("\n")}\n`);
   return report.ok ? 0 : 1;
 }

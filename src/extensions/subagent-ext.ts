@@ -69,45 +69,21 @@ import {
 export { readSessionReadonlyMode };
 
 const CommonTaskBudgetFields = {
-  skills: Type.Optional(
-    Type.Array(Type.String(), {
-      description: "Optional skill names to grant on demand (respects skillTiers; disabled skills are rejected).",
-    }),
-  ),
-  maxTurns: Type.Optional(
-    Type.Number({
-      description: `Maximum turns (default ${DEFAULT_SUBAGENT_MAX_TURNS}, hard cap ${HARD_MAX_SUBAGENT_TURNS}).`,
-    }),
-  ),
-  timeoutMs: Type.Optional(
-    Type.Number({
-      description: `Hard timeout in milliseconds (default ${DEFAULT_SUBAGENT_TIMEOUT_MS}, hard cap ${HARD_MAX_SUBAGENT_TIMEOUT_MS}).`,
-    }),
-  ),
+  skills: Type.Optional(Type.Array(Type.String(), { description: "Optional skill names to grant on demand (respects skillTiers; disabled skills are rejected)." })),
+  maxTurns: Type.Optional(Type.Number({ description: `Maximum turns (default ${DEFAULT_SUBAGENT_MAX_TURNS}, hard cap ${HARD_MAX_SUBAGENT_TURNS}).` })),
+  timeoutMs: Type.Optional(Type.Number({ description: `Hard timeout in milliseconds (default ${DEFAULT_SUBAGENT_TIMEOUT_MS}, hard cap ${HARD_MAX_SUBAGENT_TIMEOUT_MS}).` })),
 };
 
 const SubagentParams = Type.Object({
-  agent: Type.Optional(
-    Type.String({
-      description: "Optional mounted agent role name (from mounts.agents or mounts.packs). Defaults to an isolated read-only subagent.",
-    }),
-  ),
+  agent: Type.Optional(Type.String({ description: "Optional mounted agent role name (from mounts.agents or mounts.packs). Defaults to an isolated read-only subagent." })),
   prompt: Type.String({ description: "Scoped task prompt for the isolated subagent." }),
-  resume: Type.Optional(
-    Type.String({
-      description: "Optional prior subagent run ID from this session to continue its conversation with a fresh turn budget.",
-    }),
-  ),
+  resume: Type.Optional(Type.String({ description: "Optional prior subagent run ID from this session to continue its conversation with a fresh turn budget." })),
   ...CommonTaskBudgetFields,
 });
 
 const ParallelSubagentTaskItemParams = Type.Object({
   id: Type.Optional(Type.String({ description: "Optional short label for this task in progress and summary output." })),
-  agent: Type.Optional(
-    Type.String({
-      description: "Optional mounted agent role name (allows readonly and readonly-shell; shell/write cards are clamped to readonly).",
-    }),
-  ),
+  agent: Type.Optional(Type.String({ description: "Optional mounted agent role name (allows readonly and readonly-shell; shell/write cards are clamped to readonly)." })),
   prompt: Type.String({ description: "Read-only research or review task prompt for this parallel worker." }),
   ...CommonTaskBudgetFields,
 });
@@ -339,7 +315,11 @@ async function executeConfiguredSubagent(args: {
       cwd: args.ctx.cwd,
       resumedId,
     });
-    return { text: formatSubagentOutput(args.toolLabel, publicResult, skipped), result: publicResult };
+    return {
+      text: formatSubagentOutput(args.toolLabel, publicResult, skipped),
+      result: publicResult,
+      ...(publicResult.status === "error" ? { isError: true } : {}),
+    };
   } finally {
     args.activeRuns.delete(args.runKey);
     syncActiveSubagentsWidget(args.ctx, args.activeRuns);
@@ -459,7 +439,13 @@ function injectMountedAgentCatalog(
     defaultModel: overrides.defaultModel ?? effective.subagents.defaultModel,
     defaultEffort: overrides.defaultEffort ?? effective.subagents.defaultEffort,
   });
-  if (!catalog || !systemPromptOptions) return;
+  if (!systemPromptOptions) return;
+  if (!catalog) {
+    if (systemPromptOptions.sections && "tea_agents" in systemPromptOptions.sections) {
+      delete systemPromptOptions.sections.tea_agents;
+    }
+    return;
+  }
   if (!systemPromptOptions.sections) systemPromptOptions.sections = {};
   systemPromptOptions.sections.tea_agents = catalog;
 }

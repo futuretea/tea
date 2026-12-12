@@ -962,5 +962,33 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(failedResume.summary).toBe("");
     expect(failedResume.error).toContain("invalid request: model rejected payload");
     expect(failedResume.messages?.length).toBeGreaterThanOrEqual(2);
+
+    // Aborting parent AbortSignal during async initialization (before session.prompt) skips LLM call & disposes
+    const initAbort = new AbortController();
+    let streamCalled = false;
+    let disposedOnInitAbort = false;
+    const initAbortedRes = await runSubagent({
+      prompt: "Should never call streamFn",
+      cwd: repo,
+      agentDir,
+      capability: "readonly",
+      maxTurns: 2,
+      signal: initAbort.signal,
+      modelRuntime: runtime,
+      model,
+      onSessionCreated: () => {
+        initAbort.abort();
+      },
+      onDispose: () => {
+        disposedOnInitAbort = true;
+      },
+      streamFn: () => {
+        streamCalled = true;
+        throw new Error("should not be reached");
+      },
+    });
+    expect(initAbortedRes.status).toBe("aborted");
+    expect(streamCalled).toBe(false);
+    expect(disposedOnInitAbort).toBe(true);
   });
 });
