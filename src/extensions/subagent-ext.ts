@@ -7,7 +7,6 @@ import {
   formatModelRef,
   resolveGrantedSkills,
   resolveMountedAgents,
-  resolveSubagentModel,
 } from "../core/agent-cards.js";
 import {
   type TeaEffectiveConfig,
@@ -50,13 +49,24 @@ import {
   renderParallelResultComponent,
   renderSubagentCallComponent,
   renderSubagentResultComponent,
-  resolveRequestedEffort,
   resolveResumeTarget,
   syncActiveSubagentsWidget,
 } from "./subagent-ui.js";
+import { registerSubagentOverrideCommands } from "./subagent-override-commands.js";
+import {
+  type SubagentCompletionCache,
+  applyOverridesToMountedAgents,
+  createCompletionCache,
+  createEmptySessionOverrides,
+  readSessionReadonlyMode,
+  readSessionSubagentOverrides,
+  refreshCompletionCache,
+  resolveEffectiveSubagentEffort,
+  resolveEffectiveSubagentModel,
+  syncSubagentOverridesStatus,
+} from "./subagent-overrides.js";
 
-const READONLY_MODE_ENTRY_TYPE = "tea-readonly-mode";
-const LEGACY_PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
+export { readSessionReadonlyMode };
 
 const CommonTaskBudgetFields = {
   skills: Type.Optional(
@@ -126,24 +136,6 @@ interface SingleTaskInput {
   timeoutMs?: number;
 }
 
-export function readSessionReadonlyMode(ctx: ExtensionContext): boolean {
-  let enabled = false;
-  try {
-    for (const entry of ctx.sessionManager.getEntries()) {
-      if (
-        entry.type === "custom" &&
-        (entry.customType === READONLY_MODE_ENTRY_TYPE || entry.customType === LEGACY_PLAN_MODE_ENTRY_TYPE)
-      ) {
-        const data = entry.data as { enabled?: unknown } | undefined;
-        if (typeof data?.enabled === "boolean") enabled = data.enabled;
-      }
-    }
-  } catch {
-    return enabled;
-  }
-  return enabled;
-}
-
 function resolveEffectiveCapability(
   mode: CapabilityClampMode,
   cardCapability: SubagentCapability | undefined,
@@ -177,16 +169,23 @@ function prepareSubagentRequest(args: {
     return { ok: false, error: `Unknown agent "${requestedAgent}". Mounted agents: ${available}.` };
   }
 
-  let selectedModel: unknown = args.ctx.model;
-  if (card?.model) {
-    const resolvedModel = resolveSubagentModel(card.model, args.ctx.modelRegistry);
-    if (!resolvedModel.ok) return { ok: false, error: resolvedModel.error };
-    selectedModel = resolvedModel.model;
-  }
+  const overrides = readSessionSubagentOverrides(args.ctx);
+  const resolvedModel = resolveEffectiveSubagentModel({
+    card,
+    configDefaultModel: args.effective.subagents.defaultModel,
+    overrides,
+    ctx: args.ctx,
+  });
+  if (!resolvedModel.ok) return { ok: false, error: resolvedModel.error };
 
   const capability = resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability);
   const { granted, skipped } = resolveGrantedSkills(args.task.skills ?? [], args.effective.mounts, args.ctx.cwd, args.teaHome);
-  const { thinkingLevel, effortPolicy } = resolveRequestedEffort(card?.effort, args.ctx.thinkingLevel);
+  const { thinkingLevel, effortPolicy } = resolveEffectiveSubagentEffort({
+    card,
+    configDefaultEffort: args.effective.subagents.defaultEffort,
+    overrides,
+    parentThinkingLevel: args.ctx.thinkingLevel,
+  });
 
   return {
     ok: true,
@@ -204,7 +203,7 @@ function prepareSubagentRequest(args: {
       maxTurns: clampOptionalCeiling(args.task.maxTurns, card?.maxTurns),
       timeoutMs: clampOptionalCeiling(args.task.timeoutMs, card?.timeoutMs),
       signal: args.signal,
-      model: selectedModel,
+      model: resolvedModel.model,
       thinkingLevel,
       effortPolicy,
     },
@@ -446,21 +445,20 @@ async function executeParallelReadonlySubagents(args: {
 
 function injectMountedAgentCatalog(
   systemPromptOptions: { sections?: Record<string, string> } | undefined,
-  cwd: string,
+  ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
+  completionCache: SubagentCompletionCache,
 ): void {
-  const teaHome = resolveTeaHome(env);
-  const { effective } = resolveEffectiveConfig(teaHome, cwd, env);
-  const hasAgents = (effective.mounts.agents?.length ?? 0) > 0 || (effective.mounts.packs?.length ?? 0) > 0;
-  if (!hasAgents) return;
-  const mounted = resolveMountedAgents(
-    effective.mounts.agents,
-    effective.subagents,
-    cwd,
-    undefined,
-    effective.mounts.packs,
-  );
-  const catalog = formatAgentCatalogSection(mounted.agents);
+  const { effective, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
+  const overrides = readSessionSubagentOverrides(ctx);
+  refreshCompletionCache(completionCache, mounted.agents, ctx.modelRegistry);
+  syncSubagentOverridesStatus(ctx, overrides);
+
+  const effectiveAgents = applyOverridesToMountedAgents(mounted.agents, overrides);
+  const catalog = formatAgentCatalogSection(effectiveAgents, {
+    defaultModel: overrides.defaultModel ?? effective.subagents.defaultModel,
+    defaultEffort: overrides.defaultEffort ?? effective.subagents.defaultEffort,
+  });
   if (!catalog || !systemPromptOptions) return;
   if (!systemPromptOptions.sections) systemPromptOptions.sections = {};
   systemPromptOptions.sections.tea_agents = catalog;
@@ -504,27 +502,12 @@ function registerParallelReadonlySubagentsTool(
   });
 }
 
-export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
-  const activeRuns = new Map<string, ActiveSubagentWidgetEntry>();
-  const historyStore = new SubagentRunHistoryStore();
-
-  pi.on("session_start", (_event, ctx) => {
-    activeRuns.clear();
-    historyStore.clear();
-    syncActiveSubagentsWidget(ctx, activeRuns);
-  });
-
-  pi.on("before_agent_start", (event, ctx) => {
-    injectMountedAgentCatalog(event.systemPromptOptions, ctx.cwd, env);
-    return undefined;
-  });
-
-  pi.on("session_shutdown", (_event, ctx) => {
-    activeRuns.clear();
-    historyStore.clear();
-    syncActiveSubagentsWidget(ctx, activeRuns);
-  });
-
+function registerSingleSubagentTool(
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv,
+  activeRuns: Map<string, ActiveSubagentWidgetEntry>,
+  historyStore: SubagentRunHistoryStore,
+): void {
   pi.registerTool({
     name: "subagent",
     label: "Subagent",
@@ -555,8 +538,39 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
       };
     },
   });
+}
 
+export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+  const activeRuns = new Map<string, ActiveSubagentWidgetEntry>();
+  const historyStore = new SubagentRunHistoryStore();
+  const completionCache = createCompletionCache();
+  const loadRuntime = (cwd: string) => loadSubagentRuntimeContext(cwd, env);
+
+  pi.on("session_start", (_event, ctx) => {
+    activeRuns.clear();
+    historyStore.clear();
+    syncActiveSubagentsWidget(ctx, activeRuns);
+    refreshCompletionCache(completionCache, loadRuntime(ctx.cwd).mounted.agents, ctx.modelRegistry);
+    syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
+  });
+
+  pi.on("before_agent_start", (event, ctx) => {
+    injectMountedAgentCatalog(event.systemPromptOptions, ctx, env, completionCache);
+    return undefined;
+  });
+
+  pi.on("session_shutdown", (_event, ctx) => {
+    activeRuns.clear();
+    historyStore.clear();
+    completionCache.roles = [];
+    completionCache.models = [];
+    syncActiveSubagentsWidget(ctx, activeRuns);
+    syncSubagentOverridesStatus(ctx, createEmptySessionOverrides());
+  });
+
+  registerSingleSubagentTool(pi, env, activeRuns, historyStore);
   registerParallelReadonlySubagentsTool(pi, env, activeRuns, historyStore);
+  registerSubagentOverrideCommands({ pi, env, completionCache, loadRuntime });
 
   pi.registerCommand("subagent", {
     description: "Run, resume, or inspect session subagents: /subagent [@<agent>] <prompt> | resume <id> <prompt> | history [id] | list",
@@ -565,18 +579,12 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
         rawArgs: args,
         ctx,
         historyStore,
-        loadMounted: () => loadSubagentRuntimeContext(ctx.cwd, env).mounted,
+        loadMounted: () => {
+          const { mounted } = loadRuntime(ctx.cwd);
+          return { ...mounted, agents: applyOverridesToMountedAgents(mounted.agents, readSessionSubagentOverrides(ctx)) };
+        },
         runTask: (task) =>
-          executeConfiguredSubagent({
-            task,
-            mode: "configured",
-            toolLabel: "subagent",
-            runKey: `cmd-${Date.now()}`,
-            activeRuns,
-            historyStore,
-            ctx,
-            env,
-          }),
+          executeConfiguredSubagent({ task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`, activeRuns, historyStore, ctx, env }),
       });
     },
   });

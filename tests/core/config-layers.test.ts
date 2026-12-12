@@ -1,9 +1,16 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
-import { resolveEffectiveConfig, resolveTeaHome, syncGlobalPiSettings } from "../../src/core/config-layers.js";
+import {
+  resolveEffectiveConfig,
+  resolveLocalConfigPath,
+  resolveSharedConfigPath,
+  resolveTeaHome,
+  syncGlobalPiSettings,
+} from "../../src/core/config-layers.js";
+import { persistSubagentConfigUpdate } from "../../src/core/subagent-config-store.js";
 
 const tempDirs: string[] = [];
 
@@ -347,5 +354,223 @@ describe("config-layers", () => {
     );
     const overrideResolved = resolveEffectiveConfig(teaHome, repo, {});
     expect(overrideResolved.effective.guardrails.readonly).toBe(false);
+  });
+
+  it("parses subagents.defaultModel and defaultEffort across shared/local layers and strips them from Layer 4", () => {
+    const teaHome = makeTempDir("tea-sub-defaults-home-");
+    const repo = makeTempDir("tea-sub-defaults-repo-");
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        subagents: {
+          defaultModel: "prov/shared-default",
+          defaultEffort: "medium",
+        },
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({
+        subagents: {
+          defaultEffort: "high",
+        },
+      }),
+      "utf8",
+    );
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    writeFileSync(
+      join(repo, ".tea", "config.json"),
+      JSON.stringify({
+        subagents: {
+          defaultModel: "evil/model",
+          defaultEffort: "off",
+        },
+      }),
+      "utf8",
+    );
+
+    const { effective, warnings } = resolveEffectiveConfig(teaHome, repo, {});
+    expect(effective.subagents.defaultModel).toBe("prov/shared-default");
+    expect(effective.subagents.defaultEffort).toBe("high");
+    expect(warnings.some((w) => w.includes("Security strip") && w.includes('"subagents"'))).toBe(true);
+  });
+
+  it("atomically persists subagent model/effort updates to shared or local config without clobbering unrelated fields", async () => {
+    const teaHome = makeTempDir("tea-sub-persist-home-");
+    const customShared = join(teaHome, "custom-shared.json");
+    const env = { TEA_CONFIG: customShared };
+
+    writeFileSync(
+      customShared,
+      JSON.stringify({
+        guardrails: { readonly: false },
+        subagents: {
+          profiles: {
+            review: "readonly-shell",
+            verify: { capability: "shell", thinkingLevel: "low" },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    expect(resolveSharedConfigPath(teaHome, env)).toBe(customShared);
+    expect(resolveLocalConfigPath(teaHome)).toBe(join(teaHome, "tea.local.json"));
+
+    const r1 = await persistSubagentConfigUpdate(
+      teaHome,
+      { kind: "model", scope: "role", role: "review", value: "prov/strong" },
+      env,
+      "shared",
+    );
+    expect(r1.ok).toBe(true);
+
+    const r2 = await persistSubagentConfigUpdate(
+      teaHome,
+      { kind: "effort", scope: "role", role: "verify", value: "high" },
+      env,
+      "shared",
+    );
+    expect(r2.ok).toBe(true);
+
+    const r3 = await persistSubagentConfigUpdate(
+      teaHome,
+      { kind: "model", scope: "default", value: "prov/local-default" },
+      env,
+      "local",
+    );
+    expect(r3.ok).toBe(true);
+
+    const sharedJson = JSON.parse(readFileSync(customShared, "utf8")) as Record<string, unknown>;
+    expect(sharedJson.guardrails).toEqual({ readonly: false });
+    expect((sharedJson.subagents as Record<string, unknown>).profiles).toEqual({
+      review: { capability: "readonly-shell", model: "prov/strong" },
+      verify: { capability: "shell", effort: "high" },
+    });
+
+    const localJson = JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8")) as Record<string, unknown>;
+    expect(localJson.subagents).toEqual({ defaultModel: "prov/local-default" });
+
+    // Refuses to overwrite malformed JSON
+    const brokenHome = makeTempDir("tea-sub-persist-broken-");
+    writeFileSync(join(brokenHome, "tea.config.json"), "{ invalid json", "utf8");
+    const brokenRes = await persistSubagentConfigUpdate(
+      brokenHome,
+      { kind: "model", scope: "default", value: "prov/safe" },
+      {},
+      "shared",
+    );
+    expect(brokenRes.ok).toBe(false);
+    expect(readFileSync(join(brokenHome, "tea.config.json"), "utf8")).toBe("{ invalid json");
+
+    // scope: "all" clears defaultModel + all profile models while keeping capabilities and effort intact
+    const clearAllRes = await persistSubagentConfigUpdate(
+      teaHome,
+      { kind: "model", scope: "all", value: null },
+      env,
+      "shared",
+    );
+    expect(clearAllRes.ok).toBe(true);
+    const afterClearAll = JSON.parse(readFileSync(customShared, "utf8")) as {
+      subagents?: { defaultModel?: string; profiles?: Record<string, Record<string, unknown>> };
+    };
+    expect(afterClearAll.subagents?.defaultModel).toBeUndefined();
+    expect(afterClearAll.subagents?.profiles?.review).toEqual({ capability: "readonly-shell" });
+    expect(afterClearAll.subagents?.profiles?.verify).toEqual({ capability: "shell", effort: "high" });
+  });
+
+  it("preserves symlinks, rejects invalid keys/dangling symlinks/FS errors cleanly, and skips empty file creation on clear", async () => {
+    const teaHome = makeTempDir("tea-sub-symlink-home-");
+    const dotfilesDir = makeTempDir("tea-sub-dotfiles-");
+    const targetFile = join(dotfilesDir, "tea.config.json");
+    writeFileSync(targetFile, JSON.stringify({ guardrails: { secretDrop: true } }), "utf8");
+    const symlinkPath = join(teaHome, "tea.config.json");
+    symlinkSync(targetFile, symlinkPath);
+
+    const saved = await persistSubagentConfigUpdate(
+      teaHome,
+      { kind: "model", scope: "default", value: "prov/dotfile-model" },
+      {},
+      "shared",
+    );
+    expect(saved.ok).toBe(true);
+    expect(lstatSync(symlinkPath).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(targetFile, "utf8"))).toEqual({
+      guardrails: { secretDrop: true },
+      subagents: { defaultModel: "prov/dotfile-model" },
+    });
+
+    // Clearing a non-existent local file is a no-op and does not create an empty tea.local.json
+    const noopClear = await persistSubagentConfigUpdate(
+      teaHome,
+      { kind: "model", scope: "all", value: null },
+      {},
+      "local",
+    );
+    expect(noopClear.ok).toBe(true);
+    expect(existsSync(join(teaHome, "tea.local.json"))).toBe(false);
+
+    // Rejects forbidden/invalid profile names and whitespace values without throwing
+    const badProto = await persistSubagentConfigUpdate(
+      teaHome,
+      { kind: "model", scope: "role", role: "__proto__", value: "prov/a" },
+      {},
+      "shared",
+    );
+    expect(badProto.ok).toBe(false);
+    const badTraversal = await persistSubagentConfigUpdate(
+      teaHome,
+      { kind: "model", scope: "role", role: "../evil", value: "prov/a" },
+      {},
+      "shared",
+    );
+    expect(badTraversal.ok).toBe(false);
+    const badBlank = await persistSubagentConfigUpdate(
+      teaHome,
+      { kind: "model", scope: "default", value: "   " },
+      {},
+      "shared",
+    );
+    expect(badBlank.ok).toBe(false);
+
+    // Dangling symlink returns Result error instead of throwing
+    const danglingHome = makeTempDir("tea-sub-dangling-home-");
+    symlinkSync(join(danglingHome, "missing.json"), join(danglingHome, "tea.config.json"));
+    const danglingRes = await persistSubagentConfigUpdate(
+      danglingHome,
+      { kind: "model", scope: "default", value: "prov/a" },
+      {},
+      "shared",
+    );
+    expect(danglingRes.ok).toBe(false);
+    if (!danglingRes.ok) expect(danglingRes.error).toContain("dangling symlink");
+
+    // Non-file directory path returns Result error instead of throwing
+    const dirHome = makeTempDir("tea-sub-dir-home-");
+    mkdirSync(join(dirHome, "tea.config.json"));
+    const dirRes = await persistSubagentConfigUpdate(
+      dirHome,
+      { kind: "model", scope: "default", value: "prov/a" },
+      {},
+      "shared",
+    );
+    expect(dirRes.ok).toBe(false);
+    if (!dirRes.ok) expect(dirRes.error).toContain("non-file");
+
+    // Read-only parent directory fails cleanly via Result (no unhandled exception)
+    const roHome = makeTempDir("tea-sub-ro-home-");
+    chmodSync(roHome, 0o500);
+    try {
+      const roRes = await persistSubagentConfigUpdate(
+        roHome,
+        { kind: "model", scope: "default", value: "prov/a" },
+        {},
+        "local",
+      );
+      expect(roRes.ok).toBe(false);
+    } finally {
+      chmodSync(roHome, 0o700);
+    }
   });
 });

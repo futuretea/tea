@@ -407,10 +407,22 @@ export function formatAgentProfileBadge(agent: Pick<DiscoveredAgentCard, "capabi
   return parts.join(", ");
 }
 
-export function formatAgentCatalogSection(agents: readonly DiscoveredAgentCard[]): string | null {
+export interface AgentCatalogSessionDefaults {
+  defaultModel?: string;
+  defaultEffort?: SubagentEffort;
+}
+
+export function formatAgentCatalogSection(
+  agents: readonly DiscoveredAgentCard[],
+  sessionDefaults?: AgentCatalogSessionDefaults,
+): string | null {
   if (agents.length === 0) return null;
+  const defaultParts: string[] = [];
+  if (sessionDefaults?.defaultModel) defaultParts.push(`model=${sessionDefaults.defaultModel}`);
+  if (sessionDefaults?.defaultEffort) defaultParts.push(`effort=${sessionDefaults.defaultEffort}`);
+  const defaultSuffix = defaultParts.length > 0 ? ` [default for unconfigured roles: ${defaultParts.join(", ")}]` : "";
   const lines = [
-    "[tea-agents] Available subagent roles via `subagent` or `parallel_readonly_subagents` (pass `agent: \"<name>\"` and optional `skills: [\"<skill>\"]`):",
+    `[tea-agents] Available subagent roles via \`subagent\` or \`parallel_readonly_subagents\` (pass \`agent: "<name>"\` and optional \`skills: ["<skill>"]\`)${defaultSuffix}:`,
     ...agents.map((a) => `- ${a.name} [${formatAgentProfileBadge(a)}]${a.description ? `: ${a.description}` : ""}`),
   ];
   return lines.join("\n");

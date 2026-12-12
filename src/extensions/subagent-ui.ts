@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type ResolvedAgentCards, formatAgentProfileBadge } from "../core/agent-cards.js";
-import { type SubagentCapability, type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-layers.js";
+import { type SubagentCapability } from "../core/config-layers.js";
 import {
   type SubagentRunHistoryEntry,
   type SubagentRunHistoryStore,
@@ -14,7 +14,6 @@ import {
   DEFAULT_SUBAGENT_MAX_TURNS,
   type SubagentActivityEvent,
   SubagentActivityLog,
-  type SubagentEffortPolicy,
   type SubagentLiveProgress,
   type SubagentResult,
   formatSubagentActivity,
@@ -254,22 +253,9 @@ async function handleHistorySubcommand(
   ctx.ui.notify(`Recent subagent runs (${entries.length}):\n${listText}`, "info");
 }
 
-const VALID_EFFORT_SET = new Set<string>(VALID_SUBAGENT_EFFORTS);
-
 export function clampOptionalCeiling(requested: number | undefined, ceiling: number | undefined): number | undefined {
   if (requested !== undefined && ceiling !== undefined) return Math.min(requested, ceiling);
   return requested ?? ceiling;
-}
-
-export function resolveRequestedEffort(
-  profileEffort: SubagentEffort | undefined,
-  parentThinkingLevel: unknown,
-): { thinkingLevel?: SubagentEffort; effortPolicy: SubagentEffortPolicy } {
-  if (profileEffort) return { thinkingLevel: profileEffort, effortPolicy: "profile_override" };
-  if (typeof parentThinkingLevel === "string" && VALID_EFFORT_SET.has(parentThinkingLevel)) {
-    return { thinkingLevel: parentThinkingLevel as SubagentEffort, effortPolicy: "inherit_parent" };
-  }
-  return { thinkingLevel: undefined, effortPolicy: "default" };
 }
 
 const CAPABILITY_RANK: Record<SubagentCapability, number> = {

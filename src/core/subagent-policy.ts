@@ -65,7 +65,12 @@ export const DEFAULT_SUBAGENT_TIMEOUT_MS = 120_000;
 export const HARD_MAX_SUBAGENT_TIMEOUT_MS = 300_000;
 const MIN_SUBAGENT_TIMEOUT_MS = 50;
 
-export type SubagentEffortPolicy = "profile_override" | "inherit_parent" | "default";
+export type SubagentEffortPolicy =
+  | "session_override"
+  | "profile_override"
+  | "config_default"
+  | "inherit_parent"
+  | "default";
 
 export interface SubagentBudget {
   maxTurns: number;

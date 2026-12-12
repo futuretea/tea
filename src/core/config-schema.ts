@@ -16,6 +16,8 @@ export interface SubagentProfileConfig {
 
 export interface SubagentsConfig {
   defaultCapability: SubagentCapability;
+  defaultModel?: string;
+  defaultEffort?: SubagentEffort;
   profiles: Record<string, SubagentProfileConfig>;
 }
 

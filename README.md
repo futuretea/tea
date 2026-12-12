@@ -100,6 +100,8 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
   },
   "subagents": {
     "defaultCapability": "readonly",
+    "defaultModel": "provider/default-subagent-model",
+    "defaultEffort": "medium",
     "profiles": {
       "review": { "capability": "readonly-shell", "model": "provider/model-id", "effort": "high" },
       "verify": { "capability": "shell" },
@@ -130,6 +132,8 @@ In-session commands:
 - `/git-allow [--once|status|clear]` — authorize one Git write operation
 - `/gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]]` — run gates or issue a single-use audited bypass
 - `/footer [on|off|status]` — toggle Tea's theme-native custom TUI footer (live `tok/s` throughput, color-coded context window bar `▰▰▰▰▱▱▱▱`, model/thinking level, git branch, and extension status badges)
+- `/subagent-model [@<role>] [<model> | clear [--all] | status] [--save | --save=local]` — switch model for newly dispatched subagents (default slot or specific mounted `@<role>`, interactive picker when no value is given, optionally persisted to `tea.config.json` or `tea.local.json`)
+- `/subagent-effort [@<role>] [off|minimal|low|medium|high|xhigh|max | clear [--all] | status] [--save | --save=local]` — switch reasoning effort for newly dispatched subagents (same precedence, interactive picker, and optional config persistence)
 
 ### 3. Project Trust (`<TEA_HOME>/trust.json`)
 
@@ -151,13 +155,13 @@ Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description
   - `readonly-shell`: `read`/`grep`/`find`/`ls`/`bash` with read-only command guards forced on (allows `git diff`/`git log`/`pnpm test` while blocking mutating shell commands, `edit`/`write`, and `git commit`)
   - `shell`: `read`/`grep`/`find`/`ls`/`bash` (no `edit`/`write`; inherits `protectedPaths`, `gitWriteAuth`, `readonly`)
   - `write`: `read`/`grep`/`find`/`ls`/`edit`/`write`/`bash` (inherits `protectedPaths`, `secretDrop`, `gitWriteAuth`, `readonly`, and propagates mutations to parent `before_settle` gates)
-- **Per-role model & effort overrides**: configure optional `model` (`"<provider>/<modelId>"` or bare `"<modelId>"`) and `effort` (`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`, inheriting the parent session's model and thinking level when omitted). Missing or unauthenticated configured models fail closed instead of silently falling back to the parent model.
+- **Per-role & session model/effort overrides**: configure optional `subagents.defaultModel` / `subagents.defaultEffort` and per-role `model` (`"<provider>/<modelId>"` or bare `"<modelId>"`) / `effort` (`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`), or switch them live in-session via `/subagent-model` and `/subagent-effort` (default or `@<role>`, with optional `--save` to `tea.config.json` or `--save=local` to `tea.local.json`). Resolution order is `session @<role> override > profile config > session default > config default > parent session`. Missing or unauthenticated configured/overridden models fail closed instead of silently falling back to the parent model.
 - **Strict isolation**: every subagent runs in-memory (`SessionManager.inMemory()`, `SettingsManager.inMemory(..., { projectTrusted: false })`, non-nested, zero ambient skills/extensions/context files, hard turn cap `20` and timeout cap `300s`).
 - **On-demand skill grants**: pass `skills: ["<skill-name>"]` to `subagent` to inject only the requested allowed skills (respects `skillTiers`; `disabled` skills are rejected).
 - **Parallel read-only fan-out**: call `parallel_readonly_subagents` with `tasks: [...]` (1–6 tasks, default concurrency 3 / hard cap 4) for concurrent code/security/structure reviews with grouped tree progress cards and deterministic ordered summaries. Mounted `readonly` and `readonly-shell` roles are preserved under read-only guardrails; `shell`/`write` roles are clamped to `readonly`.
 - **Claude Code-style TUI cards & live telemetry**: both `subagent` and `parallel_readonly_subagents` render collapsible tree cards (`⎿` / `├─` / `└─`) with live redacted tool steps, token counts, duration, a transient above-editor active widget that clears on completion, and `Ctrl+O` expansion for full traces.
 - **Same-session `resume` & history inspector**: every completed run (including children of `parallel_readonly_subagents`) receives a session-scoped run ID (e.g. `code-review-1`). Pass `resume: "code-review-1"` to `subagent` (or run `/subagent resume code-review-1 <prompt>`) to continue the same conversation with a fresh turn budget while enforcing current guardrails and role ceilings; run `/subagent` or `/subagent history [id]` to inspect recent session runs.
-- Tools & commands: `subagent` (`executionMode: "sequential"`, supports `agent`, `prompt`, `resume`, `skills`), `parallel_readonly_subagents` (`executionMode: "parallel"`, bounded read-only batch), and `/subagent [@<agent>] <prompt>` / `/subagent resume <id> <prompt>` / `/subagent history [id]` / `/subagent list`.
+- Tools & commands: `subagent` (`executionMode: "sequential"`, supports `agent`, `prompt`, `resume`, `skills`), `parallel_readonly_subagents` (`executionMode: "parallel"`, bounded read-only batch), `/subagent [@<agent>] <prompt>` / `/subagent resume <id> <prompt>` / `/subagent history [id]` / `/subagent list`, plus `/subagent-model` and `/subagent-effort`.
 
 ### 5. Bundled Community Workflows: `/plan` & `/btw`
 

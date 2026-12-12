@@ -61,6 +61,14 @@ function readOptionalJson(filePath: string, warnings: string[]): Record<string, 
   }
 }
 
+export function resolveSharedConfigPath(teaHome: string, env: NodeJS.ProcessEnv = process.env): string {
+  return env.TEA_CONFIG?.trim() ? resolve(env.TEA_CONFIG.trim()) : join(teaHome, "tea.config.json");
+}
+
+export function resolveLocalConfigPath(teaHome: string): string {
+  return join(teaHome, "tea.local.json");
+}
+
 export function resolveTeaHome(env: NodeJS.ProcessEnv = process.env, homeDir = homedir()): string {
   const override = env.TEA_HOME?.trim();
   if (override) return resolve(override);
@@ -173,12 +181,12 @@ function parsePositiveInt(raw: unknown, min: number): number | undefined {
   return floored >= min ? floored : undefined;
 }
 
-function parseSubagentEffort(raw: unknown, profileName: string, warnings: string[]): SubagentEffort | undefined {
+function parseSubagentEffort(raw: unknown, fieldPath: string, warnings: string[]): SubagentEffort | undefined {
   if (raw === undefined) return undefined;
   if (typeof raw === "string" && VALID_SUBAGENT_EFFORT_SET.has(raw as SubagentEffort)) {
     return raw as SubagentEffort;
   }
-  warnings.push(`Ignoring invalid effort "${String(raw)}" on subagents.profiles.${profileName}`);
+  warnings.push(`Ignoring invalid effort "${String(raw)}" on ${fieldPath}`);
   return undefined;
 }
 
@@ -214,7 +222,7 @@ function normalizeSubagentProfile(
     profile.model = model;
     hasValidField = true;
   }
-  const effort = parseSubagentEffort(entry.effort ?? entry.thinkingLevel, name, warnings);
+  const effort = parseSubagentEffort(entry.effort ?? entry.thinkingLevel, `subagents.profiles.${name}`, warnings);
   if (effort) {
     profile.effort = effort;
     hasValidField = true;
@@ -237,6 +245,14 @@ function mergeSubagents(target: SubagentsConfig, raw: unknown, warnings: string[
   if (!isRecord(raw)) return;
   if (typeof raw.defaultCapability === "string" && VALID_SUBAGENT_CAPABILITIES.has(raw.defaultCapability as SubagentCapability)) {
     target.defaultCapability = raw.defaultCapability as SubagentCapability;
+  }
+  if (typeof raw.defaultModel === "string") {
+    const trimmed = raw.defaultModel.trim();
+    if (trimmed) target.defaultModel = trimmed;
+  }
+  const defaultEffort = parseSubagentEffort(raw.defaultEffort ?? raw.defaultThinkingLevel, "subagents.defaultEffort", warnings);
+  if (defaultEffort) {
+    target.defaultEffort = defaultEffort;
   }
   if (!isRecord(raw.profiles)) return;
   for (const [name, entry] of Object.entries(raw.profiles)) {
@@ -400,14 +416,14 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     gates: [{ ...DEFAULT_TEA_GUARD_GATE, command: [...DEFAULT_TEA_GUARD_GATE.command], triggers: [...DEFAULT_TEA_GUARD_GATE.triggers] }],
   };
 
-  const sharedPath = env.TEA_CONFIG?.trim() ? resolve(env.TEA_CONFIG.trim()) : join(teaHome, "tea.config.json");
+  const sharedPath = resolveSharedConfigPath(teaHome, env);
   const sharedRaw = readOptionalJson(sharedPath, warnings);
   if (sharedRaw) {
     sources.push(sharedPath);
     mergeGlobalLayer(effective, sharedRaw, "shared", warnings);
   }
 
-  const localPath = join(teaHome, "tea.local.json");
+  const localPath = resolveLocalConfigPath(teaHome);
   const localRaw = readOptionalJson(localPath, warnings);
   if (localRaw) {
     sources.push(localPath);
