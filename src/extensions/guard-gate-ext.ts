@@ -16,6 +16,8 @@ import {
 const READONLY_MODE_ENTRY_TYPE = "tea-readonly-mode";
 const LEGACY_PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
 const READONLY_STATUS_KEY = "tea-readonly";
+const GIT_ALLOW_STATUS_KEY = "tea-git-allow";
+const GATE_BYPASS_STATUS_KEY = "tea-gate-bypass";
 const READONLY_PROMPT_NOTICE =
   "[tea-readonly] Session read-only guardrail mode is ON. Do not attempt file edits, writes, or mutating shell commands; the user can run /readonly off when ready to edit.";
 const SUBAGENT_MUTATION_TOOLS = new Set(["subagent", "parallel_readonly_subagents"]);
@@ -108,6 +110,16 @@ function syncReadonlyUiAndPrompt(
   } else if (systemPromptOptions.sections && "tea_readonly" in systemPromptOptions.sections) {
     delete systemPromptOptions.sections.tea_readonly;
   }
+}
+
+function syncGuardTokenStatus(ctx: ExtensionContext, state: GuardGateRuntimeState): void {
+  const uiWithStatus = ctx.ui as { setStatus?: (key: string, text: string | undefined) => void };
+  uiWithStatus.setStatus?.(GIT_ALLOW_STATUS_KEY, state.gitWriteAuthorizedOnce ? "[GIT-ALLOW once]" : undefined);
+  const bypass = state.bypassManager.getActive();
+  const bypassBadge = bypass
+    ? `[GATE-BYPASS once${bypass.triggerScope === "any" ? "" : `:${bypass.triggerScope}`}]`
+    : undefined;
+  uiWithStatus.setStatus?.(GATE_BYPASS_STATUS_KEY, bypassBadge);
 }
 
 function canonicalizePathForContainment(target: string): string {
@@ -289,6 +301,7 @@ async function handleGuardToolCall(
       { teaHome, cwd: ctx.cwd, trigger: "pre_commit", env },
       { manager: state.bypassManager, writeAudit: (record) => pi.appendEntry(GATE_AUDIT_ENTRY_TYPE, record) },
     );
+    syncGuardTokenStatus(ctx, state);
     for (const r of suite.results) {
       if (r.status === "missing_warn") ctx.ui.notify(r.summary, "warning");
     }
@@ -301,7 +314,10 @@ async function handleGuardToolCall(
     }
   }
 
-  if (auth.usedOnceToken) state.gitWriteAuthorizedOnce = false;
+  if (auth.usedOnceToken) {
+    state.gitWriteAuthorizedOnce = false;
+    syncGuardTokenStatus(ctx, state);
+  }
   return undefined;
 }
 
@@ -320,6 +336,7 @@ async function handleBeforeSettle(
     { teaHome, cwd: ctx.cwd, trigger: "before_settle", env },
     { manager: state.bypassManager, writeAudit: (record) => pi.appendEntry(GATE_AUDIT_ENTRY_TYPE, record) },
   );
+  syncGuardTokenStatus(ctx, state);
   for (const r of suite.results) {
     if (r.status === "missing_warn") ctx.ui.notify(r.summary, "warning");
   }
@@ -368,11 +385,13 @@ function handleGitAllowSlashCommand(args: string, ctx: ExtensionContext, state: 
   const sub = args.trim().toLowerCase();
   if (sub === "--once" || sub === "once" || sub === "") {
     state.gitWriteAuthorizedOnce = true;
+    syncGuardTokenStatus(ctx, state);
     ctx.ui.notify("Authorized next single Git write command in this session.", "info");
     return;
   }
   if (sub === "clear") {
     state.gitWriteAuthorizedOnce = false;
+    syncGuardTokenStatus(ctx, state);
     ctx.ui.notify("Cleared pending single-use Git write authorization.", "info");
     return;
   }
@@ -401,10 +420,12 @@ async function handleGateSlashCommand(
     }
     if (parsed.action === "clear") {
       state.bypassManager.clear();
+      syncGuardTokenStatus(ctx, state);
       ctx.ui.notify("Cleared pending single-use gate bypass.", "info");
       return;
     }
     const token = state.bypassManager.issueOnce(parsed.reason, parsed.triggerScope);
+    syncGuardTokenStatus(ctx, state);
     ctx.ui.notify(
       `Issued single-use gate bypass (scope=${token.triggerScope}, reason="${token.reason}"). Audit will be logged on consumption.`,
       "warning",
@@ -450,11 +471,13 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
     resetRunTracking(state);
     resetSessionAuthState(state);
     syncReadonlyUiAndPrompt(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env));
+    syncGuardTokenStatus(ctx, state);
   });
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (_event, ctx) => {
     resetRunTracking(state);
     resetSessionAuthState(state);
+    syncGuardTokenStatus(ctx, state);
   });
 
   pi.on("before_agent_start", (event, ctx) => {

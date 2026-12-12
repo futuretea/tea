@@ -111,6 +111,7 @@ describe("subagent activity log and tree card renderer", () => {
       THEME,
     );
     expect(stripAnsi(streaming[0] ?? "")).toContain("Agent(code-review)");
+    expect(stripAnsi(streaming[0] ?? "")).toContain("running");
     expect(stripAnsi(streaming[0] ?? "")).toContain("4.2s");
     expect(stripAnsi(streaming[1] ?? "")).toContain("+2 earlier tool uses");
     expect(stripAnsi(streaming[4] ?? "")).toContain("bash git diff HEAD~1");
@@ -459,5 +460,103 @@ describe("subagent activity log and tree card renderer", () => {
     }
     expect(updates[3]?.steps[0]?.status).toBe("done");
     expect(details).toContain("read src/a.ts");
+  });
+
+  it("default-expands abnormal single and parallel subagent failures with focus step, partial summary, and resume hint", () => {
+    const abortedWithPartial: SubagentResult = {
+      status: "aborted",
+      runId: "subagent-3",
+      summary: "Reviewed 2/4 files; guard-gate-ext.ts passed.",
+      error: "Aborted by parent session while auditing mounts-ext.ts",
+      turnsUsed: 2,
+      durationMs: 12_400,
+      toolsAllowed: ["read", "bash"],
+      capability: "readonly-shell",
+      agent: "code-review",
+      loadedSkills: [],
+      mutated: false,
+      toolCalls: 2,
+      steps: [
+        { toolName: "read", detail: "src/extensions/guard-gate-ext.ts", status: "done", durationMs: 40 },
+        { toolName: "bash", detail: "git diff --stat", status: "error", durationMs: 400 },
+      ],
+    };
+
+    for (const width of [48, 60, 80, 110]) {
+      const lines = renderSubagentResultLines(
+        { content: [], details: abortedWithPartial },
+        { isPartial: false, expanded: false },
+        width,
+        THEME,
+      );
+      expect(lines.length).toBeGreaterThanOrEqual(4);
+      for (const line of lines) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(width);
+      const plain = lines.map((l) => stripAnsi(l)).join("\n");
+      expect(plain).toContain("aborted");
+      expect(plain).toContain("bash git diff");
+      expect(plain).toContain("Error: Aborted by parent session");
+      expect(plain).toContain("Partial: Reviewed 2/4 files");
+      expect(plain).toContain("Next: /subagent resume #subagent-3");
+    }
+
+    const parallelMixed: ParallelReadonlySubagentsResult = {
+      total: 2,
+      completed: 1,
+      failed: 1,
+      maxConcurrency: 2,
+      durationMs: 8200,
+      mutated: false,
+      results: [
+        {
+          id: "audit-auth",
+          skippedSkills: [],
+          result: {
+            status: "completed",
+            summary: "No privilege issues found",
+            turnsUsed: 1,
+            durationMs: 3100,
+            toolsAllowed: ["read"],
+            capability: "readonly",
+            agent: "security",
+            loadedSkills: [],
+            mutated: false,
+            toolCalls: 2,
+            steps: [],
+          },
+        },
+        {
+          id: "audit-gates",
+          skippedSkills: [],
+          result: {
+            status: "timeout",
+            summary: "Checked pre_commit ordering before timeout",
+            error: "Timed out after 8000ms",
+            turnsUsed: 3,
+            durationMs: 8200,
+            toolsAllowed: ["read"],
+            capability: "readonly",
+            agent: "code-review",
+            loadedSkills: [],
+            mutated: false,
+            toolCalls: 4,
+            steps: [],
+          },
+        },
+      ],
+    };
+
+    const parallelLines = renderParallelResultLines(
+      { content: [], details: parallelMixed },
+      { isPartial: false, expanded: false },
+      90,
+      THEME,
+    );
+    expect(parallelLines.length).toBeGreaterThan(3);
+    for (const line of parallelLines) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(90);
+    const parallelPlain = parallelLines.map((l) => stripAnsi(l)).join("\n");
+    expect(parallelPlain).toContain("1/2 done, 1 failed");
+    expect(parallelPlain).toContain("[audit-gates] Error: Timed out after 8000ms");
+    expect(parallelPlain).toContain("Partial: Checked pre_commit ordering");
+    expect(parallelLines[2]).toContain("\x1b[33m");
   });
 });

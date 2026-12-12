@@ -1333,12 +1333,28 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(confirmedThenGateBlocked.some((r) => (r as { block?: boolean; reason?: string } | undefined)?.block === true && (r as { reason?: string }).reason?.includes("[pre_commit gate blocked]"))).toBe(true);
 
     await harness.runCommand("gate", 'bypass --once "verified" --trigger pre_commit', ctxAllow);
+    expect(harness.statuses.get("tea-gate-bypass")).toBe("[GATE-BYPASS once:pre_commit]");
     const confirmedAndBypassed = await harness.emit(
       "tool_call",
       { type: "tool_call", toolCallId: "git-3", toolName: "bash", input: { command: 'git commit -m "x"' } } as ToolCallEvent,
       ctxAllow,
     );
     expect(confirmedAndBypassed.every((r) => !(r as { block?: boolean } | undefined)?.block)).toBe(true);
+    expect(harness.statuses.get("tea-gate-bypass")).toBeUndefined();
+
+    // /git-allow and /gate bypass surface persistent status badges while armed and clear on clear/session reset
+    await harness.runCommand("git-allow", "--once", ctxAllow);
+    expect(harness.statuses.get("tea-git-allow")).toBe("[GIT-ALLOW once]");
+    await harness.runCommand("git-allow", "clear", ctxAllow);
+    expect(harness.statuses.get("tea-git-allow")).toBeUndefined();
+
+    await harness.runCommand("git-allow", "--once", ctxAllow);
+    await harness.runCommand("gate", 'bypass --once "check"', ctxAllow);
+    expect(harness.statuses.get("tea-git-allow")).toBe("[GIT-ALLOW once]");
+    expect(harness.statuses.get("tea-gate-bypass")).toBe("[GATE-BYPASS once]");
+    await harness.emit("session_shutdown", { type: "session_shutdown" }, ctxAllow);
+    expect(harness.statuses.get("tea-git-allow")).toBeUndefined();
+    expect(harness.statuses.get("tea-gate-bypass")).toBeUndefined();
 
     // 5. Blocked bash does NOT mark mutation, while executed failing mutating bash (isError: true) triggers before_settle
     await harness.emit(

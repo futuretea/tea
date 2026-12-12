@@ -484,13 +484,14 @@ export function renderTeaFooterLines(input: TeaFooterRenderInput, theme: FooterT
 
   const lines = [divider, row1, row2];
 
-  // Optional Row 3: extension statuses ([READONLY], plan-mode, etc.)
+  // Optional Row 3: extension statuses ([READONLY], [GIT-ALLOW once], [GATE-BYPASS ...], plan-mode, etc.)
   if (input.extensionStatuses.size > 0) {
+    const highVisibilityKeys = new Set(["tea-readonly", "tea-git-allow", "tea-gate-bypass"]);
     const statusText = Array.from(input.extensionStatuses.entries())
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([key, text]) => {
         const clean = sanitizeStatusText(text);
-        return key === "tea-readonly" ? theme.bold(theme.fg("warning", clean)) : clean;
+        return highVisibilityKeys.has(key) ? theme.bold(theme.fg("warning", clean)) : clean;
       })
       .filter(Boolean)
       .join("  ");

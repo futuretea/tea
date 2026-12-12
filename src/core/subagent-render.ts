@@ -178,42 +178,29 @@ function formatExpandedBodyLines(text: string, width: number, theme: FooterTheme
   return out;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
 function isSubagentLiveProgress(value: unknown): value is SubagentLiveProgress {
-  return typeof value === "object" && value !== null && (value as { kind?: unknown }).kind === "subagent_progress";
+  return isRecord(value) && value.kind === "subagent_progress";
 }
 
 function isSubagentResult(value: unknown): value is SubagentResult {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as { status?: unknown }).status === "string" &&
-    typeof (value as { durationMs?: unknown }).durationMs === "number"
-  );
+  return isRecord(value) && typeof value.status === "string" && typeof value.durationMs === "number";
 }
 
 function isParallelProgress(value: unknown): value is ParallelSubagentsProgress {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    Array.isArray((value as { tasks?: unknown }).tasks) &&
-    typeof (value as { total?: unknown }).total === "number"
-  );
+  return isRecord(value) && Array.isArray(value.tasks) && typeof value.total === "number";
 }
 
 function isParallelResult(value: unknown): value is ParallelReadonlySubagentsResult {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    Array.isArray((value as { results?: unknown }).results) &&
-    typeof (value as { total?: unknown }).total === "number"
-  );
+  return isRecord(value) && Array.isArray(value.results) && typeof value.total === "number";
 }
 
 function firstTextContent(result: ToolResultLike): string {
   for (const part of result.content) {
-    if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
-      return part.text.trim();
-    }
+    if (part.type === "text" && typeof part.text === "string" && part.text.trim()) return part.text.trim();
   }
   return "";
 }
@@ -233,6 +220,29 @@ export function renderSubagentCallLines(
   return [truncateAnsiToWidth(`${title}${resumeTag}${suffix}`, safeWidth)];
 }
 
+function isAbnormalSubagentStatus(status: string): boolean {
+  return status !== "completed" && status !== "done" && status !== "running" && status !== "queued";
+}
+
+function formatWrappedLeafLines(
+  text: string,
+  width: number,
+  color: FooterThemeColor,
+  theme: FooterThemeAdapter,
+  maxLines: number,
+  indent = "  ",
+): string[] {
+  const lead = `${indent}${theme.fg("dim", "⎿")} `;
+  const cont = `${indent}  `;
+  const bodyWidth = Math.max(8, width - indent.length - 2);
+  const wrapped = wrapLineToWidth(text, bodyWidth);
+  const shown = wrapped.slice(0, maxLines);
+  if (wrapped.length > maxLines && shown.length > 0) {
+    shown[shown.length - 1] = truncateAnsiToWidth(`${shown[shown.length - 1] ?? ""}...`, bodyWidth);
+  }
+  return shown.map((line, idx) => truncateAnsiToWidth(`${idx === 0 ? lead : cont}${theme.fg(color, line)}`, width));
+}
+
 function renderStreamingSubagentLines(
   progress: SubagentLiveProgress,
   width: number,
@@ -243,7 +253,7 @@ function renderStreamingSubagentLines(
   const title = theme.bold(theme.fg("accent", `Agent(${progress.role})`));
   const meta = theme.fg("dim", formatRoleMeta(progress.capability, progress.model, progress.effort));
   const metrics = theme.fg("muted", formatMetricsSummary(progress.toolCalls, progress.usage, elapsed));
-  const lines = [alignRow(`${title}  ${meta}`, metrics, width)];
+  const lines = [alignRow(`${title}  ${theme.fg("accent", "running")}  ${meta}`, metrics, width)];
 
   const hiddenCount = Math.max(0, progress.totalSteps - STREAM_VISIBLE_STEPS);
   if (hiddenCount > 0) {
@@ -277,6 +287,27 @@ function buildSettledBadges(res: SubagentResult, theme: FooterThemeAdapter): {
   return { idTag, flags: `${mutatedTag}${resumedTag}` };
 }
 
+function renderAbnormalCollapsedLines(res: SubagentResult, width: number, theme: FooterThemeAdapter): string[] {
+  const meta = formatSubagentStatusMeta(res.status);
+  const lines: string[] = [];
+  const steps = res.steps ?? [];
+  const focusStep = [...steps].reverse().find((s) => s.status !== "done") ?? steps[steps.length - 1];
+  if (focusStep) lines.push(formatStepLine(focusStep, width, theme));
+  const errText = res.error?.trim();
+  const sumText = res.summary.trim();
+  if (errText) lines.push(...formatWrappedLeafLines(`Error: ${clipRedactedPreview(errText, 240)}`, width, meta.color, theme, 3));
+  if (sumText) {
+    const label = errText ? `Partial: ${clipRedactedPreview(sumText, 200)}` : clipRedactedPreview(sumText, 200);
+    lines.push(...formatWrappedLeafLines(label, width, "muted", theme, 2));
+  } else if (!errText) {
+    lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", "⎿")} ${theme.fg("muted", "(no summary returned)")}`, width));
+  }
+  if (res.runId) {
+    lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `⎿ Next: /subagent resume #${res.runId} <follow-up>`)}`, width));
+  }
+  return lines;
+}
+
 function renderSettledSubagentLines(
   res: SubagentResult,
   rawText: string,
@@ -297,6 +328,12 @@ function renderSettledSubagentLines(
     const fullLeft = `${core}  ${theme.fg("dim", metrics)}${idTag}`;
     const compactLeft = `${core}  ${theme.fg("dim", metrics)}`;
     const left = measureVisibleWidth(fullLeft) <= width ? fullLeft : compactLeft;
+    if (isAbnormalSubagentStatus(res.status)) {
+      return [
+        alignRowWithDroppableHint(left, theme.fg("dim", "Ctrl+O full trace"), width),
+        ...renderAbnormalCollapsedLines(res, width, theme),
+      ];
+    }
     const previewSource = res.error ? `Error: ${res.error}` : res.summary || "(no summary returned)";
     const preview = clipRedactedPreview(previewSource, 140);
     return [
@@ -353,19 +390,11 @@ function computeParallelLabel(item: ParallelTaskProgressItem): string {
 }
 
 function computeParallelLabelWidth(items: ReadonlyArray<ParallelTaskProgressItem>): number {
-  let maxLen = 0;
-  for (const item of items) {
-    maxLen = Math.max(maxLen, measureVisibleWidth(computeParallelLabel(item)));
-  }
-  return Math.min(18, maxLen);
+  return Math.min(18, items.reduce((m, item) => Math.max(m, measureVisibleWidth(computeParallelLabel(item))), 0));
 }
 
 function computeParallelStatusWidth(items: ReadonlyArray<ParallelTaskProgressItem>): number {
-  let maxLen = 4;
-  for (const item of items) {
-    maxLen = Math.max(maxLen, formatSubagentStatusMeta(item.state).label.length);
-  }
-  return maxLen;
+  return items.reduce((m, item) => Math.max(m, formatSubagentStatusMeta(item.state).label.length), 4);
 }
 
 function renderParallelTaskRow(
@@ -390,7 +419,8 @@ function renderParallelTaskRow(
   if (elapsedMs > 0) statsParts.push(formatSubagentDuration(elapsedMs));
 
   const detail = item.state === "running" ? item.lastActivity : item.summaryPreview;
-  const detailColor: FooterThemeColor = item.state === "error" ? "error" : "muted";
+  const detailColor: FooterThemeColor =
+    item.state === "error" ? "error" : isAbnormalSubagentStatus(item.state) ? "warning" : "muted";
   const detailText = detail ? `  ${theme.fg(detailColor, detail)}` : "";
   const left = `  ${theme.fg("dim", connector)} ${theme.fg("text", labelPadded)}  ${theme.fg(meta.color, statusPadded)}${detailText}`;
   const right = statsParts.length > 0 ? theme.fg("dim", statsParts.join(" ")) : "";
@@ -413,6 +443,32 @@ function renderExpandedParallelSections(
       lines.push(formatStepLine(step, width, theme, "    "));
     }
     lines.push(...formatExpandedBodyLines(combineSummaryAndError(result.summary, result.error) || "(no summary)", width, theme, "    "));
+  }
+  return lines;
+}
+
+function renderInlineParallelFailures(
+  results: ParallelReadonlySubagentsResult["results"],
+  width: number,
+  theme: FooterThemeAdapter,
+): string[] {
+  const failed = results.filter((entry) => isAbnormalSubagentStatus(entry.result.status));
+  if (failed.length === 0) return [];
+  const lines: string[] = [];
+  for (const { id, result } of failed.slice(0, 3)) {
+    const meta = formatSubagentStatusMeta(result.status);
+    const errText = result.error?.trim();
+    const sumText = result.summary.trim();
+    const headline = errText
+      ? `[${id}] Error: ${clipRedactedPreview(errText, 180)}`
+      : `[${id}] ${clipRedactedPreview(sumText || "(no summary)", 180)}`;
+    lines.push(...formatWrappedLeafLines(headline, width, meta.color, theme, 2, "    "));
+    if (errText && sumText) {
+      lines.push(truncateAnsiToWidth(`      ${theme.fg("muted", `Partial: ${clipRedactedPreview(sumText, 140)}`)}`, width));
+    }
+  }
+  if (failed.length > 3) {
+    lines.push(truncateAnsiToWidth(`    ${theme.fg("dim", `⎿ +${failed.length - 3} more failed tasks (Ctrl+O to inspect)`)}`, width));
   }
   return lines;
 }
@@ -449,6 +505,7 @@ function renderParallelResultCard(
   });
 
   if (expanded) lines.push(...renderExpandedParallelSections(res.results, width, theme));
+  else if (res.failed > 0) lines.push(...renderInlineParallelFailures(res.results, width, theme));
   return lines;
 }
 

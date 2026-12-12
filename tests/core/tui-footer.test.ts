@@ -109,6 +109,8 @@ describe("tui-footer core", () => {
   it("renders color-coded context bar, live tok/s, model/thinking, and extension statuses without ever exceeding width", () => {
     const statuses = new Map<string, string>([
       ["tea-readonly", "[READONLY]"],
+      ["tea-git-allow", "[GIT-ALLOW once]"],
+      ["tea-gate-bypass", "[GATE-BYPASS once:pre_commit]"],
       ["plan-mode", "PLAN"],
     ]);
 
@@ -141,6 +143,8 @@ describe("tui-footer core", () => {
     expect(stripAnsi(normalLines[2] ?? "")).toContain(" 42% (85k/200k)");
     expect(stripAnsi(normalLines[3] ?? "")).toContain("PLAN");
     expect(normalLines[3]).toContain("\x1b[33m[READONLY]\x1b[0m");
+    expect(normalLines[3]).toContain("\x1b[33m[GIT-ALLOW once]\x1b[0m");
+    expect(normalLines[3]).toContain("\x1b[33m[GATE-BYPASS once:pre_commit]\x1b[0m");
     // Anti-slop: no em dash, no decorative diamond, no ambiguous-width lightning emoji
     for (const line of normalLines) {
       expect(stripAnsi(line)).not.toMatch(/[—◆⚡]/);
