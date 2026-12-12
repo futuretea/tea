@@ -8,7 +8,7 @@ import { createIfMissingAtomicWx } from "../core/fs-atomic.js";
 
 const STARTER_TEA_CONFIG = {
   piSettings: {
-    quietStartup: true,
+    quietStartup: "header",
   },
   mounts: {
     rules: [],

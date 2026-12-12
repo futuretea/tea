@@ -15,6 +15,8 @@ import type {
 import { afterEach, describe, expect, it } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
 import { buildCompactToolSummaryRows, countDiffLineStats } from "../../src/extensions/compact-tools-ext.js";
+import { renderTeaStartupHeaderLines } from "../../src/extensions/startup-header-ext.js";
+import { formatToolWorkingLabel, formatWorkingStatusMessage } from "../../src/extensions/working-status-ext.js";
 import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
 import { readSessionReadonlyMode } from "../../src/extensions/subagent-ext.js";
 import { clampCapabilityCeiling, persistRunHistory, resolveResumeTarget } from "../../src/extensions/subagent-ui.js";
@@ -49,7 +51,9 @@ interface MockHarness {
   notifications: Array<{ message: string; level: string }>;
   statuses: Map<string, string>;
   widgets: Map<string, unknown>;
+  headerFactories: Array<unknown>;
   footerFactories: Array<unknown>;
+  workingMessages: Array<string | undefined>;
   toolRenderers: Array<(toolName: string, next: () => unknown) => unknown>;
   getThinkingLevel(): string;
   makeCtx(
@@ -73,7 +77,9 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
   const notifications: Array<{ message: string; level: string }> = [];
   const statuses = new Map<string, string>();
   const widgets = new Map<string, unknown>();
+  const headerFactories: Array<unknown> = [];
   const footerFactories: Array<unknown> = [];
+  const workingMessages: Array<string | undefined> = [];
   const toolRenderers: Array<(toolName: string, next: () => unknown) => unknown> = [];
   let thinkingLevel = "high";
 
@@ -139,8 +145,14 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
           if (content === undefined) widgets.delete(key);
           else widgets.set(key, content);
         },
+        setHeader: (factory: unknown) => {
+          headerFactories.push(factory);
+        },
         setFooter: (factory: unknown) => {
           footerFactories.push(factory);
+        },
+        setWorkingMessage: (message?: string) => {
+          workingMessages.push(message);
         },
       },
     }) as unknown as ExtensionContext;
@@ -168,7 +180,9 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     notifications,
     statuses,
     widgets,
+    headerFactories,
     footerFactories,
+    workingMessages,
     toolRenderers,
     getThinkingLevel: () => thinkingLevel,
     makeCtx,
@@ -1671,5 +1685,85 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     await reloadedHarness.emit("session_start", { type: "session_start" }, reloadedHarness.makeCtx(repo));
     await reloadedHarness.runCommand("tools", "status", reloadedHarness.makeCtx(repo));
     expect(reloadedHarness.notifications.at(-1)?.message).toContain("verbose");
+  });
+
+  it("updates working status dynamically across thinking, tool execution, concurrent tools, response drafting, and reset", async () => {
+    const teaHome = makeTempDir("tea-sc-working-home-");
+    const repo = makeTempDir("tea-sc-working-repo-");
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    const ctxUi = harness.makeCtx(repo, { hasUI: true });
+
+    const fakeToken = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
+    expect(formatToolWorkingLabel("read", { path: "src/core/tui-footer.ts" })).toBe("Reading tui-footer.ts");
+    expect(formatToolWorkingLabel("edit", { path: "src/cli/main.ts" })).toBe("Editing main.ts");
+    expect(formatToolWorkingLabel("subagent", { agent: "code-review" })).toBe("Agent @code-review");
+    expect(formatToolWorkingLabel("parallel_readonly_subagents", { tasks: [{}, {}, {}] })).toBe("Running 3 subagents");
+    expect(formatToolWorkingLabel("bash", { command: `curl -H "Authorization: ${fakeToken}"` })).not.toContain(fakeToken);
+
+    expect(formatWorkingStatusMessage({ phase: "starting", activeToolLabels: [], elapsedMs: 0 })).toBe("Brewing");
+    expect(formatWorkingStatusMessage({ phase: "starting", activeToolLabels: [], elapsedMs: 4200 })).toBe("Steeping · 4s");
+    expect(formatWorkingStatusMessage({ phase: "thinking", activeToolLabels: [], elapsedMs: 5500 })).toBe("Steeping · 5s");
+    expect(formatWorkingStatusMessage({ phase: "tool", activeToolLabels: ["Reading a.ts", "Searching /foo/"], elapsedMs: 3000 })).toBe(
+      "Searching /foo/ (+1) · 3s",
+    );
+
+    await harness.emit("agent_start", { type: "agent_start" }, ctxUi);
+    expect(harness.workingMessages.at(-1)).toBe("Brewing");
+
+    await harness.emit("message_update", { type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "..." } }, ctxUi);
+    expect(harness.workingMessages.at(-1)).toContain("Thinking");
+
+    await harness.emit("tool_execution_start", { type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "src/a.ts" } }, ctxUi);
+    expect(harness.workingMessages.at(-1)).toContain("Reading a.ts");
+
+    await harness.emit("tool_execution_end", { type: "tool_execution_end", toolCallId: "t1", toolName: "read", result: {}, isError: false }, ctxUi);
+    expect(harness.workingMessages.at(-1)).toContain("Analyzing results");
+
+    await harness.emit("message_update", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Done" } }, ctxUi);
+    expect(harness.workingMessages.at(-1)).toContain("Drafting response");
+
+    await harness.emit("agent_end", { type: "agent_end", messages: [] }, ctxUi);
+    expect(harness.workingMessages.at(-1)).toBeUndefined();
+  });
+
+  it("installs animated Tea teacup startup header on UI session_start and respects narrow width bounds", async () => {
+    const teaHome = makeTempDir("tea-sc-header-home-");
+    const repo = makeTempDir("tea-sc-header-repo-");
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    const ctxUi = harness.makeCtx(repo, { hasUI: true });
+
+    await harness.emit("session_start", { type: "session_start" }, ctxUi);
+    expect(harness.headerFactories.length).toBeGreaterThanOrEqual(1);
+    const factory = harness.headerFactories.at(-1) as (
+      tui: { requestRender(): void },
+      theme: { fg: (c: string, s: string) => string; bold: (s: string) => string },
+    ) => { render(width: number): string[]; dispose?(): void };
+
+    const plainTheme = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
+    const comp = factory({ requestRender: () => {} }, plainTheme);
+    try {
+      const wideLines = comp.render(90);
+      expect(wideLines).toHaveLength(4);
+      expect(wideLines.join("\n")).toContain("tea v");
+      expect(wideLines.join("\n")).toContain("╭────╮┐");
+      expect(wideLines.join("\n")).toContain("/effort");
+
+      const narrowLines = comp.render(44);
+      expect(narrowLines).toHaveLength(3);
+      expect(narrowLines.join("\n")).not.toContain("╭────╮┐");
+      for (const w of [36, 44, 56, 80, 110]) {
+        const rendered = renderTeaStartupHeaderLines(
+          { version: "0.2.0", cwd: "/Users/dev/project", homeDir: "/Users/dev", agentCount: 6, enabledGateCount: 1, frameIndex: 2 },
+          w,
+          plainTheme,
+        );
+        for (const line of rendered) {
+          expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+          expect(stripAnsi(line)).not.toContain("—");
+        }
+      }
+    } finally {
+      comp.dispose?.();
+    }
   });
 });

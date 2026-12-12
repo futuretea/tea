@@ -3,8 +3,10 @@ import { registerCompactToolsExtension } from "./compact-tools-ext.js";
 import { registerEffortExtension } from "./effort-ext.js";
 import { registerGuardGateExtension } from "./guard-gate-ext.js";
 import { registerMountsExtension } from "./mounts-ext.js";
+import { registerStartupHeaderExtension } from "./startup-header-ext.js";
 import { registerSubagentExtension } from "./subagent-ext.js";
 import { registerTuiFooterExtension } from "./tui-footer-ext.js";
+import { registerWorkingStatusExtension } from "./working-status-ext.js";
 
 export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   registerMountsExtension(pi, env);
@@ -12,7 +14,9 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerSubagentExtension(pi, env);
   registerEffortExtension(pi);
   registerCompactToolsExtension(pi);
+  registerStartupHeaderExtension(pi, env);
   registerTuiFooterExtension(pi, env);
+  registerWorkingStatusExtension(pi);
 }
 
 export default function teaBuiltinExtension(pi: ExtensionAPI): void {
