@@ -1726,7 +1726,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(harness.workingMessages.at(-1)).toBeUndefined();
   });
 
-  it("installs animated Tea teacup startup header on UI session_start and respects narrow width bounds", async () => {
+  it("installs minimal TEA block wordmark startup header on UI session_start and respects narrow width bounds", async () => {
     const teaHome = makeTempDir("tea-sc-header-home-");
     const repo = makeTempDir("tea-sc-header-repo-");
     const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
@@ -1743,15 +1743,16 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const comp = factory({ requestRender: () => {} }, plainTheme);
     try {
       const wideLines = comp.render(90);
-      expect(wideLines).toHaveLength(4);
-      expect(wideLines.join("\n")).toContain("tea v");
-      expect(wideLines.join("\n")).toContain("╭────╮┐");
-      expect(wideLines.join("\n")).toContain("/effort");
+      expect(wideLines).toHaveLength(3);
+      expect(wideLines[0]).toContain("▀█▀ █▀▀ ▄▀█");
+      expect(wideLines[1]).toContain("█  ██▄ █▀█");
+      expect(wideLines[2]).toContain("/effort");
 
       const narrowLines = comp.render(44);
-      expect(narrowLines).toHaveLength(3);
-      expect(narrowLines.join("\n")).not.toContain("╭────╮┐");
-      for (const w of [36, 44, 56, 80, 110]) {
+      expect(narrowLines).toHaveLength(2);
+      expect(narrowLines[0]).toContain("tea v");
+      expect(narrowLines.join("\n")).not.toContain("▀█▀");
+      for (const w of [36, 44, 52, 80, 110]) {
         const rendered = renderTeaStartupHeaderLines(
           { version: "0.2.0", cwd: "/Users/dev/project", homeDir: "/Users/dev", agentCount: 6, enabledGateCount: 1, frameIndex: 2 },
           w,

@@ -3,11 +3,13 @@ import { homedir } from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveMountedAgents } from "../core/agent-cards.js";
 import { resolveEffectiveConfig, resolveTeaHome } from "../core/config-layers.js";
-import { type FooterThemeAdapter, truncateAnsiToWidth } from "../core/tui-footer.js";
+import { type FooterThemeAdapter, type FooterThemeColor, truncateAnsiToWidth } from "../core/tui-footer.js";
 
-const STEAM_FRAMES = ["  ~     ", " ~  ~   ", "  ~  ~  ", " ~  ~   ", "  ~ ~   ", "  ~  ~  "] as const;
-const STEAM_FRAME_MS = 400;
-const ART_MIN_WIDTH = 56;
+const LETTER_TOP = ["▀█▀", "█▀▀", "▄▀█"] as const;
+const LETTER_BOT = [" █ ", "██▄", "█▀█"] as const;
+const SWEEP_FRAME_COUNT = 6;
+const SWEEP_FRAME_MS = 110;
+const WORDMARK_MIN_WIDTH = 52;
 
 export interface StartupHeaderSnapshot {
   readonly version: string;
@@ -64,42 +66,54 @@ function formatWorkspaceSummary(snapshot: StartupHeaderSnapshot, theme: FooterTh
   return parts.join("  ");
 }
 
+function styleWordmarkLetter(glyph: string, letterIdx: number, frameIndex: number, theme: FooterThemeAdapter): string {
+  if (frameIndex >= SWEEP_FRAME_COUNT - 1) {
+    return theme.bold(theme.fg("accent", glyph));
+  }
+  const activeIdx = frameIndex - 1;
+  let color: FooterThemeColor = "dim";
+  let bold = false;
+  if (letterIdx === activeIdx) {
+    color = "accent";
+    bold = true;
+  } else if (letterIdx < activeIdx) {
+    color = "text";
+  }
+  const colored = theme.fg(color, glyph);
+  return bold ? theme.bold(colored) : colored;
+}
+
+function renderWordmarkRow(glyphs: readonly [string, string, string], frameIndex: number, theme: FooterThemeAdapter): string {
+  const styled = glyphs.map((glyph, idx) => styleWordmarkLetter(glyph, idx, frameIndex, theme)).join(" ");
+  return ` ${styled}   `;
+}
+
 export function renderTeaStartupHeaderLines(
   snapshot: StartupHeaderSnapshot,
   width: number,
   theme: FooterThemeAdapter,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
-  const frame = STEAM_FRAMES[Math.min(Math.max(0, snapshot.frameIndex), STEAM_FRAMES.length - 1)] ?? STEAM_FRAMES[0];
-  const warming = snapshot.frameIndex === 0;
-  const brand = `${theme.bold(theme.fg(warming ? "dim" : "accent", "tea"))} ${theme.fg("dim", `v${snapshot.version}`)}`;
+  const versionTag = theme.fg("dim", `v${snapshot.version}`);
   const workspaceLine = formatWorkspaceSummary(snapshot, theme);
   const commandsLine = theme.fg("muted", "/effort  /tools  /subagent  /readonly  /plan");
-  const keysLine = theme.fg("dim", "Ctrl+O expand  Ctrl+T thinking  Shift+Tab effort");
 
-  if (safeWidth < ART_MIN_WIDTH) {
+  if (safeWidth < WORDMARK_MIN_WIDTH) {
+    const compactBrand = `${theme.bold(theme.fg("accent", "tea"))} ${versionTag}`;
     return [
-      truncateAnsiToWidth(`${brand}  ${workspaceLine}`, safeWidth),
-      truncateAnsiToWidth(commandsLine, safeWidth),
-      truncateAnsiToWidth(keysLine, safeWidth),
+      truncateAnsiToWidth(` ${compactBrand}  ${workspaceLine}`, safeWidth),
+      truncateAnsiToWidth(` ${commandsLine}`, safeWidth),
     ];
   }
 
-  const steamColor = snapshot.frameIndex % 2 === 1 ? "accent" : "dim";
-  const cupColor = warming ? "dim" : "borderMuted";
-  const teaFill = theme.fg(warming ? "dim" : "success", "░░");
-  const art = [
-    ` ${theme.fg(steamColor, frame)} `,
-    ` ${theme.fg(cupColor, "╭────╮┐")}  `,
-    ` ${theme.fg(cupColor, "│")} ${teaFill} ${theme.fg(cupColor, "│┘")}  `,
-    ` ${theme.fg(cupColor, "╰────╯")}   `,
-  ];
+  const topWordmark = renderWordmarkRow(LETTER_TOP, snapshot.frameIndex, theme);
+  const botWordmark = renderWordmarkRow(LETTER_BOT, snapshot.frameIndex, theme);
+  const padCol = " ".repeat(15);
 
   return [
-    truncateAnsiToWidth(`${art[0]}${brand}`, safeWidth),
-    truncateAnsiToWidth(`${art[1]}${workspaceLine}`, safeWidth),
-    truncateAnsiToWidth(`${art[2]}${commandsLine}`, safeWidth),
-    truncateAnsiToWidth(`${art[3]}${keysLine}`, safeWidth),
+    truncateAnsiToWidth(`${topWordmark}${versionTag}`, safeWidth),
+    truncateAnsiToWidth(`${botWordmark}${workspaceLine}`, safeWidth),
+    truncateAnsiToWidth(`${padCol}${commandsLine}`, safeWidth),
   ];
 }
 
@@ -133,7 +147,7 @@ function installStartupHeader(ctx: ExtensionContext, env: NodeJS.ProcessEnv): vo
   ui.setHeader((tui, theme) => {
     let frameIndex = 0;
     let timer: ReturnType<typeof setInterval> | null = setInterval(() => {
-      if (frameIndex >= STEAM_FRAMES.length - 1) {
+      if (frameIndex >= SWEEP_FRAME_COUNT - 1) {
         if (timer !== null) {
           clearInterval(timer);
           timer = null;
@@ -142,11 +156,11 @@ function installStartupHeader(ctx: ExtensionContext, env: NodeJS.ProcessEnv): vo
       }
       frameIndex += 1;
       tui.requestRender();
-      if (frameIndex >= STEAM_FRAMES.length - 1 && timer !== null) {
+      if (frameIndex >= SWEEP_FRAME_COUNT - 1 && timer !== null) {
         clearInterval(timer);
         timer = null;
       }
-    }, STEAM_FRAME_MS);
+    }, SWEEP_FRAME_MS);
     timer.unref?.();
 
     return {
