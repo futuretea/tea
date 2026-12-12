@@ -16,7 +16,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
 import { buildCompactToolSummaryRows, countDiffLineStats } from "../../src/extensions/compact-tools-ext.js";
 import { renderTeaStartupHeaderLines } from "../../src/extensions/startup-header-ext.js";
-import { formatToolWorkingLabel, formatWorkingStatusMessage } from "../../src/extensions/working-status-ext.js";
+import {
+  TURN_TIMING_ENTRY_TYPE,
+  formatToolWorkingLabel,
+  formatTurnDuration,
+  formatTurnTimingLine,
+  formatWorkingStatusMessage,
+} from "../../src/extensions/working-status-ext.js";
 import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
 import { readSessionReadonlyMode } from "../../src/extensions/subagent-ext.js";
 import { clampCapabilityCeiling, persistRunHistory, resolveResumeTarget } from "../../src/extensions/subagent-ui.js";
@@ -55,6 +61,7 @@ interface MockHarness {
   footerFactories: Array<unknown>;
   workingMessages: Array<string | undefined>;
   toolRenderers: Array<(toolName: string, next: () => unknown) => unknown>;
+  entryRenderers: Map<string, (entry: unknown, options: unknown, theme: unknown) => { render(width: number): string[]; invalidate(): void } | undefined>;
   getThinkingLevel(): string;
   makeCtx(
     cwd: string,
@@ -82,6 +89,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
   const footerFactories: Array<unknown> = [];
   const workingMessages: Array<string | undefined> = [];
   const toolRenderers: Array<(toolName: string, next: () => unknown) => unknown> = [];
+  const entryRenderers = new Map<string, (entry: unknown, options: unknown, theme: unknown) => { render(width: number): string[]; invalidate(): void } | undefined>();
   let thinkingLevel = "high";
 
   const pi = {
@@ -99,6 +107,12 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     },
     registerToolRenderer(resolver: (toolName: string, next: () => unknown) => unknown) {
       toolRenderers.push(resolver);
+    },
+    registerEntryRenderer(
+      customType: string,
+      renderer: (entry: unknown, options: unknown, theme: unknown) => { render(width: number): string[]; invalidate(): void } | undefined,
+    ) {
+      entryRenderers.set(customType, renderer);
     },
     appendEntry(customType: string, data?: unknown) {
       entries.push({ type: "custom", customType, data });
@@ -187,6 +201,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     footerFactories,
     workingMessages,
     toolRenderers,
+    entryRenderers,
     getThinkingLevel: () => thinkingLevel,
     makeCtx,
     emit,
@@ -1727,6 +1742,57 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
 
     await harness.emit("agent_end", { type: "agent_end", messages: [] }, ctxUi);
     expect(harness.workingMessages.at(-1)).toBeUndefined();
+
+    // Records non-context tea-turn-timing custom entry and renders a compact 1-line turn duration summary
+    const timingEntries = harness.entries.filter((e) => e.customType === TURN_TIMING_ENTRY_TYPE);
+    expect(timingEntries).toHaveLength(1);
+    const recorded = timingEntries[0]?.data as { durationMs: number; steps: number; toolCalls: number; outcome: string };
+    expect(recorded.durationMs).toBeGreaterThanOrEqual(0);
+    expect(recorded.toolCalls).toBe(1);
+    expect(recorded.outcome).toBe("completed");
+
+    const plainTheme = { fg: (_c: string, s: string) => s };
+    const renderer = harness.entryRenderers.get(TURN_TIMING_ENTRY_TYPE);
+    expect(renderer).toBeTypeOf("function");
+    const renderedComponent = renderer?.(timingEntries[0], { expanded: false }, plainTheme);
+    expect(renderedComponent?.render(80)[0]).toContain("Brewed for");
+    expect(renderedComponent?.render(80)[0]).toContain("1 tool");
+    expect(renderer?.({ type: "custom", customType: TURN_TIMING_ENTRY_TYPE, data: null }, { expanded: false }, plainTheme)).toBeUndefined();
+
+    // Formatting covers ms / s / min / hr, outcomes, and narrow-width bounds
+    expect(formatTurnDuration(420)).toBe("420ms");
+    expect(formatTurnDuration(18_400)).toBe("18.4s");
+    expect(formatTurnDuration(74_000)).toBe("1m 14s");
+    expect(formatTurnDuration(3_725_000)).toBe("1h 02m 05s");
+    expect(formatTurnTimingLine({ durationMs: 2_400, steps: 1, toolCalls: 0, outcome: "completed" }, 80, plainTheme)).toBe(" ✦ Brewed for 2.4s");
+    expect(formatTurnTimingLine({ durationMs: 18_400, steps: 3, toolCalls: 4, outcome: "completed" }, 80, plainTheme)).toBe(
+      " ✦ Brewed for 18.4s · 3 steps · 4 tools",
+    );
+    expect(formatTurnTimingLine({ durationMs: 6_200, steps: 2, toolCalls: 1, outcome: "aborted" }, 80, plainTheme)).toBe(
+      " ✦ Interrupted after 6.2s · 2 steps · 1 tool",
+    );
+    expect(formatTurnTimingLine({ durationMs: 1_300, steps: 1, toolCalls: 0, outcome: "error" }, 80, plainTheme)).toBe(
+      " ✦ Failed after 1.3s",
+    );
+    const narrowTiming = formatTurnTimingLine({ durationMs: 18_400, steps: 3, toolCalls: 4, outcome: "completed" }, 22, plainTheme);
+    expect(measureVisibleWidth(narrowTiming)).toBeLessThanOrEqual(22);
+
+    // Records aborted outcome and counts multi-step turns; skips recording when hasUI is false
+    await harness.emit("agent_start", { type: "agent_start" }, ctxUi);
+    await harness.emit("turn_end", { type: "turn_end", turnIndex: 0 }, ctxUi);
+    await harness.emit("turn_end", { type: "turn_end", turnIndex: 1 }, ctxUi);
+    await harness.emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] }, ctxUi);
+    const abortedRecord = harness.entries.filter((e) => e.customType === TURN_TIMING_ENTRY_TYPE).at(-1)?.data as {
+      steps: number;
+      outcome: string;
+    };
+    expect(abortedRecord).toMatchObject({ steps: 2, outcome: "aborted" });
+
+    const ctxHeadless = harness.makeCtx(repo, { hasUI: false });
+    const countBeforeHeadless = harness.entries.filter((e) => e.customType === TURN_TIMING_ENTRY_TYPE).length;
+    await harness.emit("agent_start", { type: "agent_start" }, ctxHeadless);
+    await harness.emit("agent_end", { type: "agent_end", messages: [] }, ctxHeadless);
+    expect(harness.entries.filter((e) => e.customType === TURN_TIMING_ENTRY_TYPE)).toHaveLength(countBeforeHeadless);
   });
 
   it("installs minimal TEA block wordmark startup header on UI session_start and respects narrow width bounds", async () => {
