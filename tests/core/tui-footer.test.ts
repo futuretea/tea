@@ -1,3 +1,4 @@
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import {
   type FooterThemeAdapter,
@@ -104,6 +105,43 @@ describe("tui-footer core", () => {
     expect(totals.latestCacheHitRate).toBeCloseTo(90, 1);
     expect(formatCompactTokens(84_600)).toBe("85k");
     expect(formatCompactTokens(4_250)).toBe("4.3k");
+  });
+
+  it.each([24, 80])("fits styled session names and clipped statuses in Pi's %i columns", (width) => {
+    for (const sessionName of ["\u2705", "中文", "e\u0301", "\u{1f469}\u200d\u{1f4bb}"]) {
+      const status = sessionName.repeat(100);
+      const lines = renderTeaFooterLines({
+        width, cwd: "/work", gitBranch: "main", sessionName, modelId: "model",
+        usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
+        extensionStatuses: new Map([["status", COLOR_THEME.fg("accent", status)]]),
+      }, COLOR_THEME);
+      expect(stripAnsi(lines[0]!)).toContain(sessionName);
+      expect(visibleWidth(lines[0]!)).toBe(width);
+      expect(visibleWidth(lines[2]!)).toBeLessThanOrEqual(width);
+      const graphemes = Array.from(new Intl.Segmenter().segment(status), ({ segment }) => segment);
+      const count = Math.floor((width - 1) / visibleWidth(graphemes[0]!));
+      expect(stripAnsi(lines[2]!)).toBe(`${graphemes.slice(0, count).join("")}…`);
+    }
+  });
+
+  it("keeps plain text free of terminal codes when clipping a label", () => {
+    expect(truncateAnsiToWidth("e\u0301long", 2)).toBe("e\u0301…");
+    expect(truncateAnsiToWidth("long", 2, "...")).toBe("");
+  });
+
+  it.each([16, 24, 32, 48, 80])("keeps context percentage and read-only status visible at %i columns", (width) => {
+    const lines = renderTeaFooterLines({
+      width, cwd: "/repo", gitBranch: "main",
+      usageTotals: { input: 100, output: 80, cacheRead: 0, cacheWrite: 0, cost: 0 },
+      contextUsage: { percent: 95, tokens: 190000, contextWindow: 200000 },
+      tokenRate: { active: true, tokensPerSec: 90, estimated: false, ttftMs: 20 },
+      extensionStatuses: new Map([["plan-mode", "PLAN mode: verify the changes with a long title"], ["tea-readonly", "[READONLY]"]]),
+    }, COLOR_THEME);
+    expect.soft(stripAnsi(lines[1]!)).toContain("95%");
+    expect.soft(stripAnsi(lines[1]!)).not.toContain("…");
+    expect.soft(stripAnsi(lines[2]!)).toContain("[READONLY]");
+    for (const line of lines) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(width);
   });
 
   it("renders color-coded context bar, live tok/s, model/thinking, and extension statuses without ever exceeding width", () => {

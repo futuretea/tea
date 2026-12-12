@@ -12,7 +12,7 @@ import type {
   ToolCallEvent,
   ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
 import { TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
 import { countDiffLineStats } from "../../src/extensions/compact-tools-ext.js";
@@ -2126,6 +2126,115 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     await harness.emit("session_start", { type: "session_start" }, reloadCtx);
     expect(runUserTransformers("reloaded prompt", "u1")).toBe("");
     expect(runUserTransformers("older unheaded prompt", "u2")).toBe("older unheaded prompt");
+  });
+
+  it("keeps user and thinking transforms active in Pi's single markdown registration", async () => {
+    const { DefaultResourceLoader, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+    const dir = makeTempDir("tea-sc-markdown-");
+    const loader = new DefaultResourceLoader({
+      cwd: dir, agentDir: dir, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
+      noContextFiles: true, settingsManager: SettingsManager.inMemory(),
+      extensionFactories: [(pi) => registerTeaBuiltinExtensions(pi, { TEA_HOME: dir })],
+    });
+    await loader.reload();
+    const registration = loader.getExtensions().extensions[0]?.markdownTransformer;
+    expect(registration?.messageTypes?.has("user")).toBe(true);
+    expect(registration?.messageTypes?.has("assistant-thinking")).toBe(true);
+  });
+
+  it.each(["btw:ask", "btw:new", "btw:tangent"])("keeps /%s mounted across async handle delivery and width changes", async (name) => {
+    const harness = createMockExtensionHarness({ TEA_HOME: makeTempDir("tea-sc-overlay-") });
+    const ctx = harness.makeCtx(makeTempDir("tea-sc-repo-"), { hasUI: true });
+    const views: TeaBtwOverlay[] = [];
+    let visible = false;
+    ctx.ui.custom = async (factory, options) => {
+      const component = await factory({ requestRender() {} } as never, { fg: (_: string, s: string) => s, bold: (s: string) => s } as never, {} as never, () => { visible = false; });
+      views.push(component as TeaBtwOverlay);
+      visible = true;
+      options?.onHandle?.({ hide: () => { visible = false; }, setHidden: (hidden: boolean) => { visible = !hidden; }, unfocus() {}, focus() {} } as never);
+      return undefined as never;
+    };
+    try {
+      await harness.runCommand(name, "", ctx);
+      expect.soft(visible).toBe(true);
+      const view = views[0]!;
+      view.handleInput("draft");
+      view.handleInput("\x1bw");
+      await Promise.resolve();
+      expect(views[1]?.render(76).join("\n")).toContain("draft");
+      view.handleInput("\x1b/");
+      expect.soft(visible).toBe(false);
+      await harness.runCommand("btw:clear", "", ctx);
+      expect(visible).toBe(false);
+      await harness.runCommand("btw:ask", "", ctx);
+      expect(visible).toBe(true);
+      expect(views.at(-1)?.render(76).join("\n")).not.toContain("draft");
+    } finally {
+      await harness.runCommand("btw:clear", "", ctx);
+    }
+  });
+
+  it("labels a reopened BTW thread with its own model and effort until replaced", async () => {
+    const btw = await import("../../src/core/btw/side-session.js");
+    const create = vi.spyOn(btw, "createBtwSideSession");
+    const harness = createMockExtensionHarness({ TEA_HOME: makeTempDir("tea-sc-side-model-") });
+    const model = { provider: "local", id: "one", reasoning: true };
+    const ctx = harness.makeCtx(makeTempDir("tea-sc-repo-"), { hasUI: true, model });
+    let view: TeaBtwOverlay;
+    ctx.ui.custom = async (factory, options) => {
+      view = await factory({ requestRender() {} } as never, { fg: (_: string, s: string) => s, bold: (s: string) => s } as never, {} as never, () => {}) as TeaBtwOverlay;
+      options?.onHandle?.({ setHidden() {}, focus() {} } as never);
+      return undefined as never;
+    };
+    const header = () => view.render(112)[1];
+    try {
+      harness.pi.setThinkingLevel("low");
+      await harness.runCommand("btw:new", "", ctx);
+      await create.mock.results[0]!.value;
+      expect(header()).toContain("one · low");
+      view!.handleInput("\x1b");
+      const next = harness.makeCtx(ctx.cwd, { hasUI: true, model: { ...model, id: "two" } });
+      next.ui.custom = ctx.ui.custom;
+      harness.pi.setThinkingLevel("high");
+      await harness.runCommand("btw", "", next);
+      expect.soft(header()).toContain("one · low");
+      expect(create).toHaveBeenCalledTimes(1);
+      await harness.runCommand("btw:new", "", next);
+      await create.mock.results[1]!.value;
+      expect(header()).toContain("two · high");
+    } finally {
+      create.mockRestore();
+      await harness.runCommand("btw:clear", "", ctx);
+    }
+  });
+
+  it("preserves narrow BTW controls, physical lines, code and errors", () => {
+    let busy = true;
+    const overlay = new TeaBtwOverlay({ requestRender() {} }, {
+      fg: (_color, s) => `\x1b[36m${s}\x1b[0m`, bold: (s) => s,
+    }, "readonly", {
+      onSubmit() {}, onAbortOrClose() {}, onUnfocus() {}, onToggleWidth() {},
+      getWidthMode: () => "window", getMetaLabel: () => "model-with-long-name · high", isBusy: () => busy,
+    });
+    const lines = (width: number) => overlay.render(width).map(stripAnsi);
+    for (const width of [32, 46, 76, 112]) {
+      const rows = lines(width);
+      expect.soft(rows[1]).toMatch(/BTW · read-only.*Esc stop/);
+      expect.soft(rows.join(" ")).toContain("Enter");
+      expect.soft(rows.join(" ")).toContain("Alt+/");
+    }
+    expect(lines(112)[1]).toContain("model-with-long-name · high");
+    overlay.pushStreamEvent({ kind: "user", text: "Line one\r\n第二行" });
+    overlay.pushStreamEvent({ kind: "text_delta", text: "```\n" + "x".repeat(41) + "Z\n```" });
+    expect.soft(lines(46).join("")).toContain("Z▍");
+    overlay.pushStreamEvent({ kind: "error", text: "Could not complete request.\nPlease try again after checking the connection." });
+    busy = false;
+    const output = lines(46);
+    expect.soft(output[1]).toContain("Esc close");
+    expect.soft(output.every((s) => !/[\r\n]/.test(s) && measureVisibleWidth(s) === 46)).toBe(true);
+    expect.soft(output.join("")).toContain("第二行");
+    expect.soft(output.join("")).toContain("connection.");
+    overlay.dispose();
   });
 
   it("registers Tea-native /btw commands and renders overlay matching main-session > prompt, single-line thinking, 4-state grouped tools, and turn timing", async () => {

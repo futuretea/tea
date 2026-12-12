@@ -1,6 +1,7 @@
-import type { BtwStreamEvent, BtwThreadMode } from "../../core/btw/side-session.js";
+import type { BtwExchange, BtwStreamEvent, BtwThreadMode } from "../../core/btw/side-session.js";
 import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
+import { formatTurnHeaderLines, wrapPlainLineToWidth as wrapPlainLine } from "../prompt-editor-ext.js";
 import {
   ToolTimelineGroupTracker,
   countDiffLineStats,
@@ -48,6 +49,7 @@ type BtwSpecialKey =
 
 const EXACT_SPECIAL_KEYS = new Map<string, BtwSpecialKey>([
   ["\x1b/", "alt_slash"], ["\x1bw", "alt_w"], ["\x1bW", "alt_w"], ["\x1b", "escape"],
+  ["\x1b[27;3;47~", "alt_slash"], ["\x1b[27;3;119~", "alt_w"], ["\x1b[27;3;87~", "alt_w"],
   ["\r", "enter"], ["\n", "enter"], ["\x7f", "backspace"], ["\b", "backspace"], ["\x1b[3~", "delete"],
   ["\x01", "home"], ["\x1b[H", "home"], ["\x1b[1;1H", "home"],
   ["\x05", "end"], ["\x1b[F", "end"], ["\x1b[1;1F", "end"], ["\x15", "kill_line"],
@@ -56,9 +58,8 @@ const EXACT_SPECIAL_KEYS = new Map<string, BtwSpecialKey>([
   ["\x1b[5~", "page_up"], ["\x1b[6~", "page_down"],
 ]);
 
+const KITTY_ALT_SHORTCUT = /^\x1b\[(47|119|87)(?::\d*){0,2};(?:3|67|131|195)(?::[12])?(?:;[\d:]*)?u$/;
 const KITTY_SPECIAL_PATTERNS: ReadonlyArray<readonly [RegExp, BtwSpecialKey]> = [
-  [/^\x1b\[47;3(?:[:;][^u]*)?u$/, "alt_slash"],
-  [/^\x1b\[(?:119|87);3(?:[:;][^u]*)?u$/, "alt_w"],
   [/^\x1b\[27(?:;[0-9:]+)?u$/, "escape"],
   [/^\x1b\[13(?:;1(?:[:;][^u]*)?)?u$/, "enter"],
   [/^\x1b\[127(?:;1(?:[:;][^u]*)?)?u$/, "backspace"],
@@ -68,6 +69,8 @@ const KITTY_SPECIAL_PATTERNS: ReadonlyArray<readonly [RegExp, BtwSpecialKey]> = 
 function matchSpecialKey(data: string): BtwSpecialKey | null {
   const exact = EXACT_SPECIAL_KEYS.get(data);
   if (exact) return exact;
+  const alt = KITTY_ALT_SHORTCUT.exec(data);
+  if (alt) return alt[1] === "47" ? "alt_slash" : "alt_w";
   for (const [pattern, key] of KITTY_SPECIAL_PATTERNS) {
     if (pattern.test(data)) return key;
   }
@@ -86,34 +89,6 @@ function extractInsertableText(data: string): string | null {
   return normalized.length > 0 ? normalized : null;
 }
 
-function wrapPlainLine(line: string, maxWidth: number): string[] {
-  if (maxWidth <= 1 || !line || measureVisibleWidth(line) <= maxWidth) return [line];
-  const out: string[] = [];
-  let rest = line;
-  while (rest.length > 0 && measureVisibleWidth(rest) > maxWidth) {
-    let acc = 0;
-    let fitIdx = 0;
-    let breakIdx = -1;
-    for (let i = 0; i < rest.length; ) {
-      const cp = rest.codePointAt(i);
-      if (cp === undefined) break;
-      const step = cp > 0xffff ? 2 : 1;
-      const ch = rest.slice(i, i + step);
-      const w = measureVisibleWidth(ch);
-      if (acc + w > maxWidth) break;
-      acc += w;
-      i += step;
-      fitIdx = i;
-      if (ch === " " || ch === "\t") breakIdx = i;
-    }
-    const splitAt = breakIdx > 0 ? breakIdx : Math.max(1, fitIdx);
-    out.push(rest.slice(0, splitAt).trimEnd());
-    rest = rest.slice(splitAt).replace(/^[ \t]+/, "");
-  }
-  if (rest.length > 0 || out.length === 0) out.push(rest);
-  return out;
-}
-
 function styleInlineMarkdown(line: string, theme: BtwOverlayTheme): string {
   const heading = line.match(/^(#{1,3})\s+(.+)$/);
   if (heading) return theme.bold(theme.fg("accent", heading[2] ?? line));
@@ -123,25 +98,21 @@ function styleInlineMarkdown(line: string, theme: BtwOverlayTheme): string {
 }
 
 function renderMarkdownLines(text: string, width: number, theme: BtwOverlayTheme, streaming: boolean): string[] {
-  const safeWidth = Math.max(4, width - 2);
   const out: string[] = [];
   let inCode = false;
-  const rawLines = text.split(/\r?\n/);
-
-  for (let i = 0; i < rawLines.length; i += 1) {
-    const raw = rawLines[i] ?? "";
+  for (const raw of text.replace(/\t/g, "    ").split(/\r\n?|\n/)) {
     if (raw.trim().startsWith("```")) {
       inCode = !inCode;
       continue;
     }
-    if (!raw.trim()) {
+    if (!inCode && !raw.trim()) {
       if (out.length > 0 && out[out.length - 1] !== "") out.push("");
       continue;
     }
-    const wrapped = wrapPlainLine(raw, safeWidth);
-    for (const part of wrapped) {
-      const styled = inCode ? theme.fg("muted", `  ${part}`) : theme.fg("text", styleInlineMarkdown(part, theme));
-      out.push(` ${truncateAnsiToWidth(styled, Math.max(1, width - 1))}`);
+    const prefix = inCode ? "   " : " ";
+    for (const part of wrapPlainLine(raw, Math.max(2, width - prefix.length - Number(streaming)), inCode)) {
+      const styled = inCode ? theme.fg("muted", part) : theme.fg("text", styleInlineMarkdown(part, theme));
+      out.push(`${prefix}${styled}`);
     }
   }
   if (streaming) {
@@ -153,12 +124,8 @@ function renderMarkdownLines(text: string, width: number, theme: BtwOverlayTheme
 }
 
 function renderUserLines(text: string, width: number, theme: BtwOverlayTheme, showDivider: boolean): string[] {
-  const glyph = theme.bold(theme.fg("accent", ">"));
-  const wrapped = wrapPlainLine(text, Math.max(4, width - 4));
-  const lines = wrapped.map((line, idx) =>
-    truncateAnsiToWidth(`${idx === 0 ? ` ${glyph} ` : "   "}${theme.fg("text", line)}`, width),
-  );
-  return showDivider ? [theme.fg("dim", "─".repeat(Math.max(1, width))), ...lines] : lines;
+  const lines = formatTurnHeaderLines(text.replace(/\t/g, "    "), width, theme);
+  return showDivider ? lines : lines.slice(1);
 }
 
 function sliceDraftAroundCursor(draft: string, cursorPos: number, budget: number): { before: string; after: string } {
@@ -212,9 +179,14 @@ export interface BtwOverlayCallbacks {
   readonly isBusy: () => boolean;
 }
 
+export interface BtwOverlayTui {
+  requestRender(): void;
+  readonly terminal?: { readonly rows: number };
+}
+
 export class TeaBtwOverlay {
   focused = false;
-  private readonly tui: { requestRender(): void };
+  private readonly tui: BtwOverlayTui;
   private readonly theme: BtwOverlayTheme;
   private readonly cb: BtwOverlayCallbacks;
   private readonly blocks: BtwBlock[] = [];
@@ -229,15 +201,19 @@ export class TeaBtwOverlay {
   private mode: BtwThreadMode;
 
   constructor(
-    tui: { requestRender(): void },
+    tui: BtwOverlayTui,
     theme: BtwOverlayTheme,
     mode: BtwThreadMode,
     cb: BtwOverlayCallbacks,
+    exchanges: readonly BtwExchange[] = [],
   ) {
     this.tui = tui;
     this.theme = theme;
     this.mode = mode;
     this.cb = cb;
+    for (const { user, assistant } of exchanges) {
+      this.blocks.push({ kind: "user", text: user }, { kind: "assistant", text: assistant, streaming: false });
+    }
   }
 
   setMode(mode: BtwThreadMode): void {
@@ -330,8 +306,18 @@ export class TeaBtwOverlay {
     });
   }
 
+  private discardFailedAttempt(): void {
+    let last = this.blocks.at(-1);
+    while (last?.kind === "assistant" || last?.kind === "thinking") {
+      this.blocks.pop();
+      last = this.blocks.at(-1);
+    }
+  }
+
   pushStreamEvent(ev: BtwStreamEvent): void {
-    if (ev.kind === "user" && ev.text) {
+    if (ev.kind === "retry") {
+      this.discardFailedAttempt();
+    } else if (ev.kind === "user" && ev.text) {
       this.finishStreamingBlocks();
       this.tracker.bumpEpoch();
       this.blocks.push({ kind: "user", text: ev.text });
@@ -380,9 +366,14 @@ export class TeaBtwOverlay {
     if (this.blocks.length === 0) {
       return [
         "",
-        ` ${this.theme.fg("dim", "Ask a side question without interrupting the main session.")}`,
-        ` ${this.theme.fg("dim", "Commands: /btw:ask (read-only) · /btw:new · /btw:inject · /btw:summarize · /btw:clear")}`,
-      ];
+        "Enter sends a side question.",
+        "Alt+/ switches to the main session and back.",
+        "",
+        "In the main session:",
+        "/btw:inject shares this thread.",
+        "/btw:summarize shares a summary.",
+        "/btw:clear discards the thread.",
+      ].flatMap((text) => wrapPlainLine(text, innerWidth - 2).map((part) => ` ${this.theme.fg("dim", part)}`));
     }
     const out: string[] = [];
     let prevKind: BtwBlock["kind"] | null = null;
@@ -411,7 +402,9 @@ export class TeaBtwOverlay {
       } else if (block.kind === "assistant") {
         pushBlock("assistant", renderMarkdownLines(block.text, innerWidth, this.theme, block.streaming));
       } else if (block.kind === "error") {
-        pushBlock("error", [` ${this.theme.fg("error", `● Error: ${block.text}`)}`]);
+        const lines = `● Error: ${block.text}`.replace(/\t/g, "    ").split(/\r\n?|\n/);
+        pushBlock("error", lines.flatMap((line) => wrapPlainLine(line, innerWidth - 2))
+          .map((line) => ` ${this.theme.fg("error", line)}`));
       } else if (block.kind === "timing") {
         pushBlock("timing", [formatTurnTimingLine(block.data, innerWidth, this.theme)]);
       }
@@ -505,6 +498,19 @@ export class TeaBtwOverlay {
     this.tui.requestRender();
   }
 
+  private renderHeader(width: number, scrollTag: string): string {
+    const title = ` ${this.theme.bold(this.theme.fg("accent", overlayTitle(this.mode)))}`;
+    const escape = `Esc ${this.cb.isBusy() ? "stop" : "close"}`;
+    const budget = width - measureVisibleWidth(title) - 3;
+    const hints = ["Alt+/ main · Alt+W width · ", "Alt+/ main · ", ""];
+    const action = hints.map((hint) => `${hint}${escape}${scrollTag}`)
+      .find((hint) => measureVisibleWidth(hint) <= budget) ?? escape;
+    const meta = this.cb.getMetaLabel();
+    const showMeta = meta && measureVisibleWidth(meta) + 2 + measureVisibleWidth(action) <= budget;
+    const left = showMeta ? `${title}  ${this.theme.fg("dim", meta)}` : title;
+    return alignRowWithDroppableHint(left, this.theme.fg("dim", `${action} `), width);
+  }
+
   private renderInputRow(innerWidth: number): string {
     const promptGlyph = this.theme.fg("dim", ">");
     const prefix = ` ${promptGlyph} `;
@@ -538,45 +544,39 @@ export class TeaBtwOverlay {
     this.stopBlink();
   }
 
+  private resolveHeight(full: boolean): number {
+    const rows = this.tui.terminal?.rows ?? process.stdout.rows ?? 30;
+    const available = Math.max(1, rows - (full ? 0 : 1));
+    return Math.min(available, 30, Math.max(16, Math.floor(rows * 0.74)));
+  }
+
   render(width: number): string[] {
     const outerWidth = Math.max(1, Math.floor(width));
-    const borderless = this.cb.getWidthMode() === "full" || outerWidth < 4;
+    const full = this.cb.getWidthMode() === "full";
+    const borderless = full || outerWidth < 4;
     const innerWidth = Math.max(1, outerWidth - (borderless ? 0 : 2));
-    const rows = process.stdout.rows ?? 30;
-    const dialogHeight = Math.max(16, Math.min(30, Math.floor(rows * 0.74)));
-    this.viewportHeight = Math.max(4, dialogHeight - CHROME_ROWS);
+    const frame = (text: string) => this.frameRow(text, innerWidth, borderless);
+    const input = frame(this.renderInputRow(innerWidth));
+    const dialogHeight = this.resolveHeight(full);
+    if (dialogHeight === 1) return [input];
+    const compact = dialogHeight < 16;
+    this.viewportHeight = dialogHeight - (compact ? 2 : CHROME_ROWS);
 
     const allLines = this.renderTranscriptLines(innerWidth);
     const maxScroll = Math.max(0, allLines.length - this.viewportHeight);
     this.scrollOffset = this.followTail ? maxScroll : Math.min(this.scrollOffset, maxScroll);
     if (this.scrollOffset >= maxScroll) this.followTail = true;
 
-    const visible = allLines.slice(this.scrollOffset, this.scrollOffset + this.viewportHeight);
+    const visible = Array.from({ length: this.viewportHeight }, (_, i) => frame(allLines[this.scrollOffset + i] ?? ""));
     const hiddenAbove = this.scrollOffset;
     const hiddenBelow = Math.max(0, maxScroll - this.scrollOffset);
     const scrollTag = hiddenAbove || hiddenBelow ? `  ↑${hiddenAbove} ↓${hiddenBelow}` : "";
+    const header = frame(this.renderHeader(innerWidth, scrollTag));
+    if (compact) return [header, ...visible, input];
 
-    const meta = this.cb.getMetaLabel();
-    const titleLeft = ` ${this.theme.bold(this.theme.fg("accent", overlayTitle(this.mode)))}${meta ? `  ${this.theme.fg("dim", meta)}` : ""}`;
-    const hintRight = this.theme.fg("dim", `Alt+/ focus · Alt+W width · Esc ${this.cb.isBusy() ? "stop" : "close"}${scrollTag} `);
-    const headerRow = alignRowWithDroppableHint(titleLeft, hintRight, innerWidth);
-
-    const topBorder = borderless
-      ? this.theme.fg("dim", "─".repeat(innerWidth))
-      : this.theme.fg("dim", `┌${"─".repeat(innerWidth)}┐`);
-    const rule = borderless
-      ? this.theme.fg("dim", "─".repeat(innerWidth))
-      : this.theme.fg("dim", `├${"─".repeat(innerWidth)}┤`);
-    const bottomBorder = borderless
-      ? this.theme.fg("dim", "─".repeat(innerWidth))
-      : this.theme.fg("dim", `└${"─".repeat(innerWidth)}┘`);
-
-    const lines = [topBorder, this.frameRow(headerRow, innerWidth, borderless), rule];
-    for (const line of visible) lines.push(this.frameRow(line, innerWidth, borderless));
-    for (let i = visible.length; i < this.viewportHeight; i += 1) lines.push(this.frameRow("", innerWidth, borderless));
-    lines.push(rule);
-    lines.push(this.frameRow(this.renderInputRow(innerWidth), innerWidth, borderless));
-    lines.push(bottomBorder);
-    return lines;
+    const line = "─".repeat(innerWidth);
+    const border = (left: string, right: string) => this.theme.fg("dim", borderless ? line : `${left}${line}${right}`);
+    const rule = border("├", "┤");
+    return [border("┌", "┐"), header, rule, ...visible, rule, input, border("└", "┘")];
   }
 }

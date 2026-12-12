@@ -1,5 +1,6 @@
 import {
   type AgentSession,
+  type AgentSessionEvent,
   DefaultResourceLoader,
   type ExtensionAPI,
   type ModelRuntime,
@@ -34,6 +35,7 @@ export interface BtwStreamEvent {
     | "thinking_delta"
     | "text_delta"
     | "tool"
+    | "retry"
     | "turn_end"
     | "agent_end"
     | "error";
@@ -73,6 +75,8 @@ export interface CreateBtwSideSessionOptions {
 
 export interface BtwSideSession {
   readonly mode: BtwThreadMode;
+  readonly modelId: string | undefined;
+  readonly thinkingLevel: string;
   ask(question: string): Promise<string>;
   abort(): Promise<void>;
   summarize(): Promise<string>;
@@ -193,22 +197,42 @@ interface BtwRunState {
   turnSteps: number;
   turnToolCalls: number;
   currentAnswer: string;
+  outcome: NonNullable<BtwStreamEvent["outcome"]>;
 }
 
-function readLastAssistantOutcome(
-  session: AgentSession,
-  startIndex: number,
-  fallbackAnswer: string,
-): { text: string; outcome: "completed" | "aborted" | "error" } {
-  for (let i = session.messages.length - 1; i >= startIndex; i -= 1) {
-    const m = session.messages[i] as { role?: unknown; content?: unknown; stopReason?: unknown; errorMessage?: unknown };
-    if (m?.role !== "assistant") continue;
-    const text = extractTextBlocks(m.content).trim() || fallbackAnswer.trim();
-    if (m.stopReason === "aborted") return { text, outcome: "aborted" };
-    if (m.stopReason === "error") return { text: text || String(m.errorMessage ?? "Error"), outcome: "error" };
-    return { text, outcome: "completed" };
+function resetAttempt(run: BtwRunState): void {
+  run.currentAnswer = "";
+  run.outcome = "aborted";
+}
+
+function handleBtwMessage(
+  ev: Extract<AgentSessionEvent, { type: "message_start" | "message_update" | "message_end" }>,
+  run: BtwRunState,
+  onEvent?: (event: BtwStreamEvent) => void,
+): void {
+  if (ev.message.role !== "assistant") return;
+  if (ev.type === "message_start") {
+    resetAttempt(run);
+  } else if (ev.type === "message_update") {
+    const delta = ev.assistantMessageEvent;
+    if (delta.type === "text_delta") run.currentAnswer += delta.delta;
+    if (delta.type === "text_delta" || delta.type === "thinking_delta") {
+      onEvent?.({ kind: delta.type, text: delta.delta });
+    }
+  } else {
+    const { content, stopReason, errorMessage } = ev.message;
+    const text = extractTextBlocks(content);
+    if (text.startsWith(run.currentAnswer) && text.length > run.currentAnswer.length) {
+      onEvent?.({ kind: "text_delta", text: text.slice(run.currentAnswer.length) });
+    }
+    run.currentAnswer = text.trim() || run.currentAnswer.trim();
+    if (stopReason === "error" || stopReason === "length") {
+      run.currentAnswer = stopReason === "length" ? "Response truncated at the model's output limit." : errorMessage ?? "Error";
+      run.outcome = "error";
+    } else if (stopReason === "stop") {
+      run.outcome = "completed";
+    }
   }
-  return { text: fallbackAnswer.trim(), outcome: "completed" };
 }
 
 function subscribeBtwSessionEvents(
@@ -218,14 +242,13 @@ function subscribeBtwSessionEvents(
 ): () => void {
   return session.subscribe((ev) => {
     if (run.disposed) return;
-    if (ev.type === "message_update") {
-      const ae = (ev as { assistantMessageEvent?: { type?: unknown; delta?: unknown } }).assistantMessageEvent;
-      if (ae?.type === "text_delta" && typeof ae.delta === "string") {
-        run.currentAnswer += ae.delta;
-        if (!run.suppressEvents) onEvent?.({ kind: "text_delta", text: ae.delta });
-      } else if (ae?.type === "thinking_delta" && typeof ae.delta === "string" && !run.suppressEvents) {
-        onEvent?.({ kind: "thinking_delta", text: ae.delta });
-      }
+    if (ev.type === "message_start" || ev.type === "message_update" || ev.type === "message_end") {
+      handleBtwMessage(ev, run, run.suppressEvents ? undefined : onEvent);
+      return;
+    }
+    if (ev.type === "auto_retry_start") {
+      resetAttempt(run);
+      if (!run.suppressEvents) onEvent?.({ kind: "retry" });
       return;
     }
     if (run.suppressEvents) return;
@@ -251,38 +274,31 @@ async function runBtwAskTurn(
   trimmed: string,
   onEvent?: (event: BtwStreamEvent) => void,
 ): Promise<string> {
-  const turnStartMsgCount = session.messages.length;
   run.busy = true;
-  run.suppressEvents = false;
   run.turnStartedAt = Date.now();
   run.turnSteps = 0;
   run.turnToolCalls = 0;
-  run.currentAnswer = "";
+  resetAttempt(run);
   onEvent?.({ kind: "user", text: trimmed });
   try {
     await session.prompt(trimmed, { expandPromptTemplates: false });
-    const { text, outcome } = readLastAssistantOutcome(session, turnStartMsgCount, run.currentAnswer);
+    const { currentAnswer: text, outcome } = run;
     if (outcome === "completed" && text) exchanges.push({ user: trimmed, assistant: text });
-    onEvent?.({
-      kind: "agent_end",
-      durationMs: Math.max(0, Date.now() - run.turnStartedAt),
-      steps: Math.max(1, run.turnSteps),
-      toolCalls: run.turnToolCalls,
-      outcome,
-    });
+    if (outcome === "error") onEvent?.({ kind: "error", text });
     return text;
   } catch (err) {
+    run.outcome = "error";
     onEvent?.({ kind: "error", text: err instanceof Error ? err.message : String(err) });
-    onEvent?.({
-      kind: "agent_end",
-      durationMs: Math.max(0, Date.now() - run.turnStartedAt),
-      steps: Math.max(1, run.turnSteps),
-      toolCalls: run.turnToolCalls,
-      outcome: "error",
-    });
     return "";
   } finally {
     run.busy = false;
+    onEvent?.({
+      kind: "agent_end",
+      durationMs: Math.max(0, Date.now() - run.turnStartedAt),
+      steps: Math.max(1, run.turnSteps),
+      toolCalls: run.turnToolCalls,
+      outcome: run.outcome,
+    });
   }
 }
 
@@ -300,11 +316,14 @@ function buildBtwSessionHandle(
     turnSteps: 0,
     turnToolCalls: 0,
     currentAnswer: "",
+    outcome: "aborted",
   };
   const unsub = subscribeBtwSessionEvents(session, run, onEvent);
 
   return {
     mode,
+    get modelId() { return session.model?.id; },
+    get thinkingLevel() { return session.thinkingLevel; },
     isBusy: () => run.busy,
     getExchanges: () => [...exchanges],
     getActiveToolNames: () => session.getActiveToolNames(),
@@ -320,13 +339,14 @@ function buildBtwSessionHandle(
     async summarize(): Promise<string> {
       if (exchanges.length === 0 || run.disposed) return "";
       if (run.busy) throw new Error("BTW side session is already processing a turn.");
-      const startIndex = session.messages.length;
       run.busy = true;
       run.suppressEvents = true;
-      run.currentAnswer = "";
+      resetAttempt(run);
       try {
         await session.prompt(BTW_SUMMARIZE_PROMPT, { expandPromptTemplates: false });
-        return readLastAssistantOutcome(session, startIndex, run.currentAnswer).text;
+        if (run.outcome === "error") throw new Error(`BTW summary failed: ${run.currentAnswer}`);
+        if (run.outcome === "aborted") throw new Error("BTW summary cancelled.");
+        return run.currentAnswer;
       } finally {
         run.suppressEvents = false;
         run.busy = false;

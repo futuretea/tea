@@ -1,4 +1,4 @@
-import { CustomEditor, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, type ExtensionAPI, type ExtensionContext, type MarkdownTransformer } from "@earendil-works/pi-coding-agent";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 
 const MIN_GUTTER_RENDER_WIDTH = 8;
@@ -13,31 +13,30 @@ interface PromptUiTheme {
   bold(text: string): string;
 }
 
-function wrapPlainLineToWidth(line: string, maxWidth: number): string[] {
-  if (maxWidth <= 1 || !line || measureVisibleWidth(line) <= maxWidth) return [line];
+export function wrapPlainLineToWidth(line: string, maxWidth: number, preserveSpaces = false): string[] {
+  if (maxWidth <= 1 || measureVisibleWidth(line) <= maxWidth) return [line];
   const out: string[] = [];
   let rest = line;
-  while (rest.length > 0 && measureVisibleWidth(rest) > maxWidth) {
-    let acc = 0;
-    let fitIdx = 0;
-    let breakIdx = -1;
-    for (let i = 0; i < rest.length; ) {
-      const cp = rest.codePointAt(i);
-      if (cp === undefined) break;
-      const step = cp > 0xffff ? 2 : 1;
-      const ch = rest.slice(i, i + step);
-      const w = measureVisibleWidth(ch);
-      if (acc + w > maxWidth) break;
-      acc += w;
-      i += step;
-      fitIdx = i;
-      if (ch === " " || ch === "\t") breakIdx = i;
+  while (rest) {
+    let width = 0;
+    let fit = 0;
+    let lastSpace = 0;
+    for (const ch of rest) {
+      width += measureVisibleWidth(ch);
+      if (width > maxWidth) break;
+      fit += ch.length;
+      if (ch === " " || ch === "\t") lastSpace = fit;
     }
-    const splitAt = breakIdx > 0 ? breakIdx : Math.max(1, fitIdx);
-    out.push(rest.slice(0, splitAt).trimEnd());
-    rest = rest.slice(splitAt).replace(/^[ \t]+/, "");
+    if (fit === rest.length) {
+      out.push(rest);
+      break;
+    }
+    const split = preserveSpaces ? fit : lastSpace || fit;
+    const part = rest.slice(0, split);
+    out.push(preserveSpaces ? part : part.trimEnd());
+    rest = rest.slice(split);
+    if (!preserveSpaces) rest = rest.replace(/^[ \t]+/, "");
   }
-  if (rest.length > 0 || out.length === 0) out.push(rest);
   return out;
 }
 
@@ -65,56 +64,31 @@ function parseTurnHeaderData(raw: unknown): TeaTurnHeaderData | undefined {
   return typeof text === "string" && text.trim().length > 0 ? { text } : undefined;
 }
 
-function extractUserEntryText(entry: unknown): string {
-  const msg = (entry as { message?: { role?: unknown; content?: unknown } } | undefined)?.message;
-  if (msg?.role !== "user") return "";
-  if (typeof msg.content === "string") return msg.content;
-  if (!Array.isArray(msg.content)) return "";
-  return msg.content
-    .filter((b): b is { type: string; text?: unknown } => Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "text"))
-    .map((b) => (typeof b.text === "string" ? b.text : ""))
-    .join("\n");
+function matchesHeader(content: string | readonly { type: string; text?: string }[], header: TeaTurnHeaderData): boolean {
+  const text = typeof content === "string" ? content : content.map((part) => part.type === "text" ? part.text : "").join("");
+  return text === header.text;
 }
 
-function matchesHeaderText(candidate: string, headerText: string): boolean {
-  const normCandidate = candidate.trim();
-  const normHeader = headerText.trim();
-  if (!normHeader) return false;
-  return normCandidate === normHeader || normCandidate.startsWith(`${normHeader}\n\n`);
-}
-
-function collectSuppressedUserEntryIds(ctx: ExtensionContext): Set<string> {
-  const ids = new Set<string>();
-  try {
-    const entries = ctx.sessionManager.getEntries() as ReadonlyArray<{
-      id?: string;
-      type?: string;
-      customType?: string;
-      data?: unknown;
-      message?: { role?: string; content?: unknown };
-    }>;
-    let pendingHeaderText: string | null = null;
-    for (const entry of entries) {
-      if (entry.type === "custom" && entry.customType === TURN_HEADER_ENTRY_TYPE) {
-        pendingHeaderText = parseTurnHeaderData(entry.data)?.text ?? null;
-        continue;
+function indexTurnHeaders(session: ExtensionContext["sessionManager"]) {
+  const paired = new Set<string>();
+  let pending: { id: string; data: TeaTurnHeaderData } | undefined;
+  for (const entry of session.buildContextEntries?.() ?? session.getEntries()) {
+    if (entry.type === "custom" && entry.customType === TURN_HEADER_ENTRY_TYPE) {
+      const data = parseTurnHeaderData(entry.data);
+      pending = data && { id: entry.id, data };
+    } else if (entry.type === "message") {
+      // Pi flushes queued notices and shell output before the run's starting user message.
+      if (entry.message.role === "system" || entry.message.role === "bashExecution") continue;
+      if (pending && entry.message.role === "user" && matchesHeader(entry.message.content, pending.data)) {
+        paired.add(pending.id);
+        paired.add(entry.id);
       }
-      if (entry.type === "message") {
-        if (entry.message?.role === "user" && pendingHeaderText !== null) {
-          const text = extractUserEntryText(entry);
-          if (entry.id && matchesHeaderText(text, pendingHeaderText)) {
-            ids.add(entry.id);
-          }
-          pendingHeaderText = null;
-        } else if (entry.message?.role && entry.message.role !== "system") {
-          pendingHeaderText = null;
-        }
-      }
+      pending = undefined;
+    } else if (entry.type === "branch_summary") {
+      pending = undefined;
     }
-  } catch {
-    return ids;
   }
-  return ids;
+  return { leaf: session.getLeafId?.(), paired };
 }
 
 type CustomEditorConstructorArgs = ConstructorParameters<typeof CustomEditor>;
@@ -225,64 +199,76 @@ function installPromptEditor(ctx: ExtensionContext): void {
   ui.setEditorComponent((tui, editorTheme, keybindings) => new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme));
 }
 
-function shouldSuppressUserMarkdown(
-  markdown: string,
-  messageId: string | undefined,
-  suppressedEntryIds: ReadonlySet<string>,
-  suppressedLiveTexts: ReadonlySet<string>,
-): boolean {
-  if (messageId) return suppressedEntryIds.has(messageId);
-  for (const headerText of suppressedLiveTexts) {
-    if (matchesHeaderText(markdown, headerText)) return true;
-  }
-  return false;
+export function registerPromptEditorExtension(pi: ExtensionAPI): void {
+  pi.on("session_start", (_event, ctx) => installPromptEditor(ctx));
 }
 
-export function registerPromptEditorExtension(pi: ExtensionAPI): void {
-  const suppressedEntryIds = new Set<string>();
-  const suppressedLiveTexts = new Set<string>();
+function registerHeaderHistory(pi: ExtensionAPI, getPending: () => TeaTurnHeaderData | undefined) {
+  let session: ExtensionContext["sessionManager"] | undefined;
+  let index: ReturnType<typeof indexTurnHeaders> | undefined;
+
+  function isPaired(id: string): boolean {
+    if (!session) return false;
+    if (!index || index.leaf !== session.getLeafId?.()) index = indexTurnHeaders(session);
+    return index.paired.has(id);
+  }
 
   pi.on("session_start", (_event, ctx) => {
-    installPromptEditor(ctx);
-    suppressedLiveTexts.clear();
-    suppressedEntryIds.clear();
-    for (const id of collectSuppressedUserEntryIds(ctx)) suppressedEntryIds.add(id);
+    session = ctx.sessionManager;
+    index = undefined;
   });
-
   pi.on("session_shutdown", () => {
-    suppressedLiveTexts.clear();
-    suppressedEntryIds.clear();
+    session = undefined;
+    index = undefined;
   });
+  pi.registerEntryRenderer?.<TeaTurnHeaderData>(TURN_HEADER_ENTRY_TYPE, (entry, _options, theme) => {
+    const parsed = parseTurnHeaderData(entry.data);
+    const visible = () => entry.data === getPending() || !entry.id || isPaired(entry.id);
+    if (!parsed || (session && !visible())) return undefined;
+    return {
+      render: (width: number) => visible() ? formatTurnHeaderLines(parsed.text, width, theme as unknown as PromptUiTheme) : [],
+      invalidate() {},
+    };
+  });
+  return isPaired;
+}
 
+export function registerTurnHeaders(pi: ExtensionAPI, transformThinking: MarkdownTransformer): void {
+  let pending: TeaTurnHeaderData | undefined;
+  const isPaired = registerHeaderHistory(pi, () => pending);
+
+  // Pi snapshots the transformer for each live user component, before Markdown is rendered.
+  function bindMarkdown(hideLive: (markdown: string) => boolean = () => false) {
+    pi.registerMarkdownTransformer?.((markdown, context) => {
+      if (context.messageType !== "user") return transformThinking(markdown, context);
+      const paired = context.messageId ? isPaired(context.messageId) : hideLive(markdown);
+      return paired ? "" : markdown;
+    }, { messageTypes: ["user", "assistant-thinking"] });
+  }
+
+  bindMarkdown();
+  pi.on("session_shutdown", () => {
+    pending = undefined;
+    bindMarkdown();
+  });
   pi.on("before_agent_start", (event, ctx) => {
-    const prompt = "prompt" in event && typeof event.prompt === "string" ? event.prompt : "";
+    pending = undefined;
+    const prompt = "prompt" in event ? event.prompt : "";
     const trimmed = prompt.trim();
-    if (!ctx.hasUI || !trimmed || trimmed.startsWith("<skill ")) return undefined;
-    pi.appendEntry<TeaTurnHeaderData>(TURN_HEADER_ENTRY_TYPE, { text: prompt });
-    suppressedLiveTexts.add(trimmed);
-    return undefined;
+    if (!ctx.hasUI || !trimmed || trimmed.startsWith("<skill ")) return bindMarkdown();
+    const header = { text: prompt };
+    pending = header;
+    pi.appendEntry(TURN_HEADER_ENTRY_TYPE, header);
+    bindMarkdown((markdown) => matchesHeader(markdown, header));
   });
-
-  if (typeof pi.registerEntryRenderer === "function") {
-    pi.registerEntryRenderer<TeaTurnHeaderData>(TURN_HEADER_ENTRY_TYPE, (entry, _options, theme) => {
-      const parsed = parseTurnHeaderData(entry.data);
-      if (!parsed) return undefined;
-      return {
-        render: (width: number) => formatTurnHeaderLines(parsed.text, width, theme as unknown as PromptUiTheme),
-        invalidate() {},
-      };
-    });
-  }
-
-  if (typeof pi.registerMarkdownTransformer === "function") {
-    pi.registerMarkdownTransformer(
-      (markdown, context) => {
-        if (context.messageType !== "user") return markdown;
-        return shouldSuppressUserMarkdown(markdown, context.messageId, suppressedEntryIds, suppressedLiveTexts)
-          ? ""
-          : markdown;
-      },
-      { messageTypes: ["user"] },
-    );
-  }
+  pi.on("message_start", ({ message }) => {
+    if (!pending || message.role !== "user") return;
+    const paired = matchesHeader(message.content, pending);
+    bindMarkdown(() => paired);
+  });
+  pi.on("message_end", ({ message }) => {
+    if (message.role !== "user" || !pending) return;
+    pending = undefined;
+    bindMarkdown();
+  });
 }

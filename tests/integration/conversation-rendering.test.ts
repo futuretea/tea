@@ -1,0 +1,348 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  type ExtensionRunner,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, expect, it } from "vitest";
+import { registerCompactToolsExtension } from "../../src/extensions/compact-tools-ext.js";
+
+const cleanup: Array<() => void> = [];
+afterEach(() => {
+  for (const fn of cleanup.splice(0).reverse()) fn();
+});
+
+async function setup(sendNotice = false) {
+  const dir = mkdtempSync(join(tmpdir(), "tea-conversation-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const settingsManager = SettingsManager.inMemory();
+  const sessionManager = SessionManager.inMemory(dir);
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: dir, agentDir: dir, settingsManager, noExtensions: true, noSkills: true,
+    noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    extensionFactories: [(pi) => {
+      registerCompactToolsExtension(pi);
+      if (sendNotice) pi.on("before_agent_start", () => {
+        pi.sendMessage({ customType: "notice", content: "Starting", display: true }, { triggerTurn: false });
+      });
+    }],
+  });
+  await resourceLoader.reload();
+  const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
+  const model = modelRuntime.getModels()[0]!;
+  const { session } = await createAgentSession({
+    cwd: dir, agentDir: dir, sessionManager, settingsManager, resourceLoader, modelRuntime, model, noTools: "all",
+  });
+  cleanup.push(() => session.dispose());
+  const start = () => session.bindExtensions({ mode: "tui", uiContext: session.extensionRunner.createContext().ui });
+  return { session, sessionManager, start, model };
+}
+
+function userRow(runner: ExtensionRunner, content: string | { type: string; text?: string }[], messageId?: string) {
+  const text = typeof content === "string" ? content : content.map((part) => part.type === "text" ? part.text : "").join("");
+  const transforms = runner.getMarkdownTransformers();
+  return (availableWidth: number) => transforms.reduce((md, transform) =>
+    transform(md, { messageType: "user", isStreaming: false, availableWidth, messageId }), text);
+}
+
+it.each([false, true])("keeps prompts and queued messages visible on redraw and reload (startup notice: %s)", async (notice) => {
+  const { session, sessionManager, start, model } = await setup(notice);
+  await session.modelRuntime.setRuntimeApiKey(model.provider, "offline");
+  const prompt = "Continue";
+  const followUp = `${prompt}\n\nInclude examples`;
+  const live: ReturnType<typeof userRow>[] = [];
+  const headers: Array<() => readonly string[]> = [];
+  session.subscribe((event) => {
+    if (event.type === "entry_appended" && event.entry.type === "custom" && event.entry.customType === "tea-turn-header") {
+      const render = session.extensionRunner.getEntryRenderer("tea-turn-header")!;
+      const component = render(event.entry, {} as never, theme as never)!;
+      headers.push(() => component.render(80));
+    }
+    if (event.type !== "message_start" || event.message.role !== "user") return;
+    live.push(userRow(session.extensionRunner, event.message.content));
+  });
+  let first = true;
+  session.agent.streamFunction = () => {
+    const message = {
+      role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      content: [{ type: "text", text: "Done" }], stopReason: "stop",
+    };
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "start", partial: { ...message, content: [] } };
+        if (first) {
+          first = false;
+          await session.steer(prompt);
+          await session.followUp(followUp);
+        }
+        yield { type: "done", reason: "stop", message };
+      },
+      result: async () => message,
+    } as never;
+  };
+  await start();
+  const rebuild = () => sessionManager.buildContextEntries().flatMap((entry) => {
+    if (entry.type !== "message" || entry.message.role !== "user") return [];
+    return [userRow(session.extensionRunner, entry.message.content, entry.id)];
+  });
+  await session.prompt(prompt);
+  expect.soft(rebuild().map((render) => render(80))).toEqual(["", prompt, followUp]);
+  await session.prompt(prompt);
+  const entries = sessionManager.buildContextEntries();
+  const ids = entries.filter((e) => e.type === "message" && e.message.role === "user").map((e) => e.id);
+  expect(entries.filter((e) => e.type === "custom" && e.customType === "tea-turn-header")).toHaveLength(2);
+  expect(entries.filter((e) => e.type === "custom_message" && e.customType === "notice")).toHaveLength(notice ? 2 : 0);
+  expect.soft(headers.map((render) => render().at(-1))).toEqual([" > Continue", " > Continue"]);
+  expect(ids).toHaveLength(4);
+  const expected = ["", prompt, followUp, ""];
+  for (const width of [80, 30, 80]) expect.soft(live.map((render) => render(width))).toEqual(expected);
+  expect.soft(rebuild().map((render) => render(80))).toEqual(expected);
+  const [transform] = session.extensionRunner.getMarkdownTransformers();
+  expect(transform!("Checking", { messageType: "assistant-thinking", isStreaming: false, availableWidth: 80 })).toContain("Thought");
+  let restored: typeof live = [];
+  await session.reload({ beforeSessionStart: () => { restored = rebuild(); } });
+  expect(restored.map((render) => render(40))).toEqual(expected);
+  sessionManager.appendCompaction("Earlier turns", ids[3]!, 100);
+  expect(rebuild().map((render) => render(40))).toEqual([prompt]);
+});
+
+const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text };
+
+it("hides abandoned turn headers when editing an earlier user message in the tree", async () => {
+  const { session, sessionManager, start } = await setup();
+  const prompt = "Original";
+  sessionManager.appendCustomEntry("tea-turn-header", { text: prompt });
+  const id = sessionManager.appendMessage({ role: "user", content: prompt, timestamp: Date.now() });
+  await start();
+  const runner = session.extensionRunner;
+  const render = runner.getEntryRenderer("tea-turn-header")!;
+  const headers = () => sessionManager.buildContextEntries().flatMap((entry) =>
+    entry.type === "custom" ? render(entry, {} as never, theme as never)?.render(50) ?? [] : [],
+  ).filter((line) => line.includes(">"));
+  expect(headers()).toEqual([" > Original"]);
+  expect(await session.navigateTree(id)).toMatchObject({ editorText: prompt, cancelled: false });
+  expect.soft(headers()).toEqual([]);
+  await runner.emitBeforeAgentStart({ messageType: "user", prompt: "Edited" }, { cwd: sessionManager.getCwd() });
+  expect(headers()).toEqual([" > Edited"]);
+  const user = { role: "user" as const, content: "Edited", timestamp: Date.now() };
+  await runner.emit({ type: "message_start", message: user });
+  const live = userRow(runner, "Already transformed Markdown");
+  await runner.emitMessageEnd({ type: "message_end", message: user });
+  sessionManager.appendMessage(user);
+  expect.soft(headers()).toEqual([" > Edited"]);
+  expect.soft(live(50)).toBe("");
+  expect(userRow(runner, "Already transformed Markdown", sessionManager.getLeafId()!)(50)).toBe("");
+  const restored: Array<() => readonly string[]> = [];
+  await session.reload({ beforeSessionStart: () => {
+    const render = session.extensionRunner.getEntryRenderer("tea-turn-header")!;
+    for (const entry of sessionManager.buildContextEntries()) {
+      if (entry.type !== "custom") continue;
+      const component = render(entry, {} as never, theme as never);
+      if (component) restored.push(() => component.render(50));
+    }
+  } });
+  expect(restored.flatMap((render) => render()).filter((line) => line.includes(">"))).toEqual([" > Edited"]);
+});
+
+it("does not lose a second paragraph to an abandoned header across a custom turn", async () => {
+  const { session, sessionManager, start } = await setup();
+  const prompt = "Continue";
+  sessionManager.appendCustomEntry("tea-turn-header", { text: prompt });
+  const id = sessionManager.appendMessage({ role: "user", content: prompt, timestamp: Date.now() });
+  await start();
+  expect(await session.navigateTree(id)).toMatchObject({ editorText: prompt, cancelled: false });
+  sessionManager.appendCustomMessageEntry("independent", "Starting", true);
+  const text = `${prompt}\n\nInclude examples`;
+  const userId = sessionManager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+  await session.reload();
+  const runner = session.extensionRunner;
+  const render = runner.getEntryRenderer("tea-turn-header")!;
+  const headers = sessionManager.buildContextEntries().flatMap((entry) =>
+    entry.type === "custom" ? render(entry, {} as never, theme as never)?.render(50) ?? [] : [],
+  );
+  expect.soft(headers).toEqual([]);
+  expect(userRow(runner, text, userId)(50)).toBe(text);
+});
+
+function beginRead(runner: ExtensionRunner, id: string) {
+  const renderer = runner.resolveToolRenderers("read", () => undefined)!;
+  const args = { path: `${id}.ts` };
+  const ctx = {
+    toolCallId: id, args, state: {}, outputPad: 1, isPartial: true, expanded: false, isError: false,
+    invalidate() { component = renderer.renderCall!(args, theme as never, ctx as never); },
+  };
+  let component = renderer.renderCall!(args, theme as never, ctx as never);
+  return {
+    finish(isError: boolean) {
+      ctx.isPartial = false;
+      ctx.isError = isError;
+      component = renderer.renderCall!(args, theme as never, ctx as never);
+      renderer.renderResult!({ content: [], details: undefined }, ctx, theme as never, ctx as never);
+    },
+    render: () => component.render(80).join("\n"),
+  };
+}
+
+function toolRow(runner: ExtensionRunner, id: string, isError = false) {
+  const row = beginRead(runner, id);
+  row.finish(isError);
+  return row.render;
+}
+
+it("keeps an intervening failure in order when multiple calls precede their results", async () => {
+  const { session, start } = await setup();
+  await start();
+  const rows = ["a", "b", "c"].map((id) => beginRead(session.extensionRunner, id));
+  rows.forEach((row, i) => row.finish(i === 1));
+  expect(rows.map((row) => row.render()).filter(Boolean).join("\n").split("\n")).toEqual([
+    expect.stringContaining("1 file (a.ts)"), expect.stringContaining("(b.ts) failed"), expect.stringContaining("1 file (c.ts)"),
+  ]);
+});
+
+it("does not move reads across independently rendered tools in a batch, live or restored", async () => {
+  const { session, sessionManager, start } = await setup();
+  await start();
+  const calls = ["read", "subagent", "read", "plan_mode_question", "read"].map((name, i) => ({
+    type: "toolCall", name, id: String(i), arguments: { path: `${i}.ts` },
+  }));
+  const replay = () => {
+    const runner = session.extensionRunner;
+    const renderers = calls.map(({ name, id }) => {
+      if (name === "read") return toolRow(runner, id);
+      const base = { renderResult: () => ({ render: () => [name], invalidate() {} }) };
+      expect(runner.resolveToolRenderers(name, () => base)).toBe(base);
+      return () => name;
+    });
+    return () => renderers.map((render) => render());
+  };
+  const expected = [expect.stringContaining("(0.ts)"), "subagent", expect.stringContaining("(2.ts)"),
+    "plan_mode_question", expect.stringContaining("(4.ts)")];
+  expect.soft(replay()()).toEqual(expected);
+  sessionManager.appendMessage({ role: "assistant", content: calls, stopReason: "toolUse" } as never);
+  let restored: ReturnType<typeof replay>;
+  await session.reload({ beforeSessionStart: () => { restored = replay(); } });
+  expect(restored!()).toEqual(expected);
+  expect(replay()()).toEqual(expected);
+});
+
+it("keeps compact tool groups in their turns during startup, reload and tree navigation", async () => {
+  const { session, sessionManager, start } = await setup();
+  function read(id: string, isError = false) {
+    sessionManager.appendMessage({ role: "assistant", stopReason: "toolUse", content: [
+      { type: "toolCall", name: "read", id, arguments: { path: `${id}.ts` } },
+    ] } as never);
+    return sessionManager.appendMessage({ role: "toolResult", toolName: "read", toolCallId: id, content: [], timestamp: Date.now(), isError });
+  }
+  sessionManager.appendMessage({ role: "user", content: "First", timestamp: Date.now() });
+  read("a");
+  const branch = read("b");
+  sessionManager.appendMessage({ role: "user", content: "Second", timestamp: Date.now() });
+  read("c", true);
+  sessionManager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Trying again" }] } as never);
+  read("d");
+  sessionManager.appendMessage({ role: "assistant", content: [{ type: "thinking", thinking: "Check" }] } as never);
+  read("e");
+  const replay = () => ["a", "b", "c", "d", "e"].map((id) => toolRow(session.extensionRunner, id, id === "c"));
+  const expected = ["", expect.stringContaining("2 files (a.ts, b.ts)"), expect.stringContaining("(c.ts) failed"),
+    expect.stringContaining("1 file (d.ts)"), expect.stringContaining("1 file (e.ts)")];
+  await start();
+  expect.soft(replay().map((render) => render())).toEqual(expected);
+  let restored: ReturnType<typeof replay> = [];
+  await session.reload({ beforeSessionStart: () => { restored = replay(); } });
+  expect.soft(restored.map((render) => render())).toEqual(expected);
+  const oldLeafId = sessionManager.getLeafId();
+  sessionManager.branch(branch);
+  read("branch");
+  await session.extensionRunner.emit({ type: "session_tree", newLeafId: sessionManager.getLeafId(), oldLeafId });
+  const branchRows = ["a", "b", "branch"].map((id) => toolRow(session.extensionRunner, id));
+  expect(branchRows.map((render) => render())).toEqual(["", "", expect.stringContaining("3 files (a.ts, b.ts, branch.ts)")]);
+});
+
+it("drops compacted calls when Pi recreates retained components without a session_compact event", async () => {
+  const { session, sessionManager, start } = await setup();
+  const entries = ["a", "b"].map((id) => sessionManager.appendMessage({
+    role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", name: "read", id, arguments: { path: `${id}.ts` } }],
+  } as never));
+  await start();
+  const runner = session.extensionRunner;
+  toolRow(runner, "a");
+  expect(toolRow(runner, "b")()).toContain("2 files (a.ts, b.ts)");
+  sessionManager.appendCompaction("Summary", entries[1]!, 100);
+  sessionManager.appendCustomEntry("after-compaction");
+  const retained = toolRow(runner, "b");
+  await Promise.resolve();
+  expect(retained()).toContain("1 file (b.ts)");
+});
+
+it.each([
+  ["text", false], ["thinking", false], ["text", true], ["thinking", true],
+] as const)("groups adjacent reads consistently for %s (tool first: %s)", async (kind, toolFirst) => {
+  const { session, sessionManager, start } = await setup();
+  await start();
+  const runner = session.extensionRunner;
+  const calls = ["a", "b", "c"].map((id) => ({ type: "toolCall", name: "read", id, arguments: { path: `${id}.ts` } }));
+  const narration = kind === "text" ? { type: kind, text: "Check" } : { type: kind, thinking: "Check" };
+  const live = [];
+  for (const call of calls) {
+    const content = call.id !== "b" ? [call] : toolFirst ? [call, narration] : [narration, call];
+    const message = { role: "assistant", content, stopReason: "toolUse" } as never;
+    await runner.emit({ type: "message_start", message: { role: "assistant", content: [] } as never });
+    let row;
+    if (call.id === "b") {
+      if (toolFirst) {
+        const partial = { role: "assistant", content: [call] } as never;
+        await runner.emit({ type: "message_update", message: partial, assistantMessageEvent: {
+          type: "toolcall_start", contentIndex: 0, partial,
+        } });
+        row = beginRead(runner, call.id);
+      }
+      await runner.emit({ type: "message_update", message, assistantMessageEvent: {
+        type: `${kind}_start`, contentIndex: toolFirst ? 1 : 0, partial: message,
+      } });
+    }
+    row ??= beginRead(runner, call.id);
+    live.push(row.render);
+    await runner.emitMessageEnd({ type: "message_end", message });
+    sessionManager.appendMessage(message);
+    row.finish(false);
+  }
+  const expected = [expect.stringContaining("1 file (a.ts)"), "", expect.stringContaining("2 files (b.ts, c.ts)")];
+  expect(live.map((render) => render())).toEqual(expected);
+  await session.reload();
+  const restored = calls.map((call) => toolRow(session.extensionRunner, call.id));
+  expect(restored.map((render) => render())).toEqual(expected);
+});
+
+it("redisplays hidden calls when switching to verbose while another call is running", async () => {
+  const { session, start } = await setup();
+  await start();
+  const runner = session.extensionRunner;
+  const first = toolRow(runner, "first");
+  const second = beginRead(runner, "second");
+  await Promise.resolve();
+  expect(first()).toBe("");
+  await runner.getCommand("tools")!.handler("verbose", runner.createCommandContext());
+  second.finish(false);
+  expect(first()).toContain("first.ts");
+  expect(second.render()).toContain("second.ts");
+  await runner.getCommand("tools")!.handler("compact", runner.createCommandContext());
+  expect(first()).toBe("");
+  expect(second.render()).toContain("2 files (first.ts, second.ts)");
+});
+
+it("starts a new compact tool group for a queued user without a new agent_start", async () => {
+  const { session, start } = await setup();
+  await start();
+  const runner = session.extensionRunner;
+  const first = toolRow(runner, "first");
+  await runner.emit({ type: "message_start", message: { role: "user", content: "Queued", timestamp: Date.now() } });
+  const queued = toolRow(runner, "queued");
+  expect(first()).toContain("1 file (first.ts)");
+  expect(queued()).toContain("1 file (queued.ts)");
+});

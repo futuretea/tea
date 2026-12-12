@@ -7,19 +7,17 @@ import {
 } from "../../core/btw/side-session.js";
 import { resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers.js";
 import { readSessionReadonlyMode } from "../subagent-ext.js";
-import { type BtwOverlayTheme, TeaBtwOverlay } from "./overlay.js";
+import { type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOverlay } from "./overlay.js";
 
 interface OverlayHandleLike {
   focus(): void;
-  unfocus(): void;
   isFocused(): boolean;
   setHidden(hidden: boolean): void;
-  hide(): void;
 }
 
 interface UiWithOverlay {
   custom?: <T>(
-    factory: (tui: { requestRender(): void }, theme: BtwOverlayTheme, keybindings: unknown, done: (v: T) => void) => TeaBtwOverlay,
+    factory: (tui: BtwOverlayTui, theme: BtwOverlayTheme, keybindings: unknown, done: (v: T) => void) => TeaBtwOverlay,
     options?: {
       overlay?: boolean;
       overlayOptions?: () => Record<string, unknown>;
@@ -43,6 +41,7 @@ interface PendingSessionEntry {
 interface BtwController {
   session: BtwSideSession | null;
   pendingSession: PendingSessionEntry | null;
+  pendingQuestion: Promise<BtwSideSession> | null;
   sessionGen: number;
   overlay: TeaBtwOverlay | null;
   handle: OverlayHandleLike | null;
@@ -53,10 +52,10 @@ interface BtwController {
   activeCtx: ExtensionContext | null;
 }
 
-function resolveMetaLabel(ctx: ExtensionContext | null, pi: ExtensionAPI): string {
-  const model = ctx?.model as { id?: string } | undefined;
-  const level = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined;
-  return [model?.id, level && level !== "off" ? level : undefined].filter(Boolean).join(" · ");
+function resolveMetaLabel(ctrl: BtwController, pi: ExtensionAPI): string {
+  const modelId = ctrl.session ? ctrl.session.modelId : ctrl.activeCtx?.model?.id;
+  const level = ctrl.session?.thinkingLevel ?? pi.getThinkingLevel?.();
+  return [modelId, level && level !== "off" ? level : undefined].filter(Boolean).join(" · ");
 }
 
 function resolveOverlayOptions(widthMode: "window" | "full"): Record<string, unknown> {
@@ -84,9 +83,14 @@ function closeOverlay(ctrl: BtwController, keepOverlayInstance = false): void {
   done?.();
 }
 
+function isBtwBusy(ctrl: BtwController): boolean {
+  return ctrl.pendingQuestion !== null || Boolean(ctrl.session?.isBusy());
+}
+
 function disposeAll(ctrl: BtwController): void {
   ctrl.sessionGen += 1;
   ctrl.pendingSession = null;
+  ctrl.pendingQuestion = null;
   closeOverlay(ctrl);
   ctrl.session?.dispose();
   ctrl.session = null;
@@ -125,7 +129,9 @@ function createSideSessionPromise(
     thinkingLevel: typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined,
     mainEntries,
     mainLeafId,
-    onEvent: (ev) => ctrl.overlay?.pushStreamEvent(ev),
+    onEvent: (ev) => {
+      if (ctrl.sessionGen === gen) ctrl.overlay?.pushStreamEvent(ev);
+    },
   }).then((created) => {
     if (ctrl.sessionGen !== gen) {
       created.dispose();
@@ -156,6 +162,7 @@ async function ensureSideSession(
   ctrl.sessionGen += 1;
   const gen = ctrl.sessionGen;
   ctrl.pendingSession = null;
+  ctrl.pendingQuestion = null;
   ctrl.session?.dispose();
   ctrl.session = null;
   ctrl.activeMode = mode;
@@ -176,15 +183,19 @@ function submitQuestionInBackground(
   question: string,
   forceFresh: boolean,
 ): void {
-  if (!forceFresh && ctrl.session?.isBusy()) return;
-  void ensureSideSession(ctrl, pi, ctx, env, mode, forceFresh)
-    .then((side) => side.ask(question))
-    .catch((err) => {
-      if (err instanceof BtwSessionSupersededError) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (ctrl.overlay) ctrl.overlay.pushStreamEvent({ kind: "error", text: msg });
-      else ctx.ui.notify(msg, "error");
-    });
+  const pending = ensureSideSession(ctrl, pi, ctx, env, mode, forceFresh);
+  ctrl.pendingQuestion = pending;
+  void pending.then((side) => {
+    if (ctrl.pendingQuestion !== pending) return;
+    ctrl.pendingQuestion = null;
+    return side.ask(question);
+  }).catch((err) => {
+    if (ctrl.pendingQuestion === pending) ctrl.pendingQuestion = null;
+    if (err instanceof BtwSessionSupersededError) return;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (ctrl.overlay) ctrl.overlay.pushStreamEvent({ kind: "error", text: msg });
+    else ctx.ui.notify(msg, "error");
+  });
 }
 
 function mountOverlayCustomUi(
@@ -198,7 +209,6 @@ function mountOverlayCustomUi(
   const ui = ctx.ui as unknown as UiWithOverlay;
   if (!ctx.hasUI || typeof ui.custom !== "function") return;
   ctrl.openingOverlay = true;
-  const mountGen = ctrl.sessionGen;
 
   void ui
     .custom<void>(
@@ -216,13 +226,16 @@ function mountOverlayCustomUi(
             submitQuestionInBackground(ctrl, pi, targetCtx, env, ctrl.activeMode, text, false);
           },
           onAbortOrClose: () => {
-            if (ctrl.session?.isBusy()) {
+            if (ctrl.pendingQuestion) {
+              ctrl.pendingQuestion = null;
+              tui.requestRender();
+            } else if (ctrl.session?.isBusy()) {
               void ctrl.session.abort().catch(() => undefined);
-              return;
+            } else {
+              closeOverlay(ctrl);
             }
-            closeOverlay(ctrl);
           },
-          onUnfocus: () => ctrl.handle?.unfocus(),
+          onUnfocus: () => ctrl.handle?.setHidden(true),
           onToggleWidth: () => {
             ctrl.widthMode = ctrl.widthMode === "window" ? "full" : "window";
             const preserved = ctrl.overlay;
@@ -230,9 +243,9 @@ function mountOverlayCustomUi(
             mountOverlayCustomUi(ctrl, pi, ctrl.activeCtx ?? ctx, env, ctrl.activeMode, preserved);
           },
           getWidthMode: () => ctrl.widthMode,
-          getMetaLabel: () => resolveMetaLabel(ctrl.activeCtx ?? ctx, pi),
-          isBusy: () => ctrl.session?.isBusy() ?? false,
-        });
+          getMetaLabel: () => resolveMetaLabel(ctrl, pi),
+          isBusy: () => isBtwBusy(ctrl),
+        }, ctrl.session?.mode === mode ? ctrl.session.getExchanges() : undefined);
         ctrl.overlay = overlay;
         return overlay;
       },
@@ -241,10 +254,6 @@ function mountOverlayCustomUi(
         overlayOptions: () => resolveOverlayOptions(ctrl.widthMode),
         onHandle: (handle) => {
           ctrl.openingOverlay = false;
-          if (ctrl.sessionGen !== mountGen) {
-            handle.hide();
-            return;
-          }
           ctrl.handle = handle;
         },
       },
@@ -294,6 +303,10 @@ async function handleBtwAskStyleCommand(
     ctx.ui.notify(answer || "(no answer)", "info");
     return;
   }
+  if (!forceFresh && isBtwBusy(ctrl) && (question || mode !== ctrl.activeMode)) {
+    ctx.ui.notify("BTW is busy. Wait for the current turn to finish or press Esc in BTW, then retry.", "warning");
+    return;
+  }
   ensureOverlayOpen(ctrl, pi, ctx, env, mode);
   if (question) {
     submitQuestionInBackground(ctrl, pi, ctx, env, mode, question, forceFresh);
@@ -306,19 +319,26 @@ async function handleBtwAskStyleCommand(
 }
 
 async function handleBtwHandoff(ctrl: BtwController, pi: ExtensionAPI, ctx: ExtensionContext, summarize: boolean): Promise<void> {
-  if (ctrl.session?.isBusy()) {
+  if (isBtwBusy(ctrl)) {
     ctx.ui.notify("Wait for the current BTW turn to finish (or press Esc to stop) before handing off.", "warning");
     return;
   }
-  const exchanges = ctrl.session?.getExchanges() ?? [];
-  if (exchanges.length === 0) {
+  const session = ctrl.session;
+  const exchanges = session?.getExchanges() ?? [];
+  if (!session || exchanges.length === 0) {
     ctx.ui.notify("No BTW side conversation to inject yet.", "warning");
     return;
   }
-  let payload = "";
-  if (summarize && ctrl.session) {
+  let payload: string;
+  if (summarize) {
     ctx.ui.notify("Summarizing BTW thread...", "info");
-    payload = await ctrl.session.summarize();
+    try {
+      payload = await session.summarize();
+    } catch (err) {
+      if (ctrl.session === session) ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+      return;
+    }
+    if (ctrl.session !== session) return;
   } else {
     payload = formatBtwHandoffThread(exchanges);
   }
@@ -372,6 +392,7 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
   const ctrl: BtwController = {
     session: null,
     pendingSession: null,
+    pendingQuestion: null,
     sessionGen: 0,
     overlay: null,
     handle: null,
@@ -394,12 +415,8 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
     pi.registerShortcut("alt+/", {
       description: "Toggle focus between main session and BTW overlay",
       handler(ctx) {
-        if (!ctrl.handle) {
-          ensureOverlayOpen(ctrl, pi, ctx, env, ctrl.activeMode);
-          return;
-        }
-        if (ctrl.handle.isFocused()) ctrl.handle.unfocus();
-        else ctrl.handle.focus();
+        if (ctrl.handle?.isFocused()) ctrl.handle.setHidden(true);
+        else ensureOverlayOpen(ctrl, pi, ctx, env, ctrl.activeMode);
       },
     });
   }

@@ -1,4 +1,5 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 export type FooterThemeColor =
   | "accent"
@@ -64,74 +65,16 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_ESCAPE_RE, "");
 }
 
-const WIDE_CODEPOINT_RANGES: ReadonlyArray<readonly [number, number]> = [
-  [0x1100, 0x115f],
-  [0x2329, 0x232a],
-  [0x2e80, 0x303e],
-  [0x3040, 0xa4cf],
-  [0xac00, 0xd7a3],
-  [0xf900, 0xfaff],
-  [0xfe10, 0xfe19],
-  [0xfe30, 0xfe6f],
-  [0xff00, 0xff60],
-  [0xffe0, 0xffe6],
-  [0x1f300, 0x10ffff],
-];
-
-function isWideCodePoint(code: number): boolean {
-  if (code < 0x1100) return false;
-  return WIDE_CODEPOINT_RANGES.some(([start, end]) => code >= start && code <= end);
-}
-
-function codePointDisplayWidth(code: number): number {
-  if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return 0;
-  return isWideCodePoint(code) ? 2 : 1;
-}
-
 export function measureVisibleWidth(text: string): number {
-  const plain = stripAnsi(text);
-  let width = 0;
-  for (const ch of plain) {
-    const code = ch.codePointAt(0);
-    if (code !== undefined) width += codePointDisplayWidth(code);
-  }
-  return width;
+  return visibleWidth(text);
 }
 
 export function truncateAnsiToWidth(text: string, maxWidth: number, ellipsis = "…"): string {
   if (maxWidth <= 0) return "";
-  if (measureVisibleWidth(text) <= maxWidth) return text;
-
-  const ellipsisWidth = measureVisibleWidth(ellipsis);
-  const budget = Math.max(0, maxWidth - ellipsisWidth);
-  let out = "";
-  let used = 0;
-  let hasAnsi = false;
-  let idx = 0;
-
-  while (idx < text.length) {
-    if (text[idx] === "\x1b") {
-      ANSI_ESCAPE_RE.lastIndex = idx;
-      const match = ANSI_ESCAPE_RE.exec(text);
-      if (match && match.index === idx) {
-        out += match[0];
-        hasAnsi = true;
-        idx += match[0].length;
-        continue;
-      }
-    }
-    const code = text.codePointAt(idx);
-    if (code === undefined) break;
-    const ch = String.fromCodePoint(code);
-    const chWidth = codePointDisplayWidth(code);
-    if (used + chWidth > budget) break;
-    out += ch;
-    used += chWidth;
-    idx += ch.length;
-  }
-
-  const suffix = ellipsisWidth <= maxWidth ? ellipsis : "";
-  return hasAnsi ? `${out}\x1b[0m${suffix}` : `${out}${suffix}`;
+  if (visibleWidth(text) <= maxWidth) return text;
+  if (visibleWidth(ellipsis) > maxWidth) return "";
+  const clipped = truncateToWidth(text, maxWidth, ellipsis);
+  return text.includes("\x1b") || ellipsis.includes("\x1b") ? clipped : stripAnsi(clipped);
 }
 
 export function formatCompactTokens(count: number): string {
@@ -344,7 +287,7 @@ function buildFractionalBar(clamped: number, barWidth: number, color: FooterThem
   return `${filledSegment ? theme.fg(color, filledSegment) : ""}${emptyCells > 0 ? theme.fg("dim", CONTEXT_BAR_EMPTY.repeat(emptyCells)) : ""}`;
 }
 
-function formatContextBar(contextUsage: FooterContextUsage | undefined, theme: FooterThemeAdapter, barWidth: number): string {
+function formatContextBar(contextUsage: FooterContextUsage | undefined, theme: FooterThemeAdapter, barWidth: number, compact = false): string {
   const ctxWindow = contextUsage?.contextWindow ?? 0;
   const percent = contextUsage?.percent;
   const tokens = contextUsage?.tokens;
@@ -352,7 +295,7 @@ function formatContextBar(contextUsage: FooterContextUsage | undefined, theme: F
 
   if (percent === null || percent === undefined || !Number.isFinite(percent)) {
     const emptyBar = theme.fg("dim", CONTEXT_BAR_EMPTY.repeat(barWidth));
-    return `${theme.fg("dim", "ctx")} ${emptyBar} ${theme.fg("dim", `  ?/${windowLabel}`)}`;
+    return `${theme.fg("dim", "ctx")} ${emptyBar} ${theme.fg("dim", compact ? "  ?" : `  ?/${windowLabel}`)}`;
   }
 
   const clamped = Math.max(0, Math.min(100, percent));
@@ -360,6 +303,7 @@ function formatContextBar(contextUsage: FooterContextUsage | undefined, theme: F
   const labelColor: FooterThemeColor = clamped >= 90 ? "error" : clamped >= 70 ? "warning" : "muted";
   const bar = buildFractionalBar(clamped, barWidth, color, theme);
   const pctStr = formatContextPercent(clamped);
+  if (compact) return `${theme.fg("dim", "ctx")} ${bar} ${theme.fg(labelColor, pctStr)}`;
   const detail =
     typeof tokens === "number" && ctxWindow > 0
       ? `${pctStr} (${formatCompactTokens(tokens)}/${windowLabel})`
@@ -495,8 +439,12 @@ export function renderTeaFooterLines(input: TeaFooterRenderInput, theme: FooterT
   // Row 2: cumulative tokens (left) | tabular live tok/s + context window bar (right)
   const barWidth = width >= 96 ? 8 : width >= 68 ? 6 : 4;
   const speedPart = formatTokenRate(input.tokenRate, theme);
-  const ctxPart = formatContextBar(input.contextUsage, theme, barWidth);
-  const row2Right = `${speedPart}${sepPipe}${ctxPart}`;
+  let ctxPart = formatContextBar(input.contextUsage, theme, barWidth);
+  const speedWidth = measureVisibleWidth(speedPart) + 2;
+  if (speedWidth + measureVisibleWidth(ctxPart) > width) {
+    ctxPart = formatContextBar(input.contextUsage, theme, barWidth, true);
+  }
+  const row2Right = speedWidth + measureVisibleWidth(ctxPart) <= width ? `${speedPart}${sepPipe}${ctxPart}` : ctxPart;
   const row2LeftBudget = Math.max(0, width - measureVisibleWidth(row2Right) - 2);
   const row2Left = formatStatsLeft(input.usageTotals, theme, row2LeftBudget);
   const row2 = alignLeftRight(row2Left, row2Right, width);
@@ -505,12 +453,12 @@ export function renderTeaFooterLines(input: TeaFooterRenderInput, theme: FooterT
 
   // Optional Row 3: extension statuses ([READONLY], [GIT-ALLOW once], [GATE-BYPASS ...], plan-mode, etc.)
   if (input.extensionStatuses.size > 0) {
-    const highVisibilityKeys = new Set(["tea-readonly", "tea-git-allow", "tea-gate-bypass"]);
+    const priority = new Map([["tea-readonly", 0], ["tea-git-allow", 1], ["tea-gate-bypass", 2]]);
     const statusText = Array.from(input.extensionStatuses.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
+      .sort(([a], [b]) => (priority.get(a) ?? 3) - (priority.get(b) ?? 3) || a.localeCompare(b))
       .map(([key, text]) => {
         const clean = sanitizeStatusText(text);
-        return highVisibilityKeys.has(key) ? theme.bold(theme.fg("warning", clean)) : clean;
+        return priority.has(key) ? theme.bold(theme.fg("warning", clean)) : clean;
       })
       .filter(Boolean)
       .join("  ");

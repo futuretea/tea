@@ -140,8 +140,48 @@ describe("Tea-native BTW guarded side sessions", () => {
       expect(side.getActiveToolNames().sort()).toEqual(["find", "grep", "ls", "read"]);
       const answer = await side.ask("What is in note.txt?");
       expect(answer).toBe("Read note.txt successfully.");
+      expect(events.filter((ev) => ev.kind === "text_delta").map((ev) => ev.text).join("")).toBe(answer);
       expect(side.getExchanges()).toEqual([{ user: "What is in note.txt?", assistant: "Read note.txt successfully." }]);
       expect(events.some((e) => e.kind === "tool" && e.tool?.toolName === "read" && e.tool.kind === "tool_end" && !e.tool.isError)).toBe(true);
+    } finally {
+      side.dispose();
+    }
+  });
+
+  it("streams each reply once and shows provider errors without saving them as answers", async () => {
+    const agentDir = makeTempDir("tea-btw-events-");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+    const events: BtwStreamEvent[] = [];
+    let failed = false;
+    const side = await createBtwSideSession({
+      cwd: agentDir, agentDir, mode: "readonly", guardrails: BASE_GUARDRAILS, readonlyModeEnabled: false,
+      model, modelRuntime: runtime, onEvent: (event) => events.push(event),
+      streamFn: () => {
+        const message = {
+          role: "assistant", api: model.api, provider: model.provider, model: model.id, usage: makeUsage(), timestamp: Date.now(),
+          stopReason: failed ? "error" : "stop", errorMessage: failed ? "Model unavailable" : undefined,
+          content: failed ? [] : [{ type: "text", text: "Hello" }],
+        };
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "start", partial: { ...message, content: [] } };
+            if (failed) yield { type: "error", reason: "error", error: message };
+            else {
+              yield { type: "text_delta", contentIndex: 0, delta: "Hello", partial: message };
+              yield { type: "done", reason: "stop", message };
+            }
+          },
+          result: async () => message,
+        };
+      },
+    });
+    try {
+      await side.ask("Greet me");
+      expect(events.filter((ev) => ev.kind === "text_delta")).toEqual([{ kind: "text_delta", text: "Hello" }]);
+      failed = true;
+      await side.ask("Again");
+      expect(side.getExchanges()).toEqual([{ user: "Greet me", assistant: "Hello" }]);
+      expect(events).toContainEqual({ kind: "error", text: "Model unavailable" });
     } finally {
       side.dispose();
     }

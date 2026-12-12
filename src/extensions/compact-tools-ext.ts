@@ -1,5 +1,6 @@
-import type { ExtensionAPI, ExtensionContext, ToolRenderers } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, MessageUpdateEvent, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { makeLinesComponent } from "../core/subagent-render.js";
+import { registerTurnHeaders } from "./prompt-editor-ext.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 import {
   ToolTimelineGroupTracker,
@@ -22,7 +23,7 @@ interface CompactToolsState {
   blinkTimer: ReturnType<typeof setInterval> | null;
   thinkingStartedAt: number | null;
   thinkingEndedAt: number | null;
-  sawTextInMessage: boolean;
+  sawNarration: boolean;
 }
 
 interface ThemeLike {
@@ -197,7 +198,7 @@ function buildBulletTimelineRenderers(
       const ctx = context as unknown as RenderContextLike;
       const t = theme as unknown as ThemeLike;
       const id = resolveCallId(toolName, ctx);
-      const node = tracker.upsert({
+      tracker.upsert({
         id,
         toolName,
         label: extractToolTargetLabel(toolName, args),
@@ -212,16 +213,13 @@ function buildBulletTimelineRenderers(
         return delegateBaseCall(base, toolName, args, t, ctx) as never;
       }
 
-      return makeLinesComponent((width) => {
-        if (!tracker.isEpochLeader(id)) return [];
-        const groups = tracker.getEpochGroups(node.epoch);
-        const targetGroups = groups.length > 0 ? groups : [[node]];
-        return targetGroups.map((members) =>
+      return makeLinesComponent((width) =>
+        tracker.getLeaderGroups(id).map((members) =>
           formatGroupedToolBulletLine(members, width, ctx.outputPad, t, {
             runningFilled: state.runningBlinkFilled,
           }),
-        );
-      }) as never;
+        ),
+      ) as never;
     },
     renderResult(result, options, theme, context) {
       const ctx = context as unknown as RenderContextLike;
@@ -277,65 +275,102 @@ function handleToolsDisplayCommand(pi: ExtensionAPI, state: CompactToolsState, a
   );
 }
 
-function extractThinkingTextFromMessage(message: unknown): string {
-  const content = (message as { content?: unknown } | undefined)?.content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .filter((b): b is { type: string; thinking?: unknown } => Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "thinking"))
-    .map((b) => (typeof b.thinking === "string" ? b.thinking.trim() : ""))
-    .filter(Boolean)
-    .join("\n\n");
-}
-
-function messageHasVisibleText(message: unknown): boolean {
-  const content = (message as { content?: unknown } | undefined)?.content;
-  if (!Array.isArray(content)) return false;
-  return content.some(
-    (b) => Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string" && ((b as { text: string }).text.trim().length > 0)),
+function hasNarration(message: MessageUpdateEvent["message"]): boolean {
+  return message?.role === "assistant" && message.content.some((block) =>
+    (block.type === "text" && block.text.trim()) || (block.type === "thinking" && block.thinking.trim()),
   );
 }
 
 function handleAssistantMessageUpdate(
-  event: { assistantMessageEvent?: unknown },
+  { message, assistantMessageEvent: ev }: MessageUpdateEvent,
   state: CompactToolsState,
   tracker: ToolTimelineGroupTracker,
   now: () => number,
 ): void {
-  const ev = event.assistantMessageEvent as { type?: unknown; delta?: unknown } | undefined;
-  const evType = ev?.type;
-  if (evType === "thinking_delta") {
-    if (state.thinkingStartedAt === null) {
-      state.thinkingStartedAt = now();
-      if (tracker.hasNodesInCurrentEpoch()) tracker.bumpEpoch();
-    }
-    return;
-  }
-  const endsThinking = evType === "text_delta" || evType === "toolcall_start" || evType === "toolcall_delta";
-  if (endsThinking && state.thinkingStartedAt !== null && state.thinkingEndedAt === null) {
-    state.thinkingEndedAt = now();
-  }
-  const hasVisibleDelta = evType === "text_delta" && typeof ev?.delta === "string" && ev.delta.trim().length > 0;
-  if (hasVisibleDelta && !state.sawTextInMessage) {
-    state.sawTextInMessage = true;
-    tracker.bumpEpoch();
+  if (ev.type === "thinking_delta") state.thinkingStartedAt ??= now();
+  const endsThinking = ev.type === "text_delta" || ev.type === "toolcall_start" || ev.type === "toolcall_delta";
+  if (endsThinking && state.thinkingStartedAt !== null) state.thinkingEndedAt ??= now();
+  if (state.sawNarration) return;
+  const visibleDelta = (ev.type === "text_delta" || ev.type === "thinking_delta") && ev.delta.trim();
+  if (visibleDelta || hasNarration(message)) {
+    state.sawNarration = true;
+    tracker.separateNarration();
   }
 }
 
 function handleAssistantMessageEnd(
-  message: unknown,
+  message: MessageUpdateEvent["message"],
   state: CompactToolsState,
   tracker: ToolTimelineGroupTracker,
   now: () => number,
 ): void {
-  if ((message as { role?: unknown } | undefined)?.role !== "assistant") return;
+  if (message.role !== "assistant") return;
   if (state.thinkingStartedAt !== null) {
     const end = state.thinkingEndedAt ?? now();
-    const thinkingText = extractThinkingTextFromMessage(message);
+    const thinkingText = message.content.filter((b) => b.type === "thinking").map((b) => b.thinking.trim()).join("\n\n");
     if (thinkingText) tracker.recordThinkingDuration(thinkingText, Math.max(0, end - state.thinkingStartedAt));
   }
-  if (messageHasVisibleText(message) || (extractThinkingTextFromMessage(message) && tracker.hasNodesInCurrentEpoch())) {
-    tracker.bumpEpoch();
+  if (!state.sawNarration && hasNarration(message)) tracker.separateNarration();
+}
+
+function indexToolPositions(session: ExtensionContext["sessionManager"]): Map<string, number> {
+  const positions = new Map<string, number>();
+  let position = 0;
+  for (const entry of session.buildContextEntries?.() ?? session.getEntries()) {
+    if (entry.type !== "message") continue;
+    const { message } = entry;
+    if (message.role === "user" || hasNarration(message)) position++;
+    if (message.role !== "assistant") continue;
+    for (const block of message.content) {
+      if (block.type === "toolCall") positions.set(block.id, position++);
+    }
   }
+  return positions;
+}
+
+function wireToolRenderers(pi: ExtensionAPI, state: CompactToolsState, tracker: ToolTimelineGroupTracker): void {
+  let session: ExtensionContext["sessionManager"] | undefined;
+  let lastLeaf: string | null | undefined;
+
+  function reset(ctx: ExtensionContext, keepRendered = false) {
+    session = ctx.sessionManager;
+    lastLeaf = session.getLeafId?.();
+    tracker.reset(indexToolPositions(session), keepRendered);
+  }
+
+  pi.on("session_start", (_event, ctx) => {
+    stopBlinkTimer(state);
+    state.compact = restoreCompactMode(ctx);
+    state.thinkingStartedAt = null;
+    state.thinkingEndedAt = null;
+    state.sawNarration = false;
+    // Pi constructs transcript components before session_start on reload and session switches.
+    reset(ctx, true);
+  });
+  pi.on("session_tree", (_event, ctx) => reset(ctx));
+  pi.on("session_compact", (_event, ctx) => reset(ctx));
+
+  pi.registerToolRenderer?.((toolName, next) => {
+    const base = next();
+    // Boundary drafts rebuild the transcript without emitting session_compact.
+    if (session) {
+      const leaf = session.getLeafEntry?.();
+      let entry = leaf;
+      while (entry && entry.id !== lastLeaf) {
+        if (entry.type === "compaction") {
+          tracker.reset(indexToolPositions(session));
+          break;
+        }
+        entry = entry.parentId ? session.getEntry(entry.parentId) : undefined;
+      }
+      lastLeaf = leaf?.id;
+    }
+    if (SKIP_TOOLS.has(toolName) || (!COMPACT_BUILTINS.has(toolName) && base?.renderResult)) {
+      tracker.bumpEpoch();
+      return base;
+    }
+    return buildBulletTimelineRenderers(toolName, base, state, tracker);
+  });
 }
 
 function wireTimelineEvents(
@@ -344,27 +379,17 @@ function wireTimelineEvents(
   tracker: ToolTimelineGroupTracker,
   now: () => number,
 ): void {
-  pi.on("session_start", (_event, ctx) => {
-    stopBlinkTimer(state);
-    state.compact = restoreCompactMode(ctx);
-    state.thinkingStartedAt = null;
-    state.thinkingEndedAt = null;
-    state.sawTextInMessage = false;
-    tracker.reset();
-  });
-
   pi.on("session_shutdown", () => stopBlinkTimer(state));
   pi.on("agent_end", () => stopBlinkTimer(state));
   pi.on("agent_start", () => tracker.bumpEpoch());
-  pi.on("tool_execution_start", (event) => {
-    if (SKIP_TOOLS.has(event.toolName) && tracker.hasNodesInCurrentEpoch()) tracker.bumpEpoch();
-  });
 
   pi.on("message_start", (event) => {
-    if ((event.message as { role?: unknown } | undefined)?.role !== "assistant") return;
+    if (event.message.role === "user") tracker.bumpEpoch();
+    if (event.message.role !== "assistant") return;
+    tracker.startAssistantMessage();
     state.thinkingStartedAt = null;
     state.thinkingEndedAt = null;
-    state.sawTextInMessage = false;
+    state.sawNarration = false;
   });
 
   pi.on("message_update", (event) => handleAssistantMessageUpdate(event, state, tracker, now));
@@ -378,41 +403,26 @@ export function registerCompactToolsExtension(pi: ExtensionAPI, now: () => numbe
     blinkTimer: null,
     thinkingStartedAt: null,
     thinkingEndedAt: null,
-    sawTextInMessage: false,
+    sawNarration: false,
   };
   const tracker = new ToolTimelineGroupTracker();
 
+  wireToolRenderers(pi, state, tracker);
   wireTimelineEvents(pi, state, tracker, now);
 
-  if (typeof pi.registerToolRenderer === "function") {
-    pi.registerToolRenderer((toolName, next) => {
-      const base = next();
-      if (SKIP_TOOLS.has(toolName)) return base;
-      if (COMPACT_BUILTINS.has(toolName) || !base?.renderResult) {
-        return buildBulletTimelineRenderers(toolName, base, state, tracker);
-      }
-      return base;
+  registerTurnHeaders(pi, (markdown, context) => {
+    if (!state.compact) return markdown;
+    const durationMs = context.isStreaming
+      ? state.thinkingStartedAt !== null
+        ? Math.max(0, now() - state.thinkingStartedAt)
+        : undefined
+      : tracker.lookupThinkingDuration(markdown);
+    return formatCompactThinkingLine(markdown, {
+      isStreaming: context.isStreaming,
+      durationMs,
+      availableWidth: context.availableWidth,
     });
-  }
-
-  if (typeof pi.registerMarkdownTransformer === "function") {
-    pi.registerMarkdownTransformer(
-      (markdown, context) => {
-        if (!state.compact) return markdown;
-        const durationMs = context.isStreaming
-          ? state.thinkingStartedAt !== null
-            ? Math.max(0, now() - state.thinkingStartedAt)
-            : undefined
-          : tracker.lookupThinkingDuration(markdown);
-        return formatCompactThinkingLine(markdown, {
-          isStreaming: context.isStreaming,
-          durationMs,
-          availableWidth: context.availableWidth,
-        });
-      },
-      { messageTypes: ["assistant-thinking"] },
-    );
-  }
+  });
 
   pi.registerCommand("tools", {
     description: "Toggle grouped bullet tool timeline (default: compact; Ctrl+O expands): /tools [compact|verbose|status]",
@@ -427,7 +437,9 @@ export function registerCompactToolsExtension(pi: ExtensionAPI, now: () => numbe
       return opts.length > 0 ? opts : null;
     },
     async handler(args, ctx) {
+      const wasCompact = state.compact;
       handleToolsDisplayCommand(pi, state, args, ctx);
+      if (state.compact !== wasCompact) tracker.invalidateAll();
     },
   });
 }

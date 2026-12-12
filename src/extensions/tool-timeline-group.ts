@@ -14,7 +14,7 @@ export interface ToolGroupNode {
   readonly id: string;
   readonly toolName: string;
   readonly category: ToolGroupCategory;
-  readonly epoch: number;
+  epoch: number;
   label: string;
   diffStats?: { readonly added: number; readonly removed: number };
   isPartial: boolean;
@@ -295,17 +295,43 @@ export class ToolTimelineGroupTracker {
   private readonly thinkingDurations = new Map<string, number>();
   private epoch = 0;
   private nextGroupId = 1;
+  private historyPositions?: ReadonlyMap<string, number>;
+  private messageStart = 0;
 
-  reset(): void {
+  reset(historyPositions?: ReadonlyMap<string, number>, keepRendered = false): void {
+    const rendered = keepRendered ? this.nodes.filter((node) => historyPositions?.has(node.id)) : [];
     this.nodes.length = 0;
     this.byId.clear();
     this.thinkingDurations.clear();
     this.epoch = 0;
     this.nextGroupId = 1;
+    this.historyPositions = historyPositions;
+    for (const node of rendered) this.upsert(node);
+    this.messageStart = this.nodes.length;
   }
 
   bumpEpoch(): void {
     this.epoch += 1;
+  }
+
+  startAssistantMessage(): void {
+    this.messageStart = this.nodes.length;
+  }
+
+  separateNarration(): void {
+    // Pi places the assistant text before all its calls, even when it streams last.
+    const first = this.nodes[this.messageStart];
+    if (!first) return this.bumpEpoch();
+    const previous = this.nodes[this.messageStart - 1];
+    if (!previous || previous.epoch !== first.epoch) return;
+    const affected = this.getEpochNodes(first.epoch);
+    this.bumpEpoch();
+    const groupId = this.nextGroupId++;
+    for (const node of this.nodes.slice(this.messageStart)) {
+      node.epoch++;
+      if (node.groupId === previous.groupId) node.groupId = groupId;
+    }
+    this.scheduleInvalidate(affected);
   }
 
   recordThinkingDuration(markdown: string, durationMs: number): void {
@@ -324,36 +350,33 @@ export class ToolTimelineGroupTracker {
   }
 
   private scheduleInvalidate(targets: ReadonlyArray<ToolGroupNode>, excludeId?: string): void {
-    const callbacks = targets
-      .filter((n) => n.id !== excludeId && typeof n.invalidate === "function")
-      .map((n) => n.invalidate!);
-    if (callbacks.length === 0) return;
+    const pending = targets.filter((node) => node.id !== excludeId && node.invalidate);
+    if (!pending.length) return;
     queueMicrotask(() => {
-      for (const cb of callbacks) cb();
+      for (const node of pending) {
+        if (this.byId.get(node.id) === node) node.invalidate?.();
+      }
     });
   }
 
-  hasNodesInCurrentEpoch(): boolean {
-    const last = this.nodes[this.nodes.length - 1];
-    return last !== undefined && last.epoch === this.epoch;
+  invalidateAll(): void {
+    this.scheduleInvalidate(this.nodes);
   }
 
   getEpochNodes(epoch: number): ToolGroupNode[] {
     return this.nodes.filter((n) => n.epoch === epoch);
   }
 
-  getEpochGroups(epoch: number): ToolGroupNode[][] {
+  getLeaderGroups(id: string): ToolGroupNode[][] {
+    const current = this.byId.get(id);
+    if (!current) return [];
+    const members = this.getEpochNodes(current.epoch);
+    if (members.at(-1) !== current) return [];
     const groups: ToolGroupNode[][] = [];
-    const byGroup = new Map<number, ToolGroupNode[]>();
-    for (const node of this.nodes) {
-      if (node.epoch !== epoch) continue;
-      let list = byGroup.get(node.groupId);
-      if (!list) {
-        list = [];
-        byGroup.set(node.groupId, list);
-        groups.push(list);
-      }
-      list.push(node);
+    for (const node of members) {
+      const last = groups.at(-1);
+      if (last && last[0]?.groupId === node.groupId) last.push(node);
+      else groups.push([node]);
     }
     return groups;
   }
@@ -378,13 +401,6 @@ export class ToolTimelineGroupTracker {
       const leader = members[members.length - 1];
       leader?.invalidate?.();
     }
-  }
-
-  isEpochLeader(id: string): boolean {
-    const node = this.byId.get(id);
-    if (!node) return true;
-    const members = this.getEpochNodes(node.epoch);
-    return members.length === 0 || members[members.length - 1]?.id === id;
   }
 
   isEpochExpanded(id: string): boolean {
@@ -454,8 +470,12 @@ export class ToolTimelineGroupTracker {
     if (existing) return this.updateExistingNode(existing, input);
 
     const category = classifyToolCategory(input.toolName);
-    const prev = this.nodes[this.nodes.length - 1];
-    const sameEpoch = prev !== undefined && prev.epoch === this.epoch;
+    const prev = this.nodes.at(-1);
+    const prevPosition = prev && this.historyPositions?.get(prev.id);
+    const position = this.historyPositions?.get(input.id);
+    if (prevPosition !== undefined && position !== prevPosition + 1) this.bumpEpoch();
+    const epoch = this.epoch;
+    const sameEpoch = prev !== undefined && prev.epoch === epoch;
     const canJoinPrev = sameEpoch && prev.category === category && !prev.isError && !input.isError;
     const groupId = canJoinPrev ? prev.groupId : this.nextGroupId++;
 
@@ -463,7 +483,7 @@ export class ToolTimelineGroupTracker {
       id: input.id,
       toolName: input.toolName,
       category,
-      epoch: this.epoch,
+      epoch,
       label: input.label ?? input.toolName,
       diffStats: input.diffStats,
       isPartial: input.isPartial,
