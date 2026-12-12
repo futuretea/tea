@@ -152,12 +152,13 @@ function renderMarkdownLines(text: string, width: number, theme: BtwOverlayTheme
   return out;
 }
 
-function renderUserLines(text: string, width: number, theme: BtwOverlayTheme): string[] {
+function renderUserLines(text: string, width: number, theme: BtwOverlayTheme, showDivider: boolean): string[] {
   const glyph = theme.bold(theme.fg("accent", ">"));
   const wrapped = wrapPlainLine(text, Math.max(4, width - 4));
-  return wrapped.map((line, idx) =>
+  const lines = wrapped.map((line, idx) =>
     truncateAnsiToWidth(`${idx === 0 ? ` ${glyph} ` : "   "}${theme.fg("text", line)}`, width),
   );
+  return showDivider ? [theme.fg("dim", "─".repeat(Math.max(1, width))), ...lines] : lines;
 }
 
 function sliceDraftAroundCursor(draft: string, cursorPos: number, budget: number): { before: string; after: string } {
@@ -394,7 +395,7 @@ export class TeaBtwOverlay {
     const now = Date.now();
     for (const block of this.blocks) {
       if (block.kind === "user") {
-        pushBlock("user", renderUserLines(block.text, innerWidth, this.theme));
+        pushBlock("user", renderUserLines(block.text, innerWidth, this.theme, prevKind !== null));
       } else if (block.kind === "thinking") {
         const dur = (block.endedAt ?? now) - block.startedAt;
         const line = formatCompactThinkingLine(block.text, {

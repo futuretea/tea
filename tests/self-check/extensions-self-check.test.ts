@@ -65,7 +65,7 @@ interface MockHarness {
   workingMessages: Array<string | undefined>;
   toolRenderers: Array<(toolName: string, next: () => unknown) => unknown>;
   markdownTransformers: Array<{
-    transformer: (markdown: string, context: { messageType: string; isStreaming: boolean; availableWidth: number }) => string;
+    transformer: (markdown: string, context: { messageType: string; isStreaming: boolean; availableWidth: number; messageId?: string }) => string;
     messageTypes?: readonly string[];
   }>;
   entryRenderers: Map<string, (entry: unknown, options: unknown, theme: unknown) => { render(width: number): string[]; invalidate(): void } | undefined>;
@@ -2079,6 +2079,49 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     installedFactory = customSentinel;
     await harness.emit("session_start", { type: "session_start" }, ctxUi);
     expect(installedFactory).toBe(customSentinel);
+
+    // Turn divider + borderless > user message header in main session
+    const headerRenderer = harness.entryRenderers.get("tea-turn-header");
+    expect(headerRenderer).toBeDefined();
+    await harness.emit(
+      "before_agent_start",
+      { type: "before_agent_start", prompt: "一起push\n第二行", systemPromptOptions: { contextFiles: [], skills: [], sections: {} } },
+      ctxUi,
+    );
+    const headerEntry = [...harness.entries].reverse().find((e) => e.customType === "tea-turn-header");
+    expect(headerEntry?.data).toEqual({ text: "一起push\n第二行" });
+    const headerTheme = { fg: (c: string, s: string) => (c === "accent" ? `\x1b[36m${s}\x1b[0m` : c === "dim" ? `\x1b[2m${s}\x1b[0m` : s), bold: (s: string) => `\x1b[1m${s}\x1b[0m` };
+    const headerComp = headerRenderer?.({ customType: "tea-turn-header", data: headerEntry?.data }, { expanded: false }, headerTheme);
+    const headerLines = headerComp?.render(40) ?? [];
+    expect(stripAnsi(headerLines[0] ?? "")).toBe("─".repeat(40));
+    expect(stripAnsi(headerLines[1] ?? "")).toBe(" > 一起push");
+    expect(stripAnsi(headerLines[2] ?? "")).toBe("   第二行");
+
+    // Suppresses duplicate UserMessageComponent on live turns while preserving un-headed user messages
+    const runUserTransformers = (md: string, messageId?: string) =>
+      harness.markdownTransformers
+        .filter((t) => !t.messageTypes || t.messageTypes.includes("user"))
+        .reduce(
+          (acc, t) => t.transformer(acc, { messageType: "user", isStreaming: false, availableWidth: 80, messageId }),
+          md,
+        );
+    expect(runUserTransformers("一起push\n第二行")).toBe("");
+    expect(runUserTransformers("legacy message without header")).toBe("legacy message without header");
+
+    // On session reload, suppresses only user messages paired with a preceding tea-turn-header
+    const reloadCtx = {
+      ...ctxUi,
+      sessionManager: {
+        getEntries: () => [
+          { id: "h1", type: "custom", customType: "tea-turn-header", data: { text: "reloaded prompt" } },
+          { id: "u1", type: "message", message: { role: "user", content: [{ type: "text", text: "reloaded prompt" }] } },
+          { id: "u2", type: "message", message: { role: "user", content: [{ type: "text", text: "older unheaded prompt" }] } },
+        ],
+      },
+    };
+    await harness.emit("session_start", { type: "session_start" }, reloadCtx);
+    expect(runUserTransformers("reloaded prompt", "u1")).toBe("");
+    expect(runUserTransformers("older unheaded prompt", "u2")).toBe("older unheaded prompt");
   });
 
   it("registers Tea-native /btw commands and renders overlay matching main-session > prompt, single-line thinking, 4-state grouped tools, and turn timing", async () => {
@@ -2135,6 +2178,13 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const thoughtIdx = plainLines.findIndex((l) => l.includes("○ Thought"));
     const toolIdx = plainLines.findIndex((l) => l.includes("● Explored 2 files"));
     expect(toolIdx).toBe(thoughtIdx + 1);
+
+    // Second BTW turn renders a hairline turn divider directly above > prompt
+    overlay.pushStreamEvent({ kind: "user", text: "Second question?" });
+    const turn2Lines = overlay.render(76).map((l) => stripAnsi(l));
+    const q2Idx = turn2Lines.findIndex((l) => l.includes(" > Second question?"));
+    expect(q2Idx).toBeGreaterThan(0);
+    expect(turn2Lines[q2Idx - 1]).toContain("─".repeat(20));
     expect(plain).toContain("It validates tokens cleanly.");
     expect(plain).toContain("✦ Brewed for 2.4s · 2 steps · 2 tools");
     expect(plain).not.toContain("[YOU]");
