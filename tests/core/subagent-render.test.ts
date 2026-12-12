@@ -1,0 +1,269 @@
+import { describe, expect, it } from "vitest";
+import {
+  MAX_SUBAGENT_STORED_STEPS,
+  SubagentActivityLog,
+  type SubagentLiveProgress,
+  sumSubagentUsageTokens,
+} from "../../src/core/subagent-activity.js";
+import type { ParallelReadonlySubagentsResult, ParallelSubagentsProgress } from "../../src/core/subagent-parallel.js";
+import type { SubagentResult } from "../../src/core/subagent-policy.js";
+import {
+  formatSubagentDuration,
+  renderActiveSubagentsWidgetLines,
+  renderParallelCallLines,
+  renderParallelResultLines,
+  renderSubagentCallLines,
+  renderSubagentResultLines,
+} from "../../src/core/subagent-render.js";
+import {
+  type FooterThemeAdapter,
+  type FooterThemeColor,
+  measureVisibleWidth,
+  stripAnsi,
+} from "../../src/core/tui-footer.js";
+
+const COLOR_CODES: Record<FooterThemeColor, string> = {
+  accent: "36",
+  border: "90",
+  borderAccent: "36",
+  borderMuted: "90",
+  success: "32",
+  error: "31",
+  warning: "33",
+  muted: "37",
+  dim: "2",
+  text: "0",
+};
+
+const THEME: FooterThemeAdapter = {
+  fg(color, text) {
+    return `\x1b[${COLOR_CODES[color]}m${text}\x1b[0m`;
+  },
+  bold(text) {
+    return `\x1b[1m${text}\x1b[0m`;
+  },
+};
+
+describe("subagent activity log and tree card renderer", () => {
+  it("tracks bounded redacted tool steps, step durations, and cumulative assistant usage", () => {
+    let now = 1000;
+    const log = new SubagentActivityLog({ now: () => now, maxStoredSteps: 4 });
+    const fakeSecret = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
+
+    for (let i = 1; i <= 6; i += 1) {
+      log.recordToolCall("read", i === 6 ? `token=${fakeSecret}` : `src/file-${i}.ts`, `tc-${i}`);
+      now += 150;
+      log.recordToolResult("read", i === 5, `tc-${i}`);
+    }
+
+    expect(log.getTotalSteps()).toBe(6);
+    const steps = log.getSteps();
+    expect(steps).toHaveLength(4);
+    expect(steps[0]?.detail).toBe("src/file-3.ts");
+    expect(steps[2]?.status).toBe("error");
+    expect(steps[2]?.durationMs).toBe(150);
+    expect(steps[3]?.detail).toBe("[redacted secret]");
+    expect(steps[3]?.detail).not.toContain(fakeSecret);
+
+    expect(
+      log.addMessageUsage({
+        role: "assistant",
+        usage: { input: 1200, output: 300, cacheRead: 4000, cacheWrite: 500, cost: { total: 0.015 } },
+      }),
+    ).toBe(true);
+    expect(log.addMessageUsage({ role: "user", usage: { input: 999 } })).toBe(false);
+    expect(sumSubagentUsageTokens(log.getUsage())).toBe(6000);
+    expect(MAX_SUBAGENT_STORED_STEPS).toBe(20);
+  });
+
+  it("renders single subagent call, streaming tree card (+N earlier), collapsed card, and expanded card cleanly across widths", () => {
+    const callLines = renderSubagentCallLines({ agent: "code-review", prompt: "Audit src/core/trust-ledger.ts" }, 90, THEME);
+    expect(stripAnsi(callLines[0] ?? "")).toContain("Agent(code-review)");
+    expect(stripAnsi(callLines[0] ?? "")).toContain("Audit src/core/trust-ledger.ts");
+
+    const progress: SubagentLiveProgress = {
+      kind: "subagent_progress",
+      role: "code-review",
+      capability: "readonly-shell",
+      model: "prov/strong",
+      effort: "xhigh",
+      turn: 2,
+      maxTurns: 8,
+      startedAt: 1000,
+      toolCalls: 5,
+      usage: { input: 3000, output: 800, cacheRead: 10000, cacheWrite: 0, cost: 0.02 },
+      steps: [
+        { toolName: "read", detail: "src/a.ts", status: "done", durationMs: 80 },
+        { toolName: "read", detail: "src/b.ts", status: "done", durationMs: 90 },
+        { toolName: "grep", detail: "/verify/ src/", status: "done", durationMs: 120 },
+        { toolName: "bash", detail: "git diff HEAD~1", status: "running" },
+      ],
+      totalSteps: 5,
+    };
+
+    const streaming = renderSubagentResultLines(
+      { content: [{ type: "text", text: "running..." }], details: progress },
+      { isPartial: true, expanded: false, now: () => 5200 },
+      100,
+      THEME,
+    );
+    expect(stripAnsi(streaming[0] ?? "")).toContain("Agent(code-review)");
+    expect(stripAnsi(streaming[0] ?? "")).toContain("4.2s");
+    expect(stripAnsi(streaming[1] ?? "")).toContain("+2 earlier tool uses");
+    expect(stripAnsi(streaming[4] ?? "")).toContain("bash git diff HEAD~1");
+    expect(stripAnsi(streaming[4] ?? "")).toContain("running");
+
+    const settled: SubagentResult = {
+      status: "completed",
+      summary: "No P0/P1 findings.\nLine 2 detail.",
+      turnsUsed: 2,
+      durationMs: 8300,
+      toolsAllowed: ["read", "grep", "find", "ls", "bash"],
+      capability: "readonly-shell",
+      agent: "code-review",
+      model: "prov/strong",
+      effort: "xhigh",
+      loadedSkills: [],
+      mutated: true,
+      toolCalls: 4,
+      usage: { input: 3000, output: 1200, cacheRead: 10000, cacheWrite: 0, cost: 0.03 },
+      steps: progress.steps.map((s) => ({ ...s, status: "done", durationMs: 100 })),
+    };
+
+    const collapsed = renderSubagentResultLines(
+      { content: [{ type: "text", text: "raw" }], details: settled },
+      { isPartial: false, expanded: false },
+      100,
+      THEME,
+    );
+    expect(collapsed).toHaveLength(2);
+    expect(stripAnsi(collapsed[0] ?? "")).toContain("done");
+    expect(stripAnsi(collapsed[0] ?? "")).toContain("4 tools");
+    expect(stripAnsi(collapsed[0] ?? "")).toContain("14k tok");
+    expect(stripAnsi(collapsed[0] ?? "")).toContain("[mutated]");
+    expect(stripAnsi(collapsed[0] ?? "")).toContain("Ctrl+O expand");
+    expect(stripAnsi(collapsed[1] ?? "")).toContain("No P0/P1 findings.");
+
+    const expanded = renderSubagentResultLines(
+      { content: [{ type: "text", text: "raw" }], details: settled },
+      { isPartial: false, expanded: true },
+      100,
+      THEME,
+    );
+    expect(expanded.length).toBeGreaterThan(5);
+    expect(expanded.some((l) => stripAnsi(l).includes("Line 2 detail."))).toBe(true);
+
+    // Strict width invariance and anti-slop (no em dash) across narrow & wide terminals
+    for (const w of [48, 60, 80, 110]) {
+      for (const batch of [streaming, collapsed, expanded]) {
+        const rerendered =
+          batch === streaming
+            ? renderSubagentResultLines({ content: [], details: progress }, { isPartial: true, expanded: false, now: () => 5200 }, w, THEME)
+            : renderSubagentResultLines({ content: [], details: settled }, { isPartial: false, expanded: batch === expanded }, w, THEME);
+        for (const line of rerendered) {
+          expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+          expect(stripAnsi(line)).not.toContain("—");
+        }
+      }
+    }
+  });
+
+  it("renders parallel tree cards (streaming, collapsed, expanded) and transient active widget within width bounds", () => {
+    const pCall = renderParallelCallLines({ tasks: [{ id: "rev", agent: "code-review" }, { id: "sec", agent: "security" }] }, 80, THEME);
+    expect(stripAnsi(pCall[0] ?? "")).toContain("Parallel Agents (2)");
+
+    const liveProgress: ParallelSubagentsProgress = {
+      total: 3,
+      queued: 0,
+      running: 1,
+      completed: 2,
+      failed: 0,
+      startedAt: 1000,
+      tasks: [
+        { id: "code-review", agent: "code-review", capability: "readonly-shell", state: "completed", toolCalls: 7, totalTokens: 14200, durationMs: 5100, summaryPreview: "No P0/P1 findings" },
+        { id: "security", agent: "security", capability: "readonly", state: "completed", toolCalls: 4, totalTokens: 8900, durationMs: 4300, summaryPreview: "Clean boundary check" },
+        { id: "structure", agent: "structure", capability: "readonly", state: "running", toolCalls: 3, totalTokens: 3200, startedAt: 1000, lastActivity: "turn 2/8 · read src/core/tui-footer.ts" },
+      ],
+    };
+    const liveLines = renderParallelResultLines(
+      { content: [], details: liveProgress },
+      { isPartial: true, expanded: false, now: () => 7400 },
+      100,
+      THEME,
+    );
+    expect(liveLines).toHaveLength(4);
+    expect(stripAnsi(liveLines[0] ?? "")).toContain("2/3 done");
+    expect(stripAnsi(liveLines[1] ?? "")).toContain("├─");
+    expect(stripAnsi(liveLines[3] ?? "")).toContain("└─");
+    expect(stripAnsi(liveLines[3] ?? "")).toContain("running");
+
+    const finalRes: ParallelReadonlySubagentsResult = {
+      total: 2,
+      completed: 2,
+      failed: 0,
+      maxConcurrency: 3,
+      durationMs: 6400,
+      mutated: false,
+      usage: { input: 6000, output: 1500, cacheRead: 16000, cacheWrite: 0, cost: 0.04 },
+      results: [
+        {
+          id: "rev",
+          skippedSkills: [],
+          result: {
+            status: "completed",
+            summary: "Looks clean",
+            turnsUsed: 2,
+            durationMs: 5100,
+            toolsAllowed: ["read"],
+            capability: "readonly",
+            agent: "code-review",
+            loadedSkills: [],
+            mutated: false,
+            toolCalls: 3,
+            usage: { input: 3000, output: 800, cacheRead: 8000, cacheWrite: 0, cost: 0.02 },
+            steps: [{ toolName: "read", detail: "src/a.ts", status: "done", durationMs: 50 }],
+          },
+        },
+        {
+          id: "sec",
+          skippedSkills: [],
+          result: {
+            status: "completed",
+            summary: "No leaks",
+            turnsUsed: 1,
+            durationMs: 4300,
+            toolsAllowed: ["read"],
+            capability: "readonly",
+            agent: "security",
+            loadedSkills: [],
+            mutated: false,
+            toolCalls: 2,
+            usage: { input: 3000, output: 700, cacheRead: 8000, cacheWrite: 0, cost: 0.02 },
+            steps: [],
+          },
+        },
+      ],
+    };
+
+    for (const w of [60, 100]) {
+      const collapsed = renderParallelResultLines({ content: [], details: finalRes }, { isPartial: false, expanded: false }, w, THEME);
+      const expanded = renderParallelResultLines({ content: [], details: finalRes }, { isPartial: false, expanded: true }, w, THEME);
+      expect(expanded.length).toBeGreaterThan(collapsed.length);
+      for (const line of [...collapsed, ...expanded]) {
+        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+      }
+    }
+
+    expect(renderActiveSubagentsWidgetLines([], 80, THEME)).toEqual([]);
+    const widget = renderActiveSubagentsWidgetLines(
+      [{ id: "1", role: "code-review", detail: "read src/core/tui-footer.ts", startedAt: 1000 }],
+      60,
+      THEME,
+      () => 5200,
+    );
+    expect(widget).toHaveLength(1);
+    expect(stripAnsi(widget[0] ?? "")).toContain("Subagents (1 active):");
+    expect(measureVisibleWidth(widget[0] ?? "")).toBeLessThanOrEqual(60);
+    expect(formatSubagentDuration(65_000)).toBe("1m5s");
+  });
+});

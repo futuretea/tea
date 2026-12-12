@@ -1,10 +1,16 @@
 import { formatModelRef } from "./agent-cards.js";
 import type { SubagentCapability } from "./config-schema.js";
 import {
+  clipRedactedPreview,
+  mergeSubagentUsages,
+  sumSubagentUsageTokens,
+} from "./subagent-activity.js";
+import {
   type SubagentActivityEvent,
   type SubagentRequest,
   type SubagentResult,
   type SubagentRunStatus,
+  type SubagentUsageTotals,
   formatSubagentActivity,
   runSubagent,
 } from "./subagent-policy.js";
@@ -27,10 +33,16 @@ export interface ParallelTaskProgressItem {
   id: string;
   agent?: string;
   capability: ParallelReadonlyCapability;
+  model?: string;
+  effort?: string;
   state: ParallelTaskLiveState;
   lastActivity?: string;
+  startedAt?: number;
   turnsUsed?: number;
+  toolCalls?: number;
+  totalTokens?: number;
   durationMs?: number;
+  summaryPreview?: string;
 }
 
 export interface ParallelSubagentsProgress {
@@ -39,6 +51,7 @@ export interface ParallelSubagentsProgress {
   running: number;
   completed: number;
   failed: number;
+  startedAt?: number;
   tasks: ParallelTaskProgressItem[];
 }
 
@@ -64,6 +77,7 @@ export interface ParallelReadonlySubagentsResult {
   maxConcurrency: number;
   durationMs: number;
   mutated: boolean;
+  usage?: SubagentUsageTotals;
   results: ParallelSubagentTaskOutcome[];
 }
 
@@ -95,7 +109,7 @@ function makeAbortedResult(task: ParallelSubagentTaskSpec, capability: ParallelR
   };
 }
 
-function buildProgressSnapshot(items: readonly ParallelTaskProgressItem[]): ParallelSubagentsProgress {
+function buildProgressSnapshot(items: readonly ParallelTaskProgressItem[], startedAt: number): ParallelSubagentsProgress {
   let queued = 0;
   let running = 0;
   let completed = 0;
@@ -112,8 +126,40 @@ function buildProgressSnapshot(items: readonly ParallelTaskProgressItem[]): Para
     running,
     completed,
     failed,
+    startedAt,
     tasks: items.map((item) => ({ ...item })),
   };
+}
+
+function applyParallelTaskActivity(liveItem: ParallelTaskProgressItem, event: SubagentActivityEvent): void {
+  if (event.kind === "tool_call" || event.kind === "tool_blocked") {
+    liveItem.toolCalls = (liveItem.toolCalls ?? 0) + 1;
+  }
+  if (event.usage) {
+    liveItem.totalTokens = sumSubagentUsageTokens(event.usage);
+  }
+  if (event.kind !== "usage_update") {
+    liveItem.lastActivity = formatSubagentActivity(event);
+  }
+}
+
+function applyParallelTaskOutcome(liveItem: ParallelTaskProgressItem, result: SubagentResult): void {
+  liveItem.state = result.status;
+  liveItem.turnsUsed = result.turnsUsed;
+  liveItem.toolCalls = result.toolCalls ?? liveItem.toolCalls ?? 0;
+  liveItem.totalTokens = sumSubagentUsageTokens(result.usage) || liveItem.totalTokens || 0;
+  liveItem.durationMs = result.durationMs;
+  liveItem.summaryPreview = clipRedactedPreview(result.summary || result.error || "", 120) || undefined;
+}
+
+function forwardTaskActivity(observer: ((event: SubagentActivityEvent) => void) | undefined, event: SubagentActivityEvent): void {
+  if (!observer) return;
+  try {
+    observer(event);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[tea] parallel subagent activity observer error: ${msg}\n`);
+  }
 }
 
 async function executeParallelTaskItem(args: {
@@ -126,14 +172,15 @@ async function executeParallelTaskItem(args: {
 }): Promise<ParallelSubagentTaskOutcome> {
   if (args.signal?.aborted) {
     const aborted = makeAbortedResult(args.task, args.capability);
-    args.liveItem.state = "aborted";
-    args.liveItem.turnsUsed = 0;
-    args.liveItem.durationMs = 0;
+    applyParallelTaskOutcome(args.liveItem, aborted);
     args.emitProgress();
     return { id: args.task.id, result: aborted, skippedSkills: args.task.skippedSkills ?? [] };
   }
 
   args.liveItem.state = "running";
+  args.liveItem.startedAt = Date.now();
+  args.liveItem.toolCalls = 0;
+  args.liveItem.totalTokens = 0;
   args.emitProgress();
 
   let result: SubagentResult;
@@ -144,15 +191,9 @@ async function executeParallelTaskItem(args: {
       readonlyModeEnabled: true,
       signal: args.signal ?? args.task.request.signal,
       onActivity: (event: SubagentActivityEvent) => {
-        args.liveItem.lastActivity = formatSubagentActivity(event);
+        applyParallelTaskActivity(args.liveItem, event);
         args.emitProgress();
-        if (!args.task.request.onActivity) return;
-        try {
-          args.task.request.onActivity(event);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          process.stderr.write(`[tea] parallel subagent activity observer error: ${msg}\n`);
-        }
+        forwardTaskActivity(args.task.request.onActivity, event);
       },
     });
   } catch (err) {
@@ -163,9 +204,7 @@ async function executeParallelTaskItem(args: {
     };
   }
 
-  args.liveItem.state = result.status;
-  args.liveItem.turnsUsed = result.turnsUsed;
-  args.liveItem.durationMs = result.durationMs;
+  applyParallelTaskOutcome(args.liveItem, result);
   args.emitProgress();
   return { id: args.task.id, result, skippedSkills: args.task.skippedSkills ?? [] };
 }
@@ -190,13 +229,15 @@ export async function runParallelReadonlySubagents(
     id: task.id,
     agent: task.request.agentName,
     capability: clampedCapabilities[idx] ?? "readonly",
+    model: formatModelRef(task.request.model),
+    effort: task.request.thinkingLevel,
     state: "queued",
   }));
   const orderedOutcomes: Array<ParallelSubagentTaskOutcome | undefined> = new Array(input.tasks.length);
   const emitProgress = () => {
     if (!input.onProgress) return;
     try {
-      input.onProgress(buildProgressSnapshot(liveItems));
+      input.onProgress(buildProgressSnapshot(liveItems, start));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[tea] parallel subagent progress observer error: ${msg}\n`);
@@ -235,6 +276,7 @@ export async function runParallelReadonlySubagents(
     maxConcurrency,
     durationMs: Date.now() - start,
     mutated: results.some((item) => item.result.mutated),
+    usage: mergeSubagentUsages(results.map((item) => item.result.usage)),
     results,
   };
 }

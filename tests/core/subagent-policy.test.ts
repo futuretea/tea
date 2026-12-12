@@ -891,5 +891,8 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(blockedEv?.detail).toContain("guard-readonly");
     expect(formatSubagentActivity(readCall!)).toMatch(/^turn \d+\/4 · read /);
     expect(formatSubagentActivity(blockedEv!)).toContain("blocked bash:");
+    expect(res.toolCalls).toBe(2);
+    expect(res.steps?.map((s) => `${s.toolName}:${s.status}`)).toEqual(["read:done", "bash:blocked"]);
+    expect(res.usage).toBeDefined();
   });
 });

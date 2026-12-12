@@ -39,6 +39,7 @@ interface MockHarness {
   entries: Array<{ type: "custom"; customType: string; data: unknown }>;
   notifications: Array<{ message: string; level: string }>;
   statuses: Map<string, string>;
+  widgets: Map<string, unknown>;
   footerFactories: Array<unknown>;
   makeCtx(cwd: string, options?: { hasUI?: boolean; confirmResult?: boolean }): ExtensionContext;
   emit(eventName: string, event: unknown, ctx: ExtensionContext): Promise<unknown[]>;
@@ -52,6 +53,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
   const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
   const notifications: Array<{ message: string; level: string }> = [];
   const statuses = new Map<string, string>();
+  const widgets = new Map<string, unknown>();
   const footerFactories: Array<unknown> = [];
 
   const pi = {
@@ -97,6 +99,10 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
           if (text === undefined) statuses.delete(key);
           else statuses.set(key, text);
         },
+        setWidget: (key: string, content: unknown) => {
+          if (content === undefined) widgets.delete(key);
+          else widgets.set(key, content);
+        },
         setFooter: (factory: unknown) => {
           footerFactories.push(factory);
         },
@@ -117,7 +123,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     await cmd.handler(args, ctx);
   };
 
-  return { pi, handlers, commands, tools, entries, notifications, statuses, footerFactories, makeCtx, emit, runCommand };
+  return { pi, handlers, commands, tools, entries, notifications, statuses, widgets, footerFactories, makeCtx, emit, runCommand };
 }
 
 describe("offline Pi 1.9.0 extensions self-check suite", () => {
@@ -1039,5 +1045,32 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(harness.footerFactories[harness.footerFactories.length - 1]).toBeUndefined();
     await harness.runCommand("footer", "on", ctx);
     expect(typeof harness.footerFactories[harness.footerFactories.length - 1]).toBe("function");
+
+    // Both subagent tools register renderCall & renderResult components and clear active widget after execution
+    const subTool = harness.tools.get("subagent") as {
+      renderCall?: (args: Record<string, unknown>, theme: unknown) => { render(w: number): string[] };
+      renderResult?: (res: unknown, opts: { expanded: boolean; isPartial: boolean }, theme: unknown) => { render(w: number): string[] };
+      execute: (id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, c: ExtensionContext) => Promise<unknown>;
+    };
+    const parTool = harness.tools.get("parallel_readonly_subagents") as {
+      renderCall?: (args: Record<string, unknown>, theme: unknown) => { render(w: number): string[] };
+      renderResult?: (res: unknown, opts: { expanded: boolean; isPartial: boolean }, theme: unknown) => { render(w: number): string[] };
+    };
+    const plainTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+    expect(typeof subTool.renderCall).toBe("function");
+    expect(typeof subTool.renderResult).toBe("function");
+    expect(typeof parTool.renderCall).toBe("function");
+    expect(typeof parTool.renderResult).toBe("function");
+
+    expect(subTool.renderCall?.({ agent: "research", prompt: "check footer" }, plainTheme).render(80)[0]).toContain("Agent(research)");
+    expect(parTool.renderCall?.({ tasks: [{ id: "a" }, { id: "b" }] }, plainTheme).render(80)[0]).toContain("Parallel Agents (2)");
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const res = await subTool.execute("r1", { prompt: "quick check" }, preAborted.signal, undefined, ctx);
+    expect(harness.widgets.has("tea-subagents")).toBe(false);
+    const renderedCard = subTool.renderResult?.(res, { expanded: false, isPartial: false }, plainTheme).render(90) ?? [];
+    expect(renderedCard[0]).toContain("Agent(subagent)");
+    expect(renderedCard[0]).toContain("aborted");
   });
 });

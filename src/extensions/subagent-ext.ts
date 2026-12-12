@@ -4,6 +4,7 @@ import {
   type ResolvedAgentCards,
   formatAgentCatalogSection,
   formatAgentProfileBadge,
+  formatModelRef,
   resolveGrantedSkills,
   resolveMountedAgents,
   resolveSubagentModel,
@@ -32,13 +33,21 @@ import {
   DEFAULT_SUBAGENT_TIMEOUT_MS,
   HARD_MAX_SUBAGENT_TIMEOUT_MS,
   HARD_MAX_SUBAGENT_TURNS,
-  type SubagentActivityEvent,
   type SubagentEffortPolicy,
   type SubagentRequest,
   type SubagentResult,
-  formatSubagentActivity,
   runSubagent,
 } from "../core/subagent-policy.js";
+import type { ActiveSubagentWidgetEntry } from "../core/subagent-render.js";
+import {
+  createInitialSubagentProgress,
+  createSingleActivityUpdater,
+  renderParallelCallComponent,
+  renderParallelResultComponent,
+  renderSubagentCallComponent,
+  renderSubagentResultComponent,
+  syncActiveSubagentsWidget,
+} from "./subagent-ui.js";
 
 const READONLY_MODE_ENTRY_TYPE = "tea-readonly-mode";
 const LEGACY_PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
@@ -260,30 +269,12 @@ function loadSubagentRuntimeContext(cwd: string, env: NodeJS.ProcessEnv): {
   return { teaHome, effective, mounted };
 }
 
-function createSingleActivityUpdater(
-  toolLabel: string,
-  roleLabel: string,
-  capability: SubagentCapability,
-  onUpdate: ((partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void) | undefined,
-): ((event: SubagentActivityEvent) => void) | undefined {
-  if (!onUpdate) return undefined;
-  const recent: string[] = [];
-  return (event) => {
-    const line = formatSubagentActivity(event);
-    if (event.kind !== "turn_start" || recent.length === 0) {
-      recent.push(line);
-      if (recent.length > 4) recent.shift();
-    }
-    const header = `[${toolLabel}] Running ${roleLabel} [${capability}] (turn ${event.turn}/${event.maxTurns})`;
-    const body = recent.map((item) => `- ${item}`).join("\n");
-    onUpdate({ content: [{ type: "text", text: `${header}\n${body}` }], details: event });
-  };
-}
-
 async function executeConfiguredSubagent(args: {
   task: SingleTaskInput;
   mode: CapabilityClampMode;
   toolLabel: string;
+  runKey: string;
+  activeRuns: Map<string, ActiveSubagentWidgetEntry>;
   signal?: AbortSignal;
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
   ctx: ExtensionContext;
@@ -304,16 +295,48 @@ async function executeConfiguredSubagent(args: {
     return { text: `[${args.toolLabel}] ${prepared.error}`, isError: true };
   }
 
-  const roleLabel = prepared.request.agentName ? `@${prepared.request.agentName}` : "default";
+  const role = prepared.request.agentName ?? "subagent";
   const capability = prepared.request.capability ?? "readonly";
+  const model = formatModelRef(prepared.request.model);
+  const startedAt = Date.now();
+  const initialProgress = createInitialSubagentProgress({
+    role,
+    capability,
+    model,
+    effort: prepared.request.thinkingLevel,
+    maxTurns: prepared.request.maxTurns,
+    startedAt,
+  });
   args.onUpdate?.({
-    content: [{ type: "text", text: `[${args.toolLabel}] Running ${roleLabel} [${capability}]...` }],
-    details: undefined,
+    content: [{ type: "text", text: `[${args.toolLabel}] Running @${role} [${capability}]...` }],
+    details: initialProgress,
   });
 
-  const onActivity = createSingleActivityUpdater(args.toolLabel, roleLabel, capability, args.onUpdate);
-  const result = await runSubagent({ ...prepared.request, onActivity });
-  return { text: formatSubagentOutput(args.toolLabel, result, prepared.skipped), result };
+  args.activeRuns.set(args.runKey, { id: args.runKey, role, detail: "starting", startedAt });
+  syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+
+  const onActivity = createSingleActivityUpdater({
+    toolLabel: args.toolLabel,
+    role,
+    capability,
+    model,
+    effort: prepared.request.thinkingLevel,
+    maxTurns: initialProgress.maxTurns,
+    startedAt,
+    onUpdate: args.onUpdate,
+    onDetailChange: (detail) => {
+      args.activeRuns.set(args.runKey, { id: args.runKey, role, detail, startedAt });
+      syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+    },
+  });
+
+  try {
+    const result = await runSubagent({ ...prepared.request, onActivity });
+    return { text: formatSubagentOutput(args.toolLabel, result, prepared.skipped), result };
+  } finally {
+    args.activeRuns.delete(args.runKey);
+    syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+  }
 }
 
 function normalizeTaskId(rawId: string | undefined, agent: string | undefined, index: number, used: Set<string>): string {
@@ -332,6 +355,8 @@ function normalizeTaskId(rawId: string | undefined, agent: string | undefined, i
 async function executeParallelReadonlySubagents(args: {
   tasks: ReadonlyArray<SingleTaskInput & { id?: string }>;
   maxConcurrency?: number;
+  runKey: string;
+  activeRuns: Map<string, ActiveSubagentWidgetEntry>;
   signal?: AbortSignal;
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
   ctx: ExtensionContext;
@@ -371,26 +396,47 @@ async function executeParallelReadonlySubagents(args: {
     specs.push({ id, request: prepared.request, skippedSkills: prepared.skipped });
   }
 
-  const result = await runParallelReadonlySubagents({
-    tasks: specs,
-    maxConcurrency: args.maxConcurrency,
-    signal: args.signal,
-    onProgress: (progress) => {
-      args.onUpdate?.({
-        content: [{ type: "text", text: formatParallelSubagentProgress(progress) }],
-        details: progress,
-      });
-    },
-  });
+  const startedAt = Date.now();
+  args.activeRuns.set(args.runKey, { id: args.runKey, role: `parallel(${specs.length})`, detail: `0/${specs.length} done`, startedAt });
+  syncActiveSubagentsWidget(args.ctx, args.activeRuns);
 
-  return {
-    text: formatParallelSubagentOutput(result),
-    result,
-    ...(result.completed === 0 ? { isError: true } : {}),
-  };
+  try {
+    const result = await runParallelReadonlySubagents({
+      tasks: specs,
+      maxConcurrency: args.maxConcurrency,
+      signal: args.signal,
+      onProgress: (progress) => {
+        args.activeRuns.set(args.runKey, {
+          id: args.runKey,
+          role: `parallel(${progress.total})`,
+          detail: `${progress.completed}/${progress.total} done, ${progress.running} running`,
+          startedAt,
+        });
+        syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+        args.onUpdate?.({
+          content: [{ type: "text", text: formatParallelSubagentProgress(progress) }],
+          details: progress,
+        });
+      },
+    });
+
+    return {
+      text: formatParallelSubagentOutput(result),
+      result,
+      ...(result.completed === 0 ? { isError: true } : {}),
+    };
+  } finally {
+    args.activeRuns.delete(args.runKey);
+    syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+  }
 }
 
-async function handleSubagentSlashCommand(args: string, ctx: ExtensionContext, env: NodeJS.ProcessEnv): Promise<void> {
+async function handleSubagentSlashCommand(
+  args: string,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  activeRuns: Map<string, ActiveSubagentWidgetEntry>,
+): Promise<void> {
   const trimmed = args.trim();
   if (!trimmed) {
     ctx.ui.notify("Usage: /subagent [@<agent>] <prompt> | /subagent list", "warning");
@@ -429,6 +475,8 @@ async function handleSubagentSlashCommand(args: string, ctx: ExtensionContext, e
     task: { agent: agentName, prompt },
     mode: "configured",
     toolLabel: "subagent",
+    runKey: `cmd-${Date.now()}`,
+    activeRuns,
     ctx,
     env,
   });
@@ -458,7 +506,11 @@ function injectMountedAgentCatalog(
   systemPromptOptions.sections.tea_agents = catalog;
 }
 
-function registerParallelReadonlySubagentsTool(pi: ExtensionAPI, env: NodeJS.ProcessEnv): void {
+function registerParallelReadonlySubagentsTool(
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv,
+  activeRuns: Map<string, ActiveSubagentWidgetEntry>,
+): void {
   pi.registerTool({
     name: "parallel_readonly_subagents",
     label: "Parallel Read-Only Subagents",
@@ -468,10 +520,14 @@ function registerParallelReadonlySubagentsTool(pi: ExtensionAPI, env: NodeJS.Pro
     parameters: ParallelReadonlySubagentsParams,
     annotations: { readOnlyHint: true },
     executionMode: "parallel",
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    renderCall: renderParallelCallComponent,
+    renderResult: renderParallelResultComponent,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
       const outcome = await executeParallelReadonlySubagents({
         tasks: params.tasks,
         maxConcurrency: params.maxConcurrency,
+        runKey: `parallel:${toolCallId}`,
+        activeRuns,
         signal,
         onUpdate,
         ctx,
@@ -487,9 +543,16 @@ function registerParallelReadonlySubagentsTool(pi: ExtensionAPI, env: NodeJS.Pro
 }
 
 export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+  const activeRuns = new Map<string, ActiveSubagentWidgetEntry>();
+
   pi.on("before_agent_start", (event, ctx) => {
     injectMountedAgentCatalog(event.systemPromptOptions, ctx.cwd, env);
     return undefined;
+  });
+
+  pi.on("session_shutdown", (_event, ctx) => {
+    activeRuns.clear();
+    syncActiveSubagentsWidget(ctx, activeRuns);
   });
 
   pi.registerTool({
@@ -500,11 +563,15 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
     promptSnippet: "Run an isolated subagent (optionally selecting a mounted agent role and granting specific skills on demand).",
     parameters: SubagentParams,
     executionMode: "sequential",
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    renderCall: renderSubagentCallComponent,
+    renderResult: renderSubagentResultComponent,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
       const outcome = await executeConfiguredSubagent({
         task: params,
         mode: "configured",
         toolLabel: "subagent",
+        runKey: `sub:${toolCallId}`,
+        activeRuns,
         signal,
         onUpdate,
         ctx,
@@ -518,12 +585,12 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
     },
   });
 
-  registerParallelReadonlySubagentsTool(pi, env);
+  registerParallelReadonlySubagentsTool(pi, env, activeRuns);
 
   pi.registerCommand("subagent", {
     description: "Run an isolated subagent: /subagent [@<agent>] <prompt> | /subagent list",
     async handler(args, ctx) {
-      await handleSubagentSlashCommand(args, ctx, env);
+      await handleSubagentSlashCommand(args, ctx, env, activeRuns);
     },
   });
 }

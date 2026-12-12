@@ -12,11 +12,24 @@ import type { GuardrailsConfig, SubagentCapability, SubagentEffort } from "./con
 import { detectGitWriteSubcommand, evaluateToolCallGuardrail, isShellMutatingCommand } from "./guardrails.js";
 import {
   type SubagentActivityEvent,
+  SubagentActivityLog,
+  type SubagentLiveProgress,
+  type SubagentStepRecord,
+  type SubagentUsageTotals,
+  createEmptySubagentUsage,
   formatSubagentActivity,
   summarizeSubagentToolInput,
 } from "./subagent-activity.js";
 
-export { type SubagentActivityEvent, formatSubagentActivity, summarizeSubagentToolInput };
+export {
+  type SubagentActivityEvent,
+  SubagentActivityLog,
+  type SubagentLiveProgress,
+  type SubagentStepRecord,
+  type SubagentUsageTotals,
+  formatSubagentActivity,
+  summarizeSubagentToolInput,
+};
 
 export const READONLY_SUBAGENT_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const SHELL_SUBAGENT_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
@@ -106,6 +119,9 @@ export interface SubagentResult {
   effortPolicy?: SubagentEffortPolicy;
   loadedSkills: Array<{ name: string; filePath: string }>;
   mutated: boolean;
+  toolCalls?: number;
+  usage?: SubagentUsageTotals;
+  steps?: SubagentStepRecord[];
   error?: string;
 }
 
@@ -223,6 +239,7 @@ interface SubagentRunTracker {
   timedOut: boolean;
   abortedByParent: boolean;
   mutated: boolean;
+  activityLog: SubagentActivityLog;
 }
 
 function evaluateSubagentToolBlock(
@@ -303,22 +320,13 @@ function createSubagentPolicyExtension(
       );
       if (reason) {
         blockedToolCallIds.add(event.toolCallId);
-        emitActivitySafe(request, {
-          kind: "tool_blocked",
-          turn: currentTurn(),
-          maxTurns,
-          toolName: event.toolName,
-          detail: reason,
-        });
+        tracker.activityLog.recordToolBlocked(event.toolName, reason, event.toolCallId);
+        emitActivitySafe(request, { kind: "tool_blocked", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, detail: reason });
         return { block: true, reason };
       }
-      emitActivitySafe(request, {
-        kind: "tool_call",
-        turn: currentTurn(),
-        maxTurns,
-        toolName: event.toolName,
-        detail: summarizeSubagentToolInput(event.toolName, event.input),
-      });
+      const detail = summarizeSubagentToolInput(event.toolName, event.input);
+      tracker.activityLog.recordToolCall(event.toolName, detail, event.toolCallId);
+      emitActivitySafe(request, { kind: "tool_call", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, detail });
       return undefined;
     });
 
@@ -326,14 +334,15 @@ function createSubagentPolicyExtension(
       if (blockedToolCallIds.delete(event.toolCallId)) return undefined;
       const isError = Boolean(event.isError);
       recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, tracker);
-      emitActivitySafe(request, {
-        kind: "tool_result",
-        turn: currentTurn(),
-        maxTurns,
-        toolName: event.toolName,
-        isError,
-      });
+      tracker.activityLog.recordToolResult(event.toolName, isError, event.toolCallId);
+      emitActivitySafe(request, { kind: "tool_result", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, isError });
       return undefined;
+    });
+
+    pi.on("message_end", (event) => {
+      if (tracker.activityLog.addMessageUsage(event.message)) {
+        emitActivitySafe(request, { kind: "usage_update", turn: currentTurn(), maxTurns, usage: tracker.activityLog.getUsage() });
+      }
     });
 
     pi.on("turn_start", () => {
@@ -422,6 +431,9 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
       effortPolicy: request.effortPolicy,
       loadedSkills,
       mutated: false,
+      toolCalls: 0,
+      usage: createEmptySubagentUsage(),
+      steps: [],
     };
   }
 
@@ -432,6 +444,7 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
     timedOut: false,
     abortedByParent: false,
     mutated: false,
+    activityLog: new SubagentActivityLog(),
   };
   const triggerAbort = () => {
     if (session) void session.abort();
@@ -526,6 +539,9 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
       effortPolicy: request.effortPolicy,
       loadedSkills,
       mutated: tracker.mutated,
+      toolCalls: tracker.activityLog.getTotalSteps(),
+      usage: tracker.activityLog.getUsage(),
+      steps: tracker.activityLog.getSteps(),
     };
   } catch (err) {
     const status = resolveRunStatus(tracker, "error");
@@ -542,6 +558,9 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
       effortPolicy: request.effortPolicy,
       loadedSkills,
       mutated: tracker.mutated,
+      toolCalls: tracker.activityLog.getTotalSteps(),
+      usage: tracker.activityLog.getUsage(),
+      steps: tracker.activityLog.getSteps(),
       error: status === "error" ? (err instanceof Error ? err.message : String(err)) : undefined,
     };
   } finally {
