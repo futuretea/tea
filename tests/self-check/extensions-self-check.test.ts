@@ -15,6 +15,8 @@ import type {
 import { afterEach, describe, expect, it } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
 import { readSessionReadonlyMode } from "../../src/extensions/subagent-ext.js";
+import { clampCapabilityCeiling, resolveResumeTarget } from "../../src/extensions/subagent-ui.js";
+import { SubagentRunHistoryStore } from "../../src/core/subagent-activity.js";
 
 const tempDirs: string[] = [];
 
@@ -1069,8 +1071,77 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     preAborted.abort();
     const res = await subTool.execute("r1", { prompt: "quick check" }, preAborted.signal, undefined, ctx);
     expect(harness.widgets.has("tea-subagents")).toBe(false);
+    const resObj = res as { details?: { runId?: string; messages?: unknown } };
+    expect(resObj.details?.runId).toMatch(/^subagent-1$/);
+    // Raw child messages MUST be stripped from persisted tool details
+    expect(resObj.details?.messages).toBeUndefined();
+
     const renderedCard = subTool.renderResult?.(res, { expanded: false, isPartial: false }, plainTheme).render(90) ?? [];
     expect(renderedCard[0]).toContain("Agent(subagent)");
+    expect(renderedCard[0]).toContain("#subagent-1");
     expect(renderedCard[0]).toContain("aborted");
+
+    // parallel_readonly_subagents records child runIds and strips raw messages from details
+    const parRes = await parTool.execute(
+      "p1",
+      { tasks: [{ id: "t1", prompt: "check a" }, { id: "t2", prompt: "check b" }] },
+      preAborted.signal,
+      undefined,
+      ctx,
+    );
+    const parDetails = (parRes as { details?: { results?: Array<{ result: { runId?: string; messages?: unknown } }> } }).details;
+    expect(parDetails?.results).toHaveLength(2);
+    for (const item of parDetails?.results ?? []) {
+      expect(item.result.runId).toMatch(/^subagent-\d+$/);
+      expect(item.result.messages).toBeUndefined();
+    }
+
+    // /subagent history inspects session runs, and resume enforces same-cwd, same-role, non-empty, and non-escalating capability
+    const prevNotifies = harness.notifications.length;
+    await harness.runCommand("subagent", "history", ctx);
+    expect(harness.notifications.slice(prevNotifies).some((n) => n.message.includes("subagent-1"))).toBe(true);
+
+    const store = new SubagentRunHistoryStore();
+    const saved = store.record({
+      role: "research",
+      agent: "research",
+      capability: "readonly",
+      cwd: repo,
+      prompt: "inspect",
+      status: "completed",
+      summary: "found x",
+      turnsUsed: 1,
+      durationMs: 200,
+      toolCalls: 1,
+      usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, cost: 0 },
+      steps: [],
+      mutated: false,
+      completedAt: Date.now(),
+      messages: [
+        { role: "user", content: "inspect" },
+        { role: "assistant", content: [{ type: "text", text: "found x" }], stopReason: "stop" },
+      ],
+    });
+    const emptyMsgRun = store.record({ ...saved, role: "empty", agent: "empty", messages: [] });
+    expect(resolveResumeTarget("nonexistent", undefined, repo, store).ok).toBe(false);
+    expect(resolveResumeTarget(saved.id, undefined, makeTempDir("other-cwd-"), store).ok).toBe(false);
+    expect(resolveResumeTarget(saved.id, "coding", repo, store).ok).toBe(false);
+    expect(resolveResumeTarget(emptyMsgRun.id, "empty", repo, store).ok).toBe(false);
+    expect(resolveResumeTarget(saved.id, "research", repo, store).ok).toBe(true);
+    expect(clampCapabilityCeiling("write", "readonly")).toBe("readonly");
+    expect(clampCapabilityCeiling("write", "readonly-shell")).toBe("readonly-shell");
+    expect(clampCapabilityCeiling("readonly", "write")).toBe("readonly");
+
+    // session_start and session_shutdown both clear history so prior runs cannot leak across sessions
+    await harness.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+    const postReset = harness.notifications.length;
+    await harness.runCommand("subagent", "history", ctx);
+    expect(harness.notifications.slice(postReset).some((n) => n.message.includes("No subagent runs recorded"))).toBe(true);
+
+    await subTool.execute("r2", { prompt: "post-start check" }, preAborted.signal, undefined, ctx);
+    await harness.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+    const postShutdown = harness.notifications.length;
+    await harness.runCommand("subagent", "history", ctx);
+    expect(harness.notifications.slice(postShutdown).some((n) => n.message.includes("No subagent runs recorded"))).toBe(true);
   });
 });

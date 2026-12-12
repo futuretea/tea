@@ -159,16 +159,18 @@ function firstTextContent(result: ToolResultLike): string {
 }
 
 export function renderSubagentCallLines(
-  args: { agent?: string; prompt?: string } | undefined,
+  args: { agent?: string; prompt?: string; resume?: string } | undefined,
   width: number,
   theme: FooterThemeAdapter,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
   const role = args?.agent?.trim() || "subagent";
+  const resumeId = args?.resume?.trim().replace(/^#/, "");
+  const resumeTag = resumeId ? ` ${theme.fg("dim", `resume #${resumeId}`)}` : "";
   const promptPreview = args?.prompt ? clipRedactedPreview(args.prompt, 70) : "";
   const title = theme.bold(theme.fg("accent", `Agent(${role})`));
   const suffix = promptPreview ? `  ${theme.fg("muted", promptPreview)}` : "";
-  return [truncateAnsiToWidth(`${title}${suffix}`, safeWidth)];
+  return [truncateAnsiToWidth(`${title}${resumeTag}${suffix}`, safeWidth)];
 }
 
 function renderStreamingSubagentLines(
@@ -199,6 +201,12 @@ function renderStreamingSubagentLines(
   return lines;
 }
 
+function combineSummaryAndError(summary: string, error: string | undefined): string {
+  if (summary && error) return `${summary}\n\nError: ${error}`;
+  if (error) return `Error: ${error}`;
+  return summary;
+}
+
 function renderSettledSubagentLines(
   res: SubagentResult,
   rawText: string,
@@ -210,25 +218,28 @@ function renderSettledSubagentLines(
   const meta = statusMeta(res.status);
   const toolCalls = res.toolCalls ?? res.steps?.length ?? 0;
   const metrics = formatMetricsSummary(toolCalls, res.usage, res.durationMs);
+  const idTag = res.runId ? ` ${theme.fg("dim", `#${res.runId}`)}` : "";
+  const resumedTag = res.resumedFrom ? ` ${theme.fg("accent", "[resumed]")}` : "";
   const mutatedTag = res.mutated ? ` ${theme.fg("warning", "[mutated]")}` : "";
   const title = theme.bold(theme.fg("text", `Agent(${role})`));
 
   if (!expanded) {
-    const left = `${title}  ${theme.fg(meta.color, meta.label)} ${theme.fg("dim", metrics)}${mutatedTag}`;
+    const left = `${title}${idTag}  ${theme.fg(meta.color, meta.label)} ${theme.fg("dim", metrics)}${resumedTag}${mutatedTag}`;
     const right = theme.fg("dim", "Ctrl+O expand");
-    const preview = clipRedactedPreview(res.summary || res.error || "(no summary returned)", 140);
+    const previewSource = res.error ? `Error: ${res.error}` : res.summary || "(no summary returned)";
+    const preview = clipRedactedPreview(previewSource, 140);
     return [
       alignRow(left, right, width),
-      truncateAnsiToWidth(`  ${theme.fg("dim", "⎿")} ${theme.fg("muted", preview)}`, width),
+      truncateAnsiToWidth(`  ${theme.fg("dim", "⎿")} ${theme.fg(res.error ? "error" : "muted", preview)}`, width),
     ];
   }
 
   const roleInfo = theme.fg("dim", formatRoleMeta(res.capability, res.model, res.effort));
-  const lines = [alignRow(`${title}  ${theme.fg(meta.color, meta.label)}  ${roleInfo}${mutatedTag}`, theme.fg("muted", metrics), width)];
+  const lines = [alignRow(`${title}${idTag}  ${theme.fg(meta.color, meta.label)}  ${roleInfo}${resumedTag}${mutatedTag}`, theme.fg("muted", metrics), width)];
   for (const step of res.steps ?? []) {
     lines.push(formatStepLine(step, width, theme));
   }
-  const body = res.summary || res.error || rawText || "(no summary returned)";
+  const body = combineSummaryAndError(res.summary, res.error) || rawText || "(no summary returned)";
   lines.push(...formatExpandedBodyLines(body, width, theme));
   return lines;
 }
@@ -327,7 +338,7 @@ function renderParallelResultCard(
     toolCalls: result.toolCalls ?? result.steps?.length ?? 0,
     totalTokens: sumSubagentUsageTokens(result.usage),
     durationMs: result.durationMs,
-    summaryPreview: clipRedactedPreview(result.summary || result.error || "(no summary)", 100),
+    summaryPreview: clipRedactedPreview(result.error ? `Error: ${result.error}` : result.summary || "(no summary)", 100),
   }));
   const labelWidth = computeParallelLabelWidth(items);
   items.forEach((item, idx) => {
@@ -337,11 +348,12 @@ function renderParallelResultCard(
   if (expanded) {
     for (const { id, result } of res.results) {
       const role = result.agent ? `@${result.agent}` : "default";
-      lines.push(truncateAnsiToWidth(`  ${theme.bold(theme.fg("accent", `[${id}] ${role}`))}`, width));
+      const runTag = result.runId ? ` ${theme.fg("dim", `#${result.runId}`)}` : "";
+      lines.push(truncateAnsiToWidth(`  ${theme.bold(theme.fg("accent", `[${id}] ${role}`))}${runTag}`, width));
       for (const step of result.steps ?? []) {
         lines.push(formatStepLine(step, width, theme));
       }
-      lines.push(...formatExpandedBodyLines(result.summary || result.error || "(no summary)", width, theme));
+      lines.push(...formatExpandedBodyLines(combineSummaryAndError(result.summary, result.error) || "(no summary)", width, theme));
     }
   }
   return lines;

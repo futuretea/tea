@@ -299,6 +299,7 @@ export function formatParallelSubagentOutput(res: ParallelReadonlySubagentsResul
   const blocks = res.results.map(({ id, result, skippedSkills }) => {
     const meta = [
       `## [${id}]`,
+      result.runId ? `runId=${result.runId}` : undefined,
       result.agent ? `agent=${result.agent}` : undefined,
       `capability=${result.capability}`,
       result.model ? `model=${result.model}` : undefined,

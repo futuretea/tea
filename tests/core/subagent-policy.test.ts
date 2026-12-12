@@ -894,5 +894,73 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(res.toolCalls).toBe(2);
     expect(res.steps?.map((s) => `${s.toolName}:${s.status}`)).toEqual(["read:done", "bash:blocked"]);
     expect(res.usage).toBeDefined();
+    expect(res.messages?.length).toBeGreaterThanOrEqual(2);
+
+    // Resuming with seeded messages carries prior conversation context while enforcing current stricter guardrails
+    let resumedContextDump = "";
+    let resumeTurn = 0;
+    const resumed = await runSubagent({
+      prompt: "Follow-up: re-verify findings",
+      cwd: repo,
+      agentDir,
+      capability: "write",
+      readonlyModeEnabled: true,
+      maxTurns: 4,
+      modelRuntime: runtime,
+      model,
+      resumeMessages: res.messages,
+      streamFn: (modelArg, ctxArg) => {
+        resumeTurn += 1;
+        const mod = modelArg as { api: string; provider: string; id: string };
+        if (resumeTurn === 1) {
+          resumedContextDump = JSON.stringify((ctxArg as { messages?: unknown })?.messages ?? []);
+          return makeAssistantStream({
+            role: "assistant",
+            content: [{ type: "toolCall", id: "resume-write-1", name: "write", arguments: { path: "blocked.txt", content: "nope" } }],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          });
+        }
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: "Resumed verification complete." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+    });
+    expect(resumed.status).toBe("completed");
+    expect(resumed.mutated).toBe(false);
+    expect(resumed.steps?.some((s) => s.toolName === "write" && s.status === "blocked")).toBe(true);
+    expect(resumed.summary).toContain("Resumed verification complete.");
+    expect(resumedContextDump).toContain("Activity check complete.");
+    expect(resumedContextDump).toContain("Follow-up: re-verify findings");
+
+    // Failed resumed run MUST NOT leak stale prior-segment summary and MUST surface the current error
+    const failedResume = await runSubagent({
+      prompt: "Another follow-up that fails",
+      cwd: repo,
+      agentDir,
+      capability: "readonly",
+      maxTurns: 2,
+      modelRuntime: runtime,
+      model,
+      resumeMessages: resumed.messages,
+      streamFn: () => {
+        throw new Error("invalid request: model rejected payload");
+      },
+    });
+    expect(failedResume.status).toBe("error");
+    expect(failedResume.summary).toBe("");
+    expect(failedResume.error).toContain("invalid request: model rejected payload");
+    expect(failedResume.messages?.length).toBeGreaterThanOrEqual(2);
   });
 });

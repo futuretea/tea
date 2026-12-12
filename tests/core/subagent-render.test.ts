@@ -3,6 +3,8 @@ import {
   MAX_SUBAGENT_STORED_STEPS,
   SubagentActivityLog,
   type SubagentLiveProgress,
+  SubagentRunHistoryStore,
+  extractResumableMessages,
   sumSubagentUsageTokens,
 } from "../../src/core/subagent-activity.js";
 import type { ParallelReadonlySubagentsResult, ParallelSubagentsProgress } from "../../src/core/subagent-parallel.js";
@@ -265,5 +267,104 @@ describe("subagent activity log and tree card renderer", () => {
     expect(stripAnsi(widget[0] ?? "")).toContain("Subagents (1 active):");
     expect(measureVisibleWidth(widget[0] ?? "")).toBeLessThanOrEqual(60);
     expect(formatSubagentDuration(65_000)).toBe("1m5s");
+  });
+
+  it("extracts resumable messages safely (trimming trailing incomplete toolCall/toolResult/aborted turns) and bounds SubagentRunHistoryStore", () => {
+    const cleaned = extractResumableMessages([
+      { role: "user", content: "review auth.ts" },
+      { role: "assistant", content: [{ type: "text", text: "Looks good." }], stopReason: "stop" },
+      { role: "user", content: "also check foo.ts" },
+      { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }], stopReason: "toolUse" },
+      { role: "toolResult", toolCallId: "t1", toolName: "read", content: [{ type: "text", text: "file body" }], isError: false },
+    ]);
+    expect(cleaned).toHaveLength(2);
+    expect((cleaned[1] as { role: string }).role).toBe("assistant");
+
+    const store = new SubagentRunHistoryStore(2);
+    const e1 = store.record({
+      role: "code-review",
+      agent: "code-review",
+      capability: "readonly",
+      cwd: "/repo",
+      prompt: "first",
+      status: "completed",
+      summary: "clean",
+      turnsUsed: 1,
+      durationMs: 500,
+      toolCalls: 2,
+      usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0.01 },
+      steps: [],
+      mutated: false,
+      completedAt: 1000,
+      messages: cleaned,
+    });
+    expect(e1.id).toBe("code-review-1");
+    expect(store.get("#CODE-REVIEW-1")?.id).toBe("code-review-1");
+
+    store.updateResumed(e1.id, {
+      capability: "readonly",
+      prompt: "second",
+      status: "completed",
+      summary: "re-verified",
+      turnsUsed: 2,
+      durationMs: 700,
+      toolCalls: 3,
+      usage: { input: 200, output: 80, cacheRead: 0, cacheWrite: 0, cost: 0.02 },
+      steps: [],
+      mutated: false,
+      completedAt: 2000,
+      messages: cleaned,
+    });
+    const updated = store.get(e1.id);
+    expect(updated?.turnsUsed).toBe(3);
+    expect(updated?.toolCalls).toBe(5);
+    expect(updated?.resumedCount).toBe(1);
+
+    // Resuming an older entry refreshes its LRU recency so the untouched entry is evicted first
+    const e2 = store.record({ ...e1, role: "research", prompt: "r2", messages: cleaned });
+    store.updateResumed(e1.id, {
+      capability: "readonly",
+      prompt: "third",
+      status: "completed",
+      summary: "kept warm",
+      turnsUsed: 1,
+      durationMs: 300,
+      toolCalls: 1,
+      usage: { input: 50, output: 20, cacheRead: 0, cacheWrite: 0, cost: 0.005 },
+      steps: [],
+      mutated: false,
+      completedAt: 2500,
+      messages: cleaned,
+    });
+    store.record({ ...e1, role: "security", prompt: "r3", messages: cleaned });
+    expect(store.list()).toHaveLength(2);
+    expect(store.get(e1.id)).toBeDefined();
+    expect(store.get(e2.id)).toBeUndefined();
+    store.clear();
+    expect(store.list()).toEqual([]);
+
+    // Call card shows resume tag, and settled error cards always surface error text even alongside summary
+    const resumeCall = renderSubagentCallLines({ prompt: "check billing", resume: "#code-review-1" }, 80, THEME);
+    expect(stripAnsi(resumeCall[0] ?? "")).toContain("resume #code-review-1");
+
+    const errorSettled: SubagentResult = {
+      status: "error",
+      summary: "Partial interim output",
+      error: "provider 503",
+      turnsUsed: 1,
+      durationMs: 400,
+      toolsAllowed: ["read"],
+      capability: "readonly",
+      agent: "code-review",
+      loadedSkills: [],
+      mutated: false,
+      toolCalls: 1,
+      steps: [],
+    };
+    const errCollapsed = renderSubagentResultLines({ content: [], details: errorSettled }, { isPartial: false, expanded: false }, 90, THEME);
+    const errExpanded = renderSubagentResultLines({ content: [], details: errorSettled }, { isPartial: false, expanded: true }, 90, THEME);
+    expect(stripAnsi(errCollapsed[1] ?? "")).toContain("Error: provider 503");
+    expect(errExpanded.map(stripAnsi).join("\n")).toContain("Partial interim output");
+    expect(errExpanded.map(stripAnsi).join("\n")).toContain("Error: provider 503");
   });
 });

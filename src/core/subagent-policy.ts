@@ -18,6 +18,7 @@ import {
   type SubagentUsageTotals,
   createEmptySubagentUsage,
   formatSubagentActivity,
+  resolveSubagentSegmentOutcome,
   summarizeSubagentToolInput,
 } from "./subagent-activity.js";
 
@@ -104,6 +105,8 @@ export interface SubagentRequest {
   onSessionCreated?: (info: SubagentSessionInspection) => void;
   onActivity?: (event: SubagentActivityEvent) => void;
   onDispose?: () => void;
+  /** Prior conversation messages seeded into a fresh in-memory session for same-session resume. */
+  resumeMessages?: ReadonlyArray<unknown>;
 }
 
 export interface SubagentResult {
@@ -122,6 +125,9 @@ export interface SubagentResult {
   toolCalls?: number;
   usage?: SubagentUsageTotals;
   steps?: SubagentStepRecord[];
+  runId?: string;
+  resumedFrom?: string;
+  messages?: ReadonlyArray<unknown>;
   error?: string;
 }
 
@@ -176,26 +182,6 @@ export function createSubagentIsolationSettings(): SettingsManager {
     },
     { projectTrusted: false },
   );
-}
-
-function extractAssistantSummary(messages: ReadonlyArray<unknown>): string {
-  const collected: string[] = [];
-  for (const msg of messages) {
-    if (typeof msg !== "object" || msg === null) continue;
-    const record = msg as { role?: unknown; content?: unknown };
-    if (record.role !== "assistant" || !Array.isArray(record.content)) continue;
-    const texts: string[] = [];
-    for (const block of record.content) {
-      if (typeof block === "object" && block !== null) {
-        const b = block as { type?: unknown; text?: unknown };
-        if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
-          texts.push(b.text.trim());
-        }
-      }
-    }
-    if (texts.length > 0) collected.push(texts.join("\n"));
-  }
-  return collected.length > 0 ? (collected[collected.length - 1] ?? "") : "";
 }
 
 function buildRuntimePolicyHeader(
@@ -409,6 +395,57 @@ function resolveRunStatus(tracker: SubagentRunTracker, fallback: "completed" | "
   return fallback;
 }
 
+function createSeededSessionManager(cwd: string, resumeMessages: ReadonlyArray<unknown> | undefined): SessionManager {
+  const sessionManager = SessionManager.inMemory(cwd);
+  if (resumeMessages) {
+    for (const priorMsg of resumeMessages) {
+      sessionManager.appendMessage(priorMsg as never);
+    }
+  }
+  return sessionManager;
+}
+
+function buildSubagentResult(args: {
+  status: SubagentRunStatus;
+  start: number;
+  tools: readonly string[];
+  capability: SubagentCapability;
+  request: SubagentRequest;
+  loadedSkills: Array<{ name: string; filePath: string }>;
+  requestedModelRef: string | undefined;
+  tracker?: SubagentRunTracker;
+  session?: AgentSession;
+  seededMessageCount?: number;
+  err?: unknown;
+}): SubagentResult {
+  const { status: rawStatus, start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount = 0, err } = args;
+  const outcome = resolveSubagentSegmentOutcome({
+    rawStatus,
+    sessionMessages: session?.messages,
+    seededMessageCount,
+    err,
+  });
+  return {
+    status: outcome.status,
+    summary: outcome.summary,
+    turnsUsed: tracker?.turnsUsed ?? 0,
+    durationMs: Date.now() - start,
+    toolsAllowed: tools,
+    capability,
+    agent: request.agentName,
+    model: formatModelRef(session?.model) ?? requestedModelRef,
+    effort: session?.thinkingLevel ?? request.thinkingLevel,
+    effortPolicy: request.effortPolicy,
+    loadedSkills,
+    mutated: tracker?.mutated ?? false,
+    toolCalls: tracker?.activityLog.getTotalSteps() ?? 0,
+    usage: tracker?.activityLog.getUsage() ?? createEmptySubagentUsage(),
+    steps: tracker?.activityLog.getSteps() ?? [],
+    ...(outcome.messages !== undefined ? { messages: outcome.messages } : {}),
+    ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+  };
+}
+
 export async function runSubagent(request: SubagentRequest): Promise<SubagentResult> {
   const start = Date.now();
   const capability: SubagentCapability = request.capability ?? "readonly";
@@ -418,26 +455,11 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
   const requestedModelRef = formatModelRef(request.model);
 
   if (request.signal?.aborted) {
-    return {
-      status: "aborted",
-      summary: "",
-      turnsUsed: 0,
-      durationMs: Date.now() - start,
-      toolsAllowed: tools,
-      capability,
-      agent: request.agentName,
-      model: requestedModelRef,
-      effort: request.thinkingLevel,
-      effortPolicy: request.effortPolicy,
-      loadedSkills,
-      mutated: false,
-      toolCalls: 0,
-      usage: createEmptySubagentUsage(),
-      steps: [],
-    };
+    return buildSubagentResult({ status: "aborted", start, tools, capability, request, loadedSkills, requestedModelRef });
   }
 
   let session: AgentSession | undefined;
+  let seededMessageCount = 0;
   const tracker: SubagentRunTracker = {
     turnsUsed: 0,
     turnBudgetExceeded: false,
@@ -489,6 +511,8 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
     });
     await loader.reload();
 
+    const sessionManager = createSeededSessionManager(request.cwd, request.resumeMessages);
+
     const created = await createAgentSession({
       cwd: request.cwd,
       agentDir: request.agentDir,
@@ -498,10 +522,11 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
       tools: [...tools],
       excludeTools: [...excludedTools],
       resourceLoader: loader,
-      sessionManager: SessionManager.inMemory(),
+      sessionManager,
       settingsManager,
     });
     session = created.session;
+    seededMessageCount = session.messages.length;
 
     const agentWithStream = session.agent as unknown as { streamFunction: (...args: unknown[]) => unknown };
     agentWithStream.streamFunction = wrapAbortAwareStreamFn(request.streamFn ?? agentWithStream.streamFunction, tracker);
@@ -526,43 +551,32 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
 
     await session.prompt(request.prompt, { expandPromptTemplates: false });
 
-    return {
+    return buildSubagentResult({
       status: resolveRunStatus(tracker, "completed"),
-      summary: extractAssistantSummary(session.messages),
-      turnsUsed: tracker.turnsUsed,
-      durationMs: Date.now() - start,
-      toolsAllowed: tools,
+      start,
+      tools,
       capability,
-      agent: request.agentName,
-      model: effectiveModelRef,
-      effort: effectiveEffort,
-      effortPolicy: request.effortPolicy,
+      request,
       loadedSkills,
-      mutated: tracker.mutated,
-      toolCalls: tracker.activityLog.getTotalSteps(),
-      usage: tracker.activityLog.getUsage(),
-      steps: tracker.activityLog.getSteps(),
-    };
+      requestedModelRef,
+      tracker,
+      session,
+      seededMessageCount,
+    });
   } catch (err) {
-    const status = resolveRunStatus(tracker, "error");
-    return {
-      status,
-      summary: session ? extractAssistantSummary(session.messages) : "",
-      turnsUsed: tracker.turnsUsed,
-      durationMs: Date.now() - start,
-      toolsAllowed: tools,
+    return buildSubagentResult({
+      status: resolveRunStatus(tracker, "error"),
+      start,
+      tools,
       capability,
-      agent: request.agentName,
-      model: formatModelRef(session?.model) ?? requestedModelRef,
-      effort: session?.thinkingLevel ?? request.thinkingLevel,
-      effortPolicy: request.effortPolicy,
+      request,
       loadedSkills,
-      mutated: tracker.mutated,
-      toolCalls: tracker.activityLog.getTotalSteps(),
-      usage: tracker.activityLog.getUsage(),
-      steps: tracker.activityLog.getSteps(),
-      error: status === "error" ? (err instanceof Error ? err.message : String(err)) : undefined,
-    };
+      requestedModelRef,
+      tracker,
+      session,
+      seededMessageCount,
+      err,
+    });
   } finally {
     if (timer) clearTimeout(timer);
     request.signal?.removeEventListener("abort", onParentAbort);
