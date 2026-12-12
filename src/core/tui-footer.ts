@@ -464,10 +464,8 @@ export function renderTeaFooterLines(input: TeaFooterRenderInput, theme: FooterT
   const width = Math.max(1, Math.floor(input.width));
   const sepPipe = theme.fg("dim", "  ");
 
-  // Top hairline divider
-  const divider = theme.fg("borderMuted", "─".repeat(width));
-
   // Row 1: workspace (dimmed prefix, crisp leaf) + git branch (left) | model + thinking level (right)
+  // Note: Pi's editor already renders its own bottom border directly above the footer, so no extra divider line is added here.
   const row1Right = formatModelRight(input, theme);
   const row1LeftBudget = Math.max(1, width - measureVisibleWidth(row1Right) - 2);
   const row1Left = buildRow1Left(input, row1LeftBudget, theme);
@@ -482,7 +480,7 @@ export function renderTeaFooterLines(input: TeaFooterRenderInput, theme: FooterT
   const row2Left = formatStatsLeft(input.usageTotals, theme, row2LeftBudget);
   const row2 = alignLeftRight(row2Left, row2Right, width);
 
-  const lines = [divider, row1, row2];
+  const lines = [row1, row2];
 
   // Optional Row 3: extension statuses ([READONLY], [GIT-ALLOW once], [GATE-BYPASS ...], plan-mode, etc.)
   if (input.extensionStatuses.size > 0) {

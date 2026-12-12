@@ -1077,13 +1077,13 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     );
     const streamingLines = component.render(100);
     expect(renderRequests).toBeGreaterThanOrEqual(1);
-    expect(streamingLines[1]).toContain("(main)");
-    expect(streamingLines[1]).toContain("test-model");
-    expect(streamingLines[2]).toMatch(/\d+(?:\.\d+)?\s+tok\/s/);
-    expect(streamingLines[2]).not.toContain("-- tok/s");
-    expect(streamingLines[2]).not.toContain("... tok/s");
-    expect(streamingLines[2]).toContain("40% (80k/200k)");
-    expect(streamingLines[3]).toContain("[READONLY]");
+    expect(streamingLines[0]).toContain("(main)");
+    expect(streamingLines[0]).toContain("test-model");
+    expect(streamingLines[1]).toMatch(/\d+(?:\.\d+)?\s+tok\/s/);
+    expect(streamingLines[1]).not.toContain("-- tok/s");
+    expect(streamingLines[1]).not.toContain("... tok/s");
+    expect(streamingLines[1]).toContain("40% (80k/200k)");
+    expect(streamingLines[2]).toContain("[READONLY]");
 
     await harness.emit(
       "message_end",
@@ -1091,10 +1091,10 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       ctx,
     );
     const settledLines = component.render(100);
-    expect(settledLines[2]).toMatch(/\d+(?:\.\d+)?\s+tok\/s/);
-    expect(settledLines[2]).not.toContain("-- tok/s");
-    expect(settledLines[2]).not.toContain("... tok/s");
-    expect(settledLines[2]).not.toContain("~");
+    expect(settledLines[1]).toMatch(/\d+(?:\.\d+)?\s+tok\/s/);
+    expect(settledLines[1]).not.toContain("-- tok/s");
+    expect(settledLines[1]).not.toContain("... tok/s");
+    expect(settledLines[1]).not.toContain("~");
 
     // /footer off persists across simulated /reload (session_start entry replay)
     component.dispose?.();

@@ -133,18 +133,18 @@ describe("tui-footer core", () => {
       COLOR_THEME,
     );
 
-    expect(normalLines).toHaveLength(4);
-    expect(stripAnsi(normalLines[1] ?? "")).toContain("~/project");
-    expect(stripAnsi(normalLines[1] ?? "")).toContain("(main)");
-    expect(stripAnsi(normalLines[1] ?? "")).toContain("claude-sonnet-4");
-    expect(normalLines[1]).toContain("\x1b[33mhigh\x1b[0m");
-    expect(stripAnsi(normalLines[2] ?? "")).toContain("84.2 tok/s");
-    expect(normalLines[2]).toContain("\x1b[32m▰▰▰\x1b[0m");
-    expect(stripAnsi(normalLines[2] ?? "")).toContain(" 42% (85k/200k)");
-    expect(stripAnsi(normalLines[3] ?? "")).toContain("PLAN");
-    expect(normalLines[3]).toContain("\x1b[33m[READONLY]\x1b[0m");
-    expect(normalLines[3]).toContain("\x1b[33m[GIT-ALLOW once]\x1b[0m");
-    expect(normalLines[3]).toContain("\x1b[33m[GATE-BYPASS once:pre_commit]\x1b[0m");
+    expect(normalLines).toHaveLength(3);
+    expect(stripAnsi(normalLines[0] ?? "")).toContain("~/project");
+    expect(stripAnsi(normalLines[0] ?? "")).toContain("(main)");
+    expect(stripAnsi(normalLines[0] ?? "")).toContain("claude-sonnet-4");
+    expect(normalLines[0]).toContain("\x1b[33mhigh\x1b[0m");
+    expect(stripAnsi(normalLines[1] ?? "")).toContain("84.2 tok/s");
+    expect(normalLines[1]).toContain("\x1b[32m▰▰▰\x1b[0m");
+    expect(stripAnsi(normalLines[1] ?? "")).toContain(" 42% (85k/200k)");
+    expect(stripAnsi(normalLines[2] ?? "")).toContain("PLAN");
+    expect(normalLines[2]).toContain("\x1b[33m[READONLY]\x1b[0m");
+    expect(normalLines[2]).toContain("\x1b[33m[GIT-ALLOW once]\x1b[0m");
+    expect(normalLines[2]).toContain("\x1b[33m[GATE-BYPASS once:pre_commit]\x1b[0m");
     // Anti-slop: no em dash, no decorative diamond, no ambiguous-width lightning emoji
     for (const line of normalLines) {
       expect(stripAnsi(line)).not.toMatch(/[—◆⚡]/);
@@ -163,8 +163,8 @@ describe("tui-footer core", () => {
       },
       COLOR_THEME,
     );
-    expect(warnLines[2]).toContain("\x1b[33m▰▰▰▰▰▰\x1b[0m");
-    expect(stripAnsi(warnLines[2] ?? "")).toContain("-- tok/s");
+    expect(warnLines[1]).toContain("\x1b[33m▰▰▰▰▰▰\x1b[0m");
+    expect(stripAnsi(warnLines[1] ?? "")).toContain("-- tok/s");
 
     const errLines = renderTeaFooterLines(
       {
@@ -178,8 +178,8 @@ describe("tui-footer core", () => {
       },
       COLOR_THEME,
     );
-    expect(errLines[2]).toContain("\x1b[31m▰▰▰▰▰▰▰▰\x1b[0m");
-    expect(stripAnsi(errLines[2] ?? "")).toContain("~125 tok/s");
+    expect(errLines[1]).toContain("\x1b[31m▰▰▰▰▰▰▰▰\x1b[0m");
+    expect(stripAnsi(errLines[1] ?? "")).toContain("~125 tok/s");
 
     // Path truncation preserves the leaf repo directory name rather than keeping only boring prefix
     const deepPathLines = renderTeaFooterLines(
@@ -198,9 +198,9 @@ describe("tui-footer core", () => {
       },
       COLOR_THEME,
     );
-    expect(stripAnsi(deepPathLines[1] ?? "")).toContain("my-target-repo");
-    expect(stripAnsi(deepPathLines[1] ?? "")).toContain("(main)");
-    expect(measureVisibleWidth(deepPathLines[1] ?? "")).toBeLessThanOrEqual(72);
+    expect(stripAnsi(deepPathLines[0] ?? "")).toContain("my-target-repo");
+    expect(stripAnsi(deepPathLines[0] ?? "")).toContain("(main)");
+    expect(measureVisibleWidth(deepPathLines[0] ?? "")).toBeLessThanOrEqual(72);
 
     // Tabular stability: Turn-0 empty stats vs populated stats, and 1/2/3-digit tok/s keep tok/s pinned to the exact same column
     const rateA = stripAnsi(
@@ -215,7 +215,7 @@ describe("tui-footer core", () => {
           extensionStatuses: new Map(),
         },
         COLOR_THEME,
-      )[2] ?? "",
+      )[1] ?? "",
     );
     const rateB = stripAnsi(
       renderTeaFooterLines(
@@ -229,7 +229,7 @@ describe("tui-footer core", () => {
           extensionStatuses: new Map(),
         },
         COLOR_THEME,
-      )[2] ?? "",
+      )[1] ?? "",
     );
     expect(rateA.indexOf("tok/s")).toBe(rateB.indexOf("tok/s"));
     expect(rateA.indexOf("tok/s")).toBeGreaterThan(50);
@@ -247,7 +247,7 @@ describe("tui-footer core", () => {
           extensionStatuses: new Map(),
         },
         COLOR_THEME,
-      )[2] ?? "",
+      )[1] ?? "",
     );
     expect(narrowRow2).not.toContain("…");
     expect(measureVisibleWidth(narrowRow2)).toBeLessThanOrEqual(60);
@@ -264,7 +264,7 @@ describe("tui-footer core", () => {
       },
       COLOR_THEME,
     );
-    expect(stripAnsi(unknownCtxLines[2] ?? "")).toContain("?/200k");
+    expect(stripAnsi(unknownCtxLines[1] ?? "")).toContain("?/200k");
 
     // Width invariance across narrow and CJK inputs (never exceed width!)
     for (const w of [32, 48, 72, 120]) {
