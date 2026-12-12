@@ -82,7 +82,7 @@ function alignRow(left: string, right: string, width: number, minGap = 2): strin
   return truncateAnsiToWidth(left, safeWidth);
 }
 
-function alignRowWithDroppableHint(left: string, rightHint: string, width: number, minGap = 2): string {
+export function alignRowWithDroppableHint(left: string, rightHint: string, width: number, minGap = 2): string {
   const safeWidth = Math.max(1, Math.floor(width));
   const leftW = measureVisibleWidth(left);
   const rightW = measureVisibleWidth(rightHint);

@@ -14,7 +14,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
-import { countDiffLineStats, formatCompactToolSummary } from "../../src/extensions/compact-tools-ext.js";
+import { buildCompactToolSummaryRows, countDiffLineStats } from "../../src/extensions/compact-tools-ext.js";
+import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
 import { readSessionReadonlyMode } from "../../src/extensions/subagent-ext.js";
 import { clampCapabilityCeiling, persistRunHistory, resolveResumeTarget } from "../../src/extensions/subagent-ui.js";
 import { SubagentRunHistoryStore } from "../../src/core/subagent-activity.js";
@@ -1512,24 +1513,37 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const ctx = harness.makeCtx(repo);
 
     expect(countDiffLineStats("  1 a\n- 2 old\n+ 2 new1\n+ 3 new2")).toEqual({ added: 2, removed: 1 });
-    expect(
-      formatCompactToolSummary(
-        "grep",
-        { content: [{ type: "text", text: "src/a.ts:1:foo\nsrc/a.ts:5:bar\nsrc/b.ts:9:baz" }] },
-        { isPartial: false },
-      )[0],
-    ).toContain("3 matches across 2 files");
-    expect(
-      formatCompactToolSummary(
-        "bash",
-        { content: [{ type: "text", text: "line 1\nline 2\nline 3\nall green" }] },
-        { isPartial: false, durationMs: 1200 },
-      )[0],
-    ).toContain("all green (+3 lines");
+    const grepRow = buildCompactToolSummaryRows(
+      "grep",
+      { content: [{ type: "text", text: "src/a.ts:1:foo\nsrc/a.ts:5:bar\nsrc/b.ts:9:baz" }], details: { matchLimitReached: 100 } },
+      { isPartial: false },
+    )[0];
+    expect(grepRow).toEqual({
+      text: "3 matches across 2 files",
+      truncated: true,
+      rightHint: "Ctrl+O expand",
+    });
+
+    // 1-line bash omits noisy Ctrl+O hint; multi-line bash shows count + duration + droppable rightHint
+    const bashSingle = buildCompactToolSummaryRows("bash", { content: [{ type: "text", text: "ok" }] }, { isPartial: false })[0];
+    expect(bashSingle?.rightHint).toBeUndefined();
+    const bashMulti = buildCompactToolSummaryRows(
+      "bash",
+      { content: [{ type: "text", text: "line 1\nline 2\nline 3\n中文构建通过" }] },
+      { isPartial: false, durationMs: 1200 },
+    )[0];
+    expect(bashMulti?.text).toContain("中文构建通过");
+    expect(bashMulti?.meta).toBe("+3 lines  1.2s");
+    expect(bashMulti?.rightHint).toBe("Ctrl+O expand");
 
     expect(harness.toolRenderers).toHaveLength(1);
     const resolver = harness.toolRenderers[0]!;
-    const mockTheme = { fg: (_c: string, s: string) => s, bg: (_c: string, s: string) => s, bold: (s: string) => s };
+    const ansiTheme = {
+      fg: (c: string, s: string) =>
+        c === "success" ? `\x1b[32m${s}\x1b[0m` : c === "error" ? `\x1b[31m${s}\x1b[0m` : c === "warning" ? `\x1b[33m${s}\x1b[0m` : s,
+      bg: (_c: string, s: string) => s,
+      bold: (s: string) => s,
+    };
     let baseCallCount = 0;
     let baseResultCount = 0;
     const baseMock = {
@@ -1548,14 +1562,14 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(resolver("subagent", () => baseMock)).toBe(baseMock);
     expect(resolver("custom_ext_tool", () => baseMock)).toBe(baseMock);
 
-    // edit renders compact 1-line call + +N -M summary when collapsed, and delegates to base on expanded or error
+    // edit renders compact 1-line call + semantic green/red +/- summary with right-aligned droppable hint
     const editWrapped = resolver("edit", () => baseMock) as {
       renderCall: (a: unknown, t: unknown, c: unknown) => { render(w: number): string[] };
       renderResult: (r: unknown, o: unknown, t: unknown, c: unknown) => { render(w: number): string[] };
     };
     const editState: Record<string, unknown> = {};
     const editCallLines = editWrapped
-      .renderCall({ path: "src/foo.ts" }, mockTheme, {
+      .renderCall({ path: "src/foo.ts" }, ansiTheme, {
         state: editState,
         cwd: repo,
         argsComplete: true,
@@ -1569,29 +1583,79 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(editCallLines[0]).toContain("edit src/foo.ts");
     expect(baseCallCount).toBe(0);
 
-    const editResLines = editWrapped
+    const editResWide = editWrapped
       .renderResult(
         { content: [{ type: "text", text: "ok" }], details: { diff: "- 1 a\n+ 1 b\n+ 2 c" } },
         { expanded: false, isPartial: false },
-        mockTheme,
+        ansiTheme,
         { state: editState, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: false, outputPad: 1 },
       )
       .render(80);
-    expect(editResLines[0]).toContain("+2 -1 lines");
+    expect(editResWide[0]).toContain("\x1b[32m+2\x1b[0m");
+    expect(editResWide[0]).toContain("\x1b[31m-1\x1b[0m");
+    expect(stripAnsi(editResWide[0] ?? "")).toContain("Ctrl+O diff");
     expect(baseResultCount).toBe(0);
+
+    // write omits Ctrl+O while streaming and right-aligns it once complete; narrow widths drop hint cleanly
+    const writeWrapped = resolver("write", () => baseMock) as {
+      renderCall: (a: unknown, t: unknown, c: unknown) => { render(w: number): string[] };
+    };
+    const writeStreaming = writeWrapped
+      .renderCall({ path: "src/long/module/path.ts", content: "a\nb\nc" }, ansiTheme, {
+        state: {},
+        cwd: repo,
+        argsComplete: false,
+        isPartial: true,
+        expanded: false,
+        isError: false,
+        outputPad: 1,
+      })
+      .render(80);
+    expect(stripAnsi(writeStreaming[0] ?? "")).toContain("3 lines...");
+    expect(stripAnsi(writeStreaming[0] ?? "")).not.toContain("Ctrl+O");
+
+    const grepWrapped = resolver("grep", () => baseMock) as {
+      renderResult: (r: unknown, o: unknown, t: unknown, c: unknown) => { render(w: number): string[] };
+    };
+    const grepComp = grepWrapped.renderResult(
+      { content: [{ type: "text", text: "src/a.ts:1:foo\nsrc/b.ts:2:bar" }], details: { matchLimitReached: 50 } },
+      { expanded: false, isPartial: false },
+      ansiTheme,
+      { state: {}, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: false, outputPad: 1 },
+    );
+    expect(grepComp.render(80)[0]).toContain("\x1b[33m[truncated]\x1b[0m");
+
+    // Width invariance and anti-slop across 48 / 60 / 80 / 110 cols (no overflow, no em dash, no double middot)
+    const bashWrapped = resolver("bash", () => baseMock) as {
+      renderResult: (r: unknown, o: unknown, t: unknown, c: unknown) => { render(w: number): string[] };
+    };
+    const bashComp = bashWrapped.renderResult(
+      { content: [{ type: "text", text: "step 1\nstep 2\n中文构建通过：全部校验完成" }], details: { truncation: { truncated: true } } },
+      { expanded: false, isPartial: false },
+      ansiTheme,
+      { state: {}, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: false, durationMs: 1400, outputPad: 1 },
+    );
+    for (const width of [48, 60, 80, 110]) {
+      for (const line of [...grepComp.render(width), ...bashComp.render(width)]) {
+        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(width);
+        const plain = stripAnsi(line);
+        expect(plain).not.toContain("—");
+        expect(plain.split("·").length - 1).toBeLessThanOrEqual(1);
+      }
+    }
 
     // Expanded or error immediately delegates to base
     editWrapped.renderResult(
       { content: [{ type: "text", text: "boom" }] },
       { expanded: false, isPartial: false },
-      mockTheme,
+      ansiTheme,
       { state: editState, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: true, outputPad: 1 },
     );
     expect(baseResultCount).toBe(1);
 
     // /tools verbose switches back to base and persists across session_start (/reload)
     await harness.runCommand("tools", "verbose", ctx);
-    editWrapped.renderCall({ path: "src/foo.ts" }, mockTheme, {
+    editWrapped.renderCall({ path: "src/foo.ts" }, ansiTheme, {
       state: editState,
       cwd: repo,
       argsComplete: true,

@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { isAbsolute, relative } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { clipRedactedPreview } from "../core/subagent-activity.js";
-import { formatSubagentDuration, makeLinesComponent } from "../core/subagent-render.js";
+import { alignRowWithDroppableHint, formatSubagentDuration, makeLinesComponent } from "../core/subagent-render.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 
 const TOOLS_DISPLAY_ENTRY_TYPE = "tea-tools-display";
@@ -35,6 +35,14 @@ interface RenderContextLike {
   durationMs?: number;
   outputPad: number;
   lastComponent?: unknown;
+}
+
+export interface CompactSummaryRow {
+  readonly text: string;
+  readonly diffStats?: { readonly added: number; readonly removed: number };
+  readonly meta?: string;
+  readonly truncated?: boolean;
+  readonly rightHint?: string;
 }
 
 function restoreCompactMode(ctx: ExtensionContext): boolean {
@@ -88,81 +96,120 @@ export function countDiffLineStats(diff: string): { added: number; removed: numb
   return { added, removed };
 }
 
-function formatTruncationSuffix(details: unknown): string {
-  if (!details || typeof details !== "object") return "";
+function isResultTruncated(details: unknown): boolean {
+  if (!details || typeof details !== "object") return false;
   const d = details as {
     truncation?: { truncated?: boolean };
     matchLimitReached?: number;
     resultLimitReached?: number;
     entryLimitReached?: number;
   };
-  if (d.matchLimitReached || d.resultLimitReached || d.entryLimitReached || d.truncation?.truncated) {
-    return " [truncated]";
-  }
-  return "";
+  return Boolean(d.matchLimitReached || d.resultLimitReached || d.entryLimitReached || d.truncation?.truncated);
 }
 
-function formatDurationSuffix(durationMs: number | undefined): string {
-  return typeof durationMs === "number" && durationMs >= 200 ? ` · ${formatSubagentDuration(durationMs)}` : "";
+function formatMetaTokens(extraCount: number, durationMs: number | undefined): string | undefined {
+  const parts: string[] = [];
+  if (extraCount > 0) parts.push(`+${extraCount} ${extraCount === 1 ? "line" : "lines"}`);
+  if (typeof durationMs === "number" && durationMs >= 200) parts.push(formatSubagentDuration(durationMs));
+  return parts.length > 0 ? parts.join("  ") : undefined;
 }
 
-function formatCountSummary(count: number, singular: string, plural: string, emptyText: string, trunc: string): string[] {
-  if (count === 0) return [emptyText];
-  return [`${count} ${count === 1 ? singular : plural}${trunc} (Ctrl+O to expand)`];
+function buildCountRow(count: number, singular: string, plural: string, emptyText: string, truncated: boolean): CompactSummaryRow[] {
+  if (count === 0) return [{ text: emptyText }];
+  return [{ text: `${count} ${count === 1 ? singular : plural}`, truncated, rightHint: "Ctrl+O expand" }];
 }
 
-function formatGrepSummary(lines: readonly string[], trunc: string): string[] {
-  if (lines.length === 0) return ["No matches"];
+function buildGrepRow(lines: readonly string[], truncated: boolean): CompactSummaryRow[] {
+  if (lines.length === 0) return [{ text: "No matches" }];
   const files = new Set(lines.map((l) => l.split(":")[0]).filter(Boolean));
   const fileLabel = files.size > 0 ? ` across ${files.size} ${files.size === 1 ? "file" : "files"}` : "";
-  return [`${lines.length} ${lines.length === 1 ? "match" : "matches"}${fileLabel}${trunc} (Ctrl+O to expand)`];
+  return [
+    {
+      text: `${lines.length} ${lines.length === 1 ? "match" : "matches"}${fileLabel}`,
+      truncated,
+      rightHint: "Ctrl+O expand",
+    },
+  ];
 }
 
-function formatEditSummary(details: unknown): string[] {
+function buildEditRow(details: unknown): CompactSummaryRow[] {
   const diff = (details as { diff?: unknown } | undefined)?.diff;
   if (typeof diff === "string" && diff.length > 0) {
-    const { added, removed } = countDiffLineStats(diff);
-    return [`+${added} -${removed} lines (Ctrl+O for diff)`];
+    return [{ text: "lines", diffStats: countDiffLineStats(diff), rightHint: "Ctrl+O diff" }];
   }
-  return ["Edited (Ctrl+O for diff)"];
+  return [{ text: "Edited", rightHint: "Ctrl+O diff" }];
 }
 
-function formatShellSummary(lines: readonly string[], isPartial: boolean, trunc: string, dur: string): string[] {
+function buildShellRows(
+  lines: readonly string[],
+  isPartial: boolean,
+  truncated: boolean,
+  durationMs: number | undefined,
+): CompactSummaryRow[] {
   if (isPartial) {
-    return lines.length === 0 ? ["running..."] : lines.slice(-2).map((l) => clipRedactedPreview(l, 120));
+    if (lines.length === 0) return [{ text: "running..." }];
+    return lines.slice(-2).map((l) => ({ text: clipRedactedPreview(l, 120) }));
   }
-  if (lines.length === 0) return [`(no output)${dur}`];
+  if (lines.length === 0) return [{ text: "(no output)", meta: formatMetaTokens(0, durationMs) }];
   const tail = clipRedactedPreview(lines[lines.length - 1] ?? "", 100);
-  if (lines.length === 1) return [`${tail}${trunc}${dur}`];
-  return [`${tail} (+${lines.length - 1} lines${trunc}${dur} · Ctrl+O)`];
+  const extra = lines.length - 1;
+  return [
+    {
+      text: tail,
+      meta: formatMetaTokens(extra, durationMs),
+      truncated,
+      rightHint: extra > 0 || truncated ? "Ctrl+O expand" : undefined,
+    },
+  ];
 }
 
-function formatGenericSummary(lines: readonly string[], trunc: string, dur: string): string[] {
-  if (lines.length === 0) return ["(no output)"];
+function buildGenericRow(lines: readonly string[], truncated: boolean, durationMs: number | undefined): CompactSummaryRow[] {
+  if (lines.length === 0) return [{ text: "(no output)" }];
   const head = clipRedactedPreview(lines[0] ?? "", 100);
-  if (lines.length === 1) return [`${head}${trunc}${dur}`];
-  return [`${head} (+${lines.length - 1} lines${trunc}${dur} · Ctrl+O)`];
+  const extra = lines.length - 1;
+  return [
+    {
+      text: head,
+      meta: formatMetaTokens(extra, durationMs),
+      truncated,
+      rightHint: extra > 0 || truncated ? "Ctrl+O expand" : undefined,
+    },
+  ];
 }
 
-export function formatCompactToolSummary(
+export function buildCompactToolSummaryRows(
   toolName: string,
   result: RenderResultLike,
   options: { isPartial: boolean; durationMs?: number },
-): string[] {
+): CompactSummaryRow[] {
   const lines = countNonEmptyLines(extractResultText(result));
-  const trunc = formatTruncationSuffix(result.details);
-  const dur = formatDurationSuffix(options.durationMs);
+  const truncated = isResultTruncated(result.details);
 
-  if (toolName === "grep") return formatGrepSummary(lines, trunc);
-  if (toolName === "find") return formatCountSummary(lines.length, "file", "files", "No files found", trunc);
-  if (toolName === "ls") return formatCountSummary(lines.length, "entry", "entries", "(empty directory)", trunc);
-  if (toolName === "edit") return formatEditSummary(result.details);
-  if (toolName === "bash" || toolName === "powershell") return formatShellSummary(lines, options.isPartial, trunc, dur);
-  return formatGenericSummary(lines, trunc, dur);
+  if (toolName === "grep") return buildGrepRow(lines, truncated);
+  if (toolName === "find") return buildCountRow(lines.length, "file", "files", "No files found", truncated);
+  if (toolName === "ls") return buildCountRow(lines.length, "entry", "entries", "(empty directory)", truncated);
+  if (toolName === "edit") return buildEditRow(result.details);
+  if (toolName === "bash" || toolName === "powershell") return buildShellRows(lines, options.isPartial, truncated, options.durationMs);
+  return buildGenericRow(lines, truncated, options.durationMs);
+}
+
+function renderSummaryRowLine(row: CompactSummaryRow, width: number, theme: ThemeLike): string {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const parts: string[] = [];
+  if (row.diffStats) {
+    parts.push(`${theme.fg("success", `+${row.diffStats.added}`)} ${theme.fg("error", `-${row.diffStats.removed}`)} ${theme.fg("dim", row.text)}`);
+  } else {
+    parts.push(theme.fg("muted", row.text));
+  }
+  if (row.meta) parts.push(theme.fg("dim", row.meta));
+  if (row.truncated) parts.push(theme.fg("warning", "[truncated]"));
+  const left = `  ${theme.fg("dim", "⎿")} ${parts.join("  ")}`;
+  const rightHint = row.rightHint ? theme.fg("dim", row.rightHint) : "";
+  return alignRowWithDroppableHint(left, rightHint, safeWidth);
 }
 
 function makeBgLineComponent(
-  renderText: (width: number) => string,
+  renderRow: (innerWidth: number) => string,
   bgKey: "toolPendingBg" | "toolSuccessBg" | "toolErrorBg",
   padX: number,
   theme: ThemeLike,
@@ -171,18 +218,15 @@ function makeBgLineComponent(
     const safeWidth = Math.max(1, Math.floor(width));
     const pad = " ".repeat(Math.max(0, padX));
     const innerWidth = Math.max(1, safeWidth - pad.length * 2);
-    const content = truncateAnsiToWidth(renderText(innerWidth), innerWidth);
+    const content = truncateAnsiToWidth(renderRow(innerWidth), innerWidth);
     const fillLen = Math.max(0, safeWidth - pad.length - measureVisibleWidth(content));
     const full = `${pad}${content}${" ".repeat(fillLen)}`;
     return [theme.bg ? theme.bg(bgKey, full) : full];
   });
 }
 
-function makeCompactSummaryLinesComponent(lines: readonly string[], theme: ThemeLike) {
-  return makeLinesComponent((width) => {
-    const safeWidth = Math.max(1, Math.floor(width));
-    return lines.map((line) => truncateAnsiToWidth(`  ${theme.fg("dim", "⎿")} ${theme.fg("muted", line)}`, safeWidth));
-  });
+function makeCompactSummaryLinesComponent(rows: readonly CompactSummaryRow[], theme: ThemeLike) {
+  return makeLinesComponent((width) => rows.map((row) => renderSummaryRowLine(row, width, theme)));
 }
 
 function delegateBaseCall(base: ToolRenderers | undefined, args: unknown, theme: ThemeLike, context: RenderContextLike) {
@@ -227,7 +271,7 @@ function buildCompactEditRenderers(base: ToolRenderers, state: CompactToolsState
       const pathLabel = formatDisplayPath(rawPath, ctx.cwd);
       const bgKey = ctx.isPartial ? "toolPendingBg" : "toolSuccessBg";
       return makeBgLineComponent(
-        () => `${t.fg("toolTitle", t.bold("edit"))} ${t.fg("accent", pathLabel)}`,
+        (innerWidth) => truncateAnsiToWidth(`${t.fg("toolTitle", t.bold("edit"))} ${t.fg("accent", pathLabel)}`, innerWidth),
         bgKey,
         ctx.outputPad,
         t,
@@ -239,13 +283,9 @@ function buildCompactEditRenderers(base: ToolRenderers, state: CompactToolsState
         return delegateBaseResult(base, result as RenderResultLike, options, theme as unknown as ThemeLike, ctx) as never;
       }
       const t = theme as unknown as ThemeLike;
-      const summary = formatCompactToolSummary("edit", result as RenderResultLike, { isPartial: options.isPartial, durationMs: ctx.durationMs });
-      return makeBgLineComponent(
-        () => `  ${t.fg("dim", "⎿")} ${t.fg("muted", summary[0] ?? "Edited")}`,
-        "toolSuccessBg",
-        ctx.outputPad,
-        t,
-      ) as never;
+      const rows = buildCompactToolSummaryRows("edit", result as RenderResultLike, { isPartial: options.isPartial, durationMs: ctx.durationMs });
+      const row = rows[0] ?? { text: "Edited", rightHint: "Ctrl+O diff" };
+      return makeBgLineComponent((innerWidth) => renderSummaryRowLine(row, innerWidth, t), "toolSuccessBg", ctx.outputPad, t) as never;
     },
   };
 }
@@ -263,12 +303,10 @@ function buildCompactWriteRenderers(base: ToolRenderers, state: CompactToolsStat
       const pathLabel = formatDisplayPath(rec.file_path ?? rec.path, ctx.cwd);
       const content = typeof rec.content === "string" ? rec.content : "";
       const lineCount = content ? content.split(/\r?\n/).length : 0;
-      const detail = !ctx.argsComplete
-        ? `(${lineCount} lines...)`
-        : `(${lineCount} ${lineCount === 1 ? "line" : "lines"} · Ctrl+O to expand)`;
-      return makeLinesComponent((width) => [
-        truncateAnsiToWidth(`${t.fg("toolTitle", t.bold("write"))} ${t.fg("accent", pathLabel)}  ${t.fg("dim", detail)}`, Math.max(1, width)),
-      ]) as never;
+      const countText = !ctx.argsComplete ? `${lineCount} lines...` : `${lineCount} ${lineCount === 1 ? "line" : "lines"}`;
+      const left = `${t.fg("toolTitle", t.bold("write"))} ${t.fg("accent", pathLabel)}  ${t.fg("dim", countText)}`;
+      const rightHint = ctx.argsComplete ? t.fg("dim", "Ctrl+O expand") : "";
+      return makeLinesComponent((width) => [alignRowWithDroppableHint(left, rightHint, Math.max(1, width))]) as never;
     },
     renderResult(result, options, theme, context) {
       const ctx = context as unknown as RenderContextLike;
@@ -288,11 +326,11 @@ function buildCompactResultOnlyRenderers(toolName: string, base: ToolRenderers |
       if (!state.compact || options.expanded || ctx.isError) {
         return delegateBaseResult(base, result as RenderResultLike, options, theme as unknown as ThemeLike, ctx) as never;
       }
-      const summary = formatCompactToolSummary(toolName, result as RenderResultLike, {
+      const rows = buildCompactToolSummaryRows(toolName, result as RenderResultLike, {
         isPartial: options.isPartial,
         durationMs: ctx.durationMs,
       });
-      return makeCompactSummaryLinesComponent(summary, theme as unknown as ThemeLike) as never;
+      return makeCompactSummaryLinesComponent(rows, theme as unknown as ThemeLike) as never;
     },
   };
 }
@@ -300,7 +338,7 @@ function buildCompactResultOnlyRenderers(toolName: string, base: ToolRenderers |
 function handleToolsDisplayCommand(pi: ExtensionAPI, state: CompactToolsState, args: string, ctx: ExtensionContext): void {
   const sub = args.trim().toLowerCase();
   if (sub === "status") {
-    ctx.ui.notify(`Tool output display mode: ${state.compact ? "compact (1-2 lines, Ctrl+O to expand)" : "verbose (Pi default)"}.`, "info");
+    ctx.ui.notify(`Tool output display mode: ${state.compact ? "compact (1-2 lines, Ctrl+O expand)" : "verbose (Pi default)"}.`, "info");
     return;
   }
   if (sub === "help" || sub === "-h" || sub === "--help") {
@@ -315,7 +353,7 @@ function handleToolsDisplayCommand(pi: ExtensionAPI, state: CompactToolsState, a
   pi.appendEntry(TOOLS_DISPLAY_ENTRY_TYPE, { compact: state.compact });
   ctx.ui.notify(
     state.compact
-      ? "Tool output mode: compact (errors & Ctrl+O still show full output)."
+      ? "Tool output mode: compact (errors and Ctrl+O still show full output)."
       : "Tool output mode: verbose (Pi built-in previews).",
     "info",
   );
