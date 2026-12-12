@@ -16,7 +16,7 @@ const STARTER_TEA_CONFIG = {
     skillTiers: [],
   },
   guardrails: {
-    planReadonly: false,
+    readonly: false,
     gitWriteAuth: true,
     secretDrop: true,
   },

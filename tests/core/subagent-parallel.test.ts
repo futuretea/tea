@@ -119,8 +119,8 @@ describe("parallel read-only subagent orchestration", () => {
       })),
       onProgress: (snapshot) => progressEvents.push(snapshot),
       runner: async (req) => {
-        // Every parallel task must run with planModeEnabled forced on and clamped capability.
-        expect(req.planModeEnabled).toBe(true);
+        // Every parallel task must run with readonlyModeEnabled forced on and clamped capability.
+        expect(req.readonlyModeEnabled).toBe(true);
         expect(req.capability === "readonly" || req.capability === "readonly-shell").toBe(true);
         active += 1;
         peakActive = Math.max(peakActive, active);

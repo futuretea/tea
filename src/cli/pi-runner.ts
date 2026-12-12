@@ -82,10 +82,22 @@ export function resolveBundledBtwExtensionEntry(): string | undefined {
   }
 }
 
+export function resolveBundledPlanExtensionEntry(): string | undefined {
+  try {
+    const pkgJsonPath = requireFromHere.resolve("@narumitw/pi-plan-mode/package.json");
+    const entry = join(dirname(pkgJsonPath), "dist", "index.ts");
+    return existsSync(entry) ? entry : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function resolveBuiltinExtensionEntries(): string[] {
   const entries = [resolveBuiltinExtensionEntry()];
   const btwEntry = resolveBundledBtwExtensionEntry();
   if (btwEntry) entries.push(btwEntry);
+  const planEntry = resolveBundledPlanExtensionEntry();
+  if (planEntry) entries.push(planEntry);
   return entries;
 }
 

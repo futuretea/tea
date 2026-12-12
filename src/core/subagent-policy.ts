@@ -78,7 +78,7 @@ export interface SubagentRequest {
   rolePrompt?: string;
   grantedSkills?: ReadonlyArray<GrantedSkillContent>;
   guardrails?: GuardrailsConfig;
-  planModeEnabled?: boolean;
+  readonlyModeEnabled?: boolean;
   maxTurns?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -239,11 +239,11 @@ function evaluateSubagentToolBlock(
   if (capability === "readonly") return null;
 
   const input = (rawInput ?? {}) as Record<string, unknown>;
-  const effectivePlanReadonly = capability === "readonly-shell" || (request.planModeEnabled ?? false);
+  const effectiveReadonly = capability === "readonly-shell" || (request.readonlyModeEnabled ?? false);
   const decision = evaluateToolCallGuardrail(
     { toolName, input, cwd: request.cwd },
     effectiveGuardrails,
-    { planModeEnabled: effectivePlanReadonly, gitWriteAuthorizedOnce: false },
+    { readonlyModeEnabled: effectiveReadonly, gitWriteAuthorizedOnce: false },
   );
   if (decision.action === "block") return decision.reason;
 
@@ -437,7 +437,7 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
     if (session) void session.abort();
   };
   const effectiveGuardrails: GuardrailsConfig = request.guardrails ?? {
-    planReadonly: false,
+    readonly: false,
     gitWriteAuth: true,
     secretDrop: true,
     protectedPaths: [],

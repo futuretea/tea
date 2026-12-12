@@ -40,7 +40,8 @@ import {
   runSubagent,
 } from "../core/subagent-policy.js";
 
-const PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
+const READONLY_MODE_ENTRY_TYPE = "tea-readonly-mode";
+const LEGACY_PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
 const VALID_EFFORT_SET = new Set<string>(VALID_SUBAGENT_EFFORTS);
 
 const SubagentParams = Type.Object({
@@ -115,11 +116,14 @@ interface SingleTaskInput {
   timeoutMs?: number;
 }
 
-function readSessionPlanMode(ctx: ExtensionContext): boolean {
+export function readSessionReadonlyMode(ctx: ExtensionContext): boolean {
   let enabled = false;
   try {
     for (const entry of ctx.sessionManager.getEntries()) {
-      if (entry.type === "custom" && entry.customType === PLAN_MODE_ENTRY_TYPE) {
+      if (
+        entry.type === "custom" &&
+        (entry.customType === READONLY_MODE_ENTRY_TYPE || entry.customType === LEGACY_PLAN_MODE_ENTRY_TYPE)
+      ) {
         const data = entry.data as { enabled?: unknown } | undefined;
         if (typeof data?.enabled === "boolean") enabled = data.enabled;
       }
@@ -188,7 +192,7 @@ function prepareSubagentRequest(args: {
   teaHome: string;
   effective: TeaEffectiveConfig;
   mounted: ResolvedAgentCards;
-  planModeEnabled: boolean;
+  readonlyModeEnabled: boolean;
   signal?: AbortSignal;
   ctx: ExtensionContext;
 }):
@@ -228,7 +232,7 @@ function prepareSubagentRequest(args: {
       rolePrompt: card?.body,
       grantedSkills: granted,
       guardrails: args.effective.guardrails,
-      planModeEnabled: args.mode === "parallel-readonly" ? true : args.planModeEnabled,
+      readonlyModeEnabled: args.mode === "parallel-readonly" ? true : args.readonlyModeEnabled,
       maxTurns: clampOptionalCeiling(args.task.maxTurns, card?.maxTurns),
       timeoutMs: clampOptionalCeiling(args.task.timeoutMs, card?.timeoutMs),
       signal: args.signal,
@@ -292,7 +296,7 @@ async function executeConfiguredSubagent(args: {
     teaHome,
     effective,
     mounted,
-    planModeEnabled: readSessionPlanMode(args.ctx),
+    readonlyModeEnabled: readSessionReadonlyMode(args.ctx),
     signal: args.signal,
     ctx: args.ctx,
   });
@@ -357,7 +361,7 @@ async function executeParallelReadonlySubagents(args: {
       teaHome,
       effective,
       mounted,
-      planModeEnabled: true,
+      readonlyModeEnabled: true,
       signal: args.signal,
       ctx: args.ctx,
     });
@@ -459,7 +463,7 @@ function registerParallelReadonlySubagentsTool(pi: ExtensionAPI, env: NodeJS.Pro
     name: "parallel_readonly_subagents",
     label: "Parallel Read-Only Subagents",
     description:
-      "Runs 1 to 6 isolated, non-nested read-only Pi subagents concurrently with bounded worker concurrency (default 3, hard cap 4), live progress updates, and deterministic ordered results. Mounted readonly and readonly-shell roles are preserved under planReadonly guardrails; shell/write roles are clamped to readonly.",
+      "Runs 1 to 6 isolated, non-nested read-only Pi subagents concurrently with bounded worker concurrency (default 3, hard cap 4), live progress updates, and deterministic ordered results. Mounted readonly and readonly-shell roles are preserved under read-only guardrails; shell/write roles are clamped to readonly.",
     promptSnippet: "Run multiple isolated read-only subagents concurrently (e.g., parallel code/security/structure review or research).",
     parameters: ParallelReadonlySubagentsParams,
     annotations: { readOnlyHint: true },

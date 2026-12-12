@@ -410,7 +410,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
       rolePrompt: "Validate outputs objectively.",
       grantedSkills: [{ name: "verify-runtime", filePath: "/tmp/verify-runtime/SKILL.md", content: "# Verify Runtime" }],
       guardrails: {
-        planReadonly: false,
+        readonly: false,
         gitWriteAuth: true,
         secretDrop: true,
         protectedPaths: [{ glob: "**/.state/v1/**/state.json", reason: "Use controller.", sourceLayer: "shared" }],
@@ -468,18 +468,18 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     // Protected file MUST survive blocked rm command inside shell subagent!
     expect(existsSync(join(repo, ".state", "v1", "r1", "state.json"))).toBe(true);
 
-    // 2. write capability: exposes edit/write/bash, blocks protectedPaths & planModeEnabled
+    // 2. write capability: exposes edit/write/bash, blocks protectedPaths & readonlyModeEnabled
     let writeInspected: SubagentSessionInspection | undefined;
     let writeTurn = 0;
     const writeRes = await runSubagent({
-      prompt: "Try writing under plan mode",
+      prompt: "Try writing under read-only mode",
       cwd: repo,
       agentDir,
       capability: "write",
       agentName: "coding",
-      planModeEnabled: true,
+      readonlyModeEnabled: true,
       guardrails: {
-        planReadonly: false,
+        readonly: false,
         gitWriteAuth: true,
         secretDrop: true,
         protectedPaths: [],
@@ -515,7 +515,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
         }
         return makeAssistantStream({
           role: "assistant",
-          content: [{ type: "text", text: "Blocked by plan mode." }],
+          content: [{ type: "text", text: "Blocked by read-only mode." }],
           api: mod.api,
           provider: mod.provider,
           model: mod.id,
@@ -541,7 +541,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
       capability: "shell",
       agentName: "verify",
       guardrails: {
-        planReadonly: false,
+        readonly: false,
         gitWriteAuth: false,
         secretDrop: true,
         protectedPaths: [],
@@ -593,7 +593,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
       capability: "shell",
       agentName: "verify",
       guardrails: {
-        planReadonly: false,
+        readonly: false,
         gitWriteAuth: true,
         secretDrop: true,
         protectedPaths: [],
@@ -812,7 +812,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(res.mutated).toBe(false);
     expect(inspected?.activeTools.sort()).toEqual([...SHELL_SUBAGENT_TOOLS].sort());
     expect(existsSync(join(repo, "keep.txt"))).toBe(true);
-    expect(blockEvidence).toContain("guard-plan-readonly");
+    expect(blockEvidence).toContain("guard-readonly");
   });
 
   it("emits live redacted onActivity events for turns, tool calls, results, and blocked actions without crashing on observer errors", async () => {
@@ -888,7 +888,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(readCall?.detail).toContain("hello.txt");
     expect(events.some((e) => e.kind === "tool_result" && e.toolName === "read" && e.isError === false)).toBe(true);
     const blockedEv = events.find((e) => e.kind === "tool_blocked" && e.toolName === "bash");
-    expect(blockedEv?.detail).toContain("guard-plan-readonly");
+    expect(blockedEv?.detail).toContain("guard-readonly");
     expect(formatSubagentActivity(readCall!)).toMatch(/^turn \d+\/4 · read /);
     expect(formatSubagentActivity(blockedEv!)).toContain("blocked bash:");
   });

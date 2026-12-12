@@ -17,7 +17,7 @@ import {
 export { matchesProtectedPath };
 
 export interface GuardrailState {
-  planModeEnabled: boolean;
+  readonlyModeEnabled: boolean;
   gitWriteAuthorizedOnce: boolean;
 }
 
@@ -57,7 +57,7 @@ const GIT_WRITE_SUBCOMMANDS = new Set([
   "merge",
 ]);
 
-const PLAN_DIRECT_MUTATOR_BINS = new Set([
+const READONLY_DIRECT_MUTATOR_BINS = new Set([
   "mkdir",
   "rmdir",
   "touch",
@@ -67,7 +67,7 @@ const PLAN_DIRECT_MUTATOR_BINS = new Set([
   "new-item",
 ]);
 
-const GIT_PLAN_MUTATING_SUBCOMMANDS = new Set([
+const GIT_READONLY_MUTATING_SUBCOMMANDS = new Set([
   "commit",
   "push",
   "tag",
@@ -92,11 +92,11 @@ const PKG_MUTATING_SUBCOMMANDS = new Set(["install", "i", "add", "remove", "rm",
 const GIT_BRANCH_MUTATE_FLAGS = new Set(["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"]);
 const GIT_CONFIG_READ_FLAGS = new Set(["--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin"]);
 
-function isGitPlanMutating(args: string[]): boolean {
+function isGitReadonlyMutating(args: string[]): boolean {
   const parsed = extractGitSubcommand(args);
   if (!parsed) return false;
   const { subcommand, rest } = parsed;
-  if (GIT_PLAN_MUTATING_SUBCOMMANDS.has(subcommand)) return true;
+  if (GIT_READONLY_MUTATING_SUBCOMMANDS.has(subcommand)) return true;
   if (subcommand === "stash") {
     const stashOp = rest.find((a) => !a.startsWith("-"));
     return stashOp !== "list" && stashOp !== "show";
@@ -111,8 +111,8 @@ function isGitPlanMutating(args: string[]): boolean {
 }
 
 function isCommandHeadMutating(head: { bin: string; args: string[] }): boolean {
-  if (isProtectedSegmentWriter(head) || PLAN_DIRECT_MUTATOR_BINS.has(head.bin)) return true;
-  if (head.bin === "git") return isGitPlanMutating(head.args);
+  if (isProtectedSegmentWriter(head) || READONLY_DIRECT_MUTATOR_BINS.has(head.bin)) return true;
+  if (head.bin === "git") return isGitReadonlyMutating(head.args);
   if (head.bin === "find") return head.args.includes("-delete");
   if (PKG_MANAGER_BINS.has(head.bin)) {
     const sub = head.args.find((a) => !a.startsWith("-"));
@@ -242,14 +242,14 @@ export function evaluateToolCallGuardrail(
   state: GuardrailState,
 ): GuardrailDecision {
   const { toolName, input, cwd } = call;
-  const planActive = state.planModeEnabled || config.planReadonly;
+  const readonlyActive = state.readonlyModeEnabled || config.readonly;
 
-  if (planActive) {
+  if (readonlyActive) {
     if (toolName === "write" || toolName === "edit") {
       return {
         action: "block",
-        ruleId: "guard-plan-readonly",
-        reason: `[guard-plan-readonly] Blocked "${toolName}" while Plan read-only mode is enabled. Run /plan off to allow edits.`,
+        ruleId: "guard-readonly",
+        reason: `[guard-readonly] Blocked "${toolName}" while read-only mode is enabled. Run /readonly off to allow edits.`,
       };
     }
     if (toolName === "bash" || toolName === "powershell") {
@@ -257,8 +257,8 @@ export function evaluateToolCallGuardrail(
       if (isShellMutatingCommand(cmd)) {
         return {
           action: "block",
-          ruleId: "guard-plan-readonly",
-          reason: "[guard-plan-readonly] Blocked mutating shell command while Plan read-only mode is enabled. Run /plan off to allow mutations.",
+          ruleId: "guard-readonly",
+          reason: "[guard-readonly] Blocked mutating shell command while read-only mode is enabled. Run /readonly off to allow mutations.",
         };
       }
     }

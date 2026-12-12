@@ -2,7 +2,7 @@
 
 Open-source CLI wrapper and extension kit built on top of [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`1.9.1`, never patched or forked).
 
-`tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Plan mode, Git write auth, secret drop, protected paths), a generic external Gate CLI engine with SHA-256 project-gate trust verification, and role-capable isolated subagents (single + parallel read-only) with per-role model and effort overrides.
+`tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Read-only guard, Git write auth, secret drop, protected paths), a generic external Gate CLI engine with SHA-256 project-gate trust verification, role-capable isolated subagents (single + parallel read-only) with per-role model and effort overrides, plus bundled `/btw` side conversations and `/plan` collaborative planning.
 
 ## Requirements
 
@@ -126,7 +126,7 @@ Any CLI tool following the standard exit-code contract can be wired into `before
 - `ENOENT`: warns non-blockingly only when `onMissing: "warn"` (such as the default `tea-guard` preset); otherwise blocks
 
 In-session commands:
-- `/plan [on|off|status]` — toggle Plan read-only guardrail mode
+- `/readonly [on|off|status]` — toggle session read-only guardrail mode (no arg toggles; shows `[READONLY]` in status bar and injects `sections.tea_readonly`)
 - `/git-allow [--once|status|clear]` — authorize one Git write operation
 - `/gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]]` — run gates or issue a single-use audited bypass
 
@@ -147,22 +147,24 @@ Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description
 - **Fail-closed default**: every agent defaults to `readonly` (`read`/`grep`/`find`/`ls` only). Agent card frontmatter never self-escalates tools.
 - **Configured capability tiers**:
   - `readonly`: `read`/`grep`/`find`/`ls`
-  - `readonly-shell`: `read`/`grep`/`find`/`ls`/`bash` with Plan read-only command guards forced on (allows `git diff`/`git log`/`pnpm test` while blocking mutating shell commands, `edit`/`write`, and `git commit`)
-  - `shell`: `read`/`grep`/`find`/`ls`/`bash` (no `edit`/`write`; inherits `protectedPaths`, `gitWriteAuth`, `planReadonly`)
-  - `write`: `read`/`grep`/`find`/`ls`/`edit`/`write`/`bash` (inherits `protectedPaths`, `secretDrop`, `gitWriteAuth`, `planReadonly`, and propagates mutations to parent `before_settle` gates)
+  - `readonly-shell`: `read`/`grep`/`find`/`ls`/`bash` with read-only command guards forced on (allows `git diff`/`git log`/`pnpm test` while blocking mutating shell commands, `edit`/`write`, and `git commit`)
+  - `shell`: `read`/`grep`/`find`/`ls`/`bash` (no `edit`/`write`; inherits `protectedPaths`, `gitWriteAuth`, `readonly`)
+  - `write`: `read`/`grep`/`find`/`ls`/`edit`/`write`/`bash` (inherits `protectedPaths`, `secretDrop`, `gitWriteAuth`, `readonly`, and propagates mutations to parent `before_settle` gates)
 - **Per-role model & effort overrides**: configure optional `model` (`"<provider>/<modelId>"` or bare `"<modelId>"`) and `effort` (`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`, inheriting the parent session's model and thinking level when omitted). Missing or unauthenticated configured models fail closed instead of silently falling back to the parent model.
 - **Strict isolation**: every subagent runs in-memory (`SessionManager.inMemory()`, `SettingsManager.inMemory(..., { projectTrusted: false })`, non-nested, zero ambient skills/extensions/context files, hard turn cap `20` and timeout cap `300s`).
 - **On-demand skill grants**: pass `skills: ["<skill-name>"]` to `subagent` to inject only the requested allowed skills (respects `skillTiers`; `disabled` skills are rejected).
-- **Parallel read-only fan-out**: call `parallel_readonly_subagents` with `tasks: [...]` (1–6 tasks, default concurrency 3 / hard cap 4) for concurrent code/security/structure reviews with live TUI progress updates and deterministic ordered summaries. Mounted `readonly` and `readonly-shell` roles are preserved under `planReadonly` guardrails; `shell`/`write` roles are clamped to `readonly`.
+- **Parallel read-only fan-out**: call `parallel_readonly_subagents` with `tasks: [...]` (1–6 tasks, default concurrency 3 / hard cap 4) for concurrent code/security/structure reviews with live TUI progress updates and deterministic ordered summaries. Mounted `readonly` and `readonly-shell` roles are preserved under read-only guardrails; `shell`/`write` roles are clamped to `readonly`.
 - Tools & commands: `subagent` (`executionMode: "sequential"`, supports `agent`, `prompt`, `skills`), `parallel_readonly_subagents` (`executionMode: "parallel"`, bounded read-only batch), and `/subagent [@<agent>] <prompt>` / `/subagent list`.
 
-### 5. Multi-Turn `/btw` Side Conversations (Bundled `pi-btw`)
+### 5. Bundled Community Workflows: `/plan` & `/btw`
 
-`tea` bundles [`pi-btw`](https://github.com/dbachelder/pi-btw) (MIT) via Pi's native `-e` mechanism so you can hold multi-turn side conversations in a floating overlay without polluting the main session transcript (`Alt+/` switches focus between the BTW overlay and main editor):
+`tea` bundles two MIT-licensed Pi 1.x extensions via Pi's native `-e` mechanism (both isolated to `<TEA_HOME>` via Pi's `getAgentDir()`):
 
-- `/btw:ask <question>`: **recommended default** — inherits main-session context and restricts tools strictly to read-only (`read`/`grep`/`find`/`ls`).
-- `/btw <question>` (alias `/side`), `/btw:new [question]`, `/btw:tangent <question>` (contextless): full side sub-session with `read`/`bash`/`edit`/`write` (note: runs outside Tea's `guard-gate-ext`; see Security Boundaries below).
-- `/btw:summarize` / `/btw:inject` / `/btw:clear` / `/btw:model` / `/btw:thinking`: condense or hand results back to the main agent, or use a cheaper/faster model in the side thread.
+- **Collaborative Plan Mode (`/plan`)** — bundled [`@narumitw/pi-plan-mode`](https://github.com/narumiruna/pi-extensions) (MIT): run `/plan`, `/plan start`, or `/plan <prompt>` to explore a codebase read-only, answer structured clarifying questions, review a private Markdown draft plan, and hand off to same-session or fresh-session implementation upon approval (config at `<TEA_HOME>/pi-plan-mode.json`). Distinct from Tea's hard `/readonly` guardrail.
+- **Multi-Turn Side Conversations (`/btw`)** — bundled [`pi-btw`](https://github.com/dbachelder/pi-btw) (MIT): hold multi-turn side conversations in a floating overlay without polluting the main transcript (`Alt+/` switches focus):
+  - `/btw:ask <question>`: **recommended default** — inherits main-session context and restricts tools strictly to read-only (`read`/`grep`/`find`/`ls`).
+  - `/btw <question>` (alias `/side`), `/btw:new [question]`, `/btw:tangent <question>` (contextless): full side sub-session with `read`/`bash`/`edit`/`write` (runs outside Tea's `guard-gate-ext`; see Security Boundaries below).
+  - `/btw:summarize` / `/btw:inject` / `/btw:clear` / `/btw:model` / `/btw:thinking`: condense or hand results back to the main agent, or use a cheaper/faster model in the side thread.
 
 ### 6. Optional Starter Pack (`tea-stack`)
 
@@ -191,8 +193,8 @@ If you want a ready-made, low-token-tax rule + skill + reviewer workflow out of 
 - **Upstream Pi Integrity**: `@futuretea/tea` is an independent open-source launcher and extension kit that invokes the unmodified upstream `@earendil-works/pi-coding-agent` runtime without forking or patching Pi core. Provider authentication and subscription usage remain governed by upstream Pi and each model provider's terms of service.
 - **Profile Isolation**: `tea` never silently reads or mutates `~/.pi/agent`.
 - **Secret Redaction**: High-confidence secrets (PEM private keys, AWS/GitHub/API/Slack tokens) are blocked before file writes without echoing plaintext.
-- **Bundled `/btw` Guardrail Boundary**: `/btw`, `/side`, `/btw:new`, and `/btw:tangent` run inside `pi-btw`'s own child session with `read`/`bash`/`edit`/`write` **outside** Tea's `guard-gate-ext` (Plan mode, `protectedPaths`, `secretDrop`, `gitWriteAuth`, and parent `before_settle` gate propagation are not enforced; `btw.json` reads `<TEA_HOME>/btw.json` and Pi-trusted `<repo>/.pi/btw.json`). Use `/btw:ask` for read-only side questions, or Tea's `subagent` / `parallel_readonly_subagents` when Tea guardrails must apply.
-- **Known Limitation (Command Pattern Guardrails)**: Plan read-only mode and Git write interception inspect tool names and shell command text without building a full OS sandbox or POSIX shell AST interpreter. Indirect mutations hidden inside opaque helper scripts rely on repository permissions and external pre-commit/before-settle gates.
+- **Bundled `/btw` & `/plan` Guardrail Boundary**: `/btw`, `/side`, `/btw:new`, and `/btw:tangent` run inside `pi-btw`'s own child session with `read`/`bash`/`edit`/`write` **outside** Tea's `guard-gate-ext` (Read-only guard, `protectedPaths`, `secretDrop`, `gitWriteAuth`, and parent `before_settle` gate propagation are not enforced; `btw.json` reads `<TEA_HOME>/btw.json` and Pi-trusted `<repo>/.pi/btw.json`). Use `/btw:ask` for read-only side questions, or Tea's `subagent` / `parallel_readonly_subagents` when Tea guardrails must apply. Bundled `@narumitw/pi-plan-mode` (`/plan`, config at `<TEA_HOME>/pi-plan-mode.json`) manages its own private Markdown draft while keeping project files read-only; if Tea's `/readonly on` is simultaneously enabled, Tea's `guard-gate-ext` blocks writes globally until `/readonly off`.
+- **Known Limitation (Command Pattern Guardrails)**: Read-only mode and Git write interception inspect tool names and shell command text without building a full OS sandbox or POSIX shell AST interpreter. Indirect mutations hidden inside opaque helper scripts rely on repository permissions and external pre-commit/before-settle gates.
 
 ## Development & Offline Verification
 

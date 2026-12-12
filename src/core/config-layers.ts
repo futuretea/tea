@@ -249,7 +249,8 @@ function mergeSubagents(target: SubagentsConfig, raw: unknown, warnings: string[
 
 function mergeGuardrails(effective: TeaEffectiveConfig, raw: unknown, layer: "shared" | "local"): void {
   if (!isRecord(raw)) return;
-  if (typeof raw.planReadonly === "boolean") effective.guardrails.planReadonly = raw.planReadonly;
+  if (typeof raw.readonly === "boolean") effective.guardrails.readonly = raw.readonly;
+  else if (typeof raw.planReadonly === "boolean") effective.guardrails.readonly = raw.planReadonly;
   if (typeof raw.gitWriteAuth === "boolean") effective.guardrails.gitWriteAuth = raw.gitWriteAuth;
   if (typeof raw.secretDrop === "boolean") effective.guardrails.secretDrop = raw.secretDrop;
   if (!Array.isArray(raw.protectedPaths)) return;
@@ -394,7 +395,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     teaHome,
     piSettings: {},
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET } },
-    guardrails: { planReadonly: false, gitWriteAuth: true, secretDrop: true, protectedPaths: [] },
+    guardrails: { readonly: false, gitWriteAuth: true, secretDrop: true, protectedPaths: [] },
     subagents: { defaultCapability: "readonly", profiles: {} },
     gates: [{ ...DEFAULT_TEA_GUARD_GATE, command: [...DEFAULT_TEA_GUARD_GATE.command], triggers: [...DEFAULT_TEA_GUARD_GATE.triggers] }],
   };

@@ -11,6 +11,9 @@ importers:
       '@earendil-works/pi-coding-agent':
         specifier: 1.9.1
         version: 1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1)
+      '@narumitw/pi-plan-mode':
+        specifier: 0.66.0
+        version: 0.66.0(@earendil-works/pi-coding-agent@1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1))(@earendil-works/pi-tui@1.9.1)
       minimatch:
         specifier: ^11.0.9
         version: 11.0.12
@@ -180,6 +183,18 @@ packages:
 
   '@jridgewell/sourcemap-codec@1.6.0':
     resolution: {integrity: sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw==}
+
+  '@narumitw/pi-plan-mode@0.66.0':
+    resolution: {integrity: sha512-lrNfeQe78Y/Bjlzv/QJhYiLukgb3fAvVW4WoBoAK3s1bpRXu3RJmRBjq1+dmADHCI0Tw9UQRBrgfN2zxIM+TaA==}
+    peerDependencies:
+      '@earendil-works/pi-coding-agent': '*'
+      '@earendil-works/pi-tui': '*'
+
+  '@narumitw/pi-tui-kit@0.76.0':
+    resolution: {integrity: sha512-BJfEPe6ZeK/Ft60hQNPPvoodCQq3XaTXRclPMYh6PzoxON1paZLzsRU4PIckZ8R4xWQIq7/rme0kevOZn+XlYg==}
+    peerDependencies:
+      '@earendil-works/pi-coding-agent': '*'
+      '@earendil-works/pi-tui': '*'
 
   '@oxc-project/types@0.161.0':
     resolution: {integrity: sha512-9vJdwWhmlmA/bqykS4fdREI7aDvCjoYucXAB8ARsIZWFLx/1NeNXhTPgQab6ZuDp99exJXBlY1mY/oJf7rXYqg==}
@@ -471,6 +486,10 @@ packages:
     resolution: {integrity: sha512-DPi0FmjiSU5EvQV0++GFDOJ9ASQUVFh5kD+OzOnYdi7n3Wpm9hWWGfB/O2blfHcMVTL5WkQXSnRiK9makhrcnw==}
     engines: {node: '>=0.3.1'}
 
+  diff@9.0.0:
+    resolution: {integrity: sha512-svtcdpS8CgJyqAjEQIXdb3OjhFVVYjzGAPO8WGCmRbrml64SPw/jJD4GoE98aR7r25A0XcgrK3F02yw9R/vhQw==}
+    engines: {node: '>=0.3.1'}
+
   ecdsa-sig-formatter@1.0.11:
     resolution: {integrity: sha512-nagl3RYrbNv6kQkeJIpt6NJZy8twLB/2vtz6yN9Z4vRKHN4/QZJIEbqohALSgwKdnksuY3k5Addp5lg8sVoVcQ==}
 
@@ -532,8 +551,16 @@ packages:
   graceful-fs@4.2.12:
     resolution: {integrity: sha512-iuyGF2E4oafQfPsRrG2wtY2ILupMhvtdrhzrxB+0VcjsPpSPttpfYdjnGFGsTi5MaJFjI1jOKHPQ6UTbTj9TAw==}
 
+  grok-mermaid@0.2.3:
+    resolution: {integrity: sha512-/4KopAbsjvuRP9MdPtlDjOHUmUVEohOX73JNcsWpzAtFxh+bq5+Dhb6gzvRieLDwIPQIR3/vy8V1NNTuz4Zsmg==}
+    engines: {node: '>=18'}
+
   highlight.js@10.7.3:
     resolution: {integrity: sha512-tzcUFauisWKNHaRkN4Wjl/ZA07gENAjFl3J/c480dprkGTg5EQstgaNFqBfUqCq54kZRIEcreTsAgF/m2quD7A==}
+
+  highlight.js@11.12.0:
+    resolution: {integrity: sha512-nbfWpyRMcMrPMmDwJB+dhX/eiaPKtc2RB+0QZskqJ3WjRA/FDS0e9hZrx8EC/lbEv8gXy98FcDbNa/dspAaJMg==}
+    engines: {node: '>=12.0.0'}
 
   hosted-git-info@9.0.3:
     resolution: {integrity: sha512-Hc+ghLoSt6QaYZUv0WBiIvmMDZuZZ7oaDvdH8MbfOO4lOsxdXLEvuC6ePoGs9H1X9oCLyq6+NVN0MKqD+ydxyg==}
@@ -1294,6 +1321,20 @@ snapshots:
 
   '@jridgewell/sourcemap-codec@1.6.0': {}
 
+  '@narumitw/pi-plan-mode@0.66.0(@earendil-works/pi-coding-agent@1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1))(@earendil-works/pi-tui@1.9.1)':
+    dependencies:
+      '@earendil-works/pi-coding-agent': 1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1)
+      '@earendil-works/pi-tui': 1.9.1
+      '@narumitw/pi-tui-kit': 0.76.0(@earendil-works/pi-coding-agent@1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1))(@earendil-works/pi-tui@1.9.1)
+
+  '@narumitw/pi-tui-kit@0.76.0(@earendil-works/pi-coding-agent@1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1))(@earendil-works/pi-tui@1.9.1)':
+    dependencies:
+      '@earendil-works/pi-coding-agent': 1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1)
+      '@earendil-works/pi-tui': 1.9.1
+      diff: 9.0.0
+      grok-mermaid: 0.2.3
+      highlight.js: 11.12.0
+
   '@oxc-project/types@0.161.0': {}
 
   '@protobufjs/aspromise@1.1.2': {}
@@ -1519,6 +1560,8 @@ snapshots:
 
   diff@8.0.4: {}
 
+  diff@9.0.0: {}
+
   ecdsa-sig-formatter@1.0.11:
     dependencies:
       safe-buffer: 5.2.1
@@ -1582,7 +1625,11 @@ snapshots:
 
   graceful-fs@4.2.12: {}
 
+  grok-mermaid@0.2.3: {}
+
   highlight.js@10.7.3: {}
+
+  highlight.js@11.12.0: {}
 
   hosted-git-info@9.0.3:
     dependencies:

@@ -6,37 +6,40 @@ import {
   scanHighConfidenceSecrets,
 } from "../../src/core/guardrails.js";
 
-const DEFAULT_CFG = { planReadonly: false, gitWriteAuth: true, secretDrop: true };
+const DEFAULT_CFG = { readonly: false, gitWriteAuth: true, secretDrop: true };
 
 describe("runtime guardrails engine", () => {
-  it("blocks write, edit, and mutating shell commands in Plan read-only mode while allowing read-only shell", () => {
-    const planState = { planModeEnabled: true, gitWriteAuthorizedOnce: false };
+  it("blocks write, edit, and mutating shell commands in read-only guardrail mode while allowing read-only shell", () => {
+    const readonlyState = { readonlyModeEnabled: true, gitWriteAuthorizedOnce: false };
 
     const editDecision = evaluateToolCallGuardrail(
       { toolName: "edit", input: { path: "a.ts", oldText: "1", newText: "2" } },
       DEFAULT_CFG,
-      planState,
+      readonlyState,
     );
     expect(editDecision.action).toBe("block");
+    if (editDecision.action === "block") {
+      expect(editDecision.ruleId).toBe("guard-readonly");
+    }
 
     const writeDecision = evaluateToolCallGuardrail(
       { toolName: "write", input: { path: "a.ts", content: "hello" } },
       DEFAULT_CFG,
-      planState,
+      readonlyState,
     );
     expect(writeDecision.action).toBe("block");
 
     const redirDecision = evaluateToolCallGuardrail(
       { toolName: "bash", input: { command: "echo x > a.txt" } },
       DEFAULT_CFG,
-      planState,
+      readonlyState,
     );
     expect(redirDecision.action).toBe("block");
 
     const readonlyDecision = evaluateToolCallGuardrail(
       { toolName: "bash", input: { command: "git status && ls -la" } },
       DEFAULT_CFG,
-      planState,
+      readonlyState,
     );
     expect(readonlyDecision.action).toBe("allow");
     expect(isShellMutatingCommand("git status --short")).toBe(false);
@@ -44,7 +47,7 @@ describe("runtime guardrails engine", () => {
   });
 
   it("blocks unauthorized git write commands including global git flags and compound chains", () => {
-    const normalState = { planModeEnabled: false, gitWriteAuthorizedOnce: false };
+    const normalState = { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false };
 
     for (const cmd of [
       'git commit -m "wip"',
@@ -71,7 +74,7 @@ describe("runtime guardrails engine", () => {
     const allowed = evaluateToolCallGuardrail(
       { toolName: "bash", input: { command: 'git commit -m "ok"' } },
       DEFAULT_CFG,
-      { planModeEnabled: false, gitWriteAuthorizedOnce: true },
+      { readonlyModeEnabled: false, gitWriteAuthorizedOnce: true },
     );
     expect(allowed.action).toBe("allow");
     if (allowed.action === "allow") {
@@ -93,7 +96,7 @@ describe("runtime guardrails engine", () => {
       const res = evaluateToolCallGuardrail(
         { toolName: "write", input: { path: "creds.txt", content: `value=${payload}\n` } },
         DEFAULT_CFG,
-        { planModeEnabled: false, gitWriteAuthorizedOnce: false },
+        { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false },
       );
       expect(res.action).toBe("block");
       if (res.action === "block") {
@@ -117,7 +120,7 @@ describe("runtime guardrails engine", () => {
         },
       },
       DEFAULT_CFG,
-      { planModeEnabled: false, gitWriteAuthorizedOnce: false },
+      { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false },
     );
     expect(multiEditRes.action).toBe("block");
     if (multiEditRes.action === "block") {
@@ -135,7 +138,7 @@ describe("runtime guardrails engine", () => {
         },
       },
       DEFAULT_CFG,
-      { planModeEnabled: false, gitWriteAuthorizedOnce: false },
+      { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false },
     );
     expect(stringifiedEditRes.action).toBe("block");
     if (stringifiedEditRes.action === "block") {
@@ -145,7 +148,7 @@ describe("runtime guardrails engine", () => {
     const legacyFlatEditRes = evaluateToolCallGuardrail(
       { toolName: "edit", input: { path: "app.ts", oldText: "const k = '';", newText: `const k = "${syntheticAws}";` } },
       DEFAULT_CFG,
-      { planModeEnabled: false, gitWriteAuthorizedOnce: false },
+      { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false },
     );
     expect(legacyFlatEditRes.action).toBe("block");
     if (legacyFlatEditRes.action === "block") {
@@ -169,7 +172,7 @@ describe("runtime guardrails engine", () => {
         },
       ],
     };
-    const normalState = { planModeEnabled: false, gitWriteAuthorizedOnce: false };
+    const normalState = { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false };
 
     // Direct write & edit blocked (both relative and absolute paths)
     const writeBlocked = evaluateToolCallGuardrail(
@@ -238,7 +241,7 @@ describe("runtime guardrails engine", () => {
       expect(res.action).toBe("allow");
     }
 
-    // Plan read-only / readonly-shell mutating command detection covers fd redirects, nested shells, inline evals, git mutators, and avoids false positives
+    // Read-only guardrail / readonly-shell mutating command detection covers fd redirects, nested shells, inline evals, git mutators, and avoids false positives
     for (const mutating of [
       "echo hi>out.txt",
       "echo hi >/dev/null.txt",

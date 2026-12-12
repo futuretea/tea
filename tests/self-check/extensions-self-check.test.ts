@@ -14,6 +14,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
+import { readSessionReadonlyMode } from "../../src/extensions/subagent-ext.js";
 
 const tempDirs: string[] = [];
 
@@ -121,7 +122,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(harness.tools.has("subagent")).toBe(true);
     expect(harness.tools.has("parallel_readonly_subagents")).toBe(true);
     expect(harness.tools.has("readonly_subagent")).toBe(false);
-    expect(harness.commands.has("plan")).toBe(true);
+    expect(harness.commands.has("readonly")).toBe(true);
+    expect(harness.commands.has("plan")).toBe(false);
     expect(harness.commands.has("gate")).toBe(true);
     expect(harness.commands.has("git-allow")).toBe(true);
     expect(harness.commands.has("adapter")).toBe(false);
@@ -238,7 +240,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(allowedInput).not.toContainEqual({ action: "handled" });
   });
 
-  it("enforces Plan mode, Git commit auth->gate->token order, single-use bypass audit, and settle loop-breaker (S4, S7, Seams #3 & #4)", async () => {
+  it("enforces read-only guardrail mode, Git commit auth->gate->token order, single-use bypass audit, and settle loop-breaker (S4, S7, Seams #3 & #4)", async () => {
     const teaHome = makeTempDir("tea-sc-guard-home-");
     const repo = makeTempDir("tea-sc-guard-repo-");
     const failGateScript = join(repo, "always-fail-gate.mjs");
@@ -266,8 +268,23 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const harness = createMockExtensionHarness(env);
     const ctx = harness.makeCtx(repo, { hasUI: false });
 
-    // S4: /plan on blocks edit & mutating bash & git commit
-    await harness.runCommand("plan", "on", ctx);
+    // S4: /readonly on blocks edit & mutating bash, updates status bar, and injects structured tea_readonly section
+    await harness.runCommand("readonly", "on", ctx);
+    expect(harness.statuses.get("tea-readonly")).toBe("[READONLY]");
+    const readonlySections: Record<string, string> = {};
+    const roBeforeStart = await harness.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "inspect",
+        systemPrompt: "BASE",
+        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [], sections: readonlySections },
+      } as unknown as BeforeAgentStartEvent,
+      ctx,
+    );
+    expect(roBeforeStart.every((r) => !(r as { systemPrompt?: string } | undefined)?.systemPrompt)).toBe(true);
+    expect(readonlySections.tea_readonly).toContain("[tea-readonly]");
+
     const editBlocked = await harness.emit(
       "tool_call",
       { type: "tool_call", toolCallId: "1", toolName: "edit", input: { path: "a.ts", oldText: "a", newText: "b" } } as unknown as ToolCallEvent,
@@ -282,8 +299,32 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     );
     expect(redirectBlocked.some((r) => (r as { block?: boolean } | undefined)?.block === true)).toBe(true);
 
-    // Turn off plan; git commit without /git-allow still blocked
-    await harness.runCommand("plan", "off", ctx);
+    // Turn off read-only mode; status bar & prompt section clear, and git commit without /git-allow still blocked
+    await harness.runCommand("readonly", "off", ctx);
+    expect(harness.statuses.has("tea-readonly")).toBe(false);
+    await harness.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "edit",
+        systemPrompt: "BASE",
+        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [], sections: readonlySections },
+      } as unknown as BeforeAgentStartEvent,
+      ctx,
+    );
+    expect(readonlySections.tea_readonly).toBeUndefined();
+
+    // Bare /readonly toggles on then off, and legacy "tea-plan-mode" entry restores on session_start
+    await harness.runCommand("readonly", "", ctx);
+    expect(harness.statuses.get("tea-readonly")).toBe("[READONLY]");
+    await harness.runCommand("readonly", "", ctx);
+    expect(harness.statuses.has("tea-readonly")).toBe(false);
+
+    harness.entries.push({ type: "custom", customType: "tea-plan-mode", data: { enabled: true } });
+    await harness.emit("session_start", { type: "session_start", reason: "resume" }, ctx);
+    expect(harness.statuses.get("tea-readonly")).toBe("[READONLY]");
+    await harness.runCommand("readonly", "off", ctx);
+    expect(harness.statuses.has("tea-readonly")).toBe(false);
     const gitBlockedNoAuth = await harness.emit(
       "tool_call",
       { type: "tool_call", toolCallId: "3", toolName: "bash", input: { command: 'git commit -m "wip"' } } as unknown as ToolCallEvent,
@@ -333,7 +374,59 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const skipNoMutation = await harness.emit("agent_before_settle", settleBase("completed"), ctx);
     expect(skipNoMutation.every((r) => r === undefined)).toBe(true);
 
-    // Record mutation via tool_result
+    // Bundled @narumitw/pi-plan-mode private draft write/edit under <TEA_HOME>/pi-plan-mode/drafts/ MUST NOT trigger before_settle
+    const planDraftFile = join(teaHome, "pi-plan-mode", "drafts", "11111111-1111-4111-8111-111111111111", "plan.md");
+    await harness.emit(
+      "tool_result",
+      {
+        type: "tool_result",
+        toolCallId: "draft1",
+        toolName: "write",
+        input: { path: planDraftFile, content: "# Plan draft" },
+        content: [],
+        isError: false,
+        details: undefined,
+      } as unknown as ToolResultEvent,
+      ctx,
+    );
+    await harness.emit(
+      "tool_result",
+      {
+        type: "tool_result",
+        toolCallId: "draft2",
+        toolName: "edit",
+        input: { path: planDraftFile, edits: [{ oldText: "draft", newText: "draft v2" }] },
+        content: [],
+        isError: false,
+        details: undefined,
+      } as unknown as ToolResultEvent,
+      ctx,
+    );
+    const skipPlanDraftOnly = await harness.emit("agent_before_settle", settleBase("completed"), ctx);
+    expect(skipPlanDraftOnly.every((r) => r === undefined)).toBe(true);
+
+    // Sibling prefix path outside <TEA_HOME>/pi-plan-mode/drafts/ MUST still count as mutation
+    const siblingEvilPath = join(teaHome, "pi-plan-mode", "drafts-evil", "plan.md");
+    await harness.emit(
+      "tool_result",
+      {
+        type: "tool_result",
+        toolCallId: "evil1",
+        toolName: "write",
+        input: { path: siblingEvilPath, content: "x" },
+        content: [],
+        isError: false,
+        details: undefined,
+      } as unknown as ToolResultEvent,
+      ctx,
+    );
+    const siblingTriggersSettle = (await harness.emit("agent_before_settle", settleBase("completed"), ctx)).find(Boolean) as {
+      continue?: boolean;
+    };
+    expect(siblingTriggersSettle.continue).toBe(true);
+    await harness.emit("agent_settled", { type: "agent_settled" }, ctx);
+
+    // Record mutation via workspace write tool_result
     await harness.emit(
       "tool_result",
       { type: "tool_result", toolCallId: "w1", toolName: "write", input: { path: "x.ts", content: "1" }, content: [], isError: false, details: undefined } as unknown as ToolResultEvent,
@@ -351,6 +444,24 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(s1.continue).toBe(true);
     expect(s2.continue).toBe(true);
     expect(s3.continue).toBe(false);
+
+    // Config-forced guardrails.readonly: true stays ON across bare /readonly and /readonly off
+    const forcedHome = makeTempDir("tea-sc-forced-ro-home-");
+    writeFileSync(join(forcedHome, "tea.config.json"), JSON.stringify({ guardrails: { readonly: true } }), "utf8");
+    const forcedHarness = createMockExtensionHarness({ ...process.env, TEA_HOME: forcedHome });
+    const forcedCtx = forcedHarness.makeCtx(repo);
+    await forcedHarness.emit("session_start", { type: "session_start", reason: "startup" }, forcedCtx);
+    expect(forcedHarness.statuses.get("tea-readonly")).toBe("[READONLY]");
+    await forcedHarness.runCommand("readonly", "", forcedCtx);
+    expect(forcedHarness.statuses.get("tea-readonly")).toBe("[READONLY]");
+    expect(forcedHarness.notifications.some((n) => n.message.includes("guardrails.readonly config keeps read-only mode ON"))).toBe(true);
+
+    // Legacy "tea-plan-mode" entry restores readonly state for subagent-ext and yields to newer "tea-readonly-mode" entry
+    forcedHarness.entries.length = 0;
+    forcedHarness.entries.push({ type: "custom", customType: "tea-plan-mode", data: { enabled: true } });
+    expect(readSessionReadonlyMode(forcedCtx)).toBe(true);
+    forcedHarness.entries.push({ type: "custom", customType: "tea-readonly-mode", data: { enabled: false } });
+    expect(readSessionReadonlyMode(forcedCtx)).toBe(false);
   });
 
   it("emits skillBudget advisory on session_start, blocks Turn-1 native disabled skill, and enforces global + repo protectedPaths", async () => {

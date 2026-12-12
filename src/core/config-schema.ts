@@ -50,7 +50,7 @@ export interface ProtectedPathRule {
 }
 
 export interface GuardrailsConfig {
-  planReadonly: boolean;
+  readonly: boolean;
   gitWriteAuth: boolean;
   secretDrop: boolean;
   protectedPaths?: ProtectedPathRule[];

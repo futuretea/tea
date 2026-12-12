@@ -1,3 +1,5 @@
+import { existsSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveEffectiveConfig, resolveTeaHome } from "../core/config-layers.js";
 import {
@@ -11,7 +13,11 @@ import {
   isShellMutatingCommand,
 } from "../core/guardrails.js";
 
-const PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
+const READONLY_MODE_ENTRY_TYPE = "tea-readonly-mode";
+const LEGACY_PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
+const READONLY_STATUS_KEY = "tea-readonly";
+const READONLY_PROMPT_NOTICE =
+  "[tea-readonly] Session read-only guardrail mode is ON. Do not attempt file edits, writes, or mutating shell commands; the user can run /readonly off when ready to edit.";
 const SUBAGENT_MUTATION_TOOLS = new Set(["subagent", "parallel_readonly_subagents"]);
 const GATE_AUDIT_ENTRY_TYPE = "tea-gate-audit";
 const MAX_CONSECUTIVE_SAME_SUMMARY = 2;
@@ -40,12 +46,15 @@ function parseBypassCommandArgs(raw: string): { reason?: string; triggerScope: B
   return { reason: unquoted, triggerScope };
 }
 
-function restorePlanMode(ctx: ExtensionContext): boolean {
+function restoreReadonlyMode(ctx: ExtensionContext): boolean {
   let enabled = false;
   try {
     const entries = ctx.sessionManager.getEntries();
     for (const entry of entries) {
-      if (entry.type === "custom" && entry.customType === PLAN_MODE_ENTRY_TYPE) {
+      if (
+        entry.type === "custom" &&
+        (entry.customType === READONLY_MODE_ENTRY_TYPE || entry.customType === LEGACY_PLAN_MODE_ENTRY_TYPE)
+      ) {
         const data = entry.data as { enabled?: unknown } | undefined;
         if (typeof data?.enabled === "boolean") enabled = data.enabled;
       }
@@ -56,8 +65,125 @@ function restorePlanMode(ctx: ExtensionContext): boolean {
   return enabled;
 }
 
+function isEffectiveReadonlyActive(sessionEnabled: boolean, cwd: string, env: NodeJS.ProcessEnv): boolean {
+  if (sessionEnabled) return true;
+  const { effective } = resolveEffectiveConfig(resolveTeaHome(env), cwd, env);
+  return effective.guardrails.readonly;
+}
+
+function syncReadonlyUiAndPrompt(
+  ctx: ExtensionContext,
+  active: boolean,
+  systemPromptOptions?: { sections?: Record<string, string> },
+): void {
+  const uiWithStatus = ctx.ui as { setStatus?: (key: string, text: string | undefined) => void };
+  uiWithStatus.setStatus?.(READONLY_STATUS_KEY, active ? "[READONLY]" : undefined);
+  if (!systemPromptOptions) return;
+  if (active) {
+    if (!systemPromptOptions.sections) systemPromptOptions.sections = {};
+    systemPromptOptions.sections.tea_readonly = READONLY_PROMPT_NOTICE;
+  } else if (systemPromptOptions.sections && "tea_readonly" in systemPromptOptions.sections) {
+    delete systemPromptOptions.sections.tea_readonly;
+  }
+}
+
+function canonicalizePathForContainment(target: string): string {
+  const abs = resolve(target);
+  if (existsSync(abs)) {
+    try {
+      return realpathSync(abs);
+    } catch {
+      return abs;
+    }
+  }
+  const parts: string[] = [];
+  let cur = abs;
+  while (true) {
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    parts.unshift(basename(cur));
+    cur = parent;
+    if (existsSync(cur)) {
+      try {
+        return resolve(realpathSync(cur), ...parts);
+      } catch {
+        return abs;
+      }
+    }
+  }
+}
+
+function isBundledPlanDraftPath(
+  input: Record<string, unknown> | undefined,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const rawPath =
+    typeof input?.path === "string"
+      ? input.path
+      : typeof input?.file_path === "string"
+        ? input.file_path
+        : "";
+  if (!rawPath) return false;
+  const draftsRoot = canonicalizePathForContainment(resolve(resolveTeaHome(env), "pi-plan-mode", "drafts"));
+  const resolvedTarget = canonicalizePathForContainment(resolve(cwd, rawPath));
+  const rel = relative(draftsRoot, resolvedTarget);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function didToolResultMutateWorkspace(
+  event: { toolName: string; isError?: boolean; input?: unknown; details?: unknown },
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  if (SUBAGENT_MUTATION_TOOLS.has(event.toolName)) {
+    const details = event.details as { mutated?: unknown } | undefined;
+    return details?.mutated === true;
+  }
+  if (event.isError) return false;
+  if (event.toolName === "write" || event.toolName === "edit") {
+    return !isBundledPlanDraftPath(event.input as Record<string, unknown> | undefined, cwd, env);
+  }
+  if (event.toolName === "bash" || event.toolName === "powershell") {
+    const input = event.input as Record<string, unknown> | undefined;
+    const cmd = typeof input?.command === "string" ? input.command : "";
+    return Boolean(cmd && isShellMutatingCommand(cmd));
+  }
+  return false;
+}
+
+function applyReadonlyCommand(
+  pi: ExtensionAPI,
+  args: string,
+  current: boolean,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const sub = args.trim().toLowerCase();
+  const currentlyActive = isEffectiveReadonlyActive(current, ctx.cwd, env);
+  if (sub === "status") {
+    syncReadonlyUiAndPrompt(ctx, currentlyActive);
+    ctx.ui.notify(`Read-only guardrail mode is currently ${currentlyActive ? "ON" : "OFF"}.`, "info");
+    return current;
+  }
+  if (sub !== "" && sub !== "on" && sub !== "off") {
+    ctx.ui.notify("Usage: /readonly [on|off|status]", "warning");
+    return current;
+  }
+  const next = sub === "on" ? true : sub === "off" ? false : !currentlyActive;
+  pi.appendEntry(READONLY_MODE_ENTRY_TYPE, { enabled: next });
+  const active = isEffectiveReadonlyActive(next, ctx.cwd, env);
+  syncReadonlyUiAndPrompt(ctx, active);
+  const message =
+    !next && active
+      ? "Session read-only toggle cleared, but guardrails.readonly config keeps read-only mode ON."
+      : `Read-only guardrail mode ${next ? "enabled" : "disabled"}.`;
+  ctx.ui.notify(message, "info");
+  return next;
+}
+
 export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
-  let planModeEnabled = false;
+  let readonlyModeEnabled = false;
   let gitWriteAuthorizedOnce = false;
   let hasMutationThisRun = false;
   let totalAutoContinue = 0;
@@ -73,12 +199,19 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
   };
 
   pi.on("session_start", (_event, ctx) => {
-    planModeEnabled = restorePlanMode(ctx);
+    readonlyModeEnabled = restoreReadonlyMode(ctx);
     resetRunTracking();
+    syncReadonlyUiAndPrompt(ctx, isEffectiveReadonlyActive(readonlyModeEnabled, ctx.cwd, env));
   });
 
-  pi.on("before_agent_start", () => {
+  pi.on("before_agent_start", (event, ctx) => {
     resetRunTracking();
+    syncReadonlyUiAndPrompt(
+      ctx,
+      isEffectiveReadonlyActive(readonlyModeEnabled, ctx.cwd, env),
+      event.systemPromptOptions,
+    );
+    return undefined;
   });
 
   pi.on("agent_settled", () => {
@@ -93,7 +226,7 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
     const decision = evaluateToolCallGuardrail(
       { toolName: event.toolName, input, cwd: ctx.cwd },
       effective.guardrails,
-      { planModeEnabled, gitWriteAuthorizedOnce },
+      { readonlyModeEnabled, gitWriteAuthorizedOnce },
     );
 
     let usedOnceToken = false;
@@ -149,25 +282,9 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
     return undefined;
   });
 
-  pi.on("tool_result", (event) => {
-    if (SUBAGENT_MUTATION_TOOLS.has(event.toolName)) {
-      const details = event.details as { mutated?: unknown } | undefined;
-      if (details?.mutated === true) {
-        hasMutationThisRun = true;
-      }
-      return undefined;
-    }
-    if (event.isError) return undefined;
-    if (event.toolName === "write" || event.toolName === "edit") {
+  pi.on("tool_result", (event, ctx) => {
+    if (didToolResultMutateWorkspace(event, ctx.cwd, env)) {
       hasMutationThisRun = true;
-      return undefined;
-    }
-    if (event.toolName === "bash" || event.toolName === "powershell") {
-      const cmd = typeof event.input?.command === "string" ? event.input.command : "";
-      if (cmd && isShellMutatingCommand(cmd)) {
-        hasMutationThisRun = true;
-      }
-      return undefined;
     }
     return undefined;
   });
@@ -241,21 +358,10 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
     };
   });
 
-  pi.registerCommand("plan", {
-    description: "Toggle Plan read-only guardrail mode: /plan [on|off|status]",
+  pi.registerCommand("readonly", {
+    description: "Toggle session read-only guardrail mode: /readonly [on|off|status]",
     async handler(args, ctx) {
-      const sub = args.trim().toLowerCase();
-      if (sub === "on") {
-        planModeEnabled = true;
-        pi.appendEntry(PLAN_MODE_ENTRY_TYPE, { enabled: true });
-        ctx.ui.notify("Plan read-only mode enabled.", "info");
-      } else if (sub === "off") {
-        planModeEnabled = false;
-        pi.appendEntry(PLAN_MODE_ENTRY_TYPE, { enabled: false });
-        ctx.ui.notify("Plan read-only mode disabled.", "info");
-      } else {
-        ctx.ui.notify(`Plan read-only mode is currently ${planModeEnabled ? "ON" : "OFF"}.`, "info");
-      }
+      readonlyModeEnabled = applyReadonlyCommand(pi, args, readonlyModeEnabled, ctx, env);
     },
   });
 

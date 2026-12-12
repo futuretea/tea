@@ -141,7 +141,7 @@ async function executeParallelTaskItem(args: {
     result = await args.executeSubagent({
       ...args.task.request,
       capability: args.capability,
-      planModeEnabled: true,
+      readonlyModeEnabled: true,
       signal: args.signal ?? args.task.request.signal,
       onActivity: (event: SubagentActivityEvent) => {
         args.liveItem.lastActivity = formatSubagentActivity(event);
