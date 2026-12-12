@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerEffortExtension } from "./effort-ext.js";
 import { registerGuardGateExtension } from "./guard-gate-ext.js";
 import { registerMountsExtension } from "./mounts-ext.js";
 import { registerSubagentExtension } from "./subagent-ext.js";
@@ -8,6 +9,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerMountsExtension(pi, env);
   registerGuardGateExtension(pi, env);
   registerSubagentExtension(pi, env);
+  registerEffortExtension(pi);
   registerTuiFooterExtension(pi);
 }
 

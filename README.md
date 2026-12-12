@@ -75,6 +75,7 @@ tea
 | `/git-allow [--once\|status\|clear]` | Authorize or clear one Git write command in the current session |
 | `/gate [run\|status\|bypass --once "<reason>" [--trigger pre_commit\|before_settle]\|bypass clear]` | Run external gates or issue/clear a single-use audited bypass |
 | `/footer [on\|off\|status]` | Toggle Tea's theme-native TUI footer (live `tok/s`, context bar, persisted across `/reload`) |
+| `/effort [<level> \| status]` | Switch main-session reasoning effort (interactive picker or direct level; alias for Pi `/thinking`) |
 | `/subagent [@<agent>] <prompt> \| resume <id> <prompt> \| history [id] \| list \| help` | Run, resume, or inspect isolated subagents in the current session |
 | `/subagent-model [@<role>] [<model> \| clear [--all] \| status] [--save \| --save=local]` | Switch model for newly dispatched subagents (interactive picker or config save) |
 | `/subagent-effort [@<role>] [<effort> \| clear [--all] \| status] [--save \| --save=local]` | Switch reasoning effort for newly dispatched subagents |

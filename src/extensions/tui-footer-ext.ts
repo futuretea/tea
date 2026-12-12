@@ -246,6 +246,16 @@ export function registerTuiFooterExtension(pi: ExtensionAPI): void {
     scheduleFooterRender(state, true);
   });
 
+  pi.on("thinking_level_select", (_event, ctx) => {
+    state.activeCtx = ctx;
+    scheduleFooterRender(state, true);
+  });
+
+  pi.on("model_select", (_event, ctx) => {
+    state.activeCtx = ctx;
+    scheduleFooterRender(state, true);
+  });
+
   pi.registerCommand("footer", {
     description: "Toggle Tea custom TUI footer (live tok/s & context bar): /footer [on|off|status]",
     async handler(args, ctx) {

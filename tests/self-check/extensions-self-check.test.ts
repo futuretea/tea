@@ -33,30 +33,45 @@ afterEach(() => {
   }
 });
 
+interface MockCommandSpec {
+  handler: (args: string, ctx: ExtensionContext) => Promise<void>;
+  getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string; description?: string }> | null;
+}
+
 interface MockHarness {
   pi: ExtensionAPI;
   handlers: Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>;
-  commands: Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>;
+  commands: Map<string, MockCommandSpec>;
   tools: Map<string, { name: string }>;
   entries: Array<{ type: "custom"; customType: string; data: unknown }>;
   notifications: Array<{ message: string; level: string }>;
   statuses: Map<string, string>;
   widgets: Map<string, unknown>;
   footerFactories: Array<unknown>;
-  makeCtx(cwd: string, options?: { hasUI?: boolean; confirmResult?: boolean }): ExtensionContext;
+  getThinkingLevel(): string;
+  makeCtx(
+    cwd: string,
+    options?: {
+      hasUI?: boolean;
+      confirmResult?: boolean;
+      selectResult?: string | undefined;
+      model?: Record<string, unknown>;
+    },
+  ): ExtensionContext;
   emit(eventName: string, event: unknown, ctx: ExtensionContext): Promise<unknown[]>;
   runCommand(name: string, args: string, ctx: ExtensionContext): Promise<void>;
 }
 
 function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
-  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+  const commands = new Map<string, MockCommandSpec>();
   const tools = new Map<string, { name: string }>();
   const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
   const notifications: Array<{ message: string; level: string }> = [];
   const statuses = new Map<string, string>();
   const widgets = new Map<string, unknown>();
   const footerFactories: Array<unknown> = [];
+  let thinkingLevel = "high";
 
   const pi = {
     on(event: string, handler: (e: unknown, ctx: ExtensionContext) => unknown) {
@@ -65,7 +80,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
       handlers.set(event, list);
       return () => {};
     },
-    registerCommand(name: string, opts: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+    registerCommand(name: string, opts: MockCommandSpec) {
       commands.set(name, opts);
     },
     registerTool(tool: { name: string }) {
@@ -75,18 +90,29 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
       entries.push({ type: "custom", customType, data });
     },
     getThinkingLevel() {
-      return "high";
+      return thinkingLevel;
+    },
+    setThinkingLevel(level: string) {
+      thinkingLevel = level;
     },
   } as unknown as ExtensionAPI;
 
   registerTeaBuiltinExtensions(pi, env);
 
-  const makeCtx = (cwd: string, options: { hasUI?: boolean; confirmResult?: boolean } = {}): ExtensionContext =>
+  const makeCtx = (
+    cwd: string,
+    options: {
+      hasUI?: boolean;
+      confirmResult?: boolean;
+      selectResult?: string | undefined;
+      model?: Record<string, unknown>;
+    } = {},
+  ): ExtensionContext =>
     ({
       cwd,
       mode: "tui",
       hasUI: options.hasUI ?? false,
-      model: { provider: "test-prov", id: "test-model", reasoning: true },
+      model: options.model ?? { provider: "test-prov", id: "test-model", reasoning: true },
       getContextUsage: () => ({ tokens: 80_000, contextWindow: 200_000, percent: 40 }),
       sessionManager: {
         getSessionId: () => "self-check-session",
@@ -97,6 +123,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
           notifications.push({ message, level });
         },
         confirm: async () => options.confirmResult ?? false,
+        ...("selectResult" in options ? { select: async () => options.selectResult } : {}),
         setStatus: (key: string, text: string | undefined) => {
           if (text === undefined) statuses.delete(key);
           else statuses.set(key, text);
@@ -125,7 +152,21 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     await cmd.handler(args, ctx);
   };
 
-  return { pi, handlers, commands, tools, entries, notifications, statuses, widgets, footerFactories, makeCtx, emit, runCommand };
+  return {
+    pi,
+    handlers,
+    commands,
+    tools,
+    entries,
+    notifications,
+    statuses,
+    widgets,
+    footerFactories,
+    getThinkingLevel: () => thinkingLevel,
+    makeCtx,
+    emit,
+    runCommand,
+  };
 }
 
 describe("offline Pi 1.9.0 extensions self-check suite", () => {
@@ -146,6 +187,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(harness.commands.has("git-allow")).toBe(true);
     expect(harness.commands.has("adapter")).toBe(false);
     expect(harness.commands.has("subagent")).toBe(true);
+    expect(harness.commands.has("effort")).toBe(true);
     expect(harness.commands.has("footer")).toBe(true);
 
     const ctx = harness.makeCtx(repo);
@@ -1331,5 +1373,82 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       ctxNonUi,
     );
     expect(settleAfterFailingBash.some((r) => (r as { continue?: boolean } | undefined)?.continue === true)).toBe(true);
+  });
+
+  it("registers /effort for main session thinking level with picker, completions, validation, and footer redraw", async () => {
+    const teaHome = makeTempDir("tea-sc-effort-home-");
+    const repo = makeTempDir("tea-sc-effort-repo-");
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+
+    const modelWithXhigh = {
+      provider: "test-prov",
+      id: "reasoning-pro",
+      reasoning: true,
+      thinkingLevelMap: { xhigh: "xhigh" },
+    };
+    const ctxUi = harness.makeCtx(repo, { hasUI: true, model: modelWithXhigh, selectResult: "low" });
+    await harness.emit("session_start", { type: "session_start" }, ctxUi);
+
+    // Completions reflect active model capabilities (xhigh included, max omitted)
+    const effortCmd = harness.commands.get("effort");
+    const completions = effortCmd?.getArgumentCompletions?.("") ?? [];
+    expect(completions.map((c) => c.value)).toContain("xhigh");
+    expect(completions.map((c) => c.value)).not.toContain("max");
+
+    // Direct set succeeds and updates thinking level
+    await harness.runCommand("effort", "xhigh", ctxUi);
+    expect(harness.getThinkingLevel()).toBe("xhigh");
+    expect(harness.notifications.at(-1)).toEqual({ message: "Main session effort: xhigh", level: "info" });
+
+    // Unsupported level for current model fails with clear warning
+    await harness.runCommand("effort", "max", ctxUi);
+    expect(harness.getThinkingLevel()).toBe("xhigh");
+    expect(harness.notifications.at(-1)?.level).toBe("warning");
+    expect(harness.notifications.at(-1)?.message).toContain("not supported by the current model");
+
+    // Unknown level fails with clear warning
+    await harness.runCommand("effort", "turbo", ctxUi);
+    expect(harness.notifications.at(-1)?.level).toBe("warning");
+    expect(harness.notifications.at(-1)?.message).toContain('Unknown effort level "turbo"');
+
+    // Interactive picker applies selected level and cancel is a no-op
+    await harness.runCommand("effort", "", ctxUi);
+    expect(harness.getThinkingLevel()).toBe("low");
+    const ctxCancel = harness.makeCtx(repo, { hasUI: true, model: modelWithXhigh, selectResult: undefined });
+    await harness.runCommand("effort", "", ctxCancel);
+    expect(harness.getThinkingLevel()).toBe("low");
+
+    // Status and help report cleanly; non-reasoning model restricts available levels to off
+    const ctxNoReason = harness.makeCtx(repo, { hasUI: false, model: { provider: "p", id: "fast", reasoning: false } });
+    await harness.emit("model_select", { type: "model_select", model: ctxNoReason.model }, ctxNoReason);
+    const noReasonCompletions = effortCmd?.getArgumentCompletions?.("") ?? [];
+    expect(noReasonCompletions.map((c) => c.value)).toEqual(["off", "status", "help"]);
+    await harness.runCommand("effort", "status", ctxNoReason);
+    expect(harness.notifications.at(-1)?.message).toContain("available: off");
+
+    // Footer immediately triggers redraw on thinking_level_select
+    let renderRequests = 0;
+    const footerFactory = harness.footerFactories.at(-1) as (
+      tui: { requestRender(): void },
+      theme: Record<string, (k: string, s: string) => string>,
+      footerData: {
+        getGitBranch(): string | null;
+        getExtensionStatuses(): ReadonlyMap<string, string>;
+        getAvailableProviderCount(): number;
+        onBranchChange(cb: () => void): () => void;
+      },
+    ) => { dispose?(): void };
+    footerFactory(
+      { requestRender: () => { renderRequests += 1; } },
+      { fg: (_c, s) => s, bold: (s) => s, dim: (s) => s },
+      {
+        getGitBranch: () => "main",
+        getExtensionStatuses: () => new Map(),
+        getAvailableProviderCount: () => 1,
+        onBranchChange: () => () => {},
+      },
+    );
+    await harness.emit("thinking_level_select", { type: "thinking_level_select", level: "medium", previousLevel: "low" }, ctxUi);
+    expect(renderRequests).toBe(1);
   });
 });
