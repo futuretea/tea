@@ -6,6 +6,7 @@ import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-codin
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildPiChildEnv,
+  formatTeaResumeCommand,
   resolveBundledBtwExtensionEntry,
   resolveBundledPlanExtensionEntry,
   resolveBuiltinExtensionEntries,
@@ -254,6 +255,7 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(reloadedCommands.has("plan")).toBe(true);
     expect(reloadedCommands.has("readonly")).toBe(true);
     expect(reloadedCommands.has("subagent")).toBe(true);
+    expect(reloadedCommands.has("effort")).toBe(true);
     expect(reloadedCommands.has("footer")).toBe(true);
   });
 
@@ -319,5 +321,21 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     const corruptJson = spawnSync(process.execPath, [CLI_ENTRY, "doctor", "--json"], { env, encoding: "utf8", timeout: 15_000 });
     expect(corruptJson.status).toBe(1);
     expect((JSON.parse(corruptJson.stdout) as { ok: boolean }).ok).toBe(false);
+  });
+
+  it("formats copyable tea --session resume commands for default and custom TEA_HOME/session-dir", () => {
+    expect(
+      formatTeaResumeCommand(
+        { sessionTarget: "01a26a13-7e26-7795-9f4e-f95c308100b5" },
+        { teaHome: "/tmp/home/.tea", defaultTeaHome: "/tmp/home/.tea" },
+      ),
+    ).toBe("tea --session 01a26a13-7e26-7795-9f4e-f95c308100b5");
+
+    expect(
+      formatTeaResumeCommand(
+        { sessionTarget: "01a26a13-7e26-7795-9f4e-f95c308100b5", customSessionDir: "/tmp/my sessions" },
+        { teaHome: "/tmp/custom tea", defaultTeaHome: "/tmp/home/.tea" },
+      ),
+    ).toBe("TEA_HOME='/tmp/custom tea' tea --session-dir '/tmp/my sessions' --session 01a26a13-7e26-7795-9f4e-f95c308100b5");
   });
 });

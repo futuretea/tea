@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -1450,5 +1450,34 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     );
     await harness.emit("thinking_level_select", { type: "thinking_level_select", level: "medium", previousLevel: "low" }, ctxUi);
     expect(renderRequests).toBe(1);
+
+    // session_shutdown records Tea resume hint only when session file exists on disk, and removes stale hint otherwise
+    const hintDir = makeTempDir("tea-sc-resume-hint-");
+    const hintFile = join(hintDir, "resume.json");
+    const sessionDir = join(hintDir, "sessions");
+    mkdirSync(sessionDir, { recursive: true });
+    const sessionFile = join(sessionDir, "sess-123.jsonl");
+    writeFileSync(sessionFile, '{"type":"session"}\n', "utf8");
+
+    const hintHarness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome, TEA_RESUME_HINT_FILE: hintFile });
+    const ctxPersisted = hintHarness.makeCtx(repo);
+    Object.assign(ctxPersisted.sessionManager, {
+      getSessionId: () => "sess-123",
+      getSessionDir: () => sessionDir,
+      getSessionFile: () => sessionFile,
+      getCustomSessionDir: () => undefined,
+    });
+    await hintHarness.emit("session_shutdown", { type: "session_shutdown" }, ctxPersisted);
+    expect(JSON.parse(readFileSync(hintFile, "utf8"))).toEqual({ sessionTarget: "sess-123" });
+
+    // Unpersisted session clears stale hint file
+    const ctxUnpersisted = hintHarness.makeCtx(repo);
+    Object.assign(ctxUnpersisted.sessionManager, {
+      getSessionId: () => "sess-empty",
+      getSessionDir: () => sessionDir,
+      getSessionFile: () => undefined,
+    });
+    await hintHarness.emit("session_shutdown", { type: "session_shutdown" }, ctxUnpersisted);
+    expect(existsSync(hintFile)).toBe(false);
   });
 });

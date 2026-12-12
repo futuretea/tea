@@ -10,7 +10,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerGuardGateExtension(pi, env);
   registerSubagentExtension(pi, env);
   registerEffortExtension(pi);
-  registerTuiFooterExtension(pi);
+  registerTuiFooterExtension(pi, env);
 }
 
 export default function teaBuiltinExtension(pi: ExtensionAPI): void {

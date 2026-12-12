@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
+import { TEA_RESUME_HINT_FILE_ENV, type TeaResumeHintPayload } from "../core/config-schema.js";
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -117,6 +119,59 @@ export function buildPiChildEnv(
   return childEnv;
 }
 
+function quoteShellArg(value: string): string {
+  if (value.length > 0 && !/[^a-zA-Z0-9_\-./~:@]/.test(value)) {
+    return value;
+  }
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function formatTeaResumeCommand(
+  payload: TeaResumeHintPayload,
+  options: { teaHome: string; defaultTeaHome: string },
+): string {
+  const parts: string[] = [];
+  if (resolve(options.teaHome) !== resolve(options.defaultTeaHome)) {
+    parts.push(`TEA_HOME=${quoteShellArg(options.teaHome)}`);
+  }
+  parts.push("tea");
+  if (payload.customSessionDir) {
+    parts.push("--session-dir", quoteShellArg(payload.customSessionDir));
+  }
+  parts.push("--session", quoteShellArg(payload.sessionTarget));
+  return parts.join(" ");
+}
+
+function createResumeHintSlot(enabled: boolean): { dir?: string; file?: string } {
+  if (!enabled) return {};
+  try {
+    const dir = mkdtempSync(join(tmpdir(), "tea-resume-"));
+    return { dir, file: join(dir, "resume.json") };
+  } catch {
+    return {};
+  }
+}
+
+function readAndCleanupResumeHint(slot: { dir?: string; file?: string }): TeaResumeHintPayload | undefined {
+  try {
+    if (!slot.file || !existsSync(slot.file)) return undefined;
+    const parsed = JSON.parse(readFileSync(slot.file, "utf8")) as Partial<TeaResumeHintPayload>;
+    if (typeof parsed.sessionTarget !== "string" || !parsed.sessionTarget.trim()) return undefined;
+    return {
+      sessionTarget: parsed.sessionTarget,
+      ...(typeof parsed.customSessionDir === "string" && parsed.customSessionDir.trim()
+        ? { customSessionDir: parsed.customSessionDir }
+        : {}),
+    };
+  } catch {
+    return undefined;
+  } finally {
+    if (slot.dir) {
+      rmSync(slot.dir, { recursive: true, force: true });
+    }
+  }
+}
+
 export async function runPiPassthrough(
   userArgs: readonly string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
@@ -124,6 +179,7 @@ export async function runPiPassthrough(
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
   const teaHome = resolveTeaHome(env);
+  const defaultTeaHome = resolveTeaHome({ HOME: env.HOME, USERPROFILE: env.USERPROFILE });
 
   const syncResult = await syncGlobalPiSettings(teaHome, env);
   for (const warn of syncResult.warnings) {
@@ -135,7 +191,11 @@ export async function runPiPassthrough(
   const extArgs = injectExt ? resolveBuiltinExtensionEntries().flatMap((entry) => ["-e", entry]) : [];
   const finalArgs = [...piExec.prefixArgs, ...extArgs, ...userArgs];
 
+  const resumeSlot = createResumeHintSlot(injectExt && Boolean(process.stdout.isTTY));
   const childEnv = buildPiChildEnv(teaHome, piExec.source, env);
+  if (resumeSlot.file) {
+    childEnv[TEA_RESUME_HINT_FILE_ENV] = resumeSlot.file;
+  }
 
   return await new Promise<number>((resolveCode) => {
     const child = spawn(piExec.command, finalArgs, {
@@ -157,12 +217,18 @@ export async function runPiPassthrough(
 
     child.on("error", (err) => {
       cleanup();
+      readAndCleanupResumeHint(resumeSlot);
       process.stderr.write(`[tea] failed to launch Pi (${piExec.displayPath}): ${err.message}\n`);
       resolveCode(1);
     });
 
     child.on("close", (code, signal) => {
       cleanup();
+      const resumeHint = readAndCleanupResumeHint(resumeSlot);
+      if (code === 0 && resumeHint && process.stdout.isTTY) {
+        const resumeCmd = formatTeaResumeCommand(resumeHint, { teaHome, defaultTeaHome });
+        process.stdout.write(`\x1b[2mResume with Tea:\x1b[0m\n${resumeCmd}\n`);
+      }
       if (typeof code === "number") {
         resolveCode(code);
         return;

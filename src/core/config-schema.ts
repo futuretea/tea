@@ -104,3 +104,10 @@ export const DEFAULT_SKILL_BUDGET: SkillBudgetConfig = {
   maxAlwaysCount: 30,
   maxAlwaysChars: 16_000,
 };
+
+export const TEA_RESUME_HINT_FILE_ENV = "TEA_RESUME_HINT_FILE";
+
+export interface TeaResumeHintPayload {
+  sessionTarget: string;
+  customSessionDir?: string;
+}

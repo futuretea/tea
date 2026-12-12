@@ -1,4 +1,7 @@
+import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { TEA_RESUME_HINT_FILE_ENV, type TeaResumeHintPayload } from "../core/config-schema.js";
 import {
   type FooterThemeAdapter,
   type FooterUsageTotals,
@@ -190,7 +193,37 @@ function handleFooterCommand(pi: ExtensionAPI, state: FooterControllerState, arg
   ctx.ui.notify(state.enabled ? "Tea custom TUI footer enabled." : "Restored Pi built-in footer.", "info");
 }
 
-export function registerTuiFooterExtension(pi: ExtensionAPI): void {
+function writeSessionResumeHint(ctx: ExtensionContext, env: NodeJS.ProcessEnv): boolean {
+  const hintPath = env[TEA_RESUME_HINT_FILE_ENV]?.trim();
+  if (!hintPath) return false;
+  try {
+    const sm = ctx.sessionManager as {
+      getSessionFile?: () => string | undefined;
+      getSessionId?: () => string;
+      getSessionDir?: () => string;
+      getCustomSessionDir?: () => string | undefined;
+    };
+    const sessionFile = typeof sm.getSessionFile === "function" ? sm.getSessionFile() : undefined;
+    if (!sessionFile || !existsSync(sessionFile)) {
+      rmSync(hintPath, { force: true });
+      return false;
+    }
+    const sessionDir = typeof sm.getSessionDir === "function" ? sm.getSessionDir() : undefined;
+    const sessionId = typeof sm.getSessionId === "function" ? sm.getSessionId() : undefined;
+    const inSessionDir = Boolean(sessionDir && sessionId && resolve(dirname(sessionFile)) === resolve(sessionDir));
+    const customSessionDir = typeof sm.getCustomSessionDir === "function" ? sm.getCustomSessionDir() : undefined;
+    const payload: TeaResumeHintPayload = {
+      sessionTarget: inSessionDir && sessionId ? sessionId : sessionFile,
+      ...(customSessionDir ? { customSessionDir } : {}),
+    };
+    writeFileSync(hintPath, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   const state: FooterControllerState = {
     rateTracker: new TokenRateTracker(),
     enabled: true,
@@ -207,7 +240,8 @@ export function registerTuiFooterExtension(pi: ExtensionAPI): void {
     applyFooterInstall(pi, state, ctx);
   });
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (_event, ctx) => {
+    writeSessionResumeHint(ctx, env);
     clearRenderThrottle(state);
     state.requestRender = null;
     state.activeCtx = null;
