@@ -43,9 +43,9 @@ function readTeaVersion(): string {
       return cachedTeaVersion;
     }
   } catch {
-    return "0.2.0";
+    return "0.3.0";
   }
-  return "0.2.0";
+  return "0.3.0";
 }
 
 function shortenCwd(cwd: string, homeDir: string | undefined): string {
