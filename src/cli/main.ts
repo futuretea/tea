@@ -20,6 +20,7 @@ const TEA_MAIN_HELP = [
   "  /git-allow [--once|status|clear]        Authorize one Git write command",
   "  /gate [run|status|bypass ...]           Run external gates or manage audited bypass",
   "  /footer [on|off|status]                 Toggle custom TUI footer (tok/s & context bar)",
+  "  /tools [compact|verbose|status]         Toggle compact tool output previews (default: compact)",
   "  /effort [<level>|status]                Switch main session reasoning effort (alias for /thinking)",
   "  /subagent [history|resume|list|help]    Inspect, resume, or run isolated subagents",
   "  /subagent-model, /subagent-effort       Switch subagent model/effort for this session",

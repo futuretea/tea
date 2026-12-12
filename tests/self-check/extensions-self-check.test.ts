@@ -14,6 +14,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
+import { countDiffLineStats, formatCompactToolSummary } from "../../src/extensions/compact-tools-ext.js";
 import { readSessionReadonlyMode } from "../../src/extensions/subagent-ext.js";
 import { clampCapabilityCeiling, persistRunHistory, resolveResumeTarget } from "../../src/extensions/subagent-ui.js";
 import { SubagentRunHistoryStore } from "../../src/core/subagent-activity.js";
@@ -48,6 +49,7 @@ interface MockHarness {
   statuses: Map<string, string>;
   widgets: Map<string, unknown>;
   footerFactories: Array<unknown>;
+  toolRenderers: Array<(toolName: string, next: () => unknown) => unknown>;
   getThinkingLevel(): string;
   makeCtx(
     cwd: string,
@@ -71,6 +73,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
   const statuses = new Map<string, string>();
   const widgets = new Map<string, unknown>();
   const footerFactories: Array<unknown> = [];
+  const toolRenderers: Array<(toolName: string, next: () => unknown) => unknown> = [];
   let thinkingLevel = "high";
 
   const pi = {
@@ -85,6 +88,9 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     },
     registerTool(tool: { name: string }) {
       tools.set(tool.name, tool);
+    },
+    registerToolRenderer(resolver: (toolName: string, next: () => unknown) => unknown) {
+      toolRenderers.push(resolver);
     },
     appendEntry(customType: string, data?: unknown) {
       entries.push({ type: "custom", customType, data });
@@ -162,6 +168,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     statuses,
     widgets,
     footerFactories,
+    toolRenderers,
     getThinkingLevel: () => thinkingLevel,
     makeCtx,
     emit,
@@ -188,6 +195,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(harness.commands.has("adapter")).toBe(false);
     expect(harness.commands.has("subagent")).toBe(true);
     expect(harness.commands.has("effort")).toBe(true);
+    expect(harness.commands.has("tools")).toBe(true);
     expect(harness.commands.has("footer")).toBe(true);
 
     const ctx = harness.makeCtx(repo);
@@ -1495,5 +1503,109 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     });
     await hintHarness.emit("session_shutdown", { type: "session_shutdown" }, ctxUnpersisted);
     expect(existsSync(hintFile)).toBe(false);
+  });
+
+  it("compacts noisy built-in and MCP tool previews by default while delegating full output on expand, error, or /tools verbose", async () => {
+    const teaHome = makeTempDir("tea-sc-tools-home-");
+    const repo = makeTempDir("tea-sc-tools-repo-");
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    const ctx = harness.makeCtx(repo);
+
+    expect(countDiffLineStats("  1 a\n- 2 old\n+ 2 new1\n+ 3 new2")).toEqual({ added: 2, removed: 1 });
+    expect(
+      formatCompactToolSummary(
+        "grep",
+        { content: [{ type: "text", text: "src/a.ts:1:foo\nsrc/a.ts:5:bar\nsrc/b.ts:9:baz" }] },
+        { isPartial: false },
+      )[0],
+    ).toContain("3 matches across 2 files");
+    expect(
+      formatCompactToolSummary(
+        "bash",
+        { content: [{ type: "text", text: "line 1\nline 2\nline 3\nall green" }] },
+        { isPartial: false, durationMs: 1200 },
+      )[0],
+    ).toContain("all green (+3 lines");
+
+    expect(harness.toolRenderers).toHaveLength(1);
+    const resolver = harness.toolRenderers[0]!;
+    const mockTheme = { fg: (_c: string, s: string) => s, bg: (_c: string, s: string) => s, bold: (s: string) => s };
+    let baseCallCount = 0;
+    let baseResultCount = 0;
+    const baseMock = {
+      renderCall: () => {
+        baseCallCount += 1;
+        return { render: () => ["BASE_CALL"], invalidate() {} };
+      },
+      renderResult: () => {
+        baseResultCount += 1;
+        return { render: () => ["BASE_RESULT"], invalidate() {} };
+      },
+    };
+
+    // Skipped tools and custom third-party renderers pass through untouched
+    expect(resolver("read", () => baseMock)).toBe(baseMock);
+    expect(resolver("subagent", () => baseMock)).toBe(baseMock);
+    expect(resolver("custom_ext_tool", () => baseMock)).toBe(baseMock);
+
+    // edit renders compact 1-line call + +N -M summary when collapsed, and delegates to base on expanded or error
+    const editWrapped = resolver("edit", () => baseMock) as {
+      renderCall: (a: unknown, t: unknown, c: unknown) => { render(w: number): string[] };
+      renderResult: (r: unknown, o: unknown, t: unknown, c: unknown) => { render(w: number): string[] };
+    };
+    const editState: Record<string, unknown> = {};
+    const editCallLines = editWrapped
+      .renderCall({ path: "src/foo.ts" }, mockTheme, {
+        state: editState,
+        cwd: repo,
+        argsComplete: true,
+        isPartial: false,
+        expanded: false,
+        isError: false,
+        outputPad: 1,
+      })
+      .render(80);
+    expect(editCallLines).toHaveLength(1);
+    expect(editCallLines[0]).toContain("edit src/foo.ts");
+    expect(baseCallCount).toBe(0);
+
+    const editResLines = editWrapped
+      .renderResult(
+        { content: [{ type: "text", text: "ok" }], details: { diff: "- 1 a\n+ 1 b\n+ 2 c" } },
+        { expanded: false, isPartial: false },
+        mockTheme,
+        { state: editState, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: false, outputPad: 1 },
+      )
+      .render(80);
+    expect(editResLines[0]).toContain("+2 -1 lines");
+    expect(baseResultCount).toBe(0);
+
+    // Expanded or error immediately delegates to base
+    editWrapped.renderResult(
+      { content: [{ type: "text", text: "boom" }] },
+      { expanded: false, isPartial: false },
+      mockTheme,
+      { state: editState, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: true, outputPad: 1 },
+    );
+    expect(baseResultCount).toBe(1);
+
+    // /tools verbose switches back to base and persists across session_start (/reload)
+    await harness.runCommand("tools", "verbose", ctx);
+    editWrapped.renderCall({ path: "src/foo.ts" }, mockTheme, {
+      state: editState,
+      cwd: repo,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      isError: false,
+      outputPad: 1,
+    });
+    expect(baseCallCount).toBe(1);
+
+    const reloadedHarness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    reloadedHarness.entries.push(...harness.entries);
+    await reloadedHarness.emit("session_start", { type: "session_start" }, reloadedHarness.makeCtx(repo));
+    await reloadedHarness.runCommand("tools", "status", reloadedHarness.makeCtx(repo));
+    expect(reloadedHarness.notifications.at(-1)?.message).toContain("verbose");
   });
 });
