@@ -30,6 +30,7 @@ function restoreFooterEnabled(ctx: ExtensionContext): boolean {
 
 interface CachedUsage {
   sessionId: string;
+  leafId: string | null;
   entryCount: number;
   totals: FooterUsageTotals;
 }
@@ -82,11 +83,14 @@ function extractDeltaFromAssistantEvent(ev: unknown): { delta: string; partialOu
 function readCachedUsageTotals(ctx: ExtensionContext, prev: CachedUsage | null): CachedUsage {
   const entries = ctx.sessionManager.getEntries();
   const sessionId = ctx.sessionManager.getSessionId();
-  if (prev && prev.sessionId === sessionId && prev.entryCount === entries.length) {
+  const sm = ctx.sessionManager as { getLeafId?: () => string | null };
+  const leafId = typeof sm.getLeafId === "function" ? sm.getLeafId() : null;
+  if (prev && prev.sessionId === sessionId && prev.leafId === leafId && prev.entryCount === entries.length) {
     return prev;
   }
   return {
     sessionId,
+    leafId,
     entryCount: entries.length,
     totals: extractSessionUsageTotals(entries),
   };
@@ -272,6 +276,11 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
       state.rateTracker.onStreamEnd(readAssistantOutputTokens(event.message));
       scheduleFooterRender(state, true);
     }
+  });
+
+  pi.on("turn_end", (_event, ctx) => {
+    state.activeCtx = ctx;
+    scheduleFooterRender(state, true);
   });
 
   pi.on("agent_end", (_event, ctx) => {

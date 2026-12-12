@@ -139,7 +139,7 @@ describe("tui-footer core", () => {
     expect(stripAnsi(normalLines[0] ?? "")).toContain("claude-sonnet-4");
     expect(normalLines[0]).toContain("\x1b[33mhigh\x1b[0m");
     expect(stripAnsi(normalLines[1] ?? "")).toContain("84.2 tok/s");
-    expect(normalLines[1]).toContain("\x1b[32m▰▰▰\x1b[0m");
+    expect(normalLines[1]).toContain("\x1b[32m███▍\x1b[0m\x1b[2m░░░░\x1b[0m");
     expect(stripAnsi(normalLines[1] ?? "")).toContain(" 42% (85k/200k)");
     expect(stripAnsi(normalLines[2] ?? "")).toContain("PLAN");
     expect(normalLines[2]).toContain("\x1b[33m[READONLY]\x1b[0m");
@@ -163,7 +163,7 @@ describe("tui-footer core", () => {
       },
       COLOR_THEME,
     );
-    expect(warnLines[1]).toContain("\x1b[33m▰▰▰▰▰▰\x1b[0m");
+    expect(warnLines[1]).toContain("\x1b[33m██████\x1b[0m\x1b[2m░░\x1b[0m");
     expect(stripAnsi(warnLines[1] ?? "")).toContain("-- tok/s");
 
     const errLines = renderTeaFooterLines(
@@ -178,8 +178,24 @@ describe("tui-footer core", () => {
       },
       COLOR_THEME,
     );
-    expect(errLines[1]).toContain("\x1b[31m▰▰▰▰▰▰▰▰\x1b[0m");
+    expect(errLines[1]).toContain("\x1b[31m███████▋\x1b[0m");
     expect(stripAnsi(errLines[1] ?? "")).toContain("~125 tok/s");
+
+    // Low usage on 1M context window (1.4%) shows fractional progress and 1 decimal place instead of empty bar
+    const lowCtxLines = renderTeaFooterLines(
+      {
+        width: 110,
+        cwd: "/repo",
+        gitBranch: null,
+        usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        contextUsage: { tokens: 14_000, contextWindow: 1_000_000, percent: 1.4 },
+        tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
+        extensionStatuses: new Map(),
+      },
+      COLOR_THEME,
+    );
+    expect(lowCtxLines[1]).toContain("\x1b[32m▏\x1b[0m\x1b[2m░░░░░░░\x1b[0m");
+    expect(stripAnsi(lowCtxLines[1] ?? "")).toContain("1.4% (14k/1.0M)");
 
     // Path truncation preserves the leaf repo directory name rather than keeping only boring prefix
     const deepPathLines = renderTeaFooterLines(

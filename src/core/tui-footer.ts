@@ -322,6 +322,28 @@ export function extractSessionUsageTotals(entries: ReadonlyArray<unknown>): Foot
   return totals;
 }
 
+const CONTEXT_BAR_PARTIALS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"] as const;
+const CONTEXT_BAR_FULL = "█";
+const CONTEXT_BAR_EMPTY = "░";
+
+function formatContextPercent(clamped: number): string {
+  if (clamped > 0 && clamped < 9.95) {
+    return `${clamped.toFixed(1)}%`;
+  }
+  return `${Math.round(clamped).toString().padStart(3, " ")}%`;
+}
+
+function buildFractionalBar(clamped: number, barWidth: number, color: FooterThemeColor, theme: FooterThemeAdapter): string {
+  const totalEighths = barWidth * 8;
+  let filledEighths = Math.min(totalEighths, Math.max(0, Math.round((clamped / 100) * totalEighths)));
+  if (clamped > 0 && filledEighths === 0) filledEighths = 1;
+  const fullCells = Math.floor(filledEighths / 8);
+  const partialIdx = filledEighths % 8;
+  const emptyCells = Math.max(0, barWidth - fullCells - (partialIdx > 0 ? 1 : 0));
+  const filledSegment = `${CONTEXT_BAR_FULL.repeat(fullCells)}${CONTEXT_BAR_PARTIALS[partialIdx] ?? ""}`;
+  return `${filledSegment ? theme.fg(color, filledSegment) : ""}${emptyCells > 0 ? theme.fg("dim", CONTEXT_BAR_EMPTY.repeat(emptyCells)) : ""}`;
+}
+
 function formatContextBar(contextUsage: FooterContextUsage | undefined, theme: FooterThemeAdapter, barWidth: number): string {
   const ctxWindow = contextUsage?.contextWindow ?? 0;
   const percent = contextUsage?.percent;
@@ -329,16 +351,15 @@ function formatContextBar(contextUsage: FooterContextUsage | undefined, theme: F
   const windowLabel = ctxWindow > 0 ? formatCompactTokens(ctxWindow) : "?";
 
   if (percent === null || percent === undefined || !Number.isFinite(percent)) {
-    const emptyBar = theme.fg("dim", "▱".repeat(barWidth));
+    const emptyBar = theme.fg("dim", CONTEXT_BAR_EMPTY.repeat(barWidth));
     return `${theme.fg("dim", "ctx")} ${emptyBar} ${theme.fg("dim", `  ?/${windowLabel}`)}`;
   }
 
   const clamped = Math.max(0, Math.min(100, percent));
-  const filledCount = Math.min(barWidth, Math.max(0, Math.round((clamped / 100) * barWidth)));
   const color: FooterThemeColor = clamped >= 90 ? "error" : clamped >= 70 ? "warning" : "success";
   const labelColor: FooterThemeColor = clamped >= 90 ? "error" : clamped >= 70 ? "warning" : "muted";
-  const bar = theme.fg(color, "▰".repeat(filledCount)) + theme.fg("dim", "▱".repeat(barWidth - filledCount));
-  const pctStr = `${Math.round(clamped).toString().padStart(3, " ")}%`;
+  const bar = buildFractionalBar(clamped, barWidth, color, theme);
+  const pctStr = formatContextPercent(clamped);
   const detail =
     typeof tokens === "number" && ctxWindow > 0
       ? `${pctStr} (${formatCompactTokens(tokens)}/${windowLabel})`
