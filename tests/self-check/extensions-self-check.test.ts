@@ -63,6 +63,7 @@ interface MockHarness {
       confirmResult?: boolean;
       selectResult?: string | undefined;
       model?: Record<string, unknown>;
+      newSession?: () => Promise<{ cancelled: boolean }>;
     },
   ): ExtensionContext;
   emit(eventName: string, event: unknown, ctx: ExtensionContext): Promise<unknown[]>;
@@ -119,6 +120,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
       confirmResult?: boolean;
       selectResult?: string | undefined;
       model?: Record<string, unknown>;
+      newSession?: () => Promise<{ cancelled: boolean }>;
     } = {},
   ): ExtensionContext =>
     ({
@@ -127,6 +129,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
       hasUI: options.hasUI ?? false,
       model: options.model ?? { provider: "test-prov", id: "test-model", reasoning: true },
       getContextUsage: () => ({ tokens: 80_000, contextWindow: 200_000, percent: 40 }),
+      ...(options.newSession ? { newSession: options.newSession } : {}),
       sessionManager: {
         getSessionId: () => "self-check-session",
         getEntries: () => [...entries],
@@ -1766,5 +1769,47 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     } finally {
       comp.dispose?.();
     }
+  });
+
+  it("registers /clear as an alias for /new with cancellation and argument validation", async () => {
+    const teaHome = makeTempDir("tea-sc-clear-home-");
+    const repo = makeTempDir("tea-sc-clear-repo-");
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+
+    let newSessionCalls = 0;
+    const ctxOk = harness.makeCtx(repo, {
+      hasUI: true,
+      newSession: async () => {
+        newSessionCalls += 1;
+        return { cancelled: false };
+      },
+    });
+    await harness.runCommand("clear", "", ctxOk);
+    expect(newSessionCalls).toBe(1);
+    expect(harness.notifications.at(-1)).toEqual({ message: "New session started", level: "info" });
+
+    // Respects session switch cancellation without notifying success
+    const notifCountBeforeCancel = harness.notifications.length;
+    const ctxCancel = harness.makeCtx(repo, {
+      hasUI: true,
+      newSession: async () => {
+        newSessionCalls += 1;
+        return { cancelled: true };
+      },
+    });
+    await harness.runCommand("clear", "", ctxCancel);
+    expect(newSessionCalls).toBe(2);
+    expect(harness.notifications.length).toBe(notifCountBeforeCancel);
+
+    // Help and unexpected arguments do not trigger newSession
+    await harness.runCommand("clear", "help", ctxOk);
+    expect(newSessionCalls).toBe(2);
+    expect(harness.notifications.at(-1)?.level).toBe("info");
+    expect(harness.notifications.at(-1)?.message).toContain("Usage: /clear");
+
+    await harness.runCommand("clear", "extra", ctxOk);
+    expect(newSessionCalls).toBe(2);
+    expect(harness.notifications.at(-1)?.level).toBe("warning");
+    expect(harness.notifications.at(-1)?.message).toContain("Usage: /clear");
   });
 });
