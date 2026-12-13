@@ -120,9 +120,7 @@ export class GateBypassManager {
   }
 }
 
-export async function runSingleGate(gate: GateConfig, ctx: GateRunContext): Promise<GateRunResult> {
-  const start = Date.now();
-
+function preflightSingleGate(gate: GateConfig, ctx: GateRunContext, start: number): GateRunResult | null {
   if (gate.requiresTrust) {
     const trustCheck = verifyProjectTrust(ctx.teaHome, ctx.cwd);
     if (trustCheck.status !== "trusted") {
@@ -138,9 +136,7 @@ export async function runSingleGate(gate: GateConfig, ctx: GateRunContext): Prom
       };
     }
   }
-
-  const bin = gate.command[0];
-  if (!bin) {
+  if (!gate.command[0]) {
     return {
       gateId: gate.id,
       status: "env_error",
@@ -151,10 +147,83 @@ export async function runSingleGate(gate: GateConfig, ctx: GateRunContext): Prom
       durationMs: Date.now() - start,
     };
   }
-  const args = gate.command.slice(1);
-  const timeoutMs = gate.timeoutMs > 0 ? gate.timeoutMs : 60_000;
+  return null;
+}
 
-  return await new Promise<GateRunResult>((resolveResult) => {
+function mapGateSpawnError(gate: GateConfig, bin: string, err: Error, start: number): GateRunResult {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === "ENOENT" && gate.onMissing === "warn") {
+    return {
+      gateId: gate.id,
+      status: "missing_warn",
+      blocked: false,
+      exitCode: null,
+      summary: `Optional gate '${gate.id}' binary '${bin}' not found (onMissing=warn). Install '${bin}' to enable full enforcement.`,
+      output: err.message,
+      durationMs: Date.now() - start,
+    };
+  }
+  return {
+    gateId: gate.id,
+    status: "env_error",
+    blocked: true,
+    exitCode: null,
+    summary: `Gate '${gate.id}' failed to launch '${bin}' (environment/config error): ${err.message}`,
+    output: err.message,
+    durationMs: Date.now() - start,
+  };
+}
+
+function mapGateCloseResult(
+  gate: GateConfig,
+  code: number | null,
+  stdout: string,
+  stderr: string,
+  start: number,
+): GateRunResult {
+  const combined = truncateOutput([stdout.trim(), stderr.trim()].filter(Boolean).join("\n"));
+  if (code === 0) {
+    return {
+      gateId: gate.id,
+      status: "passed",
+      blocked: false,
+      exitCode: 0,
+      summary: combined || `Gate '${gate.id}' passed.`,
+      output: combined,
+      durationMs: Date.now() - start,
+    };
+  }
+  if (code === 1) {
+    return {
+      gateId: gate.id,
+      status: "violation",
+      blocked: true,
+      exitCode: 1,
+      summary: `Gate '${gate.id}' reported violations (exit 1)${combined ? `:\n${combined}` : "."}`,
+      output: combined,
+      durationMs: Date.now() - start,
+    };
+  }
+  return {
+    gateId: gate.id,
+    status: "env_error",
+    blocked: true,
+    exitCode: code,
+    summary: `Gate '${gate.id}' failed with environment/config error (exit ${code ?? "signal"})${combined ? `:\n${combined}` : "."}`,
+    output: combined,
+    durationMs: Date.now() - start,
+  };
+}
+
+function spawnGateProcess(
+  gate: GateConfig,
+  bin: string,
+  args: string[],
+  ctx: GateRunContext,
+  timeoutMs: number,
+  start: number,
+): Promise<GateRunResult> {
+  return new Promise<GateRunResult>((resolveResult) => {
     const child = spawn(bin, args, {
       cwd: ctx.cwd,
       env: ctx.env ?? process.env,
@@ -200,69 +269,22 @@ export async function runSingleGate(gate: GateConfig, ctx: GateRunContext): Prom
       }
     });
 
-    child.on("error", (err) => {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" && gate.onMissing === "warn") {
-        finish({
-          gateId: gate.id,
-          status: "missing_warn",
-          blocked: false,
-          exitCode: null,
-          summary: `Optional gate '${gate.id}' binary '${bin}' not found (onMissing=warn). Install '${bin}' to enable full enforcement.`,
-          output: err.message,
-          durationMs: Date.now() - start,
-        });
-        return;
-      }
-      finish({
-        gateId: gate.id,
-        status: "env_error",
-        blocked: true,
-        exitCode: null,
-        summary: `Gate '${gate.id}' failed to launch '${bin}' (environment/config error): ${err.message}`,
-        output: err.message,
-        durationMs: Date.now() - start,
-      });
-    });
-
+    child.on("error", (err) => finish(mapGateSpawnError(gate, bin, err, start)));
     child.on("close", (code) => {
-      if (timedOut) return;
-      const combined = truncateOutput([stdout.trim(), stderr.trim()].filter(Boolean).join("\n"));
-      if (code === 0) {
-        finish({
-          gateId: gate.id,
-          status: "passed",
-          blocked: false,
-          exitCode: 0,
-          summary: combined || `Gate '${gate.id}' passed.`,
-          output: combined,
-          durationMs: Date.now() - start,
-        });
-        return;
-      }
-      if (code === 1) {
-        finish({
-          gateId: gate.id,
-          status: "violation",
-          blocked: true,
-          exitCode: 1,
-          summary: `Gate '${gate.id}' reported violations (exit 1)${combined ? `:\n${combined}` : "."}`,
-          output: combined,
-          durationMs: Date.now() - start,
-        });
-        return;
-      }
-      finish({
-        gateId: gate.id,
-        status: "env_error",
-        blocked: true,
-        exitCode: code,
-        summary: `Gate '${gate.id}' failed with environment/config error (exit ${code ?? "signal"})${combined ? `:\n${combined}` : "."}`,
-        output: combined,
-        durationMs: Date.now() - start,
-      });
+      if (!timedOut) finish(mapGateCloseResult(gate, code, stdout, stderr, start));
     });
   });
+}
+
+export async function runSingleGate(gate: GateConfig, ctx: GateRunContext): Promise<GateRunResult> {
+  const start = Date.now();
+  const blocked = preflightSingleGate(gate, ctx, start);
+  if (blocked) return blocked;
+
+  const bin = gate.command[0]!;
+  const args = gate.command.slice(1);
+  const timeoutMs = gate.timeoutMs > 0 ? gate.timeoutMs : 60_000;
+  return await spawnGateProcess(gate, bin, args, ctx, timeoutMs, start);
 }
 
 export async function runGatesForTrigger(

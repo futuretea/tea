@@ -79,34 +79,50 @@ jobs:
           git ls-files -z | xargs -0 node scripts/pre-commit-leak-guard.mjs --files
 
       - name: Run gitleaks secret scan on repo history and packed tarball
+        id: pack_scan
         run: |
           set -euo pipefail
           GITLEAKS_VERSION="8.30.1"
           GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
           GITLEAKS_TARBALL="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/gitleaks.XXXXXX")"
+          PACK_DIR="${RUNNER_TEMP:-/tmp}/tea-release-pack"
           trap 'rm -rf "$WORK_DIR"' EXIT
+          rm -rf "${PACK_DIR}"
+          mkdir -p "${PACK_DIR}"
 
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${GITLEAKS_TARBALL}" \
             -o "${WORK_DIR}/${GITLEAKS_TARBALL}"
           echo "${GITLEAKS_SHA256}  ${WORK_DIR}/${GITLEAKS_TARBALL}" | sha256sum -c -
           tar -xzf "${WORK_DIR}/${GITLEAKS_TARBALL}" -C "${WORK_DIR}" gitleaks
 
-          "${WORK_DIR}/gitleaks" detect --source . --config .gitleaks.toml --redact --no-banner
+          "${WORK_DIR}/gitleaks" detect --source . --config .gitleaks.toml --log-opts="--all" --redact --no-banner
 
-          PKG_TGZ="$(npm pack --pack-destination "${WORK_DIR}" --silent | tail -n 1)"
+          PKG_TGZ="$(npm pack --pack-destination "${PACK_DIR}" --silent | tail -n 1)"
+          TARBALL_PATH="${PACK_DIR}/${PKG_TGZ}"
           mkdir -p "${WORK_DIR}/unpacked"
-          tar -xzf "${WORK_DIR}/${PKG_TGZ}" -C "${WORK_DIR}/unpacked"
+          tar -xzf "${TARBALL_PATH}" -C "${WORK_DIR}/unpacked"
           "${WORK_DIR}/gitleaks" dir "${WORK_DIR}/unpacked/package" --redact --no-banner
+          echo "tarball_path=${TARBALL_PATH}" >> "$GITHUB_OUTPUT"
 
       - name: Publish to npm
         if: steps.release.outputs.dry_run != 'true'
         run: |
+          set -euo pipefail
           if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
             echo "Missing NPM_TOKEN repository secret. Add a granular npm publish token as secrets.NPM_TOKEN in GitHub repo settings." >&2
             exit 1
           fi
-          npm publish --access public --tag "${NPM_DIST_TAG}" --ignore-scripts
+          if [ ! -f "${TARBALL_PATH:-}" ]; then
+            echo "Missing scanned package tarball at TARBALL_PATH=${TARBALL_PATH:-<empty>}" >&2
+            exit 1
+          fi
+          npm publish "${TARBALL_PATH}" --access public --tag "${NPM_DIST_TAG}" --ignore-scripts
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_DIST_TAG: ${{ steps.release.outputs.dist_tag }}
+          TARBALL_PATH: ${{ steps.pack_scan.outputs.tarball_path }}
+
+      - name: Clean up release pack directory
+        if: always()
+        run: rm -rf "${RUNNER_TEMP:-/tmp}/tea-release-pack"

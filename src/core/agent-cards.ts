@@ -202,6 +202,87 @@ export function resolveMountedAgents(
   return { agents, byName, warnings };
 }
 
+type NativeSkillLookup =
+  | { status: "found"; filePath: string; raw: string }
+  | { status: "disabled" }
+  | { status: "not_found" };
+
+function buildMountedSkillIndex(mounts: ReturnType<typeof resolveExternalMounts>): {
+  allowedByName: Map<string, string>;
+  disabledNames: Set<string>;
+} {
+  const allowedByName = new Map<string, string>();
+  for (const s of [...mounts.skills.always, ...mounts.skills.manual]) {
+    if (!allowedByName.has(s.name)) allowedByName.set(s.name, s.filePath);
+  }
+  const disabledNames = new Set(mounts.skills.disabled.map((s) => s.name));
+  return { allowedByName, disabledNames };
+}
+
+function isNativeSkillDisabled(
+  name: string,
+  canonicalPath: string,
+  fm: Record<string, unknown>,
+  mountsConfig: MountsConfig,
+  nameLists: ReturnType<typeof resolveExternalMounts>["nameLists"],
+): boolean {
+  const fmName = typeof fm.name === "string" && fm.name.trim().length > 0 ? fm.name.trim() : undefined;
+  const tierByRequested = evaluateSkillTier(
+    { name, filePath: canonicalPath, frontmatter: fm },
+    mountsConfig.skillTiers,
+    nameLists,
+  );
+  if (tierByRequested === "disabled") return true;
+  if (!fmName) return false;
+  return (
+    evaluateSkillTier(
+      { name: fmName, filePath: canonicalPath, frontmatter: fm },
+      mountsConfig.skillTiers,
+      nameLists,
+    ) === "disabled"
+  );
+}
+
+function resolveNativeSkillCandidate(
+  name: string,
+  teaHome: string,
+  mountsConfig: MountsConfig,
+  mounts: ReturnType<typeof resolveExternalMounts>,
+): NativeSkillLookup {
+  const nativeCandidates = [join(teaHome, "skills", name, "SKILL.md"), join(teaHome, "skills", `${name}.md`)];
+  for (const candidate of nativeCandidates) {
+    if (!existsSync(candidate)) continue;
+    try {
+      const canonicalPath = canonicalizeAgentFile(candidate);
+      const raw = readFileSync(canonicalPath, "utf8");
+      const fm = parseFrontmatter<Record<string, unknown>>(raw).frontmatter ?? {};
+      if (isNativeSkillDisabled(name, canonicalPath, fm, mountsConfig, mounts.nameLists)) {
+        return { status: "disabled" };
+      }
+      return { status: "found", filePath: canonicalPath, raw };
+    } catch {
+      continue;
+    }
+  }
+  return { status: "not_found" };
+}
+
+function readGrantedSkillContent(
+  filePath: string,
+  preloadedRaw: string | undefined,
+  totalChars: number,
+): { ok: true; content: string } | { ok: false; reason: string } {
+  try {
+    const content = (preloadedRaw ?? readFileSync(filePath, "utf8")).trim();
+    if (content.length > MAX_GRANTED_SKILL_CHARS || totalChars + content.length > MAX_TOTAL_GRANTED_SKILL_CHARS) {
+      return { ok: false, reason: "exceeded granted skill size budget" };
+    }
+    return { ok: true, content };
+  } catch (err) {
+    return { ok: false, reason: `read failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
 export function resolveGrantedSkills(
   requestedNames: readonly string[],
   mountsConfig: MountsConfig,
@@ -215,12 +296,7 @@ export function resolveGrantedSkills(
 
   const uniqueNames = [...new Set(requestedNames.map((n) => n.trim()).filter(Boolean))];
   const mounts = resolveExternalMounts(mountsConfig, cwd, homeDir);
-
-  const allowedByName = new Map<string, string>();
-  for (const s of [...mounts.skills.always, ...mounts.skills.manual]) {
-    if (!allowedByName.has(s.name)) allowedByName.set(s.name, s.filePath);
-  }
-  const disabledNames = new Set(mounts.skills.disabled.map((s) => s.name));
+  const { allowedByName, disabledNames } = buildMountedSkillIndex(mounts);
   let totalChars = 0;
 
   for (const name of uniqueNames) {
@@ -239,68 +315,27 @@ export function resolveGrantedSkills(
 
     let filePath = allowedByName.get(name);
     let preloadedRaw: string | undefined;
-    let disabledByNative = false;
-
     if (!filePath) {
-      const nativeCandidates = [join(teaHome, "skills", name, "SKILL.md"), join(teaHome, "skills", `${name}.md`)];
-      for (const candidate of nativeCandidates) {
-        if (!existsSync(candidate)) continue;
-        try {
-          const canonicalPath = (() => {
-            try {
-              return realpathSync(candidate);
-            } catch {
-              return candidate;
-            }
-          })();
-          const raw = readFileSync(canonicalPath, "utf8");
-          const parsed = parseFrontmatter<Record<string, unknown>>(raw);
-          const fm = parsed.frontmatter ?? {};
-          const fmName = typeof fm.name === "string" && fm.name.trim().length > 0 ? fm.name.trim() : undefined;
-
-          const tierByRequested = evaluateSkillTier(
-            { name, filePath: canonicalPath, frontmatter: fm },
-            mountsConfig.skillTiers,
-            mounts.nameLists,
-          );
-          const tierByFrontmatter = fmName
-            ? evaluateSkillTier(
-                { name: fmName, filePath: canonicalPath, frontmatter: fm },
-                mountsConfig.skillTiers,
-                mounts.nameLists,
-              )
-            : "always";
-          if (tierByRequested === "disabled" || tierByFrontmatter === "disabled") {
-            disabledByNative = true;
-            skipped.push({ name, reason: "disabled by skillTiers" });
-            filePath = undefined;
-            break;
-          }
-          filePath = canonicalPath;
-          preloadedRaw = raw;
-          break;
-        } catch {
-          continue;
-        }
-      }
-      if (disabledByNative) continue;
-    }
-
-    if (!filePath) {
-      skipped.push({ name, reason: "skill not found" });
-      continue;
-    }
-    try {
-      const content = (preloadedRaw ?? readFileSync(filePath, "utf8")).trim();
-      if (content.length > MAX_GRANTED_SKILL_CHARS || totalChars + content.length > MAX_TOTAL_GRANTED_SKILL_CHARS) {
-        skipped.push({ name, reason: "exceeded granted skill size budget" });
+      const native = resolveNativeSkillCandidate(name, teaHome, mountsConfig, mounts);
+      if (native.status === "disabled") {
+        skipped.push({ name, reason: "disabled by skillTiers" });
         continue;
       }
-      totalChars += content.length;
-      granted.push({ name, filePath, content });
-    } catch (err) {
-      skipped.push({ name, reason: `read failed: ${err instanceof Error ? err.message : String(err)}` });
+      if (native.status === "not_found") {
+        skipped.push({ name, reason: "skill not found" });
+        continue;
+      }
+      filePath = native.filePath;
+      preloadedRaw = native.raw;
     }
+
+    const loaded = readGrantedSkillContent(filePath, preloadedRaw, totalChars);
+    if (!loaded.ok) {
+      skipped.push({ name, reason: loaded.reason });
+      continue;
+    }
+    totalChars += loaded.content.length;
+    granted.push({ name, filePath, content: loaded.content });
   }
 
   return { granted, skipped };

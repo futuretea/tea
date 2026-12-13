@@ -1955,6 +1955,82 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     }
   });
 
+  it("counts agents mounted via mounts.packs in startup header and only shortens cwd on exact homeDir boundary", async () => {
+    const fakeHome = makeTempDir("tea-sc-header-pack-home-");
+    const teaHome = join(fakeHome, ".tea");
+    const repo = makeTempDir("tea-sc-header-pack-repo-");
+    const packAgentsDir = join(fakeHome, "starter-pack", "agents");
+    mkdirSync(teaHome, { recursive: true });
+    mkdirSync(packAgentsDir, { recursive: true });
+    writeFileSync(
+      join(packAgentsDir, "reviewer.md"),
+      "---\nname: reviewer\ndescription: Pack reviewer\n---\nReview code carefully.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ mounts: { packs: ["~/starter-pack"] } }, null, 2),
+      "utf8",
+    );
+
+    const harness = createMockExtensionHarness({ ...process.env, HOME: fakeHome, TEA_HOME: teaHome });
+    const ctxUi = harness.makeCtx(repo, { hasUI: true });
+    await harness.emit("session_start", { type: "session_start" }, ctxUi);
+
+    const factory = harness.headerFactories.at(-1) as (
+      tui: { requestRender(): void },
+      theme: { fg: (c: string, s: string) => string; bold: (s: string) => string },
+    ) => { render(width: number): string[]; dispose?(): void };
+    const plainTheme = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
+    const comp = factory({ requestRender: () => {} }, plainTheme);
+    try {
+      const renderedPack = comp.render(120).map(stripAnsi).join("\n");
+      expect(renderedPack).toContain("1 agent");
+    } finally {
+      comp.dispose?.();
+    }
+
+    const exactHome = renderTeaStartupHeaderLines(
+      { version: "0.3.0", cwd: "/Users/dev", homeDir: "/Users/dev", agentCount: 0, enabledGateCount: 0, frameIndex: 0 },
+      120,
+      plainTheme,
+    )[1];
+    expect(exactHome).toContain("~");
+    expect(exactHome).not.toContain("/Users/dev");
+
+    const nestedHome = renderTeaStartupHeaderLines(
+      { version: "0.3.0", cwd: "/Users/dev/project", homeDir: "/Users/dev/", agentCount: 0, enabledGateCount: 0, frameIndex: 0 },
+      120,
+      plainTheme,
+    )[1];
+    expect(nestedHome).toContain("~/project");
+    expect(nestedHome).not.toContain("~//project");
+
+    const siblingPrefix = renderTeaStartupHeaderLines(
+      { version: "0.3.0", cwd: "/Users/dev-extra/project", homeDir: "/Users/dev", agentCount: 0, enabledGateCount: 0, frameIndex: 0 },
+      120,
+      plainTheme,
+    )[1];
+    expect(siblingPrefix).toContain("/Users/dev-extra/project");
+    expect(siblingPrefix).not.toContain("~-extra");
+
+    const posixRootHome = renderTeaStartupHeaderLines(
+      { version: "0.3.0", cwd: "/workspace/repo", homeDir: "/", agentCount: 0, enabledGateCount: 0, frameIndex: 0 },
+      120,
+      plainTheme,
+    )[1];
+    expect(posixRootHome).toContain("/workspace/repo");
+    expect(posixRootHome).not.toContain("~/");
+
+    const winRootHome = renderTeaStartupHeaderLines(
+      { version: "0.3.0", cwd: "C:\\repo", homeDir: "C:\\\\", agentCount: 0, enabledGateCount: 0, frameIndex: 0 },
+      120,
+      plainTheme,
+    )[1];
+    expect(winRootHome).toContain("C:\\repo");
+    expect(winRootHome).not.toContain("~\\");
+  });
+
   it("registers /clear as an alias for /new with cancellation and argument validation", async () => {
     const teaHome = makeTempDir("tea-sc-clear-home-");
     const repo = makeTempDir("tea-sc-clear-repo-");

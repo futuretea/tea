@@ -332,76 +332,96 @@ function mergeGlobalLayer(
   mergeGlobalGates(effective, raw.gates, layer);
 }
 
-function sanitizeAndMergeProjectLayer(
-  effective: TeaEffectiveConfig,
-  raw: Record<string, unknown>,
-  warnings: string[],
-): void {
+function stripDisallowedProjectKeys(raw: Record<string, unknown>, warnings: string[]): void {
   for (const key of Object.keys(raw)) {
     if (!PROJECT_ALLOWED_TOP_LEVEL_KEYS.has(key)) {
       warnings.push(`Security strip: disallowed project config top-level key "${key}" ignored`);
     }
   }
+}
 
-  if (Array.isArray(raw.gates)) {
-    for (const entry of raw.gates) {
-      const normalized = normalizeGateEntry(entry, "project");
-      if (!normalized) continue;
-      const existing = effective.gates.find((g) => g.id === normalized.id);
-      if (existing) {
-        // Monotonic gates: project layer cannot disable, weaken onMissing, drop triggers, or silently swap command without Trust
-        if (normalized.enabled === false && existing.enabled) {
-          warnings.push(`Security strip: project config cannot disable higher-trust gate "${existing.id}"`);
-        } else if (normalized.enabled === true) {
-          existing.enabled = true;
-        }
-        if (normalized.onMissing === "warn" && existing.onMissing === "block") {
-          warnings.push(`Security strip: project config cannot weaken onMissing for gate "${existing.id}"`);
-        } else if (normalized.onMissing === "block") {
-          existing.onMissing = "block";
-        }
-        if (normalized.triggers && normalized.triggers.length > 0) {
-          existing.triggers = [...new Set([...existing.triggers, ...normalized.triggers])];
-        }
-        if (normalized.command && JSON.stringify(normalized.command) !== JSON.stringify(existing.command)) {
-          existing.command = normalized.command;
-          existing.sourceLayer = "project";
-          existing.requiresTrust = true;
-        }
-        if (normalized.timeoutMs !== undefined) {
-          existing.timeoutMs = Math.min(existing.timeoutMs, normalized.timeoutMs);
-        }
-      } else if (normalized.command && normalized.command.length > 0) {
-        effective.gates.push({
-          id: normalized.id,
-          command: normalized.command,
-          triggers: normalized.triggers && normalized.triggers.length > 0 ? normalized.triggers : ["before_settle", "manual"],
-          timeoutMs: normalized.timeoutMs ?? 60_000,
-          enabled: normalized.enabled ?? true,
-          onMissing: normalized.onMissing ?? "block",
-          sourceLayer: "project",
-          requiresTrust: true,
-        });
-      }
+function mergeExistingProjectGate(
+  existing: GateConfig,
+  normalized: NonNullable<ReturnType<typeof normalizeGateEntry>>,
+  warnings: string[],
+): void {
+  // Monotonic gates: project layer cannot disable, weaken onMissing, drop triggers, or silently swap command without Trust
+  if (normalized.enabled === false && existing.enabled) {
+    warnings.push(`Security strip: project config cannot disable higher-trust gate "${existing.id}"`);
+  } else if (normalized.enabled === true) {
+    existing.enabled = true;
+  }
+  if (normalized.onMissing === "warn" && existing.onMissing === "block") {
+    warnings.push(`Security strip: project config cannot weaken onMissing for gate "${existing.id}"`);
+  } else if (normalized.onMissing === "block") {
+    existing.onMissing = "block";
+  }
+  if (normalized.triggers && normalized.triggers.length > 0) {
+    existing.triggers = [...new Set([...existing.triggers, ...normalized.triggers])];
+  }
+  if (normalized.command && JSON.stringify(normalized.command) !== JSON.stringify(existing.command)) {
+    existing.command = normalized.command;
+    existing.sourceLayer = "project";
+    existing.requiresTrust = true;
+  }
+  if (normalized.timeoutMs !== undefined) {
+    existing.timeoutMs = Math.min(existing.timeoutMs, normalized.timeoutMs);
+  }
+}
+
+function mergeProjectGates(effective: TeaEffectiveConfig, rawGates: unknown, warnings: string[]): void {
+  if (!Array.isArray(rawGates)) return;
+  for (const entry of rawGates) {
+    const normalized = normalizeGateEntry(entry, "project");
+    if (!normalized) continue;
+    const existing = effective.gates.find((g) => g.id === normalized.id);
+    if (existing) {
+      mergeExistingProjectGate(existing, normalized, warnings);
+    } else if (normalized.command && normalized.command.length > 0) {
+      effective.gates.push({
+        id: normalized.id,
+        command: normalized.command,
+        triggers: normalized.triggers && normalized.triggers.length > 0 ? normalized.triggers : ["before_settle", "manual"],
+        timeoutMs: normalized.timeoutMs ?? 60_000,
+        enabled: normalized.enabled ?? true,
+        onMissing: normalized.onMissing ?? "block",
+        sourceLayer: "project",
+        requiresTrust: true,
+      });
     }
   }
+}
 
-  if (Array.isArray(raw.protectedPaths)) {
-    const list = effective.guardrails.protectedPaths ?? [];
-    for (const entry of raw.protectedPaths) {
-      const rule = normalizeProtectedPathEntry(entry, "project");
-      if (!rule) continue;
-      const existing = list.find((r) => r.glob === rule.glob);
-      if (existing && existing.sourceLayer !== "project") {
-        warnings.push(
-          `Security strip: project config cannot override higher-trust protectedPath "${rule.glob}"`,
-        );
-        continue;
-      }
-      if (!existing) list.push(rule);
+function mergeProjectProtectedPaths(
+  effective: TeaEffectiveConfig,
+  rawProtectedPaths: unknown,
+  warnings: string[],
+): void {
+  if (!Array.isArray(rawProtectedPaths)) return;
+  const list = effective.guardrails.protectedPaths ?? [];
+  for (const entry of rawProtectedPaths) {
+    const rule = normalizeProtectedPathEntry(entry, "project");
+    if (!rule) continue;
+    const existing = list.find((r) => r.glob === rule.glob);
+    if (existing && existing.sourceLayer !== "project") {
+      warnings.push(
+        `Security strip: project config cannot override higher-trust protectedPath "${rule.glob}"`,
+      );
+      continue;
     }
-    effective.guardrails.protectedPaths = list;
+    if (!existing) list.push(rule);
   }
+  effective.guardrails.protectedPaths = list;
+}
+
+function sanitizeAndMergeProjectLayer(
+  effective: TeaEffectiveConfig,
+  raw: Record<string, unknown>,
+  warnings: string[],
+): void {
+  stripDisallowedProjectKeys(raw, warnings);
+  mergeProjectGates(effective, raw.gates, warnings);
+  mergeProjectProtectedPaths(effective, raw.protectedPaths, warnings);
 }
 
 function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigResolveResult {

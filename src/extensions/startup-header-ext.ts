@@ -48,9 +48,22 @@ function readTeaVersion(): string {
   return "0.3.0";
 }
 
+function normalizeHomeDir(homeDir: string): string {
+  const trimmed = homeDir.replace(/[\\/]+$/, "");
+  if (!trimmed || /^[A-Za-z]:$/.test(trimmed)) return "";
+  return trimmed;
+}
+
 function shortenCwd(cwd: string, homeDir: string | undefined): string {
-  if (homeDir && cwd.startsWith(homeDir)) {
-    return cwd === homeDir ? "~" : `~${cwd.slice(homeDir.length)}`;
+  if (!homeDir) return cwd;
+  const normalizedHome = normalizeHomeDir(homeDir);
+  if (!normalizedHome) return cwd;
+  if (cwd === normalizedHome) return "~";
+  if (cwd.startsWith(normalizedHome)) {
+    const nextChar = cwd[normalizedHome.length];
+    if (nextChar === "/" || nextChar === "\\") {
+      return `~${cwd.slice(normalizedHome.length)}`;
+    }
   }
   return cwd;
 }
@@ -118,13 +131,20 @@ export function renderTeaStartupHeaderLines(
 }
 
 function collectStartupSnapshot(cwd: string, env: NodeJS.ProcessEnv): Omit<StartupHeaderSnapshot, "frameIndex"> {
+  const homeDir = env.HOME || env.USERPROFILE || homedir();
   let agentCount = 0;
   let enabledGateCount = 0;
   try {
     const teaHome = resolveTeaHome(env);
     const { effective } = resolveEffectiveConfig(teaHome, cwd, env);
     enabledGateCount = effective.gates.filter((g) => g.enabled).length;
-    agentCount = resolveMountedAgents(effective.mounts.agents ?? [], effective.subagents, cwd).agents.length;
+    agentCount = resolveMountedAgents(
+      effective.mounts.agents ?? [],
+      effective.subagents,
+      cwd,
+      homeDir,
+      effective.mounts.packs,
+    ).agents.length;
   } catch {
     agentCount = 0;
     enabledGateCount = 0;
@@ -132,7 +152,7 @@ function collectStartupSnapshot(cwd: string, env: NodeJS.ProcessEnv): Omit<Start
   return {
     version: readTeaVersion(),
     cwd,
-    homeDir: env.HOME || env.USERPROFILE || homedir(),
+    homeDir,
     agentCount,
     enabledGateCount,
   };

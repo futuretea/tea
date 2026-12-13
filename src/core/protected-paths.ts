@@ -108,89 +108,112 @@ export function extractRedirectionTargets(segment: string): string[] {
   return targets;
 }
 
+interface SegmentScanState {
+  current: string;
+  inSingle: boolean;
+  inDouble: boolean;
+  escaped: boolean;
+}
+
+function consumeQuoteOrEscape(ch: string, state: SegmentScanState): boolean {
+  if (state.escaped) {
+    state.current += ch;
+    state.escaped = false;
+    return true;
+  }
+  if (ch === "\\" && !state.inSingle) {
+    state.current += ch;
+    state.escaped = true;
+    return true;
+  }
+  if (ch === "'" && !state.inDouble) {
+    state.inSingle = !state.inSingle;
+    state.current += ch;
+    return true;
+  }
+  if (ch === '"' && !state.inSingle) {
+    state.inDouble = !state.inDouble;
+    state.current += ch;
+    return true;
+  }
+  return false;
+}
+
+function consumeDollarSubshell(command: string, start: number): { end: number; raw: string; inner: string[] } {
+  let depth = 1;
+  let j = start + 2;
+  let sub = "";
+  while (j < command.length && depth > 0) {
+    const sc = command[j] ?? "";
+    if (sc === "(") depth += 1;
+    else if (sc === ")") depth -= 1;
+    if (depth > 0) sub += sc;
+    j += 1;
+  }
+  const inner = sub.trim() ? splitShellSegments(sub) : [];
+  return { end: j - 1, raw: command.slice(start, j), inner };
+}
+
+function consumeBacktickSubshell(command: string, start: number): { end: number; raw: string; inner: string[] } | null {
+  const end = command.indexOf("`", start + 1);
+  if (end <= start) return null;
+  const sub = command.slice(start + 1, end);
+  return { end, raw: command.slice(start, end + 1), inner: splitShellSegments(sub) };
+}
+
+function consumeSubshell(command: string, start: number): { end: number; raw: string; inner: string[] } | null {
+  const ch = command[start] ?? "";
+  if (ch === "$" && (command[start + 1] ?? "") === "(") {
+    return consumeDollarSubshell(command, start);
+  }
+  if (ch === "`") {
+    return consumeBacktickSubshell(command, start);
+  }
+  return null;
+}
+
+function matchSegmentDelimiter(ch: string, next: string): number {
+  if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) return 2;
+  if (ch === ";" || ch === "|" || ch === "\n" || ch === "\r") return 1;
+  return 0;
+}
+
 export function splitShellSegments(command: string): string[] {
   const segments: string[] = [];
-  let current = "";
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
+  const state: SegmentScanState = { current: "", inSingle: false, inDouble: false, escaped: false };
 
   const pushCurrent = () => {
-    const trimmed = current.trim();
+    const trimmed = state.current.trim();
     if (trimmed) segments.push(trimmed);
-    current = "";
+    state.current = "";
   };
 
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i] ?? "";
     const next = command[i + 1] ?? "";
+    if (consumeQuoteOrEscape(ch, state)) continue;
 
-    if (escaped) {
-      current += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\" && !inSingle) {
-      current += ch;
-      escaped = true;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      inSingle = !inSingle;
-      current += ch;
-      continue;
-    }
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      current += ch;
-      continue;
-    }
-
-    if (!inSingle) {
+    if (!state.inSingle) {
       // Extract $(...) and backtick subshell bodies (executable in both unquoted and double-quoted POSIX shell)
-      if (ch === "$" && next === "(") {
-        let depth = 1;
-        let j = i + 2;
-        let sub = "";
-        while (j < command.length && depth > 0) {
-          const sc = command[j] ?? "";
-          if (sc === "(") depth += 1;
-          else if (sc === ")") depth -= 1;
-          if (depth > 0) sub += sc;
-          j += 1;
-        }
-        if (sub.trim()) {
-          for (const inner of splitShellSegments(sub)) segments.push(inner);
-        }
-        current += command.slice(i, j);
-        i = j - 1;
-        continue;
-      }
-      if (ch === "`") {
-        const end = command.indexOf("`", i + 1);
-        if (end > i) {
-          const sub = command.slice(i + 1, end);
-          for (const inner of splitShellSegments(sub)) segments.push(inner);
-          current += command.slice(i, end + 1);
-          i = end;
-          continue;
-        }
-      }
-    }
-
-    if (!inSingle && !inDouble) {
-      if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
-        pushCurrent();
-        i += 1;
-        continue;
-      }
-      if (ch === ";" || ch === "|" || ch === "\n" || ch === "\r") {
-        pushCurrent();
+      const sub = consumeSubshell(command, i);
+      if (sub) {
+        segments.push(...sub.inner);
+        state.current += sub.raw;
+        i = sub.end;
         continue;
       }
     }
 
-    current += ch;
+    if (!state.inSingle && !state.inDouble) {
+      const delimLen = matchSegmentDelimiter(ch, next);
+      if (delimLen > 0) {
+        pushCurrent();
+        i += delimLen - 1;
+        continue;
+      }
+    }
+
+    state.current += ch;
   }
   pushCurrent();
   return segments;
@@ -301,63 +324,75 @@ function isGitFileMutation(args: string[]): boolean {
   return parsed?.subcommand === "rm" || parsed?.subcommand === "mv";
 }
 
-export function isProtectedSegmentWriter(head: { bin: string; args: string[] }): boolean {
-  const { bin, args } = head;
-
-  if (DIRECT_WRITER_BINS.has(bin)) return true;
-  if (bin === "git") return isGitFileMutation(args);
-  if (bin === "dd") return args.some((a) => a.startsWith("of="));
-
-  if (bin === "sed") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (arg === "--in-place" || arg.startsWith("--in-place=") || /^-[A-Za-z]*i/.test(arg)) return true;
-    }
-    return false;
-  }
-  if (bin === "awk" || bin === "gawk") {
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i] ?? "";
-      if (a === "--") break;
-      if (a === "-iinplace" || ((a === "-i" || a === "--include") && args[i + 1] === "inplace")) return true;
-    }
-    return false;
-  }
-  if (bin === "perl") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (!arg.startsWith("-")) break;
-      if (arg === "--in-place" || arg.startsWith("--in-place=") || /^-[A-Za-z]*[ieE]/.test(arg)) return true;
-    }
-    return false;
-  }
-  if (bin === "node") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (!arg.startsWith("-")) break;
-      if (arg === "-e" || arg === "-p" || arg === "--eval" || arg === "--print" || arg.startsWith("--eval=") || arg.startsWith("--print=")) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (bin === "python" || bin === "python3") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (!arg.startsWith("-")) break;
-      if (arg === "-c" || arg.startsWith("-c")) return true;
-    }
-    return false;
-  }
-  if (bin === "ruby") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (!arg.startsWith("-")) break;
-      if (/^-[A-Za-z]*[ei]/.test(arg)) return true;
-    }
-    return false;
+function hasFlagBeforeStop(
+  args: string[],
+  stopAtPositional: boolean,
+  matcher: (arg: string) => boolean,
+): boolean {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (stopAtPositional && !arg.startsWith("-")) break;
+    if (matcher(arg)) return true;
   }
   return false;
+}
+
+function isAwkInplaceWriter(args: string[]): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i] ?? "";
+    if (a === "--") break;
+    if (a === "-iinplace" || ((a === "-i" || a === "--include") && args[i + 1] === "inplace")) return true;
+  }
+  return false;
+}
+
+function isNodeEvalFlag(arg: string): boolean {
+  return (
+    arg === "-e" ||
+    arg === "-p" ||
+    arg === "--eval" ||
+    arg === "--print" ||
+    arg.startsWith("--eval=") ||
+    arg.startsWith("--print=")
+  );
+}
+
+const WRITER_PREDICATES: ReadonlyMap<string, (args: string[]) => boolean> = new Map<
+  string,
+  (args: string[]) => boolean
+>([
+  ["git", isGitFileMutation],
+  ["dd", (args) => args.some((a) => a.startsWith("of="))],
+  [
+    "sed",
+    (args) =>
+      hasFlagBeforeStop(
+        args,
+        false,
+        (arg) => arg === "--in-place" || arg.startsWith("--in-place=") || /^-[A-Za-z]*i/.test(arg),
+      ),
+  ],
+  ["awk", isAwkInplaceWriter],
+  ["gawk", isAwkInplaceWriter],
+  [
+    "perl",
+    (args) =>
+      hasFlagBeforeStop(
+        args,
+        true,
+        (arg) => arg === "--in-place" || arg.startsWith("--in-place=") || /^-[A-Za-z]*[ieE]/.test(arg),
+      ),
+  ],
+  ["node", (args) => hasFlagBeforeStop(args, true, isNodeEvalFlag)],
+  ["python", (args) => hasFlagBeforeStop(args, true, (arg) => arg.startsWith("-c"))],
+  ["python3", (args) => hasFlagBeforeStop(args, true, (arg) => arg.startsWith("-c"))],
+  ["ruby", (args) => hasFlagBeforeStop(args, true, (arg) => /^-[A-Za-z]*[ei]/.test(arg))],
+]);
+
+export function isProtectedSegmentWriter(head: { bin: string; args: string[] }): boolean {
+  if (DIRECT_WRITER_BINS.has(head.bin)) return true;
+  const predicate = WRITER_PREDICATES.get(head.bin);
+  return predicate ? predicate(head.args) : false;
 }
 
 export function matchesProtectedPath(rawPath: string, rule: ProtectedPathRule, cwd?: string): boolean {
@@ -394,6 +429,59 @@ export function findProtectedPathHitForFile(
   return null;
 }
 
+function findRedirectionProtectedHit(
+  segment: string,
+  rules: ReadonlyArray<ProtectedPathRule>,
+  cwd?: string,
+): ProtectedPathRule | null {
+  for (const target of extractRedirectionTargets(segment)) {
+    if (target === "/dev/null") continue;
+    const hit = findProtectedPathHitForFile(target, rules, cwd);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findWriterCandidateProtectedHit(
+  segment: string,
+  rules: ReadonlyArray<ProtectedPathRule>,
+  cwd?: string,
+): ProtectedPathRule | null {
+  const candidates = segment.match(/[^\s"'`(),;]+/g) ?? [];
+  for (const rawCandidate of candidates) {
+    const eqIdx = rawCandidate.indexOf("=");
+    const candidate = eqIdx >= 0 ? rawCandidate.slice(eqIdx + 1) : rawCandidate;
+    if (!candidate) continue;
+    const hit = findProtectedPathHitForFile(candidate, rules, cwd);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findProtectedPathHitInSegment(
+  segment: string,
+  rules: ReadonlyArray<ProtectedPathRule>,
+  cwd: string | undefined,
+  depth: number,
+): ProtectedPathRule | null {
+  // 1. Check quote-aware redirection targets (>, >>, >|, 1>, 2>, &>, >&file; excludes >&fd and /dev/null)
+  const redirHit = findRedirectionProtectedHit(segment, rules, cwd);
+  if (redirHit) return redirHit;
+
+  const head = parseCommandHead(segment);
+  if (!head) return null;
+
+  // 2. Recursively inspect nested shell invocations (sh/bash/zsh -c, pwsh -Command)
+  const nestedCmd = extractNestedShellCommand(head.bin, head.args);
+  if (nestedCmd) {
+    return findProtectedPathHitInCommand(nestedCmd, rules, cwd, depth + 1);
+  }
+
+  // 3. Check command-position writer/deleter/inline-eval against path-like fragments in this segment
+  if (!isProtectedSegmentWriter(head)) return null;
+  return findWriterCandidateProtectedHit(segment, rules, cwd);
+}
+
 export function findProtectedPathHitInCommand(
   command: string,
   rules: ReadonlyArray<ProtectedPathRule>,
@@ -402,37 +490,8 @@ export function findProtectedPathHitInCommand(
 ): ProtectedPathRule | null {
   if (rules.length === 0 || depth > 3) return null;
   for (const segment of splitShellSegments(command)) {
-    // 1. Check quote-aware redirection targets (>, >>, >|, 1>, 2>, &>, >&file; excludes >&fd and /dev/null)
-    for (const target of extractRedirectionTargets(segment)) {
-      if (target !== "/dev/null") {
-        const hit = findProtectedPathHitForFile(target, rules, cwd);
-        if (hit) return hit;
-      }
-    }
-
-    const head = parseCommandHead(segment);
-    if (!head) continue;
-
-    // 2. Recursively inspect nested shell invocations (sh/bash/zsh -c, pwsh -Command)
-    const nestedCmd = extractNestedShellCommand(head.bin, head.args);
-    if (nestedCmd) {
-      const nestedHit = findProtectedPathHitInCommand(nestedCmd, rules, cwd, depth + 1);
-      if (nestedHit) return nestedHit;
-      continue;
-    }
-
-    // 3. Check command-position writer/deleter/inline-eval against path-like fragments in this segment
-    if (!isProtectedSegmentWriter(head)) {
-      continue;
-    }
-    const candidates = segment.match(/[^\s"'`(),;]+/g) ?? [];
-    for (const rawCandidate of candidates) {
-      const eqIdx = rawCandidate.indexOf("=");
-      const candidate = eqIdx >= 0 ? rawCandidate.slice(eqIdx + 1) : rawCandidate;
-      if (!candidate) continue;
-      const hit = findProtectedPathHitForFile(candidate, rules, cwd);
-      if (hit) return hit;
-    }
+    const hit = findProtectedPathHitInSegment(segment, rules, cwd, depth);
+    if (hit) return hit;
   }
   return null;
 }

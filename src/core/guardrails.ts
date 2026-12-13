@@ -6,7 +6,6 @@ import {
   findProtectedPathHitForFile,
   findProtectedPathHitInCommand,
   formatProtectedPathBlockReason,
-  GIT_GLOBAL_VALUE_FLAGS,
   isProtectedSegmentWriter,
   matchesProtectedPath,
   parseCommandHead,
@@ -140,55 +139,53 @@ export function isShellMutatingCommand(command: string, depth = 0): boolean {
   return false;
 }
 
+function skipEnvAssignments(tokens: string[], start: number): number {
+  let idx = start;
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx] ?? "")) {
+    idx += 1;
+  }
+  return idx;
+}
+
+function extractGitArgsFromSegment(segment: string): string[] | null {
+  const tokens = tokenizeSegment(segment);
+  let idx = skipEnvAssignments(tokens, 0);
+  if (tokens[idx] === "env" || tokens[idx] === "command") {
+    idx = skipEnvAssignments(tokens, idx + 1);
+  }
+  const bin = tokens[idx];
+  if (bin !== "git" && !bin?.endsWith("/git")) return null;
+  return tokens.slice(idx + 1);
+}
+
+function classifyGitWriteArgs(args: string[]): { isGitCommit: boolean; subcommand: string } | null {
+  const parsed = extractGitSubcommand(args);
+  if (!parsed) return null;
+  if (GIT_WRITE_SUBCOMMANDS.has(parsed.subcommand)) {
+    return { isGitCommit: parsed.subcommand === "commit", subcommand: parsed.subcommand };
+  }
+  if (parsed.subcommand === "reset" && parsed.rest.some((arg) => arg === "--hard" || arg === "--merge")) {
+    return { isGitCommit: false, subcommand: "reset --hard" };
+  }
+  return null;
+}
+
 export function detectGitWriteSubcommand(command: string): GitWriteDetection {
   let isGitWrite = false;
   let isGitCommit = false;
   let subcommand: string | undefined;
 
   for (const segment of splitShellSegments(command)) {
-    const tokens = tokenizeSegment(segment);
-    let idx = 0;
-    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx] ?? "")) {
-      idx += 1;
-    }
-    if (tokens[idx] === "env" || tokens[idx] === "command") {
-      idx += 1;
-      while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx] ?? "")) {
-        idx += 1;
-      }
-    }
-    const bin = tokens[idx];
-    if (bin !== "git" && !bin?.endsWith("/git")) continue;
-
-    idx += 1;
-    while (idx < tokens.length) {
-      const tok = tokens[idx] ?? "";
-      if (tok === "--") {
-        idx += 1;
-        break;
-      }
-      if (GIT_GLOBAL_VALUE_FLAGS.has(tok)) {
-        idx += 2;
-        continue;
-      }
-      if (tok.startsWith("-")) {
-        idx += 1;
-        continue;
-      }
-      const sub = tok;
-      if (GIT_WRITE_SUBCOMMANDS.has(sub)) {
-        isGitWrite = true;
-        if (sub === "commit") {
-          isGitCommit = true;
-          subcommand = "commit";
-        } else if (!subcommand) {
-          subcommand = sub;
-        }
-      } else if (sub === "reset" && tokens.slice(idx + 1).some((arg) => arg === "--hard" || arg === "--merge")) {
-        isGitWrite = true;
-        if (!subcommand) subcommand = "reset --hard";
-      }
-      break;
+    const gitArgs = extractGitArgsFromSegment(segment);
+    if (!gitArgs) continue;
+    const writeMatch = classifyGitWriteArgs(gitArgs);
+    if (!writeMatch) continue;
+    isGitWrite = true;
+    if (writeMatch.isGitCommit) {
+      isGitCommit = true;
+      subcommand = "commit";
+    } else if (!subcommand) {
+      subcommand = writeMatch.subcommand;
     }
   }
   return { isGitWrite, isGitCommit, subcommand };
@@ -236,91 +233,107 @@ function extractWritableText(toolName: string, input: Record<string, unknown>): 
   return "";
 }
 
+function isFileWriteTool(toolName: string): boolean {
+  return toolName === "write" || toolName === "edit";
+}
+
+function isShellTool(toolName: string): boolean {
+  return toolName === "bash" || toolName === "powershell";
+}
+
+function readShellCommand(input: Record<string, unknown>): string {
+  return typeof input.command === "string" ? input.command : "";
+}
+
+function readFileTargetPath(input: Record<string, unknown>): string {
+  if (typeof input.path === "string") return input.path;
+  return typeof input.file_path === "string" ? input.file_path : "";
+}
+
+function evaluateReadonlyGuard(
+  toolName: string,
+  input: Record<string, unknown>,
+  readonlyActive: boolean,
+): GuardrailDecision | null {
+  if (!readonlyActive) return null;
+  if (isFileWriteTool(toolName)) {
+    return {
+      action: "block",
+      ruleId: "guard-readonly",
+      reason: `[guard-readonly] Blocked "${toolName}" while read-only mode is enabled. Run /readonly off to allow edits.`,
+    };
+  }
+  if (isShellTool(toolName) && isShellMutatingCommand(readShellCommand(input))) {
+    return {
+      action: "block",
+      ruleId: "guard-readonly",
+      reason: "[guard-readonly] Blocked mutating shell command while read-only mode is enabled. Run /readonly off to allow mutations.",
+    };
+  }
+  return null;
+}
+
+function evaluateProtectedPathsGuard(
+  call: ToolCallGuardInput,
+  protectedPaths: NonNullable<GuardrailsConfig["protectedPaths"]>,
+): GuardrailDecision | null {
+  if (protectedPaths.length === 0) return null;
+  if (isFileWriteTool(call.toolName)) {
+    const targetPath = readFileTargetPath(call.input);
+    const hit = targetPath ? findProtectedPathHitForFile(targetPath, protectedPaths, call.cwd) : null;
+    if (hit) {
+      return { action: "block", ruleId: "guard-protected-paths", reason: formatProtectedPathBlockReason(hit) };
+    }
+  }
+  if (isShellTool(call.toolName)) {
+    const hit = findProtectedPathHitInCommand(readShellCommand(call.input), protectedPaths, call.cwd);
+    if (hit) {
+      return { action: "block", ruleId: "guard-protected-paths", reason: formatProtectedPathBlockReason(hit) };
+    }
+  }
+  return null;
+}
+
+function evaluateSecretDropGuard(
+  toolName: string,
+  input: Record<string, unknown>,
+  secretDrop: boolean,
+): GuardrailDecision | null {
+  if (!secretDrop || !isFileWriteTool(toolName)) return null;
+  const hits = scanHighConfidenceSecrets(extractWritableText(toolName, input));
+  if (hits.length === 0) return null;
+  return { action: "block", ruleId: "guard-secret-drop", reason: formatSecretBlockReason(hits) };
+}
+
+function evaluateGitWriteAuthGuard(
+  toolName: string,
+  input: Record<string, unknown>,
+  config: GuardrailsConfig,
+  state: GuardrailState,
+): GuardrailDecision | null {
+  if (!config.gitWriteAuth || !isShellTool(toolName)) return null;
+  const git = detectGitWriteSubcommand(readShellCommand(input));
+  if (!git.isGitWrite) return null;
+  if (!state.gitWriteAuthorizedOnce) {
+    return {
+      action: "block",
+      ruleId: "guard-git-write-auth",
+      reason: `[guard-git-write-auth] Blocked unauthorized "git ${git.subcommand ?? "write"}". Confirm interactively or run /git-allow --once.`,
+    };
+  }
+  return { action: "allow", gitWriteMatched: true, gitCommitMatched: git.isGitCommit };
+}
+
 export function evaluateToolCallGuardrail(
   call: ToolCallGuardInput,
   config: GuardrailsConfig,
   state: GuardrailState,
 ): GuardrailDecision {
-  const { toolName, input, cwd } = call;
   const readonlyActive = state.readonlyModeEnabled || config.readonly;
-
-  if (readonlyActive) {
-    if (toolName === "write" || toolName === "edit") {
-      return {
-        action: "block",
-        ruleId: "guard-readonly",
-        reason: `[guard-readonly] Blocked "${toolName}" while read-only mode is enabled. Run /readonly off to allow edits.`,
-      };
-    }
-    if (toolName === "bash" || toolName === "powershell") {
-      const cmd = typeof input.command === "string" ? input.command : "";
-      if (isShellMutatingCommand(cmd)) {
-        return {
-          action: "block",
-          ruleId: "guard-readonly",
-          reason: "[guard-readonly] Blocked mutating shell command while read-only mode is enabled. Run /readonly off to allow mutations.",
-        };
-      }
-    }
-  }
-
-  const protectedPaths = config.protectedPaths ?? [];
-  if (protectedPaths.length > 0) {
-    if (toolName === "write" || toolName === "edit") {
-      const targetPath =
-        typeof input.path === "string"
-          ? input.path
-          : typeof input.file_path === "string"
-            ? input.file_path
-            : "";
-      const hit = targetPath ? findProtectedPathHitForFile(targetPath, protectedPaths, cwd) : null;
-      if (hit) {
-        return {
-          action: "block",
-          ruleId: "guard-protected-paths",
-          reason: formatProtectedPathBlockReason(hit),
-        };
-      }
-    }
-    if (toolName === "bash" || toolName === "powershell") {
-      const cmd = typeof input.command === "string" ? input.command : "";
-      const hit = findProtectedPathHitInCommand(cmd, protectedPaths, cwd);
-      if (hit) {
-        return {
-          action: "block",
-          ruleId: "guard-protected-paths",
-          reason: formatProtectedPathBlockReason(hit),
-        };
-      }
-    }
-  }
-
-  if (config.secretDrop && (toolName === "write" || toolName === "edit")) {
-    const candidate = extractWritableText(toolName, input);
-    const hits = scanHighConfidenceSecrets(candidate);
-    if (hits.length > 0) {
-      return {
-        action: "block",
-        ruleId: "guard-secret-drop",
-        reason: formatSecretBlockReason(hits),
-      };
-    }
-  }
-
-  if (config.gitWriteAuth && (toolName === "bash" || toolName === "powershell")) {
-    const cmd = typeof input.command === "string" ? input.command : "";
-    const git = detectGitWriteSubcommand(cmd);
-    if (git.isGitWrite) {
-      if (!state.gitWriteAuthorizedOnce) {
-        return {
-          action: "block",
-          ruleId: "guard-git-write-auth",
-          reason: `[guard-git-write-auth] Blocked unauthorized "git ${git.subcommand ?? "write"}". Confirm interactively or run /git-allow --once.`,
-        };
-      }
-      return { action: "allow", gitWriteMatched: true, gitCommitMatched: git.isGitCommit };
-    }
-  }
-
-  return { action: "allow" };
+  return (
+    evaluateReadonlyGuard(call.toolName, call.input, readonlyActive) ??
+    evaluateProtectedPathsGuard(call, config.protectedPaths ?? []) ??
+    evaluateSecretDropGuard(call.toolName, call.input, config.secretDrop) ??
+    evaluateGitWriteAuthGuard(call.toolName, call.input, config, state) ?? { action: "allow" }
+  );
 }

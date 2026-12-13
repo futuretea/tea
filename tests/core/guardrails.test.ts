@@ -211,6 +211,7 @@ describe("runtime guardrails engine", () => {
       'bash -c "rm -f .state/v1/run-1/state.json"',
       "sh -c 'rm .state/v1/run-1/state.json'",
       "sed -i 's/a/b/' .state/v1/run-1/state.json",
+      "sed 's/a/b/' -i .state/v1/run-1/state.json",
       "sed --in-place 's/a/b/' .state/v1/run-1/state.json",
       "sed -Ei 's/a/b/' .state/v1/run-1/state.json",
       "perl -pie 's/a/b/' .state/v1/run-1/state.json",
@@ -236,6 +237,9 @@ describe("runtime guardrails engine", () => {
       "node scripts/controller.js complete -c prod.json --run .state/v1/run-1/state.json --revision 5",
       "python3 scripts/controller.py run -e prod .state/v1/run-1/state.json",
       "jq .status .state/v1/run-1/state.json",
+      "__proto__ .state/v1/run-1/state.json",
+      "constructor .state/v1/run-1/state.json",
+      "toString .state/v1/run-1/state.json",
     ]) {
       const res = evaluateToolCallGuardrail({ toolName: "bash", cwd: "/repo", input: { command: safeCmd } }, cfg, normalState);
       expect(res.action).toBe("allow");
