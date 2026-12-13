@@ -43,9 +43,9 @@ function readTeaVersion(): string {
       return cachedTeaVersion;
     }
   } catch {
-    return "0.3.0";
+    return "0.3.1";
   }
-  return "0.3.0";
+  return "0.3.1";
 }
 
 function normalizeHomeDir(homeDir: string): string {
