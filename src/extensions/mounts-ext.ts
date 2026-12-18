@@ -1,9 +1,12 @@
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { type SkillTierRule, resolveTeaHome } from "../core/config-layers.js";
+import { isBundledPackPath } from "../core/config/bundled-packs.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { type ResolvedMounts, evaluateSkillTier, resolveExternalMounts } from "../core/mounts.js";
+import { verifyProjectTrust } from "../core/trust-ledger.js";
 
 function readSkillFrontmatterSafe(filePath: string): Record<string, unknown> {
   if (!existsSync(filePath)) return {};
@@ -41,17 +44,37 @@ function evaluateCandidateSkillFile(
   return { matched: true, tier: reqTier };
 }
 
-function collectNativeSkillFilesInDir(baseDir: string): string[] {
-  if (!existsSync(baseDir)) return [];
+function statEntryKind(entry: { isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean }, full: string): "file" | "dir" | "other" {
+  if (entry.isFile()) return "file";
+  if (entry.isDirectory()) return "dir";
+  if (!entry.isSymbolicLink()) return "other";
+  try {
+    const st = statSync(full);
+    if (st.isFile()) return "file";
+    if (st.isDirectory()) return "dir";
+  } catch {
+    return "other";
+  }
+  return "other";
+}
+
+function collectNativeSkillFilesInDir(baseDir: string, depth = 0, visited = new Set<string>()): string[] {
+  if (!existsSync(baseDir) || depth > 3) return [];
+  const canonicalDir = normalizePathSafe(baseDir);
+  if (visited.has(canonicalDir)) return [];
+  visited.add(canonicalDir);
   const files: string[] = [];
   try {
     for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
       const full = join(baseDir, entry.name);
-      if (entry.isFile() && entry.name.endsWith(".md")) {
+      const kind = statEntryKind(entry, full);
+      if (kind === "file" && entry.name.endsWith(".md") && depth === 0) {
         files.push(full);
-      } else if (entry.isDirectory() || entry.isSymbolicLink()) {
+      } else if (kind === "dir") {
         const skillMd = join(full, "SKILL.md");
         if (existsSync(skillMd)) files.push(skillMd);
+        else files.push(...collectNativeSkillFilesInDir(full, depth + 1, visited));
       }
     }
   } catch {
@@ -60,31 +83,70 @@ function collectNativeSkillFilesInDir(baseDir: string): string[] {
   return files;
 }
 
+function inferSkillNameFromPath(filePath: string, frontmatter: Record<string, unknown>): string {
+  if (typeof frontmatter.name === "string" && frontmatter.name.trim()) return frontmatter.name.trim();
+  const base = basename(filePath);
+  return base === "SKILL.md" ? basename(dirname(filePath)) : basename(filePath, ".md");
+}
+
+function resolveUserAgentsSkillsDir(env: NodeJS.ProcessEnv): string | undefined {
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  return home ? join(home, ".agents", "skills") : undefined;
+}
+
+function collectNativeAutoSkillNames(
+  teaHome: string,
+  cwd: string,
+  includeUserAgentsSkills: boolean,
+  env: NodeJS.ProcessEnv,
+): Set<string> {
+  const names = new Set<string>();
+  const roots = [join(teaHome, "skills")];
+  // Match Pi 1.9.1: project-local .pi/skills and .agents/skills only auto-discover when trusted.
+  if (verifyProjectTrust(teaHome, cwd).status === "trusted") {
+    roots.push(join(cwd, ".pi", "skills"), join(cwd, ".agents", "skills"));
+  }
+  if (includeUserAgentsSkills) {
+    const userAgentsDir = resolveUserAgentsSkillsDir(env);
+    if (userAgentsDir) roots.push(userAgentsDir);
+  }
+  for (const root of roots) {
+    for (const file of collectNativeSkillFilesInDir(root)) {
+      const canonical = normalizePathSafe(file);
+      const fm = readSkillFrontmatterSafe(canonical);
+      const name = inferSkillNameFromPath(canonical, fm);
+      if (name) names.add(name);
+    }
+  }
+  return names;
+}
+
 function resolveNativeSkillTierOnDisk(
   skillName: string,
   teaHome: string,
   cwd: string,
   tierRules: SkillTierRule[],
   nameLists: Map<string, Set<string>>,
+  includeUserAgentsSkills: boolean,
+  env: NodeJS.ProcessEnv,
 ): "always" | "manual" | "disabled" | null {
   if (!skillName || skillName.includes("/") || skillName.includes("\\") || skillName === "." || skillName === "..") {
     return null;
   }
-  const directCandidates = [
-    join(teaHome, "skills", skillName, "SKILL.md"),
-    join(teaHome, "skills", `${skillName}.md`),
-    join(cwd, ".pi", "skills", skillName, "SKILL.md"),
-    join(cwd, ".pi", "skills", `${skillName}.md`),
-    join(cwd, ".agents", "skills", skillName, "SKILL.md"),
-    join(cwd, ".agents", "skills", `${skillName}.md`),
-  ];
-  for (const candidate of directCandidates) {
-    if (!existsSync(candidate)) continue;
-    return evaluateCandidateSkillFile(candidate, skillName, tierRules, nameLists).tier;
+  const roots = [join(teaHome, "skills"), join(cwd, ".pi", "skills"), join(cwd, ".agents", "skills")];
+  if (includeUserAgentsSkills) {
+    const userAgentsDir = resolveUserAgentsSkillsDir(env);
+    if (userAgentsDir) roots.push(userAgentsDir);
+  }
+  for (const root of roots) {
+    for (const candidate of [join(root, skillName, "SKILL.md"), join(root, `${skillName}.md`)]) {
+      if (existsSync(candidate)) {
+        return evaluateCandidateSkillFile(candidate, skillName, tierRules, nameLists).tier;
+      }
+    }
   }
 
   // Fallback scan by canonical frontmatter.name when directory name differs from declared skill name.
-  const roots = [join(teaHome, "skills"), join(cwd, ".pi", "skills"), join(cwd, ".agents", "skills")];
   for (const root of roots) {
     for (const file of collectNativeSkillFilesInDir(root)) {
       const canonical = normalizePathSafe(file);
@@ -102,22 +164,31 @@ interface MountsRuntimeState {
   lastCwd: string;
   cachedMounts: ResolvedMounts | null;
   cachedRules: SkillTierRule[];
+  cachedIgnoreUserAgentsSkills: boolean;
   cachedDisabledNativeNames: Set<string>;
+  cachedYieldedBundledNames: Set<string>;
 }
 
 function refreshMountsState(
   state: MountsRuntimeState,
   cwd: string,
   env: NodeJS.ProcessEnv,
-): { teaHome: string; mounts: ResolvedMounts; tierRules: SkillTierRule[] } {
+): { teaHome: string; mounts: ResolvedMounts; tierRules: SkillTierRule[]; ignoreUserAgentsSkills: boolean } {
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
   const mounts = resolveExternalMounts(effective.mounts, cwd);
   state.cachedDisabledNativeNames = new Set<string>();
+  if (state.lastCwd !== cwd) state.cachedYieldedBundledNames = new Set<string>();
   state.lastCwd = cwd;
   state.cachedMounts = mounts;
   state.cachedRules = effective.mounts.skillTiers;
-  return { teaHome, mounts, tierRules: effective.mounts.skillTiers };
+  state.cachedIgnoreUserAgentsSkills = Boolean(effective.mounts.ignoreUserAgentsSkills);
+  return {
+    teaHome,
+    mounts,
+    tierRules: effective.mounts.skillTiers,
+    ignoreUserAgentsSkills: state.cachedIgnoreUserAgentsSkills,
+  };
 }
 
 function applyMountsToSystemPrompt(
@@ -172,9 +243,14 @@ function handleSkillInputGuard(
   const skillName = match?.[1];
   if (!skillName) return { action: "continue" };
 
-  const { teaHome, mounts, tierRules } =
+  const { teaHome, mounts, tierRules, ignoreUserAgentsSkills } =
     state.cachedMounts && state.lastCwd === ctx.cwd
-      ? { teaHome: resolveTeaHome(env), mounts: state.cachedMounts, tierRules: state.cachedRules }
+      ? {
+          teaHome: resolveTeaHome(env),
+          mounts: state.cachedMounts,
+          tierRules: state.cachedRules,
+          ignoreUserAgentsSkills: state.cachedIgnoreUserAgentsSkills,
+        }
       : refreshMountsState(state, ctx.cwd, env);
 
   const blockDisabled = (): { action: "handled" } => {
@@ -184,14 +260,22 @@ function handleSkillInputGuard(
 
   if (mounts.skills.disabled.some((s) => s.name === skillName)) return blockDisabled();
   if (
-    mounts.skills.always.some((s) => s.name === skillName) ||
-    mounts.skills.manual.some((s) => s.name === skillName)
+    !state.cachedYieldedBundledNames.has(skillName) &&
+    (mounts.skills.always.some((s) => s.name === skillName) || mounts.skills.manual.some((s) => s.name === skillName))
   ) {
     return { action: "continue" };
   }
   if (state.lastCwd === ctx.cwd && state.cachedDisabledNativeNames.has(skillName)) return blockDisabled();
 
-  const nativeTier = resolveNativeSkillTierOnDisk(skillName, teaHome, ctx.cwd, tierRules, mounts.nameLists);
+  const nativeTier = resolveNativeSkillTierOnDisk(
+    skillName,
+    teaHome,
+    ctx.cwd,
+    tierRules,
+    mounts.nameLists,
+    !ignoreUserAgentsSkills,
+    env,
+  );
   if (nativeTier === "disabled") return blockDisabled();
   if (nativeTier === "always" || nativeTier === "manual") return { action: "continue" };
 
@@ -206,7 +290,9 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
     lastCwd: process.cwd(),
     cachedMounts: null,
     cachedRules: [],
+    cachedIgnoreUserAgentsSkills: false,
     cachedDisabledNativeNames: new Set<string>(),
+    cachedYieldedBundledNames: new Set<string>(),
   };
 
   pi.on("session_start", (_event, ctx) => {
@@ -217,10 +303,19 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
   });
 
   pi.on("resources_discover", (event) => {
-    state.cachedDisabledNativeNames = new Set<string>();
-    const { mounts } = refreshMountsState(state, event.cwd, env);
+    const { teaHome, mounts, ignoreUserAgentsSkills } = refreshMountsState(state, event.cwd, env);
+    state.cachedYieldedBundledNames = new Set<string>();
+    const nativeNames = collectNativeAutoSkillNames(teaHome, event.cwd, !ignoreUserAgentsSkills, env);
+    const skillPaths: string[] = [];
+    for (const s of [...mounts.skills.always, ...mounts.skills.manual]) {
+      if (isBundledPackPath(s.filePath) && nativeNames.has(s.name)) {
+        state.cachedYieldedBundledNames.add(s.name);
+        continue;
+      }
+      skillPaths.push(s.filePath);
+    }
     return {
-      skillPaths: [...mounts.skills.always, ...mounts.skills.manual].map((s) => s.filePath),
+      skillPaths,
       ...(mounts.promptPaths.length > 0 ? { promptPaths: mounts.promptPaths } : {}),
       ...(mounts.themePaths.length > 0 ? { themePaths: mounts.themePaths } : {}),
     };

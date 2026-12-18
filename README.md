@@ -159,6 +159,7 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
 ```
 
 - `mounts.packs`: mount any directory following the conventional `rules/*.md`, `skills/`, `agents/`, `prompts/`, and `themes/` layout in one line (read-only, non-invasive; Layer 2–3 only).
+- `mounts.ignoreUserAgentsSkills` (Layer 2–3, default `false`): opt in to exclude Pi's automatic discovery of shared `~/.agents/skills/*` (writes `"!**/.agents/skills/**"` into `<TEA_HOME>/settings.json`, and removes it when turned back off) while keeping `<TEA_HOME>/skills/*`, project `.agents/skills/*`, and bundled/explicitly mounted skills active. By default (`false`), `~/.agents/skills/*` remains enabled and bundled pack skills automatically yield on name conflicts with zero `[Skill warnings]`.
 - `mountsAppend` (Layer 3 `tea.local.json`): deduplicated append onto Layer 2 `mounts` arrays (`rules`, `skills`, `agents`, `packs`, `skillTiers`) without replacing them.
 - `bundledExtensions` (Layer 2–3): toggle bundled extensions/packs (all default `true`) — `plan` (`/plan`), `goal` (`/goal`), `teaStack` (vendored [`futuretea/tea-stack`](https://github.com/futuretea/tea-stack) rules/skills + `code-reviewer[readonly-shell]`), `teaMcp` (bundled `tea-mcp` CLI + `tea-mcp` skill), and `teaGuard` (bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate). Set any key to `false` to opt out cleanly.
 - `always` (default): injected into system prompt and invocable via `/skill:<name>`.

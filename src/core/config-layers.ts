@@ -20,7 +20,7 @@ import {
   type TeaEffectiveConfig,
   VALID_SUBAGENT_EFFORTS,
 } from "./config-schema.js";
-import { applyBundledPacks, mergeBundledExtensions } from "./config/bundled-packs.js";
+import { applyBundledPacks, mergeBundledExtensions, syncUserAgentsSkillsIsolation } from "./config/bundled-packs.js";
 import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicWx } from "./fs-atomic.js";
 
 export * from "./config-schema.js";
@@ -188,6 +188,9 @@ function mergeMounts(target: MountsConfig, raw: unknown): void {
   }
   if (isRecord(raw.skillBudget)) {
     target.skillBudget = mergeSkillBudget(target.skillBudget, raw.skillBudget);
+  }
+  if (typeof raw.ignoreUserAgentsSkills === "boolean") {
+    target.ignoreUserAgentsSkills = raw.ignoreUserAgentsSkills;
   }
 }
 
@@ -585,6 +588,7 @@ export async function syncGlobalPiSettings(
       syncedKeys.push(key);
     }
 
+    syncUserAgentsSkillsIsolation(current, Boolean(effective.mounts.ignoreUserAgentsSkills));
     atomicWriteJsonFile(settingsPath, current);
     return { settingsPath, syncedKeys, warnings };
   } finally {

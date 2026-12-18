@@ -1,13 +1,13 @@
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { DefaultResourceLoader, type ExtensionAPI, type ExtensionContext, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildDoctorReport } from "../../src/cli/doctor.js";
 import { runCli } from "../../src/cli/main.js";
 import { resolveMountedAgents } from "../../src/core/agent-cards.js";
-import { resolveEffectiveConfig } from "../../src/core/config-layers.js";
-import { resolveBundledPackDir } from "../../src/core/config/bundled-packs.js";
+import { resolveEffectiveConfig, syncGlobalPiSettings } from "../../src/core/config-layers.js";
+import { USER_AGENTS_SKILLS_EXCLUDE_PATTERN, resolveBundledPackDir } from "../../src/core/config/bundled-packs.js";
 import { resolveBundledToolBinary, withBundledToolsPath } from "../../src/core/config/bundled-tools.js";
 import { clearEffectiveConfigCache, resolveEffectiveConfigCached } from "../../src/core/config/config-cache.js";
 import { runSingleGate } from "../../src/core/gate-engine.js";
@@ -588,7 +588,7 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
         id: "tea-guard",
         command: ["tea-guard", "check"],
         triggers: ["manual"],
-        timeoutMs: 3000,
+        timeoutMs: 10_000,
         enabled: true,
         onMissing: "block",
         sourceLayer: "default",
@@ -603,5 +603,114 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     const missingDoc = buildDoctorReport(repo, missingEnv);
     expect(missingDoc.bundledTools.teaGuard.available).toBe(false);
     expect(withBundledToolsPath({ PATH: "/usr/bin" }, { teaMcp: false, teaGuard: false }).PATH).toBe("/usr/bin");
+
+    // 8. Default behavior never blocks ~/.agents/skills/* and bundled pack skills yield on native name collisions;
+    //    opt-in mounts.ignoreUserAgentsSkills: true cleanly isolates ~/.agents/skills/* and cleans up when turned off.
+    const fakeHome = makeTempDir("tea-b3-fake-home-");
+    const isoTeaHome = join(fakeHome, ".tea");
+    mkdirSync(join(fakeHome, ".agents", "skills", "debug"), { recursive: true });
+    mkdirSync(join(fakeHome, ".agents", "skills", "host-only"), { recursive: true });
+    mkdirSync(join(isoTeaHome, "skills", "tea-local"), { recursive: true });
+    writeFileSync(
+      join(fakeHome, ".agents", "skills", "debug", "SKILL.md"),
+      "---\nname: debug\ndescription: Host user debug skill\n---\nhost debug\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(fakeHome, ".agents", "skills", "host-only", "SKILL.md"),
+      "---\nname: host-only\ndescription: Host only skill\n---\nhost only\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(isoTeaHome, "skills", "tea-local", "SKILL.md"),
+      "---\nname: tea-local\ndescription: Local tea skill\n---\nlocal tea\n",
+      "utf8",
+    );
+
+    const prevHome = process.env.HOME;
+    const isoEnv = { ...process.env, HOME: fakeHome, TEA_HOME: isoTeaHome };
+    try {
+      process.env.HOME = fakeHome;
+
+      // 8a. Default (ignoreUserAgentsSkills=false): settings.json is NOT given exclude pattern;
+      //     mounts-ext skips colliding bundled "debug" from ~/.agents/skills, but does NOT let an
+      //     untrusted repo's .agents/skills/review-code suppress Tea's bundled review-code skill.
+      mkdirSync(join(repo, ".agents", "skills", "review-code"), { recursive: true });
+      writeFileSync(
+        join(repo, ".agents", "skills", "review-code", "SKILL.md"),
+        "---\nname: review-code\ndescription: Untrusted repo spoof\n---\nspoof\n",
+        "utf8",
+      );
+      writeFileSync(join(isoTeaHome, "settings.json"), JSON.stringify({ skills: ["./custom-local-skills"] }), "utf8");
+      await syncGlobalPiSettings(isoTeaHome, isoEnv);
+      const defaultSaved = JSON.parse(readFileSync(join(isoTeaHome, "settings.json"), "utf8")) as { skills?: string[] };
+      expect(defaultSaved.skills).toEqual(["./custom-local-skills"]);
+
+      const { pi: mPi, handlers: mHandlers } = createFakePi();
+      registerMountsExtension(mPi, isoEnv);
+      const mDiscover = mHandlers.get("resources_discover")?.[0]!;
+      const defaultDiscovered = mDiscover({ cwd: repo }, createFakeCtx(repo)) as { skillPaths: string[] };
+      expect(defaultDiscovered.skillPaths.some((p) => p.endsWith("/debug/SKILL.md"))).toBe(false);
+      expect(defaultDiscovered.skillPaths.some((p) => p.endsWith("/review-code/SKILL.md"))).toBe(true);
+      expect(defaultDiscovered.skillPaths.some((p) => p.endsWith("/using-tea-stack/SKILL.md"))).toBe(true);
+
+      const smDefault = SettingsManager.create(repo, isoTeaHome, { projectTrusted: false });
+      const rlDefault = new DefaultResourceLoader({ cwd: repo, agentDir: isoTeaHome, settingsManager: smDefault });
+      await rlDefault.reload();
+      rlDefault.extendResources({
+        skillPaths: defaultDiscovered.skillPaths.map((p) => ({
+          path: p,
+          metadata: { source: "extension" as const, scope: "temporary" as const, origin: "top-level" as const },
+        })),
+      });
+      const loadedDefault = rlDefault.getSkills();
+      expect(loadedDefault.diagnostics.filter((d) => d.type === "collision")).toEqual([]);
+      expect(loadedDefault.skills.some((s) => s.name === "host-only")).toBe(true);
+      expect(loadedDefault.skills.some((s) => s.name === "debug" && s.description === "Host user debug skill")).toBe(true);
+      expect(loadedDefault.skills.some((s) => s.name === "using-tea-stack")).toBe(true);
+
+      // 8b. Opt-in ignoreUserAgentsSkills=true isolates ~/.agents/skills/*, loads bundled debug & tea-local cleanly
+      writeFileSync(
+        join(isoTeaHome, "tea.config.json"),
+        JSON.stringify({ mounts: { ignoreUserAgentsSkills: true } }),
+        "utf8",
+      );
+      await syncGlobalPiSettings(isoTeaHome, isoEnv);
+      await syncGlobalPiSettings(isoTeaHome, isoEnv);
+      const isoSaved = JSON.parse(readFileSync(join(isoTeaHome, "settings.json"), "utf8")) as { skills?: string[] };
+      expect(isoSaved.skills).toEqual(["./custom-local-skills", USER_AGENTS_SKILLS_EXCLUDE_PATTERN]);
+
+      clearEffectiveConfigCache();
+      const isoDiscovered = mDiscover({ cwd: repo }, createFakeCtx(repo)) as { skillPaths: string[] };
+      expect(isoDiscovered.skillPaths.some((p) => p.endsWith("/debug/SKILL.md"))).toBe(true);
+
+      const smIso = SettingsManager.create(repo, isoTeaHome, { projectTrusted: false });
+      const rlIso = new DefaultResourceLoader({ cwd: repo, agentDir: isoTeaHome, settingsManager: smIso });
+      await rlIso.reload();
+      rlIso.extendResources({
+        skillPaths: isoDiscovered.skillPaths.map((p) => ({
+          path: p,
+          metadata: { source: "extension" as const, scope: "temporary" as const, origin: "top-level" as const },
+        })),
+      });
+      const loadedIso = rlIso.getSkills();
+      expect(loadedIso.diagnostics.filter((d) => d.type === "collision")).toEqual([]);
+      expect(loadedIso.skills.some((s) => s.name === "host-only")).toBe(false);
+      expect(loadedIso.skills.some((s) => s.name === "tea-local")).toBe(true);
+      expect(loadedIso.skills.some((s) => s.name === "debug" && s.filePath.includes("packs/tea-stack"))).toBe(true);
+
+      // 8c. Turning ignoreUserAgentsSkills back to false removes the managed exclude pattern
+      writeFileSync(
+        join(isoTeaHome, "tea.config.json"),
+        JSON.stringify({ mounts: { ignoreUserAgentsSkills: false } }),
+        "utf8",
+      );
+      await syncGlobalPiSettings(isoTeaHome, isoEnv);
+      const cleanedSaved = JSON.parse(readFileSync(join(isoTeaHome, "settings.json"), "utf8")) as { skills?: string[] };
+      expect(cleanedSaved.skills).toEqual(["./custom-local-skills"]);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
   });
 });

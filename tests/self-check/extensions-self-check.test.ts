@@ -233,8 +233,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const repo = makeTempDir("tea-sc-mounts-repo-");
     const extDir = makeTempDir("tea-sc-mounts-ext-");
 
-    // Zero-mount check first
-    const env = { ...process.env, TEA_HOME: teaHome };
+    // Zero-mount check first (use isolated HOME so host ~/.agents/skills does not affect default count)
+    const env = { ...process.env, HOME: teaHome, TEA_HOME: teaHome };
     const harness = createMockExtensionHarness(env);
     expect(harness.tools.has("subagent")).toBe(true);
     expect(harness.tools.has("parallel_readonly_subagents")).toBe(true);

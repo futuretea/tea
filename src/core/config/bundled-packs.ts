@@ -1,10 +1,57 @@
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { TeaEffectiveConfig } from "../config-schema.js";
 
 export const BUNDLED_TEA_STACK_AGENT = "code-reviewer";
+export const USER_AGENTS_SKILLS_EXCLUDE_PATTERN = "!**/.agents/skills/**";
 export type BundledPackName = "tea-stack" | "tea-mcp" | "tea-guard";
+
+const ALL_BUNDLED_PACK_NAMES: readonly BundledPackName[] = ["tea-stack", "tea-mcp", "tea-guard"];
+
+function canonicalPathSafe(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+export function isBundledPackPath(filePath: string): boolean {
+  const canonicalFile = canonicalPathSafe(filePath);
+  for (const name of ALL_BUNDLED_PACK_NAMES) {
+    const packRoot = canonicalPathSafe(resolveBundledPackDir(name));
+    if (canonicalFile === packRoot || canonicalFile.startsWith(`${packRoot}${sep}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Syncs opt-in isolation of shared ~/.agents/skills/* in <TEA_HOME>/settings.json:
+ * - When mounts.ignoreUserAgentsSkills is true, adds "!**\/.agents/skills/**" idempotently.
+ * - When false (default), removes that managed entry if previously written (never auto-blocking).
+ */
+export function syncUserAgentsSkillsIsolation(
+  settings: Record<string, unknown>,
+  ignoreUserAgentsSkills: boolean,
+): void {
+  const hadArray = Array.isArray(settings.skills);
+  const existing = hadArray
+    ? (settings.skills as unknown[]).filter((s): s is string => typeof s === "string")
+    : [];
+  if (ignoreUserAgentsSkills) {
+    if (!existing.includes(USER_AGENTS_SKILLS_EXCLUDE_PATTERN)) {
+      settings.skills = [...existing, USER_AGENTS_SKILLS_EXCLUDE_PATTERN];
+    }
+    return;
+  }
+  if (!hadArray || !existing.includes(USER_AGENTS_SKILLS_EXCLUDE_PATTERN)) return;
+  const filtered = existing.filter((s) => s !== USER_AGENTS_SKILLS_EXCLUDE_PATTERN);
+  if (filtered.length === 0) delete settings.skills;
+  else settings.skills = filtered;
+}
 
 /**
  * Resolves a vendored pack directory inside the @futuretea/tea package.

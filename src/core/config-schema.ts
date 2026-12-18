@@ -44,6 +44,7 @@ export interface MountsConfig {
   packs?: string[];
   skillTiers: SkillTierRule[];
   skillBudget?: Partial<SkillBudgetConfig>;
+  ignoreUserAgentsSkills?: boolean;
 }
 
 export interface MountsAppendConfig {
