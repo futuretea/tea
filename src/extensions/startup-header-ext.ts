@@ -3,7 +3,8 @@ import { homedir } from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
 import { resolveMountedAgents } from "../core/agent-cards.js";
-import { resolveEffectiveConfig, resolveTeaHome } from "../core/config-layers.js";
+import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
+import { resolveTeaHome } from "../core/config-layers.js";
 import { type FooterThemeAdapter, type FooterThemeColor, truncateAnsiToWidth } from "../core/tui-footer.js";
 
 const LETTER_TOP = ["▀█▀", "█▀▀", "▄▀█"] as const;
@@ -131,7 +132,7 @@ function collectStartupSnapshot(cwd: string, env: NodeJS.ProcessEnv): Omit<Start
   let enabledGateCount = 0;
   try {
     const teaHome = resolveTeaHome(env);
-    const { effective } = resolveEffectiveConfig(teaHome, cwd, env);
+    const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
     enabledGateCount = effective.gates.filter((g) => g.enabled).length;
     agentCount = resolveMountedAgents(
       effective.mounts.agents ?? [],

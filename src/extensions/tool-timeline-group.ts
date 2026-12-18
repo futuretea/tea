@@ -2,7 +2,7 @@ import { basename } from "node:path";
 import { clipRedactedPreview } from "../core/subagent-activity.js";
 import { formatExpandCue } from "../core/tui/action-hint.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
-import { formatTurnDuration } from "./working-status-ext.js";
+export { formatCompactThinkingLine } from "./tui/thinking-preview.js";
 
 export type ToolGroupCategory = "explore" | "edit" | "run" | `tool:${string}`;
 
@@ -322,54 +322,36 @@ export function formatGroupedToolBulletLine(
   return `${headStyled} ${parens}`;
 }
 
-function buildStreamingThinkingTail(markdown: string, safeWidth: number, maxLines = 3): string[] {
-  const cleanedLines = markdown
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line) => normalizeInlineText(line.replace(/^[#>*`\-\s]+/, "")))
-    .filter((line) => line.length > 0);
-  if (cleanedLines.length === 0) return [];
-  const lineBudget = Math.max(12, safeWidth - 4);
-  return cleanedLines.slice(-maxLines).map((line) => `│ ${clipInsideParens(line, lineBudget)}`);
-}
-
-export function formatCompactThinkingLine(
-  markdown: string,
-  options: { isStreaming: boolean; durationMs?: number; availableWidth: number },
-): string {
-  const durationLabel =
-    typeof options.durationMs === "number" && options.durationMs >= 1000
-      ? ` for ${formatTurnDuration(options.durationMs)}`
-      : "";
-  const header = options.isStreaming ? `○ Thinking${durationLabel}` : `○ Thought${durationLabel}`;
-  const safeWidth = Math.max(24, Math.floor(options.availableWidth));
-
-  if (options.isStreaming) {
-    const tail = buildStreamingThinkingTail(markdown, safeWidth, 3);
-    return tail.length > 0 ? [header, ...tail].join("  \n") : header;
-  }
-
-  const flat = normalizeInlineText(markdown.replace(/^[#>*`\-\s]+/gm, " "));
-  if (!flat) return header;
-  const innerBudget = safeWidth - measureVisibleWidth(header) - 3;
-  if (innerBudget < 10) return header;
-  return `${header} (${clipInsideParens(flat, innerBudget)})`;
-}
-
 export class ToolTimelineGroupTracker {
   private readonly nodes: ToolGroupNode[] = [];
   private readonly byId = new Map<string, ToolGroupNode>();
+  private readonly epochRevisions = new Map<number, number>();
   private readonly thinkingDurations = new Map<string, number>();
+  private resetVersion = 0;
   private epoch = 0;
   private nextGroupId = 1;
   private historyPositions?: ReadonlyMap<string, number>;
   private messageStart = 0;
 
+  private touchEpoch(epoch: number): void {
+    this.epochRevisions.set(epoch, (this.epochRevisions.get(epoch) ?? 0) + 1);
+  }
+
+  getEpochRenderKey(id: string, blinkFilled: boolean): string {
+    const node = this.byId.get(id);
+    if (!node) return `${this.resetVersion}:-1`;
+    const rev = this.epochRevisions.get(node.epoch) ?? 0;
+    const partial = this.getEpochNodes(node.epoch).some((n) => n.isPartial);
+    return partial ? `${this.resetVersion}:${node.epoch}:${rev}:${blinkFilled ? 1 : 0}` : `${this.resetVersion}:${node.epoch}:${rev}`;
+  }
+
   reset(historyPositions?: ReadonlyMap<string, number>, keepRendered = false): void {
     const rendered = keepRendered ? this.nodes.filter((node) => historyPositions?.has(node.id)) : [];
     this.nodes.length = 0;
     this.byId.clear();
+    this.epochRevisions.clear();
     this.thinkingDurations.clear();
+    this.resetVersion += 1;
     this.epoch = 0;
     this.nextGroupId = 1;
     this.historyPositions = historyPositions;
@@ -392,12 +374,15 @@ export class ToolTimelineGroupTracker {
     const previous = this.nodes[this.messageStart - 1];
     if (!previous || previous.epoch !== first.epoch) return;
     const affected = this.getEpochNodes(first.epoch);
+    const oldEpoch = first.epoch;
     this.bumpEpoch();
     const groupId = this.nextGroupId++;
     for (const node of this.nodes.slice(this.messageStart)) {
       node.epoch++;
+      this.touchEpoch(node.epoch);
       if (node.groupId === previous.groupId) node.groupId = groupId;
     }
+    this.touchEpoch(oldEpoch);
     this.scheduleInvalidate(affected);
   }
 
@@ -521,6 +506,7 @@ export class ToolTimelineGroupTracker {
       const oldSiblings = this.getGroupMembers(existing.groupId).filter((n) => n.id !== existing.id);
       if (oldSiblings.length > 0) existing.groupId = this.nextGroupId++;
     }
+    this.touchEpoch(existing.epoch);
     const epochNodes = this.getEpochNodes(existing.epoch);
     if (prevExpanded !== existing.expanded) {
       this.scheduleInvalidate(epochNodes, existing.id);
@@ -577,6 +563,7 @@ export class ToolTimelineGroupTracker {
     };
     this.nodes.push(created);
     this.byId.set(created.id, created);
+    this.touchEpoch(epoch);
 
     if (sameEpoch) this.scheduleInvalidate([prev]);
     return created;

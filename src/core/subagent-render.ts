@@ -461,6 +461,32 @@ export function makeLinesComponent(renderFn: (width: number) => string[]): Plain
   };
 }
 
+export function makeCachedLinesComponent(
+  renderFn: (width: number) => string[],
+  getKey?: () => string | number,
+  onInvalidate?: () => void,
+): PlainRenderComponent {
+  let cachedWidth = -1;
+  let cachedKey: string | number | undefined;
+  let cachedLines: string[] | null = null;
+  return {
+    invalidate() {
+      cachedLines = null;
+      onInvalidate?.();
+    },
+    render(width: number): string[] {
+      const key = getKey ? getKey() : undefined;
+      if (cachedLines !== null && cachedWidth === width && cachedKey === key) {
+        return cachedLines;
+      }
+      cachedWidth = width;
+      cachedKey = key;
+      cachedLines = renderFn(width);
+      return cachedLines;
+    },
+  };
+}
+
 const MAX_ACTIVE_WIDGET_ROWS = 3;
 
 export function renderActiveSubagentsWidgetLines(

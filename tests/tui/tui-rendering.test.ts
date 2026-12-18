@@ -8,7 +8,7 @@ import { syncGlobalPiSettings } from "../../src/core/config-layers.js";
 import { DEFAULT_TEA_THEME_SETTING, resolveBundledThemePaths } from "../../src/core/config/bundled-themes.js";
 import type { ParallelReadonlySubagentsResult } from "../../src/core/subagent-parallel.js";
 import type { SubagentResult } from "../../src/core/subagent-policy.js";
-import { renderParallelResultLines, renderSubagentResultLines } from "../../src/core/subagent-render.js";
+import { makeCachedLinesComponent, renderParallelResultLines, renderSubagentResultLines } from "../../src/core/subagent-render.js";
 import { formatActionHintItems, formatExpandCue } from "../../src/core/tui/action-hint.js";
 import {
   type FooterThemeAdapter,
@@ -20,6 +20,7 @@ import { TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
 import { TeaPromptEditor, formatTurnHeaderLines } from "../../src/extensions/prompt-editor-ext.js";
 import {
   type ToolGroupNode,
+  ToolTimelineGroupTracker,
   formatCompactThinkingLine,
   formatGroupedToolBulletLine,
 } from "../../src/extensions/tool-timeline-group.js";
@@ -529,5 +530,62 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     const secondSync = await syncGlobalPiSettings(teaHome, {});
     expect(secondSync.syncedKeys).not.toContain("theme");
     expect(JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")).theme).toBe("dark");
+  });
+
+  it("caches line components by width/key, isolates per-epoch render keys, and scans large thinking tails in bounded time", () => {
+    let renderCalls = 0;
+    let forwardedInvalidations = 0;
+    let dynamicKey = "v1";
+    const comp = makeCachedLinesComponent(
+      (width) => {
+        renderCalls += 1;
+        return [`w=${width}:${dynamicKey}`];
+      },
+      () => dynamicKey,
+      () => {
+        forwardedInvalidations += 1;
+      },
+    );
+
+    expect(comp.render(80)).toEqual(["w=80:v1"]);
+    expect(comp.render(80)).toEqual(["w=80:v1"]);
+    expect(renderCalls).toBe(1);
+
+    // Width change or key change invalidates cache
+    expect(comp.render(100)).toEqual(["w=100:v1"]);
+    expect(renderCalls).toBe(2);
+    dynamicKey = "v2";
+    expect(comp.render(100)).toEqual(["w=100:v2"]);
+    expect(renderCalls).toBe(3);
+
+    // Explicit invalidate() clears cache and forwards to inner component
+    comp.invalidate();
+    expect(forwardedInvalidations).toBe(1);
+    expect(comp.render(100)).toEqual(["w=100:v2"]);
+    expect(renderCalls).toBe(4);
+
+    // Per-epoch keys keep settled historic epochs immutable across new epochs and blink ticks
+    const tracker = new ToolTimelineGroupTracker();
+    tracker.upsert({ id: "t1", toolName: "edit", label: "a.ts", isPartial: false, isError: false, expanded: false });
+    const settledKeyBefore = tracker.getEpochRenderKey("t1", false);
+    expect(tracker.getEpochRenderKey("t1", true)).toBe(settledKeyBefore);
+
+    tracker.bumpEpoch();
+    tracker.upsert({ id: "t2", toolName: "bash", label: "pnpm test", isPartial: true, isError: false, expanded: false });
+    expect(tracker.getEpochRenderKey("t1", false)).toBe(settledKeyBefore);
+    expect(tracker.getEpochRenderKey("t1", true)).toBe(settledKeyBefore);
+    expect(tracker.getEpochRenderKey("t2", false)).not.toBe(tracker.getEpochRenderKey("t2", true));
+
+    // Large streaming & settled thinking keeps exact tail/head output without scanning entire body
+    const filler = Array.from({ length: 6000 }, (_, i) => `step ${i}: analyzing internal branch`).join("\n");
+    const largeThinking = `# Initial plan summary\n\n${filler}\n- tail alpha\n> tail beta\n* tail gamma\n\n`;
+    const streamed = formatCompactThinkingLine(largeThinking, { isStreaming: true, durationMs: 1800, availableWidth: 80 });
+    expect(streamed).toContain("○ Thinking for 1.8s");
+    expect(streamed).toContain("│ tail alpha");
+    expect(streamed).toContain("│ tail beta");
+    expect(streamed).toContain("│ tail gamma");
+
+    const settled = formatCompactThinkingLine(largeThinking, { isStreaming: false, durationMs: 1800, availableWidth: 80 });
+    expect(settled).toContain("○ Thought for 1.8s (Initial plan summary");
   });
 });

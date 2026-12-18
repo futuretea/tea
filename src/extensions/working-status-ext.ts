@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { clipRedactedPreview } from "../core/subagent-activity.js";
+import { makeCachedLinesComponent } from "../core/subagent-render.js";
 import { truncateAnsiToWidth } from "../core/tui-footer.js";
 
 export const TURN_TIMING_ENTRY_TYPE = "tea-turn-timing";
@@ -229,12 +230,7 @@ function registerTurnTimingRenderer(pi: ExtensionAPI): void {
   pi.registerEntryRenderer<TeaTurnTimingData>(TURN_TIMING_ENTRY_TYPE, (entry, _options, theme) => {
     const parsed = parseTurnTimingData(entry.data);
     if (!parsed) return undefined;
-    return {
-      render(width: number): string[] {
-        return [formatTurnTimingLine(parsed, width, theme)];
-      },
-      invalidate(): void {},
-    };
+    return makeCachedLinesComponent((width: number) => [formatTurnTimingLine(parsed, width, theme)]);
   });
 }
 

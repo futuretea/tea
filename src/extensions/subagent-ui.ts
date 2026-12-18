@@ -20,6 +20,7 @@ import {
   type PlainRenderComponent,
   type SubagentRenderOptions,
   type ToolResultLike,
+  makeCachedLinesComponent,
   makeLinesComponent,
   renderActiveSubagentsWidgetLines,
   renderParallelCallLines,
@@ -339,13 +340,15 @@ export function renderSubagentResultComponent(
   if (ctx.state) ctx.state.__teaHasSubagentResult = true;
   blink?.track(ctx.state, options.isPartial, ctx.invalidate);
   const expandHint = typeof ctx.keyHint === "function" ? ctx.keyHint("app.tools.expand", "to expand") : undefined;
-  return makeLinesComponent((w) =>
-    renderSubagentResultLines(
-      result,
-      { ...options, padX: ctx.outputPad ?? 1, runningFilled: blink?.isFilled() ?? false, ...(expandHint ? { expandHint } : {}) },
-      w,
-      theme as FooterThemeAdapter,
-    ),
+  return makeCachedLinesComponent(
+    (w) =>
+      renderSubagentResultLines(
+        result,
+        { ...options, padX: ctx.outputPad ?? 1, runningFilled: blink?.isFilled() ?? false, ...(expandHint ? { expandHint } : {}) },
+        w,
+        theme as FooterThemeAdapter,
+      ),
+    () => (options.isPartial ? (blink?.isFilled() ? 1 : 0) : 2),
   );
 }
 
@@ -380,12 +383,14 @@ export function renderParallelResultComponent(
   if (ctx.state) ctx.state.__teaHasSubagentResult = true;
   blink?.track(ctx.state, options.isPartial, ctx.invalidate);
   const expandHint = typeof ctx.keyHint === "function" ? ctx.keyHint("app.tools.expand", "to expand") : undefined;
-  return makeLinesComponent((w) =>
-    renderParallelResultLines(
-      result,
-      { ...options, padX: ctx.outputPad ?? 1, runningFilled: blink?.isFilled() ?? false, ...(expandHint ? { expandHint } : {}) },
-      w,
-      theme as FooterThemeAdapter,
-    ),
+  return makeCachedLinesComponent(
+    (w) =>
+      renderParallelResultLines(
+        result,
+        { ...options, padX: ctx.outputPad ?? 1, runningFilled: blink?.isFilled() ?? false, ...(expandHint ? { expandHint } : {}) },
+        w,
+        theme as FooterThemeAdapter,
+      ),
+    () => (options.isPartial ? (blink?.isFilled() ? 1 : 0) : 2),
   );
 }

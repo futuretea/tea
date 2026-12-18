@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext, MessageUpdateEvent, ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { makeLinesComponent } from "../core/subagent-render.js";
+import { makeCachedLinesComponent, makeLinesComponent } from "../core/subagent-render.js";
 import { registerTurnHeaders } from "./prompt-editor-ext.js";
 import { findLatestBranchCustomEntryData } from "./session/branch-state.js";
 import { SKILL_INVOCATION_MESSAGE_TYPE } from "./session/skill-invocation.js";
@@ -143,18 +143,22 @@ function wrapBoxedDelegate(
   theme: ThemeLike,
 ): RenderableComponent {
   const bgKey = ctx.isPartial ? "toolPendingBg" : ctx.isError ? "toolErrorBg" : "toolSuccessBg";
-  return makeLinesComponent((width) => {
-    const safeWidth = Math.max(1, Math.floor(width));
-    const pad = " ".repeat(Math.max(0, ctx.outputPad));
-    const innerWidth = Math.max(1, safeWidth - pad.length * 2);
-    const rendered = component.render(innerWidth);
-    return rendered.map((line) => {
-      const clipped = truncateAnsiToWidth(line, innerWidth);
-      const fill = " ".repeat(Math.max(0, safeWidth - pad.length - measureVisibleWidth(clipped)));
-      const full = `${pad}${clipped}${fill}`;
-      return theme.bg ? theme.bg(bgKey, full) : full;
-    });
-  });
+  return makeCachedLinesComponent(
+    (width) => {
+      const safeWidth = Math.max(1, Math.floor(width));
+      const pad = " ".repeat(Math.max(0, ctx.outputPad));
+      const innerWidth = Math.max(1, safeWidth - pad.length * 2);
+      const rendered = component.render(innerWidth);
+      return rendered.map((line) => {
+        const clipped = truncateAnsiToWidth(line, innerWidth);
+        const fill = " ".repeat(Math.max(0, safeWidth - pad.length - measureVisibleWidth(clipped)));
+        const full = `${pad}${clipped}${fill}`;
+        return theme.bg ? theme.bg(bgKey, full) : full;
+      });
+    },
+    undefined,
+    () => component.invalidate?.(),
+  );
 }
 
 function delegateBaseCall(
@@ -260,20 +264,23 @@ function buildBulletTimelineRenderers(
 
       const rawKeyHint = (context as { keyHint?: (binding: string, desc: string) => string } | undefined)?.keyHint;
       const expandHint = typeof rawKeyHint === "function" ? rawKeyHint("app.tools.expand", "to expand") : undefined;
-      return makeLinesComponent((width) => {
-        const groups = tracker.getLeaderGroups(id);
-        return groups.flatMap((members, idx) => {
-          const rail: ToolRailPosition =
-            groups.length <= 1 ? "only" : idx === 0 ? "first" : idx === groups.length - 1 ? "last" : "middle";
-          const bullet = formatGroupedToolBulletLine(members, width, ctx.outputPad, t, {
-            runningFilled: state.runningBlinkFilled,
-            rail,
-            ...(expandHint ? { expandHint } : {}),
+      return makeCachedLinesComponent(
+        (width) => {
+          const groups = tracker.getLeaderGroups(id);
+          return groups.flatMap((members, idx) => {
+            const rail: ToolRailPosition =
+              groups.length <= 1 ? "only" : idx === 0 ? "first" : idx === groups.length - 1 ? "last" : "middle";
+            const bullet = formatGroupedToolBulletLine(members, width, ctx.outputPad, t, {
+              runningFilled: state.runningBlinkFilled,
+              rail,
+              ...(expandHint ? { expandHint } : {}),
+            });
+            const evidence = renderGroupEvidenceLines(members, width, ctx.outputPad, idx < groups.length - 1, t);
+            return [bullet, ...evidence];
           });
-          const evidence = renderGroupEvidenceLines(members, width, ctx.outputPad, idx < groups.length - 1, t);
-          return [bullet, ...evidence];
-        });
-      }) as never;
+        },
+        () => tracker.getEpochRenderKey(id, state.runningBlinkFilled),
+      ) as never;
     },
     renderResult(result, options, theme, context) {
       const ctx = context as unknown as RenderContextLike;

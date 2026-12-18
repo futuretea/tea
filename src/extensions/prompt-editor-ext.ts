@@ -15,6 +15,7 @@ import {
   classifyComposerIntent,
   resolveComposerChrome,
 } from "./tui/composer-hints.js";
+import { makeCachedLinesComponent } from "../core/subagent-render.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 
 const MIN_GUTTER_RENDER_WIDTH = 8;
@@ -360,16 +361,24 @@ function registerHeaderHistory(
     if (!parsed || (session && !visible())) return undefined;
     const expanded = Boolean((options as { expanded?: unknown } | undefined)?.expanded);
     const expandHint = resolveSkillExpandHint(options);
-    return {
-      render: (width: number) => {
+    const resolveBody = (): string | undefined =>
+      (entry.data ? liveSkillBodies.get(entry.data) : undefined) ??
+      (entry.id ? ensureIndex()?.skillBodies.get(entry.id) : undefined);
+    return makeCachedLinesComponent(
+      (width: number) => {
         if (!visible()) return [];
-        const body =
-          (entry.data ? liveSkillBodies.get(entry.data) : undefined) ??
-          (entry.id ? ensureIndex()?.skillBodies.get(entry.id) : undefined);
-        return renderTurnHeaderEntry(parsed, width, theme as unknown as PromptUiTheme, { expanded, body, expandHint });
+        return renderTurnHeaderEntry(parsed, width, theme as unknown as PromptUiTheme, {
+          expanded,
+          body: resolveBody(),
+          expandHint,
+        });
       },
-      invalidate() {},
-    };
+      () => {
+        if (!visible()) return "hidden";
+        const body = resolveBody();
+        return body ? `v:${body.length}:${body.slice(0, 24)}` : "v:";
+      },
+    );
   });
   return isPaired;
 }

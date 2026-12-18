@@ -162,6 +162,7 @@ function resolveNativeSkillTierOnDisk(
 
 interface MountsRuntimeState {
   lastCwd: string;
+  cachedEffective: unknown;
   cachedMounts: ResolvedMounts | null;
   cachedRules: SkillTierRule[];
   cachedIgnoreUserAgentsSkills: boolean;
@@ -180,6 +181,7 @@ function refreshMountsState(
   state.cachedDisabledNativeNames = new Set<string>();
   if (state.lastCwd !== cwd) state.cachedYieldedBundledNames = new Set<string>();
   state.lastCwd = cwd;
+  state.cachedEffective = effective;
   state.cachedMounts = mounts;
   state.cachedRules = effective.mounts.skillTiers;
   state.cachedIgnoreUserAgentsSkills = Boolean(effective.mounts.ignoreUserAgentsSkills);
@@ -288,6 +290,7 @@ function handleSkillInputGuard(
 export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   const state: MountsRuntimeState = {
     lastCwd: process.cwd(),
+    cachedEffective: null,
     cachedMounts: null,
     cachedRules: [],
     cachedIgnoreUserAgentsSkills: false,
@@ -303,7 +306,15 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
   });
 
   pi.on("resources_discover", (event) => {
-    const { teaHome, mounts, ignoreUserAgentsSkills } = refreshMountsState(state, event.cwd, env);
+    const teaHome = resolveTeaHome(env);
+    const canReuseStartupSnapshot =
+      event.reason === "startup" &&
+      state.cachedMounts !== null &&
+      state.lastCwd === event.cwd &&
+      resolveEffectiveConfigCached(teaHome, event.cwd, env).effective === state.cachedEffective;
+    const { mounts, ignoreUserAgentsSkills } = canReuseStartupSnapshot
+      ? { mounts: state.cachedMounts!, ignoreUserAgentsSkills: state.cachedIgnoreUserAgentsSkills }
+      : refreshMountsState(state, event.cwd, env);
     state.cachedYieldedBundledNames = new Set<string>();
     const nativeNames = collectNativeAutoSkillNames(teaHome, event.cwd, !ignoreUserAgentsSkills, env);
     const skillPaths: string[] = [];

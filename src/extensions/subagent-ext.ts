@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { formatAgentCatalogSection, formatModelRef } from "../core/agent-cards.js";
-import type { SubagentCapability } from "../core/config-layers.js";
+import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
+import { type SubagentCapability, resolveTeaHome } from "../core/config-layers.js";
 import {
   HARD_MAX_PARALLEL_SUBAGENT_TASKS,
   type ParallelReadonlySubagentsResult,
@@ -287,10 +288,10 @@ async function executeParallelReadonlySubagents(args: {
 function injectMountedAgentCatalog(
   systemPromptOptions: { sections?: Record<string, string> } | undefined,
   ctx: ExtensionContext,
-  env: NodeJS.ProcessEnv,
+  loadCachedRuntime: (cwd: string) => ReturnType<typeof loadSubagentRuntimeContext>,
   completionCache: SubagentCompletionCache,
 ): void {
-  const { effective, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
+  const { effective, mounted } = loadCachedRuntime(ctx.cwd);
   const overrides = readSessionSubagentOverrides(ctx);
   refreshCompletionCache(completionCache, mounted.agents, ctx.modelRegistry);
   syncSubagentOverridesStatus(ctx, overrides);
@@ -403,16 +404,28 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
   const completionCache = createCompletionCache();
   const blink = createSubagentBlinkController();
   const runtimeCache = new SessionModelRuntimeCache();
+  let cachedCatalog: { cwd: string; runtime: ReturnType<typeof loadSubagentRuntimeContext> } | null = null;
   const loadRuntime = (cwd: string) => loadSubagentRuntimeContext(cwd, env);
+  const loadSessionCatalogRuntime = (cwd: string, forceRefresh = false) => {
+    const teaHome = resolveTeaHome(env);
+    const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
+    if (!forceRefresh && cachedCatalog && cachedCatalog.cwd === cwd && cachedCatalog.runtime.effective === effective) {
+      return cachedCatalog.runtime;
+    }
+    const runtime = loadRuntime(cwd);
+    cachedCatalog = { cwd, runtime };
+    return runtime;
+  };
 
   pi.on("session_start", (_event, ctx) => {
     blink.stop();
     activeRuns.clear();
     historyStore.clear();
     runtimeCache.clear();
+    cachedCatalog = null;
     attachAgentAutocompleteProvider(ctx, completionCache);
     syncActiveSubagentsWidget(ctx, activeRuns);
-    refreshCompletionCache(completionCache, loadRuntime(ctx.cwd).mounted.agents, ctx.modelRegistry);
+    refreshCompletionCache(completionCache, loadSessionCatalogRuntime(ctx.cwd, true).mounted.agents, ctx.modelRegistry);
     syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
   });
 
@@ -421,7 +434,7 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
   });
 
   pi.on("before_agent_start", (event, ctx) => {
-    injectMountedAgentCatalog(event.systemPromptOptions, ctx, env, completionCache);
+    injectMountedAgentCatalog(event.systemPromptOptions, ctx, loadSessionCatalogRuntime, completionCache);
     return undefined;
   });
 
@@ -432,6 +445,7 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
     activeRuns.clear();
     historyStore.clear();
     runtimeCache.clear();
+    cachedCatalog = null;
     cleanupSpilledOutputs();
     completionCache.roles = [];
     completionCache.models = [];
