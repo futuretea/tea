@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { BundledExtensionsConfig, GateConfig, GateTrigger } from "./config-layers.js";
 import { resolveBundledToolCommandOverride, withBundledToolsPath } from "./config/bundled-tools.js";
 import { truncateHeadTail } from "./guard/output-truncation.js";
@@ -126,9 +129,79 @@ export class GateBypassManager {
   }
 }
 
-function preflightSingleGate(gate: GateConfig, ctx: GateRunContext, start: number): GateRunResult | null {
+function canonicalizeDirSafe(dirPath: string): string | undefined {
+  const abs = resolve(dirPath);
+  try {
+    if (!statSync(abs).isDirectory()) return undefined;
+    return realpathSync(abs);
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeForPathCompare(p: string): string {
+  return process.platform === "win32" ? p.toLowerCase() : p;
+}
+
+function buildCeilingDirSet(extraCeilings?: readonly string[]): Set<string> {
+  const ceilings = new Set<string>();
+  const base = process.platform === "win32" ? [homedir(), tmpdir()] : [homedir(), tmpdir(), "/tmp"];
+  const candidates = extraCeilings ? [...base, ...extraCeilings] : base;
+  for (const candidate of candidates) {
+    const canon = canonicalizeDirSafe(candidate);
+    if (canon) ceilings.add(normalizeForPathCompare(canon));
+  }
+  return ceilings;
+}
+
+export function resolveGateProjectRoot(
+  cwd: string,
+  options?: { ceilingDirs?: readonly string[] },
+): string {
+  const startDir = canonicalizeDirSafe(cwd);
+  if (!startDir) return resolve(cwd);
+  const ceilings = buildCeilingDirSet(options?.ceilingDirs);
+
+  let dir = startDir;
+  let guardConfigDir: string | undefined;
+  let teaConfigDir: string | undefined;
+  while (true) {
+    if (dir !== startDir && ceilings.has(normalizeForPathCompare(dir))) break;
+    if (existsSync(join(dir, ".git"))) {
+      return existsSync(join(dir, "tea-guard.yaml")) ? dir : (guardConfigDir ?? dir);
+    }
+    guardConfigDir ??= existsSync(join(dir, "tea-guard.yaml")) ? dir : undefined;
+    teaConfigDir ??= existsSync(join(dir, ".tea", "config.json")) ? dir : undefined;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return guardConfigDir ?? teaConfigDir ?? startDir;
+}
+
+export function resolveGateExecutionCwd(gate: GateConfig, cwd: string): string {
+  const startDir = canonicalizeDirSafe(cwd);
+  if (!startDir) return resolve(cwd);
+  if (gate.sourceLayer === "project" && existsSync(join(startDir, ".tea", "config.json"))) {
+    return startDir;
+  }
+  return resolveGateProjectRoot(startDir);
+}
+
+function preflightSingleGate(
+  gate: GateConfig,
+  ctx: GateRunContext,
+  execCwd: string,
+  start: number,
+): GateRunResult | null {
   if (gate.requiresTrust) {
-    const trustCheck = verifyProjectTrust(ctx.teaHome, ctx.cwd);
+    const cwdCheck = verifyProjectTrust(ctx.teaHome, ctx.cwd);
+    const startDir = canonicalizeDirSafe(ctx.cwd) ?? resolve(ctx.cwd);
+    const sameDir = normalizeForPathCompare(execCwd) === normalizeForPathCompare(startDir);
+    const trustCheck =
+      cwdCheck.status !== "trusted" || sameDir
+        ? cwdCheck
+        : verifyProjectTrust(ctx.teaHome, execCwd);
     if (trustCheck.status !== "trusted") {
       return {
         gateId: gate.id,
@@ -340,7 +413,8 @@ function spawnGateProcess(
 
 export async function runSingleGate(gate: GateConfig, ctx: GateRunContext): Promise<GateRunResult> {
   const start = Date.now();
-  const blocked = preflightSingleGate(gate, ctx, start);
+  const execCwd = resolveGateExecutionCwd(gate, ctx.cwd);
+  const blocked = preflightSingleGate(gate, ctx, execCwd, start);
   if (blocked) return blocked;
   if (ctx.signal?.aborted) {
     return buildGateTerminalResult(gate.id, "aborted", `Gate '${gate.id}' cancelled before execution.`, "", start);
@@ -350,7 +424,7 @@ export async function runSingleGate(gate: GateConfig, ctx: GateRunContext): Prom
   const bin = resolveBundledToolCommandOverride(gate.command[0]!, ctx.env ?? process.env);
   const args = gate.command.slice(1);
   const timeoutMs = gate.timeoutMs > 0 ? gate.timeoutMs : 60_000;
-  return await spawnGateProcess(gate, bin, args, ctx, timeoutMs, start);
+  return await spawnGateProcess(gate, bin, args, { ...ctx, cwd: execCwd }, timeoutMs, start);
 }
 
 export async function runGatesForTrigger(

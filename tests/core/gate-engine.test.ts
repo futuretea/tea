@@ -7,6 +7,7 @@ import type { GateConfig } from "../../src/core/config-layers.js";
 import {
   type GateBypassAuditRecord,
   GateBypassManager,
+  resolveGateProjectRoot,
   runGatesForTrigger,
   runSingleGate,
 } from "../../src/core/gate-engine.js";
@@ -389,5 +390,118 @@ describe("external gate CLI engine and single-use audited bypass", () => {
     expect(abortedSuite.bypassed).toBe(false);
     expect(mgr.getActive()).not.toBeNull();
     expect(afterAbortIds).toEqual([]);
+  });
+
+  it("resolves gate cwd to the canonical project root with symlink, monorepo, ceiling, file-path, and dual-trust safety", async () => {
+    const teaHome = makeTempDir("tea-gate-root-home-");
+    const repo = makeTempDir("tea-gate-root-repo-");
+    const subDir = join(repo, "packages", "app", "src");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(join(repo, "tea-guard.yaml"), "version: 1\n", "utf8");
+    // When repo root owns tea-guard.yaml, root wins over a nested tea-guard.yaml
+    writeFileSync(join(repo, "packages", "tea-guard.yaml"), "version: 1\n", "utf8");
+
+    expect(resolveGateProjectRoot(subDir)).toBe(realpathSync(repo));
+
+    // Monorepo without root tea-guard.yaml keeps the nested package's tea-guard.yaml
+    const mono = makeTempDir("tea-gate-mono-");
+    const monoSvc = join(mono, "packages", "service-a");
+    const monoSvcSrc = join(monoSvc, "src");
+    mkdirSync(join(mono, ".git"), { recursive: true });
+    mkdirSync(monoSvcSrc, { recursive: true });
+    writeFileSync(join(monoSvc, "tea-guard.yaml"), "version: 1\n", "utf8");
+    expect(resolveGateProjectRoot(monoSvcSrc)).toBe(realpathSync(monoSvc));
+
+    // Worktree-style .git file resolves to canonical repo root
+    const worktree = makeTempDir("tea-gate-worktree-");
+    const wtSub = join(worktree, "nested", "dir");
+    mkdirSync(wtSub, { recursive: true });
+    writeFileSync(join(worktree, ".git"), "gitdir: /tmp/fake-gitdir\n", "utf8");
+    expect(resolveGateProjectRoot(wtSub)).toBe(realpathSync(worktree));
+
+    // Symlink to nested repo subdir resolves to the target repo's canonical root (not the link's parent)
+    const linkHost = makeTempDir("tea-gate-link-host-");
+    const linkToSub = join(linkHost, "app-link");
+    symlinkSync(subDir, linkToSub);
+    expect(resolveGateProjectRoot(linkToSub)).toBe(realpathSync(repo));
+
+    // Symlink inside repo A pointing to a standalone non-git dir does NOT escape into repo A
+    const standalone = makeTempDir("tea-gate-standalone-");
+    const linkInsideRepo = join(repo, "external-link");
+    symlinkSync(standalone, linkInsideRepo);
+    expect(resolveGateProjectRoot(linkInsideRepo)).toBe(realpathSync(standalone));
+
+    // Regular file path does not climb into its parent directory
+    const regularFile = join(repo, "README.md");
+    writeFileSync(regularFile, "# readme\n", "utf8");
+    expect(resolveGateProjectRoot(regularFile)).toBe(regularFile);
+
+    // Non-git directory falls back to ancestor with tea-guard.yaml, but never escapes into a ceiling dir
+    const ceiling = makeTempDir("tea-gate-ceiling-");
+    writeFileSync(join(ceiling, "tea-guard.yaml"), "version: 1\n", "utf8");
+    mkdirSync(join(ceiling, ".git"), { recursive: true });
+    const nonGit = join(ceiling, "workspace");
+    const nonGitSub = join(nonGit, "deep", "pkg");
+    mkdirSync(nonGitSub, { recursive: true });
+    expect(resolveGateProjectRoot(nonGitSub, { ceilingDirs: [ceiling] })).toBe(realpathSync(nonGitSub));
+    writeFileSync(join(nonGit, "tea-guard.yaml"), "version: 1\n", "utf8");
+    expect(resolveGateProjectRoot(nonGitSub, { ceilingDirs: [ceiling] })).toBe(realpathSync(nonGit));
+
+    // Spawning default/global gate from a nested subdir executes with cwd === project root
+    const cwdScript = join(repo, "print-cwd.mjs");
+    writeFileSync(cwdScript, `process.stdout.write(process.cwd()); process.exit(0);\n`, "utf8");
+    const defaultGate: GateConfig = {
+      id: "tea-guard",
+      command: [process.execPath, cwdScript],
+      triggers: ["before_settle"],
+      timeoutMs: 3000,
+      enabled: true,
+      onMissing: "warn",
+      sourceLayer: "default",
+      requiresTrust: false,
+    };
+    const subRun = await runSingleGate(defaultGate, { teaHome, cwd: subDir, trigger: "before_settle" });
+    expect(subRun.status).toBe("passed");
+    expect(realpathSync(subRun.output.trim())).toBe(realpathSync(repo));
+
+    // Project-layer gate defined in subDir/.tea/config.json keeps subDir as cwd
+    mkdirSync(join(subDir, ".tea"), { recursive: true });
+    writeFileSync(join(subDir, ".tea", "config.json"), JSON.stringify({ gates: [] }), "utf8");
+    const projectGate: GateConfig = {
+      id: "sub-project-gate",
+      command: [process.execPath, cwdScript],
+      triggers: ["manual"],
+      timeoutMs: 3000,
+      enabled: true,
+      onMissing: "block",
+      sourceLayer: "project",
+      requiresTrust: true,
+    };
+    approveProjectTrust(teaHome, repo);
+    const subProjectRun = await runSingleGate(projectGate, { teaHome, cwd: subDir, trigger: "manual" });
+    expect(subProjectRun.status).toBe("passed");
+    expect(realpathSync(subProjectRun.output.trim())).toBe(realpathSync(subDir));
+
+    // Revoking subDir under a trusted repo root fails closed
+    rmSync(join(subDir, ".tea"), { recursive: true, force: true });
+    revokeProjectTrust(teaHome, subDir);
+    const revokedRun = await runSingleGate(projectGate, { teaHome, cwd: subDir, trigger: "manual" });
+    expect(revokedRun.status).toBe("untrusted_block");
+    expect(revokedRun.blocked).toBe(true);
+
+    // Trusting only subDir while ancestor execCwd (repo) is untrusted also fails closed without spawning
+    const markerFile = join(repo, "should-not-run.txt");
+    const markerScript = join(repo, "write-marker.mjs");
+    writeFileSync(markerScript, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(markerFile)}, "ran");\n`, "utf8");
+    const teaHomeSubOnly = makeTempDir("tea-gate-subonly-home-");
+    approveProjectTrust(teaHomeSubOnly, subDir);
+    const subOnlyRun = await runSingleGate(
+      { ...projectGate, command: [process.execPath, markerScript] },
+      { teaHome: teaHomeSubOnly, cwd: subDir, trigger: "manual" },
+    );
+    expect(subOnlyRun.status).toBe("untrusted_block");
+    expect(subOnlyRun.blocked).toBe(true);
+    expect(existsSync(markerFile)).toBe(false);
   });
 });

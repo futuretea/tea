@@ -16,6 +16,7 @@ import {
   resolveBundledToolCommandOverride,
   withBundledToolsPath,
 } from "../core/config/bundled-tools.js";
+import { resolveGateExecutionCwd } from "../core/gate-engine.js";
 import { type SkillBudgetReport, resolveExternalMounts } from "../core/mounts.js";
 import { listTrustedProjects, verifyProjectTrust } from "../core/trust-ledger.js";
 import { hasConfiguredAuthFile } from "./init.js";
@@ -104,14 +105,17 @@ function buildGateReports(
   const projectTrustStatus = gates.some((g) => g.requiresTrust)
     ? verifyProjectTrust(teaHome, cwd).status
     : undefined;
-  return gates.map((gate) => ({
-    id: gate.id,
-    enabled: gate.enabled,
-    onMissing: gate.onMissing,
-    requiresTrust: gate.requiresTrust,
-    trustStatus: gate.requiresTrust ? projectTrustStatus : undefined,
-    binaryFound: probeBinaryOnPath(resolveBundledToolCommandOverride(gate.command[0] ?? "", env), cwd, env),
-  }));
+  return gates.map((gate) => {
+    const execCwd = resolveGateExecutionCwd(gate, cwd);
+    return {
+      id: gate.id,
+      enabled: gate.enabled,
+      onMissing: gate.onMissing,
+      requiresTrust: gate.requiresTrust,
+      trustStatus: gate.requiresTrust ? projectTrustStatus : undefined,
+      binaryFound: probeBinaryOnPath(resolveBundledToolCommandOverride(gate.command[0] ?? "", env), execCwd, env),
+    };
+  });
 }
 
 function collectBlockingIssues(args: {
