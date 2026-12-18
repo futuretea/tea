@@ -115,6 +115,7 @@ describe("tui-footer core", () => {
         usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
         tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
         extensionStatuses: new Map([["status", COLOR_THEME.fg("accent", status)]]),
+        layout: "detailed",
       }, COLOR_THEME);
       expect(stripAnsi(lines[0]!)).toContain(sessionName);
       expect(visibleWidth(lines[0]!)).toBe(width);
@@ -137,11 +138,60 @@ describe("tui-footer core", () => {
       contextUsage: { percent: 95, tokens: 190000, contextWindow: 200000 },
       tokenRate: { active: true, tokensPerSec: 90, estimated: false, ttftMs: 20 },
       extensionStatuses: new Map([["plan-mode", "PLAN mode: verify the changes with a long title"], ["tea-readonly", "[READONLY]"]]),
+      layout: "detailed",
     }, COLOR_THEME);
     expect.soft(stripAnsi(lines[1]!)).toContain("95%");
     expect.soft(stripAnsi(lines[1]!)).not.toContain("…");
     expect.soft(stripAnsi(lines[2]!)).toContain("[READONLY]");
     for (const line of lines) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(width);
+  });
+
+  it("renders minimal 1-line footer by default with clean alignment, no idle clutter, and live streaming tok/s", () => {
+    const idleLines = renderTeaFooterLines(
+      {
+        width: 96,
+        cwd: "/Users/dev/futuretea/tea",
+        homeDir: "/Users/dev",
+        gitBranch: "main",
+        modelId: "claude-sonnet-4-5",
+        modelSupportsReasoning: true,
+        thinkingLevel: "high",
+        usageTotals: { input: 12400, output: 3100, cacheRead: 45000, cacheWrite: 0, cost: 0.042, latestCacheHitRate: 88 },
+        contextUsage: { tokens: 84600, contextWindow: 200000, percent: 42.3 },
+        tokenRate: { active: false, tokensPerSec: 52.1, estimated: false, ttftMs: 300 },
+        extensionStatuses: new Map(),
+      },
+      COLOR_THEME,
+    );
+    expect(idleLines).toHaveLength(1);
+    const plainIdle = stripAnsi(idleLines[0]!);
+    expect(plainIdle.startsWith(" tea │ main")).toBe(true);
+    expect(plainIdle.endsWith("claude-sonnet-4-5 · high │ 42% ctx ")).toBe(true);
+    expect(plainIdle).not.toContain("tok/s");
+    expect(plainIdle).not.toContain("$0.042");
+    expect(measureVisibleWidth(idleLines[0]!)).toBe(96);
+
+    // Streaming shows live tok/s; unknown context omits "ctx ?" clutter
+    const streamingLines = renderTeaFooterLines(
+      {
+        width: 96,
+        cwd: "/Users/dev/futuretea/tea",
+        homeDir: "/Users/dev",
+        gitBranch: "main",
+        modelId: "claude-sonnet-4-5",
+        modelSupportsReasoning: true,
+        thinkingLevel: "high",
+        usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        contextUsage: { tokens: null, contextWindow: 200000, percent: null },
+        tokenRate: { active: true, tokensPerSec: 84.2, estimated: false, ttftMs: 200 },
+        extensionStatuses: new Map([["tea-readonly", "[READONLY]"]]),
+      },
+      COLOR_THEME,
+    );
+    const plainStream = stripAnsi(streamingLines[0]!);
+    expect(plainStream).toContain("[READONLY]");
+    expect(plainStream).toContain("84.2 tok/s");
+    expect(plainStream).not.toContain("ctx ?");
   });
 
   it("renders color-coded context bar, live tok/s, model/thinking, and extension statuses without ever exceeding width", () => {
@@ -167,6 +217,7 @@ describe("tui-footer core", () => {
         contextUsage: { tokens: 84600, contextWindow: 200000, percent: 42.3 },
         tokenRate: { active: true, tokensPerSec: 84.2, estimated: false, ttftMs: 420 },
         extensionStatuses: statuses,
+        layout: "detailed",
       },
       COLOR_THEME,
     );
@@ -198,6 +249,7 @@ describe("tui-footer core", () => {
         contextUsage: { tokens: 150000, contextWindow: 200000, percent: 75 },
         tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
         extensionStatuses: new Map(),
+        layout: "detailed",
       },
       COLOR_THEME,
     );
@@ -213,6 +265,7 @@ describe("tui-footer core", () => {
         contextUsage: { tokens: 190000, contextWindow: 200000, percent: 95 },
         tokenRate: { active: false, tokensPerSec: 125.4, estimated: true, ttftMs: null },
         extensionStatuses: new Map(),
+        layout: "detailed",
       },
       COLOR_THEME,
     );
@@ -229,6 +282,7 @@ describe("tui-footer core", () => {
         contextUsage: { tokens: 14_000, contextWindow: 1_000_000, percent: 1.4 },
         tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
         extensionStatuses: new Map(),
+        layout: "detailed",
       },
       COLOR_THEME,
     );
@@ -249,6 +303,7 @@ describe("tui-footer core", () => {
         contextUsage: { tokens: 10000, contextWindow: 200000, percent: 5 },
         tokenRate: { active: true, tokensPerSec: 8.4, estimated: false, ttftMs: 200 },
         extensionStatuses: new Map(),
+        layout: "detailed",
       },
       COLOR_THEME,
     );
@@ -267,6 +322,7 @@ describe("tui-footer core", () => {
           contextUsage: { tokens: 80000, contextWindow: 200000, percent: 40 },
           tokenRate: { active: true, tokensPerSec: 8.4, estimated: false, ttftMs: 100 },
           extensionStatuses: new Map(),
+          layout: "detailed",
         },
         COLOR_THEME,
       )[1] ?? "",
@@ -281,6 +337,7 @@ describe("tui-footer core", () => {
           contextUsage: { tokens: 80000, contextWindow: 200000, percent: 40 },
           tokenRate: { active: true, tokensPerSec: 125.4, estimated: true, ttftMs: 100 },
           extensionStatuses: new Map(),
+          layout: "detailed",
         },
         COLOR_THEME,
       )[1] ?? "",
@@ -299,6 +356,7 @@ describe("tui-footer core", () => {
           contextUsage: { tokens: 188000, contextWindow: 200000, percent: 94 },
           tokenRate: { active: true, tokensPerSec: 125.4, estimated: true, ttftMs: 410 },
           extensionStatuses: new Map(),
+          layout: "detailed",
         },
         COLOR_THEME,
       )[1] ?? "",
@@ -315,6 +373,7 @@ describe("tui-footer core", () => {
         contextUsage: { tokens: null, contextWindow: 200000, percent: null },
         tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
         extensionStatuses: new Map(),
+        layout: "detailed",
       },
       COLOR_THEME,
     );

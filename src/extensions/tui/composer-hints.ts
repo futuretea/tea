@@ -26,7 +26,7 @@ export const COMPOSER_TIP_ROTATE_MS = 30_000;
 export const COMPOSER_IDLE_TIPS: readonly string[] = [
   "Tip: /btw asks a quick side question without leaving this turn",
   "Tip: /tools toggles compact bullet timeline or verbose previews",
-  "Tip: /footer compact switches to a single-line status bar",
+  "Tip: /footer detailed shows token usage, cache hit rate, and cost",
   "Tip: /readonly enables read-only guardrail mode for safe exploration",
   "Tip: /subagent runs isolated role-capable subagents",
   "Tip: /plan drafts a structured plan before editing files",

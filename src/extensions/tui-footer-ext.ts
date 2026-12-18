@@ -19,7 +19,7 @@ const FOOTER_MODE_ENTRY_TYPE = "tea-footer-mode";
 function restoreFooterSettings(ctx: ExtensionContext): { enabled: boolean; layout: FooterLayoutMode } {
   const data = findLatestBranchCustomEntryData<{ enabled?: unknown; layout?: unknown }>(ctx, [FOOTER_MODE_ENTRY_TYPE]);
   const enabled = typeof data?.enabled === "boolean" ? data.enabled : true;
-  const layout: FooterLayoutMode = data?.layout === "compact" ? "compact" : "default";
+  const layout: FooterLayoutMode = data?.layout === "detailed" ? "detailed" : "compact";
   return { enabled, layout };
 }
 
@@ -196,22 +196,23 @@ function handleFooterCommand(pi: ExtensionAPI, state: FooterControllerState, arg
     );
     return;
   }
-  if (sub === "compact" || sub === "default") {
+  if (sub === "compact" || sub === "default" || sub === "detailed") {
+    const nextLayout: FooterLayoutMode = sub === "detailed" ? "detailed" : "compact";
     state.enabled = true;
-    state.layout = sub;
+    state.layout = nextLayout;
     pi.appendEntry(FOOTER_MODE_ENTRY_TYPE, { enabled: state.enabled, layout: state.layout });
     applyFooterInstall(pi, state, ctx);
     scheduleFooterRender(state, true);
     ctx.ui.notify(
-      sub === "compact"
-        ? "Tea TUI footer switched to compact (single-line) layout."
-        : "Tea TUI footer switched to default (2-line) layout.",
+      nextLayout === "detailed"
+        ? "Tea TUI footer switched to detailed (2-line telemetry) layout."
+        : "Tea TUI footer switched to compact (single-line) layout.",
       "info",
     );
     return;
   }
   if (sub !== "" && sub !== "on" && sub !== "off") {
-    ctx.ui.notify("Usage: /footer [on|off|compact|default|status]", "warning");
+    ctx.ui.notify("Usage: /footer [compact|detailed|on|off|status]", "warning");
     return;
   }
   state.enabled = sub === "on" ? true : sub === "off" ? false : !state.enabled;
@@ -288,7 +289,7 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
   const state: FooterControllerState = {
     rateTracker: new TokenRateTracker(),
     enabled: true,
-    layout: "default",
+    layout: "compact",
     activeCtx: null,
     requestRender: null,
     throttleTimer: null,
@@ -326,13 +327,13 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
   wireFooterStreamEvents(pi, state);
 
   pi.registerCommand("footer", {
-    description: "Toggle Tea custom TUI footer or layout: /footer [on|off|compact|default|status]",
+    description: "Toggle Tea custom TUI footer or layout: /footer [compact|detailed|on|off|status]",
     getArgumentCompletions(prefix) {
       if (prefix.includes(" ")) return null;
       const needle = prefix.trim().toLowerCase();
       const opts = [
-        { value: "compact", label: "compact", description: "Single-line priority-shrinking status bar" },
-        { value: "default", label: "default", description: "Two-line status bar with token stats and tok/s" },
+        { value: "compact", label: "compact", description: "Clean single-line status bar (default)" },
+        { value: "detailed", label: "detailed", description: "Two-line telemetry bar with tokens, cache, and cost" },
         { value: "on", label: "on", description: "Enable Tea custom footer" },
         { value: "off", label: "off", description: "Restore Pi built-in footer" },
         { value: "status", label: "status", description: "Show current footer state" },

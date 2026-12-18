@@ -1139,26 +1139,48 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       },
       ctx,
     );
+    // Default layout is clean single-line compact: shows workspace, branch, safety badge, model, live tok/s, and % ctx
     const streamingLines = component.render(100);
     expect(renderRequests).toBeGreaterThanOrEqual(1);
-    expect(streamingLines[0]).toContain("(main)");
+    expect(streamingLines).toHaveLength(1);
+    expect(streamingLines[0]).toContain("main");
     expect(streamingLines[0]).toContain("test-model");
-    expect(streamingLines[1]).toMatch(/\d+(?:\.\d+)?\s+tok\/s/);
-    expect(streamingLines[1]).not.toContain("-- tok/s");
-    expect(streamingLines[1]).not.toContain("... tok/s");
-    expect(streamingLines[1]).toContain("40% (80k/200k)");
-    expect(streamingLines[2]).toContain("[READONLY]");
+    expect(streamingLines[0]).toMatch(/\d+(?:\.\d+)?\s+tok\/s/);
+    expect(streamingLines[0]).toContain("40% ctx");
+    expect(streamingLines[0]).toContain("[READONLY]");
 
     await harness.emit(
       "message_end",
       { type: "message_end", message: { role: "assistant", usage: { output: 80 } } },
       ctx,
     );
-    const settledLines = component.render(100);
+    // Settled compact layout drops tok/s clutter when idle
+    const settledCompact = component.render(100);
+    expect(settledCompact).toHaveLength(1);
+    expect(settledCompact[0]).not.toContain("tok/s");
+
+    // Switching to /footer detailed reveals 2-line telemetry + settled tok/s + status row
+    await harness.runCommand("footer", "detailed", ctx);
+    const detailedFactory = harness.footerFactories[harness.footerFactories.length - 1]!;
+    const detailedComp = detailedFactory(
+      { requestRender: () => { renderRequests += 1; } },
+      { fg: (_c: string, s: string) => s, bold: (s: string) => s },
+      {
+        getGitBranch: () => "main",
+        getExtensionStatuses: () => new Map([["tea-readonly", "[READONLY]"]]),
+        getAvailableProviderCount: () => 2,
+        onBranchChange: () => () => {},
+      },
+    );
+    const settledLines = detailedComp.render(100);
+    expect(settledLines[0]).toContain("(main)");
     expect(settledLines[1]).toMatch(/\d+(?:\.\d+)?\s+tok\/s/);
     expect(settledLines[1]).not.toContain("-- tok/s");
     expect(settledLines[1]).not.toContain("... tok/s");
     expect(settledLines[1]).not.toContain("~");
+    expect(settledLines[1]).toContain("40% (80k/200k)");
+    expect(settledLines[2]).toContain("[READONLY]");
+    detailedComp.dispose?.();
 
     // /footer off persists across simulated /reload (session_start entry replay)
     component.dispose?.();

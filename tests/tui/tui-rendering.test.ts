@@ -95,6 +95,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
           contextUsage: { tokens: 45_000, contextWindow: 200_000, percent: 22.5 },
           tokenRate: { active: false, tokensPerSec: 64.2, estimated: false, ttftMs: 420 },
           extensionStatuses: new Map([["tea-readonly", "[READONLY]"]]),
+          layout: "detailed",
         },
         ANSI_THEME,
       );

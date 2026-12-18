@@ -2,7 +2,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { hyperlink, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-export type FooterLayoutMode = "default" | "compact";
+export type FooterLayoutMode = "compact" | "detailed";
 
 export type FooterThemeColor =
   | "accent"
@@ -453,50 +453,72 @@ function formatPriorityStatuses(extensionStatuses: ReadonlyMap<string, string>, 
     .join("  ");
 }
 
-function formatCompactContextSegment(contextUsage: FooterContextUsage | undefined, theme: FooterThemeAdapter, width: number): string {
-  if (width >= 92) return formatContextBar(contextUsage, theme, 6, true);
-  if (width >= 68) return formatContextBar(contextUsage, theme, 4, true);
+function formatMinimalContextSegment(contextUsage: FooterContextUsage | undefined, theme: FooterThemeAdapter): string {
   const percent = contextUsage?.percent;
-  if (percent === null || percent === undefined || !Number.isFinite(percent)) return theme.fg("dim", "ctx ?");
+  if (percent === null || percent === undefined || !Number.isFinite(percent)) return "";
   const clamped = Math.max(0, Math.min(100, percent));
-  const color: FooterThemeColor = clamped >= 90 ? "error" : clamped >= 70 ? "warning" : "muted";
-  return `${theme.fg("dim", "ctx")} ${theme.fg(color, formatContextPercent(clamped).trim())}`;
+  const pct = formatContextPercent(clamped).trim();
+  if (clamped >= 90) return theme.bold(theme.fg("error", `${pct} ctx`));
+  if (clamped >= 70) return theme.fg("warning", `${pct} ctx`);
+  return `${theme.fg("muted", pct)} ${theme.fg("dim", "ctx")}`;
+}
+
+function formatLiveRateOnly(rate: TokenRateSnapshot, theme: FooterThemeAdapter): string {
+  if (!rate.active || rate.tokensPerSec === null || !Number.isFinite(rate.tokensPerSec)) return "";
+  const numeric = rate.tokensPerSec >= 99.95 ? Math.round(rate.tokensPerSec).toString() : rate.tokensPerSec.toFixed(1);
+  return theme.fg("accent", `${rate.estimated ? "~" : ""}${numeric} tok/s`);
+}
+
+function extractWorkspaceLeaf(cwd: string, homeDir?: string): string {
+  const formatted = formatFooterCwd(cwd, homeDir);
+  if (formatted === "~" || formatted === "/" || formatted === "\\") return formatted;
+  const trimmed = formatted.replace(/[\\/]+$/, "");
+  const slashIdx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return slashIdx >= 0 && slashIdx < trimmed.length - 1 ? trimmed.slice(slashIdx + 1) : trimmed;
+}
+
+function buildCompactRight(input: TeaFooterRenderInput, innerWidth: number, divider: string, theme: FooterThemeAdapter): string {
+  const modelPart = formatModelRight(input, theme);
+  const ratePart = formatLiveRateOnly(input.tokenRate, theme);
+  const ctxPart = formatMinimalContextSegment(input.contextUsage, theme);
+  const candidates = [
+    ratePart && ctxPart ? `${modelPart}${divider}${ratePart}${divider}${ctxPart}` : "",
+    ctxPart ? `${modelPart}${divider}${ctxPart}` : "",
+    ratePart ? `${modelPart}${divider}${ratePart}` : "",
+    modelPart,
+  ].filter(Boolean);
+  return candidates.find((c) => measureVisibleWidth(c) + 10 <= innerWidth) ?? modelPart;
 }
 
 function renderCompactFooterRow(input: TeaFooterRenderInput, width: number, theme: FooterThemeAdapter): string {
+  const padX = width >= 16 ? 1 : 0;
+  const innerWidth = Math.max(1, width - padX * 2);
   const divider = theme.fg("dim", " │ ");
-  const modelPart = formatModelRight(input, theme);
-  const ctxPart = formatCompactContextSegment(input.contextUsage, theme, width);
-  const rightCandidate = `${modelPart}${divider}${ctxPart}`;
-  const right = measureVisibleWidth(rightCandidate) + 10 <= width ? rightCandidate : modelPart;
-  const leftBudget = Math.max(1, width - measureVisibleWidth(right) - 2);
+  const right = buildCompactRight(input, innerWidth, divider, theme);
+  const leftBudget = Math.max(1, innerWidth - measureVisibleWidth(right) - 2);
 
+  const leafRaw = extractWorkspaceLeaf(input.cwd, input.homeDir);
+  const styledLeaf = maybeHyperlinkCwd(theme.fg("text", leafRaw), input.cwd, input.enableHyperlinks);
+  const branchPart = input.gitBranch ? `${divider}${theme.fg("muted", input.gitBranch)}` : "";
   const statusText = formatPriorityStatuses(input.extensionStatuses, theme);
-  const cwdRaw = formatFooterCwd(input.cwd, input.homeDir);
-  const leafCwd = truncatePathPreservingLeaf(cwdRaw, Math.max(6, Math.min(28, leftBudget)));
-  const styledCwd = maybeHyperlinkCwd(stylePathSegments(leafCwd, theme), input.cwd, input.enableHyperlinks);
-  const slashIdx = Math.max(cwdRaw.lastIndexOf("/"), cwdRaw.lastIndexOf("\\"));
-  const leafOnlyRaw = slashIdx >= 0 && slashIdx < cwdRaw.length - 1 ? cwdRaw.slice(slashIdx + 1) : cwdRaw;
-  const styledLeafOnly = maybeHyperlinkCwd(theme.fg("text", leafOnlyRaw), input.cwd, input.enableHyperlinks);
-  const branchPart = input.gitBranch ? ` ${theme.fg("accent", `(${input.gitBranch})`)}` : "";
 
-  // Preserve safety status badges ([READONLY], [GIT-ALLOW], [GATE-BYPASS]) ahead of branch or long path prefixes.
+  // Preserve safety status badges ([READONLY], [GIT-ALLOW], [GATE-BYPASS]) ahead of branch or workspace name.
   const candidates = statusText
     ? [
-        `${styledCwd}${branchPart}${divider}${statusText}`,
-        `${styledCwd}${divider}${statusText}`,
-        `${styledLeafOnly}${divider}${statusText}`,
+        `${styledLeaf}${branchPart}${divider}${statusText}`,
+        `${styledLeaf}${divider}${statusText}`,
         statusText,
       ]
-    : [`${styledCwd}${branchPart}`, styledCwd];
-  const fallback = statusText ? truncateAnsiToWidth(statusText, leftBudget) : truncateAnsiToWidth(styledCwd, leftBudget);
+    : [`${styledLeaf}${branchPart}`, styledLeaf];
+  const fallback = statusText ? truncateAnsiToWidth(statusText, leftBudget) : truncateAnsiToWidth(styledLeaf, leftBudget);
   const left = candidates.find((c) => measureVisibleWidth(c) <= leftBudget) ?? fallback;
-  return alignLeftRight(left, right, width);
+  const aligned = alignLeftRight(left, right, innerWidth);
+  return padX > 0 ? ` ${aligned} ` : aligned;
 }
 
 export function renderTeaFooterLines(input: TeaFooterRenderInput, theme: FooterThemeAdapter): string[] {
   const width = Math.max(1, Math.floor(input.width));
-  if (input.layout === "compact") {
+  if (input.layout !== "detailed") {
     return [renderCompactFooterRow(input, width, theme)];
   }
   const sepPipe = theme.fg("dim", "  ");
