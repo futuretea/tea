@@ -109,7 +109,7 @@ it.each([
   ui.input("draft");
   ui.input(width);
   await Promise.resolve();
-  expect.soft(ui.screen()).not.toContain("┌");
+  expect.soft(ui.screen()).not.toContain("╭");
   ui.input(focus);
   expect.soft(ui.visible()).toBe(false);
   ui.toggle();

@@ -18,6 +18,7 @@ import {
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 
 const MIN_GUTTER_RENDER_WIDTH = 8;
+const MIN_BORDER_INSET_WIDTH = 6;
 export const TURN_HEADER_ENTRY_TYPE = "tea-turn-header";
 
 export interface TeaTurnHeaderData {
@@ -60,7 +61,10 @@ export function wrapPlainLineToWidth(line: string, maxWidth: number, preserveSpa
 
 export function formatTurnHeaderLines(text: string, width: number, theme: PromptUiTheme): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
-  const rule = theme.fg("dim", "─".repeat(safeWidth));
+  const inset = safeWidth >= MIN_BORDER_INSET_WIDTH ? 1 : 0;
+  const ruleWidth = Math.max(1, safeWidth - inset * 2);
+  const pad = inset > 0 ? " " : "";
+  const rule = `${pad}${theme.fg("borderMuted", "╌".repeat(ruleWidth))}${pad}`;
   const glyph = theme.bold(theme.fg("accent", ">"));
   const contentWidth = Math.max(4, safeWidth - 3);
   const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -145,6 +149,18 @@ function indexTurnHeaders(session: ExtensionContext["sessionManager"]) {
   return { leaf: session.getLeafId?.(), paired: state.paired, skillBodies: state.skillBodies };
 }
 
+function formatHairlineEndcaps(text: string, innerWidth: number, callIndex: number): string {
+  let out = text;
+  if (callIndex === 0 && out.startsWith("─")) {
+    out = `╶${out.slice(1)}`;
+  }
+  const isFullLine = callIndex === 0 && measureVisibleWidth(out) >= innerWidth;
+  if ((isFullLine || callIndex > 0) && out.endsWith("─")) {
+    out = `${out.slice(0, -1)}╴`;
+  }
+  return out;
+}
+
 type CustomEditorConstructorArgs = ConstructorParameters<typeof CustomEditor>;
 type MouseEventArg = Parameters<CustomEditor["handleMouse"]>[0];
 type MouseEventResult = ReturnType<CustomEditor["handleMouse"]>;
@@ -189,14 +205,22 @@ export class TeaPromptEditor extends CustomEditor {
     return gutterWidth === 3 ? ` ${styled} ` : ` ${styled}`;
   }
 
-  private withIntentBorderColor<T>(fn: () => T): T {
+  private renderInsetBorder(width: number, renderInner: (innerWidth: number) => string): string {
+    const targetWidth = this.outerWidth > 0 ? this.outerWidth : width;
+    const inset = targetWidth >= MIN_BORDER_INSET_WIDTH ? 1 : 0;
+    const innerWidth = Math.max(1, targetWidth - inset * 2);
     const uiTheme = this.getUiTheme();
-    if (!uiTheme) return fn();
     const color = this.resolveCurrentChrome().borderColor;
     const prev = this.borderColor;
-    this.borderColor = (text: string) => uiTheme.fg(color, text);
+    let callIndex = 0;
+    this.borderColor = (text: string) => {
+      const styledText = inset > 0 ? formatHairlineEndcaps(text, innerWidth, callIndex) : text;
+      callIndex += 1;
+      return uiTheme ? uiTheme.fg(color, styledText) : prev(styledText);
+    };
     try {
-      return fn();
+      const rendered = renderInner(innerWidth);
+      return inset > 0 ? ` ${rendered} ` : rendered;
     } finally {
       this.borderColor = prev;
     }
@@ -204,13 +228,11 @@ export class TeaPromptEditor extends CustomEditor {
 
   protected override renderTopBorder(width: number, hiddenLineCount: number): string {
     this.lastHiddenTop = hiddenLineCount;
-    const targetWidth = this.outerWidth > 0 ? this.outerWidth : width;
-    return this.withIntentBorderColor(() => super.renderTopBorder(targetWidth, hiddenLineCount));
+    return this.renderInsetBorder(width, (innerWidth) => super.renderTopBorder(innerWidth, hiddenLineCount));
   }
 
   protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
-    const targetWidth = this.outerWidth > 0 ? this.outerWidth : width;
-    const rendered = this.withIntentBorderColor(() => super.renderBottomBorder(targetWidth, hiddenLineCount));
+    const rendered = this.renderInsetBorder(width, (innerWidth) => super.renderBottomBorder(innerWidth, hiddenLineCount));
     this.lastBottomBorder = rendered;
     return rendered;
   }

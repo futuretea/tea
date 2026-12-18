@@ -17,6 +17,7 @@ import {
   renderTeaFooterLines,
 } from "../../src/core/tui-footer.js";
 import { TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
+import { TeaPromptEditor, formatTurnHeaderLines } from "../../src/extensions/prompt-editor-ext.js";
 import {
   type ToolGroupNode,
   formatCompactThinkingLine,
@@ -261,6 +262,8 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       expect(rendered.wrappedRows).toEqual([]);
       expect(rendered.rows.length).toBe(lines.length);
       const joined = rendered.rows.join("\n");
+      expect(joined).toContain("╭");
+      expect(joined).toContain("╰");
       expect(joined).toContain("BTW · read-only");
       expect(joined).toContain("Guardrails are fail-closed");
       expect(joined).toContain("const ok = true;");
@@ -455,6 +458,41 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     const tight80Rendered = await renderInVirtualTerminal(tight80, { cols: 80 });
     expect(tight80Rendered.wrappedRows).toEqual([]);
     expect(tight80Rendered.rows[0]).toContain("[READONLY]");
+
+    // Inset hairline borders on TeaPromptEditor (idle + embedded working status) and dashed turn dividers render cleanly without wrapping
+    const fakeEditorTui = { terminal: { rows: 30, columns: 80 }, requestRender: () => {} };
+    const fakeEditorTheme = {
+      borderColor: (s: string) => s,
+      selectList: {
+        selectedPrefix: (s: string) => s,
+        selectedText: (s: string) => s,
+        description: (s: string) => s,
+        scrollInfo: (s: string) => s,
+        noMatch: (s: string) => s,
+      },
+    };
+    const promptEditor = new TeaPromptEditor(
+      fakeEditorTui as never,
+      fakeEditorTheme as never,
+      { matches: () => false } as never,
+      () => ANY_ANSI_THEME,
+    );
+    promptEditor.setWorkingStatusIndicator({
+      renderInBorder: () => "⠋ Brewing · 2s",
+      renderSpinnerInBorder: () => "⠋",
+    } as never);
+    promptEditor.setText("check borders");
+    for (const cols of [60, 120]) {
+      const editorLines = promptEditor.render(cols);
+      const turnLines = formatTurnHeaderLines("hello turn", cols, ANY_ANSI_THEME);
+      const combined = [...turnLines, ...editorLines].map((line) => line.replace(/\x1b_[^\x07]*\x07/g, ""));
+      const rendered = await renderInVirtualTerminal(combined, { cols });
+      expect(rendered.wrappedRows).toEqual([]);
+      expect(rendered.rows[0]).toBe(` ${"╌".repeat(cols - 2)} `);
+      expect(rendered.rows[2]).toContain(" ╶─ ⠋ Brewing · 2s ");
+      expect(rendered.rows[2]).toMatch(/─╴ $/);
+      expect(rendered.rows[4]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
+    }
   });
 
   it("ships valid bundled tea-dark and tea-light themes and seeds tea-light/tea-dark default without clobbering user settings", async () => {

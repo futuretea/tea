@@ -8,7 +8,7 @@ export const COMPOSER_HINT_WIDGET_KEY = "tea-composer-hint";
 export type ComposerIntent = "empty" | "prompt" | "bash" | "command" | "skill";
 
 export interface ComposerChromeStyle {
-  readonly borderColor: "dim" | "warning" | "accent";
+  readonly borderColor: "borderMuted" | "warning" | "accent";
   readonly gutterColor: "dim" | "warning" | "accent";
   readonly modeLabel: string;
   readonly modeColor: "accent" | "warning";
@@ -80,7 +80,7 @@ export function resolveComposerChrome(intent: ComposerIntent): ComposerChromeSty
     };
   }
   return {
-    borderColor: "dim",
+    borderColor: "borderMuted",
     gutterColor: "dim",
     modeLabel: "Message",
     modeColor: "accent",

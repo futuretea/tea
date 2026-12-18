@@ -98,10 +98,10 @@ function buildOverlayMarkdownTheme(theme: BtwOverlayTheme): MarkdownTheme {
     linkUrl: (t) => theme.fg("dim", t),
     code: (t) => theme.fg("accent", t),
     codeBlock: (t) => theme.fg("muted", t),
-    codeBlockBorder: (t) => theme.fg("dim", t),
+    codeBlockBorder: (t) => theme.fg("borderMuted", t),
     quote: (t) => theme.fg("muted", t),
-    quoteBorder: (t) => theme.fg("dim", t),
-    hr: (t) => theme.fg("dim", t),
+    quoteBorder: (t) => theme.fg("borderMuted", t),
+    hr: (t) => theme.fg("borderMuted", t),
     listBullet: (t) => theme.fg("accent", t),
     bold: (t) => theme.bold(t),
     italic: (t) => t,
@@ -512,7 +512,7 @@ export class TeaBtwOverlay {
     const clipped = truncateAnsiToWidth(content, innerWidth);
     const pad = " ".repeat(Math.max(0, innerWidth - measureVisibleWidth(clipped)));
     if (borderless) return `${clipped}${pad}`;
-    const bar = this.theme.fg("dim", "│");
+    const bar = this.theme.fg("borderMuted", "│");
     return `${bar}${clipped}${pad}${bar}`;
   }
 
@@ -550,8 +550,11 @@ export class TeaBtwOverlay {
     if (compact) return [header, ...visible, input];
 
     const line = "─".repeat(innerWidth);
-    const border = (left: string, right: string) => this.theme.fg("dim", borderless ? line : `${left}${line}${right}`);
+    const borderlessRule =
+      innerWidth >= 6 ? ` ${this.theme.fg("borderMuted", `╶${"─".repeat(innerWidth - 4)}╴`)} ` : this.theme.fg("borderMuted", line);
+    const border = (left: string, right: string) =>
+      borderless ? borderlessRule : this.theme.fg("borderMuted", `${left}${line}${right}`);
     const rule = border("├", "┤");
-    return [border("┌", "┐"), header, rule, ...visible, rule, input, border("└", "┘")];
+    return [border("╭", "╮"), header, rule, ...visible, rule, input, border("╰", "╯")];
   }
 }

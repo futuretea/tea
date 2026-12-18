@@ -110,24 +110,18 @@ export function renderTeaStartupHeaderLines(
   const safeWidth = Math.max(1, Math.floor(width));
   const versionTag = theme.fg("dim", `v${snapshot.version}`);
   const workspaceLine = formatWorkspaceSummary(snapshot, theme);
-  const commandsLine = theme.fg("muted", "/effort  /tools  /subagent  /btw  /readonly  /gate  /plan  /goal");
 
   if (safeWidth < WORDMARK_MIN_WIDTH) {
     const compactBrand = `${theme.bold(theme.fg("accent", "tea"))} ${versionTag}`;
-    return [
-      truncateAnsiToWidth(` ${compactBrand}  ${workspaceLine}`, safeWidth),
-      truncateAnsiToWidth(` ${commandsLine}`, safeWidth),
-    ];
+    return [truncateAnsiToWidth(` ${compactBrand}  ${workspaceLine}`, safeWidth)];
   }
 
   const topWordmark = renderWordmarkRow(LETTER_TOP, snapshot.frameIndex, theme);
   const botWordmark = renderWordmarkRow(LETTER_BOT, snapshot.frameIndex, theme);
-  const padCol = " ".repeat(15);
 
   return [
     truncateAnsiToWidth(`${topWordmark}${versionTag}`, safeWidth),
     truncateAnsiToWidth(`${botWordmark}${workspaceLine}`, safeWidth),
-    truncateAnsiToWidth(`${padCol}${commandsLine}`, safeWidth),
   ];
 }
 

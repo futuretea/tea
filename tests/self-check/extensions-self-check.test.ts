@@ -1969,15 +1969,17 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const comp = factory({ requestRender: () => {} }, plainTheme);
     try {
       const wideLines = comp.render(90);
-      expect(wideLines).toHaveLength(3);
+      expect(wideLines).toHaveLength(2);
       expect(wideLines[0]).toContain("▀█▀ █▀▀ ▄▀█");
       expect(wideLines[1]).toContain("█  ██▄ █▀█");
-      expect(wideLines[2]).toContain("/effort");
+      expect(wideLines.join("\n")).not.toContain("/effort");
+      expect(wideLines.join("\n")).not.toContain("/goal");
 
       const narrowLines = comp.render(44);
-      expect(narrowLines).toHaveLength(2);
+      expect(narrowLines).toHaveLength(1);
       expect(narrowLines[0]).toContain("tea v");
       expect(narrowLines.join("\n")).not.toContain("▀█▀");
+      expect(narrowLines.join("\n")).not.toContain("/effort");
       for (const w of [36, 44, 52, 80, 110]) {
         const rendered = renderTeaStartupHeaderLines(
           { version: "0.2.0", cwd: "/Users/dev/project", homeDir: "/Users/dev", agentCount: 6, enabledGateCount: 1, frameIndex: 2 },
@@ -2151,16 +2153,18 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(editor?.embedWorkingStatus).toBe(true);
 
     const stripTestMarkers = (line: string): string =>
-      stripAnsi(line.replace(/\x1b_[^\x07]*\x07/g, "")).replace(/<\/?(?:b|accent|warning|dim)>/g, "");
+      stripAnsi(line.replace(/\x1b_[^\x07]*\x07/g, "")).replace(/<\/?(?:b|accent|warning|dim|borderMuted)>/g, "");
 
-    // Single-line prompt renders neutral monochrome '>' and borders with 1-col left margin and exact outer width
+    // Single-line prompt renders neutral monochrome '>' and hairline inset borders with 1-col left/right margin and exact outer width
     editor?.setText("hello world");
     const singleLines = editor?.render(40) ?? [];
     expect(singleLines).toHaveLength(3);
-    expect(singleLines[0]).toContain("<dim>");
+    expect(singleLines[0]).toContain("<borderMuted>");
+    expect(stripTestMarkers(singleLines[0] ?? "")).toBe(` ╶${"─".repeat(36)}╴ `);
     expect(singleLines[1]).toContain("<dim>></dim>");
     expect(singleLines[1]).not.toContain("<accent>");
-    expect(singleLines[2]).toContain("<dim>");
+    expect(singleLines[2]).toContain("<borderMuted>");
+    expect(stripTestMarkers(singleLines[2] ?? "")).toBe(` ╶${"─".repeat(36)}╴ `);
     expect(stripTestMarkers(singleLines[1] ?? "")).toMatch(/^ > hello world/);
     for (const line of singleLines) {
       expect(measureVisibleWidth(stripTestMarkers(line))).toBe(40);
@@ -2217,10 +2221,15 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     );
     const headerEntry = [...harness.entries].reverse().find((e) => e.customType === "tea-turn-header");
     expect(headerEntry?.data).toEqual({ text: "一起push\n第二行" });
-    const headerTheme = { fg: (c: string, s: string) => (c === "accent" ? `\x1b[36m${s}\x1b[0m` : c === "dim" ? `\x1b[2m${s}\x1b[0m` : s), bold: (s: string) => `\x1b[1m${s}\x1b[0m` };
+    const headerTheme = {
+      fg: (c: string, s: string) =>
+        c === "accent" ? `\x1b[36m${s}\x1b[0m` : c === "borderMuted" ? `\x1b[90m${s}\x1b[0m` : c === "dim" ? `\x1b[2m${s}\x1b[0m` : s,
+      bold: (s: string) => `\x1b[1m${s}\x1b[0m`,
+    };
     const headerComp = headerRenderer?.({ customType: "tea-turn-header", data: headerEntry?.data }, { expanded: false }, headerTheme);
     const headerLines = headerComp?.render(40) ?? [];
-    expect(stripAnsi(headerLines[0] ?? "")).toBe("─".repeat(40));
+    expect(headerLines[0]).toContain("\x1b[90m");
+    expect(stripAnsi(headerLines[0] ?? "")).toBe(` ${"╌".repeat(38)} `);
     expect(stripAnsi(headerLines[1] ?? "")).toBe(" > 一起push");
     expect(stripAnsi(headerLines[2] ?? "")).toBe("   第二行");
 
@@ -2420,7 +2429,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const turn2Lines = overlay.render(76).map((l) => stripAnsi(l));
     const q2Idx = turn2Lines.findIndex((l) => l.includes(" > Second question?"));
     expect(q2Idx).toBeGreaterThan(0);
-    expect(turn2Lines[q2Idx - 1]).toContain("─".repeat(20));
+    expect(turn2Lines[q2Idx - 1]).toContain("╌".repeat(20));
     expect(plain).toContain("It validates tokens cleanly.");
     expect(plain).toContain("✦ Brewed for 2.4s · 2 steps · 2 tools");
     expect(plain).not.toContain("[YOU]");
