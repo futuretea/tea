@@ -1,8 +1,15 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { CURSOR_MARKER } from "@earendil-works/pi-tui";
-import { describe, expect, it } from "vitest";
+import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import { syncGlobalPiSettings } from "../../src/core/config-layers.js";
+import { DEFAULT_TEA_THEME_SETTING, resolveBundledThemePaths } from "../../src/core/config/bundled-themes.js";
 import type { ParallelReadonlySubagentsResult } from "../../src/core/subagent-parallel.js";
 import type { SubagentResult } from "../../src/core/subagent-policy.js";
 import { renderParallelResultLines, renderSubagentResultLines } from "../../src/core/subagent-render.js";
+import { formatActionHintItems, formatExpandCue } from "../../src/core/tui/action-hint.js";
 import {
   type FooterThemeAdapter,
   type FooterThemeColor,
@@ -12,8 +19,20 @@ import {
 import { TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
 import {
   type ToolGroupNode,
+  formatCompactThinkingLine,
   formatGroupedToolBulletLine,
 } from "../../src/extensions/tool-timeline-group.js";
+import {
+  ComposerHintController,
+  classifyComposerIntent,
+  formatComposerHintLines,
+} from "../../src/extensions/tui/composer-hints.js";
+import {
+  extractErrorTailLines,
+  formatCompactEditDiffLines,
+  formatErrorTailLines,
+} from "../../src/extensions/tui/diff-preview.js";
+import { formatWorkingStatusMessage } from "../../src/extensions/working-status-ext.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
 
 const COLOR_CODES: Record<FooterThemeColor, string> = {
@@ -251,5 +270,226 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     overlay.handleInput("\x1bw");
     expect(widthMode).toBe("full");
     overlay.dispose();
+  });
+
+  const tempDirs: string[] = [];
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("formats operable keycap hints, epoch tree rails, compact edit diffs, redacted error tails, and streaming thinking tails", async () => {
+    const taggedTheme = {
+      fg: (c: string, s: string) => `<${c}>${s}</${c}>`,
+      bold: (s: string) => `<b>${s}</b>`,
+    };
+    expect(formatExpandCue("ctrl+o to expand", taggedTheme)).toBe(
+      "<dim>(</dim><b><text>ctrl+o</text></b> <muted>to expand</muted><dim>)</dim>",
+    );
+    expect(formatActionHintItems([{ key: "Enter", label: "send" }, { key: "Tab", label: "complete" }], taggedTheme)).toContain(
+      "<b><text>Enter</text></b> <muted>send</muted><dim> · </dim><b><text>Tab</text></b> <muted>complete</muted>",
+    );
+
+    const readNode: ToolGroupNode = {
+      id: "r1", toolName: "read", category: "explore", epoch: 1, label: "a.ts",
+      isPartial: false, isError: false, expanded: false, groupId: 1,
+    };
+    const runNode: ToolGroupNode = {
+      id: "b1", toolName: "bash", category: "run", epoch: 1, label: "pnpm test", outputLines: 14,
+      isPartial: false, isError: false, expanded: false, groupId: 2,
+    };
+    const firstRail = formatGroupedToolBulletLine([readNode], 80, 1, ANY_ANSI_THEME, { rail: "first" });
+    const lastRail = formatGroupedToolBulletLine([runNode], 80, 1, ANY_ANSI_THEME, { rail: "last" });
+    const railRendered = await renderInVirtualTerminal([firstRail, lastRail], { cols: 80 });
+    expect(railRendered.wrappedRows).toEqual([]);
+    expect(railRendered.rows[0]).toContain("├ ● Explored 1 file (a.ts)");
+    expect(railRendered.rows[1]).toContain("└ ● Ran (pnpm test · 14 lines)");
+
+    // Compact edit diff preview caps at 3 changed lines and reports hidden count cleanly
+    const sampleDiff = [
+      " 1 export function clamp(v: number) {",
+      "-2   return Math.min(0, v);",
+      "+2   return Math.max(0, v);",
+      "-3   const a = 1;",
+      "+3   const a = 2;",
+      "+4   const b = 3;",
+    ].join("\n");
+    const diffLines = formatCompactEditDiffLines(sampleDiff, "src/clamp.ts", 80, "   ", ANY_ANSI_THEME, 3);
+    expect(diffLines).toHaveLength(4);
+    const diffRendered = await renderInVirtualTerminal(diffLines, { cols: 80 });
+    expect(diffRendered.wrappedRows).toEqual([]);
+    expect(diffRendered.rows[0]).toContain("-2");
+    expect(diffRendered.rows[1]).toContain("+2");
+    expect(diffRendered.rows[3]).toContain("… 2 more changed lines");
+
+    // Failed error tail extracts last 3 lines, strips non-SGR CSI/OSC sequences, and redacts multi-line PEM keys
+    const fakeSecret = `sk-ant-${"A".repeat(48)}`;
+    const pemHeader = ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" ");
+    const pemFooter = ["-----END", "RSA PRIVATE KEY-----"].join(" ");
+    const pemLines = [
+      pemHeader,
+      "MIIEowIBAAKCAQEA7p0fakeKeyBodyLineOne1234567890",
+      "MIIEowIBAAKCAQEA7p0fakeKeyBodyLineTwo1234567890",
+      pemFooter,
+    ].join("\n");
+    const tails = extractErrorTailLines(
+      `line 1\n\x1b[2K\x1b]8;;https://example.com\x07Error\x1b]8;;\x07: bad token ${fakeSecret}\n${pemLines}\n`,
+      3,
+    );
+    expect(tails.join("\n")).not.toContain(fakeSecret);
+    expect(tails.join("\n")).not.toContain("fakeKeyBodyLine");
+    expect(tails.join("\n")).not.toContain("\x1b");
+    expect(formatCompactEditDiffLines(sampleDiff, "src/clamp.ts", 8, "   ", ANY_ANSI_THEME, 3)).toEqual([]);
+    expect(formatErrorTailLines(tails, 8, "   ", ANY_ANSI_THEME)).toEqual([]);
+    const tailRendered = await renderInVirtualTerminal(formatErrorTailLines(tails, 80, "   ", ANY_ANSI_THEME), { cols: 80 });
+    expect(tailRendered.wrappedRows).toEqual([]);
+    expect(tailRendered.rows[0]).toContain("× ");
+
+    // Streaming thinking shows up to 3 tail lines, then collapses to 1 line on settle
+    const thinking = "Step one\nStep two\nStep three\nStep four";
+    const streaming = formatCompactThinkingLine(thinking, { isStreaming: true, durationMs: 2400, availableWidth: 80 });
+    expect(streaming.split("\n")).toHaveLength(4);
+    expect(streaming).toContain("○ Thinking for 2.4s");
+    expect(streaming).toContain("│ Step four");
+    expect(streaming).not.toContain("Step one");
+    const settled = formatCompactThinkingLine(thinking, { isStreaming: false, durationMs: 2400, availableWidth: 80 });
+    expect(settled.split("\n")).toHaveLength(1);
+    expect(settled).toContain("○ Thought for 2.4s");
+  });
+
+  it("classifies composer intent, auto-hides above-editor hints during work, debounces working elapsed to 1.5s, and renders 1-row compact footer with OSC 8", async () => {
+    expect(classifyComposerIntent("")).toBe("empty");
+    expect(classifyComposerIntent("hello")).toBe("prompt");
+    expect(classifyComposerIntent("!git status")).toBe("bash");
+    expect(classifyComposerIntent("/tools")).toBe("command");
+    expect(classifyComposerIntent("/skill:debug fix")).toBe("skill");
+
+    const idleLines = formatComposerHintLines({ intent: "empty", isWorking: false, tipIndex: 0 }, 120, ANY_ANSI_THEME);
+    expect(idleLines).toHaveLength(1);
+    const idleRendered = await renderInVirtualTerminal(idleLines, { cols: 120 });
+    expect(idleRendered.rows[0]).toContain("Message");
+    expect(idleRendered.rows[0]).toContain("Tip: /btw");
+    expect(formatComposerHintLines({ intent: "empty", isWorking: true, tipIndex: 0 }, 120, ANY_ANSI_THEME)).toEqual([]);
+
+    const shellLines = formatComposerHintLines({ intent: "bash", isWorking: false, tipIndex: 0 }, 80, ANY_ANSI_THEME);
+    const shellRendered = await renderInVirtualTerminal(shellLines, { cols: 80 });
+    expect(shellRendered.rows[0]).toContain("Shell");
+    expect(shellRendered.rows[0]).not.toContain("Tip:");
+
+    // ComposerHintController mounts, updates intent/working state, and cleans up on dispose
+    const ctrl = new ComposerHintController();
+    let renders = 0;
+    let mountedFactory: ((tui: { requestRender(): void }, theme: typeof ANY_ANSI_THEME) => { render(w: number): string[]; dispose?(): void }) | undefined;
+    const fakeCtx = {
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        setWidget: (_key: string, factory: typeof mountedFactory) => { mountedFactory = factory; },
+      },
+    };
+    ctrl.mount(fakeCtx as never);
+    expect(mountedFactory).toBeTypeOf("function");
+    const comp = mountedFactory!({ requestRender: () => { renders += 1; } }, ANY_ANSI_THEME);
+    ctrl.onDraftChange("/skill:debug");
+    expect(renders).toBe(1);
+    expect(comp.render(80)[0]).toContain("Skill");
+    ctrl.setWorking(true);
+    expect(comp.render(80)).toEqual([]);
+    ctrl.dispose(fakeCtx as never);
+    expect(mountedFactory).toBeUndefined();
+
+    // Working status 1.5s debounce + Esc stop cue
+    expect(formatWorkingStatusMessage({ phase: "starting", activeToolLabels: [], elapsedMs: 1200, includeInterruptHint: true })).toBe("Brewing");
+    expect(formatWorkingStatusMessage({ phase: "starting", activeToolLabels: [], elapsedMs: 1600, includeInterruptHint: true })).toBe(
+      "Brewing · 1s · Esc stop",
+    );
+
+    // 1-row /footer compact + OSC 8 workspace hyperlink
+    for (const cols of [48, 80, 120]) {
+      const compactLines = renderTeaFooterLines(
+        {
+          width: cols,
+          cwd: "/workspace/project/tea",
+          homeDir: "/workspace",
+          gitBranch: "main",
+          modelId: "gpt-5",
+          modelSupportsReasoning: true,
+          thinkingLevel: "high",
+          usageTotals: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, cost: 0.01 },
+          contextUsage: { tokens: 12_000, contextWindow: 100_000, percent: 12 },
+          tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
+          extensionStatuses: new Map([["tea-readonly", "[READONLY]"]]),
+          layout: "compact",
+          enableHyperlinks: cols === 120,
+        },
+        ANSI_THEME,
+      );
+      expect(compactLines).toHaveLength(1);
+      if (cols === 120) {
+        expect(compactLines[0]).toContain("\x1b]8;;file://");
+      }
+      const rendered = await renderInVirtualTerminal(compactLines, { cols });
+      expect(rendered.wrappedRows).toEqual([]);
+      expect(rendered.rows[0]).toContain("gpt-5");
+      expect(rendered.rows[0]).toContain("[READONLY]");
+    }
+
+    // 80-col realistic compact footer preserves [READONLY] safety badge even with long cwd/branch/model
+    const tight80 = renderTeaFooterLines(
+      {
+        width: 80,
+        cwd: "/workspace/org/tea",
+        homeDir: "/workspace",
+        gitBranch: "feat/tui-polish",
+        modelId: "claude-sonnet-4-5",
+        modelSupportsReasoning: true,
+        thinkingLevel: "high",
+        usageTotals: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, cost: 0.01 },
+        contextUsage: { tokens: 25_000, contextWindow: 100_000, percent: 25 },
+        tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
+        extensionStatuses: new Map([["tea-readonly", "[READONLY]"]]),
+        layout: "compact",
+      },
+      ANSI_THEME,
+    );
+    const tight80Rendered = await renderInVirtualTerminal(tight80, { cols: 80 });
+    expect(tight80Rendered.wrappedRows).toEqual([]);
+    expect(tight80Rendered.rows[0]).toContain("[READONLY]");
+  });
+
+  it("ships valid bundled tea-dark and tea-light themes and seeds tea-light/tea-dark default without clobbering user settings", async () => {
+    const paths = resolveBundledThemePaths();
+    expect(paths).toHaveLength(2);
+
+    const dir = mkdtempSync(join(tmpdir(), "tea-themes-test-"));
+    tempDirs.push(dir);
+    const settingsManager = SettingsManager.inMemory();
+    const loader = new DefaultResourceLoader({
+      cwd: dir,
+      agentDir: dir,
+      settingsManager,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      additionalThemePaths: paths,
+    });
+    await loader.reload();
+    const loadedThemes = loader.getThemes();
+    expect(loadedThemes.diagnostics).toEqual([]);
+    expect(loadedThemes.themes.map((t) => t.name).sort()).toEqual(["tea-dark", "tea-light"]);
+
+    // Fresh TEA_HOME gets tea-light/tea-dark default
+    const teaHome = mkdtempSync(join(tmpdir(), "tea-theme-default-"));
+    tempDirs.push(teaHome);
+    const firstSync = await syncGlobalPiSettings(teaHome, {});
+    expect(firstSync.syncedKeys).toContain("theme");
+    expect(JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")).theme).toBe(DEFAULT_TEA_THEME_SETTING);
+
+    // Explicit user choice in settings.json is never overwritten
+    writeFileSync(join(teaHome, "settings.json"), JSON.stringify({ theme: "dark" }), "utf8");
+    const secondSync = await syncGlobalPiSettings(teaHome, {});
+    expect(secondSync.syncedKeys).not.toContain("theme");
+    expect(JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")).theme).toBe("dark");
   });
 });

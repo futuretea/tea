@@ -10,6 +10,11 @@ import {
   resolveSkillCommandInput,
   resolveSkillExpandHint,
 } from "./session/skill-invocation.js";
+import {
+  ComposerHintController,
+  classifyComposerIntent,
+  resolveComposerChrome,
+} from "./tui/composer-hints.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 
 const MIN_GUTTER_RENDER_WIDTH = 8;
@@ -146,6 +151,7 @@ type MouseEventResult = ReturnType<CustomEditor["handleMouse"]>;
 
 export class TeaPromptEditor extends CustomEditor {
   private readonly getUiTheme: () => PromptUiTheme | undefined;
+  private readonly onDraftChange?: (text: string) => void;
   private outerWidth = 0;
   private lastHiddenTop = 0;
   private lastBottomBorder = "";
@@ -155,9 +161,16 @@ export class TeaPromptEditor extends CustomEditor {
     editorTheme: CustomEditorConstructorArgs[1],
     keybindings: CustomEditorConstructorArgs[2],
     getUiTheme: () => PromptUiTheme | undefined,
+    onDraftChange?: (text: string) => void,
   ) {
     super(tui, editorTheme, keybindings, { embedWorkingStatus: true });
     this.getUiTheme = getUiTheme;
+    this.onDraftChange = onDraftChange;
+  }
+
+  private resolveCurrentChrome() {
+    const text = typeof this.getText === "function" ? this.getText() : "";
+    return resolveComposerChrome(classifyComposerIntent(text));
   }
 
   private resolveGutterWidth(width: number): number {
@@ -167,15 +180,21 @@ export class TeaPromptEditor extends CustomEditor {
 
   private buildPromptPrefix(gutterWidth: number): string {
     const uiTheme = this.getUiTheme();
-    const glyph = uiTheme ? uiTheme.fg("dim", ">") : ">";
-    return gutterWidth === 3 ? ` ${glyph} ` : ` ${glyph}`;
+    const chrome = this.resolveCurrentChrome();
+    const styled = uiTheme
+      ? chrome.gutterColor === "dim"
+        ? uiTheme.fg("dim", ">")
+        : uiTheme.bold(uiTheme.fg(chrome.gutterColor, ">"))
+      : ">";
+    return gutterWidth === 3 ? ` ${styled} ` : ` ${styled}`;
   }
 
-  private withNeutralBorderColor<T>(fn: () => T): T {
+  private withIntentBorderColor<T>(fn: () => T): T {
     const uiTheme = this.getUiTheme();
     if (!uiTheme) return fn();
+    const color = this.resolveCurrentChrome().borderColor;
     const prev = this.borderColor;
-    this.borderColor = (text: string) => uiTheme.fg("dim", text);
+    this.borderColor = (text: string) => uiTheme.fg(color, text);
     try {
       return fn();
     } finally {
@@ -186,14 +205,29 @@ export class TeaPromptEditor extends CustomEditor {
   protected override renderTopBorder(width: number, hiddenLineCount: number): string {
     this.lastHiddenTop = hiddenLineCount;
     const targetWidth = this.outerWidth > 0 ? this.outerWidth : width;
-    return this.withNeutralBorderColor(() => super.renderTopBorder(targetWidth, hiddenLineCount));
+    return this.withIntentBorderColor(() => super.renderTopBorder(targetWidth, hiddenLineCount));
   }
 
   protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
     const targetWidth = this.outerWidth > 0 ? this.outerWidth : width;
-    const rendered = this.withNeutralBorderColor(() => super.renderBottomBorder(targetWidth, hiddenLineCount));
+    const rendered = this.withIntentBorderColor(() => super.renderBottomBorder(targetWidth, hiddenLineCount));
     this.lastBottomBorder = rendered;
     return rendered;
+  }
+
+  override setText(text: string): void {
+    super.setText(text);
+    this.onDraftChange?.(this.getText());
+  }
+
+  override insertTextAtCursor(text: string): void {
+    super.insertTextAtCursor(text);
+    this.onDraftChange?.(this.getText());
+  }
+
+  override handleInput(data: string): void {
+    super.handleInput(data);
+    this.onDraftChange?.(this.getText());
   }
 
   override render(width: number): string[] {
@@ -240,16 +274,25 @@ interface UiWithEditor {
   getEditorComponent?: () => unknown;
 }
 
-function installPromptEditor(ctx: ExtensionContext): void {
-  if (!isInteractiveTuiMode(ctx)) return;
+function installPromptEditor(ctx: ExtensionContext, hints: ComposerHintController): boolean {
+  if (!isInteractiveTuiMode(ctx)) return false;
   const ui = ctx.ui as unknown as UiWithEditor;
-  if (typeof ui.setEditorComponent !== "function") return;
-  if (typeof ui.getEditorComponent === "function" && ui.getEditorComponent() !== undefined) return;
-  ui.setEditorComponent((tui, editorTheme, keybindings) => new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme));
+  if (typeof ui.setEditorComponent !== "function") return false;
+  if (typeof ui.getEditorComponent === "function" && ui.getEditorComponent() !== undefined) return false;
+  ui.setEditorComponent((tui, editorTheme, keybindings) =>
+    new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text) => hints.onDraftChange(text)),
+  );
+  return true;
 }
 
 export function registerPromptEditorExtension(pi: ExtensionAPI): void {
-  pi.on("session_start", (_event, ctx) => installPromptEditor(ctx));
+  const hints = new ComposerHintController();
+  pi.on("session_start", (_event, ctx) => {
+    if (installPromptEditor(ctx, hints)) hints.mount(ctx);
+  });
+  pi.on("agent_start", () => hints.setWorking(true));
+  pi.on("agent_end", () => hints.setWorking(false));
+  pi.on("session_shutdown", (_event, ctx) => hints.dispose(ctx));
 }
 
 function renderTurnHeaderEntry(

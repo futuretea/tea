@@ -1,8 +1,10 @@
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getCapabilities } from "@earendil-works/pi-tui";
 import { TEA_RESUME_HINT_FILE_ENV, type TeaResumeHintPayload } from "../core/config-schema.js";
 import {
+  type FooterLayoutMode,
   type FooterThemeAdapter,
   type FooterUsageTotals,
   TokenRateTracker,
@@ -14,9 +16,19 @@ import { findLatestBranchCustomEntryData, isInteractiveTuiMode } from "./session
 const STREAM_RENDER_THROTTLE_MS = 100;
 const FOOTER_MODE_ENTRY_TYPE = "tea-footer-mode";
 
-function restoreFooterEnabled(ctx: ExtensionContext): boolean {
-  const data = findLatestBranchCustomEntryData<{ enabled?: unknown }>(ctx, [FOOTER_MODE_ENTRY_TYPE]);
-  return typeof data?.enabled === "boolean" ? data.enabled : true;
+function restoreFooterSettings(ctx: ExtensionContext): { enabled: boolean; layout: FooterLayoutMode } {
+  const data = findLatestBranchCustomEntryData<{ enabled?: unknown; layout?: unknown }>(ctx, [FOOTER_MODE_ENTRY_TYPE]);
+  const enabled = typeof data?.enabled === "boolean" ? data.enabled : true;
+  const layout: FooterLayoutMode = data?.layout === "compact" ? "compact" : "default";
+  return { enabled, layout };
+}
+
+function supportsTerminalHyperlinks(): boolean {
+  try {
+    return Boolean(getCapabilities().hyperlinks);
+  } catch {
+    return false;
+  }
 }
 
 interface CachedUsage {
@@ -48,6 +60,7 @@ interface UiWithFooter {
 interface FooterControllerState {
   readonly rateTracker: TokenRateTracker;
   enabled: boolean;
+  layout: FooterLayoutMode;
   activeCtx: ExtensionContext | null;
   requestRender: (() => void) | null;
   throttleTimer: ReturnType<typeof setTimeout> | null;
@@ -151,6 +164,8 @@ function buildFooterComponent(
           contextUsage,
           tokenRate: state.rateTracker.getSnapshot(),
           extensionStatuses: footerData.getExtensionStatuses(),
+          layout: state.layout,
+          enableHyperlinks: supportsTerminalHyperlinks(),
         },
         theme,
       );
@@ -175,17 +190,34 @@ function applyFooterInstall(pi: ExtensionAPI, state: FooterControllerState, ctx:
 function handleFooterCommand(pi: ExtensionAPI, state: FooterControllerState, args: string, ctx: ExtensionContext): void {
   const sub = args.trim().toLowerCase();
   if (sub === "status") {
-    ctx.ui.notify(`Tea custom TUI footer is currently ${state.enabled ? "ON" : "OFF"}.`, "info");
+    ctx.ui.notify(
+      `Tea custom TUI footer is currently ${state.enabled ? `ON (${state.layout})` : "OFF"}.`,
+      "info",
+    );
+    return;
+  }
+  if (sub === "compact" || sub === "default") {
+    state.enabled = true;
+    state.layout = sub;
+    pi.appendEntry(FOOTER_MODE_ENTRY_TYPE, { enabled: state.enabled, layout: state.layout });
+    applyFooterInstall(pi, state, ctx);
+    scheduleFooterRender(state, true);
+    ctx.ui.notify(
+      sub === "compact"
+        ? "Tea TUI footer switched to compact (single-line) layout."
+        : "Tea TUI footer switched to default (2-line) layout.",
+      "info",
+    );
     return;
   }
   if (sub !== "" && sub !== "on" && sub !== "off") {
-    ctx.ui.notify("Usage: /footer [on|off|status]", "warning");
+    ctx.ui.notify("Usage: /footer [on|off|compact|default|status]", "warning");
     return;
   }
   state.enabled = sub === "on" ? true : sub === "off" ? false : !state.enabled;
-  pi.appendEntry(FOOTER_MODE_ENTRY_TYPE, { enabled: state.enabled });
+  pi.appendEntry(FOOTER_MODE_ENTRY_TYPE, { enabled: state.enabled, layout: state.layout });
   applyFooterInstall(pi, state, ctx);
-  ctx.ui.notify(state.enabled ? "Tea custom TUI footer enabled." : "Restored Pi built-in footer.", "info");
+  ctx.ui.notify(state.enabled ? `Tea custom TUI footer enabled (${state.layout}).` : "Restored Pi built-in footer.", "info");
 }
 
 function writeSessionResumeHint(ctx: ExtensionContext, env: NodeJS.ProcessEnv): boolean {
@@ -256,6 +288,7 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
   const state: FooterControllerState = {
     rateTracker: new TokenRateTracker(),
     enabled: true,
+    layout: "default",
     activeCtx: null,
     requestRender: null,
     throttleTimer: null,
@@ -263,17 +296,20 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
   };
 
   pi.on("session_start", (_event, ctx) => {
-    state.enabled = restoreFooterEnabled(ctx);
+    const restored = restoreFooterSettings(ctx);
+    state.enabled = restored.enabled;
+    state.layout = restored.layout;
     state.rateTracker.reset();
     state.cachedUsage = null;
     applyFooterInstall(pi, state, ctx);
   });
 
   pi.on("session_tree", (_event, ctx) => {
-    const next = restoreFooterEnabled(ctx);
+    const restored = restoreFooterSettings(ctx);
     state.cachedUsage = null;
-    if (next !== state.enabled) {
-      state.enabled = next;
+    if (restored.enabled !== state.enabled || restored.layout !== state.layout) {
+      state.enabled = restored.enabled;
+      state.layout = restored.layout;
       applyFooterInstall(pi, state, ctx);
     } else {
       scheduleFooterRender(state, true);
@@ -290,7 +326,19 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
   wireFooterStreamEvents(pi, state);
 
   pi.registerCommand("footer", {
-    description: "Toggle Tea custom TUI footer (live tok/s & context bar): /footer [on|off|status]",
+    description: "Toggle Tea custom TUI footer or layout: /footer [on|off|compact|default|status]",
+    getArgumentCompletions(prefix) {
+      if (prefix.includes(" ")) return null;
+      const needle = prefix.trim().toLowerCase();
+      const opts = [
+        { value: "compact", label: "compact", description: "Single-line priority-shrinking status bar" },
+        { value: "default", label: "default", description: "Two-line status bar with token stats and tok/s" },
+        { value: "on", label: "on", description: "Enable Tea custom footer" },
+        { value: "off", label: "off", description: "Restore Pi built-in footer" },
+        { value: "status", label: "status", description: "Show current footer state" },
+      ].filter((item) => item.value.startsWith(needle));
+      return opts.length > 0 ? opts : null;
+    },
     async handler(args, ctx) {
       handleFooterCommand(pi, state, args, ctx);
     },

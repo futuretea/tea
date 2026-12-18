@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { formatExpandCue } from "../../core/tui/action-hint.js";
 import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../core/tui-footer.js";
 
 function extractContentText(content: unknown): string {
@@ -29,7 +30,8 @@ function renderGateCard(
       const dot = theme.fg(color, "●");
       const styledTitle = theme.bold(theme.fg("text", title));
       if (!expanded) {
-        const hint = expandHint ? ` ${theme.fg("dim", `(${expandHint})`)}` : "";
+        const cue = formatExpandCue(expandHint, theme);
+        const hint = cue ? ` ${cue}` : "";
         return [truncateAnsiToWidth(` ${dot} ${styledTitle} ${theme.fg("dim", firstLine)}${hint}`, safeWidth)];
       }
       const header = truncateAnsiToWidth(` ${dot} ${styledTitle}`, safeWidth);

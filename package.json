@@ -44,6 +44,7 @@
     "packs/tea-stack",
     "packs/tea-mcp",
     "packs/tea-guard",
+    "themes",
     "README.md",
     "LICENSE"
   ],

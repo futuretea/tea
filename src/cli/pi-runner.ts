@@ -12,6 +12,7 @@ import {
   type TeaResumeHintPayload,
 } from "../core/config-schema.js";
 import { withBundledToolsPath } from "../core/config/bundled-tools.js";
+import { resolveBundledThemePaths, resolveBundledThemesDir } from "../core/config/bundled-themes.js";
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -185,6 +186,11 @@ function readAndCleanupResumeHint(slot: { dir?: string; file?: string }): TeaRes
   }
 }
 
+function resolveBundledThemeArgs(injectExt: boolean, userArgs: readonly string[]): string[] {
+  if (!injectExt || userArgs.includes("--no-themes")) return [];
+  return resolveBundledThemePaths().length > 0 ? ["--theme", resolveBundledThemesDir()] : [];
+}
+
 export async function runPiPassthrough(
   userArgs: readonly string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
@@ -203,7 +209,8 @@ export async function runPiPassthrough(
   const injectExt = shouldInjectBuiltinExtension(userArgs);
   const bundled = injectExt ? resolveEffectiveConfig(teaHome, cwd, env).effective.bundledExtensions : undefined;
   const extArgs = injectExt ? resolveBuiltinExtensionEntries(bundled).flatMap((entry) => ["-e", entry]) : [];
-  const finalArgs = [...piExec.prefixArgs, ...extArgs, ...userArgs];
+  const themeArgs = resolveBundledThemeArgs(injectExt, userArgs);
+  const finalArgs = [...piExec.prefixArgs, ...extArgs, ...themeArgs, ...userArgs];
 
   const resumeSlot = createResumeHintSlot(injectExt && Boolean(process.stdout.isTTY));
   const childEnv = buildPiChildEnv(teaHome, piExec.source, env, bundled);

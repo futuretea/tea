@@ -5,6 +5,7 @@ import { truncateAnsiToWidth } from "../core/tui-footer.js";
 
 export const TURN_TIMING_ENTRY_TYPE = "tea-turn-timing";
 const TICK_INTERVAL_MS = 1000;
+const ELAPSED_REVEAL_MS = 1500;
 const STARTING_VERBS = ["Brewing", "Steeping", "Warming up", "Infusing"] as const;
 const THINKING_VERBS = ["Thinking", "Steeping", "Reasoning", "Distilling"] as const;
 const PATH_TOOL_VERBS: Readonly<Record<string, readonly [string, string]>> = {
@@ -32,6 +33,7 @@ export interface WorkingStatusSnapshot {
   readonly phase: WorkingPhase;
   readonly activeToolLabels: readonly string[];
   readonly elapsedMs: number;
+  readonly includeInterruptHint?: boolean;
 }
 
 interface WorkingControllerState {
@@ -155,25 +157,27 @@ export function formatToolWorkingLabel(toolName: string, args: unknown): string 
 export function formatWorkingStatusMessage(snapshot: WorkingStatusSnapshot): string | undefined {
   if (snapshot.phase === "idle") return undefined;
   const elapsedSec = Math.max(0, Math.floor(snapshot.elapsedMs / 1000));
-  const elapsedSuffix = elapsedSec >= 1 ? ` · ${formatWholeElapsed(elapsedSec)}` : "";
+  const showElapsed = snapshot.elapsedMs >= ELAPSED_REVEAL_MS;
+  const elapsedSuffix = showElapsed ? ` · ${formatWholeElapsed(elapsedSec)}` : "";
+  const stopCue = showElapsed && snapshot.includeInterruptHint ? " · Esc stop" : "";
 
   if (snapshot.activeToolLabels.length > 0) {
     const latest = snapshot.activeToolLabels[snapshot.activeToolLabels.length - 1] ?? "Running tool";
     const extra = snapshot.activeToolLabels.length > 1 ? ` (+${snapshot.activeToolLabels.length - 1})` : "";
-    return `${latest}${extra}${elapsedSuffix}`;
+    return `${latest}${extra}${elapsedSuffix}${stopCue}`;
   }
   if (snapshot.phase === "thinking") {
     const verb = THINKING_VERBS[Math.floor(elapsedSec / 5) % THINKING_VERBS.length] ?? "Thinking";
-    return `${verb}${elapsedSuffix}`;
+    return `${verb}${elapsedSuffix}${stopCue}`;
   }
   if (snapshot.phase === "analyzing") {
-    return `Analyzing results${elapsedSuffix}`;
+    return `Analyzing results${elapsedSuffix}${stopCue}`;
   }
   if (snapshot.phase === "responding") {
-    return `Drafting response${elapsedSuffix}`;
+    return `Drafting response${elapsedSuffix}${stopCue}`;
   }
   const verb = STARTING_VERBS[Math.floor(elapsedSec / 4) % STARTING_VERBS.length] ?? "Brewing";
-  return `${verb}${elapsedSuffix}`;
+  return `${verb}${elapsedSuffix}${stopCue}`;
 }
 
 function applyWorkingMessage(state: WorkingControllerState, ctx: ExtensionContext | null, now: () => number): void {
@@ -183,6 +187,7 @@ function applyWorkingMessage(state: WorkingControllerState, ctx: ExtensionContex
     phase: state.phase,
     activeToolLabels: Array.from(state.activeTools.values()),
     elapsedMs,
+    includeInterruptHint: true,
   });
   if (nextMessage === state.lastRendered) return;
   state.lastRendered = nextMessage;

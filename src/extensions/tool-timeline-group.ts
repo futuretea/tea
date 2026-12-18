@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import { clipRedactedPreview } from "../core/subagent-activity.js";
+import { formatExpandCue } from "../core/tui/action-hint.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 import { formatTurnDuration } from "./working-status-ext.js";
 
@@ -16,7 +17,11 @@ export interface ToolGroupNode {
   readonly category: ToolGroupCategory;
   epoch: number;
   label: string;
+  filePath?: string;
   diffStats?: { readonly added: number; readonly removed: number };
+  diffPreview?: string;
+  errorTail?: readonly string[];
+  outputLines?: number;
   isPartial: boolean;
   isError: boolean;
   expanded: boolean;
@@ -162,7 +167,13 @@ function buildRunGroupSummary(
 ): { action: string; rawDetail: string; repeatSuffix?: string } {
   const last = nodes[nodes.length - 1]!;
   const count = nodes.length;
-  if (count === 1) return { action: anyPartial ? "Running" : "Ran", rawDetail: last.label };
+  if (count === 1) {
+    const outSuffix =
+      !anyPartial && typeof last.outputLines === "number" && last.outputLines > 0
+        ? ` · ${last.outputLines} ${last.outputLines === 1 ? "line" : "lines"}`
+        : undefined;
+    return { action: anyPartial ? "Running" : "Ran", rawDetail: last.label, ...(outSuffix ? { repeatSuffix: outSuffix } : {}) };
+  }
   const labels = nodes.map((n) => n.label);
   const verb = anyPartial ? `Running ${count} commands` : `Ran ${count} commands`;
   if (labels.every((l) => l === labels[0]) && last.label) {
@@ -228,10 +239,18 @@ function formatDiffStatsSuffix(diffStats: { readonly added: number; readonly rem
   return { plain, styled };
 }
 
+export type ToolRailPosition = "only" | "first" | "middle" | "last";
+
+function formatRailPrefix(pad: string, rail: ToolRailPosition | undefined, theme: ToolTimelineTheme): { plain: string; styled: string } {
+  if (!rail || rail === "only") return { plain: pad, styled: pad };
+  const glyph = rail === "last" ? "└ " : "├ ";
+  return { plain: `${pad}${glyph}`, styled: `${pad}${theme.fg("dim", glyph)}` };
+}
+
 function formatFailedToolBulletLine(
   last: ToolGroupNode,
   safeWidth: number,
-  pad: string,
+  prefix: { plain: string; styled: string },
   theme: ToolTimelineTheme,
   showExpandHint = true,
   expandHint = "ctrl+o to expand",
@@ -245,12 +264,11 @@ function formatFailedToolBulletLine(
           ? "Explored"
           : `Ran ${formatToolDisplayName(last.toolName)}`;
   const dot = theme.fg("error", "●");
-  const headPlain = `${pad}● ${failVerb}`;
-  const headStyled = `${pad}${dot} ${theme.fg("toolTitle", failVerb)}`;
-  const tailPlain = showExpandHint ? ` failed (${expandHint})` : " failed";
-  const tailStyled = showExpandHint
-    ? ` ${theme.fg("error", "failed")} ${theme.fg("dim", `(${expandHint})`)}`
-    : ` ${theme.fg("error", "failed")}`;
+  const headPlain = `${prefix.plain}● ${failVerb}`;
+  const headStyled = `${prefix.styled}${dot} ${theme.fg("toolTitle", failVerb)}`;
+  const cue = showExpandHint ? formatExpandCue(expandHint, theme) : "";
+  const tailPlain = showExpandHint && expandHint ? ` failed (${expandHint})` : " failed";
+  const tailStyled = cue ? ` ${theme.fg("error", "failed")} ${cue}` : ` ${theme.fg("error", "failed")}`;
   const innerBudget = safeWidth - measureVisibleWidth(headPlain) - measureVisibleWidth(tailPlain) - 3;
   if (innerBudget >= 6 && last.label) {
     const clipped = clipInsideParens(last.label, innerBudget);
@@ -263,6 +281,7 @@ export interface ToolBulletRenderOptions {
   readonly runningFilled?: boolean;
   readonly showExpandHint?: boolean;
   readonly expandHint?: string;
+  readonly rail?: ToolRailPosition;
 }
 
 export function formatGroupedToolBulletLine(
@@ -274,15 +293,16 @@ export function formatGroupedToolBulletLine(
 ): string {
   const safeWidth = Math.max(1, Math.floor(width));
   const pad = " ".repeat(Math.max(0, padX));
+  const prefix = formatRailPrefix(pad, options.rail, theme);
   const last = nodes[nodes.length - 1]!;
-  if (last.isError) return formatFailedToolBulletLine(last, safeWidth, pad, theme, options.showExpandHint, options.expandHint);
+  if (last.isError) return formatFailedToolBulletLine(last, safeWidth, prefix, theme, options.showExpandHint, options.expandHint);
 
   const anyPartial = nodes.some((n) => n.isPartial);
   const { action, rawDetail, repeatSuffix, diffStats } = buildGroupHeaderAndDetail(nodes, anyPartial);
   const runningGlyph = options.runningFilled ? theme.fg("warning", "●") : theme.fg("dim", "○");
   const dot = anyPartial ? runningGlyph : theme.fg("success", "●");
-  const headPlain = `${pad}${anyPartial && !options.runningFilled ? "○" : "●"} ${action}`;
-  const headStyled = `${pad}${dot} ${theme.fg("toolTitle", action)}`;
+  const headPlain = `${prefix.plain}${anyPartial && !options.runningFilled ? "○" : "●"} ${action}`;
+  const headStyled = `${prefix.styled}${dot} ${theme.fg("toolTitle", action)}`;
 
   if (!rawDetail && !diffStats) {
     return truncateAnsiToWidth(headStyled, safeWidth);
@@ -302,19 +322,35 @@ export function formatGroupedToolBulletLine(
   return `${headStyled} ${parens}`;
 }
 
+function buildStreamingThinkingTail(markdown: string, safeWidth: number, maxLines = 3): string[] {
+  const cleanedLines = markdown
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => normalizeInlineText(line.replace(/^[#>*`\-\s]+/, "")))
+    .filter((line) => line.length > 0);
+  if (cleanedLines.length === 0) return [];
+  const lineBudget = Math.max(12, safeWidth - 4);
+  return cleanedLines.slice(-maxLines).map((line) => `│ ${clipInsideParens(line, lineBudget)}`);
+}
+
 export function formatCompactThinkingLine(
   markdown: string,
   options: { isStreaming: boolean; durationMs?: number; availableWidth: number },
 ): string {
-  const flat = normalizeInlineText(markdown.replace(/^[#>*`\-\s]+/gm, " "));
   const durationLabel =
     typeof options.durationMs === "number" && options.durationMs >= 1000
       ? ` for ${formatTurnDuration(options.durationMs)}`
       : "";
   const header = options.isStreaming ? `○ Thinking${durationLabel}` : `○ Thought${durationLabel}`;
-  if (!flat) return header;
-
   const safeWidth = Math.max(24, Math.floor(options.availableWidth));
+
+  if (options.isStreaming) {
+    const tail = buildStreamingThinkingTail(markdown, safeWidth, 3);
+    return tail.length > 0 ? [header, ...tail].join("  \n") : header;
+  }
+
+  const flat = normalizeInlineText(markdown.replace(/^[#>*`\-\s]+/gm, " "));
+  if (!flat) return header;
   const innerBudget = safeWidth - measureVisibleWidth(header) - 3;
   if (innerBudget < 10) return header;
   return `${header} (${clipInsideParens(flat, innerBudget)})`;
@@ -457,21 +493,29 @@ export class ToolTimelineGroupTracker {
     existing: ToolGroupNode,
     input: {
       label?: string;
+      filePath?: string;
       isPartial: boolean;
       isError: boolean;
       expanded: boolean;
       invalidate?: () => void;
       diffStats?: { readonly added: number; readonly removed: number };
+      diffPreview?: string;
+      errorTail?: readonly string[];
+      outputLines?: number;
     },
   ): ToolGroupNode {
     const prevExpanded = existing.expanded;
     const prevError = existing.isError;
     if (input.label !== undefined) existing.label = input.label;
+    if (input.filePath !== undefined) existing.filePath = input.filePath;
     existing.isPartial = input.isPartial;
     existing.isError = input.isError;
     existing.expanded = input.expanded;
     if (input.invalidate) existing.invalidate = input.invalidate;
     if (input.diffStats) existing.diffStats = input.diffStats;
+    if (input.diffPreview !== undefined) existing.diffPreview = input.diffPreview;
+    if (input.errorTail !== undefined) existing.errorTail = input.errorTail;
+    if (input.outputLines !== undefined) existing.outputLines = input.outputLines;
 
     if (!prevError && existing.isError) {
       const oldSiblings = this.getGroupMembers(existing.groupId).filter((n) => n.id !== existing.id);
@@ -491,11 +535,15 @@ export class ToolTimelineGroupTracker {
     id: string;
     toolName: string;
     label?: string;
+    filePath?: string;
     isPartial: boolean;
     isError: boolean;
     expanded: boolean;
     invalidate?: () => void;
     diffStats?: { readonly added: number; readonly removed: number };
+    diffPreview?: string;
+    errorTail?: readonly string[];
+    outputLines?: number;
   }): ToolGroupNode {
     const existing = this.byId.get(input.id);
     if (existing) return this.updateExistingNode(existing, input);
@@ -516,7 +564,11 @@ export class ToolTimelineGroupTracker {
       category,
       epoch,
       label: input.label ?? input.toolName,
+      filePath: input.filePath,
       diffStats: input.diffStats,
+      diffPreview: input.diffPreview,
+      errorTail: input.errorTail,
+      outputLines: input.outputLines,
       isPartial: input.isPartial,
       isError: input.isError,
       expanded: input.expanded,

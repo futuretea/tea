@@ -1,5 +1,8 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { pathToFileURL } from "node:url";
+import { hyperlink, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+
+export type FooterLayoutMode = "default" | "compact";
 
 export type FooterThemeColor =
   | "accent"
@@ -55,6 +58,8 @@ export interface TeaFooterRenderInput {
   contextUsage?: FooterContextUsage;
   tokenRate: TokenRateSnapshot;
   extensionStatuses: ReadonlyMap<string, string>;
+  layout?: FooterLayoutMode;
+  enableHyperlinks?: boolean;
 }
 
 const MIN_ELAPSED_MS = 100;
@@ -408,24 +413,92 @@ function truncatePathPreservingLeaf(rawPath: string, maxWidth: number): string {
   return truncateAnsiToWidth(leaf, maxWidth);
 }
 
+function maybeHyperlinkCwd(styledCwd: string, cwd: string, enableHyperlinks?: boolean): string {
+  if (!enableHyperlinks || !cwd) return styledCwd;
+  try {
+    return hyperlink(styledCwd, pathToFileURL(resolve(cwd)).href);
+  } catch {
+    return styledCwd;
+  }
+}
+
 function buildRow1Left(input: TeaFooterRenderInput, maxLeftWidth: number, theme: FooterThemeAdapter): string {
   const branchPart = input.gitBranch ? ` ${theme.fg("accent", `(${input.gitBranch})`)}` : "";
   const sessionPart = input.sessionName ? ` ${theme.fg("dim", sanitizeStatusText(input.sessionName))}` : "";
   const cwdRaw = formatFooterCwd(input.cwd, input.homeDir);
+  const fullStyledCwd = maybeHyperlinkCwd(stylePathSegments(cwdRaw, theme), input.cwd, input.enableHyperlinks);
 
-  const full = `${stylePathSegments(cwdRaw, theme)}${branchPart}${sessionPart}`;
+  const full = `${fullStyledCwd}${branchPart}${sessionPart}`;
   if (measureVisibleWidth(full) <= maxLeftWidth) return full;
 
   const cwdBudget = maxLeftWidth - measureVisibleWidth(branchPart);
   if (cwdBudget >= 6) {
     const clippedCwd = truncatePathPreservingLeaf(cwdRaw, cwdBudget);
-    return `${stylePathSegments(clippedCwd, theme)}${branchPart}`;
+    const styledClipped = maybeHyperlinkCwd(stylePathSegments(clippedCwd, theme), input.cwd, input.enableHyperlinks);
+    return `${styledClipped}${branchPart}`;
   }
-  return truncateAnsiToWidth(`${stylePathSegments(cwdRaw, theme)}${branchPart}`, maxLeftWidth);
+  return truncateAnsiToWidth(`${fullStyledCwd}${branchPart}`, maxLeftWidth);
+}
+
+function formatPriorityStatuses(extensionStatuses: ReadonlyMap<string, string>, theme: FooterThemeAdapter): string {
+  if (extensionStatuses.size === 0) return "";
+  const priority = new Map([["tea-readonly", 0], ["tea-git-allow", 1], ["tea-gate-bypass", 2]]);
+  return Array.from(extensionStatuses.entries())
+    .sort(([a], [b]) => (priority.get(a) ?? 3) - (priority.get(b) ?? 3) || a.localeCompare(b))
+    .map(([key, text]) => {
+      const clean = sanitizeStatusText(text);
+      return priority.has(key) ? theme.bold(theme.fg("warning", clean)) : clean;
+    })
+    .filter(Boolean)
+    .join("  ");
+}
+
+function formatCompactContextSegment(contextUsage: FooterContextUsage | undefined, theme: FooterThemeAdapter, width: number): string {
+  if (width >= 92) return formatContextBar(contextUsage, theme, 6, true);
+  if (width >= 68) return formatContextBar(contextUsage, theme, 4, true);
+  const percent = contextUsage?.percent;
+  if (percent === null || percent === undefined || !Number.isFinite(percent)) return theme.fg("dim", "ctx ?");
+  const clamped = Math.max(0, Math.min(100, percent));
+  const color: FooterThemeColor = clamped >= 90 ? "error" : clamped >= 70 ? "warning" : "muted";
+  return `${theme.fg("dim", "ctx")} ${theme.fg(color, formatContextPercent(clamped).trim())}`;
+}
+
+function renderCompactFooterRow(input: TeaFooterRenderInput, width: number, theme: FooterThemeAdapter): string {
+  const divider = theme.fg("dim", " │ ");
+  const modelPart = formatModelRight(input, theme);
+  const ctxPart = formatCompactContextSegment(input.contextUsage, theme, width);
+  const rightCandidate = `${modelPart}${divider}${ctxPart}`;
+  const right = measureVisibleWidth(rightCandidate) + 10 <= width ? rightCandidate : modelPart;
+  const leftBudget = Math.max(1, width - measureVisibleWidth(right) - 2);
+
+  const statusText = formatPriorityStatuses(input.extensionStatuses, theme);
+  const cwdRaw = formatFooterCwd(input.cwd, input.homeDir);
+  const leafCwd = truncatePathPreservingLeaf(cwdRaw, Math.max(6, Math.min(28, leftBudget)));
+  const styledCwd = maybeHyperlinkCwd(stylePathSegments(leafCwd, theme), input.cwd, input.enableHyperlinks);
+  const slashIdx = Math.max(cwdRaw.lastIndexOf("/"), cwdRaw.lastIndexOf("\\"));
+  const leafOnlyRaw = slashIdx >= 0 && slashIdx < cwdRaw.length - 1 ? cwdRaw.slice(slashIdx + 1) : cwdRaw;
+  const styledLeafOnly = maybeHyperlinkCwd(theme.fg("text", leafOnlyRaw), input.cwd, input.enableHyperlinks);
+  const branchPart = input.gitBranch ? ` ${theme.fg("accent", `(${input.gitBranch})`)}` : "";
+
+  // Preserve safety status badges ([READONLY], [GIT-ALLOW], [GATE-BYPASS]) ahead of branch or long path prefixes.
+  const candidates = statusText
+    ? [
+        `${styledCwd}${branchPart}${divider}${statusText}`,
+        `${styledCwd}${divider}${statusText}`,
+        `${styledLeafOnly}${divider}${statusText}`,
+        statusText,
+      ]
+    : [`${styledCwd}${branchPart}`, styledCwd];
+  const fallback = statusText ? truncateAnsiToWidth(statusText, leftBudget) : truncateAnsiToWidth(styledCwd, leftBudget);
+  const left = candidates.find((c) => measureVisibleWidth(c) <= leftBudget) ?? fallback;
+  return alignLeftRight(left, right, width);
 }
 
 export function renderTeaFooterLines(input: TeaFooterRenderInput, theme: FooterThemeAdapter): string[] {
   const width = Math.max(1, Math.floor(input.width));
+  if (input.layout === "compact") {
+    return [renderCompactFooterRow(input, width, theme)];
+  }
   const sepPipe = theme.fg("dim", "  ");
 
   // Row 1: workspace (dimmed prefix, crisp leaf) + git branch (left) | model + thinking level (right)
@@ -451,19 +524,9 @@ export function renderTeaFooterLines(input: TeaFooterRenderInput, theme: FooterT
   const lines = [row1, row2];
 
   // Optional Row 3: extension statuses ([READONLY], [GIT-ALLOW once], [GATE-BYPASS ...], plan-mode, etc.)
-  if (input.extensionStatuses.size > 0) {
-    const priority = new Map([["tea-readonly", 0], ["tea-git-allow", 1], ["tea-gate-bypass", 2]]);
-    const statusText = Array.from(input.extensionStatuses.entries())
-      .sort(([a], [b]) => (priority.get(a) ?? 3) - (priority.get(b) ?? 3) || a.localeCompare(b))
-      .map(([key, text]) => {
-        const clean = sanitizeStatusText(text);
-        return priority.has(key) ? theme.bold(theme.fg("warning", clean)) : clean;
-      })
-      .filter(Boolean)
-      .join("  ");
-    if (statusText) {
-      lines.push(truncateAnsiToWidth(statusText, width));
-    }
+  const statusText = formatPriorityStatuses(input.extensionStatuses, theme);
+  if (statusText) {
+    lines.push(truncateAnsiToWidth(statusText, width));
   }
 
   return lines;

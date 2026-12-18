@@ -21,6 +21,7 @@ import {
   VALID_SUBAGENT_EFFORTS,
 } from "./config-schema.js";
 import { applyBundledPacks, mergeBundledExtensions, syncUserAgentsSkillsIsolation } from "./config/bundled-packs.js";
+import { syncDefaultTeaTheme } from "./config/bundled-themes.js";
 import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicWx } from "./fs-atomic.js";
 
 export * from "./config-schema.js";
@@ -588,6 +589,7 @@ export async function syncGlobalPiSettings(
       syncedKeys.push(key);
     }
 
+    if (syncDefaultTeaTheme(current, Object.hasOwn(effective.piSettings, "theme"))) syncedKeys.push("theme");
     syncUserAgentsSkillsIsolation(current, Boolean(effective.mounts.ignoreUserAgentsSkills));
     atomicWriteJsonFile(settingsPath, current);
     return { settingsPath, syncedKeys, warnings };

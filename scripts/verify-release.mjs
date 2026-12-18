@@ -8,6 +8,7 @@ const ALLOWED_TARBALL_PATTERNS = [
   /^dist\/.+/,
   /^packs\/(?:tea-stack|tea-mcp|tea-guard)\/LICENSE$/,
   /^packs\/(?:tea-stack|tea-mcp|tea-guard)\/(?:rules|skills|agents)\/.+\.md$/,
+  /^themes\/tea-(?:dark|light)\.json$/,
 ];
 
 const FORBIDDEN_TARBALL_PATTERNS = [
@@ -53,9 +54,11 @@ function checkTarballManifest() {
     !files.includes("packs/tea-stack/rules/AGENTS.md") ||
     !files.includes("packs/tea-stack/agents/code-reviewer.md") ||
     !files.includes("packs/tea-mcp/skills/tea-mcp/SKILL.md") ||
-    !files.includes("packs/tea-guard/skills/tea-guard/SKILL.md")
+    !files.includes("packs/tea-guard/skills/tea-guard/SKILL.md") ||
+    !files.includes("themes/tea-dark.json") ||
+    !files.includes("themes/tea-light.json")
   ) {
-    process.stderr.write("[verify-release] Expected dist/cli/main.js, README.md, LICENSE, and bundled packs assets in tarball.\n");
+    process.stderr.write("[verify-release] Expected dist/cli/main.js, README.md, LICENSE, bundled packs, and bundled themes in tarball.\n");
     process.exit(1);
   }
   process.stdout.write(`[verify-release] Tarball OK (${files.length} files verified).\n`);
@@ -70,7 +73,7 @@ function runLeakGuardTrackedFiles() {
   }
   const lsUntracked = spawnSync(
     "git",
-    ["ls-files", "-z", "--others", "--exclude-standard", "--", "src", "tests", "scripts", "packs"],
+    ["ls-files", "-z", "--others", "--exclude-standard", "--", "src", "tests", "scripts", "packs", "themes"],
     { encoding: "utf8", shell: false },
   );
   const files = Array.from(

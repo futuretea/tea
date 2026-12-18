@@ -6,6 +6,7 @@ import {
   stripFrontmatter,
 } from "@earendil-works/pi-coding-agent";
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { formatExpandCue } from "../../core/tui/action-hint.js";
 import { truncateAnsiToWidth } from "../../core/tui-footer.js";
 
 export const SKILL_INVOCATION_MESSAGE_TYPE = "tea-skill-invocation";
@@ -112,7 +113,8 @@ export function formatSkillBulletLines(
   const title = theme.fg("toolTitle", "Skill");
   const namePart = theme.fg("dim", `(${skillName})`);
   if (!options.expanded) {
-    const hint = options.expandHint ? ` ${theme.fg("dim", `(${options.expandHint})`)}` : "";
+    const cue = formatExpandCue(options.expandHint, theme);
+    const hint = cue ? ` ${cue}` : "";
     return [truncateAnsiToWidth(` ${dot} ${title} ${namePart}${hint}`, safeWidth)];
   }
 

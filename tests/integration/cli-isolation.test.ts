@@ -146,7 +146,15 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(sessionOut.argv[3]).toMatch(/@narumitw\/pi-plan-mode\/dist\/index\.ts$/);
     expect(sessionOut.argv[4]).toBe("-e");
     expect(sessionOut.argv[5]).toMatch(/@narumitw\/pi-goal\/dist\/index\.ts$/);
-    expect(sessionOut.argv.slice(6)).toEqual(["-p", "hi"]);
+    expect(sessionOut.argv[6]).toBe("--theme");
+    expect(sessionOut.argv[7]).toMatch(/themes$/);
+    expect(sessionOut.argv.slice(8)).toEqual(["-p", "hi"]);
+
+    // Explicit --no-themes skips bundled --theme injection
+    const noThemesRun = spawnSync(process.execPath, [CLI_ENTRY, "--no-themes", "-p", "hi"], { cwd: repo, env, encoding: "utf8" });
+    expect(noThemesRun.status).toBe(0);
+    const noThemesOut = JSON.parse(noThemesRun.stdout) as { argv: string[] };
+    expect(noThemesOut.argv).not.toContain("--theme");
 
     // Built-in subcommand skips -e
     const authRun = spawnSync(process.execPath, [CLI_ENTRY, "auth", "status"], { cwd: repo, env, encoding: "utf8" });

@@ -3,8 +3,15 @@ import { makeLinesComponent } from "../core/subagent-render.js";
 import { registerTurnHeaders } from "./prompt-editor-ext.js";
 import { findLatestBranchCustomEntryData } from "./session/branch-state.js";
 import { SKILL_INVOCATION_MESSAGE_TYPE } from "./session/skill-invocation.js";
+import {
+  extractErrorTailLines,
+  formatCompactEditDiffLines,
+  formatErrorTailLines,
+} from "./tui/diff-preview.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 import {
+  type ToolGroupNode,
+  type ToolRailPosition,
   ToolTimelineGroupTracker,
   countDiffLineStats,
   extractToolTargetLabel,
@@ -78,10 +85,47 @@ function extractResultText(result: RenderResultLike): string {
     .join("\n");
 }
 
-function extractEditDiffStats(toolName: string, details: unknown): { added: number; removed: number } | undefined {
-  if (toolName !== "edit") return undefined;
+function extractEditDiffData(
+  toolName: string,
+  details: unknown,
+): { diffStats?: { added: number; removed: number }; diffPreview?: string } {
+  if (toolName !== "edit") return {};
   const diff = (details as { diff?: unknown } | undefined)?.diff;
-  return typeof diff === "string" && diff.length > 0 ? countDiffLineStats(diff) : undefined;
+  if (typeof diff !== "string" || diff.length === 0) return {};
+  return { diffStats: countDiffLineStats(diff), diffPreview: diff };
+}
+
+function extractFilePathArg(args: unknown): string | undefined {
+  if (!args || typeof args !== "object") return undefined;
+  const rec = args as { file_path?: unknown; path?: unknown };
+  const raw = rec.file_path ?? rec.path;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+}
+
+function countNonEmptyOutputLines(toolName: string, result: RenderResultLike, isPartial: boolean, isError: boolean): number | undefined {
+  if (isPartial || isError || (toolName !== "bash" && toolName !== "powershell")) return undefined;
+  const raw = extractResultText(result).trim();
+  if (!raw) return undefined;
+  return raw.split(/\r?\n/).length;
+}
+
+function renderGroupEvidenceLines(
+  members: readonly ToolGroupNode[],
+  width: number,
+  padX: number,
+  hasFollowingGroup: boolean,
+  theme: ThemeLike,
+): string[] {
+  const last = members[members.length - 1]!;
+  const pad = " ".repeat(Math.max(0, padX));
+  const railPrefix = hasFollowingGroup ? `${pad}${theme.fg("dim", "│ ")}  ` : `${pad}  `;
+  if (last.isError && last.errorTail && last.errorTail.length > 0) {
+    return formatErrorTailLines(last.errorTail, width, railPrefix, theme);
+  }
+  if (!last.isError && !last.isPartial && members.length === 1 && last.toolName === "edit" && last.diffPreview) {
+    return formatCompactEditDiffLines(last.diffPreview, last.filePath, width, railPrefix, theme, 3);
+  }
+  return [];
 }
 
 function resolveCallId(toolName: string, ctx: RenderContextLike): string {
@@ -202,6 +246,7 @@ function buildBulletTimelineRenderers(
         id,
         toolName,
         label: extractToolTargetLabel(toolName, args),
+        filePath: extractFilePathArg(args),
         isPartial: ctx.isPartial,
         isError: ctx.isError,
         expanded: ctx.expanded,
@@ -215,30 +260,42 @@ function buildBulletTimelineRenderers(
 
       const rawKeyHint = (context as { keyHint?: (binding: string, desc: string) => string } | undefined)?.keyHint;
       const expandHint = typeof rawKeyHint === "function" ? rawKeyHint("app.tools.expand", "to expand") : undefined;
-      return makeLinesComponent((width) =>
-        tracker.getLeaderGroups(id).map((members) =>
-          formatGroupedToolBulletLine(members, width, ctx.outputPad, t, {
+      return makeLinesComponent((width) => {
+        const groups = tracker.getLeaderGroups(id);
+        return groups.flatMap((members, idx) => {
+          const rail: ToolRailPosition =
+            groups.length <= 1 ? "only" : idx === 0 ? "first" : idx === groups.length - 1 ? "last" : "middle";
+          const bullet = formatGroupedToolBulletLine(members, width, ctx.outputPad, t, {
             runningFilled: state.runningBlinkFilled,
+            rail,
             ...(expandHint ? { expandHint } : {}),
-          }),
-        ),
-      ) as never;
+          });
+          const evidence = renderGroupEvidenceLines(members, width, ctx.outputPad, idx < groups.length - 1, t);
+          return [bullet, ...evidence];
+        });
+      }) as never;
     },
     renderResult(result, options, theme, context) {
       const ctx = context as unknown as RenderContextLike;
       const t = theme as unknown as ThemeLike;
       const res = result as RenderResultLike;
       const id = resolveCallId(toolName, ctx);
-      const diffStats = extractEditDiffStats(toolName, res.details);
+      const { diffStats, diffPreview } = extractEditDiffData(toolName, res.details);
+      const errorTail = ctx.isError && !options.isPartial ? extractErrorTailLines(extractResultText(res), 3) : undefined;
+      const outputLines = countNonEmptyOutputLines(toolName, res, options.isPartial, ctx.isError);
       tracker.upsert({
         id,
         toolName,
         label: ctx.args ? extractToolTargetLabel(toolName, ctx.args) : undefined,
+        filePath: ctx.args ? extractFilePathArg(ctx.args) : undefined,
         isPartial: options.isPartial,
         isError: ctx.isError,
         expanded: options.expanded,
         invalidate: ctx.invalidate,
         diffStats,
+        diffPreview,
+        errorTail,
+        outputLines,
       });
       syncBlinkTimer(state, tracker);
 

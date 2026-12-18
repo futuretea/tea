@@ -1692,8 +1692,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(e1.render(100)).toEqual([]);
     expect(e2.render(100)).toEqual([]);
     expect(e3.render(100).map((l) => stripAnsi(l))).toEqual([
-      " ● Explored 1 file (settings-defaults.js)",
-      " ● Edited 3 files (prompt-editor-ext.ts, index.ts, extensions-self-check.test.ts)",
+      " ├ ● Explored 1 file (settings-defaults.js)",
+      " └ ● Edited 3 files (prompt-editor-ext.ts, index.ts, extensions-self-check.test.ts)",
     ]);
 
     // Consecutive bash commands with shared prefix collapse to "×N"; diverse commands show "+N · <latest>"
@@ -1720,7 +1720,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     });
     expect(e3.render(90)).toEqual([]);
     expect(b1.render(90)).toEqual([]);
-    expect(stripAnsi(b2.render(90).at(-1) ?? "")).toMatch(/^ ● Ran 2 commands \(node -e ' const fs =.*\.\.\. ×2\)$/);
+    expect(stripAnsi(b2.render(90).at(-1) ?? "")).toMatch(/^ └ ● Ran 2 commands \(node -e ' const fs =.*\.\.\. ×2\)$/);
 
     // Diverse bash commands show "+N · <latest>"
     const bDiv = bashWrapped.renderCall({ command: 'grep -rn "setEditorComponent" src/' }, ansiTheme, {
@@ -1733,9 +1733,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       isError: false,
       outputPad: 1,
     });
-    expect(stripAnsi(bDiv.render(90).at(-1) ?? "")).toBe(' ● Ran 3 commands (+2 · grep -rn "setEditorComponent" src/)');
+    expect(stripAnsi(bDiv.render(90).at(-1) ?? "")).toBe(' └ ● Ran 3 commands (+2 · grep -rn "setEditorComponent" src/)');
 
-    // Failed bash splits out of the prior success group and stacks tightly on the next line without blank spacer
+    // Failed bash splits out of the prior success group and stacks tightly with its inline error tail
     const b3State: Record<string, unknown> = {};
     const b3Call = bashWrapped.renderCall({ command: "pnpm build && pnpm run typecheck && pnpm test && pnpm run self-check" }, ansiTheme, {
       toolCallId: "bash-3",
@@ -1753,16 +1753,19 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       ansiTheme,
       { toolCallId: "bash-3", state: b3State, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: true, outputPad: 1 },
     );
-    // Epoch leader renders all 4 tightly stacked lines with zero blank lines between groups
+    // Epoch leader renders all 4 tightly stacked group bullets plus the 1-line inline error tail
     expect(bDiv.render(90)).toEqual([]);
     const stackedLines = b3Call.render(90);
-    expect(stackedLines).toHaveLength(4);
+    expect(stackedLines).toHaveLength(5);
     expect(stripAnsi(stackedLines[2] ?? "")).toContain("Ran 3 commands");
-    const failedNarrow = b3Call.render(56).at(-1) ?? "";
+    expect(stripAnsi(stackedLines[4] ?? "")).toContain("× error");
+    const failedNarrowLines = b3Call.render(56);
+    const failedNarrow = failedNarrowLines[3] ?? "";
     expect(failedNarrow).toContain("\x1b[31m●\x1b[0m");
     expect(failedNarrow).toContain("\x1b[31mfailed\x1b[0m");
     expect(stripAnsi(failedNarrow)).toContain("failed (ctrl+o to expand)");
     expect(measureVisibleWidth(failedNarrow)).toBeLessThanOrEqual(56);
+    expect(measureVisibleWidth(failedNarrowLines[4] ?? "")).toBeLessThanOrEqual(56);
 
     // Width invariance across 48 / 60 / 80 / 110 cols and secret redaction
     const fakeSecret = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
@@ -2148,11 +2151,19 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(stripTestMarkers(multiLines[1] ?? "")).toMatch(/^ > line one/);
     expect(stripTestMarkers(multiLines[2] ?? "")).toMatch(/^   line two/);
 
-    // Bash-mode input keeps neutral monochrome '>' without bright color tint
+    // Intent-reactive coloring: !bash uses warning, /cmd and /skill: use accent, normal/empty stays neutral dim
     editor?.setText("!git status");
     const bashLines = editor?.render(40) ?? [];
-    expect(bashLines[1]).toContain("<dim>></dim>");
-    expect(bashLines[1]).not.toContain("<warning>");
+    expect(bashLines[0]).toContain("<warning>");
+    expect(bashLines[1]).toContain("<warning>></warning>");
+    editor?.setText("/skill:debug fix");
+    const skillLines = editor?.render(40) ?? [];
+    expect(skillLines[0]).toContain("<accent>");
+    expect(skillLines[1]).toContain("<accent>></accent>");
+    editor?.setText("/tools status");
+    const cmdLines = editor?.render(40) ?? [];
+    expect(cmdLines[0]).toContain("<accent>");
+    expect(cmdLines[1]).toContain("<accent>></accent>");
 
     // Non-zero editorPaddingX shrinks gutter to 2 cols so prompt stays single-spaced
     editor?.setPaddingX(1);

@@ -1,4 +1,5 @@
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { formatExpandCue } from "./tui/action-hint.js";
 import {
   type SubagentLiveProgress,
   clipRedactedPreview,
@@ -223,7 +224,8 @@ function renderSettledSubagentLines(
 
   if (!expanded) {
     if (abnormal) {
-      const tail = ` ${theme.fg(meta.color, meta.label)} ${theme.fg("dim", `(${expandHint})`)}`;
+      const cue = formatExpandCue(expandHint, theme);
+      const tail = cue ? ` ${theme.fg(meta.color, meta.label)} ${cue}` : ` ${theme.fg(meta.color, meta.label)}`;
       const budget = width - measureVisibleWidth(head) - measureVisibleWidth(tail) - 3;
       const header = truncateAnsiToWidth(`${head}${formatParensSegment(metrics, budget, theme)}${tail}`, width);
       return [header, ...renderAbnormalCollapsedLines(res, width, theme, pad)];
@@ -370,7 +372,8 @@ function buildParallelResultHeader(
 ): string {
   if (!expanded && res.failed > 0) {
     const detail = `${res.completed}/${res.total} done, ${res.failed} failed${statsParts ? ` · ${statsParts}` : ""}`;
-    const tail = ` ${theme.fg("dim", `(${expandHint})`)}`;
+    const cue = formatExpandCue(expandHint, theme);
+    const tail = cue ? ` ${cue}` : "";
     return truncateAnsiToWidth(`${head}${formatParensSegment(detail, width - measureVisibleWidth(head) - measureVisibleWidth(tail) - 3, theme)}${tail}`, width);
   }
   const failedPart = res.failed > 0 ? `, ${theme.fg("warning", `${res.failed} failed`)}` : "";
