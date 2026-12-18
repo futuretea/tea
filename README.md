@@ -272,4 +272,4 @@ Optional local anti-leak guard: create a gitignored `.tea-local-denylist` (one p
 
 ## License
 
-[MIT](./LICENSE)
+[Apache-2.0](./LICENSE)
