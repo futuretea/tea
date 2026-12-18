@@ -2154,7 +2154,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const fakeKeybindings = { matches: () => false };
     const editor = installedFactory?.(fakeTui, fakeEditorTheme, fakeKeybindings);
     expect(editor).toBeInstanceOf(TeaPromptEditor);
-    expect(editor?.embedWorkingStatus).toBe(true);
+    expect(editor?.embedWorkingStatus).toBe(false);
 
     const stripTestMarkers = (line: string): string =>
       stripAnsi(line.replace(/\x1b_[^\x07]*\x07/g, "")).replace(/<\/?(?:b|accent|warning|dim|borderMuted)>/g, "");

@@ -459,7 +459,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     expect(tight80Rendered.wrappedRows).toEqual([]);
     expect(tight80Rendered.rows[0]).toContain("[READONLY]");
 
-    // Inset hairline borders on TeaPromptEditor (idle + embedded working status) and dashed turn dividers render cleanly without wrapping
+    // Inset hairline borders on TeaPromptEditor (non-embedded working status keeps top border continuous) and dashed turn dividers render cleanly without wrapping
     const fakeEditorTui = { terminal: { rows: 30, columns: 80 }, requestRender: () => {} };
     const fakeEditorTheme = {
       borderColor: (s: string) => s,
@@ -489,8 +489,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       const rendered = await renderInVirtualTerminal(combined, { cols });
       expect(rendered.wrappedRows).toEqual([]);
       expect(rendered.rows[0]).toBe(` ${"╌".repeat(cols - 2)} `);
-      expect(rendered.rows[2]).toContain(" ╶─ ⠋ Brewing · 2s ");
-      expect(rendered.rows[2]).toMatch(/─╴ $/);
+      expect(rendered.rows[2]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
       expect(rendered.rows[4]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
     }
   });

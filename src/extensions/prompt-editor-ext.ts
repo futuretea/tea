@@ -179,7 +179,7 @@ export class TeaPromptEditor extends CustomEditor {
     getUiTheme: () => PromptUiTheme | undefined,
     onDraftChange?: (text: string) => void,
   ) {
-    super(tui, editorTheme, keybindings, { embedWorkingStatus: true });
+    super(tui, editorTheme, keybindings, { embedWorkingStatus: false });
     this.getUiTheme = getUiTheme;
     this.onDraftChange = onDraftChange;
   }
