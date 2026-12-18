@@ -4,7 +4,6 @@ import {
   type ExtensionAPI,
   type ModelRuntime,
   SessionManager,
-  SettingsManager,
   createAgentSession,
 } from "@earendil-works/pi-coding-agent";
 import { type GrantedSkillContent, formatModelRef } from "./agent-cards.js";
@@ -21,49 +20,46 @@ import {
   resolveSubagentSegmentOutcome,
   summarizeSubagentToolInput,
 } from "./subagent-activity.js";
+import {
+  DEFAULT_SUBAGENT_MAX_TURNS,
+  DEFAULT_SUBAGENT_TIMEOUT_MS,
+  HARD_MAX_SUBAGENT_TIMEOUT_MS,
+  HARD_MAX_SUBAGENT_TURNS,
+  READONLY_SUBAGENT_EXCLUDED_TOOLS,
+  READONLY_SUBAGENT_TOOLS,
+  SHELL_SUBAGENT_TOOLS,
+  SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
+  type SubagentBudget,
+  WRITE_SUBAGENT_TOOLS,
+  createSubagentIsolationSettings,
+  isReadonlyToolAllowed,
+  resolveSubagentBudget,
+  resolveSubagentTools,
+} from "./subagent/subagent-isolation.js";
 
 export {
+  DEFAULT_SUBAGENT_MAX_TURNS,
+  DEFAULT_SUBAGENT_TIMEOUT_MS,
+  HARD_MAX_SUBAGENT_TIMEOUT_MS,
+  HARD_MAX_SUBAGENT_TURNS,
+  READONLY_SUBAGENT_EXCLUDED_TOOLS,
+  READONLY_SUBAGENT_TOOLS,
+  SHELL_SUBAGENT_TOOLS,
+  SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
   type SubagentActivityEvent,
   SubagentActivityLog,
+  type SubagentBudget,
   type SubagentLiveProgress,
   type SubagentStepRecord,
   type SubagentUsageTotals,
+  WRITE_SUBAGENT_TOOLS,
+  createSubagentIsolationSettings,
   formatSubagentActivity,
+  isReadonlyToolAllowed,
+  resolveSubagentBudget,
+  resolveSubagentTools,
   summarizeSubagentToolInput,
 };
-
-export const READONLY_SUBAGENT_TOOLS = ["read", "grep", "find", "ls"] as const;
-export const SHELL_SUBAGENT_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
-export const WRITE_SUBAGENT_TOOLS = ["read", "grep", "find", "ls", "edit", "write", "bash"] as const;
-
-export const SUBAGENT_ALWAYS_EXCLUDED_TOOLS = [
-  "powershell",
-  "codemode",
-  "tool_search",
-  "mcp__*",
-  "subagent",
-  "parallel_readonly_subagents",
-] as const;
-
-export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
-  "bash",
-  "powershell",
-  "edit",
-  "write",
-  "codemode",
-  "tool_search",
-  "mcp__*",
-  "subagent",
-  "parallel_readonly_subagents",
-] as const;
-
-const READONLY_TOOL_SET = new Set<string>(READONLY_SUBAGENT_TOOLS);
-
-export const DEFAULT_SUBAGENT_MAX_TURNS = 8;
-export const HARD_MAX_SUBAGENT_TURNS = 20;
-export const DEFAULT_SUBAGENT_TIMEOUT_MS = 120_000;
-export const HARD_MAX_SUBAGENT_TIMEOUT_MS = 300_000;
-const MIN_SUBAGENT_TIMEOUT_MS = 50;
 
 export type SubagentEffortPolicy =
   | "session_override"
@@ -71,11 +67,6 @@ export type SubagentEffortPolicy =
   | "config_default"
   | "inherit_parent"
   | "default";
-
-export interface SubagentBudget {
-  maxTurns: number;
-  timeoutMs: number;
-}
 
 export type SubagentRunStatus = "completed" | "turn_budget_exceeded" | "timeout" | "aborted" | "error";
 
@@ -134,59 +125,6 @@ export interface SubagentResult {
   resumedFrom?: string;
   messages?: ReadonlyArray<unknown>;
   error?: string;
-}
-
-export function resolveSubagentBudget(input?: { maxTurns?: number; timeoutMs?: number }): SubagentBudget {
-  const rawTurns = input?.maxTurns ?? DEFAULT_SUBAGENT_MAX_TURNS;
-  const maxTurns = Number.isFinite(rawTurns)
-    ? Math.max(1, Math.min(HARD_MAX_SUBAGENT_TURNS, Math.floor(rawTurns)))
-    : DEFAULT_SUBAGENT_MAX_TURNS;
-
-  const rawTimeout = input?.timeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS;
-  const timeoutMs = Number.isFinite(rawTimeout)
-    ? Math.max(MIN_SUBAGENT_TIMEOUT_MS, Math.min(HARD_MAX_SUBAGENT_TIMEOUT_MS, Math.floor(rawTimeout)))
-    : DEFAULT_SUBAGENT_TIMEOUT_MS;
-
-  return { maxTurns, timeoutMs };
-}
-
-export function isReadonlyToolAllowed(toolName: string): boolean {
-  return READONLY_TOOL_SET.has(toolName);
-}
-
-export function resolveSubagentTools(capability: SubagentCapability): {
-  tools: readonly string[];
-  excludedTools: readonly string[];
-} {
-  if (capability === "write") {
-    return {
-      tools: WRITE_SUBAGENT_TOOLS,
-      excludedTools: SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
-    };
-  }
-  if (capability === "shell" || capability === "readonly-shell") {
-    return {
-      tools: SHELL_SUBAGENT_TOOLS,
-      excludedTools: ["edit", "write", ...SUBAGENT_ALWAYS_EXCLUDED_TOOLS],
-    };
-  }
-  return {
-    tools: READONLY_SUBAGENT_TOOLS,
-    excludedTools: READONLY_SUBAGENT_EXCLUDED_TOOLS,
-  };
-}
-
-export function createSubagentIsolationSettings(): SettingsManager {
-  return SettingsManager.inMemory(
-    {
-      packages: [],
-      extensions: [],
-      skills: [],
-      prompts: [],
-      themes: [],
-    },
-    { projectTrusted: false },
-  );
 }
 
 function buildRuntimePolicyHeader(

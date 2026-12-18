@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isInteractiveTuiMode } from "./session/branch-state.js";
 import { resolveMountedAgents } from "../core/agent-cards.js";
 import { resolveEffectiveConfig, resolveTeaHome } from "../core/config-layers.js";
 import { type FooterThemeAdapter, type FooterThemeColor, truncateAnsiToWidth } from "../core/tui-footer.js";
@@ -42,10 +43,10 @@ function readTeaVersion(): string {
       cachedTeaVersion = parsed.version.trim();
       return cachedTeaVersion;
     }
-  } catch {
-    return "0.3.1";
+  } catch (err) {
+    void err;
   }
-  return "0.3.1";
+  return "dev";
 }
 
 function normalizeHomeDir(homeDir: string): string {
@@ -109,7 +110,7 @@ export function renderTeaStartupHeaderLines(
   const safeWidth = Math.max(1, Math.floor(width));
   const versionTag = theme.fg("dim", `v${snapshot.version}`);
   const workspaceLine = formatWorkspaceSummary(snapshot, theme);
-  const commandsLine = theme.fg("muted", "/effort  /tools  /subagent  /readonly  /plan");
+  const commandsLine = theme.fg("muted", "/effort  /tools  /subagent  /btw  /readonly  /gate  /plan  /goal");
 
   if (safeWidth < WORDMARK_MIN_WIDTH) {
     const compactBrand = `${theme.bold(theme.fg("accent", "tea"))} ${versionTag}`;
@@ -159,7 +160,7 @@ function collectStartupSnapshot(cwd: string, env: NodeJS.ProcessEnv): Omit<Start
 }
 
 function installStartupHeader(ctx: ExtensionContext, env: NodeJS.ProcessEnv): void {
-  if (!ctx.hasUI) return;
+  if (!isInteractiveTuiMode(ctx)) return;
   const ui = ctx.ui as UiWithHeader;
   if (typeof ui.setHeader !== "function") return;
   const baseSnapshot = collectStartupSnapshot(ctx.cwd, env);

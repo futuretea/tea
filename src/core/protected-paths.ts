@@ -31,9 +31,23 @@ const DIRECT_WRITER_BINS = new Set([
   "copy-item",
 ]);
 
-const COMMAND_WRAPPER_BINS = new Set(["env", "command", "sudo", "exec", "nohup"]);
+export const COMMAND_WRAPPER_BINS = new Set(["env", "command", "sudo", "exec", "nohup", "nice", "time", "timeout"]);
 const SHELL_RUNNER_BINS = new Set(["sh", "bash", "zsh", "dash", "ksh", "pwsh", "powershell"]);
-const POSIX_SHELL_VALUE_FLAGS = new Set(["-o", "+o"]);
+const POSIX_SHELL_VALUE_FLAGS = new Set(["-o", "+o", "--rcfile", "--init-file"]);
+
+const WRAPPER_VALUE_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["sudo", new Set(["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U", "--user", "--group", "--chdir", "--prompt"])],
+  ["env", new Set(["-u", "-C", "--unset", "--chdir"])],
+  ["nice", new Set(["-n", "--adjustment"])],
+  ["exec", new Set(["-a"])],
+  ["timeout", new Set(["-k", "-s", "--kill-after", "--signal"])],
+]);
+
+const NESTED_DEPTH_FAIL_CLOSED_RULE: ProtectedPathRule = {
+  glob: "<nested-shell-depth-limit>",
+  reason: "Nested shell depth limit exceeded while protectedPaths are active.",
+  sourceLayer: "default",
+};
 
 function readQuotedRedirToken(segment: string, start: number, quote: string): { target: string; nextIdx: number } {
   let out = "";
@@ -71,37 +85,54 @@ function consumeRedirOperator(segment: string, gtIndex: number): number | null {
   return gtIndex + 1;
 }
 
-export function extractRedirectionTargets(segment: string): string[] {
-  const targets: string[] = [];
-  let quote: "'" | '"' | null = null;
-  let escaped = false;
+interface RedirScanState {
+  quote: "'" | '"' | null;
+  escaped: boolean;
+}
 
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i] ?? "";
-    if (escaped) {
-      escaped = false;
-      continue;
+function advanceRedirScanMeta(ch: string, state: RedirScanState): boolean {
+  if (state.escaped) { state.escaped = false; return true; }
+  if (ch === "\\" && state.quote !== "'") { state.escaped = true; return true; }
+  if (state.quote) { if (ch === state.quote) state.quote = null; return true; }
+  if (ch === "'" || ch === '"') { state.quote = ch; return true; }
+  return false;
+}
+
+function isClosingDoubleBracketAt(text: string, i: number): boolean {
+  if (text[i] !== "]" || text[i + 1] !== "]") return false;
+  const prev = text[i - 1] ?? "";
+  const after = text[i + 2] ?? "";
+  return /\s/.test(prev) && (!after || /[\s;&|<>#)]/.test(after));
+}
+
+function stripLeadingDoubleBracketBody(segment: string): string {
+  const trimmed = segment.trimStart();
+  if (!/^(\[\[)(?:\s|$)/.test(trimmed)) return segment;
+
+  const state: RedirScanState = { quote: null, escaped: false };
+  for (let i = 2; i < trimmed.length; i += 1) {
+    if (advanceRedirScanMeta(trimmed[i] ?? "", state)) continue;
+    if (isClosingDoubleBracketAt(trimmed, i)) {
+      return trimmed.slice(i + 2);
     }
-    if (ch === "\\" && quote !== "'") {
-      escaped = true;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
+  }
+  return segment;
+}
+
+export function extractRedirectionTargets(segment: string): string[] {
+  const scannable = stripLeadingDoubleBracketBody(segment);
+  const targets: string[] = [];
+  const state: RedirScanState = { quote: null, escaped: false };
+
+  for (let i = 0; i < scannable.length; i += 1) {
+    const ch = scannable[i] ?? "";
+    if (advanceRedirScanMeta(ch, state)) continue;
+    if (ch === "#" && (i === 0 || /\s/.test(scannable[i - 1] ?? ""))) break;
     if (ch !== ">") continue;
 
-    const afterOp = consumeRedirOperator(segment, i);
-    if (afterOp === null) {
-      i += 1;
-      continue;
-    }
-    const { target, nextIdx } = readRedirToken(segment, afterOp);
+    const afterOp = consumeRedirOperator(scannable, i);
+    if (afterOp === null) { i += 1; continue; }
+    const { target, nextIdx } = readRedirToken(scannable, afterOp);
     if (target && !target.startsWith("&")) targets.push(target);
     i = Math.max(i, nextIdx - 1);
   }
@@ -142,15 +173,18 @@ function consumeQuoteOrEscape(ch: string, state: SegmentScanState): boolean {
 function consumeDollarSubshell(command: string, start: number): { end: number; raw: string; inner: string[] } {
   let depth = 1;
   let j = start + 2;
-  let sub = "";
+  const subState: SegmentScanState = { current: "", inSingle: false, inDouble: false, escaped: false };
   while (j < command.length && depth > 0) {
     const sc = command[j] ?? "";
-    if (sc === "(") depth += 1;
-    else if (sc === ")") depth -= 1;
-    if (depth > 0) sub += sc;
     j += 1;
+    if (consumeQuoteOrEscape(sc, subState)) continue;
+    if (!subState.inSingle && !subState.inDouble) {
+      if (sc === "(") depth += 1;
+      else if (sc === ")") depth -= 1;
+    }
+    if (depth > 0) subState.current += sc;
   }
-  const inner = sub.trim() ? splitShellSegments(sub) : [];
+  const inner = subState.current.trim() ? splitShellSegments(subState.current) : [];
   return { end: j - 1, raw: command.slice(start, j), inner };
 }
 
@@ -172,9 +206,13 @@ function consumeSubshell(command: string, start: number): { end: number; raw: st
   return null;
 }
 
-function matchSegmentDelimiter(ch: string, next: string): number {
+function matchSegmentDelimiter(prev: string, ch: string, next: string): number {
   if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) return 2;
-  if (ch === ";" || ch === "|" || ch === "\n" || ch === "\r") return 1;
+  if (ch === ";" || ch === "\n" || ch === "\r") return 1;
+  // Pipe '|' separator (exclude '>|' noclobber redirection).
+  if (ch === "|" && prev !== ">") return 1;
+  // Single '&' background separator (exclude redirections like '>&', '&>', '2>&1', '<&').
+  if (ch === "&" && prev !== ">" && prev !== "<" && next !== ">") return 1;
   return 0;
 }
 
@@ -205,7 +243,8 @@ export function splitShellSegments(command: string): string[] {
     }
 
     if (!state.inSingle && !state.inDouble) {
-      const delimLen = matchSegmentDelimiter(ch, next);
+      const prev = i > 0 ? (command[i - 1] ?? "") : "";
+      const delimLen = matchSegmentDelimiter(prev, ch, next);
       if (delimLen > 0) {
         pushCurrent();
         i += delimLen - 1;
@@ -252,21 +291,43 @@ function toPosixPath(p: string): string {
   return p.replace(/\\/g, "/").replace(/^\.\//, "");
 }
 
+function skipLeadingRedirToken(tokens: string[], idx: number): number {
+  const tok = tokens[idx] ?? "";
+  if (/^(?:\d+)?(?:>>?|>\||<|<>|&>>?|>&|<&)$/.test(tok)) return idx + 2;
+  if (/^(?:\d+)?(?:>>?|>\||<|&>>?|>&|<&).+/.test(tok)) return idx + 1;
+  return idx;
+}
+
+function skipWrapperOptions(wrapper: string, tokens: string[], start: number): number {
+  const valueFlags = WRAPPER_VALUE_FLAGS.get(wrapper);
+  let idx = start;
+  while (idx < tokens.length) {
+    const tok = tokens[idx] ?? "";
+    if (tok === "--") { idx += 1; break; }
+    if (valueFlags?.has(tok)) { idx += 2; continue; }
+    if (tok.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) { idx += 1; continue; }
+    break;
+  }
+  if (wrapper === "timeout" && idx < tokens.length && /^\d+(?:\.\d+)?[smhd]?$/i.test(tokens[idx] ?? "")) {
+    idx += 1;
+  }
+  return idx;
+}
+
 export function parseCommandHead(segment: string): { bin: string; args: string[] } | null {
   const tokens = tokenizeSegment(segment);
   let idx = 0;
   while (idx < tokens.length) {
     const tok = tokens[idx] ?? "";
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
-      idx += 1;
-      continue;
-    }
+    const afterRedir = skipLeadingRedirToken(tokens, idx);
+    if (afterRedir !== idx) { idx = afterRedir; continue; }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) { idx += 1; continue; }
     const base = basename(tok).toLowerCase();
+    if (base === "env" && (tokens[idx + 1] === "-S" || tokens[idx + 1] === "--split-string" || tokens[idx + 1]?.startsWith("--split-string="))) {
+      break;
+    }
     if (COMMAND_WRAPPER_BINS.has(base)) {
-      idx += 1;
-      while (idx < tokens.length && (tokens[idx]?.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx] ?? ""))) {
-        idx += 1;
-      }
+      idx = skipWrapperOptions(base, tokens, idx + 1);
       continue;
     }
     break;
@@ -284,16 +345,24 @@ function isShellCommandFlag(bin: string, arg: string): boolean {
   return /^-[A-Za-z]*c[A-Za-z]*$/.test(arg);
 }
 
+function extractEnvSplitCommand(args: string[]): string | null {
+  const first = args[0] ?? "";
+  if (first === "-S" || first === "--split-string") return args[1] ?? null;
+  if (first.startsWith("--split-string=")) return first.slice("--split-string=".length) || null;
+  return null;
+}
+
 export function extractNestedShellCommand(bin: string, args: string[]): string | null {
+  if (bin === "env") return extractEnvSplitCommand(args);
   if (!SHELL_RUNNER_BINS.has(bin)) return null;
+  let sawCommandFlag = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? "";
-    if (arg === "--" || (!arg.startsWith("-") && !arg.startsWith("+"))) break;
-    if (POSIX_SHELL_VALUE_FLAGS.has(arg)) {
-      i += 1;
-      continue;
-    }
-    if (isShellCommandFlag(bin, arg)) return args[i + 1] ?? null;
+    if (arg === "--") return sawCommandFlag ? (args[i + 1] ?? null) : null;
+    if (POSIX_SHELL_VALUE_FLAGS.has(arg)) { i += 1; continue; }
+    if (isShellCommandFlag(bin, arg)) { sawCommandFlag = true; continue; }
+    if (arg.startsWith("-") || arg.startsWith("+")) continue;
+    return sawCommandFlag ? arg : null;
   }
   return null;
 }
@@ -488,7 +557,8 @@ export function findProtectedPathHitInCommand(
   cwd?: string,
   depth = 0,
 ): ProtectedPathRule | null {
-  if (rules.length === 0 || depth > 3) return null;
+  if (rules.length === 0) return null;
+  if (depth > 3) return NESTED_DEPTH_FAIL_CLOSED_RULE;
   for (const segment of splitShellSegments(command)) {
     const hit = findProtectedPathHitInSegment(segment, rules, cwd, depth);
     if (hit) return hit;

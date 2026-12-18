@@ -12,6 +12,7 @@ export interface SubagentProfileConfig {
   effort?: SubagentEffort;
   maxTurns?: number;
   timeoutMs?: number;
+  skills?: string[];
 }
 
 export interface SubagentsConfig {
@@ -45,16 +46,39 @@ export interface MountsConfig {
   skillBudget?: Partial<SkillBudgetConfig>;
 }
 
+export interface MountsAppendConfig {
+  rules?: string[];
+  skills?: string[];
+  agents?: string[];
+  packs?: string[];
+  skillTiers?: SkillTierRule[];
+}
+
+export interface BundledExtensionsConfig {
+  plan: boolean;
+  goal: boolean;
+}
+
 export interface ProtectedPathRule {
   glob: string;
   reason?: string;
   sourceLayer: SourceLayer;
 }
 
+export type StaleWriteCheckMode = "off" | "warn" | "block";
+
+export interface RunawayGuardConfig {
+  enabled: boolean;
+  threshold: number;
+}
+
 export interface GuardrailsConfig {
   readonly: boolean;
   gitWriteAuth: boolean;
   secretDrop: boolean;
+  redactToolOutput?: boolean;
+  staleWriteCheck?: StaleWriteCheckMode;
+  runawayGuard?: RunawayGuardConfig;
   protectedPaths?: ProtectedPathRule[];
 }
 
@@ -72,6 +96,7 @@ export interface GateConfig {
 export interface TeaEffectiveConfig {
   teaHome: string;
   piSettings: Record<string, unknown>;
+  bundledExtensions: BundledExtensionsConfig;
   mounts: MountsConfig;
   guardrails: GuardrailsConfig;
   subagents: SubagentsConfig;
@@ -82,6 +107,7 @@ export interface ConfigResolveResult {
   effective: TeaEffectiveConfig;
   sources: string[];
   warnings: string[];
+  errors: string[];
 }
 
 export interface SyncPiSettingsResult {
@@ -98,6 +124,14 @@ export const NON_EXECUTABLE_PI_KEYS = [
   "hideThinkingBlock",
   "compaction",
   "terminal",
+  "markdown",
+  "images",
+  "retry",
+  "cacheWarming",
+  "branchSummary",
+  "editorPaddingX",
+  "defaultTools",
+  "notices",
 ] as const;
 
 export const DEFAULT_SKILL_BUDGET: SkillBudgetConfig = {

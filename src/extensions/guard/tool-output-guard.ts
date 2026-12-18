@@ -1,0 +1,109 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { GuardrailsConfig } from "../../core/config-schema.js";
+import { FileReadLedger } from "../../core/guard/read-ledger.js";
+import { RunawayLoopGuard } from "../../core/guard/runaway-guard.js";
+import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+
+export interface OptionalGuardsState {
+  readonly readLedger: FileReadLedger;
+  readonly runawayGuard: RunawayLoopGuard;
+}
+
+export function createOptionalGuardsState(): OptionalGuardsState {
+  return {
+    readLedger: new FileReadLedger(),
+    runawayGuard: new RunawayLoopGuard(),
+  };
+}
+
+function readPathFromInput(input: unknown): string {
+  if (!input || typeof input !== "object") return "";
+  const rec = input as Record<string, unknown>;
+  if (typeof rec.path === "string") return rec.path;
+  return typeof rec.file_path === "string" ? rec.file_path : "";
+}
+
+export function evaluateOptionalPreWriteGuard(
+  event: { toolName: string; input?: unknown },
+  guardrails: GuardrailsConfig,
+  ctx: ExtensionContext,
+  state: OptionalGuardsState,
+): { block: true; reason: string } | undefined {
+  const mode = guardrails.staleWriteCheck ?? "off";
+  if (mode === "off" || (event.toolName !== "write" && event.toolName !== "edit")) return undefined;
+  const targetPath = readPathFromInput(event.input);
+  if (!targetPath) return undefined;
+
+  const check = state.readLedger.checkBeforeWrite(targetPath, ctx.cwd);
+  if (check.status === "ok") return undefined;
+
+  const detail =
+    check.status === "unread"
+      ? `File "${targetPath}" has not been read in this session yet.`
+      : `File "${targetPath}" changed on disk since it was last read in this session.`;
+  if (mode === "block") {
+    return {
+      block: true,
+      reason: `[guard-stale-write] ${detail} Read the latest file contents before modifying it.`,
+    };
+  }
+  ctx.ui.notify(`[guard-stale-write] Warning: ${detail}`, "warning");
+  return undefined;
+}
+
+interface TextPartLike {
+  type: string;
+  text?: string;
+}
+
+function redactContentBlocks(
+  content: ReadonlyArray<TextPartLike> | undefined,
+): { changed: boolean; next: TextPartLike[] } {
+  if (!Array.isArray(content)) return { changed: false, next: [] };
+  let changed = false;
+  const next = content.map((part) => {
+    if (part.type !== "text" || typeof part.text !== "string") return part;
+    const redacted = redactHighConfidenceSecrets(part.text);
+    if (redacted.matchedRuleIds.length === 0) return part;
+    changed = true;
+    return { ...part, text: redacted.text };
+  });
+  return { changed, next };
+}
+
+export function applyOptionalPostToolGuards(
+  event: { toolName: string; input?: unknown; isError?: boolean; content?: ReadonlyArray<TextPartLike> },
+  guardrails: GuardrailsConfig,
+  ctx: ExtensionContext,
+  state: OptionalGuardsState,
+): { content: TextPartLike[] } | undefined {
+  const staleMode = guardrails.staleWriteCheck ?? "off";
+  if (staleMode !== "off" && !event.isError && (event.toolName === "read" || event.toolName === "write" || event.toolName === "edit")) {
+    const path = readPathFromInput(event.input);
+    if (path) state.readLedger.recordRead(path, ctx.cwd);
+  }
+
+  let modified = false;
+  let content: TextPartLike[] = Array.isArray(event.content) ? [...event.content] : [];
+
+  if (guardrails.redactToolOutput === true) {
+    const redacted = redactContentBlocks(content);
+    if (redacted.changed) {
+      content = redacted.next;
+      modified = true;
+    }
+  }
+
+  if (guardrails.runawayGuard?.enabled === true) {
+    const hint = state.runawayGuard.observe(
+      { toolName: event.toolName, input: event.input, isError: Boolean(event.isError) },
+      guardrails.runawayGuard.threshold,
+    );
+    if (hint) {
+      content.push({ type: "text", text: hint });
+      modified = true;
+    }
+  }
+
+  return modified ? { content } : undefined;
+}

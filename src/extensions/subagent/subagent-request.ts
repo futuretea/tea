@@ -1,0 +1,193 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+  type ResolvedAgentCards,
+  formatAgentProfileBadge,
+  resolveGrantedSkills,
+  resolveMountedAgents,
+} from "../../core/agent-cards.js";
+import {
+  type SubagentCapability,
+  type TeaEffectiveConfig,
+  resolveTeaHome,
+} from "../../core/config-layers.js";
+import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import {
+  DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY,
+  HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY,
+  HARD_MAX_PARALLEL_SUBAGENT_TASKS,
+  clampParallelReadonlyCapability,
+} from "../../core/subagent-parallel.js";
+import {
+  DEFAULT_SUBAGENT_MAX_TURNS,
+  DEFAULT_SUBAGENT_TIMEOUT_MS,
+  HARD_MAX_SUBAGENT_TIMEOUT_MS,
+  HARD_MAX_SUBAGENT_TURNS,
+  type SubagentRequest,
+} from "../../core/subagent-policy.js";
+import {
+  readSessionSubagentOverrides,
+  resolveEffectiveSubagentEffort,
+  resolveEffectiveSubagentModel,
+} from "../subagent-overrides.js";
+import { clampOptionalCeiling } from "../subagent-ui.js";
+
+const CommonTaskBudgetFields = {
+  skills: Type.Optional(
+    Type.Array(Type.String(), {
+      description: "Optional skill names to grant on demand (respects skillTiers; disabled skills are rejected).",
+    }),
+  ),
+  maxTurns: Type.Optional(
+    Type.Number({
+      description: `Maximum turns (default ${DEFAULT_SUBAGENT_MAX_TURNS}, hard cap ${HARD_MAX_SUBAGENT_TURNS}).`,
+    }),
+  ),
+  timeoutMs: Type.Optional(
+    Type.Number({
+      description: `Hard timeout in milliseconds (default ${DEFAULT_SUBAGENT_TIMEOUT_MS}, hard cap ${HARD_MAX_SUBAGENT_TIMEOUT_MS}).`,
+    }),
+  ),
+};
+
+export const SubagentParams = Type.Object({
+  agent: Type.Optional(
+    Type.String({
+      description: "Optional mounted agent role name (from mounts.agents or mounts.packs). Defaults to an isolated read-only subagent.",
+    }),
+  ),
+  prompt: Type.String({ description: "Scoped task prompt for the isolated subagent." }),
+  resume: Type.Optional(
+    Type.String({
+      description: "Optional prior subagent run ID from this session to continue its conversation with a fresh turn budget.",
+    }),
+  ),
+  ...CommonTaskBudgetFields,
+});
+
+export const ParallelSubagentTaskItemParams = Type.Object({
+  id: Type.Optional(Type.String({ description: "Optional short label for this task in progress and summary output." })),
+  agent: Type.Optional(
+    Type.String({
+      description: "Optional mounted agent role name (allows readonly and readonly-shell; shell/write cards are clamped to readonly).",
+    }),
+  ),
+  prompt: Type.String({ description: "Read-only research or review task prompt for this parallel worker." }),
+  ...CommonTaskBudgetFields,
+});
+
+export const ParallelReadonlySubagentsParams = Type.Object({
+  tasks: Type.Array(ParallelSubagentTaskItemParams, {
+    minItems: 1,
+    maxItems: HARD_MAX_PARALLEL_SUBAGENT_TASKS,
+    description: `1 to ${HARD_MAX_PARALLEL_SUBAGENT_TASKS} independent read-only subagent tasks to execute in parallel.`,
+  }),
+  maxConcurrency: Type.Optional(
+    Type.Number({
+      description: `Maximum concurrent workers (default ${DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY}, hard cap ${HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY}).`,
+    }),
+  ),
+});
+
+export type CapabilityClampMode = "configured" | "parallel-readonly";
+
+export interface SingleTaskInput {
+  agent?: string;
+  prompt: string;
+  resume?: string;
+  skills?: string[];
+  maxTurns?: number;
+  timeoutMs?: number;
+}
+
+function resolveEffectiveCapability(
+  mode: CapabilityClampMode,
+  cardCapability: SubagentCapability | undefined,
+  defaultCapability: SubagentCapability,
+): SubagentCapability {
+  const base = cardCapability ?? defaultCapability;
+  if (mode === "parallel-readonly") return clampParallelReadonlyCapability(base);
+  return base;
+}
+
+export function prepareSubagentRequest(args: {
+  task: SingleTaskInput;
+  mode: CapabilityClampMode;
+  teaHome: string;
+  effective: TeaEffectiveConfig;
+  mounted: ResolvedAgentCards;
+  readonlyModeEnabled: boolean;
+  signal?: AbortSignal;
+  ctx: ExtensionContext;
+}):
+  | { ok: true; request: SubagentRequest; skipped: Array<{ name: string; reason: string }> }
+  | { ok: false; error: string } {
+  if (!args.task.prompt || !args.task.prompt.trim()) {
+    return { ok: false, error: "Subagent prompt must be a non-empty string." };
+  }
+
+  const requestedAgent = args.task.agent?.trim();
+  const card = requestedAgent ? args.mounted.byName.get(requestedAgent) : undefined;
+  if (requestedAgent && !card) {
+    const available = args.mounted.agents.map((a) => `${a.name} [${formatAgentProfileBadge(a)}]`).join(", ") || "none";
+    return { ok: false, error: `Unknown agent "${requestedAgent}". Mounted agents: ${available}.` };
+  }
+
+  const overrides = readSessionSubagentOverrides(args.ctx);
+  const resolvedModel = resolveEffectiveSubagentModel({
+    card,
+    configDefaultModel: args.effective.subagents.defaultModel,
+    overrides,
+    ctx: args.ctx,
+  });
+  if (!resolvedModel.ok) return { ok: false, error: resolvedModel.error };
+
+  const capability = resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability);
+  const requestedSkills = [...(card?.defaultSkills ?? []), ...(args.task.skills ?? [])];
+  const { granted, skipped } = resolveGrantedSkills(requestedSkills, args.effective.mounts, args.ctx.cwd, args.teaHome);
+  const { thinkingLevel, effortPolicy } = resolveEffectiveSubagentEffort({
+    card,
+    configDefaultEffort: args.effective.subagents.defaultEffort,
+    overrides,
+    parentThinkingLevel: args.ctx.thinkingLevel,
+  });
+
+  return {
+    ok: true,
+    skipped,
+    request: {
+      prompt: args.task.prompt,
+      cwd: args.ctx.cwd,
+      agentDir: args.teaHome,
+      capability,
+      agentName: card?.name,
+      rolePrompt: card?.body,
+      grantedSkills: granted,
+      guardrails: args.effective.guardrails,
+      readonlyModeEnabled: args.mode === "parallel-readonly" ? true : args.readonlyModeEnabled,
+      maxTurns: clampOptionalCeiling(args.task.maxTurns, card?.maxTurns),
+      timeoutMs: clampOptionalCeiling(args.task.timeoutMs, card?.timeoutMs),
+      signal: args.signal,
+      model: resolvedModel.model,
+      thinkingLevel,
+      effortPolicy,
+    },
+  };
+}
+
+export function loadSubagentRuntimeContext(cwd: string, env: NodeJS.ProcessEnv): {
+  teaHome: string;
+  effective: TeaEffectiveConfig;
+  mounted: ResolvedAgentCards;
+} {
+  const teaHome = resolveTeaHome(env);
+  const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
+  const mounted = resolveMountedAgents(
+    effective.mounts.agents,
+    effective.subagents,
+    cwd,
+    undefined,
+    effective.mounts.packs,
+  );
+  return { teaHome, effective, mounted };
+}

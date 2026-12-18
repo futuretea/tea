@@ -7,26 +7,17 @@ import {
 } from "../core/agent-cards.js";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-layers.js";
 import type { SubagentEffortPolicy } from "../core/subagent-policy.js";
+import { findLatestBranchCustomEntryData } from "./session/branch-state.js";
 
 const READONLY_MODE_ENTRY_TYPE = "tea-readonly-mode";
 const LEGACY_PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
 
 export function readSessionReadonlyMode(ctx: ExtensionContext): boolean {
-  let enabled = false;
-  try {
-    for (const entry of ctx.sessionManager.getEntries()) {
-      if (
-        entry.type === "custom" &&
-        (entry.customType === READONLY_MODE_ENTRY_TYPE || entry.customType === LEGACY_PLAN_MODE_ENTRY_TYPE)
-      ) {
-        const data = entry.data as { enabled?: unknown } | undefined;
-        if (typeof data?.enabled === "boolean") enabled = data.enabled;
-      }
-    }
-  } catch {
-    return enabled;
-  }
-  return enabled;
+  const data = findLatestBranchCustomEntryData<{ enabled?: unknown }>(ctx, [
+    READONLY_MODE_ENTRY_TYPE,
+    LEGACY_PLAN_MODE_ENTRY_TYPE,
+  ]);
+  return typeof data?.enabled === "boolean" ? data.enabled : false;
 }
 
 export const SUBAGENT_OVERRIDES_ENTRY_TYPE = "tea-subagent-overrides";
@@ -109,17 +100,8 @@ function sanitizeOverridesData(raw: unknown): SubagentSessionOverrides {
 }
 
 export function readSessionSubagentOverrides(ctx: ExtensionContext): SubagentSessionOverrides {
-  let latest = createEmptySessionOverrides();
-  try {
-    for (const entry of ctx.sessionManager.getEntries()) {
-      if (entry.type === "custom" && entry.customType === SUBAGENT_OVERRIDES_ENTRY_TYPE) {
-        latest = sanitizeOverridesData(entry.data);
-      }
-    }
-  } catch {
-    return latest;
-  }
-  return latest;
+  const data = findLatestBranchCustomEntryData<unknown>(ctx, [SUBAGENT_OVERRIDES_ENTRY_TYPE]);
+  return data === undefined ? createEmptySessionOverrides() : sanitizeOverridesData(data);
 }
 
 export function cloneSessionOverrides(source: SubagentSessionOverrides): SubagentSessionOverrides {

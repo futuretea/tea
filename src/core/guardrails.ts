@@ -10,7 +10,6 @@ import {
   matchesProtectedPath,
   parseCommandHead,
   splitShellSegments,
-  tokenizeSegment,
 } from "./protected-paths.js";
 
 export { matchesProtectedPath };
@@ -24,6 +23,7 @@ export interface ToolCallGuardInput {
   toolName: string;
   input: Record<string, unknown>;
   cwd?: string;
+  toolAnnotations?: { readOnlyHint?: boolean };
 }
 
 export type GuardrailDecision =
@@ -36,8 +36,11 @@ export interface GitWriteDetection {
   subcommand?: string;
 }
 
-const SECRET_RULES: ReadonlyArray<{ id: string; regex: RegExp }> = [
-  { id: "secret/pem-private-key", regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+const PEM_REDACT_REGEX =
+  /-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----(?:[\s\S]*?-----END \1-----|(?:[ \t]*\r?\n(?:[A-Za-z0-9+/]{16,}={0,2}[ \t]*|[A-Za-z0-9-]+:[^\r\n]*|[ \t]*(?=\r?\n[A-Za-z0-9+/]{16,})))*(?:[ \t]*\r?\n[A-Za-z0-9+/]{1,64}={1,2}[ \t]*)?)/;
+
+const SECRET_RULES: ReadonlyArray<{ id: string; regex: RegExp; redactRegex?: RegExp }> = [
+  { id: "secret/pem-private-key", regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/, redactRegex: PEM_REDACT_REGEX },
   { id: "secret/aws-access-key", regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
   { id: "secret/github-token", regex: /\bgh[pousr]_[A-Za-z0-9_]{36,}\b/ },
   { id: "secret/openai-anthropic-key", regex: /\bsk-(?:ant-[A-Za-z0-9_-]{20,}|proj-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{32,})\b/ },
@@ -139,25 +142,6 @@ export function isShellMutatingCommand(command: string, depth = 0): boolean {
   return false;
 }
 
-function skipEnvAssignments(tokens: string[], start: number): number {
-  let idx = start;
-  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx] ?? "")) {
-    idx += 1;
-  }
-  return idx;
-}
-
-function extractGitArgsFromSegment(segment: string): string[] | null {
-  const tokens = tokenizeSegment(segment);
-  let idx = skipEnvAssignments(tokens, 0);
-  if (tokens[idx] === "env" || tokens[idx] === "command") {
-    idx = skipEnvAssignments(tokens, idx + 1);
-  }
-  const bin = tokens[idx];
-  if (bin !== "git" && !bin?.endsWith("/git")) return null;
-  return tokens.slice(idx + 1);
-}
-
 function classifyGitWriteArgs(args: string[]): { isGitCommit: boolean; subcommand: string } | null {
   const parsed = extractGitSubcommand(args);
   if (!parsed) return null;
@@ -170,25 +154,43 @@ function classifyGitWriteArgs(args: string[]): { isGitCommit: boolean; subcomman
   return null;
 }
 
-export function detectGitWriteSubcommand(command: string): GitWriteDetection {
-  let isGitWrite = false;
-  let isGitCommit = false;
-  let subcommand: string | undefined;
+function mergeGitWriteDetection(target: GitWriteDetection, incoming: GitWriteDetection): void {
+  if (!incoming.isGitWrite) return;
+  target.isGitWrite = true;
+  if (incoming.isGitCommit) {
+    target.isGitCommit = true;
+    target.subcommand = incoming.subcommand ?? "commit";
+  } else if (!target.subcommand) {
+    target.subcommand = incoming.subcommand;
+  }
+}
+
+export function detectGitWriteSubcommand(command: string, depth = 0): GitWriteDetection {
+  if (depth > 3) {
+    return { isGitWrite: true, isGitCommit: true, subcommand: "nested-depth-limit" };
+  }
+  const result: GitWriteDetection = { isGitWrite: false, isGitCommit: false };
 
   for (const segment of splitShellSegments(command)) {
-    const gitArgs = extractGitArgsFromSegment(segment);
-    if (!gitArgs) continue;
-    const writeMatch = classifyGitWriteArgs(gitArgs);
-    if (!writeMatch) continue;
-    isGitWrite = true;
-    if (writeMatch.isGitCommit) {
-      isGitCommit = true;
-      subcommand = "commit";
-    } else if (!subcommand) {
-      subcommand = writeMatch.subcommand;
+    const head = parseCommandHead(segment);
+    if (!head) continue;
+
+    const nestedCmd = extractNestedShellCommand(head.bin, head.args);
+    if (nestedCmd) {
+      mergeGitWriteDetection(result, detectGitWriteSubcommand(nestedCmd, depth + 1));
+      continue;
     }
+
+    if (head.bin !== "git") continue;
+    const writeMatch = classifyGitWriteArgs(head.args);
+    if (!writeMatch) continue;
+    mergeGitWriteDetection(result, {
+      isGitWrite: true,
+      isGitCommit: writeMatch.isGitCommit,
+      subcommand: writeMatch.subcommand,
+    });
   }
-  return { isGitWrite, isGitCommit, subcommand };
+  return result;
 }
 
 export function scanHighConfidenceSecrets(text: string): string[] {
@@ -197,6 +199,19 @@ export function scanHighConfidenceSecrets(text: string): string[] {
     if (rule.regex.test(text)) matched.push(rule.id);
   }
   return matched;
+}
+
+export function redactHighConfidenceSecrets(text: string): { text: string; matchedRuleIds: string[] } {
+  let redacted = text;
+  const matchedRuleIds: string[] = [];
+  for (const rule of SECRET_RULES) {
+    const pattern = rule.redactRegex ?? rule.regex;
+    const globalRegex = new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`);
+    if (!globalRegex.test(redacted)) continue;
+    matchedRuleIds.push(rule.id);
+    redacted = redacted.replace(globalRegex, `[REDACTED:${rule.id}]`);
+  }
+  return { text: redacted, matchedRuleIds };
 }
 
 function formatSecretBlockReason(ruleIds: string[]): string {
@@ -251,23 +266,29 @@ function readFileTargetPath(input: Record<string, unknown>): string {
 }
 
 function evaluateReadonlyGuard(
-  toolName: string,
-  input: Record<string, unknown>,
+  call: ToolCallGuardInput,
   readonlyActive: boolean,
 ): GuardrailDecision | null {
   if (!readonlyActive) return null;
-  if (isFileWriteTool(toolName)) {
+  if (isFileWriteTool(call.toolName)) {
     return {
       action: "block",
       ruleId: "guard-readonly",
-      reason: `[guard-readonly] Blocked "${toolName}" while read-only mode is enabled. Run /readonly off to allow edits.`,
+      reason: `[guard-readonly] Blocked "${call.toolName}" while read-only mode is enabled. Run /readonly off to allow edits.`,
     };
   }
-  if (isShellTool(toolName) && isShellMutatingCommand(readShellCommand(input))) {
+  if (isShellTool(call.toolName) && isShellMutatingCommand(readShellCommand(call.input))) {
     return {
       action: "block",
       ruleId: "guard-readonly",
       reason: "[guard-readonly] Blocked mutating shell command while read-only mode is enabled. Run /readonly off to allow mutations.",
+    };
+  }
+  if (call.toolAnnotations?.readOnlyHint === false) {
+    return {
+      action: "block",
+      ruleId: "guard-readonly",
+      reason: `[guard-readonly] Blocked mutating tool "${call.toolName}" while read-only mode is enabled. Run /readonly off to allow mutations.`,
     };
   }
   return null;
@@ -294,15 +315,42 @@ function evaluateProtectedPathsGuard(
   return null;
 }
 
+function isShellSecretWriteCommand(command: string, depth = 0): boolean {
+  if (!command) return false;
+  if (depth > 3) return true;
+  for (const segment of splitShellSegments(command)) {
+    if (extractRedirectionTargets(segment).some((t) => t !== "/dev/null")) return true;
+    const head = parseCommandHead(segment);
+    if (!head) continue;
+    const nested = extractNestedShellCommand(head.bin, head.args);
+    if (nested) {
+      if (isShellSecretWriteCommand(nested, depth + 1)) return true;
+      continue;
+    }
+    if (isProtectedSegmentWriter(head)) return true;
+  }
+  return false;
+}
+
 function evaluateSecretDropGuard(
   toolName: string,
   input: Record<string, unknown>,
   secretDrop: boolean,
 ): GuardrailDecision | null {
-  if (!secretDrop || !isFileWriteTool(toolName)) return null;
-  const hits = scanHighConfidenceSecrets(extractWritableText(toolName, input));
-  if (hits.length === 0) return null;
-  return { action: "block", ruleId: "guard-secret-drop", reason: formatSecretBlockReason(hits) };
+  if (!secretDrop) return null;
+  if (isFileWriteTool(toolName)) {
+    const hits = scanHighConfidenceSecrets(extractWritableText(toolName, input));
+    if (hits.length === 0) return null;
+    return { action: "block", ruleId: "guard-secret-drop", reason: formatSecretBlockReason(hits) };
+  }
+  if (isShellTool(toolName)) {
+    const command = readShellCommand(input);
+    if (!isShellSecretWriteCommand(command)) return null;
+    const hits = scanHighConfidenceSecrets(command);
+    if (hits.length === 0) return null;
+    return { action: "block", ruleId: "guard-secret-drop", reason: formatSecretBlockReason(hits) };
+  }
+  return null;
 }
 
 function evaluateGitWriteAuthGuard(
@@ -331,7 +379,7 @@ export function evaluateToolCallGuardrail(
 ): GuardrailDecision {
   const readonlyActive = state.readonlyModeEnabled || config.readonly;
   return (
-    evaluateReadonlyGuard(call.toolName, call.input, readonlyActive) ??
+    evaluateReadonlyGuard(call, readonlyActive) ??
     evaluateProtectedPathsGuard(call, config.protectedPaths ?? []) ??
     evaluateSecretDropGuard(call.toolName, call.input, config.secretDrop) ??
     evaluateGitWriteAuthGuard(call.toolName, call.input, config, state) ?? { action: "allow" }

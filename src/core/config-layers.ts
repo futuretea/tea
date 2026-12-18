@@ -46,17 +46,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function readOptionalJson(filePath: string, warnings: string[]): Record<string, unknown> | null {
+function readOptionalJson(
+  filePath: string,
+  warnings: string[],
+  errors: string[],
+): Record<string, unknown> | null {
   if (!existsSync(filePath)) return null;
   try {
     const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
     if (!isRecord(parsed)) {
-      warnings.push(`Ignoring non-object config file: ${filePath}`);
+      const msg = `Ignoring non-object config file: ${filePath}`;
+      warnings.push(msg);
+      errors.push(msg);
       return null;
     }
     return parsed;
   } catch (err) {
-    warnings.push(`Failed to parse config file ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+    const msg = `Failed to parse config file ${filePath}: ${err instanceof Error ? err.message : String(err)}`;
+    warnings.push(msg);
+    errors.push(msg);
     return null;
   }
 }
@@ -102,6 +110,13 @@ function normalizeGateEntry(raw: unknown, layer: SourceLayer): Partial<GateConfi
   return out;
 }
 
+function mergeSettingValue(existing: unknown, incoming: unknown): unknown {
+  if (isRecord(existing) && isRecord(incoming)) {
+    return { ...existing, ...incoming };
+  }
+  return incoming;
+}
+
 function mergeGlobalPiSettings(target: Record<string, unknown>, raw: unknown, warnings: string[], layerName: string): void {
   if (!isRecord(raw)) return;
   for (const [key, value] of Object.entries(raw)) {
@@ -109,7 +124,7 @@ function mergeGlobalPiSettings(target: Record<string, unknown>, raw: unknown, wa
       warnings.push(`Ignoring non-whitelisted piSettings key "${key}" from ${layerName} layer`);
       continue;
     }
-    target[key] = value;
+    target[key] = mergeSettingValue(target[key], value);
   }
 }
 
@@ -190,6 +205,25 @@ function parseSubagentEffort(raw: unknown, fieldPath: string, warnings: string[]
   return undefined;
 }
 
+function applySubagentProfileFields(
+  name: string,
+  entry: Record<string, unknown>,
+  profile: SubagentProfileConfig,
+  warnings: string[],
+): boolean {
+  let hasValid = false;
+  const model = typeof entry.model === "string" ? entry.model.trim() : "";
+  if (model) { profile.model = model; hasValid = true; }
+  const effort = parseSubagentEffort(entry.effort ?? entry.thinkingLevel, `subagents.profiles.${name}`, warnings);
+  if (effort) { profile.effort = effort; hasValid = true; }
+  const maxTurns = parsePositiveInt(entry.maxTurns, 1);
+  if (maxTurns !== undefined) { profile.maxTurns = maxTurns; hasValid = true; }
+  const timeoutMs = parsePositiveInt(entry.timeoutMs, 50);
+  if (timeoutMs !== undefined) { profile.timeoutMs = timeoutMs; hasValid = true; }
+  if (Array.isArray(entry.skills)) { profile.skills = normalizeStringArray(entry.skills); hasValid = true; }
+  return hasValid;
+}
+
 function normalizeSubagentProfile(
   name: string,
   entry: unknown,
@@ -217,27 +251,7 @@ function normalizeSubagentProfile(
   }
 
   const profile: SubagentProfileConfig = { ...existing, capability };
-  const model = typeof entry.model === "string" ? entry.model.trim() : "";
-  if (model) {
-    profile.model = model;
-    hasValidField = true;
-  }
-  const effort = parseSubagentEffort(entry.effort ?? entry.thinkingLevel, `subagents.profiles.${name}`, warnings);
-  if (effort) {
-    profile.effort = effort;
-    hasValidField = true;
-  }
-  const maxTurns = parsePositiveInt(entry.maxTurns, 1);
-  if (maxTurns !== undefined) {
-    profile.maxTurns = maxTurns;
-    hasValidField = true;
-  }
-  const timeoutMs = parsePositiveInt(entry.timeoutMs, 50);
-  if (timeoutMs !== undefined) {
-    profile.timeoutMs = timeoutMs;
-    hasValidField = true;
-  }
-
+  if (applySubagentProfileFields(name, entry, profile, warnings)) hasValidField = true;
   return hasValidField ? profile : null;
 }
 
@@ -263,15 +277,23 @@ function mergeSubagents(target: SubagentsConfig, raw: unknown, warnings: string[
   }
 }
 
-function mergeGuardrails(effective: TeaEffectiveConfig, raw: unknown, layer: "shared" | "local"): void {
-  if (!isRecord(raw)) return;
-  if (typeof raw.readonly === "boolean") effective.guardrails.readonly = raw.readonly;
-  else if (typeof raw.planReadonly === "boolean") effective.guardrails.readonly = raw.planReadonly;
-  if (typeof raw.gitWriteAuth === "boolean") effective.guardrails.gitWriteAuth = raw.gitWriteAuth;
-  if (typeof raw.secretDrop === "boolean") effective.guardrails.secretDrop = raw.secretDrop;
-  if (!Array.isArray(raw.protectedPaths)) return;
+function parseRunawayGuard(
+  current: TeaEffectiveConfig["guardrails"]["runawayGuard"],
+  raw: unknown,
+): TeaEffectiveConfig["guardrails"]["runawayGuard"] | undefined {
+  const baseThreshold = current?.threshold ?? 3;
+  if (typeof raw === "boolean") return { enabled: raw, threshold: baseThreshold };
+  if (!isRecord(raw)) return undefined;
+  const enabled = typeof raw.enabled === "boolean" ? raw.enabled : (current?.enabled ?? false);
+  const rawThreshold = parsePositiveInt(raw.threshold, 2);
+  const threshold = rawThreshold !== undefined ? Math.min(10, rawThreshold) : baseThreshold;
+  return { enabled, threshold };
+}
+
+function mergeProtectedPathsList(effective: TeaEffectiveConfig, rawPaths: unknown, layer: "shared" | "local"): void {
+  if (!Array.isArray(rawPaths)) return;
   const list = effective.guardrails.protectedPaths ?? [];
-  for (const entry of raw.protectedPaths) {
+  for (const entry of rawPaths) {
     const rule = normalizeProtectedPathEntry(entry, layer);
     if (!rule) continue;
     const idx = list.findIndex((r) => r.glob === rule.glob);
@@ -279,6 +301,21 @@ function mergeGuardrails(effective: TeaEffectiveConfig, raw: unknown, layer: "sh
     else list.push(rule);
   }
   effective.guardrails.protectedPaths = list;
+}
+
+function mergeGuardrails(effective: TeaEffectiveConfig, raw: unknown, layer: "shared" | "local"): void {
+  if (!isRecord(raw)) return;
+  if (typeof raw.readonly === "boolean") effective.guardrails.readonly = raw.readonly;
+  else if (typeof raw.planReadonly === "boolean") effective.guardrails.readonly = raw.planReadonly;
+  if (typeof raw.gitWriteAuth === "boolean") effective.guardrails.gitWriteAuth = raw.gitWriteAuth;
+  if (typeof raw.secretDrop === "boolean") effective.guardrails.secretDrop = raw.secretDrop;
+  if (typeof raw.redactToolOutput === "boolean") effective.guardrails.redactToolOutput = raw.redactToolOutput;
+  if (raw.staleWriteCheck === "off" || raw.staleWriteCheck === "warn" || raw.staleWriteCheck === "block") {
+    effective.guardrails.staleWriteCheck = raw.staleWriteCheck;
+  }
+  const runaway = parseRunawayGuard(effective.guardrails.runawayGuard, raw.runawayGuard);
+  if (runaway) effective.guardrails.runawayGuard = runaway;
+  mergeProtectedPathsList(effective, raw.protectedPaths, layer);
 }
 
 function applyGateOverrides(
@@ -319,6 +356,38 @@ function mergeGlobalGates(effective: TeaEffectiveConfig, raw: unknown, layer: "s
   }
 }
 
+function appendUniqueStrings(target: string[] | undefined, incoming: unknown): string[] {
+  const base = target ? [...target] : [];
+  const seen = new Set(base);
+  for (const item of normalizeStringArray(incoming)) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      base.push(item);
+    }
+  }
+  return base;
+}
+
+function mergeMountsAppend(target: MountsConfig, raw: unknown): void {
+  if (!isRecord(raw)) return;
+  if (Array.isArray(raw.rules)) target.rules = appendUniqueStrings(target.rules, raw.rules);
+  if (Array.isArray(raw.skills)) target.skills = appendUniqueStrings(target.skills, raw.skills);
+  if (Array.isArray(raw.agents)) target.agents = appendUniqueStrings(target.agents, raw.agents);
+  if (Array.isArray(raw.packs)) target.packs = appendUniqueStrings(target.packs, raw.packs);
+  if (Array.isArray(raw.skillTiers)) {
+    for (const item of raw.skillTiers) {
+      const rule = normalizeSkillTierRule(item);
+      if (rule) target.skillTiers.push(rule);
+    }
+  }
+}
+
+function mergeBundledExtensions(target: TeaEffectiveConfig["bundledExtensions"], raw: unknown): void {
+  if (!isRecord(raw)) return;
+  if (typeof raw.plan === "boolean") target.plan = raw.plan;
+  if (typeof raw.goal === "boolean") target.goal = raw.goal;
+}
+
 function mergeGlobalLayer(
   effective: TeaEffectiveConfig,
   raw: Record<string, unknown>,
@@ -326,7 +395,9 @@ function mergeGlobalLayer(
   warnings: string[],
 ): void {
   mergeGlobalPiSettings(effective.piSettings, raw.piSettings, warnings, layer);
+  mergeBundledExtensions(effective.bundledExtensions, raw.bundledExtensions);
   mergeMounts(effective.mounts, raw.mounts);
+  mergeMountsAppend(effective.mounts, raw.mountsAppend);
   mergeSubagents(effective.subagents, raw.subagents, warnings);
   mergeGuardrails(effective, raw.guardrails, layer);
   mergeGlobalGates(effective, raw.gates, layer);
@@ -427,30 +498,40 @@ function sanitizeAndMergeProjectLayer(
 function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigResolveResult {
   const sources: string[] = ["default"];
   const warnings: string[] = [];
+  const errors: string[] = [];
   const effective: TeaEffectiveConfig = {
     teaHome,
     piSettings: {},
+    bundledExtensions: { plan: true, goal: true },
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET } },
-    guardrails: { readonly: false, gitWriteAuth: true, secretDrop: true, protectedPaths: [] },
+    guardrails: {
+      readonly: false,
+      gitWriteAuth: true,
+      secretDrop: true,
+      redactToolOutput: false,
+      staleWriteCheck: "off",
+      runawayGuard: { enabled: false, threshold: 3 },
+      protectedPaths: [],
+    },
     subagents: { defaultCapability: "readonly", profiles: {} },
     gates: [{ ...DEFAULT_TEA_GUARD_GATE, command: [...DEFAULT_TEA_GUARD_GATE.command], triggers: [...DEFAULT_TEA_GUARD_GATE.triggers] }],
   };
 
   const sharedPath = resolveSharedConfigPath(teaHome, env);
-  const sharedRaw = readOptionalJson(sharedPath, warnings);
+  const sharedRaw = readOptionalJson(sharedPath, warnings, errors);
   if (sharedRaw) {
     sources.push(sharedPath);
     mergeGlobalLayer(effective, sharedRaw, "shared", warnings);
   }
 
   const localPath = resolveLocalConfigPath(teaHome);
-  const localRaw = readOptionalJson(localPath, warnings);
+  const localRaw = readOptionalJson(localPath, warnings, errors);
   if (localRaw) {
     sources.push(localPath);
     mergeGlobalLayer(effective, localRaw, "local", warnings);
   }
 
-  return { effective, sources, warnings };
+  return { effective, sources, warnings, errors };
 }
 
 export function resolveEffectiveConfig(
@@ -458,14 +539,14 @@ export function resolveEffectiveConfig(
   cwd: string,
   env: NodeJS.ProcessEnv = process.env,
 ): ConfigResolveResult {
-  const { effective, sources, warnings } = buildGlobalEffective(teaHome, env);
+  const { effective, sources, warnings, errors } = buildGlobalEffective(teaHome, env);
   const projectPath = join(resolve(cwd), ".tea", "config.json");
-  const projectRaw = readOptionalJson(projectPath, warnings);
+  const projectRaw = readOptionalJson(projectPath, warnings, errors);
   if (projectRaw) {
     sources.push(projectPath);
     sanitizeAndMergeProjectLayer(effective, projectRaw, warnings);
   }
-  return { effective, sources, warnings };
+  return { effective, sources, warnings, errors };
 }
 
 export async function syncGlobalPiSettings(
@@ -490,7 +571,7 @@ export async function syncGlobalPiSettings(
     const syncedKeys: string[] = [];
     for (const [key, value] of Object.entries(effective.piSettings)) {
       if (!NON_EXECUTABLE_PI_KEY_SET.has(key)) continue;
-      current[key] = value;
+      current[key] = mergeSettingValue(current[key], value);
       syncedKeys.push(key);
     }
 

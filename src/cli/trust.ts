@@ -34,11 +34,19 @@ function handleTrustList(teaHome: string, cwd: string, env: NodeJS.ProcessEnv): 
   return 0;
 }
 
-function handleTrustApprove(teaHome: string, rawPath: string | undefined, cwd: string): number {
+function handleTrustApprove(teaHome: string, rawPath: string | undefined, cwd: string, env: NodeJS.ProcessEnv): number {
   const targetDir = rawPath ? resolve(cwd, rawPath) : cwd;
   try {
     const { repoRealPath } = approveProjectTrust(teaHome, targetDir);
     process.stdout.write(`[tea trust] Approved project: ${repoRealPath}\n`);
+    const { effective } = resolveEffectiveConfig(teaHome, repoRealPath, env);
+    const repoGates = effective.gates.filter((g) => g.requiresTrust);
+    if (repoGates.length > 0) {
+      process.stdout.write(`[tea trust] Authorized repository gate command(s):\n`);
+      for (const gate of repoGates) {
+        process.stdout.write(`  - ${gate.id} [${gate.triggers.join(",")}]: ${gate.command.join(" ")}\n`);
+      }
+    }
     return 0;
   } catch (err) {
     process.stderr.write(`[tea trust] ${err instanceof Error ? err.message : String(err)}\n`);
@@ -89,7 +97,7 @@ export async function runTrustCommand(
   const rawPath = args[1]?.trim();
 
   if (sub === "list" && args.length <= 1) return handleTrustList(teaHome, cwd, env);
-  if (sub === "approve" && args.length <= 2 && !rawPath?.startsWith("-")) return handleTrustApprove(teaHome, rawPath, cwd);
+  if (sub === "approve" && args.length <= 2 && !rawPath?.startsWith("-")) return handleTrustApprove(teaHome, rawPath, cwd, env);
   if (sub === "revoke" && args.length <= 2 && !rawPath?.startsWith("-")) return handleTrustRevoke(teaHome, rawPath, cwd);
 
   process.stderr.write(TRUST_USAGE);

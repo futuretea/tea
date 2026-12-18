@@ -1,10 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
-import { createIfMissingAtomicWx } from "../core/fs-atomic.js";
+import { copyFileAtomicWithMode, createIfMissingAtomicWx } from "../core/fs-atomic.js";
 
 const STARTER_TEA_CONFIG = {
   piSettings: {
@@ -21,20 +20,6 @@ const STARTER_TEA_CONFIG = {
     secretDrop: true,
   },
 };
-
-function copyAuthAtomic0600(srcPath: string, destPath: string): void {
-  const content = readFileSync(srcPath);
-  const tmpPath = `${destPath}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(tmpPath, content, { mode: 0o600 });
-    chmodSync(tmpPath, 0o600);
-    renameSync(tmpPath, destPath);
-    chmodSync(destPath, 0o600);
-  } catch (err) {
-    rmSync(tmpPath, { force: true });
-    throw err;
-  }
-}
 
 async function promptYesNo(question: string): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -125,7 +110,7 @@ export async function runInitCommand(
     }
 
     if (shouldImport) {
-      copyAuthAtomic0600(legacyPiAuthPath, teaAuthPath);
+      copyFileAtomicWithMode(legacyPiAuthPath, teaAuthPath, 0o600);
       process.stdout.write(`[tea init] Imported auth.json to ${teaAuthPath} (mode 0600).\n`);
     } else {
       process.stdout.write(

@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { type SkillTierRule, resolveEffectiveConfig, resolveTeaHome } from "../core/config-layers.js";
+import { type SkillTierRule, resolveTeaHome } from "../core/config-layers.js";
+import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { type ResolvedMounts, evaluateSkillTier, resolveExternalMounts } from "../core/mounts.js";
 
 function readSkillFrontmatterSafe(filePath: string): Record<string, unknown> {
@@ -110,9 +111,9 @@ function refreshMountsState(
   env: NodeJS.ProcessEnv,
 ): { teaHome: string; mounts: ResolvedMounts; tierRules: SkillTierRule[] } {
   const teaHome = resolveTeaHome(env);
-  const { effective } = resolveEffectiveConfig(teaHome, cwd, env);
+  const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
   const mounts = resolveExternalMounts(effective.mounts, cwd);
-  if (state.lastCwd !== cwd) state.cachedDisabledNativeNames = new Set<string>();
+  state.cachedDisabledNativeNames = new Set<string>();
   state.lastCwd = cwd;
   state.cachedMounts = mounts;
   state.cachedRules = effective.mounts.skillTiers;
@@ -218,11 +219,18 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
   pi.on("resources_discover", (event) => {
     state.cachedDisabledNativeNames = new Set<string>();
     const { mounts } = refreshMountsState(state, event.cwd, env);
-    return { skillPaths: [...mounts.skills.always, ...mounts.skills.manual].map((s) => s.filePath) };
+    return {
+      skillPaths: [...mounts.skills.always, ...mounts.skills.manual].map((s) => s.filePath),
+      ...(mounts.promptPaths.length > 0 ? { promptPaths: mounts.promptPaths } : {}),
+      ...(mounts.themePaths.length > 0 ? { themePaths: mounts.themePaths } : {}),
+    };
   });
 
   pi.on("before_agent_start", (event, ctx) => {
-    const { mounts, tierRules } = refreshMountsState(state, ctx.cwd, env);
+    const { mounts, tierRules } =
+      state.cachedMounts && state.lastCwd === ctx.cwd
+        ? { mounts: state.cachedMounts, tierRules: state.cachedRules }
+        : refreshMountsState(state, ctx.cwd, env);
     applyMountsToSystemPrompt(event.systemPromptOptions as never, mounts, tierRules, state.cachedDisabledNativeNames);
   });
 

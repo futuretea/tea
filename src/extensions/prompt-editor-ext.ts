@@ -1,4 +1,5 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type MarkdownTransformer } from "@earendil-works/pi-coding-agent";
+import { isInteractiveTuiMode } from "./session/branch-state.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 
 const MIN_GUTTER_RENDER_WIDTH = 8;
@@ -192,7 +193,7 @@ interface UiWithEditor {
 }
 
 function installPromptEditor(ctx: ExtensionContext): void {
-  if (!ctx.hasUI) return;
+  if (!isInteractiveTuiMode(ctx)) return;
   const ui = ctx.ui as unknown as UiWithEditor;
   if (typeof ui.setEditorComponent !== "function") return;
   if (typeof ui.getEditorComponent === "function" && ui.getEditorComponent() !== undefined) return;
@@ -255,7 +256,7 @@ export function registerTurnHeaders(pi: ExtensionAPI, transformThinking: Markdow
     pending = undefined;
     const prompt = "prompt" in event ? event.prompt : "";
     const trimmed = prompt.trim();
-    if (!ctx.hasUI || !trimmed || trimmed.startsWith("<skill ")) return bindMarkdown();
+    if (!isInteractiveTuiMode(ctx) || !trimmed || trimmed.startsWith("<skill ")) return bindMarkdown();
     const header = { text: prompt };
     pending = header;
     pi.appendEntry(TURN_HEADER_ENTRY_TYPE, header);

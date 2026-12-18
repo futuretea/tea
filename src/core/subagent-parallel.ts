@@ -1,5 +1,6 @@
 import { formatModelRef } from "./agent-cards.js";
 import type { SubagentCapability } from "./config-schema.js";
+import { truncateHeadTail } from "./guard/output-truncation.js";
 import {
   clipRedactedPreview,
   mergeSubagentUsages,
@@ -300,6 +301,8 @@ export function formatParallelSubagentProgress(progress: ParallelSubagentsProgre
   return `${header}\n${lines.join("\n")}`;
 }
 
+const MAX_PARALLEL_SUBAGENT_SUMMARY_CHARS = 6_000;
+
 export function formatParallelSubagentOutput(res: ParallelReadonlySubagentsResult): string {
   const header = `[parallel_readonly_subagents] total=${res.total} completed=${res.completed} failed=${res.failed} concurrency=${res.maxConcurrency} durationMs=${res.durationMs}`;
   const blocks = res.results.map(({ id, result, skippedSkills }) => {
@@ -321,7 +324,10 @@ export function formatParallelSubagentOutput(res: ParallelReadonlySubagentsResul
       skippedSkills.length > 0
         ? `\nSkipped skills: ${skippedSkills.map((s) => `${s.name} (${s.reason})`).join(", ")}`
         : "";
-    const body = formatParallelBody(result.summary, result.error) || "(no summary returned)";
+    const boundedSummary = result.summary
+      ? truncateHeadTail(result.summary, { maxChars: MAX_PARALLEL_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" }).text
+      : "";
+    const body = formatParallelBody(boundedSummary, result.error) || "(no summary returned)";
     return `${meta}${warnings}\n\n${body}`;
   });
   return `${header}\n\n${blocks.join("\n\n---\n\n")}`;

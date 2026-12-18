@@ -5,8 +5,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
-import { resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
-import { TEA_RESUME_HINT_FILE_ENV, type TeaResumeHintPayload } from "../core/config-schema.js";
+import { resolveEffectiveConfig, resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
+import {
+  type BundledExtensionsConfig,
+  TEA_RESUME_HINT_FILE_ENV,
+  type TeaResumeHintPayload,
+} from "../core/config-schema.js";
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -94,12 +98,18 @@ export function resolveBundledGoalExtensionEntry(): string | undefined {
   }
 }
 
-export function resolveBuiltinExtensionEntries(): string[] {
+export function resolveBuiltinExtensionEntries(
+  bundled: Partial<BundledExtensionsConfig> = { plan: true, goal: true },
+): string[] {
   const entries = [resolveBuiltinExtensionEntry()];
-  const planEntry = resolveBundledPlanExtensionEntry();
-  if (planEntry) entries.push(planEntry);
-  const goalEntry = resolveBundledGoalExtensionEntry();
-  if (goalEntry) entries.push(goalEntry);
+  if (bundled.plan !== false) {
+    const planEntry = resolveBundledPlanExtensionEntry();
+    if (planEntry) entries.push(planEntry);
+  }
+  if (bundled.goal !== false) {
+    const goalEntry = resolveBundledGoalExtensionEntry();
+    if (goalEntry) entries.push(goalEntry);
+  }
   return entries;
 }
 
@@ -188,7 +198,8 @@ export async function runPiPassthrough(
 
   const piExec = resolvePiExecutable(env);
   const injectExt = shouldInjectBuiltinExtension(userArgs);
-  const extArgs = injectExt ? resolveBuiltinExtensionEntries().flatMap((entry) => ["-e", entry]) : [];
+  const bundled = injectExt ? resolveEffectiveConfig(teaHome, cwd, env).effective.bundledExtensions : undefined;
+  const extArgs = injectExt ? resolveBuiltinExtensionEntries(bundled).flatMap((entry) => ["-e", entry]) : [];
   const finalArgs = [...piExec.prefixArgs, ...extArgs, ...userArgs];
 
   const resumeSlot = createResumeHintSlot(injectExt && Boolean(process.stdout.isTTY));

@@ -205,6 +205,7 @@ function formatFailedToolBulletLine(
   pad: string,
   theme: ToolTimelineTheme,
   showExpandHint = true,
+  expandHint = "ctrl+o to expand",
 ): string {
   const failVerb =
     last.category === "run"
@@ -217,9 +218,9 @@ function formatFailedToolBulletLine(
   const dot = theme.fg("error", "●");
   const headPlain = `${pad}● ${failVerb}`;
   const headStyled = `${pad}${dot} ${theme.fg("toolTitle", failVerb)}`;
-  const tailPlain = showExpandHint ? " failed (ctrl+o to expand)" : " failed";
+  const tailPlain = showExpandHint ? ` failed (${expandHint})` : " failed";
   const tailStyled = showExpandHint
-    ? ` ${theme.fg("error", "failed")} ${theme.fg("dim", "(ctrl+o to expand)")}`
+    ? ` ${theme.fg("error", "failed")} ${theme.fg("dim", `(${expandHint})`)}`
     : ` ${theme.fg("error", "failed")}`;
   const innerBudget = safeWidth - measureVisibleWidth(headPlain) - measureVisibleWidth(tailPlain) - 3;
   if (innerBudget >= 6 && last.label) {
@@ -232,6 +233,7 @@ function formatFailedToolBulletLine(
 export interface ToolBulletRenderOptions {
   readonly runningFilled?: boolean;
   readonly showExpandHint?: boolean;
+  readonly expandHint?: string;
 }
 
 export function formatGroupedToolBulletLine(
@@ -244,7 +246,7 @@ export function formatGroupedToolBulletLine(
   const safeWidth = Math.max(1, Math.floor(width));
   const pad = " ".repeat(Math.max(0, padX));
   const last = nodes[nodes.length - 1]!;
-  if (last.isError) return formatFailedToolBulletLine(last, safeWidth, pad, theme, options.showExpandHint);
+  if (last.isError) return formatFailedToolBulletLine(last, safeWidth, pad, theme, options.showExpandHint, options.expandHint);
 
   const anyPartial = nodes.some((n) => n.isPartial);
   const { action, rawDetail, repeatSuffix, diffStats } = buildGroupHeaderAndDetail(nodes, anyPartial);

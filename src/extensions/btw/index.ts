@@ -6,7 +6,9 @@ import {
   formatBtwHandoffThread,
 } from "../../core/btw/side-session.js";
 import { resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers.js";
-import { readSessionReadonlyMode } from "../subagent-ext.js";
+import { SessionModelRuntimeCache } from "../../core/subagent/usage-bridge.js";
+import { isInteractiveTuiMode } from "../session/branch-state.js";
+import { readSessionReadonlyMode } from "../subagent-overrides.js";
 import { type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOverlay } from "./overlay.js";
 
 interface OverlayHandleLike {
@@ -50,6 +52,7 @@ interface BtwController {
   widthMode: "window" | "full";
   activeMode: BtwThreadMode;
   activeCtx: ExtensionContext | null;
+  readonly runtimeCache: SessionModelRuntimeCache;
 }
 
 function resolveMetaLabel(ctrl: BtwController, pi: ExtensionAPI): string {
@@ -95,6 +98,7 @@ function disposeAll(ctrl: BtwController): void {
   ctrl.session?.dispose();
   ctrl.session = null;
   ctrl.activeCtx = null;
+  ctrl.runtimeCache.clear();
 }
 
 function createSideSessionPromise(
@@ -117,6 +121,7 @@ function createSideSessionPromise(
   const sm = ctx.sessionManager as { getEntries?: () => unknown[]; getLeafId?: () => string | null };
   const mainEntries = typeof sm.getEntries === "function" ? sm.getEntries() : [];
   const mainLeafId = typeof sm.getLeafId === "function" ? sm.getLeafId() : null;
+  const modelRuntime = ctrl.runtimeCache.peek(teaHome);
 
   return createBtwSideSession({
     cwd: ctx.cwd,
@@ -126,11 +131,20 @@ function createSideSessionPromise(
     readonlyModeEnabled: initialPolicy.readonlyModeEnabled,
     resolvePolicy: readLivePolicy,
     model: ctx.model,
+    modelRuntime,
     thinkingLevel: typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined,
     mainEntries,
     mainLeafId,
     onEvent: (ev) => {
       if (ctrl.sessionGen === gen) ctrl.overlay?.pushStreamEvent(ev);
+    },
+    onUsage: (record) => {
+      if (typeof pi.appendUsage !== "function") return;
+      try {
+        pi.appendUsage(record);
+      } catch (err) {
+        void err;
+      }
     },
   }).then((created) => {
     if (ctrl.sessionGen !== gen) {
@@ -207,7 +221,7 @@ function mountOverlayCustomUi(
   existingOverlay: TeaBtwOverlay | null,
 ): void {
   const ui = ctx.ui as unknown as UiWithOverlay;
-  if (!ctx.hasUI || typeof ui.custom !== "function") return;
+  if (!isInteractiveTuiMode(ctx) || typeof ui.custom !== "function") return;
   ctrl.openingOverlay = true;
 
   void ui
@@ -293,7 +307,7 @@ async function handleBtwAskStyleCommand(
   forceFresh: boolean,
 ): Promise<void> {
   const question = rawArgs.trim();
-  if (!ctx.hasUI) {
+  if (!isInteractiveTuiMode(ctx)) {
     if (!question) {
       ctx.ui.notify("Pass a question inline when running /btw outside interactive TUI.", "warning");
       return;
@@ -401,11 +415,13 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
     widthMode: "window",
     activeMode: "contextual",
     activeCtx: null,
+    runtimeCache: new SessionModelRuntimeCache(),
   };
 
   pi.on("session_start", (_event, ctx) => {
     disposeAll(ctrl);
     ctrl.activeCtx = ctx;
+    ctrl.runtimeCache.warm(resolveTeaHome(env));
   });
   pi.on("session_shutdown", () => disposeAll(ctrl));
 

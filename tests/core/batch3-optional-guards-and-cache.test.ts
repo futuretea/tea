@@ -1,0 +1,447 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import { resolveMountedAgents } from "../../src/core/agent-cards.js";
+import { resolveEffectiveConfig } from "../../src/core/config-layers.js";
+import { clearEffectiveConfigCache, resolveEffectiveConfigCached } from "../../src/core/config/config-cache.js";
+import { FileReadLedger } from "../../src/core/guard/read-ledger.js";
+import { RunawayLoopGuard } from "../../src/core/guard/runaway-guard.js";
+import { estimateSkillPromptTokens, resolveExternalMounts } from "../../src/core/mounts.js";
+import { redactHighConfidenceSecrets } from "../../src/core/guardrails.js";
+import { registerGuardGateExtension } from "../../src/extensions/guard-gate-ext.js";
+import { registerMountsExtension } from "../../src/extensions/mounts-ext.js";
+import { prepareSubagentRequest } from "../../src/extensions/subagent/subagent-request.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createFakePi() {
+  const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+  const pi = {
+    on(event: string, fn: (event: unknown, ctx: ExtensionContext) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+    },
+    registerCommand() {},
+    registerTool() {},
+    registerMessageRenderer() {},
+    appendEntry() {},
+    getAllTools: () => [],
+  } as unknown as ExtensionAPI;
+  return { pi, handlers };
+}
+
+function createFakeCtx(cwd: string, notifications: Array<{ text: string; level: string }> = []): ExtensionContext {
+  return {
+    cwd,
+    hasUI: true,
+    mode: "tui",
+    thinkingLevel: "medium",
+    ui: {
+      setStatus: () => {},
+      notify: (text: string, level: string) => notifications.push({ text, level }),
+      confirm: async () => false,
+      setWorkingMessage: () => {},
+    },
+    sessionManager: {
+      getEntries: () => [],
+      getBranch: () => [],
+      getSessionId: () => "sess-b3",
+    },
+  } as unknown as ExtensionContext;
+}
+
+afterEach(() => {
+  clearEffectiveConfigCache();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Batch 3 core primitives: FileReadLedger, RunawayLoopGuard, config cache", () => {
+  it("tracks read/write freshness, detects blind/stale overwrites, and bounds LRU entries", () => {
+    const repo = makeTempDir("tea-b3-ledger-");
+    const target = join(repo, "app.ts");
+    const ledger = new FileReadLedger();
+
+    // New file creation is always allowed
+    expect(ledger.checkBeforeWrite("new-file.ts", repo)).toEqual({ status: "ok" });
+
+    // Unread existing file is flagged as unread
+    writeFileSync(target, "const a = 1;\n", "utf8");
+    expect(ledger.checkBeforeWrite("app.ts", repo).status).toBe("unread");
+
+    // Recording a read allows subsequent write
+    ledger.recordRead("app.ts", repo);
+    expect(ledger.checkBeforeWrite("./app.ts", repo)).toEqual({ status: "ok" });
+
+    // External modification on disk marks the snapshot stale
+    writeFileSync(target, "const a = 222;\n", "utf8");
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(target, future, future);
+    expect(ledger.checkBeforeWrite(target, repo).status).toBe("stale");
+
+    // Re-recording restores freshness
+    ledger.recordRead(target, repo);
+    expect(ledger.checkBeforeWrite(target, repo)).toEqual({ status: "ok" });
+
+    ledger.clear();
+    expect(ledger.checkBeforeWrite(target, repo).status).toBe("unread");
+  });
+
+  it("detects repeated identical tool calls and consecutive tool errors without throwing on exotic inputs", () => {
+    const guard = new RunawayLoopGuard();
+
+    expect(guard.observe({ toolName: "grep", input: { b: 2, a: 1 }, isError: false }, 3)).toBeNull();
+    expect(guard.observe({ toolName: "grep", input: { a: 1, b: 2 }, isError: false }, 3)).toBeNull();
+    const repeatHint = guard.observe({ toolName: "grep", input: { a: 1, b: 2 }, isError: false }, 3);
+    expect(repeatHint).toContain("<tea-runaway-hint>");
+    expect(repeatHint).toContain("identical arguments 3 times");
+
+    // Different call resets identical counter; consecutive errors trigger error hint
+    expect(guard.observe({ toolName: "bash", input: { command: "cmd1" }, isError: true }, 2)).toBeNull();
+    const errHint = guard.observe({ toolName: "bash", input: { command: "cmd2" }, isError: true }, 2);
+    expect(errHint).toContain("<tea-runaway-hint>");
+    expect(errHint).toContain("failed 2 consecutive times");
+
+    // Circular and undefined inputs are handled safely
+    const circular: Record<string, unknown> = { a: undefined };
+    circular.self = circular;
+    expect(guard.observe({ toolName: "read", input: circular, isError: false }, 3)).toBeNull();
+
+    guard.reset();
+    expect(guard.observe({ toolName: "bash", input: { command: "cmd3" }, isError: true }, 2)).toBeNull();
+  });
+
+  it("caches resolveEffectiveConfig by file stat signature and invalidates automatically on disk edits", () => {
+    const teaHome = makeTempDir("tea-b3-cache-home-");
+    const repo = makeTempDir("tea-b3-cache-repo-");
+    const localCfg = join(teaHome, "tea.local.json");
+    const env = { ...process.env, TEA_HOME: teaHome };
+
+    writeFileSync(localCfg, JSON.stringify({ guardrails: { staleWriteCheck: "warn" } }), "utf8");
+    const first = resolveEffectiveConfigCached(teaHome, repo, env);
+    const second = resolveEffectiveConfigCached(teaHome, repo, env);
+    expect(second).toBe(first);
+    expect(Object.isFrozen(first.effective)).toBe(true);
+    expect(Object.isFrozen(first.effective.guardrails)).toBe(true);
+    expect(first.effective.guardrails.staleWriteCheck).toBe("warn");
+
+    // Modifying local config updates mtime/size and returns a fresh object
+    writeFileSync(localCfg, JSON.stringify({ guardrails: { staleWriteCheck: "block", redactToolOutput: true } }), "utf8");
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(localCfg, future, future);
+    const third = resolveEffectiveConfigCached(teaHome, repo, env);
+    expect(third).not.toBe(first);
+    expect(third.effective.guardrails.staleWriteCheck).toBe("block");
+    expect(third.effective.guardrails.redactToolOutput).toBe(true);
+  });
+});
+
+describe("Batch 3 optional guards integration and Layer 4 boundary", () => {
+  it("keeps all 3 optional guards off by default and strips attempts to set them in Layer 4", async () => {
+    const teaHome = makeTempDir("tea-b3-opt-default-home-");
+    const repo = makeTempDir("tea-b3-opt-default-repo-");
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    writeFileSync(
+      join(repo, ".tea", "config.json"),
+      JSON.stringify({
+        guardrails: {
+          redactToolOutput: true,
+          staleWriteCheck: "block",
+          runawayGuard: { enabled: true, threshold: 2 },
+        },
+      }),
+      "utf8",
+    );
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const resolved = resolveEffectiveConfig(teaHome, repo, env);
+    expect(resolved.effective.guardrails.redactToolOutput).toBe(false);
+    expect(resolved.effective.guardrails.staleWriteCheck).toBe("off");
+    expect(resolved.effective.guardrails.runawayGuard).toEqual({ enabled: false, threshold: 3 });
+
+    writeFileSync(join(repo, "target.txt"), "hello\n", "utf8");
+    const { pi, handlers } = createFakePi();
+    const notifications: Array<{ text: string; level: string }> = [];
+    const ctx = createFakeCtx(repo, notifications);
+    registerGuardGateExtension(pi, env);
+
+    const toolCall = handlers.get("tool_call")?.[0]!;
+    const toolResult = handlers.get("tool_result")?.[0]!;
+    expect(await toolCall({ toolCallId: "tc1", toolName: "write", input: { path: "target.txt" } }, ctx)).toBeUndefined();
+
+    const fakeToken = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
+    const res1 = toolResult(
+      { toolCallId: "tc2", toolName: "bash", input: { command: "echo hi" }, content: [{ type: "text", text: fakeToken }] },
+      ctx,
+    );
+    const res2 = toolResult(
+      { toolCallId: "tc3", toolName: "bash", input: { command: "echo hi" }, content: [{ type: "text", text: fakeToken }] },
+      ctx,
+    );
+    expect(res1).toBeUndefined();
+    expect(res2).toBeUndefined();
+    expect(notifications).toHaveLength(0);
+  });
+
+  it("enforces opt-in redactToolOutput, staleWriteCheck (warn & block), and runawayGuard", async () => {
+    const teaHome = makeTempDir("tea-b3-opt-on-home-");
+    const repo = makeTempDir("tea-b3-opt-on-repo-");
+    const localCfg = join(teaHome, "tea.local.json");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    writeFileSync(join(repo, "file.ts"), "export const x = 1;\n", "utf8");
+    writeFileSync(
+      localCfg,
+      JSON.stringify({
+        guardrails: {
+          redactToolOutput: true,
+          staleWriteCheck: "block",
+          runawayGuard: { enabled: true, threshold: 2 },
+        },
+      }),
+      "utf8",
+    );
+
+    const { pi, handlers } = createFakePi();
+    const notifications: Array<{ text: string; level: string }> = [];
+    const ctx = createFakeCtx(repo, notifications);
+    registerGuardGateExtension(pi, env);
+
+    const toolCall = handlers.get("tool_call")?.[0]!;
+    const toolResult = handlers.get("tool_result")?.[0]!;
+    const beforeStart = handlers.get("before_agent_start")?.[0]!;
+
+    // Unread write is blocked in "block" mode
+    const blocked = (await toolCall({ toolCallId: "w1", toolName: "edit", input: { path: "file.ts" } }, ctx)) as {
+      block?: boolean;
+      reason?: string;
+    };
+    expect(blocked?.block).toBe(true);
+    expect(blocked?.reason).toContain("guard-stale-write");
+
+    // Reading records the file and unblocks edit
+    toolResult({ toolCallId: "r1", toolName: "read", input: { path: "file.ts" }, isError: false, content: [] }, ctx);
+    expect(await toolCall({ toolCallId: "w2", toolName: "edit", input: { path: "file.ts" } }, ctx)).toBeUndefined();
+
+    // Redaction + runaway hint on 2nd identical tool_result
+    const fakeSecret = ["ghp_", "ZzYyXxWwVvUuTtSsRrQqPpOoNnMmLlKk9876"].join("");
+    const r1 = toolResult(
+      {
+        toolCallId: "b1",
+        toolName: "bash",
+        input: { command: "cat log" },
+        isError: false,
+        content: [{ type: "text", text: `leak=${fakeSecret}` }],
+      },
+      ctx,
+    ) as { content: Array<{ type: string; text?: string }> };
+    expect(r1.content[0]?.text).not.toContain(fakeSecret);
+    expect(r1.content[0]?.text).toContain("[REDACTED:");
+    expect(r1.content).toHaveLength(1);
+
+    const r2 = toolResult(
+      {
+        toolCallId: "b2",
+        toolName: "bash",
+        input: { command: "cat log" },
+        isError: false,
+        content: [{ type: "text", text: "clean output" }],
+      },
+      ctx,
+    ) as { content: Array<{ type: string; text?: string }> };
+    expect(r2.content[0]?.text).toBe("clean output");
+    expect(r2.content[1]?.text).toContain("<tea-runaway-hint>");
+
+    // before_agent_start resets runaway counter
+    beforeStart({ systemPromptOptions: { contextFiles: [], skills: [] } }, ctx);
+    const r3 = toolResult(
+      {
+        toolCallId: "b3",
+        toolName: "bash",
+        input: { command: "cat log" },
+        isError: false,
+        content: [{ type: "text", text: "clean again" }],
+      },
+      ctx,
+    );
+    expect(r3).toBeUndefined();
+
+    // Switching staleWriteCheck to "warn" notifies instead of blocking
+    writeFileSync(join(repo, "other.ts"), "export const y = 2;\n", "utf8");
+    writeFileSync(localCfg, JSON.stringify({ guardrails: { staleWriteCheck: "warn" } }), "utf8");
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(localCfg, future, future);
+    expect(await toolCall({ toolCallId: "w3", toolName: "write", input: { path: "other.ts" } }, ctx)).toBeUndefined();
+    expect(notifications.some((n) => n.text.includes("guard-stale-write") && n.level === "warning")).toBe(true);
+  });
+
+  it("redacts full and truncated PEM private key blocks and merges Layer 2 + Layer 3 runawayGuard settings", () => {
+    const pemHeader = ["-----BEGIN", " RSA PRIVATE KEY-----"].join("");
+    const pemFooter = ["-----END", " RSA PRIVATE KEY-----"].join("");
+    const bodyLine1 = "MIIEowIBAAKCAQEAnFakeBase64BodyLineOne1234567890abcdef";
+    const bodyLine2 = "QIDAQABFakeBase64BodyLineTwo0987654321zyxwvutsrqponml==";
+
+    const fullPem = `prefix\n${pemHeader}\n${bodyLine1}\n${bodyLine2}\n${pemFooter}\nsuffix`;
+    const redactedFull = redactHighConfidenceSecrets(fullPem);
+    expect(redactedFull.matchedRuleIds).toContain("secret/pem-private-key");
+    expect(redactedFull.text).toBe("prefix\n[REDACTED:secret/pem-private-key]\nsuffix");
+
+    const truncatedPem = `before\n${pemHeader}\n${bodyLine1}\n${bodyLine2}\nnormal log line`;
+    const redactedTrunc = redactHighConfidenceSecrets(truncatedPem);
+    expect(redactedTrunc.text).toBe("before\n[REDACTED:secret/pem-private-key]\nnormal log line");
+
+    const teaHome = makeTempDir("tea-b3-merge-home-");
+    const repo = makeTempDir("tea-b3-merge-repo-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    writeFileSync(join(teaHome, "tea.config.json"), JSON.stringify({ guardrails: { runawayGuard: { enabled: true, threshold: 5 } } }), "utf8");
+    writeFileSync(join(teaHome, "tea.local.json"), JSON.stringify({ guardrails: { runawayGuard: { threshold: 4 } } }), "utf8");
+    expect(resolveEffectiveConfig(teaHome, repo, env).effective.guardrails.runawayGuard).toEqual({ enabled: true, threshold: 4 });
+
+    writeFileSync(join(teaHome, "tea.local.json"), JSON.stringify({ guardrails: { runawayGuard: false } }), "utf8");
+    expect(resolveEffectiveConfig(teaHome, repo, env).effective.guardrails.runawayGuard).toEqual({ enabled: false, threshold: 5 });
+  });
+});
+
+describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, and profile skills", () => {
+  it("expands pack prompts/themes, estimates CJK-aware tokens, and freezes mounts per session until reload", () => {
+    const teaHome = makeTempDir("tea-b3-mounts-home-");
+    const repo = makeTempDir("tea-b3-mounts-repo-");
+    const packDir = join(repo, "team-pack");
+    mkdirSync(join(packDir, "rules"), { recursive: true });
+    mkdirSync(join(packDir, "skills", "cjk-skill"), { recursive: true });
+    mkdirSync(join(packDir, "prompts"), { recursive: true });
+    mkdirSync(join(packDir, "themes"), { recursive: true });
+
+    writeFileSync(join(packDir, "rules", "01.md"), "Rule one.\n", "utf8");
+    writeFileSync(join(packDir, "skills", "cjk-skill", "SKILL.md"), "---\nname: cjk-skill\ndescription: 中文技能描述\n---\nbody\n", "utf8");
+    writeFileSync(join(packDir, "prompts", "review.md"), "Review prompt.\n", "utf8");
+    writeFileSync(join(packDir, "themes", "ocean.json"), '{"name":"ocean"}\n', "utf8");
+
+    expect(estimateSkillPromptTokens("abcd")).toBe(1);
+    expect(estimateSkillPromptTokens("中文测试")).toBe(4);
+    expect(estimateSkillPromptTokens("abcd中文")).toBe(3);
+
+    const env = { ...process.env, TEA_HOME: teaHome };
+    writeFileSync(join(teaHome, "tea.local.json"), JSON.stringify({ mounts: { packs: [packDir] } }), "utf8");
+
+    const mounts = resolveExternalMounts(resolveEffectiveConfig(teaHome, repo, env).effective.mounts, repo);
+    const realPack = realpathSync(packDir);
+    expect(mounts.promptPaths).toEqual([join(realPack, "prompts")]);
+    expect(mounts.themePaths).toEqual([join(realPack, "themes")]);
+    expect(mounts.budget.estimatedTokens).toBeGreaterThan(0);
+
+    const { pi, handlers } = createFakePi();
+    const ctx = createFakeCtx(repo);
+    registerMountsExtension(pi, env);
+
+    const discover = handlers.get("resources_discover")?.[0]!;
+    const beforeStart = handlers.get("before_agent_start")?.[0]!;
+
+    const discovered = discover({ cwd: repo }, ctx) as {
+      skillPaths: string[];
+      promptPaths?: string[];
+      themePaths?: string[];
+    };
+    expect(discovered.promptPaths).toEqual([join(realPack, "prompts")]);
+    expect(discovered.themePaths).toEqual([join(realPack, "themes")]);
+
+    // Mutate rule on disk mid-session; before_agent_start keeps the frozen session snapshot
+    writeFileSync(join(packDir, "rules", "01.md"), "Rule one UPDATED.\n", "utf8");
+    const optsBeforeReload = { contextFiles: [] as Array<{ path: string; content: string }>, skills: [] };
+    beforeStart({ systemPromptOptions: optsBeforeReload }, ctx);
+    expect(optsBeforeReload.contextFiles[0]?.content).toBe("Rule one.\n");
+
+    // Calling resources_discover (/reload) refreshes the frozen snapshot
+    discover({ cwd: repo }, ctx);
+    const optsAfterReload = { contextFiles: [] as Array<{ path: string; content: string }>, skills: [] };
+    beforeStart({ systemPromptOptions: optsAfterReload }, ctx);
+    expect(optsAfterReload.contextFiles[0]?.content).toBe("Rule one UPDATED.\n");
+
+    // session_start (/new in same cwd) clears cachedDisabledNativeNames after config re-enables a native skill
+    const nativeSkillDir = join(teaHome, "skills", "native-toggle");
+    mkdirSync(nativeSkillDir, { recursive: true });
+    const nativeSkillFile = join(nativeSkillDir, "SKILL.md");
+    writeFileSync(nativeSkillFile, "---\nname: native-toggle\n---\nNative body.\n", "utf8");
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({ mounts: { packs: [packDir], skillTiers: [{ match: { nameGlob: "native-toggle" }, tier: "disabled" }] } }),
+      "utf8",
+    );
+    const future1 = new Date(Date.now() + 5_000);
+    utimesSync(join(teaHome, "tea.local.json"), future1, future1);
+    const sessionStart = handlers.get("session_start")?.[0]!;
+    const inputHandler = handlers.get("input")?.[0]!;
+    sessionStart({}, ctx);
+    beforeStart({ systemPromptOptions: { contextFiles: [], skills: [{ name: "native-toggle", filePath: nativeSkillFile }] } }, ctx);
+    expect(inputHandler({ text: "/skill:native-toggle" }, ctx)).toEqual({ action: "handled" });
+
+    writeFileSync(join(teaHome, "tea.local.json"), JSON.stringify({ mounts: { packs: [packDir] } }), "utf8");
+    const future2 = new Date(Date.now() + 10_000);
+    utimesSync(join(teaHome, "tea.local.json"), future2, future2);
+    sessionStart({}, ctx);
+    expect(inputHandler({ text: "/skill:native-toggle" }, ctx)).toEqual({ action: "continue" });
+  });
+
+  it("merges subagents.profiles.*.skills with task skills while enforcing skillTiers", () => {
+    const teaHome = makeTempDir("tea-b3-subskills-home-");
+    const repo = makeTempDir("tea-b3-subskills-repo-");
+    const packDir = join(repo, "pack");
+    mkdirSync(join(packDir, "agents"), { recursive: true });
+    mkdirSync(join(packDir, "skills", "lint-guide"), { recursive: true });
+    mkdirSync(join(packDir, "skills", "extra-guide"), { recursive: true });
+    mkdirSync(join(packDir, "skills", "banned-skill"), { recursive: true });
+
+    writeFileSync(join(packDir, "agents", "reviewer.md"), "---\nname: reviewer\ndescription: Code reviewer\n---\nCheck diffs.\n", "utf8");
+    writeFileSync(join(packDir, "skills", "lint-guide", "SKILL.md"), "---\nname: lint-guide\n---\nFollow lint rules.\n", "utf8");
+    writeFileSync(join(packDir, "skills", "extra-guide", "SKILL.md"), "---\nname: extra-guide\n---\nExtra checks.\n", "utf8");
+    writeFileSync(join(packDir, "skills", "banned-skill", "SKILL.md"), "---\nname: banned-skill\n---\nBanned.\n", "utf8");
+
+    const env = { ...process.env, TEA_HOME: teaHome };
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({
+        mounts: {
+          packs: [packDir],
+          skillTiers: [{ match: { nameGlob: "banned-skill" }, tier: "disabled" }],
+        },
+        subagents: {
+          profiles: {
+            reviewer: {
+              capability: "readonly",
+              skills: ["lint-guide", "banned-skill"],
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const { effective } = resolveEffectiveConfig(teaHome, repo, env);
+    const mounted = resolveMountedAgents(effective.mounts.agents, effective.subagents, repo, undefined, effective.mounts.packs);
+    const card = mounted.byName.get("reviewer");
+    expect(card?.defaultSkills).toEqual(["lint-guide", "banned-skill"]);
+
+    const prepared = prepareSubagentRequest({
+      task: { agent: "reviewer", prompt: "Audit src/", skills: ["extra-guide"] },
+      mode: "configured",
+      teaHome,
+      effective,
+      mounted,
+      readonlyModeEnabled: false,
+      ctx: createFakeCtx(repo),
+    });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    expect(prepared.request.grantedSkills?.map((s) => s.name)).toEqual(["lint-guide", "extra-guide"]);
+    expect(prepared.skipped.some((s) => s.name === "banned-skill")).toBe(true);
+  });
+});

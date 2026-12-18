@@ -50,6 +50,7 @@
     "test": "vitest run",
     "self-check": "vitest run tests/self-check",
     "leak-guard": "node scripts/pre-commit-leak-guard.mjs",
+    "verify:release": "node scripts/verify-release.mjs",
     "prepublishOnly": "pnpm build && pnpm run typecheck && pnpm test && pnpm run self-check"
   },
   "dependencies": {
@@ -64,6 +65,7 @@
   "devDependencies": {
     "@types/node": "^22.19.19",
     "@types/proper-lockfile": "^4.1.4",
+    "@xterm/headless": "^6.0.0",
     "typescript": "^5.8.3",
     "vitest": "^4.1.12"
   }

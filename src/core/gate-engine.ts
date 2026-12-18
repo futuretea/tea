@@ -1,11 +1,14 @@
 import { spawn } from "node:child_process";
 import type { GateConfig, GateTrigger } from "./config-layers.js";
+import { truncateHeadTail } from "./guard/output-truncation.js";
+import { scrubSubprocessEnv } from "./guard/subprocess-env.js";
 import { type TrustCheckResult, verifyProjectTrust } from "./trust-ledger.js";
 
 export type GateStatus =
   | "passed"
   | "violation"
   | "env_error"
+  | "aborted"
   | "missing_warn"
   | "untrusted_block"
   | "bypassed_once";
@@ -15,6 +18,8 @@ export interface GateRunContext {
   cwd: string;
   trigger: GateTrigger;
   env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  onGateStart?: (gate: GateConfig) => void;
 }
 
 export interface GateRunResult {
@@ -54,12 +59,11 @@ export interface ActiveBypassToken {
 }
 
 const MAX_OUTPUT_BYTES = 1024 * 1024;
-const MAX_SUMMARY_CHARS = 1200;
+const HALF_OUTPUT_BYTES = MAX_OUTPUT_BYTES / 2;
+const MAX_SUMMARY_CHARS = 2400;
 
 function truncateOutput(text: string): string {
-  const trimmed = text.trim();
-  if (trimmed.length <= MAX_SUMMARY_CHARS) return trimmed;
-  return `${trimmed.slice(0, MAX_SUMMARY_CHARS)}\n...[truncated]`;
+  return truncateHeadTail(text, { maxChars: MAX_SUMMARY_CHARS, headRatio: 0.45 }).text;
 }
 
 export class GateBypassManager {
@@ -215,6 +219,51 @@ function mapGateCloseResult(
   };
 }
 
+function buildGateTerminalResult(
+  gateId: string,
+  status: "env_error" | "aborted",
+  summary: string,
+  output: string,
+  start: number,
+): GateRunResult {
+  return {
+    gateId,
+    status,
+    blocked: true,
+    exitCode: null,
+    summary,
+    output: output ? truncateOutput(output) : "",
+    durationMs: Date.now() - start,
+  };
+}
+
+interface BoundedStreamBuffer {
+  head: string;
+  tail: string;
+  overflowed: boolean;
+}
+
+function appendBoundedStream(buf: BoundedStreamBuffer, chunk: Buffer): void {
+  const str = chunk.toString("utf8");
+  if (!buf.overflowed) {
+    if (buf.head.length + str.length <= MAX_OUTPUT_BYTES) {
+      buf.head += str;
+      return;
+    }
+    const combined = buf.head + str;
+    buf.head = combined.slice(0, HALF_OUTPUT_BYTES);
+    buf.tail = combined.slice(-HALF_OUTPUT_BYTES);
+    buf.overflowed = true;
+    return;
+  }
+  const mergedTail = buf.tail + str;
+  buf.tail = mergedTail.length > HALF_OUTPUT_BYTES ? mergedTail.slice(-HALF_OUTPUT_BYTES) : mergedTail;
+}
+
+function readBoundedStream(buf: BoundedStreamBuffer): string {
+  return buf.overflowed ? `${buf.head}\n...[stream truncated]...\n${buf.tail}` : buf.head;
+}
+
 function spawnGateProcess(
   gate: GateConfig,
   bin: string,
@@ -223,55 +272,66 @@ function spawnGateProcess(
   timeoutMs: number,
   start: number,
 ): Promise<GateRunResult> {
+  if (ctx.signal?.aborted) {
+    return Promise.resolve(buildGateTerminalResult(gate.id, "aborted", `Gate '${gate.id}' cancelled before execution.`, "", start));
+  }
+
   return new Promise<GateRunResult>((resolveResult) => {
     const child = spawn(bin, args, {
       cwd: ctx.cwd,
-      env: ctx.env ?? process.env,
+      env: scrubSubprocessEnv(ctx.env ?? process.env),
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
     });
-
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
+    const stdoutBuf: BoundedStreamBuffer = { head: "", tail: "", overflowed: false };
+    const stderrBuf: BoundedStreamBuffer = { head: "", tail: "", overflowed: false };
+    let terminated = false;
     let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
 
+    const killChild = () => {
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), 2000);
+      killTimer.unref?.();
+    };
     const finish = (res: GateRunResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      ctx.signal?.removeEventListener("abort", onAbort);
       resolveResult(res);
     };
+    const combinedOut = () => `${readBoundedStream(stdoutBuf)}\n${readBoundedStream(stderrBuf)}`;
+    const onAbort = () => {
+      terminated = true;
+      killChild();
+      finish(buildGateTerminalResult(gate.id, "aborted", `Gate '${gate.id}' cancelled by user abort.`, combinedOut(), start));
+    };
+    ctx.signal?.addEventListener("abort", onAbort, { once: true });
 
     const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 500).unref();
-      finish({
-        gateId: gate.id,
-        status: "env_error",
-        blocked: true,
-        exitCode: null,
-        summary: `Gate '${gate.id}' timed out after ${timeoutMs}ms (environment/runtime error).`,
-        output: truncateOutput(`${stdout}\n${stderr}`),
-        durationMs: Date.now() - start,
-      });
+      terminated = true;
+      killChild();
+      finish(
+        buildGateTerminalResult(
+          gate.id,
+          "env_error",
+          `Gate '${gate.id}' timed out after ${timeoutMs}ms (environment/runtime error).`,
+          combinedOut(),
+          start,
+        ),
+      );
     }, timeoutMs);
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      if (stdout.length < MAX_OUTPUT_BYTES) {
-        stdout += chunk.toString("utf8").slice(0, MAX_OUTPUT_BYTES - stdout.length);
-      }
+    child.stdout.on("data", (chunk: Buffer) => appendBoundedStream(stdoutBuf, chunk));
+    child.stderr.on("data", (chunk: Buffer) => appendBoundedStream(stderrBuf, chunk));
+    child.on("error", (err) => {
+      if (killTimer) clearTimeout(killTimer);
+      finish(mapGateSpawnError(gate, bin, err, start));
     });
-    child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < MAX_OUTPUT_BYTES) {
-        stderr += chunk.toString("utf8").slice(0, MAX_OUTPUT_BYTES - stderr.length);
-      }
-    });
-
-    child.on("error", (err) => finish(mapGateSpawnError(gate, bin, err, start)));
     child.on("close", (code) => {
-      if (!timedOut) finish(mapGateCloseResult(gate, code, stdout, stderr, start));
+      if (killTimer) clearTimeout(killTimer);
+      if (!terminated) finish(mapGateCloseResult(gate, code, readBoundedStream(stdoutBuf), readBoundedStream(stderrBuf), start));
     });
   });
 }
@@ -280,7 +340,11 @@ export async function runSingleGate(gate: GateConfig, ctx: GateRunContext): Prom
   const start = Date.now();
   const blocked = preflightSingleGate(gate, ctx, start);
   if (blocked) return blocked;
+  if (ctx.signal?.aborted) {
+    return buildGateTerminalResult(gate.id, "aborted", `Gate '${gate.id}' cancelled before execution.`, "", start);
+  }
 
+  ctx.onGateStart?.(gate);
   const bin = gate.command[0]!;
   const args = gate.command.slice(1);
   const timeoutMs = gate.timeoutMs > 0 ? gate.timeoutMs : 60_000;
@@ -295,7 +359,9 @@ export async function runGatesForTrigger(
   const applicable = gates.filter((g) => g.enabled && g.triggers.includes(ctx.trigger));
   const results: GateRunResult[] = [];
   for (const gate of applicable) {
-    results.push(await runSingleGate(gate, ctx));
+    const res = await runSingleGate(gate, ctx);
+    results.push(res);
+    if (res.status === "aborted" || ctx.signal?.aborted) break;
   }
 
   const blockedResults = results.filter((r) => r.blocked);
@@ -311,8 +377,10 @@ export async function runGatesForTrigger(
     };
   }
 
-  const hasUntrusted = blockedResults.some((r) => r.status === "untrusted_block");
-  if (bypass && !hasUntrusted) {
+  const hasNonBypassable =
+    Boolean(ctx.signal?.aborted) ||
+    blockedResults.some((r) => r.status === "untrusted_block" || r.status === "aborted");
+  if (bypass && !hasNonBypassable) {
     const consumed = bypass.manager.tryConsume(
       ctx.trigger,
       blockedResults.map((r) => r.gateId),

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import lockfile from "proper-lockfile";
 
@@ -21,6 +21,22 @@ export function atomicWriteJsonFile(filePath: string, data: unknown): void {
   try {
     writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
     renameSync(tmpPath, filePath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+export function copyFileAtomicWithMode(srcPath: string, destPath: string, mode = 0o600): void {
+  const dir = dirname(destPath);
+  mkdirSync(dir, { recursive: true });
+  const content = readFileSync(srcPath);
+  const tmpPath = join(dir, `.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tmpPath, content, { mode });
+    chmodSync(tmpPath, mode);
+    renameSync(tmpPath, destPath);
+    chmodSync(destPath, mode);
   } catch (err) {
     rmSync(tmpPath, { force: true });
     throw err;

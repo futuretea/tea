@@ -1,0 +1,57 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+interface SessionManagerLike {
+  getBranch?: () => ReadonlyArray<unknown>;
+  getEntries?: () => ReadonlyArray<unknown>;
+}
+
+interface CustomEntryLike {
+  type?: unknown;
+  customType?: unknown;
+  data?: unknown;
+}
+
+/**
+ * Returns entries along the active branch when available, falling back to getEntries()
+ * only for test harnesses that do not implement getBranch().
+ */
+export function getSessionBranchEntries(ctx: ExtensionContext): ReadonlyArray<unknown> {
+  try {
+    const sm = ctx.sessionManager as unknown as SessionManagerLike | undefined;
+    if (typeof sm?.getBranch === "function") return sm.getBranch();
+    if (typeof sm?.getEntries === "function") return sm.getEntries();
+  } catch {
+    return [];
+  }
+  return [];
+}
+
+/**
+ * Finds the most recent custom entry data along the active session branch.
+ */
+export function findLatestBranchCustomEntryData<T>(
+  ctx: ExtensionContext,
+  customTypes: readonly string[],
+): T | undefined {
+  const allowed = new Set(customTypes);
+  let latest: T | undefined;
+  for (const raw of getSessionBranchEntries(ctx)) {
+    if (!raw || typeof raw !== "object") continue;
+    const entry = raw as CustomEntryLike;
+    if (entry.type === "custom" && typeof entry.customType === "string" && allowed.has(entry.customType)) {
+      latest = entry.data as T;
+    }
+  }
+  return latest;
+}
+
+/**
+ * Guards terminal-only TUI components (custom footer/header/editor/overlays) so RPC/print/json
+ * sessions never mount interactive terminal widgets. Falls back to hasUI only when test mocks
+ * omit ctx.mode.
+ */
+export function isInteractiveTuiMode(ctx: ExtensionContext): boolean {
+  const mode = (ctx as { mode?: unknown }).mode;
+  if (typeof mode === "string") return mode === "tui";
+  return Boolean(ctx.hasUI);
+}

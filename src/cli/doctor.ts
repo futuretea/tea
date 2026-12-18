@@ -1,24 +1,36 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { formatAgentProfileBadge, resolveMountedAgents } from "../core/agent-cards.js";
+import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { formatAgentProfileBadge, resolveMountedAgents, resolveSubagentModel } from "../core/agent-cards.js";
 import {
+  type BundledExtensionsConfig,
   resolveEffectiveConfig,
   resolveTeaHome,
   type SubagentCapability,
   type SubagentEffort,
+  type SubagentsConfig,
 } from "../core/config-layers.js";
 import { type SkillBudgetReport, resolveExternalMounts } from "../core/mounts.js";
 import { listTrustedProjects, verifyProjectTrust } from "../core/trust-ledger.js";
 import { hasConfiguredAuthFile } from "./init.js";
 import { resolvePiExecutable } from "./pi-runner.js";
 
+export interface DoctorSubagentModelCheck {
+  role: string;
+  model: string;
+  ok: boolean;
+  error?: string;
+}
+
 export interface DoctorReport {
   ok: boolean;
+  blockingIssues: string[];
   node: { version: string; ok: boolean };
   pi: { source: "TEA_PI_BIN" | "bundled"; path: string; version: string | null; ok: boolean };
   profile: { teaHome: string; settingsExists: boolean; authConfigured: boolean };
-  config: { sources: string[]; warnings: string[] };
+  bundledExtensions: BundledExtensionsConfig;
+  config: { sources: string[]; warnings: string[]; errors: string[] };
   mounts: {
     packsCount: number;
     rulesCount: number;
@@ -41,6 +53,7 @@ export interface DoctorReport {
     trustStatus?: string;
     binaryFound: boolean;
   }>;
+  subagentModelChecks: DoctorSubagentModelCheck[];
   trustLedger: { entriesCount: number; corrupt: boolean };
 }
 
@@ -92,6 +105,65 @@ function buildGateReports(
   }));
 }
 
+function collectBlockingIssues(args: {
+  nodeOk: boolean;
+  piOk: boolean;
+  trustCorrupt: boolean;
+  configErrors: readonly string[];
+  gates: DoctorReport["gates"];
+  subagentModelChecks: readonly DoctorSubagentModelCheck[];
+}): string[] {
+  const issues: string[] = [];
+  if (!args.nodeOk) issues.push("Node.js version must be >= 22.19.0.");
+  if (!args.piOk) issues.push("Pi runtime (>= 1.9.0) is unavailable.");
+  if (args.trustCorrupt) issues.push("Project trust ledger (trust.json) is corrupted.");
+  for (const err of args.configErrors) issues.push(`Config error: ${err}`);
+  for (const g of args.gates) {
+    if (g.enabled && g.onMissing === "block" && !g.binaryFound) {
+      issues.push(`Required gate '${g.id}' binary not found (onMissing=block).`);
+    }
+  }
+  for (const check of args.subagentModelChecks) {
+    if (!check.ok) issues.push(`Subagent model '${check.role}' (${check.model}): ${check.error ?? "unresolved"}`);
+  }
+  return issues;
+}
+
+function collectConfiguredSubagentModels(subagents: SubagentsConfig): Array<{ role: string; model: string }> {
+  const targets: Array<{ role: string; model: string }> = [];
+  if (subagents.defaultModel) targets.push({ role: "default", model: subagents.defaultModel });
+  for (const [role, profile] of Object.entries(subagents.profiles)) {
+    if (profile.model) targets.push({ role: `@${role}`, model: profile.model });
+  }
+  return targets;
+}
+
+async function checkConfiguredSubagentModels(
+  teaHome: string,
+  subagents: SubagentsConfig,
+): Promise<DoctorSubagentModelCheck[]> {
+  const targets = collectConfiguredSubagentModels(subagents);
+  if (targets.length === 0) return [];
+  try {
+    const runtime = await ModelRuntime.create({
+      authPath: join(teaHome, "auth.json"),
+      modelsPath: join(teaHome, "models.json"),
+      allowModelNetwork: false,
+      signal: AbortSignal.timeout(5_000),
+    });
+    const registry = new ModelRegistry(runtime);
+    return targets.map((t) => {
+      const resolved = resolveSubagentModel(t.model, registry as never);
+      return resolved.ok
+        ? { role: t.role, model: t.model, ok: true }
+        : { role: t.role, model: t.model, ok: false, error: resolved.error };
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return targets.map((t) => ({ role: t.role, model: t.model, ok: false, error: message }));
+  }
+}
+
 export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.env): DoctorReport {
   const teaHome = resolveTeaHome(env);
   const nodeVersion = process.versions.node;
@@ -108,7 +180,7 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
   const piVersion = piProbe.status === 0 ? piProbe.stdout.trim() : null;
   const piOk = piVersion !== null && isVersionAtLeast(piVersion, [1, 9, 0]);
 
-  const { effective, sources, warnings: configWarnings } = resolveEffectiveConfig(teaHome, cwd, env);
+  const { effective, sources, warnings: configWarnings, errors: configErrors } = resolveEffectiveConfig(teaHome, cwd, env);
   const mounts = resolveExternalMounts(effective.mounts, cwd);
   const mountedAgents = resolveMountedAgents(
     effective.mounts.agents,
@@ -119,10 +191,18 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
   );
   const ledgerInfo = listTrustedProjects(teaHome);
   const gates = buildGateReports(effective.gates, teaHome, cwd, env);
+  const blockingIssues = collectBlockingIssues({
+    nodeOk,
+    piOk,
+    trustCorrupt: ledgerInfo.corrupt,
+    configErrors,
+    gates,
+    subagentModelChecks: [],
+  });
 
-  const ok = nodeOk && piOk && !ledgerInfo.corrupt;
   return {
-    ok,
+    ok: blockingIssues.length === 0,
+    blockingIssues,
     node: { version: nodeVersion, ok: nodeOk },
     pi: { source: piExec.source, path: piExec.displayPath, version: piVersion, ok: piOk },
     profile: {
@@ -130,7 +210,8 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
       settingsExists: existsSync(join(teaHome, "settings.json")),
       authConfigured: hasConfiguredAuthFile(join(teaHome, "auth.json")),
     },
-    config: { sources, warnings: configWarnings },
+    bundledExtensions: effective.bundledExtensions,
+    config: { sources, warnings: configWarnings, errors: configErrors },
     mounts: {
       packsCount: mounts.packsCount,
       rulesCount: mounts.rules.length,
@@ -156,6 +237,7 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
       protectedPathsCount: effective.guardrails.protectedPaths?.length ?? 0,
     },
     gates,
+    subagentModelChecks: [],
     trustLedger: {
       entriesCount: ledgerInfo.entries.filter((e) => e.decision).length,
       corrupt: ledgerInfo.corrupt,
@@ -163,10 +245,26 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
   };
 }
 
+export async function buildDoctorReportAsync(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<DoctorReport> {
+  const report = buildDoctorReport(cwd, env);
+  const teaHome = resolveTeaHome(env);
+  const { effective } = resolveEffectiveConfig(teaHome, cwd, env);
+  const subagentModelChecks = await checkConfiguredSubagentModels(teaHome, effective.subagents);
+  const blockingIssues = collectBlockingIssues({
+    nodeOk: report.node.ok,
+    piOk: report.pi.ok,
+    trustCorrupt: report.trustLedger.corrupt,
+    configErrors: report.config.errors,
+    gates: report.gates,
+    subagentModelChecks,
+  });
+  return { ...report, subagentModelChecks, blockingIssues, ok: blockingIssues.length === 0 };
+}
+
 function formatMountsLine(mounts: DoctorReport["mounts"]): string {
   const packPart = mounts.packsCount > 0 ? `packs=${mounts.packsCount} | ` : "";
   const skillPart = `skills(always=${mounts.skills.always}, manual=${mounts.skills.manual}, disabled=${mounts.skills.disabled})`;
-  return `- Mounts: ${packPart}rules=${mounts.rulesCount} | ${skillPart} | agents=${mounts.agents.length} | alwaysChars=${mounts.budget.alwaysChars}/${mounts.budget.maxAlwaysChars}`;
+  return `- Mounts: ${packPart}rules=${mounts.rulesCount} | ${skillPart} | agents=${mounts.agents.length} | alwaysChars=${mounts.budget.alwaysChars}/${mounts.budget.maxAlwaysChars} (~${mounts.budget.estimatedTokens} tok)`;
 }
 
 const DOCTOR_USAGE =
@@ -233,6 +331,12 @@ function formatDoctorReportLines(report: DoctorReport): string[] {
     const trustPart = gate.trustStatus ? ` trust=${gate.trustStatus}` : "";
     lines.push(`  * gate ${gate.id}: enabled=${gate.enabled} onMissing=${gate.onMissing} bin=${gate.binaryFound ? "found" : "missing"}${trustPart}`);
   }
+  for (const check of report.subagentModelChecks) {
+    lines.push(`  * subagent model ${check.role}: ${check.model} (${check.ok ? "ok" : `error: ${check.error ?? "unresolved"}`})`);
+  }
+  for (const issue of report.blockingIssues) {
+    lines.push(`  x blocking: ${issue}`);
+  }
   for (const w of [...report.config.warnings, ...report.mounts.warnings]) {
     lines.push(`  ! warning: ${w}`);
   }
@@ -257,7 +361,7 @@ export async function runDoctorCommand(
     return 1;
   }
 
-  const report = buildDoctorReport(cwd, env);
+  const report = await buildDoctorReportAsync(cwd, env);
   if (parsed.json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     return report.ok ? 0 : 1;

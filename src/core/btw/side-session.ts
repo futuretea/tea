@@ -5,11 +5,13 @@ import {
   type ExtensionAPI,
   type ModelRuntime,
   SessionManager,
+  type UsageRecord,
   buildSessionContext,
   createAgentSession,
 } from "@earendil-works/pi-coding-agent";
 import type { GuardrailsConfig } from "../config-schema.js";
 import { detectGitWriteSubcommand, evaluateToolCallGuardrail } from "../guardrails.js";
+import { toPiUsageRecord } from "../subagent/usage-bridge.js";
 import {
   READONLY_SUBAGENT_EXCLUDED_TOOLS,
   READONLY_SUBAGENT_TOOLS,
@@ -71,6 +73,7 @@ export interface CreateBtwSideSessionOptions {
   readonly mainEntries?: ReadonlyArray<unknown>;
   readonly mainLeafId?: string | null;
   readonly onEvent?: (event: BtwStreamEvent) => void;
+  readonly onUsage?: (record: UsageRecord) => void;
 }
 
 export interface BtwSideSession {
@@ -205,45 +208,75 @@ function resetAttempt(run: BtwRunState): void {
   run.outcome = "aborted";
 }
 
+function handleBtwAssistantEnd(
+  message: Extract<AgentSessionEvent, { type: "message_end" }>["message"] & { role: "assistant" },
+  run: BtwRunState,
+  mode: BtwThreadMode,
+  onEvent?: (event: BtwStreamEvent) => void,
+  onUsage?: (record: UsageRecord) => void,
+): void {
+  const { content, stopReason, errorMessage, usage, provider, model } = message;
+  const text = extractTextBlocks(content);
+  if (text.startsWith(run.currentAnswer) && text.length > run.currentAnswer.length) {
+    onEvent?.({ kind: "text_delta", text: text.slice(run.currentAnswer.length) });
+  }
+  run.currentAnswer = text.trim() || run.currentAnswer.trim();
+  if (stopReason === "error" || stopReason === "length") {
+    run.currentAnswer = stopReason === "length" ? "Response truncated at the model's output limit." : errorMessage ?? "Error";
+    run.outcome = "error";
+  } else if (stopReason === "stop") {
+    run.outcome = "completed";
+  }
+  const record = toPiUsageRecord({
+    kind: "btw",
+    provider,
+    model,
+    usage,
+    note: run.suppressEvents ? `btw:${mode}:summarize` : `btw:${mode}`,
+  });
+  if (record && onUsage) {
+    try {
+      onUsage(record);
+    } catch (err) {
+      void err;
+    }
+  }
+}
+
 function handleBtwMessage(
   ev: Extract<AgentSessionEvent, { type: "message_start" | "message_update" | "message_end" }>,
   run: BtwRunState,
+  mode: BtwThreadMode,
   onEvent?: (event: BtwStreamEvent) => void,
+  onUsage?: (record: UsageRecord) => void,
 ): void {
   if (ev.message.role !== "assistant") return;
   if (ev.type === "message_start") {
     resetAttempt(run);
-  } else if (ev.type === "message_update") {
+    return;
+  }
+  if (ev.type === "message_update") {
     const delta = ev.assistantMessageEvent;
     if (delta.type === "text_delta") run.currentAnswer += delta.delta;
     if (delta.type === "text_delta" || delta.type === "thinking_delta") {
       onEvent?.({ kind: delta.type, text: delta.delta });
     }
-  } else {
-    const { content, stopReason, errorMessage } = ev.message;
-    const text = extractTextBlocks(content);
-    if (text.startsWith(run.currentAnswer) && text.length > run.currentAnswer.length) {
-      onEvent?.({ kind: "text_delta", text: text.slice(run.currentAnswer.length) });
-    }
-    run.currentAnswer = text.trim() || run.currentAnswer.trim();
-    if (stopReason === "error" || stopReason === "length") {
-      run.currentAnswer = stopReason === "length" ? "Response truncated at the model's output limit." : errorMessage ?? "Error";
-      run.outcome = "error";
-    } else if (stopReason === "stop") {
-      run.outcome = "completed";
-    }
+    return;
   }
+  handleBtwAssistantEnd(ev.message, run, mode, onEvent, onUsage);
 }
 
 function subscribeBtwSessionEvents(
   session: AgentSession,
   run: BtwRunState,
+  mode: BtwThreadMode,
   onEvent?: (event: BtwStreamEvent) => void,
+  onUsage?: (record: UsageRecord) => void,
 ): () => void {
   return session.subscribe((ev) => {
     if (run.disposed) return;
     if (ev.type === "message_start" || ev.type === "message_update" || ev.type === "message_end") {
-      handleBtwMessage(ev, run, run.suppressEvents ? undefined : onEvent);
+      handleBtwMessage(ev, run, mode, run.suppressEvents ? undefined : onEvent, onUsage);
       return;
     }
     if (ev.type === "auto_retry_start") {
@@ -306,6 +339,7 @@ function buildBtwSessionHandle(
   session: AgentSession,
   mode: BtwThreadMode,
   onEvent?: (event: BtwStreamEvent) => void,
+  onUsage?: (record: UsageRecord) => void,
 ): BtwSideSession {
   const exchanges: BtwExchange[] = [];
   const run: BtwRunState = {
@@ -318,7 +352,7 @@ function buildBtwSessionHandle(
     currentAnswer: "",
     outcome: "aborted",
   };
-  const unsub = subscribeBtwSessionEvents(session, run, onEvent);
+  const unsub = subscribeBtwSessionEvents(session, run, mode, onEvent, onUsage);
 
   return {
     mode,
@@ -408,7 +442,7 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
     (created.session.agent as unknown as { streamFunction: (...a: unknown[]) => unknown }).streamFunction = options.streamFn;
   }
 
-  return buildBtwSessionHandle(created.session, options.mode, options.onEvent);
+  return buildBtwSessionHandle(created.session, options.mode, options.onEvent, options.onUsage);
 }
 
 export function formatBtwHandoffThread(exchanges: ReadonlyArray<BtwExchange>): string {

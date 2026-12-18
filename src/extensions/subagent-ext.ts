@@ -1,44 +1,21 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { formatAgentCatalogSection, formatModelRef } from "../core/agent-cards.js";
+import type { SubagentCapability } from "../core/config-layers.js";
 import {
-  type ResolvedAgentCards,
-  formatAgentCatalogSection,
-  formatAgentProfileBadge,
-  formatModelRef,
-  resolveGrantedSkills,
-  resolveMountedAgents,
-} from "../core/agent-cards.js";
-import {
-  type TeaEffectiveConfig,
-  resolveEffectiveConfig,
-  resolveTeaHome,
-  type SubagentCapability,
-} from "../core/config-layers.js";
-import {
-  DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY,
-  HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY,
   HARD_MAX_PARALLEL_SUBAGENT_TASKS,
   type ParallelReadonlySubagentsResult,
   type ParallelSubagentTaskSpec,
-  clampParallelReadonlyCapability,
   formatParallelSubagentOutput,
   formatParallelSubagentProgress,
   runParallelReadonlySubagents,
 } from "../core/subagent-parallel.js";
+import { cleanupSpilledOutputs } from "../core/guard/output-truncation.js";
 import { SubagentRunHistoryStore } from "../core/subagent-activity.js";
-import {
-  DEFAULT_SUBAGENT_MAX_TURNS,
-  DEFAULT_SUBAGENT_TIMEOUT_MS,
-  HARD_MAX_SUBAGENT_TIMEOUT_MS,
-  HARD_MAX_SUBAGENT_TURNS,
-  type SubagentRequest,
-  type SubagentResult,
-  runSubagent,
-} from "../core/subagent-policy.js";
+import { SessionModelRuntimeCache, recordSubagentUsage } from "../core/subagent/usage-bridge.js";
+import { type SubagentRequest, type SubagentResult, runSubagent } from "../core/subagent-policy.js";
 import type { ActiveSubagentWidgetEntry } from "../core/subagent-render.js";
 import {
   clampCapabilityCeiling,
-  clampOptionalCeiling,
   createInitialSubagentProgress,
   createSingleActivityUpdater,
   formatSubagentOutput,
@@ -63,147 +40,19 @@ import {
   readSessionReadonlyMode,
   readSessionSubagentOverrides,
   refreshCompletionCache,
-  resolveEffectiveSubagentEffort,
-  resolveEffectiveSubagentModel,
   syncSubagentOverridesStatus,
 } from "./subagent-overrides.js";
+import {
+  type CapabilityClampMode,
+  ParallelReadonlySubagentsParams,
+  type SingleTaskInput,
+  SubagentParams,
+  loadSubagentRuntimeContext,
+  prepareSubagentRequest,
+} from "./subagent/subagent-request.js";
+import { attachAgentAutocompleteProvider } from "./subagent/agent-autocomplete.js";
 
 export { readSessionReadonlyMode };
-
-const CommonTaskBudgetFields = {
-  skills: Type.Optional(Type.Array(Type.String(), { description: "Optional skill names to grant on demand (respects skillTiers; disabled skills are rejected)." })),
-  maxTurns: Type.Optional(Type.Number({ description: `Maximum turns (default ${DEFAULT_SUBAGENT_MAX_TURNS}, hard cap ${HARD_MAX_SUBAGENT_TURNS}).` })),
-  timeoutMs: Type.Optional(Type.Number({ description: `Hard timeout in milliseconds (default ${DEFAULT_SUBAGENT_TIMEOUT_MS}, hard cap ${HARD_MAX_SUBAGENT_TIMEOUT_MS}).` })),
-};
-
-const SubagentParams = Type.Object({
-  agent: Type.Optional(Type.String({ description: "Optional mounted agent role name (from mounts.agents or mounts.packs). Defaults to an isolated read-only subagent." })),
-  prompt: Type.String({ description: "Scoped task prompt for the isolated subagent." }),
-  resume: Type.Optional(Type.String({ description: "Optional prior subagent run ID from this session to continue its conversation with a fresh turn budget." })),
-  ...CommonTaskBudgetFields,
-});
-
-const ParallelSubagentTaskItemParams = Type.Object({
-  id: Type.Optional(Type.String({ description: "Optional short label for this task in progress and summary output." })),
-  agent: Type.Optional(Type.String({ description: "Optional mounted agent role name (allows readonly and readonly-shell; shell/write cards are clamped to readonly)." })),
-  prompt: Type.String({ description: "Read-only research or review task prompt for this parallel worker." }),
-  ...CommonTaskBudgetFields,
-});
-
-const ParallelReadonlySubagentsParams = Type.Object({
-  tasks: Type.Array(ParallelSubagentTaskItemParams, {
-    minItems: 1,
-    maxItems: HARD_MAX_PARALLEL_SUBAGENT_TASKS,
-    description: `1 to ${HARD_MAX_PARALLEL_SUBAGENT_TASKS} independent read-only subagent tasks to execute in parallel.`,
-  }),
-  maxConcurrency: Type.Optional(
-    Type.Number({
-      description: `Maximum concurrent workers (default ${DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY}, hard cap ${HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY}).`,
-    }),
-  ),
-});
-
-type CapabilityClampMode = "configured" | "parallel-readonly";
-
-interface SingleTaskInput {
-  agent?: string;
-  prompt: string;
-  resume?: string;
-  skills?: string[];
-  maxTurns?: number;
-  timeoutMs?: number;
-}
-
-function resolveEffectiveCapability(
-  mode: CapabilityClampMode,
-  cardCapability: SubagentCapability | undefined,
-  defaultCapability: SubagentCapability,
-): SubagentCapability {
-  const base = cardCapability ?? defaultCapability;
-  if (mode === "parallel-readonly") return clampParallelReadonlyCapability(base);
-  return base;
-}
-
-function prepareSubagentRequest(args: {
-  task: SingleTaskInput;
-  mode: CapabilityClampMode;
-  teaHome: string;
-  effective: TeaEffectiveConfig;
-  mounted: ResolvedAgentCards;
-  readonlyModeEnabled: boolean;
-  signal?: AbortSignal;
-  ctx: ExtensionContext;
-}):
-  | { ok: true; request: SubagentRequest; skipped: Array<{ name: string; reason: string }> }
-  | { ok: false; error: string } {
-  if (!args.task.prompt || !args.task.prompt.trim()) {
-    return { ok: false, error: "Subagent prompt must be a non-empty string." };
-  }
-
-  const requestedAgent = args.task.agent?.trim();
-  const card = requestedAgent ? args.mounted.byName.get(requestedAgent) : undefined;
-  if (requestedAgent && !card) {
-    const available = args.mounted.agents.map((a) => `${a.name} [${formatAgentProfileBadge(a)}]`).join(", ") || "none";
-    return { ok: false, error: `Unknown agent "${requestedAgent}". Mounted agents: ${available}.` };
-  }
-
-  const overrides = readSessionSubagentOverrides(args.ctx);
-  const resolvedModel = resolveEffectiveSubagentModel({
-    card,
-    configDefaultModel: args.effective.subagents.defaultModel,
-    overrides,
-    ctx: args.ctx,
-  });
-  if (!resolvedModel.ok) return { ok: false, error: resolvedModel.error };
-
-  const capability = resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability);
-  const { granted, skipped } = resolveGrantedSkills(args.task.skills ?? [], args.effective.mounts, args.ctx.cwd, args.teaHome);
-  const { thinkingLevel, effortPolicy } = resolveEffectiveSubagentEffort({
-    card,
-    configDefaultEffort: args.effective.subagents.defaultEffort,
-    overrides,
-    parentThinkingLevel: args.ctx.thinkingLevel,
-  });
-
-  return {
-    ok: true,
-    skipped,
-    request: {
-      prompt: args.task.prompt,
-      cwd: args.ctx.cwd,
-      agentDir: args.teaHome,
-      capability,
-      agentName: card?.name,
-      rolePrompt: card?.body,
-      grantedSkills: granted,
-      guardrails: args.effective.guardrails,
-      readonlyModeEnabled: args.mode === "parallel-readonly" ? true : args.readonlyModeEnabled,
-      maxTurns: clampOptionalCeiling(args.task.maxTurns, card?.maxTurns),
-      timeoutMs: clampOptionalCeiling(args.task.timeoutMs, card?.timeoutMs),
-      signal: args.signal,
-      model: resolvedModel.model,
-      thinkingLevel,
-      effortPolicy,
-    },
-  };
-}
-
-function loadSubagentRuntimeContext(cwd: string, env: NodeJS.ProcessEnv): {
-  teaHome: string;
-  effective: TeaEffectiveConfig;
-  mounted: ResolvedAgentCards;
-} {
-  const teaHome = resolveTeaHome(env);
-  const { effective } = resolveEffectiveConfig(teaHome, cwd, env);
-  const mounted = resolveMountedAgents(
-    effective.mounts.agents,
-    effective.subagents,
-    cwd,
-    undefined,
-    effective.mounts.packs,
-  );
-  return { teaHome, effective, mounted };
-}
 
 function resolveConfiguredSubagentInput(args: {
   task: SingleTaskInput;
@@ -270,6 +119,8 @@ async function executeConfiguredSubagent(args: {
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
   ctx: ExtensionContext;
   env: NodeJS.ProcessEnv;
+  pi: ExtensionAPI;
+  runtimeCache: SessionModelRuntimeCache;
 }): Promise<{ text: string; result?: SubagentResult; isError?: boolean }> {
   const resolved = resolveConfiguredSubagentInput(args);
   if (!resolved.ok) return { text: resolved.errorText, isError: true };
@@ -311,12 +162,14 @@ async function executeConfiguredSubagent(args: {
   });
 
   try {
-    const rawResult = await runSubagent({ ...request, resumeMessages, onActivity });
+    const modelRuntime = await args.runtimeCache.get(request.agentDir).catch(() => undefined);
+    const rawResult = await runSubagent({ ...request, modelRuntime, resumeMessages, onActivity });
     const publicResult = persistRunHistory(args.historyStore, rawResult, {
       prompt: request.prompt,
       cwd: args.ctx.cwd,
       resumedId,
     });
+    recordSubagentUsage(args.pi, publicResult, "subagent");
     return {
       text: formatSubagentOutput(args.toolLabel, publicResult, skipped),
       result: publicResult,
@@ -378,10 +231,15 @@ async function executeParallelReadonlySubagents(args: {
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
   ctx: ExtensionContext;
   env: NodeJS.ProcessEnv;
+  pi: ExtensionAPI;
+  runtimeCache: SessionModelRuntimeCache;
 }): Promise<{ text: string; result?: ParallelReadonlySubagentsResult; isError?: boolean }> {
   const built = buildParallelTaskSpecs(args.tasks, args.ctx, args.env, args.signal);
   if (!built.ok) return { text: built.errorText, isError: true };
-  const { specs } = built;
+  const sharedRuntime = built.specs[0]
+    ? await args.runtimeCache.get(built.specs[0].request.agentDir).catch(() => undefined)
+    : undefined;
+  const specs = sharedRuntime ? built.specs.map((s) => ({ ...s, request: { ...s.request, modelRuntime: sharedRuntime } })) : built.specs;
 
   const startedAt = Date.now();
   args.activeRuns.set(args.runKey, { id: args.runKey, role: `parallel(${specs.length})`, detail: `0/${specs.length} done`, startedAt });
@@ -406,13 +264,14 @@ async function executeParallelReadonlySubagents(args: {
         });
       },
     });
-    const publicResults = rawResult.results.map((item, idx) => ({
-      ...item,
-      result: persistRunHistory(args.historyStore, item.result, {
+    const publicResults = rawResult.results.map((item, idx) => {
+      const saved = persistRunHistory(args.historyStore, item.result, {
         prompt: specs[idx]?.request.prompt ?? "",
         cwd: args.ctx.cwd,
-      }),
-    }));
+      });
+      recordSubagentUsage(args.pi, saved, "subagent");
+      return { ...item, result: saved };
+    });
     const publicSuite: ParallelReadonlySubagentsResult = { ...rawResult, results: publicResults };
     return {
       text: formatParallelSubagentOutput(publicSuite),
@@ -458,6 +317,7 @@ function registerParallelReadonlySubagentsTool(
   activeRuns: Map<string, ActiveSubagentWidgetEntry>,
   historyStore: SubagentRunHistoryStore,
   blink: SubagentBlinkController,
+  runtimeCache: SessionModelRuntimeCache,
 ): void {
   pi.registerTool({
     name: "parallel_readonly_subagents",
@@ -482,6 +342,8 @@ function registerParallelReadonlySubagentsTool(
         onUpdate,
         ctx,
         env,
+        pi,
+        runtimeCache,
       });
       return {
         content: [{ type: "text", text: outcome.text }],
@@ -498,6 +360,7 @@ function registerSingleSubagentTool(
   activeRuns: Map<string, ActiveSubagentWidgetEntry>,
   historyStore: SubagentRunHistoryStore,
   blink: SubagentBlinkController,
+  runtimeCache: SessionModelRuntimeCache,
 ): void {
   pi.registerTool({
     name: "subagent",
@@ -522,6 +385,8 @@ function registerSingleSubagentTool(
         onUpdate,
         ctx,
         env,
+        pi,
+        runtimeCache,
       });
       return {
         content: [{ type: "text", text: outcome.text }],
@@ -537,14 +402,21 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
   const historyStore = new SubagentRunHistoryStore();
   const completionCache = createCompletionCache();
   const blink = createSubagentBlinkController();
+  const runtimeCache = new SessionModelRuntimeCache();
   const loadRuntime = (cwd: string) => loadSubagentRuntimeContext(cwd, env);
 
   pi.on("session_start", (_event, ctx) => {
     blink.stop();
     activeRuns.clear();
     historyStore.clear();
+    runtimeCache.clear();
+    attachAgentAutocompleteProvider(ctx, completionCache);
     syncActiveSubagentsWidget(ctx, activeRuns);
     refreshCompletionCache(completionCache, loadRuntime(ctx.cwd).mounted.agents, ctx.modelRegistry);
+    syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
     syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
   });
 
@@ -559,14 +431,16 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
     blink.stop();
     activeRuns.clear();
     historyStore.clear();
+    runtimeCache.clear();
+    cleanupSpilledOutputs();
     completionCache.roles = [];
     completionCache.models = [];
     syncActiveSubagentsWidget(ctx, activeRuns);
     syncSubagentOverridesStatus(ctx, createEmptySessionOverrides());
   });
 
-  registerSingleSubagentTool(pi, env, activeRuns, historyStore, blink);
-  registerParallelReadonlySubagentsTool(pi, env, activeRuns, historyStore, blink);
+  registerSingleSubagentTool(pi, env, activeRuns, historyStore, blink, runtimeCache);
+  registerParallelReadonlySubagentsTool(pi, env, activeRuns, historyStore, blink, runtimeCache);
   registerSubagentOverrideCommands({ pi, env, completionCache, loadRuntime });
 
   pi.registerCommand("subagent", {
@@ -581,7 +455,7 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
           return { ...mounted, agents: applyOverridesToMountedAgents(mounted.agents, readSessionSubagentOverrides(ctx)) };
         },
         runTask: (task) =>
-          executeConfiguredSubagent({ task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`, activeRuns, historyStore, ctx, env }),
+          executeConfiguredSubagent({ task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`, activeRuns, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache }),
       });
     },
   });

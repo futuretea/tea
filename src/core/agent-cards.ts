@@ -25,6 +25,7 @@ export interface DiscoveredAgentCard {
   effort?: SubagentEffort;
   maxTurns?: number;
   timeoutMs?: number;
+  defaultSkills?: string[];
 }
 
 export interface ResolvedAgentCards {
@@ -93,7 +94,14 @@ function collectAgentCardFiles(resolvedPath: string, warnings: string[]): string
 export function resolveAgentCapability(
   agentName: string | undefined,
   subagents: SubagentsConfig,
-): { capability: SubagentCapability; model?: string; effort?: SubagentEffort; maxTurns?: number; timeoutMs?: number } {
+): {
+  capability: SubagentCapability;
+  model?: string;
+  effort?: SubagentEffort;
+  maxTurns?: number;
+  timeoutMs?: number;
+  defaultSkills?: string[];
+} {
   const fallback = subagents.defaultCapability ?? "readonly";
   if (!agentName || !Object.hasOwn(subagents.profiles, agentName)) {
     return { capability: fallback };
@@ -106,6 +114,7 @@ export function resolveAgentCapability(
     effort: profile.effort,
     maxTurns: profile.maxTurns,
     timeoutMs: profile.timeoutMs,
+    defaultSkills: profile.skills,
   };
 }
 
@@ -143,6 +152,7 @@ function loadAgentCardFile(
     effort: policy.effort,
     maxTurns: policy.maxTurns,
     timeoutMs: policy.timeoutMs,
+    ...(policy.defaultSkills ? { defaultSkills: policy.defaultSkills } : {}),
   };
 }
 

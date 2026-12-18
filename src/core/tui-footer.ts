@@ -1,5 +1,5 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 export type FooterThemeColor =
   | "accent"
@@ -57,12 +57,11 @@ export interface TeaFooterRenderInput {
   extensionStatuses: ReadonlyMap<string, string>;
 }
 
-const ANSI_ESCAPE_RE = /\x1b(?:[\]_][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~])/g;
 const MIN_ELAPSED_MS = 100;
 const CHARS_PER_TOKEN_ESTIMATE = 4;
 
 export function stripAnsi(text: string): string {
-  return text.replace(ANSI_ESCAPE_RE, "");
+  return stripTerminalSequences(text);
 }
 
 export function measureVisibleWidth(text: string): number {

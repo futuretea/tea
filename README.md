@@ -62,8 +62,8 @@ tea
 | Command | Purpose |
 |---|---|
 | `tea init [--import-pi-auth]` | Initialize isolated `<TEA_HOME>` (`~/.tea`) without silently reading `~/.pi/agent` |
-| `tea doctor [--json]` | Inspect Node, Pi runtime, profile, config sources, mounts, guardrails, gates, and trust |
-| `tea trust <list\|approve [path]\|revoke [path]>` | Manage `<TEA_HOME>/trust.json` project approvals for repo gates |
+| `tea doctor [--json]` | Inspect Node, Pi runtime, profile, config sources, mounts, guardrails, gates, trust, and configured subagent models (exits `1` on blocking errors such as corrupt config/trust JSON, missing `onMissing: "block"` gate binaries, or unresolved/unauthenticated subagent models) |
+| `tea trust <list\|approve [path]\|revoke [path]>` | Manage `<TEA_HOME>/trust.json` project approvals for repo gates (`approve` previews repo gate commands) |
 | `tea --help` / `tea <cmd> --help` | Print zero-side-effect help for Tea CLI or owned subcommands |
 | `tea [pi-args...]` | Pass through directly to bundled Pi (e.g. `tea --version`, `tea auth login <provider>`) |
 
@@ -103,7 +103,7 @@ Configuration layers merge in ascending priority:
 4. **Repository layer**: `<repo>/.tea/config.json` (evaluated strictly in-memory per `(teaHome, cwd)` and never synced into `<TEA_HOME>/settings.json`).
 
 Security sanitization on Layer 4 (`<repo>/.tea/config.json`):
-- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
+- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
 - Repository `gates[]` and `protectedPaths[]` are strictly monotonic: they cannot disable or weaken higher-trust rules declared in Layers 1–3. Any new or command-modified repository gate is flagged `requiresTrust: true` and blocked until the project path is trusted via `tea trust approve` (or Pi's project trust prompt).
 
 ## Public Extension Contracts
@@ -126,7 +126,14 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
     ],
     "skillBudget": { "maxAlwaysCount": 30, "maxAlwaysChars": 16000 }
   },
+  "bundledExtensions": {
+    "plan": true,
+    "goal": true
+  },
   "guardrails": {
+    "redactToolOutput": false,
+    "staleWriteCheck": "off",
+    "runawayGuard": { "enabled": false, "threshold": 3 },
     "protectedPaths": [
       { "glob": "**/.state/v1/**/state.json", "reason": "Use the controller CLI to update managed state." }
     ]
@@ -136,7 +143,7 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
     "defaultModel": "provider/default-subagent-model",
     "defaultEffort": "medium",
     "profiles": {
-      "review": { "capability": "readonly-shell", "model": "provider/model-id", "effort": "high" },
+      "review": { "capability": "readonly-shell", "model": "provider/model-id", "effort": "high", "skills": ["review-checklist"] },
       "verify": { "capability": "shell" },
       "coding": { "capability": "write" }
     }
@@ -144,13 +151,19 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
 }
 ```
 
-- `mounts.packs`: mount any directory following the conventional `rules/*.md` + `skills/` + `agents/` layout in one line (read-only, non-invasive; Layer 2–3 only).
+- `mounts.packs`: mount any directory following the conventional `rules/*.md`, `skills/`, `agents/`, `prompts/`, and `themes/` layout in one line (read-only, non-invasive; Layer 2–3 only).
+- `mountsAppend` (Layer 3 `tea.local.json`): deduplicated append onto Layer 2 `mounts` arrays (`rules`, `skills`, `agents`, `packs`, `skillTiers`) without replacing them.
+- `bundledExtensions` (Layer 2–3): opt out of bundled `/plan` or `/goal` extensions by setting `plan: false` or `goal: false`.
 - `always` (default): injected into system prompt and invocable via `/skill:<name>`.
 - `manual`: hidden from `<available_skills>` (`disableModelInvocation = true`) while keeping `/skill:<name>` available.
 - `disabled`: excluded from discovery/prompt and blocked on `/skill:<name>`.
 - `nameListFile`: plain-text manifest (supports `#` comments and `@include <name>` relative to the file's directory).
-- `skillBudget`: non-blocking advisory warning in `tea doctor` and on session start when `always` skills exceed thresholds.
+- `skillBudget`: non-blocking advisory warning in `tea doctor` (with CJK-aware token estimate) and on session start when `always` skills exceed thresholds.
 - `guardrails.protectedPaths`: synchronously blocks `write`/`edit` and shell-level write/delete commands targeting matching paths while allowing reads and controller CLI invocations.
+- Optional Layer 2–3 main-session guardrails (all **off** by default; apply to main-session tool execution, not subagent or `/btw` child sessions):
+  - `guardrails.redactToolOutput`: redacts high-confidence secrets (including full/truncated PEM private key blocks) in `tool_result` text blocks before they enter model context.
+  - `guardrails.staleWriteCheck`: `"off" | "warn" | "block"` — checks whether an existing file was read in the current session and unchanged on disk before `write`/`edit`.
+  - `guardrails.runawayGuard`: `boolean | { enabled: boolean; threshold?: number }` — appends a gentle `<tea-runaway-hint>` when the same tool call repeats or fails consecutively within a turn (merges across Layer 2 and Layer 3).
 
 ### 2. External Gate CLI Contract (`0` / `1` / `2`)
 
@@ -184,7 +197,7 @@ Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description
   - `write`: `read`/`grep`/`find`/`ls`/`edit`/`write`/`bash` (inherits `protectedPaths`, `secretDrop`, `gitWriteAuth`, `readonly`, and propagates mutations to parent `before_settle` gates)
 - **Per-role & session model/effort overrides**: configure optional `subagents.defaultModel` / `subagents.defaultEffort` and per-role `model` (`"<provider>/<modelId>"` or bare `"<modelId>"`) / `effort` (`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`), or switch them live in-session via `/subagent-model` and `/subagent-effort` (default or `@<role>`, with optional `--save` to `tea.config.json` or `--save=local` to `tea.local.json`). Resolution order is `session @<role> override > profile config > session default > config default > parent session`. Missing or unauthenticated configured/overridden models fail closed instead of silently falling back to the parent model.
 - **Strict isolation**: every subagent runs in-memory (`SessionManager.inMemory()`, `SettingsManager.inMemory(..., { projectTrusted: false })`, non-nested, zero ambient skills/extensions/context files, hard turn cap `20` and timeout cap `300s`).
-- **On-demand skill grants**: pass `skills: ["<skill-name>"]` to `subagent` to inject only the requested allowed skills (respects `skillTiers`; `disabled` skills are rejected).
+- **On-demand & profile skill grants**: configure default role skills via `subagents.profiles.<role>.skills` or pass `skills: ["<skill-name>"]` to `subagent` to inject only the requested allowed skills (respects `skillTiers`; `disabled` skills are rejected).
 - **Parallel read-only fan-out**: call `parallel_readonly_subagents` with `tasks: [...]` (1–6 tasks, default concurrency 3 / hard cap 4) for concurrent code/security/structure reviews with grouped tree progress cards and deterministic ordered summaries. Mounted `readonly` and `readonly-shell` roles are preserved under read-only guardrails; `shell`/`write` roles are clamped to `readonly`.
 - **Claude Code-style TUI cards & live telemetry**: both `subagent` and `parallel_readonly_subagents` render collapsible tree cards (`⎿` / `├─` / `└─`) with live redacted tool steps, token counts, duration, a transient above-editor active widget that clears on completion, and `Ctrl+O` expansion for full traces.
 - **Same-session `resume` & history inspector**: every completed run (including children of `parallel_readonly_subagents`) receives a session-scoped run ID (e.g. `code-review-1`). Pass `resume: "code-review-1"` to `subagent` (or run `/subagent resume code-review-1 <prompt>`) to continue the same conversation with a fresh turn budget while enforcing current guardrails and role ceilings; run `/subagent` or `/subagent history [id]` to inspect recent session runs.
@@ -235,11 +248,10 @@ If you want a ready-made, low-token-tax rule + skill + reviewer workflow out of 
 ## Development & Offline Verification
 
 ```bash
-pnpm build
-pnpm run typecheck
-pnpm test
-pnpm run self-check
+pnpm run verify:release
 ```
+
+`verify:release` runs `pnpm build`, `pnpm run typecheck`, `pnpm test` (with outbound network access denied by default and real VT100 `@xterm/headless` TUI assertions), `pnpm run self-check`, `tea-guard` (when installed), `scripts/pre-commit-leak-guard.mjs`, and a strict `npm pack --dry-run` tarball whitelist check.
 
 Optional local anti-leak guard: create a gitignored `.tea-local-denylist` (one pattern per line) and run `node scripts/pre-commit-leak-guard.mjs` before committing.
 

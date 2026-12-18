@@ -26,6 +26,7 @@ export interface DiscoveredSkill {
 export interface SkillBudgetReport {
   alwaysCount: number;
   alwaysChars: number;
+  estimatedTokens: number;
   maxAlwaysCount: number;
   maxAlwaysChars: number;
   exceeded: boolean;
@@ -36,6 +37,8 @@ export interface ExpandedMountSources {
   rules: string[];
   skills: string[];
   agents: string[];
+  prompts: string[];
+  themes: string[];
   packsCount: number;
   warnings: string[];
 }
@@ -47,10 +50,22 @@ export interface ResolvedMounts {
     manual: DiscoveredSkill[];
     disabled: DiscoveredSkill[];
   };
+  promptPaths: string[];
+  themePaths: string[];
   packsCount: number;
   budget: SkillBudgetReport;
   nameLists: Map<string, Set<string>>;
   warnings: string[];
+}
+
+export function estimateSkillPromptTokens(text: string): number {
+  let ascii = 0;
+  let nonAscii = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) <= 0x7f) ascii += 1;
+    else nonAscii += 1;
+  }
+  return Math.ceil(ascii / 4) + nonAscii;
 }
 
 function expandHome(rawPath: string, cwd: string, homeDir: string): string {
@@ -243,6 +258,24 @@ function collectPackRuleFiles(rulesDir: string): string[] {
   return files;
 }
 
+interface PackInspection {
+  rules: string[];
+  skillsDir?: string;
+  agentsDir?: string;
+  promptsDir?: string;
+  themesDir?: string;
+}
+
+function inspectPackDir(realPack: string): PackInspection | null {
+  const rules = collectPackRuleFiles(join(realPack, "rules"));
+  const skillsDir = isExistingDir(join(realPack, "skills")) ? join(realPack, "skills") : undefined;
+  const agentsDir = isExistingDir(join(realPack, "agents")) ? join(realPack, "agents") : undefined;
+  const promptsDir = isExistingDir(join(realPack, "prompts")) ? join(realPack, "prompts") : undefined;
+  const themesDir = isExistingDir(join(realPack, "themes")) ? join(realPack, "themes") : undefined;
+  if (rules.length === 0 && !skillsDir && !agentsDir && !promptsDir && !themesDir) return null;
+  return { rules, skillsDir, agentsDir, promptsDir, themesDir };
+}
+
 export function expandMountPacks(
   mounts: MountsConfig,
   cwd: string,
@@ -251,6 +284,8 @@ export function expandMountPacks(
   const packRules: string[] = [];
   const packSkills: string[] = [];
   const packAgents: string[] = [];
+  const packPrompts: string[] = [];
+  const packThemes: string[] = [];
   const warnings: string[] = [];
   const seenPacks = new Set<string>();
   let packsCount = 0;
@@ -271,26 +306,25 @@ export function expandMountPacks(
     if (seenPacks.has(realPack)) continue;
     seenPacks.add(realPack);
 
-    const rulesInPack = collectPackRuleFiles(join(realPack, "rules"));
-    const skillsDir = join(realPack, "skills");
-    const agentsDir = join(realPack, "agents");
-    const hasSkills = isExistingDir(skillsDir);
-    const hasAgents = isExistingDir(agentsDir);
-
-    if (rulesInPack.length === 0 && !hasSkills && !hasAgents) {
-      warnings.push(`Mounted pack directory contains no rules/*.md, skills/, or agents/: ${resolved}`);
+    const inspected = inspectPackDir(realPack);
+    if (!inspected) {
+      warnings.push(`Mounted pack directory contains no rules/*.md, skills/, agents/, prompts/, or themes/: ${resolved}`);
       continue;
     }
     packsCount += 1;
-    packRules.push(...rulesInPack);
-    if (hasSkills) packSkills.push(skillsDir);
-    if (hasAgents) packAgents.push(agentsDir);
+    packRules.push(...inspected.rules);
+    if (inspected.skillsDir) packSkills.push(inspected.skillsDir);
+    if (inspected.agentsDir) packAgents.push(inspected.agentsDir);
+    if (inspected.promptsDir) packPrompts.push(inspected.promptsDir);
+    if (inspected.themesDir) packThemes.push(inspected.themesDir);
   }
 
   return {
     rules: [...packRules, ...mounts.rules],
     skills: [...mounts.skills, ...packSkills],
     agents: [...(mounts.agents ?? []), ...packAgents],
+    prompts: packPrompts,
+    themes: packThemes,
     packsCount,
     warnings,
   };
@@ -371,19 +405,22 @@ function computeSkillBudget(alwaysSkills: readonly DiscoveredSkill[], mounts: Mo
   const maxAlwaysCount = mounts.skillBudget?.maxAlwaysCount ?? DEFAULT_SKILL_BUDGET.maxAlwaysCount;
   const maxAlwaysChars = mounts.skillBudget?.maxAlwaysChars ?? DEFAULT_SKILL_BUDGET.maxAlwaysChars;
   let alwaysChars = 0;
+  let estimatedTokens = 0;
   for (const s of alwaysSkills) {
     const desc = typeof s.frontmatter.description === "string" ? s.frontmatter.description : "";
     alwaysChars += s.name.length + desc.length;
+    estimatedTokens += estimateSkillPromptTokens(`${s.name} ${desc}`);
   }
   const exceeded = alwaysSkills.length > maxAlwaysCount || alwaysChars > maxAlwaysChars;
   return {
     alwaysCount: alwaysSkills.length,
     alwaysChars,
+    estimatedTokens,
     maxAlwaysCount,
     maxAlwaysChars,
     exceeded,
     warning: exceeded
-      ? `Skill prompt budget exceeded: ${alwaysSkills.length} always skills (${alwaysChars} chars) exceeds limit (${maxAlwaysCount} skills / ${maxAlwaysChars} chars). Use mounts.skillTiers (e.g. nameListFile) to move lower-frequency skills to "manual".`
+      ? `Skill prompt budget exceeded: ${alwaysSkills.length} always skills (${alwaysChars} chars / ~${estimatedTokens} tok) exceeds limit (${maxAlwaysCount} skills / ${maxAlwaysChars} chars). Use mounts.skillTiers (e.g. nameListFile) to move lower-frequency skills to "manual".`
       : undefined,
   };
 }
@@ -423,5 +460,14 @@ export function resolveExternalMounts(
   }
 
   const budget = computeSkillBudget(skills.always, mounts);
-  return { rules, skills, packsCount: expanded.packsCount, budget, nameLists, warnings };
+  return {
+    rules,
+    skills,
+    promptPaths: expanded.prompts,
+    themePaths: expanded.themes,
+    packsCount: expanded.packsCount,
+    budget,
+    nameLists,
+    warnings,
+  };
 }

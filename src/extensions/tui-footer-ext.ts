@@ -9,23 +9,14 @@ import {
   extractSessionUsageTotals,
   renderTeaFooterLines,
 } from "../core/tui-footer.js";
+import { findLatestBranchCustomEntryData, isInteractiveTuiMode } from "./session/branch-state.js";
 
 const STREAM_RENDER_THROTTLE_MS = 100;
 const FOOTER_MODE_ENTRY_TYPE = "tea-footer-mode";
 
 function restoreFooterEnabled(ctx: ExtensionContext): boolean {
-  let enabled = true;
-  try {
-    for (const entry of ctx.sessionManager.getEntries()) {
-      if (entry.type === "custom" && entry.customType === FOOTER_MODE_ENTRY_TYPE) {
-        const data = entry.data as { enabled?: unknown } | undefined;
-        if (typeof data?.enabled === "boolean") enabled = data.enabled;
-      }
-    }
-  } catch {
-    return enabled;
-  }
-  return enabled;
+  const data = findLatestBranchCustomEntryData<{ enabled?: unknown }>(ctx, [FOOTER_MODE_ENTRY_TYPE]);
+  return typeof data?.enabled === "boolean" ? data.enabled : true;
 }
 
 interface CachedUsage {
@@ -169,7 +160,7 @@ function buildFooterComponent(
 
 function applyFooterInstall(pi: ExtensionAPI, state: FooterControllerState, ctx: ExtensionContext): void {
   state.activeCtx = ctx;
-  if (!ctx.hasUI) return;
+  if (!isInteractiveTuiMode(ctx)) return;
   const ui = ctx.ui as UiWithFooter;
   if (typeof ui.setFooter !== "function") return;
   if (!state.enabled) {
@@ -227,30 +218,7 @@ function writeSessionResumeHint(ctx: ExtensionContext, env: NodeJS.ProcessEnv): 
   }
 }
 
-export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
-  const state: FooterControllerState = {
-    rateTracker: new TokenRateTracker(),
-    enabled: true,
-    activeCtx: null,
-    requestRender: null,
-    throttleTimer: null,
-    cachedUsage: null,
-  };
-
-  pi.on("session_start", (_event, ctx) => {
-    state.enabled = restoreFooterEnabled(ctx);
-    state.rateTracker.reset();
-    state.cachedUsage = null;
-    applyFooterInstall(pi, state, ctx);
-  });
-
-  pi.on("session_shutdown", (_event, ctx) => {
-    writeSessionResumeHint(ctx, env);
-    clearRenderThrottle(state);
-    state.requestRender = null;
-    state.activeCtx = null;
-  });
-
+function wireFooterStreamEvents(pi: ExtensionAPI, state: FooterControllerState): void {
   pi.on("message_start", (event, ctx) => {
     state.activeCtx = ctx;
     const msg = event.message as { role?: unknown } | undefined;
@@ -278,26 +246,48 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
     }
   });
 
-  pi.on("turn_end", (_event, ctx) => {
-    state.activeCtx = ctx;
-    scheduleFooterRender(state, true);
+  pi.on("turn_end", (_event, ctx) => { state.activeCtx = ctx; scheduleFooterRender(state, true); });
+  pi.on("agent_end", (_event, ctx) => { state.activeCtx = ctx; state.rateTracker.onStreamEnd(); scheduleFooterRender(state, true); });
+  pi.on("thinking_level_select", (_event, ctx) => { state.activeCtx = ctx; scheduleFooterRender(state, true); });
+  pi.on("model_select", (_event, ctx) => { state.activeCtx = ctx; scheduleFooterRender(state, true); });
+}
+
+export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+  const state: FooterControllerState = {
+    rateTracker: new TokenRateTracker(),
+    enabled: true,
+    activeCtx: null,
+    requestRender: null,
+    throttleTimer: null,
+    cachedUsage: null,
+  };
+
+  pi.on("session_start", (_event, ctx) => {
+    state.enabled = restoreFooterEnabled(ctx);
+    state.rateTracker.reset();
+    state.cachedUsage = null;
+    applyFooterInstall(pi, state, ctx);
   });
 
-  pi.on("agent_end", (_event, ctx) => {
-    state.activeCtx = ctx;
-    state.rateTracker.onStreamEnd();
-    scheduleFooterRender(state, true);
+  pi.on("session_tree", (_event, ctx) => {
+    const next = restoreFooterEnabled(ctx);
+    state.cachedUsage = null;
+    if (next !== state.enabled) {
+      state.enabled = next;
+      applyFooterInstall(pi, state, ctx);
+    } else {
+      scheduleFooterRender(state, true);
+    }
   });
 
-  pi.on("thinking_level_select", (_event, ctx) => {
-    state.activeCtx = ctx;
-    scheduleFooterRender(state, true);
+  pi.on("session_shutdown", (_event, ctx) => {
+    writeSessionResumeHint(ctx, env);
+    clearRenderThrottle(state);
+    state.requestRender = null;
+    state.activeCtx = null;
   });
 
-  pi.on("model_select", (_event, ctx) => {
-    state.activeCtx = ctx;
-    scheduleFooterRender(state, true);
-  });
+  wireFooterStreamEvents(pi, state);
 
   pi.registerCommand("footer", {
     description: "Toggle Tea custom TUI footer (live tok/s & context bar): /footer [on|off|status]",

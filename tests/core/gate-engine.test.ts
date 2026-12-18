@@ -303,4 +303,91 @@ describe("external gate CLI engine and single-use audited bypass", () => {
     expect(listTrustedProjects(teaHome).corrupt).toBe(true);
     expect(() => revokeProjectTrust(teaHome, siblingRepo)).toThrow(/corrupted/);
   });
+
+  it("scrubs sensitive provider env vars, preserves head+tail summaries, and honors AbortSignal cancellation", async () => {
+    const teaHome = makeTempDir("tea-gate-env-home-");
+    const repo = makeTempDir("tea-gate-env-repo-");
+    const envScript = join(repo, "check-env.mjs");
+    const longScript = join(repo, "long-out.mjs");
+    const hangScript = join(repo, "hang.mjs");
+
+    writeFileSync(
+      envScript,
+      `process.stdout.write(JSON.stringify({ openai: process.env.OPENAI_API_KEY ?? null, gh: process.env.GH_TOKEN ?? null })); process.exit(0);\n`,
+      "utf8",
+    );
+    writeFileSync(
+      longScript,
+      `process.stdout.write("HEAD_MARKER\\n" + "x".repeat(4000) + "\\nTAIL_FAILURE_SUMMARY\\n"); process.exit(1);\n`,
+      "utf8",
+    );
+    writeFileSync(hangScript, `setInterval(() => {}, 1000);\n`, "utf8");
+
+    const base: Omit<GateConfig, "id" | "command"> = {
+      triggers: ["manual"],
+      timeoutMs: 10_000,
+      enabled: true,
+      onMissing: "block",
+      sourceLayer: "local",
+      requiresTrust: false,
+    };
+
+    const envRes = await runSingleGate(
+      { ...base, id: "env-gate", command: [process.execPath, envScript] },
+      {
+        teaHome,
+        cwd: repo,
+        trigger: "manual",
+        env: { ...process.env, OPENAI_API_KEY: "should-be-scrubbed", GH_TOKEN: "gh-preserved" },
+      },
+    );
+    expect(envRes.status).toBe("passed");
+    expect(JSON.parse(envRes.output)).toEqual({ openai: null, gh: "gh-preserved" });
+
+    const longRes = await runSingleGate(
+      { ...base, id: "long-gate", command: [process.execPath, longScript] },
+      { teaHome, cwd: repo, trigger: "manual" },
+    );
+    expect(longRes.status).toBe("violation");
+    expect(longRes.output).toContain("HEAD_MARKER");
+    expect(longRes.output).toContain("TAIL_FAILURE_SUMMARY");
+    expect(longRes.output).toContain("chars omitted");
+
+    const ac = new AbortController();
+    const startedIds: string[] = [];
+    setTimeout(() => ac.abort(), 80);
+    const abortRes = await runSingleGate(
+      { ...base, id: "abort-gate", command: [process.execPath, hangScript] },
+      {
+        teaHome,
+        cwd: repo,
+        trigger: "manual",
+        signal: ac.signal,
+        onGateStart: (g) => startedIds.push(g.id),
+      },
+    );
+    expect(startedIds).toEqual(["abort-gate"]);
+    expect(abortRes.status).toBe("aborted");
+    expect(abortRes.blocked).toBe(true);
+    expect(abortRes.summary).toContain("cancelled");
+
+    // Aborted gate must NOT consume a pending bypass token or invoke subsequent gates
+    const mgr = new GateBypassManager();
+    mgr.issueOnce("do not consume on abort", "pre_commit");
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const afterAbortIds: string[] = [];
+    const abortedSuite = await runGatesForTrigger(
+      [
+        { ...base, id: "g1", triggers: ["pre_commit"], command: [process.execPath, hangScript] },
+        { ...base, id: "g2", triggers: ["pre_commit"], command: [process.execPath, hangScript] },
+      ],
+      { teaHome, cwd: repo, trigger: "pre_commit", signal: preAborted.signal, onGateStart: (g) => afterAbortIds.push(g.id) },
+      { manager: mgr, writeAudit: () => { throw new Error("audit must not run on abort"); } },
+    );
+    expect(abortedSuite.blocked).toBe(true);
+    expect(abortedSuite.bypassed).toBe(false);
+    expect(mgr.getActive()).not.toBeNull();
+    expect(afterAbortIds).toEqual([]);
+  });
 });

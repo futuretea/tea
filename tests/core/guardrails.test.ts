@@ -3,6 +3,7 @@ import {
   detectGitWriteSubcommand,
   evaluateToolCallGuardrail,
   isShellMutatingCommand,
+  redactHighConfidenceSecrets,
   scanHighConfidenceSecrets,
 } from "../../src/core/guardrails.js";
 
@@ -287,8 +288,148 @@ describe("runtime guardrails engine", () => {
       "echo ok >> /dev/null",
       "echo ok >| /dev/null",
       'bash -c "git status"',
+      "[[ a > b ]]",
     ]) {
       expect(isShellMutatingCommand(readonlyCmd)).toBe(false);
     }
+  });
+
+  it("unwraps wrappers and nested shells for git write detection and fails closed on excessive nesting depth", () => {
+    const normalState = { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false };
+
+    for (const cmd of [
+      'bash -c "git commit -m bypass"',
+      "sh -c 'git push origin main'",
+      'sudo git commit -m "privileged"',
+      'sudo -u root git commit -m "flag-val-bypass"',
+      'nice -n 10 git commit -m "nice-bypass"',
+      'env -u HOME git commit -m "env-bypass"',
+      'exec -a fake git commit -m "exec-bypass"',
+      'timeout 30 git commit -m "timeout-bypass"',
+      '2>/dev/null git commit -m "leading-redir-bypass"',
+      '>| /dev/null git commit -m "noclobber-leading-redir"',
+      'env -S "git commit -m split-string"',
+      "bash -c -- 'git commit -m dashdash'",
+      "bash -c -e 'git commit -m flag-after-c'",
+      "bash --rcfile /dev/null -c 'git commit -m rcfile'",
+      'nohup git commit -m "bg"',
+      'exec git push origin main',
+      'bash -c \'sh -c "sudo git commit -m deep"\'',
+      'echo ok & git commit -m "background"',
+      'echo "$(echo ")")" && git commit -m "quoted-paren"',
+    ]) {
+      const detected = detectGitWriteSubcommand(cmd);
+      expect(detected.isGitWrite, cmd).toBe(true);
+      const res = evaluateToolCallGuardrail({ toolName: "bash", input: { command: cmd } }, DEFAULT_CFG, normalState);
+      expect(res.action, cmd).toBe("block");
+    }
+
+    // Double-bracket & single-bracket redirection bypass regression tests
+    const protectedCfgForRedir = {
+      ...DEFAULT_CFG,
+      protectedPaths: [{ glob: "**/.state/**", sourceLayer: "shared" as const }],
+    };
+    for (const redirBypass of [
+      "echo [[ pwned > .state/secret",
+      "echo a#b > .state/secret",
+      "echo ${#PATH} > .state/secret",
+      "[[ 1 ]] > .state/secret # ]]",
+      "[ 1 ] > .state/secret # ]",
+      "[ a > .state/secret ]",
+      "sudo -u root rm .state/secret",
+      "2>/dev/null rm .state/secret",
+      ">| /dev/null rm .state/secret",
+    ]) {
+      expect(isShellMutatingCommand(redirBypass), redirBypass).toBe(true);
+      const prot = evaluateToolCallGuardrail(
+        { toolName: "bash", cwd: "/repo", input: { command: redirBypass } },
+        protectedCfgForRedir,
+        normalState,
+      );
+      expect(prot.action, redirBypass).toBe("block");
+      if (prot.action === "block") expect(prot.ruleId).toBe("guard-protected-paths");
+    }
+
+    expect(detectGitWriteSubcommand('bash -c "git commit -m x"').isGitCommit).toBe(true);
+    expect(detectGitWriteSubcommand('sudo git commit -m x').isGitCommit).toBe(true);
+    expect(detectGitWriteSubcommand('bash -c "git status"').isGitWrite).toBe(false);
+
+    // Depth > 3 fails closed for both detectGitWriteSubcommand and protectedPaths
+    const deepNested = 'bash -c \'bash -c "bash -c \\"bash -c \\\\\\"bash -c echo\\\\\\"\\""\'';
+    const deepGit = detectGitWriteSubcommand(deepNested);
+    expect(deepGit.isGitWrite).toBe(true);
+    expect(deepGit.isGitCommit).toBe(true);
+
+    const protectedCfg = {
+      ...DEFAULT_CFG,
+      protectedPaths: [{ glob: "**/.state/**", sourceLayer: "shared" as const }],
+    };
+    const deepProtected = evaluateToolCallGuardrail(
+      { toolName: "bash", cwd: "/repo", input: { command: deepNested } },
+      protectedCfg,
+      normalState,
+    );
+    expect(deepProtected.action).toBe("block");
+    if (deepProtected.action === "block") {
+      expect(deepProtected.ruleId).toBe("guard-protected-paths");
+    }
+  });
+
+  it("blocks secrets in mutating bash commands, redacts secrets safely, and blocks non-readonly MCP tools in readonly mode", () => {
+    const syntheticAws = ["AKIA", "1122334455667788"].join("");
+    const normalState = { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false };
+
+    const bashSecretWrite = evaluateToolCallGuardrail(
+      { toolName: "bash", input: { command: `echo "AWS_KEY=${syntheticAws}" > .env` } },
+      DEFAULT_CFG,
+      normalState,
+    );
+    expect(bashSecretWrite.action).toBe("block");
+    if (bashSecretWrite.action === "block") {
+      expect(bashSecretWrite.ruleId).toBe("guard-secret-drop");
+      expect(bashSecretWrite.reason).not.toContain(syntheticAws);
+    }
+
+    // Nested bash -c secret write must also be blocked without echoing plaintext
+    const nestedSecretWrite = evaluateToolCallGuardrail(
+      { toolName: "bash", input: { command: `bash -c 'echo "${syntheticAws}" > .env'` } },
+      DEFAULT_CFG,
+      normalState,
+    );
+    expect(nestedSecretWrite.action).toBe("block");
+    if (nestedSecretWrite.action === "block") {
+      expect(nestedSecretWrite.ruleId).toBe("guard-secret-drop");
+      expect(nestedSecretWrite.reason).not.toContain(syntheticAws);
+    }
+
+    // Read-only echo without redirection or writer bin is not false-positived as file write
+    const bashReadOnly = evaluateToolCallGuardrail(
+      { toolName: "bash", input: { command: `git grep "AKIA"` } },
+      DEFAULT_CFG,
+      normalState,
+    );
+    expect(bashReadOnly.action).toBe("allow");
+
+    // Redaction helper replaces secrets with placeholders
+    const redacted = redactHighConfidenceSecrets(`token=${syntheticAws}`);
+    expect(redacted.matchedRuleIds).toContain("secret/aws-access-key");
+    expect(redacted.text).toBe("token=[REDACTED:secret/aws-access-key]");
+
+    // Non-readonly annotated MCP tool blocked in /readonly mode
+    const mcpWriteBlocked = evaluateToolCallGuardrail(
+      { toolName: "mcp__github__create_issue", input: { title: "hi" }, toolAnnotations: { readOnlyHint: false } },
+      DEFAULT_CFG,
+      { readonlyModeEnabled: true, gitWriteAuthorizedOnce: false },
+    );
+    expect(mcpWriteBlocked.action).toBe("block");
+    if (mcpWriteBlocked.action === "block") {
+      expect(mcpWriteBlocked.ruleId).toBe("guard-readonly");
+    }
+    const mcpReadAllowed = evaluateToolCallGuardrail(
+      { toolName: "mcp__github__list_issues", input: {}, toolAnnotations: { readOnlyHint: true } },
+      DEFAULT_CFG,
+      { readonlyModeEnabled: true, gitWriteAuthorizedOnce: false },
+    );
+    expect(mcpReadAllowed.action).toBe("allow");
   });
 });

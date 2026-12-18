@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext, MessageUpdateEvent, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { makeLinesComponent } from "../core/subagent-render.js";
 import { registerTurnHeaders } from "./prompt-editor-ext.js";
+import { findLatestBranchCustomEntryData } from "./session/branch-state.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 import {
   ToolTimelineGroupTracker,
@@ -58,18 +59,8 @@ interface RenderableComponent {
 }
 
 function restoreCompactMode(ctx: ExtensionContext): boolean {
-  let compact = true;
-  try {
-    for (const entry of ctx.sessionManager.getEntries()) {
-      if (entry.type === "custom" && entry.customType === TOOLS_DISPLAY_ENTRY_TYPE) {
-        const data = entry.data as { compact?: unknown } | undefined;
-        if (typeof data?.compact === "boolean") compact = data.compact;
-      }
-    }
-  } catch {
-    return compact;
-  }
-  return compact;
+  const data = findLatestBranchCustomEntryData<{ compact?: unknown }>(ctx, [TOOLS_DISPLAY_ENTRY_TYPE]);
+  return typeof data?.compact === "boolean" ? data.compact : true;
 }
 
 function extractResultText(result: RenderResultLike): string {
@@ -213,10 +204,13 @@ function buildBulletTimelineRenderers(
         return delegateBaseCall(base, toolName, args, t, ctx) as never;
       }
 
+      const rawKeyHint = (context as { keyHint?: (binding: string, desc: string) => string } | undefined)?.keyHint;
+      const expandHint = typeof rawKeyHint === "function" ? rawKeyHint("app.tools.expand", "to expand") : undefined;
       return makeLinesComponent((width) =>
         tracker.getLeaderGroups(id).map((members) =>
           formatGroupedToolBulletLine(members, width, ctx.outputPad, t, {
             runningFilled: state.runningBlinkFilled,
+            ...(expandHint ? { expandHint } : {}),
           }),
         ),
       ) as never;
@@ -379,6 +373,13 @@ function wireTimelineEvents(
   tracker: ToolTimelineGroupTracker,
   now: () => number,
 ): void {
+  pi.on("session_tree", (_event, ctx) => {
+    const next = restoreCompactMode(ctx);
+    if (next !== state.compact) {
+      state.compact = next;
+      tracker.invalidateAll();
+    }
+  });
   pi.on("session_shutdown", () => stopBlinkTimer(state));
   pi.on("agent_end", () => stopBlinkTimer(state));
   pi.on("agent_start", () => tracker.bumpEpoch());

@@ -1,7 +1,6 @@
+import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
   type SubagentLiveProgress,
-  type SubagentStepRecord,
-  type SubagentUsageTotals,
   clipRedactedPreview,
   sumSubagentUsageTokens,
 } from "./subagent-activity.js";
@@ -12,6 +11,17 @@ import type {
 } from "./subagent-parallel.js";
 import type { SubagentResult } from "./subagent-policy.js";
 import {
+  alignRow,
+  alignRowWithDroppableHint,
+  formatExpandedBodyLines,
+  formatMetricsSummary,
+  formatRelativeAge,
+  formatRoleMeta,
+  formatStepLine,
+  formatSubagentDuration,
+  formatSubagentStatusMeta,
+} from "./subagent/subagent-render-helpers.js";
+import {
   type FooterThemeAdapter,
   type FooterThemeColor,
   formatCompactTokens,
@@ -19,12 +29,20 @@ import {
   truncateAnsiToWidth,
 } from "./tui-footer.js";
 
+export {
+  alignRowWithDroppableHint,
+  formatRelativeAge,
+  formatSubagentDuration,
+  formatSubagentStatusMeta,
+};
+
 export interface SubagentRenderOptions {
   expanded: boolean;
   isPartial: boolean;
   now?: () => number;
   padX?: number;
   runningFilled?: boolean;
+  expandHint?: string;
 }
 
 export interface ActiveSubagentWidgetEntry {
@@ -41,131 +59,6 @@ export interface ToolResultLike {
 }
 
 const STREAM_VISIBLE_STEPS = 3;
-const EXPANDED_MAX_BODY_LINES = 80;
-
-export function formatSubagentDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return "0ms";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const tenths = Math.round(ms / 100);
-  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
-  const totalSec = Math.round(ms / 1000);
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${mins}m${secs.toString().padStart(2, "0")}s`;
-}
-
-export function formatRelativeAge(timestampMs: number, nowMs: number = Date.now()): string {
-  const deltaSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
-  if (deltaSec < 5) return "just now";
-  if (deltaSec < 60) return `${deltaSec}s ago`;
-  const mins = Math.floor(deltaSec / 60);
-  if (mins < 60) return `${mins}m ago`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
-}
-
-function alignRow(left: string, right: string, width: number, minGap = 2): string {
-  const safeWidth = Math.max(1, Math.floor(width));
-  const leftW = measureVisibleWidth(left);
-  const rightW = measureVisibleWidth(right);
-  if (rightW === 0) return truncateAnsiToWidth(left, safeWidth);
-  if (leftW === 0) {
-    return rightW <= safeWidth ? `${" ".repeat(safeWidth - rightW)}${right}` : truncateAnsiToWidth(right, safeWidth);
-  }
-  if (leftW + minGap + rightW <= safeWidth) {
-    return `${left}${" ".repeat(safeWidth - leftW - rightW)}${right}`;
-  }
-  if (rightW + minGap < safeWidth) {
-    const clippedLeft = truncateAnsiToWidth(left, safeWidth - rightW - minGap);
-    const pad = Math.max(minGap, safeWidth - measureVisibleWidth(clippedLeft) - rightW);
-    return `${clippedLeft}${" ".repeat(pad)}${right}`;
-  }
-  return truncateAnsiToWidth(left, safeWidth);
-}
-
-export function alignRowWithDroppableHint(left: string, rightHint: string, width: number, minGap = 2): string {
-  const safeWidth = Math.max(1, Math.floor(width));
-  const leftW = measureVisibleWidth(left);
-  const rightW = measureVisibleWidth(rightHint);
-  if (rightW > 0 && leftW + minGap + rightW <= safeWidth) {
-    return `${left}${" ".repeat(safeWidth - leftW - rightW)}${rightHint}`;
-  }
-  return truncateAnsiToWidth(left, safeWidth);
-}
-
-export function formatSubagentStatusMeta(status: string): { label: string; color: FooterThemeColor } {
-  if (status === "completed" || status === "done") return { label: "done", color: "success" };
-  if (status === "running") return { label: "running", color: "accent" };
-  if (status === "queued") return { label: "queued", color: "dim" };
-  if (status === "timeout") return { label: "timeout", color: "warning" };
-  if (status === "turn_budget_exceeded") return { label: "max-turns", color: "warning" };
-  if (status === "aborted") return { label: "aborted", color: "warning" };
-  if (status === "blocked") return { label: "blocked", color: "warning" };
-  return { label: "error", color: "error" };
-}
-
-function formatMetricsSummary(toolCalls: number, usage: SubagentUsageTotals | undefined, durationMs: number, compact = false): string {
-  const parts: string[] = [compact ? `${toolCalls}t` : `${toolCalls} ${toolCalls === 1 ? "tool" : "tools"}`];
-  const tok = sumSubagentUsageTokens(usage);
-  if (tok > 0) parts.push(compact ? formatCompactTokens(tok) : `${formatCompactTokens(tok)} tok`);
-  parts.push(formatSubagentDuration(durationMs));
-  return parts.join(" ");
-}
-
-function formatRoleMeta(capability: string, model?: string, effort?: string): string {
-  const parts = [capability];
-  if (model) parts.push(model);
-  if (effort) parts.push(effort);
-  return parts.join("  ");
-}
-
-function formatStepLine(step: SubagentStepRecord, width: number, theme: FooterThemeAdapter, indent = "  "): string {
-  const meta = formatSubagentStatusMeta(step.status);
-  const detailText = step.detail ? ` ${theme.fg("muted", step.detail)}` : "";
-  const left = `${indent}${theme.fg("dim", "⎿")} ${theme.fg("text", step.toolName)}${detailText}`;
-  const dur = step.durationMs !== undefined && step.status !== "running" ? ` ${theme.fg("dim", formatSubagentDuration(step.durationMs))}` : "";
-  return alignRow(left, `${theme.fg(meta.color, meta.label)}${dur}`, width);
-}
-
-function wrapLineToWidth(line: string, maxWidth: number): string[] {
-  if (maxWidth <= 1 || !line || measureVisibleWidth(line) <= maxWidth) return [line];
-  const wrapped: string[] = [];
-  let remaining = line;
-  while (remaining.length > 0 && measureVisibleWidth(remaining) > maxWidth) {
-    let acc = 0;
-    let fitIdx = 0;
-    let lastBreakIdx = -1;
-    for (let i = 0; i < remaining.length; ) {
-      const cp = remaining.codePointAt(i);
-      if (cp === undefined) break;
-      const step = cp > 0xffff ? 2 : 1;
-      const ch = remaining.slice(i, i + step);
-      const w = measureVisibleWidth(ch);
-      if (acc + w > maxWidth) break;
-      acc += w;
-      i += step;
-      fitIdx = i;
-      if (ch === " " || ch === "\t") lastBreakIdx = i;
-    }
-    const splitAt = lastBreakIdx > 0 ? lastBreakIdx : Math.max(1, fitIdx);
-    wrapped.push(remaining.slice(0, splitAt).trimEnd());
-    remaining = remaining.slice(splitAt).replace(/^[ \t]+/, "");
-  }
-  if (remaining.length > 0 || wrapped.length === 0) wrapped.push(remaining);
-  return wrapped;
-}
-
-function formatExpandedBodyLines(text: string, width: number, theme: FooterThemeAdapter, indent = "  "): string[] {
-  const safeWidth = Math.max(1, Math.floor(width));
-  const contentWidth = Math.max(1, safeWidth - measureVisibleWidth(indent));
-  const wrappedLines = text.split(/\r?\n/).flatMap((raw) => wrapLineToWidth(raw, contentWidth));
-  const out = wrappedLines.slice(0, EXPANDED_MAX_BODY_LINES).map((l) => truncateAnsiToWidth(`${indent}${theme.fg("text", l)}`, safeWidth));
-  if (wrappedLines.length > EXPANDED_MAX_BODY_LINES) {
-    out.push(truncateAnsiToWidth(`${indent}${theme.fg("dim", `+${wrappedLines.length - EXPANDED_MAX_BODY_LINES} more lines`)}`, safeWidth));
-  }
-  return out;
-}
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 const isSubagentLiveProgress = (v: unknown): v is SubagentLiveProgress => isRecord(v) && v.kind === "subagent_progress";
@@ -228,7 +121,7 @@ function formatWrappedLeafLines(
   const lead = `${indent}${theme.fg("dim", "⎿")} `;
   const cont = `${indent}  `;
   const bodyWidth = Math.max(8, width - indent.length - 2);
-  const wrapped = wrapLineToWidth(text, bodyWidth);
+  const wrapped = text ? wrapTextWithAnsi(text, bodyWidth) : [""];
   const shown = wrapped.slice(0, maxLines);
   if (wrapped.length > maxLines && shown.length > 0) {
     shown[shown.length - 1] = truncateAnsiToWidth(`${shown[shown.length - 1] ?? ""}...`, bodyWidth);
@@ -316,6 +209,7 @@ function renderSettledSubagentLines(
   width: number,
   theme: FooterThemeAdapter,
   padX: number,
+  expandHint = "ctrl+o to expand",
 ): string[] {
   const pad = " ".repeat(Math.max(0, padX));
   const role = res.agent || "subagent";
@@ -329,7 +223,7 @@ function renderSettledSubagentLines(
 
   if (!expanded) {
     if (abnormal) {
-      const tail = ` ${theme.fg(meta.color, meta.label)} ${theme.fg("dim", "(ctrl+o to expand)")}`;
+      const tail = ` ${theme.fg(meta.color, meta.label)} ${theme.fg("dim", `(${expandHint})`)}`;
       const budget = width - measureVisibleWidth(head) - measureVisibleWidth(tail) - 3;
       const header = truncateAnsiToWidth(`${head}${formatParensSegment(metrics, budget, theme)}${tail}`, width);
       return [header, ...renderAbnormalCollapsedLines(res, width, theme, pad)];
@@ -364,7 +258,7 @@ export function renderSubagentResultLines(
     return renderStreamingSubagentLines(result.details, safeWidth, theme, now, padX, Boolean(options.runningFilled));
   }
   if (isSubagentResult(result.details)) {
-    return renderSettledSubagentLines(result.details, firstTextContent(result), options.expanded, safeWidth, theme, padX);
+    return renderSettledSubagentLines(result.details, firstTextContent(result), options.expanded, safeWidth, theme, padX, options.expandHint);
   }
   return renderFallbackBullet(result, safeWidth, padX, theme);
 }
@@ -472,10 +366,11 @@ function buildParallelResultHeader(
   expanded: boolean,
   width: number,
   theme: FooterThemeAdapter,
+  expandHint = "ctrl+o to expand",
 ): string {
   if (!expanded && res.failed > 0) {
     const detail = `${res.completed}/${res.total} done, ${res.failed} failed${statsParts ? ` · ${statsParts}` : ""}`;
-    const tail = ` ${theme.fg("dim", "(ctrl+o to expand)")}`;
+    const tail = ` ${theme.fg("dim", `(${expandHint})`)}`;
     return truncateAnsiToWidth(`${head}${formatParensSegment(detail, width - measureVisibleWidth(head) - measureVisibleWidth(tail) - 3, theme)}${tail}`, width);
   }
   const failedPart = res.failed > 0 ? `, ${theme.fg("warning", `${res.failed} failed`)}` : "";
@@ -490,6 +385,7 @@ function renderParallelResultCard(
   theme: FooterThemeAdapter,
   now: () => number,
   padX: number,
+  expandHint?: string,
 ): string[] {
   const pad = " ".repeat(Math.max(0, padX));
   const tok = sumSubagentUsageTokens(res.usage);
@@ -501,7 +397,7 @@ function renderParallelResultCard(
     return [truncateAnsiToWidth(`${head}${formatParensSegment(detail, width - measureVisibleWidth(head) - 3, theme)}`, width)];
   }
 
-  const lines = [buildParallelResultHeader(res, head, statsParts, expanded, width, theme)];
+  const lines = [buildParallelResultHeader(res, head, statsParts, expanded, width, theme, expandHint)];
   const items: ParallelTaskProgressItem[] = res.results.map(({ id, result }) => ({
     id,
     agent: result.agent,
@@ -543,7 +439,7 @@ export function renderParallelResultLines(
   }
 
   if (isParallelResult(result.details)) {
-    return renderParallelResultCard(result.details, options.expanded, safeWidth, theme, now, padX);
+    return renderParallelResultCard(result.details, options.expanded, safeWidth, theme, now, padX, options.expandHint);
   }
   return renderFallbackBullet(result, safeWidth, padX, theme);
 }
