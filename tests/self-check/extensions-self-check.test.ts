@@ -572,12 +572,16 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(skipAborted.every((r) => r === undefined)).toBe(true);
 
     // outcome === "completed" -> attempt 1 & 2 continue: true, attempt 3 hits consecutiveSameSummary > 2 -> continue: false!
-    const s1 = (await harness.emit("agent_before_settle", settleBase("completed"), ctx)).find(Boolean) as { continue?: boolean };
-    const s2 = (await harness.emit("agent_before_settle", settleBase("completed"), ctx)).find(Boolean) as { continue?: boolean };
-    const s3 = (await harness.emit("agent_before_settle", settleBase("completed"), ctx)).find(Boolean) as { continue?: boolean };
+    // Also tolerate omitted event.entries on both remediation (continue: true) and blocked (continue: false) branches.
+    const settleMissingEntries = { type: "agent_before_settle", outcome: "completed" } as unknown as AgentBeforeSettleEvent;
+    const s1 = (await harness.emit("agent_before_settle", settleMissingEntries, ctx)).find(Boolean) as { continue?: boolean; entries?: unknown[] };
+    const s2 = (await harness.emit("agent_before_settle", settleBase("completed"), ctx)).find(Boolean) as { continue?: boolean; entries?: unknown[] };
+    const s3 = (await harness.emit("agent_before_settle", settleMissingEntries, ctx)).find(Boolean) as { continue?: boolean; entries?: unknown[] };
     expect(s1.continue).toBe(true);
+    expect(s1.entries).toHaveLength(1);
     expect(s2.continue).toBe(true);
     expect(s3.continue).toBe(false);
+    expect(s3.entries).toHaveLength(1);
 
     // Config-forced guardrails.readonly: true stays ON across bare /readonly and /readonly off
     const forcedHome = makeTempDir("tea-sc-forced-ro-home-");

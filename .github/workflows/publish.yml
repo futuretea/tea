@@ -74,7 +74,11 @@ jobs:
 
       - name: Build, typecheck, test, pack preview, and leak guard
         run: |
-          pnpm build && pnpm run typecheck && pnpm test && pnpm run self-check
+          set -euo pipefail
+          pnpm build
+          pnpm run typecheck
+          pnpm test
+          pnpm run self-check
           npm pack --dry-run
           git ls-files -z | xargs -0 node scripts/pre-commit-leak-guard.mjs --files
 

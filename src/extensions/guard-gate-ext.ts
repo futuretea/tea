@@ -377,9 +377,10 @@ async function handleBeforeSettle(
 
   if (canAutoContinue) {
     state.totalAutoContinue += 1;
+    const baseEntries = Array.isArray(event.entries) ? event.entries : [];
     return {
       entries: [
-        ...event.entries,
+        ...baseEntries,
         {
           type: "custom_message",
           customType: "tea-gate-remediation",
@@ -397,9 +398,10 @@ async function handleBeforeSettle(
     `${suite.summary}\n` +
     `To override once with audit: /gate bypass --once "<reason>"`;
   ctx.ui.notify(blockedMsg, "error");
+  const baseEntries = Array.isArray(event.entries) ? event.entries : [];
   return {
     entries: [
-      ...event.entries,
+      ...baseEntries,
       { type: "custom_message", customType: "tea-gate-blocked", content: blockedMsg, display: true },
     ],
     continue: false,

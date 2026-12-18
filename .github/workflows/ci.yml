@@ -38,6 +38,7 @@ jobs:
 
       - name: Verify package tarball and leak guard
         run: |
+          set -euo pipefail
           npm pack --dry-run
           git ls-files -z | xargs -0 node scripts/pre-commit-leak-guard.mjs --files
 
