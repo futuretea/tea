@@ -68,8 +68,35 @@ function extractCommandLabel(rec: Record<string, unknown>, fallback: string): st
   return cmd ? clipRedactedPreview(cmd, 180) : fallback;
 }
 
+export function formatToolDisplayName(toolName: string): string {
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(toolName);
+  return mcp ? `${mcp[1]}/${mcp[2]}` : toolName;
+}
+
+function extractCodemodeLabel(rec: Record<string, unknown>): string {
+  const raw = typeof rec.code === "string" ? rec.code : "";
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !line.startsWith("//"));
+  return firstLine ? clipRedactedPreview(normalizeInlineText(firstLine), 80) : "script";
+}
+
 function extractGenericTargetLabel(rec: Record<string, unknown>, fallback: string): string {
-  const keys = ["path", "file_path", "query", "url", "command", "pattern"] as const;
+  const keys = [
+    "path",
+    "file_path",
+    "query",
+    "url",
+    "command",
+    "pattern",
+    "name",
+    "skill",
+    "id",
+    "title",
+    "repo",
+    "symbol",
+  ] as const;
   for (const key of keys) {
     const val = rec[key];
     if (typeof val === "string" && val.trim()) {
@@ -88,6 +115,7 @@ const TARGET_LABEL_EXTRACTORS: Readonly<Record<string, (rec: Record<string, unkn
   grep: (rec) => extractPatternLabel(rec, true),
   bash: (rec, name) => extractCommandLabel(rec, name),
   powershell: (rec, name) => extractCommandLabel(rec, name),
+  codemode: (rec) => extractCodemodeLabel(rec),
 };
 
 export function extractToolTargetLabel(toolName: string, args: unknown): string {
@@ -187,10 +215,11 @@ function buildGroupHeaderAndDetail(nodes: readonly ToolGroupNode[], anyPartial: 
   if (last.category === "explore") return buildExploreGroupSummary(nodes, anyPartial);
 
   const count = nodes.length;
-  const toolLabel = last.toolName;
+  const toolLabel = formatToolDisplayName(last.toolName);
   const prefix = anyPartial ? "Running" : "Ran";
   const action = count > 1 ? `${prefix} ${toolLabel} ×${count}` : `${prefix} ${toolLabel}`;
-  return { action, rawDetail: last.label === toolLabel ? "" : last.label };
+  const rawDetail = last.label === toolLabel || last.label === last.toolName ? "" : last.label;
+  return { action, rawDetail };
 }
 
 function formatDiffStatsSuffix(diffStats: { readonly added: number; readonly removed: number }, theme: ToolTimelineTheme): { plain: string; styled: string } {
@@ -214,7 +243,7 @@ function formatFailedToolBulletLine(
         ? "Edited"
         : last.category === "explore"
           ? "Explored"
-          : `Ran ${last.toolName}`;
+          : `Ran ${formatToolDisplayName(last.toolName)}`;
   const dot = theme.fg("error", "●");
   const headPlain = `${pad}● ${failVerb}`;
   const headStyled = `${pad}${dot} ${theme.fg("toolTitle", failVerb)}`;

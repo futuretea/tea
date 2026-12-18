@@ -1,5 +1,15 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type MarkdownTransformer } from "@earendil-works/pi-coding-agent";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
+import {
+  SKILL_INVOCATION_MESSAGE_TYPE,
+  type ResolvedSkillCommand,
+  extractSkillBodyFromContent,
+  formatSkillBulletLines,
+  queueStreamingSkillMessage,
+  registerSkillInvocationRenderer,
+  resolveSkillCommandInput,
+  resolveSkillExpandHint,
+} from "./session/skill-invocation.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 
 const MIN_GUTTER_RENDER_WIDTH = 8;
@@ -7,10 +17,12 @@ export const TURN_HEADER_ENTRY_TYPE = "tea-turn-header";
 
 export interface TeaTurnHeaderData {
   readonly text: string;
+  readonly displayText?: string;
+  readonly skillName?: string;
 }
 
 interface PromptUiTheme {
-  fg(color: "accent" | "warning" | "dim" | "text", text: string): string;
+  fg(color: string, text: string): string;
   bold(text: string): string;
 }
 
@@ -61,8 +73,15 @@ export function formatTurnHeaderLines(text: string, width: number, theme: Prompt
 
 function parseTurnHeaderData(raw: unknown): TeaTurnHeaderData | undefined {
   if (!raw || typeof raw !== "object") return undefined;
-  const text = (raw as { text?: unknown }).text;
-  return typeof text === "string" && text.trim().length > 0 ? { text } : undefined;
+  const rec = raw as { text?: unknown; displayText?: unknown; skillName?: unknown };
+  if (typeof rec.text !== "string" || rec.text.trim().length === 0) return undefined;
+  const displayText = typeof rec.displayText === "string" && rec.displayText.trim().length > 0 ? rec.displayText : undefined;
+  const skillName = typeof rec.skillName === "string" && rec.skillName.trim().length > 0 ? rec.skillName : undefined;
+  return {
+    text: rec.text,
+    ...(displayText ? { displayText } : {}),
+    ...(skillName ? { skillName } : {}),
+  };
 }
 
 function matchesHeader(content: string | readonly { type: string; text?: string }[], header: TeaTurnHeaderData): boolean {
@@ -70,26 +89,55 @@ function matchesHeader(content: string | readonly { type: string; text?: string 
   return text === header.text;
 }
 
-function indexTurnHeaders(session: ExtensionContext["sessionManager"]) {
-  const paired = new Set<string>();
-  let pending: { id: string; data: TeaTurnHeaderData } | undefined;
-  for (const entry of session.buildContextEntries?.() ?? session.getEntries()) {
-    if (entry.type === "custom" && entry.customType === TURN_HEADER_ENTRY_TYPE) {
-      const data = parseTurnHeaderData(entry.data);
-      pending = data && { id: entry.id, data };
-    } else if (entry.type === "message") {
-      // Pi flushes queued notices and shell output before the run's starting user message.
-      if (entry.message.role === "system" || entry.message.role === "bashExecution") continue;
-      if (pending && entry.message.role === "user" && matchesHeader(entry.message.content, pending.data)) {
-        paired.add(pending.id);
-        paired.add(entry.id);
-      }
-      pending = undefined;
-    } else if (entry.type === "branch_summary") {
-      pending = undefined;
-    }
+interface TurnIndexState {
+  readonly paired: Set<string>;
+  readonly skillBodies: Map<string, string>;
+  pending?: { id: string; data: TeaTurnHeaderData };
+  lastSkillHeaderId?: string;
+}
+
+function pairTurnMessage(
+  state: TurnIndexState,
+  entry: Extract<ReturnType<ExtensionContext["sessionManager"]["getEntries"]>[number], { type: "message" }>,
+): void {
+  if (entry.message.role === "system" || entry.message.role === "bashExecution") return;
+  if (state.pending && entry.message.role === "user" && matchesHeader(entry.message.content, state.pending.data)) {
+    state.paired.add(state.pending.id);
+    state.paired.add(entry.id);
+    state.lastSkillHeaderId = state.pending.data.skillName ? state.pending.id : undefined;
+  } else {
+    state.lastSkillHeaderId = undefined;
   }
-  return { leaf: session.getLeafId?.(), paired };
+  state.pending = undefined;
+}
+
+function advanceTurnIndex(state: TurnIndexState, entry: ReturnType<ExtensionContext["sessionManager"]["getEntries"]>[number]): void {
+  if (entry.type === "custom" && entry.customType === TURN_HEADER_ENTRY_TYPE) {
+    const data = parseTurnHeaderData(entry.data);
+    state.pending = data && { id: entry.id, data };
+    state.lastSkillHeaderId = undefined;
+    return;
+  }
+  if (entry.type === "custom_message" && entry.customType === SKILL_INVOCATION_MESSAGE_TYPE && state.lastSkillHeaderId) {
+    const body = extractSkillBodyFromContent(entry.content);
+    if (body) state.skillBodies.set(state.lastSkillHeaderId, body);
+    state.lastSkillHeaderId = undefined;
+    return;
+  }
+  if (entry.type === "branch_summary") {
+    state.pending = undefined;
+    state.lastSkillHeaderId = undefined;
+    return;
+  }
+  if (entry.type === "message") pairTurnMessage(state, entry);
+}
+
+function indexTurnHeaders(session: ExtensionContext["sessionManager"]) {
+  const state: TurnIndexState = { paired: new Set<string>(), skillBodies: new Map<string, string>() };
+  for (const entry of session.buildContextEntries?.() ?? session.getEntries()) {
+    advanceTurnIndex(state, entry);
+  }
+  return { leaf: session.getLeafId?.(), paired: state.paired, skillBodies: state.skillBodies };
 }
 
 type CustomEditorConstructorArgs = ConstructorParameters<typeof CustomEditor>;
@@ -204,14 +252,33 @@ export function registerPromptEditorExtension(pi: ExtensionAPI): void {
   pi.on("session_start", (_event, ctx) => installPromptEditor(ctx));
 }
 
-function registerHeaderHistory(pi: ExtensionAPI, getPending: () => TeaTurnHeaderData | undefined) {
+function renderTurnHeaderEntry(
+  parsed: TeaTurnHeaderData,
+  width: number,
+  theme: PromptUiTheme,
+  options: { expanded: boolean; body?: string; expandHint?: string },
+): string[] {
+  const headerLines = formatTurnHeaderLines(parsed.displayText ?? parsed.text, width, theme);
+  if (!parsed.skillName) return headerLines;
+  return [...headerLines, ...formatSkillBulletLines(parsed.skillName, width, theme, options)];
+}
+
+function registerHeaderHistory(
+  pi: ExtensionAPI,
+  getPending: () => TeaTurnHeaderData | undefined,
+  liveSkillBodies: WeakMap<TeaTurnHeaderData, string>,
+) {
   let session: ExtensionContext["sessionManager"] | undefined;
   let index: ReturnType<typeof indexTurnHeaders> | undefined;
 
-  function isPaired(id: string): boolean {
-    if (!session) return false;
+  function ensureIndex() {
+    if (!session) return undefined;
     if (!index || index.leaf !== session.getLeafId?.()) index = indexTurnHeaders(session);
-    return index.paired.has(id);
+    return index;
+  }
+
+  function isPaired(id: string): boolean {
+    return Boolean(ensureIndex()?.paired.has(id));
   }
 
   pi.on("session_start", (_event, ctx) => {
@@ -222,21 +289,91 @@ function registerHeaderHistory(pi: ExtensionAPI, getPending: () => TeaTurnHeader
     session = undefined;
     index = undefined;
   });
-  pi.registerEntryRenderer?.<TeaTurnHeaderData>(TURN_HEADER_ENTRY_TYPE, (entry, _options, theme) => {
+  pi.registerEntryRenderer?.<TeaTurnHeaderData>(TURN_HEADER_ENTRY_TYPE, (entry, options, theme) => {
     const parsed = parseTurnHeaderData(entry.data);
     const visible = () => entry.data === getPending() || !entry.id || isPaired(entry.id);
     if (!parsed || (session && !visible())) return undefined;
+    const expanded = Boolean((options as { expanded?: unknown } | undefined)?.expanded);
+    const expandHint = resolveSkillExpandHint(options);
     return {
-      render: (width: number) => visible() ? formatTurnHeaderLines(parsed.text, width, theme as unknown as PromptUiTheme) : [],
+      render: (width: number) => {
+        if (!visible()) return [];
+        const body =
+          (entry.data ? liveSkillBodies.get(entry.data) : undefined) ??
+          (entry.id ? ensureIndex()?.skillBodies.get(entry.id) : undefined);
+        return renderTurnHeaderEntry(parsed, width, theme as unknown as PromptUiTheme, { expanded, body, expandHint });
+      },
       invalidate() {},
     };
   });
   return isPaired;
 }
 
+interface TurnHeaderRuntime {
+  pending: TeaTurnHeaderData | undefined;
+  pendingSkill: ResolvedSkillCommand | undefined;
+  readonly liveSkillBodies: WeakMap<TeaTurnHeaderData, string>;
+}
+
+function handleSkillTurnInput(
+  pi: ExtensionAPI,
+  runtime: TurnHeaderRuntime,
+  event: { text: string; streamingBehavior?: "steer" | "followUp"; images?: Array<{ type: "image"; data: string; mimeType: string }> },
+  ctx: ExtensionContext,
+): { action: "continue" | "handled" } | { action: "transform"; text: string } {
+  runtime.pendingSkill = undefined;
+  if (!isInteractiveTuiMode(ctx)) return { action: "continue" };
+  const resolved = resolveSkillCommandInput(pi, event.text);
+  if (!resolved) return { action: "continue" };
+  if (event.streamingBehavior) {
+    queueStreamingSkillMessage(pi, resolved, event.streamingBehavior, event.images);
+    return { action: "handled" };
+  }
+  runtime.pendingSkill = resolved;
+  return { action: "transform", text: resolved.userText };
+}
+
+function handleTurnBeforeAgentStart(
+  pi: ExtensionAPI,
+  runtime: TurnHeaderRuntime,
+  bindMarkdown: (hideLive?: (markdown: string) => boolean) => void,
+  event: { prompt?: string },
+  ctx: ExtensionContext,
+) {
+  runtime.pending = undefined;
+  const candidateSkill = runtime.pendingSkill;
+  runtime.pendingSkill = undefined;
+  const prompt = typeof event.prompt === "string" ? event.prompt : "";
+  const trimmed = prompt.trim();
+  if (!isInteractiveTuiMode(ctx) || !trimmed || trimmed.startsWith("<skill ")) return bindMarkdown();
+
+  const matchedSkill = candidateSkill && prompt === candidateSkill.userText ? candidateSkill : undefined;
+  const header: TeaTurnHeaderData = matchedSkill
+    ? { text: prompt, displayText: matchedSkill.displayText, skillName: matchedSkill.name }
+    : { text: prompt };
+  if (matchedSkill) runtime.liveSkillBodies.set(header, matchedSkill.body);
+  runtime.pending = header;
+  pi.appendEntry(TURN_HEADER_ENTRY_TYPE, header);
+  bindMarkdown((markdown) => matchesHeader(markdown, header));
+  if (!matchedSkill) return undefined;
+  return {
+    message: {
+      customType: SKILL_INVOCATION_MESSAGE_TYPE,
+      content: matchedSkill.skillBlock,
+      display: false,
+      details: { name: matchedSkill.name, location: matchedSkill.location },
+    },
+  };
+}
+
 export function registerTurnHeaders(pi: ExtensionAPI, transformThinking: MarkdownTransformer): void {
-  let pending: TeaTurnHeaderData | undefined;
-  const isPaired = registerHeaderHistory(pi, () => pending);
+  const runtime: TurnHeaderRuntime = {
+    pending: undefined,
+    pendingSkill: undefined,
+    liveSkillBodies: new WeakMap<TeaTurnHeaderData, string>(),
+  };
+  const isPaired = registerHeaderHistory(pi, () => runtime.pending, runtime.liveSkillBodies);
+  registerSkillInvocationRenderer(pi, formatTurnHeaderLines);
 
   // Pi snapshots the transformer for each live user component, before Markdown is rendered.
   function bindMarkdown(hideLive: (markdown: string) => boolean = () => false) {
@@ -249,27 +386,22 @@ export function registerTurnHeaders(pi: ExtensionAPI, transformThinking: Markdow
 
   bindMarkdown();
   pi.on("session_shutdown", () => {
-    pending = undefined;
+    runtime.pending = undefined;
+    runtime.pendingSkill = undefined;
     bindMarkdown();
   });
-  pi.on("before_agent_start", (event, ctx) => {
-    pending = undefined;
-    const prompt = "prompt" in event ? event.prompt : "";
-    const trimmed = prompt.trim();
-    if (!isInteractiveTuiMode(ctx) || !trimmed || trimmed.startsWith("<skill ")) return bindMarkdown();
-    const header = { text: prompt };
-    pending = header;
-    pi.appendEntry(TURN_HEADER_ENTRY_TYPE, header);
-    bindMarkdown((markdown) => matchesHeader(markdown, header));
-  });
+  pi.on("input", (event, ctx) => handleSkillTurnInput(pi, runtime, event, ctx));
+  pi.on("before_agent_start", (event, ctx) =>
+    handleTurnBeforeAgentStart(pi, runtime, bindMarkdown, event as { prompt?: string }, ctx),
+  );
   pi.on("message_start", ({ message }) => {
-    if (!pending || message.role !== "user") return;
-    const paired = matchesHeader(message.content, pending);
+    if (!runtime.pending || message.role !== "user") return;
+    const paired = matchesHeader(message.content, runtime.pending);
     bindMarkdown(() => paired);
   });
   pi.on("message_end", ({ message }) => {
-    if (message.role !== "user" || !pending) return;
-    pending = undefined;
+    if (message.role !== "user" || !runtime.pending) return;
+    runtime.pending = undefined;
     bindMarkdown();
   });
 }

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -6,6 +6,7 @@ import {
   DefaultResourceLoader,
   type ExtensionRunner,
   ModelRuntime,
+  parseSkillBlock,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -345,4 +346,192 @@ it("starts a new compact tool group for a queued user without a new agent_start"
   const queued = toolRow(runner, "queued");
   expect(first()).toContain("1 file (first.ts)");
   expect(queued()).toContain("1 file (queued.ts)");
+});
+
+async function setupWithSkill(mode: "tui" | "print" = "tui") {
+  const dir = mkdtempSync(join(tmpdir(), "tea-skill-conv-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const skillDir = join(dir, "skills", "debug");
+  mkdirSync(skillDir, { recursive: true });
+  const skillPath = join(skillDir, "SKILL.md");
+  writeFileSync(skillPath, "---\nname: debug\ndescription: Systematic debugging\n---\n\nCheck assumptions first.\nVerify root cause.\n", "utf8");
+  const settingsManager = SettingsManager.inMemory();
+  const sessionManager = SessionManager.inMemory(dir);
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: dir,
+    agentDir: dir,
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    additionalSkillPaths: [skillPath],
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    extensionFactories: [(pi) => registerCompactToolsExtension(pi)],
+  });
+  await resourceLoader.reload();
+  const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
+  const model = modelRuntime.getModels()[0]!;
+  const { session } = await createAgentSession({
+    cwd: dir,
+    agentDir: dir,
+    sessionManager,
+    settingsManager,
+    resourceLoader,
+    modelRuntime,
+    model,
+    noTools: "all",
+  });
+  cleanup.push(() => session.dispose());
+  await session.modelRuntime.setRuntimeApiKey(model.provider, "offline");
+  session.agent.streamFunction = () => {
+    const message = {
+      role: "assistant",
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      timestamp: Date.now(),
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      content: [{ type: "text", text: "Done" }],
+      stopReason: "stop",
+    };
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "start", partial: { ...message, content: [] } };
+        yield { type: "done", reason: "stop", message };
+      },
+      result: async () => message,
+    } as never;
+  };
+  await session.bindExtensions({ mode, uiContext: session.extensionRunner.createContext().ui });
+  return { session, sessionManager };
+}
+
+it("renders /skill: turns with unified borderless turn header and expandable skill bullet across reload", async () => {
+  const { session, sessionManager } = await setupWithSkill("tui");
+  await session.prompt("/skill:debug fix login");
+  await session.prompt("/skill:debug");
+
+  const entries = sessionManager.buildContextEntries();
+  const userEntries = entries.filter((e) => e.type === "message" && e.message.role === "user");
+  expect(userEntries).toHaveLength(2);
+  // Pi never receives raw <skill ...> as a user message, so Pi's boxed SkillInvocationMessageComponent is never constructed
+  for (const entry of userEntries) {
+    if (entry.type !== "message") continue;
+    const text = typeof entry.message.content === "string"
+      ? entry.message.content
+      : entry.message.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+    expect(parseSkillBlock(text)).toBeNull();
+    expect(userRow(session.extensionRunner, entry.message.content, entry.id)(80)).toBe("");
+  }
+
+  // LLM still receives full <skill ...> payload via hidden tea-skill-invocation custom_message
+  const skillMessages = entries.filter((e) => e.type === "custom_message" && e.customType === "tea-skill-invocation");
+  expect(skillMessages).toHaveLength(2);
+  for (const msg of skillMessages) {
+    if (msg.type !== "custom_message") continue;
+    expect(msg.display).toBe(false);
+    expect(String(msg.content)).toContain('<skill name="debug"');
+    expect(String(msg.content)).toContain("Check assumptions first.");
+  }
+
+  // Entry renderer produces borderless > /skill:... + ● Skill (debug), expanding body on Ctrl+O, including after reload
+  const renderHeaders = (expanded: boolean) => {
+    const render = session.extensionRunner.getEntryRenderer("tea-turn-header")!;
+    return sessionManager.buildContextEntries().flatMap((entry) =>
+      entry.type === "custom" && entry.customType === "tea-turn-header"
+        ? [render(entry, { expanded } as never, theme as never)!.render(80).join("\n")]
+        : [],
+    );
+  };
+  const collapsed = renderHeaders(false);
+  expect(collapsed[0]).toContain(" > /skill:debug fix login");
+  expect(collapsed[0]).toContain(" ● Skill (debug) (ctrl+o to expand)");
+  expect(collapsed[1]).toContain(" > /skill:debug");
+  expect(collapsed[1]).toContain(" ● Skill (debug) (ctrl+o to expand)");
+
+  const expanded = renderHeaders(true);
+  expect(expanded[0]).toContain("Check assumptions first.");
+  expect(expanded[1]).toContain("Verify root cause.");
+
+  await session.reload();
+  expect(renderHeaders(false)[0]).toContain(" ● Skill (debug)");
+  expect(renderHeaders(true)[0]).toContain("Check assumptions first.");
+});
+
+it("renders queued streaming /skill: invocations without Pi skill boxes and leaves non-TUI untouched", async () => {
+  const { session, sessionManager } = await setupWithSkill("tui");
+  const res = await session.extensionRunner.emitInput("/skill:debug steer check", undefined, "interactive", "steer");
+  expect(res).toEqual({ action: "handled" });
+  const renderMsg = session.extensionRunner.getMessageRenderer("tea-skill-invocation")!;
+  expect(renderMsg).toBeDefined();
+  const sample = {
+    role: "custom" as const,
+    customType: "tea-skill-invocation",
+    content: '<skill name="debug" location="/tmp/SKILL.md">\nCheck assumptions first.\n</skill>\n\nsteer check',
+    display: true,
+    details: { name: "debug", location: "/tmp/SKILL.md", displayText: "/skill:debug steer check" },
+    timestamp: Date.now(),
+  };
+  const collapsed = renderMsg(sample, { expanded: false } as never, theme as never)!.render(80).join("\n");
+  expect(collapsed).toContain(" > /skill:debug steer check");
+  expect(collapsed).toContain(" ● Skill (debug) (ctrl+o to expand)");
+  const expanded = renderMsg(sample, { expanded: true } as never, theme as never)!.render(80).join("\n");
+  expect(expanded).toContain("Check assumptions first.");
+  expect(sessionManager.getEntries().length).toBeGreaterThanOrEqual(0);
+
+  // Non-TUI print mode leaves native Pi /skill: expansion intact
+  const nonTui = await setupWithSkill("print");
+  await nonTui.session.prompt("/skill:debug print check");
+  const printUsers = nonTui.sessionManager
+    .buildContextEntries()
+    .filter((e) => e.type === "message" && e.message.role === "user");
+  expect(printUsers).toHaveLength(1);
+  const firstUser = printUsers[0]!;
+  if (firstUser.type === "message") {
+    const text = typeof firstUser.message.content === "string"
+      ? firstUser.message.content
+      : firstUser.message.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+    expect(parseSkillBlock(text)?.name).toBe("debug");
+  }
+});
+
+it("unifies MCP and codemode tools into compact bullet timeline even when base defines renderResult", async () => {
+  const { session, start } = await setup();
+  await start();
+  const runner = session.extensionRunner;
+  const baseWithResult = {
+    renderCall: () => ({ render: () => ["BASE_CALL"], invalidate() {} }),
+    renderResult: () => ({ render: () => ["BASE_RESULT"], invalidate() {} }),
+  };
+
+  for (const [toolName, args, expectedAction, expectedDetail] of [
+    ["mcp__github__list_issues", { repo: "futuretea/tea" }, "Ran github/list_issues", "(futuretea/tea)"],
+    ["codemode", { code: "// comment\nconst x = await tools.read();" }, "Ran codemode", "(const x = await tools.read();)"],
+  ] as const) {
+    await runner.emit({ type: "agent_start" });
+    const renderer = runner.resolveToolRenderers(toolName, () => baseWithResult)!;
+    expect(renderer.renderShell).toBe("self");
+    const ctx = {
+      toolCallId: `id-${toolName}`,
+      args,
+      state: {},
+      outputPad: 1,
+      isPartial: false,
+      expanded: false,
+      isError: false,
+    };
+    const callLines = renderer.renderCall!(args, theme as never, ctx as never).render(80).join("\n");
+    const resultLines = renderer.renderResult!({ content: [], details: undefined }, ctx, theme as never, ctx as never).render(80);
+    expect(callLines).toContain(`● ${expectedAction} ${expectedDetail}`);
+    expect(resultLines).toEqual([]);
+
+    // Ctrl+O expand still delegates to the underlying renderer
+    const expandedCtx = { ...ctx, expanded: true };
+    const expandedResult = renderer
+      .renderResult!({ content: [], details: undefined }, expandedCtx, theme as never, expandedCtx as never)
+      .render(80)
+      .join("\n");
+    expect(expandedResult).toContain("BASE_RESULT");
+  }
 });

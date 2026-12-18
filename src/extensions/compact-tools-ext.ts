@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext, MessageUpdateEvent, ToolRenderers 
 import { makeLinesComponent } from "../core/subagent-render.js";
 import { registerTurnHeaders } from "./prompt-editor-ext.js";
 import { findLatestBranchCustomEntryData } from "./session/branch-state.js";
+import { SKILL_INVOCATION_MESSAGE_TYPE } from "./session/skill-invocation.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 import {
   ToolTimelineGroupTracker,
@@ -9,6 +10,7 @@ import {
   extractToolTargetLabel,
   formatCompactThinkingLine,
   formatGroupedToolBulletLine,
+  formatToolDisplayName,
 } from "./tool-timeline-group.js";
 
 export { countDiffLineStats };
@@ -17,6 +19,12 @@ const TOOLS_DISPLAY_ENTRY_TYPE = "tea-tools-display";
 const RUNNING_BLINK_INTERVAL_MS = 500;
 const COMPACT_BUILTINS = new Set(["read", "edit", "write", "grep", "find", "ls", "bash", "powershell"]);
 const SKIP_TOOLS = new Set(["subagent", "parallel_readonly_subagents"]);
+
+function isCompactableTool(toolName: string, base: ToolRenderers | undefined): boolean {
+  if (SKIP_TOOLS.has(toolName)) return false;
+  if (COMPACT_BUILTINS.has(toolName) || toolName.startsWith("mcp__") || toolName === "codemode") return true;
+  return !base?.renderResult;
+}
 
 interface CompactToolsState {
   compact: boolean;
@@ -113,8 +121,9 @@ function delegateBaseCall(
   ctx: RenderContextLike,
 ): RenderableComponent {
   if (!base?.renderCall) {
+    const displayName = formatToolDisplayName(toolName);
     const fallback = makeLinesComponent((width) => [
-      truncateAnsiToWidth(`${theme.fg("toolTitle", theme.bold(toolName))} ${theme.fg("dim", extractToolTargetLabel(toolName, args))}`, Math.max(1, width)),
+      truncateAnsiToWidth(`${theme.fg("toolTitle", theme.bold(displayName))} ${theme.fg("dim", extractToolTargetLabel(toolName, args))}`, Math.max(1, width)),
     ]);
     return wrapBoxedDelegate(fallback, ctx, theme);
   }
@@ -311,6 +320,10 @@ function indexToolPositions(session: ExtensionContext["sessionManager"]): Map<st
   const positions = new Map<string, number>();
   let position = 0;
   for (const entry of session.buildContextEntries?.() ?? session.getEntries()) {
+    if (entry.type === "custom_message" && entry.customType === SKILL_INVOCATION_MESSAGE_TYPE && entry.display) {
+      position++;
+      continue;
+    }
     if (entry.type !== "message") continue;
     const { message } = entry;
     if (message.role === "user" || hasNarration(message)) position++;
@@ -359,7 +372,7 @@ function wireToolRenderers(pi: ExtensionAPI, state: CompactToolsState, tracker: 
       }
       lastLeaf = leaf?.id;
     }
-    if (SKIP_TOOLS.has(toolName) || (!COMPACT_BUILTINS.has(toolName) && base?.renderResult)) {
+    if (!isCompactableTool(toolName, base)) {
       tracker.bumpEpoch();
       return base;
     }
@@ -385,7 +398,11 @@ function wireTimelineEvents(
   pi.on("agent_start", () => tracker.bumpEpoch());
 
   pi.on("message_start", (event) => {
-    if (event.message.role === "user") tracker.bumpEpoch();
+    const isDisplayedSkillTurn =
+      event.message.role === "custom" &&
+      event.message.customType === SKILL_INVOCATION_MESSAGE_TYPE &&
+      event.message.display;
+    if (event.message.role === "user" || isDisplayedSkillTurn) tracker.bumpEpoch();
     if (event.message.role !== "assistant") return;
     tracker.startAssistantMessage();
     state.thinkingStartedAt = null;
