@@ -20,6 +20,7 @@ import {
   type TeaEffectiveConfig,
   VALID_SUBAGENT_EFFORTS,
 } from "./config-schema.js";
+import { applyBundledPacks, mergeBundledExtensions } from "./config/bundled-packs.js";
 import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicWx } from "./fs-atomic.js";
 
 export * from "./config-schema.js";
@@ -255,7 +256,16 @@ function normalizeSubagentProfile(
   return hasValidField ? profile : null;
 }
 
-function mergeSubagents(target: SubagentsConfig, raw: unknown, warnings: string[]): void {
+function hasExplicitProfileCapability(entry: unknown): boolean {
+  return typeof entry === "string" || (isRecord(entry) && entry.capability !== undefined);
+}
+
+function mergeSubagents(
+  target: SubagentsConfig,
+  raw: unknown,
+  warnings: string[],
+  explicitCapabilityProfiles: Set<string>,
+): void {
   if (!isRecord(raw)) return;
   if (typeof raw.defaultCapability === "string" && VALID_SUBAGENT_CAPABILITIES.has(raw.defaultCapability as SubagentCapability)) {
     target.defaultCapability = raw.defaultCapability as SubagentCapability;
@@ -273,7 +283,10 @@ function mergeSubagents(target: SubagentsConfig, raw: unknown, warnings: string[
     if (!SAFE_PROFILE_NAME_RE.test(name) || name.includes("..")) continue;
     const existing = Object.hasOwn(target.profiles, name) ? target.profiles[name] : undefined;
     const normalized = normalizeSubagentProfile(name, entry, existing, target.defaultCapability, warnings);
-    if (normalized) target.profiles[name] = normalized;
+    if (normalized) {
+      target.profiles[name] = normalized;
+      if (hasExplicitProfileCapability(entry)) explicitCapabilityProfiles.add(name);
+    }
   }
 }
 
@@ -382,23 +395,18 @@ function mergeMountsAppend(target: MountsConfig, raw: unknown): void {
   }
 }
 
-function mergeBundledExtensions(target: TeaEffectiveConfig["bundledExtensions"], raw: unknown): void {
-  if (!isRecord(raw)) return;
-  if (typeof raw.plan === "boolean") target.plan = raw.plan;
-  if (typeof raw.goal === "boolean") target.goal = raw.goal;
-}
-
 function mergeGlobalLayer(
   effective: TeaEffectiveConfig,
   raw: Record<string, unknown>,
   layer: "shared" | "local",
   warnings: string[],
+  explicitCapabilityProfiles: Set<string>,
 ): void {
   mergeGlobalPiSettings(effective.piSettings, raw.piSettings, warnings, layer);
   mergeBundledExtensions(effective.bundledExtensions, raw.bundledExtensions);
   mergeMounts(effective.mounts, raw.mounts);
   mergeMountsAppend(effective.mounts, raw.mountsAppend);
-  mergeSubagents(effective.subagents, raw.subagents, warnings);
+  mergeSubagents(effective.subagents, raw.subagents, warnings, explicitCapabilityProfiles);
   mergeGuardrails(effective, raw.guardrails, layer);
   mergeGlobalGates(effective, raw.gates, layer);
 }
@@ -499,10 +507,11 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
   const sources: string[] = ["default"];
   const warnings: string[] = [];
   const errors: string[] = [];
+  const explicitCapabilityProfiles = new Set<string>();
   const effective: TeaEffectiveConfig = {
     teaHome,
     piSettings: {},
-    bundledExtensions: { plan: true, goal: true },
+    bundledExtensions: { plan: true, goal: true, teaStack: true, teaMcp: true, teaGuard: true },
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET } },
     guardrails: {
       readonly: false,
@@ -521,16 +530,17 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
   const sharedRaw = readOptionalJson(sharedPath, warnings, errors);
   if (sharedRaw) {
     sources.push(sharedPath);
-    mergeGlobalLayer(effective, sharedRaw, "shared", warnings);
+    mergeGlobalLayer(effective, sharedRaw, "shared", warnings, explicitCapabilityProfiles);
   }
 
   const localPath = resolveLocalConfigPath(teaHome);
   const localRaw = readOptionalJson(localPath, warnings, errors);
   if (localRaw) {
     sources.push(localPath);
-    mergeGlobalLayer(effective, localRaw, "local", warnings);
+    mergeGlobalLayer(effective, localRaw, "local", warnings, explicitCapabilityProfiles);
   }
 
+  applyBundledPacks(effective, explicitCapabilityProfiles, warnings);
   return { effective, sources, warnings, errors };
 }
 

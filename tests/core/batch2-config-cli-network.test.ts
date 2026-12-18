@@ -62,9 +62,15 @@ describe("Batch 2 config, CLI, doctor, TUI and network-deny upgrades", () => {
     expect(resolved.errors).toEqual([]);
     expect(resolved.effective.mounts.rules).toEqual(["a.md", "b.md"]);
     expect(resolved.effective.mounts.skills).toEqual(["s1", "s2"]);
-    expect(resolved.effective.mounts.packs).toEqual(["p1", "p2"]);
+    expect(resolved.effective.mounts.packs?.slice(0, 2)).toEqual(["p1", "p2"]);
     expect(resolved.effective.mounts.agents).toEqual(["ag1", "ag2"]);
-    expect(resolved.effective.bundledExtensions).toEqual({ plan: false, goal: true });
+    expect(resolved.effective.bundledExtensions).toEqual({
+      plan: false,
+      goal: true,
+      teaStack: true,
+      teaMcp: true,
+      teaGuard: true,
+    });
     expect(resolved.effective.piSettings.markdown).toEqual({ codeBlockIndent: "  ", showUrls: true });
     expect(resolved.warnings.some((w) => w.includes("mountsAppend"))).toBe(true);
     expect(resolved.warnings.some((w) => w.includes("bundledExtensions"))).toBe(true);

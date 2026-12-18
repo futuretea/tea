@@ -11,6 +11,7 @@ import {
   TEA_RESUME_HINT_FILE_ENV,
   type TeaResumeHintPayload,
 } from "../core/config-schema.js";
+import { withBundledToolsPath } from "../core/config/bundled-tools.js";
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -117,9 +118,11 @@ export function buildPiChildEnv(
   teaHome: string,
   piSource: ResolvedPiExecutable["source"],
   env: NodeJS.ProcessEnv = process.env,
+  bundled: Partial<BundledExtensionsConfig> = { teaMcp: true, teaGuard: true },
 ): NodeJS.ProcessEnv {
+  const baseEnv = withBundledToolsPath(env, bundled);
   const childEnv: NodeJS.ProcessEnv = {
-    ...env,
+    ...baseEnv,
     PI_CODING_AGENT_DIR: teaHome,
     TEA_HOME: teaHome,
   };
@@ -203,7 +206,7 @@ export async function runPiPassthrough(
   const finalArgs = [...piExec.prefixArgs, ...extArgs, ...userArgs];
 
   const resumeSlot = createResumeHintSlot(injectExt && Boolean(process.stdout.isTTY));
-  const childEnv = buildPiChildEnv(teaHome, piExec.source, env);
+  const childEnv = buildPiChildEnv(teaHome, piExec.source, env, bundled);
   if (resumeSlot.file) {
     childEnv[TEA_RESUME_HINT_FILE_ENV] = resumeSlot.file;
   }

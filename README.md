@@ -64,6 +64,8 @@ tea
 | `tea init [--import-pi-auth]` | Initialize isolated `<TEA_HOME>` (`~/.tea`) without silently reading `~/.pi/agent` |
 | `tea doctor [--json]` | Inspect Node, Pi runtime, profile, config sources, mounts, guardrails, gates, trust, and configured subagent models (exits `1` on blocking errors such as corrupt config/trust JSON, missing `onMissing: "block"` gate binaries, or unresolved/unauthenticated subagent models) |
 | `tea trust <list\|approve [path]\|revoke [path]>` | Manage `<TEA_HOME>/trust.json` project approvals for repo gates (`approve` previews repo gate commands) |
+| `tea mcp [args...]` | Run bundled [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) MCP CLI client (`tea-mcp` is also on `PATH` inside sessions) |
+| `tea guard [args...]` | Run bundled [`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard) architecture & entropy gate CLI (`tea-guard` is also on `PATH` inside sessions) |
 | `tea --help` / `tea <cmd> --help` | Print zero-side-effect help for Tea CLI or owned subcommands |
 | `tea [pi-args...]` | Pass through directly to bundled Pi (e.g. `tea --version`, `tea auth login <provider>`) |
 
@@ -92,6 +94,8 @@ tea
 | `TEA_HOME` | Override isolated profile directory (default `~/.tea`, injected as `PI_CODING_AGENT_DIR`). |
 | `TEA_CONFIG` | Override shared config path (default `<TEA_HOME>/tea.config.json`). |
 | `TEA_PI_BIN` | Override bundled Pi binary with a custom local executable path. |
+| `TEA_MCP_BIN` | Override bundled `tea-mcp` binary with a custom local executable path. |
+| `TEA_GUARD_BIN` | Override bundled `tea-guard` binary with a custom local executable path. |
 
 ## Layered Configuration
 
@@ -128,7 +132,10 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
   },
   "bundledExtensions": {
     "plan": true,
-    "goal": true
+    "goal": true,
+    "teaStack": true,
+    "teaMcp": true,
+    "teaGuard": true
   },
   "guardrails": {
     "redactToolOutput": false,
@@ -153,7 +160,7 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
 
 - `mounts.packs`: mount any directory following the conventional `rules/*.md`, `skills/`, `agents/`, `prompts/`, and `themes/` layout in one line (read-only, non-invasive; Layer 2–3 only).
 - `mountsAppend` (Layer 3 `tea.local.json`): deduplicated append onto Layer 2 `mounts` arrays (`rules`, `skills`, `agents`, `packs`, `skillTiers`) without replacing them.
-- `bundledExtensions` (Layer 2–3): opt out of bundled `/plan` or `/goal` extensions by setting `plan: false` or `goal: false`.
+- `bundledExtensions` (Layer 2–3): toggle bundled extensions/packs (all default `true`) — `plan` (`/plan`), `goal` (`/goal`), `teaStack` (vendored [`futuretea/tea-stack`](https://github.com/futuretea/tea-stack) rules/skills + `code-reviewer[readonly-shell]`), `teaMcp` (bundled `tea-mcp` CLI + `tea-mcp` skill), and `teaGuard` (bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate). Set any key to `false` to opt out cleanly.
 - `always` (default): injected into system prompt and invocable via `/skill:<name>`.
 - `manual`: hidden from `<available_skills>` (`disableModelInvocation = true`) while keeping `/skill:<name>` available.
 - `disabled`: excluded from discovery/prompt and blocked on `/skill:<name>`.
@@ -215,20 +222,25 @@ Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description
 - **Collaborative Plan Mode (`/plan`)** — bundled [`@narumitw/pi-plan-mode`](https://github.com/narumiruna/pi-extensions) (MIT): run `/plan`, `/plan start`, or `/plan <prompt>` to explore a codebase read-only, answer structured clarifying questions, review a private Markdown draft plan, and hand off to same-session or fresh-session implementation upon approval (config at `<TEA_HOME>/pi-plan-mode.json`). Distinct from Tea's hard `/readonly` guardrail.
 - **Autonomous Goal Loop (`/goal`)** — bundled [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions) (MIT): run `/goal <objective>` to keep Pi advancing a single session-scoped objective across settled idle boundaries until it explicitly calls `goal_complete`, `goal_blocked`, or `goal_wait`, or hits configurable safety/token limits (run `/goal` for interactive manager & settings at `<TEA_HOME>/pi-goal.json`). All tool calls run in the main session and remain governed by Tea's guardrails and gates.
 
-### 6. Optional Starter Pack (`tea-stack`)
+### 6. Built-In Default Stack (`tea-stack`, `tea-mcp`, `tea-guard`)
 
-If you want a ready-made, low-token-tax rule + skill + reviewer workflow out of the box, clone [`futuretea/tea-stack`](https://github.com/futuretea/tea-stack) and mount it via `mounts.packs` in `~/.tea/tea.config.json`:
+Out of the box, `tea` bundles and enables:
+- **`tea-stack`** ([`futuretea/tea-stack`](https://github.com/futuretea/tea-stack), MIT): ~5 KB baseline rules, 5 workflow skills (`using-tea-stack`, `write-plan`, `debug`, `review-code`, `feature-ready`), and the `code-reviewer` subagent defaulting to `readonly-shell`.
+- **`tea-mcp`** ([`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp), Apache-2.0): prebuilt cross-platform MCP CLI client exposed via `tea mcp [...]`, automatically available on `PATH` inside `tea` sessions and paired with the bundled `tea-mcp` skill for low-token progressive MCP discovery.
+- **`tea-guard`** ([`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard), Apache-2.0): prebuilt cross-platform architecture & entropy gate CLI exposed via `tea guard [...]`, wired as the default `before_settle`/`pre_commit` gate, automatically available on `PATH` inside `tea` sessions, and paired with the bundled `tea-guard` skill.
+
+All three bundled packs sit at **lowest mount priority** (any user-mounted skills or agent cards with the same name take precedence), and any of them can be disabled independently in `~/.tea/tea.config.json` or `~/.tea/tea.local.json`:
 
 ```json
 {
-  "mounts": {
-    "packs": ["~/tea-stack"]
+  "bundledExtensions": {
+    "teaStack": false,
+    "teaMcp": true,
+    "teaGuard": true
   },
   "subagents": {
-    "defaultCapability": "readonly",
     "profiles": {
       "code-reviewer": {
-        "capability": "readonly-shell",
         "model": "provider/model-id",
         "effort": "high"
       }
@@ -236,6 +248,8 @@ If you want a ready-made, low-token-tax rule + skill + reviewer workflow out of 
   }
 }
 ```
+
+- You can still mount an external checkout or custom fork directly via `mounts.packs: ["~/tea-stack"]`.
 
 ## Security Boundaries & Known Limitations
 

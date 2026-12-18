@@ -358,7 +358,7 @@ function loadMountedSkillsFromRoot(
   skillTiers: SkillTierRule[],
   nameLists: Map<string, Set<string>>,
   skills: ResolvedMounts["skills"],
-  seenSkillRealPaths: Set<string>,
+  seen: { realPaths: Set<string>; names: Set<string> },
   visitedDirs: Set<string>,
   warnings: string[],
 ): void {
@@ -383,8 +383,8 @@ function loadMountedSkillsFromRoot(
   for (const filePath of candidateFiles) {
     try {
       const realPath = realpathSync(filePath);
-      if (seenSkillRealPaths.has(realPath)) continue;
-      seenSkillRealPaths.add(realPath);
+      if (seen.realPaths.has(realPath)) continue;
+      seen.realPaths.add(realPath);
       const rawText = readFileSync(realPath, "utf8");
       const parsed = parseFrontmatter<Record<string, unknown>>(rawText);
       const frontmatter = parsed.frontmatter ?? {};
@@ -393,6 +393,8 @@ function loadMountedSkillsFromRoot(
         typeof frontmatter.name === "string" && frontmatter.name.trim().length > 0
           ? frontmatter.name.trim()
           : basename(baseDir);
+      if (seen.names.has(name)) continue;
+      seen.names.add(name);
       const tier = evaluateSkillTier({ name, filePath: realPath, frontmatter }, skillTiers, nameLists);
       skills[tier].push({ name, filePath: realPath, baseDir, frontmatter, tier });
     } catch (err) {
@@ -443,7 +445,7 @@ export function resolveExternalMounts(
   }
 
   const skills: ResolvedMounts["skills"] = { always: [], manual: [], disabled: [] };
-  const seenSkillRealPaths = new Set<string>();
+  const seenSkills = { realPaths: new Set<string>(), names: new Set<string>() };
   const visitedDirs = new Set<string>();
   for (const rawSkillRoot of expanded.skills) {
     loadMountedSkillsFromRoot(
@@ -453,7 +455,7 @@ export function resolveExternalMounts(
       mounts.skillTiers,
       nameLists,
       skills,
-      seenSkillRealPaths,
+      seenSkills,
       visitedDirs,
       warnings,
     );

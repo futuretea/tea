@@ -316,7 +316,7 @@ async function handleGuardToolCall(
     const suite = await runGatesWithWorkingStatus(
       ctx,
       effective.gates,
-      { teaHome, cwd: ctx.cwd, trigger: "pre_commit", env, signal: ctx.signal },
+      { teaHome, cwd: ctx.cwd, trigger: "pre_commit", env, bundledExtensions: effective.bundledExtensions, signal: ctx.signal },
       { manager: state.bypassManager, writeAudit: (record) => pi.appendEntry(GATE_AUDIT_ENTRY_TYPE, record) },
     );
     syncGuardTokenStatus(ctx, state);
@@ -352,7 +352,7 @@ async function handleBeforeSettle(
   const suite = await runGatesWithWorkingStatus(
     ctx,
     effective.gates,
-    { teaHome, cwd: ctx.cwd, trigger: "before_settle", env, signal: ctx.signal },
+    { teaHome, cwd: ctx.cwd, trigger: "before_settle", env, bundledExtensions: effective.bundledExtensions, signal: ctx.signal },
     { manager: state.bypassManager, writeAudit: (record) => pi.appendEntry(GATE_AUDIT_ENTRY_TYPE, record) },
   );
   syncGuardTokenStatus(ctx, state);

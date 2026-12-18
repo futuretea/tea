@@ -250,9 +250,22 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(harness.commands.has("footer")).toBe(true);
 
     const ctx = harness.makeCtx(repo);
-    const zeroDiscover = await harness.emit(
+    const defaultDiscover = await harness.emit(
       "resources_discover",
       { type: "resources_discover", cwd: repo, reason: "startup" } satisfies ResourcesDiscoverEvent,
+      ctx,
+    );
+    expect((defaultDiscover[0] as { skillPaths: string[] }).skillPaths).toHaveLength(7);
+
+    // Explicit opt-out of bundled packs yields true zero-mount
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ bundledExtensions: { teaStack: false, teaMcp: false, teaGuard: false } }),
+      "utf8",
+    );
+    const zeroDiscover = await harness.emit(
+      "resources_discover",
+      { type: "resources_discover", cwd: repo, reason: "reload" } satisfies ResourcesDiscoverEvent,
       ctx,
     );
     expect((zeroDiscover[0] as { skillPaths: string[] }).skillPaths).toEqual([]);
@@ -280,6 +293,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     writeFileSync(
       join(teaHome, "tea.config.json"),
       JSON.stringify({
+        bundledExtensions: { teaStack: false, teaMcp: false, teaGuard: false },
         mounts: {
           rules: [ruleFile],
           skills: [join(extDir, "skills")],
@@ -1985,7 +1999,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const comp = factory({ requestRender: () => {} }, plainTheme);
     try {
       const renderedPack = comp.render(120).map(stripAnsi).join("\n");
-      expect(renderedPack).toContain("1 agent");
+      expect(renderedPack).toContain("2 agents");
     } finally {
       comp.dispose?.();
     }

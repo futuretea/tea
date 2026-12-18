@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import type { GateConfig, GateTrigger } from "./config-layers.js";
+import type { BundledExtensionsConfig, GateConfig, GateTrigger } from "./config-layers.js";
+import { resolveBundledToolCommandOverride, withBundledToolsPath } from "./config/bundled-tools.js";
 import { truncateHeadTail } from "./guard/output-truncation.js";
 import { scrubSubprocessEnv } from "./guard/subprocess-env.js";
 import { type TrustCheckResult, verifyProjectTrust } from "./trust-ledger.js";
@@ -18,6 +19,7 @@ export interface GateRunContext {
   cwd: string;
   trigger: GateTrigger;
   env?: NodeJS.ProcessEnv;
+  bundledExtensions?: Partial<BundledExtensionsConfig>;
   signal?: AbortSignal;
   onGateStart?: (gate: GateConfig) => void;
 }
@@ -279,7 +281,7 @@ function spawnGateProcess(
   return new Promise<GateRunResult>((resolveResult) => {
     const child = spawn(bin, args, {
       cwd: ctx.cwd,
-      env: scrubSubprocessEnv(ctx.env ?? process.env),
+      env: scrubSubprocessEnv(withBundledToolsPath(ctx.env ?? process.env, ctx.bundledExtensions)),
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -345,7 +347,7 @@ export async function runSingleGate(gate: GateConfig, ctx: GateRunContext): Prom
   }
 
   ctx.onGateStart?.(gate);
-  const bin = gate.command[0]!;
+  const bin = resolveBundledToolCommandOverride(gate.command[0]!, ctx.env ?? process.env);
   const args = gate.command.slice(1);
   const timeoutMs = gate.timeoutMs > 0 ? gate.timeoutMs : 60_000;
   return await spawnGateProcess(gate, bin, args, ctx, timeoutMs, start);

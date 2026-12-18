@@ -41,6 +41,9 @@
   "files": [
     "dist",
     "!dist/**/*.map",
+    "packs/tea-stack",
+    "packs/tea-mcp",
+    "packs/tea-guard",
     "README.md",
     "LICENSE"
   ],
@@ -50,12 +53,15 @@
     "test": "vitest run",
     "self-check": "vitest run tests/self-check",
     "leak-guard": "node scripts/pre-commit-leak-guard.mjs",
+    "sync:packs": "node scripts/sync-bundled-packs.mjs",
     "verify:release": "node scripts/verify-release.mjs",
     "prepublishOnly": "pnpm build && pnpm run typecheck && pnpm test && pnpm run self-check"
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.9.1",
     "@earendil-works/pi-tui": "1.9.1",
+    "@futuretea/tea-guard": "0.10.0",
+    "@futuretea/tea-mcp": "0.1.2",
     "@narumitw/pi-goal": "0.55.13",
     "@narumitw/pi-plan-mode": "0.66.0",
     "minimatch": "^11.0.9",

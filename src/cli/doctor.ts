@@ -11,6 +11,11 @@ import {
   type SubagentEffort,
   type SubagentsConfig,
 } from "../core/config-layers.js";
+import {
+  resolveBundledToolBinary,
+  resolveBundledToolCommandOverride,
+  withBundledToolsPath,
+} from "../core/config/bundled-tools.js";
 import { type SkillBudgetReport, resolveExternalMounts } from "../core/mounts.js";
 import { listTrustedProjects, verifyProjectTrust } from "../core/trust-ledger.js";
 import { hasConfiguredAuthFile } from "./init.js";
@@ -30,6 +35,10 @@ export interface DoctorReport {
   pi: { source: "TEA_PI_BIN" | "bundled"; path: string; version: string | null; ok: boolean };
   profile: { teaHome: string; settingsExists: boolean; authConfigured: boolean };
   bundledExtensions: BundledExtensionsConfig;
+  bundledTools: {
+    teaMcp: { available: boolean; source?: string };
+    teaGuard: { available: boolean; source?: string };
+  };
   config: { sources: string[]; warnings: string[]; errors: string[] };
   mounts: {
     packsCount: number;
@@ -101,7 +110,7 @@ function buildGateReports(
     onMissing: gate.onMissing,
     requiresTrust: gate.requiresTrust,
     trustStatus: gate.requiresTrust ? projectTrustStatus : undefined,
-    binaryFound: probeBinaryOnPath(gate.command[0] ?? "", cwd, env),
+    binaryFound: probeBinaryOnPath(resolveBundledToolCommandOverride(gate.command[0] ?? "", env), cwd, env),
   }));
 }
 
@@ -164,11 +173,7 @@ async function checkConfiguredSubagentModels(
   }
 }
 
-export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.env): DoctorReport {
-  const teaHome = resolveTeaHome(env);
-  const nodeVersion = process.versions.node;
-  const nodeOk = isVersionAtLeast(nodeVersion, [22, 19, 0]);
-
+function probePiRuntime(teaHome: string, cwd: string, env: NodeJS.ProcessEnv): DoctorReport["pi"] {
   const piExec = resolvePiExecutable(env);
   const piProbe = spawnSync(piExec.command, [...piExec.prefixArgs, "--version"], {
     cwd,
@@ -177,8 +182,30 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
     encoding: "utf8",
     timeout: 10_000,
   });
-  const piVersion = piProbe.status === 0 ? piProbe.stdout.trim() : null;
-  const piOk = piVersion !== null && isVersionAtLeast(piVersion, [1, 9, 0]);
+  const version = piProbe.status === 0 ? piProbe.stdout.trim() : null;
+  return {
+    source: piExec.source,
+    path: piExec.displayPath,
+    version,
+    ok: version !== null && isVersionAtLeast(version, [1, 9, 0]),
+  };
+}
+
+function probeBundledTools(cwd: string, env: NodeJS.ProcessEnv): DoctorReport["bundledTools"] {
+  const probe = (tool: "tea-mcp" | "tea-guard") => {
+    const resolved = resolveBundledToolBinary(tool, env);
+    if (!resolved) return { available: false };
+    const available = resolved.source === "bundled-native" ? true : probeBinaryOnPath(resolved.command, cwd, env);
+    return { available, source: resolved.source };
+  };
+  return { teaMcp: probe("tea-mcp"), teaGuard: probe("tea-guard") };
+}
+
+export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.env): DoctorReport {
+  const teaHome = resolveTeaHome(env);
+  const nodeVersion = process.versions.node;
+  const nodeOk = isVersionAtLeast(nodeVersion, [22, 19, 0]);
+  const pi = probePiRuntime(teaHome, cwd, env);
 
   const { effective, sources, warnings: configWarnings, errors: configErrors } = resolveEffectiveConfig(teaHome, cwd, env);
   const mounts = resolveExternalMounts(effective.mounts, cwd);
@@ -190,10 +217,12 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
     effective.mounts.packs,
   );
   const ledgerInfo = listTrustedProjects(teaHome);
-  const gates = buildGateReports(effective.gates, teaHome, cwd, env);
+  const probeEnv = withBundledToolsPath(env, effective.bundledExtensions);
+  const gates = buildGateReports(effective.gates, teaHome, cwd, probeEnv);
+  const bundledTools = probeBundledTools(cwd, env);
   const blockingIssues = collectBlockingIssues({
     nodeOk,
-    piOk,
+    piOk: pi.ok,
     trustCorrupt: ledgerInfo.corrupt,
     configErrors,
     gates,
@@ -204,13 +233,14 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
     ok: blockingIssues.length === 0,
     blockingIssues,
     node: { version: nodeVersion, ok: nodeOk },
-    pi: { source: piExec.source, path: piExec.displayPath, version: piVersion, ok: piOk },
+    pi,
     profile: {
       teaHome,
       settingsExists: existsSync(join(teaHome, "settings.json")),
       authConfigured: hasConfiguredAuthFile(join(teaHome, "auth.json")),
     },
     bundledExtensions: effective.bundledExtensions,
+    bundledTools,
     config: { sources, warnings: configWarnings, errors: configErrors },
     mounts: {
       packsCount: mounts.packsCount,
@@ -311,6 +341,7 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
     `tea doctor (${report.ok ? "OK" : "ISSUES DETECTED"})`,
     `- Node: ${report.node.version} (${report.node.ok ? "ok" : "requires >=22.19.0"})`,
     `- Pi: ${report.pi.version ?? "unavailable"} [${report.pi.source}] (${report.pi.ok ? "ok" : "requires >=1.9.0"})`,
+    `- Bundled tools: tea-mcp=${report.bundledTools.teaMcp.available ? `ok [${report.bundledTools.teaMcp.source}]` : "missing"} | tea-guard=${report.bundledTools.teaGuard.available ? `ok [${report.bundledTools.teaGuard.source}]` : "missing"}`,
     `- Profile (TEA_HOME): ${report.profile.teaHome} | settings=${report.profile.settingsExists ? "yes" : "no"} | auth=${report.profile.authConfigured ? "configured" : "missing"}`,
     `- Config sources: ${report.config.sources.length > 0 ? report.config.sources.join(", ") : "defaults only"}`,
     formatMountsLine(report.mounts),

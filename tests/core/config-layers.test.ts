@@ -271,7 +271,7 @@ describe("config-layers", () => {
 
     const { effective, warnings } = resolveEffectiveConfig(teaHome, repo, {});
     expect(effective.mounts.agents).toEqual(["~/team-agents"]);
-    expect(effective.mounts.packs).toEqual([]);
+    expect(effective.mounts.packs).not.toContain("./evil-pack");
     expect(effective.subagents.defaultCapability).toBe("readonly");
     expect(effective.subagents.profiles.verify).toEqual({ capability: "shell" });
     expect(effective.subagents.profiles.coding).toEqual({ capability: "write", maxTurns: 12, timeoutMs: 60000 });

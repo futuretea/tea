@@ -1,11 +1,16 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildDoctorReport } from "../../src/cli/doctor.js";
+import { runCli } from "../../src/cli/main.js";
 import { resolveMountedAgents } from "../../src/core/agent-cards.js";
 import { resolveEffectiveConfig } from "../../src/core/config-layers.js";
+import { resolveBundledPackDir } from "../../src/core/config/bundled-packs.js";
+import { resolveBundledToolBinary, withBundledToolsPath } from "../../src/core/config/bundled-tools.js";
 import { clearEffectiveConfigCache, resolveEffectiveConfigCached } from "../../src/core/config/config-cache.js";
+import { runSingleGate } from "../../src/core/gate-engine.js";
 import { FileReadLedger } from "../../src/core/guard/read-ledger.js";
 import { RunawayLoopGuard } from "../../src/core/guard/runaway-guard.js";
 import { estimateSkillPromptTokens, resolveExternalMounts } from "../../src/core/mounts.js";
@@ -443,5 +448,160 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     if (!prepared.ok) return;
     expect(prepared.request.grantedSkills?.map((s) => s.name)).toEqual(["lint-guide", "extra-guide"]);
     expect(prepared.skipped.some((s) => s.name === "banned-skill")).toBe(true);
+  });
+
+  it("enables bundled tea-stack, tea-mcp, and tea-guard by default, preserves user precedence, and supports independent opt-out", async () => {
+    const teaHome = makeTempDir("tea-stack-bundled-home-");
+    const repo = makeTempDir("tea-stack-bundled-repo-");
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    const env = { ...process.env, TEA_HOME: teaHome };
+
+    // 1. Default ON for all 3 bundled packs, and Layer 4 cannot toggle bundledExtensions
+    writeFileSync(
+      join(repo, ".tea", "config.json"),
+      JSON.stringify({ bundledExtensions: { teaStack: false, teaMcp: false, teaGuard: false } }),
+      "utf8",
+    );
+    const defaultCfg = resolveEffectiveConfig(teaHome, repo, env);
+    expect(defaultCfg.effective.bundledExtensions).toEqual({
+      plan: true,
+      goal: true,
+      teaStack: true,
+      teaMcp: true,
+      teaGuard: true,
+    });
+    expect(defaultCfg.effective.mounts.packs).toEqual([
+      resolveBundledPackDir("tea-stack"),
+      resolveBundledPackDir("tea-mcp"),
+      resolveBundledPackDir("tea-guard"),
+    ]);
+    expect(defaultCfg.effective.subagents.profiles["code-reviewer"]).toEqual({ capability: "readonly-shell" });
+    expect(defaultCfg.effective.gates.find((g) => g.id === "tea-guard")?.enabled).toBe(true);
+
+    const mounts = resolveExternalMounts(defaultCfg.effective.mounts, repo);
+    expect(mounts.rules).toHaveLength(1);
+    expect(mounts.rules[0]?.content).toContain("Global Engineering Rules");
+    expect(mounts.skills.always.map((s) => s.name).sort()).toEqual([
+      "debug",
+      "feature-ready",
+      "review-code",
+      "tea-guard",
+      "tea-mcp",
+      "using-tea-stack",
+      "write-plan",
+    ]);
+
+    // 2. Layer 2 model/effort override without explicit capability preserves readonly-shell
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        subagents: { profiles: { "code-reviewer": { model: "openai/gpt-5", effort: "high" } } },
+      }),
+      "utf8",
+    );
+    const modelOverrideCfg = resolveEffectiveConfig(teaHome, repo, env);
+    expect(modelOverrideCfg.effective.subagents.profiles["code-reviewer"]).toEqual({
+      capability: "readonly-shell",
+      model: "openai/gpt-5",
+      effort: "high",
+    });
+
+    // 3. Explicit capability in Layer 3 overrides readonly-shell; user skills & agents shadow bundled packs
+    const userSkillsDir = join(repo, "my-skills", "debug");
+    const userAgentsDir = join(repo, "my-agents");
+    mkdirSync(userSkillsDir, { recursive: true });
+    mkdirSync(userAgentsDir, { recursive: true });
+    writeFileSync(join(userSkillsDir, "SKILL.md"), "---\nname: debug\ndescription: Custom debug\n---\ncustom\n", "utf8");
+    writeFileSync(join(userAgentsDir, "code-reviewer.md"), "---\nname: code-reviewer\ndescription: Custom reviewer\n---\ncustom\n", "utf8");
+
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({
+        mounts: { skills: [join(repo, "my-skills")], agents: [userAgentsDir] },
+        subagents: { profiles: { "code-reviewer": { capability: "readonly" } } },
+      }),
+      "utf8",
+    );
+    const overriddenCfg = resolveEffectiveConfig(teaHome, repo, env);
+    expect(overriddenCfg.effective.subagents.profiles["code-reviewer"]?.capability).toBe("readonly");
+    const mergedMounts = resolveExternalMounts(overriddenCfg.effective.mounts, repo);
+    const debugMatches = mergedMounts.skills.always.filter((s) => s.name === "debug");
+    expect(debugMatches).toHaveLength(1);
+    expect(debugMatches[0]?.frontmatter.description).toBe("Custom debug");
+    const mergedAgents = resolveMountedAgents(
+      overriddenCfg.effective.mounts.agents,
+      overriddenCfg.effective.subagents,
+      repo,
+      undefined,
+      overriddenCfg.effective.mounts.packs,
+    );
+    expect(mergedAgents.byName.get("code-reviewer")?.description).toBe("Custom reviewer");
+
+    // 4. Layer 2 explicit capability is preserved even when Layer 3 only overrides model
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ subagents: { profiles: { "code-reviewer": { capability: "readonly" } } } }),
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({ subagents: { profiles: { "code-reviewer": { model: "openai/gpt-5-mini" } } } }),
+      "utf8",
+    );
+    const crossLayerCfg = resolveEffectiveConfig(teaHome, repo, env);
+    expect(crossLayerCfg.effective.subagents.profiles["code-reviewer"]).toEqual({
+      capability: "readonly",
+      model: "openai/gpt-5-mini",
+    });
+
+    // 5. Independent opt-out in Layer 3 disables only chosen bundled packs and default tea-guard gate
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({ bundledExtensions: { teaStack: false, teaGuard: false } }),
+      "utf8",
+    );
+    const partialOffCfg = resolveEffectiveConfig(teaHome, repo, env);
+    expect(partialOffCfg.effective.mounts.packs).toEqual([resolveBundledPackDir("tea-mcp")]);
+    expect(partialOffCfg.effective.gates.find((g) => g.id === "tea-guard")?.enabled).toBe(false);
+
+    // 6. Bundled tea-mcp and tea-guard binaries resolve, enrich PATH, and run via tea mcp / tea guard CLI
+    const mcpBin = resolveBundledToolBinary("tea-mcp", env);
+    const guardBin = resolveBundledToolBinary("tea-guard", env);
+    expect(mcpBin).toBeDefined();
+    expect(guardBin).toBeDefined();
+    const enriched = withBundledToolsPath({ PATH: "/usr/bin" });
+    expect(enriched.PATH).toContain("/usr/bin");
+    if (mcpBin?.binDir) expect(enriched.PATH).toContain(mcpBin.binDir);
+    if (guardBin?.binDir) expect(enriched.PATH).toContain(guardBin.binDir);
+
+    expect(await runCli(["mcp", "--version"], { cwd: repo, env })).toBe(0);
+    expect(await runCli(["guard", "--version"], { cwd: repo, env })).toBe(0);
+
+    // 7. TEA_GUARD_BIN env override invokes directly in gates/doctor without widening PATH, and missing paths report unavailable
+    const customBin = join(repo, "custom-guard-override.sh");
+    writeFileSync(customBin, "#!/bin/sh\necho custom-guard-ran\nexit 0\n", "utf8");
+    chmodSync(customBin, 0o755);
+    const overrideEnv = { ...env, PATH: "/usr/bin:/bin", TEA_GUARD_BIN: customBin };
+    expect(withBundledToolsPath(overrideEnv, { teaMcp: false, teaGuard: true }).PATH).toBe("/usr/bin:/bin");
+    const gateRes = await runSingleGate(
+      {
+        id: "tea-guard",
+        command: ["tea-guard", "check"],
+        triggers: ["manual"],
+        timeoutMs: 3000,
+        enabled: true,
+        onMissing: "block",
+        sourceLayer: "default",
+        requiresTrust: false,
+      },
+      { teaHome, cwd: repo, trigger: "manual", env: overrideEnv, bundledExtensions: { teaGuard: true, teaMcp: false } },
+    );
+    expect(gateRes.status).toBe("passed");
+    expect(gateRes.output).toContain("custom-guard-ran");
+
+    const missingEnv = { ...env, PATH: "/usr/bin:/bin", TEA_GUARD_BIN: join(repo, "does-not-exist-guard") };
+    const missingDoc = buildDoctorReport(repo, missingEnv);
+    expect(missingDoc.bundledTools.teaGuard.available).toBe(false);
+    expect(withBundledToolsPath({ PATH: "/usr/bin" }, { teaMcp: false, teaGuard: false }).PATH).toBe("/usr/bin");
   });
 });

@@ -6,12 +6,15 @@ const ALLOWED_TARBALL_PATTERNS = [
   /^README\.md$/,
   /^LICENSE$/,
   /^dist\/.+/,
+  /^packs\/(?:tea-stack|tea-mcp|tea-guard)\/LICENSE$/,
+  /^packs\/(?:tea-stack|tea-mcp|tea-guard)\/(?:rules|skills|agents)\/.+\.md$/,
 ];
 
 const FORBIDDEN_TARBALL_PATTERNS = [
   /\.map$/,
   /(^|\/)\./,
-  /(^|\/)(?:AGENTS|CONTRACT|REVIEW)\.md$/,
+  /^(?!packs\/tea-stack\/rules\/AGENTS\.md$).*(?:^|\/)AGENTS\.md$/,
+  /(^|\/)(?:CONTRACT|REVIEW)\.md$/,
 ];
 
 function runStep(label, command, args) {
@@ -43,8 +46,16 @@ function checkTarballManifest() {
     process.stderr.write(`[verify-release] Forbidden files detected in npm tarball:\n${violations.map((v) => `  - ${v}`).join("\n")}\n`);
     process.exit(1);
   }
-  if (!files.includes("dist/cli/main.js") || !files.includes("README.md") || !files.includes("LICENSE")) {
-    process.stderr.write("[verify-release] Expected dist/cli/main.js, README.md, and LICENSE in tarball.\n");
+  if (
+    !files.includes("dist/cli/main.js") ||
+    !files.includes("README.md") ||
+    !files.includes("LICENSE") ||
+    !files.includes("packs/tea-stack/rules/AGENTS.md") ||
+    !files.includes("packs/tea-stack/agents/code-reviewer.md") ||
+    !files.includes("packs/tea-mcp/skills/tea-mcp/SKILL.md") ||
+    !files.includes("packs/tea-guard/skills/tea-guard/SKILL.md")
+  ) {
+    process.stderr.write("[verify-release] Expected dist/cli/main.js, README.md, LICENSE, and bundled packs assets in tarball.\n");
     process.exit(1);
   }
   process.stdout.write(`[verify-release] Tarball OK (${files.length} files verified).\n`);
@@ -59,7 +70,7 @@ function runLeakGuardTrackedFiles() {
   }
   const lsUntracked = spawnSync(
     "git",
-    ["ls-files", "-z", "--others", "--exclude-standard", "--", "src", "tests", "scripts"],
+    ["ls-files", "-z", "--others", "--exclude-standard", "--", "src", "tests", "scripts", "packs"],
     { encoding: "utf8", shell: false },
   );
   const files = Array.from(

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { runBundledToolCommand } from "./bundled-tool.js";
 import { runDoctorCommand } from "./doctor.js";
 import { runInitCommand } from "./init.js";
 import { runPiPassthrough } from "./pi-runner.js";
@@ -13,7 +14,9 @@ const TEA_MAIN_HELP = [
   "  tea init [--import-pi-auth]             Initialize isolated profile (~/.tea)",
   "  tea doctor [--json]                     Verify Node, Pi, profile, mounts, gates, and trust",
   "  tea trust <list|approve|revoke> [path]  Manage project trust for repo gates",
-  "  tea [pi-args...]                        Launch Pi with Tea extensions (100% Pi passthrough)",
+  "  tea mcp [args...]                       Run bundled tea-mcp CLI client",
+  "  tea guard [args...]                     Run bundled tea-guard architecture & entropy gate CLI",
+  "  tea [pi-args...]                        Launch Pi with Tea extensions (Pi passthrough)",
   "",
   "In-session slash commands:",
   "  /readonly [on|off|status]               Toggle session read-only guardrail",
@@ -28,9 +31,11 @@ const TEA_MAIN_HELP = [
   "  /plan, /goal, /btw:ask                  Plan mode, autonomous /goal & guarded side chat",
   "",
   "Environment variables:",
-  "  TEA_HOME      Override profile directory (default ~/.tea)",
-  "  TEA_CONFIG    Override shared config file (<TEA_HOME>/tea.config.json)",
-  "  TEA_PI_BIN    Override bundled Pi executable path",
+  "  TEA_HOME       Override profile directory (default ~/.tea)",
+  "  TEA_CONFIG     Override shared config file (<TEA_HOME>/tea.config.json)",
+  "  TEA_PI_BIN     Override bundled Pi executable path",
+  "  TEA_MCP_BIN    Override bundled tea-mcp executable path",
+  "  TEA_GUARD_BIN  Override bundled tea-guard executable path",
   "",
   "Run 'tea <command> --help' for command options, or 'tea auth --help' for Pi auth commands.",
 ].join("\n");
@@ -55,6 +60,12 @@ export async function runCli(
   }
   if (cmd === "trust") {
     return await runTrustCommand(argv.slice(1), cwd, env);
+  }
+  if (cmd === "mcp") {
+    return await runBundledToolCommand("tea-mcp", argv.slice(1), cwd, env);
+  }
+  if (cmd === "guard") {
+    return await runBundledToolCommand("tea-guard", argv.slice(1), cwd, env);
   }
   return await runPiPassthrough(argv, { cwd, env });
 }

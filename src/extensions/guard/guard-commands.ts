@@ -127,6 +127,7 @@ export async function handleGateSlashCommand(
       cwd: ctx.cwd,
       trigger: "manual",
       env,
+      bundledExtensions: effective.bundledExtensions,
       signal: ctx.signal,
     });
     ctx.ui.notify(suite.summary, suite.blocked ? "error" : "info");

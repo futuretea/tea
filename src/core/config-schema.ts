@@ -57,6 +57,9 @@ export interface MountsAppendConfig {
 export interface BundledExtensionsConfig {
   plan: boolean;
   goal: boolean;
+  teaStack: boolean;
+  teaMcp: boolean;
+  teaGuard: boolean;
 }
 
 export interface ProtectedPathRule {
