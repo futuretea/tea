@@ -230,6 +230,8 @@ Out of the box, `tea` bundles and enables:
 - **`tea-mcp`** ([`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp), Apache-2.0): prebuilt cross-platform MCP CLI client exposed via `tea mcp [...]`, automatically available on `PATH` inside `tea` sessions and paired with the bundled `tea-mcp` skill for low-token progressive MCP discovery.
 - **`tea-guard`** ([`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard), Apache-2.0): prebuilt cross-platform architecture & entropy gate CLI exposed via `tea guard [...]`, wired as the default `before_settle`/`pre_commit` gate, automatically available on `PATH` inside `tea` sessions, and paired with the bundled `tea-guard` skill.
 
+For optional mutation testing, use `/skill:tea-guard` and follow the bundled guide for [Go](packs/tea-guard/skills/tea-guard/references/go-mutation.md) or [TypeScript with Vitest](packs/tea-guard/skills/tea-guard/references/ts-mutation.md). Both runners execute project code. Use a trusted installation outside the target and an authorized isolated job. Installing Tea, mounting the skill and running the default static gates never start these runners or download their dependencies.
+
 All three bundled packs sit at **lowest mount priority** (any user-mounted skills or agent cards with the same name take precedence), and any of them can be disabled independently in `~/.tea/tea.config.json` or `~/.tea/tea.local.json`:
 
 ```json

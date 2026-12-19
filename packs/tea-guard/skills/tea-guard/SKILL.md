@@ -1,13 +1,24 @@
 ---
 name: tea-guard
-description: Use the tea-guard cross-language static architecture, OpenAPI/SQL/JVM bytecode contract, and repository entropy gate CLI (`check`, `report`, `init`, `test`, `trust`) safely and effectively.
+description: Use tea-guard for static architecture, OpenAPI/SQL/JVM contracts and repository entropy checks (check, report, init, test, trust). Review regression coverage of changed Go or TypeScript decisions with optional mutation testing.
 ---
 
 # tea-guard Agent Skill
 
 Guide AI coding agents to run, configure, and maintain `tea-guard` — a single-binary, zero-runtime, pure-static repository entropy and contract gate across TypeScript/JavaScript, Go, Python, Rust, Java, Kotlin, Scala, Swift, PHP, Ruby, C#, C/C++, and Lua.
 
-## Core Rules
+## Review a change for regression coverage
+
+Try a direct counterexample first. When a critical boundary or branch still lacks a convincing test, use the matching guide in this installed skill. These scripts run independently of the CLI. Skip CLI setup for this workflow.
+
+- [Go module](references/go-mutation.md) uses Go tests for the sampled packages or the whole module.
+- [TypeScript with Vitest](references/ts-mutation.md) uses the root Vitest suite.
+
+Set `GUARD_SKILL` to the absolute directory containing **this** SKILL.md and `BASE` to the reviewed diff's ancestor. Read the guide before installing anything. Use only a trusted installation outside the target. Prepare dependencies on demand in an authorized, isolated job. Keep the checkout clean. For read-only work, reuse only verified evidence. If prerequisites are missing, report the limitation and continue with direct checks.
+
+Start with four points. Check the actual sample and both controls. A survivor is a lead. Demonstrate the missing assertion with a concrete input, and reproduce any product defect on unmodified code. Static checks never run these scripts. An empty plugin warning list cannot establish a successful run.
+
+## Core Rules for the static CLI
 
 1. **Prefer `--format agent` and default incremental diff mode**: Run `tea-guard check --format agent` during development (automatically checks changes against `HEAD` in Git repositories and emits compact `why`/`hint` guidance). Use `--diff <base>...` (or `<base>...HEAD`) for branch/PR merge-base checks, `--scope <PATH|GLOB>` (repeatable) to filter diagnostics while keeping full-repository graph context, `--files <PATH>...` for fast file-local edit-loop checks (`size`, `pattern`, `docs`; always run full `check` before finishing), `--all` for full-repository audits, and `--format github` or `--format sarif` for CI integration.
 2. **Never trust external plugins without explicit user approval**: Never run `tea-guard trust` or pass `--trust-plugins` on your own. When `plugin/untrusted` fires, show the user each plugin's `id`, `argv`, `cwd`, and `protocol` from `tea-guard.yaml` and wait for approval. In CI, recommend pinned digests (`--trust-plugin <id>=<sha256>` or `TEA_GUARD_TRUSTED_PLUGINS`) instead of `--trust-plugins`.

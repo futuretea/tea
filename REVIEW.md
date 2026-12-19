@@ -26,7 +26,7 @@
 - **Contract sync check**: Any change to module layers, config sanitization, project trust store, guardrails, subagent policy, Pi launcher boundaries, or TUI timeline/`/skill:` rendering primitives updates `CONTRACT.md` in the same change.
 - **Release & open-source hygiene pass** (mandatory for `package.json`, `.github/workflows/**`, `README.md`, or publish changes):
   - Independent read-only review required before publishing.
-  - `npm pack --dry-run` confirms no `.map`, `tests/`, `scripts/`, `.github/`, contract files, or dotfiles enter the tarball.
+  - `npm pack --dry-run` confirms no `.map`, `tests/`, top-level `scripts/`, `.github/`, contract files, or dotfiles enter the tarball. Check the two mutation guides and only `go-mutation.py` and `ts-mutation.cjs` under `packs/tea-guard/skills/tea-guard/scripts/` against `scripts/tea-guard-pack.mjs`. Confirm install, discovery, and default gates never run them or fetch their dependencies.
   - `git ls-files -z | xargs -0 node scripts/pre-commit-leak-guard.mjs --files` and `gitleaks` (repo history + unpacked tarball) report zero findings.
 
 ## Severity Calibration (Deltas vs Generic P0/P1/P2)

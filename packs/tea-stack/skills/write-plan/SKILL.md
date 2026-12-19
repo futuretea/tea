@@ -29,7 +29,7 @@ Skip this skill for small, obvious, single-spot edits.
    - Prefer boundary parsing, narrow types, or one safe entrypoint over scattered inner checks. If a design keeps growing patches, cut commitments or switch approaches rather than locking in a brittle plan.
    - Order steps so each slice builds or tests incrementally; prefer minimal edits and existing abstractions over speculative refactors.
 4. **Specify deterministic verification**
-   - List exact build/lint/test commands and right-sized tests (unit tests for local deterministic logic, integration/E2E for end-to-end flows; skip brittle mock tests for glue code), plus any required runtime check.
+   - List exact build/lint/test commands and required runtime checks. For broad inputs, test a property at its boundaries. For state changes, cover allowed and rejected actions. Isolate competing conditions.
 
 ## Output Template
 

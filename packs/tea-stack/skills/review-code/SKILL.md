@@ -1,25 +1,25 @@
 ---
 name: review-code
-description: Use when reviewing a diff, PR, or critical change. Performs a mandatory independent, evidence-based P0/P1/P2 code review.
+description: Use when reviewing a diff, PR, or critical change. Independent P0/P1/P2 review.
 ---
 
 # Review Code
 
-Inspect changes independently to catch real defects without nitpicking.
-
 ## Independence Rule (Mandatory)
 
-- **Producer != Reviewer**: Formal verdicts require a **fresh session or independent read-only sub-agent (`code-reviewer`)**, never the authoring context (in-context advice never counts as `Pass`). Already that reviewer? Finish directly.
+- **Independence**: Only a fresh session or independent read-only `code-reviewer` may issue a verdict. Authors cannot pass themselves. No nested reviews.
 - **Fail closed**: Never return `Pass` or `Pass with Notes` without independent review (`Blocked (No Independent Review)`) or when policy skips security judgment (`Blocked (Security Review Unavailable)`).
-- Base findings on `git diff`, full affected files, callers, and test output—never author summaries.
+- Use the diff, full files, callers and test output, never author summaries.
 
-## Review Dimensions (Priority Order)
+## Review Priorities
 
 1. **Correctness & Edge Cases**: Logic bugs, null/zero bounds, off-by-one, swallowed errors, inconsistent state.
 2. **Contracts & Compatibility**: Broken callers, schema/serialization drift, error semantics, bypassed boundary primitives, stale `AGENTS.md`/`CLAUDE.md`.
 3. **Security & Data Integrity**: Auth/permission gaps, injection, secret/PII leaks, races, partial writes.
 4. **Scope & Restraint**: Unrelated edits, speculative abstractions, complexity shifted to callers/ops, or choices justified only by derived tests/comments (check skipping, deferring, or switching).
-5. **Verification Quality**: Missing critical/edge tests or weakened assertions (dropping tests newly added solely for a cut self-selected choice is valid; existing tests stay protected).
+5. **Verification Quality**: Check missing cases, weakened assertions, causes and side effects. Would a missing guard or false rejection pass? Keep existing tests. Drop new tests only for discarded choices.
+
+Try the smallest counterexample first. Only if a critical assertion remains in doubt, consider targeted mutation testing in a trusted, authorized, isolated job. Look for a matching mutation guide in installed skills or use project tools. In read-only mode, reuse only verified results for the same revision and scope. Check survivors against the contract.
 
 ## Severity Rubric
 
@@ -29,8 +29,8 @@ Inspect changes independently to catch real defects without nitpicking.
 
 ## Evidence Discipline
 
-- **No evidence, no severity**: Every `P0`/`P1` needs `path:line`, trigger path, impact, and an external/contractual or real-bug basis—never cite unconfirmed self-selected choices or derived tests to force mechanisms. For self-selected complexity debt, allow cutting commitments or switching approaches (total cost counted), not patch-only fixes.
-- **Verify before dismissing**: Check callers first; never dismiss solely for matching comments, a plan, derived tests, or fail-closed defaults lacking recovery.
+- **No evidence, no severity**: Require `path:line`, trigger, impact and a requirement, contract or real bug for P0/P1. Self-selected designs and derived tests cannot justify themselves. Compare total costs of removal or switching.
+- **Before dismissing**: Check callers. Comments, plans, derived tests or fail-closed defaults without recovery cannot justify dismissal alone.
 - **Horizontal before vertical**: Trace callers, tests, scripts, and configs first. Deep-dive deps or run one non-mutating repro (outside repo, cleaned up) only when a realistic path decides `P0`/`P1`; cap at 2 passes, list unproven risks under *Unverified Scope / Assumptions*, and never downgrade security gaps.
 - **Respect scope**: Skip style nits on untouched code; label adjacent bugs *Out-of-scope pre-existing*.
 
@@ -54,4 +54,4 @@ Scope reviewed: <branch / commit range / files>
 - Unrun checks, skipped security surfaces, or hypotheses (or "None").
 ```
 
-If there are no `P0`/`P1` findings, say so plainly—never invent issues.
+State if no P0/P1 findings.

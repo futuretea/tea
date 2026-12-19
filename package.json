@@ -43,7 +43,12 @@
     "!dist/**/*.map",
     "packs/tea-stack",
     "packs/tea-mcp",
-    "packs/tea-guard",
+    "packs/tea-guard/LICENSE",
+    "packs/tea-guard/skills/tea-guard/SKILL.md",
+    "packs/tea-guard/skills/tea-guard/references/go-mutation.md",
+    "packs/tea-guard/skills/tea-guard/references/ts-mutation.md",
+    "packs/tea-guard/skills/tea-guard/scripts/go-mutation.py",
+    "packs/tea-guard/skills/tea-guard/scripts/ts-mutation.cjs",
     "themes",
     "README.md",
     "LICENSE"

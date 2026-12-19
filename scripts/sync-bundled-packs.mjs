@@ -2,6 +2,7 @@
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { TEA_GUARD_PACK_FILES } from "./tea-guard-pack.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -43,6 +44,17 @@ function isRegularFileNoSymlink(filePath) {
   } catch {
     return false;
   }
+}
+
+function collectGuardFiles(sourceRoot) {
+  for (const rel of TEA_GUARD_PACK_FILES) {
+    const file = join(sourceRoot, rel);
+    if (!isRegularFileNoSymlink(file) || realpathSync(file) !== join(realpathSync(sourceRoot), rel)) {
+      process.stderr.write(`[sync-bundled-packs] Missing or symlinked tea-guard file: ${rel}\n`);
+      process.exit(1);
+    }
+  }
+  return [...TEA_GUARD_PACK_FILES].sort();
 }
 
 function collectPackFiles(sourceRoot, includeRulesAgents) {
@@ -102,7 +114,7 @@ function syncOnePack(spec, fromDir, check) {
     process.stderr.write(`[sync-bundled-packs] Source directory not found for ${spec.name}: ${fromDir}\n`);
     process.exit(1);
   }
-  const expectedFiles = collectPackFiles(fromDir, spec.includeRulesAgents);
+  const expectedFiles = spec.name === "tea-guard" ? collectGuardFiles(fromDir) : collectPackFiles(fromDir, spec.includeRulesAgents);
   if (expectedFiles.length === 0) {
     process.stderr.write(`[sync-bundled-packs] No pack files found for ${spec.name} in ${fromDir}\n`);
     process.exit(1);

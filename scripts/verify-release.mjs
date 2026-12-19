@@ -1,13 +1,28 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import { TEA_GUARD_PACK_FILES } from "./tea-guard-pack.mjs";
+
+const GUARD_TARBALL_FILES = TEA_GUARD_PACK_FILES.map((path) => `packs/tea-guard/${path}`);
+
+const REQUIRED_TARBALL_FILES = [
+  "dist/cli/main.js",
+  "README.md",
+  "LICENSE",
+  "packs/tea-stack/rules/AGENTS.md",
+  "packs/tea-stack/agents/code-reviewer.md",
+  "packs/tea-mcp/skills/tea-mcp/SKILL.md",
+  ...GUARD_TARBALL_FILES,
+  "themes/tea-dark.json",
+  "themes/tea-light.json",
+];
 
 const ALLOWED_TARBALL_PATTERNS = [
   /^package\.json$/,
   /^README\.md$/,
   /^LICENSE$/,
   /^dist\/.+/,
-  /^packs\/(?:tea-stack|tea-mcp|tea-guard)\/LICENSE$/,
-  /^packs\/(?:tea-stack|tea-mcp|tea-guard)\/(?:rules|skills|agents)\/.+\.md$/,
+  /^packs\/(?:tea-stack|tea-mcp)\/LICENSE$/,
+  /^packs\/(?:tea-stack|tea-mcp)\/(?:rules|skills|agents)\/.+\.md$/,
   /^themes\/tea-(?:dark|light)\.json$/,
 ];
 
@@ -41,24 +56,16 @@ function checkTarballManifest() {
   const parsed = JSON.parse(res.stdout);
   const files = (parsed?.[0]?.files ?? []).map((f) => f.path);
   const violations = files.filter(
-    (p) => !ALLOWED_TARBALL_PATTERNS.some((re) => re.test(p)) || FORBIDDEN_TARBALL_PATTERNS.some((re) => re.test(p)),
+    (p) => (!GUARD_TARBALL_FILES.includes(p) && !ALLOWED_TARBALL_PATTERNS.some((re) => re.test(p))) ||
+      FORBIDDEN_TARBALL_PATTERNS.some((re) => re.test(p)),
   );
   if (violations.length > 0) {
     process.stderr.write(`[verify-release] Forbidden files detected in npm tarball:\n${violations.map((v) => `  - ${v}`).join("\n")}\n`);
     process.exit(1);
   }
-  if (
-    !files.includes("dist/cli/main.js") ||
-    !files.includes("README.md") ||
-    !files.includes("LICENSE") ||
-    !files.includes("packs/tea-stack/rules/AGENTS.md") ||
-    !files.includes("packs/tea-stack/agents/code-reviewer.md") ||
-    !files.includes("packs/tea-mcp/skills/tea-mcp/SKILL.md") ||
-    !files.includes("packs/tea-guard/skills/tea-guard/SKILL.md") ||
-    !files.includes("themes/tea-dark.json") ||
-    !files.includes("themes/tea-light.json")
-  ) {
-    process.stderr.write("[verify-release] Expected dist/cli/main.js, README.md, LICENSE, bundled packs, and bundled themes in tarball.\n");
+  const missing = REQUIRED_TARBALL_FILES.filter((path) => !files.includes(path));
+  if (missing.length > 0) {
+    process.stderr.write(`[verify-release] Missing required files in npm tarball: ${missing.join(", ")}\n`);
     process.exit(1);
   }
   process.stdout.write(`[verify-release] Tarball OK (${files.length} files verified).\n`);

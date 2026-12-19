@@ -1,11 +1,9 @@
 ---
 name: feature-ready
-description: Use when preparing a branch for PR, QA, or release. Runs a mandatory independent readiness check covering diff hygiene, gates, risk surfaces, and a PR summary.
+description: Use when preparing a branch for PR, QA, or release.
 ---
 
 # Feature Ready
-
-Perform an independent, honest readiness check before opening a PR, handing off to QA, or merging.
 
 ## Independence Rule (Mandatory)
 
@@ -22,19 +20,20 @@ Perform an independent, honest readiness check before opening a PR, handing off 
   - Secrets, tokens, machine-specific absolute paths, or sensitive fixture data
 
 ### 2. Deterministic Gates and Runtime Check
-- Run the repository's build, test, and lint commands directly—do not report "should pass" from memory.
-- Record each command and its actual result. If a gate cannot run locally due to environment limits, mark it `Not Run` with the exact reason.
+- Run repository build, test and lint commands.
+- Record each command, result, behavior checked and material gaps. Mark unavailable gates `Not Run` with the exact reason.
 - If a repo-wide gate fails due to unrelated pre-existing debt, separate current-branch regressions from baseline failures—do not silently expand scope or skip the check.
 - For changes with a runtime surface, verify observable behavior directly; for docs-, types-, or tests-only changes, mark runtime check `N/A` with a one-line reason.
 
 ### 3. Risk Surface Check
-Verify whether the change touches any of the following, and note the safeguard if so:
+Record safeguards for affected surfaces:
 - Public APIs, exported types, serialized formats, config keys, or documented repo commands/paths in `AGENTS.md` (compatibility & doc sync)
 - Persistent storage / schema migrations (migration & executable rollback path)
 - Authentication, authorization, or sensitive data handling
 - Shared utilities or cross-module primitives (call-site audit)
 
 ### 4. Independent Review Status
+- For optional checks (including mutation tests), reuse only verified results for the same revision and scope. Flag material gaps.
 - Confirm this `feature-ready` check ran independently; for medium/high-risk or multi-file changes, also verify the caller-supplied independent `review-code` verdict and findings:
   - All `P0` blockers resolved
   - Any deferred `P1` items explicitly documented with rationale
