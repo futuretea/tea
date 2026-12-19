@@ -63,6 +63,11 @@ export interface BundledExtensionsConfig {
   teaGuard: boolean;
 }
 
+export interface PromptSuggestionConfig {
+  enabled: boolean;
+  model?: string;
+}
+
 export interface ProtectedPathRule {
   glob: string;
   reason?: string;
@@ -101,6 +106,7 @@ export interface TeaEffectiveConfig {
   teaHome: string;
   piSettings: Record<string, unknown>;
   bundledExtensions: BundledExtensionsConfig;
+  promptSuggestion: PromptSuggestionConfig;
   mounts: MountsConfig;
   guardrails: GuardrailsConfig;
   subagents: SubagentsConfig;

@@ -1,0 +1,475 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CURSOR_MARKER, getKeybindings, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { TeaPromptEditor, registerPromptEditorExtension } from "../../src/extensions/prompt-editor-ext.js";
+import { ComposerHintController, formatComposerHintLines } from "../../src/extensions/tui/composer-hints.js";
+import { renderInVirtualTerminal } from "./virtual-terminal.js";
+
+const COLOR_CODES: Record<string, string> = {
+  accent: "36",
+  borderMuted: "90",
+  warning: "33",
+  dim: "2",
+  text: "0",
+};
+
+const ANSI_THEME = {
+  fg(color: string, text: string) {
+    return `\x1b[${COLOR_CODES[color] ?? "37"}m${text}\x1b[0m`;
+  },
+  bold(text: string) {
+    return `\x1b[1m${text}\x1b[0m`;
+  },
+};
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createFakeEditor(
+  suggestion: () => string | undefined,
+  onDraftChange?: (text: string) => void,
+) {
+  let renderRequests = 0;
+  const fakeTui = {
+    terminal: { rows: 30, columns: 80 },
+    requestRender: () => { renderRequests += 1; },
+  };
+  const fakeTheme = {
+    borderColor: (s: string) => s,
+    selectList: {
+      selectedPrefix: (s: string) => s,
+      selectedText: (s: string) => s,
+      description: (s: string) => s,
+      scrollInfo: (s: string) => s,
+      noMatch: (s: string) => s,
+    },
+  };
+  const editor = new TeaPromptEditor(
+    fakeTui as never,
+    fakeTheme as never,
+    getKeybindings() as never,
+    () => ANSI_THEME,
+    onDraftChange,
+    { getVisibleSuggestion: suggestion },
+  );
+  editor.focused = true;
+  return { editor, getRenderRequests: () => renderRequests };
+}
+
+describe("TeaPromptEditor ghost text, Tab acceptance, and ComposerHintController", () => {
+  it("renders dimmed ghost suggestion on empty editor without wrapping and accepts on Tab", async () => {
+    const hints = new ComposerHintController();
+    hints.setHasSuggestion(true);
+    let currentSuggestion: string | undefined =
+      "运行 pnpm test 和 tea-guard check 验证刚才的改动并检查所有边界用例与回归情况";
+    const { editor } = createFakeEditor(() => currentSuggestion, (text) => hints.onDraftChange(text));
+
+    for (const cols of [60, 120]) {
+      const editorLines = editor.render(cols);
+      const hintLines = formatComposerHintLines(hints.getSnapshot(), cols, ANSI_THEME);
+      expect(editorLines[1]).toContain(CURSOR_MARKER);
+      const cleanLines = [...hintLines, ...editorLines].map((line) => line.replace(/\x1b_[^\x07]*\x07/g, ""));
+      const rendered = await renderInVirtualTerminal(cleanLines, { cols });
+      expect(rendered.wrappedRows).toEqual([]);
+      expect(rendered.rows[0]).toContain("Suggested next message");
+      expect(rendered.rows[0]).toContain("Tab");
+      expect(rendered.rows[0]).not.toContain("Tip:");
+      if (cols === 120) {
+        expect(rendered.rows[2]).toContain(currentSuggestion);
+      } else {
+        expect(rendered.rows[2]).toContain("…");
+      }
+    }
+
+    // Pressing Tab on empty editor fills text without submitting and updates hint back to Message
+    const onSubmit = vi.fn();
+    editor.onSubmit = onSubmit;
+    editor.handleInput("\t");
+    expect(editor.getText()).toBe(currentSuggestion);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(hints.getSnapshot().intent).toBe("prompt");
+
+    // Pressing Tab when non-empty does not overwrite user draft
+    editor.setText("custom draft");
+    currentSuggestion = "different suggestion";
+    editor.handleInput("\t");
+    expect(editor.getText()).toBe("custom draft");
+
+    // Clearing draft restores ghost suggestion until superseded
+    editor.setText("");
+    expect(hints.getSnapshot().intent).toBe("empty");
+    expect(hints.getSnapshot().hasSuggestion).toBe(true);
+    const restoredLine = stripTerminalSequences(editor.render(80)[1] ?? "");
+    expect(restoredLine).toContain("different suggestion");
+
+    // Whitespace-only draft hides Tab-accept hint while keeping neutral chrome
+    editor.setText(" ");
+    expect(hints.getSnapshot().intent).toBe("empty");
+    expect(hints.getSnapshot().hasSuggestion).toBe(false);
+
+    // Bracketed paste chunk containing Tab does not accept suggestion
+    editor.setText("");
+    editor.handleInput("\x1b[200~");
+    editor.handleInput("\t");
+    editor.handleInput("\x1b[201~");
+    expect(editor.getText()).not.toBe("different suggestion");
+  });
+});
+
+interface MockExtensionHarness {
+  emit(event: string, payload: Record<string, unknown>, ctx: ExtensionContext): void;
+  runCommand(name: string, args: string, ctx: ExtensionContext): Promise<void>;
+  usageRecords: unknown[];
+  getInstalledEditor(): TeaPromptEditor | undefined;
+}
+
+function createExtensionHarness(
+  env: NodeJS.ProcessEnv,
+  onAppendUsage?: () => void,
+): MockExtensionHarness {
+  const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }>();
+  const usageRecords: unknown[] = [];
+  let installedEditor: TeaPromptEditor | undefined;
+
+  const pi = {
+    on(event: string, handler: (e: unknown, ctx: ExtensionContext) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {};
+    },
+    registerCommand(name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }) {
+      commands.set(name, def);
+    },
+    appendUsage(record: unknown) {
+      usageRecords.push(record);
+      onAppendUsage?.();
+    },
+  } as unknown as ExtensionAPI;
+
+  registerPromptEditorExtension(pi, env);
+
+  return {
+    emit(event, payload, ctx) {
+      for (const handler of handlers.get(event) ?? []) {
+        handler(payload, ctx);
+      }
+    },
+    async runCommand(name, args, ctx) {
+      const cmd = commands.get(name);
+      if (!cmd) throw new Error(`Command not registered: ${name}`);
+      await cmd.handler(args, ctx);
+    },
+    usageRecords,
+    getInstalledEditor() {
+      return installedEditor;
+    },
+    setEditor(ed: TeaPromptEditor) {
+      installedEditor = ed;
+    },
+  } as MockExtensionHarness & { setEditor(ed: TeaPromptEditor): void };
+}
+
+function makeMockCtx(opts: {
+  cwd: string;
+  mode?: "tui" | "print";
+  hasPendingMessages?: boolean;
+  isIdle?: boolean;
+  preExistingEditor?: unknown;
+  streamSimple?: (model: unknown, context: unknown, options: { signal?: AbortSignal; reasoning?: unknown; maxRetries?: number }) => { result(): Promise<unknown> };
+  entries?: unknown[];
+  model?: { provider: string; id: string };
+  availableModels?: Array<{ provider: string; id: string }>;
+  authedProviders?: Set<string>;
+}) {
+  const notifications: Array<{ message: string; level: string }> = [];
+  let editorComponent: TeaPromptEditor | undefined;
+  let existingEditor = opts.preExistingEditor;
+  let idle = opts.isIdle ?? true;
+  let pending = opts.hasPendingMessages ?? false;
+  let leafSeq = 1;
+  let leafId = "leaf-1";
+
+  const sessionModel = opts.model ?? { provider: "openai", id: "gpt-5" };
+  const available = opts.availableModels ?? [sessionModel];
+  const authed = opts.authedProviders ?? new Set([sessionModel.provider]);
+
+  const fakeTui = { terminal: { rows: 30, columns: 80 }, requestRender: vi.fn() };
+  const fakeTheme = {
+    borderColor: (s: string) => s,
+    selectList: {
+      selectedPrefix: (s: string) => s,
+      selectedText: (s: string) => s,
+      description: (s: string) => s,
+      scrollInfo: (s: string) => s,
+      noMatch: (s: string) => s,
+    },
+  };
+
+  const ctx = {
+    mode: opts.mode ?? "tui",
+    hasUI: (opts.mode ?? "tui") === "tui",
+    cwd: opts.cwd,
+    model: sessionModel,
+    isIdle: () => idle,
+    hasPendingMessages: () => pending,
+    sessionManager: {
+      getSessionId: () => "sess-1",
+      getLeafId: () => leafId,
+      getBranch: () => opts.entries ?? [
+        { type: "message", message: { role: "user", content: "Fix the failing config test" } },
+        { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Fixed the test." }], stopReason: "stop" } },
+      ],
+    },
+    modelRegistry: {
+      getAll: () => available,
+      hasConfiguredAuth: (m: { provider: string }) => authed.has(m.provider),
+      streamSimple: opts.streamSimple ?? vi.fn(),
+    },
+    ui: {
+      theme: ANSI_THEME,
+      notify: (message: string, level = "info") => notifications.push({ message, level }),
+      setWidget: vi.fn(),
+      getEditorComponent: () => existingEditor ?? editorComponent,
+      setEditorComponent: (factory: ((...args: unknown[]) => TeaPromptEditor) | undefined) => {
+        editorComponent = factory ? factory(fakeTui, fakeTheme, getKeybindings()) : undefined;
+      },
+    },
+  } as unknown as ExtensionContext;
+
+  return {
+    ctx,
+    notifications,
+    getEditor: () => editorComponent,
+    setIdle: (v: boolean) => { idle = v; },
+    setPending: (v: boolean) => { pending = v; },
+    setLeafId: (id: string) => { leafId = id; },
+    advanceLeafId: () => {
+      leafSeq += 1;
+      leafId = `leaf-${leafSeq}`;
+    },
+  };
+}
+
+async function flushMicroAndMacroTasks(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 15));
+}
+
+describe("PromptSuggestionController lifecycle and /suggestions command", () => {
+  it("generates suggestion on settled user turn with thinking off, records usage, and supports Tab accept", async () => {
+    const teaHome = makeTempDir("tea-sug-ext-home-");
+    const cwd = makeTempDir("tea-sug-ext-cwd-");
+    const env = { TEA_HOME: teaHome };
+    const streamCalls: Array<{ model: unknown; options: { reasoning?: unknown; maxRetries?: number; signal?: AbortSignal } }> = [];
+
+    const mock = makeMockCtx({
+      cwd,
+      streamSimple: (model, _context, options) => {
+        streamCalls.push({ model, options });
+        return {
+          result: async () => ({
+            role: "assistant",
+            stopReason: "stop",
+            content: [{ type: "text", text: "Run pnpm test to verify the fix" }],
+            usage: { input: 220, output: 14, cacheRead: 0, cacheWrite: 0, totalTokens: 234, cost: { total: 0.0005 } },
+          }),
+        };
+      },
+    });
+
+    // Simulate real Pi SessionManager.appendUsage advancing leafId on every usage record.
+    const harness = createExtensionHarness(env, () => mock.advanceLeafId());
+    harness.emit("session_start", {}, mock.ctx);
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Fix the failing config test" }, mock.ctx);
+    harness.emit("agent_start", {}, mock.ctx);
+    harness.emit("agent_end", {}, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+
+    await flushMicroAndMacroTasks();
+
+    expect(streamCalls).toHaveLength(1);
+    expect(streamCalls[0]?.options.reasoning).toBeUndefined();
+    expect(streamCalls[0]?.options.maxRetries).toBe(0);
+    expect(harness.usageRecords).toHaveLength(1);
+
+    const editor = mock.getEditor();
+    expect(editor).toBeDefined();
+    editor?.handleInput("\t");
+    expect(editor?.getText()).toBe("Run pnpm test to verify the fix");
+
+    // ui_prompt_start hides visible suggestion; ui_prompt_end restores it
+    editor?.setText("");
+    harness.emit("ui_prompt_start", {}, mock.ctx);
+    editor?.handleInput("\t");
+    expect(editor?.getText()).toBe("");
+    harness.emit("ui_prompt_end", {}, mock.ctx);
+    editor?.handleInput("\t");
+    expect(editor?.getText()).toBe("Run pnpm test to verify the fix");
+  });
+
+  it("skips non-user turns, aborted turns, pending messages, and aborts in-flight generation on new input", async () => {
+    const teaHome = makeTempDir("tea-sug-skip-home-");
+    const cwd = makeTempDir("tea-sug-skip-cwd-");
+    const env = { TEA_HOME: teaHome };
+    let capturedSignal: AbortSignal | undefined;
+    let resolvePending!: (value: unknown) => void;
+    const streamSpy = vi.fn((_model, _context, options: { signal?: AbortSignal }) => {
+      capturedSignal = options.signal;
+      return {
+        result: () => new Promise((resolve) => { resolvePending = resolve; }),
+      };
+    });
+
+    const mock = makeMockCtx({ cwd, streamSimple: streamSpy });
+    // Simulate real Pi SessionManager.appendUsage advancing leafId on every usage record.
+    const harness = createExtensionHarness(env, () => mock.advanceLeafId());
+    harness.emit("session_start", {}, mock.ctx);
+
+    // Custom message turn (e.g. /goal autonomous continuation) is skipped
+    harness.emit("before_agent_start", { messageType: "custom", prompt: "" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).not.toHaveBeenCalled();
+
+    // Aborted user turn is skipped
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: true }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).not.toHaveBeenCalled();
+
+    // Start valid generation, then cancel mid-flight via input
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    harness.emit("input", { text: "next prompt" }, mock.ctx);
+    expect(capturedSignal?.aborted).toBe(true);
+    resolvePending({
+      role: "assistant",
+      stopReason: "stop",
+      content: [{ type: "text", text: "stale suggestion" }],
+    });
+    await flushMicroAndMacroTasks();
+
+    const editor = mock.getEditor();
+    editor?.handleInput("\t");
+    expect(editor?.getText()).toBe("");
+  });
+
+  it("persists /suggestions off and on to tea.local.json and fails closed on unresolved configured model", async () => {
+    const teaHome = makeTempDir("tea-sug-cmd-home-");
+    const cwd = makeTempDir("tea-sug-cmd-cwd-");
+    const env = { TEA_HOME: teaHome };
+    const streamSpy = vi.fn();
+
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ promptSuggestion: { enabled: true, model: "openai/missing-fast-model" } }),
+      "utf8",
+    );
+
+    const mock = makeMockCtx({ cwd, streamSimple: streamSpy });
+    // Simulate real Pi SessionManager.appendUsage advancing leafId on every usage record.
+    const harness = createExtensionHarness(env, () => mock.advanceLeafId());
+    harness.emit("session_start", {}, mock.ctx);
+
+    // Fail-closed: unresolved configured model does NOT fall back to session model
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Check build" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).not.toHaveBeenCalled();
+
+    await harness.runCommand("suggestions", "status", mock.ctx);
+    expect(mock.notifications.at(-1)?.level).toBe("warning");
+    expect(mock.notifications.at(-1)?.message).toContain("promptSuggestion.model");
+
+    // Toggle off persists to tea.local.json
+    await harness.runCommand("suggestions", "off", mock.ctx);
+    expect(JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8"))).toEqual({
+      promptSuggestion: { enabled: false },
+    });
+
+    await harness.runCommand("suggestions", "on", mock.ctx);
+    expect(JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8"))).toEqual({
+      promptSuggestion: { enabled: true },
+    });
+  });
+
+  it("skips non-TUI, unmounted editor, and ui_prompt_start, and prevents stale usage writes on session_tree/shutdown", async () => {
+    const teaHome = makeTempDir("tea-sug-guard-home-");
+    const cwd = makeTempDir("tea-sug-guard-cwd-");
+    const env = { TEA_HOME: teaHome };
+
+    // Non-TUI mode skips LLM calls
+    const printSpy = vi.fn();
+    const printMock = makeMockCtx({ cwd, mode: "print", streamSimple: printSpy });
+    const printHarness = createExtensionHarness(env);
+    printHarness.emit("session_start", {}, printMock.ctx);
+    printHarness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, printMock.ctx);
+    printHarness.emit("agent_settled", { aborted: false }, printMock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(printSpy).not.toHaveBeenCalled();
+
+    // Another extension owning the editor skips LLM calls
+    const occupiedSpy = vi.fn();
+    const occupiedMock = makeMockCtx({ cwd, preExistingEditor: {}, streamSimple: occupiedSpy });
+    const occupiedHarness = createExtensionHarness(env);
+    occupiedHarness.emit("session_start", {}, occupiedMock.ctx);
+    occupiedHarness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, occupiedMock.ctx);
+    occupiedHarness.emit("agent_settled", { aborted: false }, occupiedMock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(occupiedSpy).not.toHaveBeenCalled();
+
+    // Mid-flight session_tree aborts and does NOT append stale usage
+    let resolveLate!: (value: unknown) => void;
+    let capturedSignal: AbortSignal | undefined;
+    const treeMock = makeMockCtx({
+      cwd,
+      streamSimple: (_model, _context, options) => {
+        capturedSignal = options.signal;
+        return { result: () => new Promise((resolve) => { resolveLate = resolve; }) };
+      },
+    });
+    const treeHarness = createExtensionHarness(env, () => treeMock.advanceLeafId());
+    treeHarness.emit("session_start", {}, treeMock.ctx);
+    treeHarness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, treeMock.ctx);
+    treeHarness.emit("agent_settled", { aborted: false }, treeMock.ctx);
+    await flushMicroAndMacroTasks();
+
+    treeMock.setLeafId("other-branch-leaf");
+    treeHarness.emit("session_tree", {}, treeMock.ctx);
+    expect(capturedSignal?.aborted).toBe(true);
+    resolveLate({
+      role: "assistant",
+      stopReason: "stop",
+      content: [{ type: "text", text: "Stale branch suggestion" }],
+      usage: { input: 100, output: 10, totalTokens: 110, cost: { total: 0.001 } },
+    });
+    await flushMicroAndMacroTasks();
+    expect(treeHarness.usageRecords).toHaveLength(0);
+
+    // session_shutdown clears state cleanly for /reload
+    treeHarness.emit("session_shutdown", {}, treeMock.ctx);
+    const editor = treeMock.getEditor();
+    editor?.handleInput("\t");
+    expect(editor?.getText()).toBe("");
+  });
+});

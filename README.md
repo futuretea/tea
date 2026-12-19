@@ -78,6 +78,7 @@ tea
 | `/gate [run\|status\|bypass --once "<reason>" [--trigger pre_commit\|before_settle]\|bypass clear]` | Run external gates or issue/clear a single-use audited bypass |
 | `/footer [on\|off\|status]` | Toggle Tea's theme-native TUI footer (live `tok/s`, context bar, persisted across `/reload`) |
 | `/tools [compact\|verbose\|status]` | Toggle compact 1–2 line tool previews (`edit`/`write`/`grep`/`find`/`ls`/`bash`/MCP; default: `compact`, `Ctrl+O` or errors expand) |
+| `/suggestions [on\|off\|status]` | Toggle or inspect next-message ghost-text input suggestions (`Tab` accepts on empty prompt; saved to `tea.local.json`) |
 | `/clear` | Start a new session (alias for Pi `/new`) |
 | `/effort [<level> \| status]` | Switch main-session reasoning effort (interactive picker or direct level; alias for Pi `/thinking`) |
 | `/subagent [@<agent>] <prompt> \| resume <id> <prompt> \| history [id] \| list \| help` | Run, resume, or inspect isolated subagents in the current session |
@@ -107,7 +108,7 @@ Configuration layers merge in ascending priority:
 4. **Repository layer**: `<repo>/.tea/config.json` (evaluated strictly in-memory per `(teaHome, cwd)` and never synced into `<TEA_HOME>/settings.json`).
 
 Security sanitization on Layer 4 (`<repo>/.tea/config.json`):
-- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
+- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `promptSuggestion`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
 - Repository `gates[]` and `protectedPaths[]` are strictly monotonic: they cannot disable or weaken higher-trust rules declared in Layers 1–3. Any new or command-modified repository gate is flagged `requiresTrust: true` and blocked until the project path is trusted via `tea trust approve` (or Pi's project trust prompt).
 
 ## Public Extension Contracts
@@ -137,6 +138,10 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
     "teaMcp": true,
     "teaGuard": true
   },
+  "promptSuggestion": {
+    "enabled": true,
+    "model": "provider/optional-fast-model"
+  },
   "guardrails": {
     "redactToolOutput": false,
     "staleWriteCheck": "off",
@@ -162,6 +167,7 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
 - `mounts.ignoreUserAgentsSkills` (Layer 2–3, default `false`): opt in to exclude Pi's automatic discovery of shared `~/.agents/skills/*` (writes `"!**/.agents/skills/**"` into `<TEA_HOME>/settings.json`, and removes it when turned back off) while keeping `<TEA_HOME>/skills/*`, project `.agents/skills/*`, and bundled/explicitly mounted skills active. By default (`false`), `~/.agents/skills/*` remains enabled and bundled pack skills automatically yield on name conflicts with zero `[Skill warnings]`.
 - `mountsAppend` (Layer 3 `tea.local.json`): deduplicated append onto Layer 2 `mounts` arrays (`rules`, `skills`, `agents`, `packs`, `skillTiers`) without replacing them.
 - `bundledExtensions` (Layer 2–3): toggle bundled extensions/packs (all default `true`) — `plan` (`/plan`), `goal` (`/goal`), `teaStack` (vendored [`futuretea/tea-stack`](https://github.com/futuretea/tea-stack) rules/skills + `code-reviewer[readonly-shell]`), `teaMcp` (bundled `tea-mcp` CLI + `tea-mcp` skill), and `teaGuard` (bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate). Set any key to `false` to opt out cleanly.
+- `promptSuggestion` (Layer 2–3): next-message ghost-text input suggestions shown in the empty TUI composer after settled user turns (`enabled` defaults to `true`; `Tab` fills the editor without sending; `/suggestions [on|off|status]` persists toggles to `tea.local.json`). Uses the active session model with thinking disabled by default, or an optional `promptSuggestion.model` override (fail-closed if unresolved/unauthenticated, never silently falling back to the main model).
 - `always` (default): injected into system prompt and invocable via `/skill:<name>`.
 - `manual`: hidden from `<available_skills>` (`disableModelInvocation = true`) while keeping `/skill:<name>` available.
 - `disabled`: excluded from discovery/prompt and blocked on `/skill:<name>`.

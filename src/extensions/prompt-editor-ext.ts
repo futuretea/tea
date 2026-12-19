@@ -1,4 +1,5 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type MarkdownTransformer } from "@earendil-works/pi-coding-agent";
+import { getKeybindings } from "@earendil-works/pi-tui";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
 import {
   SKILL_INVOCATION_MESSAGE_TYPE,
@@ -15,6 +16,12 @@ import {
   classifyComposerIntent,
   resolveComposerChrome,
 } from "./tui/composer-hints.js";
+import {
+  PromptSuggestionController,
+  type PromptSuggestionEditorBridge,
+  formatGhostPlaceholderLine,
+  registerSuggestionsCommand,
+} from "./tui/prompt-suggestion-controller.js";
 import { makeCachedLinesComponent } from "../core/subagent-render.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
 
@@ -169,6 +176,9 @@ type MouseEventResult = ReturnType<CustomEditor["handleMouse"]>;
 export class TeaPromptEditor extends CustomEditor {
   private readonly getUiTheme: () => PromptUiTheme | undefined;
   private readonly onDraftChange?: (text: string) => void;
+  private readonly suggestionBridge?: PromptSuggestionEditorBridge;
+  private readonly editorKeybindings: CustomEditorConstructorArgs[2];
+  private inBracketedPaste = false;
   private outerWidth = 0;
   private lastHiddenTop = 0;
   private lastBottomBorder = "";
@@ -179,10 +189,17 @@ export class TeaPromptEditor extends CustomEditor {
     keybindings: CustomEditorConstructorArgs[2],
     getUiTheme: () => PromptUiTheme | undefined,
     onDraftChange?: (text: string) => void,
+    suggestionBridge?: PromptSuggestionEditorBridge,
   ) {
     super(tui, editorTheme, keybindings, { embedWorkingStatus: false });
+    this.editorKeybindings = keybindings;
     this.getUiTheme = getUiTheme;
     this.onDraftChange = onDraftChange;
+    this.suggestionBridge = suggestionBridge;
+  }
+
+  requestRender(): void {
+    this.tui.requestRender();
   }
 
   private resolveCurrentChrome() {
@@ -248,22 +265,59 @@ export class TeaPromptEditor extends CustomEditor {
     this.onDraftChange?.(this.getText());
   }
 
+  private isTabInput(data: string): boolean {
+    if (typeof this.editorKeybindings?.matches === "function") {
+      return this.editorKeybindings.matches(data, "tui.input.tab");
+    }
+    return getKeybindings().matches(data, "tui.input.tab");
+  }
+
   override handleInput(data: string): void {
+    const startsPaste = data.includes("\x1b[200~");
+    const endsPaste = data.includes("\x1b[201~");
+    const insidePaste = this.inBracketedPaste || startsPaste;
+    if (startsPaste && !endsPaste) this.inBracketedPaste = true;
+    else if (endsPaste) this.inBracketedPaste = false;
+
+    if (
+      !insidePaste &&
+      this.getText().length === 0 &&
+      !this.isShowingAutocomplete() &&
+      this.isTabInput(data)
+    ) {
+      const suggestion = this.suggestionBridge?.getVisibleSuggestion();
+      if (suggestion) {
+        this.setText(suggestion);
+        this.tui.requestRender();
+        return;
+      }
+    }
     super.handleInput(data);
     this.onDraftChange?.(this.getText());
+  }
+
+  private resolveActiveGhostSuggestion(): string | undefined {
+    if (this.lastHiddenTop !== 0 || this.getText().length > 0 || this.isShowingAutocomplete()) return undefined;
+    return this.suggestionBridge?.getVisibleSuggestion();
   }
 
   override render(width: number): string[] {
     const gutterWidth = this.resolveGutterWidth(width);
     if (gutterWidth === 0) {
       this.outerWidth = 0;
-      return super.render(width);
+      const lines = super.render(width);
+      const ghost = this.resolveActiveGhostSuggestion();
+      if (ghost && lines.length >= 2) {
+        lines[1] = formatGhostPlaceholderLine(ghost, width, this.getPaddingX(), this.focused, this.getUiTheme());
+      }
+      return lines;
     }
 
     this.outerWidth = width;
     this.lastHiddenTop = 0;
     this.lastBottomBorder = "";
-    const lines = super.render(width - gutterWidth);
+    const innerWidth = width - gutterWidth;
+    const lines = super.render(innerWidth);
     this.outerWidth = 0;
 
     const bottomIdx =
@@ -272,10 +326,16 @@ export class TeaPromptEditor extends CustomEditor {
         : lines.length - 1;
     const promptPrefix = this.buildPromptPrefix(gutterWidth);
     const blankPrefix = " ".repeat(gutterWidth);
+    const ghost = this.resolveActiveGhostSuggestion();
 
     return lines.map((line, idx) => {
       if (idx === 0 || idx === bottomIdx) return line;
-      if (idx === 1 && this.lastHiddenTop === 0) return `${promptPrefix}${line}`;
+      if (idx === 1 && this.lastHiddenTop === 0) {
+        const content = ghost
+          ? formatGhostPlaceholderLine(ghost, innerWidth, this.getPaddingX(), this.focused, this.getUiTheme())
+          : line;
+        return `${promptPrefix}${content}`;
+      }
       return `${blankPrefix}${line}`;
     });
   }
@@ -297,25 +357,74 @@ interface UiWithEditor {
   getEditorComponent?: () => unknown;
 }
 
-function installPromptEditor(ctx: ExtensionContext, hints: ComposerHintController): boolean {
+function installPromptEditor(
+  ctx: ExtensionContext,
+  hints: ComposerHintController,
+  suggestions: PromptSuggestionController,
+  onEditorCreated: (editor: TeaPromptEditor) => void,
+): boolean {
   if (!isInteractiveTuiMode(ctx)) return false;
   const ui = ctx.ui as unknown as UiWithEditor;
   if (typeof ui.setEditorComponent !== "function") return false;
   if (typeof ui.getEditorComponent === "function" && ui.getEditorComponent() !== undefined) return false;
-  ui.setEditorComponent((tui, editorTheme, keybindings) =>
-    new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text) => hints.onDraftChange(text)),
-  );
+  ui.setEditorComponent((tui, editorTheme, keybindings) => {
+    const editor = new TeaPromptEditor(
+      tui,
+      editorTheme,
+      keybindings,
+      () => ui.theme,
+      (text) => hints.onDraftChange(text),
+      suggestions,
+    );
+    onEditorCreated(editor);
+    return editor;
+  });
   return true;
 }
 
-export function registerPromptEditorExtension(pi: ExtensionAPI): void {
+export function registerPromptEditorExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   const hints = new ComposerHintController();
+  let activeEditor: TeaPromptEditor | undefined;
+  const suggestions = new PromptSuggestionController(
+    pi,
+    env,
+    (visible) => {
+      hints.setHasSuggestion(visible);
+      activeEditor?.requestRender();
+    },
+    () => activeEditor !== undefined,
+  );
+  registerSuggestionsCommand(pi, suggestions, env);
   pi.on("session_start", (_event, ctx) => {
-    if (installPromptEditor(ctx, hints)) hints.mount(ctx);
+    suggestions.onSessionStart();
+    if (installPromptEditor(ctx, hints, suggestions, (editor) => { activeEditor = editor; })) {
+      hints.mount(ctx);
+    }
   });
-  pi.on("agent_start", () => hints.setWorking(true));
-  pi.on("agent_end", () => hints.setWorking(false));
-  pi.on("session_shutdown", (_event, ctx) => hints.dispose(ctx));
+  pi.on("session_tree", () => suggestions.onSessionTree());
+  pi.on("ui_prompt_start", () => suggestions.onUiPromptStart());
+  pi.on("ui_prompt_end", () => suggestions.onUiPromptEnd());
+  pi.on("input", () => {
+    suggestions.onInput();
+    return { action: "continue" as const };
+  });
+  pi.on("before_agent_start", (event) => {
+    suggestions.onBeforeAgentStart(event as { messageType?: string; prompt?: string });
+  });
+  pi.on("agent_start", () => {
+    hints.setWorking(true);
+    suggestions.onAgentStart();
+  });
+  pi.on("agent_end", () => {
+    hints.setWorking(false);
+    suggestions.onAgentEnd();
+  });
+  pi.on("agent_settled", (event, ctx) => suggestions.onAgentSettled(event, ctx));
+  pi.on("session_shutdown", (_event, ctx) => {
+    activeEditor = undefined;
+    suggestions.onSessionShutdown();
+    hints.dispose(ctx);
+  });
 }
 
 function renderTurnHeaderEntry(

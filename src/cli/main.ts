@@ -24,6 +24,7 @@ const TEA_MAIN_HELP = [
   "  /gate [run|status|bypass ...]           Run external gates or manage audited bypass",
   "  /footer [on|off|status]                 Toggle custom TUI footer (tok/s & context bar)",
   "  /tools [compact|verbose|status]         Toggle compact tool output previews (default: compact)",
+  "  /suggestions [on|off|status]            Toggle next-message ghost-text input suggestions",
   "  /clear                                  Start a new session (alias for /new)",
   "  /effort [<level>|status]                Switch main session reasoning effort (alias for /thinking)",
   "  /subagent [history|resume|list|help]    Inspect, resume, or run isolated subagents",

@@ -22,6 +22,7 @@ import {
 } from "./config-schema.js";
 import { applyBundledPacks, mergeBundledExtensions, syncUserAgentsSkillsIsolation } from "./config/bundled-packs.js";
 import { syncDefaultTeaTheme } from "./config/bundled-themes.js";
+import { mergePromptSuggestionConfig } from "./config/prompt-suggestion-config.js";
 import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicWx } from "./fs-atomic.js";
 
 export * from "./config-schema.js";
@@ -408,6 +409,7 @@ function mergeGlobalLayer(
 ): void {
   mergeGlobalPiSettings(effective.piSettings, raw.piSettings, warnings, layer);
   mergeBundledExtensions(effective.bundledExtensions, raw.bundledExtensions);
+  mergePromptSuggestionConfig(effective.promptSuggestion, raw.promptSuggestion);
   mergeMounts(effective.mounts, raw.mounts);
   mergeMountsAppend(effective.mounts, raw.mountsAppend);
   mergeSubagents(effective.subagents, raw.subagents, warnings, explicitCapabilityProfiles);
@@ -516,16 +518,9 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     teaHome,
     piSettings: {},
     bundledExtensions: { plan: true, goal: true, teaStack: true, teaMcp: true, teaGuard: true },
+    promptSuggestion: { enabled: true },
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET } },
-    guardrails: {
-      readonly: false,
-      gitWriteAuth: true,
-      secretDrop: true,
-      redactToolOutput: false,
-      staleWriteCheck: "off",
-      runawayGuard: { enabled: false, threshold: 3 },
-      protectedPaths: [],
-    },
+    guardrails: { readonly: false, gitWriteAuth: true, secretDrop: true, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [] },
     subagents: { defaultCapability: "readonly", profiles: {} },
     gates: [{ ...DEFAULT_TEA_GUARD_GATE, command: [...DEFAULT_TEA_GUARD_GATE.command], triggers: [...DEFAULT_TEA_GUARD_GATE.triggers] }],
   };
