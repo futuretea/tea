@@ -12,7 +12,7 @@ Diagnose bugs, unexpected behavior, and failing tests systematically. **Never gu
 ### 1. Lock Down Symptoms and Minimal Reproduction
 - Record the exact input/steps, expected behavior, and actual behavior (including full error messages or stack traces).
 - Check the full affected scope—not just the first failing instance—so you can tell a single-object anomaly from a shared/global state bug.
-- Reproduce the reported failure on the original version with a minimal test or command. Confirm the expected behavior independently. If blocked, report the missing trigger or environment before editing production code.
+- Reproduce the reported failure on the unmodified code with a minimal test or command. Confirm the expected behavior independently. If blocked, report the missing trigger or environment before editing production code.
 
 ### 2. Form Falsifiable Hypotheses
 - Based on observations and code reading, list **2–3 plausible root causes** covering competing branches.

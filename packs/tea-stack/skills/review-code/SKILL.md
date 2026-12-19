@@ -19,7 +19,7 @@ description: Use when reviewing a diff, PR, or critical change. Independent P0/P
 4. **Scope & Restraint**: Unrelated edits, speculative abstractions, complexity shifted to callers/ops, or choices justified only by derived tests/comments (check skipping, deferring, or switching).
 5. **Verification Quality**: Check missing cases, weakened assertions, causes and side effects. Would a missing guard or false rejection pass? Keep existing tests. Drop new tests only for discarded choices.
 
-Try the smallest counterexample first. Only if a critical assertion remains in doubt, consider targeted mutation testing in a trusted, authorized, isolated job. Look for a matching mutation guide in installed skills or use project tools. In read-only mode, reuse only verified results for the same revision and scope. Check survivors against the contract.
+Try the smallest counterexample first. Only if a critical assertion remains in doubt, consider targeted mutation testing in a trusted, authorized, isolated job. Look for a matching mutation guide in installed skills or use project tools. In read-only mode, reuse only verified results for the same revision and scope, or note the gap under *Unverified Scope / Assumptions*. Check survivors against the contract.
 
 ## Severity Rubric
 

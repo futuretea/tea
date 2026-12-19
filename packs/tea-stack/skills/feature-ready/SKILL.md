@@ -1,6 +1,6 @@
 ---
 name: feature-ready
-description: Use when preparing a branch for PR, QA, or release.
+description: Use when preparing a branch for PR, QA, or release. Independent readiness check covering diff hygiene, gates, risk surfaces, and PR summary.
 ---
 
 # Feature Ready
@@ -45,10 +45,11 @@ Record safeguards for affected surfaces:
 ## Readiness Verdict: <Ready | Ready with Caveats | Not Ready>
 
 ### 1. Verification Gates
-- Build: <Pass / Fail / Not Run> (`<command>`)
-- Test: <Pass / Fail / Not Run> (`<command>` — summary)
-- Lint: <Pass / Fail / Not Run> (`<command>`)
+- Build: <Pass / Fail / Not Run> (`<command>` — behavior checked / gaps)
+- Test: <Pass / Fail / Not Run> (`<command>` — behavior checked / gaps)
+- Lint: <Pass / Fail / Not Run> (`<command>` — scope / gaps)
 - Runtime: <Pass / Fail / Not Run / N/A> (`<observation or skip reason>`)
+- Optional checks: <Reused (rev & scope) / None> (`<summary or gaps>`)
 
 ### 2. Blockers and Caveats
 - Blockers (required if Not Ready): ...
