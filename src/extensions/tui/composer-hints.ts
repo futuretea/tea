@@ -30,6 +30,7 @@ export const COMPOSER_IDLE_TIPS: readonly string[] = [
   "Tip: /footer detailed shows token usage, cache hit rate, and cost",
   "Tip: /readonly enables read-only guardrail mode for safe exploration",
   "Tip: /subagent runs isolated role-capable subagents",
+  "Tip: /wf opens the workflow dashboard to run, create, or track TWL workflows",
   "Tip: /plan drafts a structured plan before editing files",
   "Tip: /theme switches between tea-dark and tea-light",
 ];

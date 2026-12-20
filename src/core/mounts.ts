@@ -39,6 +39,7 @@ export interface ExpandedMountSources {
   agents: string[];
   prompts: string[];
   themes: string[];
+  workflows: string[];
   packsCount: number;
   warnings: string[];
 }
@@ -52,6 +53,7 @@ export interface ResolvedMounts {
   };
   promptPaths: string[];
   themePaths: string[];
+  workflowDirs: string[];
   packsCount: number;
   budget: SkillBudgetReport;
   nameLists: Map<string, Set<string>>;
@@ -264,6 +266,7 @@ interface PackInspection {
   agentsDir?: string;
   promptsDir?: string;
   themesDir?: string;
+  workflowsDir?: string;
 }
 
 function inspectPackDir(realPack: string): PackInspection | null {
@@ -272,8 +275,21 @@ function inspectPackDir(realPack: string): PackInspection | null {
   const agentsDir = isExistingDir(join(realPack, "agents")) ? join(realPack, "agents") : undefined;
   const promptsDir = isExistingDir(join(realPack, "prompts")) ? join(realPack, "prompts") : undefined;
   const themesDir = isExistingDir(join(realPack, "themes")) ? join(realPack, "themes") : undefined;
-  if (rules.length === 0 && !skillsDir && !agentsDir && !promptsDir && !themesDir) return null;
-  return { rules, skillsDir, agentsDir, promptsDir, themesDir };
+  const workflowsDir = isExistingDir(join(realPack, "workflows")) ? join(realPack, "workflows") : undefined;
+  if (rules.length === 0 && !skillsDir && !agentsDir && !promptsDir && !themesDir && !workflowsDir) return null;
+  return { rules, skillsDir, agentsDir, promptsDir, themesDir, workflowsDir };
+}
+
+function appendInspectedPack(
+  inspected: PackInspection,
+  buckets: { rules: string[]; skills: string[]; agents: string[]; prompts: string[]; themes: string[]; workflows: string[] },
+): void {
+  buckets.rules.push(...inspected.rules);
+  if (inspected.skillsDir) buckets.skills.push(inspected.skillsDir);
+  if (inspected.agentsDir) buckets.agents.push(inspected.agentsDir);
+  if (inspected.promptsDir) buckets.prompts.push(inspected.promptsDir);
+  if (inspected.themesDir) buckets.themes.push(inspected.themesDir);
+  if (inspected.workflowsDir) buckets.workflows.push(inspected.workflowsDir);
 }
 
 export function expandMountPacks(
@@ -281,11 +297,7 @@ export function expandMountPacks(
   cwd: string,
   homeDir = homedir(),
 ): ExpandedMountSources {
-  const packRules: string[] = [];
-  const packSkills: string[] = [];
-  const packAgents: string[] = [];
-  const packPrompts: string[] = [];
-  const packThemes: string[] = [];
+  const buckets = { rules: [] as string[], skills: [] as string[], agents: [] as string[], prompts: [] as string[], themes: [] as string[], workflows: [] as string[] };
   const warnings: string[] = [];
   const seenPacks = new Set<string>();
   let packsCount = 0;
@@ -308,23 +320,20 @@ export function expandMountPacks(
 
     const inspected = inspectPackDir(realPack);
     if (!inspected) {
-      warnings.push(`Mounted pack directory contains no rules/*.md, skills/, agents/, prompts/, or themes/: ${resolved}`);
+      warnings.push(`Mounted pack directory contains no rules/*.md, skills/, agents/, prompts/, themes/, or workflows/: ${resolved}`);
       continue;
     }
     packsCount += 1;
-    packRules.push(...inspected.rules);
-    if (inspected.skillsDir) packSkills.push(inspected.skillsDir);
-    if (inspected.agentsDir) packAgents.push(inspected.agentsDir);
-    if (inspected.promptsDir) packPrompts.push(inspected.promptsDir);
-    if (inspected.themesDir) packThemes.push(inspected.themesDir);
+    appendInspectedPack(inspected, buckets);
   }
 
   return {
-    rules: [...packRules, ...mounts.rules],
-    skills: [...mounts.skills, ...packSkills],
-    agents: [...(mounts.agents ?? []), ...packAgents],
-    prompts: packPrompts,
-    themes: packThemes,
+    rules: [...buckets.rules, ...mounts.rules],
+    skills: [...mounts.skills, ...buckets.skills],
+    agents: [...(mounts.agents ?? []), ...buckets.agents],
+    prompts: buckets.prompts,
+    themes: buckets.themes,
+    workflows: buckets.workflows,
     packsCount,
     warnings,
   };
@@ -467,6 +476,7 @@ export function resolveExternalMounts(
     skills,
     promptPaths: expanded.prompts,
     themePaths: expanded.themes,
+    workflowDirs: expanded.workflows,
     packsCount: expanded.packsCount,
     budget,
     nameLists,

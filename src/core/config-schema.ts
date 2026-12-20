@@ -61,6 +61,7 @@ export interface BundledExtensionsConfig {
   teaStack: boolean;
   teaMcp: boolean;
   teaGuard: boolean;
+  teaWorkflow: boolean;
 }
 
 export interface PromptSuggestionConfig {
@@ -85,6 +86,7 @@ export interface GuardrailsConfig {
   readonly: boolean;
   gitWriteAuth: boolean;
   secretDrop: boolean;
+  protectWorkflowState?: boolean;
   redactToolOutput?: boolean;
   staleWriteCheck?: StaleWriteCheckMode;
   runawayGuard?: RunawayGuardConfig;

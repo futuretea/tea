@@ -11,12 +11,14 @@ import {
   parseCommandHead,
   splitShellSegments,
 } from "./protected-paths.js";
+import { evaluateWorkflowStateGuard } from "./workflow/run-guard.js";
 
 export { matchesProtectedPath };
 
 export interface GuardrailState {
   readonlyModeEnabled: boolean;
   gitWriteAuthorizedOnce: boolean;
+  activeWorkflowRunPaths?: readonly string[];
 }
 
 export interface ToolCallGuardInput {
@@ -378,9 +380,14 @@ export function evaluateToolCallGuardrail(
   state: GuardrailState,
 ): GuardrailDecision {
   const readonlyActive = state.readonlyModeEnabled || config.readonly;
+  const workflowGuardDecision =
+    config.protectWorkflowState !== false
+      ? evaluateWorkflowStateGuard(call, state.activeWorkflowRunPaths ?? [])
+      : null;
   return (
     evaluateReadonlyGuard(call, readonlyActive) ??
     evaluateProtectedPathsGuard(call, config.protectedPaths ?? []) ??
+    workflowGuardDecision ??
     evaluateSecretDropGuard(call.toolName, call.input, config.secretDrop) ??
     evaluateGitWriteAuthGuard(call.toolName, call.input, config, state) ?? { action: "allow" }
   );

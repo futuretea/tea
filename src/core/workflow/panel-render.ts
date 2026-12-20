@@ -1,0 +1,230 @@
+import { alignRowWithDroppableHint } from "../subagent-render.js";
+import { type ActionHintItem, formatActionHintItems } from "../tui/action-hint.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
+import type { DiscoveredWorkflow, WorkflowSource } from "./catalog.js";
+import { formatWorkflowNodeGlyph, renderWorkflowNodeRail } from "./run-render.js";
+import type { WorkflowNodeSnapshot, WorkflowRunSnapshot } from "./run-snapshot.js";
+
+export type WorkflowPanelTab = "run" | "catalog";
+
+export type WorkflowCatalogRow =
+  | { readonly kind: "workflow"; readonly entry: DiscoveredWorkflow }
+  | { readonly kind: "discovered_run"; readonly run: WorkflowRunSnapshot };
+
+function sanitizeSingleLine(text: string): string {
+  return text.replace(/[\r\n\t]+/g, " ");
+}
+
+function sourceBadgeColor(source: WorkflowSource): "accent" | "success" | "warning" | "dim" {
+  if (source === "project") return "accent";
+  if (source === "user") return "success";
+  if (source === "pack") return "warning";
+  return "dim";
+}
+
+function statusBadge(snapshot: WorkflowRunSnapshot, theme: FooterThemeAdapter): string {
+  if (snapshot.status === "blocked") return theme.bold(theme.fg("error", "BLOCKED"));
+  if (snapshot.status === "completed") return theme.bold(theme.fg("success", "COMPLETED"));
+  if (snapshot.status === "stopped") return theme.fg("dim", "STOPPED");
+  if (snapshot.pendingDecisions.length > 0) return theme.bold(theme.fg("warning", "DECISION"));
+  return theme.bold(theme.fg("accent", "ACTIVE"));
+}
+
+function formatNodeRow(node: WorkflowNodeSnapshot, innerWidth: number, theme: FooterThemeAdapter): string {
+  const { glyph } = formatWorkflowNodeGlyph(node.status, theme);
+  const nameText = node.status === "running" ? theme.bold(theme.fg("text", node.nodeId)) : theme.fg("text", node.nodeId);
+  const modeTag = node.executionMode === "delegated"
+    ? node.readonly ? "delegated·ro" : "delegated"
+    : "coord";
+  const skillPart = node.skill ? `:${sanitizeSingleLine(node.skill)}` : "";
+  const visitsPart = node.maxVisits !== undefined ? `${node.visits}/${node.maxVisits}` : `${node.visits}`;
+  const execPart = node.lastExecutor ? `  ${theme.fg("dim", `@${sanitizeSingleLine(node.lastExecutor)}`)}` : "";
+  const left = `  ${glyph} ${nameText}  ${theme.fg("muted", `[${modeTag}${skillPart}]`)}  ${theme.fg("dim", `${node.status} · visits ${visitsPart}`)}${execPart}`;
+  return truncateAnsiToWidth(left, innerWidth);
+}
+
+export function renderWorkflowPanelHeader(args: {
+  tab: WorkflowPanelTab;
+  hasActiveRun: boolean;
+  catalogCount: number;
+  width: number;
+  theme: FooterThemeAdapter;
+}): string {
+  const { tab, hasActiveRun, catalogCount, width, theme } = args;
+  const brand = ` ${theme.bold(theme.fg("accent", "▸ Workflows"))}`;
+  const runPill = tab === "run"
+    ? theme.bold(theme.fg("accent", "[Active Run]"))
+    : theme.fg(hasActiveRun ? "muted" : "dim", "Active Run");
+  const catPill = tab === "catalog"
+    ? theme.bold(theme.fg("accent", `[Catalog (${catalogCount})]`))
+    : theme.fg("muted", `Catalog (${catalogCount})`);
+  const left = `${brand}   ${runPill}  ${catPill}`;
+  const right = theme.fg("dim", "Tab switch · Esc close ");
+  return alignRowWithDroppableHint(left, right, width);
+}
+
+export function renderWorkflowRunTabLines(
+  snapshot: WorkflowRunSnapshot | null,
+  innerWidth: number,
+  theme: FooterThemeAdapter,
+): string[] {
+  if (!snapshot) {
+    return [
+      "",
+      truncateAnsiToWidth(`  ${theme.fg("muted", "No active workflow run tracked in this session.")}`, innerWidth),
+      truncateAnsiToWidth(`  ${theme.fg("dim", "Press Tab to browse the Catalog and run or create a workflow.")}`, innerWidth),
+    ];
+  }
+  const sep = theme.fg("dim", " · ");
+  const budgetText = snapshot.budget.limit !== undefined
+    ? `budget ${snapshot.budget.used}/${snapshot.budget.limit}`
+    : `budget ${snapshot.budget.used}`;
+  const lines: string[] = [
+    truncateAnsiToWidth(
+      `  ${theme.bold(theme.fg("text", snapshot.workflowId))} ${theme.fg("dim", `(${snapshot.runId})`)}${sep}${statusBadge(snapshot, theme)}${sep}${theme.fg("dim", `rev ${snapshot.revision}`)}${sep}${theme.fg("muted", budgetText)}`,
+      innerWidth,
+    ),
+  ];
+
+  const rail = renderWorkflowNodeRail(snapshot.nodes, theme, 8);
+  if (rail) lines.push(truncateAnsiToWidth(`  ${rail}`, innerWidth));
+
+  lines.push("");
+  lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `Nodes (${snapshot.nodeStats.done}/${snapshot.nodeStats.total} done)`)}`, innerWidth));
+  for (const node of snapshot.nodes) {
+    lines.push(formatNodeRow(node, innerWidth, theme));
+  }
+
+  if (snapshot.pendingDecisions.length > 0) {
+    lines.push("");
+    lines.push(truncateAnsiToWidth(`  ${theme.bold(theme.fg("warning", "Pending Decision"))}`, innerWidth));
+    for (const d of snapshot.pendingDecisions) {
+      lines.push(truncateAnsiToWidth(`  ${theme.fg("warning", "◐")} ${theme.fg("text", `${d.id} (${d.nodeId})`)}: ${theme.fg("muted", sanitizeSingleLine(d.promptPreview || "(no prompt)"))}`, innerWidth));
+    }
+  } else if (snapshot.status === "blocked") {
+    lines.push("");
+    lines.push(truncateAnsiToWidth(`  ${theme.bold(theme.fg("error", "Blocked"))}: ${theme.fg("text", sanitizeSingleLine(snapshot.blockReason ?? "workflow blocked"))}`, innerWidth));
+  }
+
+  lines.push("");
+  lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `Run file: ${snapshot.runPath}`)}`, innerWidth));
+  return lines;
+}
+
+export function buildWorkflowCatalogRows(
+  catalog: readonly DiscoveredWorkflow[],
+  discoveredRuns: readonly WorkflowRunSnapshot[],
+  activeRunPath: string | null,
+): WorkflowCatalogRow[] {
+  const rows: WorkflowCatalogRow[] = catalog.map((entry) => ({ kind: "workflow", entry }));
+  for (const run of discoveredRuns) {
+    if (activeRunPath && run.runPath === activeRunPath) continue;
+    rows.push({ kind: "discovered_run", run });
+  }
+  return rows;
+}
+
+function renderCatalogRowLine(
+  row: WorkflowCatalogRow,
+  selected: boolean,
+  innerWidth: number,
+  theme: FooterThemeAdapter,
+): string {
+  const cursor = selected ? theme.bold(theme.fg("accent", "▸")) : " ";
+  if (row.kind === "workflow") {
+    const badge = theme.fg(sourceBadgeColor(row.entry.source), `[${row.entry.source}]`);
+    const name = selected ? theme.bold(theme.fg("text", row.entry.name)) : theme.fg("text", row.entry.name);
+    const desc = theme.fg("dim", ` — ${sanitizeSingleLine(row.entry.description)}`);
+    return truncateAnsiToWidth(` ${cursor} ${name} ${badge}${desc}`, innerWidth);
+  }
+  const badge = theme.fg("warning", `[run:${row.run.status}]`);
+  const title = selected ? theme.bold(theme.fg("text", `${row.run.workflowId}/${row.run.runId}`)) : theme.fg("text", `${row.run.workflowId}/${row.run.runId}`);
+  const prog = theme.fg("dim", ` (${row.run.nodeStats.done}/${row.run.nodeStats.total} done · attach)`);
+  return truncateAnsiToWidth(` ${cursor} ${title} ${badge}${prog}`, innerWidth);
+}
+
+export function renderWorkflowCatalogSection(args: {
+  rows: readonly WorkflowCatalogRow[];
+  selectedIndex: number;
+  maxListRows: number;
+  innerWidth: number;
+  theme: FooterThemeAdapter;
+}): string[] {
+  const { rows, selectedIndex, maxListRows, innerWidth, theme } = args;
+  if (rows.length === 0) {
+    return [truncateAnsiToWidth(`  ${theme.fg("dim", "No workflows found. Press n to create one.")}`, innerWidth)];
+  }
+  const totalBudget = Math.max(1, maxListRows);
+  const paginated = rows.length > totalBudget && totalBudget > 1;
+  const windowSize = paginated ? totalBudget - 1 : totalBudget;
+  const start = Math.max(0, Math.min(selectedIndex - Math.floor(windowSize / 2), rows.length - windowSize));
+  const end = Math.min(rows.length, start + windowSize);
+  const out: string[] = [];
+  for (let i = start; i < end; i += 1) {
+    out.push(renderCatalogRowLine(rows[i]!, i === selectedIndex, innerWidth, theme));
+  }
+  if (paginated) {
+    out.push(truncateAnsiToWidth(`  ${theme.fg("dim", `Showing ${start + 1}-${end} of ${rows.length} (↑/↓ to move)`)}`, innerWidth));
+  }
+  return out;
+}
+
+export function renderWorkflowPreviewLines(args: {
+  previewText: string;
+  previewMode: "card" | "raw";
+  loading: boolean;
+  scrollOffset: number;
+  maxLines: number;
+  innerWidth: number;
+  theme: FooterThemeAdapter;
+}): { lines: string[]; maxScroll: number } {
+  const { previewText, previewMode, loading, scrollOffset, maxLines, innerWidth, theme } = args;
+  const label = previewMode === "raw" ? "Preview (raw .twl)" : "Preview (contract)";
+  const header = truncateAnsiToWidth(`  ${theme.fg("accent", label)}${loading ? theme.fg("dim", " · loading…") : ""}`, innerWidth);
+  const bodyBudget = Math.max(1, maxLines - 1);
+  const rawLines = previewText
+    ? previewText.split(/\r?\n/).map((line) => line.replace(/\t/g, "  "))
+    : [loading ? "Loading workflow preview…" : "(select a workflow to preview)"];
+  const maxScroll = Math.max(0, rawLines.length - bodyBudget);
+  const clamped = Math.max(0, Math.min(scrollOffset, maxScroll));
+  const slice = rawLines.slice(clamped, clamped + bodyBudget).map((line) =>
+    truncateAnsiToWidth(`  ${theme.fg(previewMode === "raw" ? "muted" : "text", line)}`, innerWidth),
+  );
+  if (maxScroll > 0 && slice.length > 0) {
+    const scrollHint = theme.fg("dim", ` [${clamped + 1}-${Math.min(rawLines.length, clamped + bodyBudget)}/${rawLines.length}]`);
+    const headerWithScroll = measureVisibleWidth(header) + measureVisibleWidth(scrollHint) <= innerWidth ? `${header}${scrollHint}` : header;
+    return { lines: [headerWithScroll, ...slice], maxScroll };
+  }
+  return { lines: [header, ...slice], maxScroll };
+}
+
+export function renderWorkflowPanelFooter(args: {
+  tab: WorkflowPanelTab;
+  activeRun: WorkflowRunSnapshot | null;
+  selectedRow?: WorkflowCatalogRow;
+  previewMode: "card" | "raw";
+  innerWidth: number;
+  theme: FooterThemeAdapter;
+}): string {
+  const { tab, activeRun, selectedRow, previewMode, innerWidth, theme } = args;
+  const items: ActionHintItem[] = [];
+  if (tab === "run") {
+    if (activeRun?.pendingDecisions.length) items.push({ key: "a", label: "answer" });
+    if (activeRun?.status === "active") {
+      items.push({ key: "r", label: "resume" }, { key: "m", label: "amend" }, { key: "x", label: "stop" });
+    } else if (activeRun?.status === "blocked") {
+      items.push({ key: "x", label: "stop" });
+    }
+    if (activeRun) items.push({ key: "d", label: "detach" });
+    items.push({ key: "Tab", label: "catalog" }, { key: "Esc", label: "close" });
+  } else {
+    items.push(
+      { key: "Enter", label: selectedRow?.kind === "discovered_run" ? "attach" : "run" },
+      { key: "v", label: previewMode === "raw" ? "contract" : "raw .twl" },
+      { key: "n", label: "new" },
+      { key: "s", label: "save session" },
+      { key: "Esc", label: "close" },
+    );
+  }
+  return truncateAnsiToWidth(` ${formatActionHintItems(items, theme)}`, innerWidth);
+}

@@ -39,6 +39,7 @@ export interface DoctorReport {
   bundledTools: {
     teaMcp: { available: boolean; source?: string };
     teaGuard: { available: boolean; source?: string };
+    teaWorkflow: { available: boolean; source?: string };
   };
   config: { sources: string[]; warnings: string[]; errors: string[] };
   mounts: {
@@ -196,13 +197,13 @@ function probePiRuntime(teaHome: string, cwd: string, env: NodeJS.ProcessEnv): D
 }
 
 function probeBundledTools(cwd: string, env: NodeJS.ProcessEnv): DoctorReport["bundledTools"] {
-  const probe = (tool: "tea-mcp" | "tea-guard") => {
+  const probe = (tool: "tea-mcp" | "tea-guard" | "tea-workflow") => {
     const resolved = resolveBundledToolBinary(tool, env);
     if (!resolved) return { available: false };
     const available = resolved.source === "bundled-native" ? true : probeBinaryOnPath(resolved.command, cwd, env);
     return { available, source: resolved.source };
   };
-  return { teaMcp: probe("tea-mcp"), teaGuard: probe("tea-guard") };
+  return { teaMcp: probe("tea-mcp"), teaGuard: probe("tea-guard"), teaWorkflow: probe("tea-workflow") };
 }
 
 export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.env): DoctorReport {
@@ -345,7 +346,7 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
     `tea doctor (${report.ok ? "OK" : "ISSUES DETECTED"})`,
     `- Node: ${report.node.version} (${report.node.ok ? "ok" : "requires >=22.19.0"})`,
     `- Pi: ${report.pi.version ?? "unavailable"} [${report.pi.source}] (${report.pi.ok ? "ok" : "requires >=1.9.0"})`,
-    `- Bundled tools: tea-mcp=${report.bundledTools.teaMcp.available ? `ok [${report.bundledTools.teaMcp.source}]` : "missing"} | tea-guard=${report.bundledTools.teaGuard.available ? `ok [${report.bundledTools.teaGuard.source}]` : "missing"}`,
+    `- Bundled tools: tea-mcp=${report.bundledTools.teaMcp.available ? `ok [${report.bundledTools.teaMcp.source}]` : "missing"} | tea-guard=${report.bundledTools.teaGuard.available ? `ok [${report.bundledTools.teaGuard.source}]` : "missing"} | tea-workflow=${report.bundledTools.teaWorkflow.available ? `ok [${report.bundledTools.teaWorkflow.source}]` : "missing"}`,
     `- Profile (TEA_HOME): ${report.profile.teaHome} | settings=${report.profile.settingsExists ? "yes" : "no"} | auth=${report.profile.authConfigured ? "configured" : "missing"}`,
     `- Config sources: ${report.config.sources.length > 0 ? report.config.sources.join(", ") : "defaults only"}`,
     formatMountsLine(report.mounts),

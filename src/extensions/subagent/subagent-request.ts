@@ -30,6 +30,7 @@ import {
   resolveEffectiveSubagentEffort,
   resolveEffectiveSubagentModel,
 } from "../subagent-overrides.js";
+import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import { clampOptionalCeiling } from "../subagent-ui.js";
 
 const CommonTaskBudgetFields = {
@@ -165,6 +166,7 @@ export function prepareSubagentRequest(args: {
       grantedSkills: granted,
       guardrails: args.effective.guardrails,
       readonlyModeEnabled: args.mode === "parallel-readonly" ? true : args.readonlyModeEnabled,
+      activeWorkflowRunPaths: readSessionActiveWorkflowRunPaths(args.ctx),
       maxTurns: clampOptionalCeiling(args.task.maxTurns, card?.maxTurns),
       timeoutMs: clampOptionalCeiling(args.task.timeoutMs, card?.timeoutMs),
       signal: args.signal,

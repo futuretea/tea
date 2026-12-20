@@ -327,6 +327,7 @@ function mergeGuardrails(effective: TeaEffectiveConfig, raw: unknown, layer: "sh
   else if (typeof raw.planReadonly === "boolean") effective.guardrails.readonly = raw.planReadonly;
   if (typeof raw.gitWriteAuth === "boolean") effective.guardrails.gitWriteAuth = raw.gitWriteAuth;
   if (typeof raw.secretDrop === "boolean") effective.guardrails.secretDrop = raw.secretDrop;
+  if (typeof raw.protectWorkflowState === "boolean") effective.guardrails.protectWorkflowState = raw.protectWorkflowState;
   if (typeof raw.redactToolOutput === "boolean") effective.guardrails.redactToolOutput = raw.redactToolOutput;
   if (raw.staleWriteCheck === "off" || raw.staleWriteCheck === "warn" || raw.staleWriteCheck === "block") {
     effective.guardrails.staleWriteCheck = raw.staleWriteCheck;
@@ -517,7 +518,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
   const effective: TeaEffectiveConfig = {
     teaHome,
     piSettings: {},
-    bundledExtensions: { plan: true, goal: true, teaStack: true, teaMcp: true, teaGuard: true },
+    bundledExtensions: { plan: true, goal: true, teaStack: true, teaMcp: true, teaGuard: true, teaWorkflow: true },
     promptSuggestion: { enabled: true },
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET } },
     guardrails: { readonly: false, gitWriteAuth: true, secretDrop: true, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [] },

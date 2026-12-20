@@ -119,7 +119,7 @@ export function buildPiChildEnv(
   teaHome: string,
   piSource: ResolvedPiExecutable["source"],
   env: NodeJS.ProcessEnv = process.env,
-  bundled: Partial<BundledExtensionsConfig> = { teaMcp: true, teaGuard: true },
+  bundled: Partial<BundledExtensionsConfig> = { teaMcp: true, teaGuard: true, teaWorkflow: true },
 ): NodeJS.ProcessEnv {
   const baseEnv = withBundledToolsPath(env, bundled);
   const childEnv: NodeJS.ProcessEnv = {

@@ -5,7 +5,7 @@ import type { BundledExtensionsConfig } from "../config-schema.js";
 
 const requireFromHere = createRequire(import.meta.url);
 
-export type BundledToolName = "tea-mcp" | "tea-guard";
+export type BundledToolName = "tea-mcp" | "tea-guard" | "tea-workflow";
 
 export interface ResolvedBundledTool {
   readonly tool: BundledToolName;
@@ -45,6 +45,17 @@ const TOOL_SPECS: Record<
       "win32:x64": { pkg: "@futuretea/tea-guard-win32-x64-msvc", bin: "bin/tea-guard.exe" },
     },
   },
+  "tea-workflow": {
+    pkgName: "@futuretea/tea-workflow",
+    envVar: "TEA_WORKFLOW_BIN",
+    platforms: {
+      "darwin:arm64": { pkg: "@futuretea/tea-workflow-darwin-arm64", bin: "bin/tea-workflow" },
+      "darwin:x64": { pkg: "@futuretea/tea-workflow-darwin-x64", bin: "bin/tea-workflow" },
+      "linux:x64": { pkg: "@futuretea/tea-workflow-linux-x64-gnu", bin: "bin/tea-workflow" },
+      "linux:arm64": { pkg: "@futuretea/tea-workflow-linux-arm64-gnu", bin: "bin/tea-workflow" },
+      "win32:x64": { pkg: "@futuretea/tea-workflow-win32-x64-msvc", bin: "bin/tea-workflow.exe" },
+    },
+  },
 };
 
 function tryResolveNativeBinary(pkgJsonPath: string, spec: (typeof TOOL_SPECS)[BundledToolName]): string | undefined {
@@ -66,6 +77,9 @@ export function resolveBundledToolCommandOverride(bin: string, env: NodeJS.Proce
     if (override) return override;
   } else if (bin === "tea-mcp") {
     const override = env.TEA_MCP_BIN?.trim();
+    if (override) return override;
+  } else if (bin === "tea-workflow") {
+    const override = env.TEA_WORKFLOW_BIN?.trim();
     if (override) return override;
   }
   return bin;
@@ -119,7 +133,7 @@ function findPathEnvKey(env: NodeJS.ProcessEnv): string {
  */
 export function withBundledToolsPath(
   env: NodeJS.ProcessEnv,
-  bundled: Partial<BundledExtensionsConfig> = { teaMcp: true, teaGuard: true },
+  bundled: Partial<BundledExtensionsConfig> = { teaMcp: true, teaGuard: true, teaWorkflow: true },
 ): NodeJS.ProcessEnv {
   const candidateDirs: string[] = [];
   if (bundled.teaMcp !== false) {
@@ -128,6 +142,10 @@ export function withBundledToolsPath(
   }
   if (bundled.teaGuard !== false) {
     const dir = resolveBundledToolBinary("tea-guard", env)?.binDir;
+    if (dir) candidateDirs.push(dir);
+  }
+  if (bundled.teaWorkflow !== false) {
+    const dir = resolveBundledToolBinary("tea-workflow", env)?.binDir;
     if (dir) candidateDirs.push(dir);
   }
   if (candidateDirs.length === 0) return env;

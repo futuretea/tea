@@ -57,6 +57,7 @@ export interface BtwExchange {
 export interface BtwGuardPolicy {
   readonly guardrails: GuardrailsConfig;
   readonly readonlyModeEnabled: boolean;
+  readonly activeWorkflowRunPaths?: readonly string[];
 }
 
 export interface CreateBtwSideSessionOptions {
@@ -65,6 +66,7 @@ export interface CreateBtwSideSessionOptions {
   readonly mode: BtwThreadMode;
   readonly guardrails: GuardrailsConfig;
   readonly readonlyModeEnabled: boolean;
+  readonly activeWorkflowRunPaths?: readonly string[];
   readonly resolvePolicy?: () => BtwGuardPolicy;
   readonly model?: unknown;
   readonly modelRuntime?: ModelRuntime;
@@ -122,7 +124,11 @@ function evaluateBtwToolBlock(args: {
   const decision = evaluateToolCallGuardrail(
     { toolName: args.toolName, input: args.input, cwd: args.cwd },
     args.policy.guardrails,
-    { readonlyModeEnabled: effectiveReadonly, gitWriteAuthorizedOnce: false },
+    {
+      readonlyModeEnabled: effectiveReadonly,
+      gitWriteAuthorizedOnce: false,
+      activeWorkflowRunPaths: args.policy.activeWorkflowRunPaths,
+    },
   );
   if (decision.action === "block") return decision.reason;
   if (args.toolName === "bash" || args.toolName === "powershell") {
@@ -402,7 +408,11 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
   const getPolicy = (): BtwGuardPolicy =>
     options.resolvePolicy
       ? options.resolvePolicy()
-      : { guardrails: options.guardrails, readonlyModeEnabled: options.readonlyModeEnabled };
+      : {
+          guardrails: options.guardrails,
+          readonlyModeEnabled: options.readonlyModeEnabled,
+          activeWorkflowRunPaths: options.activeWorkflowRunPaths,
+        };
   const modeNote =
     options.mode === "readonly"
       ? "Mode: read-only (/btw:ask). Only read/grep/find/ls tools are available."

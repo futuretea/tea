@@ -2,6 +2,12 @@ import { spawn } from "node:child_process";
 import { constants as osConstants } from "node:os";
 import { type BundledToolName, resolveBundledToolBinary } from "../core/config/bundled-tools.js";
 
+const BUNDLED_TOOL_ENV_VARS: Record<BundledToolName, string> = {
+  "tea-mcp": "TEA_MCP_BIN",
+  "tea-guard": "TEA_GUARD_BIN",
+  "tea-workflow": "TEA_WORKFLOW_BIN",
+};
+
 export async function runBundledToolCommand(
   tool: BundledToolName,
   args: readonly string[],
@@ -10,7 +16,7 @@ export async function runBundledToolCommand(
 ): Promise<number> {
   const resolved = resolveBundledToolBinary(tool, env);
   if (!resolved) {
-    process.stderr.write(`[tea] bundled '${tool}' binary is unavailable. Install '@futuretea/${tool}' or set ${tool === "tea-mcp" ? "TEA_MCP_BIN" : "TEA_GUARD_BIN"}.\n`);
+    process.stderr.write(`[tea] bundled '${tool}' binary is unavailable. Install '@futuretea/${tool}' or set ${BUNDLED_TOOL_ENV_VARS[tool]}.\n`);
     return 1;
   }
 

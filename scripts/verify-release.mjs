@@ -11,6 +11,8 @@ const REQUIRED_TARBALL_FILES = [
   "packs/tea-stack/rules/AGENTS.md",
   "packs/tea-stack/agents/code-reviewer.md",
   "packs/tea-mcp/skills/tea-mcp/SKILL.md",
+  "packs/tea-workflow/LICENSE",
+  "packs/tea-workflow/skills/tea-workflow/SKILL.md",
   ...GUARD_TARBALL_FILES,
   "themes/tea-dark.json",
   "themes/tea-light.json",
@@ -21,8 +23,8 @@ const ALLOWED_TARBALL_PATTERNS = [
   /^README\.md$/,
   /^LICENSE$/,
   /^dist\/.+/,
-  /^packs\/(?:tea-stack|tea-mcp)\/LICENSE$/,
-  /^packs\/(?:tea-stack|tea-mcp)\/(?:rules|skills|agents)\/.+\.md$/,
+  /^packs\/(?:tea-stack|tea-mcp|tea-workflow)\/LICENSE$/,
+  /^packs\/(?:tea-stack|tea-mcp|tea-workflow)\/(?:rules|skills|agents)\/.+\.md$/,
   /^themes\/tea-(?:dark|light)\.json$/,
 ];
 

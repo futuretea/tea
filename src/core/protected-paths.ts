@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { minimatch } from "minimatch";
 import type { ProtectedPathRule } from "./config-layers.js";
@@ -21,6 +21,7 @@ const DIRECT_WRITER_BINS = new Set([
   "install",
   "ln",
   "tee",
+  "touch",
   "truncate",
   "sponge",
   "set-content",
@@ -68,7 +69,7 @@ function readRedirToken(segment: string, start: number): { target: string; nextI
   if (first === "'" || first === '"') return readQuotedRedirToken(segment, j, first);
 
   let out = "";
-  while (j < segment.length && !/[\s"'`;&|<>]/.test(segment[j] ?? "")) {
+  while (j < segment.length && !/[\s"'`;&|<>)}]/.test(segment[j] ?? "")) {
     out += segment[j] ?? "";
     j += 1;
   }
@@ -271,19 +272,31 @@ export function tokenizeSegment(segment: string): string[] {
   return tokens;
 }
 
-function canonicalizePathBestEffort(filePath: string): string {
+export function canonicalizePathBestEffort(filePath: string, depth = 0): string {
+  if (depth > 16) return filePath;
   try {
     return realpathSync(filePath);
-  } catch {
-    const parent = dirname(filePath);
-    if (parent && parent !== filePath) {
-      try {
-        return join(realpathSync(parent), basename(filePath));
-      } catch {
-        return filePath;
+  } catch (err) {
+    void err;
+  }
+  const suffix: string[] = [];
+  let cur = resolve(filePath);
+  while (true) {
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        const target = resolve(dirname(cur), readlinkSync(cur));
+        return canonicalizePathBestEffort(suffix.length > 0 ? join(target, ...suffix) : target, depth + 1);
       }
+      const real = realpathSync(cur);
+      return suffix.length > 0 ? join(real, ...suffix) : real;
+    } catch (err) {
+      void err;
     }
-    return filePath;
+    const parent = dirname(cur);
+    if (!parent || parent === cur) return filePath;
+    suffix.unshift(basename(cur));
+    cur = parent;
   }
 }
 
@@ -314,10 +327,22 @@ function skipWrapperOptions(wrapper: string, tokens: string[], start: number): n
   return idx;
 }
 
+function stripLeadingGroupPrefix(tokens: string[], idx: number): number | null {
+  const tok = tokens[idx] ?? "";
+  if (tok === "(" || tok === "{" || tok === "!") return idx + 1;
+  if (tok.startsWith("(") || tok.startsWith("{")) {
+    tokens[idx] = tok.replace(/^[({]+/, "");
+    return tokens[idx] ? null : idx + 1;
+  }
+  return null;
+}
+
 export function parseCommandHead(segment: string): { bin: string; args: string[] } | null {
   const tokens = tokenizeSegment(segment);
   let idx = 0;
   while (idx < tokens.length) {
+    const afterGroup = stripLeadingGroupPrefix(tokens, idx);
+    if (afterGroup !== null) { idx = afterGroup; continue; }
     const tok = tokens[idx] ?? "";
     const afterRedir = skipLeadingRedirToken(tokens, idx);
     if (afterRedir !== idx) { idx = afterRedir; continue; }
@@ -431,6 +456,7 @@ const WRITER_PREDICATES: ReadonlyMap<string, (args: string[]) => boolean> = new 
   (args: string[]) => boolean
 >([
   ["git", isGitFileMutation],
+  ["find", (args) => args.includes("-delete")],
   ["dd", (args) => args.some((a) => a.startsWith("of="))],
   [
     "sed",

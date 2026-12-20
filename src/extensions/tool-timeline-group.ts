@@ -118,6 +118,13 @@ const TARGET_LABEL_EXTRACTORS: Readonly<Record<string, (rec: Record<string, unkn
   ls: (rec) => shortPathLabel(rec.file_path ?? rec.path),
   find: (rec) => extractPatternLabel(rec, false),
   grep: (rec) => extractPatternLabel(rec, true),
+  workflow_draft: (rec) => `${typeof rec.action === "string" ? rec.action : "draft"} ${typeof rec.name === "string" ? rec.name : ""}`.trim(),
+  workflow_step: (rec) => {
+    const action = typeof rec.action === "string" ? rec.action : "step";
+    const node = typeof rec.nodeId === "string" && rec.nodeId ? ` ${rec.nodeId}` : "";
+    const agent = typeof rec.agent === "string" && rec.agent ? ` @${rec.agent}` : "";
+    return `${action}${node}${agent}`;
+  },
   bash: (rec, name) => extractCommandLabel(rec, name),
   powershell: (rec, name) => extractCommandLabel(rec, name),
   codemode: (rec) => extractCodemodeLabel(rec),

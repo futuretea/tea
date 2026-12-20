@@ -1,0 +1,320 @@
+import { lstatSync } from "node:fs";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import { makeLinesComponent } from "../../core/subagent-render.js";
+import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import { formatWorkflowFooterBadge, renderWorkflowActiveWidgetLines } from "../../core/workflow/run-render.js";
+import {
+  type WorkflowRunSnapshot,
+  discoverActiveWorkflowRuns,
+  extractWorkflowRunHintsFromBash,
+  readWorkflowRunSnapshot,
+} from "../../core/workflow/run-snapshot.js";
+import { isInteractiveTuiMode } from "../session/branch-state.js";
+import {
+  WORKFLOW_ACTIVE_RUN_ENTRY_TYPE,
+  type WorkflowObserverController,
+  extractBashExecutionsSinceRunEntry,
+  readSessionWorkflowRunPath,
+} from "./active-run-state.js";
+import { dispatchWorkflowSlashCommand, getWorkflowArgumentCompletions } from "./workflow-commands.js";
+import { registerWorkflowTools } from "./workflow-tools.js";
+
+const WORKFLOW_STATUS_KEY = "tea-workflow";
+const WORKFLOW_WIDGET_KEY = "tea-workflow-active";
+
+interface WorkflowObserverState {
+  trackedPath: string | null;
+  lastStatKey: string | null;
+  lastSnapshot: WorkflowRunSnapshot | null;
+  lastObservedBashKey: string | null;
+}
+
+function isTeaWorkflowEnabled(cwd: string, env: NodeJS.ProcessEnv): boolean {
+  const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), cwd, env);
+  return effective.bundledExtensions.teaWorkflow !== false;
+}
+
+function clearWorkflowUi(ctx: ExtensionContext): void {
+  const ui = ctx.ui as {
+    setStatus?: (key: string, text: string | undefined) => void;
+    setWidget?: (key: string, content: unknown, options?: { placement?: string }) => void;
+  };
+  ui.setStatus?.(WORKFLOW_STATUS_KEY, undefined);
+  if (isInteractiveTuiMode(ctx)) {
+    ui.setWidget?.(WORKFLOW_WIDGET_KEY, undefined);
+  }
+}
+
+function syncWorkflowUi(ctx: ExtensionContext, snapshot: WorkflowRunSnapshot | null): void {
+  const ui = ctx.ui as {
+    setStatus?: (key: string, text: string | undefined) => void;
+    setWidget?: (
+      key: string,
+      content: ((tui: unknown, theme: FooterThemeAdapter) => ReturnType<typeof makeLinesComponent>) | undefined,
+      options?: { placement?: "aboveEditor" | "belowEditor" },
+    ) => void;
+  };
+  ui.setStatus?.(WORKFLOW_STATUS_KEY, formatWorkflowFooterBadge(snapshot));
+  if (!isInteractiveTuiMode(ctx) || typeof ui.setWidget !== "function") return;
+  if (!snapshot || (snapshot.status !== "active" && snapshot.status !== "blocked")) {
+    ui.setWidget(WORKFLOW_WIDGET_KEY, undefined);
+    return;
+  }
+  ui.setWidget(
+    WORKFLOW_WIDGET_KEY,
+    (_tui, theme) => makeLinesComponent((w) => renderWorkflowActiveWidgetLines(snapshot, w, theme)),
+    { placement: "aboveEditor" },
+  );
+}
+
+function resetState(state: WorkflowObserverState): void {
+  state.trackedPath = null;
+  state.lastStatKey = null;
+  state.lastSnapshot = null;
+  state.lastObservedBashKey = null;
+}
+
+function readStatKey(filePath: string): string | null {
+  try {
+    const st = lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    return `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+  } catch {
+    return null;
+  }
+}
+
+function refreshTrackedSnapshot(
+  ctx: ExtensionContext,
+  state: WorkflowObserverState,
+  options: { notifyOnTerminalTransition: boolean; force?: boolean },
+): WorkflowRunSnapshot | null {
+  if (!state.trackedPath) {
+    state.lastSnapshot = null;
+    state.lastStatKey = null;
+    clearWorkflowUi(ctx);
+    return null;
+  }
+
+  const statKey = readStatKey(state.trackedPath);
+  if (!options.force && statKey !== null && statKey === state.lastStatKey && state.lastSnapshot) {
+    syncWorkflowUi(ctx, state.lastSnapshot);
+    return state.lastSnapshot;
+  }
+
+  const prev = state.lastSnapshot;
+  const next = readWorkflowRunSnapshot(state.trackedPath);
+  state.lastStatKey = statKey;
+  state.lastSnapshot = next;
+  syncWorkflowUi(ctx, next);
+
+  if (
+    options.notifyOnTerminalTransition &&
+    prev &&
+    next &&
+    prev.runPath === next.runPath &&
+    prev.status === "active" &&
+    (next.status === "completed" || next.status === "stopped")
+  ) {
+    ctx.ui.notify(`Workflow "${next.workflowId}" (${next.runId}) ${next.status}.`, "info");
+  }
+  return next;
+}
+
+function pinActiveRunPath(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  state: WorkflowObserverState,
+  runPath: string,
+  notifyOnTerminalTransition: boolean,
+): WorkflowRunSnapshot | null {
+  const changed = state.trackedPath !== runPath;
+  state.trackedPath = runPath;
+  const currentBranch = readSessionWorkflowRunPath(ctx);
+  if (currentBranch.runPath !== runPath) {
+    pi.appendEntry(WORKFLOW_ACTIVE_RUN_ENTRY_TYPE, { runPath });
+  }
+  return refreshTrackedSnapshot(ctx, state, { notifyOnTerminalTransition, force: changed });
+}
+
+function extractTextContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((part): part is { type: string; text?: unknown } => Boolean(part && typeof part === "object" && (part as { type?: unknown }).type === "text"))
+    .map((part) => (typeof part.text === "string" ? part.text : ""))
+    .join("\n");
+}
+
+function syncFromBranchBashExecution(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  state: WorkflowObserverState,
+  env: NodeJS.ProcessEnv,
+  notifyOnTerminalTransition: boolean,
+): boolean {
+  const bashEntries = extractBashExecutionsSinceRunEntry(ctx);
+  for (const entry of bashEntries) {
+    const key = `${entry.index}\0${entry.command}\0${entry.output}`;
+    if (key === state.lastObservedBashKey) return false;
+    const hints = extractWorkflowRunHintsFromBash(entry.command, entry.output, ctx.cwd, env);
+    const newest = hints[hints.length - 1];
+    if (newest) {
+      state.lastObservedBashKey = key;
+      pinActiveRunPath(pi, ctx, state, newest, notifyOnTerminalTransition);
+      return true;
+    }
+  }
+  return false;
+}
+
+function restoreFromSessionOrDiscovery(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  state: WorkflowObserverState,
+  env: NodeJS.ProcessEnv,
+): void {
+  resetState(state);
+  if (!isTeaWorkflowEnabled(ctx.cwd, env)) {
+    clearWorkflowUi(ctx);
+    return;
+  }
+  const branch = readSessionWorkflowRunPath(ctx);
+  if (branch.pinned) {
+    if (branch.runPath === null) {
+      if (!syncFromBranchBashExecution(pi, ctx, state, env, false)) clearWorkflowUi(ctx);
+      return;
+    }
+    state.trackedPath = branch.runPath;
+    if (!syncFromBranchBashExecution(pi, ctx, state, env, false)) {
+      refreshTrackedSnapshot(ctx, state, { notifyOnTerminalTransition: false, force: true });
+    }
+    return;
+  }
+
+  if (syncFromBranchBashExecution(pi, ctx, state, env, false)) return;
+  const discovered = discoverActiveWorkflowRuns(ctx.cwd, { maxRuns: 50 });
+  if (discovered[0]) {
+    state.trackedPath = discovered[0].runPath;
+    state.lastSnapshot = discovered[0];
+    state.lastStatKey = readStatKey(discovered[0].runPath);
+    syncWorkflowUi(ctx, discovered[0]);
+    return;
+  }
+  clearWorkflowUi(ctx);
+}
+
+function createObserverController(
+  pi: ExtensionAPI,
+  state: WorkflowObserverState,
+  env: NodeJS.ProcessEnv,
+): WorkflowObserverController {
+  return {
+    getTrackedPath: () => state.trackedPath,
+    pinRun: (ctx, runPath, notify = false) => pinActiveRunPath(pi, ctx, state, runPath, notify),
+    detachRun: (ctx) => {
+      resetState(state);
+      pi.appendEntry(WORKFLOW_ACTIVE_RUN_ENTRY_TYPE, { runPath: null });
+      clearWorkflowUi(ctx);
+    },
+    refreshRun: (ctx, opts) =>
+      refreshTrackedSnapshot(ctx, state, {
+        notifyOnTerminalTransition: opts?.notifyOnTerminal ?? false,
+        force: opts?.force,
+      }),
+    syncFromBranchBash: (ctx, notify = false) => syncFromBranchBashExecution(pi, ctx, state, env, notify),
+    isEnabled: (cwd) => isTeaWorkflowEnabled(cwd, env),
+    clearUi: clearWorkflowUi,
+  };
+}
+
+function handleObserverToolResult(
+  pi: ExtensionAPI,
+  event: { toolName: string; isError?: boolean; input?: unknown; content?: unknown },
+  ctx: ExtensionContext,
+  state: WorkflowObserverState,
+  env: NodeJS.ProcessEnv,
+): void {
+  if (event.toolName !== "bash" && event.toolName !== "powershell") return;
+  if (!isTeaWorkflowEnabled(ctx.cwd, env)) {
+    clearWorkflowUi(ctx);
+    return;
+  }
+  const input = (event.input ?? {}) as Record<string, unknown>;
+  const command = typeof input.command === "string" ? input.command : "";
+  if (!event.isError && command) {
+    const hints = extractWorkflowRunHintsFromBash(command, extractTextContent(event.content), ctx.cwd, env);
+    const newest = hints[hints.length - 1];
+    if (newest) {
+      pinActiveRunPath(pi, ctx, state, newest, true);
+      return;
+    }
+  }
+  if (state.trackedPath) refreshTrackedSnapshot(ctx, state, { notifyOnTerminalTransition: true });
+}
+
+export function registerWorkflowObserverExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+  const state: WorkflowObserverState = {
+    trackedPath: null,
+    lastStatKey: null,
+    lastSnapshot: null,
+    lastObservedBashKey: null,
+  };
+  let lastCwd: string | null = null;
+  const completionCache = { cwd: "", atMs: 0, entries: [] as never[] };
+  const controller = createObserverController(pi, state, env);
+  const tools = registerWorkflowTools(pi, controller, env);
+
+  pi.on("session_start", (_event, ctx) => {
+    lastCwd = ctx.cwd;
+    tools.clearRuntimeCache();
+    restoreFromSessionOrDiscovery(pi, ctx, state, env);
+  });
+  pi.on("session_tree", (_event, ctx) => {
+    lastCwd = ctx.cwd;
+    restoreFromSessionOrDiscovery(pi, ctx, state, env);
+  });
+  pi.on("session_shutdown", (_event, ctx) => {
+    tools.clearRuntimeCache();
+    resetState(state);
+    clearWorkflowUi(ctx);
+  });
+  pi.on("before_agent_start", (_event, ctx) => {
+    lastCwd = ctx.cwd;
+    if (!isTeaWorkflowEnabled(ctx.cwd, env)) { clearWorkflowUi(ctx); return undefined; }
+    syncFromBranchBashExecution(pi, ctx, state, env, true);
+    refreshTrackedSnapshot(ctx, state, { notifyOnTerminalTransition: true });
+    return undefined;
+  });
+  pi.on("agent_settled", (_event, ctx) => {
+    if (!isTeaWorkflowEnabled(ctx.cwd, env)) { clearWorkflowUi(ctx); return; }
+    syncFromBranchBashExecution(pi, ctx, state, env, true);
+    refreshTrackedSnapshot(ctx, state, { notifyOnTerminalTransition: true });
+  });
+  pi.on("tool_result", (event, ctx) => {
+    handleObserverToolResult(pi, event as never, ctx, state, env);
+    return undefined;
+  });
+
+  const commandHandler = async (args: string, ctx: ExtensionContext) => {
+    lastCwd = ctx.cwd;
+    await dispatchWorkflowSlashCommand(pi, args, ctx, controller, env);
+  };
+  const completeArgs = (prefix: string) => {
+    const cwd = lastCwd ?? process.cwd();
+    if (!controller.isEnabled(cwd)) return null;
+    return getWorkflowArgumentCompletions(prefix, cwd, env, completionCache);
+  };
+  pi.registerCommand("workflow", {
+    description: "Open workflow dashboard or run TWL subcommands: /workflow [list|show|new|save|run|status|answer|amend|stop|resume|attach|detach]",
+    getArgumentCompletions: completeArgs,
+    handler: commandHandler,
+  });
+  pi.registerCommand("wf", {
+    description: "Alias for /workflow (opens interactive workflow panel when invoked without arguments)",
+    getArgumentCompletions: completeArgs,
+    handler: commandHandler,
+  });
+}

@@ -5,9 +5,9 @@ import type { TeaEffectiveConfig } from "../config-schema.js";
 
 export const BUNDLED_TEA_STACK_AGENT = "code-reviewer";
 export const USER_AGENTS_SKILLS_EXCLUDE_PATTERN = "!**/.agents/skills/**";
-export type BundledPackName = "tea-stack" | "tea-mcp" | "tea-guard";
+export type BundledPackName = "tea-stack" | "tea-mcp" | "tea-guard" | "tea-workflow";
 
-const ALL_BUNDLED_PACK_NAMES: readonly BundledPackName[] = ["tea-stack", "tea-mcp", "tea-guard"];
+const ALL_BUNDLED_PACK_NAMES: readonly BundledPackName[] = ["tea-stack", "tea-mcp", "tea-guard", "tea-workflow"];
 
 function canonicalPathSafe(p: string): string {
   try {
@@ -88,6 +88,7 @@ export function mergeBundledExtensions(
   if (typeof rec.teaStack === "boolean") target.teaStack = rec.teaStack;
   if (typeof rec.teaMcp === "boolean") target.teaMcp = rec.teaMcp;
   if (typeof rec.teaGuard === "boolean") target.teaGuard = rec.teaGuard;
+  if (typeof rec.teaWorkflow === "boolean") target.teaWorkflow = rec.teaWorkflow;
 }
 
 /**
@@ -125,4 +126,9 @@ export function applyBundledPacks(
       }
     }
   }
+
+  if (effective.bundledExtensions.teaWorkflow) {
+    appendPackIfPresent(effective, "tea-workflow", warnings);
+  }
+  effective.guardrails.protectWorkflowState ??= effective.bundledExtensions.teaWorkflow;
 }

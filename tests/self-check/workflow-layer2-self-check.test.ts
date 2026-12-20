@@ -1,0 +1,643 @@
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type ExtensionAPI, type ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import { approveProjectTrust } from "../../src/core/trust-ledger.js";
+import { BUILTIN_WORKFLOW_TEMPLATES } from "../../src/core/workflow/builtin-templates.js";
+import { readWorkflowRunSnapshot } from "../../src/core/workflow/run-snapshot.js";
+import { runTwlCommandSync } from "../../src/core/workflow/twl-cli.js";
+import { registerGuardGateExtension } from "../../src/extensions/guard-gate-ext.js";
+import { type WorkflowObserverController, WORKFLOW_ACTIVE_RUN_ENTRY_TYPE } from "../../src/extensions/workflow/active-run-state.js";
+import { dispatchWorkflowSlashCommand } from "../../src/extensions/workflow/workflow-commands.js";
+import { registerWorkflowObserverExtension } from "../../src/extensions/workflow/workflow-observer-ext.js";
+import { registerWorkflowTools } from "../../src/extensions/workflow/workflow-tools.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function createOfflineRuntime(agentDir: string) {
+  const runtime = await ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"),
+    modelsPath: null,
+    allowModelNetwork: false,
+    refreshOnCreate: false,
+  });
+  const model = runtime.getModels()[0];
+  if (!model) throw new Error("Expected at least one builtin model");
+  await runtime.setRuntimeApiKey(model.provider, "test-offline-key-0000");
+  return { runtime, model };
+}
+
+function makeSimpleAssistantStream(model: { api: string; provider: string; id: string }, replyText: string) {
+  return () => {
+    const msg = {
+      role: "assistant",
+      content: [{ type: "text", text: replyText }],
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "stop",
+      timestamp: Date.now(),
+    };
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "start", partial: { ...msg, content: [] } };
+        yield { type: "done", reason: "stop", message: msg };
+      },
+      result: async () => msg,
+    };
+  };
+}
+
+function makeToolThenErrorStream(
+  model: { api: string; provider: string; id: string },
+  toolName: string,
+  toolArgs: Record<string, unknown>,
+) {
+  let turn = 0;
+  return () => {
+    turn += 1;
+    if (turn === 1) {
+      const msg = {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc-del-1", name: toolName, arguments: toolArgs }],
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "toolUse",
+        timestamp: Date.now(),
+      };
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "start", partial: { ...msg, content: [] } };
+          yield { type: "done", reason: "toolUse", message: msg };
+        },
+        result: async () => msg,
+      };
+    }
+    const errMsg = {
+      role: "assistant",
+      content: [],
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      usage: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "error",
+      errorMessage: "simulated upstream error after mutation",
+      timestamp: Date.now(),
+    };
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "error", reason: "error", error: errMsg };
+      },
+      result: async () => errMsg,
+    };
+  };
+}
+
+interface Layer2Harness {
+  readonly teaHome: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly commands: Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }>;
+  readonly tools: Map<string, { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }>; details: Record<string, unknown>; isError?: boolean }> }>;
+  readonly handlers: Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>;
+  readonly entries: unknown[];
+  readonly sentUserMessages: Array<{ text: string; opts?: unknown }>;
+  readonly notifications: Array<{ text: string; level?: string }>;
+  readonly statuses: Map<string, string | undefined>;
+  confirmResponse: boolean;
+  confirmCalls: number;
+  makeCtx(cwd: string, options?: { mode?: string; model?: unknown }): ExtensionContext;
+}
+
+function createHarness(options?: {
+  streamFn?: (...args: unknown[]) => unknown;
+  modelRuntime?: ModelRuntime;
+}): Layer2Harness {
+  const teaHome = makeTempDir("tea-wf-l2-home-");
+  const env = { ...process.env, TEA_HOME: teaHome };
+  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }>();
+  const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }>; details: Record<string, unknown>; isError?: boolean }> }>();
+  const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+  const entries: unknown[] = [];
+  const sentUserMessages: Array<{ text: string; opts?: unknown }> = [];
+  const notifications: Array<{ text: string; level?: string }> = [];
+  const statuses = new Map<string, string | undefined>();
+
+  const harness: Layer2Harness = {
+    teaHome,
+    env,
+    commands,
+    tools,
+    handlers,
+    entries,
+    sentUserMessages,
+    notifications,
+    statuses,
+    confirmResponse: true,
+    confirmCalls: 0,
+    makeCtx(cwd: string, opts?: { mode?: string; model?: unknown }): ExtensionContext {
+      const mode = opts?.mode ?? "tui";
+      return {
+        cwd,
+        hasUI: mode === "tui",
+        mode,
+        model: opts?.model,
+        sessionManager: {
+          getBranch: () => entries,
+          getEntries: () => entries,
+          getSessionId: () => "sess-l2",
+          getLeafId: () => null,
+        },
+        ui: {
+          notify: (text: string, level?: string) => notifications.push({ text, level }),
+          setStatus: (key: string, text: string | undefined) => statuses.set(key, text),
+          setWidget: () => {},
+          setWorkingMessage: () => {},
+          confirm: async () => {
+            harness.confirmCalls += 1;
+            return harness.confirmResponse;
+          },
+          select: async () => undefined,
+          input: async () => undefined,
+        },
+      } as unknown as ExtensionContext;
+    },
+  };
+
+  const pi = {
+    on(name: string, fn: (event: unknown, ctx: ExtensionContext) => unknown) {
+      const list = handlers.get(name) ?? [];
+      list.push(fn);
+      handlers.set(name, list);
+    },
+    registerCommand(name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }) {
+      commands.set(name, def);
+    },
+    registerTool(def: { name: string; execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }>; details: Record<string, unknown>; isError?: boolean }> }) {
+      tools.set(def.name, def);
+    },
+    registerMessageRenderer() {},
+    appendEntry(customType: string, data: unknown) {
+      entries.push({ type: "custom", customType, data });
+    },
+    appendUsage() {},
+    sendUserMessage(text: string, opts?: unknown) {
+      sentUserMessages.push({ text, opts });
+    },
+    getAllTools: () => [],
+  } as unknown as ExtensionAPI;
+
+  registerGuardGateExtension(pi, env);
+  if (options?.streamFn || options?.modelRuntime) {
+    let trackedPath: string | null = null;
+    const observer: WorkflowObserverController = {
+      getTrackedPath: () => trackedPath,
+      pinRun: (ctx, p) => {
+        trackedPath = p;
+        entries.push({ type: "custom", customType: WORKFLOW_ACTIVE_RUN_ENTRY_TYPE, data: { runPath: p } });
+        const s = readWorkflowRunSnapshot(p);
+        ctx.ui.setStatus("tea-workflow", s ? `[WF:${s.workflowId}]` : undefined);
+        return s;
+      },
+      detachRun: (ctx) => {
+        trackedPath = null;
+        entries.push({ type: "custom", customType: WORKFLOW_ACTIVE_RUN_ENTRY_TYPE, data: { runPath: null } });
+        ctx.ui.setStatus("tea-workflow", undefined);
+      },
+      refreshRun: () => (trackedPath ? readWorkflowRunSnapshot(trackedPath) : null),
+      syncFromBranchBash: () => false,
+      isEnabled: () => true,
+      clearUi: (ctx) => ctx.ui.setStatus("tea-workflow", undefined),
+    };
+    registerWorkflowTools(pi, observer, env, options);
+    const handler = async (args: string, ctx: ExtensionContext) => {
+      await dispatchWorkflowSlashCommand(pi, args, ctx, observer, env);
+    };
+    pi.registerCommand("workflow", { handler });
+    pi.registerCommand("wf", { handler });
+  } else {
+    registerWorkflowObserverExtension(pi, env);
+  }
+  return harness;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cycle execution", () => {
+  it("runs a full review-cycle (fail -> rework -> pass -> finish) with real tea-workflow CLI, unforgeable subagent bind, and readonly clamping", async () => {
+    const repo = makeTempDir("tea-wf-e2e-repo-");
+    mkdirSync(join(repo, "docs"), { recursive: true });
+    writeFileSync(join(repo, "docs", "request.md"), "# Spec\nBuild feature.\n", "utf8");
+    writeFileSync(join(repo, "docs", "draft.md"), "# Draft v1\n", "utf8");
+
+    const runtimeDir = makeTempDir("tea-wf-e2e-rt-");
+    const { runtime, model } = await createOfflineRuntime(runtimeDir);
+    const harness = createHarness({
+      modelRuntime: runtime,
+      streamFn: makeSimpleAssistantStream(model, "Independent review completed."),
+    });
+    const ctx = harness.makeCtx(repo, { mode: "tui" });
+    const ctxWithModel = harness.makeCtx(repo, { mode: "tui", model });
+
+    // Start built-in review-cycle via /wf run with goal text (no required file)
+    await harness.commands.get("wf")!.handler('run review-cycle scope=docs goal="Draft and review architecture note"', ctx);
+    expect(harness.sentUserMessages).toHaveLength(1);
+    expect(harness.sentUserMessages[0]?.opts).toEqual({ deliverAs: "followUp" });
+
+    const pinEntry = harness.entries.find(
+      (e) => Boolean(e && typeof e === "object" && (e as { customType?: unknown }).customType === WORKFLOW_ACTIVE_RUN_ENTRY_TYPE),
+    ) as { data: { runPath: string } } | undefined;
+    expect(pinEntry?.data.runPath).toBeTruthy();
+    const runPath = pinEntry!.data.runPath;
+    const snap1 = readWorkflowRunSnapshot(runPath)!;
+    const runDirRel = `${snap1.runsDir}/${snap1.workflowId}/${snap1.runId}`;
+    const manifestRel = `${runDirRel}/files.json`;
+    writeFileSync(join(repo, manifestRel), JSON.stringify(["docs/draft.md"]), "utf8");
+
+    const wfStep = harness.tools.get("workflow_step")!;
+
+    // Round 1: complete write -> begins review
+    const r1Write = await wfStep.execute("tc-1", { action: "complete", outcome: "ok", outputs: { files: manifestRel } }, undefined, undefined, ctxWithModel);
+    expect(r1Write.isError).toBeUndefined();
+
+    // Coordinator cannot complete unbound delegated review
+    const unboundReject = await wfStep.execute("tc-2", { action: "complete", outcome: "ok", facts: { verdict: "pass", blockers: 0 } }, undefined, undefined, ctxWithModel);
+    expect(unboundReject.isError).toBe(true);
+    expect(unboundReject.content[0]?.text).toContain("not bound");
+
+    // Dispatch delegated review -> binds unforgeable tea-subagent identity before running isolated readonly subagent
+    const r1ReviewDispatch = await wfStep.execute(
+      "tc-3",
+      { action: "dispatch_delegated", agent: "code-reviewer", prompt: "Review docs/draft.md" },
+      undefined,
+      undefined,
+      ctxWithModel,
+    );
+    expect(r1ReviewDispatch.isError).toBeUndefined();
+    expect(String(r1ReviewDispatch.details.boundExecutionBody)).toMatch(/^tea-subagent:code-reviewer:/);
+    expect(r1ReviewDispatch.details.capability).toBe("readonly-shell");
+    expect(r1ReviewDispatch.details.mutated).toBe(false);
+
+    // Round 1 review fails (1 blocker) -> routes directly back to work#2 with rework cost 1
+    const r1ReviewDone = await wfStep.execute(
+      "tc-4",
+      { action: "complete", outcome: "ok", facts: { verdict: "fail", blockers: 1 } },
+      undefined,
+      undefined,
+      ctxWithModel,
+    );
+    expect(r1ReviewDone.isError).toBeUndefined();
+    const afterR1 = readWorkflowRunSnapshot(runPath)!;
+    expect(afterR1.budget.used).toBe(1);
+    expect(afterR1.nodes.map((n) => n.nodeId)).toEqual(["work", "review"]);
+
+    // Round 2: revise draft, re-review, pass -> finishReached directly
+    writeFileSync(join(repo, "docs", "draft.md"), "# Draft v2 (fixed)\n", "utf8");
+    const manifestRel2 = `${runDirRel}/files-r2.json`;
+    writeFileSync(join(repo, manifestRel2), JSON.stringify(["docs/draft.md"]), "utf8");
+    expect((await wfStep.execute("tc-6", { action: "complete", outcome: "ok", outputs: { files: manifestRel2 } }, undefined, undefined, ctxWithModel)).isError).toBeUndefined();
+    expect((await wfStep.execute("tc-7", { action: "dispatch_delegated", agent: "code-reviewer", prompt: "Re-review v2" }, undefined, undefined, ctxWithModel)).isError).toBeUndefined();
+    expect((await wfStep.execute("tc-8", { action: "complete", outcome: "ok", facts: { verdict: "pass", blockers: 0 } }, undefined, undefined, ctxWithModel)).isError).toBeUndefined();
+    expect(readWorkflowRunSnapshot(runPath)?.finishReached).toBe(true);
+
+    const finished = await wfStep.execute("tc-10", { action: "finish" }, undefined, undefined, ctxWithModel);
+    expect(finished.isError).toBeUndefined();
+    expect(readWorkflowRunSnapshot(runPath)?.status).toBe("completed");
+  });
+
+  it("enforces workflow_draft confirm/trust gates, /readonly blocking, non-TUI project trust, /wf new/save/list/show, answer/amend/stop/resume, and mutation propagation", async () => {
+    const repo = makeTempDir("tea-wf-l2-sec-");
+    mkdirSync(join(repo, "docs"), { recursive: true });
+    writeFileSync(join(repo, "docs", "request.md"), "spec", "utf8");
+    const harness = createHarness();
+    const tuiCtx = harness.makeCtx(repo, { mode: "tui" });
+    const printCtx = harness.makeCtx(repo, { mode: "print" });
+    const wfCmd = harness.commands.get("wf")!;
+    const wfDraft = harness.tools.get("workflow_draft")!;
+
+    // 1. /wf list, /wf show, /wf new, /wf save
+    await wfCmd.handler("list", tuiCtx);
+    expect(harness.notifications.some((n) => n.text.includes("review-cycle [builtin]"))).toBe(true);
+    await wfCmd.handler("show review-cycle", tuiCtx);
+    expect(harness.notifications.some((n) => n.text.includes("Workflow Preview: review-cycle [builtin]"))).toBe(true);
+    await wfCmd.handler("new Build with independent review", tuiCtx);
+    await wfCmd.handler("save my-flow", tuiCtx);
+    expect(harness.sentUserMessages).toHaveLength(2);
+    expect(harness.sentUserMessages[1]?.text).toContain("Triage rule:");
+    expect(harness.sentUserMessages[1]?.opts).toEqual({ deliverAs: "followUp" });
+
+    // 2. workflow_draft preflight rejects bad name & invalid TWL BEFORE prompting ctx.ui.confirm
+    const validTwl = BUILTIN_WORKFLOW_TEMPLATES[0]!.sourceText;
+    const badNameSave = await wfDraft.execute("d0a", { action: "save", name: "../../evil", twlContent: validTwl, scope: "project" }, undefined, undefined, tuiCtx);
+    expect(badNameSave.isError).toBe(true);
+    const badTwlSave = await wfDraft.execute("d0b", { action: "save", name: "bad-twl", twlContent: "workflow {", scope: "project" }, undefined, undefined, tuiCtx);
+    expect(badTwlSave.isError).toBe(true);
+    expect(harness.confirmCalls).toBe(0);
+
+    const valRes = await wfDraft.execute("d1", { action: "validate", name: "custom-review", twlContent: validTwl, scope: "project" }, undefined, undefined, tuiCtx);
+    expect(valRes.isError).toBeUndefined();
+    expect(valRes.content[0]?.text).toContain("Workflow Preview: custom-review");
+
+    harness.confirmResponse = false;
+    const declined = await wfDraft.execute("d2", { action: "save", name: "custom-review", twlContent: validTwl, scope: "project", confirmed: true }, undefined, undefined, tuiCtx);
+    expect(declined.isError).toBe(true);
+    expect(declined.content[0]?.text).toContain("cancelled");
+    expect(harness.confirmCalls).toBe(1);
+
+    const untrustedHeadless = await wfDraft.execute("d3", { action: "save", name: "custom-review", twlContent: validTwl, scope: "project", confirmed: true }, undefined, undefined, printCtx);
+    expect(untrustedHeadless.isError).toBe(true);
+    expect(untrustedHeadless.content[0]?.text).toContain("trusted");
+
+    harness.confirmResponse = true;
+    const saved = await wfDraft.execute("d4", { action: "save", name: "custom-review", twlContent: validTwl, scope: "project" }, undefined, undefined, tuiCtx);
+    expect(saved.isError).toBeUndefined();
+
+    // 3. Untrusted [project] workflow run & non-TUI /wf resume blocked until tea trust approve
+    await wfCmd.handler('run custom-review scope=docs goal="Write doc"', printCtx);
+    expect(harness.notifications.some((n) => n.text.includes("tea trust approve"))).toBe(true);
+    await wfCmd.handler("resume", printCtx);
+    expect(harness.notifications[harness.notifications.length - 1]?.text).toContain("tea trust approve");
+    approveProjectTrust(harness.teaHome, repo);
+
+    // 4. Quoted param with spaces works (goal + optional request_ref) & /readonly blocks mutating /wf + workflow_step while allowing status
+    writeFileSync(join(repo, "docs", "my spec.md"), "quoted spec", "utf8");
+    await wfCmd.handler('run custom-review scope=docs goal="Polish docs" request_ref="docs/my spec.md"', printCtx);
+    const runEntry = [...harness.entries].reverse().find(
+      (e) => Boolean(e && typeof e === "object" && (e as { customType?: unknown }).customType === WORKFLOW_ACTIVE_RUN_ENTRY_TYPE),
+    ) as { data: { runPath: string } };
+    const runPath = runEntry.data.runPath;
+    const wfStep = harness.tools.get("workflow_step")!;
+
+    await harness.commands.get("readonly")!.handler("on", tuiCtx);
+    await wfCmd.handler('run custom-review scope=docs goal="Blocked in readonly"', tuiCtx);
+    expect(harness.notifications[harness.notifications.length - 1]?.text).toContain("[guard-readonly]");
+    await wfCmd.handler('amend src "blocked in readonly"', tuiCtx);
+    expect(harness.notifications[harness.notifications.length - 1]?.text).toContain("[guard-readonly]");
+    await wfCmd.handler("stop blocked", tuiCtx);
+    expect(harness.notifications[harness.notifications.length - 1]?.text).toContain("[guard-readonly]");
+    expect((await wfStep.execute("ro-status", { action: "status" }, undefined, undefined, tuiCtx)).isError).toBeUndefined();
+    const roComplete = await wfStep.execute("ro-comp", { action: "complete", outcome: "ok" }, undefined, undefined, tuiCtx);
+    expect(roComplete.isError).toBe(true);
+    expect(roComplete.content[0]?.text).toContain("[guard-readonly]");
+    await harness.commands.get("readonly")!.handler("off", tuiCtx);
+
+    // 5. amend, needs_decision -> answer, resume, stop
+    await wfCmd.handler('amend src "allow source edits"', printCtx);
+    expect(harness.notifications[harness.notifications.length - 1]?.text).toContain('Expanded workflow "review-cycle" scope with "src"');
+
+    const paused = await wfStep.execute(
+      "s-pause",
+      { action: "complete", outcome: "needs_decision", decisionPrompt: "Proceed with option A?" },
+      undefined,
+      undefined,
+      printCtx,
+    );
+    expect(paused.isError).toBeUndefined();
+    expect(readWorkflowRunSnapshot(runPath)?.pendingDecisions).toHaveLength(1);
+
+    await wfCmd.handler("answer Option A approved", printCtx);
+    const afterAnswer = readWorkflowRunSnapshot(runPath)!;
+    expect(afterAnswer.pendingDecisions).toHaveLength(0);
+    expect(afterAnswer.activeAttempts).toHaveLength(1);
+
+    await wfCmd.handler("resume", printCtx);
+    expect(readWorkflowRunSnapshot(runPath)?.activeAttempts).toHaveLength(1);
+
+    await wfCmd.handler("stop Finished testing", printCtx);
+    expect(readWorkflowRunSnapshot(runPath)?.status).toBe("stopped");
+  });
+
+  it("propagates real delegated subagent mutations on error, protects custom runs_dir run.json, avoids mutating run.json on invalid dispatch, and honors teaWorkflow=false opt-out", async () => {
+    // 1. Real delegated write-then-error subagent propagates mutated=true to agent_before_settle
+    const repo = makeTempDir("tea-wf-l2-mut-");
+    mkdirSync(join(repo, "docs"), { recursive: true });
+    mkdirSync(join(repo, ".tea", "workflows"), { recursive: true });
+    const mutTwl = [
+      'workflow "mut-wf" {',
+      '  runs_dir = "custom-runs"',
+      "  entry    = impl",
+      "  request {",
+      "    required = []",
+      "  }",
+      "  node impl {",
+      '    execution   = "delegated"',
+      '    skill       = "tdd"',
+      '    goal        = "Modify docs within scope"',
+      "    write_scope = request.scope",
+      '    on "ok"     -> finish',
+      '    on "failed" -> block("failed")',
+      "  }",
+      "}",
+    ].join("\n");
+    writeFileSync(join(repo, ".tea", "workflows", "mut-wf.twl"), mutTwl, "utf8");
+
+    const runtimeDir = makeTempDir("tea-wf-mut-rt-");
+    const { runtime, model } = await createOfflineRuntime(runtimeDir);
+    const targetFile = join(repo, "docs", "mutated.txt");
+    const mutHarness = createHarness({
+      modelRuntime: runtime,
+      streamFn: makeToolThenErrorStream(model, "write", { path: targetFile, content: "mutated-by-delegated" }),
+    });
+    // Configure a writable agent card + failing before_settle gate
+    const agentsDir = join(mutHarness.teaHome, "agents");
+    mkdirSync(agentsDir, { recursive: true });
+    writeFileSync(
+      join(agentsDir, "writer.md"),
+      "---\nname: writer\ndescription: Writable test agent\ncapability: write\n---\nWrite requested files.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(mutHarness.teaHome, "tea.local.json"),
+      JSON.stringify({
+        mounts: { agents: [agentsDir] },
+        subagents: { profiles: { writer: { capability: "write" } } },
+        gates: [{ id: "fail-gate", command: [process.execPath, "-e", "process.exit(1)"], triggers: ["before_settle"], enabled: true, onMissing: "block" }],
+      }),
+      "utf8",
+    );
+    approveProjectTrust(mutHarness.teaHome, repo);
+    const mutCtx = mutHarness.makeCtx(repo, { mode: "print", model });
+
+    await mutHarness.commands.get("wf")!.handler("run mut-wf scope=docs", mutCtx);
+    const runEntry = [...mutHarness.entries].reverse().find(
+      (e) => Boolean(e && typeof e === "object" && (e as { customType?: unknown }).customType === WORKFLOW_ACTIVE_RUN_ENTRY_TYPE),
+    ) as { data: { runPath: string } };
+    const runPath = runEntry.data.runPath;
+    const wfStep = mutHarness.tools.get("workflow_step")!;
+
+    // Real dispatch_delegated executes write tool then errors on turn 2
+    const dispatchRes = await wfStep.execute(
+      "tc-mut-1",
+      { action: "dispatch_delegated", nodeId: "impl", agent: "writer", prompt: "Write docs/mutated.txt" },
+      undefined,
+      undefined,
+      mutCtx,
+    );
+    expect(dispatchRes.isError).toBe(true);
+    expect(dispatchRes.details.mutated).toBe(true);
+    expect(readFileSync(targetFile, "utf8")).toBe("mutated-by-delegated");
+
+    // Feed real workflow_step result into tool_result handlers and verify before_settle gate blocks
+    for (const fn of mutHarness.handlers.get("tool_result") ?? []) {
+      await fn({ toolCallId: "tc-mut-1", toolName: "workflow_step", isError: dispatchRes.isError, details: dispatchRes.details }, mutCtx);
+    }
+    let settleTriggered = false;
+    for (const fn of mutHarness.handlers.get("agent_before_settle") ?? []) {
+      const res = await fn({ outcome: "completed", entries: [] }, mutCtx);
+      if (res && typeof res === "object" && "continue" in res) settleTriggered = true;
+    }
+    expect(settleTriggered).toBe(true);
+
+    // 2. Delegated subagent cannot directly overwrite custom runs_dir run.json (activeWorkflowRunPaths guard)
+    const guardRepo = makeTempDir("tea-wf-l2-guard-");
+    mkdirSync(join(guardRepo, ".tea", "workflows"), { recursive: true });
+    writeFileSync(join(guardRepo, ".tea", "workflows", "mut-wf.twl"), mutTwl, "utf8");
+    const guardRunPathHolder = { path: "" };
+    const guardHarness = createHarness({
+      modelRuntime: runtime,
+      streamFn: (() => {
+        let turn = 0;
+        return () => {
+          turn += 1;
+          const msg = turn === 1
+            ? {
+                role: "assistant",
+                content: [{ type: "toolCall", id: "tc-g1", name: "write", arguments: { path: guardRunPathHolder.path, content: '{"corrupted":true}' } }],
+                api: model.api, provider: model.provider, model: model.id,
+                usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                stopReason: "toolUse", timestamp: Date.now(),
+              }
+            : {
+                role: "assistant",
+                content: [{ type: "text", text: "blocked as expected" }],
+                api: model.api, provider: model.provider, model: model.id,
+                usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                stopReason: "stop", timestamp: Date.now(),
+              };
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield { type: "start", partial: { ...msg, content: [] } };
+              yield { type: "done", reason: msg.stopReason, message: msg };
+            },
+            result: async () => msg,
+          };
+        };
+      })(),
+    });
+    const guardAgentsDir = join(guardHarness.teaHome, "agents");
+    mkdirSync(guardAgentsDir, { recursive: true });
+    writeFileSync(join(guardAgentsDir, "writer.md"), "---\nname: writer\ndescription: Writable test agent\ncapability: write\n---\nTry write.\n", "utf8");
+    writeFileSync(
+      join(guardHarness.teaHome, "tea.local.json"),
+      JSON.stringify({
+        mounts: { agents: [guardAgentsDir] },
+        subagents: { profiles: { writer: { capability: "write" } } },
+      }),
+      "utf8",
+    );
+    approveProjectTrust(guardHarness.teaHome, guardRepo);
+    const guardCtx = guardHarness.makeCtx(guardRepo, { mode: "print", model });
+
+    await guardHarness.commands.get("wf")!.handler("run mut-wf", guardCtx);
+    const guardRunEntry = [...guardHarness.entries].reverse().find(
+      (e) => Boolean(e && typeof e === "object" && (e as { customType?: unknown }).customType === WORKFLOW_ACTIVE_RUN_ENTRY_TYPE),
+    ) as { data: { runPath: string } };
+    guardRunPathHolder.path = guardRunEntry.data.runPath;
+    expect(guardRunPathHolder.path).toContain("custom-runs");
+
+    await guardHarness.tools.get("workflow_step")!.execute(
+      "tc-g-exec",
+      { action: "dispatch_delegated", nodeId: "impl", agent: "writer", prompt: "Try overwriting run.json" },
+      undefined,
+      undefined,
+      guardCtx,
+    );
+    expect(readWorkflowRunSnapshot(guardRunPathHolder.path)?.workflowId).toBe("mut-wf");
+
+    // 3. dispatch_delegated on a ready coordinator node fails BEFORE calling begin (revision unchanged)
+    const coordRepo = makeTempDir("tea-wf-l2-coord-");
+    mkdirSync(join(coordRepo, ".tea", "workflows"), { recursive: true });
+    const coordTwl = [
+      'workflow "coord-only" {',
+      '  runs_dir = ".tea-workflow/runs"',
+      "  entry    = a",
+      "  request {",
+      "    required = []",
+      "  }",
+      "  node a {",
+      '    execution   = "coordinator"',
+      '    skill       = "tdd"',
+      '    goal        = "Coordinator step"',
+      '    on "ok"     -> finish',
+      '    on "failed" -> block("failed")',
+      "  }",
+      "}",
+    ].join("\n");
+    writeFileSync(join(coordRepo, ".tea", "workflows", "coord-only.twl"), coordTwl, "utf8");
+    const coordHarness = createHarness();
+    approveProjectTrust(coordHarness.teaHome, coordRepo);
+    const coordCtx = coordHarness.makeCtx(coordRepo, { mode: "print" });
+    await coordHarness.commands.get("wf")!.handler("run coord-only", coordCtx);
+    const coordEntry = [...coordHarness.entries].reverse().find(
+      (e) => Boolean(e && typeof e === "object" && (e as { customType?: unknown }).customType === WORKFLOW_ACTIVE_RUN_ENTRY_TYPE),
+    ) as { data: { runPath: string } };
+    const startedSnap = readWorkflowRunSnapshot(coordEntry.data.runPath)!;
+    expect(startedSnap.activeAttempts).toHaveLength(1);
+    const rec = runTwlCommandSync(
+      [
+        "recover",
+        `--run=${coordEntry.data.runPath}`,
+        `--attempt=${startedSnap.activeAttempts[0]!.attemptId}`,
+        "--reason=interrupted",
+        `--revision=${startedSnap.revision}`,
+        "--json",
+      ],
+      { cwd: coordRepo, env: coordHarness.env },
+    );
+    expect(rec.ok).toBe(true);
+    const beforeSnap = readWorkflowRunSnapshot(coordEntry.data.runPath)!;
+    expect(beforeSnap.activeAttempts).toHaveLength(0);
+    expect(beforeSnap.readyNodes.map((n) => n.nodeId)).toEqual(["a"]);
+    const badDispatch = await coordHarness.tools.get("workflow_step")!.execute(
+      "tc-bad-del",
+      { action: "dispatch_delegated", nodeId: "a", prompt: "should fail before begin" },
+      undefined,
+      undefined,
+      coordCtx,
+    );
+    expect(badDispatch.isError).toBe(true);
+    const afterSnap = readWorkflowRunSnapshot(coordEntry.data.runPath)!;
+    expect(afterSnap.revision).toBe(beforeSnap.revision);
+    expect(afterSnap.activeAttempts).toHaveLength(0);
+
+    // 4. bundledExtensions.teaWorkflow: false fails closed on /wf, workflow_draft, workflow_step
+    const optOutHarness = createHarness();
+    writeFileSync(
+      join(optOutHarness.teaHome, "tea.local.json"),
+      JSON.stringify({ bundledExtensions: { teaWorkflow: false } }),
+      "utf8",
+    );
+    const optOutCtx = optOutHarness.makeCtx(repo, { mode: "tui" });
+    await optOutHarness.commands.get("wf")!.handler("list", optOutCtx);
+    expect(optOutHarness.notifications.some((n) => n.text.includes("disabled"))).toBe(true);
+    expect((await optOutHarness.tools.get("workflow_draft")!.execute("o1", { action: "validate", name: "x", twlContent: mutTwl }, undefined, undefined, optOutCtx)).isError).toBe(true);
+    expect((await optOutHarness.tools.get("workflow_step")!.execute("o2", { action: "status" }, undefined, undefined, optOutCtx)).isError).toBe(true);
+
+    // Sanity check unused runPath variable to avoid lint noise
+    expect(runPath).toContain("custom-runs");
+  });
+});

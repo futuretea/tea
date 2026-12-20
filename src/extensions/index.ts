@@ -9,11 +9,13 @@ import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
 import { registerStartupHeaderExtension } from "./startup-header-ext.js";
 import { registerSubagentExtension } from "./subagent-ext.js";
 import { registerTuiFooterExtension } from "./tui-footer-ext.js";
+import { registerWorkflowObserverExtension } from "./workflow/workflow-observer-ext.js";
 import { registerWorkingStatusExtension } from "./working-status-ext.js";
 
 export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   registerMountsExtension(pi, env);
   registerGuardGateExtension(pi, env);
+  registerWorkflowObserverExtension(pi, env);
   registerSubagentExtension(pi, env);
   registerBtwExtension(pi, env);
   registerClearExtension(pi);

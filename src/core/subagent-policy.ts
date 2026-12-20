@@ -89,6 +89,7 @@ export interface SubagentRequest {
   grantedSkills?: ReadonlyArray<GrantedSkillContent>;
   guardrails?: GuardrailsConfig;
   readonlyModeEnabled?: boolean;
+  activeWorkflowRunPaths?: readonly string[];
   maxTurns?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -189,7 +190,11 @@ function evaluateSubagentToolBlock(
   const decision = evaluateToolCallGuardrail(
     { toolName, input, cwd: request.cwd },
     effectiveGuardrails,
-    { readonlyModeEnabled: effectiveReadonly, gitWriteAuthorizedOnce: false },
+    {
+      readonlyModeEnabled: effectiveReadonly,
+      gitWriteAuthorizedOnce: false,
+      activeWorkflowRunPaths: request.activeWorkflowRunPaths,
+    },
   );
   if (decision.action === "block") return decision.reason;
 

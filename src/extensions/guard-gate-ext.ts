@@ -18,6 +18,7 @@ import {
   evaluateOptionalPreWriteGuard,
 } from "./guard/tool-output-guard.js";
 import { findLatestBranchCustomEntryData } from "./session/branch-state.js";
+import { readSessionActiveWorkflowRunPaths } from "./workflow/active-run-state.js";
 
 const READONLY_MODE_ENTRY_TYPE = "tea-readonly-mode";
 const LEGACY_PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
@@ -26,7 +27,7 @@ const GIT_ALLOW_STATUS_KEY = "tea-git-allow";
 const GATE_BYPASS_STATUS_KEY = "tea-gate-bypass";
 const READONLY_PROMPT_NOTICE =
   "[tea-readonly] Session read-only guardrail mode is ON. Do not attempt file edits, writes, or mutating shell commands; the user can run /readonly off when ready to edit.";
-const SUBAGENT_MUTATION_TOOLS = new Set(["subagent", "parallel_readonly_subagents"]);
+const SUBAGENT_MUTATION_TOOLS = new Set(["subagent", "parallel_readonly_subagents", "workflow_step"]);
 const GATE_AUDIT_ENTRY_TYPE = "tea-gate-audit";
 const MAX_CONSECUTIVE_SAME_SUMMARY = 2;
 const MAX_TOTAL_AUTO_CONTINUE = 3;
@@ -296,7 +297,11 @@ async function handleGuardToolCall(
       toolAnnotations: lookupToolAnnotations(pi, event.toolName),
     },
     effective.guardrails,
-    { readonlyModeEnabled: state.readonlyModeEnabled, gitWriteAuthorizedOnce: state.gitWriteAuthorizedOnce },
+    {
+      readonlyModeEnabled: state.readonlyModeEnabled,
+      gitWriteAuthorizedOnce: state.gitWriteAuthorizedOnce,
+      activeWorkflowRunPaths: readSessionActiveWorkflowRunPaths(ctx),
+    },
   );
 
   const auth = await resolveGitAuthorizationAndCommit({ event, decision, state, ctx });

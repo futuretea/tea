@@ -1,0 +1,277 @@
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import { buildDoctorReport } from "../../src/cli/doctor.js";
+import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+interface MockHarness {
+  readonly teaHome: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly handlers: Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>;
+  readonly commands: Map<string, { description?: string; handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }>;
+  entries: unknown[];
+  readonly notifications: Array<{ text: string; level?: string }>;
+  readonly statuses: Map<string, string | undefined>;
+  readonly widgets: Map<string, unknown>;
+  makeCtx(cwd: string, mode?: string): ExtensionContext;
+  emit(eventName: string, event: unknown, ctx: ExtensionContext): Promise<unknown[]>;
+}
+
+function createHarness(): MockHarness {
+  const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+  const commands = new Map<string, { description?: string; handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }>();
+  const notifications: Array<{ text: string; level?: string }> = [];
+  const statuses = new Map<string, string | undefined>();
+  const widgets = new Map<string, unknown>();
+
+  const teaHome = makeTempDir("tea-wf-ext-home-");
+  const env = { ...process.env, TEA_HOME: teaHome };
+
+  const harness: MockHarness = {
+    teaHome,
+    env,
+    handlers,
+    commands,
+    entries: [],
+    notifications,
+    statuses,
+    widgets,
+    makeCtx(cwd: string, mode = "tui"): ExtensionContext {
+      return {
+        cwd,
+        hasUI: mode === "tui",
+        mode,
+        sessionManager: {
+          getBranch: () => harness.entries,
+          getEntries: () => harness.entries,
+          getSessionId: () => "sess-1",
+          getLeafId: () => null,
+        },
+        ui: {
+          notify: (text: string, level?: string) => notifications.push({ text, level }),
+          setStatus: (key: string, text: string | undefined) => statuses.set(key, text),
+          setWidget: (key: string, content: unknown) => {
+            if (content === undefined) widgets.delete(key);
+            else widgets.set(key, content);
+          },
+          setHeader: () => {},
+          setFooter: () => {},
+          setEditorComponent: () => {},
+          setWorkingMessage: () => {},
+          confirm: async () => false,
+        },
+      } as unknown as ExtensionContext;
+    },
+    async emit(eventName: string, event: unknown, ctx: ExtensionContext): Promise<unknown[]> {
+      const out: unknown[] = [];
+      for (const fn of handlers.get(eventName) ?? []) {
+        out.push(await fn(event, ctx));
+      }
+      return out;
+    },
+  };
+
+  const pi = {
+    on(name: string, fn: (event: unknown, ctx: ExtensionContext) => unknown) {
+      const list = handlers.get(name) ?? [];
+      list.push(fn);
+      handlers.set(name, list);
+    },
+    registerCommand(name: string, def: { description?: string; handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }) {
+      commands.set(name, def);
+    },
+    registerTool() {},
+    registerMessageRenderer() {},
+    registerMarkdownTransformer() {},
+    registerToolRenderer() {},
+    registerShortcut() {},
+    appendEntry(customType: string, data: unknown) {
+      harness.entries.push({ type: "custom", customType, data });
+    },
+    getAllTools: () => [],
+  } as unknown as ExtensionAPI;
+
+  registerTeaBuiltinExtensions(pi, env);
+  return harness;
+}
+
+function writeRun(runPath: string, workflowId: string, status: string, revision: number): void {
+  writeFileSync(
+    runPath,
+    JSON.stringify({
+      schema_version: "twl.run.v1",
+      workflow_id: workflowId,
+      run_id: "r1",
+      run_ref: runPath,
+      repo_root: "",
+      runs_dir: ".custom/runs",
+      status,
+      revision,
+      finish_reached: status === "completed",
+      budget: { used: 1, limit: 3 },
+      nodes: {
+        step1: { id: "step1", spec: { execution: "coordinator" }, status: status === "completed" ? "done" : "running", attempts: [] },
+      },
+      updated_at: "2026-12-19T10:00:00Z",
+    }),
+    "utf8",
+  );
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("workflow observer extension self-check", () => {
+  it("observes custom-dir runs, guards run.json, handles !tea-workflow followed by !git status, and respects detach/non-TUI", async () => {
+    const harness = createHarness();
+    const repo = makeTempDir("tea-wf-ext-repo-");
+    const runDir = join(repo, ".custom", "runs", "sample-flow", "r1");
+    mkdirSync(runDir, { recursive: true });
+    const runPath = join(runDir, "run.json");
+    writeRun(runPath, "sample-flow", "active", 1);
+
+    const ctx = harness.makeCtx(repo, "tui");
+    await harness.emit("session_start", {}, ctx);
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
+    expect(harness.widgets.has("tea-workflow-active")).toBe(false);
+
+    // !tea-workflow init followed by !git status still observes the workflow run on reload/before_agent_start
+    harness.entries.push(
+      {
+        type: "message",
+        message: {
+          role: "bashExecution",
+          command: `tea-workflow init --workflow wf.twl --repo-root . --run-id r1 --json`,
+          output: JSON.stringify({ run_ref: ".custom/runs/sample-flow/r1/run.json" }),
+        },
+      },
+      {
+        type: "message",
+        message: {
+          role: "bashExecution",
+          command: "git status",
+          output: "On branch main",
+        },
+      },
+    );
+    await harness.emit("session_start", {}, ctx);
+    expect(harness.statuses.get("tea-workflow")).toBe("[WF:sample-flow 0/1]");
+    expect(harness.widgets.has("tea-workflow-active")).toBe(true);
+
+    // Repeated /reload does not append duplicate pin entries
+    const pinCountBefore = harness.entries.filter(
+      (e) => Boolean(e && typeof e === "object" && (e as { customType?: unknown }).customType === "tea-workflow-active-run"),
+    ).length;
+    await harness.emit("session_start", {}, ctx);
+    const pinCountAfter = harness.entries.filter(
+      (e) => Boolean(e && typeof e === "object" && (e as { customType?: unknown }).customType === "tea-workflow-active-run"),
+    ).length;
+    expect(pinCountAfter).toBe(pinCountBefore);
+
+    // Guard blocks direct edit on the tracked custom run.json
+    const blockResults = await harness.emit(
+      "tool_call",
+      { toolCallId: "tc-1", toolName: "write", input: { path: ".custom/runs/sample-flow/r1/run.json", content: "{}" } },
+      ctx,
+    );
+    expect(blockResults.some((r) => Boolean(r && typeof r === "object" && (r as { block?: boolean }).block))).toBe(true);
+
+    // Transition to completed notifies once and clears widget/status
+    writeRun(runPath, "sample-flow", "completed", 2);
+    await harness.emit("agent_settled", { aborted: false }, ctx);
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
+    expect(harness.widgets.has("tea-workflow-active")).toBe(false);
+    expect(harness.notifications.filter((n) => n.text.includes('Workflow "sample-flow"'))).toHaveLength(1);
+
+    // Reloading onto completed run does NOT duplicate completion notice
+    await harness.emit("session_start", {}, ctx);
+    expect(harness.notifications.filter((n) => n.text.includes('Workflow "sample-flow"'))).toHaveLength(1);
+
+    // Explicit /workflow detach stays detached across before_agent_start (zero prompt clobbering)
+    writeRun(runPath, "sample-flow", "active", 3);
+    const wfCmd = harness.commands.get("workflow");
+    expect(wfCmd).toBeDefined();
+    await wfCmd!.handler("detach", ctx);
+    const promptOpts = { contextFiles: [], skills: [], sections: {} as Record<string, string> };
+    const beforeResults = await harness.emit("before_agent_start", { systemPromptOptions: promptOpts }, ctx);
+    expect(beforeResults.every((r) => !(r && typeof r === "object" && "systemPrompt" in r))).toBe(true);
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
+    expect(harness.widgets.has("tea-workflow-active")).toBe(false);
+
+    // Non-TUI mode never mounts widget
+    const printCtx = harness.makeCtx(repo, "print");
+    await wfCmd!.handler(`attach "${runPath}"`, printCtx);
+    expect(harness.widgets.has("tea-workflow-active")).toBe(false);
+  });
+
+  it("supports session_tree branch switching, persists explicit attach on auto-discovered runs, respects teaWorkflow=false opt-out, and reports TEA_WORKFLOW_BIN in doctor", async () => {
+    const harness = createHarness();
+    const repo = makeTempDir("tea-wf-branch-repo-");
+    const runADir = join(repo, ".tea-workflow", "runs", "flow-a", "r1");
+    const runBDir = join(repo, ".custom", "runs", "flow-b", "r1");
+    mkdirSync(runADir, { recursive: true });
+    mkdirSync(runBDir, { recursive: true });
+    const runA = join(runADir, "run.json");
+    const runB = join(runBDir, "run.json");
+    writeRun(runA, "flow-a", "active", 1);
+    writeRun(runB, "flow-b", "active", 1);
+
+    const ctx = harness.makeCtx(repo, "tui");
+    const wfCmd = harness.commands.get("workflow")!;
+
+    // Auto-discovers flow-a on startup, and explicit /workflow attach persists the pin entry
+    await harness.emit("session_start", {}, ctx);
+    expect(harness.statuses.get("tea-workflow")).toBe("[WF:flow-a 0/1]");
+    await wfCmd.handler(`attach "${runA}"`, ctx);
+    const branchA = [...harness.entries];
+    expect(
+      branchA.some((e) => Boolean(e && typeof e === "object" && (e as { customType?: unknown }).customType === "tea-workflow-active-run")),
+    ).toBe(true);
+
+    // Switch session_tree to branch B pinned to flow-b
+    harness.entries = [{ type: "custom", customType: "tea-workflow-active-run", data: { runPath: runB } }];
+    await harness.emit("session_tree", {}, ctx);
+    expect(harness.statuses.get("tea-workflow")).toBe("[WF:flow-b 0/1]");
+
+    // Switch session_tree to branch C explicitly detached
+    harness.entries = [{ type: "custom", customType: "tea-workflow-active-run", data: { runPath: null } }];
+    await harness.emit("session_tree", {}, ctx);
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
+    expect(harness.widgets.has("tea-workflow-active")).toBe(false);
+
+    // Disable bundledExtensions.teaWorkflow -> observer clears UI and warns on /workflow
+    harness.entries = branchA;
+    writeFileSync(
+      join(harness.teaHome, "tea.local.json"),
+      JSON.stringify({ bundledExtensions: { teaWorkflow: false } }),
+      "utf8",
+    );
+    await harness.emit("session_start", {}, ctx);
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
+    expect(harness.widgets.has("tea-workflow-active")).toBe(false);
+
+    // TEA_WORKFLOW_BIN override reflected in doctor (valid and missing)
+    const customWf = join(repo, "custom-wf.sh");
+    writeFileSync(customWf, "#!/bin/sh\necho tea-workflow 0.3.1\n", "utf8");
+    chmodSync(customWf, 0o755);
+    const validDoc = buildDoctorReport(repo, { ...harness.env, TEA_WORKFLOW_BIN: customWf });
+    expect(validDoc.bundledTools.teaWorkflow).toEqual({ available: true, source: "env" });
+
+    const missingDoc = buildDoctorReport(repo, { ...harness.env, TEA_WORKFLOW_BIN: join(repo, "missing-wf") });
+    expect(missingDoc.bundledTools.teaWorkflow.available).toBe(false);
+  });
+});

@@ -9,6 +9,7 @@ import { resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers
 import { SessionModelRuntimeCache } from "../../core/subagent/usage-bridge.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 import { readSessionReadonlyMode } from "../subagent-overrides.js";
+import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import { type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOverlay } from "./overlay.js";
 
 interface OverlayHandleLike {
@@ -115,6 +116,7 @@ function createSideSessionPromise(
     return {
       guardrails: resolveEffectiveConfig(teaHome, liveCtx.cwd, env).effective.guardrails,
       readonlyModeEnabled: readSessionReadonlyMode(liveCtx),
+      activeWorkflowRunPaths: readSessionActiveWorkflowRunPaths(liveCtx),
     };
   };
   const initialPolicy = readLivePolicy();
