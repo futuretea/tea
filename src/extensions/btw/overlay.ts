@@ -1,8 +1,8 @@
-import { CURSOR_MARKER, type KeyId, Markdown, type MarkdownTheme, matchesKey, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER } from "@earendil-works/pi-tui";
 import type { BtwExchange, BtwStreamEvent, BtwThreadMode } from "../../core/btw/side-session.js";
 import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
-import { formatTurnHeaderLines, wrapPlainLineToWidth as wrapPlainLine } from "../prompt-editor-ext.js";
+import { wrapPlainLineToWidth as wrapPlainLine } from "../prompt-editor-ext.js";
 import {
   ToolTimelineGroupTracker,
   countDiffLineStats,
@@ -10,174 +10,26 @@ import {
   formatCompactThinkingLine,
   formatGroupedToolBulletLine,
 } from "../tool-timeline-group.js";
-import { type TeaTurnTimingData, formatTurnTimingLine } from "../working-status-ext.js";
+import { formatGhostPlaceholderLine } from "../tui/prompt-suggestion-controller.js";
+import { formatTurnTimingLine } from "../working-status-ext.js";
+import {
+  type BtwBlock,
+  type BtwOverlayTheme,
+  type BtwSpecialKey,
+  extractInsertableText,
+  matchSpecialKey,
+  needsBtwBlankSeparator,
+  overlayTitle,
+  renderMarkdownLines,
+  renderUserLines,
+  sliceDraftAroundCursor,
+} from "./overlay-format.js";
 
 const BLINK_INTERVAL_MS = 500;
 const CHROME_ROWS = 5;
-const BRACKETED_PASTE_START = "\x1b[200~";
-const BRACKETED_PASTE_END = "\x1b[201~";
 
 export type BtwDrawerSize = "compact" | "expanded";
-
-export interface BtwOverlayTheme {
-  fg(color: string, text: string): string;
-  bold(text: string): string;
-}
-
-type BtwBlock =
-  | { kind: "user"; text: string }
-  | { kind: "thinking"; text: string; startedAt: number; endedAt?: number; streaming: boolean }
-  | { kind: "tool"; toolCallId: string }
-  | { kind: "assistant"; text: string; streaming: boolean }
-  | { kind: "error"; text: string }
-  | { kind: "timing"; data: TeaTurnTimingData };
-
-type BtwSpecialKey =
-  | "toggle_focus"
-  | "toggle_size"
-  | "escape"
-  | "enter"
-  | "backspace"
-  | "delete"
-  | "home"
-  | "end"
-  | "kill_line"
-  | "kill_to_end"
-  | "delete_word"
-  | "left"
-  | "right"
-  | "up"
-  | "down"
-  | "page_up"
-  | "page_down";
-
-const KEY_BINDING_MAP: ReadonlyArray<readonly [KeyId, BtwSpecialKey]> = [
-  ["ctrl+`", "toggle_focus"],
-  ["alt+/", "toggle_focus"],
-  ["shift+tab", "toggle_size"],
-  ["alt+w", "toggle_size"],
-  ["alt+shift+w", "toggle_size"],
-  ["escape", "escape"],
-  ["enter", "enter"],
-  ["backspace", "backspace"],
-  ["delete", "delete"],
-  ["home", "home"],
-  ["ctrl+a", "home"],
-  ["end", "end"],
-  ["ctrl+e", "end"],
-  ["ctrl+u", "kill_line"],
-  ["ctrl+k", "kill_to_end"],
-  ["ctrl+w", "delete_word"],
-  ["left", "left"],
-  ["right", "right"],
-  ["up", "up"],
-  ["down", "down"],
-  ["pageUp", "page_up"],
-  ["pageDown", "page_down"],
-];
-
-function matchSpecialKey(data: string): BtwSpecialKey | null {
-  for (const [keyId, action] of KEY_BINDING_MAP) {
-    if (matchesKey(data, keyId)) return action;
-  }
-  return null;
-}
-
-function extractInsertableText(data: string): string | null {
-  let raw = data;
-  if (raw.startsWith(BRACKETED_PASTE_START)) {
-    raw = raw.slice(BRACKETED_PASTE_START.length);
-    if (raw.endsWith(BRACKETED_PASTE_END)) raw = raw.slice(0, -BRACKETED_PASTE_END.length);
-  } else if (raw.startsWith("\x1b")) {
-    return null;
-  }
-  const normalized = raw.replace(/\r\n|\r|\n/g, " ").replace(/[\x00-\x1f\x7f]/g, "");
-  return normalized.length > 0 ? normalized : null;
-}
-
-function buildOverlayMarkdownTheme(theme: BtwOverlayTheme): MarkdownTheme {
-  return {
-    heading: (t) => theme.bold(theme.fg("accent", t)),
-    link: (t) => theme.fg("accent", t),
-    linkUrl: (t) => theme.fg("dim", t),
-    code: (t) => theme.fg("accent", t),
-    codeBlock: (t) => theme.fg("muted", t),
-    codeBlockBorder: (t) => theme.fg("borderMuted", t),
-    quote: (t) => theme.fg("muted", t),
-    quoteBorder: (t) => theme.fg("borderMuted", t),
-    hr: (t) => theme.fg("borderMuted", t),
-    listBullet: (t) => theme.fg("accent", t),
-    bold: (t) => theme.bold(t),
-    italic: (t) => t,
-    strikethrough: (t) => theme.fg("dim", t),
-    underline: (t) => t,
-  };
-}
-
-function renderMarkdownLines(text: string, width: number, theme: BtwOverlayTheme, streaming: boolean): string[] {
-  const safeWidth = Math.max(4, width - (streaming ? 1 : 0));
-  const md = new Markdown(text, 1, 0, buildOverlayMarkdownTheme(theme), {
-    color: (t) => theme.fg("text", t),
-  });
-  const out = [...md.render(safeWidth)];
-  while (out.length > 0 && out[out.length - 1]?.trim() === "") out.pop();
-  if (streaming) {
-    const cursor = theme.fg("accent", "▍");
-    let targetIdx = out.length - 1;
-    while (targetIdx > 0 && /^`{3,}\s*$/.test(stripTerminalSequences(out[targetIdx] ?? "").trim())) {
-      targetIdx -= 1;
-    }
-    if (targetIdx < 0) out.push(` ${cursor}`);
-    else out[targetIdx] = `${(out[targetIdx] ?? "").trimEnd()}${cursor}`;
-  }
-  return out;
-}
-
-function renderUserLines(text: string, width: number, theme: BtwOverlayTheme, showDivider: boolean): string[] {
-  const lines = formatTurnHeaderLines(text.replace(/\t/g, "    "), width, theme);
-  return showDivider ? lines : lines.slice(1);
-}
-
-function sliceDraftAroundCursor(draft: string, cursorPos: number, budget: number): { before: string; after: string } {
-  const beforeChars = Array.from(draft.slice(0, cursorPos));
-  const afterChars = Array.from(draft.slice(cursorPos));
-  const maxBefore = Math.max(0, budget - 1);
-  let beforeWidth = 0;
-  let start = beforeChars.length;
-  while (start > 0) {
-    const w = measureVisibleWidth(beforeChars[start - 1] ?? "");
-    if (beforeWidth + w > maxBefore) break;
-    beforeWidth += w;
-    start -= 1;
-  }
-  const visibleBefore = beforeChars.slice(start).join("");
-  const remaining = Math.max(0, budget - beforeWidth);
-  let afterWidth = 0;
-  let end = 0;
-  while (end < afterChars.length) {
-    const w = measureVisibleWidth(afterChars[end] ?? "");
-    if (afterWidth + w > remaining) break;
-    afterWidth += w;
-    end += 1;
-  }
-  return { before: visibleBefore, after: afterChars.slice(0, end).join("") };
-}
-
-const COMPACT_BTW_KINDS = new Set<BtwBlock["kind"]>(["thinking", "tool", "error"]);
-
-function needsBtwBlankSeparator(prevKind: BtwBlock["kind"] | null, nextKind: BtwBlock["kind"]): boolean {
-  if (prevKind === null) return false;
-  if (COMPACT_BTW_KINDS.has(prevKind) && (COMPACT_BTW_KINDS.has(nextKind) || nextKind === "timing")) {
-    return false;
-  }
-  return true;
-}
-
-function overlayTitle(mode: BtwThreadMode): string {
-  if (mode === "readonly") return "BTW · read-only";
-  if (mode === "tangent") return "BTW · tangent";
-  return "BTW";
-}
+export type { BtwOverlayTheme };
 
 export interface BtwOverlayCallbacks {
   readonly onSubmit: (text: string) => void;
@@ -187,6 +39,8 @@ export interface BtwOverlayCallbacks {
   readonly getSizeMode: () => BtwDrawerSize;
   readonly getMetaLabel: () => string;
   readonly isBusy: () => boolean;
+  readonly getSuggestion?: () => string | null;
+  readonly onDismissSuggestion?: () => void;
 }
 
 export interface BtwOverlayTui {
@@ -235,7 +89,9 @@ export class TeaBtwOverlay {
     else this.syncBlink();
   }
   resumeBlink(): void { this.setMounted(true); }
+  refreshSuggestion(): void { if (this.mounted) this.tui.requestRender(); }
   hasDraft(): boolean { return this.draft.trim().length > 0; }
+  isDraftEmpty(): boolean { return this.draft.length === 0; }
 
   clearTranscript(): void {
     this.blocks.length = 0;
@@ -441,16 +297,31 @@ export class TeaBtwOverlay {
     }
   }
 
+  private resolveVisibleSuggestion(): string | null {
+    if (this.draft.length > 0 || this.cb.isBusy()) return null;
+    const text = this.cb.getSuggestion?.();
+    return text && text.length > 0 ? text : null;
+  }
+
   private submitDraft(): void {
     if (this.cb.isBusy()) return;
     const text = this.draft.trim();
     if (!text) return;
     this.draft = "";
     this.cursorPos = 0;
+    this.cb.onDismissSuggestion?.();
     this.cb.onSubmit(text);
   }
 
   private applyEditingKey(key: BtwSpecialKey): boolean {
+    if (key === "tab") {
+      const suggestion = this.resolveVisibleSuggestion();
+      if (!suggestion) return false;
+      this.draft = suggestion;
+      this.cursorPos = suggestion.length;
+      this.cb.onDismissSuggestion?.();
+      return true;
+    }
     if (key === "enter") { this.submitDraft(); return true; }
     if (key === "backspace") { this.deleteCharBeforeCursor(); return true; }
     if (key === "delete") { this.deleteCharAtCursor(); return true; }
@@ -482,6 +353,7 @@ export class TeaBtwOverlay {
     }
     const text = extractInsertableText(data);
     if (!text) return;
+    this.cb.onDismissSuggestion?.();
     this.draft = this.draft.slice(0, this.cursorPos) + text + this.draft.slice(this.cursorPos);
     this.cursorPos += text.length;
     this.tui.requestRender();
@@ -492,7 +364,10 @@ export class TeaBtwOverlay {
     const escape = `Esc ${this.cb.isBusy() ? "stop" : "close"}`;
     const sizeLabel = this.cb.getSizeMode() === "expanded" ? "compact" : "tall";
     const budget = width - measureVisibleWidth(title) - 3;
-    const hints = [`Ctrl+\` main · Shift+Tab ${sizeLabel} · `, "Ctrl+` main · ", ""];
+    const hasSuggestion = this.resolveVisibleSuggestion() !== null;
+    const hints = hasSuggestion
+      ? [`Tab accept · Ctrl+\` main · Shift+Tab ${sizeLabel} · `, "Tab accept · Ctrl+` main · ", "Ctrl+` main · ", ""]
+      : [`Ctrl+\` main · Shift+Tab ${sizeLabel} · `, "Ctrl+` main · ", ""];
     const action = hints.map((hint) => `${hint}${escape}${scrollTag}`)
       .find((hint) => measureVisibleWidth(hint) <= budget) ?? escape;
     const meta = this.cb.getMetaLabel();
@@ -504,6 +379,11 @@ export class TeaBtwOverlay {
   private renderInputRow(innerWidth: number): string {
     const prefix = ` ${this.theme.fg("dim", ">")} `;
     const budget = Math.max(1, innerWidth - 4);
+    const suggestion = this.resolveVisibleSuggestion();
+    if (suggestion) {
+      const ghost = formatGhostPlaceholderLine(suggestion, Math.max(1, innerWidth - 3), 0, this.focused, this.theme);
+      return truncateAnsiToWidth(`${prefix}${ghost}`, innerWidth);
+    }
     if (!this.draft && !this.focused) {
       const hint = this.cb.isBusy() ? "Working... (Esc to stop)" : "Type a side question...";
       return truncateAnsiToWidth(`${prefix}${this.theme.fg("dim", hint)}`, innerWidth);

@@ -6,6 +6,7 @@ import { resolveEffectiveConfig } from "../../src/core/config-layers.js";
 import { persistPromptSuggestionConfig } from "../../src/core/config/prompt-suggestion-config.js";
 import {
   PROMPT_SUGGESTION_MAX_CHARS,
+  PROMPT_SUGGESTION_SKILL_INSTRUCTION,
   type PromptSuggestionEntryLike,
   buildRecentConversationPromptFromEntries,
   hasStoppedFinalAssistant,
@@ -211,5 +212,53 @@ describe("prompt suggestion context builder and validator", () => {
       registry,
     });
     expect(fallbackSession).toEqual({ ok: true, model: sessionModel, source: "session" });
+  });
+
+  it("includes bounded available skills in prompt and enforces /skill: whitelist in validatePromptSuggestion", () => {
+    const entries = [
+      { type: "message", message: { role: "user", content: "I finished editing auth.ts" } },
+      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Edits are complete." }] } },
+    ];
+
+    const withSkills = buildRecentConversationPromptFromEntries(entries, {
+      availableSkills: [
+        { name: "review-code", description: "P0/P1/P2 code review" },
+        { name: "review-code", description: "duplicate ignored" },
+        { name: "write-plan", description: "Line one\nLine two\x1b[31m" },
+      ],
+    });
+    expect(withSkills.prompt).toContain("<available_skills>");
+    expect(withSkills.prompt).toContain("- /skill:review-code: P0/P1/P2 code review");
+    expect(withSkills.prompt).toContain("- /skill:write-plan: Line one Line two");
+    expect(withSkills.prompt.match(/\/skill:review-code/g)).toHaveLength(1);
+    expect(withSkills.prompt).toContain(PROMPT_SUGGESTION_SKILL_INSTRUCTION);
+
+    const allowed = new Set(["review-code", "write-plan"]);
+    expect(
+      validatePromptSuggestion(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "/skill:review-code" }] },
+        "I finished editing auth.ts",
+        { allowedSkillNames: allowed },
+      ),
+    ).toEqual({ ok: true, text: "/skill:review-code" });
+    expect(
+      validatePromptSuggestion(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "/skill:review-code check auth.ts" }] },
+        "I finished editing auth.ts",
+        { allowedSkillNames: allowed },
+      ),
+    ).toEqual({ ok: true, text: "/skill:review-code check auth.ts" });
+
+    // Rejects unlisted, uppercase, malformed, or disallowed (e.g. BTW without allowedSkillNames) /skill: outputs
+    for (const bad of ["/skill:nonexistent", "/SKILL:review-code", "/skill:", "/skill:review-code"]) {
+      const opts = bad === "/skill:review-code" ? undefined : { allowedSkillNames: allowed };
+      expect(
+        validatePromptSuggestion(
+          { role: "assistant", stopReason: "stop", content: [{ type: "text", text: bad }] },
+          "hi",
+          opts,
+        ),
+      ).toEqual({ ok: false, abstained: false });
+    }
   });
 });

@@ -4,16 +4,19 @@ import { CURSOR_MARKER, renderFakeCursor, truncateToWidth, visibleWidth } from "
 import { resolveLocalConfigPath, resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { persistPromptSuggestionConfig } from "../../core/config/prompt-suggestion-config.js";
+import { loadNameListFile } from "../../core/mounts.js";
 import { recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
 import {
   PROMPT_SUGGESTION_TIMEOUT_MS,
   type PromptSuggestionEntryLike,
   type PromptSuggestionMessageLike,
+  type PromptSuggestionSkillInfo,
   buildRecentConversationPromptFromEntries,
   hasStoppedFinalAssistant,
   resolvePromptSuggestionModel,
   validatePromptSuggestion,
 } from "../../core/suggestion/prompt-suggestion.js";
+import { evaluateCandidateSkillFile } from "../mounts-ext.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
@@ -65,9 +68,41 @@ interface GenerationInput {
   readonly model: NonNullable<ExtensionContext["model"]>;
   readonly prompt: string;
   readonly latestUserText: string;
+  readonly allowedSkillNames: ReadonlySet<string>;
   readonly ctx: ExtensionContext;
   readonly controller: AbortController;
   readonly timeoutTimer: ReturnType<typeof setTimeout>;
+}
+
+function collectAvailableSkillsForSuggestion(
+  pi: ExtensionAPI,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): PromptSuggestionSkillInfo[] {
+  if (typeof pi.getCommands !== "function") return [];
+  const skillCmds = pi.getCommands().filter((cmd) => cmd.source === "skill");
+  if (skillCmds.length === 0) return [];
+
+  const tierRules = resolveEffectiveConfigCached(resolveTeaHome(env), cwd, env).effective.mounts.skillTiers;
+  const nameLists = new Map<string, Set<string>>();
+  for (const rule of tierRules) {
+    const fileRef = rule.match.nameListFile;
+    if (fileRef && !nameLists.has(fileRef)) {
+      nameLists.set(fileRef, loadNameListFile(fileRef, cwd));
+    }
+  }
+
+  const out: PromptSuggestionSkillInfo[] = [];
+  const seen = new Set<string>();
+  for (const cmd of skillCmds) {
+    const name = cmd.name.startsWith("skill:") ? cmd.name.slice("skill:".length) : cmd.name;
+    if (!name || seen.has(name)) continue;
+    const candidatePath = cmd.sourceInfo?.path || name;
+    if (evaluateCandidateSkillFile(candidatePath, name, tierRules, nameLists).tier === "disabled") continue;
+    seen.add(name);
+    out.push({ name, description: cmd.description });
+  }
+  return out;
 }
 
 function readBranchEntries(ctx: ExtensionContext): readonly PromptSuggestionEntryLike[] {
@@ -222,6 +257,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     readonly model: NonNullable<ExtensionContext["model"]>;
     readonly prompt: string;
     readonly latestUserText: string;
+    readonly allowedSkillNames: ReadonlySet<string>;
     readonly ctx: ExtensionContext;
   }): void {
     // Yield one macrotask so later agent_settled listeners (e.g. /goal continuations)
@@ -263,7 +299,8 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       return;
     }
 
-    const recent = buildRecentConversationPromptFromEntries(entries);
+    const availableSkills = collectAvailableSkillsForSuggestion(this.pi, ctx.cwd, this.env);
+    const recent = buildRecentConversationPromptFromEntries(entries, { availableSkills });
     if (!recent.hasContext) {
       this.notify();
       return;
@@ -289,12 +326,13 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       model: resolved.model,
       prompt: recent.prompt,
       latestUserText: recent.latestUserText,
+      allowedSkillNames: new Set(availableSkills.map((skill) => skill.name)),
       ctx,
     });
   }
 
   private async runGeneration(input: GenerationInput): Promise<void> {
-    const { gen, sessionId, leafId, model, prompt, latestUserText, ctx, controller, timeoutTimer } = input;
+    const { gen, sessionId, leafId, model, prompt, latestUserText, allowedSkillNames, ctx, controller, timeoutTimer } = input;
     try {
       const stream = ctx.modelRegistry.streamSimple(
         model,
@@ -325,6 +363,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       const verdict = validatePromptSuggestion(
         message as unknown as PromptSuggestionMessageLike,
         latestUserText,
+        { allowedSkillNames },
       );
       if (!verdict.ok) return;
 

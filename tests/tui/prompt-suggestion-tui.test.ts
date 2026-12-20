@@ -141,6 +141,7 @@ interface MockExtensionHarness {
 function createExtensionHarness(
   env: NodeJS.ProcessEnv,
   onAppendUsage?: () => void,
+  availableCommands: Array<{ name: string; description?: string; source: "extension" | "prompt" | "skill"; sourceInfo?: { path?: string } }> = [],
 ): MockExtensionHarness {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
   const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }>();
@@ -156,6 +157,9 @@ function createExtensionHarness(
     },
     registerCommand(name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }) {
       commands.set(name, def);
+    },
+    getCommands() {
+      return availableCommands;
     },
     appendUsage(record: unknown) {
       usageRecords.push(record);
@@ -471,5 +475,59 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     const editor = treeMock.getEditor();
     editor?.handleInput("\t");
     expect(editor?.getText()).toBe("");
+  });
+
+  it("passes non-disabled session skills to main-session prompt suggestions, rejects disabled/unlisted /skill: outputs, and accepts valid /skill: via Tab", async () => {
+    const teaHome = makeTempDir("tea-sug-skills-home-");
+    const cwd = makeTempDir("tea-sug-skills-cwd-");
+    const env = { TEA_HOME: teaHome };
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ mounts: { skillTiers: [{ match: { nameGlob: "secret-skill" }, tier: "disabled" }] } }),
+      "utf8",
+    );
+
+    const capturedPrompts: string[] = [];
+    const replies = ["/skill:secret-skill run it", "/skill:review-code check auth.ts"];
+    const mock = makeMockCtx({
+      cwd,
+      streamSimple: (_model, context) => {
+        const msg = (context as { messages?: Array<{ content?: string }> }).messages?.[0]?.content ?? "";
+        capturedPrompts.push(msg);
+        const text = replies.shift() ?? "";
+        return {
+          result: async () => ({
+            role: "assistant",
+            stopReason: "stop",
+            content: [{ type: "text", text }],
+            usage: { input: 20, output: 6, totalTokens: 26, cost: { total: 0.0001 } },
+          }),
+        };
+      },
+    });
+    const harness = createExtensionHarness(env, () => mock.advanceLeafId(), [
+      { name: "skill:review-code", description: "Review code changes", source: "skill", sourceInfo: { path: "review-code/SKILL.md" } },
+      { name: "skill:secret-skill", description: "Disabled skill", source: "skill", sourceInfo: { path: "secret-skill/SKILL.md" } },
+      { name: "btw", description: "Not a skill", source: "extension" },
+    ]);
+
+    harness.emit("session_start", {}, mock.ctx);
+
+    // 1. Disabled skill is omitted from prompt and rejected even if hallucinated by model
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Finished implementing auth" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(capturedPrompts[0]).toContain("- /skill:review-code: Review code changes");
+    expect(capturedPrompts[0]).not.toContain("secret-skill");
+    const editor = mock.getEditor()!;
+    editor.handleInput("\t");
+    expect(editor.getText()).toBe("");
+
+    // 2. Allowed skill suggestion is accepted via Tab cleanly
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Ready for review" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    editor.handleInput("\t");
+    expect(editor.getText()).toBe("/skill:review-code check auth.ts");
   });
 });

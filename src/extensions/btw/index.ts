@@ -12,6 +12,7 @@ import { isInteractiveTuiMode } from "../session/branch-state.js";
 import { readSessionReadonlyMode } from "../subagent-overrides.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import { type BtwDrawerSize, type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOverlay } from "./overlay.js";
+import { BtwSuggestionController } from "./suggestion.js";
 
 const BTW_DOCK_WIDGET_KEY = "tea-btw-dock";
 
@@ -54,6 +55,7 @@ interface BtwController {
   activeCtx: ExtensionContext | null;
   dockWidgetMounted: boolean;
   dockWidgetRender: (() => void) | null;
+  readonly suggestions: BtwSuggestionController;
   readonly runtimeCache: SessionModelRuntimeCache;
 }
 
@@ -125,6 +127,7 @@ function closeDrawer(ctrl: BtwController, keepOverlayInstance = false): void {
   ctrl.mounted = false;
   ctrl.openingDrawer = false;
   if (!keepOverlayInstance) {
+    ctrl.suggestions.cancelAndClear();
     ctrl.overlay = null;
     overlay?.dispose();
   } else {
@@ -142,12 +145,36 @@ function disposeAll(ctrl: BtwController): void {
   ctrl.sessionGen += 1;
   ctrl.pendingSession = null;
   ctrl.pendingQuestion = null;
+  ctrl.suggestions.cancelAndClear();
   closeDrawer(ctrl);
   clearMinimizedDockWidget(ctrl);
   ctrl.session?.dispose();
   ctrl.session = null;
   ctrl.activeCtx = null;
   ctrl.runtimeCache.clear();
+}
+
+function handleBtwStreamEvent(
+  ctrl: BtwController,
+  ctx: ExtensionContext,
+  gen: number,
+  ev: Parameters<NonNullable<Parameters<typeof createBtwSideSession>[0]["onEvent"]>>[0],
+): void {
+  if (ctrl.sessionGen !== gen) return;
+  ctrl.overlay?.pushStreamEvent(ev);
+  if (ev.kind === "agent_end" || ev.kind === "error") syncMinimizedDockWidget(ctrl);
+  if (ev.kind !== "agent_end" || ev.outcome !== "completed") return;
+  const liveCtx = ctrl.activeCtx ?? ctx;
+  ctrl.suggestions.scheduleAfterTurn({
+    ctx: liveCtx,
+    exchanges: ctrl.session?.getExchanges() ?? [],
+    sessionModel: liveCtx.model ?? ctx.model,
+    isStillValid: () =>
+      ctrl.sessionGen === gen &&
+      !isBtwBusy(ctrl) &&
+      ctrl.overlay !== null &&
+      ctrl.overlay.isDraftEmpty(),
+  });
 }
 
 function createSideSessionPromise(
@@ -185,11 +212,7 @@ function createSideSessionPromise(
     thinkingLevel: typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined,
     mainEntries,
     mainLeafId,
-    onEvent: (ev) => {
-      if (ctrl.sessionGen !== gen) return;
-      ctrl.overlay?.pushStreamEvent(ev);
-      if (ev.kind === "agent_end" || ev.kind === "error") syncMinimizedDockWidget(ctrl);
-    },
+    onEvent: (ev) => handleBtwStreamEvent(ctrl, ctx, gen, ev),
     onUsage: (record) => {
       if (typeof pi.appendUsage !== "function") return;
       try {
@@ -229,6 +252,7 @@ async function ensureSideSession(
   const gen = ctrl.sessionGen;
   ctrl.pendingSession = null;
   ctrl.pendingQuestion = null;
+  ctrl.suggestions.cancelAndClear();
   ctrl.session?.dispose();
   ctrl.session = null;
   ctrl.activeMode = mode;
@@ -249,6 +273,7 @@ function submitQuestionInBackground(
   question: string,
   forceFresh: boolean,
 ): void {
+  ctrl.suggestions.cancelAndClear();
   const pending = ensureSideSession(ctrl, pi, ctx, env, mode, forceFresh);
   ctrl.pendingQuestion = pending;
   void pending.then((side) => {
@@ -301,6 +326,8 @@ function createDrawerComponent(
       getSizeMode: () => ctrl.sizeMode,
       getMetaLabel: () => resolveMetaLabel(ctrl, pi),
       isBusy: () => isBtwBusy(ctrl),
+      getSuggestion: () => ctrl.suggestions.getSuggestion((ctrl.activeCtx ?? ctx).cwd),
+      onDismissSuggestion: () => ctrl.suggestions.cancelAndClear(),
     },
     ctrl.session?.mode === mode ? ctrl.session.getExchanges() : undefined,
   );
@@ -476,6 +503,9 @@ function registerBtwSlashCommands(pi: ExtensionAPI, ctrl: BtwController, env: No
 }
 
 export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+  const suggestions = new BtwSuggestionController(pi, env, () => {
+    ctrl.overlay?.refreshSuggestion();
+  });
   const ctrl: BtwController = {
     session: null,
     pendingSession: null,
@@ -490,6 +520,7 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
     activeCtx: null,
     dockWidgetMounted: false,
     dockWidgetRender: null,
+    suggestions,
     runtimeCache: new SessionModelRuntimeCache(),
   };
 

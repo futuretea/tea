@@ -25,7 +25,7 @@ function normalizePathSafe(filePath: string): string {
   }
 }
 
-function evaluateCandidateSkillFile(
+export function evaluateCandidateSkillFile(
   candidatePath: string,
   requestedName: string,
   tierRules: SkillTierRule[],

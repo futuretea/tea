@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -63,19 +63,35 @@ async function setup(...replies: Reply[]) {
   return { ...setupUi(dir), stream, events, side: () => side };
 }
 
-function setupUi(dir: string) {
+function setupUi(dir: string, extra?: {
+  model?: unknown;
+  modelRegistry?: unknown;
+  appendUsage?: (record: unknown) => void;
+}) {
   const commands = new Map<string, { handler(args: string, ctx: ExtensionContext): Promise<void> }>();
   const shortcuts = new Map<string, { handler(ctx: ExtensionContext): void }>();
   const send = vi.fn();
   const notify = vi.fn();
-  const pi = { on() {}, registerCommand: commands.set.bind(commands), registerShortcut: shortcuts.set.bind(shortcuts), sendUserMessage: send };
+  const appendUsage = extra?.appendUsage ?? vi.fn();
+  const pi = {
+    on() {},
+    registerCommand: commands.set.bind(commands),
+    registerShortcut: shortcuts.set.bind(shortcuts),
+    sendUserMessage: send,
+    appendUsage,
+  };
   registerBtwExtension(pi as unknown as ExtensionAPI, { TEA_HOME: dir });
   let view: TeaBtwOverlay;
   let visible = false;
   let customOptions: unknown;
   const widgets = new Map<string, { placement?: string; render(width: number): string[] }>();
   const ctx = {
-    hasUI: true, cwd: dir, sessionManager: { getEntries: () => [] },
+    mode: "tui",
+    hasUI: true,
+    cwd: dir,
+    model: extra?.model,
+    modelRegistry: extra?.modelRegistry,
+    sessionManager: { getEntries: () => [] },
     ui: {
       notify,
       setWidget: (key: string, content: Function | undefined, options?: { placement?: string }) => {
@@ -94,11 +110,12 @@ function setupUi(dir: string) {
           view.dispose();
           resolve();
         });
+        view.focused = true;
       }),
     },
   } as unknown as ExtensionContext;
   return {
-    send, notify, command: (name: string, question = "") => commands.get(name)!.handler(question, ctx),
+    send, notify, appendUsage, command: (name: string, question = "") => commands.get(name)!.handler(question, ctx),
     input: (key: string) => view.handleInput(key), screen: () => stripAnsi(view.render(76).join("\n")),
     lines: () => view.render(76).map(stripAnsi),
     visible: () => visible, toggle: () => shortcuts.get("ctrl+`")!.handler(ctx),
@@ -295,4 +312,157 @@ it.each([true, false])("keeps a failed attempt out of the accepted reply (cancel
   expect(ui.screen()).not.toContain("Use A");
   expect(ui.screen().match(/Use B/g)).toHaveLength(1);
   expect(ui.side().getExchanges()).toEqual([{ user: "choose", assistant: "Use B" }]);
+});
+
+it("generates BTW next-message ghost suggestion after completed turn, accepts with Tab, keeps Shift+Tab for height, and respects config/abort", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tea-btw-sug-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
+  const model = runtime.getModels()[0]!;
+  await runtime.setRuntimeApiKey(model.provider, "offline");
+
+  const btwReplies = ["Check src/auth.ts for token checks.", "Verified token expiry handling."];
+  const btwStream = vi.fn(() => {
+    const text = btwReplies.shift() ?? "done";
+    const message = {
+      role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      content: [{ type: "text", text }], stopReason: "stop",
+    };
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "start", partial: { ...message, content: [] } };
+        yield { type: "done", reason: "stop", message };
+      },
+      result: async () => message,
+    };
+  });
+
+  const create = btw.createBtwSideSession;
+  vi.spyOn(btw, "createBtwSideSession").mockImplementation(async (options) => {
+    const side = await create({ ...options, model, modelRuntime: runtime, streamFn: btwStream });
+    cleanup.push(side.dispose);
+    return side;
+  });
+
+  const suggestionTexts = ["Verify token expiry handling next", "Should never be used"];
+  const streamSimple = vi.fn((_m: unknown, _ctx: unknown, opts: { signal?: AbortSignal }) => ({
+    result: async () => {
+      const text = suggestionTexts.shift() ?? "";
+      return {
+        role: "assistant",
+        content: [{ type: "text", text }],
+        stopReason: opts.signal?.aborted ? "aborted" : "stop",
+        usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      };
+    },
+  }));
+  const appendUsage = vi.fn();
+  const ui = setupUi(dir, {
+    model,
+    appendUsage,
+    modelRegistry: {
+      getAll: () => [model],
+      hasConfiguredAuth: () => true,
+      streamSimple,
+    },
+  });
+
+  await ui.command("btw:ask", "Where is auth validated?");
+  await vi.waitFor(() => expect(ui.screen()).toContain("Verify token expiry handling next"));
+  expect.soft(ui.screen()).toContain("Tab accept");
+  expect.soft(streamSimple).toHaveBeenCalledTimes(1);
+  expect.soft(appendUsage).toHaveBeenCalledWith(expect.objectContaining({ kind: "prompt-suggestion" }));
+
+  // Shift+Tab toggles height without accepting suggestion
+  const beforeRows = ui.lines().length;
+  ui.input("\x1b[Z");
+  expect.soft(ui.lines().length).toBeGreaterThan(beforeRows);
+  expect.soft(ui.screen()).toContain("Verify token expiry handling next");
+
+  // Tab accepts suggestion into draft and Enter submits it
+  ui.input("\t");
+  expect.soft(ui.screen()).not.toContain("Tab accept");
+  expect.soft(ui.screen()).toContain("> Verify token expiry handling next");
+
+  // Disable promptSuggestion via Layer 3 tea.local.json -> next BTW turn skips suggestion
+  writeFileSync(join(dir, "tea.local.json"), JSON.stringify({ promptSuggestion: { enabled: false } }), "utf8");
+  ui.input("\r");
+  await vi.waitFor(() => expect(ui.screen()).toContain("Verified token expiry handling."));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(streamSimple).toHaveBeenCalledTimes(1);
+});
+
+it("fails closed when promptSuggestion.model is unresolved and aborts in-flight BTW suggestions on typing", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tea-btw-sug-fc-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
+  const model = runtime.getModels()[0]!;
+  await runtime.setRuntimeApiKey(model.provider, "offline");
+  writeFileSync(join(dir, "tea.local.json"), JSON.stringify({ promptSuggestion: { enabled: true, model: "missing/nope" } }), "utf8");
+
+  const btwStream = vi.fn(() => {
+    const message = {
+      role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      content: [{ type: "text", text: "Answer." }], stopReason: "stop",
+    };
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "start", partial: { ...message, content: [] } };
+        yield { type: "done", reason: "stop", message };
+      },
+      result: async () => message,
+    };
+  });
+  const create = btw.createBtwSideSession;
+  vi.spyOn(btw, "createBtwSideSession").mockImplementation(async (options) => {
+    const side = await create({ ...options, model, modelRuntime: runtime, streamFn: btwStream });
+    cleanup.push(side.dispose);
+    return side;
+  });
+
+  let capturedSignal: AbortSignal | undefined;
+  const gate = Promise.withResolvers<void>();
+  const streamSimple = vi.fn((_m: unknown, _ctx: unknown, opts: { signal?: AbortSignal }) => {
+    capturedSignal = opts.signal;
+    return {
+      result: async () => {
+        await gate.promise;
+        return {
+          role: "assistant",
+          content: [{ type: "text", text: "Late suggestion" }],
+          stopReason: "stop",
+          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        };
+      },
+    };
+  });
+  const appendUsage = vi.fn();
+  const ui = setupUi(dir, {
+    model,
+    appendUsage,
+    modelRegistry: {
+      getAll: () => [model],
+      hasConfiguredAuth: () => true,
+      streamSimple,
+    },
+  });
+
+  // 1. Unresolved configured model must fail closed (zero streamSimple calls)
+  await ui.command("btw:ask", "First question");
+  await vi.waitFor(() => expect(ui.screen()).toContain("Answer."));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(streamSimple).not.toHaveBeenCalled();
+
+  // 2. Remove override; typing while suggestion is in-flight aborts it and skips stale usage
+  writeFileSync(join(dir, "tea.local.json"), JSON.stringify({ promptSuggestion: { enabled: true } }), "utf8");
+  await ui.command("btw:ask", "Second question");
+  await vi.waitFor(() => expect(streamSimple).toHaveBeenCalledTimes(1));
+  expect(capturedSignal?.aborted).toBe(false);
+  ui.input("x");
+  expect(capturedSignal?.aborted).toBe(true);
+  gate.resolve();
+  await new Promise((r) => setTimeout(r, 20));
+  expect(appendUsage).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "prompt-suggestion" }));
 });

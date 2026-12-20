@@ -228,8 +228,9 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     }
   });
 
-  it("renders docked TeaBtwOverlay with Markdown content, focus cursor marker, and Shift+Tab height toggle without wrapping", async () => {
+  it("renders docked TeaBtwOverlay with Markdown content, ghost suggestion, focus cursor marker, and Shift+Tab height toggle without wrapping", async () => {
     let sizeMode: "compact" | "expanded" = "compact";
+    let suggestion: string | null = "Inspect the guardrails test next";
     const overlay = new TeaBtwOverlay(
       { requestRender() {}, terminal: { rows: 30 } },
       ANY_ANSI_THEME,
@@ -244,6 +245,8 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
         getSizeMode: () => sizeMode,
         getMetaLabel: () => "gpt-5 · medium",
         isBusy: () => false,
+        getSuggestion: () => suggestion,
+        onDismissSuggestion: () => { suggestion = null; },
       },
       [
         {
@@ -253,7 +256,19 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       ],
     );
     overlay.focused = true;
+
+    // Ghost suggestion renders cleanly in virtual terminal without wrapping
+    const ghostLines = overlay.render(80);
+    const ghostRendered = await renderInVirtualTerminal(
+      ghostLines.map((l) => l.replaceAll(CURSOR_MARKER, "").replaceAll("\x1b_pi:fc\x07", "").replaceAll("\x1b_pi:/fc\x07", "")),
+      { cols: 80, rows: 30 },
+    );
+    expect(ghostRendered.wrappedRows).toEqual([]);
+    expect(ghostRendered.rows.join("\n")).toContain("Inspect the guardrails test next");
+    expect(ghostRendered.rows.join("\n")).toContain("Tab accept");
+
     overlay.handleInput("hello");
+    expect(suggestion).toBeNull();
 
     let compactHeight = 0;
     for (const cols of [60, 120]) {
