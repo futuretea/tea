@@ -13,9 +13,11 @@ import {
 import { type TeaTurnTimingData, formatTurnTimingLine } from "../working-status-ext.js";
 
 const BLINK_INTERVAL_MS = 500;
-const CHROME_ROWS = 6;
+const CHROME_ROWS = 5;
 const BRACKETED_PASTE_START = "\x1b[200~";
 const BRACKETED_PASTE_END = "\x1b[201~";
+
+export type BtwDrawerSize = "compact" | "expanded";
 
 export interface BtwOverlayTheme {
   fg(color: string, text: string): string;
@@ -31,8 +33,8 @@ type BtwBlock =
   | { kind: "timing"; data: TeaTurnTimingData };
 
 type BtwSpecialKey =
-  | "alt_slash"
-  | "alt_w"
+  | "toggle_focus"
+  | "toggle_size"
   | "escape"
   | "enter"
   | "backspace"
@@ -50,9 +52,11 @@ type BtwSpecialKey =
   | "page_down";
 
 const KEY_BINDING_MAP: ReadonlyArray<readonly [KeyId, BtwSpecialKey]> = [
-  ["alt+/", "alt_slash"],
-  ["alt+w", "alt_w"],
-  ["alt+shift+w", "alt_w"],
+  ["ctrl+`", "toggle_focus"],
+  ["alt+/", "toggle_focus"],
+  ["shift+tab", "toggle_size"],
+  ["alt+w", "toggle_size"],
+  ["alt+shift+w", "toggle_size"],
   ["escape", "escape"],
   ["enter", "enter"],
   ["backspace", "backspace"],
@@ -179,8 +183,8 @@ export interface BtwOverlayCallbacks {
   readonly onSubmit: (text: string) => void;
   readonly onAbortOrClose: () => void;
   readonly onUnfocus: () => void;
-  readonly onToggleWidth: () => void;
-  readonly getWidthMode: () => "window" | "full";
+  readonly onToggleSize: () => void;
+  readonly getSizeMode: () => BtwDrawerSize;
   readonly getMetaLabel: () => string;
   readonly isBusy: () => boolean;
 }
@@ -192,6 +196,7 @@ export interface BtwOverlayTui {
 
 export class TeaBtwOverlay {
   focused = false;
+  readonly capturesViewportInput = true;
   private readonly tui: BtwOverlayTui;
   private readonly theme: BtwOverlayTheme;
   private readonly cb: BtwOverlayCallbacks;
@@ -204,6 +209,7 @@ export class TeaBtwOverlay {
   private viewportHeight = 14;
   private blinkFilled = false;
   private blinkTimer: ReturnType<typeof setInterval> | null = null;
+  private mounted = true;
   private mode: BtwThreadMode;
 
   constructor(
@@ -222,8 +228,14 @@ export class TeaBtwOverlay {
     }
   }
 
-  setMode(mode: BtwThreadMode): void { this.mode = mode; this.tui.requestRender(); }
-  resumeBlink(): void { this.syncBlink(); }
+  setMode(mode: BtwThreadMode): void { this.mode = mode; if (this.mounted) this.tui.requestRender(); }
+  setMounted(mounted: boolean): void {
+    this.mounted = mounted;
+    if (!mounted) this.stopBlink();
+    else this.syncBlink();
+  }
+  resumeBlink(): void { this.setMounted(true); }
+  hasDraft(): boolean { return this.draft.trim().length > 0; }
 
   clearTranscript(): void {
     this.blocks.length = 0;
@@ -243,10 +255,10 @@ export class TeaBtwOverlay {
   }
 
   private syncBlink(): void {
-    if (!this.tracker.hasPartialNodes()) { this.stopBlink(); return; }
+    if (!this.mounted || !this.tracker.hasPartialNodes()) { this.stopBlink(); return; }
     if (this.blinkTimer !== null) return;
     this.blinkTimer = setInterval(() => {
-      if (!this.tracker.hasPartialNodes()) { this.stopBlink(); return; }
+      if (!this.mounted || !this.tracker.hasPartialNodes()) { this.stopBlink(); return; }
       this.blinkFilled = !this.blinkFilled;
       this.tui.requestRender();
     }, BLINK_INTERVAL_MS);
@@ -316,7 +328,7 @@ export class TeaBtwOverlay {
       this.finishStreamingBlocks();
       this.blocks.push({ kind: "error", text: ev.text });
     } else if (ev.kind === "agent_end") this.recordAgentEnd(ev);
-    this.tui.requestRender();
+    if (this.mounted) this.tui.requestRender();
   }
 
   private handleToolEvent(tool: NonNullable<BtwStreamEvent["tool"]>): void {
@@ -342,14 +354,8 @@ export class TeaBtwOverlay {
 
   private renderEmptyHintLines(innerWidth: number): string[] {
     return [
-      "",
-      "Enter sends a side question.",
-      "Alt+/ switches to the main session and back.",
-      "",
-      "In the main session:",
-      "/btw:inject shares this thread.",
-      "/btw:summarize shares a summary.",
-      "/btw:clear discards the thread.",
+      "Enter sends a side question · Ctrl+` main · Shift+Tab size",
+      "Main session: /btw:inject · /btw:summarize · /btw:clear",
     ].flatMap((text) => wrapPlainLine(text, innerWidth - 2).map((part) => ` ${this.theme.fg("dim", part)}`));
   }
 
@@ -458,8 +464,8 @@ export class TeaBtwOverlay {
   }
 
   private applySpecialKey(key: BtwSpecialKey): boolean {
-    if (key === "alt_slash") { this.cb.onUnfocus(); return false; }
-    if (key === "alt_w") { this.cb.onToggleWidth(); return false; }
+    if (key === "toggle_focus") { this.cb.onUnfocus(); return false; }
+    if (key === "toggle_size") { this.cb.onToggleSize(); return false; }
     if (key === "escape") { this.cb.onAbortOrClose(); return false; }
     if (key === "up") { this.scrollBy(-1); return false; }
     if (key === "down") { this.scrollBy(1); return false; }
@@ -484,8 +490,9 @@ export class TeaBtwOverlay {
   private renderHeader(width: number, scrollTag: string): string {
     const title = ` ${this.theme.bold(this.theme.fg("accent", overlayTitle(this.mode)))}`;
     const escape = `Esc ${this.cb.isBusy() ? "stop" : "close"}`;
+    const sizeLabel = this.cb.getSizeMode() === "expanded" ? "compact" : "tall";
     const budget = width - measureVisibleWidth(title) - 3;
-    const hints = ["Alt+/ main · Alt+W width · ", "Alt+/ main · ", ""];
+    const hints = [`Ctrl+\` main · Shift+Tab ${sizeLabel} · `, "Ctrl+` main · ", ""];
     const action = hints.map((hint) => `${hint}${escape}${scrollTag}`)
       .find((hint) => measureVisibleWidth(hint) <= budget) ?? escape;
     const meta = this.cb.getMetaLabel();
@@ -508,53 +515,59 @@ export class TeaBtwOverlay {
     return truncateAnsiToWidth(`${prefix}${before}${CURSOR_MARKER}${highlighted}`, innerWidth);
   }
 
-  private frameRow(content: string, innerWidth: number, borderless: boolean): string {
+  private frameRow(content: string, innerWidth: number): string {
     const clipped = truncateAnsiToWidth(content, innerWidth);
     const pad = " ".repeat(Math.max(0, innerWidth - measureVisibleWidth(clipped)));
-    if (borderless) return `${clipped}${pad}`;
-    const bar = this.theme.fg("borderMuted", "│");
-    return `${bar}${clipped}${pad}${bar}`;
+    return `${clipped}${pad}`;
   }
 
   invalidate(): void {}
   dispose(): void { this.stopBlink(); }
 
-  private resolveHeight(full: boolean): number {
+  private resolveHeight(expanded: boolean): number {
     const rows = this.tui.terminal?.rows ?? process.stdout.rows ?? 30;
-    const available = Math.max(1, rows - (full ? 0 : 1));
-    return Math.min(available, 30, Math.max(16, Math.floor(rows * 0.74)));
+    if (expanded) {
+      const maxAllowed = Math.max(1, rows - (rows >= 16 ? 4 : rows >= 8 ? 2 : 1));
+      const target = Math.min(34, Math.max(18, Math.floor(rows * 0.68)));
+      return Math.min(maxAllowed, target);
+    }
+    const maxAllowed = Math.max(1, rows - (rows >= 16 ? 6 : rows >= 8 ? 3 : 1));
+    const target = Math.min(20, Math.max(14, Math.floor(rows * 0.44)));
+    return Math.min(maxAllowed, target);
   }
 
   render(width: number): string[] {
     const outerWidth = Math.max(1, Math.floor(width));
-    const full = this.cb.getWidthMode() === "full";
-    const borderless = full || outerWidth < 4;
-    const innerWidth = Math.max(1, outerWidth - (borderless ? 0 : 2));
-    const frame = (text: string) => this.frameRow(text, innerWidth, borderless);
-    const input = frame(this.renderInputRow(innerWidth));
-    const dialogHeight = this.resolveHeight(full);
+    const expanded = this.cb.getSizeMode() === "expanded";
+    const frame = (text: string) => this.frameRow(text, outerWidth);
+    const input = frame(this.renderInputRow(outerWidth));
+    const dialogHeight = this.resolveHeight(expanded);
     if (dialogHeight === 1) return [input];
-    const compact = dialogHeight < 16;
-    this.viewportHeight = dialogHeight - (compact ? 2 : CHROME_ROWS);
+    const compactChrome = dialogHeight < 8;
+    this.viewportHeight = dialogHeight - (compactChrome ? 2 : CHROME_ROWS);
 
-    const allLines = this.renderTranscriptLines(innerWidth);
+    const allLines = this.renderTranscriptLines(outerWidth);
     const maxScroll = Math.max(0, allLines.length - this.viewportHeight);
-    this.scrollOffset = this.followTail ? maxScroll : Math.min(this.scrollOffset, maxScroll);
-    if (this.scrollOffset >= maxScroll) this.followTail = true;
+    if (this.blocks.length === 0) {
+      this.scrollOffset = 0;
+      this.followTail = true;
+    } else {
+      this.scrollOffset = this.followTail ? maxScroll : Math.min(this.scrollOffset, maxScroll);
+      if (this.scrollOffset >= maxScroll) this.followTail = true;
+    }
 
     const visible = Array.from({ length: this.viewportHeight }, (_, i) => frame(allLines[this.scrollOffset + i] ?? ""));
     const hiddenAbove = this.scrollOffset;
     const hiddenBelow = Math.max(0, maxScroll - this.scrollOffset);
     const scrollTag = hiddenAbove || hiddenBelow ? `  ↑${hiddenAbove} ↓${hiddenBelow}` : "";
-    const header = frame(this.renderHeader(innerWidth, scrollTag));
-    if (compact) return [header, ...visible, input];
+    const header = frame(this.renderHeader(outerWidth, scrollTag));
+    if (compactChrome) return [header, ...visible, input];
 
-    const line = "─".repeat(innerWidth);
-    const borderlessRule =
-      innerWidth >= 6 ? ` ${this.theme.fg("borderMuted", `╶${"─".repeat(innerWidth - 4)}╴`)} ` : this.theme.fg("borderMuted", line);
-    const border = (left: string, right: string) =>
-      borderless ? borderlessRule : this.theme.fg("borderMuted", `${left}${line}${right}`);
-    const rule = border("├", "┤");
-    return [border("╭", "╮"), header, rule, ...visible, rule, input, border("╰", "╯")];
+    const solidRule = this.theme.fg("borderMuted", "─".repeat(outerWidth));
+    const insetRule =
+      outerWidth >= 6
+        ? ` ${this.theme.fg("borderMuted", `╶${"─".repeat(outerWidth - 4)}╴`)} `
+        : solidRule;
+    return [solidRule, header, ...visible, insetRule, input, insetRule];
   }
 }

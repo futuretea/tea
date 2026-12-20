@@ -2279,26 +2279,31 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(registration?.messageTypes?.has("assistant-thinking")).toBe(true);
   });
 
-  it.each(["btw:ask", "btw:new", "btw:tangent"])("keeps /%s mounted across async handle delivery and width changes", async (name) => {
+  it.each(["btw:ask", "btw:new", "btw:tangent"])("keeps /%s mounted inline across height toggles and clear resets", async (name) => {
     const harness = createMockExtensionHarness({ TEA_HOME: makeTempDir("tea-sc-overlay-") });
     const ctx = harness.makeCtx(makeTempDir("tea-sc-repo-"), { hasUI: true });
     const views: TeaBtwOverlay[] = [];
     let visible = false;
+    let passedOptions: unknown;
     ctx.ui.custom = async (factory, options) => {
-      const component = await factory({ requestRender() {} } as never, { fg: (_: string, s: string) => s, bold: (s: string) => s } as never, {} as never, () => { visible = false; });
-      views.push(component as TeaBtwOverlay);
+      passedOptions = options;
       visible = true;
-      options?.onHandle?.({ hide: () => { visible = false; }, setHidden: (hidden: boolean) => { visible = !hidden; }, unfocus() {}, focus() {} } as never);
+      const component = await factory({ terminal: { rows: 30 }, requestRender() {} } as never, { fg: (_: string, s: string) => s, bold: (s: string) => s } as never, {} as never, () => { visible = false; });
+      views.push(component as TeaBtwOverlay);
       return undefined as never;
     };
     try {
       await harness.runCommand(name, "", ctx);
       expect.soft(visible).toBe(true);
+      expect.soft(passedOptions).toBeUndefined();
       const view = views[0]!;
+      const initialRows = view.render(76).length;
       view.handleInput("draft");
       view.handleInput("\x1bw");
       await Promise.resolve();
-      expect(views[1]?.render(76).join("\n")).toContain("draft");
+      expect(views).toHaveLength(1);
+      expect(view.render(76).length).toBeGreaterThan(initialRows);
+      expect(view.render(76).join("\n")).toContain("draft");
       view.handleInput("\x1b/");
       expect.soft(visible).toBe(false);
       await harness.runCommand("btw:clear", "", ctx);
@@ -2318,9 +2323,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const model = { provider: "local", id: "one", reasoning: true };
     const ctx = harness.makeCtx(makeTempDir("tea-sc-repo-"), { hasUI: true, model });
     let view: TeaBtwOverlay;
-    ctx.ui.custom = async (factory, options) => {
+    ctx.ui.custom = async (factory) => {
       view = await factory({ requestRender() {} } as never, { fg: (_: string, s: string) => s, bold: (s: string) => s } as never, {} as never, () => {}) as TeaBtwOverlay;
-      options?.onHandle?.({ setHidden() {}, focus() {} } as never);
       return undefined as never;
     };
     const header = () => view.render(112)[1];
@@ -2350,15 +2354,15 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const overlay = new TeaBtwOverlay({ requestRender() {} }, {
       fg: (_color, s) => `\x1b[36m${s}\x1b[0m`, bold: (s) => s,
     }, "readonly", {
-      onSubmit() {}, onAbortOrClose() {}, onUnfocus() {}, onToggleWidth() {},
-      getWidthMode: () => "window", getMetaLabel: () => "model-with-long-name · high", isBusy: () => busy,
+      onSubmit() {}, onAbortOrClose() {}, onUnfocus() {}, onToggleSize() {},
+      getSizeMode: () => "compact", getMetaLabel: () => "model-with-long-name · high", isBusy: () => busy,
     });
     const lines = (width: number) => overlay.render(width).map(stripAnsi);
     for (const width of [32, 46, 76, 112]) {
       const rows = lines(width);
       expect.soft(rows[1]).toMatch(/BTW · read-only.*Esc stop/);
       expect.soft(rows.join(" ")).toContain("Enter");
-      expect.soft(rows.join(" ")).toContain("Alt+/");
+      expect.soft(rows.join(" ")).toContain("Ctrl+`");
     }
     expect(lines(112)[1]).toContain("model-with-long-name · high");
     overlay.pushStreamEvent({ kind: "user", text: "Line one\r\n第二行" });
@@ -2398,8 +2402,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
         onSubmit: (t) => { submitted = t; },
         onAbortOrClose: () => {},
         onUnfocus: () => {},
-        onToggleWidth: () => {},
-        getWidthMode: () => "window",
+        onToggleSize: () => {},
+        getSizeMode: () => "compact",
         getMetaLabel: () => "test-model · high",
         isBusy: () => false,
       },
@@ -2452,7 +2456,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     // Focused composer with CURSOR_MARKER (\x1b_pi:c\x07) preserves exact 76-col box width even on long drafts
     let busy = false;
     let aborted = 0;
-    let toggledWidth = 0;
+    let toggledSize = 0;
     const focusedOverlay = new TeaBtwOverlay(
       { requestRender: () => {} },
       btwTheme,
@@ -2461,8 +2465,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
         onSubmit: (t) => { submitted = t; },
         onAbortOrClose: () => { aborted += 1; },
         onUnfocus: () => {},
-        onToggleWidth: () => { toggledWidth += 1; },
-        getWidthMode: () => "window",
+        onToggleSize: () => { toggledSize += 1; },
+        getSizeMode: () => "compact",
         getMetaLabel: () => "test-model",
         isBusy: () => busy,
       },
@@ -2485,11 +2489,15 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     focusedOverlay.handleInput("\x1b[13u");
     expect(submitted).toBe("hello world");
 
-    // Kitty CSI-u Escape and Alt+W work cleanly
+    // Fullscreen viewport PageUp/PageDown keys stay inside focused BTW drawer
+    expect(focusedOverlay.capturesViewportInput).toBe(true);
+
+    // Kitty CSI-u Escape, Shift+Tab, and legacy Alt+W work cleanly
     focusedOverlay.handleInput("\x1b[27u");
+    focusedOverlay.handleInput("\x1b[Z");
     focusedOverlay.handleInput("\x1b[119;3u");
     expect(aborted).toBe(1);
-    expect(toggledWidth).toBe(1);
+    expect(toggledSize).toBe(2);
 
     // Narrow terminal width never overflows requested width
     for (const line of focusedOverlay.render(12)) {

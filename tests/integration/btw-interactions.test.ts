@@ -72,58 +72,79 @@ function setupUi(dir: string) {
   registerBtwExtension(pi as unknown as ExtensionAPI, { TEA_HOME: dir });
   let view: TeaBtwOverlay;
   let visible = false;
+  let customOptions: unknown;
+  const widgets = new Map<string, { placement?: string; render(width: number): string[] }>();
   const ctx = {
     hasUI: true, cwd: dir, sessionManager: { getEntries: () => [] },
-    ui: { notify, custom: (factory: Function, options: { onHandle: Function }) => new Promise<void>((resolve) => {
-      let closed = false;
-      view = factory({ requestRender() {} }, { fg: (_: string, s: string) => s, bold: (s: string) => s }, {}, () => {
-        visible = false;
-        closed = true;
-        view.dispose();
-        resolve();
-      });
-      queueMicrotask(() => {
-        if (closed) return;
+    ui: {
+      notify,
+      setWidget: (key: string, content: Function | undefined, options?: { placement?: string }) => {
+        if (!content) { widgets.delete(key); return; }
+        const comp = content({ requestRender() {} }, { fg: (_: string, s: string) => s, bold: (s: string) => s });
+        widgets.set(key, { placement: options?.placement, render: (w: number) => comp.render(w) });
+      },
+      custom: (factory: Function, options?: unknown) => new Promise<void>((resolve) => {
+        customOptions = options;
+        let closed = false;
         visible = true;
-        options.onHandle({
-          isFocused: () => visible, focus: () => { visible = true; },
-          setHidden: (hidden: boolean) => { visible = !hidden; },
+        view = factory({ terminal: { rows: 30 }, requestRender() {} }, { fg: (_: string, s: string) => s, bold: (s: string) => s }, {}, () => {
+          if (closed) return;
+          visible = false;
+          closed = true;
+          view.dispose();
+          resolve();
         });
-      });
-    }) },
+      }),
+    },
   } as unknown as ExtensionContext;
   return {
     send, notify, command: (name: string, question = "") => commands.get(name)!.handler(question, ctx),
     input: (key: string) => view.handleInput(key), screen: () => stripAnsi(view.render(76).join("\n")),
-    visible: () => visible, toggle: () => shortcuts.get("alt+/")!.handler(ctx),
+    lines: () => view.render(76).map(stripAnsi),
+    visible: () => visible, toggle: () => shortcuts.get("ctrl+`")!.handler(ctx),
+    toggleAlias: () => shortcuts.get("alt+/")!.handler(ctx),
+    customOptions: () => customOptions,
+    dockBar: () => {
+      const w = widgets.get("tea-btw-dock");
+      return w ? { placement: w.placement, text: stripAnsi(w.render(76).join("\n")) } : undefined;
+    },
   };
 }
 
 it.each([
+  ["\x1b[96;5u", "\x1b[Z"], ["\x1b[27;5;96~", "\x1b[9;2u"],
   ["\x1b/", "\x1bw"], ["\x1b[47;3u", "\x1b[119;3u"], ["\x1b[27;3;47~", "\x1b[27;3;119~"],
   ["\x1b[47;67u", "\x1b[119;131u"], ["\x1b[47:63;195u", "\x1b[119:87;67:1u"],
-])("restores focus and the draft for shortcut %j", async (focus, width) => {
+])("restores focus, height toggle, and draft for shortcut %j", async (focus, size) => {
   const ui = setupUi(process.cwd());
   ui.toggle();
   await Promise.resolve();
+  expect.soft(ui.customOptions()).toBeUndefined();
+  const compactHeight = ui.lines().length;
   ui.input("draft");
-  ui.input(width);
+  ui.input(size);
   await Promise.resolve();
+  expect.soft(ui.lines().length).toBeGreaterThan(compactHeight);
   expect.soft(ui.screen()).not.toContain("╭");
+  expect.soft(ui.screen()).toContain("Shift+Tab compact");
   ui.input(focus);
   expect.soft(ui.visible()).toBe(false);
-  ui.toggle();
+  expect.soft(ui.dockBar()).toEqual(expect.objectContaining({ placement: "belowEditor" }));
+  expect.soft(ui.dockBar()?.text).toContain("draft");
+  ui.toggleAlias();
   expect(ui.visible()).toBe(true);
+  expect.soft(ui.dockBar()).toBeUndefined();
   expect(ui.screen()).toContain("> draft");
   ui.input("\x1b");
   expect(ui.visible()).toBe(false);
+  expect(ui.dockBar()).toBeUndefined();
 });
 
-it.each(["window", "full"] as const)("keeps the %s BTW composer visible while the terminal shrinks and grows", (mode) => {
+it.each(["compact", "expanded"] as const)("keeps the %s BTW composer visible while the terminal shrinks and grows", (mode) => {
   const tui = { terminal: { rows: 28 }, requestRender() {} };
   const view = new TeaBtwOverlay(tui, { fg: (_, s) => s, bold: (s) => s }, "readonly", {
-    onSubmit() {}, onAbortOrClose() {}, onUnfocus() {}, onToggleWidth() {},
-    getWidthMode: () => mode, getMetaLabel: () => "", isBusy: () => false,
+    onSubmit() {}, onAbortOrClose() {}, onUnfocus() {}, onToggleSize() {},
+    getSizeMode: () => mode, getMetaLabel: () => "", isBusy: () => false,
   });
   view.focused = true;
   view.pushStreamEvent({ kind: "user", text: "question" });
@@ -132,9 +153,9 @@ it.each(["window", "full"] as const)("keeps the %s BTW composer visible while th
   for (const [width, height] of [[100, 28], [46, 12], [100, 14], [46, 5], [100, 28]] as const) {
     tui.terminal.rows = height;
     const rows = view.render(width);
-    const available = height - Number(mode === "window");
-    expect.soft(rows.length).toBeLessThanOrEqual(available);
-    const visible = rows.slice(0, available).join("\n");
+    const maxDocked = height - (height >= 16 ? (mode === "expanded" ? 4 : 6) : height >= 8 ? (mode === "expanded" ? 2 : 3) : 1);
+    expect.soft(rows.length).toBeLessThanOrEqual(maxDocked);
+    const visible = rows.join("\n");
     expect.soft(visible).toContain("> draft\x1b_pi:c\x07");
     if (height >= 12) {
       expect.soft(visible).toContain("Esc close");
@@ -197,6 +218,7 @@ it("rejects busy inline commands before relabeling the active turn and accepts a
   try {
     for (const command of ["btw", "side", "btw:ask"]) {
       if (ui.visible()) ui.input("\x1b/");
+      expect.soft(ui.dockBar()?.text).toContain("working...");
       ui.notify.mockClear();
       await ui.command(command, "B");
       expect.soft(ui.notify).toHaveBeenCalledWith(expect.stringMatching(/wait|retry/i), "warning");
@@ -206,7 +228,9 @@ it("rejects busy inline commands before relabeling the active turn and accepts a
     gate.resolve();
   }
   await vi.waitFor(() => expect(ui.screen()).toContain("First answer"));
+  expect.soft(ui.dockBar()?.text).toContain("1 turn");
   await ui.command("btw:ask", "B");
+  expect.soft(ui.dockBar()).toBeUndefined();
   await vi.waitFor(() => expect(ui.screen()).toContain("Second answer"));
   expect(ui.screen()).toContain("read-only");
   expect(ui.stream).toHaveBeenCalledTimes(2);

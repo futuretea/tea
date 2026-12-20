@@ -18,6 +18,7 @@ export interface ComposerChromeStyle {
 export interface ComposerHintState {
   readonly intent: ComposerIntent;
   readonly isWorking: boolean;
+  readonly isPromptActive?: boolean;
   readonly tipIndex: number;
   readonly hasSuggestion?: boolean;
 }
@@ -108,7 +109,7 @@ export function formatComposerHintLines(
   width: number,
   theme: ActionHintTheme,
 ): string[] {
-  if (state.isWorking) return [];
+  if (state.isWorking || state.isPromptActive) return [];
   const safeWidth = Math.max(1, Math.floor(width));
   if (state.intent === "empty" && state.hasSuggestion) {
     return [formatSuggestionHintLine(safeWidth, theme)];
@@ -152,6 +153,7 @@ export class ComposerHintController {
   private intent: ComposerIntent = "empty";
   private isDraftStrictlyEmpty = true;
   private isWorking = false;
+  private isPromptActive = false;
   private hasSuggestion = false;
   private tipIndex = 0;
   private tipTimer: ReturnType<typeof setInterval> | null = null;
@@ -161,6 +163,7 @@ export class ComposerHintController {
     return {
       intent: this.intent,
       isWorking: this.isWorking,
+      isPromptActive: this.isPromptActive,
       tipIndex: this.tipIndex,
       hasSuggestion: this.hasSuggestion && this.isDraftStrictlyEmpty,
     };
@@ -181,6 +184,12 @@ export class ComposerHintController {
     this.requestRender?.();
   }
 
+  setPromptActive(active: boolean): void {
+    if (this.isPromptActive === active) return;
+    this.isPromptActive = active;
+    this.requestRender?.();
+  }
+
   setHasSuggestion(hasSuggestion: boolean): void {
     if (this.hasSuggestion === hasSuggestion) return;
     this.hasSuggestion = hasSuggestion;
@@ -197,7 +206,7 @@ export class ComposerHintController {
   private ensureTimer(): void {
     if (this.tipTimer !== null) return;
     this.tipTimer = setInterval(() => {
-      if (this.isWorking || this.intent !== "empty" || this.hasSuggestion) return;
+      if (this.isWorking || this.isPromptActive || this.intent !== "empty" || this.hasSuggestion) return;
       this.tipIndex = (this.tipIndex + 1) % COMPOSER_IDLE_TIPS.length;
       this.requestRender?.();
     }, COMPOSER_TIP_ROTATE_MS);
@@ -206,6 +215,7 @@ export class ComposerHintController {
 
   mount(ctx: ExtensionContext): void {
     this.isWorking = false;
+    this.isPromptActive = false;
     if (!isInteractiveTuiMode(ctx)) return;
     const ui = ctx.ui as unknown as WidgetUiLike;
     if (typeof ui.setWidget !== "function") return;
@@ -231,6 +241,7 @@ export class ComposerHintController {
     this.stopTimer();
     this.requestRender = null;
     this.isWorking = false;
+    this.isPromptActive = false;
     this.hasSuggestion = false;
     this.isDraftStrictlyEmpty = true;
     this.intent = "empty";

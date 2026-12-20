@@ -402,8 +402,14 @@ export function registerPromptEditorExtension(pi: ExtensionAPI, env: NodeJS.Proc
     }
   });
   pi.on("session_tree", () => suggestions.onSessionTree());
-  pi.on("ui_prompt_start", () => suggestions.onUiPromptStart());
-  pi.on("ui_prompt_end", () => suggestions.onUiPromptEnd());
+  pi.on("ui_prompt_start", () => {
+    hints.setPromptActive(true);
+    suggestions.onUiPromptStart();
+  });
+  pi.on("ui_prompt_end", () => {
+    hints.setPromptActive(false);
+    suggestions.onUiPromptEnd();
+  });
   pi.on("input", () => {
     suggestions.onInput();
     return { action: "continue" as const };

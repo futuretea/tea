@@ -6,27 +6,26 @@ import {
   formatBtwHandoffThread,
 } from "../../core/btw/side-session.js";
 import { resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers.js";
+import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
 import { SessionModelRuntimeCache } from "../../core/subagent/usage-bridge.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 import { readSessionReadonlyMode } from "../subagent-overrides.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
-import { type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOverlay } from "./overlay.js";
+import { type BtwDrawerSize, type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOverlay } from "./overlay.js";
 
-interface OverlayHandleLike {
-  focus(): void;
-  isFocused(): boolean;
-  setHidden(hidden: boolean): void;
-}
+const BTW_DOCK_WIDGET_KEY = "tea-btw-dock";
 
-interface UiWithOverlay {
+interface UiWithDrawer {
   custom?: <T>(
     factory: (tui: BtwOverlayTui, theme: BtwOverlayTheme, keybindings: unknown, done: (v: T) => void) => TeaBtwOverlay,
-    options?: {
-      overlay?: boolean;
-      overlayOptions?: () => Record<string, unknown>;
-      onHandle?: (handle: OverlayHandleLike) => void;
-    },
   ) => Promise<T>;
+  setWidget?: (
+    key: string,
+    content:
+      | ((tui: { requestRender(): void }, theme: BtwOverlayTheme) => { render(width: number): string[]; invalidate(): void; dispose?(): void })
+      | undefined,
+    options?: { placement?: "aboveEditor" | "belowEditor" },
+  ) => void;
 }
 
 class BtwSessionSupersededError extends Error {
@@ -47,12 +46,14 @@ interface BtwController {
   pendingQuestion: Promise<BtwSideSession> | null;
   sessionGen: number;
   overlay: TeaBtwOverlay | null;
-  handle: OverlayHandleLike | null;
+  mounted: boolean;
   closeDone: (() => void) | null;
-  openingOverlay: boolean;
-  widthMode: "window" | "full";
+  openingDrawer: boolean;
+  sizeMode: BtwDrawerSize;
   activeMode: BtwThreadMode;
   activeCtx: ExtensionContext | null;
+  dockWidgetMounted: boolean;
+  dockWidgetRender: (() => void) | null;
   readonly runtimeCache: SessionModelRuntimeCache;
 }
 
@@ -62,29 +63,75 @@ function resolveMetaLabel(ctrl: BtwController, pi: ExtensionAPI): string {
   return [modelId, level && level !== "off" ? level : undefined].filter(Boolean).join(" · ");
 }
 
-function resolveOverlayOptions(widthMode: "window" | "full"): Record<string, unknown> {
-  if (widthMode === "full") {
-    return { width: "100%", anchor: "bottom-center" };
-  }
-  const cols = process.stdout.columns;
-  const width =
-    typeof cols === "number" && cols > 0
-      ? Math.min(112, Math.max(50, Math.floor(cols * 0.86)))
-      : "86%";
-  return { width, minWidth: 50, anchor: "bottom-center", margin: { bottom: 1 } };
+function formatMinimizedDockLine(ctrl: BtwController, width: number, theme: BtwOverlayTheme): string {
+  const modeLabel = ctrl.activeMode === "readonly" ? "BTW · read-only" : ctrl.activeMode === "tangent" ? "BTW · tangent" : "BTW";
+  const turns = ctrl.session?.getExchanges().length ?? 0;
+  const status = isBtwBusy(ctrl)
+    ? "working..."
+    : turns > 0
+      ? `${turns} ${turns === 1 ? "turn" : "turns"}`
+      : ctrl.overlay?.hasDraft()
+        ? "draft"
+        : "paused";
+  const left = ` ${theme.fg("accent", "▸")} ${theme.bold(theme.fg("accent", modeLabel))}  ${theme.fg("dim", status)}`;
+  const hint = theme.fg("dim", "Ctrl+` open · /btw:clear ");
+  return alignRowWithDroppableHint(left, hint, width);
 }
 
-function closeOverlay(ctrl: BtwController, keepOverlayInstance = false): void {
+function clearMinimizedDockWidget(ctrl: BtwController): void {
+  const ctx = ctrl.activeCtx;
+  if (ctrl.dockWidgetMounted && ctx && isInteractiveTuiMode(ctx)) {
+    const ui = ctx.ui as unknown as UiWithDrawer;
+    ui.setWidget?.(BTW_DOCK_WIDGET_KEY, undefined);
+  }
+  ctrl.dockWidgetMounted = false;
+  ctrl.dockWidgetRender = null;
+}
+
+function syncMinimizedDockWidget(ctrl: BtwController): void {
+  const ctx = ctrl.activeCtx;
+  const shouldShow = !ctrl.mounted && !ctrl.openingDrawer && (isBtwBusy(ctrl) || ctrl.overlay !== null);
+  if (!shouldShow || !ctx || !isInteractiveTuiMode(ctx)) {
+    clearMinimizedDockWidget(ctrl);
+    return;
+  }
+  if (ctrl.dockWidgetMounted) {
+    ctrl.dockWidgetRender?.();
+    return;
+  }
+  const ui = ctx.ui as unknown as UiWithDrawer;
+  if (typeof ui.setWidget !== "function") return;
+  ctrl.dockWidgetMounted = true;
+  ui.setWidget(
+    BTW_DOCK_WIDGET_KEY,
+    (tui, theme) => {
+      ctrl.dockWidgetRender = () => tui.requestRender();
+      return {
+        render: (width: number) => [formatMinimizedDockLine(ctrl, Math.max(1, Math.floor(width)), theme)],
+        invalidate() {},
+        dispose: () => {
+          ctrl.dockWidgetRender = null;
+        },
+      };
+    },
+    { placement: "belowEditor" },
+  );
+}
+
+function closeDrawer(ctrl: BtwController, keepOverlayInstance = false): void {
   const done = ctrl.closeDone;
   const overlay = ctrl.overlay;
   ctrl.closeDone = null;
-  ctrl.handle = null;
-  ctrl.openingOverlay = false;
+  ctrl.mounted = false;
+  ctrl.openingDrawer = false;
   if (!keepOverlayInstance) {
     ctrl.overlay = null;
     overlay?.dispose();
+  } else {
+    overlay?.setMounted(false);
   }
   done?.();
+  syncMinimizedDockWidget(ctrl);
 }
 
 function isBtwBusy(ctrl: BtwController): boolean {
@@ -95,7 +142,8 @@ function disposeAll(ctrl: BtwController): void {
   ctrl.sessionGen += 1;
   ctrl.pendingSession = null;
   ctrl.pendingQuestion = null;
-  closeOverlay(ctrl);
+  closeDrawer(ctrl);
+  clearMinimizedDockWidget(ctrl);
   ctrl.session?.dispose();
   ctrl.session = null;
   ctrl.activeCtx = null;
@@ -138,7 +186,9 @@ function createSideSessionPromise(
     mainEntries,
     mainLeafId,
     onEvent: (ev) => {
-      if (ctrl.sessionGen === gen) ctrl.overlay?.pushStreamEvent(ev);
+      if (ctrl.sessionGen !== gen) return;
+      ctrl.overlay?.pushStreamEvent(ev);
+      if (ev.kind === "agent_end" || ev.kind === "error") syncMinimizedDockWidget(ctrl);
     },
     onUsage: (record) => {
       if (typeof pi.appendUsage !== "function") return;
@@ -211,10 +261,52 @@ function submitQuestionInBackground(
     const msg = err instanceof Error ? err.message : String(err);
     if (ctrl.overlay) ctrl.overlay.pushStreamEvent({ kind: "error", text: msg });
     else ctx.ui.notify(msg, "error");
+  }).finally(() => {
+    syncMinimizedDockWidget(ctrl);
   });
 }
 
-function mountOverlayCustomUi(
+function createDrawerComponent(
+  ctrl: BtwController,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  mode: BtwThreadMode,
+  tui: BtwOverlayTui,
+  theme: BtwOverlayTheme,
+): TeaBtwOverlay {
+  return new TeaBtwOverlay(
+    tui,
+    theme,
+    mode,
+    {
+      onSubmit: (text) => {
+        submitQuestionInBackground(ctrl, pi, ctrl.activeCtx ?? ctx, env, ctrl.activeMode, text, false);
+      },
+      onAbortOrClose: () => {
+        if (ctrl.pendingQuestion) {
+          ctrl.pendingQuestion = null;
+          tui.requestRender();
+        } else if (ctrl.session?.isBusy()) {
+          void ctrl.session.abort().catch(() => undefined);
+        } else {
+          closeDrawer(ctrl);
+        }
+      },
+      onUnfocus: () => closeDrawer(ctrl, true),
+      onToggleSize: () => {
+        ctrl.sizeMode = ctrl.sizeMode === "compact" ? "expanded" : "compact";
+        tui.requestRender();
+      },
+      getSizeMode: () => ctrl.sizeMode,
+      getMetaLabel: () => resolveMetaLabel(ctrl, pi),
+      isBusy: () => isBtwBusy(ctrl),
+    },
+    ctrl.session?.mode === mode ? ctrl.session.getExchanges() : undefined,
+  );
+}
+
+function mountDrawerCustomUi(
   ctrl: BtwController,
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -222,65 +314,40 @@ function mountOverlayCustomUi(
   mode: BtwThreadMode,
   existingOverlay: TeaBtwOverlay | null,
 ): void {
-  const ui = ctx.ui as unknown as UiWithOverlay;
+  const ui = ctx.ui as unknown as UiWithDrawer;
   if (!isInteractiveTuiMode(ctx) || typeof ui.custom !== "function") return;
-  ctrl.openingOverlay = true;
+  ctrl.openingDrawer = true;
+  clearMinimizedDockWidget(ctrl);
+  let ownCloseDone: (() => void) | null = null;
 
   void ui
-    .custom<void>(
-      (tui, theme, _keybindings, done) => {
-        ctrl.closeDone = () => done(undefined);
-        if (existingOverlay) {
-          existingOverlay.setMode(mode);
-          existingOverlay.resumeBlink();
-          ctrl.overlay = existingOverlay;
-          return existingOverlay;
-        }
-        const overlay = new TeaBtwOverlay(tui, theme, mode, {
-          onSubmit: (text) => {
-            const targetCtx = ctrl.activeCtx ?? ctx;
-            submitQuestionInBackground(ctrl, pi, targetCtx, env, ctrl.activeMode, text, false);
-          },
-          onAbortOrClose: () => {
-            if (ctrl.pendingQuestion) {
-              ctrl.pendingQuestion = null;
-              tui.requestRender();
-            } else if (ctrl.session?.isBusy()) {
-              void ctrl.session.abort().catch(() => undefined);
-            } else {
-              closeOverlay(ctrl);
-            }
-          },
-          onUnfocus: () => ctrl.handle?.setHidden(true),
-          onToggleWidth: () => {
-            ctrl.widthMode = ctrl.widthMode === "window" ? "full" : "window";
-            const preserved = ctrl.overlay;
-            closeOverlay(ctrl, true);
-            mountOverlayCustomUi(ctrl, pi, ctrl.activeCtx ?? ctx, env, ctrl.activeMode, preserved);
-          },
-          getWidthMode: () => ctrl.widthMode,
-          getMetaLabel: () => resolveMetaLabel(ctrl, pi),
-          isBusy: () => isBtwBusy(ctrl),
-        }, ctrl.session?.mode === mode ? ctrl.session.getExchanges() : undefined);
-        ctrl.overlay = overlay;
-        return overlay;
-      },
-      {
-        overlay: true,
-        overlayOptions: () => resolveOverlayOptions(ctrl.widthMode),
-        onHandle: (handle) => {
-          ctrl.openingOverlay = false;
-          ctrl.handle = handle;
-        },
-      },
-    )
+    .custom<void>((tui, theme, _keybindings, done) => {
+      ownCloseDone = () => done(undefined);
+      ctrl.closeDone = ownCloseDone;
+      ctrl.openingDrawer = false;
+      ctrl.mounted = true;
+      if (existingOverlay) {
+        existingOverlay.setMounted(true);
+        existingOverlay.setMode(mode);
+        ctrl.overlay = existingOverlay;
+        return existingOverlay;
+      }
+      const overlay = createDrawerComponent(ctrl, pi, ctx, env, mode, tui, theme);
+      ctrl.overlay = overlay;
+      return overlay;
+    })
     .catch((err) => {
-      ctrl.openingOverlay = false;
+      ctrl.openingDrawer = false;
+      if (ownCloseDone && ctrl.closeDone === ownCloseDone) {
+        ctrl.closeDone = null;
+        ctrl.mounted = false;
+      }
+      syncMinimizedDockWidget(ctrl);
       ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
     });
 }
 
-function ensureOverlayOpen(
+function ensureDrawerOpen(
   ctrl: BtwController,
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -289,14 +356,18 @@ function ensureOverlayOpen(
 ): void {
   ctrl.activeCtx = ctx;
   ctrl.activeMode = mode;
-  if (ctrl.overlay && ctrl.handle) {
+  if (ctrl.mounted && ctrl.overlay) {
     ctrl.overlay.setMode(mode);
-    ctrl.handle.setHidden(false);
-    ctrl.handle.focus();
     return;
   }
-  if (ctrl.openingOverlay) return;
-  mountOverlayCustomUi(ctrl, pi, ctx, env, mode, null);
+  if (ctrl.openingDrawer) return;
+  mountDrawerCustomUi(ctrl, pi, ctx, env, mode, ctrl.overlay);
+}
+
+function needsSessionModeReset(ctrl: BtwController, mode: BtwThreadMode, forceFresh: boolean): boolean {
+  if (forceFresh) return true;
+  const activeMode = ctrl.session?.mode ?? ctrl.pendingSession?.mode;
+  return activeMode !== undefined && activeMode !== mode;
 }
 
 async function handleBtwAskStyleCommand(
@@ -323,10 +394,10 @@ async function handleBtwAskStyleCommand(
     ctx.ui.notify("BTW is busy. Wait for the current turn to finish or press Esc in BTW, then retry.", "warning");
     return;
   }
-  ensureOverlayOpen(ctrl, pi, ctx, env, mode);
+  ensureDrawerOpen(ctrl, pi, ctx, env, mode);
   if (question) {
     submitQuestionInBackground(ctrl, pi, ctx, env, mode, question, forceFresh);
-  } else if (forceFresh || (ctrl.session && ctrl.session.mode !== mode)) {
+  } else if (needsSessionModeReset(ctrl, mode, forceFresh)) {
     void ensureSideSession(ctrl, pi, ctx, env, mode, forceFresh).catch((err) => {
       if (err instanceof BtwSessionSupersededError) return;
       ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
@@ -362,14 +433,14 @@ async function handleBtwHandoff(ctrl: BtwController, pi: ExtensionAPI, ctx: Exte
     ctx.ui.notify("BTW summary was empty; nothing injected.", "warning");
     return;
   }
-  closeOverlay(ctrl);
+  closeDrawer(ctrl);
   pi.sendUserMessage(`[BTW side conversation handoff]\n\n${payload}`, { deliverAs: "followUp" });
   ctx.ui.notify(summarize ? "Injected BTW summary into main session." : "Injected BTW thread into main session.", "info");
 }
 
 function registerBtwSlashCommands(pi: ExtensionAPI, ctrl: BtwController, env: NodeJS.ProcessEnv): void {
   const askSpecs: ReadonlyArray<{ name: string; description: string; mode: BtwThreadMode; fresh: boolean }> = [
-    { name: "btw", description: "Continue a guarded side conversation in a Tea-styled overlay: /btw [question]", mode: "contextual", fresh: false },
+    { name: "btw", description: "Continue a guarded side conversation in a docked bottom console: /btw [question]", mode: "contextual", fresh: false },
     { name: "side", description: "Alias for /btw: continue a guarded side conversation", mode: "contextual", fresh: false },
     { name: "btw:ask", description: "Ask a read-only side question (read/grep/find/ls only): /btw:ask [question]", mode: "readonly", fresh: false },
     { name: "btw:tangent", description: "Start a contextless side conversation: /btw:tangent [question]", mode: "tangent", fresh: true },
@@ -384,7 +455,7 @@ function registerBtwSlashCommands(pi: ExtensionAPI, ctrl: BtwController, env: No
     });
   }
   pi.registerCommand("btw:clear", {
-    description: "Dismiss the BTW overlay and clear the current side thread",
+    description: "Dismiss the BTW console and clear the current side thread",
     async handler(_args, ctx) {
       disposeAll(ctrl);
       ctx.ui.notify("Cleared BTW side conversation.", "info");
@@ -411,12 +482,14 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
     pendingQuestion: null,
     sessionGen: 0,
     overlay: null,
-    handle: null,
+    mounted: false,
     closeDone: null,
-    openingOverlay: false,
-    widthMode: "window",
+    openingDrawer: false,
+    sizeMode: "compact",
     activeMode: "contextual",
     activeCtx: null,
+    dockWidgetMounted: false,
+    dockWidgetRender: null,
     runtimeCache: new SessionModelRuntimeCache(),
   };
 
@@ -430,12 +503,18 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
   registerBtwSlashCommands(pi, ctrl, env);
 
   if (typeof pi.registerShortcut === "function") {
+    const toggleDrawer = (ctx: ExtensionContext) => {
+      ctrl.activeCtx = ctx;
+      if (ctrl.mounted) closeDrawer(ctrl, true);
+      else ensureDrawerOpen(ctrl, pi, ctx, env, ctrl.activeMode);
+    };
+    pi.registerShortcut("ctrl+`", {
+      description: "Toggle BTW bottom console drawer",
+      handler: toggleDrawer,
+    });
     pi.registerShortcut("alt+/", {
-      description: "Toggle focus between main session and BTW overlay",
-      handler(ctx) {
-        if (ctrl.handle?.isFocused()) ctrl.handle.setHidden(true);
-        else ensureOverlayOpen(ctrl, pi, ctx, env, ctrl.activeMode);
-      },
+      description: "Toggle BTW bottom console drawer (alias)",
+      handler: toggleDrawer,
     });
   }
 }

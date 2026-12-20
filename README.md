@@ -2,7 +2,7 @@
 
 Open-source CLI wrapper and extension kit built on top of [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`1.9.1`, never patched or forked).
 
-`tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Read-only guard, Git write auth, secret drop, protected paths), a generic external Gate CLI engine backed by Pi's native project-path trust store, role-capable isolated subagents (single + parallel read-only) with per-role model and effort overrides, a built-in guarded `/btw` side-chat overlay, plus bundled `/plan` collaborative planning and `/goal` autonomous loops.
+`tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Read-only guard, Git write auth, secret drop, protected paths), a generic external Gate CLI engine backed by Pi's native project-path trust store, role-capable isolated subagents (single + parallel read-only) with per-role model and effort overrides, a built-in guarded `/btw` docked bottom console, plus bundled `/plan` collaborative planning and `/goal` autonomous loops.
 
 ## Requirements
 
@@ -87,7 +87,7 @@ tea
 | `/subagent-effort [@<role>] [<effort> \| clear [--all] \| status] [--save \| --save=local]` | Switch reasoning effort for newly dispatched subagents |
 | `/plan [start \| <prompt>]` | Bundled collaborative plan mode (`@narumitw/pi-plan-mode`) |
 | `/goal [<objective> \| status \| pause \| resume \| clear]` | Bundled autonomous single-objective goal loop (`@narumitw/pi-goal`, explicit `goal_complete`/`goal_blocked`/`goal_wait` tools) |
-| `/btw:ask <question>` | Built-in guarded read-only side conversation (`Alt+/` toggles focus, `Alt+W` toggles width; `/btw` for contextual; enforces live Tea guardrails, `/readonly`, and `git commit` block, while `before_settle` gate propagation remains scoped to main-session turns and subagents) |
+| `/btw:ask <question>` | Built-in guarded read-only side conversation in a docked bottom console (``Ctrl+` `` or `Alt+/` toggles console, `Shift+Tab` toggles height; `/btw` for contextual; enforces live Tea guardrails, `/readonly`, and `git commit` block, while `before_settle` gate propagation remains scoped to main-session turns and subagents) |
 | `/workflow` (alias `/wf`) `[list\|show\|new\|save\|run\|status\|answer\|amend\|stop\|resume\|attach\|detach]` | Discover, dynamically generate (`/wf new`), crystallize from current session (`/wf save`), run (`/wf run` with unforgeable `subagent` identity binding), or passively observe `twl.run.v1` workflows (`[project]` > `[user]` > `[pack]` > `[builtin]`, live footer badge, `aboveEditor` progress widget, and `run.json`/`.run.lock` write protection) |
 
 ### Environment Variables
@@ -224,7 +224,7 @@ Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description
 
 ### 5. Built-In `/btw` & Bundled Community Workflows (`/plan`, `/goal`)
 
-- **Multi-Turn Side Conversations (`/btw`)** — built-in Tea-native overlay sharing the main session's colored `>` prompt, single-line thinking, 4-state grouped bullet tool timeline, and turn duration summaries (`Alt+/` switches focus, `Alt+W` toggles width):
+- **Multi-Turn Side Conversations (`/btw`)** — built-in Tea-native docked bottom console (pushes the main transcript upward instead of covering the latest output, sharing the main session's colored `>` prompt, single-line thinking, 4-state grouped bullet tool timeline, and turn duration summaries; ``Ctrl+` `` or `Alt+/` toggles console, `Shift+Tab` toggles height):
   - `/btw:ask [question]`: **recommended default** — inherits main-session context and restricts tools strictly to read-only (`read`/`grep`/`find`/`ls`).
   - `/btw [question]` (alias `/side`), `/btw:new [question]`, `/btw:tangent [question]` (contextless): contextual or fresh side session governed by Tea's guardrails (`/readonly`, `protectedPaths`, `secretDrop`, `git commit` block).
   - `/btw:inject` / `/btw:summarize` / `/btw:clear`: hand off the side thread or its summary back to the main agent, or clear the thread.

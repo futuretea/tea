@@ -228,8 +228,8 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     }
   });
 
-  it("renders TeaBtwOverlay with Markdown content, focus cursor marker, and Alt+W width toggle without wrapping", async () => {
-    let widthMode: "window" | "full" = "window";
+  it("renders docked TeaBtwOverlay with Markdown content, focus cursor marker, and Shift+Tab height toggle without wrapping", async () => {
+    let sizeMode: "compact" | "expanded" = "compact";
     const overlay = new TeaBtwOverlay(
       { requestRender() {}, terminal: { rows: 30 } },
       ANY_ANSI_THEME,
@@ -238,10 +238,10 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
         onSubmit() {},
         onAbortOrClose() {},
         onUnfocus() {},
-        onToggleWidth() {
-          widthMode = widthMode === "window" ? "full" : "window";
+        onToggleSize() {
+          sizeMode = sizeMode === "compact" ? "expanded" : "compact";
         },
-        getWidthMode: () => widthMode,
+        getSizeMode: () => sizeMode,
         getMetaLabel: () => "gpt-5 · medium",
         isBusy: () => false,
       },
@@ -255,25 +255,29 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     overlay.focused = true;
     overlay.handleInput("hello");
 
+    let compactHeight = 0;
     for (const cols of [60, 120]) {
       const lines = overlay.render(cols);
+      compactHeight = lines.length;
       expect(lines.some((l) => l.includes(CURSOR_MARKER))).toBe(true);
       const sanitized = lines.map((l) => l.replaceAll(CURSOR_MARKER, ""));
       const rendered = await renderInVirtualTerminal(sanitized, { cols, rows: Math.max(30, lines.length + 4) });
       expect(rendered.wrappedRows).toEqual([]);
       expect(rendered.rows.length).toBe(lines.length);
       const joined = rendered.rows.join("\n");
-      expect(joined).toContain("╭");
-      expect(joined).toContain("╰");
+      expect(joined).toContain("─".repeat(20));
+      expect(joined).not.toContain("╭");
       expect(joined).toContain("BTW · read-only");
       expect(joined).toContain("Guardrails are fail-closed");
       expect(joined).toContain("const ok = true;");
       expect(joined).toContain("hello");
     }
 
-    // Alt+W triggers width toggle callback cleanly
-    overlay.handleInput("\x1bw");
-    expect(widthMode).toBe("full");
+    // Shift+Tab toggles drawer height cleanly without remounting
+    expect(overlay.capturesViewportInput).toBe(true);
+    overlay.handleInput("\x1b[Z");
+    expect(sizeMode).toBe("expanded");
+    expect(overlay.render(120).length).toBeGreaterThan(compactHeight);
     overlay.dispose();
   });
 
@@ -374,6 +378,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     expect(idleRendered.rows[0]).toContain("Message");
     expect(idleRendered.rows[0]).toContain("Tip: /btw");
     expect(formatComposerHintLines({ intent: "empty", isWorking: true, tipIndex: 0 }, 120, ANY_ANSI_THEME)).toEqual([]);
+    expect(formatComposerHintLines({ intent: "empty", isWorking: false, isPromptActive: true, tipIndex: 0 }, 120, ANY_ANSI_THEME)).toEqual([]);
 
     const shellLines = formatComposerHintLines({ intent: "bash", isWorking: false, tipIndex: 0 }, 80, ANY_ANSI_THEME);
     const shellRendered = await renderInVirtualTerminal(shellLines, { cols: 80 });
