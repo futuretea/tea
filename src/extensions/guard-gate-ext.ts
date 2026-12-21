@@ -4,12 +4,18 @@ import { resolveTeaHome } from "../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { GateBypassManager, runGatesForTrigger } from "../core/gate-engine.js";
 import {
-  detectGitWriteSubcommand,
   evaluateToolCallGuardrail,
   isShellMutatingCommand,
 } from "../core/guardrails.js";
 import { canonicalizePathBestEffort } from "../core/protected-paths.js";
-import { handleGateSlashCommand, handleGitAllowSlashCommand } from "./guard/guard-commands.js";
+import {
+  type GitAuthResolution,
+  type PendingBlockedCommit,
+  handleGateSlashCommand,
+  handleGitAllowSlashCommand,
+  resolveGitAuthorizationAndCommit,
+  syncGuardTokenStatus,
+} from "./guard/guard-commands.js";
 import { registerGateMessageRenderers } from "./guard/gate-message-renderer.js";
 import {
   type OptionalGuardsState,
@@ -23,8 +29,6 @@ import { readSessionActiveWorkflowRunPaths } from "./workflow/active-run-state.j
 const READONLY_MODE_ENTRY_TYPE = "tea-readonly-mode";
 const READONLY_NOTICE_MESSAGE_TYPE = "tea-readonly-notice";
 const READONLY_STATUS_KEY = "tea-readonly";
-const GIT_ALLOW_STATUS_KEY = "tea-git-allow";
-const GATE_BYPASS_STATUS_KEY = "tea-gate-bypass";
 const READONLY_PROMPT_NOTICE =
   "[tea-readonly] Session read-only guardrail mode is ON. Do not attempt file edits, writes, or mutating shell commands; the user can run /readonly off when ready to edit.";
 const READONLY_OFF_PROMPT_NOTICE =
@@ -93,16 +97,6 @@ function buildReadonlyTransitionMessage(
     };
   }
   return { nextAnnounced: lastAnnounced };
-}
-
-function syncGuardTokenStatus(ctx: ExtensionContext, state: GuardGateRuntimeState): void {
-  const uiWithStatus = ctx.ui as { setStatus?: (key: string, text: string | undefined) => void };
-  uiWithStatus.setStatus?.(GIT_ALLOW_STATUS_KEY, state.gitWriteAuthorizedOnce ? "[GIT-ALLOW once]" : undefined);
-  const bypass = state.bypassManager.getActive();
-  const bypassBadge = bypass
-    ? `[GATE-BYPASS once${bypass.triggerScope === "any" ? "" : `:${bypass.triggerScope}`}]`
-    : undefined;
-  uiWithStatus.setStatus?.(GATE_BYPASS_STATUS_KEY, bypassBadge);
 }
 
 function isBundledPlanDraftPath(
@@ -194,6 +188,7 @@ function applyReadonlyCommand(
 interface GuardGateRuntimeState {
   readonlyModeEnabled: boolean;
   gitWriteAuthorizedOnce: boolean;
+  pendingBlockedCommit: PendingBlockedCommit | null;
   hasMutationThisRun: boolean;
   lastBeforeSettlePassed: boolean;
   totalAutoContinue: number;
@@ -219,43 +214,57 @@ function resetRunTracking(state: GuardGateRuntimeState): void {
 
 function resetSessionAuthState(state: GuardGateRuntimeState): void {
   state.gitWriteAuthorizedOnce = false;
+  state.pendingBlockedCommit = null;
   state.bypassManager.clear();
 }
 
-async function resolveGitAuthorizationAndCommit(args: {
-  event: { toolName: string; input?: unknown };
-  decision: ReturnType<typeof evaluateToolCallGuardrail>;
-  state: GuardGateRuntimeState;
+async function runPreCommitGateCheck(params: {
+  pi: ExtensionAPI;
   ctx: ExtensionContext;
-}): Promise<{ blocked?: { block: true; reason: string; terminate?: boolean }; usedOnceToken: boolean; isGitCommit: boolean }> {
-  const { event, decision, state, ctx } = args;
-  const input = (event.input ?? {}) as Record<string, unknown>;
-  const cmd = typeof input.command === "string" ? input.command : "";
-
-  if (decision.action === "block") {
-    if (decision.ruleId === "guard-git-write-auth" && ctx.hasUI) {
-      const confirmed = await ctx.ui.confirm(
-        "Authorize Git write operation?",
-        `Command: ${cmd}\n\nAllow this single Git write command?`,
-        { blockedKind: "permission", signal: ctx.signal },
-      );
-      if (!confirmed) return { blocked: { block: true, reason: decision.reason }, usedOnceToken: false, isGitCommit: false };
-      return { usedOnceToken: false, isGitCommit: detectGitWriteSubcommand(cmd).isGitCommit };
+  state: GuardGateRuntimeState;
+  effective: ReturnType<typeof resolveEffectiveConfigCached>["effective"];
+  teaHome: string;
+  env: NodeJS.ProcessEnv;
+  toolName: string;
+  cmd: string;
+  auth: GitAuthResolution;
+  toolCallId?: string;
+}): Promise<{ block: true; reason: string } | undefined> {
+  const { pi, ctx, state, effective, teaHome, env, toolName, cmd, auth, toolCallId } = params;
+  const suite = await runGatesWithWorkingStatus(
+    ctx,
+    effective.gates,
+    { teaHome, cwd: ctx.cwd, trigger: "pre_commit", env, bundledExtensions: effective.bundledExtensions, signal: ctx.signal },
+    { manager: state.bypassManager, writeAudit: (record) => pi.appendEntry(GATE_AUDIT_ENTRY_TYPE, record) },
+  );
+  for (const r of suite.results) {
+    if (r.status === "missing_warn") ctx.ui.notify(r.summary, "warning");
+  }
+  if (suite.blocked) {
+    const nonResumable =
+      Boolean(ctx.signal?.aborted) ||
+      suite.results.some((r) => r.status === "aborted" || r.status === "untrusted_block");
+    if (nonResumable) {
+      state.pendingBlockedCommit = null;
+    } else if (cmd.trim()) {
+      state.pendingBlockedCommit = {
+        toolName,
+        command: cmd,
+        cwd: ctx.cwd,
+        interactiveAuthPreserved: Boolean(auth.confirmedInteractive || auth.reusedPreservedCommitAuth),
+        resumePhase: "waiting",
+      };
     }
-    const hardTerminate = decision.ruleId !== "guard-git-write-auth";
+    syncGuardTokenStatus(ctx, state);
+    if (toolCallId) state.blockedToolCallIds.add(toolCallId);
     return {
-      blocked: { block: true, reason: decision.reason, ...(hardTerminate ? { terminate: true } : {}) },
-      usedOnceToken: false,
-      isGitCommit: false,
+      block: true,
+      reason: `[pre_commit gate blocked]\n${suite.summary}\nUse /gate bypass --once "<reason>" --trigger pre_commit only when justified.`,
     };
   }
-
-  const usedOnceToken = Boolean(decision.gitWriteMatched && state.gitWriteAuthorizedOnce);
-  let isGitCommit = Boolean(decision.gitCommitMatched);
-  if (!isGitCommit && (event.toolName === "bash" || event.toolName === "powershell") && cmd) {
-    isGitCommit = detectGitWriteSubcommand(cmd).isGitCommit;
-  }
-  return { usedOnceToken, isGitCommit };
+  state.pendingBlockedCommit = null;
+  syncGuardTokenStatus(ctx, state);
+  return undefined;
 }
 
 async function runGatesWithWorkingStatus(
@@ -325,23 +334,20 @@ async function handleGuardToolCall(
 
   // Seam #3: git commit order MUST be: auth verified -> pre_commit gate -> consume once-token.
   if (auth.isGitCommit) {
-    const suite = await runGatesWithWorkingStatus(
+    const cmd = typeof input.command === "string" ? input.command : "";
+    const preCommitBlocked = await runPreCommitGateCheck({
+      pi,
       ctx,
-      effective.gates,
-      { teaHome, cwd: ctx.cwd, trigger: "pre_commit", env, bundledExtensions: effective.bundledExtensions, signal: ctx.signal },
-      { manager: state.bypassManager, writeAudit: (record) => pi.appendEntry(GATE_AUDIT_ENTRY_TYPE, record) },
-    );
-    syncGuardTokenStatus(ctx, state);
-    for (const r of suite.results) {
-      if (r.status === "missing_warn") ctx.ui.notify(r.summary, "warning");
-    }
-    if (suite.blocked) {
-      if (event.toolCallId) state.blockedToolCallIds.add(event.toolCallId);
-      return {
-        block: true,
-        reason: `[pre_commit gate blocked]\n${suite.summary}\nUse /gate bypass --once "<reason>" --trigger pre_commit only when justified.`,
-      };
-    }
+      state,
+      effective,
+      teaHome,
+      env,
+      toolName: event.toolName,
+      cmd,
+      auth,
+      toolCallId: event.toolCallId,
+    });
+    if (preCommitBlocked) return preCommitBlocked;
   }
 
   if (auth.usedOnceToken) {
@@ -444,7 +450,15 @@ function registerGuardGateCommands(
     description:
       'Run external gates or manage audited single-use bypass: /gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]|bypass clear]',
     async handler(args, ctx) {
-      await handleGateSlashCommand(args, ctx, state, env, syncTokens);
+      await handleGateSlashCommand({
+        pi,
+        args,
+        ctx,
+        state,
+        env,
+        isReadonlyActive: () => isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env),
+        syncTokens,
+      });
     },
   });
 }
@@ -470,7 +484,9 @@ function registerGuardSessionLifecycle(
   pi.on("session_tree", (_event, ctx) => {
     state.readonlyModeEnabled = readSessionReadonlyMode(ctx);
     lastAnnouncedReadonly = restoreLastAnnouncedReadonly(ctx);
+    state.pendingBlockedCommit = null;
     syncReadonlyUiStatus(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env));
+    syncGuardTokenStatus(ctx, state);
   });
 
   pi.on("session_compact", (_event, ctx) => {
@@ -489,6 +505,14 @@ function registerGuardSessionLifecycle(
   pi.on("before_agent_start", (_event, ctx) => {
     resetTurnCounters(state);
     state.optionalGuards.runawayGuard.reset();
+    if (state.pendingBlockedCommit) {
+      if (state.pendingBlockedCommit.resumePhase === "queued") {
+        state.pendingBlockedCommit.resumePhase = "active";
+      } else {
+        state.pendingBlockedCommit = null;
+        syncGuardTokenStatus(ctx, state);
+      }
+    }
     const active = isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env);
     syncReadonlyUiStatus(ctx, active);
     // Deliver /readonly transitions via an append-only tail custom message instead of mutating
@@ -503,6 +527,7 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
   const state: GuardGateRuntimeState = {
     readonlyModeEnabled: false,
     gitWriteAuthorizedOnce: false,
+    pendingBlockedCommit: null,
     hasMutationThisRun: false,
     lastBeforeSettlePassed: false,
     totalAutoContinue: 0,
@@ -515,10 +540,14 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
 
   registerGuardSessionLifecycle(pi, state, env);
 
-  pi.on("agent_settled", (event) => {
+  pi.on("agent_settled", (event, ctx) => {
     const aborted = Boolean((event as { aborted?: unknown } | undefined)?.aborted);
     if (!aborted && state.lastBeforeSettlePassed) state.hasMutationThisRun = false;
     state.lastBeforeSettlePassed = false;
+    if (state.pendingBlockedCommit && (state.pendingBlockedCommit.resumePhase === "active" || aborted)) {
+      state.pendingBlockedCommit = null;
+      syncGuardTokenStatus(ctx, state);
+    }
     resetTurnCounters(state);
   });
 

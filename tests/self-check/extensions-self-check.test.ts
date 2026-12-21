@@ -58,6 +58,8 @@ interface MockHarness {
   commands: Map<string, MockCommandSpec>;
   tools: Map<string, { name: string }>;
   entries: Array<{ type: "custom"; customType: string; data: unknown }>;
+  sentUserMessages: Array<{ content: unknown; options?: unknown }>;
+  getConfirmCalls(): number;
   notifications: Array<{ message: string; level: string }>;
   statuses: Map<string, string>;
   widgets: Map<string, unknown>;
@@ -77,6 +79,7 @@ interface MockHarness {
       hasUI?: boolean;
       confirmResult?: boolean;
       selectResult?: string | undefined;
+      signal?: AbortSignal;
       model?: Record<string, unknown>;
       newSession?: (options?: { withSession?: (nextCtx: ExtensionContext) => Promise<void> }) => Promise<{ cancelled: boolean }>;
     },
@@ -90,6 +93,8 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
   const commands = new Map<string, MockCommandSpec>();
   const tools = new Map<string, { name: string }>();
   const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
+  const sentUserMessages: Array<{ content: unknown; options?: unknown }> = [];
+  let confirmCalls = 0;
   const notifications: Array<{ message: string; level: string }> = [];
   const statuses = new Map<string, string>();
   const widgets = new Map<string, unknown>();
@@ -135,6 +140,9 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     appendEntry(customType: string, data?: unknown) {
       entries.push({ type: "custom", customType, data });
     },
+    sendUserMessage(content: unknown, options?: unknown) {
+      sentUserMessages.push({ content, options });
+    },
     getThinkingLevel() {
       return thinkingLevel;
     },
@@ -151,6 +159,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
       hasUI?: boolean;
       confirmResult?: boolean;
       selectResult?: string | undefined;
+      signal?: AbortSignal;
       model?: Record<string, unknown>;
       newSession?: (options?: { withSession?: (nextCtx: ExtensionContext) => Promise<void> }) => Promise<{ cancelled: boolean }>;
     } = {},
@@ -159,6 +168,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
       cwd,
       mode: "tui",
       hasUI: options.hasUI ?? false,
+      ...(options.signal ? { signal: options.signal } : {}),
       model: options.model ?? { provider: "test-prov", id: "test-model", reasoning: true },
       getContextUsage: () => ({ tokens: 80_000, contextWindow: 200_000, percent: 40 }),
       ...(options.newSession ? { newSession: options.newSession } : {}),
@@ -170,7 +180,10 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
         notify: (message: string, level = "info") => {
           notifications.push({ message, level });
         },
-        confirm: async () => options.confirmResult ?? false,
+        confirm: async () => {
+          confirmCalls += 1;
+          return options.confirmResult ?? false;
+        },
         ...("selectResult" in options ? { select: async () => options.selectResult } : {}),
         setStatus: (key: string, text: string | undefined) => {
           if (text === undefined) statuses.delete(key);
@@ -212,6 +225,8 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     commands,
     tools,
     entries,
+    sentUserMessages,
+    getConfirmCalls: () => confirmCalls,
     notifications,
     statuses,
     widgets,
@@ -2630,5 +2645,234 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     // /btw clear notifies cleanly
     await harness.runCommand("btw", "clear", harness.makeCtx(repo));
     expect(harness.notifications.at(-1)?.message).toContain("Cleared BTW");
+  });
+
+  it("auto-resumes blocked pre_commit commits on /gate bypass or passing /gate run and preserves exact-command confirm auth safely", async () => {
+    const teaHome = makeTempDir("tea-sc-precommit-resume-home-");
+    const repo = makeTempDir("tea-sc-precommit-resume-repo-");
+    const gateFlagFile = join(repo, "gate-pass.flag");
+    const preCommitOnlyFlag = join(repo, "precommit-only-pass.flag");
+    const toggleGate = join(repo, "toggle-gate.mjs");
+    const preCommitOnlyGate = join(repo, "precommit-only-gate.mjs");
+    writeFileSync(
+      toggleGate,
+      `import { existsSync } from "node:fs";\nif (!existsSync(${JSON.stringify(gateFlagFile)})) { console.log("lint error"); process.exit(1); }\nconsole.log("lint ok");\n`,
+      "utf8",
+    );
+    writeFileSync(
+      preCommitOnlyGate,
+      `import { existsSync } from "node:fs";\nif (!existsSync(${JSON.stringify(preCommitOnlyFlag)})) { console.log("pre_commit_only error"); process.exit(1); }\nconsole.log("pre_commit_only ok");\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({
+        bundledExtensions: { teaGuard: false },
+        gates: [
+          { id: "toggle-gate", command: [process.execPath, toggleGate], triggers: ["pre_commit", "manual"], timeoutMs: 3000, enabled: true, onMissing: "block" },
+          { id: "pre-commit-only", command: [process.execPath, preCommitOnlyGate], triggers: ["pre_commit"], timeoutMs: 3000, enabled: true, onMissing: "block" },
+        ],
+      }),
+      "utf8",
+    );
+
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    const ctxAllow = harness.makeCtx(repo, { hasUI: true, confirmResult: true });
+    const ctxDeny = harness.makeCtx(repo, { hasUI: true, confirmResult: false });
+
+    // 1) Confirm Yes -> pre_commit blocks -> preserves exact-command commit auth ([GIT-COMMIT once])
+    const commitCmd = 'git commit -m "feat: safe commit"';
+    const blocked1 = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "pc-1", toolName: "bash", input: { command: commitCmd } } as ToolCallEvent,
+      ctxAllow,
+    );
+    expect(blocked1.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("[pre_commit gate blocked]"))).toBe(true);
+    expect(harness.getConfirmCalls()).toBe(1);
+    expect(harness.statuses.get("tea-git-allow")).toBe("[GIT-COMMIT once]");
+
+    // Security: preserved commit auth MUST NOT authorize a different/chained command, different toolName, or different cwd
+    const chainedBlocked = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "pc-chain", toolName: "bash", input: { command: `${commitCmd} && git push` } } as ToolCallEvent,
+      ctxDeny,
+    );
+    expect(chainedBlocked.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("guard-git-write-auth"))).toBe(true);
+    expect(harness.getConfirmCalls()).toBe(2);
+
+    const psBlocked = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "pc-ps", toolName: "powershell", input: { command: commitCmd } } as ToolCallEvent,
+      ctxDeny,
+    );
+    expect(psBlocked.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("guard-git-write-auth"))).toBe(true);
+    expect(harness.getConfirmCalls()).toBe(3);
+
+    const otherRepo = makeTempDir("tea-sc-precommit-other-repo-");
+    const otherCwdDeny = harness.makeCtx(otherRepo, { hasUI: true, confirmResult: false });
+    const otherCwdBlocked = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "pc-other-cwd", toolName: "bash", input: { command: commitCmd } } as ToolCallEvent,
+      otherCwdDeny,
+    );
+    expect(otherCwdBlocked.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("guard-git-write-auth"))).toBe(true);
+    expect(harness.getConfirmCalls()).toBe(4);
+
+    // 2) Wrong bypass scope (--trigger before_settle) and wrong cwd MUST NOT auto-resume a pre_commit block
+    await harness.runCommand("gate", 'bypass --once "wrong scope" --trigger before_settle', ctxAllow);
+    expect(harness.sentUserMessages).toHaveLength(0);
+    await harness.runCommand("gate", 'bypass --once "wrong cwd" --trigger pre_commit', otherCwdDeny);
+    expect(harness.sentUserMessages).toHaveLength(0);
+    await harness.runCommand("gate", "bypass clear", ctxAllow);
+
+    // 3) Matching bypass scope auto-resumes via followUp; mid-turn agent_settled while "queued" MUST NOT wipe preserved auth;
+    //    before_agent_start transitions "queued" -> "active"; retrying exact commit skips second confirm, writes audit & clears badges
+    await harness.runCommand("gate", 'bypass --once "hotfix approved" --trigger pre_commit', ctxAllow);
+    expect(harness.sentUserMessages).toHaveLength(1);
+    expect(String(harness.sentUserMessages[0]?.content)).toContain(commitCmd);
+    expect(harness.sentUserMessages[0]?.options).toEqual({ deliverAs: "followUp" });
+
+    // Simulate Turn 1 settling right after followUp was queued (must keep pendingBlockedCommit intact!)
+    await harness.emit("agent_settled", { type: "agent_settled" }, ctxAllow);
+    expect(harness.statuses.get("tea-git-allow")).toBe("[GIT-COMMIT once]");
+
+    // Resumed Turn 2 starts -> transitions "queued" -> "active" (must keep pendingBlockedCommit intact!)
+    await harness.emit(
+      "before_agent_start",
+      { type: "before_agent_start", prompt: "retry", systemPrompt: "BASE", systemPromptOptions: { cwd: repo, contextFiles: [], skills: [] } } as unknown as BeforeAgentStartEvent,
+      ctxAllow,
+    );
+    expect(harness.statuses.get("tea-git-allow")).toBe("[GIT-COMMIT once]");
+
+    const confirmBeforeRetry = harness.getConfirmCalls();
+    const auditBefore = harness.entries.filter((e) => e.customType === "tea-gate-audit").length;
+    const retryPassed = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "pc-2", toolName: "bash", input: { command: commitCmd } } as ToolCallEvent,
+      ctxAllow,
+    );
+    expect(retryPassed.every((r) => !(r as { block?: boolean } | undefined)?.block)).toBe(true);
+    expect(harness.getConfirmCalls()).toBe(confirmBeforeRetry);
+    expect(harness.entries.filter((e) => e.customType === "tea-gate-audit").length).toBe(auditBefore + 1);
+    expect(harness.statuses.get("tea-git-allow")).toBeUndefined();
+    expect(harness.statuses.get("tea-gate-bypass")).toBeUndefined();
+
+    // 4) Passing /gate run auto-resumes ONLY when both manual and pre_commit-only gates pass (and not under /readonly)
+    const blocked2 = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "pc-3", toolName: "bash", input: { command: commitCmd } } as ToolCallEvent,
+      ctxAllow,
+    );
+    expect(blocked2.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("[pre_commit gate blocked]"))).toBe(true);
+    writeFileSync(gateFlagFile, "ok\n", "utf8");
+    // manual gate passes, but pre_commit-only gate still fails -> MUST NOT auto-resume
+    await harness.runCommand("gate", "run", ctxAllow);
+    expect(harness.sentUserMessages).toHaveLength(1);
+
+    // Fix pre_commit-only gate, but /readonly is ON -> MUST NOT auto-resume
+    writeFileSync(preCommitOnlyFlag, "ok\n", "utf8");
+    await harness.runCommand("readonly", "on", ctxAllow);
+    await harness.runCommand("gate", "run", ctxAllow);
+    expect(harness.sentUserMessages).toHaveLength(1);
+
+    // Turn /readonly off and run /gate run -> auto-resumes blocked commit and includes pre-commit-only gate summary!
+    await harness.runCommand("readonly", "off", ctxAllow);
+    await harness.runCommand("gate", "run", ctxAllow);
+    expect(harness.sentUserMessages).toHaveLength(2);
+    expect(String(harness.sentUserMessages[1]?.content)).toContain("Pre-commit gate checks now pass.");
+    expect(harness.notifications.at(-1)?.message).toContain("pre-commit-only");
+
+    // Resumed turn starts ("queued" -> "active") and settles without committing -> clears stale preserved commit auth
+    await harness.emit(
+      "before_agent_start",
+      { type: "before_agent_start", prompt: "retry", systemPrompt: "BASE", systemPromptOptions: { cwd: repo, contextFiles: [], skills: [] } } as unknown as BeforeAgentStartEvent,
+      ctxAllow,
+    );
+    await harness.emit("agent_settled", { type: "agent_settled" }, ctxAllow);
+    expect(harness.statuses.get("tea-git-allow")).toBeUndefined();
+
+    // 5) Non-resumed unrelated user turn (before_agent_start while "waiting") clears stale pendingBlockedCommit
+    rmSync(gateFlagFile, { force: true });
+    await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "pc-stale", toolName: "bash", input: { command: commitCmd } } as ToolCallEvent,
+      ctxAllow,
+    );
+    expect(harness.statuses.get("tea-git-allow")).toBe("[GIT-COMMIT once]");
+    await harness.emit(
+      "before_agent_start",
+      { type: "before_agent_start", prompt: "unrelated edit", systemPrompt: "BASE", systemPromptOptions: { cwd: repo, contextFiles: [], skills: [] } } as unknown as BeforeAgentStartEvent,
+      ctxAllow,
+    );
+    expect(harness.statuses.get("tea-git-allow")).toBeUndefined();
+    writeFileSync(gateFlagFile, "ok\n", "utf8");
+    await harness.runCommand("gate", "run", ctxAllow);
+    expect(harness.sentUserMessages).toHaveLength(2);
+
+    // 6) Aborted pre_commit retry while a PRIOR pendingBlockedCommit is already armed MUST clear it (P1-2)
+    rmSync(gateFlagFile, { force: true });
+    await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "pc-arm-abort", toolName: "bash", input: { command: commitCmd } } as ToolCallEvent,
+      ctxAllow,
+    );
+    expect(harness.statuses.get("tea-git-allow")).toBe("[GIT-COMMIT once]");
+    const abortAc = new AbortController();
+    abortAc.abort();
+    const ctxAborted = harness.makeCtx(repo, { hasUI: true, confirmResult: true, signal: abortAc.signal });
+    await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "pc-abort", toolName: "bash", input: { command: commitCmd } } as ToolCallEvent,
+      ctxAborted,
+    );
+    expect(harness.statuses.get("tea-git-allow")).toBeUndefined();
+    writeFileSync(gateFlagFile, "ok\n", "utf8");
+    await harness.runCommand("gate", "run", ctxAllow);
+    expect(harness.sentUserMessages).toHaveLength(2);
+
+    // 7) /git-allow clear revokes interactiveAuthPreserved (forcing fresh confirm), and session_tree clears pendingBlockedCommit
+    rmSync(gateFlagFile, { force: true });
+    await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "pc-clear", toolName: "bash", input: { command: commitCmd } } as ToolCallEvent,
+      ctxAllow,
+    );
+    expect(harness.statuses.get("tea-git-allow")).toBe("[GIT-COMMIT once]");
+    await harness.runCommand("git-allow", "clear", ctxAllow);
+    expect(harness.statuses.get("tea-git-allow")).toBeUndefined();
+    const confirmBeforeDeny = harness.getConfirmCalls();
+    const reconfirmBlocked = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "pc-reconfirm", toolName: "bash", input: { command: commitCmd } } as ToolCallEvent,
+      ctxDeny,
+    );
+    expect(reconfirmBlocked.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("guard-git-write-auth"))).toBe(true);
+    expect(harness.getConfirmCalls()).toBe(confirmBeforeDeny + 1);
+
+    await harness.emit("session_tree", { type: "session_tree" }, ctxAllow);
+    writeFileSync(gateFlagFile, "ok\n", "utf8");
+    await harness.runCommand("gate", "run", ctxAllow);
+    expect(harness.sentUserMessages).toHaveLength(2);
+
+    // 8) Non-bypassable untrusted_block repo gate MUST NOT arm preserved commit auth or auto-resume
+    const untrustedRepo = makeTempDir("tea-sc-precommit-untrusted-");
+    mkdirSync(join(untrustedRepo, ".tea"), { recursive: true });
+    writeFileSync(
+      join(untrustedRepo, ".tea", "config.json"),
+      JSON.stringify({
+        gates: [{ id: "repo-untrusted", command: [process.execPath, "-e", "process.exit(0)"], triggers: ["pre_commit"], enabled: true, onMissing: "block" }],
+      }),
+      "utf8",
+    );
+    const untrustedCtx = harness.makeCtx(untrustedRepo, { hasUI: true, confirmResult: true });
+    const untrustedBlocked = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "pc-untrusted", toolName: "bash", input: { command: commitCmd } } as ToolCallEvent,
+      untrustedCtx,
+    );
+    expect(untrustedBlocked.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("untrusted_block"))).toBe(true);
+    expect(harness.statuses.get("tea-git-allow")).toBeUndefined();
+    await harness.runCommand("gate", 'bypass --once "cannot bypass untrusted" --trigger pre_commit', untrustedCtx);
+    expect(harness.sentUserMessages).toHaveLength(2);
   });
 });

@@ -1,9 +1,126 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers.js";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type TeaEffectiveConfig, resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers.js";
 import { type BypassTriggerScope, type GateBypassManager, runGatesForTrigger } from "../../core/gate-engine.js";
+import {
+  type GuardrailDecision,
+  detectGitWriteSubcommand,
+  scanHighConfidenceSecrets,
+} from "../../core/guardrails.js";
+import { canonicalizePathBestEffort } from "../../core/protected-paths.js";
 
 export const GATE_USAGE =
   'Usage: /gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]|bypass clear]';
+
+const GIT_ALLOW_STATUS_KEY = "tea-git-allow";
+const GATE_BYPASS_STATUS_KEY = "tea-gate-bypass";
+
+export type PendingCommitResumePhase = "waiting" | "queued" | "active";
+
+export interface PendingBlockedCommit {
+  readonly toolName: string;
+  readonly command: string;
+  readonly cwd: string;
+  interactiveAuthPreserved: boolean;
+  resumePhase: PendingCommitResumePhase;
+}
+
+export interface GuardSlashStateLike {
+  gitWriteAuthorizedOnce: boolean;
+  pendingBlockedCommit: PendingBlockedCommit | null;
+  readonly bypassManager: GateBypassManager;
+}
+
+export interface GitAuthResolution {
+  blocked?: { block: true; reason: string; terminate?: boolean };
+  usedOnceToken: boolean;
+  confirmedInteractive: boolean;
+  reusedPreservedCommitAuth: boolean;
+  isGitCommit: boolean;
+}
+
+export function canReusePreservedCommitAuth(
+  pending: PendingBlockedCommit | null,
+  toolName: string,
+  command: string,
+  cwd: string,
+): boolean {
+  if (!pending || !pending.interactiveAuthPreserved) return false;
+  if (pending.toolName !== toolName) return false;
+  if (!command.trim() || command.trim() !== pending.command.trim()) return false;
+  if (canonicalizePathBestEffort(pending.cwd) !== canonicalizePathBestEffort(cwd)) return false;
+  return detectGitWriteSubcommand(command).isGitCommit;
+}
+
+export function syncGuardTokenStatus(ctx: ExtensionContext, state: GuardSlashStateLike): void {
+  const uiWithStatus = ctx.ui as { setStatus?: (key: string, text: string | undefined) => void };
+  const gitBadge = state.gitWriteAuthorizedOnce
+    ? "[GIT-ALLOW once]"
+    : state.pendingBlockedCommit?.interactiveAuthPreserved
+      ? "[GIT-COMMIT once]"
+      : undefined;
+  uiWithStatus.setStatus?.(GIT_ALLOW_STATUS_KEY, gitBadge);
+  const bypass = state.bypassManager.getActive();
+  const bypassBadge = bypass
+    ? `[GATE-BYPASS once${bypass.triggerScope === "any" ? "" : `:${bypass.triggerScope}`}]`
+    : undefined;
+  uiWithStatus.setStatus?.(GATE_BYPASS_STATUS_KEY, bypassBadge);
+}
+
+export async function resolveGitAuthorizationAndCommit(args: {
+  event: { toolName: string; input?: unknown };
+  decision: GuardrailDecision;
+  state: GuardSlashStateLike;
+  ctx: ExtensionContext;
+}): Promise<GitAuthResolution> {
+  const { event, decision, state, ctx } = args;
+  const input = (event.input ?? {}) as Record<string, unknown>;
+  const cmd = typeof input.command === "string" ? input.command : "";
+
+  if (decision.action === "block") {
+    if (decision.ruleId === "guard-git-write-auth") {
+      if (canReusePreservedCommitAuth(state.pendingBlockedCommit, event.toolName, cmd, ctx.cwd)) {
+        return { usedOnceToken: false, confirmedInteractive: false, reusedPreservedCommitAuth: true, isGitCommit: true };
+      }
+      if (ctx.hasUI) {
+        const confirmed = await ctx.ui.confirm(
+          "Authorize Git write operation?",
+          `Command: ${cmd}\n\nAllow this single Git write command?`,
+          { blockedKind: "permission", signal: ctx.signal },
+        );
+        if (!confirmed) {
+          return {
+            blocked: { block: true, reason: decision.reason },
+            usedOnceToken: false,
+            confirmedInteractive: false,
+            reusedPreservedCommitAuth: false,
+            isGitCommit: false,
+          };
+        }
+        return {
+          usedOnceToken: false,
+          confirmedInteractive: true,
+          reusedPreservedCommitAuth: false,
+          isGitCommit: detectGitWriteSubcommand(cmd).isGitCommit,
+        };
+      }
+    }
+    const hardTerminate = decision.ruleId !== "guard-git-write-auth";
+    return {
+      blocked: { block: true, reason: decision.reason, ...(hardTerminate ? { terminate: true } : {}) },
+      usedOnceToken: false,
+      confirmedInteractive: false,
+      reusedPreservedCommitAuth: false,
+      isGitCommit: false,
+    };
+  }
+
+  const usedOnceToken = Boolean(decision.gitWriteMatched && state.gitWriteAuthorizedOnce);
+  let isGitCommit = Boolean(decision.gitCommitMatched);
+  if (!isGitCommit && (event.toolName === "bash" || event.toolName === "powershell") && cmd) {
+    isGitCommit = detectGitWriteSubcommand(cmd).isGitCommit;
+  }
+  return { usedOnceToken, confirmedInteractive: false, reusedPreservedCommitAuth: false, isGitCommit };
+}
 
 type ParsedBypassCommand =
   | { action: "clear" }
@@ -46,9 +163,33 @@ export function parseBypassCommandArgs(raw: string): ParsedBypassCommand {
   return { action: "issue", reason: unquoted, triggerScope };
 }
 
-export interface GuardSlashStateLike {
-  gitWriteAuthorizedOnce: boolean;
-  readonly bypassManager: GateBypassManager;
+function tryResumeBlockedCommit(params: {
+  pi: ExtensionAPI;
+  ctx: ExtensionContext;
+  state: GuardSlashStateLike;
+  isReadonlyActive: () => boolean;
+  reasonLine: string;
+}): boolean {
+  const { pi, ctx, state, isReadonlyActive, reasonLine } = params;
+  const pending = state.pendingBlockedCommit;
+  if (!pending || ctx.signal?.aborted || isReadonlyActive()) return false;
+  if (canonicalizePathBestEffort(pending.cwd) !== canonicalizePathBestEffort(ctx.cwd)) return false;
+  if (typeof pi.sendUserMessage !== "function") return false;
+
+  const commandHint =
+    pending.command.trim() && scanHighConfidenceSecrets(pending.command).length === 0
+      ? `\n\n\`\`\`sh\n${pending.command.trim()}\n\`\`\``
+      : "";
+  const prompt = `${reasonLine} Please retry the previously blocked commit command.${commandHint}`;
+  const prevPhase = pending.resumePhase;
+  try {
+    pending.resumePhase = "queued";
+    pi.sendUserMessage(prompt, { deliverAs: "followUp" });
+    return true;
+  } catch {
+    pending.resumePhase = prevPhase;
+    return false;
+  }
 }
 
 export function handleGitAllowSlashCommand(
@@ -66,49 +207,146 @@ export function handleGitAllowSlashCommand(
   }
   if (sub === "clear") {
     state.gitWriteAuthorizedOnce = false;
+    if (state.pendingBlockedCommit) state.pendingBlockedCommit.interactiveAuthPreserved = false;
     syncTokens(ctx);
     ctx.ui.notify("Cleared pending single-use Git write authorization.", "info");
     return;
   }
   if (sub === "status") {
-    ctx.ui.notify(`Git write one-time auth: ${state.gitWriteAuthorizedOnce ? "READY" : "NONE"}.`, "info");
+    const ready = state.gitWriteAuthorizedOnce
+      ? "READY"
+      : state.pendingBlockedCommit?.interactiveAuthPreserved
+        ? "READY (pending commit)"
+        : "NONE";
+    ctx.ui.notify(`Git write one-time auth: ${ready}.`, "info");
     return;
   }
   ctx.ui.notify("Usage: /git-allow [--once|status|clear]", "warning");
 }
 
-export async function handleGateSlashCommand(
-  args: string,
-  ctx: ExtensionContext,
-  state: GuardSlashStateLike,
-  env: NodeJS.ProcessEnv,
-  syncTokens: (ctx: ExtensionContext) => void,
-): Promise<void> {
+function handleGateBypassSubcommand(params: {
+  pi: ExtensionAPI;
+  trimmed: string;
+  ctx: ExtensionContext;
+  state: GuardSlashStateLike;
+  isReadonlyActive: () => boolean;
+  syncTokens: (ctx: ExtensionContext) => void;
+}): void {
+  const { pi, trimmed, ctx, state, isReadonlyActive, syncTokens } = params;
+  const parsed = parseBypassCommandArgs(trimmed);
+  if (parsed.action === "error") {
+    ctx.ui.notify(parsed.error, "warning");
+    return;
+  }
+  if (parsed.action === "clear") {
+    state.bypassManager.clear();
+    syncTokens(ctx);
+    ctx.ui.notify("Cleared pending single-use gate bypass.", "info");
+    return;
+  }
+  const token = state.bypassManager.issueOnce(parsed.reason, parsed.triggerScope);
+  syncTokens(ctx);
+  const resumed =
+    token.triggerScope === "any" || token.triggerScope === "pre_commit"
+      ? tryResumeBlockedCommit({
+          pi,
+          ctx,
+          state,
+          isReadonlyActive,
+          reasonLine: `Issued single-use pre_commit gate bypass ("${token.reason}").`,
+        })
+      : false;
+  ctx.ui.notify(
+    `Issued single-use gate bypass (scope=${token.triggerScope}, reason="${token.reason}"). Audit will be logged on consumption.${resumed ? " Resuming blocked commit..." : ""}`,
+    "warning",
+  );
+}
+
+function isGateSuiteAborted(
+  suite: { results: ReadonlyArray<{ status: string }> },
+  signal?: AbortSignal,
+): boolean {
+  return Boolean(signal?.aborted) || suite.results.some((r) => r.status === "aborted");
+}
+
+function canResumePendingCommitHere(
+  pending: PendingBlockedCommit | null,
+  cwd: string,
+  isReadonlyActive: () => boolean,
+): boolean {
+  if (!pending || isReadonlyActive()) return false;
+  return canonicalizePathBestEffort(pending.cwd) === canonicalizePathBestEffort(cwd);
+}
+
+async function handleGateRunSubcommand(params: {
+  pi: ExtensionAPI;
+  ctx: ExtensionContext;
+  state: GuardSlashStateLike;
+  effective: TeaEffectiveConfig;
+  teaHome: string;
+  env: NodeJS.ProcessEnv;
+  isReadonlyActive: () => boolean;
+}): Promise<void> {
+  const { pi, ctx, state, effective, teaHome, env, isReadonlyActive } = params;
+  const suite = await runGatesForTrigger(effective.gates, {
+    teaHome,
+    cwd: ctx.cwd,
+    trigger: "manual",
+    env,
+    bundledExtensions: effective.bundledExtensions,
+    signal: ctx.signal,
+  });
+  if (suite.blocked || isGateSuiteAborted(suite, ctx.signal)) {
+    ctx.ui.notify(suite.summary, suite.blocked ? "error" : "warning");
+    return;
+  }
+  let summaryText = suite.summary;
+  const preCommitOnlyGates = effective.gates.filter(
+    (g) => g.enabled && g.triggers.includes("pre_commit") && !g.triggers.includes("manual"),
+  );
+  if (canResumePendingCommitHere(state.pendingBlockedCommit, ctx.cwd, isReadonlyActive) && preCommitOnlyGates.length > 0) {
+    const preCommitSuite = await runGatesForTrigger(preCommitOnlyGates, {
+      teaHome,
+      cwd: ctx.cwd,
+      trigger: "pre_commit",
+      env,
+      bundledExtensions: effective.bundledExtensions,
+      signal: ctx.signal,
+    });
+    if (preCommitSuite.blocked || isGateSuiteAborted(preCommitSuite, ctx.signal)) {
+      ctx.ui.notify(preCommitSuite.summary, preCommitSuite.blocked ? "error" : "warning");
+      return;
+    }
+    summaryText = suite.results.length > 0 ? `${suite.summary}\n${preCommitSuite.summary}` : preCommitSuite.summary;
+  }
+  const resumed = tryResumeBlockedCommit({
+    pi,
+    ctx,
+    state,
+    isReadonlyActive,
+    reasonLine: "Pre-commit gate checks now pass.",
+  });
+  ctx.ui.notify(resumed ? `${summaryText}\nResuming blocked commit...` : summaryText, "info");
+}
+
+export async function handleGateSlashCommand(params: {
+  pi: ExtensionAPI;
+  args: string;
+  ctx: ExtensionContext;
+  state: GuardSlashStateLike;
+  env: NodeJS.ProcessEnv;
+  isReadonlyActive: () => boolean;
+  syncTokens: (ctx: ExtensionContext) => void;
+}): Promise<void> {
+  const { pi, args, ctx, state, env, isReadonlyActive, syncTokens } = params;
   const trimmed = args.trim();
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfig(teaHome, ctx.cwd, env);
 
   if (/^bypass(?:\s|$)/.test(trimmed)) {
-    const parsed = parseBypassCommandArgs(trimmed);
-    if (parsed.action === "error") {
-      ctx.ui.notify(parsed.error, "warning");
-      return;
-    }
-    if (parsed.action === "clear") {
-      state.bypassManager.clear();
-      syncTokens(ctx);
-      ctx.ui.notify("Cleared pending single-use gate bypass.", "info");
-      return;
-    }
-    const token = state.bypassManager.issueOnce(parsed.reason, parsed.triggerScope);
-    syncTokens(ctx);
-    ctx.ui.notify(
-      `Issued single-use gate bypass (scope=${token.triggerScope}, reason="${token.reason}"). Audit will be logged on consumption.`,
-      "warning",
-    );
+    handleGateBypassSubcommand({ pi, trimmed, ctx, state, isReadonlyActive, syncTokens });
     return;
   }
-
   if (trimmed === "status") {
     const active = state.bypassManager.getActive();
     const gateNames = effective.gates
@@ -120,19 +358,9 @@ export async function handleGateSlashCommand(
     );
     return;
   }
-
   if (trimmed === "" || trimmed === "run") {
-    const suite = await runGatesForTrigger(effective.gates, {
-      teaHome,
-      cwd: ctx.cwd,
-      trigger: "manual",
-      env,
-      bundledExtensions: effective.bundledExtensions,
-      signal: ctx.signal,
-    });
-    ctx.ui.notify(suite.summary, suite.blocked ? "error" : "info");
+    await handleGateRunSubcommand({ pi, ctx, state, effective, teaHome, env, isReadonlyActive });
     return;
   }
-
   ctx.ui.notify(GATE_USAGE, "warning");
 }
