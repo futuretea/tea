@@ -116,7 +116,7 @@ describe("BgProcessManager", () => {
     const manager = createManager();
     const total = MAX_BG_LOG_LINES + 40;
     const task = manager.start({
-      command: `${JSON.stringify(process.execPath)} -e "for (let i = 1; i <= ${total}; i++) console.log('row-' + i); process.exit(2);"`,
+      command: `${JSON.stringify(process.execPath)} -e "for (let i = 1; i <= ${total}; i++) console.log('row-' + i); process.exitCode = 2;"`,
       cwd,
     });
 
