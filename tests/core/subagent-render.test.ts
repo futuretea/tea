@@ -23,7 +23,8 @@ import {
   measureVisibleWidth,
   stripAnsi,
 } from "../../src/core/tui-footer.js";
-import { createSingleActivityUpdater } from "../../src/extensions/subagent-ui.js";
+import { registerSubagentExtension } from "../../src/extensions/subagent-ext.js";
+import { createSingleActivityUpdater, syncActiveSubagentsWidget } from "../../src/extensions/subagent-ui.js";
 
 const COLOR_CODES: Record<FooterThemeColor, string> = {
   accent: "36",
@@ -262,19 +263,21 @@ describe("subagent activity log and tree card renderer", () => {
 
     expect(renderActiveSubagentsWidgetLines([], 80, THEME)).toEqual([]);
     const widget = renderActiveSubagentsWidgetLines(
-      [{ id: "1", role: "code-review", detail: "read src/core/tui-footer.ts", startedAt: 1000 }],
-      60,
+      [{ id: "1", role: "code-review", model: "openai/gpt-5", detail: "read src/core/tui-footer.ts", startedAt: 1000 }],
+      80,
       THEME,
       () => 5200,
     );
-    expect(widget).toHaveLength(1);
-    expect(stripAnsi(widget[0] ?? "")).toContain("Subagents (1 active):");
-    expect(measureVisibleWidth(widget[0] ?? "")).toBeLessThanOrEqual(60);
+    expect(widget).toHaveLength(2);
+    expect(stripAnsi(widget[0] ?? "")).toContain("● Agent(code-review) · gpt-5");
+    expect(stripAnsi(widget[0] ?? "")).toContain("/agents");
+    expect(stripAnsi(widget[1] ?? "")).toContain("╶─");
+    for (const line of widget) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(80);
 
-    // 2+ active subagents expand to clean tree rows so none are cut off on narrow terminals
+    // 2+ active subagents stack cleanly belowEditor with bottom hairline and stay within width
     const multiWidget = renderActiveSubagentsWidgetLines(
       [
-        { id: "1", role: "code-review", detail: "read src/core/subagent-policy.ts", startedAt: 1000 },
+        { id: "1", role: "code-review", model: "anthropic/claude-sonnet-4", detail: "read src/core/subagent-policy.ts", startedAt: 1000 },
         { id: "2", role: "parallel(3)", detail: "1/3 done, 2 running", startedAt: 2000 },
       ],
       70,
@@ -282,11 +285,97 @@ describe("subagent activity log and tree card renderer", () => {
       () => 9400,
     );
     expect(multiWidget).toHaveLength(3);
-    expect(stripAnsi(multiWidget[1] ?? "")).toContain("├─ code-review");
-    expect(stripAnsi(multiWidget[2] ?? "")).toContain("└─ parallel(3)");
+    expect(stripAnsi(multiWidget[0] ?? "")).toContain("● Agent(code-review)");
+    expect(stripAnsi(multiWidget[1] ?? "")).toContain("● Agent(parallel(3))");
+    expect(stripAnsi(multiWidget[2] ?? "")).toContain("╶─");
     for (const line of multiWidget) {
       expect(measureVisibleWidth(line)).toBeLessThanOrEqual(70);
     }
+
+    // syncActiveSubagentsWidget mounts belowEditor with ticking dispose() and syncs footer status badge
+    const subWidgetCalls: Array<{ key: string; mounted: boolean; placement?: string }> = [];
+    const subStatuses = new Map<string, string | undefined>();
+    let subWidgetComp: { render(w: number): string[]; dispose?(): void } | undefined;
+    const mockCtx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        setStatus(key: string, text: string | undefined) { subStatuses.set(key, text); },
+        setWidget(
+          key: string,
+          factory: ((tui: { requestRender(): void }, theme: FooterThemeAdapter) => { render(w: number): string[]; dispose?(): void }) | undefined,
+          opts?: { placement?: string },
+        ) {
+          if (subWidgetComp) subWidgetComp.dispose?.();
+          if (!factory) {
+            subWidgetComp = undefined;
+            subWidgetCalls.push({ key, mounted: false });
+            return;
+          }
+          subWidgetComp = factory({ requestRender() {} }, THEME);
+          subWidgetCalls.push({ key, mounted: true, placement: opts?.placement });
+        },
+      },
+    } as never;
+    const runs = new Map([[
+      "r1",
+      { id: "r1", role: "research", model: "openai/gpt-5", detail: "grep /auth/ src/", startedAt: Date.now() - 5000 },
+    ]]);
+    syncActiveSubagentsWidget(mockCtx, runs);
+    expect(subWidgetCalls.at(-1)).toEqual({ key: "tea-subagents", mounted: true, placement: "belowEditor" });
+    expect(subStatuses.get("tea-subagents-active")).toBe("1 subagent · /agents");
+    expect(stripAnsi(subWidgetComp!.render(80)[0] ?? "")).toContain("● Agent(research) · gpt-5");
+    runs.clear();
+    syncActiveSubagentsWidget(mockCtx, runs);
+    expect(subWidgetCalls.at(-1)).toEqual({ key: "tea-subagents", mounted: false });
+    expect(subStatuses.get("tea-subagents-active")).toBeUndefined();
+
+    // Narrow (< 6 cols), 60-col long-detail elapsed preservation, and ANSI/OSC/bidi/secret sanitization
+    const dirtyToken = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
+    const dirtyEntries = [
+      {
+        id: "d1",
+        role: "rev\x1b]52;c;YWJj\x07\u202eiew",
+        model: "prov/mod\x1b[31mel",
+        detail: `token ${dirtyToken} very long running command output detail here`,
+        startedAt: 1000,
+      },
+    ];
+    const clipped60 = renderActiveSubagentsWidgetLines(dirtyEntries, 60, THEME, () => 53_000);
+    const plain60 = stripAnsi(clipped60[0] ?? "");
+    expect(plain60).toContain("52.0s");
+    expect(plain60).not.toContain("YWJj");
+    expect(plain60).not.toContain(dirtyToken);
+    for (const w of [1, 2, 4, 5, 60]) {
+      for (const line of renderActiveSubagentsWidgetLines(dirtyEntries, w, THEME, () => 53_000)) {
+        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+      }
+    }
+
+    // session_tree clears belowEditor tea-subagents widget and tea-subagents-active status badge
+    const extHandlers = new Map<string, Array<(e: unknown, c: unknown) => unknown>>();
+    const mockPi = {
+      on(ev: string, fn: (e: unknown, c: unknown) => unknown) {
+        const list = extHandlers.get(ev) ?? [];
+        list.push(fn);
+        extHandlers.set(ev, list);
+      },
+      registerCommand() {},
+      registerTool() {},
+      registerMessageRenderer() {},
+    } as never;
+    registerSubagentExtension(mockPi, { ...process.env });
+    subWidgetCalls.length = 0;
+    subStatuses.set("tea-subagents-active", "1 subagent · /agents");
+    for (const fn of extHandlers.get("session_tree") ?? []) {
+      fn({ type: "session_tree" }, {
+        ...mockCtx,
+        cwd: process.cwd(),
+        sessionManager: { getEntries: () => [], getBranch: () => [] },
+      });
+    }
+    expect(subWidgetCalls.some((c) => c.key === "tea-subagents" && c.mounted === false)).toBe(true);
+    expect(subStatuses.get("tea-subagents-active")).toBeUndefined();
 
     // Tabular duration formatting never produces 60.0s or 1m60s
     expect(formatSubagentDuration(59_990)).toBe("1m00s");

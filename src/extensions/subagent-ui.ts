@@ -45,6 +45,8 @@ export {
 };
 
 const ACTIVE_WIDGET_KEY = "tea-subagents";
+const ACTIVE_STATUS_KEY = "tea-subagents-active";
+const WIDGET_TICK_MS = 1000;
 
 function canonicalizeCwd(cwd: string): string {
   const abs = resolve(cwd);
@@ -86,21 +88,43 @@ export function syncActiveSubagentsWidget(
   ctx: ExtensionContext,
   activeRuns: ReadonlyMap<string, ActiveSubagentWidgetEntry>,
 ): void {
-  if (!isInteractiveTuiMode(ctx)) return;
   const ui = ctx.ui as {
+    setStatus?: (key: string, text: string | undefined) => void;
     setWidget?: (
       key: string,
-      content: ((tui: unknown, theme: FooterThemeAdapter) => PlainRenderComponent) | undefined,
+      content: ((tui: { requestRender?: () => void }, theme: FooterThemeAdapter) => PlainRenderComponent) | undefined,
+      options?: { placement?: "aboveEditor" | "belowEditor" },
     ) => void;
-  };
-  if (typeof ui.setWidget !== "function") return;
-  if (activeRuns.size === 0) {
+  } | undefined;
+  const count = activeRuns.size;
+  ui?.setStatus?.(
+    ACTIVE_STATUS_KEY,
+    count > 0 ? `${count} ${count === 1 ? "subagent" : "subagents"} · /agents` : undefined,
+  );
+  if (!isInteractiveTuiMode(ctx) || typeof ui?.setWidget !== "function") return;
+  if (count === 0) {
     ui.setWidget(ACTIVE_WIDGET_KEY, undefined);
     return;
   }
   const snapshot = [...activeRuns.values()];
-  ui.setWidget(ACTIVE_WIDGET_KEY, (_tui, theme) =>
-    makeLinesComponent((w) => renderActiveSubagentsWidgetLines(snapshot, w, theme)),
+  ui.setWidget(
+    ACTIVE_WIDGET_KEY,
+    (tui, theme) => {
+      let disposed = false;
+      const timer = setInterval(() => {
+        if (!disposed) tui?.requestRender?.();
+      }, WIDGET_TICK_MS);
+      timer.unref?.();
+      return {
+        render: (w: number) => renderActiveSubagentsWidgetLines(snapshot, w, theme),
+        invalidate() {},
+        dispose() {
+          disposed = true;
+          clearInterval(timer);
+        },
+      };
+    },
+    { placement: "belowEditor" },
   );
 }
 

@@ -150,7 +150,7 @@ async function executeConfiguredSubagent(args: {
     details: initialProgress,
   });
 
-  args.activeRuns.set(args.runKey, { id: args.runKey, role, detail: resumedId ? `resuming #${resumedId}` : "starting", startedAt });
+  args.activeRuns.set(args.runKey, { id: args.runKey, role, model, detail: resumedId ? `resuming #${resumedId}` : "starting", startedAt });
   syncActiveSubagentsWidget(args.ctx, args.activeRuns);
 
   const onActivity = createSingleActivityUpdater({
@@ -163,7 +163,7 @@ async function executeConfiguredSubagent(args: {
     startedAt,
     onUpdate: args.onUpdate,
     onDetailChange: (detail) => {
-      args.activeRuns.set(args.runKey, { id: args.runKey, role, detail, startedAt });
+      args.activeRuns.set(args.runKey, { id: args.runKey, role, model, detail, startedAt });
       syncActiveSubagentsWidget(args.ctx, args.activeRuns);
     },
   });
@@ -477,6 +477,7 @@ function registerSubagentLifecycleHooks(args: {
   pi.on("session_tree", (_event, ctx) => {
     onSessionLifecycleChange();
     bgManager.resetSession();
+    syncActiveSubagentsWidget(ctx, activeRuns);
     resetAgentCatalogWindow(catalogWindow);
     syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
   });

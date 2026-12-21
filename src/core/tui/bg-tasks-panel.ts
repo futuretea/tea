@@ -1,5 +1,5 @@
 import { matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { alignRow, formatSubagentDuration } from "../subagent/subagent-render-helpers.js";
+import { alignRow, alignRowWithDroppableHint, formatSubagentDuration } from "../subagent/subagent-render-helpers.js";
 import {
   type FooterThemeAdapter,
   type FooterThemeColor,
@@ -343,6 +343,41 @@ export function renderBgResultLines(
     rendered.push(truncateAnsiToWidth(`${pad}  ${theme.fg("dim", `… +${allLines.length - limit} more line(s)`)}`, safeWidth));
   }
   return rendered;
+}
+
+const MAX_ACTIVE_BG_WIDGET_ROWS = 3;
+
+function renderBgWidgetHairline(width: number, theme: FooterThemeAdapter): string {
+  const safeWidth = Math.max(1, Math.floor(width));
+  if (safeWidth < 6) return theme.fg("borderMuted", "─".repeat(safeWidth));
+  return ` ${theme.fg("borderMuted", `╶${"─".repeat(safeWidth - 4)}╴`)} `;
+}
+
+export function renderActiveBgTasksWidgetLines(
+  runningTasks: readonly BgTaskRecord[],
+  width: number,
+  theme: FooterThemeAdapter,
+  now: () => number = () => Date.now(),
+): string[] {
+  if (runningTasks.length === 0) return [];
+  const safeWidth = Math.max(1, Math.floor(width));
+  const nowMs = now();
+  const visible = runningTasks.slice(0, MAX_ACTIVE_BG_WIDGET_ROWS);
+  const overflow = runningTasks.length - visible.length;
+  const lines = visible.map((task, idx) => {
+    const head = `  ${theme.fg("accent", "●")} ${theme.fg("text", `Task(${sanitizeBgLogLine(task.id)})`)}`;
+    const elapsedPart = ` ${theme.fg("dim", `· ${formatSubagentDuration(Math.max(0, nowMs - task.startedAt))}`)}`;
+    const cleanLabel = sanitizeBgLogLine(task.label);
+    const labelBudget = safeWidth - measureVisibleWidth(head) - measureVisibleWidth(elapsedPart) - 2;
+    const labelPart = cleanLabel && labelBudget >= 6 ? `  ${theme.fg("muted", truncateAnsiToWidth(cleanLabel, labelBudget, "…"))}` : "";
+    const hint = idx === 0 ? theme.fg("dim", "/tasks ") : "";
+    return alignRowWithDroppableHint(`${head}${labelPart}${elapsedPart}`, hint, safeWidth);
+  });
+  if (overflow > 0) {
+    lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `… +${overflow} more background tasks`)}`, safeWidth));
+  }
+  lines.push(renderBgWidgetHairline(safeWidth, theme));
+  return lines;
 }
 
 export function renderBgTasksPanel(

@@ -168,7 +168,7 @@ export class BackgroundSubagentManager {
       onDetailChange: (detail) => {
         if (this.sessionEpoch !== startEpoch || !this.running.has(entry.id)) return;
         entry.detail = detail;
-        this.activeRuns.set(widgetKey, { id: widgetKey, role: `@${entry.role} [${entry.id}]`, detail, startedAt: entry.startedAt });
+        this.activeRuns.set(widgetKey, { id: widgetKey, role: `@${entry.role} [${entry.id}]`, model: entry.model, detail, startedAt: entry.startedAt });
         syncActiveSubagentsWidget(ctx, this.activeRuns);
       },
     });
@@ -224,7 +224,7 @@ export class BackgroundSubagentManager {
       controller,
     };
     this.running.set(bgId, entry);
-    this.activeRuns.set(widgetKey, { id: widgetKey, role: `@${role} [${bgId}]`, detail: entry.detail, startedAt });
+    this.activeRuns.set(widgetKey, { id: widgetKey, role: `@${role} [${bgId}]`, model, detail: entry.detail, startedAt });
     syncActiveSubagentsWidget(args.ctx, this.activeRuns);
     this.onChange?.();
 

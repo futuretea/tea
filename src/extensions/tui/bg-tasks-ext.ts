@@ -19,6 +19,7 @@ import {
 } from "../../core/tui/bg-process-manager.js";
 import {
   formatBgTaskSummaryLine,
+  renderActiveBgTasksWidgetLines,
   renderBgCallLines,
   renderBgResultLines,
 } from "../../core/tui/bg-tasks-panel.js";
@@ -31,6 +32,8 @@ export { type BgTasksPanelTui, TeaBgTasksPanel };
 
 export const BG_TASK_TOOL_NAME = "background_task";
 export const BG_TASKS_STATUS_KEY = "tea-bg-tasks";
+export const BG_TASKS_WIDGET_KEY = "tea-bg-tasks-widget";
+const BG_WIDGET_TICK_MS = 1000;
 
 const DEFAULT_TOOL_LOG_TAIL = 80;
 const DEFAULT_SLASH_LOG_TAIL = 30;
@@ -107,9 +110,46 @@ function validateBgStartCommand(
 
 function syncBgStatusBar(ctx: ExtensionContext | null, manager: BgProcessManager): void {
   if (!ctx) return;
-  const ui = ctx.ui as { setStatus?: (key: string, text: string | undefined) => void } | undefined;
-  const running = manager.runningCount();
+  const ui = ctx.ui as {
+    setStatus?: (key: string, text: string | undefined) => void;
+    setWidget?: (
+      key: string,
+      content:
+        | ((
+            tui: { requestRender?: () => void },
+            theme: FooterThemeAdapter,
+          ) => { render(w: number): string[]; invalidate(): void; dispose?(): void })
+        | undefined,
+      options?: { placement?: "aboveEditor" | "belowEditor" },
+    ) => void;
+  } | undefined;
+  const runningTasks = manager.list().filter((t) => t.status === "running");
+  const running = runningTasks.length;
   ui?.setStatus?.(BG_TASKS_STATUS_KEY, running > 0 ? `[bg: ${running} running · /tasks]` : undefined);
+  if (!isInteractiveTuiMode(ctx) || typeof ui?.setWidget !== "function") return;
+  if (running === 0) {
+    ui.setWidget(BG_TASKS_WIDGET_KEY, undefined);
+    return;
+  }
+  ui.setWidget(
+    BG_TASKS_WIDGET_KEY,
+    (tui, theme) => {
+      let disposed = false;
+      const timer = setInterval(() => {
+        if (!disposed) tui?.requestRender?.();
+      }, BG_WIDGET_TICK_MS);
+      timer.unref?.();
+      return {
+        render: (w: number) => renderActiveBgTasksWidgetLines(runningTasks, w, theme),
+        invalidate() {},
+        dispose() {
+          disposed = true;
+          clearInterval(timer);
+        },
+      };
+    },
+    { placement: "belowEditor" },
+  );
 }
 
 type BgTaskToolParams = {
@@ -455,10 +495,14 @@ export function registerBgTasksExtension(
     unsubscribeManager?.();
     unsubscribeManager = null;
     activeCtx = null;
-    (ctx.ui as { setStatus?: (key: string, text: string | undefined) => void } | undefined)?.setStatus?.(
-      BG_TASKS_STATUS_KEY,
-      undefined,
-    );
+    const ui = ctx.ui as {
+      setStatus?: (key: string, text: string | undefined) => void;
+      setWidget?: (key: string, content: undefined) => void;
+    } | undefined;
+    ui?.setStatus?.(BG_TASKS_STATUS_KEY, undefined);
+    if (isInteractiveTuiMode(ctx)) {
+      ui?.setWidget?.(BG_TASKS_WIDGET_KEY, undefined);
+    }
     if ((event as { reason?: unknown } | undefined)?.reason === "quit") {
       manager.stopAll();
     }

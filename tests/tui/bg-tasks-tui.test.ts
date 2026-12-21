@@ -14,9 +14,10 @@ import {
   stripAnsi,
 } from "../../src/core/tui-footer.js";
 import { BgProcessManager } from "../../src/core/tui/bg-process-manager.js";
-import { BgTasksPanelState, renderBgTasksPanel } from "../../src/core/tui/bg-tasks-panel.js";
+import { BgTasksPanelState, renderActiveBgTasksWidgetLines, renderBgTasksPanel } from "../../src/core/tui/bg-tasks-panel.js";
 import {
   BG_TASKS_STATUS_KEY,
+  BG_TASKS_WIDGET_KEY,
   BG_TASK_TOOL_NAME,
   TeaBgTasksPanel,
   registerBgTasksExtension,
@@ -480,5 +481,116 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     await tasksCmd.handler("clear", tuiMock.ctx);
     expect(tuiMock.notifications.some((n) => /Cleared \d+ completed/.test(n.text))).toBe(true);
     expect(manager.list()).toEqual([]);
+  });
+
+  it("mounts belowEditor widget for running background tasks, renders cleanly at 60/80/120 cols, and clears on stop/shutdown", async () => {
+    const cwd = makeTempDir("tea-bg-widget-cwd-");
+    const teaHome = makeTempDir("tea-bg-widget-home-");
+    const manager = createTestManager();
+    const harness = createExtensionHarness(manager, { ...process.env, TEA_HOME: teaHome });
+    const tool = harness.tools.get(BG_TASK_TOOL_NAME)!;
+
+    const widgetCalls: Array<{ key: string; mounted: boolean; placement?: string; disposed?: boolean }> = [];
+    let activeComponent: { render(w: number): string[]; dispose?(): void } | undefined;
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      sessionManager: { getEntries: () => [], getBranch: () => [] },
+      ui: {
+        notify() {},
+        setStatus() {},
+        setWidget(
+          key: string,
+          factory: ((tui: { requestRender(): void }, theme: FooterThemeAdapter) => { render(w: number): string[]; dispose?(): void }) | undefined,
+          options?: { placement?: string },
+        ) {
+          if (activeComponent && key === BG_TASKS_WIDGET_KEY) activeComponent.dispose?.();
+          if (!factory) {
+            activeComponent = undefined;
+            widgetCalls.push({ key, mounted: false });
+            return;
+          }
+          activeComponent = factory({ requestRender() {} }, ANSI_THEME);
+          widgetCalls.push({ key, mounted: true, placement: options?.placement });
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const started = await tool.execute(
+      "w1",
+      { action: "start", command: `${JSON.stringify(process.execPath)} -e "setInterval(() => {}, 1000);"`, label: "vite dev" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const id = started.details.task.id as string;
+    expect(widgetCalls.at(-1)).toEqual({ key: BG_TASKS_WIDGET_KEY, mounted: true, placement: "belowEditor" });
+    expect(activeComponent).toBeDefined();
+
+    for (const cols of [60, 80, 120]) {
+      const lines = activeComponent!.render(cols);
+      expect(lines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+      const vt = await renderInVirtualTerminal(lines, { cols, rows: lines.length + 2 });
+      expect(vt.wrappedRows).toEqual([]);
+      expect(vt.rows.join("\n")).toContain(`● Task(${id})`);
+      expect(vt.rows.join("\n")).toContain("vite dev");
+    }
+
+    // Direct helper handles empty and overflow (>3 running tasks) cleanly
+    expect(renderActiveBgTasksWidgetLines([], 80, ANSI_THEME)).toEqual([]);
+    const fakeTasks = Array.from({ length: 4 }, (_, i) => ({
+      id: `sh-${i + 1}`,
+      command: `cmd ${i + 1}`,
+      label: `worker-${i + 1}`,
+      cwd,
+      status: "running" as const,
+      startedAt: 1000,
+      exitCode: null,
+      signal: null,
+    }));
+    const overflowLines = renderActiveBgTasksWidgetLines(fakeTasks, 80, ANSI_THEME, () => 5000);
+    expect(overflowLines.map(stripAnsi).join("\n")).toContain("… +1 more background tasks");
+
+    // Stopping clears the belowEditor widget cleanly
+    await tool.execute("w2", { action: "stop", id }, undefined, undefined, ctx);
+    await waitFor(() => manager.runningCount() === 0);
+    expect(widgetCalls.at(-1)).toEqual({ key: BG_TASKS_WIDGET_KEY, mounted: false });
+
+    // 60-col long label preserves elapsed time, narrow widths (<6) never overflow, and RPC mode never calls setWidget
+    const longTask = {
+      id: "sh-9",
+      command: "pnpm dev",
+      label: "very-long-background-watcher-label-that-exceeds-sixty-columns-easily \x1b]52;c;YWJj\x07",
+      cwd,
+      status: "running" as const,
+      startedAt: 1000,
+      exitCode: null,
+      signal: null,
+    };
+    const row60 = stripAnsi(renderActiveBgTasksWidgetLines([longTask], 60, ANSI_THEME, () => 53_000)[0] ?? "");
+    expect(row60).toContain("52.0s");
+    expect(row60).not.toContain("YWJj");
+    for (const w of [1, 2, 4, 5, 60]) {
+      for (const line of renderActiveBgTasksWidgetLines([longTask], w, ANSI_THEME, () => 53_000)) {
+        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+      }
+    }
+
+    let rpcWidgetCalls = 0;
+    const rpcCtx = {
+      cwd,
+      hasUI: true,
+      mode: "rpc",
+      sessionManager: { getEntries: () => [], getBranch: () => [] },
+      ui: {
+        notify() {},
+        setStatus() {},
+        setWidget() { rpcWidgetCalls += 1; },
+      },
+    } as unknown as ExtensionContext;
+    for (const fn of harness.handlers.get("session_start") ?? []) await fn({ type: "session_start" }, rpcCtx);
+    for (const fn of harness.handlers.get("session_shutdown") ?? []) await fn({ type: "session_shutdown", reason: "exit" }, rpcCtx);
+    expect(rpcWidgetCalls).toBe(0);
   });
 });

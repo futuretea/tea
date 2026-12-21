@@ -50,6 +50,7 @@ export interface SubagentRenderOptions {
 export interface ActiveSubagentWidgetEntry {
   id: string;
   role: string;
+  model?: string;
   detail?: string;
   startedAt: number;
 }
@@ -468,6 +469,7 @@ export function renderParallelResultLines(
 export interface PlainRenderComponent {
   render(width: number): string[];
   invalidate(): void;
+  dispose?(): void;
 }
 
 export function makeLinesComponent(renderFn: (width: number) => string[]): PlainRenderComponent {
@@ -507,6 +509,21 @@ export function makeCachedLinesComponent(
 
 const MAX_ACTIVE_WIDGET_ROWS = 3;
 
+function formatShortModelTag(model: string | undefined): string {
+  if (!model) return "";
+  const trimmed = model.trim();
+  if (!trimmed) return "";
+  const slash = trimmed.indexOf("/");
+  const raw = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  return clipRedactedPreview(raw, 40);
+}
+
+function renderBelowEditorHairline(width: number, theme: FooterThemeAdapter): string {
+  const safeWidth = Math.max(1, Math.floor(width));
+  if (safeWidth < 6) return theme.fg("borderMuted", "─".repeat(safeWidth));
+  return ` ${theme.fg("borderMuted", `╶${"─".repeat(safeWidth - 4)}╴`)} `;
+}
+
 export function renderActiveSubagentsWidgetLines(
   entries: ReadonlyArray<ActiveSubagentWidgetEntry>,
   width: number,
@@ -516,21 +533,23 @@ export function renderActiveSubagentsWidgetLines(
   if (entries.length === 0) return [];
   const safeWidth = Math.max(1, Math.floor(width));
   const nowMs = now();
-  const formatRow = (entry: ActiveSubagentWidgetEntry, prefix: string) => {
-    const elapsed = theme.fg("dim", formatSubagentDuration(Math.max(0, nowMs - entry.startedAt)));
-    const detail = entry.detail ? `  ${theme.fg("muted", clipRedactedPreview(entry.detail, 48))}` : "";
-    return alignRow(`${prefix}${theme.fg("accent", entry.role)}${detail}`, elapsed, safeWidth);
-  };
-  if (entries.length === 1 && entries[0]) {
-    return [formatRow(entries[0], `${theme.bold(theme.fg("muted", "Subagents (1 active):"))}  `)];
-  }
   const visible = entries.slice(0, MAX_ACTIVE_WIDGET_ROWS);
   const overflow = entries.length - visible.length;
-  const lines = [truncateAnsiToWidth(theme.bold(theme.fg("muted", `Subagents (${entries.length} active)`)), safeWidth)];
-  visible.forEach((entry, idx) => {
-    const connector = idx === visible.length - 1 && overflow === 0 ? "└─" : "├─";
-    lines.push(formatRow(entry, `  ${theme.fg("dim", connector)} `));
+  const lines = visible.map((entry, idx) => {
+    const roleLabel = clipRedactedPreview(entry.role.replace(/^@/, ""), 36) || "subagent";
+    const modelShort = formatShortModelTag(entry.model);
+    const modelPart = modelShort ? ` ${theme.fg("dim", "·")} ${theme.fg("muted", modelShort)}` : "";
+    const elapsedPart = ` ${theme.fg("dim", `· ${formatSubagentDuration(Math.max(0, nowMs - entry.startedAt))}`)}`;
+    const head = `  ${theme.fg("accent", "●")} ${theme.fg("text", `Agent(${roleLabel})`)}${modelPart}`;
+    const hint = idx === 0 ? theme.fg("dim", "/agents ") : "";
+    const rawDetail = entry.detail ? clipRedactedPreview(entry.detail, 64) : "";
+    const detailBudget = safeWidth - measureVisibleWidth(head) - measureVisibleWidth(elapsedPart) - 2;
+    const detailPart = rawDetail && detailBudget >= 6 ? `  ${theme.fg("muted", truncateAnsiToWidth(rawDetail, detailBudget, "…"))}` : "";
+    return alignRowWithDroppableHint(`${head}${detailPart}${elapsedPart}`, hint, safeWidth);
   });
-  if (overflow > 0) lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `└─ +${overflow} more active`)}`, safeWidth));
+  if (overflow > 0) {
+    lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `… +${overflow} more active`)}`, safeWidth));
+  }
+  lines.push(renderBelowEditorHairline(safeWidth, theme));
   return lines;
 }
