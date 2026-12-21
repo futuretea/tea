@@ -8,7 +8,7 @@ import {
   countDiffLineStats,
   extractToolTargetLabel,
   formatCompactThinkingLine,
-  formatGroupedToolBulletLine,
+  formatEpochToolLines,
 } from "../tool-timeline-group.js";
 import { formatGhostPlaceholderLine } from "../tui/prompt-suggestion-controller.js";
 import { formatTurnTimingLines } from "../working-status-ext.js";
@@ -135,13 +135,20 @@ export class TeaBtwOverlay {
   private appendThinkingDelta(text: string): void {
     const last = this.blocks[this.blocks.length - 1];
     if (last?.kind === "thinking" && last.streaming) last.text += text;
-    else this.blocks.push({ kind: "thinking", text, startedAt: Date.now(), streaming: true });
+    else {
+      this.tracker.bumpEpoch();
+      this.blocks.push({ kind: "thinking", text, startedAt: Date.now(), streaming: true });
+    }
   }
 
   private appendTextDelta(text: string): void {
     const last = this.blocks[this.blocks.length - 1];
     if (last?.kind === "thinking" && last.streaming) { last.streaming = false; last.endedAt = Date.now(); }
-    if (last?.kind === "assistant" && last.streaming) { last.text += text; return; }
+    if (last?.kind === "assistant" && last.streaming) {
+      if (!last.text.trim() && text.trim()) this.tracker.bumpEpoch();
+      last.text += text;
+      return;
+    }
     if (text.trim()) this.tracker.bumpEpoch();
     this.blocks.push({ kind: "assistant", text, streaming: true });
   }
@@ -185,6 +192,7 @@ export class TeaBtwOverlay {
     else if (ev.kind === "tool" && ev.tool) this.handleToolEvent(ev.tool);
     else if (ev.kind === "error" && ev.text) {
       this.finishStreamingBlocks();
+      this.tracker.bumpEpoch();
       this.blocks.push({ kind: "error", text: ev.text });
     } else if (ev.kind === "agent_end") this.recordAgentEnd(ev);
     if (this.mounted) this.tui.requestRender();
@@ -229,10 +237,12 @@ export class TeaBtwOverlay {
       return [` ${this.theme.fg("dim", line)}`];
     }
     if (block.kind === "tool") {
-      if (!this.tracker.isGroupLeader(block.toolCallId)) return [];
-      const members = this.tracker.getGroupMembersForId(block.toolCallId);
-      if (members.length === 0) return [];
-      return [formatGroupedToolBulletLine(members, innerWidth, 1, this.theme, { runningFilled: this.blinkFilled, showExpandHint: false })];
+      const groups = this.tracker.getLeaderGroups(block.toolCallId);
+      if (groups.length === 0) return [];
+      return formatEpochToolLines(groups, innerWidth, 1, this.theme, {
+        runningFilled: this.blinkFilled,
+        showExpandHint: false,
+      });
     }
     if (block.kind === "assistant") return renderMarkdownLines(block.text, innerWidth, this.theme, block.streaming);
     if (block.kind === "error") {

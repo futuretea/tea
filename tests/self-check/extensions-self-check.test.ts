@@ -1723,7 +1723,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       outputPad: 1,
     });
     const read1Line = read1.render(80)[0] ?? "";
-    expect(stripAnsi(read1Line)).toBe(" ● Explored 1 file (settings-defaults.js)");
+    expect(stripAnsi(read1Line)).toBe(" ● Explored 1 file (settings-defaults.js) (ctrl+o to expand)");
     expect(read1Line).not.toContain("[BG:");
     expect(baseCallCount).toBe(0);
 
@@ -1763,9 +1763,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(read1.render(100)).toEqual([]);
     expect(e1.render(100)).toEqual([]);
     expect(e2.render(100)).toEqual([]);
-    expect(e3.render(100).map((l) => stripAnsi(l))).toEqual([
+    expect(e3.render(120).map((l) => stripAnsi(l))).toEqual([
       " ├ ● Explored 1 file (settings-defaults.js)",
-      " └ ● Edited 3 files (prompt-editor-ext.ts, index.ts, extensions-self-check.test.ts)",
+      " └ ● Edited 3 files (prompt-editor-ext.ts, index.ts, extensions-self-check.test.ts) (ctrl+o to expand)",
     ]);
 
     // Consecutive bash commands with shared prefix collapse to "×N"; diverse commands show "+N · <latest>"
@@ -1792,7 +1792,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     });
     expect(e3.render(90)).toEqual([]);
     expect(b1.render(90)).toEqual([]);
-    expect(stripAnsi(b2.render(90).at(-1) ?? "")).toMatch(/^ └ ● Ran 2 commands \(node -e ' const fs =.*\.\.\. ×2\)$/);
+    expect(stripAnsi(b2.render(90).at(-1) ?? "")).toMatch(/^ └ ● Ran 2 commands \(node -e ' const fs =.*\.\.\. ×2\) \(ctrl\+o to expand\)$/);
 
     // Diverse bash commands show "+N · <latest>"
     const bDiv = bashWrapped.renderCall({ command: 'grep -rn "setEditorComponent" src/' }, ansiTheme, {
@@ -1805,9 +1805,11 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       isError: false,
       outputPad: 1,
     });
-    expect(stripAnsi(bDiv.render(90).at(-1) ?? "")).toBe(' └ ● Ran 3 commands (+2 · grep -rn "setEditorComponent" src/)');
+    expect(stripAnsi(bDiv.render(98).at(-1) ?? "")).toBe(
+      ' └ ● Ran 3 commands (+2 · grep -rn "setEditorComponent" src/) (ctrl+o to expand)',
+    );
 
-    // Failed bash splits out of the prior success group and stacks tightly with its inline error tail
+    // Failed bash splits out of the prior success group as a clean 1-line failed bullet
     const b3State: Record<string, unknown> = {};
     const b3Call = bashWrapped.renderCall({ command: "pnpm build && pnpm run typecheck && pnpm test && pnpm run self-check" }, ansiTheme, {
       toolCallId: "bash-3",
@@ -1825,19 +1827,17 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       ansiTheme,
       { toolCallId: "bash-3", state: b3State, cwd: repo, argsComplete: true, isPartial: false, expanded: false, isError: true, outputPad: 1 },
     );
-    // Epoch leader renders all 4 tightly stacked group bullets plus the 1-line inline error tail
+    // Epoch leader renders all 4 tightly stacked flat group bullets (no inline error dump when collapsed)
     expect(bDiv.render(90)).toEqual([]);
     const stackedLines = b3Call.render(90);
-    expect(stackedLines).toHaveLength(5);
+    expect(stackedLines).toHaveLength(4);
     expect(stripAnsi(stackedLines[2] ?? "")).toContain("Ran 3 commands");
-    expect(stripAnsi(stackedLines[4] ?? "")).toContain("× error");
     const failedNarrowLines = b3Call.render(56);
     const failedNarrow = failedNarrowLines[3] ?? "";
     expect(failedNarrow).toContain("\x1b[31m●\x1b[0m");
     expect(failedNarrow).toContain("\x1b[31mfailed\x1b[0m");
     expect(stripAnsi(failedNarrow)).toContain("failed (ctrl+o to expand)");
     expect(measureVisibleWidth(failedNarrow)).toBeLessThanOrEqual(56);
-    expect(measureVisibleWidth(failedNarrowLines[4] ?? "")).toBeLessThanOrEqual(56);
 
     // Width invariance across 48 / 60 / 80 / 110 cols and secret redaction
     const fakeSecret = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");

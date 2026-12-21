@@ -22,6 +22,8 @@ import {
   type ToolGroupNode,
   ToolTimelineGroupTracker,
   formatCompactThinkingLine,
+  formatEpochToolLines,
+  formatFoldedActionsLine,
   formatGroupedToolBulletLine,
 } from "../../src/extensions/tool-timeline-group.js";
 import {
@@ -29,11 +31,6 @@ import {
   classifyComposerIntent,
   formatComposerHintLines,
 } from "../../src/extensions/tui/composer-hints.js";
-import {
-  extractErrorTailLines,
-  formatCompactEditDiffLines,
-  formatErrorTailLines,
-} from "../../src/extensions/tui/diff-preview.js";
 import { formatTurnTimingLines, formatWorkingStatusMessage } from "../../src/extensions/working-status-ext.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
 
@@ -313,60 +310,122 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       "<b><text>Enter</text></b> <muted>send</muted><dim> · </dim><b><text>Tab</text></b> <muted>complete</muted>",
     );
 
-    const readNode: ToolGroupNode = {
-      id: "r1", toolName: "read", category: "explore", epoch: 1, label: "a.ts",
+    const readNodes: ToolGroupNode[] = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"].map((label, i) => ({
+      id: `r${i}`, toolName: "read", category: "explore", epoch: 1, label,
       isPartial: false, isError: false, expanded: false, groupId: 1,
-    };
+    }));
     const runNode: ToolGroupNode = {
-      id: "b1", toolName: "bash", category: "run", epoch: 1, label: "pnpm test", outputLines: 14,
+      id: "b1", toolName: "bash", category: "run", epoch: 1, label: "pnpm test",
       isPartial: false, isError: false, expanded: false, groupId: 2,
     };
-    const firstRail = formatGroupedToolBulletLine([readNode], 80, 1, ANY_ANSI_THEME, { rail: "first" });
-    const lastRail = formatGroupedToolBulletLine([runNode], 80, 1, ANY_ANSI_THEME, { rail: "last" });
-    const railRendered = await renderInVirtualTerminal([firstRail, lastRail], { cols: 80 });
+    const railLines = formatEpochToolLines([readNodes, [runNode]], 80, 1, ANY_ANSI_THEME);
+    const railRendered = await renderInVirtualTerminal(railLines, { cols: 80 });
     expect(railRendered.wrappedRows).toEqual([]);
-    expect(railRendered.rows[0]).toContain("├ ● Explored 1 file (a.ts)");
-    expect(railRendered.rows[1]).toContain("└ ● Ran (pnpm test · 14 lines)");
+    expect(railRendered.rows[0]).toContain("├ ● Explored 5 files (a.ts, b.ts, c.ts, +2)");
+    expect(railRendered.rows[1]).toContain("└ ● Ran (pnpm test) (ctrl+o to expand)");
 
-    // Compact edit diff preview caps at 3 changed lines and reports hidden count cleanly
-    const sampleDiff = [
-      " 1 export function clamp(v: number) {",
-      "-2   return Math.min(0, v);",
-      "+2   return Math.max(0, v);",
-      "-3   const a = 1;",
-      "+3   const a = 2;",
-      "+4   const b = 3;",
-    ].join("\n");
-    const diffLines = formatCompactEditDiffLines(sampleDiff, "src/clamp.ts", 80, "   ", ANY_ANSI_THEME, 3);
-    expect(diffLines).toHaveLength(4);
-    const diffRendered = await renderInVirtualTerminal(diffLines, { cols: 80 });
-    expect(diffRendered.wrappedRows).toEqual([]);
-    expect(diffRendered.rows[0]).toContain("-2");
-    expect(diffRendered.rows[1]).toContain("+2");
-    expect(diffRendered.rows[3]).toContain("… 2 more changed lines");
+    // Long epochs (> 5 groups) fold middle actions on the tree spine without wrapping
+    const longGroups: ToolGroupNode[][] = [
+      [{ id: "g1", toolName: "read", category: "explore", epoch: 2, label: "first.ts", isPartial: false, isError: false, expanded: false, groupId: 1 }],
+      [{ id: "g2", toolName: "edit", category: "edit", epoch: 2, label: "second.ts", isPartial: false, isError: false, expanded: false, groupId: 2 }],
+      [
+        { id: "g3a", toolName: "read", category: "explore", epoch: 2, label: "m1.ts", isPartial: false, isError: false, expanded: false, groupId: 3 },
+        { id: "g3b", toolName: "read", category: "explore", epoch: 2, label: "m2.ts", isPartial: false, isError: false, expanded: false, groupId: 3 },
+      ],
+      [{ id: "g4", toolName: "edit", category: "edit", epoch: 2, label: "m3.ts", isPartial: false, isError: false, expanded: false, groupId: 4 }],
+      [{ id: "g5", toolName: "bash", category: "run", epoch: 2, label: "pnpm test", isPartial: false, isError: true, expanded: false, groupId: 5 }],
+      [{ id: "g6", toolName: "edit", category: "edit", epoch: 2, label: "penult.ts", isPartial: false, isError: false, expanded: false, groupId: 6 }],
+      [{ id: "g7", toolName: "bash", category: "run", epoch: 2, label: "git status -s", isPartial: false, isError: false, expanded: false, groupId: 7 }],
+    ];
+    for (const cols of [60, 120]) {
+      const folded = formatEpochToolLines(longGroups, cols, 1, ANY_ANSI_THEME);
+      expect(folded).toHaveLength(5);
+      const foldedVt = await renderInVirtualTerminal(folded, { cols });
+      expect(foldedVt.wrappedRows).toEqual([]);
+      expect(foldedVt.rows[0]).toContain("├ ● Explored 1 file (first.ts)");
+      expect(foldedVt.rows[1]).toContain("├ ● Edited 1 file (second.ts)");
+      expect(foldedVt.rows[2]).toContain("│ … 4 more actions (2 reads, 1 edit, 1 command: 1 failed)");
+      expect(foldedVt.rows[3]).toContain("├ ● Edited 1 file (penult.ts)");
+      expect(foldedVt.rows[4]).toContain("└ ● Ran (git status -s) (ctrl+o to expand)");
+    }
 
-    // Failed error tail extracts last 3 lines, strips non-SGR CSI/OSC sequences, and redacts multi-line PEM keys
-    const fakeSecret = `sk-ant-${"A".repeat(48)}`;
-    const pemHeader = ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" ");
-    const pemFooter = ["-----END", "RSA PRIVATE KEY-----"].join(" ");
-    const pemLines = [
-      pemHeader,
-      "MIIEowIBAAKCAQEA7p0fakeKeyBodyLineOne1234567890",
-      "MIIEowIBAAKCAQEA7p0fakeKeyBodyLineTwo1234567890",
-      pemFooter,
-    ].join("\n");
-    const tails = extractErrorTailLines(
-      `line 1\n\x1b[2K\x1b]8;;https://example.com\x07Error\x1b]8;;\x07: bad token ${fakeSecret}\n${pemLines}\n`,
-      3,
+    // /btw overlay uses the same flat bullet + top-3,+N + middle-folding timeline without (ctrl+o to expand)
+    const btwOverlay = new TeaBtwOverlay(
+      { requestRender: () => {}, terminal: { rows: 30 } },
+      ANY_ANSI_THEME,
+      "contextual",
+      {
+        onSubmit: () => {},
+        onAbortOrClose: () => {},
+        onUnfocus: () => {},
+        onToggleSize: () => {},
+        getSizeMode: () => "expanded",
+        getMetaLabel: () => "openai/gpt-5",
+        isBusy: () => false,
+      },
     );
-    expect(tails.join("\n")).not.toContain(fakeSecret);
-    expect(tails.join("\n")).not.toContain("fakeKeyBodyLine");
-    expect(tails.join("\n")).not.toContain("\x1b");
-    expect(formatCompactEditDiffLines(sampleDiff, "src/clamp.ts", 8, "   ", ANY_ANSI_THEME, 3)).toEqual([]);
-    expect(formatErrorTailLines(tails, 8, "   ", ANY_ANSI_THEME)).toEqual([]);
-    const tailRendered = await renderInVirtualTerminal(formatErrorTailLines(tails, 80, "   ", ANY_ANSI_THEME), { cols: 80 });
-    expect(tailRendered.wrappedRows).toEqual([]);
-    expect(tailRendered.rows[0]).toContain("× ");
+    btwOverlay.pushStreamEvent({ kind: "user", text: "audit files" });
+    const btwCalls: Array<[string, string, Record<string, unknown>, boolean?]> = [
+      ["t1", "read", { path: "one.ts" }],
+      ["t2", "read", { path: "two.ts" }],
+      ["t3", "read", { path: "three.ts" }],
+      ["t4", "read", { path: "four.ts" }],
+      ["t5", "edit", { path: "a.ts" }],
+      ["t6", "read", { path: "mid1.ts" }],
+      ["t7", "edit", { path: "mid2.ts" }],
+      ["t8", "bash", { command: "pnpm test" }, true],
+      ["t9", "edit", { path: "tail1.ts" }],
+      ["t10", "bash", { command: "git status" }],
+    ];
+    for (const [id, name, args, isError] of btwCalls) {
+      btwOverlay.pushStreamEvent({ kind: "tool", tool: { kind: "tool_start", toolCallId: id, toolName: name, args } });
+      btwOverlay.pushStreamEvent({ kind: "tool", tool: { kind: "tool_end", toolCallId: id, toolName: name, args, isError } });
+    }
+    const btwLines = btwOverlay.render(80);
+    const btwVt = await renderInVirtualTerminal(btwLines, { cols: 80, rows: btwLines.length + 2 });
+    expect(btwVt.wrappedRows).toEqual([]);
+    const btwText = btwVt.rows.join("\n");
+    expect(btwText).toContain("├ ● Explored 4 files (one.ts, two.ts, three.ts, +1)");
+    expect(btwText).toContain("│ … 3 more actions (1 read, 1 edit, 1 command: 1 failed) …");
+    expect(btwText).toContain("└ ● Ran (git status)");
+    expect(btwText).not.toContain("ctrl+o to expand");
+
+    // /btw leading whitespace text_delta still bumps epoch so earlier tools do not reorder below assistant narration
+    const btwOrder = new TeaBtwOverlay(
+      { requestRender: () => {}, terminal: { rows: 30 } },
+      ANY_ANSI_THEME,
+      "contextual",
+      {
+        onSubmit: () => {},
+        onAbortOrClose: () => {},
+        onUnfocus: () => {},
+        onToggleSize: () => {},
+        getSizeMode: () => "expanded",
+        getMetaLabel: () => "openai/gpt-5",
+        isBusy: () => false,
+      },
+    );
+    btwOrder.pushStreamEvent({ kind: "user", text: "check order" });
+    btwOrder.pushStreamEvent({ kind: "tool", tool: { kind: "tool_start", toolCallId: "o1", toolName: "read", args: { path: "before.ts" } } });
+    btwOrder.pushStreamEvent({ kind: "tool", tool: { kind: "tool_end", toolCallId: "o1", toolName: "read", args: { path: "before.ts" } } });
+    btwOrder.pushStreamEvent({ kind: "text_delta", text: "\n" });
+    btwOrder.pushStreamEvent({ kind: "text_delta", text: "Middle narration" });
+    btwOrder.pushStreamEvent({ kind: "tool", tool: { kind: "tool_start", toolCallId: "o2", toolName: "read", args: { path: "after.ts" } } });
+    btwOrder.pushStreamEvent({ kind: "tool", tool: { kind: "tool_end", toolCallId: "o2", toolName: "read", args: { path: "after.ts" } } });
+    const orderText = btwOrder.render(80).map((l) => l.replace(/\x1b\[[0-9;]*m/g, "")).join("\n");
+    expect(orderText.indexOf("before.ts")).toBeGreaterThan(-1);
+    expect(orderText.indexOf("Middle narration")).toBeGreaterThan(orderText.indexOf("before.ts"));
+    expect(orderText.indexOf("after.ts")).toBeGreaterThan(orderText.indexOf("Middle narration"));
+
+    // formatFoldedActionsLine strictly respects narrow widths even when width <= padX (with or without rail)
+    for (const width of [1, 2, 4, 12]) {
+      for (const padX of [1, 2]) {
+        for (const withRail of [false, true]) {
+          const line = formatFoldedActionsLine(longGroups.slice(2, -2), width, padX, ANY_ANSI_THEME, withRail);
+          expect(line.replace(/\x1b\[[0-9;]*m/g, "").length).toBeLessThanOrEqual(width);
+        }
+      }
+    }
 
     // Streaming thinking shows up to 3 tail lines, then collapses to 1 line on settle
     const thinking = "Step one\nStep two\nStep three\nStep four";
