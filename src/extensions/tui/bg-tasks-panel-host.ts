@@ -67,6 +67,14 @@ export class TeaBgTasksPanel {
     this.closeWith(action);
   }
 
+  handleMouse(event: { type?: string; wheelDelta?: number }): { handled: boolean } | undefined {
+    if (this.closed || event.type !== "wheel" || !event.wheelDelta) return undefined;
+    if (this.state.snapshot.view !== "logs") return undefined;
+    this.state.scrollLogsByDelta(event.wheelDelta);
+    this.tui.requestRender();
+    return { handled: true };
+  }
+
   render(width: number): string[] {
     return renderBgTasksPanel(this.state, this.getTaskLogs, width, this.theme);
   }

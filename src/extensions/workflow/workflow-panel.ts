@@ -38,8 +38,15 @@ export interface WorkflowPanelInput {
   readonly discoveredRuns: readonly WorkflowRunSnapshot[];
   readonly catalog: readonly DiscoveredWorkflow[];
   readonly loadPreview: (entry: DiscoveredWorkflow, mode: "card" | "raw", signal: AbortSignal) => Promise<string>;
+  readonly refreshSnapshot?: () => {
+    readonly activeRun: WorkflowRunSnapshot | null;
+    readonly discoveredRuns: readonly WorkflowRunSnapshot[];
+  };
+  readonly initialTab?: WorkflowPanelTab;
   readonly signal?: AbortSignal;
 }
+
+const WORKFLOW_LIVE_REFRESH_MS = 1500;
 
 interface UiWithCustomPanel {
   custom?: <T>(
@@ -73,7 +80,8 @@ export class WorkflowDashboardOverlay {
   focused = false;
   readonly capturesViewportInput = true;
   private tab: WorkflowPanelTab;
-  private readonly rows: readonly WorkflowCatalogRow[];
+  private activeRun: WorkflowRunSnapshot | null;
+  private rows: readonly WorkflowCatalogRow[];
   private selectedIndex = 0;
   private runScroll = 0;
   private previewScroll = 0;
@@ -86,7 +94,9 @@ export class WorkflowDashboardOverlay {
   private readonly parentAbortListener?: () => void;
   private readonly previewCache = new Map<string, string>();
   private lastRunMaxScroll = 0;
+  private lastRunTotalLines = 0;
   private lastPreviewMaxScroll = 0;
+  private refreshTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     private readonly tui: WorkflowPanelTui,
@@ -94,15 +104,72 @@ export class WorkflowDashboardOverlay {
     private readonly input: WorkflowPanelInput,
     private readonly done: (action: WorkflowPanelAction) => void,
   ) {
-    this.tab = input.activeRun && (input.activeRun.status === "active" || input.activeRun.status === "blocked")
-      ? "run"
-      : "catalog";
-    this.rows = buildWorkflowCatalogRows(input.catalog, input.discoveredRuns, input.activeRun?.runPath ?? null);
+    this.activeRun = input.activeRun;
+    this.tab =
+      input.initialTab ??
+      (this.activeRun && (this.activeRun.status === "active" || this.activeRun.status === "blocked")
+        ? "run"
+        : "catalog");
+    this.rows = buildWorkflowCatalogRows(input.catalog, input.discoveredRuns, this.activeRun?.runPath ?? null);
     if (input.signal) {
+      if (input.signal.aborted) {
+        this.closed = true;
+        return;
+      }
       this.parentAbortListener = () => this.finish({ kind: "close" });
       input.signal.addEventListener("abort", this.parentAbortListener, { once: true });
     }
     this.refreshSelectedPreview();
+    this.startLiveRefresh();
+  }
+
+  private startLiveRefresh(): void {
+    if (!this.input.refreshSnapshot) return;
+    this.refreshTimer = setInterval(() => {
+      if (this.closed) return;
+      this.refreshLiveState();
+    }, WORKFLOW_LIVE_REFRESH_MS);
+    this.refreshTimer.unref?.();
+  }
+
+  private stopLiveRefresh(): void {
+    if (this.refreshTimer !== null) {
+      clearInterval(this.refreshTimer);
+      this.refreshTimer = null;
+    }
+  }
+
+  private refreshLiveState(): void {
+    const next = this.input.refreshSnapshot?.();
+    if (!next) return;
+    const prevKey = this.selectedRowKey();
+    this.activeRun = next.activeRun;
+    this.rows = buildWorkflowCatalogRows(this.input.catalog, next.discoveredRuns, this.activeRun?.runPath ?? null);
+    if (prevKey) {
+      const idx = this.rows.findIndex((r) => this.rowKey(r) === prevKey);
+      this.selectedIndex = idx >= 0 ? idx : Math.min(this.selectedIndex, Math.max(0, this.rows.length - 1));
+    } else if (this.selectedIndex >= this.rows.length) {
+      this.selectedIndex = Math.max(0, this.rows.length - 1);
+    }
+    const nextKey = this.selectedRowKey();
+    if (nextKey !== prevKey) {
+      this.refreshSelectedPreview();
+    } else {
+      const sel = this.selectedRow();
+      if (sel?.kind === "discovered_run") {
+        this.previewText = formatWorkflowStatusReport(sel.run);
+      }
+    }
+    this.tui.requestRender();
+  }
+
+  private rowKey(row: WorkflowCatalogRow): string {
+    return row.kind === "workflow" ? `wf:${row.entry.name}` : `run:${row.run.runPath}`;
+  }
+
+  private selectedRowKey(): string | undefined {
+    const row = this.selectedRow();
+    return row ? this.rowKey(row) : undefined;
   }
 
   private cancelPreviewLoad(): void {
@@ -113,6 +180,7 @@ export class WorkflowDashboardOverlay {
   private finish(action: WorkflowPanelAction): void {
     if (this.closed) return;
     this.closed = true;
+    this.stopLiveRefresh();
     this.previewGen += 1;
     this.cancelPreviewLoad();
     if (this.input.signal && this.parentAbortListener) {
@@ -124,6 +192,7 @@ export class WorkflowDashboardOverlay {
   dispose(): void {
     if (this.closed) return;
     this.closed = true;
+    this.stopLiveRefresh();
     this.previewGen += 1;
     this.cancelPreviewLoad();
     if (this.input.signal && this.parentAbortListener) {
@@ -180,17 +249,28 @@ export class WorkflowDashboardOverlay {
       });
   }
 
+  private scrollRunBy(delta: number): void {
+    this.runScroll = Math.max(0, Math.min(this.lastRunMaxScroll, this.runScroll + delta));
+  }
+
+  private scrollPreviewBy(delta: number): void {
+    this.previewScroll = Math.max(0, Math.min(this.lastPreviewMaxScroll, this.previewScroll + delta));
+  }
+
+  private handleRunScrollKey(data: string): boolean {
+    if (matchesKey(data, "up") || data === "k") { this.scrollRunBy(-1); return true; }
+    if (matchesKey(data, "down") || data === "j") { this.scrollRunBy(1); return true; }
+    if (matchesKey(data, "pageUp")) { this.scrollRunBy(-6); return true; }
+    if (matchesKey(data, "pageDown")) { this.scrollRunBy(6); return true; }
+    if (matchesKey(data, "home") || data === "g") { this.runScroll = 0; return true; }
+    if (matchesKey(data, "end") || data === "G") { this.runScroll = this.lastRunMaxScroll; return true; }
+    return false;
+  }
+
   private handleRunTabKey(data: string): boolean {
-    if (matchesKey(data, "up") || data === "k") {
-      this.runScroll = Math.max(0, this.runScroll - 1);
-      return true;
-    }
-    if (matchesKey(data, "down") || data === "j") {
-      this.runScroll = Math.min(this.lastRunMaxScroll, this.runScroll + 1);
-      return true;
-    }
-    if (!this.input.activeRun) return false;
-    const action = resolveRunTabAction(data, this.input.activeRun);
+    if (this.handleRunScrollKey(data)) return true;
+    if (!this.activeRun) return false;
+    const action = resolveRunTabAction(data, this.activeRun);
     if (!action) return false;
     this.finish(action);
     return false;
@@ -202,17 +282,18 @@ export class WorkflowDashboardOverlay {
     this.refreshSelectedPreview();
   }
 
+  private handleCatalogScrollKey(data: string): boolean {
+    if (matchesKey(data, "pageUp") || data === "[") { this.scrollPreviewBy(-4); return true; }
+    if (matchesKey(data, "pageDown") || data === "]") { this.scrollPreviewBy(4); return true; }
+    if (matchesKey(data, "home") || data === "g") { this.previewScroll = 0; return true; }
+    if (matchesKey(data, "end") || data === "G") { this.previewScroll = this.lastPreviewMaxScroll; return true; }
+    return false;
+  }
+
   private handleCatalogTabKey(data: string): boolean {
     if (matchesKey(data, "up") || data === "k") { this.moveCatalogCursor(-1); return true; }
     if (matchesKey(data, "down") || data === "j") { this.moveCatalogCursor(1); return true; }
-    if (matchesKey(data, "pageUp") || data === "[") {
-      this.previewScroll = Math.max(0, this.previewScroll - 4);
-      return true;
-    }
-    if (matchesKey(data, "pageDown") || data === "]") {
-      this.previewScroll = Math.min(this.lastPreviewMaxScroll, this.previewScroll + 4);
-      return true;
-    }
+    if (this.handleCatalogScrollKey(data)) return true;
     if (data === "v") {
       this.previewMode = this.previewMode === "card" ? "raw" : "card";
       this.refreshSelectedPreview();
@@ -222,6 +303,14 @@ export class WorkflowDashboardOverlay {
     if (!action) return false;
     this.finish(action);
     return false;
+  }
+
+  handleMouse(event: { type?: string; wheelDelta?: number }): { handled: boolean } | undefined {
+    if (this.closed || event.type !== "wheel" || !event.wheelDelta) return undefined;
+    if (this.tab === "run") this.scrollRunBy(event.wheelDelta);
+    else this.scrollPreviewBy(event.wheelDelta);
+    this.tui.requestRender();
+    return { handled: true };
   }
 
   handleInput(data: string): void {
@@ -249,7 +338,8 @@ export class WorkflowDashboardOverlay {
 
   private renderBodyLines(innerWidth: number, bodyHeight: number): string[] {
     if (this.tab === "run") {
-      const all = renderWorkflowRunTabLines(this.input.activeRun, innerWidth, this.theme);
+      const all = renderWorkflowRunTabLines(this.activeRun, innerWidth, this.theme);
+      this.lastRunTotalLines = all.length;
       this.lastRunMaxScroll = Math.max(0, all.length - bodyHeight);
       this.runScroll = Math.min(this.runScroll, this.lastRunMaxScroll);
       return Array.from({ length: bodyHeight }, (_, i) => all[this.runScroll + i] ?? "");
@@ -288,22 +378,28 @@ export class WorkflowDashboardOverlay {
     const dialogHeight = Math.min(Math.max(15, Math.floor(rows * 0.65)), 24, Math.max(8, rows - 2));
     const bodyHeight = Math.max(4, dialogHeight - 4);
 
+    const body = this.renderBodyLines(innerWidth, bodyHeight).map(clamp);
+    const runScrollTag =
+      this.tab === "run" && this.lastRunMaxScroll > 0
+        ? `(${this.runScroll + 1}-${Math.min(this.lastRunTotalLines, this.runScroll + bodyHeight)}/${this.lastRunTotalLines})`
+        : undefined;
     const header = clamp(
       renderWorkflowPanelHeader({
         tab: this.tab,
-        hasActiveRun: Boolean(this.input.activeRun),
-        catalogCount: this.input.catalog.length,
+        hasActiveRun: Boolean(this.activeRun),
+        catalogCount: this.rows.length,
+        runScrollTag,
         width: innerWidth,
         theme: this.theme,
       }),
     );
-    const body = this.renderBodyLines(innerWidth, bodyHeight).map(clamp);
     const footer = clamp(
       renderWorkflowPanelFooter({
         tab: this.tab,
-        activeRun: this.input.activeRun,
+        activeRun: this.activeRun,
         selectedRow: this.selectedRow(),
         previewMode: this.previewMode,
+        hasScrollableRun: this.lastRunMaxScroll > 0,
         hasScrollablePreview: this.lastPreviewMaxScroll > 0,
         innerWidth,
         theme: this.theme,
@@ -322,7 +418,17 @@ export async function openWorkflowDashboardOverlay(
   const ui = ctx.ui as UiWithCustomPanel;
   if (typeof ui.custom !== "function") return null;
   const mergedInput: WorkflowPanelInput = { ...input, signal: input.signal ?? ctx.signal };
-  return await ui.custom<WorkflowPanelAction>(
-    (tui, theme, _kb, done) => new WorkflowDashboardOverlay(tui, theme, mergedInput, done),
-  );
+  let overlayRef: WorkflowDashboardOverlay | null = null;
+  try {
+    const result = await ui.custom<WorkflowPanelAction | undefined>((tui, theme, _kb, done) => {
+      const overlay = new WorkflowDashboardOverlay(tui, theme, mergedInput, done);
+      overlayRef = overlay;
+      return overlay;
+    });
+    return result ?? { kind: "close" };
+  } finally {
+    const active = overlayRef as WorkflowDashboardOverlay | null;
+    active?.dispose();
+    overlayRef = null;
+  }
 }

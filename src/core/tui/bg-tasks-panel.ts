@@ -72,6 +72,13 @@ export class BgTasksPanelState {
     else if (this.logScroll > this.maxLogScroll) this.logScroll = this.maxLogScroll;
   }
 
+  scrollLogsByDelta(delta: number): void {
+    if (this.view !== "logs" || delta === 0) return;
+    if (delta < 0) this.followTail = false;
+    this.logScroll = Math.max(0, Math.min(this.maxLogScroll, this.logScroll + delta));
+    if (this.logScroll >= this.maxLogScroll) this.followTail = true;
+  }
+
   get snapshot(): BgTasksPanelSnapshot {
     return {
       view: this.view,
@@ -145,12 +152,12 @@ export class BgTasksPanelState {
       if (this.logScroll >= this.maxLogScroll) this.followTail = true;
       return true;
     }
-    if (matchesKey(data, "home")) {
+    if (matchesKey(data, "home") || data === "g") {
       this.followTail = false;
       this.logScroll = 0;
       return true;
     }
-    if (matchesKey(data, "end")) {
+    if (matchesKey(data, "end") || data === "G") {
       this.followTail = true;
       this.logScroll = this.maxLogScroll;
       return true;
@@ -187,11 +194,13 @@ function renderBottomRule(width: number, theme: FooterThemeAdapter): string {
   return clamp(` ${theme.fg("borderMuted", "╌".repeat(Math.max(0, width - 2)))}`, width);
 }
 
-function statusStyle(status: BgTaskStatus): { dot: string; color: FooterThemeColor; label: string } {
-  if (status === "running") return { dot: "●", color: "warning", label: "running" };
-  if (status === "exited") return { dot: "●", color: "success", label: "done" };
-  if (status === "stopped") return { dot: "●", color: "dim", label: "stopped" };
-  return { dot: "●", color: "error", label: "failed" };
+const BG_STATUS_BADGE_WIDTH = 7;
+
+function statusStyle(status: BgTaskStatus): { glyph: string; color: FooterThemeColor; label: string } {
+  if (status === "running") return { glyph: "●", color: "warning", label: "running" };
+  if (status === "exited") return { glyph: "✓", color: "success", label: "done" };
+  if (status === "stopped") return { glyph: "○", color: "dim", label: "stopped" };
+  return { glyph: "✗", color: "error", label: "failed" };
 }
 
 function formatTaskMeta(task: BgTaskRecord, nowMs: number): string {
@@ -232,7 +241,8 @@ function renderListView(state: BgTasksPanelState, width: number, theme: FooterTh
     const num = i < 9 ? String(i + 1) : "·";
     const idStyled = theme.bold(theme.fg(focused ? "accent" : "text", task.id));
     const right = theme.fg("dim", formatTaskMeta(task, nowMs));
-    const leftPrefix = ` ${cursor} ${theme.fg(focused ? "accent" : "dim", num)} ${theme.fg(st.color, st.dot)} ${idStyled}  `;
+    const statusBadge = `${theme.fg(st.color, st.glyph)} ${theme.fg(st.color, st.label.padEnd(BG_STATUS_BADGE_WIDTH))}`;
+    const leftPrefix = ` ${cursor} ${theme.fg(focused ? "accent" : "dim", num)} ${statusBadge} ${idStyled}  `;
     const labelBudget = Math.max(10, width - measureVisibleWidth(leftPrefix) - measureVisibleWidth(right) - 2);
     const label = truncateAnsiToWidth(task.label, labelBudget, "…");
     lines.push(clamp(alignRow(`${leftPrefix}${theme.fg(focused ? "text" : "muted", label)}`, right, width), width));
@@ -279,8 +289,12 @@ function renderLogsView(
   state.syncLogBounds(Math.max(0, wrapped.length - MAX_LOG_VIEWPORT_ROWS));
   const snap = state.snapshot;
   const visible = wrapped.slice(snap.logScroll, snap.logScroll + MAX_LOG_VIEWPORT_ROWS);
+  const rangeTag =
+    wrapped.length > MAX_LOG_VIEWPORT_ROWS
+      ? ` · ${snap.logScroll + 1}-${Math.min(wrapped.length, snap.logScroll + MAX_LOG_VIEWPORT_ROWS)}/${wrapped.length}`
+      : "";
   const liveTag = task.status === "running" && snap.followTail ? " · LIVE" : "";
-  const title = `${task.id} · ${task.label} (${formatTaskMeta(task, nowMs)}${liveTag})`;
+  const title = `${task.id} · ${task.label} (${formatTaskMeta(task, nowMs)}${rangeTag}${liveTag})`;
 
   const lines: string[] = [
     renderDivider(title, width, theme),
@@ -290,7 +304,7 @@ function renderLogsView(
   ];
   const hints: ActionHintItem[] = [
     { key: "↑↓/PgUp/PgDn", label: "scroll" },
-    { key: "End", label: "tail" },
+    { key: "g/End", label: "top/tail" },
     ...(task.status === "running" ? [{ key: "x", label: "stop" }] : []),
     { key: "Esc", label: "back" },
   ];

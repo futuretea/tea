@@ -421,7 +421,7 @@ function collectRunFileCandidates(runsRoot: string): Array<{ filePath: string; m
 
 export function discoverActiveWorkflowRuns(
   cwd: string,
-  options?: { maxRuns?: number },
+  options?: { maxRuns?: number; includeBlocked?: boolean },
 ): WorkflowRunSnapshot[] {
   const root = resolve(cwd);
   const dotDir = join(root, ".tea-workflow");
@@ -430,10 +430,13 @@ export function discoverActiveWorkflowRuns(
 
   const maxReads = Math.min(options?.maxRuns ?? MAX_DISCOVERY_CANDIDATES, MAX_DISCOVERY_CANDIDATES);
   const candidates = collectRunFileCandidates(runsRoot).slice(0, maxReads);
+  const includeBlocked = Boolean(options?.includeBlocked);
   const active: WorkflowRunSnapshot[] = [];
   for (const { filePath } of candidates) {
     const snap = readWorkflowRunSnapshot(filePath, { rootBoundary: root });
-    if (snap && snap.status === "active") active.push(snap);
+    if (snap && (snap.status === "active" || (includeBlocked && snap.status === "blocked"))) {
+      active.push(snap);
+    }
   }
   return active.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }

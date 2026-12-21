@@ -939,5 +939,30 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
       },
     });
     expect(capturedSignal?.aborted).toBe(true);
+
+    // 6) Unknown initialRunId in interactive TUI notifies warning instead of silently opening list tab
+    const missingNotices: Array<{ text: string; level: string }> = [];
+    let customOpened = false;
+    await openSubagentDashboard({
+      pi,
+      ctx: {
+        ...abortCtx,
+        ui: {
+          ...abortCtx.ui,
+          notify(text: string, level = "info") {
+            missingNotices.push({ text, level });
+          },
+          async custom() {
+            customOpened = true;
+            return { kind: "close" };
+          },
+        },
+      } as unknown as ExtensionContext,
+      bgManager: new BackgroundSubagentManager(new Map()),
+      loadData: () => makeDashboardFixture(),
+      initialRunId: "nonexistent-run",
+    });
+    expect(customOpened).toBe(false);
+    expect(missingNotices).toEqual([{ text: 'No subagent run found with id "nonexistent-run".', level: "warning" }]);
   });
 });

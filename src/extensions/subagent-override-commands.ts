@@ -405,12 +405,15 @@ async function runInteractiveModelPicker(args: {
   const currentDesc = describeEffectiveValue("model", role, runtime, overrides, cmd.ctx);
   const currentHead = currentDesc.split(" ")[0] ?? "";
   const currentModelRef = currentHead.includes("/") ? currentHead : undefined;
+  const currentEffortDesc = describeEffectiveValue("effort", role, runtime, overrides, cmd.ctx);
+  const currentEffort = currentEffortDesc.split(" ")[0] ?? undefined;
   const picked = await pickSubagentModelWithEffortCascade({
     ctx: cmd.ctx,
     title,
     targetLabel: role ? `@${role}` : "default subagents",
     customGroups: runtime.effective.models.groups,
     currentModelRef,
+    currentEffort,
     clearLabel,
   });
   if (picked.kind === "no_models") {
@@ -418,7 +421,10 @@ async function runInteractiveModelPicker(args: {
     return;
   }
   if (picked.kind === "cancel") return;
-  const targetChoice = await choosePersistenceTarget(cmd.ctx, runtime.teaHome, cmd.env, presetSaveTarget);
+  const targetChoice =
+    picked.kind === "select" && picked.skipSavePrompt
+      ? { cancelled: false as const, saveTarget: presetSaveTarget }
+      : await choosePersistenceTarget(cmd.ctx, runtime.teaHome, cmd.env, presetSaveTarget);
   if (targetChoice.cancelled) return;
   await applyInteractiveModelAndEffort({
     cmd,

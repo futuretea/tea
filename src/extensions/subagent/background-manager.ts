@@ -77,10 +77,12 @@ export function registerBackgroundSubagentRenderer(pi: ExtensionAPI): void {
   if (typeof pi.registerMessageRenderer !== "function") return;
   pi.registerMessageRenderer(BG_SUBAGENT_RESULT_MESSAGE_TYPE, (message, options, theme) => {
     const contentText = typeof message.content === "string" ? message.content : "";
+    const keyHintFn = (options as { keyHint?: (binding: string, desc: string) => string } | undefined)?.keyHint;
+    const expandHint = typeof keyHintFn === "function" ? keyHintFn("app.tools.expand", "to expand") : undefined;
     return makeCachedLinesComponent((width) =>
       renderSubagentResultLines(
         { content: [{ type: "text", text: contentText }], details: message.details },
-        { expanded: options.expanded, isPartial: false, padX: 1 },
+        { expanded: options.expanded, isPartial: false, padX: 1, ...(expandHint ? { expandHint } : {}) },
         width,
         theme as FooterThemeAdapter,
       ),

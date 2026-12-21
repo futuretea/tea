@@ -137,6 +137,41 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
 
     // Esc cancels
     expect(state.handleInput("\x1b")).toEqual({ kind: "cancel" });
+
+    // Bracketed paste (including multi-chunk), Ctrl+W, Home/End, scrollByDelta, searchable clear row, and fixed viewport height
+    const manyModels: PickerModelItem[] = Array.from({ length: 18 }, (_, i) => ({
+      provider: "openai",
+      id: `very-long-model-identifier-for-alignment-check-${i + 1}`,
+      ref: `openai/very-long-model-identifier-for-alignment-check-${i + 1}`,
+      reasoning: true,
+    }));
+    const richState = new GroupedModelPickerState({
+      title: "Select Model",
+      models: manyModels,
+      currentModelRef: manyModels[0]!.ref,
+      defaultModelRef: manyModels[0]!.ref,
+      allowClear: true,
+    });
+    const topHeight = renderGroupedModelPicker(richState, 70, ANSI_THEME).length;
+    const topText = renderGroupedModelPicker(richState, 70, ANSI_THEME).map(stripAnsi).join("\n");
+    expect(topText).toContain("current");
+    expect(topText).toContain("default");
+    richState.scrollByDelta(8);
+    const midHeight = renderGroupedModelPicker(richState, 70, ANSI_THEME).length;
+    richState.handleInput("\x1b[F"); // End
+    const bottomHeight = renderGroupedModelPicker(richState, 70, ANSI_THEME).length;
+    expect(midHeight).toBe(topHeight);
+    expect(bottomHeight).toBe(topHeight);
+
+    // Multi-chunk bracketed paste strips embedded CSI sequences and matches clear override row
+    richState.handleInput("\x1b[200~\x1b[32mclear\x1b[0m ");
+    richState.handleInput("override\x1b[201~");
+    expect(richState.snapshot.query).toBe("clear override");
+    expect(richState.snapshot.rows.some((r) => r.kind === "clear")).toBe(true);
+    richState.handleInput("\x17"); // Ctrl+W deletes last word
+    expect(richState.snapshot.query).toBe("clear");
+    richState.handleInput("\x15"); // Ctrl+U clears query
+    expect(richState.snapshot.query).toBe("");
   });
 
   it("intercepts /model and /model <query> on editor submit without blocking unrelated commands", () => {
@@ -372,5 +407,37 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     } as unknown as ExtensionContext;
     await commands.get("agents")!.handler("model", rpcCtx);
     expect(rpcPrompts).toHaveLength(3);
+
+    // Unified Esc semantics: pressing Esc on effort step keeps selected model for current session (does not discard)
+    const escAnswers: Array<string | undefined> = ["[Pinned] openai/gpt-5", undefined];
+    const escEntriesBefore = entries.length;
+    const escCtx = {
+      ...ctx,
+      mode: "rpc",
+      ui: {
+        ...ctx.ui,
+        async select() {
+          return escAnswers.shift();
+        },
+      },
+    } as unknown as ExtensionContext;
+    await commands.get("agents")!.handler("model", escCtx);
+    expect(entries.length).toBeGreaterThan(escEntriesBefore);
+
+    // /effort on a non-reasoning model notifies cleanly without opening a 1-option menu
+    let effortSelectCalls = 0;
+    const effortNotices: string[] = [];
+    const nonReasoningCtx = {
+      ...ctx,
+      model: SAMPLE_MODELS[1]!.raw, // gpt-4o-mini (reasoning: false)
+      ui: {
+        ...ctx.ui,
+        notify(msg: string) { effortNotices.push(msg); },
+        async select() { effortSelectCalls += 1; return undefined; },
+      },
+    } as unknown as ExtensionContext;
+    await commands.get("effort")!.handler("", nonReasoningCtx);
+    expect(effortSelectCalls).toBe(0);
+    expect(effortNotices.some((m) => m.includes("does not support adjustable effort"))).toBe(true);
   });
 });

@@ -120,6 +120,21 @@ describe("rewind TUI panel virtual-terminal rendering", () => {
 
     const tiny = renderRewindPanel(state, 24, ANSI_THEME);
     expect(tiny.every((l) => measureVisibleWidth(l) <= 24)).toBe(true);
+
+    // Skips disabled actions on arrow navigation and hides Enter confirm when no action is enabled (readonly undo)
+    const readonlyState = new RewindPanelState({ candidates, readonlyActive: true, isGitRepo: true });
+    readonlyState.handleInput("2"); // turn #2 under readonly: actions 0 & 2 disabled, 1 & 3 enabled
+    expect(readonlyState.snapshot.actions[readonlyState.snapshot.actionIndex]?.enabled).toBe(true);
+    const firstEnabled = readonlyState.snapshot.actionIndex;
+    readonlyState.handleInput("\x1b[B"); // Down skips disabled action -> lands on next enabled action
+    expect(readonlyState.snapshot.actions[readonlyState.snapshot.actionIndex]?.enabled).toBe(true);
+    expect(readonlyState.snapshot.actionIndex).not.toBe(firstEnabled);
+
+    const readonlyUndoState = new RewindPanelState({ candidates: [candidates[0]!], readonlyActive: true, isGitRepo: true });
+    readonlyUndoState.handleInput("\r");
+    const undoRendered = renderRewindPanel(readonlyUndoState, 80, ANSI_THEME).join("\n");
+    expect(undoRendered).not.toContain("Enter confirm");
+    expect(undoRendered).toContain("Esc");
   });
 });
 

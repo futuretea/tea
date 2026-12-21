@@ -23,17 +23,16 @@ export interface AskUserPanelStepSnapshot {
   readonly finished: AskUserPanelOutcome | null;
 }
 
+const TERMINAL_ESCAPE_SEQ_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[@-~]/g;
 const UNSAFE_INSERT_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
 
 function extractInsertableText(data: string): string | null {
-  let raw = data;
-  if (raw.startsWith(BRACKETED_PASTE_START)) {
-    raw = raw.slice(BRACKETED_PASTE_START.length);
-    if (raw.endsWith(BRACKETED_PASTE_END)) raw = raw.slice(0, -BRACKETED_PASTE_END.length);
-  } else if (raw.startsWith("\x1b")) {
-    return null;
-  }
-  const normalized = raw.replace(/\r\n|\r|\n/g, " ").replace(UNSAFE_INSERT_CHARS_RE, "");
+  const hasPasteMarker = data.includes(BRACKETED_PASTE_START) || data.includes(BRACKETED_PASTE_END);
+  if (!hasPasteMarker && data.startsWith("\x1b")) return null;
+  const normalized = data
+    .replace(TERMINAL_ESCAPE_SEQ_RE, "")
+    .replace(/\r\n|\r|\n/g, " ")
+    .replace(UNSAFE_INSERT_CHARS_RE, "");
   return normalized.length > 0 ? normalized : null;
 }
 
@@ -309,11 +308,17 @@ export class AskUserPanelState {
     }
     if (matchesKey(data, "enter")) {
       const trimmed = draft.trim();
-      if (!trimmed) return null;
       const multi =
         this.currentQuestion.selectionMode === "multiple"
           ? [...(this.multiByStep[this.stepIndex] ?? [])].sort((a, b) => a - b)
           : [];
+      if (!trimmed) {
+        if (this.currentQuestion.selectionMode === "multiple" && multi.length > 0) {
+          this.mode = "options";
+          return this.commitAnswer(multi, undefined);
+        }
+        return null;
+      }
       return this.commitAnswer(multi, trimmed);
     }
     if (this.applyTextEditKey(data, draft)) return null;

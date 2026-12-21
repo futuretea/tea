@@ -1,3 +1,4 @@
+import { alignRow } from "../subagent/subagent-render-helpers.js";
 import { type ActionHintItem, formatActionHintItems } from "./action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 import type { GroupedModelPickerState, ModelPickerRow } from "./model-picker-state.js";
@@ -21,16 +22,25 @@ function renderBottomRule(width: number, theme: FooterThemeAdapter): string {
 function computePickerWindow(
   rows: readonly ModelPickerRow[],
   selectedIndex: number,
-  maxVisible: number,
+  maxTotalRows: number,
 ): { start: number; end: number } {
-  if (rows.length <= maxVisible) return { start: 0, end: rows.length };
+  if (rows.length <= maxTotalRows) return { start: 0, end: rows.length };
   const anchor = selectedIndex >= 0 ? selectedIndex : 0;
-  let start = Math.max(0, Math.min(anchor - Math.floor(maxVisible / 2), rows.length - maxVisible));
-  // If the selected row is immediately after a group header, pull start up by 1 so the group header stays visible.
+  const innerSlots = Math.max(1, maxTotalRows - 2);
+  let start = Math.max(0, Math.min(anchor - Math.floor(innerSlots / 2), rows.length - innerSlots));
+  // Keep the group header visible when anchored right underneath it.
   if (start > 0 && anchor === start && rows[start - 1]?.kind === "group") {
     start -= 1;
   }
-  return { start, end: Math.min(rows.length, start + maxVisible) };
+  const hasAbove = start > 0;
+  const slotsAfterTop = maxTotalRows - (hasAbove ? 1 : 0);
+  const hasBelow = start + slotsAfterTop < rows.length;
+  const visibleCount = hasBelow ? Math.max(1, slotsAfterTop - 1) : rows.length - start;
+  const end = Math.min(rows.length, start + visibleCount);
+  if (!hasBelow && end - start < slotsAfterTop) {
+    start = Math.max(0, end - slotsAfterTop);
+  }
+  return { start, end };
 }
 
 function renderModelRow(
@@ -55,8 +65,10 @@ function renderModelRow(
   const badges: string[] = [];
   if (isCurrent) badges.push(theme.fg("success", "current"));
   if (isDefault) badges.push(theme.fg("muted", "default"));
-  const suffix = badges.length > 0 ? `  ${badges.join(theme.fg("dim", " · "))}` : "";
-  return clamp(`   ${cursor} ${dot} ${styledLabel}${displayName}${suffix}`, width);
+  const left = `   ${cursor} ${dot} ${styledLabel}${displayName}`;
+  if (badges.length === 0) return clamp(left, width);
+  const right = `${badges.join(theme.fg("dim", " · "))} `;
+  return clamp(alignRow(left, right, width), width);
 }
 
 function renderPickerRow(
@@ -120,6 +132,7 @@ export function renderGroupedModelPicker(
   const hints: ActionHintItem[] = [
     { key: "↑↓", label: "move" },
     { key: "Tab", label: "group" },
+    ...(snap.query.length > 0 ? [{ key: "Ctrl+U", label: "clear" }] : []),
     { key: "Enter", label: "select" },
     { key: "Esc", label: "cancel" },
   ];

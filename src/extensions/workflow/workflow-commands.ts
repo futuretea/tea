@@ -328,21 +328,35 @@ async function applyWorkflowPanelAction(
   ctx: ExtensionContext,
   observer: WorkflowObserverController,
   env: NodeJS.ProcessEnv,
-): Promise<void> {
+): Promise<"done" | "reopen_run"> {
   switch (action.kind) {
-    case "close": return;
-    case "run": await handleWorkflowRunSubcommand(pi, action.name, ctx, observer, env); return;
-    case "new": await handleNewCommand(pi, "", ctx, env); return;
-    case "save": handleSaveCommand(pi, "", ctx, env); return;
-    case "attach": handleAttachCommand(action.runPath, ctx, observer); return;
-    case "answer": await handleWorkflowAnswerSubcommand(pi, "", ctx, observer, env); return;
-    case "amend": await handleWorkflowAmendSubcommand("", ctx, observer, env); return;
-    case "resume": await handleWorkflowResumeSubcommand(pi, action.runPath ?? "", ctx, observer, env); return;
-    case "stop": await handleWorkflowStopSubcommand("", ctx, observer, env); return;
+    case "close": return "done";
+    case "run": await handleWorkflowRunSubcommand(pi, action.name, ctx, observer, env); return "done";
+    case "new": await handleNewCommand(pi, "", ctx, env); return "done";
+    case "save": handleSaveCommand(pi, "", ctx, env); return "done";
+    case "attach": {
+      const snap = readWorkflowRunSnapshot(action.runPath);
+      if (!snap) {
+        ctx.ui.notify(`Unable to read valid workflow run at: ${action.runPath}`, "error");
+        return "done";
+      }
+      observer.pinRun(ctx, snap.runPath, false);
+      return "reopen_run";
+    }
+    case "answer": await handleWorkflowAnswerSubcommand(pi, "", ctx, observer, env); return "done";
+    case "amend": {
+      const completed = await handleWorkflowAmendSubcommand("", ctx, observer, env);
+      return completed ? "done" : "reopen_run";
+    }
+    case "resume": await handleWorkflowResumeSubcommand(pi, action.runPath ?? "", ctx, observer, env); return "done";
+    case "stop": {
+      const completed = await handleWorkflowStopSubcommand("", ctx, observer, env);
+      return completed ? "done" : "reopen_run";
+    }
     case "detach":
       observer.detachRun(ctx);
       ctx.ui.notify("Detached workflow observer for this session.", "info");
-      return;
+      return "done";
   }
 }
 
@@ -353,23 +367,36 @@ async function handleDefaultOverviewCommand(
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
   observer.syncFromBranchBash(ctx, false);
-  const activeSnap = observer.refreshRun(ctx, { notifyOnTerminal: false, force: true });
-  const discoveredRuns = discoverActiveWorkflowRuns(ctx.cwd, { maxRuns: 20 });
   const { catalog, mountedSkillNames, mountedAgents } = loadCatalogContext(ctx.cwd, env);
-
   const skillSet = new Set(mountedSkillNames);
-  const panelAction = await openWorkflowDashboardOverlay(ctx, {
-    activeRun: activeSnap,
-    discoveredRuns,
-    catalog,
-    loadPreview: (entry, mode, signal) =>
-      renderWorkflowEntryPreview(entry, mode, skillSet, mountedAgents, ctx.cwd, env, signal),
-    signal: ctx.signal,
+  const loadLiveSnapshot = () => ({
+    activeRun: observer.refreshRun(ctx, { notifyOnTerminal: false, force: true }),
+    discoveredRuns: discoverActiveWorkflowRuns(ctx.cwd, { maxRuns: 20, includeBlocked: true }),
   });
-  if (panelAction !== null) {
-    await applyWorkflowPanelAction(panelAction, pi, ctx, observer, env);
-    return;
+
+  let initialTab: "run" | "catalog" | undefined;
+  let activeSnap: ReturnType<typeof observer.refreshRun> = null;
+  let openedOverlay = false;
+  while (!ctx.signal?.aborted) {
+    const live = loadLiveSnapshot();
+    activeSnap = live.activeRun;
+    const panelAction = await openWorkflowDashboardOverlay(ctx, {
+      activeRun: live.activeRun,
+      discoveredRuns: live.discoveredRuns,
+      catalog,
+      initialTab,
+      refreshSnapshot: loadLiveSnapshot,
+      loadPreview: (entry, mode, signal) =>
+        renderWorkflowEntryPreview(entry, mode, skillSet, mountedAgents, ctx.cwd, env, signal),
+      signal: ctx.signal,
+    });
+    if (panelAction === null) break;
+    openedOverlay = true;
+    const next = await applyWorkflowPanelAction(panelAction, pi, ctx, observer, env);
+    if (next !== "reopen_run") return;
+    initialTab = "run";
   }
+  if (openedOverlay || ctx.signal?.aborted) return;
 
   if (activeSnap && (activeSnap.status === "active" || activeSnap.status === "blocked")) {
     ctx.ui.notify(formatWorkflowStatusReport(activeSnap), "info");
@@ -426,7 +453,7 @@ export async function dispatchWorkflowSlashCommand(
   const sub = (firstSpace >= 0 ? trimmed.slice(0, firstSpace) : trimmed).toLowerCase();
   const rest = firstSpace >= 0 ? trimmed.slice(firstSpace + 1).trim() : "";
 
-  const routes: Record<string, () => Promise<void> | void> = {
+  const routes: Record<string, () => Promise<unknown> | void> = {
     help: () => ctx.ui.notify(WORKFLOW_USAGE, "info"),
     "-h": () => ctx.ui.notify(WORKFLOW_USAGE, "info"),
     "--help": () => ctx.ui.notify(WORKFLOW_USAGE, "info"),

@@ -3,12 +3,10 @@ import { type ResolvedAgentCards, formatModelRef } from "../../core/agent-cards.
 import {
   type SubagentEffort,
   type TeaEffectiveConfig,
-  VALID_SUBAGENT_EFFORTS,
   resolveTeaHome,
 } from "../../core/config-layers.js";
 import {
   type SubagentConfigTarget,
-  type SubagentConfigUpdate,
   persistSubagentConfigUpdate,
 } from "../../core/subagent-config-store.js";
 import type { SubagentRunHistoryStore } from "../../core/subagent-activity.js";
@@ -34,8 +32,10 @@ import {
 } from "../subagent-overrides.js";
 import type { BackgroundSubagentManager } from "./background-manager.js";
 import {
+  buildSubagentConfigPatch,
   loadModelGroupsSafe,
   persistSubagentModelAndEffort,
+  pickSubagentEffortOnly,
   pickSubagentModelWithEffortCascade,
   promptSubagentSaveTarget,
 } from "./subagent-model-cascade.js";
@@ -294,18 +294,6 @@ function updateSessionOverrideField(
   persistSessionSubagentOverrides(pi, ctx, next);
 }
 
-function buildSubagentConfigPatch(
-  kind: "model" | "effort",
-  role: string | undefined,
-  value: string | null,
-): SubagentConfigUpdate {
-  if (kind === "model") {
-    return role ? { kind: "model", scope: "role", role, value } : { kind: "model", scope: "default", value };
-  }
-  const effort = value as SubagentEffort | null;
-  return role ? { kind: "effort", scope: "role", role, value: effort } : { kind: "effort", scope: "default", value: effort };
-}
-
 async function commitDashboardOverrideSelection(params: {
   pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv;
   kind: "model" | "effort"; role: string | undefined; value: string | null; saveTarget?: SubagentConfigTarget;
@@ -378,14 +366,18 @@ async function selectSubagentModelInPlace(params: {
   const { pi, ctx, env, role, target, panel, loadData, signal, isCurrent } = params;
   const agentRow = panel.state.snapshot.data.agents.find((a) => (role ? a.name === role : a.isDefault));
   const currentModelRef = agentRow?.modelLabel.includes("/") ? agentRow.modelLabel : undefined;
+  const currentEffort = agentRow?.effortLabel.split(" ")[0];
   const picked = await pickSubagentModelWithEffortCascade({
     ctx, title: `Select model for ${target}`, targetLabel: target,
-    customGroups: loadModelGroupsSafe(ctx.cwd, env), currentModelRef, clearLabel: CLEAR_OVERRIDE_LABEL, signal,
+    customGroups: loadModelGroupsSafe(ctx.cwd, env), currentModelRef, currentEffort, clearLabel: CLEAR_OVERRIDE_LABEL, signal,
   });
   if (!isCurrent() || signal.aborted) return;
   if (picked.kind === "no_models") { panel.closeWithAction({ kind: "prefill_model", role }); return; }
   if (picked.kind === "cancel") return;
-  const persistence = await promptSubagentSaveTarget(ctx.ui as SelectUiLike, env, signal);
+  const persistence =
+    picked.kind === "select" && picked.skipSavePrompt
+      ? { cancelled: false as const, saveTarget: undefined }
+      : await promptSubagentSaveTarget(ctx.ui as SelectUiLike, env, signal);
   if (persistence.cancelled || signal.aborted || !isCurrent()) return;
   await commitDashboardModelAndEffort({
     pi, ctx, env, role,
@@ -407,15 +399,26 @@ async function selectSubagentSettingInPlace(params: {
     await selectSubagentModelInPlace({ pi, ctx, env, role, target, panel, loadData, signal, isCurrent });
     return;
   }
-  const uiWithSelect = ctx.ui as SelectUiLike;
-  if (typeof uiWithSelect.select !== "function") return;
-  const chosen = await uiWithSelect.select(`Select effort for ${target}`, [CLEAR_OVERRIDE_LABEL, ...VALID_SUBAGENT_EFFORTS], { signal });
-  if (!chosen || signal.aborted || !isCurrent()) return;
-  const persistence = await promptSubagentSaveTarget(uiWithSelect, env, signal);
+  const agentRow = panel.state.snapshot.data.agents.find((a) => (role ? a.name === role : a.isDefault));
+  const picked = await pickSubagentEffortOnly({
+    ctx,
+    targetLabel: target,
+    currentModelRef: agentRow?.modelLabel.includes("/") ? agentRow.modelLabel : undefined,
+    currentEffort: agentRow?.effortLabel.split(" ")[0],
+    canClear: agentRow?.effortPolicy !== "inherit_parent",
+    clearLabel: CLEAR_OVERRIDE_LABEL,
+    signal,
+  });
+  if (!isCurrent() || signal.aborted || picked.kind === "cancel") return;
+  if (picked.kind === "unsupported") {
+    ctx.ui?.notify?.(`Model for ${target} does not support adjustable effort.`, "info");
+    return;
+  }
+  const persistence = await promptSubagentSaveTarget(ctx.ui as SelectUiLike, env, signal);
   if (persistence.cancelled || signal.aborted || !isCurrent()) return;
   await commitDashboardOverrideSelection({
     pi, ctx, env, kind: "effort", role,
-    value: chosen === CLEAR_OVERRIDE_LABEL ? null : chosen,
+    value: picked.kind === "select" ? picked.effort : null,
     saveTarget: persistence.saveTarget, panel, loadData, isCurrent,
   });
 }
@@ -523,6 +526,18 @@ export async function openSubagentDashboard(params: {
     return;
   }
 
+  const initialData = loadData();
+  if (initialRunId) {
+    const normalizedId = initialRunId.trim().replace(/^#/, "");
+    const found =
+      initialData.running.some((r) => r.id === normalizedId) ||
+      initialData.history.some((h) => h.id === normalizedId);
+    if (!found) {
+      ctx.ui?.notify?.(`No subagent run found with id "${initialRunId}".`, "warning");
+      return;
+    }
+  }
+
   const startEpoch = getEpoch ? getEpoch() : 0;
   let panelRef: TeaSubagentDashboard | null = null;
   let closed = false;
@@ -534,7 +549,7 @@ export async function openSubagentDashboard(params: {
     action = await ctx.ui.custom<SubagentDashboardAction>((tui, theme, _kb, done) => {
       let liveHandler: ((liveAction: SubagentDashboardAction) => void) | undefined;
       const panel = new TeaSubagentDashboard(
-        loadData(),
+        initialData,
         tui,
         theme as FooterThemeAdapter,
         done,

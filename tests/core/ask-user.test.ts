@@ -259,6 +259,24 @@ describe("AskUserPanelState interactive state machine", () => {
     const ctrlCState = new AskUserPanelState(makeSampleRequest());
     ctrlCState.handleInput("1");
     expect(ctrlCState.handleInput("\x03")).toEqual({ kind: "cancelled" });
+
+    // Multi-chunk bracketed paste strips trailing \x1b[201~ and embedded CSI/OSC sequences cleanly
+    const pasteState = new AskUserPanelState(makeSampleRequest());
+    pasteState.handleInput("o");
+    pasteState.handleInput("\x1b[200~\x1b[31mhello\x1b[0m ");
+    pasteState.handleInput("\x1b]8;;https://example.test\x07world\x1b]8;;\x07\x1b[201~");
+    expect(pasteState.snapshot.textDraft).toBe("hello world");
+
+    // Empty Other... Enter on multi-select commits already-checked options instead of silently ignoring Enter
+    const multiState = new AskUserPanelState(makeSampleRequest());
+    multiState.handleInput("1"); // answer step 0 -> step 1 (multi-select)
+    multiState.handleInput("1"); // toggle option 0 (Cache)
+    multiState.handleInput("o"); // enter Other... text mode
+    const committed = multiState.handleInput("\r");
+    expect(committed?.kind).toBe("submitted");
+    if (committed?.kind === "submitted") {
+      expect(committed.answers[1]?.selectedOptionIds).toEqual(["cache"]);
+    }
   });
 });
 

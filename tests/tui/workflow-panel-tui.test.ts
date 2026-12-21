@@ -8,7 +8,11 @@ import { type FooterThemeAdapter, measureVisibleWidth } from "../../src/core/tui
 import { BUILTIN_WORKFLOW_TEMPLATES } from "../../src/core/workflow/builtin-templates.js";
 import { discoverWorkflowCatalog } from "../../src/core/workflow/catalog.js";
 import { renderWorkflowActiveWidgetLines } from "../../src/core/workflow/run-render.js";
-import { type WorkflowRunSnapshot, readWorkflowRunSnapshot } from "../../src/core/workflow/run-snapshot.js";
+import {
+  type WorkflowRunSnapshot,
+  discoverActiveWorkflowRuns,
+  readWorkflowRunSnapshot,
+} from "../../src/core/workflow/run-snapshot.js";
 import type { WorkflowObserverController } from "../../src/extensions/workflow/active-run-state.js";
 import { getWorkflowArgumentCompletions } from "../../src/extensions/workflow/workflow-commands.js";
 import {
@@ -189,11 +193,26 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
       { activeRun, discoveredRuns: [activeRun], catalog, loadPreview: async () => "CARD" },
       (a) => keyActions.push(a),
     );
+    // Run tab supports PageDown/End/G/Home/g and mouse wheel scrolling + scroll indicator
+    const runFirst = keyOv.render(80).map(stripTerminalSequences).join("\n");
+    expect(runFirst).toContain("(1-");
+    expect(keyOv.handleMouse({ type: "wheel", wheelDelta: 3 })).toEqual({ handled: true });
+    keyOv.handleInput("G");
+    expect(keyOv.render(80).map(stripTerminalSequences).join("\n")).toContain("Run file:");
+    keyOv.handleInput("g");
     keyOv.handleInput("\x1b[Z"); // Shift+Tab -> Catalog
-    expect(keyOv.render(80).map(stripTerminalSequences).join("\n")).toContain("[Catalog (");
+    const catText = keyOv.render(80).map(stripTerminalSequences).join("\n");
+    expect(catText).toContain(`[Catalog (${catalog.length})]`);
+    expect(catText).toContain("Tab run");
     keyOv.handleInput("\x03"); // Ctrl+C -> close
     expect(keyActions).toEqual([{ kind: "close" }]);
     keyOv.dispose();
+
+    // discoverActiveWorkflowRuns({ includeBlocked: true }) surfaces blocked runs for /wf dashboard
+    const blockedRepo = makeTempDir("tea-wf-blocked-");
+    writeSampleRun(blockedRepo, { status: "blocked", block_reason: "needs review" });
+    expect(discoverActiveWorkflowRuns(blockedRepo)).toHaveLength(0);
+    expect(discoverActiveWorkflowRuns(blockedRepo, { includeBlocked: true })).toHaveLength(1);
 
     // openWorkflowDashboardOverlay mounts inline (no overlay: true)
     let capturedOpts: unknown = "unset";

@@ -186,7 +186,12 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
       }
       const vtList = await renderInVirtualTerminal(listLines, { cols: width, rows: 24 });
       expect(vtList.wrappedRows).toEqual([]);
-      expect(vtList.rows.join("\n")).toContain("bg-1");
+      const listText = vtList.rows.join("\n");
+      expect(listText).toContain("bg-1");
+      if (width >= 60) {
+        expect(listText).toContain("● running");
+        expect(listText).toContain("✗ failed");
+      }
     }
 
     state.handleInput("\r");
@@ -201,15 +206,39 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
       if (width >= 120) {
         const plain = logView.map(stripAnsi).join("\n");
         expect(plain).toContain("LIVE");
+        expect(plain).toContain("13-26/26");
         expect(plain).toContain("log line 25");
       }
     }
 
-    state.handleInput("\x1b[H"); // Home -> scroll to top
+    state.handleInput("g"); // g -> scroll to top
     expect(state.snapshot.followTail).toBe(false);
     expect(state.snapshot.logScroll).toBe(0);
     const topView = renderBgTasksPanel(state, () => logLines, 100, ANSI_THEME, () => 4500);
     expect(topView.map(stripAnsi).join("\n")).toContain("earlier line(s) trimmed");
+
+    state.handleInput("G"); // G -> jump back to tail
+    expect(state.snapshot.followTail).toBe(true);
+    expect(state.snapshot.logScroll).toBeGreaterThan(0);
+
+    // Mouse wheel scrolling on TeaBgTasksPanel in logs view
+    let panelRenders = 0;
+    const panel = new TeaBgTasksPanel({
+      tasks,
+      tui: { requestRender: () => { panelRenders += 1; } },
+      theme: ANSI_THEME,
+      getTaskLogs: () => logLines,
+      onLiveAction: () => {},
+      onClose: () => {},
+      initialLogTaskId: "bg-1",
+    });
+    panel.render(100);
+    const tailOffset = panel.state.snapshot.logScroll;
+    expect(panel.handleMouse({ type: "wheel", wheelDelta: -3 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.logScroll).toBeLessThan(tailOffset);
+    expect(panel.state.snapshot.followTail).toBe(false);
+    expect(panelRenders).toBeGreaterThan(0);
+    panel.dispose();
   });
 
   it("excludes background_task from subagents and /btw side sessions", () => {

@@ -384,19 +384,19 @@ export async function handleWorkflowAmendSubcommand(
   ctx: ExtensionContext,
   observer: WorkflowObserverController,
   env: NodeJS.ProcessEnv,
-): Promise<void> {
-  if (isWorkflowMutationBlockedByReadonly("amend workflow scope", ctx, env)) return;
+): Promise<boolean> {
+  if (isWorkflowMutationBlockedByReadonly("amend workflow scope", ctx, env)) return true;
   const runPath = resolveTrackedOrPinnedRunPath(ctx, observer);
   const snap = runPath ? readWorkflowRunSnapshot(runPath) : null;
   if (!runPath || !snap) {
     ctx.ui.notify("No active workflow run tracked.", "warning");
-    return;
+    return true;
   }
   const amendArgs = await resolveAmendArgs(rawRest, ctx);
-  if (amendArgs.status === "cancelled") return;
+  if (amendArgs.status === "cancelled") return false;
   if (amendArgs.status === "missing") {
     ctx.ui.notify('Usage: /wf amend <repo-rel-path> "<reason>"', "warning");
-    return;
+    return true;
   }
   const { addPath, reason } = amendArgs;
   if (ctx.hasUI) {
@@ -404,7 +404,7 @@ export async function handleWorkflowAmendSubcommand(
       blockedKind: "permission",
       signal: ctx.signal,
     });
-    if (!ok) return;
+    if (!ok) return false;
   }
   const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
   const repoRoot = resolveVerifiedWorkflowRepoRoot(snap.repoRoot, runPath, ctx.cwd);
@@ -417,7 +417,7 @@ export async function handleWorkflowAmendSubcommand(
   });
   if (!note.ok) {
     ctx.ui.notify(note.error, "error");
-    return;
+    return true;
   }
 
   const res = await runTwlCommandAsync(
@@ -434,10 +434,11 @@ export async function handleWorkflowAmendSubcommand(
   if (!res.ok) {
     note.cleanup();
     ctx.ui.notify(`Failed to amend workflow scope: ${res.error}`, "error");
-    return;
+    return true;
   }
   observer.refreshRun(ctx, { notifyOnTerminal: false, force: true });
   ctx.ui.notify(`Expanded workflow "${snap.workflowId}" scope with "${addPath}".`, "info");
+  return true;
 }
 
 export async function handleWorkflowStopSubcommand(
@@ -445,21 +446,21 @@ export async function handleWorkflowStopSubcommand(
   ctx: ExtensionContext,
   observer: WorkflowObserverController,
   env: NodeJS.ProcessEnv,
-): Promise<void> {
-  if (isWorkflowMutationBlockedByReadonly("stop a workflow run", ctx, env)) return;
+): Promise<boolean> {
+  if (isWorkflowMutationBlockedByReadonly("stop a workflow run", ctx, env)) return true;
   const runPath = resolveTrackedOrPinnedRunPath(ctx, observer);
   const snap = runPath ? readWorkflowRunSnapshot(runPath) : null;
   if (!runPath || !snap) {
     ctx.ui.notify("No active workflow run tracked.", "warning");
-    return;
+    return true;
   }
   const reason = reasonArg.trim() || "Stopped by user via /wf stop.";
   if (ctx.hasUI) {
-    const ok = await ctx.ui.confirm("Stop active workflow run?", `Transition "${snap.workflowId}" (${snap.runId}) to terminal stopped?\nReason: ${reason}`, {
+    const ok = await ctx.ui.confirm("Stop workflow run?", `Stop "${snap.workflowId}" (${snap.runId})?\nReason: ${reason}`, {
       blockedKind: "permission",
       signal: ctx.signal,
     });
-    if (!ok) return;
+    if (!ok) return false;
   }
 
   const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
@@ -473,7 +474,7 @@ export async function handleWorkflowStopSubcommand(
   });
   if (!note.ok) {
     ctx.ui.notify(note.error, "error");
-    return;
+    return true;
   }
 
   const res = await runTwlCommandAsync(
@@ -483,9 +484,10 @@ export async function handleWorkflowStopSubcommand(
   if (!res.ok) {
     note.cleanup();
     ctx.ui.notify(`Failed to stop workflow: ${res.error}`, "error");
-    return;
+    return true;
   }
   observer.refreshRun(ctx, { notifyOnTerminal: true, force: true });
+  return true;
 }
 
 async function recoverActiveAttempts(

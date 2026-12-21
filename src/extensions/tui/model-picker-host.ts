@@ -70,6 +70,14 @@ class TeaGroupedModelPickerComponent {
     this.tui.requestRender();
   }
 
+  handleMouse(event: { type?: string; wheelDelta?: number }): { handled: boolean } | undefined {
+    if (this.closed || event.type !== "wheel" || !event.wheelDelta) return undefined;
+    this.state.scrollByDelta(event.wheelDelta);
+    this.invalidate();
+    this.tui.requestRender();
+    return { handled: true };
+  }
+
   render(width: number): string[] {
     const safeWidth = Math.max(1, Math.floor(width));
     if (this.cachedLines && this.cachedWidth === safeWidth) return this.cachedLines;
@@ -117,25 +125,41 @@ export function listAuthenticatedPickerModels(registry: unknown): PickerModelIte
   return out;
 }
 
+function formatFallbackModelOptionLabel(
+  item: PickerModelItem,
+  bucket: { name: string; isCustom: boolean },
+  curLower: string | undefined,
+  defLower: string | undefined,
+): string {
+  const refLower = item.ref.toLowerCase();
+  const tags: string[] = [];
+  if (curLower && refLower === curLower) tags.push("current");
+  if (defLower && refLower === defLower) tags.push("default");
+  const suffix = tags.length > 0 ? ` (${tags.join(", ")})` : "";
+  return `${bucket.isCustom ? `[${bucket.name}] ${item.ref}` : item.ref}${suffix}`;
+}
+
 async function openFallbackSelectPicker(params: {
   ui: PickerUiLike;
   title: string;
   models: readonly PickerModelItem[];
   customGroups: readonly ModelGroupConfig[];
+  currentModelRef?: string;
+  defaultModelRef?: string;
   allowClear?: boolean;
   clearLabel?: string;
   signal?: AbortSignal;
 }): Promise<ModelPickerAction> {
-  const { ui, title, models, customGroups, allowClear, clearLabel, signal } = params;
+  const { ui, title, models, customGroups, currentModelRef, defaultModelRef, allowClear, clearLabel, signal } = params;
   if (typeof ui.select !== "function" || signal?.aborted) return { kind: "cancel" };
   const clearText = clearLabel ?? "(clear override — inherit default)";
-  const grouped = groupModels(models, customGroups);
   const byLabel = new Map<string, PickerModelItem>();
-  const options: string[] = [];
-  if (allowClear) options.push(clearText);
-  for (const bucket of grouped) {
+  const options: string[] = allowClear ? [clearText] : [];
+  const curLower = currentModelRef?.toLowerCase();
+  const defLower = defaultModelRef?.toLowerCase();
+  for (const bucket of groupModels(models, customGroups)) {
     for (const item of bucket.models) {
-      const label = bucket.isCustom ? `[${bucket.name}] ${item.ref}` : item.ref;
+      const label = formatFallbackModelOptionLabel(item, bucket, curLower, defLower);
       if (byLabel.has(label)) continue;
       byLabel.set(label, item);
       options.push(label);
@@ -144,7 +168,8 @@ async function openFallbackSelectPicker(params: {
   const chosen = await ui.select(title, options, { signal });
   if (!chosen || signal?.aborted) return { kind: "cancel" };
   if (allowClear && chosen === clearText) return { kind: "clear" };
-  const hit = byLabel.get(chosen) ?? models.find((m) => m.ref === chosen);
+  const normalizedChosen = chosen.replace(/^\[[^\]]+\]\s+/, "").replace(/\s+\([^)]+\)$/, "");
+  const hit = byLabel.get(chosen) ?? models.find((m) => m.ref === chosen || m.ref === normalizedChosen);
   return hit ? { kind: "select", item: hit } : { kind: "cancel" };
 }
 
@@ -172,6 +197,8 @@ export async function openGroupedModelPicker(params: {
       title,
       models,
       customGroups,
+      currentModelRef: params.currentModelRef,
+      defaultModelRef: params.defaultModelRef,
       allowClear: params.allowClear,
       clearLabel: params.clearLabel,
       signal,

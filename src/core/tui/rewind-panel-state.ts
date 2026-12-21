@@ -174,6 +174,19 @@ export class RewindPanelState {
     return null;
   }
 
+  private moveEnabledAction(delta: -1 | 1): void {
+    const total = this.actions.length;
+    if (total === 0) return;
+    let idx = this.actionIndex;
+    for (let step = 0; step < total; step += 1) {
+      idx = (idx + delta + total) % total;
+      if (this.actions[idx]?.enabled) {
+        this.actionIndex = idx;
+        return;
+      }
+    }
+  }
+
   private handleActionInput(data: string): RewindPanelOutcome | null {
     const total = this.actions.length;
     if (data === "q") return this.finish({ kind: "cancelled" });
@@ -182,11 +195,11 @@ export class RewindPanelState {
       return null;
     }
     if ((matchesKey(data, "up") || data === "k") && total > 0) {
-      this.actionIndex = (this.actionIndex - 1 + total) % total;
+      this.moveEnabledAction(-1);
       return null;
     }
     if ((matchesKey(data, "down") || data === "j") && total > 0) {
-      this.actionIndex = (this.actionIndex + 1) % total;
+      this.moveEnabledAction(1);
       return null;
     }
     if (/^[1-9]$/.test(data)) {

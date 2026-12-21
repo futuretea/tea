@@ -120,10 +120,11 @@ function renderActionRow(
   width: number,
   theme: FooterThemeAdapter,
 ): string[] {
-  const prefixPlain = ` ${focused ? "›" : " "} ${index + 1}  `;
-  const prefixStyled = focused ? theme.bold(theme.fg("accent", prefixPlain)) : theme.fg("dim", prefixPlain);
+  const activeFocus = focused && action.enabled;
+  const prefixPlain = ` ${activeFocus ? "›" : " "} ${index + 1}  `;
+  const prefixStyled = activeFocus ? theme.bold(theme.fg("accent", prefixPlain)) : theme.fg("dim", prefixPlain);
   const labelText = action.enabled
-    ? focused
+    ? activeFocus
       ? theme.bold(theme.fg("accent", action.label))
       : theme.fg("text", action.label)
     : theme.fg("dim", action.label);
@@ -159,16 +160,19 @@ function renderActionPhase(state: RewindPanelState, width: number, theme: Footer
     lines.push(...renderActionRow(snap.actions[i]!, i, i === snap.actionIndex, width, theme));
   }
 
+  const enabledCount = snap.actions.filter((a) => a.enabled).length;
   lines.push("");
   lines.push(
     clamp(
       `  ${formatActionHintItems(
-        [
-          { key: "↑↓", label: "move" },
-          { key: `1-${snap.actions.length}`, label: "run" },
-          { key: "Enter", label: "confirm" },
-          { key: "Esc", label: "back" },
-        ],
+        enabledCount > 0
+          ? [
+              ...(enabledCount > 1 ? [{ key: "↑↓", label: "move" }] : []),
+              { key: `1-${snap.actions.length}`, label: "run" },
+              { key: "Enter", label: "confirm" },
+              { key: "Esc", label: "back" },
+            ]
+          : [{ key: "Esc", label: "back" }],
         theme,
       )}`,
       width,

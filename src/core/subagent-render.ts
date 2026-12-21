@@ -356,6 +356,7 @@ function renderInlineParallelFailures(
   results: ParallelReadonlySubagentsResult["results"],
   width: number,
   theme: FooterThemeAdapter,
+  expandHint = "ctrl+o to expand",
 ): string[] {
   const failed = results.filter((entry) => isAbnormalSubagentStatus(entry.result.status));
   if (failed.length === 0) return [];
@@ -373,7 +374,7 @@ function renderInlineParallelFailures(
     }
   }
   if (failed.length > 3) {
-    lines.push(truncateAnsiToWidth(`    ${theme.fg("dim", `⎿ +${failed.length - 3} more failed tasks (Ctrl+O to inspect)`)}`, width));
+    lines.push(truncateAnsiToWidth(`    ${theme.fg("dim", `⎿ +${failed.length - 3} more failed tasks (${expandHint})`)}`, width));
   }
   return lines;
 }
@@ -432,7 +433,7 @@ function renderParallelResultCard(
   }));
   lines.push(...renderParallelTaskRows(items, width, theme, now, padX));
   if (expanded) lines.push(...renderExpandedParallelSections(res.results, width, theme));
-  else if (res.failed > 0) lines.push(...renderInlineParallelFailures(res.results, width, theme));
+  else if (res.failed > 0) lines.push(...renderInlineParallelFailures(res.results, width, theme, expandHint));
   return lines;
 }
 

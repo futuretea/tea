@@ -38,6 +38,25 @@ function matchesSearchTokens(item: PickerModelItem, groupName: string, tokens: r
   return tokens.every((tok) => hay.includes(tok));
 }
 
+function matchesClearTokens(clearLabel: string, tokens: readonly string[]): boolean {
+  if (tokens.length === 0) return true;
+  const hay = `clear reset inherit default ${clearLabel}`.toLowerCase();
+  return tokens.every((tok) => hay.includes(tok));
+}
+
+const TERMINAL_ESCAPE_SEQ_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[@-~]/g;
+const UNSAFE_QUERY_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
+
+function extractPickerInsertText(data: string): string | null {
+  const hasPasteMarker = data.includes("\x1b[200~") || data.includes("\x1b[201~");
+  if (!hasPasteMarker && data.startsWith("\x1b")) return null;
+  const cleaned = data
+    .replace(TERMINAL_ESCAPE_SEQ_RE, "")
+    .replace(/\r\n|\r|\n/g, " ")
+    .replace(UNSAFE_QUERY_CHARS_RE, "");
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 export class GroupedModelPickerState {
   private readonly title: string;
   private readonly allModels: readonly PickerModelItem[];
@@ -78,7 +97,7 @@ export class GroupedModelPickerState {
     const rows: ModelPickerRow[] = [];
     let matching = 0;
 
-    if (this.allowClear && tokens.length === 0) {
+    if (this.allowClear && matchesClearTokens(this.clearLabel, tokens)) {
       rows.push({ kind: "clear", label: this.clearLabel });
     }
     for (const bucket of grouped) {
@@ -169,11 +188,45 @@ export class GroupedModelPickerState {
     return row?.kind === "model" ? row.item.ref : undefined;
   }
 
+  private jumpBoundary(toEnd: boolean): void {
+    if (this.rows.length === 0) return;
+    if (!toEnd) {
+      const first = this.rows.findIndex(isSelectableRow);
+      if (first >= 0) this.selectedRowIndex = first;
+      return;
+    }
+    for (let i = this.rows.length - 1; i >= 0; i -= 1) {
+      if (isSelectableRow(this.rows[i])) {
+        this.selectedRowIndex = i;
+        return;
+      }
+    }
+  }
+
+  scrollByDelta(delta: number): void {
+    if (this.selectedRowIndex < 0 || delta === 0) return;
+    const step: -1 | 1 = delta > 0 ? 1 : -1;
+    let remaining = Math.abs(delta);
+    let idx = this.selectedRowIndex;
+    while (remaining > 0) {
+      let next = idx + step;
+      while (next >= 0 && next < this.rows.length && !isSelectableRow(this.rows[next])) {
+        next += step;
+      }
+      if (next < 0 || next >= this.rows.length) break;
+      idx = next;
+      remaining -= 1;
+    }
+    this.selectedRowIndex = idx;
+  }
+
   private handleNavigationKey(data: string): boolean {
     if (matchesKey(data, "up")) { this.moveSelection(-1); return true; }
     if (matchesKey(data, "down")) { this.moveSelection(1); return true; }
     if (matchesKey(data, "pageUp")) { this.movePage(-1); return true; }
     if (matchesKey(data, "pageDown")) { this.movePage(1); return true; }
+    if (matchesKey(data, "home")) { this.jumpBoundary(false); return true; }
+    if (matchesKey(data, "end")) { this.jumpBoundary(true); return true; }
     if (matchesKey(data, "tab")) { this.jumpGroup(1); return true; }
     if (matchesKey(data, "shift+tab")) { this.jumpGroup(-1); return true; }
     return false;
@@ -182,7 +235,14 @@ export class GroupedModelPickerState {
   private handleQueryEditKey(data: string): boolean {
     if (matchesKey(data, "backspace")) {
       if (this.query.length > 0) {
-        this.query = this.query.slice(0, -1);
+        this.query = Array.from(this.query).slice(0, -1).join("");
+        this.rebuildRows(this.selectedModelRef());
+      }
+      return true;
+    }
+    if (matchesKey(data, "ctrl+w")) {
+      if (this.query.length > 0) {
+        this.query = this.query.trim() === "" ? "" : this.query.replace(/\s*\S+\s*$/, "");
         this.rebuildRows(this.selectedModelRef());
       }
       return true;
@@ -194,8 +254,9 @@ export class GroupedModelPickerState {
       }
       return true;
     }
-    if (data.length === 1 && data >= " " && data !== "\x7f") {
-      this.query += data;
+    const inserted = extractPickerInsertText(data);
+    if (inserted) {
+      this.query += inserted;
       this.rebuildRows(this.selectedModelRef());
       return true;
     }

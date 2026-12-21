@@ -47,10 +47,11 @@ export function renderWorkflowPanelHeader(args: {
   tab: WorkflowPanelTab;
   hasActiveRun: boolean;
   catalogCount: number;
+  runScrollTag?: string;
   width: number;
   theme: FooterThemeAdapter;
 }): string {
-  const { tab, hasActiveRun, catalogCount, width, theme } = args;
+  const { tab, hasActiveRun, catalogCount, runScrollTag, width, theme } = args;
   const brand = ` ${theme.bold(theme.fg("accent", "▸ Workflows"))}`;
   const runPill = tab === "run"
     ? theme.bold(theme.fg("accent", "[Active Run]"))
@@ -59,7 +60,8 @@ export function renderWorkflowPanelHeader(args: {
     ? theme.bold(theme.fg("accent", `[Catalog (${catalogCount})]`))
     : theme.fg("muted", `Catalog (${catalogCount})`);
   const left = `${brand}   ${runPill}  ${catPill}`;
-  const right = theme.fg("dim", "Tab switch · Esc close ");
+  const rightPrefix = tab === "run" && runScrollTag ? `${runScrollTag} · ` : "";
+  const right = theme.fg("dim", `${rightPrefix}Tab switch · Esc close `);
   return alignRowWithDroppableHint(left, right, width);
 }
 
@@ -137,7 +139,8 @@ function renderCatalogRowLine(
     const desc = theme.fg("dim", ` — ${sanitizeSingleLine(row.entry.description)}`);
     return truncateAnsiToWidth(` ${cursor} ${name} ${badge}${desc}`, innerWidth);
   }
-  const badge = theme.fg("warning", `[run:${row.run.status}]`);
+  const badgeColor = row.run.status === "blocked" ? "error" : row.run.status === "active" ? "accent" : "warning";
+  const badge = theme.fg(badgeColor, `[run:${row.run.status}]`);
   const title = selected ? theme.bold(theme.fg("text", `${row.run.workflowId}/${row.run.runId}`)) : theme.fg("text", `${row.run.workflowId}/${row.run.runId}`);
   const prog = theme.fg("dim", ` (${row.run.nodeStats.done}/${row.run.nodeStats.total} done · attach)`);
   return truncateAnsiToWidth(` ${cursor} ${title} ${badge}${prog}`, innerWidth);
@@ -203,11 +206,12 @@ export function renderWorkflowPanelFooter(args: {
   activeRun: WorkflowRunSnapshot | null;
   selectedRow?: WorkflowCatalogRow;
   previewMode: "card" | "raw";
+  hasScrollableRun?: boolean;
   hasScrollablePreview?: boolean;
   innerWidth: number;
   theme: FooterThemeAdapter;
 }): string {
-  const { tab, activeRun, selectedRow, previewMode, hasScrollablePreview, innerWidth, theme } = args;
+  const { tab, activeRun, selectedRow, previewMode, hasScrollableRun, hasScrollablePreview, innerWidth, theme } = args;
   const items: ActionHintItem[] = [];
   if (tab === "run") {
     if (activeRun?.pendingDecisions.length) items.push({ key: "a", label: "answer" });
@@ -217,16 +221,18 @@ export function renderWorkflowPanelFooter(args: {
       items.push({ key: "x", label: "stop" });
     }
     if (activeRun) items.push({ key: "d", label: "detach" });
+    if (hasScrollableRun) items.push({ key: "↑↓/PgUp/PgDn", label: "scroll" });
     items.push({ key: "Tab", label: "catalog" }, { key: "Esc", label: "close" });
   } else {
     items.push(
       { key: "Enter", label: selectedRow?.kind === "discovered_run" ? "attach" : "run" },
       { key: "v", label: previewMode === "raw" ? "contract" : "raw .twl" },
     );
-    if (hasScrollablePreview) items.push({ key: "[/]", label: "scroll" });
+    if (hasScrollablePreview) items.push({ key: "PgUp/PgDn", label: "scroll" });
     items.push(
       { key: "n", label: "new" },
       { key: "s", label: "save session" },
+      { key: "Tab", label: "run" },
       { key: "Esc", label: "close" },
     );
   }

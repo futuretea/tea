@@ -100,6 +100,10 @@ async function pickMainEffortInteractively(
   env: NodeJS.ProcessEnv,
   signal: AbortSignal,
 ): Promise<void> {
+  if (available.length <= 1) {
+    safeNotify(ctx, `Main session model does not support adjustable effort (fixed at ${available[0] ?? current}).`, "info");
+    return;
+  }
   const ui = ctx.ui as SelectUiLike | undefined;
   if (!isInteractiveTuiMode(ctx) || typeof ui?.select !== "function") {
     safeNotify(ctx, `Main session effort: ${current} (available: ${available.join(", ")})`, "info");
