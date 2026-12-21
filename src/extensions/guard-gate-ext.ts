@@ -1,5 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome } from "../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
@@ -9,6 +8,7 @@ import {
   evaluateToolCallGuardrail,
   isShellMutatingCommand,
 } from "../core/guardrails.js";
+import { canonicalizePathBestEffort } from "../core/protected-paths.js";
 import { handleGateSlashCommand, handleGitAllowSlashCommand } from "./guard/guard-commands.js";
 import { registerGateMessageRenderers } from "./guard/gate-message-renderer.js";
 import {
@@ -17,12 +17,11 @@ import {
   createOptionalGuardsState,
   evaluateOptionalPreWriteGuard,
 } from "./guard/tool-output-guard.js";
-import { findLatestBranchCustomEntryData } from "./session/branch-state.js";
+import { readSessionReadonlyMode } from "./session/branch-state.js";
 import { readSessionActiveWorkflowRunPaths } from "./workflow/active-run-state.js";
 
 const READONLY_MODE_ENTRY_TYPE = "tea-readonly-mode";
 const READONLY_NOTICE_MESSAGE_TYPE = "tea-readonly-notice";
-const LEGACY_PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
 const READONLY_STATUS_KEY = "tea-readonly";
 const GIT_ALLOW_STATUS_KEY = "tea-git-allow";
 const GATE_BYPASS_STATUS_KEY = "tea-gate-bypass";
@@ -34,14 +33,6 @@ const SUBAGENT_MUTATION_TOOLS = new Set(["subagent", "parallel_readonly_subagent
 const GATE_AUDIT_ENTRY_TYPE = "tea-gate-audit";
 const MAX_CONSECUTIVE_SAME_SUMMARY = 2;
 const MAX_TOTAL_AUTO_CONTINUE = 3;
-
-function restoreReadonlyMode(ctx: ExtensionContext): boolean {
-  const data = findLatestBranchCustomEntryData<{ enabled?: unknown }>(ctx, [
-    READONLY_MODE_ENTRY_TYPE,
-    LEGACY_PLAN_MODE_ENTRY_TYPE,
-  ]);
-  return typeof data?.enabled === "boolean" ? data.enabled : false;
-}
 
 function isEffectiveReadonlyActive(sessionEnabled: boolean, cwd: string, env: NodeJS.ProcessEnv): boolean {
   if (sessionEnabled) return true;
@@ -114,32 +105,6 @@ function syncGuardTokenStatus(ctx: ExtensionContext, state: GuardGateRuntimeStat
   uiWithStatus.setStatus?.(GATE_BYPASS_STATUS_KEY, bypassBadge);
 }
 
-function canonicalizePathForContainment(target: string): string {
-  const abs = resolve(target);
-  if (existsSync(abs)) {
-    try {
-      return realpathSync(abs);
-    } catch {
-      return abs;
-    }
-  }
-  const parts: string[] = [];
-  let cur = abs;
-  while (true) {
-    const parent = dirname(cur);
-    if (parent === cur) return abs;
-    parts.unshift(basename(cur));
-    cur = parent;
-    if (existsSync(cur)) {
-      try {
-        return resolve(realpathSync(cur), ...parts);
-      } catch {
-        return abs;
-      }
-    }
-  }
-}
-
 function isBundledPlanDraftPath(
   input: Record<string, unknown> | undefined,
   cwd: string,
@@ -152,8 +117,8 @@ function isBundledPlanDraftPath(
         ? input.file_path
         : "";
   if (!rawPath) return false;
-  const draftsRoot = canonicalizePathForContainment(resolve(resolveTeaHome(env), "pi-plan-mode", "drafts"));
-  const resolvedTarget = canonicalizePathForContainment(resolve(cwd, rawPath));
+  const draftsRoot = canonicalizePathBestEffort(resolve(resolveTeaHome(env), "pi-plan-mode", "drafts"));
+  const resolvedTarget = canonicalizePathBestEffort(resolve(cwd, rawPath));
   const rel = relative(draftsRoot, resolvedTarget);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
@@ -492,7 +457,7 @@ function registerGuardSessionLifecycle(
   let lastAnnouncedReadonly: boolean | null = null;
 
   pi.on("session_start", (_event, ctx) => {
-    state.readonlyModeEnabled = restoreReadonlyMode(ctx);
+    state.readonlyModeEnabled = readSessionReadonlyMode(ctx);
     lastAnnouncedReadonly = restoreLastAnnouncedReadonly(ctx);
     resetRunTracking(state);
     resetSessionAuthState(state);
@@ -503,7 +468,7 @@ function registerGuardSessionLifecycle(
   });
 
   pi.on("session_tree", (_event, ctx) => {
-    state.readonlyModeEnabled = restoreReadonlyMode(ctx);
+    state.readonlyModeEnabled = readSessionReadonlyMode(ctx);
     lastAnnouncedReadonly = restoreLastAnnouncedReadonly(ctx);
     syncReadonlyUiStatus(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env));
   });

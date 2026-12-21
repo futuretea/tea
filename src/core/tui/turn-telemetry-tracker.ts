@@ -28,15 +28,8 @@ export class TurnTelemetryTracker {
   private usage = new TurnUsageAccumulator();
 
   startTurn(nowMs: number): void {
+    this.reset();
     this.turnStartedAt = nowMs;
-    this.firstMessageStartAt = null;
-    this.firstTokenAt = null;
-    this.currentMsgStartAt = null;
-    this.currentMsgFirstTokenAt = null;
-    this.totalGenMs = 0;
-    this.completedSteps = 0;
-    this.toolCallCount = 0;
-    this.usage = new TurnUsageAccumulator();
   }
 
   reset(): void {

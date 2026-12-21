@@ -135,7 +135,6 @@ interface MockExtensionHarness {
   emit(event: string, payload: Record<string, unknown>, ctx: ExtensionContext): void;
   runCommand(name: string, args: string, ctx: ExtensionContext): Promise<void>;
   usageRecords: unknown[];
-  getInstalledEditor(): TeaPromptEditor | undefined;
 }
 
 function createExtensionHarness(
@@ -146,7 +145,6 @@ function createExtensionHarness(
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
   const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }>();
   const usageRecords: unknown[] = [];
-  let installedEditor: TeaPromptEditor | undefined;
 
   const pi = {
     on(event: string, handler: (e: unknown, ctx: ExtensionContext) => unknown) {
@@ -181,13 +179,7 @@ function createExtensionHarness(
       await cmd.handler(args, ctx);
     },
     usageRecords,
-    getInstalledEditor() {
-      return installedEditor;
-    },
-    setEditor(ed: TeaPromptEditor) {
-      installedEditor = ed;
-    },
-  } as MockExtensionHarness & { setEditor(ed: TeaPromptEditor): void };
+  };
 }
 
 function makeMockCtx(opts: {

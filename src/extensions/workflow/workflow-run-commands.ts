@@ -248,11 +248,8 @@ export async function handleWorkflowRunSubcommand(
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
   const teaHome = resolveTeaHome(env);
+  if (isWorkflowMutationBlockedByReadonly("start a workflow run", ctx, env)) return;
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
-  if (readSessionReadonlyMode(ctx) || effective.guardrails.readonly) {
-    ctx.ui.notify("[guard-readonly] Cannot start a workflow run while read-only mode is enabled. Run /readonly off first.", "warning");
-    return;
-  }
   const parsed = parseKeyValueArgs(rawRest);
   if (!parsed.target) {
     ctx.ui.notify("Usage: /wf run <name> [scope=src,docs] [param=value ...]", "warning");

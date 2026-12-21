@@ -1,5 +1,6 @@
 import type { GuardrailsConfig } from "./config-layers.js";
 import {
+  extractFindExecCommands,
   extractGitSubcommand,
   extractNestedShellCommand,
   extractRedirectionTargets,
@@ -53,7 +54,6 @@ const SECRET_RULES: ReadonlyArray<{ id: string; regex: RegExp; redactRegex?: Reg
 const GIT_WRITE_SUBCOMMANDS = new Set([
   "commit",
   "push",
-  "tag",
   "rebase",
   "filter-repo",
   "filter-branch",
@@ -75,7 +75,7 @@ const READONLY_DIRECT_MUTATOR_BINS = new Set([
 const GIT_READONLY_MUTATING_SUBCOMMANDS = new Set([
   "commit",
   "push",
-  "tag",
+  "pull",
   "rebase",
   "reset",
   "checkout",
@@ -94,21 +94,85 @@ const GIT_READONLY_MUTATING_SUBCOMMANDS = new Set([
 
 const PKG_MANAGER_BINS = new Set(["npm", "pnpm", "yarn", "bun"]);
 const PKG_MUTATING_SUBCOMMANDS = new Set(["install", "i", "add", "remove", "rm", "uninstall", "update", "up", "ci", "publish"]);
-const GIT_BRANCH_MUTATE_FLAGS = new Set(["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"]);
+const GIT_BRANCH_MUTATE_FLAGS = new Set([
+  "-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u",
+  "--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream", "--edit-description",
+]);
+const GIT_BRANCH_READONLY_FLAGS = new Set([
+  "-a", "--all", "-r", "--remotes", "-l", "--list", "--show-current",
+  "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+]);
+const GIT_BRANCH_VALUE_FLAGS = new Set([
+  "--format", "--sort", "--color", "--column", "--abbrev",
+  "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+]);
+const GIT_TAG_WRITE_FLAGS = new Set([
+  "-d", "--delete", "-a", "--annotate", "-s", "--sign", "-u", "--local-user",
+  "-f", "--force", "-m", "--message", "-F", "--file", "--create-reflog",
+]);
+const GIT_TAG_READONLY_FLAGS = new Set([
+  "-l", "--list", "-v", "--verify", "-n",
+  "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+  "--format", "--sort", "--column", "--no-column", "-i", "--ignore-case",
+]);
+const GIT_TAG_VALUE_FLAGS = new Set([
+  "-n", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "--sort",
+]);
 const GIT_CONFIG_READ_FLAGS = new Set(["--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin"]);
+
+function hasPositionalGitArg(rest: readonly string[], valueFlags: ReadonlySet<string>): boolean {
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i] ?? "";
+    if (arg === "--") return i + 1 < rest.length;
+    if (valueFlags.has(arg)) { i += 1; continue; }
+    if (arg.startsWith("-")) continue;
+    return true;
+  }
+  return false;
+}
+
+function isGitTagMutating(rest: readonly string[]): boolean {
+  let sawReadonlyFlag = false;
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i] ?? "";
+    if (arg === "--") break;
+    if (GIT_TAG_WRITE_FLAGS.has(arg) || /^--(?:message|file|local-user|cleanup)=/.test(arg)) return true;
+    if (/^-[A-Za-z]*[dasufmF]/.test(arg) && !arg.startsWith("--")) return true;
+    if (GIT_TAG_READONLY_FLAGS.has(arg) || /^-(?:n\d+|l|v)/.test(arg) || /^--(?:list|verify|contains|no-contains|merged|no-merged|points-at|format|sort)=/.test(arg)) {
+      sawReadonlyFlag = true;
+    }
+    if (GIT_TAG_VALUE_FLAGS.has(arg)) { i += 1; continue; }
+  }
+  if (sawReadonlyFlag) return false;
+  return hasPositionalGitArg(rest, GIT_TAG_VALUE_FLAGS);
+}
+
+function isGitBranchMutating(rest: readonly string[]): boolean {
+  let sawReadonlyFlag = false;
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i] ?? "";
+    if (arg === "--") break;
+    if (GIT_BRANCH_MUTATE_FLAGS.has(arg) || arg.startsWith("--set-upstream-to=")) return true;
+    if (GIT_BRANCH_READONLY_FLAGS.has(arg) || /^--(?:list|contains|no-contains|merged|no-merged|points-at)=/.test(arg)) {
+      sawReadonlyFlag = true;
+    }
+    if (GIT_BRANCH_VALUE_FLAGS.has(arg)) { i += 1; continue; }
+  }
+  if (sawReadonlyFlag) return false;
+  return hasPositionalGitArg(rest, GIT_BRANCH_VALUE_FLAGS);
+}
 
 function isGitReadonlyMutating(args: string[]): boolean {
   const parsed = extractGitSubcommand(args);
   if (!parsed) return false;
   const { subcommand, rest } = parsed;
   if (GIT_READONLY_MUTATING_SUBCOMMANDS.has(subcommand)) return true;
+  if (subcommand === "tag") return isGitTagMutating(rest);
   if (subcommand === "stash") {
     const stashOp = rest.find((a) => !a.startsWith("-"));
     return stashOp !== "list" && stashOp !== "show";
   }
-  if (subcommand === "branch") {
-    return rest.some((a) => GIT_BRANCH_MUTATE_FLAGS.has(a));
-  }
+  if (subcommand === "branch") return isGitBranchMutating(rest);
   if (subcommand === "config") {
     return !rest.some((a) => GIT_CONFIG_READ_FLAGS.has(a));
   }
@@ -126,7 +190,11 @@ function isCommandHeadMutating(head: { bin: string; args: string[] }): boolean {
   return false;
 }
 
-export function isShellMutatingCommand(command: string, depth = 0): boolean {
+function hasMatchingShellSegment(
+  command: string,
+  matchHead: (head: { bin: string; args: string[] }) => boolean,
+  depth = 0,
+): boolean {
   // Fail-closed if nested shell depth exceeds bound.
   if (depth > 3) return true;
   for (const segment of splitShellSegments(command)) {
@@ -137,12 +205,21 @@ export function isShellMutatingCommand(command: string, depth = 0): boolean {
     if (!head) continue;
     const nested = extractNestedShellCommand(head.bin, head.args);
     if (nested) {
-      if (isShellMutatingCommand(nested, depth + 1)) return true;
+      if (hasMatchingShellSegment(nested, matchHead, depth + 1)) return true;
       continue;
     }
-    if (isCommandHeadMutating(head)) return true;
+    if (head.bin === "find") {
+      for (const execCmd of extractFindExecCommands(head.args)) {
+        if (hasMatchingShellSegment(execCmd, matchHead, depth + 1)) return true;
+      }
+    }
+    if (matchHead(head)) return true;
   }
   return false;
+}
+
+export function isShellMutatingCommand(command: string, depth = 0): boolean {
+  return hasMatchingShellSegment(command, isCommandHeadMutating, depth);
 }
 
 function classifyGitWriteArgs(args: string[]): { isGitCommit: boolean; subcommand: string } | null {
@@ -150,6 +227,9 @@ function classifyGitWriteArgs(args: string[]): { isGitCommit: boolean; subcomman
   if (!parsed) return null;
   if (GIT_WRITE_SUBCOMMANDS.has(parsed.subcommand)) {
     return { isGitCommit: parsed.subcommand === "commit", subcommand: parsed.subcommand };
+  }
+  if (parsed.subcommand === "tag" && isGitTagMutating(parsed.rest)) {
+    return { isGitCommit: false, subcommand: "tag" };
   }
   if (parsed.subcommand === "reset" && parsed.rest.some((arg) => arg === "--hard" || arg === "--merge")) {
     return { isGitCommit: false, subcommand: "reset --hard" };
@@ -181,6 +261,13 @@ export function detectGitWriteSubcommand(command: string, depth = 0): GitWriteDe
     const nestedCmd = extractNestedShellCommand(head.bin, head.args);
     if (nestedCmd) {
       mergeGitWriteDetection(result, detectGitWriteSubcommand(nestedCmd, depth + 1));
+      continue;
+    }
+
+    if (head.bin === "find") {
+      for (const execCmd of extractFindExecCommands(head.args)) {
+        mergeGitWriteDetection(result, detectGitWriteSubcommand(execCmd, depth + 1));
+      }
       continue;
     }
 
@@ -320,19 +407,7 @@ function evaluateProtectedPathsGuard(
 
 function isShellSecretWriteCommand(command: string, depth = 0): boolean {
   if (!command) return false;
-  if (depth > 3) return true;
-  for (const segment of splitShellSegments(command)) {
-    if (extractRedirectionTargets(segment).some((t) => t !== "/dev/null")) return true;
-    const head = parseCommandHead(segment);
-    if (!head) continue;
-    const nested = extractNestedShellCommand(head.bin, head.args);
-    if (nested) {
-      if (isShellSecretWriteCommand(nested, depth + 1)) return true;
-      continue;
-    }
-    if (isProtectedSegmentWriter(head)) return true;
-  }
-  return false;
+  return hasMatchingShellSegment(command, isProtectedSegmentWriter, depth);
 }
 
 function evaluateSecretDropGuard(

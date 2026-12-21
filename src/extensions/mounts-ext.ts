@@ -94,13 +94,12 @@ function resolveUserAgentsSkillsDir(env: NodeJS.ProcessEnv): string | undefined 
   return home ? join(home, ".agents", "skills") : undefined;
 }
 
-function collectNativeAutoSkillNames(
+function resolveNativeAutoSkillRoots(
   teaHome: string,
   cwd: string,
   includeUserAgentsSkills: boolean,
   env: NodeJS.ProcessEnv,
-): Set<string> {
-  const names = new Set<string>();
+): string[] {
   const roots = [join(teaHome, "skills")];
   // Match Pi 1.9.1: project-local .pi/skills and .agents/skills only auto-discover when trusted.
   if (verifyProjectTrust(teaHome, cwd).status === "trusted") {
@@ -110,6 +109,17 @@ function collectNativeAutoSkillNames(
     const userAgentsDir = resolveUserAgentsSkillsDir(env);
     if (userAgentsDir) roots.push(userAgentsDir);
   }
+  return roots;
+}
+
+function collectNativeAutoSkillNames(
+  teaHome: string,
+  cwd: string,
+  includeUserAgentsSkills: boolean,
+  env: NodeJS.ProcessEnv,
+): Set<string> {
+  const names = new Set<string>();
+  const roots = resolveNativeAutoSkillRoots(teaHome, cwd, includeUserAgentsSkills, env);
   for (const root of roots) {
     for (const file of collectNativeSkillFilesInDir(root)) {
       const canonical = normalizePathSafe(file);
@@ -119,6 +129,40 @@ function collectNativeAutoSkillNames(
     }
   }
   return names;
+}
+
+function resolveNativeSkillTierInRoot(
+  root: string,
+  skillName: string,
+  tierRules: SkillTierRule[],
+  nameLists: Map<string, Set<string>>,
+): "always" | "manual" | "disabled" | null {
+  let firstAllowed: "always" | "manual" | null = null;
+  const seen = new Set<string>();
+  const evaluatePath = (filePath: string): "always" | "manual" | "disabled" | null => {
+    const canonical = normalizePathSafe(filePath);
+    if (seen.has(canonical)) return null;
+    seen.add(canonical);
+    const tier = evaluateCandidateSkillFile(canonical, skillName, tierRules, nameLists).tier;
+    if (tier === "disabled") return "disabled";
+    if (!firstAllowed) firstAllowed = tier;
+    return null;
+  };
+
+  for (const candidate of [join(root, skillName, "SKILL.md"), join(root, `${skillName}.md`)]) {
+    if (existsSync(candidate) && evaluatePath(candidate) === "disabled") return "disabled";
+  }
+  for (const file of collectNativeSkillFilesInDir(root)) {
+    const canonical = normalizePathSafe(file);
+    if (seen.has(canonical)) continue;
+    const fm = readSkillFrontmatterSafe(canonical);
+    const fmName = typeof fm.name === "string" ? fm.name.trim() : "";
+    const inferredName = inferSkillNameFromPath(canonical, fm);
+    if ((fmName === skillName || inferredName === skillName) && evaluatePath(canonical) === "disabled") {
+      return "disabled";
+    }
+  }
+  return firstAllowed;
 }
 
 function resolveNativeSkillTierOnDisk(
@@ -133,31 +177,40 @@ function resolveNativeSkillTierOnDisk(
   if (!skillName || skillName.includes("/") || skillName.includes("\\") || skillName === "." || skillName === "..") {
     return null;
   }
-  const roots = [join(teaHome, "skills"), join(cwd, ".pi", "skills"), join(cwd, ".agents", "skills")];
-  if (includeUserAgentsSkills) {
-    const userAgentsDir = resolveUserAgentsSkillsDir(env);
-    if (userAgentsDir) roots.push(userAgentsDir);
+  const trusted = verifyProjectTrust(teaHome, cwd).status === "trusted";
+  const activeRoots = resolveNativeAutoSkillRoots(teaHome, cwd, includeUserAgentsSkills, env);
+  // Scan every trust-scoped auto-discovery root completely in priority order and fail closed
+  // if any matching candidate is disabled so lower-priority roots or untrusted decoys cannot shadow it.
+  let firstAllowed: "always" | "manual" | null = null;
+  for (const root of activeRoots) {
+    const tier = resolveNativeSkillTierInRoot(root, skillName, tierRules, nameLists);
+    if (tier === "disabled") return "disabled";
+    if (tier && !firstAllowed) firstAllowed = tier;
   }
-  for (const root of roots) {
-    for (const candidate of [join(root, skillName, "SKILL.md"), join(root, `${skillName}.md`)]) {
-      if (existsSync(candidate)) {
-        return evaluateCandidateSkillFile(candidate, skillName, tierRules, nameLists).tier;
-      }
-    }
-  }
-
-  // Fallback scan by canonical frontmatter.name when directory name differs from declared skill name.
-  for (const root of roots) {
-    for (const file of collectNativeSkillFilesInDir(root)) {
-      const canonical = normalizePathSafe(file);
-      const fm = readSkillFrontmatterSafe(canonical);
-      const fmName = typeof fm.name === "string" ? fm.name.trim() : "";
-      if (fmName === skillName) {
-        return evaluateCandidateSkillFile(canonical, skillName, tierRules, nameLists).tier;
+  if (firstAllowed) return firstAllowed;
+  if (!trusted) {
+    for (const root of [join(cwd, ".pi", "skills"), join(cwd, ".agents", "skills")]) {
+      if (resolveNativeSkillTierInRoot(root, skillName, tierRules, nameLists) === "disabled") {
+        return "disabled";
       }
     }
   }
   return null;
+}
+
+function resolveLoadedSkillCommandTier(
+  pi: ExtensionAPI,
+  skillName: string,
+  tierRules: SkillTierRule[],
+  nameLists: Map<string, Set<string>>,
+): "always" | "manual" | "disabled" | null {
+  if (typeof pi.getCommands !== "function") return null;
+  const cmd = pi
+    .getCommands()
+    .find((entry) => entry.source === "skill" && (entry.name === skillName || entry.name === `skill:${skillName}`));
+  const path = cmd?.sourceInfo?.path;
+  if (!path) return null;
+  return evaluateCandidateSkillFile(normalizePathSafe(path), skillName, tierRules, nameLists).tier;
 }
 
 interface MountsRuntimeState {
@@ -241,17 +294,31 @@ function applyMountsToSystemPrompt(
   opts.skills = nextSkills;
 }
 
+function classifyMountedSkillTier(
+  skillName: string,
+  mounts: ResolvedMounts,
+  state: MountsRuntimeState,
+  cwd: string,
+): "allow" | "block" | null {
+  if (mounts.skills.disabled.some((s) => s.name === skillName)) return "block";
+  const inMountedAllowed =
+    mounts.skills.always.some((s) => s.name === skillName) || mounts.skills.manual.some((s) => s.name === skillName);
+  if (!state.cachedYieldedBundledNames.has(skillName) && inMountedAllowed) return "allow";
+  if (state.lastCwd === cwd && state.cachedDisabledNativeNames.has(skillName)) return "block";
+  return null;
+}
+
 function handleSkillInputGuard(
+  pi: ExtensionAPI,
   text: string,
   ctx: ExtensionContext,
   state: MountsRuntimeState,
   env: NodeJS.ProcessEnv,
 ): { action: "continue" | "handled" } {
-  const match = /^\/skill:([^\s]+)/.exec(text.trim());
-  const skillName = match?.[1];
+  const skillName = /^\/skill:([^\s]+)/.exec(text.trim())?.[1];
   if (!skillName) return { action: "continue" };
 
-  const { teaHome, mounts, tierRules, ignoreUserAgentsSkills } =
+  const snapshot =
     state.cachedMounts && state.lastCwd === ctx.cwd
       ? {
           teaHome: resolveTeaHome(env),
@@ -266,29 +333,27 @@ function handleSkillInputGuard(
     return { action: "handled" };
   };
 
-  if (mounts.skills.disabled.some((s) => s.name === skillName)) return blockDisabled();
-  if (
-    !state.cachedYieldedBundledNames.has(skillName) &&
-    (mounts.skills.always.some((s) => s.name === skillName) || mounts.skills.manual.some((s) => s.name === skillName))
-  ) {
-    return { action: "continue" };
-  }
-  if (state.lastCwd === ctx.cwd && state.cachedDisabledNativeNames.has(skillName)) return blockDisabled();
+  const mountedDecision = classifyMountedSkillTier(skillName, snapshot.mounts, state, ctx.cwd);
+  if (mountedDecision === "block") return blockDisabled();
+  if (mountedDecision === "allow") return { action: "continue" };
+
+  const loadedTier = resolveLoadedSkillCommandTier(pi, skillName, snapshot.tierRules, snapshot.mounts.nameLists);
+  if (loadedTier === "disabled") return blockDisabled();
 
   const nativeTier = resolveNativeSkillTierOnDisk(
     skillName,
-    teaHome,
+    snapshot.teaHome,
     ctx.cwd,
-    tierRules,
-    mounts.nameLists,
-    !ignoreUserAgentsSkills,
+    snapshot.tierRules,
+    snapshot.mounts.nameLists,
+    !snapshot.ignoreUserAgentsSkills,
     env,
   );
   if (nativeTier === "disabled") return blockDisabled();
-  if (nativeTier === "always" || nativeTier === "manual") return { action: "continue" };
+  if (nativeTier || loadedTier) return { action: "continue" };
 
   const disabledByName =
-    evaluateSkillTier({ name: skillName, filePath: skillName, frontmatter: {} }, tierRules, mounts.nameLists) ===
+    evaluateSkillTier({ name: skillName, filePath: skillName, frontmatter: {} }, snapshot.tierRules, snapshot.mounts.nameLists) ===
     "disabled";
   return disabledByName ? blockDisabled() : { action: "continue" };
 }
@@ -357,5 +422,5 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
     );
   });
 
-  pi.on("input", (event, ctx) => handleSkillInputGuard(event.text, ctx, state, env));
+  pi.on("input", (event, ctx) => handleSkillInputGuard(pi, event.text, ctx, state, env));
 }

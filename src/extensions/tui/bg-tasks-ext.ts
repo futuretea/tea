@@ -23,7 +23,7 @@ import {
   renderBgResultLines,
 } from "../../core/tui/bg-tasks-panel.js";
 import { evaluateWorkflowStateGuard } from "../../core/workflow/run-guard.js";
-import { findLatestBranchCustomEntryData, isInteractiveTuiMode } from "../session/branch-state.js";
+import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import { type BgTasksPanelTui, TeaBgTasksPanel, openBgTasksPanel } from "./bg-tasks-panel-host.js";
 
@@ -32,7 +32,6 @@ export { type BgTasksPanelTui, TeaBgTasksPanel };
 export const BG_TASK_TOOL_NAME = "background_task";
 export const BG_TASKS_STATUS_KEY = "tea-bg-tasks";
 
-const READONLY_ENTRY_TYPES = ["tea-readonly-mode", "tea-plan-mode"] as const;
 const DEFAULT_TOOL_LOG_TAIL = 80;
 const DEFAULT_SLASH_LOG_TAIL = 30;
 
@@ -47,11 +46,6 @@ const BgTaskParameters = Type.Object({
   id: Type.Optional(Type.String({ description: "Managed task id such as bg-1 (required for logs and stop)." })),
   tail: Type.Optional(Type.Number({ description: "Number of recent log lines to return for logs (default 80)." })),
 });
-
-function readSessionReadonlyMode(ctx: ExtensionContext): boolean {
-  const data = findLatestBranchCustomEntryData<{ enabled?: unknown }>(ctx, READONLY_ENTRY_TYPES);
-  return typeof data?.enabled === "boolean" ? data.enabled : false;
-}
 
 function validateBgStartCommand(
   command: string,

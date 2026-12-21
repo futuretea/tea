@@ -189,6 +189,17 @@ describe("TWL workflow state guard (run.json & .run.lock)", () => {
       `! rm .tea-workflow/runs/wf/r1/run.json`,
       `touch .tea-workflow/runs/wf/r1/.run.lock`,
       `find .tea-workflow/runs -name run.json -delete`,
+      `find .tea-workflow/runs -type f -exec rm {} +`,
+      `echo $(( ((1) + 2) )) && rm .tea-workflow/runs/wf/r1/run.json`,
+      `rm</dev/null .tea-workflow/runs/wf/r1/run.json`,
+      `pwsh -c "rm .tea-workflow/runs/wf/r1/run.json" ";"`,
+      `env -u FOO -C .tea-workflow/runs/wf/r1 cp /tmp/x run.json`,
+      `cd .tea-workflow/runs/wf/r1 && pushd /tmp && popd && rm run.json`,
+      `bash -O extglob -c "rm .tea-workflow/runs/wf/r1/run.json"`,
+      `cd .tea-workflow/runs/wf/r1 && env -C /tmp echo {} > run.json`,
+      `cd .tea-workflow/runs/wf/r1 && sudo -D /tmp echo {} > run.json`,
+      `cd .tea-workflow/runs/wf/r1 && rm -f env -C /tmp run.json`,
+      `cd .tea-workflow/runs/wf/r1 && env cd /tmp && rm run.json`,
     ];
 
     for (const command of blockedCommands) {

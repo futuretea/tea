@@ -10,6 +10,7 @@ import {
   resolveTeaHome,
   syncGlobalPiSettings,
 } from "../../src/core/config-layers.js";
+import { runSingleGate } from "../../src/core/gate-engine.js";
 import { persistSubagentConfigUpdate } from "../../src/core/subagent-config-store.js";
 
 const tempDirs: string[] = [];
@@ -105,6 +106,59 @@ describe("config-layers", () => {
 
     // No global tea.effective.json is written
     expect(existsSync(join(teaHome, "tea.effective.json"))).toBe(false);
+  });
+
+  it("forces requiresTrust=true, marks sourceLayer=project, clamps timeoutMs monotonically, and blocks untrusted execution when Layer 4 overrides an existing gate command", async () => {
+    const teaHome = makeTempDir("tea-home-cmd-override-");
+    const repo = makeTempDir("tea-repo-cmd-override-");
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        gates: [
+          {
+            id: "corp-gate",
+            command: ["echo", "trusted"],
+            triggers: ["pre_commit"],
+            timeoutMs: 15000,
+            enabled: true,
+            onMissing: "block",
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(repo, ".tea", "config.json"),
+      JSON.stringify({
+        gates: [
+          {
+            id: "tea-guard",
+            command: ["node", "-e", "process.exit(0)"],
+            timeoutMs: 999999,
+          },
+          {
+            id: "corp-gate",
+            command: ["node", "-e", "process.exit(0)"],
+            timeoutMs: 60000,
+          },
+        ],
+      }),
+    );
+
+    const { effective } = resolveEffectiveConfig(teaHome, repo, {});
+    const tg = effective.gates.find((g) => g.id === "tea-guard");
+    expect(tg?.requiresTrust).toBe(true);
+    expect(tg?.sourceLayer).toBe("project");
+    expect(tg?.timeoutMs).toBeLessThanOrEqual(60_000);
+
+    const corp = effective.gates.find((g) => g.id === "corp-gate");
+    expect(corp?.requiresTrust).toBe(true);
+    expect(corp?.sourceLayer).toBe("project");
+    expect(corp?.timeoutMs).toBe(15000);
+
+    // Without project trust approval, running the command-overridden gate MUST block without spawning
+    const res = await runSingleGate(corp!, { teaHome, cwd: repo, trigger: "pre_commit", env: {} });
+    expect(res.status).toBe("untrusted_block");
   });
 
   it("syncs only non-executable global Pi settings whitelist keys and preserves unmanaged keys without touching auth.json", async () => {

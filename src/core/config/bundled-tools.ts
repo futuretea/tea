@@ -15,48 +15,45 @@ export interface ResolvedBundledTool {
   readonly binDir?: string;
 }
 
-const TOOL_SPECS: Record<
-  BundledToolName,
-  {
-    pkgName: string;
-    envVar: string;
-    platforms: Record<string, { pkg: string; bin: string }>;
-  }
-> = {
-  "tea-mcp": {
-    pkgName: "@futuretea/tea-mcp",
-    envVar: "TEA_MCP_BIN",
+interface BundledToolSpec {
+  readonly pkgName: string;
+  readonly envVar: string;
+  readonly configKey: keyof Pick<BundledExtensionsConfig, "teaMcp" | "teaGuard" | "teaWorkflow">;
+  readonly platforms: Record<string, { pkg: string; bin: string }>;
+}
+
+function buildToolSpec(
+  tool: BundledToolName,
+  envVar: string,
+  configKey: BundledToolSpec["configKey"],
+): BundledToolSpec {
+  const pkgName = `@futuretea/${tool}`;
+  const unixBin = `bin/${tool}`;
+  return {
+    pkgName,
+    envVar,
+    configKey,
     platforms: {
-      "darwin:arm64": { pkg: "@futuretea/tea-mcp-darwin-arm64", bin: "bin/tea-mcp" },
-      "darwin:x64": { pkg: "@futuretea/tea-mcp-darwin-x64", bin: "bin/tea-mcp" },
-      "linux:x64": { pkg: "@futuretea/tea-mcp-linux-x64-gnu", bin: "bin/tea-mcp" },
-      "linux:arm64": { pkg: "@futuretea/tea-mcp-linux-arm64-gnu", bin: "bin/tea-mcp" },
-      "win32:x64": { pkg: "@futuretea/tea-mcp-win32-x64-msvc", bin: "bin/tea-mcp.exe" },
+      "darwin:arm64": { pkg: `${pkgName}-darwin-arm64`, bin: unixBin },
+      "darwin:x64": { pkg: `${pkgName}-darwin-x64`, bin: unixBin },
+      "linux:x64": { pkg: `${pkgName}-linux-x64-gnu`, bin: unixBin },
+      "linux:arm64": { pkg: `${pkgName}-linux-arm64-gnu`, bin: unixBin },
+      "win32:x64": { pkg: `${pkgName}-win32-x64-msvc`, bin: `${unixBin}.exe` },
     },
-  },
-  "tea-guard": {
-    pkgName: "@futuretea/tea-guard",
-    envVar: "TEA_GUARD_BIN",
-    platforms: {
-      "darwin:arm64": { pkg: "@futuretea/tea-guard-darwin-arm64", bin: "bin/tea-guard" },
-      "darwin:x64": { pkg: "@futuretea/tea-guard-darwin-x64", bin: "bin/tea-guard" },
-      "linux:x64": { pkg: "@futuretea/tea-guard-linux-x64-gnu", bin: "bin/tea-guard" },
-      "linux:arm64": { pkg: "@futuretea/tea-guard-linux-arm64-gnu", bin: "bin/tea-guard" },
-      "win32:x64": { pkg: "@futuretea/tea-guard-win32-x64-msvc", bin: "bin/tea-guard.exe" },
-    },
-  },
-  "tea-workflow": {
-    pkgName: "@futuretea/tea-workflow",
-    envVar: "TEA_WORKFLOW_BIN",
-    platforms: {
-      "darwin:arm64": { pkg: "@futuretea/tea-workflow-darwin-arm64", bin: "bin/tea-workflow" },
-      "darwin:x64": { pkg: "@futuretea/tea-workflow-darwin-x64", bin: "bin/tea-workflow" },
-      "linux:x64": { pkg: "@futuretea/tea-workflow-linux-x64-gnu", bin: "bin/tea-workflow" },
-      "linux:arm64": { pkg: "@futuretea/tea-workflow-linux-arm64-gnu", bin: "bin/tea-workflow" },
-      "win32:x64": { pkg: "@futuretea/tea-workflow-win32-x64-msvc", bin: "bin/tea-workflow.exe" },
-    },
-  },
+  };
+}
+
+const TOOL_SPECS: Record<BundledToolName, BundledToolSpec> = {
+  "tea-mcp": buildToolSpec("tea-mcp", "TEA_MCP_BIN", "teaMcp"),
+  "tea-guard": buildToolSpec("tea-guard", "TEA_GUARD_BIN", "teaGuard"),
+  "tea-workflow": buildToolSpec("tea-workflow", "TEA_WORKFLOW_BIN", "teaWorkflow"),
 };
+
+const BUNDLED_TOOL_ORDER: readonly BundledToolName[] = ["tea-mcp", "tea-guard", "tea-workflow"];
+
+export function getBundledToolEnvVar(tool: BundledToolName): string {
+  return TOOL_SPECS[tool].envVar;
+}
 
 function tryResolveNativeBinary(pkgJsonPath: string, spec: (typeof TOOL_SPECS)[BundledToolName]): string | undefined {
   const key = `${process.platform}:${process.arch}`;
@@ -72,14 +69,8 @@ function tryResolveNativeBinary(pkgJsonPath: string, spec: (typeof TOOL_SPECS)[B
 }
 
 export function resolveBundledToolCommandOverride(bin: string, env: NodeJS.ProcessEnv = process.env): string {
-  if (bin === "tea-guard") {
-    const override = env.TEA_GUARD_BIN?.trim();
-    if (override) return override;
-  } else if (bin === "tea-mcp") {
-    const override = env.TEA_MCP_BIN?.trim();
-    if (override) return override;
-  } else if (bin === "tea-workflow") {
-    const override = env.TEA_WORKFLOW_BIN?.trim();
+  if (Object.hasOwn(TOOL_SPECS, bin)) {
+    const override = env[TOOL_SPECS[bin as BundledToolName].envVar]?.trim();
     if (override) return override;
   }
   return bin;
@@ -136,16 +127,9 @@ export function withBundledToolsPath(
   bundled: Partial<BundledExtensionsConfig> = { teaMcp: true, teaGuard: true, teaWorkflow: true },
 ): NodeJS.ProcessEnv {
   const candidateDirs: string[] = [];
-  if (bundled.teaMcp !== false) {
-    const dir = resolveBundledToolBinary("tea-mcp", env)?.binDir;
-    if (dir) candidateDirs.push(dir);
-  }
-  if (bundled.teaGuard !== false) {
-    const dir = resolveBundledToolBinary("tea-guard", env)?.binDir;
-    if (dir) candidateDirs.push(dir);
-  }
-  if (bundled.teaWorkflow !== false) {
-    const dir = resolveBundledToolBinary("tea-workflow", env)?.binDir;
+  for (const tool of BUNDLED_TOOL_ORDER) {
+    if (bundled[TOOL_SPECS[tool].configKey] === false) continue;
+    const dir = resolveBundledToolBinary(tool, env)?.binDir;
     if (dir) candidateDirs.push(dir);
   }
   if (candidateDirs.length === 0) return env;

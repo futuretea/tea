@@ -7,18 +7,9 @@ import {
 } from "../core/agent-cards.js";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-layers.js";
 import type { SubagentEffortPolicy } from "../core/subagent-policy.js";
-import { findLatestBranchCustomEntryData } from "./session/branch-state.js";
+import { findLatestBranchCustomEntryData, readSessionReadonlyMode } from "./session/branch-state.js";
 
-const READONLY_MODE_ENTRY_TYPE = "tea-readonly-mode";
-const LEGACY_PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
-
-export function readSessionReadonlyMode(ctx: ExtensionContext): boolean {
-  const data = findLatestBranchCustomEntryData<{ enabled?: unknown }>(ctx, [
-    READONLY_MODE_ENTRY_TYPE,
-    LEGACY_PLAN_MODE_ENTRY_TYPE,
-  ]);
-  return typeof data?.enabled === "boolean" ? data.enabled : false;
-}
+export { readSessionReadonlyMode };
 
 export const SUBAGENT_OVERRIDES_ENTRY_TYPE = "tea-subagent-overrides";
 export const SUBAGENT_OVERRIDES_STATUS_KEY = "tea-subagent-overrides";

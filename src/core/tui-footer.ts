@@ -1,9 +1,9 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { hyperlink, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { formatCompactTokens, formatTurnDuration } from "./tui/turn-telemetry.js";
+import { hyperlink, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { formatCompactTokens, formatTurnDuration, truncateAnsiToWidth } from "./tui/turn-telemetry.js";
 
-export { formatCompactTokens };
+export { formatCompactTokens, truncateAnsiToWidth };
 
 export type FooterLayoutMode = "compact" | "detailed";
 
@@ -74,14 +74,6 @@ export function stripAnsi(text: string): string {
 
 export function measureVisibleWidth(text: string): number {
   return visibleWidth(text);
-}
-
-export function truncateAnsiToWidth(text: string, maxWidth: number, ellipsis = "…"): string {
-  if (maxWidth <= 0) return "";
-  if (visibleWidth(text) <= maxWidth) return text;
-  if (visibleWidth(ellipsis) > maxWidth) return "";
-  const clipped = truncateToWidth(text, maxWidth, ellipsis);
-  return text.includes("\x1b") || ellipsis.includes("\x1b") ? clipped : stripAnsi(clipped);
 }
 
 export function formatFooterCwd(cwd: string, homeDir?: string): string {

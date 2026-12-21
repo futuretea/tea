@@ -37,7 +37,6 @@ export class BtwSuggestionController {
   private readonly env: NodeJS.ProcessEnv;
   private readonly onChange: (suggestion: string | null) => void;
   private activeSuggestion: string | null = null;
-  private lastModelError: string | undefined = undefined;
   private inFlight: AbortController | null = null;
   private timeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private gen = 0;
@@ -61,13 +60,8 @@ export class BtwSuggestionController {
     return this.activeSuggestion;
   }
 
-  getLastModelError(): string | undefined {
-    return this.lastModelError;
-  }
-
   cancelAndClear(): void {
     this.gen += 1;
-    this.lastModelError = undefined;
     if (this.timeoutTimer !== null) {
       clearTimeout(this.timeoutTimer);
       this.timeoutTimer = null;
@@ -166,9 +160,7 @@ export class BtwSuggestionController {
       this.onChange(verdict.text);
     } catch (err) {
       // Optional background suggestion must never disrupt BTW side conversations.
-      if (!controller.signal.aborted && gen === this.gen) {
-        this.lastModelError = err instanceof Error ? err.message : String(err);
-      }
+      void err;
     } finally {
       clearTimeout(timeoutTimer);
       if (this.timeoutTimer === timeoutTimer) this.timeoutTimer = null;

@@ -80,9 +80,9 @@ export function resolveBuiltinExtensionEntry(): string {
   return fileURLToPath(new URL("../extensions/index.js", import.meta.url));
 }
 
-export function resolveBundledPlanExtensionEntry(): string | undefined {
+function resolveBundledPackageEntry(pkgName: string): string | undefined {
   try {
-    const pkgJsonPath = requireFromHere.resolve("@narumitw/pi-plan-mode/package.json");
+    const pkgJsonPath = requireFromHere.resolve(`${pkgName}/package.json`);
     const entry = join(dirname(pkgJsonPath), "dist", "index.ts");
     return existsSync(entry) ? entry : undefined;
   } catch {
@@ -90,14 +90,12 @@ export function resolveBundledPlanExtensionEntry(): string | undefined {
   }
 }
 
+export function resolveBundledPlanExtensionEntry(): string | undefined {
+  return resolveBundledPackageEntry("@narumitw/pi-plan-mode");
+}
+
 export function resolveBundledGoalExtensionEntry(): string | undefined {
-  try {
-    const pkgJsonPath = requireFromHere.resolve("@narumitw/pi-goal/package.json");
-    const entry = join(dirname(pkgJsonPath), "dist", "index.ts");
-    return existsSync(entry) ? entry : undefined;
-  } catch {
-    return undefined;
-  }
+  return resolveBundledPackageEntry("@narumitw/pi-goal");
 }
 
 export function resolveBuiltinExtensionEntries(

@@ -6,6 +6,7 @@ import {
   redactHighConfidenceSecrets,
   scanHighConfidenceSecrets,
 } from "../../src/core/guardrails.js";
+import { findProtectedPathHitInCommand } from "../../src/core/protected-paths.js";
 
 const DEFAULT_CFG = { readonly: false, gitWriteAuth: true, secretDrop: true };
 
@@ -431,5 +432,304 @@ describe("runtime guardrails engine", () => {
       { readonlyModeEnabled: true, gitWriteAuthorizedOnce: false },
     );
     expect(mcpReadAllowed.action).toBe("allow");
+  });
+
+  it("unwraps compound control-flow keywords, env flags before -S, process substitutions, embedded quotes, and nested backticks", () => {
+    const protectedCfg = {
+      ...DEFAULT_CFG,
+      protectedPaths: [
+        { glob: "**/.env", sourceLayer: "shared" as const },
+        { glob: ".tea/**", sourceLayer: "shared" as const },
+        { glob: ".github/workflows/**", sourceLayer: "shared" as const },
+        { glob: "secrets/**", sourceLayer: "shared" as const },
+        { glob: "my dir/secret.txt", sourceLayer: "shared" as const },
+      ],
+    };
+    const normalState = { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false };
+    const readonlyState = { readonlyModeEnabled: true, gitWriteAuthorizedOnce: false };
+
+    // Compound keywords (if/then/elif/else/do/while/until/coproc)
+    for (const cmd of [
+      "if true; then rm .env; fi",
+      "if [ -f .env ]; then rm -f .env; fi",
+      "for f in a; do rm .env; done",
+      "while false; do echo hi > .env; done",
+      "if false; then echo ok; else rm .env; fi",
+    ]) {
+      expect(isShellMutatingCommand(cmd)).toBe(true);
+      expect(evaluateToolCallGuardrail({ toolName: "bash", cwd: "/repo", input: { command: cmd } }, protectedCfg, normalState).action).toBe("block");
+      expect(evaluateToolCallGuardrail({ toolName: "bash", cwd: "/repo", input: { command: cmd } }, DEFAULT_CFG, readonlyState).action).toBe("block");
+    }
+
+    // Compound keyword wrapping git commit & workflow state
+    expect(detectGitWriteSubcommand("if true; then git commit -m bypass; fi").isGitCommit).toBe(true);
+    expect(
+      evaluateToolCallGuardrail(
+        { toolName: "bash", cwd: "/repo", input: { command: "if true; then rm .tea-workflow/runs/r1/run.json; fi" } },
+        DEFAULT_CFG,
+        normalState,
+      ).action,
+    ).toBe("block");
+
+    // env with preceding or attached -S flags
+    for (const cmd of [
+      'env -i -S "git commit -m bypass"',
+      'env -u FOO -S "git commit -m bypass"',
+      'env -S"git commit -m bypass"',
+    ]) {
+      expect(detectGitWriteSubcommand(cmd).isGitCommit).toBe(true);
+      expect(isShellMutatingCommand(cmd)).toBe(true);
+    }
+    expect(
+      evaluateToolCallGuardrail({ toolName: "bash", cwd: "/repo", input: { command: 'env -u FOO -S "rm .env"' } }, protectedCfg, normalState).action,
+    ).toBe("block");
+
+    // Process substitutions <(...) and >(...)
+    expect(detectGitWriteSubcommand('cat <(git commit -m "hi")').isGitCommit).toBe(true);
+    expect(evaluateToolCallGuardrail({ toolName: "bash", cwd: "/repo", input: { command: "cat >(rm .env)" } }, protectedCfg, normalState).action).toBe("block");
+    expect(isShellMutatingCommand("diff <(cat a.txt) <(cat b.txt)")).toBe(false);
+
+    // Embedded quotes, backslash escapes, empty-quote prefixes, nested backticks
+    for (const cmd of [
+      'GIT_COMMITTER_NAME="Jane Doe" git commit -m "fix"',
+      'git -c user.name="Jane Doe" commit -m "fix"',
+      '\\git commit -m x',
+      "g'i't commit -m x",
+      '""git commit -m x',
+      'echo `echo \\`git commit -m x\\``',
+    ]) {
+      expect(detectGitWriteSubcommand(cmd).isGitCommit).toBe(true);
+      expect(isShellMutatingCommand(cmd)).toBe(true);
+    }
+
+    // cd/pushd/env -C, quoted paths with spaces, embedded-quote redirection, and directory-level deletion/rename
+    for (const cmd of [
+      "cd .tea && rm config.json",
+      "cd .tea && echo {} > config.json",
+      "cd secrets && rm api.key",
+      "pushd .tea && rm config.json",
+      "env -C .tea rm config.json",
+      'rm "my dir/secret.txt"',
+      'echo hi > ./".env"',
+      "rm -rf .github/workflows",
+      "mv secrets secrets.bak",
+      'cd "$SUB" && rm .env',
+    ]) {
+      const hit = findProtectedPathHitInCommand(cmd, protectedCfg.protectedPaths, "/repo");
+      expect(hit, `expected protected hit for: ${cmd}`).not.toBeNull();
+    }
+  });
+
+  it("handles xargs, find -exec, git pull/branch mutations, and avoids false positives on read-only git tag, [[ a > b ]], and $((2 > 1))", () => {
+    const protectedCfg = {
+      ...DEFAULT_CFG,
+      protectedPaths: [{ glob: "**/.env", sourceLayer: "shared" as const }],
+    };
+    const normalState = { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false };
+
+    // xargs & find -exec mutators blocked; read-only targets remain allowed
+    expect(isShellMutatingCommand("xargs rm .env")).toBe(true);
+    expect(isShellMutatingCommand("echo .env | xargs rm")).toBe(true);
+    expect(isShellMutatingCommand("find . -name .env -exec rm {} +")).toBe(true);
+    expect(findProtectedPathHitInCommand("xargs rm .env", protectedCfg.protectedPaths, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("find . -name .env -exec rm {} +", protectedCfg.protectedPaths, "/repo")).not.toBeNull();
+    expect(detectGitWriteSubcommand("xargs git commit -m x").isGitCommit).toBe(true);
+    expect(isShellMutatingCommand("echo foo | xargs cat")).toBe(false);
+    expect(isShellMutatingCommand("find . -name '*.ts' -exec cat {} +")).toBe(false);
+
+    // git pull and positional git branch creation are mutating; read-only git branch queries stay allowed
+    expect(isShellMutatingCommand("git pull")).toBe(true);
+    expect(isShellMutatingCommand("git branch new-branch")).toBe(true);
+    expect(isShellMutatingCommand("git branch")).toBe(false);
+    expect(isShellMutatingCommand("git branch -a")).toBe(false);
+    expect(isShellMutatingCommand("git branch --show-current")).toBe(false);
+
+    // Read-only git tag queries do not false-positive; mutating tag commands remain blocked
+    for (const roTag of ["git tag", "git tag -l", "git tag --list", "git tag -v v1.0.0", "git tag -n 5"]) {
+      expect(isShellMutatingCommand(roTag), `expected readonly: ${roTag}`).toBe(false);
+      expect(detectGitWriteSubcommand(roTag).isGitWrite, `expected non-write: ${roTag}`).toBe(false);
+    }
+    for (const rwTag of ["git tag v1.0.0", 'git tag -a v1.0.0 -m "release"', "git tag -d v1.0.0"]) {
+      expect(isShellMutatingCommand(rwTag), `expected mutating: ${rwTag}`).toBe(true);
+      expect(detectGitWriteSubcommand(rwTag).isGitWrite, `expected git-write: ${rwTag}`).toBe(true);
+      expect(evaluateToolCallGuardrail({ toolName: "bash", input: { command: rwTag } }, DEFAULT_CFG, normalState).action).toBe("block");
+    }
+
+    // if [[ a > b ]] and arithmetic $((2 > 1)) do not false-positive as file redirections
+    expect(isShellMutatingCommand("if [[ a > b ]]; then echo ok; fi")).toBe(false);
+    expect(isShellMutatingCommand("echo $((2 > 1))")).toBe(false);
+
+    // Comment lines with unmatched quotes, ANSI-C $'...' quoting, eval/builtin, and env -S trailing args
+    expect(isShellMutatingCommand("# note; rm -rf /tmp/x")).toBe(false);
+    expect(detectGitWriteSubcommand("# don't forget\ngit commit -m bypass").isGitCommit).toBe(true);
+    expect(isShellMutatingCommand("# don't forget\ngit commit -m bypass")).toBe(true);
+    expect(findProtectedPathHitInCommand("# don't touch\nrm -rf .env", protectedCfg.protectedPaths, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("echo ok # don't\necho pwned > .env", protectedCfg.protectedPaths, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("echo a#b > .env", protectedCfg.protectedPaths, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("echo ${#PATH} > .env", protectedCfg.protectedPaths, "/repo")).not.toBeNull();
+
+    expect(detectGitWriteSubcommand("echo $'don\\'t' && git commit -m bypass").isGitCommit).toBe(true);
+    expect(findProtectedPathHitInCommand("echo $'a\\'b' && rm -rf .env", protectedCfg.protectedPaths, "/repo")).not.toBeNull();
+
+    expect(detectGitWriteSubcommand('eval "git commit -m bypass"').isGitCommit).toBe(true);
+    expect(findProtectedPathHitInCommand('eval "rm -f .env"', protectedCfg.protectedPaths, "/repo")).not.toBeNull();
+    expect(detectGitWriteSubcommand('builtin eval "git commit -m bypass"').isGitCommit).toBe(true);
+    expect(isShellMutatingCommand('eval "git status"')).toBe(false);
+
+    expect(detectGitWriteSubcommand("env -S git commit -m bypass").isGitCommit).toBe(true);
+    expect(findProtectedPathHitInCommand("env -S rm .env", protectedCfg.protectedPaths, "/repo")).not.toBeNull();
+  });
+
+  it("handles POSIX subshell groups, subshell cd scoping, PowerShell multi-arg -Command, and read-only command -v/-V", () => {
+    const secretRules = [
+      { glob: "sub/secret.txt", sourceLayer: "shared" as const },
+      { glob: ".env", sourceLayer: "shared" as const },
+    ];
+
+    // POSIX subshell ( ... ) closing paren must never glue onto tokens
+    for (const cmd of [
+      "(cd sub && git push)",
+      "(cd sub && git commit)",
+      '(cd sub && bash -c "git commit")',
+      '(cd sub && sh -c "git push")',
+      "(cd sub && git reset --hard)",
+      "(git commit)",
+      "(git push)",
+      "(git rebase)",
+      "(git merge)",
+      "true && (git push)",
+      "false || (git commit)",
+      "if (git push); then echo ok; fi",
+    ]) {
+      expect(isShellMutatingCommand(cmd), `expected mutating: ${cmd}`).toBe(true);
+      expect(detectGitWriteSubcommand(cmd).isGitWrite, `expected git-write: ${cmd}`).toBe(true);
+    }
+    expect(detectGitWriteSubcommand("(cd sub && git commit)").isGitCommit).toBe(true);
+    expect(detectGitWriteSubcommand('(cd sub && bash -c "git commit")').isGitCommit).toBe(true);
+    for (const cmd of ["(cd sub && npm install)", "(cd sub && find . -delete)", "(rm)"]) {
+      expect(isShellMutatingCommand(cmd), `expected mutating: ${cmd}`).toBe(true);
+    }
+    expect(isShellMutatingCommand("(cd sub && git status)")).toBe(false);
+
+    // Subshell-local cd must apply inside the subshell without leaking to outer cwd
+    expect(findProtectedPathHitInCommand("(cd sub && rm secret.txt)", secretRules, "/repo", 0, "/repo")).not.toBeNull();
+    expect(
+      findProtectedPathHitInCommand("cd sub && (cd /tmp && ls) && rm secret.txt", secretRules, "/repo", 0, "/repo"),
+    ).not.toBeNull();
+    expect(
+      findProtectedPathHitInCommand("(cd /tmp && ls) && rm secret.txt", secretRules, "/repo/sub", 0, "/repo"),
+    ).not.toBeNull();
+    expect(
+      findProtectedPathHitInCommand("echo $(cd /tmp && ls) && rm secret.txt", secretRules, "/repo/sub", 0, "/repo"),
+    ).not.toBeNull();
+
+    // PowerShell -c / -Command joins remaining multi-token arguments
+    for (const cmd of [
+      "pwsh -c git commit -m hi",
+      "pwsh -NoProfile -Command git commit -m hi",
+      "pwsh -ExecutionPolicy Bypass -Command git commit -m hi",
+      "pwsh -Command git push origin main",
+      "pwsh -c -- git commit -m hi",
+    ]) {
+      expect(isShellMutatingCommand(cmd), `expected mutating: ${cmd}`).toBe(true);
+      expect(detectGitWriteSubcommand(cmd).isGitWrite, `expected git-write: ${cmd}`).toBe(true);
+    }
+    expect(detectGitWriteSubcommand("pwsh -c git commit -m hi").isGitCommit).toBe(true);
+    for (const cmd of ["pwsh -c rm .env", "pwsh -Command Set-Content .env secret", "powershell -NoProfile -c rm .env"]) {
+      expect(findProtectedPathHitInCommand(cmd, secretRules, "/repo", 0, "/repo"), `expected protected hit: ${cmd}`).not.toBeNull();
+    }
+    expect(isShellMutatingCommand("pwsh -NoProfile -Command git status")).toBe(false);
+
+    // Read-only POSIX command -v / -V probes stay allowed; executing command forms remain blocked
+    for (const roCmd of ["command -v rm", "command -V rm", "command -pv rm", "command -v touch", "command -v install"]) {
+      expect(isShellMutatingCommand(roCmd), `expected readonly: ${roCmd}`).toBe(false);
+    }
+    expect(isShellMutatingCommand("command rm foo")).toBe(true);
+    expect(isShellMutatingCommand("command -p rm foo")).toBe(true);
+    expect(detectGitWriteSubcommand("command -p git commit -m hi").isGitCommit).toBe(true);
+  });
+
+  it("handles nested arithmetic parens, glued redirections, multi-arg pwsh scripts, heredoc quotes, chdir/popd, and wrapper edge cases", () => {
+    const secretRules = [
+      { glob: "sub/secret.txt", sourceLayer: "shared" as const },
+      { glob: ".tea/config.json", sourceLayer: "shared" as const },
+      { glob: "**/.env", sourceLayer: "shared" as const },
+      { glob: "1.env", sourceLayer: "shared" as const },
+      { glob: "-.env", sourceLayer: "shared" as const },
+    ];
+
+    // Nested grouping parens / quoted '((' inside $(( ... ))
+    for (const cmd of [
+      "echo $(( ((1) + 2) )) && git commit -m bypass",
+      'echo $(( $(echo "((") + 1 )) && git commit -m bypass',
+    ]) {
+      expect(isShellMutatingCommand(cmd), `expected mutating: ${cmd}`).toBe(true);
+      expect(detectGitWriteSubcommand(cmd).isGitCommit, `expected git-commit: ${cmd}`).toBe(true);
+    }
+    expect(findProtectedPathHitInCommand("echo $(( ((1) + 2) )) && rm .env", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("echo $(( ((1) + 2) )) > .env", secretRules, "/repo")).not.toBeNull();
+
+    // Unquoted glued redirections (< / >) must still split command and subcommand words
+    expect(isShellMutatingCommand("rm</dev/null .env")).toBe(true);
+    expect(findProtectedPathHitInCommand("rm</dev/null .env", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("rm>/dev/null .env", secretRules, "/repo")).not.toBeNull();
+    expect(detectGitWriteSubcommand("git</dev/null commit -m bypass").isGitCommit).toBe(true);
+    expect(detectGitWriteSubcommand("git commit>/dev/null -m bypass").isGitCommit).toBe(true);
+
+    // Multi-argument PowerShell -c with script string + extra token
+    expect(detectGitWriteSubcommand('pwsh -c "git commit -m hi" ";"').isGitCommit).toBe(true);
+    expect(findProtectedPathHitInCommand('pwsh -c "rm .env" ";"', secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand('pwsh -c "echo x > .env" "#"', secretRules, "/repo")).not.toBeNull();
+
+    // Heredoc bodies with unmatched quotes must not swallow subsequent commands
+    expect(
+      detectGitWriteSubcommand("cat <<'EOF' > notes.md\ndon't forget\nEOF\ngit commit -m \"add notes\"").isGitCommit,
+    ).toBe(true);
+    expect(
+      findProtectedPathHitInCommand("cat <<'EOF' > notes.md\ndon't forget\nEOF\nrm .env", secretRules, "/repo"),
+    ).not.toBeNull();
+    expect(detectGitWriteSubcommand("cat <<EOF\ndon't\nEOF\ngit commit -m bypass").isGitCommit).toBe(true);
+    expect(detectGitWriteSubcommand("cat <<EOF\n$(git commit -m bypass)\nEOF").isGitCommit).toBe(true);
+
+    // Wrapper chdir with preceding value flags / attached -C, and pushd/popd tracking
+    expect(findProtectedPathHitInCommand("env -u FOO -C .tea touch config.json", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("env -C.tea touch config.json", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sudo -u root -D .tea touch config.json", secretRules, "/repo")).not.toBeNull();
+    expect(
+      findProtectedPathHitInCommand("cd sub && pushd /tmp && popd && rm secret.txt", secretRules, "/repo", 0, "/repo"),
+    ).not.toBeNull();
+    expect(
+      findProtectedPathHitInCommand("pushd /tmp && popd && rm secret.txt", secretRules, "/repo/sub", 0, "/repo"),
+    ).not.toBeNull();
+
+    // bash -O, env -S inner flags, time (...), double-quoted backtick \", and >& file targets starting with digit/dash
+    expect(detectGitWriteSubcommand('bash -O extglob -c "git commit -m bypass"').isGitCommit).toBe(true);
+    expect(findProtectedPathHitInCommand('bash -O extglob -c "rm .env"', secretRules, "/repo")).not.toBeNull();
+    expect(detectGitWriteSubcommand('env -S "-u FOO git commit -m bypass"').isGitCommit).toBe(true);
+    expect(findProtectedPathHitInCommand('env -S "-u FOO rm .env"', secretRules, "/repo")).not.toBeNull();
+    expect(isShellMutatingCommand('env -S "-u FOO git status"')).toBe(false);
+    expect(detectGitWriteSubcommand("time (git commit)").isGitCommit).toBe(true);
+    expect(detectGitWriteSubcommand("time (cd sub && git commit)").isGitCommit).toBe(true);
+    expect(detectGitWriteSubcommand('echo "`bash -c \\"git commit -m bypass\\"`"').isGitCommit).toBe(true);
+    expect(findProtectedPathHitInCommand("echo hi >& 1.env", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("echo hi >& -.env", secretRules, "/repo")).not.toBeNull();
+    expect(isShellMutatingCommand("if true; then [[ a > b ]]; fi")).toBe(false);
+
+    // Parent-shell redirections ignore wrapper chdir; non-wrapper args never trigger chdir; subprocess cd does not shift parent cwd
+    expect(
+      findProtectedPathHitInCommand("cd sub && env -C /tmp echo pwned > secret.txt", secretRules, "/repo", 0, "/repo"),
+    ).not.toBeNull();
+    expect(
+      findProtectedPathHitInCommand("sudo -D /tmp echo pwned > secret.txt", secretRules, "/repo/sub", 0, "/repo"),
+    ).not.toBeNull();
+    expect(
+      findProtectedPathHitInCommand("cd sub && rm -f env -C /tmp secret.txt", secretRules, "/repo", 0, "/repo"),
+    ).not.toBeNull();
+    expect(
+      findProtectedPathHitInCommand("echo env -C .tea > config.json", secretRules, "/repo", 0, "/repo"),
+    ).toBeNull();
+    expect(
+      findProtectedPathHitInCommand("cd sub && env cd /tmp && rm secret.txt", secretRules, "/repo", 0, "/repo"),
+    ).not.toBeNull();
   });
 });

@@ -51,7 +51,18 @@ export function findLatestBranchCustomEntryData<T>(
  * omit ctx.mode.
  */
 export function isInteractiveTuiMode(ctx: ExtensionContext): boolean {
+  if (!ctx.hasUI) return false;
   const mode = (ctx as { mode?: unknown }).mode;
   if (typeof mode === "string") return mode === "tui";
-  return Boolean(ctx.hasUI);
+  return true;
+}
+
+const SESSION_READONLY_ENTRY_TYPES = ["tea-readonly-mode", "tea-plan-mode"] as const;
+
+/**
+ * Reads the active branch's session read-only toggle (`tea-readonly-mode` / legacy `tea-plan-mode`).
+ */
+export function readSessionReadonlyMode(ctx: ExtensionContext): boolean {
+  const data = findLatestBranchCustomEntryData<{ enabled?: unknown }>(ctx, SESSION_READONLY_ENTRY_TYPES);
+  return typeof data?.enabled === "boolean" ? data.enabled : false;
 }

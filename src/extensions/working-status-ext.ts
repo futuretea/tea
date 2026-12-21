@@ -14,6 +14,7 @@ import {
   parseTurnTimingData,
 } from "../core/tui/turn-telemetry.js";
 import { TurnTelemetryTracker, hasAssistantDeltaContent } from "../core/tui/turn-telemetry-tracker.js";
+import { isInteractiveTuiMode } from "./session/branch-state.js";
 
 export {
   type TeaTurnTimingData,
@@ -150,7 +151,7 @@ export function formatWorkingStatusMessage(snapshot: WorkingStatusSnapshot): str
 }
 
 function applyWorkingMessage(state: WorkingControllerState, ctx: ExtensionContext | null, now: () => number): void {
-  if (!ctx?.hasUI || typeof ctx.ui.setWorkingMessage !== "function") return;
+  if (!ctx || !isInteractiveTuiMode(ctx) || typeof ctx.ui.setWorkingMessage !== "function") return;
   const startedAt = state.telemetry.getStartedAt();
   const elapsedMs = startedAt !== null ? Math.max(0, now() - startedAt) : 0;
   const nextMessage = formatWorkingStatusMessage({
@@ -213,7 +214,7 @@ function recordTurnTiming(
   const messages = (event as { messages?: unknown } | undefined)?.messages;
   const outcome = detectTurnOutcome(messages);
   const prefixDrift = state.prefixMonitor.commitTurnEnd(outcome === "completed");
-  if (!state.telemetry.isActive() || !ctx.hasUI) return;
+  if (!state.telemetry.isActive() || !isInteractiveTuiMode(ctx)) return;
   const timingData = state.telemetry.finish(now(), outcome, messages);
   if (!timingData) return;
   pi.appendEntry(TURN_TIMING_ENTRY_TYPE, prefixDrift ? { ...timingData, prefixDrift } : timingData);
@@ -275,8 +276,10 @@ export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => numb
     state.phase = "starting";
     state.telemetry.startTurn(now());
     state.activeTools.clear();
-    applyWorkingMessage(state, ctx, now);
-    ensureWorkingTicker(state, now);
+    if (isInteractiveTuiMode(ctx)) {
+      applyWorkingMessage(state, ctx, now);
+      ensureWorkingTicker(state, now);
+    }
   });
 
   pi.on("turn_end", () => state.telemetry.onStepEnd());
@@ -298,8 +301,10 @@ export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => numb
     state.telemetry.onToolStart(now());
     state.phase = "tool";
     state.activeTools.set(event.toolCallId, formatToolWorkingLabel(event.toolName, event.args));
-    applyWorkingMessage(state, ctx, now);
-    ensureWorkingTicker(state, now);
+    if (isInteractiveTuiMode(ctx)) {
+      applyWorkingMessage(state, ctx, now);
+      ensureWorkingTicker(state, now);
+    }
   });
 
   pi.on("tool_execution_end", (event, ctx) => {

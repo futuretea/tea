@@ -206,7 +206,10 @@ function probeBundledTools(cwd: string, env: NodeJS.ProcessEnv): DoctorReport["b
   return { teaMcp: probe("tea-mcp"), teaGuard: probe("tea-guard"), teaWorkflow: probe("tea-workflow") };
 }
 
-export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.env): DoctorReport {
+function buildDoctorReportInternal(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): { report: DoctorReport; teaHome: string; subagents: ReturnType<typeof resolveEffectiveConfig>["effective"]["subagents"] } {
   const teaHome = resolveTeaHome(env);
   const nodeVersion = process.versions.node;
   const nodeOk = isVersionAtLeast(nodeVersion, [22, 19, 0]);
@@ -234,7 +237,7 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
     subagentModelChecks: [],
   });
 
-  return {
+  const report: DoctorReport = {
     ok: blockingIssues.length === 0,
     blockingIssues,
     node: { version: nodeVersion, ok: nodeOk },
@@ -278,13 +281,16 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
       corrupt: ledgerInfo.corrupt,
     },
   };
+  return { report, teaHome, subagents: effective.subagents };
+}
+
+export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.env): DoctorReport {
+  return buildDoctorReportInternal(cwd, env).report;
 }
 
 export async function buildDoctorReportAsync(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<DoctorReport> {
-  const report = buildDoctorReport(cwd, env);
-  const teaHome = resolveTeaHome(env);
-  const { effective } = resolveEffectiveConfig(teaHome, cwd, env);
-  const subagentModelChecks = await checkConfiguredSubagentModels(teaHome, effective.subagents);
+  const { report, teaHome, subagents } = buildDoctorReportInternal(cwd, env);
+  const subagentModelChecks = await checkConfiguredSubagentModels(teaHome, subagents);
   const blockingIssues = collectBlockingIssues({
     nodeOk: report.node.ok,
     piOk: report.pi.ok,

@@ -381,4 +381,104 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     expect(mock.getEditorText()).toBe("/tasks run ");
     await waitFor(() => manager.runningCount() === 0);
   });
+
+  it("enforces protectWorkflowState on target cwd and covers background_task list/logs/stop and /tasks subcommands", async () => {
+    const cwd = makeTempDir("tea-bg-subcmds-");
+    const wfRunDir = join(cwd, ".tea-workflow", "runs", "r1");
+    mkdirSync(wfRunDir, { recursive: true });
+    writeFileSync(join(wfRunDir, "run.json"), JSON.stringify({ schema: "twl.run.v1", run_id: "r1" }), "utf8");
+    const teaHome = makeTempDir("tea-home-subcmds-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const manager = createTestManager();
+    const { tools, commands, handlers } = createExtensionHarness(manager, env);
+    const tool = tools.get(BG_TASK_TOOL_NAME)!;
+    const tasksCmd = commands.get("tasks")!;
+    const toolCallHandlers = handlers.get("tool_call") ?? [];
+
+    const runToolCallHook = (input: Record<string, unknown>, ctx: ExtensionContext) => {
+      for (const fn of toolCallHandlers) {
+        const res = fn({ toolName: BG_TASK_TOOL_NAME, input }, ctx);
+        if (res) return res as { block?: boolean; terminate?: boolean; reason?: string };
+      }
+      return undefined;
+    };
+
+    const tuiMock = createMockCtx({ cwd });
+    // 1. protectWorkflowState blocks mutating command targeting workflow run dir cwd
+    expect(
+      runToolCallHook({ action: "start", command: "touch marker", cwd: ".tea-workflow/runs/r1" }, tuiMock.ctx),
+    ).toMatchObject({ block: true, terminate: true });
+    await expect(
+      tool.execute("wf-1", { action: "start", command: "touch marker", cwd: ".tea-workflow/runs/r1" }, undefined, undefined, tuiMock.ctx),
+    ).rejects.toThrow(/protected|workflow/i);
+
+    // 2. background_task list (empty), error paths for missing/unknown id
+    const emptyList = await tool.execute("l0", { action: "list" }, undefined, undefined, tuiMock.ctx);
+    expect(emptyList.content[0].text).toContain("No managed background tasks");
+    await expect(tool.execute("e1", { action: "logs" }, undefined, undefined, tuiMock.ctx)).rejects.toThrow(/"id" is required/);
+    await expect(tool.execute("e2", { action: "logs", id: "bg-999" }, undefined, undefined, tuiMock.ctx)).rejects.toThrow(/Unknown background task/);
+    await expect(tool.execute("e3", { action: "stop", id: "bg-999" }, undefined, undefined, tuiMock.ctx)).rejects.toThrow(/Unknown background task/);
+
+    // 3. start, list, logs (with tail), stop (running + already stopped)
+    const started = await tool.execute(
+      "s1",
+      {
+        action: "start",
+        command: `${JSON.stringify(process.execPath)} -e "console.log('line-1'); console.log('line-2'); console.log('line-3'); setInterval(() => {}, 1000);"`,
+        label: "dev-srv",
+      },
+      undefined,
+      undefined,
+      tuiMock.ctx,
+    );
+    const id = started.details.task.id as string;
+    await waitFor(() => (manager.getLogs(id)?.lines.length ?? 0) >= 3);
+
+    const listed = await tool.execute("l1", { action: "list" }, undefined, undefined, tuiMock.ctx);
+    expect(listed.content[0].text).toContain(id);
+    expect(listed.content[0].text).toContain("dev-srv");
+
+    const logsRes = await tool.execute("g1", { action: "logs", id, tail: 2 }, undefined, undefined, tuiMock.ctx);
+    expect(logsRes.details.returnedLines).toBe(2);
+    expect(logsRes.content[0].text).toContain("line-2");
+    expect(logsRes.content[0].text).toContain("line-3");
+
+    const stopRes = await tool.execute("x1", { action: "stop", id }, undefined, undefined, tuiMock.ctx);
+    expect(stopRes.details.stopped).toBe(true);
+    await waitFor(() => manager.get(id)?.status === "stopped");
+
+    const stopAgain = await tool.execute("x2", { action: "stop", id }, undefined, undefined, tuiMock.ctx);
+    expect(stopAgain.details.stopped).toBe(false);
+    expect(stopAgain.content[0].text).toContain("already stopped");
+
+    // 4. /tasks slash subcommands: run (blocked + valid), list, logs (non-TUI fallback), stop all, clear
+    tuiMock.notifications.length = 0;
+    await tasksCmd.handler('run git commit -m "blocked"', tuiMock.ctx);
+    expect(tuiMock.notifications.some((n) => n.level === "error" && /git commit/i.test(n.text))).toBe(true);
+
+    await tasksCmd.handler(
+      `run ${JSON.stringify(process.execPath)} -e "console.log('slash-started'); setInterval(() => {}, 1000);"`,
+      tuiMock.ctx,
+    );
+    await waitFor(() => manager.runningCount() === 1);
+    const slashTaskId = manager.list().find((t) => t.status === "running")!.id;
+    await waitFor(() => (manager.getLogs(slashTaskId)?.lines.length ?? 0) >= 1);
+
+    tuiMock.notifications.length = 0;
+    await tasksCmd.handler("list", tuiMock.ctx);
+    expect(tuiMock.notifications.some((n) => n.text.includes(slashTaskId))).toBe(true);
+
+    // Non-TUI /tasks logs falls back to plain notification text
+    const nonTuiMock = createMockCtx({ cwd, mode: "print" });
+    await tasksCmd.handler(`logs ${slashTaskId}`, nonTuiMock.ctx);
+    expect(nonTuiMock.notifications.some((n) => n.text.includes("slash-started"))).toBe(true);
+
+    await tasksCmd.handler("stop all", tuiMock.ctx);
+    await waitFor(() => manager.runningCount() === 0);
+
+    tuiMock.notifications.length = 0;
+    await tasksCmd.handler("clear", tuiMock.ctx);
+    expect(tuiMock.notifications.some((n) => /Cleared \d+ completed/.test(n.text))).toBe(true);
+    expect(manager.list()).toEqual([]);
+  });
 });

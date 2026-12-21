@@ -44,7 +44,7 @@ export function isValidClockTimestamp(val: unknown): val is number {
   return typeof val === "number" && Number.isFinite(val) && val > 0 && Math.abs(val) <= MAX_JS_DATE_MS;
 }
 
-function clipAnsi(text: string, maxWidth: number, ellipsis = "…"): string {
+export function truncateAnsiToWidth(text: string, maxWidth: number, ellipsis = "…"): string {
   if (maxWidth <= 0) return "";
   if (visibleWidth(text) <= maxWidth) return text;
   if (visibleWidth(ellipsis) > maxWidth) return "";
@@ -257,7 +257,7 @@ function joinFittedSegments(prefix: string, segments: readonly string[], sep: st
     out = used === 0 ? seg : `${out}${sep}${seg}`;
     used = nextW;
   }
-  return clipAnsi(out, maxWidth);
+  return truncateAnsiToWidth(out, maxWidth);
 }
 
 function formatOutcomeLead(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme, minClockWidth: number): string {

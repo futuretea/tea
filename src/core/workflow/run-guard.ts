@@ -3,21 +3,26 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { minimatch } from "minimatch";
 import type { ProtectedPathRule } from "../config-schema.js";
 import {
-  canonicalizePathBestEffort,
-  extractGitSubcommand,
+  applyCdSegment,
+  cleanCandidateToken,
+  collectWriterPathCandidates,
+  extractFindExecCommands,
   extractNestedShellCommand,
   extractRedirectionTargets,
+  extractWrapperChdir,
+  parseCommandHead,
+  splitShellSteps,
+} from "../guard/shell-parser.js";
+import {
+  canonicalizePathBestEffort,
+  isDirectoryMutatorHead,
   isProtectedSegmentWriter,
   matchesProtectedPath,
-  parseCommandHead,
-  splitShellSegments,
-  tokenizeSegment,
 } from "../protected-paths.js";
 
 const MAX_VERIFY_FILE_BYTES = 4 * 1024 * 1024;
 const TWL_RUN_SCHEMA = "twl.run.v1";
 const WORKFLOW_STATE_BASENAMES = new Set(["run.json", ".run.lock"]);
-const DIR_MUTATOR_BINS = new Set(["rm", "mv", "remove-item", "move-item"]);
 
 const DEFAULT_WORKFLOW_STATE_RULES: readonly ProtectedPathRule[] = [
   {
@@ -51,21 +56,6 @@ interface TrackedWorkflowTargets {
 
 function toPosix(p: string): string {
   return p.replace(/\\/g, "/");
-}
-
-function stripUnbalancedClosingGroup(text: string): string {
-  let out = text;
-  while (out.endsWith(")") && (out.match(/\)/g)?.length ?? 0) > (out.match(/\(/g)?.length ?? 0)) {
-    out = out.slice(0, -1);
-  }
-  while (out.endsWith("}") && (out.match(/\}/g)?.length ?? 0) > (out.match(/\{/g)?.length ?? 0)) {
-    out = out.slice(0, -1);
-  }
-  return out;
-}
-
-function cleanCandidateToken(raw: string): string {
-  return stripUnbalancedClosingGroup(raw.trim().replace(/^["']|["']$/g, ""));
 }
 
 function hasGlobMeta(raw: string): boolean {
@@ -233,90 +223,6 @@ function isProtectedWorkflowTarget(
   return false;
 }
 
-function isDirectoryMutatorHead(head: { bin: string; args: string[] }): boolean {
-  if (DIR_MUTATOR_BINS.has(head.bin)) return true;
-  if (head.bin === "find") return head.args.includes("-delete");
-  if (head.bin === "git") {
-    const sub = extractGitSubcommand(head.args)?.subcommand;
-    return sub === "rm" || sub === "mv";
-  }
-  return false;
-}
-
-function extractInlineQuotedStrings(token: string, out: Set<string>): void {
-  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(token)) !== null) {
-    const inner = match[1] ?? match[2] ?? "";
-    if (inner) out.add(inner);
-  }
-}
-
-function collectWriterPathCandidates(segment: string): string[] {
-  const out = new Set<string>();
-  const addWithEqSplit = (val: string) => {
-    const cleaned = cleanCandidateToken(val);
-    if (!cleaned) return;
-    out.add(cleaned);
-    const eqIdx = cleaned.indexOf("=");
-    if (eqIdx >= 0 && eqIdx < cleaned.length - 1) out.add(cleaned.slice(eqIdx + 1));
-  };
-
-  for (const token of tokenizeSegment(segment)) {
-    if (!token) continue;
-    addWithEqSplit(token);
-    extractInlineQuotedStrings(token, out);
-  }
-  for (const raw of segment.match(/[^\s"'`(),;]+/g) ?? []) {
-    addWithEqSplit(raw);
-  }
-  return [...out];
-}
-
-function resolveChdirValue(dirVal: string, baseCwd: string): { cwd: string; dynamic: boolean } {
-  if (!dirVal || dirVal.startsWith("~") || /[$`]/.test(dirVal)) return { cwd: baseCwd, dynamic: true };
-  return { cwd: isAbsolute(dirVal) ? resolve(dirVal) : resolve(baseCwd, dirVal), dynamic: false };
-}
-
-function scanWrapperChdirArg(tokens: readonly string[], start: number, chdirFlag: string): string | undefined {
-  for (let j = start; j < tokens.length; j += 1) {
-    const arg = tokens[j] ?? "";
-    if (arg === "--") break;
-    if ((arg === chdirFlag || arg === "--chdir") && tokens[j + 1]) return tokens[j + 1];
-    if (arg.startsWith("--chdir=")) return arg.slice("--chdir=".length);
-    if (!arg.startsWith("-") && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) break;
-  }
-  return undefined;
-}
-
-function extractWrapperChdir(segment: string, baseCwd: string): { cwd: string; dynamic: boolean } {
-  const tokens = tokenizeSegment(segment);
-  for (let i = 0; i < tokens.length; i += 1) {
-    const base = basename((tokens[i] ?? "").replace(/^[({]+/, "")).toLowerCase();
-    if (base !== "env" && base !== "sudo") continue;
-    const found = scanWrapperChdirArg(tokens, i + 1, base === "env" ? "-C" : "-D");
-    if (found !== undefined) return resolveChdirValue(found, baseCwd);
-  }
-  return { cwd: baseCwd, dynamic: false };
-}
-
-function applyCdSegment(
-  head: { bin: string; args: string[] },
-  currentCwd: string,
-): { cwd: string; dynamic: boolean } | null {
-  if (head.bin !== "cd" && head.bin !== "pushd") return null;
-  let target: string | undefined;
-  let stopFlags = false;
-  for (const arg of head.args) {
-    if (!stopFlags && arg === "--") { stopFlags = true; continue; }
-    if (!stopFlags && arg.startsWith("-") && arg !== "-") continue;
-    target = cleanCandidateToken(arg);
-    break;
-  }
-  if (!target || target === "-") return { cwd: currentCwd, dynamic: true };
-  return resolveChdirValue(target, currentCwd);
-}
-
 function findSegmentRedirectionHit(
   segment: string,
   tracked: TrackedWorkflowTargets,
@@ -349,6 +255,29 @@ function findSegmentWriterHit(
   return null;
 }
 
+function findProtectedWorkflowHitInSegment(
+  segment: string,
+  tracked: TrackedWorkflowTargets,
+  segCwd: string,
+  depth: number,
+  segDynamic: boolean,
+): { hit: string | null; head: { bin: string; args: string[]; wrappedInSubprocess?: boolean } | null } {
+  const head = parseCommandHead(segment);
+  if (!head) return { hit: null, head: null };
+
+  const nested = extractNestedShellCommand(head.bin, head.args);
+  if (nested) {
+    return { hit: findProtectedWorkflowHitInCommand(nested, tracked, segCwd, depth + 1, segDynamic), head };
+  }
+  if (head.bin === "find") {
+    for (const execCmd of extractFindExecCommands(head.args)) {
+      const execHit = findProtectedWorkflowHitInCommand(execCmd, tracked, segCwd, depth + 1, segDynamic);
+      if (execHit) return { hit: execHit, head };
+    }
+  }
+  return { hit: findSegmentWriterHit(segment, head, tracked, segCwd, segDynamic), head };
+}
+
 function findProtectedWorkflowHitInCommand(
   command: string,
   tracked: TrackedWorkflowTargets,
@@ -359,32 +288,29 @@ function findProtectedWorkflowHitInCommand(
   if (depth > 3) return "<nested-shell-depth-limit>";
   let currentCwd = initialCwd ?? process.cwd();
   let dynamicCwd = inheritedDynamicCwd;
+  const dirStack: string[] = [];
 
-  for (const segment of splitShellSegments(command)) {
-    const chdir = extractWrapperChdir(segment, currentCwd);
-    const segDynamic = dynamicCwd || chdir.dynamic;
-    const redirHit = findSegmentRedirectionHit(segment, tracked, chdir.cwd, segDynamic);
+  for (const step of splitShellSteps(command)) {
+    if (step.kind === "subshell") {
+      const subHit = findProtectedWorkflowHitInCommand(step.raw, tracked, currentCwd, depth + 1, dynamicCwd);
+      if (subHit) return subHit;
+      continue;
+    }
+    const redirHit = findSegmentRedirectionHit(step.text, tracked, currentCwd, dynamicCwd);
     if (redirHit) return redirHit;
 
-    const head = parseCommandHead(segment);
-    if (!head) continue;
+    const chdir = extractWrapperChdir(step.text, currentCwd);
+    const segDynamic = dynamicCwd || chdir.dynamic;
+    const { hit, head } = findProtectedWorkflowHitInSegment(step.text, tracked, chdir.cwd, depth, segDynamic);
+    if (hit) return hit;
 
-    const cdUpdate = applyCdSegment(head, currentCwd);
-    if (cdUpdate) {
-      currentCwd = cdUpdate.cwd;
-      dynamicCwd = dynamicCwd || cdUpdate.dynamic;
-      continue;
+    if (head) {
+      const cdUpdate = applyCdSegment(head, currentCwd, dirStack);
+      if (cdUpdate) {
+        currentCwd = cdUpdate.cwd;
+        dynamicCwd = dynamicCwd || cdUpdate.dynamic;
+      }
     }
-
-    const nested = extractNestedShellCommand(head.bin, head.args);
-    if (nested) {
-      const nestedHit = findProtectedWorkflowHitInCommand(nested, tracked, chdir.cwd, depth + 1, segDynamic);
-      if (nestedHit) return nestedHit;
-      continue;
-    }
-
-    const writerHit = findSegmentWriterHit(segment, head, tracked, chdir.cwd, segDynamic);
-    if (writerHit) return writerHit;
   }
   return null;
 }

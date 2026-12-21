@@ -475,12 +475,6 @@ export class ToolTimelineGroupTracker {
     return members.length === 0 || members[members.length - 1]?.id === id;
   }
 
-  isGroupExpanded(id: string): boolean {
-    const node = this.byId.get(id);
-    if (!node) return false;
-    return this.getGroupMembers(node.groupId).some((n) => n.expanded);
-  }
-
   private updateExistingNode(
     existing: ToolGroupNode,
     input: {

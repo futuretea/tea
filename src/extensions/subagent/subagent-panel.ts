@@ -232,7 +232,7 @@ function applyDashboardAction(
     return;
   }
   if (action.kind === "prefill_model") {
-    ctx.ui.setEditorText(action.role ? `/subagent-model ${action.role} ` : "/subagent-model ");
+    ctx.ui.setEditorText(action.role ? `/subagent-model @${action.role} ` : "/subagent-model ");
     return;
   }
   if (action.kind === "stop_bg") {

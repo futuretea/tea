@@ -2,16 +2,33 @@ import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { minimatch } from "minimatch";
 import type { ProtectedPathRule } from "./config-layers.js";
+import {
+  COMMAND_WRAPPER_BINS,
+  GIT_GLOBAL_VALUE_FLAGS,
+  applyCdSegment,
+  collectWriterPathCandidates,
+  extractFindExecCommands,
+  extractGitSubcommand,
+  extractNestedShellCommand,
+  extractRedirectionTargets,
+  extractWrapperChdir,
+  parseCommandHead,
+  splitShellSegments,
+  splitShellSteps,
+  tokenizeSegment,
+} from "./guard/shell-parser.js";
 
-export const GIT_GLOBAL_VALUE_FLAGS = new Set([
-  "-C",
-  "-c",
-  "--git-dir",
-  "--work-tree",
-  "--namespace",
-  "--super-prefix",
-  "--config-env",
-]);
+export {
+  COMMAND_WRAPPER_BINS,
+  GIT_GLOBAL_VALUE_FLAGS,
+  extractFindExecCommands,
+  extractGitSubcommand,
+  extractNestedShellCommand,
+  extractRedirectionTargets,
+  parseCommandHead,
+  splitShellSegments,
+  tokenizeSegment,
+};
 
 const DIRECT_WRITER_BINS = new Set([
   "rm",
@@ -32,245 +49,13 @@ const DIRECT_WRITER_BINS = new Set([
   "copy-item",
 ]);
 
-export const COMMAND_WRAPPER_BINS = new Set(["env", "command", "sudo", "exec", "nohup", "nice", "time", "timeout"]);
-const SHELL_RUNNER_BINS = new Set(["sh", "bash", "zsh", "dash", "ksh", "pwsh", "powershell"]);
-const POSIX_SHELL_VALUE_FLAGS = new Set(["-o", "+o", "--rcfile", "--init-file"]);
-
-const WRAPPER_VALUE_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ["sudo", new Set(["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U", "--user", "--group", "--chdir", "--prompt"])],
-  ["env", new Set(["-u", "-C", "--unset", "--chdir"])],
-  ["nice", new Set(["-n", "--adjustment"])],
-  ["exec", new Set(["-a"])],
-  ["timeout", new Set(["-k", "-s", "--kill-after", "--signal"])],
-]);
+const DIR_MUTATOR_BINS = new Set(["rm", "rmdir", "mv", "remove-item", "move-item"]);
 
 const NESTED_DEPTH_FAIL_CLOSED_RULE: ProtectedPathRule = {
   glob: "<nested-shell-depth-limit>",
   reason: "Nested shell depth limit exceeded while protectedPaths are active.",
   sourceLayer: "default",
 };
-
-function readQuotedRedirToken(segment: string, start: number, quote: string): { target: string; nextIdx: number } {
-  let out = "";
-  let j = start + 1;
-  while (j < segment.length && segment[j] !== quote) {
-    if (quote === '"' && segment[j] === "\\" && j + 1 < segment.length) j += 1;
-    out += segment[j] ?? "";
-    j += 1;
-  }
-  return { target: out, nextIdx: segment[j] === quote ? j + 1 : j };
-}
-
-function readRedirToken(segment: string, start: number): { target: string; nextIdx: number } {
-  let j = start;
-  while (j < segment.length && (segment[j] === " " || segment[j] === "\t")) j += 1;
-  const first = segment[j] ?? "";
-  if (!first) return { target: "", nextIdx: j };
-  if (first === "'" || first === '"') return readQuotedRedirToken(segment, j, first);
-
-  let out = "";
-  while (j < segment.length && !/[\s"'`;&|<>)}]/.test(segment[j] ?? "")) {
-    out += segment[j] ?? "";
-    j += 1;
-  }
-  return { target: out, nextIdx: j };
-}
-
-function consumeRedirOperator(segment: string, gtIndex: number): number | null {
-  const next = segment[gtIndex + 1] ?? "";
-  if (next === ">" || next === "|") return gtIndex + 2;
-  if (next === "&") {
-    const afterAmp = segment.slice(gtIndex + 2).trimStart();
-    return /^(?:\d|-)/.test(afterAmp) ? null : gtIndex + 2;
-  }
-  return gtIndex + 1;
-}
-
-interface RedirScanState {
-  quote: "'" | '"' | null;
-  escaped: boolean;
-}
-
-function advanceRedirScanMeta(ch: string, state: RedirScanState): boolean {
-  if (state.escaped) { state.escaped = false; return true; }
-  if (ch === "\\" && state.quote !== "'") { state.escaped = true; return true; }
-  if (state.quote) { if (ch === state.quote) state.quote = null; return true; }
-  if (ch === "'" || ch === '"') { state.quote = ch; return true; }
-  return false;
-}
-
-function isClosingDoubleBracketAt(text: string, i: number): boolean {
-  if (text[i] !== "]" || text[i + 1] !== "]") return false;
-  const prev = text[i - 1] ?? "";
-  const after = text[i + 2] ?? "";
-  return /\s/.test(prev) && (!after || /[\s;&|<>#)]/.test(after));
-}
-
-function stripLeadingDoubleBracketBody(segment: string): string {
-  const trimmed = segment.trimStart();
-  if (!/^(\[\[)(?:\s|$)/.test(trimmed)) return segment;
-
-  const state: RedirScanState = { quote: null, escaped: false };
-  for (let i = 2; i < trimmed.length; i += 1) {
-    if (advanceRedirScanMeta(trimmed[i] ?? "", state)) continue;
-    if (isClosingDoubleBracketAt(trimmed, i)) {
-      return trimmed.slice(i + 2);
-    }
-  }
-  return segment;
-}
-
-export function extractRedirectionTargets(segment: string): string[] {
-  const scannable = stripLeadingDoubleBracketBody(segment);
-  const targets: string[] = [];
-  const state: RedirScanState = { quote: null, escaped: false };
-
-  for (let i = 0; i < scannable.length; i += 1) {
-    const ch = scannable[i] ?? "";
-    if (advanceRedirScanMeta(ch, state)) continue;
-    if (ch === "#" && (i === 0 || /\s/.test(scannable[i - 1] ?? ""))) break;
-    if (ch !== ">") continue;
-
-    const afterOp = consumeRedirOperator(scannable, i);
-    if (afterOp === null) { i += 1; continue; }
-    const { target, nextIdx } = readRedirToken(scannable, afterOp);
-    if (target && !target.startsWith("&")) targets.push(target);
-    i = Math.max(i, nextIdx - 1);
-  }
-  return targets;
-}
-
-interface SegmentScanState {
-  current: string;
-  inSingle: boolean;
-  inDouble: boolean;
-  escaped: boolean;
-}
-
-function consumeQuoteOrEscape(ch: string, state: SegmentScanState): boolean {
-  if (state.escaped) {
-    state.current += ch;
-    state.escaped = false;
-    return true;
-  }
-  if (ch === "\\" && !state.inSingle) {
-    state.current += ch;
-    state.escaped = true;
-    return true;
-  }
-  if (ch === "'" && !state.inDouble) {
-    state.inSingle = !state.inSingle;
-    state.current += ch;
-    return true;
-  }
-  if (ch === '"' && !state.inSingle) {
-    state.inDouble = !state.inDouble;
-    state.current += ch;
-    return true;
-  }
-  return false;
-}
-
-function consumeDollarSubshell(command: string, start: number): { end: number; raw: string; inner: string[] } {
-  let depth = 1;
-  let j = start + 2;
-  const subState: SegmentScanState = { current: "", inSingle: false, inDouble: false, escaped: false };
-  while (j < command.length && depth > 0) {
-    const sc = command[j] ?? "";
-    j += 1;
-    if (consumeQuoteOrEscape(sc, subState)) continue;
-    if (!subState.inSingle && !subState.inDouble) {
-      if (sc === "(") depth += 1;
-      else if (sc === ")") depth -= 1;
-    }
-    if (depth > 0) subState.current += sc;
-  }
-  const inner = subState.current.trim() ? splitShellSegments(subState.current) : [];
-  return { end: j - 1, raw: command.slice(start, j), inner };
-}
-
-function consumeBacktickSubshell(command: string, start: number): { end: number; raw: string; inner: string[] } | null {
-  const end = command.indexOf("`", start + 1);
-  if (end <= start) return null;
-  const sub = command.slice(start + 1, end);
-  return { end, raw: command.slice(start, end + 1), inner: splitShellSegments(sub) };
-}
-
-function consumeSubshell(command: string, start: number): { end: number; raw: string; inner: string[] } | null {
-  const ch = command[start] ?? "";
-  if (ch === "$" && (command[start + 1] ?? "") === "(") {
-    return consumeDollarSubshell(command, start);
-  }
-  if (ch === "`") {
-    return consumeBacktickSubshell(command, start);
-  }
-  return null;
-}
-
-function matchSegmentDelimiter(prev: string, ch: string, next: string): number {
-  if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) return 2;
-  if (ch === ";" || ch === "\n" || ch === "\r") return 1;
-  // Pipe '|' separator (exclude '>|' noclobber redirection).
-  if (ch === "|" && prev !== ">") return 1;
-  // Single '&' background separator (exclude redirections like '>&', '&>', '2>&1', '<&').
-  if (ch === "&" && prev !== ">" && prev !== "<" && next !== ">") return 1;
-  return 0;
-}
-
-export function splitShellSegments(command: string): string[] {
-  const segments: string[] = [];
-  const state: SegmentScanState = { current: "", inSingle: false, inDouble: false, escaped: false };
-
-  const pushCurrent = () => {
-    const trimmed = state.current.trim();
-    if (trimmed) segments.push(trimmed);
-    state.current = "";
-  };
-
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i] ?? "";
-    const next = command[i + 1] ?? "";
-    if (consumeQuoteOrEscape(ch, state)) continue;
-
-    if (!state.inSingle) {
-      // Extract $(...) and backtick subshell bodies (executable in both unquoted and double-quoted POSIX shell)
-      const sub = consumeSubshell(command, i);
-      if (sub) {
-        segments.push(...sub.inner);
-        state.current += sub.raw;
-        i = sub.end;
-        continue;
-      }
-    }
-
-    if (!state.inSingle && !state.inDouble) {
-      const prev = i > 0 ? (command[i - 1] ?? "") : "";
-      const delimLen = matchSegmentDelimiter(prev, ch, next);
-      if (delimLen > 0) {
-        pushCurrent();
-        i += delimLen - 1;
-        continue;
-      }
-    }
-
-    state.current += ch;
-  }
-  pushCurrent();
-  return segments;
-}
-
-export function tokenizeSegment(segment: string): string[] {
-  const tokens: string[] = [];
-  const regex = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(segment)) !== null) {
-    const token = match[1] !== undefined
-      ? match[1].replace(/\\(["\\$`])/g, "$1")
-      : (match[2] ?? match[3] ?? "");
-    tokens.push(token);
-  }
-  return tokens;
-}
 
 export function canonicalizePathBestEffort(filePath: string, depth = 0): string {
   if (depth > 16) return filePath;
@@ -302,115 +87,6 @@ export function canonicalizePathBestEffort(filePath: string, depth = 0): string 
 
 function toPosixPath(p: string): string {
   return p.replace(/\\/g, "/").replace(/^\.\//, "");
-}
-
-function skipLeadingRedirToken(tokens: string[], idx: number): number {
-  const tok = tokens[idx] ?? "";
-  if (/^(?:\d+)?(?:>>?|>\||<|<>|&>>?|>&|<&)$/.test(tok)) return idx + 2;
-  if (/^(?:\d+)?(?:>>?|>\||<|&>>?|>&|<&).+/.test(tok)) return idx + 1;
-  return idx;
-}
-
-function skipWrapperOptions(wrapper: string, tokens: string[], start: number): number {
-  const valueFlags = WRAPPER_VALUE_FLAGS.get(wrapper);
-  let idx = start;
-  while (idx < tokens.length) {
-    const tok = tokens[idx] ?? "";
-    if (tok === "--") { idx += 1; break; }
-    if (valueFlags?.has(tok)) { idx += 2; continue; }
-    if (tok.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) { idx += 1; continue; }
-    break;
-  }
-  if (wrapper === "timeout" && idx < tokens.length && /^\d+(?:\.\d+)?[smhd]?$/i.test(tokens[idx] ?? "")) {
-    idx += 1;
-  }
-  return idx;
-}
-
-function stripLeadingGroupPrefix(tokens: string[], idx: number): number | null {
-  const tok = tokens[idx] ?? "";
-  if (tok === "(" || tok === "{" || tok === "!") return idx + 1;
-  if (tok.startsWith("(") || tok.startsWith("{")) {
-    tokens[idx] = tok.replace(/^[({]+/, "");
-    return tokens[idx] ? null : idx + 1;
-  }
-  return null;
-}
-
-export function parseCommandHead(segment: string): { bin: string; args: string[] } | null {
-  const tokens = tokenizeSegment(segment);
-  let idx = 0;
-  while (idx < tokens.length) {
-    const afterGroup = stripLeadingGroupPrefix(tokens, idx);
-    if (afterGroup !== null) { idx = afterGroup; continue; }
-    const tok = tokens[idx] ?? "";
-    const afterRedir = skipLeadingRedirToken(tokens, idx);
-    if (afterRedir !== idx) { idx = afterRedir; continue; }
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) { idx += 1; continue; }
-    const base = basename(tok).toLowerCase();
-    if (base === "env" && (tokens[idx + 1] === "-S" || tokens[idx + 1] === "--split-string" || tokens[idx + 1]?.startsWith("--split-string="))) {
-      break;
-    }
-    if (COMMAND_WRAPPER_BINS.has(base)) {
-      idx = skipWrapperOptions(base, tokens, idx + 1);
-      continue;
-    }
-    break;
-  }
-  const rawBin = tokens[idx];
-  if (!rawBin) return null;
-  return { bin: basename(rawBin).toLowerCase(), args: tokens.slice(idx + 1) };
-}
-
-function isShellCommandFlag(bin: string, arg: string): boolean {
-  if (bin === "pwsh" || bin === "powershell") {
-    const lower = arg.toLowerCase();
-    return lower === "-c" || lower === "-command";
-  }
-  return /^-[A-Za-z]*c[A-Za-z]*$/.test(arg);
-}
-
-function extractEnvSplitCommand(args: string[]): string | null {
-  const first = args[0] ?? "";
-  if (first === "-S" || first === "--split-string") return args[1] ?? null;
-  if (first.startsWith("--split-string=")) return first.slice("--split-string=".length) || null;
-  return null;
-}
-
-export function extractNestedShellCommand(bin: string, args: string[]): string | null {
-  if (bin === "env") return extractEnvSplitCommand(args);
-  if (!SHELL_RUNNER_BINS.has(bin)) return null;
-  let sawCommandFlag = false;
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i] ?? "";
-    if (arg === "--") return sawCommandFlag ? (args[i + 1] ?? null) : null;
-    if (POSIX_SHELL_VALUE_FLAGS.has(arg)) { i += 1; continue; }
-    if (isShellCommandFlag(bin, arg)) { sawCommandFlag = true; continue; }
-    if (arg.startsWith("-") || arg.startsWith("+")) continue;
-    return sawCommandFlag ? arg : null;
-  }
-  return null;
-}
-
-export function extractGitSubcommand(args: string[]): { subcommand: string; rest: string[] } | null {
-  let i = 0;
-  while (i < args.length) {
-    const tok = args[i] ?? "";
-    if (tok === "--") {
-      i += 1;
-      break;
-    }
-    if (GIT_GLOBAL_VALUE_FLAGS.has(tok)) {
-      i += 2;
-      continue;
-    }
-    if (tok.startsWith("-")) {
-      i += 1;
-      continue;
-    }
-    return { subcommand: tok, rest: args.slice(i + 1) };
-  }
-  return null;
 }
 
 function isGitFileMutation(args: string[]): boolean {
@@ -451,12 +127,36 @@ function isNodeEvalFlag(arg: string): boolean {
   );
 }
 
-const WRITER_PREDICATES: ReadonlyMap<string, (args: string[]) => boolean> = new Map<
+function hasCommandWriterSegment(command: string, depth: number): boolean {
+  if (depth > 3) return true;
+  for (const seg of splitShellSegments(command)) {
+    if (extractRedirectionTargets(seg).some((t) => t !== "/dev/null")) return true;
+    const head = parseCommandHead(seg);
+    if (!head) continue;
+    const nested = extractNestedShellCommand(head.bin, head.args);
+    if (nested) {
+      if (hasCommandWriterSegment(nested, depth + 1)) return true;
+      continue;
+    }
+    if (isProtectedSegmentWriter(head, depth + 1)) return true;
+  }
+  return false;
+}
+
+function isFindWriter(args: string[], depth: number): boolean {
+  if (args.includes("-delete")) return true;
+  for (const execCmd of extractFindExecCommands(args)) {
+    if (hasCommandWriterSegment(execCmd, depth + 1)) return true;
+  }
+  return false;
+}
+
+const WRITER_PREDICATES: ReadonlyMap<string, (args: string[], depth: number) => boolean> = new Map<
   string,
-  (args: string[]) => boolean
+  (args: string[], depth: number) => boolean
 >([
   ["git", isGitFileMutation],
-  ["find", (args) => args.includes("-delete")],
+  ["find", isFindWriter],
   ["dd", (args) => args.some((a) => a.startsWith("of="))],
   [
     "sed",
@@ -484,10 +184,18 @@ const WRITER_PREDICATES: ReadonlyMap<string, (args: string[]) => boolean> = new 
   ["ruby", (args) => hasFlagBeforeStop(args, true, (arg) => /^-[A-Za-z]*[ei]/.test(arg))],
 ]);
 
-export function isProtectedSegmentWriter(head: { bin: string; args: string[] }): boolean {
+export function isProtectedSegmentWriter(head: { bin: string; args: string[] }, depth = 0): boolean {
+  if (depth > 3) return true;
   if (DIRECT_WRITER_BINS.has(head.bin)) return true;
   const predicate = WRITER_PREDICATES.get(head.bin);
-  return predicate ? predicate(head.args) : false;
+  return predicate ? predicate(head.args, depth) : false;
+}
+
+export function isDirectoryMutatorHead(head: { bin: string; args: string[] }): boolean {
+  if (DIR_MUTATOR_BINS.has(head.bin)) return true;
+  if (head.bin === "find") return isFindWriter(head.args, 0);
+  if (head.bin === "git") return isGitFileMutation(head.args);
+  return false;
 }
 
 function matchesPathRelativeToBase(abs: string, canonicalAbs: string, glob: string, base: string): boolean {
@@ -527,15 +235,81 @@ export function findProtectedPathHitForFile(
   return null;
 }
 
+function extractRuleStaticPrefix(glob: string): string | null {
+  const parts = toPosixPath(glob).split("/").filter(Boolean);
+  const staticParts: string[] = [];
+  for (const part of parts) {
+    if (/[*?[\]{}!]/.test(part)) break;
+    staticParts.push(part);
+  }
+  return staticParts.length > 0 ? staticParts.join("/") : null;
+}
+
+function isDirPrefixAncestor(dirRel: string, rulePrefix: string): boolean {
+  const norm = dirRel.replace(/\/+$/, "");
+  if (!norm || norm === "." || norm.startsWith("..")) return false;
+  return rulePrefix === norm || rulePrefix.startsWith(`${norm}/`);
+}
+
+function matchesProtectedDirectory(
+  rawDir: string,
+  rule: ProtectedPathRule,
+  cwd?: string,
+  matchBaseCwd?: string,
+): boolean {
+  const cleaned = rawDir.trim().replace(/^["']|["']$/g, "").replace(/\/+$/, "");
+  if (!cleaned || cleaned.startsWith("-")) return false;
+  if (matchesProtectedPath(`${cleaned}/__tea_dir_probe__`, rule, cwd, matchBaseCwd)) return true;
+
+  const prefix = extractRuleStaticPrefix(rule.glob);
+  if (!prefix) return false;
+  if (isDirPrefixAncestor(toPosixPath(cleaned), prefix)) return true;
+  if (!cwd) return false;
+  const abs = isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned);
+  const canonicalAbs = canonicalizePathBestEffort(abs);
+  for (const base of matchBaseCwd && matchBaseCwd !== cwd ? [cwd, matchBaseCwd] : [cwd]) {
+    if (isDirPrefixAncestor(toPosixPath(relative(base, abs)), prefix)) return true;
+    if (isDirPrefixAncestor(toPosixPath(relative(canonicalizePathBestEffort(base), canonicalAbs)), prefix)) return true;
+  }
+  return false;
+}
+
+function matchesDynamicCwdCandidate(candidate: string, rule: ProtectedPathRule): boolean {
+  if (!candidate || candidate.startsWith("-") || isAbsolute(candidate)) return false;
+  const posixCand = toPosixPath(candidate).replace(/\/+$/, "");
+  const posixGlob = toPosixPath(rule.glob);
+  if (minimatch(posixCand, posixGlob, { dot: true })) return true;
+  const globBase = basename(posixGlob);
+  if (!/[*?[\]{}]/.test(globBase) && basename(posixCand) === globBase) return true;
+  return false;
+}
+
+function matchCandidateAgainstRules(
+  candidate: string,
+  rules: ReadonlyArray<ProtectedPathRule>,
+  cwd: string | undefined,
+  matchBaseCwd: string | undefined,
+  options: { checkDir: boolean; dynamicCwd: boolean },
+): ProtectedPathRule | null {
+  const direct = findProtectedPathHitForFile(candidate, rules, cwd, matchBaseCwd);
+  if (direct) return direct;
+  for (const rule of rules) {
+    if (options.checkDir && matchesProtectedDirectory(candidate, rule, cwd, matchBaseCwd)) return rule;
+    if (options.dynamicCwd && matchesDynamicCwdCandidate(candidate, rule)) return rule;
+  }
+  return null;
+}
+
 function findRedirectionProtectedHit(
   segment: string,
   rules: ReadonlyArray<ProtectedPathRule>,
-  cwd?: string,
-  matchBaseCwd?: string,
+  cwd: string | undefined,
+  matchBaseCwd: string | undefined,
+  dynamicCwd: boolean,
 ): ProtectedPathRule | null {
   for (const target of extractRedirectionTargets(segment)) {
     if (target === "/dev/null") continue;
-    const hit = findProtectedPathHitForFile(target, rules, cwd, matchBaseCwd);
+    const hit = matchCandidateAgainstRules(target, rules, cwd, matchBaseCwd, { checkDir: false, dynamicCwd });
     if (hit) return hit;
   }
   return null;
@@ -543,16 +317,15 @@ function findRedirectionProtectedHit(
 
 function findWriterCandidateProtectedHit(
   segment: string,
+  head: { bin: string; args: string[] },
   rules: ReadonlyArray<ProtectedPathRule>,
-  cwd?: string,
-  matchBaseCwd?: string,
+  cwd: string | undefined,
+  matchBaseCwd: string | undefined,
+  dynamicCwd: boolean,
 ): ProtectedPathRule | null {
-  const candidates = segment.match(/[^\s"'`(),;]+/g) ?? [];
-  for (const rawCandidate of candidates) {
-    const eqIdx = rawCandidate.indexOf("=");
-    const candidate = eqIdx >= 0 ? rawCandidate.slice(eqIdx + 1) : rawCandidate;
-    if (!candidate) continue;
-    const hit = findProtectedPathHitForFile(candidate, rules, cwd, matchBaseCwd);
+  const checkDir = isDirectoryMutatorHead(head);
+  for (const candidate of collectWriterPathCandidates(segment)) {
+    const hit = matchCandidateAgainstRules(candidate, rules, cwd, matchBaseCwd, { checkDir, dynamicCwd });
     if (hit) return hit;
   }
   return null;
@@ -561,18 +334,25 @@ function findWriterCandidateProtectedHit(
 function findProtectedPathHitInSegment(
   segment: string,
   rules: ReadonlyArray<ProtectedPathRule>,
-  cwd: string | undefined,
+  segCwd: string | undefined,
   depth: number,
-  matchBaseCwd?: string,
-): ProtectedPathRule | null {
-  const redirHit = findRedirectionProtectedHit(segment, rules, cwd, matchBaseCwd);
-  if (redirHit) return redirHit;
+  matchBaseCwd: string | undefined,
+  dynamicCwd: boolean,
+): { hit: ProtectedPathRule | null; head: { bin: string; args: string[]; wrappedInSubprocess?: boolean } | null } {
   const head = parseCommandHead(segment);
-  if (!head) return null;
+  if (!head) return { hit: null, head: null };
   const nestedCmd = extractNestedShellCommand(head.bin, head.args);
-  if (nestedCmd) return findProtectedPathHitInCommand(nestedCmd, rules, cwd, depth + 1, matchBaseCwd);
-  if (!isProtectedSegmentWriter(head)) return null;
-  return findWriterCandidateProtectedHit(segment, rules, cwd, matchBaseCwd);
+  if (nestedCmd) {
+    return { hit: findProtectedPathHitInCommand(nestedCmd, rules, segCwd, depth + 1, matchBaseCwd, dynamicCwd), head };
+  }
+  if (head.bin === "find") {
+    for (const execCmd of extractFindExecCommands(head.args)) {
+      const execHit = findProtectedPathHitInCommand(execCmd, rules, segCwd, depth + 1, matchBaseCwd, dynamicCwd);
+      if (execHit) return { hit: execHit, head };
+    }
+  }
+  if (!isProtectedSegmentWriter(head, depth)) return { hit: null, head };
+  return { hit: findWriterCandidateProtectedHit(segment, head, rules, segCwd, matchBaseCwd, dynamicCwd), head };
 }
 
 export function findProtectedPathHitInCommand(
@@ -581,12 +361,47 @@ export function findProtectedPathHitInCommand(
   cwd?: string,
   depth = 0,
   matchBaseCwd?: string,
+  inheritedDynamicCwd = false,
 ): ProtectedPathRule | null {
   if (rules.length === 0) return null;
   if (depth > 3) return NESTED_DEPTH_FAIL_CLOSED_RULE;
-  for (const segment of splitShellSegments(command)) {
-    const hit = findProtectedPathHitInSegment(segment, rules, cwd, depth, matchBaseCwd);
+
+  let currentCwd = cwd;
+  let dynamicCwd = inheritedDynamicCwd;
+  const dirStack: string[] = [];
+  const effectivePolicyBase = matchBaseCwd ?? cwd;
+
+  for (const step of splitShellSteps(command)) {
+    if (step.kind === "subshell") {
+      const subHit = findProtectedPathHitInCommand(
+        step.raw,
+        rules,
+        currentCwd,
+        depth + 1,
+        effectivePolicyBase,
+        dynamicCwd,
+      );
+      if (subHit) return subHit;
+      continue;
+    }
+    const segment = step.text;
+    const redirHit = findRedirectionProtectedHit(segment, rules, currentCwd, effectivePolicyBase, dynamicCwd);
+    if (redirHit) return redirHit;
+
+    const chdir = currentCwd ? extractWrapperChdir(segment, currentCwd) : { cwd: undefined, dynamic: false };
+    const segCwd = chdir.cwd;
+    const segDynamic = dynamicCwd || chdir.dynamic;
+
+    const { hit, head } = findProtectedPathHitInSegment(segment, rules, segCwd, depth, effectivePolicyBase, segDynamic);
     if (hit) return hit;
+
+    if (head && currentCwd) {
+      const cdUpdate = applyCdSegment(head, currentCwd, dirStack);
+      if (cdUpdate) {
+        currentCwd = cdUpdate.cwd;
+        dynamicCwd = dynamicCwd || cdUpdate.dynamic;
+      }
+    }
   }
   return null;
 }

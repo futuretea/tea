@@ -88,7 +88,6 @@ export class TeaBtwOverlay {
     if (!mounted) this.stopBlink();
     else this.syncBlink();
   }
-  resumeBlink(): void { this.setMounted(true); }
   refreshSuggestion(): void { if (this.mounted) this.tui.requestRender(); }
   hasDraft(): boolean { return this.draft.trim().length > 0; }
   isDraftEmpty(): boolean { return this.draft.length === 0; }

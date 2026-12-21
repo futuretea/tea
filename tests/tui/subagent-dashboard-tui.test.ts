@@ -30,6 +30,7 @@ import {
   TeaSubagentDashboard,
   openSubagentDashboard,
 } from "../../src/extensions/subagent/subagent-panel.js";
+import { parseOverrideCommandArgs } from "../../src/extensions/subagent-override-commands.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
 
 const COLOR_CODES: Record<FooterThemeColor, string> = {
@@ -474,5 +475,69 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     }
     expect(bgManager.listRunning()).toEqual([]);
     expect(sentMessages.length).toBe(beforeCount);
+  });
+
+  it("prefills /subagent-model with @<role> prefix when navigating Agents tab with down arrow and pressing 'm'", async () => {
+    const repo = makeTempDir("tea-sub-panel-prefill-");
+    let editorText = "";
+    const pi = {
+      appendEntry() {},
+      sendMessage() {},
+    } as unknown as ExtensionAPI;
+
+    const runSelection = async (navigateToRole: boolean) => {
+      editorText = "";
+      const ctx = {
+        cwd: repo,
+        hasUI: true,
+        mode: "tui",
+        sessionManager: { getBranch: () => [], getEntries: () => [] },
+        ui: {
+          setEditorText(text: string) {
+            editorText = text;
+          },
+          notify() {},
+          setWidget() {},
+          async custom<T>(factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => TeaSubagentDashboard): Promise<T> {
+            return await new Promise<T>((resolve) => {
+              const panel = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
+              panel.handleInput("2"); // switch to Agents tab (starts on row 0: default)
+              expect(panel.render(80).length).toBeGreaterThan(0);
+              if (navigateToRole) {
+                panel.handleInput("\x1b[B"); // down arrow -> row 1: @code-reviewer
+                expect(panel.render(80).length).toBeGreaterThan(0);
+              }
+              panel.handleInput("m"); // trigger prefill_model
+            });
+          },
+        },
+      } as unknown as ExtensionContext;
+
+      const bgManager = new BackgroundSubagentManager(new Map());
+      await openSubagentDashboard({
+        pi,
+        ctx,
+        bgManager,
+        loadData: () => makeDashboardFixture(),
+      });
+      return editorText;
+    };
+
+    // Row 0 (default) omits @role; Row 1 (@code-reviewer) includes @ prefix
+    expect(await runSelection(false)).toBe("/subagent-model ");
+    const rolePrefill = await runSelection(true);
+    expect(rolePrefill).toBe("/subagent-model @code-reviewer ");
+    const bareArg = rolePrefill.replace(/^\/subagent-model\s+/, "");
+    expect(parseOverrideCommandArgs(bareArg, "model")).toEqual({
+      ok: true,
+      action: "interactive",
+      role: "code-reviewer",
+    });
+    expect(parseOverrideCommandArgs(`${bareArg}openai/gpt-5`, "model")).toEqual({
+      ok: true,
+      action: "set",
+      role: "code-reviewer",
+      value: "openai/gpt-5",
+    });
   });
 });

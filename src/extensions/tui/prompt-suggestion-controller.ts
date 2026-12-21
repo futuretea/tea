@@ -56,12 +56,6 @@ export function formatGhostPlaceholderLine(
   return `${lrPad}${displayText}${padRight}${lrPad}`;
 }
 
-interface StoredSuggestion {
-  readonly sessionId: string;
-  readonly leafId: string | null | undefined;
-  readonly text: string;
-}
-
 interface GenerationInput {
   readonly gen: number;
   readonly sessionId: string;
@@ -116,7 +110,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
   private readonly env: NodeJS.ProcessEnv;
   private readonly onVisibilityChange: (visible: boolean) => void;
   private readonly isEditorMounted: () => boolean;
-  private activeSuggestion: StoredSuggestion | null = null;
+  private activeSuggestion: string | null = null;
   private inFlight: AbortController | null = null;
   private scheduledTimer: ReturnType<typeof setTimeout> | null = null;
   private timeoutTimer: ReturnType<typeof setTimeout> | null = null;
@@ -141,7 +135,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
 
   getVisibleSuggestion(): string | undefined {
     if (this.disposed || this.isWorking || this.uiPromptActive) return undefined;
-    return this.activeSuggestion?.text;
+    return this.activeSuggestion ?? undefined;
   }
 
   getLastModelError(): string | undefined {
@@ -365,11 +359,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       );
       if (!verdict.ok) return;
 
-      this.activeSuggestion = {
-        sessionId,
-        leafId: ctx.sessionManager.getLeafId?.(),
-        text: verdict.text,
-      };
+      this.activeSuggestion = verdict.text;
       this.notify();
     } catch (err) {
       // Optional background suggestion must never disrupt the main session;

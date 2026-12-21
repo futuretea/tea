@@ -67,10 +67,6 @@ export function resolveBundledPackDir(packName: BundledPackName): string {
   return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "packs", packName);
 }
 
-export function resolveBundledTeaStackPackDir(): string {
-  return resolveBundledPackDir("tea-stack");
-}
-
 function appendPackIfPresent(effective: TeaEffectiveConfig, packName: BundledPackName, warnings: string[]): void {
   const packDir = resolveBundledPackDir(packName);
   if (!existsSync(packDir)) {

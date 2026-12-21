@@ -10,8 +10,9 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { registerCompactToolsExtension } from "../../src/extensions/compact-tools-ext.js";
+import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -460,25 +461,36 @@ it("renders /skill: turns with unified borderless turn header and expandable ski
 });
 
 it("renders queued streaming /skill: invocations without Pi skill boxes and leaves non-TUI untouched", async () => {
-  const { session, sessionManager } = await setupWithSkill("tui");
+  const { session } = await setupWithSkill("tui");
+  const sendSpy = vi.spyOn(session, "sendCustomMessage");
   const res = await session.extensionRunner.emitInput("/skill:debug steer check", undefined, "interactive", "steer");
   expect(res).toEqual({ action: "handled" });
+  expect(sendSpy).toHaveBeenCalledTimes(1);
+
+  const [queuedMsg, queuedOpts] = sendSpy.mock.calls[0]!;
+  expect(queuedMsg.customType).toBe("tea-skill-invocation");
+  expect(queuedMsg.display).toBe(true);
+  expect(queuedMsg.details).toMatchObject({ name: "debug", displayText: "/skill:debug steer check" });
+  expect(String(queuedMsg.content)).toContain('<skill name="debug"');
+  expect(String(queuedMsg.content)).toContain("Check assumptions first.");
+  expect(String(queuedMsg.content)).toContain("steer check");
+  expect(queuedOpts).toMatchObject({ triggerTurn: true, deliverAs: "steer" });
+
   const renderMsg = session.extensionRunner.getMessageRenderer("tea-skill-invocation")!;
   expect(renderMsg).toBeDefined();
-  const sample = {
+  const realCustomMessage = {
     role: "custom" as const,
-    customType: "tea-skill-invocation",
-    content: '<skill name="debug" location="/tmp/SKILL.md">\nCheck assumptions first.\n</skill>\n\nsteer check',
-    display: true,
-    details: { name: "debug", location: "/tmp/SKILL.md", displayText: "/skill:debug steer check" },
+    customType: queuedMsg.customType,
+    content: queuedMsg.content,
+    display: queuedMsg.display,
+    details: queuedMsg.details,
     timestamp: Date.now(),
   };
-  const collapsed = renderMsg(sample, { expanded: false } as never, theme as never)!.render(80).join("\n");
+  const collapsed = renderMsg(realCustomMessage, { expanded: false } as never, theme as never)!.render(80).join("\n");
   expect(collapsed).toContain(" > /skill:debug steer check");
   expect(collapsed).toContain(" ● Skill (debug) (ctrl+o to expand)");
-  const expanded = renderMsg(sample, { expanded: true } as never, theme as never)!.render(80).join("\n");
+  const expanded = renderMsg(realCustomMessage, { expanded: true } as never, theme as never)!.render(80).join("\n");
   expect(expanded).toContain("Check assumptions first.");
-  expect(sessionManager.getEntries().length).toBeGreaterThanOrEqual(0);
 
   // Non-TUI print mode leaves native Pi /skill: expansion intact
   const nonTui = await setupWithSkill("print");
@@ -494,6 +506,88 @@ it("renders queued streaming /skill: invocations without Pi skill boxes and leav
       : firstUser.message.content.map((p) => (p.type === "text" ? p.text : "")).join("");
     expect(parseSkillBlock(text)?.name).toBe("debug");
   }
+});
+
+it("blocks Turn-1 /skill:<disabled> in interactive TUI mode before TUI /skill: rewriting via registerTeaBuiltinExtensions", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tea-skill-order-"));
+  const teaHome = mkdtempSync(join(tmpdir(), "tea-skill-order-home-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  cleanup.push(() => rmSync(teaHome, { recursive: true, force: true }));
+
+  const skillDir = join(dir, "skills", "blocked-skill");
+  mkdirSync(skillDir, { recursive: true });
+  const skillPath = join(skillDir, "SKILL.md");
+  writeFileSync(
+    skillPath,
+    "---\nname: blocked-skill\ndescription: Must stay disabled on Turn 1\n---\n\nSecret body.\n",
+    "utf8",
+  );
+  writeFileSync(
+    join(teaHome, "tea.config.json"),
+    JSON.stringify({
+      bundledExtensions: {
+        plan: false,
+        goal: false,
+        teaConfig: false,
+        teaStack: false,
+        teaMcp: false,
+        teaGuard: false,
+        teaWorkflow: false,
+      },
+      mounts: {
+        skillTiers: [{ match: { nameGlob: "blocked-skill" }, tier: "disabled" }],
+      },
+    }),
+    "utf8",
+  );
+
+  const env = { ...process.env, TEA_HOME: teaHome };
+  const settingsManager = SettingsManager.inMemory();
+  const sessionManager = SessionManager.inMemory(dir);
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: dir,
+    agentDir: teaHome,
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    additionalSkillPaths: [skillPath],
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    extensionFactories: [(pi) => registerTeaBuiltinExtensions(pi, env)],
+  });
+  await resourceLoader.reload();
+  const modelRuntime = await ModelRuntime.create({ authPath: join(teaHome, "auth.json"), modelsPath: null, refreshOnCreate: false });
+  const model = modelRuntime.getModels()[0]!;
+  const { session } = await createAgentSession({
+    cwd: dir,
+    agentDir: teaHome,
+    sessionManager,
+    settingsManager,
+    resourceLoader,
+    modelRuntime,
+    model,
+    noTools: "all",
+  });
+  cleanup.push(() => session.dispose());
+  await session.modelRuntime.setRuntimeApiKey(model.provider, "offline");
+  let llmCalls = 0;
+  session.agent.streamFunction = () => {
+    llmCalls += 1;
+    throw new Error("LLM must not be called for disabled Turn-1 skill");
+  };
+  await session.bindExtensions({ mode: "tui", uiContext: session.extensionRunner.createContext().ui });
+
+  // Direct input emission must short-circuit as handled (not transformed into plain text)
+  const inputRes = await session.extensionRunner.emitInput("/skill:blocked-skill secret arg", undefined, "interactive");
+  expect(inputRes).toEqual({ action: "handled" });
+
+  // Full Turn-1 session.prompt must neither call the LLM nor persist tea-skill-invocation / user turn
+  await session.prompt("/skill:blocked-skill secret arg");
+  expect(llmCalls).toBe(0);
+  const entries = sessionManager.buildContextEntries();
+  expect(entries.filter((e) => e.type === "message" && e.message.role === "user")).toHaveLength(0);
+  expect(entries.filter((e) => e.type === "custom_message" && e.customType === "tea-skill-invocation")).toHaveLength(0);
 });
 
 it("unifies MCP and codemode tools into compact bullet timeline even when base defines renderResult", async () => {

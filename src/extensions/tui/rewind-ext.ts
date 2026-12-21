@@ -20,12 +20,10 @@ import {
 } from "../../core/tui/rewind-snapshot-store.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import {
-  findLatestBranchCustomEntryData,
   getSessionBranchEntries,
   isInteractiveTuiMode,
+  readSessionReadonlyMode,
 } from "../session/branch-state.js";
-
-const READONLY_ENTRY_TYPES = ["tea-readonly-mode", "tea-plan-mode"] as const;
 
 export interface RewindPanelTui {
   requestRender(): void;
@@ -91,8 +89,7 @@ function getAllSessionEntries(ctx: ExtensionContext): ReadonlyArray<unknown> {
 }
 
 function isEffectiveReadonly(ctx: ExtensionContext, env: NodeJS.ProcessEnv): boolean {
-  const branchFlag = findLatestBranchCustomEntryData<{ enabled?: unknown }>(ctx, READONLY_ENTRY_TYPES);
-  if (branchFlag?.enabled === true) return true;
+  if (readSessionReadonlyMode(ctx)) return true;
   return resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env).effective.guardrails.readonly;
 }
 
@@ -123,6 +120,7 @@ async function tryComputeDiffStats(params: {
 async function enrichCandidatesWithDiffs(params: {
   candidates: RewindCandidate[];
   repoRoot: string | null;
+  policyBaseCwd: string;
   teaHome: string;
   protectedPaths: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["guardrails"]["protectedPaths"];
   env: NodeJS.ProcessEnv;
@@ -134,6 +132,7 @@ async function enrichCandidatesWithDiffs(params: {
       teaHome: params.teaHome,
       repoRoot: params.repoRoot,
       protectedPaths: params.protectedPaths,
+      policyBaseCwd: params.policyBaseCwd,
       env: params.env,
     });
   } catch {
@@ -188,6 +187,7 @@ async function executeCodeRestore(params: {
     repoRoot: params.repoRoot,
     targetTreeHash: params.targetTreeHash,
     protectedPaths: effective.guardrails.protectedPaths,
+    policyBaseCwd: params.ctx.cwd,
     env: params.env,
   });
   params.pi.appendEntry(REWIND_UNDO_ENTRY_TYPE, restored.preRewindSnapshot);
@@ -272,6 +272,7 @@ async function handleRewindCommand(params: {
   const candidates = await enrichCandidatesWithDiffs({
     candidates: rawCandidates,
     repoRoot,
+    policyBaseCwd: ctx.cwd,
     teaHome,
     protectedPaths: effective.guardrails.protectedPaths,
     env,
@@ -309,6 +310,7 @@ async function capturePendingTurnSnapshot(ctx: ExtensionContext, env: NodeJS.Pro
       teaHome,
       repoRoot,
       protectedPaths: effective.guardrails.protectedPaths,
+      policyBaseCwd: ctx.cwd,
       env,
     });
   } catch {

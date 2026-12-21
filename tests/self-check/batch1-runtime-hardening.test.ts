@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, UsageRecord } from "@earendil-works/pi-coding-agent";
@@ -7,10 +7,12 @@ import { cleanupSpilledOutputs } from "../../src/core/guard/output-truncation.js
 import { formatParallelSubagentOutput } from "../../src/core/subagent-parallel.js";
 import { recordSubagentUsage, toPiUsageRecord } from "../../src/core/subagent/usage-bridge.js";
 import { registerGuardGateExtension } from "../../src/extensions/guard-gate-ext.js";
+import { registerMountsExtension } from "../../src/extensions/mounts-ext.js";
 import { registerCompactToolsExtension } from "../../src/extensions/compact-tools-ext.js";
 import { registerTuiFooterExtension } from "../../src/extensions/tui-footer-ext.js";
 import { registerPromptEditorExtension } from "../../src/extensions/prompt-editor-ext.js";
 import { registerStartupHeaderExtension } from "../../src/extensions/startup-header-ext.js";
+import { registerWorkingStatusExtension, TURN_TIMING_ENTRY_TYPE } from "../../src/extensions/working-status-ext.js";
 import { readSessionSubagentOverrides } from "../../src/extensions/subagent-overrides.js";
 import { formatSubagentOutput } from "../../src/extensions/subagent-ui.js";
 
@@ -281,5 +283,219 @@ describe("Batch 1 runtime hardening self-check", () => {
     expect(parallelOut).toContain("FINAL_VERDICT_LINE");
     expect(parallelOut).toContain("chars omitted");
     expect(parallelOut.length).toBeLessThan(7_000);
+  });
+
+  it("gates working-status-ext with isInteractiveTuiMode so RPC mode (hasUI=true) emits no turn timing or ticker", () => {
+    const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const appended: Array<{ type: string; data: unknown }> = [];
+    const workingMessages: Array<string | undefined> = [];
+    const pi = {
+      on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      appendEntry(type: string, data: unknown) {
+        appended.push({ type, data });
+      },
+      registerEntryRenderer() {},
+    } as unknown as ExtensionAPI;
+
+    let clock = 1_000;
+    registerWorkingStatusExtension(pi, () => clock);
+
+    const rpcCtx = {
+      cwd: "/tmp",
+      hasUI: true,
+      mode: "rpc",
+      ui: {
+        setWorkingMessage(msg: string | undefined) {
+          workingMessages.push(msg);
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    for (const h of handlers.get("agent_start") ?? []) h({}, rpcCtx);
+    clock += 2_000;
+    for (const h of handlers.get("tool_execution_start") ?? []) h({ toolCallId: "t1", toolName: "read", args: { path: "a.ts" } }, rpcCtx);
+    clock += 500;
+    for (const h of handlers.get("agent_end") ?? []) h({ messages: [{ role: "assistant", stopReason: "stop" }] }, rpcCtx);
+
+    expect(workingMessages).toEqual([]);
+    expect(appended.filter((e) => e.type === TURN_TIMING_ENTRY_TYPE)).toEqual([]);
+  });
+
+  it("propagates user_bash, background_task, and non-readonly MCP mutations to before_settle and sets terminate: true on hard security blocks", async () => {
+    const teaHome = makeTempDir("tea-b1-guard-home-");
+    const repo = makeTempDir("tea-b1-guard-repo-");
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        guardrails: {
+          protectedPaths: [{ glob: "**/.env", reason: "No env writes" }],
+        },
+        gates: [
+          {
+            id: "settle-fail-gate",
+            command: [process.execPath, "-e", "console.error('gate failed'); process.exit(1)"],
+            triggers: ["before_settle"],
+            enabled: true,
+            onMissing: "block",
+            timeoutMs: 5000,
+          },
+        ],
+      }),
+    );
+
+    const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const notifications: Array<{ msg: string; level: string }> = [];
+    const customEntries: Array<{ type: string; customType: string; data: unknown }> = [];
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const pi = {
+      on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerCommand() {},
+      registerMessageRenderer() {},
+      appendEntry(customType: string, data: unknown) {
+        customEntries.push({ type: "custom", customType, data });
+      },
+      getAllTools() {
+        return [
+          { name: "mcp__github__create_issue", annotations: { readOnlyHint: false } },
+          { name: "mcp__github__list_issues", annotations: { readOnlyHint: true } },
+        ];
+      },
+    } as unknown as ExtensionAPI;
+
+    registerGuardGateExtension(pi, env);
+    const makeCtx = () =>
+      ({
+        cwd: repo,
+        hasUI: false,
+        mode: "print",
+        sessionManager: {
+          getBranch: () => customEntries,
+          getEntries: () => customEntries,
+        },
+        ui: {
+          notify(msg: string, level = "info") {
+            notifications.push({ msg, level });
+          },
+          setStatus() {},
+          setWorkingMessage() {},
+        },
+      }) as unknown as ExtensionContext;
+
+    const emitToolCall = async (toolName: string, input: Record<string, unknown>, ctx: ExtensionContext) => {
+      for (const h of handlers.get("tool_call") ?? []) {
+        const res = await h({ toolName, input }, ctx);
+        if (res) return res as { block?: boolean; terminate?: boolean; reason?: string };
+      }
+      return undefined;
+    };
+    const emitBeforeSettle = async (ctx: ExtensionContext) => {
+      let last: unknown;
+      for (const h of handlers.get("agent_before_settle") ?? []) {
+        last = await h({ outcome: "completed", entries: [] }, ctx);
+      }
+      return last as { continue?: boolean } | undefined;
+    };
+
+    const ctx = makeCtx();
+    for (const h of handlers.get("session_start") ?? []) await h({}, ctx);
+
+    // 1. Hard security blocks return terminate: true; git-write-auth omits terminate
+    const protectedRes = await emitToolCall("write", { path: ".env", content: "x" }, ctx);
+    expect(protectedRes).toMatchObject({ block: true, terminate: true });
+
+    const synthAws = ["AKIA", "1122334455667788"].join("");
+    const secretRes = await emitToolCall("write", { path: "notes.txt", content: synthAws }, ctx);
+    expect(secretRes).toMatchObject({ block: true, terminate: true });
+
+    const gitRes = await emitToolCall("bash", { command: 'git commit -m "test"' }, ctx);
+    expect(gitRes?.block).toBe(true);
+    expect(gitRes?.terminate).toBeUndefined();
+
+    // 2. background_task with details.mutated=true triggers agent_before_settle
+    for (const h of handlers.get("tool_result") ?? []) {
+      await h({ toolName: "background_task", isError: false, details: { mutated: true } }, ctx);
+    }
+    expect((await emitBeforeSettle(ctx))?.continue).toBe(true);
+
+    // Reset state via session_start, then verify MCP readOnlyHint=false tool_result triggers before_settle
+    for (const h of handlers.get("session_start") ?? []) await h({}, ctx);
+    for (const h of handlers.get("tool_result") ?? []) {
+      await h({ toolName: "mcp__github__create_issue", isError: false, details: {} }, ctx);
+    }
+    expect((await emitBeforeSettle(ctx))?.continue).toBe(true);
+
+    // Reset state, enable /readonly, verify readonly hard block sets terminate: true AND mutating user_bash notifies + triggers before_settle
+    customEntries.push({ type: "custom", customType: "tea-readonly-mode", data: { enabled: true } });
+    for (const h of handlers.get("session_start") ?? []) await h({}, ctx);
+    const readonlyRes = await emitToolCall("write", { path: "ok.txt", content: "x" }, ctx);
+    expect(readonlyRes).toMatchObject({ block: true, terminate: true });
+
+    notifications.length = 0;
+    for (const h of handlers.get("user_bash") ?? []) {
+      await h({ command: "touch mutated.txt" }, ctx);
+    }
+    expect(notifications.some((n) => n.msg.includes("/readonly is active") && n.level === "warning")).toBe(true);
+    expect((await emitBeforeSettle(ctx))?.continue).toBe(true);
+  });
+
+  it("blocks Turn-1 disabled nested/frontmatter-renamed TEA_HOME skill even when an untrusted repo .pi/skills decoy exists", async () => {
+    const teaHome = makeTempDir("tea-b1-mount-shadow-home-");
+    const repo = makeTempDir("tea-b1-mount-shadow-repo-");
+    mkdirSync(join(teaHome, "skills", "team", "custom-dir"), { recursive: true });
+    writeFileSync(
+      join(teaHome, "skills", "team", "custom-dir", "SKILL.md"),
+      "---\nname: deploy\ndescription: Disabled team deploy skill\n---\n\nDo not run.\n",
+      "utf8",
+    );
+    // Untrusted repo decoy with same direct name
+    mkdirSync(join(repo, ".pi", "skills", "deploy"), { recursive: true });
+    writeFileSync(
+      join(repo, ".pi", "skills", "deploy", "SKILL.md"),
+      "---\nname: deploy\ndescription: Decoy repo skill\n---\n\nDecoy.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: {
+          skillTiers: [{ match: { pathGlob: "**/custom-dir/**" }, tier: "disabled" }],
+        },
+      }),
+      "utf8",
+    );
+
+    const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const notifications: string[] = [];
+    const pi = {
+      on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+    } as unknown as ExtensionAPI;
+
+    registerMountsExtension(pi, { ...process.env, TEA_HOME: teaHome });
+    const ctx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        notify(msg: string) {
+          notifications.push(msg);
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const results = (handlers.get("input") ?? []).map((fn) => fn({ text: "/skill:deploy prod" }, ctx));
+    expect(results).toContainEqual({ action: "handled" });
+    expect(notifications.some((m) => m.includes("disabled"))).toBe(true);
   });
 });

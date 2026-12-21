@@ -237,6 +237,74 @@ describe("rewind Git shadow-tree snapshot store", () => {
     expect(res.skippedProtected).toContain("sub/deep/item.txt");
     expect(existsSync(join(outside, "deep", "item.txt"))).toBe(false);
   });
+
+  it("enforces cwd-relative protectedPaths from a Git subdirectory without snapshotting or overwriting protected files", async () => {
+    const teaHome = makeTempDir("tea-rw-subdir-home-");
+    const repoRoot = makeTempDir("tea-rw-subdir-repo-");
+    initGitRepo(repoRoot);
+    const subDir = join(repoRoot, "packages", "app");
+    mkdirSync(join(subDir, "secrets"), { recursive: true });
+    const vaultPath = join(subDir, "vault.txt");
+    const secretKeyPath = join(subDir, "secrets", "api.key");
+    const normalPath = join(subDir, "index.ts");
+    writeFileSync(vaultPath, "vault-v1\n");
+    writeFileSync(secretKeyPath, "secret-v1\n");
+    writeFileSync(normalPath, "export const v = 1;\n");
+
+    const protectedPaths = [
+      { glob: "vault.txt", sourceLayer: "project" as const },
+      { glob: "secrets/**", sourceLayer: "project" as const },
+    ];
+    const snap = await captureRewindSnapshot({ teaHome, repoRoot, protectedPaths, policyBaseCwd: subDir });
+
+    // Mutate both protected files and normal file
+    writeFileSync(vaultPath, "vault-v2\n");
+    writeFileSync(secretKeyPath, "secret-v2\n");
+    writeFileSync(normalPath, "export const v = 2;\n");
+
+    // Verify protected files were NOT written into the shadow Git tree
+    const shadowDir = resolveShadowGitDir(teaHome, repoRoot);
+    const treeEntries = execFileSync("git", ["--git-dir", shadowDir, "ls-tree", "-r", "--name-only", snap.treeHash], {
+      encoding: "utf8",
+    });
+    expect(treeEntries).toContain("packages/app/index.ts");
+    expect(treeEntries).not.toContain("vault.txt");
+    expect(treeEntries).not.toContain("api.key");
+
+    const restored = await restoreRewindSnapshot({
+      teaHome,
+      repoRoot,
+      targetTreeHash: snap.treeHash,
+      protectedPaths,
+      policyBaseCwd: subDir,
+    });
+    expect(restored.changedFiles).toBe(1);
+    expect(readFileSync(normalPath, "utf8")).toBe("export const v = 1;\n");
+    expect(readFileSync(vaultPath, "utf8")).toBe("vault-v2\n");
+    expect(readFileSync(secretKeyPath, "utf8")).toBe("secret-v2\n");
+  });
+
+  it("restores directory files cleanly when a turn replaced a directory with a regular file at the same path", async () => {
+    const teaHome = makeTempDir("tea-rw-dir2file-home-");
+    const repoRoot = makeTempDir("tea-rw-dir2file-repo-");
+    initGitRepo(repoRoot);
+    mkdirSync(join(repoRoot, "foo", "sub"), { recursive: true });
+    writeFileSync(join(repoRoot, "foo", "index.ts"), "export const x = 1;\n");
+    writeFileSync(join(repoRoot, "foo", "sub", "nested.ts"), "export const y = 2;\n");
+
+    const snap = await captureRewindSnapshot({ teaHome, repoRoot });
+
+    // Replace directory foo/ with regular file foo
+    rmSync(join(repoRoot, "foo"), { recursive: true, force: true });
+    writeFileSync(join(repoRoot, "foo"), "now a regular file\n");
+
+    const restored = await restoreRewindSnapshot({ teaHome, repoRoot, targetTreeHash: snap.treeHash });
+    expect(restored.skippedProtected).toEqual([]);
+    expect(restored.removedFiles).toBe(1);
+    expect(restored.changedFiles).toBe(2);
+    expect(readFileSync(join(repoRoot, "foo", "index.ts"), "utf8")).toBe("export const x = 1;\n");
+    expect(readFileSync(join(repoRoot, "foo", "sub", "nested.ts"), "utf8")).toBe("export const y = 2;\n");
+  });
 });
 
 describe("rewind checkpoint indexing and panel state machine", () => {

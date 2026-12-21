@@ -11,7 +11,6 @@ import { canonicalizePathBestEffort, findProtectedPathHitForFile } from "../prot
 
 export const MAX_TWL_SOURCE_BYTES = 256 * 1024;
 const DEFAULT_CLI_TIMEOUT_MS = 15_000;
-const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export interface CompiledTwlRequestSpec {
   readonly required?: readonly string[];
@@ -238,10 +237,6 @@ export async function renderTwlMermaidAsync(
     signal,
   });
   return res.ok && res.stdout.trim() ? res.stdout.trim() : null;
-}
-
-export function isValidTwlRunId(runId: string): boolean {
-  return SAFE_RUN_ID_RE.test(runId) && !runId.includes("..");
 }
 
 export function generateSafeRunId(prefix = "run"): string {

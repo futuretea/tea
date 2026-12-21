@@ -60,13 +60,6 @@ interface RawDiffEntry {
   readonly path: string;
 }
 
-interface RestorePlan {
-  readonly toCheckout: string[];
-  readonly toDelete: string[];
-  readonly toUnlinkBeforeCheckout: string[];
-  readonly skippedProtected: string[];
-}
-
 function canonicalizeExistingDir(dirPath: string): string | null {
   try {
     return realpathSync(dirPath);
@@ -131,6 +124,9 @@ async function runGitWithStdin(
         else resolvePromise();
       },
     );
+    child.stdin?.on("error", () => {
+      // Early child exit/timeout triggers EPIPE on stdin; execFile callback rejects cleanly.
+    });
     child.stdin?.end(stdinText);
   });
 }
@@ -231,11 +227,12 @@ function isProtectedRewindPath(
   relPath: string,
   repoRoot: string,
   protectedPaths: readonly ProtectedPathRule[],
+  policyBaseCwd?: string,
 ): boolean {
   if (!isSafeRepoRelativePath(relPath)) return true;
   const absPath = join(repoRoot, relPath);
   if (isVerifiedTwlRunStatePath(absPath, repoRoot)) return true;
-  return protectedPaths.length > 0 && findProtectedPathHitForFile(absPath, protectedPaths, repoRoot) !== null;
+  return protectedPaths.length > 0 && findProtectedPathHitForFile(absPath, protectedPaths, repoRoot, policyBaseCwd) !== null;
 }
 
 function makeTempIndexPath(shadowDir: string): string {
@@ -261,6 +258,7 @@ async function listSafeSnapshotFiles(params: {
   repoRoot: string;
   gitEnv: NodeJS.ProcessEnv;
   protectedPaths: readonly ProtectedPathRule[];
+  policyBaseCwd?: string;
   timeoutMs: number;
 }): Promise<string[]> {
   // With an empty temp index, --others --exclude-standard lists all non-ignored files
@@ -274,7 +272,7 @@ async function listSafeSnapshotFiles(params: {
   for (const relPath of stdout.split("\0")) {
     // Skip empty tokens and nested git repo directories (which ls-files reports with a trailing '/').
     if (!relPath || relPath.endsWith("/")) continue;
-    if (isProtectedRewindPath(relPath, params.repoRoot, params.protectedPaths)) continue;
+    if (isProtectedRewindPath(relPath, params.repoRoot, params.protectedPaths, params.policyBaseCwd)) continue;
     safeFiles.push(relPath);
   }
   return safeFiles;
@@ -284,6 +282,7 @@ export async function captureRewindSnapshot(params: {
   teaHome: string;
   repoRoot: string;
   protectedPaths?: readonly ProtectedPathRule[];
+  policyBaseCwd?: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
 }): Promise<RewindSnapshot> {
@@ -300,6 +299,7 @@ export async function captureRewindSnapshot(params: {
       repoRoot: params.repoRoot,
       gitEnv,
       protectedPaths: params.protectedPaths ?? [],
+      policyBaseCwd: params.policyBaseCwd,
       timeoutMs,
     });
     if (safeFiles.length > 0) {
@@ -423,35 +423,43 @@ function removeWorktreeFileSafely(relPath: string, repoRoot: string): boolean {
 function isUnsafeCheckoutTarget(entry: RawDiffEntry, repoRoot: string): boolean {
   const absPath = join(repoRoot, entry.path);
   if (hasSymlinkAncestorInsideRepo(absPath, repoRoot)) return true;
-  return entry.status !== "T" && isExistingOnDiskSymlink(absPath);
+  return entry.status !== "T" && entry.newMode !== "120000" && isExistingOnDiskSymlink(absPath);
 }
 
-function planRestoreOperations(
+interface InitialRestorePlan {
+  readonly checkoutCandidates: RawDiffEntry[];
+  readonly toDelete: string[];
+  readonly toUnlinkBeforeCheckout: string[];
+  readonly skippedProtected: string[];
+}
+
+function planInitialRestoreOperations(
   diffEntries: readonly RawDiffEntry[],
   repoRoot: string,
   protectedPaths: readonly ProtectedPathRule[],
-): RestorePlan {
-  const toCheckout: string[] = [];
+  policyBaseCwd?: string,
+): InitialRestorePlan {
+  const checkoutCandidates: RawDiffEntry[] = [];
   const toDelete: string[] = [];
   const toUnlinkBeforeCheckout: string[] = [];
   const skippedProtected: string[] = [];
 
   for (const entry of diffEntries) {
     if (entry.oldMode === "160000" || entry.newMode === "160000") continue;
-    if (isProtectedRewindPath(entry.path, repoRoot, protectedPaths)) {
+    if (isProtectedRewindPath(entry.path, repoRoot, protectedPaths, policyBaseCwd)) {
       skippedProtected.push(entry.path);
       continue;
     }
     if (entry.status === "D") {
       toDelete.push(entry.path);
-    } else if (isUnsafeCheckoutTarget(entry, repoRoot)) {
-      skippedProtected.push(entry.path);
     } else {
-      if (entry.status === "T") toUnlinkBeforeCheckout.push(entry.path);
-      toCheckout.push(entry.path);
+      if (entry.status === "T" || entry.newMode === "120000") {
+        toUnlinkBeforeCheckout.push(entry.path);
+      }
+      checkoutCandidates.push(entry);
     }
   }
-  return { toCheckout, toDelete, toUnlinkBeforeCheckout, skippedProtected };
+  return { checkoutCandidates, toDelete, toUnlinkBeforeCheckout, skippedProtected };
 }
 
 async function checkoutSnapshotPaths(params: {
@@ -483,6 +491,7 @@ export async function restoreRewindSnapshot(params: {
   repoRoot: string;
   targetTreeHash: string;
   protectedPaths?: readonly ProtectedPathRule[];
+  policyBaseCwd?: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
 }): Promise<RewindRestoreResult> {
@@ -498,6 +507,7 @@ export async function restoreRewindSnapshot(params: {
     teaHome: params.teaHome,
     repoRoot: params.repoRoot,
     protectedPaths,
+    policyBaseCwd: params.policyBaseCwd,
     env,
     timeoutMs,
   });
@@ -509,8 +519,10 @@ export async function restoreRewindSnapshot(params: {
     ["--git-dir", shadowDir, "diff", "--raw", "-z", "--no-renames", preRewindSnapshot.treeHash, params.targetTreeHash, "--"],
     { env: buildGitEnv(env), timeoutMs },
   );
-  const plan = planRestoreOperations(parseRawDiffEntries(stdout), params.repoRoot, protectedPaths);
+  const plan = planInitialRestoreOperations(parseRawDiffEntries(stdout), params.repoRoot, protectedPaths, params.policyBaseCwd);
 
+  // Execute safe deletions before symlink-checking checkout targets so directory->file->rewind
+  // removes the conflicting regular file first instead of hitting ENOTDIR on lstatSync.
   let removedFiles = 0;
   for (const relPath of plan.toDelete) {
     if (removeWorktreeFileSafely(relPath, params.repoRoot)) removedFiles += 1;
@@ -518,20 +530,30 @@ export async function restoreRewindSnapshot(params: {
   for (const relPath of plan.toUnlinkBeforeCheckout) {
     removeWorktreeFileSafely(relPath, params.repoRoot);
   }
+
+  const toCheckout: string[] = [];
+  const skippedProtected = [...plan.skippedProtected];
+  for (const entry of plan.checkoutCandidates) {
+    if (isUnsafeCheckoutTarget(entry, params.repoRoot)) {
+      skippedProtected.push(entry.path);
+    } else {
+      toCheckout.push(entry.path);
+    }
+  }
   await checkoutSnapshotPaths({
     shadowDir,
     repoRoot: params.repoRoot,
     targetTreeHash: params.targetTreeHash,
-    paths: plan.toCheckout,
+    paths: toCheckout,
     env,
     timeoutMs,
   });
 
   return {
     restored: true,
-    changedFiles: plan.toCheckout.length,
+    changedFiles: toCheckout.length,
     removedFiles,
-    skippedProtected: plan.skippedProtected,
+    skippedProtected,
     preRewindSnapshot,
   };
 }

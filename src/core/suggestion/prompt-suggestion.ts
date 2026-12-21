@@ -1,7 +1,6 @@
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { type SubagentModelDescriptor, resolveSubagentModel } from "../agent-cards.js";
 
-export const PROMPT_SUGGESTION_VERSION = "task-next-action-v2";
 export const PROMPT_SUGGESTION_MAX_CHARS = 120;
 export const PROMPT_SUGGESTION_RECENT_TURNS = 3;
 export const PROMPT_SUGGESTION_MESSAGE_CHARS = 2_000;
