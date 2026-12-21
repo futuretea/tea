@@ -7,6 +7,7 @@ import {
   PROMPT_SUGGESTION_TIMEOUT_MS,
   type PromptSuggestionEntryLike,
   type PromptSuggestionMessageLike,
+  buildPromptSuggestionStreamOptions,
   buildRecentConversationPromptFromEntries,
   resolvePromptSuggestionModel,
   validatePromptSuggestion,
@@ -124,6 +125,10 @@ export class BtwSuggestionController {
     });
   }
 
+  private isStillCurrent(controller: AbortController, gen: number, isStillValid: () => boolean): boolean {
+    return !controller.signal.aborted && gen === this.gen && isStillValid();
+  }
+
   private async runGeneration(input: {
     readonly gen: number;
     readonly ctx: ExtensionContext;
@@ -139,10 +144,10 @@ export class BtwSuggestionController {
       const stream = ctx.modelRegistry.streamSimple(
         model,
         { messages: [{ role: "user", content: prompt, timestamp: Date.now() }] },
-        { maxRetries: 0, signal: controller.signal },
+        buildPromptSuggestionStreamOptions(model, controller.signal),
       );
       const message = await stream.result();
-      if (controller.signal.aborted || gen !== this.gen || !isStillValid()) return;
+      if (!this.isStillCurrent(controller, gen, isStillValid)) return;
       if (!this.readConfig(ctx.cwd).enabled) return;
 
       recordSubagentUsage(
@@ -155,8 +160,7 @@ export class BtwSuggestionController {
         message as unknown as PromptSuggestionMessageLike,
         latestUserText,
       );
-      if (!verdict.ok) return;
-      if (controller.signal.aborted || gen !== this.gen || !isStillValid()) return;
+      if (!verdict.ok || !this.isStillCurrent(controller, gen, isStillValid)) return;
 
       this.activeSuggestion = verdict.text;
       this.onChange(verdict.text);

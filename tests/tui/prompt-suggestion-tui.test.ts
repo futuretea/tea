@@ -198,8 +198,8 @@ function makeMockCtx(opts: {
   preExistingEditor?: unknown;
   streamSimple?: (model: unknown, context: unknown, options: { signal?: AbortSignal; reasoning?: unknown; maxRetries?: number }) => { result(): Promise<unknown> };
   entries?: unknown[];
-  model?: { provider: string; id: string };
-  availableModels?: Array<{ provider: string; id: string }>;
+  model?: { provider: string; id: string; reasoning?: boolean };
+  availableModels?: Array<{ provider: string; id: string; reasoning?: boolean }>;
   authedProviders?: Set<string>;
 }) {
   const notifications: Array<{ message: string; level: string }> = [];
@@ -488,12 +488,15 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     );
 
     const capturedPrompts: string[] = [];
+    const capturedOptions: Array<{ reasoning?: unknown }> = [];
     const replies = ["/skill:secret-skill run it", "/skill:review-code check auth.ts"];
     const mock = makeMockCtx({
       cwd,
-      streamSimple: (_model, context) => {
+      model: { provider: "openai", id: "gpt-5", reasoning: true },
+      streamSimple: (_model, context, options) => {
         const msg = (context as { messages?: Array<{ content?: string }> }).messages?.[0]?.content ?? "";
         capturedPrompts.push(msg);
+        capturedOptions.push(options);
         const text = replies.shift() ?? "";
         return {
           result: async () => ({
@@ -519,6 +522,7 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     await flushMicroAndMacroTasks();
     expect(capturedPrompts[0]).toContain("- /skill:review-code: Review code changes");
     expect(capturedPrompts[0]).not.toContain("secret-skill");
+    expect(capturedOptions[0]?.reasoning).toBe("minimal");
     const editor = mock.getEditor()!;
     editor.handleInput("\t");
     expect(editor.getText()).toBe("");

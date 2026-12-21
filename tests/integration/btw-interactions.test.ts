@@ -318,7 +318,7 @@ it("generates BTW next-message ghost suggestion after completed turn, accepts wi
   const dir = mkdtempSync(join(tmpdir(), "tea-btw-sug-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
-  const model = runtime.getModels()[0]!;
+  const model = { ...runtime.getModels()[0]!, reasoning: true };
   await runtime.setRuntimeApiKey(model.provider, "offline");
 
   const btwReplies = ["Check src/auth.ts for token checks.", "Verified token expiry handling."];
@@ -346,7 +346,7 @@ it("generates BTW next-message ghost suggestion after completed turn, accepts wi
   });
 
   const suggestionTexts = ["Verify token expiry handling next", "Should never be used"];
-  const streamSimple = vi.fn((_m: unknown, _ctx: unknown, opts: { signal?: AbortSignal }) => ({
+  const streamSimple = vi.fn((_m: unknown, _ctx: unknown, opts: { signal?: AbortSignal; reasoning?: unknown }) => ({
     result: async () => {
       const text = suggestionTexts.shift() ?? "";
       return {
@@ -372,6 +372,7 @@ it("generates BTW next-message ghost suggestion after completed turn, accepts wi
   await vi.waitFor(() => expect(ui.screen()).toContain("Verify token expiry handling next"));
   expect.soft(ui.screen()).toContain("Tab accept");
   expect.soft(streamSimple).toHaveBeenCalledTimes(1);
+  expect.soft(streamSimple.mock.calls[0]?.[2]?.reasoning).toBe("minimal");
   expect.soft(appendUsage).toHaveBeenCalledWith(expect.objectContaining({ kind: "prompt-suggestion" }));
 
   // Shift+Tab toggles height without accepting suggestion
@@ -397,7 +398,7 @@ it("fails closed when promptSuggestion.model is unresolved and aborts in-flight 
   const dir = mkdtempSync(join(tmpdir(), "tea-btw-sug-fc-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
-  const model = runtime.getModels()[0]!;
+  const model = { ...runtime.getModels()[0]!, reasoning: false };
   await runtime.setRuntimeApiKey(model.provider, "offline");
   writeFileSync(join(dir, "tea.local.json"), JSON.stringify({ promptSuggestion: { enabled: true, model: "missing/nope" } }), "utf8");
 
@@ -423,9 +424,11 @@ it("fails closed when promptSuggestion.model is unresolved and aborts in-flight 
   });
 
   let capturedSignal: AbortSignal | undefined;
+  let capturedReasoning: unknown = "unset";
   const gate = Promise.withResolvers<void>();
-  const streamSimple = vi.fn((_m: unknown, _ctx: unknown, opts: { signal?: AbortSignal }) => {
+  const streamSimple = vi.fn((_m: unknown, _ctx: unknown, opts: { signal?: AbortSignal; reasoning?: unknown }) => {
     capturedSignal = opts.signal;
+    capturedReasoning = opts.reasoning;
     return {
       result: async () => {
         await gate.promise;
@@ -460,6 +463,7 @@ it("fails closed when promptSuggestion.model is unresolved and aborts in-flight 
   await ui.command("btw:ask", "Second question");
   await vi.waitFor(() => expect(streamSimple).toHaveBeenCalledTimes(1));
   expect(capturedSignal?.aborted).toBe(false);
+  expect(capturedReasoning).toBeUndefined();
   ui.input("x");
   expect(capturedSignal?.aborted).toBe(true);
   gate.resolve();

@@ -325,3 +325,12 @@ export function resolvePromptSuggestionModel<TModel extends SubagentModelDescrip
   }
   return { ok: true, model: args.sessionModel, source: "session" };
 }
+
+export function buildPromptSuggestionStreamOptions(
+  model: { readonly reasoning?: boolean },
+  signal: AbortSignal,
+): { readonly maxRetries: 0; readonly signal: AbortSignal; readonly reasoning?: "minimal" } {
+  return model.reasoning
+    ? { maxRetries: 0, signal, reasoning: "minimal" }
+    : { maxRetries: 0, signal };
+}

@@ -11,6 +11,7 @@ import {
   type PromptSuggestionEntryLike,
   type PromptSuggestionMessageLike,
   type PromptSuggestionSkillInfo,
+  buildPromptSuggestionStreamOptions,
   buildRecentConversationPromptFromEntries,
   hasStoppedFinalAssistant,
   resolvePromptSuggestionModel,
@@ -339,10 +340,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
         {
           messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
         },
-        {
-          maxRetries: 0,
-          signal: controller.signal,
-        },
+        buildPromptSuggestionStreamOptions(model, controller.signal),
       );
       const message = await stream.result();
 
