@@ -1,6 +1,6 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { minimatch } from "minimatch";
+import { Minimatch, minimatch } from "minimatch";
 import type { ProtectedPathRule } from "./config-layers.js";
 import {
   COMMAND_WRAPPER_BINS,
@@ -223,16 +223,112 @@ export function matchesProtectedPath(
   return Boolean(matchBaseCwd && matchBaseCwd !== cwd && matchesPathRelativeToBase(abs, canonicalAbs, rule.glob, matchBaseCwd));
 }
 
+export interface ProtectedPathFileMatcher {
+  match(rawPath: string, precomputedCanonicalAbs?: string): ProtectedPathRule | null;
+}
+
+interface CompiledProtectedRule {
+  readonly rule: ProtectedPathRule;
+  readonly matcher: Minimatch;
+}
+
+function collectCandidateRelativePaths(
+  abs: string,
+  canonicalAbs: string,
+  base: string,
+  canonicalBase: string,
+  out: string[],
+): void {
+  const rel = toPosixPath(relative(base, abs));
+  if (rel && !rel.startsWith("..")) out.push(rel);
+  const canonicalRel = toPosixPath(relative(canonicalBase, canonicalAbs));
+  if (canonicalRel && !canonicalRel.startsWith("..") && canonicalRel !== rel) out.push(canonicalRel);
+}
+
+function matchesCompiledRule(
+  mm: Minimatch,
+  posixCleaned: string,
+  posixAbs: string | null,
+  posixCanonicalAbs: string | null,
+  relPaths: readonly string[],
+): boolean {
+  if (mm.match(posixCleaned)) return true;
+  if (posixAbs && mm.match(posixAbs)) return true;
+  if (posixCanonicalAbs && mm.match(posixCanonicalAbs)) return true;
+  for (const rel of relPaths) {
+    if (mm.match(rel)) return true;
+  }
+  return false;
+}
+
+interface MatcherBaseContext {
+  readonly cwd?: string;
+  readonly canonicalCwd?: string;
+  readonly matchBaseCwd?: string;
+  readonly canonicalMatchBase?: string;
+}
+
+function buildMatcherBaseContext(cwd?: string, matchBaseCwd?: string): MatcherBaseContext {
+  if (!cwd) return {};
+  const canonicalCwd = canonicalizePathBestEffort(cwd);
+  if (!matchBaseCwd || matchBaseCwd === cwd) return { cwd, canonicalCwd };
+  return { cwd, canonicalCwd, matchBaseCwd, canonicalMatchBase: canonicalizePathBestEffort(matchBaseCwd) };
+}
+
+function resolveCandidateForms(cleaned: string, base: MatcherBaseContext, precomputedCanonicalAbs?: string) {
+  const posixCleaned = toPosixPath(cleaned);
+  if (!base.cwd || !base.canonicalCwd) {
+    return { posixCleaned, posixAbs: null, posixCanonicalAbs: null, relPaths: [] as string[] };
+  }
+  const abs = isAbsolute(cleaned) ? cleaned : resolve(base.cwd, cleaned);
+  const canonicalAbs = precomputedCanonicalAbs ?? canonicalizePathBestEffort(abs);
+  const relPaths: string[] = [];
+  collectCandidateRelativePaths(abs, canonicalAbs, base.cwd, base.canonicalCwd, relPaths);
+  if (base.matchBaseCwd && base.canonicalMatchBase) {
+    collectCandidateRelativePaths(abs, canonicalAbs, base.matchBaseCwd, base.canonicalMatchBase, relPaths);
+  }
+  return { posixCleaned, posixAbs: toPosixPath(abs), posixCanonicalAbs: toPosixPath(canonicalAbs), relPaths };
+}
+
+export function createProtectedPathFileMatcher(
+  rules: ReadonlyArray<ProtectedPathRule>,
+  cwd?: string,
+  matchBaseCwd?: string,
+): ProtectedPathFileMatcher {
+  if (rules.length === 0) return { match: () => null };
+  const compiled: CompiledProtectedRule[] = rules.map((rule) => ({
+    rule,
+    matcher: new Minimatch(rule.glob, { dot: true }),
+  }));
+  const base = buildMatcherBaseContext(cwd, matchBaseCwd);
+
+  return {
+    match(rawPath: string, precomputedCanonicalAbs?: string): ProtectedPathRule | null {
+      const cleaned = rawPath.trim().replace(/^["']|["']$/g, "");
+      if (!cleaned) return null;
+      const forms = resolveCandidateForms(cleaned, base, precomputedCanonicalAbs);
+      for (const entry of compiled) {
+        if (matchesCompiledRule(entry.matcher, forms.posixCleaned, forms.posixAbs, forms.posixCanonicalAbs, forms.relPaths)) {
+          return entry.rule;
+        }
+      }
+      return null;
+    },
+  };
+}
+
 export function findProtectedPathHitForFile(
   rawPath: string,
   rules: ReadonlyArray<ProtectedPathRule>,
   cwd?: string,
   matchBaseCwd?: string,
 ): ProtectedPathRule | null {
-  for (const rule of rules) {
-    if (matchesProtectedPath(rawPath, rule, cwd, matchBaseCwd)) return rule;
+  if (rules.length === 0) return null;
+  if (rules.length === 1) {
+    const only = rules[0]!;
+    return matchesProtectedPath(rawPath, only, cwd, matchBaseCwd) ? only : null;
   }
-  return null;
+  return createProtectedPathFileMatcher(rules, cwd, matchBaseCwd).match(rawPath);
 }
 
 function extractRuleStaticPrefix(glob: string): string | null {

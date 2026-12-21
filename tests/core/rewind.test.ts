@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -18,6 +18,8 @@ import {
   resolveShadowGitDir,
   restoreRewindSnapshot,
 } from "../../src/core/tui/rewind-snapshot-store.js";
+import { resolveShadowIndexCachePath, seedTempIndexFromCache } from "../../src/core/tui/rewind-index-cache.js";
+import { createProtectedPathFileMatcher, matchesProtectedPath } from "../../src/core/protected-paths.js";
 
 const tempDirs: string[] = [];
 
@@ -304,6 +306,108 @@ describe("rewind Git shadow-tree snapshot store", () => {
     expect(restored.changedFiles).toBe(2);
     expect(readFileSync(join(repoRoot, "foo", "index.ts"), "utf8")).toBe("export const x = 1;\n");
     expect(readFileSync(join(repoRoot, "foo", "sub", "nested.ts"), "utf8")).toBe("export const y = 2;\n");
+  });
+
+  it("handles warm index.cache safely across rapid same-length edits, newly protected files, symlinks, and corrupt cache", async () => {
+    const teaHome = makeTempDir("tea-rw-cache-home-");
+    const repoRoot = makeTempDir("tea-rw-cache-repo-");
+    const outside = makeTempDir("tea-rw-cache-outside-");
+    initGitRepo(repoRoot);
+
+    writeFileSync(join(repoRoot, "vault.txt"), "secret-1\n");
+    writeFileSync(join(outside, "ext-secret.key"), "ext-secret\n");
+    symlinkSync(join(outside, "ext-secret.key"), join(repoRoot, "link-secret.txt"));
+
+    // 1) Initial snapshot seeds index.cache (vault.txt not yet protected)
+    const snap1 = await captureRewindSnapshot({ teaHome, repoRoot });
+    const shadowDir = resolveShadowGitDir(teaHome, repoRoot);
+    const cachePath = resolveShadowIndexCachePath(shadowDir);
+    expect(existsSync(cachePath)).toBe(true);
+
+    // 2) Rapid same-byte-length edit must still be detected (racy-git mtime preservation)
+    writeFileSync(join(repoRoot, "app.ts"), "export const v = 2;\n");
+    const snap2 = await captureRewindSnapshot({ teaHome, repoRoot });
+    expect(snap2.treeHash).not.toBe(snap1.treeHash);
+
+    // 3) Newly protected file + symlink to protected external file must be purged from warm index.cache
+    const protectedPaths = [
+      { glob: "vault.txt", reason: "protected" },
+      { glob: "**/*.key", reason: "key" },
+    ];
+    const snap3 = await captureRewindSnapshot({ teaHome, repoRoot, protectedPaths });
+    const treeEntries = execFileSync("git", ["--git-dir", shadowDir, "ls-tree", "-r", "--name-only", snap3.treeHash], {
+      encoding: "utf8",
+    });
+    expect(treeEntries).not.toContain("vault.txt");
+    expect(treeEntries).not.toContain("link-secret.txt");
+
+    // 4) Corrupt index.cache transparently falls back to a fresh index and succeeds
+    writeFileSync(cachePath, "NOT_A_VALID_GIT_INDEX_FILE\x00\xff", "utf8");
+    const snap4 = await captureRewindSnapshot({ teaHome, repoRoot, protectedPaths });
+    expect(snap4.treeHash).toBe(snap3.treeHash);
+
+    // 5) Clean snapshots must never drift index.cache mtime backwards (stays equal or advances on racy refresh)
+    const mtimeBeforeClean = lstatSync(cachePath).mtimeMs;
+    const snap4Clean = await captureRewindSnapshot({ teaHome, repoRoot, protectedPaths });
+    expect(snap4Clean.treeHash).toBe(snap4.treeHash);
+    expect(lstatSync(cachePath).mtimeMs).toBeGreaterThanOrEqual(mtimeBeforeClean);
+
+    // 6) File -> directory (D/F) transition under warm index.cache succeeds cleanly
+    writeFileSync(join(repoRoot, "shape"), "regular-file\n");
+    const snapFile = await captureRewindSnapshot({ teaHome, repoRoot, protectedPaths });
+    unlinkSync(join(repoRoot, "shape"));
+    mkdirSync(join(repoRoot, "shape"), { recursive: true });
+    writeFileSync(join(repoRoot, "shape", "nested.ts"), "export const nested = 1;\n");
+    const snapDir = await captureRewindSnapshot({ teaHome, repoRoot, protectedPaths });
+    expect(snapDir.treeHash).not.toBe(snapFile.treeHash);
+
+    // 7) Symlinked index.cache is refused and never followed
+    unlinkSync(cachePath);
+    symlinkSync(join(outside, "ext-secret.key"), cachePath);
+    const tmpProbe = join(shadowDir, "probe-tmp-idx");
+    expect(seedTempIndexFromCache(shadowDir, tmpProbe)).toBeNull();
+    expect(existsSync(tmpProbe)).toBe(false);
+    const snapAfterSymlinkCache = await captureRewindSnapshot({ teaHome, repoRoot, protectedPaths });
+    expect(snapAfterSymlinkCache.treeHash).toBe(snapDir.treeHash);
+  });
+
+  it("keeps createProtectedPathFileMatcher semantically equivalent to matchesProtectedPath across edge cases", () => {
+    const repo = makeTempDir("tea-matcher-repo-");
+    const subDir = join(repo, "apps", "web");
+    const outside = makeTempDir("tea-matcher-out-");
+    mkdirSync(join(subDir, "secrets"), { recursive: true });
+    const envFile = join(subDir, ".env.local");
+    const keyFile = join(subDir, "secrets", "prod.pem");
+    const normalFile = join(subDir, "index.ts");
+    const extTarget = join(outside, "real.pem");
+    const linkFile = join(subDir, "alias.txt");
+    writeFileSync(envFile, "A=1\n");
+    writeFileSync(keyFile, "KEY\n");
+    writeFileSync(normalFile, "export {};\n");
+    writeFileSync(extTarget, "KEY\n");
+    symlinkSync(extTarget, linkFile);
+
+    const rules = [
+      { glob: "secrets/**", reason: "first-rule", sourceLayer: "project" as const },
+      { glob: "**/*.pem", reason: "second-rule", sourceLayer: "user" as const },
+      { glob: "**/.env.*", reason: "env-rule", sourceLayer: "user" as const },
+    ];
+    const matcher = createProtectedPathFileMatcher(rules, repo, subDir);
+    const samples = [
+      envFile,
+      `"${envFile}"`,
+      keyFile,
+      "apps/web/secrets/prod.pem",
+      normalFile,
+      linkFile,
+      "",
+    ];
+    for (const sample of samples) {
+      const expected = rules.find((r) => matchesProtectedPath(sample, r, repo, subDir)) ?? null;
+      expect(matcher.match(sample)).toBe(expected);
+    }
+    // Verify rule precedence: secrets/prod.pem matches first-rule before second-rule
+    expect(matcher.match(keyFile)?.reason).toBe("first-rule");
   });
 });
 

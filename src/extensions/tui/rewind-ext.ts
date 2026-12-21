@@ -322,27 +322,31 @@ async function capturePendingTurnSnapshot(ctx: ExtensionContext, env: NodeJS.Pro
   }
 }
 
-export function registerRewindExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
-  let pendingSnapshot: RewindSnapshot | null = null;
-  let sessionEpoch = 0;
-  const boundUserEntryIds = new Set<string>();
-  let closeActivePanel: ((outcome: RewindPanelOutcome) => void) | null = null;
+interface PendingTurnSnapshot {
+  readonly snapshot: RewindSnapshot;
+  readonly baselineUserId: string | null;
+}
 
-  const resetPending = (ctx?: ExtensionContext) => {
-    sessionEpoch += 1;
-    pendingSnapshot = null;
-    if (ctx) seedBoundUserIds(ctx, boundUserEntryIds);
-    const close = closeActivePanel;
-    closeActivePanel = null;
-    close?.({ kind: "aborted" });
-  };
+interface PendingSnapshotCapture {
+  readonly token: number;
+  readonly baselineUserId: string | null;
+  readonly promise: Promise<RewindSnapshot | null>;
+}
+
+function createPendingSnapshotCoordinator(pi: ExtensionAPI, env: NodeJS.ProcessEnv) {
+  let pendingSnapshot: PendingTurnSnapshot | null = null;
+  let pendingCapture: PendingSnapshotCapture | null = null;
+  let captureToken = 0;
+  const boundUserEntryIds = new Set<string>();
 
   const bindPendingSnapshot = (ctx: ExtensionContext) => {
     if (!pendingSnapshot) return;
     const latestUserId = findLatestUserEntryId(getSessionBranchEntries(ctx));
-    if (!latestUserId || boundUserEntryIds.has(latestUserId)) return;
+    // Only bind to a user message created AFTER this turn's before_agent_start so aborted
+    // _prepareRun turns or custom-triggered runs never misbind onto an earlier unbound turn.
+    if (!latestUserId || latestUserId === pendingSnapshot.baselineUserId || boundUserEntryIds.has(latestUserId)) return;
     boundUserEntryIds.add(latestUserId);
-    const snap = pendingSnapshot;
+    const { snapshot: snap } = pendingSnapshot;
     pendingSnapshot = null;
     pi.appendEntry(REWIND_CHECKPOINT_ENTRY_TYPE, {
       userEntryId: latestUserId,
@@ -353,27 +357,92 @@ export function registerRewindExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
     });
   };
 
+  const settleAndBind = async (ctx: ExtensionContext) => {
+    const active = pendingCapture;
+    if (active) {
+      const snap = await active.promise;
+      if (captureToken !== active.token) return;
+      if (pendingCapture === active) {
+        pendingCapture = null;
+        pendingSnapshot = snap ? { snapshot: snap, baselineUserId: active.baselineUserId } : null;
+      }
+    }
+    bindPendingSnapshot(ctx);
+  };
+
+  return {
+    reset(ctx?: ExtensionContext) {
+      captureToken += 1;
+      pendingSnapshot = null;
+      pendingCapture = null;
+      if (ctx) seedBoundUserIds(ctx, boundUserEntryIds);
+    },
+    clearAll() {
+      captureToken += 1;
+      pendingSnapshot = null;
+      pendingCapture = null;
+      boundUserEntryIds.clear();
+    },
+    startCapture(ctx: ExtensionContext) {
+      // Launch pre-turn snapshot asynchronously so user message rendering and LLM submission
+      // never block on Git I/O; tool_call/message_start/turn_end/agent_end barrier on it before mutations.
+      captureToken += 1;
+      const token = captureToken;
+      const baselineUserId = findLatestUserEntryId(getSessionBranchEntries(ctx));
+      pendingSnapshot = null;
+      const promise = capturePendingTurnSnapshot(ctx, env).catch(() => null);
+      const capture: PendingSnapshotCapture = { token, baselineUserId, promise };
+      pendingCapture = capture;
+      void promise.then((snap) => {
+        if (captureToken !== token || pendingCapture !== capture) return;
+        pendingCapture = null;
+        pendingSnapshot = snap ? { snapshot: snap, baselineUserId } : null;
+      });
+    },
+    settleAndBind,
+    async settleAndFinishTurn(ctx: ExtensionContext) {
+      const token = captureToken;
+      await settleAndBind(ctx);
+      if (captureToken === token) {
+        pendingSnapshot = null;
+        pendingCapture = null;
+      }
+    },
+  };
+}
+
+export function registerRewindExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+  const snapshots = createPendingSnapshotCoordinator(pi, env);
+  let sessionEpoch = 0;
+  let closeActivePanel: ((outcome: RewindPanelOutcome) => void) | null = null;
+
+  const resetPending = (ctx?: ExtensionContext) => {
+    sessionEpoch += 1;
+    snapshots.reset(ctx);
+    const close = closeActivePanel;
+    closeActivePanel = null;
+    close?.({ kind: "aborted" });
+  };
+
   pi.on("session_start", (_event, ctx) => resetPending(ctx));
   pi.on("session_tree", (_event, ctx) => resetPending(ctx));
-  pi.on("session_shutdown", () => { resetPending(); boundUserEntryIds.clear(); });
-
-  pi.on("before_agent_start", async (_event, ctx) => {
-    const startEpoch = sessionEpoch;
-    pendingSnapshot = null;
-    const snap = await capturePendingTurnSnapshot(ctx, env);
-    if (sessionEpoch === startEpoch) pendingSnapshot = snap;
+  pi.on("session_shutdown", () => { resetPending(); snapshots.clearAll(); });
+  pi.on("before_agent_start", (_event, ctx) => snapshots.startCapture(ctx));
+  pi.on("message_start", async (event, ctx) => {
+    if ((event as { message?: { role?: unknown } })?.message?.role === "assistant") {
+      await snapshots.settleAndBind(ctx);
+    }
   });
-
-  pi.on("message_start", (event, ctx) => {
-    if ((event as { message?: { role?: unknown } })?.message?.role === "assistant") bindPendingSnapshot(ctx);
-  });
-  pi.on("tool_call", (_event, ctx) => bindPendingSnapshot(ctx));
-  pi.on("turn_end", (_event, ctx) => bindPendingSnapshot(ctx));
-  pi.on("agent_end", (_event, ctx) => { bindPendingSnapshot(ctx); pendingSnapshot = null; });
+  pi.on("tool_call", async (_event, ctx) => snapshots.settleAndBind(ctx));
+  pi.on("turn_end", async (_event, ctx) => snapshots.settleAndBind(ctx));
+  pi.on("agent_end", async (_event, ctx) => snapshots.settleAndFinishTurn(ctx));
 
   pi.registerCommand("rewind", {
     description: "Rewind conversation and/or workspace files to a previous turn checkpoint",
     async handler(_args, ctx) {
+      if (typeof ctx.isIdle !== "function" || ctx.isIdle()) {
+        await snapshots.settleAndBind(ctx);
+      }
       await handleRewindCommand({
         pi,
         env,

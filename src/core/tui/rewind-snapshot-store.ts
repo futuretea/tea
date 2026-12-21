@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmdirSync,
   unlinkSync,
   writeFileSync,
@@ -17,8 +18,13 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { ProtectedPathRule } from "../config-schema.js";
 import { scrubSubprocessEnv } from "../guard/subprocess-env.js";
-import { findProtectedPathHitForFile } from "../protected-paths.js";
+import { createProtectedPathFileMatcher, findProtectedPathHitForFile } from "../protected-paths.js";
 import { isVerifiedTwlRunStatePath } from "../workflow/run-guard.js";
+import {
+  createSnapshotPathCanonicalizer,
+  persistShadowIndexCache,
+  stageSafeFilesWithIndexCache,
+} from "./rewind-index-cache.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -175,7 +181,14 @@ function syncShadowExcludeFile(shadowDir: string, repoRoot: string): void {
   const lines = [".git/", `${WORKFLOW_RUNS_PREFIX}/`];
   const repoExcludeContent = readOptionalRepoExclude(repoRoot);
   if (repoExcludeContent) lines.push("", repoExcludeContent);
-  writeFileSync(join(infoDir, "exclude"), `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+  const tmpPath = join(infoDir, `exclude.tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
+  try {
+    writeFileSync(tmpPath, `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, join(infoDir, "exclude"));
+  } catch (err) {
+    tryUnlink(tmpPath);
+    throw err;
+  }
 }
 
 function tryChmodOwnerOnly(dirPath: string): boolean {
@@ -268,11 +281,17 @@ async function listSafeSnapshotFiles(params: {
     { cwd: params.repoRoot, env: params.gitEnv, timeoutMs: params.timeoutMs },
   );
   if (!stdout) return [];
+  const canonicalize = createSnapshotPathCanonicalizer(params.repoRoot);
+  const protectedMatcher = createProtectedPathFileMatcher(params.protectedPaths, params.repoRoot, params.policyBaseCwd);
   const safeFiles: string[] = [];
   for (const relPath of stdout.split("\0")) {
     // Skip empty tokens and nested git repo directories (which ls-files reports with a trailing '/').
     if (!relPath || relPath.endsWith("/")) continue;
-    if (isProtectedRewindPath(relPath, params.repoRoot, params.protectedPaths, params.policyBaseCwd)) continue;
+    if (!isSafeRepoRelativePath(relPath)) continue;
+    const absPath = join(params.repoRoot, relPath);
+    const canonicalAbs = canonicalize(absPath);
+    if (isVerifiedTwlRunStatePath(absPath, params.repoRoot, canonicalAbs)) continue;
+    if (protectedMatcher.match(absPath, canonicalAbs) !== null) continue;
     safeFiles.push(relPath);
   }
   return safeFiles;
@@ -294,29 +313,34 @@ export async function captureRewindSnapshot(params: {
   const indexPath = makeTempIndexPath(shadowDir);
   const gitEnv = buildGitEnv(env, indexPath);
   try {
-    const safeFiles = await listSafeSnapshotFiles({
-      shadowDir,
-      repoRoot: params.repoRoot,
-      gitEnv,
-      protectedPaths: params.protectedPaths ?? [],
-      policyBaseCwd: params.policyBaseCwd,
-      timeoutMs,
-    });
-    if (safeFiles.length > 0) {
-      await runGitWithStdin(
-        ["--git-dir", shadowDir, "--work-tree", params.repoRoot, "update-index", "--add", "-z", "--stdin"],
-        `${safeFiles.join("\0")}\0`,
-        { cwd: params.repoRoot, env: gitEnv, timeoutMs },
-      );
-    }
-    const [{ stdout: treeOut }, headCommit] = await Promise.all([
-      runGit(["--git-dir", shadowDir, "write-tree"], { env: gitEnv, timeoutMs }),
+    const [safeFiles, headCommit] = await Promise.all([
+      listSafeSnapshotFiles({
+        shadowDir,
+        repoRoot: params.repoRoot,
+        gitEnv,
+        protectedPaths: params.protectedPaths ?? [],
+        policyBaseCwd: params.policyBaseCwd,
+        timeoutMs,
+      }),
       readHeadCommit(params.repoRoot, env, timeoutMs),
     ]);
+    const unchangedSeededMtimeMs = await stageSafeFilesWithIndexCache({
+      shadowDir,
+      repoRoot: params.repoRoot,
+      indexPath,
+      safeFiles,
+      gitEnv,
+      timeoutMs,
+      runGit,
+      runGitWithStdin,
+      cleanupTempIndex,
+    });
+    const { stdout: treeOut } = await runGit(["--git-dir", shadowDir, "write-tree"], { env: gitEnv, timeoutMs });
     const treeHash = treeOut.trim();
     if (!isValidGitHash(treeHash)) {
       throw new Error(`Invalid rewind tree hash: ${treeHash || "(empty)"}`);
     }
+    persistShadowIndexCache(shadowDir, indexPath, safeFiles.length > 0, unchangedSeededMtimeMs);
     return { treeHash, headCommit, repoRoot: params.repoRoot, capturedAt: Date.now() };
   } finally {
     cleanupTempIndex(indexPath);

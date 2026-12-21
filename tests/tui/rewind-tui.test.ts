@@ -598,4 +598,64 @@ describe("registerRewindExtension end-to-end command and checkpoint lifecycle", 
       expect(navCalls.length).toBe(navCountBefore);
     }
   });
+
+  it("keeps before_agent_start non-blocking, barriers on tool_call, and drops stale captures on session_tree", async () => {
+    const repo = makeTempDir("tea-rewind-async-repo-");
+    const teaHome = makeTempDir("tea-rewind-async-home-");
+    initGitRepo(repo);
+    const h = setupRewindHarness(repo, teaHome);
+
+    // 1) before_agent_start MUST return synchronously (not a Promise) so prompt rendering never blocks
+    const beforeHandlers = h.handlers.get("before_agent_start") ?? [];
+    expect(beforeHandlers).toHaveLength(1);
+    const syncReturn = beforeHandlers[0]!({}, h.baseCtx);
+    expect(syncReturn).toBeUndefined();
+
+    // 2) Even if tool_call fires immediately before message_start(assistant), it barriers on the capture
+    // and binds the checkpoint before the tool runs.
+    h.branchEntries.push({ id: "u-tool", type: "message", message: { role: "user", content: "edit file", timestamp: 1000 } });
+    await h.emit("tool_call", { toolName: "edit" });
+    expect(h.appended.filter((e) => e.customType === REWIND_CHECKPOINT_ENTRY_TYPE)).toHaveLength(1);
+    // Calling message_start/turn_end/agent_end afterwards must not duplicate the checkpoint
+    await h.emit("message_start", { message: { role: "assistant" } });
+    await h.emit("turn_end");
+    await h.emit("agent_end");
+    expect(h.appended.filter((e) => e.customType === REWIND_CHECKPOINT_ENTRY_TYPE)).toHaveLength(1);
+
+    // 3) Parallel barriers (message_start + concurrent tool_call) on one in-flight capture emit exactly 1 checkpoint
+    beforeHandlers[0]!({}, h.baseCtx);
+    h.branchEntries.push({ id: "u-parallel", type: "message", message: { role: "user", content: "parallel", timestamp: 1500 } });
+    await Promise.all([
+      h.emit("message_start", { message: { role: "assistant" } }),
+      h.emit("tool_call", { toolName: "edit" }),
+      h.emit("tool_call", { toolName: "write" }),
+    ]);
+    expect(h.appended.filter((e) => e.customType === REWIND_CHECKPOINT_ENTRY_TYPE)).toHaveLength(2);
+
+    // 4) Switching session_tree while a capture & barrier are in flight discards the stale capture
+    // and never steals a subsequent turn's snapshot
+    beforeHandlers[0]!({}, h.baseCtx);
+    const staleBarrier = h.emit("tool_call", { toolName: "edit" });
+    await h.emit("session_tree");
+    // Start a fresh turn on the new branch before staleBarrier finishes
+    beforeHandlers[0]!({}, h.baseCtx);
+    await staleBarrier;
+    h.branchEntries.push({ id: "u-new-branch", type: "message", message: { role: "user", content: "new branch", timestamp: 2000 } });
+    await h.emit("agent_end");
+    const checkpointsAfterBranch = h.appended.filter((e) => e.customType === REWIND_CHECKPOINT_ENTRY_TYPE);
+    expect(checkpointsAfterBranch).toHaveLength(3);
+    expect((checkpointsAfterBranch.at(-1)?.data as { userEntryId?: string }).userEntryId).toBe("u-new-branch");
+
+    // 5) Custom-triggered or aborted turn must NEVER bind a post-mutation snapshot onto an earlier unbound user turn
+    h.branchEntries.push({ id: "u-unbound", type: "message", message: { role: "user", content: "unbound turn", timestamp: 3000 } });
+    writeFileSync(join(repo, "main.ts"), "export const step = 777;\n", "utf8");
+    // before_agent_start runs for a custom-triggered turn (no new role:"user" entry is appended)
+    beforeHandlers[0]!({}, h.baseCtx);
+    await h.emit("message_start", { message: { role: "assistant" } });
+    await h.emit("tool_call", { toolName: "read" });
+    await h.emit("agent_end");
+    const finalCheckpoints = h.appended.filter((e) => e.customType === REWIND_CHECKPOINT_ENTRY_TYPE);
+    expect(finalCheckpoints).toHaveLength(3);
+    expect(finalCheckpoints.some((e) => (e.data as { userEntryId?: string }).userEntryId === "u-unbound")).toBe(false);
+  });
 });

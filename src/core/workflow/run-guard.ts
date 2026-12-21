@@ -109,11 +109,11 @@ function checkVerifiedStateAtPath(targetPath: string): boolean {
   return false;
 }
 
-export function isVerifiedTwlRunStatePath(rawPath: string, cwd?: string): boolean {
+export function isVerifiedTwlRunStatePath(rawPath: string, cwd?: string, precomputedCanonicalAbs?: string): boolean {
   const cleaned = cleanCandidateToken(rawPath);
   if (!cleaned) return false;
   const abs = isAbsolute(cleaned) ? resolve(cleaned) : resolve(cwd ?? process.cwd(), cleaned);
-  const canonical = canonicalizePathBestEffort(abs);
+  const canonical = precomputedCanonicalAbs ?? canonicalizePathBestEffort(abs);
   const rawBase = basename(abs);
   const canonicalBase = basename(canonical);
 
