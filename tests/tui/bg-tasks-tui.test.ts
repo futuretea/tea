@@ -1,0 +1,384 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  READONLY_SUBAGENT_EXCLUDED_TOOLS,
+  SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
+} from "../../src/core/subagent/subagent-isolation.js";
+import {
+  type FooterThemeAdapter,
+  type FooterThemeColor,
+  measureVisibleWidth,
+  stripAnsi,
+} from "../../src/core/tui-footer.js";
+import { BgProcessManager } from "../../src/core/tui/bg-process-manager.js";
+import { BgTasksPanelState, renderBgTasksPanel } from "../../src/core/tui/bg-tasks-panel.js";
+import {
+  BG_TASKS_STATUS_KEY,
+  BG_TASK_TOOL_NAME,
+  TeaBgTasksPanel,
+  registerBgTasksExtension,
+} from "../../src/extensions/tui/bg-tasks-ext.js";
+import { renderInVirtualTerminal } from "./virtual-terminal.js";
+
+const COLOR_CODES: Record<FooterThemeColor, string> = {
+  accent: "36",
+  border: "90",
+  borderAccent: "36",
+  borderMuted: "90",
+  success: "32",
+  error: "31",
+  warning: "33",
+  muted: "37",
+  dim: "2",
+  text: "0",
+};
+
+const ANSI_THEME: FooterThemeAdapter = {
+  fg(color, text) {
+    return `\x1b[${COLOR_CODES[color] ?? "37"}m${text}\x1b[0m`;
+  },
+  bold(text) {
+    return `\x1b[1m${text}\x1b[0m`;
+  },
+};
+
+const tempDirs: string[] = [];
+const managers: BgProcessManager[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createTestManager(): BgProcessManager {
+  const m = new BgProcessManager();
+  managers.push(m);
+  return m;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition.`);
+}
+
+afterEach(() => {
+  while (managers.length > 0) {
+    managers.pop()?.forceKillAllSync();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+interface RegisteredHarness {
+  tools: Map<string, { execute: Function; executionMode?: string; renderShell?: string }>;
+  commands: Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void>; getArgumentCompletions?: (prefix: string) => unknown }>;
+  handlers: Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>;
+}
+
+function createExtensionHarness(manager: BgProcessManager, env: NodeJS.ProcessEnv): RegisteredHarness {
+  const tools = new Map<string, { execute: Function; executionMode?: string; renderShell?: string }>();
+  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void>; getArgumentCompletions?: (prefix: string) => unknown }>();
+  const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+
+  const pi = {
+    on(event: string, fn: (event: unknown, ctx: ExtensionContext) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+    },
+    registerTool(spec: { name: string; execute: Function; executionMode?: string; renderShell?: string }) {
+      tools.set(spec.name, spec);
+    },
+    registerCommand(name: string, spec: { handler: (args: string, ctx: ExtensionContext) => Promise<void>; getArgumentCompletions?: (prefix: string) => unknown }) {
+      commands.set(name, spec);
+    },
+  } as unknown as ExtensionAPI;
+
+  registerBgTasksExtension(pi, env, manager);
+  return { tools, commands, handlers };
+}
+
+function createMockCtx(options: {
+  cwd: string;
+  mode?: string;
+  readonlyMode?: boolean;
+  customImpl?: (factory: Function, opts?: unknown) => Promise<unknown>;
+}) {
+  const statuses = new Map<string, string | undefined>();
+  const notifications: Array<{ text: string; level: string }> = [];
+  let editorText = "";
+  const entries = options.readonlyMode
+    ? [{ type: "custom", customType: "tea-readonly-mode", data: { enabled: true } }]
+    : [];
+  const ctx = {
+    cwd: options.cwd,
+    hasUI: (options.mode ?? "tui") === "tui",
+    mode: options.mode ?? "tui",
+    sessionManager: {
+      getBranch: () => entries,
+      getEntries: () => entries,
+    },
+    ui: {
+      setStatus(key: string, text: string | undefined) {
+        statuses.set(key, text);
+      },
+      notify(text: string, level: string) {
+        notifications.push({ text, level });
+      },
+      setEditorText(text: string) {
+        editorText = text;
+      },
+      custom: options.customImpl,
+    },
+  } as unknown as ExtensionContext;
+  return { ctx, statuses, notifications, getEditorText: () => editorText };
+}
+
+describe("bg-tasks TUI rendering & extension lifecycle", () => {
+  it("renders list and scrollable live log views within terminal width at 24/60/80/120 cols", async () => {
+    const tasks = [
+      {
+        id: "bg-1",
+        label: "pnpm dev --port 3000 --host 0.0.0.0 with a very long description",
+        command: "pnpm dev --port 3000 --host 0.0.0.0",
+        cwd: "/tmp/demo",
+        pid: 4242,
+        status: "running" as const,
+        startedAt: 1000,
+        exitCode: null,
+        signal: null,
+        lineCount: 25,
+        droppedLines: 12,
+      },
+      {
+        id: "bg-2",
+        label: "pytest --watch",
+        command: "pytest --watch",
+        cwd: "/tmp/demo",
+        pid: 4243,
+        status: "failed" as const,
+        startedAt: 1000,
+        endedAt: 6200,
+        exitCode: 1,
+        signal: null,
+        lineCount: 4,
+        droppedLines: 0,
+      },
+    ];
+    const logLines = Array.from({ length: 25 }, (_, i) => `log line ${i + 1}: server listening on http://127.0.0.1:3000`);
+    const state = new BgTasksPanelState(tasks);
+
+    for (const width of [24, 60, 80, 120]) {
+      const listLines = renderBgTasksPanel(state, () => logLines, width, ANSI_THEME, () => 4500);
+      for (const line of listLines) {
+        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(width);
+      }
+      const vtList = await renderInVirtualTerminal(listLines, { cols: width, rows: 24 });
+      expect(vtList.wrappedRows).toEqual([]);
+      expect(vtList.rows.join("\n")).toContain("bg-1");
+    }
+
+    state.handleInput("\r");
+    expect(state.snapshot.view).toBe("logs");
+    for (const width of [24, 60, 80, 120]) {
+      const logView = renderBgTasksPanel(state, () => logLines, width, ANSI_THEME, () => 4500);
+      for (const line of logView) {
+        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(width);
+      }
+      const vtLogs = await renderInVirtualTerminal(logView, { cols: width, rows: 28 });
+      expect(vtLogs.wrappedRows).toEqual([]);
+      if (width >= 120) {
+        const plain = logView.map(stripAnsi).join("\n");
+        expect(plain).toContain("LIVE");
+        expect(plain).toContain("log line 25");
+      }
+    }
+
+    state.handleInput("\x1b[H"); // Home -> scroll to top
+    expect(state.snapshot.followTail).toBe(false);
+    expect(state.snapshot.logScroll).toBe(0);
+    const topView = renderBgTasksPanel(state, () => logLines, 100, ANSI_THEME, () => 4500);
+    expect(topView.map(stripAnsi).join("\n")).toContain("earlier line(s) trimmed");
+  });
+
+  it("excludes background_task from subagents and /btw side sessions", () => {
+    expect(SUBAGENT_ALWAYS_EXCLUDED_TOOLS).toContain(BG_TASK_TOOL_NAME);
+    expect(READONLY_SUBAGENT_EXCLUDED_TOOLS).toContain(BG_TASK_TOOL_NAME);
+  });
+
+  it("enforces /readonly, protectedPaths (including custom cwd traversal), and git commit blocking with terminate: true", async () => {
+    const cwd = makeTempDir("tea-bg-guard-");
+    mkdirSync(join(cwd, ".git"), { recursive: true });
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    const teaHome = makeTempDir("tea-home-guard-");
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        guardrails: {
+          protectedPaths: [
+            { glob: ".git/**", reason: "Do not mutate git internals" },
+            { glob: "src/.env", reason: "Do not mutate env secrets" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    const env = { ...process.env, TEA_HOME: teaHome, TEA_BG_ENV_TEST: "custom-env-42" };
+    const manager = createTestManager();
+    const { tools, handlers } = createExtensionHarness(manager, env);
+    const tool = tools.get(BG_TASK_TOOL_NAME)!;
+    const toolCallHandlers = handlers.get("tool_call") ?? [];
+    expect(tool.executionMode).toBe("sequential");
+    expect(tool.renderShell).toBe("self");
+    expect(toolCallHandlers.length).toBeGreaterThan(0);
+
+    const runToolCallHook = (input: Record<string, unknown>, ctx: ExtensionContext) => {
+      for (const fn of toolCallHandlers) {
+        const res = fn({ toolName: BG_TASK_TOOL_NAME, input }, ctx);
+        if (res) return res as { block?: boolean; terminate?: boolean; reason?: string };
+      }
+      return undefined;
+    };
+
+    const readonlyMock = createMockCtx({ cwd, readonlyMode: true });
+    expect(runToolCallHook({ action: "start", command: "touch should-block.txt" }, readonlyMock.ctx)).toMatchObject({
+      block: true,
+      terminate: true,
+    });
+    await expect(
+      tool.execute("c1", { action: "start", command: "touch should-block.txt" }, undefined, undefined, readonlyMock.ctx),
+    ).rejects.toThrow(/guard-readonly/);
+
+    const normalMock = createMockCtx({ cwd });
+    expect(runToolCallHook({ action: "start", command: 'git commit -m "bypass"' }, normalMock.ctx)).toMatchObject({
+      block: true,
+      terminate: true,
+    });
+    await expect(
+      tool.execute("c2", { action: "start", command: 'git commit -m "bypass"' }, undefined, undefined, normalMock.ctx),
+    ).rejects.toThrow(/git commit/i);
+
+    await expect(
+      tool.execute("c3", { action: "start", command: "touch hook", cwd: ".git" }, undefined, undefined, normalMock.ctx),
+    ).rejects.toThrow(/protected/i);
+
+    // Parent traversal bypass via custom cwd ("src" -> "../.git/config")
+    expect(
+      runToolCallHook({ action: "start", command: "echo x > ../.git/config", cwd: "src" }, normalMock.ctx),
+    ).toMatchObject({ block: true, terminate: true });
+    await expect(
+      tool.execute("c4", { action: "start", command: "echo x > ../.git/config", cwd: "src" }, undefined, undefined, normalMock.ctx),
+    ).rejects.toThrow(/protected/i);
+
+    // Specific-file glob bypass via custom cwd ("src" -> ".env" matching "src/.env")
+    expect(
+      runToolCallHook({ action: "start", command: "echo x > .env", cwd: "src" }, normalMock.ctx),
+    ).toMatchObject({ block: true, terminate: true });
+    await expect(
+      tool.execute("c5", { action: "start", command: "echo x > .env", cwd: "src" }, undefined, undefined, normalMock.ctx),
+    ).rejects.toThrow(/protected/i);
+
+    // Forwarded extension-scoped env reaches child process
+    const okRes = await tool.execute(
+      "c6",
+      {
+        action: "start",
+        command: `${JSON.stringify(process.execPath)} -e "console.log(process.env.TEA_BG_ENV_TEST)"`,
+      },
+      undefined,
+      undefined,
+      normalMock.ctx,
+    );
+    expect(okRes.details.task.id).toBe("bg-1");
+    await waitFor(() => manager.get("bg-1")?.status === "exited");
+    expect(manager.getLogs("bg-1")?.lines).toContain("custom-env-42");
+  });
+
+  it("preserves running processes and re-syncs status badge across /clear (new) and stops on quit", async () => {
+    const cwd = makeTempDir("tea-bg-life-");
+    const teaHome = makeTempDir("tea-home-life-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const manager = createTestManager();
+    const { tools, handlers } = createExtensionHarness(manager, env);
+    const tool = tools.get(BG_TASK_TOOL_NAME)!;
+
+    const session1 = createMockCtx({ cwd });
+    for (const fn of handlers.get("session_start") ?? []) fn({}, session1.ctx);
+
+    const res = await tool.execute(
+      "c-start",
+      {
+        action: "start",
+        command: `${JSON.stringify(process.execPath)} -e "console.log('booted'); setInterval(() => {}, 1000);"`,
+        label: "api server",
+      },
+      undefined,
+      undefined,
+      session1.ctx,
+    );
+    expect(res.content[0].text).toContain("bg-1");
+    expect(session1.statuses.get(BG_TASKS_STATUS_KEY)).toBe("[bg: 1 running · /tasks]");
+
+    // /clear triggers session_shutdown(reason: "new") -> process MUST survive
+    for (const fn of handlers.get("session_shutdown") ?? []) fn({ reason: "new" }, session1.ctx);
+    expect(manager.runningCount()).toBe(1);
+
+    // Next session starts -> status bar immediately re-syncs
+    const session2 = createMockCtx({ cwd });
+    for (const fn of handlers.get("session_start") ?? []) fn({}, session2.ctx);
+    expect(session2.statuses.get(BG_TASKS_STATUS_KEY)).toBe("[bg: 1 running · /tasks]");
+
+    // Quit triggers session_shutdown(reason: "quit") -> process MUST be stopped
+    for (const fn of handlers.get("session_shutdown") ?? []) fn({ reason: "quit" }, session2.ctx);
+    await waitFor(() => manager.runningCount() === 0);
+    expect(manager.get("bg-1")?.status).toBe("stopped");
+  });
+
+  it("mounts /tasks as an inline panel with capturesViewportInput and supports in-place stop + /bg alias", async () => {
+    const cwd = makeTempDir("tea-bg-panel-");
+    const teaHome = makeTempDir("tea-home-panel-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const manager = createTestManager();
+    const { commands } = createExtensionHarness(manager, env);
+    expect(commands.has("tasks")).toBe(true);
+    expect(commands.has("bg")).toBe(true);
+
+    manager.start({
+      command: `${JSON.stringify(process.execPath)} -e "console.log('alive'); setInterval(() => {}, 1000);"`,
+      cwd,
+      label: "watcher",
+    });
+
+    let capturedPanel: TeaBgTasksPanel | null = null;
+    let capturedOverlayOpt: unknown = undefined;
+    const mock = createMockCtx({
+      cwd,
+      customImpl: async (factory, opts) => {
+        capturedOverlayOpt = opts;
+        return await new Promise((resolve) => {
+          const panel = factory({ requestRender() {} }, ANSI_THEME, {}, resolve) as TeaBgTasksPanel;
+          capturedPanel = panel;
+          expect(panel.capturesViewportInput).toBe(true);
+          panel.handleInput("x"); // stop in-place without closing panel
+          panel.handleInput("r"); // close and prefill /tasks run
+        });
+      },
+    });
+
+    await commands.get("bg")!.handler("", mock.ctx);
+    expect(capturedOverlayOpt).toBeUndefined();
+    expect(capturedPanel).not.toBeNull();
+    expect(mock.getEditorText()).toBe("/tasks run ");
+    await waitFor(() => manager.runningCount() === 0);
+  });
+});

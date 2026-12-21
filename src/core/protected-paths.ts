@@ -490,36 +490,39 @@ export function isProtectedSegmentWriter(head: { bin: string; args: string[] }):
   return predicate ? predicate(head.args) : false;
 }
 
-export function matchesProtectedPath(rawPath: string, rule: ProtectedPathRule, cwd?: string): boolean {
+function matchesPathRelativeToBase(abs: string, canonicalAbs: string, glob: string, base: string): boolean {
+  const rel = toPosixPath(relative(base, abs));
+  if (rel && !rel.startsWith("..") && minimatch(rel, glob, { dot: true })) return true;
+  const canonicalRel = toPosixPath(relative(canonicalizePathBestEffort(base), canonicalAbs));
+  return Boolean(canonicalRel && !canonicalRel.startsWith("..") && minimatch(canonicalRel, glob, { dot: true }));
+}
+
+export function matchesProtectedPath(
+  rawPath: string,
+  rule: ProtectedPathRule,
+  cwd?: string,
+  matchBaseCwd?: string,
+): boolean {
   const cleaned = rawPath.trim().replace(/^["']|["']$/g, "");
   if (!cleaned) return false;
-  const posix = toPosixPath(cleaned);
-  if (minimatch(posix, rule.glob, { dot: true })) return true;
-
-  if (cwd) {
-    const abs = isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned);
-    if (minimatch(toPosixPath(abs), rule.glob, { dot: true })) return true;
-    const rel = toPosixPath(relative(cwd, abs));
-    if (rel && !rel.startsWith("..") && minimatch(rel, rule.glob, { dot: true })) return true;
-
-    const canonicalCwd = canonicalizePathBestEffort(cwd);
-    const canonicalAbs = canonicalizePathBestEffort(abs);
-    if (minimatch(toPosixPath(canonicalAbs), rule.glob, { dot: true })) return true;
-    const canonicalRel = toPosixPath(relative(canonicalCwd, canonicalAbs));
-    if (canonicalRel && !canonicalRel.startsWith("..") && minimatch(canonicalRel, rule.glob, { dot: true })) {
-      return true;
-    }
-  }
-  return false;
+  if (minimatch(toPosixPath(cleaned), rule.glob, { dot: true })) return true;
+  if (!cwd) return false;
+  const abs = isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned);
+  const canonicalAbs = canonicalizePathBestEffort(abs);
+  if (minimatch(toPosixPath(abs), rule.glob, { dot: true })) return true;
+  if (minimatch(toPosixPath(canonicalAbs), rule.glob, { dot: true })) return true;
+  if (matchesPathRelativeToBase(abs, canonicalAbs, rule.glob, cwd)) return true;
+  return Boolean(matchBaseCwd && matchBaseCwd !== cwd && matchesPathRelativeToBase(abs, canonicalAbs, rule.glob, matchBaseCwd));
 }
 
 export function findProtectedPathHitForFile(
   rawPath: string,
   rules: ReadonlyArray<ProtectedPathRule>,
   cwd?: string,
+  matchBaseCwd?: string,
 ): ProtectedPathRule | null {
   for (const rule of rules) {
-    if (matchesProtectedPath(rawPath, rule, cwd)) return rule;
+    if (matchesProtectedPath(rawPath, rule, cwd, matchBaseCwd)) return rule;
   }
   return null;
 }
@@ -528,10 +531,11 @@ function findRedirectionProtectedHit(
   segment: string,
   rules: ReadonlyArray<ProtectedPathRule>,
   cwd?: string,
+  matchBaseCwd?: string,
 ): ProtectedPathRule | null {
   for (const target of extractRedirectionTargets(segment)) {
     if (target === "/dev/null") continue;
-    const hit = findProtectedPathHitForFile(target, rules, cwd);
+    const hit = findProtectedPathHitForFile(target, rules, cwd, matchBaseCwd);
     if (hit) return hit;
   }
   return null;
@@ -541,13 +545,14 @@ function findWriterCandidateProtectedHit(
   segment: string,
   rules: ReadonlyArray<ProtectedPathRule>,
   cwd?: string,
+  matchBaseCwd?: string,
 ): ProtectedPathRule | null {
   const candidates = segment.match(/[^\s"'`(),;]+/g) ?? [];
   for (const rawCandidate of candidates) {
     const eqIdx = rawCandidate.indexOf("=");
     const candidate = eqIdx >= 0 ? rawCandidate.slice(eqIdx + 1) : rawCandidate;
     if (!candidate) continue;
-    const hit = findProtectedPathHitForFile(candidate, rules, cwd);
+    const hit = findProtectedPathHitForFile(candidate, rules, cwd, matchBaseCwd);
     if (hit) return hit;
   }
   return null;
@@ -558,23 +563,16 @@ function findProtectedPathHitInSegment(
   rules: ReadonlyArray<ProtectedPathRule>,
   cwd: string | undefined,
   depth: number,
+  matchBaseCwd?: string,
 ): ProtectedPathRule | null {
-  // 1. Check quote-aware redirection targets (>, >>, >|, 1>, 2>, &>, >&file; excludes >&fd and /dev/null)
-  const redirHit = findRedirectionProtectedHit(segment, rules, cwd);
+  const redirHit = findRedirectionProtectedHit(segment, rules, cwd, matchBaseCwd);
   if (redirHit) return redirHit;
-
   const head = parseCommandHead(segment);
   if (!head) return null;
-
-  // 2. Recursively inspect nested shell invocations (sh/bash/zsh -c, pwsh -Command)
   const nestedCmd = extractNestedShellCommand(head.bin, head.args);
-  if (nestedCmd) {
-    return findProtectedPathHitInCommand(nestedCmd, rules, cwd, depth + 1);
-  }
-
-  // 3. Check command-position writer/deleter/inline-eval against path-like fragments in this segment
+  if (nestedCmd) return findProtectedPathHitInCommand(nestedCmd, rules, cwd, depth + 1, matchBaseCwd);
   if (!isProtectedSegmentWriter(head)) return null;
-  return findWriterCandidateProtectedHit(segment, rules, cwd);
+  return findWriterCandidateProtectedHit(segment, rules, cwd, matchBaseCwd);
 }
 
 export function findProtectedPathHitInCommand(
@@ -582,11 +580,12 @@ export function findProtectedPathHitInCommand(
   rules: ReadonlyArray<ProtectedPathRule>,
   cwd?: string,
   depth = 0,
+  matchBaseCwd?: string,
 ): ProtectedPathRule | null {
   if (rules.length === 0) return null;
   if (depth > 3) return NESTED_DEPTH_FAIL_CLOSED_RULE;
   for (const segment of splitShellSegments(command)) {
-    const hit = findProtectedPathHitInSegment(segment, rules, cwd, depth);
+    const hit = findProtectedPathHitInSegment(segment, rules, cwd, depth, matchBaseCwd);
     if (hit) return hit;
   }
   return null;

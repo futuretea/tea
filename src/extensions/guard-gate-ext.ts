@@ -177,7 +177,7 @@ function didToolResultMutateWorkspace(
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): boolean {
-  if (SUBAGENT_MUTATION_TOOLS.has(event.toolName)) {
+  if (SUBAGENT_MUTATION_TOOLS.has(event.toolName) || event.toolName === "background_task") {
     const details = event.details as { mutated?: unknown } | undefined;
     return details?.mutated === true;
   }

@@ -1,0 +1,364 @@
+import { matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { alignRow, formatSubagentDuration } from "../subagent/subagent-render-helpers.js";
+import {
+  type FooterThemeAdapter,
+  type FooterThemeColor,
+  measureVisibleWidth,
+  truncateAnsiToWidth,
+} from "../tui-footer.js";
+import { type ActionHintItem, formatActionHintItems } from "./action-hint.js";
+import { type BgTaskRecord, type BgTaskStatus, sanitizeBgLogLine } from "./bg-process-manager.js";
+
+const MAX_LIST_ROWS = 8;
+const MAX_LOG_VIEWPORT_ROWS = 14;
+
+export type BgTasksPanelAction =
+  | { readonly kind: "close" }
+  | { readonly kind: "stop"; readonly taskId: string }
+  | { readonly kind: "clear_completed" }
+  | { readonly kind: "prefill_run" };
+
+export interface BgTasksPanelSnapshot {
+  readonly view: "list" | "logs";
+  readonly tasks: readonly BgTaskRecord[];
+  readonly selectedIndex: number;
+  readonly selectedTask: BgTaskRecord | undefined;
+  readonly logScroll: number;
+  readonly followTail: boolean;
+}
+
+export class BgTasksPanelState {
+  private tasks: readonly BgTaskRecord[];
+  private view: "list" | "logs" = "list";
+  private selectedIndex = 0;
+  private logScroll = 0;
+  private maxLogScroll = 0;
+  private followTail = true;
+
+  constructor(tasks: readonly BgTaskRecord[], initialLogTaskId?: string) {
+    this.tasks = tasks;
+    if (initialLogTaskId) {
+      const target = initialLogTaskId.trim().replace(/^#/, "");
+      const idx = tasks.findIndex((t) => t.id === target);
+      if (idx >= 0) {
+        this.selectedIndex = idx;
+        this.view = "logs";
+        this.followTail = true;
+      }
+    }
+  }
+
+  updateTasks(next: readonly BgTaskRecord[]): void {
+    const prevId = this.tasks[this.selectedIndex]?.id;
+    this.tasks = next;
+    if (next.length === 0) {
+      this.selectedIndex = 0;
+      this.view = "list";
+      return;
+    }
+    if (prevId) {
+      const found = next.findIndex((t) => t.id === prevId);
+      if (found >= 0) {
+        this.selectedIndex = found;
+        return;
+      }
+    }
+    if (this.selectedIndex >= next.length) this.selectedIndex = next.length - 1;
+  }
+
+  syncLogBounds(maxScroll: number): void {
+    this.maxLogScroll = Math.max(0, maxScroll);
+    if (this.followTail) this.logScroll = this.maxLogScroll;
+    else if (this.logScroll > this.maxLogScroll) this.logScroll = this.maxLogScroll;
+  }
+
+  get snapshot(): BgTasksPanelSnapshot {
+    return {
+      view: this.view,
+      tasks: this.tasks,
+      selectedIndex: this.selectedIndex,
+      selectedTask: this.tasks[this.selectedIndex],
+      logScroll: this.logScroll,
+      followTail: this.followTail,
+    };
+  }
+
+  handleInput(data: string): BgTasksPanelAction | null {
+    if (matchesKey(data, "ctrl+c")) return { kind: "close" };
+    return this.view === "logs" ? this.handleLogsInput(data) : this.handleListInput(data);
+  }
+
+  private handleListInput(data: string): BgTasksPanelAction | null {
+    if (matchesKey(data, "escape") || data === "q") return { kind: "close" };
+    if (data === "r") return { kind: "prefill_run" };
+    if (data === "c" && this.tasks.some((t) => t.status !== "running")) {
+      return { kind: "clear_completed" };
+    }
+    const total = this.tasks.length;
+    if (total === 0) return null;
+    if (matchesKey(data, "up")) {
+      this.selectedIndex = (this.selectedIndex - 1 + total) % total;
+      return null;
+    }
+    if (matchesKey(data, "down")) {
+      this.selectedIndex = (this.selectedIndex + 1) % total;
+      return null;
+    }
+    if (/^[1-9]$/.test(data)) {
+      const idx = Number(data) - 1;
+      if (idx < total) {
+        this.selectedIndex = idx;
+        this.view = "logs";
+        this.followTail = true;
+      }
+      return null;
+    }
+    if (matchesKey(data, "enter") || matchesKey(data, "right")) {
+      this.view = "logs";
+      this.followTail = true;
+      return null;
+    }
+    const current = this.tasks[this.selectedIndex];
+    if (data === "x" && current?.status === "running") {
+      return { kind: "stop", taskId: current.id };
+    }
+    return null;
+  }
+
+  private applyLogScrollKey(data: string): boolean {
+    if (matchesKey(data, "up") || data === "k") {
+      this.followTail = false;
+      this.logScroll = Math.max(0, this.logScroll - 1);
+      return true;
+    }
+    if (matchesKey(data, "down") || data === "j") {
+      this.logScroll = Math.min(this.maxLogScroll, this.logScroll + 1);
+      if (this.logScroll >= this.maxLogScroll) this.followTail = true;
+      return true;
+    }
+    if (matchesKey(data, "pageUp")) {
+      this.followTail = false;
+      this.logScroll = Math.max(0, this.logScroll - 8);
+      return true;
+    }
+    if (matchesKey(data, "pageDown")) {
+      this.logScroll = Math.min(this.maxLogScroll, this.logScroll + 8);
+      if (this.logScroll >= this.maxLogScroll) this.followTail = true;
+      return true;
+    }
+    if (matchesKey(data, "home")) {
+      this.followTail = false;
+      this.logScroll = 0;
+      return true;
+    }
+    if (matchesKey(data, "end")) {
+      this.followTail = true;
+      this.logScroll = this.maxLogScroll;
+      return true;
+    }
+    return false;
+  }
+
+  private handleLogsInput(data: string): BgTasksPanelAction | null {
+    if (matchesKey(data, "escape") || matchesKey(data, "left") || data === "b") {
+      this.view = "list";
+      return null;
+    }
+    if (data === "q") return { kind: "close" };
+    if (this.applyLogScrollKey(data)) return null;
+    const current = this.tasks[this.selectedIndex];
+    if (data === "x" && current?.status === "running") {
+      return { kind: "stop", taskId: current.id };
+    }
+    return null;
+  }
+}
+
+function clamp(line: string, width: number): string {
+  return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
+}
+
+function renderDivider(title: string, width: number, theme: FooterThemeAdapter): string {
+  const left = ` ${theme.fg("dim", "╌")} ${theme.bold(theme.fg("accent", title))} `;
+  const fill = Math.max(0, width - measureVisibleWidth(left));
+  return clamp(`${left}${theme.fg("borderMuted", "─".repeat(fill))}`, width);
+}
+
+function renderBottomRule(width: number, theme: FooterThemeAdapter): string {
+  return clamp(` ${theme.fg("borderMuted", "╌".repeat(Math.max(0, width - 2)))}`, width);
+}
+
+function statusStyle(status: BgTaskStatus): { dot: string; color: FooterThemeColor; label: string } {
+  if (status === "running") return { dot: "●", color: "warning", label: "running" };
+  if (status === "exited") return { dot: "●", color: "success", label: "done" };
+  if (status === "stopped") return { dot: "●", color: "dim", label: "stopped" };
+  return { dot: "●", color: "error", label: "failed" };
+}
+
+function formatTaskMeta(task: BgTaskRecord, nowMs: number): string {
+  const elapsed = formatSubagentDuration(Math.max(0, (task.endedAt ?? nowMs) - task.startedAt));
+  if (task.status === "running") {
+    return [task.pid ? `pid ${task.pid}` : undefined, elapsed, `${task.lineCount} lines`].filter(Boolean).join(" · ");
+  }
+  const exitTag = task.exitCode !== null ? `exit ${task.exitCode}` : task.signal ? task.signal : task.status;
+  return [exitTag, elapsed].filter(Boolean).join(" · ");
+}
+
+function renderListView(state: BgTasksPanelState, width: number, theme: FooterThemeAdapter, nowMs: number): string[] {
+  const snap = state.snapshot;
+  const runningCount = snap.tasks.filter((t) => t.status === "running").length;
+  const title = runningCount > 0 ? `Background Tasks · ${runningCount} running` : "Background Tasks";
+  const lines: string[] = [renderDivider(title, width, theme)];
+
+  if (snap.tasks.length === 0) {
+    lines.push(
+      clamp(`  ${theme.fg("muted", "No managed background processes yet.")}`, width),
+      clamp(`  ${theme.fg("dim", "Press r or run /tasks run <command> to start one.")}`, width),
+      "",
+      clamp(`  ${formatActionHintItems([{ key: "r", label: "run" }, { key: "Esc", label: "close" }], theme)}`, width),
+      renderBottomRule(width, theme),
+    );
+    return lines;
+  }
+
+  const start = Math.max(0, Math.min(snap.selectedIndex - Math.floor(MAX_LIST_ROWS / 2), Math.max(0, snap.tasks.length - MAX_LIST_ROWS)));
+  const end = Math.min(snap.tasks.length, start + MAX_LIST_ROWS);
+  if (start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${start} above`)}`, width));
+
+  for (let i = start; i < end; i += 1) {
+    const task = snap.tasks[i]!;
+    const focused = i === snap.selectedIndex;
+    const st = statusStyle(task.status);
+    const cursor = focused ? theme.bold(theme.fg("accent", "›")) : " ";
+    const num = i < 9 ? String(i + 1) : "·";
+    const idStyled = theme.bold(theme.fg(focused ? "accent" : "text", task.id));
+    const right = theme.fg("dim", formatTaskMeta(task, nowMs));
+    const leftPrefix = ` ${cursor} ${theme.fg(focused ? "accent" : "dim", num)} ${theme.fg(st.color, st.dot)} ${idStyled}  `;
+    const labelBudget = Math.max(10, width - measureVisibleWidth(leftPrefix) - measureVisibleWidth(right) - 2);
+    const label = truncateAnsiToWidth(task.label, labelBudget, "…");
+    lines.push(clamp(alignRow(`${leftPrefix}${theme.fg(focused ? "text" : "muted", label)}`, right, width), width));
+  }
+  if (end < snap.tasks.length) lines.push(clamp(`  ${theme.fg("dim", `… ${snap.tasks.length - end} below`)}`, width));
+
+  const selected = snap.selectedTask;
+  const hasCompleted = snap.tasks.some((t) => t.status !== "running");
+  const hints: ActionHintItem[] = [
+    { key: "↑↓", label: "move" },
+    { key: "Enter", label: "logs" },
+    ...(selected?.status === "running" ? [{ key: "x", label: "stop" }] : []),
+    { key: "r", label: "run" },
+    ...(hasCompleted ? [{ key: "c", label: "clear done" }] : []),
+    { key: "Esc", label: "close" },
+  ];
+  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, width), renderBottomRule(width, theme));
+  return lines;
+}
+
+function renderLogsView(
+  state: BgTasksPanelState,
+  logLines: readonly string[],
+  width: number,
+  theme: FooterThemeAdapter,
+  nowMs: number,
+): string[] {
+  const task = state.snapshot.selectedTask;
+  if (!task) return renderListView(state, width, theme, nowMs);
+
+  const bodyWidth = Math.max(12, width - 4);
+  const wrapped: string[] = [];
+  if (task.droppedLines > 0) {
+    wrapped.push(theme.fg("dim", `… ${task.droppedLines} earlier line(s) trimmed from ring buffer`));
+  }
+  if (logLines.length === 0) {
+    wrapped.push(theme.fg("dim", task.status === "running" ? "(waiting for output…)" : "(no output captured)"));
+  } else {
+    for (const line of logLines) {
+      wrapped.push(...(line ? wrapTextWithAnsi(theme.fg("text", line), bodyWidth) : [""]));
+    }
+  }
+
+  state.syncLogBounds(Math.max(0, wrapped.length - MAX_LOG_VIEWPORT_ROWS));
+  const snap = state.snapshot;
+  const visible = wrapped.slice(snap.logScroll, snap.logScroll + MAX_LOG_VIEWPORT_ROWS);
+  const liveTag = task.status === "running" && snap.followTail ? " · LIVE" : "";
+  const title = `${task.id} · ${task.label} (${formatTaskMeta(task, nowMs)}${liveTag})`;
+
+  const lines: string[] = [
+    renderDivider(title, width, theme),
+    clamp(`  ${theme.fg("dim", `$ ${task.command}`)}`, width),
+    "",
+    ...visible.map((l) => clamp(`  ${l}`, width)),
+  ];
+  const hints: ActionHintItem[] = [
+    { key: "↑↓/PgUp/PgDn", label: "scroll" },
+    { key: "End", label: "tail" },
+    ...(task.status === "running" ? [{ key: "x", label: "stop" }] : []),
+    { key: "Esc", label: "back" },
+  ];
+  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, width), renderBottomRule(width, theme));
+  return lines;
+}
+
+export function formatBgTaskSummaryLine(task: BgTaskRecord, nowMs = Date.now()): string {
+  const detail = formatTaskMeta(task, nowMs);
+  return `${task.id} [${task.status}] ${task.label} (${detail})`;
+}
+
+export function renderBgCallLines(args: unknown, width: number, theme: FooterThemeAdapter, padX: number): string[] {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const pad = " ".repeat(Math.max(0, padX));
+  const rec = (args ?? {}) as { action?: unknown; label?: unknown; command?: unknown; id?: unknown };
+  const action = typeof rec.action === "string" ? rec.action : "task";
+  const target =
+    typeof rec.label === "string" && rec.label.trim()
+      ? sanitizeBgLogLine(rec.label)
+      : typeof rec.command === "string" && rec.command.trim()
+        ? sanitizeBgLogLine(rec.command)
+        : typeof rec.id === "string" && rec.id.trim()
+          ? sanitizeBgLogLine(rec.id)
+          : "";
+  const suffix = target ? ` ${theme.fg("muted", target)}` : "";
+  return [
+    truncateAnsiToWidth(`${pad}${theme.fg("accent", "●")} ${theme.bold(theme.fg("text", `bg ${action}`))}${suffix}`, safeWidth),
+  ];
+}
+
+export function renderBgResultLines(
+  resultText: string,
+  width: number,
+  theme: FooterThemeAdapter,
+  options: { expanded: boolean; isError: boolean; padX: number },
+): string[] {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const pad = " ".repeat(Math.max(0, options.padX));
+  const allLines = resultText
+    .split(/\r?\n/)
+    .map((line) => sanitizeBgLogLine(line))
+    .filter((line) => line.length > 0);
+  if (allLines.length === 0) return [];
+  const limit = options.expanded ? 24 : 3;
+  const shown = allLines.slice(0, limit);
+  const color = options.isError ? "error" : "dim";
+  const rendered = shown.map((line) => truncateAnsiToWidth(`${pad}  ${theme.fg(color, line)}`, safeWidth));
+  if (allLines.length > limit) {
+    rendered.push(truncateAnsiToWidth(`${pad}  ${theme.fg("dim", `… +${allLines.length - limit} more line(s)`)}`, safeWidth));
+  }
+  return rendered;
+}
+
+export function renderBgTasksPanel(
+  state: BgTasksPanelState,
+  getTaskLogs: (taskId: string) => readonly string[],
+  width: number,
+  theme: FooterThemeAdapter,
+  now: () => number = () => Date.now(),
+): string[] {
+  const safeWidth = Math.max(0, Math.floor(width));
+  if (safeWidth === 0) return [];
+  const nowMs = now();
+  if (state.snapshot.view === "logs") {
+    const task = state.snapshot.selectedTask;
+    return renderLogsView(state, task ? getTaskLogs(task.id) : [], safeWidth, theme, nowMs);
+  }
+  return renderListView(state, safeWidth, theme, nowMs);
+}

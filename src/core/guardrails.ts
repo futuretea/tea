@@ -25,6 +25,7 @@ export interface ToolCallGuardInput {
   toolName: string;
   input: Record<string, unknown>;
   cwd?: string;
+  policyBaseCwd?: string;
   toolAnnotations?: { readOnlyHint?: boolean };
 }
 
@@ -303,13 +304,13 @@ function evaluateProtectedPathsGuard(
   if (protectedPaths.length === 0) return null;
   if (isFileWriteTool(call.toolName)) {
     const targetPath = readFileTargetPath(call.input);
-    const hit = targetPath ? findProtectedPathHitForFile(targetPath, protectedPaths, call.cwd) : null;
+    const hit = targetPath ? findProtectedPathHitForFile(targetPath, protectedPaths, call.cwd, call.policyBaseCwd) : null;
     if (hit) {
       return { action: "block", ruleId: "guard-protected-paths", reason: formatProtectedPathBlockReason(hit) };
     }
   }
   if (isShellTool(call.toolName)) {
-    const hit = findProtectedPathHitInCommand(readShellCommand(call.input), protectedPaths, call.cwd);
+    const hit = findProtectedPathHitInCommand(readShellCommand(call.input), protectedPaths, call.cwd, 0, call.policyBaseCwd);
     if (hit) {
       return { action: "block", ruleId: "guard-protected-paths", reason: formatProtectedPathBlockReason(hit) };
     }
