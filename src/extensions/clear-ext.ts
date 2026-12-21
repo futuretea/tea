@@ -14,11 +14,11 @@ async function handleClearAliasCommand(args: string, ctx: ExtensionCommandContex
     return;
   }
 
-  const result = await ctx.newSession();
-  if (result.cancelled) {
-    return;
-  }
-  ctx.ui.notify("New session started", "info");
+  await ctx.newSession({
+    withSession: async (nextCtx) => {
+      nextCtx.ui.notify("New session started", "info");
+    },
+  });
 }
 
 export function registerClearExtension(pi: ExtensionAPI): void {

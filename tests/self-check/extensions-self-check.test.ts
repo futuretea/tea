@@ -78,7 +78,7 @@ interface MockHarness {
       confirmResult?: boolean;
       selectResult?: string | undefined;
       model?: Record<string, unknown>;
-      newSession?: () => Promise<{ cancelled: boolean }>;
+      newSession?: (options?: { withSession?: (nextCtx: ExtensionContext) => Promise<void> }) => Promise<{ cancelled: boolean }>;
     },
   ): ExtensionContext;
   emit(eventName: string, event: unknown, ctx: ExtensionContext): Promise<unknown[]>;
@@ -152,7 +152,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
       confirmResult?: boolean;
       selectResult?: string | undefined;
       model?: Record<string, unknown>;
-      newSession?: () => Promise<{ cancelled: boolean }>;
+      newSession?: (options?: { withSession?: (nextCtx: ExtensionContext) => Promise<void> }) => Promise<{ cancelled: boolean }>;
     } = {},
   ): ExtensionContext =>
     ({
@@ -2142,13 +2142,22 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
 
     let newSessionCalls = 0;
+    let staleOldCtx = false;
     const ctxOk = harness.makeCtx(repo, {
       hasUI: true,
-      newSession: async () => {
+      newSession: async (options) => {
         newSessionCalls += 1;
+        staleOldCtx = true;
+        const freshCtx = harness.makeCtx(repo, { hasUI: true });
+        await options?.withSession?.(freshCtx);
         return { cancelled: false };
       },
     });
+    const origNotify = ctxOk.ui.notify;
+    ctxOk.ui.notify = (message: string, level?: "info" | "warning" | "error") => {
+      if (staleOldCtx) throw new Error("This extension ctx is stale after session replacement or reload.");
+      origNotify(message, level);
+    };
     await harness.runCommand("clear", "", ctxOk);
     expect(newSessionCalls).toBe(1);
     expect(harness.notifications.at(-1)).toEqual({ message: "New session started", level: "info" });
@@ -2166,13 +2175,14 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(newSessionCalls).toBe(2);
     expect(harness.notifications.length).toBe(notifCountBeforeCancel);
 
-    // Help and unexpected arguments do not trigger newSession
-    await harness.runCommand("clear", "help", ctxOk);
+    // Help and unexpected arguments do not trigger newSession (using fresh non-stale ctx)
+    const ctxHelp = harness.makeCtx(repo, { hasUI: true });
+    await harness.runCommand("clear", "help", ctxHelp);
     expect(newSessionCalls).toBe(2);
     expect(harness.notifications.at(-1)?.level).toBe("info");
     expect(harness.notifications.at(-1)?.message).toContain("Usage: /clear");
 
-    await harness.runCommand("clear", "extra", ctxOk);
+    await harness.runCommand("clear", "extra", ctxHelp);
     expect(newSessionCalls).toBe(2);
     expect(harness.notifications.at(-1)?.level).toBe("warning");
     expect(harness.notifications.at(-1)?.message).toContain("Usage: /clear");
