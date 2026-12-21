@@ -25,7 +25,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerRewindExtension(pi, env);
   registerBtwExtension(pi, env);
   registerClearExtension(pi);
-  registerEffortExtension(pi);
+  registerEffortExtension(pi, env);
   registerCompactToolsExtension(pi);
   registerPromptEditorExtension(pi, env);
   registerStartupHeaderExtension(pi, env);

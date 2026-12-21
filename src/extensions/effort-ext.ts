@@ -1,5 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolveTeaHome } from "../core/config-layers.js";
+import { persistDefaultPiModel } from "../core/config/default-model-store.js";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-schema.js";
+import { isInteractiveTuiMode } from "./session/branch-state.js";
 
 const EFFORT_USAGE = "Usage: /effort [<level> | status | help]";
 
@@ -86,15 +89,42 @@ async function handleEffortCommand(pi: ExtensionAPI, args: string, ctx: Extensio
   applyMainEffort(pi, ctx, matched);
 }
 
-export function registerEffortExtension(pi: ExtensionAPI): void {
+export function registerEffortExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   let completionEfforts: SubagentEffort[] = [...VALID_SUBAGENT_EFFORTS];
+  let persistChain: Promise<void> = Promise.resolve();
+  let latestPendingDefault: { provider: string; id: string; ctx: ExtensionContext } | null = null;
+
+  const scheduleDefaultModelPersist = (provider: string, id: string, ctx: ExtensionContext): Promise<void> => {
+    latestPendingDefault = { provider, id, ctx };
+    const run = async (): Promise<void> => {
+      const target = latestPendingDefault;
+      if (!target) return;
+      latestPendingDefault = null;
+      const result = await persistDefaultPiModel(resolveTeaHome(env), target.provider, target.id);
+      if (!result.ok) {
+        target.ctx.ui?.notify?.(`Failed to save default model: ${result.error}`, "warning");
+        return;
+      }
+      if (result.changed && !latestPendingDefault) {
+        target.ctx.ui?.notify?.(`Saved default model: ${result.provider}/${result.modelId}`, "info");
+      }
+    };
+    persistChain = persistChain.then(run, run);
+    return persistChain;
+  };
 
   pi.on("session_start", (_event, ctx) => {
     completionEfforts = resolveAvailableMainEfforts(ctx.model as EffortAwareModel | undefined);
   });
 
-  pi.on("model_select", (event) => {
+  pi.on("model_select", async (event, ctx) => {
     completionEfforts = resolveAvailableMainEfforts(event.model as EffortAwareModel | undefined);
+    if (event.source !== "set" && event.source !== "cycle") return;
+    if (!isInteractiveTuiMode(ctx)) return;
+    const provider = typeof event.model?.provider === "string" ? event.model.provider.trim() : "";
+    const id = typeof event.model?.id === "string" ? event.model.id.trim() : "";
+    if (!provider || !id) return;
+    await scheduleDefaultModelPersist(provider, id, ctx);
   });
 
   pi.registerCommand("effort", {
