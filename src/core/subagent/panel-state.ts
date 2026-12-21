@@ -1,0 +1,265 @@
+import { matchesKey } from "@earendil-works/pi-tui";
+import type { SubagentCapability, SubagentEffort } from "../config-schema.js";
+import type { SubagentRunHistoryEntry } from "../subagent-activity.js";
+
+export type SubagentDashboardTab = "runs" | "agents" | "settings";
+
+export interface DashboardRunningItem {
+  readonly id: string;
+  readonly role: string;
+  readonly capability: SubagentCapability;
+  readonly prompt: string;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly startedAt: number;
+  readonly turn: number;
+  readonly maxTurns: number;
+  readonly toolCalls: number;
+  readonly detail: string;
+}
+
+export interface DashboardAgentItem {
+  readonly name: string;
+  readonly isDefault: boolean;
+  readonly capability: SubagentCapability;
+  readonly modelLabel: string;
+  readonly effortLabel: string;
+  readonly effortPolicy: string;
+  readonly description?: string;
+}
+
+export interface DashboardSettingsInfo {
+  readonly defaultModelLabel: string;
+  readonly defaultEffortLabel: string;
+  readonly sessionOverrideCount: number;
+  readonly defaultMaxTurns: number;
+  readonly defaultTimeoutSec: number;
+}
+
+export interface SubagentDashboardData {
+  readonly running: readonly DashboardRunningItem[];
+  readonly history: readonly SubagentRunHistoryEntry[];
+  readonly agents: readonly DashboardAgentItem[];
+  readonly settings: DashboardSettingsInfo;
+}
+
+export type SubagentDashboardRunRow =
+  | { readonly kind: "running"; readonly item: DashboardRunningItem }
+  | { readonly kind: "history"; readonly item: SubagentRunHistoryEntry };
+
+export type SubagentDashboardAction =
+  | { readonly kind: "close" }
+  | { readonly kind: "prefill_resume"; readonly runId: string }
+  | { readonly kind: "prefill_launch"; readonly agentName?: string }
+  | { readonly kind: "stop_bg"; readonly bgId: string }
+  | { readonly kind: "cycle_effort"; readonly role?: string; readonly nextEffort: SubagentEffort | "clear" }
+  | { readonly kind: "prefill_model"; readonly role?: string }
+  | { readonly kind: "clear_overrides" };
+
+export interface SubagentDashboardSnapshot {
+  readonly tab: SubagentDashboardTab;
+  readonly view: "list" | "detail";
+  readonly runRows: readonly SubagentDashboardRunRow[];
+  readonly runIndex: number;
+  readonly agentIndex: number;
+  readonly detailScroll: number;
+  readonly selectedRun: SubagentDashboardRunRow | undefined;
+  readonly data: SubagentDashboardData;
+}
+
+const EFFORT_CYCLE: ReadonlyArray<SubagentEffort | "clear"> = ["low", "medium", "high", "xhigh", "clear"];
+
+export function nextCycledEffort(currentLabel: string): SubagentEffort | "clear" {
+  const clean = currentLabel.toLowerCase().trim();
+  const idx = EFFORT_CYCLE.indexOf(clean as SubagentEffort);
+  return EFFORT_CYCLE[(idx + 1) % EFFORT_CYCLE.length] ?? "medium";
+}
+
+export class SubagentDashboardState {
+  private data: SubagentDashboardData;
+  private tab: SubagentDashboardTab = "runs";
+  private view: "list" | "detail" = "list";
+  private runIndex = 0;
+  private agentIndex = 0;
+  private detailScroll = 0;
+  private detailMaxScroll = 0;
+
+  constructor(data: SubagentDashboardData, initialRunId?: string) {
+    this.data = data;
+    if (initialRunId) {
+      const target = initialRunId.replace(/^#/, "");
+      const rows = this.buildRunRows();
+      const idx = rows.findIndex((r) => r.item.id === target);
+      if (idx >= 0) {
+        this.runIndex = idx;
+        this.view = "detail";
+      }
+    }
+  }
+
+  updateData(next: SubagentDashboardData): void {
+    this.data = next;
+    const runs = this.buildRunRows();
+    if (runs.length === 0) {
+      this.runIndex = 0;
+      this.view = "list";
+    } else if (this.runIndex >= runs.length) {
+      this.runIndex = runs.length - 1;
+    }
+    if (this.data.agents.length === 0) this.agentIndex = 0;
+    else if (this.agentIndex >= this.data.agents.length) this.agentIndex = this.data.agents.length - 1;
+  }
+
+  setDetailMaxScroll(maxScroll: number): void {
+    this.detailMaxScroll = Math.max(0, maxScroll);
+    if (this.detailScroll > this.detailMaxScroll) this.detailScroll = this.detailMaxScroll;
+  }
+
+  private buildRunRows(): SubagentDashboardRunRow[] {
+    return [
+      ...this.data.running.map((item): SubagentDashboardRunRow => ({ kind: "running", item })),
+      ...this.data.history.map((item): SubagentDashboardRunRow => ({ kind: "history", item })),
+    ];
+  }
+
+  get snapshot(): SubagentDashboardSnapshot {
+    const runRows = this.buildRunRows();
+    return {
+      tab: this.tab,
+      view: this.view,
+      runRows,
+      runIndex: this.runIndex,
+      agentIndex: this.agentIndex,
+      detailScroll: this.detailScroll,
+      selectedRun: runRows[this.runIndex],
+      data: this.data,
+    };
+  }
+
+  handleInput(data: string): SubagentDashboardAction | null {
+    if (matchesKey(data, "ctrl+c")) return { kind: "close" };
+    if (this.view === "detail") return this.handleDetailInput(data);
+    if (matchesKey(data, "escape") || data === "q") return { kind: "close" };
+    if (matchesKey(data, "tab") || matchesKey(data, "right")) {
+      this.cycleTab(1);
+      return null;
+    }
+    if (matchesKey(data, "shift+tab") || matchesKey(data, "left")) {
+      this.cycleTab(-1);
+      return null;
+    }
+    if (data === "1") { this.tab = "runs"; return null; }
+    if (data === "2") { this.tab = "agents"; return null; }
+    if (data === "3") { this.tab = "settings"; return null; }
+    if (this.tab === "runs") return this.handleRunsInput(data);
+    if (this.tab === "agents") return this.handleAgentsInput(data);
+    return this.handleSettingsInput(data);
+  }
+
+  private cycleTab(delta: -1 | 1): void {
+    const tabs: SubagentDashboardTab[] = ["runs", "agents", "settings"];
+    const idx = tabs.indexOf(this.tab);
+    this.tab = tabs[(idx + delta + tabs.length) % tabs.length] ?? "runs";
+  }
+
+  private handleRunsInput(data: string): SubagentDashboardAction | null {
+    const rows = this.buildRunRows();
+    if (rows.length === 0) return null;
+    if (matchesKey(data, "up")) {
+      this.runIndex = (this.runIndex - 1 + rows.length) % rows.length;
+      return null;
+    }
+    if (matchesKey(data, "down")) {
+      this.runIndex = (this.runIndex + 1) % rows.length;
+      return null;
+    }
+    const current = rows[this.runIndex];
+    if (!current) return null;
+    if (matchesKey(data, "enter")) {
+      this.detailScroll = 0;
+      this.view = "detail";
+      return null;
+    }
+    if (data === "r" && current.kind === "history" && current.item.messages.length > 0) {
+      return { kind: "prefill_resume", runId: current.item.id };
+    }
+    if (data === "x" && current.kind === "running") {
+      return { kind: "stop_bg", bgId: current.item.id };
+    }
+    return null;
+  }
+
+  private applyDetailScrollKey(data: string): boolean {
+    if (matchesKey(data, "up") || data === "k") {
+      this.detailScroll = Math.max(0, this.detailScroll - 1);
+      return true;
+    }
+    if (matchesKey(data, "down") || data === "j") {
+      this.detailScroll = Math.min(this.detailMaxScroll, this.detailScroll + 1);
+      return true;
+    }
+    if (matchesKey(data, "pageUp")) {
+      this.detailScroll = Math.max(0, this.detailScroll - 8);
+      return true;
+    }
+    if (matchesKey(data, "pageDown")) {
+      this.detailScroll = Math.min(this.detailMaxScroll, this.detailScroll + 8);
+      return true;
+    }
+    if (matchesKey(data, "home")) {
+      this.detailScroll = 0;
+      return true;
+    }
+    if (matchesKey(data, "end")) {
+      this.detailScroll = this.detailMaxScroll;
+      return true;
+    }
+    return false;
+  }
+
+  private handleDetailInput(data: string): SubagentDashboardAction | null {
+    if (matchesKey(data, "escape") || matchesKey(data, "left") || data === "b") {
+      this.view = "list";
+      return null;
+    }
+    if (data === "q") return { kind: "close" };
+    if (this.applyDetailScrollKey(data)) return null;
+    const current = this.buildRunRows()[this.runIndex];
+    if (data === "r" && current?.kind === "history" && current.item.messages.length > 0) {
+      return { kind: "prefill_resume", runId: current.item.id };
+    }
+    if (data === "x" && current?.kind === "running") {
+      return { kind: "stop_bg", bgId: current.item.id };
+    }
+    return null;
+  }
+
+  private handleAgentsInput(data: string): SubagentDashboardAction | null {
+    const agents = this.data.agents;
+    if (agents.length === 0) return null;
+    if (matchesKey(data, "up")) {
+      this.agentIndex = (this.agentIndex - 1 + agents.length) % agents.length;
+      return null;
+    }
+    if (matchesKey(data, "down")) {
+      this.agentIndex = (this.agentIndex + 1) % agents.length;
+      return null;
+    }
+    const current = agents[this.agentIndex];
+    if (!current) return null;
+    const role = current.isDefault ? undefined : current.name;
+    if (matchesKey(data, "enter")) return { kind: "prefill_launch", agentName: role };
+    if (data === "e") return { kind: "cycle_effort", role, nextEffort: nextCycledEffort(current.effortLabel) };
+    if (data === "m") return { kind: "prefill_model", role };
+    return null;
+  }
+
+  private handleSettingsInput(data: string): SubagentDashboardAction | null {
+    if (data === "e") {
+      return { kind: "cycle_effort", nextEffort: nextCycledEffort(this.data.settings.defaultEffortLabel) };
+    }
+    if (data === "m") return { kind: "prefill_model" };
+    if (data === "c" && this.data.settings.sessionOverrideCount > 0) return { kind: "clear_overrides" };
+    return null;
+  }
+}

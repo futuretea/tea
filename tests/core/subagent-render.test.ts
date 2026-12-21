@@ -141,13 +141,13 @@ describe("subagent activity log and tree card renderer", () => {
       100,
       THEME,
     );
-    expect(collapsed).toHaveLength(1);
+    expect(collapsed.length).toBeGreaterThanOrEqual(2);
     expect(collapsed[0]).toContain("\x1b[32m●\x1b[0m");
     expect(stripAnsi(collapsed[0] ?? "")).toContain("Ran @code-review");
     expect(stripAnsi(collapsed[0] ?? "")).toContain("4 tools");
     expect(stripAnsi(collapsed[0] ?? "")).toContain("14k tok");
     expect(stripAnsi(collapsed[0] ?? "")).toContain("[mutated]");
-    expect(stripAnsi(collapsed[0] ?? "")).toContain("No P0/P1 findings.");
+    expect(collapsed.map(stripAnsi).join("\n")).toContain("No P0/P1 findings.");
 
     const expanded = renderSubagentResultLines(
       { content: [{ type: "text", text: "raw" }], details: settled },

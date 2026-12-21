@@ -109,8 +109,8 @@ async function createOfflineRuntime(agentDir: string) {
 
 describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
   it("clamps turn/timeout budgets and enforces readonly tool allowlist", () => {
-    expect(resolveSubagentBudget()).toEqual({ maxTurns: 8, timeoutMs: 120_000 });
-    expect(resolveSubagentBudget({ maxTurns: 99, timeoutMs: 999_999 })).toEqual({
+    expect(resolveSubagentBudget()).toEqual({ maxTurns: 20, timeoutMs: 300_000 });
+    expect(resolveSubagentBudget({ maxTurns: 99, timeoutMs: 9_999_999 })).toEqual({
       maxTurns: HARD_MAX_SUBAGENT_TURNS,
       timeoutMs: HARD_MAX_SUBAGENT_TIMEOUT_MS,
     });

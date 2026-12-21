@@ -52,6 +52,8 @@ import {
   prepareSubagentRequest,
 } from "./subagent/subagent-request.js";
 import { attachAgentAutocompleteProvider } from "./subagent/agent-autocomplete.js";
+import { BackgroundSubagentManager, registerBackgroundSubagentRenderer } from "./subagent/background-manager.js";
+import { buildSubagentDashboardData, openSubagentDashboard } from "./subagent/subagent-panel.js";
 
 export { readSessionReadonlyMode };
 
@@ -401,38 +403,32 @@ function registerSingleSubagentTool(
   historyStore: SubagentRunHistoryStore,
   blink: SubagentBlinkController,
   runtimeCache: SessionModelRuntimeCache,
+  bgManager: BackgroundSubagentManager,
 ): void {
   pi.registerTool({
     name: "subagent",
     label: "Subagent",
     description:
-      "Runs an isolated, non-nested Pi subagent with an optional mounted agent role (from mounts.agents or mounts.packs), configured capability policy (fail-closed readonly by default; guardrails enforced for readonly-shell/shell/write), optional on-demand skill grants, and optional same-session resume via prior run ID.",
-    promptSnippet: "Run or resume an isolated subagent (optionally selecting a mounted agent role and granting specific skills on demand).",
+      "Runs an isolated, non-nested Pi subagent with an optional mounted agent role (from mounts.agents or mounts.packs), configured capability policy (fail-closed readonly by default; guardrails enforced for readonly-shell/shell/write), optional on-demand skill grants, optional same-session resume via prior run ID, and optional background: true non-blocking execution (readonly/readonly-shell only).",
+    promptSnippet: "Run or resume an isolated subagent (foreground or background: true for read-only research/review).",
     parameters: SubagentParams,
     executionMode: "sequential",
     renderShell: "self",
     renderCall: (args, theme, context) => renderSubagentCallComponent(args, theme, context, blink),
     renderResult: (result, options, theme, context) => renderSubagentResultComponent(result, options, theme, context, blink),
     async execute(toolCallId, params, signal, onUpdate, ctx) {
-      const outcome = await executeConfiguredSubagent({
-        task: params,
-        mode: "configured",
-        toolLabel: "subagent",
-        runKey: `sub:${toolCallId}`,
-        activeRuns,
-        historyStore,
-        signal,
-        onUpdate,
-        ctx,
-        env,
-        pi,
-        runtimeCache,
-      });
-      return {
-        content: [{ type: "text", text: outcome.text }],
-        details: outcome.result,
-        ...(outcome.isError ? { isError: true } : {}),
-      };
+      if (params.background === true) {
+        const resolved = resolveConfiguredSubagentInput({ task: params, mode: "configured", toolLabel: "subagent", historyStore, signal, ctx, env });
+        if (!resolved.ok) return { content: [{ type: "text", text: resolved.errorText }], details: undefined, isError: true };
+        const launched = bgManager.launch({ ...resolved, ctx, pi, historyStore, runtimeCache });
+        if (!launched.ok) return { content: [{ type: "text", text: launched.errorText }], details: undefined, isError: true };
+        return {
+          content: [{ type: "text", text: `[subagent] Started background run ${launched.bgId} (@${launched.role} [${launched.capability}]). Continue working; results will arrive automatically when complete.` }],
+          details: { status: "running_background", ...launched },
+        };
+      }
+      const outcome = await executeConfiguredSubagent({ task: params, mode: "configured", toolLabel: "subagent", runKey: `sub:${toolCallId}`, activeRuns, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache });
+      return { content: [{ type: "text", text: outcome.text }], details: outcome.result, ...(outcome.isError ? { isError: true } : {}) };
     },
   });
 }
@@ -461,14 +457,18 @@ function registerSubagentLifecycleHooks(args: {
   completionCache: SubagentCompletionCache;
   blink: SubagentBlinkController;
   runtimeCache: SessionModelRuntimeCache;
+  bgManager: BackgroundSubagentManager;
+  onSessionLifecycleChange: () => void;
   catalogWindow: AgentCatalogWindowState;
   resetCachedCatalog: () => void;
   loadSessionCatalogRuntime: (cwd: string, forceRefresh?: boolean) => ReturnType<typeof loadSubagentRuntimeContext>;
 }): void {
-  const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime } = args;
+  const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, onSessionLifecycleChange, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime } = args;
 
   pi.on("session_start", (_event, ctx) => {
     blink.stop();
+    onSessionLifecycleChange();
+    bgManager.resetSession();
     activeRuns.clear();
     historyStore.clear();
     runtimeCache.clear();
@@ -481,6 +481,8 @@ function registerSubagentLifecycleHooks(args: {
   });
 
   pi.on("session_tree", (_event, ctx) => {
+    onSessionLifecycleChange();
+    bgManager.resetSession();
     resetAgentCatalogWindow(catalogWindow);
     syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
   });
@@ -488,13 +490,7 @@ function registerSubagentLifecycleHooks(args: {
   pi.on("session_compact", () => resetAgentCatalogWindow(catalogWindow));
 
   pi.on("before_agent_start", (event, ctx) => {
-    const updateMessage = injectMountedAgentCatalog(
-      event.systemPromptOptions,
-      ctx,
-      loadSessionCatalogRuntime,
-      completionCache,
-      catalogWindow,
-    );
+    const updateMessage = injectMountedAgentCatalog(event.systemPromptOptions, ctx, loadSessionCatalogRuntime, completionCache, catalogWindow);
     return updateMessage ? { message: updateMessage } : undefined;
   });
 
@@ -505,6 +501,8 @@ function registerSubagentLifecycleHooks(args: {
 
   pi.on("session_shutdown", (_event, ctx) => {
     blink.stop();
+    onSessionLifecycleChange();
+    bgManager.resetSession();
     activeRuns.clear();
     historyStore.clear();
     runtimeCache.clear();
@@ -524,6 +522,15 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
   const completionCache = createCompletionCache();
   const blink = createSubagentBlinkController();
   const runtimeCache = new SessionModelRuntimeCache();
+  const bgManager = new BackgroundSubagentManager(activeRuns);
+  let sessionEpoch = 0;
+  let closeActiveDashboard: (() => void) | null = null;
+  const onSessionLifecycleChange = () => {
+    sessionEpoch += 1;
+    const close = closeActiveDashboard;
+    closeActiveDashboard = null;
+    close?.();
+  };
   let cachedCatalog: { cwd: string; runtime: ReturnType<typeof loadSubagentRuntimeContext> } | null = null;
   const catalogWindow: AgentCatalogWindowState = { committedCatalog: null, pendingCatalog: null, lastAnnouncedCatalog: null };
   const loadRuntime = (cwd: string) => loadSubagentRuntimeContext(cwd, env);
@@ -538,24 +545,14 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
     return runtime;
   };
 
-  registerSubagentLifecycleHooks({
-    pi,
-    activeRuns,
-    historyStore,
-    completionCache,
-    blink,
-    runtimeCache,
-    catalogWindow,
-    resetCachedCatalog: () => { cachedCatalog = null; },
-    loadSessionCatalogRuntime,
-  });
-
-  registerSingleSubagentTool(pi, env, activeRuns, historyStore, blink, runtimeCache);
+  registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime });
+  registerBackgroundSubagentRenderer(pi);
+  registerSingleSubagentTool(pi, env, activeRuns, historyStore, blink, runtimeCache, bgManager);
   registerParallelReadonlySubagentsTool(pi, env, activeRuns, historyStore, blink, runtimeCache);
   registerSubagentOverrideCommands({ pi, env, completionCache, loadRuntime });
 
   pi.registerCommand("subagent", {
-    description: "Run, resume, or inspect session subagents: /subagent [@<agent>] <prompt> | resume <id> <prompt> | history [id] | list",
+    description: "Open interactive subagent dashboard or run/resume/stop: /subagent [dashboard | @<agent> <prompt> | resume <id> <prompt> | stop <bg-id> | history [id] | list]",
     async handler(args, ctx) {
       await handleSubagentSlashCommand({
         rawArgs: args,
@@ -565,6 +562,20 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
           const { mounted } = loadRuntime(ctx.cwd);
           return { ...mounted, agents: applyOverridesToMountedAgents(mounted.agents, readSessionSubagentOverrides(ctx)) };
         },
+        openDashboard: (initialRunId) =>
+          openSubagentDashboard({
+            pi,
+            ctx,
+            bgManager,
+            initialRunId,
+            getEpoch: () => sessionEpoch,
+            setActiveCloser: (fn) => { closeActiveDashboard = fn; },
+            loadData: () => {
+              const { effective, mounted } = loadRuntime(ctx.cwd);
+              return buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager });
+            },
+          }),
+        stopBackground: (bgId) => bgManager.stop(bgId),
         runTask: (task) =>
           executeConfiguredSubagent({ task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`, activeRuns, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache }),
       });

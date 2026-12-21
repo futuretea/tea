@@ -128,6 +128,34 @@ export function createInitialSubagentProgress(args: {
   };
 }
 
+function applyActivityEventToLog(
+  log: SubagentActivityLog,
+  event: SubagentActivityEvent,
+  currentPreview: string | undefined,
+): string | undefined {
+  if (event.kind === "tool_call") {
+    log.recordToolCall(event.toolName ?? "tool", event.detail, event.toolCallId);
+    return undefined;
+  }
+  if (event.kind === "tool_blocked") {
+    log.recordToolBlocked(event.toolName ?? "tool", event.detail ?? "blocked", event.toolCallId);
+    return currentPreview;
+  }
+  if (event.kind === "tool_result") {
+    log.recordToolResult(event.toolName ?? "tool", Boolean(event.isError), event.toolCallId);
+    return currentPreview;
+  }
+  if (event.kind === "turn_start") return undefined;
+  if (event.kind === "text_delta" && event.preview) return event.preview;
+  return currentPreview;
+}
+
+function formatLiveDetailLabel(event: SubagentActivityEvent, preview: string | undefined): string {
+  if (event.kind === "text_delta" && preview) return preview;
+  if (!event.toolName) return "thinking";
+  return event.detail ? `${event.toolName} ${event.detail}` : event.toolName;
+}
+
 export function createSingleActivityUpdater(args: {
   toolLabel: string;
   role: string;
@@ -142,21 +170,15 @@ export function createSingleActivityUpdater(args: {
   const log = new SubagentActivityLog();
   let currentTurn = 1;
   let latestUsage = createEmptySubagentUsage();
+  let latestPreview: string | undefined;
   return (event) => {
     currentTurn = event.turn;
-    if (event.kind === "tool_call") log.recordToolCall(event.toolName ?? "tool", event.detail, event.toolCallId);
-    else if (event.kind === "tool_blocked") {
-      log.recordToolBlocked(event.toolName ?? "tool", event.detail ?? "blocked", event.toolCallId);
-    } else if (event.kind === "tool_result") {
-      log.recordToolResult(event.toolName ?? "tool", Boolean(event.isError), event.toolCallId);
-    }
+    latestPreview = applyActivityEventToLog(log, event, latestPreview);
     if (event.usage) latestUsage = { ...event.usage };
 
-    const usage = { ...latestUsage };
     const activityLine = formatSubagentActivity(event);
     if (event.kind !== "usage_update") {
-      const detail = event.toolName ? `${event.toolName}${event.detail ? ` ${event.detail}` : ""}` : "thinking";
-      args.onDetailChange?.(detail);
+      args.onDetailChange?.(formatLiveDetailLabel(event, latestPreview));
     }
 
     const progress: SubagentLiveProgress = {
@@ -169,9 +191,10 @@ export function createSingleActivityUpdater(args: {
       maxTurns: event.maxTurns || args.maxTurns,
       startedAt: args.startedAt,
       toolCalls: log.getTotalSteps(),
-      usage,
+      usage: { ...latestUsage },
       steps: log.getSteps(),
       totalSteps: log.getTotalSteps(),
+      ...(latestPreview ? { preview: latestPreview } : {}),
     };
     args.onUpdate?.({
       content: [{ type: "text", text: `[${args.toolLabel}] Running @${args.role} [${args.capability}] (${activityLine})` }],

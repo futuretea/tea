@@ -1,0 +1,299 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { formatModelRef } from "../../core/agent-cards.js";
+import type { SubagentRunHistoryStore } from "../../core/subagent-activity.js";
+import { type SubagentRequest, type SubagentResult, runSubagent } from "../../core/subagent-policy.js";
+import type { ActiveSubagentWidgetEntry } from "../../core/subagent-render.js";
+import { makeCachedLinesComponent, renderSubagentResultLines } from "../../core/subagent-render.js";
+import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import { type SessionModelRuntimeCache, recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
+import {
+  createSingleActivityUpdater,
+  formatSubagentOutput,
+  persistRunHistory,
+  syncActiveSubagentsWidget,
+} from "../subagent-ui.js";
+
+export const MAX_CONCURRENT_BACKGROUND_SUBAGENTS = 4;
+export const BG_SUBAGENT_RESULT_MESSAGE_TYPE = "tea-subagent-bg-result";
+
+export interface BackgroundSubagentView {
+  readonly id: string;
+  readonly role: string;
+  readonly capability: "readonly" | "readonly-shell";
+  readonly prompt: string;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly startedAt: number;
+  readonly turn: number;
+  readonly maxTurns: number;
+  readonly toolCalls: number;
+  readonly detail: string;
+}
+
+interface ActiveBgRun {
+  id: string;
+  role: string;
+  capability: "readonly" | "readonly-shell";
+  prompt: string;
+  model?: string;
+  effort?: string;
+  startedAt: number;
+  turn: number;
+  maxTurns: number;
+  toolCalls: number;
+  detail: string;
+  controller: AbortController;
+}
+
+export interface BackgroundLaunchResult {
+  readonly ok: true;
+  readonly bgId: string;
+  readonly role: string;
+  readonly capability: "readonly" | "readonly-shell";
+  readonly model?: string;
+  readonly effort?: string;
+}
+
+export function registerBackgroundSubagentRenderer(pi: ExtensionAPI): void {
+  if (typeof pi.registerMessageRenderer !== "function") return;
+  pi.registerMessageRenderer(BG_SUBAGENT_RESULT_MESSAGE_TYPE, (message, options, theme) => {
+    const contentText = typeof message.content === "string" ? message.content : "";
+    return makeCachedLinesComponent((width) =>
+      renderSubagentResultLines(
+        { content: [{ type: "text", text: contentText }], details: message.details },
+        { expanded: options.expanded, isPartial: false, padX: 1 },
+        width,
+        theme as FooterThemeAdapter,
+      ),
+    );
+  });
+}
+
+export class BackgroundSubagentManager {
+  private readonly running = new Map<string, ActiveBgRun>();
+  private nextSeq = 0;
+  private sessionEpoch = 0;
+  private onChange?: () => void;
+
+  constructor(private readonly activeRuns: Map<string, ActiveSubagentWidgetEntry>) {}
+
+  setOnChange(listener: (() => void) | undefined): void {
+    this.onChange = listener;
+  }
+
+  resetSession(): void {
+    this.sessionEpoch += 1;
+    this.abortAll();
+  }
+
+  abortAll(): void {
+    for (const [id, entry] of this.running) {
+      entry.controller.abort();
+      this.activeRuns.delete(`bg:${id}`);
+    }
+    this.running.clear();
+    this.onChange?.();
+  }
+
+  stop(rawId: string): boolean {
+    const id = rawId.trim().replace(/^#/, "");
+    const entry = this.running.get(id);
+    if (!entry) return false;
+    entry.controller.abort();
+    return true;
+  }
+
+  listRunning(): BackgroundSubagentView[] {
+    return [...this.running.values()].map((r) => ({
+      id: r.id,
+      role: r.role,
+      capability: r.capability,
+      prompt: r.prompt,
+      model: r.model,
+      effort: r.effort,
+      startedAt: r.startedAt,
+      turn: r.turn,
+      maxTurns: r.maxTurns,
+      toolCalls: r.toolCalls,
+      detail: r.detail,
+    }));
+  }
+
+  private buildActivityHandler(
+    entry: ActiveBgRun,
+    widgetKey: string,
+    startEpoch: number,
+    ctx: ExtensionContext,
+  ): NonNullable<SubagentRequest["onActivity"]> {
+    const updater = createSingleActivityUpdater({
+      toolLabel: "subagent",
+      role: entry.role,
+      capability: entry.capability,
+      model: entry.model,
+      effort: entry.effort,
+      maxTurns: entry.maxTurns,
+      startedAt: entry.startedAt,
+      onUpdate: undefined,
+      onDetailChange: (detail) => {
+        if (this.sessionEpoch !== startEpoch) return;
+        entry.detail = detail;
+        this.activeRuns.set(widgetKey, { id: widgetKey, role: `@${entry.role} [${entry.id}]`, detail, startedAt: entry.startedAt });
+        syncActiveSubagentsWidget(ctx, this.activeRuns);
+        this.onChange?.();
+      },
+    });
+    return (event) => {
+      entry.turn = event.turn;
+      if (event.maxTurns) entry.maxTurns = event.maxTurns;
+      if (event.kind === "tool_call") entry.toolCalls += 1;
+      updater(event);
+    };
+  }
+
+  launch(args: {
+    request: SubagentRequest;
+    skipped: Array<{ name: string; reason: string }>;
+    resumedId?: string;
+    resumeMessages?: ReadonlyArray<unknown>;
+    resumeSessionId?: string;
+    ctx: ExtensionContext;
+    pi: ExtensionAPI;
+    historyStore: SubagentRunHistoryStore;
+    runtimeCache: SessionModelRuntimeCache;
+  }): BackgroundLaunchResult | { readonly ok: false; readonly errorText: string } {
+    const capability = args.request.capability ?? "readonly";
+    if (capability !== "readonly" && capability !== "readonly-shell") {
+      return {
+        ok: false,
+        errorText: `[subagent] background: true only supports readonly and readonly-shell roles (got "${capability}"). Run mutating subagents in foreground.`,
+      };
+    }
+    if (this.running.size >= MAX_CONCURRENT_BACKGROUND_SUBAGENTS) {
+      return {
+        ok: false,
+        errorText: `[subagent] Too many background subagents running (${this.running.size}/${MAX_CONCURRENT_BACKGROUND_SUBAGENTS}). Wait or run /subagent to stop one.`,
+      };
+    }
+
+    const bgId = `bg-${++this.nextSeq}`;
+    const role = args.request.agentName ?? "subagent";
+    const model = formatModelRef(args.request.model);
+    const effort = args.request.thinkingLevel;
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    const startEpoch = this.sessionEpoch;
+    const widgetKey = `bg:${bgId}`;
+
+    const entry: ActiveBgRun = {
+      id: bgId,
+      role,
+      capability,
+      prompt: args.request.prompt,
+      model,
+      effort,
+      startedAt,
+      turn: 1,
+      maxTurns: args.request.maxTurns ?? 20,
+      toolCalls: 0,
+      detail: args.resumedId ? `resuming #${args.resumedId}` : "starting",
+      controller,
+    };
+    this.running.set(bgId, entry);
+    this.activeRuns.set(widgetKey, { id: widgetKey, role: `@${role} [${bgId}]`, detail: entry.detail, startedAt });
+    syncActiveSubagentsWidget(args.ctx, this.activeRuns);
+    this.onChange?.();
+
+    const onActivity = this.buildActivityHandler(entry, widgetKey, startEpoch, args.ctx);
+    void this.runInBackground({
+      entry,
+      widgetKey,
+      startEpoch,
+      request: { ...args.request, capability, readonlyModeEnabled: true, signal: controller.signal, onActivity },
+      skipped: args.skipped,
+      resumedId: args.resumedId,
+      resumeMessages: args.resumeMessages,
+      resumeSessionId: args.resumeSessionId,
+      ctx: args.ctx,
+      pi: args.pi,
+      historyStore: args.historyStore,
+      runtimeCache: args.runtimeCache,
+    });
+
+    return { ok: true, bgId, role, capability, model, effort };
+  }
+
+  private async runInBackground(params: {
+    entry: ActiveBgRun;
+    widgetKey: string;
+    startEpoch: number;
+    request: SubagentRequest;
+    skipped: Array<{ name: string; reason: string }>;
+    resumedId?: string;
+    resumeMessages?: ReadonlyArray<unknown>;
+    resumeSessionId?: string;
+    ctx: ExtensionContext;
+    pi: ExtensionAPI;
+    historyStore: SubagentRunHistoryStore;
+    runtimeCache: SessionModelRuntimeCache;
+  }): Promise<void> {
+    let publicResult: SubagentResult | undefined;
+    try {
+      const modelRuntime = await params.runtimeCache.get(params.request.agentDir).catch(() => undefined);
+      const raw = await runSubagent({
+        ...params.request,
+        modelRuntime,
+        resumeMessages: params.resumeMessages,
+        resumeSessionId: params.resumeSessionId,
+      });
+      if (this.sessionEpoch !== params.startEpoch) return;
+      publicResult = persistRunHistory(params.historyStore, raw, {
+        prompt: params.request.prompt,
+        cwd: params.ctx.cwd,
+        resumedId: params.resumedId,
+      });
+      recordSubagentUsage(params.pi, publicResult, "subagent");
+    } catch (err) {
+      if (this.sessionEpoch !== params.startEpoch) return;
+      const message = err instanceof Error ? err.message : String(err);
+      publicResult = {
+        status: "error",
+        summary: "",
+        error: message,
+        turnsUsed: params.entry.turn,
+        durationMs: Math.max(0, Date.now() - params.entry.startedAt),
+        toolsAllowed: [],
+        capability: params.entry.capability,
+        agent: params.request.agentName,
+        model: params.entry.model,
+        effort: params.entry.effort,
+        loadedSkills: [],
+        mutated: false,
+      };
+    } finally {
+      this.running.delete(params.entry.id);
+      this.activeRuns.delete(params.widgetKey);
+      syncActiveSubagentsWidget(params.ctx, this.activeRuns);
+      this.onChange?.();
+    }
+
+    if (!publicResult || this.sessionEpoch !== params.startEpoch) return;
+    if (params.entry.controller.signal.aborted) {
+      params.ctx.ui?.notify?.(`Background subagent #${params.entry.id} stopped.`, "info");
+      return;
+    }
+    const output = formatSubagentOutput("subagent", publicResult, params.skipped);
+    try {
+      params.pi.sendMessage(
+        {
+          customType: BG_SUBAGENT_RESULT_MESSAGE_TYPE,
+          content: `[background ${params.entry.id} finished]\n${output}`,
+          display: true,
+          details: publicResult,
+        },
+        { triggerTurn: true, deliverAs: "followUp" },
+      );
+    } catch {
+      params.ctx.ui?.notify?.(`Background subagent ${params.entry.id} finished (${publicResult.status}).`, "info");
+    }
+  }
+}

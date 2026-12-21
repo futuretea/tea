@@ -66,6 +66,8 @@ const isSubagentLiveProgress = (v: unknown): v is SubagentLiveProgress => isReco
 const isSubagentResult = (v: unknown): v is SubagentResult => isRecord(v) && typeof v.status === "string" && typeof v.durationMs === "number";
 const isParallelProgress = (v: unknown): v is ParallelSubagentsProgress => isRecord(v) && Array.isArray(v.tasks) && typeof v.total === "number";
 const isParallelResult = (v: unknown): v is ParallelReadonlySubagentsResult => isRecord(v) && Array.isArray(v.results) && typeof v.total === "number";
+const isBackgroundLaunchDetails = (v: unknown): v is { status: "running_background"; bgId: string; role: string; capability: string; model?: string; effort?: string } =>
+  isRecord(v) && v.status === "running_background" && typeof v.bgId === "string" && typeof v.role === "string";
 
 function firstTextContent(result: ToolResultLike): string {
   const hit = result.content.find((p) => p.type === "text" && typeof p.text === "string" && p.text.trim());
@@ -155,12 +157,15 @@ function renderStreamingSubagentLines(
   }
 
   const visibleSteps = progress.steps.slice(-STREAM_VISIBLE_STEPS);
-  if (visibleSteps.length === 0) {
+  if (visibleSteps.length === 0 && !progress.preview) {
     lines.push(truncateAnsiToWidth(`${stepIndent}${theme.fg("dim", `⎿ turn ${progress.turn}/${progress.maxTurns} thinking...`)}`, width));
   } else {
     for (const step of visibleSteps) {
       lines.push(formatStepLine(step, width, theme, stepIndent));
     }
+  }
+  if (progress.preview) {
+    lines.push(...formatWrappedLeafLines(clipRedactedPreview(progress.preview, 160), width, "muted", theme, 2, stepIndent));
   }
   return lines;
 }
@@ -223,17 +228,19 @@ function renderSettledSubagentLines(
   const head = `${pad}${dot} ${theme.fg("text", `Ran @${role}`)}${flags}`;
 
   if (!expanded) {
+    const cue = formatExpandCue(expandHint, theme);
     if (abnormal) {
-      const cue = formatExpandCue(expandHint, theme);
       const tail = cue ? ` ${theme.fg(meta.color, meta.label)} ${cue}` : ` ${theme.fg(meta.color, meta.label)}`;
       const budget = width - measureVisibleWidth(head) - measureVisibleWidth(tail) - 3;
       const header = truncateAnsiToWidth(`${head}${formatParensSegment(metrics, budget, theme)}${tail}`, width);
       return [header, ...renderAbnormalCollapsedLines(res, width, theme, pad)];
     }
-    const preview = clipRedactedPreview(res.summary || "(no summary returned)", 100);
-    const detail = preview ? `${metrics} · ${preview}` : metrics;
-    const budget = width - measureVisibleWidth(head) - 3;
-    return [truncateAnsiToWidth(`${head}${formatParensSegment(detail, budget, theme)}`, width)];
+    const tail = cue ? ` ${cue}` : "";
+    const headerHead = `${head}${idTag}`;
+    const budget = width - measureVisibleWidth(headerHead) - measureVisibleWidth(tail) - 3;
+    const header = truncateAnsiToWidth(`${headerHead}${formatParensSegment(metrics, budget, theme)}${tail}`, width);
+    const preview = clipRedactedPreview(res.summary || "(no summary returned)", 260);
+    return [header, ...formatWrappedLeafLines(preview, width, "muted", theme, 3, `${pad}  `)];
   }
 
   const roleInfo = theme.fg("dim", formatRoleMeta(res.capability, res.model, res.effort));
@@ -258,6 +265,13 @@ export function renderSubagentResultLines(
   const padX = options.padX ?? 1;
   if (options.isPartial && isSubagentLiveProgress(result.details)) {
     return renderStreamingSubagentLines(result.details, safeWidth, theme, now, padX, Boolean(options.runningFilled));
+  }
+  if (isBackgroundLaunchDetails(result.details)) {
+    const d = result.details;
+    const pad = " ".repeat(Math.max(0, padX));
+    const head = `${pad}${theme.fg("accent", "○")} ${theme.fg("text", `Started @${d.role}`)} ${theme.fg("dim", `[${d.bgId}]`)}`;
+    const meta = [d.capability, d.model, d.effort, "running in background"].filter(Boolean).join(" · ");
+    return [truncateAnsiToWidth(`${head}${formatParensSegment(meta, safeWidth - measureVisibleWidth(head) - 3, theme)}`, safeWidth)];
   }
   if (isSubagentResult(result.details)) {
     return renderSettledSubagentLines(result.details, firstTextContent(result), options.expanded, safeWidth, theme, padX, options.expandHint);

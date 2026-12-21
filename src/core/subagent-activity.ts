@@ -1,5 +1,8 @@
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import type { SubagentCapability } from "./config-schema.js";
 import { scanHighConfidenceSecrets } from "./guardrails.js";
+
+const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
 
 export const MAX_SUBAGENT_STORED_STEPS = 20;
 export const MAX_SUBAGENT_HISTORY_ENTRIES = 12;
@@ -44,12 +47,13 @@ export interface SubagentStepRecord {
 }
 
 export interface SubagentActivityEvent {
-  kind: "turn_start" | "tool_call" | "tool_blocked" | "tool_result" | "usage_update";
+  kind: "turn_start" | "tool_call" | "tool_blocked" | "tool_result" | "usage_update" | "text_delta";
   turn: number;
   maxTurns: number;
   toolCallId?: string;
   toolName?: string;
   detail?: string;
+  preview?: string;
   isError?: boolean;
   usage?: SubagentUsageTotals;
 }
@@ -67,6 +71,7 @@ export interface SubagentLiveProgress {
   usage: SubagentUsageTotals;
   steps: SubagentStepRecord[];
   totalSteps: number;
+  preview?: string;
 }
 
 function asNonEmptyString(value: unknown): string | undefined {
@@ -95,8 +100,16 @@ export function mergeSubagentUsages(usages: ReadonlyArray<SubagentUsageTotals | 
   return total;
 }
 
+export function sanitizeSubagentDisplayText(raw: string): string {
+  return stripTerminalSequences(raw)
+    .replace(/\r\n|\r|\n|\t/g, " ")
+    .replace(UNSAFE_TERMINAL_CHARS_RE, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 export function clipRedactedPreview(raw: string, maxChars = 80): string {
-  const singleLine = raw.replace(/\s+/g, " ").trim();
+  const singleLine = sanitizeSubagentDisplayText(raw);
   if (!singleLine) return "";
   if (scanHighConfidenceSecrets(singleLine).length > 0) return "[redacted secret]";
   return singleLine.length > maxChars ? `${singleLine.slice(0, maxChars - 3)}...` : singleLine;
@@ -123,6 +136,9 @@ export function formatSubagentActivity(event: SubagentActivityEvent): string {
   const prefix = `turn ${event.turn}/${event.maxTurns}`;
   if (event.kind === "turn_start") return `${prefix} · thinking...`;
   if (event.kind === "usage_update") return `${prefix} · updating usage`;
+  if (event.kind === "text_delta") {
+    return event.preview ? `${prefix} · ${clipRedactedPreview(event.preview, 90)}` : `${prefix} · streaming...`;
+  }
   if (event.kind === "tool_blocked") {
     return `${prefix} · blocked ${event.toolName ?? "tool"}${event.detail ? `: ${clipRedactedPreview(event.detail, 90)}` : ""}`;
   }

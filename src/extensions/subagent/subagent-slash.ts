@@ -15,8 +15,10 @@ import {
 } from "../../core/subagent/subagent-render-helpers.js";
 import { formatCompactTokens } from "../../core/tui-footer.js";
 
+import { isInteractiveTuiMode } from "../session/branch-state.js";
+
 const SUBAGENT_USAGE =
-  "Usage: /subagent [@<agent>] <prompt> | resume <run-id> <prompt> | history [id] | list | help";
+  "Usage: /subagent [dashboard] | [@<agent>] <prompt> | resume <run-id> <prompt> | stop <bg-id> | history [id] | list | help";
 const MAX_SINGLE_SUBAGENT_SUMMARY_CHARS = 16_000;
 
 export function formatHistorySummaryLine(entry: SubagentRunHistoryEntry, nowMs: number = Date.now()): string {
@@ -156,11 +158,42 @@ function parseDirectSlashPrompt(trimmed: string): { ok: true; agent?: string; pr
   return { ok: true, agent, prompt };
 }
 
+function handleStopSubcommand(
+  rawBgId: string,
+  ctx: ExtensionContext,
+  stopBackground?: (bgId: string) => boolean,
+): void {
+  const bgId = rawBgId.trim().replace(/^#/, "");
+  if (!bgId) {
+    ctx.ui.notify("Usage: /subagent stop <bg-id>", "warning");
+    return;
+  }
+  const stopped = stopBackground?.(bgId) ?? false;
+  ctx.ui.notify(stopped ? `Stopping background subagent #${bgId}...` : `No running background subagent "${bgId}".`, stopped ? "info" : "warning");
+}
+
+async function openDashboardOrHistory(args: {
+  targetId?: string;
+  ctx: ExtensionContext;
+  historyStore: SubagentRunHistoryStore;
+  loadMounted: () => ResolvedAgentCards;
+  openDashboard?: (initialRunId?: string) => Promise<void>;
+}): Promise<void> {
+  const canMount = Boolean(args.openDashboard) && isInteractiveTuiMode(args.ctx) && typeof args.ctx.ui?.custom === "function";
+  if (canMount && args.openDashboard) {
+    await args.openDashboard(args.targetId || undefined);
+    return;
+  }
+  await handleHistorySubcommand(args.targetId ?? "", args.ctx, args.historyStore, args.loadMounted);
+}
+
 export async function handleSubagentSlashCommand(args: {
   rawArgs: string;
   ctx: ExtensionContext;
   historyStore: SubagentRunHistoryStore;
   loadMounted: () => ResolvedAgentCards;
+  openDashboard?: (initialRunId?: string) => Promise<void>;
+  stopBackground?: (bgId: string) => boolean;
   runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean }>;
 }): Promise<void> {
   const trimmed = args.rawArgs.trim();
@@ -168,9 +201,20 @@ export async function handleSubagentSlashCommand(args: {
     args.ctx.ui.notify(SUBAGENT_USAGE, "info");
     return;
   }
+  const stopMatch = /^stop(?:\s+([\s\S]*))?$/.exec(trimmed);
+  if (stopMatch) {
+    handleStopSubcommand(stopMatch[1] ?? "", args.ctx, args.stopBackground);
+    return;
+  }
   const historyMatch = /^history(?:\s+([\s\S]*))?$/.exec(trimmed);
-  if (!trimmed || historyMatch) {
-    await handleHistorySubcommand(historyMatch?.[1]?.trim() ?? "", args.ctx, args.historyStore, args.loadMounted);
+  if (!trimmed || trimmed === "dashboard" || historyMatch) {
+    await openDashboardOrHistory({
+      targetId: historyMatch?.[1]?.trim(),
+      ctx: args.ctx,
+      historyStore: args.historyStore,
+      loadMounted: args.loadMounted,
+      openDashboard: args.openDashboard,
+    });
     return;
   }
   if (trimmed === "list") {

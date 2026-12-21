@@ -15,6 +15,7 @@ import {
   type SubagentLiveProgress,
   type SubagentStepRecord,
   type SubagentUsageTotals,
+  clipRedactedPreview,
   createEmptySubagentUsage,
   formatSubagentActivity,
   resolveSubagentSegmentOutcome,
@@ -236,6 +237,53 @@ function emitActivitySafe(request: SubagentRequest, event: SubagentActivityEvent
   }
 }
 
+const STREAM_PREVIEW_THROTTLE_MS = 150;
+
+function extractStreamPreview(message: unknown): string | undefined {
+  if (!message || typeof message !== "object") return undefined;
+  const rec = message as { role?: unknown; content?: unknown };
+  if (rec.role !== "assistant" || !Array.isArray(rec.content)) return undefined;
+  let lastText = "";
+  for (const part of rec.content) {
+    if (part && typeof part === "object" && (part as { type?: unknown }).type === "text") {
+      const text = (part as { text?: unknown }).text;
+      if (typeof text === "string" && text.trim()) lastText = text;
+    }
+  }
+  const clipped = lastText ? clipRedactedPreview(lastText, 140) : "";
+  return clipped || undefined;
+}
+
+function createThrottledPreviewEmitter(
+  request: SubagentRequest,
+  currentTurn: () => number,
+  maxTurns: number,
+): (event: unknown) => void {
+  let lastPreviewAt = 0;
+  let lastPreviewText = "";
+  return (event) => {
+    const now = Date.now();
+    if (now - lastPreviewAt < STREAM_PREVIEW_THROTTLE_MS) return;
+    const preview = extractStreamPreview((event as { message?: unknown }).message);
+    if (!preview || preview === lastPreviewText) return;
+    lastPreviewAt = now;
+    lastPreviewText = preview;
+    emitActivitySafe(request, { kind: "text_delta", turn: currentTurn(), maxTurns, preview });
+  };
+}
+
+function appendFinalTurnWrapUpNotice(
+  content: unknown,
+  maxTurns: number,
+): { content: Array<{ type: "text"; text: string }> } {
+  const base = Array.isArray(content) ? ([...content] as Array<{ type: "text"; text: string }>) : [];
+  base.push({
+    type: "text",
+    text: `[tea-subagent] Final turn remaining (turn ${maxTurns}/${maxTurns}). Do not call more tools — synthesize your complete findings and answer now.`,
+  });
+  return { content: base };
+}
+
 function createSubagentPolicyExtension(
   request: SubagentRequest,
   capability: SubagentCapability,
@@ -247,6 +295,8 @@ function createSubagentPolicyExtension(
 ): (pi: ExtensionAPI) => void {
   const blockedToolCallIds = new Set<string>();
   const currentTurn = () => Math.min(maxTurns, tracker.turnsUsed + 1);
+  let finalTurnHintEmitted = false;
+  const onMessageUpdate = createThrottledPreviewEmitter(request, currentTurn, maxTurns);
 
   return (pi: ExtensionAPI) => {
     pi.on("tool_call", (event) => {
@@ -276,8 +326,14 @@ function createSubagentPolicyExtension(
       recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, tracker);
       tracker.activityLog.recordToolResult(event.toolName, isError, event.toolCallId);
       emitActivitySafe(request, { kind: "tool_result", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, isError });
+      if (!finalTurnHintEmitted && maxTurns >= 2 && tracker.turnsUsed === maxTurns - 2) {
+        finalTurnHintEmitted = true;
+        return appendFinalTurnWrapUpNotice(event.content, maxTurns);
+      }
       return undefined;
     });
+
+    pi.on("message_update", onMessageUpdate);
 
     pi.on("message_end", (event) => {
       if (tracker.activityLog.addMessageUsage(event.message)) {

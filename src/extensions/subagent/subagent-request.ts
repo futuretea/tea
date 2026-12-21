@@ -63,6 +63,12 @@ export const SubagentParams = Type.Object({
       description: "Optional prior subagent run ID from this session to continue its conversation with a fresh turn budget.",
     }),
   ),
+  background: Type.Optional(
+    Type.Boolean({
+      description:
+        "Run asynchronously in the background without blocking the main turn (readonly / readonly-shell only; results arrive automatically via follow-up message).",
+    }),
+  ),
   ...CommonTaskBudgetFields,
 });
 
@@ -96,6 +102,7 @@ export interface SingleTaskInput {
   agent?: string;
   prompt: string;
   resume?: string;
+  background?: boolean;
   skills?: string[];
   maxTurns?: number;
   timeoutMs?: number;
