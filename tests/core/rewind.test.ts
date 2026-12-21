@@ -343,6 +343,66 @@ describe("rewind checkpoint indexing and panel state machine", () => {
     expect(candidates[2]?.snapshot?.treeHash).toBe("a".repeat(40));
   });
 
+  it("pairs interactive TUI tea-turn-header /skill: entries (with args and argless) and ignores stale headers", () => {
+    const candidates = buildRewindCandidates({
+      currentRepoRoot: "/repo",
+      branchEntries: [
+        // 1) TUI idle /skill:debug with args
+        {
+          id: "h1",
+          type: "custom",
+          customType: "tea-turn-header",
+          data: { text: "fix main.ts", displayText: "/skill:debug fix main.ts", skillName: "debug" },
+        },
+        { id: "sys1", type: "message", message: { role: "system", content: "ignored" } },
+        { id: "u1", type: "message", message: { role: "user", content: "fix main.ts", timestamp: 1000 } },
+        // 2) TUI idle argless /skill:review-code -> role:'user' holds "Use skill: review-code"
+        {
+          id: "h2",
+          type: "custom",
+          customType: "tea-turn-header",
+          data: { text: "Use skill: review-code", displayText: "/skill:review-code", skillName: "review-code" },
+        },
+        { id: "u2", type: "message", message: { role: "user", content: "Use skill: review-code", timestamp: 2000 } },
+        // 3) Abandoned header cleared by branch_summary must not taint next plain turn
+        {
+          id: "h3",
+          type: "custom",
+          customType: "tea-turn-header",
+          data: { text: "plain turn", displayText: "/skill:stale plain turn", skillName: "stale" },
+        },
+        { id: "bs1", type: "branch_summary", summary: "branched" },
+        { id: "u3", type: "message", message: { role: "user", content: "plain turn", timestamp: 3000 } },
+        // 4) Non-skill header must clear prior skill header and keep normal prompt
+        {
+          id: "h4",
+          type: "custom",
+          customType: "tea-turn-header",
+          data: { text: "other prompt", displayText: "/skill:abandoned other prompt", skillName: "abandoned" },
+        },
+        {
+          id: "h5",
+          type: "custom",
+          customType: "tea-turn-header",
+          data: { text: "other prompt" },
+        },
+        { id: "u4", type: "message", message: { role: "user", content: "other prompt", timestamp: 4000 } },
+      ],
+      allEntries: [],
+    });
+
+    // Newest-first: u4, u3, u2, u1
+    expect(candidates.map((c) => c.userEntryId)).toEqual(["u4", "u3", "u2", "u1"]);
+    expect(candidates[0]?.displayPrompt).toBe("other prompt");
+    expect(candidates[0]?.pairedSkillText).toBeUndefined();
+    expect(candidates[1]?.displayPrompt).toBe("plain turn");
+    expect(candidates[1]?.pairedSkillText).toBeUndefined();
+    expect(candidates[2]?.displayPrompt).toBe("/skill:review-code");
+    expect(candidates[2]?.pairedSkillText).toBe("Use skill: review-code");
+    expect(candidates[3]?.displayPrompt).toBe("/skill:debug fix main.ts");
+    expect(candidates[3]?.pairedSkillText).toBe("fix main.ts");
+  });
+
   it("navigates checkpoint -> action phases, respects readonly mode, and supports Esc back/cancel", () => {
     const state = new RewindPanelState({
       isGitRepo: true,

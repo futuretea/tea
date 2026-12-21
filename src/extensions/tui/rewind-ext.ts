@@ -167,8 +167,12 @@ async function enrichCandidatesWithDiffs(params: {
 }
 
 function normalizePrefilledSkillEditor(ctx: ExtensionCommandContext, candidate: RewindCandidate): void {
+  if (!candidate.displayPrompt.startsWith("/skill:")) return;
   const currentText = ctx.ui.getEditorText?.() ?? "";
-  if (currentText.startsWith("<skill name=") && candidate.displayPrompt.startsWith("/skill:")) {
+  if (
+    currentText.startsWith("<skill name=") ||
+    (candidate.pairedSkillText !== undefined && currentText.trim() === candidate.pairedSkillText.trim())
+  ) {
     ctx.ui.setEditorText(candidate.displayPrompt);
   }
 }

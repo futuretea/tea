@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -225,13 +225,10 @@ describe("TeaPromptEditor double-Esc /rewind trigger", () => {
 });
 
 describe("registerRewindExtension end-to-end command and checkpoint lifecycle", () => {
-  it("captures checkpoints on before_agent_start, opens inline panel, and runs navigateTree before restoring files", async () => {
-    const repo = makeTempDir("tea-rewind-ext-repo-");
-    const teaHome = makeTempDir("tea-rewind-ext-home-");
-    initGitRepo(repo);
-
+  function setupRewindHarness(cwd: string, teaHome: string) {
     const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
     const appended: Array<{ customType: string; data: unknown }> = [];
+    const branchEntries: Array<Record<string, unknown>> = [];
     let rewindCmd: { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> } | undefined;
 
     const pi = {
@@ -248,13 +245,10 @@ describe("registerRewindExtension end-to-end command and checkpoint lifecycle", 
       },
     } as unknown as ExtensionAPI;
 
-    const env = { ...process.env, TEA_HOME: teaHome };
-    registerRewindExtension(pi, env);
-    expect(rewindCmd).toBeDefined();
+    registerRewindExtension(pi, { ...process.env, TEA_HOME: teaHome });
 
-    const branchEntries: Array<Record<string, unknown>> = [];
     const baseCtx = {
-      cwd: repo,
+      cwd,
       hasUI: true,
       mode: "tui",
       isIdle: () => true,
@@ -267,31 +261,43 @@ describe("registerRewindExtension end-to-end command and checkpoint lifecycle", 
       },
     } as unknown as ExtensionContext;
 
+    const emit = async (event: string, payload: Record<string, unknown> = {}) => {
+      const results: unknown[] = [];
+      for (const fn of handlers.get(event) ?? []) results.push(await fn(payload, baseCtx));
+      return results;
+    };
+
+    const recordTurn = async (id: string, userEntry: Record<string, unknown>, extraBefore: Record<string, unknown>[] = []) => {
+      const beforeResults = await emit("before_agent_start");
+      branchEntries.push(...extraBefore, { id, type: "message", message: userEntry });
+      await emit("message_start", { message: { role: "assistant" } });
+      return beforeResults;
+    };
+
+    return { handlers, appended, branchEntries, baseCtx, emit, recordTurn, runRewind: (ctx: ExtensionCommandContext) => rewindCmd!.handler("", ctx) };
+  }
+
+  it("captures checkpoints on before_agent_start, opens inline panel, and runs navigateTree before restoring files", async () => {
+    const repo = makeTempDir("tea-rewind-ext-repo-");
+    const teaHome = makeTempDir("tea-rewind-ext-home-");
+    initGitRepo(repo);
+    const h = setupRewindHarness(repo, teaHome);
+
     // Simulate turn 1: before_agent_start captures pre-turn snapshot, never returns systemPrompt
-    for (const fn of handlers.get("before_agent_start") ?? []) {
-      const ret = await fn({}, baseCtx);
-      expect(ret).toBeUndefined();
-    }
-    branchEntries.push({
-      id: "user-1",
-      type: "message",
-      message: {
-        role: "user",
-        content: `<skill name="debug" location="/tmp/SKILL.md">\ninstructions\n</skill>\n\nfix main.ts`,
-        timestamp: Date.now(),
-      },
+    const beforeResults = await h.recordTurn("user-1", {
+      role: "user",
+      content: `<skill name="debug" location="/tmp/SKILL.md">\ninstructions\n</skill>\n\nfix main.ts`,
+      timestamp: Date.now(),
     });
-    for (const fn of handlers.get("message_start") ?? []) {
-      await fn({ message: { role: "assistant" } }, baseCtx);
-    }
-    expect(appended.some((e) => e.customType === REWIND_CHECKPOINT_ENTRY_TYPE)).toBe(true);
+    expect(beforeResults.every((r) => r === undefined)).toBe(true);
+    expect(h.appended.some((e) => e.customType === REWIND_CHECKPOINT_ENTRY_TYPE)).toBe(true);
 
     // Mutate workspace during turn 1
     writeFileSync(join(repo, "main.ts"), "export const step = 2;\n", "utf8");
 
     // 1) If navigateTree is cancelled, workspace files MUST stay untouched
-    const cancelNavCtx = {
-      ...baseCtx,
+    await h.runRewind({
+      ...h.baseCtx,
       navigateTree: async () => ({ cancelled: true }),
       ui: {
         notify: () => {},
@@ -304,8 +310,7 @@ describe("registerRewindExtension end-to-end command and checkpoint lifecycle", 
             panel.handleInput("1"); // restore code and conversation
           }),
       },
-    } as unknown as ExtensionCommandContext;
-    await rewindCmd!.handler("", cancelNavCtx);
+    } as unknown as ExtensionCommandContext);
     expect(readFileSync(join(repo, "main.ts"), "utf8")).toBe("export const step = 2;\n");
 
     // 2) When navigateTree succeeds, files are restored, undo snapshot is appended, and <skill> editor text is normalized
@@ -313,15 +318,13 @@ describe("registerRewindExtension end-to-end command and checkpoint lifecycle", 
     let capturedOpts: unknown = "unset";
     let capturedPanel: TeaRewindPanel | undefined;
     const notifications: string[] = [];
-    const okCtx = {
-      ...baseCtx,
+    await h.runRewind({
+      ...h.baseCtx,
       navigateTree: async () => ({ cancelled: false }),
       ui: {
         notify: (msg: string) => notifications.push(msg),
         getEditorText: () => editorText,
-        setEditorText: (t: string) => {
-          editorText = t;
-        },
+        setEditorText: (t: string) => { editorText = t; },
         custom: async (factory: (...args: unknown[]) => unknown, opts?: unknown) => {
           capturedOpts = opts;
           return await new Promise((resolve) => {
@@ -332,14 +335,244 @@ describe("registerRewindExtension end-to-end command and checkpoint lifecycle", 
           });
         },
       },
-    } as unknown as ExtensionCommandContext;
+    } as unknown as ExtensionCommandContext);
 
-    await rewindCmd!.handler("", okCtx);
     expect(capturedOpts).toBeUndefined(); // inline panel, NOT overlay: true
     expect(capturedPanel?.capturesViewportInput).toBe(true);
     expect(readFileSync(join(repo, "main.ts"), "utf8")).toBe("export const step = 1;\n");
     expect(editorText).toBe("/skill:debug fix main.ts");
-    expect(appended.some((e) => e.customType === REWIND_UNDO_ENTRY_TYPE)).toBe(true);
+    expect(h.appended.some((e) => e.customType === REWIND_UNDO_ENTRY_TYPE)).toBe(true);
     expect(notifications.some((n) => n.includes("Restored 1 file(s)"))).toBe(true);
+  });
+
+  it("preserves TUI /skill: turn labels and restores /skill: composer text for both args and argless turns", async () => {
+    const repo = makeTempDir("tea-rewind-skill-repo-");
+    const teaHome = makeTempDir("tea-rewind-skill-home-");
+    initGitRepo(repo);
+    const h = setupRewindHarness(repo, teaHome);
+
+    await h.recordTurn(
+      "u1",
+      { role: "user", content: "fix main.ts", timestamp: 1000 },
+      [{ id: "th1", type: "custom", customType: "tea-turn-header", data: { text: "fix main.ts", displayText: "/skill:debug fix main.ts", skillName: "debug" } }],
+    );
+    await h.recordTurn(
+      "u2",
+      { role: "user", content: "Use skill: review-code", timestamp: 2000 },
+      [{ id: "th2", type: "custom", customType: "tea-turn-header", data: { text: "Use skill: review-code", displayText: "/skill:review-code", skillName: "review-code" } }],
+    );
+
+    // 1) Argless /skill:review-code (candidate #1, newest-first)
+    let editorText = "Use skill: review-code";
+    let renderedLabels: string[] = [];
+    await h.runRewind({
+      ...h.baseCtx,
+      navigateTree: async () => ({ cancelled: false }),
+      ui: {
+        notify: () => {},
+        getEditorText: () => editorText,
+        setEditorText: (t: string) => { editorText = t; },
+        custom: async (factory: (...args: unknown[]) => unknown) =>
+          await new Promise((resolve) => {
+            const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaRewindPanel;
+            renderedLabels = panel.state.snapshot.candidates.map((c) => c.displayPrompt);
+            panel.handleInput("1"); // u2
+            panel.handleInput("2"); // restore_conversation
+          }),
+      },
+    } as unknown as ExtensionCommandContext);
+    expect(renderedLabels).toEqual(["/skill:review-code", "/skill:debug fix main.ts"]);
+    expect(editorText).toBe("/skill:review-code");
+
+    // 2) /skill:debug with args (candidate #2)
+    editorText = "fix main.ts";
+    await h.runRewind({
+      ...h.baseCtx,
+      navigateTree: async () => ({ cancelled: false }),
+      ui: {
+        notify: () => {},
+        getEditorText: () => editorText,
+        setEditorText: (t: string) => { editorText = t; },
+        custom: async (factory: (...args: unknown[]) => unknown) =>
+          await new Promise((resolve) => {
+            const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaRewindPanel;
+            panel.handleInput("2"); // u1
+            panel.handleInput("2"); // restore_conversation
+          }),
+      },
+    } as unknown as ExtensionCommandContext);
+    expect(editorText).toBe("/skill:debug fix main.ts");
+  });
+
+  it("blocks file restoration under session /readonly and config guardrails.readonly", async () => {
+    for (const mode of ["session", "config"] as const) {
+      const repo = makeTempDir(`tea-rewind-ro-${mode}-repo-`);
+      const teaHome = makeTempDir(`tea-rewind-ro-${mode}-home-`);
+      initGitRepo(repo);
+      if (mode === "config") {
+        mkdirSync(teaHome, { recursive: true });
+        writeFileSync(join(teaHome, "tea.config.json"), JSON.stringify({ guardrails: { readonly: true } }), "utf8");
+      }
+      const h = setupRewindHarness(repo, teaHome);
+      await h.recordTurn("u1", { role: "user", content: "edit main.ts", timestamp: 1000 });
+      if (mode === "session") {
+        h.branchEntries.push({ id: "ro1", type: "custom", customType: "tea-readonly-mode", data: { enabled: true } });
+      }
+      writeFileSync(join(repo, "main.ts"), "export const step = 99;\n", "utf8");
+
+      const notifications: string[] = [];
+      let readonlyFlag = false;
+      let codeActionEnabled = true;
+      await h.runRewind({
+        ...h.baseCtx,
+        navigateTree: async () => ({ cancelled: false }),
+        ui: {
+          notify: (msg: string) => notifications.push(msg),
+          getEditorText: () => "",
+          setEditorText: () => {},
+          custom: async (factory: (...args: unknown[]) => unknown) =>
+            await new Promise((resolve) => {
+              const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaRewindPanel;
+              readonlyFlag = panel.state.snapshot.readonlyActive;
+              panel.handleInput("1"); // pick u1
+              codeActionEnabled = panel.state.snapshot.actions[0]?.enabled ?? true;
+              // Force-return a restore_code outcome to verify applyRewindSelection defense-in-depth too
+              resolve({ kind: "selected", candidate: panel.state.snapshot.candidates[0], action: "restore_code" });
+            }),
+        },
+      } as unknown as ExtensionCommandContext);
+
+      expect(readonlyFlag).toBe(true);
+      expect(codeActionEnabled).toBe(false);
+      expect(readFileSync(join(repo, "main.ts"), "utf8")).toBe("export const step = 99;\n");
+      expect(notifications.some((n) => n.includes("read-only"))).toBe(true);
+    }
+  });
+
+  it("rejects non-TUI mode and busy turns before mounting ctx.ui.custom, and degrades outside Git repos", async () => {
+    const nonGit = makeTempDir("tea-rewind-nongit-");
+    const teaHome = makeTempDir("tea-rewind-nongit-home-");
+    writeFileSync(join(nonGit, "note.txt"), "stay\n", "utf8");
+    const h = setupRewindHarness(nonGit, teaHome);
+    await h.recordTurn("u1", { role: "user", content: "chat only", timestamp: 1000 });
+
+    let customCalled = 0;
+    const warnings: string[] = [];
+    // 1) Non-TUI mode
+    await h.runRewind({
+      ...h.baseCtx,
+      mode: "print",
+      hasUI: false,
+      ui: { notify: (m: string) => warnings.push(m), custom: async () => { customCalled += 1; } },
+    } as unknown as ExtensionCommandContext);
+    // 2) Busy turn
+    await h.runRewind({
+      ...h.baseCtx,
+      isIdle: () => false,
+      ui: { notify: (m: string) => warnings.push(m), custom: async () => { customCalled += 1; } },
+    } as unknown as ExtensionCommandContext);
+    expect(customCalled).toBe(0);
+    expect(warnings.some((m) => m.includes("interactive TUI"))).toBe(true);
+    expect(warnings.some((m) => m.includes("current response to finish"))).toBe(true);
+
+    // 3) Non-Git repo degrades cleanly to conversation-only rewind
+    let isGitRepoFlag = true;
+    const navCalls: Array<{ id: string; opts: unknown }> = [];
+    await h.runRewind({
+      ...h.baseCtx,
+      navigateTree: async (id: string, opts?: unknown) => { navCalls.push({ id, opts }); return { cancelled: false }; },
+      ui: {
+        notify: () => {},
+        getEditorText: () => "",
+        setEditorText: () => {},
+        custom: async (factory: (...args: unknown[]) => unknown) =>
+          await new Promise((resolve) => {
+            const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaRewindPanel;
+            isGitRepoFlag = panel.state.snapshot.isGitRepo;
+            panel.handleInput("1");
+            panel.handleInput("2"); // restore_conversation
+          }),
+      },
+    } as unknown as ExtensionCommandContext);
+    expect(isGitRepoFlag).toBe(false);
+    expect(navCalls).toEqual([{ id: "u1", opts: { summarize: false } }]);
+    expect(readFileSync(join(nonGit, "note.txt"), "utf8")).toBe("stay\n");
+  });
+
+  it("executes restore_conversation, restore_code + undo, summarize, and aborts open panel on session_tree/session_shutdown", async () => {
+    const repo = makeTempDir("tea-rewind-actions-repo-");
+    const teaHome = makeTempDir("tea-rewind-actions-home-");
+    initGitRepo(repo);
+    const h = setupRewindHarness(repo, teaHome);
+
+    await h.recordTurn("u1", { role: "user", content: "first edit", timestamp: 1000 });
+    writeFileSync(join(repo, "main.ts"), "export const step = 2;\n", "utf8");
+
+    const navCalls: Array<{ id: string; opts: unknown }> = [];
+    const runAction = async (key1: string, key2: string) => {
+      await h.runRewind({
+        ...h.baseCtx,
+        navigateTree: async (id: string, opts?: unknown) => { navCalls.push({ id, opts }); return { cancelled: false }; },
+        ui: {
+          notify: () => {},
+          getEditorText: () => "",
+          setEditorText: () => {},
+          custom: async (factory: (...args: unknown[]) => unknown) =>
+            await new Promise((resolve) => {
+              const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaRewindPanel;
+              panel.handleInput(key1);
+              if (key2) panel.handleInput(key2);
+            }),
+        },
+      } as unknown as ExtensionCommandContext);
+    };
+
+    // 1) restore_conversation: navigates without touching workspace files
+    await runAction("1", "2");
+    expect(navCalls.at(-1)).toEqual({ id: "u1", opts: { summarize: false } });
+    expect(readFileSync(join(repo, "main.ts"), "utf8")).toBe("export const step = 2;\n");
+
+    // 2) summarize: passes summarize: true without touching workspace files
+    await runAction("1", "4");
+    expect(navCalls.at(-1)).toEqual({ id: "u1", opts: { summarize: true } });
+    expect(readFileSync(join(repo, "main.ts"), "utf8")).toBe("export const step = 2;\n");
+
+    // 3) restore_code: restores file without calling navigateTree, then undo restores step = 2
+    const navCountBeforeCode = navCalls.length;
+    await runAction("1", "3");
+    expect(navCalls.length).toBe(navCountBeforeCode);
+    expect(readFileSync(join(repo, "main.ts"), "utf8")).toBe("export const step = 1;\n");
+    expect(h.appended.some((e) => e.customType === REWIND_UNDO_ENTRY_TYPE)).toBe(true);
+
+    // Undo candidate is now index 1; pressing "1" selects undo, pressing "3" (or Enter) executes restore_code
+    await runAction("1", "\r");
+    expect(navCalls.length).toBe(navCountBeforeCode);
+    expect(readFileSync(join(repo, "main.ts"), "utf8")).toBe("export const step = 2;\n");
+
+    // 4) session_tree and session_shutdown abort an open panel without applying selection
+    for (const lifecycleEvent of ["session_tree", "session_shutdown"] as const) {
+      let abortedOutcome: unknown;
+      const navCountBefore = navCalls.length;
+      const runPromise = h.runRewind({
+        ...h.baseCtx,
+        navigateTree: async (id: string, opts?: unknown) => { navCalls.push({ id, opts }); return { cancelled: false }; },
+        ui: {
+          notify: () => {},
+          getEditorText: () => "",
+          setEditorText: () => {},
+          custom: async (factory: (...args: unknown[]) => unknown) =>
+            await new Promise((resolve) => {
+              factory({ requestRender: () => {} }, ANSI_THEME, {}, (res: unknown) => {
+                abortedOutcome = res;
+                resolve(res);
+              });
+              queueMicrotask(() => { void h.emit(lifecycleEvent); });
+            }),
+        },
+      } as unknown as ExtensionCommandContext);
+      await runPromise;
+      expect(abortedOutcome).toEqual({ kind: "aborted" });
+      expect(navCalls.length).toBe(navCountBefore);
+    }
   });
 });

@@ -1,6 +1,7 @@
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import type { FooterThemeAdapter } from "../../src/core/tui-footer.js";
 import {
@@ -13,6 +14,12 @@ import {
   extractWorkflowRunHintsFromBash,
   readWorkflowRunSnapshot,
 } from "../../src/core/workflow/run-snapshot.js";
+import { TURN_HEADER_ENTRY_TYPE } from "../../src/extensions/prompt-editor-ext.js";
+import { SKILL_INVOCATION_MESSAGE_TYPE } from "../../src/extensions/session/skill-invocation.js";
+import {
+  extractSessionWorkflowSummary,
+  formatSessionWorkflowSummary,
+} from "../../src/extensions/workflow/session-summary.js";
 
 const tempDirs: string[] = [];
 
@@ -257,5 +264,129 @@ describe("workflow run snapshot, discovery, bash hint extraction, and rendering"
     const blockedLines = renderWorkflowActiveWidgetLines(blockedSnap, 80, plainTheme);
     expect(blockedLines).toHaveLength(2);
     expect(blockedLines[1]).toContain("rework_budget_exceeded");
+  });
+});
+
+describe("extractSessionWorkflowSummary & formatSessionWorkflowSummary", () => {
+  it("extracts skills, user turns, subagents, edited dirs, and rework loops across TUI idle, streaming, and non-TUI Pi entries", () => {
+    const repo = makeTempDir("tea-wf-summary-");
+    const branchEntries: ReadonlyArray<Record<string, unknown>> = [
+      // 1) Interactive TUI idle /skill:debug turn (tea-turn-header + transformed role:'user' + hidden custom_message)
+      {
+        id: "h1",
+        type: "custom",
+        customType: TURN_HEADER_ENTRY_TYPE,
+        data: { text: "fix cache miss", displayText: "/skill:debug fix cache miss", skillName: "debug" },
+      },
+      { id: "u1", type: "message", message: { role: "user", content: "fix cache miss" } },
+      {
+        id: "s1",
+        type: "custom_message",
+        customType: SKILL_INVOCATION_MESSAGE_TYPE,
+        content: `<skill name="debug" location="/tmp/debug/SKILL.md">\nbody\n</skill>`,
+        display: false,
+        details: { name: "debug", location: "/tmp/debug/SKILL.md" },
+      },
+      {
+        id: "a1",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", name: "edit", arguments: { path: "src/core/cache.ts" } },
+            { type: "toolCall", name: "subagent", arguments: { agent: "reviewer" } },
+          ],
+        },
+      },
+      // 2) Interactive TUI queued streaming /skill:review-code turn (display: true custom_message, no role:'user')
+      {
+        id: "s2",
+        type: "custom_message",
+        customType: SKILL_INVOCATION_MESSAGE_TYPE,
+        content: `<skill name="review-code" location="/tmp/review/SKILL.md">\nbody\n</skill>\n\ncheck edge cases`,
+        display: true,
+        details: { name: "review-code", location: "/tmp/review/SKILL.md", displayText: "/skill:review-code check edge cases" },
+      },
+      {
+        id: "a2",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", name: "parallel_readonly_subagents", arguments: {} },
+            { type: "toolCall", name: "write", arguments: { file_path: join(repo, "tests", "cache.test.ts") } },
+            // Out-of-cwd path must be ignored
+            { type: "toolCall", name: "write", arguments: { path: "/tmp/outside-file.ts" } },
+          ],
+        },
+      },
+      // 3) Non-TUI Pi expanded <skill name="..."> user message (text-part array)
+      {
+        id: "u2",
+        type: "message",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `<skill name="tdd" location="/tmp/tdd/SKILL.md">\nbody\n</skill>\n\nadd regression test`,
+            },
+          ],
+        },
+      },
+      // 4) Raw /skill: user message fallback
+      { id: "u3", type: "message", message: { role: "user", content: "/skill:git-workflow prepare commit" } },
+    ];
+
+    const ctx = {
+      cwd: repo,
+      sessionManager: { getBranch: () => branchEntries },
+    } as unknown as ExtensionContext;
+
+    const summary = extractSessionWorkflowSummary(ctx);
+    expect(summary.userTurnCount).toBe(4);
+    expect(summary.skillsUsed).toEqual(["debug", "review-code", "tdd", "git-workflow"]);
+    expect(summary.subagentsUsed).toEqual(["reviewer", "parallel-readonly"]);
+    expect(summary.editedDirs).toEqual(["src", "tests"]);
+    expect(summary.hadReworkLoop).toBe(true);
+
+    const formatted = formatSessionWorkflowSummary(summary);
+    expect(formatted).toContain("- User turns analyzed: 4");
+    expect(formatted).toContain("- Skills invoked: debug, review-code, tdd, git-workflow");
+    expect(formatted).toContain("- Subagent roles dispatched: @reviewer, @parallel-readonly");
+    expect(formatted).toContain("- Edited top-level paths: src, tests");
+    expect(formatted).toContain("- Edit -> Review -> Edit rework loop observed: yes");
+  });
+
+  it("recovers skill name from custom_message XML content when details.name is absent and formats empty sessions cleanly", () => {
+    const repo = makeTempDir("tea-wf-summary-empty-");
+    const emptyCtx = { cwd: repo, sessionManager: { getBranch: () => [] } } as unknown as ExtensionContext;
+    const emptySummary = extractSessionWorkflowSummary(emptyCtx);
+    expect(emptySummary).toEqual({
+      userTurnCount: 0,
+      skillsUsed: [],
+      subagentsUsed: [],
+      editedDirs: [],
+      hadReworkLoop: false,
+    });
+    expect(formatSessionWorkflowSummary(emptySummary)).toContain("- Skills invoked: (none)");
+
+    const fallbackCtx = {
+      cwd: repo,
+      sessionManager: {
+        getBranch: () => [
+          {
+            id: "s1",
+            type: "custom_message",
+            customType: SKILL_INVOCATION_MESSAGE_TYPE,
+            content: [{ type: "text", text: `<skill name="refactor" location="/tmp/SKILL.md">\nbody\n</skill>` }],
+            display: true,
+          },
+        ],
+      },
+    } as unknown as ExtensionContext;
+    const fallbackSummary = extractSessionWorkflowSummary(fallbackCtx);
+    expect(fallbackSummary.userTurnCount).toBe(1);
+    expect(fallbackSummary.skillsUsed).toEqual(["refactor"]);
   });
 });

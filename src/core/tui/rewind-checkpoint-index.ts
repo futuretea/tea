@@ -3,6 +3,7 @@ import { type RewindDiffStats, isValidGitHash } from "./rewind-snapshot-store.js
 
 export const REWIND_CHECKPOINT_ENTRY_TYPE = "tea-rewind-checkpoint";
 export const REWIND_UNDO_ENTRY_TYPE = "tea-rewind-undo";
+const TURN_HEADER_ENTRY_TYPE = "tea-turn-header";
 
 export interface RewindCheckpointRecord {
   readonly userEntryId: string;
@@ -25,6 +26,7 @@ export interface RewindCandidate {
   readonly userEntryId?: string;
   readonly turnNumber?: number;
   readonly displayPrompt: string;
+  readonly pairedSkillText?: string;
   readonly timestamp?: number;
   readonly snapshot?: {
     readonly treeHash: string;
@@ -132,31 +134,101 @@ function indexCustomCheckpointEntries(
   return { checkpointsByUserId, latestUndo };
 }
 
+interface TurnHeaderSkillRef {
+  readonly text: string;
+  readonly displayText?: string;
+  readonly skillName: string;
+}
+
+function parseTurnHeaderSkillRef(data: unknown): TurnHeaderSkillRef | null {
+  if (!data || typeof data !== "object") return null;
+  const rec = data as { text?: unknown; displayText?: unknown; skillName?: unknown };
+  if (typeof rec.text !== "string" || rec.text.trim().length === 0) return null;
+  if (typeof rec.skillName !== "string" || rec.skillName.trim().length === 0) return null;
+  const displayText = typeof rec.displayText === "string" && rec.displayText.trim().length > 0 ? rec.displayText : undefined;
+  return {
+    text: rec.text,
+    skillName: rec.skillName.trim(),
+    ...(displayText ? { displayText } : {}),
+  };
+}
+
+function formatPairedSkillDisplayPrompt(header: TurnHeaderSkillRef, rawUserText: string): string {
+  if (header.displayText) {
+    const sanitized = sanitizeAskUserText(header.displayText);
+    if (sanitized) return sanitized;
+  }
+  const skillName = sanitizeAskUserText(header.skillName);
+  const trimmed = rawUserText.trim();
+  const args = trimmed === `Use skill: ${header.skillName}` ? "" : sanitizeAskUserText(trimmed);
+  return args ? `/skill:${skillName} ${args}` : `/skill:${skillName}`;
+}
+
+function buildTurnCandidate(params: {
+  entryId: string;
+  turnNumber: number;
+  message: NonNullable<SessionEntryLike["message"]>;
+  entryTimestamp: unknown;
+  pendingSkillHeader: TurnHeaderSkillRef | null;
+  checkpoint: RewindCheckpointRecord | undefined;
+  currentRepoRoot: string | null;
+}): RewindCandidate {
+  const rawUserText = extractRawUserContentText(params.message.content);
+  const matchedHeader =
+    params.pendingSkillHeader && rawUserText === params.pendingSkillHeader.text ? params.pendingSkillHeader : null;
+  const cp = params.checkpoint;
+  const snapshot =
+    cp && params.currentRepoRoot && cp.repoRoot === params.currentRepoRoot
+      ? { treeHash: cp.treeHash, headCommit: cp.headCommit, repoRoot: cp.repoRoot }
+      : undefined;
+  return {
+    kind: "turn",
+    id: params.entryId,
+    userEntryId: params.entryId,
+    turnNumber: params.turnNumber,
+    displayPrompt: matchedHeader
+      ? formatPairedSkillDisplayPrompt(matchedHeader, rawUserText)
+      : extractUserPromptDisplayText(params.message.content),
+    ...(matchedHeader ? { pairedSkillText: matchedHeader.text } : {}),
+    timestamp: parseTimestamp(params.message.timestamp) ?? parseTimestamp(params.entryTimestamp),
+    ...(snapshot ? { snapshot } : {}),
+  };
+}
+
 function collectTurnCandidates(
   branchEntries: ReadonlyArray<unknown>,
   checkpointsByUserId: ReadonlyMap<string, RewindCheckpointRecord>,
   currentRepoRoot: string | null,
 ): RewindCandidate[] {
   const turns: RewindCandidate[] = [];
-  let turnNumber = 0;
+  let pendingSkillHeader: TurnHeaderSkillRef | null = null;
   for (const raw of branchEntries) {
     const entry = raw as SessionEntryLike | undefined;
-    if (entry?.type !== "message" || entry.message?.role !== "user" || typeof entry.id !== "string") continue;
-    turnNumber += 1;
-    const cp = checkpointsByUserId.get(entry.id);
-    const snapshot =
-      cp && currentRepoRoot && cp.repoRoot === currentRepoRoot
-        ? { treeHash: cp.treeHash, headCommit: cp.headCommit, repoRoot: cp.repoRoot }
-        : undefined;
-    turns.push({
-      kind: "turn",
-      id: entry.id,
-      userEntryId: entry.id,
-      turnNumber,
-      displayPrompt: extractUserPromptDisplayText(entry.message.content),
-      timestamp: parseTimestamp(entry.message.timestamp) ?? parseTimestamp(entry.timestamp),
-      ...(snapshot ? { snapshot } : {}),
-    });
+    if (entry?.type === "custom" && entry.customType === TURN_HEADER_ENTRY_TYPE) {
+      pendingSkillHeader = parseTurnHeaderSkillRef(entry.data);
+      continue;
+    }
+    if (entry?.type === "branch_summary") {
+      pendingSkillHeader = null;
+      continue;
+    }
+    if (entry?.type !== "message" || !entry.message) continue;
+    const role = entry.message.role;
+    if (role === "system" || role === "bashExecution") continue;
+    if (role === "user" && typeof entry.id === "string") {
+      turns.push(
+        buildTurnCandidate({
+          entryId: entry.id,
+          turnNumber: turns.length + 1,
+          message: entry.message,
+          entryTimestamp: entry.timestamp,
+          pendingSkillHeader,
+          checkpoint: checkpointsByUserId.get(entry.id),
+          currentRepoRoot,
+        }),
+      );
+    }
+    pendingSkillHeader = null;
   }
   return turns.reverse();
 }
