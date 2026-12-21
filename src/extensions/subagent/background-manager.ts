@@ -25,7 +25,7 @@ export interface BackgroundSubagentView {
   readonly effort?: string;
   readonly startedAt: number;
   readonly turn: number;
-  readonly maxTurns: number;
+  readonly maxTurns?: number;
   readonly toolCalls: number;
   readonly detail: string;
 }
@@ -39,7 +39,7 @@ interface ActiveBgRun {
   effort?: string;
   startedAt: number;
   turn: number;
-  maxTurns: number;
+  maxTurns?: number;
   toolCalls: number;
   detail: string;
   controller: AbortController;
@@ -193,7 +193,7 @@ export class BackgroundSubagentManager {
       effort,
       startedAt,
       turn: 1,
-      maxTurns: args.request.maxTurns ?? 20,
+      maxTurns: args.request.maxTurns,
       toolCalls: 0,
       detail: args.resumedId ? `resuming #${args.resumedId}` : "starting",
       controller,

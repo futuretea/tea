@@ -158,7 +158,8 @@ function renderStreamingSubagentLines(
 
   const visibleSteps = progress.steps.slice(-STREAM_VISIBLE_STEPS);
   if (visibleSteps.length === 0 && !progress.preview) {
-    lines.push(truncateAnsiToWidth(`${stepIndent}${theme.fg("dim", `⎿ turn ${progress.turn}/${progress.maxTurns} thinking...`)}`, width));
+    const turnLabel = progress.maxTurns !== undefined ? `turn ${progress.turn}/${progress.maxTurns}` : `turn ${progress.turn}`;
+    lines.push(truncateAnsiToWidth(`${stepIndent}${theme.fg("dim", `⎿ ${turnLabel} thinking...`)}`, width));
   } else {
     for (const step of visibleSteps) {
       lines.push(formatStepLine(step, width, theme, stepIndent));

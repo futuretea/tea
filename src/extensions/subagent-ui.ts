@@ -162,7 +162,7 @@ export function createSingleActivityUpdater(args: {
   capability: SubagentCapability;
   model?: string;
   effort?: string;
-  maxTurns: number;
+  maxTurns?: number;
   startedAt: number;
   onUpdate: ((partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void) | undefined;
   onDetailChange?: (detail: string) => void;
@@ -188,7 +188,7 @@ export function createSingleActivityUpdater(args: {
       model: args.model,
       effort: args.effort,
       turn: currentTurn,
-      maxTurns: event.maxTurns || args.maxTurns,
+      maxTurns: event.maxTurns ?? args.maxTurns,
       startedAt: args.startedAt,
       toolCalls: log.getTotalSteps(),
       usage: { ...latestUsage },
@@ -204,8 +204,16 @@ export function createSingleActivityUpdater(args: {
 }
 
 export function clampOptionalCeiling(requested: number | undefined, ceiling: number | undefined): number | undefined {
-  if (requested !== undefined && ceiling !== undefined) return Math.min(requested, ceiling);
-  return requested ?? ceiling;
+  const validRequested =
+    requested !== undefined && Number.isFinite(requested) && Math.floor(requested) >= 1
+      ? Math.floor(requested)
+      : undefined;
+  const validCeiling =
+    ceiling !== undefined && Number.isFinite(ceiling) && Math.floor(ceiling) >= 1
+      ? Math.floor(ceiling)
+      : undefined;
+  if (validRequested !== undefined && validCeiling !== undefined) return Math.min(validRequested, validCeiling);
+  return validRequested ?? validCeiling;
 }
 
 const CAPABILITY_RANK: Record<SubagentCapability, number> = {

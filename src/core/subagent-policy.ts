@@ -35,8 +35,10 @@ import {
   clampEphemeralCacheRetention,
   createSubagentIsolationSettings,
   isReadonlyToolAllowed,
+  isTurnBudgetReached,
   resolveSubagentBudget,
   resolveSubagentTools,
+  shouldEmitFinalTurnNotice,
 } from "./subagent/subagent-isolation.js";
 
 export {
@@ -59,8 +61,10 @@ export {
   createSubagentIsolationSettings,
   formatSubagentActivity,
   isReadonlyToolAllowed,
+  isTurnBudgetReached,
   resolveSubagentBudget,
   resolveSubagentTools,
+  shouldEmitFinalTurnNotice,
   summarizeSubagentToolInput,
 };
 
@@ -257,7 +261,7 @@ function extractStreamPreview(message: unknown): string | undefined {
 function createThrottledPreviewEmitter(
   request: SubagentRequest,
   currentTurn: () => number,
-  maxTurns: number,
+  maxTurns: number | undefined,
 ): (event: unknown) => void {
   let lastPreviewAt = 0;
   let lastPreviewText = "";
@@ -289,12 +293,12 @@ function createSubagentPolicyExtension(
   capability: SubagentCapability,
   allowedToolSet: ReadonlySet<string>,
   effectiveGuardrails: GuardrailsConfig,
-  maxTurns: number,
+  maxTurns: number | undefined,
   tracker: SubagentRunTracker,
   triggerAbort: () => void,
 ): (pi: ExtensionAPI) => void {
   const blockedToolCallIds = new Set<string>();
-  const currentTurn = () => Math.min(maxTurns, tracker.turnsUsed + 1);
+  const currentTurn = () => (maxTurns !== undefined ? Math.min(maxTurns, tracker.turnsUsed + 1) : tracker.turnsUsed + 1);
   let finalTurnHintEmitted = false;
   const onMessageUpdate = createThrottledPreviewEmitter(request, currentTurn, maxTurns);
 
@@ -326,7 +330,7 @@ function createSubagentPolicyExtension(
       recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, tracker);
       tracker.activityLog.recordToolResult(event.toolName, isError, event.toolCallId);
       emitActivitySafe(request, { kind: "tool_result", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, isError });
-      if (!finalTurnHintEmitted && maxTurns >= 2 && tracker.turnsUsed === maxTurns - 2) {
+      if (shouldEmitFinalTurnNotice(finalTurnHintEmitted, tracker.turnsUsed, maxTurns)) {
         finalTurnHintEmitted = true;
         return appendFinalTurnWrapUpNotice(event.content, maxTurns);
       }
@@ -342,7 +346,7 @@ function createSubagentPolicyExtension(
     });
 
     pi.on("turn_start", () => {
-      if (tracker.turnsUsed >= maxTurns) {
+      if (isTurnBudgetReached(tracker.turnsUsed, maxTurns)) {
         tracker.turnBudgetExceeded = true;
         triggerAbort();
         return;
@@ -354,7 +358,7 @@ function createSubagentPolicyExtension(
       if (tracker.turnBudgetExceeded || tracker.timedOut || tracker.abortedByParent) return;
       tracker.turnsUsed += 1;
       const hasToolFollowup = Array.isArray(event.toolResults) && event.toolResults.length > 0;
-      if (tracker.turnsUsed >= maxTurns && hasToolFollowup) {
+      if (hasToolFollowup && isTurnBudgetReached(tracker.turnsUsed, maxTurns)) {
         tracker.turnBudgetExceeded = true;
         triggerAbort();
       }
@@ -572,6 +576,7 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
     }
 
     timer = setTimeout(() => { tracker.timedOut = true; triggerAbort(); }, budget.timeoutMs);
+    timer.unref?.();
     await session.prompt(request.prompt, { expandPromptTemplates: false });
     return buildSubagentResult({
       status: resolveRunStatus(tracker, "completed"),

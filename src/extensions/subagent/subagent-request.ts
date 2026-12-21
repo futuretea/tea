@@ -19,10 +19,8 @@ import {
   clampParallelReadonlyCapability,
 } from "../../core/subagent-parallel.js";
 import {
-  DEFAULT_SUBAGENT_MAX_TURNS,
   DEFAULT_SUBAGENT_TIMEOUT_MS,
   HARD_MAX_SUBAGENT_TIMEOUT_MS,
-  HARD_MAX_SUBAGENT_TURNS,
   type SubagentRequest,
 } from "../../core/subagent-policy.js";
 import {
@@ -41,12 +39,14 @@ const CommonTaskBudgetFields = {
   ),
   maxTurns: Type.Optional(
     Type.Number({
-      description: `Maximum turns (default ${DEFAULT_SUBAGENT_MAX_TURNS}, hard cap ${HARD_MAX_SUBAGENT_TURNS}).`,
+      minimum: 1,
+      description: "Optional maximum turns (unlimited by default; positive integer caps turns for this run).",
     }),
   ),
   timeoutMs: Type.Optional(
     Type.Number({
-      description: `Hard timeout in milliseconds (default ${DEFAULT_SUBAGENT_TIMEOUT_MS}, hard cap ${HARD_MAX_SUBAGENT_TIMEOUT_MS}).`,
+      minimum: 50,
+      description: `Hard timeout in milliseconds (default ${DEFAULT_SUBAGENT_TIMEOUT_MS} / 24h, hard cap ${HARD_MAX_SUBAGENT_TIMEOUT_MS}).`,
     }),
   ),
 };

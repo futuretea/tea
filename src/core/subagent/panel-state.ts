@@ -13,7 +13,7 @@ export interface DashboardRunningItem {
   readonly effort?: string;
   readonly startedAt: number;
   readonly turn: number;
-  readonly maxTurns: number;
+  readonly maxTurns?: number;
   readonly toolCalls: number;
   readonly detail: string;
 }
@@ -32,7 +32,7 @@ export interface DashboardSettingsInfo {
   readonly defaultModelLabel: string;
   readonly defaultEffortLabel: string;
   readonly sessionOverrideCount: number;
-  readonly defaultMaxTurns: number;
+  readonly defaultMaxTurns?: number;
   readonly defaultTimeoutSec: number;
 }
 

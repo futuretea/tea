@@ -49,7 +49,7 @@ export interface SubagentStepRecord {
 export interface SubagentActivityEvent {
   kind: "turn_start" | "tool_call" | "tool_blocked" | "tool_result" | "usage_update" | "text_delta";
   turn: number;
-  maxTurns: number;
+  maxTurns?: number;
   toolCallId?: string;
   toolName?: string;
   detail?: string;
@@ -65,7 +65,7 @@ export interface SubagentLiveProgress {
   model?: string;
   effort?: string;
   turn: number;
-  maxTurns: number;
+  maxTurns?: number;
   startedAt: number;
   toolCalls: number;
   usage: SubagentUsageTotals;
@@ -133,7 +133,7 @@ export function summarizeSubagentToolInput(toolName: string, rawInput: unknown):
 }
 
 export function formatSubagentActivity(event: SubagentActivityEvent): string {
-  const prefix = `turn ${event.turn}/${event.maxTurns}`;
+  const prefix = event.maxTurns !== undefined ? `turn ${event.turn}/${event.maxTurns}` : `turn ${event.turn}`;
   if (event.kind === "turn_start") return `${prefix} · thinking...`;
   if (event.kind === "usage_update") return `${prefix} · updating usage`;
   if (event.kind === "text_delta") {

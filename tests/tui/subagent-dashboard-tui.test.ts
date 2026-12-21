@@ -137,8 +137,8 @@ function makeDashboardFixture(): SubagentDashboardData {
       defaultModelLabel: "openai/gpt-5",
       defaultEffortLabel: "medium",
       sessionOverrideCount: 1,
-      defaultMaxTurns: 20,
-      defaultTimeoutSec: 300,
+      defaultMaxTurns: undefined,
+      defaultTimeoutSec: 86_400,
     },
   };
 }
@@ -188,7 +188,7 @@ describe("Subagent dashboard TUI rendering and interaction", () => {
     const settingsLines = renderSubagentDashboard(state, 80, ANSI_THEME);
     const settingsVt = await renderInVirtualTerminal(settingsLines, { cols: 80, rows: 14 });
     expect(settingsVt.wrappedRows).toEqual([]);
-    expect(settingsVt.rows.join("\n")).toContain("20 turns");
+    expect(settingsVt.rows.join("\n")).toContain("unlimited turns · 24h timeout");
     expect(state.handleInput("c")).toEqual({ kind: "clear_overrides" });
 
     // Degenerate narrow width never overflows

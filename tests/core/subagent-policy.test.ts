@@ -11,8 +11,8 @@ import {
   resolveSubagentModel,
 } from "../../src/core/agent-cards.js";
 import {
+  DEFAULT_SUBAGENT_TIMEOUT_MS,
   HARD_MAX_SUBAGENT_TIMEOUT_MS,
-  HARD_MAX_SUBAGENT_TURNS,
   READONLY_SUBAGENT_TOOLS,
   SHELL_SUBAGENT_TOOLS,
   WRITE_SUBAGENT_TOOLS,
@@ -24,6 +24,7 @@ import {
   runSubagent,
   summarizeSubagentToolInput,
 } from "../../src/core/subagent-policy.js";
+import { clampOptionalCeiling } from "../../src/extensions/subagent-ui.js";
 
 const tempDirs: string[] = [];
 
@@ -108,13 +109,15 @@ async function createOfflineRuntime(agentDir: string) {
 }
 
 describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
-  it("clamps turn/timeout budgets and enforces readonly tool allowlist", () => {
-    expect(resolveSubagentBudget()).toEqual({ maxTurns: 20, timeoutMs: 300_000 });
-    expect(resolveSubagentBudget({ maxTurns: 99, timeoutMs: 9_999_999 })).toEqual({
-      maxTurns: HARD_MAX_SUBAGENT_TURNS,
+  it("defaults to unlimited turns and 24h timeout, honors explicit maxTurns, clamps timeout, and enforces readonly tool allowlist", () => {
+    expect(resolveSubagentBudget()).toEqual({ maxTurns: undefined, timeoutMs: DEFAULT_SUBAGENT_TIMEOUT_MS });
+    expect(DEFAULT_SUBAGENT_TIMEOUT_MS).toBe(24 * 60 * 60 * 1000);
+    expect(resolveSubagentBudget({ maxTurns: 99, timeoutMs: 9_999_999_999 })).toEqual({
+      maxTurns: 99,
       timeoutMs: HARD_MAX_SUBAGENT_TIMEOUT_MS,
     });
-    expect(resolveSubagentBudget({ maxTurns: -1, timeoutMs: 10 })).toEqual({ maxTurns: 1, timeoutMs: 50 });
+    expect(resolveSubagentBudget({ maxTurns: 0, timeoutMs: 10 })).toEqual({ maxTurns: undefined, timeoutMs: 50 });
+    expect(resolveSubagentBudget({ maxTurns: -1, timeoutMs: 10 })).toEqual({ maxTurns: undefined, timeoutMs: 50 });
 
     for (const tool of READONLY_SUBAGENT_TOOLS) {
       expect(isReadonlyToolAllowed(tool)).toBe(true);
@@ -990,5 +993,69 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(initAbortedRes.status).toBe("aborted");
     expect(streamCalled).toBe(false);
     expect(disposedOnInitAbort).toBe(true);
+  });
+
+  it("allows default subagents to run past 20 turns without a turn cap and keeps profile ceilings non-bypassable", async () => {
+    // Non-positive requested maxTurns/timeoutMs must never bypass an explicit profile ceiling
+    expect(clampOptionalCeiling(0, 10)).toBe(10);
+    expect(clampOptionalCeiling(-5, 10)).toBe(10);
+    expect(clampOptionalCeiling(Number.NaN, 10)).toBe(10);
+    expect(clampOptionalCeiling(15, 10)).toBe(10);
+    expect(clampOptionalCeiling(5, 10)).toBe(5);
+    expect(clampOptionalCeiling(undefined, undefined)).toBeUndefined();
+    expect(formatSubagentActivity({ kind: "turn_start", turn: 25 })).toBe("turn 25 · thinking...");
+
+    const agentDir = makeTempDir("tea-sub-unlimited-agent-");
+    const repo = makeTempDir("tea-sub-unlimited-repo-");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+
+    let callCount = 0;
+    const seenToolResults: string[] = [];
+    const res = await runSubagent({
+      prompt: "Inspect deeply across many turns",
+      cwd: repo,
+      agentDir,
+      model,
+      modelRuntime: runtime,
+      streamFn: (m: unknown, ctx: unknown) => {
+        callCount += 1;
+        const mod = m as { api: string; provider: string; id: string };
+        const msgs = (ctx as { messages?: Array<{ role?: string; content?: Array<{ text?: string }> }> })?.messages ?? [];
+        for (const msg of msgs) {
+          if (msg.role === "toolResult") {
+            for (const part of msg.content ?? []) {
+              if (typeof part.text === "string") seenToolResults.push(part.text);
+            }
+          }
+        }
+        if (callCount <= 22) {
+          return makeAssistantStream({
+            role: "assistant",
+            content: [{ type: "toolCall", id: `tc-${callCount}`, name: "ls", arguments: { path: "." } }],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          });
+        }
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: "Finished after 23 turns." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+    });
+
+    expect(res.status).toBe("completed");
+    expect(res.turnsUsed).toBe(23);
+    expect(res.summary).toContain("Finished after 23 turns.");
+    expect(seenToolResults.some((t) => t.includes("Final turn remaining"))).toBe(false);
   });
 });

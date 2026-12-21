@@ -32,22 +32,24 @@ export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
 
 const READONLY_TOOL_SET = new Set<string>(READONLY_SUBAGENT_TOOLS);
 
-export const DEFAULT_SUBAGENT_MAX_TURNS = 20;
-export const HARD_MAX_SUBAGENT_TURNS = 50;
-export const DEFAULT_SUBAGENT_TIMEOUT_MS = 300_000;
-export const HARD_MAX_SUBAGENT_TIMEOUT_MS = 900_000;
+export const DEFAULT_SUBAGENT_MAX_TURNS: number | undefined = undefined;
+export const HARD_MAX_SUBAGENT_TURNS: number | undefined = undefined;
+export const DEFAULT_SUBAGENT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+// Cap at 7 days (well below Node's 32-bit signed setTimeout limit of ~24.85 days to prevent 1ms overflow).
+export const HARD_MAX_SUBAGENT_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_SUBAGENT_TIMEOUT_MS = 50;
 
 export interface SubagentBudget {
-  maxTurns: number;
+  maxTurns?: number;
   timeoutMs: number;
 }
 
 export function resolveSubagentBudget(input?: { maxTurns?: number; timeoutMs?: number }): SubagentBudget {
-  const rawTurns = input?.maxTurns ?? DEFAULT_SUBAGENT_MAX_TURNS;
-  const maxTurns = Number.isFinite(rawTurns)
-    ? Math.max(1, Math.min(HARD_MAX_SUBAGENT_TURNS, Math.floor(rawTurns)))
-    : DEFAULT_SUBAGENT_MAX_TURNS;
+  let maxTurns: number | undefined = DEFAULT_SUBAGENT_MAX_TURNS;
+  if (input?.maxTurns !== undefined && Number.isFinite(input.maxTurns)) {
+    const floored = Math.floor(input.maxTurns);
+    maxTurns = floored > 0 ? floored : undefined;
+  }
 
   const rawTimeout = input?.timeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS;
   const timeoutMs = Number.isFinite(rawTimeout)
@@ -55,6 +57,18 @@ export function resolveSubagentBudget(input?: { maxTurns?: number; timeoutMs?: n
     : DEFAULT_SUBAGENT_TIMEOUT_MS;
 
   return { maxTurns, timeoutMs };
+}
+
+export function isTurnBudgetReached(turnsUsed: number, maxTurns: number | undefined): boolean {
+  return maxTurns !== undefined && turnsUsed >= maxTurns;
+}
+
+export function shouldEmitFinalTurnNotice(
+  emitted: boolean,
+  turnsUsed: number,
+  maxTurns: number | undefined,
+): maxTurns is number {
+  return !emitted && maxTurns !== undefined && maxTurns >= 2 && turnsUsed === maxTurns - 2;
 }
 
 export function isReadonlyToolAllowed(toolName: string): boolean {

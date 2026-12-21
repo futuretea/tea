@@ -66,7 +66,8 @@ function renderRunRow(row: SubagentDashboardRunRow, focused: boolean, width: num
     const r = row.item;
     const elapsed = formatSubagentDuration(Math.max(0, nowMs - r.startedAt));
     const head = ` ${cursor} ${theme.fg("warning", "●")} ${theme.bold(theme.fg(focused ? "accent" : "text", `#${r.id}`))} ${theme.fg("muted", `@${r.role}`)} ${theme.fg("dim", `[${r.capability}]`)}`;
-    const right = theme.fg("dim", `t${r.turn}/${r.maxTurns} · ${r.toolCalls}t · ${elapsed}`);
+    const turnTag = r.maxTurns !== undefined ? `t${r.turn}/${r.maxTurns}` : `t${r.turn}`;
+    const right = theme.fg("dim", `${turnTag} · ${r.toolCalls}t · ${elapsed}`);
     const detail = r.detail ? `  ${theme.fg("muted", clipRedactedPreview(r.detail, 42))}` : "";
     return clamp(alignRow(`${head}${detail}`, right, width), width);
   }
@@ -129,13 +130,20 @@ function renderAgentsTab(state: SubagentDashboardState, width: number, theme: Fo
   return out;
 }
 
+function formatDefaultTimeoutLabel(sec: number): string {
+  if (sec >= 3600) return `${Math.round(sec / 3600)}h`;
+  if (sec >= 60) return `${Math.round(sec / 60)}m`;
+  return `${sec}s`;
+}
+
 function renderSettingsTab(state: SubagentDashboardState, width: number, theme: FooterThemeAdapter): string[] {
   const s = state.snapshot.data.settings;
-  const timeoutLabel = s.defaultTimeoutSec >= 60 ? `${Math.round(s.defaultTimeoutSec / 60)}m` : `${s.defaultTimeoutSec}s`;
+  const timeoutLabel = formatDefaultTimeoutLabel(s.defaultTimeoutSec);
+  const turnsLabel = s.defaultMaxTurns !== undefined ? `${s.defaultMaxTurns} turns` : "unlimited turns";
   return [
     clamp(`  ${theme.fg("muted", "Default model:")}   ${theme.fg("text", s.defaultModelLabel)}`, width),
     clamp(`  ${theme.fg("muted", "Default effort:")}  ${theme.fg("text", s.defaultEffortLabel)}`, width),
-    clamp(`  ${theme.fg("muted", "Default budget:")}  ${theme.fg("text", `${s.defaultMaxTurns} turns · ${timeoutLabel} timeout`)}`, width),
+    clamp(`  ${theme.fg("muted", "Default budget:")}  ${theme.fg("text", `${turnsLabel} · ${timeoutLabel} timeout`)}`, width),
     clamp(
       `  ${theme.fg("muted", "Session overrides:")} ${theme.fg(s.sessionOverrideCount > 0 ? "accent" : "dim", String(s.sessionOverrideCount))}`,
       width,
@@ -155,8 +163,9 @@ function buildRunningDetailLines(
   nowMs: number,
 ): string[] {
   const elapsed = formatSubagentDuration(Math.max(0, nowMs - r.startedAt));
+  const turnTag = r.maxTurns !== undefined ? `turn ${r.turn}/${r.maxTurns}` : `turn ${r.turn}`;
   return [
-    theme.fg("muted", `Status: running in background · turn ${r.turn}/${r.maxTurns} · ${r.toolCalls} tools · ${elapsed}`),
+    theme.fg("muted", `Status: running in background · ${turnTag} · ${r.toolCalls} tools · ${elapsed}`),
     theme.fg("dim", `Role: @${r.role} [${r.capability}]${r.model ? ` · ${r.model}` : ""}${r.effort ? ` · ${r.effort}` : ""}`),
     "",
     theme.bold(theme.fg("text", "Prompt:")),

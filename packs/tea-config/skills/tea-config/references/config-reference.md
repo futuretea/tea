@@ -152,7 +152,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 - `capability` values: `"readonly"` (default), `"readonly-shell"`, `"shell"`, `"write"`.
 - `effort` values: `"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`.
 - Precedence: session `@<role>` override (`/subagent model`, `/subagent effort`) > profile config > session default > `subagents.defaultModel`/`defaultEffort` > parent session.
-- Hard ceilings: `maxTurns <= 20`, `timeoutMs <= 300000`.
+- Budgets: unlimited turns by default (optional positive integer `maxTurns` per profile or call; profile ceilings are non-bypassable); default `timeoutMs` is `86400000` (24h, hard cap `604800000` / 7d).
 
 ### `gates`
 
