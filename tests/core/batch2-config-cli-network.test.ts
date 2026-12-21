@@ -67,6 +67,7 @@ describe("Batch 2 config, CLI, doctor, TUI and network-deny upgrades", () => {
     expect(resolved.effective.bundledExtensions).toEqual({
       plan: false,
       goal: true,
+      teaConfig: true,
       teaStack: true,
       teaMcp: true,
       teaGuard: true,

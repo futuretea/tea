@@ -5,9 +5,15 @@ import type { TeaEffectiveConfig } from "../config-schema.js";
 
 export const BUNDLED_TEA_STACK_AGENT = "code-reviewer";
 export const USER_AGENTS_SKILLS_EXCLUDE_PATTERN = "!**/.agents/skills/**";
-export type BundledPackName = "tea-stack" | "tea-mcp" | "tea-guard" | "tea-workflow";
+export type BundledPackName = "tea-config" | "tea-stack" | "tea-mcp" | "tea-guard" | "tea-workflow";
 
-const ALL_BUNDLED_PACK_NAMES: readonly BundledPackName[] = ["tea-stack", "tea-mcp", "tea-guard", "tea-workflow"];
+const ALL_BUNDLED_PACK_NAMES: readonly BundledPackName[] = [
+  "tea-config",
+  "tea-stack",
+  "tea-mcp",
+  "tea-guard",
+  "tea-workflow",
+];
 
 function canonicalPathSafe(p: string): string {
   try {
@@ -85,6 +91,7 @@ export function mergeBundledExtensions(
   const rec = raw as Record<string, unknown>;
   if (typeof rec.plan === "boolean") target.plan = rec.plan;
   if (typeof rec.goal === "boolean") target.goal = rec.goal;
+  if (typeof rec.teaConfig === "boolean") target.teaConfig = rec.teaConfig;
   if (typeof rec.teaStack === "boolean") target.teaStack = rec.teaStack;
   if (typeof rec.teaMcp === "boolean") target.teaMcp = rec.teaMcp;
   if (typeof rec.teaGuard === "boolean") target.teaGuard = rec.teaGuard;
@@ -101,6 +108,10 @@ export function applyBundledPacks(
   explicitCapabilityProfiles: ReadonlySet<string>,
   warnings: string[],
 ): void {
+  if (effective.bundledExtensions.teaConfig) {
+    appendPackIfPresent(effective, "tea-config", warnings);
+  }
+
   if (effective.bundledExtensions.teaStack) {
     appendPackIfPresent(effective, "tea-stack", warnings);
     const existing = Object.hasOwn(effective.subagents.profiles, BUNDLED_TEA_STACK_AGENT)

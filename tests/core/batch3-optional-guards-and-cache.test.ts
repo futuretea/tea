@@ -466,12 +466,14 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     expect(defaultCfg.effective.bundledExtensions).toEqual({
       plan: true,
       goal: true,
+      teaConfig: true,
       teaStack: true,
       teaMcp: true,
       teaGuard: true,
       teaWorkflow: true,
     });
     expect(defaultCfg.effective.mounts.packs).toEqual([
+      resolveBundledPackDir("tea-config"),
       resolveBundledPackDir("tea-stack"),
       resolveBundledPackDir("tea-mcp"),
       resolveBundledPackDir("tea-guard"),
@@ -488,6 +490,7 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
       "debug",
       "feature-ready",
       "review-code",
+      "tea-config",
       "tea-guard",
       "tea-mcp",
       "tea-workflow",
@@ -561,7 +564,7 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     // 5. Independent opt-out in Layer 3 disables only chosen bundled packs and default tea-guard gate
     writeFileSync(
       join(teaHome, "tea.local.json"),
-      JSON.stringify({ bundledExtensions: { teaStack: false, teaGuard: false, teaWorkflow: false } }),
+      JSON.stringify({ bundledExtensions: { teaConfig: false, teaStack: false, teaGuard: false, teaWorkflow: false } }),
       "utf8",
     );
     const partialOffCfg = resolveEffectiveConfig(teaHome, repo, env);

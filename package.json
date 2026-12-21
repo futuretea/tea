@@ -41,6 +41,7 @@
   "files": [
     "dist",
     "!dist/**/*.map",
+    "packs/tea-config",
     "packs/tea-stack",
     "packs/tea-mcp",
     "packs/tea-workflow",

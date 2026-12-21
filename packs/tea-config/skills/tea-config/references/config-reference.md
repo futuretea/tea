@@ -1,0 +1,187 @@
+# Tea Configuration Schema & Reference
+
+Complete reference for `@futuretea/tea` configuration layers, keys, defaults, and security rules.
+
+## 1. Config Locations & Environment Variables
+
+| Item | Default / Meaning |
+|---|---|
+| `TEA_HOME` | Profile directory (default `~/.tea`, injected as `PI_CODING_AGENT_DIR`) |
+| `TEA_CONFIG` | Shared Layer 2 config path (default `<TEA_HOME>/tea.config.json`) |
+| Layer 3 local config | `<TEA_HOME>/tea.local.json` |
+| Layer 4 project config | `<repo>/.tea/config.json` (evaluated in-memory per `(teaHome, cwd)`) |
+| Pi synced settings | `<TEA_HOME>/settings.json` (synced on `tea` launch from Layer 2–3 `piSettings`) |
+| Auth credentials | `<TEA_HOME>/auth.json` (`0600`; manage via `tea auth` or `tea init --import-pi-auth`) |
+| Project trust ledger | `<TEA_HOME>/trust.json` (manage via `tea trust list\|approve\|revoke`) |
+| Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_WORKFLOW_BIN` |
+
+## 2. Layer Merge & Layer 4 Security Rules
+
+Merge priority (lowest → highest):
+1. Built-in defaults
+2. Layer 2: `<TEA_HOME>/tea.config.json` (or `$TEA_CONFIG`)
+3. Layer 3: `<TEA_HOME>/tea.local.json`
+4. Layer 4: `<repo>/.tea/config.json`
+
+Layer 4 (`.tea/config.json`) security sanitization:
+- **Allowed top-level keys**: `gates`, `protectedPaths` ONLY.
+- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `promptSuggestion`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
+- **Strictly monotonic**: Layer 4 cannot disable or weaken gates or `protectedPaths` defined in Layers 1–3.
+- **Trust gate**: Any new or command-modified gate in Layer 4 is marked `requiresTrust: true` and blocked until the repo path is approved in `<TEA_HOME>/trust.json` via `tea trust approve [path]`.
+
+## 3. Top-Level Sections (Layers 2–3)
+
+### `mounts` and `mountsAppend`
+
+`mounts` replaces the corresponding array/fields from lower layers; `mountsAppend` (typically in Layer 3 `tea.local.json`) deduplicates and appends onto Layer 2 arrays (`rules`, `skills`, `agents`, `packs`, `skillTiers`).
+
+```json
+{
+  "mounts": {
+    "packs": ["~/team-pack"],
+    "rules": ["~/team-rules/standards.md"],
+    "skills": ["~/team-skills"],
+    "agents": ["~/team-agents"],
+    "ignoreUserAgentsSkills": false,
+    "skillTiers": [
+      { "match": { "nameListFile": "~/profiles/core-skills.txt" }, "tier": "always" },
+      { "match": { "nameGlob": "experimental-*" }, "tier": "disabled" },
+      { "match": { "pathGlob": "**/optional/**" }, "tier": "manual" },
+      { "match": { "frontmatter": { "mode": "ondemand" } }, "tier": "manual" }
+    ],
+    "skillBudget": { "maxAlwaysCount": 30, "maxAlwaysChars": 16000 }
+  }
+}
+```
+
+- `mounts.packs`: directories with conventional `rules/*.md`, `skills/`, `agents/`, `prompts/`, `themes/`, `workflows/*.twl` layout (read-only, non-invasive).
+- `mounts.ignoreUserAgentsSkills` (default `false`): when `true`, adds `"!**/.agents/skills/**"` to `<TEA_HOME>/settings.json` to exclude shared `~/.agents/skills/*` while keeping `<TEA_HOME>/skills/*`, project `.agents/skills/*`, and mounted/bundled skills active.
+- `skillTiers` tiers: `"always"` (default, in system prompt + `/skill:<name>`), `"manual"` (hidden from system prompt, invocable via `/skill:<name>`), `"disabled"` (excluded and blocked on `/skill:<name>`).
+- `skillTiers[].match`: any combination of `pathGlob`, `nameGlob`, `nameListFile` (plain-text list supporting `#` comments and `@include <file>`), and `frontmatter`.
+
+### `bundledExtensions`
+
+All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cleanly:
+
+```json
+{
+  "bundledExtensions": {
+    "plan": true,
+    "goal": true,
+    "teaConfig": true,
+    "teaStack": true,
+    "teaMcp": true,
+    "teaGuard": true,
+    "teaWorkflow": true
+  }
+}
+```
+
+- `plan`: bundled `@narumitw/pi-plan-mode` (`/plan`, config at `<TEA_HOME>/pi-plan-mode.json`).
+- `goal`: bundled `@narumitw/pi-goal` (`/goal`, config at `<TEA_HOME>/pi-goal.json`).
+- `teaConfig`: bundled `tea-config` skill (lowest mount priority; shadowed by user skills of the same name).
+- `teaStack`: vendored `tea-stack` rules/skills + `code-reviewer` agent (defaults to `readonly-shell`).
+- `teaMcp`: bundled `tea-mcp` CLI + `tea-mcp` skill.
+- `teaGuard`: bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate.
+- `teaWorkflow`: bundled `tea-workflow` CLI + `tea-workflow` skill + `/wf` observer & `run.json`/`.run.lock` guard.
+
+### `promptSuggestion`
+
+```json
+{
+  "promptSuggestion": {
+    "enabled": true,
+    "model": "provider/optional-fast-model"
+  }
+}
+```
+
+- `enabled` (default `true`): empty-editor ghost-text suggestions in main session and `/btw` (`Tab` accepts). Toggle in-session with `/suggestions [on|off|status]` (persists to Layer 3 `tea.local.json`).
+- `model` (optional): `"<provider>/<modelId>"` or `"<modelId>"`. Fails closed if unresolved or unauthenticated (never silently falls back to the main model). Set `""` or `null` in Layer 3 to clear a Layer 2 override (omit to use the active session model when no Layer 2 override is set).
+
+### `guardrails`
+
+```json
+{
+  "guardrails": {
+    "readonly": false,
+    "gitWriteAuth": true,
+    "secretDrop": true,
+    "protectWorkflowState": true,
+    "redactToolOutput": false,
+    "staleWriteCheck": "off",
+    "runawayGuard": { "enabled": false, "threshold": 3 },
+    "protectedPaths": [
+      { "glob": "**/.state/v1/**/state.json", "reason": "Use controller CLI instead." }
+    ]
+  }
+}
+```
+
+- `readonly` (default `false`): hard read-only guardrail (also toggleable per-session via `/readonly on|off`).
+- `gitWriteAuth` (default `true`): blocks Git write commands unless authorized once via `/git-allow`.
+- `secretDrop` (default `true`): blocks writing high-confidence secrets in `write`/`edit` and mutating shell commands.
+- `protectWorkflowState` (defaults to `bundledExtensions.teaWorkflow`): blocks direct writes to `twl.run.v1` `run.json`/`.run.lock` while allowing `tea-workflow` CLI updates.
+- `redactToolOutput` (default `false`, main session): redacts high-confidence secrets from `tool_result` text blocks.
+- `staleWriteCheck` (default `"off"`, main session): `"off" | "warn" | "block"` — checks file was read and unchanged before `write`/`edit`.
+- `runawayGuard` (default disabled, main session): `boolean | { enabled: boolean, threshold?: number }` — injects a `<tea-runaway-hint>` on repeated identical calls or consecutive failures.
+- `protectedPaths`: array of `{ glob: string, reason?: string }` (also allowed in Layer 4 `.tea/config.json`).
+
+### `subagents`
+
+```json
+{
+  "subagents": {
+    "defaultCapability": "readonly",
+    "defaultModel": "provider/model-id",
+    "defaultEffort": "medium",
+    "profiles": {
+      "code-reviewer": {
+        "capability": "readonly-shell",
+        "model": "provider/model-id",
+        "effort": "high",
+        "maxTurns": 8,
+        "timeoutMs": 120000,
+        "skills": ["review-code"]
+      }
+    }
+  }
+}
+```
+
+- `capability` values: `"readonly"` (default), `"readonly-shell"`, `"shell"`, `"write"`.
+- `effort` values: `"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`.
+- Precedence: session `@<role>` override (`/subagent-model`, `/subagent-effort`) > profile config > session default > `subagents.defaultModel`/`defaultEffort` > parent session.
+- Hard ceilings: `maxTurns <= 20`, `timeoutMs <= 300000`.
+
+### `gates`
+
+Allowed in Layers 2–4 (Layer 4 entries are monotonic and require `tea trust approve` when new or command-modified):
+
+```json
+{
+  "gates": [
+    {
+      "id": "unit-tests",
+      "command": ["pnpm", "test"],
+      "triggers": ["before_settle", "pre_commit", "manual"],
+      "timeoutMs": 120000,
+      "enabled": true,
+      "onMissing": "block"
+    }
+  ]
+}
+```
+
+- `triggers`: subset of `["before_settle", "pre_commit", "manual"]`.
+- `onMissing`: `"warn" | "block"`.
+- Exit-code contract: `0` pass, `1` violation (blocks + bounded auto-remediation), `2`/other/timeout fail-closed.
+
+### `piSettings` (Synced to `<TEA_HOME>/settings.json` on `tea` launch)
+
+Only non-executable keys from `NON_EXECUTABLE_PI_KEYS` are synced:
+- `theme` (defaults to `"tea-light/tea-dark"` when unset)
+- `quietStartup`, `tuiMode`, `defaultThinkingLevel`, `hideThinkingBlock` (defaults to `true` when unset)
+- `compaction`, `terminal`, `markdown`, `images`, `retry`, `cacheWarming`, `branchSummary`, `editorPaddingX`, `defaultTools`, `notices`
+
+Executable keys (`extensions`, `packages`, `skills`, `prompts`, `themes`, `shellPath`, `defaultProjectTrust`) are intentionally ignored by `piSettings` sync.

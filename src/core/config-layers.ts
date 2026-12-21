@@ -518,7 +518,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
   const effective: TeaEffectiveConfig = {
     teaHome,
     piSettings: {},
-    bundledExtensions: { plan: true, goal: true, teaStack: true, teaMcp: true, teaGuard: true, teaWorkflow: true },
+    bundledExtensions: { plan: true, goal: true, teaConfig: true, teaStack: true, teaMcp: true, teaGuard: true, teaWorkflow: true },
     promptSuggestion: { enabled: true },
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET } },
     guardrails: { readonly: false, gitWriteAuth: true, secretDrop: true, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [] },

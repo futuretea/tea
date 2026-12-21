@@ -137,6 +137,7 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
   "bundledExtensions": {
     "plan": true,
     "goal": true,
+    "teaConfig": true,
     "teaStack": true,
     "teaMcp": true,
     "teaGuard": true,
@@ -170,7 +171,7 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
 - `mounts.packs`: mount any directory following the conventional `rules/*.md`, `skills/`, `agents/`, `prompts/`, `themes/`, and `workflows/*.twl` layout in one line (read-only, non-invasive; Layer 2–3 only).
 - `mounts.ignoreUserAgentsSkills` (Layer 2–3, default `false`): opt in to exclude Pi's automatic discovery of shared `~/.agents/skills/*` (writes `"!**/.agents/skills/**"` into `<TEA_HOME>/settings.json`, and removes it when turned back off) while keeping `<TEA_HOME>/skills/*`, project `.agents/skills/*`, and bundled/explicitly mounted skills active. By default (`false`), `~/.agents/skills/*` remains enabled and bundled pack skills automatically yield on name conflicts with zero `[Skill warnings]`.
 - `mountsAppend` (Layer 3 `tea.local.json`): deduplicated append onto Layer 2 `mounts` arrays (`rules`, `skills`, `agents`, `packs`, `skillTiers`) without replacing them.
-- `bundledExtensions` (Layer 2–3): toggle bundled extensions/packs (all default `true`) — `plan` (`/plan`), `goal` (`/goal`), `teaStack` (vendored [`futuretea/tea-stack`](https://github.com/futuretea/tea-stack) rules/skills + `code-reviewer[readonly-shell]`), `teaMcp` (bundled `tea-mcp` CLI + `tea-mcp` skill), `teaGuard` (bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate), and `teaWorkflow` (bundled `tea-workflow` CLI + `tea-workflow` skill + passive `twl.run.v1` observer & `run.json`/`.run.lock` guard). Set any key to `false` to opt out cleanly.
+- `bundledExtensions` (Layer 2–3): toggle bundled extensions/packs (all default `true`) — `plan` (`/plan`), `goal` (`/goal`), `teaConfig` (built-in `tea-config` skill for inspecting and safely editing Tea's 4-layer config), `teaStack` (vendored [`futuretea/tea-stack`](https://github.com/futuretea/tea-stack) rules/skills + `code-reviewer[readonly-shell]`), `teaMcp` (bundled `tea-mcp` CLI + `tea-mcp` skill), `teaGuard` (bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate), and `teaWorkflow` (bundled `tea-workflow` CLI + `tea-workflow` skill + passive `twl.run.v1` observer & `run.json`/`.run.lock` guard). Set any key to `false` to opt out cleanly.
 - `promptSuggestion` (Layer 2–3): next-message ghost-text input suggestions shown in the empty TUI composer (and `/btw` console) after settled turns (`enabled` defaults to `true`; `Tab` fills the editor without sending; `/suggestions [on|off|status]` persists toggles to `tea.local.json`). In the main session, suggestions can also recommend enabled `/skill:<name>` commands (filtered against `mounts.skillTiers` `disabled` rules and whitelist-validated). Uses the active session model at its lowest thinking tier (`reasoning: "minimal"`, automatically clamped to the model's minimum supported level; omitted for non-reasoning models), or an optional `promptSuggestion.model` override (fail-closed if unresolved/unauthenticated, never silently falling back to the main model).
 - `always` (default): injected into system prompt and invocable via `/skill:<name>`.
 - `manual`: hidden from `<available_skills>` (`disableModelInvocation = true`) while keeping `/skill:<name>` available.
@@ -234,9 +235,10 @@ Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description
 - **Collaborative Plan Mode (`/plan`)** — bundled [`@narumitw/pi-plan-mode`](https://github.com/narumiruna/pi-extensions) (MIT): run `/plan`, `/plan start`, or `/plan <prompt>` to explore a codebase read-only, answer structured clarifying questions, review a private Markdown draft plan, and hand off to same-session or fresh-session implementation upon approval (config at `<TEA_HOME>/pi-plan-mode.json`). Distinct from Tea's hard `/readonly` guardrail.
 - **Autonomous Goal Loop (`/goal`)** — bundled [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions) (MIT): run `/goal <objective>` to keep Pi advancing a single session-scoped objective across settled idle boundaries until it explicitly calls `goal_complete`, `goal_blocked`, or `goal_wait`, or hits configurable safety/token limits (run `/goal` for interactive manager & settings at `<TEA_HOME>/pi-goal.json`). All tool calls run in the main session and remain governed by Tea's guardrails and gates.
 
-### 6. Built-In Default Stack (`tea-stack`, `tea-mcp`, `tea-guard`, `tea-workflow`)
+### 6. Built-In Default Stack (`tea-config`, `tea-stack`, `tea-mcp`, `tea-guard`, `tea-workflow`)
 
 Out of the box, `tea` bundles and enables:
+- **`tea-config`** (built-in, Apache-2.0): bundled `tea-config` skill + schema reference to guide users through inspecting, diagnosing (`tea doctor`), and safely editing Tea's 4-layer config (`tea.config.json`, `tea.local.json`, `.tea/config.json`, `piSettings`), mounts, guardrails, subagents, gates, and project trust.
 - **`tea-stack`** ([`futuretea/tea-stack`](https://github.com/futuretea/tea-stack), MIT): ~5 KB baseline rules, 5 workflow skills (`using-tea-stack`, `write-plan`, `debug`, `review-code`, `feature-ready`), and the `code-reviewer` subagent defaulting to `readonly-shell`.
 - **`tea-mcp`** ([`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp), Apache-2.0): prebuilt cross-platform MCP CLI client exposed via `tea mcp [...]`, automatically available on `PATH` inside `tea` sessions and paired with the bundled `tea-mcp` skill for low-token progressive MCP discovery.
 - **`tea-guard`** ([`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard), Apache-2.0): prebuilt cross-platform architecture & entropy gate CLI exposed via `tea guard [...]`, wired as the default `before_settle`/`pre_commit` gate, automatically available on `PATH` inside `tea` sessions, and paired with the bundled `tea-guard` skill.
@@ -244,11 +246,12 @@ Out of the box, `tea` bundles and enables:
 
 For optional mutation testing, use `/skill:tea-guard` and follow the bundled guide for [Go](packs/tea-guard/skills/tea-guard/references/go-mutation.md) or [TypeScript with Vitest](packs/tea-guard/skills/tea-guard/references/ts-mutation.md). Both runners execute project code. Use a trusted installation outside the target and an authorized isolated job. Installing Tea, mounting the skill and running the default static gates never start these runners or download their dependencies.
 
-All four bundled packs sit at **lowest mount priority** (any user-mounted skills or agent cards with the same name take precedence), and any of them can be disabled independently in `~/.tea/tea.config.json` or `~/.tea/tea.local.json`:
+All five bundled packs sit at **lowest mount priority** (any user-mounted skills or agent cards with the same name take precedence), and any of them can be disabled independently in `~/.tea/tea.config.json` or `~/.tea/tea.local.json`:
 
 ```json
 {
   "bundledExtensions": {
+    "teaConfig": true,
     "teaStack": false,
     "teaMcp": true,
     "teaGuard": true,
