@@ -19,18 +19,21 @@ import {
   getSubagentEffortCompletions,
   getSubagentModelCompletions,
   isForbiddenRoleKey,
-  listAuthenticatedModelRefs,
   normalizeEffortInput,
   persistSessionSubagentOverrides,
   pruneEmptyRoleOverride,
   readSessionSubagentOverrides,
   refreshCompletionCache,
 } from "./subagent-overrides.js";
+import {
+  persistSubagentModelAndEffort,
+  pickSubagentModelWithEffortCascade,
+} from "./subagent/subagent-model-cascade.js";
 
 const MODEL_USAGE =
-  "Usage: /subagent model [@<role>] [<provider>/<modelId> | clear [--all] | status] [--save | --save=local]";
+  "Usage: /agents model [@<role>] [<provider>/<modelId> | clear [--all] | status] [--save | --save=local]";
 const EFFORT_USAGE =
-  `Usage: /subagent effort [@<role>] [${VALID_SUBAGENT_EFFORTS.join("|")} | clear [--all] | status] [--save | --save=local]`;
+  `Usage: /agents effort [@<role>] [${VALID_SUBAGENT_EFFORTS.join("|")} | clear [--all] | status] [--save | --save=local]`;
 
 export type OverrideKind = "model" | "effort";
 
@@ -339,6 +342,95 @@ async function choosePersistenceTarget(
   return { cancelled: false, saveTarget: undefined };
 }
 
+async function applyInteractiveModelAndEffort(args: {
+  cmd: SubagentOverrideCommandContext;
+  role?: string;
+  modelValue: string | null;
+  effortValue?: SubagentEffort;
+  saveTarget?: SubagentConfigTarget;
+  runtime: SubagentRuntimeSnapshot;
+  overrides: SubagentSessionOverrides;
+}): Promise<void> {
+  const { cmd, role, modelValue, effortValue, saveTarget, runtime, overrides } = args;
+  if (effortValue === undefined) {
+    await applyOverrideChange({ cmd, kind: "model", scope: role ? "role" : "default", role, value: modelValue, saveTarget, runtime, overrides });
+    return;
+  }
+  const scope = role ? "role" : "default";
+  const label = role ? `@${role}` : "default subagent";
+  const next = cloneSessionOverrides(overrides);
+  if (saveTarget) {
+    const saved = await persistSubagentModelAndEffort({
+      teaHome: runtime.teaHome,
+      env: cmd.env,
+      target: saveTarget,
+      role,
+      modelValue,
+      effortValue,
+    });
+    if (!saved.ok) {
+      if (saved.modelSaved) {
+        updateSessionOverridesInPlace(next, "model", scope, role, null);
+        persistSessionSubagentOverrides(cmd.pi, cmd.ctx, next);
+      }
+      cmd.ctx.ui.notify(saved.error, "warning");
+      return;
+    }
+    updateSessionOverridesInPlace(next, "model", scope, role, null);
+    updateSessionOverridesInPlace(next, "effort", scope, role, null);
+    persistSessionSubagentOverrides(cmd.pi, cmd.ctx, next);
+    const note = buildEffectiveConfigNote("model", scope, role, modelValue, saveTarget, cmd.loadRuntime(), cmd.env);
+    cmd.ctx.ui.notify(`Set ${label} model to ${modelValue} · effort: ${effortValue} and saved to ${saved.configPath}.${note}`, "info");
+    return;
+  }
+  updateSessionOverridesInPlace(next, "model", scope, role, modelValue);
+  updateSessionOverridesInPlace(next, "effort", scope, role, effortValue);
+  persistSessionSubagentOverrides(cmd.pi, cmd.ctx, next);
+  cmd.ctx.ui.notify(
+    `Set session ${label} model to ${modelValue} · effort: ${effortValue} (applies to newly dispatched subagents in this session).`,
+    "info",
+  );
+}
+
+async function runInteractiveModelPicker(args: {
+  cmd: SubagentOverrideCommandContext;
+  role?: string;
+  presetSaveTarget?: SubagentConfigTarget;
+  runtime: SubagentRuntimeSnapshot;
+  overrides: SubagentSessionOverrides;
+  title: string;
+  clearLabel: string;
+}): Promise<void> {
+  const { cmd, role, presetSaveTarget, runtime, overrides, title, clearLabel } = args;
+  const currentDesc = describeEffectiveValue("model", role, runtime, overrides, cmd.ctx);
+  const currentHead = currentDesc.split(" ")[0] ?? "";
+  const currentModelRef = currentHead.includes("/") ? currentHead : undefined;
+  const picked = await pickSubagentModelWithEffortCascade({
+    ctx: cmd.ctx,
+    title,
+    targetLabel: role ? `@${role}` : "default subagents",
+    customGroups: runtime.effective.models.groups,
+    currentModelRef,
+    clearLabel,
+  });
+  if (picked.kind === "no_models") {
+    cmd.ctx.ui.notify("No authenticated models available in model registry.", "warning");
+    return;
+  }
+  if (picked.kind === "cancel") return;
+  const targetChoice = await choosePersistenceTarget(cmd.ctx, runtime.teaHome, cmd.env, presetSaveTarget);
+  if (targetChoice.cancelled) return;
+  await applyInteractiveModelAndEffort({
+    cmd,
+    role,
+    modelValue: picked.kind === "clear" ? null : picked.modelRef,
+    effortValue: picked.kind === "select" ? picked.effort : undefined,
+    saveTarget: targetChoice.saveTarget,
+    runtime,
+    overrides,
+  });
+}
+
 async function runInteractivePicker(args: {
   cmd: SubagentOverrideCommandContext;
   kind: OverrideKind;
@@ -354,24 +446,22 @@ async function runInteractivePicker(args: {
     return;
   }
 
-  const values = kind === "model" ? listAuthenticatedModelRefs(cmd.ctx.modelRegistry) : [...VALID_SUBAGENT_EFFORTS];
-  if (kind === "model" && values.length === 0) {
-    cmd.ctx.ui.notify("No authenticated models available in model registry.", "warning");
-    return;
-  }
-
   const clearLabel = role ? `Reset @${role} ${kind} override` : `Reset default subagent ${kind} override`;
   const current = describeEffectiveValue(kind, role, runtime, overrides, cmd.ctx);
   const title = role ? `Select ${kind} for @${role} (${current})` : `Select default subagent ${kind} (${current})`;
-  const picked = await ui.select(title, [clearLabel, ...values]);
-  if (!picked) return;
+  if (kind === "model") {
+    await runInteractiveModelPicker({ cmd, role, presetSaveTarget, runtime, overrides, title, clearLabel });
+    return;
+  }
 
+  const picked = await ui.select(title, [clearLabel, ...VALID_SUBAGENT_EFFORTS]);
+  if (!picked) return;
   const targetChoice = await choosePersistenceTarget(cmd.ctx, runtime.teaHome, cmd.env, presetSaveTarget);
   if (targetChoice.cancelled) return;
 
   await applyOverrideChange({
     cmd,
-    kind,
+    kind: "effort",
     scope: role ? "role" : "default",
     role,
     value: picked === clearLabel ? null : picked,

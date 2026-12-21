@@ -2,26 +2,16 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  type ConfigResolveResult,
-  DEFAULT_SKILL_BUDGET,
-  type GateConfig,
-  type GateTrigger,
-  type MountsConfig,
-  NON_EXECUTABLE_PI_KEYS,
-  type ProtectedPathRule,
-  type SkillBudgetConfig,
-  type SkillTierRule,
-  type SourceLayer,
-  type SubagentCapability,
-  type SubagentEffort,
-  type SubagentProfileConfig,
-  type SubagentsConfig,
-  type SyncPiSettingsResult,
-  type TeaEffectiveConfig,
-  VALID_SUBAGENT_EFFORTS,
+  type ConfigResolveResult, DEFAULT_SKILL_BUDGET, type GateConfig, type GateTrigger,
+  type MountsConfig, NON_EXECUTABLE_PI_KEYS, type ProtectedPathRule, type SkillBudgetConfig,
+  type SkillTierRule, type SourceLayer, type SubagentCapability, type SubagentEffort,
+  type SubagentProfileConfig, type SubagentsConfig, type SyncPiSettingsResult,
+  type TeaEffectiveConfig, VALID_SUBAGENT_EFFORTS,
 } from "./config-schema.js";
+import { mergeAutoUpdateConfig } from "./config/auto-update.js";
 import { applyBundledPacks, mergeBundledExtensions, syncUserAgentsSkillsIsolation } from "./config/bundled-packs.js";
 import { syncDefaultTeaTheme } from "./config/bundled-themes.js";
+import { mergeModelsConfig } from "./config/model-groups.js";
 import { mergePromptSuggestionConfig } from "./config/prompt-suggestion-config.js";
 import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicWx } from "./fs-atomic.js";
 
@@ -411,6 +401,8 @@ function mergeGlobalLayer(
   mergeGlobalPiSettings(effective.piSettings, raw.piSettings, warnings, layer);
   mergeBundledExtensions(effective.bundledExtensions, raw.bundledExtensions);
   mergePromptSuggestionConfig(effective.promptSuggestion, raw.promptSuggestion);
+  mergeAutoUpdateConfig(effective.autoUpdate, raw.autoUpdate);
+  mergeModelsConfig(effective.models, raw.models);
   mergeMounts(effective.mounts, raw.mounts);
   mergeMountsAppend(effective.mounts, raw.mountsAppend);
   mergeSubagents(effective.subagents, raw.subagents, warnings, explicitCapabilityProfiles);
@@ -520,6 +512,8 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     piSettings: {},
     bundledExtensions: { plan: true, goal: true, teaConfig: true, teaStack: true, teaMcp: true, teaGuard: true, teaWorkflow: true },
     promptSuggestion: { enabled: true },
+    autoUpdate: { enabled: true },
+    models: { groups: [] },
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET } },
     guardrails: { readonly: false, gitWriteAuth: true, secretDrop: true, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [] },
     subagents: { defaultCapability: "readonly", profiles: {} },

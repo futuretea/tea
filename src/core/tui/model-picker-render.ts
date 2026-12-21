@@ -1,0 +1,128 @@
+import { type ActionHintItem, formatActionHintItems } from "./action-hint.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
+import type { GroupedModelPickerState, ModelPickerRow } from "./model-picker-state.js";
+
+const MAX_PICKER_ROWS = 12;
+
+function clamp(line: string, width: number): string {
+  return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
+}
+
+function renderDivider(title: string, width: number, theme: FooterThemeAdapter): string {
+  const left = ` ${theme.fg("dim", "╌")} ${theme.bold(theme.fg("accent", title))} `;
+  const fill = Math.max(0, width - measureVisibleWidth(left));
+  return clamp(`${left}${theme.fg("borderMuted", "─".repeat(fill))}`, width);
+}
+
+function renderBottomRule(width: number, theme: FooterThemeAdapter): string {
+  return clamp(` ${theme.fg("borderMuted", "╌".repeat(Math.max(0, width - 2)))}`, width);
+}
+
+function computePickerWindow(
+  rows: readonly ModelPickerRow[],
+  selectedIndex: number,
+  maxVisible: number,
+): { start: number; end: number } {
+  if (rows.length <= maxVisible) return { start: 0, end: rows.length };
+  const anchor = selectedIndex >= 0 ? selectedIndex : 0;
+  let start = Math.max(0, Math.min(anchor - Math.floor(maxVisible / 2), rows.length - maxVisible));
+  // If the selected row is immediately after a group header, pull start up by 1 so the group header stays visible.
+  if (start > 0 && anchor === start && rows[start - 1]?.kind === "group") {
+    start -= 1;
+  }
+  return { start, end: Math.min(rows.length, start + maxVisible) };
+}
+
+function renderModelRow(
+  row: Extract<ModelPickerRow, { kind: "model" }>,
+  focused: boolean,
+  currentRef: string | undefined,
+  defaultRef: string | undefined,
+  width: number,
+  theme: FooterThemeAdapter,
+): string {
+  const cursor = focused ? theme.bold(theme.fg("accent", "›")) : " ";
+  const refLower = row.item.ref.toLowerCase();
+  const isCurrent = Boolean(currentRef && refLower === currentRef.toLowerCase());
+  const isDefault = Boolean(defaultRef && refLower === defaultRef.toLowerCase());
+  const dot = isCurrent ? theme.fg("success", "●") : theme.fg("dim", "·");
+  const label = row.groupName.toLowerCase() === row.item.provider.toLowerCase() ? row.item.id : row.item.ref;
+  const styledLabel = focused ? theme.bold(theme.fg("accent", label)) : theme.fg("text", label);
+  const displayName =
+    row.item.name && row.item.name.toLowerCase() !== row.item.id.toLowerCase()
+      ? ` ${theme.fg("dim", `(${row.item.name})`)}`
+      : "";
+  const badges: string[] = [];
+  if (isCurrent) badges.push(theme.fg("success", "current"));
+  if (isDefault) badges.push(theme.fg("muted", "default"));
+  const suffix = badges.length > 0 ? `  ${badges.join(theme.fg("dim", " · "))}` : "";
+  return clamp(`   ${cursor} ${dot} ${styledLabel}${displayName}${suffix}`, width);
+}
+
+function renderPickerRow(
+  row: ModelPickerRow,
+  focused: boolean,
+  currentRef: string | undefined,
+  defaultRef: string | undefined,
+  width: number,
+  theme: FooterThemeAdapter,
+): string {
+  if (row.kind === "group") {
+    const icon = row.isCustom ? "★" : "▾";
+    const badge = theme.fg("dim", `(${row.count})`);
+    return clamp(`  ${theme.bold(theme.fg(row.isCustom ? "warning" : "accent", `${icon} ${row.name}`))} ${badge}`, width);
+  }
+  if (row.kind === "clear") {
+    const cursor = focused ? theme.bold(theme.fg("accent", "›")) : " ";
+    return clamp(` ${cursor} ${theme.fg(focused ? "accent" : "muted", row.label)}`, width);
+  }
+  return renderModelRow(row, focused, currentRef, defaultRef, width, theme);
+}
+
+export function renderGroupedModelPicker(
+  state: GroupedModelPickerState,
+  width: number,
+  theme: FooterThemeAdapter,
+): string[] {
+  const safeWidth = Math.max(0, Math.floor(width));
+  if (safeWidth === 0) return [];
+  const snap = state.snapshot;
+  const countTag =
+    snap.query.trim().length > 0 ? ` (${snap.matchingModels}/${snap.totalModels})` : ` (${snap.totalModels})`;
+  const searchLine = snap.query
+    ? `  ${theme.fg("muted", "Filter:")} ${theme.fg("text", snap.query)}${theme.fg("accent", "▏")}`
+    : `  ${theme.fg("dim", "Filter: type to search models or groups…")}`;
+
+  const lines: string[] = [renderDivider(`${snap.title}${countTag}`, safeWidth, theme), clamp(searchLine, safeWidth), ""];
+
+  if (snap.rows.length === 0) {
+    lines.push(clamp(`  ${theme.fg("muted", "No matching models.")}`, safeWidth));
+  } else {
+    const win = computePickerWindow(snap.rows, snap.selectedRowIndex, MAX_PICKER_ROWS);
+    if (win.start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, safeWidth));
+    for (let i = win.start; i < win.end; i += 1) {
+      lines.push(
+        renderPickerRow(
+          snap.rows[i]!,
+          i === snap.selectedRowIndex,
+          snap.currentModelRef,
+          snap.defaultModelRef,
+          safeWidth,
+          theme,
+        ),
+      );
+    }
+    if (win.end < snap.rows.length) {
+      lines.push(clamp(`  ${theme.fg("dim", `… ${snap.rows.length - win.end} below`)}`, safeWidth));
+    }
+  }
+
+  const hints: ActionHintItem[] = [
+    { key: "↑↓", label: "move" },
+    { key: "Tab", label: "group" },
+    { key: "Enter", label: "select" },
+    { key: "Esc", label: "cancel" },
+  ];
+  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, safeWidth), renderBottomRule(safeWidth, theme));
+  return lines;
+}

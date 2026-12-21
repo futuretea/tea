@@ -1,12 +1,15 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome } from "../core/config-layers.js";
+import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import {
   persistDefaultPiModel,
   persistDefaultPiThinkingLevel,
   readPersistedPiDefaults,
 } from "../core/config/default-model-store.js";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-schema.js";
+import type { PickerModelItem } from "../core/tui/model-picker-state.js";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
+import { listAuthenticatedPickerModels, openGroupedModelPicker } from "./tui/model-picker-host.js";
 
 const EFFORT_USAGE = "Usage: /effort [<level> | status | help]";
 const SESSION_ONLY_OPTION = "Current session only";
@@ -203,19 +206,173 @@ async function handleModelSelectPrompt(params: {
   });
 }
 
-export function registerEffortExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+async function cascadeMainEffortSelection(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  item: PickerModelItem,
+  available: readonly SubagentEffort[],
+  signal: AbortSignal,
+): Promise<{ cancelled: boolean; applied: string }> {
+  const current = pi.getThinkingLevel();
+  const ui = ctx.ui as SelectUiLike | undefined;
+  if (available.length <= 1 || typeof ui?.select !== "function") {
+    return { cancelled: false, applied: current };
+  }
+  const options = available.map((level) => (level === current ? `${level} (current)` : level));
+  const picked = await ui.select(`Select effort for ${item.ref}`, options, { signal });
+  if (!picked || signal.aborted) return { cancelled: true, applied: pi.getThinkingLevel() };
+  const chosen = picked.split(" ")[0] ?? "";
+  if (isKnownEffort(chosen)) pi.setThinkingLevel(chosen);
+  return { cancelled: false, applied: pi.getThinkingLevel() };
+}
+
+async function persistMainModelAndEffort(
+  teaHome: string,
+  item: PickerModelItem,
+  appliedEffort: string,
+  saveEffort: boolean,
+): Promise<{ ok: true; settingsPath: string } | { ok: false; error: string }> {
+  const modelRes = await persistDefaultPiModel(teaHome, item.provider, item.id);
+  if (!modelRes.ok) return { ok: false, error: modelRes.error };
+  if (saveEffort && isKnownEffort(appliedEffort)) {
+    const effortRes = await persistDefaultPiThinkingLevel(teaHome, appliedEffort);
+    if (!effortRes.ok) {
+      return { ok: false, error: `Saved model, but failed to save effort: ${effortRes.error}` };
+    }
+  }
+  return { ok: true, settingsPath: modelRes.settingsPath };
+}
+
+function loadCustomModelGroupsSafe(teaHome: string, cwd: string | undefined, env: NodeJS.ProcessEnv) {
+  try {
+    return resolveEffectiveConfigCached(teaHome, cwd ?? process.cwd(), env).effective.models.groups;
+  } catch {
+    return [];
+  }
+}
+
+function resolveCurrentModelRef(ctx: ExtensionContext): string | undefined {
+  const m = ctx.model as { provider?: unknown; id?: unknown } | undefined;
+  return typeof m?.provider === "string" && typeof m?.id === "string" ? `${m.provider}/${m.id}` : undefined;
+}
+
+async function promptSaveMainModelAndEffort(params: {
+  ctx: ExtensionContext;
+  teaHome: string;
+  item: PickerModelItem;
+  appliedEffort: string;
+  supportsEffort: boolean;
+  signal: AbortSignal;
+}): Promise<void> {
+  const { ctx, teaHome, item, appliedEffort, supportsEffort, signal } = params;
+  const suffix = supportsEffort ? ` · effort: ${appliedEffort}` : "";
+  const disk = readPersistedPiDefaults(teaHome);
+  const modelDiffers = disk.defaultProvider !== item.provider || disk.defaultModel !== item.id;
+  const effortDiffers = supportsEffort && isKnownEffort(appliedEffort) && disk.defaultThinkingLevel !== appliedEffort;
+  if (!modelDiffers && !effortDiffers) {
+    safeNotify(ctx, `Model: ${item.ref}${suffix}`, "info");
+    return;
+  }
+  const title = supportsEffort
+    ? `Save ${item.ref} (effort: ${appliedEffort}) to settings.json?`
+    : `Save ${item.ref} to settings.json?`;
+  const save = await promptSaveToPiSettings(ctx, title, signal);
+  if (!save || signal.aborted) {
+    safeNotify(ctx, `Model: ${item.ref}${suffix}`, "info");
+    return;
+  }
+  const saved = await persistMainModelAndEffort(teaHome, item, appliedEffort, supportsEffort);
+  if (saved.ok) {
+    safeNotify(ctx, `Model: ${item.ref}${suffix} (saved to ${saved.settingsPath})`, "info");
+  } else {
+    safeNotify(ctx, `Model: ${item.ref}${suffix} (failed to save: ${saved.error})`, "warning");
+  }
+}
+
+async function openMainModelAndEffortFlow(params: {
+  pi: ExtensionAPI;
+  ctx: ExtensionContext;
+  env: NodeJS.ProcessEnv;
+  initialQuery?: string;
+  signal: AbortSignal;
+  suppressModelSelectRef: { count: number };
+}): Promise<void> {
+  const { pi, ctx, env, initialQuery, signal, suppressModelSelectRef } = params;
+  if (!isInteractiveTuiMode(ctx)) return;
+  const models = listAuthenticatedPickerModels(ctx.modelRegistry);
+  if (models.length === 0) {
+    safeNotify(ctx, "No authenticated models available in model registry.", "warning");
+    return;
+  }
+
+  const teaHome = resolveTeaHome(env);
+  const disk = readPersistedPiDefaults(teaHome);
+  const defaultModelRef = disk.defaultProvider && disk.defaultModel ? `${disk.defaultProvider}/${disk.defaultModel}` : undefined;
+  const picked = await openGroupedModelPicker({
+    ctx,
+    title: "Select Model",
+    models,
+    customGroups: loadCustomModelGroupsSafe(teaHome, ctx.cwd, env),
+    currentModelRef: resolveCurrentModelRef(ctx),
+    defaultModelRef,
+    initialQuery,
+    signal,
+  });
+  if (picked.kind !== "select" || signal.aborted) return;
+
+  let switched = false;
+  suppressModelSelectRef.count += 1;
+  try {
+    switched = await pi.setModel(picked.item.raw as never);
+  } finally {
+    suppressModelSelectRef.count = Math.max(0, suppressModelSelectRef.count - 1);
+  }
+  if (!switched) {
+    safeNotify(ctx, `Failed to switch model to ${picked.item.ref} (check provider auth).`, "warning");
+    return;
+  }
+
+  const available = resolveAvailableMainEfforts(picked.item.raw as EffortAwareModel | undefined);
+  const supportsEffort = available.length > 1;
+  const effortStep = await cascadeMainEffortSelection(pi, ctx, picked.item, available, signal);
+  if (effortStep.cancelled || signal.aborted) {
+    safeNotify(ctx, `Model: ${picked.item.ref}${supportsEffort ? ` · effort: ${effortStep.applied}` : ""}`, "info");
+    return;
+  }
+  await promptSaveMainModelAndEffort({
+    ctx,
+    teaHome,
+    item: picked.item,
+    appliedEffort: effortStep.applied,
+    supportsEffort,
+    signal,
+  });
+}
+
+function buildEffortCompletions(prefix: string, efforts: readonly SubagentEffort[]) {
+  if (prefix.includes(" ")) return null;
+  const needle = prefix.trim().toLowerCase();
+  const candidates = [
+    ...efforts.map((level) => ({ value: level, label: level, description: "Set main session effort" })),
+    { value: "status", label: "status", description: "Show current main session effort" },
+    { value: "help", label: "help", description: "Show /effort usage" },
+  ];
+  const filtered = candidates.filter((item) => item.value.startsWith(needle));
+  return filtered.length > 0 ? filtered : null;
+}
+
+export type MainModelCommandHandler = (ctx: ExtensionContext, initialQuery?: string) => boolean;
+
+export function registerEffortExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): MainModelCommandHandler {
   let completionEfforts: SubagentEffort[] = [...VALID_SUBAGENT_EFFORTS];
   let activePromptAbort: AbortController | null = null;
-  const lastInMemoryDefault: { initialized: boolean; key: string | undefined } = {
-    initialized: false,
-    key: undefined,
-  };
+  const suppressModelSelectRef = { count: 0 };
+  const lastInMemoryDefault: { initialized: boolean; key: string | undefined } = { initialized: false, key: undefined };
 
   const cancelActivePrompt = () => {
     activePromptAbort?.abort();
     activePromptAbort = null;
   };
-
   const withPromptSignal = async (fn: (signal: AbortSignal) => Promise<void>): Promise<void> => {
     cancelActivePrompt();
     const ac = new AbortController();
@@ -226,6 +383,15 @@ export function registerEffortExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
       if (activePromptAbort === ac) activePromptAbort = null;
     }
   };
+  const triggerMainModelFlow: MainModelCommandHandler = (ctx, initialQuery) => {
+    if (!isInteractiveTuiMode(ctx)) return false;
+    void withPromptSignal((signal) =>
+      openMainModelAndEffortFlow({ pi, ctx, env, initialQuery, signal, suppressModelSelectRef }),
+    ).catch((err) => {
+      safeNotify(ctx, `Model selection failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
+    });
+    return true;
+  };
 
   pi.on("session_start", (_event, ctx) => {
     cancelActivePrompt();
@@ -235,31 +401,18 @@ export function registerEffortExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
   });
   pi.on("session_tree", () => cancelActivePrompt());
   pi.on("session_shutdown", () => cancelActivePrompt());
-
   pi.on("model_select", async (event, ctx) => {
     completionEfforts = resolveAvailableMainEfforts(event.model as EffortAwareModel | undefined);
+    if (suppressModelSelectRef.count > 0) return;
     await handleModelSelectPrompt({ pi, ctx, env, event, lastInMemoryDefault, withPromptSignal });
   });
 
   pi.registerCommand("effort", {
     description: "Set main session reasoning effort (alias for /thinking): /effort [<level> | status]",
-    getArgumentCompletions(prefix) {
-      if (prefix.includes(" ")) return null;
-      const needle = prefix.trim().toLowerCase();
-      const candidates: Array<{ value: string; label: string; description: string }> = [
-        ...completionEfforts.map((level) => ({
-          value: level,
-          label: level,
-          description: "Set main session effort",
-        })),
-        { value: "status", label: "status", description: "Show current main session effort" },
-        { value: "help", label: "help", description: "Show /effort usage" },
-      ];
-      const filtered = candidates.filter((item) => item.value.startsWith(needle));
-      return filtered.length > 0 ? filtered : null;
-    },
+    getArgumentCompletions: (prefix) => buildEffortCompletions(prefix, completionEfforts),
     async handler(args, ctx) {
       await withPromptSignal((signal) => handleEffortCommand(pi, args, ctx, env, signal));
     },
   });
+  return triggerMainModelFlow;
 }

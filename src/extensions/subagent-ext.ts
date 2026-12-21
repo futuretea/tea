@@ -333,7 +333,7 @@ function injectMountedAgentCatalog(
     return undefined;
   }
 
-  // Keep sections.tea_agents frozen for the active prefix window so mid-session /subagent model/effort
+  // Keep sections.tea_agents frozen for the active prefix window so mid-session /agents model/effort
   // or config updates do not invalidate prompt caches; deliver changes via an append-only tail note.
   applyAgentCatalogSection(systemPromptOptions, catalogWindow.committedCatalog);
   if (liveCatalog === catalogWindow.lastAnnouncedCatalog) return undefined;
@@ -544,9 +544,9 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
   registerSingleSubagentTool(pi, env, activeRuns, historyStore, blink, runtimeCache, bgManager);
   registerParallelReadonlySubagentsTool(pi, env, activeRuns, historyStore, blink, runtimeCache);
 
-  pi.registerCommand("subagent", {
+  pi.registerCommand("agents", {
     description:
-      "Open subagent dashboard, switch model/effort, or run/bg/resume/stop: /subagent [dashboard | bg [@<agent>] <prompt> | model ... | effort ... | @<agent> <prompt> | resume <id> <prompt> | stop <sa-id> | history [id] | list]",
+      "Open agents dashboard, switch model/effort, or run/bg/resume/stop: /agents [dashboard | bg [@<agent>] <prompt> | model ... | effort ... | @<agent> <prompt> | resume <id> <prompt> | stop <sa-id> | history [id] | list]",
     getArgumentCompletions: (prefix) =>
       getSubagentArgumentCompletions(prefix, completionCache, { listRunning: () => bgManager.listRunning(), listHistory: () => historyStore.list() }),
     async handler(args, ctx) {

@@ -12,6 +12,7 @@ import {
   resolveSkillExpandHint,
 } from "./session/skill-invocation.js";
 import { ComposerHintController, classifyComposerIntent, resolveComposerChrome } from "./tui/composer-hints.js";
+import { installModelCommandInterceptor } from "./tui/model-picker-host.js";
 import { PromptSuggestionController, type PromptSuggestionEditorBridge, formatGhostPlaceholderLine, registerSuggestionsCommand } from "./tui/prompt-suggestion-controller.js";
 import { makeCachedLinesComponent } from "../core/subagent-render.js";
 import { formatTurnHeaderRule, isValidClockTimestamp, wrapPlainLineToWidth } from "../core/tui/turn-telemetry.js";
@@ -43,7 +44,7 @@ export function formatTurnHeaderLines(
   options?: { readonly showRule?: boolean },
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
-  const leadLine = options?.showRule ? formatTurnHeaderRule(safeWidth, theme, startedAt) : "";
+  const leadLine = options?.showRule !== false ? formatTurnHeaderRule(safeWidth, theme, startedAt) : "";
   const glyph = theme.bold(theme.fg("accent", ">"));
   const contentWidth = Math.max(4, safeWidth - 3);
   const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -154,6 +155,7 @@ export class TeaPromptEditor extends CustomEditor {
   private readonly suggestionBridge?: PromptSuggestionEditorBridge;
   private readonly isIdleForRewind: () => boolean;
   private readonly now: () => number;
+  private readonly onModelCommand?: (query?: string) => boolean;
   private readonly editorKeybindings: CustomEditorConstructorArgs[2];
   private inBracketedPaste = false;
   private lastEmptyEscAt = 0;
@@ -168,7 +170,7 @@ export class TeaPromptEditor extends CustomEditor {
     getUiTheme: () => PromptUiTheme | undefined,
     onDraftChange?: (text: string) => void,
     suggestionBridge?: PromptSuggestionEditorBridge,
-    options?: { isIdle?: () => boolean; now?: () => number },
+    options?: { isIdle?: () => boolean; now?: () => number; onModelCommand?: (query?: string) => boolean },
   ) {
     super(tui, editorTheme, keybindings, { embedWorkingStatus: false });
     this.editorKeybindings = keybindings;
@@ -177,6 +179,8 @@ export class TeaPromptEditor extends CustomEditor {
     this.suggestionBridge = suggestionBridge;
     this.isIdleForRewind = options?.isIdle ?? (() => true);
     this.now = options?.now ?? Date.now;
+    this.onModelCommand = options?.onModelCommand;
+    if (this.onModelCommand) installModelCommandInterceptor(this, this.onModelCommand);
   }
 
   resetDoubleEscape(): void {
@@ -250,11 +254,11 @@ export class TeaPromptEditor extends CustomEditor {
     this.onDraftChange?.(this.getText());
   }
 
-  private isTabInput(data: string): boolean {
+  private matchesEditorAction(data: string, action: "tui.input.tab" | "app.model.select"): boolean {
     if (typeof this.editorKeybindings?.matches === "function") {
-      return this.editorKeybindings.matches(data, "tui.input.tab");
+      return this.editorKeybindings.matches(data, action);
     }
-    return getKeybindings().matches(data, "tui.input.tab");
+    return getKeybindings().matches(data, action);
   }
 
   private tryHandleDoubleEscapeRewind(data: string, insidePaste: boolean): boolean {
@@ -288,7 +292,7 @@ export class TeaPromptEditor extends CustomEditor {
       this.tui.requestRender();
       return true;
     }
-    if (this.isTabInput(data)) {
+    if (this.matchesEditorAction(data, "tui.input.tab")) {
       this.setText(suggestion);
       this.tui.requestRender();
       return true;
@@ -302,6 +306,9 @@ export class TeaPromptEditor extends CustomEditor {
     const insidePaste = this.inBracketedPaste || startsPaste;
     if (startsPaste && !endsPaste) this.inBracketedPaste = true;
     else if (endsPaste) this.inBracketedPaste = false;
+    if (!insidePaste && this.onModelCommand && this.matchesEditorAction(data, "app.model.select")) {
+      if (this.onModelCommand()) return;
+    }
     if (this.tryHandleEmptySuggestionKey(data, insidePaste)) return;
     if (this.tryHandleDoubleEscapeRewind(data, insidePaste)) return;
     super.handleInput(data);
@@ -370,25 +377,22 @@ interface UiWithEditor {
 }
 
 function installPromptEditor(
-  ctx: ExtensionContext,
-  hints: ComposerHintController,
-  suggestions: PromptSuggestionController,
-  isIdle: () => boolean,
-  onEditorCreated: (editor: TeaPromptEditor) => void,
+  ctx: ExtensionContext, hints: ComposerHintController, suggestions: PromptSuggestionController,
+  isIdle: () => boolean, onEditorCreated: (editor: TeaPromptEditor) => void, onModelCommand?: (query?: string) => boolean,
 ): boolean {
   if (!isInteractiveTuiMode(ctx)) return false;
   const ui = ctx.ui as unknown as UiWithEditor;
   if (typeof ui.setEditorComponent !== "function") return false;
   if (typeof ui.getEditorComponent === "function" && ui.getEditorComponent() !== undefined) return false;
   ui.setEditorComponent((tui, editorTheme, keybindings) => {
-    const editor = new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text) => hints.onDraftChange(text), suggestions, { isIdle });
+    const editor = new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text) => hints.onDraftChange(text), suggestions, { isIdle, onModelCommand });
     onEditorCreated(editor);
     return editor;
   });
   return true;
 }
 
-export function registerPromptEditorExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+export function registerPromptEditorExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env, onModelCommand?: (ctx: ExtensionContext, query?: string) => boolean): void {
   const hints = new ComposerHintController();
   let activeEditor: TeaPromptEditor | undefined;
   let activeCtx: ExtensionContext | undefined;
@@ -411,7 +415,8 @@ export function registerPromptEditorExtension(pi: ExtensionAPI, env: NodeJS.Proc
   registerSuggestionsCommand(pi, suggestions, env);
   pi.on("session_start", (_event, ctx) => {
     activeCtx = ctx; isWorking = false; bashStartEntryCount = null; suggestions.onSessionStart();
-    if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; })) hints.mount(ctx);
+    const modelHook = onModelCommand ? (query?: string) => (activeCtx ? onModelCommand(activeCtx, query) : false) : undefined;
+    if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; }, modelHook)) hints.mount(ctx);
   });
   pi.on("session_tree", () => { bashStartEntryCount = null; activeEditor?.resetDoubleEscape(); suggestions.onSessionTree(); });
   pi.on("user_bash", (_event, ctx) => {
@@ -459,14 +464,8 @@ function registerHeaderHistory(
     return Boolean(ensureIndex()?.paired.has(id));
   }
 
-  pi.on("session_start", (_event, ctx) => {
-    session = ctx.sessionManager;
-    index = undefined;
-  });
-  pi.on("session_shutdown", () => {
-    session = undefined;
-    index = undefined;
-  });
+  pi.on("session_start", (_event, ctx) => { session = ctx.sessionManager; index = undefined; });
+  pi.on("session_shutdown", () => { session = undefined; index = undefined; });
   pi.registerEntryRenderer?.<TeaTurnHeaderData>(TURN_HEADER_ENTRY_TYPE, (entry, options, theme) => {
     const parsed = parseTurnHeaderData(entry.data);
     const visible = () => entry.data === getPending() || !entry.id || isPaired(entry.id);

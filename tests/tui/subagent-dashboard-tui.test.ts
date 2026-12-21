@@ -280,7 +280,7 @@ describe("Subagent dashboard TUI rendering and interaction", () => {
     });
     expect(capturedOpts).toBeUndefined();
     expect(capturedPanel?.capturesViewportInput).toBe(true);
-    expect(editorText).toBe("/subagent resume #1 ");
+    expect(editorText).toBe("/agents resume #1 ");
   });
 });
 
@@ -478,7 +478,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     expect(sentMessages.length).toBe(beforeCount);
   });
 
-  it("prefills /subagent model with @<role> prefix and executes live in-place effort cycling without closing panel", async () => {
+  it("prefills /agents model with @<role> prefix and executes live in-place effort cycling without closing panel", async () => {
     const repo = makeTempDir("tea-sub-panel-prefill-");
     let editorText = "";
     const appended: Array<{ customType: string; data: unknown }> = [];
@@ -535,11 +535,11 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     };
 
     // Row 0 (default) omits @role; Row 1 (@code-reviewer) includes @ prefix & supports live in-place 'e'
-    expect(await runSelection(false)).toBe("/subagent model ");
+    expect(await runSelection(false)).toBe("/agents model ");
     const rolePrefill = await runSelection(true, true);
-    expect(rolePrefill).toBe("/subagent model @code-reviewer ");
+    expect(rolePrefill).toBe("/agents model @code-reviewer ");
     expect(appended.some((e) => e.customType === "tea-subagent-overrides")).toBe(true);
-    const bareArg = rolePrefill.replace(/^\/subagent model\s+/, "");
+    const bareArg = rolePrefill.replace(/^\/agents model\s+/, "");
     expect(parseOverrideCommandArgs(bareArg, "model")).toEqual({
       ok: true,
       action: "interactive",
@@ -553,7 +553,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     });
   });
 
-  it("renders live background steps/usage/preview, supports in-place model picker, /subagent bg, timeline cards, and live ID completions", async () => {
+  it("renders live background steps/usage/preview, supports in-place model picker, /agents bg, timeline cards, and live ID completions", async () => {
     // 1) Running background item renders live tokens in Runs tab and live Steps + Live preview in Detail view
     const fixture = makeDashboardFixture();
     const liveRunning = {
@@ -643,7 +643,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     expect(tailRendered).toContain("LIVE");
     expect(tailRendered).toContain("Streaming step 20 tail...");
 
-    // 2) In-place 'm' and 'e' selections via nested ctx.ui.select prompt whether to stay session-only or save to config
+    // 2) In-place 'm' opens grouped picker -> cascades effort -> prompts save-where once; 'e' prompts effort -> save-where
     const dashboardTeaHome = makeTempDir("tea-sub-dash-save-");
     const appended: Array<{ customType: string; data: unknown }> = [];
     const pi = {
@@ -653,19 +653,20 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     } as unknown as ExtensionAPI;
     const selectHistory: Array<{ title: string; options: string[] }> = [];
     const selectAnswers = [
-      "anthropic/claude-sonnet-4",
+      "low",
       "Current session only",
       "high",
       "Save to tea.local.json (local override)",
     ];
     let closedCount = 0;
+    let customCallCount = 0;
     const inPlaceCtx = {
       hasUI: true,
       mode: "tui",
       modelRegistry: {
         getAll: () => [
-          { provider: "openai", id: "gpt-5" },
-          { provider: "anthropic", id: "claude-sonnet-4" },
+          { provider: "openai", id: "gpt-5", reasoning: true },
+          { provider: "anthropic", id: "claude-sonnet-4", reasoning: true },
         ],
         hasConfiguredAuth: () => true,
       },
@@ -682,19 +683,28 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
           expect(opts?.signal).toBeInstanceOf(AbortSignal);
           return selectAnswers.shift();
         },
-        async custom<T>(factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => TeaSubagentDashboard): Promise<T> {
+        async custom<T>(factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => { handleInput(data: string): void }): Promise<T> {
+          customCallCount += 1;
+          if (customCallCount === 1) {
+            return await new Promise<T>((resolve) => {
+              const panel = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => { closedCount += 1; resolve(val); });
+              panel.handleInput("2"); // Agents tab
+              panel.handleInput("j"); // @code-reviewer
+              panel.handleInput("m"); // triggers grouped model picker + cascaded effort + save-where
+              setTimeout(() => {
+                panel.handleInput("e"); // triggers in-place effort picker + save-where
+              }, 25);
+              setTimeout(() => {
+                expect(closedCount).toBe(0);
+                panel.handleInput("q"); // close after verifying both in-place updates
+              }, 60);
+            });
+          }
+          // Nested custom call: grouped model picker -> filter "sonnet" -> select anthropic/claude-sonnet-4
           return await new Promise<T>((resolve) => {
-            const panel = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => { closedCount += 1; resolve(val); });
-            panel.handleInput("2"); // Agents tab
-            panel.handleInput("j"); // @code-reviewer
-            panel.handleInput("m"); // triggers in-place model picker + save-where prompt
-            setTimeout(() => {
-              panel.handleInput("e"); // triggers in-place effort picker + save-where prompt
-            }, 25);
-            setTimeout(() => {
-              expect(closedCount).toBe(0);
-              panel.handleInput("q"); // close after verifying both in-place updates
-            }, 60);
+            const picker = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
+            for (const ch of "sonnet") picker.handleInput(ch);
+            picker.handleInput("\r"); // select anthropic/claude-sonnet-4
           });
         },
       },
@@ -707,13 +717,13 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
       bgManager: new BackgroundSubagentManager(new Map()),
       loadData: () => makeDashboardFixture(),
     });
+    expect(customCallCount).toBe(2);
     expect(selectHistory.map((s) => s.title)).toEqual([
-      "Select model for @code-reviewer",
+      "Select effort for @code-reviewer (anthropic/claude-sonnet-4)",
       "Where should this change apply?",
       "Select effort for @code-reviewer",
       "Where should this change apply?",
     ]);
-    expect(selectHistory[0]?.options).toContain("anthropic/claude-sonnet-4");
     expect(appended.some((e) => e.customType === "tea-subagent-overrides")).toBe(true);
     const lastOverride = appended.at(-1)?.data as { profiles?: Record<string, { model?: string; effort?: string }> };
     expect(lastOverride.profiles?.["code-reviewer"]?.model).toBe("anthropic/claude-sonnet-4");
@@ -734,7 +744,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     expect(getSubagentArgumentCompletions("resume 1", cache, sources)?.[0]?.value).toBe("resume 1");
     expect(getSubagentArgumentCompletions("history 1", cache, sources)?.[0]?.value).toBe("history 1");
 
-    // 4) /subagent bg launches background run & manual /subagent publishes settled timeline card instead of toast wall
+    // 4) /agents bg launches background run & manual /agents publishes settled timeline card instead of toast wall
     const notices: Array<{ text: string; level: string }> = [];
     const publishedCards: Array<{ text: string; result: unknown }> = [];
     const bgCalls: Array<{ agent?: string; prompt: string }> = [];
@@ -836,7 +846,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
           return await new Promise<T>((resolve) => {
             const panel = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => resolve(val));
             panel.handleInput("2"); // Agents tab
-            panel.handleInput("m"); // start in-flight select
+            panel.handleInput("e"); // start in-flight effort select
             setTimeout(() => {
               activeCloser?.(); // simulate session_tree / session_shutdown force-close
             }, 10);

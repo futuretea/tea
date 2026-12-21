@@ -25,7 +25,7 @@ Merge priority (lowest → highest):
 
 Layer 4 (`.tea/config.json`) security sanitization:
 - **Allowed top-level keys**: `gates`, `protectedPaths` ONLY.
-- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `promptSuggestion`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
+- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `promptSuggestion`, `autoUpdate`, `models`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
 - **Strictly monotonic**: Layer 4 cannot disable or weaken gates or `protectedPaths` defined in Layers 1–3.
 - **Trust gate**: Any new or command-modified gate in Layer 4 is marked `requiresTrust: true` and blocked until the repo path is approved in `<TEA_HOME>/trust.json` via `tea trust approve [path]`.
 
@@ -99,6 +99,34 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 - `enabled` (default `true`): empty-editor ghost-text suggestions in main session and `/btw` (`Tab` accepts). Toggle in-session with `/suggestions [on|off|status]` (persists to Layer 3 `tea.local.json`).
 - `model` (optional): `"<provider>/<modelId>"` or `"<modelId>"`. Fails closed if unresolved or unauthenticated (never silently falls back to the main model). Set `""` or `null` in Layer 3 to clear a Layer 2 override (omit to use the active session model when no Layer 2 override is set).
 
+### `autoUpdate`
+
+```json
+{
+  "autoUpdate": {
+    "enabled": true
+  }
+}
+```
+
+- `enabled` (default `true`, Layer 2–3 only): checks npm (`@futuretea/tea`) asynchronously on interactive TUI startup (throttled to once every 24h via `<TEA_HOME>/update-state.json`) and installs newer stable versions in the background for global `node_modules/@futuretea/tea` installations (takes effect on next launch).
+- Toggle in-session via `/autoupdate [on|off|status|check]` (persists to Layer 3 `tea.local.json`), or disable via `TEA_NO_AUTO_UPDATE=1` (also skipped under `CI` and `VITEST`).
+
+### `models`
+
+```json
+{
+  "models": {
+    "groups": [
+      { "name": "Favorites", "models": ["anthropic/claude-sonnet-4*", "openai/gpt-5"] },
+      { "name": "Fast", "models": ["*haiku*", "*mini*"] }
+    ]
+  }
+}
+```
+
+- `groups` (Layer 2–3 only): optional custom pinned model groups shown ahead of automatic Provider groups in `/model`, `Ctrl+L`, `/agents model`, and `/agents` dashboard (`m`). Supports exact refs (`provider/id`), model IDs, and `*` glob patterns.
+
 ### `guardrails`
 
 ```json
@@ -151,7 +179,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 
 - `capability` values: `"readonly"` (default), `"readonly-shell"`, `"shell"`, `"write"`.
 - `effort` values: `"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`.
-- Precedence: session `@<role>` override (`/subagent model`, `/subagent effort`) > profile config > session default > `subagents.defaultModel`/`defaultEffort` > parent session.
+- Precedence: session `@<role>` override (`/agents model`, `/agents effort`) > profile config > session default > `subagents.defaultModel`/`defaultEffort` > parent session.
 - Budgets: unlimited turns by default (optional positive integer `maxTurns` per profile or call; profile ceilings are non-bypassable); default `timeoutMs` is `86400000` (24h, hard cap `604800000` / 7d).
 
 ### `gates`

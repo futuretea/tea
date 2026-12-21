@@ -260,7 +260,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(harness.commands.has("gate")).toBe(true);
     expect(harness.commands.has("git-allow")).toBe(true);
     expect(harness.commands.has("adapter")).toBe(false);
-    expect(harness.commands.has("subagent")).toBe(true);
+    expect(harness.commands.has("agents")).toBe(true);
+    expect(harness.commands.has("subagent")).toBe(false);
+    expect(harness.commands.has("autoupdate")).toBe(true);
     expect(harness.commands.has("effort")).toBe(true);
     expect(harness.commands.has("tools")).toBe(true);
     expect(harness.commands.has("footer")).toBe(true);
@@ -804,7 +806,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(agentSections.tea_agents).toContain("research [readonly]");
     expect(agentSections.tea_agents).toContain("coding [write]");
 
-    // 2. Unknown agent name fails explicitly with available list, and /subagent @coding without prompt warns cleanly
+    // 2. Unknown agent name fails explicitly with available list, and /agents @coding without prompt warns cleanly
     const subagentTool = harness.tools.get("subagent") as {
       execute: (id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, c: ExtensionContext) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
     };
@@ -814,8 +816,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(unknownRes.content[0]?.text).toContain("coding [write]");
 
     const prevNotifies = harness.notifications.length;
-    await harness.runCommand("subagent", "@coding", ctx);
-    expect(harness.notifications.slice(prevNotifies).some((n) => n.message.includes("Usage: /subagent @<agent> <prompt>"))).toBe(true);
+    await harness.runCommand("agents", "@coding", ctx);
+    expect(harness.notifications.slice(prevNotifies).some((n) => n.message.includes("Usage: /agents @<agent> <prompt>"))).toBe(true);
 
     // 3. subagent tool_result with details.mutated === true triggers before_settle gate
     await harness.emit(
@@ -1292,9 +1294,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       expect(item.result.messages).toBeUndefined();
     }
 
-    // /subagent history inspects session runs, and resume enforces same-cwd, same-role, non-empty, and non-escalating capability
+    // /agents history inspects session runs, and resume enforces same-cwd, same-role, non-empty, and non-escalating capability
     const prevNotifies = harness.notifications.length;
-    await harness.runCommand("subagent", "history", ctx);
+    await harness.runCommand("agents", "history", ctx);
     expect(harness.notifications.slice(prevNotifies).some((n) => n.message.includes("subagent-1"))).toBe(true);
 
     const store = new SubagentRunHistoryStore();
@@ -1353,7 +1355,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(resumedPublic.messages).toBeUndefined();
     expect(store.get(saved.id)?.resumedCount).toBe(1);
 
-    // Extension-level subagent resume & /subagent help/resume wiring
+    // Extension-level subagent resume & /agents help/resume wiring
     const unknownResume = (await subTool.execute("r-unk", { resume: "does-not-exist", prompt: "continue" }, undefined, undefined, ctx)) as {
       isError?: boolean;
       content: Array<{ text: string }>;
@@ -1369,23 +1371,23 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(emptyResume.content[0]?.text).toContain("no resumable conversation history");
 
     const beforeHelpNotifies = harness.notifications.length;
-    await harness.runCommand("subagent", "help", ctx);
-    expect(harness.notifications.slice(beforeHelpNotifies).some((n) => n.message.includes("Usage: /subagent"))).toBe(true);
+    await harness.runCommand("agents", "help", ctx);
+    expect(harness.notifications.slice(beforeHelpNotifies).some((n) => n.message.includes("Usage: /agents"))).toBe(true);
 
     const beforeSlashResume = harness.notifications.length;
-    await harness.runCommand("subagent", "resume nonexistent follow up", ctx);
+    await harness.runCommand("agents", "resume nonexistent follow up", ctx);
     expect(harness.notifications.slice(beforeSlashResume).some((n) => n.message.includes("Unknown subagent run"))).toBe(true);
 
     // session_start and session_shutdown both clear history so prior runs cannot leak across sessions
     await harness.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
     const postReset = harness.notifications.length;
-    await harness.runCommand("subagent", "history", ctx);
-    expect(harness.notifications.slice(postReset).some((n) => n.message.includes("No subagent runs recorded") && n.message.includes("Usage: /subagent"))).toBe(true);
+    await harness.runCommand("agents", "history", ctx);
+    expect(harness.notifications.slice(postReset).some((n) => n.message.includes("No subagent runs recorded") && n.message.includes("Usage: /agents"))).toBe(true);
 
     await subTool.execute("r2", { prompt: "post-start check" }, preAborted.signal, undefined, ctx);
     await harness.emit("session_shutdown", { type: "session_shutdown" }, ctx);
     const postShutdown = harness.notifications.length;
-    await harness.runCommand("subagent", "history", ctx);
+    await harness.runCommand("agents", "history", ctx);
     expect(harness.notifications.slice(postShutdown).some((n) => n.message.includes("No subagent runs recorded"))).toBe(true);
   });
 
@@ -2331,13 +2333,13 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     };
     const headerComp = headerRenderer?.({ customType: "tea-turn-header", data: headerEntry?.data }, { expanded: false }, headerTheme);
     const headerLines = headerComp?.render(40) ?? [];
-    expect(headerLines[0]).toBe("");
+    expect(stripAnsi(headerLines[0] ?? "")).toMatch(/^ ╌ \d{2}:\d{2}:\d{2} ╌+ $/);
     expect(stripAnsi(headerLines[1] ?? "")).toBe(" > 一起push");
     expect(stripAnsi(headerLines[2] ?? "")).toBe("   第二行");
 
-    // Legacy header without startedAt renders clean blank separator + prompt
+    // Legacy header without startedAt still renders turn divider rule + prompt
     const legacyHeaderComp = headerRenderer?.({ customType: "tea-turn-header", data: { text: "legacy" } }, { expanded: false }, headerTheme);
-    expect(legacyHeaderComp?.render(40)[0]).toBe("");
+    expect(stripAnsi(legacyHeaderComp?.render(40)[0] ?? "")).toMatch(/^ ╌+ $/);
     expect(stripAnsi(legacyHeaderComp?.render(40)[1] ?? "")).toBe(" > legacy");
 
     // Suppresses duplicate UserMessageComponent on live turns while preserving un-headed user messages

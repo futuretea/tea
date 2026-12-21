@@ -9,6 +9,7 @@ import { registerEffortExtension } from "./effort-ext.js";
 import { registerGuardGateExtension } from "./guard-gate-ext.js";
 import { registerMountsExtension } from "./mounts-ext.js";
 import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
+import { registerAutoUpdateExtension } from "./session/auto-update-ext.js";
 import { registerStartupHeaderExtension } from "./startup-header-ext.js";
 import { registerSubagentExtension } from "./subagent-ext.js";
 import { registerTuiFooterExtension } from "./tui-footer-ext.js";
@@ -25,10 +26,11 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerRewindExtension(pi, env);
   registerBtwExtension(pi, env);
   registerClearExtension(pi);
-  registerEffortExtension(pi, env);
+  const onMainModelCommand = registerEffortExtension(pi, env);
   registerCompactToolsExtension(pi);
-  registerPromptEditorExtension(pi, env);
+  registerPromptEditorExtension(pi, env, onMainModelCommand);
   registerStartupHeaderExtension(pi, env);
+  registerAutoUpdateExtension(pi, env);
   registerTuiFooterExtension(pi, env);
   registerWorkingStatusExtension(pi);
 }

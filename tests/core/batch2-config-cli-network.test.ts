@@ -238,9 +238,9 @@ describe("Batch 2 config, CLI, doctor, TUI and network-deny upgrades", () => {
       getSuggestions: async () => null,
       applyCompletion: (lines: string[], cursorLine: number, cursorCol: number) => ({ lines, cursorLine, cursorCol }),
     });
-    const suggestions = await provider.getSuggestions(["/subagent @co"], 0, 13, { signal: new AbortController().signal });
+    const suggestions = await provider.getSuggestions(["/agents @co"], 0, 11, { signal: new AbortController().signal });
     expect(suggestions?.items.map((i: { value: string }) => i.value)).toEqual(["@code-reviewer"]);
-    const applied = provider.applyCompletion(["/subagent @co"], 0, 13, suggestions.items[0], "@co");
-    expect(applied.lines[0]).toBe("/subagent @code-reviewer ");
+    const applied = provider.applyCompletion(["/agents @co"], 0, 11, suggestions.items[0], "@co");
+    expect(applied.lines[0]).toBe("/agents @code-reviewer ");
   });
 });

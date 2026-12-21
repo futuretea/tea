@@ -511,7 +511,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       const combined = [...turnLines, ...editorLines].map((line) => line.replace(/\x1b_[^\x07]*\x07/g, ""));
       const rendered = await renderInVirtualTerminal(combined, { cols });
       expect(rendered.wrappedRows).toEqual([]);
-      expect(rendered.rows[0]).toBe("");
+      expect(rendered.rows[0]).toContain("╌");
       expect(rendered.rows[1]).toContain("> hello turn");
       expect(rendered.rows[2]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
       expect(rendered.rows[4]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
@@ -658,17 +658,21 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
         expect(joined).toContain("$0.024");
       }
 
-      // Default light turn header + minimal single-line timing stay clean without wrapping
-      const quietLines = [
+      // Default turn header shows divider rule + minimal single-line timing stay clean without wrapping
+      const defaultLines = [
         ...formatTurnHeaderLines("Fix Linux libc and release 0.5.1", cols, ANY_ANSI_THEME, startedAt),
         ...formatTurnTimingLines(telemetry, cols, ANSI_THEME, { minimal: true }),
       ];
-      const quietVt = await renderInVirtualTerminal(quietLines, { cols });
-      expect(quietVt.wrappedRows).toEqual([]);
-      expect(quietVt.rows[0]).toBe("");
-      expect(quietVt.rows[1]).toContain("> Fix Linux libc");
-      expect(quietVt.rows[2]).toContain("17.9s");
-      expect(quietVt.rows[2]).not.toContain("TTFT");
+      const defaultVt = await renderInVirtualTerminal(defaultLines, { cols });
+      expect(defaultVt.wrappedRows).toEqual([]);
+      expect(defaultVt.rows[0]).toContain("╌");
+      expect(defaultVt.rows[0]).toContain("17:42:02");
+      expect(defaultVt.rows[1]).toContain("> Fix Linux libc");
+      expect(defaultVt.rows[2]).toContain("17.9s");
+      expect(defaultVt.rows[2]).not.toContain("TTFT");
+
+      const noRuleLines = formatTurnHeaderLines("Fix Linux libc and release 0.5.1", cols, ANY_ANSI_THEME, startedAt, { showRule: false });
+      expect(noRuleLines[0]).toBe("");
     }
   });
 });

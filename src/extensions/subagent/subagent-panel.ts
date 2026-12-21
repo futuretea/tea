@@ -1,11 +1,9 @@
-import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type ResolvedAgentCards, formatModelRef } from "../../core/agent-cards.js";
 import {
   type SubagentEffort,
   type TeaEffectiveConfig,
   VALID_SUBAGENT_EFFORTS,
-  resolveSharedConfigPath,
   resolveTeaHome,
 } from "../../core/config-layers.js";
 import {
@@ -28,7 +26,6 @@ import {
   cloneSessionOverrides,
   createEmptySessionOverrides,
   isForbiddenRoleKey,
-  listAuthenticatedModelRefs,
   persistSessionSubagentOverrides,
   pruneEmptyRoleOverride,
   readSessionSubagentOverrides,
@@ -36,6 +33,12 @@ import {
   resolveEffectiveSubagentModel,
 } from "../subagent-overrides.js";
 import type { BackgroundSubagentManager } from "./background-manager.js";
+import {
+  loadModelGroupsSafe,
+  persistSubagentModelAndEffort,
+  pickSubagentModelWithEffortCascade,
+  promptSubagentSaveTarget,
+} from "./subagent-model-cascade.js";
 
 const LIVE_TICK_MS = 1000;
 
@@ -294,32 +297,10 @@ function buildSubagentConfigPatch(
   return role ? { kind: "effort", scope: "role", role, value: effort } : { kind: "effort", scope: "default", value: effort };
 }
 
-async function promptSubagentSaveTarget(
-  ui: SelectUiLike,
-  env: NodeJS.ProcessEnv,
-  signal: AbortSignal,
-): Promise<{ cancelled: true } | { cancelled: false; saveTarget?: SubagentConfigTarget }> {
-  const teaHome = resolveTeaHome(env);
-  const sharedName = basename(resolveSharedConfigPath(teaHome, env));
-  const opts = ["Current session only", `Save to ${sharedName} (shared)`, "Save to tea.local.json (local override)"];
-  const chosen = await ui.select?.("Where should this change apply?", opts, { signal });
-  if (!chosen || signal.aborted) return { cancelled: true };
-  if (chosen === opts[1]) return { cancelled: false, saveTarget: "shared" };
-  if (chosen === opts[2]) return { cancelled: false, saveTarget: "local" };
-  return { cancelled: false, saveTarget: undefined };
-}
-
 async function commitDashboardOverrideSelection(params: {
-  pi: ExtensionAPI;
-  ctx: ExtensionContext;
-  env: NodeJS.ProcessEnv;
-  kind: "model" | "effort";
-  role: string | undefined;
-  value: string | null;
-  saveTarget?: SubagentConfigTarget;
-  panel: TeaSubagentDashboard;
-  loadData: () => SubagentDashboardData;
-  isCurrent: () => boolean;
+  pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv;
+  kind: "model" | "effort"; role: string | undefined; value: string | null; saveTarget?: SubagentConfigTarget;
+  panel: TeaSubagentDashboard; loadData: () => SubagentDashboardData; isCurrent: () => boolean;
 }): Promise<void> {
   const { pi, ctx, env, kind, role, value, saveTarget, panel, loadData, isCurrent } = params;
   const targetLabel = role ? `@${role}` : "default";
@@ -342,40 +323,91 @@ async function commitDashboardOverrideSelection(params: {
   panel.refreshData(loadData());
 }
 
-async function selectSubagentSettingInPlace(params: {
-  pi: ExtensionAPI;
-  ctx: ExtensionContext;
-  env: NodeJS.ProcessEnv;
-  kind: "model" | "effort";
-  role: string | undefined;
-  panel: TeaSubagentDashboard;
-  loadData: () => SubagentDashboardData;
-  signal: AbortSignal;
-  isCurrent: () => boolean;
+async function commitDashboardModelAndEffort(params: {
+  pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv;
+  role: string | undefined; modelValue: string | null; effortValue?: SubagentEffort; saveTarget?: SubagentConfigTarget;
+  panel: TeaSubagentDashboard; loadData: () => SubagentDashboardData; isCurrent: () => boolean;
 }): Promise<void> {
-  const { pi, ctx, env, kind, role, panel, loadData, signal, isCurrent } = params;
-  const uiWithSelect = ctx.ui as SelectUiLike;
-  const options = kind === "model" ? listAuthenticatedModelRefs(ctx.modelRegistry) : [...VALID_SUBAGENT_EFFORTS];
-  if (typeof uiWithSelect.select !== "function" || options.length === 0) {
-    if (kind === "model") panel.closeWithAction({ kind: "prefill_model", role });
+  const { pi, ctx, env, role, modelValue, effortValue, saveTarget, panel, loadData, isCurrent } = params;
+  const targetLabel = role ? `@${role}` : "default";
+  const effortSuffix = effortValue ? ` · effort: ${effortValue}` : "";
+  if (saveTarget) {
+    const saved = await persistSubagentModelAndEffort({
+      teaHome: resolveTeaHome(env), env, target: saveTarget, role, modelValue, effortValue,
+    });
+    if (!isCurrent()) return;
+    if (!saved.ok) {
+      if (saved.modelSaved) {
+        updateSessionOverrideField(pi, ctx, "model", role, null);
+        panel.refreshData(loadData());
+      }
+      ctx.ui?.notify?.(saved.error, "warning");
+      return;
+    }
+    updateSessionOverrideField(pi, ctx, "model", role, null);
+    if (effortValue !== undefined) updateSessionOverrideField(pi, ctx, "effort", role, null);
+    const verb = modelValue === null ? `Cleared ${targetLabel} model` : `Set ${targetLabel} model to ${modelValue}${effortSuffix}`;
+    ctx.ui?.notify?.(`${verb} and saved to ${saved.configPath}.`, "info");
+    panel.refreshData(loadData());
     return;
   }
+  updateSessionOverrideField(pi, ctx, "model", role, modelValue);
+  if (effortValue !== undefined) updateSessionOverrideField(pi, ctx, "effort", role, effortValue);
+  const verb = modelValue === null
+    ? `Cleared session model override for ${targetLabel}.`
+    : `Set session model for ${targetLabel} to ${modelValue}${effortSuffix}.`;
+  ctx.ui?.notify?.(verb, "info");
+  panel.refreshData(loadData());
+}
+
+async function selectSubagentModelInPlace(params: {
+  pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv;
+  role: string | undefined; target: string;
+  panel: TeaSubagentDashboard; loadData: () => SubagentDashboardData;
+  signal: AbortSignal; isCurrent: () => boolean;
+}): Promise<void> {
+  const { pi, ctx, env, role, target, panel, loadData, signal, isCurrent } = params;
+  const agentRow = panel.state.snapshot.data.agents.find((a) => (role ? a.name === role : a.isDefault));
+  const currentModelRef = agentRow?.modelLabel.includes("/") ? agentRow.modelLabel : undefined;
+  const picked = await pickSubagentModelWithEffortCascade({
+    ctx, title: `Select model for ${target}`, targetLabel: target,
+    customGroups: loadModelGroupsSafe(ctx.cwd, env), currentModelRef, clearLabel: CLEAR_OVERRIDE_LABEL, signal,
+  });
+  if (!isCurrent() || signal.aborted) return;
+  if (picked.kind === "no_models") { panel.closeWithAction({ kind: "prefill_model", role }); return; }
+  if (picked.kind === "cancel") return;
+  const persistence = await promptSubagentSaveTarget(ctx.ui as SelectUiLike, env, signal);
+  if (persistence.cancelled || signal.aborted || !isCurrent()) return;
+  await commitDashboardModelAndEffort({
+    pi, ctx, env, role,
+    modelValue: picked.kind === "clear" ? null : picked.modelRef,
+    effortValue: picked.kind === "select" ? picked.effort : undefined,
+    saveTarget: persistence.saveTarget, panel, loadData, isCurrent,
+  });
+}
+
+async function selectSubagentSettingInPlace(params: {
+  pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv;
+  kind: "model" | "effort"; role: string | undefined;
+  panel: TeaSubagentDashboard; loadData: () => SubagentDashboardData;
+  signal: AbortSignal; isCurrent: () => boolean;
+}): Promise<void> {
+  const { pi, ctx, env, kind, role, panel, loadData, signal, isCurrent } = params;
   const target = role ? `@${role}` : "default subagents";
-  const chosen = await uiWithSelect.select(`Select ${kind} for ${target}`, [CLEAR_OVERRIDE_LABEL, ...options], { signal });
+  if (kind === "model") {
+    await selectSubagentModelInPlace({ pi, ctx, env, role, target, panel, loadData, signal, isCurrent });
+    return;
+  }
+  const uiWithSelect = ctx.ui as SelectUiLike;
+  if (typeof uiWithSelect.select !== "function") return;
+  const chosen = await uiWithSelect.select(`Select effort for ${target}`, [CLEAR_OVERRIDE_LABEL, ...VALID_SUBAGENT_EFFORTS], { signal });
   if (!chosen || signal.aborted || !isCurrent()) return;
   const persistence = await promptSubagentSaveTarget(uiWithSelect, env, signal);
   if (persistence.cancelled || signal.aborted || !isCurrent()) return;
   await commitDashboardOverrideSelection({
-    pi,
-    ctx,
-    env,
-    kind,
-    role,
+    pi, ctx, env, kind: "effort", role,
     value: chosen === CLEAR_OVERRIDE_LABEL ? null : chosen,
-    saveTarget: persistence.saveTarget,
-    panel,
-    loadData,
-    isCurrent,
+    saveTarget: persistence.saveTarget, panel, loadData, isCurrent,
   });
 }
 
@@ -387,15 +419,15 @@ function applyDashboardAction(
 ): void {
   if (action.kind === "close") return;
   if (action.kind === "prefill_resume") {
-    ctx.ui.setEditorText(`/subagent resume #${action.runId} `);
+    ctx.ui.setEditorText(`/agents resume #${action.runId} `);
     return;
   }
   if (action.kind === "prefill_launch") {
-    ctx.ui.setEditorText(action.agentName ? `/subagent @${action.agentName} ` : "/subagent ");
+    ctx.ui.setEditorText(action.agentName ? `/agents @${action.agentName} ` : "/agents ");
     return;
   }
   if (action.kind === "prefill_model" || action.kind === "select_model") {
-    ctx.ui.setEditorText(action.role ? `/subagent model @${action.role} ` : "/subagent model ");
+    ctx.ui.setEditorText(action.role ? `/agents model @${action.role} ` : "/agents model ");
     return;
   }
   if (action.kind === "stop_bg") {
@@ -478,7 +510,7 @@ export async function openSubagentDashboard(params: {
 }): Promise<void> {
   const { pi, ctx, loadData, bgManager, env = process.env, initialRunId, getEpoch, setActiveCloser } = params;
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") {
-    ctx.ui?.notify?.("Interactive /subagent dashboard requires TUI mode.", "warning");
+    ctx.ui?.notify?.("Interactive /agents dashboard requires TUI mode.", "warning");
     return;
   }
 

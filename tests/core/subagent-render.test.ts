@@ -508,7 +508,7 @@ describe("subagent activity log and tree card renderer", () => {
       expect(plain).toContain("bash git diff");
       expect(plain).toContain("Error: Aborted by parent session");
       expect(plain).toContain("Partial: Reviewed 2/4 files");
-      expect(plain).toContain("Next: /subagent resume #subagent-3");
+      expect(plain).toContain("Next: /agents resume #subagent-3");
     }
 
     const parallelMixed: ParallelReadonlySubagentsResult = {

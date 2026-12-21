@@ -205,7 +205,7 @@ function renderAbnormalCollapsedLines(res: SubagentResult, width: number, theme:
     lines.push(truncateAnsiToWidth(`${indent}${theme.fg("dim", "⎿")} ${theme.fg("muted", "(no summary returned)")}`, width));
   }
   if (res.runId) {
-    lines.push(truncateAnsiToWidth(`${indent}${theme.fg("dim", `⎿ Next: /subagent resume #${res.runId} <follow-up>`)}`, width));
+    lines.push(truncateAnsiToWidth(`${indent}${theme.fg("dim", `⎿ Next: /agents resume #${res.runId} <follow-up>`)}`, width));
   }
   return lines;
 }

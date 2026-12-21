@@ -23,7 +23,7 @@ import {
 } from "../subagent-overrides.js";
 
 const SUBAGENT_USAGE =
-  "Usage: /subagent [dashboard] | [@<agent>] <prompt> | bg [@<agent>] <prompt> | model [...] | effort [...] | resume <run-id> <prompt> | stop <sa-id> | history [id] | list | help";
+  "Usage: /agents [dashboard] | [@<agent>] <prompt> | bg [@<agent>] <prompt> | model [...] | effort [...] | resume <run-id> <prompt> | stop <sa-id> | history [id] | list | help";
 const MAX_SINGLE_SUBAGENT_SUMMARY_CHARS = 16_000;
 
 const SUBAGENT_SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }> = [
@@ -35,7 +35,7 @@ const SUBAGENT_SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }
   { value: "stop", description: "Stop a running background subagent" },
   { value: "history", description: "Inspect recent subagent runs" },
   { value: "list", description: "List mounted subagent roles" },
-  { value: "help", description: "Show /subagent usage" },
+  { value: "help", description: "Show /agents usage" },
 ];
 
 export interface SubagentLiveCompletionSources {
@@ -168,7 +168,7 @@ export function formatHistoryEntryDetail(entry: SubagentRunHistoryEntry, nowMs: 
     entry.steps.length > 0
       ? `\nSteps:\n${entry.steps.map((s) => `  - ${s.toolName}${s.detail ? ` ${s.detail}` : ""} [${s.status}]`).join("\n")}`
       : "";
-  const resumeHint = entry.messages.length > 0 ? `\nResume: /subagent resume ${entry.id} <follow-up prompt>` : "";
+  const resumeHint = entry.messages.length > 0 ? `\nResume: /agents resume ${entry.id} <follow-up prompt>` : "";
   return `${header}${stepLines}\n\n${entry.summary || "(no summary)"}${resumeHint}`;
 }
 
@@ -192,7 +192,7 @@ async function handleHistorySubcommand(
   const entries = historyStore.list();
   if (entries.length === 0) {
     const mountedCount = loadMounted ? loadMounted().agents.length : 0;
-    const mountedHint = mountedCount > 0 ? ` (${mountedCount} mounted agents; run /subagent list to view)` : "";
+    const mountedHint = mountedCount > 0 ? ` (${mountedCount} mounted agents; run /agents list to view)` : "";
     ctx.ui.notify(`No subagent runs recorded in this session yet${mountedHint}.\n${SUBAGENT_USAGE}`, "info");
     return;
   }
@@ -246,7 +246,7 @@ async function handleResumeSubcommand(
 ): Promise<void> {
   const match = /^(\S+)\s+([\s\S]+)$/.exec(rawArgs);
   if (!match?.[1] || !match[2]?.trim()) {
-    ctx.ui.notify("Usage: /subagent resume <run-id> <follow-up prompt>", "warning");
+    ctx.ui.notify("Usage: /agents resume <run-id> <follow-up prompt>", "warning");
     return;
   }
   const normalizedId = match[1].replace(/^#/, "");
@@ -266,12 +266,12 @@ function handleBgSubcommand(
 ): void {
   const trimmed = rawArgs.trim();
   if (!trimmed) {
-    ctx.ui.notify("Usage: /subagent bg [@<agent>] <prompt>", "warning");
+    ctx.ui.notify("Usage: /agents bg [@<agent>] <prompt>", "warning");
     return;
   }
   const parsed = parseDirectSlashPrompt(trimmed);
   if (!parsed.ok) {
-    ctx.ui.notify("Usage: /subagent bg [@<agent>] <prompt>", "warning");
+    ctx.ui.notify("Usage: /agents bg [@<agent>] <prompt>", "warning");
     return;
   }
   if (!launchBackground) {
@@ -284,7 +284,7 @@ function handleBgSubcommand(
     return;
   }
   ctx.ui.notify(
-    `Started background subagent #${launched.bgId} (@${launched.role} [${launched.capability}]). Inspect via /subagent.`,
+    `Started background subagent #${launched.bgId} (@${launched.role} [${launched.capability}]). Inspect via /agents.`,
     "info",
   );
 }
@@ -294,7 +294,7 @@ function parseDirectSlashPrompt(trimmed: string): { ok: true; agent?: string; pr
   const atMatch = /^@(\S+)(?:\s+([\s\S]+))?$/.exec(trimmed);
   const agent = atMatch?.[1];
   const prompt = atMatch?.[2]?.trim() ?? "";
-  if (!agent || !prompt) return { ok: false, usage: "Usage: /subagent @<agent> <prompt>" };
+  if (!agent || !prompt) return { ok: false, usage: "Usage: /agents @<agent> <prompt>" };
   return { ok: true, agent, prompt };
 }
 
@@ -305,7 +305,7 @@ function handleStopSubcommand(
 ): void {
   const bgId = rawBgId.trim().replace(/^#/, "");
   if (!bgId) {
-    ctx.ui.notify("Usage: /subagent stop <sa-id>", "warning");
+    ctx.ui.notify("Usage: /agents stop <sa-id>", "warning");
     return;
   }
   const stopped = stopBackground?.(bgId) ?? false;

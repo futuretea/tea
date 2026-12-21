@@ -100,7 +100,7 @@ function renderRunsTab(state: SubagentDashboardState, width: number, theme: Foot
   if (rows.length === 0) {
     return [
       clamp(`  ${theme.fg("muted", "No subagent runs in this session yet.")}`, width),
-      clamp(`  ${theme.fg("dim", "Use /subagent @<role> <prompt> or switch to Agents (2) to launch one.")}`, width),
+      clamp(`  ${theme.fg("dim", "Use /agents @<role> <prompt> or switch to Agents (2) to launch one.")}`, width),
     ];
   }
   const win = computeWindow(rows.length, snap.runIndex, MAX_LIST_ROWS);

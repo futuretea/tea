@@ -70,6 +70,19 @@ export interface PromptSuggestionConfig {
   model?: string;
 }
 
+export interface AutoUpdateConfig {
+  enabled: boolean;
+}
+
+export interface ModelGroupConfig {
+  name: string;
+  models: string[];
+}
+
+export interface ModelsConfig {
+  groups: ModelGroupConfig[];
+}
+
 export interface ProtectedPathRule {
   glob: string;
   reason?: string;
@@ -110,6 +123,8 @@ export interface TeaEffectiveConfig {
   piSettings: Record<string, unknown>;
   bundledExtensions: BundledExtensionsConfig;
   promptSuggestion: PromptSuggestionConfig;
+  autoUpdate: AutoUpdateConfig;
+  models: ModelsConfig;
   mounts: MountsConfig;
   guardrails: GuardrailsConfig;
   subagents: SubagentsConfig;

@@ -11,9 +11,9 @@ For exact key names, valid enums, `piSettings` allowlist, and copy-paste JSON sn
 
 ## Core Rules
 
-1. **Prefer built-in commands before hand-editing JSON**: If a dedicated Tea command exists (`/subagent model --save`, `/subagent effort --save`, `/suggestions on|off`, `/readonly`, `/footer`, `/tools`, `tea trust approve|revoke`, `tea init`), use or recommend it first—those paths validate inputs and write atomically with file locks.
+1. **Prefer built-in commands before hand-editing JSON**: If a dedicated Tea command exists (`/agents model --save`, `/agents effort --save`, `/autoupdate on|off`, `/suggestions on|off`, `/readonly`, `/footer`, `/tools`, `tea trust approve|revoke`, `tea init`), use or recommend it first—those paths validate inputs and write atomically with file locks.
 2. **Edit the right layer**:
-   - **Layer 2 (`<TEA_HOME>/tea.config.json` or `$TEA_CONFIG`)**: shared/team baseline (`mounts`, `bundledExtensions`, `promptSuggestion`, `guardrails`, `subagents`, `gates`, `piSettings`).
+   - **Layer 2 (`<TEA_HOME>/tea.config.json` or `$TEA_CONFIG`)**: shared/team baseline (`mounts`, `bundledExtensions`, `promptSuggestion`, `autoUpdate`, `models`, `guardrails`, `subagents`, `gates`, `piSettings`).
    - **Layer 3 (`<TEA_HOME>/tea.local.json`)**: personal/machine-local overrides; prefer `mountsAppend` here so local additions do not wipe Layer 2 `mounts`.
    - **Layer 4 (`<repo>/.tea/config.json`)**: repository-scoped `gates` and `protectedPaths` ONLY. All other top-level keys are stripped with a warning, and Layer 4 can never weaken higher-trust rules.
 3. **Do not hand-edit Tea-managed keys in `<TEA_HOME>/settings.json`**: Put non-executable Pi settings (`theme`, `hideThinkingBlock`, `defaultThinkingLevel`, `cacheWarming`, etc.) under `piSettings` in Layer 2 or 3, and control `~/.agents/skills/*` exclusion via `mounts.ignoreUserAgentsSkills`, so Tea's startup sync remains the single source of truth.
@@ -25,8 +25,10 @@ For exact key names, valid enums, `piSettings` allowlist, and copy-paste JSON sn
 
 | User Goal | Preferred Path / Target | Takes Effect |
 |---|---|---|
-| Change subagent model or effort (and save) | `/subagent model` / `/subagent effort` with `--save` (Layer 2) or `--save=local` (Layer 3) | Next subagent call |
+| Change subagent model or effort (and save) | `/agents model` / `/agents effort` with `--save` (Layer 2) or `--save=local` (Layer 3) | Next subagent call |
 | Toggle ghost-text input suggestions or set fast model | `/suggestions on\|off` or `promptSuggestion` in Layer 2/3 | Immediate / next turn |
+| Toggle background auto-updates or check for updates | `/autoupdate on\|off\|status\|check` or `autoUpdate.enabled` in Layer 2/3 | Immediate / next launch |
+| Pin custom model groups in `/model` & `/agents` | `models.groups` in Layer 2/3 | Immediate |
 | Add local skills, rules, agents, or packs without replacing team mounts | `mountsAppend` in `<TEA_HOME>/tea.local.json` | `/reload` (skills/themes/prompts) or next turn |
 | Hide or block specific skills (`always` / `manual` / `disabled`) | `mounts.skillTiers` (or `mountsAppend.skillTiers`) in Layer 2/3 | `/reload` |
 | Exclude shared `~/.agents/skills/*` | `mounts.ignoreUserAgentsSkills: true` in Layer 2/3 | Restart `tea` |
