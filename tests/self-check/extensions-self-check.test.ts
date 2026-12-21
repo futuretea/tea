@@ -1971,10 +1971,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const renderedComponent = renderer?.(timingEntries[0], { expanded: false }, plainTheme);
     const renderedLines = renderedComponent?.render(96) ?? [];
     expect(renderedLines).toHaveLength(2);
-    expect(renderedLines[0]).toContain("✦");
+    expect(renderedLines[0]).toMatch(/^ ╌ \d{2}:\d{2}:\d{2} · /);
     expect(renderedLines[0]).toContain("TTFT");
     expect(renderedLines[0]).toContain("1 tool");
-    expect(renderedLines[0]).toMatch(/\d{2}:\d{2}:\d{2}\s*$/);
     expect(renderedLines[1]).toContain("in 600");
     expect(renderedLines[1]).toContain("out 180 (think 50)");
     expect(renderedLines[1]).toContain("cache R 2.4k / W 300 (73%)");
@@ -1986,15 +1985,15 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(formatTurnDuration(18_400)).toBe("18.4s");
     expect(formatTurnDuration(74_000)).toBe("1m 14s");
     expect(formatTurnDuration(3_725_000)).toBe("1h 02m 05s");
-    expect(formatTurnTimingLines({ durationMs: 2_400, steps: 1, toolCalls: 0, outcome: "completed" }, 80, plainTheme)).toEqual([" ✦ 2.4s"]);
+    expect(formatTurnTimingLines({ durationMs: 2_400, steps: 1, toolCalls: 0, outcome: "completed" }, 80, plainTheme)).toEqual([" ╌ 2.4s"]);
     expect(formatTurnTimingLines({ durationMs: 18_400, steps: 3, toolCalls: 4, outcome: "completed" }, 80, plainTheme)).toEqual([
-      " ✦ 18.4s · 3 steps · 4 tools",
+      " ╌ 18.4s · 3 steps · 4 tools",
     ]);
     expect(formatTurnTimingLines({ durationMs: 6_200, steps: 2, toolCalls: 1, outcome: "aborted" }, 80, plainTheme)).toEqual([
-      " ✦ Interrupted 6.2s · 2 steps · 1 tool",
+      " ╌ Interrupted 6.2s · 2 steps · 1 tool",
     ]);
     expect(formatTurnTimingLines({ durationMs: 1_300, steps: 1, toolCalls: 0, outcome: "error" }, 80, plainTheme)).toEqual([
-      " ✦ Failed 1.3s",
+      " ╌ Failed 1.3s",
     ]);
     const narrowTiming = formatTurnTimingLine({ durationMs: 18_400, steps: 3, toolCalls: 4, outcome: "completed" }, 22, plainTheme);
     expect(measureVisibleWidth(narrowTiming)).toBeLessThanOrEqual(22);
@@ -2295,7 +2294,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const headerLines = headerComp?.render(40) ?? [];
     expect(headerLines[0]).toContain("\x1b[90m");
     expect(measureVisibleWidth(headerLines[0] ?? "")).toBe(40);
-    expect(stripAnsi(headerLines[0] ?? "")).toMatch(/^ ╌+ \d{2}:\d{2}:\d{2} ╌╌ $/);
+    expect(stripAnsi(headerLines[0] ?? "")).toMatch(/^ ╌ \d{2}:\d{2}:\d{2} ╌+ $/);
     expect(stripAnsi(headerLines[1] ?? "")).toBe(" > 一起push");
     expect(stripAnsi(headerLines[2] ?? "")).toBe("   第二行");
 
@@ -2515,8 +2514,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(turn2Lines[q2Idx - 1]).toContain("╌".repeat(20));
     expect(turn2Lines[q2Idx - 1]).toContain("17:43:05");
     expect(plain).toContain("It validates tokens cleanly.");
-    expect(plain).toContain("✦ 2.4s · TTFT 420ms · 2 steps · 2 tools");
-    expect(plain).toContain("17:42:20");
+    expect(plain).toContain(" ╌ 17:42:20 · 2.4s · TTFT 420ms · 2 steps · 2 tools");
     expect(plain).toContain("in 500 · out 140 · cache R 2.0k (80%) · $0.0050");
     expect(plain).not.toContain("[YOU]");
     expect(plain).not.toContain("[THINKING]");

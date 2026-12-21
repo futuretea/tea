@@ -238,31 +238,11 @@ export function formatTurnHeaderRule(width: number, theme: TurnTelemetryTheme, s
     return `${pad}${theme.fg("borderMuted", "╌".repeat(ruleWidth))}${pad}`;
   }
   const clock = formatClockTime(startedAt, ruleWidth >= 24);
-  const rightTail = 2;
-  const labelWidth = clock.length + 2; // " " + clock + " "
-  const leftDashes = ruleWidth - labelWidth - rightTail;
-  if (leftDashes < 3) {
+  const rightDashes = ruleWidth - 1 - (clock.length + 2); // leading "╌" + " " + clock + " "
+  if (rightDashes < 3) {
     return `${pad}${theme.fg("borderMuted", "╌".repeat(ruleWidth))}${pad}`;
   }
-  return `${pad}${theme.fg("borderMuted", "╌".repeat(leftDashes))}${theme.fg("dim", ` ${clock} `)}${theme.fg("borderMuted", "╌".repeat(rightTail))}${pad}`;
-}
-
-function alignWithRightClock(left: string, clockText: string, width: number, rightPad: number): string {
-  const safeWidth = Math.max(1, Math.floor(width));
-  const padStr = rightPad > 0 ? " ".repeat(rightPad) : "";
-  if (!clockText) return clipAnsi(left, safeWidth);
-  const clockW = visibleWidth(clockText) + rightPad;
-  const leftW = visibleWidth(left);
-  if (leftW + 2 + clockW <= safeWidth) {
-    return `${left}${" ".repeat(safeWidth - leftW - clockW)}${clockText}${padStr}`;
-  }
-  const leftBudget = safeWidth - clockW - 2;
-  if (leftBudget >= 10) {
-    const clipped = clipAnsi(left, leftBudget);
-    const gap = Math.max(2, safeWidth - visibleWidth(clipped) - clockW);
-    return `${clipped}${" ".repeat(gap)}${clockText}${padStr}`;
-  }
-  return clipAnsi(left, safeWidth);
+  return `${pad}${theme.fg("borderMuted", "╌")}${theme.fg("dim", ` ${clock} `)}${theme.fg("borderMuted", "╌".repeat(rightDashes))}${pad}`;
 }
 
 function joinFittedSegments(prefix: string, segments: readonly string[], sep: string, maxWidth: number): string {
@@ -280,16 +260,21 @@ function joinFittedSegments(prefix: string, segments: readonly string[], sep: st
   return clipAnsi(out, maxWidth);
 }
 
-function formatOutcomeLead(data: TeaTurnTimingData, theme: TurnTelemetryTheme): string {
-  const glyphColor = data.outcome === "error" ? "error" : data.outcome === "aborted" ? "warning" : "accent";
+function formatOutcomeLead(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme, minClockWidth: number): string {
+  const glyphColor = data.outcome === "error" ? "error" : data.outcome === "aborted" ? "warning" : "borderMuted";
+  const glyph = ` ${theme.fg(glyphColor, "╌")} `;
   const dur = theme.fg("muted", formatTurnDuration(data.durationMs));
-  if (data.outcome === "error") {
-    return ` ${theme.fg(glyphColor, "✦")} ${theme.fg("error", "Failed")} ${dur}`;
+  const outcomePart =
+    data.outcome === "error"
+      ? `${theme.fg("error", "Failed")} ${dur}`
+      : data.outcome === "aborted"
+        ? `${theme.fg("warning", "Interrupted")} ${dur}`
+        : dur;
+  if (isValidClockTimestamp(data.finishedAt) && width >= minClockWidth) {
+    const clock = theme.fg("dim", formatClockTime(data.finishedAt, width >= MIN_FULL_CLOCK_WIDTH));
+    return `${glyph}${clock}${theme.fg("dim", " · ")}${outcomePart}`;
   }
-  if (data.outcome === "aborted") {
-    return ` ${theme.fg(glyphColor, "✦")} ${theme.fg("warning", "Interrupted")} ${dur}`;
-  }
-  return ` ${theme.fg(glyphColor, "✦")} ${dur}`;
+  return `${glyph}${outcomePart}`;
 }
 
 function formatCacheFullSegment(usage: TurnUsageBreakdown, theme: TurnTelemetryTheme): string | undefined {
@@ -354,14 +339,8 @@ function buildDetailLine(data: TeaTurnTimingData, width: number, theme: TurnTele
 
 function buildCompactSingleLine(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme): string {
   const safeWidth = Math.max(1, Math.floor(width));
-  const rightPad = safeWidth >= MIN_RULE_INSET_WIDTH ? 1 : 0;
-  const clockStr =
-    data.finishedAt !== undefined && safeWidth >= MIN_COMPACT_CLOCK_WIDTH
-      ? theme.fg("dim", formatClockTime(data.finishedAt, safeWidth >= MIN_FULL_CLOCK_WIDTH))
-      : "";
-  const leftBudget = clockStr ? Math.max(10, safeWidth - visibleWidth(clockStr) - rightPad - 2) : safeWidth;
   const sep = theme.fg("dim", " · ");
-  const lead = formatOutcomeLead(data, theme);
+  const lead = formatOutcomeLead(data, safeWidth, theme, MIN_COMPACT_CLOCK_WIDTH);
 
   const segments: string[] = [];
   if (data.ttftMs !== undefined) {
@@ -379,8 +358,7 @@ function buildCompactSingleLine(data: TeaTurnTimingData, width: number, theme: T
   if (data.steps > 1) segments.push(theme.fg("dim", `${data.steps} steps`));
   if (data.toolCalls > 0) segments.push(theme.fg("dim", `${data.toolCalls} ${data.toolCalls === 1 ? "tool" : "tools"}`));
 
-  const left = joinFittedSegments(lead, segments, sep, leftBudget);
-  return alignWithRightClock(left, clockStr, safeWidth, rightPad);
+  return joinFittedSegments(lead, segments, sep, safeWidth);
 }
 
 export function formatTurnTimingLines(
@@ -394,14 +372,8 @@ export function formatTurnTimingLines(
     return [buildCompactSingleLine(data, safeWidth, theme)];
   }
 
-  const rightPad = safeWidth >= MIN_RULE_INSET_WIDTH ? 1 : 0;
-  const clockStr =
-    data.finishedAt !== undefined && safeWidth >= MIN_ROW1_CLOCK_WIDTH
-      ? theme.fg("dim", formatClockTime(data.finishedAt, safeWidth >= MIN_FULL_CLOCK_WIDTH))
-      : "";
-  const leftBudget = clockStr ? Math.max(10, safeWidth - visibleWidth(clockStr) - rightPad - 2) : safeWidth;
   const sep = theme.fg("dim", " · ");
-  const lead = formatOutcomeLead(data, theme);
+  const lead = formatOutcomeLead(data, safeWidth, theme, MIN_ROW1_CLOCK_WIDTH);
 
   const row1Segments: string[] = [];
   if (data.ttftMs !== undefined) {
@@ -412,8 +384,7 @@ export function formatTurnTimingLines(
     row1Segments.push(theme.fg("dim", `${data.toolCalls} ${data.toolCalls === 1 ? "tool" : "tools"}`));
   }
 
-  const row1Left = joinFittedSegments(lead, row1Segments, sep, leftBudget);
-  const row1 = alignWithRightClock(row1Left, clockStr, safeWidth, rightPad);
+  const row1 = joinFittedSegments(lead, row1Segments, sep, safeWidth);
   const row2 = buildDetailLine(data, safeWidth, theme);
   return row2 ? [row1, row2] : [row1];
 }

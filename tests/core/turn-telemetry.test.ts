@@ -105,18 +105,19 @@ describe("turn-telemetry core", () => {
     expect(data?.ttftMs).toBeUndefined();
   });
 
-  it("formats turn header rules with right-anchored start clock and preserves legacy plain dashed rules", () => {
+  it("formats turn header rules with left-aligned col-3 start clock and preserves legacy plain dashed rules", () => {
     const ts = new Date(2026, 11, 20, 17, 42, 2).getTime();
     const withClock = formatTurnHeaderRule(60, ANSI_THEME, ts);
     const plain = stripAnsi(withClock);
     expect(measureVisibleWidth(withClock)).toBe(60);
-    expect(plain).toContain(" 17:42:02 ╌╌ ");
-    expect(plain.startsWith(" ╌╌╌")).toBe(true);
+    expect(plain.startsWith(" ╌ 17:42:02 ╌╌╌")).toBe(true);
+    expect(plain.indexOf("17:42:02")).toBe(3);
 
     // Narrow rule switches to HH:MM and never overflows
     const narrowClock = formatTurnHeaderRule(22, PLAIN_THEME, ts);
     expect(measureVisibleWidth(narrowClock)).toBe(22);
-    expect(narrowClock).toContain(" 17:42 ╌╌ ");
+    expect(narrowClock.startsWith(" ╌ 17:42 ╌╌╌")).toBe(true);
+    expect(narrowClock.indexOf("17:42")).toBe(3);
 
     // Very narrow rule drops clock cleanly
     const tiny = formatTurnHeaderRule(16, PLAIN_THEME, ts);
@@ -156,10 +157,11 @@ describe("turn-telemetry core", () => {
     expect(wide).toHaveLength(2);
     const widePlain0 = stripAnsi(wide[0]!);
     const widePlain1 = stripAnsi(wide[1]!);
-    expect(measureVisibleWidth(wide[0]!)).toBe(100);
-    expect(widePlain0).toContain("✦ 17.9s · TTFT 1.2s · 6 steps · 5 tools");
-    expect(widePlain0.endsWith("17:42:20 ")).toBe(true);
+    expect(widePlain0).toBe(" ╌ 17:42:20 · 17.9s · TTFT 1.2s · 6 steps · 5 tools");
+    expect(widePlain0.indexOf("17:42:20")).toBe(3);
     expect(widePlain1).toBe("   in 1.2k · out 840 (think 320) · cache R 18k / W 2.1k (85%) · 48.2 tok/s · $0.024");
+    expect(widePlain1.indexOf("in 1.2k")).toBe(3);
+    expect(measureVisibleWidth(wide[0]!)).toBeLessThanOrEqual(100);
     expect(measureVisibleWidth(wide[1]!)).toBeLessThanOrEqual(100);
 
     // Progressive width degradation: never wraps or exceeds width
@@ -175,14 +177,14 @@ describe("turn-telemetry core", () => {
 
     // Legacy entry without usage/finishedAt renders crisp single line
     const legacy = formatTurnTimingLines({ durationMs: 2400, steps: 1, toolCalls: 0, outcome: "completed" }, 80, PLAIN_THEME);
-    expect(legacy).toEqual([" ✦ 2.4s"]);
+    expect(legacy).toEqual([" ╌ 2.4s"]);
 
     // Aborted and error outcomes keep clear semantic labels
     expect(formatTurnTimingLines({ durationMs: 6200, steps: 2, toolCalls: 1, outcome: "aborted" }, 80, PLAIN_THEME)).toEqual([
-      " ✦ Interrupted 6.2s · 2 steps · 1 tool",
+      " ╌ Interrupted 6.2s · 2 steps · 1 tool",
     ]);
     expect(formatTurnTimingLines({ durationMs: 1300, steps: 1, toolCalls: 0, outcome: "error" }, 80, PLAIN_THEME)).toEqual([
-      " ✦ Failed 1.3s",
+      " ╌ Failed 1.3s",
     ]);
   });
 

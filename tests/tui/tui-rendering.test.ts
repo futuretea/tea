@@ -639,8 +639,11 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       expect(rendered.wrappedRows).toEqual([]);
       expect(rendered.rows.length).toBe(lines.length);
       const joined = rendered.rows.join("\n");
-      expect(joined).toContain("17:42:02");
-      expect(joined).toContain("17:42:20");
+      // Start clock, prompt text, end clock, and row-2 tokens all align vertically on column 3
+      expect(rendered.rows[0]?.indexOf("17:42:02")).toBe(3);
+      expect(rendered.rows[1]?.indexOf("Fix Linux libc")).toBe(3);
+      expect(rendered.rows[2]?.indexOf("17:42:20")).toBe(3);
+      expect(rendered.rows[3]?.indexOf("in 1.2k")).toBe(3);
       expect(joined).toContain("17.9s");
       expect(joined).toContain("TTFT 1.2s");
       expect(joined).toContain("in 1.2k");
