@@ -1,5 +1,7 @@
 import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type { PrefixDriftKind } from "./prefix-fingerprint.js";
 
+export type { PrefixDriftKind };
 export type TurnTimingOutcome = "completed" | "aborted" | "error";
 
 export interface TurnUsageBreakdown {
@@ -20,6 +22,7 @@ export interface TeaTurnTimingData {
   readonly finishedAt?: number;
   readonly tokensPerSec?: number;
   readonly usage?: TurnUsageBreakdown;
+  readonly prefixDrift?: PrefixDriftKind;
 }
 
 export interface TurnTelemetryTheme {
@@ -195,6 +198,10 @@ function parseTurnUsageBreakdown(raw: unknown): TurnUsageBreakdown | undefined {
   };
 }
 
+function parsePrefixDrift(val: unknown): PrefixDriftKind | undefined {
+  return val === "system" || val === "tools" || val === "system+tools" ? val : undefined;
+}
+
 export function parseTurnTimingData(raw: unknown): TeaTurnTimingData | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const rec = raw as Record<string, unknown>;
@@ -208,6 +215,7 @@ export function parseTurnTimingData(raw: unknown): TeaTurnTimingData | undefined
   const finishedAt = isValidClockTimestamp(rec.finishedAt) ? rec.finishedAt : undefined;
   const tokensPerSec = readPositiveFinite(rec.tokensPerSec);
   const usage = parseTurnUsageBreakdown(rec.usage);
+  const prefixDrift = parsePrefixDrift(rec.prefixDrift);
   return {
     durationMs,
     steps,
@@ -217,6 +225,7 @@ export function parseTurnTimingData(raw: unknown): TeaTurnTimingData | undefined
     ...(finishedAt !== undefined ? { finishedAt } : {}),
     ...(tokensPerSec !== undefined ? { tokensPerSec } : {}),
     ...(usage ? { usage } : {}),
+    ...(prefixDrift ? { prefixDrift } : {}),
   };
 }
 
@@ -306,14 +315,16 @@ function buildDetailLine(data: TeaTurnTimingData, width: number, theme: TurnTele
     data.tokensPerSec !== undefined && data.tokensPerSec > 0
       ? theme.fg("muted", formatTurnRate(data.tokensPerSec))
       : undefined;
-  if (!usage && !rateSeg) return undefined;
+  const driftSeg = data.prefixDrift ? theme.fg("warning", `prefix changed (${data.prefixDrift})`) : undefined;
+  if (!usage && !rateSeg && !driftSeg) return undefined;
 
   const sep = theme.fg("dim", " · ");
   const indent = "   ";
   const maxWidth = Math.max(1, Math.floor(width));
 
   if (!usage) {
-    return clipAnsi(`${indent}${rateSeg}`, maxWidth);
+    const bare = [rateSeg, driftSeg].filter((s): s is string => Boolean(s));
+    return joinFittedSegments(indent, bare, sep, maxWidth);
   }
 
   const inSeg = `${theme.fg("dim", "in ")}${theme.fg("muted", formatCompactTokens(usage.input))}`;
@@ -327,19 +338,17 @@ function buildDetailLine(data: TeaTurnTimingData, width: number, theme: TurnTele
   const costSeg = usage.cost !== undefined && usage.cost > 0 ? theme.fg("muted", formatTurnCost(usage.cost)) : undefined;
 
   // Pick the richest variant whose core segments fit cleanly within width.
-  const fullParts = [inSeg, outWithThink, cacheFull, rateSeg, costSeg].filter((s): s is string => Boolean(s));
-  const fullLine = `${indent}${fullParts.join(sep)}`;
-  if (visibleWidth(fullLine) <= maxWidth) return fullLine;
+  const variants = [
+    [inSeg, outWithThink, cacheFull, rateSeg, costSeg, driftSeg],
+    [inSeg, outWithThink, cacheFull, costSeg, driftSeg],
+    [inSeg, outBase, cacheFull, costSeg, driftSeg],
+  ];
+  for (const variant of variants) {
+    const line = `${indent}${variant.filter((s): s is string => Boolean(s)).join(sep)}`;
+    if (visibleWidth(line) <= maxWidth) return line;
+  }
 
-  const noRateParts = [inSeg, outWithThink, cacheFull, costSeg].filter((s): s is string => Boolean(s));
-  const noRateLine = `${indent}${noRateParts.join(sep)}`;
-  if (visibleWidth(noRateLine) <= maxWidth) return noRateLine;
-
-  const noThinkParts = [inSeg, outBase, cacheFull, costSeg].filter((s): s is string => Boolean(s));
-  const noThinkLine = `${indent}${noThinkParts.join(sep)}`;
-  if (visibleWidth(noThinkLine) <= maxWidth) return noThinkLine;
-
-  const compactSegments = [outBase, cacheShort, costSeg, rateSeg].filter((s): s is string => Boolean(s));
+  const compactSegments = [outBase, cacheShort, costSeg, driftSeg, rateSeg].filter((s): s is string => Boolean(s));
   return joinFittedSegments(`${indent}${inSeg}`, compactSegments, sep, maxWidth);
 }
 

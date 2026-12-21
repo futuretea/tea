@@ -168,6 +168,7 @@ interface MountsRuntimeState {
   cachedIgnoreUserAgentsSkills: boolean;
   cachedDisabledNativeNames: Set<string>;
   cachedYieldedBundledNames: Set<string>;
+  cachedNativeSkillTiers: Map<string, "always" | "manual" | "disabled">;
 }
 
 function refreshMountsState(
@@ -179,6 +180,7 @@ function refreshMountsState(
   const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
   const mounts = resolveExternalMounts(effective.mounts, cwd);
   state.cachedDisabledNativeNames = new Set<string>();
+  state.cachedNativeSkillTiers = new Map<string, "always" | "manual" | "disabled">();
   if (state.lastCwd !== cwd) state.cachedYieldedBundledNames = new Set<string>();
   state.lastCwd = cwd;
   state.cachedEffective = effective;
@@ -201,6 +203,7 @@ function applyMountsToSystemPrompt(
   mounts: ResolvedMounts,
   tierRules: SkillTierRule[],
   cachedDisabledNativeNames: Set<string>,
+  cachedNativeSkillTiers: Map<string, "always" | "manual" | "disabled">,
 ): void {
   const existingContextPaths = new Set(opts.contextFiles.map((f) => normalizePathSafe(f.path)));
   for (const rule of mounts.rules) {
@@ -223,9 +226,12 @@ function applyMountsToSystemPrompt(
     if (seenSkillPaths.has(canonical)) continue;
     seenSkillPaths.add(canonical);
 
-    const tier =
-      mountedByPath.get(canonical) ??
-      evaluateCandidateSkillFile(canonical, skill.name, tierRules, mounts.nameLists).tier;
+    const cacheKey = `${canonical}\0${skill.name}`;
+    let tier = mountedByPath.get(canonical) ?? cachedNativeSkillTiers.get(cacheKey);
+    if (!tier) {
+      tier = evaluateCandidateSkillFile(canonical, skill.name, tierRules, mounts.nameLists).tier;
+      cachedNativeSkillTiers.set(cacheKey, tier);
+    }
     if (tier === "disabled") {
       cachedDisabledNativeNames.add(skill.name);
       continue;
@@ -296,6 +302,7 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
     cachedIgnoreUserAgentsSkills: false,
     cachedDisabledNativeNames: new Set<string>(),
     cachedYieldedBundledNames: new Set<string>(),
+    cachedNativeSkillTiers: new Map<string, "always" | "manual" | "disabled">(),
   };
 
   pi.on("session_start", (_event, ctx) => {
@@ -303,6 +310,10 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
     if (mounts.budget.exceeded && mounts.budget.warning) {
       ctx.ui.notify(mounts.budget.warning, "warning");
     }
+  });
+
+  pi.on("session_compact", (_event, ctx) => {
+    refreshMountsState(state, ctx.cwd, env);
   });
 
   pi.on("resources_discover", (event) => {
@@ -337,7 +348,13 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
       state.cachedMounts && state.lastCwd === ctx.cwd
         ? { mounts: state.cachedMounts, tierRules: state.cachedRules }
         : refreshMountsState(state, ctx.cwd, env);
-    applyMountsToSystemPrompt(event.systemPromptOptions as never, mounts, tierRules, state.cachedDisabledNativeNames);
+    applyMountsToSystemPrompt(
+      event.systemPromptOptions as never,
+      mounts,
+      tierRules,
+      state.cachedDisabledNativeNames,
+      state.cachedNativeSkillTiers,
+    );
   });
 
   pi.on("input", (event, ctx) => handleSkillInputGuard(event.text, ctx, state, env));

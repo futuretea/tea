@@ -31,6 +31,7 @@ import {
   SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
   type SubagentBudget,
   WRITE_SUBAGENT_TOOLS,
+  clampEphemeralCacheRetention,
   createSubagentIsolationSettings,
   isReadonlyToolAllowed,
   resolveSubagentBudget,
@@ -53,6 +54,7 @@ export {
   type SubagentStepRecord,
   type SubagentUsageTotals,
   WRITE_SUBAGENT_TOOLS,
+  clampEphemeralCacheRetention,
   createSubagentIsolationSettings,
   formatSubagentActivity,
   isReadonlyToolAllowed,
@@ -104,10 +106,14 @@ export interface SubagentRequest {
   onDispose?: () => void;
   /** Prior conversation messages seeded into a fresh in-memory session for same-session resume. */
   resumeMessages?: ReadonlyArray<unknown>;
+  /** Prior subagent sessionId reused on resume to preserve provider prompt-cache routing affinity. */
+  resumeSessionId?: string;
 }
 
 export interface SubagentResult {
   status: SubagentRunStatus;
+  /** Internal child sessionId captured in memory for resume affinity (stripped from persisted tool details). */
+  sessionId?: string;
   summary: string;
   turnsUsed: number;
   durationMs: number;
@@ -332,7 +338,7 @@ function wrapAbortAwareStreamFn(
         result: async () => abortedMsg,
       };
     }
-    return baseStreamFn(modelArg, contextArg, optionsArg);
+    return baseStreamFn(modelArg, contextArg, clampEphemeralCacheRetention(optionsArg));
   };
 }
 
@@ -343,8 +349,12 @@ function resolveRunStatus(tracker: SubagentRunTracker, fallback: "completed" | "
   return fallback;
 }
 
-function createSeededSessionManager(cwd: string, resumeMessages: ReadonlyArray<unknown> | undefined): SessionManager {
-  const sessionManager = SessionManager.inMemory(cwd);
+function createSeededSessionManager(
+  cwd: string,
+  resumeMessages: ReadonlyArray<unknown> | undefined,
+  resumeSessionId: string | undefined,
+): SessionManager {
+  const sessionManager = SessionManager.inMemory(cwd, resumeSessionId ? { id: resumeSessionId } : undefined);
   if (resumeMessages) {
     for (const priorMsg of resumeMessages) {
       sessionManager.appendMessage(priorMsg as never);
@@ -389,6 +399,7 @@ function buildSubagentResult(args: {
     toolCalls: tracker?.activityLog.getTotalSteps() ?? 0,
     usage: tracker?.activityLog.getUsage() ?? createEmptySubagentUsage(),
     steps: tracker?.activityLog.getSteps() ?? [],
+    ...(session ? { sessionId: session.sessionManager.getSessionId() } : {}),
     ...(outcome.messages !== undefined ? { messages: outcome.messages } : {}),
     ...(outcome.error !== undefined ? { error: outcome.error } : {}),
   };
@@ -421,7 +432,7 @@ async function initializeSubagentSession(args: {
   });
   await loader.reload();
 
-  const sessionManager = createSeededSessionManager(request.cwd, request.resumeMessages);
+  const sessionManager = createSeededSessionManager(request.cwd, request.resumeMessages, request.resumeSessionId);
   const created = await createAgentSession({
     cwd: request.cwd,
     agentDir: request.agentDir,

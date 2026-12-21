@@ -87,7 +87,24 @@ export function createSubagentIsolationSettings(): SettingsManager {
       skills: [],
       prompts: [],
       themes: [],
+      cacheWarming: "off",
     },
     { projectTrusted: false },
   );
+}
+
+/**
+ * Clamp ephemeral subagent/BTW requests to at most "short" (5m) cache retention
+ * so short-lived child sessions never pay 1h ("long") cache-write surcharges when
+ * PI_CACHE_RETENTION=long is enabled for the main session.
+ */
+export function clampEphemeralCacheRetention(optionsArg: unknown): unknown {
+  if (!optionsArg || typeof optionsArg !== "object") {
+    return { cacheRetention: "short" };
+  }
+  const opts = optionsArg as Record<string, unknown>;
+  if (opts.cacheRetention === "none" || opts.cacheRetention === "short") {
+    return optionsArg;
+  }
+  return { ...opts, cacheRetention: "short" };
 }

@@ -70,10 +70,12 @@ function resolveConfiguredSubagentInput(args: {
       skipped: Array<{ name: string; reason: string }>;
       resumedId?: string;
       resumeMessages?: ReadonlyArray<unknown>;
+      resumeSessionId?: string;
     }
   | { ok: false; errorText: string } {
   let effectiveTask = args.task;
   let resumeMessages: ReadonlyArray<unknown> | undefined;
+  let resumeSessionId: string | undefined;
   let resumedId: string | undefined;
   let resumeCeiling: SubagentCapability | undefined;
 
@@ -82,6 +84,7 @@ function resolveConfiguredSubagentInput(args: {
     if (!resolved.ok) return { ok: false, errorText: `[${args.toolLabel}] ${resolved.error}` };
     resumedId = resolved.entry.id;
     resumeMessages = resolved.entry.messages;
+    resumeSessionId = resolved.entry.sessionId;
     resumeCeiling = resolved.entry.capability;
     effectiveTask = { ...args.task, agent: args.task.agent?.trim() || resolved.entry.agent };
   }
@@ -106,6 +109,7 @@ function resolveConfiguredSubagentInput(args: {
     skipped: prepared.skipped,
     resumedId,
     resumeMessages,
+    resumeSessionId,
   };
 }
 
@@ -126,7 +130,7 @@ async function executeConfiguredSubagent(args: {
   const resolved = resolveConfiguredSubagentInput(args);
   if (!resolved.ok) return { text: resolved.errorText, isError: true };
 
-  const { request, skipped, resumedId, resumeMessages } = resolved;
+  const { request, skipped, resumedId, resumeMessages, resumeSessionId } = resolved;
   const role = request.agentName ?? "subagent";
   const capability = request.capability ?? "readonly";
   const model = formatModelRef(request.model);
@@ -164,7 +168,7 @@ async function executeConfiguredSubagent(args: {
 
   try {
     const modelRuntime = await args.runtimeCache.get(request.agentDir).catch(() => undefined);
-    const rawResult = await runSubagent({ ...request, modelRuntime, resumeMessages, onActivity });
+    const rawResult = await runSubagent({ ...request, modelRuntime, resumeMessages, resumeSessionId, onActivity });
     const publicResult = persistRunHistory(args.historyStore, rawResult, {
       prompt: request.prompt,
       cwd: args.ctx.cwd,
@@ -285,22 +289,18 @@ async function executeParallelReadonlySubagents(args: {
   }
 }
 
-function injectMountedAgentCatalog(
-  systemPromptOptions: { sections?: Record<string, string> } | undefined,
-  ctx: ExtensionContext,
-  loadCachedRuntime: (cwd: string) => ReturnType<typeof loadSubagentRuntimeContext>,
-  completionCache: SubagentCompletionCache,
-): void {
-  const { effective, mounted } = loadCachedRuntime(ctx.cwd);
-  const overrides = readSessionSubagentOverrides(ctx);
-  refreshCompletionCache(completionCache, mounted.agents, ctx.modelRegistry);
-  syncSubagentOverridesStatus(ctx, overrides);
+const AGENTS_UPDATE_MESSAGE_TYPE = "tea-agents-update";
 
-  const effectiveAgents = applyOverridesToMountedAgents(mounted.agents, overrides);
-  const catalog = formatAgentCatalogSection(effectiveAgents, {
-    defaultModel: overrides.defaultModel ?? effective.subagents.defaultModel,
-    defaultEffort: overrides.defaultEffort ?? effective.subagents.defaultEffort,
-  });
+interface AgentCatalogWindowState {
+  committedCatalog: string | null;
+  pendingCatalog: string | null;
+  lastAnnouncedCatalog: string | null;
+}
+
+function applyAgentCatalogSection(
+  systemPromptOptions: { sections?: Record<string, string> } | undefined,
+  catalog: string,
+): void {
   if (!systemPromptOptions) return;
   if (!catalog) {
     if (systemPromptOptions.sections && "tea_agents" in systemPromptOptions.sections) {
@@ -310,6 +310,45 @@ function injectMountedAgentCatalog(
   }
   if (!systemPromptOptions.sections) systemPromptOptions.sections = {};
   systemPromptOptions.sections.tea_agents = catalog;
+}
+
+function injectMountedAgentCatalog(
+  systemPromptOptions: { sections?: Record<string, string> } | undefined,
+  ctx: ExtensionContext,
+  loadCachedRuntime: (cwd: string) => ReturnType<typeof loadSubagentRuntimeContext>,
+  completionCache: SubagentCompletionCache,
+  catalogWindow: AgentCatalogWindowState,
+): { customType: string; content: string; display: false } | undefined {
+  const { effective, mounted } = loadCachedRuntime(ctx.cwd);
+  const overrides = readSessionSubagentOverrides(ctx);
+  refreshCompletionCache(completionCache, mounted.agents, ctx.modelRegistry);
+  syncSubagentOverridesStatus(ctx, overrides);
+
+  const effectiveAgents = applyOverridesToMountedAgents(mounted.agents, overrides);
+  const liveCatalog =
+    formatAgentCatalogSection(effectiveAgents, {
+      defaultModel: overrides.defaultModel ?? effective.subagents.defaultModel,
+      defaultEffort: overrides.defaultEffort ?? effective.subagents.defaultEffort,
+    }) ?? "";
+
+  if (catalogWindow.committedCatalog === null) {
+    catalogWindow.pendingCatalog = liveCatalog;
+    applyAgentCatalogSection(systemPromptOptions, liveCatalog);
+    return undefined;
+  }
+
+  // Keep sections.tea_agents frozen for the active prefix window so mid-session /subagent-model
+  // or config updates do not invalidate prompt caches; deliver changes via an append-only tail note.
+  applyAgentCatalogSection(systemPromptOptions, catalogWindow.committedCatalog);
+  if (liveCatalog === catalogWindow.lastAnnouncedCatalog) return undefined;
+  catalogWindow.lastAnnouncedCatalog = liveCatalog;
+  return {
+    customType: AGENTS_UPDATE_MESSAGE_TYPE,
+    content: liveCatalog
+      ? `[tea-agents-update] Updated subagent catalog/overrides for subsequent subagent calls:\n${liveCatalog}`
+      : "[tea-agents-update] All mounted subagents are currently unavailable.",
+    display: false,
+  };
 }
 
 function registerParallelReadonlySubagentsTool(
@@ -398,6 +437,87 @@ function registerSingleSubagentTool(
   });
 }
 
+function resetAgentCatalogWindow(windowState: AgentCatalogWindowState): void {
+  windowState.committedCatalog = null;
+  windowState.pendingCatalog = null;
+  windowState.lastAnnouncedCatalog = null;
+}
+
+function commitAgentCatalogWindow(windowState: AgentCatalogWindowState, event: unknown): void {
+  if (windowState.committedCatalog !== null || windowState.pendingCatalog === null) return;
+  const messages = (event as { messages?: ReadonlyArray<{ role?: unknown; stopReason?: unknown }> } | undefined)?.messages;
+  const answered =
+    !Array.isArray(messages) ||
+    messages.some((m) => m?.role === "assistant" && m.stopReason !== "error" && m.stopReason !== "aborted");
+  if (!answered) return;
+  windowState.committedCatalog = windowState.pendingCatalog;
+  windowState.lastAnnouncedCatalog = windowState.pendingCatalog;
+}
+
+function registerSubagentLifecycleHooks(args: {
+  pi: ExtensionAPI;
+  activeRuns: Map<string, ActiveSubagentWidgetEntry>;
+  historyStore: SubagentRunHistoryStore;
+  completionCache: SubagentCompletionCache;
+  blink: SubagentBlinkController;
+  runtimeCache: SessionModelRuntimeCache;
+  catalogWindow: AgentCatalogWindowState;
+  resetCachedCatalog: () => void;
+  loadSessionCatalogRuntime: (cwd: string, forceRefresh?: boolean) => ReturnType<typeof loadSubagentRuntimeContext>;
+}): void {
+  const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime } = args;
+
+  pi.on("session_start", (_event, ctx) => {
+    blink.stop();
+    activeRuns.clear();
+    historyStore.clear();
+    runtimeCache.clear();
+    resetCachedCatalog();
+    resetAgentCatalogWindow(catalogWindow);
+    attachAgentAutocompleteProvider(ctx, completionCache);
+    syncActiveSubagentsWidget(ctx, activeRuns);
+    refreshCompletionCache(completionCache, loadSessionCatalogRuntime(ctx.cwd, true).mounted.agents, ctx.modelRegistry);
+    syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
+    resetAgentCatalogWindow(catalogWindow);
+    syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
+  });
+
+  pi.on("session_compact", () => resetAgentCatalogWindow(catalogWindow));
+
+  pi.on("before_agent_start", (event, ctx) => {
+    const updateMessage = injectMountedAgentCatalog(
+      event.systemPromptOptions,
+      ctx,
+      loadSessionCatalogRuntime,
+      completionCache,
+      catalogWindow,
+    );
+    return updateMessage ? { message: updateMessage } : undefined;
+  });
+
+  pi.on("agent_end", (event) => {
+    blink.stop();
+    commitAgentCatalogWindow(catalogWindow, event);
+  });
+
+  pi.on("session_shutdown", (_event, ctx) => {
+    blink.stop();
+    activeRuns.clear();
+    historyStore.clear();
+    runtimeCache.clear();
+    resetCachedCatalog();
+    resetAgentCatalogWindow(catalogWindow);
+    cleanupSpilledOutputs();
+    completionCache.roles = [];
+    completionCache.models = [];
+    syncActiveSubagentsWidget(ctx, activeRuns);
+    syncSubagentOverridesStatus(ctx, createEmptySessionOverrides());
+  });
+}
+
 export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   const activeRuns = new Map<string, ActiveSubagentWidgetEntry>();
   const historyStore = new SubagentRunHistoryStore();
@@ -405,6 +525,7 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
   const blink = createSubagentBlinkController();
   const runtimeCache = new SessionModelRuntimeCache();
   let cachedCatalog: { cwd: string; runtime: ReturnType<typeof loadSubagentRuntimeContext> } | null = null;
+  const catalogWindow: AgentCatalogWindowState = { committedCatalog: null, pendingCatalog: null, lastAnnouncedCatalog: null };
   const loadRuntime = (cwd: string) => loadSubagentRuntimeContext(cwd, env);
   const loadSessionCatalogRuntime = (cwd: string, forceRefresh = false) => {
     const teaHome = resolveTeaHome(env);
@@ -417,40 +538,16 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
     return runtime;
   };
 
-  pi.on("session_start", (_event, ctx) => {
-    blink.stop();
-    activeRuns.clear();
-    historyStore.clear();
-    runtimeCache.clear();
-    cachedCatalog = null;
-    attachAgentAutocompleteProvider(ctx, completionCache);
-    syncActiveSubagentsWidget(ctx, activeRuns);
-    refreshCompletionCache(completionCache, loadSessionCatalogRuntime(ctx.cwd, true).mounted.agents, ctx.modelRegistry);
-    syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
-  });
-
-  pi.on("session_tree", (_event, ctx) => {
-    syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
-  });
-
-  pi.on("before_agent_start", (event, ctx) => {
-    injectMountedAgentCatalog(event.systemPromptOptions, ctx, loadSessionCatalogRuntime, completionCache);
-    return undefined;
-  });
-
-  pi.on("agent_end", () => blink.stop());
-
-  pi.on("session_shutdown", (_event, ctx) => {
-    blink.stop();
-    activeRuns.clear();
-    historyStore.clear();
-    runtimeCache.clear();
-    cachedCatalog = null;
-    cleanupSpilledOutputs();
-    completionCache.roles = [];
-    completionCache.models = [];
-    syncActiveSubagentsWidget(ctx, activeRuns);
-    syncSubagentOverridesStatus(ctx, createEmptySessionOverrides());
+  registerSubagentLifecycleHooks({
+    pi,
+    activeRuns,
+    historyStore,
+    completionCache,
+    blink,
+    runtimeCache,
+    catalogWindow,
+    resetCachedCatalog: () => { cachedCatalog = null; },
+    loadSessionCatalogRuntime,
   });
 
   registerSingleSubagentTool(pi, env, activeRuns, historyStore, blink, runtimeCache);

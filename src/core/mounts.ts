@@ -200,7 +200,7 @@ function collectSkillFiles(dir: string, out: string[], visitedRealDirs: Set<stri
 
   let entries;
   try {
-    entries = readdirSync(realDir, { withFileTypes: true });
+    entries = readdirSync(realDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
   } catch {
     return;
   }

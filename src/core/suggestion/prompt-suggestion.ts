@@ -241,11 +241,16 @@ export function buildRecentConversationPromptFromEntries(
 
   const transcript = renderTranscriptWithinBudget(turns);
   const skillsBlock = formatAvailableSkillsBlock(options?.availableSkills);
+  const instruction = skillsBlock
+    ? `${PROMPT_SUGGESTION_INSTRUCTION} ${PROMPT_SUGGESTION_SKILL_INSTRUCTION}`
+    : PROMPT_SUGGESTION_INSTRUCTION;
+  // Place static instructions and skill catalog ahead of the rolling transcript window
+  // so providers with implicit prefix caching can reuse the static prefix.
   const parts = [
     PREAMBLE,
-    `<conversation>\n${transcript}\n</conversation>`,
+    instruction,
     ...(skillsBlock ? [skillsBlock] : []),
-    skillsBlock ? `${PROMPT_SUGGESTION_INSTRUCTION} ${PROMPT_SUGGESTION_SKILL_INSTRUCTION}` : PROMPT_SUGGESTION_INSTRUCTION,
+    `<conversation>\n${transcript}\n</conversation>`,
   ];
   return { hasContext: true, prompt: parts.join("\n\n"), latestUserText };
 }
@@ -329,8 +334,13 @@ export function resolvePromptSuggestionModel<TModel extends SubagentModelDescrip
 export function buildPromptSuggestionStreamOptions(
   model: { readonly reasoning?: boolean },
   signal: AbortSignal,
-): { readonly maxRetries: 0; readonly signal: AbortSignal; readonly reasoning?: "minimal" } {
+): {
+  readonly maxRetries: 0;
+  readonly signal: AbortSignal;
+  readonly cacheRetention: "none";
+  readonly reasoning?: "minimal";
+} {
   return model.reasoning
-    ? { maxRetries: 0, signal, reasoning: "minimal" }
-    : { maxRetries: 0, signal };
+    ? { maxRetries: 0, signal, cacheRetention: "none", reasoning: "minimal" }
+    : { maxRetries: 0, signal, cacheRetention: "none" };
 }

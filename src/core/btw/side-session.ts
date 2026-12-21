@@ -19,6 +19,7 @@ import {
   READONLY_SUBAGENT_TOOLS,
   SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
   WRITE_SUBAGENT_TOOLS,
+  clampEphemeralCacheRetention,
   createSubagentIsolationSettings,
 } from "../subagent-policy.js";
 
@@ -147,13 +148,29 @@ function evaluateBtwToolBlock(args: {
   return null;
 }
 
+const BTW_BOUNDARY_MESSAGE_TYPE = "tea-btw-boundary";
+
 function createBtwGuardExtension(options: {
   cwd: string;
   mode: BtwThreadMode;
+  modeNote: string;
+  hasParentSystemPrefix: boolean;
   allowedTools: ReadonlySet<string>;
   getPolicy: () => BtwGuardPolicy;
 }): (pi: ExtensionAPI) => void {
   return (pi: ExtensionAPI) => {
+    let boundaryInjected = false;
+    pi.on("before_agent_start", () => {
+      if (!options.hasParentSystemPrefix || boundaryInjected) return undefined;
+      boundaryInjected = true;
+      return {
+        message: {
+          customType: BTW_BOUNDARY_MESSAGE_TYPE,
+          content: `[tea-btw]\n${BTW_SYSTEM_PROMPT}\n${options.modeNote}`,
+          display: false,
+        },
+      };
+    });
     pi.on("tool_call", (event) => {
       const reason = evaluateBtwToolBlock({
         toolName: event.toolName,
@@ -168,23 +185,58 @@ function createBtwGuardExtension(options: {
   };
 }
 
+interface SeededBtwSession {
+  readonly sessionManager: SessionManager;
+  readonly parentSystemMessageCount: number;
+}
+
 function buildSeededBtwSessionManager(
   cwd: string,
   mode: BtwThreadMode,
   mainEntries?: ReadonlyArray<unknown>,
   mainLeafId?: string | null,
-): SessionManager {
+): SeededBtwSession {
   const sm = SessionManager.inMemory(cwd);
-  if (mode === "tangent" || !mainEntries || mainEntries.length === 0) return sm;
+  if (mode === "tangent" || !mainEntries || mainEntries.length === 0) {
+    return { sessionManager: sm, parentSystemMessageCount: 0 };
+  }
   try {
     const built = buildSessionContext(mainEntries as never, mainLeafId ?? null);
+    let parentSystemMessageCount = 0;
     for (const msg of built.messages) {
+      if ((msg as { role?: unknown }).role === "system") parentSystemMessageCount += 1;
       sm.appendMessage(msg as never);
     }
-    return sm;
+    const startsWithSystem = (built.messages[0] as { role?: unknown } | undefined)?.role === "system";
+    return { sessionManager: sm, parentSystemMessageCount: startsWithSystem ? parentSystemMessageCount : 0 };
   } catch {
-    return sm;
+    return { sessionManager: sm, parentSystemMessageCount: 0 };
   }
+}
+
+function wrapBtwStreamFn(
+  baseStreamFn: (...args: unknown[]) => unknown,
+  parentSystemMessageCount: number,
+): (...args: unknown[]) => unknown {
+  return (modelArg: unknown, contextArg: unknown, optionsArg?: unknown) => {
+    const clampedOptions = clampEphemeralCacheRetention(optionsArg);
+    if (parentSystemMessageCount <= 0 || !contextArg || typeof contextArg !== "object") {
+      return baseStreamFn(modelArg, contextArg, clampedOptions);
+    }
+    const ctxObj = contextArg as { messages?: unknown };
+    if (!Array.isArray(ctxObj.messages)) {
+      return baseStreamFn(modelArg, contextArg, clampedOptions);
+    }
+    // Preserve parent leading system message(s) (sections + tools) verbatim and drop child-synthesized
+    // system diffs so providers hit the parent prompt cache instead of rewriting token 0.
+    let seenSystem = 0;
+    const preservedMessages = ctxObj.messages.filter((msg) => {
+      if (!msg || typeof msg !== "object" || (msg as { role?: unknown }).role !== "system") return true;
+      seenSystem += 1;
+      return seenSystem <= parentSystemMessageCount;
+    });
+    return baseStreamFn(modelArg, { ...ctxObj, messages: preservedMessages }, clampedOptions);
+  };
 }
 
 function resolveBtwToolLists(mode: BtwThreadMode): { tools: string[]; excludeTools: string[] } {
@@ -432,6 +484,9 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
         ? "Mode: contextless tangent (/btw:tangent)."
         : "Mode: contextual side conversation (/btw).";
 
+  const seeded = buildSeededBtwSessionManager(options.cwd, options.mode, options.mainEntries, options.mainLeafId);
+  const hasParentSystemPrefix = seeded.parentSystemMessageCount > 0;
+
   const loader = new DefaultResourceLoader({
     cwd: options.cwd,
     agentDir: options.agentDir,
@@ -442,12 +497,20 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
     noThemes: true,
     noContextFiles: true,
     appendSystemPrompt: [],
-    appendSystemPromptOverride: () => [`${BTW_SYSTEM_PROMPT}\n${modeNote}`],
-    extensionFactories: [createBtwGuardExtension({ cwd: options.cwd, mode: options.mode, allowedTools, getPolicy })],
+    appendSystemPromptOverride: () => (hasParentSystemPrefix ? [] : [`${BTW_SYSTEM_PROMPT}\n${modeNote}`]),
+    extensionFactories: [
+      createBtwGuardExtension({
+        cwd: options.cwd,
+        mode: options.mode,
+        modeNote,
+        hasParentSystemPrefix,
+        allowedTools,
+        getPolicy,
+      }),
+    ],
   });
   await loader.reload();
 
-  const sessionManager = buildSeededBtwSessionManager(options.cwd, options.mode, options.mainEntries, options.mainLeafId);
   const created = await createAgentSession({
     cwd: options.cwd,
     agentDir: options.agentDir,
@@ -457,12 +520,14 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
     tools,
     excludeTools,
     resourceLoader: loader,
-    sessionManager,
+    sessionManager: seeded.sessionManager,
     settingsManager,
   });
-  if (options.streamFn) {
-    (created.session.agent as unknown as { streamFunction: (...a: unknown[]) => unknown }).streamFunction = options.streamFn;
-  }
+  const agentWithStream = created.session.agent as unknown as { streamFunction: (...a: unknown[]) => unknown };
+  agentWithStream.streamFunction = wrapBtwStreamFn(
+    options.streamFn ?? agentWithStream.streamFunction,
+    seeded.parentSystemMessageCount,
+  );
 
   return buildBtwSessionHandle(created.session, options.mode, options.onEvent, options.onUsage);
 }

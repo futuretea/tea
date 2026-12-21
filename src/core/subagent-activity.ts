@@ -23,6 +23,7 @@ export interface SubagentRunHistoryEntry {
   mutated: boolean;
   resumedCount: number;
   completedAt: number;
+  sessionId?: string;
   messages: unknown[];
 }
 
@@ -322,7 +323,7 @@ export function extractResumableMessages(rawMessages: ReadonlyArray<unknown>): u
   for (const raw of rawMessages) {
     if (!raw || typeof raw !== "object") continue;
     const role = (raw as { role?: unknown }).role;
-    if (role === "user" || role === "assistant" || role === "toolResult") {
+    if (role === "system" || role === "user" || role === "assistant" || role === "toolResult") {
       valid.push(raw);
     }
   }
@@ -394,6 +395,9 @@ export class SubagentRunHistoryStore {
     existing.mutated = existing.mutated || patch.mutated;
     existing.resumedCount += 1;
     existing.completedAt = patch.completedAt;
+    if (patch.sessionId) {
+      existing.sessionId = patch.sessionId;
+    }
     if (patch.messages.length > 0) {
       existing.messages = [...patch.messages];
     }

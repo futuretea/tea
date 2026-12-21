@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { clipRedactedPreview } from "../core/subagent-activity.js";
 import { makeCachedLinesComponent } from "../core/subagent-render.js";
+import { PrefixStabilityMonitor } from "../core/tui/prefix-fingerprint.js";
 import {
   type TeaTurnTimingData,
   type TurnTelemetryTheme,
@@ -48,6 +49,7 @@ export interface WorkingStatusSnapshot {
 interface WorkingControllerState {
   phase: WorkingPhase;
   readonly telemetry: TurnTelemetryTracker;
+  readonly prefixMonitor: PrefixStabilityMonitor;
   activeTools: Map<string, string>;
   activeCtx: ExtensionContext | null;
   tickTimer: ReturnType<typeof setInterval> | null;
@@ -208,11 +210,13 @@ function recordTurnTiming(
   ctx: ExtensionContext,
   now: () => number,
 ): void {
-  if (!state.telemetry.isActive() || !ctx.hasUI) return;
   const messages = (event as { messages?: unknown } | undefined)?.messages;
-  const timingData = state.telemetry.finish(now(), detectTurnOutcome(messages), messages);
+  const outcome = detectTurnOutcome(messages);
+  const prefixDrift = state.prefixMonitor.commitTurnEnd(outcome === "completed");
+  if (!state.telemetry.isActive() || !ctx.hasUI) return;
+  const timingData = state.telemetry.finish(now(), outcome, messages);
   if (!timingData) return;
-  pi.appendEntry(TURN_TIMING_ENTRY_TYPE, timingData);
+  pi.appendEntry(TURN_TIMING_ENTRY_TYPE, prefixDrift ? { ...timingData, prefixDrift } : timingData);
 }
 
 function handleWorkingMessageUpdate(
@@ -236,10 +240,16 @@ function handleWorkingMessageUpdate(
   }
 }
 
+function resetSessionWorkingState(state: WorkingControllerState, ctx: ExtensionContext | null, now: () => number): void {
+  state.prefixMonitor.reset();
+  resetWorkingState(state, ctx, now);
+}
+
 export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => number = () => Date.now()): void {
   const state: WorkingControllerState = {
     phase: "idle",
     telemetry: new TurnTelemetryTracker(),
+    prefixMonitor: new PrefixStabilityMonitor(),
     activeTools: new Map<string, string>(),
     activeCtx: null,
     tickTimer: null,
@@ -247,8 +257,18 @@ export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => numb
   };
 
   registerTurnTimingRenderer(pi);
-  pi.on("session_start", (_event, ctx) => resetWorkingState(state, ctx, now));
-  pi.on("session_shutdown", (_event, ctx) => resetWorkingState(state, ctx, now));
+  pi.on("session_start", (_event, ctx) => resetSessionWorkingState(state, ctx, now));
+  pi.on("session_tree", () => state.prefixMonitor.reset());
+  pi.on("session_compact", () => state.prefixMonitor.reset());
+  pi.on("session_shutdown", (_event, ctx) => resetSessionWorkingState(state, ctx, now));
+
+  pi.on("before_agent_start", (event, ctx) => {
+    const model = ctx.model as { provider?: unknown; id?: unknown } | undefined;
+    const modelKey =
+      typeof model?.provider === "string" && typeof model?.id === "string" ? `${model.provider}/${model.id}` : undefined;
+    state.prefixMonitor.observeBeforeTurn({ modelKey, systemPromptOptions: event.systemPromptOptions });
+    return undefined;
+  });
 
   pi.on("agent_start", (_event, ctx) => {
     state.activeCtx = ctx;

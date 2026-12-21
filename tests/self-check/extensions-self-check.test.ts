@@ -404,7 +404,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const harness = createMockExtensionHarness(env);
     const ctx = harness.makeCtx(repo, { hasUI: false });
 
-    // S4: /readonly on blocks edit & mutating bash, updates status bar, and injects structured tea_readonly section
+    // S4: /readonly on blocks edit & mutating bash, updates status bar, and delivers append-only tail notice without mutating systemPromptOptions.sections
     await harness.runCommand("readonly", "on", ctx);
     expect(harness.statuses.get("tea-readonly")).toBe("[READONLY]");
     const readonlySections: Record<string, string> = {};
@@ -419,7 +419,29 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       ctx,
     );
     expect(roBeforeStart.every((r) => !(r as { systemPrompt?: string } | undefined)?.systemPrompt)).toBe(true);
-    expect(readonlySections.tea_readonly).toContain("[tea-readonly]");
+    expect(readonlySections.tea_readonly).toBeUndefined();
+    const roOnNotice = roBeforeStart
+      .map((r) => (r as { message?: { customType?: string; content?: string; display?: boolean } } | undefined)?.message)
+      .find((m) => m?.customType === "tea-readonly-notice");
+    expect(roOnNotice?.display).toBe(false);
+    expect(roOnNotice?.content).toContain("[tea-readonly]");
+
+    // Consecutive readonly turn emits no duplicate notice and keeps sections untouched
+    const roRepeatStart = await harness.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "inspect again",
+        systemPrompt: "BASE",
+        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [], sections: readonlySections },
+      } as unknown as BeforeAgentStartEvent,
+      ctx,
+    );
+    expect(
+      roRepeatStart
+        .map((r) => (r as { message?: { customType?: string } } | undefined)?.message)
+        .find((m) => m?.customType === "tea-readonly-notice"),
+    ).toBeUndefined();
 
     const editBlocked = await harness.emit(
       "tool_call",
@@ -435,10 +457,10 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     );
     expect(redirectBlocked.some((r) => (r as { block?: boolean } | undefined)?.block === true)).toBe(true);
 
-    // Turn off read-only mode; status bar & prompt section clear, and git commit without /git-allow still blocked
+    // Turn off read-only mode; status bar clears, append-only OFF notice fires once, and sections remain untouched
     await harness.runCommand("readonly", "off", ctx);
     expect(harness.statuses.has("tea-readonly")).toBe(false);
-    await harness.emit(
+    const roOffStart = await harness.emit(
       "before_agent_start",
       {
         type: "before_agent_start",
@@ -449,6 +471,11 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       ctx,
     );
     expect(readonlySections.tea_readonly).toBeUndefined();
+    const roOffNotice = roOffStart
+      .map((r) => (r as { message?: { customType?: string; content?: string; display?: boolean } } | undefined)?.message)
+      .find((m) => m?.customType === "tea-readonly-notice");
+    expect(roOffNotice?.display).toBe(false);
+    expect(roOffNotice?.content).toContain("now OFF");
 
     // Bare /readonly toggles on then off, and legacy "tea-plan-mode" entry restores on session_start
     await harness.runCommand("readonly", "", ctx);

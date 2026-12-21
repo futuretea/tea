@@ -237,10 +237,11 @@ export function persistRunHistory(
     steps: result.steps ?? [],
     mutated: result.mutated,
     completedAt: Date.now(),
+    ...(result.sessionId ? { sessionId: result.sessionId } : {}),
     messages: [...(result.messages ?? [])],
   };
 
-  const { messages: _omitted, ...publicResult } = result;
+  const { messages: _omitted, sessionId: _omittedSessionId, ...publicResult } = result;
   if (meta.resumedId) {
     const updated = historyStore.updateResumed(meta.resumedId, recordPayload);
     return {

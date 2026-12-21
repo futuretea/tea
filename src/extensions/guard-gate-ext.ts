@@ -21,12 +21,15 @@ import { findLatestBranchCustomEntryData } from "./session/branch-state.js";
 import { readSessionActiveWorkflowRunPaths } from "./workflow/active-run-state.js";
 
 const READONLY_MODE_ENTRY_TYPE = "tea-readonly-mode";
+const READONLY_NOTICE_MESSAGE_TYPE = "tea-readonly-notice";
 const LEGACY_PLAN_MODE_ENTRY_TYPE = "tea-plan-mode";
 const READONLY_STATUS_KEY = "tea-readonly";
 const GIT_ALLOW_STATUS_KEY = "tea-git-allow";
 const GATE_BYPASS_STATUS_KEY = "tea-gate-bypass";
 const READONLY_PROMPT_NOTICE =
   "[tea-readonly] Session read-only guardrail mode is ON. Do not attempt file edits, writes, or mutating shell commands; the user can run /readonly off when ready to edit.";
+const READONLY_OFF_PROMPT_NOTICE =
+  "[tea-readonly] Session read-only guardrail mode is now OFF. File edits, writes, and workspace mutations are permitted again (subject to normal guardrails).";
 const SUBAGENT_MUTATION_TOOLS = new Set(["subagent", "parallel_readonly_subagents", "workflow_step"]);
 const GATE_AUDIT_ENTRY_TYPE = "tea-gate-audit";
 const MAX_CONSECUTIVE_SAME_SUMMARY = 2;
@@ -46,20 +49,59 @@ function isEffectiveReadonlyActive(sessionEnabled: boolean, cwd: string, env: No
   return effective.guardrails.readonly;
 }
 
-function syncReadonlyUiAndPrompt(
-  ctx: ExtensionContext,
-  active: boolean,
-  systemPromptOptions?: { sections?: Record<string, string> },
-): void {
+function syncReadonlyUiStatus(ctx: ExtensionContext, active: boolean): void {
   const uiWithStatus = ctx.ui as { setStatus?: (key: string, text: string | undefined) => void };
   uiWithStatus.setStatus?.(READONLY_STATUS_KEY, active ? "[READONLY]" : undefined);
-  if (!systemPromptOptions) return;
-  if (active) {
-    if (!systemPromptOptions.sections) systemPromptOptions.sections = {};
-    systemPromptOptions.sections.tea_readonly = READONLY_PROMPT_NOTICE;
-  } else if (systemPromptOptions.sections && "tea_readonly" in systemPromptOptions.sections) {
-    delete systemPromptOptions.sections.tea_readonly;
+}
+
+function restoreLastAnnouncedReadonly(ctx: ExtensionContext): boolean | null {
+  const sm = ctx.sessionManager as {
+    buildContextEntries?: () => ReadonlyArray<{ type?: unknown; customType?: unknown; details?: { enabled?: unknown } }>;
+    getBranch?: () => ReadonlyArray<{ type?: unknown; customType?: unknown; details?: { enabled?: unknown } }>;
+    getEntries?: () => ReadonlyArray<{ type?: unknown; customType?: unknown; details?: { enabled?: unknown } }>;
+  };
+  const entries =
+    typeof sm?.buildContextEntries === "function"
+      ? sm.buildContextEntries()
+      : typeof sm?.getBranch === "function"
+        ? sm.getBranch()
+        : sm?.getEntries?.() ?? [];
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (entry?.type === "custom_message" && entry.customType === READONLY_NOTICE_MESSAGE_TYPE) {
+      if (typeof entry.details?.enabled === "boolean") return entry.details.enabled;
+    }
   }
+  return null;
+}
+
+function buildReadonlyTransitionMessage(
+  active: boolean,
+  lastAnnounced: boolean | null,
+): { nextAnnounced: boolean | null; message?: { customType: string; content: string; display: false; details: { enabled: boolean } } } {
+  if (active && lastAnnounced !== true) {
+    return {
+      nextAnnounced: true,
+      message: {
+        customType: READONLY_NOTICE_MESSAGE_TYPE,
+        content: READONLY_PROMPT_NOTICE,
+        display: false,
+        details: { enabled: true },
+      },
+    };
+  }
+  if (!active && lastAnnounced === true) {
+    return {
+      nextAnnounced: false,
+      message: {
+        customType: READONLY_NOTICE_MESSAGE_TYPE,
+        content: READONLY_OFF_PROMPT_NOTICE,
+        display: false,
+        details: { enabled: false },
+      },
+    };
+  }
+  return { nextAnnounced: lastAnnounced };
 }
 
 function syncGuardTokenStatus(ctx: ExtensionContext, state: GuardGateRuntimeState): void {
@@ -164,7 +206,7 @@ function applyReadonlyCommand(
   const sub = args.trim().toLowerCase();
   const currentlyActive = isEffectiveReadonlyActive(current, ctx.cwd, env);
   if (sub === "status") {
-    syncReadonlyUiAndPrompt(ctx, currentlyActive);
+    syncReadonlyUiStatus(ctx, currentlyActive);
     ctx.ui.notify(`Read-only guardrail mode is currently ${currentlyActive ? "ON" : "OFF"}.`, "info");
     return current;
   }
@@ -175,7 +217,7 @@ function applyReadonlyCommand(
   const next = sub === "on" ? true : sub === "off" ? false : !currentlyActive;
   pi.appendEntry(READONLY_MODE_ENTRY_TYPE, { enabled: next });
   const active = isEffectiveReadonlyActive(next, ctx.cwd, env);
-  syncReadonlyUiAndPrompt(ctx, active);
+  syncReadonlyUiStatus(ctx, active);
   const message =
     !next && active
       ? "Session read-only toggle cleared, but guardrails.readonly config keeps read-only mode ON."
@@ -442,6 +484,56 @@ function registerGuardGateCommands(
   });
 }
 
+function registerGuardSessionLifecycle(
+  pi: ExtensionAPI,
+  state: GuardGateRuntimeState,
+  env: NodeJS.ProcessEnv,
+): void {
+  let lastAnnouncedReadonly: boolean | null = null;
+
+  pi.on("session_start", (_event, ctx) => {
+    state.readonlyModeEnabled = restoreReadonlyMode(ctx);
+    lastAnnouncedReadonly = restoreLastAnnouncedReadonly(ctx);
+    resetRunTracking(state);
+    resetSessionAuthState(state);
+    state.optionalGuards.readLedger.clear();
+    state.optionalGuards.runawayGuard.reset();
+    syncReadonlyUiStatus(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env));
+    syncGuardTokenStatus(ctx, state);
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
+    state.readonlyModeEnabled = restoreReadonlyMode(ctx);
+    lastAnnouncedReadonly = restoreLastAnnouncedReadonly(ctx);
+    syncReadonlyUiStatus(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env));
+  });
+
+  pi.on("session_compact", (_event, ctx) => {
+    lastAnnouncedReadonly = restoreLastAnnouncedReadonly(ctx);
+  });
+
+  pi.on("session_shutdown", (_event, ctx) => {
+    lastAnnouncedReadonly = null;
+    resetRunTracking(state);
+    resetSessionAuthState(state);
+    state.optionalGuards.readLedger.clear();
+    state.optionalGuards.runawayGuard.reset();
+    syncGuardTokenStatus(ctx, state);
+  });
+
+  pi.on("before_agent_start", (_event, ctx) => {
+    resetTurnCounters(state);
+    state.optionalGuards.runawayGuard.reset();
+    const active = isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env);
+    syncReadonlyUiStatus(ctx, active);
+    // Deliver /readonly transitions via an append-only tail custom message instead of mutating
+    // systemPromptOptions.sections so prompt caches survive toggling across all model providers.
+    const transition = buildReadonlyTransitionMessage(active, lastAnnouncedReadonly);
+    lastAnnouncedReadonly = transition.nextAnnounced;
+    return transition.message ? { message: transition.message } : undefined;
+  });
+}
+
 export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   const state: GuardGateRuntimeState = {
     readonlyModeEnabled: false,
@@ -456,35 +548,7 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
     optionalGuards: createOptionalGuardsState(),
   };
 
-  pi.on("session_start", (_event, ctx) => {
-    state.readonlyModeEnabled = restoreReadonlyMode(ctx);
-    resetRunTracking(state);
-    resetSessionAuthState(state);
-    state.optionalGuards.readLedger.clear();
-    state.optionalGuards.runawayGuard.reset();
-    syncReadonlyUiAndPrompt(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env));
-    syncGuardTokenStatus(ctx, state);
-  });
-
-  pi.on("session_tree", (_event, ctx) => {
-    state.readonlyModeEnabled = restoreReadonlyMode(ctx);
-    syncReadonlyUiAndPrompt(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env));
-  });
-
-  pi.on("session_shutdown", (_event, ctx) => {
-    resetRunTracking(state);
-    resetSessionAuthState(state);
-    state.optionalGuards.readLedger.clear();
-    state.optionalGuards.runawayGuard.reset();
-    syncGuardTokenStatus(ctx, state);
-  });
-
-  pi.on("before_agent_start", (event, ctx) => {
-    resetTurnCounters(state);
-    state.optionalGuards.runawayGuard.reset();
-    syncReadonlyUiAndPrompt(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env), event.systemPromptOptions);
-    return undefined;
-  });
+  registerGuardSessionLifecycle(pi, state, env);
 
   pi.on("agent_settled", (event) => {
     const aborted = Boolean((event as { aborted?: unknown } | undefined)?.aborted);
