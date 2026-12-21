@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -643,15 +643,21 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     expect(tailRendered).toContain("LIVE");
     expect(tailRendered).toContain("Streaming step 20 tail...");
 
-    // 2) In-place 'm' model selection via nested ctx.ui.select keeps dashboard open and persists override
+    // 2) In-place 'm' and 'e' selections via nested ctx.ui.select prompt whether to stay session-only or save to config
+    const dashboardTeaHome = makeTempDir("tea-sub-dash-save-");
     const appended: Array<{ customType: string; data: unknown }> = [];
     const pi = {
       appendEntry(customType: string, data: unknown) {
         appended.push({ customType, data });
       },
     } as unknown as ExtensionAPI;
-    let selectTitle = "";
-    let selectOptions: string[] = [];
+    const selectHistory: Array<{ title: string; options: string[] }> = [];
+    const selectAnswers = [
+      "anthropic/claude-sonnet-4",
+      "Current session only",
+      "high",
+      "Save to tea.local.json (local override)",
+    ];
     let closedCount = 0;
     const inPlaceCtx = {
       hasUI: true,
@@ -672,21 +678,23 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
         setStatus() {},
         setEditorText() {},
         async select(title: string, options: string[], opts?: { signal?: AbortSignal }) {
-          selectTitle = title;
-          selectOptions = options;
+          selectHistory.push({ title, options });
           expect(opts?.signal).toBeInstanceOf(AbortSignal);
-          return "anthropic/claude-sonnet-4";
+          return selectAnswers.shift();
         },
         async custom<T>(factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => TeaSubagentDashboard): Promise<T> {
           return await new Promise<T>((resolve) => {
             const panel = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => { closedCount += 1; resolve(val); });
             panel.handleInput("2"); // Agents tab
             panel.handleInput("j"); // @code-reviewer
-            panel.handleInput("m"); // triggers in-place select without closing panel
+            panel.handleInput("m"); // triggers in-place model picker + save-where prompt
+            setTimeout(() => {
+              panel.handleInput("e"); // triggers in-place effort picker + save-where prompt
+            }, 25);
             setTimeout(() => {
               expect(closedCount).toBe(0);
-              panel.handleInput("q"); // close after verifying in-place update
-            }, 15);
+              panel.handleInput("q"); // close after verifying both in-place updates
+            }, 60);
           });
         },
       },
@@ -695,14 +703,25 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     await openSubagentDashboard({
       pi,
       ctx: inPlaceCtx,
+      env: { ...process.env, TEA_HOME: dashboardTeaHome },
       bgManager: new BackgroundSubagentManager(new Map()),
       loadData: () => makeDashboardFixture(),
     });
-    expect(selectTitle).toContain("@code-reviewer");
-    expect(selectOptions).toContain("anthropic/claude-sonnet-4");
+    expect(selectHistory.map((s) => s.title)).toEqual([
+      "Select model for @code-reviewer",
+      "Where should this change apply?",
+      "Select effort for @code-reviewer",
+      "Where should this change apply?",
+    ]);
+    expect(selectHistory[0]?.options).toContain("anthropic/claude-sonnet-4");
     expect(appended.some((e) => e.customType === "tea-subagent-overrides")).toBe(true);
-    const lastOverride = appended.at(-1)?.data as { profiles?: Record<string, { model?: string }> };
+    const lastOverride = appended.at(-1)?.data as { profiles?: Record<string, { model?: string; effort?: string }> };
     expect(lastOverride.profiles?.["code-reviewer"]?.model).toBe("anthropic/claude-sonnet-4");
+    expect(lastOverride.profiles?.["code-reviewer"]?.effort).toBeUndefined();
+    const savedLocal = JSON.parse(readFileSync(join(dashboardTeaHome, "tea.local.json"), "utf8")) as {
+      subagents?: { profiles?: Record<string, { effort?: string }> };
+    };
+    expect(savedLocal.subagents?.profiles?.["code-reviewer"]?.effort).toBe("high");
 
     // 3) Live completions for bg / stop / resume / history
     const cache = { roles: ["code-reviewer", "research"], models: ["openai/gpt-5"] };

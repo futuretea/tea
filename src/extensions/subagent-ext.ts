@@ -560,7 +560,7 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
         },
         openDashboard: (initialRunId) =>
           openSubagentDashboard({
-            pi, ctx, bgManager, initialRunId, getEpoch: () => sessionEpoch,
+            pi, ctx, bgManager, initialRunId, env, getEpoch: () => sessionEpoch,
             setActiveCloser: (fn) => { closeActiveDashboard = fn; },
             loadData: () => {
               const { effective, mounted } = loadRuntime(ctx.cwd);
