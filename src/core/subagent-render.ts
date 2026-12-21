@@ -3,6 +3,7 @@ import { formatExpandCue } from "./tui/action-hint.js";
 import {
   type SubagentLiveProgress,
   clipRedactedPreview,
+  clipRedactedTailPreview,
   sumSubagentUsageTokens,
 } from "./subagent-activity.js";
 import type {
@@ -166,7 +167,7 @@ function renderStreamingSubagentLines(
     }
   }
   if (progress.preview) {
-    lines.push(...formatWrappedLeafLines(clipRedactedPreview(progress.preview, 160), width, "muted", theme, 2, stepIndent));
+    lines.push(...formatWrappedLeafLines(clipRedactedTailPreview(progress.preview, 160), width, "muted", theme, 2, stepIndent));
   }
   return lines;
 }

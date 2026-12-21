@@ -115,6 +115,13 @@ export function clipRedactedPreview(raw: string, maxChars = 80): string {
   return singleLine.length > maxChars ? `${singleLine.slice(0, maxChars - 3)}...` : singleLine;
 }
 
+export function clipRedactedTailPreview(raw: string, maxChars = 140): string {
+  const singleLine = sanitizeSubagentDisplayText(raw);
+  if (!singleLine) return "";
+  if (scanHighConfidenceSecrets(singleLine).length > 0) return "[redacted secret]";
+  return singleLine.length > maxChars ? `...${singleLine.slice(-(maxChars - 3))}` : singleLine;
+}
+
 export function summarizeSubagentToolInput(toolName: string, rawInput: unknown): string | undefined {
   if (typeof rawInput !== "object" || rawInput === null) return undefined;
   const input = rawInput as Record<string, unknown>;
@@ -137,7 +144,7 @@ export function formatSubagentActivity(event: SubagentActivityEvent): string {
   if (event.kind === "turn_start") return `${prefix} · thinking...`;
   if (event.kind === "usage_update") return `${prefix} · updating usage`;
   if (event.kind === "text_delta") {
-    return event.preview ? `${prefix} · ${clipRedactedPreview(event.preview, 90)}` : `${prefix} · streaming...`;
+    return event.preview ? `${prefix} · ${clipRedactedTailPreview(event.preview, 90)}` : `${prefix} · streaming...`;
   }
   if (event.kind === "tool_blocked") {
     return `${prefix} · blocked ${event.toolName ?? "tool"}${event.detail ? `: ${clipRedactedPreview(event.detail, 90)}` : ""}`;

@@ -24,7 +24,7 @@ import {
   runSubagent,
   summarizeSubagentToolInput,
 } from "../../src/core/subagent-policy.js";
-import { extractResumableMessages } from "../../src/core/subagent-activity.js";
+import { clipRedactedTailPreview, extractResumableMessages } from "../../src/core/subagent-activity.js";
 import { clampOptionalCeiling } from "../../src/extensions/subagent-ui.js";
 
 const tempDirs: string[] = [];
@@ -1162,5 +1162,18 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(resumed.status).toBe("completed");
     expect(sawPriorToolResultOnResume).toBe(true);
     expect(resumed.summary).toContain("Resumed cleanly");
+  });
+
+  it("tails long streaming previews while redacting secrets anywhere in the buffer", () => {
+    const longText = `HEAD_MARKER ${"a".repeat(300)} TAIL_MARKER`;
+    const tail = clipRedactedTailPreview(longText, 40);
+    expect(tail.startsWith("...")).toBe(true);
+    expect(tail).toContain("TAIL_MARKER");
+    expect(tail).not.toContain("HEAD_MARKER");
+    expect(tail.length).toBeLessThanOrEqual(40);
+
+    const fakeToken = ["ghp", "1234567890abcdefghijklmnopqrstuvwxyz1234"].join("_");
+    const secretAtHead = `${fakeToken} ${"x".repeat(300)} TAIL_SAFE`;
+    expect(clipRedactedTailPreview(secretAtHead, 40)).toBe("[redacted secret]");
   });
 });

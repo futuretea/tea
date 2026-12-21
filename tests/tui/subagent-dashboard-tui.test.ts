@@ -580,9 +580,68 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
       const detailVt = await renderInVirtualTerminal(detailLines, { cols, rows: detailLines.length + 2 });
       expect(detailVt.wrappedRows).toEqual([]);
       const rendered = detailVt.rows.join("\n");
-      expect(rendered).toContain("Steps (2):");
+      expect(rendered).toContain("Steps (5):");
+      expect(rendered).toContain("3 earlier step(s) omitted");
       expect(rendered).toContain("Inspecting auth token boundary...");
+      expect(rendered).toContain("LIVE");
     }
+
+    // 1b) Running detail auto-tails new steps/preview, pauses on scroll-up, resumes on End/G, and re-anchors by ID
+    const makeSteps = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        toolName: "read",
+        detail: `src/file-${idx + 1}.ts`,
+        status: idx === count - 1 ? ("running" as const) : ("done" as const),
+      }));
+    const otherRunning = { ...fixture.running[0]!, id: "bg-0", role: "research", toolCalls: 1 };
+    const manyStepsRunning = {
+      ...liveRunning,
+      id: "bg-2",
+      toolCalls: 18,
+      steps: makeSteps(18),
+      preview: "Streaming step 18 tail...",
+    };
+    const tailState = new SubagentDashboardState({
+      ...fixture,
+      running: [otherRunning, manyStepsRunning],
+    });
+    tailState.handleInput("j"); // move to bg-2
+    tailState.handleInput("\r"); // enter detail -> followTail=true by default for running
+    expect(tailState.snapshot.followTail).toBe(true);
+    let tailRendered = renderSubagentDashboard(tailState, 90, ANSI_THEME).join("\n");
+    expect(tailRendered).toContain("LIVE");
+    expect(tailRendered).toContain("src/file-18.ts");
+    expect(tailRendered).toContain("Streaming step 18 tail...");
+    const scrollAt18 = tailState.snapshot.detailScroll;
+    expect(scrollAt18).toBeGreaterThan(0);
+
+    // When bg-0 finishes and bg-2 gets step 19, bg-2 stays anchored and auto-follows to the new bottom
+    tailState.updateData({
+      ...fixture,
+      running: [{ ...manyStepsRunning, toolCalls: 19, steps: makeSteps(19), preview: "Streaming step 19 tail..." }],
+    });
+    expect(tailState.snapshot.selectedRun?.item.id).toBe("bg-2");
+    tailRendered = renderSubagentDashboard(tailState, 90, ANSI_THEME).join("\n");
+    expect(tailRendered).toContain("src/file-19.ts");
+    expect(tailRendered).toContain("Streaming step 19 tail...");
+    expect(tailState.snapshot.detailScroll).toBeGreaterThan(scrollAt18);
+
+    // Scrolling up pauses followTail; new steps do not yank scroll; pressing End/G resumes live tail
+    tailState.handleInput("k");
+    expect(tailState.snapshot.followTail).toBe(false);
+    const pausedScroll = tailState.snapshot.detailScroll;
+    tailState.updateData({
+      ...fixture,
+      running: [{ ...manyStepsRunning, toolCalls: 20, steps: makeSteps(20), preview: "Streaming step 20 tail..." }],
+    });
+    tailRendered = renderSubagentDashboard(tailState, 90, ANSI_THEME).join("\n");
+    expect(tailState.snapshot.detailScroll).toBe(pausedScroll);
+    expect(tailRendered).not.toContain("· LIVE");
+    tailState.handleInput("G");
+    expect(tailState.snapshot.followTail).toBe(true);
+    tailRendered = renderSubagentDashboard(tailState, 90, ANSI_THEME).join("\n");
+    expect(tailRendered).toContain("LIVE");
+    expect(tailRendered).toContain("Streaming step 20 tail...");
 
     // 2) In-place 'm' model selection via nested ctx.ui.select keeps dashboard open and persists override
     const appended: Array<{ customType: string; data: unknown }> = [];

@@ -2,6 +2,7 @@ import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { redactHighConfidenceSecrets } from "../guardrails.js";
 import {
   clipRedactedPreview,
+  clipRedactedTailPreview,
   sanitizeSubagentDisplayText,
   sumSubagentUsageTokens,
 } from "../subagent-activity.js";
@@ -70,7 +71,12 @@ function renderRunRow(row: SubagentDashboardRunRow, focused: boolean, width: num
     const tok = sumSubagentUsageTokens(r.usage);
     const rightParts = [turnTag, `${r.toolCalls}t`, tok > 0 ? formatCompactTokens(tok) : undefined, elapsed].filter(Boolean);
     const right = theme.fg("dim", rightParts.join(" · "));
-    const detail = r.detail ? `  ${theme.fg("muted", clipRedactedPreview(r.detail, 42))}` : "";
+    const clippedDetail = r.detail
+      ? r.preview && r.detail === r.preview
+        ? clipRedactedTailPreview(r.preview, 42)
+        : clipRedactedPreview(r.detail, 42)
+      : "";
+    const detail = clippedDetail ? `  ${theme.fg("muted", clippedDetail)}` : "";
     return clamp(alignRow(`${head}${detail}`, right, width), width);
   }
   const h = row.item;
@@ -195,7 +201,12 @@ function buildRunningDetailLines(
   ];
   const steps = r.steps ?? [];
   if (steps.length > 0) {
-    out.push("", theme.bold(theme.fg("text", `Steps (${steps.length}):`)));
+    const totalStepCount = Math.max(r.toolCalls, steps.length);
+    const omittedCount = Math.max(0, totalStepCount - steps.length);
+    out.push("", theme.bold(theme.fg("text", `Steps (${totalStepCount}):`)));
+    if (omittedCount > 0) {
+      out.push(theme.fg("dim", `  … ${omittedCount} earlier step(s) omitted`));
+    }
     for (const step of steps) out.push(formatDashboardStepLine(step, bodyWidth, theme));
   }
   const cleanPreview = r.preview ? sanitizeDetailLine(r.preview) : "";
@@ -248,11 +259,13 @@ function renderDetailView(state: SubagentDashboardState, width: number, theme: F
     allLines.length > MAX_DETAIL_VIEWPORT_ROWS
       ? ` (${start + 1}-${Math.min(allLines.length, start + MAX_DETAIL_VIEWPORT_ROWS)}/${allLines.length})`
       : "";
-  const lines: string[] = [renderDivider(`Subagent #${row.item.id} · @${row.item.role}${rangeTag}`, width, theme)];
+  const liveTag = row.kind === "running" && state.snapshot.followTail ? " · LIVE" : "";
+  const lines: string[] = [renderDivider(`Subagent #${row.item.id} · @${row.item.role}${rangeTag}${liveTag}`, width, theme)];
   for (const line of visible) lines.push(clamp(`  ${line}`, width));
 
   const hints: ActionHintItem[] = [
     { key: "↑↓/PgUp/PgDn", label: "scroll" },
+    ...(row.kind === "running" ? [{ key: "End", label: "tail" }] : []),
     ...(row.kind === "history" && row.item.messages.length > 0 ? [{ key: "r", label: "resume" }] : []),
     ...(row.kind === "running" ? [{ key: "x", label: "stop" }] : []),
     { key: "Esc", label: "back" },

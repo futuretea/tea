@@ -67,6 +67,7 @@ export interface SubagentDashboardSnapshot {
   readonly runIndex: number;
   readonly agentIndex: number;
   readonly detailScroll: number;
+  readonly followTail: boolean;
   readonly selectedRun: SubagentDashboardRunRow | undefined;
   readonly data: SubagentDashboardData;
 }
@@ -87,6 +88,7 @@ export class SubagentDashboardState {
   private agentIndex = 0;
   private detailScroll = 0;
   private detailMaxScroll = 0;
+  private followTail = false;
 
   constructor(data: SubagentDashboardData, initialRunId?: string) {
     this.data = data;
@@ -97,18 +99,31 @@ export class SubagentDashboardState {
       if (idx >= 0) {
         this.runIndex = idx;
         this.view = "detail";
+        this.followTail = rows[idx]?.kind === "running";
       }
     }
   }
 
+  private isSelectedRunning(): boolean {
+    return this.buildRunRows()[this.runIndex]?.kind === "running";
+  }
+
   updateData(next: SubagentDashboardData): void {
+    const prev = this.buildRunRows()[this.runIndex];
     this.data = next;
     const runs = this.buildRunRows();
     if (runs.length === 0) {
       this.runIndex = 0;
       this.view = "list";
-    } else if (this.runIndex >= runs.length) {
-      this.runIndex = runs.length - 1;
+      this.followTail = false;
+    } else {
+      const anchored = prev ? runs.findIndex((r) => r.kind === prev.kind && r.item.id === prev.item.id) : -1;
+      if (anchored >= 0) {
+        this.runIndex = anchored;
+      } else {
+        if (this.runIndex >= runs.length) this.runIndex = runs.length - 1;
+        if (runs[this.runIndex]?.kind !== "running") this.followTail = false;
+      }
     }
     if (this.data.agents.length === 0) this.agentIndex = 0;
     else if (this.agentIndex >= this.data.agents.length) this.agentIndex = this.data.agents.length - 1;
@@ -116,7 +131,8 @@ export class SubagentDashboardState {
 
   setDetailMaxScroll(maxScroll: number): void {
     this.detailMaxScroll = Math.max(0, maxScroll);
-    if (this.detailScroll > this.detailMaxScroll) this.detailScroll = this.detailMaxScroll;
+    if (this.followTail) this.detailScroll = this.detailMaxScroll;
+    else if (this.detailScroll > this.detailMaxScroll) this.detailScroll = this.detailMaxScroll;
   }
 
   private buildRunRows(): SubagentDashboardRunRow[] {
@@ -135,6 +151,7 @@ export class SubagentDashboardState {
       runIndex: this.runIndex,
       agentIndex: this.agentIndex,
       detailScroll: this.detailScroll,
+      followTail: this.followTail,
       selectedRun: runRows[this.runIndex],
       data: this.data,
     };
@@ -181,6 +198,7 @@ export class SubagentDashboardState {
     if (!current) return null;
     if (matchesKey(data, "enter")) {
       this.detailScroll = 0;
+      this.followTail = current.kind === "running";
       this.view = "detail";
       return null;
     }
@@ -193,29 +211,34 @@ export class SubagentDashboardState {
     return null;
   }
 
+  private scrollDetailTo(target: number, allowFollow: boolean): void {
+    this.detailScroll = Math.max(0, Math.min(this.detailMaxScroll, target));
+    this.followTail = allowFollow && this.detailScroll >= this.detailMaxScroll && this.isSelectedRunning();
+  }
+
   private applyDetailScrollKey(data: string): boolean {
     if (matchesKey(data, "up") || data === "k") {
-      this.detailScroll = Math.max(0, this.detailScroll - 1);
+      this.scrollDetailTo(this.detailScroll - 1, false);
       return true;
     }
     if (matchesKey(data, "down") || data === "j") {
-      this.detailScroll = Math.min(this.detailMaxScroll, this.detailScroll + 1);
+      this.scrollDetailTo(this.detailScroll + 1, true);
       return true;
     }
     if (matchesKey(data, "pageUp")) {
-      this.detailScroll = Math.max(0, this.detailScroll - 8);
+      this.scrollDetailTo(this.detailScroll - 8, false);
       return true;
     }
     if (matchesKey(data, "pageDown")) {
-      this.detailScroll = Math.min(this.detailMaxScroll, this.detailScroll + 8);
+      this.scrollDetailTo(this.detailScroll + 8, true);
       return true;
     }
-    if (matchesKey(data, "home")) {
-      this.detailScroll = 0;
+    if (matchesKey(data, "home") || data === "g") {
+      this.scrollDetailTo(0, false);
       return true;
     }
-    if (matchesKey(data, "end")) {
-      this.detailScroll = this.detailMaxScroll;
+    if (matchesKey(data, "end") || data === "G") {
+      this.scrollDetailTo(this.detailMaxScroll, true);
       return true;
     }
     return false;

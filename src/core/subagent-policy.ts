@@ -15,7 +15,7 @@ import {
   type SubagentLiveProgress,
   type SubagentStepRecord,
   type SubagentUsageTotals,
-  clipRedactedPreview,
+  clipRedactedTailPreview,
   createEmptySubagentUsage,
   formatSubagentActivity,
   resolveSubagentSegmentOutcome,
@@ -254,7 +254,7 @@ function extractStreamPreview(message: unknown): string | undefined {
       if (typeof text === "string" && text.trim()) lastText = text;
     }
   }
-  const clipped = lastText ? clipRedactedPreview(lastText, 140) : "";
+  const clipped = lastText ? clipRedactedTailPreview(lastText, 240) : "";
   return clipped || undefined;
 }
 
