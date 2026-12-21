@@ -1,8 +1,9 @@
 import type { ExtensionAPI, ExtensionContext, MessageUpdateEvent, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { makeCachedLinesComponent, makeLinesComponent } from "../core/subagent-render.js";
 import { registerTurnHeaders } from "./prompt-editor-ext.js";
-import { findLatestBranchCustomEntryData } from "./session/branch-state.js";
+import { findLatestBranchCustomEntryData, isInteractiveTuiMode } from "./session/branch-state.js";
 import { SKILL_INVOCATION_MESSAGE_TYPE } from "./session/skill-invocation.js";
+import { HIDDEN_THINKING_LABEL, formatExpandedThinkingMarkdown } from "./tui/thinking-preview.js";
 import {
   extractErrorTailLines,
   formatCompactEditDiffLines,
@@ -15,7 +16,6 @@ import {
   ToolTimelineGroupTracker,
   countDiffLineStats,
   extractToolTargetLabel,
-  formatCompactThinkingLine,
   formatGroupedToolBulletLine,
   formatToolDisplayName,
 } from "./tool-timeline-group.js";
@@ -415,6 +415,9 @@ function wireToolRenderers(pi: ExtensionAPI, state: CompactToolsState, tracker: 
     state.thinkingStartedAt = null;
     state.thinkingEndedAt = null;
     state.sawNarration = false;
+    if (isInteractiveTuiMode(ctx)) {
+      ctx.ui.setHiddenThinkingLabel?.(state.compact ? HIDDEN_THINKING_LABEL : undefined);
+    }
     // Pi constructs transcript components before session_start on reload and session switches.
     reset(ctx, true);
   });
@@ -454,6 +457,9 @@ function wireTimelineEvents(
     const next = restoreCompactMode(ctx);
     if (next !== state.compact) {
       state.compact = next;
+      if (isInteractiveTuiMode(ctx)) {
+        ctx.ui.setHiddenThinkingLabel?.(state.compact ? HIDDEN_THINKING_LABEL : undefined);
+      }
       tracker.invalidateAll();
     }
   });
@@ -499,10 +505,9 @@ export function registerCompactToolsExtension(pi: ExtensionAPI, now: () => numbe
         ? Math.max(0, now() - state.thinkingStartedAt)
         : undefined
       : tracker.lookupThinkingDuration(markdown);
-    return formatCompactThinkingLine(markdown, {
+    return formatExpandedThinkingMarkdown(markdown, {
       isStreaming: context.isStreaming,
       durationMs,
-      availableWidth: context.availableWidth,
     });
   });
 
@@ -521,7 +526,12 @@ export function registerCompactToolsExtension(pi: ExtensionAPI, now: () => numbe
     async handler(args, ctx) {
       const wasCompact = state.compact;
       handleToolsDisplayCommand(pi, state, args, ctx);
-      if (state.compact !== wasCompact) tracker.invalidateAll();
+      if (state.compact !== wasCompact) {
+        if (isInteractiveTuiMode(ctx)) {
+          ctx.ui.setHiddenThinkingLabel?.(state.compact ? HIDDEN_THINKING_LABEL : undefined);
+        }
+        tracker.invalidateAll();
+      }
     },
   });
 }

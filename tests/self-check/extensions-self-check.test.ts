@@ -1841,15 +1841,15 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       }
     }
 
-    // Thinking markdown transformer compacts to single-line "○ Thought (...)" in compact mode
+    // Expanded thinking markdown transformer preserves full thinking text with a collapsible header
     const thinkingReg = harness.markdownTransformers.find((t) => t.messageTypes?.includes("assistant-thinking"));
     expect(thinkingReg).toBeDefined();
-    const compactThinking = thinkingReg!.transformer("First line of thought.\n\nSecond line of thought.", {
+    const expandedThinking = thinkingReg!.transformer("First line of thought.\n\nSecond line of thought.", {
       messageType: "assistant-thinking",
       isStreaming: false,
       availableWidth: 72,
     });
-    expect(compactThinking).toMatch(/^○ Thought \(First line of thought\. Second line of thought\.\)$/);
+    expect(expandedThinking).toBe("○ Thought (click to collapse)\n\nFirst line of thought.\n\nSecond line of thought.");
 
     // Expanded (Ctrl+O) immediately delegates to Pi base renderers
     editWrapped.renderCall({ path: "src/foo.ts" }, ansiTheme, {

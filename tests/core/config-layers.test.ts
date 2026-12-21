@@ -144,6 +144,7 @@ describe("config-layers", () => {
     expect(saved.theme).toBe("solarized");
     expect(saved.quietStartup).toBe(true);
     expect(saved.radiusIntroShown).toBe(true);
+    expect(saved.hideThinkingBlock).toBe(true);
     expect(saved.defaultProvider).toBe("anthropic");
     expect(saved.defaultModel).toBe("claude-sonnet");
     expect(saved.extensions).toBeUndefined();
@@ -151,11 +152,12 @@ describe("config-layers", () => {
     expect(saved.defaultProjectTrust).toBeUndefined();
     expect(readFileSync(join(teaHome, "auth.json"), "utf8")).toBe(JSON.stringify({ sentinel: true }));
 
-    // Explicit user preference for radiusIntroShown is preserved
-    writeFileSync(join(teaHome, "settings.json"), JSON.stringify({ ...saved, radiusIntroShown: false }));
+    // Explicit user preference for radiusIntroShown and hideThinkingBlock is preserved
+    writeFileSync(join(teaHome, "settings.json"), JSON.stringify({ ...saved, radiusIntroShown: false, hideThinkingBlock: false }));
     await syncGlobalPiSettings(teaHome, {});
     const afterExplicit = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8"));
     expect(afterExplicit.radiusIntroShown).toBe(false);
+    expect(afterExplicit.hideThinkingBlock).toBe(false);
   });
 
   it("handles concurrent cold-start sync and concurrent Pi SettingsManager writes without JSON corruption or lost keys", async () => {

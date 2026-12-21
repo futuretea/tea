@@ -587,6 +587,7 @@ export async function syncGlobalPiSettings(
 
     if (syncDefaultTeaTheme(current, Object.hasOwn(effective.piSettings, "theme"))) syncedKeys.push("theme");
     if (current.radiusIntroShown === undefined) current.radiusIntroShown = true;
+    if (current.hideThinkingBlock === undefined) current.hideThinkingBlock = true;
     syncUserAgentsSkillsIsolation(current, Boolean(effective.mounts.ignoreUserAgentsSkills));
     atomicWriteJsonFile(settingsPath, current);
     return { settingsPath, syncedKeys, warnings };
