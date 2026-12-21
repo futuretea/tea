@@ -52,7 +52,7 @@ export function formatTurnHeaderLines(
   for (const raw of rawLines) {
     for (const part of wrapPlainLineToWidth(raw, contentWidth)) {
       const prefix = isFirst ? ` ${glyph} ` : "   ";
-      body.push(truncateAnsiToWidth(`${prefix}${theme.fg("text", part)}`, safeWidth));
+      body.push(truncateAnsiToWidth(`${prefix}${theme.fg("userMessageText", part)}`, safeWidth));
       isFirst = false;
     }
   }
