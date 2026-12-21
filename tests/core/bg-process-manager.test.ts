@@ -100,7 +100,7 @@ describe("BgProcessManager", () => {
       cwd,
       label: "demo worker",
     });
-    expect(task.id).toBe("bg-1");
+    expect(task.id).toBe("sh-1");
     expect(task.label).toBe("demo worker");
 
     await waitFor(() => manager.get(task.id)?.status === "exited");

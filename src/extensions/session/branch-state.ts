@@ -58,6 +58,7 @@ export function isInteractiveTuiMode(ctx: ExtensionContext): boolean {
 }
 
 const SESSION_READONLY_ENTRY_TYPES = ["tea-readonly-mode", "tea-plan-mode"] as const;
+const FOOTER_MODE_ENTRY_TYPE = "tea-footer-mode";
 
 /**
  * Reads the active branch's session read-only toggle (`tea-readonly-mode` / legacy `tea-plan-mode`).
@@ -65,4 +66,12 @@ const SESSION_READONLY_ENTRY_TYPES = ["tea-readonly-mode", "tea-plan-mode"] as c
 export function readSessionReadonlyMode(ctx: ExtensionContext): boolean {
   const data = findLatestBranchCustomEntryData<{ enabled?: unknown }>(ctx, SESSION_READONLY_ENTRY_TYPES);
   return typeof data?.enabled === "boolean" ? data.enabled : false;
+}
+
+/**
+ * Reads whether the active session branch has switched TUI telemetry/footer to detailed layout.
+ */
+export function readSessionDetailedTelemetryMode(ctx: ExtensionContext): boolean {
+  const data = findLatestBranchCustomEntryData<{ layout?: unknown }>(ctx, [FOOTER_MODE_ENTRY_TYPE]);
+  return data?.layout === "detailed";
 }

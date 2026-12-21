@@ -477,37 +477,47 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     expect(sentMessages.length).toBe(beforeCount);
   });
 
-  it("prefills /subagent-model with @<role> prefix when navigating Agents tab with down arrow and pressing 'm'", async () => {
+  it("prefills /subagent model with @<role> prefix and executes live in-place effort cycling without closing panel", async () => {
     const repo = makeTempDir("tea-sub-panel-prefill-");
     let editorText = "";
+    const appended: Array<{ customType: string; data: unknown }> = [];
     const pi = {
-      appendEntry() {},
+      appendEntry(customType: string, data: unknown) { appended.push({ customType, data }); },
       sendMessage() {},
     } as unknown as ExtensionAPI;
 
-    const runSelection = async (navigateToRole: boolean) => {
+    const runSelection = async (navigateToRole: boolean, testLiveEffort = false) => {
       editorText = "";
+      let closedCount = 0;
       const ctx = {
         cwd: repo,
         hasUI: true,
         mode: "tui",
-        sessionManager: { getBranch: () => [], getEntries: () => [] },
+        sessionManager: {
+          getBranch: () => appended.map((e, i) => ({ id: `e${i}`, type: "custom", customType: e.customType, data: e.data })),
+          getEntries: () => appended.map((e, i) => ({ id: `e${i}`, type: "custom", customType: e.customType, data: e.data })),
+        },
         ui: {
           setEditorText(text: string) {
             editorText = text;
           },
           notify() {},
           setWidget() {},
+          setStatus() {},
           async custom<T>(factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => TeaSubagentDashboard): Promise<T> {
             return await new Promise<T>((resolve) => {
-              const panel = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
+              const panel = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => { closedCount += 1; resolve(val); });
               panel.handleInput("2"); // switch to Agents tab (starts on row 0: default)
               expect(panel.render(80).length).toBeGreaterThan(0);
               if (navigateToRole) {
-                panel.handleInput("\x1b[B"); // down arrow -> row 1: @code-reviewer
+                panel.handleInput("j"); // j moves down -> row 1: @code-reviewer
                 expect(panel.render(80).length).toBeGreaterThan(0);
               }
-              panel.handleInput("m"); // trigger prefill_model
+              if (testLiveEffort) {
+                panel.handleInput("e"); // cycles effort in-place without closing
+                expect(closedCount).toBe(0);
+              }
+              panel.handleInput("m"); // trigger prefill_model (closes panel)
             });
           },
         },
@@ -523,11 +533,12 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
       return editorText;
     };
 
-    // Row 0 (default) omits @role; Row 1 (@code-reviewer) includes @ prefix
-    expect(await runSelection(false)).toBe("/subagent-model ");
-    const rolePrefill = await runSelection(true);
-    expect(rolePrefill).toBe("/subagent-model @code-reviewer ");
-    const bareArg = rolePrefill.replace(/^\/subagent-model\s+/, "");
+    // Row 0 (default) omits @role; Row 1 (@code-reviewer) includes @ prefix & supports live in-place 'e'
+    expect(await runSelection(false)).toBe("/subagent model ");
+    const rolePrefill = await runSelection(true, true);
+    expect(rolePrefill).toBe("/subagent model @code-reviewer ");
+    expect(appended.some((e) => e.customType === "tea-subagent-overrides")).toBe(true);
+    const bareArg = rolePrefill.replace(/^\/subagent model\s+/, "");
     expect(parseOverrideCommandArgs(bareArg, "model")).toEqual({
       ok: true,
       action: "interactive",

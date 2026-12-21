@@ -163,6 +163,29 @@ describe("TeaPromptEditor double-Esc /rewind trigger", () => {
     clock += 100;
     editor.handleInput("\x1b");
     expect(submitted).toEqual(["/rewind"]);
+
+    // When a ghost suggestion is visible on an empty editor, first Esc dismisses suggestion and resets double-Esc timer
+    idle = true;
+    let visibleSuggestion: string | undefined = "Run tests next";
+    const editorWithSug = new TeaPromptEditor(
+      { requestRender: () => {} } as never,
+      { borderColor: (s: string) => s, selectList: {} } as never,
+      { matches: (data: string, action: string) => action === "app.interrupt" && data === "\x1b" } as never,
+      () => ANSI_THEME,
+      undefined,
+      { getVisibleSuggestion: () => visibleSuggestion, dismiss: () => { visibleSuggestion = undefined; } },
+      { isIdle: () => idle, now: () => clock },
+    );
+    editorWithSug.onSubmit = (text) => submitted.push(text);
+    clock += 1000;
+    editorWithSug.handleInput("\x1b"); // dismisses suggestion
+    expect(visibleSuggestion).toBeUndefined();
+    clock += 100;
+    editorWithSug.handleInput("\x1b"); // treated as 1st Esc on empty editor -> must NOT open /rewind
+    expect(submitted).toEqual(["/rewind"]);
+    clock += 100;
+    editorWithSug.handleInput("\x1b"); // 2nd Esc after suggestion was dismissed -> opens /rewind
+    expect(submitted).toEqual(["/rewind", "/rewind"]);
   });
 
   it("suppresses double-Esc when ctx.isIdle() is false (compaction) or while user !bash is running", () => {

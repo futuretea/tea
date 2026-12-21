@@ -16,10 +16,49 @@ import {
 import { formatCompactTokens } from "../../core/tui-footer.js";
 
 import { isInteractiveTuiMode } from "../session/branch-state.js";
+import {
+  type SubagentCompletionCache,
+  getSubagentEffortCompletions,
+  getSubagentModelCompletions,
+} from "../subagent-overrides.js";
 
 const SUBAGENT_USAGE =
-  "Usage: /subagent [dashboard] | [@<agent>] <prompt> | resume <run-id> <prompt> | stop <bg-id> | history [id] | list | help";
+  "Usage: /subagent [dashboard] | [@<agent>] <prompt> | model [...] | effort [...] | resume <run-id> <prompt> | stop <sa-id> | history [id] | list | help";
 const MAX_SINGLE_SUBAGENT_SUMMARY_CHARS = 16_000;
+
+const SUBAGENT_SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }> = [
+  { value: "dashboard", description: "Open interactive subagent dashboard" },
+  { value: "model", description: "Switch model for subagents (default or @<role>)" },
+  { value: "effort", description: "Switch effort for subagents (default or @<role>)" },
+  { value: "resume", description: "Resume a previous subagent run by id" },
+  { value: "stop", description: "Stop a running background subagent" },
+  { value: "history", description: "Inspect recent subagent runs" },
+  { value: "list", description: "List mounted subagent roles" },
+  { value: "help", description: "Show /subagent usage" },
+];
+
+export function getSubagentArgumentCompletions(
+  prefix: string,
+  cache: SubagentCompletionCache,
+): Array<{ value: string; label: string; description?: string }> | null {
+  const modelMatch = /^model\s+([\s\S]*)$/i.exec(prefix);
+  if (modelMatch) {
+    const items = getSubagentModelCompletions(modelMatch[1] ?? "", cache);
+    return items ? items.map((item) => ({ ...item, value: `model ${item.value}` })) : null;
+  }
+  const effortMatch = /^effort\s+([\s\S]*)$/i.exec(prefix);
+  if (effortMatch) {
+    const items = getSubagentEffortCompletions(effortMatch[1] ?? "", cache);
+    return items ? items.map((item) => ({ ...item, value: `effort ${item.value}` })) : null;
+  }
+  if (prefix.includes(" ")) return null;
+  const needle = prefix.trim().toLowerCase();
+  const candidates = [
+    ...SUBAGENT_SUBCOMMANDS.map((item) => ({ value: item.value, label: item.value, description: item.description })),
+    ...cache.roles.map((role) => ({ value: `@${role}`, label: `@${role}`, description: "Mounted subagent role" })),
+  ].filter((item) => item.value.toLowerCase().startsWith(needle));
+  return candidates.length > 0 ? candidates : null;
+}
 
 export function formatHistorySummaryLine(entry: SubagentRunHistoryEntry, nowMs: number = Date.now()): string {
   const statusLabel = formatSubagentStatusMeta(entry.status).label;
@@ -165,7 +204,7 @@ function handleStopSubcommand(
 ): void {
   const bgId = rawBgId.trim().replace(/^#/, "");
   if (!bgId) {
-    ctx.ui.notify("Usage: /subagent stop <bg-id>", "warning");
+    ctx.ui.notify("Usage: /subagent stop <sa-id>", "warning");
     return;
   }
   const stopped = stopBackground?.(bgId) ?? false;
@@ -187,24 +226,31 @@ async function openDashboardOrHistory(args: {
   await handleHistorySubcommand(args.targetId ?? "", args.ctx, args.historyStore, args.loadMounted);
 }
 
-export async function handleSubagentSlashCommand(args: {
+type SubagentSlashArgs = {
   rawArgs: string;
   ctx: ExtensionContext;
   historyStore: SubagentRunHistoryStore;
   loadMounted: () => ResolvedAgentCards;
   openDashboard?: (initialRunId?: string) => Promise<void>;
   stopBackground?: (bgId: string) => boolean;
+  onOverrideCommand?: (kind: "model" | "effort", rawArgs: string) => Promise<void>;
   runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean }>;
-}): Promise<void> {
-  const trimmed = args.rawArgs.trim();
+};
+
+async function tryDispatchSubagentSubcommand(trimmed: string, args: SubagentSlashArgs): Promise<boolean> {
   if (trimmed === "help" || trimmed === "--help" || trimmed === "-h") {
     args.ctx.ui.notify(SUBAGENT_USAGE, "info");
-    return;
+    return true;
+  }
+  const overrideMatch = /^(model|effort)(?:\s+([\s\S]*))?$/.exec(trimmed);
+  if (overrideMatch && args.onOverrideCommand) {
+    await args.onOverrideCommand(overrideMatch[1] as "model" | "effort", overrideMatch[2]?.trim() ?? "");
+    return true;
   }
   const stopMatch = /^stop(?:\s+([\s\S]*))?$/.exec(trimmed);
   if (stopMatch) {
     handleStopSubcommand(stopMatch[1] ?? "", args.ctx, args.stopBackground);
-    return;
+    return true;
   }
   const historyMatch = /^history(?:\s+([\s\S]*))?$/.exec(trimmed);
   if (!trimmed || trimmed === "dashboard" || historyMatch) {
@@ -215,17 +261,23 @@ export async function handleSubagentSlashCommand(args: {
       loadMounted: args.loadMounted,
       openDashboard: args.openDashboard,
     });
-    return;
+    return true;
   }
   if (trimmed === "list") {
     handleListSubcommand(args.ctx, args.loadMounted);
-    return;
+    return true;
   }
   const resumeMatch = /^resume(?:\s+([\s\S]*))?$/.exec(trimmed);
   if (resumeMatch) {
     await handleResumeSubcommand(resumeMatch[1]?.trim() ?? "", args.ctx, args.runTask);
-    return;
+    return true;
   }
+  return false;
+}
+
+export async function handleSubagentSlashCommand(args: SubagentSlashArgs): Promise<void> {
+  const trimmed = args.rawArgs.trim();
+  if (await tryDispatchSubagentSubcommand(trimmed, args)) return;
   const parsed = parseDirectSlashPrompt(trimmed);
   if (!parsed.ok) {
     args.ctx.ui.notify(parsed.usage, "warning");

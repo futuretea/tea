@@ -31,6 +31,7 @@ export interface TurnTelemetryTheme {
 
 export interface FormatTurnTimingOptions {
   readonly compact?: boolean;
+  readonly minimal?: boolean;
 }
 
 const MIN_RULE_INSET_WIDTH = 6;
@@ -361,6 +362,22 @@ function buildCompactSingleLine(data: TeaTurnTimingData, width: number, theme: T
   return joinFittedSegments(lead, segments, sep, safeWidth);
 }
 
+function buildMinimalSingleLine(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme): string {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const sep = theme.fg("dim", " · ");
+  const duration = formatTurnDuration(data.durationMs);
+  const lead =
+    data.outcome === "aborted"
+      ? ` ${theme.fg("warning", "✗")} ${theme.fg("warning", `aborted · ${duration}`)}`
+      : data.outcome === "error"
+        ? ` ${theme.fg("error", "✗")} ${theme.fg("error", `error · ${duration}`)}`
+        : ` ${theme.fg("dim", duration)}`;
+  const segments: string[] = [];
+  if (data.steps > 1) segments.push(theme.fg("dim", `${data.steps} steps`));
+  if (data.toolCalls > 0) segments.push(theme.fg("dim", `${data.toolCalls} ${data.toolCalls === 1 ? "tool" : "tools"}`));
+  return joinFittedSegments(lead, segments, sep, safeWidth);
+}
+
 export function formatTurnTimingLines(
   data: TeaTurnTimingData,
   width: number,
@@ -368,6 +385,9 @@ export function formatTurnTimingLines(
   options?: FormatTurnTimingOptions,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
+  if (options?.minimal) {
+    return [buildMinimalSingleLine(data, safeWidth, theme)];
+  }
   if (options?.compact) {
     return [buildCompactSingleLine(data, safeWidth, theme)];
   }

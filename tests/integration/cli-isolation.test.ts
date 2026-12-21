@@ -244,8 +244,11 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(loaded.errors).toEqual([]);
     const commandNames = new Set(loaded.extensions.flatMap((ext) => [...ext.commands.keys()]));
     expect(commandNames.has("btw")).toBe(true);
-    expect(commandNames.has("btw:ask")).toBe(true);
-    expect(commandNames.has("btw:tangent")).toBe(true);
+    expect(commandNames.has("btw:ask")).toBe(false);
+    expect(commandNames.has("btw:tangent")).toBe(false);
+    expect(commandNames.has("side")).toBe(false);
+    expect(commandNames.has("subagent-model")).toBe(false);
+    expect(commandNames.has("subagent-effort")).toBe(false);
     expect(commandNames.has("plan")).toBe(true);
     expect(commandNames.has("goal")).toBe(true);
     expect(commandNames.has("clear")).toBe(true);
@@ -262,7 +265,7 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(reloaded.errors).toEqual([]);
     const reloadedCommands = new Set(reloaded.extensions.flatMap((ext) => [...ext.commands.keys()]));
     expect(reloadedCommands.has("btw")).toBe(true);
-    expect(reloadedCommands.has("btw:ask")).toBe(true);
+    expect(reloadedCommands.has("btw:ask")).toBe(false);
     expect(reloadedCommands.has("plan")).toBe(true);
     expect(reloadedCommands.has("goal")).toBe(true);
     expect(reloadedCommands.has("clear")).toBe(true);

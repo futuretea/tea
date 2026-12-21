@@ -76,7 +76,7 @@ function formatMinimizedDockLine(ctrl: BtwController, width: number, theme: BtwO
         ? "draft"
         : "paused";
   const left = ` ${theme.fg("accent", "▸")} ${theme.bold(theme.fg("accent", modeLabel))}  ${theme.fg("dim", status)}`;
-  const hint = theme.fg("dim", "Ctrl+` open · /btw:clear ");
+  const hint = theme.fg("dim", "Ctrl+` open · /btw clear ");
   return alignRowWithDroppableHint(left, hint, width);
 }
 
@@ -291,6 +291,18 @@ function submitQuestionInBackground(
   });
 }
 
+function tryHandleDrawerCommand(text: string, ctrl: BtwController, pi: ExtensionAPI, ctx: ExtensionContext): boolean {
+  const normalized = text.trim().toLowerCase();
+  if (normalized === "/clear" || normalized === "/btw clear") {
+    disposeAll(ctrl);
+    ctx.ui.notify("Cleared BTW side conversation.", "info");
+    return true;
+  }
+  if (normalized === "/inject" || normalized === "/btw inject") { void handleBtwHandoff(ctrl, pi, ctx, false); return true; }
+  if (normalized === "/summarize" || normalized === "/btw summarize") { void handleBtwHandoff(ctrl, pi, ctx, true); return true; }
+  return false;
+}
+
 function createDrawerComponent(
   ctrl: BtwController,
   pi: ExtensionAPI,
@@ -306,7 +318,9 @@ function createDrawerComponent(
     mode,
     {
       onSubmit: (text) => {
-        submitQuestionInBackground(ctrl, pi, ctrl.activeCtx ?? ctx, env, ctrl.activeMode, text, false);
+        const liveCtx = ctrl.activeCtx ?? ctx;
+        if (tryHandleDrawerCommand(text, ctrl, pi, liveCtx)) return;
+        submitQuestionInBackground(ctrl, pi, liveCtx, env, ctrl.activeMode, text, false);
       },
       onAbortOrClose: () => {
         if (ctrl.pendingQuestion) {
@@ -315,7 +329,8 @@ function createDrawerComponent(
         } else if (ctrl.session?.isBusy()) {
           void ctrl.session.abort().catch(() => undefined);
         } else {
-          closeDrawer(ctrl);
+          const hasActiveThread = Boolean(ctrl.session && ctrl.session.getExchanges().length > 0);
+          closeDrawer(ctrl, hasActiveThread);
         }
       },
       onUnfocus: () => closeDrawer(ctrl, true),
@@ -465,40 +480,60 @@ async function handleBtwHandoff(ctrl: BtwController, pi: ExtensionAPI, ctx: Exte
   ctx.ui.notify(summarize ? "Injected BTW summary into main session." : "Injected BTW thread into main session.", "info");
 }
 
-function registerBtwSlashCommands(pi: ExtensionAPI, ctrl: BtwController, env: NodeJS.ProcessEnv): void {
-  const askSpecs: ReadonlyArray<{ name: string; description: string; mode: BtwThreadMode; fresh: boolean }> = [
-    { name: "btw", description: "Continue a guarded side conversation in a docked bottom console: /btw [question]", mode: "contextual", fresh: false },
-    { name: "side", description: "Alias for /btw: continue a guarded side conversation", mode: "contextual", fresh: false },
-    { name: "btw:ask", description: "Ask a read-only side question (read/grep/find/ls only): /btw:ask [question]", mode: "readonly", fresh: false },
-    { name: "btw:tangent", description: "Start a contextless side conversation: /btw:tangent [question]", mode: "tangent", fresh: true },
-    { name: "btw:new", description: "Start a fresh BTW side thread with current main-session context: /btw:new [question]", mode: "contextual", fresh: true },
-  ];
-  for (const spec of askSpecs) {
-    pi.registerCommand(spec.name, {
-      description: spec.description,
-      async handler(args, ctx) {
-        await handleBtwAskStyleCommand(ctrl, pi, ctx, env, spec.mode, args, spec.fresh);
-      },
-    });
+const BTW_USAGE = "Usage: /btw [question] | ask [question] | new [question] | tangent [question] | inject | summarize | clear";
+const BTW_SUBCOMMANDS: ReadonlyArray<readonly [string, string]> = [
+  ["ask", "Read-only side question (read/grep/find/ls only)"],
+  ["new", "Start a fresh contextual side thread"],
+  ["tangent", "Start a contextless side thread"],
+  ["inject", "Inject BTW thread into the main session"],
+  ["summarize", "Summarize and inject BTW thread into main session"],
+  ["clear", "Clear the current BTW side thread"],
+  ["help", "Show /btw usage"],
+];
+
+const BTW_MODE_SUBCOMMANDS: Readonly<Record<string, { readonly mode: BtwThreadMode; readonly fresh: boolean }>> = {
+  ask: { mode: "readonly", fresh: false },
+  new: { mode: "contextual", fresh: true },
+  tangent: { mode: "tangent", fresh: true },
+};
+const BTW_HELP_TOKENS = new Set(["help", "--help", "-h"]);
+
+async function dispatchBtwCommand(
+  ctrl: BtwController,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  rawArgs: string,
+): Promise<void> {
+  const trimmed = rawArgs.trim();
+  const tokenMatch = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+  const head = (tokenMatch?.[1] ?? "").toLowerCase();
+  const rest = tokenMatch?.[2]?.trim() ?? "";
+
+  if (!rest) {
+    if (BTW_HELP_TOKENS.has(head)) { ctx.ui.notify(BTW_USAGE, "info"); return; }
+    if (head === "clear") { disposeAll(ctrl); ctx.ui.notify("Cleared BTW side conversation.", "info"); return; }
+    if (head === "inject") { await handleBtwHandoff(ctrl, pi, ctx, false); return; }
+    if (head === "summarize") { await handleBtwHandoff(ctrl, pi, ctx, true); return; }
   }
-  pi.registerCommand("btw:clear", {
-    description: "Dismiss the BTW console and clear the current side thread",
-    async handler(_args, ctx) {
-      disposeAll(ctrl);
-      ctx.ui.notify("Cleared BTW side conversation.", "info");
+  const modeSpec = Object.hasOwn(BTW_MODE_SUBCOMMANDS, head) ? BTW_MODE_SUBCOMMANDS[head] : undefined;
+  if (modeSpec) {
+    await handleBtwAskStyleCommand(ctrl, pi, ctx, env, modeSpec.mode, rest, modeSpec.fresh);
+    return;
+  }
+  await handleBtwAskStyleCommand(ctrl, pi, ctx, env, "contextual", trimmed, false);
+}
+
+function registerBtwSlashCommands(pi: ExtensionAPI, ctrl: BtwController, env: NodeJS.ProcessEnv): void {
+  pi.registerCommand("btw", {
+    description: "Guarded side conversation: /btw [question | ask | new | tangent | inject | summarize | clear]",
+    getArgumentCompletions(prefix: string) {
+      if (prefix.includes(" ")) return null;
+      const needle = prefix.trim().toLowerCase();
+      const matches = BTW_SUBCOMMANDS.filter(([v]) => v.startsWith(needle)).map(([v, description]) => ({ value: v, label: v, description }));
+      return matches.length > 0 ? matches : null;
     },
-  });
-  pi.registerCommand("btw:inject", {
-    description: "Inject the BTW side conversation into the main agent",
-    async handler(_args, ctx) {
-      await handleBtwHandoff(ctrl, pi, ctx, false);
-    },
-  });
-  pi.registerCommand("btw:summarize", {
-    description: "Summarize the BTW side conversation and inject it into the main agent",
-    async handler(_args, ctx) {
-      await handleBtwHandoff(ctrl, pi, ctx, true);
-    },
+    async handler(args, ctx) { await dispatchBtwCommand(ctrl, pi, ctx, env, args); },
   });
 }
 

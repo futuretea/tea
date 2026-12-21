@@ -47,6 +47,7 @@ const KEY_BINDING_MAP: ReadonlyArray<readonly [KeyId, BtwSpecialKey]> = [
   ["tab", "tab"],
   ["alt+w", "toggle_size"],
   ["alt+shift+w", "toggle_size"],
+  ["ctrl+c", "escape"],
   ["escape", "escape"],
   ["enter", "enter"],
   ["backspace", "backspace"],
@@ -127,11 +128,11 @@ export function renderUserLines(
   text: string,
   width: number,
   theme: BtwOverlayTheme,
-  showDivider: boolean,
+  _showDivider: boolean,
   startedAt?: number,
 ): string[] {
   const lines = formatTurnHeaderLines(text.replace(/\t/g, "    "), width, theme, startedAt);
-  return showDivider ? lines : lines.slice(1);
+  return lines.slice(1);
 }
 
 export function sliceDraftAroundCursor(draft: string, cursorPos: number, budget: number): { before: string; after: string } {

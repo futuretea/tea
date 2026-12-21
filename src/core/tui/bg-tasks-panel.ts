@@ -88,21 +88,14 @@ export class BgTasksPanelState {
     return this.view === "logs" ? this.handleLogsInput(data) : this.handleListInput(data);
   }
 
-  private handleListInput(data: string): BgTasksPanelAction | null {
-    if (matchesKey(data, "escape") || data === "q") return { kind: "close" };
-    if (data === "r") return { kind: "prefill_run" };
-    if (data === "c" && this.tasks.some((t) => t.status !== "running")) {
-      return { kind: "clear_completed" };
-    }
-    const total = this.tasks.length;
-    if (total === 0) return null;
-    if (matchesKey(data, "up")) {
+  private handleListSelectionKey(data: string, total: number): boolean {
+    if (matchesKey(data, "up") || data === "k") {
       this.selectedIndex = (this.selectedIndex - 1 + total) % total;
-      return null;
+      return true;
     }
-    if (matchesKey(data, "down")) {
+    if (matchesKey(data, "down") || data === "j") {
       this.selectedIndex = (this.selectedIndex + 1) % total;
-      return null;
+      return true;
     }
     if (/^[1-9]$/.test(data)) {
       const idx = Number(data) - 1;
@@ -111,18 +104,24 @@ export class BgTasksPanelState {
         this.view = "logs";
         this.followTail = true;
       }
-      return null;
+      return true;
     }
     if (matchesKey(data, "enter") || matchesKey(data, "right")) {
       this.view = "logs";
       this.followTail = true;
-      return null;
+      return true;
     }
+    return false;
+  }
+
+  private handleListInput(data: string): BgTasksPanelAction | null {
+    if (matchesKey(data, "escape") || data === "q") return { kind: "close" };
+    if (data === "r") return { kind: "prefill_run" };
+    if (data === "c" && this.tasks.some((t) => t.status !== "running")) return { kind: "clear_completed" };
+    const total = this.tasks.length;
+    if (total === 0 || this.handleListSelectionKey(data, total)) return null;
     const current = this.tasks[this.selectedIndex];
-    if (data === "x" && current?.status === "running") {
-      return { kind: "stop", taskId: current.id };
-    }
-    return null;
+    return data === "x" && current?.status === "running" ? { kind: "stop", taskId: current.id } : null;
   }
 
   private applyLogScrollKey(data: string): boolean {

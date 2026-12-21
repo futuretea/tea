@@ -175,7 +175,7 @@ export class BackgroundSubagentManager {
       };
     }
 
-    const bgId = `bg-${++this.nextSeq}`;
+    const bgId = `sa-${++this.nextSeq}`;
     const role = args.request.agentName ?? "subagent";
     const model = formatModelRef(args.request.model);
     const effort = args.request.thinkingLevel;
@@ -272,8 +272,10 @@ export class BackgroundSubagentManager {
     } finally {
       this.running.delete(params.entry.id);
       this.activeRuns.delete(params.widgetKey);
-      syncActiveSubagentsWidget(params.ctx, this.activeRuns);
-      this.onChange?.();
+      if (this.sessionEpoch === params.startEpoch) {
+        syncActiveSubagentsWidget(params.ctx, this.activeRuns);
+        this.onChange?.();
+      }
     }
 
     if (!publicResult || this.sessionEpoch !== params.startEpoch) return;

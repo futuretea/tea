@@ -234,7 +234,7 @@ export class BgProcessManager {
       throw new Error(`Maximum concurrent background tasks reached (${MAX_RUNNING_BG_TASKS}). Stop an existing task via /tasks first.`);
     }
     const cwd = resolveBgTargetCwd(params.cwd, params.baseCwd ?? params.cwd);
-    const id = `bg-${++this.seq}`;
+    const id = `sh-${++this.seq}`;
     const label = sanitizeLabel(params.label?.trim() || command);
     const { shell, args } = resolveShellCommand(command);
     const child = spawn(shell, args, {

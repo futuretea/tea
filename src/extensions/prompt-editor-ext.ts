@@ -11,17 +11,8 @@ import {
   resolveSkillCommandInput,
   resolveSkillExpandHint,
 } from "./session/skill-invocation.js";
-import {
-  ComposerHintController,
-  classifyComposerIntent,
-  resolveComposerChrome,
-} from "./tui/composer-hints.js";
-import {
-  PromptSuggestionController,
-  type PromptSuggestionEditorBridge,
-  formatGhostPlaceholderLine,
-  registerSuggestionsCommand,
-} from "./tui/prompt-suggestion-controller.js";
+import { ComposerHintController, classifyComposerIntent, resolveComposerChrome } from "./tui/composer-hints.js";
+import { PromptSuggestionController, type PromptSuggestionEditorBridge, formatGhostPlaceholderLine, registerSuggestionsCommand } from "./tui/prompt-suggestion-controller.js";
 import { makeCachedLinesComponent } from "../core/subagent-render.js";
 import { formatTurnHeaderRule, isValidClockTimestamp, wrapPlainLineToWidth } from "../core/tui/turn-telemetry.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
@@ -49,9 +40,10 @@ export function formatTurnHeaderLines(
   width: number,
   theme: PromptUiTheme,
   startedAt?: number,
+  options?: { readonly showRule?: boolean },
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
-  const rule = formatTurnHeaderRule(safeWidth, theme, startedAt);
+  const leadLine = options?.showRule ? formatTurnHeaderRule(safeWidth, theme, startedAt) : "";
   const glyph = theme.bold(theme.fg("accent", ">"));
   const contentWidth = Math.max(4, safeWidth - 3);
   const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -64,7 +56,7 @@ export function formatTurnHeaderLines(
       isFirst = false;
     }
   }
-  return [rule, ...body];
+  return [leadLine, ...body];
 }
 
 function parseTurnHeaderData(raw: unknown): TeaTurnHeaderData | undefined {
@@ -286,22 +278,32 @@ export class TeaPromptEditor extends CustomEditor {
     return false;
   }
 
+  private tryHandleEmptySuggestionKey(data: string, insidePaste: boolean): boolean {
+    if (insidePaste || this.getText().length > 0 || this.isShowingAutocomplete()) return false;
+    const suggestion = this.suggestionBridge?.getVisibleSuggestion();
+    if (!suggestion) return false;
+    if (matchesKey(data, "escape")) {
+      this.lastEmptyEscAt = 0;
+      this.suggestionBridge?.dismiss?.();
+      this.tui.requestRender();
+      return true;
+    }
+    if (this.isTabInput(data)) {
+      this.setText(suggestion);
+      this.tui.requestRender();
+      return true;
+    }
+    return false;
+  }
+
   override handleInput(data: string): void {
     const startsPaste = data.includes("\x1b[200~");
     const endsPaste = data.includes("\x1b[201~");
     const insidePaste = this.inBracketedPaste || startsPaste;
     if (startsPaste && !endsPaste) this.inBracketedPaste = true;
     else if (endsPaste) this.inBracketedPaste = false;
-
+    if (this.tryHandleEmptySuggestionKey(data, insidePaste)) return;
     if (this.tryHandleDoubleEscapeRewind(data, insidePaste)) return;
-    if (!insidePaste && this.getText().length === 0 && !this.isShowingAutocomplete() && this.isTabInput(data)) {
-      const suggestion = this.suggestionBridge?.getVisibleSuggestion();
-      if (suggestion) {
-        this.setText(suggestion);
-        this.tui.requestRender();
-        return;
-      }
-    }
     super.handleInput(data);
     this.onDraftChange?.(this.getText());
   }

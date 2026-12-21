@@ -91,7 +91,7 @@ async function createOfflineRuntime(agentDir: string) {
 }
 
 describe("Tea-native BTW guarded side sessions", () => {
-  it("restricts /btw:ask (readonly) to read/grep/find/ls and excludes nested subagents", async () => {
+  it("restricts /btw ask (readonly) to read/grep/find/ls and excludes nested subagents", async () => {
     const agentDir = makeTempDir("tea-btw-ro-agent-");
     const repo = makeTempDir("tea-btw-ro-repo-");
     writeFileSync(join(repo, "note.txt"), "hello btw\n", "utf8");

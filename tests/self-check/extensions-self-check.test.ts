@@ -1968,16 +1968,30 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const plainTheme = { fg: (_c: string, s: string) => s };
     const renderer = harness.entryRenderers.get(TURN_TIMING_ENTRY_TYPE);
     expect(renderer).toBeTypeOf("function");
-    const renderedComponent = renderer?.(timingEntries[0], { expanded: false }, plainTheme);
+    // Default (compact) renders minimal 1-line turn timing
+    const timingComponent = renderer?.(timingEntries[0], { expanded: false }, plainTheme);
+    const minimalLines = timingComponent?.render(96) ?? [];
+    expect(minimalLines).toHaveLength(1);
+    expect(minimalLines[0]).toContain("1 tool");
+    expect(minimalLines[0]).not.toContain("TTFT");
+    // Switching /footer detailed dynamically re-renders the EXISTING timing component to 2-line detailed telemetry
+    await harness.runCommand("footer", "detailed", ctxUi);
+    const detailedLines = timingComponent?.render(96) ?? [];
+    expect(detailedLines).toHaveLength(2);
+    expect(detailedLines[0]).toMatch(/^ ╌ \d{2}:\d{2}:\d{2} · /);
+    expect(detailedLines[0]).toContain("TTFT");
+    expect(detailedLines[0]).toContain("1 tool");
+    expect(detailedLines[1]).toContain("in 600");
+    expect(detailedLines[1]).toContain("out 180 (think 50)");
+    expect(detailedLines[1]).toContain("cache R 2.4k / W 300 (73%)");
+    expect(detailedLines[1]).toContain("$0.0080");
+    // Switching back to /footer compact reverts the existing timing component back to 1-line minimal
+    await harness.runCommand("footer", "compact", ctxUi);
+    expect(timingComponent?.render(96)).toHaveLength(1);
+    // Expanded entry renders full 2-line telemetry even in compact mode
+    const renderedComponent = renderer?.(timingEntries[0], { expanded: true }, plainTheme);
     const renderedLines = renderedComponent?.render(96) ?? [];
     expect(renderedLines).toHaveLength(2);
-    expect(renderedLines[0]).toMatch(/^ ╌ \d{2}:\d{2}:\d{2} · /);
-    expect(renderedLines[0]).toContain("TTFT");
-    expect(renderedLines[0]).toContain("1 tool");
-    expect(renderedLines[1]).toContain("in 600");
-    expect(renderedLines[1]).toContain("out 180 (think 50)");
-    expect(renderedLines[1]).toContain("cache R 2.4k / W 300 (73%)");
-    expect(renderedLines[1]).toContain("$0.0080");
     expect(renderer?.({ type: "custom", customType: TURN_TIMING_ENTRY_TYPE, data: null }, { expanded: false }, plainTheme)).toBeUndefined();
 
     // Formatting covers ms / s / min / hr, outcomes, and narrow-width bounds
@@ -2302,15 +2316,14 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     };
     const headerComp = headerRenderer?.({ customType: "tea-turn-header", data: headerEntry?.data }, { expanded: false }, headerTheme);
     const headerLines = headerComp?.render(40) ?? [];
-    expect(headerLines[0]).toContain("\x1b[90m");
-    expect(measureVisibleWidth(headerLines[0] ?? "")).toBe(40);
-    expect(stripAnsi(headerLines[0] ?? "")).toMatch(/^ ╌ \d{2}:\d{2}:\d{2} ╌+ $/);
+    expect(headerLines[0]).toBe("");
     expect(stripAnsi(headerLines[1] ?? "")).toBe(" > 一起push");
     expect(stripAnsi(headerLines[2] ?? "")).toBe("   第二行");
 
-    // Legacy header without startedAt renders pure dashed rule
+    // Legacy header without startedAt renders clean blank separator + prompt
     const legacyHeaderComp = headerRenderer?.({ customType: "tea-turn-header", data: { text: "legacy" } }, { expanded: false }, headerTheme);
-    expect(stripAnsi(legacyHeaderComp?.render(40)[0] ?? "")).toBe(` ${"╌".repeat(38)} `);
+    expect(legacyHeaderComp?.render(40)[0]).toBe("");
+    expect(stripAnsi(legacyHeaderComp?.render(40)[1] ?? "")).toBe(" > legacy");
 
     // Suppresses duplicate UserMessageComponent on live turns while preserving un-headed user messages
     const runUserTransformers = (md: string, messageId?: string) =>
@@ -2353,7 +2366,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(registration?.messageTypes?.has("assistant-thinking")).toBe(true);
   });
 
-  it.each(["btw:ask", "btw:new", "btw:tangent"])("keeps /%s mounted inline across height toggles and clear resets", async (name) => {
+  it.each(["ask", "new", "tangent"])("keeps /btw %s mounted inline across height toggles and clear resets", async (sub) => {
     const harness = createMockExtensionHarness({ TEA_HOME: makeTempDir("tea-sc-overlay-") });
     const ctx = harness.makeCtx(makeTempDir("tea-sc-repo-"), { hasUI: true });
     const views: TeaBtwOverlay[] = [];
@@ -2367,7 +2380,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       return undefined as never;
     };
     try {
-      await harness.runCommand(name, "", ctx);
+      await harness.runCommand("btw", sub, ctx);
       expect.soft(visible).toBe(true);
       expect.soft(passedOptions).toBeUndefined();
       const view = views[0]!;
@@ -2380,13 +2393,13 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       expect(view.render(76).join("\n")).toContain("draft");
       view.handleInput("\x1b/");
       expect.soft(visible).toBe(false);
-      await harness.runCommand("btw:clear", "", ctx);
+      await harness.runCommand("btw", "clear", ctx);
       expect(visible).toBe(false);
-      await harness.runCommand("btw:ask", "", ctx);
+      await harness.runCommand("btw", "ask", ctx);
       expect(visible).toBe(true);
       expect(views.at(-1)?.render(76).join("\n")).not.toContain("draft");
     } finally {
-      await harness.runCommand("btw:clear", "", ctx);
+      await harness.runCommand("btw", "clear", ctx);
     }
   });
 
@@ -2404,7 +2417,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const header = () => view.render(112)[1];
     try {
       harness.pi.setThinkingLevel("low");
-      await harness.runCommand("btw:new", "", ctx);
+      await harness.runCommand("btw", "new", ctx);
       await create.mock.results[0]!.value;
       expect(header()).toContain("one · low");
       view!.handleInput("\x1b");
@@ -2414,12 +2427,12 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       await harness.runCommand("btw", "", next);
       expect.soft(header()).toContain("one · low");
       expect(create).toHaveBeenCalledTimes(1);
-      await harness.runCommand("btw:new", "", next);
+      await harness.runCommand("btw", "new", next);
       await create.mock.results[1]!.value;
       expect(header()).toContain("two · high");
     } finally {
       create.mockRestore();
-      await harness.runCommand("btw:clear", "", ctx);
+      await harness.runCommand("btw", "clear", ctx);
     }
   });
 
@@ -2457,8 +2470,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const repo = makeTempDir("tea-sc-btw-repo-");
     const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
 
-    for (const cmd of ["btw", "side", "btw:ask", "btw:tangent", "btw:new", "btw:clear", "btw:inject", "btw:summarize"]) {
-      expect(harness.commands.has(cmd)).toBe(true);
+    expect(harness.commands.has("btw")).toBe(true);
+    for (const removed of ["side", "btw:ask", "btw:tangent", "btw:new", "btw:clear", "btw:inject", "btw:summarize"]) {
+      expect(harness.commands.has(removed)).toBe(false);
     }
 
     const btwTheme = {
@@ -2516,16 +2530,15 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const toolIdx = plainLines.findIndex((l) => l.includes("● Explored 2 files"));
     expect(toolIdx).toBe(thoughtIdx + 1);
 
-    // Second BTW turn renders a hairline turn divider directly above > prompt
+    // Second BTW turn separates cleanly with a blank line above > prompt (no heavy dashed divider)
     overlay.pushStreamEvent({ kind: "user", text: "Second question?", startedAt: new Date(2026, 11, 20, 17, 43, 5).getTime() });
     const turn2Lines = overlay.render(76).map((l) => stripAnsi(l));
     const q2Idx = turn2Lines.findIndex((l) => l.includes(" > Second question?"));
     expect(q2Idx).toBeGreaterThan(0);
-    expect(turn2Lines[q2Idx - 1]).toContain("╌".repeat(20));
-    expect(turn2Lines[q2Idx - 1]).toContain("17:43:05");
+    expect(turn2Lines[q2Idx - 1]?.trim()).toBe("");
     expect(plain).toContain("It validates tokens cleanly.");
-    expect(plain).toContain(" ╌ 17:42:20 · 2.4s · TTFT 420ms · 2 steps · 2 tools");
-    expect(plain).toContain("in 500 · out 140 · cache R 2.0k (80%) · $0.0050");
+    expect(plain).toContain(" 2.4s · 2 steps · 2 tools");
+    expect(plain).not.toContain("TTFT");
     expect(plain).not.toContain("[YOU]");
     expect(plain).not.toContain("[THINKING]");
     expect(plain).not.toContain("[TOOL]");
@@ -2614,8 +2627,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     await harness.emit("agent_end", { type: "agent_end" }, harness.makeCtx(repo));
     expect(invalidated).toBe(0);
 
-    // /btw:clear notifies cleanly
-    await harness.runCommand("btw:clear", "", harness.makeCtx(repo));
+    // /btw clear notifies cleanly
+    await harness.runCommand("btw", "clear", harness.makeCtx(repo));
     expect(harness.notifications.at(-1)?.message).toContain("Cleared BTW");
   });
 });

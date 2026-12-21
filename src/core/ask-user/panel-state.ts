@@ -213,19 +213,24 @@ export class AskUserPanelState {
     this.textCursorPos = (this.textDraftByStep[this.stepIndex] ?? "").length;
   }
 
+  private moveOptionCursor(data: string, choiceCount: number): boolean {
+    const cursor = this.cursorByStep[this.stepIndex] ?? 0;
+    if (matchesKey(data, "up") || data === "k") {
+      this.cursorByStep[this.stepIndex] = (cursor - 1 + choiceCount) % choiceCount;
+      return true;
+    }
+    if (matchesKey(data, "down") || data === "j") {
+      this.cursorByStep[this.stepIndex] = (cursor + 1) % choiceCount;
+      return true;
+    }
+    return false;
+  }
+
   private handleSingleOptionInput(data: string): AskUserPanelOutcome | null {
     const q = this.currentQuestion;
     const choiceCount = q.options.length + 1; // +1 for Other...
+    if (this.moveOptionCursor(data, choiceCount)) return null;
     const cursor = this.cursorByStep[this.stepIndex] ?? 0;
-
-    if (matchesKey(data, "up")) {
-      this.cursorByStep[this.stepIndex] = (cursor - 1 + choiceCount) % choiceCount;
-      return null;
-    }
-    if (matchesKey(data, "down")) {
-      this.cursorByStep[this.stepIndex] = (cursor + 1) % choiceCount;
-      return null;
-    }
     if (/^[1-9]$/.test(data)) {
       const idx = Number(data) - 1;
       if (idx < q.options.length) {
@@ -255,17 +260,9 @@ export class AskUserPanelState {
   private handleMultiOptionInput(data: string): AskUserPanelOutcome | null {
     const q = this.currentQuestion;
     const choiceCount = q.options.length + 1;
+    if (this.moveOptionCursor(data, choiceCount)) return null;
     const cursor = this.cursorByStep[this.stepIndex] ?? 0;
     const selected = this.multiByStep[this.stepIndex]!;
-
-    if (matchesKey(data, "up")) {
-      this.cursorByStep[this.stepIndex] = (cursor - 1 + choiceCount) % choiceCount;
-      return null;
-    }
-    if (matchesKey(data, "down")) {
-      this.cursorByStep[this.stepIndex] = (cursor + 1) % choiceCount;
-      return null;
-    }
     if (/^[1-9]$/.test(data)) {
       const idx = Number(data) - 1;
       if (idx < q.options.length) {

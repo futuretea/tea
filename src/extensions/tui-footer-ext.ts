@@ -119,6 +119,7 @@ function scheduleFooterRender(state: FooterControllerState, immediate = false): 
     state.throttleTimer = null;
     state.requestRender?.();
   }, STREAM_RENDER_THROTTLE_MS);
+  state.throttleTimer.unref?.();
 }
 
 function buildFooterComponent(
@@ -205,8 +206,8 @@ function handleFooterCommand(pi: ExtensionAPI, state: FooterControllerState, arg
     scheduleFooterRender(state, true);
     ctx.ui.notify(
       nextLayout === "detailed"
-        ? "Tea TUI footer switched to detailed (2-line telemetry) layout."
-        : "Tea TUI footer switched to compact (single-line) layout.",
+        ? "Tea TUI footer & per-turn telemetry switched to detailed layout."
+        : "Tea TUI footer & per-turn telemetry switched to compact layout.",
       "info",
     );
     return;

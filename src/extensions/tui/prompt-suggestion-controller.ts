@@ -25,6 +25,7 @@ const SUGGESTIONS_USAGE = "Usage: /suggestions [on | off | status]";
 
 export interface PromptSuggestionEditorBridge {
   getVisibleSuggestion(): string | undefined;
+  dismiss?(): void;
 }
 
 export interface GhostThemeLike {
@@ -202,6 +203,10 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
   }
 
   onInput(): void {
+    this.cancelAndClear();
+  }
+
+  dismiss(): void {
     this.cancelAndClear();
   }
 
@@ -412,11 +417,12 @@ export function registerSuggestionsCommand(
     description: "Toggle or inspect next-message input suggestions (/suggestions [on|off|status])",
     getArgumentCompletions(prefix: string) {
       const normalized = prefix.trim().toLowerCase();
-      return [
+      const matches = [
         { value: "on", label: "on", description: "Enable next-message suggestions (saved to tea.local.json)" },
         { value: "off", label: "off", description: "Disable next-message suggestions (saved to tea.local.json)" },
         { value: "status", label: "status", description: "Show current input suggestion status and model" },
       ].filter((item) => item.value.startsWith(normalized));
+      return matches.length > 0 ? matches : null;
     },
     async handler(args, ctx) {
       const action = args.trim().toLowerCase();

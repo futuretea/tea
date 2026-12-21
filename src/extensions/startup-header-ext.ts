@@ -9,8 +9,7 @@ import { type FooterThemeAdapter, type FooterThemeColor, truncateAnsiToWidth } f
 
 const LETTER_TOP = ["▀█▀", "█▀▀", "▄▀█"] as const;
 const LETTER_BOT = [" █ ", "██▄", "█▀█"] as const;
-const SWEEP_FRAME_COUNT = 6;
-const SWEEP_FRAME_MS = 110;
+const STATIC_WORDMARK_FRAME = 5;
 const WORDMARK_MIN_WIDTH = 52;
 
 export interface StartupHeaderSnapshot {
@@ -82,7 +81,7 @@ function formatWorkspaceSummary(snapshot: StartupHeaderSnapshot, theme: FooterTh
 }
 
 function styleWordmarkLetter(glyph: string, letterIdx: number, frameIndex: number, theme: FooterThemeAdapter): string {
-  if (frameIndex >= SWEEP_FRAME_COUNT - 1) {
+  if (frameIndex >= STATIC_WORDMARK_FRAME) {
     return theme.bold(theme.fg("accent", glyph));
   }
   const activeIdx = frameIndex - 1;
@@ -160,38 +159,13 @@ function installStartupHeader(ctx: ExtensionContext, env: NodeJS.ProcessEnv): vo
   if (typeof ui.setHeader !== "function") return;
   const baseSnapshot = collectStartupSnapshot(ctx.cwd, env);
 
-  ui.setHeader((tui, theme) => {
-    let frameIndex = 0;
-    let timer: ReturnType<typeof setInterval> | null = setInterval(() => {
-      if (frameIndex >= SWEEP_FRAME_COUNT - 1) {
-        if (timer !== null) {
-          clearInterval(timer);
-          timer = null;
-        }
-        return;
-      }
-      frameIndex += 1;
-      tui.requestRender();
-      if (frameIndex >= SWEEP_FRAME_COUNT - 1 && timer !== null) {
-        clearInterval(timer);
-        timer = null;
-      }
-    }, SWEEP_FRAME_MS);
-    timer.unref?.();
-
-    return {
-      invalidate() {},
-      dispose() {
-        if (timer !== null) {
-          clearInterval(timer);
-          timer = null;
-        }
-      },
-      render(width: number): string[] {
-        return renderTeaStartupHeaderLines({ ...baseSnapshot, frameIndex }, width, theme);
-      },
-    };
-  });
+  ui.setHeader((_tui, theme) => ({
+    invalidate() {},
+    dispose() {},
+    render(width: number): string[] {
+      return renderTeaStartupHeaderLines({ ...baseSnapshot, frameIndex: STATIC_WORDMARK_FRAME }, width, theme);
+    },
+  }));
 }
 
 export function registerStartupHeaderExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {

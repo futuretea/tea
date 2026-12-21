@@ -203,10 +203,11 @@ export function renderWorkflowPanelFooter(args: {
   activeRun: WorkflowRunSnapshot | null;
   selectedRow?: WorkflowCatalogRow;
   previewMode: "card" | "raw";
+  hasScrollablePreview?: boolean;
   innerWidth: number;
   theme: FooterThemeAdapter;
 }): string {
-  const { tab, activeRun, selectedRow, previewMode, innerWidth, theme } = args;
+  const { tab, activeRun, selectedRow, previewMode, hasScrollablePreview, innerWidth, theme } = args;
   const items: ActionHintItem[] = [];
   if (tab === "run") {
     if (activeRun?.pendingDecisions.length) items.push({ key: "a", label: "answer" });
@@ -221,6 +222,9 @@ export function renderWorkflowPanelFooter(args: {
     items.push(
       { key: "Enter", label: selectedRow?.kind === "discovered_run" ? "attach" : "run" },
       { key: "v", label: previewMode === "raw" ? "contract" : "raw .twl" },
+    );
+    if (hasScrollablePreview) items.push({ key: "[/]", label: "scroll" });
+    items.push(
       { key: "n", label: "new" },
       { key: "s", label: "save session" },
       { key: "Esc", label: "close" },

@@ -28,11 +28,11 @@ import {
 } from "./subagent-overrides.js";
 
 const MODEL_USAGE =
-  "Usage: /subagent-model [@<role>] [<provider>/<modelId> | clear [--all] | status] [--save | --save=local]";
+  "Usage: /subagent model [@<role>] [<provider>/<modelId> | clear [--all] | status] [--save | --save=local]";
 const EFFORT_USAGE =
-  `Usage: /subagent-effort [@<role>] [${VALID_SUBAGENT_EFFORTS.join("|")} | clear [--all] | status] [--save | --save=local]`;
+  `Usage: /subagent effort [@<role>] [${VALID_SUBAGENT_EFFORTS.join("|")} | clear [--all] | status] [--save | --save=local]`;
 
-type OverrideKind = "model" | "effort";
+export type OverrideKind = "model" | "effort";
 
 type ParsedOverrideCommand =
   | { ok: true; action: "interactive"; role?: string; saveTarget?: SubagentConfigTarget }
@@ -445,31 +445,18 @@ async function handleOverrideCommand(cmd: SubagentOverrideCommandContext, kind: 
   });
 }
 
-export function registerSubagentOverrideCommands(args: {
+export { getSubagentEffortCompletions, getSubagentModelCompletions };
+
+export async function executeSubagentOverrideCommand(args: {
+  kind: OverrideKind;
+  rawArgs: string;
   pi: ExtensionAPI;
+  ctx: ExtensionContext;
   env: NodeJS.ProcessEnv;
   completionCache: SubagentCompletionCache;
   loadRuntime: (cwd: string) => SubagentRuntimeSnapshot;
-}): void {
-  const { pi, env, completionCache, loadRuntime } = args;
-
-  pi.registerCommand("subagent-model", {
-    description:
-      "Switch model for newly dispatched subagents (default or @<role>): /subagent-model [@<role>] [<model> | clear [--all] | status] [--save | --save=local]",
-    getArgumentCompletions: (prefix) => getSubagentModelCompletions(prefix, completionCache),
-    async handler(rawArgs, ctx) {
-      await handleOverrideCommand({ pi, rawArgs, ctx, env, loadRuntime: () => loadRuntime(ctx.cwd) }, "model");
-      refreshCompletionCache(completionCache, loadRuntime(ctx.cwd).mounted.agents, ctx.modelRegistry);
-    },
-  });
-
-  pi.registerCommand("subagent-effort", {
-    description:
-      "Switch effort for newly dispatched subagents (default or @<role>): /subagent-effort [@<role>] [off|minimal|low|medium|high|xhigh|max | clear [--all] | status] [--save | --save=local]",
-    getArgumentCompletions: (prefix) => getSubagentEffortCompletions(prefix, completionCache),
-    async handler(rawArgs, ctx) {
-      await handleOverrideCommand({ pi, rawArgs, ctx, env, loadRuntime: () => loadRuntime(ctx.cwd) }, "effort");
-      refreshCompletionCache(completionCache, loadRuntime(ctx.cwd).mounted.agents, ctx.modelRegistry);
-    },
-  });
+}): Promise<void> {
+  const { kind, rawArgs, pi, ctx, env, completionCache, loadRuntime } = args;
+  await handleOverrideCommand({ pi, rawArgs, ctx, env, loadRuntime: () => loadRuntime(ctx.cwd) }, kind);
+  refreshCompletionCache(completionCache, loadRuntime(ctx.cwd).mounted.agents, ctx.modelRegistry);
 }

@@ -214,7 +214,7 @@ export class TeaBtwOverlay {
   private renderEmptyHintLines(innerWidth: number): string[] {
     return [
       "Enter sends a side question · Ctrl+` main · Shift+Tab size",
-      "Main session: /btw:inject · /btw:summarize · /btw:clear",
+      "Here: /inject · /summarize · /clear  ·  Main: /btw inject|summarize|clear",
     ].flatMap((text) => wrapPlainLine(text, innerWidth - 2).map((part) => ` ${this.theme.fg("dim", part)}`));
   }
 
@@ -239,7 +239,7 @@ export class TeaBtwOverlay {
       const lines = `● Error: ${block.text}`.replace(/\t/g, "    ").split(/\r\n?|\n/);
       return lines.flatMap((line) => wrapPlainLine(line, innerWidth - 2)).map((line) => ` ${this.theme.fg("error", line)}`);
     }
-    return formatTurnTimingLines(block.data, innerWidth, this.theme, { compact: innerWidth < 68 });
+    return formatTurnTimingLines(block.data, innerWidth, this.theme, { minimal: true });
   }
 
   private renderTranscriptLines(innerWidth: number): string[] {

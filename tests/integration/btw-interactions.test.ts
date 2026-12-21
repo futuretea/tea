@@ -183,12 +183,14 @@ it.each(["compact", "expanded"] as const)("keeps the %s BTW composer visible whi
 });
 
 it("reopens completed exchanges without replaying turns or reviving a cleared thread", async () => {
-  const ui = await setup({ text: "old reply" }, { text: "new reply" });
+  const ui = await setup({ text: "old reply" }, { text: "new reply" }, { text: "help reply" }, { text: "ro reply" });
   await ui.command("btw", "first question");
   await vi.waitFor(() => expect(ui.screen()).toContain("old reply"));
   ui.input("\x1b");
   expect(ui.visible()).toBe(false);
-  await ui.command("side");
+  // Esc on an active thread keeps the minimized dock bar visible
+  expect.soft(ui.dockBar()?.text).toContain("1 turn");
+  await ui.command("btw");
   expect.soft(ui.screen()).toContain("> first question");
   expect.soft(ui.screen()).toContain("old reply");
   ui.input("\x1bw");
@@ -197,19 +199,33 @@ it("reopens completed exchanges without replaying turns or reviving a cleared th
   ui.toggle();
   expect.soft(ui.screen().match(/old reply/g)).toHaveLength(1);
   expect(ui.stream).toHaveBeenCalledOnce();
-  await ui.command("btw:inject");
+  await ui.command("btw", "inject");
   expect(ui.send).toHaveBeenCalledExactlyOnceWith("[BTW side conversation handoff]\n\nUser: first question\nAssistant: old reply", { deliverAs: "followUp" });
   ui.toggle();
   await Promise.resolve();
   expect.soft(ui.screen()).toContain("old reply");
-  await ui.command("btw:new", "second question");
+  await ui.command("btw", "new second question");
   await vi.waitFor(() => expect(ui.screen()).toContain("new reply"));
   expect(ui.screen()).not.toContain("old reply");
-  await ui.command("btw:clear");
+  // In-drawer /clear command clears without sending a prompt to the model
+  ui.input("/clear");
+  ui.input("\r");
+  expect(ui.visible()).toBe(false);
   await ui.command("btw");
   expect(ui.screen()).toContain("Enter sends a side question");
   expect(ui.screen()).not.toContain("new reply");
   expect(ui.stream).toHaveBeenCalledTimes(2);
+  // Ctrl+C closes an idle empty drawer cleanly
+  ui.input("\x03");
+  expect(ui.visible()).toBe(false);
+  // Natural-language "/btw help <question>" submits as a question rather than printing usage,
+  // and multiline "/btw ask\n..." splits on any whitespace.
+  await ui.command("btw", "help me understand this");
+  await vi.waitFor(() => expect(ui.screen()).toContain("help reply"));
+  expect(ui.stream).toHaveBeenCalledTimes(3);
+  await ui.command("btw", "ask\nmultiline readonly check");
+  await vi.waitFor(() => expect(ui.screen()).toContain("ro reply"));
+  expect(ui.screen()).toContain("read-only");
 });
 
 it("reserves an accepted question before initialization and lets Esc cancel without losing a new draft", async () => {
@@ -233,11 +249,11 @@ it("rejects busy inline commands before relabeling the active turn and accepts a
   await ui.command("btw", "A");
   await vi.waitFor(() => expect(ui.stream).toHaveBeenCalledOnce());
   try {
-    for (const command of ["btw", "side", "btw:ask"]) {
+    for (const args of ["B", "ask B"]) {
       if (ui.visible()) ui.input("\x1b/");
       expect.soft(ui.dockBar()?.text).toContain("working...");
       ui.notify.mockClear();
-      await ui.command(command, "B");
+      await ui.command("btw", args);
       expect.soft(ui.notify).toHaveBeenCalledWith(expect.stringMatching(/wait|retry/i), "warning");
       expect.soft(ui.screen()).not.toContain("read-only");
     }
@@ -246,7 +262,7 @@ it("rejects busy inline commands before relabeling the active turn and accepts a
   }
   await vi.waitFor(() => expect(ui.screen()).toContain("First answer"));
   expect.soft(ui.dockBar()?.text).toContain("1 turn");
-  await ui.command("btw:ask", "B");
+  await ui.command("btw", "ask B");
   expect.soft(ui.dockBar()).toBeUndefined();
   await vi.waitFor(() => expect(ui.screen()).toContain("Second answer"));
   expect(ui.screen()).toContain("read-only");
@@ -255,21 +271,21 @@ it("rejects busy inline commands before relabeling the active turn and accepts a
 
 it("marks output-limited replies as incomplete and excludes them from handoff and replay", async () => {
   const ui = await setup({ text: "unfinished reply", stopReason: "length" }, { text: "complete reply" });
-  await ui.command("btw:ask", "first");
+  await ui.command("btw", "ask first");
   await vi.waitFor(() => expect(ui.events.at(-1)?.kind).toBe("agent_end"));
   expect.soft(ui.screen()).toContain("unfinished reply");
   expect.soft(ui.screen()).toMatch(/truncated|output limit/i);
   expect.soft(ui.events.at(-1)?.outcome).not.toBe("completed");
   expect.soft(ui.side().getExchanges()).toEqual([]);
-  await ui.command("btw:inject");
+  await ui.command("btw", "inject");
   expect.soft(ui.send).not.toHaveBeenCalled();
-  await ui.command("btw:ask", "second");
+  await ui.command("btw", "ask second");
   await vi.waitFor(() => expect(ui.screen()).toContain("complete reply"));
+  expect(ui.side().getExchanges()).toEqual([{ user: "second", assistant: "complete reply" }]);
   ui.input("\x1b");
-  await ui.command("btw:ask");
-  expect(ui.screen()).not.toContain("unfinished reply");
+  await ui.command("btw", "ask");
   expect(ui.screen()).toContain("complete reply");
-  await ui.command("btw:inject");
+  await ui.command("btw", "inject");
   expect(ui.send).toHaveBeenCalledExactlyOnceWith("[BTW side conversation handoff]\n\nUser: second\nAssistant: complete reply", { deliverAs: "followUp" });
 });
 
@@ -278,34 +294,34 @@ it("does not send failed, aborted or truncated summaries and keeps the thread av
     { text: "original" }, { text: "failed", error: "Model unavailable" }, { text: "partial", stopReason: "aborted" },
     { text: "incomplete summary", stopReason: "length" }, { text: "summary" },
   );
-  await ui.command("btw:ask", "question");
+  await ui.command("btw", "ask question");
   await vi.waitFor(() => expect(ui.side().getExchanges()).toHaveLength(1));
   const count = ui.events.length;
   for (const expected of [/Model unavailable/i, /cancel|abort/i, /truncated|output limit/i]) {
-    await ui.command("btw:summarize");
+    await ui.command("btw", "summarize");
     expect.soft(ui.send).not.toHaveBeenCalled();
     expect.soft(ui.notify).toHaveBeenLastCalledWith(expect.stringMatching(expected), expect.stringMatching(/warning|error/));
     expect.soft(ui.visible()).toBe(true);
   }
-  await ui.command("btw:summarize");
+  await ui.command("btw", "summarize");
   expect(ui.events).toHaveLength(count);
   expect(ui.send).toHaveBeenCalledExactlyOnceWith("[BTW side conversation handoff]\n\nsummary", { deliverAs: "followUp" });
-  await ui.command("btw:inject");
+  await ui.command("btw", "inject");
   expect(ui.send).toHaveBeenLastCalledWith("[BTW side conversation handoff]\n\nUser: question\nAssistant: original", { deliverAs: "followUp" });
 });
 
 it.each([true, false])("keeps a failed attempt out of the accepted reply (cancel: %s)", async (cancel) => {
   const ui = await setup({ text: "Use A", error: "stream was interrupted" }, { text: "Use B" });
-  await ui.command("btw:ask", "choose");
+  await ui.command("btw", "ask choose");
   await vi.waitFor(() => expect(ui.events.some((e) => e.kind === "turn_end")).toBe(true));
   if (cancel) {
     ui.input("\x1b");
     await vi.waitFor(() => expect(ui.side().isBusy()).toBe(false));
     expect.soft(ui.events.at(-1)?.outcome).toBe("aborted");
     expect.soft(ui.side().getExchanges()).toEqual([]);
-    await ui.command("btw:inject");
+    await ui.command("btw", "inject");
     expect.soft(ui.send).not.toHaveBeenCalled();
-    await ui.command("btw:ask", "choose");
+    await ui.command("btw", "ask choose");
   }
   await vi.waitFor(() => expect(ui.stream).toHaveBeenCalledTimes(2), { timeout: 6000 });
   await vi.waitFor(() => expect(ui.side().isBusy()).toBe(false));
@@ -368,7 +384,7 @@ it("generates BTW next-message ghost suggestion after completed turn, accepts wi
     },
   });
 
-  await ui.command("btw:ask", "Where is auth validated?");
+  await ui.command("btw", "ask Where is auth validated?");
   await vi.waitFor(() => expect(ui.screen()).toContain("Verify token expiry handling next"));
   expect.soft(ui.screen()).toContain("Tab accept");
   expect.soft(streamSimple).toHaveBeenCalledTimes(1);
@@ -453,14 +469,14 @@ it("fails closed when promptSuggestion.model is unresolved and aborts in-flight 
   });
 
   // 1. Unresolved configured model must fail closed (zero streamSimple calls)
-  await ui.command("btw:ask", "First question");
+  await ui.command("btw", "ask First question");
   await vi.waitFor(() => expect(ui.screen()).toContain("Answer."));
   await new Promise((r) => setTimeout(r, 20));
   expect(streamSimple).not.toHaveBeenCalled();
 
   // 2. Remove override; typing while suggestion is in-flight aborts it and skips stale usage
   writeFileSync(join(dir, "tea.local.json"), JSON.stringify({ promptSuggestion: { enabled: true } }), "utf8");
-  await ui.command("btw:ask", "Second question");
+  await ui.command("btw", "ask Second question");
   await vi.waitFor(() => expect(streamSimple).toHaveBeenCalledTimes(1));
   expect(capturedSignal?.aborted).toBe(false);
   expect(capturedReasoning).toBeUndefined();

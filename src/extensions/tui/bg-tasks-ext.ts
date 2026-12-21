@@ -43,7 +43,7 @@ const BgTaskParameters = Type.Object({
   command: Type.Optional(Type.String({ description: "Shell command to run in the background (required for start)." })),
   label: Type.Optional(Type.String({ description: "Optional short display label (defaults to command summary)." })),
   cwd: Type.Optional(Type.String({ description: "Optional working directory relative to current cwd or absolute." })),
-  id: Type.Optional(Type.String({ description: "Managed task id such as bg-1 (required for logs and stop)." })),
+  id: Type.Optional(Type.String({ description: "Managed task id such as sh-1 (required for logs and stop)." })),
   tail: Type.Optional(Type.Number({ description: "Number of recent log lines to return for logs (default 80)." })),
 });
 

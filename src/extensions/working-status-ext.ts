@@ -14,7 +14,7 @@ import {
   parseTurnTimingData,
 } from "../core/tui/turn-telemetry.js";
 import { TurnTelemetryTracker, hasAssistantDeltaContent } from "../core/tui/turn-telemetry-tracker.js";
-import { isInteractiveTuiMode } from "./session/branch-state.js";
+import { isInteractiveTuiMode, readSessionDetailedTelemetryMode } from "./session/branch-state.js";
 
 export {
   type TeaTurnTimingData,
@@ -193,13 +193,19 @@ function ensureWorkingTicker(state: WorkingControllerState, now: () => number): 
   state.tickTimer.unref?.();
 }
 
-function registerTurnTimingRenderer(pi: ExtensionAPI): void {
+function registerTurnTimingRenderer(pi: ExtensionAPI, getCtx: () => ExtensionContext | null): void {
   if (typeof pi.registerEntryRenderer !== "function") return;
-  pi.registerEntryRenderer<TeaTurnTimingData>(TURN_TIMING_ENTRY_TYPE, (entry, _options, theme) => {
+  pi.registerEntryRenderer<TeaTurnTimingData>(TURN_TIMING_ENTRY_TYPE, (entry, options, theme) => {
     const parsed = parseTurnTimingData(entry.data);
     if (!parsed) return undefined;
-    return makeCachedLinesComponent((width: number) =>
-      formatTurnTimingLines(parsed, width, theme as unknown as TurnTimingTheme),
+    const isDetailed = () => {
+      if (options?.expanded) return true;
+      const activeCtx = getCtx();
+      return activeCtx ? readSessionDetailedTelemetryMode(activeCtx) : false;
+    };
+    return makeCachedLinesComponent(
+      (width: number) => formatTurnTimingLines(parsed, width, theme as unknown as TurnTimingTheme, { minimal: !isDetailed() }),
+      () => (isDetailed() ? 1 : 0),
     );
   });
 }
@@ -257,9 +263,9 @@ export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => numb
     lastRendered: undefined,
   };
 
-  registerTurnTimingRenderer(pi);
-  pi.on("session_start", (_event, ctx) => resetSessionWorkingState(state, ctx, now));
-  pi.on("session_tree", () => state.prefixMonitor.reset());
+  registerTurnTimingRenderer(pi, () => state.activeCtx);
+  pi.on("session_start", (_event, ctx) => { resetSessionWorkingState(state, ctx, now); state.activeCtx = ctx; });
+  pi.on("session_tree", (_event, ctx) => { state.prefixMonitor.reset(); state.activeCtx = ctx; });
   pi.on("session_compact", () => state.prefixMonitor.reset());
   pi.on("session_shutdown", (_event, ctx) => resetSessionWorkingState(state, ctx, now));
 
@@ -319,5 +325,6 @@ export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => numb
   pi.on("agent_end", (event, ctx) => {
     recordTurnTiming(pi, state, event, ctx, now);
     resetWorkingState(state, ctx, now);
+    state.activeCtx = ctx;
   });
 }

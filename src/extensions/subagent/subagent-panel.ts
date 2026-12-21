@@ -37,6 +37,7 @@ export class TeaSubagentDashboard {
   private readonly tui: SubagentDashboardTui;
   private readonly theme: FooterThemeAdapter;
   private readonly onAction: (action: SubagentDashboardAction) => void;
+  private readonly onLiveAction?: (action: SubagentDashboardAction) => void;
   private closed = false;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -46,11 +47,13 @@ export class TeaSubagentDashboard {
     theme: FooterThemeAdapter,
     onAction: (action: SubagentDashboardAction) => void,
     initialRunId?: string,
+    onLiveAction?: (action: SubagentDashboardAction) => void,
   ) {
     this.state = new SubagentDashboardState(data, initialRunId);
     this.tui = tui;
     this.theme = theme;
     this.onAction = onAction;
+    this.onLiveAction = onLiveAction;
     this.syncTicker();
   }
 
@@ -65,6 +68,13 @@ export class TeaSubagentDashboard {
     if (this.closed) return;
     const action = this.state.handleInput(data);
     if (action) {
+      if (
+        this.onLiveAction &&
+        (action.kind === "cycle_effort" || action.kind === "stop_bg" || action.kind === "clear_overrides")
+      ) {
+        this.onLiveAction(action);
+        return;
+      }
       this.closeWith(action);
       return;
     }
@@ -101,6 +111,7 @@ export class TeaSubagentDashboard {
       this.tickTimer = setInterval(() => {
         if (!this.closed) this.tui.requestRender();
       }, LIVE_TICK_MS);
+      this.tickTimer.unref?.();
     }
   }
 
@@ -232,7 +243,7 @@ function applyDashboardAction(
     return;
   }
   if (action.kind === "prefill_model") {
-    ctx.ui.setEditorText(action.role ? `/subagent-model @${action.role} ` : "/subagent-model ");
+    ctx.ui.setEditorText(action.role ? `/subagent model @${action.role} ` : "/subagent model ");
     return;
   }
   if (action.kind === "stop_bg") {
@@ -269,7 +280,18 @@ export async function openSubagentDashboard(params: {
   let action: SubagentDashboardAction | undefined;
   try {
     action = await ctx.ui.custom<SubagentDashboardAction>((tui, theme, _kb, done) => {
-      const panel = new TeaSubagentDashboard(loadData(), tui, theme as FooterThemeAdapter, done, initialRunId);
+      const panel = new TeaSubagentDashboard(
+        loadData(),
+        tui,
+        theme as FooterThemeAdapter,
+        done,
+        initialRunId,
+        (liveAction) => {
+          if (getEpoch && getEpoch() !== startEpoch) return;
+          applyDashboardAction(liveAction, pi, ctx, bgManager);
+          panel.refreshData(loadData());
+        },
+      );
       panelRef = panel;
       setActiveCloser?.(() => panel.forceClose());
       return panel;

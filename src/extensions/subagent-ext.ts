@@ -32,7 +32,8 @@ import {
   createSubagentBlinkController,
   syncActiveSubagentsWidget,
 } from "./subagent-ui.js";
-import { registerSubagentOverrideCommands } from "./subagent-override-commands.js";
+import { executeSubagentOverrideCommand } from "./subagent-override-commands.js";
+import { getSubagentArgumentCompletions } from "./subagent/subagent-slash.js";
 import {
   type SubagentCompletionCache,
   applyOverridesToMountedAgents,
@@ -339,7 +340,7 @@ function injectMountedAgentCatalog(
     return undefined;
   }
 
-  // Keep sections.tea_agents frozen for the active prefix window so mid-session /subagent-model
+  // Keep sections.tea_agents frozen for the active prefix window so mid-session /subagent model/effort
   // or config updates do not invalidate prompt caches; deliver changes via an append-only tail note.
   applyAgentCatalogSection(systemPromptOptions, catalogWindow.committedCatalog);
   if (liveCatalog === catalogWindow.lastAnnouncedCatalog) return undefined;
@@ -549,10 +550,11 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
   registerBackgroundSubagentRenderer(pi);
   registerSingleSubagentTool(pi, env, activeRuns, historyStore, blink, runtimeCache, bgManager);
   registerParallelReadonlySubagentsTool(pi, env, activeRuns, historyStore, blink, runtimeCache);
-  registerSubagentOverrideCommands({ pi, env, completionCache, loadRuntime });
 
   pi.registerCommand("subagent", {
-    description: "Open interactive subagent dashboard or run/resume/stop: /subagent [dashboard | @<agent> <prompt> | resume <id> <prompt> | stop <bg-id> | history [id] | list]",
+    description:
+      "Open subagent dashboard, switch model/effort, or run/resume/stop: /subagent [dashboard | model ... | effort ... | @<agent> <prompt> | resume <id> <prompt> | stop <sa-id> | history [id] | list]",
+    getArgumentCompletions: (prefix) => getSubagentArgumentCompletions(prefix, completionCache),
     async handler(args, ctx) {
       await handleSubagentSlashCommand({
         rawArgs: args,
@@ -576,6 +578,8 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
             },
           }),
         stopBackground: (bgId) => bgManager.stop(bgId),
+        onOverrideCommand: (kind, overrideArgs) =>
+          executeSubagentOverrideCommand({ kind, rawArgs: overrideArgs, pi, ctx, env, completionCache, loadRuntime }),
         runTask: (task) =>
           executeConfiguredSubagent({ task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`, activeRuns, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache }),
       });

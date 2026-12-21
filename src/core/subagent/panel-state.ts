@@ -165,11 +165,11 @@ export class SubagentDashboardState {
   private handleRunsInput(data: string): SubagentDashboardAction | null {
     const rows = this.buildRunRows();
     if (rows.length === 0) return null;
-    if (matchesKey(data, "up")) {
+    if (matchesKey(data, "up") || data === "k") {
       this.runIndex = (this.runIndex - 1 + rows.length) % rows.length;
       return null;
     }
-    if (matchesKey(data, "down")) {
+    if (matchesKey(data, "down") || data === "j") {
       this.runIndex = (this.runIndex + 1) % rows.length;
       return null;
     }
@@ -237,11 +237,11 @@ export class SubagentDashboardState {
   private handleAgentsInput(data: string): SubagentDashboardAction | null {
     const agents = this.data.agents;
     if (agents.length === 0) return null;
-    if (matchesKey(data, "up")) {
+    if (matchesKey(data, "up") || data === "k") {
       this.agentIndex = (this.agentIndex - 1 + agents.length) % agents.length;
       return null;
     }
-    if (matchesKey(data, "down")) {
+    if (matchesKey(data, "down") || data === "j") {
       this.agentIndex = (this.agentIndex + 1) % agents.length;
       return null;
     }

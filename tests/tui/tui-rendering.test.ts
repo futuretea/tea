@@ -387,18 +387,20 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     expect(classifyComposerIntent("/tools")).toBe("command");
     expect(classifyComposerIntent("/skill:debug fix")).toBe("skill");
 
-    const idleLines = formatComposerHintLines({ intent: "empty", isWorking: false, tipIndex: 0 }, 120, ANY_ANSI_THEME);
-    expect(idleLines).toHaveLength(1);
-    const idleRendered = await renderInVirtualTerminal(idleLines, { cols: 120 });
-    expect(idleRendered.rows[0]).toContain("Message");
-    expect(idleRendered.rows[0]).toContain("Tip: /btw");
-    expect(formatComposerHintLines({ intent: "empty", isWorking: true, tipIndex: 0 }, 120, ANY_ANSI_THEME)).toEqual([]);
-    expect(formatComposerHintLines({ intent: "empty", isWorking: false, isPromptActive: true, tipIndex: 0 }, 120, ANY_ANSI_THEME)).toEqual([]);
+    const idleLines = formatComposerHintLines({ intent: "empty", isWorking: false }, 120, ANY_ANSI_THEME);
+    expect(idleLines).toEqual([]);
+    expect(formatComposerHintLines({ intent: "prompt", isWorking: false }, 120, ANY_ANSI_THEME)).toEqual([]);
+    const suggestionLines = formatComposerHintLines({ intent: "empty", isWorking: false, hasSuggestion: true }, 120, ANY_ANSI_THEME);
+    expect(suggestionLines).toHaveLength(1);
+    const sugRendered = await renderInVirtualTerminal(suggestionLines, { cols: 120 });
+    expect(sugRendered.rows[0]).toContain("Tab");
+    expect(sugRendered.rows[0]).toContain("Esc");
+    expect(formatComposerHintLines({ intent: "empty", isWorking: true }, 120, ANY_ANSI_THEME)).toEqual([]);
+    expect(formatComposerHintLines({ intent: "empty", isWorking: false, isPromptActive: true }, 120, ANY_ANSI_THEME)).toEqual([]);
 
-    const shellLines = formatComposerHintLines({ intent: "bash", isWorking: false, tipIndex: 0 }, 80, ANY_ANSI_THEME);
+    const shellLines = formatComposerHintLines({ intent: "bash", isWorking: false }, 80, ANY_ANSI_THEME);
     const shellRendered = await renderInVirtualTerminal(shellLines, { cols: 80 });
     expect(shellRendered.rows[0]).toContain("Shell");
-    expect(shellRendered.rows[0]).not.toContain("Tip:");
 
     // ComposerHintController mounts, updates intent/working state, and cleans up on dispose
     const ctrl = new ComposerHintController();
@@ -509,7 +511,8 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       const combined = [...turnLines, ...editorLines].map((line) => line.replace(/\x1b_[^\x07]*\x07/g, ""));
       const rendered = await renderInVirtualTerminal(combined, { cols });
       expect(rendered.wrappedRows).toEqual([]);
-      expect(rendered.rows[0]).toBe(` ${"╌".repeat(cols - 2)} `);
+      expect(rendered.rows[0]).toBe("");
+      expect(rendered.rows[1]).toContain("> hello turn");
       expect(rendered.rows[2]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
       expect(rendered.rows[4]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
     }
@@ -632,7 +635,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
 
     for (const cols of [60, 80, 120]) {
       const lines = [
-        ...formatTurnHeaderLines("Fix Linux libc and release 0.5.1", cols, ANY_ANSI_THEME, startedAt),
+        ...formatTurnHeaderLines("Fix Linux libc and release 0.5.1", cols, ANY_ANSI_THEME, startedAt, { showRule: true }),
         ...formatTurnTimingLines(telemetry, cols, ANSI_THEME),
       ];
       const rendered = await renderInVirtualTerminal(lines, { cols });
@@ -654,6 +657,18 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
         expect(joined).toContain("48.2 tok/s");
         expect(joined).toContain("$0.024");
       }
+
+      // Default light turn header + minimal single-line timing stay clean without wrapping
+      const quietLines = [
+        ...formatTurnHeaderLines("Fix Linux libc and release 0.5.1", cols, ANY_ANSI_THEME, startedAt),
+        ...formatTurnTimingLines(telemetry, cols, ANSI_THEME, { minimal: true }),
+      ];
+      const quietVt = await renderInVirtualTerminal(quietLines, { cols });
+      expect(quietVt.wrappedRows).toEqual([]);
+      expect(quietVt.rows[0]).toBe("");
+      expect(quietVt.rows[1]).toContain("> Fix Linux libc");
+      expect(quietVt.rows[2]).toContain("17.9s");
+      expect(quietVt.rows[2]).not.toContain("TTFT");
     }
   });
 });

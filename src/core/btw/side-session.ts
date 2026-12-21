@@ -479,9 +479,9 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
         };
   const modeNote =
     options.mode === "readonly"
-      ? "Mode: read-only (/btw:ask). Only read/grep/find/ls tools are available."
+      ? "Mode: read-only (/btw ask). Only read/grep/find/ls tools are available."
       : options.mode === "tangent"
-        ? "Mode: contextless tangent (/btw:tangent)."
+        ? "Mode: contextless tangent (/btw tangent)."
         : "Mode: contextual side conversation (/btw).";
 
   const seeded = buildSeededBtwSessionManager(options.cwd, options.mode, options.mainEntries, options.mainLeafId);

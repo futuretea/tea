@@ -131,9 +131,11 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
         (a) => emitted.push(a),
       );
       if (key === "a") {
+        expect(ov.capturesViewportInput).toBe(true);
         const lines = ov.render(90).map(stripTerminalSequences);
         expect(lines.every((l) => measureVisibleWidth(l) <= 90)).toBe(true);
         const text = lines.join("\n");
+        expect(text).not.toContain("╭");
         expect(text).toContain("[Active Run]");
         expect(text).toContain("DECISION");
         expect(text).toContain("✓ write");
@@ -178,6 +180,40 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
 
     catOverlay.handleInput("\r");
     expect(catActions).toEqual([{ kind: "run", name: "review-cycle" }]);
+
+    // Shift+Tab switches tabs and Ctrl+C closes inline panel cleanly
+    const keyActions: WorkflowPanelAction[] = [];
+    const keyOv = new WorkflowDashboardOverlay(
+      { requestRender: () => {}, terminal: { rows: 20, columns: 80 } },
+      plainTheme,
+      { activeRun, discoveredRuns: [activeRun], catalog, loadPreview: async () => "CARD" },
+      (a) => keyActions.push(a),
+    );
+    keyOv.handleInput("\x1b[Z"); // Shift+Tab -> Catalog
+    expect(keyOv.render(80).map(stripTerminalSequences).join("\n")).toContain("[Catalog (");
+    keyOv.handleInput("\x03"); // Ctrl+C -> close
+    expect(keyActions).toEqual([{ kind: "close" }]);
+    keyOv.dispose();
+
+    // openWorkflowDashboardOverlay mounts inline (no overlay: true)
+    let capturedOpts: unknown = "unset";
+    const inlineCtx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        custom: async (_factory: unknown, opts?: unknown) => {
+          capturedOpts = opts;
+          return { kind: "close" as const };
+        },
+      },
+    } as unknown as ExtensionContext;
+    await openWorkflowDashboardOverlay(inlineCtx, {
+      activeRun: null,
+      discoveredRuns: [],
+      catalog,
+      loadPreview: async () => "",
+    });
+    expect(capturedOpts).toBeUndefined();
 
     // AbortSignal dismisses live overlay cleanly and blocks pre-aborted openWorkflowDashboardOverlay
     const ac = new AbortController();

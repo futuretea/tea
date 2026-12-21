@@ -19,22 +19,9 @@ export interface ComposerHintState {
   readonly intent: ComposerIntent;
   readonly isWorking: boolean;
   readonly isPromptActive?: boolean;
-  readonly tipIndex: number;
+  readonly tipIndex?: number;
   readonly hasSuggestion?: boolean;
 }
-
-export const COMPOSER_TIP_ROTATE_MS = 30_000;
-
-export const COMPOSER_IDLE_TIPS: readonly string[] = [
-  "Tip: /btw asks a quick side question without leaving this turn",
-  "Tip: /tools toggles compact bullet timeline or verbose previews",
-  "Tip: /footer detailed shows token usage, cache hit rate, and cost",
-  "Tip: /readonly enables read-only guardrail mode for safe exploration",
-  "Tip: /subagent runs isolated role-capable subagents",
-  "Tip: /wf opens the workflow dashboard to run, create, or track TWL workflows",
-  "Tip: /plan drafts a structured plan before editing files",
-  "Tip: /theme switches between tea-dark and tea-light",
-];
 
 export function classifyComposerIntent(draft: string): ComposerIntent {
   const trimmed = draft.trimStart();
@@ -96,12 +83,19 @@ export function resolveComposerChrome(intent: ComposerIntent): ComposerChromeSty
 
 function formatSuggestionHintLine(safeWidth: number, theme: ActionHintTheme): string {
   const sep = theme.fg("dim", " · ");
-  const accept = formatActionHintItems([{ key: "Tab", label: "accept" }], theme);
-  const full = ` ${theme.bold(theme.fg("accent", "Suggested next message"))}${sep}${accept}`;
+  const fullActions = formatActionHintItems(
+    [
+      { key: "Tab", label: "accept" },
+      { key: "Esc", label: "dismiss" },
+    ],
+    theme,
+  );
+  const full = ` ${theme.bold(theme.fg("accent", "Suggested next message"))}${sep}${fullActions}`;
   if (measureVisibleWidth(full) <= safeWidth) return full;
-  const compact = ` ${theme.bold(theme.fg("accent", "Suggestion"))}${sep}${accept}`;
+  const acceptOnly = formatActionHintItems([{ key: "Tab", label: "accept" }], theme);
+  const compact = ` ${theme.bold(theme.fg("accent", "Suggestion"))}${sep}${acceptOnly}`;
   if (measureVisibleWidth(compact) <= safeWidth) return compact;
-  return truncateAnsiToWidth(` ${accept}`, safeWidth);
+  return truncateAnsiToWidth(` ${acceptOnly}`, safeWidth);
 }
 
 export function formatComposerHintLines(
@@ -111,9 +105,10 @@ export function formatComposerHintLines(
 ): string[] {
   if (state.isWorking || state.isPromptActive) return [];
   const safeWidth = Math.max(1, Math.floor(width));
-  if (state.intent === "empty" && state.hasSuggestion) {
-    return [formatSuggestionHintLine(safeWidth, theme)];
+  if (state.intent === "empty") {
+    return state.hasSuggestion ? [formatSuggestionHintLine(safeWidth, theme)] : [];
   }
+  if (state.intent === "prompt") return [];
   const chrome = resolveComposerChrome(state.intent);
   const sep = theme.fg("dim", " · ");
   const modeText = theme.bold(theme.fg(chrome.modeColor, chrome.modeLabel));
@@ -125,19 +120,6 @@ export function formatComposerHintLines(
       ? ` ${modeText}${sep}${formatActionHintItems([chrome.hints[0]], theme)}`
       : ` ${modeText}`;
   const left = measureVisibleWidth(fullLeft) <= safeWidth ? fullLeft : compactLeft;
-
-  if (state.intent !== "empty") {
-    return [truncateAnsiToWidth(left, safeWidth)];
-  }
-
-  const tipRaw = COMPOSER_IDLE_TIPS[Math.abs(state.tipIndex) % COMPOSER_IDLE_TIPS.length] ?? "";
-  if (!tipRaw) return [truncateAnsiToWidth(left, safeWidth)];
-  const right = `${theme.fg("dim", tipRaw)} `;
-  const leftW = measureVisibleWidth(left);
-  const rightW = measureVisibleWidth(right);
-  if (leftW + rightW + 4 <= safeWidth) {
-    return [`${left}${" ".repeat(safeWidth - leftW - rightW)}${right}`];
-  }
   return [truncateAnsiToWidth(left, safeWidth)];
 }
 
@@ -155,8 +137,6 @@ export class ComposerHintController {
   private isWorking = false;
   private isPromptActive = false;
   private hasSuggestion = false;
-  private tipIndex = 0;
-  private tipTimer: ReturnType<typeof setInterval> | null = null;
   private requestRender: (() => void) | null = null;
 
   getSnapshot(): ComposerHintState {
@@ -164,7 +144,6 @@ export class ComposerHintController {
       intent: this.intent,
       isWorking: this.isWorking,
       isPromptActive: this.isPromptActive,
-      tipIndex: this.tipIndex,
       hasSuggestion: this.hasSuggestion && this.isDraftStrictlyEmpty,
     };
   }
@@ -196,23 +175,6 @@ export class ComposerHintController {
     this.requestRender?.();
   }
 
-  private stopTimer(): void {
-    if (this.tipTimer !== null) {
-      clearInterval(this.tipTimer);
-      this.tipTimer = null;
-    }
-  }
-
-  private ensureTimer(): void {
-    if (this.tipTimer !== null) return;
-    this.tipTimer = setInterval(() => {
-      if (this.isWorking || this.isPromptActive || this.intent !== "empty" || this.hasSuggestion) return;
-      this.tipIndex = (this.tipIndex + 1) % COMPOSER_IDLE_TIPS.length;
-      this.requestRender?.();
-    }, COMPOSER_TIP_ROTATE_MS);
-    this.tipTimer.unref?.();
-  }
-
   mount(ctx: ExtensionContext): void {
     this.isWorking = false;
     this.isPromptActive = false;
@@ -223,12 +185,10 @@ export class ComposerHintController {
       COMPOSER_HINT_WIDGET_KEY,
       (tui, theme) => {
         this.requestRender = () => tui.requestRender();
-        this.ensureTimer();
         return {
           render: (width: number) => formatComposerHintLines(this.getSnapshot(), width, theme),
           invalidate() {},
           dispose: () => {
-            this.stopTimer();
             this.requestRender = null;
           },
         };
@@ -238,7 +198,6 @@ export class ComposerHintController {
   }
 
   dispose(ctx?: ExtensionContext): void {
-    this.stopTimer();
     this.requestRender = null;
     this.isWorking = false;
     this.isPromptActive = false;

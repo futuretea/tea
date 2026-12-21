@@ -41,7 +41,7 @@ export interface WorkflowPanelInput {
   readonly signal?: AbortSignal;
 }
 
-interface UiWithCustomOverlay {
+interface UiWithCustomPanel {
   custom?: <T>(
     factory: (
       tui: WorkflowPanelTui,
@@ -49,20 +49,7 @@ interface UiWithCustomOverlay {
       keybindings: unknown,
       done: (result: T) => void,
     ) => WorkflowDashboardOverlay,
-    options?: {
-      overlay?: boolean;
-      overlayOptions?: () => Record<string, unknown>;
-    },
   ) => Promise<T>;
-}
-
-function resolveDashboardOverlayOptions(): Record<string, unknown> {
-  const cols = process.stdout.columns;
-  const width =
-    typeof cols === "number" && cols > 0
-      ? Math.min(108, Math.max(54, Math.floor(cols * 0.84)))
-      : "84%";
-  return { width, minWidth: 54, anchor: "center" };
 }
 
 function resolveRunTabAction(data: string, run: WorkflowRunSnapshot): WorkflowPanelAction | null {
@@ -83,6 +70,8 @@ function resolveCatalogShortcutAction(data: string, row: WorkflowCatalogRow | un
 }
 
 export class WorkflowDashboardOverlay {
+  focused = false;
+  readonly capturesViewportInput = true;
   private tab: WorkflowPanelTab;
   private readonly rows: readonly WorkflowCatalogRow[];
   private selectedIndex = 0;
@@ -237,11 +226,11 @@ export class WorkflowDashboardOverlay {
 
   handleInput(data: string): void {
     if (this.closed) return;
-    if (matchesKey(data, "escape") || data === "q") {
+    if (matchesKey(data, "ctrl+c") || matchesKey(data, "escape") || data === "q") {
       this.finish({ kind: "close" });
       return;
     }
-    if (matchesKey(data, "tab")) {
+    if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
       this.tab = this.tab === "run" ? "catalog" : "run";
       this.tui.requestRender();
       return;
@@ -252,12 +241,10 @@ export class WorkflowDashboardOverlay {
     if (shouldRender && !this.closed) this.tui.requestRender();
   }
 
-  private frameRow(content: string, innerWidth: number, borderless: boolean): string {
+  private clampRow(content: string, innerWidth: number): string {
     const clipped = truncateAnsiToWidth(content, innerWidth);
     const pad = " ".repeat(Math.max(0, innerWidth - measureVisibleWidth(clipped)));
-    if (borderless) return `${clipped}${pad}`;
-    const bar = this.theme.fg("borderMuted", "│");
-    return `${bar}${clipped}${pad}${bar}`;
+    return `${clipped}${pad}`;
   }
 
   private renderBodyLines(innerWidth: number, bodyHeight: number): string[] {
@@ -295,15 +282,13 @@ export class WorkflowDashboardOverlay {
   invalidate(): void {}
 
   render(width: number): string[] {
-    const outerWidth = Math.max(1, Math.floor(width));
-    const borderless = outerWidth < 10;
-    const innerWidth = Math.max(1, outerWidth - (borderless ? 0 : 2));
-    const frame = (line: string) => this.frameRow(line, innerWidth, borderless);
+    const innerWidth = Math.max(1, Math.floor(width));
+    const clamp = (line: string) => this.clampRow(line, innerWidth);
     const rows = this.tui.terminal?.rows ?? process.stdout.rows ?? 30;
-    const dialogHeight = Math.min(Math.max(14, Math.floor(rows * 0.78)), 28, Math.max(8, rows - 2));
-    const bodyHeight = Math.max(4, dialogHeight - 6);
+    const dialogHeight = Math.min(Math.max(15, Math.floor(rows * 0.65)), 24, Math.max(8, rows - 2));
+    const bodyHeight = Math.max(4, dialogHeight - 4);
 
-    const header = frame(
+    const header = clamp(
       renderWorkflowPanelHeader({
         tab: this.tab,
         hasActiveRun: Boolean(this.input.activeRun),
@@ -312,22 +297,20 @@ export class WorkflowDashboardOverlay {
         theme: this.theme,
       }),
     );
-    const body = this.renderBodyLines(innerWidth, bodyHeight).map(frame);
-    const footer = frame(
+    const body = this.renderBodyLines(innerWidth, bodyHeight).map(clamp);
+    const footer = clamp(
       renderWorkflowPanelFooter({
         tab: this.tab,
         activeRun: this.input.activeRun,
         selectedRow: this.selectedRow(),
         previewMode: this.previewMode,
+        hasScrollablePreview: this.lastPreviewMaxScroll > 0,
         innerWidth,
         theme: this.theme,
       }),
     );
-    const line = "─".repeat(innerWidth);
-    const border = (l: string, r: string) =>
-      borderless ? this.theme.fg("borderMuted", line) : this.theme.fg("borderMuted", `${l}${line}${r}`);
-    const rule = border("├", "┤");
-    return [border("╭", "╮"), header, rule, ...body, rule, footer, border("╰", "╯")];
+    const rule = this.theme.fg("borderMuted", "─".repeat(innerWidth));
+    return [rule, header, ...body, footer, rule];
   }
 }
 
@@ -336,11 +319,10 @@ export async function openWorkflowDashboardOverlay(
   input: WorkflowPanelInput,
 ): Promise<WorkflowPanelAction | null> {
   if (!isInteractiveTuiMode(ctx) || ctx.signal?.aborted) return null;
-  const ui = ctx.ui as UiWithCustomOverlay;
+  const ui = ctx.ui as UiWithCustomPanel;
   if (typeof ui.custom !== "function") return null;
   const mergedInput: WorkflowPanelInput = { ...input, signal: input.signal ?? ctx.signal };
   return await ui.custom<WorkflowPanelAction>(
     (tui, theme, _kb, done) => new WorkflowDashboardOverlay(tui, theme, mergedInput, done),
-    { overlay: true, overlayOptions: resolveDashboardOverlayOptions },
   );
 }

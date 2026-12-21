@@ -130,7 +130,7 @@ export class RewindPanelState {
     if (this.finished) return this.finished;
     if (matchesKey(data, "ctrl+c")) return this.finish({ kind: "cancelled" });
     if (this.candidates.length === 0) {
-      return matchesKey(data, "escape") || matchesKey(data, "enter") ? this.finish({ kind: "cancelled" }) : null;
+      return matchesKey(data, "escape") || matchesKey(data, "enter") || data === "q" ? this.finish({ kind: "cancelled" }) : null;
     }
     return this.phase === "select_checkpoint" ? this.handleCheckpointInput(data) : this.handleActionInput(data);
   }
@@ -150,11 +150,11 @@ export class RewindPanelState {
 
   private handleCheckpointInput(data: string): RewindPanelOutcome | null {
     const total = this.candidates.length;
-    if (matchesKey(data, "up")) {
+    if (matchesKey(data, "up") || data === "k") {
       this.checkpointIndex = (this.checkpointIndex - 1 + total) % total;
       return null;
     }
-    if (matchesKey(data, "down")) {
+    if (matchesKey(data, "down") || data === "j") {
       this.checkpointIndex = (this.checkpointIndex + 1) % total;
       return null;
     }
@@ -170,21 +170,22 @@ export class RewindPanelState {
       this.enterActionPhase();
       return null;
     }
-    if (matchesKey(data, "escape")) return this.finish({ kind: "cancelled" });
+    if (matchesKey(data, "escape") || data === "q") return this.finish({ kind: "cancelled" });
     return null;
   }
 
   private handleActionInput(data: string): RewindPanelOutcome | null {
     const total = this.actions.length;
+    if (data === "q") return this.finish({ kind: "cancelled" });
     if (matchesKey(data, "escape") || matchesKey(data, "left")) {
       this.phase = "select_checkpoint";
       return null;
     }
-    if (matchesKey(data, "up") && total > 0) {
+    if ((matchesKey(data, "up") || data === "k") && total > 0) {
       this.actionIndex = (this.actionIndex - 1 + total) % total;
       return null;
     }
-    if (matchesKey(data, "down") && total > 0) {
+    if ((matchesKey(data, "down") || data === "j") && total > 0) {
       this.actionIndex = (this.actionIndex + 1) % total;
       return null;
     }

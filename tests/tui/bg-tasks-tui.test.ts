@@ -299,9 +299,9 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
       undefined,
       normalMock.ctx,
     );
-    expect(okRes.details.task.id).toBe("bg-1");
-    await waitFor(() => manager.get("bg-1")?.status === "exited");
-    expect(manager.getLogs("bg-1")?.lines).toContain("custom-env-42");
+    expect(okRes.details.task.id).toBe("sh-1");
+    await waitFor(() => manager.get("sh-1")?.status === "exited");
+    expect(manager.getLogs("sh-1")?.lines).toContain("custom-env-42");
   });
 
   it("preserves running processes and re-syncs status badge across /clear (new) and stops on quit", async () => {
@@ -326,7 +326,7 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
       undefined,
       session1.ctx,
     );
-    expect(res.content[0].text).toContain("bg-1");
+    expect(res.content[0].text).toContain("sh-1");
     expect(session1.statuses.get(BG_TASKS_STATUS_KEY)).toBe("[bg: 1 running · /tasks]");
 
     // /clear triggers session_shutdown(reason: "new") -> process MUST survive
@@ -341,7 +341,7 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     // Quit triggers session_shutdown(reason: "quit") -> process MUST be stopped
     for (const fn of handlers.get("session_shutdown") ?? []) fn({ reason: "quit" }, session2.ctx);
     await waitFor(() => manager.runningCount() === 0);
-    expect(manager.get("bg-1")?.status).toBe("stopped");
+    expect(manager.get("sh-1")?.status).toBe("stopped");
   });
 
   it("mounts /tasks as an inline panel with capturesViewportInput and supports in-place stop + /bg alias", async () => {

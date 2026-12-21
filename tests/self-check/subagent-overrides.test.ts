@@ -174,12 +174,14 @@ async function runPreAbortedSubagent(
   };
 }
 
-describe("session & persistent /subagent-model and /subagent-effort commands", () => {
+describe("session & persistent /subagent model and /subagent effort commands", () => {
   it("enforces 5-level precedence independently for model and effort across single and parallel subagents", async () => {
     const { teaHome, repo } = setupAgentsFixture();
     const env = { ...process.env, TEA_HOME: teaHome };
     const h = createOverrideHarness(env, DEFAULT_MODELS);
     const ctx = h.makeCtx(repo, { thinkingLevel: "minimal" });
+    expect(h.commands.has("subagent-model")).toBe(false);
+    expect(h.commands.has("subagent-effort")).toBe(false);
 
     // Baseline: config default applies to unconfigured roles; profile config applies to @review
     const baseHelper = await runPreAbortedSubagent(h.tools, { agent: "helper", prompt: "read" }, ctx);
@@ -193,8 +195,8 @@ describe("session & persistent /subagent-model and /subagent-effort commands", (
     expect(baseReview.details?.effortPolicy).toBe("profile_override");
 
     // Set session default model & effort -> affects @helper / default, does NOT override @review's profile config
-    await h.runCmd("subagent-model", "prov/session-default", ctx);
-    await h.runCmd("subagent-effort", "medium", ctx);
+    await h.runCmd("subagent", "model prov/session-default", ctx);
+    await h.runCmd("subagent", "effort medium", ctx);
 
     const defHelper = await runPreAbortedSubagent(h.tools, { agent: "helper", prompt: "read" }, ctx);
     expect(defHelper.details?.model).toBe("prov/session-default");
@@ -206,13 +208,13 @@ describe("session & persistent /subagent-model and /subagent-effort commands", (
     expect(stillReview.details?.effort).toBe("high");
 
     // Override @review model only -> model changes, effort keeps profile config ("high")
-    await h.runCmd("subagent-model", "@review prov/review-session", ctx);
+    await h.runCmd("subagent", "model @review prov/review-session", ctx);
     const reviewModelOverridden = await runPreAbortedSubagent(h.tools, { agent: "review", prompt: "audit" }, ctx);
     expect(reviewModelOverridden.details?.model).toBe("prov/review-session");
     expect(reviewModelOverridden.details?.effort).toBe("high");
 
     // Override @review effort -> takes highest precedence
-    await h.runCmd("subagent-effort", "@review xhigh", ctx);
+    await h.runCmd("subagent", "effort @review xhigh", ctx);
     const reviewBoth = await runPreAbortedSubagent(h.tools, { agent: "review", prompt: "audit" }, ctx);
     expect(reviewBoth.details?.model).toBe("prov/review-session");
     expect(reviewBoth.details?.effort).toBe("xhigh");
@@ -239,7 +241,7 @@ describe("session & persistent /subagent-model and /subagent-effort commands", (
     expect(parRes.details?.results?.[1]?.result.effort).toBe("xhigh");
 
     // `clear` clears default slot only; @review override remains intact; effort remains intact
-    await h.runCmd("subagent-model", "clear", ctx);
+    await h.runCmd("subagent", "model clear", ctx);
     const afterDefaultClearHelper = await runPreAbortedSubagent(h.tools, { agent: "helper", prompt: "read" }, ctx);
     expect(afterDefaultClearHelper.details?.model).toBe("prov/cfg-default");
     expect(afterDefaultClearHelper.details?.effort).toBe("medium");
@@ -247,14 +249,14 @@ describe("session & persistent /subagent-model and /subagent-effort commands", (
     expect(afterDefaultClearReview.details?.model).toBe("prov/review-session");
 
     // `clear --all` clears all model overrides without touching effort overrides
-    await h.runCmd("subagent-model", "clear --all", ctx);
+    await h.runCmd("subagent", "model clear --all", ctx);
     const afterAllModelClear = await runPreAbortedSubagent(h.tools, { agent: "review", prompt: "audit" }, ctx);
     expect(afterAllModelClear.details?.model).toBe("prov/review-cfg");
     expect(afterAllModelClear.details?.effort).toBe("xhigh");
 
     // Clearing config defaults too causes an anonymous default subagent (no `agent`) to inherit parent model & thinkingLevel
-    await h.runCmd("subagent-model", "clear --save", ctx);
-    await h.runCmd("subagent-effort", "clear --all --save", ctx);
+    await h.runCmd("subagent", "model clear --save", ctx);
+    await h.runCmd("subagent", "effort clear --all --save", ctx);
     const inheritedAnon = await runPreAbortedSubagent(h.tools, { prompt: "anonymous task" }, ctx);
     expect(inheritedAnon.details?.model).toBe("parent/parent-main");
     expect(inheritedAnon.details?.effort).toBe("minimal");
@@ -267,20 +269,20 @@ describe("session & persistent /subagent-model and /subagent-effort commands", (
     const h = createOverrideHarness(env, DEFAULT_MODELS);
     const ctx = h.makeCtx(repo);
 
-    await h.runCmd("subagent-model", "unauth/locked-model", ctx);
+    await h.runCmd("subagent", "model unauth/locked-model", ctx);
     expect(h.notifications.at(-1)?.level).toBe("warning");
     expect(h.notifications.at(-1)?.message).toContain("no configured authentication");
 
-    await h.runCmd("subagent-model", "@ghost prov/session-default", ctx);
+    await h.runCmd("subagent", "model @ghost prov/session-default", ctx);
     expect(h.notifications.at(-1)?.level).toBe("warning");
     expect(h.notifications.at(-1)?.message).toContain('Unknown subagent role "@ghost"');
 
-    await h.runCmd("subagent-effort", "turbo", ctx);
+    await h.runCmd("subagent", "effort turbo", ctx);
     expect(h.notifications.at(-1)?.level).toBe("warning");
     expect(h.notifications.at(-1)?.message).toContain('Invalid subagent effort "turbo"');
 
     // Valid at set time, then auth is revoked before subagent dispatch -> MUST fail closed (no parent fallback)
-    await h.runCmd("subagent-model", "prov/session-default", ctx);
+    await h.runCmd("subagent", "model prov/session-default", ctx);
     const revokedCtx = h.makeCtx(repo, {
       modelsOverride: DEFAULT_MODELS.map((m) =>
         m.id === "session-default" ? { ...m, authed: false } : m,
@@ -298,7 +300,7 @@ describe("session & persistent /subagent-model and /subagent-effort commands", (
     const ctx = h.makeCtx(repo);
 
     // Save @helper model to shared tea.config.json
-    await h.runCmd("subagent-model", "@helper prov/helper-session --save", ctx);
+    await h.runCmd("subagent", "model @helper prov/helper-session --save", ctx);
     const sharedCfg = JSON.parse(readFileSync(join(teaHome, "tea.config.json"), "utf8")) as {
       subagents: { profiles: Record<string, { model?: string; capability?: string }> };
     };
@@ -308,7 +310,7 @@ describe("session & persistent /subagent-model and /subagent-effort commands", (
     expect(h.statuses.get("tea-subagent-overrides")).toBeUndefined();
 
     // Save local override to tea.local.json -> wins over tea.config.json
-    await h.runCmd("subagent-model", "@helper prov/session-default --save=local", ctx);
+    await h.runCmd("subagent", "model @helper prov/session-default --save=local", ctx);
     const localCfg = JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8")) as {
       subagents: { profiles: Record<string, { model?: string }> };
     };
@@ -318,11 +320,11 @@ describe("session & persistent /subagent-model and /subagent-effort commands", (
     expect(res.details?.model).toBe("prov/session-default");
 
     // Updating shared while local still overrides prints shadowing note
-    await h.runCmd("subagent-model", "@helper prov/review-cfg --save", ctx);
+    await h.runCmd("subagent", "model @helper prov/review-cfg --save", ctx);
     expect(h.notifications.at(-1)?.message).toContain("tea.local.json overrides this");
 
     // Clearing local falls back to shared config
-    await h.runCmd("subagent-model", "@helper clear --save=local", ctx);
+    await h.runCmd("subagent", "model @helper clear --save=local", ctx);
     expect(h.notifications.at(-1)?.message).toContain("tea.config.json still sets");
     const afterLocalClear = await runPreAbortedSubagent(h.tools, { agent: "helper", prompt: "read" }, ctx);
     expect(afterLocalClear.details?.model).toBe("prov/review-cfg");
@@ -336,22 +338,24 @@ describe("session & persistent /subagent-model and /subagent-effort commands", (
 
     await h.emit("session_start", { type: "session_start" }, ctx);
 
-    // Completions populated after session_start
-    const modelComps = h.commands.get("subagent-model")!.getArgumentCompletions!("@r") ?? [];
-    expect(modelComps.some((c) => c.value === "@review")).toBe(true);
-    const roleModelComps = h.commands.get("subagent-model")!.getArgumentCompletions!("@review prov/s") ?? [];
-    expect(roleModelComps.some((c) => c.value === "@review prov/session-default")).toBe(true);
-    const effortComps = h.commands.get("subagent-effort")!.getArgumentCompletions!("xh") ?? [];
-    expect(effortComps.some((c) => c.value === "xhigh")).toBe(true);
+    // Completions populated after session_start under /subagent
+    const topComps = h.commands.get("subagent")!.getArgumentCompletions!("m") ?? [];
+    expect(topComps.some((c) => c.value === "model")).toBe(true);
+    const modelComps = h.commands.get("subagent")!.getArgumentCompletions!("model @r") ?? [];
+    expect(modelComps.some((c) => c.value === "model @review")).toBe(true);
+    const roleModelComps = h.commands.get("subagent")!.getArgumentCompletions!("model @review prov/s") ?? [];
+    expect(roleModelComps.some((c) => c.value === "model @review prov/session-default")).toBe(true);
+    const effortComps = h.commands.get("subagent")!.getArgumentCompletions!("effort xh") ?? [];
+    expect(effortComps.some((c) => c.value === "effort xhigh")).toBe(true);
 
     // Interactive picker: select model for @review -> choose "Current session only"
     h.selectQueue.push("prov/review-session", "Current session only");
-    await h.runCmd("subagent-model", "@review", ctx);
+    await h.runCmd("subagent", "model @review", ctx);
     expect(h.statuses.get("tea-subagent-overrides")).toBe("[subagent: @review=review-session]");
 
     // Interactive picker: select effort -> choose "Save to tea.local.json (local override)"
     h.selectQueue.push("max", "Save to tea.local.json (local override)");
-    await h.runCmd("subagent-effort", "", ctx);
+    await h.runCmd("subagent", "effort", ctx);
     const localCfg = JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8")) as {
       subagents?: { defaultEffort?: string };
     };
@@ -379,7 +383,7 @@ describe("session & persistent /subagent-model and /subagent-effort commands", (
 
     // Esc / cancel on second step makes no mutation
     h.selectQueue.push("prov/helper-session", undefined);
-    await h.runCmd("subagent-model", "@helper", ctx);
+    await h.runCmd("subagent", "model @helper", ctx);
     expect(h.statuses.get("tea-subagent-overrides")).toBe("[subagent: @review=review-session]");
   });
 });
