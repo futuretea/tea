@@ -26,6 +26,7 @@ import {
   BG_SUBAGENT_RESULT_MESSAGE_TYPE,
   BackgroundSubagentManager,
 } from "../../src/extensions/subagent/background-manager.js";
+import { getSubagentArgumentCompletions, handleSubagentSlashCommand } from "../../src/extensions/subagent/subagent-slash.js";
 import {
   TeaSubagentDashboard,
   openSubagentDashboard,
@@ -550,5 +551,231 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
       role: "code-reviewer",
       value: "openai/gpt-5",
     });
+  });
+
+  it("renders live background steps/usage/preview, supports in-place model picker, /subagent bg, timeline cards, and live ID completions", async () => {
+    // 1) Running background item renders live tokens in Runs tab and live Steps + Live preview in Detail view
+    const fixture = makeDashboardFixture();
+    const liveRunning = {
+      ...fixture.running[0]!,
+      usage: { input: 2000, output: 500, cacheRead: 1500, cacheWrite: 0, cost: 0.01 },
+      steps: [
+        { toolName: "grep", detail: "/auth/ src/", status: "done" as const, durationMs: 40 },
+        { toolName: "read", detail: "src/core/auth.ts", status: "running" as const },
+      ],
+      preview: "Inspecting auth token boundary...",
+    };
+    const state = new SubagentDashboardState({ ...fixture, running: [liveRunning] });
+    for (const cols of [60, 80, 120]) {
+      const listLines = renderSubagentDashboard(state, cols, ANSI_THEME);
+      expect(listLines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+      const listVt = await renderInVirtualTerminal(listLines, { cols, rows: listLines.length + 2 });
+      expect(listVt.wrappedRows).toEqual([]);
+      expect(listVt.rows.join("\n")).toContain("4.0k");
+    }
+    state.handleInput("\r"); // inspect running background item
+    for (const cols of [60, 80, 120]) {
+      const detailLines = renderSubagentDashboard(state, cols, ANSI_THEME);
+      expect(detailLines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+      const detailVt = await renderInVirtualTerminal(detailLines, { cols, rows: detailLines.length + 2 });
+      expect(detailVt.wrappedRows).toEqual([]);
+      const rendered = detailVt.rows.join("\n");
+      expect(rendered).toContain("Steps (2):");
+      expect(rendered).toContain("Inspecting auth token boundary...");
+    }
+
+    // 2) In-place 'm' model selection via nested ctx.ui.select keeps dashboard open and persists override
+    const appended: Array<{ customType: string; data: unknown }> = [];
+    const pi = {
+      appendEntry(customType: string, data: unknown) {
+        appended.push({ customType, data });
+      },
+    } as unknown as ExtensionAPI;
+    let selectTitle = "";
+    let selectOptions: string[] = [];
+    let closedCount = 0;
+    const inPlaceCtx = {
+      hasUI: true,
+      mode: "tui",
+      modelRegistry: {
+        getAll: () => [
+          { provider: "openai", id: "gpt-5" },
+          { provider: "anthropic", id: "claude-sonnet-4" },
+        ],
+        hasConfiguredAuth: () => true,
+      },
+      sessionManager: {
+        getBranch: () => appended.map((e, i) => ({ id: `e${i}`, type: "custom", customType: e.customType, data: e.data })),
+        getEntries: () => appended.map((e, i) => ({ id: `e${i}`, type: "custom", customType: e.customType, data: e.data })),
+      },
+      ui: {
+        notify() {},
+        setStatus() {},
+        setEditorText() {},
+        async select(title: string, options: string[], opts?: { signal?: AbortSignal }) {
+          selectTitle = title;
+          selectOptions = options;
+          expect(opts?.signal).toBeInstanceOf(AbortSignal);
+          return "anthropic/claude-sonnet-4";
+        },
+        async custom<T>(factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => TeaSubagentDashboard): Promise<T> {
+          return await new Promise<T>((resolve) => {
+            const panel = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => { closedCount += 1; resolve(val); });
+            panel.handleInput("2"); // Agents tab
+            panel.handleInput("j"); // @code-reviewer
+            panel.handleInput("m"); // triggers in-place select without closing panel
+            setTimeout(() => {
+              expect(closedCount).toBe(0);
+              panel.handleInput("q"); // close after verifying in-place update
+            }, 15);
+          });
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    await openSubagentDashboard({
+      pi,
+      ctx: inPlaceCtx,
+      bgManager: new BackgroundSubagentManager(new Map()),
+      loadData: () => makeDashboardFixture(),
+    });
+    expect(selectTitle).toContain("@code-reviewer");
+    expect(selectOptions).toContain("anthropic/claude-sonnet-4");
+    expect(appended.some((e) => e.customType === "tea-subagent-overrides")).toBe(true);
+    const lastOverride = appended.at(-1)?.data as { profiles?: Record<string, { model?: string }> };
+    expect(lastOverride.profiles?.["code-reviewer"]?.model).toBe("anthropic/claude-sonnet-4");
+
+    // 3) Live completions for bg / stop / resume / history
+    const cache = { roles: ["code-reviewer", "research"], models: ["openai/gpt-5"] };
+    const sources = {
+      listRunning: () => [{ id: "sa-1", role: "research" }],
+      listHistory: () => fixture.history,
+    };
+    expect(getSubagentArgumentCompletions("bg @co", cache, sources)?.[0]?.value).toBe("bg @code-reviewer");
+    expect(getSubagentArgumentCompletions("stop sa", cache, sources)?.[0]?.value).toBe("stop sa-1");
+    expect(getSubagentArgumentCompletions("resume 1", cache, sources)?.[0]?.value).toBe("resume 1");
+    expect(getSubagentArgumentCompletions("history 1", cache, sources)?.[0]?.value).toBe("history 1");
+
+    // 4) /subagent bg launches background run & manual /subagent publishes settled timeline card instead of toast wall
+    const notices: Array<{ text: string; level: string }> = [];
+    const publishedCards: Array<{ text: string; result: unknown }> = [];
+    const bgCalls: Array<{ agent?: string; prompt: string }> = [];
+    const slashCtx = {
+      hasUI: true,
+      mode: "tui",
+      ui: { notify: (text: string, level = "info") => notices.push({ text, level }) },
+    } as unknown as ExtensionContext;
+    const historyStore = new SubagentRunHistoryStore();
+    await handleSubagentSlashCommand({
+      rawArgs: "bg @research check cache",
+      ctx: slashCtx,
+      historyStore,
+      loadMounted: () => ({ agents: [], warnings: [] }),
+      launchBackground: (task) => {
+        bgCalls.push(task);
+        return { ok: true, bgId: "sa-9", role: task.agent ?? "subagent", capability: "readonly" };
+      },
+      runTask: async () => ({ text: "unused" }),
+    });
+    expect(bgCalls).toEqual([{ agent: "research", prompt: "check cache" }]);
+    expect(notices.some((n) => n.text.includes("#sa-9"))).toBe(true);
+
+    notices.length = 0;
+    await handleSubagentSlashCommand({
+      rawArgs: "@research summarize architecture",
+      ctx: slashCtx,
+      historyStore,
+      loadMounted: () => ({ agents: [], warnings: [] }),
+      publishResultCard: (text, result) => {
+        publishedCards.push({ text, result });
+        return true;
+      },
+      runTask: async () => ({
+        text: "[subagent] ok",
+        result: {
+          status: "completed",
+          summary: "Architecture looks clean.",
+          turnsUsed: 2,
+          durationMs: 400,
+          toolsAllowed: ["read"],
+          capability: "readonly",
+          agent: "research",
+          loadedSkills: [],
+          mutated: false,
+        },
+      }),
+    });
+    expect(publishedCards).toHaveLength(1);
+    expect(notices.map((n) => n.text)).toEqual(["Starting isolated subagent @research..."]);
+
+    // When publishResultCard fails (returns false), slash command falls back to notify
+    notices.length = 0;
+    await handleSubagentSlashCommand({
+      rawArgs: "@research fallback check",
+      ctx: slashCtx,
+      historyStore,
+      loadMounted: () => ({ agents: [], warnings: [] }),
+      publishResultCard: () => false,
+      runTask: async () => ({
+        text: "[subagent] fallback text",
+        result: {
+          status: "completed",
+          summary: "Fallback ok.",
+          turnsUsed: 1,
+          durationMs: 100,
+          toolsAllowed: ["read"],
+          capability: "readonly",
+          agent: "research",
+          loadedSkills: [],
+          mutated: false,
+        },
+      }),
+    });
+    expect(notices.some((n) => n.text.includes("[subagent] fallback text"))).toBe(true);
+
+    // 5) Force-closing dashboard aborts in-flight nested ctx.ui.select signal cleanly
+    let capturedSignal: AbortSignal | undefined;
+    let activeCloser: (() => void) | null = null;
+    const abortCtx = {
+      hasUI: true,
+      mode: "tui",
+      modelRegistry: {
+        getAll: () => [{ provider: "openai", id: "gpt-5" }],
+        hasConfiguredAuth: () => true,
+      },
+      sessionManager: { getBranch: () => [], getEntries: () => [] },
+      ui: {
+        notify() {},
+        setStatus() {},
+        setEditorText() {},
+        select(_title: string, _options: string[], opts?: { signal?: AbortSignal }) {
+          capturedSignal = opts?.signal;
+          return new Promise<string | undefined>((resolve) => {
+            opts?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+          });
+        },
+        async custom<T>(factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => TeaSubagentDashboard): Promise<T> {
+          return await new Promise<T>((resolve) => {
+            const panel = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => resolve(val));
+            panel.handleInput("2"); // Agents tab
+            panel.handleInput("m"); // start in-flight select
+            setTimeout(() => {
+              activeCloser?.(); // simulate session_tree / session_shutdown force-close
+            }, 10);
+          });
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    await openSubagentDashboard({
+      pi,
+      ctx: abortCtx,
+      bgManager: new BackgroundSubagentManager(new Map()),
+      loadData: () => makeDashboardFixture(),
+      setActiveCloser: (closer) => {
+        activeCloser = closer;
+      },
+    });
+    expect(capturedSignal?.aborted).toBe(true);
   });
 });

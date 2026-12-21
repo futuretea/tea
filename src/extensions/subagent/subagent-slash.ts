@@ -23,11 +23,12 @@ import {
 } from "../subagent-overrides.js";
 
 const SUBAGENT_USAGE =
-  "Usage: /subagent [dashboard] | [@<agent>] <prompt> | model [...] | effort [...] | resume <run-id> <prompt> | stop <sa-id> | history [id] | list | help";
+  "Usage: /subagent [dashboard] | [@<agent>] <prompt> | bg [@<agent>] <prompt> | model [...] | effort [...] | resume <run-id> <prompt> | stop <sa-id> | history [id] | list | help";
 const MAX_SINGLE_SUBAGENT_SUMMARY_CHARS = 16_000;
 
 const SUBAGENT_SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }> = [
   { value: "dashboard", description: "Open interactive subagent dashboard" },
+  { value: "bg", description: "Run a read-only subagent in the background" },
   { value: "model", description: "Switch model for subagents (default or @<role>)" },
   { value: "effort", description: "Switch effort for subagents (default or @<role>)" },
   { value: "resume", description: "Resume a previous subagent run by id" },
@@ -37,9 +38,69 @@ const SUBAGENT_SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }
   { value: "help", description: "Show /subagent usage" },
 ];
 
+export interface SubagentLiveCompletionSources {
+  readonly listRunning?: () => ReadonlyArray<{ readonly id: string; readonly role: string }>;
+  readonly listHistory?: () => ReadonlyArray<SubagentRunHistoryEntry>;
+}
+
+function buildIdCompletions(
+  subcommand: string,
+  restPrefix: string,
+  items: ReadonlyArray<{ value: string; label: string; description?: string }>,
+): Array<{ value: string; label: string; description?: string }> | null {
+  if (restPrefix.includes(" ")) return null;
+  const needle = restPrefix.trim().replace(/^#/, "").toLowerCase();
+  const matched = items
+    .filter((item) => item.value.toLowerCase().startsWith(needle))
+    .map((item) => ({ ...item, value: `${subcommand} ${item.value}` }));
+  return matched.length > 0 ? matched : null;
+}
+
+function completeBgRoles(restPrefix: string, roles: readonly string[]): Array<{ value: string; label: string; description?: string }> | null {
+  if (restPrefix.includes(" ")) return null;
+  const needle = restPrefix.trim().toLowerCase();
+  const matched = roles
+    .map((role) => ({ value: `bg @${role}`, label: `@${role}`, description: "Run mounted role in background" }))
+    .filter((item) => item.label.toLowerCase().startsWith(needle));
+  return matched.length > 0 ? matched : null;
+}
+
+function completeSubcommandId(
+  prefix: string,
+  sources?: SubagentLiveCompletionSources,
+): Array<{ value: string; label: string; description?: string }> | null | undefined {
+  const stopMatch = /^stop\s+([\s\S]*)$/i.exec(prefix);
+  if (stopMatch) {
+    if (!sources?.listRunning) return null;
+    const items = sources.listRunning().map((r) => ({ value: r.id, label: `#${r.id}`, description: `@${r.role} (running)` }));
+    return buildIdCompletions("stop", stopMatch[1] ?? "", items);
+  }
+  const resumeMatch = /^resume\s+([\s\S]*)$/i.exec(prefix);
+  if (resumeMatch) {
+    if (!sources?.listHistory) return null;
+    const items = sources
+      .listHistory()
+      .filter((e) => e.messages.length > 0)
+      .map((e) => ({ value: e.id, label: `#${e.id}`, description: `@${e.role} · ${clipRedactedPreview(e.summary || e.prompt, 44)}` }));
+    return buildIdCompletions("resume", resumeMatch[1] ?? "", items);
+  }
+  const historyMatch = /^history\s+([\s\S]*)$/i.exec(prefix);
+  if (historyMatch) {
+    if (!sources?.listHistory) return null;
+    const items = sources.listHistory().map((e) => ({
+      value: e.id,
+      label: `#${e.id}`,
+      description: `@${e.role} · ${clipRedactedPreview(e.summary || e.prompt, 44)}`,
+    }));
+    return buildIdCompletions("history", historyMatch[1] ?? "", items);
+  }
+  return undefined;
+}
+
 export function getSubagentArgumentCompletions(
   prefix: string,
   cache: SubagentCompletionCache,
+  sources?: SubagentLiveCompletionSources,
 ): Array<{ value: string; label: string; description?: string }> | null {
   const modelMatch = /^model\s+([\s\S]*)$/i.exec(prefix);
   if (modelMatch) {
@@ -51,6 +112,10 @@ export function getSubagentArgumentCompletions(
     const items = getSubagentEffortCompletions(effortMatch[1] ?? "", cache);
     return items ? items.map((item) => ({ ...item, value: `effort ${item.value}` })) : null;
   }
+  const bgMatch = /^bg\s+([\s\S]*)$/i.exec(prefix);
+  if (bgMatch) return completeBgRoles(bgMatch[1] ?? "", cache.roles);
+  const idCompleted = completeSubcommandId(prefix, sources);
+  if (idCompleted !== undefined) return idCompleted;
   if (prefix.includes(" ")) return null;
   const needle = prefix.trim().toLowerCase();
   const candidates = [
@@ -164,9 +229,11 @@ async function runAndNotifySlashSubagent(
   startNotice: string,
   runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean }>,
   task: { agent?: string; prompt: string; resume?: string },
+  publishResultCard?: (text: string, result: SubagentResult) => boolean,
 ): Promise<void> {
   ctx.ui.notify(startNotice, "info");
   const outcome = await runTask(task);
+  if (outcome.result && publishResultCard?.(outcome.text, outcome.result)) return;
   const level = outcome.isError || outcome.result?.status !== "completed" ? "warning" : "info";
   ctx.ui.notify(outcome.text, level);
 }
@@ -175,6 +242,7 @@ async function handleResumeSubcommand(
   rawArgs: string,
   ctx: ExtensionContext,
   runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean }>,
+  publishResultCard?: (text: string, result: SubagentResult) => boolean,
 ): Promise<void> {
   const match = /^(\S+)\s+([\s\S]+)$/.exec(rawArgs);
   if (!match?.[1] || !match[2]?.trim()) {
@@ -182,10 +250,43 @@ async function handleResumeSubcommand(
     return;
   }
   const normalizedId = match[1].replace(/^#/, "");
-  await runAndNotifySlashSubagent(ctx, `Resuming isolated subagent #${normalizedId}...`, runTask, {
-    resume: match[1],
-    prompt: match[2].trim(),
-  });
+  await runAndNotifySlashSubagent(
+    ctx,
+    `Resuming isolated subagent #${normalizedId}...`,
+    runTask,
+    { resume: match[1], prompt: match[2].trim() },
+    publishResultCard,
+  );
+}
+
+function handleBgSubcommand(
+  rawArgs: string,
+  ctx: ExtensionContext,
+  launchBackground?: (task: { agent?: string; prompt: string }) => { ok: true; bgId: string; role: string; capability: string } | { ok: false; errorText: string },
+): void {
+  const trimmed = rawArgs.trim();
+  if (!trimmed) {
+    ctx.ui.notify("Usage: /subagent bg [@<agent>] <prompt>", "warning");
+    return;
+  }
+  const parsed = parseDirectSlashPrompt(trimmed);
+  if (!parsed.ok) {
+    ctx.ui.notify("Usage: /subagent bg [@<agent>] <prompt>", "warning");
+    return;
+  }
+  if (!launchBackground) {
+    ctx.ui.notify("Background subagent launch is unavailable in this session.", "warning");
+    return;
+  }
+  const launched = launchBackground({ agent: parsed.agent, prompt: parsed.prompt });
+  if (!launched.ok) {
+    ctx.ui.notify(launched.errorText, "warning");
+    return;
+  }
+  ctx.ui.notify(
+    `Started background subagent #${launched.bgId} (@${launched.role} [${launched.capability}]). Inspect via /subagent.`,
+    "info",
+  );
 }
 
 function parseDirectSlashPrompt(trimmed: string): { ok: true; agent?: string; prompt: string } | { ok: false; usage: string } {
@@ -233,23 +334,39 @@ type SubagentSlashArgs = {
   loadMounted: () => ResolvedAgentCards;
   openDashboard?: (initialRunId?: string) => Promise<void>;
   stopBackground?: (bgId: string) => boolean;
+  launchBackground?: (task: { agent?: string; prompt: string }) => { ok: true; bgId: string; role: string; capability: string } | { ok: false; errorText: string };
+  publishResultCard?: (text: string, result: SubagentResult) => boolean;
   onOverrideCommand?: (kind: "model" | "effort", rawArgs: string) => Promise<void>;
   runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean }>;
 };
 
-async function tryDispatchSubagentSubcommand(trimmed: string, args: SubagentSlashArgs): Promise<boolean> {
+function tryDispatchSyncSubagentSubcommand(trimmed: string, args: SubagentSlashArgs): boolean {
   if (trimmed === "help" || trimmed === "--help" || trimmed === "-h") {
     args.ctx.ui.notify(SUBAGENT_USAGE, "info");
     return true;
   }
-  const overrideMatch = /^(model|effort)(?:\s+([\s\S]*))?$/.exec(trimmed);
-  if (overrideMatch && args.onOverrideCommand) {
-    await args.onOverrideCommand(overrideMatch[1] as "model" | "effort", overrideMatch[2]?.trim() ?? "");
+  if (trimmed === "list") {
+    handleListSubcommand(args.ctx, args.loadMounted);
+    return true;
+  }
+  const bgMatch = /^bg(?:\s+([\s\S]*))?$/.exec(trimmed);
+  if (bgMatch) {
+    handleBgSubcommand(bgMatch[1] ?? "", args.ctx, args.launchBackground);
     return true;
   }
   const stopMatch = /^stop(?:\s+([\s\S]*))?$/.exec(trimmed);
   if (stopMatch) {
     handleStopSubcommand(stopMatch[1] ?? "", args.ctx, args.stopBackground);
+    return true;
+  }
+  return false;
+}
+
+async function tryDispatchSubagentSubcommand(trimmed: string, args: SubagentSlashArgs): Promise<boolean> {
+  if (tryDispatchSyncSubagentSubcommand(trimmed, args)) return true;
+  const overrideMatch = /^(model|effort)(?:\s+([\s\S]*))?$/.exec(trimmed);
+  if (overrideMatch && args.onOverrideCommand) {
+    await args.onOverrideCommand(overrideMatch[1] as "model" | "effort", overrideMatch[2]?.trim() ?? "");
     return true;
   }
   const historyMatch = /^history(?:\s+([\s\S]*))?$/.exec(trimmed);
@@ -263,13 +380,9 @@ async function tryDispatchSubagentSubcommand(trimmed: string, args: SubagentSlas
     });
     return true;
   }
-  if (trimmed === "list") {
-    handleListSubcommand(args.ctx, args.loadMounted);
-    return true;
-  }
   const resumeMatch = /^resume(?:\s+([\s\S]*))?$/.exec(trimmed);
   if (resumeMatch) {
-    await handleResumeSubcommand(resumeMatch[1]?.trim() ?? "", args.ctx, args.runTask);
+    await handleResumeSubcommand(resumeMatch[1]?.trim() ?? "", args.ctx, args.runTask, args.publishResultCard);
     return true;
   }
   return false;
@@ -284,7 +397,7 @@ export async function handleSubagentSlashCommand(args: SubagentSlashArgs): Promi
     return;
   }
   const notice = parsed.agent ? `Starting isolated subagent @${parsed.agent}...` : "Starting isolated subagent...";
-  await runAndNotifySlashSubagent(args.ctx, notice, args.runTask, { agent: parsed.agent, prompt: parsed.prompt });
+  await runAndNotifySlashSubagent(args.ctx, notice, args.runTask, { agent: parsed.agent, prompt: parsed.prompt }, args.publishResultCard);
 }
 
 function formatSubagentBody(summary: string, error: string | undefined): string {

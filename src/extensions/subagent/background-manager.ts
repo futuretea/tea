@@ -1,7 +1,18 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { formatModelRef } from "../../core/agent-cards.js";
-import type { SubagentRunHistoryStore } from "../../core/subagent-activity.js";
-import { type SubagentRequest, type SubagentResult, runSubagent } from "../../core/subagent-policy.js";
+import {
+  type SubagentLiveProgress,
+  type SubagentRunHistoryStore,
+  type SubagentStepRecord,
+  type SubagentUsageTotals,
+  createEmptySubagentUsage,
+} from "../../core/subagent-activity.js";
+import {
+  type SubagentRequest,
+  type SubagentResult,
+  resolveSubagentBudget,
+  runSubagent,
+} from "../../core/subagent-policy.js";
 import type { ActiveSubagentWidgetEntry } from "../../core/subagent-render.js";
 import { makeCachedLinesComponent, renderSubagentResultLines } from "../../core/subagent-render.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
@@ -13,7 +24,7 @@ import {
   syncActiveSubagentsWidget,
 } from "../subagent-ui.js";
 
-export const MAX_CONCURRENT_BACKGROUND_SUBAGENTS = 4;
+export const MAX_CONCURRENT_BACKGROUND_SUBAGENTS: number | undefined = undefined;
 export const BG_SUBAGENT_RESULT_MESSAGE_TYPE = "tea-subagent-bg-result";
 
 export interface BackgroundSubagentView {
@@ -28,6 +39,9 @@ export interface BackgroundSubagentView {
   readonly maxTurns?: number;
   readonly toolCalls: number;
   readonly detail: string;
+  readonly usage: SubagentUsageTotals;
+  readonly steps: readonly SubagentStepRecord[];
+  readonly preview?: string;
 }
 
 interface ActiveBgRun {
@@ -42,6 +56,9 @@ interface ActiveBgRun {
   maxTurns?: number;
   toolCalls: number;
   detail: string;
+  usage: SubagentUsageTotals;
+  steps: SubagentStepRecord[];
+  preview?: string;
   controller: AbortController;
 }
 
@@ -116,6 +133,9 @@ export class BackgroundSubagentManager {
       maxTurns: r.maxTurns,
       toolCalls: r.toolCalls,
       detail: r.detail,
+      usage: { ...r.usage },
+      steps: r.steps.map((s) => ({ ...s })),
+      ...(r.preview ? { preview: r.preview } : {}),
     }));
   }
 
@@ -133,19 +153,28 @@ export class BackgroundSubagentManager {
       effort: entry.effort,
       maxTurns: entry.maxTurns,
       startedAt: entry.startedAt,
-      onUpdate: undefined,
+      onUpdate: (partial) => {
+        if (this.sessionEpoch !== startEpoch || !this.running.has(entry.id)) return;
+        const details = partial.details as Partial<SubagentLiveProgress> | undefined;
+        if (details?.kind !== "subagent_progress") return;
+        entry.turn = details.turn ?? entry.turn;
+        entry.maxTurns = details.maxTurns;
+        entry.toolCalls = details.toolCalls ?? entry.toolCalls;
+        if (details.usage) entry.usage = { ...details.usage };
+        if (Array.isArray(details.steps)) entry.steps = details.steps.map((s) => ({ ...s }));
+        entry.preview = details.preview;
+        this.onChange?.();
+      },
       onDetailChange: (detail) => {
-        if (this.sessionEpoch !== startEpoch) return;
+        if (this.sessionEpoch !== startEpoch || !this.running.has(entry.id)) return;
         entry.detail = detail;
         this.activeRuns.set(widgetKey, { id: widgetKey, role: `@${entry.role} [${entry.id}]`, detail, startedAt: entry.startedAt });
         syncActiveSubagentsWidget(ctx, this.activeRuns);
-        this.onChange?.();
       },
     });
     return (event) => {
       entry.turn = event.turn;
-      if (event.maxTurns) entry.maxTurns = event.maxTurns;
-      if (event.kind === "tool_call") entry.toolCalls += 1;
+      entry.maxTurns = event.maxTurns;
       updater(event);
     };
   }
@@ -168,12 +197,6 @@ export class BackgroundSubagentManager {
         errorText: `[subagent] background: true only supports readonly and readonly-shell roles (got "${capability}"). Run mutating subagents in foreground.`,
       };
     }
-    if (this.running.size >= MAX_CONCURRENT_BACKGROUND_SUBAGENTS) {
-      return {
-        ok: false,
-        errorText: `[subagent] Too many background subagents running (${this.running.size}/${MAX_CONCURRENT_BACKGROUND_SUBAGENTS}). Wait or run /subagent to stop one.`,
-      };
-    }
 
     const bgId = `sa-${++this.nextSeq}`;
     const role = args.request.agentName ?? "subagent";
@@ -193,9 +216,11 @@ export class BackgroundSubagentManager {
       effort,
       startedAt,
       turn: 1,
-      maxTurns: args.request.maxTurns,
+      maxTurns: resolveSubagentBudget({ maxTurns: args.request.maxTurns }).maxTurns,
       toolCalls: 0,
       detail: args.resumedId ? `resuming #${args.resumedId}` : "starting",
+      usage: createEmptySubagentUsage(),
+      steps: [],
       controller,
     };
     this.running.set(bgId, entry);

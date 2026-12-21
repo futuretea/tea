@@ -16,9 +16,9 @@ import {
   runSubagent,
 } from "./subagent-policy.js";
 
-export const DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY = 3;
-export const HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY = 4;
-export const HARD_MAX_PARALLEL_SUBAGENT_TASKS = 6;
+export const DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY = 6;
+export const HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY: number | undefined = undefined;
+export const HARD_MAX_PARALLEL_SUBAGENT_TASKS: number | undefined = undefined;
 
 export type ParallelReadonlyCapability = "readonly" | "readonly-shell";
 
@@ -90,7 +90,7 @@ export function resolveParallelConcurrency(requested?: number): number {
   if (typeof requested !== "number" || !Number.isFinite(requested)) {
     return DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY;
   }
-  return Math.max(1, Math.min(HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY, Math.floor(requested)));
+  return Math.max(1, Math.floor(requested));
 }
 
 function makeAbortedResult(task: ParallelSubagentTaskSpec, capability: ParallelReadonlyCapability): SubagentResult {
@@ -222,11 +222,6 @@ export async function runParallelReadonlySubagents(
   const start = Date.now();
   if (input.tasks.length === 0) {
     throw new Error("parallel_readonly_subagents requires at least 1 task.");
-  }
-  if (input.tasks.length > HARD_MAX_PARALLEL_SUBAGENT_TASKS) {
-    throw new Error(
-      `parallel_readonly_subagents accepts at most ${HARD_MAX_PARALLEL_SUBAGENT_TASKS} tasks (received ${input.tasks.length}).`,
-    );
   }
 
   const maxConcurrency = resolveParallelConcurrency(input.maxConcurrency);

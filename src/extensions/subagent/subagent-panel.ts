@@ -16,6 +16,7 @@ import {
   cloneSessionOverrides,
   createEmptySessionOverrides,
   isForbiddenRoleKey,
+  listAuthenticatedModelRefs,
   persistSessionSubagentOverrides,
   pruneEmptyRoleOverride,
   readSessionSubagentOverrides,
@@ -70,7 +71,10 @@ export class TeaSubagentDashboard {
     if (action) {
       if (
         this.onLiveAction &&
-        (action.kind === "cycle_effort" || action.kind === "stop_bg" || action.kind === "clear_overrides")
+        (action.kind === "cycle_effort" ||
+          action.kind === "select_model" ||
+          action.kind === "stop_bg" ||
+          action.kind === "clear_overrides")
       ) {
         this.onLiveAction(action);
         return;
@@ -90,6 +94,7 @@ export class TeaSubagentDashboard {
   }
 
   dispose(): void {
+    this.closed = true;
     if (this.tickTimer !== null) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
@@ -98,6 +103,10 @@ export class TeaSubagentDashboard {
 
   forceClose(): void {
     this.closeWith({ kind: "close" });
+  }
+
+  closeWithAction(action: SubagentDashboardAction): void {
+    this.closeWith(action);
   }
 
   private syncTicker(): void {
@@ -227,6 +236,61 @@ function applyEffortCycle(
   );
 }
 
+const CLEAR_MODEL_OVERRIDE_LABEL = "(clear override — inherit default)";
+
+function applyModelOverrideUpdate(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  role: string | undefined,
+  modelRef: string | "clear",
+): void {
+  if (role && isForbiddenRoleKey(role)) return;
+  const next = cloneSessionOverrides(readSessionSubagentOverrides(ctx));
+  if (role) {
+    const existing = Object.hasOwn(next.profiles, role) ? next.profiles[role] : undefined;
+    const roleEntry = { ...(existing ?? {}) };
+    if (modelRef === "clear") delete roleEntry.model;
+    else roleEntry.model = modelRef;
+    next.profiles[role] = roleEntry;
+    pruneEmptyRoleOverride(next, role);
+  } else if (modelRef === "clear") {
+    delete next.defaultModel;
+  } else {
+    next.defaultModel = modelRef;
+  }
+  persistSessionSubagentOverrides(pi, ctx, next);
+  const target = role ? `@${role}` : "default";
+  ctx.ui.notify(
+    modelRef === "clear" ? `Cleared session model override for ${target}.` : `Set session model for ${target} to ${modelRef}.`,
+    "info",
+  );
+}
+
+async function selectModelInPlace(params: {
+  pi: ExtensionAPI;
+  ctx: ExtensionContext;
+  role: string | undefined;
+  panel: TeaSubagentDashboard;
+  loadData: () => SubagentDashboardData;
+  signal: AbortSignal;
+  isCurrent: () => boolean;
+}): Promise<void> {
+  const { pi, ctx, role, panel, loadData, signal, isCurrent } = params;
+  const uiWithSelect = ctx.ui as {
+    select?: (title: string, options: string[], opts?: { signal?: AbortSignal }) => Promise<string | undefined>;
+  };
+  const models = listAuthenticatedModelRefs(ctx.modelRegistry);
+  if (typeof uiWithSelect.select !== "function" || models.length === 0) {
+    panel.closeWithAction({ kind: "prefill_model", role });
+    return;
+  }
+  const target = role ? `@${role}` : "default subagents";
+  const chosen = await uiWithSelect.select(`Select model for ${target}`, [CLEAR_MODEL_OVERRIDE_LABEL, ...models], { signal });
+  if (!chosen || signal.aborted || !isCurrent()) return;
+  applyModelOverrideUpdate(pi, ctx, role, chosen === CLEAR_MODEL_OVERRIDE_LABEL ? "clear" : chosen);
+  panel.refreshData(loadData());
+}
+
 function applyDashboardAction(
   action: SubagentDashboardAction,
   pi: ExtensionAPI,
@@ -242,7 +306,7 @@ function applyDashboardAction(
     ctx.ui.setEditorText(action.agentName ? `/subagent @${action.agentName} ` : "/subagent ");
     return;
   }
-  if (action.kind === "prefill_model") {
+  if (action.kind === "prefill_model" || action.kind === "select_model") {
     ctx.ui.setEditorText(action.role ? `/subagent model @${action.role} ` : "/subagent model ");
     return;
   }
@@ -257,6 +321,50 @@ function applyDashboardAction(
   }
   persistSessionSubagentOverrides(pi, ctx, createEmptySessionOverrides());
   ctx.ui.notify("Cleared all session subagent overrides.", "info");
+}
+
+function createDashboardLiveActionHandler(params: {
+  pi: ExtensionAPI;
+  ctx: ExtensionContext;
+  bgManager: BackgroundSubagentManager;
+  panel: TeaSubagentDashboard;
+  loadData: () => SubagentDashboardData;
+  isCurrent: () => boolean;
+  selectAbortRef: { current: AbortController | null };
+}): (liveAction: SubagentDashboardAction) => void {
+  const { pi, ctx, bgManager, panel, loadData, isCurrent, selectAbortRef } = params;
+  let modalOpen = false;
+  return (liveAction) => {
+    if (!isCurrent()) return;
+    if (liveAction.kind !== "select_model") {
+      applyDashboardAction(liveAction, pi, ctx, bgManager);
+      panel.refreshData(loadData());
+      return;
+    }
+    if (modalOpen) return;
+    modalOpen = true;
+    const ac = new AbortController();
+    selectAbortRef.current = ac;
+    void selectModelInPlace({
+      pi,
+      ctx,
+      role: liveAction.role,
+      panel,
+      loadData,
+      signal: ac.signal,
+      isCurrent,
+    })
+      .catch((err) => {
+        if (isCurrent() && !ac.signal.aborted) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ctx.ui?.notify?.(`Failed to select subagent model: ${msg}`, "warning");
+        }
+      })
+      .finally(() => {
+        if (selectAbortRef.current === ac) selectAbortRef.current = null;
+        modalOpen = false;
+      });
+  };
 }
 
 export async function openSubagentDashboard(params: {
@@ -276,27 +384,42 @@ export async function openSubagentDashboard(params: {
 
   const startEpoch = getEpoch ? getEpoch() : 0;
   let panelRef: TeaSubagentDashboard | null = null;
+  let closed = false;
+  const selectAbortRef: { current: AbortController | null } = { current: null };
+  const isCurrent = () => !closed && (!getEpoch || getEpoch() === startEpoch);
   bgManager.setOnChange(() => panelRef?.refreshData(loadData()));
   let action: SubagentDashboardAction | undefined;
   try {
     action = await ctx.ui.custom<SubagentDashboardAction>((tui, theme, _kb, done) => {
+      let liveHandler: ((liveAction: SubagentDashboardAction) => void) | undefined;
       const panel = new TeaSubagentDashboard(
         loadData(),
         tui,
         theme as FooterThemeAdapter,
         done,
         initialRunId,
-        (liveAction) => {
-          if (getEpoch && getEpoch() !== startEpoch) return;
-          applyDashboardAction(liveAction, pi, ctx, bgManager);
-          panel.refreshData(loadData());
-        },
+        (liveAction) => liveHandler?.(liveAction),
       );
+      liveHandler = createDashboardLiveActionHandler({
+        pi,
+        ctx,
+        bgManager,
+        panel,
+        loadData,
+        isCurrent,
+        selectAbortRef,
+      });
       panelRef = panel;
-      setActiveCloser?.(() => panel.forceClose());
+      setActiveCloser?.(() => {
+        selectAbortRef.current?.abort();
+        panel.forceClose();
+      });
       return panel;
     });
   } finally {
+    closed = true;
+    selectAbortRef.current?.abort();
+    selectAbortRef.current = null;
     setActiveCloser?.(null);
     bgManager.setOnChange(undefined);
     const activePanel = panelRef as TeaSubagentDashboard | null;

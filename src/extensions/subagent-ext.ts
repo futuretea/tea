@@ -3,7 +3,6 @@ import { formatAgentCatalogSection, formatModelRef } from "../core/agent-cards.j
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { type SubagentCapability, resolveTeaHome } from "../core/config-layers.js";
 import {
-  HARD_MAX_PARALLEL_SUBAGENT_TASKS,
   type ParallelReadonlySubagentsResult,
   type ParallelSubagentTaskSpec,
   formatParallelSubagentOutput,
@@ -53,7 +52,7 @@ import {
   prepareSubagentRequest,
 } from "./subagent/subagent-request.js";
 import { attachAgentAutocompleteProvider } from "./subagent/agent-autocomplete.js";
-import { BackgroundSubagentManager, registerBackgroundSubagentRenderer } from "./subagent/background-manager.js";
+import { BG_SUBAGENT_RESULT_MESSAGE_TYPE, BackgroundSubagentManager, registerBackgroundSubagentRenderer } from "./subagent/background-manager.js";
 import { buildSubagentDashboardData, openSubagentDashboard } from "./subagent/subagent-panel.js";
 
 export { readSessionReadonlyMode };
@@ -197,12 +196,6 @@ function buildParallelTaskSpecs(
 ): { ok: true; specs: ParallelSubagentTaskSpec[] } | { ok: false; errorText: string } {
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return { ok: false, errorText: "[parallel_readonly_subagents] At least 1 task is required." };
-  }
-  if (tasks.length > HARD_MAX_PARALLEL_SUBAGENT_TASKS) {
-    return {
-      ok: false,
-      errorText: `[parallel_readonly_subagents] At most ${HARD_MAX_PARALLEL_SUBAGENT_TASKS} tasks are allowed (received ${tasks.length}).`,
-    };
   }
   const { teaHome, effective, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
   const usedIds = new Set<string>();
@@ -366,7 +359,7 @@ function registerParallelReadonlySubagentsTool(
     name: "parallel_readonly_subagents",
     label: "Parallel Read-Only Subagents",
     description:
-      "Runs 1 to 6 isolated, non-nested read-only Pi subagents concurrently with bounded worker concurrency (default 3, hard cap 4), live progress updates, and deterministic ordered results. Mounted readonly and readonly-shell roles are preserved under read-only guardrails; shell/write roles are clamped to readonly.",
+      "Runs isolated, non-nested read-only Pi subagents concurrently (default concurrency 6), with live progress updates and deterministic ordered results. Mounted readonly and readonly-shell roles are preserved under read-only guardrails; shell/write roles are clamped to readonly.",
     promptSnippet: "Run multiple isolated read-only subagents concurrently (e.g., parallel code/security/structure review or research).",
     parameters: ParallelReadonlySubagentsParams,
     annotations: { readOnlyHint: true },
@@ -553,8 +546,9 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
 
   pi.registerCommand("subagent", {
     description:
-      "Open subagent dashboard, switch model/effort, or run/resume/stop: /subagent [dashboard | model ... | effort ... | @<agent> <prompt> | resume <id> <prompt> | stop <sa-id> | history [id] | list]",
-    getArgumentCompletions: (prefix) => getSubagentArgumentCompletions(prefix, completionCache),
+      "Open subagent dashboard, switch model/effort, or run/bg/resume/stop: /subagent [dashboard | bg [@<agent>] <prompt> | model ... | effort ... | @<agent> <prompt> | resume <id> <prompt> | stop <sa-id> | history [id] | list]",
+    getArgumentCompletions: (prefix) =>
+      getSubagentArgumentCompletions(prefix, completionCache, { listRunning: () => bgManager.listRunning(), listHistory: () => historyStore.list() }),
     async handler(args, ctx) {
       await handleSubagentSlashCommand({
         rawArgs: args,
@@ -566,11 +560,7 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
         },
         openDashboard: (initialRunId) =>
           openSubagentDashboard({
-            pi,
-            ctx,
-            bgManager,
-            initialRunId,
-            getEpoch: () => sessionEpoch,
+            pi, ctx, bgManager, initialRunId, getEpoch: () => sessionEpoch,
             setActiveCloser: (fn) => { closeActiveDashboard = fn; },
             loadData: () => {
               const { effective, mounted } = loadRuntime(ctx.cwd);
@@ -578,6 +568,20 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
             },
           }),
         stopBackground: (bgId) => bgManager.stop(bgId),
+        launchBackground: (task) => {
+          const resolved = resolveConfiguredSubagentInput({ task, mode: "configured", toolLabel: "subagent", historyStore, signal: ctx.signal, ctx, env });
+          return resolved.ok ? bgManager.launch({ ...resolved, ctx, pi, historyStore, runtimeCache }) : resolved;
+        },
+        publishResultCard: (text, result) => {
+          if (typeof pi.sendMessage !== "function") return false;
+          const { messages: _messages, sessionId: _sessionId, ...safeDetails } = result;
+          try {
+            pi.sendMessage({ customType: BG_SUBAGENT_RESULT_MESSAGE_TYPE, content: text, display: true, details: safeDetails }, { triggerTurn: false });
+            return true;
+          } catch {
+            return false;
+          }
+        },
         onOverrideCommand: (kind, overrideArgs) =>
           executeSubagentOverrideCommand({ kind, rawArgs: overrideArgs, pi, ctx, env, completionCache, loadRuntime }),
         runTask: (task) =>

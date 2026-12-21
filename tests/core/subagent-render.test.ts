@@ -254,6 +254,7 @@ describe("subagent activity log and tree card renderer", () => {
       const collapsed = renderParallelResultLines({ content: [], details: finalRes }, { isPartial: false, expanded: false }, w, THEME);
       const expanded = renderParallelResultLines({ content: [], details: finalRes }, { isPartial: false, expanded: true }, w, THEME);
       expect(expanded.length).toBeGreaterThan(collapsed.length);
+      if (w === 100) expect(stripAnsi(collapsed[0] ?? "")).toContain("ctrl+o to expand");
       for (const line of [...collapsed, ...expanded]) {
         expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
       }
@@ -315,16 +316,26 @@ describe("subagent activity log and tree card renderer", () => {
     expect(measureVisibleWidth(narrowLines[0] ?? "")).toBeLessThanOrEqual(56);
   });
 
-  it("extracts resumable messages safely (trimming trailing incomplete toolCall/toolResult/aborted turns) and bounds SubagentRunHistoryStore", () => {
+  it("extracts resumable messages safely (preserving complete tool chains while trimming incomplete/aborted tails) and bounds SubagentRunHistoryStore", () => {
     const cleaned = extractResumableMessages([
       { role: "user", content: "review auth.ts" },
       { role: "assistant", content: [{ type: "text", text: "Looks good." }], stopReason: "stop" },
       { role: "user", content: "also check foo.ts" },
       { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }], stopReason: "toolUse" },
       { role: "toolResult", toolCallId: "t1", toolName: "read", content: [{ type: "text", text: "file body" }], isError: false },
+      { role: "assistant", content: [{ type: "toolCall", id: "t2", name: "read", arguments: {} }], stopReason: "aborted" },
     ]);
-    expect(cleaned).toHaveLength(2);
-    expect((cleaned[1] as { role: string }).role).toBe("assistant");
+    expect(cleaned).toHaveLength(5);
+    expect((cleaned[4] as { role: string }).role).toBe("toolResult");
+
+    const trimmedUnanswered = extractResumableMessages([
+      { role: "user", content: "review auth.ts" },
+      { role: "assistant", content: [{ type: "text", text: "Looks good." }], stopReason: "stop" },
+      { role: "user", content: "also check foo.ts" },
+      { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }], stopReason: "toolUse" },
+    ]);
+    expect(trimmedUnanswered).toHaveLength(2);
+    expect((trimmedUnanswered[1] as { role: string }).role).toBe("assistant");
 
     const store = new SubagentRunHistoryStore(2);
     const e1 = store.record({

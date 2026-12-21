@@ -5,8 +5,6 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY,
-  HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY,
-  HARD_MAX_PARALLEL_SUBAGENT_TASKS,
   type ParallelSubagentsProgress,
   clampParallelReadonlyCapability,
   formatParallelSubagentOutput,
@@ -91,9 +89,10 @@ describe("parallel read-only subagent orchestration", () => {
     expect(clampParallelReadonlyCapability(undefined)).toBe("readonly");
 
     expect(resolveParallelConcurrency(undefined)).toBe(DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY);
+    expect(DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY).toBe(6);
     expect(resolveParallelConcurrency(Number.NaN)).toBe(DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY);
     expect(resolveParallelConcurrency(0)).toBe(1);
-    expect(resolveParallelConcurrency(99)).toBe(HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY);
+    expect(resolveParallelConcurrency(12)).toBe(12);
 
     expect(SUBAGENT_ALWAYS_EXCLUDED_TOOLS).toContain("parallel_readonly_subagents");
     expect(READONLY_SUBAGENT_EXCLUDED_TOOLS).toContain("parallel_readonly_subagents");
@@ -186,13 +185,19 @@ describe("parallel read-only subagent orchestration", () => {
     expect(abortedRes.results[1]?.result.status).toBe("aborted");
   });
 
-  it("rejects empty and over-cap task lists", async () => {
+  it("rejects empty task lists and executes larger batches without an artificial 6-task cap", async () => {
     await expect(runParallelReadonlySubagents({ tasks: [] })).rejects.toThrow(/at least 1 task/);
-    const tooMany = Array.from({ length: HARD_MAX_PARALLEL_SUBAGENT_TASKS + 1 }, (_, i) => ({
-      id: `t${i}`,
-      request: { prompt: "x", cwd: "/tmp", agentDir: "/tmp" },
+    const batch = Array.from({ length: 8 }, (_, i) => ({
+      id: `t${i + 1}`,
+      request: { prompt: `task-${i + 1}`, cwd: "/tmp", agentDir: "/tmp" },
     }));
-    await expect(runParallelReadonlySubagents({ tasks: tooMany })).rejects.toThrow(/at most 6 tasks/);
+    const res = await runParallelReadonlySubagents({
+      tasks: batch,
+      runner: async (req) => makeBaseResult(req),
+    });
+    expect(res.total).toBe(8);
+    expect(res.completed).toBe(8);
+    expect(res.maxConcurrency).toBe(DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY);
   });
 
   it("executes real offline Pi SDK sessions concurrently without nesting or cross-session leakage", async () => {

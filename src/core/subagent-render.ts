@@ -403,7 +403,7 @@ function renderParallelResultCard(
   theme: FooterThemeAdapter,
   now: () => number,
   padX: number,
-  expandHint?: string,
+  expandHint = "ctrl+o to expand",
 ): string[] {
   const pad = " ".repeat(Math.max(0, padX));
   const tok = sumSubagentUsageTokens(res.usage);
@@ -411,8 +411,10 @@ function renderParallelResultCard(
   const statsParts = [tok > 0 ? `${formatCompactTokens(tok)} tok` : undefined, formatSubagentDuration(res.durationMs)].filter(Boolean).join(" · ");
 
   if (!expanded && res.failed === 0) {
+    const cue = formatExpandCue(expandHint, theme);
+    const tail = cue ? ` ${cue}` : "";
     const detail = [res.results.map(({ id }) => id).join(", "), statsParts].filter(Boolean).join(" · ");
-    return [truncateAnsiToWidth(`${head}${formatParensSegment(detail, width - measureVisibleWidth(head) - 3, theme)}`, width)];
+    return [truncateAnsiToWidth(`${head}${formatParensSegment(detail, width - measureVisibleWidth(head) - measureVisibleWidth(tail) - 3, theme)}${tail}`, width)];
   }
 
   const lines = [buildParallelResultHeader(res, head, statsParts, expanded, width, theme, expandHint)];

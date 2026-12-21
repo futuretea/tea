@@ -24,6 +24,7 @@ import {
   runSubagent,
   summarizeSubagentToolInput,
 } from "../../src/core/subagent-policy.js";
+import { extractResumableMessages } from "../../src/core/subagent-activity.js";
 import { clampOptionalCeiling } from "../../src/extensions/subagent-ui.js";
 
 const tempDirs: string[] = [];
@@ -1057,5 +1058,109 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(res.turnsUsed).toBe(23);
     expect(res.summary).toContain("Finished after 23 turns.");
     expect(seenToolResults.some((t) => t.includes("Final turn remaining"))).toBe(false);
+  });
+
+  it("preserves completed assistant(toolCall)+toolResult chains on mid-run errors/aborts while dropping partial tool turns", async () => {
+    // 1) Pure unit cases for extractResumableMessages
+    const sys = { role: "system", content: "sys" };
+    const u1 = { role: "user", content: "audit" };
+    const a1 = { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-1", name: "ls", arguments: {} }] };
+    const tr1 = { role: "toolResult", toolCallId: "tc-1", toolName: "ls", content: [{ type: "text", text: "a.ts" }], isError: false };
+    const a2Partial = {
+      role: "assistant",
+      stopReason: "toolUse",
+      content: [
+        { type: "toolCall", id: "tc-2", name: "read", arguments: {} },
+        { type: "toolCall", id: "tc-3", name: "read", arguments: {} },
+      ],
+    };
+    const tr2Only = { role: "toolResult", toolCallId: "tc-2", toolName: "read", content: [{ type: "text", text: "ok" }], isError: false };
+    const aErr = { role: "assistant", stopReason: "error", content: [] };
+
+    // Mid-run error after a completed tool turn preserves sys + u1 + a1 + tr1
+    expect(extractResumableMessages([sys, u1, a1, tr1, aErr])).toEqual([sys, u1, a1, tr1]);
+    // Partially answered multi-tool turn is trimmed back to prior complete turn
+    expect(extractResumableMessages([sys, u1, a1, tr1, a2Partial, tr2Only])).toEqual([sys, u1, a1, tr1]);
+    // Orphan/duplicate/malformed toolResults, missing toolCall IDs, and pending stopReason are rejected/trimmed
+    const trOrphan = { role: "toolResult", toolCallId: "tc-orphan", toolName: "ls", content: [], isError: false };
+    const trMissingId = { role: "toolResult", toolName: "ls", content: [], isError: false };
+    const aMissingCallId = { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-1", name: "ls" }, { type: "toolCall", name: "read" }] };
+    const aPending = { role: "assistant", stopReason: "pending", content: [{ type: "text", text: "partial" }] };
+    // Trailing extraneous toolResult is trimmed back to the clean 1:1 prefix
+    expect(extractResumableMessages([sys, u1, a1, tr1, trOrphan])).toEqual([sys, u1, a1, tr1]);
+    expect(extractResumableMessages([sys, u1, a1, tr1, tr1])).toEqual([sys, u1, a1, tr1]);
+    // Interleaved orphan, duplicate instead of second toolCall, missing toolResult/toolCall IDs drop the whole turn
+    expect(extractResumableMessages([sys, u1, a1, trOrphan, tr1])).toEqual([]);
+    expect(extractResumableMessages([sys, u1, a2Partial, tr2Only, tr2Only])).toEqual([]);
+    expect(extractResumableMessages([sys, u1, a1, trMissingId])).toEqual([]);
+    expect(extractResumableMessages([sys, u1, aMissingCallId, tr1])).toEqual([]);
+    expect(extractResumableMessages([sys, u1, a1, tr1, aPending])).toEqual([sys, u1, a1, tr1]);
+    // Failed turn 1 with no completed turn returns empty array (never system-only)
+    expect(extractResumableMessages([sys, u1, aErr])).toEqual([]);
+
+    // 2) End-to-end: subagent runs 1 tool turn, errors on turn 2, then resumes cleanly with prior toolResult intact
+    const agentDir = makeTempDir("tea-sub-resume-tool-agent-");
+    const repo = makeTempDir("tea-sub-resume-tool-repo-");
+    writeFileSync(join(repo, "needle.txt"), "found-it\n", "utf8");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+
+    let firstRunCalls = 0;
+    const failedRun = await runSubagent({
+      prompt: "inspect repo",
+      cwd: repo,
+      agentDir,
+      model,
+      modelRuntime: runtime,
+      streamFn: (m: unknown) => {
+        firstRunCalls += 1;
+        const mod = m as { api: string; provider: string; id: string };
+        if (firstRunCalls === 1) {
+          return makeAssistantStream({
+            role: "assistant",
+            content: [{ type: "toolCall", id: "tc-ls-1", name: "ls", arguments: { path: "." } }],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          });
+        }
+        throw new Error("invalid request: model rejected payload");
+      },
+    });
+    expect(failedRun.status).toBe("error");
+    expect(failedRun.messages?.some((m) => (m as { role?: string }).role === "toolResult")).toBe(true);
+
+    let sawPriorToolResultOnResume = false;
+    const resumed = await runSubagent({
+      prompt: "continue from what you already inspected",
+      cwd: repo,
+      agentDir,
+      model,
+      modelRuntime: runtime,
+      resumeMessages: failedRun.messages,
+      resumeSessionId: failedRun.sessionId,
+      streamFn: (m: unknown, ctx: unknown) => {
+        const mod = m as { api: string; provider: string; id: string };
+        const msgs = (ctx as { messages?: Array<{ role?: string; content?: Array<{ text?: string }> }> })?.messages ?? [];
+        sawPriorToolResultOnResume = msgs.some(
+          (msg) => msg.role === "toolResult" && msg.content?.some((p) => p.text?.includes("needle.txt")),
+        );
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: "Resumed cleanly using prior ls result." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+    });
+    expect(resumed.status).toBe("completed");
+    expect(sawPriorToolResultOnResume).toBe(true);
+    expect(resumed.summary).toContain("Resumed cleanly");
   });
 });

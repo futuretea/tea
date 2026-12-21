@@ -323,7 +323,12 @@ function isAssistantIncompleteForResume(msg: {
   content?: unknown;
 }): boolean {
   if (msg.role !== "assistant") return false;
-  if (msg.stopReason === "toolUse" || msg.stopReason === "aborted" || msg.stopReason === "error") {
+  if (
+    msg.stopReason === "toolUse" ||
+    msg.stopReason === "aborted" ||
+    msg.stopReason === "error" ||
+    msg.stopReason === "pending"
+  ) {
     return true;
   }
   if (Array.isArray(msg.content)) {
@@ -331,6 +336,55 @@ function isAssistantIncompleteForResume(msg: {
       (part) => typeof part === "object" && part !== null && (part as { type?: unknown }).type === "toolCall",
     );
   }
+  return false;
+}
+
+function collectStrictToolCallIds(content: unknown): Set<string> | null {
+  if (!Array.isArray(content)) return null;
+  const callIds = new Set<string>();
+  for (const part of content) {
+    if (!part || typeof part !== "object" || (part as { type?: unknown }).type !== "toolCall") continue;
+    const id = (part as { id?: unknown }).id;
+    if (typeof id !== "string" || !id || callIds.has(id)) return null;
+    callIds.add(id);
+  }
+  return callIds.size > 0 ? callIds : null;
+}
+
+const ABORTED_OR_ERROR_STOP_REASONS = new Set<unknown>(["error", "aborted", "pending"]);
+
+function collectTrailingToolResultIds(
+  valid: ReadonlyArray<unknown>,
+): { resultIds: Set<string>; assistantIndex: number } | null {
+  let idx = valid.length - 1;
+  const resultIds = new Set<string>();
+  while (idx >= 0 && (valid[idx] as { role?: unknown }).role === "toolResult") {
+    const id = (valid[idx] as { toolCallId?: unknown }).toolCallId;
+    if (typeof id !== "string" || !id || resultIds.has(id)) return null;
+    resultIds.add(id);
+    idx -= 1;
+  }
+  return resultIds.size > 0 && idx >= 0 ? { resultIds, assistantIndex: idx } : null;
+}
+
+function hasCompleteTrailingToolTurn(valid: ReadonlyArray<unknown>): boolean {
+  const trailing = collectTrailingToolResultIds(valid);
+  if (!trailing) return false;
+  const assistant = valid[trailing.assistantIndex] as { role?: unknown; stopReason?: unknown; content?: unknown };
+  if (assistant.role !== "assistant" || ABORTED_OR_ERROR_STOP_REASONS.has(assistant.stopReason)) return false;
+  const callIds = collectStrictToolCallIds(assistant.content);
+  if (!callIds || callIds.size !== trailing.resultIds.size) return false;
+  for (const id of callIds) {
+    if (!trailing.resultIds.has(id)) return false;
+  }
+  return true;
+}
+
+function isValidResumableTail(valid: ReadonlyArray<unknown>): boolean {
+  if (valid.length === 0) return false;
+  const tail = valid[valid.length - 1] as { role?: unknown; stopReason?: unknown; content?: unknown };
+  if (tail.role === "assistant" && !isAssistantIncompleteForResume(tail)) return true;
+  if (tail.role === "toolResult") return hasCompleteTrailingToolTurn(valid);
   return false;
 }
 
@@ -343,15 +397,13 @@ export function extractResumableMessages(rawMessages: ReadonlyArray<unknown>): u
       valid.push(raw);
     }
   }
-  // Drop any trailing non-final message (dangling toolResult, aborted/toolUse assistant turn, or orphaned user prompt)
-  // so resumed conversations always end on a complete assistant turn.
-  while (valid.length > 0) {
-    const tail = valid[valid.length - 1] as { role?: unknown; stopReason?: unknown; content?: unknown };
-    if (tail.role === "assistant" && !isAssistantIncompleteForResume(tail)) {
-      break;
-    }
+  // Drop trailing incomplete turns (errored/aborted assistant, unanswered or partially answered
+  // tool calls, or orphaned user prompts) while preserving complete assistant(toolCall)+toolResult
+  // chains so mid-run aborts/errors can resume without losing prior tool progress.
+  while (valid.length > 0 && !isValidResumableTail(valid)) {
     valid.pop();
   }
+  if (!valid.some((msg) => (msg as { role?: unknown }).role !== "system")) return [];
   return valid;
 }
 

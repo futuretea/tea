@@ -14,8 +14,6 @@ import {
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import {
   DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY,
-  HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY,
-  HARD_MAX_PARALLEL_SUBAGENT_TASKS,
   clampParallelReadonlyCapability,
 } from "../../core/subagent-parallel.js";
 import {
@@ -86,12 +84,12 @@ export const ParallelSubagentTaskItemParams = Type.Object({
 export const ParallelReadonlySubagentsParams = Type.Object({
   tasks: Type.Array(ParallelSubagentTaskItemParams, {
     minItems: 1,
-    maxItems: HARD_MAX_PARALLEL_SUBAGENT_TASKS,
-    description: `1 to ${HARD_MAX_PARALLEL_SUBAGENT_TASKS} independent read-only subagent tasks to execute in parallel.`,
+    description: "Independent read-only subagent tasks to execute in parallel.",
   }),
   maxConcurrency: Type.Optional(
     Type.Number({
-      description: `Maximum concurrent workers (default ${DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY}, hard cap ${HARD_MAX_PARALLEL_SUBAGENT_CONCURRENCY}).`,
+      minimum: 1,
+      description: `Maximum concurrent workers (default ${DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY}).`,
     }),
   ),
 });

@@ -67,7 +67,9 @@ function renderRunRow(row: SubagentDashboardRunRow, focused: boolean, width: num
     const elapsed = formatSubagentDuration(Math.max(0, nowMs - r.startedAt));
     const head = ` ${cursor} ${theme.fg("warning", "●")} ${theme.bold(theme.fg(focused ? "accent" : "text", `#${r.id}`))} ${theme.fg("muted", `@${r.role}`)} ${theme.fg("dim", `[${r.capability}]`)}`;
     const turnTag = r.maxTurns !== undefined ? `t${r.turn}/${r.maxTurns}` : `t${r.turn}`;
-    const right = theme.fg("dim", `${turnTag} · ${r.toolCalls}t · ${elapsed}`);
+    const tok = sumSubagentUsageTokens(r.usage);
+    const rightParts = [turnTag, `${r.toolCalls}t`, tok > 0 ? formatCompactTokens(tok) : undefined, elapsed].filter(Boolean);
+    const right = theme.fg("dim", rightParts.join(" · "));
     const detail = r.detail ? `  ${theme.fg("muted", clipRedactedPreview(r.detail, 42))}` : "";
     return clamp(alignRow(`${head}${detail}`, right, width), width);
   }
@@ -156,6 +158,22 @@ function sanitizeDetailLine(raw: string): string {
   return clean ? redactHighConfidenceSecrets(clean).text : "";
 }
 
+function formatDashboardStepLine(
+  step: { toolName: string; detail?: string; status: string; durationMs?: number },
+  bodyWidth: number,
+  theme: FooterThemeAdapter,
+): string {
+  const tag =
+    step.status === "done"
+      ? theme.fg("success", "✓")
+      : step.status === "running"
+        ? theme.fg("warning", "●")
+        : theme.fg("error", "✗");
+  const dur = step.durationMs !== undefined ? theme.fg("dim", ` (${formatSubagentDuration(step.durationMs)})`) : "";
+  const detail = step.detail ? ` ${clipRedactedPreview(step.detail, 120)}` : "";
+  return truncateAnsiToWidth(`  ${tag} ${sanitizeSubagentDisplayText(step.toolName)}${detail}${dur}`, bodyWidth);
+}
+
 function buildRunningDetailLines(
   r: Extract<SubagentDashboardRunRow, { kind: "running" }>["item"],
   bodyWidth: number,
@@ -164,16 +182,31 @@ function buildRunningDetailLines(
 ): string[] {
   const elapsed = formatSubagentDuration(Math.max(0, nowMs - r.startedAt));
   const turnTag = r.maxTurns !== undefined ? `turn ${r.turn}/${r.maxTurns}` : `turn ${r.turn}`;
-  return [
-    theme.fg("muted", `Status: running in background · ${turnTag} · ${r.toolCalls} tools · ${elapsed}`),
+  const tok = sumSubagentUsageTokens(r.usage);
+  const statusMeta = [turnTag, `${r.toolCalls} tools`, tok > 0 ? `${formatCompactTokens(tok)} tok` : undefined, elapsed]
+    .filter(Boolean)
+    .join(" · ");
+  const out: string[] = [
+    theme.fg("muted", `Status: running in background · ${statusMeta}`),
     theme.fg("dim", `Role: @${r.role} [${r.capability}]${r.model ? ` · ${r.model}` : ""}${r.effort ? ` · ${r.effort}` : ""}`),
     "",
     theme.bold(theme.fg("text", "Prompt:")),
     ...wrapTextWithAnsi(theme.fg("muted", clipRedactedPreview(r.prompt, 400) || "(empty)"), bodyWidth),
-    "",
-    theme.bold(theme.fg("text", "Live activity:")),
-    ...wrapTextWithAnsi(theme.fg("text", clipRedactedPreview(r.detail || "running...", 240)), bodyWidth),
   ];
+  const steps = r.steps ?? [];
+  if (steps.length > 0) {
+    out.push("", theme.bold(theme.fg("text", `Steps (${steps.length}):`)));
+    for (const step of steps) out.push(formatDashboardStepLine(step, bodyWidth, theme));
+  }
+  const cleanPreview = r.preview ? sanitizeDetailLine(r.preview) : "";
+  if (cleanPreview) {
+    out.push("", theme.bold(theme.fg("text", "Live preview:")));
+    out.push(...wrapTextWithAnsi(theme.fg("text", cleanPreview), bodyWidth));
+  } else if (steps.length === 0) {
+    out.push("", theme.bold(theme.fg("text", "Live activity:")));
+    out.push(...wrapTextWithAnsi(theme.fg("text", clipRedactedPreview(r.detail || "running...", 240)), bodyWidth));
+  }
+  return out;
 }
 
 function buildDetailBodyLines(row: SubagentDashboardRunRow, bodyWidth: number, theme: FooterThemeAdapter, nowMs: number): string[] {
@@ -191,12 +224,7 @@ function buildDetailBodyLines(row: SubagentDashboardRunRow, bodyWidth: number, t
   out.push(...wrapTextWithAnsi(theme.fg("muted", clipRedactedPreview(h.prompt, 400)), bodyWidth));
   if (h.steps.length > 0) {
     out.push("", theme.bold(theme.fg("text", `Steps (${h.steps.length}):`)));
-    for (const step of h.steps) {
-      const tag = step.status === "done" ? theme.fg("success", "✓") : theme.fg("error", "✗");
-      const dur = step.durationMs !== undefined ? theme.fg("dim", ` (${formatSubagentDuration(step.durationMs)})`) : "";
-      const detail = step.detail ? ` ${clipRedactedPreview(step.detail, 120)}` : "";
-      out.push(truncateAnsiToWidth(`  ${tag} ${sanitizeSubagentDisplayText(step.toolName)}${detail}${dur}`, bodyWidth));
-    }
+    for (const step of h.steps) out.push(formatDashboardStepLine(step, bodyWidth, theme));
   }
   out.push("", theme.bold(theme.fg("text", "Summary:")));
   for (const rawLine of (h.summary || "(no summary returned)").split(/\r?\n/)) {

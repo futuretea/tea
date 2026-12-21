@@ -1,6 +1,6 @@
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { SubagentCapability, SubagentEffort } from "../config-schema.js";
-import type { SubagentRunHistoryEntry } from "../subagent-activity.js";
+import type { SubagentRunHistoryEntry, SubagentStepRecord, SubagentUsageTotals } from "../subagent-activity.js";
 
 export type SubagentDashboardTab = "runs" | "agents" | "settings";
 
@@ -16,6 +16,9 @@ export interface DashboardRunningItem {
   readonly maxTurns?: number;
   readonly toolCalls: number;
   readonly detail: string;
+  readonly usage?: SubagentUsageTotals;
+  readonly steps?: readonly SubagentStepRecord[];
+  readonly preview?: string;
 }
 
 export interface DashboardAgentItem {
@@ -53,6 +56,7 @@ export type SubagentDashboardAction =
   | { readonly kind: "prefill_launch"; readonly agentName?: string }
   | { readonly kind: "stop_bg"; readonly bgId: string }
   | { readonly kind: "cycle_effort"; readonly role?: string; readonly nextEffort: SubagentEffort | "clear" }
+  | { readonly kind: "select_model"; readonly role?: string }
   | { readonly kind: "prefill_model"; readonly role?: string }
   | { readonly kind: "clear_overrides" };
 
@@ -250,7 +254,7 @@ export class SubagentDashboardState {
     const role = current.isDefault ? undefined : current.name;
     if (matchesKey(data, "enter")) return { kind: "prefill_launch", agentName: role };
     if (data === "e") return { kind: "cycle_effort", role, nextEffort: nextCycledEffort(current.effortLabel) };
-    if (data === "m") return { kind: "prefill_model", role };
+    if (data === "m") return { kind: "select_model", role };
     return null;
   }
 
@@ -258,7 +262,7 @@ export class SubagentDashboardState {
     if (data === "e") {
       return { kind: "cycle_effort", nextEffort: nextCycledEffort(this.data.settings.defaultEffortLabel) };
     }
-    if (data === "m") return { kind: "prefill_model" };
+    if (data === "m") return { kind: "select_model" };
     if (data === "c" && this.data.settings.sessionOverrideCount > 0) return { kind: "clear_overrides" };
     return null;
   }
