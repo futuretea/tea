@@ -78,6 +78,13 @@ function firstResultText(result: { content: ReadonlyArray<{ type: string; text?:
   return hit?.text ?? "";
 }
 
+function buildAskUserBlockedMessage(request: NormalizedAskUserRequest): string {
+  if (request.title) return request.title;
+  const first = request.questions[0]?.question;
+  if (!first) return "Answer question";
+  return request.questions.length > 1 ? `${first} (+${request.questions.length - 1} more)` : first;
+}
+
 async function openAskUserInlinePanel(
   request: NormalizedAskUserRequest,
   ctx: ExtensionContext,
@@ -92,15 +99,18 @@ async function openAskUserInlinePanel(
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
-    const outcome = await ctx.ui.custom<AskUserPanelOutcome>((tui, theme, _kb, done) => {
-      const panel = new TeaAskUserPanel(request, tui, theme as FooterThemeAdapter, (res) => {
-        done(res);
-      });
-      closeActive = (res) => panel.forceClose(res);
-      onPanelOpen(closeActive);
-      if (signal?.aborted) panel.forceClose({ kind: "aborted" });
-      return panel;
-    });
+    const outcome = await ctx.ui.custom<AskUserPanelOutcome>(
+      (tui, theme, _kb, done) => {
+        const panel = new TeaAskUserPanel(request, tui, theme as FooterThemeAdapter, (res) => {
+          done(res);
+        });
+        closeActive = (res) => panel.forceClose(res);
+        onPanelOpen(closeActive);
+        if (signal?.aborted) panel.forceClose({ kind: "aborted" });
+        return panel;
+      },
+      { blocked: { kind: "question", message: buildAskUserBlockedMessage(request) } },
+    );
     return outcome ?? { kind: "cancelled" };
   } finally {
     signal?.removeEventListener("abort", onAbort);

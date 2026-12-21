@@ -266,10 +266,60 @@ describe("registerAskUserExtension runtime wiring", () => {
       undefined,
       interactiveCtx,
     );
-    expect(capturedOptions).toBeUndefined(); // inline editorContainer panel, NOT overlay: true
+    expect(capturedOptions).toEqual({
+      blocked: { kind: "question", message: "Which database?" },
+    }); // inline editorContainer panel (no overlay: true) with OSC 7501 blocked question status
     expect(capturedPanel?.capturesViewportInput).toBe(true);
     expect(submitted.details.status).toBe("submitted");
     expect(submitted.content[0]?.text).toContain("Postgres");
+
+    // Multi-question and explicit title blocked messages for OSC 7501 program-status reporting
+    const cancelCtx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        custom: async (factory: (...args: unknown[]) => unknown, opts?: unknown) => {
+          capturedOptions = opts;
+          return await new Promise((resolve) => {
+            const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaAskUserPanel;
+            panel.handleInput("\x1b");
+          });
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    await tool.execute(
+      "tc-2b",
+      {
+        title: "Release choices",
+        questions: [
+          { question: "Target?", options: [{ label: "npm" }, { label: "dry-run" }] },
+          { question: "Tag?", options: [{ label: "latest" }, { label: "next" }] },
+        ],
+      },
+      undefined,
+      undefined,
+      cancelCtx,
+    );
+    expect(capturedOptions).toEqual({
+      blocked: { kind: "question", message: "Release choices" },
+    });
+
+    await tool.execute(
+      "tc-2c",
+      {
+        questions: [
+          { question: "Target?", options: [{ label: "npm" }, { label: "dry-run" }] },
+          { question: "Tag?", options: [{ label: "latest" }, { label: "next" }] },
+        ],
+      },
+      undefined,
+      undefined,
+      cancelCtx,
+    );
+    expect(capturedOptions).toEqual({
+      blocked: { kind: "question", message: "Target? (+1 more)" },
+    });
 
     // Mid-wait AbortSignal closes the panel cleanly
     const ac = new AbortController();
