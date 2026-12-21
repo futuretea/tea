@@ -1,0 +1,181 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  type AskUserPanelOutcome,
+  formatAskUserModelResult,
+  renderAskUserCallLines,
+  renderAskUserResultLines,
+} from "../../core/ask-user/format.js";
+import { renderAskUserPanel } from "../../core/ask-user/panel-render.js";
+import { AskUserPanelState } from "../../core/ask-user/panel-state.js";
+import {
+  ASK_USER_PROMPT_SNIPPET,
+  ASK_USER_TOOL_DESCRIPTION,
+  ASK_USER_TOOL_NAME,
+  AskUserParameters,
+  type NormalizedAskUserRequest,
+  normalizeAskUserRequest,
+} from "../../core/ask-user/schema.js";
+import { makeCachedLinesComponent } from "../../core/subagent-render.js";
+import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import { isInteractiveTuiMode } from "../session/branch-state.js";
+
+export interface AskUserPanelTui {
+  requestRender(): void;
+}
+
+export class TeaAskUserPanel {
+  focused = false;
+  readonly capturesViewportInput = true;
+  readonly state: AskUserPanelState;
+  private readonly tui: AskUserPanelTui;
+  private readonly theme: FooterThemeAdapter;
+  private readonly onDone: (outcome: AskUserPanelOutcome) => void;
+  private closed = false;
+
+  constructor(
+    request: NormalizedAskUserRequest,
+    tui: AskUserPanelTui,
+    theme: FooterThemeAdapter,
+    onDone: (outcome: AskUserPanelOutcome) => void,
+  ) {
+    this.state = new AskUserPanelState(request);
+    this.tui = tui;
+    this.theme = theme;
+    this.onDone = onDone;
+  }
+
+  handleInput(data: string): void {
+    if (this.closed) return;
+    const outcome = this.state.handleInput(data);
+    if (outcome) {
+      this.closeWith(outcome);
+      return;
+    }
+    this.tui.requestRender();
+  }
+
+  render(width: number): string[] {
+    return renderAskUserPanel(this.state, width, this.theme, this.focused);
+  }
+
+  invalidate(): void {
+    // Stateless per-width rendering; nothing cached.
+  }
+
+  forceClose(outcome: AskUserPanelOutcome): void {
+    this.closeWith(outcome);
+  }
+
+  private closeWith(outcome: AskUserPanelOutcome): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.onDone(outcome);
+  }
+}
+
+function firstResultText(result: { content: ReadonlyArray<{ type: string; text?: string }> }): string {
+  const hit = result.content.find((part) => part.type === "text" && typeof part.text === "string");
+  return hit?.text ?? "";
+}
+
+async function openAskUserInlinePanel(
+  request: NormalizedAskUserRequest,
+  ctx: ExtensionContext,
+  signal: AbortSignal | undefined,
+  onPanelOpen: (close: (outcome: AskUserPanelOutcome) => void) => void,
+  onPanelClose: () => void,
+): Promise<AskUserPanelOutcome> {
+  if (signal?.aborted) return { kind: "aborted" };
+  let closeActive: ((outcome: AskUserPanelOutcome) => void) | null = null;
+  const onAbort = () => {
+    closeActive?.({ kind: "aborted" });
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const outcome = await ctx.ui.custom<AskUserPanelOutcome>((tui, theme, _kb, done) => {
+      const panel = new TeaAskUserPanel(request, tui, theme as FooterThemeAdapter, (res) => {
+        done(res);
+      });
+      closeActive = (res) => panel.forceClose(res);
+      onPanelOpen(closeActive);
+      if (signal?.aborted) panel.forceClose({ kind: "aborted" });
+      return panel;
+    });
+    return outcome ?? { kind: "cancelled" };
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    closeActive = null;
+    onPanelClose();
+  }
+}
+
+export function registerAskUserExtension(pi: ExtensionAPI): void {
+  let closeRunningPanel: ((outcome: AskUserPanelOutcome) => void) | null = null;
+  let sessionEpoch = 0;
+
+  const abortRunningPanel = () => {
+    sessionEpoch += 1;
+    const close = closeRunningPanel;
+    closeRunningPanel = null;
+    close?.({ kind: "aborted" });
+  };
+
+  pi.on("session_start", abortRunningPanel);
+  pi.on("session_shutdown", abortRunningPanel);
+
+  pi.registerTool({
+    name: ASK_USER_TOOL_NAME,
+    label: "Ask User",
+    description: ASK_USER_TOOL_DESCRIPTION,
+    promptSnippet: ASK_USER_PROMPT_SNIPPET,
+    parameters: AskUserParameters,
+    executionMode: "sequential",
+    renderShell: "self",
+    renderCall: (args, theme, context) =>
+      makeCachedLinesComponent((width) =>
+        renderAskUserCallLines(args, width, theme as FooterThemeAdapter, context.outputPad),
+      ),
+    renderResult: (result, options, theme, context) =>
+      makeCachedLinesComponent((width) =>
+        renderAskUserResultLines(result.details, firstResultText(result), width, theme as FooterThemeAdapter, {
+          expanded: options.expanded,
+          isPartial: options.isPartial,
+          padX: context.outputPad,
+        }),
+      ),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const normalized = normalizeAskUserRequest(params);
+      if (!normalized.ok) {
+        throw new Error(normalized.error);
+      }
+      if (signal?.aborted) {
+        const formatted = formatAskUserModelResult(normalized.request, { kind: "aborted" });
+        return { content: [{ type: "text", text: formatted.text }], details: formatted.details };
+      }
+      if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") {
+        const formatted = formatAskUserModelResult(normalized.request, { kind: "ui_unavailable" });
+        return { content: [{ type: "text", text: formatted.text }], details: formatted.details };
+      }
+
+      const startEpoch = sessionEpoch;
+      const outcome = await openAskUserInlinePanel(
+        normalized.request,
+        ctx,
+        signal,
+        (close) => {
+          closeRunningPanel = close;
+        },
+        () => {
+          closeRunningPanel = null;
+        },
+      );
+      const effectiveOutcome: AskUserPanelOutcome =
+        sessionEpoch !== startEpoch ? { kind: "aborted" } : outcome;
+      const formatted = formatAskUserModelResult(normalized.request, effectiveOutcome);
+      return {
+        content: [{ type: "text", text: formatted.text }],
+        details: formatted.details,
+      };
+    },
+  });
+}
