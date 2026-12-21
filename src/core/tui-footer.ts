@@ -1,6 +1,9 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { hyperlink, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { formatCompactTokens, formatTurnDuration } from "./tui/turn-telemetry.js";
+
+export { formatCompactTokens };
 
 export type FooterLayoutMode = "compact" | "detailed";
 
@@ -79,15 +82,6 @@ export function truncateAnsiToWidth(text: string, maxWidth: number, ellipsis = "
   if (visibleWidth(ellipsis) > maxWidth) return "";
   const clipped = truncateToWidth(text, maxWidth, ellipsis);
   return text.includes("\x1b") || ellipsis.includes("\x1b") ? clipped : stripAnsi(clipped);
-}
-
-export function formatCompactTokens(count: number): string {
-  if (!Number.isFinite(count) || count <= 0) return "0";
-  if (count < 1000) return Math.round(count).toString();
-  if (count < 10_000) return `${(count / 1000).toFixed(1)}k`;
-  if (count < 1_000_000) return `${Math.round(count / 1000)}k`;
-  if (count < 10_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
-  return `${Math.round(count / 1_000_000)}M`;
 }
 
 export function formatFooterCwd(cwd: string, homeDir?: string): string {
@@ -329,7 +323,7 @@ function formatTokenRate(rate: TokenRateSnapshot, theme: FooterThemeAdapter): st
   return theme.fg("muted", label);
 }
 
-function formatStatsLeft(usage: FooterUsageTotals, theme: FooterThemeAdapter, maxWidth: number): string {
+function collectStatsParts(usage: FooterUsageTotals, ttftMs: number | null): string[] {
   const parts: string[] = [];
   if (usage.input > 0) parts.push(`↑${formatCompactTokens(usage.input)}`);
   if (usage.output > 0) parts.push(`↓${formatCompactTokens(usage.output)}`);
@@ -339,6 +333,19 @@ function formatStatsLeft(usage: FooterUsageTotals, theme: FooterThemeAdapter, ma
     parts.push(`CH${Math.round(usage.latestCacheHitRate)}%`);
   }
   if (usage.cost > 0) parts.push(`$${usage.cost.toFixed(3)}`);
+  if (ttftMs !== null && Number.isFinite(ttftMs) && ttftMs >= 0) {
+    parts.push(`TTFT ${formatTurnDuration(ttftMs)}`);
+  }
+  return parts;
+}
+
+function formatStatsLeft(
+  usage: FooterUsageTotals,
+  ttftMs: number | null,
+  theme: FooterThemeAdapter,
+  maxWidth: number,
+): string {
+  const parts = collectStatsParts(usage, ttftMs);
 
   const kept: string[] = [];
   let used = 0;
@@ -540,7 +547,7 @@ export function renderTeaFooterLines(input: TeaFooterRenderInput, theme: FooterT
   }
   const row2Right = speedWidth + measureVisibleWidth(ctxPart) <= width ? `${speedPart}${sepPipe}${ctxPart}` : ctxPart;
   const row2LeftBudget = Math.max(0, width - measureVisibleWidth(row2Right) - 2);
-  const row2Left = formatStatsLeft(input.usageTotals, theme, row2LeftBudget);
+  const row2Left = formatStatsLeft(input.usageTotals, input.tokenRate.ttftMs, theme, row2LeftBudget);
   const row2 = alignLeftRight(row2Left, row2Right, width);
 
   const lines = [row1, row2];

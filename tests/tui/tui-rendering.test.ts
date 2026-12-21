@@ -34,7 +34,7 @@ import {
   formatCompactEditDiffLines,
   formatErrorTailLines,
 } from "../../src/extensions/tui/diff-preview.js";
-import { formatWorkingStatusMessage } from "../../src/extensions/working-status-ext.js";
+import { formatTurnTimingLines, formatWorkingStatusMessage } from "../../src/extensions/working-status-ext.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
 
 const COLOR_CODES: Record<FooterThemeColor, string> = {
@@ -607,5 +607,50 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
 
     const settled = formatCompactThinkingLine(largeThinking, { isStreaming: false, durationMs: 1800, availableWidth: 80 });
     expect(settled).toContain("○ Thought for 1.8s (Initial plan summary");
+  });
+
+  it("renders timestamped turn header and 2-line turn telemetry closing bar at 60, 80, and 120 cols without wrapping", async () => {
+    const startedAt = new Date(2026, 11, 20, 17, 42, 2).getTime();
+    const finishedAt = new Date(2026, 11, 20, 17, 42, 20).getTime();
+    const telemetry = {
+      durationMs: 17_900,
+      ttftMs: 1_200,
+      steps: 6,
+      toolCalls: 5,
+      outcome: "completed" as const,
+      finishedAt,
+      tokensPerSec: 48.2,
+      usage: {
+        input: 1_200,
+        output: 840,
+        reasoning: 320,
+        cacheRead: 18_400,
+        cacheWrite: 2_100,
+        cost: 0.024,
+      },
+    };
+
+    for (const cols of [60, 80, 120]) {
+      const lines = [
+        ...formatTurnHeaderLines("Fix Linux libc and release 0.5.1", cols, ANY_ANSI_THEME, startedAt),
+        ...formatTurnTimingLines(telemetry, cols, ANSI_THEME),
+      ];
+      const rendered = await renderInVirtualTerminal(lines, { cols });
+      expect(rendered.wrappedRows).toEqual([]);
+      expect(rendered.rows.length).toBe(lines.length);
+      const joined = rendered.rows.join("\n");
+      expect(joined).toContain("17:42:02");
+      expect(joined).toContain("17:42:20");
+      expect(joined).toContain("17.9s");
+      expect(joined).toContain("TTFT 1.2s");
+      expect(joined).toContain("in 1.2k");
+      expect(joined).toContain("85%");
+      if (cols === 120) {
+        expect(joined).toContain("out 840 (think 320)");
+        expect(joined).toContain("cache R 18k / W 2.1k (85%)");
+        expect(joined).toContain("48.2 tok/s");
+        expect(joined).toContain("$0.024");
+      }
+    }
   });
 });

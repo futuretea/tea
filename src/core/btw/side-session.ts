@@ -12,6 +12,8 @@ import {
 import type { GuardrailsConfig } from "../config-schema.js";
 import { detectGitWriteSubcommand, evaluateToolCallGuardrail } from "../guardrails.js";
 import { toPiUsageRecord } from "../subagent/usage-bridge.js";
+import type { TurnUsageBreakdown } from "../tui/turn-telemetry.js";
+import { TurnTelemetryTracker, hasAssistantDeltaContent } from "../tui/turn-telemetry-tracker.js";
 import {
   READONLY_SUBAGENT_EXCLUDED_TOOLS,
   READONLY_SUBAGENT_TOOLS,
@@ -42,11 +44,16 @@ export interface BtwStreamEvent {
     | "agent_end"
     | "error";
   readonly text?: string;
+  readonly startedAt?: number;
   readonly tool?: BtwToolEvent;
   readonly durationMs?: number;
   readonly steps?: number;
   readonly toolCalls?: number;
   readonly outcome?: "completed" | "aborted" | "error";
+  readonly ttftMs?: number;
+  readonly finishedAt?: number;
+  readonly tokensPerSec?: number;
+  readonly usage?: TurnUsageBreakdown;
 }
 
 export interface BtwExchange {
@@ -202,9 +209,7 @@ interface BtwRunState {
   busy: boolean;
   disposed: boolean;
   suppressEvents: boolean;
-  turnStartedAt: number;
-  turnSteps: number;
-  turnToolCalls: number;
+  readonly telemetry: TurnTelemetryTracker;
   currentAnswer: string;
   outcome: NonNullable<BtwStreamEvent["outcome"]>;
 }
@@ -259,16 +264,21 @@ function handleBtwMessage(
   if (ev.message.role !== "assistant") return;
   if (ev.type === "message_start") {
     resetAttempt(run);
+    if (!run.suppressEvents) run.telemetry.onAssistantStart(Date.now());
     return;
   }
   if (ev.type === "message_update") {
     const delta = ev.assistantMessageEvent;
+    if (!run.suppressEvents && hasAssistantDeltaContent(delta)) {
+      run.telemetry.onAssistantDelta(Date.now());
+    }
     if (delta.type === "text_delta") run.currentAnswer += delta.delta;
     if (delta.type === "text_delta" || delta.type === "thinking_delta") {
       onEvent?.({ kind: delta.type, text: delta.delta });
     }
     return;
   }
+  if (!run.suppressEvents) run.telemetry.onAssistantEnd(Date.now(), ev.message.usage);
   handleBtwAssistantEnd(ev.message, run, mode, onEvent, onUsage);
 }
 
@@ -292,7 +302,7 @@ function subscribeBtwSessionEvents(
     }
     if (run.suppressEvents) return;
     if (ev.type === "tool_execution_start") {
-      run.turnToolCalls += 1;
+      run.telemetry.onToolStart(Date.now());
       onEvent?.({ kind: "tool", tool: { kind: "tool_start", toolCallId: ev.toolCallId, toolName: ev.toolName, args: ev.args } });
     } else if (ev.type === "tool_execution_end") {
       onEvent?.({
@@ -300,7 +310,7 @@ function subscribeBtwSessionEvents(
         tool: { kind: "tool_end", toolCallId: ev.toolCallId, toolName: ev.toolName, isError: ev.isError, diff: extractDiffFromResult(ev.result) },
       });
     } else if (ev.type === "turn_end") {
-      run.turnSteps += 1;
+      run.telemetry.onStepEnd();
       onEvent?.({ kind: "turn_end" });
     }
   });
@@ -314,11 +324,10 @@ async function runBtwAskTurn(
   onEvent?: (event: BtwStreamEvent) => void,
 ): Promise<string> {
   run.busy = true;
-  run.turnStartedAt = Date.now();
-  run.turnSteps = 0;
-  run.turnToolCalls = 0;
+  const startedAt = Date.now();
+  run.telemetry.startTurn(startedAt);
   resetAttempt(run);
-  onEvent?.({ kind: "user", text: trimmed });
+  onEvent?.({ kind: "user", text: trimmed, startedAt });
   try {
     await session.prompt(trimmed, { expandPromptTemplates: false });
     const { currentAnswer: text, outcome } = run;
@@ -331,12 +340,17 @@ async function runBtwAskTurn(
     return "";
   } finally {
     run.busy = false;
+    const summary = run.telemetry.finish(Date.now(), run.outcome);
     onEvent?.({
       kind: "agent_end",
-      durationMs: Math.max(0, Date.now() - run.turnStartedAt),
-      steps: Math.max(1, run.turnSteps),
-      toolCalls: run.turnToolCalls,
+      durationMs: summary?.durationMs ?? 0,
+      steps: Math.max(1, summary?.steps ?? 1),
+      toolCalls: summary?.toolCalls ?? 0,
       outcome: run.outcome,
+      ...(summary?.ttftMs !== undefined ? { ttftMs: summary.ttftMs } : {}),
+      ...(summary?.finishedAt !== undefined ? { finishedAt: summary.finishedAt } : {}),
+      ...(summary?.tokensPerSec !== undefined ? { tokensPerSec: summary.tokensPerSec } : {}),
+      ...(summary?.usage ? { usage: summary.usage } : {}),
     });
   }
 }
@@ -352,9 +366,7 @@ function buildBtwSessionHandle(
     busy: false,
     disposed: false,
     suppressEvents: false,
-    turnStartedAt: 0,
-    turnSteps: 0,
-    turnToolCalls: 0,
+    telemetry: new TurnTelemetryTracker(),
     currentAnswer: "",
     outcome: "aborted",
   };

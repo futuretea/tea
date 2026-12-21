@@ -11,7 +11,7 @@ import {
   formatGroupedToolBulletLine,
 } from "../tool-timeline-group.js";
 import { formatGhostPlaceholderLine } from "../tui/prompt-suggestion-controller.js";
-import { formatTurnTimingLine } from "../working-status-ext.js";
+import { formatTurnTimingLines } from "../working-status-ext.js";
 import {
   type BtwBlock,
   type BtwOverlayTheme,
@@ -158,6 +158,10 @@ export class TeaBtwOverlay {
         steps: ev.steps ?? 1,
         toolCalls: ev.toolCalls ?? 0,
         outcome: ev.outcome ?? "completed",
+        ...(ev.ttftMs !== undefined ? { ttftMs: ev.ttftMs } : {}),
+        ...(ev.finishedAt !== undefined ? { finishedAt: ev.finishedAt } : {}),
+        ...(ev.tokensPerSec !== undefined ? { tokensPerSec: ev.tokensPerSec } : {}),
+        ...(ev.usage ? { usage: ev.usage } : {}),
       },
     });
   }
@@ -175,7 +179,7 @@ export class TeaBtwOverlay {
     else if (ev.kind === "user" && ev.text) {
       this.finishStreamingBlocks();
       this.tracker.bumpEpoch();
-      this.blocks.push({ kind: "user", text: ev.text });
+      this.blocks.push({ kind: "user", text: ev.text, ...(ev.startedAt !== undefined ? { startedAt: ev.startedAt } : {}) });
       this.followTail = true;
     } else if (ev.kind === "thinking_delta" && ev.text) this.appendThinkingDelta(ev.text);
     else if (ev.kind === "text_delta" && ev.text) this.appendTextDelta(ev.text);
@@ -216,7 +220,7 @@ export class TeaBtwOverlay {
   }
 
   private renderSingleBlock(block: BtwBlock, innerWidth: number, prevKind: BtwBlock["kind"] | null, now: number): string[] {
-    if (block.kind === "user") return renderUserLines(block.text, innerWidth, this.theme, prevKind !== null);
+    if (block.kind === "user") return renderUserLines(block.text, innerWidth, this.theme, prevKind !== null, block.startedAt);
     if (block.kind === "thinking") {
       const line = formatCompactThinkingLine(block.text, {
         isStreaming: block.streaming,
@@ -236,7 +240,7 @@ export class TeaBtwOverlay {
       const lines = `● Error: ${block.text}`.replace(/\t/g, "    ").split(/\r\n?|\n/);
       return lines.flatMap((line) => wrapPlainLine(line, innerWidth - 2)).map((line) => ` ${this.theme.fg("error", line)}`);
     }
-    return [formatTurnTimingLine(block.data, innerWidth, this.theme)];
+    return formatTurnTimingLines(block.data, innerWidth, this.theme, { compact: innerWidth < 68 });
   }
 
   private renderTranscriptLines(innerWidth: number): string[] {

@@ -24,6 +24,7 @@ import {
   formatToolWorkingLabel,
   formatTurnDuration,
   formatTurnTimingLine,
+  formatTurnTimingLines,
   formatWorkingStatusMessage,
 } from "../../src/extensions/working-status-ext.js";
 import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
@@ -1902,23 +1903,55 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     await harness.emit("message_update", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Done" } }, ctxUi);
     expect(harness.workingMessages.at(-1)).toContain("Drafting response");
 
+    await harness.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Done" }],
+          usage: { input: 600, output: 180, reasoning: 50, cacheRead: 2400, cacheWrite: 300, cost: { total: 0.008 } },
+        },
+      },
+      ctxUi,
+    );
+
     await harness.emit("agent_end", { type: "agent_end", messages: [] }, ctxUi);
     expect(harness.workingMessages.at(-1)).toBeUndefined();
 
-    // Records non-context tea-turn-timing custom entry and renders a compact 1-line turn duration summary
+    // Records non-context tea-turn-timing custom entry and renders a 2-line turn telemetry summary
     const timingEntries = harness.entries.filter((e) => e.customType === TURN_TIMING_ENTRY_TYPE);
     expect(timingEntries).toHaveLength(1);
-    const recorded = timingEntries[0]?.data as { durationMs: number; steps: number; toolCalls: number; outcome: string };
+    const recorded = timingEntries[0]?.data as {
+      durationMs: number;
+      ttftMs?: number;
+      finishedAt?: number;
+      steps: number;
+      toolCalls: number;
+      outcome: string;
+      usage?: { input: number; output: number; reasoning?: number; cacheRead: number; cacheWrite: number; cost?: number };
+    };
     expect(recorded.durationMs).toBeGreaterThanOrEqual(0);
+    expect(recorded.ttftMs).toBeGreaterThanOrEqual(0);
+    expect(recorded.finishedAt).toBeTypeOf("number");
     expect(recorded.toolCalls).toBe(1);
     expect(recorded.outcome).toBe("completed");
+    expect(recorded.usage).toEqual({ input: 600, output: 180, reasoning: 50, cacheRead: 2400, cacheWrite: 300, cost: 0.008 });
 
     const plainTheme = { fg: (_c: string, s: string) => s };
     const renderer = harness.entryRenderers.get(TURN_TIMING_ENTRY_TYPE);
     expect(renderer).toBeTypeOf("function");
     const renderedComponent = renderer?.(timingEntries[0], { expanded: false }, plainTheme);
-    expect(renderedComponent?.render(80)[0]).toContain("Brewed for");
-    expect(renderedComponent?.render(80)[0]).toContain("1 tool");
+    const renderedLines = renderedComponent?.render(96) ?? [];
+    expect(renderedLines).toHaveLength(2);
+    expect(renderedLines[0]).toContain("✦");
+    expect(renderedLines[0]).toContain("TTFT");
+    expect(renderedLines[0]).toContain("1 tool");
+    expect(renderedLines[0]).toMatch(/\d{2}:\d{2}:\d{2}\s*$/);
+    expect(renderedLines[1]).toContain("in 600");
+    expect(renderedLines[1]).toContain("out 180 (think 50)");
+    expect(renderedLines[1]).toContain("cache R 2.4k / W 300 (73%)");
+    expect(renderedLines[1]).toContain("$0.0080");
     expect(renderer?.({ type: "custom", customType: TURN_TIMING_ENTRY_TYPE, data: null }, { expanded: false }, plainTheme)).toBeUndefined();
 
     // Formatting covers ms / s / min / hr, outcomes, and narrow-width bounds
@@ -1926,16 +1959,16 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(formatTurnDuration(18_400)).toBe("18.4s");
     expect(formatTurnDuration(74_000)).toBe("1m 14s");
     expect(formatTurnDuration(3_725_000)).toBe("1h 02m 05s");
-    expect(formatTurnTimingLine({ durationMs: 2_400, steps: 1, toolCalls: 0, outcome: "completed" }, 80, plainTheme)).toBe(" ✦ Brewed for 2.4s");
-    expect(formatTurnTimingLine({ durationMs: 18_400, steps: 3, toolCalls: 4, outcome: "completed" }, 80, plainTheme)).toBe(
-      " ✦ Brewed for 18.4s · 3 steps · 4 tools",
-    );
-    expect(formatTurnTimingLine({ durationMs: 6_200, steps: 2, toolCalls: 1, outcome: "aborted" }, 80, plainTheme)).toBe(
-      " ✦ Interrupted after 6.2s · 2 steps · 1 tool",
-    );
-    expect(formatTurnTimingLine({ durationMs: 1_300, steps: 1, toolCalls: 0, outcome: "error" }, 80, plainTheme)).toBe(
-      " ✦ Failed after 1.3s",
-    );
+    expect(formatTurnTimingLines({ durationMs: 2_400, steps: 1, toolCalls: 0, outcome: "completed" }, 80, plainTheme)).toEqual([" ✦ 2.4s"]);
+    expect(formatTurnTimingLines({ durationMs: 18_400, steps: 3, toolCalls: 4, outcome: "completed" }, 80, plainTheme)).toEqual([
+      " ✦ 18.4s · 3 steps · 4 tools",
+    ]);
+    expect(formatTurnTimingLines({ durationMs: 6_200, steps: 2, toolCalls: 1, outcome: "aborted" }, 80, plainTheme)).toEqual([
+      " ✦ Interrupted 6.2s · 2 steps · 1 tool",
+    ]);
+    expect(formatTurnTimingLines({ durationMs: 1_300, steps: 1, toolCalls: 0, outcome: "error" }, 80, plainTheme)).toEqual([
+      " ✦ Failed 1.3s",
+    ]);
     const narrowTiming = formatTurnTimingLine({ durationMs: 18_400, steps: 3, toolCalls: 4, outcome: "completed" }, 22, plainTheme);
     expect(measureVisibleWidth(narrowTiming)).toBeLessThanOrEqual(22);
 
@@ -2225,7 +2258,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       ctxUi,
     );
     const headerEntry = [...harness.entries].reverse().find((e) => e.customType === "tea-turn-header");
-    expect(headerEntry?.data).toEqual({ text: "一起push\n第二行" });
+    expect(headerEntry?.data).toEqual({ text: "一起push\n第二行", startedAt: expect.any(Number) });
     const headerTheme = {
       fg: (c: string, s: string) =>
         c === "accent" ? `\x1b[36m${s}\x1b[0m` : c === "borderMuted" ? `\x1b[90m${s}\x1b[0m` : c === "dim" ? `\x1b[2m${s}\x1b[0m` : s,
@@ -2234,9 +2267,14 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const headerComp = headerRenderer?.({ customType: "tea-turn-header", data: headerEntry?.data }, { expanded: false }, headerTheme);
     const headerLines = headerComp?.render(40) ?? [];
     expect(headerLines[0]).toContain("\x1b[90m");
-    expect(stripAnsi(headerLines[0] ?? "")).toBe(` ${"╌".repeat(38)} `);
+    expect(measureVisibleWidth(headerLines[0] ?? "")).toBe(40);
+    expect(stripAnsi(headerLines[0] ?? "")).toMatch(/^ ╌+ \d{2}:\d{2}:\d{2} ╌╌ $/);
     expect(stripAnsi(headerLines[1] ?? "")).toBe(" > 一起push");
     expect(stripAnsi(headerLines[2] ?? "")).toBe("   第二行");
+
+    // Legacy header without startedAt renders pure dashed rule
+    const legacyHeaderComp = headerRenderer?.({ customType: "tea-turn-header", data: { text: "legacy" } }, { expanded: false }, headerTheme);
+    expect(stripAnsi(legacyHeaderComp?.render(40)[0] ?? "")).toBe(` ${"╌".repeat(38)} `);
 
     // Suppresses duplicate UserMessageComponent on live turns while preserving un-headed user messages
     const runUserTransformers = (md: string, messageId?: string) =>
@@ -2416,7 +2454,16 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     overlay.pushStreamEvent({ kind: "tool", tool: { kind: "tool_start", toolCallId: "t2", toolName: "read", args: { path: "src/index.ts" } } });
     overlay.pushStreamEvent({ kind: "tool", tool: { kind: "tool_end", toolCallId: "t2", toolName: "read", isError: false } });
     overlay.pushStreamEvent({ kind: "text_delta", text: "It validates **tokens** cleanly." });
-    overlay.pushStreamEvent({ kind: "agent_end", durationMs: 2400, steps: 2, toolCalls: 2, outcome: "completed" });
+    overlay.pushStreamEvent({
+      kind: "agent_end",
+      durationMs: 2400,
+      ttftMs: 420,
+      steps: 2,
+      toolCalls: 2,
+      outcome: "completed",
+      finishedAt: new Date(2026, 11, 20, 17, 42, 20).getTime(),
+      usage: { input: 500, output: 140, cacheRead: 2000, cacheWrite: 0, cost: 0.005 },
+    });
 
     const lines = overlay.render(76);
     for (const line of lines) {
@@ -2434,13 +2481,16 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(toolIdx).toBe(thoughtIdx + 1);
 
     // Second BTW turn renders a hairline turn divider directly above > prompt
-    overlay.pushStreamEvent({ kind: "user", text: "Second question?" });
+    overlay.pushStreamEvent({ kind: "user", text: "Second question?", startedAt: new Date(2026, 11, 20, 17, 43, 5).getTime() });
     const turn2Lines = overlay.render(76).map((l) => stripAnsi(l));
     const q2Idx = turn2Lines.findIndex((l) => l.includes(" > Second question?"));
     expect(q2Idx).toBeGreaterThan(0);
     expect(turn2Lines[q2Idx - 1]).toContain("╌".repeat(20));
+    expect(turn2Lines[q2Idx - 1]).toContain("17:43:05");
     expect(plain).toContain("It validates tokens cleanly.");
-    expect(plain).toContain("✦ Brewed for 2.4s · 2 steps · 2 tools");
+    expect(plain).toContain("✦ 2.4s · TTFT 420ms · 2 steps · 2 tools");
+    expect(plain).toContain("17:42:20");
+    expect(plain).toContain("in 500 · out 140 · cache R 2.0k (80%) · $0.0050");
     expect(plain).not.toContain("[YOU]");
     expect(plain).not.toContain("[THINKING]");
     expect(plain).not.toContain("[TOOL]");

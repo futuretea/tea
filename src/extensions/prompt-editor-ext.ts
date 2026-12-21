@@ -23,7 +23,10 @@ import {
   registerSuggestionsCommand,
 } from "./tui/prompt-suggestion-controller.js";
 import { makeCachedLinesComponent } from "../core/subagent-render.js";
+import { formatTurnHeaderRule, isValidClockTimestamp, wrapPlainLineToWidth } from "../core/tui/turn-telemetry.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
+
+export { wrapPlainLineToWidth };
 
 const MIN_GUTTER_RENDER_WIDTH = 8;
 const MIN_BORDER_INSET_WIDTH = 6;
@@ -33,6 +36,7 @@ export interface TeaTurnHeaderData {
   readonly text: string;
   readonly displayText?: string;
   readonly skillName?: string;
+  readonly startedAt?: number;
 }
 
 interface PromptUiTheme {
@@ -40,39 +44,14 @@ interface PromptUiTheme {
   bold(text: string): string;
 }
 
-export function wrapPlainLineToWidth(line: string, maxWidth: number, preserveSpaces = false): string[] {
-  if (maxWidth <= 1 || measureVisibleWidth(line) <= maxWidth) return [line];
-  const out: string[] = [];
-  let rest = line;
-  while (rest) {
-    let width = 0;
-    let fit = 0;
-    let lastSpace = 0;
-    for (const ch of rest) {
-      width += measureVisibleWidth(ch);
-      if (width > maxWidth) break;
-      fit += ch.length;
-      if (ch === " " || ch === "\t") lastSpace = fit;
-    }
-    if (fit === rest.length) {
-      out.push(rest);
-      break;
-    }
-    const split = preserveSpaces ? fit : lastSpace || fit;
-    const part = rest.slice(0, split);
-    out.push(preserveSpaces ? part : part.trimEnd());
-    rest = rest.slice(split);
-    if (!preserveSpaces) rest = rest.replace(/^[ \t]+/, "");
-  }
-  return out;
-}
-
-export function formatTurnHeaderLines(text: string, width: number, theme: PromptUiTheme): string[] {
+export function formatTurnHeaderLines(
+  text: string,
+  width: number,
+  theme: PromptUiTheme,
+  startedAt?: number,
+): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
-  const inset = safeWidth >= MIN_BORDER_INSET_WIDTH ? 1 : 0;
-  const ruleWidth = Math.max(1, safeWidth - inset * 2);
-  const pad = inset > 0 ? " " : "";
-  const rule = `${pad}${theme.fg("borderMuted", "╌".repeat(ruleWidth))}${pad}`;
+  const rule = formatTurnHeaderRule(safeWidth, theme, startedAt);
   const glyph = theme.bold(theme.fg("accent", ">"));
   const contentWidth = Math.max(4, safeWidth - 3);
   const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -90,14 +69,16 @@ export function formatTurnHeaderLines(text: string, width: number, theme: Prompt
 
 function parseTurnHeaderData(raw: unknown): TeaTurnHeaderData | undefined {
   if (!raw || typeof raw !== "object") return undefined;
-  const rec = raw as { text?: unknown; displayText?: unknown; skillName?: unknown };
+  const rec = raw as { text?: unknown; displayText?: unknown; skillName?: unknown; startedAt?: unknown };
   if (typeof rec.text !== "string" || rec.text.trim().length === 0) return undefined;
   const displayText = typeof rec.displayText === "string" && rec.displayText.trim().length > 0 ? rec.displayText : undefined;
   const skillName = typeof rec.skillName === "string" && rec.skillName.trim().length > 0 ? rec.skillName : undefined;
+  const startedAt = isValidClockTimestamp(rec.startedAt) ? rec.startedAt : undefined;
   return {
     text: rec.text,
     ...(displayText ? { displayText } : {}),
     ...(skillName ? { skillName } : {}),
+    ...(startedAt !== undefined ? { startedAt } : {}),
   };
 }
 
@@ -439,7 +420,7 @@ function renderTurnHeaderEntry(
   theme: PromptUiTheme,
   options: { expanded: boolean; body?: string; expandHint?: string },
 ): string[] {
-  const headerLines = formatTurnHeaderLines(parsed.displayText ?? parsed.text, width, theme);
+  const headerLines = formatTurnHeaderLines(parsed.displayText ?? parsed.text, width, theme, parsed.startedAt);
   if (!parsed.skillName) return headerLines;
   return [...headerLines, ...formatSkillBulletLines(parsed.skillName, width, theme, options)];
 }
@@ -537,9 +518,10 @@ function handleTurnBeforeAgentStart(
   if (!isInteractiveTuiMode(ctx) || !trimmed || trimmed.startsWith("<skill ")) return bindMarkdown();
 
   const matchedSkill = candidateSkill && prompt === candidateSkill.userText ? candidateSkill : undefined;
+  const startedAt = Date.now();
   const header: TeaTurnHeaderData = matchedSkill
-    ? { text: prompt, displayText: matchedSkill.displayText, skillName: matchedSkill.name }
-    : { text: prompt };
+    ? { text: prompt, displayText: matchedSkill.displayText, skillName: matchedSkill.name, startedAt }
+    : { text: prompt, startedAt };
   if (matchedSkill) runtime.liveSkillBodies.set(header, matchedSkill.body);
   runtime.pending = header;
   pi.appendEntry(TURN_HEADER_ENTRY_TYPE, header);

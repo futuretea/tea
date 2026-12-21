@@ -2,7 +2,27 @@ import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { clipRedactedPreview } from "../core/subagent-activity.js";
 import { makeCachedLinesComponent } from "../core/subagent-render.js";
-import { truncateAnsiToWidth } from "../core/tui-footer.js";
+import {
+  type TeaTurnTimingData,
+  type TurnTelemetryTheme,
+  type TurnTimingOutcome,
+  type TurnUsageBreakdown,
+  formatTurnDuration,
+  formatTurnTimingLine,
+  formatTurnTimingLines,
+  parseTurnTimingData,
+} from "../core/tui/turn-telemetry.js";
+import { TurnTelemetryTracker, hasAssistantDeltaContent } from "../core/tui/turn-telemetry-tracker.js";
+
+export {
+  type TeaTurnTimingData,
+  type TurnTimingOutcome,
+  type TurnUsageBreakdown,
+  formatTurnDuration,
+  formatTurnTimingLine,
+  formatTurnTimingLines,
+};
+export type TurnTimingTheme = TurnTelemetryTheme;
 
 export const TURN_TIMING_ENTRY_TYPE = "tea-turn-timing";
 const TICK_INTERVAL_MS = 1000;
@@ -17,18 +37,6 @@ const PATH_TOOL_VERBS: Readonly<Record<string, readonly [string, string]>> = {
 };
 
 export type WorkingPhase = "idle" | "starting" | "thinking" | "tool" | "analyzing" | "responding";
-export type TurnTimingOutcome = "completed" | "aborted" | "error";
-
-export interface TeaTurnTimingData {
-  readonly durationMs: number;
-  readonly steps: number;
-  readonly toolCalls: number;
-  readonly outcome: TurnTimingOutcome;
-}
-
-export interface TurnTimingTheme {
-  fg(color: "accent" | "warning" | "error" | "muted" | "dim", text: string): string;
-}
 
 export interface WorkingStatusSnapshot {
   readonly phase: WorkingPhase;
@@ -39,9 +47,7 @@ export interface WorkingStatusSnapshot {
 
 interface WorkingControllerState {
   phase: WorkingPhase;
-  startedAt: number | null;
-  completedSteps: number;
-  toolCallCount: number;
+  readonly telemetry: TurnTelemetryTracker;
   activeTools: Map<string, string>;
   activeCtx: ExtensionContext | null;
   tickTimer: ReturnType<typeof setInterval> | null;
@@ -63,46 +69,6 @@ function formatWholeElapsed(elapsedSec: number): string {
   const mins = Math.floor(elapsedSec / 60);
   const secs = elapsedSec % 60;
   return `${mins}m${secs.toString().padStart(2, "0")}s`;
-}
-
-export function formatTurnDuration(durationMs: number): string {
-  const safeMs = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
-  if (safeMs < 1000) return `${Math.round(safeMs)}ms`;
-  const totalSec = safeMs / 1000;
-  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
-  const wholeSec = Math.floor(totalSec);
-  const hours = Math.floor(wholeSec / 3600);
-  const mins = Math.floor((wholeSec % 3600) / 60);
-  const secs = wholeSec % 60;
-  if (hours > 0) {
-    return `${hours}h ${mins.toString().padStart(2, "0")}m ${secs.toString().padStart(2, "0")}s`;
-  }
-  return `${mins}m ${secs.toString().padStart(2, "0")}s`;
-}
-
-function parseTurnTimingData(raw: unknown): TeaTurnTimingData | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const rec = raw as Record<string, unknown>;
-  if (typeof rec.durationMs !== "number" || !Number.isFinite(rec.durationMs) || rec.durationMs < 0) return undefined;
-  const steps = typeof rec.steps === "number" && Number.isFinite(rec.steps) && rec.steps >= 0 ? Math.floor(rec.steps) : 0;
-  const toolCalls =
-    typeof rec.toolCalls === "number" && Number.isFinite(rec.toolCalls) && rec.toolCalls >= 0
-      ? Math.floor(rec.toolCalls)
-      : 0;
-  const outcome: TurnTimingOutcome =
-    rec.outcome === "aborted" || rec.outcome === "error" ? rec.outcome : "completed";
-  return { durationMs: rec.durationMs, steps, toolCalls, outcome };
-}
-
-export function formatTurnTimingLine(data: TeaTurnTimingData, width: number, theme: TurnTimingTheme): string {
-  const glyphColor = data.outcome === "error" ? "error" : data.outcome === "aborted" ? "warning" : "accent";
-  const verb = data.outcome === "error" ? "Failed after" : data.outcome === "aborted" ? "Interrupted after" : "Brewed for";
-  const extras: string[] = [];
-  if (data.steps > 1) extras.push(`${data.steps} steps`);
-  if (data.toolCalls > 0) extras.push(`${data.toolCalls} ${data.toolCalls === 1 ? "tool" : "tools"}`);
-  const suffix = extras.length > 0 ? theme.fg("dim", ` · ${extras.join(" · ")}`) : "";
-  const line = ` ${theme.fg(glyphColor, "✦")} ${theme.fg("dim", verb)} ${theme.fg("muted", formatTurnDuration(data.durationMs))}${suffix}`;
-  return truncateAnsiToWidth(line, Math.max(1, Math.floor(width)));
 }
 
 function detectTurnOutcome(messages: unknown): TurnTimingOutcome {
@@ -183,7 +149,8 @@ export function formatWorkingStatusMessage(snapshot: WorkingStatusSnapshot): str
 
 function applyWorkingMessage(state: WorkingControllerState, ctx: ExtensionContext | null, now: () => number): void {
   if (!ctx?.hasUI || typeof ctx.ui.setWorkingMessage !== "function") return;
-  const elapsedMs = state.startedAt !== null ? Math.max(0, now() - state.startedAt) : 0;
+  const startedAt = state.telemetry.getStartedAt();
+  const elapsedMs = startedAt !== null ? Math.max(0, now() - startedAt) : 0;
   const nextMessage = formatWorkingStatusMessage({
     phase: state.phase,
     activeToolLabels: Array.from(state.activeTools.values()),
@@ -205,9 +172,7 @@ function stopWorkingTicker(state: WorkingControllerState): void {
 function resetWorkingState(state: WorkingControllerState, ctx: ExtensionContext | null, now: () => number): void {
   stopWorkingTicker(state);
   state.phase = "idle";
-  state.startedAt = null;
-  state.completedSteps = 0;
-  state.toolCallCount = 0;
+  state.telemetry.reset();
   state.activeTools.clear();
   applyWorkingMessage(state, ctx, now);
   state.activeCtx = null;
@@ -230,7 +195,9 @@ function registerTurnTimingRenderer(pi: ExtensionAPI): void {
   pi.registerEntryRenderer<TeaTurnTimingData>(TURN_TIMING_ENTRY_TYPE, (entry, _options, theme) => {
     const parsed = parseTurnTimingData(entry.data);
     if (!parsed) return undefined;
-    return makeCachedLinesComponent((width: number) => [formatTurnTimingLine(parsed, width, theme)]);
+    return makeCachedLinesComponent((width: number) =>
+      formatTurnTimingLines(parsed, width, theme as unknown as TurnTimingTheme),
+    );
   });
 }
 
@@ -241,22 +208,38 @@ function recordTurnTiming(
   ctx: ExtensionContext,
   now: () => number,
 ): void {
-  if (state.startedAt === null || !ctx.hasUI) return;
-  const timingData: TeaTurnTimingData = {
-    durationMs: Math.max(0, now() - state.startedAt),
-    steps: state.completedSteps,
-    toolCalls: state.toolCallCount,
-    outcome: detectTurnOutcome((event as { messages?: unknown } | undefined)?.messages),
-  };
+  if (!state.telemetry.isActive() || !ctx.hasUI) return;
+  const messages = (event as { messages?: unknown } | undefined)?.messages;
+  const timingData = state.telemetry.finish(now(), detectTurnOutcome(messages), messages);
+  if (!timingData) return;
   pi.appendEntry(TURN_TIMING_ENTRY_TYPE, timingData);
+}
+
+function handleWorkingMessageUpdate(
+  state: WorkingControllerState,
+  assistantMessageEvent: unknown,
+  ctx: ExtensionContext,
+  now: () => number,
+): void {
+  if (state.telemetry.isActive() && hasAssistantDeltaContent(assistantMessageEvent)) {
+    state.telemetry.onAssistantDelta(now());
+  }
+  if (state.phase === "idle" || state.activeTools.size > 0) return;
+  state.activeCtx = ctx;
+  const evType = (assistantMessageEvent as { type?: unknown } | undefined)?.type;
+  if (evType === "thinking_delta" && state.phase !== "thinking") {
+    state.phase = "thinking";
+    applyWorkingMessage(state, ctx, now);
+  } else if (evType === "text_delta" && state.phase !== "responding") {
+    state.phase = "responding";
+    applyWorkingMessage(state, ctx, now);
+  }
 }
 
 export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => number = () => Date.now()): void {
   const state: WorkingControllerState = {
     phase: "idle",
-    startedAt: null,
-    completedSteps: 0,
-    toolCallCount: 0,
+    telemetry: new TurnTelemetryTracker(),
     activeTools: new Map<string, string>(),
     activeCtx: null,
     tickTimer: null,
@@ -264,43 +247,36 @@ export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => numb
   };
 
   registerTurnTimingRenderer(pi);
-
   pi.on("session_start", (_event, ctx) => resetWorkingState(state, ctx, now));
   pi.on("session_shutdown", (_event, ctx) => resetWorkingState(state, ctx, now));
 
   pi.on("agent_start", (_event, ctx) => {
     state.activeCtx = ctx;
     state.phase = "starting";
-    state.startedAt = now();
-    state.completedSteps = 0;
-    state.toolCallCount = 0;
+    state.telemetry.startTurn(now());
     state.activeTools.clear();
     applyWorkingMessage(state, ctx, now);
     ensureWorkingTicker(state, now);
   });
 
-  pi.on("turn_end", () => {
-    if (state.startedAt !== null) state.completedSteps += 1;
+  pi.on("turn_end", () => state.telemetry.onStepEnd());
+
+  pi.on("message_start", (event) => {
+    const msg = event.message as { role?: unknown } | undefined;
+    if (msg?.role === "assistant" && state.telemetry.isActive()) state.telemetry.onAssistantStart(now());
   });
 
-  pi.on("message_update", (event, ctx) => {
-    if (state.phase === "idle" || state.activeTools.size > 0) return;
-    state.activeCtx = ctx;
-    const evType = (event.assistantMessageEvent as { type?: unknown } | undefined)?.type;
-    if (evType === "thinking_delta" && state.phase !== "thinking") {
-      state.phase = "thinking";
-      applyWorkingMessage(state, ctx, now);
-    } else if (evType === "text_delta" && state.phase !== "responding") {
-      state.phase = "responding";
-      applyWorkingMessage(state, ctx, now);
-    }
+  pi.on("message_update", (event, ctx) => handleWorkingMessageUpdate(state, event.assistantMessageEvent, ctx, now));
+
+  pi.on("message_end", (event) => {
+    const msg = event.message as { role?: unknown; usage?: unknown } | undefined;
+    if (msg?.role === "assistant" && state.telemetry.isActive()) state.telemetry.onAssistantEnd(now(), msg.usage);
   });
 
   pi.on("tool_execution_start", (event, ctx) => {
     state.activeCtx = ctx;
-    if (state.startedAt === null) state.startedAt = now();
+    state.telemetry.onToolStart(now());
     state.phase = "tool";
-    state.toolCallCount += 1;
     state.activeTools.set(event.toolCallId, formatToolWorkingLabel(event.toolName, event.args));
     applyWorkingMessage(state, ctx, now);
     ensureWorkingTicker(state, now);

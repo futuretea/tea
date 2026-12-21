@@ -13,7 +13,7 @@ export interface BtwOverlayTheme {
 }
 
 export type BtwBlock =
-  | { kind: "user"; text: string }
+  | { kind: "user"; text: string; startedAt?: number }
   | { kind: "thinking"; text: string; startedAt: number; endedAt?: number; streaming: boolean }
   | { kind: "tool"; toolCallId: string }
   | { kind: "assistant"; text: string; streaming: boolean }
@@ -123,8 +123,14 @@ export function renderMarkdownLines(text: string, width: number, theme: BtwOverl
   return out;
 }
 
-export function renderUserLines(text: string, width: number, theme: BtwOverlayTheme, showDivider: boolean): string[] {
-  const lines = formatTurnHeaderLines(text.replace(/\t/g, "    "), width, theme);
+export function renderUserLines(
+  text: string,
+  width: number,
+  theme: BtwOverlayTheme,
+  showDivider: boolean,
+  startedAt?: number,
+): string[] {
+  const lines = formatTurnHeaderLines(text.replace(/\t/g, "    "), width, theme, startedAt);
   return showDivider ? lines : lines.slice(1);
 }
 

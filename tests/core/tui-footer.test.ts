@@ -228,6 +228,7 @@ describe("tui-footer core", () => {
     expect(stripAnsi(normalLines[0] ?? "")).toContain("claude-sonnet-4");
     expect(normalLines[0]).toContain("\x1b[33mhigh\x1b[0m");
     expect(stripAnsi(normalLines[1] ?? "")).toContain("84.2 tok/s");
+    expect(stripAnsi(normalLines[1] ?? "")).toContain("TTFT 420ms");
     expect(normalLines[1]).toContain("\x1b[32m███▍\x1b[0m\x1b[2m░░░░\x1b[0m");
     expect(stripAnsi(normalLines[1] ?? "")).toContain(" 42% (85k/200k)");
     expect(stripAnsi(normalLines[2] ?? "")).toContain("PLAN");
