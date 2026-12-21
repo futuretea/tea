@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const DEFAULT_TEA_THEME_SETTING = "tea-light/tea-dark";
-const BUNDLED_THEME_FILES = ["tea-dark.json", "tea-light.json"] as const;
+const BUNDLED_THEME_FILES = ["tea-dark.json", "tea-light.json", "tea-terminal.json"] as const;
 
 /**
  * Resolves the bundled themes directory inside the @futuretea/tea package.

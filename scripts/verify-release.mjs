@@ -18,6 +18,7 @@ const REQUIRED_TARBALL_FILES = [
   ...GUARD_TARBALL_FILES,
   "themes/tea-dark.json",
   "themes/tea-light.json",
+  "themes/tea-terminal.json",
 ];
 
 const ALLOWED_TARBALL_PATTERNS = [
@@ -27,7 +28,7 @@ const ALLOWED_TARBALL_PATTERNS = [
   /^dist\/.+/,
   /^packs\/(?:tea-stack|tea-mcp|tea-workflow)\/LICENSE$/,
   /^packs\/(?:tea-config|tea-stack|tea-mcp|tea-workflow)\/(?:rules|skills|agents)\/.+\.md$/,
-  /^themes\/tea-(?:dark|light)\.json$/,
+  /^themes\/tea-(?:dark|light|terminal)\.json$/,
 ];
 
 const FORBIDDEN_TARBALL_PATTERNS = [
