@@ -1,0 +1,213 @@
+import { matchesKey } from "@earendil-works/pi-tui";
+import type { RewindCandidate } from "./rewind-checkpoint-index.js";
+
+export type RewindActionId =
+  | "restore_code_and_conversation"
+  | "restore_conversation"
+  | "restore_code"
+  | "summarize";
+
+export interface RewindActionOption {
+  readonly id: RewindActionId;
+  readonly label: string;
+  readonly description: string;
+  readonly enabled: boolean;
+  readonly disabledReason?: string;
+}
+
+export type RewindPanelOutcome =
+  | { readonly kind: "selected"; readonly candidate: RewindCandidate; readonly action: RewindActionId }
+  | { readonly kind: "cancelled" }
+  | { readonly kind: "aborted" };
+
+export type RewindPanelPhase = "select_checkpoint" | "select_action";
+
+export interface RewindPanelSnapshot {
+  readonly phase: RewindPanelPhase;
+  readonly candidates: readonly RewindCandidate[];
+  readonly checkpointIndex: number;
+  readonly actionIndex: number;
+  readonly actions: readonly RewindActionOption[];
+  readonly selectedCandidate: RewindCandidate | undefined;
+  readonly readonlyActive: boolean;
+  readonly isGitRepo: boolean;
+}
+
+export function buildRewindActionsForCandidate(
+  candidate: RewindCandidate,
+  readonlyActive: boolean,
+): RewindActionOption[] {
+  const hasSnapshot = Boolean(candidate.snapshot);
+  const canRestoreCode = hasSnapshot && !readonlyActive;
+  const codeDisabledReason = !hasSnapshot
+    ? "no code snapshot for this turn"
+    : readonlyActive
+      ? "disabled while /readonly is ON"
+      : undefined;
+
+  if (candidate.kind === "undo") {
+    return [
+      {
+        id: "restore_code",
+        label: "Restore pre-rewind code",
+        description: "Undo the last code rewind and restore workspace files only",
+        enabled: canRestoreCode,
+        ...(codeDisabledReason ? { disabledReason: codeDisabledReason } : {}),
+      },
+    ];
+  }
+
+  return [
+    {
+      id: "restore_code_and_conversation",
+      label: "Restore code and conversation",
+      description: "Rewind workspace files and chat to before this prompt",
+      enabled: canRestoreCode,
+      ...(codeDisabledReason ? { disabledReason: codeDisabledReason } : {}),
+    },
+    {
+      id: "restore_conversation",
+      label: "Restore conversation",
+      description: "Rewind chat to before this prompt and keep current files",
+      enabled: true,
+    },
+    {
+      id: "restore_code",
+      label: "Restore code",
+      description: "Restore workspace files to this checkpoint and keep current chat",
+      enabled: canRestoreCode,
+      ...(codeDisabledReason ? { disabledReason: codeDisabledReason } : {}),
+    },
+    {
+      id: "summarize",
+      label: "Summarize from here",
+      description: "Compact the branch from this prompt onward with a summary",
+      enabled: true,
+    },
+  ];
+}
+
+function firstEnabledActionIndex(actions: readonly RewindActionOption[]): number {
+  const idx = actions.findIndex((a) => a.enabled);
+  return idx >= 0 ? idx : 0;
+}
+
+export class RewindPanelState {
+  private readonly candidates: readonly RewindCandidate[];
+  private readonly readonlyActive: boolean;
+  private readonly isGitRepo: boolean;
+  private phase: RewindPanelPhase = "select_checkpoint";
+  private checkpointIndex = 0;
+  private actionIndex = 0;
+  private actions: RewindActionOption[] = [];
+  private finished: RewindPanelOutcome | null = null;
+
+  constructor(params: {
+    candidates: readonly RewindCandidate[];
+    readonlyActive: boolean;
+    isGitRepo: boolean;
+  }) {
+    this.candidates = params.candidates;
+    this.readonlyActive = params.readonlyActive;
+    this.isGitRepo = params.isGitRepo;
+  }
+
+  get snapshot(): RewindPanelSnapshot {
+    const selectedCandidate = this.candidates[this.checkpointIndex];
+    return {
+      phase: this.phase,
+      candidates: this.candidates,
+      checkpointIndex: this.checkpointIndex,
+      actionIndex: this.actionIndex,
+      actions: this.actions,
+      selectedCandidate,
+      readonlyActive: this.readonlyActive,
+      isGitRepo: this.isGitRepo,
+    };
+  }
+
+  handleInput(data: string): RewindPanelOutcome | null {
+    if (this.finished) return this.finished;
+    if (matchesKey(data, "ctrl+c")) return this.finish({ kind: "cancelled" });
+    if (this.candidates.length === 0) {
+      return matchesKey(data, "escape") || matchesKey(data, "enter") ? this.finish({ kind: "cancelled" }) : null;
+    }
+    return this.phase === "select_checkpoint" ? this.handleCheckpointInput(data) : this.handleActionInput(data);
+  }
+
+  private finish(outcome: RewindPanelOutcome): RewindPanelOutcome {
+    this.finished = outcome;
+    return outcome;
+  }
+
+  private enterActionPhase(): void {
+    const candidate = this.candidates[this.checkpointIndex];
+    if (!candidate) return;
+    this.actions = buildRewindActionsForCandidate(candidate, this.readonlyActive);
+    this.actionIndex = firstEnabledActionIndex(this.actions);
+    this.phase = "select_action";
+  }
+
+  private handleCheckpointInput(data: string): RewindPanelOutcome | null {
+    const total = this.candidates.length;
+    if (matchesKey(data, "up")) {
+      this.checkpointIndex = (this.checkpointIndex - 1 + total) % total;
+      return null;
+    }
+    if (matchesKey(data, "down")) {
+      this.checkpointIndex = (this.checkpointIndex + 1) % total;
+      return null;
+    }
+    if (/^[1-9]$/.test(data)) {
+      const idx = Number(data) - 1;
+      if (idx < total) {
+        this.checkpointIndex = idx;
+        this.enterActionPhase();
+      }
+      return null;
+    }
+    if (matchesKey(data, "enter") || matchesKey(data, "right")) {
+      this.enterActionPhase();
+      return null;
+    }
+    if (matchesKey(data, "escape")) return this.finish({ kind: "cancelled" });
+    return null;
+  }
+
+  private handleActionInput(data: string): RewindPanelOutcome | null {
+    const total = this.actions.length;
+    if (matchesKey(data, "escape") || matchesKey(data, "left")) {
+      this.phase = "select_checkpoint";
+      return null;
+    }
+    if (matchesKey(data, "up") && total > 0) {
+      this.actionIndex = (this.actionIndex - 1 + total) % total;
+      return null;
+    }
+    if (matchesKey(data, "down") && total > 0) {
+      this.actionIndex = (this.actionIndex + 1) % total;
+      return null;
+    }
+    if (/^[1-9]$/.test(data)) {
+      const idx = Number(data) - 1;
+      const picked = this.actions[idx];
+      if (picked?.enabled) {
+        this.actionIndex = idx;
+        return this.commitAction(picked.id);
+      }
+      return null;
+    }
+    if (matchesKey(data, "enter")) {
+      const picked = this.actions[this.actionIndex];
+      if (picked?.enabled) return this.commitAction(picked.id);
+      return null;
+    }
+    return null;
+  }
+
+  private commitAction(action: RewindActionId): RewindPanelOutcome | null {
+    const candidate = this.candidates[this.checkpointIndex];
+    if (!candidate) return this.finish({ kind: "cancelled" });
+    return this.finish({ kind: "selected", candidate, action });
+  }
+}

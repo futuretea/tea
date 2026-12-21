@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerAskUserExtension } from "./tui/ask-user-ext.js";
+import { registerRewindExtension } from "./tui/rewind-ext.js";
 import { registerBtwExtension } from "./btw/index.js";
 import { registerClearExtension } from "./clear-ext.js";
 import { registerCompactToolsExtension } from "./compact-tools-ext.js";
@@ -19,6 +20,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerWorkflowObserverExtension(pi, env);
   registerSubagentExtension(pi, env);
   registerAskUserExtension(pi);
+  registerRewindExtension(pi, env);
   registerBtwExtension(pi, env);
   registerClearExtension(pi);
   registerEffortExtension(pi);

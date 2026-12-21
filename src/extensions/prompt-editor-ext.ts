@@ -1,5 +1,5 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type MarkdownTransformer } from "@earendil-works/pi-coding-agent";
-import { getKeybindings } from "@earendil-works/pi-tui";
+import { getKeybindings, matchesKey } from "@earendil-works/pi-tui";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
 import {
   SKILL_INVOCATION_MESSAGE_TYPE,
@@ -154,12 +154,17 @@ type CustomEditorConstructorArgs = ConstructorParameters<typeof CustomEditor>;
 type MouseEventArg = Parameters<CustomEditor["handleMouse"]>[0];
 type MouseEventResult = ReturnType<CustomEditor["handleMouse"]>;
 
+const DOUBLE_ESC_REWIND_WINDOW_MS = 500;
+
 export class TeaPromptEditor extends CustomEditor {
   private readonly getUiTheme: () => PromptUiTheme | undefined;
   private readonly onDraftChange?: (text: string) => void;
   private readonly suggestionBridge?: PromptSuggestionEditorBridge;
+  private readonly isIdleForRewind: () => boolean;
+  private readonly now: () => number;
   private readonly editorKeybindings: CustomEditorConstructorArgs[2];
   private inBracketedPaste = false;
+  private lastEmptyEscAt = 0;
   private outerWidth = 0;
   private lastHiddenTop = 0;
   private lastBottomBorder = "";
@@ -171,12 +176,19 @@ export class TeaPromptEditor extends CustomEditor {
     getUiTheme: () => PromptUiTheme | undefined,
     onDraftChange?: (text: string) => void,
     suggestionBridge?: PromptSuggestionEditorBridge,
+    options?: { isIdle?: () => boolean; now?: () => number },
   ) {
     super(tui, editorTheme, keybindings, { embedWorkingStatus: false });
     this.editorKeybindings = keybindings;
     this.getUiTheme = getUiTheme;
     this.onDraftChange = onDraftChange;
     this.suggestionBridge = suggestionBridge;
+    this.isIdleForRewind = options?.isIdle ?? (() => true);
+    this.now = options?.now ?? Date.now;
+  }
+
+  resetDoubleEscape(): void {
+    this.lastEmptyEscAt = 0;
   }
 
   requestRender(): void {
@@ -253,6 +265,27 @@ export class TeaPromptEditor extends CustomEditor {
     return getKeybindings().matches(data, "tui.input.tab");
   }
 
+  private tryHandleDoubleEscapeRewind(data: string, insidePaste: boolean): boolean {
+    if (
+      insidePaste ||
+      !this.isIdleForRewind() ||
+      this.getText().trim().length > 0 ||
+      this.isShowingAutocomplete() ||
+      !matchesKey(data, "escape")
+    ) {
+      this.lastEmptyEscAt = 0;
+      return false;
+    }
+    const now = this.now();
+    if (now - this.lastEmptyEscAt < DOUBLE_ESC_REWIND_WINDOW_MS) {
+      this.lastEmptyEscAt = 0;
+      this.onSubmit?.("/rewind");
+      return true;
+    }
+    this.lastEmptyEscAt = now;
+    return false;
+  }
+
   override handleInput(data: string): void {
     const startsPaste = data.includes("\x1b[200~");
     const endsPaste = data.includes("\x1b[201~");
@@ -260,12 +293,8 @@ export class TeaPromptEditor extends CustomEditor {
     if (startsPaste && !endsPaste) this.inBracketedPaste = true;
     else if (endsPaste) this.inBracketedPaste = false;
 
-    if (
-      !insidePaste &&
-      this.getText().length === 0 &&
-      !this.isShowingAutocomplete() &&
-      this.isTabInput(data)
-    ) {
+    if (this.tryHandleDoubleEscapeRewind(data, insidePaste)) return;
+    if (!insidePaste && this.getText().length === 0 && !this.isShowingAutocomplete() && this.isTabInput(data)) {
       const suggestion = this.suggestionBridge?.getVisibleSuggestion();
       if (suggestion) {
         this.setText(suggestion);
@@ -342,6 +371,7 @@ function installPromptEditor(
   ctx: ExtensionContext,
   hints: ComposerHintController,
   suggestions: PromptSuggestionController,
+  isIdle: () => boolean,
   onEditorCreated: (editor: TeaPromptEditor) => void,
 ): boolean {
   if (!isInteractiveTuiMode(ctx)) return false;
@@ -349,14 +379,7 @@ function installPromptEditor(
   if (typeof ui.setEditorComponent !== "function") return false;
   if (typeof ui.getEditorComponent === "function" && ui.getEditorComponent() !== undefined) return false;
   ui.setEditorComponent((tui, editorTheme, keybindings) => {
-    const editor = new TeaPromptEditor(
-      tui,
-      editorTheme,
-      keybindings,
-      () => ui.theme,
-      (text) => hints.onDraftChange(text),
-      suggestions,
-    );
+    const editor = new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text) => hints.onDraftChange(text), suggestions, { isIdle });
     onEditorCreated(editor);
     return editor;
   });
@@ -366,51 +389,42 @@ function installPromptEditor(
 export function registerPromptEditorExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   const hints = new ComposerHintController();
   let activeEditor: TeaPromptEditor | undefined;
+  let activeCtx: ExtensionContext | undefined;
+  let isWorking = false;
+  let bashStartEntryCount: number | null = null;
+  const isIdleForRewind = (): boolean => {
+    if (isWorking) return false;
+    if (bashStartEntryCount !== null) {
+      if ((activeCtx?.sessionManager?.getEntries?.().length ?? 0) <= bashStartEntryCount) return false;
+      bashStartEntryCount = null;
+    }
+    return typeof activeCtx?.isIdle !== "function" || activeCtx.isIdle();
+  };
   const suggestions = new PromptSuggestionController(
     pi,
     env,
-    (visible) => {
-      hints.setHasSuggestion(visible);
-      activeEditor?.requestRender();
-    },
+    (visible) => { hints.setHasSuggestion(visible); activeEditor?.requestRender(); },
     () => activeEditor !== undefined,
   );
   registerSuggestionsCommand(pi, suggestions, env);
   pi.on("session_start", (_event, ctx) => {
-    suggestions.onSessionStart();
-    if (installPromptEditor(ctx, hints, suggestions, (editor) => { activeEditor = editor; })) {
-      hints.mount(ctx);
-    }
+    activeCtx = ctx; isWorking = false; bashStartEntryCount = null; suggestions.onSessionStart();
+    if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; })) hints.mount(ctx);
   });
-  pi.on("session_tree", () => suggestions.onSessionTree());
-  pi.on("ui_prompt_start", () => {
-    hints.setPromptActive(true);
-    suggestions.onUiPromptStart();
+  pi.on("session_tree", () => { bashStartEntryCount = null; activeEditor?.resetDoubleEscape(); suggestions.onSessionTree(); });
+  pi.on("user_bash", (_event, ctx) => {
+    activeCtx = ctx; bashStartEntryCount = ctx.sessionManager?.getEntries?.().length ?? 0; activeEditor?.resetDoubleEscape();
   });
-  pi.on("ui_prompt_end", () => {
-    hints.setPromptActive(false);
-    suggestions.onUiPromptEnd();
-  });
-  pi.on("input", () => {
-    suggestions.onInput();
-    return { action: "continue" as const };
-  });
-  pi.on("before_agent_start", (event) => {
-    suggestions.onBeforeAgentStart(event as { messageType?: string; prompt?: string });
-  });
-  pi.on("agent_start", () => {
-    hints.setWorking(true);
-    suggestions.onAgentStart();
-  });
-  pi.on("agent_end", () => {
-    hints.setWorking(false);
-    suggestions.onAgentEnd();
-  });
+  pi.on("ui_prompt_start", () => { activeEditor?.resetDoubleEscape(); hints.setPromptActive(true); suggestions.onUiPromptStart(); });
+  pi.on("ui_prompt_end", () => { hints.setPromptActive(false); suggestions.onUiPromptEnd(); });
+  pi.on("input", () => { bashStartEntryCount = null; suggestions.onInput(); return { action: "continue" as const }; });
+  pi.on("before_agent_start", (event) => { bashStartEntryCount = null; suggestions.onBeforeAgentStart(event as { messageType?: string; prompt?: string }); });
+  pi.on("agent_start", () => { isWorking = true; activeEditor?.resetDoubleEscape(); hints.setWorking(true); suggestions.onAgentStart(); });
+  pi.on("agent_end", () => { isWorking = false; hints.setWorking(false); suggestions.onAgentEnd(); });
   pi.on("agent_settled", (event, ctx) => suggestions.onAgentSettled(event, ctx));
   pi.on("session_shutdown", (_event, ctx) => {
-    activeEditor = undefined;
-    suggestions.onSessionShutdown();
-    hints.dispose(ctx);
+    activeCtx = undefined; isWorking = false; bashStartEntryCount = null; activeEditor = undefined;
+    suggestions.onSessionShutdown(); hints.dispose(ctx);
   });
 }
 
