@@ -42,6 +42,7 @@ export interface BackgroundSubagentView {
   readonly usage: SubagentUsageTotals;
   readonly steps: readonly SubagentStepRecord[];
   readonly preview?: string;
+  readonly streamLines?: readonly string[];
 }
 
 interface ActiveBgRun {
@@ -59,6 +60,7 @@ interface ActiveBgRun {
   usage: SubagentUsageTotals;
   steps: SubagentStepRecord[];
   preview?: string;
+  streamLines?: string[];
   controller: AbortController;
 }
 
@@ -88,6 +90,7 @@ export function registerBackgroundSubagentRenderer(pi: ExtensionAPI): void {
 
 export class BackgroundSubagentManager {
   private readonly running = new Map<string, ActiveBgRun>();
+  private readonly completedHistoryIds = new Map<string, string>();
   private nextSeq = 0;
   private sessionEpoch = 0;
   private onChange?: () => void;
@@ -98,8 +101,22 @@ export class BackgroundSubagentManager {
     this.onChange = listener;
   }
 
+  getCompletedHistoryIdMap(): Readonly<Record<string, string>> {
+    return Object.fromEntries(this.completedHistoryIds);
+  }
+
+  private recordCompletedHistoryId(bgId: string, runId: string | undefined): void {
+    if (!runId) return;
+    this.completedHistoryIds.set(bgId, runId);
+    if (this.completedHistoryIds.size > 32) {
+      const oldest = this.completedHistoryIds.keys().next().value;
+      if (oldest !== undefined) this.completedHistoryIds.delete(oldest);
+    }
+  }
+
   resetSession(): void {
     this.sessionEpoch += 1;
+    this.completedHistoryIds.clear();
     this.abortAll();
   }
 
@@ -136,6 +153,7 @@ export class BackgroundSubagentManager {
       usage: { ...r.usage },
       steps: r.steps.map((s) => ({ ...s })),
       ...(r.preview ? { preview: r.preview } : {}),
+      ...(r.streamLines ? { streamLines: [...r.streamLines] } : {}),
     }));
   }
 
@@ -163,6 +181,7 @@ export class BackgroundSubagentManager {
         if (details.usage) entry.usage = { ...details.usage };
         if (Array.isArray(details.steps)) entry.steps = details.steps.map((s) => ({ ...s }));
         entry.preview = details.preview;
+        entry.streamLines = Array.isArray(details.streamLines) ? [...details.streamLines] : undefined;
         this.onChange?.();
       },
       onDetailChange: (detail) => {
@@ -276,6 +295,7 @@ export class BackgroundSubagentManager {
         cwd: params.ctx.cwd,
         resumedId: params.resumedId,
       });
+      this.recordCompletedHistoryId(params.entry.id, publicResult.runId);
       recordSubagentUsage(params.pi, publicResult, "subagent");
     } catch (err) {
       if (this.sessionEpoch !== params.startEpoch) return;

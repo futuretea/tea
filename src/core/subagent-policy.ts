@@ -15,8 +15,8 @@ import {
   type SubagentLiveProgress,
   type SubagentStepRecord,
   type SubagentUsageTotals,
-  clipRedactedTailPreview,
   createEmptySubagentUsage,
+  extractSanitizedStreamTail,
   formatSubagentActivity,
   resolveSubagentSegmentOutcome,
   summarizeSubagentToolInput,
@@ -243,36 +243,23 @@ function emitActivitySafe(request: SubagentRequest, event: SubagentActivityEvent
 
 const STREAM_PREVIEW_THROTTLE_MS = 150;
 
-function extractStreamPreview(message: unknown): string | undefined {
-  if (!message || typeof message !== "object") return undefined;
-  const rec = message as { role?: unknown; content?: unknown };
-  if (rec.role !== "assistant" || !Array.isArray(rec.content)) return undefined;
-  let lastText = "";
-  for (const part of rec.content) {
-    if (part && typeof part === "object" && (part as { type?: unknown }).type === "text") {
-      const text = (part as { text?: unknown }).text;
-      if (typeof text === "string" && text.trim()) lastText = text;
-    }
-  }
-  const clipped = lastText ? clipRedactedTailPreview(lastText, 240) : "";
-  return clipped || undefined;
-}
-
 function createThrottledPreviewEmitter(
   request: SubagentRequest,
   currentTurn: () => number,
   maxTurns: number | undefined,
 ): (event: unknown) => void {
   let lastPreviewAt = 0;
-  let lastPreviewText = "";
+  let lastKey = "";
   return (event) => {
     const now = Date.now();
     if (now - lastPreviewAt < STREAM_PREVIEW_THROTTLE_MS) return;
-    const preview = extractStreamPreview((event as { message?: unknown }).message);
-    if (!preview || preview === lastPreviewText) return;
+    const { preview, streamLines } = extractSanitizedStreamTail((event as { message?: unknown }).message);
+    if (!preview && (!streamLines || streamLines.length === 0)) return;
+    const key = `${preview ?? ""}\0${streamLines?.length ?? 0}\0${streamLines?.at(-1) ?? ""}`;
+    if (key === lastKey) return;
     lastPreviewAt = now;
-    lastPreviewText = preview;
-    emitActivitySafe(request, { kind: "text_delta", turn: currentTurn(), maxTurns, preview });
+    lastKey = key;
+    emitActivitySafe(request, { kind: "text_delta", turn: currentTurn(), maxTurns, preview, streamLines });
   };
 }
 

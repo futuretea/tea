@@ -1,6 +1,6 @@
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import type { SubagentCapability } from "./config-schema.js";
-import { scanHighConfidenceSecrets } from "./guardrails.js";
+import { redactHighConfidenceSecrets, scanHighConfidenceSecrets } from "./guardrails.js";
 
 const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
 
@@ -54,6 +54,7 @@ export interface SubagentActivityEvent {
   toolName?: string;
   detail?: string;
   preview?: string;
+  streamLines?: readonly string[];
   isError?: boolean;
   usage?: SubagentUsageTotals;
 }
@@ -72,6 +73,7 @@ export interface SubagentLiveProgress {
   steps: SubagentStepRecord[];
   totalSteps: number;
   preview?: string;
+  streamLines?: readonly string[];
 }
 
 function asNonEmptyString(value: unknown): string | undefined {
@@ -120,6 +122,45 @@ export function clipRedactedTailPreview(raw: string, maxChars = 140): string {
   if (!singleLine) return "";
   if (scanHighConfidenceSecrets(singleLine).length > 0) return "[redacted secret]";
   return singleLine.length > maxChars ? `...${singleLine.slice(-(maxChars - 3))}` : singleLine;
+}
+
+function extractLatestAssistantStreamSource(message: unknown): { source: string; isThinking: boolean } | null {
+  if (!message || typeof message !== "object") return null;
+  const rec = message as { role?: unknown; content?: unknown };
+  if (rec.role !== "assistant" || !Array.isArray(rec.content)) return null;
+  let lastText = "";
+  let lastThinking = "";
+  for (const part of rec.content) {
+    if (!part || typeof part !== "object") continue;
+    const block = part as { type?: unknown; text?: unknown; thinking?: unknown };
+    const textVal = block.type === "text" ? asNonEmptyString(block.text) : undefined;
+    const thinkVal = block.type === "thinking" ? asNonEmptyString(block.thinking) : undefined;
+    if (textVal) lastText = textVal;
+    if (thinkVal) lastThinking = thinkVal;
+  }
+  if (lastText) return { source: lastText, isThinking: false };
+  return lastThinking ? { source: lastThinking, isThinking: true } : null;
+}
+
+export function extractSanitizedStreamTail(
+  message: unknown,
+  maxLines = 40,
+  maxPreviewChars = 240,
+): { preview?: string; streamLines?: string[] } {
+  const extracted = extractLatestAssistantStreamSource(message);
+  if (!extracted) return {};
+  const { source, isThinking } = extracted;
+  const redactedSource = redactHighConfidenceSecrets(source).text;
+  const rawLines = redactedSource.replace(/\r\n?/g, "\n").split("\n").slice(-maxLines);
+  const streamLines = rawLines.map((raw, idx) => {
+    const clean = stripTerminalSequences(raw).replace(UNSAFE_TERMINAL_CHARS_RE, "").trimEnd();
+    if (!clean) return "";
+    return isThinking && idx === 0 ? `○ ${clean}` : clean;
+  });
+  while (streamLines.length > 0 && streamLines[0] === "") streamLines.shift();
+  if (streamLines.length === 0) return {};
+  const preview = clipRedactedTailPreview(isThinking ? `○ ${source}` : source, maxPreviewChars) || undefined;
+  return { preview, streamLines };
 }
 
 export function summarizeSubagentToolInput(toolName: string, rawInput: unknown): string | undefined {

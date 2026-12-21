@@ -148,29 +148,59 @@ describe("Subagent dashboard TUI rendering and interaction", () => {
   it("renders Runs, scrollable Detail, Agents, and Settings tabs with zero wrapped rows at 60/80/120 cols", async () => {
     const state = new SubagentDashboardState(makeDashboardFixture());
 
-    // Runs tab
+    // Runs tab (explicit running/done/error/aborted status badges at 60/80/120 cols)
     for (const cols of [60, 80, 120]) {
       const lines = renderSubagentDashboard(state, cols, ANSI_THEME);
       expect(lines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
       const vt = await renderInVirtualTerminal(lines, { cols, rows: lines.length + 2 });
       expect(vt.wrappedRows).toEqual([]);
-      expect(vt.rows.join("\n")).toContain("#bg-1");
-      expect(vt.rows.join("\n")).toContain("#1");
+      const rendered = vt.rows.join("\n");
+      expect(rendered).toContain("● running");
+      expect(rendered).toContain("#bg-1");
+      expect(rendered).toContain("✓ done");
+      expect(rendered).toContain("#1");
     }
 
-    // Move to completed run #1 and enter scrollable detail view
+    // Abnormal history statuses also display explicit status badges
+    const baseFixture = makeDashboardFixture();
+    const multiStatusState = new SubagentDashboardState({
+      ...baseFixture,
+      history: [
+        ...baseFixture.history,
+        { ...baseFixture.history[0]!, id: "2", status: "error", summary: "Provider failed" },
+        { ...baseFixture.history[0]!, id: "3", status: "aborted", summary: "Stopped by user" },
+      ],
+    });
+    for (const cols of [60, 80, 120]) {
+      const lines = renderSubagentDashboard(multiStatusState, cols, ANSI_THEME);
+      expect(lines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+      const vt = await renderInVirtualTerminal(lines, { cols, rows: lines.length + 2 });
+      expect(vt.wrappedRows).toEqual([]);
+      const rendered = vt.rows.join("\n");
+      expect(rendered).toContain("● running");
+      expect(rendered).toContain("✓ done");
+      expect(rendered).toContain("✗ error");
+      expect(rendered).toContain("○ aborted");
+    }
+
+    // Move to completed run #1 and enter scrollable detail view (starts at tail, PageUp scrolls up)
     state.handleInput("\x1b[B"); // down -> #1
-    state.handleInput("\r"); // Enter -> detail view
+    state.handleInput("\r"); // Enter -> detail view (tail mode)
     expect(state.snapshot.view).toBe("detail");
     for (const cols of [60, 80, 120]) {
       const lines = renderSubagentDashboard(state, cols, ANSI_THEME);
       expect(lines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
       const vt = await renderInVirtualTerminal(lines, { cols, rows: lines.length + 2 });
       expect(vt.wrappedRows).toEqual([]);
-      expect(vt.rows.join("\n")).toContain("Subagent #1");
+      const rendered = vt.rows.join("\n");
+      expect(rendered).toContain("Subagent #1");
+      expect(rendered).toContain("✓ done");
+      expect(rendered).toContain("Finding line 24");
     }
-    state.handleInput("\x1b[6~"); // PageDown scrolls
-    expect(state.snapshot.detailScroll).toBeGreaterThan(0);
+    const tailScroll = state.snapshot.detailScroll;
+    expect(tailScroll).toBeGreaterThan(0);
+    state.handleInput("\x1b[5~"); // PageUp scrolls up from tail
+    expect(state.snapshot.detailScroll).toBeLessThan(tailScroll);
     state.handleInput("\x1b"); // Esc -> back to Runs list
     expect(state.snapshot.view).toBe("list");
 
@@ -580,6 +610,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
       const detailVt = await renderInVirtualTerminal(detailLines, { cols, rows: detailLines.length + 2 });
       expect(detailVt.wrappedRows).toEqual([]);
       const rendered = detailVt.rows.join("\n");
+      expect(rendered).toContain("● running");
       expect(rendered).toContain("Steps (5):");
       expect(rendered).toContain("3 earlier step(s) omitted");
       expect(rendered).toContain("Inspecting auth token boundary...");
@@ -642,6 +673,49 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     tailRendered = renderSubagentDashboard(tailState, 90, ANSI_THEME).join("\n");
     expect(tailRendered).toContain("LIVE");
     expect(tailRendered).toContain("Streaming step 20 tail...");
+
+    // Multi-line streamLines render cleanly and running->history completion stays anchored at tail
+    tailState.updateData({
+      ...fixture,
+      running: [
+        {
+          ...manyStepsRunning,
+          toolCalls: 20,
+          steps: makeSteps(20),
+          streamLines: ["○ Checking module boundaries", "Line 1 finding", "Line 2 final finding"],
+        },
+      ],
+    });
+    const streamRendered = renderSubagentDashboard(tailState, 90, ANSI_THEME).join("\n");
+    expect(streamRendered).toContain("Live output:");
+    expect(streamRendered).toContain("Line 2 final finding");
+    tailState.updateData({
+      ...fixture,
+      running: [],
+      history: [
+        {
+          ...fixture.history[0]!,
+          id: "code-reviewer-99",
+          summary: [
+            ...Array.from({ length: 18 }, (_, i) => `Completed finding ${i + 1}`),
+            "Completed tail line A",
+            "Completed tail line B",
+          ].join("\n"),
+        },
+        ...fixture.history,
+      ],
+      completedIdMap: { "bg-2": "code-reviewer-99" },
+    });
+    expect(tailState.snapshot.selectedRun?.kind).toBe("history");
+    expect(tailState.snapshot.selectedRun?.item.id).toBe("code-reviewer-99");
+    const handoffRendered = renderSubagentDashboard(tailState, 90, ANSI_THEME).join("\n");
+    expect(handoffRendered).toContain("Completed tail line B");
+
+    // Mouse wheel up pauses followTail and scrolls up
+    const beforeWheel = tailState.snapshot.detailScroll;
+    tailState.scrollDetailByDelta(-3);
+    expect(tailState.snapshot.detailScroll).toBeLessThan(beforeWheel);
+    expect(tailState.snapshot.followTail).toBe(false);
 
     // 2) In-place 'm' opens grouped picker -> cascades effort -> prompts save-where once; 'e' prompts effort -> save-where
     const dashboardTeaHome = makeTempDir("tea-sub-dash-save-");

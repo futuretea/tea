@@ -19,6 +19,7 @@ export interface DashboardRunningItem {
   readonly usage?: SubagentUsageTotals;
   readonly steps?: readonly SubagentStepRecord[];
   readonly preview?: string;
+  readonly streamLines?: readonly string[];
 }
 
 export interface DashboardAgentItem {
@@ -44,6 +45,7 @@ export interface SubagentDashboardData {
   readonly history: readonly SubagentRunHistoryEntry[];
   readonly agents: readonly DashboardAgentItem[];
   readonly settings: DashboardSettingsInfo;
+  readonly completedIdMap?: Readonly<Record<string, string>>;
 }
 
 export type SubagentDashboardRunRow =
@@ -99,17 +101,14 @@ export class SubagentDashboardState {
       if (idx >= 0) {
         this.runIndex = idx;
         this.view = "detail";
-        this.followTail = rows[idx]?.kind === "running";
+        this.followTail = true;
       }
     }
   }
 
-  private isSelectedRunning(): boolean {
-    return this.buildRunRows()[this.runIndex]?.kind === "running";
-  }
-
   updateData(next: SubagentDashboardData): void {
     const prev = this.buildRunRows()[this.runIndex];
+    const prevFollowTail = this.followTail;
     this.data = next;
     const runs = this.buildRunRows();
     if (runs.length === 0) {
@@ -117,9 +116,16 @@ export class SubagentDashboardState {
       this.view = "list";
       this.followTail = false;
     } else {
-      const anchored = prev ? runs.findIndex((r) => r.kind === prev.kind && r.item.id === prev.item.id) : -1;
+      let anchored = prev ? runs.findIndex((r) => r.kind === prev.kind && r.item.id === prev.item.id) : -1;
+      if (anchored < 0 && prev?.kind === "running") {
+        const mappedHistoryId = next.completedIdMap?.[prev.item.id];
+        if (mappedHistoryId) {
+          anchored = runs.findIndex((r) => r.kind === "history" && r.item.id === mappedHistoryId);
+        }
+      }
       if (anchored >= 0) {
         this.runIndex = anchored;
+        this.followTail = prevFollowTail;
       } else {
         if (this.runIndex >= runs.length) this.runIndex = runs.length - 1;
         if (runs[this.runIndex]?.kind !== "running") this.followTail = false;
@@ -198,7 +204,7 @@ export class SubagentDashboardState {
     if (!current) return null;
     if (matchesKey(data, "enter")) {
       this.detailScroll = 0;
-      this.followTail = current.kind === "running";
+      this.followTail = true;
       this.view = "detail";
       return null;
     }
@@ -211,9 +217,14 @@ export class SubagentDashboardState {
     return null;
   }
 
+  scrollDetailByDelta(delta: number): void {
+    if (this.view !== "detail" || delta === 0) return;
+    this.scrollDetailTo(this.detailScroll + delta, delta > 0);
+  }
+
   private scrollDetailTo(target: number, allowFollow: boolean): void {
     this.detailScroll = Math.max(0, Math.min(this.detailMaxScroll, target));
-    this.followTail = allowFollow && this.detailScroll >= this.detailMaxScroll && this.isSelectedRunning();
+    this.followTail = allowFollow && this.detailScroll >= this.detailMaxScroll;
   }
 
   private applyDetailScrollKey(data: string): boolean {

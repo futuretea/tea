@@ -104,6 +104,14 @@ export class TeaSubagentDashboard {
     return renderSubagentDashboard(this.state, width, this.theme);
   }
 
+  handleMouse(event: { type?: string; wheelDelta?: number }): { handled: boolean } | undefined {
+    if (this.closed || event.type !== "wheel" || !event.wheelDelta) return undefined;
+    if (this.state.snapshot.view !== "detail") return undefined;
+    this.state.scrollDetailByDelta(event.wheelDelta);
+    this.tui.requestRender();
+    return { handled: true };
+  }
+
   invalidate(): void {
     // Stateless per-width rendering.
   }
@@ -213,6 +221,7 @@ export function buildSubagentDashboardData(params: {
     running: params.bgManager.listRunning(),
     history: params.historyStore.list(),
     agents: [defaultAgent, ...roleAgents],
+    completedIdMap: params.bgManager.getCompletedHistoryIdMap(),
     settings: {
       defaultModelLabel: defaultAgent.modelLabel,
       defaultEffortLabel: defaultAgent.effortLabel,

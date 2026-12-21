@@ -195,9 +195,12 @@ export function createSingleActivityUpdater(args: {
   let currentTurn = 1;
   let latestUsage = createEmptySubagentUsage();
   let latestPreview: string | undefined;
+  let latestStreamLines: readonly string[] | undefined;
   return (event) => {
     currentTurn = event.turn;
     latestPreview = applyActivityEventToLog(log, event, latestPreview);
+    if (event.kind === "text_delta" && event.streamLines) latestStreamLines = event.streamLines;
+    else if (event.kind === "turn_start") latestStreamLines = undefined;
     if (event.usage) latestUsage = { ...event.usage };
 
     const activityLine = formatSubagentActivity(event);
@@ -219,6 +222,7 @@ export function createSingleActivityUpdater(args: {
       steps: log.getSteps(),
       totalSteps: log.getTotalSteps(),
       ...(latestPreview ? { preview: latestPreview } : {}),
+      ...(latestStreamLines ? { streamLines: latestStreamLines } : {}),
     };
     args.onUpdate?.({
       content: [{ type: "text", text: `[${args.toolLabel}] Running @${args.role} [${args.capability}] (${activityLine})` }],
