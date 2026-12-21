@@ -21,8 +21,8 @@ importers:
         specifier: 0.1.3
         version: 0.1.3
       '@futuretea/tea-workflow':
-        specifier: 0.3.1
-        version: 0.3.1
+        specifier: 0.3.2
+        version: 0.3.2
       '@narumitw/pi-goal':
         specifier: 0.55.13
         version: 0.55.13(@earendil-works/pi-ai@1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.1))(@earendil-works/pi-coding-agent@1.9.1(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.1))(@earendil-works/pi-tui@1.9.1)(typebox@1.4.8)
@@ -248,35 +248,35 @@ packages:
     engines: {node: '>=18'}
     hasBin: true
 
-  '@futuretea/tea-workflow-darwin-arm64@0.3.1':
-    resolution: {integrity: sha512-1W8PyTD6oMVWlcRaX4O2aWYebWBHnubndoeLiF4alydeUiZlh/51fwYleRozfxY8rIa44KkL35a8wJgd5bJFOg==}
+  '@futuretea/tea-workflow-darwin-arm64@0.3.2':
+    resolution: {integrity: sha512-fISzfgNWRz6vxcFFK75W1bSrjCD01TXIWZZyjK/CyveG1w1/z05r2iRMozanIwCKF5jluYoiPIKtd1W/E6MeEA==}
     cpu: [arm64]
     os: [darwin]
 
-  '@futuretea/tea-workflow-darwin-x64@0.3.1':
-    resolution: {integrity: sha512-GXhpx0LTo0GEO5FDZ0qtqPIsyk+A31yYCDRng8VIBBG6wQeC5RPXX9de4PJ0/9so5nbh/pDuqPVYI0ctlx89xw==}
+  '@futuretea/tea-workflow-darwin-x64@0.3.2':
+    resolution: {integrity: sha512-eokObrc2nduLL7pEdTi3j62iE1RHNJPf89zNyQT3zk3I2Lipw8fDafuMZX0G3dFyFg6LgeKtHa6Zu+sjFbDVOw==}
     cpu: [x64]
     os: [darwin]
 
-  '@futuretea/tea-workflow-linux-arm64-gnu@0.3.1':
-    resolution: {integrity: sha512-ogkcjgofnSn6g4kw/tK0UzmGwWDxJMk2cacfILvIE6zN+eM6U1GwN8P/J6biOt7c2GD3Cwhi+e+GIabXNzjz6w==}
+  '@futuretea/tea-workflow-linux-arm64-gnu@0.3.2':
+    resolution: {integrity: sha512-YwQhB+T87p9buua72OE7YtwKBYavHIwI1KVazSli393hV/X0Jys+l5tERvUcebZAZwduvcKQw12HwnyB5cCtQQ==}
     cpu: [arm64]
     os: [linux]
-    libc: [gnu]
+    libc: [glibc]
 
-  '@futuretea/tea-workflow-linux-x64-gnu@0.3.1':
-    resolution: {integrity: sha512-IdHDUGjfk46AiW34Pa+zOF65rQqaiWuB9asVvgcbUiJXf1OtaWg24Co3/a2PqSXsysPbtgZG7QE5He5SnleUew==}
+  '@futuretea/tea-workflow-linux-x64-gnu@0.3.2':
+    resolution: {integrity: sha512-6dxdcOK/F+SukRtYDNWFE//fwOM6ock/HgSAQeK3vUZTQZnKGEv71fN3olEcCRPPMsIFSCUCRDL0mIKyB+aUKQ==}
     cpu: [x64]
     os: [linux]
-    libc: [gnu]
+    libc: [glibc]
 
-  '@futuretea/tea-workflow-win32-x64-msvc@0.3.1':
-    resolution: {integrity: sha512-epeN2UbxMJ1gZj9eKTypJPPBAuYZNJri0uZIFB0Ds7Nny0rtHoA9DfbwOxZ9Stf2vor7nkz8GPmbMi8Qk3BMug==}
+  '@futuretea/tea-workflow-win32-x64-msvc@0.3.2':
+    resolution: {integrity: sha512-lQRhdZwtUbKCaXoX1rARdoH/t3wFLRKFPXembxD02hbBPoAvzkghf09oBJPKoY0Vyc3a9usOIUUiYmGgegjR/w==}
     cpu: [x64]
     os: [win32]
 
-  '@futuretea/tea-workflow@0.3.1':
-    resolution: {integrity: sha512-Jn9iwtdVrcFsifRUPZSMtJYnVHkJF2euzm2XkIERR0mEkHPCzGj+FEaG7wM33r+Dog4t28tfQksFQ7QqAfugQw==}
+  '@futuretea/tea-workflow@0.3.2':
+    resolution: {integrity: sha512-BATpMaOswG5tcxXDhDdYBMVPuxHfkwETsgtjsoBATtzj0/78Jy8ylBRFUNGTkJWFx9/nkbd8DS/amdxXkVOzEw==}
     engines: {node: '>=18'}
     hasBin: true
 
@@ -1467,28 +1467,28 @@ snapshots:
       '@futuretea/tea-mcp-linux-x64-gnu': 0.1.3
       '@futuretea/tea-mcp-win32-x64-msvc': 0.1.3
 
-  '@futuretea/tea-workflow-darwin-arm64@0.3.1':
+  '@futuretea/tea-workflow-darwin-arm64@0.3.2':
     optional: true
 
-  '@futuretea/tea-workflow-darwin-x64@0.3.1':
+  '@futuretea/tea-workflow-darwin-x64@0.3.2':
     optional: true
 
-  '@futuretea/tea-workflow-linux-arm64-gnu@0.3.1':
+  '@futuretea/tea-workflow-linux-arm64-gnu@0.3.2':
     optional: true
 
-  '@futuretea/tea-workflow-linux-x64-gnu@0.3.1':
+  '@futuretea/tea-workflow-linux-x64-gnu@0.3.2':
     optional: true
 
-  '@futuretea/tea-workflow-win32-x64-msvc@0.3.1':
+  '@futuretea/tea-workflow-win32-x64-msvc@0.3.2':
     optional: true
 
-  '@futuretea/tea-workflow@0.3.1':
+  '@futuretea/tea-workflow@0.3.2':
     optionalDependencies:
-      '@futuretea/tea-workflow-darwin-arm64': 0.3.1
-      '@futuretea/tea-workflow-darwin-x64': 0.3.1
-      '@futuretea/tea-workflow-linux-arm64-gnu': 0.3.1
-      '@futuretea/tea-workflow-linux-x64-gnu': 0.3.1
-      '@futuretea/tea-workflow-win32-x64-msvc': 0.3.1
+      '@futuretea/tea-workflow-darwin-arm64': 0.3.2
+      '@futuretea/tea-workflow-darwin-x64': 0.3.2
+      '@futuretea/tea-workflow-linux-arm64-gnu': 0.3.2
+      '@futuretea/tea-workflow-linux-x64-gnu': 0.3.2
+      '@futuretea/tea-workflow-win32-x64-msvc': 0.3.2
 
   '@google/genai@3.6.1':
     dependencies:

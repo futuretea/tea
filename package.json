@@ -1,6 +1,6 @@
 {
   "name": "@futuretea/tea",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Open-source Pi CLI launcher and extension kit with profile isolation, decoupled rule/skill/agent pack mounts, runtime guardrails, external gate CLI, and role-capable isolated subagents.",
   "type": "module",
   "license": "Apache-2.0",
@@ -69,7 +69,7 @@
     "@earendil-works/pi-tui": "1.9.1",
     "@futuretea/tea-guard": "0.10.1",
     "@futuretea/tea-mcp": "0.1.3",
-    "@futuretea/tea-workflow": "0.3.1",
+    "@futuretea/tea-workflow": "0.3.2",
     "@narumitw/pi-goal": "0.55.13",
     "@narumitw/pi-plan-mode": "0.66.0",
     "minimatch": "^11.0.9",
