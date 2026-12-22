@@ -14,6 +14,7 @@ Complete reference for `@futuretea/tea` configuration layers, keys, defaults, an
 | Auth credentials | `<TEA_HOME>/auth.json` (`0600`; manage via `tea auth` or `tea init --import-pi-auth`) |
 | Project trust ledger | `<TEA_HOME>/trust.json` (manage via `tea trust list\|approve\|revoke`) |
 | Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_WORKFLOW_BIN` |
+| Disable auto-update | `TEA_NO_AUTO_UPDATE` (set to `1`/`true`/`yes` to disable background auto-updates; also skipped under `CI` and `VITEST`) |
 
 ## 2. Layer Merge & Layer 4 Security Rules
 
@@ -152,8 +153,8 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 - `protectWorkflowState` (defaults to `bundledExtensions.teaWorkflow`): blocks direct writes to `twl.run.v1` `run.json`/`.run.lock` while allowing `tea-workflow` CLI updates.
 - `redactToolOutput` (default `false`, main session): redacts high-confidence secrets from `tool_result` text blocks.
 - `staleWriteCheck` (default `"off"`, main session): `"off" | "warn" | "block"` — checks file was read and unchanged before `write`/`edit`.
-- `runawayGuard` (default disabled, main session): `boolean | { enabled: boolean, threshold?: number }` — injects a `<tea-runaway-hint>` on repeated identical calls or consecutive failures.
-- `protectedPaths`: array of `{ glob: string, reason?: string }` (also allowed in Layer 4 `.tea/config.json`).
+- `runawayGuard` (default disabled, main session): `boolean | { enabled: boolean, threshold?: number }` — injects a `<tea-runaway-hint>` on repeated identical calls or consecutive failures (`threshold` defaults to `3`, valid range `2`–`10`; values `< 2` are ignored and values `> 10` are clamped to `10`).
+- `protectedPaths`: array of `{ glob: string, reason?: string }` or shorthand glob strings (also allowed in Layer 4 `.tea/config.json`).
 
 ### `subagents`
 
@@ -179,8 +180,10 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 
 - `capability` values: `"readonly"` (default), `"readonly-shell"`, `"shell"`, `"write"`.
 - `effort` values: `"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`.
+- Profile names: keys under `subagents.profiles` must match `/^[A-Za-z0-9][A-Za-z0-9._-]*$/` and must not contain `..`.
 - Precedence: session `@<role>` override (`/agents model`, `/agents effort`) > profile config > session default > `subagents.defaultModel`/`defaultEffort` > parent session.
-- Budgets: unlimited turns by default (optional positive integer `maxTurns` per profile or call; profile ceilings are non-bypassable); default `timeoutMs` is `86400000` (24h, hard cap `604800000` / 7d).
+- Clearing Layer 2 values: unlike `promptSuggestion.model`, passing `""` in Layer 3 does **not** clear a Layer 2 `defaultModel`/`model` or `defaultEffort`/`effort` (empty strings are ignored). Edit Layer 2 directly or run `/agents model clear --save` (default), `/agents model @<role> clear --save` (single role), or `/agents model clear --all --save` (all); `/agents effort` supports the same flags.
+- Budgets: unlimited turns by default (optional positive integer `maxTurns` per profile or call; profile ceilings are non-bypassable); default `timeoutMs` is `86400000` (24h, minimum `50`, hard cap `604800000` / 7d).
 
 ### `gates`
 
@@ -201,15 +204,21 @@ Allowed in Layers 2–4 (Layer 4 entries are monotonic and require `tea trust ap
 }
 ```
 
-- `triggers`: subset of `["before_settle", "pre_commit", "manual"]`.
+- `triggers`: subset of `["before_settle", "pre_commit", "manual"]` (omitted default: `["before_settle", "manual"]`).
+- Omitted field defaults for new gates: `timeoutMs: 60000`, `enabled: true`, `onMissing: "block"`.
+- Built-in default gate: `id: "tea-guard"`, `command: ["tea-guard", "check", "--format", "agent"]`, `triggers: ["before_settle", "pre_commit", "manual"]`, `timeoutMs: 60000`, `enabled: true`, `onMissing: "warn"` (disabled when `bundledExtensions.teaGuard` is `false` unless overridden in Layers 2–3).
 - `onMissing`: `"warn" | "block"`.
+- Layer 4 monotonic merge on existing higher-trust gates: cannot disable (`enabled: false`) or downgrade `onMissing` from `"block"` to `"warn"`; `triggers` merges as a union (additive only); `timeoutMs` is clamped via `Math.min` (can only tighten); changing `command` marks `requiresTrust: true`.
 - Exit-code contract: `0` pass, `1` violation (blocks + bounded auto-remediation), `2`/other/timeout fail-closed.
 
 ### `piSettings` (Synced to `<TEA_HOME>/settings.json` on `tea` launch)
 
-Only non-executable keys from `NON_EXECUTABLE_PI_KEYS` are synced:
-- `theme` (defaults to `"tea-light/tea-dark"` when unset)
-- `quietStartup`, `tuiMode`, `defaultThinkingLevel`, `hideThinkingBlock` (defaults to `true` when unset)
+Only non-executable keys from `NON_EXECUTABLE_PI_KEYS` are synced (plain-object values shallow-merge via `{ ...existing, ...incoming }`; primitives/arrays replace):
+- `theme` (defaults to `"tea-light/tea-dark"` when unset in both `settings.json` and `piSettings.theme`)
+- `quietStartup` (`tea init` writes starter `"header"`), `tuiMode`, `defaultThinkingLevel`, `hideThinkingBlock`
 - `compaction`, `terminal`, `markdown`, `images`, `retry`, `cacheWarming`, `branchSummary`, `editorPaddingX`, `defaultTools`, `notices`
 
-Executable keys (`extensions`, `packages`, `skills`, `prompts`, `themes`, `shellPath`, `defaultProjectTrust`) are intentionally ignored by `piSettings` sync.
+Startup sync notes:
+- `syncGlobalPiSettings` seeds `radiusIntroShown: true` and `hideThinkingBlock: true` in `<TEA_HOME>/settings.json` **only when unset (`undefined`)**—explicit `false` values are preserved.
+- Any key explicitly set in Layer 2/3 `piSettings` (including `defaultThinkingLevel`) overwrites `<TEA_HOME>/settings.json` on every `tea` launch. Leave `piSettings.defaultThinkingLevel` unset if you want `/effort` saves to stick across restarts.
+- Executable keys (`extensions`, `packages`, `skills`, `prompts`, `themes`, `shellPath`, `defaultProjectTrust`) are intentionally ignored by `piSettings` sync.

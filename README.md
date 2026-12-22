@@ -2,7 +2,7 @@
 
 Open-source CLI wrapper and extension kit built on top of [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`1.9.1`, never patched or forked).
 
-`tea` gives teams a clean, isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & starter-pack mounting, synchronous runtime safety guardrails (Read-only guard, Git write auth, secret drop, protected paths), a generic external Gate CLI engine backed by Pi's native project-path trust store, role-capable isolated subagents (single + parallel read-only) with per-role model and effort overrides, a built-in guarded `/btw` docked bottom console, plus bundled `/plan` collaborative planning and `/goal` autonomous loops.
+`tea` gives teams an isolated Pi profile (`~/.tea` by default), non-invasive external rules/skills/agents & pack mounting, synchronous runtime guardrails (read-only mode, Git write auth, secret drop, protected paths), and a generic external Gate CLI engine backed by Pi's project-path trust store. It also ships role-capable isolated subagents (single and parallel read-only), a guarded `/btw` docked console, `/rewind` checkpoints, `/tasks` background processes, grouped `/model` selection, plus bundled `/plan` and `/goal` workflows.
 
 ## Requirements
 
@@ -78,48 +78,50 @@ tea
 | `/git-allow [--once\|status\|clear]` | Authorize or clear one Git write command in the current session |
 | `/gate [run\|status\|bypass --once "<reason>" [--trigger pre_commit\|before_settle]\|bypass clear]` | Run external gates or issue/clear a single-use audited bypass |
 | `/footer [compact\|detailed\|on\|off\|status]` | Switch compact vs detailed TUI footer & per-turn telemetry (default: `compact`) |
-| `/tools [compact\|verbose\|status]` | Toggle compact 1–2 line tool previews (`edit`/`write`/`grep`/`find`/`ls`/`bash`/MCP; default: `compact`, `Ctrl+O` or errors expand) |
+| `/tools [compact\|verbose\|status]` | Toggle grouped single-line bullet tool timeline (`read`/`edit`/`write`/`grep`/`find`/`ls`/`bash`/`powershell`/MCP/`codemode`/tools without custom renderers; default: `compact`; `Ctrl+O` or `/tools verbose` expands) |
 | `/suggestions [on\|off\|status]` | Toggle or inspect next-message ghost-text input suggestions (`Tab` accepts, `Esc` dismisses on empty prompt; saved to `tea.local.json`) |
 | `/clear` | Start a new session (alias for Pi `/new`) |
-| `/rewind` (or double-`Esc` when empty) | Rewind conversation and/or workspace files via an isolated shadow Git checkpoint store |
-| `/tasks` (alias `/bg`) `[list\|logs\|stop\|run]` | Inspect live logs and manage detached background shell processes (`sh-N`) |
+| `/rewind` (or double-`Esc` when empty) | Rewind conversation and/or workspace files via an isolated shadow Git checkpoint store (`<TEA_HOME>/rewind/`) |
+| `/tasks` (alias `/bg`) `[run <cmd>\|list\|logs <id>\|stop <id\|all>\|clear]` | Inspect live logs and manage detached background shell processes (`sh-N`) |
+| `/model` (or `Ctrl+L`) | Open grouped model picker (custom `models.groups` + Provider groups), cascade effort selection for reasoning models, and optionally save defaults to `<TEA_HOME>/settings.json` |
 | `/effort [<level> \| status]` | Switch main-session reasoning effort (interactive picker or direct level; alias for Pi `/thinking`) |
-| `/agents [dashboard \| bg [@<agent>] <prompt> \| @<agent> <prompt> \| model ... \| effort ... \| resume <id> <prompt> \| stop <sa-id> \| history [id] \| list]` | Open inline agents dashboard (live in-place `m`/`e`/`x`/`c`), configure grouped model/effort overrides, or run/resume/stop isolated subagents |
+| `/agents [dashboard \| [@<agent>] <prompt> \| bg [@<agent>] <prompt> \| model ... \| effort ... \| resume <id> <prompt> \| stop <sa-id> \| history [id] \| list \| help]` | Open inline agents dashboard (live in-place `m`/`e`/`x`/`c`), configure grouped model/effort overrides, or run/resume/stop isolated subagents |
 | `/autoupdate [on \| off \| status \| check]` | Toggle or trigger background `@futuretea/tea` npm auto-updates (default: on, 24h throttle) |
 | `/plan [start \| <prompt>]` | Bundled collaborative plan mode (`@narumitw/pi-plan-mode`) |
 | `/goal [<objective> \| status \| pause \| resume \| clear]` | Bundled autonomous single-objective goal loop (`@narumitw/pi-goal`, explicit `goal_complete`/`goal_blocked`/`goal_wait` tools) |
 | `/btw [question \| ask \| new \| tangent \| inject \| summarize \| clear]` | Built-in guarded side conversation in an inline docked bottom console (``Ctrl+` `` or `Alt+/` toggles console, `Shift+Tab` toggles height; `/btw ask` is read-only; `/inject`/`/summarize`/`/clear` also work inside the drawer) |
-| `/wf` (alias `/workflow`) `[list\|show\|new\|save\|run\|status\|answer\|amend\|stop\|resume\|attach\|detach]` | Inline TWL workflow dashboard & CLI orchestration (`[project]` > `[user]` > `[pack]` > `[builtin]`, live footer badge, `aboveEditor` progress widget, and `run.json`/`.run.lock` write protection) |
+| `/workflow` (alias `/wf`) `[list\|show\|new\|save\|run\|status\|answer\|amend\|stop\|resume\|attach\|detach]` | Inline TWL workflow dashboard & CLI orchestration (`[project]` > `[user]` > `[pack]` > `[builtin]`, live footer badge, above-editor progress widget, and `run.json`/`.run.lock` write protection) |
 
 ### Environment Variables
 
 | Variable | Purpose |
-|----------|---------|
-| `TEA_HOME` | Override isolated profile directory (default `~/.tea`, injected as `PI_CODING_AGENT_DIR`). |
-| `TEA_CONFIG` | Override shared config path (default `<TEA_HOME>/tea.config.json`). |
-| `TEA_PI_BIN` | Override bundled Pi binary with a custom local executable path. |
-| `TEA_MCP_BIN` | Override bundled `tea-mcp` binary with a custom local executable path. |
-| `TEA_GUARD_BIN` | Override bundled `tea-guard` binary with a custom local executable path. |
-| `TEA_WORKFLOW_BIN` | Override bundled `tea-workflow` binary with a custom local executable path. |
+|---|---|
+| `TEA_HOME` | Override isolated profile directory (default `~/.tea`, injected as `PI_CODING_AGENT_DIR`) |
+| `TEA_CONFIG` | Override shared config path (default `<TEA_HOME>/tea.config.json`) |
+| `TEA_PI_BIN` | Override bundled Pi binary with a custom local executable path |
+| `TEA_MCP_BIN` | Override bundled `tea-mcp` binary with a custom local executable path |
+| `TEA_GUARD_BIN` | Override bundled `tea-guard` binary with a custom local executable path |
+| `TEA_WORKFLOW_BIN` | Override bundled `tea-workflow` binary with a custom local executable path |
+| `TEA_NO_AUTO_UPDATE` | Set to `1` (`true`/`yes`) to disable background auto-updates (also skipped under `CI` and `VITEST`) |
 
 ## Layered Configuration
 
 Configuration layers merge in ascending priority:
 
-1. **Built-in defaults** (includes optional `tea-guard` gate preset with `onMissing: "warn"`).
+1. **Built-in defaults** (includes default `tea-guard` gate preset with `onMissing: "warn"`).
 2. **Shared/team layer**: `<TEA_HOME>/tea.config.json` (or `TEA_CONFIG`).
 3. **User local layer**: `<TEA_HOME>/tea.local.json`.
 4. **Repository layer**: `<repo>/.tea/config.json` (evaluated strictly in-memory per `(teaHome, cwd)` and never synced into `<TEA_HOME>/settings.json`).
 
 Security sanitization on Layer 4 (`<repo>/.tea/config.json`):
-- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `promptSuggestion`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
+- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `promptSuggestion`, `autoUpdate`, `models`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
 - Repository `gates[]` and `protectedPaths[]` are strictly monotonic: they cannot disable or weaken higher-trust rules declared in Layers 1–3. Any new or command-modified repository gate is flagged `requiresTrust: true` and blocked until the project path is trusted via `tea trust approve` (or Pi's project trust prompt).
 
 ## Public Extension Contracts
 
-### 1. External Rules & Skills Mounting (Read-Only, Non-Invasive)
+### 1. External Rules, Skills & Pack Mounting (Read-Only, Non-Invasive)
 
-Configure external Markdown rules and skill directories in `tea.config.json` or `tea.local.json` without copying or mutating source files:
+Configure external Markdown rules, skill directories, agent cards, and starter packs in `tea.config.json` or `tea.local.json` without copying or mutating source files:
 
 ```json
 {
@@ -128,34 +130,104 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
     "rules": ["~/team-rules/coding-standards.md"],
     "skills": ["~/team-skills"],
     "agents": ["~/team-agents"],
+    "ignoreUserAgentsSkills": false,
     "skillTiers": [
       { "match": { "nameListFile": "~/team-profiles/core.txt" }, "tier": "always" },
       { "match": { "nameGlob": "experimental-*" }, "tier": "disabled" },
       { "match": { "nameGlob": "*" }, "tier": "manual" }
     ],
     "skillBudget": { "maxAlwaysCount": 30, "maxAlwaysChars": 16000 }
-  },
-  "bundledExtensions": {
-    "plan": true,
-    "goal": true,
-    "teaConfig": true,
-    "teaStack": true,
-    "teaMcp": true,
-    "teaGuard": true,
-    "teaWorkflow": true
-  },
-  "promptSuggestion": {
-    "enabled": true,
-    "model": "provider/optional-fast-model"
-  },
+  }
+}
+```
+
+- `mounts.packs`: mount any directory following the conventional `rules/*.md`, `skills/`, `agents/`, `prompts/`, `themes/`, and `workflows/*.twl` layout in one line (read-only, non-invasive; Layer 2–3 only).
+- `mounts.ignoreUserAgentsSkills` (Layer 2–3, default `false`): opt in to exclude Pi's automatic discovery of shared `~/.agents/skills/*` (writes `"!**/.agents/skills/**"` into `<TEA_HOME>/settings.json`, and removes it when turned back off) while keeping `<TEA_HOME>/skills/*`, project `.agents/skills/*`, and bundled/explicitly mounted skills active. By default (`false`), `~/.agents/skills/*` remains enabled and bundled pack skills automatically yield on name conflicts with zero `[Skill warnings]`.
+- `mountsAppend` (Layer 3 `tea.local.json`): deduplicated append onto Layer 2 `mounts` arrays (`rules`, `skills`, `agents`, `packs`, `skillTiers`) without replacing them.
+- `skillTiers`: `always` (default, injected into system prompt and invocable via `/skill:<name>`), `manual` (hidden from `<available_skills>` while keeping `/skill:<name>` available), and `disabled` (excluded from discovery/prompt and blocked on `/skill:<name>`).
+- `nameListFile`: plain-text manifest (supports `#` comments and `@include <name>` relative to the file's directory).
+- `skillBudget`: non-blocking advisory warning in `tea doctor` (with CJK-aware token estimate) and on session start when `always` skills exceed thresholds.
+
+### 2. Runtime Guardrails
+
+Configure synchronous tool-call guardrails in Layer 2–3 (`protectedPaths` is also accepted monotonically in Layer 4 `.tea/config.json`):
+
+```json
+{
   "guardrails": {
+    "readonly": false,
+    "gitWriteAuth": true,
+    "secretDrop": true,
+    "protectWorkflowState": true,
     "redactToolOutput": false,
     "staleWriteCheck": "off",
     "runawayGuard": { "enabled": false, "threshold": 3 },
     "protectedPaths": [
       { "glob": "**/.state/v1/**/state.json", "reason": "Use the controller CLI to update managed state." }
     ]
+  }
+}
+```
+
+- `guardrails.protectedPaths`: synchronously blocks `write`/`edit` and shell-level write/delete commands targeting matching paths while allowing reads and controller CLI invocations.
+- `guardrails.protectWorkflowState` (Layer 2–3, defaults to `bundledExtensions.teaWorkflow`): protects `twl.run.v1` `run.json` and `.run.lock` state files (including tracked custom `runs_dir` runs and symlink aliases) from direct `write`/`edit` or mutating shell commands across main sessions, subagents, and `/btw`, while allowing `tea-workflow` CLI updates and read-only inspection.
+- Optional Layer 2–3 main-session guardrails (all **off** by default; apply to main-session tool execution, not subagent or `/btw` child sessions):
+  - `guardrails.redactToolOutput`: redacts high-confidence secrets (including full/truncated PEM private key blocks) in `tool_result` text blocks before they enter model context.
+  - `guardrails.staleWriteCheck`: `"off" | "warn" | "block"` — checks whether an existing file was read in the current session and unchanged on disk before `write`/`edit`.
+  - `guardrails.runawayGuard`: `boolean | { enabled: boolean; threshold?: number }` — appends a gentle `<tea-runaway-hint>` when the same tool call repeats or fails consecutively within a turn (merges across Layer 2 and Layer 3; `threshold` defaults to `3`, valid range `2`–`10`, with `< 2` ignored and `> 10` clamped to `10`).
+
+### 3. Model Picker, Prompt Suggestions & Auto-Update
+
+Configure custom model groups, ghost-text input suggestions, and background npm auto-updates in Layer 2–3 (`tea.config.json` / `tea.local.json`; stripped from Layer 4):
+
+```json
+{
+  "models": {
+    "groups": [
+      { "name": "Favorites", "models": ["anthropic/claude-sonnet-4*", "openai/gpt-5"] },
+      { "name": "Fast", "models": ["*haiku*", "*mini*"] }
+    ]
   },
+  "promptSuggestion": {
+    "enabled": true,
+    "model": "provider/optional-fast-model"
+  },
+  "autoUpdate": {
+    "enabled": true
+  }
+}
+```
+
+- `models.groups`: optional custom pinned groups shown ahead of automatic Provider groups in `/model` (`Ctrl+L`), `/agents model`, and the `/agents` dashboard (`m`), supporting exact `provider/modelId`, bare `modelId`, and `*` glob patterns. Selecting a reasoning model cascades into effort selection and prompts once to keep changes session-only or persist defaults to `<TEA_HOME>/settings.json`.
+- `promptSuggestion`: next-message ghost-text input suggestions shown in the empty TUI composer (and `/btw` console) after settled turns (`enabled` defaults to `true`; `Tab` fills the editor without sending; `/suggestions [on|off|status]` persists toggles to `tea.local.json`). Main-session suggestions can also recommend enabled `/skill:<name>` commands (filtered against `disabled` rules and whitelist-validated). Uses the active session model at its lowest thinking tier (`reasoning: "minimal"`, omitted for non-reasoning models), or an optional `promptSuggestion.model` override (fail-closed if unresolved/unauthenticated, never silently falling back to the main model).
+- `autoUpdate`: enabled by default (`true`); checks npm asynchronously on interactive TUI startup (throttled to 24h via `<TEA_HOME>/update-state.json`) and installs newer stable `@futuretea/tea` versions in the background only for global `node_modules/@futuretea/tea` installs (skipped for local dev checkouts, `_npx`, `.pnpm`, `CI`, `VITEST`, or `TEA_NO_AUTO_UPDATE=1`). Toggle or run manually via `/autoupdate [on|off|status|check]`.
+
+### 4. External Gate CLI Contract (`0` / `1` / `2`)
+
+Any CLI tool following the standard exit-code contract can be wired into `before_settle`, `pre_commit`, or `/gate`:
+- Exit `0`: passed
+- Exit `1`: policy/code violation (blocks; triggers bounded auto-remediation before settle)
+- Exit `2` / other non-zero / timeout: environment or config error (fail-closed)
+- `ENOENT`: warns non-blockingly only when `onMissing: "warn"` (such as the default `tea-guard` preset); otherwise blocks
+
+In-session gate commands: `/gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]|bypass clear]` (see [Command Reference](#command-reference) for all CLI and slash commands).
+
+### 5. Project Trust (`<TEA_HOME>/trust.json`)
+
+Before any repository-declared custom gate executes, `tea` verifies that the repository path (or a trusted ancestor folder) is explicitly approved in Pi's native `ProjectTrustStore` (`<TEA_HOME>/trust.json`, fail-closed on missing/untrusted entries or corrupt store). Projects already trusted in Pi's TUI are honored automatically; editing gate scripts inside a trusted repo does not require re-approval:
+
+```bash
+tea trust list
+tea trust approve [path]
+tea trust revoke [path]
+```
+
+### 6. Isolated Role-Capable Subagents
+
+Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description` + role body) via `mounts.agents` and assign per-role capability policies via `subagents.profiles` (Layers 2–3 only; Layer 4 project configs cannot mount agents or escalate capabilities):
+
+```json
+{
   "subagents": {
     "defaultCapability": "readonly",
     "defaultModel": "provider/default-subagent-model",
@@ -169,47 +241,6 @@ Configure external Markdown rules and skill directories in `tea.config.json` or 
 }
 ```
 
-- `mounts.packs`: mount any directory following the conventional `rules/*.md`, `skills/`, `agents/`, `prompts/`, `themes/`, and `workflows/*.twl` layout in one line (read-only, non-invasive; Layer 2–3 only).
-- `mounts.ignoreUserAgentsSkills` (Layer 2–3, default `false`): opt in to exclude Pi's automatic discovery of shared `~/.agents/skills/*` (writes `"!**/.agents/skills/**"` into `<TEA_HOME>/settings.json`, and removes it when turned back off) while keeping `<TEA_HOME>/skills/*`, project `.agents/skills/*`, and bundled/explicitly mounted skills active. By default (`false`), `~/.agents/skills/*` remains enabled and bundled pack skills automatically yield on name conflicts with zero `[Skill warnings]`.
-- `mountsAppend` (Layer 3 `tea.local.json`): deduplicated append onto Layer 2 `mounts` arrays (`rules`, `skills`, `agents`, `packs`, `skillTiers`) without replacing them.
-- `bundledExtensions` (Layer 2–3): toggle bundled extensions/packs (all default `true`) — `plan` (`/plan`), `goal` (`/goal`), `teaConfig` (built-in `tea-config` skill for inspecting and safely editing Tea's 4-layer config), `teaStack` (vendored [`futuretea/tea-stack`](https://github.com/futuretea/tea-stack) rules/skills + `code-reviewer[readonly-shell]`), `teaMcp` (bundled `tea-mcp` CLI + `tea-mcp` skill), `teaGuard` (bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate), and `teaWorkflow` (bundled `tea-workflow` CLI + `tea-workflow` skill + passive `twl.run.v1` observer & `run.json`/`.run.lock` guard). Set any key to `false` to opt out cleanly.
-- `promptSuggestion` (Layer 2–3): next-message ghost-text input suggestions shown in the empty TUI composer (and `/btw` console) after settled turns (`enabled` defaults to `true`; `Tab` fills the editor without sending; `/suggestions [on|off|status]` persists toggles to `tea.local.json`). In the main session, suggestions can also recommend enabled `/skill:<name>` commands (filtered against `mounts.skillTiers` `disabled` rules and whitelist-validated). Uses the active session model at its lowest thinking tier (`reasoning: "minimal"`, automatically clamped to the model's minimum supported level; omitted for non-reasoning models), or an optional `promptSuggestion.model` override (fail-closed if unresolved/unauthenticated, never silently falling back to the main model).
-- `always` (default): injected into system prompt and invocable via `/skill:<name>`.
-- `manual`: hidden from `<available_skills>` (`disableModelInvocation = true`) while keeping `/skill:<name>` available.
-- `disabled`: excluded from discovery/prompt and blocked on `/skill:<name>`.
-- `nameListFile`: plain-text manifest (supports `#` comments and `@include <name>` relative to the file's directory).
-- `skillBudget`: non-blocking advisory warning in `tea doctor` (with CJK-aware token estimate) and on session start when `always` skills exceed thresholds.
-- `guardrails.protectedPaths`: synchronously blocks `write`/`edit` and shell-level write/delete commands targeting matching paths while allowing reads and controller CLI invocations.
-- `guardrails.protectWorkflowState` (Layer 2–3, defaults to `bundledExtensions.teaWorkflow`): protects `twl.run.v1` `run.json` and `.run.lock` state files (including tracked custom `runs_dir` runs and symlink aliases) from direct `write`/`edit` or mutating shell commands across main sessions, subagents, and `/btw`, while allowing `tea-workflow` CLI updates and read-only inspection.
-- Optional Layer 2–3 main-session guardrails (all **off** by default; apply to main-session tool execution, not subagent or `/btw` child sessions):
-  - `guardrails.redactToolOutput`: redacts high-confidence secrets (including full/truncated PEM private key blocks) in `tool_result` text blocks before they enter model context.
-  - `guardrails.staleWriteCheck`: `"off" | "warn" | "block"` — checks whether an existing file was read in the current session and unchanged on disk before `write`/`edit`.
-  - `guardrails.runawayGuard`: `boolean | { enabled: boolean; threshold?: number }` — appends a gentle `<tea-runaway-hint>` when the same tool call repeats or fails consecutively within a turn (merges across Layer 2 and Layer 3).
-
-### 2. External Gate CLI Contract (`0` / `1` / `2`)
-
-Any CLI tool following the standard exit-code contract can be wired into `before_settle`, `pre_commit`, or `/gate`:
-- Exit `0`: passed
-- Exit `1`: policy/code violation (blocks; triggers bounded auto-remediation before settle)
-- Exit `2` / other non-zero / timeout: environment or config error (fail-closed)
-- `ENOENT`: warns non-blockingly only when `onMissing: "warn"` (such as the default `tea-guard` preset); otherwise blocks
-
-In-session gate commands: `/gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]|bypass clear]` (see [Command Reference](#command-reference) for all CLI and slash commands).
-
-### 3. Project Trust (`<TEA_HOME>/trust.json`)
-
-Before any repository-declared custom gate executes, `tea` verifies that the repository path (or a trusted ancestor folder) is explicitly approved in Pi's native `ProjectTrustStore` (`<TEA_HOME>/trust.json`, fail-closed on missing/untrusted entries or corrupt store). Projects already trusted in Pi's TUI are honored automatically; editing gate scripts inside a trusted repo does not require re-approval:
-
-```bash
-tea trust list
-tea trust approve [path]
-tea trust revoke [path]
-```
-
-### 4. Isolated Role-Capable Subagents
-
-Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description` + role body) via `mounts.agents` and assign per-role capability policies via `subagents.profiles` (Layers 2–3 only; Layer 4 project configs cannot mount agents or escalate capabilities):
-
 - **Fail-closed default**: every agent defaults to `readonly` (`read`/`grep`/`find`/`ls` only). Agent card frontmatter never self-escalates tools.
 - **Configured capability tiers**:
   - `readonly`: `read`/`grep`/`find`/`ls`
@@ -217,41 +248,46 @@ Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description
   - `shell`: `read`/`grep`/`find`/`ls`/`bash` (no `edit`/`write`; inherits `protectedPaths`, `gitWriteAuth`, `readonly`)
   - `write`: `read`/`grep`/`find`/`ls`/`edit`/`write`/`bash` (inherits `protectedPaths`, `secretDrop`, `gitWriteAuth`, `readonly`, and propagates mutations to parent `before_settle` gates)
 - **Per-role & session model/effort overrides**: configure optional `subagents.defaultModel` / `subagents.defaultEffort` and per-role `model` (`"<provider>/<modelId>"` or bare `"<modelId>"`) / `effort` (`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`), or switch them live in-session via `/agents model` and `/agents effort` (or live in-place `m`/`e` inside `/agents`, with grouped model picker, cascading effort selection, and optional save to `tea.config.json` or `tea.local.json`). Resolution order is `session @<role> override > profile config > session default > config default > parent session`. Missing or unauthenticated configured/overridden models fail closed instead of silently falling back to the parent model.
-- **Strict isolation**: every subagent runs in-memory (`SessionManager.inMemory()`, `SettingsManager.inMemory(..., { projectTrusted: false })`, non-nested, zero ambient skills/extensions/context files, no default turn cap with configurable optional `maxTurns`, and default timeout `24h`).
+- **Strict isolation**: every subagent runs in an in-memory isolated session with project trust disabled, non-nested execution, zero ambient skills/extensions/context files, no default turn cap (configurable optional `maxTurns`), and default timeout `24h`.
 - **On-demand & profile skill grants**: configure default role skills via `subagents.profiles.<role>.skills` or pass `skills: ["<skill-name>"]` to `subagent` to inject only the requested allowed skills (respects `skillTiers`; `disabled` skills are rejected).
 - **Parallel read-only fan-out**: call `parallel_readonly_subagents` with `tasks: [...]` (default concurrency `6`, no artificial hard task/concurrency cap) for concurrent code/security/structure reviews with grouped tree progress cards and deterministic ordered summaries. Mounted `readonly` and `readonly-shell` roles are preserved under read-only guardrails; `shell`/`write` roles are clamped to `readonly`.
-- **Claude Code-style TUI cards & live telemetry**: `subagent`, `parallel_readonly_subagents`, and manual `/agents` / `/agents bg` runs render collapsible tree cards (`⎿` / `├─` / `└─`) with live redacted tool steps, token counts, duration, a transient above-editor active widget that clears on completion, live steps/tokens/preview inside `/agents`, and `Ctrl+O` expansion for full traces.
+- **Collapsible TUI cards & live telemetry**: `subagent`, `parallel_readonly_subagents`, and manual `/agents` / `/agents bg` runs render collapsible tree cards (`⎿` / `├─` / `└─`) with live redacted tool steps, token counts, duration, a live below-editor active-subagents strip that clears on completion, live steps/tokens/preview inside `/agents`, and `Ctrl+O` expansion for full traces.
 - **Same-session `resume` & history inspector**: every completed or mid-run-errored/aborted run (including children of `parallel_readonly_subagents` with completed tool turns) receives a session-scoped run ID (e.g. `code-review-1`). Pass `resume: "code-review-1"` to `subagent` (or run `/agents resume code-review-1 <prompt>`) to continue the same conversation preserving prior completed tool progress while enforcing current guardrails and role ceilings; run `/agents` or `/agents history [id]` to inspect recent session runs.
-- Tools & commands: `subagent` (`executionMode: "sequential"`, supports `agent`, `prompt`, `resume`, `skills`, `background`), `parallel_readonly_subagents` (`executionMode: "parallel"`, read-only batch), `/agents [dashboard | @<agent> <prompt> | bg [@<agent>] <prompt> | model ... | effort ... | resume <id> <prompt> | stop <sa-id> | history [id] | list]`.
+- Tools & commands: `subagent` (`executionMode: "sequential"`, supports `agent`, `prompt`, `resume`, `skills`, `background`), `parallel_readonly_subagents` (`executionMode: "parallel"`, read-only batch), and `/agents` (see [Command Reference](#command-reference)).
 
-### 5. Built-In `/btw` & Bundled Community Workflows (`/plan`, `/goal`)
+### 7. Interactive TUI Workflows (`/btw`, `/rewind`, `/tasks`, `ask_user`, `/plan`, `/goal`)
 
 - **Multi-Turn Side Conversations (`/btw`)** — built-in Tea-native docked bottom console (pushes the main transcript upward instead of covering the latest output, sharing the main session's colored `>` prompt, single-line thinking, 4-state grouped bullet tool timeline, turn duration summaries, and `Tab`-accepted next-message ghost suggestions; ``Ctrl+` `` or `Alt+/` toggles console, `Shift+Tab` toggles height):
   - `/btw ask [question]`: **recommended default** — inherits main-session context and restricts tools strictly to read-only (`read`/`grep`/`find`/`ls`).
   - `/btw [question]`, `/btw new [question]`, `/btw tangent [question]` (contextless): contextual or fresh side session governed by Tea's guardrails (`/readonly`, `protectedPaths`, `secretDrop`, `git commit` block).
   - `/btw inject` / `/btw summarize` / `/btw clear` (or `/inject`, `/summarize`, `/clear` inside the drawer): hand off the side thread or its summary back to the main agent, or clear the thread.
+- **Workspace & Conversation Rewind (`/rewind` or double-`Esc` when empty)** — captures pre-turn file snapshots in an isolated bare shadow Git repository under `<TEA_HOME>/rewind/` without modifying the repository's `.git/index`, `HEAD`, branches, or stash. Offers restoring code+conversation, conversation only, code only, or summarizing from a checkpoint; excludes `.gitignore`d files, `protectedPaths`, submodules, and `.tea-workflow/runs/**`; degrades to conversation-only outside Git repositories; and blocks file restoration while `/readonly` is active.
+- **Managed Background Processes (`/tasks`, `/bg`, and `background_task` tool)** — starts and tracks detached shell process groups (`sh-N`) with live auto-tailing logs, secret redaction, guardrail and `protectedPaths` enforcement, unconditional `git commit` blocking, and automatic process-group cleanup when `tea` exits.
+- **Structured Clarifying Questions (`ask_user` tool)** — lets the agent ask 1–4 single- or multi-choice questions (with optional `recommended` badges and inline `Other…` input) inside an inline TUI panel; fails closed outside interactive TUI mode and yields to `/plan` questions while plan mode is active.
 
 `tea` also bundles two MIT-licensed Pi 1.x extensions via Pi's native `-e` mechanism (both isolated to `<TEA_HOME>` via Pi's `getAgentDir()`):
 
 - **Collaborative Plan Mode (`/plan`)** — bundled [`@narumitw/pi-plan-mode`](https://github.com/narumiruna/pi-extensions) (MIT): run `/plan`, `/plan start`, or `/plan <prompt>` to explore a codebase read-only, answer structured clarifying questions, review a private Markdown draft plan, and hand off to same-session or fresh-session implementation upon approval (config at `<TEA_HOME>/pi-plan-mode.json`). Distinct from Tea's hard `/readonly` guardrail.
 - **Autonomous Goal Loop (`/goal`)** — bundled [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions) (MIT): run `/goal <objective>` to keep Pi advancing a single session-scoped objective across settled idle boundaries until it explicitly calls `goal_complete`, `goal_blocked`, or `goal_wait`, or hits configurable safety/token limits (run `/goal` for interactive manager & settings at `<TEA_HOME>/pi-goal.json`). All tool calls run in the main session and remain governed by Tea's guardrails and gates.
 
-### 6. Built-In Default Stack (`tea-config`, `tea-stack`, `tea-mcp`, `tea-guard`, `tea-workflow`)
+### 8. Built-In Default Stack (`tea-config`, `tea-stack`, `tea-mcp`, `tea-guard`, `tea-workflow`)
 
 Out of the box, `tea` bundles and enables:
 - **`tea-config`** (built-in, Apache-2.0): bundled `tea-config` skill + schema reference to guide users through inspecting, diagnosing (`tea doctor`), and safely editing Tea's 4-layer config (`tea.config.json`, `tea.local.json`, `.tea/config.json`, `piSettings`), mounts, guardrails, subagents, gates, and project trust.
 - **`tea-stack`** ([`futuretea/tea-stack`](https://github.com/futuretea/tea-stack), MIT): ~5 KB baseline rules, 5 workflow skills (`using-tea-stack`, `write-plan`, `debug`, `review-code`, `feature-ready`), and the `code-reviewer` subagent defaulting to `readonly-shell`.
 - **`tea-mcp`** ([`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp), Apache-2.0): prebuilt cross-platform MCP CLI client exposed via `tea mcp [...]`, automatically available on `PATH` inside `tea` sessions and paired with the bundled `tea-mcp` skill for low-token progressive MCP discovery.
-- **`tea-guard`** ([`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard), Apache-2.0): prebuilt cross-platform architecture & entropy gate CLI exposed via `tea guard [...]`, wired as the default `before_settle`/`pre_commit` gate, automatically available on `PATH` inside `tea` sessions, and paired with the bundled `tea-guard` skill.
-- **`tea-workflow`** ([`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow), Apache-2.0): prebuilt cross-platform passive TWL workflow control-plane CLI exposed via `tea workflow [...]`, automatically available on `PATH` inside `tea` sessions, paired with the bundled `tea-workflow` skill, multi-tier workflow discovery/authoring/execution (`/wf` / `/workflow`, `workflow_draft`, `workflow_step` with unforgeable pre-execution subagent identity binding), passive `twl.run.v1` TUI progress observation, and automatic `run.json`/`.run.lock` write protection.
+- **`tea-guard`** ([`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard), Apache-2.0): prebuilt cross-platform architecture & entropy gate CLI exposed via `tea guard [...]`, wired as the default `before_settle`/`pre_commit`/`manual` gate, automatically available on `PATH` inside `tea` sessions, and paired with the bundled `tea-guard` skill.
+- **`tea-workflow`** ([`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow), Apache-2.0): prebuilt cross-platform passive TWL workflow control-plane CLI exposed via `tea workflow [...]`, automatically available on `PATH` inside `tea` sessions, paired with the bundled `tea-workflow` skill, multi-tier workflow discovery/authoring/execution (`/workflow` / `/wf`, `workflow_draft`, `workflow_step` with unforgeable pre-execution subagent identity binding), passive `twl.run.v1` TUI progress observation, and automatic `run.json`/`.run.lock` write protection.
 
 For optional mutation testing, use `/skill:tea-guard` and follow the bundled guide for [Go](packs/tea-guard/skills/tea-guard/references/go-mutation.md) or [TypeScript with Vitest](packs/tea-guard/skills/tea-guard/references/ts-mutation.md). Both runners execute project code. Use a trusted installation outside the target and an authorized isolated job. Installing Tea, mounting the skill and running the default static gates never start these runners or download their dependencies.
 
-All five bundled packs sit at **lowest mount priority** (any user-mounted skills or agent cards with the same name take precedence), and any of them can be disabled independently in `~/.tea/tea.config.json` or `~/.tea/tea.local.json`:
+All five bundled packs sit at **lowest mount priority** (any user-mounted skills or agent cards with the same name take precedence), and any bundled extension or pack (`plan`, `goal`, `teaConfig`, `teaStack`, `teaMcp`, `teaGuard`, `teaWorkflow`, all default `true`) can be disabled independently in `~/.tea/tea.config.json` or `~/.tea/tea.local.json`:
 
 ```json
 {
   "bundledExtensions": {
+    "plan": true,
+    "goal": true,
     "teaConfig": true,
     "teaStack": false,
     "teaMcp": true,
@@ -276,7 +312,10 @@ All five bundled packs sit at **lowest mount priority** (any user-mounted skills
 - **Upstream Pi Integrity**: `@futuretea/tea` is an independent open-source launcher and extension kit that invokes the unmodified upstream `@earendil-works/pi-coding-agent` runtime without forking or patching Pi core. Provider authentication and subscription usage remain governed by upstream Pi and each model provider's terms of service.
 - **Profile Isolation**: `tea` never silently reads or mutates `~/.pi/agent`.
 - **Secret Redaction**: High-confidence secrets (PEM private keys, AWS/GitHub/API/Slack tokens) are blocked before file writes without echoing plaintext.
-- **Built-In `/btw` & Bundled `/plan` / `/goal` Guardrail Boundary**: Tea's built-in `/btw` side sessions enforce Tea's live `evaluateToolCallGuardrail` (`/readonly`, `protectedPaths`, `secretDrop`, `gitWriteAuth`) and unconditionally block `git commit`, while `/btw ask` further restricts tools strictly to read-only (`read`/`grep`/`find`/`ls`); `before_settle` gate mutation propagation remains scoped to main-session turns and subagents rather than interactive `/btw` side chats. Bundled `@narumitw/pi-plan-mode` (`/plan`, config at `<TEA_HOME>/pi-plan-mode.json`) manages its own private Markdown draft while keeping project files read-only; if Tea's `/readonly on` is simultaneously enabled, Tea's `guard-gate-ext` blocks writes globally until `/readonly off`. Bundled `@narumitw/pi-goal` (`/goal`, config at `<TEA_HOME>/pi-goal.json`) executes inside the main Pi session so Tea's guardrails and gates remain enforced, while automatic continuations can trigger repeated paid model turns up to configured safety/budget limits.
+- **Side-Session & Bundled Workflow Boundaries**:
+  - **Built-in `/btw`**: enforces live runtime guardrails (`/readonly`, `protectedPaths`, `secretDrop`, `gitWriteAuth`) and unconditionally blocks `git commit`, while `/btw ask` restricts tools strictly to read-only (`read`/`grep`/`find`/`ls`). `before_settle` gate mutation propagation applies to main-session turns and subagents rather than interactive `/btw` side chats.
+  - **Bundled `/plan`**: manages its own private draft while keeping project files read-only; if Tea's `/readonly on` is also enabled, writes remain blocked globally until `/readonly off`.
+  - **Bundled `/goal`**: runs inside the main Pi session so Tea's guardrails and gates remain enforced; automatic continuations can trigger repeated paid model turns up to configured safety/budget limits.
 - **Known Limitation (Command Pattern Guardrails)**: Read-only mode and Git write interception inspect tool names and shell command text without building a full OS sandbox or POSIX shell AST interpreter. Indirect mutations hidden inside opaque helper scripts rely on repository permissions and external pre-commit/before-settle gates.
 
 ## Development & Offline Verification
