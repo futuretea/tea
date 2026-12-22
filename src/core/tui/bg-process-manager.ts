@@ -12,7 +12,7 @@ export const MAX_BG_LOG_BYTES = 256 * 1024;
 export const BG_KILL_GRACE_MS = 2000;
 
 const MAX_BG_PARTIAL_CHARS = 16 * 1024;
-const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
+const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
 const PEM_BODY_OR_HEADER_RE = /^(?:[ \t]*|[A-Za-z0-9-]+:[^\r\n]*|[A-Za-z0-9+/= \t]+)$/;

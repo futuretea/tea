@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CURSOR_MARKER } from "@earendil-works/pi-tui";
-import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { DefaultResourceLoader, type ExtensionAPI, type ExtensionContext, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { syncGlobalPiSettings } from "../../src/core/config-layers.js";
 import { DEFAULT_TEA_THEME_SETTING, resolveBundledThemePaths } from "../../src/core/config/bundled-themes.js";
@@ -15,9 +15,12 @@ import {
   type FooterThemeColor,
   extractSessionUsageTotals,
   renderTeaFooterLines,
+  stripAnsi,
 } from "../../src/core/tui-footer.js";
 import { TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
+import { registerCompactToolsExtension } from "../../src/extensions/compact-tools-ext.js";
 import { TeaPromptEditor, formatTurnHeaderLines } from "../../src/extensions/prompt-editor-ext.js";
+import { registerTuiFooterExtension } from "../../src/extensions/tui-footer-ext.js";
 import {
   type ToolGroupNode,
   ToolTimelineGroupTracker,
@@ -739,5 +742,182 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       expect(noRuleLines[0]).toContain("┃");
       expect(noRuleLines[0]).toContain("You");
     }
+  });
+
+  it("resyncs tea-footer-mode and tea-tools-display on session_tree, persists /tools default thinking, and handles /tools copy", async () => {
+    const teaHome = mkdtempSync(join(tmpdir(), "tea-tui-ext-home-"));
+    const cwd = mkdtempSync(join(tmpdir(), "tea-tui-ext-cwd-"));
+    tempDirs.push(teaHome, cwd);
+    const env = { ...process.env, TEA_HOME: teaHome };
+
+    // 1) tui-footer-ext session_tree resyncs enabled/layout from active branch
+    const footerHandlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => void>>();
+    const footerPi = {
+      on(ev: string, fn: (e: unknown, ctx: ExtensionContext) => void) {
+        const list = footerHandlers.get(ev) ?? [];
+        list.push(fn);
+        footerHandlers.set(ev, list);
+      },
+      registerCommand() {},
+      appendEntry() {},
+    } as unknown as ExtensionAPI;
+    registerTuiFooterExtension(footerPi, env);
+
+    let footerBranch: Array<Record<string, unknown>> = [
+      { type: "custom", customType: "tea-footer-mode", data: { enabled: true, layout: "detailed" } },
+    ];
+    let lastFooterFactory: unknown = "unset";
+    const footerCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      sessionManager: {
+        getSessionId: () => "s1",
+        getBranch: () => footerBranch,
+        getEntries: () => footerBranch,
+      },
+      getContextUsage: () => undefined,
+      ui: {
+        setFooter(factory: unknown) {
+          lastFooterFactory = factory;
+        },
+        notify() {},
+      },
+    } as unknown as ExtensionContext;
+    for (const fn of footerHandlers.get("session_start") ?? []) fn({}, footerCtx);
+    expect(typeof lastFooterFactory).toBe("function");
+    const detailedRender = (
+      lastFooterFactory as (
+        tui: { requestRender(): void },
+        theme: FooterThemeAdapter,
+        data: { getGitBranch(): null; getExtensionStatuses(): Map<string, string>; getAvailableProviderCount(): number; onBranchChange(): () => void },
+      ) => { render(w: number): string[] }
+    )(
+      { requestRender() {} },
+      ANSI_THEME,
+      { getGitBranch: () => null, getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} },
+    );
+    expect(detailedRender.render(100)).toHaveLength(2);
+
+    // Switch branch to enabled: false -> setFooter(undefined)
+    footerBranch = [{ type: "custom", customType: "tea-footer-mode", data: { enabled: false, layout: "compact" } }];
+    for (const fn of footerHandlers.get("session_tree") ?? []) fn({}, footerCtx);
+    expect(lastFooterFactory).toBeUndefined();
+
+    // Switch branch back to enabled: true, layout: compact -> 1-line footer restored
+    footerBranch = [{ type: "custom", customType: "tea-footer-mode", data: { enabled: true, layout: "compact" } }];
+    for (const fn of footerHandlers.get("session_tree") ?? []) fn({}, footerCtx);
+    expect(typeof lastFooterFactory).toBe("function");
+    const compactRender = (
+      lastFooterFactory as (
+        tui: { requestRender(): void },
+        theme: FooterThemeAdapter,
+        data: { getGitBranch(): null; getExtensionStatuses(): Map<string, string>; getAvailableProviderCount(): number; onBranchChange(): () => void },
+      ) => { render(w: number): string[] }
+    )(
+      { requestRender() {} },
+      ANSI_THEME,
+      { getGitBranch: () => null, getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} },
+    );
+    expect(compactRender.render(100)).toHaveLength(1);
+
+    // 2) compact-tools-ext: session_tree resyncs compact<->expanded + clears clipboard history,
+    //    /tools default thinking persists to tea.local.json + settings.json, and /tools copy handles empty history
+    const toolsHandlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => void>>();
+    const toolsCmds = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+    let toolRendererFactory: ((name: string, next: () => unknown) => { renderCall?: Function; renderResult?: Function } | undefined) | undefined;
+    const toolsPi = {
+      on(ev: string, fn: (e: unknown, ctx: ExtensionContext) => void) {
+        const list = toolsHandlers.get(ev) ?? [];
+        list.push(fn);
+        toolsHandlers.set(ev, list);
+      },
+      registerCommand(name: string, spec: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+        toolsCmds.set(name, spec);
+      },
+      registerToolRenderer(fn: typeof toolRendererFactory) {
+        toolRendererFactory = fn;
+      },
+      registerMessageRenderer() {},
+      appendEntry() {},
+    } as unknown as ExtensionAPI;
+    registerCompactToolsExtension(toolsPi, env);
+
+    let toolsBranch: Array<Record<string, unknown>> = [
+      { type: "custom", customType: "tea-tools-display", data: { compact: false } },
+    ];
+    const toolsNotices: Array<{ msg: string; level: string }> = [];
+    const toolsCtx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      sessionManager: {
+        getBranch: () => toolsBranch,
+        getEntries: () => toolsBranch,
+        getLeafId: () => "leaf-1",
+      },
+      ui: {
+        notify(msg: string, level = "info") {
+          toolsNotices.push({ msg, level });
+        },
+        setHiddenThinkingLabel() {},
+      },
+    } as unknown as ExtensionContext;
+
+    for (const fn of toolsHandlers.get("session_start") ?? []) fn({}, toolsCtx);
+    const wrapped = toolRendererFactory?.("bash", () => ({ renderCall: () => ({ render: () => ["base"], invalidate() {} }) }));
+    const expandedOut = wrapped?.renderCall?.(
+      { command: "echo hi" },
+      ANSI_THEME,
+      { toolCallId: "t1", args: { command: "echo hi" }, state: {}, outputPad: 1, isPartial: false, expanded: false, isError: false },
+    ).render(80).join("\n") as string;
+    expect(expandedOut).toContain("╭─ ");
+
+    // session_tree switches branch back to compact: true and clears clipboard history
+    toolsBranch = [{ type: "custom", customType: "tea-tools-display", data: { compact: true } }];
+    for (const fn of toolsHandlers.get("session_tree") ?? []) fn({}, toolsCtx);
+
+    // /tools copy right after session_tree proves clipboard history was cleared
+    toolsNotices.length = 0;
+    await toolsCmds.get("tools")!.handler("copy output", toolsCtx);
+    expect(toolsNotices.some((n) => n.level === "warning" && n.msg.includes("No tool calls recorded"))).toBe(true);
+
+    // /tools copy rejects unknown sub-mode with usage warning
+    toolsNotices.length = 0;
+    await toolsCmds.get("tools")!.handler("copy bogus", toolsCtx);
+    expect(toolsNotices.some((n) => n.level === "warning" && n.msg.includes("Usage: /tools copy"))).toBe(true);
+
+    const compactOut = wrapped?.renderCall?.(
+      { command: "echo hi" },
+      ANSI_THEME,
+      { toolCallId: "t2", args: { command: "echo hi" }, state: {}, outputPad: 1, isPartial: false, expanded: false, isError: false },
+    ).render(80).join("\n") as string;
+    expect(stripAnsi(compactOut)).toContain("● Ran");
+
+    // After recording a call without output, /tools copy output reports missing output cleanly
+    toolsNotices.length = 0;
+    await toolsCmds.get("tools")!.handler("copy output", toolsCtx);
+    expect(toolsNotices.some((n) => n.level === "warning" && n.msg.includes("has no output to copy"))).toBe(true);
+
+    // /tools default thinking expanded & collapsed persist to tea.local.json and sync settings.json
+    await toolsCmds.get("tools")!.handler("default thinking expanded", toolsCtx);
+    const localAfterExpanded = JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8")) as {
+      display?: { thinking?: string };
+    };
+    const settingsAfterExpanded = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as {
+      hideThinkingBlock?: boolean;
+    };
+    expect(localAfterExpanded.display?.thinking).toBe("expanded");
+    expect(settingsAfterExpanded.hideThinkingBlock).toBe(false);
+
+    await toolsCmds.get("tools")!.handler("default thinking collapsed", toolsCtx);
+    const localAfterCollapsed = JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8")) as {
+      display?: { thinking?: string };
+    };
+    const settingsAfterCollapsed = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as {
+      hideThinkingBlock?: boolean;
+    };
+    expect(localAfterCollapsed.display?.thinking).toBe("collapsed");
+    expect(settingsAfterCollapsed.hideThinkingBlock).toBe(true);
   });
 });

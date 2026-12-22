@@ -1,7 +1,9 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
+import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import type { ModelGroupConfig } from "../../core/config-schema.js";
 import { groupModels } from "../../core/config/model-groups.js";
+import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import { renderGroupedModelPicker } from "../../core/tui/model-picker-render.js";
 import {
   GroupedModelPickerState,
@@ -103,7 +105,9 @@ class TeaGroupedModelPickerComponent {
     try {
       this.applyRefreshOutcome(gen, await this.onRefresh({ force, signal: ac.signal }));
     } catch (err) {
-      const msg = force ? `Refresh failed: ${err instanceof Error ? err.message : String(err)}` : undefined;
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeMsg = sanitizeAskUserText(redactHighConfidenceSecrets(rawMsg).text);
+      const msg = force ? `Refresh failed: ${safeMsg}` : undefined;
       this.applyRefreshOutcome(gen, { error: msg });
     } finally {
       clearTimeout(timer);
@@ -177,7 +181,10 @@ export function createModelRegistryRefresher(
     if (res?.aborted) return { models, ...(force ? { error: "Refresh timed out" } : {}) };
     const errCount = res?.errors instanceof Map ? res.errors.size : 0;
     if (errCount > 0) {
-      const names = [...res!.errors!.keys()].slice(0, 3).join(", ");
+      const names = [...res!.errors!.keys()]
+        .slice(0, 3)
+        .map((name) => sanitizeAskUserText(name))
+        .join(", ");
       return { models, error: `Refresh warning (${names})` };
     }
     if (force) return { models, note: `Refreshed (${models.length})` };
@@ -227,7 +234,9 @@ function formatFallbackModelOptionLabel(
   if (curLower && refLower === curLower) tags.push("current");
   if (defLower && refLower === defLower) tags.push("default");
   const suffix = tags.length > 0 ? ` (${tags.join(", ")})` : "";
-  return `${bucket.isCustom ? `[${bucket.name}] ${item.ref}` : item.ref}${suffix}`;
+  const safeRef = sanitizeAskUserText(item.ref);
+  const safeGroup = sanitizeAskUserText(bucket.name);
+  return `${bucket.isCustom ? `[${safeGroup}] ${safeRef}` : safeRef}${suffix}`;
 }
 
 async function openFallbackSelectPicker(params: {

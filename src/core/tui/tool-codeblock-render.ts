@@ -327,6 +327,20 @@ function extractCommandInputLines(input: ToolCardCallInput, innerWidth: number, 
   return formatCodePreviewRows(copyable, lang, input.expanded, innerWidth, theme);
 }
 
+function extractJoinedToolText(
+  content: ToolCardResultInput["result"]["content"],
+  details: Record<string, unknown>,
+  toolName: string,
+  isPartial: boolean,
+): string {
+  const raw = content
+    .filter((part) => part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text ?? "")
+    .join("\n");
+  const clean = sanitizeCopyText(raw);
+  return isShellTool(toolName) ? stripBashTruncationFooter(clean, details, isPartial) : clean;
+}
+
 export function extractRawToolResultText(
   result: ToolCardResultInput["result"],
   toolName = "",
@@ -334,12 +348,7 @@ export function extractRawToolResultText(
 ): string {
   const details = asRecord(result.details);
   if (typeof details.diff === "string" && details.diff.length > 0) return sanitizeCopyText(details.diff);
-  const raw = result.content
-    .filter((part) => part.type === "text" && typeof part.text === "string")
-    .map((part) => part.text ?? "")
-    .join("\n");
-  const clean = sanitizeCopyText(raw);
-  return isShellTool(toolName) ? stripBashTruncationFooter(clean, details, isPartial) : clean;
+  return extractJoinedToolText(result.content, details, toolName, isPartial);
 }
 
 function stripBashTruncationFooter(output: string, details: Record<string, unknown>, isPartial: boolean): string {
@@ -381,15 +390,6 @@ function resolveResultSectionTitle(toolName: string): string {
   return isShellTool(toolName) ? "output" : "result";
 }
 
-function extractResultPlainText(input: ToolCardResultInput, details: Record<string, unknown>): string {
-  const joined = input.result.content
-    .filter((p) => p.type === "text" && typeof p.text === "string")
-    .map((p) => p.text ?? "")
-    .join("\n");
-  const clean = sanitizeCopyText(joined);
-  return isShellTool(input.toolName) ? stripBashTruncationFooter(clean, details, input.isPartial) : clean;
-}
-
 function styleSampleLines(plainLines: readonly string[], lang: string | undefined, cap: number, innerWidth: number, fallbackColor: string, theme: CodeBlockTheme): string[] {
   const charLimit = Math.max(32, (cap + 1) * Math.max(4, innerWidth) * 2);
   const sample = plainLines.slice(0, cap).map((l) => l.slice(0, charLimit));
@@ -405,7 +405,7 @@ function buildResultLines(input: ToolCardResultInput, cap: number, innerWidth: n
     return { sectionTitle: "diff", rawText: copyDiff, styledLines: plainLines.slice(0, cap).map((l) => styleDiffLine(l, theme)), plainLines, headTail: false };
   }
 
-  const rawText = extractResultPlainText(input, details);
+  const rawText = extractJoinedToolText(input.result.content, details, input.toolName, input.isPartial);
   const plainLines = trimTrailingBlankLines(rawText.replace(/\t/g, "  ").split("\n"));
   if (plainLines.length === 0) {
     return { sectionTitle: input.isError ? "error" : "output", rawText: "", styledLines: [], plainLines: [], headTail: false };

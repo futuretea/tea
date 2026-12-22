@@ -452,4 +452,46 @@ describe("tui-footer core", () => {
     );
     expect(fromNeg).toEqual(extractSessionUsageTotals(initialEntries));
   });
+
+  it("sanitizes terminal escapes and BiDi controls across footer fields while preserving SGR on non-priority statuses", () => {
+    const evilCwd = "/tmp/ws\x1b]52;c;YWJj\x07\u202erepo";
+    const statuses = new Map<string, string>([
+      ["tea-readonly", "\x1b]0;pwn\x07\x1b[31m[READONLY]\u202e"],
+      ["custom-badge", "\x1b[32mOK\x1b[0m \x1b]52;c;ZGF0YQ==\x07\u200f\u009b2J"],
+    ]);
+
+    for (const layout of ["compact", "detailed"] as const) {
+      const lines = renderTeaFooterLines(
+        {
+          width: 140,
+          cwd: evilCwd,
+          gitBranch: "feat/\x1b]0;title\x07\u202emain",
+          sessionName: "sess\x1b[2J\u061c1",
+          provider: "acme\x1b]8;;http://evil\x07",
+          modelId: "gpt\x1b[31m-5\u202e",
+          modelSupportsReasoning: true,
+          thinkingLevel: "high\x1b]0;lvl\x07",
+          availableProviderCount: 2,
+          usageTotals: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0 },
+          tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
+          extensionStatuses: statuses,
+          layout,
+          enableHyperlinks: true,
+        },
+        COLOR_THEME,
+      );
+      const joined = lines.join("\n");
+      // No OSC 52, OSC 0, CSI clear screen, 8-bit CSI, or BiDi controls survive
+      expect(joined).not.toContain("\x1b]52;");
+      expect(joined).not.toContain("\x1b]0;");
+      expect(joined).not.toContain("\x1b[2J");
+      expect(joined).not.toMatch(/[\u009b\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
+      // Non-priority status preserves its safe SGR styling while priority badge strips inner SGR before bold-warning
+      expect(joined).toContain("\x1b[32mOK\x1b[0m");
+      expect(joined).toContain("\x1b[1m\x1b[33m[READONLY]\x1b[0m\x1b[0m");
+      // OSC 8 hyperlink uses raw cwd pathToFileURL (percent-encoded, no raw ESC inside URL)
+      expect(joined).toContain("\x1b]8;;file://");
+      expect(stripAnsi(joined)).toContain("gpt-5");
+    }
+  });
 });

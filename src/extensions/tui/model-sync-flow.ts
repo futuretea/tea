@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import {
   type SyncTemplateModel,
@@ -9,6 +10,7 @@ import {
   resolveProviderModelsEndpoint,
   selectSyncTemplateModel,
 } from "../../core/config/model-catalog-sync.js";
+import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import { listAuthenticatedPickerModels } from "./model-picker-host.js";
 
 const REFRESH_TIMEOUT_MS = 15_000;
@@ -63,11 +65,16 @@ interface SyncableProviderGroup {
   readonly templateRaw: unknown;
 }
 
+function sanitizeSyncText(text: string): string {
+  return sanitizeAskUserText(redactHighConfidenceSecrets(text).text);
+}
+
 function notify(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error" = "info"): boolean {
   try {
-    (ctx.ui as NotifySelectUi | undefined)?.notify?.(message, level);
+    (ctx.ui as NotifySelectUi | undefined)?.notify?.(sanitizeSyncText(message), level);
     return true;
-  } catch {
+  } catch (err) {
+    void err;
     return false;
   }
 }
@@ -165,12 +172,14 @@ function formatHostHint(baseUrl: string): string {
 }
 
 function formatCandidateOption(model: SyncedModelDefinition): string {
+  const safeId = sanitizeAskUserText(model.id);
+  const safeName = sanitizeAskUserText(model.name);
   const details = [
-    model.name !== model.id ? model.name : undefined,
+    safeName !== safeId ? safeName : undefined,
     formatContextShort(model.contextWindow),
     model.reasoning ? "reasoning" : undefined,
   ].filter(Boolean);
-  return details.length > 0 ? `${model.id} (${details.join(" · ")})` : model.id;
+  return details.length > 0 ? `${safeId} (${details.join(" · ")})` : safeId;
 }
 
 async function resolveTargetSyncProvider(

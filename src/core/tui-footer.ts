@@ -86,8 +86,29 @@ export function formatFooterCwd(cwd: string, homeDir?: string): string {
   return rel === "" ? "~" : `~${sep}${rel}`;
 }
 
-function sanitizeStatusText(text: string): string {
-  return text.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim();
+const UNSAFE_FOOTER_CTRL_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+const SGR_TOKEN_RE = /\x1b\[[0-9;]*m/g;
+
+function cleanFooterFragment(text: string): string {
+  return stripTerminalSequences(text).replace(/[\r\n\t]/g, " ").replace(UNSAFE_FOOTER_CTRL_RE, "");
+}
+
+function sanitizeFooterPlainText(text: string): string {
+  return cleanFooterFragment(text).replace(/ +/g, " ").trim();
+}
+
+function sanitizeStatusText(text: string, allowSgr = false): string {
+  if (!allowSgr) return sanitizeFooterPlainText(text);
+  let out = "";
+  let last = 0;
+  for (const match of text.matchAll(SGR_TOKEN_RE)) {
+    const idx = match.index ?? 0;
+    out += cleanFooterFragment(text.slice(last, idx));
+    out += match[0];
+    last = idx + match[0].length;
+  }
+  out += cleanFooterFragment(text.slice(last));
+  return out.replace(/ +/g, " ").trim();
 }
 
 export class TokenRateTracker {
@@ -359,13 +380,14 @@ function formatStatsLeft(
 }
 
 function formatModelRight(input: TeaFooterRenderInput, theme: FooterThemeAdapter): string {
-  const modelId = input.modelId || "no-model";
-  const showProvider = (input.availableProviderCount ?? 0) > 1 && Boolean(input.provider);
-  const providerPrefix = showProvider ? theme.fg("dim", `${input.provider}/`) : "";
+  const modelId = sanitizeFooterPlainText(input.modelId || "") || "no-model";
+  const provider = input.provider ? sanitizeFooterPlainText(input.provider) : "";
+  const showProvider = (input.availableProviderCount ?? 0) > 1 && Boolean(provider);
+  const providerPrefix = showProvider ? theme.fg("dim", `${provider}/`) : "";
   const modelPart = `${providerPrefix}${theme.fg("accent", modelId)}`;
 
   if (!input.modelSupportsReasoning) return modelPart;
-  const level = input.thinkingLevel || "off";
+  const level = sanitizeFooterPlainText(input.thinkingLevel || "") || "off";
   const levelColor: FooterThemeColor =
     level === "high" || level === "xhigh" || level === "max"
       ? "warning"
@@ -430,9 +452,11 @@ function maybeHyperlinkCwd(styledCwd: string, cwd: string, enableHyperlinks?: bo
 }
 
 function buildRow1Left(input: TeaFooterRenderInput, maxLeftWidth: number, theme: FooterThemeAdapter): string {
-  const branchPart = input.gitBranch ? ` ${theme.fg("accent", `(${input.gitBranch})`)}` : "";
-  const sessionPart = input.sessionName ? ` ${theme.fg("dim", sanitizeStatusText(input.sessionName))}` : "";
-  const cwdRaw = formatFooterCwd(input.cwd, input.homeDir);
+  const branch = input.gitBranch ? sanitizeFooterPlainText(input.gitBranch) : "";
+  const sessionName = input.sessionName ? sanitizeFooterPlainText(input.sessionName) : "";
+  const branchPart = branch ? ` ${theme.fg("accent", `(${branch})`)}` : "";
+  const sessionPart = sessionName ? ` ${theme.fg("dim", sessionName)}` : "";
+  const cwdRaw = sanitizeFooterPlainText(formatFooterCwd(input.cwd, input.homeDir));
   const fullStyledCwd = maybeHyperlinkCwd(stylePathSegments(cwdRaw, theme), input.cwd, input.enableHyperlinks);
 
   const full = `${fullStyledCwd}${branchPart}${sessionPart}`;
@@ -453,8 +477,9 @@ function formatPriorityStatuses(extensionStatuses: ReadonlyMap<string, string>, 
   return Array.from(extensionStatuses.entries())
     .sort(([a], [b]) => (priority.get(a) ?? 3) - (priority.get(b) ?? 3) || a.localeCompare(b))
     .map(([key, text]) => {
-      const clean = sanitizeStatusText(text);
-      return priority.has(key) ? theme.bold(theme.fg("warning", clean)) : clean;
+      const isPriority = priority.has(key);
+      const clean = sanitizeStatusText(text, !isPriority);
+      return isPriority ? theme.bold(theme.fg("warning", clean)) : clean;
     })
     .filter(Boolean)
     .join("  ");
@@ -504,9 +529,10 @@ function renderCompactFooterRow(input: TeaFooterRenderInput, width: number, them
   const right = buildCompactRight(input, innerWidth, divider, theme);
   const leftBudget = Math.max(1, innerWidth - measureVisibleWidth(right) - 2);
 
-  const leafRaw = extractWorkspaceLeaf(input.cwd, input.homeDir);
+  const leafRaw = sanitizeFooterPlainText(extractWorkspaceLeaf(input.cwd, input.homeDir));
   const styledLeaf = maybeHyperlinkCwd(theme.fg("text", leafRaw), input.cwd, input.enableHyperlinks);
-  const branchPart = input.gitBranch ? `${divider}${theme.fg("muted", input.gitBranch)}` : "";
+  const branch = input.gitBranch ? sanitizeFooterPlainText(input.gitBranch) : "";
+  const branchPart = branch ? `${divider}${theme.fg("muted", branch)}` : "";
   const statusText = formatPriorityStatuses(input.extensionStatuses, theme);
 
   // Preserve safety status badges ([READONLY], [GIT-ALLOW], [GATE-BYPASS]) ahead of branch or workspace name.

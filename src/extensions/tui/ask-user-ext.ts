@@ -131,6 +131,7 @@ export function registerAskUserExtension(pi: ExtensionAPI): void {
   };
 
   pi.on("session_start", abortRunningPanel);
+  pi.on("session_tree", abortRunningPanel);
   pi.on("session_shutdown", abortRunningPanel);
 
   pi.registerTool({

@@ -1,3 +1,4 @@
+import { sanitizeAskUserText } from "../ask-user/schema.js";
 import { alignRow } from "../subagent/subagent-render-helpers.js";
 import { type ActionHintItem, formatActionHintItems } from "./action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
@@ -56,11 +57,13 @@ function renderModelRow(
   const isCurrent = Boolean(currentRef && refLower === currentRef.toLowerCase());
   const isDefault = Boolean(defaultRef && refLower === defaultRef.toLowerCase());
   const dot = isCurrent ? theme.fg("success", "●") : theme.fg("dim", "·");
-  const label = row.groupName.toLowerCase() === row.item.provider.toLowerCase() ? row.item.id : row.item.ref;
+  const rawLabel = row.groupName.toLowerCase() === row.item.provider.toLowerCase() ? row.item.id : row.item.ref;
+  const label = sanitizeAskUserText(rawLabel);
   const styledLabel = focused ? theme.bold(theme.fg("accent", label)) : theme.fg("text", label);
+  const safeName = row.item.name ? sanitizeAskUserText(row.item.name) : "";
   const displayName =
-    row.item.name && row.item.name.toLowerCase() !== row.item.id.toLowerCase()
-      ? ` ${theme.fg("dim", `(${row.item.name})`)}`
+    safeName && safeName.toLowerCase() !== sanitizeAskUserText(row.item.id).toLowerCase()
+      ? ` ${theme.fg("dim", `(${safeName})`)}`
       : "";
   const badges: string[] = [];
   if (isCurrent) badges.push(theme.fg("success", "current"));
@@ -82,11 +85,12 @@ function renderPickerRow(
   if (row.kind === "group") {
     const icon = row.isCustom ? "★" : "▾";
     const badge = theme.fg("dim", `(${row.count})`);
-    return clamp(`  ${theme.bold(theme.fg(row.isCustom ? "warning" : "accent", `${icon} ${row.name}`))} ${badge}`, width);
+    const safeGroupName = sanitizeAskUserText(row.name);
+    return clamp(`  ${theme.bold(theme.fg(row.isCustom ? "warning" : "accent", `${icon} ${safeGroupName}`))} ${badge}`, width);
   }
   if (row.kind === "clear") {
     const cursor = focused ? theme.bold(theme.fg("accent", "›")) : " ";
-    return clamp(` ${cursor} ${theme.fg(focused ? "accent" : "muted", row.label)}`, width);
+    return clamp(` ${cursor} ${theme.fg(focused ? "accent" : "muted", sanitizeAskUserText(row.label))}`, width);
   }
   return renderModelRow(row, focused, currentRef, defaultRef, width, theme);
 }
@@ -101,14 +105,16 @@ export function renderGroupedModelPicker(
   const snap = state.snapshot;
   const countTag =
     snap.query.trim().length > 0 ? ` (${snap.matchingModels}/${snap.totalModels})` : ` (${snap.totalModels})`;
-  const searchLine = snap.query
-    ? `  ${theme.fg("muted", "Filter:")} ${theme.fg("text", snap.query)}${theme.fg("accent", "▏")}`
+  const safeQuery = sanitizeAskUserText(snap.query);
+  const searchLine = safeQuery
+    ? `  ${theme.fg("muted", "Filter:")} ${theme.fg("text", safeQuery)}${theme.fg("accent", "▏")}`
     : `  ${theme.fg("dim", "Filter: type to search models or groups…")}`;
-  const headerLine = snap.statusMessage
-    ? clamp(alignRow(searchLine, `${theme.fg("dim", snap.statusMessage)} `, safeWidth), safeWidth)
+  const safeStatus = snap.statusMessage ? sanitizeAskUserText(snap.statusMessage) : "";
+  const headerLine = safeStatus
+    ? clamp(alignRow(searchLine, `${theme.fg("dim", safeStatus)} `, safeWidth), safeWidth)
     : clamp(searchLine, safeWidth);
 
-  const lines: string[] = [renderDivider(`${snap.title}${countTag}`, safeWidth, theme), headerLine, ""];
+  const lines: string[] = [renderDivider(`${sanitizeAskUserText(snap.title)}${countTag}`, safeWidth, theme), headerLine, ""];
 
   if (snap.rows.length === 0) {
     lines.push(clamp(`  ${theme.fg("muted", "No matching models.")}`, safeWidth));

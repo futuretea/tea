@@ -673,4 +673,113 @@ describe("registerRewindExtension end-to-end command and checkpoint lifecycle", 
     expect(finalCheckpoints).toHaveLength(3);
     expect(finalCheckpoints.some((e) => (e.data as { userEntryId?: string }).userEntryId === "u-unbound")).toBe(false);
   });
+
+  it("blocks code restoration during Plan mode planning/reviewing, re-enables in executing, and sanitizes skippedProtected notifications", async () => {
+    const repo = makeTempDir("tea-rewind-plan-repo-");
+    const teaHome = makeTempDir("tea-rewind-plan-home-");
+    initGitRepo(repo);
+    const h = setupRewindHarness(repo, teaHome);
+
+    await h.recordTurn("u-plan", { role: "user", content: "edit main", timestamp: Date.now() });
+    writeFileSync(join(repo, "main.ts"), "export const step = 99;\n", "utf8");
+
+    // 1) Under tea-plan-state planning & reviewing: readonlyActive is true, code actions disabled,
+    // and even a forced restore_code outcome is refused by defense-in-depth applyRewindSelection
+    for (const phase of ["planning", "reviewing"] as const) {
+      h.branchEntries.push({
+        id: `plan-${phase}`,
+        type: "custom",
+        customType: "tea-plan-state",
+        data: { phase, planId: "20261222-test-plan", revision: 1 },
+      });
+      const notices: string[] = [];
+      let sawReadonly = false;
+      let codeActionsDisabled = false;
+      let convActionEnabled = false;
+      await h.runRewind({
+        ...h.baseCtx,
+        navigateTree: async () => ({ cancelled: false }),
+        ui: {
+          notify: (msg: string) => notices.push(msg),
+          getEditorText: () => "",
+          setEditorText: () => {},
+          custom: async (factory: (...args: unknown[]) => unknown) =>
+            await new Promise((resolve) => {
+              const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, () => {}) as TeaRewindPanel;
+              sawReadonly = panel.state.snapshot.readonlyActive;
+              panel.handleInput("1");
+              codeActionsDisabled =
+                panel.state.snapshot.actions[0]?.enabled === false &&
+                panel.state.snapshot.actions[2]?.enabled === false;
+              convActionEnabled = panel.state.snapshot.actions[1]?.enabled === true;
+              // Force a restore_code selection directly to test defense-in-depth guard
+              resolve({ kind: "selected", candidate: panel.state.snapshot.candidates[0], action: "restore_code" });
+            }),
+        },
+      } as unknown as ExtensionCommandContext);
+      expect(sawReadonly).toBe(true);
+      expect(codeActionsDisabled).toBe(true);
+      expect(convActionEnabled).toBe(true);
+      expect(notices.some((n) => n.includes("Code restoration is unavailable"))).toBe(true);
+      expect(readFileSync(join(repo, "main.ts"), "utf8")).toBe("export const step = 99;\n");
+    }
+
+    // 2) Transitioning plan phase to executing re-enables code restoration
+    h.branchEntries.push({
+      id: "plan-exec",
+      type: "custom",
+      customType: "tea-plan-state",
+      data: { phase: "executing", planId: "20261222-test-plan", revision: 1, approvedRevision: 1 },
+    });
+    await h.runRewind({
+      ...h.baseCtx,
+      navigateTree: async () => ({ cancelled: false }),
+      ui: {
+        notify: () => {},
+        getEditorText: () => "",
+        setEditorText: () => {},
+        custom: async (factory: (...args: unknown[]) => unknown) =>
+          await new Promise((resolve) => {
+            const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaRewindPanel;
+            expect(panel.state.snapshot.readonlyActive).toBe(false);
+            panel.handleInput("1");
+            panel.handleInput("3"); // restore_code
+          }),
+      },
+    } as unknown as ExtensionCommandContext);
+    expect(readFileSync(join(repo, "main.ts"), "utf8")).toBe("export const step = 1;\n");
+
+    // 3) Skipped protected paths containing terminal escape/BiDi characters are sanitized before ctx.ui.notify
+    const evilFileName = "secret\x1b]0;pwn\x07\u202e.env";
+    writeFileSync(join(repo, evilFileName), "v1\n", "utf8");
+    await h.recordTurn("u-evil", { role: "user", content: "touch evil", timestamp: Date.now() + 1 });
+    writeFileSync(join(repo, evilFileName), "v2\n", "utf8");
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ guardrails: { protectedPaths: [{ glob: "*.env", reason: "secret" }] } }),
+      "utf8",
+    );
+    const skipNotices: string[] = [];
+    await h.runRewind({
+      ...h.baseCtx,
+      navigateTree: async () => ({ cancelled: false }),
+      ui: {
+        notify: (msg: string) => skipNotices.push(msg),
+        getEditorText: () => "",
+        setEditorText: () => {},
+        custom: async (factory: (...args: unknown[]) => unknown) =>
+          await new Promise((resolve) => {
+            const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaRewindPanel;
+            const evilIdx = panel.state.snapshot.candidates.findIndex((c) => c.userEntryId === "u-evil");
+            expect(evilIdx).toBeGreaterThanOrEqual(0);
+            panel.handleInput(String(evilIdx + 1));
+            panel.handleInput("3"); // restore_code
+          }),
+      },
+    } as unknown as ExtensionCommandContext);
+    const skipMsg = skipNotices.find((n) => n.includes("Skipped protected path(s):"));
+    expect(skipMsg).toBeDefined();
+    expect(skipMsg).not.toContain("\x1b]");
+    expect(skipMsg).not.toMatch(/[\u202a-\u202e]/);
+  });
 });

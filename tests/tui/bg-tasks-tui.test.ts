@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -14,7 +14,7 @@ import {
   stripAnsi,
 } from "../../src/core/tui-footer.js";
 import { BgProcessManager } from "../../src/core/tui/bg-process-manager.js";
-import { BgTasksPanelState, renderActiveBgTasksWidgetLines, renderBgTasksPanel } from "../../src/core/tui/bg-tasks-panel.js";
+import { BgTasksPanelState, renderActiveBgTasksWidgetLines, renderBgCallLines, renderBgTasksPanel } from "../../src/core/tui/bg-tasks-panel.js";
 import {
   BG_TASKS_STATUS_KEY,
   BG_TASKS_WIDGET_KEY,
@@ -113,14 +113,16 @@ function createMockCtx(options: {
   cwd: string;
   mode?: string;
   readonlyMode?: boolean;
+  extraEntries?: Array<Record<string, unknown>>;
   customImpl?: (factory: Function, opts?: unknown) => Promise<unknown>;
 }) {
   const statuses = new Map<string, string | undefined>();
   const notifications: Array<{ text: string; level: string }> = [];
   let editorText = "";
-  const entries = options.readonlyMode
-    ? [{ type: "custom", customType: "tea-readonly-mode", data: { enabled: true } }]
-    : [];
+  const entries: Array<Record<string, unknown>> = [
+    ...(options.readonlyMode ? [{ type: "custom", customType: "tea-readonly-mode", data: { enabled: true } }] : []),
+    ...(options.extraEntries ?? []),
+  ];
   const ctx = {
     cwd: options.cwd,
     hasUI: (options.mode ?? "tui") === "tui",
@@ -621,5 +623,111 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     for (const fn of harness.handlers.get("session_start") ?? []) await fn({ type: "session_start" }, rpcCtx);
     for (const fn of harness.handlers.get("session_shutdown") ?? []) await fn({ type: "session_shutdown", reason: "exit" }, rpcCtx);
     expect(rpcWidgetCalls).toBe(0);
+  });
+
+  it("enforces Plan mode (including /tmp workspace with custom cwd), tracks details.mutated, notifies on failure, sanitizes call action, and guards /tasks panel across session_tree/session_shutdown", async () => {
+    const cwd = makeTempDir("tea-bg-plan-");
+    const otherDir = makeTempDir("tea-bg-other-");
+    const teaHome = makeTempDir("tea-home-plan-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const manager = createTestManager();
+    const { tools, commands, handlers } = createExtensionHarness(manager, env);
+    const tool = tools.get(BG_TASK_TOOL_NAME)!;
+    const toolCallHandlers = handlers.get("tool_call") ?? [];
+    const runToolCallHook = (input: Record<string, unknown>, ctx: ExtensionContext) => {
+      for (const fn of toolCallHandlers) {
+        const res = fn({ toolName: BG_TASK_TOOL_NAME, input }, ctx);
+        if (res) return res as { block?: boolean; terminate?: boolean; reason?: string };
+      }
+      return undefined;
+    };
+
+    // 1) Plan mode active under literal /tmp workspace blocks absolute /tmp redirection into ctx.cwd even with custom cwd
+    const tmpWs = mkdtempSync(join("/tmp", "tea-bg-plan-ws-"));
+    tempDirs.push(tmpWs);
+    const escapedTarget = join(tmpWs, "escaped.txt");
+    const planCtx = createMockCtx({
+      cwd: tmpWs,
+      extraEntries: [{ type: "custom", customType: "tea-plan-state", data: { phase: "planning", planId: "20261222-test-plan", revision: 1 } }],
+    });
+    const redirCmd = `echo pwn > ${escapedTarget}`;
+    expect(runToolCallHook({ action: "start", command: redirCmd, cwd: otherDir }, planCtx.ctx)).toMatchObject({
+      block: true,
+      terminate: true,
+    });
+    await expect(
+      tool.execute("p1", { action: "start", command: redirCmd, cwd: otherDir }, undefined, undefined, planCtx.ctx),
+    ).rejects.toThrow(/guard-plan-readonly/);
+    expect(existsSync(escapedTarget)).toBe(false);
+
+    await commands.get("tasks")!.handler(`run ${redirCmd}`, planCtx.ctx);
+    expect(planCtx.notifications.some((n) => n.level === "error" && n.text.includes("guard-plan-readonly"))).toBe(true);
+    expect(existsSync(escapedTarget)).toBe(false);
+
+    // 2) details.mutated distinguishes read-only vs mutating starts, and non-zero exit triggers warning notification
+    const normal = createMockCtx({ cwd });
+    for (const fn of handlers.get("session_start") ?? []) fn({}, normal.ctx);
+    const roRes = await tool.execute(
+      "m1",
+      { action: "start", command: "echo hi" },
+      undefined,
+      undefined,
+      normal.ctx,
+    );
+    expect(roRes.details.mutated).toBe(false);
+    const mutRes = await tool.execute(
+      "m2",
+      { action: "start", command: `${JSON.stringify(process.execPath)} -e "process.exit(3)"` },
+      undefined,
+      undefined,
+      normal.ctx,
+    );
+    expect(mutRes.details.mutated).toBe(true);
+    await waitFor(() => manager.get(mutRes.details.task.id)?.status === "failed");
+    expect(normal.notifications.some((n) => n.level === "warning" && n.text.includes("failed (exit 3)"))).toBe(true);
+
+    // 3) session_tree and session_shutdown force-close open /tasks panel and suppress stale prefill_run
+    for (const lifecycleEvent of ["session_tree", "session_shutdown"] as const) {
+      let forceClosed = false;
+      const panelCtx = createMockCtx({
+        cwd,
+        customImpl: async (factory) =>
+          await new Promise((resolve) => {
+            factory({ requestRender() {} }, ANSI_THEME, {}, (val: unknown) => {
+              forceClosed = true;
+              // Simulate stale panel returning prefill_run right as session switched
+              resolve(val);
+            });
+            for (const fn of handlers.get(lifecycleEvent) ?? []) fn({ reason: "new" }, panelCtx.ctx);
+          }),
+      });
+      await commands.get("tasks")!.handler("", panelCtx.ctx);
+      expect(forceClosed).toBe(true);
+      expect(panelCtx.getEditorText()).toBe("");
+    }
+
+    // Explicit stale-epoch prefill_run returned by ui.custom after session_tree is suppressed
+    const staleCtx = createMockCtx({
+      cwd,
+      customImpl: async (factory) =>
+        await new Promise((resolve) => {
+          factory({ requestRender() {} }, ANSI_THEME, {}, () => {});
+          for (const fn of handlers.get("session_tree") ?? []) fn({}, staleCtx.ctx);
+          resolve({ kind: "prefill_run" });
+        }),
+    });
+    await commands.get("tasks")!.handler("", staleCtx.ctx);
+    expect(staleCtx.getEditorText()).toBe("");
+
+    // 4) renderBgCallLines sanitizes untrusted action containing ANSI/OSC/BiDi escapes
+    const callLines = renderBgCallLines(
+      { action: "start\x1b]52;c;YWJj\x07\u202e", label: "demo" },
+      80,
+      ANSI_THEME,
+      1,
+    );
+    expect(callLines.join("\n")).not.toContain("\x1b]52;");
+    expect(callLines.join("\n")).not.toMatch(/[\u202a-\u202e]/);
+    expect(stripAnsi(callLines[0] ?? "")).toContain("bg start");
   });
 });

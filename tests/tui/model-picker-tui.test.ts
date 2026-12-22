@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -18,6 +18,7 @@ import { TeaPromptEditor } from "../../src/extensions/prompt-editor-ext.js";
 import {
   createModelRegistryRefresher,
   installModelCommandInterceptor,
+  listAuthenticatedPickerModels,
   openGroupedModelPicker,
   parseModelSlashCommand,
 } from "../../src/extensions/tui/model-picker-host.js";
@@ -49,6 +50,15 @@ const ANSI_THEME: FooterThemeAdapter = {
 };
 
 const tempDirs: string[] = [];
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition.`);
+}
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -299,7 +309,7 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     customKeysToSend = [..."sonnet", "\r"];
     selectAnswers.push("high", "Save to settings.json (default)");
     expect(triggerModelCmd(ctx)).toBe(true);
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => notices.length > 0 && existsSync(join(teaHome, "settings.json")));
     expect((activeModel as { id: string }).id).toBe("claude-sonnet-4");
     expect(thinkingLevel).toBe("high");
     // Only 2 selects: effort + single save prompt (NO duplicate model_select prompt!)
@@ -315,10 +325,11 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
 
     // 2) /model with query for non-reasoning model (openai/gpt-4o-mini) -> skips effort cascade -> session-only
     selectPrompts.length = 0;
+    const noticesBeforeSecond = notices.length;
     customKeysToSend = ["\r"];
     selectAnswers.push("Current session only");
     expect(triggerModelCmd(ctx, "4o-mini")).toBe(true);
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => notices.length > noticesBeforeSecond && (activeModel as { id: string }).id === "gpt-4o-mini");
     expect((activeModel as { id: string }).id).toBe("gpt-4o-mini");
     expect(selectPrompts.map((p) => p.title)).toEqual([
       "Save openai/gpt-4o-mini to settings.json?",
@@ -476,10 +487,26 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     expect(createModelRegistryRefresher(registry, { PI_OFFLINE: "1" })).toBeUndefined();
 
     let renderedDuringForce: string[] = [];
+    let autoRefreshDoneResolve: (() => void) | undefined;
+    const autoRefreshDone = new Promise<void>((r) => { autoRefreshDoneResolve = r; });
+    let forceRefreshDoneResolve: (() => void) | undefined;
+    const forceRefreshDone = new Promise<void>((r) => { forceRefreshDoneResolve = r; });
+    const latchedRegistry = {
+      getAll: () => currentAll,
+      hasConfiguredAuth: () => true,
+      async refresh(opts?: { force?: boolean }) {
+        refreshCalls.push(Boolean(opts?.force));
+        if (opts?.force) currentAll = refreshedModels.map((m) => m.raw);
+        if (opts?.force) queueMicrotask(() => forceRefreshDoneResolve?.());
+        else queueMicrotask(() => autoRefreshDoneResolve?.());
+        return { aborted: false, errors: new Map() };
+      },
+    };
+    const latchedRefresher = createModelRegistryRefresher(latchedRegistry, {});
     const ctx = {
       mode: "tui",
       hasUI: true,
-      modelRegistry: registry,
+      modelRegistry: latchedRegistry,
       ui: {
         async custom<T>(
           factory: (
@@ -490,15 +517,30 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
           ) => { render(w: number): string[]; handleInput(data: string): void; dispose?: () => void },
         ): Promise<T> {
           return await new Promise<T>((resolve) => {
-            const comp = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
-            setTimeout(() => {
+            let phase = 0;
+            const comp = factory(
+              {
+                requestRender() {
+                  if (phase === 1) {
+                    const out = comp.render(80);
+                    if (out.map(stripAnsi).join("\n").includes("Refreshed (")) {
+                      phase = 2;
+                      renderedDuringForce = out;
+                      for (const ch of "k3.2") comp.handleInput(ch);
+                      comp.handleInput("\r");
+                    }
+                  }
+                },
+              },
+              ANSI_THEME,
+              {},
+              resolve,
+            );
+            void autoRefreshDone.then(() => {
+              phase = 1;
               comp.handleInput("\x12"); // Ctrl+R triggers force refresh
-              setTimeout(() => {
-                renderedDuringForce = comp.render(80);
-                for (const ch of "k3.2") comp.handleInput(ch);
-                comp.handleInput("\r");
-              }, 20);
-            }, 20);
+              return forceRefreshDone;
+            });
           });
         },
       },
@@ -508,7 +550,7 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
       ctx,
       title: "Select Model",
       models: SAMPLE_MODELS,
-      onRefresh: refresher,
+      onRefresh: latchedRefresher,
     });
     expect(refreshCalls).toEqual([false, true]);
     expect(picked.kind).toBe("select");
@@ -726,5 +768,264 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     });
     expect(picked.kind).toBe("cancel");
     expect(subagentRefreshCalls).toBe(0);
+  });
+
+  it("covers model-sync-flow error/secret-redaction, multi-model prompts, unknown/interactive provider, and mid-flight abort", async () => {
+    const teaHome = makeTempDir("tea-sync-branches-");
+    const secretKey = `sk-ant-api03-${"Z".repeat(32)}`;
+    const kimiTemplate = {
+      provider: "kimi-coding",
+      id: "k3.1-pro",
+      name: "Kimi K3.1 Pro",
+      baseUrl: "https://api.kimi.com/coding/v1",
+      api: "openai-completions",
+      reasoning: true,
+      contextWindow: 128000,
+      maxTokens: 16384,
+    };
+
+    // 1) getApiKeyAndHeaders failure skips fetch and redacts/sanitizes error notification
+    let fetchCalls = 0;
+    const notices: Array<{ msg: string; level: string }> = [];
+    const authFailCtx = {
+      hasUI: true,
+      mode: "tui",
+      modelRegistry: {
+        getAll: () => [kimiTemplate],
+        hasConfiguredAuth: () => true,
+        getApiKeyAndHeaders: async () => ({ ok: false, error: `bad key ${secretKey}\x1b]0;pwn\x07\u202e` }),
+      },
+      ui: { notify: (msg: string, level = "info") => notices.push({ msg, level }) },
+    } as unknown as ExtensionContext;
+    await runModelSyncFlow({
+      ctx: authFailCtx,
+      env: { TEA_HOME: teaHome },
+      providerArg: "kimi-coding",
+      signal: new AbortController().signal,
+      fetchImpl: (async () => {
+        fetchCalls += 1;
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch,
+    });
+    expect(fetchCalls).toBe(0);
+    expect(notices[0]?.level).toBe("warning");
+    expect(notices[0]?.msg).not.toContain(secretKey);
+    expect(notices[0]?.msg).not.toContain("\x1b]");
+    expect(notices[0]?.msg).not.toMatch(/[\u202a-\u202e]/);
+
+    // 2) HTTP 401 failure does not write models.json and does not leak apiKey
+    notices.length = 0;
+    const okAuthCtx = {
+      hasUI: true,
+      mode: "tui",
+      modelRegistry: {
+        getAll: () => [kimiTemplate],
+        hasConfiguredAuth: () => true,
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: secretKey }),
+        refresh: async () => ({ aborted: false, errors: new Map() }),
+      },
+      ui: {
+        notify: (msg: string, level = "info") => notices.push({ msg, level }),
+        select: async (_title: string, options: string[]) => selectPick(options),
+      },
+    } as unknown as ExtensionContext;
+    let selectPick = (options: string[]) => options[0];
+    await runModelSyncFlow({
+      ctx: okAuthCtx,
+      env: { TEA_HOME: teaHome },
+      providerArg: "kimi-coding",
+      signal: new AbortController().signal,
+      fetchImpl: (async () => new Response(`Unauthorized token ${secretKey}`, { status: 401 })) as typeof fetch,
+    });
+    expect(existsSync(join(teaHome, "models.json"))).toBe(false);
+    expect(notices.every((n) => !n.msg.includes(secretKey))).toBe(true);
+
+    // 3) Unknown providerArg warns with available list
+    notices.length = 0;
+    await runModelSyncFlow({
+      ctx: okAuthCtx,
+      env: { TEA_HOME: teaHome },
+      providerArg: "unknown-prov",
+      signal: new AbortController().signal,
+    });
+    expect(notices.some((n) => n.level === "warning" && n.msg.includes("kimi-coding"))).toBe(true);
+
+    // 4) Multi-model promptModelsToPersist: Cancel -> single item -> Add all N (via interactive provider selection)
+    const twoModelsFetch: typeof fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: "k3.1-pro" },
+            { id: "k3.2-alpha", display_name: "Alpha" },
+            { id: "k3.2-beta", display_name: "Beta" },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+
+    // 4a) Cancel
+    selectPick = (opts) => (opts.includes("Cancel") ? "Cancel" : opts[0]);
+    await runModelSyncFlow({ ctx: okAuthCtx, env: { TEA_HOME: teaHome }, signal: new AbortController().signal, fetchImpl: twoModelsFetch });
+    expect(existsSync(join(teaHome, "models.json"))).toBe(false);
+
+    // 4b) Single item
+    const singleHome = makeTempDir("tea-sync-single-");
+    selectPick = (opts) => opts.find((o) => o.includes("k3.2-beta")) ?? opts[0];
+    await runModelSyncFlow({ ctx: okAuthCtx, env: { TEA_HOME: singleHome }, signal: new AbortController().signal, fetchImpl: twoModelsFetch });
+    const singleSaved = JSON.parse(readFileSync(join(singleHome, "models.json"), "utf8")) as {
+      providers: Record<string, { models: Array<{ id: string }> }>;
+    };
+    expect(singleSaved.providers["kimi-coding"]?.models.map((m) => m.id)).toEqual(["k3.2-beta"]);
+
+    // 4c) Add all N
+    const allHome = makeTempDir("tea-sync-all-");
+    selectPick = (opts) => opts.find((o) => o.startsWith("Add all ")) ?? opts[0];
+    await runModelSyncFlow({ ctx: okAuthCtx, env: { TEA_HOME: allHome }, providerArg: "kimi-coding", signal: new AbortController().signal, fetchImpl: twoModelsFetch });
+    const allSaved = JSON.parse(readFileSync(join(allHome, "models.json"), "utf8")) as {
+      providers: Record<string, { models: Array<{ id: string }> }>;
+    };
+    expect(allSaved.providers["kimi-coding"]?.models.map((m) => m.id)).toEqual(["k3.2-alpha", "k3.2-beta"]);
+
+    // 5) Mid-flight AbortSignal stops cleanly without writing models.json
+    const abortHome = makeTempDir("tea-sync-abort-");
+    const ac = new AbortController();
+    await runModelSyncFlow({
+      ctx: okAuthCtx,
+      env: { TEA_HOME: abortHome },
+      providerArg: "kimi-coding",
+      signal: ac.signal,
+      fetchImpl: (async () => {
+        ac.abort();
+        return new Response(JSON.stringify({ data: [{ id: "k3.9-new" }] }), { status: 200 });
+      }) as typeof fetch,
+    });
+    expect(existsSync(join(abortHome, "models.json"))).toBe(false);
+  });
+
+  it("filters/dedups listAuthenticatedPickerModels, handles AbortSignal and refresher error states, and sanitizes picker display text", async () => {
+    // 1) listAuthenticatedPickerModels filters unauthenticated and deduplicates case-insensitively
+    const items = listAuthenticatedPickerModels({
+      getAll: () => [
+        { provider: "OpenAI", id: "GPT-5", name: "GPT-5" },
+        { provider: "openai", id: "gpt-5", name: "Duplicate" },
+        { provider: "anthropic", id: "claude-4", unauth: true },
+        { provider: "", id: "bad" },
+      ],
+      hasConfiguredAuth: (m: { unauth?: boolean }) => !m.unauth,
+    });
+    expect(items.map((m) => m.ref)).toEqual(["OpenAI/GPT-5"]);
+
+    // 2) createModelRegistryRefresher aborted & errors reporting
+    const abortedRefresher = createModelRegistryRefresher({
+      getAll: () => [],
+      refresh: async () => ({ aborted: true, errors: new Map() }),
+    }, {})!;
+    expect(await abortedRefresher({ force: false, signal: new AbortController().signal })).toEqual({ models: [] });
+    expect(await abortedRefresher({ force: true, signal: new AbortController().signal })).toEqual({
+      models: [],
+      error: "Refresh timed out",
+    });
+
+    const errRefresher = createModelRegistryRefresher({
+      getAll: () => [],
+      refresh: async () => ({ aborted: false, errors: new Map([["prov\x1b]0;x\x07", new Error("boom")]]) }),
+    }, {})!;
+    const errRes = await errRefresher({ force: false, signal: new AbortController().signal });
+    expect(errRes.error).toContain("Refresh warning (prov)");
+    expect(errRes.error).not.toContain("\x1b]");
+
+    // 3) Thrown refresher error is silent on auto-open and visible (secret-redacted) on Ctrl+R; external AbortSignal cancels picker
+    const secret = `sk-ant-api03-${"Q".repeat(32)}`;
+    const ac = new AbortController();
+    let autoLine = "";
+    let forceLine = "";
+    const throwCtx = {
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        async custom<T>(
+          factory: (tui: { requestRender(): void }, theme: FooterThemeAdapter, kb: unknown, done: (v: T) => void) => {
+            render(w: number): string[];
+            handleInput(data: string): void;
+          },
+        ): Promise<T> {
+          return await new Promise<T>((resolve) => {
+            let phase = 0;
+            let comp: { render(w: number): string[]; handleInput(data: string): void } | undefined;
+            comp = factory(
+              {
+                requestRender() {
+                  if (!comp) return;
+                  const text = comp.render(100).map(stripAnsi).join("\n");
+                  if (phase === 0 && !text.includes("Checking updates")) {
+                    autoLine = text;
+                    phase = 1;
+                    comp.handleInput("\x12");
+                  } else if (phase === 1 && text.includes("Refresh failed:")) {
+                    forceLine = text;
+                    phase = 2;
+                    ac.abort();
+                  }
+                },
+              },
+              ANSI_THEME,
+              {},
+              resolve,
+            );
+          });
+        },
+      },
+    } as unknown as ExtensionContext;
+    const cancelRes = await openGroupedModelPicker({
+      ctx: throwCtx,
+      title: "Select\x1b]0;t\x07 Model",
+      models: SAMPLE_MODELS,
+      signal: ac.signal,
+      onRefresh: async () => {
+        throw new Error(`network fail ${secret}\x1b]52;c;YWJj\x07`);
+      },
+    });
+    expect(cancelRes.kind).toBe("cancel");
+    expect(autoLine).not.toContain("Refresh failed:");
+    expect(forceLine).toContain("Refresh failed:");
+    expect(forceLine).not.toContain(secret);
+    expect(forceLine).not.toContain("\x1b]");
+
+    // 4) Model picker rendering & fallback select sanitize ANSI/OSC/BiDi in model/group names
+    const evilModel: PickerModelItem = {
+      provider: "evil\x1b]0;p\x07",
+      id: "m1\u202e\x1b[2J",
+      ref: "evil\x1b]0;p\x07/m1\u202e\x1b[2J",
+      name: "Name\x1b]52;c;YWJj\x07\u200f",
+      raw: {},
+    };
+    const state = new GroupedModelPickerState({
+      title: "Pick\x1b]0;x\x07",
+      models: [evilModel],
+      customGroups: [{ name: "Grp\x1b[31m\u202e", models: [evilModel.ref] }],
+    });
+    const rendered = renderGroupedModelPicker(state, 100, ANSI_THEME).join("\n");
+    expect(rendered).not.toContain("\x1b]");
+    expect(rendered).not.toContain("\x1b[2J");
+    expect(rendered).not.toMatch(/[\u200f\u202a-\u202e]/);
+
+    let fallbackOptions: string[] = [];
+    const fallbackCtx = {
+      mode: "rpc",
+      hasUI: true,
+      ui: {
+        select: async (_title: string, options: string[]) => {
+          fallbackOptions = options;
+          return undefined;
+        },
+      },
+    } as unknown as ExtensionContext;
+    await openGroupedModelPicker({
+      ctx: fallbackCtx,
+      title: "Pick",
+      models: [evilModel],
+      customGroups: [{ name: "Grp\x1b]0;g\x07\u202e", models: [evilModel.ref] }],
+    });
+    expect(fallbackOptions[0]).toBe("[Grp] evil/m1");
   });
 });

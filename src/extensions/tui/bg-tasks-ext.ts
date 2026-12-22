@@ -64,6 +64,28 @@ function isBgCommandMutating(
   });
 }
 
+function checkMutatedTargetCwd(
+  targetCwd: string,
+  baseCwd: string,
+  guardrails: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["guardrails"],
+  activeWorkflowRunPaths: readonly string[],
+): string | null {
+  const protectedPaths = guardrails.protectedPaths ?? [];
+  const hit =
+    findProtectedPathHitForFile(targetCwd, protectedPaths, baseCwd) ??
+    findProtectedPathHitForFile(resolve(targetCwd, "__bg_probe__"), protectedPaths, baseCwd);
+  if (hit) return formatProtectedPathBlockReason(hit);
+
+  if (guardrails.protectWorkflowState !== false) {
+    const wfDecision = evaluateWorkflowStateGuard(
+      { toolName: "write", input: { path: resolve(targetCwd, "run.json") }, cwd: baseCwd },
+      activeWorkflowRunPaths,
+    );
+    if (wfDecision?.action === "block") return wfDecision.reason;
+  }
+  return null;
+}
+
 function validateBgStartCommand(
   command: string,
   rawCwd: string | undefined,
@@ -103,22 +125,16 @@ function validateBgStartCommand(
   }
 
   const mutated = isBgCommandMutating(trimmed, planMode, [targetCwd, ctx.cwd]);
+  if (planMode?.active && mutated) {
+    return {
+      ok: false,
+      reason: "[guard-plan-readonly] Blocked mutating or unprovable background command while Plan mode is active.",
+      hardTerminate: true,
+    };
+  }
   if (mutated && targetCwd !== ctx.cwd) {
-    const protectedPaths = effective.guardrails.protectedPaths ?? [];
-    const hit =
-      findProtectedPathHitForFile(targetCwd, protectedPaths, ctx.cwd) ??
-      findProtectedPathHitForFile(resolve(targetCwd, "__bg_probe__"), protectedPaths, ctx.cwd);
-    if (hit) return { ok: false, reason: formatProtectedPathBlockReason(hit), hardTerminate: true };
-
-    if (effective.guardrails.protectWorkflowState !== false) {
-      const wfDecision = evaluateWorkflowStateGuard(
-        { toolName: "write", input: { path: resolve(targetCwd, "run.json") }, cwd: ctx.cwd },
-        activeWorkflowRunPaths,
-      );
-      if (wfDecision?.action === "block") {
-        return { ok: false, reason: wfDecision.reason, hardTerminate: true };
-      }
-    }
+    const cwdBlock = checkMutatedTargetCwd(targetCwd, ctx.cwd, effective.guardrails, activeWorkflowRunPaths);
+    if (cwdBlock) return { ok: false, reason: cwdBlock, hardTerminate: true };
   }
   return { ok: true, cwd: targetCwd, mutated };
 }

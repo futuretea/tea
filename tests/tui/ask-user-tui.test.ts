@@ -363,6 +363,77 @@ describe("registerAskUserExtension runtime wiring", () => {
       shutdownCtx,
     );
     expect(shutResult.details.status).toBe("aborted");
+
+    // Mid-wait session_start and session_tree abort the active panel cleanly
+    for (const lifecycleEvent of ["session_start", "session_tree"] as const) {
+      const eventCtx = {
+        hasUI: true,
+        mode: "tui",
+        ui: {
+          custom: async (factory: (...args: unknown[]) => unknown) =>
+            await new Promise((resolve) => {
+              factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve);
+              emit(lifecycleEvent);
+            }),
+        },
+      } as unknown as ExtensionContext;
+      const res = await tool.execute(
+        `tc-${lifecycleEvent}`,
+        { questions: [{ question: "Wait?", options: [{ label: "A" }, { label: "B" }] }] },
+        undefined,
+        undefined,
+        eventCtx,
+      );
+      expect(res.details.status).toBe("aborted");
+    }
+
+    // Stale-epoch submitted outcome (panel returns submitted after session_tree) is coerced to aborted
+    const staleEpochCtx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        custom: async (factory: (...args: unknown[]) => unknown) => {
+          factory({ requestRender: () => {} }, ANSI_THEME, {}, () => {});
+          emit("session_tree");
+          return {
+            kind: "submitted",
+            answers: [{ questionId: "q1", question: "Wait?", selectedOptionIds: ["opt1"], selectedLabels: ["A"] }],
+          };
+        },
+      },
+    } as unknown as ExtensionContext;
+    const staleRes = await tool.execute(
+      "tc-stale-epoch",
+      { questions: [{ question: "Wait?", options: [{ label: "A" }, { label: "B" }] }] },
+      undefined,
+      undefined,
+      staleEpochCtx,
+    );
+    expect(staleRes.details.status).toBe("aborted");
+
+    // Pre-aborted AbortSignal skips ui.custom completely
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let customInvoked = false;
+    const preAbortCtx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        custom: async () => {
+          customInvoked = true;
+          return { kind: "cancelled" };
+        },
+      },
+    } as unknown as ExtensionContext;
+    const preAbortRes = await tool.execute(
+      "tc-pre-abort",
+      { questions: [{ question: "Wait?", options: [{ label: "A" }, { label: "B" }] }] },
+      preAborted.signal,
+      undefined,
+      preAbortCtx,
+    );
+    expect(customInvoked).toBe(false);
+    expect(preAbortRes.details.status).toBe("aborted");
   });
 
   it("throws validation error on malformed tool arguments", async () => {

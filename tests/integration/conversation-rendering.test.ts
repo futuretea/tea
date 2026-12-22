@@ -746,9 +746,17 @@ it("supports multiple skills and arbitrary-position /skill: mentions across TUI,
     () => undefined,
   );
   editor.setAutocompleteProvider(wrappedProvider as never);
+  const waitForAutocomplete = async (timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (editor.isShowingAutocomplete()) return;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error("Timed out waiting for autocomplete to open.");
+  };
   // Triggers mid-message as soon as "/sk", "/skill", or "/skills" is typed (even before typing ":")
   for (const ch of "请用 /skills") editor.handleInput(ch);
-  await new Promise((r) => setTimeout(r, 20));
+  await waitForAutocomplete();
   expect(editor.isShowingAutocomplete()).toBe(true);
   const skillsSug = await wrappedProvider!.getSuggestions(["请用 /skills 帮我看看"], 0, 10, {});
   expect(skillsSug?.items.map((i) => i.value)).toEqual(["/skill:debug", "/skill:tdd"]);
@@ -758,7 +766,7 @@ it("supports multiple skills and arbitrary-position /skill: mentions across TUI,
   // Also works right after Chinese text without space, and with Kitty CSI-u ":" (\x1b[58;2u), while never matching paths like /src
   editor.setText("");
   for (const ch of ["请", "用", "/", "s", "k", "i", "l", "l", "\x1b[58;2u", "d"]) editor.handleInput(ch);
-  await new Promise((r) => setTimeout(r, 20));
+  await waitForAutocomplete();
   expect(editor.isShowingAutocomplete()).toBe(true);
   expect(await wrappedProvider!.getSuggestions(["查看 /src/app.ts"], 0, 7, {})).toBeNull();
 

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   BgProcessManager,
+  MAX_BG_LOG_BYTES,
   MAX_BG_LOG_LINES,
   MAX_RUNNING_BG_TASKS,
   sanitizeBgLogLine,
@@ -171,4 +172,46 @@ describe("BgProcessManager", () => {
       }),
     ).toThrow(/Maximum concurrent background tasks reached/);
   });
+
+  it("enforces MAX_BG_LOG_BYTES eviction, splits >16KiB partial lines, flushes non-newline tail with redaction, and escalates SIGTERM to SIGKILL", async () => {
+    const cwd = makeTempDir("tea-bg-bounds-");
+    const manager = createManager();
+
+    // 1) Byte-budget eviction under MAX_BG_LOG_LINES (40 lines x 10 KiB = 400 KiB > 256 KiB)
+    const byteTask = manager.start({
+      command: `${JSON.stringify(process.execPath)} -e "const p='x'.repeat(10240); for (let i=0;i<40;i++) console.log(i+':'+p);"`,
+      cwd,
+    });
+    await waitFor(() => manager.get(byteTask.id)?.status === "exited");
+    const byteLogs = manager.getLogs(byteTask.id);
+    expect(byteLogs!.task.droppedLines).toBeGreaterThan(0);
+    expect(byteLogs!.lines.length).toBeLessThan(40);
+    const retainedBytes = byteLogs!.lines.reduce((sum, l) => sum + Buffer.byteLength(l, "utf8") + 1, 0);
+    expect(retainedBytes).toBeLessThanOrEqual(MAX_BG_LOG_BYTES);
+
+    // 2) >16 KiB partial chunk without newline splits cleanly + non-newline tail flushes & redacts secrets on exit
+    const secret = `sk-ant-api03-${"A".repeat(32)}`;
+    const tailTask = manager.start({
+      command: `${JSON.stringify(process.execPath)} -e "process.stdout.write('a'.repeat(18000) + ' tail-token=' + '${secret}');"`,
+      cwd,
+    });
+    await waitFor(() => manager.get(tailTask.id)?.status === "exited");
+    const tailLogs = manager.getLogs(tailTask.id);
+    expect(tailLogs!.lines.length).toBeGreaterThanOrEqual(2);
+    const joinedTail = tailLogs!.lines.join("\n");
+    expect(joinedTail).toContain("tail-token=");
+    expect(joinedTail).not.toContain(secret);
+    expect(joinedTail).toContain("[REDACTED:");
+
+    // 3) Child trapping SIGTERM is escalated to SIGKILL after grace timeout
+    const stubborn = manager.start({
+      command: `${JSON.stringify(process.execPath)} -e "process.on('SIGTERM', () => {}); console.log('trapped'); setInterval(() => {}, 1000);"`,
+      cwd,
+      label: "stubborn-worker",
+    });
+    await waitFor(() => (manager.getLogs(stubborn.id)?.lines ?? []).includes("trapped"));
+    expect(manager.stop(stubborn.id)).toBe(true);
+    await waitFor(() => manager.get(stubborn.id)?.status === "stopped", 6000);
+    expect(manager.get(stubborn.id)?.signal).toBe("SIGKILL");
+  }, 12_000);
 });

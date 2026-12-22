@@ -79,8 +79,8 @@ export type NormalizeAskUserResult =
   | { readonly ok: true; readonly request: NormalizedAskUserRequest }
   | { readonly ok: false; readonly error: string };
 
-// Strip C0/C1 control characters (including 8-bit CSI \u009b), DEL, and Unicode bidi override controls.
-const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
+// Strip C0/C1 control characters (including 8-bit CSI \u009b), DEL, and Unicode bidi controls.
+const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
 export function sanitizeAskUserText(raw: string): string {
   return stripTerminalSequences(raw)

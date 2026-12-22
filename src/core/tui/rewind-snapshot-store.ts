@@ -90,6 +90,10 @@ function buildGitEnv(env: NodeJS.ProcessEnv, indexFile?: string): NodeJS.Process
   delete clean.GIT_INDEX_FILE;
   delete clean.GIT_OBJECT_DIRECTORY;
   delete clean.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+  delete clean.GIT_GLOB_PATHSPECS;
+  delete clean.GIT_NOGLOB_PATHSPECS;
+  delete clean.GIT_ICASE_PATHSPECS;
+  clean.GIT_LITERAL_PATHSPECS = "1";
   if (indexFile) clean.GIT_INDEX_FILE = indexFile;
   return clean;
 }
@@ -501,7 +505,17 @@ async function checkoutSnapshotPaths(params: {
     for (let i = 0; i < params.paths.length; i += CHECKOUT_CHUNK_SIZE) {
       const chunk = params.paths.slice(i, i + CHECKOUT_CHUNK_SIZE);
       await runGit(
-        ["--git-dir", params.shadowDir, "--work-tree", params.repoRoot, "checkout", params.targetTreeHash, "--", ...chunk],
+        [
+          "--git-dir",
+          params.shadowDir,
+          "--work-tree",
+          params.repoRoot,
+          "--literal-pathspecs",
+          "checkout",
+          params.targetTreeHash,
+          "--",
+          ...chunk,
+        ],
         { cwd: params.repoRoot, env: gitEnv, timeoutMs: params.timeoutMs },
       );
     }

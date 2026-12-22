@@ -544,4 +544,40 @@ describe("rewind checkpoint indexing and panel state machine", () => {
       action: "summarize",
     });
   });
+
+  it("uses literal pathspecs so bracketed filenames restore and glob-like names never overwrite protected siblings", async () => {
+    const teaHome = makeTempDir("tea-rw-lit-home-");
+    const repoRoot = makeTempDir("tea-rw-lit-repo-");
+    initGitRepo(repoRoot);
+
+    mkdirSync(join(repoRoot, "app", "users", "[id]"), { recursive: true });
+    mkdirSync(join(repoRoot, "dir"), { recursive: true });
+    const bracketedPath = join(repoRoot, "app", "users", "[id]", "page.tsx");
+    const globNamedPath = join(repoRoot, "dir", "[a]");
+    const protectedSibling = join(repoRoot, "dir", "a");
+    writeFileSync(bracketedPath, "export default 1;\n", "utf8");
+    writeFileSync(globNamedPath, "literal-v1\n", "utf8");
+    writeFileSync(protectedSibling, "secret-v1\n", "utf8");
+
+    // Initial snapshot without protection captures all three files in shadow tree
+    const snap = await captureRewindSnapshot({ teaHome, repoRoot });
+
+    // Mutate all three; now dir/a is protected while dir/[a] and [id]/page.tsx are unprotected
+    writeFileSync(bracketedPath, "export default 2;\n", "utf8");
+    writeFileSync(globNamedPath, "literal-v2\n", "utf8");
+    writeFileSync(protectedSibling, "secret-v2\n", "utf8");
+
+    const protectedPaths = [{ glob: "dir/a", sourceLayer: "project" as const }];
+    const restored = await restoreRewindSnapshot({
+      teaHome,
+      repoRoot,
+      targetTreeHash: snap.treeHash,
+      protectedPaths,
+      env: { ...process.env, GIT_GLOB_PATHSPECS: "1", GIT_NOGLOB_PATHSPECS: "1", GIT_ICASE_PATHSPECS: "1" },
+    });
+    expect(restored.skippedProtected).toContain("dir/a");
+    expect(readFileSync(bracketedPath, "utf8")).toBe("export default 1;\n");
+    expect(readFileSync(globNamedPath, "utf8")).toBe("literal-v1\n");
+    expect(readFileSync(protectedSibling, "utf8")).toBe("secret-v2\n");
+  });
 });

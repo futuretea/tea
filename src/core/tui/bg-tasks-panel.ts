@@ -321,7 +321,8 @@ export function renderBgCallLines(args: unknown, width: number, theme: FooterThe
   const safeWidth = Math.max(1, Math.floor(width));
   const pad = " ".repeat(Math.max(0, padX));
   const rec = (args ?? {}) as { action?: unknown; label?: unknown; command?: unknown; id?: unknown };
-  const action = typeof rec.action === "string" ? rec.action : "task";
+  const rawAction = typeof rec.action === "string" ? sanitizeBgLogLine(rec.action).trim() : "";
+  const action = rawAction || "task";
   const target =
     typeof rec.label === "string" && rec.label.trim()
       ? sanitizeBgLogLine(rec.label)
