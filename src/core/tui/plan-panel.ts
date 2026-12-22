@@ -1,4 +1,4 @@
-import { matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { matchesKey, stripTerminalSequences, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { type ActionHintItem, formatActionHintItems } from "./action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 
@@ -20,7 +20,6 @@ export interface PlanPanelInput {
 }
 
 const MAX_VIEWPORT_ROWS = 16;
-const ANSI_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[@-~]/g;
 const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
 function clamp(line: string, width: number): string {
@@ -28,8 +27,7 @@ function clamp(line: string, width: number): string {
 }
 
 function sanitizeDisplayLine(raw: string): string {
-  return raw
-    .replace(ANSI_ESCAPE_RE, "")
+  return stripTerminalSequences(raw)
     .replace(/\t/g, "  ")
     .replace(UNSAFE_TERMINAL_CHARS_RE, "");
 }

@@ -1,9 +1,11 @@
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, renderFakeCursor, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import { resolveLocalConfigPath, resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { persistPromptSuggestionConfig } from "../../core/config/prompt-suggestion-config.js";
+import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import { loadNameListFile } from "../../core/mounts.js";
 import { recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
 import {
@@ -370,7 +372,8 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       // Optional background suggestion must never disrupt the main session;
       // record non-abort failures for `/suggestions status` inspection.
       if (!controller.signal.aborted && gen === this.gen) {
-        this.lastModelError = err instanceof Error ? err.message : String(err);
+        const rawErr = err instanceof Error ? err.message : String(err);
+        this.lastModelError = sanitizeAskUserText(redactHighConfidenceSecrets(rawErr).text);
       }
     } finally {
       clearTimeout(timeoutTimer);
@@ -395,9 +398,10 @@ function formatSuggestionStatus(
       ? `current session model (${ctx.model.provider}/${ctx.model.id})`
       : "current session model";
   if (cfg.enabled && lastModelError) {
+    const safeError = sanitizeAskUserText(redactHighConfidenceSecrets(lastModelError).text);
     return {
       level: "warning",
-      message: `Next-message suggestions: on · model: ${modelLabel} · skipped: ${lastModelError}`,
+      message: `Next-message suggestions: on · model: ${modelLabel} · skipped: ${safeError}`,
     };
   }
   return {

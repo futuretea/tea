@@ -11,6 +11,7 @@ import {
   type AutocompleteProvider,
   type AutocompleteSuggestions,
 } from "@earendil-works/pi-tui";
+import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import { makeCachedLinesComponent } from "../../core/subagent-render.js";
 import { formatExpandCue } from "../../core/tui/action-hint.js";
 import { renderSkillCardLines } from "../../core/tui/tool-codeblock-render.js";
@@ -364,7 +365,7 @@ export function formatSkillBulletLines(
   const safeWidth = Math.max(1, Math.floor(width));
   const names = normalizeSkillNames(skillNames);
   const label = names.length > 1 ? "Skills" : "Skill";
-  const nameLabel = names.join(", ") || "skill";
+  const nameLabel = sanitizeAskUserText(names.join(", ") || "skill") || "skill";
   const dot = theme.fg("success", "●");
   const title = theme.fg("toolTitle", label);
   const namePart = theme.fg("dim", `(${nameLabel})`);

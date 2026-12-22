@@ -107,8 +107,14 @@ export class BtwSuggestionController {
     timeoutTimer.unref?.();
     this.timeoutTimer = timeoutTimer;
 
+    const sm = ctx.sessionManager as { getSessionId?: () => string; getLeafId?: () => string | null } | undefined;
+    const sessionId = typeof sm?.getSessionId === "function" ? sm.getSessionId() : "";
+    const leafId = typeof sm?.getLeafId === "function" ? sm.getLeafId() : undefined;
+
     void this.runGeneration({
       gen,
+      sessionId,
+      leafId,
       ctx,
       model: resolved.model,
       prompt: recent.prompt,
@@ -119,12 +125,28 @@ export class BtwSuggestionController {
     });
   }
 
-  private isStillCurrent(controller: AbortController, gen: number, isStillValid: () => boolean): boolean {
-    return !controller.signal.aborted && gen === this.gen && isStillValid();
+  private isStillCurrent(
+    controller: AbortController,
+    gen: number,
+    isStillValid: () => boolean,
+    ctx?: ExtensionContext,
+    sessionId?: string,
+    leafId?: string | null,
+  ): boolean {
+    if (controller.signal.aborted || gen !== this.gen || !isStillValid()) return false;
+    if (ctx !== undefined && sessionId !== undefined) {
+      const sm = ctx.sessionManager as { getSessionId?: () => string; getLeafId?: () => string | null } | undefined;
+      const curSessionId = typeof sm?.getSessionId === "function" ? sm.getSessionId() : "";
+      const curLeafId = typeof sm?.getLeafId === "function" ? sm.getLeafId() : undefined;
+      if (curSessionId !== sessionId || curLeafId !== leafId) return false;
+    }
+    return true;
   }
 
   private async runGeneration(input: {
     readonly gen: number;
+    readonly sessionId: string;
+    readonly leafId: string | null | undefined;
     readonly ctx: ExtensionContext;
     readonly model: NonNullable<ExtensionContext["model"]>;
     readonly prompt: string;
@@ -133,7 +155,7 @@ export class BtwSuggestionController {
     readonly controller: AbortController;
     readonly timeoutTimer: ReturnType<typeof setTimeout>;
   }): Promise<void> {
-    const { gen, ctx, model, prompt, latestUserText, isStillValid, controller, timeoutTimer } = input;
+    const { gen, sessionId, leafId, ctx, model, prompt, latestUserText, isStillValid, controller, timeoutTimer } = input;
     try {
       const stream = ctx.modelRegistry.streamSimple(
         model,
@@ -141,7 +163,7 @@ export class BtwSuggestionController {
         buildPromptSuggestionStreamOptions(model, controller.signal),
       );
       const message = await stream.result();
-      if (!this.isStillCurrent(controller, gen, isStillValid)) return;
+      if (!this.isStillCurrent(controller, gen, isStillValid, ctx, sessionId, leafId)) return;
       if (!this.readConfig(ctx.cwd).enabled) return;
 
       recordSubagentUsage(

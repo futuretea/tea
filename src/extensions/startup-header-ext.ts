@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
 import { resolveMountedAgents } from "../core/agent-cards.js";
+import { sanitizeAskUserText } from "../core/ask-user/schema.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { resolveTeaHome } from "../core/config-layers.js";
 import { type FooterThemeAdapter, type FooterThemeColor, truncateAnsiToWidth } from "../core/tui-footer.js";
@@ -70,7 +71,8 @@ function shortenCwd(cwd: string, homeDir: string | undefined): string {
 }
 
 function formatWorkspaceSummary(snapshot: StartupHeaderSnapshot, theme: FooterThemeAdapter): string {
-  const parts: string[] = [theme.fg("text", shortenCwd(snapshot.cwd, snapshot.homeDir))];
+  const safeCwd = sanitizeAskUserText(shortenCwd(snapshot.cwd, snapshot.homeDir));
+  const parts: string[] = [theme.fg("text", safeCwd)];
   if (snapshot.agentCount > 0) {
     parts.push(theme.fg("dim", `${snapshot.agentCount} ${snapshot.agentCount === 1 ? "agent" : "agents"}`));
   }
@@ -108,7 +110,8 @@ export function renderTeaStartupHeaderLines(
   theme: FooterThemeAdapter,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
-  const versionTag = theme.fg("dim", `v${snapshot.version}`);
+  const safeVersion = sanitizeAskUserText(snapshot.version) || "dev";
+  const versionTag = theme.fg("dim", `v${safeVersion}`);
   const workspaceLine = formatWorkspaceSummary(snapshot, theme);
 
   if (safeWidth < WORDMARK_MIN_WIDTH) {

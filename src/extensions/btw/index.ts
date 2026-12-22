@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import {
   type BtwSideSession,
   type BtwThreadMode,
@@ -6,6 +7,7 @@ import {
   formatBtwHandoffThread,
 } from "../../core/btw/side-session.js";
 import { resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers.js";
+import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
 import { SessionModelRuntimeCache } from "../../core/subagent/usage-bridge.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
@@ -15,6 +17,11 @@ import { type BtwDrawerSize, type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOve
 import { BtwSuggestionController } from "./suggestion.js";
 
 const BTW_DOCK_WIDGET_KEY = "tea-btw-dock";
+
+function formatBtwErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return sanitizeAskUserText(redactHighConfidenceSecrets(raw).text);
+}
 
 interface UiWithDrawer {
   custom?: <T>(
@@ -217,7 +224,7 @@ function createSideSessionPromise(
     mainLeafId,
     onEvent: (ev) => handleBtwStreamEvent(ctrl, ctx, gen, ev),
     onUsage: (record) => {
-      if (typeof pi.appendUsage !== "function") return;
+      if (ctrl.sessionGen !== gen || typeof pi.appendUsage !== "function") return;
       try {
         pi.appendUsage(record);
       } catch (err) {
@@ -286,7 +293,7 @@ function submitQuestionInBackground(
   }).catch((err) => {
     if (ctrl.pendingQuestion === pending) ctrl.pendingQuestion = null;
     if (err instanceof BtwSessionSupersededError) return;
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = formatBtwErrorMessage(err);
     if (ctrl.overlay) ctrl.overlay.pushStreamEvent({ kind: "error", text: msg });
     else ctx.ui.notify(msg, "error");
   }).finally(() => {
@@ -388,7 +395,7 @@ function mountDrawerCustomUi(
         ctrl.mounted = false;
       }
       syncMinimizedDockWidget(ctrl);
-      ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+      ctx.ui.notify(formatBtwErrorMessage(err), "error");
     });
 }
 
@@ -445,7 +452,7 @@ async function handleBtwAskStyleCommand(
   } else if (needsSessionModeReset(ctrl, mode, forceFresh)) {
     void ensureSideSession(ctrl, pi, ctx, env, mode, forceFresh).catch((err) => {
       if (err instanceof BtwSessionSupersededError) return;
-      ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+      ctx.ui.notify(formatBtwErrorMessage(err), "error");
     });
   }
 }
@@ -467,7 +474,7 @@ async function handleBtwHandoff(ctrl: BtwController, pi: ExtensionAPI, ctx: Exte
     try {
       payload = await session.summarize();
     } catch (err) {
-      if (ctrl.session === session) ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+      if (ctrl.session === session) ctx.ui.notify(formatBtwErrorMessage(err), "error");
       return;
     }
     if (ctrl.session !== session) return;
@@ -566,6 +573,10 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
     disposeAll(ctrl);
     ctrl.activeCtx = ctx;
     ctrl.runtimeCache.warm(resolveTeaHome(env));
+  });
+  pi.on("session_tree", (_event, ctx) => {
+    disposeAll(ctrl);
+    ctrl.activeCtx = ctx;
   });
   pi.on("session_shutdown", () => disposeAll(ctrl));
 

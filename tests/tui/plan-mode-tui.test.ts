@@ -439,6 +439,18 @@ describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache st
 
     await h.commands.get("plan")!.handler("export .env", ctx);
     expect(existsSync(join(repo, ".env"))).toBe(false);
+    expect(h.notifications.at(-1)?.level).toBe("warning");
+    expect(h.notifications.at(-1)?.message).toMatch(/protected/i);
+
+    // /plan export refuses to overwrite workflow state files (run.json)
+    const wfRunDir = join(repo, ".tea-workflow", "runs", "r1");
+    mkdirSync(wfRunDir, { recursive: true });
+    const wfRunJson = join(wfRunDir, "run.json");
+    writeFileSync(wfRunJson, JSON.stringify({ schema: "twl.run.v1", run_id: "r1" }), "utf8");
+    await h.commands.get("plan")!.handler("export .tea-workflow/runs/r1/run.json", ctx);
+    expect(h.notifications.at(-1)?.level).toBe("warning");
+    expect(h.notifications.at(-1)?.message).toMatch(/workflow/i);
+    expect(JSON.parse(readFileSync(wfRunJson, "utf8")).run_id).toBe("r1");
 
     const linkDest = join(repo, "plan-link.md");
     symlinkSync(join(repo, "target.md"), linkDest);
@@ -499,6 +511,41 @@ describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache st
       content: "/readonly off",
       options: { deliverAs: "followUp" },
     });
+
+    // 5b. User message during reviewing transitions reviewing -> planning and clears armed pendingReview;
+    //     session_compact with emptied context causes next before_agent_start to re-emit tea-plan-notice
+    h.branchEntries = [...planBranch];
+    await h.emit("session_tree", { type: "session_tree" }, ctx);
+    expect(readSessionPlanState(ctx).phase).toBe("planning");
+    const armedSub = await h.tools.get("plan_submit")!.execute("call-rev-check", { summary: "Rev check" }, undefined, undefined, ctx);
+    expect(armedSub.isError).toBeUndefined();
+    expect(readSessionPlanState(ctx).phase).toBe("reviewing");
+    const customCountBeforeUserRevise = h.customCalls.length;
+    const makeEdgeBas = (prompt: string) =>
+      ({
+        type: "before_agent_start",
+        messageType: "user",
+        prompt,
+        systemPrompt: "BASE",
+        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [] },
+      }) as unknown as BeforeAgentStartEvent;
+    const basUserRevise = (await h.emit("before_agent_start", makeEdgeBas("Please revise section 2"), ctx)).filter(Boolean) as Array<{
+      message?: { customType?: string; details?: unknown };
+    }>;
+    expect(readSessionPlanState(ctx).phase).toBe("planning");
+    const reviseNotice = basUserRevise.find((r) => r.message?.customType === PLAN_NOTICE_MESSAGE_TYPE)?.message;
+    expect(reviseNotice).toBeDefined();
+    await h.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx);
+    expect(h.customCalls.length).toBe(customCountBeforeUserRevise);
+
+    // Compacting away prior tea-plan-notice entries re-emits notice on next before_agent_start
+    const planStateOnly = h.branchEntries.filter((e) => e.customType !== PLAN_NOTICE_MESSAGE_TYPE);
+    h.branchEntries = planStateOnly;
+    await h.emit("session_compact", { type: "session_compact" }, ctx);
+    const basAfterCompact = (await h.emit("before_agent_start", makeEdgeBas("continue after compact"), ctx)).filter(Boolean) as Array<{
+      message?: { customType?: string };
+    }>;
+    expect(basAfterCompact.some((r) => r.message?.customType === PLAN_NOTICE_MESSAGE_TYPE)).toBe(true);
 
     // 6. bundledExtensions.plan: false disables /plan, plan_submit, and plan readonly even on a branch with tea-plan-state
     writeFileSync(

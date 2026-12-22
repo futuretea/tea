@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import { resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers.js";
 import {
   checkAndAutoUpdateTea,
@@ -7,15 +8,18 @@ import {
   readAutoUpdateState,
   readInstalledTeaVersion,
 } from "../../core/config/auto-update.js";
+import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import { isInteractiveTuiMode } from "./branch-state.js";
 
 const AUTO_UPDATE_USAGE = "Usage: /autoupdate [on | off | status | check]";
 
 function safeNotify(ctx: ExtensionContext, msg: string, level: "info" | "warning" | "error" = "info"): boolean {
   try {
-    ctx.ui?.notify?.(msg, level);
+    const safeMsg = sanitizeAskUserText(redactHighConfidenceSecrets(msg).text);
+    ctx.ui?.notify?.(safeMsg, level);
     return true;
-  } catch {
+  } catch (err) {
+    void err;
     return false;
   }
 }

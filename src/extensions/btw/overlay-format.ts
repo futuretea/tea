@@ -6,6 +6,12 @@ import type { TeaTurnTimingData } from "../working-status-ext.js";
 
 const BRACKETED_PASTE_START = "\x1b[200~";
 const BRACKETED_PASTE_END = "\x1b[201~";
+const UNSAFE_BTW_CTRL_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+const UNSAFE_BTW_MULTILINE_CTRL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+
+export function sanitizeBtwMultilineText(text: string): string {
+  return stripTerminalSequences(text).replace(/\r\n?/g, "\n").replace(UNSAFE_BTW_MULTILINE_CTRL_RE, "");
+}
 
 export interface BtwOverlayTheme {
   fg(color: string, text: string): string;
@@ -82,7 +88,7 @@ export function extractInsertableText(data: string): string | null {
   } else if (raw.startsWith("\x1b")) {
     return null;
   }
-  const normalized = raw.replace(/\r\n|\r|\n/g, " ").replace(/[\x00-\x1f\x7f]/g, "");
+  const normalized = raw.replace(/\r\n|\r|\n/g, " ").replace(UNSAFE_BTW_CTRL_RE, "");
   return normalized.length > 0 ? normalized : null;
 }
 
@@ -107,7 +113,8 @@ function buildOverlayMarkdownTheme(theme: BtwOverlayTheme): MarkdownTheme {
 
 export function renderMarkdownLines(text: string, width: number, theme: BtwOverlayTheme, streaming: boolean): string[] {
   const safeWidth = Math.max(4, width - (streaming ? 1 : 0));
-  const md = new Markdown(text, 1, 0, buildOverlayMarkdownTheme(theme), {
+  const cleanText = sanitizeBtwMultilineText(text);
+  const md = new Markdown(cleanText, 1, 0, buildOverlayMarkdownTheme(theme), {
     color: (t) => theme.fg("text", t),
   });
   const out = [...md.render(safeWidth)];

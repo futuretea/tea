@@ -1,5 +1,7 @@
 import { CURSOR_MARKER } from "@earendil-works/pi-tui";
+import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import type { BtwExchange, BtwStreamEvent, BtwThreadMode } from "../../core/btw/side-session.js";
+import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
 import { wrapPlainLineToWidth as wrapPlainLine } from "../prompt-editor-ext.js";
@@ -22,6 +24,7 @@ import {
   overlayTitle,
   renderMarkdownLines,
   renderUserLines,
+  sanitizeBtwMultilineText,
   sliceDraftAroundCursor,
 } from "./overlay-format.js";
 
@@ -229,12 +232,13 @@ export class TeaBtwOverlay {
   private renderSingleBlock(block: BtwBlock, innerWidth: number, prevKind: BtwBlock["kind"] | null, now: number): string[] {
     if (block.kind === "user") return renderUserLines(block.text, innerWidth, this.theme, prevKind !== null, block.startedAt);
     if (block.kind === "thinking") {
-      const line = formatCompactThinkingLine(block.text, {
+      const cleanThinking = sanitizeBtwMultilineText(block.text);
+      const formatted = formatCompactThinkingLine(cleanThinking, {
         isStreaming: block.streaming,
         durationMs: (block.endedAt ?? now) - block.startedAt,
         availableWidth: Math.max(20, innerWidth - 1),
       });
-      return [` ${this.theme.fg("dim", line)}`];
+      return formatted.split("\n").map((row) => ` ${this.theme.fg("dim", row)}`);
     }
     if (block.kind === "tool") {
       const groups = this.tracker.getLeaderGroups(block.toolCallId);
@@ -246,7 +250,8 @@ export class TeaBtwOverlay {
     }
     if (block.kind === "assistant") return renderMarkdownLines(block.text, innerWidth, this.theme, block.streaming);
     if (block.kind === "error") {
-      const lines = `● Error: ${block.text}`.replace(/\t/g, "    ").split(/\r\n?|\n/);
+      const safeErr = sanitizeBtwMultilineText(redactHighConfidenceSecrets(block.text).text);
+      const lines = `● Error: ${safeErr}`.replace(/\t/g, "    ").split("\n");
       return lines.flatMap((line) => wrapPlainLine(line, innerWidth - 2)).map((line) => ` ${this.theme.fg("error", line)}`);
     }
     return formatTurnTimingLines(block.data, innerWidth, this.theme, { minimal: true });
@@ -383,7 +388,7 @@ export class TeaBtwOverlay {
       : [`Ctrl+\` main · Shift+Tab ${sizeLabel} · `, "Ctrl+` main · ", ""];
     const action = hints.map((hint) => `${hint}${escape}${scrollTag}`)
       .find((hint) => measureVisibleWidth(hint) <= budget) ?? escape;
-    const meta = this.cb.getMetaLabel();
+    const meta = sanitizeAskUserText(this.cb.getMetaLabel());
     const showMeta = meta && measureVisibleWidth(meta) + 2 + measureVisibleWidth(action) <= budget;
     const left = showMeta ? `${title}  ${this.theme.fg("dim", meta)}` : title;
     return alignRowWithDroppableHint(left, this.theme.fg("dim", `${action} `), width);

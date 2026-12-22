@@ -4,7 +4,13 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, getKeybindings, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as autoUpdateCore from "../../src/core/config/auto-update.js";
+import { PROMPT_SUGGESTION_TIMEOUT_MS } from "../../src/core/suggestion/prompt-suggestion.js";
+import { registerEffortExtension } from "../../src/extensions/effort-ext.js";
 import { TeaPromptEditor, registerPromptEditorExtension } from "../../src/extensions/prompt-editor-ext.js";
+import { registerAutoUpdateExtension } from "../../src/extensions/session/auto-update-ext.js";
+import { formatSkillBulletLines } from "../../src/extensions/session/skill-invocation.js";
+import { renderTeaStartupHeaderLines } from "../../src/extensions/startup-header-ext.js";
 import { ComposerHintController, formatComposerHintLines } from "../../src/extensions/tui/composer-hints.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
 
@@ -34,6 +40,8 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) rmSync(dir, { recursive: true, force: true });
@@ -264,11 +272,14 @@ function makeMockCtx(opts: {
 }
 
 async function flushMicroAndMacroTasks(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  await vi.advanceTimersByTimeAsync(0);
+  await Promise.resolve();
+  await Promise.resolve();
 }
 
 describe("PromptSuggestionController lifecycle and /suggestions command", () => {
   it("generates suggestion on settled user turn with thinking off, records usage, and supports Tab accept", async () => {
+    vi.useFakeTimers();
     const teaHome = makeTempDir("tea-sug-ext-home-");
     const cwd = makeTempDir("tea-sug-ext-cwd-");
     const env = { TEA_HOME: teaHome };
@@ -320,6 +331,7 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
   });
 
   it("skips non-user turns, aborted turns, pending messages, and aborts in-flight generation on new input", async () => {
+    vi.useFakeTimers();
     const teaHome = makeTempDir("tea-sug-skip-home-");
     const cwd = makeTempDir("tea-sug-skip-cwd-");
     const env = { TEA_HOME: teaHome };
@@ -349,6 +361,22 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     await flushMicroAndMacroTasks();
     expect(streamSpy).not.toHaveBeenCalled();
 
+    // Pending messages at agent_settled skip generation
+    mock.setPending(true);
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).not.toHaveBeenCalled();
+
+    // Pending messages enqueued by a later agent_settled listener during the 0ms defer window skip generation
+    mock.setPending(false);
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    mock.setPending(true);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).not.toHaveBeenCalled();
+    mock.setPending(false);
+
     // Start valid generation, then cancel mid-flight via input
     harness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, mock.ctx);
     harness.emit("agent_settled", { aborted: false }, mock.ctx);
@@ -371,6 +399,7 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
   });
 
   it("persists /suggestions off and on to tea.local.json and fails closed on unresolved configured model", async () => {
+    vi.useFakeTimers();
     const teaHome = makeTempDir("tea-sug-cmd-home-");
     const cwd = makeTempDir("tea-sug-cmd-cwd-");
     const env = { TEA_HOME: teaHome };
@@ -410,6 +439,7 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
   });
 
   it("skips non-TUI, unmounted editor, and ui_prompt_start, and prevents stale usage writes on session_tree/shutdown", async () => {
+    vi.useFakeTimers();
     const teaHome = makeTempDir("tea-sug-guard-home-");
     const cwd = makeTempDir("tea-sug-guard-cwd-");
     const env = { TEA_HOME: teaHome };
@@ -433,6 +463,18 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     occupiedHarness.emit("agent_settled", { aborted: false }, occupiedMock.ctx);
     await flushMicroAndMacroTasks();
     expect(occupiedSpy).not.toHaveBeenCalled();
+
+    // Active UI prompt before agent_settled skips LLM calls
+    const promptSpy = vi.fn();
+    const promptMock = makeMockCtx({ cwd, streamSimple: promptSpy });
+    const promptHarness = createExtensionHarness(env);
+    promptHarness.emit("session_start", {}, promptMock.ctx);
+    promptHarness.emit("ui_prompt_start", {}, promptMock.ctx);
+    promptHarness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, promptMock.ctx);
+    promptHarness.emit("agent_settled", { aborted: false }, promptMock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(promptSpy).not.toHaveBeenCalled();
+    promptHarness.emit("ui_prompt_end", {}, promptMock.ctx);
 
     // Mid-flight session_tree aborts and does NOT append stale usage
     let resolveLate!: (value: unknown) => void;
@@ -470,6 +512,7 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
   });
 
   it("passes non-disabled session skills to main-session prompt suggestions, rejects disabled/unlisted /skill: outputs, and accepts valid /skill: via Tab", async () => {
+    vi.useFakeTimers();
     const teaHome = makeTempDir("tea-sug-skills-home-");
     const cwd = makeTempDir("tea-sug-skills-cwd-");
     const env = { TEA_HOME: teaHome };
@@ -525,5 +568,193 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     await flushMicroAndMacroTasks();
     editor.handleInput("\t");
     expect(editor.getText()).toBe("/skill:review-code check auth.ts");
+  });
+
+  it("redacts/sanitizes streamSimple errors in /suggestions status and aborts hung requests on PROMPT_SUGGESTION_TIMEOUT_MS", async () => {
+    vi.useFakeTimers();
+    const teaHome = makeTempDir("tea-sug-err-home-");
+    const cwd = makeTempDir("tea-sug-err-cwd-");
+    const env = { TEA_HOME: teaHome };
+    const secret = `sk-ant-api03-${"E".repeat(32)}`;
+
+    // 1. Non-abort streamSimple error is sanitized & secret-redacted in /suggestions status
+    const errMock = makeMockCtx({
+      cwd,
+      streamSimple: () => ({
+        result: async () => {
+          throw new Error(`upstream fail ${secret}\x1b]0;pwn\x07\u202e`);
+        },
+      }),
+    });
+    const errHarness = createExtensionHarness(env);
+    errHarness.emit("session_start", {}, errMock.ctx);
+    errHarness.emit("before_agent_start", { messageType: "user", prompt: "Check build" }, errMock.ctx);
+    errHarness.emit("agent_settled", { aborted: false }, errMock.ctx);
+    await flushMicroAndMacroTasks();
+    await errHarness.runCommand("suggestions", "status", errMock.ctx);
+    const statusNote = errMock.notifications.at(-1)!;
+    expect(statusNote.level).toBe("warning");
+    expect(statusNote.message).not.toContain(secret);
+    expect(statusNote.message).toContain("[REDACTED:");
+    expect(statusNote.message).not.toContain("\x1b]");
+    expect(statusNote.message).not.toMatch(/[\u202a-\u202e]/);
+
+    // 2. Hung streamSimple aborts after PROMPT_SUGGESTION_TIMEOUT_MS
+    let timeoutSignal: AbortSignal | undefined;
+    const hungMock = makeMockCtx({
+      cwd,
+      streamSimple: (_m, _ctx, opts) => {
+        timeoutSignal = opts.signal;
+        return {
+          result: () =>
+            new Promise((_res, rej) => {
+              opts.signal?.addEventListener("abort", () => rej(new Error("aborted")), { once: true });
+            }),
+        };
+      },
+    });
+    const hungHarness = createExtensionHarness(env);
+    hungHarness.emit("session_start", {}, hungMock.ctx);
+    hungHarness.emit("before_agent_start", { messageType: "user", prompt: "Check build" }, hungMock.ctx);
+    hungHarness.emit("agent_settled", { aborted: false }, hungMock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(timeoutSignal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(PROMPT_SUGGESTION_TIMEOUT_MS);
+    expect(timeoutSignal?.aborted).toBe(true);
+  });
+});
+
+describe("Subdomain 5 extension lifecycles and terminal sanitization", () => {
+  it("runs auto-update-ext session_start only once per teaHome in TUI, skips RPC/disabled, handles /autoupdate check, and redacts errors", async () => {
+    const teaHome = makeTempDir("tea-au-ext-home-");
+    const disabledHome = makeTempDir("tea-au-ext-dis-");
+    const cwd = makeTempDir("tea-au-ext-cwd-");
+    writeFileSync(join(disabledHome, "tea.config.json"), JSON.stringify({ autoUpdate: { enabled: false } }), "utf8");
+    const secret = `sk-ant-api03-${"U".repeat(32)}`;
+
+    const checkSpy = vi.spyOn(autoUpdateCore, "checkAndAutoUpdateTea");
+    checkSpy.mockResolvedValueOnce({ status: "updated", currentVersion: "0.10.1", latestVersion: "0.10.2" });
+
+    const makeAuHarness = (env: NodeJS.ProcessEnv) => {
+      const handlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => unknown>>();
+      const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+      const pi = {
+        on(ev: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+          const list = handlers.get(ev) ?? [];
+          list.push(fn);
+          handlers.set(ev, list);
+        },
+        registerCommand(name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+          commands.set(name, def);
+        },
+      } as unknown as ExtensionAPI;
+      registerAutoUpdateExtension(pi, env);
+      return { handlers, commands };
+    };
+
+    const makeAuCtx = (mode: "tui" | "rpc") => {
+      const notices: Array<{ msg: string; level: string }> = [];
+      const ctx = {
+        cwd,
+        mode,
+        hasUI: true,
+        ui: { notify: (msg: string, level = "info") => notices.push({ msg, level }) },
+      } as unknown as ExtensionContext;
+      return { ctx, notices };
+    };
+
+    const h1 = makeAuHarness({ TEA_HOME: teaHome });
+    // 1. RPC mode skips without consuming the once-per-teaHome slot
+    const rpc = makeAuCtx("rpc");
+    for (const fn of h1.handlers.get("session_start") ?? []) fn({}, rpc.ctx);
+    expect(checkSpy).not.toHaveBeenCalled();
+
+    // 2. First TUI session_start triggers background check once and notifies on updated
+    const tui = makeAuCtx("tui");
+    for (const fn of h1.handlers.get("session_start") ?? []) fn({}, tui.ctx);
+    await vi.waitFor(() => expect(tui.notices.some((n) => n.msg.includes("Auto-updated") && n.msg.includes("0.10.2"))).toBe(true));
+    expect(checkSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Re-registering (/reload) + session_start for same teaHome does NOT re-trigger
+    const h2 = makeAuHarness({ TEA_HOME: teaHome });
+    for (const fn of h2.handlers.get("session_start") ?? []) fn({}, tui.ctx);
+    expect(checkSpy).toHaveBeenCalledTimes(1);
+
+    // 4. autoUpdate.enabled: false skips background check
+    const hDis = makeAuHarness({ TEA_HOME: disabledHome });
+    for (const fn of hDis.handlers.get("session_start") ?? []) fn({}, tui.ctx);
+    expect(checkSpy).toHaveBeenCalledTimes(1);
+
+    // 5. /autoupdate check calls with force: true and sanitizes/redacts error output; invalid subcommand warns
+    checkSpy.mockResolvedValueOnce({ status: "error", currentVersion: "0.10.1", error: `npm err ${secret}\x1b]0;bad\x07\u202e` });
+    await h1.commands.get("autoupdate")!.handler("check", tui.ctx);
+    expect(checkSpy).toHaveBeenLastCalledWith(expect.objectContaining({ force: true }));
+    const errNote = tui.notices.at(-1)!;
+    expect(errNote.level).toBe("warning");
+    expect(errNote.msg).not.toContain(secret);
+    expect(errNote.msg).toContain("[REDACTED:");
+    expect(errNote.msg).not.toContain("\x1b]");
+
+    await h1.commands.get("autoupdate")!.handler("unknown-arg", tui.ctx);
+    expect(tui.notices.at(-1)?.level).toBe("warning");
+    expect(tui.notices.at(-1)?.msg).toContain("Usage: /autoupdate");
+  });
+
+  it("sanitizes startup header, collapsed skill bullet badges, and effort-ext caught error notifications", async () => {
+    // 1. startup-header-ext sanitizes cwd and version
+    const headerLines = renderTeaStartupHeaderLines(
+      {
+        version: "0.10.1\x1b]0;ver\x07\u202e",
+        cwd: "/work/dir\x1b]52;c;YWJj\x07\n\u200fproj",
+        agentCount: 1,
+        enabledGateCount: 1,
+        frameIndex: 5,
+      },
+      100,
+      ANSI_THEME as never,
+    );
+    expect(headerLines.every((l) => !l.includes("\n"))).toBe(true);
+    expect(headerLines.join("\n")).not.toContain("\x1b]");
+    expect(headerLines.join("\n")).not.toMatch(/[\u200f\u202a-\u202e]/);
+
+    // 2. skill-invocation collapsed bullet sanitizes skill names
+    const bulletLines = formatSkillBulletLines(
+      ["review\x1b]52;c;YWJj\x07\u202e\ncode"],
+      80,
+      ANSI_THEME,
+      { expanded: false },
+    );
+    expect(bulletLines.every((l) => !l.includes("\n"))).toBe(true);
+    expect(bulletLines.join("\n")).not.toContain("\x1b]");
+    expect(bulletLines.join("\n")).not.toMatch(/[\u202a-\u202e]/);
+
+    // 3. effort-ext redacts secrets and sanitizes escapes on caught triggerMainModelFlow error
+    const secret = `sk-ant-api03-${"M".repeat(32)}`;
+    const notices: Array<{ msg: string; level: string }> = [];
+    const pi = {
+      on() {},
+      registerCommand() {},
+      getThinkingLevel: () => "medium",
+      setThinkingLevel() {},
+      setModel: async () => true,
+    } as unknown as ExtensionAPI;
+    const triggerModel = registerEffortExtension(pi, { TEA_HOME: makeTempDir("tea-effort-err-") });
+    const ctx = {
+      cwd: makeTempDir("tea-effort-cwd-"),
+      mode: "tui",
+      hasUI: true,
+      modelRegistry: {
+        getAll() {
+          throw new Error(`registry boom ${secret}\x1b]0;m\x07\u202e`);
+        },
+      },
+      ui: { notify: (msg: string, level = "info") => notices.push({ msg, level }) },
+    } as unknown as ExtensionContext;
+    expect(triggerModel(ctx)).toBe(true);
+    await vi.waitFor(() => expect(notices.length).toBeGreaterThan(0));
+    expect(notices[0]?.msg).not.toContain(secret);
+    expect(notices[0]?.msg).toContain("[REDACTED:");
+    expect(notices[0]?.msg).not.toContain("\x1b]");
+    expect(notices[0]?.msg).not.toMatch(/[\u202a-\u202e]/);
   });
 });

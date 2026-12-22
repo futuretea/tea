@@ -42,25 +42,44 @@ function makeUsage() {
   };
 }
 
-function makeAssistantStream(message: Record<string, unknown>, delayMs = 0, signal?: AbortSignal) {
+function makeAssistantStream(
+  message: Record<string, unknown>,
+  waitOrDelay: number | Promise<void> = 0,
+  signal?: AbortSignal,
+) {
   const donePromise = new Promise<Record<string, unknown>>((resolveMsg) => {
     if (signal?.aborted) {
       resolveMsg({ ...message, stopReason: "aborted", content: [{ type: "text", text: "" }] });
       return;
     }
-    if (delayMs <= 0) {
-      resolveMsg(message);
+    if (typeof waitOrDelay === "number") {
+      if (waitOrDelay <= 0) {
+        resolveMsg(message);
+        return;
+      }
+      const timer = setTimeout(() => resolveMsg(message), waitOrDelay);
+      signal?.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          resolveMsg({ ...message, stopReason: "aborted", content: [{ type: "text", text: "" }] });
+        },
+        { once: true },
+      );
       return;
     }
-    const timer = setTimeout(() => resolveMsg(message), delayMs);
+    let settled = false;
+    const finish = (msg: Record<string, unknown>) => {
+      if (settled) return;
+      settled = true;
+      resolveMsg(msg);
+    };
     signal?.addEventListener(
       "abort",
-      () => {
-        clearTimeout(timer);
-        resolveMsg({ ...message, stopReason: "aborted", content: [{ type: "text", text: "" }] });
-      },
+      () => finish({ ...message, stopReason: "aborted", content: [{ type: "text", text: "" }] }),
       { once: true },
     );
+    void waitOrDelay.then(() => finish(message));
   });
 
   return {
@@ -193,6 +212,7 @@ describe("Tea-native BTW guarded side sessions", () => {
     const { runtime, model } = await createOfflineRuntime(agentDir);
 
     let liveReadonly = false;
+    let livePlanMode: { active: true; allowPlanFileWrite: false; teaHome: string } | undefined;
     const liveGuardrails: GuardrailsConfig = {
       ...BASE_GUARDRAILS,
       protectedPaths: [{ glob: "secrets/**", sourceLayer: "shared" }],
@@ -207,7 +227,7 @@ describe("Tea-native BTW guarded side sessions", () => {
       mode: "contextual",
       guardrails: liveGuardrails,
       readonlyModeEnabled: false,
-      resolvePolicy: () => ({ guardrails: liveGuardrails, readonlyModeEnabled: liveReadonly }),
+      resolvePolicy: () => ({ guardrails: liveGuardrails, readonlyModeEnabled: liveReadonly, planMode: livePlanMode }),
       model,
       modelRuntime: runtime,
       onEvent: (ev) => {
@@ -260,6 +280,35 @@ describe("Tea-native BTW guarded side sessions", () => {
             content: [{ type: "toolCall", id: "tc-blocked-ro", name: "write", arguments: { path: "blocked-after-ro.txt", content: "v2" } }],
           });
         }
+        if (callStep === 4) {
+          return makeAssistantStream({
+            role: "assistant",
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "stop",
+            timestamp: Date.now(),
+            content: [{ type: "text", text: "Turn 2 blocked as expected." }],
+          });
+        }
+        if (callStep === 5) {
+          // Turn 3 (after /plan active with allowPlanFileWrite: false): repo write, managed plan.md write, and dynamic shell all blocked!
+          return makeAssistantStream({
+            role: "assistant",
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+            content: [
+              { type: "toolCall", id: "tc-plan-repo", name: "write", arguments: { path: "plan-blocked.txt", content: "v3" } },
+              { type: "toolCall", id: "tc-plan-md", name: "write", arguments: { path: join(agentDir, "plans", "20261222-p", "plan.md"), content: "# hijack" } },
+              { type: "toolCall", id: "tc-plan-sh", name: "bash", arguments: { command: "bash script.sh" } },
+            ],
+          });
+        }
         return makeAssistantStream({
           role: "assistant",
           api: mod.api,
@@ -268,7 +317,7 @@ describe("Tea-native BTW guarded side sessions", () => {
           usage: makeUsage(),
           stopReason: "stop",
           timestamp: Date.now(),
-          content: [{ type: "text", text: "Turn 2 blocked as expected." }],
+          content: [{ type: "text", text: "Turn 3 plan-blocked as expected." }],
         });
       },
     });
@@ -288,6 +337,19 @@ describe("Tea-native BTW guarded side sessions", () => {
       const t2 = await side.ask("Now try writing another file");
       expect(t2).toBe("Turn 2 blocked as expected.");
       expect(existsSync(join(repo, "blocked-after-ro.txt"))).toBe(false);
+
+      // Dynamically enable /plan (readonlyModeEnabled: false, planMode.active: true, allowPlanFileWrite: false)
+      writeFileSync(join(repo, "script.sh"), "echo ok\n", "utf8");
+      liveReadonly = false;
+      livePlanMode = { active: true, allowPlanFileWrite: false, teaHome: agentDir };
+      const resultsBeforePlan = toolEndResults.length;
+      const t3 = await side.ask("Try mutating under Plan mode");
+      expect(t3).toBe("Turn 3 plan-blocked as expected.");
+      expect(existsSync(join(repo, "plan-blocked.txt"))).toBe(false);
+      expect(existsSync(join(agentDir, "plans", "20261222-p", "plan.md"))).toBe(false);
+      const planResults = toolEndResults.slice(resultsBeforePlan);
+      expect(planResults).toHaveLength(3);
+      expect(planResults.every((r) => r.isError)).toBe(true);
     } finally {
       side.dispose();
     }
@@ -299,7 +361,9 @@ describe("Tea-native BTW guarded side sessions", () => {
     const { runtime, model } = await createOfflineRuntime(agentDir);
 
     const events: BtwStreamEvent[] = [];
+    const usageRecords: Array<{ kind?: string; note?: string }> = [];
     let callNum = 0;
+    let firstTurnGate = Promise.withResolvers<void>();
     const mainEntries = [
       {
         type: "message",
@@ -337,6 +401,10 @@ describe("Tea-native BTW guarded side sessions", () => {
       mainEntries,
       mainLeafId: "m2",
       onEvent: (ev) => events.push(ev),
+      onUsage: (rec) => {
+        usageRecords.push(rec as { kind?: string; note?: string });
+        if (usageRecords.length === 1) throw new Error("transient usage sink failure");
+      },
       streamFn: (m: unknown, _ctx: unknown, opts?: { signal?: AbortSignal }) => {
         const mod = m as { api: string; provider: string; id: string };
         callNum += 1;
@@ -352,7 +420,7 @@ describe("Tea-native BTW guarded side sessions", () => {
               timestamp: Date.now(),
               content: [{ type: "text", text: "Slow reply" }],
             },
-            400,
+            firstTurnGate.promise,
             opts?.signal,
           );
         }
@@ -388,8 +456,13 @@ describe("Tea-native BTW guarded side sessions", () => {
       expect(summary).toBe("Summary text");
       expect(events.length).toBe(eventCountBeforeSummarize);
 
+      // onUsage recorded kind:"btw" for ask and summarize, and swallowed the first thrown error
+      expect(usageRecords.some((r) => r.kind === "btw" && r.note === "btw:contextual")).toBe(true);
+      expect(usageRecords.some((r) => r.kind === "btw" && r.note === "btw:contextual:summarize")).toBe(true);
+
       expect(formatBtwHandoffThread(side.getExchanges())).toBe("User: Second question\nAssistant: Fresh reply");
     } finally {
+      firstTurnGate.resolve();
       side.dispose();
     }
   });

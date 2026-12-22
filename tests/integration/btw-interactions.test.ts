@@ -5,6 +5,7 @@ import { type ExtensionAPI, type ExtensionContext, ModelRuntime } from "@earendi
 import { afterEach, expect, it, vi } from "vitest";
 import * as btw from "../../src/core/btw/side-session.js";
 import { registerBtwExtension } from "../../src/extensions/btw/index.js";
+import { extractInsertableText } from "../../src/extensions/btw/overlay-format.js";
 import { TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
 import { stripAnsi } from "../../src/core/tui-footer.js";
 
@@ -64,17 +65,26 @@ async function setup(...replies: Reply[]) {
 }
 
 function setupUi(dir: string, extra?: {
+  mode?: "tui" | "print";
   model?: unknown;
   modelRegistry?: unknown;
   appendUsage?: (record: unknown) => void;
+  getBranch?: () => unknown[];
+  getLeafId?: () => string | null;
+  getSessionId?: () => string;
 }) {
+  const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
   const commands = new Map<string, { handler(args: string, ctx: ExtensionContext): Promise<void> }>();
   const shortcuts = new Map<string, { handler(ctx: ExtensionContext): void }>();
   const send = vi.fn();
   const notify = vi.fn();
   const appendUsage = extra?.appendUsage ?? vi.fn();
   const pi = {
-    on() {},
+    on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+    },
     registerCommand: commands.set.bind(commands),
     registerShortcut: shortcuts.set.bind(shortcuts),
     sendUserMessage: send,
@@ -84,14 +94,21 @@ function setupUi(dir: string, extra?: {
   let view: TeaBtwOverlay;
   let visible = false;
   let customOptions: unknown;
+  let customCalls = 0;
   const widgets = new Map<string, { placement?: string; render(width: number): string[] }>();
+  const mode = extra?.mode ?? "tui";
   const ctx = {
-    mode: "tui",
-    hasUI: true,
+    mode,
+    hasUI: mode === "tui",
     cwd: dir,
     model: extra?.model,
     modelRegistry: extra?.modelRegistry,
-    sessionManager: { getEntries: () => [] },
+    sessionManager: {
+      getEntries: () => extra?.getBranch?.() ?? [],
+      getBranch: () => extra?.getBranch?.() ?? [],
+      getLeafId: () => extra?.getLeafId?.() ?? "leaf-1",
+      getSessionId: () => extra?.getSessionId?.() ?? "sess-1",
+    },
     ui: {
       notify,
       setWidget: (key: string, content: Function | undefined, options?: { placement?: string }) => {
@@ -100,6 +117,7 @@ function setupUi(dir: string, extra?: {
         widgets.set(key, { placement: options?.placement, render: (w: number) => comp.render(w) });
       },
       custom: (factory: Function, options?: unknown) => new Promise<void>((resolve) => {
+        customCalls += 1;
         customOptions = options;
         let closed = false;
         visible = true;
@@ -110,15 +128,26 @@ function setupUi(dir: string, extra?: {
           view.dispose();
           resolve();
         });
+        cleanup.push(() => view.dispose());
         view.focused = true;
       }),
     },
   } as unknown as ExtensionContext;
   return {
-    send, notify, appendUsage, command: (name: string, question = "") => commands.get(name)!.handler(question, ctx),
-    input: (key: string) => view.handleInput(key), screen: () => stripAnsi(view.render(76).join("\n")),
+    ctx,
+    send,
+    notify,
+    appendUsage,
+    emit: (event: string, payload: Record<string, unknown> = {}) => {
+      for (const fn of handlers.get(event) ?? []) fn(payload, ctx);
+    },
+    customCalls: () => customCalls,
+    command: (name: string, question = "") => commands.get(name)!.handler(question, ctx),
+    input: (key: string) => view.handleInput(key),
+    screen: () => stripAnsi(view.render(76).join("\n")),
     lines: () => view.render(76).map(stripAnsi),
-    visible: () => visible, toggle: () => shortcuts.get("ctrl+`")!.handler(ctx),
+    visible: () => visible,
+    toggle: () => shortcuts.get("ctrl+`")!.handler(ctx),
     toggleAlias: () => shortcuts.get("alt+/")!.handler(ctx),
     customOptions: () => customOptions,
     dockBar: () => {
@@ -133,7 +162,9 @@ it.each([
   ["\x1b/", "\x1bw"], ["\x1b[47;3u", "\x1b[119;3u"], ["\x1b[27;3;47~", "\x1b[27;3;119~"],
   ["\x1b[47;67u", "\x1b[119;131u"], ["\x1b[47:63;195u", "\x1b[119:87;67:1u"],
 ])("restores focus, height toggle, and draft for shortcut %j", async (focus, size) => {
-  const ui = setupUi(process.cwd());
+  const dir = mkdtempSync(join(tmpdir(), "tea-btw-shortcut-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const ui = setupUi(dir);
   ui.toggle();
   await Promise.resolve();
   expect.soft(ui.customOptions()).toBeUndefined();
@@ -355,8 +386,10 @@ it("generates BTW next-message ghost suggestion after completed turn, accepts wi
   });
 
   const create = btw.createBtwSideSession;
+  let activeSide: btw.BtwSideSession | undefined;
   vi.spyOn(btw, "createBtwSideSession").mockImplementation(async (options) => {
     const side = await create({ ...options, model, modelRuntime: runtime, streamFn: btwStream });
+    activeSide = side;
     cleanup.push(side.dispose);
     return side;
   });
@@ -406,7 +439,9 @@ it("generates BTW next-message ghost suggestion after completed turn, accepts wi
   writeFileSync(join(dir, "tea.local.json"), JSON.stringify({ promptSuggestion: { enabled: false } }), "utf8");
   ui.input("\r");
   await vi.waitFor(() => expect(ui.screen()).toContain("Verified token expiry handling."));
-  await new Promise((r) => setTimeout(r, 20));
+  await vi.waitFor(() => expect(activeSide?.isBusy()).toBe(false));
+  await Promise.resolve();
+  await Promise.resolve();
   expect(streamSimple).toHaveBeenCalledTimes(1);
 });
 
@@ -433,8 +468,10 @@ it("fails closed when promptSuggestion.model is unresolved and aborts in-flight 
     };
   });
   const create = btw.createBtwSideSession;
+  let activeSide: btw.BtwSideSession | undefined;
   vi.spyOn(btw, "createBtwSideSession").mockImplementation(async (options) => {
     const side = await create({ ...options, model, modelRuntime: runtime, streamFn: btwStream });
+    activeSide = side;
     cleanup.push(side.dispose);
     return side;
   });
@@ -471,7 +508,9 @@ it("fails closed when promptSuggestion.model is unresolved and aborts in-flight 
   // 1. Unresolved configured model must fail closed (zero streamSimple calls)
   await ui.command("btw", "ask First question");
   await vi.waitFor(() => expect(ui.screen()).toContain("Answer."));
-  await new Promise((r) => setTimeout(r, 20));
+  await vi.waitFor(() => expect(activeSide?.isBusy()).toBe(false));
+  await Promise.resolve();
+  await Promise.resolve();
   expect(streamSimple).not.toHaveBeenCalled();
 
   // 2. Remove override; typing while suggestion is in-flight aborts it and skips stale usage
@@ -483,6 +522,157 @@ it("fails closed when promptSuggestion.model is unresolved and aborts in-flight 
   ui.input("x");
   expect(capturedSignal?.aborted).toBe(true);
   gate.resolve();
-  await new Promise((r) => setTimeout(r, 20));
+  await Promise.resolve();
+  await Promise.resolve();
   expect(appendUsage).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "prompt-suggestion" }));
+});
+
+it("propagates Plan mode readLivePolicy, cleans up on session_tree/session_shutdown/superseded init, guards cross-branch usage, and handles non-TUI fallback", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tea-btw-lifecycle-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. readLivePolicy passes strict planMode when tea-plan-state is planning, and session_tree disposes + blocks stale onUsage & BtwSuggestionController usage
+  let leafId = "leaf-branch-a";
+  let capturedPolicy: btw.BtwGuardPolicy | undefined;
+  let capturedOnUsage: ((rec: unknown) => void) | undefined;
+  let disposedCount = 0;
+  const initGate = Promise.withResolvers<void>();
+  const sugGate = Promise.withResolvers<void>();
+  const streamSimple = vi.fn((_m: unknown, _ctx: unknown, _opts: { signal?: AbortSignal }) => ({
+    result: async () => {
+      await sugGate.promise;
+      return {
+        role: "assistant",
+        content: [{ type: "text", text: "Late branch suggestion" }],
+        stopReason: "stop",
+        usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      };
+    },
+  }));
+  const fakeModel = { provider: "openai", id: "gpt-5", reasoning: false };
+  const appendUsage = vi.fn();
+
+  let callIdx = 0;
+  vi.spyOn(btw, "createBtwSideSession").mockImplementation(async (options) => {
+    callIdx += 1;
+    capturedPolicy = options.resolvePolicy?.();
+    capturedOnUsage = options.onUsage as ((rec: unknown) => void) | undefined;
+    if (callIdx === 1) {
+      await initGate.promise;
+    }
+    const handle: btw.BtwSideSession = {
+      mode: options.mode,
+      modelId: "gpt-5",
+      thinkingLevel: "off",
+      async ask(q: string) {
+        options.onEvent?.({ kind: "user", text: q });
+        options.onEvent?.({ kind: "text_delta", text: `Reply: ${q}` });
+        options.onEvent?.({ kind: "agent_end", durationMs: 5, outcome: "completed" });
+        return `Reply: ${q}`;
+      },
+      async abort() {},
+      async summarize() { return "sum"; },
+      getExchanges: () => [{ user: "q", assistant: "Reply: q" }],
+      getActiveToolNames: () => ["read"],
+      isBusy: () => false,
+      dispose: () => { disposedCount += 1; },
+    };
+    return handle;
+  });
+
+  const ui = setupUi(dir, {
+    model: fakeModel,
+    appendUsage,
+    getBranch: () => [{ type: "custom", customType: "tea-plan-state", data: { phase: "planning", planId: "20261222-plan", revision: 1 } }],
+    getLeafId: () => leafId,
+    modelRegistry: { getAll: () => [fakeModel], hasConfiguredAuth: () => true, streamSimple },
+  });
+
+  // Start init #1, then fire session_tree before init #1 resolves -> superseded session MUST be disposed cleanly
+  await ui.command("btw", "slow init question");
+  expect(capturedPolicy?.planMode).toEqual({ active: true, allowPlanFileWrite: false, teaHome: dir });
+  ui.emit("session_tree");
+  initGate.resolve();
+  await vi.waitFor(() => expect(disposedCount).toBe(1));
+  expect(ui.visible()).toBe(false);
+  expect(ui.dockBar()).toBeUndefined();
+
+  // Stale onUsage from superseded gen #1 is dropped
+  capturedOnUsage?.({ kind: "btw", note: "stale" });
+  expect(appendUsage).not.toHaveBeenCalled();
+
+  // Turn #2 completes and starts BTW suggestion; leafId changes before suggestion resolves -> stale suggestion usage is dropped!
+  await ui.command("btw", "second turn");
+  await vi.waitFor(() => expect(streamSimple).toHaveBeenCalledTimes(1));
+  leafId = "leaf-branch-b";
+  sugGate.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(appendUsage).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "prompt-suggestion" }));
+
+  // session_shutdown disposes session and clears dock
+  ui.input("\x1b/");
+  expect(ui.dockBar()).toBeDefined();
+  ui.emit("session_shutdown");
+  expect(disposedCount).toBe(2);
+  expect(ui.dockBar()).toBeUndefined();
+
+  // 2. Non-TUI (/btw in print mode): empty warns, inline answers without mounting ui.custom
+  const printUi = setupUi(dir, { mode: "print" });
+  await printUi.command("btw", "");
+  expect(printUi.notify).toHaveBeenLastCalledWith(expect.stringMatching(/inline/i), "warning");
+  expect(printUi.customCalls()).toBe(0);
+
+  await printUi.command("btw", "quick non-tui check");
+  expect(printUi.notify).toHaveBeenLastCalledWith("Reply: quick non-tui check", "info");
+  expect(printUi.customCalls()).toBe(0);
+});
+
+it("sanitizes terminal escapes/BiDi, splits streaming thinking rows, redacts error secrets, and filters C1/BiDi paste in TeaBtwOverlay", () => {
+  const secret = `sk-ant-api03-${"S".repeat(32)}`;
+  const view = new TeaBtwOverlay(
+    { terminal: { rows: 30 }, requestRender() {} },
+    { fg: (_c, s) => s, bold: (s) => s },
+    "contextual",
+    {
+      onSubmit() {},
+      onAbortOrClose() {},
+      onUnfocus() {},
+      onToggleSize() {},
+      getSizeMode: () => "expanded",
+      getMetaLabel: () => "gpt-5\x1b]0;hdr\x07\u202e · high",
+      isBusy: () => false,
+    },
+  );
+  cleanup.push(() => view.dispose());
+
+  // 1. Streaming multiline thinking splits into individual rows BEFORE text_delta settles it (zero embedded \n, strips OSC/BiDi)
+  view.pushStreamEvent({ kind: "thinking_delta", text: "Step 1\x1b]52;c;YWJj\x07\nStep 2\u202e\nStep 3" });
+  const streamingRows = view.render(80);
+  expect(streamingRows.every((row) => !row.includes("\n") && !row.includes("\r"))).toBe(true);
+  expect(streamingRows.some((row) => row.includes("○ Thinking"))).toBe(true);
+  expect(streamingRows.some((row) => row.includes("│ Step 1"))).toBe(true);
+  expect(streamingRows.some((row) => row.includes("│ Step 3"))).toBe(true);
+  const streamingJoined = streamingRows.join("\n");
+  expect(streamingJoined).not.toContain("\x1b]52;");
+  expect(streamingJoined).not.toMatch(/[\u202a-\u202e]/);
+
+  // 2. Assistant Markdown strips OSC 52, CSI, 8-bit C1 CSI (\x9b), and BiDi
+  view.pushStreamEvent({ kind: "text_delta", text: "Reply \x1b]52;c;ZGF0YQ==\x07 \x1b[31mred\x1b[0m \x9b2J \u202eevil" });
+  // 3. Error block redacts secrets and strips escape sequences
+  view.pushStreamEvent({ kind: "error", text: `Auth failed ${secret}\x1b]0;err\x07\u200f` });
+
+  const renderedRows = view.render(80);
+  // Every rendered element must be a single terminal row (no embedded newlines!)
+  expect(renderedRows.every((row) => !row.includes("\n") && !row.includes("\r"))).toBe(true);
+  const joined = renderedRows.join("\n");
+  expect(joined).not.toContain("\x1b]52;");
+  expect(joined).not.toContain("\x1b]0;");
+  expect(joined).not.toContain("\x9b2J");
+  expect(joined).not.toMatch(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
+  expect(joined).not.toContain(secret);
+  expect(joined).toContain("[REDACTED:");
+
+  // 4. Bracketed paste strips C1 controls (\x9b/\x9d) and BiDi marks/overrides
+  expect(extractInsertableText("\x1b[200~hello\x9b2J\u202e\u061cworld\x1b[201~")).toBe("hello2Jworld");
 });

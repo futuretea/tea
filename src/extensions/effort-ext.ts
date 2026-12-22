@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { sanitizeAskUserText } from "../core/ask-user/schema.js";
 import { resolveTeaHome } from "../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import {
@@ -7,6 +8,7 @@ import {
   readPersistedPiDefaults,
 } from "../core/config/default-model-store.js";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-schema.js";
+import { redactHighConfidenceSecrets } from "../core/guardrails.js";
 import type { PickerModelItem } from "../core/tui/model-picker-state.js";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
 import {
@@ -47,9 +49,11 @@ function isKnownEffort(value: string): value is SubagentEffort {
 
 function safeNotify(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error" = "info"): boolean {
   try {
-    (ctx.ui as SelectUiLike | undefined)?.notify?.(message, level);
+    const safeMessage = sanitizeAskUserText(redactHighConfidenceSecrets(message).text);
+    (ctx.ui as SelectUiLike | undefined)?.notify?.(safeMessage, level);
     return true;
-  } catch {
+  } catch (err) {
+    void err;
     return false;
   }
 }
