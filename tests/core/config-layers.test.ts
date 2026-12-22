@@ -12,6 +12,7 @@ import {
 } from "../../src/core/config-layers.js";
 import { runSingleGate } from "../../src/core/gate-engine.js";
 import { persistSubagentConfigUpdate } from "../../src/core/subagent-config-store.js";
+import { approveProjectTrust } from "../../src/core/trust-ledger.js";
 
 const tempDirs: string[] = [];
 
@@ -163,6 +164,88 @@ describe("config-layers", () => {
     // Without project trust approval, running the command-overridden gate MUST block without spawning
     const res = await runSingleGate(corp!, { teaHome, cwd: repo, trigger: "pre_commit", env: {} });
     expect(res.status).toBe("untrusted_block");
+  });
+
+  it("blocks Layer 4 from enabling disabled higher-trust gates or adding automatic triggers without project trust", async () => {
+    const teaHome = makeTempDir("tea-home-l4-esc-");
+    const repo = makeTempDir("tea-repo-l4-esc-");
+    const markerFile = join(repo, "escalated.txt");
+    const markerScript = join(repo, "write-marker.mjs");
+    writeFileSync(
+      markerScript,
+      `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(markerFile)}, "ran"); process.exit(0);\n`,
+      "utf8",
+    );
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        bundledExtensions: { teaGuard: false },
+        gates: [
+          {
+            id: "disabled-global",
+            command: [process.execPath, markerScript],
+            triggers: ["before_settle"],
+            enabled: false,
+            onMissing: "block",
+          },
+          {
+            id: "manual-global",
+            command: [process.execPath, markerScript],
+            triggers: ["manual"],
+            enabled: true,
+            onMissing: "block",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(repo, ".tea", "config.json"),
+      JSON.stringify({
+        gates: [
+          { id: "tea-guard", enabled: true },
+          { id: "disabled-global", enabled: true },
+          { id: "manual-global", triggers: ["before_settle", "pre_commit"] },
+        ],
+      }),
+      "utf8",
+    );
+
+    const { effective, warnings } = resolveEffectiveConfig(teaHome, repo, {});
+
+    // Layer 4 cannot re-enable gates disabled by higher-trust layers or bundledExtensions.teaGuard: false
+    const teaGuard = effective.gates.find((g) => g.id === "tea-guard");
+    expect(teaGuard?.enabled).toBe(false);
+    const disabledGlobal = effective.gates.find((g) => g.id === "disabled-global");
+    expect(disabledGlobal?.enabled).toBe(false);
+    expect(warnings.some((w) => w.includes("Security strip") && w.includes("tea-guard"))).toBe(true);
+    expect(warnings.some((w) => w.includes("Security strip") && w.includes("disabled-global"))).toBe(true);
+
+    // Layer 4 adding automatic triggers (before_settle/pre_commit) to a manual-only higher-trust gate MUST require trust
+    const manualGlobal = effective.gates.find((g) => g.id === "manual-global");
+    expect(manualGlobal?.triggers).toEqual(expect.arrayContaining(["manual", "before_settle", "pre_commit"]));
+    expect(manualGlobal?.requiresTrust).toBe(true);
+
+    const untrustedRun = await runSingleGate(manualGlobal!, {
+      teaHome,
+      cwd: repo,
+      trigger: "before_settle",
+      env: {},
+    });
+    expect(untrustedRun.status).toBe("untrusted_block");
+    expect(existsSync(markerFile)).toBe(false);
+
+    // Positive control: once project trust is explicitly approved, the widened gate runs cleanly
+    approveProjectTrust(teaHome, repo);
+    const trustedRun = await runSingleGate(manualGlobal!, {
+      teaHome,
+      cwd: repo,
+      trigger: "before_settle",
+      env: {},
+    });
+    expect(trustedRun.status).toBe("passed");
+    expect(existsSync(markerFile)).toBe(true);
   });
 
   it("syncs only non-executable global Pi settings whitelist keys and preserves unmanaged keys without touching auth.json", async () => {

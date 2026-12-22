@@ -426,11 +426,11 @@ function mergeExistingProjectGate(
   normalized: NonNullable<ReturnType<typeof normalizeGateEntry>>,
   warnings: string[],
 ): void {
-  // Monotonic gates: project layer cannot disable, weaken onMissing, drop triggers, or silently swap command without Trust
+  // Monotonic gates: project layer cannot toggle enabled, weaken onMissing, drop triggers, or escalate command/auto-triggers without Trust
   if (normalized.enabled === false && existing.enabled) {
     warnings.push(`Security strip: project config cannot disable higher-trust gate "${existing.id}"`);
-  } else if (normalized.enabled === true) {
-    existing.enabled = true;
+  } else if (normalized.enabled === true && !existing.enabled) {
+    warnings.push(`Security strip: project config cannot enable disabled higher-trust gate "${existing.id}"`);
   }
   if (normalized.onMissing === "warn" && existing.onMissing === "block") {
     warnings.push(`Security strip: project config cannot weaken onMissing for gate "${existing.id}"`);
@@ -438,6 +438,9 @@ function mergeExistingProjectGate(
     existing.onMissing = "block";
   }
   if (normalized.triggers && normalized.triggers.length > 0) {
+    if (normalized.triggers.some((t) => t !== "manual" && !existing.triggers.includes(t))) {
+      existing.requiresTrust = true;
+    }
     existing.triggers = [...new Set([...existing.triggers, ...normalized.triggers])];
   }
   if (normalized.command && JSON.stringify(normalized.command) !== JSON.stringify(existing.command)) {
