@@ -5,6 +5,7 @@ import { type ExtensionAPI, type ExtensionContext, parseFrontmatter } from "@ear
 import { type SkillTierRule, resolveTeaHome } from "../core/config-layers.js";
 import { isBundledPackPath } from "../core/config/bundled-packs.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
+import { extractLeadingRawSkillName, extractSkillMentionNames } from "./session/skill-invocation.js";
 import { type ResolvedMounts, evaluateSkillTier, resolveExternalMounts } from "../core/mounts.js";
 import { verifyProjectTrust } from "../core/trust-ledger.js";
 
@@ -308,6 +309,44 @@ function classifyMountedSkillTier(
   return null;
 }
 
+function isSingleSkillDisabled(
+  pi: ExtensionAPI,
+  skillName: string,
+  ctx: ExtensionContext,
+  state: MountsRuntimeState,
+  snapshot: {
+    teaHome: string;
+    mounts: NonNullable<MountsRuntimeState["cachedMounts"]>;
+    tierRules: SkillTierRule[];
+    ignoreUserAgentsSkills: boolean;
+  },
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const mountedDecision = classifyMountedSkillTier(skillName, snapshot.mounts, state, ctx.cwd);
+  if (mountedDecision === "block") return true;
+  if (mountedDecision === "allow") return false;
+
+  const loadedTier = resolveLoadedSkillCommandTier(pi, skillName, snapshot.tierRules, snapshot.mounts.nameLists);
+  if (loadedTier === "disabled") return true;
+
+  const nativeTier = resolveNativeSkillTierOnDisk(
+    skillName,
+    snapshot.teaHome,
+    ctx.cwd,
+    snapshot.tierRules,
+    snapshot.mounts.nameLists,
+    !snapshot.ignoreUserAgentsSkills,
+    env,
+  );
+  if (nativeTier === "disabled") return true;
+  if (nativeTier || loadedTier) return false;
+
+  return (
+    evaluateSkillTier({ name: skillName, filePath: skillName, frontmatter: {} }, snapshot.tierRules, snapshot.mounts.nameLists) ===
+    "disabled"
+  );
+}
+
 function handleSkillInputGuard(
   pi: ExtensionAPI,
   text: string,
@@ -315,8 +354,9 @@ function handleSkillInputGuard(
   state: MountsRuntimeState,
   env: NodeJS.ProcessEnv,
 ): { action: "continue" | "handled" } {
-  const skillName = /^\/skill:([^\s]+)/.exec(text.trim())?.[1];
-  if (!skillName) return { action: "continue" };
+  const leadingRaw = extractLeadingRawSkillName(text);
+  const skillNames = [...new Set([...(leadingRaw ? [leadingRaw] : []), ...extractSkillMentionNames(text)])];
+  if (skillNames.length === 0) return { action: "continue" };
 
   const snapshot =
     state.cachedMounts && state.lastCwd === ctx.cwd
@@ -328,34 +368,13 @@ function handleSkillInputGuard(
         }
       : refreshMountsState(state, ctx.cwd, env);
 
-  const blockDisabled = (): { action: "handled" } => {
-    ctx.ui.notify(`Skill '/skill:${skillName}' is disabled by tea mounts.skillTiers policy.`, "warning");
-    return { action: "handled" };
-  };
-
-  const mountedDecision = classifyMountedSkillTier(skillName, snapshot.mounts, state, ctx.cwd);
-  if (mountedDecision === "block") return blockDisabled();
-  if (mountedDecision === "allow") return { action: "continue" };
-
-  const loadedTier = resolveLoadedSkillCommandTier(pi, skillName, snapshot.tierRules, snapshot.mounts.nameLists);
-  if (loadedTier === "disabled") return blockDisabled();
-
-  const nativeTier = resolveNativeSkillTierOnDisk(
-    skillName,
-    snapshot.teaHome,
-    ctx.cwd,
-    snapshot.tierRules,
-    snapshot.mounts.nameLists,
-    !snapshot.ignoreUserAgentsSkills,
-    env,
-  );
-  if (nativeTier === "disabled") return blockDisabled();
-  if (nativeTier || loadedTier) return { action: "continue" };
-
-  const disabledByName =
-    evaluateSkillTier({ name: skillName, filePath: skillName, frontmatter: {} }, snapshot.tierRules, snapshot.mounts.nameLists) ===
-    "disabled";
-  return disabledByName ? blockDisabled() : { action: "continue" };
+  for (const skillName of skillNames) {
+    if (isSingleSkillDisabled(pi, skillName, ctx, state, snapshot, env)) {
+      ctx.ui.notify(`Skill '/skill:${skillName}' is disabled by tea mounts.skillTiers policy.`, "warning");
+      return { action: "handled" };
+    }
+  }
+  return { action: "continue" };
 }
 
 export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {

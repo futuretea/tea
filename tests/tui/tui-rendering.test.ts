@@ -445,6 +445,8 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     expect(classifyComposerIntent("!git status")).toBe("bash");
     expect(classifyComposerIntent("/tools")).toBe("command");
     expect(classifyComposerIntent("/skill:debug fix")).toBe("skill");
+    expect(classifyComposerIntent("帮我用 /skill:debug 和 /skill:tdd 修一下")).toBe("skill");
+    expect(classifyComposerIntent("see `/skill:debug` and https://a.dev/skill:tdd")).toBe("prompt");
 
     const idleLines = formatComposerHintLines({ intent: "empty", isWorking: false }, 120, ANY_ANSI_THEME);
     expect(idleLines).toEqual([]);

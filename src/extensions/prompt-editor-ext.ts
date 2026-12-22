@@ -4,8 +4,11 @@ import { isInteractiveTuiMode } from "./session/branch-state.js";
 import {
   SKILL_INVOCATION_MESSAGE_TYPE,
   type ResolvedSkillCommand,
+  attachSkillAutocompleteProvider,
+  extractSkillAutocompletePrefix,
   extractSkillBodyFromContent,
   formatSkillBulletLines,
+  parseTurnHeaderSkillFields,
   queueStreamingSkillMessage,
   registerSkillInvocationRenderer,
   resolveSkillCommandInput,
@@ -28,6 +31,7 @@ export interface TeaTurnHeaderData {
   readonly text: string;
   readonly displayText?: string;
   readonly skillName?: string;
+  readonly skillNames?: readonly string[];
   readonly startedAt?: number;
 }
 
@@ -62,17 +66,11 @@ export function formatTurnHeaderLines(
 
 function parseTurnHeaderData(raw: unknown): TeaTurnHeaderData | undefined {
   if (!raw || typeof raw !== "object") return undefined;
-  const rec = raw as { text?: unknown; displayText?: unknown; skillName?: unknown; startedAt?: unknown };
-  if (typeof rec.text !== "string" || rec.text.trim().length === 0) return undefined;
-  const displayText = typeof rec.displayText === "string" && rec.displayText.trim().length > 0 ? rec.displayText : undefined;
-  const skillName = typeof rec.skillName === "string" && rec.skillName.trim().length > 0 ? rec.skillName : undefined;
-  const startedAt = isValidClockTimestamp(rec.startedAt) ? rec.startedAt : undefined;
-  return {
-    text: rec.text,
-    ...(displayText ? { displayText } : {}),
-    ...(skillName ? { skillName } : {}),
-    ...(startedAt !== undefined ? { startedAt } : {}),
-  };
+  const r = raw as { text?: unknown; displayText?: unknown; skillName?: unknown; skillNames?: unknown; startedAt?: unknown };
+  if (typeof r.text !== "string" || !r.text.trim()) return undefined;
+  const displayText = typeof r.displayText === "string" && r.displayText.trim() ? r.displayText : undefined;
+  const startedAt = isValidClockTimestamp(r.startedAt) ? r.startedAt : undefined;
+  return { text: r.text, ...(displayText && { displayText }), ...parseTurnHeaderSkillFields(r), ...(startedAt !== undefined && { startedAt }) };
 }
 
 function matchesHeader(content: string | readonly { type: string; text?: string }[], header: TeaTurnHeaderData): boolean {
@@ -312,7 +310,16 @@ export class TeaPromptEditor extends CustomEditor {
     if (this.tryHandleEmptySuggestionKey(data, insidePaste)) return;
     if (this.tryHandleDoubleEscapeRewind(data, insidePaste)) return;
     super.handleInput(data);
+    this.tryTriggerMidMessageSkillAutocomplete(data, insidePaste);
     this.onDraftChange?.(this.getText());
+  }
+
+  private tryTriggerMidMessageSkillAutocomplete(data: string, insidePaste: boolean): void {
+    if (insidePaste || !data || data.startsWith("\x1b") || this.isShowingAutocomplete()) return;
+    if (data.length === 1 && data.charCodeAt(0) < 0x20) return;
+    const { line, col } = this.getCursor();
+    if (!extractSkillAutocompletePrefix(this.getLines()[line] ?? "", col)) return;
+    (this as unknown as { tryTriggerAutocomplete?: () => void }).tryTriggerAutocomplete?.();
   }
 
   private resolveActiveGhostSuggestion(): string | undefined {
@@ -415,6 +422,7 @@ export function registerPromptEditorExtension(pi: ExtensionAPI, env: NodeJS.Proc
   registerSuggestionsCommand(pi, suggestions, env);
   pi.on("session_start", (_event, ctx) => {
     activeCtx = ctx; isWorking = false; bashStartEntryCount = null; suggestions.onSessionStart();
+    attachSkillAutocompleteProvider(pi, ctx);
     const modelHook = onModelCommand ? (query?: string) => (activeCtx ? onModelCommand(activeCtx, query) : false) : undefined;
     if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; }, modelHook)) hints.mount(ctx);
   });
@@ -442,8 +450,8 @@ function renderTurnHeaderEntry(
   options: { expanded: boolean; body?: string; expandHint?: string },
 ): string[] {
   const headerLines = formatTurnHeaderLines(parsed.displayText ?? parsed.text, width, theme, parsed.startedAt);
-  if (!parsed.skillName) return headerLines;
-  return [...headerLines, ...formatSkillBulletLines(parsed.skillName, width, theme, options)];
+  const names = parsed.skillNames?.length ? parsed.skillNames : parsed.skillName ? [parsed.skillName] : [];
+  return names.length === 0 ? headerLines : [...headerLines, ...formatSkillBulletLines(names, width, theme, options)];
 }
 
 function registerHeaderHistory(
@@ -507,13 +515,12 @@ function handleSkillTurnInput(
   ctx: ExtensionContext,
 ): { action: "continue" | "handled" } | { action: "transform"; text: string } {
   runtime.pendingSkill = undefined;
-  if (!isInteractiveTuiMode(ctx)) return { action: "continue" };
   const resolved = resolveSkillCommandInput(pi, event.text);
   if (!resolved) return { action: "continue" };
-  if (event.streamingBehavior) {
-    queueStreamingSkillMessage(pi, resolved, event.streamingBehavior, event.images);
-    return { action: "handled" };
+  if (!isInteractiveTuiMode(ctx)) {
+    return resolved.isSingleLeadingSkill ? { action: "continue" } : { action: "transform", text: `${resolved.skillBlock}\n\n${resolved.userText}` };
   }
+  if (event.streamingBehavior) { queueStreamingSkillMessage(pi, resolved, event.streamingBehavior, event.images); return { action: "handled" }; }
   runtime.pendingSkill = resolved;
   return { action: "transform", text: resolved.userText };
 }
@@ -534,8 +541,9 @@ function handleTurnBeforeAgentStart(
 
   const matchedSkill = candidateSkill && prompt === candidateSkill.userText ? candidateSkill : undefined;
   const startedAt = Date.now();
+  const skillNames = matchedSkill?.skills.map((s) => s.name);
   const header: TeaTurnHeaderData = matchedSkill
-    ? { text: prompt, displayText: matchedSkill.displayText, skillName: matchedSkill.name, startedAt }
+    ? { text: prompt, displayText: matchedSkill.displayText, skillName: matchedSkill.name, skillNames, startedAt }
     : { text: prompt, startedAt };
   if (matchedSkill) runtime.liveSkillBodies.set(header, matchedSkill.body);
   runtime.pending = header;
@@ -543,12 +551,7 @@ function handleTurnBeforeAgentStart(
   bindMarkdown((markdown) => matchesHeader(markdown, header));
   if (!matchedSkill) return undefined;
   return {
-    message: {
-      customType: SKILL_INVOCATION_MESSAGE_TYPE,
-      content: matchedSkill.skillBlock,
-      display: false,
-      details: { name: matchedSkill.name, location: matchedSkill.location },
-    },
+    message: { customType: SKILL_INVOCATION_MESSAGE_TYPE, content: matchedSkill.skillBlock, display: false, details: { name: matchedSkill.name, location: matchedSkill.location, names: skillNames } },
   };
 }
 

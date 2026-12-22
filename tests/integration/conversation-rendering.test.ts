@@ -13,6 +13,13 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import { registerCompactToolsExtension } from "../../src/extensions/compact-tools-ext.js";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
+import { TeaPromptEditor } from "../../src/extensions/prompt-editor-ext.js";
+import {
+  attachSkillAutocompleteProvider,
+  extractSkillBodyFromContent,
+  extractSkillMentionNames,
+} from "../../src/extensions/session/skill-invocation.js";
+import { extractUserPromptDisplayText } from "../../src/core/tui/rewind-checkpoint-index.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -356,6 +363,10 @@ async function setupWithSkill(mode: "tui" | "print" = "tui") {
   mkdirSync(skillDir, { recursive: true });
   const skillPath = join(skillDir, "SKILL.md");
   writeFileSync(skillPath, "---\nname: debug\ndescription: Systematic debugging\n---\n\nCheck assumptions first.\nVerify root cause.\n", "utf8");
+  const tddDir = join(dir, "skills", "tdd");
+  mkdirSync(tddDir, { recursive: true });
+  const tddPath = join(tddDir, "SKILL.md");
+  writeFileSync(tddPath, "---\nname: tdd\ndescription: Test-driven development\n---\n\nWrite failing test first.\n", "utf8");
   const settingsManager = SettingsManager.inMemory();
   const sessionManager = SessionManager.inMemory(dir);
   const resourceLoader = new DefaultResourceLoader({
@@ -364,7 +375,7 @@ async function setupWithSkill(mode: "tui" | "print" = "tui") {
     settingsManager,
     noExtensions: true,
     noSkills: true,
-    additionalSkillPaths: [skillPath],
+    additionalSkillPaths: [skillPath, tddPath],
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
@@ -535,7 +546,7 @@ it("blocks Turn-1 /skill:<disabled> in interactive TUI mode before TUI /skill: r
         teaWorkflow: false,
       },
       mounts: {
-        skillTiers: [{ match: { nameGlob: "blocked-skill" }, tier: "disabled" }],
+        skillTiers: [{ match: { nameGlob: "blocked-*" }, tier: "disabled" }],
       },
     }),
     "utf8",
@@ -584,10 +595,158 @@ it("blocks Turn-1 /skill:<disabled> in interactive TUI mode before TUI /skill: r
 
   // Full Turn-1 session.prompt must neither call the LLM nor persist tea-skill-invocation / user turn
   await session.prompt("/skill:blocked-skill secret arg");
+  // Mid-message, colon/underscore-named, and chained disabled mentions must also be blocked on Turn 1
+  const midBlocked = await session.extensionRunner.emitInput("please run /skill:blocked-skill after checking", undefined, "interactive");
+  expect(midBlocked).toEqual({ action: "handled" });
+  const colonBlocked = await session.extensionRunner.emitInput("/skill:blocked-skill:sub arg", undefined, "interactive");
+  expect(colonBlocked).toEqual({ action: "handled" });
+  await session.prompt("please run /skill:blocked-skill after checking");
   expect(llmCalls).toBe(0);
   const entries = sessionManager.buildContextEntries();
   expect(entries.filter((e) => e.type === "message" && e.message.role === "user")).toHaveLength(0);
   expect(entries.filter((e) => e.type === "custom_message" && e.customType === "tea-skill-invocation")).toHaveLength(0);
+});
+
+it("supports multiple skills and arbitrary-position /skill: mentions across TUI, streaming, non-TUI, reload, and autocomplete while ignoring code/URLs", async () => {
+  // 1. Extraction ignores code fences, inline backticks, URLs (including ?/#), and file paths while supporting CJK, prose colons, triple-backtick inline spans, & dedup
+  expect(
+    extractSkillMentionNames(
+      [
+        "请用/skill:debug和/skill:tdd修一下，重复 /skill:debug。",
+        "```code``` /skill:debug: fix this",
+        "忽略 `/skill:inline`、https://example.com/skill:url、https://a.dev?next=/skill:q、https://a.dev/#/skill:frag、foo/skill:rel、/skill:dir/file.ts",
+        "```sh",
+        "/skill:fenced",
+        "```",
+      ].join("\n"),
+    ),
+  ).toEqual(["debug", "tdd"]);
+
+  // Inner </skill> examples inside a skill body must not truncate expanded body or non-TUI rewind display
+  const nestedSkillXml = [
+    '<skill name="debug" location="/tmp/debug/SKILL.md">',
+    "Example:\n<skill name=\"ex\" location=\"x\">\nhi\n</skill>\n\nReal instructions here.",
+    "</skill>",
+    "",
+    "fix auth with /skill:debug",
+  ].join("\n");
+  expect(extractSkillBodyFromContent(nestedSkillXml)).toContain("Real instructions here.");
+  expect(extractUserPromptDisplayText(nestedSkillXml)).toBe("fix auth with /skill:debug");
+
+  // 2. Interactive TUI idle turns: leading multi-skill + mid-message multi-skill
+  const { session, sessionManager } = await setupWithSkill("tui");
+  await session.prompt("/skill:debug /skill:tdd fix login");
+  await session.prompt("帮我用 /skill:tdd 和 /skill:debug 修复缓存问题");
+  await session.prompt("只是讨论 `/skill:debug` 和 https://a.dev/skill:tdd");
+
+  const entries = sessionManager.buildContextEntries();
+  const skillMessages = entries.filter((e) => e.type === "custom_message" && e.customType === "tea-skill-invocation");
+  expect(skillMessages).toHaveLength(2);
+  expect(String((skillMessages[0] as { content?: unknown }).content)).toContain('<skill name="debug"');
+  expect(String((skillMessages[0] as { content?: unknown }).content)).toContain('<skill name="tdd"');
+  expect(String((skillMessages[1] as { content?: unknown }).content)).toContain('<skill name="tdd"');
+  expect(String((skillMessages[1] as { content?: unknown }).content)).toContain('<skill name="debug"');
+
+  const renderHeaders = (expanded: boolean) => {
+    const render = session.extensionRunner.getEntryRenderer("tea-turn-header")!;
+    return sessionManager.buildContextEntries().flatMap((entry) =>
+      entry.type === "custom" && entry.customType === "tea-turn-header"
+        ? [render(entry, { expanded } as never, theme as never)!.render(100).join("\n")]
+        : [],
+    );
+  };
+  const collapsed = renderHeaders(false);
+  expect(collapsed[0]).toContain(" > /skill:debug /skill:tdd fix login");
+  expect(collapsed[0]).toContain(" ● Skills (debug, tdd) (ctrl+o to expand)");
+  expect(collapsed[1]).toContain(" > 帮我用 /skill:tdd 和 /skill:debug 修复缓存问题");
+  expect(collapsed[1]).toContain(" ● Skills (tdd, debug) (ctrl+o to expand)");
+  expect(collapsed[2]).not.toContain(" ● Skill");
+
+  const expanded = renderHeaders(true);
+  expect(expanded[0]).toContain("Check assumptions first.");
+  expect(expanded[0]).toContain("Write failing test first.");
+
+  await session.reload();
+  expect(renderHeaders(false)[1]).toContain(" ● Skills (tdd, debug)");
+  expect(renderHeaders(true)[1]).toContain("Write failing test first.");
+  expect(renderHeaders(true)[1]).toContain("Check assumptions first.");
+
+  // 3. Streaming queued multi-skill message renders Skills (debug, tdd) and expands both bodies
+  const sendSpy = vi.spyOn(session, "sendCustomMessage");
+  const queuedRes = await session.extensionRunner.emitInput("用 /skill:debug 和 /skill:tdd 检查", undefined, "interactive", "steer");
+  expect(queuedRes).toEqual({ action: "handled" });
+  const [queuedMsg] = sendSpy.mock.calls[0]!;
+  const renderMsg = session.extensionRunner.getMessageRenderer("tea-skill-invocation")!;
+  const customMsg = { role: "custom" as const, customType: queuedMsg.customType, content: queuedMsg.content, display: true, details: queuedMsg.details, timestamp: Date.now() };
+  expect(renderMsg(customMsg, { expanded: false } as never, theme as never)!.render(100).join("\n")).toContain(" ● Skills (debug, tdd)");
+  const expandedQueued = renderMsg(customMsg, { expanded: true } as never, theme as never)!.render(100).join("\n");
+  expect(expandedQueued).toContain("Check assumptions first.");
+  expect(expandedQueued).toContain("Write failing test first.");
+
+  // 4. Non-TUI print mode expands multi-skill, mid-message, and non-space-delimited leading skills cleanly
+  const nonTui = await setupWithSkill("print");
+  await nonTui.session.prompt("fix auth with /skill:debug and /skill:tdd");
+  await nonTui.session.prompt("  /skill:debug\nmultiline fix");
+  const printUsers = nonTui.sessionManager
+    .buildContextEntries()
+    .filter((e) => e.type === "message" && e.message.role === "user");
+  expect(printUsers).toHaveLength(2);
+  const printText = typeof printUsers[0]!.message.content === "string"
+    ? printUsers[0]!.message.content
+    : printUsers[0]!.message.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+  expect(printText).toContain('<skill name="debug"');
+  expect(printText).toContain('<skill name="tdd"');
+  expect(printText).toContain("fix auth with /skill:debug and /skill:tdd");
+  const printText2 = typeof printUsers[1]!.message.content === "string"
+    ? printUsers[1]!.message.content
+    : printUsers[1]!.message.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+  expect(printText2).toContain('<skill name="debug"');
+  expect(printText2).toContain("multiline fix");
+
+  // 5. Real TeaPromptEditor auto-triggers mid-message /skill: autocomplete while typing AND supports multiline Tab completion
+  let wrappedProvider: {
+    getSuggestions: (lines: string[], row: number, col: number, opts: unknown) => Promise<{ prefix: string; items: Array<{ value: string; label: string }> } | null>;
+    applyCompletion: (lines: string[], row: number, col: number, item: { value: string; label: string }, prefix: string) => { lines: string[]; cursorLine: number; cursorCol: number };
+    shouldTriggerFileCompletion?: (lines: string[], row: number, col: number) => boolean;
+  } | undefined;
+  const fakePi = {
+    getCommands: () => [
+      { source: "skill", name: "skill:debug", description: "Systematic debugging" },
+      { source: "skill", name: "skill:tdd", description: "Test-driven development" },
+    ],
+  } as never;
+  const fakeCtx = {
+    mode: "tui",
+    hasUI: true,
+    ui: {
+      addAutocompleteProvider: (factory: (base: unknown) => typeof wrappedProvider) => {
+        wrappedProvider = factory({
+          triggerCharacters: ["/"],
+          getSuggestions: async () => null,
+          applyCompletion: (lines: string[], row: number, col: number) => ({ lines, cursorLine: row, cursorCol: col }),
+          shouldTriggerFileCompletion: () => false,
+        });
+      },
+    },
+  } as never;
+  expect(attachSkillAutocompleteProvider(fakePi, fakeCtx)).toBe(true);
+  const editor = new TeaPromptEditor(
+    { requestRender() {} } as never,
+    { borderColor: (s: string) => s, selectList: { selectedPrefix: (s: string) => s, selectedText: (s: string) => s, description: (s: string) => s, scrollInfo: (s: string) => s, noMatch: (s: string) => s } } as never,
+    { matches: (_d: string, _a: string) => false } as never,
+    () => undefined,
+  );
+  editor.setAutocompleteProvider(wrappedProvider as never);
+  for (const ch of "请用 /skill:de") editor.handleInput(ch);
+  await new Promise((r) => setTimeout(r, 20));
+  expect(editor.isShowingAutocomplete()).toBe(true);
+
+  // Multiline cursorLine > 0 Tab completion triggers via shouldTriggerFileCompletion override
+  expect(wrappedProvider!.shouldTriggerFileCompletion!(["第一行", "/skill:td"], 1, 9)).toBe(true);
+  const multiSug = await wrappedProvider!.getSuggestions(["第一行", "/skill:td"], 1, 9, {});
+  expect(multiSug?.items.map((i) => i.value)).toEqual(["/skill:tdd"]);
+  const applied = wrappedProvider!.applyCompletion(["第一行", "/skill:td"], 1, 9, multiSug!.items[0]!, multiSug!.prefix);
+  expect(applied.lines[1]).toBe("/skill:tdd ");
 });
 
 it("unifies MCP and codemode tools into compact bullet timeline even when base defines renderResult", async () => {

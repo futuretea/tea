@@ -50,7 +50,8 @@ interface SessionEntryLike {
   };
 }
 
-const SKILL_BLOCK_RE = /^<skill name="([^"]+)" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/;
+const LEADING_SKILL_OPEN_RE = /^<skill name="([^"]+)" location="[^"]+">\n/;
+const LEADING_SKILL_SEP_RE = /\n<\/skill>\n\n(?=<skill name="[^"]+" location="[^"]+">\n)/g;
 
 export function extractRawUserContentText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -61,14 +62,46 @@ export function extractRawUserContentText(content: unknown): string {
     .join("");
 }
 
+function splitLeadingSkillHeaders(raw: string): { skillNames: string[]; rest: string } {
+  if (!LEADING_SKILL_OPEN_RE.test(raw)) return { skillNames: [], rest: raw };
+  const skillNames: string[] = [];
+  let cursor = 0;
+  while (cursor < raw.length) {
+    const header = LEADING_SKILL_OPEN_RE.exec(raw.slice(cursor));
+    if (!header?.[1]) break;
+    const bodyStart = cursor + header[0].length;
+    LEADING_SKILL_SEP_RE.lastIndex = bodyStart;
+    const sep = LEADING_SKILL_SEP_RE.exec(raw);
+    if (sep) {
+      const name = sanitizeAskUserText(header[1]);
+      if (name) skillNames.push(name);
+      cursor = sep.index + "\n</skill>\n\n".length;
+      continue;
+    }
+    let closeIdx = raw.lastIndexOf("\n</skill>");
+    while (closeIdx >= bodyStart) {
+      const after = closeIdx + "\n</skill>".length;
+      if (after === raw.length || raw.startsWith("\n\n", after)) break;
+      closeIdx = raw.lastIndexOf("\n</skill>", closeIdx - 1);
+    }
+    if (closeIdx < bodyStart) break;
+    const name = sanitizeAskUserText(header[1]);
+    if (name) skillNames.push(name);
+    return { skillNames, rest: raw.slice(closeIdx + "\n</skill>".length).trim() };
+  }
+  return { skillNames, rest: raw.slice(cursor).trim() };
+}
+
 export function extractUserPromptDisplayText(content: unknown): string {
   const raw = extractRawUserContentText(content).trim();
   if (!raw) return "(empty prompt)";
-  const skillMatch = SKILL_BLOCK_RE.exec(raw);
-  if (skillMatch) {
-    const skillName = sanitizeAskUserText(skillMatch[1] ?? "");
-    const userMsg = sanitizeAskUserText(skillMatch[2] ?? "");
-    return userMsg ? `/skill:${skillName} ${userMsg}` : `/skill:${skillName}`;
+  const { skillNames, rest } = splitLeadingSkillHeaders(raw);
+  if (skillNames.length > 0) {
+    const userMsg = sanitizeAskUserText(rest);
+    const missing = skillNames.filter((n) => !userMsg.includes(`/skill:${n}`));
+    const prefix = missing.map((n) => `/skill:${n}`).join(" ");
+    if (!userMsg) return skillNames.map((n) => `/skill:${n}`).join(" ");
+    return prefix ? `${prefix} ${userMsg}` : userMsg;
   }
   return sanitizeAskUserText(raw) || "(empty prompt)";
 }
@@ -142,13 +175,17 @@ interface TurnHeaderSkillRef {
 
 function parseTurnHeaderSkillRef(data: unknown): TurnHeaderSkillRef | null {
   if (!data || typeof data !== "object") return null;
-  const rec = data as { text?: unknown; displayText?: unknown; skillName?: unknown };
+  const rec = data as { text?: unknown; displayText?: unknown; skillName?: unknown; skillNames?: unknown };
   if (typeof rec.text !== "string" || rec.text.trim().length === 0) return null;
-  if (typeof rec.skillName !== "string" || rec.skillName.trim().length === 0) return null;
+  const firstFromList = Array.isArray(rec.skillNames)
+    ? rec.skillNames.find((n): n is string => typeof n === "string" && n.trim().length > 0)?.trim()
+    : undefined;
+  const skillName = (typeof rec.skillName === "string" && rec.skillName.trim()) || firstFromList;
+  if (!skillName) return null;
   const displayText = typeof rec.displayText === "string" && rec.displayText.trim().length > 0 ? rec.displayText : undefined;
   return {
     text: rec.text,
-    skillName: rec.skillName.trim(),
+    skillName,
     ...(displayText ? { displayText } : {}),
   };
 }

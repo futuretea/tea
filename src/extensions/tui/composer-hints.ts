@@ -2,6 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type ActionHintItem, type ActionHintTheme, formatActionHintItems } from "../../core/tui/action-hint.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
+import { extractSkillMentionNames } from "../session/skill-invocation.js";
 
 export const COMPOSER_HINT_WIDGET_KEY = "tea-composer-hint";
 
@@ -29,6 +30,7 @@ export function classifyComposerIntent(draft: string): ComposerIntent {
   if (trimmed.startsWith("!")) return "bash";
   if (trimmed.startsWith("/skill:")) return "skill";
   if (trimmed.startsWith("/")) return "command";
+  if (extractSkillMentionNames(trimmed).length > 0) return "skill";
   return "prompt";
 }
 
