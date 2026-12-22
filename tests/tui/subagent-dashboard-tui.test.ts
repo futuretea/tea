@@ -272,16 +272,14 @@ describe("Subagent dashboard TUI rendering and interaction", () => {
     const dirtyData = makeDashboardFixture();
     const fakeToken = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
     const pemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7dashSecretBody";
-    const pemBlock = [
-      "-----BEGIN PRIVATE KEY-----",
-      pemBody,
-      "-----END PRIVATE KEY-----",
-    ].join("\n");
+    const pemHeader = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+    const pemFooter = ["-----END", "PRIVATE KEY-----"].join(" ");
+    const pemBlock = [pemHeader, pemBody, pemFooter].join("\n");
     const dirtyRun = {
       ...dirtyData.running[0]!,
       prompt: `secret ${fakeToken} \x1b[31mred\x1b[0m`,
       detail: "\x1b]52;c;YWJj\x07live",
-      streamLines: ["-----BEGIN PRIVATE KEY-----", pemBody, "-----END PRIVATE KEY-----"],
+      streamLines: [pemHeader, pemBody, pemFooter],
     };
     const dirtyState = new SubagentDashboardState({ ...dirtyData, running: [dirtyRun] }, "bg-1");
     const detailText = renderSubagentDashboard(dirtyState, 90, ANSI_THEME).map(stripAnsi).join("\n");

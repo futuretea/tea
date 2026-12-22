@@ -671,9 +671,9 @@ describe("subagent activity log and tree card renderer", () => {
     const fakeToken = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
     const pemSecretBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7testBodyLine1";
     const pemBlock = [
-      "-----BEGIN RSA PRIVATE KEY-----",
+      ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" "),
       pemSecretBody,
-      "-----END RSA PRIVATE KEY-----",
+      ["-----END", "RSA PRIVATE KEY-----"].join(" "),
     ].join("\n");
     const dirtyId = "audit\x1b]52;c;YWJj\x07\u009b31m\u202e\nid";
 

@@ -1189,7 +1189,9 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     // 1) extractSanitizedStreamTail strips ANSI BEFORE redacting (catches ANSI-split secrets & multi-line PEM)
     const splitSecret = `sk-\x1b[0mant-${"A".repeat(28)}`;
     const pemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7streamPemBody";
-    const pemBlock = `-----BEGIN PRIVATE KEY-----\n${pemBody}\n-----END PRIVATE KEY-----`;
+    const pemHeader = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+    const pemFooter = ["-----END", "PRIVATE KEY-----"].join(" ");
+    const pemBlock = `${pemHeader}\n${pemBody}\n${pemFooter}`;
     const textTail = extractSanitizedStreamTail({
       role: "assistant",
       content: [{ type: "text", text: `key=${splitSecret}\n${pemBlock}\n\x1b]52;c;YWJj\x07\u009b31m\u202eok` }],
