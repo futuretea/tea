@@ -274,4 +274,67 @@ describe("workflow observer extension self-check", () => {
     const missingDoc = buildDoctorReport(repo, { ...harness.env, TEA_WORKFLOW_BIN: join(repo, "missing-wf") });
     expect(missingDoc.bundledTools.teaWorkflow.available).toBe(false);
   });
+
+  it("sanitizes terminal escape sequences in /wf show --raw and observer terminal-transition notifications", async () => {
+    const harness = createHarness();
+    const repo = makeTempDir("tea-wf-ext-esc-repo-");
+    mkdirSync(join(repo, ".tea", "workflows"), { recursive: true });
+
+    const osc52 = "\x1b]52;c;cHdu\x07";
+    const csi = "\x1b[2J\x1b[31m";
+    const bidi = "\u202e";
+    const c1 = "\x9b31m";
+
+    writeFileSync(
+      join(repo, ".tea", "workflows", "raw-esc.twl"),
+      `workflow "raw-esc" {\n  runs_dir = ".tea-workflow/runs"\n  entry = a\n  node a {\n    execution = "coordinator"\n    goal = "Check${osc52}${csi}${bidi}${c1}"\n    on "ok" -> finish\n  }\n}\n`,
+      "utf8",
+    );
+
+    const ctx = harness.makeCtx(repo, "tui");
+    const wfCmd = harness.commands.get("wf")!;
+    await wfCmd.handler("show raw-esc --raw", ctx);
+    const rawNote = harness.notifications[harness.notifications.length - 1]?.text ?? "";
+    expect(rawNote).toContain('workflow "raw-esc"');
+    for (const bad of ["\x1b", "\x07", "\x9b", bidi]) {
+      expect(rawNote).not.toContain(bad);
+    }
+
+    // Terminal-transition notification sanitizes workflowId and runId from run.json
+    const runDir = join(repo, ".custom", "runs", "esc-flow", "r1");
+    mkdirSync(runDir, { recursive: true });
+    const runPath = join(runDir, "run.json");
+    const writeCraftedRun = (status: string, revision: number) => {
+      writeFileSync(
+        runPath,
+        JSON.stringify({
+          schema_version: "twl.run.v1",
+          workflow_id: `wf${osc52}${csi}${bidi}\nmal`,
+          run_id: `r1${osc52}\nid`,
+          run_ref: runPath,
+          repo_root: repo,
+          runs_dir: ".custom/runs",
+          status,
+          revision,
+          finish_reached: status === "completed",
+          budget: { used: 0, limit: 1 },
+          nodes: {
+            a: { id: "a", spec: { execution: "coordinator" }, status: status === "completed" ? "done" : "running", attempts: [] },
+          },
+          updated_at: "2026-12-22T00:00:00Z",
+        }),
+        "utf8",
+      );
+    };
+    writeCraftedRun("active", 1);
+    await wfCmd.handler(`attach "${runPath}"`, ctx);
+    writeCraftedRun("completed", 2);
+    await harness.emit("agent_settled", { aborted: false }, ctx);
+
+    const termNote = harness.notifications[harness.notifications.length - 1]?.text ?? "";
+    expect(termNote).toContain('Workflow "wf mal" (r1 id) completed.');
+    for (const bad of ["\x1b", "\x07", "\x9b", bidi, "\n", "\r"]) {
+      expect(termNote).not.toContain(bad);
+    }
+  });
 });

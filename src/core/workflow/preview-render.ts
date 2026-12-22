@@ -1,7 +1,12 @@
 import type { DiscoveredAgentCard } from "../agent-cards.js";
+import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
 import type { DiscoveredWorkflow } from "./catalog.js";
 import { type WorkflowRunSnapshot, orderWorkflowNodeIds } from "./run-snapshot.js";
 import { type CompiledTwlNodeSpec, type CompiledTwlWorkflow, formatTwlTypeSpec } from "./twl-cli.js";
+
+function sanitizeSingleLine(text: string): string {
+  return sanitizeCardText(text).replace(/\n+/g, " ");
+}
 
 function formatRequestSummary(ir: CompiledTwlWorkflow): string {
   const req = ir.request;
@@ -12,9 +17,14 @@ function formatRequestSummary(ir: CompiledTwlWorkflow): string {
   if (keys.length === 0) return "(none)";
   return keys
     .map((k) => {
-      const t = formatTwlTypeSpec(types[k]);
-      const reqTag = required.has(k) ? "required" : defaults[k] !== undefined ? `default=${JSON.stringify(defaults[k])}` : "optional";
-      return `${k} (${t}, ${reqTag})`;
+      const safeKey = sanitizeSingleLine(k);
+      const t = sanitizeSingleLine(formatTwlTypeSpec(types[k]));
+      const reqTag = required.has(k)
+        ? "required"
+        : defaults[k] !== undefined
+          ? `default=${sanitizeSingleLine(JSON.stringify(defaults[k]))}`
+          : "optional";
+      return `${safeKey} (${t}, ${reqTag})`;
     })
     .join(", ");
 }
@@ -26,11 +36,13 @@ function resolveDelegatedRoleInfo(
 ): { roleInfo: string; warning?: string } {
   const skill = spec.skill ?? "";
   const matchedAgent = agentsByName.get(skill) ?? agentsByName.get("code-reviewer");
-  const cap = matchedAgent ? matchedAgent.capability : "readonly (default)";
-  const roleInfo = matchedAgent ? `delegated -> @${matchedAgent.name} [${cap}]` : "delegated [readonly default]";
+  const cap = matchedAgent ? sanitizeSingleLine(matchedAgent.capability) : "readonly (default)";
+  const roleInfo = matchedAgent
+    ? `delegated -> @${sanitizeSingleLine(matchedAgent.name)} [${cap}]`
+    : "delegated [readonly default]";
   const warning =
     !spec.readonly && (!matchedAgent || matchedAgent.capability === "readonly")
-      ? `delegated node "${nodeId}" is non-readonly but local agent capability is capped at readonly`
+      ? `delegated node "${sanitizeSingleLine(nodeId)}" is non-readonly but local agent capability is capped at readonly`
       : undefined;
   return { roleInfo, warning };
 }
@@ -39,7 +51,7 @@ function formatNodeScopeInfo(spec: CompiledTwlNodeSpec): string {
   if (spec.readonly) return "readonly";
   if (spec.write_scope_from_request) return "write_scope: request.scope";
   if (spec.write_scope && spec.write_scope.length > 0) {
-    return `write_scope: ${spec.write_scope.join(", ")}`;
+    return `write_scope: ${spec.write_scope.map(sanitizeSingleLine).join(", ")}`;
   }
   return "run_dir outputs";
 }
@@ -51,21 +63,23 @@ function summarizeNodeLine(
   agentsByName: ReadonlyMap<string, DiscoveredAgentCard>,
 ): { line: string; warnings: string[] } {
   const warnings: string[] = [];
-  const exec = spec.execution ?? "coordinator";
+  const safeNodeId = sanitizeSingleLine(nodeId);
+  const exec = sanitizeSingleLine(spec.execution ?? "coordinator");
   const skill = spec.skill ?? "";
+  const safeSkill = sanitizeSingleLine(skill);
   if (skill && !mountedSkillNames.has(skill)) {
-    warnings.push(`node "${nodeId}" references unmounted skill "${skill}"`);
+    warnings.push(`node "${safeNodeId}" references unmounted skill "${safeSkill}"`);
   }
 
   let roleInfo = exec;
-  if (exec === "delegated") {
+  if (spec.execution === "delegated") {
     const delegated = resolveDelegatedRoleInfo(nodeId, spec, agentsByName);
     roleInfo = delegated.roleInfo;
     if (delegated.warning) warnings.push(delegated.warning);
   }
 
-  const skillPart = skill ? ` skill=${skill}` : "";
-  return { line: `  - ${nodeId}: ${roleInfo}${skillPart} (${formatNodeScopeInfo(spec)})`, warnings };
+  const skillPart = safeSkill ? ` skill=${safeSkill}` : "";
+  return { line: `  - ${safeNodeId}: ${roleInfo}${skillPart} (${formatNodeScopeInfo(spec)})`, warnings };
 }
 
 export function formatWorkflowPreviewCard(args: {
@@ -81,7 +95,7 @@ export function formatWorkflowPreviewCard(args: {
   const nodeEntries: Array<[string, CompiledTwlNodeSpec]> = orderedIds
     .map((id) => [id, args.ir.nodes[id]] as [string, CompiledTwlNodeSpec | undefined])
     .filter((pair): pair is [string, CompiledTwlNodeSpec] => pair[1] !== undefined);
-  const flowChain = orderedIds.join(" -> ");
+  const flowChain = orderedIds.map(sanitizeSingleLine).join(" -> ");
   const hasDistinct = nodeEntries.some(([, n]) => (n.distinct_from?.length ?? 0) > 0);
   const budgetText = args.ir.budget !== undefined ? `max ${args.ir.budget} reworks` : "unbounded";
 
@@ -93,20 +107,21 @@ export function formatWorkflowPreviewCard(args: {
     warnings.push(...summary.warnings);
   }
 
+  const safeRunsDir = sanitizeSingleLine(args.ir.runs_dir);
   const guards: string[] = ["run.json locked", "Layer 2-3 capability ceilings"];
   if (hasDistinct) guards.unshift("producer != reviewer (distinct_from)");
-  if (args.ir.runs_dir !== ".tea-workflow/runs") guards.push(`custom runs_dir=${args.ir.runs_dir}`);
+  if (args.ir.runs_dir !== ".tea-workflow/runs") guards.push(`custom runs_dir=${safeRunsDir}`);
 
   const lines = [
-    `Workflow Preview: ${args.name} [${args.sourceLabel}]`,
+    `Workflow Preview: ${sanitizeSingleLine(args.name)} [${sanitizeSingleLine(args.sourceLabel)}]`,
     `- Flow:    ${flowChain} (${budgetText})`,
     `- Inputs:  ${formatRequestSummary(args.ir)}`,
-    `- RunsDir: ${args.ir.runs_dir}`,
+    `- RunsDir: ${safeRunsDir}`,
     `- Guards:  ${guards.join(" · ")}`,
     "- Nodes:",
     ...roleLines,
   ];
-  if (args.savePath) lines.push(`- Save to: ${args.savePath}`);
+  if (args.savePath) lines.push(`- Save to: ${sanitizeSingleLine(args.savePath)}`);
   if (warnings.length > 0) {
     lines.push("- Alignment notices:");
     for (const w of warnings) lines.push(`  ! ${w}`);
@@ -120,7 +135,7 @@ export function formatWorkflowCatalogList(entries: readonly DiscoveredWorkflow[]
     lines.push("  (none found)");
   } else {
     for (const e of entries) {
-      lines.push(`  - ${e.name} [${e.source}] — ${e.description}`);
+      lines.push(`  - ${sanitizeSingleLine(e.name)} [${e.source}] — ${sanitizeSingleLine(e.description)}`);
     }
   }
   lines.push("");

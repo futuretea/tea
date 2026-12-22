@@ -1,6 +1,6 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { approveProjectTrust } from "../../src/core/trust-ledger.js";
@@ -362,6 +362,20 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
     expect(untrustedHeadless.isError).toBe(true);
     expect(untrustedHeadless.content[0]?.text).toContain("trusted");
 
+    // Headless save requires explicit confirmed=true for both scope='user' and trusted scope='project'
+    const headlessUserUnconfirmed = await wfDraft.execute("d3a", { action: "save", name: "headless-user", twlContent: validTwl, scope: "user" }, undefined, undefined, printCtx);
+    expect(headlessUserUnconfirmed.isError).toBe(true);
+    expect(headlessUserUnconfirmed.content[0]?.text).toContain("confirmed=true");
+    expect(existsSync(join(harness.teaHome, "workflows", "headless-user.twl"))).toBe(false);
+
+    const headlessUserFalse = await wfDraft.execute("d3b", { action: "save", name: "headless-user", twlContent: validTwl, scope: "user", confirmed: false }, undefined, undefined, printCtx);
+    expect(headlessUserFalse.isError).toBe(true);
+    expect(existsSync(join(harness.teaHome, "workflows", "headless-user.twl"))).toBe(false);
+
+    const headlessUserConfirmed = await wfDraft.execute("d3c", { action: "save", name: "headless-user", twlContent: validTwl, scope: "user", confirmed: true }, undefined, undefined, printCtx);
+    expect(headlessUserConfirmed.isError).toBeUndefined();
+    expect(existsSync(join(harness.teaHome, "workflows", "headless-user.twl"))).toBe(true);
+
     harness.confirmResponse = true;
     const saved = await wfDraft.execute("d4", { action: "save", name: "custom-review", twlContent: validTwl, scope: "project" }, undefined, undefined, tuiCtx);
     expect(saved.isError).toBeUndefined();
@@ -372,6 +386,20 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
     await wfCmd.handler("resume", printCtx);
     expect(harness.notifications[harness.notifications.length - 1]?.text).toContain("tea trust approve");
     approveProjectTrust(harness.teaHome, repo);
+
+    // Even after project trust is approved, headless project save still rejects missing/false confirmed
+    const headlessProjUnconfirmed = await wfDraft.execute("d4a", { action: "save", name: "headless-proj", twlContent: validTwl, scope: "project" }, undefined, undefined, printCtx);
+    expect(headlessProjUnconfirmed.isError).toBe(true);
+    expect(headlessProjUnconfirmed.content[0]?.text).toContain("confirmed=true");
+    expect(existsSync(join(repo, ".tea", "workflows", "headless-proj.twl"))).toBe(false);
+
+    const headlessProjFalse = await wfDraft.execute("d4b", { action: "save", name: "headless-proj", twlContent: validTwl, scope: "project", confirmed: false }, undefined, undefined, printCtx);
+    expect(headlessProjFalse.isError).toBe(true);
+    expect(existsSync(join(repo, ".tea", "workflows", "headless-proj.twl"))).toBe(false);
+
+    const headlessProjConfirmed = await wfDraft.execute("d4c", { action: "save", name: "headless-proj", twlContent: validTwl, scope: "project", confirmed: true }, undefined, undefined, printCtx);
+    expect(headlessProjConfirmed.isError).toBeUndefined();
+    expect(existsSync(join(repo, ".tea", "workflows", "headless-proj.twl"))).toBe(true);
 
     // 4. Quoted param with spaces works (goal + optional request_ref) & /readonly blocks mutating /wf + workflow_step while allowing status
     writeFileSync(join(repo, "docs", "my spec.md"), "quoted spec", "utf8");
@@ -419,6 +447,17 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
 
     await wfCmd.handler("stop Finished testing", printCtx);
     expect(readWorkflowRunSnapshot(runPath)?.status).toBe("stopped");
+
+    // 6. CLI failure on /wf amend and /wf stop rolls back newly written evidence notes (no orphaned amend-*/stop-reason-* files)
+    const runDir = dirname(runPath);
+    const notesBeforeFailure = readdirSync(runDir).sort();
+    await wfCmd.handler('amend src "amend already stopped run"', printCtx);
+    expect(harness.notifications[harness.notifications.length - 1]?.text).toContain("Failed to amend workflow scope:");
+    expect(readdirSync(runDir).sort()).toEqual(notesBeforeFailure);
+
+    await wfCmd.handler("stop stop already stopped run", printCtx);
+    expect(harness.notifications[harness.notifications.length - 1]?.text).toContain("Failed to stop workflow:");
+    expect(readdirSync(runDir).sort()).toEqual(notesBeforeFailure);
   });
 
   it("propagates real delegated subagent mutations on error, protects custom runs_dir run.json, avoids mutating run.json on invalid dispatch, and honors teaWorkflow=false opt-out", async () => {
@@ -639,5 +678,109 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
 
     // Sanity check unused runPath variable to avoid lint noise
     expect(runPath).toContain("custom-runs");
+  });
+
+  it("sanitizes OSC/CSI/C1/bidi/newlines on /wf resume recovery errors and /wf run pre-confirmation error/cancel notifications", async () => {
+    const repo = makeTempDir("tea-wf-l2-esc-");
+    const harness = createHarness();
+    const tuiCtx = harness.makeCtx(repo, { mode: "tui" });
+    const wfCmd = harness.commands.get("wf")!;
+
+    const osc52 = "\x1b]52;c;cHdu\x07";
+    const csi = "\x1b[2J\x1b[31m";
+    const c1 = "\x9b31m";
+    const bidi = "\u202e";
+
+    // 1. /wf resume on an untrusted run.json whose active attempt id carries terminal escapes & newline
+    const badRunDir = join(repo, ".tea-workflow", "runs", "esc-wf", "r1");
+    mkdirSync(badRunDir, { recursive: true });
+    const badRunPath = join(badRunDir, "run.json");
+    writeFileSync(
+      badRunPath,
+      JSON.stringify({
+        schema_version: "twl.run.v1",
+        workflow_id: "esc-wf",
+        run_id: "r1",
+        run_ref: ".tea-workflow/runs/esc-wf/r1/run.json",
+        repo_root: repo,
+        runs_dir: ".tea-workflow/runs",
+        status: "active",
+        revision: 1,
+        finish_reached: false,
+        budget: { used: 0, limit: 1 },
+        nodes: {
+          work: {
+            id: "work",
+            spec: { execution: "coordinator" },
+            status: "running",
+            attempts: [{ id: `att${osc52}${csi}${c1}${bidi}\n#1`, status: "bound" }],
+          },
+        },
+        updated_at: "2026-12-22T00:00:00Z",
+      }),
+      "utf8",
+    );
+
+    harness.confirmResponse = true;
+    await wfCmd.handler(`resume "${badRunPath}"`, tuiCtx);
+    const resumeNote = harness.notifications[harness.notifications.length - 1]?.text ?? "";
+    expect(resumeNote).toContain("Failed to recover attempt");
+    for (const bad of ["\x1b", "\x07", "\x9b", bidi]) {
+      expect(resumeNote).not.toContain(bad);
+    }
+    expect(resumeNote).toContain('att31m #1"');
+
+    // 2. /wf run pre-confirmation compile/runs_dir error and cancelled required parameter notification
+    mkdirSync(join(repo, ".tea", "workflows"), { recursive: true });
+    writeFileSync(
+      join(repo, ".tea", "workflows", "bad-runs.twl"),
+      [
+        'workflow "bad-runs" {',
+        `  runs_dir = "blocked${bidi}-runs"`,
+        "  entry = a",
+        "  node a {",
+        '    execution = "coordinator"',
+        '    skill = "tdd"',
+        '    goal = "x"',
+        '    on "ok" -> finish',
+        "  }",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    await wfCmd.handler("run bad-runs", tuiCtx);
+    const runsDirNote = harness.notifications[harness.notifications.length - 1]?.text ?? "";
+    expect(runsDirNote).toContain('Failed to compile workflow "bad-runs"');
+    expect(runsDirNote).toContain("blocked-runs");
+    for (const bad of ["\x1b", "\x07", "\x9b", bidi]) {
+      expect(runsDirNote).not.toContain(bad);
+    }
+
+    writeFileSync(
+      join(repo, ".tea", "workflows", "cancel-param.twl"),
+      [
+        'workflow "cancel-param" {',
+        '  runs_dir = ".tea-workflow/runs"',
+        "  entry = a",
+        "  request {",
+        `    required = ["goal${bidi}"]`,
+        "  }",
+        "  node a {",
+        '    execution = "coordinator"',
+        '    skill = "tdd"',
+        '    goal = "x"',
+        '    on "ok" -> finish',
+        "  }",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    // In harness, ui.input returns undefined -> triggers cancelled required-parameter warning
+    await wfCmd.handler("run cancel-param", tuiCtx);
+    const cancelNote = harness.notifications[harness.notifications.length - 1]?.text ?? "";
+    expect(cancelNote).toContain('Cancelled: missing required parameter "goal"');
+    for (const bad of ["\x1b", "\x07", "\x9b", bidi, "\n", "\r"]) {
+      expect(cancelNote).not.toContain(bad);
+    }
   });
 });

@@ -1,10 +1,11 @@
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveMountedAgents } from "../../core/agent-cards.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { resolveExternalMounts } from "../../core/mounts.js";
 import { verifyProjectTrust } from "../../core/trust-ledger.js";
+import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
 import {
   type DiscoveredWorkflow,
   readWorkflowSourceText,
@@ -34,6 +35,14 @@ import {
 import { isEffectiveSessionReadonly } from "../plan/plan-state.js";
 import { type WorkflowObserverController, readSessionWorkflowRunPath } from "./active-run-state.js";
 
+function sanitizeSingleLine(text: string): string {
+  return sanitizeCardText(text).replace(/\n+/g, " ");
+}
+
+function notifySafe(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error"): void {
+  ctx.ui.notify(sanitizeCardText(message), level);
+}
+
 function resolveTrackedOrPinnedRunPath(ctx: ExtensionContext, observer: WorkflowObserverController): string | null {
   return observer.getTrackedPath() ?? readSessionWorkflowRunPath(ctx).runPath;
 }
@@ -45,10 +54,7 @@ function isWorkflowMutationBlockedByReadonly(
 ): boolean {
   const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
   if (isEffectiveSessionReadonly(ctx, env) || effective.guardrails.readonly) {
-    ctx.ui.notify(
-      `[guard-readonly] Cannot ${actionLabel} while read-only or plan mode is enabled. Run /readonly off or exit /plan first.`,
-      "warning",
-    );
+    notifySafe(ctx, `[guard-readonly] Cannot ${actionLabel} while read-only or plan mode is enabled. Run /readonly off or exit /plan first.`, "warning");
     return true;
   }
   return false;
@@ -129,15 +135,16 @@ async function collectMissingRequiredParams(
   for (const key of required) {
     if (rawParams[key] !== undefined && rawParams[key] !== "") continue;
     if (defaults[key] !== undefined) continue;
-    const typeLabel = formatTwlTypeSpec(types[key]);
+    const safeKey = sanitizeSingleLine(key);
+    const safeType = sanitizeSingleLine(formatTwlTypeSpec(types[key]));
     if (!ctx.hasUI) {
-      return { ok: false, error: `Missing required parameter "${key}" (${typeLabel}). Pass ${key}=<value>.` };
+      return { ok: false, error: `Missing required parameter "${safeKey}" (${safeType}). Pass ${safeKey}=<value>.` };
     }
-    const answer = await ctx.ui.input(`Workflow parameter: ${key} (${typeLabel})`, `Enter ${key}`, {
+    const answer = await ctx.ui.input(`Workflow parameter: ${safeKey} (${safeType})`, `Enter ${safeKey}`, {
       signal: ctx.signal,
     });
     if (answer === undefined || !answer.trim()) {
-      return { ok: false, error: `Cancelled: missing required parameter "${key}".` };
+      return { ok: false, error: `Cancelled: missing required parameter "${safeKey}".` };
     }
     rawParams[key] = answer.trim();
   }
@@ -172,7 +179,7 @@ async function authorizeProjectWorkflowRun(
   if (entry.source !== "project") return true;
   if (!ctx.hasUI) {
     if (verifyProjectTrust(teaHome, ctx.cwd).status !== "trusted") {
-      ctx.ui.notify("Project workflow blocked in non-TUI mode until project is trusted (run 'tea trust approve').", "error");
+      notifySafe(ctx, "Project workflow blocked in non-TUI mode until project is trusted (run 'tea trust approve').", "error");
       return false;
     }
     return true;
@@ -187,7 +194,7 @@ async function authorizeProjectWorkflowRun(
     mountedAgents,
   });
   const approved = await ctx.ui.confirm("Run repository workflow?", preview, { blockedKind: "permission", signal: ctx.signal });
-  if (!approved) ctx.ui.notify("Workflow run cancelled.", "info");
+  if (!approved) notifySafe(ctx, "Workflow run cancelled.", "info");
   return approved;
 }
 
@@ -219,18 +226,18 @@ async function initAndKickoffWorkflow(
     : await withTempTwlFileAsync(`${entry.name}.twl`, readWorkflowSourceText(entry) ?? "", runInitWithFile);
 
   if (!initRes.ok) {
-    ctx.ui.notify(`Failed to initialize workflow "${entry.name}": ${initRes.error}`, "error");
+    notifySafe(ctx, `Failed to initialize workflow "${sanitizeSingleLine(entry.name)}": ${initRes.error}`, "error");
     return;
   }
   const runRef = typeof initRes.data?.run_ref === "string" ? initRes.data.run_ref : "";
   if (!runRef) {
-    ctx.ui.notify("tea-workflow init succeeded but returned no run_ref.", "error");
+    notifySafe(ctx, "tea-workflow init succeeded but returned no run_ref.", "error");
     return;
   }
   const absRunPath = isAbsolute(runRef) ? resolve(runRef) : resolve(ctx.cwd, runRef);
   const snap = observer.pinRun(ctx, absRunPath, false);
   if (!snap) {
-    ctx.ui.notify(`Workflow initialized at ${absRunPath}, but snapshot could not be loaded.`, "warning");
+    notifySafe(ctx, `Workflow initialized at ${sanitizeSingleLine(absRunPath)}, but snapshot could not be loaded.`, "warning");
     return;
   }
   const runDirRel = `${snap.runsDir}/${snap.workflowId}/${snap.runId}`;
@@ -252,31 +259,31 @@ export async function handleWorkflowRunSubcommand(
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
   const parsed = parseKeyValueArgs(rawRest);
   if (!parsed.target) {
-    ctx.ui.notify("Usage: /wf run <name> [scope=src,docs] [param=value ...]", "warning");
+    notifySafe(ctx, "Usage: /wf run <name> [scope=src,docs] [param=value ...]", "warning");
     return;
   }
   const mounts = resolveExternalMounts(effective.mounts, ctx.cwd);
   const entry = resolveWorkflowByName(parsed.target, { cwd: ctx.cwd, teaHome, packWorkflowDirs: mounts.workflowDirs });
   if (!entry) {
-    ctx.ui.notify(`Workflow "${parsed.target}" not found. Run /wf list to see available workflows.`, "error");
+    notifySafe(ctx, `Workflow "${sanitizeSingleLine(parsed.target)}" not found. Run /wf list to see available workflows.`, "error");
     return;
   }
   const compiled = await compileCatalogEntry(entry, ctx.cwd, env);
   if (!compiled.ok) {
-    ctx.ui.notify(`Failed to compile workflow "${entry.name}":\n${compiled.error}`, "error");
+    notifySafe(ctx, `Failed to compile workflow "${sanitizeSingleLine(entry.name)}":\n${compiled.error}`, "error");
     return;
   }
   const runsDirCheck = validateRunsDirSafety(compiled.ir.runs_dir, ctx.cwd, effective.guardrails.protectedPaths);
   if (!runsDirCheck.ok) {
-    ctx.ui.notify(runsDirCheck.error, "error");
+    notifySafe(ctx, sanitizeSingleLine(runsDirCheck.error), "error");
     return;
   }
   if (!(await authorizeProjectWorkflowRun(entry, compiled.ir, teaHome, effective, mounts, ctx))) return;
 
   const filled = await collectMissingRequiredParams(compiled.ir, parsed.params, ctx);
-  if (!filled.ok) { ctx.ui.notify(filled.error, "warning"); return; }
+  if (!filled.ok) { notifySafe(ctx, filled.error, "warning"); return; }
   const coerced = coerceTwlRequestParams(parsed.params, compiled.ir.request);
-  if (!coerced.ok) { ctx.ui.notify(coerced.error, "error"); return; }
+  if (!coerced.ok) { notifySafe(ctx, sanitizeSingleLine(coerced.error), "error"); return; }
 
   const sessionId = ctx.sessionManager.getSessionId?.() ?? "session";
   const requestPayload = {
@@ -298,23 +305,26 @@ export async function handleWorkflowAnswerSubcommand(
   const runPath = resolveTrackedOrPinnedRunPath(ctx, observer);
   const snap = runPath ? readWorkflowRunSnapshot(runPath) : null;
   if (!runPath || !snap) {
-    ctx.ui.notify("No active workflow run tracked. Use /wf status or /wf attach <run.json>.", "warning");
+    notifySafe(ctx, "No active workflow run tracked. Use /wf status or /wf attach <run.json>.", "warning");
     return;
   }
   const pending = snap.pendingDecisions[0];
   if (!pending) {
-    ctx.ui.notify("Current workflow run has no pending decision.", "info");
+    notifySafe(ctx, "Current workflow run has no pending decision.", "info");
     return;
   }
   let text = answerText.trim();
   if (!text && ctx.hasUI) {
-    const prompted = await ctx.ui.input(`Decision (${pending.id} on ${pending.nodeId})`, pending.promptPreview || "Enter decision", {
+    const safeId = sanitizeSingleLine(pending.id);
+    const safeNodeId = sanitizeSingleLine(pending.nodeId);
+    const safePrompt = sanitizeSingleLine(pending.promptPreview);
+    const prompted = await ctx.ui.input(`Decision (${safeId} on ${safeNodeId})`, safePrompt || "Enter decision", {
       signal: ctx.signal,
     });
     text = prompted?.trim() ?? "";
   }
   if (!text) {
-    ctx.ui.notify("Usage: /wf answer <decision text>", "warning");
+    notifySafe(ctx, "Usage: /wf answer <decision text>", "warning");
     return;
   }
 
@@ -331,7 +341,7 @@ export async function handleWorkflowAnswerSubcommand(
     { cwd: repoRoot, env },
   );
   if (!res.ok) {
-    ctx.ui.notify(`Failed to answer decision: ${res.error}`, "error");
+    notifySafe(ctx, `Failed to answer decision: ${res.error}`, "error");
     return;
   }
 
@@ -389,21 +399,22 @@ export async function handleWorkflowAmendSubcommand(
   const runPath = resolveTrackedOrPinnedRunPath(ctx, observer);
   const snap = runPath ? readWorkflowRunSnapshot(runPath) : null;
   if (!runPath || !snap) {
-    ctx.ui.notify("No active workflow run tracked.", "warning");
+    notifySafe(ctx, "No active workflow run tracked.", "warning");
     return true;
   }
   const amendArgs = await resolveAmendArgs(rawRest, ctx);
   if (amendArgs.status === "cancelled") return false;
   if (amendArgs.status === "missing") {
-    ctx.ui.notify('Usage: /wf amend <repo-rel-path> "<reason>"', "warning");
+    notifySafe(ctx, 'Usage: /wf amend <repo-rel-path> "<reason>"', "warning");
     return true;
   }
   const { addPath, reason } = amendArgs;
   if (ctx.hasUI) {
-    const ok = await ctx.ui.confirm("Expand workflow write scope?", `Add "${addPath}" to run "${snap.runId}"?\nReason: ${reason}`, {
-      blockedKind: "permission",
-      signal: ctx.signal,
-    });
+    const ok = await ctx.ui.confirm(
+      "Expand workflow write scope?",
+      `Add "${sanitizeSingleLine(addPath)}" to run "${sanitizeSingleLine(snap.runId)}"?\nReason: ${sanitizeSingleLine(reason)}`,
+      { blockedKind: "permission", signal: ctx.signal },
+    );
     if (!ok) return false;
   }
   const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
@@ -416,7 +427,7 @@ export async function handleWorkflowAmendSubcommand(
     guardrails: effective.guardrails,
   });
   if (!note.ok) {
-    ctx.ui.notify(note.error, "error");
+    notifySafe(ctx, note.error, "error");
     return true;
   }
 
@@ -433,11 +444,11 @@ export async function handleWorkflowAmendSubcommand(
   );
   if (!res.ok) {
     note.cleanup();
-    ctx.ui.notify(`Failed to amend workflow scope: ${res.error}`, "error");
+    notifySafe(ctx, `Failed to amend workflow scope: ${res.error}`, "error");
     return true;
   }
   observer.refreshRun(ctx, { notifyOnTerminal: false, force: true });
-  ctx.ui.notify(`Expanded workflow "${snap.workflowId}" scope with "${addPath}".`, "info");
+  notifySafe(ctx, `Expanded workflow "${sanitizeSingleLine(snap.workflowId)}" scope with "${sanitizeSingleLine(addPath)}".`, "info");
   return true;
 }
 
@@ -451,15 +462,16 @@ export async function handleWorkflowStopSubcommand(
   const runPath = resolveTrackedOrPinnedRunPath(ctx, observer);
   const snap = runPath ? readWorkflowRunSnapshot(runPath) : null;
   if (!runPath || !snap) {
-    ctx.ui.notify("No active workflow run tracked.", "warning");
+    notifySafe(ctx, "No active workflow run tracked.", "warning");
     return true;
   }
   const reason = reasonArg.trim() || "Stopped by user via /wf stop.";
   if (ctx.hasUI) {
-    const ok = await ctx.ui.confirm("Stop workflow run?", `Stop "${snap.workflowId}" (${snap.runId})?\nReason: ${reason}`, {
-      blockedKind: "permission",
-      signal: ctx.signal,
-    });
+    const ok = await ctx.ui.confirm(
+      "Stop workflow run?",
+      `Stop "${sanitizeSingleLine(snap.workflowId)}" (${sanitizeSingleLine(snap.runId)})?\nReason: ${sanitizeSingleLine(reason)}`,
+      { blockedKind: "permission", signal: ctx.signal },
+    );
     if (!ok) return false;
   }
 
@@ -473,7 +485,7 @@ export async function handleWorkflowStopSubcommand(
     guardrails: effective.guardrails,
   });
   if (!note.ok) {
-    ctx.ui.notify(note.error, "error");
+    notifySafe(ctx, note.error, "error");
     return true;
   }
 
@@ -483,7 +495,7 @@ export async function handleWorkflowStopSubcommand(
   );
   if (!res.ok) {
     note.cleanup();
-    ctx.ui.notify(`Failed to stop workflow: ${res.error}`, "error");
+    notifySafe(ctx, `Failed to stop workflow: ${res.error}`, "error");
     return true;
   }
   observer.refreshRun(ctx, { notifyOnTerminal: true, force: true });
@@ -502,7 +514,7 @@ async function recoverActiveAttempts(
     ? true
     : await ctx.ui.confirm(
         "Recover interrupted workflow attempts?",
-        `Active attempt(s) found: ${snap.activeAttempts.map((a) => a.attemptId).join(", ")}.\nMark as interrupted and return node(s) to ready?`,
+        `Active attempt(s) found: ${snap.activeAttempts.map((a) => sanitizeSingleLine(a.attemptId)).join(", ")}.\nMark as interrupted and return node(s) to ready?`,
         { blockedKind: "permission", signal: ctx.signal },
       );
   if (!shouldRecover) return { ok: true, snap };
@@ -521,7 +533,7 @@ async function recoverActiveAttempts(
       { cwd: repoRoot, env },
     );
     if (!recRes.ok) {
-      ctx.ui.notify(`Failed to recover attempt "${att.attemptId}": ${recRes.error}`, "error");
+      notifySafe(ctx, `Failed to recover attempt "${sanitizeSingleLine(att.attemptId)}": ${recRes.error}`, "error");
       return { ok: false };
     }
     current = readWorkflowRunSnapshot(runPath) ?? current;
@@ -539,7 +551,7 @@ export async function handleWorkflowResumeSubcommand(
   if (isWorkflowMutationBlockedByReadonly("resume a workflow run", ctx, env)) return;
   const teaHome = resolveTeaHome(env);
   if (!ctx.hasUI && verifyProjectTrust(teaHome, ctx.cwd).status !== "trusted") {
-    ctx.ui.notify("Workflow resume blocked in non-TUI mode until project is trusted (run 'tea trust approve').", "error");
+    notifySafe(ctx, "Workflow resume blocked in non-TUI mode until project is trusted (run 'tea trust approve').", "error");
     return;
   }
   const cleaned = rawTarget.trim().replace(/^["']|["']$/g, "");
@@ -548,11 +560,15 @@ export async function handleWorkflowResumeSubcommand(
     : (resolveTrackedOrPinnedRunPath(ctx, observer) ?? discoverActiveWorkflowRuns(ctx.cwd, { maxRuns: 50 })[0]?.runPath ?? "");
   const initialSnap = runPath ? readWorkflowRunSnapshot(runPath) : null;
   if (!runPath || !initialSnap) {
-    ctx.ui.notify("No resumable active TWL workflow run found.", "info");
+    notifySafe(ctx, "No resumable active TWL workflow run found.", "info");
     return;
   }
   if (initialSnap.status !== "active") {
-    ctx.ui.notify(`Workflow "${initialSnap.workflowId}" (${initialSnap.runId}) is "${initialSnap.status}" and cannot be resumed.`, "warning");
+    notifySafe(
+      ctx,
+      `Workflow "${sanitizeSingleLine(initialSnap.workflowId)}" (${sanitizeSingleLine(initialSnap.runId)}) is "${initialSnap.status}" and cannot be resumed.`,
+      "warning",
+    );
     return;
   }
 

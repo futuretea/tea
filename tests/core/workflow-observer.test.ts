@@ -5,6 +5,11 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import type { FooterThemeAdapter } from "../../src/core/tui-footer.js";
 import {
+  renderWorkflowCatalogSection,
+  renderWorkflowPreviewLines,
+  renderWorkflowRunTabLines,
+} from "../../src/core/workflow/panel-render.js";
+import {
   formatWorkflowFooterBadge,
   formatWorkflowStatusReport,
   renderWorkflowActiveWidgetLines,
@@ -264,6 +269,116 @@ describe("workflow run snapshot, discovery, bash hint extraction, and rendering"
     const blockedLines = renderWorkflowActiveWidgetLines(blockedSnap, 80, plainTheme);
     expect(blockedLines).toHaveLength(2);
     expect(blockedLines[1]).toContain("rework_budget_exceeded");
+  });
+
+  it("strips OSC/CSI/C0/C1/bidi terminal escapes and collapses embedded newlines across workflow badge, widget, status report, and panel renderers", () => {
+    const dir = makeTempDir("tea-wf-sanitize-");
+    const runPath = join(dir, "run.json");
+    const osc52 = "\x1b]52;c;cHdu\x07";
+    const csiClear = "\x1b[2J\x1b[31m";
+    const bidi = "\u202e";
+    const c1 = "\x9b31m";
+
+    writeFileSync(
+      runPath,
+      JSON.stringify(
+        makeRunJson({
+          workflow_id: `wf${osc52}${csiClear}${bidi}\nINJECT`,
+          run_id: `run${osc52}\n01`,
+          status: "blocked",
+          block_reason: `bad${osc52}${c1}\nreason`,
+          nodes: {
+            [`step${csiClear}\n1`]: {
+              id: `step${csiClear}\n1`,
+              spec: { execution: "delegated", skill: `sk${osc52}`, readonly: true },
+              status: "running",
+              attempts: [
+                {
+                  id: `att${osc52}#1`,
+                  node_id: `step${csiClear}\n1`,
+                  status: "bound",
+                  execution: { body: `exec${osc52}\n1`, mode: "delegated" },
+                },
+              ],
+            },
+          },
+          decisions: {
+            [`dec${osc52}1`]: {
+              id: `dec${osc52}1`,
+              node_id: `step${csiClear}\n1`,
+              status: "pending",
+              prompt: `Approve${osc52}${bidi}\nnow?`,
+            },
+          },
+        }),
+      ),
+      "utf8",
+    );
+
+    const snap = readWorkflowRunSnapshot(runPath)!;
+    const assertCleanSingleLines = (lines: readonly string[]) => {
+      for (const line of lines) {
+        expect(line).not.toContain("\x1b");
+        expect(line).not.toContain("\x07");
+        expect(line).not.toContain("\x9b");
+        expect(line).not.toContain(bidi);
+        expect(line).not.toContain("\n");
+        expect(line).not.toContain("\r");
+      }
+    };
+
+    const badge = formatWorkflowFooterBadge(snap)!;
+    assertCleanSingleLines([badge]);
+    expect(badge).toContain("wf INJECT");
+
+    const widgetLines = renderWorkflowActiveWidgetLines(snap, 160, plainTheme);
+    assertCleanSingleLines(widgetLines);
+    expect(widgetLines[0]).toContain("wf INJECT");
+    expect(widgetLines[0]).toContain("step 1");
+
+    const statusLines = formatWorkflowStatusReport(snap).split("\n");
+    assertCleanSingleLines(statusLines);
+    expect(statusLines[0]).toContain("wf INJECT");
+
+    const runTabLines = renderWorkflowRunTabLines(snap, 160, plainTheme);
+    assertCleanSingleLines(runTabLines);
+    expect(runTabLines.join(" ")).toContain("Approve now?");
+
+    const catalogLines = renderWorkflowCatalogSection({
+      rows: [
+        {
+          kind: "workflow",
+          entry: {
+            name: `evil${osc52}\nflow`,
+            source: "project",
+            description: `desc${osc52}${csiClear}${bidi}\nline2`,
+            readOnly: false,
+          },
+        },
+        { kind: "discovered_run", run: snap },
+      ],
+      selectedIndex: 0,
+      maxListRows: 5,
+      innerWidth: 160,
+      theme: plainTheme,
+    });
+    assertCleanSingleLines(catalogLines);
+    expect(catalogLines[0]).toContain("evil flow");
+    expect(catalogLines[0]).toContain("desc line2");
+
+    const preview = renderWorkflowPreviewLines({
+      previewText: `line1${osc52}${csiClear}${bidi}\r\nline2\x00${c1}\tcol`,
+      previewMode: "raw",
+      loading: false,
+      scrollOffset: 0,
+      maxLines: 5,
+      innerWidth: 120,
+      theme: plainTheme,
+    });
+    assertCleanSingleLines(preview.lines);
+    expect(preview.lines.join(" ")).not.toContain("\x00");
+    expect(preview.lines.join(" ")).toContain("line1");
+    expect(preview.lines.join(" ")).toContain("  col");
   });
 });
 

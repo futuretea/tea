@@ -1,4 +1,15 @@
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -10,9 +21,10 @@ import {
   readWorkflowSourceText,
   saveWorkflowDefinition,
 } from "../../src/core/workflow/catalog.js";
-import { formatWorkflowPreviewCard } from "../../src/core/workflow/preview-render.js";
+import { formatWorkflowCatalogList, formatWorkflowPreviewCard } from "../../src/core/workflow/preview-render.js";
 import {
   coerceTwlRequestParams,
+  resolveVerifiedWorkflowRepoRoot,
   validateRunsDirSafety,
   validateTwlTextSync,
   writeRunEvidenceNoteNoSymlink,
@@ -343,5 +355,128 @@ describe("Layer 2 workflow templates, catalog, TWL compiler bridge, and safety h
     expect(
       writeRunEvidenceNoteNoSymlink({ repoRoot: repo, runDir: symRunDir, prefix: "stop", content: "stop" }).ok,
     ).toBe(false);
+
+    // Rejects non-symlink out-of-repo runDir, secretDrop payloads, and protectedPaths overlaps without creating files
+    expect(
+      writeRunEvidenceNoteNoSymlink({ repoRoot: repo, runDir: outside, prefix: "stop", content: "stop" }).ok,
+    ).toBe(false);
+    expect(readdirSync(outside)).toEqual([]);
+
+    const syntheticAws = `${"AKIA"}${"IOSFODNN7EXAMPLE"}`;
+    const secretNote = writeRunEvidenceNoteNoSymlink({
+      repoRoot: repo,
+      runDir,
+      prefix: "amend",
+      content: `Secret leak ${syntheticAws}`,
+      guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true },
+    });
+    expect(secretNote.ok).toBe(false);
+    expect(secretNote.ok ? "" : secretNote.error).toContain("guard-secret-drop");
+
+    const protectedNote = writeRunEvidenceNoteNoSymlink({
+      repoRoot: repo,
+      runDir,
+      prefix: "amend",
+      content: "Allow docs",
+      guardrails: {
+        readonly: false,
+        gitWriteAuth: false,
+        secretDrop: true,
+        protectedPaths: [{ glob: ".tea-workflow/runs/**", sourceLayer: "local" }],
+      },
+    });
+    expect(protectedNote.ok).toBe(false);
+    expect(protectedNote.ok ? "" : protectedNote.error).toContain("guard-protected-paths");
+    expect(readdirSync(runDir)).toEqual([]);
+
+    // resolveVerifiedWorkflowRepoRoot accepts contained canonical root and rejects '/', relative, uncontained, and symlinked ancestors
+    const runFile = join(runDir, "run.json");
+    writeFileSync(runFile, "{}", "utf8");
+    const fallbackCwd = join(repo, "fallback-cwd");
+    expect(resolveVerifiedWorkflowRepoRoot(repo, runFile, fallbackCwd)).toBe(realpathSync(repo));
+    expect(resolveVerifiedWorkflowRepoRoot("/", runFile, fallbackCwd)).toBe(fallbackCwd);
+    expect(resolveVerifiedWorkflowRepoRoot("../relative", runFile, fallbackCwd)).toBe(fallbackCwd);
+    expect(resolveVerifiedWorkflowRepoRoot(outside, runFile, fallbackCwd)).toBe(fallbackCwd);
+
+    const symRunFile = join(symRunDir, "run.json");
+    writeFileSync(join(outside, "run.json"), "{}", "utf8");
+    expect(existsSync(symRunFile)).toBe(true);
+    expect(resolveVerifiedWorkflowRepoRoot(repo, symRunFile, fallbackCwd)).toBe(fallbackCwd);
+  });
+
+  it("strips OSC/CSI/C0/C1/bidi escapes and embedded newlines from discoverWorkflowCatalog, formatWorkflowCatalogList, and formatWorkflowPreviewCard", () => {
+    const repo = makeTempDir("tea-wf-cat-esc-repo-");
+    const teaHome = makeTempDir("tea-wf-cat-esc-home-");
+    mkdirSync(join(repo, ".tea", "workflows"), { recursive: true });
+
+    const osc52 = "\x1b]52;c;cHdu\x07";
+    const csi = "\x1b[2J\x1b[31m";
+    const bidi = "\u202e";
+    const c1 = "\x9b31m";
+
+    const craftedTwl = [
+      `workflow "evil${osc52}" {`,
+      `  runs_dir = ".tea-workflow/runs"`,
+      `  entry = work`,
+      `  node work {`,
+      `    execution = "coordinator"`,
+      `    goal = "Build${osc52}${csi}${bidi}${c1}\nnow"`,
+      `    on "ok" -> finish`,
+      `  }`,
+      `}`,
+    ].join("\n");
+    writeFileSync(join(repo, ".tea", "workflows", "evil-esc.twl"), craftedTwl, "utf8");
+
+    const catalog = discoverWorkflowCatalog({ cwd: repo, teaHome });
+    const evilEntry = catalog.find((e) => e.name === "evil-esc");
+    expect(evilEntry).toBeDefined();
+    for (const bad of ["\x1b", "\x07", "\x9b", bidi, "\n", "\r"]) {
+      expect(evilEntry!.description).not.toContain(bad);
+    }
+    expect(evilEntry!.description).toContain("Build");
+    expect(evilEntry!.description).toContain("now");
+
+    const listText = formatWorkflowCatalogList([
+      {
+        name: `wf${osc52}\nname`,
+        source: "project",
+        description: `desc${osc52}${csi}${bidi}\nline2`,
+        readOnly: false,
+      },
+    ]);
+    for (const bad of ["\x1b", "\x07", "\x9b", bidi]) {
+      expect(listText).not.toContain(bad);
+    }
+    expect(listText).toContain("wf name [project] — desc line2");
+
+    const cardText = formatWorkflowPreviewCard({
+      name: `card${osc52}\nname`,
+      sourceLabel: `project${csi}`,
+      savePath: `/repo/${osc52}\nwf.twl`,
+      ir: {
+        id: `id${osc52}`,
+        runs_dir: `runs${osc52}\ndir`,
+        entry: [`work${csi}\n1`],
+        request: {
+          required: [`req${osc52}`],
+          defaults: { [`opt${bidi}`]: `val${osc52}\n1` },
+          types: { [`req${osc52}`]: "string" },
+        },
+        nodes: {
+          [`work${csi}\n1`]: {
+            execution: "coordinator",
+            skill: `sk${osc52}\n1`,
+            write_scope: [`src/${osc52}\napp`],
+          },
+        },
+      },
+      mountedSkillNames: new Set(),
+      mountedAgents: [],
+    });
+    for (const bad of ["\x1b", "\x07", "\x9b", bidi]) {
+      expect(cardText).not.toContain(bad);
+    }
+    expect(cardText).toContain("Workflow Preview: card name [project]");
+    expect(cardText).toContain("write_scope: src/ app");
   });
 });

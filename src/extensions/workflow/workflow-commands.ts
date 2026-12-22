@@ -4,6 +4,7 @@ import { resolveMountedAgents } from "../../core/agent-cards.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { resolveExternalMounts } from "../../core/mounts.js";
+import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
 import {
   type DiscoveredWorkflow,
   discoverWorkflowCatalog,
@@ -85,6 +86,14 @@ function isTeaWorkflowEnabledForCompletion(cwd: string | null, env: NodeJS.Proce
   return effective.bundledExtensions.teaWorkflow !== false;
 }
 
+function sanitizeSingleLine(text: string): string {
+  return sanitizeCardText(text).replace(/\n+/g, " ");
+}
+
+function notifySafe(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error"): void {
+  ctx.ui.notify(sanitizeCardText(message), level);
+}
+
 function completeWorkflowNameArg(
   sub: string,
   nameNeedle: string,
@@ -96,8 +105,8 @@ function completeWorkflowNameArg(
     .filter((entry) => entry.name.toLowerCase().startsWith(nameNeedle))
     .map((entry) => ({
       value: `${sub} ${entry.name}`,
-      label: entry.name,
-      description: `[${entry.source}] ${entry.description}`,
+      label: sanitizeSingleLine(entry.name),
+      description: `[${entry.source}] ${sanitizeSingleLine(entry.description)}`,
     }));
   return hits.length > 0 ? hits : null;
 }
@@ -169,6 +178,18 @@ function loadCatalogContext(cwd: string, env: NodeJS.ProcessEnv) {
   return { teaHome, effective, mountedSkillNames, mountedAgents, catalog };
 }
 
+async function compileDiscoveredWorkflow(
+  entry: DiscoveredWorkflow,
+  sourceText: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+) {
+  return entry.filePath
+    ? await compileTwlFileAsync(entry.filePath, cwd, env, signal)
+    : await withTempTwlFileAsync(`${entry.name}.twl`, sourceText, (tmp) => compileTwlFileAsync(tmp, cwd, env, signal));
+}
+
 async function handleShowCommand(rawRest: string, ctx: ExtensionContext, env: NodeJS.ProcessEnv): Promise<void> {
   const parts = rawRest.trim().split(/\s+/).filter(Boolean);
   const rawMode = parts.includes("--raw");
@@ -189,14 +210,12 @@ async function handleShowCommand(rawRest: string, ctx: ExtensionContext, env: No
     return;
   }
   if (rawMode) {
-    ctx.ui.notify(sourceText, "info");
+    ctx.ui.notify(sanitizeCardText(sourceText), "info");
     return;
   }
-  const compiled = entry.filePath
-    ? await compileTwlFileAsync(entry.filePath, ctx.cwd, env)
-    : await withTempTwlFileAsync(`${entry.name}.twl`, sourceText, (tmp) => compileTwlFileAsync(tmp, ctx.cwd, env));
+  const compiled = await compileDiscoveredWorkflow(entry, sourceText, ctx.cwd, env);
   if (!compiled.ok) {
-    ctx.ui.notify(`Workflow "${entry.name}" failed compile-def:\n${compiled.error}`, "error");
+    ctx.ui.notify(`Workflow "${sanitizeSingleLine(entry.name)}" failed compile-def:\n${sanitizeCardText(compiled.error)}`, "error");
     return;
   }
   ctx.ui.notify(
@@ -308,10 +327,8 @@ async function renderWorkflowEntryPreview(
   const sourceText = readWorkflowSourceText(entry);
   if (!sourceText) return `Unable to read workflow "${entry.name}".`;
   if (mode === "raw") return sourceText;
-  const compiled = entry.filePath
-    ? await compileTwlFileAsync(entry.filePath, cwd, env, signal)
-    : await withTempTwlFileAsync(`${entry.name}.twl`, sourceText, (tmp) => compileTwlFileAsync(tmp, cwd, env, signal));
-  if (!compiled.ok) return `Workflow "${entry.name}" failed compile-def:\n${compiled.error}`;
+  const compiled = await compileDiscoveredWorkflow(entry, sourceText, cwd, env, signal);
+  if (!compiled.ok) return `Workflow "${sanitizeSingleLine(entry.name)}" failed compile-def:\n${sanitizeCardText(compiled.error)}`;
   return formatWorkflowPreviewCard({
     name: entry.name,
     ir: compiled.ir,
@@ -337,7 +354,7 @@ async function applyWorkflowPanelAction(
     case "attach": {
       const snap = readWorkflowRunSnapshot(action.runPath);
       if (!snap) {
-        ctx.ui.notify(`Unable to read valid workflow run at: ${action.runPath}`, "error");
+        notifySafe(ctx, `Unable to read valid workflow run at: ${sanitizeSingleLine(action.runPath)}`, "error");
         return "done";
       }
       observer.pinRun(ctx, snap.runPath, false);
@@ -410,7 +427,7 @@ async function handleDefaultOverviewCommand(
   const CREATE_LABEL = "+ Create new workflow (/wf new)";
   const SAVE_LABEL = "+ Crystallize current session (/wf save)";
   const options = [
-    ...catalog.map((e) => `${e.name} [${e.source}] — ${e.description}`),
+    ...catalog.map((e) => `${sanitizeSingleLine(e.name)} [${e.source}] — ${sanitizeSingleLine(e.description)}`),
     CREATE_LABEL,
     SAVE_LABEL,
   ];

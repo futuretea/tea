@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { makeLinesComponent } from "../../core/subagent-render.js";
+import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { formatWorkflowFooterBadge, renderWorkflowActiveWidgetLines } from "../../core/workflow/run-render.js";
 import {
@@ -119,7 +120,9 @@ function refreshTrackedSnapshot(
     prev.status === "active" &&
     (next.status === "completed" || next.status === "stopped")
   ) {
-    ctx.ui.notify(`Workflow "${next.workflowId}" (${next.runId}) ${next.status}.`, "info");
+    const safeWfId = sanitizeCardText(next.workflowId).replace(/\n+/g, " ");
+    const safeRunId = sanitizeCardText(next.runId).replace(/\n+/g, " ");
+    ctx.ui.notify(`Workflow "${safeWfId}" (${safeRunId}) ${next.status}.`, "info");
   }
   return next;
 }

@@ -1,8 +1,13 @@
+import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 import type { WorkflowNodeSnapshot, WorkflowRunSnapshot } from "./run-snapshot.js";
 
 const MAX_FOOTER_WORKFLOW_ID_CHARS = 18;
 const MAX_INLINE_RAIL_NODES = 6;
+
+function sanitizeSingleLine(text: string): string {
+  return sanitizeCardText(text).replace(/\n+/g, " ");
+}
 
 export function formatWorkflowNodeGlyph(
   status: string,
@@ -25,8 +30,9 @@ export function renderWorkflowNodeRail(
   const arrow = theme.fg("dim", " → ");
   const items = shown.map((node) => {
     const { glyph } = formatWorkflowNodeGlyph(node.status, theme);
+    const safeId = sanitizeSingleLine(node.nodeId);
     const labelColor = node.status === "running" || node.status === "waiting_decision" ? "text" : node.status === "done" ? "muted" : "dim";
-    const name = node.status === "running" ? theme.bold(theme.fg(labelColor, node.nodeId)) : theme.fg(labelColor, node.nodeId);
+    const name = node.status === "running" ? theme.bold(theme.fg(labelColor, safeId)) : theme.fg(labelColor, safeId);
     return `${glyph}${name}`;
   });
   const suffix = nodes.length > maxNodes ? theme.fg("dim", ` +${nodes.length - maxNodes}`) : "";
@@ -44,7 +50,7 @@ function formatBudgetPart(budget: WorkflowRunSnapshot["budget"]): string {
 
 export function formatWorkflowFooterBadge(snapshot: WorkflowRunSnapshot | null): string | undefined {
   if (!snapshot) return undefined;
-  const wfLabel = truncateLabel(snapshot.workflowId, MAX_FOOTER_WORKFLOW_ID_CHARS);
+  const wfLabel = truncateLabel(sanitizeSingleLine(snapshot.workflowId), MAX_FOOTER_WORKFLOW_ID_CHARS);
   if (snapshot.status === "blocked") return `[WF:${wfLabel} BLOCKED]`;
   if (snapshot.status !== "active") return undefined;
   if (snapshot.pendingDecisions.length > 0) return `[WF:${wfLabel} DECISION]`;
@@ -54,18 +60,19 @@ export function formatWorkflowFooterBadge(snapshot: WorkflowRunSnapshot | null):
 function formatPrimaryStepSummary(snapshot: WorkflowRunSnapshot): string {
   const active = snapshot.activeAttempts[0];
   if (active) {
+    const safeExecMode = sanitizeSingleLine(active.executionMode);
     const roleTag = active.executor
-      ? `@${active.executor}`
+      ? `@${sanitizeSingleLine(active.executor)}`
       : active.skill
-        ? `${active.executionMode}:${active.skill}`
-        : active.executionMode;
+        ? `${safeExecMode}:${sanitizeSingleLine(active.skill)}`
+        : safeExecMode;
     const more = snapshot.activeAttempts.length > 1 ? ` +${snapshot.activeAttempts.length - 1}` : "";
-    return `${active.nodeId} (${roleTag})${more}`;
+    return `${sanitizeSingleLine(active.nodeId)} (${roleTag})${more}`;
   }
   const ready = snapshot.readyNodes[0];
   if (ready) {
     const more = snapshot.readyNodes.length > 1 ? ` +${snapshot.readyNodes.length - 1}` : "";
-    return `ready: ${ready.nodeId}${more}`;
+    return `ready: ${sanitizeSingleLine(ready.nodeId)}${more}`;
   }
   if (snapshot.finishReached) return "ready to finish";
   return snapshot.status;
@@ -83,7 +90,7 @@ export function renderWorkflowActiveWidgetLines(
   const sep = theme.fg("dim", " · ");
   const headerColor = snapshot.status === "blocked" ? "error" : snapshot.pendingDecisions.length > 0 ? "warning" : "accent";
   const prefix = theme.bold(theme.fg(headerColor, "▸ WF"));
-  const wfName = theme.fg("text", snapshot.workflowId);
+  const wfName = theme.fg("text", sanitizeSingleLine(snapshot.workflowId));
   const progress = theme.fg("muted", `(${snapshot.nodeStats.done}/${snapshot.nodeStats.total})`);
   const step = theme.fg("text", formatPrimaryStepSummary(snapshot));
   const budget = theme.fg("dim", formatBudgetPart(snapshot.budget));
@@ -98,11 +105,12 @@ export function renderWorkflowActiveWidgetLines(
 
   const pending = snapshot.pendingDecisions[0];
   if (pending) {
-    const detail = pending.promptPreview ? `: ${pending.promptPreview}` : "";
-    const decisionLine = `   ${theme.fg("dim", "⎿")} ${theme.fg("warning", `Waiting decision (${pending.id}) on ${pending.nodeId}`)}${theme.fg("muted", detail)}`;
+    const safePreview = sanitizeSingleLine(pending.promptPreview);
+    const detail = safePreview ? `: ${safePreview}` : "";
+    const decisionLine = `   ${theme.fg("dim", "⎿")} ${theme.fg("warning", `Waiting decision (${sanitizeSingleLine(pending.id)}) on ${sanitizeSingleLine(pending.nodeId)}`)}${theme.fg("muted", detail)}`;
     lines.push(truncateAnsiToWidth(decisionLine, safeWidth));
   } else if (snapshot.status === "blocked") {
-    const reason = snapshot.blockReason ?? "workflow blocked";
+    const reason = sanitizeSingleLine(snapshot.blockReason ?? "workflow blocked");
     const blockedLine = `   ${theme.fg("dim", "⎿")} ${theme.fg("error", `Blocked: ${reason}`)}${sep}${theme.fg("dim", "/wf")}`;
     lines.push(truncateAnsiToWidth(blockedLine, safeWidth));
   }
@@ -112,35 +120,38 @@ export function renderWorkflowActiveWidgetLines(
 
 export function formatWorkflowStatusReport(snapshot: WorkflowRunSnapshot): string {
   const lines = [
-    `Workflow: ${snapshot.workflowId} (run: ${snapshot.runId})`,
+    `Workflow: ${sanitizeSingleLine(snapshot.workflowId)} (run: ${sanitizeSingleLine(snapshot.runId)})`,
     `- Status: ${snapshot.status} | revision=${snapshot.revision} | finish_reached=${snapshot.finishReached ? "yes" : "no"}`,
     `- Progress: done=${snapshot.nodeStats.done}/${snapshot.nodeStats.total} | running=${snapshot.nodeStats.running} | ready=${snapshot.nodeStats.ready} | waiting_decision=${snapshot.nodeStats.waitingDecision}`,
     `- Budget: ${formatBudgetPart(snapshot.budget)}`,
-    `- Run file: ${snapshot.runPath}`,
+    `- Run file: ${sanitizeSingleLine(snapshot.runPath)}`,
   ];
   if (snapshot.blockReason) {
-    lines.push(`- Block reason: ${snapshot.blockReason}`);
+    lines.push(`- Block reason: ${sanitizeSingleLine(snapshot.blockReason)}`);
   }
   if (snapshot.activeAttempts.length > 0) {
     lines.push("- Active attempts:");
     for (const a of snapshot.activeAttempts) {
-      const execPart = a.executor ? ` executor=${a.executor}` : "";
-      const skillPart = a.skill ? ` skill=${a.skill}` : "";
+      const execPart = a.executor ? ` executor=${sanitizeSingleLine(a.executor)}` : "";
+      const skillPart = a.skill ? ` skill=${sanitizeSingleLine(a.skill)}` : "";
       const scopePart = a.readonly
         ? " readonly"
         : a.writeScope.length > 0
-          ? ` write_scope=[${a.writeScope.join(", ")}]`
+          ? ` write_scope=[${a.writeScope.map(sanitizeSingleLine).join(", ")}]`
           : "";
-      lines.push(`  * ${a.nodeId} (${a.attemptId}, ${a.status}, ${a.executionMode}${skillPart}${execPart}${scopePart})`);
+      lines.push(
+        `  * ${sanitizeSingleLine(a.nodeId)} (${sanitizeSingleLine(a.attemptId)}, ${sanitizeSingleLine(a.status)}, ${sanitizeSingleLine(a.executionMode)}${skillPart}${execPart}${scopePart})`,
+      );
     }
   }
   if (snapshot.readyNodes.length > 0) {
-    lines.push(`- Ready nodes: ${snapshot.readyNodes.map((n) => n.nodeId).join(", ")}`);
+    lines.push(`- Ready nodes: ${snapshot.readyNodes.map((n) => sanitizeSingleLine(n.nodeId)).join(", ")}`);
   }
   if (snapshot.pendingDecisions.length > 0) {
     lines.push("- Pending decisions:");
     for (const d of snapshot.pendingDecisions) {
-      lines.push(`  * ${d.id} on ${d.nodeId}: ${d.promptPreview || "(no prompt)"}`);
+      const safePreview = sanitizeSingleLine(d.promptPreview);
+      lines.push(`  * ${sanitizeSingleLine(d.id)} on ${sanitizeSingleLine(d.nodeId)}: ${safePreview || "(no prompt)"}`);
     }
   }
   return lines.join("\n");

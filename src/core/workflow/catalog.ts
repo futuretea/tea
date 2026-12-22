@@ -17,6 +17,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { GuardrailsConfig } from "../config-schema.js";
 import { scanHighConfidenceSecrets } from "../guardrails.js";
 import { findProtectedPathHitForFile } from "../protected-paths.js";
+import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
 import { BUILTIN_WORKFLOW_TEMPLATES } from "./builtin-templates.js";
 import { MAX_TWL_SOURCE_BYTES, validateTwlTextSync } from "./twl-cli.js";
 
@@ -69,11 +70,22 @@ function readRegularTwlNoFollow(filePath: string): string | null {
   }
 }
 
+function sanitizeSummaryLine(text: string): string {
+  return sanitizeCardText(text).replace(/\n+/g, " ").trim();
+}
+
 function extractWorkflowSummaryLine(sourceText: string): string {
   const goalMatch = /goal\s*=\s*"([^"]{1,100})"/m.exec(sourceText);
-  if (goalMatch?.[1]) return goalMatch[1];
+  if (goalMatch?.[1]) {
+    const cleaned = sanitizeSummaryLine(goalMatch[1]);
+    if (cleaned) return cleaned;
+  }
   const wfMatch = /workflow\s+"([^"]+)"/m.exec(sourceText);
-  return wfMatch?.[1] ? `TWL workflow "${wfMatch[1]}"` : "TWL workflow definition";
+  if (wfMatch?.[1]) {
+    const cleaned = sanitizeSummaryLine(wfMatch[1]);
+    if (cleaned) return `TWL workflow "${cleaned}"`;
+  }
+  return "TWL workflow definition";
 }
 
 function scanWorkflowDir(
