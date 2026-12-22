@@ -81,6 +81,7 @@ function validateTargetFile(configPath: string): { ok: true } | { ok: false; err
 
 function applyPromptSuggestionPatch(
   root: Record<string, unknown>,
+  target: PromptSuggestionConfigTarget,
   update: PromptSuggestionConfigUpdate,
 ): void {
   const existing = isRecord(root.promptSuggestion) ? { ...root.promptSuggestion } : {};
@@ -88,10 +89,12 @@ function applyPromptSuggestionPatch(
     existing.enabled = update.enabled;
   }
   if (update.model === null) {
-    delete existing.model;
+    if (target === "local") existing.model = null;
+    else delete existing.model;
   } else if (typeof update.model === "string") {
     const trimmed = update.model.trim();
     if (trimmed) existing.model = trimmed;
+    else if (target === "local") existing.model = null;
     else delete existing.model;
   }
   if (Object.keys(existing).length === 0) {
@@ -146,7 +149,7 @@ export async function persistPromptSuggestionConfig(
     }
 
     const next: Record<string, unknown> = { ...parsed };
-    applyPromptSuggestionPatch(next, update);
+    applyPromptSuggestionPatch(next, target, update);
     try {
       atomicWriteJsonFile(configPath, next);
     } catch (err) {

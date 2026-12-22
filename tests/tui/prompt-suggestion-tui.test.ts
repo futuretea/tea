@@ -112,10 +112,17 @@ describe("TeaPromptEditor ghost text, Tab acceptance, and ComposerHintController
     expect(onSubmit).not.toHaveBeenCalled();
     expect(hints.getSnapshot().intent).toBe("prompt");
 
-    // Pressing Tab when non-empty does not overwrite user draft
+    // Pressing RightArrow (\x1b[C) on empty editor also fills text without submitting
+    editor.setText("");
+    editor.handleInput("\x1b[C");
+    expect(editor.getText()).toBe(currentSuggestion);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Pressing Tab or RightArrow when non-empty does not overwrite user draft
     editor.setText("custom draft");
     currentSuggestion = "different suggestion";
     editor.handleInput("\t");
+    editor.handleInput("\x1b[C");
     expect(editor.getText()).toBe("custom draft");
 
     // Clearing draft restores ghost suggestion until superseded
@@ -130,10 +137,11 @@ describe("TeaPromptEditor ghost text, Tab acceptance, and ComposerHintController
     expect(hints.getSnapshot().intent).toBe("empty");
     expect(hints.getSnapshot().hasSuggestion).toBe(false);
 
-    // Bracketed paste chunk containing Tab does not accept suggestion
+    // Bracketed paste chunk containing Tab or RightArrow does not accept suggestion
     editor.setText("");
     editor.handleInput("\x1b[200~");
     editor.handleInput("\t");
+    editor.handleInput("\x1b[C");
     editor.handleInput("\x1b[201~");
     expect(editor.getText()).not.toBe("different suggestion");
   });
@@ -621,6 +629,125 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     expect(timeoutSignal?.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(PROMPT_SUGGESTION_TIMEOUT_MS);
     expect(timeoutSignal?.aborted).toBe(true);
+  });
+
+  it("skips scheduling when draft is non-empty, aborts in-flight generation on typing, forwards session state & command allowlist, and supports /suggestions model", async () => {
+    vi.useFakeTimers();
+    const teaHome = makeTempDir("tea-sug-smart-home-");
+    const cwd = makeTempDir("tea-sug-smart-cwd-");
+    const env = { TEA_HOME: teaHome };
+    const capturedPrompts: string[] = [];
+    let activeSignal: AbortSignal | undefined;
+    let resolveInFlight!: (val: unknown) => void;
+    let mode: "hang" | "reply" = "reply";
+
+    const fastModel = { provider: "openai", id: "gpt-4o-mini" };
+    const entries = [
+      { type: "custom", customType: "tea-turn-header", data: { text: "older", skillName: "stale-skill" } },
+      { type: "custom", customType: "tea-plan-state", data: { phase: "reviewing", planId: "20261222-test-plan", revision: 1 } },
+      { type: "custom", customType: "tea-turn-header", data: { text: "review", skillName: "write-plan" } },
+      { type: "message", message: { role: "user", content: "Prepare plan" } },
+      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Plan ready for review." }] } },
+      { type: "custom_message", customType: "tea-gate-blocked", content: "gate failed", display: true },
+    ];
+
+    const streamSpy = vi.fn((_m: unknown, context: { messages: Array<{ content: string }> }, opts: { signal?: AbortSignal }) => {
+      capturedPrompts.push(context.messages[0]?.content ?? "");
+      activeSignal = opts.signal;
+      if (mode === "hang") {
+        return { result: () => new Promise((resolve) => { resolveInFlight = resolve; }) };
+      }
+      return {
+        result: async () => ({
+          role: "assistant",
+          stopReason: "stop",
+          content: [{ type: "text", text: "/plan approve" }],
+          usage: { input: 20, output: 4, totalTokens: 24, cost: { total: 0.0001 } },
+        }),
+      };
+    });
+
+    const mock = makeMockCtx({
+      cwd,
+      entries,
+      availableModels: [{ provider: "openai", id: "gpt-5" }, fastModel],
+      authedProviders: new Set(["openai"]),
+      streamSimple: streamSpy as never,
+    });
+    const harness = createExtensionHarness(env, () => mock.advanceLeafId(), [
+      { name: "plan", description: "Plan mode", source: "extension" },
+      { name: "clear", description: "Clear session", source: "extension" },
+    ]);
+    harness.emit("session_start", {}, mock.ctx);
+    const editor = mock.getEditor()!;
+
+    // 1. Non-empty draft at agent_settled skips background generation completely
+    editor.setText("already typing");
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Prepare plan" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).not.toHaveBeenCalled();
+
+    // 2. Empty draft generates suggestion with <session_state> and allows whitelisted /plan approve
+    editor.setText("");
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Prepare plan" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    expect(capturedPrompts[0]).toContain("plan_phase: reviewing");
+    expect(capturedPrompts[0]).toContain("last_skill: write-plan");
+    expect(capturedPrompts[0]).not.toContain("stale-skill");
+    expect(capturedPrompts[0]).toContain("last_gate: blocked");
+    expect(capturedPrompts[0]).toContain("/plan");
+    expect(capturedPrompts[0]).not.toContain("/clear");
+    editor.handleInput("\x1b[C");
+    expect(editor.getText()).toBe("/plan approve");
+
+    // 3. Typing mid-flight aborts pending streamSimple and prevents stale usage
+    mode = "hang";
+    editor.setText("");
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Prepare plan" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+    expect(activeSignal?.aborted).toBe(false);
+    const usageCountBefore = harness.usageRecords.length;
+    editor.handleInput("a");
+    expect(activeSignal?.aborted).toBe(true);
+    resolveInFlight({
+      role: "assistant",
+      stopReason: "stop",
+      content: [{ type: "text", text: "Late suggestion" }],
+      usage: { input: 20, output: 4, totalTokens: 24, cost: { total: 0.0001 } },
+    });
+    await flushMicroAndMacroTasks();
+    expect(harness.usageRecords.length).toBe(usageCountBefore);
+
+    // 4. /suggestions model sets valid model, rejects unknown model fail-closed, and resets Layer 2 inherited model
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ promptSuggestion: { enabled: true, model: "openai/missing-layer2-model" } }),
+      "utf8",
+    );
+    await harness.runCommand("suggestions", "model openai/unknown-model", mock.ctx);
+    expect(mock.notifications.at(-1)?.level).toBe("error");
+
+    await harness.runCommand("suggestions", "model openai/gpt-4o-mini", mock.ctx);
+    expect(mock.notifications.at(-1)?.level).toBe("info");
+    expect(JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8"))).toEqual({
+      promptSuggestion: { model: "openai/gpt-4o-mini" },
+    });
+
+    await harness.runCommand("suggestions", "model reset", mock.ctx);
+    expect(mock.notifications.at(-1)?.level).toBe("info");
+    expect(JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8"))).toEqual({
+      promptSuggestion: { model: null },
+    });
+    // Effective config now clears Layer 2's broken model and falls back to current session model
+    await harness.runCommand("suggestions", "status", mock.ctx);
+    expect(mock.notifications.at(-1)?.level).toBe("info");
+    expect(mock.notifications.at(-1)?.message).toContain("current session model");
+    expect(mock.notifications.at(-1)?.message).not.toContain("missing-layer2-model");
   });
 });
 

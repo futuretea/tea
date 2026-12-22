@@ -278,7 +278,7 @@ export class TeaPromptEditor extends CustomEditor {
       this.tui.requestRender();
       return true;
     }
-    if (this.matchesEditorAction(data, "tui.input.tab")) {
+    if (this.matchesEditorAction(data, "tui.input.tab") || matchesKey(data, "right")) {
       this.setText(suggestion);
       this.tui.requestRender();
       return true;
@@ -380,7 +380,7 @@ function installPromptEditor(
   if (typeof ui.setEditorComponent !== "function") return false;
   if (typeof ui.getEditorComponent === "function" && ui.getEditorComponent() !== undefined) return false;
   ui.setEditorComponent((tui, editorTheme, keybindings) => {
-    const editor = new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text) => hints.onDraftChange(text), suggestions, { isIdle, onModelCommand });
+    const editor = new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text) => { hints.onDraftChange(text); suggestions.onDraftChange(text); }, suggestions, { isIdle, onModelCommand });
     onEditorCreated(editor);
     return editor;
   });
@@ -406,6 +406,7 @@ export function registerPromptEditorExtension(pi: ExtensionAPI, env: NodeJS.Proc
     env,
     (visible) => { hints.setHasSuggestion(visible); activeEditor?.requestRender(); },
     () => activeEditor !== undefined,
+    () => (activeEditor ? activeEditor.getText().length === 0 : true),
   );
   registerSuggestionsCommand(pi, suggestions, env);
   pi.on("session_start", (_event, ctx) => {

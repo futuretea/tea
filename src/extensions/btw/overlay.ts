@@ -332,7 +332,7 @@ export class TeaBtwOverlay {
   }
 
   private applyEditingKey(key: BtwSpecialKey): boolean {
-    if (key === "tab") {
+    if (key === "tab" || (key === "right" && this.draft.length === 0)) {
       const suggestion = this.resolveVisibleSuggestion();
       if (!suggestion) return false;
       this.draft = suggestion;
@@ -384,7 +384,7 @@ export class TeaBtwOverlay {
     const budget = width - measureVisibleWidth(title) - 3;
     const hasSuggestion = this.resolveVisibleSuggestion() !== null;
     const hints = hasSuggestion
-      ? [`Tab accept · Ctrl+\` main · Shift+Tab ${sizeLabel} · `, "Tab accept · Ctrl+` main · ", "Ctrl+` main · ", ""]
+      ? [`Tab/→ accept · Ctrl+\` main · Shift+Tab ${sizeLabel} · `, "Tab/→ accept · Ctrl+` main · ", "Tab accept · Ctrl+` main · ", "Ctrl+` main · ", ""]
       : [`Ctrl+\` main · Shift+Tab ${sizeLabel} · `, "Ctrl+` main · ", ""];
     const action = hints.map((hint) => `${hint}${escape}${scrollTag}`)
       .find((hint) => measureVisibleWidth(hint) <= budget) ?? escape;

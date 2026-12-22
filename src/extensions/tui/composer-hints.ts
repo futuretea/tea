@@ -87,7 +87,7 @@ function formatSuggestionHintLine(safeWidth: number, theme: ActionHintTheme): st
   const sep = theme.fg("dim", " · ");
   const fullActions = formatActionHintItems(
     [
-      { key: "Tab", label: "accept" },
+      { key: "Tab/→", label: "accept" },
       { key: "Esc", label: "dismiss" },
     ],
     theme,

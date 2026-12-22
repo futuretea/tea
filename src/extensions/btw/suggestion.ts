@@ -90,7 +90,7 @@ export class BtwSuggestionController {
     const cfg = this.readConfig(ctx.cwd);
     if (!cfg.enabled) return;
 
-    const recent = buildRecentConversationPromptFromEntries(exchangesToEntries(exchanges));
+    const recent = buildRecentConversationPromptFromEntries(exchangesToEntries(exchanges), { mode: "btw" });
     if (!recent.hasContext) return;
 
     const resolved = resolvePromptSuggestionModel({

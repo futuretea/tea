@@ -265,7 +265,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     );
     expect(ghostRendered.wrappedRows).toEqual([]);
     expect(ghostRendered.rows.join("\n")).toContain("Inspect the guardrails test next");
-    expect(ghostRendered.rows.join("\n")).toContain("Tab accept");
+    expect(ghostRendered.rows.join("\n")).toContain("Tab/→ accept");
 
     overlay.handleInput("hello");
     expect(suggestion).toBeNull();

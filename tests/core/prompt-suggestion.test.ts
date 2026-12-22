@@ -5,11 +5,16 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resolveEffectiveConfig } from "../../src/core/config-layers.js";
 import { persistPromptSuggestionConfig } from "../../src/core/config/prompt-suggestion-config.js";
 import {
+  PROMPT_SUGGESTION_BTW_INSTRUCTION,
   PROMPT_SUGGESTION_MAX_CHARS,
+  PROMPT_SUGGESTION_MAX_OUTPUT_TOKENS,
   PROMPT_SUGGESTION_SKILL_INSTRUCTION,
   type PromptSuggestionEntryLike,
+  buildPromptSuggestionStreamOptions,
   buildRecentConversationPromptFromEntries,
+  extractLastTurnActionFootprint,
   hasStoppedFinalAssistant,
+  rankSkillsForSuggestion,
   resolvePromptSuggestionModel,
   sanitizeSuggestionText,
   validatePromptSuggestion,
@@ -96,15 +101,15 @@ describe("promptSuggestion config layers and atomic persistence", () => {
 });
 
 describe("prompt suggestion context builder and validator", () => {
-  it("extracts last 3 plain-text turns, strips injected tags, and checks stopped final assistant", () => {
+  it("extracts last 3 plain-text turns with turn-1 task_goal anchor, strips injected tags, and checks stopped final assistant", () => {
     const entries: PromptSuggestionEntryLike[] = [
       { type: "message", message: { role: "user", content: "turn 1" } },
       { type: "message", message: { role: "assistant", content: [{ type: "text", text: "reply 1" }], stopReason: "stop" } },
       { type: "message", message: { role: "user", content: "turn 2" } },
       { type: "message", message: { role: "assistant", content: [{ type: "text", text: "reply 2" }], stopReason: "stop" } },
       { type: "message", message: { role: "user", content: "turn 3" } },
-      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "calling tool" }, { type: "toolCall" }], stopReason: "toolUse" } },
-      { type: "message", message: { role: "toolResult", content: "tool output" } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "calling tool" }, { type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "pnpm test" } }], stopReason: "toolUse" } },
+      { type: "message", message: { role: "toolResult", toolCallId: "tc-1", toolName: "bash", isError: false, content: "tool output" } },
       { type: "message", message: { role: "user", content: "<system-reminder>hidden</system-reminder>steering note" } },
       { type: "message", message: { role: "assistant", content: [{ type: "text", text: "reply 3 final" }], stopReason: "stop" } },
       { type: "message", message: { role: "user", content: "<tea-runaway-hint>hint</tea-runaway-hint><skill name=\"x\">body</skill>run unit tests" } },
@@ -115,11 +120,14 @@ describe("prompt suggestion context builder and validator", () => {
     const built = buildRecentConversationPromptFromEntries(entries);
     expect(built.hasContext).toBe(true);
     expect(built.latestUserText).toBe("run unit tests");
-    expect(built.prompt).not.toContain("turn 1");
-    expect(built.prompt).toContain("turn 2");
-    expect(built.prompt).toContain("steering note");
-    expect(built.prompt).toContain("reply 3 final");
-    expect(built.prompt).toContain("Tests passed; ready to commit.");
+    expect(built.prompt).toContain("<task_goal>\nturn 1\n</task_goal>");
+    const conversationPart = built.prompt.slice(built.prompt.indexOf("<conversation>"));
+    expect(conversationPart).not.toContain("turn 1");
+    expect(conversationPart).not.toContain("reply 1");
+    expect(conversationPart).toContain("turn 2");
+    expect(conversationPart).toContain("steering note");
+    expect(conversationPart).toContain("reply 3 final");
+    expect(conversationPart).toContain("Tests passed; ready to commit.");
     expect(built.prompt).not.toContain("<system-reminder>");
     expect(built.prompt).not.toContain("<tea-runaway-hint>");
     expect(built.prompt).not.toContain("<skill ");
@@ -176,8 +184,39 @@ describe("prompt suggestion context builder and validator", () => {
       ),
     ).toEqual({ ok: false, abstained: false });
 
-    // ANSI/control sanitization
-    expect(sanitizeSuggestionText("\x1b[31mRun\x1b[0m tests\u202e now\x07")).toBe("Run tests now");
+    // ANSI/control/implicit BiDi sanitization and outer quote stripping
+    expect(sanitizeSuggestionText("\x1b[31mRun\x1b[0m tests\u202e\u061c\u200e\u200f now\x07")).toBe("Run tests now");
+    expect(
+      validatePromptSuggestion(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '"Run pnpm test"' }] },
+        "update config",
+      ),
+    ).toEqual({ ok: true, text: "Run pnpm test" });
+    expect(
+      validatePromptSuggestion(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "“提交这次改动”" }] },
+        "fix bug",
+      ),
+    ).toEqual({ ok: true, text: "提交这次改动" });
+    expect(
+      validatePromptSuggestion(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '"none"' }] },
+        "hi",
+      ),
+    ).toEqual({ ok: false, abstained: true });
+    // Separate quoted/backticked spans must NOT be stripped
+    expect(
+      validatePromptSuggestion(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "`pnpm test` and `pnpm build`" }] },
+        "hi",
+      ),
+    ).toEqual({ ok: true, text: "`pnpm test` and `pnpm build`" });
+    expect(
+      validatePromptSuggestion(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '"foo" vs "bar"' }] },
+        "hi",
+      ),
+    ).toEqual({ ok: true, text: '"foo" vs "bar"' });
   });
 
   it("resolves configured promptSuggestion.model fail-closed without falling back to session model", () => {
@@ -249,9 +288,21 @@ describe("prompt suggestion context builder and validator", () => {
       ),
     ).toEqual({ ok: true, text: "/skill:review-code check auth.ts" });
 
-    // Rejects unlisted, uppercase, malformed, or disallowed (e.g. BTW without allowedSkillNames) /skill: outputs
-    for (const bad of ["/skill:nonexistent", "/SKILL:review-code", "/skill:", "/skill:review-code"]) {
-      const opts = bad === "/skill:review-code" ? undefined : { allowedSkillNames: allowed };
+    // Rejects unlisted, uppercase, malformed, or disallowed /skill: and hallucinated /command outputs
+    const allowedCommands = new Set(["plan", "readonly", "gate"]);
+    expect(
+      validatePromptSuggestion(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "/plan approve" }] },
+        "review the plan",
+        { allowedSkillNames: allowed, allowedCommands },
+      ),
+    ).toEqual({ ok: true, text: "/plan approve" });
+
+    for (const bad of ["/skill:nonexistent", "/SKILL:review-code", "/skill:", "/skill:review-code", "/commit", "/test", "/PLAN approve", "/clear"]) {
+      const opts =
+        bad === "/skill:review-code"
+          ? undefined
+          : { allowedSkillNames: allowed, allowedCommands };
       expect(
         validatePromptSuggestion(
           { role: "assistant", stopReason: "stop", content: [{ type: "text", text: bad }] },
@@ -260,5 +311,116 @@ describe("prompt suggestion context builder and validator", () => {
         ),
       ).toEqual({ ok: false, abstained: false });
     }
+  });
+
+  it("extracts redacted last-turn action footprint, injects <session_state>, ranks >12 skills by relevance, and separates btw mode & stream options", () => {
+    const secret = ["ghp", "1234567890abcdefghijklmnopqrstuvwxyz1234"].join("_");
+    const entries: PromptSuggestionEntryLike[] = [
+      { type: "message", message: { role: "user", content: "Fix auth and run tests" } },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [
+            { type: "toolCall", id: "c1", name: "edit", arguments: { path: "src/auth.ts\x1b[31m" } },
+            { type: "toolCall", id: "c2", name: "bash", arguments: { command: `TOKEN=${secret} pnpm test` } },
+            { type: "toolCall", id: "c3", name: "subagent", arguments: { agent: "reviewer" } },
+          ],
+        },
+      },
+      { type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "edit", isError: false, content: "raw edit output" } },
+      { type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "bash", isError: true, content: "raw failing stack trace" } },
+      { type: "message", message: { role: "toolResult", toolCallId: "c3", toolName: "subagent", isError: false, content: "raw review body" } },
+      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Tests failed on token check." }] } },
+    ];
+
+    const footprint = extractLastTurnActionFootprint(entries);
+    expect(footprint?.editedPaths).toEqual(["src/auth.ts"]);
+    expect(footprint?.shellCommands[0]).toContain("(failed)");
+    expect(footprint?.shellCommands[0]).not.toContain(secret);
+    expect(footprint?.subagents).toEqual(["@reviewer"]);
+
+    // 4th failing shell command beyond MAX_SHELL_COMMANDS still surfaces via failedTools
+    const fourShellEntries: PromptSuggestionEntryLike[] = [
+      { type: "message", message: { role: "user", content: "Run checks" } },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [
+            { type: "toolCall", id: "s1", name: "bash", arguments: { command: "echo 1" } },
+            { type: "toolCall", id: "s2", name: "bash", arguments: { command: "echo 2" } },
+            { type: "toolCall", id: "s3", name: "bash", arguments: { command: "echo 3" } },
+            { type: "toolCall", id: "s4", name: "bash", arguments: { command: "pnpm test" } },
+          ],
+        },
+      },
+      { type: "message", message: { role: "toolResult", toolCallId: "s1", toolName: "bash", isError: false, content: "" } },
+      { type: "message", message: { role: "toolResult", toolCallId: "s2", toolName: "bash", isError: false, content: "" } },
+      { type: "message", message: { role: "toolResult", toolCallId: "s3", toolName: "bash", isError: false, content: "" } },
+      { type: "message", message: { role: "toolResult", toolCallId: "s4", toolName: "bash", isError: true, content: "" } },
+      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Test failed." }] } },
+    ];
+    expect(extractLastTurnActionFootprint(fourShellEntries)?.failedTools).toEqual(["bash"]);
+
+    const builtMain = buildRecentConversationPromptFromEntries(entries, {
+      mode: "main",
+      sessionState: { planPhase: "reviewing", readonlyMode: true, lastGateBlocked: true, lastInvokedSkills: ["review-code"] },
+      allowedCommands: new Set(["plan", "readonly", "gate"]),
+    });
+    expect(builtMain.prompt).toContain("<session_state>");
+    expect(builtMain.prompt).toContain("plan_phase: reviewing");
+    expect(builtMain.prompt).toContain("readonly_mode: on");
+    expect(builtMain.prompt).toContain("last_gate: blocked");
+    expect(builtMain.prompt).toContain("edited_files: src/auth.ts");
+    expect(builtMain.prompt).toContain("last_skill: review-code");
+    expect(builtMain.prompt).not.toContain("raw failing stack trace");
+    expect(builtMain.prompt).not.toContain(secret);
+    expect(builtMain.prompt).toContain("/plan");
+
+    // Lexical Top-K skill ranking rescues late-alphabet matching skills out of >40 skills
+    const manySkills = [
+      ...Array.from({ length: 45 }, (_, i) => ({
+        name: `aaa-unrelated-${String(i).padStart(2, "0")}`,
+        description: "Unrelated filler skill for padding",
+      })),
+      { name: "write-plan", description: "编写实现方案与技术计划" },
+      { name: "verify-runtime", description: "运行时验证代码测试与行为" },
+    ];
+    const rankedBlock = rankSkillsForSuggestion(manySkills, "请帮我写实现方案并运行测试验证代码");
+    expect(rankedBlock).toContain("/skill:write-plan");
+    expect(rankedBlock).toContain("/skill:verify-runtime");
+    expect(rankedBlock.split("\n").filter((l) => l.startsWith("- /skill:")).length).toBeLessThanOrEqual(12);
+
+    // BTW mode uses dedicated read-only instruction and omits skills/session_state/task_goal
+    const builtBtw = buildRecentConversationPromptFromEntries(entries, {
+      mode: "btw",
+      availableSkills: manySkills,
+      sessionState: { planPhase: "reviewing" },
+      allowedCommands: new Set(["plan"]),
+    });
+    expect(builtBtw.prompt).toContain(PROMPT_SUGGESTION_BTW_INSTRUCTION);
+    expect(builtBtw.prompt).not.toContain("<available_skills>");
+    expect(builtBtw.prompt).not.toContain("<session_state>");
+    expect(builtBtw.prompt).not.toContain("/plan");
+
+    // Stream options: maxTokens set on non-reasoning, omitted on reasoning; disableContinuation always true
+    const ac = new AbortController();
+    expect(buildPromptSuggestionStreamOptions({ reasoning: false }, ac.signal)).toEqual({
+      maxRetries: 0,
+      signal: ac.signal,
+      cacheRetention: "none",
+      disableContinuation: true,
+      maxTokens: PROMPT_SUGGESTION_MAX_OUTPUT_TOKENS,
+    });
+    expect(buildPromptSuggestionStreamOptions({ reasoning: true }, ac.signal)).toEqual({
+      maxRetries: 0,
+      signal: ac.signal,
+      cacheRetention: "none",
+      disableContinuation: true,
+      reasoning: "minimal",
+    });
   });
 });

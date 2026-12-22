@@ -361,7 +361,7 @@ it.each([true, false])("keeps a failed attempt out of the accepted reply (cancel
   expect(ui.side().getExchanges()).toEqual([{ user: "choose", assistant: "Use B" }]);
 });
 
-it("generates BTW next-message ghost suggestion after completed turn, accepts with Tab, keeps Shift+Tab for height, and respects config/abort", async () => {
+it("generates BTW next-message ghost suggestion after completed turn, accepts with Tab and RightArrow, keeps Shift+Tab for height, and respects config/abort", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tea-btw-sug-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
@@ -394,7 +394,7 @@ it("generates BTW next-message ghost suggestion after completed turn, accepts wi
     return side;
   });
 
-  const suggestionTexts = ["Verify token expiry handling next", "Should never be used"];
+  const suggestionTexts = ["Verify token expiry handling next", "Check refresh token rotation", "Should never be used"];
   const streamSimple = vi.fn((_m: unknown, _ctx: unknown, opts: { signal?: AbortSignal; reasoning?: unknown }) => ({
     result: async () => {
       const text = suggestionTexts.shift() ?? "";
@@ -419,10 +419,15 @@ it("generates BTW next-message ghost suggestion after completed turn, accepts wi
 
   await ui.command("btw", "ask Where is auth validated?");
   await vi.waitFor(() => expect(ui.screen()).toContain("Verify token expiry handling next"));
-  expect.soft(ui.screen()).toContain("Tab accept");
+  expect.soft(ui.screen()).toContain("Tab/→ accept");
   expect.soft(streamSimple).toHaveBeenCalledTimes(1);
   expect.soft(streamSimple.mock.calls[0]?.[2]?.reasoning).toBe("minimal");
   expect.soft(appendUsage).toHaveBeenCalledWith(expect.objectContaining({ kind: "prompt-suggestion" }));
+
+  // Verify BTW suggestion uses read-only BTW instruction (no main-session skill/command execution)
+  const btwPrompt = (streamSimple.mock.calls[0]?.[1] as { messages?: Array<{ content?: string }> } | undefined)?.messages?.[0]?.content ?? "";
+  expect.soft(btwPrompt).toContain("read-only follow-up question");
+  expect.soft(btwPrompt).not.toContain("<available_skills>");
 
   // Shift+Tab toggles height without accepting suggestion
   const beforeRows = ui.lines().length;
@@ -432,17 +437,27 @@ it("generates BTW next-message ghost suggestion after completed turn, accepts wi
 
   // Tab accepts suggestion into draft and Enter submits it
   ui.input("\t");
-  expect.soft(ui.screen()).not.toContain("Tab accept");
+  expect.soft(ui.screen()).not.toContain("Tab/→ accept");
   expect.soft(ui.screen()).toContain("> Verify token expiry handling next");
+
+  // Submit Turn 2, then verify RightArrow (\x1b[C) also accepts suggestion on empty draft (and does not overwrite non-empty draft)
+  ui.input("\r");
+  await vi.waitFor(() => expect(ui.screen()).toContain("Verified token expiry handling."));
+  await vi.waitFor(() => expect(ui.screen()).toContain("Check refresh token rotation"));
+  expect.soft(streamSimple).toHaveBeenCalledTimes(2);
+  ui.input("\x1b[C");
+  expect.soft(ui.screen()).not.toContain("Tab/→ accept");
+  expect.soft(ui.screen()).toContain("> Check refresh token rotation");
+  ui.input("\x1b[C");
+  expect.soft(ui.screen()).toContain("> Check refresh token rotation");
 
   // Disable promptSuggestion via Layer 3 tea.local.json -> next BTW turn skips suggestion
   writeFileSync(join(dir, "tea.local.json"), JSON.stringify({ promptSuggestion: { enabled: false } }), "utf8");
   ui.input("\r");
-  await vi.waitFor(() => expect(ui.screen()).toContain("Verified token expiry handling."));
   await vi.waitFor(() => expect(activeSide?.isBusy()).toBe(false));
   await Promise.resolve();
   await Promise.resolve();
-  expect(streamSimple).toHaveBeenCalledTimes(1);
+  expect(streamSimple).toHaveBeenCalledTimes(2);
 });
 
 it("fails closed when promptSuggestion.model is unresolved and aborts in-flight BTW suggestions on typing", async () => {

@@ -59,12 +59,15 @@ describe("prompt-cache optimizations", () => {
       maxRetries: 0,
       signal: controller.signal,
       cacheRetention: "none",
+      disableContinuation: true,
       reasoning: "minimal",
     });
     expect(buildPromptSuggestionStreamOptions({ reasoning: false }, controller.signal)).toEqual({
       maxRetries: 0,
       signal: controller.signal,
       cacheRetention: "none",
+      disableContinuation: true,
+      maxTokens: 128,
     });
 
     const built = buildRecentConversationPromptFromEntries(
