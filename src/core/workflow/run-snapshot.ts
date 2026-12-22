@@ -268,6 +268,7 @@ function parseNodeDetails(
       : typeof rawNode.visits === "number" && Number.isFinite(rawNode.visits)
         ? rawNode.visits
         : 0;
+    const lastExecutor = extractLastExecutor(rawNode.attempts);
     nodes.push({
       nodeId,
       status,
@@ -276,7 +277,7 @@ function parseNodeDetails(
       readonly: spec.readonly,
       visits,
       ...(spec.maxVisits !== undefined ? { maxVisits: spec.maxVisits } : {}),
-      ...(extractLastExecutor(rawNode.attempts) ? { lastExecutor: extractLastExecutor(rawNode.attempts) } : {}),
+      ...(lastExecutor ? { lastExecutor } : {}),
     });
     if (status === "ready") {
       readyNodes.push({ nodeId, executionMode: spec.executionMode, skill: spec.skill, readonly: spec.readonly });

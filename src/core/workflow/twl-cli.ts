@@ -172,12 +172,22 @@ export async function compileTwlFileAsync(
   return parseCompiledIr(res);
 }
 
-export function withTempTwlFile<T>(name: string, content: string, fn: (tempFilePath: string) => T): T {
+function createTempTwlFile(name: string, content: string): { dir: string; filePath: string } {
   const dir = mkdtempSync(join(tmpdir(), "tea-twl-"));
   const safeLeaf = name.replace(/[^a-zA-Z0-9._-]/g, "_") || "draft";
   const filePath = join(dir, safeLeaf.endsWith(".twl") ? safeLeaf : `${safeLeaf}.twl`);
   try {
     writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
+    return { dir, filePath };
+  } catch (err) {
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+export function withTempTwlFile<T>(name: string, content: string, fn: (tempFilePath: string) => T): T {
+  const { dir, filePath } = createTempTwlFile(name, content);
+  try {
     return fn(filePath);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -189,11 +199,8 @@ export async function withTempTwlFileAsync<T>(
   content: string,
   fn: (tempFilePath: string) => Promise<T>,
 ): Promise<T> {
-  const dir = mkdtempSync(join(tmpdir(), "tea-twl-"));
-  const safeLeaf = name.replace(/[^a-zA-Z0-9._-]/g, "_") || "draft";
-  const filePath = join(dir, safeLeaf.endsWith(".twl") ? safeLeaf : `${safeLeaf}.twl`);
+  const { dir, filePath } = createTempTwlFile(name, content);
   try {
-    writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
     return await fn(filePath);
   } finally {
     rmSync(dir, { recursive: true, force: true });
