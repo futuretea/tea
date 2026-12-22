@@ -10,9 +10,9 @@ import {
   type AutocompleteItem,
   type AutocompleteProvider,
   type AutocompleteSuggestions,
-  wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { formatExpandCue } from "../../core/tui/action-hint.js";
+import { renderSkillCardLines } from "../../core/tui/tool-codeblock-render.js";
 import { truncateAnsiToWidth } from "../../core/tui-footer.js";
 import { isInteractiveTuiMode } from "./branch-state.js";
 
@@ -20,6 +20,7 @@ export const SKILL_INVOCATION_MESSAGE_TYPE = "tea-skill-invocation";
 
 export interface SkillRenderTheme {
   fg(color: string, text: string): string;
+  bg?(color: string, text: string): string;
   bold(text: string): string;
 }
 
@@ -372,19 +373,9 @@ export function formatSkillBulletLines(
     return [truncateAnsiToWidth(` ${dot} ${title} ${namePart}${hint}`, safeWidth)];
   }
 
-  const header = truncateAnsiToWidth(` ${dot} ${title} ${namePart}`, safeWidth);
   const trimmedBody = options.body?.trim();
-  if (!trimmedBody) return [header];
-
-  const bodyWidth = Math.max(8, safeWidth - 3);
-  const bodyLines = trimmedBody
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .flatMap((line) => {
-      if (!line) return [""];
-      return wrapTextWithAnsi(theme.fg("muted", line), bodyWidth).map((wrapped) => `   ${wrapped}`);
-    });
-  return [header, ...bodyLines];
+  if (!trimmedBody) return [truncateAnsiToWidth(` ${dot} ${title} ${namePart}`, safeWidth)];
+  return renderSkillCardLines(names, trimmedBody, safeWidth, theme);
 }
 
 export function queueStreamingSkillMessage(

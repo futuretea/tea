@@ -1,6 +1,6 @@
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
 import { measureVisibleWidth, stripAnsi, truncateAnsiToWidth } from "../tui-footer.js";
-import { wrapPlainLineToWidth } from "./turn-telemetry.js";
+import { formatClockTime, isValidClockTimestamp, wrapPlainLineToWidth } from "./turn-telemetry.js";
 
 export const DEFAULT_EXPANDED_PREVIEW_LINES = 20;
 export const DEFAULT_INPUT_PREVIEW_LINES = 12;
@@ -147,9 +147,9 @@ function resolveFrameColor(isPartial: boolean, isError: boolean): string {
 }
 
 function computeFrameMetrics(width: number, outputPad: number): FrameMetrics {
-  const safeWidth = Math.max(8, Math.floor(width));
+  const safeWidth = Math.max(1, Math.floor(width));
   const padSize = safeWidth >= 24 ? Math.min(2, Math.max(0, outputPad)) : 0;
-  const cardWidth = Math.max(6, safeWidth - padSize * 2);
+  const cardWidth = Math.max(1, safeWidth - padSize * 2);
   return { safeWidth, pad: " ".repeat(padSize), cardWidth, innerWidth: Math.max(1, cardWidth - 4) };
 }
 
@@ -519,4 +519,69 @@ export function renderToolCodeBlockResult(
   }
   lines.push(renderBottomBorder(m, frameColor, theme));
   return { lines, ...(divider.copyHitRange ? { copyHitRange: divider.copyHitRange } : {}), ...(copyPayload ? { copyPayload } : {}) };
+}
+
+function paintBannerRow(
+  contentAnsi: string,
+  pad: string,
+  innerWidth: number,
+  safeWidth: number,
+  theme: CodeBlockTheme,
+): string {
+  const clipped = truncateAnsiToWidth(contentAnsi, innerWidth);
+  const fill = " ".repeat(Math.max(0, innerWidth - measureVisibleWidth(clipped)));
+  const surface = ` ${clipped}${fill} `;
+  const painted = theme.bg ? theme.bg("userMessageBg", surface) : surface;
+  return truncateAnsiToWidth(`${pad}${theme.fg("accent", "┃")}${painted}`, safeWidth);
+}
+
+export function renderUserBannerLines(
+  text: string,
+  width: number,
+  theme: CodeBlockTheme,
+  startedAt?: number,
+  options?: { readonly showLeadSpacer?: boolean },
+): string[] {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const pad = safeWidth >= 16 ? " " : "";
+  const innerWidth = Math.max(1, safeWidth - pad.length * 2 - 3);
+  const clock = isValidClockTimestamp(startedAt)
+    ? innerWidth >= 14
+      ? formatClockTime(startedAt, true)
+      : innerWidth >= 11
+        ? formatClockTime(startedAt, false)
+        : undefined
+    : undefined;
+  const headerAnsi = clock
+    ? `${theme.bold(theme.fg("accent", "You"))} ${theme.fg("dim", `· ${clock}`)}`
+    : theme.bold(theme.fg("accent", "You"));
+
+  const lines: string[] = [];
+  if (options?.showLeadSpacer !== false) lines.push("");
+  lines.push(paintBannerRow(headerAnsi, pad, innerWidth, safeWidth, theme));
+
+  for (const raw of sanitizeCardText(text).split("\n")) {
+    for (const part of wrapPlainLineToWidth(raw, innerWidth)) {
+      lines.push(paintBannerRow(theme.fg("userMessageText", part), pad, innerWidth, safeWidth, theme));
+    }
+  }
+  return lines;
+}
+
+export function renderSkillCardLines(
+  names: readonly string[],
+  body: string,
+  width: number,
+  theme: CodeBlockTheme,
+): string[] {
+  const m = computeFrameMetrics(width, 1);
+  const title = names.length > 1 ? "skills" : "skill";
+  const nameLabel = sanitizeCardText(names.join(", ") || "skill").replace(/\n/g, " ");
+  const headerLabel = `${theme.bold(theme.fg("accent", title))} ${theme.fg("dim", "·")} ${theme.fg("text", nameLabel)}`;
+  const header = renderRuleRow(["╭", "╮"], headerLabel, undefined, "borderMuted", m, theme);
+  const bodyRows = sanitizeCardText(body)
+    .split("\n")
+    .flatMap((line) => (line ? wrapPlainLineToWidth(line, m.innerWidth) : [""]))
+    .map((part) => renderBoxRow(theme.fg("muted", part), m, "borderMuted", theme));
+  return [header.line, ...bodyRows, renderBottomBorder(m, "borderMuted", theme)];
 }

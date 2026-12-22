@@ -191,7 +191,7 @@ it("reopens completed exchanges without replaying turns or reviving a cleared th
   // Esc on an active thread keeps the minimized dock bar visible
   expect.soft(ui.dockBar()?.text).toContain("1 turn");
   await ui.command("btw");
-  expect.soft(ui.screen()).toContain("> first question");
+  expect.soft(ui.screen()).toContain("┃ first question");
   expect.soft(ui.screen()).toContain("old reply");
   ui.input("\x1bw");
   await Promise.resolve();

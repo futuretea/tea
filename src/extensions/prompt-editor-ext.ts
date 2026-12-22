@@ -18,8 +18,9 @@ import { ComposerHintController, classifyComposerIntent, resolveComposerChrome }
 import { installModelCommandInterceptor } from "./tui/model-picker-host.js";
 import { PromptSuggestionController, type PromptSuggestionEditorBridge, formatGhostPlaceholderLine, registerSuggestionsCommand } from "./tui/prompt-suggestion-controller.js";
 import { makeCachedLinesComponent } from "../core/subagent-render.js";
-import { formatTurnHeaderRule, isValidClockTimestamp, wrapPlainLineToWidth } from "../core/tui/turn-telemetry.js";
-import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
+import { renderUserBannerLines } from "../core/tui/tool-codeblock-render.js";
+import { isValidClockTimestamp, wrapPlainLineToWidth } from "../core/tui/turn-telemetry.js";
+import { measureVisibleWidth } from "../core/tui-footer.js";
 
 export { wrapPlainLineToWidth };
 
@@ -37,6 +38,7 @@ export interface TeaTurnHeaderData {
 
 interface PromptUiTheme {
   fg(color: string, text: string): string;
+  bg?(color: string, text: string): string;
   bold(text: string): string;
 }
 
@@ -47,21 +49,7 @@ export function formatTurnHeaderLines(
   startedAt?: number,
   options?: { readonly showRule?: boolean },
 ): string[] {
-  const safeWidth = Math.max(1, Math.floor(width));
-  const leadLine = options?.showRule !== false ? formatTurnHeaderRule(safeWidth, theme, startedAt) : "";
-  const glyph = theme.bold(theme.fg("accent", ">"));
-  const contentWidth = Math.max(4, safeWidth - 3);
-  const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
-  const body: string[] = [];
-  let isFirst = true;
-  for (const raw of rawLines) {
-    for (const part of wrapPlainLineToWidth(raw, contentWidth)) {
-      const prefix = isFirst ? ` ${glyph} ` : "   ";
-      body.push(truncateAnsiToWidth(`${prefix}${theme.fg("userMessageText", part)}`, safeWidth));
-      isFirst = false;
-    }
-  }
-  return [leadLine, ...body];
+  return renderUserBannerLines(text, width, theme, startedAt, { showLeadSpacer: options?.showRule !== false });
 }
 
 function parseTurnHeaderData(raw: unknown): TeaTurnHeaderData | undefined {

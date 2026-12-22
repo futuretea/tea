@@ -1,10 +1,10 @@
 import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
 import { formatTurnDuration } from "../working-status-ext.js";
 
-export const HIDDEN_THINKING_LABEL = "○ Thought (click or Ctrl+T to expand)";
+export const HIDDEN_THINKING_LABEL = "▸ Thought (click or Ctrl+T to expand)";
 
 function formatThinkingDurationSuffix(durationMs?: number): string {
-  return typeof durationMs === "number" && durationMs >= 1000 ? ` for ${formatTurnDuration(durationMs)}` : "";
+  return typeof durationMs === "number" && durationMs >= 1000 ? ` · ${formatTurnDuration(durationMs)}` : "";
 }
 
 function formatBlockquoteBody(body: string): string {
@@ -20,10 +20,10 @@ export function formatExpandedThinkingMarkdown(
 ): string {
   const durationLabel = formatThinkingDurationSuffix(options.durationMs);
   const header = options.isStreaming
-    ? `○ Thinking${durationLabel}`
-    : `○ Thought${durationLabel} (click to collapse)`;
+    ? `**▾ Thinking**${durationLabel}`
+    : `**▾ Thought**${durationLabel} · _click to collapse_`;
   const body = markdown.trim();
-  return body ? `${header}\n\n${formatBlockquoteBody(body)}` : header;
+  return body ? `> ${header}\n>\n${formatBlockquoteBody(body)}` : `> ${header}`;
 }
 
 function normalizeInlineText(raw: string): string {

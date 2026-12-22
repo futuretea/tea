@@ -572,10 +572,11 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       const combined = [...turnLines, ...editorLines].map((line) => line.replace(/\x1b_[^\x07]*\x07/g, ""));
       const rendered = await renderInVirtualTerminal(combined, { cols });
       expect(rendered.wrappedRows).toEqual([]);
-      expect(rendered.rows[0]).toContain("╌");
-      expect(rendered.rows[1]).toContain("> hello turn");
-      expect(rendered.rows[2]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
-      expect(rendered.rows[4]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
+      expect(rendered.rows[0]).toBe("");
+      expect(rendered.rows[1]).toContain("┃ You");
+      expect(rendered.rows[2]).toContain("┃ hello turn");
+      expect(rendered.rows[3]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
+      expect(rendered.rows[5]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
     }
   });
 
@@ -703,11 +704,13 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       expect(rendered.wrappedRows).toEqual([]);
       expect(rendered.rows.length).toBe(lines.length);
       const joined = rendered.rows.join("\n");
-      // Start clock, prompt text, end clock, and row-2 tokens all align vertically on column 3
-      expect(rendered.rows[0]?.indexOf("17:42:02")).toBe(3);
-      expect(rendered.rows[1]?.indexOf("Fix Linux libc")).toBe(3);
-      expect(rendered.rows[2]?.indexOf("17:42:20")).toBe(3);
-      expect(rendered.rows[3]?.indexOf("in 1.2k")).toBe(3);
+      // Banner header, prompt text, end clock, and row-2 tokens all align vertically on column 3
+      expect(rendered.rows[0]).toBe("");
+      expect(rendered.rows[1]?.indexOf("You")).toBe(3);
+      expect(rendered.rows[1]).toContain("17:42:02");
+      expect(rendered.rows[2]?.indexOf("Fix Linux libc")).toBe(3);
+      expect(rendered.rows[3]?.indexOf("17:42:20")).toBe(3);
+      expect(rendered.rows[4]?.indexOf("in 1.2k")).toBe(3);
       expect(joined).toContain("17.9s");
       expect(joined).toContain("TTFT 1.2s");
       expect(joined).toContain("in 1.2k");
@@ -719,21 +722,22 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
         expect(joined).toContain("$0.024");
       }
 
-      // Default turn header shows divider rule + minimal single-line timing stay clean without wrapping
+      // Default turn header shows Hero Callout Banner + minimal single-line timing without wrapping
       const defaultLines = [
         ...formatTurnHeaderLines("Fix Linux libc and release 0.5.1", cols, ANY_ANSI_THEME, startedAt),
         ...formatTurnTimingLines(telemetry, cols, ANSI_THEME, { minimal: true }),
       ];
       const defaultVt = await renderInVirtualTerminal(defaultLines, { cols });
       expect(defaultVt.wrappedRows).toEqual([]);
-      expect(defaultVt.rows[0]).toContain("╌");
-      expect(defaultVt.rows[0]).toContain("17:42:02");
-      expect(defaultVt.rows[1]).toContain("> Fix Linux libc");
-      expect(defaultVt.rows[2]).toContain("17.9s");
-      expect(defaultVt.rows[2]).not.toContain("TTFT");
+      expect(defaultVt.rows[0]).toBe("");
+      expect(defaultVt.rows[1]).toContain("┃ You · 17:42:02");
+      expect(defaultVt.rows[2]).toContain("┃ Fix Linux libc");
+      expect(defaultVt.rows[3]).toContain("17.9s");
+      expect(defaultVt.rows[3]).not.toContain("TTFT");
 
       const noRuleLines = formatTurnHeaderLines("Fix Linux libc and release 0.5.1", cols, ANY_ANSI_THEME, startedAt, { showRule: false });
-      expect(noRuleLines[0]).toBe("");
+      expect(noRuleLines[0]).toContain("┃");
+      expect(noRuleLines[0]).toContain("You");
     }
   });
 });

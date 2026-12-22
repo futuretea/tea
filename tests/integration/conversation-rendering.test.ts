@@ -107,7 +107,7 @@ it.each([false, true])("keeps prompts and queued messages visible on redraw and 
   const ids = entries.filter((e) => e.type === "message" && e.message.role === "user").map((e) => e.id);
   expect(entries.filter((e) => e.type === "custom" && e.customType === "tea-turn-header")).toHaveLength(2);
   expect(entries.filter((e) => e.type === "custom_message" && e.customType === "notice")).toHaveLength(notice ? 2 : 0);
-  expect.soft(headers.map((render) => render().at(-1))).toEqual([" > Continue", " > Continue"]);
+  expect.soft(headers.map((render) => render().at(-1)?.trimEnd())).toEqual([" ┃ Continue", " ┃ Continue"]);
   expect(ids).toHaveLength(4);
   const expected = ["", prompt, followUp, ""];
   for (const width of [80, 30, 80]) expect.soft(live.map((render) => render(width))).toEqual(expected);
@@ -133,18 +133,18 @@ it("hides abandoned turn headers when editing an earlier user message in the tre
   const render = runner.getEntryRenderer("tea-turn-header")!;
   const headers = () => sessionManager.buildContextEntries().flatMap((entry) =>
     entry.type === "custom" ? render(entry, {} as never, theme as never)?.render(50) ?? [] : [],
-  ).filter((line) => line.includes(">"));
-  expect(headers()).toEqual([" > Original"]);
+  ).filter((line) => line.includes("┃") && !line.includes("┃ You")).map((line) => line.trimEnd());
+  expect(headers()).toEqual([" ┃ Original"]);
   expect(await session.navigateTree(id)).toMatchObject({ editorText: prompt, cancelled: false });
   expect.soft(headers()).toEqual([]);
   await runner.emitBeforeAgentStart({ messageType: "user", prompt: "Edited" }, { cwd: sessionManager.getCwd() });
-  expect(headers()).toEqual([" > Edited"]);
+  expect(headers()).toEqual([" ┃ Edited"]);
   const user = { role: "user" as const, content: "Edited", timestamp: Date.now() };
   await runner.emit({ type: "message_start", message: user });
   const live = userRow(runner, "Already transformed Markdown");
   await runner.emitMessageEnd({ type: "message_end", message: user });
   sessionManager.appendMessage(user);
-  expect.soft(headers()).toEqual([" > Edited"]);
+  expect.soft(headers()).toEqual([" ┃ Edited"]);
   expect.soft(live(50)).toBe("");
   expect(userRow(runner, "Already transformed Markdown", sessionManager.getLeafId()!)(50)).toBe("");
   const restored: Array<() => readonly string[]> = [];
@@ -156,7 +156,9 @@ it("hides abandoned turn headers when editing an earlier user message in the tre
       if (component) restored.push(() => component.render(50));
     }
   } });
-  expect(restored.flatMap((render) => render()).filter((line) => line.includes(">"))).toEqual([" > Edited"]);
+  expect(
+    restored.flatMap((render) => render()).filter((line) => line.includes("┃") && !line.includes("┃ You")).map((line) => line.trimEnd()),
+  ).toEqual([" ┃ Edited"]);
 });
 
 it("does not lose a second paragraph to an abandoned header across a custom turn", async () => {
@@ -457,9 +459,9 @@ it("renders /skill: turns with unified borderless turn header and expandable ski
     );
   };
   const collapsed = renderHeaders(false);
-  expect(collapsed[0]).toContain(" > /skill:debug fix login");
+  expect(collapsed[0]).toContain(" ┃ /skill:debug fix login");
   expect(collapsed[0]).toContain(" ● Skill (debug) (ctrl+o to expand)");
-  expect(collapsed[1]).toContain(" > /skill:debug");
+  expect(collapsed[1]).toContain(" ┃ /skill:debug");
   expect(collapsed[1]).toContain(" ● Skill (debug) (ctrl+o to expand)");
 
   const expanded = renderHeaders(true);
@@ -498,7 +500,7 @@ it("renders queued streaming /skill: invocations without Pi skill boxes and leav
     timestamp: Date.now(),
   };
   const collapsed = renderMsg(realCustomMessage, { expanded: false } as never, theme as never)!.render(80).join("\n");
-  expect(collapsed).toContain(" > /skill:debug steer check");
+  expect(collapsed).toContain(" ┃ /skill:debug steer check");
   expect(collapsed).toContain(" ● Skill (debug) (ctrl+o to expand)");
   const expanded = renderMsg(realCustomMessage, { expanded: true } as never, theme as never)!.render(80).join("\n");
   expect(expanded).toContain("Check assumptions first.");
@@ -656,9 +658,9 @@ it("supports multiple skills and arbitrary-position /skill: mentions across TUI,
     );
   };
   const collapsed = renderHeaders(false);
-  expect(collapsed[0]).toContain(" > /skill:debug /skill:tdd fix login");
+  expect(collapsed[0]).toContain(" ┃ /skill:debug /skill:tdd fix login");
   expect(collapsed[0]).toContain(" ● Skills (debug, tdd) (ctrl+o to expand)");
-  expect(collapsed[1]).toContain(" > 帮我用 /skill:tdd 和 /skill:debug 修复缓存问题");
+  expect(collapsed[1]).toContain(" ┃ 帮我用 /skill:tdd 和 /skill:debug 修复缓存问题");
   expect(collapsed[1]).toContain(" ● Skills (tdd, debug) (ctrl+o to expand)");
   expect(collapsed[2]).not.toContain(" ● Skill");
 

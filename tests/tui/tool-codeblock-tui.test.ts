@@ -1,12 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_EXPANDED_PREVIEW_LINES,
+  renderSkillCardLines,
   renderToolCodeBlockCall,
   renderToolCodeBlockResult,
+  renderUserBannerLines,
   sanitizeCardText,
 } from "../../src/core/tui/tool-codeblock-render.js";
 import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
-import { formatExpandedThinkingMarkdown } from "../../src/extensions/tui/thinking-preview.js";
+import { HIDDEN_THINKING_LABEL, formatExpandedThinkingMarkdown } from "../../src/extensions/tui/thinking-preview.js";
 import { ToolCodeBlockController } from "../../src/extensions/tui/tool-codeblock-host.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
 
@@ -351,11 +353,42 @@ describe("tech-blog tool code-block cards & thinking blockquote rendering", () =
     controller.dispose();
   });
 
-  it("formats expanded thinking with a continuous Markdown blockquote left-rail", () => {
+  it("formats expanded thinking as a continuous Markdown callout and renders shaded user banners and skill cards cleanly", async () => {
+    expect(HIDDEN_THINKING_LABEL).toBe("▸ Thought (click or Ctrl+T to expand)");
     expect(
       formatExpandedThinkingMarkdown("First paragraph.\n\nSecond paragraph.", { isStreaming: false, durationMs: 2400 }),
-    ).toBe("○ Thought for 2.4s (click to collapse)\n\n> First paragraph.\n>\n> Second paragraph.");
+    ).toBe("> **▾ Thought** · 2.4s · _click to collapse_\n>\n> First paragraph.\n>\n> Second paragraph.");
 
-    expect(formatExpandedThinkingMarkdown("Drafting...", { isStreaming: true })).toBe("○ Thinking\n\n> Drafting...");
+    expect(formatExpandedThinkingMarkdown("Drafting...", { isStreaming: true })).toBe("> **▾ Thinking**\n>\n> Drafting...");
+
+    const startedAt = new Date(2026, 11, 20, 17, 42, 2).getTime();
+    for (const cols of [40, 80, 120]) {
+      const userLines = renderUserBannerLines("请帮我排查 /skill:debug 缓存失效问题", cols, ANSI_THEME, startedAt);
+      const skillLines = renderSkillCardLines(["debug"], "Check assumptions first.\nRun focused tests.", cols, ANSI_THEME);
+      const vt = await renderInVirtualTerminal([...userLines, ...skillLines], { cols });
+      expect(vt.wrappedRows).toEqual([]);
+      const plain = vt.rows.join("\n");
+      expect(plain).toContain("┃ You · 17:42:02");
+      expect(plain).toContain("┃ 请帮我排查 /skill:debug");
+      expect(plain).toContain("╭─ skill · debug");
+      expect(plain).toContain("Check assumptions first.");
+      expect(plain).toContain("╰─");
+      // User banner uses shaded userMessageBg surface without right border box char.
+      expect(userLines[1]).toContain("\x1b[48;5;235m");
+      expect(stripAnsi(userLines[1]!)).not.toContain("│");
+    }
+
+    // Ultra-narrow widths (< 8, < 16), missing theme.bg (tea-terminal), and escape/bidi sanitization never exceed width.
+    const noBgTheme = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
+    for (const narrow of [1, 4, 7, 12, 16]) {
+      const narrowUser = renderUserBannerLines("ok\x1b]52;c;ZXY=\x07\u202E中文长文本", narrow, noBgTheme, startedAt);
+      const narrowSkill = renderSkillCardLines(["debug\nline"], "body\x1b[31mred\u202E", narrow, noBgTheme);
+      for (const line of [...narrowUser, ...narrowSkill]) {
+        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(narrow);
+        expect(line).not.toContain("\x1b]52;");
+        expect(line).not.toContain("\u202E");
+      }
+      expect(narrowSkill[0]).not.toContain("\n");
+    }
   });
 });
