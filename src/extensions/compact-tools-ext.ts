@@ -1,16 +1,22 @@
 import type { ExtensionAPI, ExtensionContext, MessageUpdateEvent, ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { resolveLocalConfigPath, resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
+import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
+import { normalizeThinkingDisplayMode, normalizeToolDisplayMode, persistDisplayConfig } from "../core/config/display-config.js";
 import { makeCachedLinesComponent, makeLinesComponent } from "../core/subagent-render.js";
 import { registerTurnHeaders } from "./prompt-editor-ext.js";
 import { findLatestBranchCustomEntryData, isInteractiveTuiMode } from "./session/branch-state.js";
 import { SKILL_INVOCATION_MESSAGE_TYPE } from "./session/skill-invocation.js";
 import { HIDDEN_THINKING_LABEL, formatExpandedThinkingMarkdown } from "./tui/thinking-preview.js";
-import { measureVisibleWidth, truncateAnsiToWidth } from "../core/tui-footer.js";
+import {
+  type CodeBlockRenderContext,
+  type CodeBlockResultLike,
+  ToolCodeBlockController,
+} from "./tui/tool-codeblock-host.js";
 import {
   ToolTimelineGroupTracker,
   countDiffLineStats,
   extractToolTargetLabel,
   formatEpochToolLines,
-  formatToolDisplayName,
 } from "./tool-timeline-group.js";
 
 export { countDiffLineStats };
@@ -41,41 +47,15 @@ interface ThemeLike {
   bold(text: string): string;
 }
 
-interface RenderResultLike {
-  content: ReadonlyArray<{ type: string; text?: string }>;
-  details?: unknown;
+function resolveConfiguredDisplay(cwd: string, env: NodeJS.ProcessEnv): { tools: "compact" | "expanded"; thinking: "collapsed" | "expanded" } {
+  const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), cwd, env);
+  return effective.display;
 }
 
-interface RenderContextLike {
-  toolCallId?: string;
-  args?: Record<string, unknown>;
-  state: Record<string, unknown>;
-  cwd: string;
-  argsComplete: boolean;
-  isPartial: boolean;
-  expanded: boolean;
-  isError: boolean;
-  durationMs?: number;
-  outputPad: number;
-  invalidate?: () => void;
-  lastComponent?: unknown;
-}
-
-interface RenderableComponent {
-  render(width: number): string[];
-  invalidate?(): void;
-}
-
-function restoreCompactMode(ctx: ExtensionContext): boolean {
+function restoreCompactMode(ctx: ExtensionContext, env: NodeJS.ProcessEnv): boolean {
   const data = findLatestBranchCustomEntryData<{ compact?: unknown }>(ctx, [TOOLS_DISPLAY_ENTRY_TYPE]);
-  return typeof data?.compact === "boolean" ? data.compact : true;
-}
-
-function extractResultText(result: RenderResultLike): string {
-  return result.content
-    .filter((part) => part.type === "text" && typeof part.text === "string")
-    .map((part) => part.text ?? "")
-    .join("\n");
+  if (typeof data?.compact === "boolean") return data.compact;
+  return resolveConfiguredDisplay(ctx.cwd, env).tools !== "expanded";
 }
 
 function extractEditDiffStats(toolName: string, details: unknown): { added: number; removed: number } | undefined {
@@ -84,84 +64,13 @@ function extractEditDiffStats(toolName: string, details: unknown): { added: numb
   return typeof diff === "string" && diff.length > 0 ? countDiffLineStats(diff) : undefined;
 }
 
-function resolveCallId(toolName: string, ctx: RenderContextLike): string {
+function resolveCallId(toolName: string, ctx: CodeBlockRenderContext): string {
   if (typeof ctx.toolCallId === "string" && ctx.toolCallId.trim()) return ctx.toolCallId;
   const existing = ctx.state.__teaSynthToolCallId;
   if (typeof existing === "string") return existing;
   const created = `${toolName}-${Math.random().toString(36).slice(2, 10)}`;
   ctx.state.__teaSynthToolCallId = created;
   return created;
-}
-
-function wrapBoxedDelegate(
-  component: RenderableComponent,
-  ctx: RenderContextLike,
-  theme: ThemeLike,
-): RenderableComponent {
-  const bgKey = ctx.isPartial ? "toolPendingBg" : ctx.isError ? "toolErrorBg" : "toolSuccessBg";
-  return makeCachedLinesComponent(
-    (width) => {
-      const safeWidth = Math.max(1, Math.floor(width));
-      const pad = " ".repeat(Math.max(0, ctx.outputPad));
-      const innerWidth = Math.max(1, safeWidth - pad.length * 2);
-      const rendered = component.render(innerWidth);
-      return rendered.map((line) => {
-        const clipped = truncateAnsiToWidth(line, innerWidth);
-        const fill = " ".repeat(Math.max(0, safeWidth - pad.length - measureVisibleWidth(clipped)));
-        const full = `${pad}${clipped}${fill}`;
-        return theme.bg ? theme.bg(bgKey, full) : full;
-      });
-    },
-    undefined,
-    () => component.invalidate?.(),
-  );
-}
-
-function delegateBaseCall(
-  base: ToolRenderers | undefined,
-  toolName: string,
-  args: unknown,
-  theme: ThemeLike,
-  ctx: RenderContextLike,
-): RenderableComponent {
-  if (!base?.renderCall) {
-    const displayName = formatToolDisplayName(toolName);
-    const fallback = makeLinesComponent((width) => [
-      truncateAnsiToWidth(`${theme.fg("toolTitle", theme.bold(displayName))} ${theme.fg("dim", extractToolTargetLabel(toolName, args))}`, Math.max(1, width)),
-    ]);
-    return wrapBoxedDelegate(fallback, ctx, theme);
-  }
-  const baseCtx = { ...ctx, lastComponent: ctx.state.__teaBaseCallComp };
-  const comp = (base.renderCall as (a: unknown, t: unknown, c: unknown) => RenderableComponent)(args, theme, baseCtx);
-  ctx.state.__teaBaseCallComp = comp;
-  return base.renderShell === "self" ? comp : wrapBoxedDelegate(comp, ctx, theme);
-}
-
-function delegateBaseResult(
-  base: ToolRenderers | undefined,
-  result: RenderResultLike,
-  options: { expanded: boolean; isPartial: boolean },
-  theme: ThemeLike,
-  ctx: RenderContextLike,
-): RenderableComponent {
-  if (!base?.renderResult) {
-    const raw = extractResultText(result);
-    const allLines = raw ? raw.split(/\r?\n/) : [];
-    const color = ctx.isError ? "error" : "toolOutput";
-    const fallback = makeLinesComponent((width) =>
-      allLines.map((line) => truncateAnsiToWidth(theme.fg(color, line), Math.max(1, width))),
-    );
-    return wrapBoxedDelegate(fallback, ctx, theme);
-  }
-  const baseCtx = { ...ctx, lastComponent: ctx.state.__teaBaseResultComp };
-  const comp = (base.renderResult as (r: unknown, o: unknown, t: unknown, c: unknown) => RenderableComponent)(
-    result,
-    options,
-    theme,
-    baseCtx,
-  );
-  ctx.state.__teaBaseResultComp = comp;
-  return base.renderShell === "self" ? comp : wrapBoxedDelegate(comp, ctx, theme);
 }
 
 function stopBlinkTimer(state: CompactToolsState): void {
@@ -194,14 +103,16 @@ function buildBulletTimelineRenderers(
   base: ToolRenderers | undefined,
   state: CompactToolsState,
   tracker: ToolTimelineGroupTracker,
+  codeBlockController: ToolCodeBlockController,
 ): ToolRenderers {
   return {
     ...(base ?? {}),
     renderShell: "self",
     renderCall(args, theme, context) {
-      const ctx = context as unknown as RenderContextLike;
+      const ctx = context as unknown as CodeBlockRenderContext;
       const t = theme as unknown as ThemeLike;
       const id = resolveCallId(toolName, ctx);
+      codeBlockController.recordCall(id, toolName, args);
       tracker.upsert({
         id,
         toolName,
@@ -214,11 +125,10 @@ function buildBulletTimelineRenderers(
       syncBlinkTimer(state, tracker);
 
       if (!state.compact || tracker.isEpochExpanded(id)) {
-        return delegateBaseCall(base, toolName, args, t, ctx) as never;
+        return codeBlockController.buildCallComponent(toolName, args, t, ctx) as never;
       }
 
-      const rawKeyHint = (context as { keyHint?: (binding: string, desc: string) => string } | undefined)?.keyHint;
-      const expandHint = typeof rawKeyHint === "function" ? rawKeyHint("app.tools.expand", "to expand") : undefined;
+      const expandHint = typeof ctx.keyHint === "function" ? ctx.keyHint("app.tools.expand", "to expand") : undefined;
       return makeCachedLinesComponent(
         (width) =>
           formatEpochToolLines(tracker.getLeaderGroups(id), width, ctx.outputPad, t, {
@@ -229,11 +139,12 @@ function buildBulletTimelineRenderers(
       ) as never;
     },
     renderResult(result, options, theme, context) {
-      const ctx = context as unknown as RenderContextLike;
+      const ctx = context as unknown as CodeBlockRenderContext;
       const t = theme as unknown as ThemeLike;
-      const res = result as RenderResultLike;
+      const res = result as CodeBlockResultLike;
       const id = resolveCallId(toolName, ctx);
       const diffStats = extractEditDiffStats(toolName, res.details);
+      codeBlockController.recordResult(id, toolName, res, options.isPartial);
       tracker.upsert({
         id,
         toolName,
@@ -247,37 +158,138 @@ function buildBulletTimelineRenderers(
       syncBlinkTimer(state, tracker);
 
       if (!state.compact || tracker.isEpochExpanded(id)) {
-        return delegateBaseResult(base, res, options, t, ctx) as never;
+        return codeBlockController.buildResultComponent(toolName, res, options, t, ctx, diffStats) as never;
       }
       return makeLinesComponent(() => []) as never;
     },
   };
 }
 
-function handleToolsDisplayCommand(pi: ExtensionAPI, state: CompactToolsState, args: string, ctx: ExtensionContext): void {
-  const sub = args.trim().toLowerCase();
+const TOOLS_USAGE =
+  "Usage: /tools [compact | expanded | default <compact|expanded> | default thinking <collapsed|expanded> | copy [cmd|output|both] | status]";
+
+async function handleDefaultSubcommand(
+  pi: ExtensionAPI,
+  state: CompactToolsState,
+  tokens: string[],
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  const teaHome = resolveTeaHome(env);
+  const localPath = resolveLocalConfigPath(teaHome);
+
+  if (tokens[1] === "thinking") {
+    const mode = normalizeThinkingDisplayMode(tokens[2]);
+    if (!mode) {
+      ctx.ui.notify("Usage: /tools default thinking <collapsed|expanded>", "warning");
+      return;
+    }
+    const saved = await persistDisplayConfig(localPath, "local", { thinking: mode });
+    if (!saved.ok) {
+      ctx.ui.notify(`Failed to save display.thinking: ${saved.error}`, "error");
+      return;
+    }
+    try {
+      await syncGlobalPiSettings(teaHome, env);
+    } catch (err) {
+      ctx.ui.notify(
+        `Saved display.thinking = "${mode}" to ${saved.configPath}, but failed to sync settings.json: ${err instanceof Error ? err.message : String(err)}`,
+        "warning",
+      );
+      return;
+    }
+    ctx.ui.notify(`Saved default display.thinking = "${mode}" to ${saved.configPath} (takes effect on next session/reload; Ctrl+T toggles now).`, "info");
+    return;
+  }
+
+  const toolMode = normalizeToolDisplayMode(tokens[1]);
+  if (!toolMode) {
+    ctx.ui.notify("Usage: /tools default <compact|expanded> | /tools default thinking <collapsed|expanded>", "warning");
+    return;
+  }
+  const saved = await persistDisplayConfig(localPath, "local", { tools: toolMode });
+  if (!saved.ok) {
+    ctx.ui.notify(`Failed to save display.tools: ${saved.error}`, "error");
+    return;
+  }
+  state.compact = toolMode === "compact";
+  if (!state.compact) stopBlinkTimer(state);
+  pi.appendEntry(TOOLS_DISPLAY_ENTRY_TYPE, { compact: state.compact });
+  ctx.ui.notify(`Saved default display.tools = "${toolMode}" to ${saved.configPath} and applied to this session.`, "info");
+}
+
+async function handleCopySubcommand(
+  tokens: string[],
+  ctx: ExtensionContext,
+  controller: ToolCodeBlockController,
+): Promise<void> {
+  const rawMode = tokens[1] ?? "auto";
+  const mode =
+    rawMode === "cmd" || rawMode === "command" || rawMode === "input"
+      ? "cmd"
+      : rawMode === "output" || rawMode === "result"
+        ? "output"
+        : rawMode === "both"
+          ? "both"
+          : rawMode === "auto"
+            ? "auto"
+            : null;
+  if (!mode) {
+    ctx.ui.notify("Usage: /tools copy [cmd | output | both]", "warning");
+    return;
+  }
+  const res = await controller.copyLatest(mode);
+  if (!res.ok) {
+    ctx.ui.notify(res.reason, "warning");
+    return;
+  }
+  ctx.ui.notify(`Copied ${res.toolName} ${res.label} to clipboard (${res.chars} chars).`, "info");
+}
+
+function resolveNextCompactMode(sub: string, current: boolean): boolean | undefined {
+  if (sub === "") return !current;
+  if (sub === "compact") return true;
+  if (sub === "expanded" || sub === "verbose") return false;
+  return undefined;
+}
+
+async function handleToolsDisplayCommand(
+  pi: ExtensionAPI,
+  state: CompactToolsState,
+  args: string,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  controller: ToolCodeBlockController,
+): Promise<void> {
+  const tokens = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const sub = tokens[0] ?? "";
   if (sub === "status") {
+    const cfg = resolveConfiguredDisplay(ctx.cwd, env);
     ctx.ui.notify(
-      `Tool output display mode: ${state.compact ? "compact (grouped bullet timeline, Ctrl+O expand)" : "verbose (Pi default)"}.`,
+      `Tool display: ${state.compact ? "compact (grouped timeline; Ctrl+O expands)" : "expanded (code-block cards; Ctrl+O full output)"} | defaults: tools=${cfg.tools}, thinking=${cfg.thinking}.`,
       "info",
     );
     return;
   }
   if (sub === "help" || sub === "-h" || sub === "--help") {
-    ctx.ui.notify("Usage: /tools [compact | verbose | status]", "info");
+    ctx.ui.notify(TOOLS_USAGE, "info");
     return;
   }
-  if (sub !== "" && sub !== "compact" && sub !== "verbose" && sub !== "default") {
-    ctx.ui.notify("Usage: /tools [compact | verbose | status]", "warning");
+  if (sub === "default") return handleDefaultSubcommand(pi, state, tokens, ctx, env);
+  if (sub === "copy") return handleCopySubcommand(tokens, ctx, controller);
+
+  const nextCompact = resolveNextCompactMode(sub, state.compact);
+  if (nextCompact === undefined) {
+    ctx.ui.notify(TOOLS_USAGE, "warning");
     return;
   }
-  state.compact = sub === "compact" ? true : sub === "verbose" || sub === "default" ? false : !state.compact;
+  state.compact = nextCompact;
   if (!state.compact) stopBlinkTimer(state);
   pi.appendEntry(TOOLS_DISPLAY_ENTRY_TYPE, { compact: state.compact });
   ctx.ui.notify(
     state.compact
-      ? "Tool output mode: compact (grouped bullet timeline; Ctrl+O or click expands)."
-      : "Tool output mode: verbose (Pi built-in previews).",
+      ? "Tool display mode: compact (grouped bullet timeline; Ctrl+O or click expands)."
+      : "Tool display mode: expanded (code-block cards; click [copy] or /tools copy; Ctrl+O toggles full output).",
     "info",
   );
 }
@@ -339,7 +351,13 @@ function indexToolPositions(session: ExtensionContext["sessionManager"]): Map<st
   return positions;
 }
 
-function wireToolRenderers(pi: ExtensionAPI, state: CompactToolsState, tracker: ToolTimelineGroupTracker): void {
+function wireToolRenderers(
+  pi: ExtensionAPI,
+  state: CompactToolsState,
+  tracker: ToolTimelineGroupTracker,
+  codeBlockController: ToolCodeBlockController,
+  env: NodeJS.ProcessEnv,
+): void {
   let session: ExtensionContext["sessionManager"] | undefined;
   let lastLeaf: string | null | undefined;
 
@@ -351,15 +369,18 @@ function wireToolRenderers(pi: ExtensionAPI, state: CompactToolsState, tracker: 
 
   pi.on("session_start", (_event, ctx) => {
     stopBlinkTimer(state);
-    state.compact = restoreCompactMode(ctx);
+    codeBlockController.clearHistory();
+    const prevCompact = state.compact;
+    state.compact = restoreCompactMode(ctx, env);
     state.thinkingStartedAt = null;
     state.thinkingEndedAt = null;
     state.sawNarration = false;
     if (isInteractiveTuiMode(ctx)) {
-      ctx.ui.setHiddenThinkingLabel?.(state.compact ? HIDDEN_THINKING_LABEL : undefined);
+      ctx.ui.setHiddenThinkingLabel?.(HIDDEN_THINKING_LABEL);
     }
     // Pi constructs transcript components before session_start on reload and session switches.
     reset(ctx, true);
+    if (state.compact !== prevCompact) tracker.invalidateAll();
   });
   pi.on("session_tree", (_event, ctx) => reset(ctx));
   pi.on("session_compact", (_event, ctx) => reset(ctx));
@@ -383,7 +404,7 @@ function wireToolRenderers(pi: ExtensionAPI, state: CompactToolsState, tracker: 
       tracker.bumpEpoch();
       return base;
     }
-    return buildBulletTimelineRenderers(toolName, base, state, tracker);
+    return buildBulletTimelineRenderers(toolName, base, state, tracker, codeBlockController);
   });
 }
 
@@ -391,19 +412,23 @@ function wireTimelineEvents(
   pi: ExtensionAPI,
   state: CompactToolsState,
   tracker: ToolTimelineGroupTracker,
+  codeBlockController: ToolCodeBlockController,
+  env: NodeJS.ProcessEnv,
   now: () => number,
 ): void {
   pi.on("session_tree", (_event, ctx) => {
-    const next = restoreCompactMode(ctx);
+    codeBlockController.clearHistory();
+    const next = restoreCompactMode(ctx, env);
     if (next !== state.compact) {
       state.compact = next;
-      if (isInteractiveTuiMode(ctx)) {
-        ctx.ui.setHiddenThinkingLabel?.(state.compact ? HIDDEN_THINKING_LABEL : undefined);
-      }
+      if (isInteractiveTuiMode(ctx)) ctx.ui.setHiddenThinkingLabel?.(HIDDEN_THINKING_LABEL);
       tracker.invalidateAll();
     }
   });
-  pi.on("session_shutdown", () => stopBlinkTimer(state));
+  pi.on("session_shutdown", () => {
+    stopBlinkTimer(state);
+    codeBlockController.dispose();
+  });
   pi.on("agent_end", () => stopBlinkTimer(state));
   pi.on("agent_start", () => tracker.bumpEpoch());
 
@@ -424,7 +449,47 @@ function wireTimelineEvents(
   pi.on("message_end", (event) => handleAssistantMessageEnd(event.message, state, tracker, now));
 }
 
-export function registerCompactToolsExtension(pi: ExtensionAPI, now: () => number = () => Date.now()): void {
+function getToolsCompletions(prefix: string): Array<{ value: string; label: string; description: string }> | null {
+  const trimmed = prefix.trimStart().toLowerCase();
+  if (trimmed.startsWith("default thinking ")) {
+    const rest = trimmed.slice("default thinking ".length);
+    return [
+      { value: "default thinking collapsed", label: "collapsed", description: "Collapse thinking blocks by default" },
+      { value: "default thinking expanded", label: "expanded", description: "Expand thinking blocks by default" },
+    ].filter((o) => o.label.startsWith(rest));
+  }
+  if (trimmed.startsWith("default ")) {
+    const rest = trimmed.slice("default ".length);
+    return [
+      { value: "default compact", label: "compact", description: "Persist compact bullet timeline as default" },
+      { value: "default expanded", label: "expanded", description: "Persist code-block cards as default" },
+      { value: "default thinking", label: "thinking", description: "Persist default thinking display (collapsed|expanded)" },
+    ].filter((o) => o.label.startsWith(rest));
+  }
+  if (trimmed.startsWith("copy ")) {
+    const rest = trimmed.slice("copy ".length);
+    return [
+      { value: "copy cmd", label: "cmd", description: "Copy latest tool command/input" },
+      { value: "copy output", label: "output", description: "Copy latest tool full output" },
+      { value: "copy both", label: "both", description: "Copy latest tool command and output" },
+    ].filter((o) => o.label.startsWith(rest));
+  }
+  if (prefix.includes(" ")) return null;
+  const opts = [
+    { value: "compact", label: "compact", description: "Grouped single-line bullet timeline (default)" },
+    { value: "expanded", label: "expanded", description: "Code-block cards with command/output split & [copy]" },
+    { value: "default", label: "default", description: "Persist default display mode in tea.local.json" },
+    { value: "copy", label: "copy", description: "Copy latest tool command or output to clipboard" },
+    { value: "status", label: "status", description: "Show current tool/thinking display settings" },
+  ].filter((item) => item.value.startsWith(trimmed));
+  return opts.length > 0 ? opts : null;
+}
+
+export function registerCompactToolsExtension(
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv = process.env,
+  now: () => number = () => Date.now(),
+): void {
   const state: CompactToolsState = {
     compact: true,
     runningBlinkFilled: false,
@@ -434,12 +499,12 @@ export function registerCompactToolsExtension(pi: ExtensionAPI, now: () => numbe
     sawNarration: false,
   };
   const tracker = new ToolTimelineGroupTracker();
+  const codeBlockController = new ToolCodeBlockController();
 
-  wireToolRenderers(pi, state, tracker);
-  wireTimelineEvents(pi, state, tracker, now);
+  wireToolRenderers(pi, state, tracker, codeBlockController, env);
+  wireTimelineEvents(pi, state, tracker, codeBlockController, env, now);
 
   registerTurnHeaders(pi, (markdown, context) => {
-    if (!state.compact) return markdown;
     const durationMs = context.isStreaming
       ? state.thinkingStartedAt !== null
         ? Math.max(0, now() - state.thinkingStartedAt)
@@ -452,24 +517,13 @@ export function registerCompactToolsExtension(pi: ExtensionAPI, now: () => numbe
   });
 
   pi.registerCommand("tools", {
-    description: "Toggle grouped bullet tool timeline (default: compact; Ctrl+O expands): /tools [compact|verbose|status]",
-    getArgumentCompletions(prefix) {
-      if (prefix.includes(" ")) return null;
-      const needle = prefix.trim().toLowerCase();
-      const opts = [
-        { value: "compact", label: "compact", description: "Grouped single-line bullet timeline (default)" },
-        { value: "verbose", label: "verbose", description: "Pi built-in multi-line boxed previews" },
-        { value: "status", label: "status", description: "Show current tool output mode" },
-      ].filter((item) => item.value.startsWith(needle));
-      return opts.length > 0 ? opts : null;
-    },
+    description: "Toggle tool timeline vs code-block cards, persist defaults, or copy latest tool: /tools [compact|expanded|default|copy|status]",
+    getArgumentCompletions: getToolsCompletions,
     async handler(args, ctx) {
       const wasCompact = state.compact;
-      handleToolsDisplayCommand(pi, state, args, ctx);
+      await handleToolsDisplayCommand(pi, state, args, ctx, env, codeBlockController);
       if (state.compact !== wasCompact) {
-        if (isInteractiveTuiMode(ctx)) {
-          ctx.ui.setHiddenThinkingLabel?.(state.compact ? HIDDEN_THINKING_LABEL : undefined);
-        }
+        if (isInteractiveTuiMode(ctx)) ctx.ui.setHiddenThinkingLabel?.(HIDDEN_THINKING_LABEL);
         tracker.invalidateAll();
       }
     },

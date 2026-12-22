@@ -74,6 +74,14 @@ export interface AutoUpdateConfig {
   enabled: boolean;
 }
 
+export type ToolDisplayMode = "compact" | "expanded";
+export type ThinkingDisplayMode = "collapsed" | "expanded";
+
+export interface DisplayConfig {
+  tools: ToolDisplayMode;
+  thinking: ThinkingDisplayMode;
+}
+
 export interface ModelGroupConfig {
   name: string;
   models: string[];
@@ -122,6 +130,7 @@ export interface TeaEffectiveConfig {
   teaHome: string;
   piSettings: Record<string, unknown>;
   bundledExtensions: BundledExtensionsConfig;
+  display: DisplayConfig;
   promptSuggestion: PromptSuggestionConfig;
   autoUpdate: AutoUpdateConfig;
   models: ModelsConfig;

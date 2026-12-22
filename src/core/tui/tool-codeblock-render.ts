@@ -1,0 +1,522 @@
+import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
+import { measureVisibleWidth, stripAnsi, truncateAnsiToWidth } from "../tui-footer.js";
+import { wrapPlainLineToWidth } from "./turn-telemetry.js";
+
+export const DEFAULT_EXPANDED_PREVIEW_LINES = 20;
+export const DEFAULT_INPUT_PREVIEW_LINES = 12;
+const BASH_HEAD_PREVIEW_LINES = 8;
+const BASH_TAIL_PREVIEW_LINES = 12;
+const MIN_COPY_BADGE_CARD_WIDTH = 28;
+const PATH_HEADER_TOOLS = new Set(["read", "edit", "write", "ls"]);
+const HEADER_ONLY_INPUT_TOOLS = new Set(["read", "grep", "find", "ls"]);
+
+// Strip OSC/DCS/APC/PM/SOS, CSI, ESC sequences, C0/C1 controls (except \n), and bidi overrides.
+const OSC_OR_ST_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][\s\S]*?\x1b\\)/g;
+const CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const OTHER_ESC_RE = /\x1b[@-Z\\-_]/g;
+const CTRL_AND_BIDI_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+export interface CodeBlockTheme {
+  fg(color: string, text: string): string;
+  bg?(color: string, text: string): string;
+  bold(text: string): string;
+}
+
+export interface CopyHitRange {
+  readonly row: number;
+  readonly startX: number;
+  readonly endX: number;
+}
+
+export interface RenderedCodeBlockPart {
+  readonly lines: string[];
+  readonly copyHitRange?: CopyHitRange;
+  readonly copyPayload?: string;
+}
+
+export interface ToolCardCallInput {
+  readonly toolName: string;
+  readonly args: unknown;
+  readonly cwd?: string;
+  readonly isPartial: boolean;
+  readonly isError: boolean;
+  readonly expanded: boolean;
+  readonly durationMs?: number;
+  readonly hasResult: boolean;
+  readonly copied: boolean;
+  readonly diffStats?: { readonly added: number; readonly removed: number };
+}
+
+export interface ToolCardResultInput {
+  readonly toolName: string;
+  readonly args: unknown;
+  readonly result: {
+    readonly content: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
+    readonly details?: unknown;
+  };
+  readonly cwd?: string;
+  readonly isPartial: boolean;
+  readonly isError: boolean;
+  readonly expanded: boolean;
+  readonly copied: boolean;
+  readonly expandHint?: string;
+}
+
+interface FrameMetrics {
+  readonly safeWidth: number;
+  readonly pad: string;
+  readonly cardWidth: number;
+  readonly innerWidth: number;
+}
+
+interface InputRowsResult {
+  readonly rows: string[];
+  readonly copyPayload?: string;
+  readonly tintBg?: string;
+}
+
+interface BuiltResultLines {
+  readonly sectionTitle: string;
+  readonly rawText: string;
+  readonly styledLines: string[];
+  readonly plainLines: string[];
+  readonly headTail: boolean;
+}
+
+export function sanitizeCopyText(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .replace(OSC_OR_ST_RE, "")
+    .replace(CSI_RE, "")
+    .replace(OTHER_ESC_RE, "")
+    .replace(CTRL_AND_BIDI_RE, "");
+}
+
+export function sanitizeCardText(raw: string): string {
+  return sanitizeCopyText(raw).replace(/\t/g, "  ");
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function readStr(rec: Record<string, unknown>, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim().length > 0) return val;
+  }
+  return undefined;
+}
+
+function shortenDisplayPath(rawPath: string, cwd?: string): string {
+  const cleaned = sanitizeCardText(rawPath).trim();
+  if (!cwd) return cleaned;
+  const prefix = cwd.endsWith("/") ? cwd : `${cwd}/`;
+  return cleaned.startsWith(prefix) ? cleaned.slice(prefix.length) : cleaned;
+}
+
+function formatDurationShort(durationMs?: number): string | undefined {
+  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) return undefined;
+  if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
+  if (durationMs < 60_000) return `${(durationMs / 1000).toFixed(1)}s`;
+  return `${Math.floor(durationMs / 60_000)}m${Math.round((durationMs % 60_000) / 1000)}s`;
+}
+
+export function formatCodeBlockToolLabel(toolName: string): string {
+  if (!toolName.startsWith("mcp__")) return toolName;
+  const rest = toolName.slice(5);
+  const sep = rest.indexOf("__");
+  return sep > 0 ? `mcp · ${rest.slice(0, sep)}/${rest.slice(sep + 2)}` : `mcp · ${rest}`;
+}
+
+function isShellTool(toolName: string): boolean {
+  return toolName === "bash" || toolName === "powershell";
+}
+
+function resolveToolAccent(toolName: string): string {
+  if (isShellTool(toolName)) return "bashMode";
+  if (toolName === "edit" || toolName === "write") return "accent";
+  if (toolName === "read" || toolName === "grep" || toolName === "find" || toolName === "ls") return "syntaxType";
+  return "syntaxFunction";
+}
+
+function resolveFrameColor(isPartial: boolean, isError: boolean): string {
+  return isError ? "error" : isPartial ? "warning" : "borderMuted";
+}
+
+function computeFrameMetrics(width: number, outputPad: number): FrameMetrics {
+  const safeWidth = Math.max(8, Math.floor(width));
+  const padSize = safeWidth >= 24 ? Math.min(2, Math.max(0, outputPad)) : 0;
+  const cardWidth = Math.max(6, safeWidth - padSize * 2);
+  return { safeWidth, pad: " ".repeat(padSize), cardWidth, innerWidth: Math.max(1, cardWidth - 4) };
+}
+
+function renderRuleRow(
+  corners: readonly [string, string],
+  labelAnsi: string,
+  badge: { text: string; color: string } | undefined,
+  frameColor: string,
+  m: FrameMetrics,
+  theme: CodeBlockTheme,
+): { line: string; copyHitRange?: CopyHitRange } {
+  const showBadge = Boolean(badge) && m.cardWidth >= MIN_COPY_BADGE_CARD_WIDTH;
+  const badgeW = showBadge && badge ? measureVisibleWidth(badge.text) : 0;
+  const rightW = showBadge ? badgeW + 3 : 1;
+  const maxLabelW = Math.max(0, m.cardWidth - 3 - rightW - 2);
+  const clippedLabel = maxLabelW > 0 ? truncateAnsiToWidth(labelAnsi, maxLabelW) : "";
+  const labelW = measureVisibleWidth(clippedLabel);
+  const labelSeg = labelW > 0 ? `${clippedLabel} ` : "";
+  const labelSegW = labelW > 0 ? labelW + 1 : 0;
+  const dashCount = Math.max(1, m.cardWidth - 3 - labelSegW - rightW);
+  const left = theme.fg(frameColor, `${corners[0]}─ `);
+  const dashes = theme.fg(frameColor, "─".repeat(dashCount));
+  const right = theme.fg(frameColor, corners[1]);
+
+  if (showBadge && badge) {
+    const startX = m.pad.length + 3 + labelSegW + dashCount + 1;
+    const badgeStyled = theme.fg(badge.color, badge.text);
+    const line = truncateAnsiToWidth(`${m.pad}${left}${labelSeg}${dashes} ${badgeStyled} ${right}`, m.safeWidth);
+    return { line, copyHitRange: { row: 0, startX, endX: startX + badgeW } };
+  }
+  return { line: truncateAnsiToWidth(`${m.pad}${left}${labelSeg}${dashes}${right}`, m.safeWidth) };
+}
+
+function renderBottomBorder(m: FrameMetrics, frameColor: string, theme: CodeBlockTheme): string {
+  return truncateAnsiToWidth(`${m.pad}${theme.fg(frameColor, `╰${"─".repeat(Math.max(1, m.cardWidth - 2))}╯`)}`, m.safeWidth);
+}
+
+function renderBoxRow(
+  contentAnsi: string,
+  m: FrameMetrics,
+  frameColor: string,
+  theme: CodeBlockTheme,
+  tintBg?: string,
+): string {
+  const clipped = truncateAnsiToWidth(contentAnsi, m.innerWidth);
+  const fill = " ".repeat(Math.max(0, m.innerWidth - measureVisibleWidth(clipped)));
+  const cell = ` ${clipped}${fill} `;
+  const painted = tintBg && theme.bg ? theme.bg(tintBg, cell) : cell;
+  const border = theme.fg(frameColor, "│");
+  return truncateAnsiToWidth(`${m.pad}${border}${painted}${border}`, m.safeWidth);
+}
+
+function safeHighlightLines(code: string, lang?: string): string[] {
+  const clean = sanitizeCardText(code);
+  if (!lang) return clean.split("\n");
+  try {
+    const highlighted = highlightCode(clean, lang);
+    if (Array.isArray(highlighted) && highlighted.length > 0) return highlighted;
+  } catch {
+    return clean.split("\n");
+  }
+  return clean.split("\n");
+}
+
+function wrapStyledLine(lineAnsi: string, maxWidth: number, fallbackPlain?: string): string[] {
+  if (maxWidth <= 0) return [""];
+  if (measureVisibleWidth(lineAnsi) <= maxWidth) return [lineAnsi];
+  return wrapPlainLineToWidth(fallbackPlain ?? stripAnsi(lineAnsi), maxWidth);
+}
+
+function formatHeaderTarget(input: ToolCardCallInput, rec: Record<string, unknown>, theme: CodeBlockTheme): string[] {
+  const parts: string[] = [];
+  const rawPath = readStr(rec, "file_path", "path");
+  if (rawPath && PATH_HEADER_TOOLS.has(input.toolName)) {
+    let label = shortenDisplayPath(rawPath, input.cwd);
+    if (input.toolName === "read" && typeof rec.offset === "number") {
+      label += typeof rec.limit === "number" ? `:${rec.offset}-${rec.offset + rec.limit - 1}` : `:${rec.offset}+`;
+    }
+    parts.push(theme.fg("text", label));
+    if (input.toolName === "read" || input.toolName === "write") {
+      const lang = getLanguageFromPath(rawPath);
+      if (lang) parts.push(theme.fg("dim", lang));
+    }
+  } else if (input.toolName === "grep" || input.toolName === "find") {
+    const pattern = readStr(rec, "pattern");
+    const targetPath = readStr(rec, "path");
+    if (pattern) parts.push(theme.fg("text", sanitizeCardText(pattern)));
+    if (targetPath) parts.push(theme.fg("dim", shortenDisplayPath(targetPath, input.cwd)));
+  }
+  return parts;
+}
+
+function buildCallHeaderMeta(input: ToolCardCallInput, theme: CodeBlockTheme): string {
+  const rec = asRecord(input.args);
+  const parts = formatHeaderTarget(input, rec, theme);
+  if (input.diffStats && (input.diffStats.added > 0 || input.diffStats.removed > 0)) {
+    const bits = [
+      input.diffStats.added > 0 ? theme.fg("toolDiffAdded", `+${input.diffStats.added}`) : "",
+      input.diffStats.removed > 0 ? theme.fg("toolDiffRemoved", `-${input.diffStats.removed}`) : "",
+    ].filter(Boolean);
+    parts.push(bits.join(" "));
+  }
+  if (input.isPartial) parts.push(theme.fg("warning", "running…"));
+  else if (input.isError) parts.push(theme.fg("error", "error"));
+  else if (input.hasResult) parts.push(theme.fg("success", "ok"));
+  const dur = formatDurationShort(input.durationMs);
+  if (dur) parts.push(theme.fg("dim", dur));
+  if (isShellTool(input.toolName) && typeof rec.timeout === "number") {
+    parts.push(theme.fg("dim", `timeout ${rec.timeout}s`));
+  }
+  return parts.join(theme.fg("dim", " · "));
+}
+
+function formatShellInputRows(input: ToolCardCallInput, rec: Record<string, unknown>, innerWidth: number, theme: CodeBlockTheme): InputRowsResult {
+  const cmd = readStr(rec, "command");
+  if (!cmd) return { rows: [theme.fg("dim", "...")], tintBg: "userMessageBg" };
+  const copyCmd = sanitizeCopyText(cmd);
+  const cleanCmd = copyCmd.replace(/\t/g, "  ");
+  const glyph = input.toolName === "powershell" ? "PS>" : "$";
+  const promptStyled = theme.bold(theme.fg("bashMode", glyph));
+  const promptW = glyph.length + 1;
+  const codeW = Math.max(4, innerWidth - promptW);
+  const highlighted = safeHighlightLines(cleanCmd, input.toolName === "powershell" ? "powershell" : "bash");
+  const plainLines = cleanCmd.split("\n");
+  const rows: string[] = [];
+  for (let i = 0; i < plainLines.length; i += 1) {
+    const wrapped = wrapStyledLine(highlighted[i] ?? plainLines[i]!, codeW, plainLines[i]);
+    for (let j = 0; j < wrapped.length; j += 1) {
+      rows.push(`${i === 0 && j === 0 ? `${promptStyled} ` : " ".repeat(promptW)}${wrapped[j]}`);
+    }
+  }
+  return { rows, copyPayload: copyCmd, tintBg: "userMessageBg" };
+}
+
+function formatCodePreviewRows(code: string, lang: string | undefined, expanded: boolean, innerWidth: number, theme: CodeBlockTheme): InputRowsResult {
+  const copyCode = sanitizeCopyText(code);
+  const clean = copyCode.replace(/\t/g, "  ");
+  const highlighted = safeHighlightLines(clean, lang);
+  const plainLines = clean.split("\n");
+  const limit = expanded ? highlighted.length : DEFAULT_INPUT_PREVIEW_LINES;
+  const rows = highlighted.slice(0, limit).flatMap((line, idx) =>
+    wrapStyledLine(lang ? line : theme.fg("mdCodeBlock", line), innerWidth, plainLines[idx]),
+  );
+  if (highlighted.length > limit) rows.push(theme.fg("dim", `… ${highlighted.length - limit} more lines`));
+  return { rows, copyPayload: copyCode, tintBg: "userMessageBg" };
+}
+
+export function extractToolCopyableInput(toolName: string, args: unknown): string | undefined {
+  const rec = asRecord(args);
+  if (isShellTool(toolName)) {
+    const cmd = readStr(rec, "command");
+    return cmd ? sanitizeCopyText(cmd) : undefined;
+  }
+  if (toolName === "write") {
+    return typeof rec.content === "string" && rec.content.length > 0 ? sanitizeCopyText(rec.content) : undefined;
+  }
+  if (toolName === "codemode") {
+    const code = readStr(rec, "code", "script");
+    return code ? sanitizeCopyText(code) : undefined;
+  }
+  if (HEADER_ONLY_INPUT_TOOLS.has(toolName) || toolName === "edit" || Object.keys(rec).length === 0) return undefined;
+  return sanitizeCopyText(JSON.stringify(rec, null, 2));
+}
+
+function extractCommandInputLines(input: ToolCardCallInput, innerWidth: number, theme: CodeBlockTheme): InputRowsResult {
+  const rec = asRecord(input.args);
+  if (isShellTool(input.toolName)) return formatShellInputRows(input, rec, innerWidth, theme);
+  if (HEADER_ONLY_INPUT_TOOLS.has(input.toolName)) return { rows: [] };
+  if (input.toolName === "edit") {
+    if (input.hasResult) return { rows: [] };
+    const count = Array.isArray(rec.edits) ? rec.edits.length : 1;
+    return { rows: [theme.fg("muted", `Applying ${count} ${count === 1 ? "edit" : "edits"}…`)], tintBg: "userMessageBg" };
+  }
+  const copyable = extractToolCopyableInput(input.toolName, rec);
+  if (!copyable) return { rows: [] };
+  if (input.toolName === "write") {
+    const rawPath = readStr(rec, "file_path", "path");
+    return formatCodePreviewRows(copyable, rawPath ? getLanguageFromPath(rawPath) : undefined, input.expanded, innerWidth, theme);
+  }
+  const lang = input.toolName === "codemode" ? "typescript" : "json";
+  return formatCodePreviewRows(copyable, lang, input.expanded, innerWidth, theme);
+}
+
+export function extractRawToolResultText(
+  result: ToolCardResultInput["result"],
+  toolName = "",
+  isPartial = false,
+): string {
+  const details = asRecord(result.details);
+  if (typeof details.diff === "string" && details.diff.length > 0) return sanitizeCopyText(details.diff);
+  const raw = result.content
+    .filter((part) => part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text ?? "")
+    .join("\n");
+  const clean = sanitizeCopyText(raw);
+  return isShellTool(toolName) ? stripBashTruncationFooter(clean, details, isPartial) : clean;
+}
+
+function stripBashTruncationFooter(output: string, details: Record<string, unknown>, isPartial: boolean): string {
+  const truncation = asRecord(details.truncation);
+  const marker =
+    typeof details.fullOutputPath === "string"
+      ? details.fullOutputPath
+      : typeof details.fullOutputError === "string"
+        ? details.fullOutputError
+        : undefined;
+  if (!isPartial && truncation.truncated === true && marker && output.endsWith("]")) {
+    const idx = output.lastIndexOf("\n\n[");
+    if (idx !== -1 && output.slice(idx).includes(marker)) return output.slice(0, idx).trimEnd();
+  }
+  return output;
+}
+
+function trimTrailingBlankLines(lines: string[]): string[] {
+  let end = lines.length;
+  while (end > 0 && lines[end - 1]!.trim() === "") end -= 1;
+  return lines.slice(0, end);
+}
+
+function styleDiffLine(rawLine: string, theme: CodeBlockTheme): string {
+  if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) return theme.fg("toolDiffAdded", rawLine);
+  if (rawLine.startsWith("-") && !rawLine.startsWith("---")) return theme.fg("toolDiffRemoved", rawLine);
+  if (rawLine.startsWith("@@") || rawLine.startsWith("---") || rawLine.startsWith("+++")) return theme.fg("accent", rawLine);
+  return theme.fg("toolDiffContext", rawLine);
+}
+
+function looksLikeJsonPayload(text: string): boolean {
+  const trimmed = text.trim();
+  return (trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"));
+}
+
+function resolveResultSectionTitle(toolName: string): string {
+  if (toolName === "grep") return "matches";
+  if (toolName === "find" || toolName === "ls") return "files";
+  return isShellTool(toolName) ? "output" : "result";
+}
+
+function extractResultPlainText(input: ToolCardResultInput, details: Record<string, unknown>): string {
+  const joined = input.result.content
+    .filter((p) => p.type === "text" && typeof p.text === "string")
+    .map((p) => p.text ?? "")
+    .join("\n");
+  const clean = sanitizeCopyText(joined);
+  return isShellTool(input.toolName) ? stripBashTruncationFooter(clean, details, input.isPartial) : clean;
+}
+
+function buildResultLines(input: ToolCardResultInput, theme: CodeBlockTheme): BuiltResultLines {
+  const details = asRecord(input.result.details);
+  if (input.toolName === "edit" && !input.isError && typeof details.diff === "string" && details.diff.length > 0) {
+    const copyDiff = sanitizeCopyText(details.diff);
+    const plainLines = trimTrailingBlankLines(copyDiff.replace(/\t/g, "  ").split("\n"));
+    return { sectionTitle: "diff", rawText: copyDiff, styledLines: plainLines.map((l) => styleDiffLine(l, theme)), plainLines, headTail: false };
+  }
+
+  const rawText = extractResultPlainText(input, details);
+  const plainLines = trimTrailingBlankLines(rawText.replace(/\t/g, "  ").split("\n"));
+  if (plainLines.length === 0) {
+    return { sectionTitle: input.isError ? "error" : "output", rawText: "", styledLines: [], plainLines: [], headTail: false };
+  }
+  if (input.isError) {
+    return { sectionTitle: "error", rawText, styledLines: plainLines.map((l) => theme.fg("error", l)), plainLines, headTail: isShellTool(input.toolName) };
+  }
+  if (input.toolName === "read") {
+    const rawPath = readStr(asRecord(input.args), "file_path", "path");
+    const lang = rawPath ? getLanguageFromPath(rawPath) : undefined;
+    const styledLines = lang ? safeHighlightLines(plainLines.join("\n"), lang) : plainLines.map((l) => theme.fg("mdCodeBlock", l));
+    return { sectionTitle: "content", rawText, styledLines, plainLines, headTail: false };
+  }
+  const sectionTitle = resolveResultSectionTitle(input.toolName);
+  if (looksLikeJsonPayload(rawText)) {
+    return { sectionTitle, rawText, styledLines: safeHighlightLines(plainLines.join("\n"), "json"), plainLines, headTail: false };
+  }
+  return { sectionTitle, rawText, styledLines: plainLines.map((l) => theme.fg("toolOutput", l)), plainLines, headTail: isShellTool(input.toolName) };
+}
+
+function collectTruncationWarnings(details: Record<string, unknown>): string[] {
+  const warnings: string[] = [];
+  if (typeof details.fullOutputPath === "string") warnings.push(`Full output: ${sanitizeCardText(details.fullOutputPath)}`);
+  else if (typeof details.fullOutputError === "string") warnings.push(`Could not save full output: ${sanitizeCardText(details.fullOutputError)}`);
+  const truncation = asRecord(details.truncation);
+  if (truncation.truncated === true) {
+    const shown = typeof truncation.outputLines === "number" ? truncation.outputLines : undefined;
+    const total = typeof truncation.totalLines === "number" ? truncation.totalLines : undefined;
+    if (truncation.truncatedBy === "lines" && shown !== undefined && total !== undefined) {
+      warnings.push(`Truncated: showing ${shown} of ${total} lines`);
+    } else {
+      warnings.push(shown !== undefined ? `Truncated: ${shown} lines shown` : "Output truncated by tool limit");
+    }
+  }
+  return warnings;
+}
+
+function applyGradedPreview(
+  built: BuiltResultLines,
+  options: { expanded: boolean; innerWidth: number; expandHint?: string; theme: CodeBlockTheme },
+): string[] {
+  const { expanded, innerWidth, expandHint, theme } = options;
+  const hint = expandHint ? ` (${expandHint})` : " (click or ctrl+o for full)";
+  const wrapSlice = (start: number, end: number): string[] => {
+    const out: string[] = [];
+    for (let i = start; i < end; i += 1) {
+      out.push(...wrapStyledLine(built.styledLines[i] ?? built.plainLines[i]!, innerWidth, built.plainLines[i]));
+    }
+    return out;
+  };
+  if (expanded || built.styledLines.length <= DEFAULT_EXPANDED_PREVIEW_LINES) return wrapSlice(0, built.styledLines.length);
+  if (built.headTail && built.styledLines.length > BASH_HEAD_PREVIEW_LINES + BASH_TAIL_PREVIEW_LINES) {
+    const omitted = built.styledLines.length - BASH_HEAD_PREVIEW_LINES - BASH_TAIL_PREVIEW_LINES;
+    return [
+      ...wrapSlice(0, BASH_HEAD_PREVIEW_LINES),
+      theme.fg("dim", `… ${omitted} lines hidden${hint} …`),
+      ...wrapSlice(built.styledLines.length - BASH_TAIL_PREVIEW_LINES, built.styledLines.length),
+    ];
+  }
+  return [
+    ...wrapSlice(0, DEFAULT_EXPANDED_PREVIEW_LINES),
+    theme.fg("dim", `… ${built.styledLines.length - DEFAULT_EXPANDED_PREVIEW_LINES} more lines${hint}`),
+  ];
+}
+
+export function renderToolCodeBlockCall(
+  input: ToolCardCallInput,
+  width: number,
+  outputPad: number,
+  theme: CodeBlockTheme,
+): RenderedCodeBlockPart {
+  const m = computeFrameMetrics(width, outputPad);
+  const frameColor = resolveFrameColor(input.isPartial, input.isError);
+  const toolLabel = theme.bold(theme.fg(resolveToolAccent(input.toolName), formatCodeBlockToolLabel(input.toolName)));
+  const meta = buildCallHeaderMeta(input, theme);
+  const headerLabel = meta ? `${toolLabel} ${theme.fg("dim", "·")} ${meta}` : toolLabel;
+
+  const { rows, copyPayload, tintBg } = extractCommandInputLines(input, m.innerWidth, theme);
+  const badge = copyPayload ? { text: input.copied ? "[copied ✓]" : "[copy]", color: input.copied ? "success" : "muted" } : undefined;
+  const header = renderRuleRow(["╭", "╮"], headerLabel, badge, frameColor, m, theme);
+
+  const lines = [header.line, ...rows.map((row) => renderBoxRow(row, m, frameColor, theme, tintBg))];
+  if (!input.hasResult) lines.push(renderBottomBorder(m, frameColor, theme));
+  return { lines, ...(header.copyHitRange ? { copyHitRange: header.copyHitRange } : {}), ...(copyPayload ? { copyPayload } : {}) };
+}
+
+export function renderToolCodeBlockResult(
+  input: ToolCardResultInput,
+  width: number,
+  outputPad: number,
+  theme: CodeBlockTheme,
+): RenderedCodeBlockPart {
+  const m = computeFrameMetrics(width, outputPad);
+  const frameColor = resolveFrameColor(input.isPartial, input.isError);
+  const built = buildResultLines(input, theme);
+  const warnings = collectTruncationWarnings(asRecord(input.result.details));
+
+  const count = built.plainLines.length;
+  const titleStyled = input.isError ? theme.bold(theme.fg("error", built.sectionTitle)) : theme.fg("muted", built.sectionTitle);
+  const dividerLabel =
+    count > 0 ? `${titleStyled}${theme.fg("dim", ` · ${count} ${count === 1 ? "line" : "lines"}`)}` : theme.fg("dim", "(no output)");
+  const copyPayload = built.rawText.trim().length > 0 ? built.rawText : undefined;
+  const badge = copyPayload ? { text: input.copied ? "[copied ✓]" : "[copy]", color: input.copied ? "success" : "muted" } : undefined;
+  const divider = renderRuleRow(["├", "┤"], dividerLabel, badge, frameColor, m, theme);
+
+  const bodyRows = applyGradedPreview(built, { expanded: input.expanded, innerWidth: m.innerWidth, expandHint: input.expandHint, theme });
+  const lines = [divider.line, ...bodyRows.map((row) => renderBoxRow(row, m, frameColor, theme))];
+  for (const warning of warnings) {
+    for (const wrapped of wrapPlainLineToWidth(`[${warning}]`, m.innerWidth)) {
+      lines.push(renderBoxRow(theme.fg("warning", wrapped), m, frameColor, theme));
+    }
+  }
+  lines.push(renderBottomBorder(m, frameColor, theme));
+  return { lines, ...(divider.copyHitRange ? { copyHitRange: divider.copyHitRange } : {}), ...(copyPayload ? { copyPayload } : {}) };
+}

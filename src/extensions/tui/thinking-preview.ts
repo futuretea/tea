@@ -7,6 +7,13 @@ function formatThinkingDurationSuffix(durationMs?: number): string {
   return typeof durationMs === "number" && durationMs >= 1000 ? ` for ${formatTurnDuration(durationMs)}` : "";
 }
 
+function formatBlockquoteBody(body: string): string {
+  return body
+    .split(/\r?\n/)
+    .map((line) => (line.length > 0 ? `> ${line}` : ">"))
+    .join("\n");
+}
+
 export function formatExpandedThinkingMarkdown(
   markdown: string,
   options: { isStreaming: boolean; durationMs?: number },
@@ -16,7 +23,7 @@ export function formatExpandedThinkingMarkdown(
     ? `○ Thinking${durationLabel}`
     : `○ Thought${durationLabel} (click to collapse)`;
   const body = markdown.trim();
-  return body ? `${header}\n\n${body}` : header;
+  return body ? `${header}\n\n${formatBlockquoteBody(body)}` : header;
 }
 
 function normalizeInlineText(raw: string): string {

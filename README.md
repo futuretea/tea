@@ -78,7 +78,7 @@ tea
 | `/git-allow [--once\|status\|clear]` | Authorize or clear one Git write command in the current session |
 | `/gate [run\|status\|bypass --once "<reason>" [--trigger pre_commit\|before_settle]\|bypass clear]` | Run external gates or issue/clear a single-use audited bypass |
 | `/footer [compact\|detailed\|on\|off\|status]` | Switch compact vs detailed TUI footer & per-turn telemetry (default: `compact`) |
-| `/tools [compact\|verbose\|status]` | Toggle grouped single-line bullet tool timeline (`read`/`edit`/`write`/`grep`/`find`/`ls`/`bash`/`powershell`/MCP/`codemode`/tools without custom renderers; default: `compact`; `Ctrl+O` or `/tools verbose` expands) |
+| `/tools [compact\|expanded\|default <compact\|expanded>\|default thinking <collapsed\|expanded>\|copy [cmd\|output\|both]\|status]` | Toggle compact bullet tool timeline vs tech-blog code-block cards (visually separated command/output sections, graded 20-line preview, clickable `[copy]` badges & `/tools copy`), or persist default `display.tools` / `display.thinking` to `tea.local.json` (`verbose` works as an alias for `expanded`) |
 | `/suggestions [on\|off\|status]` | Toggle or inspect next-message ghost-text input suggestions (`Tab` accepts, `Esc` dismisses on empty prompt; saved to `tea.local.json`) |
 | `/clear` | Start a new session (alias for Pi `/new`) |
 | `/rewind` (or double-`Esc` when empty) | Rewind conversation and/or workspace files via an isolated shadow Git checkpoint store (`<TEA_HOME>/rewind/`) |
@@ -114,7 +114,7 @@ Configuration layers merge in ascending priority:
 4. **Repository layer**: `<repo>/.tea/config.json` (evaluated strictly in-memory per `(teaHome, cwd)` and never synced into `<TEA_HOME>/settings.json`).
 
 Security sanitization on Layer 4 (`<repo>/.tea/config.json`):
-- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `promptSuggestion`, `autoUpdate`, `models`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
+- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `models`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
 - Repository `gates[]` and `protectedPaths[]` are strictly monotonic: they cannot disable or weaken higher-trust rules declared in Layers 1–3. Any new or command-modified repository gate is flagged `requiresTrust: true` and blocked until the project path is trusted via `tea trust approve` (or Pi's project trust prompt).
 
 ## Public Extension Contracts
@@ -286,6 +286,10 @@ All five bundled packs sit at **lowest mount priority** (any user-mounted skills
 
 ```json
 {
+  "display": {
+    "tools": "compact",
+    "thinking": "collapsed"
+  },
   "bundledExtensions": {
     "plan": true,
     "goal": true,

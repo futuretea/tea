@@ -27,7 +27,7 @@ Merge priority (lowest → highest):
 
 Layer 4 (`.tea/config.json`) security sanitization:
 - **Allowed top-level keys**: `gates`, `protectedPaths` ONLY.
-- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `promptSuggestion`, `autoUpdate`, `models`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
+- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `models`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
 - **Strictly monotonic**: Layer 4 cannot disable or weaken gates or `protectedPaths` defined in Layers 1–3.
 - **Trust gate**: Any new or command-modified gate in Layer 4 is marked `requiresTrust: true` and blocked until the repo path is approved in `<TEA_HOME>/trust.json` via `tea trust approve [path]`.
 
@@ -60,6 +60,23 @@ Layer 4 (`.tea/config.json`) security sanitization:
 - `mounts.ignoreUserAgentsSkills` (default `false`): when `true`, adds `"!**/.agents/skills/**"` to `<TEA_HOME>/settings.json` to exclude shared `~/.agents/skills/*` while keeping `<TEA_HOME>/skills/*`, project `.agents/skills/*`, and mounted/bundled skills active.
 - `skillTiers` tiers: `"always"` (default, in system prompt + `/skill:<name>`), `"manual"` (hidden from system prompt, invocable via `/skill:<name>`), `"disabled"` (excluded and blocked on `/skill:<name>`).
 - `skillTiers[].match`: any combination of `pathGlob`, `nameGlob`, `nameListFile` (plain-text list supporting `#` comments and `@include <file>`), and `frontmatter`.
+
+### `display`
+
+Controls default collapse/expand behavior for tool calls and thinking blocks (Layers 2–3 only; defaults keep both collapsed):
+
+```json
+{
+  "display": {
+    "tools": "compact",
+    "thinking": "collapsed"
+  }
+}
+```
+
+- `tools`: `"compact"` (default grouped single-line bullet timeline; `Ctrl+O` expands into tech-blog code-block cards) or `"expanded"` (alias `"verbose"`: render code-block cards by default with a 20-line graded preview, clickable `[copy]` badges, and `Ctrl+O` for full output).
+- `thinking`: `"collapsed"` (default; synced to `<TEA_HOME>/settings.json` `hideThinkingBlock: true`) or `"expanded"` (synced to `hideThinkingBlock: false`; expanded thinking renders with a continuous blockquote rail).
+- Persist interactively from any session via `/tools default <compact|expanded>` or `/tools default thinking <collapsed|expanded>`.
 
 ### `bundledExtensions`
 

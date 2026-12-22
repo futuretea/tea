@@ -11,6 +11,7 @@ import {
 import { mergeAutoUpdateConfig } from "./config/auto-update.js";
 import { applyBundledPacks, mergeBundledExtensions, syncUserAgentsSkillsIsolation } from "./config/bundled-packs.js";
 import { syncDefaultTeaTheme } from "./config/bundled-themes.js";
+import { mergeDisplayLayer, syncThinkingSetting } from "./config/display-config.js";
 import { mergeModelsConfig } from "./config/model-groups.js";
 import { mergePromptSuggestionConfig } from "./config/prompt-suggestion-config.js";
 import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicWx } from "./fs-atomic.js";
@@ -397,9 +398,11 @@ function mergeGlobalLayer(
   layer: "shared" | "local",
   warnings: string[],
   explicitCapabilityProfiles: Set<string>,
+  thinkingSyncState: { explicitHide?: boolean },
 ): void {
   mergeGlobalPiSettings(effective.piSettings, raw.piSettings, warnings, layer);
   mergeBundledExtensions(effective.bundledExtensions, raw.bundledExtensions);
+  mergeDisplayLayer(effective.display, raw, thinkingSyncState);
   mergePromptSuggestionConfig(effective.promptSuggestion, raw.promptSuggestion);
   mergeAutoUpdateConfig(effective.autoUpdate, raw.autoUpdate);
   mergeModelsConfig(effective.models, raw.models);
@@ -502,15 +505,17 @@ function sanitizeAndMergeProjectLayer(
   mergeProjectProtectedPaths(effective, raw.protectedPaths, warnings);
 }
 
-function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigResolveResult {
+function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigResolveResult & { explicitThinkingHide?: boolean } {
   const sources: string[] = ["default"];
   const warnings: string[] = [];
   const errors: string[] = [];
   const explicitCapabilityProfiles = new Set<string>();
+  const thinkingSyncState: { explicitHide?: boolean } = {};
   const effective: TeaEffectiveConfig = {
     teaHome,
     piSettings: {},
     bundledExtensions: { plan: true, goal: true, teaConfig: true, teaStack: true, teaMcp: true, teaGuard: true, teaWorkflow: true },
+    display: { tools: "compact", thinking: "collapsed" },
     promptSuggestion: { enabled: true },
     autoUpdate: { enabled: true },
     models: { groups: [] },
@@ -524,18 +529,18 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
   const sharedRaw = readOptionalJson(sharedPath, warnings, errors);
   if (sharedRaw) {
     sources.push(sharedPath);
-    mergeGlobalLayer(effective, sharedRaw, "shared", warnings, explicitCapabilityProfiles);
+    mergeGlobalLayer(effective, sharedRaw, "shared", warnings, explicitCapabilityProfiles, thinkingSyncState);
   }
 
   const localPath = resolveLocalConfigPath(teaHome);
   const localRaw = readOptionalJson(localPath, warnings, errors);
   if (localRaw) {
     sources.push(localPath);
-    mergeGlobalLayer(effective, localRaw, "local", warnings, explicitCapabilityProfiles);
+    mergeGlobalLayer(effective, localRaw, "local", warnings, explicitCapabilityProfiles, thinkingSyncState);
   }
 
   applyBundledPacks(effective, explicitCapabilityProfiles, warnings);
-  return { effective, sources, warnings, errors };
+  return { effective, sources, warnings, errors, explicitThinkingHide: thinkingSyncState.explicitHide };
 }
 
 export function resolveEffectiveConfig(
@@ -557,7 +562,7 @@ export async function syncGlobalPiSettings(
   teaHome: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<SyncPiSettingsResult> {
-  const { effective, warnings } = buildGlobalEffective(teaHome, env);
+  const { effective, warnings, explicitThinkingHide } = buildGlobalEffective(teaHome, env);
   const settingsPath = join(teaHome, "settings.json");
   createIfMissingAtomicWx(settingsPath, "{}\n");
 
@@ -581,7 +586,7 @@ export async function syncGlobalPiSettings(
 
     if (syncDefaultTeaTheme(current, Object.hasOwn(effective.piSettings, "theme"))) syncedKeys.push("theme");
     if (current.radiusIntroShown === undefined) current.radiusIntroShown = true;
-    if (current.hideThinkingBlock === undefined) current.hideThinkingBlock = true;
+    syncThinkingSetting(current, explicitThinkingHide, syncedKeys);
     syncUserAgentsSkillsIsolation(current, Boolean(effective.mounts.ignoreUserAgentsSkills));
     atomicWriteJsonFile(settingsPath, current);
     return { settingsPath, syncedKeys, warnings };

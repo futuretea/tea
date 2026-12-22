@@ -1862,7 +1862,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       }
     }
 
-    // Expanded thinking markdown transformer preserves full thinking text with a collapsible header
+    // Expanded thinking markdown transformer preserves full thinking text with a collapsible header and blockquote rail
     const thinkingReg = harness.markdownTransformers.find((t) => t.messageTypes?.includes("assistant-thinking"));
     expect(thinkingReg).toBeDefined();
     const expandedThinking = thinkingReg!.transformer("First line of thought.\n\nSecond line of thought.", {
@@ -1870,12 +1870,13 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       isStreaming: false,
       availableWidth: 72,
     });
-    expect(expandedThinking).toBe("○ Thought (click to collapse)\n\nFirst line of thought.\n\nSecond line of thought.");
+    expect(expandedThinking).toBe("○ Thought (click to collapse)\n\n> First line of thought.\n>\n> Second line of thought.");
 
-    // Expanded (Ctrl+O) immediately delegates to Pi base renderers
-    editWrapped.renderCall({ path: "src/foo.ts" }, ansiTheme, {
+    // Expanded (Ctrl+O) renders Tea's 4-side tech-blog code-block card with diff and [copy]
+    const editExpandedState: Record<string, unknown> = {};
+    const editExpandedCall = editWrapped.renderCall({ path: "src/foo.ts" }, ansiTheme, {
       toolCallId: "edit-expanded",
-      state: {},
+      state: editExpandedState,
       cwd: repo,
       argsComplete: true,
       isPartial: false,
@@ -1883,21 +1884,35 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       isError: false,
       outputPad: 1,
     });
-    expect(baseCallCount).toBe(1);
-    editWrapped.renderResult(
-      { content: [{ type: "text", text: "ok" }] },
+    const editExpandedResult = editWrapped.renderResult(
+      { content: [{ type: "text", text: "ok" }], details: { diff: "@@ -1 +1 @@\n-old\n+new" } },
       { expanded: true, isPartial: false },
       ansiTheme,
-      { toolCallId: "edit-expanded", state: {}, cwd: repo, argsComplete: true, isPartial: false, expanded: true, isError: false, outputPad: 1 },
+      {
+        toolCallId: "edit-expanded",
+        args: { path: "src/foo.ts" },
+        state: editExpandedState,
+        cwd: repo,
+        argsComplete: true,
+        isPartial: false,
+        expanded: true,
+        isError: false,
+        outputPad: 1,
+      },
     );
-    expect(baseResultCount).toBe(1);
+    const expandedCardText = [...editExpandedCall.render(76), ...editExpandedResult.render(76)].map(stripAnsi).join("\n");
+    expect(expandedCardText).toContain("╭─ edit · src/foo.ts");
+    expect(expandedCardText).toContain("├─ diff · 3 lines");
+    expect(expandedCardText).toContain("[copy]");
+    expect(expandedCardText).toContain("+new");
+    expect(expandedCardText).toContain("╰─");
 
-    // /tools verbose switches back to base and disables compact thinking; persists across session_start (/reload)
+    // /tools verbose (alias for expanded) enables code-block cards while keeping blockquote thinking; persists across reload
     await harness.runCommand("tools", "verbose", ctx);
     expect(
       thinkingReg!.transformer("Raw\n\nthinking", { messageType: "assistant-thinking", isStreaming: false, availableWidth: 72 }),
-    ).toBe("Raw\n\nthinking");
-    editWrapped.renderCall({ path: "src/foo.ts" }, ansiTheme, {
+    ).toBe("○ Thought (click to collapse)\n\n> Raw\n>\n> thinking");
+    const editVerboseCall = editWrapped.renderCall({ path: "src/foo.ts" }, ansiTheme, {
       toolCallId: "edit-verbose",
       state: {},
       cwd: repo,
@@ -1907,13 +1922,21 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       isError: false,
       outputPad: 1,
     });
-    expect(baseCallCount).toBe(2);
+    expect(stripAnsi(editVerboseCall.render(76)[0]!)).toContain("╭─ edit · src/foo.ts");
 
     const reloadedHarness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
     reloadedHarness.entries.push(...harness.entries);
     await reloadedHarness.emit("session_start", { type: "session_start" }, reloadedHarness.makeCtx(repo));
     await reloadedHarness.runCommand("tools", "status", reloadedHarness.makeCtx(repo));
-    expect(reloadedHarness.notifications.at(-1)?.message).toContain("verbose");
+    expect(reloadedHarness.notifications.at(-1)?.message).toContain("expanded");
+
+    // /tools default expanded persists display.tools to tea.local.json and applies to fresh sessions with no branch entry
+    await harness.runCommand("tools", "default expanded", ctx);
+    const freshHarness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    await freshHarness.emit("session_start", { type: "session_start" }, freshHarness.makeCtx(repo));
+    await freshHarness.runCommand("tools", "status", freshHarness.makeCtx(repo));
+    expect(freshHarness.notifications.at(-1)?.message).toContain("Tool display: expanded");
+    expect(freshHarness.notifications.at(-1)?.message).toContain("defaults: tools=expanded");
   });
 
   it("updates working status dynamically across thinking, tool execution, concurrent tools, response drafting, and reset", async () => {

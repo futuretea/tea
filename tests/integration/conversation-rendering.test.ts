@@ -779,12 +779,20 @@ it("unifies MCP and codemode tools into compact bullet timeline even when base d
     expect(callLines).toContain(`● ${expectedAction} ${expectedDetail}`);
     expect(resultLines).toEqual([]);
 
-    // Ctrl+O expand still delegates to the underlying renderer
+    // Ctrl+O expand renders Tea's tech-blog code-block card for both call and result
     const expandedCtx = { ...ctx, expanded: true };
-    const expandedResult = renderer
-      .renderResult!({ content: [], details: undefined }, expandedCtx, theme as never, expandedCtx as never)
+    const expandedCall = renderer
+      .renderCall!(args, theme as never, expandedCtx as never)
       .render(80)
       .join("\n");
-    expect(expandedResult).toContain("BASE_RESULT");
+    const expandedResult = renderer
+      .renderResult!({ content: [{ type: "text", text: '{"ok":true}' }], details: undefined }, expandedCtx, theme as never, expandedCtx as never)
+      .render(80)
+      .join("\n");
+    expect(expandedCall).toContain("╭─ ");
+    expect(expandedCall).toContain("[copy]");
+    expect(expandedResult).toContain("├─ result · 1 line");
+    expect(expandedResult).toContain('{"ok":true}');
+    expect(expandedResult).toContain("╰─");
   }
 });

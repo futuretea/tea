@@ -1,0 +1,361 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_EXPANDED_PREVIEW_LINES,
+  renderToolCodeBlockCall,
+  renderToolCodeBlockResult,
+  sanitizeCardText,
+} from "../../src/core/tui/tool-codeblock-render.js";
+import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
+import { formatExpandedThinkingMarkdown } from "../../src/extensions/tui/thinking-preview.js";
+import { ToolCodeBlockController } from "../../src/extensions/tui/tool-codeblock-host.js";
+import { renderInVirtualTerminal } from "./virtual-terminal.js";
+
+const COLOR_CODES: Record<string, string> = {
+  accent: "36",
+  bashMode: "33",
+  border: "90",
+  borderMuted: "90",
+  success: "32",
+  error: "31",
+  warning: "33",
+  muted: "37",
+  dim: "2",
+  text: "0",
+  toolOutput: "37",
+  toolDiffAdded: "32",
+  toolDiffRemoved: "31",
+  toolDiffContext: "90",
+  mdCodeBlock: "37",
+  syntaxType: "36",
+  syntaxFunction: "34",
+};
+
+const ANSI_THEME = {
+  fg(color: string, text: string) {
+    return `\x1b[${COLOR_CODES[color] ?? "37"}m${text}\x1b[39m`;
+  },
+  bg(color: string, text: string) {
+    return color === "userMessageBg" ? `\x1b[48;5;235m${text}\x1b[49m` : text;
+  },
+  bold(text: string) {
+    return `\x1b[1m${text}\x1b[22m`;
+  },
+};
+
+describe("tech-blog tool code-block cards & thinking blockquote rendering", () => {
+  it("renders bash call + result as a single 4-side framed card with distinct command/output sections and zero wrapping across 40/60/80/120 cols", async () => {
+    for (const cols of [40, 60, 80, 120]) {
+      const callPart = renderToolCodeBlockCall(
+        {
+          toolName: "bash",
+          args: { command: "pnpm test -- tests/core/display-config.test.ts" },
+          cwd: "/repo",
+          isPartial: false,
+          isError: false,
+          expanded: false,
+          durationMs: 1240,
+          hasResult: true,
+          copied: false,
+        },
+        cols,
+        1,
+        ANSI_THEME,
+      );
+      const resultPart = renderToolCodeBlockResult(
+        {
+          toolName: "bash",
+          args: { command: "pnpm test -- tests/core/display-config.test.ts" },
+          result: { content: [{ type: "text", text: "✓ display-config.test.ts (4)\nTest Files  1 passed (1)" }] },
+          cwd: "/repo",
+          isPartial: false,
+          isError: false,
+          expanded: false,
+          copied: false,
+        },
+        cols,
+        1,
+        ANSI_THEME,
+      );
+
+      const allLines = [...callPart.lines, ...resultPart.lines];
+      for (const line of allLines) {
+        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(cols);
+      }
+
+      const vt = await renderInVirtualTerminal(allLines, { cols });
+      expect(vt.wrappedRows).toEqual([]);
+      const plain = vt.rows.join("\n");
+      expect(plain).toContain("╭─ bash");
+      expect(plain).toContain("$ pnpm test");
+      expect(plain).toContain("├─ output · 2 lines");
+      expect(plain).toContain("[copy]");
+      expect(plain).toContain("✓ display-config.test.ts");
+      expect(plain).toContain("╰─");
+      // Command section uses userMessageBg tint while output section stays un-tinted.
+      expect(callPart.lines[1]).toContain("\x1b[48;5;235m");
+      expect(resultPart.lines[1]).not.toContain("\x1b[48;5;235m");
+    }
+  });
+
+  it("closes call box cleanly while running without a result yet", () => {
+    const pending = renderToolCodeBlockCall(
+      {
+        toolName: "bash",
+        args: { command: "sleep 1" },
+        isPartial: true,
+        isError: false,
+        expanded: false,
+        hasResult: false,
+        copied: false,
+      },
+      72,
+      1,
+      ANSI_THEME,
+    );
+    expect(stripAnsi(pending.lines[0]!)).toContain("running…");
+    expect(stripAnsi(pending.lines.at(-1)!)).toMatch(/^\s*╰─+╯$/);
+  });
+
+  it("applies graded 20-line preview (head+tail for bash, head for read/edit) and expands fully when expanded=true", () => {
+    const manyLines = Array.from({ length: 45 }, (_, i) => `line-${i + 1}`).join("\n");
+
+    const bashPreview = renderToolCodeBlockResult(
+      {
+        toolName: "bash",
+        args: { command: "seq 1 45" },
+        result: { content: [{ type: "text", text: manyLines }] },
+        isPartial: false,
+        isError: false,
+        expanded: false,
+        copied: false,
+      },
+      80,
+      1,
+      ANSI_THEME,
+    );
+    const bashPreviewText = bashPreview.lines.map(stripAnsi).join("\n");
+    expect(bashPreviewText).toContain("line-1");
+    expect(bashPreviewText).toContain("line-45");
+    expect(bashPreviewText).toContain("25 lines hidden");
+    // Copy payload always retains the FULL untruncated output.
+    expect(bashPreview.copyPayload).toBe(manyLines);
+
+    const bashFull = renderToolCodeBlockResult(
+      {
+        toolName: "bash",
+        args: { command: "seq 1 45" },
+        result: { content: [{ type: "text", text: manyLines }] },
+        isPartial: false,
+        isError: false,
+        expanded: true,
+        copied: false,
+      },
+      80,
+      1,
+      ANSI_THEME,
+    );
+    const bashFullText = bashFull.lines.map(stripAnsi).join("\n");
+    expect(bashFullText).toContain("line-20");
+    expect(bashFullText).not.toContain("lines hidden");
+
+    const readPreview = renderToolCodeBlockResult(
+      {
+        toolName: "read",
+        args: { path: "src/app.ts" },
+        result: { content: [{ type: "text", text: manyLines }] },
+        isPartial: false,
+        isError: false,
+        expanded: false,
+        copied: false,
+      },
+      80,
+      1,
+      ANSI_THEME,
+    );
+    const readText = readPreview.lines.map(stripAnsi).join("\n");
+    expect(readText).toContain(`line-${DEFAULT_EXPANDED_PREVIEW_LINES}`);
+    expect(readText).toContain("25 more lines");
+  });
+
+  it("renders edit diffs, read code blocks, write previews, and MCP JSON cleanly without wrapping", async () => {
+    const editCall = renderToolCodeBlockCall(
+      {
+        toolName: "edit",
+        args: { path: "/repo/src/a.ts" },
+        cwd: "/repo",
+        isPartial: false,
+        isError: false,
+        expanded: false,
+        hasResult: true,
+        copied: false,
+        diffStats: { added: 1, removed: 1 },
+      },
+      76,
+      1,
+      ANSI_THEME,
+    );
+    const editRes = renderToolCodeBlockResult(
+      {
+        toolName: "edit",
+        args: { path: "/repo/src/a.ts" },
+        result: { content: [], details: { diff: "@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 2;" } },
+        cwd: "/repo",
+        isPartial: false,
+        isError: false,
+        expanded: false,
+        copied: false,
+      },
+      76,
+      1,
+      ANSI_THEME,
+    );
+    const vt = await renderInVirtualTerminal([...editCall.lines, ...editRes.lines], { cols: 76 });
+    expect(vt.wrappedRows).toEqual([]);
+    const joined = vt.rows.join("\n");
+    expect(joined).toContain("edit · src/a.ts · +1 -1");
+    expect(joined).toContain("├─ diff · 3 lines");
+    expect(joined).toContain("-const a = 1;");
+    expect(joined).toContain("+const a = 2;");
+
+    const mcpCall = renderToolCodeBlockCall(
+      {
+        toolName: "mcp__github__list_issues",
+        args: { repo: "futuretea/tea", state: "open" },
+        isPartial: false,
+        isError: false,
+        expanded: false,
+        hasResult: false,
+        copied: false,
+      },
+      76,
+      1,
+      ANSI_THEME,
+    );
+    expect(stripAnsi(mcpCall.lines[0]!)).toContain("mcp · github/list_issues");
+    expect(mcpCall.copyPayload).toContain('"futuretea/tea"');
+  });
+
+  it("sanitizes untrusted OSC, CSI, C0/C1, and bidi escape sequences from tool args and outputs", () => {
+    const poisoned = "ok\x1b]52;c;ZXZpbA==\x07\x1b[31mred\u202Ertl\x00end";
+    expect(sanitizeCardText(poisoned)).toBe("okredrtlend");
+
+    const rendered = renderToolCodeBlockResult(
+      {
+        toolName: "bash",
+        args: { command: "echo test" },
+        result: { content: [{ type: "text", text: poisoned }] },
+        isPartial: false,
+        isError: false,
+        expanded: true,
+        copied: false,
+      },
+      72,
+      1,
+      ANSI_THEME,
+    );
+    expect(rendered.lines.join("\n")).not.toContain("\x1b]52;");
+    expect(stripAnsi(rendered.lines.join("\n"))).toContain("okredrtlend");
+  });
+
+  it("handles clickable [copy] badge hits without bubbling collapse and supports keyboard copyLatest", async () => {
+    const copied: string[] = [];
+    const controller = new ToolCodeBlockController((text) => {
+      copied.push(text);
+    });
+    const invalidate = vi.fn();
+    const state: Record<string, unknown> = {};
+    const ctx = {
+      toolCallId: "tc-bash-1",
+      args: { command: "git status --short" },
+      state,
+      cwd: "/repo",
+      isPartial: false,
+      expanded: false,
+      isError: false,
+      outputPad: 1,
+      invalidate,
+    };
+
+    controller.recordCall("tc-bash-1", "bash", ctx.args);
+    controller.recordResult("tc-bash-1", "bash", { content: [{ type: "text", text: "M README.md" }] });
+
+    const callComp = controller.buildCallComponent("bash", ctx.args, ANSI_THEME, ctx);
+    const resComp = controller.buildResultComponent(
+      "bash",
+      { content: [{ type: "text", text: "M README.md" }] },
+      { expanded: false, isPartial: false },
+      ANSI_THEME,
+      ctx,
+    );
+
+    const callLines = callComp.render(72);
+    const resLines = resComp.render(72);
+    const callCopyCol = stripAnsi(callLines[0]!).indexOf("[copy]");
+    const resCopyCol = stripAnsi(resLines[0]!).indexOf("[copy]");
+    expect(callCopyCol).toBeGreaterThan(0);
+    expect(resCopyCol).toBeGreaterThan(0);
+
+    // Clicking outside [copy] returns undefined so MouseRegion toggles expand/collapse.
+    expect(callComp.handleMouse({ type: "click", button: "left", x: 5, y: 0 })).toBeUndefined();
+    expect(callComp.handleMouse({ type: "click", button: "left", x: callCopyCol, y: 1 })).toBeUndefined();
+
+    const flushAsync = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    // Clicking [copy] on command header copies raw command and flashes [copied ✓].
+    expect(callComp.handleMouse({ type: "click", button: "left", x: callCopyCol + 1, y: 0 })).toEqual({ handled: true });
+    await flushAsync();
+    expect(copied).toEqual(["git status --short"]);
+    expect(stripAnsi(callComp.render(72)[0]!)).toContain("[copied ✓]");
+
+    // Clicking [copy] on result divider copies raw full output and flashes [copied ✓].
+    expect(resComp.handleMouse({ type: "click", button: "left", x: resCopyCol + 2, y: 0 })).toEqual({ handled: true });
+    await flushAsync();
+    expect(copied).toEqual(["git status --short", "M README.md"]);
+    expect(stripAnsi(resComp.render(72)[0]!)).toContain("[copied ✓]");
+
+    // Keyboard /tools copy modes
+    expect(await controller.copyLatest("cmd")).toMatchObject({ ok: true, toolName: "bash" });
+    expect(await controller.copyLatest("output")).toMatchObject({ ok: true, toolName: "bash" });
+    expect(await controller.copyLatest("both")).toMatchObject({ ok: true, toolName: "bash" });
+    expect(copied.at(-1)).toBe("git status --short\n\nM README.md");
+
+    // Failed clipboard write must NOT flash [copied ✓], and tabs stay intact in copy payloads.
+    const failingController = new ToolCodeBlockController(() => Promise.reject(new Error("no clipboard")));
+    const failState: Record<string, unknown> = {};
+    const failCtx = { ...ctx, state: failState, args: { command: "printf 'a\\tb'" } };
+    const failCall = failingController.buildCallComponent("bash", failCtx.args, ANSI_THEME, failCtx);
+    const failCopyCol = stripAnsi(failCall.render(72)[0]!).indexOf("[copy]");
+    expect(failCall.handleMouse({ type: "click", button: "left", x: failCopyCol + 1, y: 0 })).toEqual({ handled: true });
+    await flushAsync();
+    expect(stripAnsi(failCall.render(72)[0]!)).toContain("[copy]");
+    expect(stripAnsi(failCall.render(72)[0]!)).not.toContain("[copied ✓]");
+
+    const tabPart = renderToolCodeBlockResult(
+      {
+        toolName: "read",
+        args: { path: "Makefile" },
+        result: { content: [{ type: "text", text: "build:\n\tpnpm build" }] },
+        isPartial: false,
+        isError: false,
+        expanded: true,
+        copied: false,
+      },
+      72,
+      1,
+      ANSI_THEME,
+    );
+    expect(tabPart.copyPayload).toBe("build:\n\tpnpm build");
+    expect(stripAnsi(tabPart.lines.join("\n"))).not.toContain("\t");
+
+    failingController.dispose();
+    controller.dispose();
+  });
+
+  it("formats expanded thinking with a continuous Markdown blockquote left-rail", () => {
+    expect(
+      formatExpandedThinkingMarkdown("First paragraph.\n\nSecond paragraph.", { isStreaming: false, durationMs: 2400 }),
+    ).toBe("○ Thought for 2.4s (click to collapse)\n\n> First paragraph.\n>\n> Second paragraph.");
+
+    expect(formatExpandedThinkingMarkdown("Drafting...", { isStreaming: true })).toBe("○ Thinking\n\n> Drafting...");
+  });
+});

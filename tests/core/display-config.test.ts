@@ -1,0 +1,113 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { resolveEffectiveConfig, syncGlobalPiSettings } from "../../src/core/config-layers.js";
+import { persistDisplayConfig } from "../../src/core/config/display-config.js";
+
+const dirs: string[] = [];
+function makeDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("display config layering, Pi sync, sanitization, and atomic persistence", () => {
+  it("defaults to collapsed tools and thinking when unconfigured and preserves explicit settings.json", async () => {
+    const teaHome = makeDir("tea-display-home-");
+    const repo = makeDir("tea-display-repo-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+
+    const { effective } = resolveEffectiveConfig(teaHome, repo, env);
+    expect(effective.display).toEqual({ tools: "compact", thinking: "collapsed" });
+
+    await syncGlobalPiSettings(teaHome, env);
+    const first = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as Record<string, unknown>;
+    expect(first.hideThinkingBlock).toBe(true);
+
+    // Explicit user toggle in settings.json stays preserved when display.thinking is not set in Layer 2-3.
+    writeFileSync(join(teaHome, "settings.json"), JSON.stringify({ ...first, hideThinkingBlock: false }));
+    await syncGlobalPiSettings(teaHome, env);
+    const second = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as Record<string, unknown>;
+    expect(second.hideThinkingBlock).toBe(false);
+  });
+
+  it("merges Layer 2 and Layer 3 display config, supports verbose alias, and syncs display.thinking to settings.json", async () => {
+    const teaHome = makeDir("tea-display-merge-home-");
+    const repo = makeDir("tea-display-merge-repo-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ display: { tools: "verbose", thinking: "expanded" } }),
+    );
+    const shared = resolveEffectiveConfig(teaHome, repo, env);
+    expect(shared.effective.display).toEqual({ tools: "expanded", thinking: "expanded" });
+
+    const synced = await syncGlobalPiSettings(teaHome, env);
+    expect(synced.syncedKeys).toContain("hideThinkingBlock");
+    const settings = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as Record<string, unknown>;
+    expect(settings.hideThinkingBlock).toBe(false);
+
+    // Layer 3 tea.local.json overrides Layer 2 tea.config.json
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({ display: { tools: "compact", thinking: "collapsed" } }),
+    );
+    const local = resolveEffectiveConfig(teaHome, repo, env);
+    expect(local.effective.display).toEqual({ tools: "compact", thinking: "collapsed" });
+
+    await syncGlobalPiSettings(teaHome, env);
+    const afterLocal = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as Record<string, unknown>;
+    expect(afterLocal.hideThinkingBlock).toBe(true);
+  });
+
+  it("strips display from untrusted Layer 4 project config with a security warning", () => {
+    const teaHome = makeDir("tea-display-l4-home-");
+    const repo = makeDir("tea-display-l4-repo-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    writeFileSync(
+      join(repo, ".tea", "config.json"),
+      JSON.stringify({ display: { tools: "expanded", thinking: "expanded" } }),
+    );
+
+    const res = resolveEffectiveConfig(teaHome, repo, env);
+    expect(res.effective.display).toEqual({ tools: "compact", thinking: "collapsed" });
+    expect(res.warnings.some((w) => w.includes('disallowed project config top-level key "display"'))).toBe(true);
+  });
+
+  it("persists display updates atomically and refuses symlinks or corrupt JSON", async () => {
+    const teaHome = makeDir("tea-display-persist-");
+    const localPath = join(teaHome, "tea.local.json");
+
+    const ok = await persistDisplayConfig(localPath, "local", { tools: "expanded" });
+    expect(ok).toMatchObject({ ok: true, configPath: localPath });
+    expect(JSON.parse(readFileSync(localPath, "utf8"))).toEqual({ display: { tools: "expanded" } });
+
+    const ok2 = await persistDisplayConfig(localPath, "local", { thinking: "expanded" });
+    expect(ok2).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(localPath, "utf8"))).toEqual({
+      display: { tools: "expanded", thinking: "expanded" },
+    });
+
+    // Corrupt JSON must not be clobbered
+    const badPath = join(teaHome, "corrupt.json");
+    writeFileSync(badPath, "{ invalid json");
+    const badRes = await persistDisplayConfig(badPath, "local", { tools: "compact" });
+    expect(badRes.ok).toBe(false);
+    expect(readFileSync(badPath, "utf8")).toBe("{ invalid json");
+
+    // Symlink must be refused
+    const targetPath = join(teaHome, "real.json");
+    writeFileSync(targetPath, "{}\n");
+    const linkPath = join(teaHome, "link.json");
+    symlinkSync(targetPath, linkPath);
+    const linkRes = await persistDisplayConfig(linkPath, "local", { tools: "compact" });
+    expect(linkRes.ok).toBe(false);
+  });
+});

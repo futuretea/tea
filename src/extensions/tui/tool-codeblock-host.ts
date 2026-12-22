@@ -1,0 +1,301 @@
+import { copyToClipboard } from "@earendil-works/pi-coding-agent";
+import {
+  type CodeBlockTheme,
+  type CopyHitRange,
+  extractRawToolResultText,
+  extractToolCopyableInput,
+  renderToolCodeBlockCall,
+  renderToolCodeBlockResult,
+} from "../../core/tui/tool-codeblock-render.js";
+
+const COPY_FLASH_DURATION_MS = 1800;
+const MAX_CLIPBOARD_HISTORY = 10;
+
+export interface MouseEventLike {
+  readonly type?: string;
+  readonly button?: string;
+  readonly x?: number;
+  readonly y?: number;
+}
+
+export interface InteractiveCodeBlockComponent {
+  render(width: number): string[];
+  invalidate(): void;
+  handleMouse(event: MouseEventLike): { handled: boolean } | undefined;
+}
+
+export interface ToolCardSharedState {
+  hasResult: boolean;
+  callCopied: boolean;
+  resultCopied: boolean;
+  diffStats?: { readonly added: number; readonly removed: number };
+  callTimer: ReturnType<typeof setTimeout> | null;
+  resultTimer: ReturnType<typeof setTimeout> | null;
+}
+
+export interface ToolClipboardEntry {
+  readonly id: string;
+  readonly toolName: string;
+  commandText?: string;
+  outputText?: string;
+}
+
+export interface CodeBlockRenderContext {
+  readonly toolCallId?: string;
+  readonly args?: Record<string, unknown>;
+  readonly state: Record<string, unknown>;
+  readonly cwd: string;
+  readonly isPartial: boolean;
+  readonly expanded: boolean;
+  readonly isError: boolean;
+  readonly durationMs?: number;
+  readonly outputPad: number;
+  readonly invalidate?: () => void;
+  readonly keyHint?: (binding: string, desc: string) => string;
+}
+
+export interface CodeBlockResultLike {
+  readonly content: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
+  readonly details?: unknown;
+}
+
+export type CopyFn = (text: string) => Promise<void> | void;
+
+function getOrCreateSharedState(ctxState: Record<string, unknown>): ToolCardSharedState {
+  const existing = ctxState.__teaCodeBlockCardState as ToolCardSharedState | undefined;
+  if (existing) return existing;
+  const created: ToolCardSharedState = {
+    hasResult: false,
+    callCopied: false,
+    resultCopied: false,
+    callTimer: null,
+    resultTimer: null,
+  };
+  ctxState.__teaCodeBlockCardState = created;
+  return created;
+}
+
+function isHit(event: MouseEventLike, range: CopyHitRange | undefined): boolean {
+  if (!range || event.type !== "click" || event.button !== "left") return false;
+  if (typeof event.x !== "number" || typeof event.y !== "number") return false;
+  return event.y === range.row && event.x >= range.startX && event.x < range.endX;
+}
+
+export function extractCopyableCommandText(toolName: string, args: unknown): string | undefined {
+  return extractToolCopyableInput(toolName, args);
+}
+
+export class ToolCodeBlockController {
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly history: ToolClipboardEntry[] = [];
+  private readonly seenIds = new Set<string>();
+  private readonly copyFn: CopyFn;
+  private disposed = false;
+
+  constructor(copyFn: CopyFn = copyToClipboard) {
+    this.copyFn = copyFn;
+  }
+
+  recordCall(id: string, toolName: string, args: unknown): void {
+    const commandText = extractCopyableCommandText(toolName, args);
+    const existing = this.upsertHistory(id, toolName);
+    if (existing && commandText !== undefined) existing.commandText = commandText;
+  }
+
+  recordResult(id: string, toolName: string, result: CodeBlockResultLike, isPartial = false): void {
+    const outputText = extractRawToolResultText(result, toolName, isPartial);
+    const existing = this.upsertHistory(id, toolName);
+    if (existing && outputText.trim().length > 0) existing.outputText = outputText;
+  }
+
+  clearHistory(): void {
+    this.history.length = 0;
+    this.seenIds.clear();
+  }
+
+  getLatestEntry(): ToolClipboardEntry | undefined {
+    return this.history.at(-1);
+  }
+
+  async copyText(text: string): Promise<boolean> {
+    try {
+      await this.copyFn(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async copyLatest(mode: "auto" | "cmd" | "output" | "both"): Promise<
+    | { readonly ok: true; readonly toolName: string; readonly label: string; readonly chars: number }
+    | { readonly ok: false; readonly reason: string }
+  > {
+    const latest = this.getLatestEntry();
+    if (!latest) return { ok: false, reason: "No tool calls recorded in this session yet." };
+
+    let payload: string | undefined;
+    let label: string;
+    if (mode === "cmd") {
+      payload = latest.commandText;
+      label = "command/input";
+    } else if (mode === "output") {
+      payload = latest.outputText;
+      label = "output";
+    } else if (mode === "both") {
+      const parts = [latest.commandText, latest.outputText].filter((p): p is string => Boolean(p && p.trim()));
+      payload = parts.length > 0 ? parts.join("\n\n") : undefined;
+      label = "command + output";
+    } else if (latest.commandText) {
+      payload = latest.commandText;
+      label = "command/input";
+    } else {
+      payload = latest.outputText;
+      label = "output";
+    }
+
+    if (!payload) return { ok: false, reason: `Latest tool (${latest.toolName}) has no ${label} to copy.` };
+    const copied = await this.copyText(payload);
+    if (!copied) return { ok: false, reason: "Clipboard copy failed in this terminal environment." };
+    return { ok: true, toolName: latest.toolName, label, chars: payload.length };
+  }
+
+  buildCallComponent(
+    toolName: string,
+    args: unknown,
+    theme: CodeBlockTheme,
+    ctx: CodeBlockRenderContext,
+  ): InteractiveCodeBlockComponent {
+    const shared = getOrCreateSharedState(ctx.state);
+    shared.hasResult = false;
+    let lastHit: CopyHitRange | undefined;
+    let lastPayload: string | undefined;
+
+    return {
+      render(width: number): string[] {
+        const rendered = renderToolCodeBlockCall(
+          {
+            toolName,
+            args,
+            cwd: ctx.cwd,
+            isPartial: ctx.isPartial,
+            isError: ctx.isError,
+            expanded: ctx.expanded,
+            durationMs: ctx.durationMs,
+            hasResult: shared.hasResult,
+            copied: shared.callCopied,
+            diffStats: shared.diffStats,
+          },
+          width,
+          ctx.outputPad,
+          theme,
+        );
+        lastHit = rendered.copyHitRange;
+        lastPayload = rendered.copyPayload;
+        return rendered.lines;
+      },
+      invalidate(): void {
+        // Rendered directly from live shared state; no stale cache to clear.
+      },
+      handleMouse: (event: MouseEventLike) => {
+        if (!lastPayload || !isHit(event, lastHit)) return undefined;
+        this.triggerCopyFlash(shared, "call", lastPayload, ctx.invalidate);
+        return { handled: true };
+      },
+    };
+  }
+
+  buildResultComponent(
+    toolName: string,
+    result: CodeBlockResultLike,
+    options: { readonly expanded: boolean; readonly isPartial: boolean },
+    theme: CodeBlockTheme,
+    ctx: CodeBlockRenderContext,
+    diffStats?: { readonly added: number; readonly removed: number },
+  ): InteractiveCodeBlockComponent {
+    const shared = getOrCreateSharedState(ctx.state);
+    shared.hasResult = true;
+    shared.diffStats = diffStats;
+    const expandHint = typeof ctx.keyHint === "function" ? ctx.keyHint("app.tools.expand", "for full") : undefined;
+    let lastHit: CopyHitRange | undefined;
+    let lastPayload: string | undefined;
+
+    return {
+      render(width: number): string[] {
+        const rendered = renderToolCodeBlockResult(
+          {
+            toolName,
+            args: ctx.args,
+            result,
+            cwd: ctx.cwd,
+            isPartial: options.isPartial,
+            isError: ctx.isError,
+            expanded: options.expanded,
+            copied: shared.resultCopied,
+            expandHint,
+          },
+          width,
+          ctx.outputPad,
+          theme,
+        );
+        lastHit = rendered.copyHitRange;
+        lastPayload = rendered.copyPayload;
+        return rendered.lines;
+      },
+      invalidate(): void {
+        // Rendered directly from live shared state; no stale cache to clear.
+      },
+      handleMouse: (event: MouseEventLike) => {
+        if (!lastPayload || !isHit(event, lastHit)) return undefined;
+        this.triggerCopyFlash(shared, "result", lastPayload, ctx.invalidate);
+        return { handled: true };
+      },
+    };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
+    this.clearHistory();
+  }
+
+  private upsertHistory(id: string, toolName: string): ToolClipboardEntry | undefined {
+    const existing = this.history.find((entry) => entry.id === id);
+    if (existing) return existing;
+    if (this.seenIds.has(id)) return undefined;
+    this.seenIds.add(id);
+    const created: ToolClipboardEntry = { id, toolName };
+    this.history.push(created);
+    if (this.history.length > MAX_CLIPBOARD_HISTORY) this.history.shift();
+    return created;
+  }
+
+  private triggerCopyFlash(
+    shared: ToolCardSharedState,
+    slot: "call" | "result",
+    payload: string,
+    invalidate?: () => void,
+  ): void {
+    void this.copyText(payload).then((ok) => {
+      if (!ok || this.disposed) return;
+      const timerKey = slot === "call" ? "callTimer" : "resultTimer";
+      const copiedKey = slot === "call" ? "callCopied" : "resultCopied";
+      const prev = shared[timerKey];
+      if (prev !== null) {
+        clearTimeout(prev);
+        this.timers.delete(prev);
+      }
+      shared[copiedKey] = true;
+      invalidate?.();
+      const timer = setTimeout(() => {
+        this.timers.delete(timer);
+        shared[timerKey] = null;
+        shared[copiedKey] = false;
+        invalidate?.();
+      }, COPY_FLASH_DURATION_MS);
+      timer.unref?.();
+      this.timers.add(timer);
+      shared[timerKey] = timer;
+    });
+  }
+}
