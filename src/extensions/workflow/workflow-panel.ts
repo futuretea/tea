@@ -114,6 +114,7 @@ export class WorkflowDashboardOverlay {
     if (input.signal) {
       if (input.signal.aborted) {
         this.closed = true;
+        queueMicrotask(() => this.done({ kind: "close" }));
         return;
       }
       this.parentAbortListener = () => this.finish({ kind: "close" });
@@ -179,13 +180,7 @@ export class WorkflowDashboardOverlay {
 
   private finish(action: WorkflowPanelAction): void {
     if (this.closed) return;
-    this.closed = true;
-    this.stopLiveRefresh();
-    this.previewGen += 1;
-    this.cancelPreviewLoad();
-    if (this.input.signal && this.parentAbortListener) {
-      this.input.signal.removeEventListener("abort", this.parentAbortListener);
-    }
+    this.dispose();
     this.done(action);
   }
 
@@ -414,10 +409,11 @@ export async function openWorkflowDashboardOverlay(
   ctx: ExtensionContext,
   input: WorkflowPanelInput,
 ): Promise<WorkflowPanelAction | null> {
-  if (!isInteractiveTuiMode(ctx) || ctx.signal?.aborted) return null;
+  const mergedSignal = input.signal ?? ctx.signal;
+  if (!isInteractiveTuiMode(ctx) || mergedSignal?.aborted) return null;
   const ui = ctx.ui as UiWithCustomPanel;
   if (typeof ui.custom !== "function") return null;
-  const mergedInput: WorkflowPanelInput = { ...input, signal: input.signal ?? ctx.signal };
+  const mergedInput: WorkflowPanelInput = { ...input, signal: mergedSignal };
   let overlayRef: WorkflowDashboardOverlay | null = null;
   try {
     const result = await ui.custom<WorkflowPanelAction | undefined>((tui, theme, _kb, done) => {

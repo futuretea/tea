@@ -261,6 +261,41 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
         loadPreview: async () => "",
       }),
     ).toBeNull();
+
+    // Pre-aborted input.signal (with ctx.signal unset) returns null without mounting ui.custom
+    let customMounted = false;
+    const noSignalCtx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        custom: async () => {
+          customMounted = true;
+          return { kind: "run" as const, name: "review-cycle" };
+        },
+      },
+    } as unknown as ExtensionContext;
+    expect(
+      await openWorkflowDashboardOverlay(noSignalCtx, {
+        activeRun: null,
+        discoveredRuns: [],
+        catalog,
+        loadPreview: async () => "",
+        signal: ac.signal,
+      }),
+    ).toBeNull();
+    expect(customMounted).toBe(false);
+
+    // Direct construction with an already-aborted signal resolves done({ kind: "close" }) via microtask instead of hanging
+    const preAbortedDone = await new Promise<WorkflowPanelAction>((resolveDone) => {
+      const ov = new WorkflowDashboardOverlay(
+        { requestRender: () => {}, terminal: { rows: 20, columns: 80 } },
+        plainTheme,
+        { activeRun: null, discoveredRuns: [], catalog, loadPreview: async () => "ok", signal: ac.signal },
+        (a) => resolveDone(a),
+      );
+      ov.dispose();
+    });
+    expect(preAbortedDone).toEqual({ kind: "close" });
   });
 
   it("prevents stale preview races onto discovered_run/cached rows, aborts superseded loads, checks completions & teaWorkflow=false, and treats amend cancel cleanly", async () => {
