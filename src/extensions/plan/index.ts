@@ -68,7 +68,11 @@ function enterPlanningPhase(
   persistSessionPlanState(pi, next);
   syncPlanUiStatus(ctx, next, true);
   if (prompt && typeof pi.sendUserMessage === "function") {
-    pi.sendUserMessage(prompt, { deliverAs: "followUp" });
+    const expandSkill = prompt.startsWith("/skill:");
+    pi.sendUserMessage(prompt, {
+      deliverAs: "followUp",
+      ...(expandSkill ? { expandPromptTemplates: true } : {}),
+    });
   }
   return { ok: true, state: next, planPath: prepared.planPath };
 }

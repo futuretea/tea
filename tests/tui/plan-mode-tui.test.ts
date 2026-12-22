@@ -311,6 +311,8 @@ describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache st
     const planMsg1 = bas1.find((r) => r.message?.customType === PLAN_NOTICE_MESSAGE_TYPE)?.message;
     expect(planMsg1?.display).toBe(false);
     expect(planMsg1?.content).toContain(planningState.planId!);
+    expect(planMsg1?.content).toContain("single deliverable slice");
+    expect(planMsg1?.content).toContain("read-only subagent");
     h.branchEntries.push({ type: "custom_message", customType: PLAN_NOTICE_MESSAGE_TYPE, details: planMsg1?.details });
 
     // Consecutive turn in same planning phase does not duplicate notice
@@ -380,6 +382,7 @@ describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache st
     }>;
     const execNotice = basExec.find((r) => r.message?.customType === PLAN_NOTICE_MESSAGE_TYPE)?.message;
     expect(execNotice?.content).toContain("Rollback step");
+    expect(execNotice?.content).toContain("review/verification steps");
 
     const repoUnlock = (await h.emit(
       "tool_call",
@@ -482,7 +485,20 @@ describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache st
 
     await h.commands.get("plan")!.handler("start design api", ctx);
     expect(readSessionPlanState(ctx).phase).toBe("planning");
-    expect(h.sentUserMessages.at(-1)?.content).toBe("design api");
+    expect(h.sentUserMessages.at(-1)).toEqual({ content: "design api", options: { deliverAs: "followUp" } });
+
+    // /plan /skill:<name> enables expandPromptTemplates so Pi's input guard + skill expansion run;
+    // other slash-prefixed text does NOT dispatch arbitrary commands.
+    await h.commands.get("plan")!.handler("/skill:plan-mode design api", ctx);
+    expect(h.sentUserMessages.at(-1)).toEqual({
+      content: "/skill:plan-mode design api",
+      options: { deliverAs: "followUp", expandPromptTemplates: true },
+    });
+    await h.commands.get("plan")!.handler("/readonly off", ctx);
+    expect(h.sentUserMessages.at(-1)).toEqual({
+      content: "/readonly off",
+      options: { deliverAs: "followUp" },
+    });
 
     // 6. bundledExtensions.plan: false disables /plan, plan_submit, and plan readonly even on a branch with tea-plan-state
     writeFileSync(

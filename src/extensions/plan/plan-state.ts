@@ -127,23 +127,28 @@ function buildPlanningNoticeText(planPath: string): string {
     "[tea-plan] Plan mode is ACTIVE (project repository is strictly read-only until explicit user approval).",
     `- Write or revise the complete implementation plan ONLY at: ${planPath}`,
     "- Project file writes, mutating shell commands, relative redirections, and dynamic shell wrappers are blocked (read-only commands and absolute literal /tmp/... redirections are allowed).",
-    "- Use ask_user when important tradeoffs or missing requirements need clarification.",
-    "- When the plan file is complete and decision-ready, call plan_submit({ summary }) alone so the user can review and approve it.",
+    "- Read relevant source files first; clarify blocking ambiguities or high-impact tradeoffs with ask_user instead of guessing.",
+    "- Keep the plan focused on a single deliverable slice (goals, non-goals, concrete file/module changes, risks/invariants, and final verification/review steps); simplify before submitting and omit speculative phases or unrequested promises.",
+    "- For non-trivial changes, you may delegate a read-only subagent to review the plan file before calling plan_submit({ summary }) alone for user review and approval.",
   ].join("\n");
 }
 
 function buildExecutingNoticeText(teaHome: string, state: PlanBranchState): string {
   const planPath = state.planId ? resolveManagedPlanFilePath(teaHome, state.planId) : "";
   const loaded = state.planId ? readManagedPlanFile(teaHome, state.planId) : undefined;
+  const finishDiscipline =
+    "Run the plan's declared build, test, and review/verification steps before concluding, and report any deviations or blockers explicitly instead of silently skipping them.";
   if (!loaded || !loaded.ok) {
-    return `[tea-plan] Plan approved (rev ${state.approvedRevision ?? state.revision}). Workspace edits are now unlocked; follow the approved plan at ${planPath}.`;
+    return `[tea-plan] Plan approved (rev ${state.approvedRevision ?? state.revision}). Workspace edits are now unlocked; follow the approved plan at ${planPath}. ${finishDiscipline}`;
   }
   const clipped =
     loaded.content.length > MAX_INLINE_PLAN_SNAPSHOT_CHARS
       ? `${loaded.content.slice(0, MAX_INLINE_PLAN_SNAPSHOT_CHARS)}\n\n[Plan truncated; read full plan at ${loaded.path}]`
       : loaded.content;
   return [
-    `[tea-plan] Plan approved (rev ${state.approvedRevision ?? state.revision}). Workspace edits are now unlocked (subject to normal guardrails and gates). Implement this approved plan:`,
+    `[tea-plan] Plan approved (rev ${state.approvedRevision ?? state.revision}). Workspace edits are now unlocked (subject to normal guardrails and gates). ${finishDiscipline}`,
+    "",
+    "Approved plan:",
     "",
     clipped,
   ].join("\n");
