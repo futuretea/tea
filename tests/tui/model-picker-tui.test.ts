@@ -15,7 +15,14 @@ import {
 } from "../../src/core/tui-footer.js";
 import { registerEffortExtension } from "../../src/extensions/effort-ext.js";
 import { TeaPromptEditor } from "../../src/extensions/prompt-editor-ext.js";
-import { installModelCommandInterceptor, parseModelSlashCommand } from "../../src/extensions/tui/model-picker-host.js";
+import {
+  createModelRegistryRefresher,
+  installModelCommandInterceptor,
+  openGroupedModelPicker,
+  parseModelSlashCommand,
+} from "../../src/extensions/tui/model-picker-host.js";
+import { pickSubagentModelWithEffortCascade } from "../../src/extensions/subagent/subagent-model-cascade.js";
+import { parseModelSubcommand, runModelRefreshFlow, runModelSyncFlow } from "../../src/extensions/tui/model-sync-flow.js";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
 
@@ -439,5 +446,285 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     await commands.get("effort")!.handler("", nonReasoningCtx);
     expect(effortSelectCalls).toBe(0);
     expect(effortNotices.some((m) => m.includes("does not support adjustable effort"))).toBe(true);
+  });
+
+  it("refreshes grouped model picker in background on open and force-refreshes on Ctrl+R without wrapping", async () => {
+    const refreshCalls: boolean[] = [];
+    const refreshedModels: PickerModelItem[] = [
+      ...SAMPLE_MODELS,
+      {
+        provider: "kimi-coding",
+        id: "k3.2-flash",
+        ref: "kimi-coding/k3.2-flash",
+        name: "K3.2 Flash",
+        reasoning: true,
+        raw: { provider: "kimi-coding", id: "k3.2-flash", reasoning: true },
+      },
+    ];
+    let currentAll = SAMPLE_MODELS.map((m) => m.raw);
+    const registry = {
+      getAll: () => currentAll,
+      hasConfiguredAuth: () => true,
+      async refresh(opts?: { force?: boolean }) {
+        refreshCalls.push(Boolean(opts?.force));
+        if (opts?.force) currentAll = refreshedModels.map((m) => m.raw);
+        return { aborted: false, errors: new Map() };
+      },
+    };
+    const refresher = createModelRegistryRefresher(registry, {});
+    expect(refresher).toBeTypeOf("function");
+    expect(createModelRegistryRefresher(registry, { PI_OFFLINE: "1" })).toBeUndefined();
+
+    let renderedDuringForce: string[] = [];
+    const ctx = {
+      mode: "tui",
+      hasUI: true,
+      modelRegistry: registry,
+      ui: {
+        async custom<T>(
+          factory: (
+            tui: { requestRender(): void },
+            theme: FooterThemeAdapter,
+            kb: unknown,
+            done: (v: T) => void,
+          ) => { render(w: number): string[]; handleInput(data: string): void; dispose?: () => void },
+        ): Promise<T> {
+          return await new Promise<T>((resolve) => {
+            const comp = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
+            setTimeout(() => {
+              comp.handleInput("\x12"); // Ctrl+R triggers force refresh
+              setTimeout(() => {
+                renderedDuringForce = comp.render(80);
+                for (const ch of "k3.2") comp.handleInput(ch);
+                comp.handleInput("\r");
+              }, 20);
+            }, 20);
+          });
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const picked = await openGroupedModelPicker({
+      ctx,
+      title: "Select Model",
+      models: SAMPLE_MODELS,
+      onRefresh: refresher,
+    });
+    expect(refreshCalls).toEqual([false, true]);
+    expect(picked.kind).toBe("select");
+    if (picked.kind === "select") expect(picked.item.ref).toBe("kimi-coding/k3.2-flash");
+    const vt = await renderInVirtualTerminal(renderedDuringForce, { cols: 80, rows: renderedDuringForce.length + 2 });
+    expect(vt.wrappedRows).toEqual([]);
+    expect(vt.rows.join("\n")).toContain("Ctrl+R");
+  });
+
+  it("handles /model refresh and /model sync <provider> end-to-end with atomic models.json write and registry reload", async () => {
+    expect(parseModelSubcommand(undefined)).toEqual({ kind: "picker" });
+    expect(parseModelSubcommand("refresh")).toEqual({ kind: "refresh" });
+    expect(parseModelSubcommand("sync")).toEqual({ kind: "sync" });
+    expect(parseModelSubcommand("sync kimi-coding")).toEqual({ kind: "sync", provider: "kimi-coding" });
+    expect(parseModelSubcommand("sonnet")).toEqual({ kind: "picker", query: "sonnet" });
+
+    const teaHome = makeTempDir("tea-model-sync-e2e-");
+    const notices: Array<{ msg: string; level: string }> = [];
+    const refreshCalls: Array<{ force?: boolean; providers?: string[]; allowNetwork?: boolean }> = [];
+    const kimiTemplate = {
+      provider: "kimi-coding",
+      id: "k3.1-pro",
+      name: "Kimi K3.1 Pro",
+      baseUrl: "https://api.kimi.com/coding/v1",
+      api: "openai-completions",
+      reasoning: true,
+      contextWindow: 1048576,
+      maxTokens: 1048576,
+      input: ["text", "image"],
+      compat: { supportsStrictMode: false, thinkingFormat: "openai" },
+    };
+
+    const ctx = {
+      hasUI: true,
+      mode: "tui",
+      modelRegistry: {
+        getAll: () => [kimiTemplate],
+        hasConfiguredAuth: () => true,
+        async getApiKeyAndHeaders() {
+          return { ok: true, apiKey: "sk-kimi-live-secret" };
+        },
+        async refresh(opts?: { force?: boolean; providers?: string[]; allowNetwork?: boolean }) {
+          refreshCalls.push(opts ?? {});
+          return { aborted: false, errors: new Map() };
+        },
+      },
+      ui: {
+        notify(msg: string, level = "info") {
+          notices.push({ msg, level });
+        },
+        async select(_title: string, options: string[]) {
+          return options[0];
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const ac = new AbortController();
+    await runModelRefreshFlow({ ctx, env: { TEA_HOME: teaHome }, signal: ac.signal });
+    expect(refreshCalls[0]?.force).toBe(true);
+
+    const mockFetch: typeof fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: "k3.1-pro", display_name: "K3.1 Pro" },
+            {
+              id: "k3.2-flash",
+              display_name: "K3.2 Flash",
+              context_length: 1048576,
+              supports_reasoning: true,
+              think_efforts: { support: true, valid_efforts: ["low", "high", "max"] },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+
+    await runModelSyncFlow({
+      ctx,
+      env: { TEA_HOME: teaHome },
+      providerArg: "kimi-coding",
+      signal: ac.signal,
+      fetchImpl: mockFetch,
+    });
+
+    const saved = JSON.parse(readFileSync(join(teaHome, "models.json"), "utf8")) as {
+      providers: Record<string, { baseUrl?: string; apiKey?: string; models: Array<{ id: string; baseUrl?: string }> }>;
+    };
+    expect(saved.providers["kimi-coding"]?.baseUrl).toBeUndefined();
+    expect(saved.providers["kimi-coding"]?.apiKey).toBeUndefined();
+    expect(saved.providers["kimi-coding"]?.models.map((m) => m.id)).toEqual(["k3.2-flash"]);
+    expect(saved.providers["kimi-coding"]?.models[0]?.baseUrl).toBe("https://api.kimi.com/coding/v1");
+    expect(refreshCalls[1]).toMatchObject({ providers: ["kimi-coding"], allowNetwork: false });
+    expect(notices.some((n) => n.msg.includes("k3.2-flash") && n.msg.includes("ready in /model"))).toBe(true);
+
+    // Offline guard skips refresh and sync cleanly
+    notices.length = 0;
+    await runModelRefreshFlow({ ctx, env: { TEA_HOME: teaHome, PI_OFFLINE: "1" }, signal: ac.signal });
+    await runModelSyncFlow({ ctx, env: { TEA_HOME: teaHome, PI_OFFLINE: "1" }, providerArg: "kimi-coding", signal: ac.signal });
+    expect(notices.filter((n) => n.msg.includes("PI_OFFLINE"))).toHaveLength(2);
+
+    // Reload failure (reg.getError() non-empty) warns instead of claiming ready in /model
+    const brokenReloadHome = makeTempDir("tea-model-sync-reload-err-");
+    notices.length = 0;
+    const brokenCtx = {
+      ...ctx,
+      modelRegistry: {
+        ...ctx.modelRegistry,
+        getError: () => "invalid models.json schema",
+      },
+    } as unknown as ExtensionContext;
+    await runModelSyncFlow({
+      ctx: brokenCtx,
+      env: { TEA_HOME: brokenReloadHome },
+      providerArg: "kimi-coding",
+      signal: ac.signal,
+      fetchImpl: mockFetch,
+    });
+    expect(notices.some((n) => n.level === "warning" && n.msg.includes("invalid models.json schema"))).toBe(true);
+    expect(notices.some((n) => n.msg.includes("ready in /model"))).toBe(false);
+  });
+
+  it("preserves clear-override selection and sanitizes status messages across background picker updates", () => {
+    const state = new GroupedModelPickerState({
+      title: "Select Subagent Model",
+      models: SAMPLE_MODELS,
+      currentModelRef: "openai/gpt-5",
+      allowClear: true,
+      canRefresh: true,
+    });
+    // Move selection onto the (clear override) row at index 0
+    state.handleInput("\x1b[H"); // Home -> clear row
+    expect(state.snapshot.rows[state.snapshot.selectedRowIndex]?.kind).toBe("clear");
+
+    // Background model update must NOT jump cursor away from (clear override)
+    state.updateModels([
+      ...SAMPLE_MODELS,
+      { provider: "kimi-coding", id: "k3.2-flash", ref: "kimi-coding/k3.2-flash" },
+    ]);
+    expect(state.snapshot.rows[state.snapshot.selectedRowIndex]?.kind).toBe("clear");
+
+    // Status message strips ANSI/control/newlines to keep single-line layout
+    state.setStatusMessage("Refresh failed:\x1b[31m\nbad\u202eerror");
+    expect(state.snapshot.statusMessage).toBe("Refresh failed: bad error");
+  });
+
+  it("aborts in-flight picker refresh on close and forwards injected PI_OFFLINE in subagent cascade", async () => {
+    let seenSignal: AbortSignal | undefined;
+    const cancelCtx = {
+      mode: "tui",
+      hasUI: true,
+      modelRegistry: { getAll: () => SAMPLE_MODELS.map((m) => m.raw), hasConfiguredAuth: () => true },
+      ui: {
+        async custom<T>(
+          factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => {
+            handleInput(data: string): void;
+          },
+        ): Promise<T> {
+          return await new Promise<T>((resolve) => {
+            const comp = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
+            comp.handleInput("\x1b"); // Esc immediately closes picker while background refresh is in flight
+          });
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const res = await openGroupedModelPicker({
+      ctx: cancelCtx,
+      title: "Select Model",
+      models: SAMPLE_MODELS,
+      onRefresh: async (opts) => {
+        seenSignal = opts.signal;
+        return await new Promise((resolve) => {
+          opts.signal.addEventListener("abort", () => resolve({ models: SAMPLE_MODELS }), { once: true });
+        });
+      },
+    });
+    expect(res.kind).toBe("cancel");
+    expect(seenSignal?.aborted).toBe(true);
+
+    // pickSubagentModelWithEffortCascade respects injected env.PI_OFFLINE without calling refresh
+    let subagentRefreshCalls = 0;
+    const subagentCtx = {
+      mode: "tui",
+      hasUI: true,
+      modelRegistry: {
+        getAll: () => SAMPLE_MODELS.map((m) => m.raw),
+        hasConfiguredAuth: () => true,
+        async refresh() {
+          subagentRefreshCalls += 1;
+          return { aborted: false, errors: new Map() };
+        },
+      },
+      ui: {
+        async custom<T>(
+          factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => {
+            handleInput(data: string): void;
+          },
+        ): Promise<T> {
+          return await new Promise<T>((resolve) => {
+            const comp = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
+            comp.handleInput("\x12"); // Ctrl+R ignored when PI_OFFLINE is set
+            comp.handleInput("\x1b");
+          });
+        },
+      },
+    } as unknown as ExtensionContext;
+    const picked = await pickSubagentModelWithEffortCascade({
+      ctx: subagentCtx,
+      title: "Select Subagent Model",
+      targetLabel: "@reviewer",
+      customGroups: [],
+      clearLabel: "(clear)",
+      env: { PI_OFFLINE: "1" },
+    });
+    expect(picked.kind).toBe("cancel");
+    expect(subagentRefreshCalls).toBe(0);
   });
 });

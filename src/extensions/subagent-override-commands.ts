@@ -415,6 +415,7 @@ async function runInteractiveModelPicker(args: {
     currentModelRef,
     currentEffort,
     clearLabel,
+    env: cmd.env,
   });
   if (picked.kind === "no_models") {
     cmd.ctx.ui.notify("No authenticated models available in model registry.", "warning");

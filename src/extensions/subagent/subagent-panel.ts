@@ -369,7 +369,7 @@ async function selectSubagentModelInPlace(params: {
   const currentEffort = agentRow?.effortLabel.split(" ")[0];
   const picked = await pickSubagentModelWithEffortCascade({
     ctx, title: `Select model for ${target}`, targetLabel: target,
-    customGroups: loadModelGroupsSafe(ctx.cwd, env), currentModelRef, currentEffort, clearLabel: CLEAR_OVERRIDE_LABEL, signal,
+    customGroups: loadModelGroupsSafe(ctx.cwd, env), currentModelRef, currentEffort, clearLabel: CLEAR_OVERRIDE_LABEL, signal, env,
   });
   if (!isCurrent() || signal.aborted) return;
   if (picked.kind === "no_models") { panel.closeWithAction({ kind: "prefill_model", role }); return; }

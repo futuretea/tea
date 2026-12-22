@@ -11,7 +11,11 @@ import {
 } from "../../core/subagent-config-store.js";
 import type { PickerModelItem } from "../../core/tui/model-picker-state.js";
 import { resolveAvailableMainEfforts } from "../effort-ext.js";
-import { listAuthenticatedPickerModels, openGroupedModelPicker } from "../tui/model-picker-host.js";
+import {
+  createModelRegistryRefresher,
+  listAuthenticatedPickerModels,
+  openGroupedModelPicker,
+} from "../tui/model-picker-host.js";
 
 export const KEEP_CURRENT_EFFORT_LABEL = "(keep current effort)";
 
@@ -100,8 +104,9 @@ export async function pickSubagentModelWithEffortCascade(params: {
   currentEffort?: string;
   clearLabel: string;
   signal?: AbortSignal;
+  env?: NodeJS.ProcessEnv;
 }): Promise<SubagentModelCascadeResult> {
-  const { ctx, title, targetLabel, customGroups, currentModelRef, currentEffort, clearLabel, signal } = params;
+  const { ctx, title, targetLabel, customGroups, currentModelRef, currentEffort, clearLabel, signal, env } = params;
   const models: PickerModelItem[] = listAuthenticatedPickerModels(ctx.modelRegistry);
   if (models.length === 0) return { kind: "no_models" };
 
@@ -114,6 +119,7 @@ export async function pickSubagentModelWithEffortCascade(params: {
     allowClear: true,
     clearLabel,
     signal,
+    onRefresh: createModelRegistryRefresher(ctx.modelRegistry, env),
   });
   if (picked.kind === "cancel" || signal?.aborted) return { kind: "cancel" };
   if (picked.kind === "clear") return { kind: "clear" };

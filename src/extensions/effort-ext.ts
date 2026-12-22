@@ -9,7 +9,12 @@ import {
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-schema.js";
 import type { PickerModelItem } from "../core/tui/model-picker-state.js";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
-import { listAuthenticatedPickerModels, openGroupedModelPicker } from "./tui/model-picker-host.js";
+import {
+  createModelRegistryRefresher,
+  listAuthenticatedPickerModels,
+  openGroupedModelPicker,
+} from "./tui/model-picker-host.js";
+import { parseModelSubcommand, runModelRefreshFlow, runModelSyncFlow } from "./tui/model-sync-flow.js";
 
 const EFFORT_USAGE = "Usage: /effort [<level> | status | help]";
 const SESSION_ONLY_OPTION = "Current session only";
@@ -303,6 +308,16 @@ async function openMainModelAndEffortFlow(params: {
 }): Promise<void> {
   const { pi, ctx, env, initialQuery, signal, suppressModelSelectRef } = params;
   if (!isInteractiveTuiMode(ctx)) return;
+  const sub = parseModelSubcommand(initialQuery);
+  if (sub.kind === "refresh") {
+    await runModelRefreshFlow({ ctx, env, signal });
+    return;
+  }
+  if (sub.kind === "sync") {
+    await runModelSyncFlow({ ctx, env, providerArg: sub.provider, signal });
+    return;
+  }
+
   const models = listAuthenticatedPickerModels(ctx.modelRegistry);
   if (models.length === 0) {
     safeNotify(ctx, "No authenticated models available in model registry.", "warning");
@@ -319,8 +334,9 @@ async function openMainModelAndEffortFlow(params: {
     customGroups: loadCustomModelGroupsSafe(teaHome, ctx.cwd, env),
     currentModelRef: resolveCurrentModelRef(ctx),
     defaultModelRef,
-    initialQuery,
+    initialQuery: sub.query,
     signal,
+    onRefresh: createModelRegistryRefresher(ctx.modelRegistry, env),
   });
   if (picked.kind !== "select" || signal.aborted) return;
 

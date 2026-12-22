@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { matchesKey } from "@earendil-works/pi-tui";
 import type { ModelGroupConfig } from "../../core/config-schema.js";
 import { groupModels } from "../../core/config/model-groups.js";
 import { renderGroupedModelPicker } from "../../core/tui/model-picker-render.js";
@@ -9,6 +10,19 @@ import {
 } from "../../core/tui/model-picker-state.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
+
+const PICKER_REFRESH_TIMEOUT_MS = 15_000;
+
+export interface ModelPickerRefreshResult {
+  readonly models?: readonly PickerModelItem[];
+  readonly note?: string;
+  readonly error?: string;
+}
+
+export type ModelPickerRefresher = (options: {
+  readonly force: boolean;
+  readonly signal: AbortSignal;
+}) => Promise<ModelPickerRefreshResult>;
 
 interface PickerUiLike {
   custom?: <T>(
@@ -36,6 +50,9 @@ class TeaGroupedModelPickerComponent {
   private readonly tui: { requestRender(): void };
   private readonly theme: FooterThemeAdapter;
   private readonly done: (action: ModelPickerAction) => void;
+  private readonly onRefresh?: ModelPickerRefresher;
+  private refreshAbort: AbortController | null = null;
+  private refreshGen = 0;
   private closed = false;
   private cachedWidth = -1;
   private cachedLines: string[] | null = null;
@@ -45,25 +62,74 @@ class TeaGroupedModelPickerComponent {
     tui: { requestRender(): void },
     theme: FooterThemeAdapter,
     done: (action: ModelPickerAction) => void,
+    onRefresh?: ModelPickerRefresher,
   ) {
     this.state = state;
     this.tui = tui;
     this.theme = theme;
     this.done = done;
+    this.onRefresh = onRefresh;
+    if (onRefresh) void this.triggerRefresh(false);
+  }
+
+  private cancelRefresh(): void {
+    this.refreshGen += 1;
+    this.refreshAbort?.abort();
+    this.refreshAbort = null;
+  }
+
+  private applyRefreshOutcome(gen: number, res: ModelPickerRefreshResult): void {
+    if (this.closed || gen !== this.refreshGen) return;
+    if (res.models && res.models.length > 0) this.state.updateModels(res.models);
+    this.state.setStatusMessage(res.error ?? res.note);
+  }
+
+  private renderRefreshUpdate(gen: number): void {
+    if (this.closed || gen !== this.refreshGen) return;
+    this.invalidate();
+    this.tui.requestRender();
+  }
+
+  private async triggerRefresh(force: boolean): Promise<void> {
+    if (!this.onRefresh || this.closed) return;
+    this.cancelRefresh();
+    const gen = this.refreshGen;
+    const ac = new AbortController();
+    this.refreshAbort = ac;
+    const timer = setTimeout(() => ac.abort(), PICKER_REFRESH_TIMEOUT_MS);
+    timer.unref?.();
+    this.state.setStatusMessage(force ? "Refreshing catalogs…" : "Checking updates…");
+    this.renderRefreshUpdate(gen);
+    try {
+      this.applyRefreshOutcome(gen, await this.onRefresh({ force, signal: ac.signal }));
+    } catch (err) {
+      const msg = force ? `Refresh failed: ${err instanceof Error ? err.message : String(err)}` : undefined;
+      this.applyRefreshOutcome(gen, { error: msg });
+    } finally {
+      clearTimeout(timer);
+      if (this.refreshAbort === ac) this.refreshAbort = null;
+      this.renderRefreshUpdate(gen);
+    }
   }
 
   forceCancel(): void {
     if (this.closed) return;
     this.closed = true;
+    this.cancelRefresh();
     this.done({ kind: "cancel" });
   }
 
   handleInput(data: string): void {
     if (this.closed) return;
+    if (this.onRefresh && matchesKey(data, "ctrl+r")) {
+      void this.triggerRefresh(true);
+      return;
+    }
     const action = this.state.handleInput(data);
     this.invalidate();
     if (action) {
       this.closed = true;
+      this.cancelRefresh();
       this.done(action);
       return;
     }
@@ -92,7 +158,32 @@ class TeaGroupedModelPickerComponent {
 
   dispose(): void {
     this.closed = true;
+    this.cancelRefresh();
   }
+}
+
+export function createModelRegistryRefresher(
+  registry: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): ModelPickerRefresher | undefined {
+  const reg = registry as {
+    refresh?: (opts?: { force?: boolean; signal?: AbortSignal }) => Promise<{ aborted?: boolean; errors?: ReadonlyMap<string, unknown> } | undefined>;
+  } | undefined;
+  if (env.PI_OFFLINE || typeof reg?.refresh !== "function") return undefined;
+  return async ({ force, signal }) => {
+    const beforeCount = listAuthenticatedPickerModels(registry).length;
+    const res = await reg.refresh!({ force, signal });
+    const models = listAuthenticatedPickerModels(registry);
+    if (res?.aborted) return { models, ...(force ? { error: "Refresh timed out" } : {}) };
+    const errCount = res?.errors instanceof Map ? res.errors.size : 0;
+    if (errCount > 0) {
+      const names = [...res!.errors!.keys()].slice(0, 3).join(", ");
+      return { models, error: `Refresh warning (${names})` };
+    }
+    if (force) return { models, note: `Refreshed (${models.length})` };
+    if (models.length !== beforeCount) return { models, note: `Updated (${models.length})` };
+    return { models };
+  };
 }
 
 export function listAuthenticatedPickerModels(registry: unknown): PickerModelItem[] {
@@ -185,8 +276,9 @@ export async function openGroupedModelPicker(params: {
   initialQuery?: string;
   signal?: AbortSignal;
   preferSelectFallback?: boolean;
+  onRefresh?: ModelPickerRefresher;
 }): Promise<ModelPickerAction> {
-  const { ctx, title, models, customGroups = [], signal } = params;
+  const { ctx, title, models, customGroups = [], signal, onRefresh } = params;
   if (signal?.aborted || !ctx.hasUI) return { kind: "cancel" };
   const ui = ctx.ui as PickerUiLike | undefined;
   if (!ui) return { kind: "cancel" };
@@ -219,8 +311,9 @@ export async function openGroupedModelPicker(params: {
         allowClear: params.allowClear,
         clearLabel: params.clearLabel,
         initialQuery: params.initialQuery,
+        canRefresh: Boolean(onRefresh),
       });
-      const comp = new TeaGroupedModelPickerComponent(state, tui, theme, done);
+      const comp = new TeaGroupedModelPickerComponent(state, tui, theme, done, onRefresh);
       compRef = comp;
       if (signal?.aborted) comp.forceCancel();
       return comp;

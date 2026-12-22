@@ -11,6 +11,7 @@ Complete reference for `@futuretea/tea` configuration layers, keys, defaults, an
 | Layer 3 local config | `<TEA_HOME>/tea.local.json` |
 | Layer 4 project config | `<repo>/.tea/config.json` (evaluated in-memory per `(teaHome, cwd)`) |
 | Pi synced settings | `<TEA_HOME>/settings.json` (synced on `tea` launch from Layer 2–3 `piSettings`) |
+| Custom models catalog | `<TEA_HOME>/models.json` (provider/model overrides; explicit `/v1/models` sync via `/model sync [provider]`) |
 | Auth credentials | `<TEA_HOME>/auth.json` (`0600`; manage via `tea auth` or `tea init --import-pi-auth`) |
 | Project trust ledger | `<TEA_HOME>/trust.json` (manage via `tea trust list\|approve\|revoke`) |
 | Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_WORKFLOW_BIN` |

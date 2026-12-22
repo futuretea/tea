@@ -104,8 +104,11 @@ export function renderGroupedModelPicker(
   const searchLine = snap.query
     ? `  ${theme.fg("muted", "Filter:")} ${theme.fg("text", snap.query)}${theme.fg("accent", "▏")}`
     : `  ${theme.fg("dim", "Filter: type to search models or groups…")}`;
+  const headerLine = snap.statusMessage
+    ? clamp(alignRow(searchLine, `${theme.fg("dim", snap.statusMessage)} `, safeWidth), safeWidth)
+    : clamp(searchLine, safeWidth);
 
-  const lines: string[] = [renderDivider(`${snap.title}${countTag}`, safeWidth, theme), clamp(searchLine, safeWidth), ""];
+  const lines: string[] = [renderDivider(`${snap.title}${countTag}`, safeWidth, theme), headerLine, ""];
 
   if (snap.rows.length === 0) {
     lines.push(clamp(`  ${theme.fg("muted", "No matching models.")}`, safeWidth));
@@ -132,6 +135,7 @@ export function renderGroupedModelPicker(
   const hints: ActionHintItem[] = [
     { key: "↑↓", label: "move" },
     { key: "Tab", label: "group" },
+    ...(snap.canRefresh ? [{ key: "Ctrl+R", label: "refresh" }] : []),
     ...(snap.query.length > 0 ? [{ key: "Ctrl+U", label: "clear" }] : []),
     { key: "Enter", label: "select" },
     { key: "Esc", label: "cancel" },

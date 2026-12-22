@@ -26,6 +26,7 @@ For exact key names, valid enums, `piSettings` allowlist, and copy-paste JSON sn
 | User Goal | Preferred Path / Target | Takes Effect |
 |---|---|---|
 | Switch main-session default model or effort | `/model` (`Ctrl+L`) or `/effort` (choose save to `<TEA_HOME>/settings.json`) | Immediate (and future sessions) |
+| Refresh remote catalogs or sync new provider `/v1/models` | `Ctrl+R` in `/model`, `/model refresh`, or `/model sync [provider]` (writes `<TEA_HOME>/models.json`) | Immediate |
 | Change subagent model or effort (and save) | `/agents` dashboard (`m`/`e`) or `/agents model` / `/agents effort` (interactive picker, or `--save` Layer 2 / `--save=local` Layer 3) | Next subagent call |
 | Toggle ghost-text input suggestions or set fast model | `/suggestions on\|off` or `promptSuggestion` in Layer 2/3 | Immediate / next turn |
 | Toggle background auto-updates or check for updates | `/autoupdate on\|off\|status\|check`, `autoUpdate.enabled` in Layer 2/3, or `TEA_NO_AUTO_UPDATE=1` | Immediate / next launch |

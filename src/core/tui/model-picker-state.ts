@@ -26,6 +26,8 @@ export interface ModelPickerSnapshot {
   readonly matchingModels: number;
   readonly currentModelRef?: string;
   readonly defaultModelRef?: string;
+  readonly statusMessage?: string;
+  readonly canRefresh?: boolean;
 }
 
 function isSelectableRow(row: ModelPickerRow | undefined): boolean {
@@ -45,7 +47,7 @@ function matchesClearTokens(clearLabel: string, tokens: readonly string[]): bool
 }
 
 const TERMINAL_ESCAPE_SEQ_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[@-~]/g;
-const UNSAFE_QUERY_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
+const UNSAFE_QUERY_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
 function extractPickerInsertText(data: string): string | null {
   const hasPasteMarker = data.includes("\x1b[200~") || data.includes("\x1b[201~");
@@ -59,12 +61,14 @@ function extractPickerInsertText(data: string): string | null {
 
 export class GroupedModelPickerState {
   private readonly title: string;
-  private readonly allModels: readonly PickerModelItem[];
+  private allModels: readonly PickerModelItem[];
   private readonly customGroups: readonly ModelGroupConfig[];
   private readonly currentModelRef?: string;
   private readonly defaultModelRef?: string;
   private readonly allowClear: boolean;
   private readonly clearLabel: string;
+  private readonly canRefresh: boolean;
+  private statusMessage?: string;
   private query: string;
   private rows: ModelPickerRow[] = [];
   private selectedRowIndex = -1;
@@ -79,6 +83,7 @@ export class GroupedModelPickerState {
     allowClear?: boolean;
     clearLabel?: string;
     initialQuery?: string;
+    canRefresh?: boolean;
   }) {
     this.title = params.title;
     this.allModels = params.models;
@@ -87,11 +92,28 @@ export class GroupedModelPickerState {
     this.defaultModelRef = params.defaultModelRef;
     this.allowClear = Boolean(params.allowClear);
     this.clearLabel = params.clearLabel ?? "(clear override — inherit default)";
+    this.canRefresh = Boolean(params.canRefresh);
     this.query = params.initialQuery?.trim() ?? "";
     this.rebuildRows(this.currentModelRef);
   }
 
-  private rebuildRows(preferRef?: string): void {
+  updateModels(models: readonly PickerModelItem[]): void {
+    const preferClear = this.rows[this.selectedRowIndex]?.kind === "clear";
+    const preferRef = preferClear ? undefined : (this.selectedModelRef() ?? this.currentModelRef);
+    this.allModels = models;
+    this.rebuildRows(preferRef, preferClear);
+  }
+
+  setStatusMessage(message: string | undefined): void {
+    const cleaned = message
+      ?.replace(TERMINAL_ESCAPE_SEQ_RE, "")
+      .replace(UNSAFE_QUERY_CHARS_RE, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    this.statusMessage = cleaned ? cleaned : undefined;
+  }
+
+  private rebuildRows(preferRef?: string, preferClear = false): void {
     const tokens = this.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const grouped = groupModels(this.allModels, this.customGroups);
     const rows: ModelPickerRow[] = [];
@@ -112,6 +134,13 @@ export class GroupedModelPickerState {
 
     this.rows = rows;
     this.matchingModels = matching;
+    if (preferClear) {
+      const clearIdx = rows.findIndex((r) => r.kind === "clear");
+      if (clearIdx >= 0) {
+        this.selectedRowIndex = clearIdx;
+        return;
+      }
+    }
     if (preferRef) {
       const hit = rows.findIndex((r) => r.kind === "model" && r.item.ref.toLowerCase() === preferRef.toLowerCase());
       if (hit >= 0) {
@@ -180,6 +209,8 @@ export class GroupedModelPickerState {
       matchingModels: this.matchingModels,
       currentModelRef: this.currentModelRef,
       defaultModelRef: this.defaultModelRef,
+      ...(this.statusMessage ? { statusMessage: this.statusMessage } : {}),
+      ...(this.canRefresh ? { canRefresh: true } : {}),
     };
   }
 
