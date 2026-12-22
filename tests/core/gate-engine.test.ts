@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProjectTrustStore } from "@earendil-works/pi-coding-agent";
@@ -503,5 +503,139 @@ describe("external gate CLI engine and single-use audited bypass", () => {
     expect(subOnlyRun.status).toBe("untrusted_block");
     expect(subOnlyRun.blocked).toBe(true);
     expect(existsSync(markerFile)).toBe(false);
+  });
+
+  it("skips tea-guard check gates without spawning when no tea-guard.yaml/.tea-guard.yaml exists, and runs when configured", async () => {
+    const teaHome = makeTempDir("tea-gate-skip-home-");
+    const repo = makeTempDir("tea-gate-skip-repo-");
+    const subDir = join(repo, "src", "nested");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    mkdirSync(subDir, { recursive: true });
+
+    const markerFile = join(repo, "guard-ran.txt");
+    const fakeGuard = join(repo, "fake-tea-guard.mjs");
+    writeFileSync(
+      fakeGuard,
+      `#!${process.execPath}\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerFile)}, "ran");\nprocess.stdout.write("guard-ok\\n");\nprocess.exit(0);\n`,
+      "utf8",
+    );
+    chmodSync(fakeGuard, 0o755);
+
+    const env = { ...process.env, TEA_GUARD_BIN: fakeGuard };
+    const defaultGuardGate: GateConfig = {
+      id: "tea-guard",
+      command: ["tea-guard", "check", "--format", "agent"],
+      triggers: ["before_settle", "pre_commit", "manual"],
+      timeoutMs: 5000,
+      enabled: true,
+      onMissing: "warn",
+      sourceLayer: "default",
+      requiresTrust: false,
+    };
+
+    // 1. No tea-guard.yaml / .tea-guard.yaml -> skipped without spawning or calling onGateStart
+    const startedIds: string[] = [];
+    const skipped = await runSingleGate(defaultGuardGate, {
+      teaHome,
+      cwd: subDir,
+      trigger: "before_settle",
+      env,
+      onGateStart: (g) => startedIds.push(g.id),
+    });
+    expect(skipped.status).toBe("skipped");
+    expect(skipped.blocked).toBe(false);
+    expect(startedIds).toEqual([]);
+    expect(existsSync(markerFile)).toBe(false);
+
+    // 2. Explicit --config still executes even without repo root tea-guard.yaml
+    const customCfg = join(repo, "custom-guard.yaml");
+    writeFileSync(customCfg, "version: 1\n", "utf8");
+    const explicitRun = await runSingleGate(
+      { ...defaultGuardGate, command: ["tea-guard", "check", "--config", customCfg] },
+      { teaHome, cwd: subDir, trigger: "manual", env },
+    );
+    expect(explicitRun.status).toBe("passed");
+    expect(existsSync(markerFile)).toBe(true);
+    rmSync(markerFile, { force: true });
+
+    // 3. Adding .tea-guard.yaml at repo root resolves from nested subdir and executes
+    writeFileSync(join(repo, ".tea-guard.yaml"), "version: 1\n", "utf8");
+    expect(resolveGateProjectRoot(subDir)).toBe(realpathSync(repo));
+    const dotRun = await runSingleGate(defaultGuardGate, { teaHome, cwd: subDir, trigger: "pre_commit", env });
+    expect(dotRun.status).toBe("passed");
+    expect(existsSync(markerFile)).toBe(true);
+    rmSync(markerFile, { force: true });
+
+    // 4. --root (both after and before 'check') pointing to a subdir without tea-guard config skips;
+    //    malformed --root values fail closed by invoking tea-guard instead of silently skipping
+    const rootSkip = await runSingleGate(
+      { ...defaultGuardGate, command: ["tea-guard", "check", "--root", "src/nested"] },
+      { teaHome, cwd: repo, trigger: "manual", env },
+    );
+    expect(rootSkip.status).toBe("skipped");
+    expect(existsSync(markerFile)).toBe(false);
+
+    const preSubcmdRootSkip = await runSingleGate(
+      { ...defaultGuardGate, command: ["tea-guard", "--root", "src/nested", "check"] },
+      { teaHome, cwd: repo, trigger: "manual", env },
+    );
+    expect(preSubcmdRootSkip.status).toBe("skipped");
+    expect(existsSync(markerFile)).toBe(false);
+
+    for (const badCmd of [
+      ["tea-guard", "check", "--root"],
+      ["tea-guard", "check", "--root="],
+      ["tea-guard", "check", "--root", "--format", "agent"],
+    ]) {
+      rmSync(markerFile, { force: true });
+      const malformedRes = await runSingleGate(
+        { ...defaultGuardGate, command: badCmd },
+        { teaHome, cwd: repo, trigger: "manual", env },
+      );
+      expect(malformedRes.status, badCmd.join(" ")).not.toBe("skipped");
+      expect(existsSync(markerFile), badCmd.join(" ")).toBe(true);
+    }
+    rmSync(markerFile, { force: true });
+
+    // 5. Directory named tea-guard.yaml is NOT treated as a config file
+    rmSync(join(repo, ".tea-guard.yaml"), { force: true });
+    mkdirSync(join(repo, "tea-guard.yaml"), { recursive: true });
+    const dirCollisionSkip = await runSingleGate(defaultGuardGate, { teaHome, cwd: repo, trigger: "before_settle", env });
+    expect(dirCollisionSkip.status).toBe("skipped");
+    expect(existsSync(markerFile)).toBe(false);
+    rmSync(join(repo, "tea-guard.yaml"), { recursive: true, force: true });
+
+    // 6. Pre-aborted AbortSignal returns aborted/blocked BEFORE skip so multi-gate suites never fail open
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const failScript = join(repo, "always-fail.mjs");
+    writeFileSync(failScript, "process.exit(1);\n", "utf8");
+    const abortedSuite = await runGatesForTrigger(
+      [
+        defaultGuardGate,
+        {
+          id: "custom-blocker",
+          command: [process.execPath, failScript],
+          triggers: ["pre_commit"],
+          timeoutMs: 3000,
+          enabled: true,
+          onMissing: "block",
+          sourceLayer: "local",
+          requiresTrust: false,
+        },
+      ],
+      { teaHome, cwd: repo, trigger: "pre_commit", env, signal: preAborted.signal },
+    );
+    expect(abortedSuite.blocked).toBe(true);
+    expect(abortedSuite.passed).toBe(false);
+    expect(abortedSuite.results[0]?.status).toBe("aborted");
+
+    // 7. Untrusted project-layer tea-guard gate still fails closed with untrusted_block before skip
+    const untrustedRepoGuard = await runSingleGate(
+      { ...defaultGuardGate, sourceLayer: "project", requiresTrust: true },
+      { teaHome, cwd: repo, trigger: "pre_commit", env },
+    );
+    expect(untrustedRepoGuard.status).toBe("untrusted_block");
+    expect(untrustedRepoGuard.blocked).toBe(true);
   });
 });

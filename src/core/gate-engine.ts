@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { BundledExtensionsConfig, GateConfig, GateTrigger } from "./config-layers.js";
 import { resolveBundledToolCommandOverride, withBundledToolsPath } from "./config/bundled-tools.js";
 import { truncateHeadTail } from "./guard/output-truncation.js";
@@ -14,6 +14,7 @@ export type GateStatus =
   | "env_error"
   | "aborted"
   | "missing_warn"
+  | "skipped"
   | "untrusted_block"
   | "bypassed_once";
 
@@ -154,6 +155,60 @@ function buildCeilingDirSet(extraCeilings?: readonly string[]): Set<string> {
   return ceilings;
 }
 
+const TEA_GUARD_CONFIG_FILES = ["tea-guard.yaml", ".tea-guard.yaml"] as const;
+
+function isRegularFileSafe(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function hasTeaGuardConfig(dirPath: string): boolean {
+  return TEA_GUARD_CONFIG_FILES.some((name) => isRegularFileSafe(join(dirPath, name)));
+}
+
+function parseTeaGuardRootOpt(
+  args: readonly string[],
+  idx: number,
+): { value: string; nextIdx: number } | "invalid" | null {
+  const arg = args[idx] ?? "";
+  if (arg === "--root") {
+    const val = args[idx + 1];
+    return !val || val.startsWith("-") ? "invalid" : { value: val, nextIdx: idx + 1 };
+  }
+  if (arg.startsWith("--root=")) {
+    const val = arg.slice("--root=".length);
+    return !val || val.startsWith("-") ? "invalid" : { value: val, nextIdx: idx };
+  }
+  return null;
+}
+
+function resolveTeaGuardCheckConfigDir(gate: GateConfig, execCwd: string): string | null {
+  const binName = basename(gate.command[0] ?? "").toLowerCase();
+  if (binName !== "tea-guard" && binName !== "tea-guard.exe") return null;
+
+  const args = gate.command.slice(1);
+  let subcommand: string | undefined;
+  let rootArg: string | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (arg === "--") break;
+    if (arg === "--config" || arg.startsWith("--config=")) return null;
+    const rootOpt = parseTeaGuardRootOpt(args, i);
+    if (rootOpt === "invalid") return null;
+    if (rootOpt) {
+      rootArg = rootOpt.value;
+      i = rootOpt.nextIdx;
+      continue;
+    }
+    if (!subcommand && !arg.startsWith("-")) subcommand = arg;
+  }
+  if (subcommand !== "check") return null;
+  return rootArg ? resolve(execCwd, rootArg) : execCwd;
+}
+
 export function resolveGateProjectRoot(
   cwd: string,
   options?: { ceilingDirs?: readonly string[] },
@@ -168,9 +223,9 @@ export function resolveGateProjectRoot(
   while (true) {
     if (dir !== startDir && ceilings.has(normalizeForPathCompare(dir))) break;
     if (existsSync(join(dir, ".git"))) {
-      return existsSync(join(dir, "tea-guard.yaml")) ? dir : (guardConfigDir ?? dir);
+      return hasTeaGuardConfig(dir) ? dir : (guardConfigDir ?? dir);
     }
-    guardConfigDir ??= existsSync(join(dir, "tea-guard.yaml")) ? dir : undefined;
+    guardConfigDir ??= hasTeaGuardConfig(dir) ? dir : undefined;
     teaConfigDir ??= existsSync(join(dir, ".tea", "config.json")) ? dir : undefined;
     const parent = dirname(dir);
     if (parent === dir) break;
@@ -418,6 +473,18 @@ export async function runSingleGate(gate: GateConfig, ctx: GateRunContext): Prom
   if (blocked) return blocked;
   if (ctx.signal?.aborted) {
     return buildGateTerminalResult(gate.id, "aborted", `Gate '${gate.id}' cancelled before execution.`, "", start);
+  }
+  const teaGuardConfigDir = resolveTeaGuardCheckConfigDir(gate, execCwd);
+  if (teaGuardConfigDir && !hasTeaGuardConfig(teaGuardConfigDir)) {
+    return {
+      gateId: gate.id,
+      status: "skipped",
+      blocked: false,
+      exitCode: null,
+      summary: `Skipped gate '${gate.id}' (no tea-guard.yaml or .tea-guard.yaml found in ${teaGuardConfigDir}).`,
+      output: "",
+      durationMs: Date.now() - start,
+    };
   }
 
   ctx.onGateStart?.(gate);

@@ -108,7 +108,7 @@ tea
 
 Configuration layers merge in ascending priority:
 
-1. **Built-in defaults** (includes default `tea-guard` gate preset with `onMissing: "warn"`).
+1. **Built-in defaults** (includes default `tea-guard` gate preset with `onMissing: "warn"`, automatically skipped when the repository has no `tea-guard.yaml` or `.tea-guard.yaml`).
 2. **Shared/team layer**: `<TEA_HOME>/tea.config.json` (or `TEA_CONFIG`).
 3. **User local layer**: `<TEA_HOME>/tea.local.json`.
 4. **Repository layer**: `<repo>/.tea/config.json` (evaluated strictly in-memory per `(teaHome, cwd)` and never synced into `<TEA_HOME>/settings.json`).
@@ -276,7 +276,7 @@ Out of the box, `tea` bundles and enables:
 - **`tea-config`** (built-in, Apache-2.0): bundled `tea-config` skill + schema reference to guide users through inspecting, diagnosing (`tea doctor`), and safely editing Tea's 4-layer config (`tea.config.json`, `tea.local.json`, `.tea/config.json`, `piSettings`), mounts, guardrails, subagents, gates, and project trust.
 - **`tea-stack`** ([`futuretea/tea-stack`](https://github.com/futuretea/tea-stack), MIT): ~5 KB baseline rules, 5 workflow skills (`using-tea-stack`, `write-plan`, `debug`, `review-code`, `feature-ready`), and the `code-reviewer` subagent defaulting to `readonly-shell`.
 - **`tea-mcp`** ([`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp), Apache-2.0): prebuilt cross-platform MCP CLI client exposed via `tea mcp [...]`, automatically available on `PATH` inside `tea` sessions and paired with the bundled `tea-mcp` skill for low-token progressive MCP discovery.
-- **`tea-guard`** ([`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard), Apache-2.0): prebuilt cross-platform architecture & entropy gate CLI exposed via `tea guard [...]`, wired as the default `before_settle`/`pre_commit`/`manual` gate, automatically available on `PATH` inside `tea` sessions, and paired with the bundled `tea-guard` skill.
+- **`tea-guard`** ([`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard), Apache-2.0): prebuilt cross-platform architecture & entropy gate CLI exposed via `tea guard [...]`, wired as the default `before_settle`/`pre_commit`/`manual` gate (auto-skipped in repositories without `tea-guard.yaml` or `.tea-guard.yaml`), automatically available on `PATH` inside `tea` sessions, and paired with the bundled `tea-guard` skill.
 - **`tea-workflow`** ([`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow), Apache-2.0): prebuilt cross-platform passive TWL workflow control-plane CLI exposed via `tea workflow [...]`, automatically available on `PATH` inside `tea` sessions, paired with the bundled `tea-workflow` skill, multi-tier workflow discovery/authoring/execution (`/workflow` / `/wf`, `workflow_draft`, `workflow_step` with unforgeable pre-execution subagent identity binding), passive `twl.run.v1` TUI progress observation, and automatic `run.json`/`.run.lock` write protection.
 
 For optional mutation testing, use `/skill:tea-guard` and follow the bundled guide for [Go](packs/tea-guard/skills/tea-guard/references/go-mutation.md) or [TypeScript with Vitest](packs/tea-guard/skills/tea-guard/references/ts-mutation.md). Both runners execute project code. Use a trusted installation outside the target and an authorized isolated job. Installing Tea, mounting the skill and running the default static gates never start these runners or download their dependencies.

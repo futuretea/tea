@@ -593,6 +593,7 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     const customBin = join(repo, "custom-guard-override.sh");
     writeFileSync(customBin, "#!/bin/sh\necho custom-guard-ran\nexit 0\n", "utf8");
     chmodSync(customBin, 0o755);
+    writeFileSync(join(repo, "tea-guard.yaml"), "version: 1\n", "utf8");
     const overrideEnv = { ...env, PATH: "/usr/bin:/bin", TEA_GUARD_BIN: customBin };
     expect(withBundledToolsPath(overrideEnv, { teaMcp: false, teaGuard: true, teaWorkflow: false }).PATH).toBe("/usr/bin:/bin");
     const gateRes = await runSingleGate(
