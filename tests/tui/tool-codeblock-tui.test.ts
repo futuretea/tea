@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_EXPANDED_PREVIEW_LINES,
+  DEFAULT_FULL_EXPAND_MAX_LINES,
   renderSkillCardLines,
   renderToolCodeBlockCall,
   renderToolCodeBlockResult,
@@ -118,13 +119,13 @@ describe("tech-blog tool code-block cards & thinking blockquote rendering", () =
     expect(stripAnsi(pending.lines.at(-1)!)).toMatch(/^\s*╰─+╯$/);
   });
 
-  it("applies graded 20-line preview (head+tail for bash, head for read/edit) and expands fully when expanded=true", () => {
-    const manyLines = Array.from({ length: 45 }, (_, i) => `line-${i + 1}`).join("\n");
+  it("applies strict visual-line 2-level caps (8 -> 40 lines, head+tail for bash) while keeping 100% full [copy] payload", () => {
+    const manyLines = Array.from({ length: 65 }, (_, i) => `line-${i + 1}`).join("\n");
 
     const bashPreview = renderToolCodeBlockResult(
       {
         toolName: "bash",
-        args: { command: "seq 1 45" },
+        args: { command: "seq 1 65" },
         result: { content: [{ type: "text", text: manyLines }] },
         isPartial: false,
         isError: false,
@@ -137,15 +138,20 @@ describe("tech-blog tool code-block cards & thinking blockquote rendering", () =
     );
     const bashPreviewText = bashPreview.lines.map(stripAnsi).join("\n");
     expect(bashPreviewText).toContain("line-1");
-    expect(bashPreviewText).toContain("line-45");
-    expect(bashPreviewText).toContain("25 lines hidden");
+    expect(bashPreviewText).toContain("line-3");
+    expect(bashPreviewText).not.toContain("line-4\n");
+    expect(bashPreviewText).toContain("line-65");
+    expect(bashPreviewText).toContain("57 lines hidden");
+    // Divider + 8 visual lines + 1 marker + bottom border = 11 rows total.
+    expect(bashPreview.lines.length).toBe(DEFAULT_EXPANDED_PREVIEW_LINES + 3);
     // Copy payload always retains the FULL untruncated output.
     expect(bashPreview.copyPayload).toBe(manyLines);
 
-    const bashFull = renderToolCodeBlockResult(
+    // 2nd-level expand caps at 40 visual lines (preventing 65+ line walls) while [copy] retains all 65 lines.
+    const bashLevel2 = renderToolCodeBlockResult(
       {
         toolName: "bash",
-        args: { command: "seq 1 45" },
+        args: { command: "seq 1 65" },
         result: { content: [{ type: "text", text: manyLines }] },
         isPartial: false,
         isError: false,
@@ -156,11 +162,31 @@ describe("tech-blog tool code-block cards & thinking blockquote rendering", () =
       1,
       ANSI_THEME,
     );
-    const bashFullText = bashFull.lines.map(stripAnsi).join("\n");
-    expect(bashFullText).toContain("line-20");
-    expect(bashFullText).not.toContain("lines hidden");
+    expect(bashLevel2.lines.length).toBe(DEFAULT_FULL_EXPAND_MAX_LINES + 3);
+    expect(bashLevel2.lines.map(stripAnsi).join("\n")).toContain("click [copy] for full");
+    expect(bashLevel2.copyPayload).toBe(manyLines);
 
-    const readPreview = renderToolCodeBlockResult(
+    // Long wrapped logical lines are ALSO capped strictly by visual lines (not logical lines).
+    const longSingleLine = "x".repeat(400);
+    const wrappedRead = renderToolCodeBlockResult(
+      {
+        toolName: "read",
+        args: { path: "src/app.ts" },
+        result: { content: [{ type: "text", text: `${longSingleLine}\n${longSingleLine}` }] },
+        isPartial: false,
+        isError: false,
+        expanded: false,
+        copied: false,
+      },
+      50,
+      1,
+      ANSI_THEME,
+    );
+    expect(wrappedRead.lines.length).toBe(DEFAULT_EXPANDED_PREVIEW_LINES + 3);
+    expect(wrappedRead.copyPayload).toBe(`${longSingleLine}\n${longSingleLine}`);
+
+    // Custom maxPreviewLines is honored.
+    const customRead = renderToolCodeBlockResult(
       {
         toolName: "read",
         args: { path: "src/app.ts" },
@@ -168,15 +194,63 @@ describe("tech-blog tool code-block cards & thinking blockquote rendering", () =
         isPartial: false,
         isError: false,
         expanded: false,
+        maxPreviewLines: 5,
         copied: false,
       },
       80,
       1,
       ANSI_THEME,
     );
-    const readText = readPreview.lines.map(stripAnsi).join("\n");
-    expect(readText).toContain(`line-${DEFAULT_EXPANDED_PREVIEW_LINES}`);
-    expect(readText).toContain("25 more lines");
+    expect(customRead.lines.length).toBe(8); // divider + 5 rows + marker + bottom
+
+    // Compact-mode preview (canExpandMore=false) does NOT show inverted "ctrl+o for more" cue.
+    const compactPreview = renderToolCodeBlockResult(
+      {
+        toolName: "bash",
+        args: { command: "seq 1 65" },
+        result: { content: [{ type: "text", text: manyLines }] },
+        isPartial: false,
+        isError: false,
+        expanded: false,
+        canExpandMore: false,
+        copied: false,
+      },
+      80,
+      1,
+      ANSI_THEME,
+    );
+    const compactText = compactPreview.lines.map(stripAnsi).join("\n");
+    expect(compactText).toContain("click [copy] for full");
+    expect(compactText).not.toContain("for more");
+
+    // Call input cards cap at 5 visual lines on preview and 20 on level-2 expand while preserving full [copy] payload.
+    const hugeCmd = Array.from({ length: 30 }, (_, i) => `echo step-${i + 1}`).join("\n");
+    const callLvl1 = renderToolCodeBlockCall(
+      { toolName: "bash", args: { command: hugeCmd }, isPartial: false, isError: false, expanded: false, hasResult: false, copied: false },
+      72,
+      1,
+      ANSI_THEME,
+    );
+    const callLvl2 = renderToolCodeBlockCall(
+      { toolName: "bash", args: { command: hugeCmd }, isPartial: false, isError: false, expanded: true, hasResult: false, copied: false },
+      72,
+      1,
+      ANSI_THEME,
+    );
+    expect(callLvl1.lines.length).toBe(5 + 3); // header + 5 rows + clipped marker + bottom
+    expect(callLvl2.lines.length).toBe(20 + 3);
+    expect(callLvl1.copyPayload).toBe(hugeCmd);
+
+    // Wrapped 3-line shell command whose first lines consume exactly 5 visual rows must still show clipped cue.
+    const exactFillCmd = `${"a".repeat(30)} ${"b".repeat(30)} ${"c".repeat(30)}\n${"d".repeat(30)} ${"e".repeat(30)}\ntrailing-cmd`;
+    const exactFillCall = renderToolCodeBlockCall(
+      { toolName: "bash", args: { command: exactFillCmd }, isPartial: false, isError: false, expanded: false, hasResult: false, copied: false },
+      40,
+      1,
+      ANSI_THEME,
+    );
+    expect(exactFillCall.lines.map(stripAnsi).join("\n")).toContain("command clipped");
+    expect(exactFillCall.copyPayload).toBe(exactFillCmd);
   });
 
   it("renders edit diffs, read code blocks, write previews, and MCP JSON cleanly without wrapping", async () => {

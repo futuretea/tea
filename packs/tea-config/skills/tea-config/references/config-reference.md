@@ -69,13 +69,15 @@ Controls default collapse/expand behavior for tool calls and thinking blocks (La
 {
   "display": {
     "tools": "compact",
-    "thinking": "collapsed"
+    "thinking": "collapsed",
+    "maxToolLines": 8
   }
 }
 ```
 
-- `tools`: `"compact"` (default grouped single-line bullet timeline; `Ctrl+O` expands into tech-blog code-block cards) or `"expanded"` (alias `"verbose"`: render code-block cards by default with a 20-line graded preview, clickable `[copy]` badges, and `Ctrl+O` for full output).
-- `thinking`: `"collapsed"` (default; synced to `<TEA_HOME>/settings.json` `hideThinkingBlock: true`) or `"expanded"` (synced to `hideThinkingBlock: false`; expanded thinking renders with a continuous blockquote rail).
+- `tools`: `"compact"` (default grouped single-line bullet timeline; `Ctrl+O` previews compact 8-line tech-blog code-block cards) or `"expanded"` (alias `"verbose"`: render code-block cards by default with an 8-visual-line preview, expanding up to 40 visual lines on `Ctrl+O`/click; `[copy]` and `/tools copy` always copy 100% untruncated content).
+- `thinking`: `"collapsed"` (default; synced to `<TEA_HOME>/settings.json` `hideThinkingBlock: true`) or `"expanded"` (synced to `hideThinkingBlock: false`; expanded thinking renders as a continuous Markdown callout).
+- `maxToolLines` (optional integer clamped to `3..200`, default `8`): visual-line preview cap per tool card output.
 - Persist interactively from any session via `/tools default <compact|expanded>` or `/tools default thinking <collapsed|expanded>`.
 
 ### `bundledExtensions`

@@ -8,6 +8,7 @@ export type DisplayConfigTarget = "shared" | "local";
 export interface DisplayConfigUpdate {
   readonly tools?: ToolDisplayMode;
   readonly thinking?: ThinkingDisplayMode;
+  readonly maxToolLines?: number;
 }
 
 export interface MergeDisplayFlags {
@@ -43,6 +44,13 @@ export function normalizeThinkingDisplayMode(raw: unknown): ThinkingDisplayMode 
   return undefined;
 }
 
+export function normalizeMaxToolLines(raw: unknown): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+  const n = Math.floor(raw);
+  if (n < 3) return 3;
+  return n > 200 ? 200 : n;
+}
+
 export function mergeDisplayLayer(
   display: DisplayConfig,
   rawLayer: Record<string, unknown>,
@@ -73,8 +81,10 @@ export function mergeDisplayConfig(target: DisplayConfig, raw: unknown): MergeDi
   if (!isRecord(raw)) return { toolsSet: false, thinkingSet: false };
   const tools = normalizeToolDisplayMode(raw.tools);
   const thinking = normalizeThinkingDisplayMode(raw.thinking);
+  const maxToolLines = normalizeMaxToolLines(raw.maxToolLines);
   if (tools) target.tools = tools;
   if (thinking) target.thinking = thinking;
+  if (maxToolLines !== undefined) target.maxToolLines = maxToolLines;
   return { toolsSet: tools !== undefined, thinkingSet: thinking !== undefined };
 }
 
@@ -120,6 +130,8 @@ function applyDisplayPatch(root: Record<string, unknown>, update: DisplayConfigU
   const existing = isRecord(root.display) ? { ...root.display } : {};
   if (update.tools) existing.tools = update.tools;
   if (update.thinking) existing.thinking = update.thinking;
+  const maxToolLines = normalizeMaxToolLines(update.maxToolLines);
+  if (maxToolLines !== undefined) existing.maxToolLines = maxToolLines;
   if (Object.keys(existing).length === 0) {
     delete root.display;
   } else {

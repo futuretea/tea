@@ -78,7 +78,7 @@ tea
 | `/git-allow [--once\|status\|clear]` | Authorize or clear one Git write command in the current session |
 | `/gate [run\|status\|bypass --once "<reason>" [--trigger pre_commit\|before_settle]\|bypass clear]` | Run external gates or issue/clear a single-use audited bypass |
 | `/footer [compact\|detailed\|on\|off\|status]` | Switch compact vs detailed TUI footer & per-turn telemetry (default: `compact`) |
-| `/tools [compact\|expanded\|default <compact\|expanded>\|default thinking <collapsed\|expanded>\|copy [cmd\|output\|both]\|status]` | Toggle compact bullet tool timeline vs tech-blog code-block cards (visually separated command/output sections, graded 20-line preview, clickable `[copy]` badges & `/tools copy`), or persist default `display.tools` / `display.thinking` to `tea.local.json` (`verbose` works as an alias for `expanded`) |
+| `/tools [compact\|expanded\|default <compact\|expanded>\|default thinking <collapsed\|expanded>\|copy [cmd\|output\|both]\|status]` | Toggle compact bullet tool timeline vs tech-blog code-block cards (visually separated command/output sections, strict visual-line 2-level preview `8 -> 40` lines configurable via `display.maxToolLines`, clickable `[copy]` badges & `/tools copy` for 100% full text), or persist default `display.tools` / `display.thinking` to `tea.local.json` (`verbose` works as an alias for `expanded`) |
 | `/suggestions [on\|off\|status]` | Toggle or inspect next-message ghost-text input suggestions (`Tab` accepts, `Esc` dismisses on empty prompt; saved to `tea.local.json`) |
 | `/clear` | Start a new session (alias for Pi `/new`) |
 | `/rewind` (or double-`Esc` when empty) | Rewind conversation and/or workspace files via an isolated shadow Git checkpoint store (`<TEA_HOME>/rewind/`) |

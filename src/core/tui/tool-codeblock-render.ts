@@ -1,19 +1,19 @@
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
 import { measureVisibleWidth, stripAnsi, truncateAnsiToWidth } from "../tui-footer.js";
-import { formatClockTime, isValidClockTimestamp, wrapPlainLineToWidth } from "./turn-telemetry.js";
+import { renderUserBannerLines, wrapPlainLineToWidth } from "./turn-telemetry.js";
 
-export const DEFAULT_EXPANDED_PREVIEW_LINES = 20;
-export const DEFAULT_INPUT_PREVIEW_LINES = 12;
-const BASH_HEAD_PREVIEW_LINES = 8;
-const BASH_TAIL_PREVIEW_LINES = 12;
+export { renderUserBannerLines };
+
+export const DEFAULT_EXPANDED_PREVIEW_LINES = 8;
+export const DEFAULT_FULL_EXPAND_MAX_LINES = 40;
+export const DEFAULT_INPUT_PREVIEW_LINES = 5;
+export const DEFAULT_INPUT_FULL_MAX_LINES = 20;
 const MIN_COPY_BADGE_CARD_WIDTH = 28;
 const PATH_HEADER_TOOLS = new Set(["read", "edit", "write", "ls"]);
 const HEADER_ONLY_INPUT_TOOLS = new Set(["read", "grep", "find", "ls"]);
 
 // Strip OSC/DCS/APC/PM/SOS, CSI, ESC sequences, C0/C1 controls (except \n), and bidi overrides.
-const OSC_OR_ST_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][\s\S]*?\x1b\\)/g;
-const CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
-const OTHER_ESC_RE = /\x1b[@-Z\\-_]/g;
+const ESC_SEQ_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][\s\S]*?\x1b\\|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
 const CTRL_AND_BIDI_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 export interface CodeBlockTheme {
@@ -21,18 +21,11 @@ export interface CodeBlockTheme {
   bg?(color: string, text: string): string;
   bold(text: string): string;
 }
-
-export interface CopyHitRange {
-  readonly row: number;
-  readonly startX: number;
-  readonly endX: number;
-}
-
-export interface RenderedCodeBlockPart {
-  readonly lines: string[];
-  readonly copyHitRange?: CopyHitRange;
-  readonly copyPayload?: string;
-}
+export interface CopyHitRange { readonly row: number; readonly startX: number; readonly endX: number; }
+export interface RenderedCodeBlockPart { readonly lines: string[]; readonly copyHitRange?: CopyHitRange; readonly copyPayload?: string; }
+interface FrameMetrics { readonly safeWidth: number; readonly pad: string; readonly cardWidth: number; readonly innerWidth: number; }
+interface InputRowsResult { readonly rows: string[]; readonly copyPayload?: string; readonly tintBg?: string; }
+interface BuiltResultLines { readonly sectionTitle: string; readonly rawText: string; readonly styledLines: string[]; readonly plainLines: string[]; readonly headTail: boolean; }
 
 export interface ToolCardCallInput {
   readonly toolName: string;
@@ -50,46 +43,19 @@ export interface ToolCardCallInput {
 export interface ToolCardResultInput {
   readonly toolName: string;
   readonly args: unknown;
-  readonly result: {
-    readonly content: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
-    readonly details?: unknown;
-  };
+  readonly result: { readonly content: ReadonlyArray<{ readonly type: string; readonly text?: string }>; readonly details?: unknown };
   readonly cwd?: string;
   readonly isPartial: boolean;
   readonly isError: boolean;
   readonly expanded: boolean;
+  readonly canExpandMore?: boolean;
+  readonly maxPreviewLines?: number;
   readonly copied: boolean;
   readonly expandHint?: string;
 }
 
-interface FrameMetrics {
-  readonly safeWidth: number;
-  readonly pad: string;
-  readonly cardWidth: number;
-  readonly innerWidth: number;
-}
-
-interface InputRowsResult {
-  readonly rows: string[];
-  readonly copyPayload?: string;
-  readonly tintBg?: string;
-}
-
-interface BuiltResultLines {
-  readonly sectionTitle: string;
-  readonly rawText: string;
-  readonly styledLines: string[];
-  readonly plainLines: string[];
-  readonly headTail: boolean;
-}
-
 export function sanitizeCopyText(raw: string): string {
-  return raw
-    .replace(/\r\n?/g, "\n")
-    .replace(OSC_OR_ST_RE, "")
-    .replace(CSI_RE, "")
-    .replace(OTHER_ESC_RE, "")
-    .replace(CTRL_AND_BIDI_RE, "");
+  return raw.replace(/\r\n?/g, "\n").replace(ESC_SEQ_RE, "").replace(CTRL_AND_BIDI_RE, "");
 }
 
 export function sanitizeCardText(raw: string): string {
@@ -97,9 +63,7 @@ export function sanitizeCardText(raw: string): string {
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
 function readStr(rec: Record<string, unknown>, ...keys: string[]): string | undefined {
@@ -214,10 +178,24 @@ function safeHighlightLines(code: string, lang?: string): string[] {
   return clean.split("\n");
 }
 
-function wrapStyledLine(lineAnsi: string, maxWidth: number, fallbackPlain?: string): string[] {
-  if (maxWidth <= 0) return [""];
-  if (measureVisibleWidth(lineAnsi) <= maxWidth) return [lineAnsi];
-  return wrapPlainLineToWidth(fallbackPlain ?? stripAnsi(lineAnsi), maxWidth);
+function wrapStyledLineBounded(
+  lineAnsi: string,
+  maxWidth: number,
+  fallbackPlain: string | undefined,
+  maxRows: number,
+  fromEnd = false,
+): { rows: string[]; truncated: boolean } {
+  if (maxWidth <= 0) return { rows: [""], truncated: false };
+  if (measureVisibleWidth(lineAnsi) <= maxWidth) return { rows: [lineAnsi], truncated: false };
+  const plain = fallbackPlain ?? stripAnsi(lineAnsi);
+  const charBudget = Math.max(32, (maxRows + 1) * maxWidth * 2);
+  const clipped = plain.length > charBudget;
+  const slice = clipped ? (fromEnd ? plain.slice(plain.length - charBudget) : plain.slice(0, charBudget)) : plain;
+  const wrapped = wrapPlainLineToWidth(slice, maxWidth);
+  if (wrapped.length > maxRows) {
+    return { rows: fromEnd ? wrapped.slice(wrapped.length - maxRows) : wrapped.slice(0, maxRows), truncated: true };
+  }
+  return { rows: wrapped, truncated: clipped };
 }
 
 function formatHeaderTarget(input: ToolCardCallInput, rec: Record<string, unknown>, theme: CodeBlockTheme): string[] {
@@ -272,28 +250,44 @@ function formatShellInputRows(input: ToolCardCallInput, rec: Record<string, unkn
   const promptStyled = theme.bold(theme.fg("bashMode", glyph));
   const promptW = glyph.length + 1;
   const codeW = Math.max(4, innerWidth - promptW);
-  const highlighted = safeHighlightLines(cleanCmd, input.toolName === "powershell" ? "powershell" : "bash");
-  const plainLines = cleanCmd.split("\n");
+  const cap = input.expanded ? DEFAULT_INPUT_FULL_MAX_LINES : DEFAULT_INPUT_PREVIEW_LINES;
+  const allPlain = cleanCmd.split("\n");
+  const samplePlain = allPlain.slice(0, cap).map((l) => l.slice(0, (cap + 1) * codeW * 2));
+  const highlighted = safeHighlightLines(samplePlain.join("\n"), input.toolName === "powershell" ? "powershell" : "bash");
   const rows: string[] = [];
-  for (let i = 0; i < plainLines.length; i += 1) {
-    const wrapped = wrapStyledLine(highlighted[i] ?? plainLines[i]!, codeW, plainLines[i]);
+  let clipped = allPlain.length > cap;
+  for (let i = 0; i < samplePlain.length; i += 1) {
+    const remaining = cap - rows.length;
+    if (remaining <= 0) {
+      clipped = true;
+      break;
+    }
+    const { rows: wrapped, truncated } = wrapStyledLineBounded(highlighted[i] ?? samplePlain[i]!, codeW, allPlain[i], remaining);
     for (let j = 0; j < wrapped.length; j += 1) {
       rows.push(`${i === 0 && j === 0 ? `${promptStyled} ` : " ".repeat(promptW)}${wrapped[j]}`);
     }
+    if (truncated) {
+      clipped = true;
+      break;
+    }
   }
+  if (clipped) rows.push(theme.fg("dim", "… command clipped (click [copy] for full)"));
   return { rows, copyPayload: copyCmd, tintBg: "userMessageBg" };
 }
 
 function formatCodePreviewRows(code: string, lang: string | undefined, expanded: boolean, innerWidth: number, theme: CodeBlockTheme): InputRowsResult {
   const copyCode = sanitizeCopyText(code);
   const clean = copyCode.replace(/\t/g, "  ");
-  const highlighted = safeHighlightLines(clean, lang);
-  const plainLines = clean.split("\n");
-  const limit = expanded ? highlighted.length : DEFAULT_INPUT_PREVIEW_LINES;
-  const rows = highlighted.slice(0, limit).flatMap((line, idx) =>
-    wrapStyledLine(lang ? line : theme.fg("mdCodeBlock", line), innerWidth, plainLines[idx]),
-  );
-  if (highlighted.length > limit) rows.push(theme.fg("dim", `… ${highlighted.length - limit} more lines`));
+  const cap = expanded ? DEFAULT_INPUT_FULL_MAX_LINES : DEFAULT_INPUT_PREVIEW_LINES;
+  const allPlain = clean.split("\n");
+  const samplePlain = allPlain.slice(0, cap).map((l) => l.slice(0, (cap + 1) * Math.max(4, innerWidth) * 2));
+  const highlighted = safeHighlightLines(samplePlain.join("\n"), lang);
+  const styled = highlighted.map((line) => (lang ? line : theme.fg("mdCodeBlock", line)));
+  const { rows, clipped, hiddenLogical } = clipVisualHead(styled, allPlain, cap, innerWidth);
+  if (clipped) {
+    const detail = hiddenLogical > 0 ? `${hiddenLogical} more lines` : "input clipped";
+    rows.push(theme.fg("dim", `… ${detail} (click [copy] for full)`));
+  }
   return { rows, copyPayload: copyCode, tintBg: "userMessageBg" };
 }
 
@@ -396,12 +390,19 @@ function extractResultPlainText(input: ToolCardResultInput, details: Record<stri
   return isShellTool(input.toolName) ? stripBashTruncationFooter(clean, details, input.isPartial) : clean;
 }
 
-function buildResultLines(input: ToolCardResultInput, theme: CodeBlockTheme): BuiltResultLines {
+function styleSampleLines(plainLines: readonly string[], lang: string | undefined, cap: number, innerWidth: number, fallbackColor: string, theme: CodeBlockTheme): string[] {
+  const charLimit = Math.max(32, (cap + 1) * Math.max(4, innerWidth) * 2);
+  const sample = plainLines.slice(0, cap).map((l) => l.slice(0, charLimit));
+  if (!lang) return sample.map((l) => theme.fg(fallbackColor, l));
+  return safeHighlightLines(sample.join("\n"), lang);
+}
+
+function buildResultLines(input: ToolCardResultInput, cap: number, innerWidth: number, theme: CodeBlockTheme): BuiltResultLines {
   const details = asRecord(input.result.details);
   if (input.toolName === "edit" && !input.isError && typeof details.diff === "string" && details.diff.length > 0) {
     const copyDiff = sanitizeCopyText(details.diff);
     const plainLines = trimTrailingBlankLines(copyDiff.replace(/\t/g, "  ").split("\n"));
-    return { sectionTitle: "diff", rawText: copyDiff, styledLines: plainLines.map((l) => styleDiffLine(l, theme)), plainLines, headTail: false };
+    return { sectionTitle: "diff", rawText: copyDiff, styledLines: plainLines.slice(0, cap).map((l) => styleDiffLine(l, theme)), plainLines, headTail: false };
   }
 
   const rawText = extractResultPlainText(input, details);
@@ -415,12 +416,11 @@ function buildResultLines(input: ToolCardResultInput, theme: CodeBlockTheme): Bu
   if (input.toolName === "read") {
     const rawPath = readStr(asRecord(input.args), "file_path", "path");
     const lang = rawPath ? getLanguageFromPath(rawPath) : undefined;
-    const styledLines = lang ? safeHighlightLines(plainLines.join("\n"), lang) : plainLines.map((l) => theme.fg("mdCodeBlock", l));
-    return { sectionTitle: "content", rawText, styledLines, plainLines, headTail: false };
+    return { sectionTitle: "content", rawText, styledLines: styleSampleLines(plainLines, lang, cap, innerWidth, "mdCodeBlock", theme), plainLines, headTail: false };
   }
   const sectionTitle = resolveResultSectionTitle(input.toolName);
   if (looksLikeJsonPayload(rawText)) {
-    return { sectionTitle, rawText, styledLines: safeHighlightLines(plainLines.join("\n"), "json"), plainLines, headTail: false };
+    return { sectionTitle, rawText, styledLines: styleSampleLines(plainLines, "json", cap, innerWidth, "toolOutput", theme), plainLines, headTail: false };
   }
   return { sectionTitle, rawText, styledLines: plainLines.map((l) => theme.fg("toolOutput", l)), plainLines, headTail: isShellTool(input.toolName) };
 }
@@ -442,32 +442,74 @@ function collectTruncationWarnings(details: Record<string, unknown>): string[] {
   return warnings;
 }
 
+function clipVisualHead(
+  styledLines: readonly string[],
+  plainLines: readonly string[],
+  cap: number,
+  innerWidth: number,
+): { rows: string[]; clipped: boolean; hiddenLogical: number } {
+  const rows: string[] = [];
+  const total = plainLines.length;
+  for (let i = 0; i < total; i += 1) {
+    const remaining = cap - rows.length;
+    if (remaining <= 0) return { rows, clipped: true, hiddenLogical: total - i };
+    const { rows: wrapped, truncated } = wrapStyledLineBounded(styledLines[i] ?? plainLines[i]!, innerWidth, plainLines[i], remaining);
+    rows.push(...wrapped);
+    if (truncated) return { rows, clipped: true, hiddenLogical: total - i - 1 };
+  }
+  return { rows, clipped: false, hiddenLogical: 0 };
+}
+
+function clipVisualTail(
+  styledLines: readonly string[],
+  plainLines: readonly string[],
+  cap: number,
+  innerWidth: number,
+): { rows: string[]; usedLogical: number } {
+  const reversed: string[] = [];
+  let usedLogical = 0;
+  for (let i = plainLines.length - 1; i >= 0 && reversed.length < cap; i -= 1) {
+    const remaining = cap - reversed.length;
+    const { rows: wrapped } = wrapStyledLineBounded(styledLines[i] ?? plainLines[i]!, innerWidth, plainLines[i], remaining, true);
+    usedLogical += 1;
+    for (let j = wrapped.length - 1; j >= 0 && reversed.length < cap; j -= 1) reversed.push(wrapped[j]!);
+  }
+  reversed.reverse();
+  return { rows: reversed, usedLogical };
+}
+
+function resolveResultVisualCap(expanded: boolean, maxPreviewLines?: number): number {
+  const baseCap =
+    typeof maxPreviewLines === "number" && Number.isFinite(maxPreviewLines)
+      ? Math.max(3, Math.floor(maxPreviewLines))
+      : DEFAULT_EXPANDED_PREVIEW_LINES;
+  return expanded ? Math.max(DEFAULT_FULL_EXPAND_MAX_LINES, baseCap * 5) : baseCap;
+}
+
 function applyGradedPreview(
   built: BuiltResultLines,
-  options: { expanded: boolean; innerWidth: number; expandHint?: string; theme: CodeBlockTheme },
+  options: { cap: number; canExpandMore: boolean; innerWidth: number; expandHint?: string; theme: CodeBlockTheme },
 ): string[] {
-  const { expanded, innerWidth, expandHint, theme } = options;
-  const hint = expandHint ? ` (${expandHint})` : " (click or ctrl+o for full)";
-  const wrapSlice = (start: number, end: number): string[] => {
-    const out: string[] = [];
-    for (let i = start; i < end; i += 1) {
-      out.push(...wrapStyledLine(built.styledLines[i] ?? built.plainLines[i]!, innerWidth, built.plainLines[i]));
-    }
-    return out;
-  };
-  if (expanded || built.styledLines.length <= DEFAULT_EXPANDED_PREVIEW_LINES) return wrapSlice(0, built.styledLines.length);
-  if (built.headTail && built.styledLines.length > BASH_HEAD_PREVIEW_LINES + BASH_TAIL_PREVIEW_LINES) {
-    const omitted = built.styledLines.length - BASH_HEAD_PREVIEW_LINES - BASH_TAIL_PREVIEW_LINES;
-    return [
-      ...wrapSlice(0, BASH_HEAD_PREVIEW_LINES),
-      theme.fg("dim", `… ${omitted} lines hidden${hint} …`),
-      ...wrapSlice(built.styledLines.length - BASH_TAIL_PREVIEW_LINES, built.styledLines.length),
-    ];
+  const { cap, canExpandMore, innerWidth, expandHint, theme } = options;
+  const full = clipVisualHead(built.styledLines, built.plainLines, cap, innerWidth);
+  if (!full.clipped) return full.rows;
+
+  const cue = !canExpandMore
+    ? " (click [copy] for full)"
+    : expandHint
+      ? ` (${expandHint}, [copy] for full)`
+      : " (click or ctrl+o for more, [copy] for full)";
+  if (built.headTail && cap >= 4) {
+    const headCap = Math.max(1, Math.floor((cap * 3) / 8));
+    const tailCap = Math.max(1, cap - headCap);
+    const head = clipVisualHead(built.styledLines, built.plainLines, headCap, innerWidth);
+    const tail = clipVisualTail(built.styledLines, built.plainLines, tailCap, innerWidth);
+    const omitted = Math.max(0, head.hiddenLogical - tail.usedLogical);
+    const label = omitted > 0 ? `${omitted} lines hidden` : "output clipped";
+    return [...head.rows, theme.fg("dim", `… ${label}${cue} …`), ...tail.rows];
   }
-  return [
-    ...wrapSlice(0, DEFAULT_EXPANDED_PREVIEW_LINES),
-    theme.fg("dim", `… ${built.styledLines.length - DEFAULT_EXPANDED_PREVIEW_LINES} more lines${hint}`),
-  ];
+  const label = full.hiddenLogical > 0 ? `${full.hiddenLogical} more lines` : "output clipped";
+  return [...full.rows, theme.fg("dim", `… ${label}${cue}`)];
 }
 
 export function renderToolCodeBlockCall(
@@ -499,7 +541,8 @@ export function renderToolCodeBlockResult(
 ): RenderedCodeBlockPart {
   const m = computeFrameMetrics(width, outputPad);
   const frameColor = resolveFrameColor(input.isPartial, input.isError);
-  const built = buildResultLines(input, theme);
+  const cap = resolveResultVisualCap(input.expanded, input.maxPreviewLines);
+  const built = buildResultLines(input, cap, m.innerWidth, theme);
   const warnings = collectTruncationWarnings(asRecord(input.result.details));
 
   const count = built.plainLines.length;
@@ -510,7 +553,13 @@ export function renderToolCodeBlockResult(
   const badge = copyPayload ? { text: input.copied ? "[copied ✓]" : "[copy]", color: input.copied ? "success" : "muted" } : undefined;
   const divider = renderRuleRow(["├", "┤"], dividerLabel, badge, frameColor, m, theme);
 
-  const bodyRows = applyGradedPreview(built, { expanded: input.expanded, innerWidth: m.innerWidth, expandHint: input.expandHint, theme });
+  const bodyRows = applyGradedPreview(built, {
+    cap,
+    canExpandMore: input.canExpandMore ?? !input.expanded,
+    innerWidth: m.innerWidth,
+    expandHint: input.expandHint,
+    theme,
+  });
   const lines = [divider.line, ...bodyRows.map((row) => renderBoxRow(row, m, frameColor, theme))];
   for (const warning of warnings) {
     for (const wrapped of wrapPlainLineToWidth(`[${warning}]`, m.innerWidth)) {
@@ -519,53 +568,6 @@ export function renderToolCodeBlockResult(
   }
   lines.push(renderBottomBorder(m, frameColor, theme));
   return { lines, ...(divider.copyHitRange ? { copyHitRange: divider.copyHitRange } : {}), ...(copyPayload ? { copyPayload } : {}) };
-}
-
-function paintBannerRow(
-  contentAnsi: string,
-  pad: string,
-  innerWidth: number,
-  safeWidth: number,
-  theme: CodeBlockTheme,
-): string {
-  const clipped = truncateAnsiToWidth(contentAnsi, innerWidth);
-  const fill = " ".repeat(Math.max(0, innerWidth - measureVisibleWidth(clipped)));
-  const surface = ` ${clipped}${fill} `;
-  const painted = theme.bg ? theme.bg("userMessageBg", surface) : surface;
-  return truncateAnsiToWidth(`${pad}${theme.fg("accent", "┃")}${painted}`, safeWidth);
-}
-
-export function renderUserBannerLines(
-  text: string,
-  width: number,
-  theme: CodeBlockTheme,
-  startedAt?: number,
-  options?: { readonly showLeadSpacer?: boolean },
-): string[] {
-  const safeWidth = Math.max(1, Math.floor(width));
-  const pad = safeWidth >= 16 ? " " : "";
-  const innerWidth = Math.max(1, safeWidth - pad.length * 2 - 3);
-  const clock = isValidClockTimestamp(startedAt)
-    ? innerWidth >= 14
-      ? formatClockTime(startedAt, true)
-      : innerWidth >= 11
-        ? formatClockTime(startedAt, false)
-        : undefined
-    : undefined;
-  const headerAnsi = clock
-    ? `${theme.bold(theme.fg("accent", "You"))} ${theme.fg("dim", `· ${clock}`)}`
-    : theme.bold(theme.fg("accent", "You"));
-
-  const lines: string[] = [];
-  if (options?.showLeadSpacer !== false) lines.push("");
-  lines.push(paintBannerRow(headerAnsi, pad, innerWidth, safeWidth, theme));
-
-  for (const raw of sanitizeCardText(text).split("\n")) {
-    for (const part of wrapPlainLineToWidth(raw, innerWidth)) {
-      lines.push(paintBannerRow(theme.fg("userMessageText", part), pad, innerWidth, safeWidth, theme));
-    }
-  }
-  return lines;
 }
 
 export function renderSkillCardLines(

@@ -436,6 +436,66 @@ export function wrapPlainLineToWidth(line: string, maxWidth: number, preserveSpa
   return out;
 }
 
+export interface UserBannerTheme {
+  fg(color: string, text: string): string;
+  bg?(color: string, text: string): string;
+  bold(text: string): string;
+}
+
+const BANNER_ESC_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][\s\S]*?\x1b\\|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
+const BANNER_CTRL_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+function sanitizeBannerText(raw: string): string {
+  return raw.replace(/\r\n?/g, "\n").replace(BANNER_ESC_RE, "").replace(BANNER_CTRL_RE, "").replace(/\t/g, "  ");
+}
+
+function paintBannerRow(
+  contentAnsi: string,
+  pad: string,
+  innerWidth: number,
+  safeWidth: number,
+  theme: UserBannerTheme,
+): string {
+  const clipped = truncateAnsiToWidth(contentAnsi, innerWidth);
+  const fill = " ".repeat(Math.max(0, innerWidth - visibleWidth(clipped)));
+  const surface = ` ${clipped}${fill} `;
+  const painted = theme.bg ? theme.bg("userMessageBg", surface) : surface;
+  return truncateAnsiToWidth(`${pad}${theme.fg("accent", "┃")}${painted}`, safeWidth);
+}
+
+export function renderUserBannerLines(
+  text: string,
+  width: number,
+  theme: UserBannerTheme,
+  startedAt?: number,
+  options?: { readonly showLeadSpacer?: boolean },
+): string[] {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const pad = safeWidth >= 16 ? " " : "";
+  const innerWidth = Math.max(1, safeWidth - pad.length * 2 - 3);
+  const clock = isValidClockTimestamp(startedAt)
+    ? innerWidth >= 14
+      ? formatClockTime(startedAt, true)
+      : innerWidth >= 11
+        ? formatClockTime(startedAt, false)
+        : undefined
+    : undefined;
+  const headerAnsi = clock
+    ? `${theme.bold(theme.fg("accent", "You"))} ${theme.fg("dim", `· ${clock}`)}`
+    : theme.bold(theme.fg("accent", "You"));
+
+  const lines: string[] = [];
+  if (options?.showLeadSpacer !== false) lines.push("");
+  lines.push(paintBannerRow(headerAnsi, pad, innerWidth, safeWidth, theme));
+
+  for (const raw of sanitizeBannerText(text).split("\n")) {
+    for (const part of wrapPlainLineToWidth(raw, innerWidth)) {
+      lines.push(paintBannerRow(theme.fg("userMessageText", part), pad, innerWidth, safeWidth, theme));
+    }
+  }
+  return lines;
+}
+
 export function formatTurnTimingLine(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme): string {
   return formatTurnTimingLines(data, width, theme, { compact: true })[0] ?? "";
 }

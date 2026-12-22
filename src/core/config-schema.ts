@@ -80,6 +80,7 @@ export type ThinkingDisplayMode = "collapsed" | "expanded";
 export interface DisplayConfig {
   tools: ToolDisplayMode;
   thinking: ThinkingDisplayMode;
+  maxToolLines?: number;
 }
 
 export interface ModelGroupConfig {

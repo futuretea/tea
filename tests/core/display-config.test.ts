@@ -43,27 +43,33 @@ describe("display config layering, Pi sync, sanitization, and atomic persistence
 
     writeFileSync(
       join(teaHome, "tea.config.json"),
-      JSON.stringify({ display: { tools: "verbose", thinking: "expanded" } }),
+      JSON.stringify({ display: { tools: "verbose", thinking: "expanded", maxToolLines: 12 } }),
     );
     const shared = resolveEffectiveConfig(teaHome, repo, env);
-    expect(shared.effective.display).toEqual({ tools: "expanded", thinking: "expanded" });
+    expect(shared.effective.display).toEqual({ tools: "expanded", thinking: "expanded", maxToolLines: 12 });
 
     const synced = await syncGlobalPiSettings(teaHome, env);
     expect(synced.syncedKeys).toContain("hideThinkingBlock");
     const settings = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as Record<string, unknown>;
     expect(settings.hideThinkingBlock).toBe(false);
 
-    // Layer 3 tea.local.json overrides Layer 2 tea.config.json
+    // Layer 3 tea.local.json overrides Layer 2 tea.config.json (and clamps maxToolLines into 3..200)
     writeFileSync(
       join(teaHome, "tea.local.json"),
-      JSON.stringify({ display: { tools: "compact", thinking: "collapsed" } }),
+      JSON.stringify({ display: { tools: "compact", thinking: "collapsed", maxToolLines: 500 } }),
     );
     const local = resolveEffectiveConfig(teaHome, repo, env);
-    expect(local.effective.display).toEqual({ tools: "compact", thinking: "collapsed" });
+    expect(local.effective.display).toEqual({ tools: "compact", thinking: "collapsed", maxToolLines: 200 });
 
     await syncGlobalPiSettings(teaHome, env);
     const afterLocal = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as Record<string, unknown>;
     expect(afterLocal.hideThinkingBlock).toBe(true);
+
+    // Lower clamp (< 3 -> 3) and invalid non-number maxToolLines ignored
+    writeFileSync(join(teaHome, "tea.local.json"), JSON.stringify({ display: { maxToolLines: 1 } }));
+    expect(resolveEffectiveConfig(teaHome, repo, env).effective.display.maxToolLines).toBe(3);
+    writeFileSync(join(teaHome, "tea.local.json"), JSON.stringify({ display: { maxToolLines: "invalid" } }));
+    expect(resolveEffectiveConfig(teaHome, repo, env).effective.display.maxToolLines).toBe(12);
   });
 
   it("strips display from untrusted Layer 4 project config with a security warning", () => {
@@ -73,7 +79,7 @@ describe("display config layering, Pi sync, sanitization, and atomic persistence
     mkdirSync(join(repo, ".tea"), { recursive: true });
     writeFileSync(
       join(repo, ".tea", "config.json"),
-      JSON.stringify({ display: { tools: "expanded", thinking: "expanded" } }),
+      JSON.stringify({ display: { tools: "expanded", thinking: "expanded", maxToolLines: 99 } }),
     );
 
     const res = resolveEffectiveConfig(teaHome, repo, env);
@@ -89,11 +95,21 @@ describe("display config layering, Pi sync, sanitization, and atomic persistence
     expect(ok).toMatchObject({ ok: true, configPath: localPath });
     expect(JSON.parse(readFileSync(localPath, "utf8"))).toEqual({ display: { tools: "expanded" } });
 
-    const ok2 = await persistDisplayConfig(localPath, "local", { thinking: "expanded" });
+    const ok2 = await persistDisplayConfig(localPath, "local", { thinking: "expanded", maxToolLines: 12 });
     expect(ok2).toMatchObject({ ok: true });
     expect(JSON.parse(readFileSync(localPath, "utf8"))).toEqual({
-      display: { tools: "expanded", thinking: "expanded" },
+      display: { tools: "expanded", thinking: "expanded", maxToolLines: 12 },
     });
+
+    // Non-finite maxToolLines must NOT wipe existing value or persist empty display object.
+    const okNan = await persistDisplayConfig(localPath, "local", { maxToolLines: Number.NaN });
+    expect(okNan).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(localPath, "utf8"))).toEqual({
+      display: { tools: "expanded", thinking: "expanded", maxToolLines: 12 },
+    });
+    const emptyPath = join(teaHome, "empty-nan.json");
+    expect(await persistDisplayConfig(emptyPath, "local", { maxToolLines: Number.POSITIVE_INFINITY })).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(emptyPath, "utf8"))).toEqual({});
 
     // Corrupt JSON must not be clobbered
     const badPath = join(teaHome, "corrupt.json");

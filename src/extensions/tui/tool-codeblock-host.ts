@@ -164,6 +164,7 @@ export class ToolCodeBlockController {
     args: unknown,
     theme: CodeBlockTheme,
     ctx: CodeBlockRenderContext,
+    renderOptions?: { readonly detailExpanded?: boolean },
   ): InteractiveCodeBlockComponent {
     const shared = getOrCreateSharedState(ctx.state);
     shared.hasResult = false;
@@ -179,7 +180,7 @@ export class ToolCodeBlockController {
             cwd: ctx.cwd,
             isPartial: ctx.isPartial,
             isError: ctx.isError,
-            expanded: ctx.expanded,
+            expanded: renderOptions?.detailExpanded ?? ctx.expanded,
             durationMs: ctx.durationMs,
             hasResult: shared.hasResult,
             copied: shared.callCopied,
@@ -207,7 +208,7 @@ export class ToolCodeBlockController {
   buildResultComponent(
     toolName: string,
     result: CodeBlockResultLike,
-    options: { readonly expanded: boolean; readonly isPartial: boolean },
+    options: { readonly expanded: boolean; readonly canExpandMore?: boolean; readonly isPartial: boolean; readonly maxPreviewLines?: number },
     theme: CodeBlockTheme,
     ctx: CodeBlockRenderContext,
     diffStats?: { readonly added: number; readonly removed: number },
@@ -215,7 +216,8 @@ export class ToolCodeBlockController {
     const shared = getOrCreateSharedState(ctx.state);
     shared.hasResult = true;
     shared.diffStats = diffStats;
-    const expandHint = typeof ctx.keyHint === "function" ? ctx.keyHint("app.tools.expand", "for full") : undefined;
+    const canExpandMore = options.canExpandMore ?? !options.expanded;
+    const expandHint = canExpandMore && typeof ctx.keyHint === "function" ? ctx.keyHint("app.tools.expand", "for more") : undefined;
     let lastHit: CopyHitRange | undefined;
     let lastPayload: string | undefined;
 
@@ -230,6 +232,8 @@ export class ToolCodeBlockController {
             isPartial: options.isPartial,
             isError: ctx.isError,
             expanded: options.expanded,
+            canExpandMore,
+            maxPreviewLines: options.maxPreviewLines,
             copied: shared.resultCopied,
             expandHint,
           },

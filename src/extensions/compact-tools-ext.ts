@@ -3,6 +3,7 @@ import { resolveLocalConfigPath, resolveTeaHome, syncGlobalPiSettings } from "..
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { normalizeThinkingDisplayMode, normalizeToolDisplayMode, persistDisplayConfig } from "../core/config/display-config.js";
 import { makeCachedLinesComponent, makeLinesComponent } from "../core/subagent-render.js";
+import { DEFAULT_EXPANDED_PREVIEW_LINES, DEFAULT_FULL_EXPAND_MAX_LINES } from "../core/tui/tool-codeblock-render.js";
 import { registerTurnHeaders } from "./prompt-editor-ext.js";
 import { findLatestBranchCustomEntryData, isInteractiveTuiMode } from "./session/branch-state.js";
 import { SKILL_INVOCATION_MESSAGE_TYPE } from "./session/skill-invocation.js";
@@ -34,6 +35,7 @@ function isCompactableTool(toolName: string, base: ToolRenderers | undefined): b
 
 interface CompactToolsState {
   compact: boolean;
+  maxToolLines?: number;
   runningBlinkFilled: boolean;
   blinkTimer: ReturnType<typeof setInterval> | null;
   thinkingStartedAt: number | null;
@@ -47,7 +49,10 @@ interface ThemeLike {
   bold(text: string): string;
 }
 
-function resolveConfiguredDisplay(cwd: string, env: NodeJS.ProcessEnv): { tools: "compact" | "expanded"; thinking: "collapsed" | "expanded" } {
+function resolveConfiguredDisplay(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): { tools: "compact" | "expanded"; thinking: "collapsed" | "expanded"; maxToolLines?: number } {
   const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), cwd, env);
   return effective.display;
 }
@@ -125,7 +130,8 @@ function buildBulletTimelineRenderers(
       syncBlinkTimer(state, tracker);
 
       if (!state.compact || tracker.isEpochExpanded(id)) {
-        return codeBlockController.buildCallComponent(toolName, args, t, ctx) as never;
+        const detailExpanded = !state.compact && ctx.expanded;
+        return codeBlockController.buildCallComponent(toolName, args, t, ctx, { detailExpanded }) as never;
       }
 
       const expandHint = typeof ctx.keyHint === "function" ? ctx.keyHint("app.tools.expand", "to expand") : undefined;
@@ -158,7 +164,16 @@ function buildBulletTimelineRenderers(
       syncBlinkTimer(state, tracker);
 
       if (!state.compact || tracker.isEpochExpanded(id)) {
-        return codeBlockController.buildResultComponent(toolName, res, options, t, ctx, diffStats) as never;
+        const detailExpanded = !state.compact && options.expanded;
+        const canExpandMore = !state.compact && !options.expanded;
+        return codeBlockController.buildResultComponent(
+          toolName,
+          res,
+          { expanded: detailExpanded, canExpandMore, isPartial: options.isPartial, maxPreviewLines: state.maxToolLines },
+          t,
+          ctx,
+          diffStats,
+        ) as never;
       }
       return makeLinesComponent(() => []) as never;
     },
@@ -265,8 +280,10 @@ async function handleToolsDisplayCommand(
   const sub = tokens[0] ?? "";
   if (sub === "status") {
     const cfg = resolveConfiguredDisplay(ctx.cwd, env);
+    const maxLines = cfg.maxToolLines ?? DEFAULT_EXPANDED_PREVIEW_LINES;
+    const level2Lines = Math.max(DEFAULT_FULL_EXPAND_MAX_LINES, maxLines * 5);
     ctx.ui.notify(
-      `Tool display: ${state.compact ? "compact (grouped timeline; Ctrl+O expands)" : "expanded (code-block cards; Ctrl+O full output)"} | defaults: tools=${cfg.tools}, thinking=${cfg.thinking}.`,
+      `Tool display: ${state.compact ? "compact (grouped timeline; Ctrl+O preview)" : `expanded (code-block cards; Ctrl+O ${level2Lines}-line view)`} | defaults: tools=${cfg.tools}, thinking=${cfg.thinking}, maxToolLines=${maxLines}.`,
       "info",
     );
     return;
@@ -286,10 +303,12 @@ async function handleToolsDisplayCommand(
   state.compact = nextCompact;
   if (!state.compact) stopBlinkTimer(state);
   pi.appendEntry(TOOLS_DISPLAY_ENTRY_TYPE, { compact: state.compact });
+  const maxLines = state.maxToolLines ?? DEFAULT_EXPANDED_PREVIEW_LINES;
+  const level2Lines = Math.max(DEFAULT_FULL_EXPAND_MAX_LINES, maxLines * 5);
   ctx.ui.notify(
     state.compact
-      ? "Tool display mode: compact (grouped bullet timeline; Ctrl+O or click expands)."
-      : "Tool display mode: expanded (code-block cards; click [copy] or /tools copy; Ctrl+O toggles full output).",
+      ? "Tool display mode: compact (grouped bullet timeline; Ctrl+O or click previews)."
+      : `Tool display mode: expanded (code-block cards; Ctrl+O toggles ${level2Lines}-line view; [copy] copies full text).`,
     "info",
   );
 }
@@ -371,6 +390,8 @@ function wireToolRenderers(
     stopBlinkTimer(state);
     codeBlockController.clearHistory();
     const prevCompact = state.compact;
+    const prevMaxLines = state.maxToolLines;
+    state.maxToolLines = resolveConfiguredDisplay(ctx.cwd, env).maxToolLines;
     state.compact = restoreCompactMode(ctx, env);
     state.thinkingStartedAt = null;
     state.thinkingEndedAt = null;
@@ -380,7 +401,7 @@ function wireToolRenderers(
     }
     // Pi constructs transcript components before session_start on reload and session switches.
     reset(ctx, true);
-    if (state.compact !== prevCompact) tracker.invalidateAll();
+    if (state.compact !== prevCompact || state.maxToolLines !== prevMaxLines) tracker.invalidateAll();
   });
   pi.on("session_tree", (_event, ctx) => reset(ctx));
   pi.on("session_compact", (_event, ctx) => reset(ctx));
@@ -418,8 +439,10 @@ function wireTimelineEvents(
 ): void {
   pi.on("session_tree", (_event, ctx) => {
     codeBlockController.clearHistory();
+    const prevMaxLines = state.maxToolLines;
+    state.maxToolLines = resolveConfiguredDisplay(ctx.cwd, env).maxToolLines;
     const next = restoreCompactMode(ctx, env);
-    if (next !== state.compact) {
+    if (next !== state.compact || state.maxToolLines !== prevMaxLines) {
       state.compact = next;
       if (isInteractiveTuiMode(ctx)) ctx.ui.setHiddenThinkingLabel?.(HIDDEN_THINKING_LABEL);
       tracker.invalidateAll();
