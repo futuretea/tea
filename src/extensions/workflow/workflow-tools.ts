@@ -24,7 +24,7 @@ import {
   validateTwlTextAsync,
   withTempTwlFileAsync,
 } from "../../core/workflow/twl-cli.js";
-import { readSessionReadonlyMode } from "../subagent-overrides.js";
+import { isEffectiveSessionReadonly, isSessionPlanReadonlyActive } from "../plan/plan-state.js";
 import { loadSubagentRuntimeContext, prepareSubagentRequest } from "../subagent/subagent-request.js";
 import { type ForegroundSubagentTracker, trackSingleSubagentActivity } from "../subagent/foreground-tracker.js";
 import { type WorkflowObserverController, readSessionWorkflowRunPath } from "./active-run-state.js";
@@ -124,7 +124,10 @@ async function handleWorkflowDraftSave(
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
   const scope = params.scope ?? "project";
-  const readonlyModeEnabled = readSessionReadonlyMode(ctx);
+  if (isSessionPlanReadonlyActive(ctx, env)) {
+    return textResult("[workflow_draft] [guard-plan-readonly] Blocked workflow_draft(save) while Plan mode is active.", { ok: false }, true);
+  }
+  const readonlyModeEnabled = isEffectiveSessionReadonly(ctx, env);
 
   // Validate name, byte cap, guardrails, symlink chain, overwrite & TWL syntax BEFORE prompting user.
   const preflight = preflightWorkflowSave({
@@ -318,7 +321,7 @@ async function prepareAndBindDelegatedAttempt(
     teaHome,
     effective,
     mounted,
-    readonlyModeEnabled: targetRes.target.readonly ? true : readSessionReadonlyMode(ctx),
+    readonlyModeEnabled: targetRes.target.readonly ? true : isEffectiveSessionReadonly(ctx, env),
     signal,
     ctx,
   });
@@ -517,9 +520,9 @@ async function executeWorkflowStepTool(
     return textResult(formatWorkflowStatusReport(snap), { mutated: false, status: snap.status, revision: snap.revision });
   }
   const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
-  if (readSessionReadonlyMode(ctx) || effective.guardrails.readonly) {
+  if (isEffectiveSessionReadonly(ctx, env) || effective.guardrails.readonly) {
     return textResult(
-      `[guard-readonly] Blocked workflow_step(action="${params.action}") while read-only mode is enabled. Run /readonly off first.`,
+      `[guard-readonly] Blocked workflow_step(action="${params.action}") while read-only or plan mode is enabled. Run /readonly off or exit /plan first.`,
       { mutated: false },
       true,
     );

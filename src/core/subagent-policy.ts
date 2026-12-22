@@ -8,6 +8,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { type GrantedSkillContent, formatModelRef } from "./agent-cards.js";
 import type { GuardrailsConfig, SubagentCapability, SubagentEffort } from "./config-schema.js";
+import type { PlanModeGuardState } from "./guard/plan-guard.js";
 import { detectGitWriteSubcommand, evaluateToolCallGuardrail, isShellMutatingCommand } from "./guardrails.js";
 import {
   type SubagentActivityEvent,
@@ -96,6 +97,7 @@ export interface SubagentRequest {
   grantedSkills?: ReadonlyArray<GrantedSkillContent>;
   guardrails?: GuardrailsConfig;
   readonlyModeEnabled?: boolean;
+  planMode?: PlanModeGuardState;
   activeWorkflowRunPaths?: readonly string[];
   maxTurns?: number;
   timeoutMs?: number;
@@ -205,6 +207,7 @@ function evaluateSubagentToolBlock(
       readonlyModeEnabled: effectiveReadonly,
       gitWriteAuthorizedOnce: false,
       activeWorkflowRunPaths: request.activeWorkflowRunPaths,
+      planMode: request.planMode,
     },
   );
   if (decision.action === "block") return decision.reason;

@@ -90,22 +90,14 @@ function resolveBundledPackageEntry(pkgName: string): string | undefined {
   }
 }
 
-export function resolveBundledPlanExtensionEntry(): string | undefined {
-  return resolveBundledPackageEntry("@narumitw/pi-plan-mode");
-}
-
 export function resolveBundledGoalExtensionEntry(): string | undefined {
   return resolveBundledPackageEntry("@narumitw/pi-goal");
 }
 
 export function resolveBuiltinExtensionEntries(
-  bundled: Partial<BundledExtensionsConfig> = { plan: true, goal: true },
+  bundled: Partial<BundledExtensionsConfig> = { goal: true },
 ): string[] {
   const entries = [resolveBuiltinExtensionEntry()];
-  if (bundled.plan !== false) {
-    const planEntry = resolveBundledPlanExtensionEntry();
-    if (planEntry) entries.push(planEntry);
-  }
   if (bundled.goal !== false) {
     const goalEntry = resolveBundledGoalExtensionEntry();
     if (goalEntry) entries.push(goalEntry);

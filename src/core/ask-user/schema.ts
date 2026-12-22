@@ -16,7 +16,7 @@ export const ASK_USER_TOOL_DESCRIPTION = [
   "Use when a genuinely important preference, tradeoff, or missing requirement needs human input before proceeding.",
   "Do not use for trivial yes/no confirmations you can resolve from the repo, and do not add a manual 'Other' option (the UI always appends 'Other...' automatically).",
   "Each question must have 2-4 distinct options. Use recommended: true on the preferred option instead of prefixing '(Recommended)' into its label.",
-  "When Plan mode is active, use plan_mode_question instead. If interactive UI is unavailable or the user cancels, ask concisely in plain text rather than retrying ask_user.",
+  "If interactive UI is unavailable or the user cancels, ask concisely in plain text rather than retrying ask_user.",
 ].join(" ");
 
 export const AskUserOptionSchema = Type.Object({

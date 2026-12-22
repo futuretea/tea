@@ -80,8 +80,10 @@ describe("Batch 2 config, CLI, doctor, TUI and network-deny upgrades", () => {
     const entries = resolveBuiltinExtensionEntries({ plan: false, goal: false });
     expect(entries).toHaveLength(1);
     const planOnlyEntries = resolveBuiltinExtensionEntries({ plan: true, goal: false });
-    expect(planOnlyEntries.some((p) => p.includes("pi-plan-mode"))).toBe(true);
+    expect(planOnlyEntries).toHaveLength(1);
     expect(planOnlyEntries.some((p) => p.includes("pi-goal"))).toBe(false);
+    const goalEnabledEntries = resolveBuiltinExtensionEntries({ plan: false, goal: true });
+    expect(goalEnabledEntries.some((p) => p.includes("pi-goal"))).toBe(true);
   });
 
   it("enforces strict tea doctor blocking checks on corrupt JSON, missing required gate, and unresolved subagent model", async () => {

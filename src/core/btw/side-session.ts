@@ -10,6 +10,7 @@ import {
   createAgentSession,
 } from "@earendil-works/pi-coding-agent";
 import type { GuardrailsConfig } from "../config-schema.js";
+import type { PlanModeGuardState } from "../guard/plan-guard.js";
 import { detectGitWriteSubcommand, evaluateToolCallGuardrail } from "../guardrails.js";
 import { toPiUsageRecord } from "../subagent/usage-bridge.js";
 import type { TurnUsageBreakdown } from "../tui/turn-telemetry.js";
@@ -65,6 +66,7 @@ export interface BtwExchange {
 export interface BtwGuardPolicy {
   readonly guardrails: GuardrailsConfig;
   readonly readonlyModeEnabled: boolean;
+  readonly planMode?: PlanModeGuardState;
   readonly activeWorkflowRunPaths?: readonly string[];
 }
 
@@ -74,6 +76,7 @@ export interface CreateBtwSideSessionOptions {
   readonly mode: BtwThreadMode;
   readonly guardrails: GuardrailsConfig;
   readonly readonlyModeEnabled: boolean;
+  readonly planMode?: PlanModeGuardState;
   readonly activeWorkflowRunPaths?: readonly string[];
   readonly resolvePolicy?: () => BtwGuardPolicy;
   readonly model?: unknown;
@@ -136,6 +139,7 @@ function evaluateBtwToolBlock(args: {
       readonlyModeEnabled: effectiveReadonly,
       gitWriteAuthorizedOnce: false,
       activeWorkflowRunPaths: args.policy.activeWorkflowRunPaths,
+      planMode: args.policy.planMode,
     },
   );
   if (decision.action === "block") return decision.reason;
@@ -475,6 +479,7 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
       : {
           guardrails: options.guardrails,
           readonlyModeEnabled: options.readonlyModeEnabled,
+          planMode: options.planMode,
           activeWorkflowRunPaths: options.activeWorkflowRunPaths,
         };
   const modeNote =

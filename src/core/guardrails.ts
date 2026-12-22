@@ -1,4 +1,5 @@
 import type { GuardrailsConfig } from "./config-layers.js";
+import { type PlanModeGuardState, evaluatePlanModeGuard } from "./guard/plan-guard.js";
 import {
   extractFindExecCommands,
   extractGitSubcommand,
@@ -20,6 +21,7 @@ export interface GuardrailState {
   readonlyModeEnabled: boolean;
   gitWriteAuthorizedOnce: boolean;
   activeWorkflowRunPaths?: readonly string[];
+  planMode?: PlanModeGuardState;
 }
 
 export interface ToolCallGuardInput {
@@ -190,36 +192,82 @@ function isCommandHeadMutating(head: { bin: string; args: string[] }): boolean {
   return false;
 }
 
-function hasMatchingShellSegment(
-  command: string,
-  matchHead: (head: { bin: string; args: string[] }) => boolean,
-  depth = 0,
-): boolean {
-  // Fail-closed if nested shell depth exceeds bound.
-  if (depth > 3) return true;
-  for (const segment of splitShellSegments(command)) {
-    if (extractRedirectionTargets(segment).some((target) => target !== "/dev/null")) {
-      return true;
-    }
-    const head = parseCommandHead(segment);
-    if (!head) continue;
-    const nested = extractNestedShellCommand(head.bin, head.args);
-    if (nested) {
-      if (hasMatchingShellSegment(nested, matchHead, depth + 1)) return true;
-      continue;
-    }
-    if (head.bin === "find") {
-      for (const execCmd of extractFindExecCommands(head.args)) {
-        if (hasMatchingShellSegment(execCmd, matchHead, depth + 1)) return true;
-      }
-    }
-    if (matchHead(head)) return true;
+const STRICT_DYNAMIC_SHELL_BINS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "pwsh",
+  "powershell",
+  "eval",
+  "source",
+  ".",
+]);
+const STRICT_INTERPRETER_BINS = new Set(["python", "python3", "node", "perl", "ruby", "php", "lua"]);
+const STRICT_PYTHON_VERSIONED_RE = /^python\d+(?:\.\d+)*$/;
+const STRICT_AWK_BINS = new Set(["awk", "gawk", "mawk", "nawk"]);
+const STRICT_INFO_FLAGS = new Set(["-v", "-V", "--version", "-h", "--help"]);
+const STRICT_UNSAFE_HEAD_RE = /[$`*?[\]{}]/;
+const STRICT_AWK_UNSAFE_RE = /[>|]|\bsystem\s*\(|\bgetline\b/;
+
+export interface ShellMutationCheckOptions {
+  readonly isAllowedRedirTarget?: (target: string) => boolean;
+  readonly strictFailClosedShell?: boolean;
+}
+
+function isStrictShellHeadUnsafe(segment: string, head: { bin: string; args: string[] }): boolean {
+  if (segment.includes("$'") || STRICT_UNSAFE_HEAD_RE.test(head.bin)) return true;
+  if (STRICT_INTERPRETER_BINS.has(head.bin) || STRICT_PYTHON_VERSIONED_RE.test(head.bin)) {
+    return head.args.length === 0 || segment.includes("<<<") || !head.args.every((arg) => STRICT_INFO_FLAGS.has(arg));
+  }
+  if (STRICT_AWK_BINS.has(head.bin)) {
+    return head.args.some((arg) => STRICT_AWK_UNSAFE_RE.test(arg));
   }
   return false;
 }
 
-export function isShellMutatingCommand(command: string, depth = 0): boolean {
-  return hasMatchingShellSegment(command, isCommandHeadMutating, depth);
+function isShellSegmentMatching(
+  segment: string,
+  matchHead: (head: { bin: string; args: string[] }) => boolean,
+  depth: number,
+  options: ShellMutationCheckOptions | undefined,
+): boolean {
+  const allowRedir = options?.isAllowedRedirTarget ?? ((target: string) => target === "/dev/null");
+  if (extractRedirectionTargets(segment).some((target) => !allowRedir(target))) return true;
+  const head = parseCommandHead(segment);
+  if (!head) return false;
+  const strictShell = options?.strictFailClosedShell === true;
+  if (strictShell && isStrictShellHeadUnsafe(segment, head)) return true;
+  const nested = extractNestedShellCommand(head.bin, head.args);
+  if (nested) {
+    if (strictShell && head.bin === "eval" && /[$`]/.test(nested)) return true;
+    return hasMatchingShellSegment(nested, matchHead, depth + 1, options);
+  }
+  if (strictShell && STRICT_DYNAMIC_SHELL_BINS.has(head.bin)) return true;
+  if (head.bin === "find" && extractFindExecCommands(head.args).some((cmd) => hasMatchingShellSegment(cmd, matchHead, depth + 1, options))) {
+    return true;
+  }
+  return matchHead(head);
+}
+
+function hasMatchingShellSegment(
+  command: string,
+  matchHead: (head: { bin: string; args: string[] }) => boolean,
+  depth = 0,
+  options?: ShellMutationCheckOptions,
+): boolean {
+  // Fail-closed if nested shell depth exceeds bound.
+  if (depth > 3) return true;
+  return splitShellSegments(command).some((segment) => isShellSegmentMatching(segment, matchHead, depth, options));
+}
+
+export function isShellMutatingCommand(
+  command: string,
+  depth = 0,
+  options?: ShellMutationCheckOptions,
+): boolean {
+  return hasMatchingShellSegment(command, isCommandHeadMutating, depth, options);
 }
 
 function classifyGitWriteArgs(args: string[]): { isGitCommit: boolean; subcommand: string } | null {
@@ -460,8 +508,12 @@ export function evaluateToolCallGuardrail(
     config.protectWorkflowState !== false
       ? evaluateWorkflowStateGuard(call, state.activeWorkflowRunPaths ?? [])
       : null;
+  const planGuardDecision = evaluatePlanModeGuard(call, state.planMode, (cmd, allowRedir) =>
+    isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir, strictFailClosedShell: true }),
+  );
   return (
     evaluateReadonlyGuard(call, readonlyActive) ??
+    planGuardDecision ??
     evaluateProtectedPathsGuard(call, config.protectedPaths ?? []) ??
     workflowGuardDecision ??
     evaluateSecretDropGuard(call.toolName, call.input, config.secretDrop) ??

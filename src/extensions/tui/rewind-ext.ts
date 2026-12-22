@@ -19,11 +19,8 @@ import {
   restoreRewindSnapshot,
 } from "../../core/tui/rewind-snapshot-store.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
-import {
-  getSessionBranchEntries,
-  isInteractiveTuiMode,
-  readSessionReadonlyMode,
-} from "../session/branch-state.js";
+import { isEffectiveSessionReadonly } from "../plan/plan-state.js";
+import { getSessionBranchEntries, isInteractiveTuiMode } from "../session/branch-state.js";
 
 export interface RewindPanelTui {
   requestRender(): void;
@@ -89,7 +86,7 @@ function getAllSessionEntries(ctx: ExtensionContext): ReadonlyArray<unknown> {
 }
 
 function isEffectiveReadonly(ctx: ExtensionContext, env: NodeJS.ProcessEnv): boolean {
-  if (readSessionReadonlyMode(ctx)) return true;
+  if (isEffectiveSessionReadonly(ctx, env)) return true;
   return resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env).effective.guardrails.readonly;
 }
 

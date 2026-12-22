@@ -54,6 +54,7 @@ import {
 import { attachAgentAutocompleteProvider } from "./subagent/agent-autocomplete.js";
 import { BG_SUBAGENT_RESULT_MESSAGE_TYPE, BackgroundSubagentManager, registerBackgroundSubagentRenderer } from "./subagent/background-manager.js";
 import { ForegroundSubagentTracker, instrumentParallelSpecsForTracker } from "./subagent/foreground-tracker.js";
+import { isEffectiveSessionReadonly } from "./plan/plan-state.js";
 import { buildSubagentDashboardData, openSubagentDashboard } from "./subagent/subagent-panel.js";
 
 export { readSessionReadonlyMode };
@@ -99,7 +100,7 @@ function resolveConfiguredSubagentInput(args: {
     teaHome,
     effective,
     mounted,
-    readonlyModeEnabled: readSessionReadonlyMode(args.ctx),
+    readonlyModeEnabled: isEffectiveSessionReadonly(args.ctx, args.env),
     signal: args.signal,
     ctx: args.ctx,
   });

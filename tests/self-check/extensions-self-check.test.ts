@@ -29,6 +29,7 @@ import {
 } from "../../src/extensions/working-status-ext.js";
 import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
 import { readSessionReadonlyMode } from "../../src/extensions/subagent-ext.js";
+import { isEffectiveSessionReadonly, readSessionPlanState } from "../../src/extensions/plan/plan-state.js";
 import { clampCapabilityCeiling, persistRunHistory, resolveResumeTarget } from "../../src/extensions/subagent-ui.js";
 import { SubagentRunHistoryStore } from "../../src/core/subagent-activity.js";
 
@@ -255,8 +256,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(harness.tools.has("subagent")).toBe(true);
     expect(harness.tools.has("parallel_readonly_subagents")).toBe(true);
     expect(harness.tools.has("readonly_subagent")).toBe(false);
+    expect(harness.tools.has("plan_submit")).toBe(true);
     expect(harness.commands.has("readonly")).toBe(true);
-    expect(harness.commands.has("plan")).toBe(false);
+    expect(harness.commands.has("plan")).toBe(true);
     expect(harness.commands.has("gate")).toBe(true);
     expect(harness.commands.has("git-allow")).toBe(true);
     expect(harness.commands.has("adapter")).toBe(false);
@@ -554,8 +556,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const skipNoMutation = await harness.emit("agent_before_settle", settleBase("completed"), ctx);
     expect(skipNoMutation.every((r) => r === undefined)).toBe(true);
 
-    // Bundled @narumitw/pi-plan-mode private draft write/edit under <TEA_HOME>/pi-plan-mode/drafts/ MUST NOT trigger before_settle
-    const planDraftFile = join(teaHome, "pi-plan-mode", "drafts", "11111111-1111-4111-8111-111111111111", "plan.md");
+    // Tea built-in /plan private artifact write/edit under <TEA_HOME>/plans/<planId>/plan.md MUST NOT trigger before_settle
+    const planDraftFile = join(teaHome, "plans", "11111111-1111-4111-8111-111111111111", "plan.md");
     await harness.emit(
       "tool_result",
       {
@@ -585,8 +587,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const skipPlanDraftOnly = await harness.emit("agent_before_settle", settleBase("completed"), ctx);
     expect(skipPlanDraftOnly.every((r) => r === undefined)).toBe(true);
 
-    // Sibling prefix path outside <TEA_HOME>/pi-plan-mode/drafts/ MUST still count as mutation
-    const siblingEvilPath = join(teaHome, "pi-plan-mode", "drafts-evil", "plan.md");
+    // Sibling prefix path outside <TEA_HOME>/plans/ MUST still count as mutation
+    const siblingEvilPath = join(teaHome, "plans-evil", "plan.md");
     await harness.emit(
       "tool_result",
       {
@@ -2876,5 +2878,98 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(harness.statuses.get("tea-git-allow")).toBeUndefined();
     await harness.runCommand("gate", 'bypass --once "cannot bypass untrusted" --trigger pre_commit', untrustedCtx);
     expect(harness.sentUserMessages).toHaveLength(2);
+  });
+
+  it("enforces fail-closed Plan Mode read-only guard across write channels without triggering before_settle on allowed plan/tmp writes", async () => {
+    const teaHome = makeTempDir("tea-sc-plan-home-");
+    const repo = makeTempDir("tea-sc-plan-repo-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    // Configure a failing before_settle gate to prove allowed plan/tmp operations never mark workspace mutated
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        gates: [{ id: "fail-settle", command: [process.execPath, "-e", "process.exit(1)"], triggers: ["before_settle"], enabled: true }],
+      }),
+      "utf8",
+    );
+
+    const harness = createMockExtensionHarness(env);
+    const ctx = harness.makeCtx(repo, { hasUI: false });
+    await harness.emit("session_start", { type: "session_start" }, ctx);
+    await harness.runCommand("plan", "start", ctx);
+    const planId = readSessionPlanState(ctx).planId!;
+    const planFile = join(teaHome, "plans", planId, "plan.md");
+    expect(isEffectiveSessionReadonly(ctx, env)).toBe(true);
+
+    // 1. Managed plan.md write & literal /tmp shell redirection allowed AND do NOT trigger before_settle
+    const allowPlanWrite = (await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "p-w1", toolName: "write", input: { path: planFile, content: "# Plan\n" } } as ToolCallEvent,
+      ctx,
+    )).find(Boolean);
+    expect(allowPlanWrite).toBeUndefined();
+    await harness.emit(
+      "tool_result",
+      { type: "tool_result", toolCallId: "p-w1", toolName: "write", input: { path: planFile, content: "# Plan\n" }, content: [], isError: false, details: undefined } as unknown as ToolResultEvent,
+      ctx,
+    );
+
+    const allowTmpBash = (await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "p-b1", toolName: "bash", input: { command: "echo ok > /tmp/tea-plan-sc-check.log" } } as ToolCallEvent,
+      ctx,
+    )).find(Boolean);
+    expect(allowTmpBash).toBeUndefined();
+    await harness.emit(
+      "tool_result",
+      { type: "tool_result", toolCallId: "p-b1", toolName: "bash", input: { command: "echo ok > /tmp/tea-plan-sc-check.log" }, content: [], isError: false, details: undefined } as unknown as ToolResultEvent,
+      ctx,
+    );
+
+    const settleSkip = await harness.emit(
+      "agent_before_settle",
+      { type: "agent_before_settle", outcome: "completed", entries: [], continue: false, context: {} as never } as AgentBeforeSettleEvent,
+      ctx,
+    );
+    expect(settleSkip.every((r) => r === undefined)).toBe(true);
+
+    // 2. Dynamic shell & backtick redirection blocked fail-closed
+    for (const badCmd of ["echo x > `echo /tmp/pwn`", "bash script.sh", "echo x > rel.log"]) {
+      const blocked = (await harness.emit(
+        "tool_call",
+        { type: "tool_call", toolCallId: `bad-${badCmd}`, toolName: "bash", input: { command: badCmd } } as ToolCallEvent,
+        ctx,
+      )).find(Boolean) as { block?: boolean; reason?: string };
+      expect(blocked?.block, badCmd).toBe(true);
+      expect(blocked?.reason, badCmd).toContain("[guard-plan-readonly]");
+    }
+
+    // 3. background_task mutating start blocked under Plan Mode
+    const bgTool = harness.tools.get("background_task") as {
+      execute?: (...args: unknown[]) => Promise<unknown>;
+    };
+    await expect(
+      bgTool.execute!("bg-1", { action: "start", command: "touch evil.txt" }, undefined, undefined, ctx),
+    ).rejects.toThrow(/guard-plan-readonly/);
+
+    // 4. workflow_draft(save) blocked for BOTH project and user scopes under Plan Mode
+    const wfDraftTool = harness.tools.get("workflow_draft") as {
+      execute?: (...args: unknown[]) => Promise<{ isError?: boolean; content: Array<{ text?: string }> }>;
+    };
+    for (const scope of ["project", "user"] as const) {
+      const wfDraftRes = await wfDraftTool.execute!(
+        `wf-${scope}`,
+        { action: "save", name: "demo", twlContent: "workflow demo {}", scope, confirmed: true },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(wfDraftRes.isError, scope).toBe(true);
+      expect(wfDraftRes.content[0]?.text, scope).toContain("guard-plan-readonly");
+    }
+
+    // 5. Exiting Plan Mode clears effective readonly
+    await harness.runCommand("plan", "exit", ctx);
+    expect(isEffectiveSessionReadonly(ctx, env)).toBe(false);
   });
 });

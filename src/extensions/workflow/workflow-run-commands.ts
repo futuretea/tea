@@ -31,7 +31,7 @@ import {
   withTempTwlFileAsync,
   writeRunEvidenceNoteNoSymlink,
 } from "../../core/workflow/twl-cli.js";
-import { readSessionReadonlyMode } from "../subagent-overrides.js";
+import { isEffectiveSessionReadonly } from "../plan/plan-state.js";
 import { type WorkflowObserverController, readSessionWorkflowRunPath } from "./active-run-state.js";
 
 function resolveTrackedOrPinnedRunPath(ctx: ExtensionContext, observer: WorkflowObserverController): string | null {
@@ -44,9 +44,9 @@ function isWorkflowMutationBlockedByReadonly(
   env: NodeJS.ProcessEnv,
 ): boolean {
   const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
-  if (readSessionReadonlyMode(ctx) || effective.guardrails.readonly) {
+  if (isEffectiveSessionReadonly(ctx, env) || effective.guardrails.readonly) {
     ctx.ui.notify(
-      `[guard-readonly] Cannot ${actionLabel} while read-only mode is enabled. Run /readonly off first.`,
+      `[guard-readonly] Cannot ${actionLabel} while read-only or plan mode is enabled. Run /readonly off or exit /plan first.`,
       "warning",
     );
     return true;

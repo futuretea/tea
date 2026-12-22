@@ -210,7 +210,7 @@ it("keeps an intervening failure in order when multiple calls precede their resu
 it("does not move reads across independently rendered tools in a batch, live or restored", async () => {
   const { session, sessionManager, start } = await setup();
   await start();
-  const calls = ["read", "subagent", "read", "plan_mode_question", "read"].map((name, i) => ({
+  const calls = ["read", "subagent", "read", "plan_submit", "read"].map((name, i) => ({
     type: "toolCall", name, id: String(i), arguments: { path: `${i}.ts` },
   }));
   const replay = () => {
@@ -224,7 +224,7 @@ it("does not move reads across independently rendered tools in a batch, live or 
     return () => renderers.map((render) => render());
   };
   const expected = [expect.stringContaining("(0.ts)"), "subagent", expect.stringContaining("(2.ts)"),
-    "plan_mode_question", expect.stringContaining("(4.ts)")];
+    "plan_submit", expect.stringContaining("(4.ts)")];
   expect.soft(replay()()).toEqual(expected);
   sessionManager.appendMessage({ role: "assistant", content: calls, stopReason: "toolUse" } as never);
   let restored: ReturnType<typeof replay>;

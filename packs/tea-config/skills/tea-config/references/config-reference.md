@@ -79,7 +79,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 }
 ```
 
-- `plan`: bundled `@narumitw/pi-plan-mode` (`/plan`, config at `<TEA_HOME>/pi-plan-mode.json`).
+- `plan`: Tea built-in `/plan` extension (`plan_submit`, managed artifacts under `<TEA_HOME>/plans/`, fail-closed read-only planning & inline review panel).
 - `goal`: bundled `@narumitw/pi-goal` (`/goal`, config at `<TEA_HOME>/pi-goal.json`).
 - `teaConfig`: bundled `tea-config` skill (lowest mount priority; shadowed by user skills of the same name).
 - `teaStack`: vendored `tea-stack` rules/skills + `code-reviewer` agent (defaults to `readonly-shell`).

@@ -1,13 +1,16 @@
-import { isAbsolute, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome } from "../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { GateBypassManager, runGatesForTrigger } from "../core/gate-engine.js";
 import {
+  type PlanModeGuardState,
+  createPlanRedirMatcher,
+  isManagedPlanArtifactPath,
+} from "../core/guard/plan-guard.js";
+import {
   evaluateToolCallGuardrail,
   isShellMutatingCommand,
 } from "../core/guardrails.js";
-import { canonicalizePathBestEffort } from "../core/protected-paths.js";
 import {
   type GitAuthResolution,
   type PendingBlockedCommit,
@@ -23,6 +26,7 @@ import {
   createOptionalGuardsState,
   evaluateOptionalPreWriteGuard,
 } from "./guard/tool-output-guard.js";
+import { isSessionPlanReadonlyActive, resolveActivePlanGuardState } from "./plan/plan-state.js";
 import { readSessionReadonlyMode } from "./session/branch-state.js";
 import { readSessionActiveWorkflowRunPaths } from "./workflow/active-run-state.js";
 
@@ -99,24 +103,6 @@ function buildReadonlyTransitionMessage(
   return { nextAnnounced: lastAnnounced };
 }
 
-function isBundledPlanDraftPath(
-  input: Record<string, unknown> | undefined,
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-): boolean {
-  const rawPath =
-    typeof input?.path === "string"
-      ? input.path
-      : typeof input?.file_path === "string"
-        ? input.file_path
-        : "";
-  if (!rawPath) return false;
-  const draftsRoot = canonicalizePathBestEffort(resolve(resolveTeaHome(env), "pi-plan-mode", "drafts"));
-  const resolvedTarget = canonicalizePathBestEffort(resolve(cwd, rawPath));
-  const rel = relative(draftsRoot, resolvedTarget);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
-}
-
 function lookupToolAnnotations(
   pi: ExtensionAPI,
   toolName: string,
@@ -135,6 +121,7 @@ function didToolResultMutateWorkspace(
   event: { toolName: string; isError?: boolean; input?: unknown; details?: unknown },
   cwd: string,
   env: NodeJS.ProcessEnv,
+  planMode?: PlanModeGuardState,
 ): boolean {
   if (SUBAGENT_MUTATION_TOOLS.has(event.toolName) || event.toolName === "background_task") {
     const details = event.details as { mutated?: unknown } | undefined;
@@ -142,13 +129,20 @@ function didToolResultMutateWorkspace(
   }
   if (event.toolName === "write" || event.toolName === "edit") {
     if (event.isError) return false;
-    return !isBundledPlanDraftPath(event.input as Record<string, unknown> | undefined, cwd, env);
+    return !isManagedPlanArtifactPath(event.input as Record<string, unknown> | undefined, cwd, resolveTeaHome(env));
   }
   if (event.toolName === "bash" || event.toolName === "powershell") {
     // Non-zero bash exit (e.g. `sed -i ... && failing-test`) can still have mutated workspace files.
     const input = event.input as Record<string, unknown> | undefined;
     const cmd = typeof input?.command === "string" ? input.command : "";
-    return Boolean(cmd && isShellMutatingCommand(cmd));
+    if (!cmd) return false;
+    const opts = planMode?.active
+      ? {
+          isAllowedRedirTarget: createPlanRedirMatcher(planMode, cwd),
+          strictFailClosedShell: true,
+        }
+      : undefined;
+    return isShellMutatingCommand(cmd, 0, opts);
   }
   const annotations = lookupToolAnnotations(pi, event.toolName);
   if (annotations?.readOnlyHint === false && !event.isError) return true;
@@ -317,6 +311,7 @@ async function handleGuardToolCall(
       readonlyModeEnabled: state.readonlyModeEnabled,
       gitWriteAuthorizedOnce: state.gitWriteAuthorizedOnce,
       activeWorkflowRunPaths: readSessionActiveWorkflowRunPaths(ctx),
+      planMode: resolveActivePlanGuardState(ctx, env),
     },
   );
 
@@ -456,7 +451,8 @@ function registerGuardGateCommands(
         ctx,
         state,
         env,
-        isReadonlyActive: () => isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env),
+        isReadonlyActive: () =>
+          isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env) || isSessionPlanReadonlyActive(ctx, env),
         syncTokens,
       });
     },
@@ -564,7 +560,9 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
   pi.on("tool_call", (event, ctx) => handleGuardToolCall(pi, event, ctx, state, env));
   pi.on("tool_result", (event, ctx) => {
     if (event.toolCallId && state.blockedToolCallIds.delete(event.toolCallId)) return undefined;
-    if (didToolResultMutateWorkspace(pi, event, ctx.cwd, env)) state.hasMutationThisRun = true;
+    if (didToolResultMutateWorkspace(pi, event, ctx.cwd, env, resolveActivePlanGuardState(ctx, env))) {
+      state.hasMutationThisRun = true;
+    }
     const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
     return applyOptionalPostToolGuards(
       event as unknown as Parameters<typeof applyOptionalPostToolGuards>[0],

@@ -9,7 +9,7 @@ import { resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers
 import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
 import { SessionModelRuntimeCache } from "../../core/subagent/usage-bridge.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
-import { readSessionReadonlyMode } from "../subagent-overrides.js";
+import { isEffectiveSessionReadonly, isSessionPlanReadonlyActive } from "../plan/plan-state.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import { type BtwDrawerSize, type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOverlay } from "./overlay.js";
 import { BtwSuggestionController } from "./suggestion.js";
@@ -188,9 +188,11 @@ function createSideSessionPromise(
   const teaHome = resolveTeaHome(env);
   const readLivePolicy = () => {
     const liveCtx = ctrl.activeCtx ?? ctx;
+    const planActive = isSessionPlanReadonlyActive(liveCtx, env);
     return {
       guardrails: resolveEffectiveConfig(teaHome, liveCtx.cwd, env).effective.guardrails,
-      readonlyModeEnabled: readSessionReadonlyMode(liveCtx),
+      readonlyModeEnabled: isEffectiveSessionReadonly(liveCtx, env),
+      planMode: planActive ? { active: true, allowPlanFileWrite: false, teaHome } : undefined,
       activeWorkflowRunPaths: readSessionActiveWorkflowRunPaths(liveCtx),
     };
   };
@@ -206,6 +208,7 @@ function createSideSessionPromise(
     mode,
     guardrails: initialPolicy.guardrails,
     readonlyModeEnabled: initialPolicy.readonlyModeEnabled,
+    planMode: initialPolicy.planMode,
     resolvePolicy: readLivePolicy,
     model: ctx.model,
     modelRuntime,

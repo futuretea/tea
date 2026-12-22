@@ -1,0 +1,504 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type {
+  BeforeAgentStartEvent,
+  ExtensionAPI,
+  ExtensionContext,
+  ToolCallEvent,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  PlanReviewPanelState,
+  renderPlanReviewPanel,
+  renderPlanSubmitResultLines,
+} from "../../src/core/tui/plan-panel.js";
+import {
+  type FooterThemeAdapter,
+  type FooterThemeColor,
+  measureVisibleWidth,
+  stripAnsi,
+} from "../../src/core/tui-footer.js";
+import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
+import { TeaPlanReviewPanel } from "../../src/extensions/plan/plan-panel-host.js";
+import {
+  PLAN_NOTICE_MESSAGE_TYPE,
+  PLAN_STATE_ENTRY_TYPE,
+  PLAN_STATUS_KEY,
+  isEffectiveSessionReadonly,
+  readSessionPlanState,
+} from "../../src/extensions/plan/plan-state.js";
+import { loadSubagentRuntimeContext, prepareSubagentRequest } from "../../src/extensions/subagent/subagent-request.js";
+import { renderInVirtualTerminal } from "./virtual-terminal.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const COLOR_CODES: Record<FooterThemeColor, string> = {
+  accent: "36",
+  border: "90",
+  borderAccent: "36",
+  borderMuted: "90",
+  success: "32",
+  error: "31",
+  warning: "33",
+  muted: "37",
+  dim: "2",
+  text: "0",
+};
+
+const ANSI_THEME: FooterThemeAdapter = {
+  fg(color, text) {
+    return `\x1b[${COLOR_CODES[color] ?? "37"}m${text}\x1b[0m`;
+  },
+  bold(text) {
+    return `\x1b[1m${text}\x1b[0m`;
+  },
+};
+
+describe("Plan review inline panel state & rendering", () => {
+  it("renders scrollable review/view panels with zero wrapped rows at 60/80/120 cols and sanitizes ANSI/OSC/bidi", async () => {
+    const body = [
+      "# Implementation Plan",
+      "",
+      ...Array.from({ length: 24 }, (_, i) => `- Step ${i + 1}: verify module boundary & invariants cleanly`),
+      "Dirty line \x1b]52;c;YWJj\x07\x1b[31mred\x1b[0m\u202espoof",
+    ].join("\n");
+
+    const state = new PlanReviewPanelState({
+      title: "Plan Review",
+      planPath: "/tmp/tea/plans/plan-1234/plan.md",
+      content: body,
+      mode: "review",
+      revision: 2,
+      summary: "Refactor auth boundary safely",
+    });
+
+    for (const cols of [60, 80, 120]) {
+      const lines = renderPlanReviewPanel(state, cols, ANSI_THEME);
+      expect(lines.length).toBeGreaterThan(4);
+      expect(lines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+      const vt = await renderInVirtualTerminal(lines, { cols, rows: lines.length + 2 });
+      expect(vt.wrappedRows).toEqual([]);
+      const plain = vt.rows.join("\n");
+      expect(plain).toContain("Plan Review");
+      expect(plain).toContain("rev 2");
+      expect(plain).toContain("approve");
+      expect(plain).toContain("revise");
+      expect(plain).not.toContain("YWJj");
+    }
+
+    // Scrolling updates viewport and clamps cleanly
+    expect(state.snapshot.maxScroll).toBeGreaterThan(0);
+    state.handleInput("\x1b[6~"); // PageDown
+    expect(state.snapshot.scrollOffset).toBeGreaterThan(0);
+    state.handleInput("G"); // End -> reaches Dirty line (sanitized)
+    const bottomPlain = renderPlanReviewPanel(state, 90, ANSI_THEME).map(stripAnsi).join("\n");
+    expect(bottomPlain).toContain("Dirty line");
+    expect(bottomPlain).not.toContain("YWJj");
+    expect(bottomPlain).not.toContain("\u202e");
+
+    // Actions in review mode vs view mode
+    expect(state.handleInput("y")).toEqual({ kind: "approve" });
+    expect(state.handleInput("\r")).toEqual({ kind: "approve" });
+    expect(state.handleInput("r")).toEqual({ kind: "revise" });
+    expect(state.handleInput("e")).toEqual({ kind: "export" });
+    expect(state.handleInput("\x1b")).toEqual({ kind: "close" });
+
+    const viewState = new PlanReviewPanelState({
+      title: "Approved Plan",
+      planPath: "/tmp/tea/plans/plan-1234/plan.md",
+      content: "# Done\n",
+      mode: "view",
+      revision: 2,
+    });
+    expect(viewState.handleInput("y")).toBeNull();
+    expect(viewState.handleInput("r")).toBeNull();
+    expect(viewState.handleInput("e")).toEqual({ kind: "export" });
+    expect(viewState.handleInput("q")).toEqual({ kind: "close" });
+
+    // plan_submit result card renders cleanly without overflow
+    const card = renderPlanSubmitResultLines(
+      { planId: "plan-1234", revision: 2, summary: "Refactor auth boundary", lineCount: 27 },
+      "submitted",
+      80,
+      ANSI_THEME,
+      1,
+    );
+    expect(card.every((l) => measureVisibleWidth(l) <= 80)).toBe(true);
+    expect(card.map(stripAnsi).join("\n")).toContain("rev 2");
+  });
+});
+
+interface PlanHarness {
+  handlers: Map<string, Array<(e: unknown, ctx: ExtensionContext) => unknown>>;
+  commands: Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>;
+  tools: Map<string, { execute: (...args: unknown[]) => Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean; details?: unknown }> }>;
+  branchEntries: Array<Record<string, unknown>>;
+  sentUserMessages: Array<{ content: unknown; options?: unknown }>;
+  notifications: Array<{ message: string; level?: string }>;
+  statuses: Map<string, string>;
+  customCalls: Array<{ panel: TeaPlanReviewPanel; options: unknown }>;
+  makeCtx(
+    cwd: string,
+    opts?: {
+      hasUI?: boolean;
+      inputReply?: string | undefined;
+      onCustom?: (panel: TeaPlanReviewPanel, options: unknown, done: (v: unknown) => void) => void;
+    },
+  ): ExtensionContext;
+  emit(eventName: string, event: unknown, ctx: ExtensionContext): Promise<unknown[]>;
+}
+
+function createPlanHarness(env: NodeJS.ProcessEnv): PlanHarness {
+  const handlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => unknown>>();
+  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+  const tools = new Map<
+    string,
+    { execute: (...args: unknown[]) => Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean; details?: unknown }> }
+  >();
+  let branchEntries: Array<Record<string, unknown>> = [];
+  const sentUserMessages: Array<{ content: unknown; options?: unknown }> = [];
+  const notifications: Array<{ message: string; level?: string }> = [];
+  const statuses = new Map<string, string>();
+  const customCalls: Array<{ panel: TeaPlanReviewPanel; options: unknown }> = [];
+
+  const pi = {
+    on(event: string, handler: (e: unknown, ctx: ExtensionContext) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {};
+    },
+    registerCommand(name: string, spec: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+      commands.set(name, spec);
+    },
+    registerTool(tool: { name: string; execute: (...args: unknown[]) => Promise<never> }) {
+      tools.set(tool.name, tool);
+    },
+    registerToolRenderer() {},
+    registerMarkdownTransformer() {},
+    registerEntryRenderer() {},
+    registerMessageRenderer() {},
+    registerShortcut() {},
+    getAllTools: () => [],
+    appendEntry(customType: string, data?: unknown) {
+      branchEntries.push({ type: "custom", customType, data });
+    },
+    sendUserMessage(content: unknown, options?: unknown) {
+      sentUserMessages.push({ content, options });
+    },
+  } as unknown as ExtensionAPI;
+
+  registerTeaBuiltinExtensions(pi, env);
+
+  const harness: PlanHarness = {
+    handlers,
+    commands,
+    tools,
+    get branchEntries() {
+      return branchEntries;
+    },
+    set branchEntries(next) {
+      branchEntries = next;
+    },
+    sentUserMessages,
+    notifications,
+    statuses,
+    customCalls,
+    makeCtx(cwd, opts = {}) {
+      const hasUI = opts.hasUI ?? true;
+      return {
+        cwd,
+        hasUI,
+        mode: hasUI ? "tui" : "print",
+        isIdle: () => true,
+        hasPendingMessages: () => false,
+        sessionManager: {
+          getBranch: () => branchEntries,
+          getEntries: () => branchEntries,
+          buildContextEntries: () => branchEntries,
+        },
+        ui: {
+          notify(message: string, level?: string) {
+            notifications.push({ message, level });
+          },
+          setStatus(key: string, text: string | undefined) {
+            if (text === undefined) statuses.delete(key);
+            else statuses.set(key, text);
+          },
+          setWidget() {},
+          setHeader() {},
+          setFooter() {},
+          setEditorComponent() {},
+          setWorkingMessage() {},
+          async input() {
+            return opts.inputReply;
+          },
+          async custom(factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: unknown) => void) => TeaPlanReviewPanel, options?: unknown) {
+            return await new Promise((resolve) => {
+              const panel = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
+              customCalls.push({ panel, options });
+              opts.onCustom?.(panel, options, resolve);
+            });
+          },
+        },
+      } as unknown as ExtensionContext;
+    },
+    async emit(eventName, event, ctx) {
+      const out: unknown[] = [];
+      for (const h of handlers.get(eventName) ?? []) {
+        out.push(await h(event, ctx));
+      }
+      return out;
+    },
+  };
+  return harness;
+}
+
+describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache stability", () => {
+  it("runs full planning -> submit -> revise -> submit -> approve -> executing flow without mutating systemPrompt", async () => {
+    const teaHome = makeTempDir("tea-plan-life-home-");
+    const repo = makeTempDir("tea-plan-life-repo-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const h = createPlanHarness(env);
+
+    let panelAction: "r" | "y" = "r";
+    const ctx = h.makeCtx(repo, {
+      hasUI: true,
+      inputReply: "Add rollback steps",
+      onCustom: (panel) => {
+        panel.handleInput(panelAction);
+      },
+    });
+    await h.emit("session_start", { type: "session_start" }, ctx);
+
+    // 1. Enter Plan Mode via /plan <prompt>
+    await h.commands.get("plan")!.handler("design auth boundary", ctx);
+    const planningState = readSessionPlanState(ctx);
+    expect(planningState.phase).toBe("planning");
+    expect(planningState.planId).toBeTruthy();
+    expect(h.statuses.get(PLAN_STATUS_KEY)).toBe("[PLAN]");
+    expect(h.sentUserMessages.at(-1)?.content).toBe("design auth boundary");
+
+    // 2. before_agent_start emits append-only tail notice once and NEVER returns systemPrompt
+    const makeBas = (messageType: "user" | "custom", prompt: string) =>
+      ({
+        type: "before_agent_start",
+        messageType,
+        prompt,
+        systemPrompt: "BASE",
+        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [] },
+      }) as unknown as BeforeAgentStartEvent;
+
+    const bas1 = (await h.emit("before_agent_start", makeBas("user", "design auth boundary"), ctx)).filter(Boolean) as Array<{
+      systemPrompt?: unknown;
+      message?: { customType?: string; display?: boolean; content?: string; details?: unknown };
+    }>;
+    expect(bas1.every((r) => r.systemPrompt === undefined)).toBe(true);
+    const planMsg1 = bas1.find((r) => r.message?.customType === PLAN_NOTICE_MESSAGE_TYPE)?.message;
+    expect(planMsg1?.display).toBe(false);
+    expect(planMsg1?.content).toContain(planningState.planId!);
+    h.branchEntries.push({ type: "custom_message", customType: PLAN_NOTICE_MESSAGE_TYPE, details: planMsg1?.details });
+
+    // Consecutive turn in same planning phase does not duplicate notice
+    const bas2 = (await h.emit("before_agent_start", makeBas("user", "continue"), ctx)).filter(Boolean) as Array<{
+      message?: { customType?: string };
+    }>;
+    expect(bas2.some((r) => r.message?.customType === PLAN_NOTICE_MESSAGE_TYPE)).toBe(false);
+
+    // 3. Repo write is blocked; managed plan.md write is allowed
+    const repoBlock = (await h.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "w-repo", toolName: "write", input: { path: "src/auth.ts", content: "x" } } as ToolCallEvent,
+      ctx,
+    )).find(Boolean) as { block?: boolean; terminate?: boolean; reason?: string };
+    expect(repoBlock?.block).toBe(true);
+    expect(repoBlock?.terminate).toBe(true);
+    expect(repoBlock?.reason).toContain("[guard-plan-readonly]");
+
+    const planPath = join(teaHome, "plans", planningState.planId!, "plan.md");
+    const planAllow = (await h.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "w-plan", toolName: "write", input: { path: planPath, content: "# Plan v1\n" } } as ToolCallEvent,
+      ctx,
+    )).find(Boolean);
+    expect(planAllow).toBeUndefined();
+    writeFileSync(planPath, "# Auth Plan v1\n\n- Step 1\n", "utf8");
+
+    // 4. plan_submit transitions to reviewing; messageType="custom" does NOT revert reviewing->planning
+    const sub1 = await h.tools.get("plan_submit")!.execute("call-1", { summary: "Auth v1" }, undefined, undefined, ctx);
+    expect(sub1.isError).toBeUndefined();
+    expect(readSessionPlanState(ctx).phase).toBe("reviewing");
+    expect(h.statuses.get(PLAN_STATUS_KEY)).toBe("[PLAN:REVIEW]");
+
+    await h.emit("before_agent_start", makeBas("custom", "bg subagent finished"), ctx);
+    expect(readSessionPlanState(ctx).phase).toBe("reviewing");
+
+    // In reviewing phase even plan.md write is blocked
+    const reviewingBlock = (await h.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "w-plan-rev", toolName: "write", input: { path: planPath, content: "x" } } as ToolCallEvent,
+      ctx,
+    )).find(Boolean) as { block?: boolean; reason?: string };
+    expect(reviewingBlock?.block).toBe(true);
+    expect(reviewingBlock?.reason).toContain("[guard-plan-readonly]");
+
+    // 5. agent_settled opens inline TeaPlanReviewPanel -> press 'r' -> revises back to planning
+    panelAction = "r";
+    await h.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx);
+    expect(h.customCalls).toHaveLength(1);
+    expect(h.customCalls[0]!.panel).toBeInstanceOf(TeaPlanReviewPanel);
+    expect(h.customCalls[0]!.panel.capturesViewportInput).toBe(true);
+    expect((h.customCalls[0]!.options as { overlay?: unknown; blocked?: { kind?: string } })?.overlay).toBeUndefined();
+    expect((h.customCalls[0]!.options as { blocked?: { kind?: string } })?.blocked?.kind).toBe("question");
+    expect(readSessionPlanState(ctx).phase).toBe("planning");
+    expect(h.sentUserMessages.at(-1)?.content).toBe("Add rollback steps");
+
+    // 6. Submit v2 and approve via 'y' -> executing unlocks repo writes & injects approved plan snapshot
+    writeFileSync(planPath, "# Auth Plan v2\n\n- Step 1\n- Rollback step\n", "utf8");
+    await h.tools.get("plan_submit")!.execute("call-2", { summary: "Auth v2" }, undefined, undefined, ctx);
+    panelAction = "y";
+    await h.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx);
+    expect(readSessionPlanState(ctx).phase).toBe("executing");
+    expect(h.statuses.get(PLAN_STATUS_KEY)).toBeUndefined();
+
+    const basExec = (await h.emit("before_agent_start", makeBas("user", "proceed"), ctx)).filter(Boolean) as Array<{
+      message?: { customType?: string; content?: string };
+    }>;
+    const execNotice = basExec.find((r) => r.message?.customType === PLAN_NOTICE_MESSAGE_TYPE)?.message;
+    expect(execNotice?.content).toContain("Rollback step");
+
+    const repoUnlock = (await h.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "w-repo-ok", toolName: "write", input: { path: "src/auth.ts", content: "ok" } } as ToolCallEvent,
+      ctx,
+    )).find(Boolean);
+    expect(repoUnlock).toBeUndefined();
+  });
+
+  it("restores branch phase on session_tree, honors bundledExtensions.plan=false, enforces export guardrails, and cancels stale panels", async () => {
+    const teaHome = makeTempDir("tea-plan-edge-home-");
+    const repo = makeTempDir("tea-plan-edge-repo-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const h = createPlanHarness(env);
+
+    // 1. Branch switch restores exact phase
+    let pendingDone: ((v: unknown) => void) | null = null;
+    const ctx = h.makeCtx(repo, {
+      hasUI: true,
+      inputReply: "docs/exported-plan.md",
+      onCustom: (_panel, _opts, done) => {
+        pendingDone = done;
+      },
+    });
+    await h.emit("session_start", { type: "session_start" }, ctx);
+    await h.commands.get("plan")!.handler("start", ctx);
+    const planBranch = [...h.branchEntries];
+    const planId = readSessionPlanState(ctx).planId!;
+    const planPath = join(teaHome, "plans", planId, "plan.md");
+    writeFileSync(planPath, "# Exportable Plan\n", "utf8");
+
+    // Switch to idle branch -> writes unlocked
+    h.branchEntries = [];
+    await h.emit("session_tree", { type: "session_tree" }, ctx);
+    expect(readSessionPlanState(ctx).phase).toBe("idle");
+    expect(isEffectiveSessionReadonly(ctx, env)).toBe(false);
+
+    // Switch back to planning branch -> read-only restored
+    h.branchEntries = [...planBranch];
+    await h.emit("session_tree", { type: "session_tree" }, ctx);
+    expect(readSessionPlanState(ctx).phase).toBe("planning");
+    expect(isEffectiveSessionReadonly(ctx, env)).toBe(true);
+
+    // 2. /plan export enforces /readonly, protectedPaths, symlink refusal, and atomic write
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ guardrails: { protectedPaths: [".env"] } }),
+      "utf8",
+    );
+    await h.commands.get("readonly")!.handler("on", ctx);
+    await h.commands.get("plan")!.handler("export docs/plan.md", ctx);
+    expect(h.notifications.at(-1)?.message).toContain("[guard-readonly]");
+    await h.commands.get("readonly")!.handler("off", ctx);
+
+    await h.commands.get("plan")!.handler("export .env", ctx);
+    expect(existsSync(join(repo, ".env"))).toBe(false);
+
+    const linkDest = join(repo, "plan-link.md");
+    symlinkSync(join(repo, "target.md"), linkDest);
+    await h.commands.get("plan")!.handler(`export ${linkDest}`, ctx);
+    expect(h.notifications.at(-1)?.message).toContain("symlink");
+
+    // Prompted export (no explicit path) succeeds
+    await h.commands.get("plan")!.handler("export", ctx);
+    expect(readFileSync(join(repo, "docs/exported-plan.md"), "utf8")).toBe("# Exportable Plan\n");
+
+    // 3. Stale panel epoch cancellation: session_tree while panel open ignores late approve
+    await h.tools.get("plan_submit")!.execute("call-stale", { summary: "Stale test" }, undefined, undefined, ctx);
+    const reviewEntries = [...h.branchEntries];
+    const settledPromise = h.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx);
+    await Promise.resolve();
+    expect(pendingDone).not.toBeNull();
+    // Simulate branch switch while panel is open -> forces close & increments sessionEpoch
+    h.branchEntries = [...reviewEntries];
+    await h.emit("session_tree", { type: "session_tree" }, ctx);
+    pendingDone?.({ kind: "approve" });
+    await settledPromise;
+    expect(readSessionPlanState(ctx).phase).toBe("reviewing");
+
+    // 4. prepareSubagentRequest propagates strict planMode (allowPlanFileWrite: false) while planning/reviewing
+    const runtimeCtx = loadSubagentRuntimeContext(repo, env);
+    const subReq = prepareSubagentRequest({
+      task: { prompt: "audit code" },
+      mode: "configured",
+      teaHome: runtimeCtx.teaHome,
+      effective: runtimeCtx.effective,
+      mounted: runtimeCtx.mounted,
+      readonlyModeEnabled: true,
+      ctx,
+    });
+    expect(subReq.ok).toBe(true);
+    if (subReq.ok) {
+      expect(subReq.request.planMode).toEqual({ active: true, allowPlanFileWrite: false, teaHome });
+    }
+
+    // 5. /plan start <prompt> strips leading 'start'; extra args on zero-arg subcommand warn without starting a plan
+    await h.commands.get("plan")!.handler("exit extra", ctx);
+    expect(readSessionPlanState(ctx).phase).toBe("reviewing");
+    expect(h.notifications.at(-1)?.message).toContain("Usage: /plan exit");
+
+    await h.commands.get("plan")!.handler("start design api", ctx);
+    expect(readSessionPlanState(ctx).phase).toBe("planning");
+    expect(h.sentUserMessages.at(-1)?.content).toBe("design api");
+
+    // 6. bundledExtensions.plan: false disables /plan, plan_submit, and plan readonly even on a branch with tea-plan-state
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ bundledExtensions: { plan: false } }),
+      "utf8",
+    );
+    const disabledSubmit = await h.tools.get("plan_submit")!.execute("call-dis", {}, undefined, undefined, ctx);
+    expect(disabledSubmit.isError).toBe(true);
+    expect(isEffectiveSessionReadonly(ctx, env)).toBe(false);
+    const disabledWrite = (await h.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "w-dis", toolName: "write", input: { path: "src/ok.ts", content: "ok" } } as ToolCallEvent,
+      ctx,
+    )).find(Boolean);
+    expect(disabledWrite).toBeUndefined();
+    expect(h.branchEntries.some((e) => e.customType === PLAN_STATE_ENTRY_TYPE)).toBe(true);
+  });
+});

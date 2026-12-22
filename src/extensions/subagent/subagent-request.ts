@@ -21,6 +21,7 @@ import {
   HARD_MAX_SUBAGENT_TIMEOUT_MS,
   type SubagentRequest,
 } from "../../core/subagent-policy.js";
+import { readSessionPlanState } from "../plan/plan-state.js";
 import {
   readSessionSubagentOverrides,
   resolveEffectiveSubagentEffort,
@@ -158,6 +159,12 @@ export function prepareSubagentRequest(args: {
     parentThinkingLevel: args.ctx.thinkingLevel,
   });
 
+  const planPhase = args.effective.bundledExtensions.plan !== false ? readSessionPlanState(args.ctx).phase : "idle";
+  const planMode =
+    planPhase === "planning" || planPhase === "reviewing"
+      ? { active: true, allowPlanFileWrite: false, teaHome: args.teaHome }
+      : undefined;
+
   return {
     ok: true,
     skipped,
@@ -171,6 +178,7 @@ export function prepareSubagentRequest(args: {
       grantedSkills: granted,
       guardrails: args.effective.guardrails,
       readonlyModeEnabled: args.mode === "parallel-readonly" ? true : args.readonlyModeEnabled,
+      planMode,
       activeWorkflowRunPaths: readSessionActiveWorkflowRunPaths(args.ctx),
       maxTurns: clampOptionalCeiling(args.task.maxTurns, card?.maxTurns),
       timeoutMs: clampOptionalCeiling(args.task.timeoutMs, card?.timeoutMs),

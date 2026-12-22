@@ -84,30 +84,34 @@ function readQuotedPiece(segment: string, start: number, quote: "'" | '"' | "$'"
   return { text: out, nextIdx: segment[j] === endQuote ? j + 1 : j };
 }
 
+function readRedirSubPiece(segment: string, j: number): { text: string; nextIdx: number } | null {
+  const ch = segment[j] ?? "";
+  if (ch === "$" && segment[j + 1] === "'") {
+    const piece = readQuotedPiece(segment, j, "$'");
+    return { text: segment.slice(j, piece.nextIdx), nextIdx: piece.nextIdx };
+  }
+  if (ch === "$" && segment[j + 1] === "(") {
+    const sub = consumeBalancedParenSubshell(segment, j, 2);
+    return { text: sub.raw, nextIdx: sub.end + 1 };
+  }
+  if (ch === "`") {
+    const sub = consumeBacktickSubshell(segment, j, false);
+    return sub ? { text: sub.raw, nextIdx: sub.end + 1 } : { text: segment.slice(j), nextIdx: segment.length };
+  }
+  if (ch === "'" || ch === '"') return readQuotedPiece(segment, j, ch);
+  if (ch === "\\" && j + 1 < segment.length) return { text: segment[j + 1] ?? "", nextIdx: j + 2 };
+  return null;
+}
+
 function readRedirToken(segment: string, start: number): { target: string; nextIdx: number } {
   let j = start;
   while (j < segment.length && (segment[j] === " " || segment[j] === "\t")) j += 1;
   let out = "";
   while (j < segment.length) {
+    const piece = readRedirSubPiece(segment, j);
+    if (piece) { out += piece.text; j = piece.nextIdx; continue; }
     const ch = segment[j] ?? "";
-    if (ch === "$" && segment[j + 1] === "'") {
-      const piece = readQuotedPiece(segment, j, "$'");
-      out += piece.text;
-      j = piece.nextIdx;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      const piece = readQuotedPiece(segment, j, ch);
-      out += piece.text;
-      j = piece.nextIdx;
-      continue;
-    }
-    if (ch === "\\" && j + 1 < segment.length) {
-      out += segment[j + 1] ?? "";
-      j += 2;
-      continue;
-    }
-    if (/[\s`;&|<>()]/.test(ch)) break;
+    if (/[\s;&|<>()]/.test(ch)) break;
     out += ch;
     j += 1;
   }
@@ -185,7 +189,7 @@ export function extractRedirectionTargets(segment: string): string[] {
     const afterOp = consumeRedirOperator(scannable, i);
     if (afterOp === null) { i += 1; continue; }
     const { target, nextIdx } = readRedirToken(scannable, afterOp);
-    if (target && !target.startsWith("&")) targets.push(target);
+    targets.push(target || "<unresolved-redirection>");
     i = Math.max(i, nextIdx - 1);
   }
   return targets;

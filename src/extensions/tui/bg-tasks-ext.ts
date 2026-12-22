@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import { createPlanRedirMatcher } from "../../core/guard/plan-guard.js";
 import {
   detectGitWriteSubcommand,
   evaluateToolCallGuardrail,
@@ -24,6 +25,7 @@ import {
   renderBgResultLines,
 } from "../../core/tui/bg-tasks-panel.js";
 import { evaluateWorkflowStateGuard } from "../../core/workflow/run-guard.js";
+import { resolveActivePlanGuardState } from "../plan/plan-state.js";
 import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import { type BgTasksPanelTui, TeaBgTasksPanel, openBgTasksPanel } from "./bg-tasks-panel-host.js";
@@ -50,6 +52,18 @@ const BgTaskParameters = Type.Object({
   tail: Type.Optional(Type.Number({ description: "Number of recent log lines to return for logs (default 80)." })),
 });
 
+function isBgCommandMutating(
+  trimmed: string,
+  planMode: ReturnType<typeof resolveActivePlanGuardState>,
+  blockedRoots: readonly string[],
+): boolean {
+  if (!planMode?.active) return isShellMutatingCommand(trimmed);
+  return isShellMutatingCommand(trimmed, 0, {
+    isAllowedRedirTarget: createPlanRedirMatcher(planMode, blockedRoots),
+    strictFailClosedShell: true,
+  });
+}
+
 function validateBgStartCommand(
   command: string,
   rawCwd: string | undefined,
@@ -75,19 +89,20 @@ function validateBgStartCommand(
 
   const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
   const readonlyModeEnabled = readSessionReadonlyMode(ctx);
+  const planMode = resolveActivePlanGuardState(ctx, env);
   const activeWorkflowRunPaths = readSessionActiveWorkflowRunPaths(ctx).map((p) =>
     isAbsolute(p) ? resolve(p) : resolve(ctx.cwd, p),
   );
   const decision = evaluateToolCallGuardrail(
     { toolName: "bash", input: { command: trimmed }, cwd: targetCwd, policyBaseCwd: ctx.cwd },
     effective.guardrails,
-    { readonlyModeEnabled, gitWriteAuthorizedOnce: false, activeWorkflowRunPaths },
+    { readonlyModeEnabled, gitWriteAuthorizedOnce: false, activeWorkflowRunPaths, planMode },
   );
   if (decision.action === "block") {
     return { ok: false, reason: decision.reason, hardTerminate: true };
   }
 
-  const mutated = isShellMutatingCommand(trimmed);
+  const mutated = isBgCommandMutating(trimmed, planMode, [targetCwd, ctx.cwd]);
   if (mutated && targetCwd !== ctx.cwd) {
     const protectedPaths = effective.guardrails.protectedPaths ?? [];
     const hit =

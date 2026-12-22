@@ -72,7 +72,6 @@
     "@futuretea/tea-mcp": "0.1.3",
     "@futuretea/tea-workflow": "0.3.2",
     "@narumitw/pi-goal": "0.55.13",
-    "@narumitw/pi-plan-mode": "0.66.0",
     "minimatch": "^11.0.9",
     "proper-lockfile": "^4.1.2",
     "typebox": "^1.3.27"
