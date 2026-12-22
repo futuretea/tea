@@ -309,14 +309,14 @@ export class TeaPromptEditor extends CustomEditor {
     }
     if (this.tryHandleEmptySuggestionKey(data, insidePaste)) return;
     if (this.tryHandleDoubleEscapeRewind(data, insidePaste)) return;
+    const beforeText = this.getText();
     super.handleInput(data);
-    this.tryTriggerMidMessageSkillAutocomplete(data, insidePaste);
+    this.tryTriggerMidMessageSkillAutocomplete(beforeText, insidePaste);
     this.onDraftChange?.(this.getText());
   }
 
-  private tryTriggerMidMessageSkillAutocomplete(data: string, insidePaste: boolean): void {
-    if (insidePaste || !data || data.startsWith("\x1b") || this.isShowingAutocomplete()) return;
-    if (data.length === 1 && data.charCodeAt(0) < 0x20) return;
+  private tryTriggerMidMessageSkillAutocomplete(beforeText: string, insidePaste: boolean): void {
+    if (insidePaste || this.isShowingAutocomplete() || this.getText() === beforeText) return;
     const { line, col } = this.getCursor();
     if (!extractSkillAutocompletePrefix(this.getLines()[line] ?? "", col)) return;
     (this as unknown as { tryTriggerAutocomplete?: () => void }).tryTriggerAutocomplete?.();

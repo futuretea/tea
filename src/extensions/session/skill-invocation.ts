@@ -57,6 +57,7 @@ export interface SkillInvocationDetails {
 }
 
 const PRE_SKILL_PATH_CHAR_RE = /[A-Za-z0-9._~:/\\\-?&=+#%]/;
+const SKILL_AUTOCOMPLETE_PREFIX_RE = /(\/(?:skill(?:s)?:[^\s/]*|sk(?:i(?:l(?:l(?:s)?)?)?)?))$/i;
 const SKILL_TOKEN_BODY_RE = /^(?:[A-Za-z0-9._:@-]+|[^\s,，。;；!！?？)）\]】、"'`<>\/]+)/;
 const SKILL_TRAILING_PUNCT_RE = /[.:：]+$/;
 const SKILL_OPEN_HEADER_RE = /^<skill name="([^"]+)" location="[^"]+">\n/;
@@ -442,14 +443,21 @@ export function registerSkillInvocationRenderer(
 export function extractSkillAutocompletePrefix(
   line: string,
   cursorCol: number,
-): { readonly prefix: string; readonly start: number } | null {
+): { readonly prefix: string; readonly start: number; readonly needle: string } | null {
   const before = line.slice(0, cursorCol);
-  const match = /(\/skill:[^\s/]*)$/.exec(before);
+  const match = SKILL_AUTOCOMPLETE_PREFIX_RE.exec(before);
   if (!match?.[1]) return null;
-  const start = cursorCol - match[1].length;
+  const prefix = match[1];
+  const start = cursorCol - prefix.length;
   const prev = start > 0 ? before[start - 1] ?? "" : "";
   if (prev && PRE_SKILL_PATH_CHAR_RE.test(prev)) return null;
-  return { prefix: match[1], start };
+  const colonIdx = prefix.indexOf(":");
+  const needle = colonIdx >= 0 ? prefix.slice(colonIdx + 1) : "";
+  return { prefix, start, needle };
+}
+
+function isSkillAutocompletePrefix(prefix: string): boolean {
+  return SKILL_AUTOCOMPLETE_PREFIX_RE.test(prefix);
 }
 
 function buildSkillAutocompleteItems(pi: ExtensionAPI, needle: string): AutocompleteItem[] {
@@ -481,7 +489,9 @@ function applySkillAutocompleteCompletion(
 ): { lines: string[]; cursorLine: number; cursorCol: number } {
   const line = lines[cursorLine] ?? "";
   const start = Math.max(0, cursorCol - prefix.length);
-  const nextLine = `${line.slice(0, start)}${item.value} ${line.slice(cursorCol)}`;
+  const suffix = line.slice(cursorCol);
+  const spacer = suffix.startsWith(" ") ? "" : " ";
+  const nextLine = `${line.slice(0, start)}${item.value}${spacer}${suffix}`;
   const nextLines = [...lines];
   nextLines[cursorLine] = nextLine;
   return { lines: nextLines, cursorLine, cursorCol: start + item.value.length + 1 };
@@ -494,14 +504,16 @@ function wrapSkillAutocompleteProvider(pi: ExtensionAPI, base: AutocompleteProvi
     triggerCharacters: base.triggerCharacters,
     async getSuggestions(lines, cursorLine, cursorCol, options): Promise<AutocompleteSuggestions | null> {
       const hit = extractSkillAutocompletePrefix(lines[cursorLine] ?? "", cursorCol);
-      const baseRes = await base.getSuggestions(lines, cursorLine, cursorCol, options);
-      if (!hit) return baseRes;
-      if (cursorLine === 0 && hit.start === 0 && baseRes && baseRes.items.length > 0) return baseRes;
-      const items = buildSkillAutocompleteItems(pi, hit.prefix.slice(7));
-      return items.length > 0 ? { prefix: hit.prefix, items } : baseRes;
+      if (!hit) return base.getSuggestions(lines, cursorLine, cursorCol, options);
+      if (cursorLine === 0 && hit.start === 0) {
+        const baseRes = await base.getSuggestions(lines, cursorLine, cursorCol, options);
+        if (baseRes && baseRes.items.length > 0) return baseRes;
+      }
+      const items = buildSkillAutocompleteItems(pi, hit.needle);
+      return items.length > 0 ? { prefix: hit.prefix, items } : base.getSuggestions(lines, cursorLine, cursorCol, options);
     },
     applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-      if (prefix.startsWith("/skill:") && item.value.startsWith("/skill:")) {
+      if (isSkillAutocompletePrefix(prefix) && item.value.startsWith("/skill:")) {
         return applySkillAutocompleteCompletion(lines, cursorLine, cursorCol, item, prefix);
       }
       return base.applyCompletion(lines, cursorLine, cursorCol, item, prefix);

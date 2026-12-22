@@ -737,15 +737,31 @@ it("supports multiple skills and arbitrary-position /skill: mentions across TUI,
     () => undefined,
   );
   editor.setAutocompleteProvider(wrappedProvider as never);
-  for (const ch of "请用 /skill:de") editor.handleInput(ch);
+  // Triggers mid-message as soon as "/sk", "/skill", or "/skills" is typed (even before typing ":")
+  for (const ch of "请用 /skills") editor.handleInput(ch);
   await new Promise((r) => setTimeout(r, 20));
   expect(editor.isShowingAutocomplete()).toBe(true);
+  const skillsSug = await wrappedProvider!.getSuggestions(["请用 /skills 帮我看看"], 0, 10, {});
+  expect(skillsSug?.items.map((i) => i.value)).toEqual(["/skill:debug", "/skill:tdd"]);
+  const appliedMid = wrappedProvider!.applyCompletion(["请用 /skills 帮我看看"], 0, 10, skillsSug!.items[0]!, skillsSug!.prefix);
+  expect(appliedMid.lines[0]).toBe("请用 /skill:debug 帮我看看");
+
+  // Also works right after Chinese text without space, and with Kitty CSI-u ":" (\x1b[58;2u), while never matching paths like /src
+  editor.setText("");
+  for (const ch of ["请", "用", "/", "s", "k", "i", "l", "l", "\x1b[58;2u", "d"]) editor.handleInput(ch);
+  await new Promise((r) => setTimeout(r, 20));
+  expect(editor.isShowingAutocomplete()).toBe(true);
+  expect(await wrappedProvider!.getSuggestions(["查看 /src/app.ts"], 0, 7, {})).toBeNull();
+
+  // Leading "/skills" also resolves skills when base provider returns no slash matches
+  const leadingSkillsSug = await wrappedProvider!.getSuggestions(["/skills"], 0, 7, {});
+  expect(leadingSkillsSug?.items.map((i) => i.value)).toEqual(["/skill:debug", "/skill:tdd"]);
 
   // Multiline cursorLine > 0 Tab completion triggers via shouldTriggerFileCompletion override
-  expect(wrappedProvider!.shouldTriggerFileCompletion!(["第一行", "/skill:td"], 1, 9)).toBe(true);
-  const multiSug = await wrappedProvider!.getSuggestions(["第一行", "/skill:td"], 1, 9, {});
+  expect(wrappedProvider!.shouldTriggerFileCompletion!(["第一行", "/skills"], 1, 7)).toBe(true);
+  const multiSug = await wrappedProvider!.getSuggestions(["第一行", "/skills:td"], 1, 10, {});
   expect(multiSug?.items.map((i) => i.value)).toEqual(["/skill:tdd"]);
-  const applied = wrappedProvider!.applyCompletion(["第一行", "/skill:td"], 1, 9, multiSug!.items[0]!, multiSug!.prefix);
+  const applied = wrappedProvider!.applyCompletion(["第一行", "/skills:td"], 1, 10, multiSug!.items[0]!, multiSug!.prefix);
   expect(applied.lines[1]).toBe("/skill:tdd ");
 });
 
