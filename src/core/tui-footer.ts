@@ -237,9 +237,13 @@ function computeCacheHitRate(usage: unknown): number | undefined {
   return denom > 0 ? (cacheRead / denom) * 100 : undefined;
 }
 
-export function extractSessionUsageTotals(entries: ReadonlyArray<unknown>): FooterUsageTotals {
-  const totals: FooterUsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
-  for (const raw of entries) {
+export function accumulateSessionUsageEntries(
+  totals: FooterUsageTotals,
+  entries: ReadonlyArray<unknown>,
+  startIndex = 0,
+): FooterUsageTotals {
+  for (let i = Math.max(0, startIndex); i < entries.length; i += 1) {
+    const raw = entries[i];
     if (!raw || typeof raw !== "object") continue;
     const entry = raw as { type?: unknown; usage?: unknown; message?: { role?: unknown; usage?: unknown } };
     if (entry.type === "usage" || entry.type === "branch_summary" || entry.type === "compaction") {
@@ -253,6 +257,10 @@ export function extractSessionUsageTotals(entries: ReadonlyArray<unknown>): Foot
     }
   }
   return totals;
+}
+
+export function extractSessionUsageTotals(entries: ReadonlyArray<unknown>): FooterUsageTotals {
+  return accumulateSessionUsageEntries({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }, entries, 0);
 }
 
 const CONTEXT_BAR_PARTIALS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"] as const;

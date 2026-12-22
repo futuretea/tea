@@ -409,29 +409,77 @@ export function formatTurnTimingLines(
   return row2 ? [row1, row2] : [row1];
 }
 
-export function wrapPlainLineToWidth(line: string, maxWidth: number, preserveSpaces = false): string[] {
-  if (maxWidth <= 1 || visibleWidth(line) <= maxWidth) return [line];
+const PRINTABLE_ASCII_RE = /^[\x20-\x7e]*$/;
+
+function wrapAsciiLineLinear(line: string, maxWidth: number, preserveSpaces: boolean): string[] {
+  if (line.length <= maxWidth) return [line];
   const out: string[] = [];
-  let rest = line;
-  while (rest) {
-    let width = 0;
-    let fit = 0;
-    let lastSpace = 0;
-    for (const ch of rest) {
-      width += visibleWidth(ch);
-      if (width > maxWidth) break;
-      fit += ch.length;
-      if (ch === " " || ch === "\t") lastSpace = fit;
-    }
-    if (fit === rest.length) {
-      out.push(rest);
+  let pos = 0;
+  const len = line.length;
+  while (pos < len) {
+    if (len - pos <= maxWidth) {
+      out.push(line.slice(pos));
       break;
     }
-    const split = preserveSpaces ? fit : lastSpace || fit;
-    const part = rest.slice(0, split);
+    let split = pos + maxWidth;
+    if (!preserveSpaces) {
+      let lastSpace = -1;
+      for (let i = split - 1; i >= pos; i -= 1) {
+        if (line.charCodeAt(i) === 32) { lastSpace = i + 1; break; }
+      }
+      if (lastSpace > pos) split = lastSpace;
+    }
+    const part = line.slice(pos, split);
     out.push(preserveSpaces ? part : part.trimEnd());
-    rest = rest.slice(split);
-    if (!preserveSpaces) rest = rest.replace(/^[ \t]+/, "");
+    pos = split;
+    if (!preserveSpaces) {
+      while (pos < len && line.charCodeAt(pos) === 32) pos += 1;
+    }
+  }
+  return out;
+}
+
+function findUnicodeWrapBreak(line: string, pos: number, maxWidth: number): { fit: number; lastSpace: number } {
+  const len = line.length;
+  let width = 0;
+  let fit = pos;
+  let lastSpace = pos;
+  while (fit < len) {
+    const cp = line.codePointAt(fit)!;
+    const chLen = cp > 0xffff ? 2 : 1;
+    const cw = cp >= 0x20 && cp <= 0x7e ? 1 : visibleWidth(line.slice(fit, fit + chLen));
+    if (width + cw > maxWidth) {
+      if (fit === pos) fit += chLen;
+      break;
+    }
+    width += cw;
+    fit += chLen;
+    if (cp === 32 || cp === 9) lastSpace = fit;
+  }
+  return { fit, lastSpace };
+}
+
+export function wrapPlainLineToWidth(line: string, maxWidth: number, preserveSpaces = false): string[] {
+  const limit = Math.floor(maxWidth);
+  if (!Number.isFinite(limit) || limit <= 1) return [line];
+  if (PRINTABLE_ASCII_RE.test(line)) return wrapAsciiLineLinear(line, limit, preserveSpaces);
+  if (visibleWidth(line) <= limit) return [line];
+  const out: string[] = [];
+  let pos = 0;
+  const len = line.length;
+  while (pos < len) {
+    const { fit, lastSpace } = findUnicodeWrapBreak(line, pos, limit);
+    if (fit === len) {
+      out.push(line.slice(pos));
+      break;
+    }
+    const split = !preserveSpaces && lastSpace > pos ? lastSpace : fit;
+    const part = line.slice(pos, split);
+    out.push(preserveSpaces ? part : part.trimEnd());
+    pos = split;
+    if (!preserveSpaces) {
+      while (pos < len && (line.charCodeAt(pos) === 32 || line.charCodeAt(pos) === 9)) pos += 1;
+    }
   }
   return out;
 }

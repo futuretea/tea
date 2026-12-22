@@ -9,6 +9,7 @@ import {
   sanitizeCardText,
 } from "../../src/core/tui/tool-codeblock-render.js";
 import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
+import { ToolTimelineGroupTracker } from "../../src/extensions/tool-timeline-group.js";
 import { HIDDEN_THINKING_LABEL, formatExpandedThinkingMarkdown } from "../../src/extensions/tui/thinking-preview.js";
 import { ToolCodeBlockController } from "../../src/extensions/tui/tool-codeblock-host.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
@@ -464,5 +465,201 @@ describe("tech-blog tool code-block cards & thinking blockquote rendering", () =
       }
       expect(narrowSkill[0]).not.toContain("\n");
     }
+  });
+
+  it("caches ToolCodeBlockController frames and invalidates on width, state, hasResult, diffStats, copy flash, and invalidate()", async () => {
+    vi.useFakeTimers();
+    try {
+      const copied: string[] = [];
+      const controller = new ToolCodeBlockController((text) => {
+        copied.push(text);
+      });
+      const state: Record<string, unknown> = {};
+      const ctx = {
+        toolCallId: "tc-cache-1",
+        args: { command: "echo cached" },
+        state,
+        cwd: "/repo",
+        isPartial: true,
+        expanded: false,
+        isError: false,
+        durationMs: undefined as number | undefined,
+        outputPad: 1,
+        invalidate: vi.fn(),
+      };
+      const callComp = controller.buildCallComponent("bash", ctx.args, ANSI_THEME, ctx);
+
+      // Same-width cache hit before result arrives (hasResult === false, isPartial === true)
+      const callBeforeResult = callComp.render(80);
+      expect(callComp.render(80)).toBe(callBeforeResult);
+      expect(stripAnsi(callBeforeResult.join("\n"))).toContain("running");
+      expect(stripAnsi(callBeforeResult.at(-1) ?? "")).toContain("╰");
+
+      // Width change + explicit invalidate() must produce a new array vs callAt60
+      const callAt60 = callComp.render(60);
+      expect(callAt60).not.toBe(callBeforeResult);
+      expect(callComp.render(60)).toBe(callAt60);
+      callComp.invalidate();
+      const callAt60AfterInv = callComp.render(60);
+      expect(callAt60AfterInv).not.toBe(callAt60);
+
+      // Mutating ctx state (isPartial, durationMs, outputPad) invalidates at the same width
+      ctx.isPartial = false;
+      ctx.durationMs = 42;
+      const callAfterDone = callComp.render(60);
+      expect(callAfterDone).not.toBe(callAt60AfterInv);
+      expect(stripAnsi(callAfterDone.join("\n"))).not.toContain("running");
+
+      ctx.outputPad = 2;
+      const callAfterPad = callComp.render(60);
+      expect(callAfterPad).not.toBe(callAfterDone);
+
+      // buildResultComponent flips shared.hasResult = true & sets diffStats -> callComp must re-render at same width
+      const resComp = controller.buildResultComponent(
+        "bash",
+        { content: [{ type: "text", text: "ok" }] },
+        { expanded: false, isPartial: false },
+        ANSI_THEME,
+        ctx,
+        { added: 3, removed: 1 },
+      );
+      const callWithResult = callComp.render(60);
+      expect(callWithResult).not.toBe(callAfterPad);
+      expect(stripAnsi(callWithResult.at(-1) ?? "")).not.toContain("╰");
+
+      // Copy-flash mouse click flips copied: false -> true -> false on timer expiry
+      const headerPlain = stripAnsi(callWithResult[0] ?? "");
+      const copyIdx = headerPlain.indexOf("[copy]");
+      expect(copyIdx).toBeGreaterThan(0);
+      expect(callComp.handleMouse?.({ type: "click", button: "left", x: copyIdx + 1, y: 0 })).toEqual({ handled: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(copied).toEqual(["echo cached"]);
+      const callCopied = callComp.render(60);
+      expect(callCopied).not.toBe(callWithResult);
+      expect(stripAnsi(callCopied[0] ?? "")).toContain("[copied ✓]");
+      await vi.advanceTimersByTimeAsync(2000);
+      const callAfterFlash = callComp.render(60);
+      expect(callAfterFlash).not.toBe(callCopied);
+      expect(stripAnsi(callAfterFlash[0] ?? "")).toContain("[copy]");
+
+      // Result component caching + ctx.isError + invalidate()
+      const resFirst = resComp.render(80);
+      expect(resComp.render(80)).toBe(resFirst);
+      ctx.isError = true;
+      const resError = resComp.render(80);
+      expect(resError).not.toBe(resFirst);
+      resComp.invalidate();
+      expect(resComp.render(80)).not.toBe(resError);
+      controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("maintains ToolTimelineGroupTracker O(1) indices across error splits, separateNarration, reset(keepRendered), and partial/expanded transitions", () => {
+    const tracker = new ToolTimelineGroupTracker();
+    let e0LeaderInv = 0;
+    let reentrantAdded = false;
+
+    // 1. Multi-member homogeneous group (3 consecutive "read" nodes in same group & epoch)
+    tracker.upsert({ id: "r0", toolName: "read", label: "a.ts", isPartial: true, isError: false, expanded: false });
+    tracker.upsert({ id: "r1", toolName: "read", label: "b.ts", isPartial: true, isError: false, expanded: true });
+    tracker.upsert({
+      id: "r2",
+      toolName: "read",
+      label: "c.ts",
+      isPartial: false,
+      isError: false,
+      expanded: false,
+      invalidate: () => {
+        e0LeaderInv += 1;
+        // Re-entrant mutation during invalidatePartialLeaders must not loop or corrupt iteration
+        if (!reentrantAdded) {
+          reentrantAdded = true;
+          tracker.bumpEpoch();
+          tracker.upsert({ id: "r-reentrant", toolName: "bash", label: "echo", isPartial: true, isError: false, expanded: false });
+        }
+      },
+    });
+    expect(tracker.getGroupMembersForId("r1").map((n) => n.id)).toEqual(["r0", "r1", "r2"]);
+    expect(tracker.hasPartialNodes()).toBe(true);
+    expect(tracker.isEpochExpanded("r0")).toBe(true);
+
+    // Trigger error split on middle member r1 (exercises oldMembers.length > 1 branch)
+    const beforeSplitKey = tracker.getEpochRenderKey("r0", false);
+    tracker.upsert({ id: "r1", toolName: "read", label: "b.ts", isPartial: false, isError: true, expanded: false });
+    expect(tracker.getGroupMembersForId("r1").map((n) => n.id)).toEqual(["r1"]);
+    expect(tracker.getGroupMembersForId("r0").map((n) => n.id)).toEqual(["r0", "r2"]);
+    expect(tracker.isEpochExpanded("r0")).toBe(false);
+    expect(tracker.hasPartialNodes()).toBe(true); // r0 is still partial (2 -> 1)
+    expect(tracker.getEpochRenderKey("r0", false)).not.toBe(beforeSplitKey);
+
+    // invalidatePartialLeaders snapshots keys safely even under re-entrant upsert
+    tracker.invalidatePartialLeaders();
+    expect(e0LeaderInv).toBe(1);
+
+    // Transition remaining partial in epoch 0 (1 -> 0) and clean up reentrant partial
+    tracker.upsert({ id: "r0", toolName: "read", label: "a.ts", isPartial: false, isError: false, expanded: false });
+    tracker.upsert({ id: "r-reentrant", toolName: "bash", label: "echo", isPartial: false, isError: false, expanded: false });
+    expect(tracker.hasPartialNodes()).toBe(false);
+
+    // 2. separateNarration() moves partial + expanded nodes from current epoch into a fresh epoch and updates counts
+    tracker.bumpEpoch();
+    tracker.startAssistantMessage();
+    let movedInv = 0;
+    tracker.upsert({ id: "m0", toolName: "bash", label: "cmd0", isPartial: false, isError: false, expanded: false });
+    tracker.startAssistantMessage();
+    tracker.upsert({
+      id: "m1",
+      toolName: "bash",
+      label: "cmd1",
+      isPartial: true,
+      isError: false,
+      expanded: true,
+      invalidate: () => { movedInv += 1; },
+    });
+    const oldEpoch = tracker.getGroupMembersForId("m0")[0]!.epoch;
+    expect(tracker.getGroupMembersForId("m1")[0]!.epoch).toBe(oldEpoch);
+    tracker.separateNarration();
+    const newEpoch = tracker.getGroupMembersForId("m1")[0]!.epoch;
+    expect(newEpoch).toBeGreaterThan(oldEpoch);
+    expect(tracker.getEpochNodes(oldEpoch).map((n) => n.id)).toEqual(["m0"]);
+    expect(tracker.getEpochNodes(newEpoch).map((n) => n.id)).toEqual(["m1"]);
+    expect(tracker.getGroupMembersForId("m0").map((n) => n.id)).toEqual(["m0"]);
+    expect(tracker.getGroupMembersForId("m1").map((n) => n.id)).toEqual(["m1"]);
+    expect(tracker.isEpochExpanded("m0")).toBe(false);
+    expect(tracker.isEpochExpanded("m1")).toBe(true);
+    expect(tracker.hasPartialNodes()).toBe(true);
+    tracker.invalidatePartialLeaders();
+    expect(movedInv).toBe(1);
+
+    // 3. reset(historyPositions, true) rebuilds all 4 index maps for retained nodes and drops unretained ones
+    tracker.reset(new Map([["m1", 0], ["r0", 1]]), true);
+    expect(tracker.getGroupMembersForId("r1")).toEqual([]);
+    expect(tracker.getGroupMembersForId("m0")).toEqual([]);
+    expect(tracker.getGroupMembersForId("m1").map((n) => n.id)).toEqual(["m1"]);
+    expect(tracker.getGroupMembersForId("r0").map((n) => n.id)).toEqual(["r0"]);
+    expect(tracker.hasPartialNodes()).toBe(true);
+    expect(tracker.isEpochExpanded("m1")).toBe(true);
+    expect(tracker.isEpochExpanded("r0")).toBe(false);
+
+    // 4. 400-node scale check
+    tracker.reset();
+    let scaleInv = 0;
+    for (let i = 0; i < 400; i += 1) {
+      if (i % 10 === 0) tracker.bumpEpoch();
+      tracker.upsert({
+        id: `s-${i}`,
+        toolName: i % 4 < 2 ? "read" : "bash",
+        label: `f-${i}.ts`,
+        isPartial: i === 399,
+        isError: false,
+        expanded: false,
+        invalidate: i === 399 ? () => { scaleInv += 1; } : undefined,
+      });
+    }
+    expect(tracker.hasPartialNodes()).toBe(true);
+    tracker.invalidatePartialLeaders();
+    expect(scaleInv).toBe(1);
   });
 });

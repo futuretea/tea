@@ -26,6 +26,7 @@ import {
   formatTurnTimingLine,
   formatTurnTimingLines,
   formatWorkingStatusMessage,
+  registerWorkingStatusExtension,
 } from "../../src/extensions/working-status-ext.js";
 import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
 import { readSessionReadonlyMode } from "../../src/extensions/subagent-ext.js";
@@ -1248,6 +1249,108 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     await harness.runCommand("footer", "on", ctx);
     expect(typeof harness.footerFactories[harness.footerFactories.length - 1]).toBe("function");
 
+    // Caching & incremental usage accumulation: O(1) getEntryCount fast path, incremental append, branch-switch rebuild, and render-key invalidation
+    let branchName: string | null = "main";
+    let leafId: string | null = "leaf-1";
+    let sessionId = "sess-cache-1";
+    let ctxPercent = 40;
+    const footerEntries: unknown[] = [
+      { id: "e1", type: "message", message: { role: "assistant", content: [], usage: { input: 1000, output: 200, cacheRead: 3000, cacheWrite: 0, cost: { total: 0.01 } } } },
+    ];
+    let getEntriesCalls = 0;
+    const cacheStatuses = new Map<string, string>();
+    const cacheCtx = {
+      ...ctx,
+      getContextUsage: () => ({ tokens: Math.round(ctxPercent * 2000), contextWindow: 200000, percent: ctxPercent }),
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getLeafId: () => leafId,
+        getEntryCount: () => footerEntries.length,
+        getEntries: () => {
+          getEntriesCalls += 1;
+          return [...footerEntries];
+        },
+        getBranch: () => [...footerEntries],
+        getSessionName: () => "cache-session",
+        getSessionFile: () => undefined,
+      },
+    } as unknown as ExtensionContext;
+    await harness.emit("session_start", { type: "session_start", reason: "startup" }, cacheCtx);
+    await harness.runCommand("footer", "detailed", cacheCtx);
+    const cacheFactory = harness.footerFactories[harness.footerFactories.length - 1]!;
+    const cacheComp = cacheFactory(
+      { requestRender: () => {} },
+      { fg: (_c: string, s: string) => s, bold: (s: string) => s },
+      {
+        getGitBranch: () => branchName,
+        getExtensionStatuses: () => cacheStatuses,
+        getAvailableProviderCount: () => 2,
+        onBranchChange: () => () => {},
+      },
+    );
+    const firstDetailed = cacheComp.render(100);
+    expect(firstDetailed[1]).toContain("$0.010");
+    const callsAfterFirst = getEntriesCalls;
+    // Unchanged frame hits both O(1) getEntryCount usage cache (no extra getEntries copy) AND footer frame cache (exact reference)
+    expect(cacheComp.render(100)).toBe(firstDetailed);
+    expect(getEntriesCalls).toBe(callsAfterFirst);
+
+    // Incremental append updates totals without double-counting
+    leafId = "leaf-2";
+    footerEntries.push({
+      id: "e2",
+      type: "message",
+      message: { role: "assistant", content: [], usage: { input: 500, output: 100, cacheRead: 500, cacheWrite: 0, cost: { total: 0.02 } } },
+    });
+    const afterAppend = cacheComp.render(100);
+    expect(afterAppend).not.toBe(firstDetailed);
+    expect(afterAppend[1]).toContain("$0.030");
+
+    // Branch switch / replaced entries (same length, different leafId & last entry) rebuilds from scratch without double-counting
+    leafId = "leaf-alt";
+    footerEntries[1] = {
+      id: "e2-alt",
+      type: "message",
+      message: { role: "assistant", content: [], usage: { input: 200, output: 50, cacheRead: 0, cacheWrite: 0, cost: { total: 0.005 } } },
+    };
+    const afterBranch = cacheComp.render(100);
+    expect(afterBranch).not.toBe(afterAppend);
+    expect(afterBranch[1]).toContain("$0.015");
+
+    // Render-key invalidation on width, gitBranch, extensionStatuses, contextUsage, and explicit invalidate()
+    const atWidth80 = cacheComp.render(80);
+    expect(atWidth80).not.toBe(afterBranch);
+    branchName = "feat/perf";
+    const afterBranchName = cacheComp.render(80);
+    expect(afterBranchName).not.toBe(atWidth80);
+    expect(afterBranchName[0]).toContain("feat/perf");
+    cacheStatuses.set("tea-readonly", "[READONLY]");
+    const afterStatus = cacheComp.render(80);
+    expect(afterStatus).not.toBe(afterBranchName);
+    expect(afterStatus.join("\n")).toContain("[READONLY]");
+    ctxPercent = 75;
+    const afterCtx = cacheComp.render(80);
+    expect(afterCtx).not.toBe(afterStatus);
+    expect(afterCtx[1]).toContain("75%");
+    cacheComp.invalidate();
+    expect(cacheComp.render(80)).not.toBe(afterCtx);
+    const callsBeforeSessionSwitch = getEntriesCalls;
+    sessionId = "sess-cache-2";
+    footerEntries[0] = {
+      id: "s2-e1",
+      type: "message",
+      message: { role: "assistant", content: [], usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cost: { total: 0.05 } } },
+    };
+    footerEntries[1] = {
+      id: "s2-e2",
+      type: "message",
+      message: { role: "assistant", content: [], usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cost: { total: 0.04 } } },
+    };
+    const afterSessionSwitch = cacheComp.render(80);
+    expect(getEntriesCalls).toBe(callsBeforeSessionSwitch + 1);
+    expect(afterSessionSwitch[1]).toContain("$0.090");
+    cacheComp.dispose?.();
+
     // Both subagent tools register renderCall & renderResult components and clear active widget after execution
     const subTool = harness.tools.get("subagent") as {
       renderCall?: (args: Record<string, unknown>, theme: unknown) => { render(w: number): string[] };
@@ -2037,6 +2140,81 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const renderedLines = renderedComponent?.render(96) ?? [];
     expect(renderedLines).toHaveLength(2);
     expect(renderer?.({ type: "custom", customType: TURN_TIMING_ENTRY_TYPE, data: null }, { expanded: false }, plainTheme)).toBeUndefined();
+
+    // Cached detailed-mode reader: O(1) getEntryCount hit across multi-turn components, leafId branch-switch, sessionId switch, partial mock, and undefined sessionManager
+    let branchScans = 0;
+    let activeLeaf: string | null = "l-1";
+    let activeSession = "s-1";
+    let branchData: unknown[] = [{ type: "custom", customType: "tea-footer-mode", data: { enabled: true, layout: "detailed" } }];
+    let totalEntriesCount = 1;
+    const richCtx = {
+      ...ctxUi,
+      sessionManager: {
+        getSessionId: () => activeSession,
+        getLeafId: () => activeLeaf,
+        getEntryCount: () => totalEntriesCount,
+        getBranch: () => {
+          branchScans += 1;
+          return branchData;
+        },
+        getEntries: () => branchData,
+      },
+    } as unknown as ExtensionContext;
+    await harness.emit("session_start", { type: "session_start", reason: "startup" }, richCtx);
+    branchScans = 0; // Reset after other extensions' session_start handlers ran
+    const compA = renderer?.(timingEntries[0], { expanded: false }, plainTheme)!;
+    const compB = renderer?.(timingEntries[0], { expanded: false }, plainTheme)!;
+    expect(compA.render(96)).toHaveLength(2);
+    expect(compB.render(96)).toHaveLength(2);
+    // Both components share the cached detailed mode on the same (sessionId, leafId, entryCount) -> only 1 branch scan
+    expect(branchScans).toBe(1);
+
+    // leafId-only branch switch (same sessionId & entryCount) invalidates cache and flips to compact (1 line)
+    activeLeaf = "l-2";
+    branchData = [{ type: "custom", customType: "tea-footer-mode", data: { enabled: true, layout: "compact" } }];
+    expect(compA.render(96)).toHaveLength(1);
+    expect(compB.render(96)).toHaveLength(1);
+    expect(branchScans).toBe(2);
+
+    // sessionId switch (same leafId & entryCount) invalidates cache
+    activeSession = "s-2";
+    branchData = [{ type: "custom", customType: "tea-footer-mode", data: { enabled: true, layout: "detailed" } }];
+    expect(compA.render(96)).toHaveLength(2);
+    expect(branchScans).toBe(3);
+
+    // entryCount-only change (same sessionId & leafId) invalidates cache
+    totalEntriesCount = 2;
+    branchData = [{ type: "custom", customType: "tea-footer-mode", data: { enabled: true, layout: "compact" } }];
+    expect(compA.render(96)).toHaveLength(1);
+    expect(branchScans).toBe(4);
+
+    // Partial mock without getLeafId/getEntries and undefined sessionManager (isolated working-status extension)
+    const isolatedHandlers = new Map<string, Array<(ev: unknown, c: ExtensionContext) => void>>();
+    let isolatedRenderer: ((entry: unknown, opts: unknown, theme: unknown) => { render(w: number): string[] } | undefined) | undefined;
+    registerWorkingStatusExtension({
+      on: (event: string, fn: (ev: unknown, c: ExtensionContext) => void) => {
+        const list = isolatedHandlers.get(event) ?? [];
+        list.push(fn);
+        isolatedHandlers.set(event, list);
+      },
+      registerEntryRenderer: (_type: string, fn: typeof isolatedRenderer) => { isolatedRenderer = fn; },
+      appendEntry: () => {},
+    } as unknown as ExtensionAPI);
+    const emitIsolated = (event: string, c: ExtensionContext) => {
+      for (const fn of isolatedHandlers.get(event) ?? []) fn({ type: event }, c);
+    };
+    let partialBranch: unknown[] = [{ type: "custom", customType: "tea-footer-mode", data: { enabled: true, layout: "compact" } }];
+    const partialCtx = { ...ctxUi, sessionManager: { getBranch: () => partialBranch } } as unknown as ExtensionContext;
+    emitIsolated("session_start", partialCtx);
+    const isoComp = isolatedRenderer?.(timingEntries[0], { expanded: false }, plainTheme)!;
+    expect(isoComp.render(96)).toHaveLength(1);
+    partialBranch = [{ type: "custom", customType: "tea-footer-mode", data: { enabled: true, layout: "detailed" } }];
+    expect(isoComp.render(96)).toHaveLength(2);
+
+    // Missing sessionManager (e.g. RPC/headless partial ctx) returns minimal safely without TypeError
+    const noSmCtx = { ...ctxUi, sessionManager: undefined } as unknown as ExtensionContext;
+    emitIsolated("session_tree", noSmCtx);
+    expect(isoComp.render(96)).toHaveLength(1);
 
     // Formatting covers ms / s / min / hr, outcomes, and narrow-width bounds
     expect(formatTurnDuration(420)).toBe("420ms");

@@ -4,6 +4,7 @@ import {
   type FooterThemeAdapter,
   type FooterThemeColor,
   TokenRateTracker,
+  accumulateSessionUsageEntries,
   extractSessionUsageTotals,
   formatCompactTokens,
   measureVisibleWidth,
@@ -409,5 +410,46 @@ describe("tui-footer core", () => {
     const truncated = truncateAnsiToWidth("\x1b[31mhello world\x1b[0m", 6);
     expect(measureVisibleWidth(truncated)).toBeLessThanOrEqual(6);
     expect(truncated).toContain("\x1b[0m");
+  });
+
+  it("accumulates session usage incrementally via accumulateSessionUsageEntries across all entry kinds and startIndex bounds", () => {
+    const initialEntries = [
+      null,
+      { type: "usage", usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cost: { total: 0.001 } } },
+      { type: "message", message: { role: "assistant", usage: { input: 200, output: 50, cacheRead: 800, cacheWrite: 0, cost: { total: 0.005 } } } },
+    ];
+    const appendedEntries = [
+      ...initialEntries,
+      { type: "branch_summary", usage: { input: 50, output: 10, cost: { total: 0.0005 } } },
+      { type: "compaction", usage: { input: 30, output: 5, cost: { total: 0.0002 } } },
+      { type: "message", message: { role: "toolResult", usage: { input: 40, output: 15, cost: { total: 0.0003 } } } },
+      { type: "message", message: { role: "assistant", usage: { input: 100, output: 60, cacheRead: 300, cacheWrite: 100, cost: { total: 0.004 } } } },
+    ];
+
+    const totals = extractSessionUsageTotals(initialEntries);
+    expect(totals.latestCacheHitRate).toBeCloseTo(80, 5);
+
+    // Incremental accumulate from startIndex = initialEntries.length matches full extraction exactly
+    accumulateSessionUsageEntries(totals, appendedEntries, initialEntries.length);
+    const fullTotals = extractSessionUsageTotals(appendedEntries);
+    expect(totals).toEqual(fullTotals);
+    expect(totals.input).toBe(520);
+    expect(totals.output).toBe(160);
+    expect(totals.cacheRead).toBe(1100);
+    expect(totals.cacheWrite).toBe(100);
+    expect(totals.cost).toBeCloseTo(0.011, 6);
+    expect(totals.latestCacheHitRate).toBeCloseTo(60, 5);
+
+    // Past-end startIndex is a no-op; negative startIndex clamps to 0
+    const beforePastEnd = { ...totals };
+    accumulateSessionUsageEntries(totals, appendedEntries, appendedEntries.length + 5);
+    expect(totals).toEqual(beforePastEnd);
+
+    const fromNeg = accumulateSessionUsageEntries(
+      { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+      initialEntries,
+      -10,
+    );
+    expect(fromNeg).toEqual(extractSessionUsageTotals(initialEntries));
   });
 });

@@ -8,6 +8,7 @@ import {
   type FooterThemeAdapter,
   type FooterUsageTotals,
   TokenRateTracker,
+  accumulateSessionUsageEntries,
   extractSessionUsageTotals,
   renderTeaFooterLines,
 } from "../core/tui-footer.js";
@@ -32,10 +33,20 @@ function supportsTerminalHyperlinks(): boolean {
 }
 
 interface CachedUsage {
+  sm: unknown;
   sessionId: string;
   leafId: string | null;
+  smCount: number | undefined;
   entryCount: number;
+  lastEntry: unknown;
   totals: FooterUsageTotals;
+}
+
+interface FooterSessionManagerProbe {
+  getSessionId(): string;
+  getEntries(): ReadonlyArray<unknown>;
+  getLeafId?: () => string | null;
+  getEntryCount?: () => number;
 }
 
 interface FooterDataView {
@@ -84,18 +95,78 @@ function extractDeltaFromAssistantEvent(ev: unknown): { delta: string; partialOu
   return { delta: "", partialOutput };
 }
 
+function isFastUsageCacheHit(
+  prev: CachedUsage,
+  sm: unknown,
+  sessionId: string,
+  hasLeafId: boolean,
+  leafId: string | null,
+  smCount: number | undefined,
+): boolean {
+  return (
+    hasLeafId &&
+    smCount !== undefined &&
+    prev.sm === sm &&
+    prev.sessionId === sessionId &&
+    prev.leafId === leafId &&
+    prev.smCount === smCount
+  );
+}
+
+function isExactEntriesCacheHit(
+  prev: CachedUsage,
+  sm: unknown,
+  sessionId: string,
+  leafId: string | null,
+  entryCount: number,
+  lastEntry: unknown,
+): boolean {
+  return (
+    prev.sm === sm &&
+    prev.sessionId === sessionId &&
+    prev.leafId === leafId &&
+    prev.entryCount === entryCount &&
+    prev.lastEntry === lastEntry
+  );
+}
+
+function canIncrementUsageCache(
+  prev: CachedUsage,
+  sm: unknown,
+  sessionId: string,
+  entries: ReadonlyArray<unknown>,
+): boolean {
+  return (
+    prev.sm === sm &&
+    prev.sessionId === sessionId &&
+    entries.length > prev.entryCount &&
+    (prev.entryCount === 0 || entries[prev.entryCount - 1] === prev.lastEntry)
+  );
+}
+
 function readCachedUsageTotals(ctx: ExtensionContext, prev: CachedUsage | null): CachedUsage {
-  const entries = ctx.sessionManager.getEntries();
-  const sessionId = ctx.sessionManager.getSessionId();
-  const sm = ctx.sessionManager as { getLeafId?: () => string | null };
-  const leafId = typeof sm.getLeafId === "function" ? sm.getLeafId() : null;
-  if (prev && prev.sessionId === sessionId && prev.leafId === leafId && prev.entryCount === entries.length) {
-    return prev;
+  const sm = ctx.sessionManager as FooterSessionManagerProbe;
+  const sessionId = sm.getSessionId();
+  const hasLeafId = typeof sm.getLeafId === "function";
+  const leafId = hasLeafId ? sm.getLeafId!() : null;
+  const smCount = typeof sm.getEntryCount === "function" ? sm.getEntryCount() : undefined;
+  if (prev && isFastUsageCacheHit(prev, sm, sessionId, hasLeafId, leafId, smCount)) return prev;
+
+  const entries = sm.getEntries();
+  const lastEntry = entries.length > 0 ? entries[entries.length - 1] : undefined;
+  if (prev && isExactEntriesCacheHit(prev, sm, sessionId, leafId, entries.length, lastEntry)) return prev;
+  if (prev && canIncrementUsageCache(prev, sm, sessionId, entries)) {
+    const nextTotals: FooterUsageTotals = { ...prev.totals };
+    accumulateSessionUsageEntries(nextTotals, entries, prev.entryCount);
+    return { sm, sessionId, leafId, smCount, entryCount: entries.length, lastEntry, totals: nextTotals };
   }
   return {
+    sm,
     sessionId,
     leafId,
+    smCount,
     entryCount: entries.length,
+    lastEntry,
     totals: extractSessionUsageTotals(entries),
   };
 }
@@ -122,6 +193,45 @@ function scheduleFooterRender(state: FooterControllerState, immediate = false): 
   state.throttleTimer.unref?.();
 }
 
+function serializeExtensionStatuses(statuses: ReadonlyMap<string, string>): string {
+  if (statuses.size === 0) return "";
+  let out = "";
+  for (const [k, v] of statuses) out += `${k}=${v}\0`;
+  return out;
+}
+
+function buildFooterRenderKey(input: Parameters<typeof renderTeaFooterLines>[0]): string {
+  const u = input.usageTotals;
+  const c = input.contextUsage;
+  const r = input.tokenRate;
+  const rateRounded = r.tokensPerSec !== null ? Math.round(r.tokensPerSec * 10) : null;
+  return JSON.stringify([
+    input.cwd,
+    input.gitBranch,
+    input.sessionName,
+    input.provider,
+    input.modelId,
+    input.modelSupportsReasoning,
+    input.thinkingLevel,
+    input.availableProviderCount,
+    u.input,
+    u.output,
+    u.cacheRead,
+    u.cacheWrite,
+    u.cost,
+    u.latestCacheHitRate,
+    c?.tokens,
+    c?.contextWindow,
+    c?.percent,
+    r.active,
+    rateRounded,
+    r.estimated,
+    r.ttftMs,
+    input.layout,
+    serializeExtensionStatuses(input.extensionStatuses),
+  ]);
+}
+
 function buildFooterComponent(
   pi: ExtensionAPI,
   state: FooterControllerState,
@@ -132,44 +242,51 @@ function buildFooterComponent(
 ): FooterComponentInstance {
   state.requestRender = () => tui.requestRender();
   const unsubBranch = footerData.onBranchChange(() => tui.requestRender());
+  const enableHyperlinks = supportsTerminalHyperlinks();
+  const homeDir = process.env.HOME || process.env.USERPROFILE;
+  let cachedWidth = -1;
+  let cachedKey = "";
+  let cachedLines: string[] | null = null;
 
   return {
-    invalidate() {},
+    invalidate() {
+      cachedLines = null;
+    },
     dispose() {
       clearRenderThrottle(state);
       state.requestRender = null;
+      cachedLines = null;
       unsubBranch();
     },
     render(width: number): string[] {
       const currentCtx = state.activeCtx ?? initialCtx;
       state.cachedUsage = readCachedUsageTotals(currentCtx, state.cachedUsage);
       const sm = currentCtx.sessionManager as { getSessionName?: () => string | undefined };
-      const sessionName = typeof sm.getSessionName === "function" ? sm.getSessionName() : undefined;
-      const contextUsage = typeof currentCtx.getContextUsage === "function" ? currentCtx.getContextUsage() : undefined;
-      const thinkingLevel = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined;
       const model = currentCtx.model as { id?: string; provider?: string; reasoning?: boolean } | undefined;
-
-      return renderTeaFooterLines(
-        {
-          width,
-          cwd: currentCtx.cwd,
-          homeDir: process.env.HOME || process.env.USERPROFILE,
-          gitBranch: footerData.getGitBranch(),
-          sessionName,
-          provider: model?.provider,
-          modelId: model?.id,
-          modelSupportsReasoning: model?.reasoning,
-          thinkingLevel,
-          availableProviderCount: footerData.getAvailableProviderCount(),
-          usageTotals: state.cachedUsage.totals,
-          contextUsage,
-          tokenRate: state.rateTracker.getSnapshot(),
-          extensionStatuses: footerData.getExtensionStatuses(),
-          layout: state.layout,
-          enableHyperlinks: supportsTerminalHyperlinks(),
-        },
-        theme,
-      );
+      const input = {
+        width,
+        cwd: currentCtx.cwd,
+        homeDir,
+        gitBranch: footerData.getGitBranch(),
+        sessionName: typeof sm.getSessionName === "function" ? sm.getSessionName() : undefined,
+        provider: model?.provider,
+        modelId: model?.id,
+        modelSupportsReasoning: model?.reasoning,
+        thinkingLevel: typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined,
+        availableProviderCount: footerData.getAvailableProviderCount(),
+        usageTotals: state.cachedUsage.totals,
+        contextUsage: typeof currentCtx.getContextUsage === "function" ? currentCtx.getContextUsage() : undefined,
+        tokenRate: state.rateTracker.getSnapshot(),
+        extensionStatuses: footerData.getExtensionStatuses(),
+        layout: state.layout,
+        enableHyperlinks,
+      };
+      const key = buildFooterRenderKey(input);
+      if (cachedLines !== null && cachedWidth === width && cachedKey === key) return cachedLines;
+      cachedWidth = width;
+      cachedKey = key;
+      cachedLines = renderTeaFooterLines(input, theme);
+      return cachedLines;
     },
   };
 }

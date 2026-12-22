@@ -17,9 +17,34 @@ import { type ToolGroupNode, classifyToolCategory, normalizeInlineText } from ".
 
 const MAX_THINKING_CACHE = 64;
 
+function addToIndexList(map: Map<number, ToolGroupNode[]>, key: number, node: ToolGroupNode): void {
+  const list = map.get(key);
+  if (list) list.push(node);
+  else map.set(key, [node]);
+}
+
+function removeFromIndexList(map: Map<number, ToolGroupNode[]>, key: number, node: ToolGroupNode): void {
+  const list = map.get(key);
+  if (!list) return;
+  const idx = list.indexOf(node);
+  if (idx >= 0) list.splice(idx, 1);
+  if (list.length === 0) map.delete(key);
+}
+
+function adjustEpochCount(map: Map<number, number>, epoch: number, delta: number): void {
+  if (delta === 0) return;
+  const next = (map.get(epoch) ?? 0) + delta;
+  if (next > 0) map.set(epoch, next);
+  else map.delete(epoch);
+}
+
 export class ToolTimelineGroupTracker {
   private readonly nodes: ToolGroupNode[] = [];
   private readonly byId = new Map<string, ToolGroupNode>();
+  private readonly nodesByEpoch = new Map<number, ToolGroupNode[]>();
+  private readonly nodesByGroup = new Map<number, ToolGroupNode[]>();
+  private readonly partialCountByEpoch = new Map<number, number>();
+  private readonly expandedCountByEpoch = new Map<number, number>();
   private readonly epochRevisions = new Map<number, number>();
   private readonly thinkingDurations = new Map<string, number>();
   private resetVersion = 0;
@@ -36,7 +61,7 @@ export class ToolTimelineGroupTracker {
     const node = this.byId.get(id);
     if (!node) return `${this.resetVersion}:-1`;
     const rev = this.epochRevisions.get(node.epoch) ?? 0;
-    const partial = this.getEpochNodes(node.epoch).some((n) => n.isPartial);
+    const partial = (this.partialCountByEpoch.get(node.epoch) ?? 0) > 0;
     return partial ? `${this.resetVersion}:${node.epoch}:${rev}:${blinkFilled ? 1 : 0}` : `${this.resetVersion}:${node.epoch}:${rev}`;
   }
 
@@ -44,6 +69,10 @@ export class ToolTimelineGroupTracker {
     const rendered = keepRendered ? this.nodes.filter((node) => historyPositions?.has(node.id)) : [];
     this.nodes.length = 0;
     this.byId.clear();
+    this.nodesByEpoch.clear();
+    this.nodesByGroup.clear();
+    this.partialCountByEpoch.clear();
+    this.expandedCountByEpoch.clear();
     this.epochRevisions.clear();
     this.thinkingDurations.clear();
     this.resetVersion += 1;
@@ -68,14 +97,26 @@ export class ToolTimelineGroupTracker {
     if (!first) return this.bumpEpoch();
     const previous = this.nodes[this.messageStart - 1];
     if (!previous || previous.epoch !== first.epoch) return;
-    const affected = this.getEpochNodes(first.epoch);
+    const affected = [...this.getEpochNodes(first.epoch)];
     const oldEpoch = first.epoch;
     this.bumpEpoch();
     const groupId = this.nextGroupId++;
-    for (const node of this.nodes.slice(this.messageStart)) {
-      node.epoch++;
+    for (let i = this.messageStart; i < this.nodes.length; i += 1) {
+      const node = this.nodes[i]!;
+      const prevEpoch = node.epoch;
+      removeFromIndexList(this.nodesByEpoch, prevEpoch, node);
+      if (node.isPartial) adjustEpochCount(this.partialCountByEpoch, prevEpoch, -1);
+      if (node.expanded) adjustEpochCount(this.expandedCountByEpoch, prevEpoch, -1);
+      node.epoch = prevEpoch + 1;
+      addToIndexList(this.nodesByEpoch, node.epoch, node);
+      if (node.isPartial) adjustEpochCount(this.partialCountByEpoch, node.epoch, 1);
+      if (node.expanded) adjustEpochCount(this.expandedCountByEpoch, node.epoch, 1);
       this.touchEpoch(node.epoch);
-      if (node.groupId === previous.groupId) node.groupId = groupId;
+      if (node.groupId === previous.groupId) {
+        removeFromIndexList(this.nodesByGroup, node.groupId, node);
+        node.groupId = groupId;
+        addToIndexList(this.nodesByGroup, groupId, node);
+      }
     }
     this.touchEpoch(oldEpoch);
     this.scheduleInvalidate(affected);
@@ -111,7 +152,7 @@ export class ToolTimelineGroupTracker {
   }
 
   getEpochNodes(epoch: number): ToolGroupNode[] {
-    return this.nodes.filter((n) => n.epoch === epoch);
+    return this.nodesByEpoch.get(epoch) ?? [];
   }
 
   getLeaderGroups(id: string): ToolGroupNode[][] {
@@ -129,7 +170,7 @@ export class ToolTimelineGroupTracker {
   }
 
   getGroupMembers(groupId: number): ToolGroupNode[] {
-    return this.nodes.filter((n) => n.groupId === groupId);
+    return this.nodesByGroup.get(groupId) ?? [];
   }
 
   getGroupMembersForId(id: string): ToolGroupNode[] {
@@ -138,12 +179,11 @@ export class ToolTimelineGroupTracker {
   }
 
   hasPartialNodes(): boolean {
-    return this.nodes.some((n) => n.isPartial);
+    return this.partialCountByEpoch.size > 0;
   }
 
   invalidatePartialLeaders(): void {
-    const partialEpochs = new Set(this.nodes.filter((n) => n.isPartial).map((n) => n.epoch));
-    for (const epoch of partialEpochs) {
+    for (const epoch of [...this.partialCountByEpoch.keys()]) {
       const members = this.getEpochNodes(epoch);
       const leader = members[members.length - 1];
       leader?.invalidate?.();
@@ -152,8 +192,7 @@ export class ToolTimelineGroupTracker {
 
   isEpochExpanded(id: string): boolean {
     const node = this.byId.get(id);
-    if (!node) return false;
-    return this.getEpochNodes(node.epoch).some((n) => n.expanded);
+    return node ? (this.expandedCountByEpoch.get(node.epoch) ?? 0) > 0 : false;
   }
 
   isGroupLeader(id: string): boolean {
@@ -175,6 +214,7 @@ export class ToolTimelineGroupTracker {
     },
   ): ToolGroupNode {
     const prevExpanded = existing.expanded;
+    const prevPartial = existing.isPartial;
     const prevError = existing.isError;
     if (input.label !== undefined) existing.label = input.label;
     existing.isPartial = input.isPartial;
@@ -183,9 +223,19 @@ export class ToolTimelineGroupTracker {
     if (input.invalidate) existing.invalidate = input.invalidate;
     if (input.diffStats) existing.diffStats = input.diffStats;
 
+    if (prevPartial !== existing.isPartial) {
+      adjustEpochCount(this.partialCountByEpoch, existing.epoch, existing.isPartial ? 1 : -1);
+    }
+    if (prevExpanded !== existing.expanded) {
+      adjustEpochCount(this.expandedCountByEpoch, existing.epoch, existing.expanded ? 1 : -1);
+    }
     if (!prevError && existing.isError) {
-      const oldSiblings = this.getGroupMembers(existing.groupId).filter((n) => n.id !== existing.id);
-      if (oldSiblings.length > 0) existing.groupId = this.nextGroupId++;
+      const oldMembers = this.getGroupMembers(existing.groupId);
+      if (oldMembers.length > 1) {
+        removeFromIndexList(this.nodesByGroup, existing.groupId, existing);
+        existing.groupId = this.nextGroupId++;
+        addToIndexList(this.nodesByGroup, existing.groupId, existing);
+      }
     }
     this.touchEpoch(existing.epoch);
     const epochNodes = this.getEpochNodes(existing.epoch);
@@ -236,6 +286,10 @@ export class ToolTimelineGroupTracker {
     };
     this.nodes.push(created);
     this.byId.set(created.id, created);
+    addToIndexList(this.nodesByEpoch, epoch, created);
+    addToIndexList(this.nodesByGroup, groupId, created);
+    if (created.isPartial) adjustEpochCount(this.partialCountByEpoch, epoch, 1);
+    if (created.expanded) adjustEpochCount(this.expandedCountByEpoch, epoch, 1);
     this.touchEpoch(epoch);
 
     if (sameEpoch) this.scheduleInvalidate([prev]);

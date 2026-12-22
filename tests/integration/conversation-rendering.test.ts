@@ -499,7 +499,14 @@ it("renders queued streaming /skill: invocations without Pi skill boxes and leav
     details: queuedMsg.details,
     timestamp: Date.now(),
   };
-  const collapsed = renderMsg(realCustomMessage, { expanded: false } as never, theme as never)!.render(80).join("\n");
+  const collapsedComp = renderMsg(realCustomMessage, { expanded: false } as never, theme as never)!;
+  const collapsedFirst = collapsedComp.render(80);
+  expect(collapsedComp.render(80)).toBe(collapsedFirst); // cached reference at unchanged width
+  const collapsedNarrow = collapsedComp.render(40);
+  expect(collapsedNarrow).not.toBe(collapsedFirst);
+  collapsedComp.invalidate();
+  expect(collapsedComp.render(40)).not.toBe(collapsedNarrow);
+  const collapsed = collapsedFirst.join("\n");
   expect(collapsed).toContain(" ┃ /skill:debug steer check");
   expect(collapsed).toContain(" ● Skill (debug) (ctrl+o to expand)");
   const expanded = renderMsg(realCustomMessage, { expanded: true } as never, theme as never)!.render(80).join("\n");

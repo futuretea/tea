@@ -168,11 +168,17 @@ export class ToolCodeBlockController {
   ): InteractiveCodeBlockComponent {
     const shared = getOrCreateSharedState(ctx.state);
     shared.hasResult = false;
+    let cachedWidth = -1;
+    let cachedKey = "";
+    let cachedLines: string[] | null = null;
     let lastHit: CopyHitRange | undefined;
     let lastPayload: string | undefined;
 
     return {
       render(width: number): string[] {
+        const detailExpanded = renderOptions?.detailExpanded ?? ctx.expanded;
+        const key = `${shared.hasResult ? 1 : 0}:${shared.callCopied ? 1 : 0}:${shared.diffStats?.added ?? 0}:${shared.diffStats?.removed ?? 0}:${ctx.isPartial ? 1 : 0}:${ctx.isError ? 1 : 0}:${detailExpanded ? 1 : 0}:${ctx.durationMs ?? ""}:${ctx.outputPad}`;
+        if (cachedLines !== null && cachedWidth === width && cachedKey === key) return cachedLines;
         const rendered = renderToolCodeBlockCall(
           {
             toolName,
@@ -180,7 +186,7 @@ export class ToolCodeBlockController {
             cwd: ctx.cwd,
             isPartial: ctx.isPartial,
             isError: ctx.isError,
-            expanded: renderOptions?.detailExpanded ?? ctx.expanded,
+            expanded: detailExpanded,
             durationMs: ctx.durationMs,
             hasResult: shared.hasResult,
             copied: shared.callCopied,
@@ -190,12 +196,15 @@ export class ToolCodeBlockController {
           ctx.outputPad,
           theme,
         );
+        cachedWidth = width;
+        cachedKey = key;
+        cachedLines = rendered.lines;
         lastHit = rendered.copyHitRange;
         lastPayload = rendered.copyPayload;
-        return rendered.lines;
+        return cachedLines;
       },
       invalidate(): void {
-        // Rendered directly from live shared state; no stale cache to clear.
+        cachedLines = null;
       },
       handleMouse: (event: MouseEventLike) => {
         if (!lastPayload || !isHit(event, lastHit)) return undefined;
@@ -218,11 +227,16 @@ export class ToolCodeBlockController {
     shared.diffStats = diffStats;
     const canExpandMore = options.canExpandMore ?? !options.expanded;
     const expandHint = canExpandMore && typeof ctx.keyHint === "function" ? ctx.keyHint("app.tools.expand", "for more") : undefined;
+    let cachedWidth = -1;
+    let cachedKey = "";
+    let cachedLines: string[] | null = null;
     let lastHit: CopyHitRange | undefined;
     let lastPayload: string | undefined;
 
     return {
       render(width: number): string[] {
+        const key = `${shared.resultCopied ? 1 : 0}:${options.isPartial ? 1 : 0}:${ctx.isError ? 1 : 0}:${options.expanded ? 1 : 0}:${canExpandMore ? 1 : 0}:${options.maxPreviewLines ?? ""}:${ctx.outputPad}`;
+        if (cachedLines !== null && cachedWidth === width && cachedKey === key) return cachedLines;
         const rendered = renderToolCodeBlockResult(
           {
             toolName,
@@ -241,12 +255,15 @@ export class ToolCodeBlockController {
           ctx.outputPad,
           theme,
         );
+        cachedWidth = width;
+        cachedKey = key;
+        cachedLines = rendered.lines;
         lastHit = rendered.copyHitRange;
         lastPayload = rendered.copyPayload;
-        return rendered.lines;
+        return cachedLines;
       },
       invalidate(): void {
-        // Rendered directly from live shared state; no stale cache to clear.
+        cachedLines = null;
       },
       handleMouse: (event: MouseEventLike) => {
         if (!lastPayload || !isHit(event, lastHit)) return undefined;

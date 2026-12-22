@@ -193,21 +193,77 @@ function ensureWorkingTicker(state: WorkingControllerState, now: () => number): 
   state.tickTimer.unref?.();
 }
 
-function registerTurnTimingRenderer(pi: ExtensionAPI, getCtx: () => ExtensionContext | null): void {
-  if (typeof pi.registerEntryRenderer !== "function") return;
+interface DetailedModeCache {
+  sm: unknown;
+  sessionId: string;
+  leafId: string | null;
+  entryCount: number;
+  detailed: boolean;
+}
+
+interface SessionManagerCacheProbe {
+  getSessionId?: () => string;
+  getLeafId?: () => string | null;
+  getEntryCount?: () => number;
+  getEntries?: () => ReadonlyArray<unknown>;
+}
+
+function probeDetailedModeCacheKey(
+  sm: SessionManagerCacheProbe | undefined,
+): { sm: unknown; sessionId: string; leafId: string | null; entryCount: number } | null {
+  if (!sm || typeof sm.getLeafId !== "function") return null;
+  const entryCount =
+    typeof sm.getEntryCount === "function"
+      ? sm.getEntryCount()
+      : typeof sm.getEntries === "function"
+        ? sm.getEntries().length
+        : -1;
+  if (entryCount < 0) return null;
+  const sessionId = typeof sm.getSessionId === "function" ? sm.getSessionId() : "";
+  return { sm, sessionId, leafId: sm.getLeafId(), entryCount };
+}
+
+function createCachedDetailedModeReader(getCtx: () => ExtensionContext | null): {
+  read: () => boolean;
+  clear: () => void;
+} {
+  let cache: DetailedModeCache | null = null;
+  return {
+    clear: () => { cache = null; },
+    read: () => {
+      const activeCtx = getCtx();
+      if (!activeCtx?.sessionManager) return false;
+      const key = probeDetailedModeCacheKey(activeCtx.sessionManager as SessionManagerCacheProbe);
+      if (!key) return readSessionDetailedTelemetryMode(activeCtx);
+      if (
+        cache &&
+        cache.sm === key.sm &&
+        cache.sessionId === key.sessionId &&
+        cache.leafId === key.leafId &&
+        cache.entryCount === key.entryCount
+      ) {
+        return cache.detailed;
+      }
+      const detailed = readSessionDetailedTelemetryMode(activeCtx);
+      cache = { ...key, detailed };
+      return detailed;
+    },
+  };
+}
+
+function registerTurnTimingRenderer(pi: ExtensionAPI, getCtx: () => ExtensionContext | null): () => void {
+  const detailedMode = createCachedDetailedModeReader(getCtx);
+  if (typeof pi.registerEntryRenderer !== "function") return detailedMode.clear;
   pi.registerEntryRenderer<TeaTurnTimingData>(TURN_TIMING_ENTRY_TYPE, (entry, options, theme) => {
     const parsed = parseTurnTimingData(entry.data);
     if (!parsed) return undefined;
-    const isDetailed = () => {
-      if (options?.expanded) return true;
-      const activeCtx = getCtx();
-      return activeCtx ? readSessionDetailedTelemetryMode(activeCtx) : false;
-    };
+    const isDetailed = () => Boolean(options?.expanded) || detailedMode.read();
     return makeCachedLinesComponent(
       (width: number) => formatTurnTimingLines(parsed, width, theme as unknown as TurnTimingTheme, { minimal: !isDetailed() }),
       () => (isDetailed() ? 1 : 0),
     );
   });
+  return detailedMode.clear;
 }
 
 function recordTurnTiming(
@@ -263,11 +319,11 @@ export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => numb
     lastRendered: undefined,
   };
 
-  registerTurnTimingRenderer(pi, () => state.activeCtx);
-  pi.on("session_start", (_event, ctx) => { resetSessionWorkingState(state, ctx, now); state.activeCtx = ctx; });
-  pi.on("session_tree", (_event, ctx) => { state.prefixMonitor.reset(); state.activeCtx = ctx; });
+  const clearDetailedModeCache = registerTurnTimingRenderer(pi, () => state.activeCtx);
+  pi.on("session_start", (_event, ctx) => { clearDetailedModeCache(); resetSessionWorkingState(state, ctx, now); state.activeCtx = ctx; });
+  pi.on("session_tree", (_event, ctx) => { clearDetailedModeCache(); state.prefixMonitor.reset(); state.activeCtx = ctx; });
   pi.on("session_compact", () => state.prefixMonitor.reset());
-  pi.on("session_shutdown", (_event, ctx) => resetSessionWorkingState(state, ctx, now));
+  pi.on("session_shutdown", (_event, ctx) => { clearDetailedModeCache(); resetSessionWorkingState(state, ctx, now); });
 
   pi.on("before_agent_start", (event, ctx) => {
     const model = ctx.model as { provider?: unknown; id?: unknown } | undefined;

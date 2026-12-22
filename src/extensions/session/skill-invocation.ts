@@ -11,6 +11,7 @@ import {
   type AutocompleteProvider,
   type AutocompleteSuggestions,
 } from "@earendil-works/pi-tui";
+import { makeCachedLinesComponent } from "../../core/subagent-render.js";
 import { formatExpandCue } from "../../core/tui/action-hint.js";
 import { renderSkillCardLines } from "../../core/tui/tool-codeblock-render.js";
 import { truncateAnsiToWidth } from "../../core/tui-footer.js";
@@ -421,13 +422,10 @@ export function registerSkillInvocationRenderer(
     const expanded = Boolean(options?.expanded);
     const expandHint = resolveSkillExpandHint(options);
     const t = theme as unknown as SkillRenderTheme;
-    return {
-      render: (width: number) => [
-        ...formatHeaderLines(displayText, width, t),
-        ...formatSkillBulletLines(names, width, t, { expanded, body, expandHint }),
-      ],
-      invalidate() {},
-    };
+    return makeCachedLinesComponent((width: number) => [
+      ...formatHeaderLines(displayText, width, t),
+      ...formatSkillBulletLines(names, width, t, { expanded, body, expandHint }),
+    ]);
   });
 }
 

@@ -10,6 +10,7 @@ import {
   formatTurnTimingLine,
   formatTurnTimingLines,
   parseTurnTimingData,
+  wrapPlainLineToWidth,
 } from "../../src/core/tui/turn-telemetry.js";
 import { TurnTelemetryTracker, hasAssistantDeltaContent } from "../../src/core/tui/turn-telemetry-tracker.js";
 import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
@@ -215,5 +216,51 @@ describe("turn-telemetry core", () => {
     expect(formatTurnDuration(420)).toBe("420ms");
     expect(formatClockTime(new Date(2026, 0, 1, 9, 5, 7).getTime(), true)).toBe("09:05:07");
     expect(formatClockTime(new Date(2026, 0, 1, 9, 5, 7).getTime(), false)).toBe("09:05");
+  });
+
+  it("wraps ASCII, CJK, surrogate emoji, combining marks, tabs, preserveSpaces, narrow, and non-integer widths accurately", () => {
+    // Empty, whitespace, ultra-narrow, and non-finite widths
+    expect(wrapPlainLineToWidth("", 10)).toEqual([""]);
+    expect(wrapPlainLineToWidth("   ", 10, true)).toEqual(["   "]);
+    expect(wrapPlainLineToWidth("abcdef", 0)).toEqual(["abcdef"]);
+    expect(wrapPlainLineToWidth("abcdef", 1)).toEqual(["abcdef"]);
+    expect(wrapPlainLineToWidth("abcdef", Number.NaN)).toEqual(["abcdef"]);
+    expect(wrapPlainLineToWidth("abcdef", Number.POSITIVE_INFINITY)).toEqual(["abcdef"]);
+
+    // Non-integer maxWidth floors cleanly (4.5 -> 4)
+    expect(wrapPlainLineToWidth("abcdefgh", 4.5)).toEqual(["abcd", "efgh"]);
+
+    // ASCII word wrap vs preserveSpaces
+    expect(wrapPlainLineToWidth("alpha beta gamma", 10, false)).toEqual(["alpha", "beta gamma"]);
+    expect(wrapPlainLineToWidth("alpha beta gamma", 11, false)).toEqual(["alpha beta", "gamma"]);
+    expect(wrapPlainLineToWidth("  indented   line", 10, true)).toEqual(["  indented", "   line"]);
+    expect(wrapPlainLineToWidth("supercalifragilistic", 6, false)).toEqual(["superc", "alifra", "gilist", "ic"]);
+
+    // CJK width preservation & exact content reconstruction
+    const cjkInput = "中文测试长句示例";
+    const cjkWrapped = wrapPlainLineToWidth(cjkInput, 6);
+    expect(cjkWrapped).toEqual(["中文测", "试长句", "示例"]);
+    expect(cjkWrapped.join("")).toBe(cjkInput);
+    expect(cjkWrapped.every((l) => measureVisibleWidth(l) <= 6)).toBe(true);
+
+    // Surrogate emoji (cp > 0xffff) must never split UTF-16 pairs and must terminate at maxWidth = 2
+    const emojiWrapped = wrapPlainLineToWidth("🚀🔥✅", 4);
+    expect(emojiWrapped).toEqual(["🚀🔥", "✅"]);
+    expect(wrapPlainLineToWidth("🚀🔥", 2)).toEqual(["🚀", "🔥"]);
+
+    // Combining mark stays attached to its base character at wrap boundary
+    expect(wrapPlainLineToWidth("abce\u0301fg", 4)).toEqual(["abce\u0301", "fg"]);
+
+    // Tabs (width 3 in pi-tui) terminate cleanly even when maxWidth = 2 < tab width (fit === pos guard)
+    expect(wrapPlainLineToWidth("a\tb\tc", 2, true)).toEqual(["a", "\t", "b", "\t", "c"]);
+    expect(wrapPlainLineToWidth("a\tb\tc", 4, false)).toEqual(["a", "b", "c"]);
+    expect(wrapPlainLineToWidth("a\tb", 5, true)).toEqual(["a\tb"]);
+
+    // Large ASCII input preserves all words linearly without truncation
+    const bigAscii = "word ".repeat(5000).trim();
+    const wrappedBig = wrapPlainLineToWidth(bigAscii, 80);
+    expect(wrappedBig.length).toBeGreaterThan(200);
+    expect(wrappedBig.every((line) => line.length <= 80)).toBe(true);
+    expect(wrappedBig.join(" ")).toBe(bigAscii);
   });
 });
