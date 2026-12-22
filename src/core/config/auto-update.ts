@@ -229,13 +229,72 @@ async function defaultFetchLatestVersion(): Promise<string> {
   return version;
 }
 
-function defaultRunNpmInstall(version: string, env: NodeJS.ProcessEnv): Promise<{ ok: boolean; error?: string }> {
+export interface NpmInstallInvocation {
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+interface NpmInstallResult {
+  readonly ok: boolean;
+  readonly error?: string;
+  readonly unavailableReason?: string;
+}
+
+function isExistingRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves a shell-free npm install invocation. On Windows, spawning `npm.cmd` with `shell: false`
+ * fails with `EINVAL` on Node.js >= 22 (CVE-2024-27980), so we invoke `npm-cli.js` directly via `node`.
+ */
+export function resolveNpmInstallInvocation(
+  version: string,
+  options: {
+    platform?: NodeJS.Platform;
+    execPath?: string;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): NpmInstallInvocation | null {
+  if (!STRICT_SEMVER_RE.test(version)) return null;
+  const installArgs = ["install", "-g", `${TEA_NPM_PACKAGE}@${version}`];
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32") {
+    return { command: "npm", args: installArgs };
+  }
+  const execPath = options.execPath ?? process.execPath;
+  const env = options.env ?? process.env;
+  const candidates: string[] = [];
+  const envExecPath = env.npm_execpath?.trim();
+  if (envExecPath && /(?:^|[\\/])npm-cli\.js$/i.test(envExecPath)) {
+    candidates.push(envExecPath);
+  }
+  candidates.push(join(dirname(execPath), "node_modules", "npm", "bin", "npm-cli.js"));
+  for (const candidate of candidates) {
+    if (isExistingRegularFile(candidate)) {
+      return { command: execPath, args: [candidate, ...installArgs] };
+    }
+  }
+  return null;
+}
+
+function defaultRunNpmInstall(version: string, env: NodeJS.ProcessEnv): Promise<NpmInstallResult> {
   if (!STRICT_SEMVER_RE.test(version)) {
     return Promise.resolve({ ok: false, error: `Invalid version "${version}"` });
   }
+  const invocation = resolveNpmInstallInvocation(version, { env });
+  if (!invocation) {
+    return Promise.resolve({
+      ok: false,
+      unavailableReason: "npm CLI entrypoint not found on Windows; run 'npm install -g @futuretea/tea@latest' manually",
+    });
+  }
   return new Promise((resolve) => {
-    const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
-    const child = spawn(npmBin, ["install", "-g", `${TEA_NPM_PACKAGE}@${version}`], {
+    const child = spawn(invocation.command, [...invocation.args], {
       shell: false,
       env: scrubSubprocessEnv(env),
       stdio: ["ignore", "ignore", "pipe"],
@@ -243,7 +302,7 @@ function defaultRunNpmInstall(version: string, env: NodeJS.ProcessEnv): Promise<
     let stderr = "";
     let settled = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (result: { ok: boolean; error?: string }) => {
+    const finish = (result: NpmInstallResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -273,6 +332,49 @@ function defaultRunNpmInstall(version: string, env: NodeJS.ProcessEnv): Promise<
   });
 }
 
+async function finalizeInstallOutcome(params: {
+  teaHome: string;
+  now: number;
+  currentVersion: string;
+  latestVersion: string;
+  installRes: NpmInstallResult;
+}): Promise<AutoUpdateOutcome> {
+  const { teaHome, now, currentVersion, latestVersion, installRes } = params;
+  if (!installRes.ok) {
+    if (installRes.unavailableReason) {
+      await withLockedAutoUpdateState(
+        teaHome,
+        (cur) => ({
+          next: { lastCheckedAt: now, latestVersion, lastInstalledVersion: cur.lastInstalledVersion },
+          result: undefined,
+        }),
+        () => undefined,
+      );
+      return { status: "available", currentVersion, latestVersion, reason: installRes.unavailableReason };
+    }
+    const error = installRes.error ?? "npm install failed";
+    await withLockedAutoUpdateState(
+      teaHome,
+      (cur) => ({
+        next: { lastCheckedAt: now, latestVersion, lastInstalledVersion: cur.lastInstalledVersion, lastError: error },
+        result: undefined,
+      }),
+      () => undefined,
+    );
+    return { status: "error", currentVersion, error };
+  }
+
+  await withLockedAutoUpdateState(
+    teaHome,
+    () => ({
+      next: { lastCheckedAt: now, latestVersion, lastInstalledVersion: latestVersion },
+      result: undefined,
+    }),
+    () => undefined,
+  );
+  return { status: "updated", currentVersion, latestVersion };
+}
+
 async function installNewerTeaVersion(params: {
   teaHome: string;
   force: boolean;
@@ -280,7 +382,7 @@ async function installNewerTeaVersion(params: {
   currentVersion: string;
   latestVersion: string;
   isGlobalInstall: () => boolean;
-  runNpmInstall: (version: string) => Promise<{ ok: boolean; error?: string }>;
+  runNpmInstall: (version: string) => Promise<NpmInstallResult>;
 }): Promise<AutoUpdateOutcome> {
   const { teaHome, force, now, currentVersion, latestVersion, isGlobalInstall, runNpmInstall } = params;
   type InstallClaim = { kind: "already_installed" | "local_checkout" | "in_progress" | "claimed" };
@@ -321,28 +423,7 @@ async function installNewerTeaVersion(params: {
   }
 
   const installRes = await runNpmInstall(latestVersion);
-  if (!installRes.ok) {
-    const error = installRes.error ?? "npm install failed";
-    await withLockedAutoUpdateState(
-      teaHome,
-      (cur) => ({
-        next: { lastCheckedAt: now, latestVersion, lastInstalledVersion: cur.lastInstalledVersion, lastError: error },
-        result: undefined,
-      }),
-      () => undefined,
-    );
-    return { status: "error", currentVersion, error };
-  }
-
-  await withLockedAutoUpdateState(
-    teaHome,
-    () => ({
-      next: { lastCheckedAt: now, latestVersion, lastInstalledVersion: latestVersion },
-      result: undefined,
-    }),
-    () => undefined,
-  );
-  return { status: "updated", currentVersion, latestVersion };
+  return await finalizeInstallOutcome({ teaHome, now, currentVersion, latestVersion, installRes });
 }
 
 function checkAutoUpdatePreconditions(params: {
@@ -372,7 +453,7 @@ async function runCheckAndAutoUpdateTea(options: {
   currentVersion: string;
   isGlobalInstall: () => boolean;
   fetchLatestVersion: () => Promise<string>;
-  runNpmInstall: (version: string) => Promise<{ ok: boolean; error?: string }>;
+  runNpmInstall: (version: string) => Promise<NpmInstallResult>;
 }): Promise<AutoUpdateOutcome> {
   const { teaHome, enabled, env, force, now, currentVersion } = options;
   const prev = readAutoUpdateState(teaHome);
@@ -427,7 +508,7 @@ export async function checkAndAutoUpdateTea(options: {
   currentVersion?: string;
   isGlobalInstall?: () => boolean;
   fetchLatestVersion?: () => Promise<string>;
-  runNpmInstall?: (version: string) => Promise<{ ok: boolean; error?: string }>;
+  runNpmInstall?: (version: string) => Promise<NpmInstallResult>;
 }): Promise<AutoUpdateOutcome> {
   const env = options.env ?? process.env;
   const key = options.teaHome;

@@ -12,6 +12,7 @@ import {
   isNewerSemver,
   persistAutoUpdateConfig,
   readAutoUpdateState,
+  resolveNpmInstallInvocation,
 } from "../../src/core/config/auto-update.js";
 import { registerAutoUpdateExtension } from "../../src/extensions/session/auto-update-ext.js";
 
@@ -282,5 +283,77 @@ describe("auto-update core logic, config layering, and /autoupdate command", () 
 
     await cmd!.handler("status", ctx);
     expect(notices.at(-1)?.msg).toContain("Auto-update: OFF (disabled by env)");
+  });
+
+  it("resolves shell-free npm-cli.js on win32 instead of npm.cmd and falls back cleanly to available when missing", async () => {
+    // POSIX uses bare npm with shell: false; invalid semver rejected
+    expect(resolveNpmInstallInvocation("0.11.0", { platform: "darwin" })).toEqual({
+      command: "npm",
+      args: ["install", "-g", "@futuretea/tea@0.11.0"],
+    });
+    expect(resolveNpmInstallInvocation("0.11.0-beta.1", { platform: "win32" })).toBeNull();
+
+    // Standard Windows Node.js layout resolves node.exe + sibling npm-cli.js (never npm.cmd)
+    const fakeWinRoot = makeTempDir("tea-au-win-");
+    const fakeNodeExe = join(fakeWinRoot, "node.exe");
+    const fakeNpmCli = join(fakeWinRoot, "node_modules", "npm", "bin", "npm-cli.js");
+    mkdirSync(join(fakeWinRoot, "node_modules", "npm", "bin"), { recursive: true });
+    writeFileSync(fakeNodeExe, "", "utf8");
+    writeFileSync(fakeNpmCli, "", "utf8");
+
+    const winSibling = resolveNpmInstallInvocation("0.11.0", {
+      platform: "win32",
+      execPath: fakeNodeExe,
+      env: {},
+    });
+    expect(winSibling).toEqual({
+      command: fakeNodeExe,
+      args: [fakeNpmCli, "install", "-g", "@futuretea/tea@0.11.0"],
+    });
+
+    // env.npm_execpath pointing to npm-cli.js is also honored
+    const customNpmDir = makeTempDir("tea-au-win-env-");
+    const customNpmCli = join(customNpmDir, "npm-cli.js");
+    writeFileSync(customNpmCli, "", "utf8");
+    const winEnv = resolveNpmInstallInvocation("0.11.0", {
+      platform: "win32",
+      execPath: join(customNpmDir, "missing-node.exe"),
+      env: { npm_execpath: customNpmCli },
+    });
+    expect(winEnv).toEqual({
+      command: join(customNpmDir, "missing-node.exe"),
+      args: [customNpmCli, "install", "-g", "@futuretea/tea@0.11.0"],
+    });
+
+    // Missing npm-cli.js on win32 returns null instead of spawning npm.cmd with shell: false
+    const emptyWinRoot = makeTempDir("tea-au-win-empty-");
+    expect(
+      resolveNpmInstallInvocation("0.11.0", {
+        platform: "win32",
+        execPath: join(emptyWinRoot, "node.exe"),
+        env: {},
+      }),
+    ).toBeNull();
+
+    // Unavailable installer returns status: "available" and clears installInProgressAt without recording lastError
+    const teaHome = makeTempDir("tea-au-unavail-");
+    const unavailRes = await checkAndAutoUpdateTea({
+      teaHome,
+      enabled: true,
+      env: {},
+      currentVersion: "0.10.1",
+      isGlobalInstall: () => true,
+      fetchLatestVersion: async () => "0.11.0",
+      runNpmInstall: async () => ({ ok: false, unavailableReason: "manual upgrade required on Windows" }),
+    });
+    expect(unavailRes).toEqual({
+      status: "available",
+      currentVersion: "0.10.1",
+      latestVersion: "0.11.0",
+      reason: "manual upgrade required on Windows",
+    });
+    const state = readAutoUpdateState(teaHome);
+    expect(state.installInProgressAt).toBeUndefined();
+    expect(state.lastError).toBeUndefined();
   });
 });
