@@ -504,18 +504,15 @@ export function evaluateToolCallGuardrail(
   state: GuardrailState,
 ): GuardrailDecision {
   const readonlyActive = state.readonlyModeEnabled || config.readonly;
-  const workflowGuardDecision =
-    config.protectWorkflowState !== false
-      ? evaluateWorkflowStateGuard(call, state.activeWorkflowRunPaths ?? [])
-      : null;
-  const planGuardDecision = evaluatePlanModeGuard(call, state.planMode, (cmd, allowRedir) =>
-    isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir, strictFailClosedShell: true }),
-  );
   return (
     evaluateReadonlyGuard(call, readonlyActive) ??
-    planGuardDecision ??
+    evaluatePlanModeGuard(call, state.planMode, (cmd, allowRedir) =>
+      isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir, strictFailClosedShell: true }),
+    ) ??
     evaluateProtectedPathsGuard(call, config.protectedPaths ?? []) ??
-    workflowGuardDecision ??
+    (config.protectWorkflowState !== false
+      ? evaluateWorkflowStateGuard(call, state.activeWorkflowRunPaths ?? [])
+      : null) ??
     evaluateSecretDropGuard(call.toolName, call.input, config.secretDrop) ??
     evaluateGitWriteAuthGuard(call.toolName, call.input, config, state) ?? { action: "allow" }
   );

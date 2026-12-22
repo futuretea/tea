@@ -44,30 +44,28 @@ function renderGateCard(
   };
 }
 
+function registerSingleGateRenderer(
+  pi: ExtensionAPI,
+  customType: string,
+  title: string,
+  color: "warning" | "error",
+): void {
+  pi.registerMessageRenderer(customType, (message, options, theme) => {
+    const keyHintFn = (options as { keyHint?: (binding: string, desc: string) => string } | undefined)?.keyHint;
+    const hint = typeof keyHintFn === "function" ? keyHintFn("app.tools.expand", "to expand") : "ctrl+o to expand";
+    return renderGateCard(
+      title,
+      color,
+      message.content,
+      Boolean(options?.expanded),
+      theme as unknown as FooterThemeAdapter,
+      hint,
+    );
+  });
+}
+
 export function registerGateMessageRenderers(pi: ExtensionAPI): void {
   if (typeof pi.registerMessageRenderer !== "function") return;
-  pi.registerMessageRenderer("tea-gate-remediation", (message, options, theme) => {
-    const keyHintFn = (options as { keyHint?: (binding: string, desc: string) => string } | undefined)?.keyHint;
-    const hint = typeof keyHintFn === "function" ? keyHintFn("app.tools.expand", "to expand") : "ctrl+o to expand";
-    return renderGateCard(
-      "Gate remediation",
-      "warning",
-      message.content,
-      Boolean(options?.expanded),
-      theme as unknown as FooterThemeAdapter,
-      hint,
-    );
-  });
-  pi.registerMessageRenderer("tea-gate-blocked", (message, options, theme) => {
-    const keyHintFn = (options as { keyHint?: (binding: string, desc: string) => string } | undefined)?.keyHint;
-    const hint = typeof keyHintFn === "function" ? keyHintFn("app.tools.expand", "to expand") : "ctrl+o to expand";
-    return renderGateCard(
-      "Gate blocked",
-      "error",
-      message.content,
-      Boolean(options?.expanded),
-      theme as unknown as FooterThemeAdapter,
-      hint,
-    );
-  });
+  registerSingleGateRenderer(pi, "tea-gate-remediation", "Gate remediation", "warning");
+  registerSingleGateRenderer(pi, "tea-gate-blocked", "Gate blocked", "error");
 }

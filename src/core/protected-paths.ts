@@ -383,11 +383,12 @@ function matchesDynamicCwdCandidate(candidate: string, rule: ProtectedPathRule):
 function matchCandidateAgainstRules(
   candidate: string,
   rules: ReadonlyArray<ProtectedPathRule>,
+  fileMatcher: ProtectedPathFileMatcher,
   cwd: string | undefined,
   matchBaseCwd: string | undefined,
   options: { checkDir: boolean; dynamicCwd: boolean },
 ): ProtectedPathRule | null {
-  const direct = findProtectedPathHitForFile(candidate, rules, cwd, matchBaseCwd);
+  const direct = fileMatcher.match(candidate);
   if (direct) return direct;
   for (const rule of rules) {
     if (options.checkDir && matchesProtectedDirectory(candidate, rule, cwd, matchBaseCwd)) return rule;
@@ -403,9 +404,11 @@ function findRedirectionProtectedHit(
   matchBaseCwd: string | undefined,
   dynamicCwd: boolean,
 ): ProtectedPathRule | null {
-  for (const target of extractRedirectionTargets(segment)) {
-    if (target === "/dev/null") continue;
-    const hit = matchCandidateAgainstRules(target, rules, cwd, matchBaseCwd, { checkDir: false, dynamicCwd });
+  const targets = extractRedirectionTargets(segment).filter((target) => target !== "/dev/null");
+  if (targets.length === 0) return null;
+  const fileMatcher = createProtectedPathFileMatcher(rules, cwd, matchBaseCwd);
+  for (const target of targets) {
+    const hit = matchCandidateAgainstRules(target, rules, fileMatcher, cwd, matchBaseCwd, { checkDir: false, dynamicCwd });
     if (hit) return hit;
   }
   return null;
@@ -419,9 +422,12 @@ function findWriterCandidateProtectedHit(
   matchBaseCwd: string | undefined,
   dynamicCwd: boolean,
 ): ProtectedPathRule | null {
+  const candidates = collectWriterPathCandidates(segment);
+  if (candidates.length === 0) return null;
   const checkDir = isDirectoryMutatorHead(head);
-  for (const candidate of collectWriterPathCandidates(segment)) {
-    const hit = matchCandidateAgainstRules(candidate, rules, cwd, matchBaseCwd, { checkDir, dynamicCwd });
+  const fileMatcher = createProtectedPathFileMatcher(rules, cwd, matchBaseCwd);
+  for (const candidate of candidates) {
+    const hit = matchCandidateAgainstRules(candidate, rules, fileMatcher, cwd, matchBaseCwd, { checkDir, dynamicCwd });
     if (hit) return hit;
   }
   return null;
