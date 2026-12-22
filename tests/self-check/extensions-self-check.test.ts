@@ -1764,7 +1764,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(e1.render(100)).toEqual([]);
     expect(e2.render(100)).toEqual([]);
     expect(e3.render(120).map((l) => stripAnsi(l))).toEqual([
-      " ├ ● Explored 1 file (settings-defaults.js)",
+      " ┌ ● Explored 1 file (settings-defaults.js)",
       " └ ● Edited 3 files (prompt-editor-ext.ts, index.ts, extensions-self-check.test.ts) (ctrl+o to expand)",
     ]);
 
@@ -1794,7 +1794,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(b1.render(90)).toEqual([]);
     expect(stripAnsi(b2.render(90).at(-1) ?? "")).toMatch(/^ └ ● Ran 2 commands \(node -e ' const fs =.*\.\.\. ×2\) \(ctrl\+o to expand\)$/);
 
-    // Diverse bash commands show "+N · <latest>"
+    // Diverse bash commands show "<latest>, +N" (consistent with file list "+N" suffix)
     const bDiv = bashWrapped.renderCall({ command: 'grep -rn "setEditorComponent" src/' }, ansiTheme, {
       toolCallId: "bash-div",
       state: {},
@@ -1806,7 +1806,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       outputPad: 1,
     });
     expect(stripAnsi(bDiv.render(98).at(-1) ?? "")).toBe(
-      ' └ ● Ran 3 commands (+2 · grep -rn "setEditorComponent" src/) (ctrl+o to expand)',
+      ' └ ● Ran 3 commands (grep -rn "setEditorComponent" src/, +2) (ctrl+o to expand)',
     );
 
     // Failed bash splits out of the prior success group as a clean 1-line failed bullet

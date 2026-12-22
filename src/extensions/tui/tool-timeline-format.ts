@@ -193,7 +193,9 @@ function buildRunGroupSummary(
   if (shared) {
     return { action: verb, rawDetail: shared, repeatSuffix: `... ×${count}` };
   }
-  return { action: verb, rawDetail: `+${count - 1} · ${last.label}` };
+  return last.label
+    ? { action: verb, rawDetail: last.label, repeatSuffix: `, +${count - 1}` }
+    : { action: verb, rawDetail: "" };
 }
 
 function buildEditGroupSummary(
@@ -257,7 +259,7 @@ function formatRailPrefix(
   theme: ToolTimelineTheme,
 ): { plain: string; styled: string } {
   if (!rail || rail === "only") return { plain: pad, styled: pad };
-  const glyph = rail === "last" ? "└ " : "├ ";
+  const glyph = rail === "first" ? "┌ " : rail === "last" ? "└ " : "├ ";
   return { plain: `${pad}${glyph}`, styled: `${pad}${theme.fg("dim", glyph)}` };
 }
 

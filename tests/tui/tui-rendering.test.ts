@@ -321,7 +321,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     const railLines = formatEpochToolLines([readNodes, [runNode]], 80, 1, ANY_ANSI_THEME);
     const railRendered = await renderInVirtualTerminal(railLines, { cols: 80 });
     expect(railRendered.wrappedRows).toEqual([]);
-    expect(railRendered.rows[0]).toContain("├ ● Explored 5 files (a.ts, b.ts, c.ts, +2)");
+    expect(railRendered.rows[0]).toContain("┌ ● Explored 5 files (a.ts, b.ts, c.ts, +2)");
     expect(railRendered.rows[1]).toContain("└ ● Ran (pnpm test) (ctrl+o to expand)");
 
     // Long epochs (> 5 groups) fold middle actions on the tree spine without wrapping
@@ -342,7 +342,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       expect(folded).toHaveLength(5);
       const foldedVt = await renderInVirtualTerminal(folded, { cols });
       expect(foldedVt.wrappedRows).toEqual([]);
-      expect(foldedVt.rows[0]).toContain("├ ● Explored 1 file (first.ts)");
+      expect(foldedVt.rows[0]).toContain("┌ ● Explored 1 file (first.ts)");
       expect(foldedVt.rows[1]).toContain("├ ● Edited 1 file (second.ts)");
       expect(foldedVt.rows[2]).toContain("│ … 4 more actions (2 reads, 1 edit, 1 command: 1 failed)");
       expect(foldedVt.rows[3]).toContain("├ ● Edited 1 file (penult.ts)");
@@ -385,7 +385,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     const btwVt = await renderInVirtualTerminal(btwLines, { cols: 80, rows: btwLines.length + 2 });
     expect(btwVt.wrappedRows).toEqual([]);
     const btwText = btwVt.rows.join("\n");
-    expect(btwText).toContain("├ ● Explored 4 files (one.ts, two.ts, three.ts, +1)");
+    expect(btwText).toContain("┌ ● Explored 4 files (one.ts, two.ts, three.ts, +1)");
     expect(btwText).toContain("│ … 3 more actions (1 read, 1 edit, 1 command: 1 failed) …");
     expect(btwText).toContain("└ ● Ran (git status)");
     expect(btwText).not.toContain("ctrl+o to expand");
