@@ -295,20 +295,6 @@ function applyMountsToSystemPrompt(
   opts.skills = nextSkills;
 }
 
-function classifyMountedSkillTier(
-  skillName: string,
-  mounts: ResolvedMounts,
-  state: MountsRuntimeState,
-  cwd: string,
-): "allow" | "block" | null {
-  if (mounts.skills.disabled.some((s) => s.name === skillName)) return "block";
-  const inMountedAllowed =
-    mounts.skills.always.some((s) => s.name === skillName) || mounts.skills.manual.some((s) => s.name === skillName);
-  if (!state.cachedYieldedBundledNames.has(skillName) && inMountedAllowed) return "allow";
-  if (state.lastCwd === cwd && state.cachedDisabledNativeNames.has(skillName)) return "block";
-  return null;
-}
-
 function isSingleSkillDisabled(
   pi: ExtensionAPI,
   skillName: string,
@@ -322,12 +308,14 @@ function isSingleSkillDisabled(
   },
   env: NodeJS.ProcessEnv,
 ): boolean {
-  const mountedDecision = classifyMountedSkillTier(skillName, snapshot.mounts, state, ctx.cwd);
-  if (mountedDecision === "block") return true;
-  if (mountedDecision === "allow") return false;
-
+  // Pi loads native auto-discovered skills ahead of extension resources_discover on name collisions,
+  // so check loaded Pi commands, cached disabled natives, and on-disk native roots before allowing an external mount.
   const loadedTier = resolveLoadedSkillCommandTier(pi, skillName, snapshot.tierRules, snapshot.mounts.nameLists);
   if (loadedTier === "disabled") return true;
+
+  if (state.lastCwd === ctx.cwd && state.cachedDisabledNativeNames.has(skillName)) return true;
+
+  if (snapshot.mounts.skills.disabled.some((s) => s.name === skillName)) return true;
 
   const nativeTier = resolveNativeSkillTierOnDisk(
     skillName,
@@ -339,7 +327,13 @@ function isSingleSkillDisabled(
     env,
   );
   if (nativeTier === "disabled") return true;
-  if (nativeTier || loadedTier) return false;
+
+  const inMountedAllowed =
+    snapshot.mounts.skills.always.some((s) => s.name === skillName) ||
+    snapshot.mounts.skills.manual.some((s) => s.name === skillName);
+  if ((!state.cachedYieldedBundledNames.has(skillName) && inMountedAllowed) || nativeTier || loadedTier) {
+    return false;
+  }
 
   return (
     evaluateSkillTier({ name: skillName, filePath: skillName, frontmatter: {} }, snapshot.tierRules, snapshot.mounts.nameLists) ===

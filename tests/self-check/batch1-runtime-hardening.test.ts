@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, UsageRecord } from "@earendil-works/pi-coding-agent";
@@ -498,5 +498,88 @@ describe("Batch 1 runtime hardening self-check", () => {
     const results = (handlers.get("input") ?? []).map((fn) => fn({ text: "/skill:deploy prod" }, ctx));
     expect(results).toContainEqual({ action: "handled" });
     expect(notifications.some((m) => m.includes("disabled"))).toBe(true);
+  });
+
+  it("blocks /skill:<name> when a native skill is disabled even if an external mount provides an allowed skill with the same name", async () => {
+    const teaHome = makeTempDir("tea-b1-mount-collision-home-");
+    const repo = makeTempDir("tea-b1-mount-collision-repo-");
+    const extSkills = makeTempDir("tea-b1-mount-collision-ext-");
+
+    // Native skill in <TEA_HOME>/skills/shared-skill disabled via pathGlob
+    const nativeSkillDir = join(teaHome, "skills", "shared-skill");
+    mkdirSync(nativeSkillDir, { recursive: true });
+    const nativeSkillFile = join(nativeSkillDir, "SKILL.md");
+    writeFileSync(nativeSkillFile, "---\nname: shared-skill\ndescription: Native disabled\n---\nNative.\n", "utf8");
+
+    // External non-bundled mount with same name (allowed) + distinct external-only frontmatter-allowed skill
+    const extCollidingDir = join(extSkills, "shared-skill");
+    const extUniqueDir = join(extSkills, "ext-only");
+    mkdirSync(extCollidingDir, { recursive: true });
+    mkdirSync(extUniqueDir, { recursive: true });
+    writeFileSync(join(extCollidingDir, "SKILL.md"), "---\nname: shared-skill\ndescription: External allowed\nmode: ok\n---\nExternal.\n", "utf8");
+    writeFileSync(join(extUniqueDir, "SKILL.md"), "---\nname: ext-only\ndescription: External unique\nmode: ok\n---\nUnique.\n", "utf8");
+
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        bundledExtensions: { teaConfig: false, teaStack: false, teaMcp: false, teaGuard: false, teaWorkflow: false },
+        mounts: {
+          skills: [extSkills],
+          skillTiers: [
+            { match: { pathGlob: `${realpathSync(teaHome).replace(/\\/g, "/")}/skills/**` }, tier: "disabled" },
+            { match: { frontmatter: { mode: "ok" } }, tier: "always" },
+            { match: { nameGlob: "*" }, tier: "disabled" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const notifications: string[] = [];
+    const pi = {
+      on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      getCommands: () => [
+        { name: "skill:shared-skill", source: "skill", sourceInfo: { path: nativeSkillFile } },
+      ],
+    } as unknown as ExtensionAPI;
+
+    registerMountsExtension(pi, { ...process.env, HOME: teaHome, TEA_HOME: teaHome });
+    const ctx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        notify(msg: string) {
+          notifications.push(msg);
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    // Turn 1: colliding disabled native skill MUST be blocked
+    const turn1Blocked = (handlers.get("input") ?? []).map((fn) => fn({ text: "/skill:shared-skill run" }, ctx));
+    expect(turn1Blocked).toContainEqual({ action: "handled" });
+    expect(notifications.some((m) => m.includes("shared-skill") && m.includes("disabled"))).toBe(true);
+
+    // Positive control: non-colliding frontmatter-allowed external skill remains allowed despite trailing wildcard disabled rule
+    const allowedUnique = (handlers.get("input") ?? []).map((fn) => fn({ text: "/skill:ext-only run" }, ctx));
+    expect(allowedUnique).toContainEqual({ action: "continue" });
+
+    // Even when pi.getCommands is unavailable (Turn-1 disk scan + post-before_agent_start cache), colliding disabled native skill stays blocked
+    const handlersNoCmd = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const piNoCmd = {
+      on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlersNoCmd.get(event) ?? [];
+        list.push(fn);
+        handlersNoCmd.set(event, list);
+      },
+    } as unknown as ExtensionAPI;
+    registerMountsExtension(piNoCmd, { ...process.env, HOME: teaHome, TEA_HOME: teaHome });
+    const turn1DiskBlocked = (handlersNoCmd.get("input") ?? []).map((fn) => fn({ text: "/skill:shared-skill run" }, ctx));
+    expect(turn1DiskBlocked).toContainEqual({ action: "handled" });
   });
 });
