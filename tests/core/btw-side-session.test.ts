@@ -12,7 +12,7 @@ import type { GuardrailsConfig } from "../../src/core/config-schema.js";
 
 const BASE_GUARDRAILS: GuardrailsConfig = {
   readonly: false,
-  gitWriteAuth: true,
+  gitWriteAuth: false,
   secretDrop: true,
 };
 

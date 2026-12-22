@@ -541,7 +541,7 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
   };
   const effectiveGuardrails: GuardrailsConfig = request.guardrails ?? {
     readonly: false,
-    gitWriteAuth: true,
+    gitWriteAuth: false,
     secretDrop: true,
     protectedPaths: [],
   };

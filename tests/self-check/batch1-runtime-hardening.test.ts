@@ -332,6 +332,7 @@ describe("Batch 1 runtime hardening self-check", () => {
       join(teaHome, "tea.config.json"),
       JSON.stringify({
         guardrails: {
+          gitWriteAuth: true,
           protectedPaths: [{ glob: "**/.env", reason: "No env writes" }],
         },
         gates: [

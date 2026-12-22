@@ -16,7 +16,7 @@ const STARTER_TEA_CONFIG = {
   },
   guardrails: {
     readonly: false,
-    gitWriteAuth: true,
+    gitWriteAuth: false,
     secretDrop: true,
   },
 };

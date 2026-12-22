@@ -135,7 +135,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 {
   "guardrails": {
     "readonly": false,
-    "gitWriteAuth": true,
+    "gitWriteAuth": false,
     "secretDrop": true,
     "protectWorkflowState": true,
     "redactToolOutput": false,
@@ -149,7 +149,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 ```
 
 - `readonly` (default `false`): hard read-only guardrail (also toggleable per-session via `/readonly on|off`).
-- `gitWriteAuth` (default `true`): blocks Git write commands unless authorized once via `/git-allow`.
+- `gitWriteAuth` (default `false`): opt-in guardrail that blocks Git write commands unless authorized once via `/git-allow` (subagents, `/btw`, and `background_task` unconditionally block `git commit` regardless of this setting).
 - `secretDrop` (default `true`): blocks writing high-confidence secrets in `write`/`edit` and mutating shell commands.
 - `protectWorkflowState` (defaults to `bundledExtensions.teaWorkflow`): blocks direct writes to `twl.run.v1` `run.json`/`.run.lock` while allowing `tea-workflow` CLI updates.
 - `redactToolOutput` (default `false`, main session): redacts high-confidence secrets from `tool_result` text blocks.

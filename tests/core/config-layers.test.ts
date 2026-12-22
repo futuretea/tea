@@ -39,10 +39,14 @@ describe("config-layers", () => {
     const repo = makeTempDir("tea-repo-");
     mkdirSync(join(repo, ".tea"), { recursive: true });
 
+    // Built-in default keeps gitWriteAuth opt-in (false)
+    expect(resolveEffectiveConfig(teaHome, repo, {}).effective.guardrails.gitWriteAuth).toBe(false);
+
     writeFileSync(
       join(teaHome, "tea.config.json"),
       JSON.stringify({
         mounts: { rules: ["/trusted/rule.md"], skills: ["/trusted/skills"], skillTiers: [] },
+        guardrails: { gitWriteAuth: true, secretDrop: true },
         gates: [
           {
             id: "corp-gate",

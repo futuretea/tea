@@ -401,10 +401,11 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const failGateScript = join(repo, "always-fail-gate.mjs");
     writeFileSync(failGateScript, `process.stdout.write("violation: bad code"); process.exit(1);\n`, "utf8");
 
-    // Configure failing local gate (trusted local layer)
+    // Configure failing local gate (trusted local layer) with opt-in gitWriteAuth enabled
     writeFileSync(
       join(teaHome, "tea.local.json"),
       JSON.stringify({
+        guardrails: { gitWriteAuth: true },
         gates: [
           {
             id: "local-fail-gate",
@@ -1404,6 +1405,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     writeFileSync(
       join(teaHome, "tea.config.json"),
       JSON.stringify({
+        guardrails: { gitWriteAuth: true },
         mounts: {
           skillTiers: [{ match: { nameGlob: "blocked-*" }, tier: "disabled" }],
         },
@@ -2672,6 +2674,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       join(teaHome, "tea.local.json"),
       JSON.stringify({
         bundledExtensions: { teaGuard: false },
+        guardrails: { gitWriteAuth: true },
         gates: [
           { id: "toggle-gate", command: [process.execPath, toggleGate], triggers: ["pre_commit", "manual"], timeoutMs: 3000, enabled: true, onMissing: "block" },
           { id: "pre-commit-only", command: [process.execPath, preCommitOnlyGate], triggers: ["pre_commit"], timeoutMs: 3000, enabled: true, onMissing: "block" },
@@ -2971,5 +2974,57 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     // 5. Exiting Plan Mode clears effective readonly
     await harness.runCommand("plan", "exit", ctx);
     expect(isEffectiveSessionReadonly(ctx, env)).toBe(false);
+  });
+
+  it("allows git commit without gitWriteAuth prompt by default while still enforcing pre_commit gates", async () => {
+    const teaHome = makeTempDir("tea-sc-default-git-home-");
+    const repo = makeTempDir("tea-sc-default-git-repo-");
+    const flagFile = join(repo, "precommit-pass.flag");
+    const gateScript = join(repo, "precommit-check.mjs");
+    writeFileSync(
+      gateScript,
+      `import { existsSync } from "node:fs";\nif (!existsSync(${JSON.stringify(flagFile)})) { console.log("precommit-fail"); process.exit(1); }\nconsole.log("precommit-ok");\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({
+        bundledExtensions: { teaGuard: false },
+        gates: [
+          {
+            id: "default-precommit-gate",
+            command: [process.execPath, gateScript],
+            triggers: ["pre_commit"],
+            timeoutMs: 3000,
+            enabled: true,
+            onMissing: "block",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    const ctx = harness.makeCtx(repo, { hasUI: true, confirmResult: false });
+
+    // Default gitWriteAuth is false -> no confirm prompt / guard-git-write-auth, but pre_commit gate STILL blocks
+    const blocked = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "dg-1", toolName: "bash", input: { command: 'git commit -m "default"' } } as ToolCallEvent,
+      ctx,
+    );
+    expect(harness.getConfirmCalls()).toBe(0);
+    expect(blocked.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("guard-git-write-auth"))).toBe(false);
+    expect(blocked.some((r) => (r as { reason?: string } | undefined)?.reason?.includes("[pre_commit gate blocked]"))).toBe(true);
+
+    // Once pre_commit gate passes, git commit succeeds directly without /git-allow
+    writeFileSync(flagFile, "ok\n", "utf8");
+    const allowed = await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "dg-2", toolName: "bash", input: { command: 'git commit -m "default"' } } as ToolCallEvent,
+      ctx,
+    );
+    expect(harness.getConfirmCalls()).toBe(0);
+    expect(allowed.every((r) => r === undefined)).toBe(true);
   });
 });

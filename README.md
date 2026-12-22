@@ -156,7 +156,7 @@ Configure synchronous tool-call guardrails in Layer 2–3 (`protectedPaths` is a
 {
   "guardrails": {
     "readonly": false,
-    "gitWriteAuth": true,
+    "gitWriteAuth": false,
     "secretDrop": true,
     "protectWorkflowState": true,
     "redactToolOutput": false,
@@ -169,6 +169,7 @@ Configure synchronous tool-call guardrails in Layer 2–3 (`protectedPaths` is a
 }
 ```
 
+- `guardrails.gitWriteAuth` (Layer 2–3, default `false`): opt-in guardrail that requires one-time confirmation (`/git-allow` or TUI confirm) before main-session Git write commands (`git commit`, `git push`, `git reset --hard`, `git tag`, etc.); subagents, `/btw`, and `background_task` unconditionally block `git commit` regardless of this setting, and configured `pre_commit` gates still run on `git commit`.
 - `guardrails.protectedPaths`: synchronously blocks `write`/`edit` and shell-level write/delete commands targeting matching paths while allowing reads and controller CLI invocations.
 - `guardrails.protectWorkflowState` (Layer 2–3, defaults to `bundledExtensions.teaWorkflow`): protects `twl.run.v1` `run.json` and `.run.lock` state files (including tracked custom `runs_dir` runs and symlink aliases) from direct `write`/`edit` or mutating shell commands across main sessions, subagents, and `/btw`, while allowing `tea-workflow` CLI updates and read-only inspection.
 - Optional Layer 2–3 main-session guardrails (all **off** by default; apply to main-session tool execution, not subagent or `/btw` child sessions):
