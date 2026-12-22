@@ -20,6 +20,7 @@ export interface DashboardRunningItem {
   readonly steps?: readonly SubagentStepRecord[];
   readonly preview?: string;
   readonly streamLines?: readonly string[];
+  readonly stoppable?: boolean;
 }
 
 export interface DashboardAgentItem {
@@ -211,7 +212,7 @@ export class SubagentDashboardState {
     if (data === "r" && current.kind === "history" && current.item.messages.length > 0) {
       return { kind: "prefill_resume", runId: current.item.id };
     }
-    if (data === "x" && current.kind === "running") {
+    if (data === "x" && current.kind === "running" && current.item.stoppable !== false) {
       return { kind: "stop_bg", bgId: current.item.id };
     }
     return null;
@@ -266,7 +267,7 @@ export class SubagentDashboardState {
     if (data === "r" && current?.kind === "history" && current.item.messages.length > 0) {
       return { kind: "prefill_resume", runId: current.item.id };
     }
-    if (data === "x" && current?.kind === "running") {
+    if (data === "x" && current?.kind === "running" && current.item.stoppable !== false) {
       return { kind: "stop_bg", bgId: current.item.id };
     }
     return null;

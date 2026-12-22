@@ -58,9 +58,9 @@ function renderBottomRule(width: number, theme: FooterThemeAdapter): string {
 function renderTabBar(active: SubagentDashboardTab, runningCount: number, historyCount: number, agentCount: number, width: number, theme: FooterThemeAdapter): string {
   const totalRuns = runningCount + historyCount;
   const tabs: Array<{ id: SubagentDashboardTab; label: string }> = [
-    { id: "runs", label: `1 Runs (${runningCount > 0 ? `${runningCount} running/` : ""}${totalRuns})` },
-    { id: "agents", label: `2 Agents (${agentCount})` },
-    { id: "settings", label: "3 Settings" },
+    { id: "runs", label: `Runs (${runningCount > 0 ? `${runningCount} running/` : ""}${totalRuns})` },
+    { id: "agents", label: `Agents (${agentCount})` },
+    { id: "settings", label: "Settings" },
   ];
   const rendered = tabs.map((t) =>
     t.id === active ? theme.bold(theme.fg("accent", `[${t.label}]`)) : theme.fg("dim", t.label),
@@ -112,7 +112,7 @@ function renderRunsTab(state: SubagentDashboardState, width: number, theme: Foot
   if (rows.length === 0) {
     return [
       clamp(`  ${theme.fg("muted", "No subagent runs in this session yet.")}`, width),
-      clamp(`  ${theme.fg("dim", "Use /agents @<role> <prompt> or switch to Agents (2) to launch one.")}`, width),
+      clamp(`  ${theme.fg("dim", "Use /agents @<role> <prompt> or press Tab to switch to Agents.")}`, width),
     ];
   }
   const win = computeWindow(rows.length, snap.runIndex, MAX_LIST_ROWS);
@@ -305,7 +305,7 @@ function renderDetailView(state: SubagentDashboardState, width: number, theme: F
     { key: "↑↓/PgUp/PgDn", label: "scroll" },
     { key: "g/End", label: "top/tail" },
     ...(row.kind === "history" && row.item.messages.length > 0 ? [{ key: "r", label: "resume" }] : []),
-    ...(row.kind === "running" ? [{ key: "x", label: "stop" }] : []),
+    ...(row.kind === "running" && row.item.stoppable !== false ? [{ key: "x", label: "stop" }] : []),
     { key: "Esc", label: "back" },
   ];
   lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, width), renderBottomRule(width, theme));
@@ -320,7 +320,7 @@ function buildListFooterHints(state: SubagentDashboardState): ActionHintItem[] {
       { key: "↑↓", label: "move" },
       ...(sel ? [{ key: "Enter", label: "inspect" }] : []),
       ...(sel?.kind === "history" && sel.item.messages.length > 0 ? [{ key: "r", label: "resume" }] : []),
-      ...(sel?.kind === "running" ? [{ key: "x", label: "stop" }] : []),
+      ...(sel?.kind === "running" && sel.item.stoppable !== false ? [{ key: "x", label: "stop" }] : []),
       { key: "Tab", label: "switch" },
       { key: "Esc", label: "close" },
     ];

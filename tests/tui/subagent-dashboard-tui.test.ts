@@ -26,9 +26,15 @@ import {
   BG_SUBAGENT_RESULT_MESSAGE_TYPE,
   BackgroundSubagentManager,
 } from "../../src/extensions/subagent/background-manager.js";
+import {
+  ForegroundSubagentTracker,
+  instrumentParallelSpecsForTracker,
+  trackSingleSubagentActivity,
+} from "../../src/extensions/subagent/foreground-tracker.js";
 import { getSubagentArgumentCompletions, handleSubagentSlashCommand } from "../../src/extensions/subagent/subagent-slash.js";
 import {
   TeaSubagentDashboard,
+  buildSubagentDashboardData,
   openSubagentDashboard,
 } from "../../src/extensions/subagent/subagent-panel.js";
 import { parseOverrideCommandArgs } from "../../src/extensions/subagent-override-commands.js";
@@ -964,5 +970,172 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     });
     expect(customOpened).toBe(false);
     expect(missingNotices).toEqual([{ text: 'No subagent run found with id "nonexistent-run".', level: "warning" }]);
+  });
+
+  it("renders unnumbered tabs and tracks foreground single & parallel runs live in /agents dashboard", async () => {
+    const tracker = new ForegroundSubagentTracker();
+    const bgManager = new BackgroundSubagentManager(new Map());
+    const historyStore = new SubagentRunHistoryStore();
+    const effective = {
+      subagents: { defaultCapability: "readonly", profiles: {} },
+    } as never;
+    const mounted = { agents: [], byName: new Map(), warnings: [] };
+    const ctx = {
+      model: { provider: "openai", id: "gpt-5" },
+      sessionManager: { getEntries: () => [], getBranch: () => [] },
+    } as unknown as ExtensionContext;
+
+    // 1) Foreground single run appears in /agents Runs tab (not 0), preserves maxTurns, stoppable=false, unnumbered tabs
+    const handle = tracker.start({
+      role: "code-reviewer",
+      capability: "readonly-shell",
+      prompt: "Audit live diff",
+      model: "openai/gpt-5",
+      effort: "high",
+      maxTurns: 12,
+      detail: "grep /auth/ src/",
+    });
+    handle.updateFromProgress({
+      kind: "subagent_progress",
+      turn: 2,
+      toolCalls: 3,
+      usage: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, cost: 0 },
+      steps: [{ toolName: "read", detail: "src/index.ts", status: "running" }],
+      preview: "Reviewing diff live...",
+    });
+
+    const data = buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker: tracker });
+    expect(data.running).toHaveLength(1);
+    expect(data.running[0]?.id).toBe(handle.id);
+    expect(data.running[0]?.maxTurns).toBe(12);
+    expect(data.running[0]?.stoppable).toBe(false);
+
+    const state = new SubagentDashboardState(data);
+    const rendered = renderSubagentDashboard(state, 90, ANSI_THEME).map(stripAnsi).join("\n");
+    expect(rendered).toContain("[Runs (1 running/1)]");
+    expect(rendered).toContain("Agents (1)");
+    expect(rendered).toContain("Settings");
+    expect(rendered).not.toContain("1 Runs");
+    expect(rendered).not.toContain("2 Agents");
+    expect(rendered).not.toContain("3 Settings");
+    expect(rendered).toContain(`#${handle.id}`);
+    expect(rendered).not.toContain("x stop");
+    // Pressing 'x' on non-stoppable foreground run does nothing
+    expect(state.handleInput("x")).toBeNull();
+    // Detail view shows live steps/preview and also omits 'x stop'
+    state.handleInput("\r");
+    const detail = renderSubagentDashboard(state, 90, ANSI_THEME).map(stripAnsi).join("\n");
+    expect(detail).toContain("Reviewing diff live...");
+    expect(detail).not.toContain("x stop");
+    expect(state.handleInput("x")).toBeNull();
+
+    // Finishing foreground run removes it from running and maps completedIdMap for detail handoff
+    handle.finish("run-42");
+    expect(tracker.listRunning()).toEqual([]);
+    expect(tracker.getCompletedHistoryIdMap()[handle.id]).toBe("run-42");
+
+    // 2) Parallel workers appear individually, stay anchored across terminal syncProgress, and hand off to history on finishAll
+    const parallelSpecs = [
+      { id: "sec", request: { prompt: "audit auth", cwd: "/repo", agentDir: "/tea", capability: "readonly" as const, agentName: "security" } },
+      { id: "perf", request: { prompt: "audit perf", cwd: "/repo", agentDir: "/tea", capability: "readonly" as const } },
+    ];
+    const instrumented = instrumentParallelSpecsForTracker(tracker, parallelSpecs);
+    instrumented.syncProgress({
+      total: 2,
+      completed: 0,
+      failed: 0,
+      running: 1,
+      queued: 1,
+      startedAt: Date.now(),
+      tasks: [
+        { id: "sec", agent: "security", capability: "readonly", state: "running" },
+        { id: "perf", capability: "readonly", state: "queued" },
+      ],
+    });
+    expect(tracker.listRunning().map((r) => r.role)).toEqual(["security"]);
+    const secFgId = tracker.listRunning()[0]!.id;
+    instrumented.specs[0]?.request.onActivity?.({
+      kind: "tool_call",
+      turn: 1,
+      toolName: "grep",
+      detail: "/secret/ src/",
+    });
+    expect(tracker.listRunning()[0]?.toolCalls).toBe(1);
+
+    // Inspect running parallel worker in detail view; terminal syncProgress keeps it anchored until finishAll hands off
+    const parallelDash = new SubagentDashboardState(
+      buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker: tracker }),
+    );
+    parallelDash.handleInput("\r");
+    expect(parallelDash.snapshot.view).toBe("detail");
+    expect(parallelDash.snapshot.selectedRun?.item.id).toBe(secFgId);
+
+    instrumented.syncProgress({
+      total: 2,
+      completed: 1,
+      failed: 0,
+      running: 1,
+      queued: 0,
+      startedAt: Date.now(),
+      tasks: [
+        { id: "sec", agent: "security", capability: "readonly", state: "completed" },
+        { id: "perf", capability: "readonly", state: "running" },
+      ],
+    });
+    parallelDash.updateData(
+      buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker: tracker }),
+    );
+    expect(parallelDash.snapshot.view).toBe("detail");
+    expect(parallelDash.snapshot.selectedRun?.item.id).toBe(secFgId);
+
+    // Persist history then finishAll -> detail view smoothly hands off from fg-id to persisted history run id
+    const savedSec = historyStore.record({
+      role: "security",
+      agent: "security",
+      capability: "readonly",
+      cwd: "/repo",
+      prompt: "audit auth",
+      status: "completed",
+      summary: "Security audit clean.",
+      turnsUsed: 1,
+      durationMs: 250,
+      toolCalls: 1,
+      usage: createEmptySubagentUsage(),
+      steps: [],
+      mutated: false,
+      messages: [],
+    });
+    instrumented.finishAll([savedSec.id, undefined]);
+    expect(tracker.listRunning()).toEqual([]);
+    parallelDash.updateData(
+      buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker: tracker }),
+    );
+    expect(parallelDash.snapshot.view).toBe("detail");
+    expect(parallelDash.snapshot.selectedRun?.kind).toBe("history");
+    expect(parallelDash.snapshot.selectedRun?.item.id).toBe(savedSec.id);
+
+    // 3) Stale callbacks after resetSession() never resurrect running entries or pollute completedHistoryIds
+    const staleSingle = trackSingleSubagentActivity(tracker, parallelSpecs[0]!.request, "wf:node-1");
+    const staleParallel = instrumentParallelSpecsForTracker(tracker, parallelSpecs);
+    tracker.resetSession();
+    expect(tracker.listRunning()).toEqual([]);
+    staleSingle.onActivity({ kind: "tool_call", turn: 1, toolName: "read", detail: "a.ts" });
+    staleSingle.handle.finish("stale-run-id");
+    staleParallel.syncProgress({
+      total: 2,
+      completed: 0,
+      failed: 0,
+      running: 1,
+      queued: 1,
+      startedAt: Date.now(),
+      tasks: [
+        { id: "sec", agent: "security", capability: "readonly", state: "running" },
+        { id: "perf", capability: "readonly", state: "queued" },
+      ],
+    });
+    staleParallel.specs[0]?.request.onActivity?.({ kind: "tool_call", turn: 1, toolName: "read", detail: "b.ts" });
+    staleParallel.finishAll(["stale-parallel-id", undefined]);
+    expect(tracker.listRunning()).toEqual([]);
+    expect(tracker.getCompletedHistoryIdMap()).toEqual({});
   });
 });

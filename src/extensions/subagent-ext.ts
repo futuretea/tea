@@ -53,6 +53,7 @@ import {
 } from "./subagent/subagent-request.js";
 import { attachAgentAutocompleteProvider } from "./subagent/agent-autocomplete.js";
 import { BG_SUBAGENT_RESULT_MESSAGE_TYPE, BackgroundSubagentManager, registerBackgroundSubagentRenderer } from "./subagent/background-manager.js";
+import { ForegroundSubagentTracker, instrumentParallelSpecsForTracker } from "./subagent/foreground-tracker.js";
 import { buildSubagentDashboardData, openSubagentDashboard } from "./subagent/subagent-panel.js";
 
 export { readSessionReadonlyMode };
@@ -121,6 +122,7 @@ async function executeConfiguredSubagent(args: {
   toolLabel: string;
   runKey: string;
   activeRuns: Map<string, ActiveSubagentWidgetEntry>;
+  foregroundTracker: ForegroundSubagentTracker;
   historyStore: SubagentRunHistoryStore;
   signal?: AbortSignal;
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
@@ -150,32 +152,36 @@ async function executeConfiguredSubagent(args: {
     details: initialProgress,
   });
 
-  args.activeRuns.set(args.runKey, { id: args.runKey, role, model, detail: resumedId ? `resuming #${resumedId}` : "starting", startedAt });
+  const initialDetail = resumedId ? `resuming #${resumedId}` : "starting";
+  const fgHandle = args.foregroundTracker.start({
+    role, capability, prompt: request.prompt, model, effort: request.thinkingLevel,
+    startedAt, maxTurns: initialProgress.maxTurns, detail: initialDetail,
+  });
+  args.activeRuns.set(args.runKey, { id: args.runKey, role, model, detail: initialDetail, startedAt });
   syncActiveSubagentsWidget(args.ctx, args.activeRuns);
 
   const onActivity = createSingleActivityUpdater({
-    toolLabel: args.toolLabel,
-    role,
-    capability,
-    model,
-    effort: request.thinkingLevel,
-    maxTurns: initialProgress.maxTurns,
-    startedAt,
-    onUpdate: args.onUpdate,
+    toolLabel: args.toolLabel, role, capability, model, effort: request.thinkingLevel,
+    maxTurns: initialProgress.maxTurns, startedAt,
+    onUpdate: (partial) => {
+      fgHandle.updateFromProgress(partial.details as never);
+      args.onUpdate?.(partial);
+    },
     onDetailChange: (detail) => {
+      fgHandle.updateDetail(detail);
       args.activeRuns.set(args.runKey, { id: args.runKey, role, model, detail, startedAt });
       syncActiveSubagentsWidget(args.ctx, args.activeRuns);
     },
   });
 
+  let completedRunId: string | undefined;
   try {
     const modelRuntime = await args.runtimeCache.get(request.agentDir).catch(() => undefined);
     const rawResult = await runSubagent({ ...request, modelRuntime, resumeMessages, resumeSessionId, onActivity });
     const publicResult = persistRunHistory(args.historyStore, rawResult, {
-      prompt: request.prompt,
-      cwd: args.ctx.cwd,
-      resumedId,
+      prompt: request.prompt, cwd: args.ctx.cwd, resumedId,
     });
+    completedRunId = publicResult.runId;
     recordSubagentUsage(args.pi, publicResult, "subagent");
     return {
       text: formatSubagentOutput(args.toolLabel, publicResult, skipped),
@@ -183,6 +189,7 @@ async function executeConfiguredSubagent(args: {
       ...(publicResult.status === "error" ? { isError: true } : {}),
     };
   } finally {
+    fgHandle.finish(completedRunId);
     args.activeRuns.delete(args.runKey);
     syncActiveSubagentsWidget(args.ctx, args.activeRuns);
   }
@@ -227,6 +234,7 @@ async function executeParallelReadonlySubagents(args: {
   maxConcurrency?: number;
   runKey: string;
   activeRuns: Map<string, ActiveSubagentWidgetEntry>;
+  foregroundTracker: ForegroundSubagentTracker;
   historyStore: SubagentRunHistoryStore;
   signal?: AbortSignal;
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
@@ -240,18 +248,22 @@ async function executeParallelReadonlySubagents(args: {
   const sharedRuntime = built.specs[0]
     ? await args.runtimeCache.get(built.specs[0].request.agentDir).catch(() => undefined)
     : undefined;
-  const specs = sharedRuntime ? built.specs.map((s) => ({ ...s, request: { ...s.request, modelRuntime: sharedRuntime } })) : built.specs;
+  const baseSpecs = sharedRuntime ? built.specs.map((s) => ({ ...s, request: { ...s.request, modelRuntime: sharedRuntime } })) : built.specs;
+  const tracked = instrumentParallelSpecsForTracker(args.foregroundTracker, baseSpecs);
+  const specs = tracked.specs;
 
   const startedAt = Date.now();
   args.activeRuns.set(args.runKey, { id: args.runKey, role: `parallel(${specs.length})`, detail: `0/${specs.length} done`, startedAt });
   syncActiveSubagentsWidget(args.ctx, args.activeRuns);
 
+  let savedRunIds: Array<string | undefined> | undefined;
   try {
     const rawResult = await runParallelReadonlySubagents({
       tasks: specs,
       maxConcurrency: args.maxConcurrency,
       signal: args.signal,
       onProgress: (progress) => {
+        tracked.syncProgress(progress);
         args.activeRuns.set(args.runKey, {
           id: args.runKey,
           role: `parallel(${progress.total})`,
@@ -273,6 +285,7 @@ async function executeParallelReadonlySubagents(args: {
       recordSubagentUsage(args.pi, saved, "subagent");
       return { ...item, result: saved };
     });
+    savedRunIds = publicResults.map((item) => item.result.runId);
     const publicSuite: ParallelReadonlySubagentsResult = { ...rawResult, results: publicResults };
     return {
       text: formatParallelSubagentOutput(publicSuite),
@@ -280,6 +293,7 @@ async function executeParallelReadonlySubagents(args: {
       ...(publicSuite.completed === 0 ? { isError: true } : {}),
     };
   } finally {
+    tracked.finishAll(savedRunIds);
     args.activeRuns.delete(args.runKey);
     syncActiveSubagentsWidget(args.ctx, args.activeRuns);
   }
@@ -348,12 +362,9 @@ function injectMountedAgentCatalog(
 }
 
 function registerParallelReadonlySubagentsTool(
-  pi: ExtensionAPI,
-  env: NodeJS.ProcessEnv,
-  activeRuns: Map<string, ActiveSubagentWidgetEntry>,
-  historyStore: SubagentRunHistoryStore,
-  blink: SubagentBlinkController,
-  runtimeCache: SessionModelRuntimeCache,
+  pi: ExtensionAPI, env: NodeJS.ProcessEnv, activeRuns: Map<string, ActiveSubagentWidgetEntry>,
+  foregroundTracker: ForegroundSubagentTracker, historyStore: SubagentRunHistoryStore,
+  blink: SubagentBlinkController, runtimeCache: SessionModelRuntimeCache,
 ): void {
   pi.registerTool({
     name: "parallel_readonly_subagents",
@@ -369,35 +380,18 @@ function registerParallelReadonlySubagentsTool(
     renderResult: (result, options, theme, context) => renderParallelResultComponent(result, options, theme, context, blink),
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       const outcome = await executeParallelReadonlySubagents({
-        tasks: params.tasks,
-        maxConcurrency: params.maxConcurrency,
-        runKey: `parallel:${toolCallId}`,
-        activeRuns,
-        historyStore,
-        signal,
-        onUpdate,
-        ctx,
-        env,
-        pi,
-        runtimeCache,
+        tasks: params.tasks, maxConcurrency: params.maxConcurrency, runKey: `parallel:${toolCallId}`,
+        activeRuns, foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache,
       });
-      return {
-        content: [{ type: "text", text: outcome.text }],
-        details: outcome.result,
-        ...(outcome.isError ? { isError: true } : {}),
-      };
+      return { content: [{ type: "text", text: outcome.text }], details: outcome.result, ...(outcome.isError ? { isError: true } : {}) };
     },
   });
 }
 
 function registerSingleSubagentTool(
-  pi: ExtensionAPI,
-  env: NodeJS.ProcessEnv,
-  activeRuns: Map<string, ActiveSubagentWidgetEntry>,
-  historyStore: SubagentRunHistoryStore,
-  blink: SubagentBlinkController,
-  runtimeCache: SessionModelRuntimeCache,
-  bgManager: BackgroundSubagentManager,
+  pi: ExtensionAPI, env: NodeJS.ProcessEnv, activeRuns: Map<string, ActiveSubagentWidgetEntry>,
+  foregroundTracker: ForegroundSubagentTracker, historyStore: SubagentRunHistoryStore,
+  blink: SubagentBlinkController, runtimeCache: SessionModelRuntimeCache, bgManager: BackgroundSubagentManager,
 ): void {
   pi.registerTool({
     name: "subagent",
@@ -421,7 +415,7 @@ function registerSingleSubagentTool(
           details: { status: "running_background", ...launched },
         };
       }
-      const outcome = await executeConfiguredSubagent({ task: params, mode: "configured", toolLabel: "subagent", runKey: `sub:${toolCallId}`, activeRuns, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache });
+      const outcome = await executeConfiguredSubagent({ task: params, mode: "configured", toolLabel: "subagent", runKey: `sub:${toolCallId}`, activeRuns, foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache });
       return { content: [{ type: "text", text: outcome.text }], details: outcome.result, ...(outcome.isError ? { isError: true } : {}) };
     },
   });
@@ -452,17 +446,19 @@ function registerSubagentLifecycleHooks(args: {
   blink: SubagentBlinkController;
   runtimeCache: SessionModelRuntimeCache;
   bgManager: BackgroundSubagentManager;
+  foregroundTracker: ForegroundSubagentTracker;
   onSessionLifecycleChange: () => void;
   catalogWindow: AgentCatalogWindowState;
   resetCachedCatalog: () => void;
   loadSessionCatalogRuntime: (cwd: string, forceRefresh?: boolean) => ReturnType<typeof loadSubagentRuntimeContext>;
 }): void {
-  const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, onSessionLifecycleChange, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime } = args;
+  const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime } = args;
 
   pi.on("session_start", (_event, ctx) => {
     blink.stop();
     onSessionLifecycleChange();
     bgManager.resetSession();
+    foregroundTracker.resetSession();
     activeRuns.clear();
     historyStore.clear();
     runtimeCache.clear();
@@ -477,6 +473,7 @@ function registerSubagentLifecycleHooks(args: {
   pi.on("session_tree", (_event, ctx) => {
     onSessionLifecycleChange();
     bgManager.resetSession();
+    foregroundTracker.resetSession();
     syncActiveSubagentsWidget(ctx, activeRuns);
     resetAgentCatalogWindow(catalogWindow);
     syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
@@ -498,6 +495,7 @@ function registerSubagentLifecycleHooks(args: {
     blink.stop();
     onSessionLifecycleChange();
     bgManager.resetSession();
+    foregroundTracker.resetSession();
     activeRuns.clear();
     historyStore.clear();
     runtimeCache.clear();
@@ -511,7 +509,22 @@ function registerSubagentLifecycleHooks(args: {
   });
 }
 
-export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+function publishManualResultCard(pi: ExtensionAPI, text: string, result: SubagentResult): boolean {
+  if (typeof pi.sendMessage !== "function") return false;
+  const { messages: _messages, sessionId: _sessionId, ...safeDetails } = result;
+  try {
+    pi.sendMessage({ customType: BG_SUBAGENT_RESULT_MESSAGE_TYPE, content: text, display: true, details: safeDetails }, { triggerTurn: false });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function registerSubagentExtension(
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv = process.env,
+  foregroundTracker: ForegroundSubagentTracker = new ForegroundSubagentTracker(),
+): void {
   const activeRuns = new Map<string, ActiveSubagentWidgetEntry>();
   const historyStore = new SubagentRunHistoryStore();
   const completionCache = createCompletionCache();
@@ -540,10 +553,10 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
     return runtime;
   };
 
-  registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime });
+  registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime });
   registerBackgroundSubagentRenderer(pi);
-  registerSingleSubagentTool(pi, env, activeRuns, historyStore, blink, runtimeCache, bgManager);
-  registerParallelReadonlySubagentsTool(pi, env, activeRuns, historyStore, blink, runtimeCache);
+  registerSingleSubagentTool(pi, env, activeRuns, foregroundTracker, historyStore, blink, runtimeCache, bgManager);
+  registerParallelReadonlySubagentsTool(pi, env, activeRuns, foregroundTracker, historyStore, blink, runtimeCache);
 
   pi.registerCommand("agents", {
     description:
@@ -561,11 +574,11 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
         },
         openDashboard: (initialRunId) =>
           openSubagentDashboard({
-            pi, ctx, bgManager, initialRunId, env, getEpoch: () => sessionEpoch,
+            pi, ctx, bgManager, foregroundTracker, initialRunId, env, getEpoch: () => sessionEpoch,
             setActiveCloser: (fn) => { closeActiveDashboard = fn; },
             loadData: () => {
               const { effective, mounted } = loadRuntime(ctx.cwd);
-              return buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager });
+              return buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker });
             },
           }),
         stopBackground: (bgId) => bgManager.stop(bgId),
@@ -573,20 +586,11 @@ export function registerSubagentExtension(pi: ExtensionAPI, env: NodeJS.ProcessE
           const resolved = resolveConfiguredSubagentInput({ task, mode: "configured", toolLabel: "subagent", historyStore, signal: ctx.signal, ctx, env });
           return resolved.ok ? bgManager.launch({ ...resolved, ctx, pi, historyStore, runtimeCache }) : resolved;
         },
-        publishResultCard: (text, result) => {
-          if (typeof pi.sendMessage !== "function") return false;
-          const { messages: _messages, sessionId: _sessionId, ...safeDetails } = result;
-          try {
-            pi.sendMessage({ customType: BG_SUBAGENT_RESULT_MESSAGE_TYPE, content: text, display: true, details: safeDetails }, { triggerTurn: false });
-            return true;
-          } catch {
-            return false;
-          }
-        },
+        publishResultCard: (text, result) => publishManualResultCard(pi, text, result),
         onOverrideCommand: (kind, overrideArgs) =>
           executeSubagentOverrideCommand({ kind, rawArgs: overrideArgs, pi, ctx, env, completionCache, loadRuntime }),
         runTask: (task) =>
-          executeConfiguredSubagent({ task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`, activeRuns, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache }),
+          executeConfiguredSubagent({ task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`, activeRuns, foregroundTracker, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache }),
       });
     },
   });

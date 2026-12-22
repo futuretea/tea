@@ -26,6 +26,7 @@ import {
 } from "../../core/workflow/twl-cli.js";
 import { readSessionReadonlyMode } from "../subagent-overrides.js";
 import { loadSubagentRuntimeContext, prepareSubagentRequest } from "../subagent/subagent-request.js";
+import { type ForegroundSubagentTracker, trackSingleSubagentActivity } from "../subagent/foreground-tracker.js";
 import { type WorkflowObserverController, readSessionWorkflowRunPath } from "./active-run-state.js";
 
 const WorkflowDraftParams = Type.Object({
@@ -364,6 +365,7 @@ async function handleDispatchDelegated(
   observer: WorkflowObserverController,
   signal?: AbortSignal,
   overrides?: { streamFn?: SubagentRequest["streamFn"]; modelRuntime?: ModelRuntime },
+  foregroundTracker?: ForegroundSubagentTracker,
 ) {
   if (!params.prompt?.trim()) {
     return textResult("[workflow_step] dispatch_delegated requires a non-empty prompt.", { mutated: false }, true);
@@ -383,13 +385,20 @@ async function handleDispatchDelegated(
 
   const { attempt, request, executionBody, teaHome } = bound;
   const modelRuntime = overrides?.modelRuntime ?? (await runtimeCache.get(teaHome).catch(() => undefined));
-  const subResult = await runSubagent({
-    ...request,
-    prompt: buildDelegatedPrompt(params.prompt, attempt.readonly, attempt.writeScope),
-    activeWorkflowRunPaths: Array.from(new Set([...(request.activeWorkflowRunPaths ?? []), runPath])),
-    modelRuntime,
-    ...(overrides?.streamFn ? { streamFn: overrides.streamFn } : {}),
-  });
+  const tracked = foregroundTracker ? trackSingleSubagentActivity(foregroundTracker, request, `wf:${attempt.nodeId}`) : undefined;
+  let subResult;
+  try {
+    subResult = await runSubagent({
+      ...request,
+      prompt: buildDelegatedPrompt(params.prompt, attempt.readonly, attempt.writeScope),
+      activeWorkflowRunPaths: Array.from(new Set([...(request.activeWorkflowRunPaths ?? []), runPath])),
+      modelRuntime,
+      ...(tracked ? { onActivity: tracked.onActivity } : {}),
+      ...(overrides?.streamFn ? { streamFn: overrides.streamFn } : {}),
+    });
+  } finally {
+    tracked?.handle.finish();
+  }
   recordSubagentUsage(pi, subResult, "subagent");
   observer.refreshRun(ctx, { notifyOnTerminal: false, force: true });
 
@@ -491,6 +500,7 @@ async function executeWorkflowStepTool(
   observer: WorkflowObserverController,
   signal?: AbortSignal,
   overrides?: { streamFn?: SubagentRequest["streamFn"]; modelRuntime?: ModelRuntime },
+  foregroundTracker?: ForegroundSubagentTracker,
 ) {
   if (!observer.isEnabled(ctx.cwd)) {
     return textResult("[workflow_step] Bundled tea-workflow is disabled.", { mutated: false }, true);
@@ -527,7 +537,7 @@ async function executeWorkflowStepTool(
     });
   }
   if (params.action === "dispatch_delegated") {
-    return await handleDispatchDelegated(pi, params, runPath, snap, repoRoot, ctx, env, runtimeCache, observer, signal, overrides);
+    return await handleDispatchDelegated(pi, params, runPath, snap, repoRoot, ctx, env, runtimeCache, observer, signal, overrides, foregroundTracker);
   }
   if (params.action === "complete") {
     return await handleCompleteAction(params, runPath, snap, repoRoot, ctx, env, observer, signal);
@@ -549,6 +559,7 @@ export function registerWorkflowTools(
   observer: WorkflowObserverController,
   env: NodeJS.ProcessEnv = process.env,
   overrides?: { streamFn?: SubagentRequest["streamFn"]; modelRuntime?: ModelRuntime },
+  foregroundTracker?: ForegroundSubagentTracker,
 ): { clearRuntimeCache: () => void } {
   const runtimeCache = new SessionModelRuntimeCache();
 
@@ -576,7 +587,7 @@ export function registerWorkflowTools(
     parameters: WorkflowStepParams,
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      return await executeWorkflowStepTool(pi, params, ctx, env, runtimeCache, observer, signal, overrides);
+      return await executeWorkflowStepTool(pi, params, ctx, env, runtimeCache, observer, signal, overrides, foregroundTracker);
     },
   });
 

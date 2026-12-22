@@ -31,6 +31,7 @@ import {
   resolveEffectiveSubagentModel,
 } from "../subagent-overrides.js";
 import type { BackgroundSubagentManager } from "./background-manager.js";
+import type { ForegroundSubagentTracker } from "./foreground-tracker.js";
 import {
   buildSubagentConfigPatch,
   loadModelGroupsSafe,
@@ -161,6 +162,7 @@ export function buildSubagentDashboardData(params: {
   mounted: ResolvedAgentCards;
   historyStore: SubagentRunHistoryStore;
   bgManager: BackgroundSubagentManager;
+  foregroundTracker?: ForegroundSubagentTracker;
 }): SubagentDashboardData {
   const overrides = readSessionSubagentOverrides(params.ctx);
   const parentModelLabel = formatModelRef(params.ctx.model) ?? "(parent)";
@@ -218,10 +220,13 @@ export function buildSubagentDashboardData(params: {
     Object.keys(overrides.profiles).length;
 
   return {
-    running: params.bgManager.listRunning(),
+    running: [...params.bgManager.listRunning(), ...(params.foregroundTracker?.listRunning() ?? [])],
     history: params.historyStore.list(),
     agents: [defaultAgent, ...roleAgents],
-    completedIdMap: params.bgManager.getCompletedHistoryIdMap(),
+    completedIdMap: {
+      ...params.bgManager.getCompletedHistoryIdMap(),
+      ...(params.foregroundTracker?.getCompletedHistoryIdMap() ?? {}),
+    },
     settings: {
       defaultModelLabel: defaultAgent.modelLabel,
       defaultEffortLabel: defaultAgent.effortLabel,
@@ -515,12 +520,13 @@ export async function openSubagentDashboard(params: {
   ctx: ExtensionContext;
   loadData: () => SubagentDashboardData;
   bgManager: BackgroundSubagentManager;
+  foregroundTracker?: ForegroundSubagentTracker;
   env?: NodeJS.ProcessEnv;
   initialRunId?: string;
   getEpoch?: () => number;
   setActiveCloser?: (close: (() => void) | null) => void;
 }): Promise<void> {
-  const { pi, ctx, loadData, bgManager, env = process.env, initialRunId, getEpoch, setActiveCloser } = params;
+  const { pi, ctx, loadData, bgManager, foregroundTracker, env = process.env, initialRunId, getEpoch, setActiveCloser } = params;
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") {
     ctx.ui?.notify?.("Interactive /agents dashboard requires TUI mode.", "warning");
     return;
@@ -529,13 +535,8 @@ export async function openSubagentDashboard(params: {
   const initialData = loadData();
   if (initialRunId) {
     const normalizedId = initialRunId.trim().replace(/^#/, "");
-    const found =
-      initialData.running.some((r) => r.id === normalizedId) ||
-      initialData.history.some((h) => h.id === normalizedId);
-    if (!found) {
-      ctx.ui?.notify?.(`No subagent run found with id "${initialRunId}".`, "warning");
-      return;
-    }
+    const found = initialData.running.some((r) => r.id === normalizedId) || initialData.history.some((h) => h.id === normalizedId);
+    if (!found) { ctx.ui?.notify?.(`No subagent run found with id "${initialRunId}".`, "warning"); return; }
   }
 
   const startEpoch = getEpoch ? getEpoch() : 0;
@@ -543,7 +544,11 @@ export async function openSubagentDashboard(params: {
   let closed = false;
   const selectAbortRef: { current: AbortController | null } = { current: null };
   const isCurrent = () => !closed && (!getEpoch || getEpoch() === startEpoch);
-  bgManager.setOnChange(() => panelRef?.refreshData(loadData()));
+  const onRunsChange = () => {
+    if (isCurrent()) panelRef?.refreshData(loadData());
+  };
+  bgManager.setOnChange(onRunsChange);
+  foregroundTracker?.setOnChange(onRunsChange);
   let action: SubagentDashboardAction | undefined;
   try {
     action = await ctx.ui.custom<SubagentDashboardAction>((tui, theme, _kb, done) => {
@@ -579,6 +584,7 @@ export async function openSubagentDashboard(params: {
     selectAbortRef.current = null;
     setActiveCloser?.(null);
     bgManager.setOnChange(undefined);
+    foregroundTracker?.setOnChange(undefined);
     const activePanel = panelRef as TeaSubagentDashboard | null;
     activePanel?.dispose();
     panelRef = null;

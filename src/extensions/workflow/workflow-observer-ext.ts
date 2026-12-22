@@ -20,6 +20,7 @@ import {
 } from "./active-run-state.js";
 import { dispatchWorkflowSlashCommand, getWorkflowArgumentCompletions } from "./workflow-commands.js";
 import { registerWorkflowTools } from "./workflow-tools.js";
+import type { ForegroundSubagentTracker } from "../subagent/foreground-tracker.js";
 
 const WORKFLOW_STATUS_KEY = "tea-workflow";
 const WORKFLOW_WIDGET_KEY = "tea-workflow-active";
@@ -255,7 +256,11 @@ function handleObserverToolResult(
   if (state.trackedPath) refreshTrackedSnapshot(ctx, state, { notifyOnTerminalTransition: true });
 }
 
-export function registerWorkflowObserverExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+export function registerWorkflowObserverExtension(
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv = process.env,
+  foregroundTracker?: ForegroundSubagentTracker,
+): void {
   const state: WorkflowObserverState = {
     trackedPath: null,
     lastStatKey: null,
@@ -265,7 +270,7 @@ export function registerWorkflowObserverExtension(pi: ExtensionAPI, env: NodeJS.
   let lastCwd: string | null = null;
   const completionCache = { cwd: "", atMs: 0, entries: [] as never[] };
   const controller = createObserverController(pi, state, env);
-  const tools = registerWorkflowTools(pi, controller, env);
+  const tools = registerWorkflowTools(pi, controller, env, undefined, foregroundTracker);
 
   pi.on("session_start", (_event, ctx) => {
     lastCwd = ctx.cwd;
