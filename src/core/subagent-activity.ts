@@ -3,6 +3,7 @@ import type { SubagentCapability } from "./config-schema.js";
 import { redactHighConfidenceSecrets, scanHighConfidenceSecrets } from "./guardrails.js";
 
 const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
+const UNSAFE_MULTILINE_TERMINAL_CHARS_RE = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
 
 export const MAX_SUBAGENT_STORED_STEPS = 20;
 export const MAX_SUBAGENT_HISTORY_ENTRIES = 12;
@@ -110,6 +111,14 @@ export function sanitizeSubagentDisplayText(raw: string): string {
     .trim();
 }
 
+export function sanitizeRedactedMultilineText(raw: string): string {
+  const cleaned = stripTerminalSequences(raw)
+    .replace(/\r\n?/g, "\n")
+    .replace(/\t/g, " ")
+    .replace(UNSAFE_MULTILINE_TERMINAL_CHARS_RE, "");
+  return redactHighConfidenceSecrets(cleaned).text;
+}
+
 export function clipRedactedPreview(raw: string, maxChars = 80): string {
   const singleLine = sanitizeSubagentDisplayText(raw);
   if (!singleLine) return "";
@@ -150,16 +159,16 @@ export function extractSanitizedStreamTail(
   const extracted = extractLatestAssistantStreamSource(message);
   if (!extracted) return {};
   const { source, isThinking } = extracted;
-  const redactedSource = redactHighConfidenceSecrets(source).text;
-  const rawLines = redactedSource.replace(/\r\n?/g, "\n").split("\n").slice(-maxLines);
-  const streamLines = rawLines.map((raw, idx) => {
-    const clean = stripTerminalSequences(raw).replace(UNSAFE_TERMINAL_CHARS_RE, "").trimEnd();
+  const sanitizedSource = sanitizeRedactedMultilineText(source);
+  const rawLines = sanitizedSource.split("\n").slice(-maxLines);
+  const streamLines = rawLines.map((line, idx) => {
+    const clean = line.trimEnd();
     if (!clean) return "";
     return isThinking && idx === 0 ? `○ ${clean}` : clean;
   });
   while (streamLines.length > 0 && streamLines[0] === "") streamLines.shift();
   if (streamLines.length === 0) return {};
-  const preview = clipRedactedTailPreview(isThinking ? `○ ${source}` : source, maxPreviewChars) || undefined;
+  const preview = clipRedactedTailPreview(isThinking ? `○ ${sanitizedSource}` : sanitizedSource, maxPreviewChars) || undefined;
   return { preview, streamLines };
 }
 
@@ -182,18 +191,20 @@ export function summarizeSubagentToolInput(toolName: string, rawInput: unknown):
 
 export function formatSubagentActivity(event: SubagentActivityEvent): string {
   const prefix = event.maxTurns !== undefined ? `turn ${event.turn}/${event.maxTurns}` : `turn ${event.turn}`;
+  const safeTool = sanitizeSubagentDisplayText(event.toolName ?? "") || "tool";
+  const safeDetail = event.detail ? clipRedactedPreview(event.detail, 90) : "";
   if (event.kind === "turn_start") return `${prefix} · thinking...`;
   if (event.kind === "usage_update") return `${prefix} · updating usage`;
   if (event.kind === "text_delta") {
     return event.preview ? `${prefix} · ${clipRedactedTailPreview(event.preview, 90)}` : `${prefix} · streaming...`;
   }
   if (event.kind === "tool_blocked") {
-    return `${prefix} · blocked ${event.toolName ?? "tool"}${event.detail ? `: ${clipRedactedPreview(event.detail, 90)}` : ""}`;
+    return `${prefix} · blocked ${safeTool}${safeDetail ? `: ${safeDetail}` : ""}`;
   }
   if (event.kind === "tool_result") {
-    return `${prefix} · ${event.toolName ?? "tool"} ${event.isError ? "failed" : "done"}`;
+    return `${prefix} · ${safeTool} ${event.isError ? "failed" : "done"}`;
   }
-  return `${prefix} · ${event.toolName ?? "tool"}${event.detail ? ` ${event.detail}` : ""}`;
+  return `${prefix} · ${safeTool}${safeDetail ? ` ${safeDetail}` : ""}`;
 }
 
 export class SubagentActivityLog {

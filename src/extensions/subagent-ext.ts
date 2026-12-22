@@ -118,40 +118,23 @@ function resolveConfiguredSubagentInput(args: {
 }
 
 async function executeConfiguredSubagent(args: {
-  task: SingleTaskInput;
-  mode: CapabilityClampMode;
-  toolLabel: string;
-  runKey: string;
-  activeRuns: Map<string, ActiveSubagentWidgetEntry>;
-  foregroundTracker: ForegroundSubagentTracker;
-  historyStore: SubagentRunHistoryStore;
-  signal?: AbortSignal;
+  task: SingleTaskInput; mode: CapabilityClampMode; toolLabel: string; runKey: string;
+  activeRuns: Map<string, ActiveSubagentWidgetEntry>; foregroundTracker: ForegroundSubagentTracker;
+  historyStore: SubagentRunHistoryStore; signal?: AbortSignal;
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
-  ctx: ExtensionContext;
-  env: NodeJS.ProcessEnv;
-  pi: ExtensionAPI;
-  runtimeCache: SessionModelRuntimeCache;
-}): Promise<{ text: string; result?: SubagentResult; isError?: boolean }> {
-  const resolved = resolveConfiguredSubagentInput(args);
-  if (!resolved.ok) return { text: resolved.errorText, isError: true };
+  ctx: ExtensionContext; env: NodeJS.ProcessEnv; pi: ExtensionAPI; runtimeCache: SessionModelRuntimeCache;
+}): Promise<{ text: string; result?: SubagentResult; isError?: boolean; stale?: boolean }> {
+  const scope = args.foregroundTracker.createScopedSignal(args.signal);
+  const resolved = resolveConfiguredSubagentInput({ ...args, signal: scope.signal });
+  if (!resolved.ok) { scope.dispose(); return { text: resolved.errorText, isError: true }; }
 
   const { request, skipped, resumedId, resumeMessages, resumeSessionId } = resolved;
   const role = request.agentName ?? "subagent";
   const capability = request.capability ?? "readonly";
   const model = formatModelRef(request.model);
   const startedAt = Date.now();
-  const initialProgress = createInitialSubagentProgress({
-    role,
-    capability,
-    model,
-    effort: request.thinkingLevel,
-    maxTurns: request.maxTurns,
-    startedAt,
-  });
-  args.onUpdate?.({
-    content: [{ type: "text", text: `[${args.toolLabel}] Running @${role} [${capability}]...` }],
-    details: initialProgress,
-  });
+  const initialProgress = createInitialSubagentProgress({ role, capability, model, effort: request.thinkingLevel, maxTurns: request.maxTurns, startedAt });
+  args.onUpdate?.({ content: [{ type: "text", text: `[${args.toolLabel}] Running @${role} [${capability}]...` }], details: initialProgress });
 
   const initialDetail = resumedId ? `resuming #${resumedId}` : "starting";
   const fgHandle = args.foregroundTracker.start({
@@ -165,10 +148,12 @@ async function executeConfiguredSubagent(args: {
     toolLabel: args.toolLabel, role, capability, model, effort: request.thinkingLevel,
     maxTurns: initialProgress.maxTurns, startedAt,
     onUpdate: (partial) => {
+      if (!scope.isCurrent()) return;
       fgHandle.updateFromProgress(partial.details as never);
       args.onUpdate?.(partial);
     },
     onDetailChange: (detail) => {
+      if (!scope.isCurrent()) return;
       fgHandle.updateDetail(detail);
       args.activeRuns.set(args.runKey, { id: args.runKey, role, model, detail, startedAt });
       syncActiveSubagentsWidget(args.ctx, args.activeRuns);
@@ -178,10 +163,12 @@ async function executeConfiguredSubagent(args: {
   let completedRunId: string | undefined;
   try {
     const modelRuntime = await args.runtimeCache.get(request.agentDir).catch(() => undefined);
-    const rawResult = await runSubagent({ ...request, modelRuntime, resumeMessages, resumeSessionId, onActivity });
-    const publicResult = persistRunHistory(args.historyStore, rawResult, {
-      prompt: request.prompt, cwd: args.ctx.cwd, resumedId,
-    });
+    const rawResult = await runSubagent({ ...request, signal: scope.signal, modelRuntime, resumeMessages, resumeSessionId, onActivity });
+    if (!scope.isCurrent()) {
+      const { messages: _m, sessionId: _s, ...staleResult } = rawResult;
+      return { text: formatSubagentOutput(args.toolLabel, staleResult, skipped), result: staleResult, stale: true };
+    }
+    const publicResult = persistRunHistory(args.historyStore, rawResult, { prompt: request.prompt, cwd: args.ctx.cwd, resumedId });
     completedRunId = publicResult.runId;
     recordSubagentUsage(args.pi, publicResult, "subagent");
     return {
@@ -190,9 +177,12 @@ async function executeConfiguredSubagent(args: {
       ...(publicResult.status === "error" ? { isError: true } : {}),
     };
   } finally {
+    scope.dispose();
     fgHandle.finish(completedRunId);
-    args.activeRuns.delete(args.runKey);
-    syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+    if (scope.isCurrent()) {
+      args.activeRuns.delete(args.runKey);
+      syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+    }
   }
 }
 
@@ -231,21 +221,15 @@ function buildParallelTaskSpecs(
 }
 
 async function executeParallelReadonlySubagents(args: {
-  tasks: ReadonlyArray<SingleTaskInput & { id?: string }>;
-  maxConcurrency?: number;
-  runKey: string;
-  activeRuns: Map<string, ActiveSubagentWidgetEntry>;
-  foregroundTracker: ForegroundSubagentTracker;
-  historyStore: SubagentRunHistoryStore;
-  signal?: AbortSignal;
+  tasks: ReadonlyArray<SingleTaskInput & { id?: string }>; maxConcurrency?: number; runKey: string;
+  activeRuns: Map<string, ActiveSubagentWidgetEntry>; foregroundTracker: ForegroundSubagentTracker;
+  historyStore: SubagentRunHistoryStore; signal?: AbortSignal;
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
-  ctx: ExtensionContext;
-  env: NodeJS.ProcessEnv;
-  pi: ExtensionAPI;
-  runtimeCache: SessionModelRuntimeCache;
+  ctx: ExtensionContext; env: NodeJS.ProcessEnv; pi: ExtensionAPI; runtimeCache: SessionModelRuntimeCache;
 }): Promise<{ text: string; result?: ParallelReadonlySubagentsResult; isError?: boolean }> {
-  const built = buildParallelTaskSpecs(args.tasks, args.ctx, args.env, args.signal);
-  if (!built.ok) return { text: built.errorText, isError: true };
+  const scope = args.foregroundTracker.createScopedSignal(args.signal);
+  const built = buildParallelTaskSpecs(args.tasks, args.ctx, args.env, scope.signal);
+  if (!built.ok) { scope.dispose(); return { text: built.errorText, isError: true }; }
   const sharedRuntime = built.specs[0]
     ? await args.runtimeCache.get(built.specs[0].request.agentDir).catch(() => undefined)
     : undefined;
@@ -254,39 +238,33 @@ async function executeParallelReadonlySubagents(args: {
   const specs = tracked.specs;
 
   const startedAt = Date.now();
-  args.activeRuns.set(args.runKey, { id: args.runKey, role: `parallel(${specs.length})`, detail: `0/${specs.length} done`, startedAt });
-  syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+  if (scope.isCurrent()) {
+    args.activeRuns.set(args.runKey, { id: args.runKey, role: `parallel(${specs.length})`, detail: `0/${specs.length} done`, startedAt });
+    syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+  }
 
   let savedRunIds: Array<string | undefined> | undefined;
   try {
     const rawResult = await runParallelReadonlySubagents({
-      tasks: specs,
-      maxConcurrency: args.maxConcurrency,
-      signal: args.signal,
+      tasks: specs, maxConcurrency: args.maxConcurrency, signal: scope.signal,
       onProgress: (progress) => {
+        if (!scope.isCurrent()) return;
         tracked.syncProgress(progress);
-        args.activeRuns.set(args.runKey, {
-          id: args.runKey,
-          role: `parallel(${progress.total})`,
-          detail: `${progress.completed}/${progress.total} done, ${progress.running} running`,
-          startedAt,
-        });
+        args.activeRuns.set(args.runKey, { id: args.runKey, role: `parallel(${progress.total})`, detail: `${progress.completed}/${progress.total} done, ${progress.running} running`, startedAt });
         syncActiveSubagentsWidget(args.ctx, args.activeRuns);
-        args.onUpdate?.({
-          content: [{ type: "text", text: formatParallelSubagentProgress(progress) }],
-          details: progress,
-        });
+        args.onUpdate?.({ content: [{ type: "text", text: formatParallelSubagentProgress(progress) }], details: progress });
       },
     });
     const publicResults = rawResult.results.map((item, idx) => {
-      const saved = persistRunHistory(args.historyStore, item.result, {
-        prompt: specs[idx]?.request.prompt ?? "",
-        cwd: args.ctx.cwd,
-      });
+      if (!scope.isCurrent()) {
+        const { messages: _m, sessionId: _s, ...staleItem } = item.result;
+        return { ...item, result: staleItem };
+      }
+      const saved = persistRunHistory(args.historyStore, item.result, { prompt: specs[idx]?.request.prompt ?? "", cwd: args.ctx.cwd });
       recordSubagentUsage(args.pi, saved, "subagent");
       return { ...item, result: saved };
     });
-    savedRunIds = publicResults.map((item) => item.result.runId);
+    savedRunIds = scope.isCurrent() ? publicResults.map((item) => item.result.runId) : undefined;
     const publicSuite: ParallelReadonlySubagentsResult = { ...rawResult, results: publicResults };
     return {
       text: formatParallelSubagentOutput(publicSuite),
@@ -294,9 +272,12 @@ async function executeParallelReadonlySubagents(args: {
       ...(publicSuite.completed === 0 ? { isError: true } : {}),
     };
   } finally {
+    scope.dispose();
     tracked.finishAll(savedRunIds);
-    args.activeRuns.delete(args.runKey);
-    syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+    if (scope.isCurrent()) {
+      args.activeRuns.delete(args.runKey);
+      syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+    }
   }
 }
 
@@ -472,9 +453,11 @@ function registerSubagentLifecycleHooks(args: {
   });
 
   pi.on("session_tree", (_event, ctx) => {
+    blink.stop();
     onSessionLifecycleChange();
     bgManager.resetSession();
     foregroundTracker.resetSession();
+    activeRuns.clear();
     syncActiveSubagentsWidget(ctx, activeRuns);
     resetAgentCatalogWindow(catalogWindow);
     syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));

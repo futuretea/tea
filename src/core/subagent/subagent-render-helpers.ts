@@ -2,6 +2,9 @@ import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
   type SubagentStepRecord,
   type SubagentUsageTotals,
+  clipRedactedPreview,
+  sanitizeRedactedMultilineText,
+  sanitizeSubagentDisplayText,
   sumSubagentUsageTokens,
 } from "../subagent-activity.js";
 import {
@@ -103,8 +106,10 @@ export function formatStepLine(
   indent = "  ",
 ): string {
   const meta = formatSubagentStatusMeta(step.status);
-  const detailText = step.detail ? ` ${theme.fg("muted", step.detail)}` : "";
-  const left = `${indent}${theme.fg("dim", "⎿")} ${theme.fg("text", step.toolName)}${detailText}`;
+  const safeTool = sanitizeSubagentDisplayText(step.toolName) || "tool";
+  const safeDetail = step.detail ? clipRedactedPreview(step.detail, 140) : "";
+  const detailText = safeDetail ? ` ${theme.fg("muted", safeDetail)}` : "";
+  const left = `${indent}${theme.fg("dim", "⎿")} ${theme.fg("text", safeTool)}${detailText}`;
   const dur =
     step.durationMs !== undefined && step.status !== "running"
       ? ` ${theme.fg("dim", formatSubagentDuration(step.durationMs))}`
@@ -120,7 +125,8 @@ export function formatExpandedBodyLines(
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
   const contentWidth = Math.max(1, safeWidth - measureVisibleWidth(indent));
-  const wrappedLines = text.split(/\r?\n/).flatMap((raw) => (raw ? wrapTextWithAnsi(raw, contentWidth) : [""]));
+  const sanitized = sanitizeRedactedMultilineText(text);
+  const wrappedLines = sanitized.split("\n").flatMap((raw) => (raw ? wrapTextWithAnsi(raw, contentWidth) : [""]));
   const out = wrappedLines
     .slice(0, EXPANDED_MAX_BODY_LINES)
     .map((l) => truncateAnsiToWidth(`${indent}${theme.fg("text", l)}`, safeWidth));

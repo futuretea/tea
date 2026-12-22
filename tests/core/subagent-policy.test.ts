@@ -24,7 +24,12 @@ import {
   runSubagent,
   summarizeSubagentToolInput,
 } from "../../src/core/subagent-policy.js";
-import { clipRedactedTailPreview, extractResumableMessages } from "../../src/core/subagent-activity.js";
+import {
+  clipRedactedTailPreview,
+  extractResumableMessages,
+  extractSanitizedStreamTail,
+} from "../../src/core/subagent-activity.js";
+import { SessionModelRuntimeCache } from "../../src/core/subagent/usage-bridge.js";
 import { clampOptionalCeiling } from "../../src/extensions/subagent-ui.js";
 
 const tempDirs: string[] = [];
@@ -272,10 +277,10 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(timeoutRes.status).toBe("timeout");
     expect(timeoutDisposed).toBe(true);
 
-    // 3. Parent AbortSignal -> aborted
+    // 3. Parent AbortSignal mid-stream -> aborted (deterministically triggered once streamFn is entered)
     let abortDisposed = false;
+    let streamEntered = false;
     const controller = new AbortController();
-    setTimeout(() => controller.abort(), 50);
     const abortRes = await runSubagent({
       prompt: "Abortable request",
       cwd: repo,
@@ -286,6 +291,8 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
       model,
       modelRuntime: runtime,
       streamFn: (m: unknown, _ctx: unknown, opts: unknown) => {
+        streamEntered = true;
+        queueMicrotask(() => controller.abort());
         const mod = m as { api: string; provider: string; id: string };
         const signal = (opts as { signal?: AbortSignal } | undefined)?.signal;
         return makeAssistantStream(
@@ -307,6 +314,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
         abortDisposed = true;
       },
     });
+    expect(streamEntered).toBe(true);
     expect(abortRes.status).toBe("aborted");
     expect(abortDisposed).toBe(true);
   });
@@ -1175,5 +1183,173 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     const fakeToken = ["ghp", "1234567890abcdefghijklmnopqrstuvwxyz1234"].join("_");
     const secretAtHead = `${fakeToken} ${"x".repeat(300)} TAIL_SAFE`;
     expect(clipRedactedTailPreview(secretAtHead, 40)).toBe("[redacted secret]");
+  });
+
+  it("handles non-throwing stopReason=error (fresh and resumed), sanitizes stream tails against ANSI-split secrets/PEM, and invalidates SessionModelRuntimeCache on disk edits", async () => {
+    // 1) extractSanitizedStreamTail strips ANSI BEFORE redacting (catches ANSI-split secrets & multi-line PEM)
+    const splitSecret = `sk-\x1b[0mant-${"A".repeat(28)}`;
+    const pemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7streamPemBody";
+    const pemBlock = `-----BEGIN PRIVATE KEY-----\n${pemBody}\n-----END PRIVATE KEY-----`;
+    const textTail = extractSanitizedStreamTail({
+      role: "assistant",
+      content: [{ type: "text", text: `key=${splitSecret}\n${pemBlock}\n\x1b]52;c;YWJj\x07\u009b31m\u202eok` }],
+    });
+    const joinedLines = (textTail.streamLines ?? []).join("\n");
+    expect(joinedLines).not.toContain("AAAA");
+    expect(joinedLines).not.toContain(pemBody);
+    expect(joinedLines).not.toContain("YWJj");
+    expect(joinedLines).not.toContain("\u202e");
+    expect(textTail.preview).not.toContain("AAAA");
+
+    const thinkTail = extractSanitizedStreamTail({
+      role: "assistant",
+      content: [{ type: "thinking", thinking: "analyzing \x1b]52;c;YWJj\x07modules" }],
+    });
+    expect(thinkTail.streamLines?.[0]).toBe("○ analyzing modules");
+    expect(thinkTail.preview).toBe("○ analyzing modules");
+
+    // 2) Non-throwing stopReason="error" (fresh and resumed) + live text_delta emission on message_update
+    const agentDir = makeTempDir("tea-sub-nonthrow-agent-");
+    const repo = makeTempDir("tea-sub-nonthrow-repo-");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+
+    const textDeltas: SubagentActivityEvent[] = [];
+    const okPrior = await runSubagent({
+      prompt: "First segment",
+      cwd: repo,
+      agentDir,
+      model,
+      modelRuntime: runtime,
+      onActivity: (ev) => {
+        if (ev.kind === "text_delta") textDeltas.push(ev);
+      },
+      streamFn: (m: unknown) => {
+        const mod = m as { api: string; provider: string; id: string };
+        const partialMsg = {
+          role: "assistant",
+          content: [{ type: "text", text: `Live delta ${splitSecret}` }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+        const finalMsg = {
+          ...partialMsg,
+          content: [{ type: "text", text: "Prior segment summary." }],
+        };
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "start", partial: partialMsg };
+            yield { type: "text_delta", contentIndex: 0, delta: "Live delta", partial: partialMsg };
+            yield { type: "done", reason: "stop", message: finalMsg };
+          },
+          result: async () => finalMsg,
+        };
+      },
+    });
+    expect(okPrior.status).toBe("completed");
+    expect(textDeltas.length).toBeGreaterThanOrEqual(1);
+    expect(textDeltas.every((e) => !(e.preview ?? "").includes("AAAA"))).toBe(true);
+
+    const makeErrorStream = (m: unknown) => {
+      const mod = m as { api: string; provider: string; id: string };
+      const errMsg = {
+        role: "assistant",
+        content: [],
+        api: mod.api,
+        provider: mod.provider,
+        model: mod.id,
+        usage: makeUsage(),
+        stopReason: "error",
+        errorMessage: "429 rate limited",
+        timestamp: Date.now(),
+      };
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "start", partial: errMsg };
+          yield { type: "error", reason: "error", error: errMsg };
+        },
+        result: async () => errMsg,
+      };
+    };
+
+    const freshErr = await runSubagent({
+      prompt: "Rate-limited fresh call",
+      cwd: repo,
+      agentDir,
+      model,
+      modelRuntime: runtime,
+      streamFn: makeErrorStream,
+    });
+    expect(freshErr.status).toBe("error");
+    expect(freshErr.error).toContain("429 rate limited");
+
+    const resumedErr = await runSubagent({
+      prompt: "Rate-limited resumed call",
+      cwd: repo,
+      agentDir,
+      model,
+      modelRuntime: runtime,
+      resumeMessages: okPrior.messages,
+      streamFn: makeErrorStream,
+    });
+    expect(resumedErr.status).toBe("error");
+    expect(resumedErr.summary).toBe("");
+    expect(resumedErr.error).toContain("429 rate limited");
+
+    // 3) SessionModelRuntimeCache serves cached runtime while unchanged, invalidates on models.json/auth.json edits,
+    //    and never poisons the cache when a file changes mid-flight or promises settle out of order
+    const cacheDir = makeTempDir("tea-rt-cache-");
+    writeFileSync(join(cacheDir, "auth.json"), "{}", "utf8");
+    const cache = new SessionModelRuntimeCache((dir) =>
+      ModelRuntime.create({
+        authPath: join(dir, "auth.json"),
+        modelsPath: join(dir, "models.json"),
+        allowModelNetwork: false,
+        refreshOnCreate: false,
+      }),
+    );
+    const rt1 = await cache.get(cacheDir);
+    expect(cache.peek(cacheDir)).toBe(rt1);
+    expect(await cache.get(cacheDir)).toBe(rt1);
+
+    writeFileSync(join(cacheDir, "models.json"), JSON.stringify({ providers: {} }), "utf8");
+    expect(cache.peek(cacheDir)).toBeUndefined();
+    const rt2 = await cache.get(cacheDir);
+    expect(rt2).not.toBe(rt1);
+
+    writeFileSync(join(cacheDir, "auth.json"), JSON.stringify({ updated: true }), "utf8");
+    const rt3 = await cache.get(cacheDir);
+    expect(rt3).not.toBe(rt2);
+
+    // Mid-flight file mutation + out-of-order resolution must not cache stale runtime under new fingerprint
+    let releaseFirst: ((rt: ModelRuntime) => void) | undefined;
+    let createCalls = 0;
+    const raceCache = new SessionModelRuntimeCache((dir) => {
+      createCalls += 1;
+      if (createCalls === 1) {
+        return new Promise<ModelRuntime>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return ModelRuntime.create({
+        authPath: join(dir, "auth.json"),
+        modelsPath: join(dir, "models.json"),
+        allowModelNetwork: false,
+        refreshOnCreate: false,
+      });
+    });
+    const stalePromise = raceCache.get(cacheDir);
+    writeFileSync(join(cacheDir, "models.json"), JSON.stringify({ providers: { fresh: true } }), "utf8");
+    const freshRt = await raceCache.get(cacheDir);
+    expect(raceCache.peek(cacheDir)).toBe(freshRt);
+    releaseFirst!(rt1);
+    await stalePromise;
+    expect(raceCache.peek(cacheDir)).toBe(freshRt);
+
+    cache.clear();
+    expect(cache.peek(cacheDir)).toBeUndefined();
   });
 });

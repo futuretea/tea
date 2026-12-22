@@ -6,6 +6,7 @@ import {
   type SubagentRunHistoryEntry,
   type SubagentRunHistoryStore,
   createEmptySubagentUsage,
+  sanitizeSubagentDisplayText,
 } from "../core/subagent-activity.js";
 import {
   DEFAULT_SUBAGENT_MAX_TURNS,
@@ -260,7 +261,9 @@ export function clampCapabilityCeiling(
 }
 
 export function normalizeTaskId(rawId: string | undefined, agent: string | undefined, index: number, used: Set<string>): string {
-  const base = rawId?.trim() || (agent?.trim() ? `${agent.trim()}-${index + 1}` : `task-${index + 1}`);
+  const cleanId = rawId ? sanitizeSubagentDisplayText(rawId) : "";
+  const cleanAgent = agent ? sanitizeSubagentDisplayText(agent) : "";
+  const base = cleanId || (cleanAgent ? `${cleanAgent}-${index + 1}` : `task-${index + 1}`);
   if (!used.has(base)) {
     used.add(base);
     return base;

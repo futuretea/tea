@@ -244,20 +244,7 @@ function applyEffortCycle(
   nextEffort: SubagentEffort | "clear",
 ): void {
   if (role && isForbiddenRoleKey(role)) return;
-  const next = cloneSessionOverrides(readSessionSubagentOverrides(ctx));
-  if (role) {
-    const existing = Object.hasOwn(next.profiles, role) ? next.profiles[role] : undefined;
-    const roleEntry = { ...(existing ?? {}) };
-    if (nextEffort === "clear") delete roleEntry.effort;
-    else roleEntry.effort = nextEffort;
-    next.profiles[role] = roleEntry;
-    pruneEmptyRoleOverride(next, role);
-  } else if (nextEffort === "clear") {
-    delete next.defaultEffort;
-  } else {
-    next.defaultEffort = nextEffort;
-  }
-  persistSessionSubagentOverrides(pi, ctx, next);
+  updateSessionOverrideField(pi, ctx, "effort", role, nextEffort === "clear" ? null : nextEffort);
   const target = role ? `@${role}` : "default";
   ctx.ui.notify(
     nextEffort === "clear" ? `Cleared session effort override for ${target}.` : `Set session effort for ${target} to ${nextEffort}.`,

@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { ModelRuntime, type UsageRecord } from "@earendil-works/pi-coding-agent";
 import type { SubagentUsageTotals } from "../subagent-activity.js";
@@ -94,13 +95,34 @@ export function recordSubagentUsage(
   }
 }
 
+function statFileFingerprint(filePath: string): string {
+  try {
+    const st = statSync(filePath);
+    return `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function computeRuntimeFingerprint(agentDir: string): string {
+  return `${statFileFingerprint(join(agentDir, "models.json"))}|${statFileFingerprint(join(agentDir, "auth.json"))}`;
+}
+
 export class SessionModelRuntimeCache {
-  private readonly pending = new Map<string, Promise<ModelRuntime>>();
-  private readonly resolved = new Map<string, ModelRuntime>();
+  private readonly pending = new Map<string, { promise: Promise<ModelRuntime>; fingerprint: string }>();
+  private readonly resolved = new Map<string, { runtime: ModelRuntime; fingerprint: string }>();
   private generation = 0;
 
+  constructor(private readonly createRuntime?: (agentDir: string) => Promise<ModelRuntime>) {}
+
   peek(agentDir: string): ModelRuntime | undefined {
-    return this.resolved.get(agentDir);
+    const entry = this.resolved.get(agentDir);
+    if (!entry) return undefined;
+    if (entry.fingerprint !== computeRuntimeFingerprint(agentDir)) {
+      this.resolved.delete(agentDir);
+      return undefined;
+    }
+    return entry.runtime;
   }
 
   warm(agentDir: string): void {
@@ -108,27 +130,38 @@ export class SessionModelRuntimeCache {
   }
 
   get(agentDir: string): Promise<ModelRuntime> {
+    const fp = computeRuntimeFingerprint(agentDir);
     const cached = this.resolved.get(agentDir);
-    if (cached) return Promise.resolve(cached);
+    if (cached) {
+      if (cached.fingerprint === fp) return Promise.resolve(cached.runtime);
+      this.resolved.delete(agentDir);
+    }
     const existing = this.pending.get(agentDir);
-    if (existing) return existing;
+    if (existing && existing.fingerprint === fp) return existing.promise;
     const gen = this.generation;
-    const created = ModelRuntime.create({
-      authPath: join(agentDir, "auth.json"),
-      modelsPath: join(agentDir, "models.json"),
-      allowModelNetwork: false,
-      signal: AbortSignal.timeout(5_000),
-    })
+    const created = (
+      this.createRuntime
+        ? this.createRuntime(agentDir)
+        : ModelRuntime.create({
+            authPath: join(agentDir, "auth.json"),
+            modelsPath: join(agentDir, "models.json"),
+            allowModelNetwork: false,
+            signal: AbortSignal.timeout(5_000),
+          })
+    )
       .then((runtime) => {
-        if (this.pending.get(agentDir) === created) this.pending.delete(agentDir);
-        if (this.generation === gen) this.resolved.set(agentDir, runtime);
+        const isLatestPending = this.pending.get(agentDir)?.promise === created;
+        if (isLatestPending) this.pending.delete(agentDir);
+        if (isLatestPending && this.generation === gen && computeRuntimeFingerprint(agentDir) === fp) {
+          this.resolved.set(agentDir, { runtime, fingerprint: fp });
+        }
         return runtime;
       })
       .catch((err) => {
-        if (this.pending.get(agentDir) === created) this.pending.delete(agentDir);
+        if (this.pending.get(agentDir)?.promise === created) this.pending.delete(agentDir);
         throw err;
       });
-    this.pending.set(agentDir, created);
+    this.pending.set(agentDir, { promise: created, fingerprint: fp });
     return created;
   }
 

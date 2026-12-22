@@ -267,23 +267,36 @@ describe("Subagent dashboard TUI rendering and interaction", () => {
     expect(stripAnsi(bgLines[0] ?? "")).toContain("Started @reviewer [bg-1]");
     expect(stripAnsi(bgLines[0] ?? "")).toContain("running in background");
 
-    // Strips ANSI / OSC 52 / C1 CSI / bidi overrides from previews and detail views
+    // Strips ANSI / OSC 52 / C1 CSI / bidi overrides and multi-line PEM private keys from previews and detail views
     expect(clipRedactedPreview("ok \x1b]52;c;YWJj\x07\x1b[2J\u009b31m\u202espoof", 100)).toBe("ok 31mspoof");
     const dirtyData = makeDashboardFixture();
     const fakeToken = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
+    const pemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7dashSecretBody";
+    const pemBlock = [
+      "-----BEGIN PRIVATE KEY-----",
+      pemBody,
+      "-----END PRIVATE KEY-----",
+    ].join("\n");
     const dirtyRun = {
       ...dirtyData.running[0]!,
       prompt: `secret ${fakeToken} \x1b[31mred\x1b[0m`,
       detail: "\x1b]52;c;YWJj\x07live",
+      streamLines: ["-----BEGIN PRIVATE KEY-----", pemBody, "-----END PRIVATE KEY-----"],
     };
     const dirtyState = new SubagentDashboardState({ ...dirtyData, running: [dirtyRun] }, "bg-1");
     const detailText = renderSubagentDashboard(dirtyState, 90, ANSI_THEME).map(stripAnsi).join("\n");
     expect(detailText).toContain("[redacted secret]");
     expect(detailText).not.toContain("YWJj");
     expect(detailText).not.toContain("ghp_");
+    expect(detailText).not.toContain(pemBody);
+
+    const dirtyHistory = { ...dirtyData.history[0]!, summary: `Leaked:\n${pemBlock}` };
+    const dirtyHistState = new SubagentDashboardState({ ...dirtyData, history: [dirtyHistory] }, "1");
+    const histDetailText = renderSubagentDashboard(dirtyHistState, 90, ANSI_THEME).map(stripAnsi).join("\n");
+    expect(histDetailText).not.toContain(pemBody);
   });
 
-  it("mounts inline dashboard with capturesViewportInput=true, respects sessionEpoch, and executes prefill/stop actions", async () => {
+  it("mounts inline dashboard with capturesViewportInput=true, respects sessionEpoch, and executes prefill/stop/clear actions", async () => {
     const activeRuns = new Map();
     const bgManager = new BackgroundSubagentManager(activeRuns);
     let capturedOpts: unknown = "unset";
@@ -293,8 +306,10 @@ describe("Subagent dashboard TUI rendering and interaction", () => {
     const ctx = {
       hasUI: true,
       mode: "tui",
+      sessionManager: { getBranch: () => [], getEntries: () => [] },
       ui: {
         notify: () => {},
+        setStatus: () => {},
         setEditorText: (text: string) => { editorText = text; },
         custom: async (factory: (...args: unknown[]) => unknown, opts?: unknown) => {
           capturedOpts = opts;
@@ -317,6 +332,88 @@ describe("Subagent dashboard TUI rendering and interaction", () => {
     expect(capturedOpts).toBeUndefined();
     expect(capturedPanel?.capturesViewportInput).toBe(true);
     expect(editorText).toBe("/agents resume #1 ");
+
+    // Stale sessionEpoch suppresses done() actions (prefill_resume, stop_bg) and in-place async override writes
+    let epoch = 1;
+    let staleEditorText = "";
+    let staleAppends = 0;
+    let stopCalls: string[] = [];
+    const origStop = bgManager.stop.bind(bgManager);
+    bgManager.stop = (id: string) => {
+      stopCalls.push(id);
+      return origStop(id);
+    };
+    const staleCtx = {
+      hasUI: true,
+      mode: "tui",
+      modelRegistry: { getAll: () => [{ provider: "openai", id: "gpt-5" }], hasConfiguredAuth: () => true },
+      sessionManager: { getBranch: () => [], getEntries: () => [] },
+      ui: {
+        notify: () => {},
+        setStatus: () => {},
+        setEditorText: (text: string) => { staleEditorText = text; },
+        select: async () => {
+          epoch += 1; // session switches while select is in-flight
+          return "high";
+        },
+        custom: async (factory: (...args: unknown[]) => unknown) => {
+          return await new Promise((resolve) => {
+            const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaSubagentDashboard;
+            panel.handleInput("2"); // Agents tab
+            panel.handleInput("e"); // in-place effort select (increments epoch)
+            queueMicrotask(() => {
+              panel.handleInput("1"); // back to Runs tab
+              panel.handleInput("\x1b[B"); // select #1
+              panel.handleInput("r"); // done() runs under stale epoch
+            });
+          });
+        },
+      },
+    } as unknown as ExtensionContext;
+    await openSubagentDashboard({
+      pi: { appendEntry: () => { staleAppends += 1; } } as unknown as ExtensionAPI,
+      ctx: staleCtx,
+      bgManager,
+      getEpoch: () => epoch,
+      loadData: () => makeDashboardFixture(),
+    });
+    expect(staleEditorText).toBe("");
+    expect(staleAppends).toBe(0);
+
+    // Current epoch executes live in-place 'x' (stop_bg) and 'c' (clear_overrides)
+    stopCalls = [];
+    const liveAppends: Array<{ customType: string; data: unknown }> = [];
+    const liveCtx = {
+      hasUI: true,
+      mode: "tui",
+      sessionManager: {
+        getBranch: () => [{ id: "e0", type: "custom", customType: "tea-subagent-overrides", data: { defaultModel: "openai/gpt-5", profiles: {} } }],
+        getEntries: () => [{ id: "e0", type: "custom", customType: "tea-subagent-overrides", data: { defaultModel: "openai/gpt-5", profiles: {} } }],
+      },
+      ui: {
+        notify: () => {},
+        setStatus: () => {},
+        setEditorText: () => {},
+        custom: async (factory: (...args: unknown[]) => unknown) => {
+          return await new Promise((resolve) => {
+            const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaSubagentDashboard;
+            panel.handleInput("x"); // stop running #bg-1 in-place
+            panel.handleInput("3"); // Settings tab
+            panel.handleInput("c"); // clear session overrides in-place
+            panel.handleInput("q"); // close
+          });
+        },
+      },
+    } as unknown as ExtensionContext;
+    await openSubagentDashboard({
+      pi: { appendEntry: (customType: string, data: unknown) => { liveAppends.push({ customType, data }); } } as unknown as ExtensionAPI,
+      ctx: liveCtx,
+      bgManager,
+      getEpoch: () => epoch,
+      loadData: () => makeDashboardFixture(),
+    });
+    expect(stopCalls).toEqual(["bg-1"]);
+    expect(liveAppends.some((e) => e.customType === "tea-subagent-overrides")).toBe(true);
   });
 });
 
@@ -512,6 +609,134 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     }
     expect(bgManager.listRunning()).toEqual([]);
     expect(sentMessages.length).toBe(beforeCount);
+
+    // resetSession() aborts in-flight background run and prevents stale history, usage, activeRuns, or followUp leakage
+    let resetSignalAborted = false;
+    let releaseLateResolve: (() => void) | undefined;
+    let appendUsageCount = 0;
+    const isolatedPi = {
+      sendMessage(msg: unknown, opts: unknown) {
+        sentMessages.push({ msg, opts });
+      },
+      appendUsage() {
+        appendUsageCount += 1;
+      },
+    } as unknown as ExtensionAPI;
+    const isolatedHistory = new SubagentRunHistoryStore();
+    const beforeResetSent = sentMessages.length;
+    const epochRun = bgManager.launch({
+      request: {
+        prompt: "cross-session isolation check",
+        cwd: repo,
+        agentDir,
+        capability: "readonly-shell",
+        model,
+        streamFn: (m: unknown, _c: unknown, opts: unknown) => {
+          const mod = m as { api: string; provider: string; id: string };
+          const sig = (opts as { signal?: AbortSignal } | undefined)?.signal;
+          sig?.addEventListener("abort", () => {
+            resetSignalAborted = true;
+          }, { once: true });
+          const p = new Promise<Record<string, unknown>>((resolveMsg) => {
+            releaseLateResolve = () =>
+              resolveMsg({
+                role: "assistant",
+                content: [{ type: "text", text: "Late stale output after reset" }],
+                api: mod.api,
+                provider: mod.provider,
+                model: mod.id,
+                usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 } },
+                stopReason: "stop",
+                timestamp: Date.now(),
+              });
+          });
+          return {
+            async *[Symbol.asyncIterator]() {
+              const msg = await p;
+              yield { type: "done", reason: "stop", message: msg };
+            },
+            result: () => p,
+          };
+        },
+      },
+      skipped: [],
+      ctx,
+      pi: isolatedPi,
+      historyStore: isolatedHistory,
+      runtimeCache,
+    });
+    expect(epochRun.ok).toBe(true);
+    const waitStart = Date.now() + 3000;
+    while (!releaseLateResolve && Date.now() < waitStart) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(releaseLateResolve).toBeDefined();
+    bgManager.resetSession();
+    expect(resetSignalAborted).toBe(true);
+    releaseLateResolve!();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(isolatedHistory.list()).toEqual([]);
+    expect(appendUsageCount).toBe(0);
+    expect(sentMessages.length).toBe(beforeResetSent);
+    expect(activeRuns.size).toBe(0);
+
+    // readonly-shell background subagent enforces readonlyModeEnabled: true (blocks mutating bash)
+    writeFileSync(join(repo, "bg-keep.txt"), "safe\n", "utf8");
+    let roBgTurn = 0;
+    const roBgBefore = sentMessages.length;
+    const roBg = bgManager.launch({
+      request: {
+        prompt: "try mutating bash in readonly-shell bg",
+        cwd: repo,
+        agentDir,
+        capability: "readonly-shell",
+        model,
+        streamFn: (m: unknown) => {
+          roBgTurn += 1;
+          const mod = m as { api: string; provider: string; id: string };
+          const msg =
+            roBgTurn === 1
+              ? {
+                  role: "assistant",
+                  content: [{ type: "toolCall", id: "bg-ro-1", name: "bash", arguments: { command: "rm -f bg-keep.txt" } }],
+                  api: mod.api,
+                  provider: mod.provider,
+                  model: mod.id,
+                  usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                  stopReason: "toolUse",
+                  timestamp: Date.now(),
+                }
+              : {
+                  role: "assistant",
+                  content: [{ type: "text", text: "Blocked mutating bash." }],
+                  api: mod.api,
+                  provider: mod.provider,
+                  model: mod.id,
+                  usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                  stopReason: "stop",
+                  timestamp: Date.now(),
+                };
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield { type: "done", reason: msg.stopReason, message: msg };
+            },
+            result: async () => msg,
+          };
+        },
+      },
+      skipped: [],
+      ctx,
+      pi,
+      historyStore,
+      runtimeCache,
+    });
+    expect(roBg.ok).toBe(true);
+    const roDeadline = Date.now() + 5000;
+    while (sentMessages.length === roBgBefore && Date.now() < roDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(sentMessages.length).toBe(roBgBefore + 1);
+    expect(readFileSync(join(repo, "bg-keep.txt"), "utf8")).toBe("safe\n");
   });
 
   it("prefills /agents model with @<role> prefix and executes live in-place effort cycling without closing panel", async () => {
@@ -740,6 +965,8 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     ];
     let closedCount = 0;
     let customCallCount = 0;
+    let activePanel: { handleInput(data: string): void } | undefined;
+    let modelCommitCount = 0;
     const inPlaceCtx = {
       hasUI: true,
       mode: "tui",
@@ -755,7 +982,17 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
         getEntries: () => appended.map((e, i) => ({ id: `e${i}`, type: "custom", customType: e.customType, data: e.data })),
       },
       ui: {
-        notify() {},
+        notify() {
+          modelCommitCount += 1;
+          if (modelCommitCount === 1) {
+            setImmediate(() => activePanel?.handleInput("e"));
+          } else if (modelCommitCount === 2) {
+            setImmediate(() => {
+              expect(closedCount).toBe(0);
+              activePanel?.handleInput("q");
+            });
+          }
+        },
         setStatus() {},
         setEditorText() {},
         async select(title: string, options: string[], opts?: { signal?: AbortSignal }) {
@@ -768,16 +1005,10 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
           if (customCallCount === 1) {
             return await new Promise<T>((resolve) => {
               const panel = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => { closedCount += 1; resolve(val); });
+              activePanel = panel;
               panel.handleInput("2"); // Agents tab
               panel.handleInput("j"); // @code-reviewer
               panel.handleInput("m"); // triggers grouped model picker + cascaded effort + save-where
-              setTimeout(() => {
-                panel.handleInput("e"); // triggers in-place effort picker + save-where
-              }, 25);
-              setTimeout(() => {
-                expect(closedCount).toBe(0);
-                panel.handleInput("q"); // close after verifying both in-place updates
-              }, 60);
             });
           }
           // Nested custom call: grouped model picker -> filter "sonnet" -> select anthropic/claude-sonnet-4
@@ -920,6 +1151,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
           capturedSignal = opts?.signal;
           return new Promise<string | undefined>((resolve) => {
             opts?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+            queueMicrotask(() => activeCloser?.()); // deterministically force-close once select is active
           });
         },
         async custom<T>(factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => TeaSubagentDashboard): Promise<T> {
@@ -927,9 +1159,6 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
             const panel = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => resolve(val));
             panel.handleInput("2"); // Agents tab
             panel.handleInput("e"); // start in-flight effort select
-            setTimeout(() => {
-              activeCloser?.(); // simulate session_tree / session_shutdown force-close
-            }, 10);
           });
         },
       },
@@ -1137,5 +1366,19 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     staleParallel.finishAll(["stale-parallel-id", undefined]);
     expect(tracker.listRunning()).toEqual([]);
     expect(tracker.getCompletedHistoryIdMap()).toEqual({});
+
+    // 4) ForegroundSubagentTracker.createScopedSignal aborts on resetSession() and marks scope stale
+    const parentCtrl = new AbortController();
+    const scopedA = tracker.createScopedSignal(parentCtrl.signal);
+    const scopedB = tracker.createScopedSignal(undefined);
+    expect(scopedA.signal.aborted).toBe(false);
+    expect(scopedB.signal.aborted).toBe(false);
+    expect(scopedB.isCurrent()).toBe(true);
+    tracker.resetSession();
+    expect(scopedA.signal.aborted).toBe(true);
+    expect(scopedB.signal.aborted).toBe(true);
+    expect(scopedB.isCurrent()).toBe(false);
+    scopedA.dispose();
+    scopedB.dispose();
   });
 });

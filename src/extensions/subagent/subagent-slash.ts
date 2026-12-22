@@ -5,6 +5,8 @@ import {
   type SubagentRunHistoryEntry,
   type SubagentRunHistoryStore,
   clipRedactedPreview,
+  sanitizeRedactedMultilineText,
+  sanitizeSubagentDisplayText,
   sumSubagentUsageTokens,
 } from "../../core/subagent-activity.js";
 import type { SubagentResult } from "../../core/subagent-policy.js";
@@ -146,12 +148,14 @@ export function formatHistorySummaryLine(entry: SubagentRunHistoryEntry, nowMs: 
 export function formatHistoryEntryDetail(entry: SubagentRunHistoryEntry, nowMs: number = Date.now()): string {
   const tok = sumSubagentUsageTokens(entry.usage);
   const statusLabel = formatSubagentStatusMeta(entry.status).label;
+  const safeId = sanitizeSubagentDisplayText(entry.id) || "run";
+  const safeRole = sanitizeSubagentDisplayText(entry.role) || "subagent";
   const header = [
-    `[subagent history] #${entry.id}`,
-    `role=${entry.role}`,
+    `[subagent history] #${safeId}`,
+    `role=${safeRole}`,
     `capability=${entry.capability}`,
-    entry.model ? `model=${entry.model}` : undefined,
-    entry.effort ? `effort=${entry.effort}` : undefined,
+    entry.model ? `model=${sanitizeSubagentDisplayText(entry.model)}` : undefined,
+    entry.effort ? `effort=${sanitizeSubagentDisplayText(entry.effort)}` : undefined,
     `status=${statusLabel}`,
     `turns=${entry.turnsUsed}`,
     `tools=${entry.toolCalls}`,
@@ -166,10 +170,17 @@ export function formatHistoryEntryDetail(entry: SubagentRunHistoryEntry, nowMs: 
 
   const stepLines =
     entry.steps.length > 0
-      ? `\nSteps:\n${entry.steps.map((s) => `  - ${s.toolName}${s.detail ? ` ${s.detail}` : ""} [${s.status}]`).join("\n")}`
+      ? `\nSteps:\n${entry.steps
+          .map((s) => {
+            const safeTool = sanitizeSubagentDisplayText(s.toolName) || "tool";
+            const safeDetail = s.detail ? clipRedactedPreview(s.detail, 160) : "";
+            return `  - ${safeTool}${safeDetail ? ` ${safeDetail}` : ""} [${s.status}]`;
+          })
+          .join("\n")}`
       : "";
-  const resumeHint = entry.messages.length > 0 ? `\nResume: /agents resume ${entry.id} <follow-up prompt>` : "";
-  return `${header}${stepLines}\n\n${entry.summary || "(no summary)"}${resumeHint}`;
+  const safeSummary = sanitizeRedactedMultilineText(entry.summary || "(no summary)");
+  const resumeHint = entry.messages.length > 0 ? `\nResume: /agents resume ${safeId} <follow-up prompt>` : "";
+  return `${header}${stepLines}\n\n${safeSummary}${resumeHint}`;
 }
 
 async function handleHistorySubcommand(
@@ -219,7 +230,11 @@ function handleListSubcommand(ctx: ExtensionContext, loadMounted: () => Resolved
     return;
   }
   const summary = mounted.agents
-    .map((a) => `- ${a.name} [${formatAgentProfileBadge(a)}]${a.description ? `: ${a.description}` : ""}`)
+    .map((a) => {
+      const safeName = sanitizeSubagentDisplayText(a.name) || "agent";
+      const safeDesc = a.description ? sanitizeSubagentDisplayText(a.description) : "";
+      return `- ${safeName} [${formatAgentProfileBadge(a)}]${safeDesc ? `: ${safeDesc}` : ""}`;
+    })
     .join("\n");
   ctx.ui.notify(`Mounted subagents (${mounted.agents.length}):\n${summary}`, "info");
 }
@@ -227,21 +242,22 @@ function handleListSubcommand(ctx: ExtensionContext, loadMounted: () => Resolved
 async function runAndNotifySlashSubagent(
   ctx: ExtensionContext,
   startNotice: string,
-  runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean }>,
+  runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean; stale?: boolean }>,
   task: { agent?: string; prompt: string; resume?: string },
   publishResultCard?: (text: string, result: SubagentResult) => boolean,
 ): Promise<void> {
   ctx.ui.notify(startNotice, "info");
   const outcome = await runTask(task);
+  if (outcome.stale) return;
   if (outcome.result && publishResultCard?.(outcome.text, outcome.result)) return;
   const level = outcome.isError || outcome.result?.status !== "completed" ? "warning" : "info";
-  ctx.ui.notify(outcome.text, level);
+  ctx.ui.notify(sanitizeRedactedMultilineText(outcome.text), level);
 }
 
 async function handleResumeSubcommand(
   rawArgs: string,
   ctx: ExtensionContext,
-  runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean }>,
+  runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean; stale?: boolean }>,
   publishResultCard?: (text: string, result: SubagentResult) => boolean,
 ): Promise<void> {
   const match = /^(\S+)\s+([\s\S]+)$/.exec(rawArgs);
@@ -337,7 +353,7 @@ type SubagentSlashArgs = {
   launchBackground?: (task: { agent?: string; prompt: string }) => { ok: true; bgId: string; role: string; capability: string } | { ok: false; errorText: string };
   publishResultCard?: (text: string, result: SubagentResult) => boolean;
   onOverrideCommand?: (kind: "model" | "effort", rawArgs: string) => Promise<void>;
-  runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean }>;
+  runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean; stale?: boolean }>;
 };
 
 function tryDispatchSyncSubagentSubcommand(trimmed: string, args: SubagentSlashArgs): boolean {

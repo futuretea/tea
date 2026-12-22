@@ -57,9 +57,16 @@ function applyProgressToEntry(entry: ActiveForegroundRun, progress: Partial<Suba
   entry.streamLines = Array.isArray(progress.streamLines) ? [...progress.streamLines] : undefined;
 }
 
+export interface ScopedRunAbortHandle {
+  readonly signal: AbortSignal;
+  isCurrent(): boolean;
+  dispose(): void;
+}
+
 export class ForegroundSubagentTracker {
   private readonly running = new Map<string, ActiveForegroundRun>();
   private readonly completedHistoryIds = new Map<string, string>();
+  private readonly activeAbortControllers = new Set<AbortController>();
   private nextSeq = 0;
   private sessionEpoch = 0;
   private onChange?: () => void;
@@ -72,8 +79,37 @@ export class ForegroundSubagentTracker {
     this.onChange = listener;
   }
 
+  createScopedSignal(parentSignal?: AbortSignal): ScopedRunAbortHandle {
+    const startEpoch = this.sessionEpoch;
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    if (parentSignal?.aborted) {
+      controller.abort();
+    } else if (parentSignal) {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    this.activeAbortControllers.add(controller);
+    return {
+      signal: controller.signal,
+      isCurrent: () => this.sessionEpoch === startEpoch,
+      dispose: () => {
+        this.activeAbortControllers.delete(controller);
+        parentSignal?.removeEventListener("abort", onParentAbort);
+      },
+    };
+  }
+
   resetSession(): void {
     this.sessionEpoch += 1;
+    const controllers = [...this.activeAbortControllers];
+    this.activeAbortControllers.clear();
+    for (const c of controllers) {
+      try {
+        c.abort();
+      } catch (err) {
+        void err;
+      }
+    }
     this.running.clear();
     this.completedHistoryIds.clear();
     this.onChange?.();

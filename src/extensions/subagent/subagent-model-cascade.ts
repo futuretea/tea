@@ -171,17 +171,21 @@ export async function persistSubagentModelAndEffort(params: {
   effortValue?: SubagentEffort;
 }): Promise<{ ok: true; configPath: string } | { ok: false; error: string; modelSaved?: boolean }> {
   const { teaHome, env, target, role, modelValue, effortValue } = params;
-  const modelUpdate: SubagentConfigUpdate = role
-    ? { kind: "model", scope: "role", role, value: modelValue }
-    : { kind: "model", scope: "default", value: modelValue };
-  const modelSaved = await persistSubagentConfigUpdate(teaHome, modelUpdate, env, target);
+  const modelSaved = await persistSubagentConfigUpdate(
+    teaHome,
+    buildSubagentConfigPatch("model", role, modelValue),
+    env,
+    target,
+  );
   if (!modelSaved.ok) return { ok: false, error: modelSaved.error };
 
   if (effortValue !== undefined) {
-    const effortUpdate: SubagentConfigUpdate = role
-      ? { kind: "effort", scope: "role", role, value: effortValue }
-      : { kind: "effort", scope: "default", value: effortValue };
-    const effortSaved = await persistSubagentConfigUpdate(teaHome, effortUpdate, env, target);
+    const effortSaved = await persistSubagentConfigUpdate(
+      teaHome,
+      buildSubagentConfigPatch("effort", role, effortValue),
+      env,
+      target,
+    );
     if (!effortSaved.ok) {
       return {
         ok: false,

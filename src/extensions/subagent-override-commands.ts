@@ -28,6 +28,7 @@ import {
 import {
   persistSubagentModelAndEffort,
   pickSubagentModelWithEffortCascade,
+  promptSubagentSaveTarget,
 } from "./subagent/subagent-model-cascade.js";
 
 const MODEL_USAGE =
@@ -325,21 +326,13 @@ async function applyOverrideChange(args: {
 
 async function choosePersistenceTarget(
   ctx: ExtensionContext,
-  teaHome: string,
   env: NodeJS.ProcessEnv,
   presetTarget: SubagentConfigTarget | undefined,
 ): Promise<{ cancelled: true } | { cancelled: false; saveTarget?: SubagentConfigTarget }> {
   if (presetTarget) return { cancelled: false, saveTarget: presetTarget };
   const ui = ctx.ui as UiWithSelect;
   if (!ctx.hasUI || typeof ui.select !== "function") return { cancelled: false, saveTarget: undefined };
-
-  const sharedName = basename(resolveSharedConfigPath(teaHome, env));
-  const opts = ["Current session only", `Save to ${sharedName} (shared)`, "Save to tea.local.json (local override)"];
-  const chosen = await ui.select("Where should this change apply?", opts);
-  if (!chosen) return { cancelled: true };
-  if (chosen === opts[1]) return { cancelled: false, saveTarget: "shared" };
-  if (chosen === opts[2]) return { cancelled: false, saveTarget: "local" };
-  return { cancelled: false, saveTarget: undefined };
+  return promptSubagentSaveTarget(ui, env);
 }
 
 async function applyInteractiveModelAndEffort(args: {
@@ -425,7 +418,7 @@ async function runInteractiveModelPicker(args: {
   const targetChoice =
     picked.kind === "select" && picked.skipSavePrompt
       ? { cancelled: false as const, saveTarget: presetSaveTarget }
-      : await choosePersistenceTarget(cmd.ctx, runtime.teaHome, cmd.env, presetSaveTarget);
+      : await choosePersistenceTarget(cmd.ctx, cmd.env, presetSaveTarget);
   if (targetChoice.cancelled) return;
   await applyInteractiveModelAndEffort({
     cmd,
@@ -463,7 +456,7 @@ async function runInteractivePicker(args: {
 
   const picked = await ui.select(title, [clearLabel, ...VALID_SUBAGENT_EFFORTS]);
   if (!picked) return;
-  const targetChoice = await choosePersistenceTarget(cmd.ctx, runtime.teaHome, cmd.env, presetSaveTarget);
+  const targetChoice = await choosePersistenceTarget(cmd.ctx, cmd.env, presetSaveTarget);
   if (targetChoice.cancelled) return;
 
   await applyOverrideChange({

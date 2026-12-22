@@ -1,8 +1,8 @@
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { redactHighConfidenceSecrets } from "../guardrails.js";
 import {
   clipRedactedPreview,
   clipRedactedTailPreview,
+  sanitizeRedactedMultilineText,
   sanitizeSubagentDisplayText,
   sumSubagentUsageTokens,
 } from "../subagent-activity.js";
@@ -172,8 +172,7 @@ function renderSettingsTab(state: SubagentDashboardState, width: number, theme: 
 }
 
 function sanitizeDetailLine(raw: string): string {
-  const clean = sanitizeSubagentDisplayText(raw);
-  return clean ? redactHighConfidenceSecrets(clean).text : "";
+  return sanitizeRedactedMultilineText(raw).replace(/\n+/g, " ").trim();
 }
 
 function formatDashboardStepLine(
@@ -207,7 +206,8 @@ function buildPinnedDetailHeader(
     const meta = [turnTag, `${r.toolCalls} tools`, tok > 0 ? `${formatCompactTokens(tok)} tok` : undefined, elapsed]
       .filter(Boolean)
       .join(" · ");
-    const roleTag = `@${r.role} [${r.capability}]${r.model ? ` · ${r.model}` : ""}${r.effort ? ` · ${r.effort}` : ""}`;
+    const safeRole = sanitizeSubagentDisplayText(r.role) || "subagent";
+    const roleTag = `@${safeRole} [${r.capability}]${r.model ? ` · ${sanitizeSubagentDisplayText(r.model)}` : ""}${r.effort ? ` · ${sanitizeSubagentDisplayText(r.effort)}` : ""}`;
     return [
       clamp(`  ${formatStatusInline("running", theme)} ${theme.fg("dim", "·")} ${theme.fg("muted", meta)}  ${theme.fg("dim", roleTag)}`, width),
       clamp(`  ${theme.fg("dim", `Prompt: ${promptText}`)}`, width),
@@ -216,7 +216,8 @@ function buildPinnedDetailHeader(
   const h = row.item;
   const tok = sumSubagentUsageTokens(h.usage);
   const meta = `${h.turnsUsed} turns · ${h.toolCalls} tools · ${formatCompactTokens(tok)} tok · ${formatSubagentDuration(h.durationMs)}`;
-  const roleTag = `@${h.role} [${h.capability}]${h.model ? ` · ${h.model}` : ""}${h.effort ? ` · ${h.effort}` : ""}`;
+  const safeRole = sanitizeSubagentDisplayText(h.role) || "subagent";
+  const roleTag = `@${safeRole} [${h.capability}]${h.model ? ` · ${sanitizeSubagentDisplayText(h.model)}` : ""}${h.effort ? ` · ${sanitizeSubagentDisplayText(h.effort)}` : ""}`;
   return [
     clamp(`  ${formatStatusInline(h.status, theme)} ${theme.fg("dim", `· ${meta}  ${roleTag}`)}`, width),
     clamp(`  ${theme.fg("dim", `Prompt: ${promptText}`)}`, width),
@@ -243,9 +244,9 @@ function buildRunningDetailLines(
   if (streamLines.length > 0) {
     if (out.length > 0) out.push("");
     out.push(theme.bold(theme.fg("text", "Live output:")));
-    for (const rawLine of streamLines) {
-      const clean = sanitizeDetailLine(rawLine);
-      out.push(...(clean ? wrapTextWithAnsi(theme.fg("text", clean), bodyWidth) : [""]));
+    for (const clean of sanitizeRedactedMultilineText(streamLines.join("\n")).split("\n")) {
+      const trimmed = clean.trimEnd();
+      out.push(...(trimmed ? wrapTextWithAnsi(theme.fg("text", trimmed), bodyWidth) : [""]));
     }
   } else {
     const cleanPreview = r.preview ? sanitizeDetailLine(r.preview) : "";
@@ -272,9 +273,10 @@ function buildDetailBodyLines(row: SubagentDashboardRunRow, bodyWidth: number, t
     out.push("");
   }
   out.push(theme.bold(theme.fg("text", "Summary:")));
-  for (const rawLine of (h.summary || "(no summary returned)").split(/\r?\n/)) {
-    const clean = sanitizeDetailLine(rawLine);
-    out.push(...(clean ? wrapTextWithAnsi(theme.fg("text", clean), bodyWidth) : [""]));
+  const sanitizedSummary = sanitizeRedactedMultilineText(h.summary || "(no summary returned)");
+  for (const line of sanitizedSummary.split("\n")) {
+    const trimmed = line.trimEnd();
+    out.push(...(trimmed ? wrapTextWithAnsi(theme.fg("text", trimmed), bodyWidth) : [""]));
   }
   return out;
 }

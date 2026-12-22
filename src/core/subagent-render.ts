@@ -4,6 +4,7 @@ import {
   type SubagentLiveProgress,
   clipRedactedPreview,
   clipRedactedTailPreview,
+  sanitizeSubagentDisplayText,
   sumSubagentUsageTokens,
 } from "./subagent-activity.js";
 import type {
@@ -96,6 +97,15 @@ function renderFallbackBullet(result: ToolResultLike, width: number, padX: numbe
   return [truncateAnsiToWidth(`${pad}${dot} ${theme.fg(color, clipRedactedPreview(fallback, 160))}`, width)];
 }
 
+function sanitizeRoleLabel(raw: string | undefined, fallback = "subagent"): string {
+  return sanitizeSubagentDisplayText(raw ?? "") || fallback;
+}
+
+function formatParallelTaskDetail(item: ParallelTaskProgressItem): string | undefined {
+  const raw = item.state === "running" ? item.lastActivity : item.summaryPreview;
+  return raw ? clipRedactedPreview(raw, 140) : undefined;
+}
+
 export function renderSubagentCallLines(
   args: { agent?: string; prompt?: string; resume?: string } | undefined,
   width: number,
@@ -104,8 +114,8 @@ export function renderSubagentCallLines(
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
   const pad = " ".repeat(Math.max(0, options.padX ?? 1));
-  const role = args?.agent?.trim() || "subagent";
-  const resumeId = args?.resume?.trim().replace(/^#/, "");
+  const role = sanitizeSubagentDisplayText(args?.agent ?? "") || "subagent";
+  const resumeId = sanitizeSubagentDisplayText((args?.resume ?? "").trim().replace(/^#/, ""));
   const head = `${pad}${formatBulletDot("running", theme, options.runningFilled)} ${theme.fg("text", `Running @${role}`)}`;
   const rawDetail = [resumeId ? `resume #${resumeId}` : undefined, args?.prompt ? clipRedactedPreview(args.prompt, 70) : undefined].filter(Boolean).join(" · ");
   return [truncateAnsiToWidth(`${head}${formatParensSegment(rawDetail, safeWidth - measureVisibleWidth(head) - 3, theme)}`, safeWidth)];
@@ -146,9 +156,10 @@ function renderStreamingSubagentLines(
   const stepIndent = `${pad}  `;
   const elapsed = Math.max(0, now() - progress.startedAt);
   const dot = formatBulletDot("running", theme, runningFilled);
-  const head = `${pad}${dot} ${theme.fg("text", `Running @${progress.role}`)}`;
+  const role = sanitizeSubagentDisplayText(progress.role) || "subagent";
+  const head = `${pad}${dot} ${theme.fg("text", `Running @${role}`)}`;
   const metrics = formatMetricsSummary(progress.toolCalls, progress.usage, elapsed, width < 84);
-  const roleMeta = formatRoleMeta(progress.capability, progress.model, progress.effort);
+  const roleMeta = sanitizeSubagentDisplayText(formatRoleMeta(progress.capability, progress.model, progress.effort));
   const rawDetail = `${metrics} · ${roleMeta}`;
   const budget = width - measureVisibleWidth(head) - 3;
   const lines = [truncateAnsiToWidth(`${head}${formatParensSegment(rawDetail, budget, theme)}`, width)];
@@ -183,7 +194,8 @@ function buildSettledBadges(res: SubagentResult, theme: FooterThemeAdapter): {
   idTag: string;
   flags: string;
 } {
-  const idTag = res.runId ? ` ${theme.fg("dim", `#${res.runId}`)}` : "";
+  const safeRunId = res.runId ? sanitizeSubagentDisplayText(res.runId) : "";
+  const idTag = safeRunId ? ` ${theme.fg("dim", `#${safeRunId}`)}` : "";
   const mutatedTag = res.mutated ? ` ${theme.fg("warning", "[mutated]")}` : "";
   const resumedTag = res.resumedFrom ? ` ${theme.fg("accent", "[resumed]")}` : "";
   return { idTag, flags: `${mutatedTag}${resumedTag}` };
@@ -205,8 +217,9 @@ function renderAbnormalCollapsedLines(res: SubagentResult, width: number, theme:
   } else if (!errText) {
     lines.push(truncateAnsiToWidth(`${indent}${theme.fg("dim", "⎿")} ${theme.fg("muted", "(no summary returned)")}`, width));
   }
-  if (res.runId) {
-    lines.push(truncateAnsiToWidth(`${indent}${theme.fg("dim", `⎿ Next: /agents resume #${res.runId} <follow-up>`)}`, width));
+  const safeRunId = res.runId ? sanitizeSubagentDisplayText(res.runId) : "";
+  if (safeRunId) {
+    lines.push(truncateAnsiToWidth(`${indent}${theme.fg("dim", `⎿ Next: /agents resume #${safeRunId} <follow-up>`)}`, width));
   }
   return lines;
 }
@@ -221,7 +234,7 @@ function renderSettledSubagentLines(
   expandHint = "ctrl+o to expand",
 ): string[] {
   const pad = " ".repeat(Math.max(0, padX));
-  const role = res.agent || "subagent";
+  const role = sanitizeRoleLabel(res.agent);
   const meta = formatSubagentStatusMeta(res.status);
   const abnormal = isAbnormalSubagentStatus(res.status);
   const toolCalls = res.toolCalls ?? res.steps?.length ?? 0;
@@ -246,7 +259,7 @@ function renderSettledSubagentLines(
     return [header, ...formatWrappedLeafLines(preview, width, "muted", theme, 3, `${pad}  `)];
   }
 
-  const roleInfo = theme.fg("dim", formatRoleMeta(res.capability, res.model, res.effort));
+  const roleInfo = theme.fg("dim", sanitizeSubagentDisplayText(formatRoleMeta(res.capability, res.model, res.effort)));
   const lines = [alignRow(`${head}${idTag}  ${theme.fg(meta.color, meta.label)}  ${roleInfo}`, theme.fg("muted", metrics), width)];
   const steps = res.steps ?? [];
   const stepIndent = `${pad}  `;
@@ -272,8 +285,10 @@ export function renderSubagentResultLines(
   if (isBackgroundLaunchDetails(result.details)) {
     const d = result.details;
     const pad = " ".repeat(Math.max(0, padX));
-    const head = `${pad}${theme.fg("accent", "○")} ${theme.fg("text", `Started @${d.role}`)} ${theme.fg("dim", `[${d.bgId}]`)}`;
-    const meta = [d.capability, d.model, d.effort, "running in background"].filter(Boolean).join(" · ");
+    const safeRole = sanitizeSubagentDisplayText(d.role) || "subagent";
+    const safeBgId = sanitizeSubagentDisplayText(d.bgId) || "bg";
+    const head = `${pad}${theme.fg("accent", "○")} ${theme.fg("text", `Started @${safeRole}`)} ${theme.fg("dim", `[${safeBgId}]`)}`;
+    const meta = sanitizeSubagentDisplayText([d.capability, d.model, d.effort, "running in background"].filter(Boolean).join(" · "));
     return [truncateAnsiToWidth(`${head}${formatParensSegment(meta, safeWidth - measureVisibleWidth(head) - 3, theme)}`, safeWidth)];
   }
   if (isSubagentResult(result.details)) {
@@ -292,7 +307,9 @@ export function renderParallelCallLines(
   const pad = " ".repeat(Math.max(0, options.padX ?? 1));
   const tasks = args?.tasks ?? [];
   const noun = tasks.length === 1 ? "agent" : "agents";
-  const names = tasks.map((t, idx) => t.id || t.agent || `task-${idx + 1}`).join(", ");
+  const names = tasks
+    .map((t, idx) => sanitizeSubagentDisplayText(t.id || t.agent || "") || `task-${idx + 1}`)
+    .join(", ");
   const dot = formatBulletDot("running", theme, options.runningFilled);
   const head = `${pad}${dot} ${theme.fg("text", `Running ${tasks.length} ${noun}`)}`;
   const budget = safeWidth - measureVisibleWidth(head) - 3;
@@ -300,7 +317,9 @@ export function renderParallelCallLines(
 }
 
 function computeParallelLabel(item: ParallelTaskProgressItem): string {
-  return item.agent && item.agent !== item.id ? `${item.id} (${item.agent})` : item.id;
+  const safeId = sanitizeSubagentDisplayText(item.id) || "task";
+  const safeAgent = item.agent ? sanitizeSubagentDisplayText(item.agent) : "";
+  return safeAgent && safeAgent !== safeId ? `${safeId} (${safeAgent})` : safeId;
 }
 
 function renderParallelTaskRows(
@@ -324,7 +343,7 @@ function renderParallelTaskRows(
       (item.totalTokens ?? 0) > 0 ? formatCompactTokens(item.totalTokens ?? 0) : undefined,
       elapsedMs > 0 ? formatSubagentDuration(elapsedMs) : undefined,
     ].filter(Boolean);
-    const detail = item.state === "running" ? item.lastActivity : item.summaryPreview;
+    const detail = formatParallelTaskDetail(item);
     const detailColor: FooterThemeColor =
       item.state === "error" ? "error" : isAbnormalSubagentStatus(item.state) ? "warning" : "muted";
     const left = `${indent}${theme.fg("dim", connector)} ${theme.fg("text", labelPadded)}  ${theme.fg(meta.color, meta.label.padEnd(statusWidth, " "))}${detail ? `  ${theme.fg(detailColor, detail)}` : ""}`;
@@ -340,10 +359,13 @@ function renderExpandedParallelSections(
   const lines: string[] = [];
   for (const { id, result } of results) {
     lines.push("");
-    const rolePart = result.agent && result.agent !== id ? ` @${result.agent}` : "";
-    const runTag = result.runId ? ` ${theme.fg("dim", `#${result.runId}`)}` : "";
+    const safeId = sanitizeSubagentDisplayText(id) || "task";
+    const safeAgent = result.agent ? sanitizeSubagentDisplayText(result.agent) : "";
+    const safeRunId = result.runId ? sanitizeSubagentDisplayText(result.runId) : "";
+    const rolePart = safeAgent && safeAgent !== safeId ? ` @${safeAgent}` : "";
+    const runTag = safeRunId ? ` ${theme.fg("dim", `#${safeRunId}`)}` : "";
     const meta = formatSubagentStatusMeta(result.status);
-    lines.push(truncateAnsiToWidth(`  ${theme.bold(theme.fg("accent", `[${id}]${rolePart}`))}${runTag}  ${theme.fg(meta.color, meta.label)}`, width));
+    lines.push(truncateAnsiToWidth(`  ${theme.bold(theme.fg("accent", `[${safeId}]${rolePart}`))}${runTag}  ${theme.fg(meta.color, meta.label)}`, width));
     for (const step of result.steps ?? []) {
       lines.push(formatStepLine(step, width, theme, "    "));
     }
@@ -362,12 +384,13 @@ function renderInlineParallelFailures(
   if (failed.length === 0) return [];
   const lines: string[] = [];
   for (const { id, result } of failed.slice(0, 3)) {
+    const safeId = sanitizeSubagentDisplayText(id) || "task";
     const meta = formatSubagentStatusMeta(result.status);
     const errText = result.error?.trim();
     const sumText = result.summary.trim();
     const headline = errText
-      ? `[${id}] Error: ${clipRedactedPreview(errText, 180)}`
-      : `[${id}] ${clipRedactedPreview(sumText || "(no summary)", 180)}`;
+      ? `[${safeId}] Error: ${clipRedactedPreview(errText, 180)}`
+      : `[${safeId}] ${clipRedactedPreview(sumText || "(no summary)", 180)}`;
     lines.push(...formatWrappedLeafLines(headline, width, meta.color, theme, 2, "    "));
     if (errText && sumText) {
       lines.push(truncateAnsiToWidth(`      ${theme.fg("muted", `Partial: ${clipRedactedPreview(sumText, 140)}`)}`, width));
@@ -416,7 +439,7 @@ function renderParallelResultCard(
   if (!expanded && res.failed === 0) {
     const cue = formatExpandCue(expandHint, theme);
     const tail = cue ? ` ${cue}` : "";
-    const detail = [res.results.map(({ id }) => id).join(", "), statsParts].filter(Boolean).join(" · ");
+    const detail = [res.results.map(({ id }) => sanitizeSubagentDisplayText(id) || "task").join(", "), statsParts].filter(Boolean).join(" · ");
     return [truncateAnsiToWidth(`${head}${formatParensSegment(detail, width - measureVisibleWidth(head) - measureVisibleWidth(tail) - 3, theme)}${tail}`, width)];
   }
 

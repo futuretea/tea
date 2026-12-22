@@ -4,6 +4,8 @@ import { join } from "node:path";
 import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
+import { SubagentRunHistoryStore } from "../../src/core/subagent-activity.js";
+import { persistRunHistory } from "../../src/extensions/subagent-ui.js";
 
 const tempDirs: string[] = [];
 
@@ -37,6 +39,8 @@ function createOverrideHarness(env: NodeJS.ProcessEnv, models: MockModel[]) {
   const commands = new Map<string, RegisteredCmd>();
   const tools = new Map<string, { execute: (...args: unknown[]) => Promise<unknown> }>();
   const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
+  let activeBranchEntries: Array<{ type: "custom"; customType: string; data: unknown }> | null = null;
+  const sentMessages: Array<{ msg: unknown; opts: unknown }> = [];
   const notifications: Array<{ message: string; level: string }> = [];
   const statuses = new Map<string, string>();
   const selectQueue: Array<string | undefined> = [];
@@ -55,8 +59,14 @@ function createOverrideHarness(env: NodeJS.ProcessEnv, models: MockModel[]) {
     registerTool(tool: { name: string; execute: (...args: unknown[]) => Promise<unknown> }) {
       tools.set(tool.name, tool);
     },
+    registerMessageRenderer() {},
+    sendMessage(msg: unknown, opts?: unknown) {
+      sentMessages.push({ msg, opts });
+    },
     appendEntry(customType: string, data?: unknown) {
-      entries.push({ type: "custom", customType, data });
+      const entry = { type: "custom" as const, customType, data };
+      entries.push(entry);
+      if (activeBranchEntries) activeBranchEntries.push(entry);
     },
     getThinkingLevel() {
       return "low";
@@ -89,6 +99,7 @@ function createOverrideHarness(env: NodeJS.ProcessEnv, models: MockModel[]) {
       sessionManager: {
         getSessionId: () => "override-test-session",
         getEntries: () => [...entries],
+        getBranch: () => [...(activeBranchEntries ?? entries)],
       },
       ui: {
         notify: (message: string, level = "info") => {
@@ -120,7 +131,24 @@ function createOverrideHarness(env: NodeJS.ProcessEnv, models: MockModel[]) {
     await cmd.handler(args, ctx);
   };
 
-  return { commands, tools, entries, notifications, statuses, selectQueue, selectPrompts, makeCtx, emit, runCmd };
+  const setActiveBranch = (nextBranch: Array<{ type: "custom"; customType: string; data: unknown }> | null) => {
+    activeBranchEntries = nextBranch ? [...nextBranch] : null;
+  };
+
+  return {
+    commands,
+    tools,
+    entries,
+    sentMessages,
+    notifications,
+    statuses,
+    selectQueue,
+    selectPrompts,
+    setActiveBranch,
+    makeCtx,
+    emit,
+    runCmd,
+  };
 }
 
 function setupAgentsFixture() {
@@ -387,5 +415,171 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     h.selectQueue.push("prov/helper-session", "high", undefined);
     await h.runCmd("agents", "model @helper", ctx);
     expect(h.statuses.get("tea-subagent-overrides")).toBe("[subagent: @review=review-session]");
+  });
+
+  it("scopes tea-subagent-overrides to active getBranch() and resyncs status, dispatch, and catalog on session_tree", async () => {
+    const { teaHome, repo } = setupAgentsFixture();
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const h = createOverrideHarness(env, DEFAULT_MODELS);
+    const ctx = h.makeCtx(repo);
+
+    // Branch A: override @review model & effort
+    await h.runCmd("agents", "model @review prov/review-session", ctx);
+    await h.runCmd("agents", "effort @review xhigh", ctx);
+    expect(h.statuses.get("tea-subagent-overrides")).toContain("@review=review-session");
+
+    const sectionsA: Record<string, string> = {};
+    await h.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "branch A",
+        systemPrompt: "BASE",
+        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [], sections: sectionsA },
+      } as unknown as BeforeAgentStartEvent,
+      ctx,
+    );
+    await h.emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] }, ctx);
+    expect(sectionsA.tea_agents).toContain("review [readonly-shell, model=prov/review-session, effort=xhigh]");
+
+    // Switch to Branch B (empty overrides, while Branch A entries remain in getEntries())
+    h.setActiveBranch([]);
+    await h.emit("session_tree", { type: "session_tree" }, ctx);
+
+    expect(h.statuses.get("tea-subagent-overrides")).toBeUndefined();
+    const branchBDispatch = await runPreAbortedSubagent(h.tools, { agent: "review", prompt: "audit" }, ctx);
+    expect(branchBDispatch.details?.model).toBe("prov/review-cfg");
+    expect(branchBDispatch.details?.effort).toBe("high");
+
+    const sectionsB: Record<string, string> = {};
+    await h.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "branch B",
+        systemPrompt: "BASE",
+        systemPromptOptions: { cwd: repo, contextFiles: [], skills: [], sections: sectionsB },
+      } as unknown as BeforeAgentStartEvent,
+      ctx,
+    );
+    expect(sectionsB.tea_agents).toContain("review [readonly-shell, model=prov/review-cfg, effort=high]");
+  });
+
+  it("enforces background capability ceiling on subagent tool and /agents bg, and strips sessionId/messages from persisted details", async () => {
+    const teaHome = makeTempDir("tea-bg-gate-home-");
+    const repo = makeTempDir("tea-bg-gate-repo-");
+    const agentsDir = join(repo, "agents");
+    mkdirSync(agentsDir, { recursive: true });
+    writeFileSync(join(agentsDir, "writer.md"), "---\nname: writer\ndescription: Writer\n---\nWrite.\n", "utf8");
+    writeFileSync(join(agentsDir, "runner.md"), "---\nname: runner\ndescription: Runner\n---\nRun shell.\n", "utf8");
+    writeFileSync(join(agentsDir, "reader.md"), "---\nname: reader\ndescription: Reader\n---\nRead only.\n", "utf8");
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: { agents: [agentsDir] },
+        subagents: {
+          defaultCapability: "readonly",
+          profiles: {
+            writer: { capability: "write" },
+            runner: { capability: "shell" },
+            reader: { capability: "readonly" },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const h = createOverrideHarness({ ...process.env, TEA_HOME: teaHome }, DEFAULT_MODELS);
+    const ctx = h.makeCtx(repo);
+    const subagentTool = h.tools.get("subagent")!;
+
+    // Tool-level background: true rejects write and shell roles fail-closed
+    const writeBg = (await subagentTool.execute(
+      "bg-w",
+      { agent: "writer", prompt: "edit files", background: true },
+      undefined,
+      undefined,
+      ctx,
+    )) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(writeBg.isError).toBe(true);
+    expect(writeBg.content[0]?.text).toContain("only supports readonly and readonly-shell");
+
+    const shellBg = (await subagentTool.execute(
+      "bg-s",
+      { agent: "runner", prompt: "run cmd", background: true },
+      undefined,
+      undefined,
+      ctx,
+    )) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(shellBg.isError).toBe(true);
+    expect(shellBg.content[0]?.text).toContain("only supports readonly and readonly-shell");
+
+    // End-to-end /agents bg rejects shell & write roles with warning notification
+    h.notifications.length = 0;
+    await h.runCmd("agents", "bg @writer edit files", ctx);
+    expect(h.notifications.at(-1)?.level).toBe("warning");
+    expect(h.notifications.at(-1)?.message).toContain("only supports readonly and readonly-shell");
+
+    await h.runCmd("agents", "bg @runner run cmd", ctx);
+    expect(h.notifications.at(-1)?.level).toBe("warning");
+    expect(h.notifications.at(-1)?.message).toContain("only supports readonly and readonly-shell");
+
+    // Tool-level background: true accepts readonly role and returns running_background details
+    const okBg = (await subagentTool.execute(
+      "bg-r",
+      { agent: "reader", prompt: "inspect repo", background: true },
+      undefined,
+      undefined,
+      ctx,
+    )) as { isError?: boolean; details?: { status?: string; bgId?: string; role?: string; capability?: string } };
+    expect(okBg.isError).toBeUndefined();
+    expect(okBg.details).toMatchObject({ status: "running_background", role: "reader", capability: "readonly" });
+    expect(typeof okBg.details?.bgId).toBe("string");
+    await h.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+
+    // persistRunHistory preserves sessionId in historyStore while stripping both sessionId and messages from public details
+    const store = new SubagentRunHistoryStore();
+    const publicRes = persistRunHistory(
+      store,
+      {
+        status: "completed",
+        summary: "done",
+        turnsUsed: 1,
+        durationMs: 100,
+        toolsAllowed: ["read"],
+        capability: "readonly",
+        agent: "reader",
+        loadedSkills: [],
+        mutated: false,
+        sessionId: "secret-child-session-id",
+        messages: [{ role: "user", content: "hi" }],
+      },
+      { prompt: "inspect", cwd: repo },
+    );
+    expect(publicRes.sessionId).toBeUndefined();
+    expect(publicRes.messages).toBeUndefined();
+    expect(publicRes.runId).toBeDefined();
+    expect(store.get(publicRes.runId!)?.sessionId).toBe("secret-child-session-id");
+
+    // Manual /agents slash result card also strips sessionId and messages from details
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preAbortedCtx = { ...ctx, signal: preAborted.signal } as ExtensionContext;
+    const preAbortedTool = (await subagentTool.execute(
+      "fg-strip",
+      { agent: "reader", prompt: "inspect" },
+      preAborted.signal,
+      undefined,
+      preAbortedCtx,
+    )) as { details?: { sessionId?: string; messages?: unknown } };
+    expect(preAbortedTool.details?.sessionId).toBeUndefined();
+    expect(preAbortedTool.details?.messages).toBeUndefined();
+
+    h.sentMessages.length = 0;
+    await h.runCmd("agents", "@reader inspect", preAbortedCtx);
+    expect(h.sentMessages).toHaveLength(1);
+    const cardDetails = (h.sentMessages[0]?.msg as { details?: { sessionId?: string; messages?: unknown } })?.details;
+    expect(cardDetails?.sessionId).toBeUndefined();
+    expect(cardDetails?.messages).toBeUndefined();
   });
 });

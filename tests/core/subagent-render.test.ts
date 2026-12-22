@@ -24,7 +24,13 @@ import {
   stripAnsi,
 } from "../../src/core/tui-footer.js";
 import { registerSubagentExtension } from "../../src/extensions/subagent-ext.js";
-import { createSingleActivityUpdater, syncActiveSubagentsWidget } from "../../src/extensions/subagent-ui.js";
+import {
+  createSingleActivityUpdater,
+  formatHistoryEntryDetail,
+  handleSubagentSlashCommand,
+  normalizeTaskId,
+  syncActiveSubagentsWidget,
+} from "../../src/extensions/subagent-ui.js";
 
 const COLOR_CODES: Record<FooterThemeColor, string> = {
   accent: "36",
@@ -659,5 +665,143 @@ describe("subagent activity log and tree card renderer", () => {
     expect(parallelPlain).toContain("[audit-gates] Error: Timed out after 8000ms");
     expect(parallelPlain).toContain("Partial: Checked pre_commit ordering");
     expect(parallelLines[2]).toContain("\x1b[33m");
+  });
+
+  it("sanitizes terminal escapes and redacts secrets/multi-line PEM across call, collapsed, expanded, parallel, history, and list outputs", async () => {
+    const fakeToken = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
+    const pemSecretBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7testBodyLine1";
+    const pemBlock = [
+      "-----BEGIN RSA PRIVATE KEY-----",
+      pemSecretBody,
+      "-----END RSA PRIVATE KEY-----",
+    ].join("\n");
+    const dirtyId = "audit\x1b]52;c;YWJj\x07\u009b31m\u202e\nid";
+
+    // Call renderers & normalizeTaskId strip untrusted ANSI/OSC/C1/bidi/newlines
+    const callLines = renderSubagentCallLines({ agent: dirtyId, resume: "#run\x1b]52;c;YWJj\x071", prompt: `secret ${fakeToken}` }, 80, THEME);
+    const callPlain = callLines.map(stripAnsi).join("\n");
+    expect(callPlain).not.toContain("YWJj");
+    expect(callPlain).not.toContain("\u202e");
+    expect(callPlain).not.toContain(fakeToken);
+    expect(measureVisibleWidth(callLines[0] ?? "")).toBeLessThanOrEqual(80);
+
+    const pCallLines = renderParallelCallLines({ tasks: [{ id: dirtyId, agent: "sec\x1b[31m" }] }, 80, THEME);
+    expect(pCallLines.map(stripAnsi).join("\n")).not.toContain("YWJj");
+    expect(pCallLines.map(stripAnsi).join("\n")).not.toContain("\u202e");
+    expect(normalizeTaskId(dirtyId, undefined, 0, new Set())).toBe("audit31m id");
+
+    const dirtyResult: SubagentResult = {
+      status: "error",
+      runId: "run\x1b]52;c;YWJj\x07-9",
+      agent: dirtyId,
+      capability: "readonly",
+      summary: `Found key:\n${pemBlock}\nToken=${fakeToken}\nOSC:\x1b]52;c;YWJj\x07\u009b31m\u202espoof`,
+      error: `Auth err \x1b]52;c;YWJj\x07 ${fakeToken}`,
+      turnsUsed: 1,
+      durationMs: 1200,
+      toolsAllowed: ["read"],
+      loadedSkills: [],
+      mutated: false,
+      toolCalls: 1,
+      steps: [{ toolName: "bash\x1b]52;c;YWJj\x07", detail: `token=${fakeToken}\u202e`, status: "error", durationMs: 50 }],
+    };
+
+    for (const expanded of [false, true]) {
+      const singleLines = renderSubagentResultLines({ content: [], details: dirtyResult }, { isPartial: false, expanded }, 72, THEME);
+      const rawJoined = singleLines.join("\n");
+      expect(rawJoined).not.toContain("\x1b]52;");
+      expect(rawJoined).not.toContain("YWJj");
+      expect(rawJoined).not.toContain("\u202e");
+      expect(rawJoined).not.toContain("\u009b");
+      expect(rawJoined).not.toContain(fakeToken);
+      expect(rawJoined).not.toContain(pemSecretBody);
+      for (const line of singleLines) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(72);
+
+      const parallelRes: ParallelReadonlySubagentsResult = {
+        total: 1,
+        completed: 0,
+        failed: 1,
+        maxConcurrency: 1,
+        durationMs: 1200,
+        mutated: false,
+        results: [{ id: dirtyId, skippedSkills: [], result: dirtyResult }],
+      };
+      const parallelLines = renderParallelResultLines({ content: [], details: parallelRes }, { isPartial: false, expanded }, 72, THEME);
+      const parallelRaw = parallelLines.join("\n");
+      expect(parallelRaw).not.toContain("\x1b]52;");
+      expect(parallelRaw).not.toContain("YWJj");
+      expect(parallelRaw).not.toContain("\u202e");
+      expect(parallelRaw).not.toContain("\u009b");
+      expect(parallelRaw).not.toContain(fakeToken);
+      expect(parallelRaw).not.toContain(pemSecretBody);
+      for (const line of parallelLines) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(72);
+    }
+
+    // /agents history detail and /agents list sanitize & redact notifications
+    const store = new SubagentRunHistoryStore();
+    const entry = store.record({
+      role: dirtyId,
+      agent: dirtyId,
+      capability: "readonly",
+      cwd: "/repo",
+      prompt: "inspect",
+      status: "completed",
+      summary: `${pemBlock}\n${fakeToken}\n\x1b]52;c;YWJj\x07\u202e`,
+      turnsUsed: 1,
+      durationMs: 100,
+      toolCalls: 1,
+      usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, cost: 0 },
+      steps: [{ toolName: "read\x1b]52;c;YWJj\x07", detail: `secret=${fakeToken}`, status: "done" }],
+      mutated: false,
+      messages: [],
+    });
+    const detail = formatHistoryEntryDetail(entry);
+    expect(detail).not.toContain("\x1b]52;");
+    expect(detail).not.toContain("YWJj");
+    expect(detail).not.toContain("\u202e");
+    expect(detail).not.toContain(fakeToken);
+    expect(detail).not.toContain(pemSecretBody);
+
+    const listNotices: string[] = [];
+    await handleSubagentSlashCommand({
+      rawArgs: "list",
+      ctx: { hasUI: false, mode: "print", ui: { notify: (t: string) => listNotices.push(t) } } as never,
+      historyStore: store,
+      loadMounted: () => ({
+        agents: [{
+          name: "rev\x1b]52;c;YWJj\x07",
+          description: "desc\x1b]52;c;YWJj\x07\u202e\nline2",
+          capability: "readonly",
+          filePath: "/tmp/rev.md",
+          systemPrompt: "sys",
+          sourceLayer: "shared",
+        }],
+        byName: new Map(),
+        warnings: [],
+      }),
+      runTask: async () => ({ text: "" }),
+    });
+    expect(listNotices.join("\n")).not.toContain("YWJj");
+    expect(listNotices.join("\n")).not.toContain("\u202e");
+
+    // Fallback notify path (when publishResultCard returns false) sanitizes terminal escapes and redacts secrets/PEM
+    const fallbackNotices: string[] = [];
+    await handleSubagentSlashCommand({
+      rawArgs: "@rev inspect",
+      ctx: { hasUI: false, mode: "print", ui: { notify: (t: string) => fallbackNotices.push(t) } } as never,
+      historyStore: store,
+      loadMounted: () => ({ agents: [], byName: new Map(), warnings: [] }),
+      publishResultCard: () => false,
+      runTask: async () => ({
+        text: `[subagent] key:\n${pemBlock}\n${fakeToken}\n\x1b]52;c;YWJj\x07\u202e`,
+        result: dirtyResult,
+      }),
+    });
+    const fallbackJoined = fallbackNotices.join("\n");
+    expect(fallbackJoined).not.toContain("\x1b]52;");
+    expect(fallbackJoined).not.toContain("YWJj");
+    expect(fallbackJoined).not.toContain("\u202e");
+    expect(fallbackJoined).not.toContain(fakeToken);
+    expect(fallbackJoined).not.toContain(pemSecretBody);
   });
 });
