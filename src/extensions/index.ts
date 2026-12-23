@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerAskUserExtension } from "./tui/ask-user-ext.js";
 import { registerBgTasksExtension } from "./tui/bg-tasks-ext.js";
+import { registerCodeBlockCopyExtension } from "./tui/codeblock-copy-ext.js";
 import { registerRewindExtension } from "./tui/rewind-ext.js";
 import { registerBtwExtension } from "./btw/index.js";
 import { registerClearExtension } from "./clear-ext.js";
@@ -36,6 +37,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerStartupHeaderExtension(pi, env);
   registerAutoUpdateExtension(pi, env);
   registerTuiFooterExtension(pi, env);
+  registerCodeBlockCopyExtension(pi);
   registerWorkingStatusExtension(pi);
 }
 

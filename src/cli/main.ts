@@ -34,6 +34,7 @@ const TEA_MAIN_HELP = [
   "  /readonly [on|off|status]               Toggle session read-only guardrail",
   "  /effort [<level>|status]                Switch main session reasoning effort",
   "  /tools [compact|expanded|default|copy|status]  Toggle tool timeline/cards, save defaults, or copy output",
+  "  /code [number|all]                      Preview and copy Markdown code blocks from assistant replies",
   "  /footer [compact|detailed|on|off|status]  Toggle compact vs detailed footer & turn telemetry",
   "  /suggestions [on|off|status]            Toggle next-message ghost-text suggestions",
   "  /autoupdate [on|off|status|check]       Toggle or run background @futuretea/tea auto-updates",
