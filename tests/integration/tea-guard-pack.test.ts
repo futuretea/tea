@@ -9,7 +9,9 @@ import { resolveExternalMounts } from "../../src/core/mounts.js";
 const files = [
   "LICENSE",
   "skills/tea-guard/SKILL.md",
+  "skills/tea-guard/references/configuration.md",
   "skills/tea-guard/references/go-mutation.md",
+  "skills/tea-guard/references/reuse-review.md",
   "skills/tea-guard/references/ts-mutation.md",
   "skills/tea-guard/scripts/go-mutation.py",
   "skills/tea-guard/scripts/ts-mutation.cjs",
@@ -85,13 +87,17 @@ describe("bundled tea-guard skill", () => {
     expect(packed.sort()).toEqual(["package.json", ...files.map((path) => `packs/tea-guard/${path}`)].sort());
   });
 
-  it("resolves both on-demand guides and their scripts from a single mounted skill", () => {
+  it("resolves all bundled reference guides and mutation scripts from a single mounted skill", () => {
     const mounts = resolveExternalMounts({
       packs: [resolveBundledPackDir("tea-guard")], rules: [], skills: [], skillTiers: [],
     }, root);
     expect(mounts.skills.always.map((skill) => skill.name)).toEqual(["tea-guard"]);
     const skill = mounts.skills.always[0]!;
     const body = readFileSync(skill.filePath, "utf8");
+    for (const reference of ["references/configuration.md", "references/reuse-review.md"]) {
+      expect(body).toContain(reference);
+      expect(readFileSync(join(skill.baseDir, reference), "utf8").trim()).not.toBe("");
+    }
     for (const [language, extension] of [["go", "py"], ["ts", "cjs"]]) {
       const reference = `references/${language}-mutation.md`;
       const script = `scripts/${language}-mutation.${extension}`;

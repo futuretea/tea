@@ -15,8 +15,8 @@ importers:
         specifier: 1.9.1
         version: 1.9.1
       '@futuretea/tea-guard':
-        specifier: 0.10.1
-        version: 0.10.1
+        specifier: 0.11.0
+        version: 0.11.0
       '@futuretea/tea-mcp':
         specifier: 0.1.3
         version: 0.1.3
@@ -181,35 +181,35 @@ packages:
     resolution: {integrity: sha512-PPIjHWi/jsI1yqQYK+gCmozDvixuDB5A2tqP9kYI/xQp8wJnDYfDzVhtJ62pJSUknRrR/xPpdHJuGYwes2q/iA==}
     engines: {node: '>=22.19.0'}
 
-  '@futuretea/tea-guard-darwin-arm64@0.10.1':
-    resolution: {integrity: sha512-jDETlSakRa/sbT8iSgcZSF9sW6clW73j+++CLVgAuZBCgzAMptpqyQVC3MGG+XdZIuk0nTAYsLfGlLa7jDvCiA==}
+  '@futuretea/tea-guard-darwin-arm64@0.11.0':
+    resolution: {integrity: sha512-ZhF0lV+PvnIxSlQZ8JIqylK79kT4NuKJ5nxZkuNqhpq66fRmBsEkGGQ+KCf8LuAqGsff05QrGJJpAkYv70Qt9A==}
     cpu: [arm64]
     os: [darwin]
 
-  '@futuretea/tea-guard-darwin-x64@0.10.1':
-    resolution: {integrity: sha512-7qC4KIAGP0acIthI5gSlkJHgdEZyyCcwAy8G/oZHt0hmCRCve3TM1KhClJoqmVjf6/0ckkg8W1tChXPadjXhTw==}
+  '@futuretea/tea-guard-darwin-x64@0.11.0':
+    resolution: {integrity: sha512-4x2A57q8ldn/GN7D3VoWiFiZLFwHv3HI63FzHsLgH0JP7poq2w3RFEzD0AdMKS3PW+tMO9GzoLDwWEQaS2D2Tw==}
     cpu: [x64]
     os: [darwin]
 
-  '@futuretea/tea-guard-linux-arm64-gnu@0.10.1':
-    resolution: {integrity: sha512-lk9nuYhYQL8FcQsXiihp8qrNKXRWixQyeed5K99aA33QmGkMD/KFBzwdEEPnk5LDPgl4NiCsKnK/yo45sQMxYA==}
+  '@futuretea/tea-guard-linux-arm64-gnu@0.11.0':
+    resolution: {integrity: sha512-xb7RYCIC63FeDOYrP5BNITRDl/70kzaJ1rnGk+pn2XmGt+zMcOjecWN9N1Y8ofWOcFH+udt6GSUlT34lKAqcgA==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@futuretea/tea-guard-linux-x64-gnu@0.10.1':
-    resolution: {integrity: sha512-ynLLDzGIrswVFqtdNbaiF0pGj1+qHTyQz1u2cCnlLi+oE6XiJAOubt+7T7akasmlXz8Y1A7hsXefpKM1TZDOCg==}
+  '@futuretea/tea-guard-linux-x64-gnu@0.11.0':
+    resolution: {integrity: sha512-V09dmDsPz8IA++6/5DWa4/qI0dsjnG1+XXcG3cQyjRff4p0dkqahulJzTVmGjDPGVII3sweeWKEJSyCjp38PYQ==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@futuretea/tea-guard-win32-x64-msvc@0.10.1':
-    resolution: {integrity: sha512-CyxoT8KuNMDXHaEfgrXW+FVmyq/AR8cJvxioGG4BLUM493iwbJIC+LQ/TjCr42Y7B9tiGtLWuIkzds+EYtMBjA==}
+  '@futuretea/tea-guard-win32-x64-msvc@0.11.0':
+    resolution: {integrity: sha512-JJaE2A084JziB0GP6xIeaIhOKOQaiV2vQGl7JN2wcFPG5jVcxSeKBrn+ZziXN+hAPRFs/r9Bx/Q0e5GR3PfYmw==}
     cpu: [x64]
     os: [win32]
 
-  '@futuretea/tea-guard@0.10.1':
-    resolution: {integrity: sha512-WnDnDG7SDojI6r7S97iBFjj2jCxB16IIT5Xc5VRUKfflZew87LJM2R9DOi4U+buTNqBAfJd7naDraNRD2rZdpQ==}
+  '@futuretea/tea-guard@0.11.0':
+    resolution: {integrity: sha512-MZQiW1VfoMQMzovrGZKc9TFAMEIAOsKpzb36NbFl3U+v39RfqsRS2iwtzlfVO6QD/lWydm6aj4Qx+9alVWubDg==}
     engines: {node: '>=18'}
     hasBin: true
 
@@ -1412,28 +1412,28 @@ snapshots:
       marked: 18.0.11
       marked-cjk-friendly: 0.1.2(marked@18.0.11)
 
-  '@futuretea/tea-guard-darwin-arm64@0.10.1':
+  '@futuretea/tea-guard-darwin-arm64@0.11.0':
     optional: true
 
-  '@futuretea/tea-guard-darwin-x64@0.10.1':
+  '@futuretea/tea-guard-darwin-x64@0.11.0':
     optional: true
 
-  '@futuretea/tea-guard-linux-arm64-gnu@0.10.1':
+  '@futuretea/tea-guard-linux-arm64-gnu@0.11.0':
     optional: true
 
-  '@futuretea/tea-guard-linux-x64-gnu@0.10.1':
+  '@futuretea/tea-guard-linux-x64-gnu@0.11.0':
     optional: true
 
-  '@futuretea/tea-guard-win32-x64-msvc@0.10.1':
+  '@futuretea/tea-guard-win32-x64-msvc@0.11.0':
     optional: true
 
-  '@futuretea/tea-guard@0.10.1':
+  '@futuretea/tea-guard@0.11.0':
     optionalDependencies:
-      '@futuretea/tea-guard-darwin-arm64': 0.10.1
-      '@futuretea/tea-guard-darwin-x64': 0.10.1
-      '@futuretea/tea-guard-linux-arm64-gnu': 0.10.1
-      '@futuretea/tea-guard-linux-x64-gnu': 0.10.1
-      '@futuretea/tea-guard-win32-x64-msvc': 0.10.1
+      '@futuretea/tea-guard-darwin-arm64': 0.11.0
+      '@futuretea/tea-guard-darwin-x64': 0.11.0
+      '@futuretea/tea-guard-linux-arm64-gnu': 0.11.0
+      '@futuretea/tea-guard-linux-x64-gnu': 0.11.0
+      '@futuretea/tea-guard-win32-x64-msvc': 0.11.0
 
   '@futuretea/tea-mcp-darwin-arm64@0.1.3':
     optional: true
