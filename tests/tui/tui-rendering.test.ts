@@ -306,9 +306,11 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       fg: (c: string, s: string) => `<${c}>${s}</${c}>`,
       bold: (s: string) => `<b>${s}</b>`,
     };
-    expect(formatExpandCue("ctrl+o to expand", taggedTheme)).toBe(
-      "<dim>(</dim><b><text>ctrl+o</text></b> <muted>to expand</muted><dim>)</dim>",
-    );
+    expect(formatExpandCue("ctrl+o to expand", taggedTheme)).toBe("<dim>(ctrl+o to expand)</dim>");
+    expect(formatExpandCue("Ctrl+O to expand", taggedTheme)).toBe("<dim>(ctrl+o to expand)</dim>");
+    expect(formatExpandCue("\x1b[38:2::1:2:3mCtrl+O\x1b[0m\tto  expand", taggedTheme)).toBe("<dim>(ctrl+o to expand)</dim>");
+    expect(formatExpandCue("Ctrl+O", taggedTheme)).toBe("<dim>(ctrl+o)</dim>");
+    expect(formatExpandCue(" \x1b[2m \x1b[0m ", taggedTheme)).toBe("");
     expect(formatActionHintItems([{ key: "Enter", label: "send" }, { key: "Tab", label: "complete" }], taggedTheme)).toContain(
       "<b><text>Enter</text></b> <muted>send</muted><dim> · </dim><b><text>Tab</text></b> <muted>complete</muted>",
     );

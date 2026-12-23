@@ -34,6 +34,7 @@ export interface AskUserRenderOptions {
   readonly expanded: boolean;
   readonly isPartial: boolean;
   readonly padX?: number;
+  readonly expandHint?: string;
 }
 
 const CANCELLED_MODEL_TEXT =
@@ -218,7 +219,8 @@ export function renderAskUserResultLines(
   const answers = details.answers ?? [];
   const countLabel = answers.length === 1 ? "1 answer" : `${answers.length} answers`;
   const titlePart = details.title ? `${theme.fg("dim", " · ")}${theme.fg("muted", details.title)}` : "";
-  const hint = options.expanded ? "" : ` ${formatExpandCue("Ctrl+O to expand", theme)}`;
+  const cue = options.expanded ? "" : formatExpandCue(options.expandHint ?? "ctrl+o to expand", theme);
+  const hint = cue ? ` ${cue}` : "";
   const header = `${pad}${theme.fg("success", "●")} ${theme.bold(theme.fg("text", "Ask"))}${titlePart} ${theme.fg("dim", `· ${countLabel}`)}${hint}`;
   const body = options.expanded
     ? renderExpandedAnswers(answers, safeWidth, pad, theme)

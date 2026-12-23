@@ -212,14 +212,16 @@ function createAskUserResultComponent(
   result: { content: ReadonlyArray<{ type: string; text?: string }>; details?: unknown },
   options: { expanded: boolean; isPartial: boolean },
   theme: unknown,
-  context: { state?: Record<string, unknown>; outputPad?: number },
+  context: { state?: Record<string, unknown>; outputPad?: number; keyHint?: (id: string, desc: string) => string },
 ) {
   if (context.state) context.state.__teaHasAskUserResult = true;
+  const expandHint = typeof context.keyHint === "function" ? context.keyHint("app.tools.expand", "to expand") : undefined;
   return makeCachedLinesComponent((width) =>
     renderAskUserResultLines(result.details, firstResultText(result), width, theme as FooterThemeAdapter, {
       expanded: options.expanded,
       isPartial: options.isPartial,
       padX: context.outputPad,
+      ...(expandHint ? { expandHint } : {}),
     }),
   );
 }
@@ -250,7 +252,12 @@ export function registerAskUserExtension(pi: ExtensionAPI): void {
     renderCall: (args, theme, context) =>
       createAskUserCallComponent(args, theme, context as { state?: Record<string, unknown>; outputPad?: number }),
     renderResult: (result, options, theme, context) =>
-      createAskUserResultComponent(result, options, theme, context as { state?: Record<string, unknown>; outputPad?: number }),
+      createAskUserResultComponent(
+        result,
+        options,
+        theme,
+        context as { state?: Record<string, unknown>; outputPad?: number; keyHint?: (id: string, desc: string) => string },
+      ),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const normalized = normalizeAskUserRequest(params);
       if (!normalized.ok) {

@@ -235,7 +235,39 @@ describe("registerAskUserExtension runtime wiring", () => {
     );
     expect(settledCall.render(80)).toEqual([]);
     expect(pendingCall.render(80)).toEqual([]); // cached key invalidates when sharedState transitions
-    expect(settledResult.render(80).map(stripTerminalSequences).join("\n")).toContain("● Ask");
+    const settledPlain = settledResult.render(80).map(stripTerminalSequences);
+    expect(settledPlain[0]).toContain("● Ask");
+    expect(settledPlain[0]).toContain("(ctrl+o to expand)");
+
+    // Custom keyHint is forwarded and empty/ANSI-only expandHint omits stray trailing space
+    const customHintResult = renderer.renderResult(
+      {
+        content: [{ type: "text", text: "ok" }],
+        details: {
+          status: "submitted",
+          questionCount: 1,
+          answers: [{ questionId: "q1", header: "Choice", question: "Proceed?", selectedOptionIds: ["yes"], selectedLabels: ["Yes"] }],
+        },
+      },
+      { expanded: false, isPartial: false },
+      ANSI_THEME,
+      { state: sharedState, outputPad: 1, keyHint: () => "Alt+E to expand" } as unknown as { state: Record<string, unknown>; outputPad: number },
+    );
+    expect(stripTerminalSequences(customHintResult.render(80)[0] ?? "")).toContain("(alt+e to expand)");
+    const blankHintResult = renderer.renderResult(
+      {
+        content: [{ type: "text", text: "ok" }],
+        details: {
+          status: "submitted",
+          questionCount: 1,
+          answers: [{ questionId: "q1", header: "Choice", question: "Proceed?", selectedOptionIds: ["yes"], selectedLabels: ["Yes"] }],
+        },
+      },
+      { expanded: false, isPartial: false },
+      ANSI_THEME,
+      { state: sharedState, outputPad: 1, keyHint: () => " \x1b[2m \x1b[0m " } as unknown as { state: Record<string, unknown>; outputPad: number },
+    );
+    expect(stripTerminalSequences(blankHintResult.render(80)[0] ?? "")).toBe(" ● Ask · 1 answer");
 
     // Subsequent expand/collapse redraw cycle keeps call suppressed while toggling result
     const expandedCall = renderer.renderCall({ questions: [{ question: "Proceed?" }] }, ANSI_THEME, { state: sharedState, outputPad: 1 });

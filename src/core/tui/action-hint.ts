@@ -1,4 +1,5 @@
 import { matchesKey } from "@earendil-works/pi-tui";
+import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 
 export interface ActionHintTheme {
@@ -354,21 +355,17 @@ export function renderDockHairline(width: number, theme: ActionHintTheme): strin
 }
 
 /**
- * Formats an expand cue like "ctrl+o to expand" into "(<bold key> <muted desc>)"
- * without washing the operable keybinding into dim metadata.
+ * Formats a transcript expand cue like "ctrl+o to expand" or "Ctrl+O to expand"
+ * into a quiet dim "(ctrl+o to expand)" with normalized lowercase keycap so it
+ * never competes visually with transcript content.
  */
 export function formatExpandCue(expandHint: string | undefined, theme: ActionHintTheme): string {
-  const raw = (expandHint ?? "").trim();
-  if (!raw) return "";
-  // Strip any embedded ANSI before re-applying consistent keycap typography.
-  const plain = raw.replace(/\x1b\[[0-9;]*m/g, "").trim();
+  const plain = sanitizeTerminalInlineText(expandHint ?? "");
   if (!plain) return "";
   const spaceIdx = plain.indexOf(" ");
-  if (spaceIdx <= 0) {
-    return `${theme.fg("dim", "(")}${theme.bold(theme.fg("text", plain))}${theme.fg("dim", ")")}`;
-  }
-  const key = plain.slice(0, spaceIdx);
-  const desc = plain.slice(spaceIdx + 1).trim();
-  const body = desc ? `${theme.bold(theme.fg("text", key))} ${theme.fg("muted", desc)}` : theme.bold(theme.fg("text", key));
-  return `${theme.fg("dim", "(")}${body}${theme.fg("dim", ")")}`;
+  const normalized =
+    spaceIdx <= 0
+      ? plain.toLowerCase()
+      : `${plain.slice(0, spaceIdx).toLowerCase()} ${plain.slice(spaceIdx + 1)}`;
+  return theme.fg("dim", `(${normalized})`);
 }
