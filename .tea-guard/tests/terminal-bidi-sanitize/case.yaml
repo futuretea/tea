@@ -1,0 +1,10 @@
+rule: "pattern/terminal-bidi-sanitize"
+fail_expect:
+  - file: "src/extensions/other-ext.ts"
+    line: 1
+  - file: "src/extensions/other-es6-ext.ts"
+    line: 1
+  - file: "src/extensions/other-es6-ext.ts"
+    line: 2
+  - file: "src/extensions/other-es6-ext.ts"
+    line: 3

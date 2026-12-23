@@ -1,0 +1,10 @@
+rule: "pattern/no-before-agent-start-system-prompt"
+fail_expect:
+  - file: "src/extensions/bad.ts"
+    line: 2
+  - file: "src/extensions/bad-nested.ts"
+    line: 2
+  - file: "src/extensions/bad-nested.ts"
+    line: 7
+  - file: "src/extensions/bad-nested.ts"
+    line: 10

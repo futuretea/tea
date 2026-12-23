@@ -87,23 +87,27 @@ function runLeakGuardTrackedFiles() {
   }
   const lsUntracked = spawnSync(
     "git",
-    ["ls-files", "-z", "--others", "--exclude-standard", "--", "src", "tests", "scripts", "packs", "themes"],
+    ["ls-files", "-z", "--others", "--exclude-standard", "--", "src", "tests", "scripts", "packs", "themes", ".tea-guard"],
     { encoding: "utf8", shell: false },
   );
+  if (lsUntracked.status !== 0) {
+    process.stderr.write(`[verify-release] git ls-files --others failed: ${lsUntracked.stderr}\n`);
+    process.exit(lsUntracked.status ?? 1);
+  }
   const files = Array.from(
     new Set([
       ...lsTracked.stdout.split("\0").filter(Boolean),
-      ...(lsUntracked.status === 0 ? lsUntracked.stdout.split("\0").filter(Boolean) : []),
+      ...lsUntracked.stdout.split("\0").filter(Boolean),
     ]),
   );
   runStep("leak-guard", process.execPath, ["scripts/pre-commit-leak-guard.mjs", "--files", ...files]);
 }
 
 function runOptionalTeaGuard() {
-  process.stdout.write("\n==> tea-guard architecture & complexity gate\n");
+  process.stdout.write("\n==> tea-guard architecture, docs, complexity & fixture gate\n");
   const localBin = resolve(process.cwd(), "node_modules", ".bin", process.platform === "win32" ? "tea-guard.cmd" : "tea-guard");
   const teaGuardCmd = existsSync(localBin) ? localBin : "tea-guard";
-  const probe = spawnSync(teaGuardCmd, ["check", "--format", "agent", "--all", "--scope", "src/**", "--scope", "tests/**", "--scope", "scripts/**"], {
+  const probe = spawnSync(teaGuardCmd, ["check", "--format", "agent", "--all"], {
     stdio: "inherit",
     shell: false,
   });
@@ -118,6 +122,14 @@ function runOptionalTeaGuard() {
   if (probe.status !== 0) {
     process.stderr.write(`[verify-release] tea-guard check failed with exit code ${probe.status ?? 1}\n`);
     process.exit(probe.status ?? 1);
+  }
+  const fixtureProbe = spawnSync(teaGuardCmd, ["test", "--format", "agent"], {
+    stdio: "inherit",
+    shell: false,
+  });
+  if (fixtureProbe.status !== 0) {
+    process.stderr.write(`[verify-release] tea-guard test failed with exit code ${fixtureProbe.status ?? 1}\n`);
+    process.exit(fixtureProbe.status ?? 1);
   }
 }
 

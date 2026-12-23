@@ -1,16 +1,33 @@
 # tea-guard v1 configuration for @futuretea/tea
 version: 1
 extends_defaults: true
+exclude:
+  - ".tea-guard/tests/**"
+
+governance:
+  on_empty_rule: error
+  on_stale_ignore: error
+  on_stale_override: warn
+  fixtures_dir: ".tea-guard/tests"
 
 size:
   exclude_tests: true
+  warn_file_lines: 550
+  max_file_lines: 600
 
 docs:
   paths:
     - "README.md"
+    - "CONTRACT.md"
+    - "REVIEW.md"
+    - "src/**/CONTRACT.md"
+    - "src/**/REVIEW.md"
 
 structure:
   paths: ["src/**"]
+  exclude:
+    - "src/**/CONTRACT.md"
+    - "src/**/REVIEW.md"
   forbid_dir_names: ["utils", "common", "misc", "helpers", "shared"]
   max_files_per_dir: 15
   max_subdirs_per_dir: 8
@@ -19,12 +36,126 @@ structure:
 primitives:
   - name: fs-atomic-lock
     entry: "src/core/fs-atomic.ts"
+    scope: ["src/**/*.ts", "scripts/**/*.mjs", "tests/**/*.ts"]
     forbid_imports:
       - "proper-lockfile"
+    why: "Shared JSON state locks and atomic file writes must route through src/core/fs-atomic.ts."
+    hint: "Use acquireFileLockWithBackoff / atomicWriteJsonFile / copyFileAtomicWithMode from src/core/fs-atomic.ts."
+
+  - name: isolated-agent-session
+    entry: "src/core/subagent-policy.ts"
+    scope: ["src/**/*.ts"]
+    exclude:
+      - "src/core/btw/side-session.ts"
+    forbid_imports:
+      - "@earendil-works/pi-coding-agent"
+    symbols:
+      - "createAgentSession"
+    why: "Isolated child Pi sessions must enforce Tea guardrails, capability ceilings, cacheWarming: off, and usage accounting."
+    hint: "Delegate child sessions to runSubagent (src/core/subagent-policy.ts) or createBtwSideSession (src/core/btw/side-session.ts)."
+
+  - name: markdown-transformer-slot
+    entry: "src/extensions/prompt-editor-ext.ts"
+    scope: ["src/**/*.ts"]
+    forbid_pattern: "\\bregisterMarkdownTransformer\\s*(?:\\?\\.)?(?:<[^>]*>)?\\s*\\("
+    message: "Only src/extensions/prompt-editor-ext.ts may call pi.registerMarkdownTransformer (Pi exposes one slot per extension)."
+    why: "A second registerMarkdownTransformer call silently clobbers Tea's unified user/thinking Markdown transformer."
+    hint: "Extend the single transformer inside src/extensions/prompt-editor-ext.ts."
+
+  - name: tool-renderer-slot
+    entry: "src/extensions/compact-tools-ext.ts"
+    scope: ["src/**/*.ts"]
+    forbid_pattern: "\\bregisterToolRenderer\\s*(?:\\?\\.)?(?:<[^>]*>)?\\s*\\("
+    message: "Only src/extensions/compact-tools-ext.ts may call pi.registerToolRenderer."
+    why: "Competing tool renderers break Tea's borderless bullet timeline and expanded code-block cards."
+    hint: "Register execution tool rendering through src/extensions/compact-tools-ext.ts."
+
+  - name: virtual-model-registration
+    entry: "src/extensions/router/index.ts"
+    scope: ["src/**/*.ts"]
+    forbid_pattern: "\\bregisterVirtualModel\\s*(?:\\?\\.)?(?:<[^>]*>)?\\s*\\("
+    message: "Only src/extensions/router/index.ts may call pi.registerVirtualModel."
+    why: "Virtual models must register synchronously at load time and reconcile cleanly on /reload."
+    hint: "Manage virtual route registrations through src/extensions/router/index.ts."
+
+  - name: legacy-pi-dir-isolation
+    entry: "src/cli/init.ts"
+    scope: ["src/**/*.ts"]
+    forbid_pattern: "(?:\\.pi[/\\\\]+agent|[\"'`]\\.pi[\"'`]\\s*,\\s*[\"'`]agent[\"'`])"
+    message: "Do not reference ~/.pi/agent outside src/cli/init.ts."
+    why: "TEA_HOME must stay isolated from ~/.pi/agent except during explicit `tea init` migration."
+    hint: "Read and write profile files under resolveTeaHome() via src/core/config-layers.ts."
+
+  - name: terminal-bidi-sanitize
+    entry: "src/core/guard/terminal-sanitize.ts"
+    scope: ["src/**/*.ts"]
+    forbid_pattern: "(?:\\\\u\\{?(?:202[a-eA-E]|206[6-9]|200[eEfF]|0?09[bB]|0?61[cC])\\}?|\\\\x9[bB])"
+    message: "Do not duplicate BiDi or C1 terminal control regexes outside src/core/guard/terminal-sanitize.ts."
+    why: "Ad-hoc terminal sanitization regexes repeatedly missed OSC/C1/BiDi escape sequences across TUI surfaces."
+    hint: "Use sanitizeTerminalInlineText / sanitizeTerminalMultilineText / stripAllTerminalEscapes from src/core/guard/terminal-sanitize.ts."
+
+pattern:
+  rules:
+    - id: no-shell-true
+      paths: ["src/**/*.ts", "scripts/**/*.mjs"]
+      regex: "\\bshell\\s*:\\s*true\\b"
+      mask_comments_and_strings: true
+      message: "Do not spawn child processes with `shell: true` in src/** or scripts/**."
+      why: "Invoking a shell enables command injection and cross-platform quoting hazards."
+      hint: "Use `shell: false` with an explicit argv array."
+
+    - id: no-floating-overlay
+      paths: ["src/extensions/**/*.ts"]
+      regex: "\\boverlay\\s*:\\s*true\\b"
+      mask_comments_and_strings: true
+      message: "Do not mount TUI panels with `overlay: true`."
+      why: "Pi floating overlays cover the latest transcript output instead of reflowing chatContainer."
+      hint: "Mount inline ui.custom(...) panels with capturesViewportInput = true."
+
+    - id: no-force-system-prompt
+      paths: ["src/extensions/**/*.ts"]
+      regex: "\\bforceSystemPrompt\\b"
+      mask_comments_and_strings: true
+      message: "Do not assign or touch `forceSystemPrompt` in src/extensions/**."
+      why: "Assigning forceSystemPrompt clobbers other extensions' structured prompt sections and breaks prompt caching."
+      hint: "Update structured event.systemPromptOptions (contextFiles, skills, sections.*) or append display: false tail messages."
+
+    - id: no-before-agent-start-system-prompt
+      paths: ["src/extensions/**/*.ts"]
+      language: typescript
+      query: |
+        [
+          (return_statement
+            (object
+              [(pair key: (property_identifier) @_key) (shorthand_property_identifier) @_key])) @match
+          (return_statement
+            (parenthesized_expression
+              (object
+                [(pair key: (property_identifier) @_key) (shorthand_property_identifier) @_key]))) @match
+          (arrow_function
+            body: (parenthesized_expression
+              (object
+                [(pair key: (property_identifier) @_key) (shorthand_property_identifier) @_key]))) @match
+          (#eq? @_key "systemPrompt")
+        ]
+      message: "Do not return `{ systemPrompt }` from extension hooks in src/extensions/**."
+      why: "Pi assigns returned systemPrompt from before_agent_start to forceSystemPrompt, clobbering other extensions."
+      hint: "Mutate structured event.systemPromptOptions or append display: false custom tail messages instead."
 
 graph:
   no_cycles:
     - granularity: file
+  forbid_imports:
+    - name: routing-no-core-hub-imports
+      from: ["src/core/config/routing/**"]
+      to: ["src/core/config-layers.ts", "src/core/agent-cards.ts"]
+      why: "Routing config loads synchronously from router extension and must not reintroduce core hub import cycles."
+      hint: "Read raw Layer 2-3 JSON directly or depend only on leaf modules like config-schema.ts and guard/."
+    - name: terminal-sanitize-leaf-only
+      from: ["src/core/guard/terminal-sanitize.ts"]
+      to: ["src/**"]
+      why: "src/core/guard/terminal-sanitize.ts is a zero-internal-import leaf guard shared across all layers."
+      hint: "Keep terminal-sanitize.ts self-contained with zero imports from src/**."
   layer_stacks:
     - name: tea-layers
       scope: "src/**"
@@ -41,3 +172,42 @@ graph:
           paths: ["src/extensions/**"]
           allow_same_layer: true
           can_import: ["core"]
+
+co_change:
+  - id: config-contract-sync
+    when:
+      - "src/core/config-schema.ts"
+      - "src/core/config-layers.ts"
+    require:
+      - "src/core/config/CONTRACT.md"
+      - "packs/tea-config/skills/tea-config/references/config-reference.md"
+    require_all: true
+    severity: warn
+    message: "Config schema/layer changed; verify src/core/config/CONTRACT.md and tea-config reference stay in sync."
+    why: "Config layers and user-facing tea-config reference frequently drift when new keys or sanitization rules land."
+    hint: "Update src/core/config/CONTRACT.md and packs/tea-config/skills/tea-config/references/config-reference.md if contract or keys changed."
+
+  - id: extensions-contract-sync
+    when:
+      - "src/extensions/index.ts"
+    require:
+      - "CONTRACT.md"
+      - "src/core/config/CONTRACT.md"
+      - "src/core/guard/CONTRACT.md"
+      - "src/core/subagent/CONTRACT.md"
+      - "src/core/workflow/CONTRACT.md"
+      - "src/extensions/tui/CONTRACT.md"
+    severity: warn
+    message: "Built-in extension registration changed; verify CONTRACT.md reflects any new extension, hook order, or primitive."
+    why: "Extension registration order (such as mounts before TUI /skill: hooks) is a security-sensitive invariant."
+    hint: "Update CONTRACT.md or the owning sub-package CONTRACT.md if registration order or boundaries changed."
+
+  - id: guard-pack-release-sync
+    when:
+      - "scripts/tea-guard-pack.mjs"
+    require:
+      - "package.json"
+    severity: warn
+    message: "Bundled tea-guard manifest changed; verify package.json `files` stays aligned with scripts/tea-guard-pack.mjs."
+    why: "scripts/verify-release.mjs imports TEA_GUARD_PACK_FILES dynamically, while package.json `files` lists bundled files statically."
+    hint: "Sync package.json `files` with scripts/tea-guard-pack.mjs."

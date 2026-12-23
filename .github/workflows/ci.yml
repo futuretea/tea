@@ -39,7 +39,8 @@ jobs:
       - name: Verify architecture, package tarball, and leak guard
         run: |
           set -euo pipefail
-          pnpm exec tea-guard check --format agent --all --scope "src/**" --scope "tests/**" --scope "scripts/**"
+          pnpm exec tea-guard check --format agent --all
+          pnpm exec tea-guard test --format agent
           node scripts/verify-release.mjs --tarball-only
           git ls-files -z | xargs -0 node scripts/pre-commit-leak-guard.mjs --files
 

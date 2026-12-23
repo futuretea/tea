@@ -1,0 +1,6 @@
+rule: "pattern/tool-renderer-slot"
+fail_expect:
+  - file: "src/extensions/other-ext.ts"
+    line: 2
+  - file: "src/extensions/other-optional-ext.ts"
+    line: 2

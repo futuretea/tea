@@ -1,0 +1,6 @@
+rule: "pattern/virtual-model-registration"
+fail_expect:
+  - file: "src/extensions/other-ext.ts"
+    line: 2
+  - file: "src/extensions/other-generic-ext.ts"
+    line: 2

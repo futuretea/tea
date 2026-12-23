@@ -1,0 +1,8 @@
+rule: "pattern/legacy-pi-dir-isolation"
+fail_expect:
+  - file: "src/core/other.ts"
+    line: 1
+  - file: "src/core/other-join.ts"
+    line: 3
+  - file: "src/core/other-join.ts"
+    line: 5
