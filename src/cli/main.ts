@@ -12,7 +12,7 @@ const TEA_MAIN_HELP = [
   "",
   "Tea CLI commands:",
   "  tea init [--import-pi-auth]             Initialize isolated profile (~/.tea)",
-  "  tea doctor [--json]                     Verify Node, Pi, profile, mounts, gates, and trust",
+  "  tea doctor [--json] [--install-herdr]   Verify Node, Pi, profile, mounts, gates, and trust, or install Herdr's Pi integration",
   "  tea trust <list|approve|revoke> [path]  Manage project trust for repo gates",
   "  tea mcp [args...]                       Run bundled tea-mcp CLI client",
   "  tea guard [args...]                     Run bundled tea-guard architecture & entropy gate CLI",

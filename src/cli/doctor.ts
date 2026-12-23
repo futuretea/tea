@@ -21,6 +21,7 @@ import { type SkillBudgetReport, resolveExternalMounts } from "../core/mounts.js
 import { listTrustedProjects } from "../core/trust-ledger.js";
 import { hasConfiguredAuthFile } from "./init.js";
 import { resolvePiExecutable } from "./pi-runner.js";
+import { installHerdrPiIntegration } from "./herdr-integration.js";
 
 export interface DoctorSubagentModelCheck {
   role: string;
@@ -306,23 +307,29 @@ function formatMountsLine(mounts: DoctorReport["mounts"]): string {
 }
 
 const DOCTOR_USAGE =
-  "Usage: tea doctor [--json]\n\n" +
+  "Usage: tea doctor [--json] [--install-herdr]\n\n" +
   "Verify Node, Pi runtime, profile isolation, config layers, mounts, guardrails, gates, and project trust.\n\n" +
   "Options:\n" +
-  "  --json      Output machine-readable JSON report\n" +
-  "  -h, --help  Show this help message\n";
+  "  --json            Output machine-readable JSON report\n" +
+  "  --install-herdr   Install Herdr's official Pi status integration into <TEA_HOME>/extensions and exit\n" +
+  "  -h, --help        Show this help message\n";
 
-function parseDoctorArgs(args: readonly string[]): { help: boolean; json: boolean; unknown?: string } {
+function parseDoctorArgs(args: readonly string[]): { help: boolean; json: boolean; installHerdr: boolean; unknown?: string } {
   let json = false;
+  let installHerdr = false;
   for (const arg of args) {
-    if (arg === "-h" || arg === "--help") return { help: true, json: false };
+    if (arg === "-h" || arg === "--help") return { help: true, json: false, installHerdr: false };
     if (arg === "--json") {
       json = true;
       continue;
     }
-    return { help: false, json: false, unknown: arg };
+    if (arg === "--install-herdr") {
+      installHerdr = true;
+      continue;
+    }
+    return { help: false, json: false, installHerdr: false, unknown: arg };
   }
-  return { help: false, json };
+  return { help: false, json, installHerdr };
 }
 
 function collectDoctorNextSteps(report: DoctorReport): string[] {
@@ -398,6 +405,19 @@ export async function runDoctorCommand(
   if (parsed.unknown) {
     process.stderr.write(`[tea doctor] Unknown option: ${parsed.unknown}\n${DOCTOR_USAGE}`);
     return 1;
+  }
+  if (parsed.installHerdr) {
+    if (parsed.json) {
+      process.stderr.write(`[tea doctor] --install-herdr cannot be combined with --json\n${DOCTOR_USAGE}`);
+      return 1;
+    }
+    const result = installHerdrPiIntegration({ teaHome: resolveTeaHome(env), cwd, env });
+    if (!result.ok) {
+      process.stderr.write(`[tea doctor] ${result.error}\n`);
+      return 1;
+    }
+    process.stdout.write(`Installed Herdr Pi integration: ${result.path}\n`);
+    return 0;
   }
 
   const report = await buildDoctorReportAsync(cwd, env);

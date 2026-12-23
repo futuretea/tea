@@ -1,6 +1,6 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createEventBus, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   formatAskUserModelResult,
   renderAskUserCallLines,
@@ -442,5 +442,177 @@ describe("registerAskUserExtension runtime wiring", () => {
     await expect(tool.execute("tc-bad", { questions: [] }, undefined, undefined, ctx)).rejects.toThrow(
       /between 1 and 4 questions/i,
     );
+  });
+});
+
+describe("ask_user blocked notification pairing", () => {
+  const askParams = {
+    title: "Pick DB",
+    questions: [
+      {
+        id: "db",
+        question: "Which database?",
+        options: [{ label: "SQLite" }, { label: "Postgres" }],
+      },
+    ],
+  };
+
+  function setupNotifyExtension(emitImpl?: (channel: string, data: unknown) => void) {
+    const bus = createEventBus();
+    const received: Array<Record<string, unknown>> = [];
+    bus.on("herdr:blocked", (data) => {
+      received.push(data as Record<string, unknown>);
+    });
+    const emitSpy = vi.fn(emitImpl ?? ((channel: string, data: unknown) => bus.emit(channel, data)));
+
+    let registeredTool: Record<string, unknown> | undefined;
+    const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const pi = {
+      events: { on: bus.on, emit: emitSpy },
+      on(event: string, fn: (event: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerTool(def: Record<string, unknown>) {
+        registeredTool = def;
+      },
+    } as unknown as ExtensionAPI;
+
+    registerAskUserExtension(pi);
+    const tool = registeredTool as {
+      execute: (
+        id: string,
+        params: unknown,
+        signal: AbortSignal | undefined,
+        onUpdate: unknown,
+        ctx: ExtensionContext,
+      ) => Promise<{ details: { status: string } }>;
+    };
+
+    const makeInteractiveCtx = (
+      customImpl: (factory: (...args: unknown[]) => unknown, opts?: unknown) => unknown,
+    ) =>
+      ({
+        hasUI: true,
+        mode: "tui",
+        ui: { custom: customImpl },
+      }) as unknown as ExtensionContext;
+
+    const emitLifecycle = async (event: string, ctx: ExtensionContext) => {
+      for (const fn of handlers.get(event) ?? []) await fn({ reason: "reload" }, ctx);
+    };
+
+    return { bus, received, emitSpy, tool, makeInteractiveCtx, emitLifecycle };
+  }
+
+  it("emits one active true with label then active false on normal answer via shared event bus", async () => {
+    const h = setupNotifyExtension();
+    let capturedOpts: unknown;
+    const ctx = h.makeInteractiveCtx((factory, opts) => {
+      capturedOpts = opts;
+      return new Promise((resolve) => {
+        const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaAskUserPanel;
+        panel.handleInput("2");
+      });
+    });
+
+    const res = await h.tool.execute("nb-1", askParams, undefined, undefined, ctx);
+    expect(res.details.status).toBe("submitted");
+    expect(capturedOpts).toEqual({ blocked: { kind: "question", message: "Pick DB" } });
+    expect(h.received).toHaveLength(2);
+    expect(h.received[0]).toEqual({ active: true, label: "Pick DB" });
+    expect(h.received[1]).toEqual({ active: false });
+  });
+
+  it("emits active false when custom rejects after open and nothing when factory never runs", async () => {
+    const hOpen = setupNotifyExtension();
+    const ctxOpen = hOpen.makeInteractiveCtx((factory) => {
+      factory({ requestRender: () => {} }, ANSI_THEME, {}, () => {});
+      return Promise.reject(new Error("ui crashed after open"));
+    });
+    await expect(hOpen.tool.execute("nb-2a", askParams, undefined, undefined, ctxOpen)).rejects.toThrow(
+      "ui crashed after open",
+    );
+    expect(hOpen.received).toHaveLength(2);
+    expect(hOpen.received[0]).toMatchObject({ active: true });
+    expect(hOpen.received[1]).toEqual({ active: false });
+
+    const hNever = setupNotifyExtension();
+    const ctxNever = hNever.makeInteractiveCtx(() => Promise.reject(new Error("never mounted")));
+    await expect(hNever.tool.execute("nb-2b", askParams, undefined, undefined, ctxNever)).rejects.toThrow(
+      "never mounted",
+    );
+    expect(hNever.emitSpy).not.toHaveBeenCalled();
+  });
+
+  it("emits paired unblock on signal abort and on session_shutdown close", async () => {
+    const hAbort = setupNotifyExtension();
+    const controller = new AbortController();
+    const ctxAbort = hAbort.makeInteractiveCtx((factory) => {
+      return new Promise((resolve) => {
+        factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve);
+      });
+    });
+    const pendingAbort = hAbort.tool.execute("nb-3a", askParams, controller.signal, undefined, ctxAbort);
+    controller.abort();
+    const resAbort = await pendingAbort;
+    expect(resAbort.details.status).toBe("aborted");
+    expect(hAbort.received).toHaveLength(2);
+    expect(hAbort.received[0]).toMatchObject({ active: true });
+    expect(hAbort.received[1]).toEqual({ active: false });
+
+    const hShut = setupNotifyExtension();
+    const ctxShut = hShut.makeInteractiveCtx((factory) => {
+      return new Promise((resolve) => {
+        factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve);
+      });
+    });
+    const pendingShut = hShut.tool.execute("nb-3b", askParams, undefined, undefined, ctxShut);
+    await hShut.emitLifecycle("session_shutdown", ctxShut);
+    const resShut = await pendingShut;
+    expect(resShut.details.status).toBe("aborted");
+    expect(hShut.received).toHaveLength(2);
+    expect(hShut.received[0]).toMatchObject({ active: true });
+    expect(hShut.received[1]).toEqual({ active: false });
+  });
+
+  it("preserves tool outcome and attempts unblocked release when bus emit throws", async () => {
+    const h = setupNotifyExtension(() => {
+      throw new Error("event bus down");
+    });
+    const ctx = h.makeInteractiveCtx((factory) => {
+      return new Promise((resolve) => {
+        const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaAskUserPanel;
+        panel.handleInput("2");
+      });
+    });
+
+    const res = await h.tool.execute("nb-4", askParams, undefined, undefined, ctx);
+    expect(res.details.status).toBe("submitted");
+    expect(h.emitSpy).toHaveBeenCalledTimes(2);
+    expect(h.emitSpy.mock.calls[0]).toEqual(["herdr:blocked", expect.objectContaining({ active: true })]);
+    expect(h.emitSpy.mock.calls[1]).toEqual(["herdr:blocked", { active: false }]);
+  });
+
+  it("emits no notifications outside interactive TUI or when signal is already aborted", async () => {
+    const hHeadless = setupNotifyExtension();
+    const headlessCtx = { hasUI: false, mode: "print", ui: {} } as unknown as ExtensionContext;
+    const headlessRes = await hHeadless.tool.execute("nb-5a", askParams, undefined, undefined, headlessCtx);
+    expect(headlessRes.details.status).toBe("ui_unavailable");
+    expect(hHeadless.emitSpy).not.toHaveBeenCalled();
+
+    const hPre = setupNotifyExtension();
+    const c = new AbortController();
+    c.abort();
+    let customCalled = false;
+    const ctxPre = hPre.makeInteractiveCtx(() => {
+      customCalled = true;
+      return Promise.resolve(null);
+    });
+    const preRes = await hPre.tool.execute("nb-5b", askParams, c.signal, undefined, ctxPre);
+    expect(preRes.details.status).toBe("aborted");
+    expect(customCalled).toBe(false);
+    expect(hPre.emitSpy).not.toHaveBeenCalled();
   });
 });

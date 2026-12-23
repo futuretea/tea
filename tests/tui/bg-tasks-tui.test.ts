@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   READONLY_SUBAGENT_EXCLUDED_TOOLS,
   SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
@@ -794,5 +794,152 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     panel.render(80);
     expect(fgCalls - beforeInv).toBeGreaterThan(90);
     panel.dispose();
+  });
+});
+
+describe("background_task wakeOnExit delivery", () => {
+  function setupWakeHarness(options: { withRenderer?: boolean; sendImpl?: () => void } = {}) {
+    const manager = createTestManager();
+    const cwd = makeTempDir("tea-bg-wake-cwd-");
+    const env = { ...process.env, TEA_HOME: makeTempDir("tea-bg-wake-home-") };
+    const tools = new Map<string, { execute: Function }>();
+    const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const renderers = new Map<string, (message: unknown, options: unknown, theme: unknown) => { render(w: number): string[] }>();
+    const sendMessageMock = vi.fn((..._args: unknown[]) => {
+      options.sendImpl?.();
+    });
+    const withRenderer = options.withRenderer ?? true;
+
+    const pi = {
+      on(event: string, fn: (event: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerTool(spec: { name: string; execute: Function }) {
+        tools.set(spec.name, spec);
+      },
+      registerCommand() {},
+      sendMessage: sendMessageMock,
+      ...(withRenderer
+        ? {
+            registerMessageRenderer(
+              customType: string,
+              renderer: (message: unknown, options: unknown, theme: unknown) => { render(w: number): string[] },
+            ) {
+              renderers.set(customType, renderer);
+            },
+          }
+        : {}),
+    } as unknown as ExtensionAPI;
+
+    registerBgTasksExtension(pi, env, manager);
+    const tool = tools.get(BG_TASK_TOOL_NAME)!;
+    const { ctx, notifications } = createMockCtx({ cwd, mode: "tui" });
+
+    const emitLifecycle = async (event: string) => {
+      for (const fn of handlers.get(event) ?? []) {
+        await fn({ reason: "reload" }, ctx);
+      }
+    };
+
+    const startTask = async (command: string, extra: Record<string, unknown> = {}) => {
+      const res = (await tool.execute("w-call", { action: "start", command, ...extra }, undefined, undefined, ctx)) as {
+        details: { task: { id: string } };
+      };
+      return res.details.task.id;
+    };
+
+    return { manager, ctx, notifications, sendMessageMock, renderers, startTask, emitLifecycle };
+  }
+
+  const exitNode = (script: string) => `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`;
+
+  it("wakeOnExit delivers one follow-up turn with summary and logs on clean exit and skips unarmed tasks", async () => {
+    const h = setupWakeHarness();
+    const unarmedId = await h.startTask(exitNode("console.log('unarmed-out');"));
+    await waitFor(() => h.manager.get(unarmedId)?.status !== "running");
+    expect(h.sendMessageMock).not.toHaveBeenCalled();
+
+    const armedId = await h.startTask(exitNode("console.log('wake-marker-line'); process.exit(0);"), { wakeOnExit: true });
+    await waitFor(() => h.sendMessageMock.mock.calls.length > 0);
+    expect(h.sendMessageMock).toHaveBeenCalledTimes(1);
+    const [message, opts] = h.sendMessageMock.mock.calls[0] as [Record<string, unknown>, Record<string, unknown>];
+    expect(opts).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+    expect(message).toMatchObject({ customType: "tea-bg-task-exit", display: true });
+    expect(message.details).toMatchObject({ taskId: armedId, status: "exited", exitCode: 0 });
+    const lines = String(message.content).split("\n");
+    expect(lines[0]).toContain(`[background task ${armedId} finished]`);
+    expect(lines[0]).toContain("exit 0");
+    expect(message.content).toContain("wake-marker-line");
+    expect(lines[lines.length - 1]).toContain("background_task");
+    expect(lines[lines.length - 1]).toContain("logs");
+  });
+
+  it("wakeOnExit reports failed status and exit code on non-zero exit", async () => {
+    const h = setupWakeHarness();
+    const id = await h.startTask(exitNode("process.exit(7);"), { wakeOnExit: true, label: "sentry-like" });
+    await waitFor(() => h.sendMessageMock.mock.calls.length > 0);
+    expect(h.sendMessageMock).toHaveBeenCalledTimes(1);
+    const [message] = h.sendMessageMock.mock.calls[0] as [Record<string, unknown>];
+    expect(message.details).toMatchObject({ taskId: id, status: "failed", exitCode: 7 });
+    expect(String(message.content)).toContain("exit 7");
+    expect(String(message.content)).toContain("sentry-like");
+  });
+
+  it("wakeOnExit does not trigger a follow-up turn on manual stop", async () => {
+    const h = setupWakeHarness();
+    const id = await h.startTask(exitNode("setTimeout(() => {}, 30000);"), { wakeOnExit: true });
+    const stopRes = (await h.manager.stop(id));
+    expect(stopRes).toBe(true);
+    await waitFor(() => h.manager.get(id)?.status !== "running");
+    expect(h.manager.get(id)?.status).toBe("stopped");
+    expect(h.sendMessageMock).not.toHaveBeenCalled();
+  });
+
+  it("wakeOnExit suppresses exits arriving after session lifecycle boundaries", async () => {
+    for (const boundary of ["session_shutdown", "session_start", "session_tree"]) {
+      const h = setupWakeHarness();
+      const id = await h.startTask(exitNode("setTimeout(() => process.exit(0), 300);"), { wakeOnExit: true });
+      await h.emitLifecycle(boundary);
+      await waitFor(() => h.manager.get(id)?.status !== "running");
+      expect(h.sendMessageMock, boundary).not.toHaveBeenCalled();
+    }
+  });
+
+  it("wakeOnExit contains sendMessage failures so other manager listeners still run", async () => {
+    const h = setupWakeHarness({ sendImpl: () => { throw new Error("stale runtime"); } });
+    const id = await h.startTask(exitNode("console.log('done');"), { wakeOnExit: true });
+    await waitFor(() => h.sendMessageMock.mock.calls.length > 0);
+    await waitFor(() => h.notifications.some((n) => n.text.includes("finished") || n.text.includes("failed")));
+    expect(h.manager.get(id)?.status).not.toBe("running");
+  });
+
+  it("wakeOnExit keeps summary header and hint when tail logs exceed cap", async () => {
+    const h = setupWakeHarness();
+    const id = await h.startTask(exitNode("console.log('x'.repeat(6000));"), { wakeOnExit: true });
+    await waitFor(() => h.sendMessageMock.mock.calls.length > 0);
+    const [message] = h.sendMessageMock.mock.calls[0] as [Record<string, unknown>];
+    const text = String(message.content);
+    const lines = text.split("\n");
+    expect(lines[0]).toContain(`[background task ${id} finished]`);
+    expect(lines[lines.length - 1]).toContain("background_task");
+    expect(text.length).toBeLessThan(5000);
+  });
+
+  it("registers a working wake renderer when supported and tolerates missing registerMessageRenderer", async () => {
+    const h = setupWakeHarness();
+    const renderer = h.renderers.get("tea-bg-task-exit");
+    expect(renderer).toBeDefined();
+    const comp = renderer!(
+      { customType: "tea-bg-task-exit", content: "summary line\nlog line", display: true, details: { status: "exited" } },
+      { expanded: false },
+      ANSI_THEME,
+    );
+    expect(comp.render(80).map(stripAnsi).join("\n")).toContain("summary line");
+
+    const bareManager = createTestManager();
+    const bareEnv = { ...process.env, TEA_HOME: makeTempDir("tea-bg-wake-bare-") };
+    expect(() => createExtensionHarness(bareManager, bareEnv)).not.toThrow();
   });
 });

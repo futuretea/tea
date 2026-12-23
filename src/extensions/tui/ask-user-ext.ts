@@ -85,7 +85,20 @@ function buildAskUserBlockedMessage(request: NormalizedAskUserRequest): string {
   return request.questions.length > 1 ? `${first} (+${request.questions.length - 1} more)` : first;
 }
 
+function emitAskUserBlocked(
+  pi: ExtensionAPI,
+  data: { active: true; label: string } | { active: false },
+): void {
+  try {
+    pi.events?.emit("herdr:blocked", data);
+  } catch {
+    // Fail open: Herdr status notifications must never break ask_user outcomes or cleanup.
+    return;
+  }
+}
+
 async function openAskUserInlinePanel(
+  pi: ExtensionAPI,
   request: NormalizedAskUserRequest,
   ctx: ExtensionContext,
   signal: AbortSignal | undefined,
@@ -94,6 +107,7 @@ async function openAskUserInlinePanel(
 ): Promise<AskUserPanelOutcome> {
   if (signal?.aborted) return { kind: "aborted" };
   let closeActive: ((outcome: AskUserPanelOutcome) => void) | null = null;
+  let opened = false;
   const onAbort = () => {
     closeActive?.({ kind: "aborted" });
   };
@@ -105,6 +119,8 @@ async function openAskUserInlinePanel(
           done(res);
         });
         closeActive = (res) => panel.forceClose(res);
+        opened = true;
+        emitAskUserBlocked(pi, { active: true, label: buildAskUserBlockedMessage(request) });
         onPanelOpen(closeActive);
         if (signal?.aborted) panel.forceClose({ kind: "aborted" });
         return panel;
@@ -113,6 +129,7 @@ async function openAskUserInlinePanel(
     );
     return outcome ?? { kind: "cancelled" };
   } finally {
+    if (opened) emitAskUserBlocked(pi, { active: false });
     signal?.removeEventListener("abort", onAbort);
     closeActive = null;
     onPanelClose();
@@ -170,6 +187,7 @@ export function registerAskUserExtension(pi: ExtensionAPI): void {
 
       const startEpoch = sessionEpoch;
       const outcome = await openAskUserInlinePanel(
+        pi,
         normalized.request,
         ctx,
         signal,

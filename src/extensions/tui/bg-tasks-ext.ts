@@ -27,6 +27,7 @@ import {
 import { evaluateWorkflowStateGuard } from "../../core/workflow/run-guard.js";
 import { resolveActivePlanGuardState } from "../plan/plan-state.js";
 import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
+import { createBgTaskWakeController, type BgTaskWakeController } from "./bg-task-wake.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import { type BgTasksPanelTui, TeaBgTasksPanel, openBgTasksPanel } from "./bg-tasks-panel-host.js";
 
@@ -50,6 +51,7 @@ const BgTaskParameters = Type.Object({
   cwd: Type.Optional(Type.String({ description: "Optional working directory relative to current cwd or absolute." })),
   id: Type.Optional(Type.String({ description: "Managed task id such as sh-1 (required for logs and stop)." })),
   tail: Type.Optional(Type.Number({ description: "Number of recent log lines to return for logs (default 80)." })),
+  wakeOnExit: Type.Optional(Type.Boolean({ description: "On start, trigger a follow-up model turn when the process exits naturally (not manual stop). Default false." })),
 });
 
 function isBgCommandMutating(
@@ -190,6 +192,7 @@ type BgTaskToolParams = {
   cwd?: string;
   id?: string;
   tail?: number;
+  wakeOnExit?: boolean;
 };
 
 type BgTaskToolResult = {
@@ -445,6 +448,7 @@ function registerBgTaskTool(
   manager: BgProcessManager,
   env: NodeJS.ProcessEnv,
   activateCtx: (ctx: ExtensionContext) => void,
+  wake: Pick<BgTaskWakeController, "arm">,
 ): void {
   pi.on("tool_call", (event, ctx) => {
     if (event.toolName !== BG_TASK_TOOL_NAME) return undefined;
@@ -463,9 +467,9 @@ function registerBgTaskTool(
     name: BG_TASK_TOOL_NAME,
     label: "Background Task",
     description:
-      "Start, list, inspect logs of, or stop managed long-running background shell processes (such as dev servers, watchers, or daemons) so they remain visible in the TUI status bar and /tasks panel and are cleaned up when tea exits.",
+      "Start, list, inspect logs of, or stop managed long-running background shell processes (such as dev servers, watchers, or daemons) so they remain visible in the TUI status bar and /tasks panel and are cleaned up when tea exits. Pass wakeOnExit=true on start to get a follow-up turn on natural process exit (not manual stop).",
     promptSnippet:
-      "Manage long-running background shell processes (start, list, logs, stop) visible in the status bar and /tasks panel.",
+      "Manage background shell processes (start, list, logs, stop) in status bar and /tasks; wakeOnExit triggers a follow-up turn on natural exit.",
     parameters: BgTaskParameters,
     executionMode: "sequential",
     renderShell: "self",
@@ -481,7 +485,12 @@ function registerBgTaskTool(
       ),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       activateCtx(ctx);
-      return executeBgTaskTool(params, ctx, manager, env);
+      const result = executeBgTaskTool(params, ctx, manager, env);
+      if (params.action === "start" && params.wakeOnExit === true) {
+        const task = (result.details as { task?: { id?: unknown } }).task;
+        if (task && typeof task.id === "string") wake.arm(task.id, ctx);
+      }
+      return result;
     },
   });
 }
@@ -539,7 +548,8 @@ export function registerBgTasksExtension(
     }
   });
 
-  registerBgTaskTool(pi, manager, env, activateCtx);
+  const wake = createBgTaskWakeController(pi, manager);
+  registerBgTaskTool(pi, manager, env, activateCtx, wake);
 
   const commandSpec = {
     description: "Inspect and manage background processes: /tasks [run <cmd> | list | logs <id> | stop <id|all> | clear]",
