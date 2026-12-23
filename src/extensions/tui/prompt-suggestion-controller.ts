@@ -83,7 +83,7 @@ function readBranchEntries(ctx: ExtensionContext): readonly PromptSuggestionEntr
 export class PromptSuggestionController implements PromptSuggestionEditorBridge {
   private readonly pi: ExtensionAPI;
   private readonly env: NodeJS.ProcessEnv;
-  private readonly onVisibilityChange: (visible: boolean) => void;
+  private readonly onVisibilityChange: () => void;
   private readonly isEditorMounted: () => boolean;
   private readonly isDraftEmpty: () => boolean;
   private activeSuggestion: string | null = null;
@@ -100,7 +100,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
   constructor(
     pi: ExtensionAPI,
     env: NodeJS.ProcessEnv,
-    onVisibilityChange: (visible: boolean) => void,
+    onVisibilityChange: () => void,
     isEditorMounted: () => boolean = () => true,
     isDraftEmpty: () => boolean = () => true,
   ) {
@@ -125,7 +125,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
   }
 
   private notify(): void {
-    this.onVisibilityChange(this.getVisibleSuggestion() !== undefined);
+    this.onVisibilityChange();
   }
 
   private clearTimers(): void {

@@ -407,7 +407,7 @@ export function registerPromptEditorExtension(pi: ExtensionAPI, env: NodeJS.Proc
   const suggestions = new PromptSuggestionController(
     pi,
     env,
-    (visible) => { hints.setHasSuggestion(visible); activeEditor?.requestRender(); },
+    () => { activeEditor?.requestRender(); },
     () => activeEditor !== undefined,
     () => (activeEditor ? activeEditor.getText().length === 0 : true),
   );

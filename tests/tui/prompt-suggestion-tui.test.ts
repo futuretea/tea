@@ -80,9 +80,8 @@ function createFakeEditor(
 }
 
 describe("TeaPromptEditor ghost text, Tab acceptance, and ComposerHintController", () => {
-  it("renders dimmed ghost suggestion on empty editor without wrapping and accepts on Tab", async () => {
+  it("renders dimmed ghost suggestion on empty editor without above-editor hint or wrapping and accepts on Tab", async () => {
     const hints = new ComposerHintController();
-    hints.setHasSuggestion(true);
     let currentSuggestion: string | undefined =
       "运行 pnpm test 和 tea-guard check 验证刚才的改动并检查所有边界用例与回归情况";
     const { editor } = createFakeEditor(() => currentSuggestion, (text) => hints.onDraftChange(text));
@@ -90,21 +89,22 @@ describe("TeaPromptEditor ghost text, Tab acceptance, and ComposerHintController
     for (const cols of [60, 120]) {
       const editorLines = editor.render(cols);
       const hintLines = formatComposerHintLines(hints.getSnapshot(), cols, ANSI_THEME);
+      expect(hintLines).toEqual([]);
       expect(editorLines[1]).toContain(CURSOR_MARKER);
       const cleanLines = [...hintLines, ...editorLines].map((line) => line.replace(/\x1b_[^\x07]*\x07/g, ""));
       const rendered = await renderInVirtualTerminal(cleanLines, { cols });
       expect(rendered.wrappedRows).toEqual([]);
-      expect(rendered.rows[0]).toContain("Suggested next message");
-      expect(rendered.rows[0]).toContain("Tab");
-      expect(rendered.rows[0]).not.toContain("Tip:");
+      const allText = rendered.rows.join("\n");
+      expect(allText).not.toContain("Suggested next message");
+      expect(allText).not.toContain("Tab/→ accept");
       if (cols === 120) {
-        expect(rendered.rows[2]).toContain(currentSuggestion);
+        expect(rendered.rows[1]).toContain(currentSuggestion);
       } else {
-        expect(rendered.rows[2]).toContain("…");
+        expect(rendered.rows[1]).toContain("…");
       }
     }
 
-    // Pressing Tab on empty editor fills text without submitting and updates hint back to Message
+    // Pressing Tab on empty editor fills text without submitting and updates intent to prompt
     const onSubmit = vi.fn();
     editor.onSubmit = onSubmit;
     editor.handleInput("\t");
@@ -128,14 +128,15 @@ describe("TeaPromptEditor ghost text, Tab acceptance, and ComposerHintController
     // Clearing draft restores ghost suggestion until superseded
     editor.setText("");
     expect(hints.getSnapshot().intent).toBe("empty");
-    expect(hints.getSnapshot().hasSuggestion).toBe(true);
+    expect(formatComposerHintLines(hints.getSnapshot(), 80, ANSI_THEME)).toEqual([]);
     const restoredLine = stripTerminalSequences(editor.render(80)[1] ?? "");
     expect(restoredLine).toContain("different suggestion");
 
-    // Whitespace-only draft hides Tab-accept hint while keeping neutral chrome
+    // Whitespace-only draft hides ghost suggestion while keeping neutral chrome
     editor.setText(" ");
     expect(hints.getSnapshot().intent).toBe("empty");
-    expect(hints.getSnapshot().hasSuggestion).toBe(false);
+    const spaceLine = stripTerminalSequences(editor.render(80)[1] ?? "");
+    expect(spaceLine).not.toContain("different suggestion");
 
     // Bracketed paste chunk containing Tab or RightArrow does not accept suggestion
     editor.setText("");

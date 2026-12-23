@@ -456,11 +456,6 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     const idleLines = formatComposerHintLines({ intent: "empty", isWorking: false }, 120, ANY_ANSI_THEME);
     expect(idleLines).toEqual([]);
     expect(formatComposerHintLines({ intent: "prompt", isWorking: false }, 120, ANY_ANSI_THEME)).toEqual([]);
-    const suggestionLines = formatComposerHintLines({ intent: "empty", isWorking: false, hasSuggestion: true }, 120, ANY_ANSI_THEME);
-    expect(suggestionLines).toHaveLength(1);
-    const sugRendered = await renderInVirtualTerminal(suggestionLines, { cols: 120 });
-    expect(sugRendered.rows[0]).toContain("Tab");
-    expect(sugRendered.rows[0]).toContain("Esc");
     expect(formatComposerHintLines({ intent: "empty", isWorking: true }, 120, ANY_ANSI_THEME)).toEqual([]);
     expect(formatComposerHintLines({ intent: "empty", isWorking: false, isPromptActive: true }, 120, ANY_ANSI_THEME)).toEqual([]);
 
