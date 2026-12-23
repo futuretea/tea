@@ -205,6 +205,56 @@ describe("registerAskUserExtension runtime wiring", () => {
     expect(tool.executionMode).toBe("sequential");
     expect(tool.renderShell).toBe("self");
 
+    // Suppresses pending call header once renderResult renders so Ask never stacks ○ Ask above ● Ask
+    const renderer = tool as unknown as {
+      renderCall: (args: unknown, theme: FooterThemeAdapter, ctx: { state: Record<string, unknown>; outputPad: number }) => { render(w: number): string[] };
+      renderResult: (
+        result: { content: Array<{ type: string; text: string }>; details: unknown },
+        opts: { expanded: boolean; isPartial: boolean },
+        theme: FooterThemeAdapter,
+        ctx: { state: Record<string, unknown>; outputPad: number },
+      ) => { render(w: number): string[] };
+    };
+    const sharedState: Record<string, unknown> = {};
+    const pendingCall = renderer.renderCall({ questions: [{ question: "Proceed?" }] }, ANSI_THEME, { state: sharedState, outputPad: 1 });
+    expect(pendingCall.render(80).map(stripTerminalSequences).join("\n")).toContain("○ Ask");
+
+    const settledCall = renderer.renderCall({ questions: [{ question: "Proceed?" }] }, ANSI_THEME, { state: sharedState, outputPad: 1 });
+    const settledResult = renderer.renderResult(
+      {
+        content: [{ type: "text", text: "ok" }],
+        details: {
+          status: "submitted",
+          questionCount: 1,
+          answers: [{ questionId: "q1", header: "Choice", question: "Proceed?", selectedOptionIds: ["yes"], selectedLabels: ["Yes"] }],
+        },
+      },
+      { expanded: false, isPartial: false },
+      ANSI_THEME,
+      { state: sharedState, outputPad: 1 },
+    );
+    expect(settledCall.render(80)).toEqual([]);
+    expect(pendingCall.render(80)).toEqual([]); // cached key invalidates when sharedState transitions
+    expect(settledResult.render(80).map(stripTerminalSequences).join("\n")).toContain("● Ask");
+
+    // Subsequent expand/collapse redraw cycle keeps call suppressed while toggling result
+    const expandedCall = renderer.renderCall({ questions: [{ question: "Proceed?" }] }, ANSI_THEME, { state: sharedState, outputPad: 1 });
+    const expandedResult = renderer.renderResult(
+      {
+        content: [{ type: "text", text: "ok" }],
+        details: {
+          status: "submitted",
+          questionCount: 1,
+          answers: [{ questionId: "q1", header: "Choice", question: "Proceed?", selectedOptionIds: ["yes"], selectedLabels: ["Yes"] }],
+        },
+      },
+      { expanded: true, isPartial: false },
+      ANSI_THEME,
+      { state: sharedState, outputPad: 1 },
+    );
+    expect(expandedCall.render(80)).toEqual([]);
+    expect(expandedResult.render(80).map(stripTerminalSequences).join("\n")).toContain("[Choice] Proceed?");
+
     let customCalled = false;
     const headlessCtx = {
       hasUI: false,

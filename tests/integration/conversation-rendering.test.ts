@@ -460,12 +460,14 @@ it("renders /skill: turns with unified borderless turn header and expandable ski
   };
   const collapsed = renderHeaders(false);
   expect(collapsed[0]).toContain(" ┃ /skill:debug fix login");
-  expect(collapsed[0]).toContain(" ● Skill (debug) (ctrl+o to expand)");
+  expect(collapsed[0]).toContain("\n\n ● Skill (debug) (ctrl+o to expand)");
   expect(collapsed[1]).toContain(" ┃ /skill:debug");
-  expect(collapsed[1]).toContain(" ● Skill (debug) (ctrl+o to expand)");
+  expect(collapsed[1]).toContain("\n\n ● Skill (debug) (ctrl+o to expand)");
 
   const expanded = renderHeaders(true);
+  expect(expanded[0]).toContain("\n\n ╭─ skill · debug");
   expect(expanded[0]).toContain("Check assumptions first.");
+  expect(expanded[1]).toContain("\n\n ╭─ skill · debug");
   expect(expanded[1]).toContain("Verify root cause.");
 
   await session.reload();
@@ -508,7 +510,7 @@ it("renders queued streaming /skill: invocations without Pi skill boxes and leav
   expect(collapsedComp.render(40)).not.toBe(collapsedNarrow);
   const collapsed = collapsedFirst.join("\n");
   expect(collapsed).toContain(" ┃ /skill:debug steer check");
-  expect(collapsed).toContain(" ● Skill (debug) (ctrl+o to expand)");
+  expect(collapsed).toContain("\n\n ● Skill (debug) (ctrl+o to expand)");
   const expanded = renderMsg(realCustomMessage, { expanded: true } as never, theme as never)!.render(80).join("\n");
   expect(expanded).toContain("Check assumptions first.");
 

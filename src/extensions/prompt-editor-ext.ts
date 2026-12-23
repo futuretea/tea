@@ -440,7 +440,7 @@ function renderTurnHeaderEntry(
 ): string[] {
   const headerLines = formatTurnHeaderLines(parsed.displayText ?? parsed.text, width, theme, parsed.startedAt);
   const names = parsed.skillNames?.length ? parsed.skillNames : parsed.skillName ? [parsed.skillName] : [];
-  return names.length === 0 ? headerLines : [...headerLines, ...formatSkillBulletLines(names, width, theme, options)];
+  return names.length === 0 ? headerLines : [...headerLines, "", ...formatSkillBulletLines(names, width, theme, options)];
 }
 
 function registerHeaderHistory(

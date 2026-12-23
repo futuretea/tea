@@ -513,10 +513,30 @@ describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache st
     writeFileSync(planPath, "# Auth Plan v1\n\n- Step 1\n", "utf8");
 
     // 4. plan_submit transitions to reviewing; messageType="custom" does NOT revert reviewing->planning
-    const sub1 = await h.tools.get("plan_submit")!.execute("call-1", { summary: "Auth v1" }, undefined, undefined, ctx);
+    const planSubmitTool = h.tools.get("plan_submit")! as unknown as {
+      execute: (...args: unknown[]) => Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean; details?: unknown }>;
+      renderCall: (args: unknown, theme: FooterThemeAdapter, ctx: { state: Record<string, unknown>; outputPad: number }) => { render(w: number): string[] };
+      renderResult: (
+        result: { content: Array<{ type: string; text: string }>; details: unknown },
+        opts: { expanded: boolean; isPartial: boolean },
+        theme: FooterThemeAdapter,
+        ctx: { state: Record<string, unknown>; outputPad: number },
+      ) => { render(w: number): string[] };
+    };
+    const sub1 = await planSubmitTool.execute("call-1", { summary: "Auth v1" }, undefined, undefined, ctx);
     expect(sub1.isError).toBeUndefined();
     expect(readSessionPlanState(ctx).phase).toBe("reviewing");
     expect(h.statuses.get(PLAN_STATUS_KEY)).toBe("[PLAN:REVIEW]");
+
+    // plan_submit suppresses pending call header once renderResult renders (no duplicate Submitting/Plan ready stack)
+    const submitRenderState: Record<string, unknown> = {};
+    const pendingSubmit = planSubmitTool.renderCall({ summary: "Auth v1" }, ANSI_THEME, { state: submitRenderState, outputPad: 1 });
+    expect(pendingSubmit.render(80).map(stripAnsi).join("\n")).toContain("Submitting plan");
+    const settledSubmitCall = planSubmitTool.renderCall({ summary: "Auth v1" }, ANSI_THEME, { state: submitRenderState, outputPad: 1 });
+    const settledSubmitRes = planSubmitTool.renderResult(sub1, { expanded: false, isPartial: false }, ANSI_THEME, { state: submitRenderState, outputPad: 1 });
+    expect(settledSubmitCall.render(80)).toEqual([]);
+    expect(pendingSubmit.render(80)).toEqual([]); // cache key updates when shared state flips
+    expect(settledSubmitRes.render(80).map(stripAnsi).join("\n")).toContain("Plan ready · rev 1");
 
     await h.emit("before_agent_start", makeBas("custom", "bg subagent finished"), ctx);
     expect(readSessionPlanState(ctx).phase).toBe("reviewing");

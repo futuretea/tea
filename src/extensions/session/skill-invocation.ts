@@ -425,6 +425,7 @@ export function registerSkillInvocationRenderer(
     const t = theme as unknown as SkillRenderTheme;
     return makeCachedLinesComponent((width: number) => [
       ...formatHeaderLines(displayText, width, t),
+      "",
       ...formatSkillBulletLines(names, width, t, { expanded, body, expandHint }),
     ]);
   });

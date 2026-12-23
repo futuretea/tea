@@ -136,6 +136,38 @@ async function openAskUserInlinePanel(
   }
 }
 
+function createAskUserCallComponent(
+  args: unknown,
+  theme: unknown,
+  context: { state?: Record<string, unknown>; outputPad?: number },
+) {
+  const state = context.state;
+  if (state) state.__teaHasAskUserResult = false;
+  return makeCachedLinesComponent(
+    (width) =>
+      state?.__teaHasAskUserResult
+        ? []
+        : renderAskUserCallLines(args, width, theme as FooterThemeAdapter, context.outputPad),
+    () => (state?.__teaHasAskUserResult ? 1 : 0),
+  );
+}
+
+function createAskUserResultComponent(
+  result: { content: ReadonlyArray<{ type: string; text?: string }>; details?: unknown },
+  options: { expanded: boolean; isPartial: boolean },
+  theme: unknown,
+  context: { state?: Record<string, unknown>; outputPad?: number },
+) {
+  if (context.state) context.state.__teaHasAskUserResult = true;
+  return makeCachedLinesComponent((width) =>
+    renderAskUserResultLines(result.details, firstResultText(result), width, theme as FooterThemeAdapter, {
+      expanded: options.expanded,
+      isPartial: options.isPartial,
+      padX: context.outputPad,
+    }),
+  );
+}
+
 export function registerAskUserExtension(pi: ExtensionAPI): void {
   let closeRunningPanel: ((outcome: AskUserPanelOutcome) => void) | null = null;
   let sessionEpoch = 0;
@@ -160,17 +192,9 @@ export function registerAskUserExtension(pi: ExtensionAPI): void {
     executionMode: "sequential",
     renderShell: "self",
     renderCall: (args, theme, context) =>
-      makeCachedLinesComponent((width) =>
-        renderAskUserCallLines(args, width, theme as FooterThemeAdapter, context.outputPad),
-      ),
+      createAskUserCallComponent(args, theme, context as { state?: Record<string, unknown>; outputPad?: number }),
     renderResult: (result, options, theme, context) =>
-      makeCachedLinesComponent((width) =>
-        renderAskUserResultLines(result.details, firstResultText(result), width, theme as FooterThemeAdapter, {
-          expanded: options.expanded,
-          isPartial: options.isPartial,
-          padX: context.outputPad,
-        }),
-      ),
+      createAskUserResultComponent(result, options, theme, context as { state?: Record<string, unknown>; outputPad?: number }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const normalized = normalizeAskUserRequest(params);
       if (!normalized.ok) {

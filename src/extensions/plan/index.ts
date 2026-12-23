@@ -299,14 +299,24 @@ function registerPlanSubmitTool(pi: ExtensionAPI, env: NodeJS.ProcessEnv, runtim
     parameters: PlanSubmitParams,
     executionMode: "sequential",
     renderShell: "self",
-    renderCall: (args, theme, context) =>
-      makeCachedLinesComponent((w) =>
-        renderPlanSubmitCallLines(args as Record<string, unknown> | undefined, w, theme as FooterThemeAdapter, context.outputPad),
-      ),
-    renderResult: (result, _options, theme, context) =>
-      makeCachedLinesComponent((w) =>
+    renderCall: (args, theme, context) => {
+      const state = (context as { state?: Record<string, unknown> }).state;
+      if (state) state.__teaHasPlanSubmitResult = false;
+      return makeCachedLinesComponent(
+        (w) =>
+          state?.__teaHasPlanSubmitResult
+            ? []
+            : renderPlanSubmitCallLines(args as Record<string, unknown> | undefined, w, theme as FooterThemeAdapter, context.outputPad),
+        () => (state?.__teaHasPlanSubmitResult ? 1 : 0),
+      );
+    },
+    renderResult: (result, _options, theme, context) => {
+      const state = (context as { state?: Record<string, unknown> }).state;
+      if (state) state.__teaHasPlanSubmitResult = true;
+      return makeCachedLinesComponent((w) =>
         renderPlanSubmitResultLines(result.details, firstResultText(result), w, theme as FooterThemeAdapter, context.outputPad),
-      ),
+      );
+    },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       if (!isPlanExtensionEnabled(ctx.cwd, env)) {
         return { content: [{ type: "text", text: "Built-in Plan mode is disabled (bundledExtensions.plan = false)." }], details: undefined, isError: true };
