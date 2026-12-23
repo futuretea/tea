@@ -6,6 +6,7 @@ import { resolveMountedAgents } from "../core/agent-cards.js";
 import { sanitizeAskUserText } from "../core/ask-user/schema.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { resolveTeaHome } from "../core/config-layers.js";
+import { makeCachedLinesComponent } from "../core/subagent-render.js";
 import { type FooterThemeAdapter, type FooterThemeColor, truncateAnsiToWidth } from "../core/tui-footer.js";
 
 const LETTER_TOP = ["▀█▀", "█▀▀", "▄▀█"] as const;
@@ -162,12 +163,11 @@ function installStartupHeader(ctx: ExtensionContext, env: NodeJS.ProcessEnv): vo
   if (typeof ui.setHeader !== "function") return;
   const baseSnapshot = collectStartupSnapshot(ctx.cwd, env);
 
+  const staticSnapshot: StartupHeaderSnapshot = { ...baseSnapshot, frameIndex: STATIC_WORDMARK_FRAME };
+
   ui.setHeader((_tui, theme) => ({
-    invalidate() {},
+    ...makeCachedLinesComponent((width: number) => renderTeaStartupHeaderLines(staticSnapshot, width, theme)),
     dispose() {},
-    render(width: number): string[] {
-      return renderTeaStartupHeaderLines({ ...baseSnapshot, frameIndex: STATIC_WORDMARK_FRAME }, width, theme);
-    },
   }));
 }
 

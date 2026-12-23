@@ -40,6 +40,44 @@ export interface ToolClipboardEntry {
   outputText?: string;
 }
 
+interface StoredClipboardEntry {
+  readonly id: string;
+  readonly toolName: string;
+  rawArgs?: unknown;
+  hasRawArgs: boolean;
+  commandCached: boolean;
+  commandText?: string;
+  rawResult?: CodeBlockResultLike;
+  rawIsPartial: boolean;
+  outputCached: boolean;
+  outputText?: string;
+}
+
+function hasRawResultPayload(result: CodeBlockResultLike): boolean {
+  const diff = (result.details as { diff?: unknown } | undefined)?.diff;
+  if (typeof diff === "string" && diff.trim().length > 0) return true;
+  return result.content.some((p) => p.type === "text" && typeof p.text === "string" && p.text.trim().length > 0);
+}
+
+function resolveStoredCommandText(entry: StoredClipboardEntry): string | undefined {
+  if (!entry.commandCached) {
+    entry.commandCached = true;
+    entry.commandText = entry.hasRawArgs ? extractCopyableCommandText(entry.toolName, entry.rawArgs) : undefined;
+  }
+  return entry.commandText;
+}
+
+function resolveStoredOutputText(entry: StoredClipboardEntry): string | undefined {
+  if (!entry.outputCached) {
+    entry.outputCached = true;
+    if (entry.rawResult) {
+      const extracted = extractRawToolResultText(entry.rawResult, entry.toolName, entry.rawIsPartial);
+      if (extracted.trim().length > 0) entry.outputText = extracted;
+    }
+  }
+  return entry.outputText;
+}
+
 export interface CodeBlockRenderContext {
   readonly toolCallId?: string;
   readonly args?: Record<string, unknown>;
@@ -87,7 +125,7 @@ export function extractCopyableCommandText(toolName: string, args: unknown): str
 
 export class ToolCodeBlockController {
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
-  private readonly history: ToolClipboardEntry[] = [];
+  private readonly history: StoredClipboardEntry[] = [];
   private readonly seenIds = new Set<string>();
   private readonly copyFn: CopyFn;
   private disposed = false;
@@ -97,15 +135,21 @@ export class ToolCodeBlockController {
   }
 
   recordCall(id: string, toolName: string, args: unknown): void {
-    const commandText = extractCopyableCommandText(toolName, args);
     const existing = this.upsertHistory(id, toolName);
-    if (existing && commandText !== undefined) existing.commandText = commandText;
+    if (!existing || (existing.hasRawArgs && existing.rawArgs === args)) return;
+    existing.rawArgs = args;
+    existing.hasRawArgs = true;
+    existing.commandCached = false;
   }
 
   recordResult(id: string, toolName: string, result: CodeBlockResultLike, isPartial = false): void {
-    const outputText = extractRawToolResultText(result, toolName, isPartial);
     const existing = this.upsertHistory(id, toolName);
-    if (existing && outputText.trim().length > 0) existing.outputText = outputText;
+    if (!existing) return;
+    if (existing.rawResult === result && existing.rawIsPartial === isPartial) return;
+    if (!hasRawResultPayload(result)) return;
+    existing.rawResult = result;
+    existing.rawIsPartial = isPartial;
+    existing.outputCached = false;
   }
 
   clearHistory(): void {
@@ -114,7 +158,16 @@ export class ToolCodeBlockController {
   }
 
   getLatestEntry(): ToolClipboardEntry | undefined {
-    return this.history.at(-1);
+    const latest = this.history.at(-1);
+    if (!latest) return undefined;
+    const commandText = resolveStoredCommandText(latest);
+    const outputText = resolveStoredOutputText(latest);
+    return {
+      id: latest.id,
+      toolName: latest.toolName,
+      ...(commandText !== undefined ? { commandText } : {}),
+      ...(outputText !== undefined ? { outputText } : {}),
+    };
   }
 
   async copyText(text: string): Promise<boolean> {
@@ -280,12 +333,19 @@ export class ToolCodeBlockController {
     this.clearHistory();
   }
 
-  private upsertHistory(id: string, toolName: string): ToolClipboardEntry | undefined {
+  private upsertHistory(id: string, toolName: string): StoredClipboardEntry | undefined {
     const existing = this.history.find((entry) => entry.id === id);
     if (existing) return existing;
     if (this.seenIds.has(id)) return undefined;
     this.seenIds.add(id);
-    const created: ToolClipboardEntry = { id, toolName };
+    const created: StoredClipboardEntry = {
+      id,
+      toolName,
+      hasRawArgs: false,
+      commandCached: true,
+      rawIsPartial: false,
+      outputCached: true,
+    };
     this.history.push(created);
     if (this.history.length > MAX_CLIPBOARD_HISTORY) this.history.shift();
     return created;

@@ -54,6 +54,9 @@ interface InternalBgTask {
   signal: string | null;
   stopRequested: boolean;
   logs: string[];
+  logByteLens: number[];
+  logHead: number;
+  logCount: number;
   logBytes: number;
   droppedLines: number;
   stdoutPartial: string;
@@ -165,7 +168,7 @@ function toPublicRecord(task: InternalBgTask): BgTaskRecord {
     ...(task.endedAt !== undefined ? { endedAt: task.endedAt } : {}),
     exitCode: task.exitCode,
     signal: task.signal,
-    lineCount: task.logs.length,
+    lineCount: task.logCount,
     droppedLines: task.droppedLines,
   };
 }
@@ -216,8 +219,13 @@ export class BgProcessManager {
   getLogs(rawId: string, tailLines = MAX_BG_LOG_LINES): { task: BgTaskRecord; lines: string[] } | undefined {
     const task = this.tasks.get(rawId.trim().replace(/^#/, ""));
     if (!task) return undefined;
-    const count = Math.max(1, Math.min(MAX_BG_LOG_LINES, Math.floor(tailLines)));
-    const lines = task.logs.slice(-count);
+    const requested = Math.max(1, Math.min(MAX_BG_LOG_LINES, Math.floor(tailLines)));
+    const count = Math.min(task.logCount, requested);
+    const lines = new Array<string>(count);
+    const start = (task.logHead + task.logCount - count) % MAX_BG_LOG_LINES;
+    for (let i = 0; i < count; i += 1) {
+      lines[i] = task.logs[(start + i) % MAX_BG_LOG_LINES]!;
+    }
     return { task: toPublicRecord(task), lines };
   }
 
@@ -256,7 +264,10 @@ export class BgProcessManager {
       exitCode: null,
       signal: null,
       stopRequested: false,
-      logs: [],
+      logs: new Array<string>(MAX_BG_LOG_LINES),
+      logByteLens: new Array<number>(MAX_BG_LOG_LINES).fill(0),
+      logHead: 0,
+      logCount: 0,
       logBytes: 0,
       droppedLines: 0,
       stdoutPartial: "",
@@ -363,11 +374,22 @@ export class BgProcessManager {
 
   private appendRedactedLine(task: InternalBgTask, clean: string): void {
     const bytes = Buffer.byteLength(clean, "utf8") + 1;
-    task.logs.push(clean);
+    if (task.logCount >= MAX_BG_LOG_LINES) {
+      task.logBytes = Math.max(0, task.logBytes - task.logByteLens[task.logHead]!);
+      task.logHead = (task.logHead + 1) % MAX_BG_LOG_LINES;
+      task.logCount -= 1;
+      task.droppedLines += 1;
+    }
+    const writeIdx = (task.logHead + task.logCount) % MAX_BG_LOG_LINES;
+    task.logs[writeIdx] = clean;
+    task.logByteLens[writeIdx] = bytes;
+    task.logCount += 1;
     task.logBytes += bytes;
-    while (task.logs.length > MAX_BG_LOG_LINES || (task.logBytes > MAX_BG_LOG_BYTES && task.logs.length > 1)) {
-      const removed = task.logs.shift() ?? "";
-      task.logBytes = Math.max(0, task.logBytes - (Buffer.byteLength(removed, "utf8") + 1));
+    while (task.logBytes > MAX_BG_LOG_BYTES && task.logCount > 1) {
+      task.logBytes = Math.max(0, task.logBytes - task.logByteLens[task.logHead]!);
+      task.logs[task.logHead] = "";
+      task.logHead = (task.logHead + 1) % MAX_BG_LOG_LINES;
+      task.logCount -= 1;
       task.droppedLines += 1;
     }
   }

@@ -1,17 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  chmodSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  renameSync,
-  rmdirSync,
-  unlinkSync,
-  writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, readdirSync,
+  realpathSync, rmdirSync, unlinkSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -24,6 +15,7 @@ import {
   createSnapshotPathCanonicalizer,
   persistShadowIndexCache,
   stageSafeFilesWithIndexCache,
+  syncShadowExcludeFile,
 } from "./rewind-index-cache.js";
 
 const execFileAsync = promisify(execFile);
@@ -74,13 +66,20 @@ function canonicalizeExistingDir(dirPath: string): string | null {
   }
 }
 
+let cachedCeilings: { home: string; tmp: string; set: Set<string> } | null = null;
+
 function isCeilingDirectory(canonicalDir: string): boolean {
-  const ceilings = new Set<string>([resolve(sep)]);
-  for (const candidate of [homedir(), tmpdir()]) {
-    const canon = canonicalizeExistingDir(candidate);
-    if (canon) ceilings.add(canon);
+  const home = homedir();
+  const tmp = tmpdir();
+  if (!cachedCeilings || cachedCeilings.home !== home || cachedCeilings.tmp !== tmp) {
+    const set = new Set<string>([resolve(sep)]);
+    for (const candidate of [home, tmp]) {
+      const canon = canonicalizeExistingDir(candidate);
+      if (canon) set.add(canon);
+    }
+    cachedCeilings = { home, tmp, set };
   }
-  return ceilings.has(canonicalDir);
+  return cachedCeilings.set.has(canonicalDir);
 }
 
 function buildGitEnv(env: NodeJS.ProcessEnv, indexFile?: string): NodeJS.ProcessEnv {
@@ -167,34 +166,6 @@ export function resolveShadowGitDir(teaHome: string, repoRoot: string): string {
   return join(teaHome, "rewind", `${hash}.git`);
 }
 
-function readOptionalRepoExclude(repoRoot: string): string | null {
-  const repoExclude = join(repoRoot, ".git", "info", "exclude");
-  try {
-    if (existsSync(repoExclude) && !lstatSync(repoExclude).isSymbolicLink()) {
-      return readFileSync(repoExclude, "utf8");
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function syncShadowExcludeFile(shadowDir: string, repoRoot: string): void {
-  const infoDir = join(shadowDir, "info");
-  mkdirSync(infoDir, { recursive: true, mode: 0o700 });
-  const lines = [".git/", `${WORKFLOW_RUNS_PREFIX}/`];
-  const repoExcludeContent = readOptionalRepoExclude(repoRoot);
-  if (repoExcludeContent) lines.push("", repoExcludeContent);
-  const tmpPath = join(infoDir, `exclude.tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
-  try {
-    writeFileSync(tmpPath, `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
-    renameSync(tmpPath, join(infoDir, "exclude"));
-  } catch (err) {
-    tryUnlink(tmpPath);
-    throw err;
-  }
-}
-
 function tryChmodOwnerOnly(dirPath: string): boolean {
   try {
     chmodSync(dirPath, 0o700);
@@ -216,7 +187,7 @@ async function ensureShadowRepo(
     await runGit(["init", "--bare", "--quiet", shadowDir], { env: buildGitEnv(env), timeoutMs });
     tryChmodOwnerOnly(shadowDir);
   }
-  syncShadowExcludeFile(shadowDir, repoRoot);
+  syncShadowExcludeFile(shadowDir, repoRoot, WORKFLOW_RUNS_PREFIX);
 }
 
 async function readHeadCommit(repoRoot: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string | null> {

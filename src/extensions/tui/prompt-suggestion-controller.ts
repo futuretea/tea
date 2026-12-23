@@ -246,13 +246,32 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     return !ctx.hasPendingMessages();
   }
 
-  private scheduleDeferredGeneration(args: Omit<GenerationInput, "controller" | "timeoutTimer">): void {
+  private scheduleDeferredGeneration(args: {
+    readonly gen: number;
+    readonly sessionId: string;
+    readonly leafId: string | null | undefined;
+    readonly model: NonNullable<ExtensionContext["model"]>;
+    readonly ctx: ExtensionContext;
+  }): void {
     // Yield one macrotask so later agent_settled listeners (e.g. /goal continuations)
-    // can enqueue work before we spend a background model call.
+    // can enqueue work before we scan skill tiers, assemble context, or spend a model call.
     this.scheduledTimer = setTimeout(() => {
       this.scheduledTimer = null;
       if (!this.isStillCurrent(args.gen, args.sessionId, args.leafId, args.ctx)) return;
       if (!this.isEnabledForCwd(args.ctx.cwd).enabled) return;
+
+      const entries = readBranchEntries(args.ctx);
+      if (!hasStoppedFinalAssistant(entries)) return;
+      const availableSkills = collectAvailableSkillsForSuggestion(this.pi, args.ctx.cwd, this.env);
+      const allowedCommands = collectAllowedSuggestionCommands(this.pi);
+      const sessionState = collectSessionStateForSuggestion(args.ctx, entries, this.env);
+      const recent = buildRecentConversationPromptFromEntries(entries, {
+        mode: "main",
+        availableSkills,
+        sessionState,
+        allowedCommands,
+      });
+      if (!recent.hasContext) return;
 
       const controller = new AbortController();
       this.inFlight = controller;
@@ -260,7 +279,15 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       timeoutTimer.unref?.();
       this.timeoutTimer = timeoutTimer;
 
-      void this.runGeneration({ ...args, controller, timeoutTimer });
+      void this.runGeneration({
+        ...args,
+        prompt: recent.prompt,
+        latestUserText: recent.latestUserText,
+        allowedSkillNames: new Set(availableSkills.map((skill) => skill.name)),
+        allowedCommands,
+        controller,
+        timeoutTimer,
+      });
     }, 0);
     this.scheduledTimer.unref?.();
   }
@@ -286,20 +313,6 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       return;
     }
 
-    const availableSkills = collectAvailableSkillsForSuggestion(this.pi, ctx.cwd, this.env);
-    const allowedCommands = collectAllowedSuggestionCommands(this.pi);
-    const sessionState = collectSessionStateForSuggestion(ctx, entries, this.env);
-    const recent = buildRecentConversationPromptFromEntries(entries, {
-      mode: "main",
-      availableSkills,
-      sessionState,
-      allowedCommands,
-    });
-    if (!recent.hasContext) {
-      this.notify();
-      return;
-    }
-
     const resolved = resolvePromptSuggestionModel({
       configuredModelRef: cfg.model,
       sessionModel: ctx.model,
@@ -318,10 +331,6 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       sessionId: ctx.sessionManager.getSessionId?.() ?? "",
       leafId: ctx.sessionManager.getLeafId?.(),
       model: resolved.model,
-      prompt: recent.prompt,
-      latestUserText: recent.latestUserText,
-      allowedSkillNames: new Set(availableSkills.map((skill) => skill.name)),
-      allowedCommands,
       ctx,
     });
   }

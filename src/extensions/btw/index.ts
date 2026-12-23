@@ -1,12 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
-import {
-  type BtwSideSession,
-  type BtwThreadMode,
-  createBtwSideSession,
-  formatBtwHandoffThread,
-} from "../../core/btw/side-session.js";
-import { resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers.js";
+import { type BtwSideSession, type BtwThreadMode, createBtwSideSession, formatBtwHandoffThread } from "../../core/btw/side-session.js";
+import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
 import { SessionModelRuntimeCache } from "../../core/subagent/usage-bridge.js";
@@ -197,7 +193,7 @@ function createSideSessionPromise(
     const liveCtx = ctrl.activeCtx ?? ctx;
     const planActive = isSessionPlanReadonlyActive(liveCtx, env);
     return {
-      guardrails: resolveEffectiveConfig(teaHome, liveCtx.cwd, env).effective.guardrails,
+      guardrails: resolveEffectiveConfigCached(teaHome, liveCtx.cwd, env).effective.guardrails,
       readonlyModeEnabled: isEffectiveSessionReadonly(liveCtx, env),
       planMode: planActive ? { active: true, allowPlanFileWrite: false, teaHome } : undefined,
       activeWorkflowRunPaths: readSessionActiveWorkflowRunPaths(liveCtx),

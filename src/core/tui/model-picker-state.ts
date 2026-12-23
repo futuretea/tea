@@ -34,10 +34,34 @@ function isSelectableRow(row: ModelPickerRow | undefined): boolean {
   return row !== undefined && row.kind !== "group";
 }
 
-function matchesSearchTokens(item: PickerModelItem, groupName: string, tokens: readonly string[]): boolean {
+interface IndexedPickerModel {
+  readonly item: PickerModelItem;
+  readonly searchText: string;
+}
+
+interface IndexedModelGroup {
+  readonly name: string;
+  readonly isCustom: boolean;
+  readonly items: readonly IndexedPickerModel[];
+}
+
+function buildIndexedModelGroups(
+  models: readonly PickerModelItem[],
+  customGroups: readonly ModelGroupConfig[],
+): IndexedModelGroup[] {
+  return groupModels(models, customGroups).map((bucket) => ({
+    name: bucket.name,
+    isCustom: bucket.isCustom,
+    items: bucket.models.map((item) => ({
+      item,
+      searchText: `${bucket.name} ${item.provider} ${item.id} ${item.ref} ${item.name ?? ""}`.toLowerCase(),
+    })),
+  }));
+}
+
+function matchesSearchTokens(searchText: string, tokens: readonly string[]): boolean {
   if (tokens.length === 0) return true;
-  const hay = `${groupName} ${item.provider} ${item.id} ${item.ref} ${item.name ?? ""}`.toLowerCase();
-  return tokens.every((tok) => hay.includes(tok));
+  return tokens.every((tok) => searchText.includes(tok));
 }
 
 function matchesClearTokens(clearLabel: string, tokens: readonly string[]): boolean {
@@ -63,6 +87,7 @@ export class GroupedModelPickerState {
   private readonly title: string;
   private allModels: readonly PickerModelItem[];
   private readonly customGroups: readonly ModelGroupConfig[];
+  private indexedGroups: readonly IndexedModelGroup[] = [];
   private readonly currentModelRef?: string;
   private readonly defaultModelRef?: string;
   private readonly allowClear: boolean;
@@ -94,6 +119,7 @@ export class GroupedModelPickerState {
     this.clearLabel = params.clearLabel ?? "(clear override — inherit default)";
     this.canRefresh = Boolean(params.canRefresh);
     this.query = params.initialQuery?.trim() ?? "";
+    this.indexedGroups = buildIndexedModelGroups(this.allModels, this.customGroups);
     this.rebuildRows(this.currentModelRef);
   }
 
@@ -101,6 +127,7 @@ export class GroupedModelPickerState {
     const preferClear = this.rows[this.selectedRowIndex]?.kind === "clear";
     const preferRef = preferClear ? undefined : (this.selectedModelRef() ?? this.currentModelRef);
     this.allModels = models;
+    this.indexedGroups = buildIndexedModelGroups(this.allModels, this.customGroups);
     this.rebuildRows(preferRef, preferClear);
   }
 
@@ -115,19 +142,21 @@ export class GroupedModelPickerState {
 
   private rebuildRows(preferRef?: string, preferClear = false): void {
     const tokens = this.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const grouped = groupModels(this.allModels, this.customGroups);
     const rows: ModelPickerRow[] = [];
     let matching = 0;
 
     if (this.allowClear && matchesClearTokens(this.clearLabel, tokens)) {
       rows.push({ kind: "clear", label: this.clearLabel });
     }
-    for (const bucket of grouped) {
-      const filtered = bucket.models.filter((m) => matchesSearchTokens(m, bucket.name, tokens));
+    for (const bucket of this.indexedGroups) {
+      const filtered =
+        tokens.length === 0
+          ? bucket.items
+          : bucket.items.filter((entry) => matchesSearchTokens(entry.searchText, tokens));
       if (filtered.length === 0) continue;
       rows.push({ kind: "group", name: bucket.name, isCustom: bucket.isCustom, count: filtered.length });
-      for (const item of filtered) {
-        rows.push({ kind: "model", groupName: bucket.name, item });
+      for (const entry of filtered) {
+        rows.push({ kind: "model", groupName: bucket.name, item: entry.item });
         matching += 1;
       }
     }

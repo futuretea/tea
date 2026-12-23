@@ -140,6 +140,54 @@ describe("Plan review inline panel state & rendering", () => {
     expect(card.every((l) => measureVisibleWidth(l) <= 80)).toBe(true);
     expect(card.map(stripAnsi).join("\n")).toContain("rev 2");
   });
+
+  it("caches wrapped plan body lines across scrolling and invalidates on width change or TeaPlanReviewPanel.invalidate()", () => {
+    const body = Array.from({ length: 120 }, (_, i) => `- Step ${i + 1}: verify cache invalidation across scroll events`).join("\n");
+    let fgCalls = 0;
+    const countingTheme: FooterThemeAdapter = {
+      fg(color, text) {
+        fgCalls += 1;
+        return ANSI_THEME.fg(color, text);
+      },
+      bold: ANSI_THEME.bold,
+    };
+    const panel = new TeaPlanReviewPanel(
+      {
+        title: "Plan Review",
+        planPath: "/tmp/tea/plans/p-cache/plan.md",
+        content: body,
+        mode: "review",
+        revision: 1,
+      },
+      { requestRender() {} },
+      countingTheme,
+      () => {},
+    );
+
+    const first = panel.render(80);
+    const callsOnFirst = fgCalls;
+    expect(callsOnFirst).toBeGreaterThan(100);
+
+    // Scrolling reuses the cached wrapped body instead of re-wrapping & re-styling all 120 lines
+    panel.handleInput("j");
+    const callsBeforeScroll = fgCalls;
+    const second = panel.render(80);
+    const callsOnScroll = fgCalls - callsBeforeScroll;
+    expect(callsOnScroll).toBeLessThan(40);
+    expect(second.map(stripAnsi).join("\n")).toContain("Step 2:");
+
+    // Explicit invalidate() and width change both rebuild the wrapped lines cleanly
+    const callsBeforeInv = fgCalls;
+    panel.invalidate();
+    panel.render(80);
+    expect(fgCalls - callsBeforeInv).toBeGreaterThan(100);
+
+    const callsBeforeResize = fgCalls;
+    const narrow = panel.render(52);
+    expect(fgCalls - callsBeforeResize).toBeGreaterThan(100);
+    expect(narrow.every((l) => measureVisibleWidth(l) <= 52)).toBe(true);
+    expect(first.length).toBeGreaterThan(0);
+  });
 });
 
 interface PlanHarness {

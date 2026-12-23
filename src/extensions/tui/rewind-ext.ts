@@ -115,6 +115,36 @@ async function tryComputeDiffStats(params: {
   }
 }
 
+const MAX_DIFF_CONCURRENCY = 6;
+
+async function computeDiffStatsBounded(params: {
+  hashes: readonly string[];
+  teaHome: string;
+  repoRoot: string;
+  currentTreeHash: string;
+  env: NodeJS.ProcessEnv;
+}): Promise<Map<string, RewindDiffStats>> {
+  const diffCache = new Map<string, RewindDiffStats>();
+  let cursor = 0;
+  const workerCount = Math.min(MAX_DIFF_CONCURRENCY, params.hashes.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < params.hashes.length) {
+        const treeHash = params.hashes[cursor++]!;
+        const stats = await tryComputeDiffStats({
+          teaHome: params.teaHome,
+          repoRoot: params.repoRoot,
+          fromTreeHash: treeHash,
+          toTreeHash: params.currentTreeHash,
+          env: params.env,
+        });
+        if (stats) diffCache.set(treeHash, stats);
+      }
+    }),
+  );
+  return diffCache;
+}
+
 async function enrichCandidatesWithDiffs(params: {
   candidates: RewindCandidate[];
   repoRoot: string | null;
@@ -137,22 +167,16 @@ async function enrichCandidatesWithDiffs(params: {
     return params.candidates;
   }
 
-  const diffCache = new Map<string, RewindDiffStats>();
-  const uniqueHashes = new Set<string>(
-    params.candidates.map((c) => c.snapshot?.treeHash).filter((h): h is string => Boolean(h)),
-  );
-  await Promise.all(
-    [...uniqueHashes].map(async (treeHash) => {
-      const stats = await tryComputeDiffStats({
-        teaHome: params.teaHome,
-        repoRoot: params.repoRoot!,
-        fromTreeHash: treeHash,
-        toTreeHash: current!.treeHash,
-        env: params.env,
-      });
-      if (stats) diffCache.set(treeHash, stats);
-    }),
-  );
+  const uniqueHashes = [
+    ...new Set<string>(params.candidates.map((c) => c.snapshot?.treeHash).filter((h): h is string => Boolean(h))),
+  ];
+  const diffCache = await computeDiffStatsBounded({
+    hashes: uniqueHashes,
+    teaHome: params.teaHome,
+    repoRoot: params.repoRoot,
+    currentTreeHash: current.treeHash,
+    env: params.env,
+  });
 
   const enriched: RewindCandidate[] = [];
   for (const c of params.candidates) {

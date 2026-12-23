@@ -157,6 +157,7 @@ function createExtensionHarness(
   env: NodeJS.ProcessEnv,
   onAppendUsage?: () => void,
   availableCommands: Array<{ name: string; description?: string; source: "extension" | "prompt" | "skill"; sourceInfo?: { path?: string } }> = [],
+  onGetCommands?: () => void,
 ): MockExtensionHarness {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
   const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }>();
@@ -173,6 +174,7 @@ function createExtensionHarness(
       commands.set(name, def);
     },
     getCommands() {
+      onGetCommands?.();
       return availableCommands;
     },
     appendUsage(record: unknown) {
@@ -353,8 +355,9 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     });
 
     const mock = makeMockCtx({ cwd, streamSimple: streamSpy });
+    const getCommandsSpy = vi.fn();
     // Simulate real Pi SessionManager.appendUsage advancing leafId on every usage record.
-    const harness = createExtensionHarness(env, () => mock.advanceLeafId());
+    const harness = createExtensionHarness(env, () => mock.advanceLeafId(), [], getCommandsSpy);
     harness.emit("session_start", {}, mock.ctx);
 
     // Custom message turn (e.g. /goal autonomous continuation) is skipped
@@ -377,12 +380,15 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     expect(streamSpy).not.toHaveBeenCalled();
 
     // Pending messages enqueued by a later agent_settled listener during the 0ms defer window skip generation
+    // AND must skip deferred skill/command/session-state collection (zero getCommands calls)
     mock.setPending(false);
     harness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, mock.ctx);
     harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    expect(getCommandsSpy).not.toHaveBeenCalled();
     mock.setPending(true);
     await flushMicroAndMacroTasks();
     expect(streamSpy).not.toHaveBeenCalled();
+    expect(getCommandsSpy).not.toHaveBeenCalled();
     mock.setPending(false);
 
     // Start valid generation, then cancel mid-flight via input

@@ -214,4 +214,33 @@ describe("BgProcessManager", () => {
     await waitFor(() => manager.get(stubborn.id)?.status === "stopped", 6000);
     expect(manager.get(stubborn.id)?.signal).toBe("SIGKILL");
   }, 12_000);
+
+  it("preserves chronological order, tail slicing, and byte eviction across multiple full ring-buffer wrap-arounds", async () => {
+    const cwd = makeTempDir("tea-bg-ring-");
+    const manager = createManager();
+    const total = MAX_BG_LOG_LINES * 2 + 37;
+    const task = manager.start({
+      command: `${JSON.stringify(process.execPath)} -e "for (let i = 1; i <= ${total}; i++) console.log('seq-' + i);"`,
+      cwd,
+    });
+
+    await waitFor(() => manager.get(task.id)?.status === "exited");
+    const all = manager.getLogs(task.id);
+    expect(all?.task.droppedLines).toBe(total - MAX_BG_LOG_LINES);
+    expect(all?.lines.length).toBe(MAX_BG_LOG_LINES);
+    expect(all?.lines[0]).toBe(`seq-${total - MAX_BG_LOG_LINES + 1}`);
+    expect(all?.lines[Math.floor(MAX_BG_LOG_LINES / 2)]).toBe(`seq-${total - MAX_BG_LOG_LINES + 1 + Math.floor(MAX_BG_LOG_LINES / 2)}`);
+    expect(all?.lines.at(-1)).toBe(`seq-${total}`);
+
+    // Tail slicing across wrap boundary: tail = 1, 5, MAX, and > MAX
+    expect(manager.getLogs(task.id, 1)?.lines).toEqual([`seq-${total}`]);
+    expect(manager.getLogs(task.id, 5)?.lines).toEqual([
+      `seq-${total - 4}`,
+      `seq-${total - 3}`,
+      `seq-${total - 2}`,
+      `seq-${total - 1}`,
+      `seq-${total}`,
+    ]);
+    expect(manager.getLogs(task.id, MAX_BG_LOG_LINES + 50)?.lines).toEqual(all?.lines);
+  });
 });

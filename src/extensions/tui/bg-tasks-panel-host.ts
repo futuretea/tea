@@ -80,7 +80,7 @@ export class TeaBgTasksPanel {
   }
 
   invalidate(): void {
-    // Stateless per-width rendering.
+    this.state.invalidateWrapCache();
   }
 
   dispose(): void {

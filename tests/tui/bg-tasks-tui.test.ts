@@ -730,4 +730,69 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     expect(callLines.join("\n")).not.toMatch(/[\u202a-\u202e]/);
     expect(stripAnsi(callLines[0] ?? "")).toContain("bg start");
   });
+
+  it("caches wrapped bg-tasks log lines across ticks/scrolls and invalidates on log mutation, eviction, width change, and invalidate()", () => {
+    let fgCalls = 0;
+    const countingTheme: FooterThemeAdapter = {
+      fg(color, text) {
+        fgCalls += 1;
+        return ANSI_THEME.fg(color, text);
+      },
+      bold: ANSI_THEME.bold,
+    };
+    const task = {
+      id: "bg-cache",
+      label: "dev server",
+      command: "pnpm dev",
+      cwd: "/tmp/demo",
+      pid: 9999,
+      status: "running" as const,
+      startedAt: 1000,
+      exitCode: null,
+      signal: null,
+      lineCount: 100,
+      droppedLines: 0,
+    };
+    let currentLogs = Array.from({ length: 100 }, (_, i) => `cached-log-${i + 1}`);
+    const panel = new TeaBgTasksPanel({
+      tasks: [task],
+      tui: { requestRender() {} },
+      theme: countingTheme,
+      getTaskLogs: () => currentLogs,
+      onLiveAction: () => {},
+      onClose: () => {},
+      initialLogTaskId: "bg-cache",
+    });
+
+    const first = panel.render(80);
+    expect(first.map(stripAnsi).join("\n")).toContain("cached-log-100");
+    const callsOnFirst = fgCalls;
+    expect(callsOnFirst).toBeGreaterThan(90);
+
+    // Same-width re-render (e.g. 1s timer tick or scroll) reuses cached wrapped log lines
+    panel.handleInput("k");
+    const beforeScroll = fgCalls;
+    panel.render(80);
+    expect(fgCalls - beforeScroll).toBeLessThan(40);
+
+    // Same-length array with a mutated line in the middle invalidates cache and renders new content
+    const mutatedLogs = [...currentLogs];
+    mutatedLogs[95] = "mutated-middle-line-96";
+    currentLogs = mutatedLogs;
+    const afterMutation = panel.render(80).map(stripAnsi).join("\n");
+    expect(afterMutation).toContain("mutated-middle-line-96");
+
+    // Incrementing droppedLines invalidates cache and renders updated trim banner at top
+    panel.state.updateTasks([{ ...task, droppedLines: 5 }]);
+    panel.handleInput("g");
+    const afterDrop = panel.render(80).map(stripAnsi).join("\n");
+    expect(afterDrop).toContain("5 earlier line(s) trimmed");
+
+    // Explicit invalidate() forces full re-wrap
+    const beforeInv = fgCalls;
+    panel.invalidate();
+    panel.render(80);
+    expect(fgCalls - beforeInv).toBeGreaterThan(90);
+    panel.dispose();
+  });
 });

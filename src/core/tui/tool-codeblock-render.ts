@@ -25,7 +25,7 @@ export interface CopyHitRange { readonly row: number; readonly startX: number; r
 export interface RenderedCodeBlockPart { readonly lines: string[]; readonly copyHitRange?: CopyHitRange; readonly copyPayload?: string; }
 interface FrameMetrics { readonly safeWidth: number; readonly pad: string; readonly cardWidth: number; readonly innerWidth: number; }
 interface InputRowsResult { readonly rows: string[]; readonly copyPayload?: string; readonly tintBg?: string; }
-interface BuiltResultLines { readonly sectionTitle: string; readonly rawText: string; readonly styledLines: string[]; readonly plainLines: string[]; readonly headTail: boolean; }
+interface BuiltResultLines { readonly sectionTitle: string; readonly rawText: string; readonly styleLine: (index: number) => string; readonly plainLines: string[]; readonly headTail: boolean; }
 
 export interface ToolCardCallInput {
   readonly toolName: string;
@@ -283,7 +283,7 @@ function formatCodePreviewRows(code: string, lang: string | undefined, expanded:
   const samplePlain = allPlain.slice(0, cap).map((l) => l.slice(0, (cap + 1) * Math.max(4, innerWidth) * 2));
   const highlighted = safeHighlightLines(samplePlain.join("\n"), lang);
   const styled = highlighted.map((line) => (lang ? line : theme.fg("mdCodeBlock", line)));
-  const { rows, clipped, hiddenLogical } = clipVisualHead(styled, allPlain, cap, innerWidth);
+  const { rows, clipped, hiddenLogical } = clipVisualHead((i) => styled[i] ?? allPlain[i]!, allPlain, cap, innerWidth);
   if (clipped) {
     const detail = hiddenLogical > 0 ? `${hiddenLogical} more lines` : "input clipped";
     rows.push(theme.fg("dim", `… ${detail} (click [copy] for full)`));
@@ -402,27 +402,29 @@ function buildResultLines(input: ToolCardResultInput, cap: number, innerWidth: n
   if (input.toolName === "edit" && !input.isError && typeof details.diff === "string" && details.diff.length > 0) {
     const copyDiff = sanitizeCopyText(details.diff);
     const plainLines = trimTrailingBlankLines(copyDiff.replace(/\t/g, "  ").split("\n"));
-    return { sectionTitle: "diff", rawText: copyDiff, styledLines: plainLines.slice(0, cap).map((l) => styleDiffLine(l, theme)), plainLines, headTail: false };
+    return { sectionTitle: "diff", rawText: copyDiff, styleLine: (i) => styleDiffLine(plainLines[i]!, theme), plainLines, headTail: false };
   }
 
   const rawText = extractJoinedToolText(input.result.content, details, input.toolName, input.isPartial);
   const plainLines = trimTrailingBlankLines(rawText.replace(/\t/g, "  ").split("\n"));
   if (plainLines.length === 0) {
-    return { sectionTitle: input.isError ? "error" : "output", rawText: "", styledLines: [], plainLines: [], headTail: false };
+    return { sectionTitle: input.isError ? "error" : "output", rawText: "", styleLine: () => "", plainLines: [], headTail: false };
   }
   if (input.isError) {
-    return { sectionTitle: "error", rawText, styledLines: plainLines.map((l) => theme.fg("error", l)), plainLines, headTail: isShellTool(input.toolName) };
+    return { sectionTitle: "error", rawText, styleLine: (i) => theme.fg("error", plainLines[i]!), plainLines, headTail: isShellTool(input.toolName) };
   }
   if (input.toolName === "read") {
     const rawPath = readStr(asRecord(input.args), "file_path", "path");
     const lang = rawPath ? getLanguageFromPath(rawPath) : undefined;
-    return { sectionTitle: "content", rawText, styledLines: styleSampleLines(plainLines, lang, cap, innerWidth, "mdCodeBlock", theme), plainLines, headTail: false };
+    const styled = styleSampleLines(plainLines, lang, cap, innerWidth, "mdCodeBlock", theme);
+    return { sectionTitle: "content", rawText, styleLine: (i) => styled[i] ?? plainLines[i]!, plainLines, headTail: false };
   }
   const sectionTitle = resolveResultSectionTitle(input.toolName);
   if (looksLikeJsonPayload(rawText)) {
-    return { sectionTitle, rawText, styledLines: styleSampleLines(plainLines, "json", cap, innerWidth, "toolOutput", theme), plainLines, headTail: false };
+    const styled = styleSampleLines(plainLines, "json", cap, innerWidth, "toolOutput", theme);
+    return { sectionTitle, rawText, styleLine: (i) => styled[i] ?? plainLines[i]!, plainLines, headTail: false };
   }
-  return { sectionTitle, rawText, styledLines: plainLines.map((l) => theme.fg("toolOutput", l)), plainLines, headTail: isShellTool(input.toolName) };
+  return { sectionTitle, rawText, styleLine: (i) => theme.fg("toolOutput", plainLines[i]!), plainLines, headTail: isShellTool(input.toolName) };
 }
 
 function collectTruncationWarnings(details: Record<string, unknown>): string[] {
@@ -443,7 +445,7 @@ function collectTruncationWarnings(details: Record<string, unknown>): string[] {
 }
 
 function clipVisualHead(
-  styledLines: readonly string[],
+  styleLine: (index: number) => string,
   plainLines: readonly string[],
   cap: number,
   innerWidth: number,
@@ -453,7 +455,7 @@ function clipVisualHead(
   for (let i = 0; i < total; i += 1) {
     const remaining = cap - rows.length;
     if (remaining <= 0) return { rows, clipped: true, hiddenLogical: total - i };
-    const { rows: wrapped, truncated } = wrapStyledLineBounded(styledLines[i] ?? plainLines[i]!, innerWidth, plainLines[i], remaining);
+    const { rows: wrapped, truncated } = wrapStyledLineBounded(styleLine(i), innerWidth, plainLines[i], remaining);
     rows.push(...wrapped);
     if (truncated) return { rows, clipped: true, hiddenLogical: total - i - 1 };
   }
@@ -461,7 +463,7 @@ function clipVisualHead(
 }
 
 function clipVisualTail(
-  styledLines: readonly string[],
+  styleLine: (index: number) => string,
   plainLines: readonly string[],
   cap: number,
   innerWidth: number,
@@ -470,7 +472,7 @@ function clipVisualTail(
   let usedLogical = 0;
   for (let i = plainLines.length - 1; i >= 0 && reversed.length < cap; i -= 1) {
     const remaining = cap - reversed.length;
-    const { rows: wrapped } = wrapStyledLineBounded(styledLines[i] ?? plainLines[i]!, innerWidth, plainLines[i], remaining, true);
+    const { rows: wrapped } = wrapStyledLineBounded(styleLine(i), innerWidth, plainLines[i], remaining, true);
     usedLogical += 1;
     for (let j = wrapped.length - 1; j >= 0 && reversed.length < cap; j -= 1) reversed.push(wrapped[j]!);
   }
@@ -491,7 +493,7 @@ function applyGradedPreview(
   options: { cap: number; canExpandMore: boolean; innerWidth: number; expandHint?: string; theme: CodeBlockTheme },
 ): string[] {
   const { cap, canExpandMore, innerWidth, expandHint, theme } = options;
-  const full = clipVisualHead(built.styledLines, built.plainLines, cap, innerWidth);
+  const full = clipVisualHead(built.styleLine, built.plainLines, cap, innerWidth);
   if (!full.clipped) return full.rows;
 
   const cue = !canExpandMore
@@ -502,8 +504,8 @@ function applyGradedPreview(
   if (built.headTail && cap >= 4) {
     const headCap = Math.max(1, Math.floor((cap * 3) / 8));
     const tailCap = Math.max(1, cap - headCap);
-    const head = clipVisualHead(built.styledLines, built.plainLines, headCap, innerWidth);
-    const tail = clipVisualTail(built.styledLines, built.plainLines, tailCap, innerWidth);
+    const head = clipVisualHead(built.styleLine, built.plainLines, headCap, innerWidth);
+    const tail = clipVisualTail(built.styleLine, built.plainLines, tailCap, innerWidth);
     const omitted = Math.max(0, head.hiddenLogical - tail.usedLogical);
     const label = omitted > 0 ? `${omitted} lines hidden` : "output clipped";
     return [...head.rows, theme.fg("dim", `… ${label}${cue} …`), ...tail.rows];

@@ -13,9 +13,35 @@ export {
   formatGroupedToolBulletLine,
   formatToolDisplayName,
 } from "./tui/tool-timeline-format.js";
-import { type ToolGroupNode, classifyToolCategory, normalizeInlineText } from "./tui/tool-timeline-format.js";
+import { type ToolGroupNode, classifyToolCategory } from "./tui/tool-timeline-format.js";
 
 const MAX_THINKING_CACHE = 64;
+const THINKING_KEY_PREFIX_LEN = 96;
+
+function isWhitespaceChar(raw: string, index: number): boolean {
+  const code = raw.charCodeAt(index);
+  if (code <= 32) return code === 32 || (code >= 9 && code <= 13);
+  return code >= 160 && /\s/.test(raw[index]!);
+}
+
+function normalizeInlinePrefix(raw: string, maxLen: number): string {
+  let out = "";
+  let pendingSpace = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    if (isWhitespaceChar(raw, i)) {
+      if (out.length > 0) pendingSpace = true;
+      continue;
+    }
+    if (pendingSpace) {
+      out += " ";
+      pendingSpace = false;
+      if (out.length >= maxLen) break;
+    }
+    out += raw[i]!;
+    if (out.length >= maxLen) break;
+  }
+  return out;
+}
 
 function addToIndexList(map: Map<number, ToolGroupNode[]>, key: number, node: ToolGroupNode): void {
   const list = map.get(key);
@@ -123,7 +149,7 @@ export class ToolTimelineGroupTracker {
   }
 
   recordThinkingDuration(markdown: string, durationMs: number): void {
-    const key = normalizeInlineText(markdown).slice(0, 96);
+    const key = normalizeInlinePrefix(markdown, THINKING_KEY_PREFIX_LEN);
     if (!key) return;
     if (this.thinkingDurations.size >= MAX_THINKING_CACHE) {
       const oldest = this.thinkingDurations.keys().next().value;
@@ -133,7 +159,7 @@ export class ToolTimelineGroupTracker {
   }
 
   lookupThinkingDuration(markdown: string): number | undefined {
-    const key = normalizeInlineText(markdown).slice(0, 96);
+    const key = normalizeInlinePrefix(markdown, THINKING_KEY_PREFIX_LEN);
     return key ? this.thinkingDurations.get(key) : undefined;
   }
 

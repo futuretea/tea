@@ -691,3 +691,68 @@ it("sanitizes terminal escapes/BiDi, splits streaming thinking rows, redacts err
   // 4. Bracketed paste strips C1 controls (\x9b/\x9d) and BiDi marks/overrides
   expect(extractInsertableText("\x1b[200~hello\x9b2J\u202e\u061cworld\x1b[201~")).toBe("hello2Jworld");
 });
+
+it("caches rendered TeaBtwOverlay blocks across typing/scrolling and invalidates on stream deltas, width changes, invalidate(), and clearTranscript()", () => {
+  let themeFgCalls = 0;
+  const view = new TeaBtwOverlay(
+    { terminal: { rows: 30 }, requestRender() {} },
+    {
+      fg: (_c, s) => {
+        themeFgCalls += 1;
+        return s;
+      },
+      bold: (s) => s,
+    },
+    "contextual",
+    {
+      onSubmit() {},
+      onAbortOrClose() {},
+      onUnfocus() {},
+      onToggleSize() {},
+      getSizeMode: () => "expanded",
+      getMetaLabel: () => "gpt-5",
+      isBusy: () => false,
+    },
+  );
+  cleanup.push(() => view.dispose());
+
+  view.pushStreamEvent({ kind: "user", text: "Explain cache invalidation" });
+  view.pushStreamEvent({ kind: "thinking_delta", text: "Checking block cache" });
+  view.pushStreamEvent({ kind: "tool", tool: { kind: "tool_start", toolCallId: "t-dup", toolName: "read", args: { path: "overlay.ts" } } });
+  view.pushStreamEvent({ kind: "tool", tool: { kind: "tool_start", toolCallId: "t-dup", toolName: "read", args: { path: "overlay.ts" } } });
+  view.pushStreamEvent({ kind: "tool", tool: { kind: "tool_end", toolCallId: "t-dup", toolName: "read", isError: false } });
+  view.pushStreamEvent({ kind: "text_delta", text: "First settled paragraph.\n\n- item one\n- item two" });
+  view.pushStreamEvent({ kind: "agent_end", durationMs: 320, outcome: "completed" });
+
+  const initialRows = view.render(80);
+  const initialScreen = initialRows.join("\n");
+  expect(initialScreen).toContain("First settled paragraph.");
+  // Duplicate tool_start with same toolCallId must be deduplicated
+  expect(initialRows.filter((row) => row.includes("overlay.ts"))).toHaveLength(1);
+
+  // Typing and scrolling at the same width reuses cached settled blocks (strictly fewer fg calls than a full uncached rebuild)
+  const callsAfterFirst = themeFgCalls;
+  view.handleInput("a");
+  const afterTypeRows = view.render(80);
+  const deltaOnCachedRender = themeFgCalls - callsAfterFirst;
+  expect(afterTypeRows.join("\n")).toContain("First settled paragraph.");
+  expect(afterTypeRows.join("\n")).toContain("> a");
+
+  // Explicit invalidate() forces full block re-render (more fg calls than cached keystroke render)
+  const callsBeforeInvalidate = themeFgCalls;
+  view.invalidate();
+  view.render(80);
+  const deltaOnInvalidatedRender = themeFgCalls - callsBeforeInvalidate;
+  expect(deltaOnInvalidatedRender).toBeGreaterThan(deltaOnCachedRender);
+
+  // Width change and new streaming delta reflect fresh layout and content
+  const narrowRows = view.render(48);
+  expect(narrowRows.every((row) => !row.includes("\n"))).toBe(true);
+  expect(narrowRows.join("\n")).toContain("First settled paragraph.");
+
+  view.pushStreamEvent({ kind: "text_delta", text: " + streamed suffix" });
+  expect(view.render(80).join("\n")).toContain("streamed suffix");
+
+  view.clearTranscript();
+  expect(view.render(80).join("\n")).not.toContain("First settled paragraph.");
+});

@@ -692,6 +692,11 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     ]);
     expect(state.snapshot.rows[state.snapshot.selectedRowIndex]?.kind).toBe("clear");
 
+    // Pre-indexed search haystacks are rebuilt on updateModels so newly arrived models match immediately
+    for (const ch of "k3.2") state.handleInput(ch);
+    expect(state.snapshot.rows.some((r) => r.kind === "model" && r.item.ref === "kimi-coding/k3.2-flash")).toBe(true);
+    state.handleInput("\x15"); // Ctrl+U clears query
+
     // Status message strips ANSI/control/newlines to keep single-line layout
     state.setStatusMessage("Refresh failed:\x1b[31m\nbad\u202eerror");
     expect(state.snapshot.statusMessage).toBe("Refresh failed: bad error");

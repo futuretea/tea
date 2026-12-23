@@ -62,7 +62,7 @@ export class TeaPlanReviewPanel {
   }
 
   invalidate(): void {
-    // Stateless per-width rendering.
+    this.state.invalidateWrapCache();
   }
 
   forceClose(): void {

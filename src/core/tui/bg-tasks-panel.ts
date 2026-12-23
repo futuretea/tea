@@ -27,6 +27,25 @@ export interface BgTasksPanelSnapshot {
   readonly followTail: boolean;
 }
 
+interface BgLogWrapCache {
+  readonly taskId: string;
+  readonly droppedLines: number;
+  readonly isRunning: boolean;
+  readonly bodyWidth: number;
+  readonly theme: FooterThemeAdapter;
+  readonly sourceLines: readonly string[];
+  readonly wrapped: string[];
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export class BgTasksPanelState {
   private tasks: readonly BgTaskRecord[];
   private view: "list" | "logs" = "list";
@@ -34,6 +53,7 @@ export class BgTasksPanelState {
   private logScroll = 0;
   private maxLogScroll = 0;
   private followTail = true;
+  private logWrapCache: BgLogWrapCache | null = null;
 
   constructor(tasks: readonly BgTaskRecord[], initialLogTaskId?: string) {
     this.tasks = tasks;
@@ -77,6 +97,52 @@ export class BgTasksPanelState {
     if (delta < 0) this.followTail = false;
     this.logScroll = Math.max(0, Math.min(this.maxLogScroll, this.logScroll + delta));
     if (this.logScroll >= this.maxLogScroll) this.followTail = true;
+  }
+
+  invalidateWrapCache(): void {
+    this.logWrapCache = null;
+  }
+
+  getWrappedLogLines(
+    task: BgTaskRecord,
+    logLines: readonly string[],
+    bodyWidth: number,
+    theme: FooterThemeAdapter,
+  ): string[] {
+    const isRunning = task.status === "running";
+    const cached = this.logWrapCache;
+    if (
+      cached &&
+      cached.taskId === task.id &&
+      cached.droppedLines === task.droppedLines &&
+      cached.isRunning === isRunning &&
+      cached.bodyWidth === bodyWidth &&
+      cached.theme === theme &&
+      sameStringList(cached.sourceLines, logLines)
+    ) {
+      return cached.wrapped;
+    }
+    const wrapped: string[] = [];
+    if (task.droppedLines > 0) {
+      wrapped.push(theme.fg("dim", `… ${task.droppedLines} earlier line(s) trimmed from ring buffer`));
+    }
+    if (logLines.length === 0) {
+      wrapped.push(theme.fg("dim", isRunning ? "(waiting for output…)" : "(no output captured)"));
+    } else {
+      for (const line of logLines) {
+        wrapped.push(...(line ? wrapTextWithAnsi(theme.fg("text", line), bodyWidth) : [""]));
+      }
+    }
+    this.logWrapCache = {
+      taskId: task.id,
+      droppedLines: task.droppedLines,
+      isRunning,
+      bodyWidth,
+      theme,
+      sourceLines: [...logLines],
+      wrapped,
+    };
+    return wrapped;
   }
 
   get snapshot(): BgTasksPanelSnapshot {
@@ -274,17 +340,7 @@ function renderLogsView(
   if (!task) return renderListView(state, width, theme, nowMs);
 
   const bodyWidth = Math.max(12, width - 4);
-  const wrapped: string[] = [];
-  if (task.droppedLines > 0) {
-    wrapped.push(theme.fg("dim", `… ${task.droppedLines} earlier line(s) trimmed from ring buffer`));
-  }
-  if (logLines.length === 0) {
-    wrapped.push(theme.fg("dim", task.status === "running" ? "(waiting for output…)" : "(no output captured)"));
-  } else {
-    for (const line of logLines) {
-      wrapped.push(...(line ? wrapTextWithAnsi(theme.fg("text", line), bodyWidth) : [""]));
-    }
-  }
+  const wrapped = state.getWrappedLogLines(task, logLines, bodyWidth, theme);
 
   state.syncLogBounds(Math.max(0, wrapped.length - MAX_LOG_VIEWPORT_ROWS));
   const snap = state.snapshot;

@@ -36,13 +36,33 @@ function sanitizeInlineText(raw: string): string {
   return sanitizeDisplayLine(raw).replace(/\s+/g, " ").trim();
 }
 
+interface PlanWrapCache {
+  readonly width: number;
+  readonly theme: FooterThemeAdapter;
+  readonly lines: string[];
+}
+
 export class PlanReviewPanelState {
   readonly input: PlanPanelInput;
   private scrollOffset = 0;
   private maxScroll = 0;
+  private wrapCache: PlanWrapCache | null = null;
 
   constructor(input: PlanPanelInput) {
     this.input = input;
+  }
+
+  getWrappedLines(bodyWidth: number, theme: FooterThemeAdapter): string[] {
+    if (this.wrapCache && this.wrapCache.width === bodyWidth && this.wrapCache.theme === theme) {
+      return this.wrapCache.lines;
+    }
+    const lines = buildWrappedPlanLines(this.input.content, bodyWidth, theme);
+    this.wrapCache = { width: bodyWidth, theme, lines };
+    return lines;
+  }
+
+  invalidateWrapCache(): void {
+    this.wrapCache = null;
   }
 
   get snapshot(): { readonly scrollOffset: number; readonly maxScroll: number; readonly mode: PlanPanelMode } {
@@ -142,7 +162,7 @@ export function renderPlanReviewPanel(
   if (safeWidth === 0) return [];
 
   const bodyWidth = Math.max(12, safeWidth - 4);
-  const allLines = buildWrappedPlanLines(state.input.content, bodyWidth, theme);
+  const allLines = state.getWrappedLines(bodyWidth, theme);
   const maxScroll = Math.max(0, allLines.length - MAX_VIEWPORT_ROWS);
   state.setMaxScroll(maxScroll);
   const start = state.snapshot.scrollOffset;

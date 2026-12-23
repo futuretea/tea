@@ -67,6 +67,9 @@ export interface TeaFooterRenderInput {
 
 const MIN_ELAPSED_MS = 100;
 const CHARS_PER_TOKEN_ESTIMATE = 4;
+const PRIORITY_STATUS_ORDER = new Map<string, number>([["tea-readonly", 0], ["tea-git-allow", 1], ["tea-gate-bypass", 2]]);
+let cachedCwdKey: { cwd: string; homeDir: string; formatted: string } | null = null;
+let cachedFileUrl: { cwd: string; href: string } | null = null;
 
 export function stripAnsi(text: string): string {
   return stripTerminalSequences(text);
@@ -78,12 +81,14 @@ export function measureVisibleWidth(text: string): number {
 
 export function formatFooterCwd(cwd: string, homeDir?: string): string {
   if (!homeDir) return cwd;
+  if (cachedCwdKey && cachedCwdKey.cwd === cwd && cachedCwdKey.homeDir === homeDir) return cachedCwdKey.formatted;
   const resolvedCwd = resolve(cwd);
   const resolvedHome = resolve(homeDir);
   const rel = relative(resolvedHome, resolvedCwd);
   const insideHome = rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-  if (!insideHome) return cwd;
-  return rel === "" ? "~" : `~${sep}${rel}`;
+  const formatted = !insideHome ? cwd : rel === "" ? "~" : `~${sep}${rel}`;
+  cachedCwdKey = { cwd, homeDir, formatted };
+  return formatted;
 }
 
 const UNSAFE_FOOTER_CTRL_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
@@ -445,7 +450,9 @@ function truncatePathPreservingLeaf(rawPath: string, maxWidth: number): string {
 function maybeHyperlinkCwd(styledCwd: string, cwd: string, enableHyperlinks?: boolean): string {
   if (!enableHyperlinks || !cwd) return styledCwd;
   try {
-    return hyperlink(styledCwd, pathToFileURL(resolve(cwd)).href);
+    const href = cachedFileUrl && cachedFileUrl.cwd === cwd ? cachedFileUrl.href : pathToFileURL(resolve(cwd)).href;
+    cachedFileUrl = { cwd, href };
+    return hyperlink(styledCwd, href);
   } catch {
     return styledCwd;
   }
@@ -473,11 +480,10 @@ function buildRow1Left(input: TeaFooterRenderInput, maxLeftWidth: number, theme:
 
 function formatPriorityStatuses(extensionStatuses: ReadonlyMap<string, string>, theme: FooterThemeAdapter): string {
   if (extensionStatuses.size === 0) return "";
-  const priority = new Map([["tea-readonly", 0], ["tea-git-allow", 1], ["tea-gate-bypass", 2]]);
   return Array.from(extensionStatuses.entries())
-    .sort(([a], [b]) => (priority.get(a) ?? 3) - (priority.get(b) ?? 3) || a.localeCompare(b))
+    .sort(([a], [b]) => (PRIORITY_STATUS_ORDER.get(a) ?? 3) - (PRIORITY_STATUS_ORDER.get(b) ?? 3) || a.localeCompare(b))
     .map(([key, text]) => {
-      const isPriority = priority.has(key);
+      const isPriority = PRIORITY_STATUS_ORDER.has(key);
       const clean = sanitizeStatusText(text, !isPriority);
       return isPriority ? theme.bold(theme.fg("warning", clean)) : clean;
     })

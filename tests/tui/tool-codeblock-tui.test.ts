@@ -662,4 +662,57 @@ describe("tech-blog tool code-block cards & thinking blockquote rendering", () =
     tracker.invalidatePartialLeaders();
     expect(scaleInv).toBe(1);
   });
+
+  it("lazily styles clipped tool output, lazily extracts clipboard entries, and bounds thinking duration key normalization", async () => {
+    // 1. Lazy per-line styling: 500-line plain & error results only invoke theme.fg for rendered cap lines, not all 500
+    const largeLines = Array.from({ length: 500 }, (_, i) => `output-line-${i + 1}`);
+    const largeText = largeLines.join("\n");
+    for (const isError of [false, true]) {
+      let fgCalls = 0;
+      const countingTheme = {
+        fg(color: string, text: string) {
+          fgCalls += 1;
+          return ANSI_THEME.fg(color, text);
+        },
+        bold: ANSI_THEME.bold,
+      };
+      const rendered = renderToolCodeBlockResult(
+        {
+          toolName: "bash",
+          args: { command: "seq 1 500" },
+          result: { content: [{ type: "text", text: largeText }] },
+          isPartial: false,
+          isError,
+          expanded: false,
+          copied: false,
+        },
+        80,
+        1,
+        countingTheme,
+      );
+      expect(fgCalls).toBeLessThan(80);
+      expect(rendered.copyPayload).toBe(largeText);
+    }
+
+    // 2. ToolCodeBlockController lazy clipboard extraction preserves non-empty prior output on subsequent empty chunk
+    const copied: string[] = [];
+    const controller = new ToolCodeBlockController((text) => { copied.push(text); });
+    controller.recordCall("tc-lazy-1", "bash", { command: "echo\x1b[31m hi" });
+    controller.recordResult("tc-lazy-1", "bash", { content: [{ type: "text", text: "first\x1b[32m payload" }] });
+    controller.recordResult("tc-lazy-1", "bash", { content: [{ type: "text", text: "" }] });
+    const latest = controller.getLatestEntry();
+    expect(latest?.commandText).toBe("echo hi");
+    expect(latest?.outputText).toBe("first payload");
+    expect(await controller.copyLatest("both")).toMatchObject({ ok: true, toolName: "bash" });
+    expect(copied.at(-1)).toBe("echo hi\n\nfirst payload");
+    controller.dispose();
+
+    // 3. ToolTimelineGroupTracker thinking duration key normalization handles leading/repeated whitespace & >96-char blocks
+    const tracker = new ToolTimelineGroupTracker();
+    const sharedPrefix = `${"word ".repeat(22)}tail`; // > 96 chars after collapse
+    tracker.recordThinkingDuration(`   \n\t ${sharedPrefix} AAA`, 1850);
+    expect(tracker.lookupThinkingDuration(sharedPrefix.replace(/ /g, "   ") + " BBB")).toBe(1850);
+    expect(tracker.lookupThinkingDuration("completely different thinking text")).toBeUndefined();
+    expect(tracker.lookupThinkingDuration("   \n\t  ")).toBeUndefined();
+  });
 });

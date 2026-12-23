@@ -58,6 +58,8 @@ export class TeaBtwOverlay {
   private readonly theme: BtwOverlayTheme;
   private readonly cb: BtwOverlayCallbacks;
   private readonly blocks: BtwBlock[] = [];
+  private readonly seenToolBlockIds = new Set<string>();
+  private readonly blockRenderCache = new Map<BtwBlock, { width: number; key: string; lines: string[] }>();
   private readonly tracker = new ToolTimelineGroupTracker();
   private draft = "";
   private cursorPos = 0;
@@ -97,6 +99,8 @@ export class TeaBtwOverlay {
 
   clearTranscript(): void {
     this.blocks.length = 0;
+    this.seenToolBlockIds.clear();
+    this.blockRenderCache.clear();
     this.tracker.reset();
     this.stopBlink();
     this.scrollOffset = 0;
@@ -178,6 +182,7 @@ export class TeaBtwOverlay {
   private discardFailedAttempt(): void {
     let last = this.blocks.at(-1);
     while (last?.kind === "assistant" || last?.kind === "thinking") {
+      this.blockRenderCache.delete(last);
       this.blocks.pop();
       last = this.blocks.at(-1);
     }
@@ -216,7 +221,8 @@ export class TeaBtwOverlay {
       expanded: false,
       diffStats: tool.diff ? countDiffLineStats(tool.diff) : undefined,
     });
-    if (isStart && !this.blocks.some((b) => b.kind === "tool" && b.toolCallId === tool.toolCallId)) {
+    if (isStart && !this.seenToolBlockIds.has(tool.toolCallId)) {
+      this.seenToolBlockIds.add(tool.toolCallId);
       this.blocks.push({ kind: "tool", toolCallId: tool.toolCallId });
     }
     this.syncBlink();
@@ -257,13 +263,32 @@ export class TeaBtwOverlay {
     return formatTurnTimingLines(block.data, innerWidth, this.theme, { minimal: true });
   }
 
+  private resolveBlockCacheKey(block: BtwBlock): string | null {
+    if (block.kind === "user" || block.kind === "error" || block.kind === "timing") return "";
+    if (block.kind === "assistant") return `${block.streaming ? "s" : "d"}:${block.text.length}`;
+    if (block.kind === "thinking") return block.streaming ? null : `d:${block.text.length}:${block.endedAt ?? 0}`;
+    return this.tracker.getEpochRenderKey(block.toolCallId, this.blinkFilled);
+  }
+
+  private renderSingleBlockCached(block: BtwBlock, innerWidth: number, prevKind: BtwBlock["kind"] | null, now: number): string[] {
+    const key = this.resolveBlockCacheKey(block);
+    if (key !== null) {
+      const hit = this.blockRenderCache.get(block);
+      if (hit && hit.width === innerWidth && hit.key === key) return hit.lines;
+      const lines = this.renderSingleBlock(block, innerWidth, prevKind, now);
+      this.blockRenderCache.set(block, { width: innerWidth, key, lines });
+      return lines;
+    }
+    return this.renderSingleBlock(block, innerWidth, prevKind, now);
+  }
+
   private renderTranscriptLines(innerWidth: number): string[] {
     if (this.blocks.length === 0) return this.renderEmptyHintLines(innerWidth);
     const out: string[] = [];
     let prevKind: BtwBlock["kind"] | null = null;
     const now = Date.now();
     for (const block of this.blocks) {
-      const lines = this.renderSingleBlock(block, innerWidth, prevKind, now);
+      const lines = this.renderSingleBlockCached(block, innerWidth, prevKind, now);
       if (lines.length === 0) continue;
       if (needsBtwBlankSeparator(prevKind, block.kind)) out.push("");
       out.push(...lines);
@@ -419,7 +444,7 @@ export class TeaBtwOverlay {
     return `${clipped}${pad}`;
   }
 
-  invalidate(): void {}
+  invalidate(): void { this.blockRenderCache.clear(); }
   dispose(): void { this.stopBlink(); }
 
   private resolveHeight(expanded: boolean): number {

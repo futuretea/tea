@@ -580,4 +580,31 @@ describe("rewind checkpoint indexing and panel state machine", () => {
     expect(readFileSync(globNamedPath, "utf8")).toBe("literal-v1\n");
     expect(readFileSync(protectedSibling, "utf8")).toBe("secret-v2\n");
   });
+
+  it("skips rewriting unchanged shadow info/exclude across consecutive snapshots and syncs immediately when repo exclude changes", async () => {
+    const teaHome = makeTempDir("tea-rw-excl-home-");
+    const repoRoot = makeTempDir("tea-rw-excl-repo-");
+    initGitRepo(repoRoot);
+
+    await captureRewindSnapshot({ teaHome, repoRoot });
+    const shadowDir = resolveShadowGitDir(teaHome, repoRoot);
+    const shadowExcludePath = join(shadowDir, "info", "exclude");
+    const stat1 = lstatSync(shadowExcludePath);
+
+    // Consecutive snapshot with unchanged exclude must not replace the file inode
+    await captureRewindSnapshot({ teaHome, repoRoot });
+    const stat2 = lstatSync(shadowExcludePath);
+    expect(stat2.ino).toBe(stat1.ino);
+    expect(stat2.mtimeMs).toBe(stat1.mtimeMs);
+
+    // Updating repo .git/info/exclude must immediately propagate into shadow exclude and omit the newly excluded file
+    writeFileSync(join(repoRoot, ".git", "info", "exclude"), "ignored-local.tmp\n", "utf8");
+    writeFileSync(join(repoRoot, "ignored-local.tmp"), "do-not-capture\n", "utf8");
+    const snap3 = await captureRewindSnapshot({ teaHome, repoRoot });
+    expect(readFileSync(shadowExcludePath, "utf8")).toContain("ignored-local.tmp");
+    const treeEntries = execFileSync("git", ["--git-dir", shadowDir, "ls-tree", "-r", "--name-only", snap3.treeHash], {
+      encoding: "utf8",
+    });
+    expect(treeEntries).not.toContain("ignored-local.tmp");
+  });
 });

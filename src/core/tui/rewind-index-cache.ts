@@ -1,4 +1,5 @@
-import { chmodSync, copyFileSync, lstatSync, renameSync, unlinkSync, utimesSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { canonicalizePathBestEffort } from "../protected-paths.js";
 
@@ -37,6 +38,45 @@ function tryUnlinkQuietly(filePath: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+function readOptionalRepoExclude(repoRoot: string): string | null {
+  const repoExclude = join(repoRoot, ".git", "info", "exclude");
+  try {
+    if (existsSync(repoExclude) && !lstatSync(repoExclude).isSymbolicLink()) {
+      return readFileSync(repoExclude, "utf8");
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function hasExactRegularFileContent(filePath: string, desired: string): boolean {
+  try {
+    return !lstatSync(filePath).isSymbolicLink() && readFileSync(filePath, "utf8") === desired;
+  } catch {
+    return false;
+  }
+}
+
+export function syncShadowExcludeFile(shadowDir: string, repoRoot: string, workflowRunsPrefix: string): void {
+  const infoDir = join(shadowDir, "info");
+  const excludePath = join(infoDir, "exclude");
+  const lines = [".git/", `${workflowRunsPrefix}/`];
+  const repoExcludeContent = readOptionalRepoExclude(repoRoot);
+  if (repoExcludeContent) lines.push("", repoExcludeContent);
+  const desired = `${lines.join("\n")}\n`;
+  if (hasExactRegularFileContent(excludePath, desired)) return;
+  mkdirSync(infoDir, { recursive: true, mode: 0o700 });
+  const tmpPath = join(infoDir, `exclude.tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
+  try {
+    writeFileSync(tmpPath, desired, { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, excludePath);
+  } catch (err) {
+    tryUnlinkQuietly(tmpPath);
+    throw err;
   }
 }
 
