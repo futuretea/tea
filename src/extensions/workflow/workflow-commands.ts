@@ -11,6 +11,11 @@ import {
   readWorkflowSourceText,
 } from "../../core/workflow/catalog.js";
 import {
+  type WorkflowParamHint,
+  extractRequestParamHintsFromSource,
+  parseRunCompletionTail,
+} from "../../core/workflow/launch-plan.js";
+import {
   buildWorkflowDraftPrompt,
   formatWorkflowCatalogList,
   formatWorkflowPreviewCard,
@@ -49,6 +54,7 @@ interface WorkflowCompletionCache {
   cwd: string;
   atMs: number;
   entries: DiscoveredWorkflow[];
+  paramHints?: Map<string, readonly WorkflowParamHint[]>;
 }
 
 const COMPLETION_CACHE_TTL_MS = 2_000;
@@ -74,8 +80,62 @@ function loadCachedCatalogEntries(
     cache.cwd = cwd;
     cache.atMs = now;
     cache.entries = entries;
+    cache.paramHints = new Map();
   }
   return entries;
+}
+
+function loadCachedParamHints(
+  entry: DiscoveredWorkflow,
+  cache?: WorkflowCompletionCache,
+): readonly WorkflowParamHint[] {
+  const key = entry.filePath ?? `${entry.source}:${entry.name}`;
+  const cached = cache?.paramHints?.get(key);
+  if (cached) return cached;
+  const sourceText = readWorkflowSourceText(entry);
+  const hints = sourceText ? extractRequestParamHintsFromSource(sourceText) : [];
+  if (cache) {
+    cache.paramHints ??= new Map();
+    cache.paramHints.set(key, hints);
+  }
+  return hints;
+}
+
+function describeParamHint(hint: WorkflowParamHint): string {
+  const requirement = hint.required ? (hint.hasDefault ? "default" : "required") : (hint.hasDefault ? "default" : "optional");
+  return `${sanitizeSingleLine(hint.typeLabel)} · ${requirement}`;
+}
+
+function completeRunParamArgs(
+  prefix: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  cache?: WorkflowCompletionCache,
+): Array<{ value: string; label: string; description: string }> | null {
+  const match = /^\s*run\s+(\S+)\s+([\s\S]*)$/i.exec(prefix);
+  if (!match?.[1]) return null;
+  const wfName = match[1];
+  const rawAfterName = match[2] ?? "";
+  const entry = loadCachedCatalogEntries(cwd, env, cache).find((item) => item.name === wfName);
+  if (!entry) return null;
+
+  const tail = parseRunCompletionTail(rawAfterName);
+  if (tail.inValue) return null;
+
+  const needle = tail.partial.toLowerCase();
+  const hints = loadCachedParamHints(entry, cache);
+  const candidates: Array<{ key: string; description: string }> = [
+    ...hints.map((hint) => ({ key: hint.key, description: describeParamHint(hint) })),
+    { key: "scope", description: "list<path> · optional write scope" },
+  ];
+  const hits = candidates
+    .filter((item) => !tail.usedKeys.has(item.key) && item.key.toLowerCase().startsWith(needle))
+    .map((item) => ({
+      value: `run ${entry.name} ${tail.prefixBeforePartial}${item.key}=`,
+      label: `${sanitizeSingleLine(item.key)}=`,
+      description: item.description,
+    }));
+  return hits.length > 0 ? hits : null;
 }
 
 function completeShowRawFlag(
@@ -118,6 +178,11 @@ function completeWorkflowNameArg(
   return hits.length > 0 ? hits : null;
 }
 
+function completeSubcommandArg(needle: string): Array<{ value: string; label: string; description: string }> | null {
+  const hits = WORKFLOW_SUBCOMMAND_COMPLETIONS.filter((item) => item.value.startsWith(needle));
+  return hits.length > 0 ? hits : null;
+}
+
 export function getWorkflowArgumentCompletions(
   prefix: string,
   cwd: string | null,
@@ -130,21 +195,16 @@ export function getWorkflowArgumentCompletions(
   const tokens = trimmed ? trimmed.split(/\s+/) : [];
   const argSlot = tokens.length + (endsWithSpace ? 1 : 0);
 
-  if (argSlot <= 1) {
-    const needle = (tokens[0] ?? "").toLowerCase();
-    const hits = WORKFLOW_SUBCOMMAND_COMPLETIONS.filter((item) => item.value.startsWith(needle));
-    return hits.length > 0 ? hits : null;
-  }
-
+  if (argSlot <= 1) return completeSubcommandArg((tokens[0] ?? "").toLowerCase());
   const sub = tokens[0]!.toLowerCase();
   if (sub !== "run" && sub !== "show") return null;
 
   if (argSlot === 2) {
     if (!cwd) return null;
-    const nameNeedle = (endsWithSpace ? "" : tokens[1] ?? "").toLowerCase();
-    return completeWorkflowNameArg(sub, nameNeedle, cwd, env, cache);
+    return completeWorkflowNameArg(sub, (endsWithSpace ? "" : tokens[1] ?? "").toLowerCase(), cwd, env, cache);
   }
-  return sub === "show" && argSlot === 3 ? completeShowRawFlag(tokens, endsWithSpace) : null;
+  if (sub === "run") return cwd ? completeRunParamArgs(prefix, cwd, env, cache) : null;
+  return argSlot === 3 ? completeShowRawFlag(tokens, endsWithSpace) : null;
 }
 
 const WORKFLOW_USAGE = [
@@ -158,7 +218,7 @@ const WORKFLOW_USAGE = [
   "  /wf save [name]                  Crystallize current session into a reusable workflow (or Skill)",
   "",
   "Run control & observation:",
-  "  /wf run <name> [param=val ...]   Initialize & start a reusable workflow run",
+  "  /wf run <name> [goal | k=v ...]  Initialize & start a reusable workflow run (auto-binds free text or opens Launch Sheet)",
   "  /wf status                       Show active workflow run status",
   "  /wf answer <decision>            Answer pending decision and continue run",
   "  /wf amend <path> \"<reason>\"      Expand authorized write scope with audit note",
@@ -361,7 +421,7 @@ async function applyWorkflowPanelAction(
 ): Promise<"done" | "reopen_run"> {
   switch (action.kind) {
     case "close": return "done";
-    case "run": await handleWorkflowRunSubcommand(pi, action.name, ctx, observer, env); return "done";
+    case "run": await handleWorkflowRunSubcommand(pi, action.name, ctx, observer, env, { preferLaunchSheet: true }); return "done";
     case "new": await handleNewCommand(pi, "", ctx, env); return "done";
     case "save": handleSaveCommand(pi, "", ctx, env); return "done";
     case "attach": {
@@ -456,7 +516,7 @@ async function handleDefaultOverviewCommand(
   }
   const wfName = picked.split(/\s+/)[0] ?? "";
   if (wfName) {
-    await handleWorkflowRunSubcommand(pi, wfName, ctx, observer, env);
+    await handleWorkflowRunSubcommand(pi, wfName, ctx, observer, env, { preferLaunchSheet: true });
   }
 }
 

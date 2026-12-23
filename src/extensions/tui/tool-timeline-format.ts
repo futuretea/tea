@@ -124,9 +124,10 @@ const TARGET_LABEL_EXTRACTORS: Readonly<Record<string, (rec: Record<string, unkn
     ),
   workflow_step: (rec) => {
     const action = typeof rec.action === "string" ? rec.action : "step";
+    const workflow = action === "start" && typeof rec.workflow === "string" && rec.workflow.trim() ? ` ${rec.workflow.trim()}` : "";
     const node = typeof rec.nodeId === "string" && rec.nodeId ? ` ${rec.nodeId}` : "";
     const agent = typeof rec.agent === "string" && rec.agent ? ` @${rec.agent}` : "";
-    return clipRedactedPreview(normalizeInlineText(`${action}${node}${agent}`), 100);
+    return clipRedactedPreview(normalizeInlineText(`${action}${workflow}${node}${agent}`), 100);
   },
   bash: (rec, name) => extractCommandLabel(rec, name),
   powershell: (rec, name) => extractCommandLabel(rec, name),

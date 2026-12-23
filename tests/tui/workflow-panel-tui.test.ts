@@ -1,9 +1,10 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it } from "vitest";
+import { approveProjectTrust } from "../../src/core/trust-ledger.js";
 import { type FooterThemeAdapter, measureVisibleWidth } from "../../src/core/tui-footer.js";
 import { BUILTIN_WORKFLOW_TEMPLATES } from "../../src/core/workflow/builtin-templates.js";
 import { discoverWorkflowCatalog } from "../../src/core/workflow/catalog.js";
@@ -15,6 +16,11 @@ import {
 } from "../../src/core/workflow/run-snapshot.js";
 import type { WorkflowObserverController } from "../../src/extensions/workflow/active-run-state.js";
 import { getWorkflowArgumentCompletions } from "../../src/extensions/workflow/workflow-commands.js";
+import {
+  checkWorkflowMutationGuard,
+  handleWorkflowStartToolAction,
+  launchWorkflowFromCommand,
+} from "../../src/extensions/workflow/workflow-launch.js";
 import {
   type WorkflowPanelAction,
   WorkflowDashboardOverlay,
@@ -361,8 +367,20 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
       "run alpha-flow",
       "run review-cycle",
     ]);
-    expect(getWorkflowArgumentCompletions("run review-cycle ", repo, env, cache)).toBeNull();
+    expect(getWorkflowArgumentCompletions("run review-cycle ", repo, env, cache)?.map((h) => h.value)).toEqual([
+      "run review-cycle goal=",
+      "run review-cycle request_ref=",
+      "run review-cycle scope=",
+    ]);
+    expect(getWorkflowArgumentCompletions('run review-cycle goal="fix auth" ', repo, env, cache)?.map((h) => h.value)).toEqual([
+      'run review-cycle goal="fix auth" request_ref=',
+      'run review-cycle goal="fix auth" scope=',
+    ]);
+    expect(getWorkflowArgumentCompletions("run review-cycle sc", repo, env, cache)?.map((h) => h.value)).toEqual([
+      "run review-cycle scope=",
+    ]);
     expect(getWorkflowArgumentCompletions("run review-cycle scope=docs", repo, env, cache)).toBeNull();
+    expect(getWorkflowArgumentCompletions('run review-cycle goal="open quote', repo, env, cache)).toBeNull();
     expect(getWorkflowArgumentCompletions("show alpha-flow --", repo, env, cache)?.map((h) => h.value)).toEqual([
       "show alpha-flow --raw",
     ]);
@@ -386,5 +404,259 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
     } as unknown as WorkflowObserverController;
     await handleWorkflowAmendSubcommand("", amendCtx, observerStub, env);
     expect(notifications).toEqual([]);
+  });
+
+  it("drives Launch Sheet with enum/bool selects, in-place retry, Esc cancel safety, and preflight-before-confirm workflow_step(start)", async () => {
+    const repo = makeTempDir("tea-wf-launch-repo-");
+    const teaHome = makeTempDir("tea-wf-launch-home-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    mkdirSync(join(teaHome, "workflows"), { recursive: true });
+    mkdirSync(join(repo, ".tea", "workflows"), { recursive: true });
+
+    const multiTwl = [
+      'workflow "deploy-check" {',
+      '  runs_dir = ".tea-workflow/runs"',
+      "  entry = work",
+      "  request {",
+      '    required = ["goal", "mode", "retries"]',
+      "    defaults { dry_run = false }",
+      "    types {",
+      "      goal: string",
+      '      mode: enum("fast", "strict")',
+      "      retries: int",
+      "      dry_run: bool",
+      "    }",
+      "  }",
+      "  node work {",
+      '    execution = "coordinator"',
+      '    skill = "tdd"',
+      '    goal = "Verify deploy"',
+      "    write_scope = request.scope",
+      '    on "ok" -> finish',
+      "  }",
+      "}",
+    ].join("\n");
+    writeFileSync(join(teaHome, "workflows", "deploy-check.twl"), multiTwl, "utf8");
+    writeFileSync(join(repo, ".tea", "workflows", "proj-deploy.twl"), multiTwl, "utf8");
+
+    let pinnedPath: string | null = null;
+    const sentMessages: string[] = [];
+    const piStub = {
+      sendUserMessage: (text: string) => sentMessages.push(text),
+    } as unknown as ExtensionAPI;
+    const observerStub = {
+      getTrackedPath: () => pinnedPath,
+      pinRun: (_ctx: ExtensionContext, runPath: string) => {
+        pinnedPath = runPath;
+        return readWorkflowRunSnapshot(runPath);
+      },
+      isEnabled: () => true,
+    } as unknown as WorkflowObserverController;
+
+    // 1. Launch Sheet: Esc cancel leaves zero run.json files
+    const cancelNotes: string[] = [];
+    const cancelCtx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      sessionManager: { getBranch: () => [], getEntries: () => [], getSessionId: () => "s1", getLeafId: () => null },
+      ui: {
+        notify: (t: string) => cancelNotes.push(t),
+        select: async () => undefined,
+        input: async () => undefined,
+        confirm: async () => true,
+      },
+    } as unknown as ExtensionContext;
+    await launchWorkflowFromCommand({ pi: piStub, rawRest: "deploy-check", ctx: cancelCtx, observer: observerStub, env });
+    expect(discoverActiveWorkflowRuns(repo)).toHaveLength(0);
+    expect(pinnedPath).toBeNull();
+
+    // 2. Launch Sheet: edit goal, enum mode, invalid int retry ("abc" -> "3"), bool dry_run, scope, then Start
+    const sheetNotifications: string[] = [];
+    const selectScript: Array<(options: string[]) => string | undefined> = [
+      (opts) => opts.find((o) => o.includes("goal")),
+      (opts) => opts.find((o) => o.includes("mode")),
+      (opts) => opts.find((o) => o === "strict"),
+      (opts) => opts.find((o) => o.includes("retries")),
+      (opts) => opts.find((o) => o.includes("retries")),
+      (opts) => opts.find((o) => o.includes("dry_run")),
+      (opts) => opts.find((o) => o === "true"),
+      (opts) => opts.find((o) => o.startsWith("Scope:")),
+      (opts) => opts[0], // All required filled -> "▶ Start workflow" is at index 0
+    ];
+    const inputQueue = ["Ship release", "abc", "3", "src/auth, tests"];
+    const sheetCtx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      sessionManager: { getBranch: () => [], getEntries: () => [], getSessionId: () => "s2", getLeafId: () => null },
+      ui: {
+        notify: (t: string) => sheetNotifications.push(t),
+        select: async (_title: string, options: string[]) => selectScript.shift()?.(options),
+        input: async () => inputQueue.shift(),
+        confirm: async () => true,
+      },
+    } as unknown as ExtensionContext;
+    await launchWorkflowFromCommand({
+      pi: piStub,
+      rawRest: "deploy-check",
+      ctx: sheetCtx,
+      observer: observerStub,
+      env,
+      preferLaunchSheet: true,
+    });
+    expect(sheetNotifications.some((n) => n.includes("expects int"))).toBe(true);
+    expect(pinnedPath).not.toBeNull();
+    expect(sentMessages).toHaveLength(1);
+    const snapAfterSheet = readWorkflowRunSnapshot(pinnedPath!);
+    expect(snapAfterSheet?.status).toBe("active");
+
+    // 3. handleWorkflowStartToolAction: active run guard blocks starting a second run
+    const blockedActive = await handleWorkflowStartToolAction({
+      params: { workflow: "deploy-check", params: { goal: "g", mode: "fast", retries: 1 } },
+      ctx: sheetCtx,
+      observer: observerStub,
+      env,
+    });
+    expect(blockedActive.isError).toBe(true);
+    expect(blockedActive.content[0]?.text).toMatch(/already/i);
+
+    // Clear pinnedPath for start tool security & preflight-before-confirm tests
+    pinnedPath = null;
+    let confirmCount = 0;
+    let lastConfirmBody = "";
+    let confirmResult = false;
+    const toolTuiCtx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      sessionManager: { getBranch: () => [], getEntries: () => [], getSessionId: () => "s3", getLeafId: () => null },
+      ui: {
+        notify: () => {},
+        confirm: async (_title: string, body: string) => {
+          confirmCount += 1;
+          lastConfirmBody = body;
+          return confirmResult;
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    // Invalid enum fails BEFORE confirm (confirmCount stays 0)
+    const badEnum = await handleWorkflowStartToolAction({
+      params: { workflow: "proj-deploy", params: { goal: "x", mode: "turbo", retries: 2 } },
+      ctx: toolTuiCtx,
+      observer: observerStub,
+      env,
+    });
+    expect(badEnum.isError).toBe(true);
+    expect(confirmCount).toBe(0);
+
+    // Valid params -> TUI confirm shows full previewCard + scope + params; cancel leaves pinnedPath null
+    const declined = await handleWorkflowStartToolAction({
+      params: { workflow: "proj-deploy", params: { goal: "Check auth", mode: "strict", retries: 2 }, scope: ["src/auth"] },
+      ctx: toolTuiCtx,
+      observer: observerStub,
+      env,
+    });
+    expect(declined.isError).toBe(true);
+    expect(confirmCount).toBe(1);
+    expect(lastConfirmBody).toContain("Workflow Preview: proj-deploy [project]");
+    expect(lastConfirmBody).toContain("RunsDir: .tea-workflow/runs");
+    expect(lastConfirmBody).toContain("Scope:   src/auth");
+    expect(pinnedPath).toBeNull();
+
+    // Non-TUI untrusted [project] fails closed on trust BEFORE missing-param check
+    const printCtx = {
+      cwd: repo,
+      hasUI: false,
+      mode: "print",
+      sessionManager: { getBranch: () => [], getEntries: () => [], getSessionId: () => "s4", getLeafId: () => null },
+      ui: { notify: () => {} },
+    } as unknown as ExtensionContext;
+    const untrustedStart = await handleWorkflowStartToolAction({
+      params: { workflow: "proj-deploy", params: {}, confirmed: true },
+      ctx: printCtx,
+      observer: observerStub,
+      env,
+    });
+    expect(untrustedStart.isError).toBe(true);
+    expect(untrustedStart.content[0]?.text).toContain("tea trust approve");
+
+    // Approved trust + confirmed=true succeeds in headless mode with JSON-typed params
+    approveProjectTrust(teaHome, repo);
+    const headlessUnconfirmed = await handleWorkflowStartToolAction({
+      params: { workflow: "proj-deploy", params: { goal: "Ship", mode: "fast", retries: 1 } },
+      ctx: printCtx,
+      observer: observerStub,
+      env,
+    });
+    expect(headlessUnconfirmed.isError).toBe(true);
+    expect(headlessUnconfirmed.content[0]?.text).toContain("confirmed=true");
+
+    const headlessOk = await handleWorkflowStartToolAction({
+      params: { workflow: "proj-deploy", params: { goal: "Ship", mode: "fast", retries: 1, dry_run: true }, scope: ["src"], confirmed: true },
+      ctx: printCtx,
+      observer: observerStub,
+      env,
+    });
+    expect(headlessOk.isError).toBeUndefined();
+    expect(pinnedPath).not.toBeNull();
+    expect(headlessOk.content[0]?.text).toContain("[Workflow Run Active:");
+
+    // checkWorkflowMutationGuard separates [guard-plan-readonly] from config [guard-readonly] (no /readonly off)
+    const planCtx = {
+      ...printCtx,
+      sessionManager: {
+        getBranch: () => [{ type: "custom", customType: "tea-plan-state", data: { phase: "planning", planId: "plan-1234", revision: 1 } }],
+        getEntries: () => [],
+      },
+    } as unknown as ExtensionContext;
+    const planGuard = checkWorkflowMutationGuard("start a workflow run", planCtx, env);
+    expect(planGuard).toMatchObject({ blocked: true, ruleId: "guard-plan-readonly" });
+    if (planGuard.blocked) expect(planGuard.reason).not.toContain("/readonly off");
+
+    const cfgHome = makeTempDir("tea-wf-cfgro-home-");
+    writeFileSync(join(cfgHome, "tea.local.json"), JSON.stringify({ guardrails: { readonly: true } }), "utf8");
+    const cfgGuard = checkWorkflowMutationGuard("start a workflow run", printCtx, { ...process.env, TEA_HOME: cfgHome });
+    expect(cfgGuard).toMatchObject({ blocked: true, ruleId: "guard-readonly" });
+    if (cfgGuard.blocked) expect(cfgGuard.reason).not.toContain("/readonly off");
+
+    // 4. Standalone 1-missing-param invalid-then-valid retry outside Launch Sheet + blocked tracked run rejection
+    pinnedPath = null;
+    const retryInputs = ["not-a-number", "5"];
+    const retryNotes: string[] = [];
+    const retryCtx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      sessionManager: { getBranch: () => [], getEntries: () => [], getSessionId: () => "s-retry", getLeafId: () => null },
+      ui: {
+        notify: (t: string) => retryNotes.push(t),
+        input: async () => retryInputs.shift(),
+        confirm: async () => true,
+      },
+    } as unknown as ExtensionContext;
+    await launchWorkflowFromCommand({
+      pi: piStub,
+      rawRest: 'deploy-check goal="Retry single" mode=fast',
+      ctx: retryCtx,
+      observer: observerStub,
+      env,
+    });
+    expect(retryNotes.some((n) => n.includes('Parameter "retries" expects int'))).toBe(true);
+    expect(pinnedPath).not.toBeNull();
+    const retrySnap = JSON.parse(readFileSync(pinnedPath!, "utf8")) as { status: string; request: { params: Record<string, unknown> } };
+    expect(retrySnap.request.params.retries).toBe(5);
+
+    // Simulate a blocked tracked run and verify workflow_step(action="start") refuses to overwrite it
+    writeFileSync(pinnedPath!, JSON.stringify({ ...retrySnap, status: "blocked" }), "utf8");
+    const blockedRes = await handleWorkflowStartToolAction({
+      params: { workflow: "deploy-check", params: { goal: "X", mode: "fast", retries: 1 }, confirmed: true },
+      ctx: printCtx,
+      observer: observerStub,
+      env,
+    });
+    expect(blockedRes.isError).toBe(true);
+    expect(blockedRes.content[0]?.text).toContain("already tracked");
   });
 });

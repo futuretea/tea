@@ -1,11 +1,29 @@
 import type { DiscoveredAgentCard } from "../agent-cards.js";
 import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
 import type { DiscoveredWorkflow } from "./catalog.js";
+import { buildWorkflowParamFields } from "./launch-plan.js";
 import { type WorkflowRunSnapshot, orderWorkflowNodeIds } from "./run-snapshot.js";
-import { type CompiledTwlNodeSpec, type CompiledTwlWorkflow, formatTwlTypeSpec } from "./twl-cli.js";
+import { type CompiledTwlNodeSpec, type CompiledTwlRequestSpec, type CompiledTwlWorkflow, formatTwlTypeSpec } from "./twl-cli.js";
 
 function sanitizeSingleLine(text: string): string {
   return sanitizeCardText(text).replace(/\n+/g, " ");
+}
+
+export function formatWorkflowRunExample(name: string, requestSpec?: CompiledTwlRequestSpec): string {
+  const safeName = sanitizeSingleLine(name).trim();
+  const fields = buildWorkflowParamFields(requestSpec);
+  const requiredWithoutDefault = fields.filter((f) => f.required && !f.hasDefault);
+  if (requiredWithoutDefault.length === 0) return `/wf run ${safeName}`;
+  if (requiredWithoutDefault.length === 1 && requiredWithoutDefault[0]!.kind === "string") {
+    const safeKey = sanitizeSingleLine(requiredWithoutDefault[0]!.key).trim();
+    return `/wf run ${safeName} "<${safeKey}>"`;
+  }
+  const parts = requiredWithoutDefault.map((f) => {
+    const safeKey = sanitizeSingleLine(f.key).trim();
+    const placeholder = f.enumValues?.length ? sanitizeSingleLine(f.enumValues[0]!).trim() : `<${safeKey}>`;
+    return `${safeKey}=${placeholder}`;
+  });
+  return `/wf run ${safeName} ${parts.join(" ")}`;
 }
 
 function formatRequestSummary(ir: CompiledTwlWorkflow): string {
@@ -116,6 +134,7 @@ export function formatWorkflowPreviewCard(args: {
     `Workflow Preview: ${sanitizeSingleLine(args.name)} [${sanitizeSingleLine(args.sourceLabel)}]`,
     `- Flow:    ${flowChain} (${budgetText})`,
     `- Inputs:  ${formatRequestSummary(args.ir)}`,
+    `- Run:     ${formatWorkflowRunExample(args.name, args.ir.request)}`,
     `- RunsDir: ${safeRunsDir}`,
     `- Guards:  ${guards.join(" · ")}`,
     "- Nodes:",
@@ -127,6 +146,36 @@ export function formatWorkflowPreviewCard(args: {
     for (const w of warnings) lines.push(`  ! ${w}`);
   }
   return lines.join("\n");
+}
+
+function formatParamValueInline(value: unknown): string {
+  if (typeof value === "string") return JSON.stringify(sanitizeSingleLine(value));
+  return sanitizeSingleLine(JSON.stringify(value) ?? "undefined");
+}
+
+export function formatWorkflowLaunchConfirmCard(args: {
+  name: string;
+  ir: CompiledTwlWorkflow;
+  sourceLabel: string;
+  savePath?: string;
+  mountedSkillNames: ReadonlySet<string>;
+  mountedAgents: readonly DiscoveredAgentCard[];
+  scope: readonly string[];
+  params: Readonly<Record<string, unknown>>;
+}): string {
+  const baseCard = formatWorkflowPreviewCard(args);
+  const safeScope = args.scope.length > 0 ? args.scope.map(sanitizeSingleLine).join(", ") : ".";
+  const entries = Object.entries(args.params);
+  const paramSummary =
+    entries.length > 0
+      ? entries.map(([k, v]) => `${sanitizeSingleLine(k)}=${formatParamValueInline(v)}`).join(", ")
+      : "(none)";
+  return [
+    baseCard,
+    "",
+    `- Scope:   ${safeScope}`,
+    `- Params:  ${paramSummary}`,
+  ].join("\n");
 }
 
 export function formatWorkflowCatalogList(entries: readonly DiscoveredWorkflow[]): string {
@@ -178,9 +227,10 @@ export function buildWorkflowDraftPrompt(args: {
     "",
     "Authoring rules:",
     "1. Produce a single-file, self-contained .twl definition (zero external imports) using only real skills/roles above.",
-    "2. Use `runs_dir = \".tea-workflow/runs\"` and prefer `read_scope_from = upstream.outputs.files` on readonly review nodes (avoid repo-wide `read_scope = [\".\"]`).",
-    "3. Call `workflow_draft` with `action: \"validate\"` to compile-check the .twl; if validation fails, fix diagnostics (up to 3 attempts).",
-    "4. Present the preview card clearly to the user and ask where to save (project `.tea/workflows/` or user `~/.tea/workflows/`), then call `workflow_draft` with `action: \"save\"` only after confirmation.",
+    "2. Keep `request.required` minimal (0-1 parameters by default; prefer `goal: string` for the main task). Give optional parameters sensible `defaults` and let the first node auto-discover repo details (test commands, branch, target files) instead of requiring manual CLI flags.",
+    "3. Use `runs_dir = \".tea-workflow/runs\"` and prefer `read_scope_from = upstream.outputs.files` on readonly review nodes (avoid repo-wide `read_scope = [\".\"]`).",
+    "4. Call `workflow_draft` with `action: \"validate\"` to compile-check the .twl; if validation fails, fix diagnostics (up to 3 attempts).",
+    "5. Present the preview card clearly to the user and ask where to save (project `.tea/workflows/` or user `~/.tea/workflows/`), then call `workflow_draft` with `action: \"save\"` only after confirmation. After saving, show the simplest `/wf run` command and offer to start immediately via `workflow_step(action=\"start\", ...)` if the user wants to run now.",
   ].join("\n");
 }
 

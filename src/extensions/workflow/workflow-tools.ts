@@ -1,50 +1,42 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { formatModelRef, resolveMountedAgents } from "../../core/agent-cards.js";
-import { resolveTeaHome } from "../../core/config-layers.js";
-import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { resolveExternalMounts } from "../../core/mounts.js";
+import { formatModelRef } from "../../core/agent-cards.js";
 import { type SubagentRequest, runSubagent } from "../../core/subagent-policy.js";
 import { SessionModelRuntimeCache, recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
-import { verifyProjectTrust } from "../../core/trust-ledger.js";
-import {
-  isValidWorkflowName,
-  preflightWorkflowSave,
-  resolveWorkflowSavePath,
-  saveWorkflowDefinition,
-} from "../../core/workflow/catalog.js";
-import { formatWorkflowPreviewCard } from "../../core/workflow/preview-render.js";
 import { formatWorkflowStatusReport } from "../../core/workflow/run-render.js";
 import { type WorkflowRunSnapshot, readWorkflowRunSnapshot } from "../../core/workflow/run-snapshot.js";
 import {
   resolveVerifiedWorkflowRepoRoot,
   runTwlCommandAsync,
-  validateAndRenderTwlDraftAsync,
-  validateTwlTextAsync,
 } from "../../core/workflow/twl-cli.js";
-import { isEffectiveSessionReadonly, isSessionPlanReadonlyActive } from "../plan/plan-state.js";
+import { isEffectiveSessionReadonly } from "../plan/plan-state.js";
 import { loadSubagentRuntimeContext, prepareSubagentRequest } from "../subagent/subagent-request.js";
 import { type ForegroundSubagentTracker, trackSingleSubagentActivity } from "../subagent/foreground-tracker.js";
 import { type WorkflowObserverController, readSessionWorkflowRunPath } from "./active-run-state.js";
-
-const WorkflowDraftParams = Type.Object({
-  action: Type.Union([Type.Literal("validate"), Type.Literal("save")]),
-  name: Type.String({ description: "Workflow name (lowercase [a-z0-9._-], no '..')." }),
-  twlContent: Type.String({ description: "Self-contained TWL (.twl) workflow definition text." }),
-  scope: Type.Optional(Type.Union([Type.Literal("project"), Type.Literal("user")])),
-  overwrite: Type.Optional(Type.Boolean()),
-  confirmed: Type.Optional(Type.Boolean()),
-});
+import {
+  WorkflowDraftParams,
+  handleWorkflowDraftSave,
+  handleWorkflowDraftValidate,
+} from "./workflow-draft-tool.js";
+import {
+  checkWorkflowMutationGuard,
+  handleWorkflowStartToolAction,
+} from "./workflow-launch.js";
 
 const WorkflowStepParams = Type.Object({
   action: Type.Union([
+    Type.Literal("start"),
     Type.Literal("status"),
     Type.Literal("begin"),
     Type.Literal("dispatch_delegated"),
     Type.Literal("complete"),
     Type.Literal("finish"),
   ]),
+  workflow: Type.Optional(Type.String({ description: "Workflow name from catalog for action='start'." })),
+  params: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "Request parameters for action='start'." })),
+  scope: Type.Optional(Type.Array(Type.String(), { description: "Optional repo-relative write scope paths for action='start'." })),
+  confirmed: Type.Optional(Type.Boolean({ description: "Required in headless mode for action='start' after explicit user approval." })),
   nodeId: Type.Optional(Type.String({ description: "Target workflow node ID." })),
   agent: Type.Optional(Type.String({ description: "Mounted subagent role for dispatch_delegated." })),
   prompt: Type.Optional(Type.String({ description: "Task prompt for dispatch_delegated." })),
@@ -67,115 +59,6 @@ function resolveActiveRunPath(ctx: ExtensionContext, observer: WorkflowObserverC
   const tracked = observer.getTrackedPath();
   if (tracked) return tracked;
   return readSessionWorkflowRunPath(ctx).runPath;
-}
-
-async function handleWorkflowDraftValidate(
-  params: { name: string; twlContent: string; scope?: "project" | "user" },
-  ctx: ExtensionContext,
-  env: NodeJS.ProcessEnv,
-  signal?: AbortSignal,
-) {
-  if (!isValidWorkflowName(params.name)) {
-    return textResult(`[workflow_draft] Invalid workflow name "${params.name}". Use lowercase [a-z0-9._-] without "..".`, { ok: false }, true);
-  }
-  const teaHome = resolveTeaHome(env);
-  const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
-  const draft = await validateAndRenderTwlDraftAsync(params.twlContent, ctx.cwd, env, signal);
-  if (!draft.ok) {
-    return textResult(`[workflow_draft] Validation failed:\n${draft.error}`, { ok: false }, true);
-  }
-
-  const mounts = resolveExternalMounts(effective.mounts, ctx.cwd);
-  const mountedSkillNames = new Set([
-    ...mounts.skills.always.map((s) => s.name),
-    ...mounts.skills.manual.map((s) => s.name),
-  ]);
-  const mountedAgents = resolveMountedAgents(
-    effective.mounts.agents,
-    effective.subagents,
-    ctx.cwd,
-    undefined,
-    effective.mounts.packs,
-  ).agents;
-  const scope = params.scope ?? "project";
-  const savePath = resolveWorkflowSavePath({ name: params.name, scope, cwd: ctx.cwd, teaHome });
-  const card = formatWorkflowPreviewCard({
-    name: params.name,
-    ir: draft.ir,
-    sourceLabel: `draft -> ${scope}`,
-    savePath,
-    mountedSkillNames,
-    mountedAgents,
-  });
-  const body = draft.mermaid ? `${card}\n\n\`\`\`mermaid\n${draft.mermaid}\n\`\`\`` : card;
-  return textResult(body, { ok: true, workflowId: draft.ir.id, savePath });
-}
-
-async function handleWorkflowDraftSave(
-  params: { name: string; twlContent: string; scope?: "project" | "user"; overwrite?: boolean; confirmed?: boolean },
-  ctx: ExtensionContext,
-  env: NodeJS.ProcessEnv,
-  signal?: AbortSignal,
-) {
-  const teaHome = resolveTeaHome(env);
-  const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
-  const scope = params.scope ?? "project";
-  if (isSessionPlanReadonlyActive(ctx, env)) {
-    return textResult("[workflow_draft] [guard-plan-readonly] Blocked workflow_draft(save) while Plan mode is active.", { ok: false }, true);
-  }
-  const readonlyModeEnabled = isEffectiveSessionReadonly(ctx, env);
-
-  // Validate name, byte cap, guardrails, symlink chain, overwrite & TWL syntax BEFORE prompting user.
-  const preflight = preflightWorkflowSave({
-    name: params.name,
-    twlContent: params.twlContent,
-    scope,
-    cwd: ctx.cwd,
-    teaHome,
-    overwrite: params.overwrite,
-    guardrails: effective.guardrails,
-    readonlyModeEnabled,
-  });
-  if (!preflight.ok) return textResult(`[workflow_draft] ${preflight.error}`, { ok: false }, true);
-
-  const validated = await validateTwlTextAsync(params.twlContent, ctx.cwd, env, signal);
-  if (!validated.ok) return textResult(`[workflow_draft] Workflow failed TWL validation:\n${validated.error}`, { ok: false }, true);
-
-  if (ctx.hasUI) {
-    const ok = await ctx.ui.confirm(
-      "Save workflow definition?",
-      `Write validated TWL workflow "${params.name}" to:\n${preflight.targetPath}${params.overwrite ? "\n(overwrites existing file)" : ""}`,
-      { blockedKind: "permission", signal: signal ?? ctx.signal },
-    );
-    if (!ok) return textResult("[workflow_draft] Save cancelled by user.", { ok: false, cancelled: true }, true);
-  } else {
-    if (params.confirmed !== true) {
-      return textResult("[workflow_draft] Headless save requires explicit confirmed=true after user approval.", { ok: false }, true);
-    }
-    if (scope === "project" && verifyProjectTrust(teaHome, ctx.cwd).status !== "trusted") {
-      return textResult("[workflow_draft] Project workflow save blocked in non-TUI mode until project is trusted (tea trust approve).", { ok: false }, true);
-    }
-  }
-
-  const saved = saveWorkflowDefinition({
-    name: params.name,
-    twlContent: params.twlContent,
-    scope,
-    cwd: ctx.cwd,
-    teaHome,
-    overwrite: params.overwrite,
-    guardrails: effective.guardrails,
-    readonlyModeEnabled,
-    env,
-    skipValidation: true,
-  });
-  if (!saved.ok) {
-    return textResult(`[workflow_draft] ${saved.error}`, { ok: false }, true);
-  }
-  return textResult(
-    `Saved workflow "${params.name}" to ${saved.filePath}.\nRun it anytime with: /wf run ${params.name}`,
-    { ok: true, filePath: saved.filePath, scope },
-  );
 }
 
 async function ensureActiveAttemptForNode(
@@ -487,7 +370,11 @@ async function handleCompleteAction(
 async function executeWorkflowStepTool(
   pi: ExtensionAPI,
   params: {
-    action: "status" | "begin" | "dispatch_delegated" | "complete" | "finish";
+    action: "start" | "status" | "begin" | "dispatch_delegated" | "complete" | "finish";
+    workflow?: string;
+    params?: Record<string, unknown>;
+    scope?: string[];
+    confirmed?: boolean;
     nodeId?: string;
     agent?: string;
     prompt?: string;
@@ -508,9 +395,12 @@ async function executeWorkflowStepTool(
   if (!observer.isEnabled(ctx.cwd)) {
     return textResult("[workflow_step] Bundled tea-workflow is disabled.", { mutated: false }, true);
   }
+  if (params.action === "start") {
+    return await handleWorkflowStartToolAction({ params, ctx, observer, env, signal });
+  }
   const runPath = resolveActiveRunPath(ctx, observer);
   if (!runPath) {
-    return textResult("[workflow_step] No active workflow run in this session. Start one with /wf run <name> or /wf attach <run.json>.", { mutated: false }, true);
+    return textResult("[workflow_step] No active workflow run in this session. Start one with /wf run <name>, workflow_step(action='start'), or /wf attach <run.json>.", { mutated: false }, true);
   }
   const snap = readWorkflowRunSnapshot(runPath);
   if (!snap) {
@@ -519,13 +409,9 @@ async function executeWorkflowStepTool(
   if (params.action === "status") {
     return textResult(formatWorkflowStatusReport(snap), { mutated: false, status: snap.status, revision: snap.revision });
   }
-  const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
-  if (isEffectiveSessionReadonly(ctx, env) || effective.guardrails.readonly) {
-    return textResult(
-      `[guard-readonly] Blocked workflow_step(action="${params.action}") while read-only or plan mode is enabled. Run /readonly off or exit /plan first.`,
-      { mutated: false },
-      true,
-    );
+  const guard = checkWorkflowMutationGuard(`workflow_step(action="${params.action}")`, ctx, env);
+  if (guard.blocked) {
+    return textResult(guard.reason, { mutated: false }, true);
   }
   const repoRoot = resolveVerifiedWorkflowRepoRoot(snap.repoRoot, runPath, ctx.cwd);
   if (params.action === "begin") {
@@ -586,7 +472,7 @@ export function registerWorkflowTools(
     name: "workflow_step",
     label: "Workflow Step",
     description:
-      "Drive the active TWL workflow run safely (status, begin, dispatch_delegated with unforgeable subagent bind, complete, finish) without hand-tracking --revision or editing run.json.",
+      "Start or drive a TWL workflow run safely (start with user confirmation, status, begin, dispatch_delegated with unforgeable subagent bind, complete, finish) without hand-tracking --revision or editing run.json.",
     parameters: WorkflowStepParams,
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {

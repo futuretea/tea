@@ -21,9 +21,24 @@ import {
   readWorkflowSourceText,
   saveWorkflowDefinition,
 } from "../../src/core/workflow/catalog.js";
-import { formatWorkflowCatalogList, formatWorkflowPreviewCard } from "../../src/core/workflow/preview-render.js";
 import {
+  buildWorkflowParamFields,
+  extractRequestParamHintsFromSource,
+  extractWorkflowRunTarget,
+  parseRunCompletionTail,
+  parseWorkflowRunArgs,
+} from "../../src/core/workflow/launch-plan.js";
+import {
+  buildWorkflowDraftPrompt,
+  formatWorkflowCatalogList,
+  formatWorkflowLaunchConfirmCard,
+  formatWorkflowPreviewCard,
+  formatWorkflowRunExample,
+} from "../../src/core/workflow/preview-render.js";
+import {
+  coerceSingleTwlParam,
   coerceTwlRequestParams,
+  extractTwlEnumValues,
   resolveVerifiedWorkflowRepoRoot,
   validateRunsDirSafety,
   validateTwlTextSync,
@@ -478,5 +493,152 @@ describe("Layer 2 workflow templates, catalog, TWL compiler bridge, and safety h
     }
     expect(cardText).toContain("Workflow Preview: card name [project]");
     expect(cardText).toContain("write_scope: src/ app");
+  });
+
+  it("parses two-phase free-text /wf run args with quote preservation, validates enum/JSON params, extracts static param hints, and renders sanitized launch examples & confirm cards", () => {
+    const reviewSpec = {
+      required: ["goal"],
+      types: { goal: { kind: "string" }, request_ref: { kind: "path" } },
+    };
+
+    // Free-text auto-binds to single required string key, preserving unquoted a=b fragments and quoted "scope=..."
+    const freeRun = extractWorkflowRunTarget("review-cycle Fix login timeout");
+    expect(freeRun.target).toBe("review-cycle");
+    expect(parseWorkflowRunArgs(freeRun.restTokens, reviewSpec)).toEqual({
+      ok: true,
+      params: { goal: "Fix login timeout" },
+      boundFreeTextKey: "goal",
+    });
+
+    const scopedWithEq = extractWorkflowRunTarget("review-cycle scope=src/auth,tests Fix a=b timeout");
+    expect(parseWorkflowRunArgs(scopedWithEq.restTokens, reviewSpec)).toEqual({
+      ok: true,
+      scope: ["src/auth", "tests"],
+      params: { goal: "Fix a=b timeout" },
+      boundFreeTextKey: "goal",
+    });
+
+    const quotedScopeText = extractWorkflowRunTarget('review-cycle "scope=src/auth is broken"');
+    expect(parseWorkflowRunArgs(quotedScopeText.restTokens, reviewSpec)).toEqual({
+      ok: true,
+      params: { goal: "scope=src/auth is broken" },
+      boundFreeTextKey: "goal",
+    });
+
+    const explicitEqValue = extractWorkflowRunTarget('review-cycle scope=docs goal="a=b fix" request_ref="docs/my spec.md"');
+    expect(parseWorkflowRunArgs(explicitEqValue.restTokens, reviewSpec)).toEqual({
+      ok: true,
+      scope: ["docs"],
+      params: { goal: "a=b fix", request_ref: "docs/my spec.md" },
+    });
+
+    // Implicit untyped required param defaults to string kind
+    const implicitSpec = { required: ["goal"] };
+    expect(buildWorkflowParamFields(implicitSpec)[0]?.kind).toBe("string");
+    expect(parseWorkflowRunArgs(extractWorkflowRunTarget("wf hello world").restTokens, implicitSpec)).toEqual({
+      ok: true,
+      params: { goal: "hello world" },
+      boundFreeTextKey: "goal",
+    });
+
+    // Ambiguous free text on multi-required non-goal workflow fails explicitly instead of silently dropping words
+    const multiSpec = { required: ["env", "service"], types: { env: { kind: "string" }, service: { kind: "string" } } };
+    const ambig = parseWorkflowRunArgs(extractWorkflowRunTarget("deploy hello").restTokens, multiSpec);
+    expect(ambig.ok).toBe(false);
+
+    // Native JSON values & enum validation in coerceSingleTwlParam / coerceTwlRequestParams
+    const typedSpec = {
+      required: ["goal", "mode"],
+      defaults: { retries: 2, dry_run: false },
+      types: {
+        goal: { kind: "string" },
+        mode: { kind: "enum", values: ["fast", "strict"] },
+        retries: { kind: "int" },
+        dry_run: { kind: "bool" },
+        targets: { kind: "list_path" },
+      },
+    };
+    expect(extractTwlEnumValues(typedSpec.types.mode)).toEqual(["fast", "strict"]);
+    expect(coerceSingleTwlParam("mode", "fast", typedSpec.types.mode)).toEqual({ ok: true, value: "fast" });
+    expect(coerceSingleTwlParam("mode", "turbo", typedSpec.types.mode).ok).toBe(false);
+    expect(coerceSingleTwlParam("goal", null, typedSpec.types.goal).ok).toBe(false);
+    expect(coerceSingleTwlParam("goal", { nested: 1 }, typedSpec.types.goal).ok).toBe(false);
+    expect(coerceSingleTwlParam("retries", 3, typedSpec.types.retries)).toEqual({ ok: true, value: 3 });
+    expect(coerceSingleTwlParam("dry_run", true, typedSpec.types.dry_run)).toEqual({ ok: true, value: true });
+    expect(coerceSingleTwlParam("targets", ["src/a.ts", "src/b,c.ts"], typedSpec.types.targets)).toEqual({
+      ok: true,
+      value: ["src/a.ts", "src/b,c.ts"],
+    });
+    const jsonCoerced = coerceTwlRequestParams(
+      { goal: "Ship it", mode: "strict", retries: 5, dry_run: true, targets: ["src/x.ts"] },
+      typedSpec,
+    );
+    expect(jsonCoerced).toEqual({
+      ok: true,
+      params: { goal: "Ship it", mode: "strict", retries: 5, dry_run: true, targets: ["src/x.ts"] },
+    });
+
+    // Zero-subprocess static param hints + quote-aware completion tail
+    const hints = extractRequestParamHintsFromSource(BUILTIN_WORKFLOW_TEMPLATES[0]!.sourceText);
+    expect(hints.map((h) => ({ key: h.key, required: h.required, typeLabel: h.typeLabel }))).toEqual([
+      { key: "goal", required: true, typeLabel: "string" },
+      { key: "request_ref", required: false, typeLabel: "path" },
+    ]);
+    const tail = parseRunCompletionTail('goal="fix auth" ');
+    expect(tail.usedKeys.has("goal")).toBe(true);
+    expect(tail.inValue).toBe(false);
+    expect(tail.partial).toBe("");
+    expect(parseRunCompletionTail("scope=docs").inValue).toBe(true);
+
+    // Run examples, sanitized confirm card, and minimal-param authoring prompt
+    expect(formatWorkflowRunExample("review-cycle", reviewSpec)).toBe('/wf run review-cycle "<goal>"');
+    expect(formatWorkflowRunExample("no-params", {})).toBe("/wf run no-params");
+    expect(formatWorkflowRunExample("multi", multiSpec)).toBe("/wf run multi env=<env> service=<service>");
+    const escExample = formatWorkflowRunExample("wf\x1b[31m\nname", { required: ["goal\u202e"] });
+    expect(escExample).not.toMatch(/[\x1b\u202e\n\r]/);
+
+    const confirmCard = formatWorkflowLaunchConfirmCard({
+      name: "demo",
+      ir: {
+        id: "demo",
+        runs_dir: ".tea-workflow/runs",
+        entry: ["work"],
+        request: reviewSpec,
+        nodes: { work: { execution: "coordinator", skill: "tdd", write_scope_from_request: true } },
+      },
+      sourceLabel: "project",
+      mountedSkillNames: new Set(["tdd"]),
+      mountedAgents: [],
+      scope: ["src/auth"],
+      params: { goal: "Fix timeout\x1b[31m" },
+    });
+    expect(confirmCard).toContain("Workflow Preview: demo [project]");
+    expect(confirmCard).toContain("RunsDir: .tea-workflow/runs");
+    expect(confirmCard).toContain("Scope:   src/auth");
+    expect(confirmCard).toContain('goal="Fix timeout"');
+    expect(confirmCard).not.toContain("\x1b");
+
+    const draftPrompt = buildWorkflowDraftPrompt({
+      mode: "create",
+      requestText: "Add tests and review",
+      mountedSkills: ["tdd"],
+      mountedAgents: [],
+    });
+    expect(draftPrompt).toMatch(/0.?1/);
+    expect(draftPrompt).toContain("goal: string");
+
+    // Quote-aware block extraction ignores 'request {' inside strings or 'node request {'
+    const quotedBlockSource = [
+      'workflow "quoted-block" {',
+      '  node request { goal = "Inspect request { body }" }',
+      '  request {',
+      '    required = ["target"]',
+      '    types { target: string }',
+      '  }',
+      '}',
+    ].join("\n");
+    expect(extractRequestParamHintsFromSource(quotedBlockSource)).toEqual([
+      { key: "target", typeLabel: "string", required: true, hasDefault: false },
+    ]);
   });
 });

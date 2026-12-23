@@ -9,6 +9,8 @@ import { readWorkflowRunSnapshot } from "../../src/core/workflow/run-snapshot.js
 import { runTwlCommandSync } from "../../src/core/workflow/twl-cli.js";
 import { registerGuardGateExtension } from "../../src/extensions/guard-gate-ext.js";
 import { ForegroundSubagentTracker } from "../../src/extensions/subagent/foreground-tracker.js";
+import { PLAN_STATE_ENTRY_TYPE } from "../../src/extensions/plan/plan-state.js";
+import { extractToolTargetLabel } from "../../src/extensions/tui/tool-timeline-format.js";
 import { type WorkflowObserverController, WORKFLOW_ACTIVE_RUN_ENTRY_TYPE } from "../../src/extensions/workflow/active-run-state.js";
 import { dispatchWorkflowSlashCommand } from "../../src/extensions/workflow/workflow-commands.js";
 import { registerWorkflowObserverExtension } from "../../src/extensions/workflow/workflow-observer-ext.js";
@@ -889,5 +891,114 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
     expect(observedAbort).toBe(true);
     expect(usageRecorded).toBe(0);
     expect(refreshAfterDispatch).toBe(0);
+  });
+
+  it("supports free-text /wf run, workflow_step(action='start') with confirmation/active-run/plan guards, save-to-run output, and timeline label", async () => {
+    const repo = makeTempDir("tea-wf-ux-e2e-repo-");
+    const harness = createHarness();
+    const wfCmd = harness.commands.get("wf")!;
+    const wfDraft = harness.tools.get("workflow_draft")!;
+    const wfStep = harness.tools.get("workflow_step")!;
+
+    const confirmPrompts: string[] = [];
+    const baseCtx = harness.makeCtx(repo, { mode: "tui" });
+    const tuiCtx = {
+      ...baseCtx,
+      ui: {
+        ...baseCtx.ui,
+        confirm: async (_title: string, body: string) => {
+          confirmPrompts.push(body);
+          return harness.confirmResponse;
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    // 1. Save-to-run output includes sanitized /wf run example & agent start hint
+    const reviewCycleTwl = BUILTIN_WORKFLOW_TEMPLATES.find((t) => t.name === "review-cycle")!.sourceText;
+    const saved = await wfDraft.execute(
+      "ux-save",
+      { action: "save", name: "quick-review", twlContent: reviewCycleTwl, scope: "user" },
+      undefined,
+      undefined,
+      tuiCtx,
+    );
+    expect(saved.isError).toBeUndefined();
+    expect(saved.content[0]?.text).toContain('/wf run quick-review "<goal>"');
+    expect(saved.content[0]?.text).toContain('workflow_step(action="start", workflow="quick-review"');
+
+    // 2. Free-text /wf run binds goal automatically without key=value boilerplate
+    await wfCmd.handler("run quick-review Fix login timeout on retry", tuiCtx);
+    const runEntry = [...harness.entries].reverse().find(
+      (e) => Boolean(e && typeof e === "object" && (e as { customType?: unknown }).customType === WORKFLOW_ACTIVE_RUN_ENTRY_TYPE),
+    ) as { data: { runPath: string } };
+    expect(runEntry?.data.runPath).toBeTruthy();
+    const runJson = JSON.parse(readFileSync(runEntry.data.runPath, "utf8")) as { request: { params: Record<string, unknown> } };
+    expect(runJson.request.params.goal).toBe("Fix login timeout on retry");
+
+    // 3. workflow_step(action="start") blocks when an active run is already tracked
+    const blockedActive = await wfStep.execute(
+      "ux-start-dup",
+      { action: "start", workflow: "quick-review", params: { goal: "Duplicate" } },
+      undefined,
+      undefined,
+      tuiCtx,
+    );
+    expect(blockedActive.isError).toBe(true);
+    expect(blockedActive.content[0]?.text).toContain("already tracked");
+
+    // 4. Detach, then test cancel vs confirmed workflow_step(action="start") without extra sendUserMessage
+    await wfCmd.handler("detach", tuiCtx);
+    const msgCountBeforeStart = harness.sentUserMessages.length;
+    harness.confirmResponse = false;
+    const cancelled = await wfStep.execute(
+      "ux-start-cancel",
+      { action: "start", workflow: "quick-review", params: { goal: "Cancelled run" } },
+      undefined,
+      undefined,
+      tuiCtx,
+    );
+    expect(cancelled.isError).toBe(true);
+    expect(cancelled.details.cancelled).toBe(true);
+
+    harness.confirmResponse = true;
+    const started = await wfStep.execute(
+      "ux-start-ok",
+      { action: "start", workflow: "quick-review", params: { goal: "Agent started run" }, scope: ["src"] },
+      undefined,
+      undefined,
+      tuiCtx,
+    );
+    expect(started.isError).toBeUndefined();
+    expect(started.content[0]?.text).toContain("Workflow Run Active");
+    expect(harness.sentUserMessages.length).toBe(msgCountBeforeStart);
+    expect(confirmPrompts[confirmPrompts.length - 1]).toContain("- Scope:   src");
+    expect(confirmPrompts[confirmPrompts.length - 1]).toContain('- Params:  goal="Agent started run"');
+
+    // 5. Plan mode emits [guard-plan-readonly] on workflow_step(complete) & /wf stop
+    harness.entries.push({ type: "custom", customType: PLAN_STATE_ENTRY_TYPE, data: { phase: "planning", planId: "plan-1", revision: 1 } });
+    const planComplete = await wfStep.execute("ux-plan-comp", { action: "complete", outcome: "ok" }, undefined, undefined, tuiCtx);
+    expect(planComplete.isError).toBe(true);
+    expect(planComplete.content[0]?.text).toContain("[guard-plan-readonly]");
+    await wfCmd.handler("stop in plan", tuiCtx);
+    expect(harness.notifications[harness.notifications.length - 1]?.text).toContain("[guard-plan-readonly]");
+    harness.entries.push({ type: "custom", customType: PLAN_STATE_ENTRY_TYPE, data: { phase: "idle", revision: 2 } });
+
+    // 6. Config-level guardrails.readonly omits misleading '/readonly off' advice
+    const roHarness = createHarness();
+    writeFileSync(join(roHarness.teaHome, "tea.local.json"), JSON.stringify({ guardrails: { readonly: true } }), "utf8");
+    const roCtx = roHarness.makeCtx(repo, { mode: "tui" });
+    const cfgRoStart = await roHarness.tools.get("workflow_step")!.execute(
+      "ux-cfg-ro",
+      { action: "start", workflow: "review-cycle", params: { goal: "Blocked" } },
+      undefined,
+      undefined,
+      roCtx,
+    );
+    expect(cfgRoStart.isError).toBe(true);
+    expect(cfgRoStart.content[0]?.text).toContain("[guard-readonly]");
+    expect(cfgRoStart.content[0]?.text).not.toContain("/readonly off");
+
+    // 7. Timeline label formatting for workflow_step(action="start")
+    expect(extractToolTargetLabel("workflow_step", { action: "start", workflow: "quick-review" })).toBe("start quick-review");
   });
 });
