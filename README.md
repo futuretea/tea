@@ -50,8 +50,10 @@ tea doctor
 # View Tea CLI commands, env vars, and slash commands (zero side effects)
 tea --help
 
-# Pass through directly to Pi (100% compatible with Pi flags & subcommands)
+# Show Tea and bundled Pi runtime versions (zero side effects)
 tea --version
+
+# Pass through directly to Pi (100% compatible with Pi flags & subcommands)
 tea
 ```
 
@@ -68,7 +70,8 @@ tea
 | `tea guard [args...]` | Run bundled [`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard) architecture & entropy gate CLI (`tea-guard` is also on `PATH` inside sessions) |
 | `tea workflow [args...]` | Run bundled [`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow) declarative passive workflow control-plane CLI (`tea-workflow` is also on `PATH` inside sessions) |
 | `tea --help` / `tea <cmd> --help` | Print zero-side-effect help for Tea CLI or owned subcommands |
-| `tea [pi-args...]` | Pass through directly to bundled Pi (e.g. `tea --version`, `tea auth login <provider>`) |
+| `tea --version` / `tea -v` | Print zero-side-effect Tea and Pi runtime versions (e.g. `tea 0.13.0 (pi 1.9.1)`) |
+| `tea [pi-args...]` | Pass through directly to bundled Pi (e.g. `tea auth login <provider>`, `tea -p "..."`) |
 
 ### In-Session Slash Commands
 

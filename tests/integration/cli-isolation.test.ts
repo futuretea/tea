@@ -56,7 +56,7 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(externalOverride.PI_SKIP_VERSION_CHECK).toBeUndefined();
   });
 
-  it("isolates TEA_HOME from ~/.pi/agent and passes through --version and auth --help to Pi 1.9.1 (S1, I2)", () => {
+  it("isolates TEA_HOME from ~/.pi/agent, prints Tea and Pi versions on --version/-v, and passes through auth --help to Pi 1.9.1 (S1, I2)", () => {
     const fakeHome = makeTempDir("tea-cli-home-");
     const teaHome = join(fakeHome, "isolated-tea-profile");
     const legacyPiDir = join(fakeHome, ".pi", "agent");
@@ -64,10 +64,35 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     writeFileSync(join(legacyPiDir, "auth.json"), JSON.stringify({ provider: "legacy-only-do-not-read" }), "utf8");
 
     const env = { ...process.env, HOME: fakeHome, TEA_HOME: teaHome };
+    const teaVersion = (JSON.parse(readFileSync(resolve("package.json"), "utf8")) as { version: string }).version;
 
     const verRes = spawnSync(process.execPath, [CLI_ENTRY, "--version"], { env, encoding: "utf8", timeout: 15_000 });
     expect(verRes.status).toBe(0);
-    expect(verRes.stdout).toMatch(/1\.9\.1/);
+    expect(verRes.stdout.trim()).toBe(`tea ${teaVersion} (pi 1.9.1)`);
+    expect(existsSync(teaHome)).toBe(false);
+
+    const shortVerRes = spawnSync(process.execPath, [CLI_ENTRY, "-v"], { env, encoding: "utf8", timeout: 15_000 });
+    expect(shortVerRes.status).toBe(0);
+    expect(shortVerRes.stdout.trim()).toBe(`tea ${teaVersion} (pi 1.9.1)`);
+
+    const customPiBin = join(fakeHome, "fake-pi.mjs");
+    writeFileSync(customPiBin, "#!/usr/bin/env node\nconsole.log('9.9.9-custom');\n", "utf8");
+    chmodSync(customPiBin, 0o755);
+    const customVerRes = spawnSync(process.execPath, [CLI_ENTRY, "--version"], {
+      env: { ...env, TEA_PI_BIN: customPiBin },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(customVerRes.status).toBe(0);
+    expect(customVerRes.stdout.trim()).toBe(`tea ${teaVersion} (pi 9.9.9-custom)`);
+
+    const brokenPiVerRes = spawnSync(process.execPath, [CLI_ENTRY, "--version"], {
+      env: { ...env, TEA_PI_BIN: join(fakeHome, "missing-pi") },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(brokenPiVerRes.status).toBe(0);
+    expect(brokenPiVerRes.stdout.trim()).toBe(`tea ${teaVersion} (pi unknown)`);
 
     const authHelpRes = spawnSync(process.execPath, [CLI_ENTRY, "auth", "--help"], { env, encoding: "utf8", timeout: 15_000 });
     expect(authHelpRes.status).toBe(0);

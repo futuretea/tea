@@ -1,10 +1,14 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { VERSION as PI_BUNDLED_VERSION } from "@earendil-works/pi-coding-agent";
+import { resolveTeaHome } from "../core/config-layers.js";
+import { readInstalledTeaVersion } from "../core/config/auto-update.js";
 import { runBundledToolCommand } from "./bundled-tool.js";
 import { runDoctorCommand } from "./doctor.js";
 import { runInitCommand } from "./init.js";
-import { runPiPassthrough } from "./pi-runner.js";
+import { buildPiChildEnv, resolvePiExecutable, runPiPassthrough } from "./pi-runner.js";
 import { runTrustCommand } from "./trust.js";
 
 const TEA_MAIN_HELP = [
@@ -17,6 +21,7 @@ const TEA_MAIN_HELP = [
   "  tea mcp [args...]                       Run bundled tea-mcp CLI client",
   "  tea guard [args...]                     Run bundled tea-guard architecture & entropy gate CLI",
   "  tea workflow [args...]                  Run bundled tea-workflow declarative control-plane CLI",
+  "  tea --version, -v                       Show Tea and Pi runtime versions",
   "  tea [pi-args...]                        Launch Pi with Tea extensions (Pi passthrough)",
   "",
   "In-session slash commands (core):",
@@ -52,6 +57,33 @@ const TEA_MAIN_HELP = [
   "Run 'tea <command> --help' for command options, or 'tea auth --help' for Pi auth commands.",
 ].join("\n");
 
+function resolvePiVersionForCli(cwd: string, env: NodeJS.ProcessEnv): string | null {
+  const piExec = resolvePiExecutable(env);
+  if (piExec.source === "bundled") {
+    return PI_BUNDLED_VERSION;
+  }
+  const teaHome = resolveTeaHome(env);
+  const probe = spawnSync(piExec.command, [...piExec.prefixArgs, "--version"], {
+    cwd,
+    env: buildPiChildEnv(teaHome, piExec.source, env),
+    shell: false,
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  if (probe.status !== 0) return null;
+  const firstLine = probe.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  return firstLine ?? null;
+}
+
+export function formatTeaVersionLine(cwd: string, env: NodeJS.ProcessEnv): string {
+  const teaVersion = readInstalledTeaVersion();
+  const piVersion = resolvePiVersionForCli(cwd, env);
+  return `tea ${teaVersion} (pi ${piVersion ?? "unknown"})`;
+}
+
 export async function runCli(
   argv: readonly string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
@@ -62,6 +94,10 @@ export async function runCli(
 
   if (cmd === "--help" || cmd === "-h" || cmd === "help") {
     process.stdout.write(`${TEA_MAIN_HELP}\n`);
+    return 0;
+  }
+  if (argv.length === 1 && (cmd === "--version" || cmd === "-v")) {
+    process.stdout.write(`${formatTeaVersionLine(cwd, env)}\n`);
     return 0;
   }
   if (cmd === "init") {
