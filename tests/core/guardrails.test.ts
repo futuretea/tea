@@ -774,4 +774,142 @@ describe("runtime guardrails engine", () => {
       findProtectedPathHitInCommand("cd sub && rm secret.env", rules, "/repo", 0, "/repo"),
     ).toBeNull();
   });
+
+  it("decodes ANSI-C quoting ($'...'), handles Bash 4.1+ named FD redirections, interpreter value flags, versioned python, sed writers, and mutating git subcommands", () => {
+    const secretRules = [{ glob: ".env", sourceLayer: "shared" as const }];
+
+    // P0-1: ANSI-C quoting in redirections and escape sequences (\xHH, \0nnn, \uHHHH)
+    expect(findProtectedPathHitInCommand("echo x > $'.env'", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("echo x >> $'\\x2eenv'", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("rm $'\\x2eenv'", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("rm $'\\056env'", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("rm $'\\u002eenv'", secretRules, "/repo")).not.toBeNull();
+    expect(detectGitWriteSubcommand("$'\\x67it' commit -m hi").isGitCommit).toBe(true);
+    expect(detectGitWriteSubcommand("$'git' $'commit' -m hi").isGitCommit).toBe(true);
+    expect(isShellMutatingCommand("$'\\x72m' foo.txt")).toBe(true);
+    // Bidirectional positive: read-only ANSI-C commands remain allowed
+    expect(isShellMutatingCommand("echo $'hello\\nworld'")).toBe(false);
+    expect(findProtectedPathHitInCommand("cat $'.env'", secretRules, "/repo")).toBeNull();
+
+    // P1-4: Bash 4.1+ named FD redirection prefix {fd}>/dev/null
+    expect(detectGitWriteSubcommand("{fd}>/dev/null git commit -m hi").isGitCommit).toBe(true);
+    expect(findProtectedPathHitInCommand("{fd}>/dev/null rm .env", secretRules, "/repo")).not.toBeNull();
+    expect(isShellMutatingCommand("{fd}>/dev/null rm foo.txt")).toBe(true);
+    // Bidirectional positive: named FD on read-only command stays read-only
+    expect(isShellMutatingCommand("{fd}>/dev/null git status")).toBe(false);
+
+    // P1-3: Interpreter value flags before -c/-e and versioned python3.X
+    for (const cmd of [
+      'python3 -W ignore -c "open(\'.env\',\'w\').write(\'x\')"',
+      'python3.11 -c "open(\'.env\',\'w\').write(\'x\')"',
+      'python3.12 -X utf8 -c "open(\'.env\',\'w\').write(\'x\')"',
+      'node -r fs -e "fs.writeFileSync(\'.env\',\'x\')"',
+      'node --require fs -e "fs.writeFileSync(\'.env\',\'x\')"',
+      'ruby -r fileutils -e "File.write(\'.env\',\'x\')"',
+      'perl -I lib -e "open F, \'>\', \'.env\'"',
+    ]) {
+      expect(isShellMutatingCommand(cmd), `expected mutating: ${cmd}`).toBe(true);
+      expect(findProtectedPathHitInCommand(cmd, secretRules, "/repo"), `expected protected hit: ${cmd}`).not.toBeNull();
+    }
+    // Bidirectional positive: interpreter info/read commands stay non-mutating
+    expect(isShellMutatingCommand("python3 --version")).toBe(false);
+    expect(isShellMutatingCommand("node -v")).toBe(false);
+
+    // P1-2: Mutating git subcommands and sed write/script forms
+    for (const cmd of [
+      "git clone https://example.com/repo.git",
+      "git init",
+      "git worktree add ../wt main",
+      "git update-ref HEAD HEAD~1",
+      "git gc",
+      "git prune",
+      "git notes add -m hi",
+      "git submodule update --init",
+      "git remote add origin https://example.com/a.git",
+      "git remote set-url origin https://example.com/b.git",
+      "sed -n '1w pwned.txt' README.md",
+      "sed -f /tmp/script.sed README.md",
+      "sed '/foo/w .env' README.md",
+      "sed '/foo/s/a/b/w .env' README.md",
+      "sed '1{w .env}' README.md",
+      "sed '1w.env' README.md",
+      "sed -e'1w .env' README.md",
+      "sed -e '1p' -ne '1w .env' README.md",
+      'sed -e "1e rm .env" README.md',
+      'sed "s/^/rm .env #/e" README.md',
+      "sed '/foo/e' README.md",
+      "sed 's/foo/[bar/w .env' README.md",
+      "sed 's/foo/[bar/e' README.md",
+      "sed 'y/a/[/; 1w .env' README.md",
+      "sed '1W .env' README.md",
+      "sed -l 80 '1w .env' README.md",
+      "sed --line-length 80 '1w .env' README.md",
+      "sed -l '1w .env' README.md",
+      "sed -I '' 's/a/b/' .env",
+      "sed -I.bak 's/a/b/' .env",
+      "sed -nl 80 '1w .env' README.md",
+      "sed -nl80 '1w .env' README.md",
+      "sed -il80 '1p' .env",
+      "sed 's[a[b[w .env' README.md",
+      "sed ':a; 1w .env' README.md",
+      "gawk --include=inplace '{print}' .env",
+      "awk --include=inplace '{print}' .env",
+    ]) {
+      expect(isShellMutatingCommand(cmd), `expected mutating: ${cmd}`).toBe(true);
+    }
+    expect(findProtectedPathHitInCommand("gawk --include=inplace '{print}' .env", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed '/foo/w .env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed '1w.env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed -e'1w.env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed -e'1w .env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand('sed -e "1e rm .env" README.md', secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand('sed "s/^/rm .env #/e" README.md', secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed 's/^/rm .env/e' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed 's/foo/[bar/w .env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed 'y/a/[/; 1w .env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed '1W .env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed -l 80 '1w .env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed -I '' 's/a/b/' .env", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed -nl 80 '1w .env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed 's[a[b[w .env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed ':a; 1w .env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed 's/a/echo ok/ew.env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed 's/a/echo ok/e; 1w.env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed 's/a/b/e; s/c/d/w.env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed -i '' '1w.env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed -I '' '1w.env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed -I .bak '1w.env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed -i .bak '1w.env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed -i '1w.env' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("sed $'1e touch \\x2eenv' README.md", secretRules, "/repo")).not.toBeNull();
+    expect(findProtectedPathHitInCommand("perl -e $'unlink q(\\x2eenv)'", secretRules, "/repo")).not.toBeNull();
+    expect(
+      findProtectedPathHitInCommand("sed 's/a/b/w /tmp/out\ns/c/d/w.env' README.md", secretRules, "/repo"),
+    ).not.toBeNull();
+    // Bidirectional positive: read-only git remote / sed print / awk print queries remain allowed
+    for (const roCmd of [
+      "git remote",
+      "git remote -v",
+      "git remote show origin",
+      "git remote get-url origin",
+      "sed -n '1,10p' README.md",
+      "sed 's/foo/bar/g' README.md",
+      "sed 's/foo/[bar]/g' README.md",
+      "sed 's[a[b[g' README.md",
+      "sed 'y/a/[/' README.md",
+      "sed -l 80 '1,5p' README.md",
+      "sed -nl 80 '1,5p' README.md",
+      "sed -e'i\\nhello' README.md",
+      "sed -e'I\\nhello' README.md",
+      "sed ':loop; N; $!b loop; s/foo/bar/g' README.md",
+      "sed -n '/error/p' README.md",
+      "sed 's/echo/write/g' README.md",
+      "sed -n '1,5{p;q}' README.md",
+      "sed -e '1,5p' -ne '/echo/p' README.md",
+      "sed 'y/ew/WE/' README.md",
+      "gawk '{print $1}' README.md",
+    ]) {
+      expect(isShellMutatingCommand(roCmd), `expected readonly: ${roCmd}`).toBe(false);
+    }
+  });
 });

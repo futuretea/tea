@@ -357,7 +357,13 @@ export class BgProcessManager {
 
     let added = false;
     for (const rawLine of parts) {
-      if (this.pushStreamLine(task, stream, rawLine)) added = true;
+      if (rawLine.length <= MAX_BG_PARTIAL_CHARS) {
+        if (this.pushStreamLine(task, stream, rawLine)) added = true;
+        continue;
+      }
+      for (let offset = 0; offset < rawLine.length; offset += MAX_BG_PARTIAL_CHARS) {
+        if (this.pushStreamLine(task, stream, rawLine.slice(offset, offset + MAX_BG_PARTIAL_CHARS))) added = true;
+      }
     }
     if (added) this.emit({ kind: "output", task: toPublicRecord(task) });
   }
@@ -373,7 +379,13 @@ export class BgProcessManager {
   }
 
   private appendRedactedLine(task: InternalBgTask, clean: string): void {
-    const bytes = Buffer.byteLength(clean, "utf8") + 1;
+    const maxLineBytes = MAX_BG_LOG_BYTES - 1;
+    let stored = clean;
+    let bytes = Buffer.byteLength(stored, "utf8") + 1;
+    if (bytes > MAX_BG_LOG_BYTES) {
+      stored = Buffer.from(stored, "utf8").subarray(0, maxLineBytes).toString("utf8");
+      bytes = Buffer.byteLength(stored, "utf8") + 1;
+    }
     if (task.logCount >= MAX_BG_LOG_LINES) {
       task.logBytes = Math.max(0, task.logBytes - task.logByteLens[task.logHead]!);
       task.logHead = (task.logHead + 1) % MAX_BG_LOG_LINES;
@@ -381,7 +393,7 @@ export class BgProcessManager {
       task.droppedLines += 1;
     }
     const writeIdx = (task.logHead + task.logCount) % MAX_BG_LOG_LINES;
-    task.logs[writeIdx] = clean;
+    task.logs[writeIdx] = stored;
     task.logByteLens[writeIdx] = bytes;
     task.logCount += 1;
     task.logBytes += bytes;

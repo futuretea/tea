@@ -16,9 +16,9 @@ import {
   resolveBundledToolCommandOverride,
   withBundledToolsPath,
 } from "../core/config/bundled-tools.js";
-import { resolveGateExecutionCwd } from "../core/gate-engine.js";
+import { resolveGateExecutionCwd, verifyGateTrust } from "../core/gate-engine.js";
 import { type SkillBudgetReport, resolveExternalMounts } from "../core/mounts.js";
-import { listTrustedProjects, verifyProjectTrust } from "../core/trust-ledger.js";
+import { listTrustedProjects } from "../core/trust-ledger.js";
 import { hasConfiguredAuthFile } from "./init.js";
 import { resolvePiExecutable } from "./pi-runner.js";
 
@@ -103,9 +103,6 @@ function buildGateReports(
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): DoctorReport["gates"] {
-  const projectTrustStatus = gates.some((g) => g.requiresTrust)
-    ? verifyProjectTrust(teaHome, cwd).status
-    : undefined;
   return gates.map((gate) => {
     const execCwd = resolveGateExecutionCwd(gate, cwd);
     return {
@@ -113,7 +110,7 @@ function buildGateReports(
       enabled: gate.enabled,
       onMissing: gate.onMissing,
       requiresTrust: gate.requiresTrust,
-      trustStatus: gate.requiresTrust ? projectTrustStatus : undefined,
+      trustStatus: gate.requiresTrust ? verifyGateTrust(teaHome, cwd, execCwd).status : undefined,
       binaryFound: probeBinaryOnPath(resolveBundledToolCommandOverride(gate.command[0] ?? "", env), execCwd, env),
     };
   });

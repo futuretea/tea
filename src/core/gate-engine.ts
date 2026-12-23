@@ -243,6 +243,13 @@ export function resolveGateExecutionCwd(gate: GateConfig, cwd: string): string {
   return resolveGateProjectRoot(startDir);
 }
 
+export function verifyGateTrust(teaHome: string, cwd: string, execCwd: string): TrustCheckResult {
+  const cwdCheck = verifyProjectTrust(teaHome, cwd);
+  const startDir = canonicalizeDirSafe(cwd) ?? resolve(cwd);
+  const sameDir = normalizeForPathCompare(execCwd) === normalizeForPathCompare(startDir);
+  return cwdCheck.status !== "trusted" || sameDir ? cwdCheck : verifyProjectTrust(teaHome, execCwd);
+}
+
 function preflightSingleGate(
   gate: GateConfig,
   ctx: GateRunContext,
@@ -250,13 +257,7 @@ function preflightSingleGate(
   start: number,
 ): GateRunResult | null {
   if (gate.requiresTrust) {
-    const cwdCheck = verifyProjectTrust(ctx.teaHome, ctx.cwd);
-    const startDir = canonicalizeDirSafe(ctx.cwd) ?? resolve(ctx.cwd);
-    const sameDir = normalizeForPathCompare(execCwd) === normalizeForPathCompare(startDir);
-    const trustCheck =
-      cwdCheck.status !== "trusted" || sameDir
-        ? cwdCheck
-        : verifyProjectTrust(ctx.teaHome, execCwd);
+    const trustCheck = verifyGateTrust(ctx.teaHome, ctx.cwd, execCwd);
     if (trustCheck.status !== "trusted") {
       return {
         gateId: gate.id,

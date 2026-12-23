@@ -9,12 +9,11 @@ import {
   type TeaEffectiveConfig, VALID_SUBAGENT_EFFORTS,
 } from "./config-schema.js";
 import { mergeAutoUpdateConfig } from "./config/auto-update.js";
-import { applyBundledPacks, mergeBundledExtensions, syncUserAgentsSkillsIsolation } from "./config/bundled-packs.js";
-import { syncDefaultTeaTheme } from "./config/bundled-themes.js";
-import { mergeDisplayLayer, syncThinkingSetting } from "./config/display-config.js";
+import { applyBundledPacks, mergeBundledExtensions } from "./config/bundled-packs.js";
+import { mergeDisplayLayer } from "./config/display-config.js";
 import { mergeModelsConfig } from "./config/model-groups.js";
+import { syncPiSettingsFile } from "./config/pi-settings-sync.js";
 import { mergePromptSuggestionConfig } from "./config/prompt-suggestion-config.js";
-import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicWx } from "./fs-atomic.js";
 
 export * from "./config-schema.js";
 
@@ -96,8 +95,9 @@ function normalizeGateEntry(raw: unknown, layer: SourceLayer): Partial<GateConfi
     if (argv.length > 0) out.command = argv;
   }
   if (Array.isArray(raw.triggers)) out.triggers = normalizeTriggers(raw.triggers, []);
-  if (typeof raw.timeoutMs === "number" && Number.isFinite(raw.timeoutMs) && raw.timeoutMs > 0) {
-    out.timeoutMs = Math.floor(raw.timeoutMs);
+  if (typeof raw.timeoutMs === "number" && Number.isFinite(raw.timeoutMs)) {
+    const floored = Math.floor(raw.timeoutMs);
+    if (floored >= 1) out.timeoutMs = floored;
   }
   if (typeof raw.enabled === "boolean") out.enabled = raw.enabled;
   if (raw.onMissing === "warn" || raw.onMissing === "block") out.onMissing = raw.onMissing;
@@ -421,6 +421,19 @@ function stripDisallowedProjectKeys(raw: Record<string, unknown>, warnings: stri
   }
 }
 
+function mergeProjectGateTimeout(
+  existing: GateConfig,
+  incomingTimeoutMs: number | undefined,
+  warnings: string[],
+): void {
+  if (incomingTimeoutMs === undefined) return;
+  if (existing.sourceLayer !== "project") {
+    warnings.push(`Security strip: project config cannot override timeoutMs for higher-trust gate "${existing.id}"`);
+    return;
+  }
+  existing.timeoutMs = Math.min(existing.timeoutMs, incomingTimeoutMs);
+}
+
 function mergeExistingProjectGate(
   existing: GateConfig,
   normalized: NonNullable<ReturnType<typeof normalizeGateEntry>>,
@@ -448,9 +461,7 @@ function mergeExistingProjectGate(
     existing.sourceLayer = "project";
     existing.requiresTrust = true;
   }
-  if (normalized.timeoutMs !== undefined) {
-    existing.timeoutMs = Math.min(existing.timeoutMs, normalized.timeoutMs);
-  }
+  mergeProjectGateTimeout(existing, normalized.timeoutMs, warnings);
 }
 
 function mergeProjectGates(effective: TeaEffectiveConfig, rawGates: unknown, warnings: string[]): void {
@@ -566,34 +577,5 @@ export async function syncGlobalPiSettings(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<SyncPiSettingsResult> {
   const { effective, warnings, explicitThinkingHide } = buildGlobalEffective(teaHome, env);
-  const settingsPath = join(teaHome, "settings.json");
-  createIfMissingAtomicWx(settingsPath, "{}\n");
-
-  const release = await acquireFileLockWithBackoff(settingsPath);
-  try {
-    // Keep critical section completely synchronous so Pi's synchronous FileSettingsStorage never starves.
-    let current: Record<string, unknown> = {};
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(settingsPath, "utf8"));
-      if (isRecord(parsed)) current = { ...parsed };
-    } catch {
-      warnings.push(`Resetting unreadable Pi settings file at ${settingsPath}`);
-    }
-
-    const syncedKeys: string[] = [];
-    for (const [key, value] of Object.entries(effective.piSettings)) {
-      if (!NON_EXECUTABLE_PI_KEY_SET.has(key)) continue;
-      current[key] = mergeSettingValue(current[key], value);
-      syncedKeys.push(key);
-    }
-
-    if (syncDefaultTeaTheme(current, Object.hasOwn(effective.piSettings, "theme"))) syncedKeys.push("theme");
-    if (current.radiusIntroShown === undefined) current.radiusIntroShown = true;
-    syncThinkingSetting(current, explicitThinkingHide, syncedKeys);
-    syncUserAgentsSkillsIsolation(current, Boolean(effective.mounts.ignoreUserAgentsSkills));
-    atomicWriteJsonFile(settingsPath, current);
-    return { settingsPath, syncedKeys, warnings };
-  } finally {
-    release();
-  }
+  return syncPiSettingsFile({ teaHome, effective, warnings, explicitThinkingHide });
 }

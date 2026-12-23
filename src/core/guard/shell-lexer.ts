@@ -11,6 +11,8 @@ interface SegmentScanState {
   escaped: boolean;
 }
 
+import { readQuotedPiece } from "./shell-ansi-c.js";
+
 export type ShellStep =
   | { kind: "segment"; text: string }
   | { kind: "subshell"; raw: string };
@@ -67,55 +69,47 @@ function advanceQuoteScanMeta(text: string, i: number, state: QuoteScanState): n
   return 0;
 }
 
-function readQuotedPiece(segment: string, start: number, quote: "'" | '"' | "$'"): { text: string; nextIdx: number } {
-  let out = "";
-  let j = start + (quote === "$'" ? 2 : 1);
-  while (j < segment.length && segment[j] !== (quote === "$'" ? "'" : quote)) {
-    if ((quote === '"' || quote === "$'") && segment[j] === "\\" && j + 1 < segment.length) {
-      const next = segment[j + 1] ?? "";
-      out += quote === "$'" || /["\\$`]/.test(next) ? next : `\\${next}`;
-      j += 2;
-      continue;
-    }
-    out += segment[j] ?? "";
-    j += 1;
-  }
-  const endQuote = quote === "$'" ? "'" : quote;
-  return { text: out, nextIdx: segment[j] === endQuote ? j + 1 : j };
-}
-
-function readRedirSubPiece(segment: string, j: number): { text: string; nextIdx: number } | null {
+function readRedirSubPiece(segment: string, j: number): { raw: string; decoded: string; nextIdx: number } | null {
   const ch = segment[j] ?? "";
   if (ch === "$" && segment[j + 1] === "'") {
     const piece = readQuotedPiece(segment, j, "$'");
-    return { text: segment.slice(j, piece.nextIdx), nextIdx: piece.nextIdx };
+    return { raw: segment.slice(j, piece.nextIdx), decoded: piece.text, nextIdx: piece.nextIdx };
   }
   if (ch === "$" && segment[j + 1] === "(") {
     const sub = consumeBalancedParenSubshell(segment, j, 2);
-    return { text: sub.raw, nextIdx: sub.end + 1 };
+    return { raw: sub.raw, decoded: sub.raw, nextIdx: sub.end + 1 };
   }
   if (ch === "`") {
     const sub = consumeBacktickSubshell(segment, j, false);
-    return sub ? { text: sub.raw, nextIdx: sub.end + 1 } : { text: segment.slice(j), nextIdx: segment.length };
+    const text = sub ? sub.raw : segment.slice(j);
+    return { raw: text, decoded: text, nextIdx: sub ? sub.end + 1 : segment.length };
   }
-  if (ch === "'" || ch === '"') return readQuotedPiece(segment, j, ch);
-  if (ch === "\\" && j + 1 < segment.length) return { text: segment[j + 1] ?? "", nextIdx: j + 2 };
+  if (ch === "'" || ch === '"') {
+    const piece = readQuotedPiece(segment, j, ch);
+    return { raw: piece.text, decoded: piece.text, nextIdx: piece.nextIdx };
+  }
+  if (ch === "\\" && j + 1 < segment.length) {
+    const text = segment[j + 1] ?? "";
+    return { raw: text, decoded: text, nextIdx: j + 2 };
+  }
   return null;
 }
 
-function readRedirToken(segment: string, start: number): { target: string; nextIdx: number } {
+function readRedirToken(segment: string, start: number): { target: string; decodedTarget?: string; nextIdx: number } {
   let j = start;
   while (j < segment.length && (segment[j] === " " || segment[j] === "\t")) j += 1;
-  let out = "";
+  let raw = "";
+  let decoded = "";
   while (j < segment.length) {
     const piece = readRedirSubPiece(segment, j);
-    if (piece) { out += piece.text; j = piece.nextIdx; continue; }
+    if (piece) { raw += piece.raw; decoded += piece.decoded; j = piece.nextIdx; continue; }
     const ch = segment[j] ?? "";
     if (/[\s;&|<>()]/.test(ch)) break;
-    out += ch;
+    raw += ch;
+    decoded += ch;
     j += 1;
   }
-  return { target: out, nextIdx: j };
+  return { target: raw, ...(decoded && decoded !== raw ? { decodedTarget: decoded } : {}), nextIdx: j };
 }
 
 function consumeRedirOperator(segment: string, gtIndex: number): number | null {
@@ -170,6 +164,13 @@ function findMatchingArithmeticEnd(text: string, start: number): number {
   return text.length - 1;
 }
 
+function appendRedirTarget(targets: string[], scannable: string, afterOp: number): number {
+  const { target, decodedTarget, nextIdx } = readRedirToken(scannable, afterOp);
+  targets.push(target || "<unresolved-redirection>");
+  if (decodedTarget) targets.push(decodedTarget);
+  return nextIdx;
+}
+
 export function extractRedirectionTargets(segment: string): string[] {
   if (!segment.includes(">")) return [];
   const scannable = stripLeadingDoubleBracketBody(segment);
@@ -189,9 +190,7 @@ export function extractRedirectionTargets(segment: string): string[] {
 
     const afterOp = consumeRedirOperator(scannable, i);
     if (afterOp === null) { i += 1; continue; }
-    const { target, nextIdx } = readRedirToken(scannable, afterOp);
-    targets.push(target || "<unresolved-redirection>");
-    i = Math.max(i, nextIdx - 1);
+    i = Math.max(i, appendRedirTarget(targets, scannable, afterOp) - 1);
   }
   return targets;
 }
@@ -494,11 +493,11 @@ function isUnquotedRedirBoundary(segment: string, i: number): boolean {
   return false;
 }
 
-const UNQUOTED_REDIR_OP_RE = /(?:\d+)?(?:<<-|<<<|<<|&>>|&>|>>|>\||>&|<&|<>|[<>])/y;
+const UNQUOTED_REDIR_OP_RE = /(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:<<-|<<<|<<|&>>|&>|>>|>\||>&|<&|<>|[<>])/y;
 
 function matchUnquotedRedirOp(segment: string, i: number): number {
   const ch = segment.charCodeAt(i);
-  if (ch !== 60 && ch !== 62 && ch !== 38 && (ch < 48 || ch > 57)) return 0;
+  if (ch !== 60 && ch !== 62 && ch !== 38 && ch !== 123 && (ch < 48 || ch > 57)) return 0;
   UNQUOTED_REDIR_OP_RE.lastIndex = i;
   const op = UNQUOTED_REDIR_OP_RE.exec(segment)?.[0];
   if (!op || ((op === "<" || op === ">") && segment[i + op.length] === "(")) return 0;
@@ -590,6 +589,7 @@ export function collectWriterPathCandidates(segment: string): string[] {
     if (!token) continue;
     addWithEqSplit(token);
     extractInlineQuotedStrings(token, out);
+    for (const piece of token.match(/[^\s"'`(),;]+/g) ?? []) addWithEqSplit(piece);
   }
   for (const raw of segment.match(/[^\s"'`(),;]+/g) ?? []) {
     addWithEqSplit(raw);

@@ -243,4 +243,37 @@ describe("BgProcessManager", () => {
     ]);
     expect(manager.getLogs(task.id, MAX_BG_LOG_LINES + 50)?.lines).toEqual(all?.lines);
   });
+
+  it("enforces MAX_BG_LOG_BYTES and 16 KiB chunking even on large newline-terminated single lines (P1-10)", async () => {
+    const cwd = makeTempDir("tea-bg-huge-line-");
+    const manager = createManager();
+    // Emit a single 60 KiB newline-terminated line in one write (stays in `parts` without hitting `remainder`)
+    const task = manager.start({
+      command: `${JSON.stringify(process.execPath)} -e "process.stdout.write('Z'.repeat(60000) + '\\n');"`,
+      cwd,
+    });
+    await waitFor(() => manager.get(task.id)?.status === "exited");
+    const logs = manager.getLogs(task.id);
+    expect(logs).not.toBeNull();
+    // Every stored line must be chunked to <= 16 KiB so a single huge line cannot bypass MAX_BG_LOG_BYTES
+    expect(logs!.lines.every((l) => Buffer.byteLength(l, "utf8") <= 16 * 1024)).toBe(true);
+    expect(logs!.lines.length).toBeGreaterThanOrEqual(4);
+    const retainedBytes = logs!.lines.reduce((sum, l) => sum + Buffer.byteLength(l, "utf8") + 1, 0);
+    expect(retainedBytes).toBeLessThanOrEqual(MAX_BG_LOG_BYTES);
+
+    // Direct large chunk (> MAX_BG_LOG_BYTES with trailing newline) must never exceed MAX_BG_LOG_BYTES even when it is the only line
+    const directTask = manager.start({
+      command: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 200)"`,
+      cwd,
+    });
+    (manager as unknown as { appendLogChunk: (t: unknown, s: "stdout", c: string) => void }).appendLogChunk(
+      (manager as unknown as { tasks: Map<string, unknown> }).tasks.get(directTask.id),
+      "stdout",
+      `${"Q".repeat(MAX_BG_LOG_BYTES + 64 * 1024)}\n`,
+    );
+    const directLogs = manager.getLogs(directTask.id);
+    const directBytes = directLogs!.lines.reduce((sum, l) => sum + Buffer.byteLength(l, "utf8") + 1, 0);
+    expect(directBytes).toBeLessThanOrEqual(MAX_BG_LOG_BYTES);
+    manager.stop(directTask.id);
+  });
 });

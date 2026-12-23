@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { formatModelRef } from "../../core/agent-cards.js";
+import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import {
   type SubagentLiveProgress,
   type SubagentRunHistoryStore,
@@ -17,6 +18,8 @@ import type { ActiveSubagentWidgetEntry } from "../../core/subagent-render.js";
 import { makeCachedLinesComponent, renderSubagentResultLines } from "../../core/subagent-render.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { type SessionModelRuntimeCache, recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
+import { readSessionPlanState } from "../plan/plan-state.js";
+import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import {
   createSingleActivityUpdater,
   formatSubagentOutput,
@@ -88,6 +91,26 @@ export function registerBackgroundSubagentRenderer(pi: ExtensionAPI): void {
       ),
     );
   });
+}
+
+function createBackgroundLivePolicyResolver(
+  agentDir: string,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+): NonNullable<SubagentRequest["resolvePolicy"]> {
+  return () => {
+    const { effective } = resolveEffectiveConfigCached(agentDir, ctx.cwd, env);
+    const planPhase = effective.bundledExtensions.plan !== false ? readSessionPlanState(ctx).phase : "idle";
+    return {
+      guardrails: effective.guardrails,
+      readonlyModeEnabled: true,
+      planMode:
+        planPhase === "planning" || planPhase === "reviewing"
+          ? { active: true, allowPlanFileWrite: false, teaHome: agentDir }
+          : undefined,
+      activeWorkflowRunPaths: readSessionActiveWorkflowRunPaths(ctx),
+    };
+  };
 }
 
 export class BackgroundSubagentManager {
@@ -208,6 +231,7 @@ export class BackgroundSubagentManager {
     resumeSessionId?: string;
     ctx: ExtensionContext;
     pi: ExtensionAPI;
+    env?: NodeJS.ProcessEnv;
     historyStore: SubagentRunHistoryStore;
     runtimeCache: SessionModelRuntimeCache;
   }): BackgroundLaunchResult | { readonly ok: false; readonly errorText: string } {
@@ -250,11 +274,14 @@ export class BackgroundSubagentManager {
     this.onChange?.();
 
     const onActivity = this.buildActivityHandler(entry, widgetKey, startEpoch, args.ctx);
+    const resolvePolicy =
+      args.request.resolvePolicy ??
+      createBackgroundLivePolicyResolver(args.request.agentDir, args.ctx, args.env ?? process.env);
     void this.runInBackground({
       entry,
       widgetKey,
       startEpoch,
-      request: { ...args.request, capability, readonlyModeEnabled: true, signal: controller.signal, onActivity },
+      request: { ...args.request, capability, readonlyModeEnabled: true, resolvePolicy, signal: controller.signal, onActivity },
       skipped: args.skipped,
       resumedId: args.resumedId,
       resumeMessages: args.resumeMessages,

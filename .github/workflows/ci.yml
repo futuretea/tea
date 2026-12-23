@@ -36,10 +36,11 @@ jobs:
       - name: Run unit, integration, and self-check tests
         run: pnpm test && pnpm run self-check
 
-      - name: Verify package tarball and leak guard
+      - name: Verify architecture, package tarball, and leak guard
         run: |
           set -euo pipefail
-          npm pack --dry-run
+          pnpm exec tea-guard check --format agent --all --scope "src/**" --scope "tests/**" --scope "scripts/**"
+          node scripts/verify-release.mjs --tarball-only
           git ls-files -z | xargs -0 node scripts/pre-commit-leak-guard.mjs --files
 
       - name: Run gitleaks secret scan

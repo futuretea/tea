@@ -8,6 +8,7 @@ import { BUILTIN_WORKFLOW_TEMPLATES } from "../../src/core/workflow/builtin-temp
 import { readWorkflowRunSnapshot } from "../../src/core/workflow/run-snapshot.js";
 import { runTwlCommandSync } from "../../src/core/workflow/twl-cli.js";
 import { registerGuardGateExtension } from "../../src/extensions/guard-gate-ext.js";
+import { ForegroundSubagentTracker } from "../../src/extensions/subagent/foreground-tracker.js";
 import { type WorkflowObserverController, WORKFLOW_ACTIVE_RUN_ENTRY_TYPE } from "../../src/extensions/workflow/active-run-state.js";
 import { dispatchWorkflowSlashCommand } from "../../src/extensions/workflow/workflow-commands.js";
 import { registerWorkflowObserverExtension } from "../../src/extensions/workflow/workflow-observer-ext.js";
@@ -782,5 +783,111 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
     for (const bad of ["\x1b", "\x07", "\x9b", bidi, "\n", "\r"]) {
       expect(cancelNote).not.toContain(bad);
     }
+  });
+
+  it("aborts in-flight workflow_step(dispatch_delegated) and skips stale usage/refresh when foregroundTracker resets session (P1-9)", async () => {
+    const repo = makeTempDir("tea-wf-scope-repo-");
+    mkdirSync(join(repo, "docs"), { recursive: true });
+    writeFileSync(join(repo, "docs", "draft.md"), "# Draft\n", "utf8");
+    const teaHome = makeTempDir("tea-wf-scope-home-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const { runtime, model } = await createOfflineRuntime(teaHome);
+
+    let usageRecorded = 0;
+    let refreshAfterDispatch = 0;
+    let streamStartedResolve: (() => void) | undefined;
+    const streamStarted = new Promise<void>((r) => { streamStartedResolve = r; });
+    let observedAbort = false;
+    const streamFn = (_m: unknown, _ctx: unknown, opts?: { signal?: AbortSignal }) => {
+      streamStartedResolve?.();
+      return {
+        async *[Symbol.asyncIterator]() {
+          await new Promise<void>((resolve) => {
+            if (opts?.signal?.aborted) { observedAbort = true; resolve(); return; }
+            opts?.signal?.addEventListener("abort", () => { observedAbort = true; resolve(); }, { once: true });
+            setTimeout(resolve, 400);
+          });
+          const msg = {
+            role: "assistant",
+            content: [{ type: "text", text: observedAbort ? "" : "late-stale-reply" }],
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: observedAbort ? "aborted" : "stop",
+            timestamp: Date.now(),
+          };
+          yield { type: "done", reason: observedAbort ? "aborted" : "stop", message: msg };
+        },
+      };
+    };
+
+    const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }>; details: Record<string, unknown>; isError?: boolean }> }>();
+    const entries: unknown[] = [];
+    let trackedPath: string | null = null;
+    let countingRefresh = false;
+    const observer: WorkflowObserverController = {
+      getTrackedPath: () => trackedPath,
+      pinRun: (_c, p) => {
+        trackedPath = p;
+        entries.push({ type: "custom", customType: WORKFLOW_ACTIVE_RUN_ENTRY_TYPE, data: { runPath: p } });
+        return readWorkflowRunSnapshot(p);
+      },
+      detachRun: () => { trackedPath = null; },
+      refreshRun: () => {
+        if (countingRefresh) refreshAfterDispatch += 1;
+        return trackedPath ? readWorkflowRunSnapshot(trackedPath) : null;
+      },
+      syncFromBranchBash: () => false,
+      isEnabled: () => true,
+      clearUi: () => {},
+    };
+    const pi = {
+      on() {},
+      registerCommand() {},
+      registerTool(def: { name: string; execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }>; details: Record<string, unknown>; isError?: boolean }> }) {
+        tools.set(def.name, def);
+      },
+      registerMessageRenderer() {},
+      appendEntry(customType: string, data: unknown) { entries.push({ type: "custom", customType, data }); },
+      appendUsage() { usageRecorded += 1; },
+      sendUserMessage() {},
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+    const tracker = new ForegroundSubagentTracker();
+    registerWorkflowTools(pi, observer, env, { streamFn, modelRuntime: runtime }, tracker);
+
+    const ctx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      model,
+      sessionManager: { getBranch: () => entries, getEntries: () => entries, getSessionId: () => "s1", getLeafId: () => null },
+      ui: { notify() {}, setStatus() {}, setWidget() {}, setWorkingMessage() {}, confirm: async () => true, select: async () => undefined, input: async () => undefined },
+    } as unknown as ExtensionContext;
+
+    await dispatchWorkflowSlashCommand(pi, 'run review-cycle scope=docs goal="Scope test"', ctx, observer, env);
+    const runPath = trackedPath!;
+    const snap = readWorkflowRunSnapshot(runPath)!;
+    const manifestRel = `${snap.runsDir}/${snap.workflowId}/${snap.runId}/files.json`;
+    writeFileSync(join(repo, manifestRel), JSON.stringify(["docs/draft.md"]), "utf8");
+    const wfStep = tools.get("workflow_step")!;
+    expect((await wfStep.execute("t1", { action: "complete", outcome: "ok", outputs: { files: manifestRel } }, undefined, undefined, ctx)).isError).toBeUndefined();
+
+    const dispatchPromise = wfStep.execute(
+      "t2",
+      { action: "dispatch_delegated", agent: "code-reviewer", prompt: "Review draft" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await streamStarted;
+    countingRefresh = true;
+    tracker.resetSession();
+    await dispatchPromise;
+
+    expect(observedAbort).toBe(true);
+    expect(usageRecorded).toBe(0);
+    expect(refreshAfterDispatch).toBe(0);
   });
 });

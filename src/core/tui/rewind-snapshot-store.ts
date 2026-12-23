@@ -14,7 +14,7 @@ import { isVerifiedTwlRunStatePath } from "../workflow/run-guard.js";
 import {
   createSnapshotPathCanonicalizer,
   persistShadowIndexCache,
-  stageSafeFilesWithIndexCache,
+  stageAndWriteTreeWithIndexCache,
   syncShadowExcludeFile,
 } from "./rewind-index-cache.js";
 
@@ -299,7 +299,7 @@ export async function captureRewindSnapshot(params: {
       }),
       readHeadCommit(params.repoRoot, env, timeoutMs),
     ]);
-    const unchangedSeededMtimeMs = await stageSafeFilesWithIndexCache({
+    const { treeHash, unchangedSeededMtimeMs } = await stageAndWriteTreeWithIndexCache({
       shadowDir,
       repoRoot: params.repoRoot,
       indexPath,
@@ -310,8 +310,6 @@ export async function captureRewindSnapshot(params: {
       runGitWithStdin,
       cleanupTempIndex,
     });
-    const { stdout: treeOut } = await runGit(["--git-dir", shadowDir, "write-tree"], { env: gitEnv, timeoutMs });
-    const treeHash = treeOut.trim();
     if (!isValidGitHash(treeHash)) {
       throw new Error(`Invalid rewind tree hash: ${treeHash || "(empty)"}`);
     }

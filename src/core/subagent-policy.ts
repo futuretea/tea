@@ -43,30 +43,12 @@ import {
 } from "./subagent/subagent-isolation.js";
 
 export {
-  DEFAULT_SUBAGENT_MAX_TURNS,
-  DEFAULT_SUBAGENT_TIMEOUT_MS,
-  HARD_MAX_SUBAGENT_TIMEOUT_MS,
-  HARD_MAX_SUBAGENT_TURNS,
-  READONLY_SUBAGENT_EXCLUDED_TOOLS,
-  READONLY_SUBAGENT_TOOLS,
-  SHELL_SUBAGENT_TOOLS,
-  SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
-  type SubagentActivityEvent,
-  SubagentActivityLog,
-  type SubagentBudget,
-  type SubagentLiveProgress,
-  type SubagentStepRecord,
-  type SubagentUsageTotals,
-  WRITE_SUBAGENT_TOOLS,
-  clampEphemeralCacheRetention,
-  createSubagentIsolationSettings,
-  formatSubagentActivity,
-  isReadonlyToolAllowed,
-  isTurnBudgetReached,
-  resolveSubagentBudget,
-  resolveSubagentTools,
-  shouldEmitFinalTurnNotice,
-  summarizeSubagentToolInput,
+  DEFAULT_SUBAGENT_MAX_TURNS, DEFAULT_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TURNS,
+  READONLY_SUBAGENT_EXCLUDED_TOOLS, READONLY_SUBAGENT_TOOLS, SHELL_SUBAGENT_TOOLS, SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
+  type SubagentActivityEvent, SubagentActivityLog, type SubagentBudget, type SubagentLiveProgress,
+  type SubagentStepRecord, type SubagentUsageTotals, WRITE_SUBAGENT_TOOLS, clampEphemeralCacheRetention,
+  createSubagentIsolationSettings, formatSubagentActivity, isReadonlyToolAllowed, isTurnBudgetReached,
+  resolveSubagentBudget, resolveSubagentTools, shouldEmitFinalTurnNotice, summarizeSubagentToolInput,
 };
 
 export type SubagentEffortPolicy =
@@ -87,6 +69,13 @@ export interface SubagentSessionInspection {
   thinkingLevel?: string;
 }
 
+export interface SubagentLivePolicy {
+  guardrails?: GuardrailsConfig;
+  readonlyModeEnabled?: boolean;
+  planMode?: PlanModeGuardState;
+  activeWorkflowRunPaths?: readonly string[];
+}
+
 export interface SubagentRequest {
   prompt: string;
   cwd: string;
@@ -99,6 +88,8 @@ export interface SubagentRequest {
   readonlyModeEnabled?: boolean;
   planMode?: PlanModeGuardState;
   activeWorkflowRunPaths?: readonly string[];
+  /** Optional dynamic policy callback re-evaluated on every tool call (used by long-lived background subagents). */
+  resolvePolicy?: () => SubagentLivePolicy;
   maxTurns?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -185,6 +176,21 @@ interface SubagentRunTracker {
   activityLog: SubagentActivityLog;
 }
 
+function resolveEffectiveSubagentPolicy(
+  request: SubagentRequest,
+  capability: SubagentCapability,
+  fallbackGuardrails: GuardrailsConfig,
+) {
+  const live = request.resolvePolicy?.();
+  return {
+    guardrails: live?.guardrails ?? fallbackGuardrails,
+    readonlyModeEnabled:
+      capability === "readonly-shell" || (live?.readonlyModeEnabled ?? request.readonlyModeEnabled ?? false),
+    activeWorkflowRunPaths: live?.activeWorkflowRunPaths ?? request.activeWorkflowRunPaths,
+    planMode: live && "planMode" in live ? live.planMode : request.planMode,
+  };
+}
+
 function evaluateSubagentToolBlock(
   toolName: string,
   rawInput: unknown,
@@ -199,15 +205,15 @@ function evaluateSubagentToolBlock(
   if (capability === "readonly") return null;
 
   const input = (rawInput ?? {}) as Record<string, unknown>;
-  const effectiveReadonly = capability === "readonly-shell" || (request.readonlyModeEnabled ?? false);
+  const policy = resolveEffectiveSubagentPolicy(request, capability, effectiveGuardrails);
   const decision = evaluateToolCallGuardrail(
     { toolName, input, cwd: request.cwd },
-    effectiveGuardrails,
+    policy.guardrails,
     {
-      readonlyModeEnabled: effectiveReadonly,
+      readonlyModeEnabled: policy.readonlyModeEnabled,
       gitWriteAuthorizedOnce: false,
-      activeWorkflowRunPaths: request.activeWorkflowRunPaths,
-      planMode: request.planMode,
+      activeWorkflowRunPaths: policy.activeWorkflowRunPaths,
+      planMode: policy.planMode,
     },
   );
   if (decision.action === "block") return decision.reason;

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { TEA_GUARD_PACK_FILES } from "./tea-guard-pack.mjs";
 
 const GUARD_TARBALL_FILES = TEA_GUARD_PACK_FILES.map((path) => `packs/tea-guard/${path}`);
@@ -99,11 +101,17 @@ function runLeakGuardTrackedFiles() {
 
 function runOptionalTeaGuard() {
   process.stdout.write("\n==> tea-guard architecture & complexity gate\n");
-  const probe = spawnSync("tea-guard", ["check", "--format", "agent", "--all", "--scope", "src/**", "--scope", "tests/**", "--scope", "scripts/**"], {
+  const localBin = resolve(process.cwd(), "node_modules", ".bin", process.platform === "win32" ? "tea-guard.cmd" : "tea-guard");
+  const teaGuardCmd = existsSync(localBin) ? localBin : "tea-guard";
+  const probe = spawnSync(teaGuardCmd, ["check", "--format", "agent", "--all", "--scope", "src/**", "--scope", "tests/**", "--scope", "scripts/**"], {
     stdio: "inherit",
     shell: false,
   });
   if (probe.error && probe.error.code === "ENOENT") {
+    if (process.env.CI) {
+      process.stderr.write("[verify-release] error: tea-guard CLI not found in CI environment.\n");
+      process.exit(1);
+    }
     process.stderr.write("[verify-release] warning: tea-guard CLI not installed; skipping local architecture check.\n");
     return;
   }
@@ -111,6 +119,11 @@ function runOptionalTeaGuard() {
     process.stderr.write(`[verify-release] tea-guard check failed with exit code ${probe.status ?? 1}\n`);
     process.exit(probe.status ?? 1);
   }
+}
+
+if (process.argv.includes("--tarball-only")) {
+  checkTarballManifest();
+  process.exit(0);
 }
 
 runStep("build", "pnpm", ["build"]);

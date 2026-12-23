@@ -370,18 +370,17 @@ async function handleDispatchDelegated(
   if (!params.prompt?.trim()) {
     return textResult("[workflow_step] dispatch_delegated requires a non-empty prompt.", { mutated: false }, true);
   }
-  const bound = await prepareAndBindDelegatedAttempt(
-    { ...params, prompt: params.prompt },
-    runPath,
-    snap,
-    repoRoot,
-    ctx,
-    env,
-    observer,
-    signal,
-  );
-  if (!bound.ok) return textResult(`[workflow_step] ${bound.error}`, { mutated: false }, true);
-  observer.refreshRun(ctx, { notifyOnTerminal: false, force: true });
+  const scope = foregroundTracker?.createScopedSignal(signal);
+  const effectiveSignal = scope?.signal ?? signal;
+  let bound;
+  try {
+    bound = await prepareAndBindDelegatedAttempt({ ...params, prompt: params.prompt }, runPath, snap, repoRoot, ctx, env, observer, effectiveSignal);
+  } catch (err) {
+    scope?.dispose();
+    throw err;
+  }
+  if (!bound.ok) { scope?.dispose(); return textResult(`[workflow_step] ${bound.error}`, { mutated: false }, true); }
+  if (scope?.isCurrent() ?? true) observer.refreshRun(ctx, { notifyOnTerminal: false, force: true });
 
   const { attempt, request, executionBody, teaHome } = bound;
   const modelRuntime = overrides?.modelRuntime ?? (await runtimeCache.get(teaHome).catch(() => undefined));
@@ -390,6 +389,7 @@ async function handleDispatchDelegated(
   try {
     subResult = await runSubagent({
       ...request,
+      signal: effectiveSignal,
       prompt: buildDelegatedPrompt(params.prompt, attempt.readonly, attempt.writeScope),
       activeWorkflowRunPaths: Array.from(new Set([...(request.activeWorkflowRunPaths ?? []), runPath])),
       modelRuntime,
@@ -397,10 +397,13 @@ async function handleDispatchDelegated(
       ...(overrides?.streamFn ? { streamFn: overrides.streamFn } : {}),
     });
   } finally {
+    scope?.dispose();
     tracked?.handle.finish();
   }
-  recordSubagentUsage(pi, subResult, "subagent");
-  observer.refreshRun(ctx, { notifyOnTerminal: false, force: true });
+  if (scope?.isCurrent() ?? true) {
+    recordSubagentUsage(pi, subResult, "subagent");
+    observer.refreshRun(ctx, { notifyOnTerminal: false, force: true });
+  }
 
   const outputText = [
     `Delegated attempt ${attempt.attemptId} (${attempt.nodeId}) bound to ${executionBody} -> ${subResult.status}`,

@@ -2,18 +2,19 @@ import { basename, isAbsolute, resolve } from "node:path";
 import {
   type ShellStep,
   cleanCandidateToken,
-  collectWriterPathCandidates,
+  collectWriterPathCandidates as collectBaseWriterPathCandidates,
   extractRedirectionTargets,
   splitShellSegments,
   splitShellSteps,
   tokenizeSegment,
 } from "./shell-lexer.js";
+import { extractSedWriterTargets, isSedCommandMutating } from "./shell-sed.js";
 
 export {
   type ShellStep,
   cleanCandidateToken,
-  collectWriterPathCandidates,
   extractRedirectionTargets,
+  isSedCommandMutating,
   splitShellSegments,
   splitShellSteps,
   tokenizeSegment,
@@ -75,8 +76,8 @@ const SUBPROCESS_WRAPPER_BINS = new Set(["env", "sudo", "exec", "nohup", "nice",
 
 function skipLeadingRedirToken(tokens: string[], idx: number): number {
   const tok = tokens[idx] ?? "";
-  if (/^(?:\d+)?(?:>>?|>\||<|<>|&>>?|>&|<&)$/.test(tok)) return idx + 2;
-  if (/^(?:\d+)?(?:>>?|>\||<|&>>?|>&|<&).+/.test(tok)) return idx + 1;
+  if (/^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:>>?|>\||<|<>|&>>?|>&|<&)$/.test(tok)) return idx + 2;
+  if (/^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:>>?|>\||<|&>>?|>&|<&).+/.test(tok)) return idx + 1;
   return idx;
 }
 
@@ -403,4 +404,12 @@ export function applyCdSegment(
   const resolved = resolveChdirValue(target, currentCwd);
   if (head.bin === "pushd" && dirStack) dirStack.push(currentCwd);
   return resolved;
+}
+
+export function collectWriterPathCandidates(segment: string): string[] {
+  const base = collectBaseWriterPathCandidates(segment);
+  const head = parseCommandHead(segment);
+  if (head?.bin !== "sed") return base;
+  const targets = extractSedWriterTargets(head.args);
+  return targets.length > 0 ? Array.from(new Set([...base, ...targets])) : base;
 }

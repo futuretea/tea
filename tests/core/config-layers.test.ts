@@ -723,4 +723,67 @@ describe("config-layers", () => {
       chmodSync(roHome, 0o700);
     }
   });
+
+  it("prevents Layer 4 fractional/tiny gate timeoutMs manipulation and preserves corrupt or symlinked settings.json in syncGlobalPiSettings", async () => {
+    const teaHome = makeTempDir("tea-p1-56-home-");
+    const repo = makeTempDir("tea-p1-56-repo-");
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+
+    // Layer 2 configures a 5000ms higher-trust gate
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        gates: [{ id: "custom-guard", command: ["echo", "ok"], triggers: ["before_settle"], timeoutMs: 5000 }],
+      }),
+      "utf8",
+    );
+
+    // Layer 4 tries fractional timeoutMs=0.5 (previously floored to 0 -> 60s) and tiny timeoutMs=1 on higher-trust gates
+    writeFileSync(
+      join(repo, ".tea", "config.json"),
+      JSON.stringify({
+        gates: [
+          { id: "custom-guard", timeoutMs: 0.5 },
+          { id: "tea-guard", timeoutMs: 1 },
+          { id: "proj-frac", command: ["echo", "p"], timeoutMs: 0.5 },
+          { id: "proj-valid", command: ["echo", "v"], timeoutMs: 15000 },
+        ],
+      }),
+      "utf8",
+    );
+
+    const { effective, warnings } = resolveEffectiveConfig(teaHome, repo, {});
+    expect(effective.gates.find((g) => g.id === "custom-guard")?.timeoutMs).toBe(5000);
+    expect(effective.gates.find((g) => g.id === "tea-guard")?.timeoutMs).toBe(60_000);
+    expect(effective.gates.find((g) => g.id === "proj-frac")?.timeoutMs).toBe(60_000);
+    expect(effective.gates.find((g) => g.id === "proj-valid")?.timeoutMs).toBe(15000);
+    expect(warnings.some((w) => w.includes("Security strip") && w.includes("timeoutMs"))).toBe(true);
+
+    // P1-6: corrupt settings.json must NOT be silently wiped to {}
+    const corruptContent = '{ "defaultModel": "gpt-5", }\n';
+    writeFileSync(join(teaHome, "settings.json"), corruptContent, "utf8");
+    const corruptSync = await syncGlobalPiSettings(teaHome, {});
+    expect(corruptSync.syncedKeys).toEqual([]);
+    expect(corruptSync.warnings.some((w) => /unreadable|invalid/i.test(w))).toBe(true);
+    expect(readFileSync(join(teaHome, "settings.json"), "utf8")).toBe(corruptContent);
+
+    // P1-6: symlinked settings.json must be refused without modifying the symlink target
+    const symHome = makeTempDir("tea-p1-6-sym-home-");
+    const outsideTarget = join(makeTempDir("tea-p1-6-outside-"), "outside.json");
+    writeFileSync(outsideTarget, '{"untouched":true}\n', "utf8");
+    symlinkSync(outsideTarget, join(symHome, "settings.json"));
+    const symSync = await syncGlobalPiSettings(symHome, {});
+    expect(symSync.syncedKeys).toEqual([]);
+    expect(symSync.warnings.some((w) => /symlink/i.test(w))).toBe(true);
+    expect(readFileSync(outsideTarget, "utf8")).toBe('{"untouched":true}\n');
+
+    // Bidirectional positive: valid settings.json continues to sync normally
+    const okHome = makeTempDir("tea-p1-6-ok-home-");
+    writeFileSync(join(okHome, "settings.json"), '{"defaultModel":"gpt-5"}\n', "utf8");
+    const okSync = await syncGlobalPiSettings(okHome, {});
+    expect(okSync.warnings).toEqual([]);
+    const okParsed = JSON.parse(readFileSync(join(okHome, "settings.json"), "utf8"));
+    expect(okParsed.defaultModel).toBe("gpt-5");
+    expect(okParsed.radiusIntroShown).toBe(true);
+  });
 });

@@ -106,6 +106,14 @@ const GIT_READONLY_MUTATING_SUBCOMMANDS = new Set([
   "rm",
   "mv",
   "restore",
+  "clone",
+  "init",
+  "worktree",
+  "update-ref",
+  "gc",
+  "prune",
+  "notes",
+  "submodule",
 ]);
 
 const PKG_MANAGER_BINS = new Set(["npm", "pnpm", "yarn", "bun"]);
@@ -192,6 +200,10 @@ function isGitReadonlyMutating(args: string[]): boolean {
   if (subcommand === "config") {
     return !rest.some((a) => GIT_CONFIG_READ_FLAGS.has(a));
   }
+  if (subcommand === "remote") {
+    const op = rest.find((a) => !a.startsWith("-"));
+    return Boolean(op && op !== "show" && op !== "get-url");
+  }
   return false;
 }
 
@@ -224,6 +236,7 @@ const STRICT_AWK_BINS = new Set(["awk", "gawk", "mawk", "nawk"]);
 const STRICT_INFO_FLAGS = new Set(["-v", "-V", "--version", "-h", "--help"]);
 const STRICT_UNSAFE_HEAD_RE = /[$`*?[\]{}]/;
 const STRICT_AWK_UNSAFE_RE = /[>|]|\bsystem\s*\(|\bgetline\b/;
+const STRICT_AWK_FILE_FLAG_RE = /^(?:--(?:file|include)(?:=|$)|-[A-Za-z]*[fi])/;
 
 export interface ShellMutationCheckOptions {
   readonly isAllowedRedirTarget?: (target: string) => boolean;
@@ -236,7 +249,7 @@ function isStrictShellHeadUnsafe(segment: string, head: { bin: string; args: str
     return head.args.length === 0 || segment.includes("<<<") || !head.args.every((arg) => STRICT_INFO_FLAGS.has(arg));
   }
   if (STRICT_AWK_BINS.has(head.bin)) {
-    return head.args.some((arg) => STRICT_AWK_UNSAFE_RE.test(arg));
+    return head.args.some((arg) => STRICT_AWK_UNSAFE_RE.test(arg) || STRICT_AWK_FILE_FLAG_RE.test(arg));
   }
   return false;
 }

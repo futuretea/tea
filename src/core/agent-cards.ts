@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import type { MountsConfig, SubagentCapability, SubagentEffort, SubagentsConfig } from "./config-layers.js";
 import { evaluateSkillTier, expandMountPacks, resolveExternalMounts } from "./mounts.js";
@@ -229,6 +229,11 @@ function buildMountedSkillIndex(mounts: ReturnType<typeof resolveExternalMounts>
   return { allowedByName, disabledNames };
 }
 
+function inferCanonicalSkillName(canonicalPath: string): string {
+  const base = basename(canonicalPath);
+  return base.toLowerCase() === "skill.md" ? basename(dirname(canonicalPath)) : base.replace(/\.md$/i, "");
+}
+
 function isNativeSkillDisabled(
   name: string,
   canonicalPath: string,
@@ -237,20 +242,22 @@ function isNativeSkillDisabled(
   nameLists: ReturnType<typeof resolveExternalMounts>["nameLists"],
 ): boolean {
   const fmName = typeof fm.name === "string" && fm.name.trim().length > 0 ? fm.name.trim() : undefined;
-  const tierByRequested = evaluateSkillTier(
-    { name, filePath: canonicalPath, frontmatter: fm },
-    mountsConfig.skillTiers,
-    nameLists,
-  );
-  if (tierByRequested === "disabled") return true;
-  if (!fmName) return false;
-  return (
-    evaluateSkillTier(
-      { name: fmName, filePath: canonicalPath, frontmatter: fm },
-      mountsConfig.skillTiers,
-      nameLists,
-    ) === "disabled"
-  );
+  const canonicalInferredName = inferCanonicalSkillName(canonicalPath);
+  const candidateNames = new Set<string>([name]);
+  if (fmName) candidateNames.add(fmName);
+  if (canonicalInferredName) candidateNames.add(canonicalInferredName);
+  for (const candidateName of candidateNames) {
+    if (
+      evaluateSkillTier(
+        { name: candidateName, filePath: canonicalPath, frontmatter: fm },
+        mountsConfig.skillTiers,
+        nameLists,
+      ) === "disabled"
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function resolveNativeSkillCandidate(

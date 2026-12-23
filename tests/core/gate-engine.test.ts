@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
-import type { GateConfig } from "../../src/core/config-layers.js";
+import { buildDoctorReport } from "../../src/cli/doctor.js";
+import { type GateConfig, resolveEffectiveConfig } from "../../src/core/config-layers.js";
 import {
   type GateBypassAuditRecord,
   GateBypassManager,
@@ -637,5 +638,41 @@ describe("external gate CLI engine and single-use audited bypass", () => {
     );
     expect(untrustedRepoGuard.status).toBe("untrusted_block");
     expect(untrustedRepoGuard.blocked).toBe(true);
+  });
+
+  it("aligns tea doctor gate trust check with gate-engine when execCwd differs from cwd (P1-13)", async () => {
+    const teaHome = makeTempDir("tea-doc-trust-home-");
+    const repo = makeTempDir("tea-doc-trust-repo-");
+    const sub = join(repo, "sub");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    mkdirSync(join(sub, ".tea"), { recursive: true });
+
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        gates: [{ id: "custom-check", command: [process.execPath, "-e", "process.exit(0)"], triggers: ["manual"] }],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(sub, ".tea", "config.json"),
+      JSON.stringify({ gates: [{ id: "custom-check", triggers: ["pre_commit"] }] }),
+      "utf8",
+    );
+
+    approveProjectTrust(teaHome, sub);
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const gate = resolveEffectiveConfig(teaHome, sub, env).effective.gates.find((g) => g.id === "custom-check")!;
+    const runBlocked = await runSingleGate(gate, { teaHome, cwd: sub, trigger: "pre_commit", env });
+    expect(runBlocked.status).toBe("untrusted_block");
+
+    const docUntrusted = buildDoctorReport(sub, env);
+    expect(docUntrusted.gates.find((g) => g.id === "custom-check")?.trustStatus).toBe("untrusted");
+
+    approveProjectTrust(teaHome, repo);
+    const docTrusted = buildDoctorReport(sub, env);
+    expect(docTrusted.gates.find((g) => g.id === "custom-check")?.trustStatus).toBe("trusted");
+    const runPassed = await runSingleGate(gate, { teaHome, cwd: sub, trigger: "pre_commit", env });
+    expect(runPassed.status).toBe("passed");
   });
 });

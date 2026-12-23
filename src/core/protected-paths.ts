@@ -12,6 +12,7 @@ import {
   extractNestedShellCommand,
   extractRedirectionTargets,
   extractWrapperChdir,
+  isSedCommandMutating,
   parseCommandHead,
   splitShellSegments,
   splitShellSteps,
@@ -98,20 +99,34 @@ function hasFlagBeforeStop(
   args: string[],
   stopAtPositional: boolean,
   matcher: (arg: string) => boolean,
+  valueFlags?: ReadonlySet<string>,
 ): boolean {
-  for (const arg of args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
     if (arg === "--") break;
-    if (stopAtPositional && !arg.startsWith("-")) break;
     if (matcher(arg)) return true;
+    if (valueFlags?.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (stopAtPositional && !arg.startsWith("-")) break;
   }
   return false;
 }
+
+const NODE_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file"]);
+const PYTHON_VALUE_FLAGS = new Set(["-W", "-X", "-m", "-Q"]);
+const RUBY_VALUE_FLAGS = new Set(["-r", "-I", "-C", "-E", "-F", "-K", "-x"]);
+const PERL_VALUE_FLAGS = new Set(["-I", "-M", "-m", "-x"]);
+const VERSIONED_PYTHON_BIN_RE = /^python\d+(?:\.\d+)*$/;
 
 function isAwkInplaceWriter(args: string[]): boolean {
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i] ?? "";
     if (a === "--") break;
-    if (a === "-iinplace" || ((a === "-i" || a === "--include") && args[i + 1] === "inplace")) return true;
+    if (a === "-iinplace" || a === "--include=inplace" || ((a === "-i" || a === "--include") && args[i + 1] === "inplace")) {
+      return true;
+    }
   }
   return false;
 }
@@ -158,15 +173,7 @@ const WRITER_PREDICATES: ReadonlyMap<string, (args: string[], depth: number) => 
   ["git", isGitFileMutation],
   ["find", isFindWriter],
   ["dd", (args) => args.some((a) => a.startsWith("of="))],
-  [
-    "sed",
-    (args) =>
-      hasFlagBeforeStop(
-        args,
-        false,
-        (arg) => arg === "--in-place" || arg.startsWith("--in-place=") || /^-[A-Za-z]*i/.test(arg),
-      ),
-  ],
+  ["sed", isSedCommandMutating],
   ["awk", isAwkInplaceWriter],
   ["gawk", isAwkInplaceWriter],
   [
@@ -176,19 +183,24 @@ const WRITER_PREDICATES: ReadonlyMap<string, (args: string[], depth: number) => 
         args,
         true,
         (arg) => arg === "--in-place" || arg.startsWith("--in-place=") || /^-[A-Za-z]*[ieE]/.test(arg),
+        PERL_VALUE_FLAGS,
       ),
   ],
-  ["node", (args) => hasFlagBeforeStop(args, true, isNodeEvalFlag)],
-  ["python", (args) => hasFlagBeforeStop(args, true, (arg) => arg.startsWith("-c"))],
-  ["python3", (args) => hasFlagBeforeStop(args, true, (arg) => arg.startsWith("-c"))],
-  ["ruby", (args) => hasFlagBeforeStop(args, true, (arg) => /^-[A-Za-z]*[ei]/.test(arg))],
+  ["node", (args) => hasFlagBeforeStop(args, true, isNodeEvalFlag, NODE_VALUE_FLAGS)],
+  ["python", (args) => hasFlagBeforeStop(args, true, (arg) => arg.startsWith("-c"), PYTHON_VALUE_FLAGS)],
+  ["python3", (args) => hasFlagBeforeStop(args, true, (arg) => arg.startsWith("-c"), PYTHON_VALUE_FLAGS)],
+  ["ruby", (args) => hasFlagBeforeStop(args, true, (arg) => /^-[A-Za-z]*[ei]/.test(arg), RUBY_VALUE_FLAGS)],
 ]);
 
 export function isProtectedSegmentWriter(head: { bin: string; args: string[] }, depth = 0): boolean {
   if (depth > 3) return true;
   if (DIRECT_WRITER_BINS.has(head.bin)) return true;
   const predicate = WRITER_PREDICATES.get(head.bin);
-  return predicate ? predicate(head.args, depth) : false;
+  if (predicate) return predicate(head.args, depth);
+  if (VERSIONED_PYTHON_BIN_RE.test(head.bin)) {
+    return hasFlagBeforeStop(head.args, true, (arg) => arg.startsWith("-c"), PYTHON_VALUE_FLAGS);
+  }
+  return false;
 }
 
 export function isDirectoryMutatorHead(head: { bin: string; args: string[] }): boolean {

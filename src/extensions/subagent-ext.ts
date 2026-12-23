@@ -393,7 +393,7 @@ function registerSingleSubagentTool(
       if (params.background === true) {
         const resolved = resolveConfiguredSubagentInput({ task: params, mode: "configured", toolLabel: "subagent", historyStore, signal, ctx, env });
         if (!resolved.ok) return { content: [{ type: "text", text: resolved.errorText }], details: undefined, isError: true };
-        const launched = bgManager.launch({ ...resolved, ctx, pi, historyStore, runtimeCache });
+        const launched = bgManager.launch({ ...resolved, ctx, pi, env, historyStore, runtimeCache });
         if (!launched.ok) return { content: [{ type: "text", text: launched.errorText }], details: undefined, isError: true };
         return {
           content: [{ type: "text", text: `[subagent] Started background run ${launched.bgId} (@${launched.role} [${launched.capability}]). Continue working; results will arrive automatically when complete.` }],
@@ -576,7 +576,7 @@ export function registerSubagentExtension(
         stopBackground: (bgId) => bgManager.stop(bgId),
         launchBackground: (task) => {
           const resolved = resolveConfiguredSubagentInput({ task, mode: "configured", toolLabel: "subagent", historyStore, signal: ctx.signal, ctx, env });
-          return resolved.ok ? bgManager.launch({ ...resolved, ctx, pi, historyStore, runtimeCache }) : resolved;
+          return resolved.ok ? bgManager.launch({ ...resolved, ctx, pi, env, historyStore, runtimeCache }) : resolved;
         },
         publishResultCard: (text, result) => publishManualResultCard(pi, text, result),
         onOverrideCommand: (kind, overrideArgs) =>

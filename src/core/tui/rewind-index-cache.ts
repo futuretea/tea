@@ -153,26 +153,33 @@ export interface StageSafeFilesWithCacheParams {
   readonly cleanupTempIndex: (indexPath: string) => void;
 }
 
-/**
- * Stages safeFiles into indexPath using index.cache when available.
- * Returns the seeded mtimeMs if indexPath was seeded and no stale removals were forced
- * (allowing persistShadowIndexCache to skip rewriting an unchanged index).
- */
-export async function stageSafeFilesWithIndexCache(params: StageSafeFilesWithCacheParams): Promise<number | null> {
-  if (params.safeFiles.length === 0) return null;
-  const runAddAll = () =>
-    params.runGitWithStdin(
+export async function stageAndWriteTreeWithIndexCache(
+  params: StageSafeFilesWithCacheParams,
+): Promise<{ treeHash: string; unchangedSeededMtimeMs: number | null }> {
+  const writeTree = async () => {
+    const { stdout } = await params.runGit(["--git-dir", params.shadowDir, "write-tree"], {
+      env: params.gitEnv,
+      timeoutMs: params.timeoutMs,
+    });
+    return stdout.trim();
+  };
+  const runAddAll = async () => {
+    if (params.safeFiles.length === 0) return;
+    await params.runGitWithStdin(
       ["--git-dir", params.shadowDir, "--work-tree", params.repoRoot, "update-index", "--add", "-z", "--stdin"],
       `${params.safeFiles.join("\0")}\0`,
       { cwd: params.repoRoot, env: params.gitEnv, timeoutMs: params.timeoutMs },
     );
-
-  const seededMtimeMs = seedTempIndexFromCache(params.shadowDir, params.indexPath);
-  if (seededMtimeMs === null) {
+  };
+  const runCold = async () => {
     params.cleanupTempIndex(params.indexPath);
     await runAddAll();
-    return null;
-  }
+    return { treeHash: await writeTree(), unchangedSeededMtimeMs: null };
+  };
+
+  if (params.safeFiles.length === 0) return runCold();
+  const seededMtimeMs = seedTempIndexFromCache(params.shadowDir, params.indexPath);
+  if (seededMtimeMs === null) return runCold();
 
   try {
     const { stdout } = await params.runGit(["--git-dir", params.shadowDir, "ls-files", "-z"], {
@@ -189,10 +196,9 @@ export async function stageSafeFilesWithIndexCache(params: StageSafeFilesWithCac
       );
     }
     await runAddAll();
-    return stalePaths.length === 0 ? seededMtimeMs : null;
+    return { treeHash: await writeTree(), unchangedSeededMtimeMs: stalePaths.length === 0 ? seededMtimeMs : null };
   } catch {
-    params.cleanupTempIndex(params.indexPath);
-    await runAddAll();
-    return null;
+    tryUnlinkQuietly(resolveShadowIndexCachePath(params.shadowDir));
+    return runCold();
   }
 }

@@ -72,14 +72,15 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build, typecheck, test, pack preview, and leak guard
+      - name: Build, typecheck, test, architecture, pack manifest, and leak guard
         run: |
           set -euo pipefail
           pnpm build
           pnpm run typecheck
           pnpm test
           pnpm run self-check
-          npm pack --dry-run
+          pnpm exec tea-guard check --format agent --all --scope "src/**" --scope "tests/**" --scope "scripts/**"
+          node scripts/verify-release.mjs --tarball-only
           git ls-files -z | xargs -0 node scripts/pre-commit-leak-guard.mjs --files
 
       - name: Run gitleaks secret scan on repo history and packed tarball

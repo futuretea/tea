@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -606,5 +606,36 @@ describe("rewind checkpoint indexing and panel state machine", () => {
       encoding: "utf8",
     });
     expect(treeEntries).not.toContain("ignored-local.tmp");
+  });
+
+  it("recovers automatically when index.cache references a missing loose object during git write-tree (P1-11)", async () => {
+    const teaHome = makeTempDir("tea-rw-corrupt-wt-home-");
+    const repoRoot = makeTempDir("tea-rw-corrupt-wt-repo-");
+    initGitRepo(repoRoot);
+    const helloPath = join(repoRoot, "hello.txt");
+    writeFileSync(helloPath, "hello world\n", "utf8");
+    // Set mtime strictly in the past so git's stat cache hits (not racy-git) on the second capture
+    const past = new Date(Date.now() - 10_000);
+    utimesSync(helloPath, past, past);
+
+    const snap1 = await captureRewindSnapshot({ teaHome, repoRoot });
+    const shadowDir = resolveShadowGitDir(teaHome, repoRoot);
+
+    // Delete all loose objects under shadowDir/objects and add b.txt so cache-tree invalidates and write-tree fails on missing blob OID
+    rmSync(join(shadowDir, "objects"), { recursive: true, force: true });
+    mkdirSync(join(shadowDir, "objects"), { recursive: true });
+    writeFileSync(join(repoRoot, "b.txt"), "second\n", "utf8");
+
+    // Recovery must delete corrupt index.cache, re-stage cold, and produce a valid snapshot containing both files
+    const snap2 = await captureRewindSnapshot({ teaHome, repoRoot });
+    const entries2 = execFileSync("git", ["--git-dir", shadowDir, "ls-tree", "-r", "--name-only", snap2.treeHash], {
+      encoding: "utf8",
+    });
+    expect(entries2).toContain("hello.txt");
+    expect(entries2).toContain("b.txt");
+
+    // Bidirectional positive: subsequent capture on healthy rebuilt cache succeeds
+    const snap3 = await captureRewindSnapshot({ teaHome, repoRoot });
+    expect(snap3.treeHash).toBe(snap2.treeHash);
   });
 });

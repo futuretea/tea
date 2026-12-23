@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   MAX_SUBAGENT_GRANTED_SKILLS,
@@ -25,11 +25,14 @@ import {
   summarizeSubagentToolInput,
 } from "../../src/core/subagent-policy.js";
 import {
+  SubagentRunHistoryStore,
   clipRedactedTailPreview,
   extractResumableMessages,
   extractSanitizedStreamTail,
 } from "../../src/core/subagent-activity.js";
 import { SessionModelRuntimeCache } from "../../src/core/subagent/usage-bridge.js";
+import { PLAN_STATE_ENTRY_TYPE } from "../../src/extensions/plan/plan-state.js";
+import { BackgroundSubagentManager } from "../../src/extensions/subagent/background-manager.js";
 import { clampOptionalCeiling } from "../../src/extensions/subagent-ui.js";
 
 const tempDirs: string[] = [];
@@ -375,8 +378,19 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     mkdirSync(join(teaHome, "skills", "alias-dir"), { recursive: true });
     writeFileSync(join(teaHome, "skills", "alias-dir", "SKILL.md"), "---\nname: blocked-alias\n---\n# Blocked Alias\n", "utf8");
 
+    // P1-7: symlinked native skill without frontmatter.name must still check canonical inferred directory/file name
+    const canonicalBlockedDir = join(root, "other", "blocked-canonical");
+    mkdirSync(canonicalBlockedDir, { recursive: true });
+    writeFileSync(join(canonicalBlockedDir, "SKILL.md"), "# No frontmatter name\n", "utf8");
+    symlinkSync(canonicalBlockedDir, join(teaHome, "skills", "innocent-alias"));
+
+    const canonicalAllowedDir = join(root, "other", "allowed-canonical");
+    mkdirSync(canonicalAllowedDir, { recursive: true });
+    writeFileSync(join(canonicalAllowedDir, "SKILL.md"), "# Allowed without frontmatter name\n", "utf8");
+    symlinkSync(canonicalAllowedDir, join(teaHome, "skills", "allowed-alias"));
+
     const grants = resolveGrantedSkills(
-      ["verify-runtime", "native-ok", "blocked-skill", "sym-skill", "alias-dir", "../escape", "missing-skill"],
+      ["verify-runtime", "native-ok", "blocked-skill", "sym-skill", "alias-dir", "innocent-alias", "allowed-alias", "../escape", "missing-skill"],
       {
         rules: [],
         skills: [skillsDir],
@@ -389,12 +403,13 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
       root,
       teaHome,
     );
-    expect(grants.granted.map((g) => g.name)).toEqual(["verify-runtime", "native-ok"]);
+    expect(grants.granted.map((g) => g.name)).toEqual(["verify-runtime", "native-ok", "allowed-alias"]);
     expect(grants.skipped).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: "blocked-skill", reason: "disabled by skillTiers" }),
         expect.objectContaining({ name: "sym-skill", reason: "disabled by skillTiers" }),
         expect.objectContaining({ name: "alias-dir", reason: "disabled by skillTiers" }),
+        expect.objectContaining({ name: "innocent-alias", reason: "disabled by skillTiers" }),
         expect.objectContaining({ name: "../escape", reason: "invalid skill name" }),
         expect.objectContaining({ name: "missing-skill", reason: "skill not found" }),
       ]),
@@ -1353,5 +1368,172 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
 
     cache.clear();
     expect(cache.peek(cacheDir)).toBeUndefined();
+  });
+
+  it("dynamically re-evaluates live policy via resolvePolicy on each tool call for long-lived readonly-shell subagents (P1-8)", async () => {
+    const agentDir = makeTempDir("tea-sub-livepol-agent-");
+    const repo = makeTempDir("tea-sub-livepol-repo-");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+
+    let planActive = false;
+    let turn = 0;
+    const blockedReasons: string[] = [];
+    const res = await runSubagent({
+      prompt: "Run two read-only checks",
+      cwd: repo,
+      agentDir,
+      capability: "readonly-shell",
+      readonlyModeEnabled: true,
+      model,
+      modelRuntime: runtime,
+      resolvePolicy: () => ({
+        readonlyModeEnabled: true,
+        planMode: planActive ? { active: true, allowPlanFileWrite: false, teaHome: agentDir } : undefined,
+      }),
+      onActivity: (ev) => {
+        if (ev.kind === "tool_blocked" && ev.detail) blockedReasons.push(ev.detail);
+      },
+      streamFn: (_m: unknown, context: { messages?: Array<{ role?: string; content?: Array<{ type?: string; text?: string }> }> }) => {
+        turn += 1;
+        const base = { role: "assistant", api: model.api, provider: model.provider, model: model.id, usage: makeUsage(), timestamp: Date.now() };
+        if (turn === 1) {
+          return makeAssistantStream({
+            ...base,
+            stopReason: "toolUse",
+            content: [{ type: "toolCall", id: "tc-live-1", name: "bash", arguments: { command: "echo turn1-ok" } }],
+          });
+        }
+        if (turn === 2) {
+          // Flip planMode active BEFORE turn 2 tool call -> strictFailClosedShell must block awk pipe (allowed in plain readonly-shell)
+          planActive = true;
+          return makeAssistantStream({
+            ...base,
+            stopReason: "toolUse",
+            content: [{ type: "toolCall", id: "tc-live-2", name: "bash", arguments: { command: 'awk \'BEGIN { print "hi" | "cat" }\'' } }],
+          });
+        }
+        if (turn === 3) {
+          const lastTool = context.messages?.at(-1);
+          const text = lastTool?.content?.map((c) => c.text ?? "").join("\n") ?? "";
+          if (text.includes("guard-plan-readonly")) blockedReasons.push(text);
+          return makeAssistantStream({
+            ...base,
+            stopReason: "toolUse",
+            content: [{ type: "toolCall", id: "tc-live-3", name: "bash", arguments: { command: "echo still-safe" } }],
+          });
+        }
+        return makeAssistantStream({
+          ...base,
+          stopReason: "stop",
+          content: [{ type: "text", text: "done" }],
+        });
+      },
+    });
+
+    expect(res.status).toBe("completed");
+    expect(res.steps?.map((s) => `${s.toolName}:${s.status}`)).toEqual(["bash:done", "bash:blocked", "bash:done"]);
+    expect(blockedReasons.some((r) => r.includes("guard-plan-readonly"))).toBe(true);
+
+    // Owner-boundary verification: BackgroundSubagentManager.launch() wires createBackgroundLivePolicyResolver
+    // automatically without caller-supplied resolvePolicy, tracking both /plan entry and /plan exit mid-run
+    const bgAgentDir = makeTempDir("tea-bg-livepol-agent-");
+    const bgRepo = makeTempDir("tea-bg-livepol-repo-");
+    const { runtime: bgRuntime, model: bgModel } = await createOfflineRuntime(bgAgentDir);
+    const entries: unknown[] = [];
+    const bgManager = new BackgroundSubagentManager(new Map());
+    const historyStore = new SubagentRunHistoryStore();
+    const runtimeCache = new SessionModelRuntimeCache(() => Promise.resolve(bgRuntime));
+    let bgTurn = 0;
+    const bgBlockedDetails: string[] = [];
+    let bgDoneResolve: (() => void) | undefined;
+    const bgDone = new Promise<void>((r) => { bgDoneResolve = r; });
+    let bgDetails: { status?: string; steps?: Array<{ toolName: string; status: string }> } | undefined;
+
+    const bgPi = {
+      sendMessage: (msg: { details?: { status?: string; steps?: Array<{ toolName: string; status: string }> } }) => {
+        bgDetails = msg.details;
+        bgDoneResolve?.();
+      },
+      appendUsage: () => {},
+    } as unknown as ExtensionAPI;
+    const bgCtx = {
+      cwd: bgRepo,
+      hasUI: false,
+      mode: "print",
+      sessionManager: { getBranch: () => entries, getEntries: () => entries, getSessionId: () => "bg-s1", getLeafId: () => null },
+      ui: { notify: () => {}, setWidget: () => {}, setStatus: () => {} },
+    } as unknown as ExtensionContext;
+
+    const launched = bgManager.launch({
+      request: {
+        prompt: "Background live policy check",
+        cwd: bgRepo,
+        agentDir: bgAgentDir,
+        capability: "readonly-shell",
+        agentName: "code-reviewer",
+        model: bgModel,
+        streamFn: (_m: unknown, context: { messages?: Array<{ role?: string; content?: Array<{ type?: string; text?: string }> }> }) => {
+          bgTurn += 1;
+          const base = { role: "assistant", api: bgModel.api, provider: bgModel.provider, model: bgModel.id, usage: makeUsage(), timestamp: Date.now() };
+          if (bgTurn === 1) {
+            // Plan mode is idle: awk pipe is allowed in readonly-shell
+            return makeAssistantStream({
+              ...base,
+              stopReason: "toolUse",
+              content: [{ type: "toolCall", id: "bg-t1", name: "bash", arguments: { command: 'awk \'BEGIN { print "hi" | "cat" }\'' } }],
+            });
+          }
+          if (bgTurn === 2) {
+            // Enter /plan mid-run -> createBackgroundLivePolicyResolver must activate guard-plan-readonly
+            entries.push({ type: "custom", customType: PLAN_STATE_ENTRY_TYPE, data: { phase: "planning", planId: "plan-1234abcd", revision: 1 } });
+            return makeAssistantStream({
+              ...base,
+              stopReason: "toolUse",
+              content: [{ type: "toolCall", id: "bg-t2", name: "bash", arguments: { command: 'awk \'BEGIN { print "hi" | "cat" }\'' } }],
+            });
+          }
+          if (bgTurn === 3) {
+            const lastTool = context.messages?.at(-1);
+            const text = lastTool?.content?.map((c) => c.text ?? "").join("\n") ?? "";
+            if (text.includes("guard-plan-readonly")) bgBlockedDetails.push(text);
+            return makeAssistantStream({
+              ...base,
+              stopReason: "toolUse",
+              content: [{ type: "toolCall", id: "bg-t3", name: "bash", arguments: { command: "echo bg-plan-safe" } }],
+            });
+          }
+          if (bgTurn === 4) {
+            // Exit /plan mid-run -> planMode clears cleanly so awk pipe succeeds again
+            entries.push({ type: "custom", customType: PLAN_STATE_ENTRY_TYPE, data: { phase: "idle" } });
+            return makeAssistantStream({
+              ...base,
+              stopReason: "toolUse",
+              content: [{ type: "toolCall", id: "bg-t4", name: "bash", arguments: { command: 'awk \'BEGIN { print "hi" | "cat" }\'' } }],
+            });
+          }
+          return makeAssistantStream({
+            ...base,
+            stopReason: "stop",
+            content: [{ type: "text", text: "bg done" }],
+          });
+        },
+      },
+      skipped: [],
+      ctx: bgCtx,
+      pi: bgPi,
+      env: { ...process.env, TEA_HOME: bgAgentDir },
+      historyStore,
+      runtimeCache,
+    });
+    expect(launched.ok).toBe(true);
+    await bgDone;
+    expect(bgDetails?.status).toBe("completed");
+    expect(bgDetails?.steps?.map((s) => `${s.toolName}:${s.status}`)).toEqual([
+      "bash:done",
+      "bash:blocked",
+      "bash:done",
+      "bash:done",
+    ]);
+    expect(bgBlockedDetails.some((d) => d.includes("guard-plan-readonly"))).toBe(true);
   });
 });

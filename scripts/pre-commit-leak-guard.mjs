@@ -7,8 +7,11 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const MAX_GIT_BUFFER_BYTES = 50 * 1024 * 1024;
 
 const HIGH_CONFIDENCE_SECRET_RULES = [
   { id: "secret/pem-private-key", regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
@@ -37,13 +40,17 @@ function listStagedFiles(cwd) {
   const out = execFileSync(
     "git",
     ["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
-    { cwd, encoding: "utf8" },
+    { cwd, encoding: "utf8", maxBuffer: MAX_GIT_BUFFER_BYTES },
   );
   return out.split("\0").filter(Boolean);
 }
 
 function readStagedContent(cwd, relPath) {
-  return execFileSync("git", ["show", `:${relPath}`], { cwd, encoding: "utf8" });
+  return execFileSync("git", ["show", `:${relPath}`], {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: MAX_GIT_BUFFER_BYTES,
+  });
 }
 
 function loadLocalDenylist(cwd) {
@@ -94,8 +101,10 @@ export function runLeakGuard(argv = process.argv.slice(2)) {
       content = explicitFiles
         ? readFileSync(resolve(cwd, relPath), "utf8")
         : readStagedContent(cwd, relPath);
-    } catch {
-      continue;
+    } catch (err) {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      if (explicitFiles && (code === "ENOENT" || code === "EISDIR")) continue;
+      throw new Error(`Failed to read "${relPath}" for leak scanning: ${err instanceof Error ? err.message : String(err)}`);
     }
     findings.push(...scanContent(relPath, content, denylistTerms));
   }
@@ -103,8 +112,16 @@ export function runLeakGuard(argv = process.argv.slice(2)) {
   return { filesScanned: files.length, denylistCount: denylistTerms.length, findings };
 }
 
-const isDirectRun = process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname);
-if (isDirectRun) {
+function isDirectCliRun() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isDirectCliRun()) {
   try {
     const result = runLeakGuard();
     if (result.findings.length > 0) {
