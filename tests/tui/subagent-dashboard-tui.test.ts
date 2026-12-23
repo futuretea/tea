@@ -1509,7 +1509,12 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     expect(panel.handleMouse({ type: "wheel", wheelDelta: 1 })).toEqual({ handled: true });
     expect(panel.state.snapshot.runIndex).toBe(1);
 
-    // Click run-2 row -> opens detail view
+    // Hover moves › cursor to run-3 without opening detail, then click run-2 opens detail view
+    const rowRun3 = runLines.findIndex((l) => l.includes("#run-3"));
+    expect(rowRun3).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "move", button: "none", x: 10, y: rowRun3 })).toEqual({ handled: true, render: true });
+    expect(panel.state.snapshot.runIndex).toBe(2);
+    expect(panel.state.snapshot.view).toBe("list");
     const rowRun2 = runLines.findIndex((l) => l.includes("#run-2"));
     expect(rowRun2).toBeGreaterThan(0);
     expect(panel.handleMouse({ type: "click", button: "left", x: 10, y: rowRun2 })).toEqual({ handled: true });

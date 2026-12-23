@@ -47,6 +47,7 @@ function formatNodeRow(node: WorkflowNodeSnapshot, innerWidth: number, theme: Fo
 
 export function renderWorkflowPanelHeader(args: {
   tab: WorkflowPanelTab;
+  hoveredTab?: WorkflowPanelTab;
   hasActiveRun: boolean;
   catalogCount: number;
   runScrollTag?: string;
@@ -55,13 +56,13 @@ export function renderWorkflowPanelHeader(args: {
   headerRow?: number;
   onTabHits?: (hits: readonly MouseHitBox<WorkflowPanelTab>[]) => void;
 }): string {
-  const { tab, hasActiveRun, catalogCount, runScrollTag, width, theme, headerRow = 1, onTabHits } = args;
+  const { tab, hoveredTab, hasActiveRun, catalogCount, runScrollTag, width, theme, headerRow = 1, onTabHits } = args;
   const runPill = tab === "run"
     ? theme.bold(theme.fg("accent", "[Active Run]"))
-    : theme.fg(hasActiveRun ? "muted" : "dim", "Active Run");
+    : theme.fg(hoveredTab === "run" ? "text" : hasActiveRun ? "muted" : "dim", "Active Run");
   const catPill = tab === "catalog"
     ? theme.bold(theme.fg("accent", `[Catalog (${catalogCount})]`))
-    : theme.fg("muted", `Catalog (${catalogCount})`);
+    : theme.fg(hoveredTab === "catalog" ? "text" : "muted", `Catalog (${catalogCount})`);
   if (onTabHits) {
     const runStart = 2;
     const runEnd = Math.min(width, runStart + measureVisibleWidth(runPill));
@@ -166,9 +167,11 @@ export function renderWorkflowCatalogSection(args: {
   innerWidth: number;
   theme: FooterThemeAdapter;
   baseRow?: number;
+  windowStart?: number;
+  onWindowStart?: (start: number) => void;
   onRowHits?: (rowMap: ReadonlyMap<number, number>) => void;
 }): string[] {
-  const { rows, selectedIndex, maxListRows, innerWidth, theme, baseRow = 3, onRowHits } = args;
+  const { rows, selectedIndex, maxListRows, innerWidth, theme, baseRow = 3, windowStart, onWindowStart, onRowHits } = args;
   const rowMap = new Map<number, number>();
   if (rows.length === 0) {
     onRowHits?.(rowMap);
@@ -177,7 +180,16 @@ export function renderWorkflowCatalogSection(args: {
   const totalBudget = Math.max(1, maxListRows);
   const paginated = rows.length > totalBudget && totalBudget > 1;
   const windowSize = paginated ? totalBudget - 1 : totalBudget;
-  const start = Math.max(0, Math.min(selectedIndex - Math.floor(windowSize / 2), rows.length - windowSize));
+  const maxStart = Math.max(0, rows.length - windowSize);
+  let start: number;
+  if (windowStart !== undefined && Number.isFinite(windowStart)) {
+    start = Math.max(0, Math.min(Math.floor(windowStart), maxStart));
+    if (selectedIndex < start) start = selectedIndex;
+    else if (selectedIndex >= start + windowSize) start = Math.min(maxStart, selectedIndex - windowSize + 1);
+  } else {
+    start = Math.max(0, Math.min(selectedIndex - Math.floor(windowSize / 2), maxStart));
+  }
+  onWindowStart?.(start);
   const end = Math.min(rows.length, start + windowSize);
   const out: string[] = [];
   for (let i = start; i < end; i += 1) {

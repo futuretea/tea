@@ -1,7 +1,15 @@
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { SubagentCapability, SubagentEffort } from "../config-schema.js";
 import type { SubagentRunHistoryEntry, SubagentStepRecord, SubagentUsageTotals } from "../subagent-activity.js";
-import { resolveListNavigationIndex } from "../tui/action-hint.js";
+import {
+  type MouseHitBox,
+  type TuiMouseEventLike,
+  type TuiMouseResultLike,
+  findMouseHit,
+  isLeftClick,
+  isPointerHoverOrPress,
+  resolveListNavigationIndex,
+} from "../tui/action-hint.js";
 
 export type SubagentDashboardTab = "runs" | "agents" | "settings";
 
@@ -90,6 +98,9 @@ export class SubagentDashboardState {
   private view: "list" | "detail" = "list";
   private runIndex = 0;
   private agentIndex = 0;
+  private runWindowStart: number | undefined = undefined;
+  private agentWindowStart: number | undefined = undefined;
+  private hoveredTab: SubagentDashboardTab | undefined = undefined;
   private detailScroll = 0;
   private detailMaxScroll = 0;
   private detailViewportRows = 14;
@@ -183,6 +194,7 @@ export class SubagentDashboardState {
 
   scrollListByDelta(delta: number): boolean {
     if (this.view !== "list" || delta === 0) return false;
+    this.hoveredTab = undefined;
     const step = delta > 0 ? 1 : -1;
     if (this.tab === "runs") {
       const total = this.buildRunRows().length;
@@ -201,9 +213,104 @@ export class SubagentDashboardState {
     return false;
   }
 
+  getHoveredTab(): SubagentDashboardTab | undefined {
+    return this.hoveredTab;
+  }
+
+  getRunWindowStart(): number | undefined {
+    return this.runWindowStart;
+  }
+
+  setRunWindowStart(start: number): void {
+    this.runWindowStart = start;
+  }
+
+  getAgentWindowStart(): number | undefined {
+    return this.agentWindowStart;
+  }
+
+  setAgentWindowStart(start: number): void {
+    this.agentWindowStart = start;
+  }
+
+  hoverRunAt(index: number): boolean {
+    const rows = this.buildRunRows();
+    if (this.view !== "list" || this.tab !== "runs" || index < 0 || index >= rows.length || this.runIndex === index) {
+      return false;
+    }
+    this.runIndex = index;
+    return true;
+  }
+
+  hoverAgentAt(index: number): boolean {
+    const agents = this.data.agents;
+    if (this.view !== "list" || this.tab !== "agents" || index < 0 || index >= agents.length || this.agentIndex === index) {
+      return false;
+    }
+    this.agentIndex = index;
+    return true;
+  }
+
+  private handleListHoverMouse(
+    event: TuiMouseEventLike,
+    hitMap: {
+      readonly tabHits: readonly MouseHitBox<SubagentDashboardTab>[];
+      readonly runRowMap: ReadonlyMap<number, number>;
+      readonly agentRowMap: ReadonlyMap<number, number>;
+    },
+  ): { readonly result?: TuiMouseResultLike; readonly render?: boolean } {
+    const tab = findMouseHit(hitMap.tabHits, event.x, event.y);
+    let changed = tab !== this.hoveredTab;
+    this.hoveredTab = tab;
+    const y = typeof event.y === "number" ? event.y : -1;
+    const runIdx = tab === undefined ? hitMap.runRowMap.get(y) : undefined;
+    const agentIdx = tab === undefined ? hitMap.agentRowMap.get(y) : undefined;
+    if (runIdx !== undefined && this.hoverRunAt(runIdx)) changed = true;
+    if (agentIdx !== undefined && event.type === "move" && this.hoverAgentAt(agentIdx)) changed = true;
+    if (changed) return { result: { handled: true, render: true }, render: true };
+    const hit = tab !== undefined || runIdx !== undefined || agentIdx !== undefined;
+    return hit ? { result: { handled: true, render: false } } : {};
+  }
+
+  private handleListClickMouse(
+    event: TuiMouseEventLike,
+    hitMap: {
+      readonly tabHits: readonly MouseHitBox<SubagentDashboardTab>[];
+      readonly runRowMap: ReadonlyMap<number, number>;
+      readonly agentRowMap: ReadonlyMap<number, number>;
+    },
+  ): { readonly result?: TuiMouseResultLike; readonly render?: boolean; readonly action?: SubagentDashboardAction } {
+    const tab = findMouseHit(hitMap.tabHits, event.x, event.y);
+    if (tab) {
+      this.hoveredTab = undefined;
+      return this.selectTab(tab) ? { result: { handled: true }, render: true } : {};
+    }
+    const y = typeof event.y === "number" ? event.y : -1;
+    const runIdx = hitMap.runRowMap.get(y);
+    if (runIdx !== undefined && this.openRunDetailAt(runIdx)) return { result: { handled: true }, render: true };
+    const agentIdx = hitMap.agentRowMap.get(y);
+    if (agentIdx === undefined) return {};
+    const action = this.clickAgentAt(agentIdx);
+    return action ? { result: { handled: true }, action } : { result: { handled: true }, render: true };
+  }
+
+  handleListMouse(
+    event: TuiMouseEventLike,
+    hitMap: {
+      readonly tabHits: readonly MouseHitBox<SubagentDashboardTab>[];
+      readonly runRowMap: ReadonlyMap<number, number>;
+      readonly agentRowMap: ReadonlyMap<number, number>;
+    } | null,
+  ): { readonly result?: TuiMouseResultLike; readonly render?: boolean; readonly action?: SubagentDashboardAction } {
+    if (this.view !== "list" || !hitMap) return {};
+    if (isPointerHoverOrPress(event)) return this.handleListHoverMouse(event, hitMap);
+    return isLeftClick(event) ? this.handleListClickMouse(event, hitMap) : {};
+  }
+
   openRunDetailAt(index: number): boolean {
     const rows = this.buildRunRows();
     if (this.view !== "list" || this.tab !== "runs" || index < 0 || index >= rows.length) return false;
+    this.hoveredTab = undefined;
     this.runIndex = index;
     this.detailScroll = 0;
     this.followTail = true;
@@ -252,6 +359,7 @@ export class SubagentDashboardState {
   }
 
   handleInput(data: string): SubagentDashboardAction | null {
+    this.hoveredTab = undefined;
     if (matchesKey(data, "ctrl+c")) return { kind: "close" };
     if (this.view === "detail") return this.handleDetailInput(data);
     if (matchesKey(data, "escape") || data === "q") return { kind: "close" };

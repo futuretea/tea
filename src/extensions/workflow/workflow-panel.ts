@@ -7,6 +7,7 @@ import {
   type TuiMouseResultLike,
   findMouseHit,
   isLeftClick,
+  isPointerHoverOrPress,
   renderPanelBottomRule,
   renderPanelDivider,
   resolvePositiveTerminalRows,
@@ -135,7 +136,9 @@ export class WorkflowDashboardOverlay {
   private lastPreviewMaxScroll = 0;
   private lastPreviewBodyHeight = 6;
   private tabHits: readonly MouseHitBox<WorkflowPanelTab>[] = [];
+  private hoveredTab: WorkflowPanelTab | undefined = undefined;
   private catalogRowMap: ReadonlyMap<number, number> = new Map();
+  private catalogWindowStart: number | undefined = undefined;
   private catalogStartRow = 3;
   private catalogEndRow = 3;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
@@ -363,9 +366,30 @@ export class WorkflowDashboardOverlay {
     return { handled: true };
   }
 
+  private handleHoverMouse(x: number | undefined, y: number | undefined): TuiMouseResultLike | undefined {
+    const hitTab = findMouseHit(this.tabHits, x, y);
+    let changed = false;
+    if (hitTab !== this.hoveredTab) {
+      this.hoveredTab = hitTab;
+      changed = true;
+    }
+    const idx = hitTab === undefined && this.tab === "catalog" && typeof y === "number" ? this.catalogRowMap.get(y) : undefined;
+    if (idx !== undefined && idx >= 0 && idx < this.rows.length && this.selectedIndex !== idx) {
+      this.selectedIndex = idx;
+      this.refreshSelectedPreview();
+      changed = true;
+    }
+    if (changed) {
+      this.tui.requestRender();
+      return { handled: true, render: true };
+    }
+    return hitTab !== undefined || idx !== undefined ? { handled: true, render: false } : undefined;
+  }
+
   private handleClickMouse(x: number | undefined, y: number | undefined): TuiMouseResultLike | undefined {
     const hitTab = findMouseHit(this.tabHits, x, y);
     if (hitTab && hitTab !== this.tab) {
+      this.hoveredTab = undefined;
       this.tab = hitTab;
       this.tui.requestRender();
       return { handled: true };
@@ -383,12 +407,17 @@ export class WorkflowDashboardOverlay {
 
   handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
     if (this.closed) return undefined;
-    if (event.type === "wheel" && event.wheelDelta) return this.handleWheelMouse(event.wheelDelta, event.y);
+    if (event.type === "wheel" && event.wheelDelta) {
+      this.hoveredTab = undefined;
+      return this.handleWheelMouse(event.wheelDelta, event.y);
+    }
+    if (isPointerHoverOrPress(event)) return this.handleHoverMouse(event.x, event.y);
     return isLeftClick(event) ? this.handleClickMouse(event.x, event.y) : undefined;
   }
 
   handleInput(data: string): void {
     if (this.closed) return;
+    this.hoveredTab = undefined;
     if (matchesKey(data, "ctrl+c") || matchesKey(data, "escape") || data === "q") {
       this.finish({ kind: "close" });
       return;
@@ -451,6 +480,8 @@ export class WorkflowDashboardOverlay {
       innerWidth,
       theme: this.theme,
       baseRow: bodyStartRow,
+      windowStart: this.catalogWindowStart,
+      onWindowStart: (start) => { this.catalogWindowStart = start; },
       onRowHits: (map) => { this.catalogRowMap = map; },
     });
     this.catalogStartRow = bodyStartRow;
@@ -504,6 +535,7 @@ export class WorkflowDashboardOverlay {
         ? clamp(
             renderWorkflowPanelHeader({
               tab: this.tab,
+              hoveredTab: this.hoveredTab,
               hasActiveRun: Boolean(this.activeRun),
               catalogCount: this.rows.length,
               runScrollTag,

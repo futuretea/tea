@@ -231,6 +231,15 @@ export class AskUserPanelState {
     return next !== prev;
   }
 
+  hoverOptionAt(optionIndex: number): boolean {
+    if (this.finished || this.confirmCancel || this.mode !== "options") return false;
+    const q = this.currentQuestion;
+    if (optionIndex < 0 || optionIndex > q.options.length) return false;
+    if (this.cursorByStep[this.stepIndex] === optionIndex) return false;
+    this.cursorByStep[this.stepIndex] = optionIndex;
+    return true;
+  }
+
   activateOptionAt(optionIndex: number): AskUserPanelOutcome | null {
     if (this.finished || this.confirmCancel || this.mode !== "options") return null;
     const q = this.currentQuestion;

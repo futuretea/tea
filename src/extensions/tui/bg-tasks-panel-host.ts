@@ -4,6 +4,7 @@ import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,
   isLeftClick,
+  isPointerHoverOrPress,
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
 import type { BgProcessManager, BgTaskRecord } from "../../core/tui/bg-process-manager.js";
@@ -36,6 +37,7 @@ export class TeaBgTasksPanel {
   private readonly onClose: (action: BgTasksPanelAction) => void;
   private closed = false;
   private lastHitMap: BgTasksPanelHitMap | null = null;
+  private lastWindowStart: number | undefined = undefined;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(params: {
@@ -85,12 +87,19 @@ export class TeaBgTasksPanel {
       this.tui.requestRender();
       return { handled: true };
     }
-    if (isLeftClick(event) && this.state.snapshot.view === "list" && typeof event.y === "number") {
-      const idx = this.lastHitMap?.taskRowMap.get(event.y);
-      if (idx !== undefined && this.state.openTaskLogsAt(idx)) {
+    if (this.state.snapshot.view !== "list" || typeof event.y !== "number") return undefined;
+    const idx = this.lastHitMap?.taskRowMap.get(event.y);
+    if (idx === undefined) return undefined;
+    if (isPointerHoverOrPress(event)) {
+      if (this.state.hoverTaskAt(idx)) {
         this.tui.requestRender();
-        return { handled: true };
+        return { handled: true, render: true };
       }
+      return { handled: true, render: false };
+    }
+    if (isLeftClick(event) && this.state.openTaskLogsAt(idx)) {
+      this.tui.requestRender();
+      return { handled: true };
     }
     return undefined;
   }
@@ -99,6 +108,8 @@ export class TeaBgTasksPanel {
     const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
     return renderBgTasksPanel(this.state, this.getTaskLogs, width, this.theme, undefined, {
       terminalRows,
+      windowStart: this.lastWindowStart,
+      onWindowStart: (start) => { this.lastWindowStart = start; },
       onHitMap: (map) => { this.lastHitMap = map; },
     });
   }

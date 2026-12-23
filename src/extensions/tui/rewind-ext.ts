@@ -13,6 +13,7 @@ import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,
   isLeftClick,
+  isPointerHoverOrPress,
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
 import { type RewindPanelHitMap, renderRewindPanel } from "../../core/tui/rewind-panel-render.js";
@@ -42,6 +43,7 @@ export class TeaRewindPanel {
   private readonly theme: FooterThemeAdapter;
   private readonly onDone: (outcome: RewindPanelOutcome) => void;
   private lastHitMap: RewindPanelHitMap | null = null;
+  private lastWindowStart: number | undefined = undefined;
   private closed = false;
 
   constructor(
@@ -66,12 +68,33 @@ export class TeaRewindPanel {
     this.tui.requestRender();
   }
 
+  private handleHoverMouse(y: number | undefined): TuiMouseResultLike | undefined {
+    if (typeof y !== "number") return undefined;
+    if (this.state.snapshot.phase === "select_checkpoint") {
+      const idx = this.lastHitMap?.checkpointRowMap.get(y);
+      if (idx === undefined) return undefined;
+      if (this.state.hoverCheckpointAt(idx)) {
+        this.tui.requestRender();
+        return { handled: true, render: true };
+      }
+      return { handled: true, render: false };
+    }
+    const actionIdx = this.lastHitMap?.actionRowMap.get(y);
+    if (actionIdx === undefined) return undefined;
+    if (this.state.hoverActionAt(actionIdx)) {
+      this.tui.requestRender();
+      return { handled: true, render: true };
+    }
+    return { handled: true, render: false };
+  }
+
   handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
     if (this.closed) return undefined;
     if (event.type === "wheel" && event.wheelDelta) {
       if (this.state.scrollByDelta(event.wheelDelta)) this.tui.requestRender();
       return { handled: true };
     }
+    if (isPointerHoverOrPress(event)) return this.handleHoverMouse(event.y);
     if (!isLeftClick(event) || typeof event.y !== "number") return undefined;
     if (this.state.snapshot.phase === "select_checkpoint") {
       const idx = this.lastHitMap?.checkpointRowMap.get(event.y);
@@ -96,6 +119,8 @@ export class TeaRewindPanel {
     const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
     return renderRewindPanel(this.state, width, this.theme, {
       terminalRows,
+      windowStart: this.lastWindowStart,
+      onWindowStart: (start) => { this.lastWindowStart = start; },
       onHitMap: (map) => { this.lastHitMap = map; },
     });
   }

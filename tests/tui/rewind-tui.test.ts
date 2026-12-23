@@ -830,10 +830,14 @@ describe("registerRewindExtension end-to-end command and checkpoint lifecycle", 
     expect(panel.handleMouse({ type: "wheel", wheelDelta: 1 })).toEqual({ handled: true });
     expect(panel.state.snapshot.checkpointIndex).toBe(1);
 
-    // Click checkpoint #3 -> enters action phase
+    // Hover moves › cursor to checkpoint #3 without jumping viewport, then click enters action phase
     const listLines = panel.render(80);
+    const row1 = listLines.findIndex((l) => l.includes("Checkpoint turn 1"));
     const row3 = listLines.findIndex((l) => l.includes("Checkpoint turn 3"));
     expect(row3).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "move", button: "none", x: 10, y: row3 })).toEqual({ handled: true, render: true });
+    expect(panel.state.snapshot.checkpointIndex).toBe(2);
+    expect(panel.render(80)[row1]).toContain("Checkpoint turn 1");
     expect(panel.handleMouse({ type: "click", button: "left", x: 10, y: row3 })).toEqual({ handled: true });
     expect(panel.state.snapshot.phase).toBe("select_action");
 

@@ -1021,10 +1021,14 @@ describe("background_task wakeOnExit delivery", () => {
     expect(panel.handleMouse({ type: "wheel", wheelDelta: 1 })).toEqual({ handled: true });
     expect(panel.state.snapshot.selectedIndex).toBe(1);
 
-    // Left-click task row opens that task's logs
+    // Hover moves › cursor to bg3 without jumping list window, then left-click opens its logs
     const lines = panel.render(80).map(stripAnsi);
+    const row1 = lines.findIndex((l) => l.includes("bg1"));
     const row3 = lines.findIndex((l) => l.includes("bg3"));
     expect(row3).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "move", button: "none", x: 10, y: row3 })).toEqual({ handled: true, render: true });
+    expect(panel.state.snapshot.selectedIndex).toBe(2);
+    expect(panel.render(80).map(stripAnsi)[row1]).toContain("bg1");
     expect(panel.handleMouse({ type: "click", button: "left", x: 10, y: row3 })).toEqual({ handled: true });
     expect(panel.state.snapshot.view).toBe("logs");
     expect(panel.state.snapshot.selectedTask?.id).toBe("bg3");

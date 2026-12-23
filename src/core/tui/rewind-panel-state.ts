@@ -148,6 +148,23 @@ export class RewindPanelState {
     return this.actionIndex !== prev;
   }
 
+  hoverCheckpointAt(index: number): boolean {
+    if (this.finished || this.phase !== "select_checkpoint" || index < 0 || index >= this.candidates.length) {
+      return false;
+    }
+    if (this.checkpointIndex === index) return false;
+    this.checkpointIndex = index;
+    return true;
+  }
+
+  hoverActionAt(index: number): boolean {
+    if (this.finished || this.phase !== "select_action") return false;
+    const picked = this.actions[index];
+    if (!picked?.enabled || this.actionIndex === index) return false;
+    this.actionIndex = index;
+    return true;
+  }
+
   openCheckpointAt(index: number): boolean {
     if (this.finished || this.phase !== "select_checkpoint" || index < 0 || index >= this.candidates.length) {
       return false;

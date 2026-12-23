@@ -67,6 +67,7 @@ function clamp(line: string, width: number): string {
 
 function renderTabBar(
   active: SubagentDashboardTab,
+  hovered: SubagentDashboardTab | undefined,
   runningCount: number,
   historyCount: number,
   agentCount: number,
@@ -85,7 +86,9 @@ function renderTabBar(
   const rendered = tabs.map((t, idx) => {
     if (idx > 0) cursorX += 2;
     const styled =
-      t.id === active ? theme.bold(theme.fg("accent", `[${t.label}]`)) : theme.fg("dim", t.label);
+      t.id === active
+        ? theme.bold(theme.fg("accent", `[${t.label}]`))
+        : theme.fg(t.id === hovered ? "text" : "dim", t.label);
     const w = measureVisibleWidth(styled);
     if (cursorX < width) {
       tabHits.push({ row: tabRow, startX: cursorX, endX: Math.min(width, cursorX + w), value: t.id });
@@ -154,7 +157,8 @@ function renderRunsTab(
     defaultRows: MAX_LIST_ROWS,
   });
   state.setListViewportRows(maxListRows);
-  const win = computeBoundedListWindow(rows.length, snap.runIndex, maxListRows);
+  const win = computeBoundedListWindow(rows.length, snap.runIndex, maxListRows, state.getRunWindowStart());
+  state.setRunWindowStart(win.start);
   const out: string[] = [];
   if (win.start > 0) out.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, width));
   for (let i = win.start; i < win.end; i += 1) {
@@ -202,7 +206,8 @@ function renderAgentsTab(
     maxAgentRows = slots;
   }
   state.setListViewportRows(maxAgentRows * 2);
-  const win = computeBoundedListWindow(agents.length, state.snapshot.agentIndex, maxAgentRows);
+  const win = computeBoundedListWindow(agents.length, state.snapshot.agentIndex, maxAgentRows, state.getAgentWindowStart());
+  state.setAgentWindowStart(win.start);
   const out: string[] = [];
   if (win.start > 0) out.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, width));
   for (let i = win.start; i < win.end; i += 1) {
@@ -441,7 +446,16 @@ export function renderSubagentDashboard(
     return renderDetailView(state, safeWidth, theme, nowMs, options?.terminalRows);
   }
 
-  const tabs = renderTabBar(snap.tab, snap.data.running.length, snap.data.history.length, snap.data.agents.length, safeWidth, theme, 1);
+  const tabs = renderTabBar(
+    snap.tab,
+    state.getHoveredTab(),
+    snap.data.running.length,
+    snap.data.history.length,
+    snap.data.agents.length,
+    safeWidth,
+    theme,
+    1,
+  );
   const runRowMap = new Map<number, number>();
   const agentRowMap = new Map<number, number>();
   const body =

@@ -693,9 +693,19 @@ describe("ask_user blocked notification pairing", () => {
     });
 
     const lines1 = panel.render(80).map(stripTerminalSequences);
-    // Wheel moves cursor down from recommended option 0 to option 1
-    expect(panel.handleMouse({ type: "wheel", wheelDelta: 1 })).toEqual({ handled: true });
+    // Hovering option 2 moves › cursor immediately without activating; hovering tab 2 does not switch step
+    const apiKeyRow1 = lines1.findIndex((l) => l.includes("API Key"));
+    expect(apiKeyRow1).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "move", button: "none", x: 8, y: apiKeyRow1 })).toEqual({ handled: true, render: true });
     expect(panel.state.snapshot.cursorIndex).toBe(1);
+    expect(panel.render(80).map(stripTerminalSequences)[apiKeyRow1]).toContain("›");
+    const tab2XHover = lines1[1]!.indexOf("2 Extras");
+    expect(panel.handleMouse({ type: "move", button: "none", x: tab2XHover + 1, y: 1 })).toEqual({ handled: true, render: true });
+    expect(panel.state.snapshot.stepIndex).toBe(0);
+
+    // Wheel moves cursor down from option 1 to option 2 ("Other…")
+    expect(panel.handleMouse({ type: "wheel", wheelDelta: 1 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.cursorIndex).toBe(2);
 
     // Click tab 2 ("2 Extras") on row 1 to jump to multi-select question
     const tab2X = lines1[1]!.indexOf("2 Extras");

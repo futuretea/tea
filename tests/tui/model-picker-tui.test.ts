@@ -146,7 +146,7 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     // Typing filters live; Enter selects matched model
     for (const ch of "gemini") state.handleInput(ch);
     const renderedFiltered = renderGroupedModelPicker(state, 80, ANSI_THEME).map(stripAnsi).join("\n");
-    expect(renderedFiltered).toContain("▾ google (1)");
+    expect(renderedFiltered).toContain("[google (1)]");
     expect(renderedFiltered).toContain("gemini-2.5-pro");
     expect(renderedFiltered).not.toContain("gpt-5");
     const chosen = state.handleInput("\r");
@@ -1099,6 +1099,134 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     expect(action).toEqual({ kind: "cancel" });
     expect(shortHeight).toBeLessThanOrEqual(12);
     expect(tallHeight).toBeGreaterThan(24);
+  });
+
+  it("renders horizontal group tabs with overflow controls, click switching, and jitter-free hover cursor", async () => {
+    const groupedModels: PickerModelItem[] = Array.from({ length: 8 }, (_, gIdx) =>
+      Array.from({ length: 4 }, (_, mIdx) => ({
+        provider: `prov${gIdx + 1}`,
+        id: `model-${gIdx + 1}-${mIdx + 1}`,
+        ref: `prov${gIdx + 1}/model-${gIdx + 1}-${mIdx + 1}`,
+        reasoning: true,
+      })),
+    ).flat();
+    // Test horizontal group tabs + overflow arrows + left/right switching + click switching
+    const state = new GroupedModelPickerState({
+      title: "Select Model",
+      models: groupedModels,
+      customGroups: [{ name: "Pinned", models: ["prov1/model-1-1", "prov2/model-2-1"] }],
+      currentModelRef: "prov1/model-1-1",
+    });
+    expect(state.snapshot.groups.map((g) => g.name)[0]).toBe("Pinned");
+    expect(state.snapshot.activeGroupIndex).toBe(0);
+    // Only the active group's models are listed vertically
+    expect(state.snapshot.rows.every((r) => r.kind === "model" && r.groupName === "Pinned")).toBe(true);
+
+    // Narrow 50-col width clips tabs with › overflow arrow without overflowing width
+    const narrowLines = renderGroupedModelPicker(state, 50, ANSI_THEME);
+    expect(narrowLines.every((l) => measureVisibleWidth(l) <= 50)).toBe(true);
+    expect(stripAnsi(narrowLines[2] ?? "")).toContain("[★ Pinned (2)]");
+    expect(stripAnsi(narrowLines[2] ?? "")).toContain("›");
+
+    // Right/Left arrows switch horizontal group tabs
+    state.handleInput("\x1b[C"); // Right
+    expect(state.snapshot.activeGroupIndex).toBe(1);
+    expect(state.snapshot.groups[1]?.name).toBe("prov1");
+    state.handleInput("\x1b[D"); // Left
+    expect(state.snapshot.activeGroupIndex).toBe(0);
+
+    // Host component: hover moves › cursor without scrolling window; hover tab highlights without switching; click tab switches
+    const manyInGroup: PickerModelItem[] = [
+      ...Array.from({ length: 18 }, (_, i) => ({
+        provider: "anthropic",
+        id: `claude-${String(i + 1).padStart(2, "0")}`,
+        ref: `anthropic/claude-${String(i + 1).padStart(2, "0")}`,
+      })),
+      { provider: "openai", id: "gpt-5", ref: "openai/gpt-5" },
+    ];
+    let picked: unknown = null;
+    const ctx = {
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        custom: async (factory: Function) =>
+          await new Promise((resolve) => {
+            const comp = factory({ requestRender: () => {}, terminal: { rows: 24 } }, ANSI_THEME, {}, resolve) as {
+              render(width: number): string[];
+              handleMouse(event: unknown): unknown;
+              handleInput(data: string): void;
+            };
+            const initial = comp.render(80).map(stripAnsi);
+            expect(initial[2]).toContain("[anthropic (18)]");
+            expect(initial[2]).toContain("openai (1)");
+            const firstVisibleModel = initial.findIndex((l) => l.includes("claude-01"));
+            const targetRow = initial.findIndex((l) => l.includes("claude-06"));
+            expect(firstVisibleModel).toBeGreaterThan(0);
+            expect(targetRow).toBeGreaterThan(firstVisibleModel);
+
+            // Hovering claude-06 moves › cursor to claude-06 WITHOUT jumping the scroll window
+            expect(comp.handleMouse({ type: "move", button: "none", x: 10, y: targetRow })).toEqual({
+              handled: true,
+              render: true,
+            });
+            const afterHover = comp.render(80).map(stripAnsi);
+            expect(afterHover[firstVisibleModel]).toContain("claude-01");
+            expect(afterHover[targetRow]).toContain("›");
+            expect(afterHover[targetRow]).toContain("claude-06");
+            // Hovering same row again avoids redundant re-render
+            expect(comp.handleMouse({ type: "move", button: "none", x: 14, y: targetRow })).toEqual({
+              handled: true,
+              render: false,
+            });
+
+            // Hovering openai tab highlights without switching group; clicking openai tab switches group
+            const openaiX = afterHover[2]!.indexOf("openai (1)");
+            expect(openaiX).toBeGreaterThan(0);
+            expect(comp.handleMouse({ type: "move", button: "none", x: openaiX + 2, y: 2 })).toEqual({
+              handled: true,
+              render: true,
+            });
+            expect(comp.render(80).map(stripAnsi)[2]).toContain("[anthropic (18)]");
+            expect(comp.handleMouse({ type: "click", button: "left", x: openaiX + 2, y: 2 })).toEqual({
+              handled: true,
+            });
+            const afterTabClick = comp.render(80).map(stripAnsi);
+            expect(afterTabClick[2]).toContain("[openai (1)]");
+            const gptRow = afterTabClick.findIndex((l) => l.includes("gpt-5"));
+            expect(gptRow).toBeGreaterThan(0);
+            expect(comp.handleMouse({ type: "click", button: "left", x: 8, y: gptRow })).toEqual({ handled: true });
+          }),
+      },
+    } as unknown as ExtensionContext;
+
+    picked = await openGroupedModelPicker({ ctx, title: "Select Model", models: manyInGroup });
+    expect(picked).toMatchObject({ kind: "select", item: { ref: "openai/gpt-5" } });
+
+    // Query-driven group switch resets sticky windowStart so clear-override row stays visible at top
+    const queryResetCtx = {
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        custom: async (factory: Function) =>
+          await new Promise((resolve) => {
+            const comp = factory({ requestRender: () => {}, terminal: { rows: 16 } }, ANSI_THEME, {}, resolve) as {
+              render(width: number): string[];
+              handleMouse(event: unknown): unknown;
+              handleInput(data: string): void;
+            };
+            comp.render(80);
+            comp.handleInput("\x1b[F"); // End in anthropic -> moves windowStart > 1
+            comp.render(80);
+            for (const ch of "gpt") comp.handleInput(ch); // switches active group at index 0 from anthropic -> openai
+            const afterQuery = comp.render(80).map(stripAnsi).join("\n");
+            expect(afterQuery).toContain("[openai (1)]");
+            expect(afterQuery).toContain("gpt-5");
+            expect(afterQuery).not.toContain("above");
+            comp.handleInput("\x1b");
+          }),
+      },
+    } as unknown as ExtensionContext;
+    await openGroupedModelPicker({ ctx: queryResetCtx, title: "Select Model", models: manyInGroup, allowClear: true });
   });
 
   it("selects a model or clear-override row on left-click", async () => {

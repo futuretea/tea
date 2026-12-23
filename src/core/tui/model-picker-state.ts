@@ -8,6 +8,12 @@ export interface PickerModelItem extends GroupableModelItem {
   readonly raw?: unknown;
 }
 
+export interface ModelPickerTab {
+  readonly name: string;
+  readonly isCustom: boolean;
+  readonly count: number;
+}
+
 export type ModelPickerRow =
   | { readonly kind: "clear"; readonly label: string }
   | { readonly kind: "group"; readonly name: string; readonly isCustom: boolean; readonly count: number }
@@ -21,6 +27,8 @@ export type ModelPickerAction =
 export interface ModelPickerSnapshot {
   readonly title: string;
   readonly query: string;
+  readonly groups: readonly ModelPickerTab[];
+  readonly activeGroupIndex: number;
   readonly rows: readonly ModelPickerRow[];
   readonly selectedRowIndex: number;
   readonly totalModels: number;
@@ -83,11 +91,32 @@ function extractPickerInsertText(data: string): string | null {
   return cleaned.length > 0 ? cleaned : null;
 }
 
+function resolvePreferredGroupIndex(
+  groups: readonly IndexedModelGroup[],
+  preferRef: string | undefined,
+  preferGroupName: string | undefined,
+): number {
+  if (groups.length === 0) return -1;
+  if (preferRef) {
+    const target = preferRef.toLowerCase();
+    const byModel = groups.findIndex((g) => g.items.some((e) => e.item.ref.toLowerCase() === target));
+    if (byModel >= 0) return byModel;
+  }
+  if (preferGroupName) {
+    const target = preferGroupName.toLowerCase();
+    const byName = groups.findIndex((g) => g.name.toLowerCase() === target);
+    if (byName >= 0) return byName;
+  }
+  return 0;
+}
+
 export class GroupedModelPickerState {
   private readonly title: string;
   private allModels: readonly PickerModelItem[];
   private readonly customGroups: readonly ModelGroupConfig[];
   private indexedGroups: readonly IndexedModelGroup[] = [];
+  private visibleGroups: readonly IndexedModelGroup[] = [];
+  private activeGroupIndex = -1;
   private readonly currentModelRef?: string;
   private readonly defaultModelRef?: string;
   private readonly allowClear: boolean;
@@ -121,15 +150,16 @@ export class GroupedModelPickerState {
     this.canRefresh = Boolean(params.canRefresh);
     this.query = params.initialQuery?.trim() ?? "";
     this.indexedGroups = buildIndexedModelGroups(this.allModels, this.customGroups);
-    this.rebuildRows(this.currentModelRef);
+    this.rebuildView(this.currentModelRef, undefined, false);
   }
 
   updateModels(models: readonly PickerModelItem[]): void {
     const preferClear = this.rows[this.selectedRowIndex]?.kind === "clear";
     const preferRef = preferClear ? undefined : (this.selectedModelRef() ?? this.currentModelRef);
+    const preferGroup = this.activeGroupName();
     this.allModels = models;
     this.indexedGroups = buildIndexedModelGroups(this.allModels, this.customGroups);
-    this.rebuildRows(preferRef, preferClear);
+    this.rebuildView(preferRef, preferGroup, preferClear);
   }
 
   setStatusMessage(message: string | undefined): void {
@@ -137,29 +167,45 @@ export class GroupedModelPickerState {
     this.statusMessage = cleaned ? cleaned : undefined;
   }
 
-  private rebuildRows(preferRef?: string, preferClear = false): void {
-    const tokens = this.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const rows: ModelPickerRow[] = [];
-    let matching = 0;
+  private activeGroupName(): string | undefined {
+    return this.visibleGroups[this.activeGroupIndex]?.name;
+  }
 
-    if (this.allowClear && matchesClearTokens(this.clearLabel, tokens)) {
-      rows.push({ kind: "clear", label: this.clearLabel });
-    }
+  private queryTokens(): string[] {
+    return this.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  }
+
+  private rebuildView(preferRef?: string, preferGroupName?: string, preferClear = false): void {
+    const tokens = this.queryTokens();
+    const filteredGroups: IndexedModelGroup[] = [];
+    let matching = 0;
     for (const bucket of this.indexedGroups) {
       const filtered =
         tokens.length === 0
           ? bucket.items
           : bucket.items.filter((entry) => matchesSearchTokens(entry.searchText, tokens));
       if (filtered.length === 0) continue;
-      rows.push({ kind: "group", name: bucket.name, isCustom: bucket.isCustom, count: filtered.length });
-      for (const entry of filtered) {
-        rows.push({ kind: "model", groupName: bucket.name, item: entry.item });
-        matching += 1;
+      filteredGroups.push({ name: bucket.name, isCustom: bucket.isCustom, items: filtered });
+      matching += filtered.length;
+    }
+    this.visibleGroups = filteredGroups;
+    this.matchingModels = matching;
+    this.activeGroupIndex = resolvePreferredGroupIndex(filteredGroups, preferRef, preferGroupName);
+    this.rebuildActiveRows(tokens, preferRef, preferClear);
+  }
+
+  private rebuildActiveRows(tokens: readonly string[], preferRef?: string, preferClear = false): void {
+    const rows: ModelPickerRow[] = [];
+    if (this.allowClear && matchesClearTokens(this.clearLabel, tokens)) {
+      rows.push({ kind: "clear", label: this.clearLabel });
+    }
+    const activeGroup = this.visibleGroups[this.activeGroupIndex];
+    if (activeGroup) {
+      for (const entry of activeGroup.items) {
+        rows.push({ kind: "model", groupName: activeGroup.name, item: entry.item });
       }
     }
-
     this.rows = rows;
-    this.matchingModels = matching;
     if (preferClear) {
       const clearIdx = rows.findIndex((r) => r.kind === "clear");
       if (clearIdx >= 0) {
@@ -174,7 +220,22 @@ export class GroupedModelPickerState {
         return;
       }
     }
-    this.selectedRowIndex = rows.findIndex(isSelectableRow);
+    const firstModel = rows.findIndex((r) => r.kind === "model");
+    this.selectedRowIndex = firstModel >= 0 ? firstModel : rows.findIndex(isSelectableRow);
+  }
+
+  selectGroup(index: number): boolean {
+    if (index < 0 || index >= this.visibleGroups.length || index === this.activeGroupIndex) return false;
+    this.activeGroupIndex = index;
+    this.rebuildActiveRows(this.queryTokens(), this.currentModelRef, false);
+    return true;
+  }
+
+  stepGroup(delta: -1 | 1): boolean {
+    const total = this.visibleGroups.length;
+    if (total <= 1) return false;
+    const next = this.activeGroupIndex < 0 ? 0 : (this.activeGroupIndex + delta + total) % total;
+    return this.selectGroup(next);
   }
 
   private moveSelection(delta: -1 | 1): void {
@@ -188,25 +249,6 @@ export class GroupedModelPickerState {
         return;
       }
     }
-  }
-
-  private jumpGroup(delta: -1 | 1): void {
-    const groupFirstIndices: number[] = [];
-    for (let i = 0; i < this.rows.length; i += 1) {
-      if (this.rows[i]?.kind === "group" && isSelectableRow(this.rows[i + 1])) {
-        groupFirstIndices.push(i + 1);
-      }
-    }
-    if (groupFirstIndices.length === 0) return;
-    let curGroupIdx = -1;
-    for (let g = 0; g < groupFirstIndices.length; g += 1) {
-      if ((groupFirstIndices[g] ?? 0) <= this.selectedRowIndex) curGroupIdx = g;
-    }
-    const nextIdx =
-      curGroupIdx < 0
-        ? 0
-        : (curGroupIdx + delta + groupFirstIndices.length) % groupFirstIndices.length;
-    this.selectedRowIndex = groupFirstIndices[nextIdx] ?? this.selectedRowIndex;
   }
 
   setPageStep(step: number): void {
@@ -233,6 +275,8 @@ export class GroupedModelPickerState {
     return {
       title: this.title,
       query: this.query,
+      groups: this.visibleGroups.map((g) => ({ name: g.name, isCustom: g.isCustom, count: g.items.length })),
+      activeGroupIndex: this.activeGroupIndex,
       rows: this.rows,
       selectedRowIndex: this.selectedRowIndex,
       totalModels: this.allModels.length,
@@ -262,6 +306,13 @@ export class GroupedModelPickerState {
         return;
       }
     }
+  }
+
+  hoverRow(rowIndex: number): boolean {
+    const row = this.rows[rowIndex];
+    if (!isSelectableRow(row) || this.selectedRowIndex === rowIndex) return false;
+    this.selectedRowIndex = rowIndex;
+    return true;
   }
 
   activateRow(rowIndex: number): ModelPickerAction | null {
@@ -295,8 +346,8 @@ export class GroupedModelPickerState {
     if (matchesKey(data, "pageDown")) { this.movePage(1); return true; }
     if (matchesKey(data, "home")) { this.jumpBoundary(false); return true; }
     if (matchesKey(data, "end")) { this.jumpBoundary(true); return true; }
-    if (matchesKey(data, "tab")) { this.jumpGroup(1); return true; }
-    if (matchesKey(data, "shift+tab")) { this.jumpGroup(-1); return true; }
+    if (matchesKey(data, "tab") || matchesKey(data, "right")) { this.stepGroup(1); return true; }
+    if (matchesKey(data, "shift+tab") || matchesKey(data, "left")) { this.stepGroup(-1); return true; }
     return false;
   }
 
@@ -304,28 +355,28 @@ export class GroupedModelPickerState {
     if (matchesKey(data, "backspace")) {
       if (this.query.length > 0) {
         this.query = Array.from(this.query).slice(0, -1).join("");
-        this.rebuildRows(this.selectedModelRef());
+        this.rebuildView(this.selectedModelRef(), this.activeGroupName());
       }
       return true;
     }
     if (matchesKey(data, "ctrl+w")) {
       if (this.query.length > 0) {
         this.query = this.query.trim() === "" ? "" : this.query.replace(/\s*\S+\s*$/, "");
-        this.rebuildRows(this.selectedModelRef());
+        this.rebuildView(this.selectedModelRef(), this.activeGroupName());
       }
       return true;
     }
     if (matchesKey(data, "ctrl+u")) {
       if (this.query.length > 0) {
         this.query = "";
-        this.rebuildRows(this.selectedModelRef());
+        this.rebuildView(this.selectedModelRef(), this.activeGroupName());
       }
       return true;
     }
     const inserted = extractPickerInsertText(data);
     if (inserted) {
       this.query += inserted;
-      this.rebuildRows(this.selectedModelRef());
+      this.rebuildView(this.selectedModelRef(), this.activeGroupName());
       return true;
     }
     return false;

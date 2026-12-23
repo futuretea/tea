@@ -19,6 +19,8 @@ export interface RewindPanelHitMap {
 
 export interface RewindPanelRenderOptions {
   readonly terminalRows?: number;
+  readonly windowStart?: number;
+  readonly onWindowStart?: (start: number) => void;
   readonly onHitMap?: (map: RewindPanelHitMap) => void;
 }
 
@@ -100,7 +102,8 @@ function renderCheckpointListPhase(
     defaultRows: MAX_VISIBLE_CHECKPOINTS,
   });
   state.setListViewportRows(maxVisible);
-  const win = computeBoundedListWindow(snap.candidates.length, snap.checkpointIndex, maxVisible);
+  const win = computeBoundedListWindow(snap.candidates.length, snap.checkpointIndex, maxVisible, options?.windowStart);
+  options?.onWindowStart?.(win.start);
   if (win.start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${win.start} newer above`)}`, width));
   for (let i = win.start; i < win.end; i += 1) {
     checkpointRowMap.set(lines.length, i);

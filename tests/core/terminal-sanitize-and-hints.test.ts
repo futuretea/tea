@@ -8,8 +8,10 @@ import {
 import {
   type ActionHintItem,
   type ActionHintTheme,
+  computeBoundedListWindow,
   findMouseHit,
   isLeftClick,
+  isPointerHoverOrPress,
   makeToggleableLinesComponent,
   renderFittedActionHints,
   renderFittedActionHintsWithHits,
@@ -166,6 +168,24 @@ describe("action-hint fitted footer & adaptive viewport primitives", () => {
     expect(findMouseHit(hits, toggleHit!.startX, 4)).toBeUndefined();
     expect(isLeftClick({ type: "click", button: "left" })).toBe(true);
     expect(isLeftClick({ type: "click", button: "right" })).toBe(false);
+    expect(isPointerHoverOrPress({ type: "move", button: "none" })).toBe(true);
+    expect(isPointerHoverOrPress({ type: "press", button: "left" })).toBe(true);
+    expect(isPointerHoverOrPress({ type: "press", button: "right" })).toBe(false);
+    expect(isPointerHoverOrPress({ type: "click", button: "left" })).toBe(false);
+
+    // Sticky computeBoundedListWindow keeps viewport fixed while cursor stays visible and slides minimally at edges
+    const w0 = computeBoundedListWindow(20, 0, 10, 0);
+    expect(w0).toEqual({ start: 0, end: 9 });
+    expect(computeBoundedListWindow(20, 8, 10, w0.start)).toEqual({ start: 0, end: 9 });
+    const wSlideDown = computeBoundedListWindow(20, 9, 10, w0.start);
+    expect(wSlideDown).toEqual({ start: 2, end: 10 });
+    // Stepping across tail-threshold item 11 slides by 1 row (3 -> 4) instead of jumping straight to tail start 11
+    const wMid = computeBoundedListWindow(20, 10, 10, 3);
+    expect(wMid).toEqual({ start: 3, end: 11 });
+    expect(computeBoundedListWindow(20, 11, 10, wMid.start)).toEqual({ start: 4, end: 12 });
+    expect(computeBoundedListWindow(20, 19, 10, wMid.start)).toEqual({ start: 11, end: 20 });
+    const wSlideUp = computeBoundedListWindow(20, 0, 10, wSlideDown.start);
+    expect(wSlideUp).toEqual({ start: 0, end: 9 });
 
     const card = makeToggleableLinesComponent(false, (_w, expanded) => [expanded ? "FULL" : "BRIEF"]);
     expect(card.render(40)).toEqual(["BRIEF"]);

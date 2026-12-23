@@ -21,6 +21,7 @@ export interface AskUserPanelHitMap {
 }
 
 export interface AskUserPanelRenderOptions {
+  readonly hoveredTabIndex?: number;
   readonly onHitMap?: (map: AskUserPanelHitMap) => void;
 }
 
@@ -33,6 +34,7 @@ function renderQuestionTabs(
   width: number,
   theme: FooterThemeAdapter,
   tabRow: number,
+  hoveredTabIndex?: number,
 ): { readonly lines: string[]; readonly tabHits: readonly MouseHitBox<number>[] } {
   const { questions } = state.request;
   if (questions.length <= 1) return { lines: [], tabHits: [] };
@@ -44,14 +46,15 @@ function renderQuestionTabs(
     const answered = snap.answers.has(q.id);
     const label = resolveQuestionTabLabel(q, idx);
     const num = idx + 1;
+    const hovered = idx === hoveredTabIndex;
     let rendered: string;
     if (idx === snap.stepIndex) {
       const mark = answered ? "✓ " : "";
       rendered = theme.bold(theme.fg("accent", `[${mark}${num} ${label}]`));
     } else if (answered) {
-      rendered = `${theme.fg("success", "✓")} ${theme.fg("muted", `${num} ${label}`)}`;
+      rendered = `${theme.fg("success", "✓")} ${theme.fg(hovered ? "text" : "muted", `${num} ${label}`)}`;
     } else {
-      rendered = theme.fg("dim", `${num} ${label}`);
+      rendered = theme.fg(hovered ? "text" : "dim", `${num} ${label}`);
     }
     const w = measureVisibleWidth(rendered);
     if (cursorX < width) {
@@ -320,7 +323,7 @@ export function renderAskUserPanel(
   const question = state.currentQuestion;
   const bodyWidth = Math.max(12, safeWidth - 4);
   const saved = snap.answers.get(question.id);
-  const tabs = renderQuestionTabs(state, safeWidth, theme, 1);
+  const tabs = renderQuestionTabs(state, safeWidth, theme, 1, options?.hoveredTabIndex);
 
   const lines: string[] = [
     renderPanelDivider(titleParts.join(" · "), safeWidth, theme, "accent"),

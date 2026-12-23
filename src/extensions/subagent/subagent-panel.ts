@@ -21,8 +21,6 @@ import { DEFAULT_SUBAGENT_MAX_TURNS, DEFAULT_SUBAGENT_TIMEOUT_MS } from "../../c
 import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,
-  findMouseHit,
-  isLeftClick,
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
@@ -133,20 +131,13 @@ export class TeaSubagentDashboard {
       this.tui.requestRender();
       return { handled: true };
     }
-    if (!isLeftClick(event) || this.state.snapshot.view !== "list") return undefined;
-    const tab = findMouseHit(this.lastHitMap?.tabHits ?? [], event.x, event.y);
-    if (tab && this.state.selectTab(tab)) { this.tui.requestRender(); return { handled: true }; }
-    const y = typeof event.y === "number" ? event.y : -1;
-    const runIdx = this.lastHitMap?.runRowMap.get(y);
-    if (runIdx !== undefined && this.state.openRunDetailAt(runIdx)) { this.tui.requestRender(); return { handled: true }; }
-    const agentIdx = this.lastHitMap?.agentRowMap.get(y);
-    if (agentIdx !== undefined) {
-      const action = this.state.clickAgentAt(agentIdx);
-      if (action) this.closeWith(action);
-      else this.tui.requestRender();
-      return { handled: true };
+    const outcome = this.state.handleListMouse(event, this.lastHitMap);
+    if (outcome.action) {
+      this.closeWith(outcome.action);
+      return outcome.result;
     }
-    return undefined;
+    if (outcome.render) this.tui.requestRender();
+    return outcome.result;
   }
 
   invalidate(): void {

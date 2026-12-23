@@ -21,6 +21,7 @@ import {
   type TuiMouseResultLike,
   findMouseHit,
   isLeftClick,
+  isPointerHoverOrPress,
 } from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
@@ -37,6 +38,7 @@ export class TeaAskUserPanel {
   private readonly theme: FooterThemeAdapter;
   private readonly onDone: (outcome: AskUserPanelOutcome) => void;
   private lastHitMap: AskUserPanelHitMap | null = null;
+  private hoveredTabIndex: number | undefined = undefined;
   private closed = false;
 
   constructor(
@@ -53,6 +55,7 @@ export class TeaAskUserPanel {
 
   handleInput(data: string): void {
     if (this.closed) return;
+    this.hoveredTabIndex = undefined;
     const outcome = this.state.handleInput(data);
     if (outcome) {
       this.closeWith(outcome);
@@ -61,15 +64,36 @@ export class TeaAskUserPanel {
     this.tui.requestRender();
   }
 
+  private handleHoverMouse(x: number | undefined, y: number | undefined): TuiMouseResultLike | undefined {
+    const tabIdx = findMouseHit(this.lastHitMap?.tabHits ?? [], x, y);
+    let changed = false;
+    if (tabIdx !== this.hoveredTabIndex) {
+      this.hoveredTabIndex = tabIdx;
+      changed = true;
+    }
+    const optIdx = tabIdx === undefined && typeof y === "number" ? this.lastHitMap?.optionRowMap.get(y) : undefined;
+    if (optIdx !== undefined && this.state.hoverOptionAt(optIdx)) {
+      changed = true;
+    }
+    if (changed) {
+      this.tui.requestRender();
+      return { handled: true, render: true };
+    }
+    return tabIdx !== undefined || optIdx !== undefined ? { handled: true, render: false } : undefined;
+  }
+
   handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
     if (this.closed) return undefined;
     if (event.type === "wheel" && event.wheelDelta) {
+      this.hoveredTabIndex = undefined;
       if (this.state.scrollOptionsByDelta(event.wheelDelta)) this.tui.requestRender();
       return { handled: true };
     }
+    if (isPointerHoverOrPress(event)) return this.handleHoverMouse(event.x, event.y);
     if (!isLeftClick(event)) return undefined;
     const tabIdx = findMouseHit(this.lastHitMap?.tabHits ?? [], event.x, event.y);
     if (tabIdx !== undefined) {
+      this.hoveredTabIndex = undefined;
       if (this.state.selectStep(tabIdx)) this.tui.requestRender();
       return { handled: true };
     }
@@ -85,6 +109,7 @@ export class TeaAskUserPanel {
 
   render(width: number): string[] {
     return renderAskUserPanel(this.state, width, this.theme, this.focused, {
+      hoveredTabIndex: this.hoveredTabIndex,
       onHitMap: (map) => { this.lastHitMap = map; },
     });
   }

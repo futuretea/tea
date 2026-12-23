@@ -7,10 +7,16 @@ import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,
+  findMouseHit,
   isLeftClick,
+  isPointerHoverOrPress,
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
-import { type ModelPickerHitMap, renderGroupedModelPicker } from "../../core/tui/model-picker-render.js";
+import {
+  type ModelPickerHitMap,
+  type ModelPickerTabHit,
+  renderGroupedModelPicker,
+} from "../../core/tui/model-picker-render.js";
 import {
   GroupedModelPickerState,
   type ModelPickerAction,
@@ -71,6 +77,8 @@ class TeaGroupedModelPickerComponent {
   private cachedRows: number | undefined = undefined;
   private cachedLines: string[] | null = null;
   private lastHitMap: ModelPickerHitMap | null = null;
+  private lastWindowStart: number | undefined = undefined;
+  private hoveredTab: ModelPickerTabHit | undefined = undefined;
 
   constructor(
     state: GroupedModelPickerState,
@@ -95,7 +103,11 @@ class TeaGroupedModelPickerComponent {
 
   private applyRefreshOutcome(gen: number, res: ModelPickerRefreshResult): void {
     if (this.closed || gen !== this.refreshGen) return;
-    if (res.models && res.models.length > 0) this.state.updateModels(res.models);
+    if (res.models && res.models.length > 0) {
+      this.state.updateModels(res.models);
+      this.hoveredTab = undefined;
+      this.lastWindowStart = undefined;
+    }
     this.state.setStatusMessage(res.error ?? res.note);
   }
 
@@ -138,11 +150,20 @@ class TeaGroupedModelPickerComponent {
 
   handleInput(data: string): void {
     if (this.closed) return;
+    this.hoveredTab = undefined;
     if (this.onRefresh && matchesKey(data, "ctrl+r")) {
       void this.triggerRefresh(true);
       return;
     }
+    const prevSnap = this.state.snapshot;
+    const prevGroupName = prevSnap.groups[prevSnap.activeGroupIndex]?.name;
+    const prevQuery = prevSnap.query;
     const action = this.state.handleInput(data);
+    const nextSnap = this.state.snapshot;
+    const nextGroupName = nextSnap.groups[nextSnap.activeGroupIndex]?.name;
+    if (nextSnap.query !== prevQuery || nextGroupName !== prevGroupName) {
+      this.lastWindowStart = undefined;
+    }
     this.invalidate();
     if (action) {
       this.closed = true;
@@ -153,15 +174,57 @@ class TeaGroupedModelPickerComponent {
     this.tui.requestRender();
   }
 
+  private sameTabHit(a: ModelPickerTabHit | undefined, b: ModelPickerTabHit | undefined): boolean {
+    if (a === b) return true;
+    if (!a || !b || a.kind !== b.kind) return false;
+    return a.kind !== "group" || (b.kind === "group" && a.index === b.index);
+  }
+
+  private handleHoverMouse(x: number | undefined, y: number | undefined): TuiMouseResultLike | undefined {
+    const tabHit = findMouseHit(this.lastHitMap?.tabHits ?? [], x, y);
+    let changed = false;
+    if (!this.sameTabHit(this.hoveredTab, tabHit)) {
+      this.hoveredTab = tabHit;
+      changed = true;
+    }
+    const rowIndex = tabHit === undefined && typeof y === "number" ? this.lastHitMap?.rowMap.get(y) : undefined;
+    if (rowIndex !== undefined && this.state.hoverRow(rowIndex)) {
+      changed = true;
+    }
+    if (changed) {
+      this.invalidate();
+      this.tui.requestRender();
+      return { handled: true, render: true };
+    }
+    return tabHit !== undefined || rowIndex !== undefined ? { handled: true, render: false } : undefined;
+  }
+
   handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
     if (this.closed) return undefined;
     if (event.type === "wheel" && event.wheelDelta) {
+      this.hoveredTab = undefined;
       this.state.scrollByDelta(event.wheelDelta);
       this.invalidate();
       this.tui.requestRender();
       return { handled: true };
     }
-    if (isLeftClick(event) && typeof event.y === "number") {
+    if (isPointerHoverOrPress(event)) return this.handleHoverMouse(event.x, event.y);
+    if (!isLeftClick(event)) return undefined;
+    const tabHit = findMouseHit(this.lastHitMap?.tabHits ?? [], event.x, event.y);
+    if (tabHit) {
+      this.hoveredTab = undefined;
+      const switched =
+        tabHit.kind === "group"
+          ? this.state.selectGroup(tabHit.index)
+          : this.state.stepGroup(tabHit.kind === "prev" ? -1 : 1);
+      if (switched) {
+        this.lastWindowStart = undefined;
+        this.invalidate();
+        this.tui.requestRender();
+      }
+      return { handled: true };
+    }
+    if (typeof event.y === "number") {
       const rowIndex = this.lastHitMap?.rowMap.get(event.y);
       if (rowIndex !== undefined) {
         const action = this.state.activateRow(rowIndex);
@@ -186,6 +249,9 @@ class TeaGroupedModelPickerComponent {
     this.cachedRows = terminalRows;
     this.cachedLines = renderGroupedModelPicker(this.state, safeWidth, this.theme, {
       terminalRows,
+      hoveredTab: this.hoveredTab,
+      windowStart: this.lastWindowStart,
+      onWindowStart: (start) => { this.lastWindowStart = start; },
       onHitMap: (map) => { this.lastHitMap = map; },
     });
     return this.cachedLines;

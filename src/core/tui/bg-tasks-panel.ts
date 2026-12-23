@@ -26,6 +26,8 @@ export interface BgTasksPanelHitMap {
 
 export interface BgTasksPanelRenderOptions {
   readonly terminalRows?: number;
+  readonly windowStart?: number;
+  readonly onWindowStart?: (start: number) => void;
   readonly onHitMap?: (map: BgTasksPanelHitMap) => void;
 }
 
@@ -113,6 +115,12 @@ export class BgTasksPanelState {
     const total = this.tasks.length;
     if (this.view !== "list" || total === 0 || delta === 0) return;
     this.selectedIndex = Math.max(0, Math.min(total - 1, this.selectedIndex + (delta > 0 ? 1 : -1)));
+  }
+
+  hoverTaskAt(index: number): boolean {
+    if (this.view !== "list" || index < 0 || index >= this.tasks.length || this.selectedIndex === index) return false;
+    this.selectedIndex = index;
+    return true;
   }
 
   openTaskLogsAt(index: number): boolean {
@@ -365,7 +373,8 @@ function renderListView(
     defaultRows: MAX_LIST_ROWS,
   });
   state.syncListBounds(maxListRows);
-  const { start, end } = computeBoundedListWindow(snap.tasks.length, snap.selectedIndex, maxListRows);
+  const { start, end } = computeBoundedListWindow(snap.tasks.length, snap.selectedIndex, maxListRows, options?.windowStart);
+  options?.onWindowStart?.(start);
   if (start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${start} above`)}`, width));
 
   for (let i = start; i < end; i += 1) {

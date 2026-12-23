@@ -739,11 +739,13 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
     const catLines = overlay.render(80);
     expect(catLines[1]).toContain("[Catalog");
 
-    // Left-click second catalog row selects it
+    // Hovering second catalog row moves › cursor before click
     const secondName = catalog[1]?.name;
     if (secondName) {
       const secondRow = catLines.findIndex((l) => l.includes(secondName));
       expect(secondRow).toBeGreaterThan(0);
+      expect(overlay.handleMouse({ type: "move", button: "none", x: 8, y: secondRow })).toEqual({ handled: true, render: true });
+      expect(overlay.render(80)[secondRow]).toContain(" › ");
       expect(overlay.handleMouse({ type: "click", button: "left", x: 8, y: secondRow })).toEqual({ handled: true });
       const afterClick = overlay.render(80);
       expect(afterClick[secondRow]).toContain(" › ");

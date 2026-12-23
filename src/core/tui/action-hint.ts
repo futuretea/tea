@@ -94,6 +94,10 @@ export function isLeftClick(event: TuiMouseEventLike): boolean {
   return event.type === "click" && event.button === "left";
 }
 
+export function isPointerHoverOrPress(event: TuiMouseEventLike): boolean {
+  return event.type === "move" || (event.type === "press" && event.button === "left");
+}
+
 /**
  * Shared vertical list navigation key handler (`↑↓`, `j`/`k`, `PgUp`/`PgDn`, `Home`/`End`, `g`/`G`).
  * Returns the next item index if `data` matched a navigation key, otherwise `undefined`.
@@ -253,24 +257,56 @@ export function resolveAdaptivePanelViewport(params: AdaptivePanelViewportParams
   return Math.min(maxBodyRows, boundedTarget);
 }
 
+function computeWindowEnd(total: number, start: number, budget: number): number {
+  const slotsAfterTop = Math.max(1, budget - (start > 0 ? 1 : 0));
+  const hasBelow = start + slotsAfterTop < total;
+  const visibleCount = hasBelow ? Math.max(1, slotsAfterTop - 1) : total - start;
+  return Math.min(total, start + visibleCount);
+}
+
+function clampStickyWindowStart(total: number, start: number, budget: number): number {
+  const maxTailStart = Math.max(0, total - Math.max(1, budget - 1));
+  return Math.max(0, Math.min(start, maxTailStart));
+}
+
 /**
- * Computes a `[start, end)` slice centered on `cursor` whose rendered rows plus
- * optional `… above`/`… below` overflow indicators stay within `maxTotalRows`.
+ * Computes a `[start, end)` slice whose rendered rows plus optional
+ * `… above`/`… below` overflow indicators stay within `maxTotalRows`.
+ * When `stickyStart` is provided, keeps the existing viewport fixed while
+ * `cursor` remains visible (preventing scroll jitter on mouse hover), and
+ * slides minimally when `cursor` moves outside the viewport.
  */
 export function computeBoundedListWindow(
   total: number,
   cursor: number,
   maxTotalRows: number,
+  stickyStart?: number,
 ): { readonly start: number; readonly end: number } {
   const budget = Math.max(1, Math.floor(maxTotalRows));
   if (total <= budget) return { start: 0, end: total };
+  const clampedCursor = Math.max(0, Math.min(total - 1, cursor));
+  if (stickyStart !== undefined && Number.isFinite(stickyStart) && budget >= 3) {
+    let start = clampStickyWindowStart(total, Math.floor(stickyStart), budget);
+    let end = computeWindowEnd(total, start, budget);
+    if (clampedCursor < start) {
+      start = clampStickyWindowStart(total, clampedCursor, budget);
+      end = computeWindowEnd(total, start, budget);
+    } else if (clampedCursor >= end) {
+      const targetStart = clampedCursor - Math.max(1, budget - 2) + 1;
+      start = clampStickyWindowStart(total, targetStart, budget);
+      end = computeWindowEnd(total, start, budget);
+      while (clampedCursor >= end && start < total - 1) {
+        start += 1;
+        end = computeWindowEnd(total, start, budget);
+      }
+    }
+    return { start, end };
+  }
   const innerSlots = Math.max(1, budget - 2);
-  let start = Math.max(0, Math.min(cursor - Math.floor(innerSlots / 2), total - innerSlots));
+  let start = Math.max(0, Math.min(clampedCursor - Math.floor(innerSlots / 2), total - innerSlots));
+  const end = computeWindowEnd(total, start, budget);
   const slotsAfterTop = Math.max(1, budget - (start > 0 ? 1 : 0));
-  const hasBelow = start + slotsAfterTop < total;
-  const visibleCount = hasBelow ? Math.max(1, slotsAfterTop - 1) : total - start;
-  const end = Math.min(total, start + visibleCount);
-  if (!hasBelow && end - start < slotsAfterTop) {
+  if (end >= total && end - start < slotsAfterTop) {
     start = Math.max(0, end - slotsAfterTop);
   }
   return { start, end };
