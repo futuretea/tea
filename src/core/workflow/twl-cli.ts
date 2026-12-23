@@ -246,6 +246,25 @@ export async function renderTwlMermaidAsync(
   return res.ok && res.stdout.trim() ? res.stdout.trim() : null;
 }
 
+export async function validateAndRenderTwlDraftAsync(
+  twlContent: string,
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
+): Promise<{ ok: true; ir: CompiledTwlWorkflow; mermaid: string | null } | { ok: false; error: string }> {
+  if (Buffer.byteLength(twlContent, "utf8") > MAX_TWL_SOURCE_BYTES) {
+    return { ok: false, error: `TWL content exceeds ${MAX_TWL_SOURCE_BYTES} byte limit.` };
+  }
+  return await withTempTwlFileAsync("draft.twl", twlContent, async (tmpPath) => {
+    const [compiled, mermaid] = await Promise.all([
+      compileTwlFileAsync(tmpPath, repoRoot, env, signal),
+      renderTwlMermaidAsync(tmpPath, repoRoot, env, signal),
+    ]);
+    if (!compiled.ok) return compiled;
+    return { ok: true, ir: compiled.ir, mermaid };
+  });
+}
+
 export function generateSafeRunId(prefix = "run"): string {
   const cleanPrefix = prefix.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 16) || "run";
   const stamp = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);

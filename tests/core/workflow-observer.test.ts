@@ -2,7 +2,8 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WorkflowDashboardOverlay } from "../../src/extensions/workflow/workflow-panel.js";
 import type { FooterThemeAdapter } from "../../src/core/tui-footer.js";
 import {
   renderWorkflowCatalogSection,
@@ -503,5 +504,68 @@ describe("extractSessionWorkflowSummary & formatSessionWorkflowSummary", () => {
     const fallbackSummary = extractSessionWorkflowSummary(fallbackCtx);
     expect(fallbackSummary.userTurnCount).toBe(1);
     expect(fallbackSummary.skillsUsed).toEqual(["refactor"]);
+  });
+
+  it("caches WorkflowDashboardOverlay run-tab lines across scrolls and skips no-op live refresh redraws", () => {
+    vi.useFakeTimers();
+    try {
+      const dir = makeTempDir("tea-wf-panel-cache-");
+      const runPath = join(dir, "run.json");
+      const nodes: Record<string, unknown> = {};
+      for (let i = 1; i <= 30; i += 1) {
+        nodes[`step-${i}`] = { id: `step-${i}`, spec: { execution: "coordinator" }, status: i === 1 ? "running" : "pending", attempts: [] };
+      }
+      writeFileSync(runPath, JSON.stringify(makeRunJson({ nodes })), "utf8");
+      let activeSnap = readWorkflowRunSnapshot(runPath)!;
+
+      let fgCalls = 0;
+      const countingTheme: FooterThemeAdapter = {
+        fg(_c, text) { fgCalls += 1; return text; },
+        bold(text) { return text; },
+      };
+      let renderRequests = 0;
+      const overlay = new WorkflowDashboardOverlay(
+        { terminal: { rows: 24 }, requestRender: () => { renderRequests += 1; } },
+        countingTheme,
+        {
+          activeRun: activeSnap,
+          discoveredRuns: [],
+          catalog: [],
+          loadPreview: async () => "",
+          refreshSnapshot: () => ({ activeRun: activeSnap, discoveredRuns: [] }),
+        },
+        () => {},
+      );
+
+      // Initial render builds all 30 node rows; scrolling reuses cached run-tab lines
+      overlay.render(80);
+      expect(fgCalls).toBeGreaterThan(80);
+      const beforeScroll = fgCalls;
+      overlay.handleInput("j");
+      overlay.render(80);
+      expect(fgCalls - beforeScroll).toBeLessThan(35);
+
+      // Unchanged live refresh interval tick must NOT trigger redundant requestRender()
+      const rendersBeforeTick = renderRequests;
+      vi.advanceTimersByTime(1500);
+      expect(renderRequests).toBe(rendersBeforeTick);
+
+      // Revision update triggers live refresh + requestRender() and invalidates run-tab cache
+      activeSnap = { ...activeSnap, revision: activeSnap.revision + 1 };
+      const beforeUpdate = fgCalls;
+      vi.advanceTimersByTime(1500);
+      expect(renderRequests).toBe(rendersBeforeTick + 1);
+      overlay.render(80);
+      expect(fgCalls - beforeUpdate).toBeGreaterThan(80);
+
+      // Explicit invalidate() forces rebuild
+      const beforeInv = fgCalls;
+      overlay.invalidate();
+      overlay.render(80);
+      expect(fgCalls - beforeInv).toBeGreaterThan(80);
+      overlay.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

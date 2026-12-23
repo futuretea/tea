@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolveMountedAgents } from "../../core/agent-cards.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { resolveExternalMounts } from "../../core/mounts.js";
+import { expandMountPacks, resolveExternalMounts } from "../../core/mounts.js";
 import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
 import {
   type DiscoveredWorkflow,
@@ -53,6 +53,13 @@ interface WorkflowCompletionCache {
 
 const COMPLETION_CACHE_TTL_MS = 2_000;
 
+function loadWorkflowCatalogOnly(cwd: string, env: NodeJS.ProcessEnv): DiscoveredWorkflow[] {
+  const teaHome = resolveTeaHome(env);
+  const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
+  const expanded = expandMountPacks(effective.mounts, cwd);
+  return discoverWorkflowCatalog({ cwd, teaHome, packWorkflowDirs: expanded.workflows });
+}
+
 function loadCachedCatalogEntries(
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -62,7 +69,7 @@ function loadCachedCatalogEntries(
   if (cache && cache.cwd === cwd && now - cache.atMs < COMPLETION_CACHE_TTL_MS) {
     return cache.entries;
   }
-  const entries = loadCatalogContext(cwd, env).catalog;
+  const entries = loadWorkflowCatalogOnly(cwd, env);
   if (cache) {
     cache.cwd = cwd;
     cache.atMs = now;
@@ -198,6 +205,16 @@ async function handleShowCommand(rawRest: string, ctx: ExtensionContext, env: No
     ctx.ui.notify("Usage: /wf show <name> [--raw]", "warning");
     return;
   }
+  if (rawMode) {
+    const entry = loadWorkflowCatalogOnly(ctx.cwd, env).find((item) => item.name === name);
+    if (!entry) {
+      ctx.ui.notify(`Workflow "${name}" not found. Run /wf list to see available workflows.`, "error");
+      return;
+    }
+    const sourceText = readWorkflowSourceText(entry);
+    ctx.ui.notify(sourceText ? sanitizeCardText(sourceText) : `Unable to read workflow "${entry.name}".`, sourceText ? "info" : "error");
+    return;
+  }
   const { mountedSkillNames, mountedAgents, catalog } = loadCatalogContext(ctx.cwd, env);
   const entry = catalog.find((item) => item.name === name);
   if (!entry) {
@@ -207,10 +224,6 @@ async function handleShowCommand(rawRest: string, ctx: ExtensionContext, env: No
   const sourceText = readWorkflowSourceText(entry);
   if (!sourceText) {
     ctx.ui.notify(`Unable to read workflow "${entry.name}".`, "error");
-    return;
-  }
-  if (rawMode) {
-    ctx.ui.notify(sanitizeCardText(sourceText), "info");
     return;
   }
   const compiled = await compileDiscoveredWorkflow(entry, sourceText, ctx.cwd, env);
@@ -386,8 +399,8 @@ async function handleDefaultOverviewCommand(
   observer.syncFromBranchBash(ctx, false);
   const { catalog, mountedSkillNames, mountedAgents } = loadCatalogContext(ctx.cwd, env);
   const skillSet = new Set(mountedSkillNames);
-  const loadLiveSnapshot = () => ({
-    activeRun: observer.refreshRun(ctx, { notifyOnTerminal: false, force: true }),
+  const loadLiveSnapshot = (force = false) => ({
+    activeRun: observer.refreshRun(ctx, { notifyOnTerminal: false, force }),
     discoveredRuns: discoverActiveWorkflowRuns(ctx.cwd, { maxRuns: 20, includeBlocked: true }),
   });
 
@@ -395,14 +408,14 @@ async function handleDefaultOverviewCommand(
   let activeSnap: ReturnType<typeof observer.refreshRun> = null;
   let openedOverlay = false;
   while (!ctx.signal?.aborted) {
-    const live = loadLiveSnapshot();
+    const live = loadLiveSnapshot(true);
     activeSnap = live.activeRun;
     const panelAction = await openWorkflowDashboardOverlay(ctx, {
       activeRun: live.activeRun,
       discoveredRuns: live.discoveredRuns,
       catalog,
       initialTab,
-      refreshSnapshot: loadLiveSnapshot,
+      refreshSnapshot: () => loadLiveSnapshot(false),
       loadPreview: (entry, mode, signal) =>
         renderWorkflowEntryPreview(entry, mode, skillSet, mountedAgents, ctx.cwd, env, signal),
       signal: ctx.signal,
@@ -474,7 +487,7 @@ export async function dispatchWorkflowSlashCommand(
     help: () => ctx.ui.notify(WORKFLOW_USAGE, "info"),
     "-h": () => ctx.ui.notify(WORKFLOW_USAGE, "info"),
     "--help": () => ctx.ui.notify(WORKFLOW_USAGE, "info"),
-    list: () => ctx.ui.notify(formatWorkflowCatalogList(loadCatalogContext(ctx.cwd, env).catalog), "info"),
+    list: () => ctx.ui.notify(formatWorkflowCatalogList(loadWorkflowCatalogOnly(ctx.cwd, env)), "info"),
     show: () => handleShowCommand(rest, ctx, env),
     new: () => handleNewCommand(pi, rest, ctx, env),
     save: () => handleSaveCommand(pi, rest, ctx, env),

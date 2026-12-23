@@ -280,13 +280,16 @@ export function saveWorkflowDefinition(args: {
   guardrails?: GuardrailsConfig;
   readonlyModeEnabled?: boolean;
   env?: NodeJS.ProcessEnv;
+  skipValidation?: boolean;
 }): { ok: true; filePath: string } | { ok: false; error: string } {
   const preflight = preflightWorkflowSave(args);
   if (!preflight.ok) return preflight;
   const { targetPath } = preflight;
 
-  const validated = validateTwlTextSync(args.twlContent, args.cwd, args.env);
-  if (!validated.ok) return { ok: false, error: `Workflow failed TWL validation:\n${validated.error}` };
+  if (!args.skipValidation) {
+    const validated = validateTwlTextSync(args.twlContent, args.cwd, args.env);
+    if (!validated.ok) return { ok: false, error: `Workflow failed TWL validation:\n${validated.error}` };
+  }
 
   const targetDir = dirname(targetPath);
   const dirMode = args.scope === "user" ? 0o700 : 0o755;

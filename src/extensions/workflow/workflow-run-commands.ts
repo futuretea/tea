@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolveMountedAgents } from "../../core/agent-cards.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { resolveExternalMounts } from "../../core/mounts.js";
+import { expandMountPacks, resolveExternalMounts } from "../../core/mounts.js";
 import { verifyProjectTrust } from "../../core/trust-ledger.js";
 import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
 import {
@@ -173,7 +173,6 @@ async function authorizeProjectWorkflowRun(
   ir: CompiledTwlWorkflow,
   teaHome: string,
   effective: ReturnType<typeof resolveEffectiveConfigCached>["effective"],
-  mounts: ReturnType<typeof resolveExternalMounts>,
   ctx: ExtensionContext,
 ): Promise<boolean> {
   if (entry.source !== "project") return true;
@@ -184,6 +183,7 @@ async function authorizeProjectWorkflowRun(
     }
     return true;
   }
+  const mounts = resolveExternalMounts(effective.mounts, ctx.cwd);
   const mountedSkills = new Set([...mounts.skills.always.map((s) => s.name), ...mounts.skills.manual.map((s) => s.name)]);
   const mountedAgents = resolveMountedAgents(effective.mounts.agents, effective.subagents, ctx.cwd, undefined, effective.mounts.packs).agents;
   const preview = formatWorkflowPreviewCard({
@@ -262,8 +262,8 @@ export async function handleWorkflowRunSubcommand(
     notifySafe(ctx, "Usage: /wf run <name> [scope=src,docs] [param=value ...]", "warning");
     return;
   }
-  const mounts = resolveExternalMounts(effective.mounts, ctx.cwd);
-  const entry = resolveWorkflowByName(parsed.target, { cwd: ctx.cwd, teaHome, packWorkflowDirs: mounts.workflowDirs });
+  const expanded = expandMountPacks(effective.mounts, ctx.cwd);
+  const entry = resolveWorkflowByName(parsed.target, { cwd: ctx.cwd, teaHome, packWorkflowDirs: expanded.workflows });
   if (!entry) {
     notifySafe(ctx, `Workflow "${sanitizeSingleLine(parsed.target)}" not found. Run /wf list to see available workflows.`, "error");
     return;
@@ -278,7 +278,7 @@ export async function handleWorkflowRunSubcommand(
     notifySafe(ctx, sanitizeSingleLine(runsDirCheck.error), "error");
     return;
   }
-  if (!(await authorizeProjectWorkflowRun(entry, compiled.ir, teaHome, effective, mounts, ctx))) return;
+  if (!(await authorizeProjectWorkflowRun(entry, compiled.ir, teaHome, effective, ctx))) return;
 
   const filled = await collectMissingRequiredParams(compiled.ir, parsed.params, ctx);
   if (!filled.ok) { notifySafe(ctx, filled.error, "warning"); return; }

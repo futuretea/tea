@@ -178,6 +178,7 @@ export function renderWorkflowCatalogSection(args: {
 
 export function renderWorkflowPreviewLines(args: {
   previewText: string;
+  preSplitLines?: readonly string[];
   previewMode: "card" | "raw";
   loading: boolean;
   scrollOffset: number;
@@ -185,13 +186,15 @@ export function renderWorkflowPreviewLines(args: {
   innerWidth: number;
   theme: FooterThemeAdapter;
 }): { lines: string[]; maxScroll: number } {
-  const { previewText, previewMode, loading, scrollOffset, maxLines, innerWidth, theme } = args;
+  const { previewText, preSplitLines, previewMode, loading, scrollOffset, maxLines, innerWidth, theme } = args;
   const label = previewMode === "raw" ? "Preview (raw .twl)" : "Preview (contract)";
   const header = truncateAnsiToWidth(`  ${theme.fg("accent", label)}${loading ? theme.fg("dim", " · loading…") : ""}`, innerWidth);
   const bodyBudget = Math.max(1, maxLines - 1);
-  const rawLines = previewText
-    ? sanitizeCardText(previewText).split("\n")
-    : [loading ? "Loading workflow preview…" : "(select a workflow to preview)"];
+  const rawLines = preSplitLines
+    ? preSplitLines
+    : previewText
+      ? sanitizeCardText(previewText).split("\n")
+      : [loading ? "Loading workflow preview…" : "(select a workflow to preview)"];
   const maxScroll = Math.max(0, rawLines.length - bodyBudget);
   const clamped = Math.max(0, Math.min(scrollOffset, maxScroll));
   const slice = rawLines.slice(clamped, clamped + bodyBudget).map((line) =>

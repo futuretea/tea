@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -336,5 +336,73 @@ describe("workflow observer extension self-check", () => {
     for (const bad of ["\x1b", "\x07", "\x9b", bidi, "\n", "\r"]) {
       expect(termNote).not.toContain(bad);
     }
+  });
+
+  it("skips redundant setWidget calls on unchanged stat hits and caches rendered active workflow widget lines by width", async () => {
+    const harness = createHarness();
+    const repo = makeTempDir("tea-wf-widget-cache-");
+    const runDir = join(repo, ".tea-workflow", "runs", "cache-flow", "r1");
+    mkdirSync(runDir, { recursive: true });
+    const runPath = join(runDir, "run.json");
+    writeRun(runPath, "cache-flow", "active", 1);
+
+    let setWidgetCalls = 0;
+    let lastFactory: ((tui: unknown, theme: unknown) => { render(w: number): string[]; invalidate(): void }) | undefined;
+    const baseCtx = harness.makeCtx(repo, "tui");
+    const ctx = {
+      ...baseCtx,
+      ui: {
+        ...baseCtx.ui,
+        setWidget(key: string, content: unknown) {
+          if (key === "tea-workflow-active" && typeof content === "function") {
+            setWidgetCalls += 1;
+            lastFactory = content as typeof lastFactory;
+          }
+          (baseCtx.ui as { setWidget: (k: string, c: unknown) => void }).setWidget(key, content);
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    await harness.emit("session_start", {}, ctx);
+    expect(setWidgetCalls).toBe(1);
+
+    // Unchanged run.json across before_agent_start / tool_result / agent_settled must NOT recreate the widget
+    await harness.emit("before_agent_start", { systemPromptOptions: { contextFiles: [], skills: [], sections: {} } }, ctx);
+    await harness.emit("tool_result", { toolName: "bash", isError: false, input: { command: "echo hi" }, content: "hi" }, ctx);
+    await harness.emit("agent_settled", { aborted: false }, ctx);
+    expect(setWidgetCalls).toBe(1);
+
+    // Mounted widget component caches lines at identical width and invalidates on width change or invalidate()
+    const comp = lastFactory!(undefined, { fg: (_c: string, s: string) => s, bold: (s: string) => s });
+    const l80a = comp.render(80);
+    expect(comp.render(80)).toBe(l80a);
+    const l60 = comp.render(60);
+    expect(l60).not.toBe(l80a);
+    comp.invalidate();
+    expect(comp.render(60)).not.toBe(l60);
+
+    // Passing a distinct ctx.ui instance on an unchanged stat hit must re-sync the widget
+    let altSetWidgetCalls = 0;
+    const altCtx = {
+      ...baseCtx,
+      ui: {
+        ...baseCtx.ui,
+        setWidget(key: string, content: unknown) {
+          if (key === "tea-workflow-active" && typeof content === "function") altSetWidgetCalls += 1;
+          (baseCtx.ui as { setWidget: (k: string, c: unknown) => void }).setWidget(key, content);
+        },
+      },
+    } as unknown as ExtensionContext;
+    await harness.emit("agent_settled", { aborted: false }, altCtx);
+    expect(altSetWidgetCalls).toBe(1);
+
+    // Modifying run.json deterministically invalidates statKey (even on coarse-mtime FS) and updates widget output
+    writeRun(runPath, "cache-flow", "blocked", 10);
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(runPath, future, future);
+    await harness.emit("agent_settled", { aborted: false }, ctx);
+    expect(setWidgetCalls).toBe(2);
+    const updatedComp = lastFactory!(undefined, { fg: (_c: string, s: string) => s, bold: (s: string) => s });
+    expect(updatedComp.render(80).join("\n")).toContain("blocked");
   });
 });

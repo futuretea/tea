@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
+import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
 import type { DiscoveredWorkflow } from "../../core/workflow/catalog.js";
 import {
@@ -69,6 +70,17 @@ function resolveRunTabAction(data: string, run: WorkflowRunSnapshot): WorkflowPa
   return null;
 }
 
+function snapshotFingerprint(snap: WorkflowRunSnapshot | null): string {
+  if (!snap) return "none";
+  return `${snap.runPath}:${snap.revision}:${snap.status}:${snap.updatedAt}:${snap.pendingDecisions.length}`;
+}
+
+function liveStateFingerprint(
+  activeRun: WorkflowRunSnapshot | null,
+  discoveredRuns: readonly WorkflowRunSnapshot[],
+): string {
+  return `${snapshotFingerprint(activeRun)}|${discoveredRuns.map(snapshotFingerprint).join(",")}`;
+}
 function resolveCatalogShortcutAction(data: string, row: WorkflowCatalogRow | undefined): WorkflowPanelAction | null {
   if (data === "n") return { kind: "new" };
   if (data === "s") return { kind: "save" };
@@ -97,6 +109,9 @@ export class WorkflowDashboardOverlay {
   private lastRunTotalLines = 0;
   private lastPreviewMaxScroll = 0;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
+  private lastLiveFingerprint = "";
+  private runLinesCache: { run: WorkflowRunSnapshot | null; width: number; theme: FooterThemeAdapter; lines: string[] } | null = null;
+  private previewLinesCache: { text: string; lines: string[] } | null = null;
 
   constructor(
     private readonly tui: WorkflowPanelTui,
@@ -111,6 +126,7 @@ export class WorkflowDashboardOverlay {
         ? "run"
         : "catalog");
     this.rows = buildWorkflowCatalogRows(input.catalog, input.discoveredRuns, this.activeRun?.runPath ?? null);
+    this.lastLiveFingerprint = liveStateFingerprint(this.activeRun, input.discoveredRuns);
     if (input.signal) {
       if (input.signal.aborted) {
         this.closed = true;
@@ -143,6 +159,10 @@ export class WorkflowDashboardOverlay {
   private refreshLiveState(): void {
     const next = this.input.refreshSnapshot?.();
     if (!next) return;
+    const fp = liveStateFingerprint(next.activeRun, next.discoveredRuns);
+    if (fp === this.lastLiveFingerprint) return;
+    this.lastLiveFingerprint = fp;
+    this.runLinesCache = null;
     const prevKey = this.selectedRowKey();
     this.activeRun = next.activeRun;
     this.rows = buildWorkflowCatalogRows(this.input.catalog, next.discoveredRuns, this.activeRun?.runPath ?? null);
@@ -331,9 +351,29 @@ export class WorkflowDashboardOverlay {
     return `${clipped}${pad}`;
   }
 
+  private getRunTabLines(innerWidth: number): string[] {
+    const hit = this.runLinesCache;
+    if (hit && hit.run === this.activeRun && hit.width === innerWidth && hit.theme === this.theme) {
+      return hit.lines;
+    }
+    const lines = renderWorkflowRunTabLines(this.activeRun, innerWidth, this.theme);
+    this.runLinesCache = { run: this.activeRun, width: innerWidth, theme: this.theme, lines };
+    return lines;
+  }
+
+  private getPreSplitPreviewLines(): readonly string[] | undefined {
+    if (!this.previewText) return undefined;
+    if (this.previewLinesCache && this.previewLinesCache.text === this.previewText) {
+      return this.previewLinesCache.lines;
+    }
+    const lines = sanitizeCardText(this.previewText).split("\n");
+    this.previewLinesCache = { text: this.previewText, lines };
+    return lines;
+  }
+
   private renderBodyLines(innerWidth: number, bodyHeight: number): string[] {
     if (this.tab === "run") {
-      const all = renderWorkflowRunTabLines(this.activeRun, innerWidth, this.theme);
+      const all = this.getRunTabLines(innerWidth);
       this.lastRunTotalLines = all.length;
       this.lastRunMaxScroll = Math.max(0, all.length - bodyHeight);
       this.runScroll = Math.min(this.runScroll, this.lastRunMaxScroll);
@@ -352,6 +392,7 @@ export class WorkflowDashboardOverlay {
     const previewBudget = Math.max(1, bodyHeight - listLines.length - 1);
     const preview = renderWorkflowPreviewLines({
       previewText: this.previewText,
+      preSplitLines: this.getPreSplitPreviewLines(),
       previewMode: this.previewMode,
       loading: this.previewLoading,
       scrollOffset: this.previewScroll,
@@ -364,7 +405,10 @@ export class WorkflowDashboardOverlay {
     return Array.from({ length: bodyHeight }, (_, i) => combined[i] ?? "");
   }
 
-  invalidate(): void {}
+  invalidate(): void {
+    this.runLinesCache = null;
+    this.previewLinesCache = null;
+  }
 
   render(width: number): string[] {
     const innerWidth = Math.max(1, Math.floor(width));

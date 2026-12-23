@@ -18,11 +18,10 @@ import { formatWorkflowPreviewCard } from "../../core/workflow/preview-render.js
 import { formatWorkflowStatusReport } from "../../core/workflow/run-render.js";
 import { type WorkflowRunSnapshot, readWorkflowRunSnapshot } from "../../core/workflow/run-snapshot.js";
 import {
-  renderTwlMermaidAsync,
   resolveVerifiedWorkflowRepoRoot,
   runTwlCommandAsync,
+  validateAndRenderTwlDraftAsync,
   validateTwlTextAsync,
-  withTempTwlFileAsync,
 } from "../../core/workflow/twl-cli.js";
 import { isEffectiveSessionReadonly, isSessionPlanReadonlyActive } from "../plan/plan-state.js";
 import { loadSubagentRuntimeContext, prepareSubagentRequest } from "../subagent/subagent-request.js";
@@ -81,9 +80,9 @@ async function handleWorkflowDraftValidate(
   }
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
-  const compiled = await validateTwlTextAsync(params.twlContent, ctx.cwd, env, signal);
-  if (!compiled.ok) {
-    return textResult(`[workflow_draft] Validation failed:\n${compiled.error}`, { ok: false }, true);
+  const draft = await validateAndRenderTwlDraftAsync(params.twlContent, ctx.cwd, env, signal);
+  if (!draft.ok) {
+    return textResult(`[workflow_draft] Validation failed:\n${draft.error}`, { ok: false }, true);
   }
 
   const mounts = resolveExternalMounts(effective.mounts, ctx.cwd);
@@ -102,17 +101,14 @@ async function handleWorkflowDraftValidate(
   const savePath = resolveWorkflowSavePath({ name: params.name, scope, cwd: ctx.cwd, teaHome });
   const card = formatWorkflowPreviewCard({
     name: params.name,
-    ir: compiled.ir,
+    ir: draft.ir,
     sourceLabel: `draft -> ${scope}`,
     savePath,
     mountedSkillNames,
     mountedAgents,
   });
-  const mermaid = await withTempTwlFileAsync("draft.twl", params.twlContent, (tmp) =>
-    renderTwlMermaidAsync(tmp, ctx.cwd, env, signal),
-  );
-  const body = mermaid ? `${card}\n\n\`\`\`mermaid\n${mermaid}\n\`\`\`` : card;
-  return textResult(body, { ok: true, workflowId: compiled.ir.id, savePath });
+  const body = draft.mermaid ? `${card}\n\n\`\`\`mermaid\n${draft.mermaid}\n\`\`\`` : card;
+  return textResult(body, { ok: true, workflowId: draft.ir.id, savePath });
 }
 
 async function handleWorkflowDraftSave(
@@ -171,6 +167,7 @@ async function handleWorkflowDraftSave(
     guardrails: effective.guardrails,
     readonlyModeEnabled,
     env,
+    skipValidation: true,
   });
   if (!saved.ok) {
     return textResult(`[workflow_draft] ${saved.error}`, { ok: false }, true);

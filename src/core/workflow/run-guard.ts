@@ -90,6 +90,13 @@ function isTwlRunJsonOnDisk(filePath: string): boolean {
 }
 
 function matchesDefaultWorkflowRules(cleaned: string, abs: string, canonical: string, cwd?: string): boolean {
+  if (
+    !cleaned.includes(".tea-workflow") &&
+    !abs.includes(".tea-workflow") &&
+    !canonical.includes(".tea-workflow")
+  ) {
+    return false;
+  }
   for (const rule of DEFAULT_WORKFLOW_STATE_RULES) {
     if (
       matchesProtectedPath(cleaned, rule, cwd) ||
@@ -145,14 +152,6 @@ function buildTrackedTargets(activeRunPaths: readonly string[], cwd?: string): T
   return { files, dirs };
 }
 
-function matchesTrackedFile(rawPath: string, tracked: TrackedWorkflowTargets, cwd?: string): boolean {
-  if (tracked.files.size === 0) return false;
-  const cleaned = cleanCandidateToken(rawPath);
-  if (!cleaned) return false;
-  const abs = isAbsolute(cleaned) ? resolve(cleaned) : resolve(cwd ?? process.cwd(), cleaned);
-  return tracked.files.has(abs) || tracked.files.has(canonicalizePathBestEffort(abs));
-}
-
 function isDefaultWorkflowDirPath(p: string): boolean {
   const posix = toPosix(p).replace(/\/+$/, "");
   return (
@@ -202,6 +201,23 @@ function matchesGlobWorkflowTarget(rawPath: string, tracked: TrackedWorkflowTarg
   return false;
 }
 
+function resolveTargetAbs(cleaned: string, cwd: string | undefined): string {
+  return isAbsolute(cleaned) ? resolve(cleaned) : resolve(cwd ?? process.cwd(), cleaned);
+}
+
+function matchesDynamicCwdStateName(cleaned: string): boolean {
+  if (isAbsolute(cleaned)) return false;
+  const base = basename(cleaned);
+  return (
+    WORKFLOW_STATE_BASENAMES.has(base) ||
+    (hasGlobMeta(base) && (minimatch("run.json", base, { dot: true }) || minimatch(".run.lock", base, { dot: true })))
+  );
+}
+
+function matchesTrackedResolved(abs: string, canonical: string, tracked: TrackedWorkflowTargets): boolean {
+  return tracked.files.size > 0 && (tracked.files.has(abs) || tracked.files.has(canonical));
+}
+
 function isProtectedWorkflowTarget(
   rawPath: string,
   tracked: TrackedWorkflowTargets,
@@ -210,14 +226,10 @@ function isProtectedWorkflowTarget(
 ): boolean {
   const cleaned = cleanCandidateToken(rawPath);
   if (!cleaned) return false;
-  if (options.dynamicCwd && !isAbsolute(cleaned)) {
-    const base = basename(cleaned);
-    if (WORKFLOW_STATE_BASENAMES.has(base)) return true;
-    if (hasGlobMeta(base) && (minimatch("run.json", base, { dot: true }) || minimatch(".run.lock", base, { dot: true }))) {
-      return true;
-    }
-  }
-  if (matchesTrackedFile(cleaned, tracked, cwd) || isVerifiedTwlRunStatePath(cleaned, cwd)) return true;
+  if (options.dynamicCwd && matchesDynamicCwdStateName(cleaned)) return true;
+  const abs = resolveTargetAbs(cleaned, cwd);
+  const canonical = canonicalizePathBestEffort(abs);
+  if (matchesTrackedResolved(abs, canonical, tracked) || isVerifiedTwlRunStatePath(cleaned, cwd, canonical)) return true;
   if (hasGlobMeta(cleaned) && matchesGlobWorkflowTarget(cleaned, tracked, cwd)) return true;
   if (options.checkDir && isProtectedWorkflowDirectory(cleaned, tracked, cwd)) return true;
   return false;

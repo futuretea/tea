@@ -2,7 +2,7 @@ import { lstatSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { makeLinesComponent } from "../../core/subagent-render.js";
+import { makeCachedLinesComponent } from "../../core/subagent-render.js";
 import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { formatWorkflowFooterBadge, renderWorkflowActiveWidgetLines } from "../../core/workflow/run-render.js";
@@ -31,6 +31,8 @@ interface WorkflowObserverState {
   lastStatKey: string | null;
   lastSnapshot: WorkflowRunSnapshot | null;
   lastObservedBashKey: string | null;
+  lastSyncedUi: unknown;
+  lastSyncedSnapshot: WorkflowRunSnapshot | null;
 }
 
 function isTeaWorkflowEnabled(cwd: string, env: NodeJS.ProcessEnv): boolean {
@@ -38,7 +40,7 @@ function isTeaWorkflowEnabled(cwd: string, env: NodeJS.ProcessEnv): boolean {
   return effective.bundledExtensions.teaWorkflow !== false;
 }
 
-function clearWorkflowUi(ctx: ExtensionContext): void {
+function clearWorkflowUi(ctx: ExtensionContext, state?: WorkflowObserverState): void {
   const ui = ctx.ui as {
     setStatus?: (key: string, text: string | undefined) => void;
     setWidget?: (key: string, content: unknown, options?: { placement?: string }) => void;
@@ -47,18 +49,30 @@ function clearWorkflowUi(ctx: ExtensionContext): void {
   if (isInteractiveTuiMode(ctx)) {
     ui.setWidget?.(WORKFLOW_WIDGET_KEY, undefined);
   }
+  if (state) {
+    state.lastSyncedUi = null;
+    state.lastSyncedSnapshot = null;
+  }
 }
 
-function syncWorkflowUi(ctx: ExtensionContext, snapshot: WorkflowRunSnapshot | null): void {
+function syncWorkflowUi(
+  ctx: ExtensionContext,
+  snapshot: WorkflowRunSnapshot | null,
+  state?: WorkflowObserverState,
+): void {
   const ui = ctx.ui as {
     setStatus?: (key: string, text: string | undefined) => void;
     setWidget?: (
       key: string,
-      content: ((tui: unknown, theme: FooterThemeAdapter) => ReturnType<typeof makeLinesComponent>) | undefined,
+      content: ((tui: unknown, theme: FooterThemeAdapter) => ReturnType<typeof makeCachedLinesComponent>) | undefined,
       options?: { placement?: "aboveEditor" | "belowEditor" },
     ) => void;
   };
   ui.setStatus?.(WORKFLOW_STATUS_KEY, formatWorkflowFooterBadge(snapshot));
+  if (state) {
+    state.lastSyncedUi = ctx.ui;
+    state.lastSyncedSnapshot = snapshot;
+  }
   if (!isInteractiveTuiMode(ctx) || typeof ui.setWidget !== "function") return;
   if (!snapshot || (snapshot.status !== "active" && snapshot.status !== "blocked")) {
     ui.setWidget(WORKFLOW_WIDGET_KEY, undefined);
@@ -66,7 +80,7 @@ function syncWorkflowUi(ctx: ExtensionContext, snapshot: WorkflowRunSnapshot | n
   }
   ui.setWidget(
     WORKFLOW_WIDGET_KEY,
-    (_tui, theme) => makeLinesComponent((w) => renderWorkflowActiveWidgetLines(snapshot, w, theme)),
+    (_tui, theme) => makeCachedLinesComponent((w) => renderWorkflowActiveWidgetLines(snapshot, w, theme)),
     { placement: "aboveEditor" },
   );
 }
@@ -76,6 +90,8 @@ function resetState(state: WorkflowObserverState): void {
   state.lastStatKey = null;
   state.lastSnapshot = null;
   state.lastObservedBashKey = null;
+  state.lastSyncedUi = null;
+  state.lastSyncedSnapshot = null;
 }
 
 function readStatKey(filePath: string): string | null {
@@ -96,13 +112,15 @@ function refreshTrackedSnapshot(
   if (!state.trackedPath) {
     state.lastSnapshot = null;
     state.lastStatKey = null;
-    clearWorkflowUi(ctx);
+    clearWorkflowUi(ctx, state);
     return null;
   }
 
   const statKey = readStatKey(state.trackedPath);
   if (!options.force && statKey !== null && statKey === state.lastStatKey && state.lastSnapshot) {
-    syncWorkflowUi(ctx, state.lastSnapshot);
+    if (state.lastSyncedUi !== ctx.ui || state.lastSyncedSnapshot !== state.lastSnapshot) {
+      syncWorkflowUi(ctx, state.lastSnapshot, state);
+    }
     return state.lastSnapshot;
   }
 
@@ -110,7 +128,7 @@ function refreshTrackedSnapshot(
   const next = readWorkflowRunSnapshot(state.trackedPath);
   state.lastStatKey = statKey;
   state.lastSnapshot = next;
-  syncWorkflowUi(ctx, next);
+  syncWorkflowUi(ctx, next, state);
 
   if (
     options.notifyOnTerminalTransition &&
@@ -204,7 +222,7 @@ function restoreFromSessionOrDiscovery(
     state.trackedPath = discovered[0].runPath;
     state.lastSnapshot = discovered[0];
     state.lastStatKey = readStatKey(discovered[0].runPath);
-    syncWorkflowUi(ctx, discovered[0]);
+    syncWorkflowUi(ctx, discovered[0], state);
     return;
   }
   clearWorkflowUi(ctx);
@@ -230,7 +248,7 @@ function createObserverController(
       }),
     syncFromBranchBash: (ctx, notify = false) => syncFromBranchBashExecution(pi, ctx, state, env, notify),
     isEnabled: (cwd) => isTeaWorkflowEnabled(cwd, env),
-    clearUi: clearWorkflowUi,
+    clearUi: (ctx) => clearWorkflowUi(ctx, state),
   };
 }
 
@@ -243,7 +261,7 @@ function handleObserverToolResult(
 ): void {
   if (event.toolName !== "bash" && event.toolName !== "powershell") return;
   if (!isTeaWorkflowEnabled(ctx.cwd, env)) {
-    clearWorkflowUi(ctx);
+    clearWorkflowUi(ctx, state);
     return;
   }
   const input = (event.input ?? {}) as Record<string, unknown>;
@@ -269,6 +287,8 @@ export function registerWorkflowObserverExtension(
     lastStatKey: null,
     lastSnapshot: null,
     lastObservedBashKey: null,
+    lastSyncedUi: null,
+    lastSyncedSnapshot: null,
   };
   let lastCwd: string | null = null;
   const completionCache = { cwd: "", atMs: 0, entries: [] as never[] };
@@ -291,13 +311,13 @@ export function registerWorkflowObserverExtension(
   });
   pi.on("before_agent_start", (_event, ctx) => {
     lastCwd = ctx.cwd;
-    if (!isTeaWorkflowEnabled(ctx.cwd, env)) { clearWorkflowUi(ctx); return undefined; }
+    if (!isTeaWorkflowEnabled(ctx.cwd, env)) { clearWorkflowUi(ctx, state); return undefined; }
     syncFromBranchBashExecution(pi, ctx, state, env, true);
     refreshTrackedSnapshot(ctx, state, { notifyOnTerminalTransition: true });
     return undefined;
   });
   pi.on("agent_settled", (_event, ctx) => {
-    if (!isTeaWorkflowEnabled(ctx.cwd, env)) { clearWorkflowUi(ctx); return; }
+    if (!isTeaWorkflowEnabled(ctx.cwd, env)) { clearWorkflowUi(ctx, state); return; }
     syncFromBranchBashExecution(pi, ctx, state, env, true);
     refreshTrackedSnapshot(ctx, state, { notifyOnTerminalTransition: true });
   });
