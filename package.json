@@ -60,12 +60,13 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node -e \"require('node:fs').chmodSync('dist/cli/main.js', 0o755)\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "oxlint --type-aware -c oxlint.json src",
     "test": "vitest run",
     "self-check": "vitest run tests/self-check",
     "leak-guard": "node scripts/pre-commit-leak-guard.mjs",
     "sync:packs": "node scripts/sync-bundled-packs.mjs",
     "verify:release": "node scripts/verify-release.mjs",
-    "prepublishOnly": "pnpm build && pnpm run typecheck && pnpm test && pnpm run self-check"
+    "prepublishOnly": "pnpm build && pnpm run typecheck && pnpm run lint && pnpm test && pnpm run self-check"
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.9.1",
@@ -82,6 +83,8 @@
     "@types/node": "^22.19.19",
     "@types/proper-lockfile": "^4.1.4",
     "@xterm/headless": "^6.0.0",
+    "oxlint": "^1.99.0",
+    "oxlint-tsgolint": "^7.1.2000",
     "typescript": "^5.8.3",
     "vitest": "^4.1.12"
   }

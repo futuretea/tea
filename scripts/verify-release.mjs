@@ -140,6 +140,7 @@ if (process.argv.includes("--tarball-only")) {
 
 runStep("build", "pnpm", ["build"]);
 runStep("typecheck", "pnpm", ["run", "typecheck"]);
+runStep("lint", "pnpm", ["run", "lint"]);
 runStep("test", "pnpm", ["test"]);
 runStep("self-check", "pnpm", ["run", "self-check"]);
 runOptionalTeaGuard();

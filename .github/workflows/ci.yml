@@ -30,8 +30,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build and typecheck
-        run: pnpm build && pnpm run typecheck
+      - name: Build, typecheck, and type-aware lint
+        run: pnpm build && pnpm run typecheck && pnpm run lint
 
       - name: Run unit, integration, and self-check tests
         run: pnpm test && pnpm run self-check
