@@ -258,8 +258,14 @@ function registerTurnTimingRenderer(pi: ExtensionAPI, getCtx: () => ExtensionCon
     const parsed = parseTurnTimingData(entry.data);
     if (!parsed) return undefined;
     const isDetailed = () => Boolean(options?.expanded) || detailedMode.read();
+    const rawPad = (options as { outputPad?: unknown } | undefined)?.outputPad;
+    const outputPad = typeof rawPad === "number" && Number.isFinite(rawPad) ? Math.max(0, Math.floor(rawPad)) : undefined;
     return makeCachedLinesComponent(
-      (width: number) => formatTurnTimingLines(parsed, width, theme as unknown as TurnTimingTheme, { minimal: !isDetailed() }),
+      (width: number) =>
+        formatTurnTimingLines(parsed, width, theme as unknown as TurnTimingTheme, {
+          minimal: !isDetailed(),
+          ...(outputPad !== undefined ? { outputPad } : {}),
+        }),
       () => (isDetailed() ? 1 : 0),
     );
   });

@@ -54,14 +54,13 @@ export function renderWorkflowPanelHeader(args: {
   theme: FooterThemeAdapter;
 }): string {
   const { tab, hasActiveRun, catalogCount, runScrollTag, width, theme } = args;
-  const brand = ` ${theme.bold(theme.fg("accent", "▸ Workflows"))}`;
   const runPill = tab === "run"
     ? theme.bold(theme.fg("accent", "[Active Run]"))
     : theme.fg(hasActiveRun ? "muted" : "dim", "Active Run");
   const catPill = tab === "catalog"
     ? theme.bold(theme.fg("accent", `[Catalog (${catalogCount})]`))
     : theme.fg("muted", `Catalog (${catalogCount})`);
-  const left = `${brand}   ${runPill}  ${catPill}`;
+  const left = `  ${runPill}  ${catPill}`;
   const rightPrefix = tab === "run" && runScrollTag ? `${runScrollTag} · ` : "";
   const right = theme.fg("dim", `${rightPrefix}Tab switch · Esc close `);
   return alignRowWithDroppableHint(left, right, width);
@@ -74,7 +73,6 @@ export function renderWorkflowRunTabLines(
 ): string[] {
   if (!snapshot) {
     return [
-      "",
       truncateAnsiToWidth(`  ${theme.fg("muted", "No active workflow run tracked in this session.")}`, innerWidth),
       truncateAnsiToWidth(`  ${theme.fg("dim", "Press Tab to browse the Catalog and run or create a workflow.")}`, innerWidth),
     ];
@@ -243,5 +241,15 @@ export function renderWorkflowPanelFooter(args: {
       { key: "Esc", label: "close" },
     );
   }
-  return truncateAnsiToWidth(` ${formatActionHintItems(items, theme)}`, innerWidth);
+  const formatFittedFooter = (allItems: readonly ActionHintItem[]): string => {
+    const plainWidth = (list: readonly ActionHintItem[]) =>
+      measureVisibleWidth(`  ${list.map((it) => (it.label ? `${it.key} ${it.label}` : it.key)).join(" · ")}`);
+    const scrollKeys = new Set(["↑↓/PgUp/PgDn", "PgUp/PgDn"]);
+    const chosen =
+      plainWidth(allItems) <= innerWidth
+        ? allItems
+        : allItems.filter((it) => !scrollKeys.has(it.key));
+    return truncateAnsiToWidth(`  ${formatActionHintItems(chosen, theme)}`, innerWidth);
+  };
+  return formatFittedFooter(items);
 }

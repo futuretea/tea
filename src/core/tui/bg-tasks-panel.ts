@@ -6,7 +6,13 @@ import {
   measureVisibleWidth,
   truncateAnsiToWidth,
 } from "../tui-footer.js";
-import { type ActionHintItem, formatActionHintItems } from "./action-hint.js";
+import {
+  type ActionHintItem,
+  formatActionHintItems,
+  renderDockHairline,
+  renderPanelBottomRule,
+  renderPanelDivider,
+} from "./action-hint.js";
 import { type BgTaskRecord, type BgTaskStatus, sanitizeBgLogLine } from "./bg-process-manager.js";
 
 const MAX_LIST_ROWS = 8;
@@ -250,16 +256,6 @@ function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
 }
 
-function renderDivider(title: string, width: number, theme: FooterThemeAdapter): string {
-  const left = ` ${theme.fg("dim", "╌")} ${theme.bold(theme.fg("accent", title))} `;
-  const fill = Math.max(0, width - measureVisibleWidth(left));
-  return clamp(`${left}${theme.fg("borderMuted", "─".repeat(fill))}`, width);
-}
-
-function renderBottomRule(width: number, theme: FooterThemeAdapter): string {
-  return clamp(` ${theme.fg("borderMuted", "╌".repeat(Math.max(0, width - 2)))}`, width);
-}
-
 const BG_STATUS_BADGE_WIDTH = 7;
 
 function statusStyle(status: BgTaskStatus): { glyph: string; color: FooterThemeColor; label: string } {
@@ -282,7 +278,7 @@ function renderListView(state: BgTasksPanelState, width: number, theme: FooterTh
   const snap = state.snapshot;
   const runningCount = snap.tasks.filter((t) => t.status === "running").length;
   const title = runningCount > 0 ? `Background Tasks · ${runningCount} running` : "Background Tasks";
-  const lines: string[] = [renderDivider(title, width, theme)];
+  const lines: string[] = [renderPanelDivider(title, width, theme), ""];
 
   if (snap.tasks.length === 0) {
     lines.push(
@@ -290,7 +286,7 @@ function renderListView(state: BgTasksPanelState, width: number, theme: FooterTh
       clamp(`  ${theme.fg("dim", "Press r or run /tasks run <command> to start one.")}`, width),
       "",
       clamp(`  ${formatActionHintItems([{ key: "r", label: "run" }, { key: "Esc", label: "close" }], theme)}`, width),
-      renderBottomRule(width, theme),
+      renderPanelBottomRule(width, theme),
     );
     return lines;
   }
@@ -325,7 +321,7 @@ function renderListView(state: BgTasksPanelState, width: number, theme: FooterTh
     ...(hasCompleted ? [{ key: "c", label: "clear done" }] : []),
     { key: "Esc", label: "close" },
   ];
-  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, width), renderBottomRule(width, theme));
+  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, width), renderPanelBottomRule(width, theme));
   return lines;
 }
 
@@ -353,7 +349,7 @@ function renderLogsView(
   const title = `${task.id} · ${task.label} (${formatTaskMeta(task, nowMs)}${rangeTag}${liveTag})`;
 
   const lines: string[] = [
-    renderDivider(title, width, theme),
+    renderPanelDivider(title, width, theme),
     clamp(`  ${theme.fg("dim", `$ ${task.command}`)}`, width),
     "",
     ...visible.map((l) => clamp(`  ${l}`, width)),
@@ -364,7 +360,7 @@ function renderLogsView(
     ...(task.status === "running" ? [{ key: "x", label: "stop" }] : []),
     { key: "Esc", label: "back" },
   ];
-  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, width), renderBottomRule(width, theme));
+  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, width), renderPanelBottomRule(width, theme));
   return lines;
 }
 
@@ -418,12 +414,6 @@ export function renderBgResultLines(
 
 const MAX_ACTIVE_BG_WIDGET_ROWS = 3;
 
-function renderBgWidgetHairline(width: number, theme: FooterThemeAdapter): string {
-  const safeWidth = Math.max(1, Math.floor(width));
-  if (safeWidth < 6) return theme.fg("borderMuted", "─".repeat(safeWidth));
-  return ` ${theme.fg("borderMuted", `╶${"─".repeat(safeWidth - 4)}╴`)} `;
-}
-
 export function renderActiveBgTasksWidgetLines(
   runningTasks: readonly BgTaskRecord[],
   width: number,
@@ -436,7 +426,7 @@ export function renderActiveBgTasksWidgetLines(
   const visible = runningTasks.slice(0, MAX_ACTIVE_BG_WIDGET_ROWS);
   const overflow = runningTasks.length - visible.length;
   const lines = visible.map((task, idx) => {
-    const head = `  ${theme.fg("accent", "●")} ${theme.fg("text", `Task(${sanitizeBgLogLine(task.id)})`)}`;
+    const head = ` ${theme.fg("accent", "●")} ${theme.fg("text", `Task(${sanitizeBgLogLine(task.id)})`)}`;
     const elapsedPart = ` ${theme.fg("dim", `· ${formatSubagentDuration(Math.max(0, nowMs - task.startedAt))}`)}`;
     const cleanLabel = sanitizeBgLogLine(task.label);
     const labelBudget = safeWidth - measureVisibleWidth(head) - measureVisibleWidth(elapsedPart) - 2;
@@ -445,9 +435,9 @@ export function renderActiveBgTasksWidgetLines(
     return alignRowWithDroppableHint(`${head}${labelPart}${elapsedPart}`, hint, safeWidth);
   });
   if (overflow > 0) {
-    lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `… +${overflow} more background tasks`)}`, safeWidth));
+    lines.push(truncateAnsiToWidth(` ${theme.fg("dim", `… +${overflow} more background tasks`)}`, safeWidth));
   }
-  lines.push(renderBgWidgetHairline(safeWidth, theme));
+  lines.push(renderDockHairline(safeWidth, theme));
   return lines;
 }
 

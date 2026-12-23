@@ -600,6 +600,7 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
       signal: null,
     };
     const row60 = stripAnsi(renderActiveBgTasksWidgetLines([longTask], 60, ANSI_THEME, () => 53_000)[0] ?? "");
+    expect(row60).toMatch(/^ ● Task\(sh-9\)/);
     expect(row60).toContain("52.0s");
     expect(row60).not.toContain("YWJj");
     for (const w of [1, 2, 4, 5, 60]) {

@@ -47,9 +47,12 @@ export function formatTurnHeaderLines(
   width: number,
   theme: PromptUiTheme,
   startedAt?: number,
-  options?: { readonly showRule?: boolean },
+  options?: { readonly showRule?: boolean; readonly outputPad?: number },
 ): string[] {
-  return renderUserBannerLines(text, width, theme, startedAt, { showLeadSpacer: options?.showRule !== false });
+  return renderUserBannerLines(text, width, theme, startedAt, {
+    showLeadSpacer: options?.showRule !== false,
+    ...(options?.outputPad !== undefined ? { outputPad: options.outputPad } : {}),
+  });
 }
 
 function parseTurnHeaderData(raw: unknown): TeaTurnHeaderData | undefined {
@@ -432,13 +435,20 @@ export function registerPromptEditorExtension(pi: ExtensionAPI, env: NodeJS.Proc
   });
 }
 
+function readOptionalOutputPad(options: unknown): number | undefined {
+  const rawPad = (options as { outputPad?: unknown } | undefined)?.outputPad;
+  return typeof rawPad === "number" && Number.isFinite(rawPad) ? Math.max(0, Math.floor(rawPad)) : undefined;
+}
+
 function renderTurnHeaderEntry(
   parsed: TeaTurnHeaderData,
   width: number,
   theme: PromptUiTheme,
-  options: { expanded: boolean; body?: string; expandHint?: string },
+  options: { expanded: boolean; body?: string; expandHint?: string; outputPad?: number },
 ): string[] {
-  const headerLines = formatTurnHeaderLines(parsed.displayText ?? parsed.text, width, theme, parsed.startedAt);
+  const headerLines = formatTurnHeaderLines(parsed.displayText ?? parsed.text, width, theme, parsed.startedAt, {
+    ...(options.outputPad !== undefined ? { outputPad: options.outputPad } : {}),
+  });
   const names = parsed.skillNames?.length ? parsed.skillNames : parsed.skillName ? [parsed.skillName] : [];
   return names.length === 0 ? headerLines : [...headerLines, "", ...formatSkillBulletLines(names, width, theme, options)];
 }
@@ -468,6 +478,7 @@ function registerHeaderHistory(
     const visible = () => entry.data === getPending() || !entry.id || isPaired(entry.id);
     if (!parsed || (session && !visible())) return undefined;
     const expanded = Boolean((options as { expanded?: unknown } | undefined)?.expanded);
+    const outputPad = readOptionalOutputPad(options);
     const expandHint = resolveSkillExpandHint(options);
     const resolveBody = (): string | undefined =>
       (entry.data ? liveSkillBodies.get(entry.data) : undefined) ??
@@ -479,6 +490,7 @@ function registerHeaderHistory(
           expanded,
           body: resolveBody(),
           expandHint,
+          outputPad,
         });
       },
       () => {

@@ -1,5 +1,10 @@
 import { matchesKey, stripTerminalSequences, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { type ActionHintItem, formatActionHintItems } from "./action-hint.js";
+import {
+  type ActionHintItem,
+  formatActionHintItems,
+  renderPanelBottomRule,
+  renderPanelDivider,
+} from "./action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 
 export type PlanPanelMode = "review" | "view";
@@ -124,16 +129,6 @@ export class PlanReviewPanelState {
     }
     return null;
   }
-}
-
-function renderDivider(title: string, width: number, theme: FooterThemeAdapter): string {
-  const left = ` ${theme.fg("dim", "╌")} ${theme.bold(theme.fg("accent", title))} `;
-  const fill = Math.max(0, width - measureVisibleWidth(left));
-  return clamp(`${left}${theme.fg("borderMuted", "─".repeat(fill))}`, width);
-}
-
-function renderBottomRule(width: number, theme: FooterThemeAdapter): string {
-  return clamp(` ${theme.fg("borderMuted", "╌".repeat(Math.max(0, width - 2)))}`, width);
 }
 
 function styleMarkdownLine(line: string, inFence: boolean, theme: FooterThemeAdapter): string {
@@ -310,7 +305,7 @@ export function renderPlanReviewPanel(
   );
   if (layout.compactChrome && layout.maxPanelRows <= 1) return [hintsLine];
 
-  const header = renderDivider(buildPlanHeaderTitle(state.input, start, viewportRows, allLines.length), safeWidth, theme);
+  const header = renderPanelDivider(buildPlanHeaderTitle(state.input, start, viewportRows, allLines.length), safeWidth, theme);
   if (layout.compactChrome) {
     return [header, ...visible.map((row) => clamp(`  ${row}`, safeWidth)), hintsLine];
   }
@@ -321,7 +316,7 @@ export function renderPlanReviewPanel(
   }
   lines.push(clamp(`  ${theme.fg("dim", sanitizeInlineText(state.input.planPath))}`, safeWidth), "");
   for (const row of visible) lines.push(clamp(`  ${row}`, safeWidth));
-  lines.push("", hintsLine, renderBottomRule(safeWidth, theme));
+  lines.push("", hintsLine, renderPanelBottomRule(safeWidth, theme));
   return lines;
 }
 

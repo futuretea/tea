@@ -112,7 +112,8 @@ function resolveFrameColor(isPartial: boolean, isError: boolean): string {
 
 function computeFrameMetrics(width: number, outputPad: number): FrameMetrics {
   const safeWidth = Math.max(1, Math.floor(width));
-  const padSize = safeWidth >= 24 ? Math.min(2, Math.max(0, outputPad)) : 0;
+  const validPad = typeof outputPad === "number" && Number.isFinite(outputPad) ? Math.floor(outputPad) : 1;
+  const padSize = safeWidth >= 24 ? Math.min(2, Math.max(0, validPad)) : 0;
   const cardWidth = Math.max(1, safeWidth - padSize * 2);
   return { safeWidth, pad: " ".repeat(padSize), cardWidth, innerWidth: Math.max(1, cardWidth - 4) };
 }
@@ -577,8 +578,9 @@ export function renderSkillCardLines(
   body: string,
   width: number,
   theme: CodeBlockTheme,
+  outputPad = 1,
 ): string[] {
-  const m = computeFrameMetrics(width, 1);
+  const m = computeFrameMetrics(width, outputPad);
   const title = names.length > 1 ? "skills" : "skill";
   const nameLabel = sanitizeCardText(names.join(", ") || "skill").replace(/\n/g, " ");
   const headerLabel = `${theme.bold(theme.fg("accent", title))} ${theme.fg("dim", "·")} ${theme.fg("text", nameLabel)}`;

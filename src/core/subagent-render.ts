@@ -1,5 +1,5 @@
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { formatExpandCue } from "./tui/action-hint.js";
+import { formatExpandCue, renderDockHairline } from "./tui/action-hint.js";
 import {
   type SubagentLiveProgress,
   clipRedactedPreview,
@@ -543,12 +543,6 @@ function formatShortModelTag(model: string | undefined): string {
   return clipRedactedPreview(raw, 40);
 }
 
-function renderBelowEditorHairline(width: number, theme: FooterThemeAdapter): string {
-  const safeWidth = Math.max(1, Math.floor(width));
-  if (safeWidth < 6) return theme.fg("borderMuted", "─".repeat(safeWidth));
-  return ` ${theme.fg("borderMuted", `╶${"─".repeat(safeWidth - 4)}╴`)} `;
-}
-
 export function renderActiveSubagentsWidgetLines(
   entries: ReadonlyArray<ActiveSubagentWidgetEntry>,
   width: number,
@@ -565,7 +559,7 @@ export function renderActiveSubagentsWidgetLines(
     const modelShort = formatShortModelTag(entry.model);
     const modelPart = modelShort ? ` ${theme.fg("dim", "·")} ${theme.fg("muted", modelShort)}` : "";
     const elapsedPart = ` ${theme.fg("dim", `· ${formatSubagentDuration(Math.max(0, nowMs - entry.startedAt))}`)}`;
-    const head = `  ${theme.fg("accent", "●")} ${theme.fg("text", `Agent(${roleLabel})`)}${modelPart}`;
+    const head = ` ${theme.fg("accent", "●")} ${theme.fg("text", `Agent(${roleLabel})`)}${modelPart}`;
     const hint = idx === 0 ? theme.fg("dim", "/agents ") : "";
     const rawDetail = entry.detail ? clipRedactedPreview(entry.detail, 64) : "";
     const detailBudget = safeWidth - measureVisibleWidth(head) - measureVisibleWidth(elapsedPart) - 2;
@@ -573,8 +567,8 @@ export function renderActiveSubagentsWidgetLines(
     return alignRowWithDroppableHint(`${head}${detailPart}${elapsedPart}`, hint, safeWidth);
   });
   if (overflow > 0) {
-    lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `… +${overflow} more active`)}`, safeWidth));
+    lines.push(truncateAnsiToWidth(` ${theme.fg("dim", `… +${overflow} more active`)}`, safeWidth));
   }
-  lines.push(renderBelowEditorHairline(safeWidth, theme));
+  lines.push(renderDockHairline(safeWidth, theme));
   return lines;
 }

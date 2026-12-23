@@ -360,9 +360,14 @@ export function formatSkillBulletLines(
   skillNames: string | readonly string[],
   width: number,
   theme: SkillRenderTheme,
-  options: { expanded: boolean; body?: string; expandHint?: string },
+  options: { expanded: boolean; body?: string; expandHint?: string; outputPad?: number },
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
+  const padX =
+    typeof options.outputPad === "number" && Number.isFinite(options.outputPad)
+      ? Math.max(0, Math.floor(options.outputPad))
+      : 1;
+  const pad = " ".repeat(padX);
   const names = normalizeSkillNames(skillNames);
   const label = names.length > 1 ? "Skills" : "Skill";
   const nameLabel = sanitizeAskUserText(names.join(", ") || "skill") || "skill";
@@ -372,12 +377,12 @@ export function formatSkillBulletLines(
   if (!options.expanded) {
     const cue = formatExpandCue(options.expandHint, theme);
     const hint = cue ? ` ${cue}` : "";
-    return [truncateAnsiToWidth(` ${dot} ${title} ${namePart}${hint}`, safeWidth)];
+    return [truncateAnsiToWidth(`${pad}${dot} ${title} ${namePart}${hint}`, safeWidth)];
   }
 
   const trimmedBody = options.body?.trim();
-  if (!trimmedBody) return [truncateAnsiToWidth(` ${dot} ${title} ${namePart}`, safeWidth)];
-  return renderSkillCardLines(names, trimmedBody, safeWidth, theme);
+  if (!trimmedBody) return [truncateAnsiToWidth(`${pad}${dot} ${title} ${namePart}`, safeWidth)];
+  return renderSkillCardLines(names, trimmedBody, safeWidth, theme, padX);
 }
 
 export function queueStreamingSkillMessage(
@@ -407,7 +412,13 @@ export function queueStreamingSkillMessage(
 
 export function registerSkillInvocationRenderer(
   pi: ExtensionAPI,
-  formatHeaderLines: (text: string, width: number, theme: SkillRenderTheme) => string[],
+  formatHeaderLines: (
+    text: string,
+    width: number,
+    theme: SkillRenderTheme,
+    startedAt?: number,
+    options?: { readonly showRule?: boolean; readonly outputPad?: number },
+  ) => string[],
 ): void {
   if (typeof pi.registerMessageRenderer !== "function") return;
   pi.registerMessageRenderer<SkillInvocationDetails>(SKILL_INVOCATION_MESSAGE_TYPE, (message, options, theme) => {
@@ -421,12 +432,14 @@ export function registerSkillInvocationRenderer(
         : names.map((n) => `/skill:${n}`).join(" ");
     const body = extractSkillBodyFromContent(message.content);
     const expanded = Boolean(options?.expanded);
+    const rawPad = (options as { outputPad?: unknown } | undefined)?.outputPad;
+    const outputPad = typeof rawPad === "number" && Number.isFinite(rawPad) ? Math.max(0, Math.floor(rawPad)) : undefined;
     const expandHint = resolveSkillExpandHint(options);
     const t = theme as unknown as SkillRenderTheme;
     return makeCachedLinesComponent((width: number) => [
-      ...formatHeaderLines(displayText, width, t),
+      ...formatHeaderLines(displayText, width, t, undefined, outputPad !== undefined ? { outputPad } : undefined),
       "",
-      ...formatSkillBulletLines(names, width, t, { expanded, body, expandHint }),
+      ...formatSkillBulletLines(names, width, t, { expanded, body, expandHint, ...(outputPad !== undefined ? { outputPad } : {}) }),
     ]);
   });
 }

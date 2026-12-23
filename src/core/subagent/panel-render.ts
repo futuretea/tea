@@ -6,7 +6,12 @@ import {
   sanitizeSubagentDisplayText,
   sumSubagentUsageTokens,
 } from "../subagent-activity.js";
-import { type ActionHintItem, formatActionHintItems } from "../tui/action-hint.js";
+import {
+  type ActionHintItem,
+  formatActionHintItems,
+  renderPanelBottomRule,
+  renderPanelDivider,
+} from "../tui/action-hint.js";
 import {
   type FooterThemeAdapter,
   formatCompactTokens,
@@ -43,16 +48,6 @@ function formatStatusInline(status: string, theme: FooterThemeAdapter, padWidth 
 
 function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
-}
-
-function renderDivider(title: string, width: number, theme: FooterThemeAdapter): string {
-  const left = ` ${theme.fg("dim", "╌")} ${theme.bold(theme.fg("accent", title))} `;
-  const fill = Math.max(0, width - measureVisibleWidth(left));
-  return clamp(`${left}${theme.fg("borderMuted", "─".repeat(fill))}`, width);
-}
-
-function renderBottomRule(width: number, theme: FooterThemeAdapter): string {
-  return clamp(` ${theme.fg("borderMuted", "╌".repeat(Math.max(0, width - 2)))}`, width);
 }
 
 function renderTabBar(active: SubagentDashboardTab, runningCount: number, historyCount: number, agentCount: number, width: number, theme: FooterThemeAdapter): string {
@@ -297,7 +292,7 @@ function renderDetailView(state: SubagentDashboardState, width: number, theme: F
       : "";
   const liveTag = row.kind === "running" && state.snapshot.followTail ? " · LIVE" : "";
   const lines: string[] = [
-    renderDivider(`Subagent #${row.item.id} · @${row.item.role}${rangeTag}${liveTag}`, width, theme),
+    renderPanelDivider(`Subagent #${row.item.id} · @${row.item.role}${rangeTag}${liveTag}`, width, theme),
     ...buildPinnedDetailHeader(row, width, theme, nowMs),
     "",
   ];
@@ -310,7 +305,7 @@ function renderDetailView(state: SubagentDashboardState, width: number, theme: F
     ...(row.kind === "running" && row.item.stoppable !== false ? [{ key: "x", label: "stop" }] : []),
     { key: "Esc", label: "back" },
   ];
-  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, width), renderBottomRule(width, theme));
+  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, width), renderPanelBottomRule(width, theme));
   return lines;
 }
 
@@ -366,12 +361,12 @@ export function renderSubagentDashboard(
         : renderSettingsTab(state, safeWidth, theme);
 
   return [
-    renderDivider("Subagents", safeWidth, theme),
+    renderPanelDivider("Subagents", safeWidth, theme),
     renderTabBar(snap.tab, snap.data.running.length, snap.data.history.length, snap.data.agents.length, safeWidth, theme),
     "",
     ...body,
     "",
     clamp(`  ${formatActionHintItems(buildListFooterHints(state), theme)}`, safeWidth),
-    renderBottomRule(safeWidth, theme),
+    renderPanelBottomRule(safeWidth, theme),
   ];
 }

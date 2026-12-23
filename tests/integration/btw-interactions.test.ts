@@ -179,6 +179,7 @@ it.each([
   expect.soft(ui.visible()).toBe(false);
   expect.soft(ui.dockBar()).toEqual(expect.objectContaining({ placement: "belowEditor" }));
   expect.soft(ui.dockBar()?.text).toContain("draft");
+  expect.soft(ui.dockBar()?.text).toContain("╶─");
   ui.toggleAlias();
   expect(ui.visible()).toBe(true);
   expect.soft(ui.dockBar()).toBeUndefined();

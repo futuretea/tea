@@ -1,6 +1,6 @@
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
-import { formatActionHintItems } from "./action-hint.js";
+import { formatActionHintItems, renderPanelBottomRule, renderPanelDivider } from "./action-hint.js";
 import type { RewindCandidate } from "./rewind-checkpoint-index.js";
 import type { RewindActionOption, RewindPanelState } from "./rewind-panel-state.js";
 
@@ -8,16 +8,6 @@ const MAX_VISIBLE_CHECKPOINTS = 8;
 
 function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
-}
-
-function renderDivider(title: string, width: number, theme: FooterThemeAdapter, tone: "accent" | "warning"): string {
-  const left = ` ${theme.fg("dim", "╌")} ${theme.bold(theme.fg(tone, title))} `;
-  const fillCount = Math.max(0, width - measureVisibleWidth(left));
-  return clamp(`${left}${theme.fg("borderMuted", "─".repeat(fillCount))}`, width);
-}
-
-function renderBottomRule(width: number, theme: FooterThemeAdapter): string {
-  return clamp(` ${theme.fg("borderMuted", "╌".repeat(Math.max(0, width - 2)))}`, width);
 }
 
 function formatClock(timestamp: number | undefined): string {
@@ -71,16 +61,17 @@ function renderCheckpointRow(
 
 function renderCheckpointListPhase(state: RewindPanelState, width: number, theme: FooterThemeAdapter): string[] {
   const snap = state.snapshot;
-  const lines: string[] = [renderDivider("Rewind · Choose a checkpoint", width, theme, "accent")];
+  const lines: string[] = [renderPanelDivider("Rewind · Choose a checkpoint", width, theme, "accent")];
   if (!snap.isGitRepo) {
     lines.push(clamp(`  ${theme.fg("muted", "Not a Git repository — conversation rewind only.")}`, width));
   } else if (snap.readonlyActive) {
     lines.push(clamp(`  ${theme.fg("warning", "Read-only mode is ON — code restoration is disabled.")}`, width));
   }
+  lines.push("");
   if (snap.candidates.length === 0) {
     lines.push(clamp(`  ${theme.fg("muted", "No previous turns in this session yet.")}`, width), "");
     lines.push(clamp(`  ${formatActionHintItems([{ key: "Esc", label: "close" }], theme)}`, width));
-    lines.push(renderBottomRule(width, theme));
+    lines.push(renderPanelBottomRule(width, theme));
     return lines;
   }
 
@@ -109,7 +100,7 @@ function renderCheckpointListPhase(state: RewindPanelState, width: number, theme
       width,
     ),
   );
-  lines.push(renderBottomRule(width, theme));
+  lines.push(renderPanelBottomRule(width, theme));
   return lines;
 }
 
@@ -142,7 +133,7 @@ function renderActionPhase(state: RewindPanelState, width: number, theme: Footer
   const candidate = snap.selectedCandidate;
   if (!candidate) return renderCheckpointListPhase(state, width, theme);
 
-  const lines: string[] = [renderDivider("Rewind · Choose action", width, theme, "accent")];
+  const lines: string[] = [renderPanelDivider("Rewind · Choose action", width, theme, "accent")];
   const headerPrefix = candidate.kind === "undo" ? "↩ " : candidate.turnNumber ? `#${candidate.turnNumber} ` : "";
   for (const wrapped of wrapTextWithAnsi(theme.bold(theme.fg("text", `${headerPrefix}${candidate.displayPrompt}`)), Math.max(12, width - 4))) {
     lines.push(clamp(`  ${wrapped}`, width));
@@ -178,7 +169,7 @@ function renderActionPhase(state: RewindPanelState, width: number, theme: Footer
       width,
     ),
   );
-  lines.push(renderBottomRule(width, theme));
+  lines.push(renderPanelBottomRule(width, theme));
   return lines;
 }
 

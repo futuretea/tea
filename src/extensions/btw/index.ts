@@ -5,6 +5,7 @@ import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
+import { renderDockHairline } from "../../core/tui/action-hint.js";
 import { SessionModelRuntimeCache } from "../../core/subagent/usage-bridge.js";
 import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
 import { isSessionPlanReadonlyActive } from "../plan/plan-state.js";
@@ -68,7 +69,8 @@ function resolveMetaLabel(ctrl: BtwController, pi: ExtensionAPI): string {
   return [modelId, level && level !== "off" ? level : undefined].filter(Boolean).join(" · ");
 }
 
-function formatMinimizedDockLine(ctrl: BtwController, width: number, theme: BtwOverlayTheme): string {
+function renderMinimizedDockLines(ctrl: BtwController, width: number, theme: BtwOverlayTheme): string[] {
+  const safeWidth = Math.max(1, Math.floor(width));
   const modeLabel = ctrl.activeMode === "readonly" ? "BTW · read-only" : ctrl.activeMode === "tangent" ? "BTW · tangent" : "BTW";
   const turns = ctrl.session?.getExchanges().length ?? 0;
   const status = isBtwBusy(ctrl)
@@ -80,7 +82,7 @@ function formatMinimizedDockLine(ctrl: BtwController, width: number, theme: BtwO
         : "paused";
   const left = ` ${theme.fg("accent", "▸")} ${theme.bold(theme.fg("accent", modeLabel))}  ${theme.fg("dim", status)}`;
   const hint = theme.fg("dim", "Ctrl+` open · /btw clear ");
-  return alignRowWithDroppableHint(left, hint, width);
+  return [alignRowWithDroppableHint(left, hint, safeWidth), renderDockHairline(safeWidth, theme)];
 }
 
 function clearMinimizedDockWidget(ctrl: BtwController): void {
@@ -112,7 +114,7 @@ function syncMinimizedDockWidget(ctrl: BtwController): void {
     (tui, theme) => {
       ctrl.dockWidgetRender = () => tui.requestRender();
       return {
-        render: (width: number) => [formatMinimizedDockLine(ctrl, Math.max(1, Math.floor(width)), theme)],
+        render: (width: number) => renderMinimizedDockLines(ctrl, width, theme),
         invalidate() {},
         dispose: () => {
           ctrl.dockWidgetRender = null;

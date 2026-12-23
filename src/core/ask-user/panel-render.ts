@@ -1,5 +1,10 @@
 import { CURSOR_MARKER, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { type ActionHintItem, formatActionHintItems } from "../tui/action-hint.js";
+import {
+  type ActionHintItem,
+  formatActionHintItems,
+  renderPanelBottomRule,
+  renderPanelDivider,
+} from "../tui/action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 import {
   formatAnswerSummaryText,
@@ -11,18 +16,6 @@ import type { NormalizedAskUserOption, NormalizedAskUserQuestion } from "./schem
 
 function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
-}
-
-function renderDivider(title: string, width: number, theme: FooterThemeAdapter, tone: "accent" | "warning"): string {
-  const left = ` ${theme.fg("dim", "╌")} ${theme.bold(theme.fg(tone, title))} `;
-  const used = measureVisibleWidth(left);
-  const fillCount = Math.max(0, width - used);
-  return clamp(`${left}${theme.fg("borderMuted", "─".repeat(fillCount))}`, width);
-}
-
-function renderBottomRule(width: number, theme: FooterThemeAdapter): string {
-  const fill = Math.max(0, width - 2);
-  return clamp(` ${theme.fg("borderMuted", "╌".repeat(fill))}`, width);
 }
 
 function renderQuestionTabs(state: AskUserPanelState, width: number, theme: FooterThemeAdapter): string[] {
@@ -266,7 +259,8 @@ export function renderAskUserPanel(
 
   if (snap.confirmCancel) {
     return [
-      renderDivider("Cancel questionnaire?", safeWidth, theme, "warning"),
+      renderPanelDivider("Cancel questionnaire?", safeWidth, theme, "warning"),
+      "",
       clamp(`  ${theme.fg("muted", "Your unsent answers will be discarded.")}`, safeWidth),
       "",
       clamp(
@@ -279,7 +273,7 @@ export function renderAskUserPanel(
         )}`,
         safeWidth,
       ),
-      renderBottomRule(safeWidth, theme),
+      renderPanelBottomRule(safeWidth, theme),
     ];
   }
 
@@ -291,8 +285,9 @@ export function renderAskUserPanel(
   const saved = snap.answers.get(question.id);
 
   const lines: string[] = [
-    renderDivider(titleParts.join(" · "), safeWidth, theme, "accent"),
+    renderPanelDivider(titleParts.join(" · "), safeWidth, theme, "accent"),
     ...renderQuestionTabs(state, safeWidth, theme),
+    "",
   ];
 
   for (const wrapped of wrapTextWithAnsi(theme.bold(theme.fg("text", question.question)), bodyWidth)) {
@@ -327,6 +322,6 @@ export function renderAskUserPanel(
 
   lines.push("");
   lines.push(clamp(`  ${formatActionHintItems(buildFooterItems(state), theme)}`, safeWidth));
-  lines.push(renderBottomRule(safeWidth, theme));
+  lines.push(renderPanelBottomRule(safeWidth, theme));
   return lines;
 }

@@ -1,3 +1,5 @@
+import { measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
+
 export interface ActionHintTheme {
   fg(color: string, text: string): string;
   bold(text: string): string;
@@ -20,6 +22,47 @@ export function formatActionHintItem(item: ActionHintItem, theme: ActionHintThem
 export function formatActionHintItems(items: readonly ActionHintItem[], theme: ActionHintTheme): string {
   const sep = theme.fg("dim", " · ");
   return items.map((item) => formatActionHintItem(item, theme)).join(sep);
+}
+
+function clampSafeWidth(width: number): number {
+  return typeof width === "number" && Number.isFinite(width) && width > 0 ? Math.floor(width) : 0;
+}
+
+/**
+ * Shared top divider for transient inline TUI panels (` ╌ Title ───`).
+ */
+export function renderPanelDivider(
+  title: string,
+  width: number,
+  theme: ActionHintTheme,
+  tone: "accent" | "warning" = "accent",
+): string {
+  const safeWidth = clampSafeWidth(width);
+  if (safeWidth === 0) return "";
+  const left = ` ${theme.fg("dim", "╌")} ${theme.bold(theme.fg(tone, title))} `;
+  const fill = Math.max(0, safeWidth - measureVisibleWidth(left));
+  const line = `${left}${theme.fg("borderMuted", "─".repeat(fill))}`;
+  return measureVisibleWidth(line) <= safeWidth ? line : truncateAnsiToWidth(line, safeWidth, "");
+}
+
+/**
+ * Shared bottom rule for transient inline TUI panels (` ╌╌╌╌`).
+ */
+export function renderPanelBottomRule(width: number, theme: ActionHintTheme): string {
+  const safeWidth = clampSafeWidth(width);
+  if (safeWidth === 0) return "";
+  const line = ` ${theme.fg("borderMuted", "╌".repeat(Math.max(0, safeWidth - 2)))}`;
+  return measureVisibleWidth(line) <= safeWidth ? line : truncateAnsiToWidth(line, safeWidth, "");
+}
+
+/**
+ * Shared inset hairline separating `belowEditor` dock widgets from the footer (` ╶───╴ `).
+ */
+export function renderDockHairline(width: number, theme: ActionHintTheme): string {
+  const safeWidth = clampSafeWidth(width);
+  if (safeWidth === 0) return "";
+  if (safeWidth < 6) return theme.fg("borderMuted", "─".repeat(safeWidth));
+  return ` ${theme.fg("borderMuted", `╶${"─".repeat(safeWidth - 4)}╴`)} `;
 }
 
 /**

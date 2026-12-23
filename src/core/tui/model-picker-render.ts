@@ -1,6 +1,11 @@
 import { sanitizeAskUserText } from "../ask-user/schema.js";
 import { alignRow } from "../subagent/subagent-render-helpers.js";
-import { type ActionHintItem, formatActionHintItems } from "./action-hint.js";
+import {
+  type ActionHintItem,
+  formatActionHintItems,
+  renderPanelBottomRule,
+  renderPanelDivider,
+} from "./action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 import type { GroupedModelPickerState, ModelPickerRow } from "./model-picker-state.js";
 
@@ -8,16 +13,6 @@ const MAX_PICKER_ROWS = 12;
 
 function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
-}
-
-function renderDivider(title: string, width: number, theme: FooterThemeAdapter): string {
-  const left = ` ${theme.fg("dim", "╌")} ${theme.bold(theme.fg("accent", title))} `;
-  const fill = Math.max(0, width - measureVisibleWidth(left));
-  return clamp(`${left}${theme.fg("borderMuted", "─".repeat(fill))}`, width);
-}
-
-function renderBottomRule(width: number, theme: FooterThemeAdapter): string {
-  return clamp(` ${theme.fg("borderMuted", "╌".repeat(Math.max(0, width - 2)))}`, width);
 }
 
 function computePickerWindow(
@@ -114,7 +109,7 @@ export function renderGroupedModelPicker(
     ? clamp(alignRow(searchLine, `${theme.fg("dim", safeStatus)} `, safeWidth), safeWidth)
     : clamp(searchLine, safeWidth);
 
-  const lines: string[] = [renderDivider(`${sanitizeAskUserText(snap.title)}${countTag}`, safeWidth, theme), headerLine, ""];
+  const lines: string[] = [renderPanelDivider(`${sanitizeAskUserText(snap.title)}${countTag}`, safeWidth, theme), headerLine, ""];
 
   if (snap.rows.length === 0) {
     lines.push(clamp(`  ${theme.fg("muted", "No matching models.")}`, safeWidth));
@@ -146,6 +141,6 @@ export function renderGroupedModelPicker(
     { key: "Enter", label: "select" },
     { key: "Esc", label: "cancel" },
   ];
-  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, safeWidth), renderBottomRule(safeWidth, theme));
+  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, safeWidth), renderPanelBottomRule(safeWidth, theme));
   return lines;
 }

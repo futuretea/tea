@@ -32,6 +32,7 @@ export interface TurnTelemetryTheme {
 export interface FormatTurnTimingOptions {
   readonly compact?: boolean;
   readonly minimal?: boolean;
+  readonly outputPad?: number;
 }
 
 const MIN_RULE_INSET_WIDTH = 6;
@@ -261,9 +262,16 @@ function joinFittedSegments(prefix: string, segments: readonly string[], sep: st
   return truncateAnsiToWidth(out, maxWidth);
 }
 
-function formatOutcomeLead(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme, minClockWidth: number): string {
+function formatOutcomeLead(
+  data: TeaTurnTimingData,
+  width: number,
+  theme: TurnTelemetryTheme,
+  minClockWidth: number,
+  padX = 1,
+): string {
+  const pad = " ".repeat(Math.max(0, padX));
   const glyphColor = data.outcome === "error" ? "error" : data.outcome === "aborted" ? "warning" : "borderMuted";
-  const glyph = ` ${theme.fg(glyphColor, "╌")} `;
+  const glyph = `${pad}${theme.fg(glyphColor, "╌")} `;
   const dur = theme.fg("muted", formatTurnDuration(data.durationMs));
   const outcomePart =
     data.outcome === "error"
@@ -295,7 +303,7 @@ function formatCacheShortSegment(usage: TurnUsageBreakdown, theme: TurnTelemetry
   return `${theme.fg("dim", "cache ")}${theme.fg("muted", `${Math.round(rate)}%`)}`;
 }
 
-function buildDetailLine(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme): string | undefined {
+function buildDetailLine(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme, padX = 1): string | undefined {
   const usage = data.usage;
   const rateSeg =
     data.tokensPerSec !== undefined && data.tokensPerSec > 0
@@ -305,7 +313,7 @@ function buildDetailLine(data: TeaTurnTimingData, width: number, theme: TurnTele
   if (!usage && !rateSeg && !driftSeg) return undefined;
 
   const sep = theme.fg("dim", " · ");
-  const indent = "   ";
+  const indent = `${" ".repeat(Math.max(0, padX))}  `;
   const maxWidth = Math.max(1, Math.floor(width));
 
   if (!usage) {
@@ -338,10 +346,10 @@ function buildDetailLine(data: TeaTurnTimingData, width: number, theme: TurnTele
   return joinFittedSegments(`${indent}${inSeg}`, compactSegments, sep, maxWidth);
 }
 
-function buildCompactSingleLine(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme): string {
+function buildCompactSingleLine(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme, padX = 1): string {
   const safeWidth = Math.max(1, Math.floor(width));
   const sep = theme.fg("dim", " · ");
-  const lead = formatOutcomeLead(data, safeWidth, theme, MIN_COMPACT_CLOCK_WIDTH);
+  const lead = formatOutcomeLead(data, safeWidth, theme, MIN_COMPACT_CLOCK_WIDTH, padX);
 
   const segments: string[] = [];
   if (data.ttftMs !== undefined) {
@@ -362,16 +370,17 @@ function buildCompactSingleLine(data: TeaTurnTimingData, width: number, theme: T
   return joinFittedSegments(lead, segments, sep, safeWidth);
 }
 
-function buildMinimalSingleLine(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme): string {
+function buildMinimalSingleLine(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme, padX = 1): string {
   const safeWidth = Math.max(1, Math.floor(width));
+  const pad = " ".repeat(Math.max(0, padX));
   const sep = theme.fg("dim", " · ");
   const duration = formatTurnDuration(data.durationMs);
   const lead =
     data.outcome === "aborted"
-      ? ` ${theme.fg("warning", "✗")} ${theme.fg("warning", `aborted · ${duration}`)}`
+      ? `${pad}${theme.fg("warning", "✗")} ${theme.fg("warning", `aborted · ${duration}`)}`
       : data.outcome === "error"
-        ? ` ${theme.fg("error", "✗")} ${theme.fg("error", `error · ${duration}`)}`
-        : ` ${theme.fg("dim", duration)}`;
+        ? `${pad}${theme.fg("error", "✗")} ${theme.fg("error", `error · ${duration}`)}`
+        : `${pad}${theme.fg("dim", duration)}`;
   const segments: string[] = [];
   if (data.steps > 1) segments.push(theme.fg("dim", `${data.steps} steps`));
   if (data.toolCalls > 0) segments.push(theme.fg("dim", `${data.toolCalls} ${data.toolCalls === 1 ? "tool" : "tools"}`));
@@ -385,15 +394,18 @@ export function formatTurnTimingLines(
   options?: FormatTurnTimingOptions,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
+  const padX = options?.outputPad !== undefined && Number.isFinite(options.outputPad)
+    ? Math.max(0, Math.floor(options.outputPad))
+    : 1;
   if (options?.minimal) {
-    return [buildMinimalSingleLine(data, safeWidth, theme)];
+    return [buildMinimalSingleLine(data, safeWidth, theme, padX)];
   }
   if (options?.compact) {
-    return [buildCompactSingleLine(data, safeWidth, theme)];
+    return [buildCompactSingleLine(data, safeWidth, theme, padX)];
   }
 
   const sep = theme.fg("dim", " · ");
-  const lead = formatOutcomeLead(data, safeWidth, theme, MIN_ROW1_CLOCK_WIDTH);
+  const lead = formatOutcomeLead(data, safeWidth, theme, MIN_ROW1_CLOCK_WIDTH, padX);
 
   const row1Segments: string[] = [];
   if (data.ttftMs !== undefined) {
@@ -405,7 +417,7 @@ export function formatTurnTimingLines(
   }
 
   const row1 = joinFittedSegments(lead, row1Segments, sep, safeWidth);
-  const row2 = buildDetailLine(data, safeWidth, theme);
+  const row2 = buildDetailLine(data, safeWidth, theme, padX);
   return row2 ? [row1, row2] : [row1];
 }
 
@@ -516,10 +528,13 @@ export function renderUserBannerLines(
   width: number,
   theme: UserBannerTheme,
   startedAt?: number,
-  options?: { readonly showLeadSpacer?: boolean },
+  options?: { readonly showLeadSpacer?: boolean; readonly outputPad?: number },
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
-  const pad = safeWidth >= 16 ? " " : "";
+  const rawPad =
+    typeof options?.outputPad === "number" && Number.isFinite(options.outputPad) ? Math.floor(options.outputPad) : 1;
+  const padSize = safeWidth >= 16 ? Math.min(2, Math.max(0, rawPad)) : 0;
+  const pad = " ".repeat(padSize);
   const innerWidth = Math.max(1, safeWidth - pad.length * 2 - 3);
   const clock = isValidClockTimestamp(startedAt)
     ? innerWidth >= 14

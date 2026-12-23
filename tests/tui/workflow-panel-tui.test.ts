@@ -145,6 +145,11 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
         const lines = ov.render(90).map(stripTerminalSequences);
         expect(lines.every((l) => measureVisibleWidth(l) <= 90)).toBe(true);
         const text = lines.join("\n");
+        expect(lines[0]).toMatch(/^ ╌ Workflows /);
+        expect(lines[2]).toBe("");
+        expect(lines.at(-3)).toBe("");
+        expect(lines.at(-2)).toMatch(/^  /);
+        expect(lines.at(-1)).toMatch(/^ ╌+/);
         expect(text).not.toContain("╭");
         expect(text).toContain("[Active Run]");
         expect(text).toContain("DECISION");
@@ -178,8 +183,24 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
     );
     await new Promise((r) => setTimeout(r, 10));
     const cardRendered = catOverlay.render(80).map(stripTerminalSequences);
+    expect(cardRendered.length).toBeLessThanOrEqual(9); // 12 - 3 reserved outer rows (compact chrome)
     expect(cardRendered.every((l) => !l.includes("\r") && measureVisibleWidth(l) <= 80)).toBe(true);
     expect(cardRendered.join("\n")).toContain("CARD:review-cycle");
+    expect(cardRendered.at(-1)).toContain("Esc close");
+
+    // Ultra-short terminals (8..10 rows) stay strictly inside terminalRows and keep footer hints visible
+    for (const shortRows of [2, 8, 10]) {
+      const tinyOv = new WorkflowDashboardOverlay(
+        { requestRender: () => {}, terminal: { rows: shortRows, columns: 80 } },
+        plainTheme,
+        { activeRun, discoveredRuns: [activeRun], catalog, loadPreview: async () => "CARD" },
+        () => {},
+      );
+      const tinyLines = tinyOv.render(80).map(stripTerminalSequences);
+      expect(tinyLines.length).toBeLessThanOrEqual(shortRows);
+      expect(tinyLines.at(-1)).toContain("Esc close");
+      tinyOv.dispose();
+    }
 
     catOverlay.handleInput("v");
     await new Promise((r) => setTimeout(r, 10));

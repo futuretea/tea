@@ -741,6 +741,14 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       const noRuleLines = formatTurnHeaderLines("Fix Linux libc and release 0.5.1", cols, ANY_ANSI_THEME, startedAt, { showRule: false });
       expect(noRuleLines[0]).toContain("┃");
       expect(noRuleLines[0]).toContain("You");
+
+      // Custom outputPad shifts transcript header & timing consistently, and non-finite/fractional pads fall back safely
+      const paddedHeader = formatTurnHeaderLines("Fix Linux libc", cols, ANY_ANSI_THEME, startedAt, { showRule: false, outputPad: 2 });
+      const paddedTiming = formatTurnTimingLines(telemetry, cols, ANSI_THEME, { minimal: true, outputPad: 2 });
+      expect(stripAnsi(paddedHeader[0] ?? "")).toMatch(/^  ┃ You/);
+      expect(stripAnsi(paddedTiming[0] ?? "")).toMatch(/^  17\.9s/);
+      expect(stripAnsi(formatTurnHeaderLines("Fix", cols, ANY_ANSI_THEME, startedAt, { showRule: false, outputPad: Number.NaN })[0] ?? "")).toMatch(/^ ┃ You/);
+      expect(stripAnsi(formatTurnTimingLines(telemetry, cols, ANSI_THEME, { minimal: true, outputPad: Number.POSITIVE_INFINITY })[0] ?? "")).toMatch(/^ 17\.9s/);
     }
   });
 

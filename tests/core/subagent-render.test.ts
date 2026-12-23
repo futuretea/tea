@@ -278,7 +278,7 @@ describe("subagent activity log and tree card renderer", () => {
       () => 5200,
     );
     expect(widget).toHaveLength(2);
-    expect(stripAnsi(widget[0] ?? "")).toContain("● Agent(code-review) · gpt-5");
+    expect(stripAnsi(widget[0] ?? "")).toMatch(/^ ● Agent\(code-review\) · gpt-5/);
     expect(stripAnsi(widget[0] ?? "")).toContain("/agents");
     expect(stripAnsi(widget[1] ?? "")).toContain("╶─");
     for (const line of widget) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(80);

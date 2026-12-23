@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
 import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
+import { renderPanelBottomRule, renderPanelDivider } from "../../core/tui/action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
 import type { DiscoveredWorkflow } from "../../core/workflow/catalog.js";
 import {
@@ -86,6 +87,20 @@ function resolveCatalogShortcutAction(data: string, row: WorkflowCatalogRow | un
   if (data === "s") return { kind: "save" };
   if (!matchesKey(data, "enter") || !row) return null;
   return row.kind === "workflow" ? { kind: "run", name: row.entry.name } : { kind: "attach", runPath: row.run.runPath };
+}
+
+function resolveWorkflowDialogLayout(rawRows: unknown): {
+  readonly dialogHeight: number;
+  readonly compactChrome: boolean;
+  readonly bodyHeight: number;
+} {
+  const rows = typeof rawRows === "number" && Number.isFinite(rawRows) && rawRows > 0 ? Math.floor(rawRows) : 30;
+  const reservedOuter = rows >= 14 ? 4 : rows >= 10 ? 3 : rows >= 6 ? 2 : 1;
+  const maxPanelRows = Math.max(1, rows - reservedOuter);
+  const dialogHeight = Math.min(Math.max(17, Math.floor(rows * 0.72)), 24, maxPanelRows);
+  const compactChrome = dialogHeight < 10;
+  const bodyHeight = compactChrome ? Math.max(0, dialogHeight - 3) : Math.max(4, dialogHeight - 6);
+  return { dialogHeight, compactChrome, bodyHeight };
 }
 
 export class WorkflowDashboardOverlay {
@@ -413,15 +428,17 @@ export class WorkflowDashboardOverlay {
   render(width: number): string[] {
     const innerWidth = Math.max(1, Math.floor(width));
     const clamp = (line: string) => this.clampRow(line, innerWidth);
-    const rows = this.tui.terminal?.rows ?? process.stdout.rows ?? 30;
-    const dialogHeight = Math.min(Math.max(15, Math.floor(rows * 0.65)), 24, Math.max(8, rows - 2));
-    const bodyHeight = Math.max(4, dialogHeight - 4);
+    const { dialogHeight, compactChrome, bodyHeight } = resolveWorkflowDialogLayout(
+      this.tui.terminal?.rows ?? process.stdout.rows,
+    );
 
-    const body = this.renderBodyLines(innerWidth, bodyHeight).map(clamp);
+    const body = bodyHeight > 0 ? this.renderBodyLines(innerWidth, bodyHeight).map(clamp) : [];
+    const hasRunScroll = bodyHeight > 0 && this.lastRunMaxScroll > 0;
     const runScrollTag =
-      this.tab === "run" && this.lastRunMaxScroll > 0
+      this.tab === "run" && hasRunScroll
         ? `(${this.runScroll + 1}-${Math.min(this.lastRunTotalLines, this.runScroll + bodyHeight)}/${this.lastRunTotalLines})`
         : undefined;
+    const topDivider = renderPanelDivider("Workflows", innerWidth, this.theme);
     const header = clamp(
       renderWorkflowPanelHeader({
         tab: this.tab,
@@ -438,14 +455,16 @@ export class WorkflowDashboardOverlay {
         activeRun: this.activeRun,
         selectedRow: this.selectedRow(),
         previewMode: this.previewMode,
-        hasScrollableRun: this.lastRunMaxScroll > 0,
-        hasScrollablePreview: this.lastPreviewMaxScroll > 0,
+        hasScrollableRun: hasRunScroll,
+        hasScrollablePreview: bodyHeight > 0 && this.lastPreviewMaxScroll > 0,
         innerWidth,
         theme: this.theme,
       }),
     );
-    const rule = this.theme.fg("borderMuted", "─".repeat(innerWidth));
-    return [rule, header, ...body, footer, rule];
+    if (dialogHeight <= 1) return [footer];
+    if (dialogHeight === 2) return [topDivider, footer];
+    if (compactChrome) return [topDivider, header, ...body, footer];
+    return [topDivider, header, "", ...body, "", footer, renderPanelBottomRule(innerWidth, this.theme)];
   }
 }
 

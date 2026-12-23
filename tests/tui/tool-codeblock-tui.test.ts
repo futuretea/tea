@@ -440,6 +440,11 @@ describe("tech-blog tool code-block cards & thinking blockquote rendering", () =
     for (const cols of [40, 80, 120]) {
       const userLines = renderUserBannerLines("请帮我排查 /skill:debug 缓存失效问题", cols, ANSI_THEME, startedAt);
       const skillLines = renderSkillCardLines(["debug"], "Check assumptions first.\nRun focused tests.", cols, ANSI_THEME);
+      const nanPadSkill = renderSkillCardLines(["debug"], "Check assumptions first.", cols, ANSI_THEME, Number.NaN);
+      const fracPadSkill = renderSkillCardLines(["debug"], "Check assumptions first.", cols, ANSI_THEME, 1.5);
+      expect(nanPadSkill.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+      expect(nanPadSkill[0]).toContain("skill");
+      expect(fracPadSkill.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
       const vt = await renderInVirtualTerminal([...userLines, ...skillLines], { cols });
       expect(vt.wrappedRows).toEqual([]);
       const plain = vt.rows.join("\n");
