@@ -3,16 +3,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
+import { runUpdateCommand } from "../../src/cli/update.js";
 import { resolveEffectiveConfig } from "../../src/core/config-layers.js";
 import {
+  AUTO_UPDATE_ERROR_RETRY_MS,
   AUTO_UPDATE_INTERVAL_MS,
-  checkAndAutoUpdateTea,
+  checkForTeaUpdate,
+  detectTeaInstallKind,
+  formatManualUpdateHint,
   isAutoUpdateDisabledByEnv,
-  isGlobalNodeModulesInstall,
   isNewerSemver,
   persistAutoUpdateConfig,
   readAutoUpdateState,
-  resolveNpmInstallInvocation,
+  resolveRegistryLatestUrl,
+  resolveTeaUpdateInvocation,
 } from "../../src/core/config/auto-update.js";
 import { registerAutoUpdateExtension } from "../../src/extensions/session/auto-update-ext.js";
 
@@ -31,7 +35,7 @@ afterEach(() => {
   }
 });
 
-describe("auto-update core logic, config layering, and /autoupdate command", () => {
+describe("update check core logic, install-kind detection, config layering, /autoupdate, and tea update", () => {
   it("validates strict semver comparisons and rejects prereleases or malformed strings", () => {
     expect(isNewerSemver("0.9.0", "0.8.1")).toBe(true);
     expect(isNewerSemver("1.0.0", "0.9.9")).toBe(true);
@@ -43,7 +47,7 @@ describe("auto-update core logic, config layering, and /autoupdate command", () 
     expect(isNewerSemver("latest", "0.8.1")).toBe(false);
   });
 
-  it("respects env kill-switches, config enabled flag, 24h throttle, and local vs global install guards", async () => {
+  it("respects env kill-switches, 24h success throttle, 1h error retry backoff, and in-process dedupe", async () => {
     const teaHome = makeTempDir("tea-autoupdate-");
     const cleanEnv: NodeJS.ProcessEnv = {};
     expect(isAutoUpdateDisabledByEnv(cleanEnv)).toBe(false);
@@ -52,151 +56,354 @@ describe("auto-update core logic, config layering, and /autoupdate command", () 
     expect(isAutoUpdateDisabledByEnv({ VITEST: "true" })).toBe(true);
 
     let fetchCalls = 0;
-    let installCalls: string[] = [];
     const nowRef = { value: 1_700_000_000_000 };
 
     // Disabled by config
-    const disabled = await checkAndAutoUpdateTea({
+    const disabled = await checkForTeaUpdate({
       teaHome,
       enabled: false,
       env: cleanEnv,
-      currentVersion: "0.8.1",
+      currentVersion: "0.13.0",
       fetchLatestVersion: async () => {
         fetchCalls += 1;
-        return "0.9.0";
+        return "0.14.0";
       },
     });
     expect(disabled.status).toBe("disabled");
     expect(fetchCalls).toBe(0);
 
-    // Local checkout skips npm install even when newer version exists
-    const localAvail = await checkAndAutoUpdateTea({
+    // Transient fetch error records lastErrorAt (1h backoff) without clobbering lastCheckedAt
+    const errRes = await checkForTeaUpdate({
       teaHome,
       enabled: true,
       env: cleanEnv,
       now: () => nowRef.value,
-      currentVersion: "0.8.1",
-      isGlobalInstall: () => false,
+      currentVersion: "0.13.0",
+      installKind: "npm-global",
       fetchLatestVersion: async () => {
         fetchCalls += 1;
-        return "0.9.0";
-      },
-      runNpmInstall: async (v) => {
-        installCalls.push(v);
-        return { ok: true };
+        throw new Error("network timeout");
       },
     });
-    expect(localAvail.status).toBe("available");
-    expect(installCalls).toEqual([]);
-    expect(readAutoUpdateState(teaHome).latestVersion).toBe("0.9.0");
+    expect(errRes).toEqual({ status: "error", currentVersion: "0.13.0", error: "network timeout" });
+    expect(readAutoUpdateState(teaHome).lastCheckedAt).toBeUndefined();
+    expect(readAutoUpdateState(teaHome).lastErrorAt).toBe(nowRef.value);
 
-    // Throttled within 24h window
-    nowRef.value += 60_000;
-    const throttled = await checkAndAutoUpdateTea({
+    // Within 1h error retry window -> throttled
+    nowRef.value += 10 * 60_000;
+    const errThrottled = await checkForTeaUpdate({
       teaHome,
       enabled: true,
       env: cleanEnv,
       now: () => nowRef.value,
-      currentVersion: "0.8.1",
-      isGlobalInstall: () => true,
+      currentVersion: "0.13.0",
+      installKind: "npm-global",
       fetchLatestVersion: async () => {
         fetchCalls += 1;
-        return "0.9.0";
+        return "0.14.0";
       },
     });
-    expect(throttled.status).toBe("skipped_throttle");
+    expect(errThrottled.status).toBe("skipped_throttle");
     expect(fetchCalls).toBe(1);
 
-    // After 24h on a global install, runs npm install and records lastInstalledVersion
-    nowRef.value += AUTO_UPDATE_INTERVAL_MS + 1;
-    const updated = await checkAndAutoUpdateTea({
+    // After 1h error backoff -> retries and succeeds, clearing lastError/lastErrorAt
+    nowRef.value += AUTO_UPDATE_ERROR_RETRY_MS + 1;
+    const avail = await checkForTeaUpdate({
       teaHome,
       enabled: true,
       env: cleanEnv,
       now: () => nowRef.value,
-      currentVersion: "0.8.1",
-      isGlobalInstall: () => true,
+      currentVersion: "0.13.0",
+      installKind: "npm-global",
       fetchLatestVersion: async () => {
         fetchCalls += 1;
-        return "0.9.0";
-      },
-      runNpmInstall: async (v) => {
-        installCalls.push(v);
-        return { ok: true };
+        return "0.14.0";
       },
     });
-    expect(updated).toEqual({ status: "updated", currentVersion: "0.8.1", latestVersion: "0.9.0" });
-    expect(installCalls).toEqual(["0.9.0"]);
-    expect(readAutoUpdateState(teaHome).lastInstalledVersion).toBe("0.9.0");
+    expect(avail).toEqual({
+      status: "update_available",
+      currentVersion: "0.13.0",
+      latestVersion: "0.14.0",
+      installKind: "npm-global",
+      manualCommand: "npm install -g @futuretea/tea@0.14.0",
+    });
+    expect(fetchCalls).toBe(2);
+    const savedState = readAutoUpdateState(teaHome);
+    expect(savedState.latestVersion).toBe("0.14.0");
+    expect(savedState.lastError).toBeUndefined();
+    expect(savedState.lastErrorAt).toBeUndefined();
 
-    // Next check after 24h sees already-installed version -> does not re-run npm install
-    nowRef.value += AUTO_UPDATE_INTERVAL_MS + 1;
-    const alreadyInstalled = await checkAndAutoUpdateTea({
+    // Within 24h success window -> throttled, still carries cached latestVersion
+    nowRef.value += 60_000;
+    const throttled = await checkForTeaUpdate({
       teaHome,
       enabled: true,
       env: cleanEnv,
       now: () => nowRef.value,
-      currentVersion: "0.8.1",
-      isGlobalInstall: () => true,
-      fetchLatestVersion: async () => "0.9.0",
-      runNpmInstall: async (v) => {
-        installCalls.push(v);
-        return { ok: true };
+      currentVersion: "0.13.0",
+      installKind: "npm-global",
+      fetchLatestVersion: async () => {
+        fetchCalls += 1;
+        return "0.14.0";
       },
     });
-    expect(alreadyInstalled.status).toBe("available");
-    expect(installCalls).toEqual(["0.9.0"]);
+    expect(throttled).toEqual({ status: "skipped_throttle", currentVersion: "0.13.0", latestVersion: "0.14.0" });
+    expect(fetchCalls).toBe(2);
 
-    // Concurrent checks for the same teaHome deduplicate and invoke runNpmInstall only once
+    // After 24h when already on latest -> up_to_date
+    nowRef.value += AUTO_UPDATE_INTERVAL_MS + 1;
+    const upToDate = await checkForTeaUpdate({
+      teaHome,
+      enabled: true,
+      env: cleanEnv,
+      now: () => nowRef.value,
+      currentVersion: "0.14.0",
+      installKind: "npm-global",
+      fetchLatestVersion: async () => {
+        fetchCalls += 1;
+        return "0.14.0";
+      },
+    });
+    expect(upToDate).toEqual({ status: "up_to_date", currentVersion: "0.14.0", latestVersion: "0.14.0" });
+    expect(fetchCalls).toBe(3);
+
+    // Concurrent checks for the same teaHome deduplicate fetch calls
     const concHome = makeTempDir("tea-au-conc-");
-    let concInstalls = 0;
+    let concFetches = 0;
     const [r1, r2] = await Promise.all([
-      checkAndAutoUpdateTea({
+      checkForTeaUpdate({
         teaHome: concHome,
         enabled: true,
         env: cleanEnv,
-        currentVersion: "0.8.1",
-        isGlobalInstall: () => true,
+        currentVersion: "0.13.0",
+        installKind: "pnpm-global",
         fetchLatestVersion: async () => {
+          concFetches += 1;
           await new Promise((r) => setTimeout(r, 15));
-          return "0.9.1";
-        },
-        runNpmInstall: async () => {
-          concInstalls += 1;
-          await new Promise((r) => setTimeout(r, 15));
-          return { ok: true };
+          return "0.14.1";
         },
       }),
-      checkAndAutoUpdateTea({
+      checkForTeaUpdate({
         teaHome: concHome,
         enabled: true,
         env: cleanEnv,
-        currentVersion: "0.8.1",
-        isGlobalInstall: () => true,
-        fetchLatestVersion: async () => "0.9.1",
-        runNpmInstall: async () => {
-          concInstalls += 1;
-          return { ok: true };
+        currentVersion: "0.13.0",
+        installKind: "pnpm-global",
+        fetchLatestVersion: async () => {
+          concFetches += 1;
+          return "0.14.1";
         },
       }),
     ]);
-    expect(concInstalls).toBe(1);
-    expect(r1.status).toBe("updated");
-    expect(r2.status).toBe("updated");
+    expect(concFetches).toBe(1);
+    expect(r1.status).toBe("update_available");
+    expect(r2.status).toBe("update_available");
 
-    // isGlobalNodeModulesInstall accepts real global prefix and rejects _npx, .pnpm, and project-local node_modules
+    // Symlink refusal on update-state.json protects outside target from writes
+    const symStateHome = makeTempDir("tea-au-state-sym-");
+    const stateOutside = join(makeTempDir("tea-au-state-out-"), "outside.json");
+    writeFileSync(stateOutside, '{"keep":"state"}\n', "utf8");
+    symlinkSync(stateOutside, join(symStateHome, "update-state.json"));
+    const symCheckRes = await checkForTeaUpdate({
+      teaHome: symStateHome,
+      enabled: true,
+      env: cleanEnv,
+      currentVersion: "0.13.0",
+      installKind: "npm-global",
+      fetchLatestVersion: async () => "0.14.0",
+    });
+    expect(symCheckRes.status).toBe("update_available");
+    expect(readFileSync(stateOutside, "utf8")).toBe('{"keep":"state"}\n');
+    expect(readAutoUpdateState(symStateHome)).toEqual({});
+
+    // Error persistence redacts secrets, strips terminal escapes, and bounds length before disk write
+    const secHome = makeTempDir("tea-au-sec-");
+    const secret = `sk-ant-api03-${"K".repeat(32)}`;
+    const secErr = await checkForTeaUpdate({
+      teaHome: secHome,
+      enabled: true,
+      env: cleanEnv,
+      now: () => nowRef.value,
+      currentVersion: "0.13.0",
+      installKind: "npm-global",
+      fetchLatestVersion: async () => {
+        throw new Error(`bad ${secret} \x1b]0;pwn\x07\u202e ${"x".repeat(400)}`);
+      },
+    });
+    expect(secErr.status).toBe("error");
+    const persistedRaw = readFileSync(join(secHome, "update-state.json"), "utf8");
+    expect(persistedRaw).not.toContain(secret);
+    expect(persistedRaw).toContain("[REDACTED:");
+    expect(persistedRaw).not.toContain("\x1b]");
+    expect(persistedRaw).not.toContain("\u202e");
+    expect(readAutoUpdateState(secHome).lastError!.length).toBeLessThanOrEqual(243);
+
+    // Out-of-range and future timestamps (clock skew) do not crash or permanently lock throttling
+    const skewHome = makeTempDir("tea-au-skew-");
+    writeFileSync(
+      join(skewHome, "update-state.json"),
+      JSON.stringify({ lastCheckedAt: nowRef.value + 3_600_000, lastErrorAt: 1e20, latestVersion: "0.13.0" }),
+      "utf8",
+    );
+    expect(readAutoUpdateState(skewHome).lastErrorAt).toBeUndefined();
+    const skewCheck = await checkForTeaUpdate({
+      teaHome: skewHome,
+      enabled: true,
+      env: cleanEnv,
+      now: () => nowRef.value,
+      currentVersion: "0.13.0",
+      installKind: "npm-global",
+      fetchLatestVersion: async () => "0.14.0",
+    });
+    expect(skewCheck.status).toBe("update_available");
+  });
+
+  it("classifies npm-global, pnpm-global, npx, project-local, and local-checkout installs accurately", () => {
     const fsRoot = makeTempDir("tea-au-install-kind-");
-    const globalDir = join(fsRoot, "prefix", "lib", "node_modules", "@futuretea", "tea", "dist");
+    const npmGlobalDir = join(fsRoot, "prefix", "lib", "node_modules", "@futuretea", "tea", "dist");
+    const pnpmGlobalDir = join(fsRoot, "Library", "pnpm", "global", "5", ".pnpm", "@futuretea+tea@0.13.0", "node_modules", "@futuretea", "tea", "dist");
+    const customPnpmHome = join(fsRoot, "custom-pm");
+    const pnpmHomeGlobalDir = join(customPnpmHome, "global", "5", ".pnpm", "@futuretea+tea@0.13.0", "node_modules", "@futuretea", "tea", "dist");
     const npxDir = join(fsRoot, "_npx", "abc", "node_modules", "@futuretea", "tea", "dist");
-    const pnpmDir = join(fsRoot, ".pnpm", "pkg", "node_modules", "@futuretea", "tea", "dist");
     const projectRoot = join(fsRoot, "my-app");
     const projectLocalDir = join(projectRoot, "node_modules", "@futuretea", "tea", "dist");
-    for (const d of [globalDir, npxDir, pnpmDir, projectLocalDir]) mkdirSync(d, { recursive: true });
+    const projectPnpmDir = join(projectRoot, "node_modules", ".pnpm", "@futuretea+tea@0.13.0", "node_modules", "@futuretea", "tea", "dist");
+    const checkoutDir = join(fsRoot, "tea-repo", "dist");
+
+    for (const d of [npmGlobalDir, pnpmGlobalDir, pnpmHomeGlobalDir, npxDir, projectLocalDir, projectPnpmDir, checkoutDir]) {
+      mkdirSync(d, { recursive: true });
+    }
     writeFileSync(join(projectRoot, "package.json"), '{"name":"my-app"}\n', "utf8");
-    expect(isGlobalNodeModulesInstall(globalDir)).toBe(true);
-    expect(isGlobalNodeModulesInstall(npxDir)).toBe(false);
-    expect(isGlobalNodeModulesInstall(pnpmDir)).toBe(false);
-    expect(isGlobalNodeModulesInstall(projectLocalDir)).toBe(false);
+
+    expect(detectTeaInstallKind(npmGlobalDir, {})).toBe("npm-global");
+    expect(detectTeaInstallKind(pnpmGlobalDir, {})).toBe("pnpm-global");
+    expect(detectTeaInstallKind(pnpmHomeGlobalDir, { PNPM_HOME: customPnpmHome })).toBe("pnpm-global");
+    expect(detectTeaInstallKind(npxDir, {})).toBe("npx");
+    expect(detectTeaInstallKind(projectLocalDir, {})).toBe("project-local");
+    expect(detectTeaInstallKind(projectPnpmDir, {})).toBe("project-local");
+    expect(detectTeaInstallKind(checkoutDir, {})).toBe("local-checkout");
+
+    expect(formatManualUpdateHint("0.14.0", "npm-global")).toBe("npm install -g @futuretea/tea@0.14.0");
+    expect(formatManualUpdateHint("0.14.0", "pnpm-global")).toBe("pnpm add -g @futuretea/tea@0.14.0");
+    expect(formatManualUpdateHint("0.14.0", "npx")).toBe("npx @futuretea/tea@0.14.0");
+    expect(formatManualUpdateHint("0.14.0", "project-local")).toBe("npm install @futuretea/tea@0.14.0");
+    expect(formatManualUpdateHint("0.14.0", "local-checkout")).toBe("git pull && pnpm build");
+  });
+
+  it("honors validated https npm_config_registry and falls back to registry.npmjs.org on insecure or malformed values", () => {
+    expect(resolveRegistryLatestUrl({})).toBe("https://registry.npmjs.org/%40futuretea%2Ftea/latest");
+    expect(resolveRegistryLatestUrl({ npm_config_registry: "https://registry.npmmirror.com/" })).toBe(
+      "https://registry.npmmirror.com/%40futuretea%2Ftea/latest",
+    );
+    expect(resolveRegistryLatestUrl({ npm_config_registry: "https://mirror.example.com/npm/" })).toBe(
+      "https://mirror.example.com/npm/%40futuretea%2Ftea/latest",
+    );
+    expect(resolveRegistryLatestUrl({ npm_config_registry: "http://insecure.example.com" })).toBe(
+      "https://registry.npmjs.org/%40futuretea%2Ftea/latest",
+    );
+    expect(resolveRegistryLatestUrl({ npm_config_registry: "https://user:pass@mirror.example.com" })).toBe(
+      "https://registry.npmjs.org/%40futuretea%2Ftea/latest",
+    );
+    expect(resolveRegistryLatestUrl({ npm_config_registry: "not a url" })).toBe(
+      "https://registry.npmjs.org/%40futuretea%2Ftea/latest",
+    );
+  });
+
+  it("resolves sibling npm on POSIX, shell-free npm-cli.js/pnpm on Windows, and returns null for non-global installs", () => {
+    // POSIX prefers sibling npm next to active Node execPath (prevents nvm/PATH prefix mismatch)
+    const posixBin = makeTempDir("tea-au-posix-");
+    const fakeNode = join(posixBin, "node");
+    const siblingNpm = join(posixBin, "npm");
+    writeFileSync(fakeNode, "", "utf8");
+    writeFileSync(siblingNpm, "", "utf8");
+    expect(
+      resolveTeaUpdateInvocation("0.14.0", {
+        installKind: "npm-global",
+        platform: "darwin",
+        execPath: fakeNode,
+      }),
+    ).toEqual({
+      command: siblingNpm,
+      args: ["install", "-g", "@futuretea/tea@0.14.0"],
+      manager: "npm",
+    });
+
+    // POSIX falls back to bare npm when sibling is absent
+    const emptyPosix = makeTempDir("tea-au-posix-empty-");
+    expect(
+      resolveTeaUpdateInvocation("0.14.0", {
+        installKind: "npm-global",
+        platform: "linux",
+        execPath: join(emptyPosix, "node"),
+      }),
+    ).toEqual({
+      command: "npm",
+      args: ["install", "-g", "@futuretea/tea@0.14.0"],
+      manager: "npm",
+    });
+
+    // POSIX pnpm-global invokes pnpm add -g
+    expect(
+      resolveTeaUpdateInvocation("0.14.0", {
+        installKind: "pnpm-global",
+        platform: "darwin",
+      }),
+    ).toEqual({
+      command: "pnpm",
+      args: ["add", "-g", "@futuretea/tea@0.14.0"],
+      manager: "pnpm",
+    });
+
+    // Invalid semver or non-global install returns null
+    expect(resolveTeaUpdateInvocation("0.14.0-beta.1", { installKind: "npm-global", platform: "darwin" })).toBeNull();
+    expect(resolveTeaUpdateInvocation("0.14.0", { installKind: "local-checkout", platform: "darwin" })).toBeNull();
+    expect(resolveTeaUpdateInvocation("0.14.0", { installKind: "project-local", platform: "darwin" })).toBeNull();
+    expect(resolveTeaUpdateInvocation("0.14.0", { installKind: "npx", platform: "darwin" })).toBeNull();
+
+    // Windows npm-global resolves sibling npm-cli.js (never npm.cmd)
+    const fakeWinRoot = makeTempDir("tea-au-win-");
+    const fakeNodeExe = join(fakeWinRoot, "node.exe");
+    const fakeNpmCli = join(fakeWinRoot, "node_modules", "npm", "bin", "npm-cli.js");
+    mkdirSync(join(fakeWinRoot, "node_modules", "npm", "bin"), { recursive: true });
+    writeFileSync(fakeNodeExe, "", "utf8");
+    writeFileSync(fakeNpmCli, "", "utf8");
+    expect(
+      resolveTeaUpdateInvocation("0.14.0", {
+        installKind: "npm-global",
+        platform: "win32",
+        execPath: fakeNodeExe,
+        env: {},
+      }),
+    ).toEqual({
+      command: fakeNodeExe,
+      args: [fakeNpmCli, "install", "-g", "@futuretea/tea@0.14.0"],
+      manager: "npm",
+    });
+
+    // Windows pnpm-global resolves PNPM_HOME/pnpm.exe or npm_execpath pnpm.cjs
+    const fakePnpmHome = makeTempDir("tea-au-win-pnpm-");
+    const fakePnpmExe = join(fakePnpmHome, "pnpm.exe");
+    writeFileSync(fakePnpmExe, "", "utf8");
+    expect(
+      resolveTeaUpdateInvocation("0.14.0", {
+        installKind: "pnpm-global",
+        platform: "win32",
+        execPath: fakeNodeExe,
+        env: { PNPM_HOME: fakePnpmHome },
+      }),
+    ).toEqual({
+      command: fakePnpmExe,
+      args: ["add", "-g", "@futuretea/tea@0.14.0"],
+      manager: "pnpm",
+    });
+    expect(
+      resolveTeaUpdateInvocation("0.14.0", {
+        installKind: "npm-global",
+        platform: "win32",
+        execPath: join(emptyPosix, "node.exe"),
+        env: {},
+      }),
+    ).toBeNull();
   });
 
   it("strips autoUpdate and models from Layer 4 project config and refuses symlink/corrupt tea.local.json writes", async () => {
@@ -204,19 +411,15 @@ describe("auto-update core logic, config layering, and /autoupdate command", () 
     const repo = makeTempDir("tea-au-layer-repo-");
     const env: NodeJS.ProcessEnv = { TEA_HOME: teaHome };
 
-    // Default autoUpdate.enabled is true
     expect(resolveEffectiveConfig(teaHome, repo, env).effective.autoUpdate.enabled).toBe(true);
 
-    // Layer 2 disables, Layer 3 re-enables
     writeFileSync(join(teaHome, "tea.config.json"), JSON.stringify({ autoUpdate: { enabled: false } }), "utf8");
     expect(resolveEffectiveConfig(teaHome, repo, env).effective.autoUpdate.enabled).toBe(false);
     writeFileSync(join(teaHome, "tea.local.json"), JSON.stringify({ autoUpdate: { enabled: true } }), "utf8");
     expect(resolveEffectiveConfig(teaHome, repo, env).effective.autoUpdate.enabled).toBe(true);
 
-    // Layer 4 cannot override autoUpdate or models
     const dotTea = join(repo, ".tea");
     writeFileSync(join(teaHome, "tea.local.json"), "{}\n", "utf8");
-    const { mkdirSync } = await import("node:fs");
     mkdirSync(dotTea, { recursive: true });
     writeFileSync(
       join(dotTea, "config.json"),
@@ -232,7 +435,6 @@ describe("auto-update core logic, config layering, and /autoupdate command", () 
     expect(resolved.warnings.some((w) => w.includes('"autoUpdate"'))).toBe(true);
     expect(resolved.warnings.some((w) => w.includes('"models"'))).toBe(true);
 
-    // Symlink & invalid JSON protection on persistAutoUpdateConfig
     const symHome = makeTempDir("tea-au-sym-");
     const outside = join(makeTempDir("tea-au-out-"), "secret.json");
     writeFileSync(outside, '{"keep":true}\n', "utf8");
@@ -245,7 +447,7 @@ describe("auto-update core logic, config layering, and /autoupdate command", () 
     expect((await persistAutoUpdateConfig(badHome, false)).ok).toBe(false);
   });
 
-  it("registers /autoupdate command to toggle and inspect config cleanly", async () => {
+  it("registers /autoupdate command and never shows stale downgrade notice when current version is newer", async () => {
     const teaHome = makeTempDir("tea-au-ext-home-");
     const repo = makeTempDir("tea-au-ext-repo-");
     const env: NodeJS.ProcessEnv = { TEA_HOME: teaHome, TEA_NO_AUTO_UPDATE: "1" };
@@ -276,84 +478,190 @@ describe("auto-update core logic, config layering, and /autoupdate command", () 
 
     await cmd!.handler("off", ctx);
     expect(JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8")).autoUpdate).toEqual({ enabled: false });
-    expect(notices.at(-1)?.msg).toContain("Auto-update disabled");
+    expect(notices.at(-1)?.msg).toContain("Update notifications disabled");
 
     await cmd!.handler("on", ctx);
     expect(JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8")).autoUpdate).toEqual({ enabled: true });
 
+    // Stale older latestVersion in update-state.json must NOT trigger "update available" or "pending restart"
+    writeFileSync(
+      join(teaHome, "update-state.json"),
+      JSON.stringify({ lastCheckedAt: Date.now(), latestVersion: "0.0.1" }),
+      "utf8",
+    );
     await cmd!.handler("status", ctx);
-    expect(notices.at(-1)?.msg).toContain("Auto-update: OFF (disabled by env)");
+    const staleStatus = notices.at(-1)?.msg ?? "";
+    expect(staleStatus).toContain("Update check: OFF (disabled by env)");
+    expect(staleStatus).not.toContain("update available");
+    expect(staleStatus).not.toContain("pending restart");
+
+    // Newer latestVersion in update-state.json DOES show update available + checked timestamp
+    writeFileSync(
+      join(teaHome, "update-state.json"),
+      JSON.stringify({ lastCheckedAt: Date.now(), latestVersion: "99.0.0" }),
+      "utf8",
+    );
+    await cmd!.handler("status", ctx);
+    expect(notices.at(-1)?.msg).toContain("update available -> v99.0.0");
+    expect(notices.at(-1)?.msg).toContain("checked ");
+
+    // Out-of-range lastCheckedAt in update-state.json must not crash /autoupdate status
+    writeFileSync(
+      join(teaHome, "update-state.json"),
+      JSON.stringify({ lastCheckedAt: 1e20, latestVersion: "99.0.0" }),
+      "utf8",
+    );
+    await cmd!.handler("status", ctx);
+    expect(notices.at(-1)?.msg).toContain("update available -> v99.0.0");
+    expect(notices.at(-1)?.msg).not.toContain("checked ");
   });
 
-  it("resolves shell-free npm-cli.js on win32 instead of npm.cmd and falls back cleanly to available when missing", async () => {
-    // POSIX uses bare npm with shell: false; invalid semver rejected
-    expect(resolveNpmInstallInvocation("0.11.0", { platform: "darwin" })).toEqual({
-      command: "npm",
-      args: ["install", "-g", "@futuretea/tea@0.11.0"],
-    });
-    expect(resolveNpmInstallInvocation("0.11.0-beta.1", { platform: "win32" })).toBeNull();
+  it("handles explicit tea update CLI (--help, --check, --force, global install, local refusal, errors)", async () => {
+    const teaHome = makeTempDir("tea-cli-update-");
+    const cwd = makeTempDir("tea-cli-update-cwd-");
+    const env: NodeJS.ProcessEnv = { TEA_HOME: teaHome };
 
-    // Standard Windows Node.js layout resolves node.exe + sibling npm-cli.js (never npm.cmd)
-    const fakeWinRoot = makeTempDir("tea-au-win-");
-    const fakeNodeExe = join(fakeWinRoot, "node.exe");
-    const fakeNpmCli = join(fakeWinRoot, "node_modules", "npm", "bin", "npm-cli.js");
-    mkdirSync(join(fakeWinRoot, "node_modules", "npm", "bin"), { recursive: true });
-    writeFileSync(fakeNodeExe, "", "utf8");
-    writeFileSync(fakeNpmCli, "", "utf8");
+    const runWith = async (argv: string[], overrides: Parameters<typeof runUpdateCommand>[3]) => {
+      let out = "";
+      let err = "";
+      const code = await runUpdateCommand(argv, cwd, env, {
+        writeOut: (t) => {
+          out += t;
+        },
+        writeErr: (t) => {
+          err += t;
+        },
+        ...overrides,
+      });
+      return { code, out, err };
+    };
 
-    const winSibling = resolveNpmInstallInvocation("0.11.0", {
-      platform: "win32",
-      execPath: fakeNodeExe,
-      env: {},
-    });
-    expect(winSibling).toEqual({
-      command: fakeNodeExe,
-      args: [fakeNpmCli, "install", "-g", "@futuretea/tea@0.11.0"],
-    });
+    // --help
+    const helpRes = await runWith(["--help"], {});
+    expect(helpRes.code).toBe(0);
+    expect(helpRes.out).toContain("Usage: tea update");
 
-    // env.npm_execpath pointing to npm-cli.js is also honored
-    const customNpmDir = makeTempDir("tea-au-win-env-");
-    const customNpmCli = join(customNpmDir, "npm-cli.js");
-    writeFileSync(customNpmCli, "", "utf8");
-    const winEnv = resolveNpmInstallInvocation("0.11.0", {
-      platform: "win32",
-      execPath: join(customNpmDir, "missing-node.exe"),
-      env: { npm_execpath: customNpmCli },
-    });
-    expect(winEnv).toEqual({
-      command: join(customNpmDir, "missing-node.exe"),
-      args: [customNpmCli, "install", "-g", "@futuretea/tea@0.11.0"],
-    });
+    // Unknown option
+    const badArg = await runWith(["--bogus"], {});
+    expect(badArg.code).toBe(1);
+    expect(badArg.err).toContain("unknown option");
 
-    // Missing npm-cli.js on win32 returns null instead of spawning npm.cmd with shell: false
-    const emptyWinRoot = makeTempDir("tea-au-win-empty-");
-    expect(
-      resolveNpmInstallInvocation("0.11.0", {
-        platform: "win32",
-        execPath: join(emptyWinRoot, "node.exe"),
-        env: {},
+    // --check when update is available never runs installer
+    let installCalls = 0;
+    const checkAvail = await runWith(["--check"], {
+      detectInstallKind: () => "npm-global",
+      checkUpdate: async () => ({
+        status: "update_available",
+        currentVersion: "0.13.0",
+        latestVersion: "0.14.0",
+        installKind: "npm-global",
+        manualCommand: "npm install -g @futuretea/tea@0.14.0",
       }),
-    ).toBeNull();
+      runInstaller: async () => {
+        installCalls += 1;
+        return 0;
+      },
+    });
+    expect(checkAvail.code).toBe(0);
+    expect(checkAvail.out).toContain("v0.13.0 -> v0.14.0");
+    expect(checkAvail.out).toContain("tea update");
+    expect(installCalls).toBe(0);
 
-    // Unavailable installer returns status: "available" and clears installInProgressAt without recording lastError
-    const teaHome = makeTempDir("tea-au-unavail-");
-    const unavailRes = await checkAndAutoUpdateTea({
-      teaHome,
-      enabled: true,
-      env: {},
-      currentVersion: "0.10.1",
-      isGlobalInstall: () => true,
-      fetchLatestVersion: async () => "0.11.0",
-      runNpmInstall: async () => ({ ok: false, unavailableReason: "manual upgrade required on Windows" }),
+    // Up to date without --force skips installer
+    const upToDate = await runWith([], {
+      detectInstallKind: () => "npm-global",
+      checkUpdate: async () => ({ status: "up_to_date", currentVersion: "0.14.0", latestVersion: "0.14.0" }),
+      runInstaller: async () => {
+        installCalls += 1;
+        return 0;
+      },
     });
-    expect(unavailRes).toEqual({
-      status: "available",
-      currentVersion: "0.10.1",
-      latestVersion: "0.11.0",
-      reason: "manual upgrade required on Windows",
+    expect(upToDate.code).toBe(0);
+    expect(upToDate.out).toContain("already up to date");
+    expect(installCalls).toBe(0);
+
+    // --force reinstalls even when up to date
+    const forced = await runWith(["--force"], {
+      detectInstallKind: () => "pnpm-global",
+      checkUpdate: async () => ({ status: "up_to_date", currentVersion: "0.14.0", latestVersion: "0.14.0" }),
+      resolveInvocation: (v) => ({ command: "pnpm", args: ["add", "-g", `@futuretea/tea@${v}`], manager: "pnpm" }),
+      runInstaller: async (inv) => {
+        installCalls += 1;
+        expect(inv.manager).toBe("pnpm");
+        return 0;
+      },
     });
-    const state = readAutoUpdateState(teaHome);
-    expect(state.installInProgressAt).toBeUndefined();
-    expect(state.lastError).toBeUndefined();
+    expect(forced.code).toBe(0);
+    expect(forced.out).toContain("updated @futuretea/tea to v0.14.0");
+    expect(installCalls).toBe(1);
+
+    // Local checkout refuses automatic install and prints manual command
+    const localRefuse = await runWith([], {
+      detectInstallKind: () => "local-checkout",
+      checkUpdate: async () => ({
+        status: "update_available",
+        currentVersion: "0.13.0",
+        latestVersion: "0.14.0",
+        installKind: "local-checkout",
+        manualCommand: "git pull && pnpm build",
+      }),
+      resolveInvocation: () => null,
+    });
+    expect(localRefuse.code).toBe(1);
+    expect(localRefuse.err).toContain("local checkout");
+    expect(localRefuse.err).toContain("git pull && pnpm build");
+
+    // --check when up to date and when non-global (local-checkout) prints accurate hints
+    const checkUpToDate = await runWith(["--check"], {
+      detectInstallKind: () => "npm-global",
+      checkUpdate: async () => ({ status: "up_to_date", currentVersion: "0.14.0", latestVersion: "0.14.0" }),
+    });
+    expect(checkUpToDate.code).toBe(0);
+    expect(checkUpToDate.out).toContain("is up to date");
+
+    const checkLocalAvail = await runWith(["--check"], {
+      detectInstallKind: () => "local-checkout",
+      checkUpdate: async () => ({
+        status: "update_available",
+        currentVersion: "0.13.0",
+        latestVersion: "0.14.0",
+        installKind: "local-checkout",
+        manualCommand: "git pull && pnpm build",
+      }),
+    });
+    expect(checkLocalAvail.code).toBe(0);
+    expect(checkLocalAvail.out).toContain("git pull && pnpm build");
+
+    // Non-zero installer exit code propagates cleanly
+    const failedInstall = await runWith([], {
+      detectInstallKind: () => "npm-global",
+      checkUpdate: async () => ({
+        status: "update_available",
+        currentVersion: "0.13.0",
+        latestVersion: "0.14.0",
+        installKind: "npm-global",
+        manualCommand: "npm install -g @futuretea/tea@0.14.0",
+      }),
+      resolveInvocation: (v) => ({ command: "npm", args: ["install", "-g", `@futuretea/tea@${v}`], manager: "npm" }),
+      runInstaller: async () => 42,
+    });
+    expect(failedInstall.code).toBe(42);
+    expect(failedInstall.err).toContain("exited with code 42");
+
+    // Fetch error redacts secrets, strips terminal escapes, and exits 1
+    const secret = `sk-ant-api03-${"Z".repeat(32)}`;
+    const errRes = await runWith([], {
+      detectInstallKind: () => "npm-global",
+      checkUpdate: async () => ({
+        status: "error",
+        currentVersion: "0.13.0",
+        error: `boom ${secret}\x1b]0;pwn\x07\u202e`,
+      }),
+    });
+    expect(errRes.code).toBe(1);
+    expect(errRes.err).not.toContain(secret);
+    expect(errRes.err).toContain("[REDACTED:");
+    expect(errRes.err).not.toContain("\x1b]");
+    expect(errRes.err).not.toContain("\u202e");
   });
 });

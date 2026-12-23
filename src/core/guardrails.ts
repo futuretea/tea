@@ -1,4 +1,4 @@
-import type { GuardrailsConfig } from "./config-layers.js";
+import type { GuardrailsConfig } from "./config-schema.js";
 import { type PlanModeGuardState, createTempRedirMatcher, evaluatePlanModeGuard } from "./guard/plan-guard.js";
 import {
   extractFindExecCommands,

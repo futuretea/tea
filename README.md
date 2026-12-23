@@ -66,6 +66,7 @@ tea
 | `tea init [--import-pi-auth]` | Initialize isolated `<TEA_HOME>` (`~/.tea`) without silently reading `~/.pi/agent` |
 | `tea doctor [--json] [--install-herdr]` | Inspect Node, Pi runtime, profile, config sources, mounts, guardrails, gates, trust, and configured subagent/routing models (exits `1` on blocking errors such as corrupt config/trust JSON, missing `onMissing: "block"` gate binaries, or unresolved/unauthenticated subagent or routing models). With `--install-herdr` (incompatible with `--json`), explicitly installs Herdr's official Pi status integration into `<TEA_HOME>/extensions` by running Herdr's own `herdr integration install pi` (prefers `HERDR_BIN_PATH`, falls back to `herdr` on `PATH`), refusing symlinked targets and verifying the managed file exists afterward; session startup never writes extensions automatically |
 | `tea trust <list\|approve [path]\|revoke [path]>` | Manage `<TEA_HOME>/trust.json` project approvals for repo gates (`approve` previews repo gate commands) |
+| `tea update [--check] [--force]` | Check npm for a newer stable `@futuretea/tea` release and upgrade via the matching global package manager (`npm` or `pnpm`) |
 | `tea mcp [args...]` | Run bundled [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) MCP CLI client (`tea-mcp` is also on `PATH` inside sessions) |
 | `tea guard [args...]` | Run bundled [`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard) architecture & entropy gate CLI (`tea-guard` is also on `PATH` inside sessions) |
 | `tea workflow [args...]` | Run bundled [`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow) declarative passive workflow control-plane CLI (`tea-workflow` is also on `PATH` inside sessions) |
@@ -90,7 +91,7 @@ tea
 | `/effort [<level> \| status]` | Switch main-session reasoning effort (interactive picker or direct level; alias for Pi `/thinking`; on virtual routes prints a `/route pin` hint) |
 | `/route [status \| pin <primary\|economy\|auto> \| explain \| help]` | Inspect active two-tier virtual route session cost/turns, pin the current branch to `primary`/`economy`/`auto`, or explain recent routing decisions |
 | `/agents [dashboard \| [@<agent>] <prompt> \| bg [@<agent>] <prompt> \| model ... \| effort ... \| resume <id> <prompt> \| stop <sa-id> \| history [id] \| list \| help]` | Open inline agents dashboard (live in-place `m`/`e`/`x`/`c`), configure grouped model/effort overrides, or run/resume/stop isolated subagents |
-| `/autoupdate [on \| off \| status \| check]` | Toggle or trigger background `@futuretea/tea` npm auto-updates (default: on, 24h throttle) |
+| `/autoupdate [on \| off \| status \| check]` | Toggle or run read-only `@futuretea/tea` update check notifications (default: on, 24h throttle; run `tea update` to upgrade) |
 | `/plan [<prompt> \| show \| approve \| revise [feedback] \| export [path] \| status \| exit]` | Built-in AGY-style read-only Plan Mode with managed `<TEA_HOME>/plans/` artifact, inline review panel, and explicit approval handoff |
 | `/goal [<objective> \| status \| pause \| resume \| clear]` | Bundled autonomous single-objective goal loop (`@narumitw/pi-goal`, explicit `goal_complete`/`goal_blocked`/`goal_wait` tools) |
 | `/btw [question \| ask \| new \| tangent \| inject \| summarize \| clear]` | Built-in guarded side conversation in an inline docked bottom console (``Ctrl+` `` or `Alt+/` toggles console, `Shift+Tab` toggles height; `/btw ask` is read-only; `/inject`/`/summarize`/`/clear` also work inside the drawer) |
@@ -106,7 +107,7 @@ tea
 | `TEA_MCP_BIN` | Override bundled `tea-mcp` binary with a custom local executable path |
 | `TEA_GUARD_BIN` | Override bundled `tea-guard` binary with a custom local executable path |
 | `TEA_WORKFLOW_BIN` | Override bundled `tea-workflow` binary with a custom local executable path |
-| `TEA_NO_AUTO_UPDATE` | Set to `1` (`true`/`yes`) to disable background auto-updates (also skipped under `CI` and `VITEST`) |
+| `TEA_NO_AUTO_UPDATE` | Set to `1` (`true`/`yes`) to disable startup update check notifications (also skipped under `CI` and `VITEST`) |
 | `BASH_DEFAULT_TIMEOUT_MS` | Default `bash`/`powershell` tool timeout in milliseconds when omitted (default `120000` / 120s) |
 | `BASH_MAX_TIMEOUT_MS` | Maximum `bash`/`powershell` tool timeout cap in milliseconds (default `600000` / 600s, clamped to Pi SDK's 32-bit timer limit) |
 
@@ -185,7 +186,7 @@ Configure synchronous tool-call guardrails in Layer 2–3 (`protectedPaths` is a
 
 ### 3. Model Picker, Prompt Suggestions & Auto-Update
 
-Configure custom model groups, ghost-text input suggestions, and background npm auto-updates in Layer 2–3 (`tea.config.json` / `tea.local.json`; stripped from Layer 4):
+Configure custom model groups, ghost-text input suggestions, and startup npm update check notifications in Layer 2–3 (`tea.config.json` / `tea.local.json`; stripped from Layer 4):
 
 ```json
 {
@@ -207,7 +208,7 @@ Configure custom model groups, ghost-text input suggestions, and background npm 
 
 - `models.groups`: optional custom pinned groups shown ahead of automatic Provider groups in `/model` (`Ctrl+L`), `/agents model`, and the `/agents` dashboard (`m`), supporting exact `provider/modelId`, bare `modelId`, and `*` glob patterns. Opening the picker refreshes remote catalogs in the background (`Ctrl+R` or `/model refresh` force-refreshes past the 4h cache); `/model sync [provider]` queries an authenticated provider's `/v1/models` endpoint, previews newly discovered models with inherited `compat`/`thinkingLevelMap`, and atomically merges confirmed entries into `<TEA_HOME>/models.json`. Selecting a reasoning model cascades into effort selection and prompts once to keep changes session-only or persist defaults to `<TEA_HOME>/settings.json`.
 - `promptSuggestion`: next-message ghost-text input suggestions shown in the empty TUI composer (and `/btw` console) after settled turns (`enabled` defaults to `true`; `Tab` fills the editor without sending; `/suggestions [on|off|status]` persists toggles to `tea.local.json`). Main-session suggestions can also recommend enabled `/skill:<name>` commands (filtered against `disabled` rules and whitelist-validated). Uses the active session model at its lowest thinking tier (`reasoning: "minimal"`, omitted for non-reasoning models), or an optional `promptSuggestion.model` override (fail-closed if unresolved/unauthenticated, never silently falling back to the main model).
-- `autoUpdate`: enabled by default (`true`); checks npm asynchronously on interactive TUI startup (throttled to 24h via `<TEA_HOME>/update-state.json`) and installs newer stable `@futuretea/tea` versions in the background only for global `node_modules/@futuretea/tea` installs (skipped for local dev checkouts, `_npx`, `.pnpm`, `CI`, `VITEST`, or `TEA_NO_AUTO_UPDATE=1`). Toggle or run manually via `/autoupdate [on|off|status|check]`.
+- `autoUpdate`: enabled by default (`true`); checks npm asynchronously (read-only) on interactive TUI startup (throttled to 24h on success / 1h on error via `<TEA_HOME>/update-state.json`, skipped under `CI`, `VITEST`, or `TEA_NO_AUTO_UPDATE=1`) and notifies you when a newer stable `@futuretea/tea` release is available. Run `tea update` in your terminal to upgrade using the matching global `npm` or `pnpm` installation (or toggle/check in-session via `/autoupdate [on|off|status|check]`).
 
 ### 4. External Gate CLI Contract (`0` / `1` / `2`)
 

@@ -1,7 +1,7 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Minimatch } from "minimatch";
-import type { ProtectedPathRule } from "./config-layers.js";
+import type { ProtectedPathRule } from "./config-schema.js";
 import {
   COMMAND_WRAPPER_BINS,
   GIT_GLOBAL_VALUE_FLAGS,

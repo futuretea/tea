@@ -29,7 +29,7 @@ For exact key names, valid enums, `piSettings` allowlist, and copy-paste JSON sn
 | Refresh remote catalogs or sync new provider `/v1/models` | `Ctrl+R` in `/model`, `/model refresh`, or `/model sync [provider]` (writes `<TEA_HOME>/models.json`) | Immediate |
 | Change subagent model or effort (and save) | `/agents` dashboard (`m`/`e`) or `/agents model` / `/agents effort` (interactive picker, or `--save` Layer 2 / `--save=local` Layer 3) | Next subagent call |
 | Toggle ghost-text input suggestions or set fast model | `/suggestions on\|off` or `promptSuggestion` in Layer 2/3 | Immediate / next turn |
-| Toggle background auto-updates or check for updates | `/autoupdate on\|off\|status\|check`, `autoUpdate.enabled` in Layer 2/3, or `TEA_NO_AUTO_UPDATE=1` | Immediate / next launch |
+| Toggle update notifications or check for updates | `/autoupdate on\|off\|status\|check`, `autoUpdate.enabled` in Layer 2/3, `TEA_NO_AUTO_UPDATE=1`, or `tea update` in terminal | Immediate / next launch |
 | Pin custom model groups in `/model` & `/agents` | `models.groups` in Layer 2/3 | Immediate |
 | Add local skills, rules, agents, or packs without replacing team mounts | `mountsAppend` in `<TEA_HOME>/tea.local.json` | `/reload` (rules/skills/themes/prompts) or next turn (agents/workflows) |
 | Hide or block specific skills (`always` / `manual` / `disabled`) | `mounts.skillTiers` (or `mountsAppend.skillTiers`) in Layer 2/3 | `/reload` |

@@ -10,6 +10,7 @@ import { runDoctorCommand } from "./doctor.js";
 import { runInitCommand } from "./init.js";
 import { buildPiChildEnv, resolvePiExecutable, runPiPassthrough } from "./pi-runner.js";
 import { runTrustCommand } from "./trust.js";
+import { runUpdateCommand } from "./update.js";
 
 const TEA_MAIN_HELP = [
   "Usage: tea [command] [options]",
@@ -18,6 +19,7 @@ const TEA_MAIN_HELP = [
   "  tea init [--import-pi-auth]             Initialize isolated profile (~/.tea)",
   "  tea doctor [--json] [--install-herdr]   Verify Node, Pi, profile, mounts, gates, and trust, or install Herdr's Pi integration",
   "  tea trust <list|approve|revoke> [path]  Manage project trust for repo gates",
+  "  tea update [--check] [--force]          Check for or install the latest @futuretea/tea release",
   "  tea mcp [args...]                       Run bundled tea-mcp CLI client",
   "  tea guard [args...]                     Run bundled tea-guard architecture & entropy gate CLI",
   "  tea workflow [args...]                  Run bundled tea-workflow declarative control-plane CLI",
@@ -42,7 +44,7 @@ const TEA_MAIN_HELP = [
   "  /code [number|all]                      Preview and copy Markdown code blocks from assistant replies",
   "  /footer [compact|detailed|on|off|status]  Toggle compact vs detailed footer & turn telemetry",
   "  /suggestions [on|off|status]            Toggle next-message ghost-text suggestions",
-  "  /autoupdate [on|off|status|check]       Toggle or run background @futuretea/tea auto-updates",
+  "  /autoupdate [on|off|status|check]       Toggle or run @futuretea/tea update notifications",
   "  /git-allow, /gate                       Authorize one Git write or run external gates",
   "",
   "Environment variables:",
@@ -52,7 +54,7 @@ const TEA_MAIN_HELP = [
   "  TEA_MCP_BIN       Override bundled tea-mcp executable path",
   "  TEA_GUARD_BIN     Override bundled tea-guard executable path",
   "  TEA_WORKFLOW_BIN  Override bundled tea-workflow executable path",
-  "  TEA_NO_AUTO_UPDATE Set to 1 to disable background auto-updates",
+  "  TEA_NO_AUTO_UPDATE Set to 1 to disable startup update check notifications",
   "",
   "Run 'tea <command> --help' for command options, or 'tea auth --help' for Pi auth commands.",
 ].join("\n");
@@ -84,6 +86,18 @@ export function formatTeaVersionLine(cwd: string, env: NodeJS.ProcessEnv): strin
   return `tea ${teaVersion} (pi ${piVersion ?? "unknown"})`;
 }
 
+type SubcommandHandler = (args: readonly string[], cwd: string, env: NodeJS.ProcessEnv) => Promise<number>;
+
+const TEA_SUBCOMMAND_HANDLERS = new Map<string, SubcommandHandler>([
+  ["init", (args, _cwd, env) => runInitCommand(args, env)],
+  ["doctor", (args, cwd, env) => runDoctorCommand(args, cwd, env)],
+  ["trust", (args, cwd, env) => runTrustCommand(args, cwd, env)],
+  ["update", (args, cwd, env) => runUpdateCommand(args, cwd, env)],
+  ["mcp", (args, cwd, env) => runBundledToolCommand("tea-mcp", args, cwd, env)],
+  ["guard", (args, cwd, env) => runBundledToolCommand("tea-guard", args, cwd, env)],
+  ["workflow", (args, cwd, env) => runBundledToolCommand("tea-workflow", args, cwd, env)],
+]);
+
 export async function runCli(
   argv: readonly string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
@@ -100,23 +114,9 @@ export async function runCli(
     process.stdout.write(`${formatTeaVersionLine(cwd, env)}\n`);
     return 0;
   }
-  if (cmd === "init") {
-    return await runInitCommand(argv.slice(1), env);
-  }
-  if (cmd === "doctor") {
-    return await runDoctorCommand(argv.slice(1), cwd, env);
-  }
-  if (cmd === "trust") {
-    return await runTrustCommand(argv.slice(1), cwd, env);
-  }
-  if (cmd === "mcp") {
-    return await runBundledToolCommand("tea-mcp", argv.slice(1), cwd, env);
-  }
-  if (cmd === "guard") {
-    return await runBundledToolCommand("tea-guard", argv.slice(1), cwd, env);
-  }
-  if (cmd === "workflow") {
-    return await runBundledToolCommand("tea-workflow", argv.slice(1), cwd, env);
+  const handler = cmd ? TEA_SUBCOMMAND_HANDLERS.get(cmd) : undefined;
+  if (handler) {
+    return await handler(argv.slice(1), cwd, env);
   }
   return await runPiPassthrough(argv, { cwd, env });
 }

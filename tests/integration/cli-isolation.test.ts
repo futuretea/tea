@@ -37,6 +37,8 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(shouldInjectBuiltinExtension(["--agent-dir", "/tmp/x", "auth", "login"])).toBe(false);
     expect(shouldInjectBuiltinExtension(["--agent-dir=/tmp/x", "config"])).toBe(false);
     expect(shouldInjectBuiltinExtension(["mcp", "list"])).toBe(false);
+    expect(shouldInjectBuiltinExtension(["update", "--help"])).toBe(false);
+    expect(shouldInjectBuiltinExtension(["--agent-dir", "/tmp/x", "update"])).toBe(false);
     expect(shouldInjectBuiltinExtension(["install", "npm:foo"])).toBe(false);
   });
 
@@ -93,6 +95,26 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     });
     expect(brokenPiVerRes.status).toBe(0);
     expect(brokenPiVerRes.stdout.trim()).toBe(`tea ${teaVersion} (pi unknown)`);
+
+    const updateHelpRes = spawnSync(process.execPath, [CLI_ENTRY, "update", "--help"], {
+      env,
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(updateHelpRes.status).toBe(0);
+    expect(updateHelpRes.stdout).toContain("Usage: tea update");
+
+    // Prototype property names (e.g. hasOwnProperty) must pass through to Pi, never crash CLI dispatch
+    const protoEchoPi = join(fakeHome, "proto-echo-pi.mjs");
+    writeFileSync(protoEchoPi, "#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)));\n", "utf8");
+    chmodSync(protoEchoPi, 0o755);
+    const protoRes = spawnSync(process.execPath, [CLI_ENTRY, "hasOwnProperty"], {
+      env: { ...env, TEA_PI_BIN: protoEchoPi },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(protoRes.status).toBe(0);
+    expect(protoRes.stdout).toContain("hasOwnProperty");
 
     const authHelpRes = spawnSync(process.execPath, [CLI_ENTRY, "auth", "--help"], { env, encoding: "utf8", timeout: 15_000 });
     expect(authHelpRes.status).toBe(0);

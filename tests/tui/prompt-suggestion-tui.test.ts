@@ -759,15 +759,22 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
 });
 
 describe("Subdomain 5 extension lifecycles and terminal sanitization", () => {
-  it("runs auto-update-ext session_start only once per teaHome in TUI, skips RPC/disabled, handles /autoupdate check, and redacts errors", async () => {
+  it("runs auto-update-ext session_start read-only check once per teaHome in TUI, tracks active ctx, skips RPC/disabled, handles /autoupdate check, and redacts errors", async () => {
     const teaHome = makeTempDir("tea-au-ext-home-");
+    const cachedHome = makeTempDir("tea-au-ext-cached-");
     const disabledHome = makeTempDir("tea-au-ext-dis-");
     const cwd = makeTempDir("tea-au-ext-cwd-");
     writeFileSync(join(disabledHome, "tea.config.json"), JSON.stringify({ autoUpdate: { enabled: false } }), "utf8");
     const secret = `sk-ant-api03-${"U".repeat(32)}`;
 
-    const checkSpy = vi.spyOn(autoUpdateCore, "checkAndAutoUpdateTea");
-    checkSpy.mockResolvedValueOnce({ status: "updated", currentVersion: "0.10.1", latestVersion: "0.10.2" });
+    const checkSpy = vi.spyOn(autoUpdateCore, "checkForTeaUpdate");
+    let resolveFirstCheck!: (outcome: autoUpdateCore.UpdateCheckOutcome) => void;
+    checkSpy.mockImplementationOnce(
+      () =>
+        new Promise<autoUpdateCore.UpdateCheckOutcome>((resolve) => {
+          resolveFirstCheck = resolve;
+        }),
+    );
 
     const makeAuHarness = (env: NodeJS.ProcessEnv) => {
       const handlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => unknown>>();
@@ -803,35 +810,79 @@ describe("Subdomain 5 extension lifecycles and terminal sanitization", () => {
     for (const fn of h1.handlers.get("session_start") ?? []) fn({}, rpc.ctx);
     expect(checkSpy).not.toHaveBeenCalled();
 
-    // 2. First TUI session_start triggers background check once and notifies on updated
-    const tui = makeAuCtx("tui");
-    for (const fn of h1.handlers.get("session_start") ?? []) fn({}, tui.ctx);
-    await vi.waitFor(() => expect(tui.notices.some((n) => n.msg.includes("Auto-updated") && n.msg.includes("0.10.2"))).toBe(true));
+    // 2. First TUI session_start triggers read-only check once; if session switches before resolve, notifies the new active ctx
+    const tui1 = makeAuCtx("tui");
+    const tui2 = makeAuCtx("tui");
+    for (const fn of h1.handlers.get("session_start") ?? []) fn({}, tui1.ctx);
+    for (const fn of h1.handlers.get("session_start") ?? []) fn({}, tui2.ctx);
+    resolveFirstCheck({
+      status: "update_available",
+      currentVersion: "0.13.0",
+      latestVersion: "0.13.1",
+      installKind: "npm-global",
+      manualCommand: "npm install -g @futuretea/tea@0.13.1",
+    });
+    await vi.waitFor(() =>
+      expect(tui2.notices.some((n) => n.msg.includes("Update available") && n.msg.includes("tea update"))).toBe(true),
+    );
+    expect(tui1.notices).toHaveLength(0);
     expect(checkSpy).toHaveBeenCalledTimes(1);
 
     // 3. Re-registering (/reload) + session_start for same teaHome does NOT re-trigger
     const h2 = makeAuHarness({ TEA_HOME: teaHome });
-    for (const fn of h2.handlers.get("session_start") ?? []) fn({}, tui.ctx);
+    for (const fn of h2.handlers.get("session_start") ?? []) fn({}, tui2.ctx);
     expect(checkSpy).toHaveBeenCalledTimes(1);
 
-    // 4. autoUpdate.enabled: false skips background check
+    // 4. Throttled check with newer cached latestVersion still shows a gentle one-time reminder
+    checkSpy.mockResolvedValueOnce({ status: "skipped_throttle", currentVersion: "0.13.0", latestVersion: "0.14.0" });
+    const hCached = makeAuHarness({ TEA_HOME: cachedHome });
+    const cachedTui = makeAuCtx("tui");
+    for (const fn of hCached.handlers.get("session_start") ?? []) fn({}, cachedTui.ctx);
+    await vi.waitFor(() =>
+      expect(cachedTui.notices.some((n) => n.msg.includes("Update available") && n.msg.includes("0.14.0"))).toBe(true),
+    );
+
+    // 5. session_shutdown clears activeCtx so a late-resolving check emits zero notifications
+    const shutdownHome = makeTempDir("tea-au-ext-shutdown-");
+    let resolveLateCheck!: (outcome: autoUpdateCore.UpdateCheckOutcome) => void;
+    checkSpy.mockImplementationOnce(
+      () =>
+        new Promise<autoUpdateCore.UpdateCheckOutcome>((resolve) => {
+          resolveLateCheck = resolve;
+        }),
+    );
+    const hShutdown = makeAuHarness({ TEA_HOME: shutdownHome });
+    const shutTui = makeAuCtx("tui");
+    for (const fn of hShutdown.handlers.get("session_start") ?? []) fn({}, shutTui.ctx);
+    for (const fn of hShutdown.handlers.get("session_shutdown") ?? []) fn({}, shutTui.ctx);
+    resolveLateCheck({
+      status: "update_available",
+      currentVersion: "0.13.0",
+      latestVersion: "0.14.0",
+      installKind: "npm-global",
+      manualCommand: "npm install -g @futuretea/tea@0.14.0",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(shutTui.notices).toHaveLength(0);
+
+    // 6. autoUpdate.enabled: false skips background check
     const hDis = makeAuHarness({ TEA_HOME: disabledHome });
-    for (const fn of hDis.handlers.get("session_start") ?? []) fn({}, tui.ctx);
-    expect(checkSpy).toHaveBeenCalledTimes(1);
+    for (const fn of hDis.handlers.get("session_start") ?? []) fn({}, tui2.ctx);
+    expect(checkSpy).toHaveBeenCalledTimes(3);
 
-    // 5. /autoupdate check calls with force: true and sanitizes/redacts error output; invalid subcommand warns
-    checkSpy.mockResolvedValueOnce({ status: "error", currentVersion: "0.10.1", error: `npm err ${secret}\x1b]0;bad\x07\u202e` });
-    await h1.commands.get("autoupdate")!.handler("check", tui.ctx);
+    // 7. /autoupdate check calls with force: true and sanitizes/redacts error output; invalid subcommand warns
+    checkSpy.mockResolvedValueOnce({ status: "error", currentVersion: "0.13.0", error: `npm err ${secret}\x1b]0;bad\x07\u202e` });
+    await h1.commands.get("autoupdate")!.handler("check", tui2.ctx);
     expect(checkSpy).toHaveBeenLastCalledWith(expect.objectContaining({ force: true }));
-    const errNote = tui.notices.at(-1)!;
+    const errNote = tui2.notices.at(-1)!;
     expect(errNote.level).toBe("warning");
     expect(errNote.msg).not.toContain(secret);
     expect(errNote.msg).toContain("[REDACTED:");
     expect(errNote.msg).not.toContain("\x1b]");
 
-    await h1.commands.get("autoupdate")!.handler("unknown-arg", tui.ctx);
-    expect(tui.notices.at(-1)?.level).toBe("warning");
-    expect(tui.notices.at(-1)?.msg).toContain("Usage: /autoupdate");
+    await h1.commands.get("autoupdate")!.handler("unknown-arg", tui2.ctx);
+    expect(tui2.notices.at(-1)?.level).toBe("warning");
+    expect(tui2.notices.at(-1)?.msg).toContain("Usage: /autoupdate");
   });
 
   it("sanitizes startup header, collapsed skill bullet badges, and effort-ext caught error notifications", async () => {

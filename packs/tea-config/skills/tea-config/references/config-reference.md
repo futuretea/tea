@@ -15,7 +15,7 @@ Complete reference for `@futuretea/tea` configuration layers, keys, defaults, an
 | Auth credentials | `<TEA_HOME>/auth.json` (`0600`; manage via `tea auth` or `tea init --import-pi-auth`) |
 | Project trust ledger | `<TEA_HOME>/trust.json` (manage via `tea trust list\|approve\|revoke`) |
 | Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_WORKFLOW_BIN` |
-| Disable auto-update | `TEA_NO_AUTO_UPDATE` (set to `1`/`true`/`yes` to disable background auto-updates; also skipped under `CI` and `VITEST`) |
+| Disable update checks | `TEA_NO_AUTO_UPDATE` (set to `1`/`true`/`yes` to disable startup update check notifications; also skipped under `CI` and `VITEST`) |
 
 ## 2. Layer Merge & Layer 4 Security Rules
 
@@ -130,8 +130,8 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 }
 ```
 
-- `enabled` (default `true`, Layer 2–3 only): checks npm (`@futuretea/tea`) asynchronously on interactive TUI startup (throttled to once every 24h via `<TEA_HOME>/update-state.json`) and installs newer stable versions in the background for global `node_modules/@futuretea/tea` installations (takes effect on next launch).
-- Toggle in-session via `/autoupdate [on|off|status|check]` (persists to Layer 3 `tea.local.json`), or disable via `TEA_NO_AUTO_UPDATE=1` (also skipped under `CI` and `VITEST`).
+- `enabled` (default `true`, Layer 2–3 only): performs a read-only npm check (`@futuretea/tea`) asynchronously on interactive TUI startup (throttled to 24h on success / 1h retry on error via `<TEA_HOME>/update-state.json`) and notifies you when a newer stable version is available (never overwrites running installations in the background).
+- Upgrade explicitly with `tea update` (`--check` / `--force`), toggle in-session via `/autoupdate [on|off|status|check]` (persists to Layer 3 `tea.local.json`), or disable via `TEA_NO_AUTO_UPDATE=1` (also skipped under `CI` and `VITEST`).
 
 ### `models`
 
