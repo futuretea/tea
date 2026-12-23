@@ -151,6 +151,31 @@ function extractLatestAssistantStreamSource(message: unknown): { source: string;
   return lastThinking ? { source: lastThinking, isThinking: true } : null;
 }
 
+function extractLastLines(text: string, maxLines: number): string[] {
+  if (maxLines <= 0 || !text) return [];
+  let pos = text.length;
+  for (let count = 0; count < maxLines; count += 1) {
+    const nl = text.lastIndexOf("\n", pos - 1);
+    if (nl < 0) return text.split("\n");
+    pos = nl;
+  }
+  return text.slice(pos + 1).split("\n");
+}
+
+function buildSanitizedTailPreview(sanitizedSource: string, isThinking: boolean, maxChars: number): string | undefined {
+  const trimmedEnd = sanitizedSource.trimEnd();
+  if (!trimmedEnd) return undefined;
+  const windowSize = Math.max(maxChars * 4, 1024);
+  const sliced = trimmedEnd.length > windowSize;
+  let collapsed = (sliced ? trimmedEnd.slice(-windowSize) : trimmedEnd).replace(/\s+/g, " ").trim();
+  if (sliced && collapsed.length <= maxChars) {
+    collapsed = trimmedEnd.replace(/\s+/g, " ").trim();
+  }
+  if (!collapsed) return undefined;
+  const text = isThinking && (!sliced || collapsed.length <= maxChars) ? `○ ${collapsed}` : collapsed;
+  return text.length > maxChars ? `...${text.slice(-(maxChars - 3))}` : text;
+}
+
 export function extractSanitizedStreamTail(
   message: unknown,
   maxLines = 40,
@@ -160,7 +185,7 @@ export function extractSanitizedStreamTail(
   if (!extracted) return {};
   const { source, isThinking } = extracted;
   const sanitizedSource = sanitizeRedactedMultilineText(source);
-  const rawLines = sanitizedSource.split("\n").slice(-maxLines);
+  const rawLines = extractLastLines(sanitizedSource, maxLines);
   const streamLines = rawLines.map((line, idx) => {
     const clean = line.trimEnd();
     if (!clean) return "";
@@ -168,7 +193,7 @@ export function extractSanitizedStreamTail(
   });
   while (streamLines.length > 0 && streamLines[0] === "") streamLines.shift();
   if (streamLines.length === 0) return {};
-  const preview = clipRedactedTailPreview(isThinking ? `○ ${sanitizedSource}` : sanitizedSource, maxPreviewChars) || undefined;
+  const preview = buildSanitizedTailPreview(sanitizedSource, isThinking, maxPreviewChars);
   return { preview, streamLines };
 }
 
@@ -313,8 +338,8 @@ export class SubagentActivityLog {
 }
 
 export function extractAssistantSummary(messages: ReadonlyArray<unknown>): string {
-  const collected: string[] = [];
-  for (const msg of messages) {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
     if (typeof msg !== "object" || msg === null) continue;
     const record = msg as { role?: unknown; content?: unknown };
     if (record.role !== "assistant" || !Array.isArray(record.content)) continue;
@@ -327,9 +352,9 @@ export function extractAssistantSummary(messages: ReadonlyArray<unknown>): strin
         }
       }
     }
-    if (texts.length > 0) collected.push(texts.join("\n"));
+    if (texts.length > 0) return texts.join("\n");
   }
-  return collected.length > 0 ? (collected[collected.length - 1] ?? "") : "";
+  return "";
 }
 
 export function extractAssistantErrorMessage(messages: ReadonlyArray<unknown>): string | undefined {

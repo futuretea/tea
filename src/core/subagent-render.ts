@@ -330,12 +330,13 @@ function renderParallelTaskRows(
   padX = 1,
 ): string[] {
   const indent = `${" ".repeat(Math.max(0, padX))}  `;
-  const labelWidth = Math.min(18, items.reduce((m, item) => Math.max(m, measureVisibleWidth(computeParallelLabel(item))), 0));
+  const labels = items.map(computeParallelLabel);
+  const labelWidth = Math.min(18, labels.reduce((m, label) => Math.max(m, measureVisibleWidth(label)), 0));
   const statusWidth = items.reduce((m, item) => Math.max(m, formatSubagentStatusMeta(item.state).label.length), 4);
   return items.map((item, idx) => {
     const connector = idx === items.length - 1 ? "└─" : "├─";
     const meta = formatSubagentStatusMeta(item.state);
-    const clippedLabel = truncateAnsiToWidth(computeParallelLabel(item), Math.max(1, labelWidth));
+    const clippedLabel = truncateAnsiToWidth(labels[idx]!, Math.max(1, labelWidth));
     const labelPadded = `${clippedLabel}${" ".repeat(Math.max(0, labelWidth - measureVisibleWidth(clippedLabel)))}`;
     const elapsedMs = item.durationMs ?? (item.startedAt !== undefined ? Math.max(0, now() - item.startedAt) : 0);
     const statsParts = [

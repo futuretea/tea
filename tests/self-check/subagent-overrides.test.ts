@@ -5,6 +5,7 @@ import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionContext } from "@ear
 import { afterEach, describe, expect, it } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
 import { SubagentRunHistoryStore } from "../../src/core/subagent-activity.js";
+import { precomputeSubagentContext, prepareSubagentRequest } from "../../src/extensions/subagent/subagent-request.js";
 import { persistRunHistory } from "../../src/extensions/subagent-ui.js";
 
 const tempDirs: string[] = [];
@@ -581,5 +582,29 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     const cardDetails = (h.sentMessages[0]?.msg as { details?: { sessionId?: string; messages?: unknown } })?.details;
     expect(cardDetails?.sessionId).toBeUndefined();
     expect(cardDetails?.messages).toBeUndefined();
+
+    // precomputeSubagentContext memoizes getExternalMounts() across multiple prepareSubagentRequest calls
+    const skillsDir = join(repo, "skills");
+    mkdirSync(join(skillsDir, "audit-skill"), { recursive: true });
+    writeFileSync(join(skillsDir, "audit-skill", "SKILL.md"), "---\nname: audit-skill\n---\n# Audit\n", "utf8");
+    const effective = {
+      mounts: { rules: [], skills: [skillsDir], agents: [agentsDir], packs: [], skillTiers: [] },
+      guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, protectedPaths: [] },
+      subagents: { defaultCapability: "readonly" as const, profiles: {} },
+      bundledExtensions: { plan: true },
+      models: { groups: [] },
+    } as never;
+    const pre = precomputeSubagentContext(ctx, effective, teaHome);
+    let mountCalls = 0;
+    const origGet = pre.getExternalMounts;
+    pre.getExternalMounts = () => { mountCalls += 1; return origGet(); };
+    const mounted = { agents: [], byName: new Map(), warnings: [] };
+    const r1 = prepareSubagentRequest({ task: { prompt: "a", skills: ["audit-skill"] }, mode: "parallel-readonly", teaHome, effective, mounted, readonlyModeEnabled: true, ctx, precomputed: pre });
+    const r2 = prepareSubagentRequest({ task: { prompt: "b", skills: ["audit-skill"] }, mode: "parallel-readonly", teaHome, effective, mounted, readonlyModeEnabled: true, ctx, precomputed: pre });
+    expect(r1.ok && r1.request.grantedSkills?.map((s) => s.name)).toEqual(["audit-skill"]);
+    expect(r2.ok && r2.request.grantedSkills?.map((s) => s.name)).toEqual(["audit-skill"]);
+    expect(mountCalls).toBe(2);
+    // Underlying resolveExternalMounts result is memoized by reference
+    expect(origGet()).toBe(origGet());
   });
 });

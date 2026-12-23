@@ -92,6 +92,7 @@ export class SubagentDashboardState {
   private detailScroll = 0;
   private detailMaxScroll = 0;
   private followTail = false;
+  private detailCache: { rowItem: unknown; bodyWidth: number; theme: unknown; lines: string[] } | null = null;
 
   constructor(data: SubagentDashboardData, initialRunId?: string) {
     this.data = data;
@@ -107,7 +108,38 @@ export class SubagentDashboardState {
     }
   }
 
+  updateLiveRuns(
+    next: Pick<SubagentDashboardData, "running" | "history" | "completedIdMap">,
+  ): void {
+    this.updateData({
+      ...this.data,
+      running: next.running,
+      history: next.history,
+      completedIdMap: next.completedIdMap,
+    });
+  }
+
+  getDetailBodyLines<TTheme>(
+    row: SubagentDashboardRunRow,
+    bodyWidth: number,
+    theme: TTheme,
+    build: () => string[],
+  ): string[] {
+    const hit = this.detailCache;
+    if (hit && hit.rowItem === row.item && hit.bodyWidth === bodyWidth && hit.theme === theme) {
+      return hit.lines;
+    }
+    const lines = build();
+    this.detailCache = { rowItem: row.item, bodyWidth, theme, lines };
+    return lines;
+  }
+
+  invalidateDetailCache(): void {
+    this.detailCache = null;
+  }
+
   updateData(next: SubagentDashboardData): void {
+    this.detailCache = null;
     const prev = this.buildRunRows()[this.runIndex];
     const prevFollowTail = this.followTail;
     this.data = next;

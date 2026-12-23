@@ -299,13 +299,14 @@ export function resolveGrantedSkills(
   cwd: string,
   teaHome: string,
   homeDir = homedir(),
+  preloadedMounts?: ReturnType<typeof resolveExternalMounts>,
 ): ResolveGrantedSkillsResult {
   const granted: GrantedSkillContent[] = [];
   const skipped: Array<{ name: string; reason: string }> = [];
   if (requestedNames.length === 0) return { granted, skipped };
 
   const uniqueNames = [...new Set(requestedNames.map((n) => n.trim()).filter(Boolean))];
-  const mounts = resolveExternalMounts(mountsConfig, cwd, homeDir);
+  const mounts = preloadedMounts ?? resolveExternalMounts(mountsConfig, cwd, homeDir);
   const { allowedByName, disabledNames } = buildMountedSkillIndex(mounts);
   let totalChars = 0;
 

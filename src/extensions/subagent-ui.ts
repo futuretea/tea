@@ -49,6 +49,13 @@ const ACTIVE_WIDGET_KEY = "tea-subagents";
 const ACTIVE_STATUS_KEY = "tea-subagents-active";
 const WIDGET_TICK_MS = 1000;
 
+interface MountedActiveSubagentsWidget {
+  entries: ActiveSubagentWidgetEntry[];
+  tui?: { requestRender?: () => void };
+}
+
+const mountedSubagentWidgets = new WeakMap<object, MountedActiveSubagentsWidget>();
+
 function canonicalizeCwd(cwd: string): string {
   const abs = resolve(cwd);
   try {
@@ -104,24 +111,37 @@ export function syncActiveSubagentsWidget(
   );
   if (!isInteractiveTuiMode(ctx) || typeof ui?.setWidget !== "function") return;
   if (count === 0) {
+    mountedSubagentWidgets.delete(ui);
     ui.setWidget(ACTIVE_WIDGET_KEY, undefined);
     return;
   }
   const snapshot = [...activeRuns.values()];
+  const existing = mountedSubagentWidgets.get(ui);
+  if (existing) {
+    existing.entries = snapshot;
+    existing.tui?.requestRender?.();
+    return;
+  }
+  const handle: MountedActiveSubagentsWidget = { entries: snapshot };
+  mountedSubagentWidgets.set(ui, handle);
   ui.setWidget(
     ACTIVE_WIDGET_KEY,
     (tui, theme) => {
+      handle.tui = tui;
       let disposed = false;
       const timer = setInterval(() => {
         if (!disposed) tui?.requestRender?.();
       }, WIDGET_TICK_MS);
       timer.unref?.();
       return {
-        render: (w: number) => renderActiveSubagentsWidgetLines(snapshot, w, theme),
+        render: (w: number) => renderActiveSubagentsWidgetLines(handle.entries, w, theme),
         invalidate() {},
         dispose() {
           disposed = true;
           clearInterval(timer);
+          if (mountedSubagentWidgets.get(ui) === handle) {
+            mountedSubagentWidgets.delete(ui);
+          }
         },
       };
     },

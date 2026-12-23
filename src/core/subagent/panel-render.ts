@@ -285,7 +285,7 @@ function renderDetailView(state: SubagentDashboardState, width: number, theme: F
   const row = state.snapshot.selectedRun;
   if (!row) return renderRunsTab(state, width, theme, nowMs);
   const bodyWidth = Math.max(12, width - 4);
-  const allLines = buildDetailBodyLines(row, bodyWidth, theme);
+  const allLines = state.getDetailBodyLines(row, bodyWidth, theme, () => buildDetailBodyLines(row, bodyWidth, theme));
   const maxScroll = Math.max(0, allLines.length - MAX_DETAIL_VIEWPORT_ROWS);
   state.setDetailMaxScroll(maxScroll);
   const start = state.snapshot.detailScroll;

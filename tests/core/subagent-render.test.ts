@@ -4,9 +4,12 @@ import {
   SubagentActivityLog,
   type SubagentLiveProgress,
   SubagentRunHistoryStore,
+  extractAssistantSummary,
   extractResumableMessages,
+  extractSanitizedStreamTail,
   sumSubagentUsageTokens,
 } from "../../src/core/subagent-activity.js";
+import { TeaSubagentDashboard } from "../../src/extensions/subagent/subagent-panel.js";
 import type { ParallelReadonlySubagentsResult, ParallelSubagentsProgress } from "../../src/core/subagent-parallel.js";
 import type { SubagentResult } from "../../src/core/subagent-policy.js";
 import {
@@ -803,5 +806,135 @@ describe("subagent activity log and tree card renderer", () => {
     expect(fallbackJoined).not.toContain("\u202e");
     expect(fallbackJoined).not.toContain(fakeToken);
     expect(fallbackJoined).not.toContain(pemSecretBody);
+  });
+
+  it("updates mounted subagent widget in-place, caches dashboard detail wraps across scrolls, and extracts stream tails efficiently", () => {
+    // 1. syncActiveSubagentsWidget updates entries in-place without recreating widget/timer on streaming updates
+    let mountCount = 0;
+    let unmountCount = 0;
+    let renderRequests = 0;
+    let mountedComp: { render(w: number): string[]; dispose?(): void } | undefined;
+    const mockCtx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        setStatus() {},
+        setWidget(
+          _key: string,
+          factory: ((tui: { requestRender(): void }, theme: FooterThemeAdapter) => { render(w: number): string[]; dispose?(): void }) | undefined,
+        ) {
+          if (!factory) {
+            mountedComp?.dispose?.();
+            mountedComp = undefined;
+            unmountCount += 1;
+            return;
+          }
+          mountCount += 1;
+          mountedComp = factory({ requestRender: () => { renderRequests += 1; } }, THEME);
+        },
+      },
+    } as never;
+
+    const active = new Map([["r1", { id: "r1", role: "research", detail: "step 1", startedAt: Date.now() }]]);
+    syncActiveSubagentsWidget(mockCtx, active);
+    expect(mountCount).toBe(1);
+    expect(stripAnsi(mountedComp!.render(80)[0] ?? "")).toContain("step 1");
+
+    active.set("r1", { id: "r1", role: "research", detail: "step 2", startedAt: Date.now() });
+    syncActiveSubagentsWidget(mockCtx, active);
+    expect(mountCount).toBe(1);
+    expect(renderRequests).toBe(1);
+    expect(stripAnsi(mountedComp!.render(80)[0] ?? "")).toContain("step 2");
+
+    active.clear();
+    syncActiveSubagentsWidget(mockCtx, active);
+    expect(unmountCount).toBe(1);
+
+    // 2. TeaSubagentDashboard caches detail body wrapping across scroll/timer ticks and invalidates on width/invalidate/refreshLiveRuns
+    let fgCalls = 0;
+    const countingTheme: FooterThemeAdapter = {
+      fg(c, text) { fgCalls += 1; return THEME.fg(c, text); },
+      bold: THEME.bold,
+    };
+    const longSummary = Array.from({ length: 80 }, (_, i) => `Finding ${i + 1}: verified cache invalidation across dashboard scroll ticks`).join("\n");
+    const historyEntry = {
+      id: "rev-1",
+      role: "code-review",
+      agent: "code-review",
+      capability: "readonly" as const,
+      cwd: "/repo",
+      prompt: "audit",
+      status: "completed",
+      summary: longSummary,
+      turnsUsed: 2,
+      durationMs: 1200,
+      toolCalls: 1,
+      usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0 },
+      steps: [],
+      mutated: false,
+      resumedCount: 0,
+      completedAt: Date.now(),
+      messages: [],
+    };
+    const dash = new TeaSubagentDashboard(
+      {
+        running: [],
+        history: [historyEntry],
+        agents: [{ name: "default", isDefault: true, capability: "readonly", modelLabel: "m", effortLabel: "low", effortPolicy: "default" }],
+        settings: { defaultModelLabel: "m", defaultEffortLabel: "low", sessionOverrideCount: 0, defaultTimeoutSec: 3600 },
+      },
+      { requestRender() {} },
+      countingTheme,
+      () => {},
+      "rev-1",
+    );
+    dash.render(80);
+    expect(fgCalls).toBeGreaterThan(70);
+    const beforeScroll = fgCalls;
+    dash.handleInput("j");
+    dash.render(80);
+    expect(fgCalls - beforeScroll).toBeLessThan(35);
+
+    const beforeInv = fgCalls;
+    dash.invalidate();
+    dash.render(80);
+    expect(fgCalls - beforeInv).toBeGreaterThan(70);
+
+    const beforeResize = fgCalls;
+    dash.render(56);
+    expect(fgCalls - beforeResize).toBeGreaterThan(70);
+
+    // refreshLiveRuns updates running/history while preserving agents & settings and invalidating detail cache
+    dash.refreshLiveRuns({
+      running: [],
+      history: [{ ...historyEntry, summary: "Updated summary text" }],
+      completedIdMap: {},
+    });
+    expect(dash.state.snapshot.data.agents).toHaveLength(1);
+    expect(dash.render(80).map(stripAnsi).join("\n")).toContain("Updated summary text");
+    dash.dispose();
+
+    // 3. extractSanitizedStreamTail handles long multi-line + whitespace buffers and extractAssistantSummary picks latest text
+    const manyLines = Array.from({ length: 120 }, (_, i) => `line-${i + 1} ${"x".repeat(25)}`).join("\n");
+    const tail = extractSanitizedStreamTail({ role: "assistant", content: [{ type: "text", text: `${manyLines}   ` }] }, 5, 40);
+    expect(tail.streamLines).toHaveLength(5);
+    expect(tail.streamLines?.[0]).toContain("line-116");
+    expect(tail.streamLines?.[4]).toContain("line-120");
+    expect(tail.preview?.startsWith("...")).toBe(true);
+    expect(tail.preview?.length).toBeLessThanOrEqual(40);
+    expect(tail.preview).toContain("line-120");
+
+    // Degenerate large trailing whitespace still falls back to earlier content cleanly
+    const paddedThink = extractSanitizedStreamTail({ role: "assistant", content: [{ type: "thinking", thinking: `short thought${" ".repeat(2000)}end` }] }, 5, 40);
+    expect(paddedThink.preview).toBe("○ short thought end");
+
+    expect(
+      extractAssistantSummary([
+        { role: "assistant", content: [{ type: "text", text: "first" }] },
+        { role: "toolResult", content: [{ type: "text", text: "tool" }] },
+        { role: "assistant", content: [{ type: "text", text: "   " }] },
+        { role: "assistant", content: [{ type: "text", text: "final-a" }, { type: "text", text: "final-b" }] },
+      ]),
+    ).toBe("final-a\nfinal-b");
   });
 });

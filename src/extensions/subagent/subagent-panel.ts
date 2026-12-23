@@ -81,6 +81,13 @@ export class TeaSubagentDashboard {
     this.tui.requestRender();
   }
 
+  refreshLiveRuns(next: Pick<SubagentDashboardData, "running" | "history" | "completedIdMap">): void {
+    if (this.closed) return;
+    this.state.updateLiveRuns(next);
+    this.syncTicker();
+    this.tui.requestRender();
+  }
+
   handleInput(data: string): void {
     if (this.closed) return;
     const action = this.state.handleInput(data);
@@ -114,7 +121,7 @@ export class TeaSubagentDashboard {
   }
 
   invalidate(): void {
-    // Stateless per-width rendering.
+    this.state.invalidateDetailCache();
   }
 
   dispose(): void {
@@ -506,6 +513,7 @@ export async function openSubagentDashboard(params: {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
   loadData: () => SubagentDashboardData;
+  loadLiveRuns?: () => Pick<SubagentDashboardData, "running" | "history" | "completedIdMap">;
   bgManager: BackgroundSubagentManager;
   foregroundTracker?: ForegroundSubagentTracker;
   env?: NodeJS.ProcessEnv;
@@ -513,7 +521,7 @@ export async function openSubagentDashboard(params: {
   getEpoch?: () => number;
   setActiveCloser?: (close: (() => void) | null) => void;
 }): Promise<void> {
-  const { pi, ctx, loadData, bgManager, foregroundTracker, env = process.env, initialRunId, getEpoch, setActiveCloser } = params;
+  const { pi, ctx, loadData, loadLiveRuns, bgManager, foregroundTracker, env = process.env, initialRunId, getEpoch, setActiveCloser } = params;
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") {
     ctx.ui?.notify?.("Interactive /agents dashboard requires TUI mode.", "warning");
     return;
@@ -532,7 +540,7 @@ export async function openSubagentDashboard(params: {
   const selectAbortRef: { current: AbortController | null } = { current: null };
   const isCurrent = () => !closed && (!getEpoch || getEpoch() === startEpoch);
   const onRunsChange = () => {
-    if (isCurrent()) panelRef?.refreshData(loadData());
+    if (isCurrent()) (loadLiveRuns ? panelRef?.refreshLiveRuns(loadLiveRuns()) : panelRef?.refreshData(loadData()));
   };
   bgManager.setOnChange(onRunsChange);
   foregroundTracker?.setOnChange(onRunsChange);
@@ -540,29 +548,10 @@ export async function openSubagentDashboard(params: {
   try {
     action = await ctx.ui.custom<SubagentDashboardAction>((tui, theme, _kb, done) => {
       let liveHandler: ((liveAction: SubagentDashboardAction) => void) | undefined;
-      const panel = new TeaSubagentDashboard(
-        initialData,
-        tui,
-        theme as FooterThemeAdapter,
-        done,
-        initialRunId,
-        (liveAction) => liveHandler?.(liveAction),
-      );
-      liveHandler = createDashboardLiveActionHandler({
-        pi,
-        ctx,
-        env,
-        bgManager,
-        panel,
-        loadData,
-        isCurrent,
-        selectAbortRef,
-      });
+      const panel = new TeaSubagentDashboard(initialData, tui, theme as FooterThemeAdapter, done, initialRunId, (a) => liveHandler?.(a));
+      liveHandler = createDashboardLiveActionHandler({ pi, ctx, env, bgManager, panel, loadData, isCurrent, selectAbortRef });
       panelRef = panel;
-      setActiveCloser?.(() => {
-        selectAbortRef.current?.abort();
-        panel.forceClose();
-      });
+      setActiveCloser?.(() => { selectAbortRef.current?.abort(); panel.forceClose(); });
       return panel;
     });
   } finally {

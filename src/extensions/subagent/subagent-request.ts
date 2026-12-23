@@ -21,8 +21,11 @@ import {
   HARD_MAX_SUBAGENT_TIMEOUT_MS,
   type SubagentRequest,
 } from "../../core/subagent-policy.js";
+import { resolveExternalMounts } from "../../core/mounts.js";
+import type { PlanModeGuardState } from "../../core/guard/plan-guard.js";
 import { readSessionPlanState } from "../plan/plan-state.js";
 import {
+  type SubagentSessionOverrides,
   readSessionSubagentOverrides,
   resolveEffectiveSubagentEffort,
   resolveEffectiveSubagentModel,
@@ -117,6 +120,37 @@ function resolveEffectiveCapability(
   return base;
 }
 
+export interface PrecomputedSubagentContext {
+  overrides: SubagentSessionOverrides;
+  planMode: PlanModeGuardState | undefined;
+  activeWorkflowRunPaths: readonly string[];
+  getExternalMounts: () => ReturnType<typeof resolveExternalMounts>;
+}
+
+export function precomputeSubagentContext(
+  ctx: ExtensionContext,
+  effective: TeaEffectiveConfig,
+  teaHome: string,
+): PrecomputedSubagentContext {
+  const overrides = readSessionSubagentOverrides(ctx);
+  const planPhase = effective.bundledExtensions.plan !== false ? readSessionPlanState(ctx).phase : "idle";
+  const planMode =
+    planPhase === "planning" || planPhase === "reviewing"
+      ? { active: true, allowPlanFileWrite: false, teaHome }
+      : undefined;
+  const activeWorkflowRunPaths = readSessionActiveWorkflowRunPaths(ctx);
+  let cachedMounts: ReturnType<typeof resolveExternalMounts> | undefined;
+  return {
+    overrides,
+    planMode,
+    activeWorkflowRunPaths,
+    getExternalMounts: () => {
+      if (!cachedMounts) cachedMounts = resolveExternalMounts(effective.mounts, ctx.cwd);
+      return cachedMounts;
+    },
+  };
+}
+
 export function prepareSubagentRequest(args: {
   task: SingleTaskInput;
   mode: CapabilityClampMode;
@@ -126,6 +160,7 @@ export function prepareSubagentRequest(args: {
   readonlyModeEnabled: boolean;
   signal?: AbortSignal;
   ctx: ExtensionContext;
+  precomputed?: PrecomputedSubagentContext;
 }):
   | { ok: true; request: SubagentRequest; skipped: Array<{ name: string; reason: string }> }
   | { ok: false; error: string } {
@@ -140,30 +175,31 @@ export function prepareSubagentRequest(args: {
     return { ok: false, error: `Unknown agent "${requestedAgent}". Mounted agents: ${available}.` };
   }
 
-  const overrides = readSessionSubagentOverrides(args.ctx);
+  const pre = args.precomputed ?? precomputeSubagentContext(args.ctx, args.effective, args.teaHome);
   const resolvedModel = resolveEffectiveSubagentModel({
     card,
     configDefaultModel: args.effective.subagents.defaultModel,
-    overrides,
+    overrides: pre.overrides,
     ctx: args.ctx,
   });
   if (!resolvedModel.ok) return { ok: false, error: resolvedModel.error };
 
   const capability = resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability);
   const requestedSkills = [...(card?.defaultSkills ?? []), ...(args.task.skills ?? [])];
-  const { granted, skipped } = resolveGrantedSkills(requestedSkills, args.effective.mounts, args.ctx.cwd, args.teaHome);
+  const { granted, skipped } = resolveGrantedSkills(
+    requestedSkills,
+    args.effective.mounts,
+    args.ctx.cwd,
+    args.teaHome,
+    undefined,
+    requestedSkills.length > 0 ? pre.getExternalMounts() : undefined,
+  );
   const { thinkingLevel, effortPolicy } = resolveEffectiveSubagentEffort({
     card,
     configDefaultEffort: args.effective.subagents.defaultEffort,
-    overrides,
+    overrides: pre.overrides,
     parentThinkingLevel: args.ctx.thinkingLevel,
   });
-
-  const planPhase = args.effective.bundledExtensions.plan !== false ? readSessionPlanState(args.ctx).phase : "idle";
-  const planMode =
-    planPhase === "planning" || planPhase === "reviewing"
-      ? { active: true, allowPlanFileWrite: false, teaHome: args.teaHome }
-      : undefined;
 
   return {
     ok: true,
@@ -178,8 +214,8 @@ export function prepareSubagentRequest(args: {
       grantedSkills: granted,
       guardrails: args.effective.guardrails,
       readonlyModeEnabled: args.mode === "parallel-readonly" ? true : args.readonlyModeEnabled,
-      planMode,
-      activeWorkflowRunPaths: readSessionActiveWorkflowRunPaths(args.ctx),
+      planMode: pre.planMode,
+      activeWorkflowRunPaths: pre.activeWorkflowRunPaths,
       maxTurns: clampOptionalCeiling(args.task.maxTurns, card?.maxTurns),
       timeoutMs: clampOptionalCeiling(args.task.timeoutMs, card?.timeoutMs),
       signal: args.signal,

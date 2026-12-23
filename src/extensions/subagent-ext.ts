@@ -49,6 +49,7 @@ import {
   type SingleTaskInput,
   SubagentParams,
   loadSubagentRuntimeContext,
+  precomputeSubagentContext,
   prepareSubagentRequest,
 } from "./subagent/subagent-request.js";
 import { attachAgentAutocompleteProvider } from "./subagent/agent-autocomplete.js";
@@ -196,6 +197,7 @@ function buildParallelTaskSpecs(
     return { ok: false, errorText: "[parallel_readonly_subagents] At least 1 task is required." };
   }
   const { teaHome, effective, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
+  const precomputed = precomputeSubagentContext(ctx, effective, teaHome);
   const usedIds = new Set<string>();
   const specs: ParallelSubagentTaskSpec[] = [];
   for (let i = 0; i < tasks.length; i += 1) {
@@ -211,6 +213,7 @@ function buildParallelTaskSpecs(
       readonlyModeEnabled: true,
       signal,
       ctx,
+      precomputed,
     });
     if (!prepared.ok) {
       return { ok: false, errorText: `[parallel_readonly_subagents] Task "${id}" preflight failed: ${prepared.error}` };
@@ -564,6 +567,11 @@ export function registerSubagentExtension(
               const { effective, mounted } = loadRuntime(ctx.cwd);
               return buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker });
             },
+            loadLiveRuns: () => ({
+              running: [...bgManager.listRunning(), ...foregroundTracker.listRunning()],
+              history: historyStore.list(),
+              completedIdMap: { ...bgManager.getCompletedHistoryIdMap(), ...foregroundTracker.getCompletedHistoryIdMap() },
+            }),
           }),
         stopBackground: (bgId) => bgManager.stop(bgId),
         launchBackground: (task) => {
