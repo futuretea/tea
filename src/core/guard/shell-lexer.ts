@@ -171,6 +171,7 @@ function findMatchingArithmeticEnd(text: string, start: number): number {
 }
 
 export function extractRedirectionTargets(segment: string): string[] {
+  if (!segment.includes(">")) return [];
   const scannable = stripLeadingDoubleBracketBody(segment);
   const targets: string[] = [];
   const state: QuoteScanState = { quote: null, escaped: false };
@@ -493,11 +494,14 @@ function isUnquotedRedirBoundary(segment: string, i: number): boolean {
   return false;
 }
 
+const UNQUOTED_REDIR_OP_RE = /(?:\d+)?(?:<<-|<<<|<<|&>>|&>|>>|>\||>&|<&|<>|[<>])/y;
+
 function matchUnquotedRedirOp(segment: string, i: number): number {
-  const match = /^(?:\d+)?(?:<<-|<<<|<<|&>>|&>|>>|>\||>&|<&|<>|[<>])/.exec(segment.slice(i));
-  if (!match) return 0;
-  const op = match[0];
-  if ((op === "<" || op === ">") && segment[i + op.length] === "(") return 0;
+  const ch = segment.charCodeAt(i);
+  if (ch !== 60 && ch !== 62 && ch !== 38 && (ch < 48 || ch > 57)) return 0;
+  UNQUOTED_REDIR_OP_RE.lastIndex = i;
+  const op = UNQUOTED_REDIR_OP_RE.exec(segment)?.[0];
+  if (!op || ((op === "<" || op === ">") && segment[i + op.length] === "(")) return 0;
   return op.length;
 }
 

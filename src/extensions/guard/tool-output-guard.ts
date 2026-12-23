@@ -71,22 +71,34 @@ function redactContentBlocks(
   return { changed, next };
 }
 
+function recordStaleLedgerIfApplicable(
+  event: { toolName: string; input?: unknown; isError?: boolean },
+  guardrails: GuardrailsConfig,
+  ctx: ExtensionContext,
+  state: OptionalGuardsState,
+): void {
+  if ((guardrails.staleWriteCheck ?? "off") === "off" || event.isError) return;
+  if (event.toolName !== "read" && event.toolName !== "write" && event.toolName !== "edit") return;
+  const path = readPathFromInput(event.input);
+  if (path) state.readLedger.recordRead(path, ctx.cwd);
+}
+
 export function applyOptionalPostToolGuards(
   event: { toolName: string; input?: unknown; isError?: boolean; content?: ReadonlyArray<TextPartLike> },
   guardrails: GuardrailsConfig,
   ctx: ExtensionContext,
   state: OptionalGuardsState,
 ): { content: TextPartLike[] } | undefined {
-  const staleMode = guardrails.staleWriteCheck ?? "off";
-  if (staleMode !== "off" && !event.isError && (event.toolName === "read" || event.toolName === "write" || event.toolName === "edit")) {
-    const path = readPathFromInput(event.input);
-    if (path) state.readLedger.recordRead(path, ctx.cwd);
-  }
+  recordStaleLedgerIfApplicable(event, guardrails, ctx, state);
+
+  const redactEnabled = guardrails.redactToolOutput === true;
+  const runawayEnabled = guardrails.runawayGuard?.enabled === true;
+  if (!redactEnabled && !runawayEnabled) return undefined;
 
   let modified = false;
-  let content: TextPartLike[] = Array.isArray(event.content) ? [...event.content] : [];
+  let content: ReadonlyArray<TextPartLike> = Array.isArray(event.content) ? event.content : [];
 
-  if (guardrails.redactToolOutput === true) {
+  if (redactEnabled) {
     const redacted = redactContentBlocks(content);
     if (redacted.changed) {
       content = redacted.next;
@@ -94,16 +106,16 @@ export function applyOptionalPostToolGuards(
     }
   }
 
-  if (guardrails.runawayGuard?.enabled === true) {
+  if (runawayEnabled) {
     const hint = state.runawayGuard.observe(
       { toolName: event.toolName, input: event.input, isError: Boolean(event.isError) },
-      guardrails.runawayGuard.threshold,
+      guardrails.runawayGuard!.threshold,
     );
     if (hint) {
-      content.push({ type: "text", text: hint });
+      content = [...content, { type: "text", text: hint }];
       modified = true;
     }
   }
 
-  return modified ? { content } : undefined;
+  return modified ? { content: content as TextPartLike[] } : undefined;
 }

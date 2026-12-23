@@ -1,8 +1,14 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
+import { isBundledPackPath, resolveBundledPackDir } from "../../src/core/config/bundled-packs.js";
+import { groupModels, matchesModelGroupPattern } from "../../src/core/config/model-groups.js";
 import { evaluateSkillTier, resolveExternalMounts } from "../../src/core/mounts.js";
+import { registerGuardGateExtension } from "../../src/extensions/guard-gate-ext.js";
+import { registerGateMessageRenderers } from "../../src/extensions/guard/gate-message-renderer.js";
+import { findLatestBranchCustomEntryData } from "../../src/extensions/session/branch-state.js";
 
 const tempDirs: string[] = [];
 
@@ -188,5 +194,105 @@ describe("external mounts and 3-tier skill evaluation", () => {
     expect(res.skills.always.map((s) => s.name)).toEqual(["plan-skill"]);
     expect(res.warnings.some((w) => w.includes("contains no rules/*.md"))).toBe(true);
     expect(res.warnings.some((w) => w.includes("Mounted pack directory not found"))).toBe(true);
+  });
+
+  it("preserves memoized bundled-pack detection, cached model-group globs, reverse branch lookup, gate card caching, and lazy tool annotation lookup", async () => {
+    const root = makeTempDir("tea-perf-core-");
+    const bundledSkill = join(resolveBundledPackDir("tea-stack"), "rules", "AGENTS.md");
+    expect(isBundledPackPath(bundledSkill)).toBe(true);
+    expect(isBundledPackPath(bundledSkill)).toBe(true);
+    expect(isBundledPackPath(join(root, "outside.md"))).toBe(false);
+
+    // Cached Minimatch model group patterns
+    const models = [
+      { provider: "openai", id: "gpt-5.4" },
+      { provider: "anthropic", id: "claude-sonnet-4" },
+      { provider: "google", id: "gemini-2.5-pro" },
+    ];
+    for (let i = 0; i < 2; i += 1) {
+      expect(matchesModelGroupPattern(models[0]!, "openai/gpt-*")).toBe(true);
+      expect(matchesModelGroupPattern(models[1]!, "claude-*")).toBe(true);
+      expect(matchesModelGroupPattern(models[2]!, "openai/*")).toBe(false);
+      const grouped = groupModels(models, [{ name: "Flagship", models: ["openai/gpt-*", "claude-*"] }]);
+      expect(grouped[0]?.name).toBe("Flagship");
+      expect(grouped[0]?.models.map((m) => m.id)).toEqual(["gpt-5.4", "claude-sonnet-4"]);
+    }
+
+    // Reverse scan returns latest matching branch custom entry for both single-type and multi-type queries
+    const branchCtx = {
+      sessionManager: {
+        getBranch: () => [
+          { type: "custom", customType: "tea-plan-mode", data: { enabled: true } },
+          { type: "message", customType: "ignored", data: { enabled: false } },
+          { type: "custom", customType: "tea-readonly-mode", data: { enabled: false } },
+          { type: "custom", customType: "tea-footer-mode", data: { layout: "detailed" } },
+        ],
+      },
+    } as unknown as ExtensionContext;
+    expect(findLatestBranchCustomEntryData<{ enabled: boolean }>(branchCtx, ["tea-readonly-mode", "tea-plan-mode"])).toEqual({
+      enabled: false,
+    });
+    expect(findLatestBranchCustomEntryData<{ layout: string }>(branchCtx, ["tea-footer-mode"])).toEqual({
+      layout: "detailed",
+    });
+    expect(findLatestBranchCustomEntryData(branchCtx, [])).toBeUndefined();
+
+    // Gate message renderer caches wrapped lines by width and invalidates cleanly
+    const renderers = new Map<string, (msg: unknown, opts: unknown, theme: unknown) => { render(w: number): string[]; invalidate(): void }>();
+    registerGateMessageRenderers({
+      registerMessageRenderer(type: string, fn: (msg: unknown, opts: unknown, theme: unknown) => { render(w: number): string[]; invalidate(): void }) {
+        renderers.set(type, fn);
+      },
+    } as unknown as ExtensionAPI);
+    const gateFactory = renderers.get("tea-gate-blocked");
+    expect(gateFactory).toBeDefined();
+    const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
+    const comp = gateFactory!({ content: "Gate violation line 1\nGate violation line 2" }, { expanded: true }, theme);
+    const lines80 = comp.render(80);
+    expect(comp.render(80)).toBe(lines80);
+    const lines40 = comp.render(40);
+    expect(lines40).not.toBe(lines80);
+    comp.invalidate();
+    expect(comp.render(40)).not.toBe(lines40);
+
+    // Lazy tool annotation lookup: skipped on normal tool_call, consulted when /readonly is active for non-builtin tools
+    const teaHome = makeTempDir("tea-guard-lazy-home-");
+    let getAllToolsCalls = 0;
+    const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const commands = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>();
+    const fakePi = {
+      on(event: string, fn: (event: unknown, ctx: ExtensionContext) => unknown) {
+        handlers.set(event, [...(handlers.get(event) ?? []), fn]);
+      },
+      registerCommand(name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+        commands.set(name, def.handler);
+      },
+      registerMessageRenderer() {},
+      appendEntry() {},
+      getAllTools() {
+        getAllToolsCalls += 1;
+        return [{ name: "mcp_deploy", annotations: { readOnlyHint: false } }];
+      },
+    } as unknown as ExtensionAPI;
+    const fakeCtx = {
+      cwd: root,
+      hasUI: false,
+      ui: { notify() {}, setStatus() {}, confirm: async () => false },
+      sessionManager: { getBranch: () => [], getEntries: () => [] },
+    } as unknown as ExtensionContext;
+    registerGuardGateExtension(fakePi, { ...process.env, TEA_HOME: teaHome });
+    const toolCall = handlers.get("tool_call")?.[0]!;
+
+    expect(await toolCall({ toolCallId: "t1", toolName: "mcp_deploy", input: {} }, fakeCtx)).toBeUndefined();
+    expect(getAllToolsCalls).toBe(0);
+
+    await commands.get("readonly")!("on", fakeCtx);
+    const blocked = (await toolCall({ toolCallId: "t2", toolName: "mcp_deploy", input: {} }, fakeCtx)) as {
+      block?: boolean;
+      reason?: string;
+    };
+    expect(getAllToolsCalls).toBe(1);
+    expect(blocked?.block).toBe(true);
+    expect(blocked?.reason).toContain("[guard-readonly]");
   });
 });

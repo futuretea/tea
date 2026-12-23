@@ -23,10 +23,20 @@ function canonicalPathSafe(p: string): string {
   }
 }
 
+let cachedBundledPackCanonicalRoots: readonly string[] | null = null;
+
+function getBundledPackCanonicalRoots(): readonly string[] {
+  if (!cachedBundledPackCanonicalRoots) {
+    cachedBundledPackCanonicalRoots = ALL_BUNDLED_PACK_NAMES.map((name) =>
+      canonicalPathSafe(resolveBundledPackDir(name)),
+    );
+  }
+  return cachedBundledPackCanonicalRoots;
+}
+
 export function isBundledPackPath(filePath: string): boolean {
   const canonicalFile = canonicalPathSafe(filePath);
-  for (const name of ALL_BUNDLED_PACK_NAMES) {
-    const packRoot = canonicalPathSafe(resolveBundledPackDir(name));
+  for (const packRoot of getBundledPackCanonicalRoots()) {
     if (canonicalFile === packRoot || canonicalFile.startsWith(`${packRoot}${sep}`)) {
       return true;
     }

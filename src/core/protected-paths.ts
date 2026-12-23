@@ -1,6 +1,6 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { Minimatch, minimatch } from "minimatch";
+import { Minimatch } from "minimatch";
 import type { ProtectedPathRule } from "./config-layers.js";
 import {
   COMMAND_WRAPPER_BINS,
@@ -198,11 +198,26 @@ export function isDirectoryMutatorHead(head: { bin: string; args: string[] }): b
   return false;
 }
 
-function matchesPathRelativeToBase(abs: string, canonicalAbs: string, glob: string, base: string): boolean {
+const MAX_MINIMATCH_CACHE = 512;
+const dotMinimatchCache = new Map<string, Minimatch>();
+
+function getCompiledDotMinimatch(glob: string): Minimatch {
+  let cached = dotMinimatchCache.get(glob);
+  if (cached) return cached;
+  cached = new Minimatch(glob, { dot: true });
+  if (dotMinimatchCache.size >= MAX_MINIMATCH_CACHE) {
+    const oldest = dotMinimatchCache.keys().next().value;
+    if (oldest !== undefined) dotMinimatchCache.delete(oldest);
+  }
+  dotMinimatchCache.set(glob, cached);
+  return cached;
+}
+
+function matchesPathRelativeToBase(abs: string, canonicalAbs: string, mm: Minimatch, base: string): boolean {
   const rel = toPosixPath(relative(base, abs));
-  if (rel && !rel.startsWith("..") && minimatch(rel, glob, { dot: true })) return true;
+  if (rel && !rel.startsWith("..") && mm.match(rel)) return true;
   const canonicalRel = toPosixPath(relative(canonicalizePathBestEffort(base), canonicalAbs));
-  return Boolean(canonicalRel && !canonicalRel.startsWith("..") && minimatch(canonicalRel, glob, { dot: true }));
+  return Boolean(canonicalRel && !canonicalRel.startsWith("..") && mm.match(canonicalRel));
 }
 
 export function matchesProtectedPath(
@@ -213,14 +228,15 @@ export function matchesProtectedPath(
 ): boolean {
   const cleaned = rawPath.trim().replace(/^["']|["']$/g, "");
   if (!cleaned) return false;
-  if (minimatch(toPosixPath(cleaned), rule.glob, { dot: true })) return true;
+  const mm = getCompiledDotMinimatch(rule.glob);
+  if (mm.match(toPosixPath(cleaned))) return true;
   if (!cwd) return false;
   const abs = isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned);
   const canonicalAbs = canonicalizePathBestEffort(abs);
-  if (minimatch(toPosixPath(abs), rule.glob, { dot: true })) return true;
-  if (minimatch(toPosixPath(canonicalAbs), rule.glob, { dot: true })) return true;
-  if (matchesPathRelativeToBase(abs, canonicalAbs, rule.glob, cwd)) return true;
-  return Boolean(matchBaseCwd && matchBaseCwd !== cwd && matchesPathRelativeToBase(abs, canonicalAbs, rule.glob, matchBaseCwd));
+  if (mm.match(toPosixPath(abs))) return true;
+  if (mm.match(toPosixPath(canonicalAbs))) return true;
+  if (matchesPathRelativeToBase(abs, canonicalAbs, mm, cwd)) return true;
+  return Boolean(matchBaseCwd && matchBaseCwd !== cwd && matchesPathRelativeToBase(abs, canonicalAbs, mm, matchBaseCwd));
 }
 
 export interface ProtectedPathFileMatcher {
@@ -298,7 +314,7 @@ export function createProtectedPathFileMatcher(
   if (rules.length === 0) return { match: () => null };
   const compiled: CompiledProtectedRule[] = rules.map((rule) => ({
     rule,
-    matcher: new Minimatch(rule.glob, { dot: true }),
+    matcher: getCompiledDotMinimatch(rule.glob),
   }));
   const base = buildMatcherBaseContext(cwd, matchBaseCwd);
 
@@ -374,7 +390,7 @@ function matchesDynamicCwdCandidate(candidate: string, rule: ProtectedPathRule):
   if (!candidate || candidate.startsWith("-") || isAbsolute(candidate)) return false;
   const posixCand = toPosixPath(candidate).replace(/\/+$/, "");
   const posixGlob = toPosixPath(rule.glob);
-  if (minimatch(posixCand, posixGlob, { dot: true })) return true;
+  if (getCompiledDotMinimatch(posixGlob).match(posixCand)) return true;
   const globBase = basename(posixGlob);
   if (!/[*?[\]{}]/.test(globBase) && basename(posixCand) === globBase) return true;
   return false;
@@ -400,13 +416,14 @@ function matchCandidateAgainstRules(
 function findRedirectionProtectedHit(
   segment: string,
   rules: ReadonlyArray<ProtectedPathRule>,
+  getFileMatcher: (targetCwd: string | undefined) => ProtectedPathFileMatcher,
   cwd: string | undefined,
   matchBaseCwd: string | undefined,
   dynamicCwd: boolean,
 ): ProtectedPathRule | null {
   const targets = extractRedirectionTargets(segment).filter((target) => target !== "/dev/null");
   if (targets.length === 0) return null;
-  const fileMatcher = createProtectedPathFileMatcher(rules, cwd, matchBaseCwd);
+  const fileMatcher = getFileMatcher(cwd);
   for (const target of targets) {
     const hit = matchCandidateAgainstRules(target, rules, fileMatcher, cwd, matchBaseCwd, { checkDir: false, dynamicCwd });
     if (hit) return hit;
@@ -418,6 +435,7 @@ function findWriterCandidateProtectedHit(
   segment: string,
   head: { bin: string; args: string[] },
   rules: ReadonlyArray<ProtectedPathRule>,
+  getFileMatcher: (targetCwd: string | undefined) => ProtectedPathFileMatcher,
   cwd: string | undefined,
   matchBaseCwd: string | undefined,
   dynamicCwd: boolean,
@@ -425,7 +443,7 @@ function findWriterCandidateProtectedHit(
   const candidates = collectWriterPathCandidates(segment);
   if (candidates.length === 0) return null;
   const checkDir = isDirectoryMutatorHead(head);
-  const fileMatcher = createProtectedPathFileMatcher(rules, cwd, matchBaseCwd);
+  const fileMatcher = getFileMatcher(cwd);
   for (const candidate of candidates) {
     const hit = matchCandidateAgainstRules(candidate, rules, fileMatcher, cwd, matchBaseCwd, { checkDir, dynamicCwd });
     if (hit) return hit;
@@ -436,6 +454,7 @@ function findWriterCandidateProtectedHit(
 function findProtectedPathHitInSegment(
   segment: string,
   rules: ReadonlyArray<ProtectedPathRule>,
+  getFileMatcher: (targetCwd: string | undefined) => ProtectedPathFileMatcher,
   segCwd: string | undefined,
   depth: number,
   matchBaseCwd: string | undefined,
@@ -454,7 +473,23 @@ function findProtectedPathHitInSegment(
     }
   }
   if (!isProtectedSegmentWriter(head, depth)) return { hit: null, head };
-  return { hit: findWriterCandidateProtectedHit(segment, head, rules, segCwd, matchBaseCwd, dynamicCwd), head };
+  return { hit: findWriterCandidateProtectedHit(segment, head, rules, getFileMatcher, segCwd, matchBaseCwd, dynamicCwd), head };
+}
+
+function createCwdFileMatcherLookup(
+  rules: ReadonlyArray<ProtectedPathRule>,
+  effectivePolicyBase: string | undefined,
+): (targetCwd: string | undefined) => ProtectedPathFileMatcher {
+  const matcherByCwd = new Map<string, ProtectedPathFileMatcher>();
+  return (targetCwd: string | undefined): ProtectedPathFileMatcher => {
+    const key = targetCwd ?? "";
+    let cached = matcherByCwd.get(key);
+    if (!cached) {
+      cached = createProtectedPathFileMatcher(rules, targetCwd, effectivePolicyBase);
+      matcherByCwd.set(key, cached);
+    }
+    return cached;
+  };
 }
 
 export function findProtectedPathHitInCommand(
@@ -472,6 +507,7 @@ export function findProtectedPathHitInCommand(
   let dynamicCwd = inheritedDynamicCwd;
   const dirStack: string[] = [];
   const effectivePolicyBase = matchBaseCwd ?? cwd;
+  const getFileMatcher = createCwdFileMatcherLookup(rules, effectivePolicyBase);
 
   for (const step of splitShellSteps(command)) {
     if (step.kind === "subshell") {
@@ -487,14 +523,22 @@ export function findProtectedPathHitInCommand(
       continue;
     }
     const segment = step.text;
-    const redirHit = findRedirectionProtectedHit(segment, rules, currentCwd, effectivePolicyBase, dynamicCwd);
+    const redirHit = findRedirectionProtectedHit(segment, rules, getFileMatcher, currentCwd, effectivePolicyBase, dynamicCwd);
     if (redirHit) return redirHit;
 
     const chdir = currentCwd ? extractWrapperChdir(segment, currentCwd) : { cwd: undefined, dynamic: false };
     const segCwd = chdir.cwd;
     const segDynamic = dynamicCwd || chdir.dynamic;
 
-    const { hit, head } = findProtectedPathHitInSegment(segment, rules, segCwd, depth, effectivePolicyBase, segDynamic);
+    const { hit, head } = findProtectedPathHitInSegment(
+      segment,
+      rules,
+      getFileMatcher,
+      segCwd,
+      depth,
+      effectivePolicyBase,
+      segDynamic,
+    );
     if (hit) return hit;
 
     if (head && currentCwd) {

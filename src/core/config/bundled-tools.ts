@@ -76,6 +76,8 @@ export function resolveBundledToolCommandOverride(bin: string, env: NodeJS.Proce
   return bin;
 }
 
+const bundledNativeCache = new Map<BundledToolName, ResolvedBundledTool | null>();
+
 export function resolveBundledToolBinary(
   tool: BundledToolName,
   env: NodeJS.ProcessEnv = process.env,
@@ -92,22 +94,32 @@ export function resolveBundledToolBinary(
     };
   }
 
+  if (bundledNativeCache.has(tool)) {
+    return bundledNativeCache.get(tool) ?? undefined;
+  }
+
   let pkgJsonPath: string;
   try {
     pkgJsonPath = requireFromHere.resolve(`${spec.pkgName}/package.json`);
   } catch {
+    bundledNativeCache.set(tool, null);
     return undefined;
   }
 
   const nativeBin = tryResolveNativeBinary(pkgJsonPath, spec);
-  if (!nativeBin) return undefined;
-  return {
+  if (!nativeBin) {
+    bundledNativeCache.set(tool, null);
+    return undefined;
+  }
+  const resolved: ResolvedBundledTool = {
     tool,
     command: nativeBin,
     prefixArgs: [],
     source: "bundled-native",
     binDir: dirname(nativeBin),
   };
+  bundledNativeCache.set(tool, resolved);
+  return resolved;
 }
 
 function findPathEnvKey(env: NodeJS.ProcessEnv): string {

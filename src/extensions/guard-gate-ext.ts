@@ -38,6 +38,7 @@ const READONLY_PROMPT_NOTICE =
 const READONLY_OFF_PROMPT_NOTICE =
   "[tea-readonly] Session read-only guardrail mode is now OFF. File edits, writes, and workspace mutations are permitted again (subject to normal guardrails).";
 const SUBAGENT_MUTATION_TOOLS = new Set(["subagent", "parallel_readonly_subagents", "workflow_step"]);
+const BUILTIN_GUARDED_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
 const GATE_AUDIT_ENTRY_TYPE = "tea-gate-audit";
 const MAX_CONSECUTIVE_SAME_SUMMARY = 2;
 const MAX_TOTAL_AUTO_CONTINUE = 3;
@@ -289,6 +290,16 @@ async function runGatesWithWorkingStatus(
   }
 }
 
+function lookupGuardToolAnnotations(
+  pi: ExtensionAPI,
+  toolName: string,
+  readonlyActive: boolean,
+  planActive: boolean,
+): { readOnlyHint?: boolean } | undefined {
+  if ((!readonlyActive && !planActive) || BUILTIN_GUARDED_TOOLS.has(toolName)) return undefined;
+  return lookupToolAnnotations(pi, toolName);
+}
+
 async function handleGuardToolCall(
   pi: ExtensionAPI,
   event: { toolCallId?: string; toolName: string; input?: unknown },
@@ -299,19 +310,26 @@ async function handleGuardToolCall(
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
   const input = (event.input ?? {}) as Record<string, unknown>;
+  const planMode = resolveActivePlanGuardState(ctx, env);
+  const toolAnnotations = lookupGuardToolAnnotations(
+    pi,
+    event.toolName,
+    state.readonlyModeEnabled || effective.guardrails.readonly,
+    Boolean(planMode?.active),
+  );
   const decision = evaluateToolCallGuardrail(
     {
       toolName: event.toolName,
       input,
       cwd: ctx.cwd,
-      toolAnnotations: lookupToolAnnotations(pi, event.toolName),
+      ...(toolAnnotations ? { toolAnnotations } : {}),
     },
     effective.guardrails,
     {
       readonlyModeEnabled: state.readonlyModeEnabled,
       gitWriteAuthorizedOnce: state.gitWriteAuthorizedOnce,
       activeWorkflowRunPaths: readSessionActiveWorkflowRunPaths(ctx),
-      planMode: resolveActivePlanGuardState(ctx, env),
+      planMode,
     },
   );
 

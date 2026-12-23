@@ -33,16 +33,20 @@ export function findLatestBranchCustomEntryData<T>(
   ctx: ExtensionContext,
   customTypes: readonly string[],
 ): T | undefined {
-  const allowed = new Set(customTypes);
-  let latest: T | undefined;
-  for (const raw of getSessionBranchEntries(ctx)) {
+  if (customTypes.length === 0) return undefined;
+  const entries = getSessionBranchEntries(ctx);
+  const singleType = customTypes.length === 1 ? customTypes[0] : undefined;
+  const allowed = singleType === undefined ? new Set(customTypes) : undefined;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const raw = entries[i];
     if (!raw || typeof raw !== "object") continue;
     const entry = raw as CustomEntryLike;
-    if (entry.type === "custom" && typeof entry.customType === "string" && allowed.has(entry.customType)) {
-      latest = entry.data as T;
+    if (entry.type !== "custom" || typeof entry.customType !== "string") continue;
+    if (singleType !== undefined ? entry.customType === singleType : allowed!.has(entry.customType)) {
+      return entry.data as T;
     }
   }
-  return latest;
+  return undefined;
 }
 
 /**

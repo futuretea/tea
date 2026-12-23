@@ -6,7 +6,11 @@ import {
   redactHighConfidenceSecrets,
   scanHighConfidenceSecrets,
 } from "../../src/core/guardrails.js";
-import { findProtectedPathHitInCommand } from "../../src/core/protected-paths.js";
+import {
+  extractRedirectionTargets,
+  findProtectedPathHitInCommand,
+  tokenizeSegment,
+} from "../../src/core/protected-paths.js";
 
 const DEFAULT_CFG = { readonly: false, gitWriteAuth: true, secretDrop: true };
 
@@ -731,5 +735,43 @@ describe("runtime guardrails engine", () => {
     expect(
       findProtectedPathHitInCommand("cd sub && env cd /tmp && rm secret.txt", secretRules, "/repo", 0, "/repo"),
     ).not.toBeNull();
+  });
+
+  it("keeps precompiled secret regexes re-entrant and preserves sticky redirection lexing and per-cwd matcher caching", () => {
+    const aws1 = ["AKIA", "1111222233334444"].join("");
+    const aws2 = ["ASIA", "5555666677778888"].join("");
+    const ghp = ["ghp_", "AaBbCcDdEeFfGgHhIiJjKkLlMmNnOoPp1234"].join("");
+    const payload = `a=${aws1} b=${aws2} c=${ghp}`;
+
+    // Repeated calls must never leak RegExp.lastIndex across invocations or multiple matches
+    for (let i = 0; i < 3; i += 1) {
+      const res = redactHighConfidenceSecrets(payload);
+      expect(res.matchedRuleIds).toEqual(["secret/aws-access-key", "secret/github-token"]);
+      expect(res.text).toBe("a=[REDACTED:secret/aws-access-key] b=[REDACTED:secret/aws-access-key] c=[REDACTED:secret/github-token]");
+      expect(redactHighConfidenceSecrets("clean text without secrets")).toEqual({
+        text: "clean text without secrets",
+        matchedRuleIds: [],
+      });
+    }
+
+    // Fast-path redirection target scan & sticky-regex tokenization preserve numeric words and process substitution
+    expect(extractRedirectionTargets("echo 123abc foo bar")).toEqual([]);
+    expect(tokenizeSegment("echo 123abc 2>/dev/null >>out.log <<<word")).toEqual(["echo", "123abc"]);
+    expect(tokenizeSegment("diff <(cat a) >(cat b)")).toEqual(["diff", "<(cat", "a)", ">(cat", "b)"]);
+
+    // Multi-segment cd chains reuse & invalidate per-cwd protected path matchers accurately
+    const rules = [
+      { glob: "sub/secret.txt", sourceLayer: "shared" as const },
+      { glob: "root-only/secret.env", sourceLayer: "shared" as const },
+    ];
+    expect(
+      findProtectedPathHitInCommand("echo 1 && echo 2 && cd sub && echo 3 && rm secret.txt", rules, "/repo", 0, "/repo"),
+    ).toMatchObject({ glob: "sub/secret.txt" });
+    expect(
+      findProtectedPathHitInCommand("cd sub && cd ../root-only && rm secret.env", rules, "/repo", 0, "/repo"),
+    ).toMatchObject({ glob: "root-only/secret.env" });
+    expect(
+      findProtectedPathHitInCommand("cd sub && rm secret.env", rules, "/repo", 0, "/repo"),
+    ).toBeNull();
   });
 });

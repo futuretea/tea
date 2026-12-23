@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { makeCachedLinesComponent } from "../../core/subagent-render.js";
 import { formatExpandCue } from "../../core/tui/action-hint.js";
 import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../core/tui-footer.js";
 
@@ -24,24 +25,21 @@ function renderGateCard(
   const rawLines = raw.split(/\r?\n/);
   const firstLine = rawLines[0] ?? title;
 
-  return {
-    render(width: number): string[] {
-      const safeWidth = Math.max(12, Math.floor(width));
-      const dot = theme.fg(color, "●");
-      const styledTitle = theme.bold(theme.fg("text", title));
-      if (!expanded) {
-        const cue = formatExpandCue(expandHint, theme);
-        const hint = cue ? ` ${cue}` : "";
-        return [truncateAnsiToWidth(` ${dot} ${styledTitle} ${theme.fg("dim", firstLine)}${hint}`, safeWidth)];
-      }
-      const header = truncateAnsiToWidth(` ${dot} ${styledTitle}`, safeWidth);
-      const body = rawLines.flatMap((line) =>
-        wrapTextWithAnsi(theme.fg("muted", line), Math.max(8, safeWidth - 3)).map((wrapped) => `   ${wrapped}`),
-      );
-      return [header, ...body];
-    },
-    invalidate() {},
-  };
+  return makeCachedLinesComponent((width: number): string[] => {
+    const safeWidth = Math.max(12, Math.floor(width));
+    const dot = theme.fg(color, "●");
+    const styledTitle = theme.bold(theme.fg("text", title));
+    if (!expanded) {
+      const cue = formatExpandCue(expandHint, theme);
+      const hint = cue ? ` ${cue}` : "";
+      return [truncateAnsiToWidth(` ${dot} ${styledTitle} ${theme.fg("dim", firstLine)}${hint}`, safeWidth)];
+    }
+    const header = truncateAnsiToWidth(` ${dot} ${styledTitle}`, safeWidth);
+    const body = rawLines.flatMap((line) =>
+      wrapTextWithAnsi(theme.fg("muted", line), Math.max(8, safeWidth - 3)).map((wrapped) => `   ${wrapped}`),
+    );
+    return [header, ...body];
+  });
 }
 
 function registerSingleGateRenderer(

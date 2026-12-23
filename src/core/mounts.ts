@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { minimatch } from "minimatch";
+import { Minimatch } from "minimatch";
 import {
   DEFAULT_SKILL_BUDGET,
   type MountsConfig,
@@ -158,6 +158,21 @@ export function loadNameListFile(
   return names;
 }
 
+const MAX_MOUNT_MINIMATCH_CACHE = 512;
+const mountMinimatchCache = new Map<string, Minimatch>();
+
+function getCachedDotMinimatch(glob: string): Minimatch {
+  let cached = mountMinimatchCache.get(glob);
+  if (cached) return cached;
+  cached = new Minimatch(glob, { dot: true });
+  if (mountMinimatchCache.size >= MAX_MOUNT_MINIMATCH_CACHE) {
+    const oldest = mountMinimatchCache.keys().next().value;
+    if (oldest !== undefined) mountMinimatchCache.delete(oldest);
+  }
+  mountMinimatchCache.set(glob, cached);
+  return cached;
+}
+
 function matchesRule(
   skill: { name: string; filePath: string; frontmatter: Record<string, unknown> },
   rule: SkillTierRule,
@@ -167,8 +182,8 @@ function matchesRule(
   if (!pathGlob && !nameGlob && !nameListFile && (!frontmatter || Object.keys(frontmatter).length === 0)) {
     return false;
   }
-  if (nameGlob && !minimatch(skill.name, nameGlob, { dot: true })) return false;
-  if (pathGlob && !minimatch(toPosix(skill.filePath), pathGlob, { dot: true })) return false;
+  if (nameGlob && !getCachedDotMinimatch(nameGlob).match(skill.name)) return false;
+  if (pathGlob && !getCachedDotMinimatch(pathGlob).match(toPosix(skill.filePath))) return false;
   if (nameListFile) {
     const allowedNames = nameLists?.get(nameListFile);
     if (!allowedNames || !allowedNames.has(skill.name)) return false;

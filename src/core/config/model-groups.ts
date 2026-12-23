@@ -1,4 +1,4 @@
-import { minimatch } from "minimatch";
+import { Minimatch } from "minimatch";
 import type { ModelGroupConfig, ModelsConfig } from "../config-schema.js";
 
 export interface GroupableModelItem {
@@ -49,6 +49,21 @@ export function mergeModelsConfig(target: ModelsConfig, raw: unknown): void {
   }
 }
 
+const MAX_MODEL_GROUP_MINIMATCH_CACHE = 256;
+const modelGroupMinimatchCache = new Map<string, Minimatch>();
+
+function getCachedNocaseMinimatch(pat: string): Minimatch {
+  let cached = modelGroupMinimatchCache.get(pat);
+  if (cached) return cached;
+  cached = new Minimatch(pat, { nocase: true });
+  if (modelGroupMinimatchCache.size >= MAX_MODEL_GROUP_MINIMATCH_CACHE) {
+    const oldest = modelGroupMinimatchCache.keys().next().value;
+    if (oldest !== undefined) modelGroupMinimatchCache.delete(oldest);
+  }
+  modelGroupMinimatchCache.set(pat, cached);
+  return cached;
+}
+
 export function matchesModelGroupPattern(model: GroupableModelItem, pattern: string): boolean {
   const pat = pattern.trim().toLowerCase();
   if (!pat) return false;
@@ -56,7 +71,8 @@ export function matchesModelGroupPattern(model: GroupableModelItem, pattern: str
   const bare = model.id.toLowerCase();
   if (pat === full || pat === bare) return true;
   if (pat.includes("*") || pat.includes("?") || pat.includes("[")) {
-    return minimatch(full, pat, { nocase: true }) || (!pat.includes("/") && minimatch(bare, pat, { nocase: true }));
+    const mm = getCachedNocaseMinimatch(pat);
+    return mm.match(full) || (!pat.includes("/") && mm.match(bare));
   }
   return false;
 }
