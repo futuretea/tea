@@ -17,7 +17,7 @@ import {
 import { ComposerHintController, classifyComposerIntent, resolveComposerChrome } from "./tui/composer-hints.js";
 import { installModelCommandInterceptor } from "./tui/model-picker-host.js";
 import { PromptSuggestionController, type PromptSuggestionEditorBridge, formatGhostPlaceholderLine, registerSuggestionsCommand } from "./tui/prompt-suggestion-controller.js";
-import { makeCachedLinesComponent } from "../core/subagent-render.js";
+import { makeToggleableLinesComponent } from "../core/tui/action-hint.js";
 import { renderUserBannerLines } from "../core/tui/tool-codeblock-render.js";
 import { isValidClockTimestamp, wrapPlainLineToWidth } from "../core/tui/turn-telemetry.js";
 import { measureVisibleWidth } from "../core/tui-footer.js";
@@ -483,20 +483,17 @@ function registerHeaderHistory(
     const resolveBody = (): string | undefined =>
       (entry.data ? liveSkillBodies.get(entry.data) : undefined) ??
       (entry.id ? ensureIndex()?.skillBodies.get(entry.id) : undefined);
-    return makeCachedLinesComponent(
-      (width: number) => {
-        if (!visible()) return [];
-        return renderTurnHeaderEntry(parsed, width, theme as unknown as PromptUiTheme, {
-          expanded,
-          body: resolveBody(),
-          expandHint,
-          outputPad,
-        });
-      },
-      () => {
-        if (!visible()) return "hidden";
-        const body = resolveBody();
-        return body ? `v:${body.length}:${body.slice(0, 24)}` : "v:";
+    return makeToggleableLinesComponent(
+      expanded,
+      (width: number, isExpanded: boolean) =>
+        visible() ? renderTurnHeaderEntry(parsed, width, theme as unknown as PromptUiTheme, { expanded: isExpanded, body: resolveBody(), expandHint, outputPad }) : [],
+      {
+        canToggle: Boolean(parsed.skillName),
+        getCacheKey: () => {
+          if (!visible()) return "hidden";
+          const body = resolveBody();
+          return body ? `v:${body.length}:${body.slice(0, 24)}` : "v:";
+        },
       },
     );
   });

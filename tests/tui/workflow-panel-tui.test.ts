@@ -728,6 +728,38 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
     overlay.handleInput("\x1b[6~"); // PageDown
     const runLinesAfter = overlay.render(80);
     expect(runLinesAfter[1]).toMatch(/\(1[0-9]-/);
+    // Header must not duplicate footer "Tab switch · Esc close"
+    expect(runLinesAfter[1]).not.toContain("Tab switch");
+    expect(runLinesAfter[1]).not.toContain("Esc close");
+
+    // Left-click Catalog tab on row 1 switches back to catalog
+    const catTabX = runLinesAfter[1]!.indexOf("Catalog");
+    expect(catTabX).toBeGreaterThan(0);
+    expect(overlay.handleMouse({ type: "click", button: "left", x: catTabX + 1, y: 1 })).toEqual({ handled: true });
+    const catLines = overlay.render(80);
+    expect(catLines[1]).toContain("[Catalog");
+
+    // Left-click second catalog row selects it
+    const secondName = catalog[1]?.name;
+    if (secondName) {
+      const secondRow = catLines.findIndex((l) => l.includes(secondName));
+      expect(secondRow).toBeGreaterThan(0);
+      expect(overlay.handleMouse({ type: "click", button: "left", x: 8, y: secondRow })).toEqual({ handled: true });
+      const afterClick = overlay.render(80);
+      expect(afterClick[secondRow]).toContain(" › ");
+    }
+
+    // Ultra-short dialogHeight <= 2 clears tabHits so clicking footer row 1 does not switch tabs
+    const tinyOverlay = new WorkflowDashboardOverlay(
+      { requestRender: () => {}, terminal: { rows: 3, columns: 80 } },
+      plainTheme,
+      { activeRun, discoveredRuns: [], catalog, initialTab: "run", loadPreview: async () => "" },
+      () => {},
+    );
+    const tinyLines = tinyOverlay.render(80);
+    expect(tinyLines.length).toBeLessThanOrEqual(2);
+    expect(tinyOverlay.handleMouse({ type: "click", button: "left", x: 16, y: 1 })).toBeUndefined();
+    tinyOverlay.dispose();
     overlay.dispose();
   });
 });

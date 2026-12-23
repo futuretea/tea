@@ -12,8 +12,14 @@ import type { RewindActionOption, RewindPanelState } from "./rewind-panel-state.
 
 const MAX_VISIBLE_CHECKPOINTS = 8;
 
+export interface RewindPanelHitMap {
+  readonly checkpointRowMap: ReadonlyMap<number, number>;
+  readonly actionRowMap: ReadonlyMap<number, number>;
+}
+
 export interface RewindPanelRenderOptions {
   readonly terminalRows?: number;
+  readonly onHitMap?: (map: RewindPanelHitMap) => void;
 }
 
 function clamp(line: string, width: number): string {
@@ -66,7 +72,7 @@ function renderCheckpointListPhase(
   state: RewindPanelState,
   width: number,
   theme: FooterThemeAdapter,
-  terminalRows?: number,
+  options?: RewindPanelRenderOptions,
 ): string[] {
   const snap = state.snapshot;
   const lines: string[] = [renderPanelDivider("Rewind · Choose a checkpoint", width, theme, "accent")];
@@ -76,7 +82,9 @@ function renderCheckpointListPhase(
     lines.push(clamp(`  ${theme.fg("warning", "Read-only mode is ON — code restoration is disabled.")}`, width));
   }
   lines.push("");
+  const checkpointRowMap = new Map<number, number>();
   if (snap.candidates.length === 0) {
+    options?.onHitMap?.({ checkpointRowMap, actionRowMap: new Map() });
     lines.push(clamp(`  ${theme.fg("muted", "No previous turns in this session yet.")}`, width), "");
     lines.push(renderFittedActionHints([{ key: "Esc", label: "close", priority: "primary" }], width, theme));
     lines.push(renderPanelBottomRule(width, theme));
@@ -84,21 +92,24 @@ function renderCheckpointListPhase(
   }
 
   const maxVisible = resolveAdaptivePanelViewport({
-    terminalRows,
+    terminalRows: options?.terminalRows,
     chromeRows: lines.length + 3,
     ratio: 0.52,
     minRows: 4,
     maxRows: 18,
     defaultRows: MAX_VISIBLE_CHECKPOINTS,
   });
+  state.setListViewportRows(maxVisible);
   const win = computeBoundedListWindow(snap.candidates.length, snap.checkpointIndex, maxVisible);
   if (win.start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${win.start} newer above`)}`, width));
   for (let i = win.start; i < win.end; i += 1) {
+    checkpointRowMap.set(lines.length, i);
     lines.push(renderCheckpointRow(snap.candidates[i]!, i, i === snap.checkpointIndex, width, theme));
   }
   if (win.end < snap.candidates.length) {
     lines.push(clamp(`  ${theme.fg("dim", `… ${snap.candidates.length - win.end} older below`)}`, width));
   }
+  options?.onHitMap?.({ checkpointRowMap, actionRowMap: new Map() });
 
   const maxKey = Math.min(9, snap.candidates.length);
   lines.push("");
@@ -146,11 +157,11 @@ function renderActionPhase(
   state: RewindPanelState,
   width: number,
   theme: FooterThemeAdapter,
-  terminalRows?: number,
+  options?: RewindPanelRenderOptions,
 ): string[] {
   const snap = state.snapshot;
   const candidate = snap.selectedCandidate;
-  if (!candidate) return renderCheckpointListPhase(state, width, theme, terminalRows);
+  if (!candidate) return renderCheckpointListPhase(state, width, theme, options);
 
   const lines: string[] = [renderPanelDivider("Rewind · Choose action", width, theme, "accent")];
   const headerPrefix = candidate.kind === "undo" ? "↩ " : candidate.turnNumber ? `#${candidate.turnNumber} ` : "";
@@ -166,9 +177,16 @@ function renderActionPhase(
   }
   lines.push("");
 
+  const actionRowMap = new Map<number, number>();
   for (let i = 0; i < snap.actions.length; i += 1) {
-    lines.push(...renderActionRow(snap.actions[i]!, i, i === snap.actionIndex, width, theme));
+    const action = snap.actions[i]!;
+    const startLen = lines.length;
+    lines.push(...renderActionRow(action, i, i === snap.actionIndex, width, theme));
+    if (action.enabled) {
+      for (let r = startLen; r < lines.length; r += 1) actionRowMap.set(r, i);
+    }
   }
+  options?.onHitMap?.({ checkpointRowMap: new Map(), actionRowMap });
 
   const enabledCount = snap.actions.filter((a) => a.enabled).length;
   lines.push("");
@@ -199,6 +217,6 @@ export function renderRewindPanel(
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth === 0) return [];
   return state.snapshot.phase === "select_checkpoint"
-    ? renderCheckpointListPhase(state, safeWidth, theme, options?.terminalRows)
-    : renderActionPhase(state, safeWidth, theme, options?.terminalRows);
+    ? renderCheckpointListPhase(state, safeWidth, theme, options)
+    : renderActionPhase(state, safeWidth, theme, options);
 }

@@ -27,6 +27,7 @@ import {
   resolveResumeTarget,
   type SubagentBlinkController,
   createSubagentBlinkController,
+  registerSubagentWidgetOpener,
   syncActiveSubagentsWidget,
 } from "./subagent-ui.js";
 import { executeSubagentOverrideCommand } from "./subagent-override-commands.js";
@@ -139,7 +140,7 @@ async function executeConfiguredSubagent(args: {
     role, capability, prompt: request.prompt, model, effort: request.thinkingLevel,
     startedAt, maxTurns: initialProgress.maxTurns, detail: initialDetail,
   });
-  args.activeRuns.set(args.runKey, { id: args.runKey, role, model, detail: initialDetail, startedAt });
+  args.activeRuns.set(args.runKey, { id: args.runKey, dashboardRunId: fgHandle.id, role, model, detail: initialDetail, startedAt });
   syncActiveSubagentsWidget(args.ctx, args.activeRuns);
 
   const onActivity = createSingleActivityUpdater({
@@ -153,7 +154,7 @@ async function executeConfiguredSubagent(args: {
     onDetailChange: (detail) => {
       if (!scope.isCurrent()) return;
       fgHandle.updateDetail(detail);
-      args.activeRuns.set(args.runKey, { id: args.runKey, role, model, detail, startedAt });
+      args.activeRuns.set(args.runKey, { id: args.runKey, dashboardRunId: fgHandle.id, role, model, detail, startedAt });
       syncActiveSubagentsWidget(args.ctx, args.activeRuns);
     },
   });
@@ -397,8 +398,9 @@ function registerSubagentLifecycleHooks(args: {
   catalogWindow: AgentCatalogWindowState;
   resetCachedCatalog: () => void;
   loadSessionCatalogRuntime: (cwd: string, forceRefresh?: boolean) => ReturnType<typeof loadSubagentRuntimeContext>;
+  onDockActivate: (ctx: ExtensionContext, runId?: string) => void;
 }): void {
-  const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime } = args;
+  const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime, onDockActivate } = args;
 
   pi.on("session_start", (_event, ctx) => {
     blink.stop();
@@ -411,6 +413,7 @@ function registerSubagentLifecycleHooks(args: {
     resetCachedCatalog();
     resetAgentCatalogWindow(catalogWindow);
     attachAgentAutocompleteProvider(ctx, completionCache);
+    registerSubagentWidgetOpener(ctx, onDockActivate);
     syncActiveSubagentsWidget(ctx, activeRuns);
     refreshCompletionCache(completionCache, loadSessionCatalogRuntime(ctx.cwd, true).mounted.agents, ctx.modelRegistry);
     syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
@@ -422,6 +425,7 @@ function registerSubagentLifecycleHooks(args: {
     bgManager.resetSession();
     foregroundTracker.resetSession();
     activeRuns.clear();
+    registerSubagentWidgetOpener(ctx, onDockActivate);
     syncActiveSubagentsWidget(ctx, activeRuns);
     resetAgentCatalogWindow(catalogWindow);
     syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
@@ -558,7 +562,30 @@ export function registerSubagentExtension(
     return runtime;
   };
 
-  registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime });
+  const onDockActivate = (ctx: ExtensionContext, runId?: string) => {
+    if (closeActiveDashboard) return;
+    const loadData = () => {
+      const { effective, mounted } = loadRuntime(ctx.cwd);
+      return buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker });
+    };
+    const initialData = loadData();
+    const validRunId = runId && (initialData.running.some((r) => r.id === runId) || initialData.history.some((h) => h.id === runId))
+      ? runId
+      : undefined;
+    void openSubagentDashboard({
+      pi, ctx, bgManager, foregroundTracker, initialRunId: validRunId, env,
+      getEpoch: () => sessionEpoch,
+      setActiveCloser: (close) => { closeActiveDashboard = close; },
+      loadData,
+      loadLiveRuns: () => ({
+        running: [...bgManager.listRunning(), ...foregroundTracker.listRunning()],
+        history: historyStore.list(),
+        completedIdMap: { ...bgManager.getCompletedHistoryIdMap(), ...foregroundTracker.getCompletedHistoryIdMap() },
+      }),
+    });
+  };
+
+  registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime, onDockActivate });
   registerBackgroundSubagentRenderer(pi);
   registerSingleSubagentTool(pi, env, activeRuns, foregroundTracker, historyStore, blink, runtimeCache, bgManager);
   registerParallelReadonlySubagentsTool(pi, env, activeRuns, foregroundTracker, historyStore, blink, runtimeCache);

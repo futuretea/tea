@@ -4,13 +4,13 @@ import { type BtwSideSession, type BtwThreadMode, createBtwSideSession, formatBt
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
-import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
-import { renderDockHairline } from "../../core/tui/action-hint.js";
+import { type TuiMouseEventLike, type TuiMouseResultLike, isLeftClick } from "../../core/tui/action-hint.js";
 import { SessionModelRuntimeCache } from "../../core/subagent/usage-bridge.js";
 import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
 import { isSessionPlanReadonlyActive } from "../plan/plan-state.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import { type BtwDrawerSize, type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOverlay } from "./overlay.js";
+import { registerBtwToggleShortcuts, renderMinimizedBtwDockLines } from "./overlay-format.js";
 import { BtwSuggestionController } from "./suggestion.js";
 
 const BTW_DOCK_WIDGET_KEY = "tea-btw-dock";
@@ -27,7 +27,12 @@ interface UiWithDrawer {
   setWidget?: (
     key: string,
     content:
-      | ((tui: { requestRender(): void }, theme: BtwOverlayTheme) => { render(width: number): string[]; invalidate(): void; dispose?(): void })
+      | ((tui: { requestRender(): void }, theme: BtwOverlayTheme) => {
+          render(width: number): string[];
+          invalidate(): void;
+          handleMouse?(event: TuiMouseEventLike): TuiMouseResultLike | undefined;
+          dispose?(): void;
+        })
       | undefined,
     options?: { placement?: "aboveEditor" | "belowEditor" },
   ) => void;
@@ -46,6 +51,8 @@ interface PendingSessionEntry {
 }
 
 interface BtwController {
+  readonly pi: ExtensionAPI;
+  readonly env: NodeJS.ProcessEnv;
   session: BtwSideSession | null;
   pendingSession: PendingSessionEntry | null;
   pendingQuestion: Promise<BtwSideSession> | null;
@@ -67,22 +74,6 @@ function resolveMetaLabel(ctrl: BtwController, pi: ExtensionAPI): string {
   const modelId = ctrl.session ? ctrl.session.modelId : ctrl.activeCtx?.model?.id;
   const level = ctrl.session?.thinkingLevel ?? pi.getThinkingLevel?.();
   return [modelId, level && level !== "off" ? level : undefined].filter(Boolean).join(" · ");
-}
-
-function renderMinimizedDockLines(ctrl: BtwController, width: number, theme: BtwOverlayTheme): string[] {
-  const safeWidth = Math.max(1, Math.floor(width));
-  const modeLabel = ctrl.activeMode === "readonly" ? "BTW · read-only" : ctrl.activeMode === "tangent" ? "BTW · tangent" : "BTW";
-  const turns = ctrl.session?.getExchanges().length ?? 0;
-  const status = isBtwBusy(ctrl)
-    ? "working..."
-    : turns > 0
-      ? `${turns} ${turns === 1 ? "turn" : "turns"}`
-      : ctrl.overlay?.hasDraft()
-        ? "draft"
-        : "paused";
-  const left = ` ${theme.fg("accent", "▸")} ${theme.bold(theme.fg("accent", modeLabel))}  ${theme.fg("dim", status)}`;
-  const hint = theme.fg("dim", "Ctrl+` open · /btw clear ");
-  return [alignRowWithDroppableHint(left, hint, safeWidth), renderDockHairline(safeWidth, theme)];
 }
 
 function clearMinimizedDockWidget(ctrl: BtwController): void {
@@ -114,7 +105,24 @@ function syncMinimizedDockWidget(ctrl: BtwController): void {
     (tui, theme) => {
       ctrl.dockWidgetRender = () => tui.requestRender();
       return {
-        render: (width: number) => renderMinimizedDockLines(ctrl, width, theme),
+        render: (width: number) =>
+          renderMinimizedBtwDockLines(
+            {
+              activeMode: ctrl.activeMode,
+              busy: isBtwBusy(ctrl),
+              turns: ctrl.session?.getExchanges().length ?? 0,
+              hasDraft: Boolean(ctrl.overlay?.hasDraft()),
+            },
+            width,
+            theme,
+          ),
+        handleMouse: (event: TuiMouseEventLike) => {
+          if (!isLeftClick(event) || event.y !== 0 || ctrl.mounted || ctrl.openingDrawer) return undefined;
+          const liveCtx = ctrl.activeCtx;
+          if (!liveCtx) return undefined;
+          ensureDrawerOpen(ctrl, ctrl.pi, liveCtx, ctrl.env, ctrl.activeMode);
+          return { handled: true };
+        },
         invalidate() {},
         dispose: () => {
           ctrl.dockWidgetRender = null;
@@ -550,6 +558,8 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
     ctrl.overlay?.refreshSuggestion();
   });
   const ctrl: BtwController = {
+    pi,
+    env,
     session: null,
     pendingSession: null,
     pendingQuestion: null,
@@ -579,20 +589,9 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
   pi.on("session_shutdown", () => disposeAll(ctrl));
 
   registerBtwSlashCommands(pi, ctrl, env);
-
-  if (typeof pi.registerShortcut === "function") {
-    const toggleDrawer = (ctx: ExtensionContext) => {
-      ctrl.activeCtx = ctx;
-      if (ctrl.mounted) closeDrawer(ctrl, true);
-      else ensureDrawerOpen(ctrl, pi, ctx, env, ctrl.activeMode);
-    };
-    pi.registerShortcut("ctrl+`", {
-      description: "Toggle BTW bottom console drawer",
-      handler: toggleDrawer,
-    });
-    pi.registerShortcut("alt+/", {
-      description: "Toggle BTW bottom console drawer (alias)",
-      handler: toggleDrawer,
-    });
-  }
+  registerBtwToggleShortcuts(pi, (ctx) => {
+    ctrl.activeCtx = ctx;
+    if (ctrl.mounted) closeDrawer(ctrl, true);
+    else ensureDrawerOpen(ctrl, pi, ctx, env, ctrl.activeMode);
+  });
 }

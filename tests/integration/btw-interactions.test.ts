@@ -757,3 +757,109 @@ it("caches rendered TeaBtwOverlay blocks across typing/scrolling and invalidates
   view.clearTranscript();
   expect(view.render(80).join("\n")).not.toContain("First settled paragraph.");
 });
+
+it("registers Ctrl+\\ as primary /btw toggle, opens from minimized dock click, and handles header control clicks", () => {
+  const shortcuts = new Map<string, { handler: (ctx: unknown) => void }>();
+  const widgets = new Map<string, { render(w: number): string[]; handleMouse?(e: unknown): unknown }>();
+  let mountedOverlay: TeaBtwOverlay | null = null;
+  let closeMounted: (() => void) | null = null;
+
+  const pi = {
+    on: () => {},
+    registerCommand: () => {},
+    registerShortcut: (key: string, spec: { handler: (ctx: unknown) => void }) => {
+      shortcuts.set(key, spec);
+    },
+    getThinkingLevel: () => "medium",
+  } as unknown as ExtensionAPI;
+
+  const ctx = {
+    cwd: "/repo",
+    mode: "tui",
+    hasUI: true,
+    model: { id: "gpt-5" },
+    sessionManager: { getBranch: () => [], getEntries: () => [] },
+    ui: {
+      notify: () => {},
+      setWidget: (key: string, factory: unknown) => {
+        if (!factory) { widgets.delete(key); return; }
+        widgets.set(
+          key,
+          (factory as (tui: { requestRender(): void }, theme: BtwOverlayTheme) => { render(w: number): string[]; handleMouse?(e: unknown): unknown })(
+            { requestRender: () => {} },
+            { fg: (_c, t) => t, bold: (t) => t },
+          ),
+        );
+      },
+      custom: (factory: (tui: unknown, theme: BtwOverlayTheme, kb: unknown, done: () => void) => TeaBtwOverlay) =>
+        new Promise<void>((resolve) => {
+          closeMounted = () => { mountedOverlay = null; resolve(); };
+          mountedOverlay = factory(
+            { requestRender: () => {}, terminal: { rows: 30 } },
+            { fg: (_c, t) => t, bold: (t) => t },
+            {},
+            closeMounted,
+          );
+        }),
+    },
+  } as unknown as ExtensionContext;
+
+  const dir = mkdtempSync(join(tmpdir(), "tea-btw-ctrlbs-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  registerBtwExtension(pi, { ...process.env, TEA_HOME: dir });
+  expect(shortcuts.has("ctrl+\\")).toBe(true);
+  expect(shortcuts.has("ctrl+`")).toBe(true);
+  expect(shortcuts.has("alt+/")).toBe(true);
+
+  // Open via primary Ctrl+\ shortcut
+  shortcuts.get("ctrl+\\")!.handler(ctx);
+  expect(mountedOverlay).not.toBeNull();
+  const rendered = mountedOverlay!.render(90);
+  expect(rendered[1]).toContain("Ctrl+\\ main");
+  expect(rendered[1]).toContain("Shift+Tab tall");
+
+  // Click Shift+Tab tall in header (row 1) -> switches to compact label
+  const sizeX = rendered[1]!.indexOf("Shift+Tab");
+  expect(sizeX).toBeGreaterThan(0);
+  expect(mountedOverlay!.handleMouse({ type: "click", button: "left", x: sizeX + 2, y: 1 })).toEqual({ handled: true });
+  expect(mountedOverlay!.render(90)[1]).toContain("Shift+Tab compact");
+
+  // Click Ctrl+\ main in header (row 1) -> minimizes to dock showing Ctrl+\ open
+  const mainX = rendered[1]!.indexOf("Ctrl+\\ main");
+  expect(mainX).toBeGreaterThan(0);
+  expect(mountedOverlay!.handleMouse({ type: "click", button: "left", x: mainX + 2, y: 1 })).toEqual({ handled: true });
+  expect(mountedOverlay).toBeNull();
+  const dock = widgets.get("tea-btw-dock");
+  expect(dock).toBeDefined();
+  expect(dock!.render(80)[0]).toContain("Ctrl+\\ open");
+
+  // Left-click minimized dock row 0 -> re-opens drawer
+  expect(dock!.handleMouse?.({ type: "click", button: "left", x: 4, y: 0 })).toEqual({ handled: true });
+  expect(mountedOverlay).not.toBeNull();
+
+  // Ctrl+\ raw ASCII 0x1c inside drawer minimizes it again
+  mountedOverlay!.handleInput("\x1c");
+  expect(mountedOverlay).toBeNull();
+
+  // Ultra-short dialogHeight=1 clears headerHits so clicking row 1 does not trigger ghost header actions
+  let unfocusCount = 0;
+  const tiny = new TeaBtwOverlay(
+    { requestRender: () => {}, terminal: { rows: 2 } },
+    { fg: (_c, t) => t, bold: (t) => t },
+    "contextual",
+    {
+      onSubmit: () => {},
+      onAbortOrClose: () => {},
+      onUnfocus: () => { unfocusCount += 1; },
+      onToggleSize: () => {},
+      getSizeMode: () => "compact",
+      getMetaLabel: () => "",
+      isBusy: () => false,
+    },
+  );
+  // First render taller via bigger rows? Simulate directly at 1-row dialog height:
+  expect(tiny.render(80)).toHaveLength(1);
+  expect(tiny.handleMouse({ type: "click", button: "left", x: 60, y: 1 })).toBeUndefined();
+  expect(unfocusCount).toBe(0);
+  tiny.dispose();
+});

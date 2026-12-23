@@ -6,9 +6,16 @@ import { exportPlanArtifactAtomic } from "../../core/config/plan-store.js";
 import { findProtectedPathHitForFile, formatProtectedPathBlockReason } from "../../core/protected-paths.js";
 import { evaluateWorkflowStateGuard } from "../../core/workflow/run-guard.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
-import { resolvePositiveTerminalRows } from "../../core/tui/action-hint.js";
+import {
+  type TuiMouseEventLike,
+  type TuiMouseResultLike,
+  findMouseHit,
+  isLeftClick,
+  resolvePositiveTerminalRows,
+} from "../../core/tui/action-hint.js";
 import {
   type PlanPanelAction,
+  type PlanPanelHitMap,
   type PlanPanelInput,
   PlanReviewPanelState,
   renderPlanReviewPanel,
@@ -28,6 +35,7 @@ export class TeaPlanReviewPanel {
   private readonly tui: PlanPanelTui;
   private readonly theme: FooterThemeAdapter;
   private readonly onDone: (action: PlanPanelAction) => void;
+  private lastHitMap: PlanPanelHitMap | null = null;
   private closed = false;
 
   constructor(
@@ -52,16 +60,31 @@ export class TeaPlanReviewPanel {
     this.tui.requestRender();
   }
 
-  handleMouse(event: { type?: string; wheelDelta?: number }): { handled: boolean } | undefined {
-    if (this.closed || event.type !== "wheel" || !event.wheelDelta) return undefined;
-    this.state.scrollByDelta(event.wheelDelta);
-    this.tui.requestRender();
-    return { handled: true };
+  handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
+    if (this.closed) return undefined;
+    if (event.type === "wheel" && event.wheelDelta) {
+      this.state.scrollByDelta(event.wheelDelta);
+      this.tui.requestRender();
+      return { handled: true };
+    }
+    if (isLeftClick(event) && this.lastHitMap?.canResize) {
+      const hitHeader = this.lastHitMap.headerRow >= 0 && event.y === this.lastHitMap.headerRow;
+      const hitToggle = findMouseHit(this.lastHitMap.sizeToggleHits, event.x, event.y) === "Shift+Tab";
+      if (hitHeader || hitToggle) {
+        this.state.toggleSizeMode();
+        this.tui.requestRender();
+        return { handled: true };
+      }
+    }
+    return undefined;
   }
 
   render(width: number): string[] {
     const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
-    return renderPlanReviewPanel(this.state, width, this.theme, { terminalRows });
+    return renderPlanReviewPanel(this.state, width, this.theme, {
+      terminalRows,
+      onHitMap: (map) => { this.lastHitMap = map; },
+    });
   }
 
   invalidate(): void {

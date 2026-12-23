@@ -1,6 +1,7 @@
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { SubagentCapability, SubagentEffort } from "../config-schema.js";
 import type { SubagentRunHistoryEntry, SubagentStepRecord, SubagentUsageTotals } from "../subagent-activity.js";
+import { resolveListNavigationIndex } from "../tui/action-hint.js";
 
 export type SubagentDashboardTab = "runs" | "agents" | "settings";
 
@@ -92,6 +93,7 @@ export class SubagentDashboardState {
   private detailScroll = 0;
   private detailMaxScroll = 0;
   private detailViewportRows = 14;
+  private listViewportRows = 8;
   private followTail = false;
   private detailCache: { rowItem: unknown; bodyWidth: number; theme: unknown; lines: string[] } | null = null;
 
@@ -169,6 +171,57 @@ export class SubagentDashboardState {
     else if (this.agentIndex >= this.data.agents.length) this.agentIndex = this.data.agents.length - 1;
   }
 
+  setListViewportRows(viewportRows: number): void {
+    if (Number.isFinite(viewportRows) && viewportRows > 0) this.listViewportRows = Math.floor(viewportRows);
+  }
+
+  selectTab(tab: SubagentDashboardTab): boolean {
+    if (this.view !== "list" || this.tab === tab) return false;
+    this.tab = tab;
+    return true;
+  }
+
+  scrollListByDelta(delta: number): boolean {
+    if (this.view !== "list" || delta === 0) return false;
+    const step = delta > 0 ? 1 : -1;
+    if (this.tab === "runs") {
+      const total = this.buildRunRows().length;
+      if (total === 0) return false;
+      const next = Math.max(0, Math.min(total - 1, this.runIndex + step));
+      this.runIndex = next;
+      return true;
+    }
+    if (this.tab === "agents") {
+      const total = this.data.agents.length;
+      if (total === 0) return false;
+      const next = Math.max(0, Math.min(total - 1, this.agentIndex + step));
+      this.agentIndex = next;
+      return true;
+    }
+    return false;
+  }
+
+  openRunDetailAt(index: number): boolean {
+    const rows = this.buildRunRows();
+    if (this.view !== "list" || this.tab !== "runs" || index < 0 || index >= rows.length) return false;
+    this.runIndex = index;
+    this.detailScroll = 0;
+    this.followTail = true;
+    this.view = "detail";
+    return true;
+  }
+
+  clickAgentAt(index: number): SubagentDashboardAction | null {
+    const agents = this.data.agents;
+    if (this.view !== "list" || this.tab !== "agents" || index < 0 || index >= agents.length) return null;
+    if (this.agentIndex !== index) {
+      this.agentIndex = index;
+      return null;
+    }
+    const current = agents[index]!;
+    return { kind: "prefill_launch", agentName: current.isDefault ? undefined : current.name };
+  }
+
   setDetailMaxScroll(maxScroll: number, viewportRows?: number): void {
     this.detailMaxScroll = Math.max(0, maxScroll);
     if (viewportRows !== undefined && viewportRows > 0) this.detailViewportRows = Math.floor(viewportRows);
@@ -227,12 +280,9 @@ export class SubagentDashboardState {
   private handleRunsInput(data: string): SubagentDashboardAction | null {
     const rows = this.buildRunRows();
     if (rows.length === 0) return null;
-    if (matchesKey(data, "up") || data === "k") {
-      this.runIndex = (this.runIndex - 1 + rows.length) % rows.length;
-      return null;
-    }
-    if (matchesKey(data, "down") || data === "j") {
-      this.runIndex = (this.runIndex + 1) % rows.length;
+    const navIdx = resolveListNavigationIndex(data, this.runIndex, rows.length, Math.max(1, this.listViewportRows - 1));
+    if (navIdx !== undefined) {
+      this.runIndex = navIdx;
       return null;
     }
     const current = rows[this.runIndex];
@@ -311,12 +361,9 @@ export class SubagentDashboardState {
   private handleAgentsInput(data: string): SubagentDashboardAction | null {
     const agents = this.data.agents;
     if (agents.length === 0) return null;
-    if (matchesKey(data, "up") || data === "k") {
-      this.agentIndex = (this.agentIndex - 1 + agents.length) % agents.length;
-      return null;
-    }
-    if (matchesKey(data, "down") || data === "j") {
-      this.agentIndex = (this.agentIndex + 1) % agents.length;
+    const navIdx = resolveListNavigationIndex(data, this.agentIndex, agents.length, Math.max(1, Math.floor(this.listViewportRows / 2)));
+    if (navIdx !== undefined) {
+      this.agentIndex = navIdx;
       return null;
     }
     const current = agents[this.agentIndex];

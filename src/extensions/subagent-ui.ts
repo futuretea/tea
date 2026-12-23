@@ -29,6 +29,10 @@ import {
   renderSubagentCallLines,
   renderSubagentResultLines,
 } from "../core/subagent-render.js";
+import {
+  type TuiMouseEventLike,
+  isLeftClick,
+} from "../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../core/tui-footer.js";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
 import {
@@ -92,6 +96,36 @@ export function resolveResumeTarget(
   return { ok: true, entry };
 }
 
+const subagentDockOpeners = new WeakMap<object, (ctx: ExtensionContext, runId?: string) => void>();
+
+export function registerSubagentWidgetOpener(
+  ctx: ExtensionContext,
+  opener: (ctx: ExtensionContext, runId?: string) => void,
+): void {
+  if (ctx.ui) subagentDockOpeners.set(ctx.ui as object, opener);
+}
+
+function handleActiveSubagentsDockMouse(
+  event: TuiMouseEventLike,
+  ui: object,
+  ctx: ExtensionContext,
+  entries: readonly ActiveSubagentWidgetEntry[],
+): { handled: boolean } | undefined {
+  if (!isLeftClick(event) || typeof event.y !== "number") return undefined;
+  const opener = subagentDockOpeners.get(ui);
+  if (!opener) return undefined;
+  const visibleCount = Math.min(entries.length, 3);
+  if (event.y >= 0 && event.y < visibleCount) {
+    opener(ctx, entries[event.y]?.dashboardRunId);
+    return { handled: true };
+  }
+  if (entries.length > 3 && event.y === visibleCount) {
+    opener(ctx, undefined);
+    return { handled: true };
+  }
+  return undefined;
+}
+
 export function syncActiveSubagentsWidget(
   ctx: ExtensionContext,
   activeRuns: ReadonlyMap<string, ActiveSubagentWidgetEntry>,
@@ -135,6 +169,7 @@ export function syncActiveSubagentsWidget(
       timer.unref?.();
       return {
         render: (w: number) => renderActiveSubagentsWidgetLines(handle.entries, w, theme),
+        handleMouse: (event: TuiMouseEventLike) => handleActiveSubagentsDockMouse(event, ui, ctx, handle.entries),
         invalidate() {},
         dispose() {
           disposed = true;
@@ -427,7 +462,12 @@ export function renderSubagentResultComponent(
     (w) =>
       renderSubagentResultLines(
         result,
-        { ...options, padX: ctx.outputPad ?? 1, runningFilled: blink?.isFilled() ?? false, ...(expandHint ? { expandHint } : {}) },
+        {
+          ...options,
+          padX: ctx.outputPad ?? 1,
+          runningFilled: blink?.isFilled() ?? false,
+          ...(expandHint ? { expandHint } : {}),
+        },
         w,
         theme as FooterThemeAdapter,
       ),
@@ -470,7 +510,12 @@ export function renderParallelResultComponent(
     (w) =>
       renderParallelResultLines(
         result,
-        { ...options, padX: ctx.outputPad ?? 1, runningFilled: blink?.isFilled() ?? false, ...(expandHint ? { expandHint } : {}) },
+        {
+          ...options,
+          padX: ctx.outputPad ?? 1,
+          runningFilled: blink?.isFilled() ?? false,
+          ...(expandHint ? { expandHint } : {}),
+        },
         w,
         theme as FooterThemeAdapter,
       ),

@@ -264,6 +264,13 @@ export class GroupedModelPickerState {
     }
   }
 
+  activateRow(rowIndex: number): ModelPickerAction | null {
+    const row = this.rows[rowIndex];
+    if (!row || row.kind === "group") return null;
+    this.selectedRowIndex = rowIndex;
+    return row.kind === "clear" ? { kind: "clear" } : { kind: "select", item: row.item };
+  }
+
   scrollByDelta(delta: number): void {
     if (this.selectedRowIndex < 0 || delta === 0) return;
     const step: -1 | 1 = delta > 0 ? 1 : -1;

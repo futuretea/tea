@@ -2,7 +2,8 @@ import { matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
 import {
   type ActionHintItem,
-  renderFittedActionHints,
+  type MouseHitBox,
+  renderFittedActionHintsWithHits,
   renderPanelBottomRule,
   renderPanelDivider,
   resolvePositiveTerminalRows,
@@ -12,8 +13,15 @@ import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } fro
 export type PlanPanelMode = "review" | "view";
 export type PlanPanelSizeMode = "expanded" | "compact";
 
+export interface PlanPanelHitMap {
+  readonly canResize: boolean;
+  readonly headerRow: number;
+  readonly sizeToggleHits: readonly MouseHitBox<string>[];
+}
+
 export interface PlanPanelRenderOptions {
   readonly terminalRows?: number;
+  readonly onHitMap?: (map: PlanPanelHitMap) => void;
 }
 
 export type PlanPanelAction =
@@ -208,7 +216,8 @@ function renderPlanFooterHintsLine(
   sizeToggleLabel: "compact" | "tall" | undefined,
   safeWidth: number,
   theme: FooterThemeAdapter,
-): string {
+  footerRow: number,
+): { readonly line: string; readonly hits: readonly MouseHitBox<string>[] } {
   const items: ActionHintItem[] = [
     ...(scrollable
       ? [{ key: "↑↓/PgUp/PgDn", compactKey: "↑↓", label: "scroll", priority: "optional" as const }]
@@ -223,7 +232,7 @@ function renderPlanFooterHintsLine(
     ...(sizeToggleLabel ? [{ key: "Shift+Tab", label: sizeToggleLabel, priority: "secondary" as const }] : []),
     { key: "Esc", label: "close", priority: "primary" },
   ];
-  return renderFittedActionHints(items, safeWidth, theme);
+  return renderFittedActionHintsWithHits(items, safeWidth, theme, footerRow);
 }
 
 function buildPlanHeaderTitle(
@@ -270,18 +279,20 @@ export function renderPlanReviewPanel(
   const visible = viewportRows > 0 ? allLines.slice(start, start + viewportRows) : [];
 
   const sizeToggleLabel = resolveSizeToggleLabel(layout, state.snapshot.sizeMode, allLines.length);
-  const hintsLine = renderPlanFooterHintsLine(
-    state.input.mode,
-    viewportRows > 0 && maxScroll > 0,
-    sizeToggleLabel,
-    safeWidth,
-    theme,
-  );
-  if (layout.compactChrome && layout.maxPanelRows <= 1) return [hintsLine];
+  const canResize = Boolean(sizeToggleLabel);
+  if (layout.compactChrome && layout.maxPanelRows <= 1) {
+    const hints = renderPlanFooterHintsLine(state.input.mode, viewportRows > 0 && maxScroll > 0, sizeToggleLabel, safeWidth, theme, 0);
+    options?.onHitMap?.({ canResize, headerRow: -1, sizeToggleHits: hints.hits });
+    return [hints.line];
+  }
 
   const header = renderPanelDivider(buildPlanHeaderTitle(state.input, start, viewportRows, allLines.length), safeWidth, theme);
   if (layout.compactChrome) {
-    return [header, ...visible.map((row) => clamp(`  ${row}`, safeWidth)), hintsLine];
+    const bodyLines = visible.map((row) => clamp(`  ${row}`, safeWidth));
+    const footerRow = 1 + bodyLines.length;
+    const hints = renderPlanFooterHintsLine(state.input.mode, viewportRows > 0 && maxScroll > 0, sizeToggleLabel, safeWidth, theme, footerRow);
+    options?.onHitMap?.({ canResize, headerRow: 0, sizeToggleHits: hints.hits });
+    return [header, ...bodyLines, hints.line];
   }
 
   const lines: string[] = [header];
@@ -290,7 +301,10 @@ export function renderPlanReviewPanel(
   }
   lines.push(clamp(`  ${theme.fg("dim", sanitizeInlineText(state.input.planPath))}`, safeWidth), "");
   for (const row of visible) lines.push(clamp(`  ${row}`, safeWidth));
-  lines.push("", hintsLine, renderPanelBottomRule(safeWidth, theme));
+  lines.push("");
+  const hints = renderPlanFooterHintsLine(state.input.mode, viewportRows > 0 && maxScroll > 0, sizeToggleLabel, safeWidth, theme, lines.length);
+  options?.onHitMap?.({ canResize, headerRow: 0, sizeToggleHits: hints.hits });
+  lines.push(hints.line, renderPanelBottomRule(safeWidth, theme));
   return lines;
 }
 

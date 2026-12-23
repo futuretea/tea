@@ -1,3 +1,4 @@
+import { matchesKey } from "@earendil-works/pi-tui";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 
 export interface ActionHintTheme {
@@ -66,6 +67,141 @@ function selectFittedActionHints(
 
   const primaryCompact = compactHintKeys(trimmed, true);
   return primaryCompact.length > 0 ? primaryCompact : items.slice(-1);
+}
+
+export interface TuiMouseEventLike {
+  readonly type?: string;
+  readonly button?: string;
+  readonly x?: number;
+  readonly y?: number;
+  readonly wheelDelta?: number;
+}
+
+export interface TuiMouseResultLike {
+  readonly handled?: boolean;
+  readonly render?: boolean;
+  readonly focus?: boolean;
+}
+
+export interface MouseHitBox<T> {
+  readonly row: number;
+  readonly startX: number;
+  readonly endX: number;
+  readonly value: T;
+}
+
+export function isLeftClick(event: TuiMouseEventLike): boolean {
+  return event.type === "click" && event.button === "left";
+}
+
+/**
+ * Shared vertical list navigation key handler (`↑↓`, `j`/`k`, `PgUp`/`PgDn`, `Home`/`End`, `g`/`G`).
+ * Returns the next item index if `data` matched a navigation key, otherwise `undefined`.
+ */
+export function resolveListNavigationIndex(
+  data: string,
+  currentIndex: number,
+  total: number,
+  pageStep: number,
+): number | undefined {
+  if (total <= 0) return undefined;
+  const step = Math.max(1, Math.floor(pageStep));
+  if (matchesKey(data, "up") || data === "k") return (currentIndex - 1 + total) % total;
+  if (matchesKey(data, "down") || data === "j") return (currentIndex + 1) % total;
+  if (matchesKey(data, "pageUp")) return Math.max(0, currentIndex - step);
+  if (matchesKey(data, "pageDown")) return Math.min(total - 1, currentIndex + step);
+  if (matchesKey(data, "home") || data === "g") return 0;
+  if (matchesKey(data, "end") || data === "G") return total - 1;
+  return undefined;
+}
+
+export function findMouseHit<T>(
+  hits: readonly MouseHitBox<T>[],
+  x: number | undefined,
+  y: number | undefined,
+): T | undefined {
+  if (typeof x !== "number" || typeof y !== "number") return undefined;
+  for (const hit of hits) {
+    if (hit.row === y && x >= hit.startX && x < hit.endX) return hit.value;
+  }
+  return undefined;
+}
+
+export interface ToggleableLinesComponentOptions {
+  readonly canToggle?: boolean;
+  readonly getCacheKey?: (expanded: boolean) => unknown;
+}
+
+export function makeToggleableLinesComponent(
+  initialExpanded: boolean,
+  build: (width: number, expanded: boolean) => string[],
+  options?: ToggleableLinesComponentOptions,
+): {
+  render(width: number): string[];
+  invalidate(): void;
+  handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined;
+} {
+  let localExpanded = initialExpanded;
+  let cachedWidth = -1;
+  let cachedExpanded = localExpanded;
+  let cachedKey: unknown;
+  let cachedLines: string[] | null = null;
+  const canToggle = options?.canToggle !== false;
+  return {
+    render(width: number): string[] {
+      const key = options?.getCacheKey ? options.getCacheKey(localExpanded) : undefined;
+      if (cachedLines && cachedWidth === width && cachedExpanded === localExpanded && cachedKey === key) {
+        return cachedLines;
+      }
+      cachedWidth = width;
+      cachedExpanded = localExpanded;
+      cachedKey = key;
+      cachedLines = build(width, localExpanded);
+      return cachedLines;
+    },
+    invalidate(): void {
+      cachedLines = null;
+    },
+    handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
+      if (!canToggle || !isLeftClick(event)) return undefined;
+      localExpanded = !localExpanded;
+      cachedLines = null;
+      return { handled: true, render: true };
+    },
+  };
+}
+
+/**
+ * Renders footer action hints fitted to `maxWidth` and returns exact clickable column
+ * hitboxes for each rendered item on `row`.
+ */
+export function renderFittedActionHintsWithHits(
+  items: readonly ActionHintItem[],
+  maxWidth: number,
+  theme: ActionHintTheme,
+  row = 0,
+  indent = "  ",
+): { readonly line: string; readonly hits: readonly MouseHitBox<string>[] } {
+  const safeWidth = clampSafeWidth(maxWidth);
+  if (safeWidth === 0 || items.length === 0) return { line: "", hits: [] };
+  const chosen = selectFittedActionHints(items, safeWidth, indent);
+  const hits: MouseHitBox<string>[] = [];
+  let cursorX = measureVisibleWidth(indent);
+  const sepW = measureVisibleWidth(" · ");
+  for (let i = 0; i < chosen.length; i += 1) {
+    if (i > 0) cursorX += sepW;
+    const item = chosen[i]!;
+    const itemW = measureVisibleWidth(item.label ? `${item.key} ${item.label}` : item.key);
+    const startX = cursorX;
+    const endX = Math.min(safeWidth, startX + itemW);
+    if (startX < safeWidth && endX > startX) {
+      hits.push({ row, startX, endX, value: item.key });
+    }
+    cursorX += itemW;
+  }
+  const rendered = `${indent}${formatActionHintItems(chosen, theme)}`;
+  const line = measureVisibleWidth(rendered) <= safeWidth ? rendered : truncateAnsiToWidth(rendered, safeWidth, "");
+  return { line, hits };
 }
 
 /**

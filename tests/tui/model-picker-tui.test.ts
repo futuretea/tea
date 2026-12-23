@@ -1100,4 +1100,28 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     expect(shortHeight).toBeLessThanOrEqual(12);
     expect(tallHeight).toBeGreaterThan(24);
   });
+
+  it("selects a model or clear-override row on left-click", async () => {
+    let chosen: unknown = null;
+    const ctx = {
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        custom: async (factory: Function) =>
+          await new Promise((resolve) => {
+            const comp = factory({ requestRender: () => {}, terminal: { rows: 30 } }, ANSI_THEME, {}, resolve) as {
+              render(width: number): string[];
+              handleMouse(event: unknown): unknown;
+            };
+            const lines = comp.render(80).map(stripAnsi);
+            const targetRow = lines.findIndex((l) => l.includes("claude-sonnet-4"));
+            expect(targetRow).toBeGreaterThan(0);
+            expect(comp.handleMouse({ type: "click", button: "left", x: 8, y: targetRow })).toEqual({ handled: true });
+          }),
+      },
+    } as unknown as ExtensionContext;
+
+    chosen = await openGroupedModelPicker({ ctx, title: "Select Model", models: SAMPLE_MODELS, allowClear: true });
+    expect(chosen).toMatchObject({ kind: "select", item: { ref: "anthropic/claude-sonnet-4" } });
+  });
 });

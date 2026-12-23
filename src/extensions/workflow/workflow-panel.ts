@@ -1,7 +1,16 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
 import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
-import { renderPanelBottomRule, renderPanelDivider, resolvePositiveTerminalRows } from "../../core/tui/action-hint.js";
+import {
+  type MouseHitBox,
+  type TuiMouseEventLike,
+  type TuiMouseResultLike,
+  findMouseHit,
+  isLeftClick,
+  renderPanelBottomRule,
+  renderPanelDivider,
+  resolvePositiveTerminalRows,
+} from "../../core/tui/action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
 import type { DiscoveredWorkflow } from "../../core/workflow/catalog.js";
 import {
@@ -125,6 +134,10 @@ export class WorkflowDashboardOverlay {
   private lastRunBodyHeight = 8;
   private lastPreviewMaxScroll = 0;
   private lastPreviewBodyHeight = 6;
+  private tabHits: readonly MouseHitBox<WorkflowPanelTab>[] = [];
+  private catalogRowMap: ReadonlyMap<number, number> = new Map();
+  private catalogStartRow = 3;
+  private catalogEndRow = 3;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private lastLiveFingerprint = "";
   private runLinesCache: { run: WorkflowRunSnapshot | null; width: number; theme: FooterThemeAdapter; lines: string[] } | null = null;
@@ -339,12 +352,39 @@ export class WorkflowDashboardOverlay {
     return false;
   }
 
-  handleMouse(event: { type?: string; wheelDelta?: number }): { handled: boolean } | undefined {
-    if (this.closed || event.type !== "wheel" || !event.wheelDelta) return undefined;
-    if (this.tab === "run") this.scrollRunBy(event.wheelDelta);
-    else this.scrollPreviewBy(event.wheelDelta);
+  private handleWheelMouse(wheelDelta: number, y: number | undefined): TuiMouseResultLike {
+    if (this.tab === "run") this.scrollRunBy(wheelDelta);
+    else if (typeof y === "number" && y >= this.catalogStartRow && y < this.catalogEndRow) {
+      this.moveCatalogCursor(wheelDelta > 0 ? 1 : -1);
+    } else {
+      this.scrollPreviewBy(wheelDelta);
+    }
     this.tui.requestRender();
     return { handled: true };
+  }
+
+  private handleClickMouse(x: number | undefined, y: number | undefined): TuiMouseResultLike | undefined {
+    const hitTab = findMouseHit(this.tabHits, x, y);
+    if (hitTab && hitTab !== this.tab) {
+      this.tab = hitTab;
+      this.tui.requestRender();
+      return { handled: true };
+    }
+    if (this.tab !== "catalog" || typeof y !== "number") return undefined;
+    const idx = this.catalogRowMap.get(y);
+    if (idx === undefined || idx < 0 || idx >= this.rows.length) return undefined;
+    if (this.selectedIndex !== idx) {
+      this.selectedIndex = idx;
+      this.refreshSelectedPreview();
+    }
+    this.tui.requestRender();
+    return { handled: true };
+  }
+
+  handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
+    if (this.closed) return undefined;
+    if (event.type === "wheel" && event.wheelDelta) return this.handleWheelMouse(event.wheelDelta, event.y);
+    return isLeftClick(event) ? this.handleClickMouse(event.x, event.y) : undefined;
   }
 
   handleInput(data: string): void {
@@ -390,8 +430,11 @@ export class WorkflowDashboardOverlay {
     return lines;
   }
 
-  private renderBodyLines(innerWidth: number, bodyHeight: number): string[] {
+  private renderBodyLines(innerWidth: number, bodyHeight: number, bodyStartRow: number): string[] {
     if (this.tab === "run") {
+      this.catalogRowMap = new Map();
+      this.catalogStartRow = bodyStartRow;
+      this.catalogEndRow = bodyStartRow;
       this.lastRunBodyHeight = Math.max(1, bodyHeight);
       const all = this.getRunTabLines(innerWidth);
       this.lastRunTotalLines = all.length;
@@ -407,7 +450,11 @@ export class WorkflowDashboardOverlay {
       maxListRows: listBudget,
       innerWidth,
       theme: this.theme,
+      baseRow: bodyStartRow,
+      onRowHits: (map) => { this.catalogRowMap = map; },
     });
+    this.catalogStartRow = bodyStartRow;
+    this.catalogEndRow = bodyStartRow + listLines.length;
     const rule = this.theme.fg("borderMuted", "─".repeat(innerWidth));
     const previewBudget = Math.max(1, bodyHeight - listLines.length - 1);
     this.lastPreviewBodyHeight = Math.max(1, previewBudget - 1);
@@ -438,23 +485,35 @@ export class WorkflowDashboardOverlay {
       resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows),
     );
 
-    const body = bodyHeight > 0 ? this.renderBodyLines(innerWidth, bodyHeight).map(clamp) : [];
+    const bodyStartRow = compactChrome ? 2 : 3;
+    const body = bodyHeight > 0 ? this.renderBodyLines(innerWidth, bodyHeight, bodyStartRow).map(clamp) : [];
+    if (bodyHeight === 0) {
+      this.catalogRowMap = new Map();
+      this.catalogStartRow = 0;
+      this.catalogEndRow = 0;
+    }
     const hasRunScroll = bodyHeight > 0 && this.lastRunMaxScroll > 0;
     const runScrollTag =
       this.tab === "run" && hasRunScroll
         ? `(${this.runScroll + 1}-${Math.min(this.lastRunTotalLines, this.runScroll + bodyHeight)}/${this.lastRunTotalLines})`
         : undefined;
     const topDivider = renderPanelDivider("Workflows", innerWidth, this.theme);
-    const header = clamp(
-      renderWorkflowPanelHeader({
-        tab: this.tab,
-        hasActiveRun: Boolean(this.activeRun),
-        catalogCount: this.rows.length,
-        runScrollTag,
-        width: innerWidth,
-        theme: this.theme,
-      }),
-    );
+    this.tabHits = [];
+    const header =
+      dialogHeight > 2
+        ? clamp(
+            renderWorkflowPanelHeader({
+              tab: this.tab,
+              hasActiveRun: Boolean(this.activeRun),
+              catalogCount: this.rows.length,
+              runScrollTag,
+              width: innerWidth,
+              theme: this.theme,
+              headerRow: 1,
+              onTabHits: (hits) => { this.tabHits = hits; },
+            }),
+          )
+        : "";
     const footer = clamp(
       renderWorkflowPanelFooter({
         tab: this.tab,

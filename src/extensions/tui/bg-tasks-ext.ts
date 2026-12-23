@@ -20,7 +20,6 @@ import {
 } from "../../core/tui/bg-process-manager.js";
 import {
   formatBgTaskSummaryLine,
-  renderActiveBgTasksWidgetLines,
   renderBgCallLines,
   renderBgResultLines,
 } from "../../core/tui/bg-tasks-panel.js";
@@ -29,7 +28,13 @@ import { resolveActivePlanGuardState } from "../plan/plan-state.js";
 import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
 import { createBgTaskWakeController, type BgTaskWakeController } from "./bg-task-wake.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
-import { type BgTasksPanelTui, TeaBgTasksPanel, openBgTasksPanel } from "./bg-tasks-panel-host.js";
+import {
+  type BgTasksPanelTui,
+  TeaBgTasksPanel,
+  createBgDockOpener,
+  createBgTasksDockWidget,
+  openBgTasksPanel,
+} from "./bg-tasks-panel-host.js";
 
 export { type BgTasksPanelTui, TeaBgTasksPanel };
 
@@ -141,6 +146,8 @@ function validateBgStartCommand(
   return { ok: true, cwd: targetCwd, mutated };
 }
 
+const bgDockOpeners = new WeakMap<BgProcessManager, (taskId?: string) => void>();
+
 function syncBgStatusBar(ctx: ExtensionContext | null, manager: BgProcessManager): void {
   if (!ctx) return;
   const ui = ctx.ui as {
@@ -151,7 +158,7 @@ function syncBgStatusBar(ctx: ExtensionContext | null, manager: BgProcessManager
         | ((
             tui: { requestRender?: () => void },
             theme: FooterThemeAdapter,
-          ) => { render(w: number): string[]; invalidate(): void; dispose?(): void })
+          ) => ReturnType<typeof createBgTasksDockWidget>)
         | undefined,
       options?: { placement?: "aboveEditor" | "belowEditor" },
     ) => void;
@@ -166,21 +173,14 @@ function syncBgStatusBar(ctx: ExtensionContext | null, manager: BgProcessManager
   }
   ui.setWidget(
     BG_TASKS_WIDGET_KEY,
-    (tui, theme) => {
-      let disposed = false;
-      const timer = setInterval(() => {
-        if (!disposed) tui?.requestRender?.();
-      }, BG_WIDGET_TICK_MS);
-      timer.unref?.();
-      return {
-        render: (w: number) => renderActiveBgTasksWidgetLines(runningTasks, w, theme),
-        invalidate() {},
-        dispose() {
-          disposed = true;
-          clearInterval(timer);
-        },
-      };
-    },
+    (tui, theme) =>
+      createBgTasksDockWidget({
+        runningTasks,
+        tui,
+        theme,
+        tickMs: BG_WIDGET_TICK_MS,
+        onOpenTask: bgDockOpeners.get(manager),
+      }),
     { placement: "belowEditor" },
   );
 }
@@ -495,6 +495,15 @@ function registerBgTaskTool(
   });
 }
 
+function clearBgUiOnShutdown(ctx: ExtensionContext): void {
+  const ui = ctx.ui as {
+    setStatus?: (key: string, text: string | undefined) => void;
+    setWidget?: (key: string, content: undefined) => void;
+  } | undefined;
+  ui?.setStatus?.(BG_TASKS_STATUS_KEY, undefined);
+  if (isInteractiveTuiMode(ctx)) ui?.setWidget?.(BG_TASKS_WIDGET_KEY, undefined);
+}
+
 export function registerBgTasksExtension(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv = process.env,
@@ -505,6 +514,11 @@ export function registerBgTasksExtension(
   let closeActivePanel: (() => void) | null = null;
   let sessionEpoch = 0;
   let unsubscribeManager: (() => void) | null = null;
+  bgDockOpeners.set(manager, createBgDockOpener({
+    manager, getCtx: () => activeCtx, hasActivePanel: () => closeActivePanel !== null,
+    syncStatus: (ctx) => syncBgStatusBar(ctx, manager), getEpoch: () => sessionEpoch,
+    setActiveCloser: (close) => { closeActivePanel = close; },
+  }));
 
   const activateCtx = (ctx: ExtensionContext) => {
     activeCtx = ctx;
@@ -535,17 +549,8 @@ export function registerBgTasksExtension(
     unsubscribeManager?.();
     unsubscribeManager = null;
     activeCtx = null;
-    const ui = ctx.ui as {
-      setStatus?: (key: string, text: string | undefined) => void;
-      setWidget?: (key: string, content: undefined) => void;
-    } | undefined;
-    ui?.setStatus?.(BG_TASKS_STATUS_KEY, undefined);
-    if (isInteractiveTuiMode(ctx)) {
-      ui?.setWidget?.(BG_TASKS_WIDGET_KEY, undefined);
-    }
-    if ((event as { reason?: unknown } | undefined)?.reason === "quit") {
-      manager.stopAll();
-    }
+    clearBgUiOnShutdown(ctx);
+    if ((event as { reason?: unknown } | undefined)?.reason === "quit") manager.stopAll();
   });
 
   const wake = createBgTaskWakeController(pi, manager);

@@ -804,4 +804,49 @@ describe("registerRewindExtension end-to-end command and checkpoint lifecycle", 
     expect(narrowList.at(-2) ?? "").toContain("Esc");
     expect(narrowList.at(-2) ?? "").toContain("cancel");
   });
+
+  it("supports PageDown/Home/End, action-phase 'b' back, wheel scrolling, and left-click checkpoint/action selection", () => {
+    const candidates: RewindCandidate[] = Array.from({ length: 12 }, (_, i) => ({
+      kind: "turn",
+      id: `u${i + 1}`,
+      userEntryId: `u${i + 1}`,
+      turnNumber: i + 1,
+      displayPrompt: `Checkpoint turn ${i + 1}`,
+      timestamp: Date.now() - i * 60_000,
+    }));
+    let outcome: unknown = null;
+    const panel = new TeaRewindPanel(
+      { candidates, readonlyActive: false, isGitRepo: true },
+      { requestRender: () => {}, terminal: { rows: 24 } },
+      ANSI_THEME,
+      (res) => { outcome = res; },
+    );
+
+    panel.render(80);
+    panel.handleInput("G");
+    expect(panel.state.snapshot.checkpointIndex).toBe(11);
+    panel.handleInput("g");
+    expect(panel.state.snapshot.checkpointIndex).toBe(0);
+    expect(panel.handleMouse({ type: "wheel", wheelDelta: 1 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.checkpointIndex).toBe(1);
+
+    // Click checkpoint #3 -> enters action phase
+    const listLines = panel.render(80);
+    const row3 = listLines.findIndex((l) => l.includes("Checkpoint turn 3"));
+    expect(row3).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "click", button: "left", x: 10, y: row3 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.phase).toBe("select_action");
+
+    // Press 'b' -> returns to checkpoint list
+    panel.handleInput("b");
+    expect(panel.state.snapshot.phase).toBe("select_checkpoint");
+
+    // Re-open checkpoint #3 and click "Restore conversation" -> confirms selection
+    expect(panel.handleMouse({ type: "click", button: "left", x: 10, y: row3 })).toEqual({ handled: true });
+    const actionLines = panel.render(80);
+    const convRow = actionLines.findIndex((l) => l.includes("Restore conversation"));
+    expect(convRow).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "click", button: "left", x: 10, y: convRow })).toEqual({ handled: true });
+    expect(outcome).toMatchObject({ kind: "selected", action: "restore_conversation" });
+  });
 });

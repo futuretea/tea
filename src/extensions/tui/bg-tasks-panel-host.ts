@@ -1,11 +1,18 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
-import { resolvePositiveTerminalRows } from "../../core/tui/action-hint.js";
+import {
+  type TuiMouseEventLike,
+  type TuiMouseResultLike,
+  isLeftClick,
+  resolvePositiveTerminalRows,
+} from "../../core/tui/action-hint.js";
 import type { BgProcessManager, BgTaskRecord } from "../../core/tui/bg-process-manager.js";
 import {
   type BgTasksPanelAction,
+  type BgTasksPanelHitMap,
   BgTasksPanelState,
   formatBgTaskSummaryLine,
+  renderActiveBgTasksWidgetLines,
   renderBgTasksPanel,
 } from "../../core/tui/bg-tasks-panel.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
@@ -28,6 +35,7 @@ export class TeaBgTasksPanel {
   private readonly onLiveAction: (action: BgTasksPanelAction) => void;
   private readonly onClose: (action: BgTasksPanelAction) => void;
   private closed = false;
+  private lastHitMap: BgTasksPanelHitMap | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(params: {
@@ -69,17 +77,30 @@ export class TeaBgTasksPanel {
     this.closeWith(action);
   }
 
-  handleMouse(event: { type?: string; wheelDelta?: number }): { handled: boolean } | undefined {
-    if (this.closed || event.type !== "wheel" || !event.wheelDelta) return undefined;
-    if (this.state.snapshot.view !== "logs") return undefined;
-    this.state.scrollLogsByDelta(event.wheelDelta);
-    this.tui.requestRender();
-    return { handled: true };
+  handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
+    if (this.closed) return undefined;
+    if (event.type === "wheel" && event.wheelDelta) {
+      if (this.state.snapshot.view === "logs") this.state.scrollLogsByDelta(event.wheelDelta);
+      else this.state.scrollListByDelta(event.wheelDelta);
+      this.tui.requestRender();
+      return { handled: true };
+    }
+    if (isLeftClick(event) && this.state.snapshot.view === "list" && typeof event.y === "number") {
+      const idx = this.lastHitMap?.taskRowMap.get(event.y);
+      if (idx !== undefined && this.state.openTaskLogsAt(idx)) {
+        this.tui.requestRender();
+        return { handled: true };
+      }
+    }
+    return undefined;
   }
 
   render(width: number): string[] {
     const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
-    return renderBgTasksPanel(this.state, this.getTaskLogs, width, this.theme, undefined, { terminalRows });
+    return renderBgTasksPanel(this.state, this.getTaskLogs, width, this.theme, undefined, {
+      terminalRows,
+      onHitMap: (map) => { this.lastHitMap = map; },
+    });
   }
 
   invalidate(): void {
@@ -118,6 +139,70 @@ export class TeaBgTasksPanel {
     this.dispose();
     this.onClose(action);
   }
+}
+
+export function createBgDockOpener(params: {
+  readonly manager: BgProcessManager;
+  readonly getCtx: () => ExtensionContext | null;
+  readonly hasActivePanel: () => boolean;
+  readonly syncStatus: (ctx: ExtensionContext) => void;
+  readonly getEpoch: () => number;
+  readonly setActiveCloser: (close: (() => void) | null) => void;
+}): (taskId?: string) => void {
+  return (taskId?: string) => {
+    const ctx = params.getCtx();
+    if (!ctx || params.hasActivePanel()) return;
+    void openBgTasksPanel({
+      ctx,
+      manager: params.manager,
+      syncStatus: () => params.syncStatus(ctx),
+      initialLogTaskId: taskId,
+      getEpoch: params.getEpoch,
+      setActiveCloser: params.setActiveCloser,
+    });
+  };
+}
+
+export function createBgTasksDockWidget(params: {
+  readonly runningTasks: readonly BgTaskRecord[];
+  readonly tui: { requestRender?: () => void };
+  readonly theme: FooterThemeAdapter;
+  readonly tickMs: number;
+  readonly onOpenTask?: (taskId?: string) => void;
+}): {
+  render(width: number): string[];
+  invalidate(): void;
+  handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined;
+  dispose(): void;
+} {
+  const { runningTasks, tui, theme, tickMs, onOpenTask } = params;
+  let disposed = false;
+  const timer = setInterval(() => {
+    if (!disposed) tui?.requestRender?.();
+  }, tickMs);
+  timer.unref?.();
+  return {
+    render: (w: number) => renderActiveBgTasksWidgetLines(runningTasks, w, theme),
+    invalidate() {},
+    handleMouse: (event: TuiMouseEventLike) => {
+      if (!onOpenTask || !isLeftClick(event) || typeof event.y !== "number") return undefined;
+      const visibleCount = Math.min(runningTasks.length, 3);
+      const overflowRow = runningTasks.length > 3 ? visibleCount : -1;
+      if (event.y >= 0 && event.y < visibleCount) {
+        onOpenTask(runningTasks[event.y]?.id);
+        return { handled: true };
+      }
+      if (event.y === overflowRow) {
+        onOpenTask(undefined);
+        return { handled: true };
+      }
+      return undefined;
+    },
+    dispose() {
+      disposed = true;
+      clearInterval(timer);
+    },
+  };
 }
 
 export async function openBgTasksPanel(params: {

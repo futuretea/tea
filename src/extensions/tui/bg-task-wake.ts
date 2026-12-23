@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { BgProcessManager, BgTaskEvent, BgTaskRecord } from "../../core/tui/bg-process-manager.js";
 import { formatBgTaskSummaryLine, renderBgResultLines } from "../../core/tui/bg-tasks-panel.js";
-import { makeCachedLinesComponent } from "../../core/subagent-render.js";
+import { makeToggleableLinesComponent } from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 
 export const BG_TASK_WAKE_MESSAGE_TYPE = "tea-bg-task-exit";
@@ -28,9 +28,9 @@ function registerBgTaskWakeRenderer(pi: ExtensionAPI): void {
   pi.registerMessageRenderer(BG_TASK_WAKE_MESSAGE_TYPE, (message, options, theme) => {
     const contentText = typeof message.content === "string" ? message.content : "";
     const status = (message.details as { status?: unknown } | undefined)?.status;
-    return makeCachedLinesComponent((width) =>
+    return makeToggleableLinesComponent(Boolean(options?.expanded), (width, isExpanded) =>
       renderBgResultLines(contentText, width, theme as FooterThemeAdapter, {
-        expanded: Boolean(options?.expanded),
+        expanded: isExpanded,
         isError: status === "failed",
         padX: 1,
       }),

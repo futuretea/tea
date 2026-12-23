@@ -50,6 +50,7 @@ export interface SubagentRenderOptions {
 
 export interface ActiveSubagentWidgetEntry {
   id: string;
+  dashboardRunId?: string;
   role: string;
   model?: string;
   detail?: string;

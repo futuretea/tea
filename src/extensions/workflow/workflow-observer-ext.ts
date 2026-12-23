@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { makeCachedLinesComponent } from "../../core/subagent-render.js";
+import { type TuiMouseEventLike, isLeftClick } from "../../core/tui/action-hint.js";
 import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { formatWorkflowFooterBadge, renderWorkflowActiveWidgetLines } from "../../core/workflow/run-render.js";
@@ -33,6 +34,8 @@ interface WorkflowObserverState {
   lastObservedBashKey: string | null;
   lastSyncedUi: unknown;
   lastSyncedSnapshot: WorkflowRunSnapshot | null;
+  openingDashboard?: boolean;
+  onActivate?: (ctx: ExtensionContext) => void;
 }
 
 function isTeaWorkflowEnabled(cwd: string, env: NodeJS.ProcessEnv): boolean {
@@ -80,7 +83,23 @@ function syncWorkflowUi(
   }
   ui.setWidget(
     WORKFLOW_WIDGET_KEY,
-    (_tui, theme) => makeCachedLinesComponent((w) => renderWorkflowActiveWidgetLines(snapshot, w, theme)),
+    (_tui, theme) => {
+      let lastLineCount = 1;
+      const comp = makeCachedLinesComponent((w) => {
+        const lines = renderWorkflowActiveWidgetLines(snapshot, w, theme);
+        lastLineCount = lines.length;
+        return lines;
+      });
+      return {
+        ...comp,
+        handleMouse: (event: TuiMouseEventLike) => {
+          if (!state?.onActivate || !isLeftClick(event) || typeof event.y !== "number") return undefined;
+          if (event.y < 0 || event.y >= lastLineCount) return undefined;
+          state.onActivate(ctx);
+          return { handled: true };
+        },
+      };
+    },
     { placement: "aboveEditor" },
   );
 }
@@ -277,6 +296,26 @@ function handleObserverToolResult(
   if (state.trackedPath) refreshTrackedSnapshot(ctx, state, { notifyOnTerminalTransition: true });
 }
 
+async function dispatchGuardedWorkflowCommand(
+  pi: ExtensionAPI,
+  args: string,
+  ctx: ExtensionContext,
+  state: WorkflowObserverState,
+  controller: WorkflowObserverController,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  const isDashboardLaunch = !args.trim();
+  if (isDashboardLaunch) {
+    if (state.openingDashboard) return;
+    state.openingDashboard = true;
+  }
+  try {
+    await dispatchWorkflowSlashCommand(pi, args, ctx, controller, env);
+  } finally {
+    if (isDashboardLaunch) state.openingDashboard = false;
+  }
+}
+
 export function registerWorkflowObserverExtension(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv = process.env,
@@ -289,10 +328,15 @@ export function registerWorkflowObserverExtension(
     lastObservedBashKey: null,
     lastSyncedUi: null,
     lastSyncedSnapshot: null,
+    openingDashboard: false,
   };
   let lastCwd: string | null = null;
   const completionCache = { cwd: "", atMs: 0, entries: [] as never[] };
   const controller = createObserverController(pi, state, env);
+  state.onActivate = (ctx: ExtensionContext) => {
+    lastCwd = ctx.cwd;
+    void dispatchGuardedWorkflowCommand(pi, "", ctx, state, controller, env);
+  };
   const tools = registerWorkflowTools(pi, controller, env, undefined, foregroundTracker);
 
   pi.on("session_start", (_event, ctx) => {
@@ -328,7 +372,7 @@ export function registerWorkflowObserverExtension(
 
   const commandHandler = async (args: string, ctx: ExtensionContext) => {
     lastCwd = ctx.cwd;
-    await dispatchWorkflowSlashCommand(pi, args, ctx, controller, env);
+    await dispatchGuardedWorkflowCommand(pi, args, ctx, state, controller, env);
   };
   const completeArgs = (prefix: string) => {
     const cwd = lastCwd ?? process.cwd();

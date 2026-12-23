@@ -1,5 +1,6 @@
 import { matchesKey } from "@earendil-works/pi-tui";
 import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
+import { resolveListNavigationIndex } from "../tui/action-hint.js";
 import type { AskUserAnswer, AskUserPanelOutcome } from "./format.js";
 import {
   ASK_USER_MAX_TEXT_LENGTH,
@@ -212,17 +213,46 @@ export class AskUserPanelState {
     this.textCursorPos = (this.textDraftByStep[this.stepIndex] ?? "").length;
   }
 
+  selectStep(index: number): boolean {
+    if (this.finished || this.confirmCancel) return false;
+    if (index < 0 || index >= this.request.questions.length || index === this.stepIndex) return false;
+    this.stepIndex = index;
+    this.mode = "options";
+    this.restoreStepCursor();
+    return true;
+  }
+
+  scrollOptionsByDelta(delta: number): boolean {
+    if (this.finished || this.confirmCancel || this.mode !== "options" || delta === 0) return false;
+    const choiceCount = this.currentQuestion.options.length + 1;
+    const prev = this.cursorByStep[this.stepIndex] ?? 0;
+    const next = Math.max(0, Math.min(choiceCount - 1, prev + (delta > 0 ? 1 : -1)));
+    this.cursorByStep[this.stepIndex] = next;
+    return next !== prev;
+  }
+
+  activateOptionAt(optionIndex: number): AskUserPanelOutcome | null {
+    if (this.finished || this.confirmCancel || this.mode !== "options") return null;
+    const q = this.currentQuestion;
+    if (optionIndex < 0 || optionIndex > q.options.length) return null;
+    this.cursorByStep[this.stepIndex] = optionIndex;
+    if (optionIndex === q.options.length) {
+      this.openTextMode();
+      return null;
+    }
+    if (q.selectionMode === "multiple") {
+      this.toggleMultiIndex(this.multiByStep[this.stepIndex]!, optionIndex);
+      return null;
+    }
+    return this.commitAnswer([optionIndex], undefined);
+  }
+
   private moveOptionCursor(data: string, choiceCount: number): boolean {
     const cursor = this.cursorByStep[this.stepIndex] ?? 0;
-    if (matchesKey(data, "up") || data === "k") {
-      this.cursorByStep[this.stepIndex] = (cursor - 1 + choiceCount) % choiceCount;
-      return true;
-    }
-    if (matchesKey(data, "down") || data === "j") {
-      this.cursorByStep[this.stepIndex] = (cursor + 1) % choiceCount;
-      return true;
-    }
-    return false;
+    const next = resolveListNavigationIndex(data, cursor, choiceCount, Math.max(1, choiceCount - 1));
+    if (next === undefined) return false;
+    this.cursorByStep[this.stepIndex] = next;
+    return true;
   }
 
   private handleSingleOptionInput(data: string): AskUserPanelOutcome | null {

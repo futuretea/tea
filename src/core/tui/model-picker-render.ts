@@ -12,8 +12,13 @@ import type { GroupedModelPickerState, ModelPickerRow } from "./model-picker-sta
 
 const MAX_PICKER_ROWS = 12;
 
+export interface ModelPickerHitMap {
+  readonly rowMap: ReadonlyMap<number, number>;
+}
+
 export interface ModelPickerRenderOptions {
   readonly terminalRows?: number;
+  readonly onHitMap?: (map: ModelPickerHitMap) => void;
 }
 
 function clamp(line: string, width: number): string {
@@ -125,6 +130,7 @@ export function renderGroupedModelPicker(
     : clamp(searchLine, safeWidth);
 
   const lines: string[] = [renderPanelDivider(`${sanitizeAskUserText(snap.title)}${countTag}`, safeWidth, theme), headerLine, ""];
+  const rowMap = new Map<number, number>();
 
   if (snap.rows.length === 0) {
     lines.push(clamp(`  ${theme.fg("muted", "No matching models.")}`, safeWidth));
@@ -132,9 +138,11 @@ export function renderGroupedModelPicker(
     const win = computePickerWindow(snap.rows, snap.selectedRowIndex, maxPickerRows);
     if (win.start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, safeWidth));
     for (let i = win.start; i < win.end; i += 1) {
+      const row = snap.rows[i]!;
+      if (row.kind !== "group") rowMap.set(lines.length, i);
       lines.push(
         renderPickerRow(
-          snap.rows[i]!,
+          row,
           i === snap.selectedRowIndex,
           snap.currentModelRef,
           snap.defaultModelRef,
@@ -147,6 +155,7 @@ export function renderGroupedModelPicker(
       lines.push(clamp(`  ${theme.fg("dim", `… ${snap.rows.length - win.end} below`)}`, safeWidth));
     }
   }
+  options?.onHitMap?.({ rowMap });
 
   const hints: ActionHintItem[] = [
     { key: "↑↓", label: "move", priority: "optional" },

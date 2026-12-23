@@ -3,6 +3,15 @@ import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import type { BtwExchange, BtwStreamEvent, BtwThreadMode } from "../../core/btw/side-session.js";
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
+import {
+  type ActionHintItem,
+  type MouseHitBox,
+  type TuiMouseEventLike,
+  type TuiMouseResultLike,
+  findMouseHit,
+  formatActionHintItems,
+  isLeftClick,
+} from "../../core/tui/action-hint.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
 import { wrapPlainLineToWidth as wrapPlainLine } from "../prompt-editor-ext.js";
 import {
@@ -66,6 +75,7 @@ export class TeaBtwOverlay {
   private scrollOffset = 0;
   private followTail = true;
   private viewportHeight = 14;
+  private headerHits: MouseHitBox<"toggle_focus" | "toggle_size" | "escape">[] = [];
   private blinkFilled = false;
   private blinkTimer: ReturnType<typeof setInterval> | null = null;
   private mounted = true;
@@ -230,7 +240,7 @@ export class TeaBtwOverlay {
 
   private renderEmptyHintLines(innerWidth: number): string[] {
     return [
-      "Enter sends a side question · Ctrl+` main · Shift+Tab size",
+      "Enter sends a side question · Ctrl+\\ main · Shift+Tab size",
       "Here: /inject · /summarize · /clear  ·  Main: /btw inject|summarize|clear",
     ].flatMap((text) => wrapPlainLine(text, innerWidth - 2).map((part) => ` ${this.theme.fg("dim", part)}`));
   }
@@ -303,10 +313,17 @@ export class TeaBtwOverlay {
     this.tui.requestRender();
   }
 
-  handleMouse(event: { type?: string; wheelDelta?: number }): unknown {
-    if (event.type !== "wheel") return undefined;
-    if (event.wheelDelta) this.scrollBy(event.wheelDelta);
-    return { handled: true };
+  handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
+    if (event.type === "wheel" && event.wheelDelta) {
+      this.scrollBy(event.wheelDelta);
+      return { handled: true };
+    }
+    if (!isLeftClick(event)) return undefined;
+    const hit = findMouseHit(this.headerHits, event.x, event.y);
+    if (hit === "toggle_focus") { this.cb.onUnfocus(); return { handled: true }; }
+    if (hit === "toggle_size") { this.cb.onToggleSize(); return { handled: true }; }
+    if (hit === "escape") { this.cb.onAbortOrClose(); return { handled: true }; }
+    return undefined;
   }
 
   private deleteCharBeforeCursor(): void {
@@ -402,21 +419,61 @@ export class TeaBtwOverlay {
     this.tui.requestRender();
   }
 
-  private renderHeader(width: number, scrollTag: string): string {
+  private buildHeaderHintCandidates(
+    hasSuggestion: boolean,
+    sizeLabel: "compact" | "tall",
+    escLabel: "stop" | "close",
+  ): ReadonlyArray<readonly (ActionHintItem & { readonly hit?: "toggle_focus" | "toggle_size" | "escape" })[]> {
+    const toggleMain = { key: "Ctrl+\\", label: "main", hit: "toggle_focus" as const };
+    const toggleSize = { key: "Shift+Tab", label: sizeLabel, hit: "toggle_size" as const };
+    const escItem = { key: "Esc", label: escLabel, hit: "escape" as const };
+    if (hasSuggestion) {
+      return [
+        [{ key: "Tab/→", label: "accept" }, toggleMain, toggleSize, escItem],
+        [{ key: "Tab/→", label: "accept" }, toggleMain, escItem],
+        [{ key: "Tab", label: "accept" }, toggleMain, escItem],
+        [toggleMain, escItem],
+        [escItem],
+      ];
+    }
+    return [
+      [toggleMain, toggleSize, escItem],
+      [toggleMain, escItem],
+      [escItem],
+    ];
+  }
+
+  private renderHeader(width: number, scrollTag: string, headerRow: number): string {
+    this.headerHits = [];
     const title = ` ${this.theme.bold(this.theme.fg("accent", overlayTitle(this.mode)))}`;
-    const escape = `Esc ${this.cb.isBusy() ? "stop" : "close"}`;
+    const escLabel = this.cb.isBusy() ? "stop" : "close";
     const sizeLabel = this.cb.getSizeMode() === "expanded" ? "compact" : "tall";
     const budget = width - measureVisibleWidth(title) - 3;
-    const hasSuggestion = this.resolveVisibleSuggestion() !== null;
-    const hints = hasSuggestion
-      ? [`Tab/→ accept · Ctrl+\` main · Shift+Tab ${sizeLabel} · `, "Tab/→ accept · Ctrl+` main · ", "Tab accept · Ctrl+` main · ", "Ctrl+` main · ", ""]
-      : [`Ctrl+\` main · Shift+Tab ${sizeLabel} · `, "Ctrl+` main · ", ""];
-    const action = hints.map((hint) => `${hint}${escape}${scrollTag}`)
-      .find((hint) => measureVisibleWidth(hint) <= budget) ?? escape;
+    const candidates = this.buildHeaderHintCandidates(this.resolveVisibleSuggestion() !== null, sizeLabel, escLabel);
+    const plainOf = (items: readonly ActionHintItem[]) =>
+      items.map((it) => (it.label ? `${it.key} ${it.label}` : it.key)).join(" · ");
+    const chosen =
+      candidates.find((items) => measureVisibleWidth(`${plainOf(items)}${scrollTag}`) <= budget) ??
+      candidates[candidates.length - 1]!;
+    const actionPlain = `${plainOf(chosen)}${scrollTag} `;
+    const actionStyled = `${formatActionHintItems(chosen, this.theme)}${scrollTag ? this.theme.fg("dim", scrollTag) : ""} `;
     const meta = sanitizeAskUserText(this.cb.getMetaLabel());
-    const showMeta = meta && measureVisibleWidth(meta) + 2 + measureVisibleWidth(action) <= budget;
+    const showMeta = meta && measureVisibleWidth(meta) + 2 + measureVisibleWidth(actionPlain) <= budget;
     const left = showMeta ? `${title}  ${this.theme.fg("dim", meta)}` : title;
-    return alignRowWithDroppableHint(left, this.theme.fg("dim", `${action} `), width);
+    const leftW = measureVisibleWidth(left);
+    const rightW = measureVisibleWidth(actionPlain);
+    if (leftW + 2 + rightW <= width) {
+      let cursorX = width - rightW;
+      const sepW = measureVisibleWidth(" · ");
+      for (let i = 0; i < chosen.length; i += 1) {
+        if (i > 0) cursorX += sepW;
+        const item = chosen[i]!;
+        const w = measureVisibleWidth(item.label ? `${item.key} ${item.label}` : item.key);
+        if (item.hit) this.headerHits.push({ row: headerRow, startX: cursorX, endX: cursorX + w, value: item.hit });
+        cursorX += w;
+      }
+    }
+    return alignRowWithDroppableHint(left, actionStyled, width);
   }
 
   private renderInputRow(innerWidth: number): string {
@@ -465,7 +522,10 @@ export class TeaBtwOverlay {
     const frame = (text: string) => this.frameRow(text, outerWidth);
     const input = frame(this.renderInputRow(outerWidth));
     const dialogHeight = this.resolveHeight(expanded);
-    if (dialogHeight === 1) return [input];
+    if (dialogHeight === 1) {
+      this.headerHits = [];
+      return [input];
+    }
     const compactChrome = dialogHeight < 8;
     this.viewportHeight = dialogHeight - (compactChrome ? 2 : CHROME_ROWS);
 
@@ -483,7 +543,7 @@ export class TeaBtwOverlay {
     const hiddenAbove = this.scrollOffset;
     const hiddenBelow = Math.max(0, maxScroll - this.scrollOffset);
     const scrollTag = hiddenAbove || hiddenBelow ? `  ↑${hiddenAbove} ↓${hiddenBelow}` : "";
-    const header = frame(this.renderHeader(outerWidth, scrollTag));
+    const header = frame(this.renderHeader(outerWidth, scrollTag, compactChrome ? 0 : 1));
     if (compactChrome) return [header, ...visible, input];
 
     const solidRule = this.theme.fg("borderMuted", "─".repeat(outerWidth));

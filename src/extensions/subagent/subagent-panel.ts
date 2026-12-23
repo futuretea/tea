@@ -10,7 +10,7 @@ import {
   persistSubagentConfigUpdate,
 } from "../../core/subagent-config-store.js";
 import type { SubagentRunHistoryStore } from "../../core/subagent-activity.js";
-import { renderSubagentDashboard } from "../../core/subagent/panel-render.js";
+import { type SubagentDashboardHitMap, renderSubagentDashboard } from "../../core/subagent/panel-render.js";
 import {
   type DashboardAgentItem,
   type SubagentDashboardAction,
@@ -18,7 +18,13 @@ import {
   SubagentDashboardState,
 } from "../../core/subagent/panel-state.js";
 import { DEFAULT_SUBAGENT_MAX_TURNS, DEFAULT_SUBAGENT_TIMEOUT_MS } from "../../core/subagent/subagent-isolation.js";
-import { resolvePositiveTerminalRows } from "../../core/tui/action-hint.js";
+import {
+  type TuiMouseEventLike,
+  type TuiMouseResultLike,
+  findMouseHit,
+  isLeftClick,
+  resolvePositiveTerminalRows,
+} from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 import {
@@ -58,6 +64,7 @@ export class TeaSubagentDashboard {
   private readonly onAction: (action: SubagentDashboardAction) => void;
   private readonly onLiveAction?: (action: SubagentDashboardAction) => void;
   private closed = false;
+  private lastHitMap: SubagentDashboardHitMap | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -112,15 +119,34 @@ export class TeaSubagentDashboard {
 
   render(width: number): string[] {
     const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
-    return renderSubagentDashboard(this.state, width, this.theme, undefined, { terminalRows });
+    return renderSubagentDashboard(this.state, width, this.theme, undefined, {
+      terminalRows,
+      onHitMap: (map) => { this.lastHitMap = map; },
+    });
   }
 
-  handleMouse(event: { type?: string; wheelDelta?: number }): { handled: boolean } | undefined {
-    if (this.closed || event.type !== "wheel" || !event.wheelDelta) return undefined;
-    if (this.state.snapshot.view !== "detail") return undefined;
-    this.state.scrollDetailByDelta(event.wheelDelta);
-    this.tui.requestRender();
-    return { handled: true };
+  handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
+    if (this.closed) return undefined;
+    if (event.type === "wheel" && event.wheelDelta) {
+      if (this.state.snapshot.view === "detail") this.state.scrollDetailByDelta(event.wheelDelta);
+      else this.state.scrollListByDelta(event.wheelDelta);
+      this.tui.requestRender();
+      return { handled: true };
+    }
+    if (!isLeftClick(event) || this.state.snapshot.view !== "list") return undefined;
+    const tab = findMouseHit(this.lastHitMap?.tabHits ?? [], event.x, event.y);
+    if (tab && this.state.selectTab(tab)) { this.tui.requestRender(); return { handled: true }; }
+    const y = typeof event.y === "number" ? event.y : -1;
+    const runIdx = this.lastHitMap?.runRowMap.get(y);
+    if (runIdx !== undefined && this.state.openRunDetailAt(runIdx)) { this.tui.requestRender(); return { handled: true }; }
+    const agentIdx = this.lastHitMap?.agentRowMap.get(y);
+    if (agentIdx !== undefined) {
+      const action = this.state.clickAgentAt(agentIdx);
+      if (action) this.closeWith(action);
+      else this.tui.requestRender();
+      return { handled: true };
+    }
+    return undefined;
   }
 
   invalidate(): void {

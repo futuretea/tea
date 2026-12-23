@@ -684,4 +684,47 @@ describe("ask_user blocked notification pairing", () => {
     expect(multiFooter).toContain("Enter submit");
     expect(multiFooter).toContain("Esc cancel");
   });
+
+  it("supports mouse wheel, question tab clicks, and left-click option/Other selection", () => {
+    const req = makeFixtureState().request;
+    let outcome: unknown = null;
+    const panel = new TeaAskUserPanel(req, { requestRender: () => {} }, ANSI_THEME, (res) => {
+      outcome = res;
+    });
+
+    const lines1 = panel.render(80).map(stripTerminalSequences);
+    // Wheel moves cursor down from recommended option 0 to option 1
+    expect(panel.handleMouse({ type: "wheel", wheelDelta: 1 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.cursorIndex).toBe(1);
+
+    // Click tab 2 ("2 Extras") on row 1 to jump to multi-select question
+    const tab2X = lines1[1]!.indexOf("2 Extras");
+    expect(tab2X).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "click", button: "left", x: tab2X + 1, y: 1 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.stepIndex).toBe(1);
+
+    // Click first multi-choice option ("Prompt Cache") -> toggles selection without closing
+    const lines2 = panel.render(80).map(stripTerminalSequences);
+    const cacheRow = lines2.findIndex((l) => l.includes("Prompt Cache"));
+    expect(cacheRow).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "click", button: "left", x: 6, y: cacheRow })).toEqual({ handled: true });
+    expect(panel.state.snapshot.multiSelected.has(0)).toBe(true);
+    expect(outcome).toBeNull();
+
+    // Click "Other…" row -> enters custom text input mode
+    const otherRow = lines2.findIndex((l) => l.includes("Other…"));
+    expect(otherRow).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "click", button: "left", x: 6, y: otherRow })).toEqual({ handled: true });
+    expect(panel.state.snapshot.mode).toBe("text");
+
+    // Click tab 1 ("1 Auth") -> switches back to single-select question; clicking "API Key" picks it
+    const lines3 = panel.render(80).map(stripTerminalSequences);
+    const tab1X = lines3[1]!.indexOf("1 Auth");
+    expect(panel.handleMouse({ type: "click", button: "left", x: tab1X + 1, y: 1 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.stepIndex).toBe(0);
+    const lines4 = panel.render(80).map(stripTerminalSequences);
+    const apiKeyRow = lines4.findIndex((l) => l.includes("API Key"));
+    expect(panel.handleMouse({ type: "click", button: "left", x: 6, y: apiKeyRow })).toEqual({ handled: true });
+    expect(panel.state.snapshot.answers.get("auth")?.selectedLabels).toEqual(["API Key"]);
+  });
 });

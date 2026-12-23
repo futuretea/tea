@@ -5,7 +5,7 @@ import {
   renderAskUserCallLines,
   renderAskUserResultLines,
 } from "../../core/ask-user/format.js";
-import { renderAskUserPanel } from "../../core/ask-user/panel-render.js";
+import { type AskUserPanelHitMap, renderAskUserPanel } from "../../core/ask-user/panel-render.js";
 import { AskUserPanelState } from "../../core/ask-user/panel-state.js";
 import {
   ASK_USER_PROMPT_SNIPPET,
@@ -16,6 +16,12 @@ import {
   normalizeAskUserRequest,
 } from "../../core/ask-user/schema.js";
 import { makeCachedLinesComponent } from "../../core/subagent-render.js";
+import {
+  type TuiMouseEventLike,
+  type TuiMouseResultLike,
+  findMouseHit,
+  isLeftClick,
+} from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 
@@ -30,6 +36,7 @@ export class TeaAskUserPanel {
   private readonly tui: AskUserPanelTui;
   private readonly theme: FooterThemeAdapter;
   private readonly onDone: (outcome: AskUserPanelOutcome) => void;
+  private lastHitMap: AskUserPanelHitMap | null = null;
   private closed = false;
 
   constructor(
@@ -54,8 +61,32 @@ export class TeaAskUserPanel {
     this.tui.requestRender();
   }
 
+  handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
+    if (this.closed) return undefined;
+    if (event.type === "wheel" && event.wheelDelta) {
+      if (this.state.scrollOptionsByDelta(event.wheelDelta)) this.tui.requestRender();
+      return { handled: true };
+    }
+    if (!isLeftClick(event)) return undefined;
+    const tabIdx = findMouseHit(this.lastHitMap?.tabHits ?? [], event.x, event.y);
+    if (tabIdx !== undefined) {
+      if (this.state.selectStep(tabIdx)) this.tui.requestRender();
+      return { handled: true };
+    }
+    const optIdx = typeof event.y === "number" ? this.lastHitMap?.optionRowMap.get(event.y) : undefined;
+    if (optIdx !== undefined) {
+      const outcome = this.state.activateOptionAt(optIdx);
+      if (outcome) this.closeWith(outcome);
+      else this.tui.requestRender();
+      return { handled: true };
+    }
+    return undefined;
+  }
+
   render(width: number): string[] {
-    return renderAskUserPanel(this.state, width, this.theme, this.focused);
+    return renderAskUserPanel(this.state, width, this.theme, this.focused, {
+      onHitMap: (map) => { this.lastHitMap = map; },
+    });
   }
 
   invalidate(): void {

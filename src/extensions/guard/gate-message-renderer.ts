@@ -1,7 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { makeCachedLinesComponent } from "../../core/subagent-render.js";
-import { formatExpandCue } from "../../core/tui/action-hint.js";
+import { formatExpandCue, makeToggleableLinesComponent } from "../../core/tui/action-hint.js";
 import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../core/tui-footer.js";
 
 function extractContentText(content: unknown): string {
@@ -25,11 +24,11 @@ function renderGateCard(
   const rawLines = raw.split(/\r?\n/);
   const firstLine = rawLines[0] ?? title;
 
-  return makeCachedLinesComponent((width: number): string[] => {
+  return makeToggleableLinesComponent(expanded, (width: number, isExpanded: boolean): string[] => {
     const safeWidth = Math.max(12, Math.floor(width));
     const dot = theme.fg(color, "●");
     const styledTitle = theme.bold(theme.fg("text", title));
-    if (!expanded) {
+    if (!isExpanded) {
       const cue = formatExpandCue(expandHint, theme);
       const hint = cue ? ` ${cue}` : "";
       return [truncateAnsiToWidth(` ${dot} ${styledTitle} ${theme.fg("dim", firstLine)}${hint}`, safeWidth)];

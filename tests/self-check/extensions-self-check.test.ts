@@ -2675,7 +2675,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       const rows = lines(width);
       expect.soft(rows[1]).toMatch(/BTW · read-only.*Esc stop/);
       expect.soft(rows.join(" ")).toContain("Enter");
-      expect.soft(rows.join(" ")).toContain("Ctrl+`");
+      expect.soft(rows.join(" ")).toContain("Ctrl+\\");
     }
     expect(lines(112)[1]).toContain("model-with-long-name · high");
     overlay.pushStreamEvent({ kind: "user", text: "Line one\r\n第二行" });

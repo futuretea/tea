@@ -8,10 +8,17 @@ import {
 import {
   type ActionHintItem,
   type ActionHintTheme,
+  findMouseHit,
+  isLeftClick,
+  makeToggleableLinesComponent,
   renderFittedActionHints,
+  renderFittedActionHintsWithHits,
   resolveAdaptivePanelViewport,
+  resolveListNavigationIndex,
   resolvePositiveTerminalRows,
 } from "../../src/core/tui/action-hint.js";
+import { registerGateMessageRenderers } from "../../src/extensions/guard/gate-message-renderer.js";
+import { SKILL_INVOCATION_MESSAGE_TYPE, registerSkillInvocationRenderer } from "../../src/extensions/session/skill-invocation.js";
 import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
 
 const PLAIN_THEME: ActionHintTheme = {
@@ -142,5 +149,72 @@ describe("action-hint fitted footer & adaptive viewport primitives", () => {
     expect(std24).toBeGreaterThan(short12);
     expect(tall56).toBeGreaterThan(24);
     expect(tall56).toBeLessThanOrEqual(48);
+  });
+
+  it("computes clickable hint hitboxes and toggles collapsible card components on left-click", () => {
+    const items: ActionHintItem[] = [
+      { key: "e", label: "export", priority: "secondary" },
+      { key: "Shift+Tab", label: "compact", priority: "secondary" },
+      { key: "Esc", label: "close", priority: "primary" },
+    ];
+    const { line, hits } = renderFittedActionHintsWithHits(items, 80, PLAIN_THEME, 5);
+    expect(line).toContain("Shift+Tab compact");
+    const toggleHit = hits.find((h) => h.value === "Shift+Tab");
+    expect(toggleHit).toBeDefined();
+    expect(findMouseHit(hits, toggleHit!.startX, 5)).toBe("Shift+Tab");
+    expect(findMouseHit(hits, toggleHit!.endX, 5)).toBeUndefined();
+    expect(findMouseHit(hits, toggleHit!.startX, 4)).toBeUndefined();
+    expect(isLeftClick({ type: "click", button: "left" })).toBe(true);
+    expect(isLeftClick({ type: "click", button: "right" })).toBe(false);
+
+    const card = makeToggleableLinesComponent(false, (_w, expanded) => [expanded ? "FULL" : "BRIEF"]);
+    expect(card.render(40)).toEqual(["BRIEF"]);
+    expect(card.handleMouse({ type: "click", button: "right" })).toBeUndefined();
+    expect(card.handleMouse({ type: "click", button: "left" })).toEqual({ handled: true, render: true });
+    expect(card.render(40)).toEqual(["FULL"]);
+    expect(card.handleMouse({ type: "click", button: "left" })).toEqual({ handled: true, render: true });
+    expect(card.render(40)).toEqual(["BRIEF"]);
+
+    const fixed = makeToggleableLinesComponent(false, (_w, expanded) => [expanded ? "FULL" : "BRIEF"], {
+      canToggle: false,
+    });
+    expect(fixed.handleMouse({ type: "click", button: "left" })).toBeUndefined();
+    expect(fixed.render(40)).toEqual(["BRIEF"]);
+
+    // resolveListNavigationIndex handles up/down/j/k/PgUp/PgDn/Home/End/g/G uniformly
+    expect(resolveListNavigationIndex("j", 0, 10, 4)).toBe(1);
+    expect(resolveListNavigationIndex("k", 0, 10, 4)).toBe(9);
+    expect(resolveListNavigationIndex("\x1b[6~", 1, 10, 4)).toBe(5); // PageDown
+    expect(resolveListNavigationIndex("\x1b[5~", 2, 10, 4)).toBe(0); // PageUp
+    expect(resolveListNavigationIndex("G", 0, 10, 4)).toBe(9);
+    expect(resolveListNavigationIndex("g", 9, 10, 4)).toBe(0);
+    expect(resolveListNavigationIndex("x", 0, 10, 4)).toBeUndefined();
+
+    // Gate & Skill custom-message renderers toggle expanded/collapsed on left-click
+    const renderers = new Map<string, Function>();
+    const mockPi = { registerMessageRenderer: (type: string, fn: Function) => renderers.set(type, fn) };
+    registerGateMessageRenderers(mockPi as never);
+    registerSkillInvocationRenderer(mockPi as never, (text) => [`┃ ${text}`]);
+
+    const gateComp = renderers.get("tea-gate-blocked")!(
+      { content: "Gate failed\ndetail line 2" },
+      { expanded: false },
+      PLAIN_THEME,
+    ) as { render(w: number): string[]; handleMouse(e: unknown): unknown };
+    expect(gateComp.render(80)).toHaveLength(1);
+    expect(gateComp.handleMouse({ type: "click", button: "left" })).toEqual({ handled: true, render: true });
+    expect(gateComp.render(80).join("\n")).toContain("detail line 2");
+
+    const skillComp = renderers.get(SKILL_INVOCATION_MESSAGE_TYPE)!(
+      {
+        content: '<skill name="demo">\nSkill body line\n</skill>',
+        details: { name: "demo", displayText: "/skill:demo" },
+      },
+      { expanded: false },
+      PLAIN_THEME,
+    ) as { render(w: number): string[]; handleMouse(e: unknown): unknown };
+    expect(skillComp.render(80).join("\n")).not.toContain("Skill body line");
+    expect(skillComp.handleMouse({ type: "click", button: "left" })).toEqual({ handled: true, render: true });
+    expect(skillComp.render(80).join("\n")).toContain("Skill body line");
   });
 });

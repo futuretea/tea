@@ -12,8 +12,7 @@ import {
   type AutocompleteSuggestions,
 } from "@earendil-works/pi-tui";
 import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
-import { makeCachedLinesComponent } from "../../core/subagent-render.js";
-import { formatExpandCue } from "../../core/tui/action-hint.js";
+import { formatExpandCue, makeToggleableLinesComponent } from "../../core/tui/action-hint.js";
 import { renderSkillCardLines } from "../../core/tui/tool-codeblock-render.js";
 import { truncateAnsiToWidth } from "../../core/tui-footer.js";
 import { isInteractiveTuiMode } from "./branch-state.js";
@@ -436,10 +435,15 @@ export function registerSkillInvocationRenderer(
     const outputPad = typeof rawPad === "number" && Number.isFinite(rawPad) ? Math.max(0, Math.floor(rawPad)) : undefined;
     const expandHint = resolveSkillExpandHint(options);
     const t = theme as unknown as SkillRenderTheme;
-    return makeCachedLinesComponent((width: number) => [
+    return makeToggleableLinesComponent(expanded, (width: number, isExpanded: boolean) => [
       ...formatHeaderLines(displayText, width, t, undefined, outputPad !== undefined ? { outputPad } : undefined),
       "",
-      ...formatSkillBulletLines(names, width, t, { expanded, body, expandHint, ...(outputPad !== undefined ? { outputPad } : {}) }),
+      ...formatSkillBulletLines(names, width, t, {
+        expanded: isExpanded,
+        body,
+        expandHint,
+        ...(outputPad !== undefined ? { outputPad } : {}),
+      }),
     ]);
   });
 }

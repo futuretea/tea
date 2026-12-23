@@ -1,6 +1,7 @@
 import { CURSOR_MARKER, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
   type ActionHintItem,
+  type MouseHitBox,
   renderFittedActionHints,
   renderPanelBottomRule,
   renderPanelDivider,
@@ -14,28 +15,52 @@ import {
 import type { AskUserPanelState } from "./panel-state.js";
 import type { NormalizedAskUserOption, NormalizedAskUserQuestion } from "./schema.js";
 
+export interface AskUserPanelHitMap {
+  readonly tabHits: readonly MouseHitBox<number>[];
+  readonly optionRowMap: ReadonlyMap<number, number>;
+}
+
+export interface AskUserPanelRenderOptions {
+  readonly onHitMap?: (map: AskUserPanelHitMap) => void;
+}
+
 function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
 }
 
-function renderQuestionTabs(state: AskUserPanelState, width: number, theme: FooterThemeAdapter): string[] {
+function renderQuestionTabs(
+  state: AskUserPanelState,
+  width: number,
+  theme: FooterThemeAdapter,
+  tabRow: number,
+): { readonly lines: string[]; readonly tabHits: readonly MouseHitBox<number>[] } {
   const { questions } = state.request;
-  if (questions.length <= 1) return [];
+  if (questions.length <= 1) return { lines: [], tabHits: [] };
   const snap = state.snapshot;
+  const tabHits: MouseHitBox<number>[] = [];
+  let cursorX = 2;
   const chips = questions.map((q, idx) => {
+    if (idx > 0) cursorX += 2;
     const answered = snap.answers.has(q.id);
     const label = resolveQuestionTabLabel(q, idx);
     const num = idx + 1;
+    let rendered: string;
     if (idx === snap.stepIndex) {
       const mark = answered ? "✓ " : "";
-      return theme.bold(theme.fg("accent", `[${mark}${num} ${label}]`));
+      rendered = theme.bold(theme.fg("accent", `[${mark}${num} ${label}]`));
+    } else if (answered) {
+      rendered = `${theme.fg("success", "✓")} ${theme.fg("muted", `${num} ${label}`)}`;
+    } else {
+      rendered = theme.fg("dim", `${num} ${label}`);
     }
-    if (answered) {
-      return `${theme.fg("success", "✓")} ${theme.fg("muted", `${num} ${label}`)}`;
+    const w = measureVisibleWidth(rendered);
+    if (cursorX < width) {
+      tabHits.push({ row: tabRow, startX: cursorX, endX: Math.min(width, cursorX + w), value: idx });
     }
-    return theme.fg("dim", `${num} ${label}`);
+    cursorX += w;
+    return rendered;
   });
-  return [clamp(`  ${chips.join("  ")}`, width)];
+  return { lines: [clamp(`  ${chips.join("  ")}`, width)], tabHits };
 }
 
 function sliceTextAroundCursor(text: string, cursorPos: number, budget: number): { before: string; after: string } {
@@ -108,6 +133,8 @@ function renderSingleOptions(
   cursorIndex: number,
   width: number,
   theme: FooterThemeAdapter,
+  baseRow: number,
+  optionRowMap: Map<number, number>,
 ): string[] {
   const items: Array<{ label: string; description?: string; num: number }> = [
     ...question.options.map((opt: NormalizedAskUserOption, idx: number) => ({
@@ -126,17 +153,17 @@ function renderSingleOptions(
     const item = items[i]!;
     const focused = i === cursorIndex;
     const prefix = ` ${focused ? "›" : " "} ${item.num}  `;
-    lines.push(
-      ...renderOptionRow({
-        prefix,
-        label: item.label,
-        description: item.description,
-        focused,
-        labelColumnWidth: labelCol,
-        width,
-        theme,
-      }),
-    );
+    const rowLines = renderOptionRow({
+      prefix,
+      label: item.label,
+      description: item.description,
+      focused,
+      labelColumnWidth: labelCol,
+      width,
+      theme,
+    });
+    for (let r = 0; r < rowLines.length; r += 1) optionRowMap.set(baseRow + lines.length + r, i);
+    lines.push(...rowLines);
   }
   return lines;
 }
@@ -147,6 +174,8 @@ function renderMultiOptions(
   selected: ReadonlySet<number>,
   width: number,
   theme: FooterThemeAdapter,
+  baseRow: number,
+  optionRowMap: Map<number, number>,
 ): string[] {
   const labels = [
     ...question.options.map((opt) => formatOptionDisplayLabel(opt.label, opt.recommended)),
@@ -165,11 +194,10 @@ function renderMultiOptions(
     const prefixStyled = ` ${cursor} ${box} ${num}  `;
     const labelText = formatOptionDisplayLabel(opt.label, opt.recommended);
     const styledLabel = focused ? theme.bold(theme.fg("accent", labelText)) : theme.fg("text", labelText);
+    const startLen = lines.length;
     if (!opt.description) {
       lines.push(clamp(`${prefixStyled}${styledLabel}`, width));
-      continue;
-    }
-    if (labelCol !== null) {
+    } else if (labelCol !== null) {
       const padLen = Math.max(2, labelCol - measureVisibleWidth(labelText) + 3);
       const descBudget = Math.max(8, width - measureVisibleWidth(prefixPlain) - measureVisibleWidth(labelText) - padLen);
       lines.push(clamp(`${prefixStyled}${styledLabel}${" ".repeat(padLen)}${theme.fg("muted", truncateAnsiToWidth(opt.description, descBudget, "…"))}`, width));
@@ -180,20 +208,21 @@ function renderMultiOptions(
         lines.push(clamp(`${indent}${wrapped}`, width));
       }
     }
+    for (let r = startLen; r < lines.length; r += 1) optionRowMap.set(baseRow + r, i);
   }
   const otherIdx = question.options.length;
   const otherFocused = cursorIndex === otherIdx;
-  lines.push(
-    ...renderOptionRow({
-      prefix: ` ${otherFocused ? "›" : " "}   o  `,
-      label: "Other…",
-      description: "Type a custom answer",
-      focused: otherFocused,
-      labelColumnWidth: labelCol,
-      width,
-      theme,
-    }),
-  );
+  const otherLines = renderOptionRow({
+    prefix: ` ${otherFocused ? "›" : " "}   o  `,
+    label: "Other…",
+    description: "Type a custom answer",
+    focused: otherFocused,
+    labelColumnWidth: labelCol,
+    width,
+    theme,
+  });
+  for (let r = 0; r < otherLines.length; r += 1) optionRowMap.set(baseRow + lines.length + r, otherIdx);
+  lines.push(...otherLines);
   return lines;
 }
 
@@ -251,32 +280,38 @@ function buildFooterItems(state: AskUserPanelState): ActionHintItem[] {
   ];
 }
 
+function renderCancelConfirmPanel(safeWidth: number, theme: FooterThemeAdapter): string[] {
+  return [
+    renderPanelDivider("Cancel questionnaire?", safeWidth, theme, "warning"),
+    "",
+    clamp(`  ${theme.fg("muted", "Your unsent answers will be discarded.")}`, safeWidth),
+    "",
+    renderFittedActionHints(
+      [
+        { key: "Enter", label: "cancel", priority: "primary" },
+        { key: "Esc", label: "keep answering", priority: "primary" },
+      ],
+      safeWidth,
+      theme,
+    ),
+    renderPanelBottomRule(safeWidth, theme),
+  ];
+}
+
 export function renderAskUserPanel(
   state: AskUserPanelState,
   width: number,
   theme: FooterThemeAdapter,
   focused = true,
+  options?: AskUserPanelRenderOptions,
 ): string[] {
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth === 0) return [];
   const snap = state.snapshot;
 
   if (snap.confirmCancel) {
-    return [
-      renderPanelDivider("Cancel questionnaire?", safeWidth, theme, "warning"),
-      "",
-      clamp(`  ${theme.fg("muted", "Your unsent answers will be discarded.")}`, safeWidth),
-      "",
-      renderFittedActionHints(
-        [
-          { key: "Enter", label: "cancel", priority: "primary" },
-          { key: "Esc", label: "keep answering", priority: "primary" },
-        ],
-        safeWidth,
-        theme,
-      ),
-      renderPanelBottomRule(safeWidth, theme),
-    ];
+    options?.onHitMap?.({ tabHits: [], optionRowMap: new Map() });
+    return renderCancelConfirmPanel(safeWidth, theme);
   }
 
   const total = state.request.questions.length;
@@ -285,10 +320,11 @@ export function renderAskUserPanel(
   const question = state.currentQuestion;
   const bodyWidth = Math.max(12, safeWidth - 4);
   const saved = snap.answers.get(question.id);
+  const tabs = renderQuestionTabs(state, safeWidth, theme, 1);
 
   const lines: string[] = [
     renderPanelDivider(titleParts.join(" · "), safeWidth, theme, "accent"),
-    ...renderQuestionTabs(state, safeWidth, theme),
+    ...tabs.lines,
     "",
   ];
 
@@ -305,6 +341,7 @@ export function renderAskUserPanel(
   }
   lines.push("");
 
+  const optionRowMap = new Map<number, number>();
   if (snap.mode === "text") {
     if (question.selectionMode === "multiple" && snap.multiSelected.size > 0) {
       const checkedLabels = [...snap.multiSelected]
@@ -317,11 +354,12 @@ export function renderAskUserPanel(
     }
     lines.push(...renderTextInputLines(snap.textDraft, snap.textCursorPos, focused, safeWidth, theme));
   } else if (question.selectionMode === "multiple") {
-    lines.push(...renderMultiOptions(question, snap.cursorIndex, snap.multiSelected, safeWidth, theme));
+    lines.push(...renderMultiOptions(question, snap.cursorIndex, snap.multiSelected, safeWidth, theme, lines.length, optionRowMap));
   } else {
-    lines.push(...renderSingleOptions(question, snap.cursorIndex, safeWidth, theme));
+    lines.push(...renderSingleOptions(question, snap.cursorIndex, safeWidth, theme, lines.length, optionRowMap));
   }
 
+  options?.onHitMap?.({ tabHits: tabs.tabHits, optionRowMap });
   lines.push("");
   lines.push(renderFittedActionHints(buildFooterItems(state), safeWidth, theme));
   lines.push(renderPanelBottomRule(safeWidth, theme));

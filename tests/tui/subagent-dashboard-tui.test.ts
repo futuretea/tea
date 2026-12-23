@@ -1468,4 +1468,98 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     const short12Agents = renderSubagentDashboard(manyState, 80, ANSI_THEME, () => Date.now(), { terminalRows: 12 });
     expect(short12Agents.length).toBeLessThanOrEqual(10);
   });
+
+  it("supports tab bar click, list wheel/PageDown/Home/End, run row drill-in click, and agent focus-then-launch click", () => {
+    const data: SubagentDashboardData = {
+      running: [],
+      history: Array.from({ length: 10 }, (_, i) => ({
+        id: `run-${i + 1}`,
+        role: "explorer",
+        capability: "readonly" as const,
+        cwd: "/repo",
+        prompt: `task ${i + 1}`,
+        status: "done",
+        summary: `result ${i + 1}`,
+        turnsUsed: 1,
+        durationMs: 500,
+        toolCalls: 1,
+        usage: createEmptySubagentUsage(),
+        steps: [],
+        mutated: false,
+        resumedCount: 0,
+        completedAt: Date.now() - 1000,
+        messages: [],
+      })),
+      agents: [
+        { name: "default", isDefault: true, capability: "readonly", modelLabel: "openai/gpt-5", effortLabel: "medium", effortPolicy: "config", description: "Default role" },
+        { name: "reviewer", isDefault: false, capability: "readonly", modelLabel: "openai/gpt-5", effortLabel: "high", effortPolicy: "config", description: "Code reviewer" },
+      ],
+      settings: { defaultModelLabel: "openai/gpt-5", defaultEffortLabel: "medium", sessionOverrideCount: 0, defaultTimeoutSec: 3600 },
+    };
+    let action: unknown = null;
+    const panel = new TeaSubagentDashboard(data, { requestRender: () => {}, terminal: { rows: 30 } }, ANSI_THEME, (a) => {
+      action = a;
+    });
+
+    const runLines = panel.render(80).map(stripAnsi);
+    panel.handleInput("G");
+    expect(panel.state.snapshot.runIndex).toBe(9);
+    panel.handleInput("g");
+    expect(panel.state.snapshot.runIndex).toBe(0);
+    expect(panel.handleMouse({ type: "wheel", wheelDelta: 1 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.runIndex).toBe(1);
+
+    // Click run-2 row -> opens detail view
+    const rowRun2 = runLines.findIndex((l) => l.includes("#run-2"));
+    expect(rowRun2).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "click", button: "left", x: 10, y: rowRun2 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.view).toBe("detail");
+    expect(panel.state.snapshot.selectedRun?.item.id).toBe("run-2");
+
+    // Back to list and click Agents tab on row 1
+    panel.handleInput("b");
+    const listLines = panel.render(80).map(stripAnsi);
+    const agentsTabX = listLines[1]!.indexOf("Agents");
+    expect(agentsTabX).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "click", button: "left", x: agentsTabX + 1, y: 1 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.tab).toBe("agents");
+
+    // Click @reviewer once to focus, click again to prefill_launch
+    const agentLines = panel.render(80).map(stripAnsi);
+    const reviewerRow = agentLines.findIndex((l) => l.includes("@reviewer"));
+    expect(reviewerRow).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "click", button: "left", x: 8, y: reviewerRow })).toEqual({ handled: true });
+    expect(panel.state.snapshot.agentIndex).toBe(1);
+    expect(action).toBeNull();
+    expect(panel.handleMouse({ type: "click", button: "left", x: 8, y: reviewerRow })).toEqual({ handled: true });
+    expect(action).toEqual({ kind: "prefill_launch", agentName: "reviewer" });
+    panel.dispose();
+  });
+
+  it("passes dashboardRunId (not widget key) when clicking tea-subagents dock rows", async () => {
+    const { registerSubagentWidgetOpener, syncActiveSubagentsWidget } = await import("../../src/extensions/subagent-ui.js");
+    const activated: Array<string | undefined> = [];
+    let widget: { render(w: number): string[]; handleMouse?(e: unknown): unknown; dispose?(): void } | undefined;
+    const ctx = {
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        setStatus: () => {},
+        setWidget: (_key: string, factory: unknown) => {
+          if (typeof factory === "function") widget = factory({ requestRender: () => {} }, ANSI_THEME);
+        },
+      },
+    } as unknown as ExtensionContext;
+    registerSubagentWidgetOpener(ctx, (_c, runId) => activated.push(runId));
+    const activeRuns = new Map([
+      ["bg:sa-1", { id: "bg:sa-1", dashboardRunId: "sa-1", role: "@explorer [sa-1]", detail: "reading", startedAt: Date.now() }],
+      ["call-par", { id: "call-par", role: "parallel(2)", detail: "1/2 done", startedAt: Date.now() }],
+    ]);
+    syncActiveSubagentsWidget(ctx, activeRuns);
+    expect(widget).toBeDefined();
+    expect(widget!.handleMouse?.({ type: "click", button: "left", x: 4, y: 0 })).toEqual({ handled: true });
+    expect(widget!.handleMouse?.({ type: "click", button: "left", x: 4, y: 1 })).toEqual({ handled: true });
+    expect(activated).toEqual(["sa-1", undefined]);
+    widget?.dispose?.();
+  });
 });

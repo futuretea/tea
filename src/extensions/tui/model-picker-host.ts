@@ -4,8 +4,13 @@ import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import type { ModelGroupConfig } from "../../core/config-schema.js";
 import { groupModels } from "../../core/config/model-groups.js";
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
-import { resolvePositiveTerminalRows } from "../../core/tui/action-hint.js";
-import { renderGroupedModelPicker } from "../../core/tui/model-picker-render.js";
+import {
+  type TuiMouseEventLike,
+  type TuiMouseResultLike,
+  isLeftClick,
+  resolvePositiveTerminalRows,
+} from "../../core/tui/action-hint.js";
+import { type ModelPickerHitMap, renderGroupedModelPicker } from "../../core/tui/model-picker-render.js";
 import {
   GroupedModelPickerState,
   type ModelPickerAction,
@@ -65,6 +70,7 @@ class TeaGroupedModelPickerComponent {
   private cachedWidth = -1;
   private cachedRows: number | undefined = undefined;
   private cachedLines: string[] | null = null;
+  private lastHitMap: ModelPickerHitMap | null = null;
 
   constructor(
     state: GroupedModelPickerState,
@@ -147,12 +153,27 @@ class TeaGroupedModelPickerComponent {
     this.tui.requestRender();
   }
 
-  handleMouse(event: { type?: string; wheelDelta?: number }): { handled: boolean } | undefined {
-    if (this.closed || event.type !== "wheel" || !event.wheelDelta) return undefined;
-    this.state.scrollByDelta(event.wheelDelta);
-    this.invalidate();
-    this.tui.requestRender();
-    return { handled: true };
+  handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
+    if (this.closed) return undefined;
+    if (event.type === "wheel" && event.wheelDelta) {
+      this.state.scrollByDelta(event.wheelDelta);
+      this.invalidate();
+      this.tui.requestRender();
+      return { handled: true };
+    }
+    if (isLeftClick(event) && typeof event.y === "number") {
+      const rowIndex = this.lastHitMap?.rowMap.get(event.y);
+      if (rowIndex !== undefined) {
+        const action = this.state.activateRow(rowIndex);
+        if (action) {
+          this.closed = true;
+          this.cancelRefresh();
+          this.done(action);
+          return { handled: true };
+        }
+      }
+    }
+    return undefined;
   }
 
   render(width: number): string[] {
@@ -163,7 +184,10 @@ class TeaGroupedModelPickerComponent {
     }
     this.cachedWidth = safeWidth;
     this.cachedRows = terminalRows;
-    this.cachedLines = renderGroupedModelPicker(this.state, safeWidth, this.theme, { terminalRows });
+    this.cachedLines = renderGroupedModelPicker(this.state, safeWidth, this.theme, {
+      terminalRows,
+      onHitMap: (map) => { this.lastHitMap = map; },
+    });
     return this.cachedLines;
   }
 

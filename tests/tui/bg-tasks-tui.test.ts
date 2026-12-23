@@ -984,4 +984,84 @@ describe("background_task wakeOnExit delivery", () => {
     expect(narrowList.every((l) => measureVisibleWidth(l) <= 60)).toBe(true);
     expect(stripAnsi(narrowList.at(-2) ?? "")).toContain("Esc close");
   });
+
+  it("supports list PageDown/Home/End, wheel scrolling, and left-clicking a task row to open logs", async () => {
+    const now = Date.now();
+    const tasks = Array.from({ length: 12 }, (_, i) => ({
+      id: `bg${i + 1}`,
+      label: `worker-${i + 1}`,
+      command: `node w${i + 1}.js`,
+      cwd: "/repo",
+      pid: 2000 + i,
+      status: "running" as const,
+      startedAt: now - 1000,
+      exitCode: null,
+      signal: null,
+      lineCount: 5,
+      droppedLines: 0,
+    }));
+    const panel = new TeaBgTasksPanel({
+      tasks,
+      tui: { requestRender: () => {}, terminal: { rows: 24 } },
+      theme: ANSI_THEME,
+      getTaskLogs: (id) => [`output from ${id}`],
+      onLiveAction: () => {},
+      onClose: () => {},
+    });
+
+    panel.render(80);
+    panel.handleInput("\x1b[6~"); // PageDown in list
+    expect(panel.state.snapshot.selectedIndex).toBeGreaterThan(0);
+    panel.handleInput("G"); // End
+    expect(panel.state.snapshot.selectedIndex).toBe(11);
+    panel.handleInput("g"); // Home
+    expect(panel.state.snapshot.selectedIndex).toBe(0);
+
+    // Wheel moves selection down in list view
+    expect(panel.handleMouse({ type: "wheel", wheelDelta: 1 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.selectedIndex).toBe(1);
+
+    // Left-click task row opens that task's logs
+    const lines = panel.render(80).map(stripAnsi);
+    const row3 = lines.findIndex((l) => l.includes("bg3"));
+    expect(row3).toBeGreaterThan(0);
+    expect(panel.handleMouse({ type: "click", button: "left", x: 10, y: row3 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.view).toBe("logs");
+    expect(panel.state.snapshot.selectedTask?.id).toBe("bg3");
+    panel.dispose();
+
+    // Dock widget left-click opens the clicked running task's logs, and wake custom-message toggles on click
+    const opened: Array<string | undefined> = [];
+    const manager = createTestManager();
+    const env = { ...process.env, TEA_HOME: makeTempDir("tea-bg-dock-click-") };
+    const h = createExtensionHarness(manager, env);
+    let mountedWidget: { render(w: number): string[]; handleMouse?(e: unknown): unknown; dispose?(): void } | undefined;
+    const dockCtx = {
+      cwd: makeTempDir("tea-bg-dock-cwd-"),
+      mode: "tui",
+      hasUI: true,
+      sessionManager: { getBranch: () => [], getEntries: () => [] },
+      ui: {
+        notify: () => {},
+        setStatus: () => {},
+        setWidget: (key: string, factory: unknown) => {
+          if (key === BG_TASKS_WIDGET_KEY && typeof factory === "function") {
+            mountedWidget = factory({ requestRender: () => {} }, ANSI_THEME);
+          }
+        },
+        custom: async (factory: Function) => {
+          const comp = factory({ requestRender: () => {}, terminal: { rows: 24 } }, ANSI_THEME, {}, () => {}) as TeaBgTasksPanel;
+          opened.push(comp.state.snapshot.selectedTask?.id);
+          comp.forceClose();
+          return { kind: "close" };
+        },
+      },
+    } as unknown as ExtensionContext;
+    for (const fn of h.handlers.get("session_start") ?? []) await fn({}, dockCtx);
+    const started = manager.start({ command: `${process.execPath} -e "setTimeout(() => {}, 5000)"`, cwd: dockCtx.cwd, label: "sleep-bg" });
+    expect(mountedWidget).toBeDefined();
+    expect(mountedWidget!.handleMouse?.({ type: "click", button: "left", x: 4, y: 0 })).toEqual({ handled: true });
+    expect(opened).toEqual([started.id]);
+    mountedWidget?.dispose?.();
+  });
 });

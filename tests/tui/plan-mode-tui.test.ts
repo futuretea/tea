@@ -756,4 +756,30 @@ describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache st
     expect(disabledWrite).toBeUndefined();
     expect(h.branchEntries.some((e) => e.customType === PLAN_STATE_ENTRY_TYPE)).toBe(true);
   });
+
+  it("toggles plan panel height between expanded and compact on header or footer Shift+Tab click", () => {
+    const content = Array.from({ length: 80 }, (_, i) => `Line ${i + 1}: plan detail`).join("\n");
+    const panel = new TeaPlanReviewPanel(
+      { title: "Implementation Plan", planPath: "/tmp/plan.md", content, mode: "review", revision: 1 },
+      { requestRender: () => {}, terminal: { rows: 56 } },
+      ANSI_THEME,
+      () => {},
+    );
+
+    const expandedLines = panel.render(90).map(stripAnsi);
+    expect(panel.state.snapshot.sizeMode).toBe("expanded");
+    const footerIdx = expandedLines.length - 2;
+    const toggleX = expandedLines[footerIdx]!.indexOf("Shift+Tab");
+    expect(toggleX).toBeGreaterThan(0);
+
+    // Click footer Shift+Tab compact -> collapses to compact
+    expect(panel.handleMouse({ type: "click", button: "left", x: toggleX + 2, y: footerIdx })).toEqual({ handled: true });
+    expect(panel.state.snapshot.sizeMode).toBe("compact");
+    const compactLines = panel.render(90).map(stripAnsi);
+    expect(compactLines.length).toBeLessThan(expandedLines.length);
+
+    // Click header divider (row 0) -> expands back to tall
+    expect(panel.handleMouse({ type: "click", button: "left", x: 10, y: 0 })).toEqual({ handled: true });
+    expect(panel.state.snapshot.sizeMode).toBe("expanded");
+  });
 });

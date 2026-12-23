@@ -1,4 +1,5 @@
 import { matchesKey } from "@earendil-works/pi-tui";
+import { resolveListNavigationIndex } from "./action-hint.js";
 import type { RewindCandidate } from "./rewind-checkpoint-index.js";
 
 export type RewindActionId =
@@ -98,6 +99,7 @@ export class RewindPanelState {
   private readonly isGitRepo: boolean;
   private phase: RewindPanelPhase = "select_checkpoint";
   private checkpointIndex = 0;
+  private listViewportRows = 8;
   private actionIndex = 0;
   private actions: RewindActionOption[] = [];
   private finished: RewindPanelOutcome | null = null;
@@ -126,6 +128,43 @@ export class RewindPanelState {
     };
   }
 
+  setListViewportRows(rows: number): void {
+    if (Number.isFinite(rows) && rows > 0) this.listViewportRows = Math.floor(rows);
+  }
+
+  scrollByDelta(delta: number): boolean {
+    if (this.finished || delta === 0) return false;
+    const step: -1 | 1 = delta > 0 ? 1 : -1;
+    if (this.phase === "select_checkpoint") {
+      if (this.candidates.length === 0) return false;
+      const next = Math.max(0, Math.min(this.candidates.length - 1, this.checkpointIndex + step));
+      const changed = next !== this.checkpointIndex;
+      this.checkpointIndex = next;
+      return changed;
+    }
+    if (this.actions.length === 0) return false;
+    const prev = this.actionIndex;
+    this.moveEnabledAction(step);
+    return this.actionIndex !== prev;
+  }
+
+  openCheckpointAt(index: number): boolean {
+    if (this.finished || this.phase !== "select_checkpoint" || index < 0 || index >= this.candidates.length) {
+      return false;
+    }
+    this.checkpointIndex = index;
+    this.enterActionPhase();
+    return true;
+  }
+
+  activateActionAt(index: number): RewindPanelOutcome | null {
+    if (this.finished || this.phase !== "select_action") return null;
+    const picked = this.actions[index];
+    if (!picked?.enabled) return null;
+    this.actionIndex = index;
+    return this.commitAction(picked.id);
+  }
+
   handleInput(data: string): RewindPanelOutcome | null {
     if (this.finished) return this.finished;
     if (matchesKey(data, "ctrl+c")) return this.finish({ kind: "cancelled" });
@@ -150,12 +189,9 @@ export class RewindPanelState {
 
   private handleCheckpointInput(data: string): RewindPanelOutcome | null {
     const total = this.candidates.length;
-    if (matchesKey(data, "up") || data === "k") {
-      this.checkpointIndex = (this.checkpointIndex - 1 + total) % total;
-      return null;
-    }
-    if (matchesKey(data, "down") || data === "j") {
-      this.checkpointIndex = (this.checkpointIndex + 1) % total;
+    const navIdx = resolveListNavigationIndex(data, this.checkpointIndex, total, Math.max(1, this.listViewportRows - 1));
+    if (navIdx !== undefined) {
+      this.checkpointIndex = navIdx;
       return null;
     }
     if (/^[1-9]$/.test(data)) {
@@ -190,7 +226,7 @@ export class RewindPanelState {
   private handleActionInput(data: string): RewindPanelOutcome | null {
     const total = this.actions.length;
     if (data === "q") return this.finish({ kind: "cancelled" });
-    if (matchesKey(data, "escape") || matchesKey(data, "left")) {
+    if (matchesKey(data, "escape") || matchesKey(data, "left") || data === "b") {
       this.phase = "select_checkpoint";
       return null;
     }

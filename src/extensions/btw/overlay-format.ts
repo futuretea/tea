@@ -1,6 +1,9 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type KeyId, Markdown, type MarkdownTheme, matchesKey, stripTerminalSequences } from "@earendil-works/pi-tui";
 import type { BtwThreadMode } from "../../core/btw/side-session.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
+import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
+import { renderDockHairline } from "../../core/tui/action-hint.js";
 import { measureVisibleWidth } from "../../core/tui-footer.js";
 import { formatTurnHeaderLines } from "../prompt-editor-ext.js";
 import type { TeaTurnTimingData } from "../working-status-ext.js";
@@ -46,6 +49,7 @@ export type BtwSpecialKey =
   | "page_down";
 
 const KEY_BINDING_MAP: ReadonlyArray<readonly [KeyId, BtwSpecialKey]> = [
+  ["ctrl+\\", "toggle_focus"],
   ["ctrl+`", "toggle_focus"],
   ["alt+/", "toggle_focus"],
   ["shift+tab", "toggle_size"],
@@ -71,6 +75,50 @@ const KEY_BINDING_MAP: ReadonlyArray<readonly [KeyId, BtwSpecialKey]> = [
   ["pageUp", "page_up"],
   ["pageDown", "page_down"],
 ];
+
+export function renderMinimizedBtwDockLines(
+  params: {
+    readonly activeMode: BtwThreadMode;
+    readonly busy: boolean;
+    readonly turns: number;
+    readonly hasDraft: boolean;
+  },
+  width: number,
+  theme: BtwOverlayTheme,
+): string[] {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const modeLabel =
+    params.activeMode === "readonly" ? "BTW · read-only" : params.activeMode === "tangent" ? "BTW · tangent" : "BTW";
+  const status = params.busy
+    ? "working..."
+    : params.turns > 0
+      ? `${params.turns} ${params.turns === 1 ? "turn" : "turns"}`
+      : params.hasDraft
+        ? "draft"
+        : "paused";
+  const left = ` ${theme.fg("accent", "▸")} ${theme.bold(theme.fg("accent", modeLabel))}  ${theme.fg("dim", status)}`;
+  const hint = theme.fg("dim", "Ctrl+\\ open · /btw clear ");
+  return [alignRowWithDroppableHint(left, hint, safeWidth), renderDockHairline(safeWidth, theme)];
+}
+
+export function registerBtwToggleShortcuts(
+  pi: ExtensionAPI,
+  toggleDrawer: (ctx: ExtensionContext) => void,
+): void {
+  if (typeof pi.registerShortcut !== "function") return;
+  pi.registerShortcut("ctrl+\\", {
+    description: "Toggle BTW bottom console drawer",
+    handler: toggleDrawer,
+  });
+  pi.registerShortcut("ctrl+`", {
+    description: "Toggle BTW bottom console drawer (alias)",
+    handler: toggleDrawer,
+  });
+  pi.registerShortcut("alt+/", {
+    description: "Toggle BTW bottom console drawer (alias)",
+    handler: toggleDrawer,
+  });
+}
 
 export function matchSpecialKey(data: string): BtwSpecialKey | null {
   for (const [keyId, action] of KEY_BINDING_MAP) {

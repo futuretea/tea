@@ -15,7 +15,8 @@ import {
   runSubagent,
 } from "../../core/subagent-policy.js";
 import type { ActiveSubagentWidgetEntry } from "../../core/subagent-render.js";
-import { makeCachedLinesComponent, renderSubagentResultLines } from "../../core/subagent-render.js";
+import { renderSubagentResultLines } from "../../core/subagent-render.js";
+import { makeToggleableLinesComponent } from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { type SessionModelRuntimeCache, recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
 import { readSessionPlanState } from "../plan/plan-state.js";
@@ -82,10 +83,10 @@ export function registerBackgroundSubagentRenderer(pi: ExtensionAPI): void {
     const contentText = typeof message.content === "string" ? message.content : "";
     const keyHintFn = (options as { keyHint?: (binding: string, desc: string) => string } | undefined)?.keyHint;
     const expandHint = typeof keyHintFn === "function" ? keyHintFn("app.tools.expand", "to expand") : undefined;
-    return makeCachedLinesComponent((width) =>
+    return makeToggleableLinesComponent(options.expanded, (width, isExpanded) =>
       renderSubagentResultLines(
         { content: [{ type: "text", text: contentText }], details: message.details },
-        { expanded: options.expanded, isPartial: false, padX: 1, ...(expandHint ? { expandHint } : {}) },
+        { expanded: isExpanded, isPartial: false, padX: 1, ...(expandHint ? { expandHint } : {}) },
         width,
         theme as FooterThemeAdapter,
       ),
@@ -221,7 +222,14 @@ export class BackgroundSubagentManager {
       onDetailChange: (detail) => {
         if (this.sessionEpoch !== startEpoch || !this.running.has(entry.id)) return;
         entry.detail = detail;
-        this.activeRuns.set(widgetKey, { id: widgetKey, role: `@${entry.role} [${entry.id}]`, model: entry.model, detail, startedAt: entry.startedAt });
+        this.activeRuns.set(widgetKey, {
+          id: widgetKey,
+          dashboardRunId: entry.id,
+          role: `@${entry.role} [${entry.id}]`,
+          model: entry.model,
+          detail,
+          startedAt: entry.startedAt,
+        });
         syncActiveSubagentsWidget(ctx, this.activeRuns);
       },
     });
@@ -278,7 +286,14 @@ export class BackgroundSubagentManager {
       controller,
     };
     this.running.set(bgId, entry);
-    this.activeRuns.set(widgetKey, { id: widgetKey, role: `@${role} [${bgId}]`, model, detail: entry.detail, startedAt });
+    this.activeRuns.set(widgetKey, {
+      id: widgetKey,
+      dashboardRunId: bgId,
+      role: `@${role} [${bgId}]`,
+      model,
+      detail: entry.detail,
+      startedAt,
+    });
     syncActiveSubagentsWidget(args.ctx, this.activeRuns);
     this.onChange?.();
 

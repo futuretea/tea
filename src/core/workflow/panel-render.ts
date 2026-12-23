@@ -1,5 +1,5 @@
 import { alignRowWithDroppableHint } from "../subagent-render.js";
-import { type ActionHintItem, renderFittedActionHints } from "../tui/action-hint.js";
+import { type ActionHintItem, type MouseHitBox, renderFittedActionHints } from "../tui/action-hint.js";
 import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 import type { DiscoveredWorkflow, WorkflowSource } from "./catalog.js";
@@ -52,17 +52,28 @@ export function renderWorkflowPanelHeader(args: {
   runScrollTag?: string;
   width: number;
   theme: FooterThemeAdapter;
+  headerRow?: number;
+  onTabHits?: (hits: readonly MouseHitBox<WorkflowPanelTab>[]) => void;
 }): string {
-  const { tab, hasActiveRun, catalogCount, runScrollTag, width, theme } = args;
+  const { tab, hasActiveRun, catalogCount, runScrollTag, width, theme, headerRow = 1, onTabHits } = args;
   const runPill = tab === "run"
     ? theme.bold(theme.fg("accent", "[Active Run]"))
     : theme.fg(hasActiveRun ? "muted" : "dim", "Active Run");
   const catPill = tab === "catalog"
     ? theme.bold(theme.fg("accent", `[Catalog (${catalogCount})]`))
     : theme.fg("muted", `Catalog (${catalogCount})`);
+  if (onTabHits) {
+    const runStart = 2;
+    const runEnd = Math.min(width, runStart + measureVisibleWidth(runPill));
+    const catStart = runEnd + 2;
+    const catEnd = Math.min(width, catStart + measureVisibleWidth(catPill));
+    const hits: MouseHitBox<WorkflowPanelTab>[] = [];
+    if (runEnd > runStart) hits.push({ row: headerRow, startX: runStart, endX: runEnd, value: "run" });
+    if (catEnd > catStart) hits.push({ row: headerRow, startX: catStart, endX: catEnd, value: "catalog" });
+    onTabHits(hits);
+  }
   const left = `  ${runPill}  ${catPill}`;
-  const rightPrefix = tab === "run" && runScrollTag ? `${runScrollTag} · ` : "";
-  const right = theme.fg("dim", `${rightPrefix}Tab switch · Esc close `);
+  const right = tab === "run" && runScrollTag ? theme.fg("dim", `${runScrollTag} `) : "";
   return alignRowWithDroppableHint(left, right, width);
 }
 
@@ -154,9 +165,13 @@ export function renderWorkflowCatalogSection(args: {
   maxListRows: number;
   innerWidth: number;
   theme: FooterThemeAdapter;
+  baseRow?: number;
+  onRowHits?: (rowMap: ReadonlyMap<number, number>) => void;
 }): string[] {
-  const { rows, selectedIndex, maxListRows, innerWidth, theme } = args;
+  const { rows, selectedIndex, maxListRows, innerWidth, theme, baseRow = 3, onRowHits } = args;
+  const rowMap = new Map<number, number>();
   if (rows.length === 0) {
+    onRowHits?.(rowMap);
     return [truncateAnsiToWidth(`  ${theme.fg("dim", "No workflows found. Press n to create one.")}`, innerWidth)];
   }
   const totalBudget = Math.max(1, maxListRows);
@@ -166,8 +181,10 @@ export function renderWorkflowCatalogSection(args: {
   const end = Math.min(rows.length, start + windowSize);
   const out: string[] = [];
   for (let i = start; i < end; i += 1) {
+    rowMap.set(baseRow + out.length, i);
     out.push(renderCatalogRowLine(rows[i]!, i === selectedIndex, innerWidth, theme));
   }
+  onRowHits?.(rowMap);
   if (paginated) {
     out.push(truncateAnsiToWidth(`  ${theme.fg("dim", `Showing ${start + 1}-${end} of ${rows.length} (↑/↓ to move)`)}`, innerWidth));
   }

@@ -8,6 +8,7 @@ import {
 } from "../subagent-activity.js";
 import {
   type ActionHintItem,
+  type MouseHitBox,
   computeBoundedListWindow,
   renderFittedActionHints,
   renderPanelBottomRule,
@@ -38,8 +39,15 @@ const MAX_LIST_ROWS = 8;
 const MAX_DETAIL_VIEWPORT_ROWS = 14;
 const STATUS_BADGE_WIDTH = 7;
 
+export interface SubagentDashboardHitMap {
+  readonly tabHits: readonly MouseHitBox<SubagentDashboardTab>[];
+  readonly runRowMap: ReadonlyMap<number, number>;
+  readonly agentRowMap: ReadonlyMap<number, number>;
+}
+
 export interface SubagentDashboardRenderOptions {
   readonly terminalRows?: number;
+  readonly onHitMap?: (map: SubagentDashboardHitMap) => void;
 }
 
 function formatStatusInline(status: string, theme: FooterThemeAdapter, padWidth = 0): string {
@@ -57,17 +65,35 @@ function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
 }
 
-function renderTabBar(active: SubagentDashboardTab, runningCount: number, historyCount: number, agentCount: number, width: number, theme: FooterThemeAdapter): string {
+function renderTabBar(
+  active: SubagentDashboardTab,
+  runningCount: number,
+  historyCount: number,
+  agentCount: number,
+  width: number,
+  theme: FooterThemeAdapter,
+  tabRow: number,
+): { readonly line: string; readonly tabHits: readonly MouseHitBox<SubagentDashboardTab>[] } {
   const totalRuns = runningCount + historyCount;
   const tabs: Array<{ id: SubagentDashboardTab; label: string }> = [
     { id: "runs", label: `Runs (${runningCount > 0 ? `${runningCount} running/` : ""}${totalRuns})` },
     { id: "agents", label: `Agents (${agentCount})` },
     { id: "settings", label: "Settings" },
   ];
-  const rendered = tabs.map((t) =>
-    t.id === active ? theme.bold(theme.fg("accent", `[${t.label}]`)) : theme.fg("dim", t.label),
-  );
-  return clamp(`  ${rendered.join("  ")}`, width);
+  const tabHits: MouseHitBox<SubagentDashboardTab>[] = [];
+  let cursorX = 2;
+  const rendered = tabs.map((t, idx) => {
+    if (idx > 0) cursorX += 2;
+    const styled =
+      t.id === active ? theme.bold(theme.fg("accent", `[${t.label}]`)) : theme.fg("dim", t.label);
+    const w = measureVisibleWidth(styled);
+    if (cursorX < width) {
+      tabHits.push({ row: tabRow, startX: cursorX, endX: Math.min(width, cursorX + w), value: t.id });
+    }
+    cursorX += w;
+    return styled;
+  });
+  return { line: clamp(`  ${rendered.join("  ")}`, width), tabHits };
 }
 
 function renderRunRow(row: SubagentDashboardRunRow, focused: boolean, width: number, theme: FooterThemeAdapter, nowMs: number): string {
@@ -108,6 +134,8 @@ function renderRunsTab(
   theme: FooterThemeAdapter,
   nowMs: number,
   terminalRows?: number,
+  baseRow = 3,
+  runRowMap?: Map<number, number>,
 ): string[] {
   const snap = state.snapshot;
   const rows = snap.runRows;
@@ -125,10 +153,12 @@ function renderRunsTab(
     maxRows: 18,
     defaultRows: MAX_LIST_ROWS,
   });
+  state.setListViewportRows(maxListRows);
   const win = computeBoundedListWindow(rows.length, snap.runIndex, maxListRows);
   const out: string[] = [];
   if (win.start > 0) out.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, width));
   for (let i = win.start; i < win.end; i += 1) {
+    runRowMap?.set(baseRow + out.length, i);
     out.push(renderRunRow(rows[i]!, i === snap.runIndex, width, theme, nowMs));
   }
   if (win.end < rows.length) out.push(clamp(`  ${theme.fg("dim", `… ${rows.length - win.end} below`)}`, width));
@@ -152,6 +182,8 @@ function renderAgentsTab(
   width: number,
   theme: FooterThemeAdapter,
   terminalRows?: number,
+  baseRow = 3,
+  agentRowMap?: Map<number, number>,
 ): string[] {
   const { agents } = state.snapshot.data;
   if (agents.length === 0) return [clamp(`  ${theme.fg("muted", "No agent roles available.")}`, width)];
@@ -169,11 +201,14 @@ function renderAgentsTab(
     const slots = agents.length * 2 <= lineBudget ? agents.length : Math.max(1, Math.floor(Math.max(2, lineBudget - 2) / 2));
     maxAgentRows = slots;
   }
+  state.setListViewportRows(maxAgentRows * 2);
   const win = computeBoundedListWindow(agents.length, state.snapshot.agentIndex, maxAgentRows);
   const out: string[] = [];
   if (win.start > 0) out.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, width));
   for (let i = win.start; i < win.end; i += 1) {
-    out.push(...renderAgentRow(agents[i]!, i === state.snapshot.agentIndex, width, theme));
+    const agentLines = renderAgentRow(agents[i]!, i === state.snapshot.agentIndex, width, theme);
+    for (let r = 0; r < agentLines.length; r += 1) agentRowMap?.set(baseRow + out.length + r, i);
+    out.push(...agentLines);
   }
   if (win.end < agents.length) out.push(clamp(`  ${theme.fg("dim", `… ${agents.length - win.end} below`)}`, width));
   return out;
@@ -401,18 +436,25 @@ export function renderSubagentDashboard(
   if (safeWidth === 0) return [];
   const nowMs = now();
   const snap = state.snapshot;
-  if (snap.view === "detail") return renderDetailView(state, safeWidth, theme, nowMs, options?.terminalRows);
+  if (snap.view === "detail") {
+    options?.onHitMap?.({ tabHits: [], runRowMap: new Map(), agentRowMap: new Map() });
+    return renderDetailView(state, safeWidth, theme, nowMs, options?.terminalRows);
+  }
 
+  const tabs = renderTabBar(snap.tab, snap.data.running.length, snap.data.history.length, snap.data.agents.length, safeWidth, theme, 1);
+  const runRowMap = new Map<number, number>();
+  const agentRowMap = new Map<number, number>();
   const body =
     snap.tab === "runs"
-      ? renderRunsTab(state, safeWidth, theme, nowMs, options?.terminalRows)
+      ? renderRunsTab(state, safeWidth, theme, nowMs, options?.terminalRows, 3, runRowMap)
       : snap.tab === "agents"
-        ? renderAgentsTab(state, safeWidth, theme, options?.terminalRows)
+        ? renderAgentsTab(state, safeWidth, theme, options?.terminalRows, 3, agentRowMap)
         : renderSettingsTab(state, safeWidth, theme);
+  options?.onHitMap?.({ tabHits: tabs.tabHits, runRowMap, agentRowMap });
 
   return [
     renderPanelDivider("Subagents", safeWidth, theme),
-    renderTabBar(snap.tab, snap.data.running.length, snap.data.history.length, snap.data.agents.length, safeWidth, theme),
+    tabs.line,
     "",
     ...body,
     "",
