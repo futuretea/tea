@@ -1,6 +1,6 @@
 {
   "name": "@futuretea/tea",
-  "version": "0.10.4",
+  "version": "0.10.5",
   "description": "Open-source Pi CLI launcher and extension kit with profile isolation, decoupled rule/skill/agent pack mounts, runtime guardrails, external gate CLI, and role-capable isolated subagents.",
   "type": "module",
   "license": "Apache-2.0",
