@@ -126,7 +126,7 @@ function buildPlanningNoticeText(planPath: string): string {
   return [
     "[tea-plan] Plan mode is ACTIVE (project repository is strictly read-only until explicit user approval).",
     `- Write or revise the complete implementation plan ONLY at: ${planPath}`,
-    "- Project file writes, mutating shell commands, relative redirections, and dynamic shell wrappers are blocked (read-only commands and absolute literal /tmp/... redirections are allowed).",
+    "- Project file writes, mutating shell commands, and non-/tmp redirections are blocked (read-only commands and absolute literal /tmp/... redirections are allowed).",
     "- Read relevant source files first; clarify blocking ambiguities or high-impact tradeoffs with ask_user instead of guessing.",
     "- Keep the plan focused on a single deliverable slice (goals, non-goals, concrete file/module changes, risks/invariants, and final verification/review steps); simplify before submitting and omit speculative phases or unrequested promises.",
     "- For non-trivial changes, you may delegate a read-only subagent to review the plan file before calling plan_submit({ summary }) alone for user review and approval.",

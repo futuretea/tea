@@ -293,7 +293,7 @@ describe("Tea-native BTW guarded side sessions", () => {
           });
         }
         if (callStep === 5) {
-          // Turn 3 (after /plan active with allowPlanFileWrite: false): repo write, managed plan.md write, and dynamic shell all blocked!
+          // Turn 3 (after /plan active with allowPlanFileWrite: false): repo write, managed plan.md write, and mutating shell all blocked!
           return makeAssistantStream({
             role: "assistant",
             api: mod.api,
@@ -305,7 +305,7 @@ describe("Tea-native BTW guarded side sessions", () => {
             content: [
               { type: "toolCall", id: "tc-plan-repo", name: "write", arguments: { path: "plan-blocked.txt", content: "v3" } },
               { type: "toolCall", id: "tc-plan-md", name: "write", arguments: { path: join(agentDir, "plans", "20261222-p", "plan.md"), content: "# hijack" } },
-              { type: "toolCall", id: "tc-plan-sh", name: "bash", arguments: { command: "bash script.sh" } },
+              { type: "toolCall", id: "tc-plan-sh", name: "bash", arguments: { command: "rm -f script.sh" } },
             ],
           });
         }

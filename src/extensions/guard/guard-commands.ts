@@ -2,11 +2,119 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { type TeaEffectiveConfig, resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers.js";
 import { type BypassTriggerScope, type GateBypassManager, runGatesForTrigger } from "../../core/gate-engine.js";
 import {
+  type PlanModeGuardState,
+  createPlanRedirMatcher,
+  createTempRedirMatcher,
+  isManagedPlanArtifactPath,
+} from "../../core/guard/plan-guard.js";
+import {
   type GuardrailDecision,
   detectGitWriteSubcommand,
+  isShellMutatingCommand,
   scanHighConfidenceSecrets,
 } from "../../core/guardrails.js";
 import { canonicalizePathBestEffort } from "../../core/protected-paths.js";
+
+const READONLY_NOTICE_MESSAGE_TYPE = "tea-readonly-notice";
+const READONLY_PROMPT_NOTICE =
+  "[tea-readonly] Session read-only guardrail mode is ON. Do not attempt file edits, writes, or mutating shell commands; the user can run /readonly off when ready to edit.";
+const READONLY_OFF_PROMPT_NOTICE =
+  "[tea-readonly] Session read-only guardrail mode is now OFF. File edits, writes, and workspace mutations are permitted again (subject to normal guardrails).";
+const SUBAGENT_MUTATION_TOOLS = new Set(["subagent", "parallel_readonly_subagents", "workflow_step"]);
+
+export function restoreLastAnnouncedReadonly(ctx: ExtensionContext): boolean | null {
+  const sm = ctx.sessionManager as {
+    buildContextEntries?: () => ReadonlyArray<{ type?: unknown; customType?: unknown; details?: { enabled?: unknown } }>;
+    getBranch?: () => ReadonlyArray<{ type?: unknown; customType?: unknown; details?: { enabled?: unknown } }>;
+    getEntries?: () => ReadonlyArray<{ type?: unknown; customType?: unknown; details?: { enabled?: unknown } }>;
+  };
+  const entries =
+    typeof sm?.buildContextEntries === "function"
+      ? sm.buildContextEntries()
+      : typeof sm?.getBranch === "function"
+        ? sm.getBranch()
+        : sm?.getEntries?.() ?? [];
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (entry?.type === "custom_message" && entry.customType === READONLY_NOTICE_MESSAGE_TYPE) {
+      if (typeof entry.details?.enabled === "boolean") return entry.details.enabled;
+    }
+  }
+  return null;
+}
+
+export function buildReadonlyTransitionMessage(
+  active: boolean,
+  lastAnnounced: boolean | null,
+): { nextAnnounced: boolean | null; message?: { customType: string; content: string; display: false; details: { enabled: boolean } } } {
+  if (active && lastAnnounced !== true) {
+    return {
+      nextAnnounced: true,
+      message: {
+        customType: READONLY_NOTICE_MESSAGE_TYPE,
+        content: READONLY_PROMPT_NOTICE,
+        display: false,
+        details: { enabled: true },
+      },
+    };
+  }
+  if (!active && lastAnnounced === true) {
+    return {
+      nextAnnounced: false,
+      message: {
+        customType: READONLY_NOTICE_MESSAGE_TYPE,
+        content: READONLY_OFF_PROMPT_NOTICE,
+        display: false,
+        details: { enabled: false },
+      },
+    };
+  }
+  return { nextAnnounced: lastAnnounced };
+}
+
+export function lookupToolAnnotations(
+  pi: ExtensionAPI,
+  toolName: string,
+): { readOnlyHint?: boolean } | undefined {
+  if (typeof pi.getAllTools !== "function") return undefined;
+  try {
+    const found = pi.getAllTools().find((t) => t.name === toolName);
+    return found?.annotations;
+  } catch {
+    return undefined;
+  }
+}
+
+export function didToolResultMutateWorkspace(
+  pi: ExtensionAPI,
+  event: { toolName: string; isError?: boolean; input?: unknown; details?: unknown },
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  planMode?: PlanModeGuardState,
+): boolean {
+  if (SUBAGENT_MUTATION_TOOLS.has(event.toolName) || event.toolName === "background_task") {
+    const details = event.details as { mutated?: unknown } | undefined;
+    return details?.mutated === true;
+  }
+  const teaHome = resolveTeaHome(env);
+  if (event.toolName === "write" || event.toolName === "edit") {
+    if (event.isError) return false;
+    return !isManagedPlanArtifactPath(event.input as Record<string, unknown> | undefined, cwd, teaHome);
+  }
+  if (event.toolName === "bash" || event.toolName === "powershell") {
+    // Non-zero bash exit (e.g. `sed -i ... && failing-test`) can still have mutated workspace files.
+    const input = event.input as Record<string, unknown> | undefined;
+    const cmd = typeof input?.command === "string" ? input.command : "";
+    if (!cmd) return false;
+    const allowRedir = planMode?.active
+      ? createPlanRedirMatcher(planMode, cwd)
+      : createTempRedirMatcher([cwd, teaHome]);
+    return isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir });
+  }
+  const annotations = lookupToolAnnotations(pi, event.toolName);
+  if (annotations?.readOnlyHint === false && !event.isError) return true;
+  return false;
+}
 
 export const GATE_USAGE =
   'Usage: /gate [run|status|bypass --once "<reason>" [--trigger pre_commit|before_settle]|bypass clear]';

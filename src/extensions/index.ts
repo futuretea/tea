@@ -20,11 +20,11 @@ import { registerWorkingStatusExtension } from "./working-status-ext.js";
 
 export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   registerMountsExtension(pi, env);
-  registerGuardGateExtension(pi, env);
+  const { markWorkspaceMutated } = registerGuardGateExtension(pi, env);
   registerPlanExtension(pi, env);
   const foregroundSubagents = new ForegroundSubagentTracker();
   registerWorkflowObserverExtension(pi, env, foregroundSubagents);
-  registerSubagentExtension(pi, env, foregroundSubagents);
+  registerSubagentExtension(pi, env, foregroundSubagents, markWorkspaceMutated);
   registerAskUserExtension(pi);
   registerBgTasksExtension(pi, env);
   registerRewindExtension(pi, env);

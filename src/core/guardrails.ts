@@ -1,5 +1,5 @@
 import type { GuardrailsConfig } from "./config-layers.js";
-import { type PlanModeGuardState, evaluatePlanModeGuard } from "./guard/plan-guard.js";
+import { type PlanModeGuardState, createTempRedirMatcher, evaluatePlanModeGuard } from "./guard/plan-guard.js";
 import {
   extractFindExecCommands,
   extractGitSubcommand,
@@ -8,7 +8,7 @@ import {
   findProtectedPathHitForFile,
   findProtectedPathHitInCommand,
   formatProtectedPathBlockReason,
-  isProtectedSegmentWriter,
+  isExplicitFileWriterHead,
   matchesProtectedPath,
   parseCommandHead,
   splitShellSegments,
@@ -17,11 +17,19 @@ import { evaluateWorkflowStateGuard } from "./workflow/run-guard.js";
 
 export { matchesProtectedPath };
 
+export const DEFAULT_BASH_TIMEOUT_MS = 120_000;
+export const MAX_BASH_TIMEOUT_MS = 600_000;
+const HARD_MAX_BASH_TIMEOUT_SEC = 2_147_483;
+
+export type ReadonlySource = "session" | "config" | "subagent" | "btw-readonly";
+
 export interface GuardrailState {
   readonlyModeEnabled: boolean;
   gitWriteAuthorizedOnce: boolean;
   activeWorkflowRunPaths?: readonly string[];
   planMode?: PlanModeGuardState;
+  readonlySource?: ReadonlySource;
+  teaHome?: string;
 }
 
 export interface ToolCallGuardInput {
@@ -40,6 +48,10 @@ export interface GitWriteDetection {
   isGitWrite: boolean;
   isGitCommit: boolean;
   subcommand?: string;
+}
+
+export interface ShellMutationCheckOptions {
+  readonly isAllowedRedirTarget?: (target: string) => boolean;
 }
 
 const PEM_REDACT_REGEX =
@@ -144,6 +156,30 @@ const GIT_TAG_VALUE_FLAGS = new Set([
 ]);
 const GIT_CONFIG_READ_FLAGS = new Set(["--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin"]);
 
+function parsePositiveEnvMs(raw: string | undefined, fallbackMs: number): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) return fallbackMs;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackMs;
+}
+
+export function applyDefaultBashTimeout(
+  toolName: string,
+  input: Record<string, unknown> | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  if (!input || (toolName !== "bash" && toolName !== "powershell")) return;
+  const defaultMs = parsePositiveEnvMs(env.BASH_DEFAULT_TIMEOUT_MS, DEFAULT_BASH_TIMEOUT_MS);
+  const maxMs = Math.max(defaultMs, parsePositiveEnvMs(env.BASH_MAX_TIMEOUT_MS, MAX_BASH_TIMEOUT_MS));
+  const defaultSec = Math.min(HARD_MAX_BASH_TIMEOUT_SEC, Math.max(1, Math.ceil(defaultMs / 1000)));
+  const maxSec = Math.min(HARD_MAX_BASH_TIMEOUT_SEC, Math.max(defaultSec, Math.ceil(maxMs / 1000)));
+  if (input.timeout === undefined) {
+    input.timeout = defaultSec;
+  } else if (typeof input.timeout === "number" && Number.isFinite(input.timeout) && input.timeout > maxSec) {
+    input.timeout = maxSec;
+  }
+}
+
 function hasPositionalGitArg(rest: readonly string[], valueFlags: ReadonlySet<string>): boolean {
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i] ?? "";
@@ -208,48 +244,12 @@ function isGitReadonlyMutating(args: string[]): boolean {
 }
 
 function isCommandHeadMutating(head: { bin: string; args: string[] }): boolean {
-  if (isProtectedSegmentWriter(head) || READONLY_DIRECT_MUTATOR_BINS.has(head.bin)) return true;
-  if (head.bin === "git") return isGitReadonlyMutating(head.args);
   if (head.bin === "find") return head.args.includes("-delete");
+  if (isExplicitFileWriterHead(head) || READONLY_DIRECT_MUTATOR_BINS.has(head.bin)) return true;
+  if (head.bin === "git") return isGitReadonlyMutating(head.args);
   if (PKG_MANAGER_BINS.has(head.bin)) {
     const sub = head.args.find((a) => !a.startsWith("-"));
     return Boolean(sub && PKG_MUTATING_SUBCOMMANDS.has(sub));
-  }
-  return false;
-}
-
-const STRICT_DYNAMIC_SHELL_BINS = new Set([
-  "sh",
-  "bash",
-  "zsh",
-  "dash",
-  "ksh",
-  "pwsh",
-  "powershell",
-  "eval",
-  "source",
-  ".",
-]);
-const STRICT_INTERPRETER_BINS = new Set(["python", "python3", "node", "perl", "ruby", "php", "lua"]);
-const STRICT_PYTHON_VERSIONED_RE = /^python\d+(?:\.\d+)*$/;
-const STRICT_AWK_BINS = new Set(["awk", "gawk", "mawk", "nawk"]);
-const STRICT_INFO_FLAGS = new Set(["-v", "-V", "--version", "-h", "--help"]);
-const STRICT_UNSAFE_HEAD_RE = /[$`*?[\]{}]/;
-const STRICT_AWK_UNSAFE_RE = /[>|]|\bsystem\s*\(|\bgetline\b/;
-const STRICT_AWK_FILE_FLAG_RE = /^(?:--(?:file|include)(?:=|$)|-[A-Za-z]*[fi])/;
-
-export interface ShellMutationCheckOptions {
-  readonly isAllowedRedirTarget?: (target: string) => boolean;
-  readonly strictFailClosedShell?: boolean;
-}
-
-function isStrictShellHeadUnsafe(segment: string, head: { bin: string; args: string[] }): boolean {
-  if (segment.includes("$'") || STRICT_UNSAFE_HEAD_RE.test(head.bin)) return true;
-  if (STRICT_INTERPRETER_BINS.has(head.bin) || STRICT_PYTHON_VERSIONED_RE.test(head.bin)) {
-    return head.args.length === 0 || segment.includes("<<<") || !head.args.every((arg) => STRICT_INFO_FLAGS.has(arg));
-  }
-  if (STRICT_AWK_BINS.has(head.bin)) {
-    return head.args.some((arg) => STRICT_AWK_UNSAFE_RE.test(arg) || STRICT_AWK_FILE_FLAG_RE.test(arg));
   }
   return false;
 }
@@ -264,14 +264,10 @@ function isShellSegmentMatching(
   if (extractRedirectionTargets(segment).some((target) => !allowRedir(target))) return true;
   const head = parseCommandHead(segment);
   if (!head) return false;
-  const strictShell = options?.strictFailClosedShell === true;
-  if (strictShell && isStrictShellHeadUnsafe(segment, head)) return true;
   const nested = extractNestedShellCommand(head.bin, head.args);
   if (nested) {
-    if (strictShell && head.bin === "eval" && /[$`]/.test(nested)) return true;
     return hasMatchingShellSegment(nested, matchHead, depth + 1, options);
   }
-  if (strictShell && STRICT_DYNAMIC_SHELL_BINS.has(head.bin)) return true;
   if (head.bin === "find" && extractFindExecCommands(head.args).some((cmd) => hasMatchingShellSegment(cmd, matchHead, depth + 1, options))) {
     return true;
   }
@@ -431,30 +427,48 @@ function readFileTargetPath(input: Record<string, unknown>): string {
   return typeof input.file_path === "string" ? input.file_path : "";
 }
 
+function formatReadonlyReason(source: ReadonlySource, subject: string, action: "edits" | "mutations"): string {
+  if (source === "subagent") {
+    return `[guard-readonly] Blocked ${subject} in a read-only subagent. Delegate to a writable subagent or request edits in the parent session.`;
+  }
+  if (source === "btw-readonly") {
+    return `[guard-readonly] Blocked ${subject} in a read-only /btw side session. Close /btw or start a writable session to allow ${action}.`;
+  }
+  if (source === "config") {
+    return `[guard-readonly] Blocked ${subject} while read-only mode is enabled by configuration (guardrails.readonly). Update tea.config.json/tea.local.json to allow ${action}.`;
+  }
+  return `[guard-readonly] Blocked ${subject} while read-only mode is enabled. Run /readonly off to allow ${action}.`;
+}
+
 function evaluateReadonlyGuard(
   call: ToolCallGuardInput,
   readonlyActive: boolean,
+  readonlySource: ReadonlySource,
+  teaHome?: string,
 ): GuardrailDecision | null {
   if (!readonlyActive) return null;
   if (isFileWriteTool(call.toolName)) {
     return {
       action: "block",
       ruleId: "guard-readonly",
-      reason: `[guard-readonly] Blocked "${call.toolName}" while read-only mode is enabled. Run /readonly off to allow edits.`,
+      reason: formatReadonlyReason(readonlySource, `"${call.toolName}"`, "edits"),
     };
   }
-  if (isShellTool(call.toolName) && isShellMutatingCommand(readShellCommand(call.input))) {
-    return {
-      action: "block",
-      ruleId: "guard-readonly",
-      reason: "[guard-readonly] Blocked mutating shell command while read-only mode is enabled. Run /readonly off to allow mutations.",
-    };
+  if (isShellTool(call.toolName)) {
+    const allowRedir = createTempRedirMatcher([call.cwd, call.policyBaseCwd, teaHome]);
+    if (isShellMutatingCommand(readShellCommand(call.input), 0, { isAllowedRedirTarget: allowRedir })) {
+      return {
+        action: "block",
+        ruleId: "guard-readonly",
+        reason: formatReadonlyReason(readonlySource, "mutating shell command", "mutations"),
+      };
+    }
   }
   if (call.toolAnnotations?.readOnlyHint === false) {
     return {
       action: "block",
       ruleId: "guard-readonly",
-      reason: `[guard-readonly] Blocked mutating tool "${call.toolName}" while read-only mode is enabled. Run /readonly off to allow mutations.`,
+      reason: formatReadonlyReason(readonlySource, `mutating tool "${call.toolName}"`, "mutations"),
     };
   }
   return null;
@@ -483,7 +497,7 @@ function evaluateProtectedPathsGuard(
 
 function isShellSecretWriteCommand(command: string, depth = 0): boolean {
   if (!command) return false;
-  return hasMatchingShellSegment(command, isProtectedSegmentWriter, depth);
+  return hasMatchingShellSegment(command, isExplicitFileWriterHead, depth);
 }
 
 function evaluateSecretDropGuard(
@@ -533,10 +547,11 @@ export function evaluateToolCallGuardrail(
   state: GuardrailState,
 ): GuardrailDecision {
   const readonlyActive = state.readonlyModeEnabled || config.readonly;
+  const readonlySource: ReadonlySource = state.readonlySource ?? (config.readonly ? "config" : "session");
   return (
-    evaluateReadonlyGuard(call, readonlyActive) ??
+    evaluateReadonlyGuard(call, readonlyActive, readonlySource, state.teaHome) ??
     evaluatePlanModeGuard(call, state.planMode, (cmd, allowRedir) =>
-      isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir, strictFailClosedShell: true }),
+      isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir }),
     ) ??
     evaluateProtectedPathsGuard(call, config.protectedPaths ?? []) ??
     (config.protectWorkflowState !== false

@@ -1,5 +1,7 @@
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
-import type { SubagentCapability } from "../config-schema.js";
+import type { GuardrailsConfig, SubagentCapability } from "../config-schema.js";
+import { type PlanModeGuardState, createTempRedirMatcher } from "../guard/plan-guard.js";
+import { detectGitWriteSubcommand, evaluateToolCallGuardrail, isShellMutatingCommand } from "../guardrails.js";
 
 export const READONLY_SUBAGENT_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const SHELL_SUBAGENT_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
@@ -127,4 +129,95 @@ export function clampEphemeralCacheRetention(optionsArg: unknown): unknown {
     return optionsArg;
   }
   return { ...opts, cacheRetention: "short" };
+}
+
+export interface SubagentLivePolicy {
+  guardrails?: GuardrailsConfig;
+  readonlyModeEnabled?: boolean;
+  planMode?: PlanModeGuardState;
+  activeWorkflowRunPaths?: readonly string[];
+}
+
+export interface SubagentPolicyEvalRequest {
+  cwd: string;
+  agentDir: string;
+  readonlyModeEnabled?: boolean;
+  planMode?: PlanModeGuardState;
+  activeWorkflowRunPaths?: readonly string[];
+  resolvePolicy?: () => SubagentLivePolicy;
+}
+
+export function resolveEffectiveSubagentPolicy(
+  request: SubagentPolicyEvalRequest,
+  capability: SubagentCapability,
+  fallbackGuardrails: GuardrailsConfig,
+) {
+  const live = request.resolvePolicy?.();
+  return {
+    guardrails: live?.guardrails ?? fallbackGuardrails,
+    readonlyModeEnabled:
+      capability === "readonly-shell" || (live?.readonlyModeEnabled ?? request.readonlyModeEnabled ?? false),
+    activeWorkflowRunPaths: live?.activeWorkflowRunPaths ?? request.activeWorkflowRunPaths,
+    planMode: live && "planMode" in live ? live.planMode : request.planMode,
+  };
+}
+
+export function evaluateSubagentToolBlock(
+  toolName: string,
+  rawInput: unknown,
+  request: SubagentPolicyEvalRequest,
+  capability: SubagentCapability,
+  allowedToolSet: ReadonlySet<string>,
+  effectiveGuardrails: GuardrailsConfig,
+): string | null {
+  if (!allowedToolSet.has(toolName)) {
+    return `Subagent policy (${capability}) blocked disallowed tool '${toolName}'.`;
+  }
+  if (capability === "readonly") return null;
+
+  const input = (rawInput ?? {}) as Record<string, unknown>;
+  const policy = resolveEffectiveSubagentPolicy(request, capability, effectiveGuardrails);
+  const decision = evaluateToolCallGuardrail(
+    { toolName, input, cwd: request.cwd },
+    policy.guardrails,
+    {
+      readonlyModeEnabled: policy.readonlyModeEnabled,
+      gitWriteAuthorizedOnce: false,
+      activeWorkflowRunPaths: policy.activeWorkflowRunPaths,
+      planMode: policy.planMode,
+      teaHome: request.agentDir,
+      ...(capability === "readonly-shell" ? { readonlySource: "subagent" as const } : {}),
+    },
+  );
+  if (decision.action === "block") return decision.reason;
+
+  // Even if gitWriteAuth is disabled globally, subagents must never bypass parent pre_commit gates.
+  if (toolName === "bash" || toolName === "powershell") {
+    const cmd = typeof input.command === "string" ? input.command : "";
+    if (cmd && detectGitWriteSubcommand(cmd).isGitCommit) {
+      return '[guard-subagent-git] Blocked "git commit" inside isolated subagent (pre_commit gates require parent session).';
+    }
+  }
+  return null;
+}
+
+export function recordSubagentMutation(
+  toolName: string,
+  input: Record<string, unknown> | undefined,
+  isError: boolean,
+  cwd: string,
+  agentDir: string,
+  tracker: { mutated: boolean },
+): void {
+  if (toolName === "write" || toolName === "edit") {
+    if (!isError) tracker.mutated = true;
+    return;
+  }
+  if (toolName === "bash" || toolName === "powershell") {
+    // Non-zero bash exit (e.g. `sed -i ... && failing-test`) can still have mutated workspace files.
+    const cmd = typeof input?.command === "string" ? input.command : "";
+    if (cmd && isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: createTempRedirMatcher([cwd, agentDir]) })) {
+      tracker.mutated = true;
+    }
+  }
 }

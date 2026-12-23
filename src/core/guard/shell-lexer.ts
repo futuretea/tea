@@ -1,5 +1,5 @@
 interface QuoteScanState {
-  quote: "'" | '"' | "$'" | null;
+  quote: "'" | '"' | null;
   escaped: boolean;
 }
 
@@ -7,16 +7,20 @@ interface SegmentScanState {
   current: string;
   inSingle: boolean;
   inDouble: boolean;
-  inAnsiSingle: boolean;
   escaped: boolean;
 }
 
-import { readQuotedPiece } from "./shell-ansi-c.js";
-
-export type ShellStep =
+type RawShellStep =
   | { kind: "segment"; text: string }
   | { kind: "subshell"; raw: string };
 
+interface PendingHeredoc {
+  delim: string;
+  stripTabs: boolean;
+  quoted: boolean;
+}
+
+const MAX_SUBSHELL_FLATTEN_DEPTH = 16;
 const CONDITIONAL_PREFIX_KEYWORDS = new Set(["if", "elif", "while", "until", "then", "else", "do", "!"]);
 const SUBSHELL_PREFIX_KEYWORDS = new Set([
   "if",
@@ -31,12 +35,6 @@ const SUBSHELL_PREFIX_KEYWORDS = new Set([
   "!",
   "{",
 ]);
-
-interface PendingHeredoc {
-  delim: string;
-  stripTabs: boolean;
-  quoted: boolean;
-}
 
 function isSubshellPrefix(current: string): boolean {
   const trimmed = current.trim();
@@ -54,67 +52,64 @@ function skipLineComment(text: string, hashIdx: number): number {
   return j - 1;
 }
 
-function advanceQuoteScanMeta(text: string, i: number, state: QuoteScanState): number {
-  const ch = text[i] ?? "";
-  if (state.escaped) { state.escaped = false; return 1; }
-  if (state.quote === "$'") {
-    if (ch === "\\") state.escaped = true;
-    else if (ch === "'") state.quote = null;
-    return 1;
+function readSimpleQuotedPiece(text: string, start: number, quote: "'" | '"'): { text: string; nextIdx: number } {
+  let out = "";
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i] ?? "";
+    if (ch === quote) return { text: out, nextIdx: i + 1 };
+    if (quote === '"' && ch === "\\" && i + 1 < text.length) {
+      out += text[i + 1] ?? "";
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
   }
-  if (ch === "\\" && state.quote !== "'") { state.escaped = true; return 1; }
-  if (state.quote) { if (ch === state.quote) state.quote = null; return 1; }
-  if (ch === "$" && text[i + 1] === "'") { state.quote = "$'"; return 2; }
-  if (ch === "'" || ch === '"') { state.quote = ch; return 1; }
-  return 0;
+  return { text: out, nextIdx: i };
 }
 
-function readRedirSubPiece(segment: string, j: number): { raw: string; decoded: string; nextIdx: number } | null {
+function advanceQuoteScanMeta(text: string, i: number, state: QuoteScanState): boolean {
+  const ch = text[i] ?? "";
+  if (state.escaped) { state.escaped = false; return true; }
+  if (ch === "\\" && state.quote !== "'") { state.escaped = true; return true; }
+  if (state.quote) { if (ch === state.quote) state.quote = null; return true; }
+  if (ch === "'" || ch === '"') { state.quote = ch; return true; }
+  return false;
+}
+
+function readRedirSubPiece(segment: string, j: number): { text: string; nextIdx: number } | null {
   const ch = segment[j] ?? "";
-  if (ch === "$" && segment[j + 1] === "'") {
-    const piece = readQuotedPiece(segment, j, "$'");
-    return { raw: segment.slice(j, piece.nextIdx), decoded: piece.text, nextIdx: piece.nextIdx };
-  }
   if (ch === "$" && segment[j + 1] === "(") {
     const sub = consumeBalancedParenSubshell(segment, j, 2);
-    return { raw: sub.raw, decoded: sub.raw, nextIdx: sub.end + 1 };
+    return { text: sub.raw, nextIdx: sub.end + 1 };
   }
   if (ch === "`") {
     const sub = consumeBacktickSubshell(segment, j, false);
-    const text = sub ? sub.raw : segment.slice(j);
-    return { raw: text, decoded: text, nextIdx: sub ? sub.end + 1 : segment.length };
+    return { text: sub ? sub.raw : segment.slice(j), nextIdx: sub ? sub.end + 1 : segment.length };
   }
-  if (ch === "'" || ch === '"') {
-    const piece = readQuotedPiece(segment, j, ch);
-    return { raw: piece.text, decoded: piece.text, nextIdx: piece.nextIdx };
-  }
-  if (ch === "\\" && j + 1 < segment.length) {
-    const text = segment[j + 1] ?? "";
-    return { raw: text, decoded: text, nextIdx: j + 2 };
-  }
+  if (ch === "'" || ch === '"') return readSimpleQuotedPiece(segment, j, ch);
+  if (ch === "\\" && j + 1 < segment.length) return { text: segment[j + 1] ?? "", nextIdx: j + 2 };
   return null;
 }
 
-function readRedirToken(segment: string, start: number): { target: string; decodedTarget?: string; nextIdx: number } {
+function readRedirToken(segment: string, start: number): { target: string; nextIdx: number } {
   let j = start;
   while (j < segment.length && (segment[j] === " " || segment[j] === "\t")) j += 1;
-  let raw = "";
-  let decoded = "";
+  let target = "";
   while (j < segment.length) {
     const piece = readRedirSubPiece(segment, j);
-    if (piece) { raw += piece.raw; decoded += piece.decoded; j = piece.nextIdx; continue; }
+    if (piece) { target += piece.text; j = piece.nextIdx; continue; }
     const ch = segment[j] ?? "";
     if (/[\s;&|<>()]/.test(ch)) break;
-    raw += ch;
-    decoded += ch;
+    target += ch;
     j += 1;
   }
-  return { target: raw, ...(decoded && decoded !== raw ? { decodedTarget: decoded } : {}), nextIdx: j };
+  return { target, nextIdx: j };
 }
 
 function consumeRedirOperator(segment: string, gtIndex: number): number | null {
   const next = segment[gtIndex + 1] ?? "";
-  // Process substitution >(cmd) is handled as a subshell, not a file redirection.
   if (next === "(") return null;
   if (next === ">" || next === "|") return gtIndex + 2;
   if (next === "&") {
@@ -142,8 +137,7 @@ function stripLeadingDoubleBracketBody(segment: string): string {
 
   const state: QuoteScanState = { quote: null, escaped: false };
   for (let i = 2; i < rest.length; i += 1) {
-    const consumed = advanceQuoteScanMeta(rest, i, state);
-    if (consumed > 0) { i += consumed - 1; continue; }
+    if (advanceQuoteScanMeta(rest, i, state)) continue;
     if (isClosingDoubleBracketAt(rest, i)) return rest.slice(i + 2);
   }
   return segment;
@@ -153,8 +147,7 @@ function findMatchingArithmeticEnd(text: string, start: number): number {
   let parenDepth = 2;
   const state: QuoteScanState = { quote: null, escaped: false };
   for (let j = start + 3; j < text.length; j += 1) {
-    const consumed = advanceQuoteScanMeta(text, j, state);
-    if (consumed > 0) { j += consumed - 1; continue; }
+    if (advanceQuoteScanMeta(text, j, state)) continue;
     if (text[j] === "(") parenDepth += 1;
     else if (text[j] === ")") {
       parenDepth -= 1;
@@ -164,13 +157,6 @@ function findMatchingArithmeticEnd(text: string, start: number): number {
   return text.length - 1;
 }
 
-function appendRedirTarget(targets: string[], scannable: string, afterOp: number): number {
-  const { target, decodedTarget, nextIdx } = readRedirToken(scannable, afterOp);
-  targets.push(target || "<unresolved-redirection>");
-  if (decodedTarget) targets.push(decodedTarget);
-  return nextIdx;
-}
-
 export function extractRedirectionTargets(segment: string): string[] {
   if (!segment.includes(">")) return [];
   const scannable = stripLeadingDoubleBracketBody(segment);
@@ -178,9 +164,8 @@ export function extractRedirectionTargets(segment: string): string[] {
   const state: QuoteScanState = { quote: null, escaped: false };
 
   for (let i = 0; i < scannable.length; i += 1) {
+    if (advanceQuoteScanMeta(scannable, i, state)) continue;
     const ch = scannable[i] ?? "";
-    const consumed = advanceQuoteScanMeta(scannable, i, state);
-    if (consumed > 0) { i += consumed - 1; continue; }
     if (ch === "$" && scannable[i + 1] === "(" && scannable[i + 2] === "(") {
       i = findMatchingArithmeticEnd(scannable, i);
       continue;
@@ -190,35 +175,24 @@ export function extractRedirectionTargets(segment: string): string[] {
 
     const afterOp = consumeRedirOperator(scannable, i);
     if (afterOp === null) { i += 1; continue; }
-    i = Math.max(i, appendRedirTarget(targets, scannable, afterOp) - 1);
+    const { target, nextIdx } = readRedirToken(scannable, afterOp);
+    targets.push(target || "<unresolved-redirection>");
+    i = Math.max(i, nextIdx - 1);
   }
   return targets;
 }
 
-function consumeAnsiSingleChar(ch: string, state: SegmentScanState): number {
-  state.current += ch;
-  if (ch === "\\") state.escaped = true;
-  else if (ch === "'") state.inAnsiSingle = false;
-  return 1;
-}
-
-function consumeQuoteOrEscape(text: string, i: number, state: SegmentScanState): number {
-  const ch = text[i] ?? "";
-  if (state.escaped) { state.current += ch; state.escaped = false; return 1; }
-  if (state.inAnsiSingle) return consumeAnsiSingleChar(ch, state);
-  if (ch === "\\" && !state.inSingle) { state.current += ch; state.escaped = true; return 1; }
-  if (isUnquoted(state) && ch === "$" && text[i + 1] === "'") {
-    state.inAnsiSingle = true;
-    state.current += "$'";
-    return 2;
-  }
-  if (ch === "'" && !state.inDouble) { state.inSingle = !state.inSingle; state.current += ch; return 1; }
-  if (ch === '"' && !state.inSingle) { state.inDouble = !state.inDouble; state.current += ch; return 1; }
-  return 0;
-}
-
 function isUnquoted(state: SegmentScanState): boolean {
-  return !state.inSingle && !state.inDouble && !state.inAnsiSingle;
+  return !state.inSingle && !state.inDouble;
+}
+
+function consumeQuoteOrEscape(text: string, i: number, state: SegmentScanState): boolean {
+  const ch = text[i] ?? "";
+  if (state.escaped) { state.current += ch; state.escaped = false; return true; }
+  if (ch === "\\" && !state.inSingle) { state.current += ch; state.escaped = true; return true; }
+  if (ch === "'" && !state.inDouble) { state.inSingle = !state.inSingle; state.current += ch; return true; }
+  if (ch === '"' && !state.inSingle) { state.inDouble = !state.inDouble; state.current += ch; return true; }
+  return false;
 }
 
 function consumeBalancedParenSubshell(
@@ -228,10 +202,9 @@ function consumeBalancedParenSubshell(
 ): { end: number; raw: string; bodies: string[] } {
   let depth = 1;
   let j = start + prefixLen;
-  const subState: SegmentScanState = { current: "", inSingle: false, inDouble: false, inAnsiSingle: false, escaped: false };
+  const subState: SegmentScanState = { current: "", inSingle: false, inDouble: false, escaped: false };
   while (j < command.length && depth > 0) {
-    const consumed = consumeQuoteOrEscape(command, j, subState);
-    if (consumed > 0) { j += consumed; continue; }
+    if (consumeQuoteOrEscape(command, j, subState)) { j += 1; continue; }
     const sc = command[j] ?? "";
     if (isUnquoted(subState) && sc === "#" && isCommentBoundary(j > start + prefixLen ? (command[j - 1] ?? "") : "")) {
       j = skipLineComment(command, j) + 1;
@@ -278,11 +251,7 @@ function consumeBacktickSubshell(
     }
     if (ch === "`") {
       const trimmed = unescaped.trim();
-      return {
-        end: j,
-        raw: command.slice(start, j + 1),
-        bodies: trimmed ? [trimmed] : [],
-      };
+      return { end: j, raw: command.slice(start, j + 1), bodies: trimmed ? [trimmed] : [] };
     }
     unescaped += ch;
     j += 1;
@@ -317,7 +286,7 @@ function readHeredocDelimiter(command: string, start: number): { delim: string; 
     const ch = command[j] ?? "";
     if (ch === "'" || ch === '"') {
       quoted = true;
-      const piece = readQuotedPiece(command, j, ch);
+      const piece = readSimpleQuotedPiece(command, j, ch);
       delim += piece.text;
       j = piece.nextIdx;
     } else if (ch === "\\" && j + 1 < command.length) {
@@ -343,7 +312,7 @@ function parseHeredocOperator(command: string, i: number): { heredoc: PendingHer
   return { heredoc: { delim, stripTabs, quoted }, end: nextIdx - 1 };
 }
 
-function scanUnquotedHeredocLine(line: string, steps: ShellStep[]): void {
+function scanUnquotedHeredocLine(line: string, steps: RawShellStep[]): void {
   for (let i = 0; i < line.length; i += 1) {
     if (line[i] === "\\" && i + 1 < line.length) { i += 1; continue; }
     const sub = consumeSubshell(line, i, true);
@@ -358,7 +327,7 @@ function consumePendingHeredocs(
   command: string,
   newlineIdx: number,
   pending: PendingHeredoc[],
-  steps: ShellStep[],
+  steps: RawShellStep[],
 ): number {
   let cursor = newlineIdx + 1;
   if (command[newlineIdx] === "\r" && command[cursor] === "\n") cursor += 1;
@@ -389,10 +358,10 @@ function tryConsumeSubshellStep(
   command: string,
   i: number,
   state: SegmentScanState,
-  steps: ShellStep[],
+  steps: RawShellStep[],
   pushCurrent: () => void,
 ): number | null {
-  if (!state.inSingle && !state.inAnsiSingle) {
+  if (!state.inSingle) {
     const sub = consumeSubshell(command, i, state.inDouble);
     if (sub) {
       for (const body of sub.bodies) steps.push({ kind: "subshell", raw: body });
@@ -414,7 +383,7 @@ function tryConsumeUnquotedSyntax(
   i: number,
   prev: string,
   state: SegmentScanState,
-  steps: ShellStep[],
+  steps: RawShellStep[],
   pendingHeredocs: PendingHeredoc[],
   pushCurrent: () => void,
 ): number | null {
@@ -434,70 +403,48 @@ function tryConsumeUnquotedSyntax(
   return i + delimLen - 1;
 }
 
-function stepSegmentScan(
-  command: string,
-  i: number,
-  state: SegmentScanState,
-  steps: ShellStep[],
-  pendingHeredocs: PendingHeredoc[],
-  pushCurrent: () => void,
-): number {
-  const consumed = consumeQuoteOrEscape(command, i, state);
-  if (consumed > 0) return i + consumed - 1;
-
-  const ch = command[i] ?? "";
-  const prev = i > 0 ? (command[i - 1] ?? "") : "";
-  if (isUnquoted(state) && ch === "#" && isCommentBoundary(prev)) {
-    return skipLineComment(command, i);
-  }
-  const subEnd = tryConsumeSubshellStep(command, i, state, steps, pushCurrent);
-  if (subEnd !== null) return subEnd;
-
-  if (isUnquoted(state)) {
-    const syntaxEnd = tryConsumeUnquotedSyntax(command, i, prev, state, steps, pendingHeredocs, pushCurrent);
-    if (syntaxEnd !== null) return syntaxEnd;
-  }
-  state.current += ch;
-  return i;
-}
-
-export function splitShellSteps(command: string): ShellStep[] {
-  const steps: ShellStep[] = [];
+function scanShellSteps(command: string): RawShellStep[] {
+  const steps: RawShellStep[] = [];
   const pendingHeredocs: PendingHeredoc[] = [];
-  const state: SegmentScanState = { current: "", inSingle: false, inDouble: false, inAnsiSingle: false, escaped: false };
+  const state: SegmentScanState = { current: "", inSingle: false, inDouble: false, escaped: false };
   const pushCurrent = () => {
     const trimmed = state.current.trim();
     if (trimmed) steps.push({ kind: "segment", text: trimmed });
     state.current = "";
   };
   for (let i = 0; i < command.length; i += 1) {
-    i = stepSegmentScan(command, i, state, steps, pendingHeredocs, pushCurrent);
+    if (consumeQuoteOrEscape(command, i, state)) continue;
+    const ch = command[i] ?? "";
+    const prev = i > 0 ? (command[i - 1] ?? "") : "";
+    if (isUnquoted(state) && ch === "#" && isCommentBoundary(prev)) { i = skipLineComment(command, i); continue; }
+    const subEnd = tryConsumeSubshellStep(command, i, state, steps, pushCurrent);
+    if (subEnd !== null) { i = subEnd; continue; }
+    if (isUnquoted(state)) {
+      const syntaxEnd = tryConsumeUnquotedSyntax(command, i, prev, state, steps, pendingHeredocs, pushCurrent);
+      if (syntaxEnd !== null) { i = syntaxEnd; continue; }
+    }
+    state.current += ch;
   }
   pushCurrent();
   return steps;
 }
 
-export function splitShellSegments(command: string): string[] {
+export function splitShellSegments(command: string, depth = 0): string[] {
+  if (depth > MAX_SUBSHELL_FLATTEN_DEPTH) return [command];
   const segments: string[] = [];
-  for (const step of splitShellSteps(command)) {
+  for (const step of scanShellSteps(command)) {
     if (step.kind === "segment") segments.push(step.text);
-    else if (step.raw.length < command.length) segments.push(...splitShellSegments(step.raw));
+    else if (step.raw.length < command.length) segments.push(...splitShellSegments(step.raw, depth + 1));
+    else segments.push(step.raw);
   }
   return segments;
 }
 
-function isUnquotedRedirBoundary(segment: string, i: number): boolean {
-  const ch = segment[i] ?? "";
-  if ((ch === "<" || ch === ">") && segment[i + 1] !== "(") return true;
-  if (ch === "&" && segment[i + 1] === ">") return true;
-  return false;
-}
-
-const UNQUOTED_REDIR_OP_RE = /(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:<<-|<<<|<<|&>>|&>|>>|>\||>&|<&|<>|[<>])/y;
+const UNQUOTED_REDIR_OP_RE = /(?:\d+)?(?:<<-|<<<|<<|&>>|&>|>>|>\||>&|<&|<>|[<>])/y;
 
 function matchUnquotedRedirOp(segment: string, i: number): number {
   const ch = segment.charCodeAt(i);
-  if (ch !== 60 && ch !== 62 && ch !== 38 && ch !== 123 && (ch < 48 || ch > 57)) return 0;
+  if (ch !== 60 && ch !== 62 && ch !== 38 && (ch < 48 || ch > 57)) return 0;
   UNQUOTED_REDIR_OP_RE.lastIndex = i;
   const op = UNQUOTED_REDIR_OP_RE.exec(segment)?.[0];
   if (!op || ((op === "<" || op === ">") && segment[i + op.length] === "(")) return 0;
@@ -509,14 +456,10 @@ function readSegmentWord(segment: string, start: number): { token: string; nextI
   let tok = "";
   let hasContent = false;
   while (i < segment.length && !/\s/.test(segment[i] ?? "")) {
-    if (isUnquotedRedirBoundary(segment, i)) break;
     const ch = segment[i] ?? "";
-    if (ch === "$" && segment[i + 1] === "'") {
-      const piece = readQuotedPiece(segment, i, "$'");
-      tok += piece.text;
-      i = piece.nextIdx;
-    } else if (ch === "'" || ch === '"') {
-      const piece = readQuotedPiece(segment, i, ch);
+    if (((ch === "<" || ch === ">") && segment[i + 1] !== "(") || (ch === "&" && segment[i + 1] === ">")) break;
+    if (ch === "'" || ch === '"') {
+      const piece = readSimpleQuotedPiece(segment, i, ch);
       tok += piece.text;
       i = piece.nextIdx;
     } else if (ch === "\\" && i + 1 < segment.length) {
@@ -551,8 +494,8 @@ export function tokenizeSegment(segment: string): string[] {
   return tokens;
 }
 
-function stripUnbalancedClosingGroup(text: string): string {
-  let out = text;
+export function cleanCandidateToken(raw: string): string {
+  let out = raw.trim().replace(/^["']|["']$/g, "");
   while (out.endsWith(")") && (out.match(/\)/g)?.length ?? 0) > (out.match(/\(/g)?.length ?? 0)) {
     out = out.slice(0, -1);
   }
@@ -560,19 +503,6 @@ function stripUnbalancedClosingGroup(text: string): string {
     out = out.slice(0, -1);
   }
   return out;
-}
-
-export function cleanCandidateToken(raw: string): string {
-  return stripUnbalancedClosingGroup(raw.trim().replace(/^["']|["']$/g, ""));
-}
-
-function extractInlineQuotedStrings(token: string, out: Set<string>): void {
-  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(token)) !== null) {
-    const inner = match[1] ?? match[2] ?? "";
-    if (inner) out.add(inner);
-  }
 }
 
 export function collectWriterPathCandidates(segment: string): string[] {
@@ -588,7 +518,6 @@ export function collectWriterPathCandidates(segment: string): string[] {
   for (const token of tokenizeSegment(segment)) {
     if (!token) continue;
     addWithEqSplit(token);
-    extractInlineQuotedStrings(token, out);
     for (const piece of token.match(/[^\s"'`(),;]+/g) ?? []) addWithEqSplit(piece);
   }
   for (const raw of segment.match(/[^\s"'`(),;]+/g) ?? []) {

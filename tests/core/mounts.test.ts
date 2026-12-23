@@ -1,13 +1,14 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { isBundledPackPath, resolveBundledPackDir } from "../../src/core/config/bundled-packs.js";
 import { groupModels, matchesModelGroupPattern } from "../../src/core/config/model-groups.js";
-import { evaluateSkillTier, resolveExternalMounts } from "../../src/core/mounts.js";
+import { evaluateSkillTier, inferCanonicalSkillName, resolveExternalMounts } from "../../src/core/mounts.js";
 import { registerGuardGateExtension } from "../../src/extensions/guard-gate-ext.js";
 import { registerGateMessageRenderers } from "../../src/extensions/guard/gate-message-renderer.js";
+import { evaluateCandidateSkillFile } from "../../src/extensions/mounts-ext.js";
 import { findLatestBranchCustomEntryData } from "../../src/extensions/session/branch-state.js";
 
 const tempDirs: string[] = [];
@@ -294,5 +295,49 @@ describe("external mounts and 3-tier skill evaluation", () => {
     expect(getAllToolsCalls).toBe(1);
     expect(blocked?.block).toBe(true);
     expect(blocked?.reason).toContain("[guard-readonly]");
+  });
+
+  it("enforces canonical symlink skill name tiers in evaluateCandidateSkillFile when frontmatter.name is omitted (S6)", () => {
+    const root = makeTempDir("tea-skill-symlink-");
+    const blockedDir = join(root, "real", "blocked-canonical");
+    const manualDir = join(root, "real", "manual-canonical");
+    const allowedDir = join(root, "real", "allowed-canonical");
+    mkdirSync(blockedDir, { recursive: true });
+    mkdirSync(manualDir, { recursive: true });
+    mkdirSync(allowedDir, { recursive: true });
+    writeFileSync(join(blockedDir, "SKILL.md"), "---\ndescription: blocked skill\n---\nbody\n", "utf8");
+    writeFileSync(join(manualDir, "SKILL.md"), "---\ndescription: manual skill\n---\nbody\n", "utf8");
+    writeFileSync(join(allowedDir, "SKILL.md"), "---\ndescription: allowed skill\n---\nbody\n", "utf8");
+
+    const aliasDir = join(root, "skills");
+    mkdirSync(join(aliasDir, "innocent-blocked"), { recursive: true });
+    mkdirSync(join(aliasDir, "innocent-manual"), { recursive: true });
+    mkdirSync(join(aliasDir, "innocent-allowed"), { recursive: true });
+    const blockedLink = join(aliasDir, "innocent-blocked", "SKILL.md");
+    const manualLink = join(aliasDir, "innocent-manual", "SKILL.md");
+    const allowedLink = join(aliasDir, "innocent-allowed", "SKILL.md");
+    symlinkSync(join(blockedDir, "SKILL.md"), blockedLink);
+    symlinkSync(join(manualDir, "SKILL.md"), manualLink);
+    symlinkSync(join(allowedDir, "SKILL.md"), allowedLink);
+
+    expect(inferCanonicalSkillName(join(blockedDir, "SKILL.md"))).toBe("blocked-canonical");
+    expect(inferCanonicalSkillName(join(root, "flat-skill.md"))).toBe("flat-skill");
+
+    const rules = [
+      { match: { nameGlob: "blocked-canonical" }, tier: "disabled" as const },
+      { match: { nameGlob: "manual-canonical" }, tier: "manual" as const },
+    ];
+    expect(evaluateCandidateSkillFile(blockedLink, "innocent-blocked", rules, new Map())).toEqual({
+      matched: true,
+      tier: "disabled",
+    });
+    expect(evaluateCandidateSkillFile(manualLink, "innocent-manual", rules, new Map())).toEqual({
+      matched: true,
+      tier: "manual",
+    });
+    expect(evaluateCandidateSkillFile(allowedLink, "innocent-allowed", rules, new Map())).toEqual({
+      matched: true,
+      tier: "always",
+    });
   });
 });

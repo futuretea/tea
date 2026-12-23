@@ -6,8 +6,8 @@ import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js"
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
 import { SessionModelRuntimeCache } from "../../core/subagent/usage-bridge.js";
-import { isInteractiveTuiMode } from "../session/branch-state.js";
-import { isEffectiveSessionReadonly, isSessionPlanReadonlyActive } from "../plan/plan-state.js";
+import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
+import { isSessionPlanReadonlyActive } from "../plan/plan-state.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import { type BtwDrawerSize, type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOverlay } from "./overlay.js";
 import { BtwSuggestionController } from "./suggestion.js";
@@ -194,7 +194,7 @@ function createSideSessionPromise(
     const planActive = isSessionPlanReadonlyActive(liveCtx, env);
     return {
       guardrails: resolveEffectiveConfigCached(teaHome, liveCtx.cwd, env).effective.guardrails,
-      readonlyModeEnabled: isEffectiveSessionReadonly(liveCtx, env),
+      readonlyModeEnabled: readSessionReadonlyMode(liveCtx),
       planMode: planActive ? { active: true, allowPlanFileWrite: false, teaHome } : undefined,
       activeWorkflowRunPaths: readSessionActiveWorkflowRunPaths(liveCtx),
     };

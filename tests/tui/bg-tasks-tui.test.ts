@@ -677,7 +677,7 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     expect(roRes.details.mutated).toBe(false);
     const mutRes = await tool.execute(
       "m2",
-      { action: "start", command: `${JSON.stringify(process.execPath)} -e "process.exit(3)"` },
+      { action: "start", command: "touch .bg-mut-probe && exit 3" },
       undefined,
       undefined,
       normal.ctx,

@@ -2,21 +2,10 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { minimatch } from "minimatch";
 import type { ProtectedPathRule } from "../config-schema.js";
-import {
-  applyCdSegment,
-  cleanCandidateToken,
-  collectWriterPathCandidates,
-  extractFindExecCommands,
-  extractNestedShellCommand,
-  extractRedirectionTargets,
-  extractWrapperChdir,
-  parseCommandHead,
-  splitShellSteps,
-} from "../guard/shell-parser.js";
+import { cleanCandidateToken } from "../guard/shell-parser.js";
 import {
   canonicalizePathBestEffort,
-  isDirectoryMutatorHead,
-  isProtectedSegmentWriter,
+  findShellWriteTargetHit,
   matchesProtectedPath,
 } from "../protected-paths.js";
 
@@ -201,130 +190,21 @@ function matchesGlobWorkflowTarget(rawPath: string, tracked: TrackedWorkflowTarg
   return false;
 }
 
-function resolveTargetAbs(cleaned: string, cwd: string | undefined): string {
-  return isAbsolute(cleaned) ? resolve(cleaned) : resolve(cwd ?? process.cwd(), cleaned);
-}
-
-function matchesDynamicCwdStateName(cleaned: string): boolean {
-  if (isAbsolute(cleaned)) return false;
-  const base = basename(cleaned);
-  return (
-    WORKFLOW_STATE_BASENAMES.has(base) ||
-    (hasGlobMeta(base) && (minimatch("run.json", base, { dot: true }) || minimatch(".run.lock", base, { dot: true })))
-  );
-}
-
-function matchesTrackedResolved(abs: string, canonical: string, tracked: TrackedWorkflowTargets): boolean {
-  return tracked.files.size > 0 && (tracked.files.has(abs) || tracked.files.has(canonical));
-}
-
 function isProtectedWorkflowTarget(
   rawPath: string,
   tracked: TrackedWorkflowTargets,
   cwd: string | undefined,
-  options: { dynamicCwd: boolean; checkDir: boolean },
+  checkDir: boolean,
 ): boolean {
   const cleaned = cleanCandidateToken(rawPath);
   if (!cleaned) return false;
-  if (options.dynamicCwd && matchesDynamicCwdStateName(cleaned)) return true;
-  const abs = resolveTargetAbs(cleaned, cwd);
+  const abs = isAbsolute(cleaned) ? resolve(cleaned) : resolve(cwd ?? process.cwd(), cleaned);
   const canonical = canonicalizePathBestEffort(abs);
-  if (matchesTrackedResolved(abs, canonical, tracked) || isVerifiedTwlRunStatePath(cleaned, cwd, canonical)) return true;
+  if (tracked.files.size > 0 && (tracked.files.has(abs) || tracked.files.has(canonical))) return true;
+  if (isVerifiedTwlRunStatePath(cleaned, cwd, canonical)) return true;
   if (hasGlobMeta(cleaned) && matchesGlobWorkflowTarget(cleaned, tracked, cwd)) return true;
-  if (options.checkDir && isProtectedWorkflowDirectory(cleaned, tracked, cwd)) return true;
+  if (checkDir && isProtectedWorkflowDirectory(cleaned, tracked, cwd)) return true;
   return false;
-}
-
-function findSegmentRedirectionHit(
-  segment: string,
-  tracked: TrackedWorkflowTargets,
-  segCwd: string,
-  segDynamic: boolean,
-): string | null {
-  for (const redir of extractRedirectionTargets(segment)) {
-    if (redir === "/dev/null") continue;
-    if (isProtectedWorkflowTarget(redir, tracked, segCwd, { dynamicCwd: segDynamic, checkDir: false })) {
-      return redir;
-    }
-  }
-  return null;
-}
-
-function findSegmentWriterHit(
-  segment: string,
-  head: { bin: string; args: string[] },
-  tracked: TrackedWorkflowTargets,
-  segCwd: string,
-  segDynamic: boolean,
-): string | null {
-  if (!isProtectedSegmentWriter(head)) return null;
-  const checkDir = isDirectoryMutatorHead(head);
-  for (const candidate of collectWriterPathCandidates(segment)) {
-    if (isProtectedWorkflowTarget(candidate, tracked, segCwd, { dynamicCwd: segDynamic, checkDir })) {
-      return candidate;
-    }
-  }
-  return null;
-}
-
-function findProtectedWorkflowHitInSegment(
-  segment: string,
-  tracked: TrackedWorkflowTargets,
-  segCwd: string,
-  depth: number,
-  segDynamic: boolean,
-): { hit: string | null; head: { bin: string; args: string[]; wrappedInSubprocess?: boolean } | null } {
-  const head = parseCommandHead(segment);
-  if (!head) return { hit: null, head: null };
-
-  const nested = extractNestedShellCommand(head.bin, head.args);
-  if (nested) {
-    return { hit: findProtectedWorkflowHitInCommand(nested, tracked, segCwd, depth + 1, segDynamic), head };
-  }
-  if (head.bin === "find") {
-    for (const execCmd of extractFindExecCommands(head.args)) {
-      const execHit = findProtectedWorkflowHitInCommand(execCmd, tracked, segCwd, depth + 1, segDynamic);
-      if (execHit) return { hit: execHit, head };
-    }
-  }
-  return { hit: findSegmentWriterHit(segment, head, tracked, segCwd, segDynamic), head };
-}
-
-function findProtectedWorkflowHitInCommand(
-  command: string,
-  tracked: TrackedWorkflowTargets,
-  initialCwd: string | undefined,
-  depth = 0,
-  inheritedDynamicCwd = false,
-): string | null {
-  if (depth > 3) return "<nested-shell-depth-limit>";
-  let currentCwd = initialCwd ?? process.cwd();
-  let dynamicCwd = inheritedDynamicCwd;
-  const dirStack: string[] = [];
-
-  for (const step of splitShellSteps(command)) {
-    if (step.kind === "subshell") {
-      const subHit = findProtectedWorkflowHitInCommand(step.raw, tracked, currentCwd, depth + 1, dynamicCwd);
-      if (subHit) return subHit;
-      continue;
-    }
-    const redirHit = findSegmentRedirectionHit(step.text, tracked, currentCwd, dynamicCwd);
-    if (redirHit) return redirHit;
-
-    const chdir = extractWrapperChdir(step.text, currentCwd);
-    const segDynamic = dynamicCwd || chdir.dynamic;
-    const { hit, head } = findProtectedWorkflowHitInSegment(step.text, tracked, chdir.cwd, depth, segDynamic);
-    if (hit) return hit;
-
-    if (head) {
-      const cdUpdate = applyCdSegment(head, currentCwd, dirStack);
-      if (cdUpdate) {
-        currentCwd = cdUpdate.cwd;
-        dynamicCwd = dynamicCwd || cdUpdate.dynamic;
-      }
-    }
-  }
-  return null;
 }
 
 function buildWorkflowBlockReason(hit: string): WorkflowGuardBlockDecision {
@@ -355,7 +235,7 @@ export function evaluateWorkflowStateGuard(
         : typeof call.input.file_path === "string"
           ? call.input.file_path
           : "";
-    if (targetPath && isProtectedWorkflowTarget(targetPath, tracked, call.cwd, { dynamicCwd: false, checkDir: false })) {
+    if (targetPath && isProtectedWorkflowTarget(targetPath, tracked, call.cwd, false)) {
       return buildWorkflowBlockReason(targetPath);
     }
     return null;
@@ -364,7 +244,11 @@ export function evaluateWorkflowStateGuard(
   if (call.toolName === "bash" || call.toolName === "powershell") {
     const cmd = typeof call.input.command === "string" ? call.input.command : "";
     if (!cmd) return null;
-    const hit = findProtectedWorkflowHitInCommand(cmd, tracked, call.cwd);
+    const hit = findShellWriteTargetHit(
+      cmd,
+      (candidate, ctx) => (isProtectedWorkflowTarget(candidate, tracked, call.cwd, ctx.checkDir) ? candidate : null),
+      () => "<nested-shell-depth-limit>",
+    );
     return hit ? buildWorkflowBlockReason(hit) : null;
   }
 

@@ -60,6 +60,11 @@ export interface ResolvedMounts {
   warnings: string[];
 }
 
+export function inferCanonicalSkillName(canonicalPath: string): string {
+  const base = basename(canonicalPath);
+  return base.toLowerCase() === "skill.md" ? basename(dirname(canonicalPath)) : base.replace(/\.md$/i, "");
+}
+
 export function estimateSkillPromptTokens(text: string): number {
   let ascii = 0;
   let nonAscii = 0;

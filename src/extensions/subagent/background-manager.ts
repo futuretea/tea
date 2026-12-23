@@ -120,7 +120,16 @@ export class BackgroundSubagentManager {
   private sessionEpoch = 0;
   private onChange?: () => void;
 
-  constructor(private readonly activeRuns: Map<string, ActiveSubagentWidgetEntry>) {}
+  private readonly onWorkspaceMutated?: () => void;
+  private readonly runSubagentImpl: typeof runSubagent;
+
+  constructor(
+    private readonly activeRuns: Map<string, ActiveSubagentWidgetEntry>,
+    options?: { onWorkspaceMutated?: () => void; runSubagentImpl?: typeof runSubagent },
+  ) {
+    this.onWorkspaceMutated = options?.onWorkspaceMutated;
+    this.runSubagentImpl = options?.runSubagentImpl ?? runSubagent;
+  }
 
   setOnChange(listener: (() => void) | undefined): void {
     this.onChange = listener;
@@ -312,13 +321,14 @@ export class BackgroundSubagentManager {
     let publicResult: SubagentResult | undefined;
     try {
       const modelRuntime = await params.runtimeCache.get(params.request.agentDir).catch(() => undefined);
-      const raw = await runSubagent({
+      const raw = await this.runSubagentImpl({
         ...params.request,
         modelRuntime,
         resumeMessages: params.resumeMessages,
         resumeSessionId: params.resumeSessionId,
       });
       if (this.sessionEpoch !== params.startEpoch) return;
+      if (raw.mutated) this.onWorkspaceMutated?.();
       publicResult = persistRunHistory(params.historyStore, raw, {
         prompt: params.request.prompt,
         cwd: params.ctx.cwd,

@@ -98,7 +98,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 }
 ```
 
-- `plan`: Tea built-in `/plan` extension (`plan_submit`, managed artifacts under `<TEA_HOME>/plans/`, fail-closed read-only planning & inline review panel).
+- `plan`: Tea built-in `/plan` extension (`plan_submit`, managed artifacts under `<TEA_HOME>/plans/`, strict `write`/`edit` blocking + cooperative `bash` read-only seatbelt & inline review panel).
 - `goal`: bundled `@narumitw/pi-goal` (`/goal`, config at `<TEA_HOME>/pi-goal.json`).
 - `teaConfig`: bundled `tea-config` skill (lowest mount priority; shadowed by user skills of the same name).
 - `teaStack`: vendored `tea-stack` rules/skills + `code-reviewer` agent (defaults to `readonly-shell`).
@@ -167,7 +167,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 }
 ```
 
-- `readonly` (default `false`): hard read-only guardrail (also toggleable per-session via `/readonly on|off`).
+- `readonly` (default `false`): read-only guardrail — strictly blocks `write`/`edit` and non-read-only tools, and applies a cooperative seatbelt on `bash`/`powershell` (blocking explicit writers and non-`/tmp` redirections while allowing interpreters and literal `/tmp/...` redirections; also toggleable per-session via `/readonly on|off`; real adversarial isolation requires disabling `bash` or an external OS sandbox). Allowed `bash`/`powershell` calls also receive default `120s` / max `600s` timeouts configurable via `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS`.
 - `gitWriteAuth` (default `false`): opt-in guardrail that blocks Git write commands unless authorized once via `/git-allow` (subagents, `/btw`, and `background_task` unconditionally block `git commit` regardless of this setting).
 - `secretDrop` (default `true`): blocks writing high-confidence secrets in `write`/`edit` and mutating shell commands.
 - `protectWorkflowState` (defaults to `bundledExtensions.teaWorkflow`): blocks direct writes to `twl.run.v1` `run.json`/`.run.lock` while allowing `tea-workflow` CLI updates.

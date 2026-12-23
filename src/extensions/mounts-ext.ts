@@ -1,12 +1,12 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { type SkillTierRule, resolveTeaHome } from "../core/config-layers.js";
 import { isBundledPackPath } from "../core/config/bundled-packs.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { extractLeadingRawSkillName, extractSkillMentionNames } from "./session/skill-invocation.js";
-import { type ResolvedMounts, evaluateSkillTier, resolveExternalMounts } from "../core/mounts.js";
+import { type ResolvedMounts, evaluateSkillTier, inferCanonicalSkillName, resolveExternalMounts } from "../core/mounts.js";
 import { verifyProjectTrust } from "../core/trust-ledger.js";
 
 function readSkillFrontmatterSafe(filePath: string): Record<string, unknown> {
@@ -35,14 +35,17 @@ export function evaluateCandidateSkillFile(
   const canonical = normalizePathSafe(candidatePath);
   const fm = readSkillFrontmatterSafe(canonical);
   const fmName = typeof fm.name === "string" && fm.name.trim() ? fm.name.trim() : undefined;
-  const reqTier = evaluateSkillTier({ name: requestedName, filePath: canonical, frontmatter: fm }, tierRules, nameLists);
-  if (reqTier === "disabled") return { matched: true, tier: "disabled" };
-  if (fmName && fmName !== requestedName) {
-    const fmTier = evaluateSkillTier({ name: fmName, filePath: canonical, frontmatter: fm }, tierRules, nameLists);
-    if (fmTier === "disabled") return { matched: true, tier: "disabled" };
-    if (fmTier === "manual" || reqTier === "manual") return { matched: true, tier: "manual" };
+  const canonicalName = inferCanonicalSkillName(canonical);
+  const candidateNames = new Set<string>([requestedName]);
+  if (fmName) candidateNames.add(fmName);
+  if (canonicalName) candidateNames.add(canonicalName);
+  let sawManual = false;
+  for (const name of candidateNames) {
+    const tier = evaluateSkillTier({ name, filePath: canonical, frontmatter: fm }, tierRules, nameLists);
+    if (tier === "disabled") return { matched: true, tier: "disabled" };
+    if (tier === "manual") sawManual = true;
   }
-  return { matched: true, tier: reqTier };
+  return { matched: true, tier: sawManual ? "manual" : "always" };
 }
 
 function statEntryKind(entry: { isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean }, full: string): "file" | "dir" | "other" {
@@ -86,8 +89,7 @@ function collectNativeSkillFilesInDir(baseDir: string, depth = 0, visited = new 
 
 function inferSkillNameFromPath(filePath: string, frontmatter: Record<string, unknown>): string {
   if (typeof frontmatter.name === "string" && frontmatter.name.trim()) return frontmatter.name.trim();
-  const base = basename(filePath);
-  return base === "SKILL.md" ? basename(dirname(filePath)) : basename(filePath, ".md");
+  return inferCanonicalSkillName(filePath);
 }
 
 function resolveUserAgentsSkillsDir(env: NodeJS.ProcessEnv): string | undefined {

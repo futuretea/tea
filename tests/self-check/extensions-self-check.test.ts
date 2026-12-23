@@ -14,6 +14,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
+import { registerGuardGateExtension } from "../../src/extensions/guard-gate-ext.js";
 import { TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
 import { countDiffLineStats } from "../../src/extensions/compact-tools-ext.js";
 import { formatCompactThinkingLine, formatGroupedToolBulletLine } from "../../src/extensions/tool-timeline-group.js";
@@ -3135,6 +3136,19 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       ctx,
     );
 
+    const planDir = join(teaHome, "plans", planId);
+    const allowPlanDirBash = (await harness.emit(
+      "tool_call",
+      { type: "tool_call", toolCallId: "p-b2", toolName: "bash", input: { command: `echo ok > ${join(planDir, "probe.log")}` } } as ToolCallEvent,
+      ctx,
+    )).find(Boolean);
+    expect(allowPlanDirBash).toBeUndefined();
+    await harness.emit(
+      "tool_result",
+      { type: "tool_result", toolCallId: "p-b2", toolName: "bash", input: { command: `echo ok > ${join(planDir, "probe.log")}` }, content: [], isError: false, details: undefined } as unknown as ToolResultEvent,
+      ctx,
+    );
+
     const settleSkip = await harness.emit(
       "agent_before_settle",
       { type: "agent_before_settle", outcome: "completed", entries: [], continue: false, context: {} as never } as AgentBeforeSettleEvent,
@@ -3142,8 +3156,8 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     );
     expect(settleSkip.every((r) => r === undefined)).toBe(true);
 
-    // 2. Dynamic shell & backtick redirection blocked fail-closed
-    for (const badCmd of ["echo x > `echo /tmp/pwn`", "bash script.sh", "echo x > rel.log"]) {
+    // 2. Explicit mutating shell, relative redirection, and backtick redirection blocked
+    for (const badCmd of ["echo x > `echo /tmp/pwn`", "rm -f evil.txt", "echo x > rel.log"]) {
       const blocked = (await harness.emit(
         "tool_call",
         { type: "tool_call", toolCallId: `bad-${badCmd}`, toolName: "bash", input: { command: badCmd } } as ToolCallEvent,
@@ -3232,5 +3246,97 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     );
     expect(harness.getConfirmCalls()).toBe(0);
     expect(allowed.every((r) => r === undefined)).toBe(true);
+  });
+
+  it("injects default/capped bash timeout in-place on tool_call (S3) and preserves mid-gate markWorkspaceMutated across before_settle/agent_settled races (S5)", async () => {
+    const teaHome = makeTempDir("tea-sc-timeout-bg-home-");
+    const repo = makeTempDir("tea-sc-timeout-bg-repo-");
+    const counterFile = join(repo, "gate-runs.txt");
+    const gateScript = join(repo, "slow-gate.mjs");
+    writeFileSync(
+      gateScript,
+      `import { appendFileSync } from "node:fs";\nsetTimeout(() => { appendFileSync(${JSON.stringify(counterFile)}, "run\\n"); process.exit(0); }, 60);\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({
+        bundledExtensions: { teaGuard: false },
+        gates: [
+          {
+            id: "slow-settle-gate",
+            command: [process.execPath, gateScript],
+            triggers: ["before_settle"],
+            timeoutMs: 3000,
+            enabled: true,
+            onMissing: "block",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const fakePi = {
+      on(event: string, fn: (event: unknown, ctx: ExtensionContext) => unknown) {
+        handlers.set(event, [...(handlers.get(event) ?? []), fn]);
+      },
+      registerCommand() {},
+      registerMessageRenderer() {},
+      appendEntry() {},
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+    const fakeCtx = {
+      cwd: repo,
+      hasUI: false,
+      ui: { notify() {}, setStatus() {}, confirm: async () => false },
+      sessionManager: { getBranch: () => [], getEntries: () => [] },
+    } as unknown as ExtensionContext;
+
+    const { markWorkspaceMutated } = registerGuardGateExtension(fakePi, { ...process.env, TEA_HOME: teaHome });
+    const toolCall = handlers.get("tool_call")?.[0]!;
+    const beforeSettle = handlers.get("agent_before_settle")?.[0]!;
+    const agentSettled = handlers.get("agent_settled")?.[0]!;
+
+    // S3: allowed bash call mutates original event.input.timeout in-place (default 120s, cap 600s)
+    const bashInput: Record<string, unknown> = { command: "echo hi" };
+    expect(await toolCall({ toolCallId: "t-def", toolName: "bash", input: bashInput }, fakeCtx)).toBeUndefined();
+    expect(bashInput.timeout).toBe(120);
+
+    const cappedInput: Record<string, unknown> = { command: "echo hi", timeout: 900 };
+    expect(await toolCall({ toolCallId: "t-cap", toolName: "bash", input: cappedInput }, fakeCtx)).toBeUndefined();
+    expect(cappedInput.timeout).toBe(600);
+
+    // S5: mutation arriving while handleBeforeSettle is awaiting slow gate MUST NOT be wiped on settle
+    markWorkspaceMutated();
+    const firstSettlePromise = Promise.resolve(
+      beforeSettle({ type: "agent_before_settle", outcome: "completed", entries: [], continue: false }, fakeCtx),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    // Background subagent finishes with mutated: true MID-GATE!
+    markWorkspaceMutated();
+    await firstSettlePromise;
+    await agentSettled({ aborted: false }, fakeCtx);
+
+    // Next agent_before_settle MUST run the gate a second time instead of losing the mid-gate mutation
+    await beforeSettle({ type: "agent_before_settle", outcome: "completed", entries: [], continue: false }, fakeCtx);
+    await agentSettled({ aborted: false }, fakeCtx);
+    const runs = readFileSync(counterFile, "utf8").trim().split("\n").filter(Boolean);
+    expect(runs).toHaveLength(2);
+
+    // S5(c): session_start (resetRunTracking) bumps mutationVersion so an in-flight old-session settle cannot leak into a fresh session
+    const sessionStart = handlers.get("session_start")?.[0]!;
+    markWorkspaceMutated();
+    const staleSettlePromise = Promise.resolve(
+      beforeSettle({ type: "agent_before_settle", outcome: "completed", entries: [], continue: false }, fakeCtx),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    await sessionStart({}, fakeCtx);
+    markWorkspaceMutated();
+    await staleSettlePromise;
+    await agentSettled({ aborted: false }, fakeCtx);
+    await beforeSettle({ type: "agent_before_settle", outcome: "completed", entries: [], continue: false }, fakeCtx);
+    const runsAfterReset = readFileSync(counterFile, "utf8").trim().split("\n").filter(Boolean);
+    expect(runsAfterReset).toHaveLength(4);
   });
 });

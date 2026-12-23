@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { createPlanRedirMatcher } from "../../core/guard/plan-guard.js";
+import { createPlanRedirMatcher, createTempRedirMatcher } from "../../core/guard/plan-guard.js";
 import {
   detectGitWriteSubcommand,
   evaluateToolCallGuardrail,
@@ -57,11 +57,10 @@ function isBgCommandMutating(
   planMode: ReturnType<typeof resolveActivePlanGuardState>,
   blockedRoots: readonly string[],
 ): boolean {
-  if (!planMode?.active) return isShellMutatingCommand(trimmed);
-  return isShellMutatingCommand(trimmed, 0, {
-    isAllowedRedirTarget: createPlanRedirMatcher(planMode, blockedRoots),
-    strictFailClosedShell: true,
-  });
+  const allowRedir = planMode?.active
+    ? createPlanRedirMatcher(planMode, blockedRoots)
+    : createTempRedirMatcher(blockedRoots);
+  return isShellMutatingCommand(trimmed, 0, { isAllowedRedirTarget: allowRedir });
 }
 
 function checkMutatedTargetCwd(
@@ -109,7 +108,8 @@ function validateBgStartCommand(
     };
   }
 
-  const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
+  const teaHome = resolveTeaHome(env);
+  const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
   const readonlyModeEnabled = readSessionReadonlyMode(ctx);
   const planMode = resolveActivePlanGuardState(ctx, env);
   const activeWorkflowRunPaths = readSessionActiveWorkflowRunPaths(ctx).map((p) =>
@@ -118,17 +118,17 @@ function validateBgStartCommand(
   const decision = evaluateToolCallGuardrail(
     { toolName: "bash", input: { command: trimmed }, cwd: targetCwd, policyBaseCwd: ctx.cwd },
     effective.guardrails,
-    { readonlyModeEnabled, gitWriteAuthorizedOnce: false, activeWorkflowRunPaths, planMode },
+    { readonlyModeEnabled, gitWriteAuthorizedOnce: false, activeWorkflowRunPaths, planMode, teaHome },
   );
   if (decision.action === "block") {
     return { ok: false, reason: decision.reason, hardTerminate: true };
   }
 
-  const mutated = isBgCommandMutating(trimmed, planMode, [targetCwd, ctx.cwd]);
+  const mutated = isBgCommandMutating(trimmed, planMode, [targetCwd, ctx.cwd, teaHome]);
   if (planMode?.active && mutated) {
     return {
       ok: false,
-      reason: "[guard-plan-readonly] Blocked mutating or unprovable background command while Plan mode is active.",
+      reason: "[guard-plan-readonly] Blocked mutating background command while Plan mode is active.",
       hardTerminate: true,
     };
   }

@@ -58,11 +58,6 @@ describe("Plan Mode fail-closed shell & path guardrails", () => {
     expect(isShellMutatingCommand("echo pwn > '&evil.txt'")).toBe(true);
     expect(extractRedirectionTargets("echo ok 2>&1")).toEqual([]);
     expect(isShellMutatingCommand("echo ok 2>&1")).toBe(false);
-
-    // P0-4: ANSI-C $'...' redirection targets preserve '$' so Plan Mode rejects them fail-closed
-    const ansiTargets = extractRedirectionTargets("echo x > $'/tmp/a/\\x2e\\x2e/repo/pwn.txt'");
-    expect(ansiTargets.some((t) => t.includes("$'"))).toBe(true);
-    expect(isAllowedPlanRedirTarget(ansiTargets[0] ?? "")).toBe(false);
   });
 
   it("allows only absolute literal /tmp or managed plan dir redirections and rejects relative/dynamic/symlink escapes", () => {
@@ -166,14 +161,19 @@ describe("Plan Mode fail-closed shell & path guardrails", () => {
       expect(dec.action).toBe("block");
     }
 
-    // 2) Shell commands: literal /tmp redirection & static bash -c /tmp redirection allowed; all unsafe/dynamic/relative blocked
+    // 2) Shell commands: cooperative seatbelt allows literal /tmp, managed planDir, interpreters, and read-only sed/find
     for (const allowedCmd of [
       "git status",
       "pytest > /tmp/tea-plan-check.log",
       "bash -c 'pytest > /tmp/tea-plan-check.log'",
       `pytest > ${join(planDir, "probe.log")}`,
       "python3 --version",
+      'node -e "console.log(1)"',
+      'python3 -c "print(1)"',
       "awk '{print $1}' src/index.ts",
+      "sed -e'i\\nhello' README.md",
+      "sed -finit.sed README.md",
+      "find . -exec sh -c 'echo \"$1\" > /tmp/out.txt' _ {} \\;",
     ]) {
       const dec = evaluateToolCallGuardrail(
         { toolName: "bash", input: { command: allowedCmd }, cwd: repo },
@@ -206,6 +206,13 @@ describe("Plan Mode fail-closed shell & path guardrails", () => {
     ).toBe("block");
     expect(
       evaluateToolCallGuardrail(
+        { toolName: "bash", input: { command: "echo pwn > /tmp/tea-linux-ci-base/src/index.ts" }, cwd: repo, policyBaseCwd: "/tmp/tea-linux-ci-base" },
+        DEFAULT_GUARD_CONFIG,
+        { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false, planMode: tmpRepoState },
+      ).action,
+    ).toBe("block");
+    expect(
+      evaluateToolCallGuardrail(
         { toolName: "bash", input: { command: "echo pwn > /tmp/tea-linux-ci-home/plans/plan-1234/plan.md" }, cwd: "/tmp/tea-linux-ci-repo" },
         DEFAULT_GUARD_CONFIG,
         { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false, planMode: tmpRepoState },
@@ -218,42 +225,13 @@ describe("Plan Mode fail-closed shell & path guardrails", () => {
       "pytest > `echo pwn.txt`",
       "pytest > /tmp/ok`echo /../../repo/pwn.txt`",
       "echo pwn > '&evil.txt'",
-      "echo x > $'/tmp/a/\\x2e\\x2e/\\x2e\\x2e/repo/pwn.txt'",
-      "bash -c $'touch\\x20pwn.txt'",
-      "/usr/bin/touc? pwn.txt",
-      "to{u,}ch pwn.txt",
-      'python3 <<< "open(\'pwn.txt\',\'w\').write(\'x\')"',
-      'python3.12 <<< "open(\'pwn.txt\',\'w\').write(\'x\')"',
-      'node <<< "require(\'fs\').writeFileSync(\'pwn.txt\',\'x\')"',
-      'awk \'BEGIN { print "pwn" > "evil.txt" }\'',
-      "echo 'BEGIN{system(\"touch pwn\")}' > /tmp/e.awk && awk -f /tmp/e.awk",
-      "awk --file=/tmp/e.awk README.md",
-      "gawk -i inplace '{print}' README.md",
-      "sed -n '1w pwn.txt' README.md",
-      "sed -f /tmp/e.sed README.md",
-      "sed -e '1e id' README.md",
-      "sed '/foo/w .env' README.md",
-      "sed '/foo/s/a/b/w .env' README.md",
-      "sed '/foo/e' README.md",
-      "sed '1{w .env}' README.md",
-      "sed '1w.env' README.md",
-      "sed -e'1w .env' README.md",
-      "sed -e '1p' -ne '1w .env' README.md",
+      `echo pwn > "${planDir}/$VAR"`,
       "sed -I '' 's/a/b/' .env",
       "sed -I.bak 's/a/b/' .env",
-      "sed -nl 80 '1w .env' README.md",
-      "sed -nl80 '1w .env' README.md",
-      "sed 's[a[b[w .env' README.md",
-      "sed ':a; 1w .env' README.md",
-      "gawk --include=inplace '{print}' README.md",
       "git clone https://example.com/a.git",
       "git init",
       "git worktree add ../wt main",
       "cd /repo && pytest > evil.txt",
-      'bash -c "$CMD"',
-      'eval "$CMD"',
-      'echo "touch pwn" | sh',
-      "bash ./helper.sh",
       "rm /tmp/x",
       "touch /tmp/x",
       "git commit -m test",

@@ -13,6 +13,7 @@ export interface PlanGuardCallInput {
   readonly toolName: string;
   readonly input: Record<string, unknown>;
   readonly cwd?: string;
+  readonly policyBaseCwd?: string;
   readonly toolAnnotations?: { readonly readOnlyHint?: boolean };
 }
 
@@ -72,12 +73,20 @@ export function isAllowedPlanRedirTarget(
   const trimmed = rawTarget.trim();
   if (!trimmed) return false;
   if (trimmed === "/dev/null") return true;
-  // Require strict absolute literal paths (reject relative paths to avoid cd/env -C skew,
-  // and reject any shell variable, command substitution, glob, or tilde expansion).
+  // Require strict absolute literal paths (reject relative paths and any shell variable,
+  // command substitution, glob, or tilde expansion).
   if (!trimmed.startsWith("/") || UNSAFE_REDIR_TARGET_RE.test(trimmed)) return false;
   if (allowedPlanDir && isStrictlyInsideDir(allowedPlanDir, trimmed)) return true;
   if (blockedRoots?.some((root) => Boolean(root) && isEqualOrInsideDir(root, trimmed))) return false;
   return isStrictlyInsideDir("/tmp", trimmed);
+}
+
+export function createTempRedirMatcher(
+  blockedRoots?: string | readonly (string | undefined)[],
+): (target: string) => boolean {
+  const list = Array.isArray(blockedRoots) ? blockedRoots : [blockedRoots];
+  const filtered = list.filter((v): v is string => typeof v === "string" && v.length > 0);
+  return (target: string) => isAllowedPlanRedirTarget(target, undefined, filtered);
 }
 
 export function createPlanRedirMatcher(
@@ -126,13 +135,13 @@ export function evaluatePlanModeGuard(
   }
   if (call.toolName === "bash" || call.toolName === "powershell") {
     const command = typeof call.input.command === "string" ? call.input.command : "";
-    const allowRedir = createPlanRedirMatcher(planMode, call.cwd);
+    const allowRedir = createPlanRedirMatcher(planMode, [call.cwd, call.policyBaseCwd]);
     if (command && isShellMutating(command, allowRedir)) {
       return {
         action: "block",
         ruleId: "guard-plan-readonly",
         reason:
-          "[guard-plan-readonly] Blocked mutating or unprovable shell command while Plan mode is active. Use read-only commands or redirect to an absolute literal /tmp/... path.",
+          "[guard-plan-readonly] Blocked mutating shell command while Plan mode is active. Use read-only commands or redirect to an absolute literal /tmp/... path.",
       };
     }
     return null;

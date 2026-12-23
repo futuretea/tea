@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { GuardrailsConfig } from "../config-schema.js";
 import type { PlanModeGuardState } from "../guard/plan-guard.js";
-import { detectGitWriteSubcommand, evaluateToolCallGuardrail } from "../guardrails.js";
+import { applyDefaultBashTimeout, detectGitWriteSubcommand, evaluateToolCallGuardrail } from "../guardrails.js";
 import { toPiUsageRecord } from "../subagent/usage-bridge.js";
 import type { TurnUsageBreakdown } from "../tui/turn-telemetry.js";
 import { TurnTelemetryTracker, hasAssistantDeltaContent } from "../tui/turn-telemetry-tracker.js";
@@ -124,6 +124,7 @@ function evaluateBtwToolBlock(args: {
   toolName: string;
   input: Record<string, unknown>;
   cwd: string;
+  teaHome: string;
   mode: BtwThreadMode;
   allowedTools: ReadonlySet<string>;
   policy: BtwGuardPolicy;
@@ -140,6 +141,8 @@ function evaluateBtwToolBlock(args: {
       gitWriteAuthorizedOnce: false,
       activeWorkflowRunPaths: args.policy.activeWorkflowRunPaths,
       planMode: args.policy.planMode,
+      teaHome: args.teaHome,
+      ...(args.mode === "readonly" ? { readonlySource: "btw-readonly" as const } : {}),
     },
   );
   if (decision.action === "block") return decision.reason;
@@ -156,6 +159,7 @@ const BTW_BOUNDARY_MESSAGE_TYPE = "tea-btw-boundary";
 
 function createBtwGuardExtension(options: {
   cwd: string;
+  teaHome: string;
   mode: BtwThreadMode;
   modeNote: string;
   hasParentSystemPrefix: boolean;
@@ -180,11 +184,14 @@ function createBtwGuardExtension(options: {
         toolName: event.toolName,
         input: (event.input ?? {}) as Record<string, unknown>,
         cwd: options.cwd,
+        teaHome: options.teaHome,
         mode: options.mode,
         allowedTools: options.allowedTools,
         policy: options.getPolicy(),
       });
-      return reason ? { block: true, reason } : undefined;
+      if (reason) return { block: true, reason };
+      applyDefaultBashTimeout(event.toolName, event.input as Record<string, unknown> | undefined);
+      return undefined;
     });
   };
 }
@@ -506,6 +513,7 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
     extensionFactories: [
       createBtwGuardExtension({
         cwd: options.cwd,
+        teaHome: options.agentDir,
         mode: options.mode,
         modeNote,
         hasParentSystemPrefix,

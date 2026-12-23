@@ -1,9 +1,9 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import type { MountsConfig, SubagentCapability, SubagentEffort, SubagentsConfig } from "./config-layers.js";
-import { evaluateSkillTier, expandMountPacks, resolveExternalMounts } from "./mounts.js";
+import { evaluateSkillTier, expandMountPacks, inferCanonicalSkillName, resolveExternalMounts } from "./mounts.js";
 
 export const MAX_SUBAGENT_GRANTED_SKILLS = 5;
 export const MAX_GRANTED_SKILL_CHARS = 32_000;
@@ -227,11 +227,6 @@ function buildMountedSkillIndex(mounts: ReturnType<typeof resolveExternalMounts>
   }
   const disabledNames = new Set(mounts.skills.disabled.map((s) => s.name));
   return { allowedByName, disabledNames };
-}
-
-function inferCanonicalSkillName(canonicalPath: string): string {
-  const base = basename(canonicalPath);
-  return base.toLowerCase() === "skill.md" ? basename(dirname(canonicalPath)) : base.replace(/\.md$/i, "");
 }
 
 function isNativeSkillDisabled(

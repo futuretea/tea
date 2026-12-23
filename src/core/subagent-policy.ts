@@ -9,7 +9,7 @@ import {
 import { type GrantedSkillContent, formatModelRef } from "./agent-cards.js";
 import type { GuardrailsConfig, SubagentCapability, SubagentEffort } from "./config-schema.js";
 import type { PlanModeGuardState } from "./guard/plan-guard.js";
-import { detectGitWriteSubcommand, evaluateToolCallGuardrail, isShellMutatingCommand } from "./guardrails.js";
+import { applyDefaultBashTimeout } from "./guardrails.js";
 import {
   type SubagentActivityEvent,
   SubagentActivityLog,
@@ -32,11 +32,14 @@ import {
   SHELL_SUBAGENT_TOOLS,
   SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
   type SubagentBudget,
+  type SubagentLivePolicy,
   WRITE_SUBAGENT_TOOLS,
   clampEphemeralCacheRetention,
   createSubagentIsolationSettings,
+  evaluateSubagentToolBlock,
   isReadonlyToolAllowed,
   isTurnBudgetReached,
+  recordSubagentMutation,
   resolveSubagentBudget,
   resolveSubagentTools,
   shouldEmitFinalTurnNotice,
@@ -45,7 +48,7 @@ import {
 export {
   DEFAULT_SUBAGENT_MAX_TURNS, DEFAULT_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TURNS,
   READONLY_SUBAGENT_EXCLUDED_TOOLS, READONLY_SUBAGENT_TOOLS, SHELL_SUBAGENT_TOOLS, SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
-  type SubagentActivityEvent, SubagentActivityLog, type SubagentBudget, type SubagentLiveProgress,
+  type SubagentActivityEvent, SubagentActivityLog, type SubagentBudget, type SubagentLivePolicy, type SubagentLiveProgress,
   type SubagentStepRecord, type SubagentUsageTotals, WRITE_SUBAGENT_TOOLS, clampEphemeralCacheRetention,
   createSubagentIsolationSettings, formatSubagentActivity, isReadonlyToolAllowed, isTurnBudgetReached,
   resolveSubagentBudget, resolveSubagentTools, shouldEmitFinalTurnNotice, summarizeSubagentToolInput,
@@ -67,13 +70,6 @@ export interface SubagentSessionInspection {
   appendSystemPromptCount: number;
   model?: string;
   thinkingLevel?: string;
-}
-
-export interface SubagentLivePolicy {
-  guardrails?: GuardrailsConfig;
-  readonlyModeEnabled?: boolean;
-  planMode?: PlanModeGuardState;
-  activeWorkflowRunPaths?: readonly string[];
 }
 
 export interface SubagentRequest {
@@ -176,70 +172,6 @@ interface SubagentRunTracker {
   activityLog: SubagentActivityLog;
 }
 
-function resolveEffectiveSubagentPolicy(
-  request: SubagentRequest,
-  capability: SubagentCapability,
-  fallbackGuardrails: GuardrailsConfig,
-) {
-  const live = request.resolvePolicy?.();
-  return {
-    guardrails: live?.guardrails ?? fallbackGuardrails,
-    readonlyModeEnabled:
-      capability === "readonly-shell" || (live?.readonlyModeEnabled ?? request.readonlyModeEnabled ?? false),
-    activeWorkflowRunPaths: live?.activeWorkflowRunPaths ?? request.activeWorkflowRunPaths,
-    planMode: live && "planMode" in live ? live.planMode : request.planMode,
-  };
-}
-
-function evaluateSubagentToolBlock(
-  toolName: string,
-  rawInput: unknown,
-  request: SubagentRequest,
-  capability: SubagentCapability,
-  allowedToolSet: ReadonlySet<string>,
-  effectiveGuardrails: GuardrailsConfig,
-): string | null {
-  if (!allowedToolSet.has(toolName)) {
-    return `Subagent policy (${capability}) blocked disallowed tool '${toolName}'.`;
-  }
-  if (capability === "readonly") return null;
-
-  const input = (rawInput ?? {}) as Record<string, unknown>;
-  const policy = resolveEffectiveSubagentPolicy(request, capability, effectiveGuardrails);
-  const decision = evaluateToolCallGuardrail(
-    { toolName, input, cwd: request.cwd },
-    policy.guardrails,
-    {
-      readonlyModeEnabled: policy.readonlyModeEnabled,
-      gitWriteAuthorizedOnce: false,
-      activeWorkflowRunPaths: policy.activeWorkflowRunPaths,
-      planMode: policy.planMode,
-    },
-  );
-  if (decision.action === "block") return decision.reason;
-
-  // Even if gitWriteAuth is disabled globally, subagents must never bypass parent pre_commit gates.
-  if (toolName === "bash" || toolName === "powershell") {
-    const cmd = typeof input.command === "string" ? input.command : "";
-    if (cmd && detectGitWriteSubcommand(cmd).isGitCommit) {
-      return '[guard-subagent-git] Blocked "git commit" inside isolated subagent (pre_commit gates require parent session).';
-    }
-  }
-  return null;
-}
-
-function recordSubagentMutation(toolName: string, input: Record<string, unknown> | undefined, isError: boolean, tracker: SubagentRunTracker): void {
-  if (toolName === "write" || toolName === "edit") {
-    if (!isError) tracker.mutated = true;
-    return;
-  }
-  if (toolName === "bash" || toolName === "powershell") {
-    // Non-zero bash exit (e.g. `sed -i ... && failing-test`) can still have mutated workspace files.
-    const cmd = typeof input?.command === "string" ? input.command : "";
-    if (cmd && isShellMutatingCommand(cmd)) tracker.mutated = true;
-  }
-}
-
 function emitActivitySafe(request: SubagentRequest, event: SubagentActivityEvent): void {
   if (!request.onActivity) return;
   try {
@@ -314,6 +246,7 @@ function createSubagentPolicyExtension(
         emitActivitySafe(request, { kind: "tool_blocked", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, detail: reason });
         return { block: true, reason };
       }
+      applyDefaultBashTimeout(event.toolName, event.input as Record<string, unknown> | undefined);
       const detail = summarizeSubagentToolInput(event.toolName, event.input);
       tracker.activityLog.recordToolCall(event.toolName, detail, event.toolCallId);
       emitActivitySafe(request, { kind: "tool_call", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, detail });
@@ -323,7 +256,7 @@ function createSubagentPolicyExtension(
     pi.on("tool_result", (event) => {
       if (blockedToolCallIds.delete(event.toolCallId)) return undefined;
       const isError = Boolean(event.isError);
-      recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, tracker);
+      recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, request.cwd, request.agentDir, tracker);
       tracker.activityLog.recordToolResult(event.toolName, isError, event.toolCallId);
       emitActivitySafe(request, { kind: "tool_result", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, isError });
       if (shouldEmitFinalTurnNotice(finalTurnHintEmitted, tracker.turnsUsed, maxTurns)) {

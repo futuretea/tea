@@ -1370,7 +1370,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(cache.peek(cacheDir)).toBeUndefined();
   });
 
-  it("dynamically re-evaluates live policy via resolvePolicy on each tool call for long-lived readonly-shell subagents (P1-8)", async () => {
+  it("dynamically re-evaluates live policy via resolvePolicy on each tool call for long-lived subagents (P1-8)", async () => {
     const agentDir = makeTempDir("tea-sub-livepol-agent-");
     const repo = makeTempDir("tea-sub-livepol-repo-");
     const { runtime, model } = await createOfflineRuntime(agentDir);
@@ -1379,15 +1379,15 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     let turn = 0;
     const blockedReasons: string[] = [];
     const res = await runSubagent({
-      prompt: "Run two read-only checks",
+      prompt: "Run shell checks across /plan toggle",
       cwd: repo,
       agentDir,
-      capability: "readonly-shell",
-      readonlyModeEnabled: true,
+      capability: "shell",
+      readonlyModeEnabled: false,
       model,
       modelRuntime: runtime,
       resolvePolicy: () => ({
-        readonlyModeEnabled: true,
+        readonlyModeEnabled: false,
         planMode: planActive ? { active: true, allowPlanFileWrite: false, teaHome: agentDir } : undefined,
       }),
       onActivity: (ev) => {
@@ -1400,16 +1400,16 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
           return makeAssistantStream({
             ...base,
             stopReason: "toolUse",
-            content: [{ type: "toolCall", id: "tc-live-1", name: "bash", arguments: { command: "echo turn1-ok" } }],
+            content: [{ type: "toolCall", id: "tc-live-1", name: "bash", arguments: { command: "touch ok-before-plan.txt" } }],
           });
         }
         if (turn === 2) {
-          // Flip planMode active BEFORE turn 2 tool call -> strictFailClosedShell must block awk pipe (allowed in plain readonly-shell)
+          // Flip planMode active BEFORE turn 2 tool call -> guard-plan-readonly must block mutating bash without /readonly off
           planActive = true;
           return makeAssistantStream({
             ...base,
             stopReason: "toolUse",
-            content: [{ type: "toolCall", id: "tc-live-2", name: "bash", arguments: { command: 'awk \'BEGIN { print "hi" | "cat" }\'' } }],
+            content: [{ type: "toolCall", id: "tc-live-2", name: "bash", arguments: { command: "touch blocked-in-plan.txt" } }],
           });
         }
         if (turn === 3) {
@@ -1433,11 +1433,16 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(res.status).toBe("completed");
     expect(res.steps?.map((s) => `${s.toolName}:${s.status}`)).toEqual(["bash:done", "bash:blocked", "bash:done"]);
     expect(blockedReasons.some((r) => r.includes("guard-plan-readonly"))).toBe(true);
+    expect(blockedReasons.every((r) => !r.includes("/readonly off"))).toBe(true);
+    expect(existsSync(join(repo, "ok-before-plan.txt"))).toBe(true);
+    expect(existsSync(join(repo, "blocked-in-plan.txt"))).toBe(false);
 
     // Owner-boundary verification: BackgroundSubagentManager.launch() wires createBackgroundLivePolicyResolver
-    // automatically without caller-supplied resolvePolicy, tracking both /plan entry and /plan exit mid-run
+    // automatically without caller-supplied resolvePolicy, tracking tea.local.json protectedPaths add/clear mid-run
     const bgAgentDir = makeTempDir("tea-bg-livepol-agent-");
     const bgRepo = makeTempDir("tea-bg-livepol-repo-");
+    const uniqueTmpPath = `/tmp/tea-live-protected-${process.pid}-${Date.now()}.log`;
+    const localCfgPath = join(bgAgentDir, "tea.local.json");
     const { runtime: bgRuntime, model: bgModel } = await createOfflineRuntime(bgAgentDir);
     const entries: unknown[] = [];
     const bgManager = new BackgroundSubagentManager(new Map());
@@ -1464,76 +1469,216 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
       ui: { notify: () => {}, setWidget: () => {}, setStatus: () => {} },
     } as unknown as ExtensionContext;
 
-    const launched = bgManager.launch({
-      request: {
-        prompt: "Background live policy check",
-        cwd: bgRepo,
-        agentDir: bgAgentDir,
-        capability: "readonly-shell",
-        agentName: "code-reviewer",
-        model: bgModel,
-        streamFn: (_m: unknown, context: { messages?: Array<{ role?: string; content?: Array<{ type?: string; text?: string }> }> }) => {
-          bgTurn += 1;
-          const base = { role: "assistant", api: bgModel.api, provider: bgModel.provider, model: bgModel.id, usage: makeUsage(), timestamp: Date.now() };
-          if (bgTurn === 1) {
-            // Plan mode is idle: awk pipe is allowed in readonly-shell
+    try {
+      const launched = bgManager.launch({
+        request: {
+          prompt: "Background live policy check",
+          cwd: bgRepo,
+          agentDir: bgAgentDir,
+          capability: "readonly-shell",
+          agentName: "code-reviewer",
+          model: bgModel,
+          streamFn: (_m: unknown, context: { messages?: Array<{ role?: string; content?: Array<{ type?: string; text?: string }> }> }) => {
+            bgTurn += 1;
+            const base = { role: "assistant", api: bgModel.api, provider: bgModel.provider, model: bgModel.id, usage: makeUsage(), timestamp: Date.now() };
+            if (bgTurn === 1) {
+              // Before protectedPaths rule: /tmp redirection is allowed in readonly-shell
+              return makeAssistantStream({
+                ...base,
+                stopReason: "toolUse",
+                content: [{ type: "toolCall", id: "bg-t1", name: "bash", arguments: { command: `echo ok > ${uniqueTmpPath}` } }],
+              });
+            }
+            if (bgTurn === 2) {
+              // Dynamically protect uniqueTmpPath via tea.local.json -> createBackgroundLivePolicyResolver must block
+              writeFileSync(localCfgPath, JSON.stringify({ guardrails: { protectedPaths: [{ glob: uniqueTmpPath }] } }), "utf8");
+              return makeAssistantStream({
+                ...base,
+                stopReason: "toolUse",
+                content: [{ type: "toolCall", id: "bg-t2", name: "bash", arguments: { command: `echo pwn > ${uniqueTmpPath}` } }],
+              });
+            }
+            if (bgTurn === 3) {
+              const lastTool = context.messages?.at(-1);
+              const text = lastTool?.content?.map((c) => c.text ?? "").join("\n") ?? "";
+              if (text.includes("guard-protected-paths")) bgBlockedDetails.push(text);
+              return makeAssistantStream({
+                ...base,
+                stopReason: "toolUse",
+                content: [{ type: "toolCall", id: "bg-t3", name: "bash", arguments: { command: "echo bg-safe" } }],
+              });
+            }
+            if (bgTurn === 4) {
+              // Clear protectedPaths -> /tmp redirection succeeds again
+              writeFileSync(localCfgPath, JSON.stringify({ guardrails: { protectedPaths: [] } }), "utf8");
+              return makeAssistantStream({
+                ...base,
+                stopReason: "toolUse",
+                content: [{ type: "toolCall", id: "bg-t4", name: "bash", arguments: { command: `echo ok2 > ${uniqueTmpPath}` } }],
+              });
+            }
             return makeAssistantStream({
               ...base,
-              stopReason: "toolUse",
-              content: [{ type: "toolCall", id: "bg-t1", name: "bash", arguments: { command: 'awk \'BEGIN { print "hi" | "cat" }\'' } }],
+              stopReason: "stop",
+              content: [{ type: "text", text: "bg done" }],
             });
-          }
-          if (bgTurn === 2) {
-            // Enter /plan mid-run -> createBackgroundLivePolicyResolver must activate guard-plan-readonly
-            entries.push({ type: "custom", customType: PLAN_STATE_ENTRY_TYPE, data: { phase: "planning", planId: "plan-1234abcd", revision: 1 } });
-            return makeAssistantStream({
-              ...base,
-              stopReason: "toolUse",
-              content: [{ type: "toolCall", id: "bg-t2", name: "bash", arguments: { command: 'awk \'BEGIN { print "hi" | "cat" }\'' } }],
-            });
-          }
-          if (bgTurn === 3) {
-            const lastTool = context.messages?.at(-1);
-            const text = lastTool?.content?.map((c) => c.text ?? "").join("\n") ?? "";
-            if (text.includes("guard-plan-readonly")) bgBlockedDetails.push(text);
-            return makeAssistantStream({
-              ...base,
-              stopReason: "toolUse",
-              content: [{ type: "toolCall", id: "bg-t3", name: "bash", arguments: { command: "echo bg-plan-safe" } }],
-            });
-          }
-          if (bgTurn === 4) {
-            // Exit /plan mid-run -> planMode clears cleanly so awk pipe succeeds again
-            entries.push({ type: "custom", customType: PLAN_STATE_ENTRY_TYPE, data: { phase: "idle" } });
-            return makeAssistantStream({
-              ...base,
-              stopReason: "toolUse",
-              content: [{ type: "toolCall", id: "bg-t4", name: "bash", arguments: { command: 'awk \'BEGIN { print "hi" | "cat" }\'' } }],
-            });
-          }
+          },
+        },
+        skipped: [],
+        ctx: bgCtx,
+        pi: bgPi,
+        env: { ...process.env, TEA_HOME: bgAgentDir },
+        historyStore,
+        runtimeCache,
+      });
+      expect(launched.ok).toBe(true);
+      await bgDone;
+      expect(bgDetails?.status).toBe("completed");
+      expect(bgDetails?.steps?.map((s) => `${s.toolName}:${s.status}`)).toEqual([
+        "bash:done",
+        "bash:blocked",
+        "bash:done",
+        "bash:done",
+      ]);
+      expect(bgBlockedDetails.some((d) => d.includes("guard-protected-paths"))).toBe(true);
+    } finally {
+      rmSync(uniqueTmpPath, { force: true });
+    }
+  });
+
+  it("reports subagent read-only reason without /readonly off (S4) and propagates background raw.mutated across normal, sendMessage-error, same-epoch abort, and cross-epoch reset (S5)", async () => {
+    const agentDir = makeTempDir("tea-sub-s4s5-agent-");
+    const repo = makeTempDir("tea-sub-s4s5-repo-");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+
+    // S4: readonly-shell subagent mutating command never tells user to run /readonly off
+    let roTurn = 0;
+    const roBlocked: string[] = [];
+    await runSubagent({
+      prompt: "Attempt file removal in readonly-shell",
+      cwd: repo,
+      agentDir,
+      capability: "readonly-shell",
+      model,
+      modelRuntime: runtime,
+      onActivity: (ev) => {
+        if (ev.kind === "tool_blocked" && ev.detail) roBlocked.push(ev.detail);
+      },
+      streamFn: () => {
+        roTurn += 1;
+        const base = { role: "assistant", api: model.api, provider: model.provider, model: model.id, usage: makeUsage(), timestamp: Date.now() };
+        if (roTurn === 1) {
           return makeAssistantStream({
             ...base,
-            stopReason: "stop",
-            content: [{ type: "text", text: "bg done" }],
+            stopReason: "toolUse",
+            content: [{ type: "toolCall", id: "tc-ro-1", name: "bash", arguments: { command: "rm README.md" } }],
           });
-        },
+        }
+        return makeAssistantStream({ ...base, stopReason: "stop", content: [{ type: "text", text: "blocked" }] });
       },
+    });
+    expect(roBlocked.length).toBe(1);
+    expect(roBlocked[0]).toContain("read-only subagent");
+    expect(roBlocked[0]).not.toContain("/readonly off");
+
+    // S5: BackgroundSubagentManager propagates raw.mutated on same sessionEpoch (even on sendMessage throw or same-epoch abort)
+    // and suppresses propagation across sessionEpoch reset
+    const makeFakeResult = (mutated: boolean, status: "completed" | "aborted" = "completed") => ({
+      status,
+      summary: "ok",
+      turnsUsed: 1,
+      durationMs: 5,
+      toolsAllowed: ["read", "bash"],
+      capability: "readonly-shell" as const,
+      loadedSkills: [],
+      mutated,
+    });
+    const ctx = {
+      cwd: repo,
+      hasUI: false,
+      mode: "print",
+      sessionManager: { getBranch: () => [], getEntries: () => [], getSessionId: () => "s5", getLeafId: () => null },
+      ui: { notify: () => {}, setWidget: () => {}, setStatus: () => {} },
+    } as unknown as ExtensionContext;
+    const runtimeCache = new SessionModelRuntimeCache(() => Promise.resolve(runtime));
+    const historyStore = new SubagentRunHistoryStore();
+
+    // (a) Normal completion with sendMessage throwing still calls onWorkspaceMutated
+    let mutatedCount = 0;
+    let notifyCalled = false;
+    const throwingPi = {
+      sendMessage: () => { throw new Error("sendMessage failed"); },
+      appendUsage: () => {},
+    } as unknown as ExtensionAPI;
+    const notifyCtx = {
+      ...ctx,
+      ui: { ...ctx.ui, notify: () => { notifyCalled = true; } },
+    } as unknown as ExtensionContext;
+    const mgrNormal = new BackgroundSubagentManager(new Map(), {
+      onWorkspaceMutated: () => { mutatedCount += 1; },
+      runSubagentImpl: async () => makeFakeResult(true, "completed"),
+    });
+    mgrNormal.launch({
+      request: { prompt: "bg mut", cwd: repo, agentDir, capability: "readonly-shell" },
       skipped: [],
-      ctx: bgCtx,
-      pi: bgPi,
-      env: { ...process.env, TEA_HOME: bgAgentDir },
+      ctx: notifyCtx,
+      pi: throwingPi,
       historyStore,
       runtimeCache,
     });
-    expect(launched.ok).toBe(true);
-    await bgDone;
-    expect(bgDetails?.status).toBe("completed");
-    expect(bgDetails?.steps?.map((s) => `${s.toolName}:${s.status}`)).toEqual([
-      "bash:done",
-      "bash:blocked",
-      "bash:done",
-      "bash:done",
-    ]);
-    expect(bgBlockedDetails.some((d) => d.includes("guard-plan-readonly"))).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(mutatedCount).toBe(1);
+    expect(notifyCalled).toBe(true);
+
+    // (b) Same-epoch /agents stop abort with raw.mutated === true still calls onWorkspaceMutated and skips sendMessage
+    let abortMutatedCount = 0;
+    let abortSendCalls = 0;
+    let releaseAbortRun!: () => void;
+    const abortGate = new Promise<void>((r) => { releaseAbortRun = r; });
+    const mgrAbort = new BackgroundSubagentManager(new Map(), {
+      onWorkspaceMutated: () => { abortMutatedCount += 1; },
+      runSubagentImpl: async () => {
+        await abortGate;
+        return makeFakeResult(true, "aborted");
+      },
+    });
+    const launchedAbort = mgrAbort.launch({
+      request: { prompt: "bg abort mut", cwd: repo, agentDir, capability: "readonly-shell" },
+      skipped: [],
+      ctx,
+      pi: { sendMessage: () => { abortSendCalls += 1; }, appendUsage: () => {} } as unknown as ExtensionAPI,
+      historyStore,
+      runtimeCache,
+    });
+    expect(launchedAbort.ok).toBe(true);
+    if (launchedAbort.ok) mgrAbort.stop(launchedAbort.bgId);
+    releaseAbortRun();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(abortMutatedCount).toBe(1);
+    expect(abortSendCalls).toBe(0);
+
+    // (c) Cross-epoch reset suppresses onWorkspaceMutated
+    let crossEpochMutated = 0;
+    let releaseCrossEpoch!: () => void;
+    const crossGate = new Promise<void>((r) => { releaseCrossEpoch = r; });
+    const mgrReset = new BackgroundSubagentManager(new Map(), {
+      onWorkspaceMutated: () => { crossEpochMutated += 1; },
+      runSubagentImpl: async () => {
+        await crossGate;
+        return makeFakeResult(true, "completed");
+      },
+    });
+    mgrReset.launch({
+      request: { prompt: "bg stale", cwd: repo, agentDir, capability: "readonly-shell" },
+      skipped: [],
+      ctx,
+      pi: { sendMessage: () => {}, appendUsage: () => {} } as unknown as ExtensionAPI,
+      historyStore,
+      runtimeCache,
+    });
+    mgrReset.resetSession();
+    releaseCrossEpoch();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(crossEpochMutated).toBe(0);
   });
 });

@@ -5,17 +5,13 @@ import type { ProtectedPathRule } from "./config-layers.js";
 import {
   COMMAND_WRAPPER_BINS,
   GIT_GLOBAL_VALUE_FLAGS,
-  applyCdSegment,
   collectWriterPathCandidates,
   extractFindExecCommands,
   extractGitSubcommand,
   extractNestedShellCommand,
   extractRedirectionTargets,
-  extractWrapperChdir,
-  isSedCommandMutating,
   parseCommandHead,
   splitShellSegments,
-  splitShellSteps,
   tokenizeSegment,
 } from "./guard/shell-parser.js";
 
@@ -58,6 +54,11 @@ const NESTED_DEPTH_FAIL_CLOSED_RULE: ProtectedPathRule = {
   sourceLayer: "default",
 };
 
+export interface ShellWriteMatchContext {
+  readonly kind: "redirection" | "writer_arg";
+  readonly checkDir: boolean;
+}
+
 export function canonicalizePathBestEffort(filePath: string, depth = 0): string {
   if (depth > 16) return filePath;
   try {
@@ -95,51 +96,22 @@ function isGitFileMutation(args: string[]): boolean {
   return parsed?.subcommand === "rm" || parsed?.subcommand === "mv";
 }
 
-function hasFlagBeforeStop(
-  args: string[],
-  stopAtPositional: boolean,
-  matcher: (arg: string) => boolean,
-  valueFlags?: ReadonlySet<string>,
-): boolean {
+function isSedInplaceWriter(args: readonly string[]): boolean {
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? "";
     if (arg === "--") break;
-    if (matcher(arg)) return true;
-    if (valueFlags?.has(arg)) {
+    if (arg === "-e" || arg === "--expression" || arg === "-f" || arg === "--file") {
       i += 1;
       continue;
     }
-    if (stopAtPositional && !arg.startsWith("-")) break;
-  }
-  return false;
-}
-
-const NODE_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file"]);
-const PYTHON_VALUE_FLAGS = new Set(["-W", "-X", "-m", "-Q"]);
-const RUBY_VALUE_FLAGS = new Set(["-r", "-I", "-C", "-E", "-F", "-K", "-x"]);
-const PERL_VALUE_FLAGS = new Set(["-I", "-M", "-m", "-x"]);
-const VERSIONED_PYTHON_BIN_RE = /^python\d+(?:\.\d+)*$/;
-
-function isAwkInplaceWriter(args: string[]): boolean {
-  for (let i = 0; i < args.length; i += 1) {
-    const a = args[i] ?? "";
-    if (a === "--") break;
-    if (a === "-iinplace" || a === "--include=inplace" || ((a === "-i" || a === "--include") && args[i + 1] === "inplace")) {
-      return true;
+    if (arg.startsWith("--expression=") || arg.startsWith("--file=")) continue;
+    if (/^-[A-HJ-Za-dg-hj-z]*[ef]$/.test(arg)) {
+      i += 1;
+      continue;
     }
+    if (/^(?:--in-place(?:=|$)|-[A-Za-dg-z]*[iI])/.test(arg)) return true;
   }
   return false;
-}
-
-function isNodeEvalFlag(arg: string): boolean {
-  return (
-    arg === "-e" ||
-    arg === "-p" ||
-    arg === "--eval" ||
-    arg === "--print" ||
-    arg.startsWith("--eval=") ||
-    arg.startsWith("--print=")
-  );
 }
 
 function hasCommandWriterSegment(command: string, depth: number): boolean {
@@ -153,7 +125,7 @@ function hasCommandWriterSegment(command: string, depth: number): boolean {
       if (hasCommandWriterSegment(nested, depth + 1)) return true;
       continue;
     }
-    if (isProtectedSegmentWriter(head, depth + 1)) return true;
+    if (isExplicitFileWriterHead(head, depth + 1)) return true;
   }
   return false;
 }
@@ -166,40 +138,13 @@ function isFindWriter(args: string[], depth: number): boolean {
   return false;
 }
 
-const WRITER_PREDICATES: ReadonlyMap<string, (args: string[], depth: number) => boolean> = new Map<
-  string,
-  (args: string[], depth: number) => boolean
->([
-  ["git", isGitFileMutation],
-  ["find", isFindWriter],
-  ["dd", (args) => args.some((a) => a.startsWith("of="))],
-  ["sed", isSedCommandMutating],
-  ["awk", isAwkInplaceWriter],
-  ["gawk", isAwkInplaceWriter],
-  [
-    "perl",
-    (args) =>
-      hasFlagBeforeStop(
-        args,
-        true,
-        (arg) => arg === "--in-place" || arg.startsWith("--in-place=") || /^-[A-Za-z]*[ieE]/.test(arg),
-        PERL_VALUE_FLAGS,
-      ),
-  ],
-  ["node", (args) => hasFlagBeforeStop(args, true, isNodeEvalFlag, NODE_VALUE_FLAGS)],
-  ["python", (args) => hasFlagBeforeStop(args, true, (arg) => arg.startsWith("-c"), PYTHON_VALUE_FLAGS)],
-  ["python3", (args) => hasFlagBeforeStop(args, true, (arg) => arg.startsWith("-c"), PYTHON_VALUE_FLAGS)],
-  ["ruby", (args) => hasFlagBeforeStop(args, true, (arg) => /^-[A-Za-z]*[ei]/.test(arg), RUBY_VALUE_FLAGS)],
-]);
-
-export function isProtectedSegmentWriter(head: { bin: string; args: string[] }, depth = 0): boolean {
+export function isExplicitFileWriterHead(head: { bin: string; args: string[] }, depth = 0): boolean {
   if (depth > 3) return true;
   if (DIRECT_WRITER_BINS.has(head.bin)) return true;
-  const predicate = WRITER_PREDICATES.get(head.bin);
-  if (predicate) return predicate(head.args, depth);
-  if (VERSIONED_PYTHON_BIN_RE.test(head.bin)) {
-    return hasFlagBeforeStop(head.args, true, (arg) => arg.startsWith("-c"), PYTHON_VALUE_FLAGS);
-  }
+  if (head.bin === "git") return isGitFileMutation(head.args);
+  if (head.bin === "find") return isFindWriter(head.args, depth);
+  if (head.bin === "dd") return head.args.some((a) => a.startsWith("of="));
+  if (head.bin === "sed") return isSedInplaceWriter(head.args);
   return false;
 }
 
@@ -398,110 +343,41 @@ function matchesProtectedDirectory(
   return false;
 }
 
-function matchesDynamicCwdCandidate(candidate: string, rule: ProtectedPathRule): boolean {
-  if (!candidate || candidate.startsWith("-") || isAbsolute(candidate)) return false;
-  const posixCand = toPosixPath(candidate).replace(/\/+$/, "");
-  const posixGlob = toPosixPath(rule.glob);
-  if (getCompiledDotMinimatch(posixGlob).match(posixCand)) return true;
-  const globBase = basename(posixGlob);
-  if (!/[*?[\]{}]/.test(globBase) && basename(posixCand) === globBase) return true;
-  return false;
-}
-
-function matchCandidateAgainstRules(
-  candidate: string,
-  rules: ReadonlyArray<ProtectedPathRule>,
-  fileMatcher: ProtectedPathFileMatcher,
-  cwd: string | undefined,
-  matchBaseCwd: string | undefined,
-  options: { checkDir: boolean; dynamicCwd: boolean },
-): ProtectedPathRule | null {
-  const direct = fileMatcher.match(candidate);
-  if (direct) return direct;
-  for (const rule of rules) {
-    if (options.checkDir && matchesProtectedDirectory(candidate, rule, cwd, matchBaseCwd)) return rule;
-    if (options.dynamicCwd && matchesDynamicCwdCandidate(candidate, rule)) return rule;
-  }
-  return null;
-}
-
-function findRedirectionProtectedHit(
-  segment: string,
-  rules: ReadonlyArray<ProtectedPathRule>,
-  getFileMatcher: (targetCwd: string | undefined) => ProtectedPathFileMatcher,
-  cwd: string | undefined,
-  matchBaseCwd: string | undefined,
-  dynamicCwd: boolean,
-): ProtectedPathRule | null {
-  const targets = extractRedirectionTargets(segment).filter((target) => target !== "/dev/null");
-  if (targets.length === 0) return null;
-  const fileMatcher = getFileMatcher(cwd);
-  for (const target of targets) {
-    const hit = matchCandidateAgainstRules(target, rules, fileMatcher, cwd, matchBaseCwd, { checkDir: false, dynamicCwd });
-    if (hit) return hit;
-  }
-  return null;
-}
-
-function findWriterCandidateProtectedHit(
-  segment: string,
-  head: { bin: string; args: string[] },
-  rules: ReadonlyArray<ProtectedPathRule>,
-  getFileMatcher: (targetCwd: string | undefined) => ProtectedPathFileMatcher,
-  cwd: string | undefined,
-  matchBaseCwd: string | undefined,
-  dynamicCwd: boolean,
-): ProtectedPathRule | null {
-  const candidates = collectWriterPathCandidates(segment);
-  if (candidates.length === 0) return null;
-  const checkDir = isDirectoryMutatorHead(head);
-  const fileMatcher = getFileMatcher(cwd);
-  for (const candidate of candidates) {
-    const hit = matchCandidateAgainstRules(candidate, rules, fileMatcher, cwd, matchBaseCwd, { checkDir, dynamicCwd });
-    if (hit) return hit;
-  }
-  return null;
-}
-
-function findProtectedPathHitInSegment(
-  segment: string,
-  rules: ReadonlyArray<ProtectedPathRule>,
-  getFileMatcher: (targetCwd: string | undefined) => ProtectedPathFileMatcher,
-  segCwd: string | undefined,
-  depth: number,
-  matchBaseCwd: string | undefined,
-  dynamicCwd: boolean,
-): { hit: ProtectedPathRule | null; head: { bin: string; args: string[]; wrappedInSubprocess?: boolean } | null } {
-  const head = parseCommandHead(segment);
-  if (!head) return { hit: null, head: null };
-  const nestedCmd = extractNestedShellCommand(head.bin, head.args);
-  if (nestedCmd) {
-    return { hit: findProtectedPathHitInCommand(nestedCmd, rules, segCwd, depth + 1, matchBaseCwd, dynamicCwd), head };
-  }
-  if (head.bin === "find") {
-    for (const execCmd of extractFindExecCommands(head.args)) {
-      const execHit = findProtectedPathHitInCommand(execCmd, rules, segCwd, depth + 1, matchBaseCwd, dynamicCwd);
-      if (execHit) return { hit: execHit, head };
+export function findShellWriteTargetHit<T>(
+  command: string,
+  matchCandidate: (candidate: string, ctx: ShellWriteMatchContext) => T | null,
+  onDepthLimit: () => T,
+  depth = 0,
+): T | null {
+  if (depth > 3) return onDepthLimit();
+  for (const segment of splitShellSegments(command)) {
+    for (const target of extractRedirectionTargets(segment)) {
+      if (target === "/dev/null") continue;
+      const hit = matchCandidate(target, { kind: "redirection", checkDir: false });
+      if (hit !== null) return hit;
+    }
+    const head = parseCommandHead(segment);
+    if (!head) continue;
+    const nestedCmd = extractNestedShellCommand(head.bin, head.args);
+    if (nestedCmd) {
+      const nestedHit = findShellWriteTargetHit(nestedCmd, matchCandidate, onDepthLimit, depth + 1);
+      if (nestedHit !== null) return nestedHit;
+      continue;
+    }
+    if (head.bin === "find") {
+      for (const execCmd of extractFindExecCommands(head.args)) {
+        const execHit = findShellWriteTargetHit(execCmd, matchCandidate, onDepthLimit, depth + 1);
+        if (execHit !== null) return execHit;
+      }
+    }
+    if (!isExplicitFileWriterHead(head, depth)) continue;
+    const checkDir = isDirectoryMutatorHead(head);
+    for (const candidate of collectWriterPathCandidates(segment)) {
+      const hit = matchCandidate(candidate, { kind: "writer_arg", checkDir });
+      if (hit !== null) return hit;
     }
   }
-  if (!isProtectedSegmentWriter(head, depth)) return { hit: null, head };
-  return { hit: findWriterCandidateProtectedHit(segment, head, rules, getFileMatcher, segCwd, matchBaseCwd, dynamicCwd), head };
-}
-
-function createCwdFileMatcherLookup(
-  rules: ReadonlyArray<ProtectedPathRule>,
-  effectivePolicyBase: string | undefined,
-): (targetCwd: string | undefined) => ProtectedPathFileMatcher {
-  const matcherByCwd = new Map<string, ProtectedPathFileMatcher>();
-  return (targetCwd: string | undefined): ProtectedPathFileMatcher => {
-    const key = targetCwd ?? "";
-    let cached = matcherByCwd.get(key);
-    if (!cached) {
-      cached = createProtectedPathFileMatcher(rules, targetCwd, effectivePolicyBase);
-      matcherByCwd.set(key, cached);
-    }
-    return cached;
-  };
+  return null;
 }
 
 export function findProtectedPathHitInCommand(
@@ -510,58 +386,24 @@ export function findProtectedPathHitInCommand(
   cwd?: string,
   depth = 0,
   matchBaseCwd?: string,
-  inheritedDynamicCwd = false,
 ): ProtectedPathRule | null {
   if (rules.length === 0) return null;
-  if (depth > 3) return NESTED_DEPTH_FAIL_CLOSED_RULE;
-
-  let currentCwd = cwd;
-  let dynamicCwd = inheritedDynamicCwd;
-  const dirStack: string[] = [];
   const effectivePolicyBase = matchBaseCwd ?? cwd;
-  const getFileMatcher = createCwdFileMatcherLookup(rules, effectivePolicyBase);
-
-  for (const step of splitShellSteps(command)) {
-    if (step.kind === "subshell") {
-      const subHit = findProtectedPathHitInCommand(
-        step.raw,
-        rules,
-        currentCwd,
-        depth + 1,
-        effectivePolicyBase,
-        dynamicCwd,
-      );
-      if (subHit) return subHit;
-      continue;
-    }
-    const segment = step.text;
-    const redirHit = findRedirectionProtectedHit(segment, rules, getFileMatcher, currentCwd, effectivePolicyBase, dynamicCwd);
-    if (redirHit) return redirHit;
-
-    const chdir = currentCwd ? extractWrapperChdir(segment, currentCwd) : { cwd: undefined, dynamic: false };
-    const segCwd = chdir.cwd;
-    const segDynamic = dynamicCwd || chdir.dynamic;
-
-    const { hit, head } = findProtectedPathHitInSegment(
-      segment,
-      rules,
-      getFileMatcher,
-      segCwd,
-      depth,
-      effectivePolicyBase,
-      segDynamic,
-    );
-    if (hit) return hit;
-
-    if (head && currentCwd) {
-      const cdUpdate = applyCdSegment(head, currentCwd, dirStack);
-      if (cdUpdate) {
-        currentCwd = cdUpdate.cwd;
-        dynamicCwd = dynamicCwd || cdUpdate.dynamic;
+  const fileMatcher = createProtectedPathFileMatcher(rules, cwd, effectivePolicyBase);
+  return findShellWriteTargetHit(
+    command,
+    (candidate, ctx) => {
+      const direct = fileMatcher.match(candidate);
+      if (direct) return direct;
+      if (!ctx.checkDir) return null;
+      for (const rule of rules) {
+        if (matchesProtectedDirectory(candidate, rule, cwd, effectivePolicyBase)) return rule;
       }
-    }
-  }
-  return null;
+      return null;
+    },
+    () => NESTED_DEPTH_FAIL_CLOSED_RULE,
+    depth,
+  );
 }
 
 export function formatProtectedPathBlockReason(rule: ProtectedPathRule): string {

@@ -3,20 +3,24 @@ import { resolveTeaHome } from "../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { GateBypassManager, runGatesForTrigger } from "../core/gate-engine.js";
 import {
-  type PlanModeGuardState,
   createPlanRedirMatcher,
-  isManagedPlanArtifactPath,
+  createTempRedirMatcher,
 } from "../core/guard/plan-guard.js";
 import {
+  applyDefaultBashTimeout,
   evaluateToolCallGuardrail,
   isShellMutatingCommand,
 } from "../core/guardrails.js";
 import {
   type GitAuthResolution,
   type PendingBlockedCommit,
+  buildReadonlyTransitionMessage,
+  didToolResultMutateWorkspace,
   handleGateSlashCommand,
   handleGitAllowSlashCommand,
+  lookupToolAnnotations,
   resolveGitAuthorizationAndCommit,
+  restoreLastAnnouncedReadonly,
   syncGuardTokenStatus,
 } from "./guard/guard-commands.js";
 import { registerGateMessageRenderers } from "./guard/gate-message-renderer.js";
@@ -31,13 +35,7 @@ import { readSessionReadonlyMode } from "./session/branch-state.js";
 import { readSessionActiveWorkflowRunPaths } from "./workflow/active-run-state.js";
 
 const READONLY_MODE_ENTRY_TYPE = "tea-readonly-mode";
-const READONLY_NOTICE_MESSAGE_TYPE = "tea-readonly-notice";
 const READONLY_STATUS_KEY = "tea-readonly";
-const READONLY_PROMPT_NOTICE =
-  "[tea-readonly] Session read-only guardrail mode is ON. Do not attempt file edits, writes, or mutating shell commands; the user can run /readonly off when ready to edit.";
-const READONLY_OFF_PROMPT_NOTICE =
-  "[tea-readonly] Session read-only guardrail mode is now OFF. File edits, writes, and workspace mutations are permitted again (subject to normal guardrails).";
-const SUBAGENT_MUTATION_TOOLS = new Set(["subagent", "parallel_readonly_subagents", "workflow_step"]);
 const BUILTIN_GUARDED_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
 const GATE_AUDIT_ENTRY_TYPE = "tea-gate-audit";
 const MAX_CONSECUTIVE_SAME_SUMMARY = 2;
@@ -52,102 +50,6 @@ function isEffectiveReadonlyActive(sessionEnabled: boolean, cwd: string, env: No
 function syncReadonlyUiStatus(ctx: ExtensionContext, active: boolean): void {
   const uiWithStatus = ctx.ui as { setStatus?: (key: string, text: string | undefined) => void };
   uiWithStatus.setStatus?.(READONLY_STATUS_KEY, active ? "[READONLY]" : undefined);
-}
-
-function restoreLastAnnouncedReadonly(ctx: ExtensionContext): boolean | null {
-  const sm = ctx.sessionManager as {
-    buildContextEntries?: () => ReadonlyArray<{ type?: unknown; customType?: unknown; details?: { enabled?: unknown } }>;
-    getBranch?: () => ReadonlyArray<{ type?: unknown; customType?: unknown; details?: { enabled?: unknown } }>;
-    getEntries?: () => ReadonlyArray<{ type?: unknown; customType?: unknown; details?: { enabled?: unknown } }>;
-  };
-  const entries =
-    typeof sm?.buildContextEntries === "function"
-      ? sm.buildContextEntries()
-      : typeof sm?.getBranch === "function"
-        ? sm.getBranch()
-        : sm?.getEntries?.() ?? [];
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const entry = entries[i];
-    if (entry?.type === "custom_message" && entry.customType === READONLY_NOTICE_MESSAGE_TYPE) {
-      if (typeof entry.details?.enabled === "boolean") return entry.details.enabled;
-    }
-  }
-  return null;
-}
-
-function buildReadonlyTransitionMessage(
-  active: boolean,
-  lastAnnounced: boolean | null,
-): { nextAnnounced: boolean | null; message?: { customType: string; content: string; display: false; details: { enabled: boolean } } } {
-  if (active && lastAnnounced !== true) {
-    return {
-      nextAnnounced: true,
-      message: {
-        customType: READONLY_NOTICE_MESSAGE_TYPE,
-        content: READONLY_PROMPT_NOTICE,
-        display: false,
-        details: { enabled: true },
-      },
-    };
-  }
-  if (!active && lastAnnounced === true) {
-    return {
-      nextAnnounced: false,
-      message: {
-        customType: READONLY_NOTICE_MESSAGE_TYPE,
-        content: READONLY_OFF_PROMPT_NOTICE,
-        display: false,
-        details: { enabled: false },
-      },
-    };
-  }
-  return { nextAnnounced: lastAnnounced };
-}
-
-function lookupToolAnnotations(
-  pi: ExtensionAPI,
-  toolName: string,
-): { readOnlyHint?: boolean } | undefined {
-  if (typeof pi.getAllTools !== "function") return undefined;
-  try {
-    const found = pi.getAllTools().find((t) => t.name === toolName);
-    return found?.annotations;
-  } catch {
-    return undefined;
-  }
-}
-
-function didToolResultMutateWorkspace(
-  pi: ExtensionAPI,
-  event: { toolName: string; isError?: boolean; input?: unknown; details?: unknown },
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  planMode?: PlanModeGuardState,
-): boolean {
-  if (SUBAGENT_MUTATION_TOOLS.has(event.toolName) || event.toolName === "background_task") {
-    const details = event.details as { mutated?: unknown } | undefined;
-    return details?.mutated === true;
-  }
-  if (event.toolName === "write" || event.toolName === "edit") {
-    if (event.isError) return false;
-    return !isManagedPlanArtifactPath(event.input as Record<string, unknown> | undefined, cwd, resolveTeaHome(env));
-  }
-  if (event.toolName === "bash" || event.toolName === "powershell") {
-    // Non-zero bash exit (e.g. `sed -i ... && failing-test`) can still have mutated workspace files.
-    const input = event.input as Record<string, unknown> | undefined;
-    const cmd = typeof input?.command === "string" ? input.command : "";
-    if (!cmd) return false;
-    const opts = planMode?.active
-      ? {
-          isAllowedRedirTarget: createPlanRedirMatcher(planMode, cwd),
-          strictFailClosedShell: true,
-        }
-      : undefined;
-    return isShellMutatingCommand(cmd, 0, opts);
-  }
-  const annotations = lookupToolAnnotations(pi, event.toolName);
-  if (annotations?.readOnlyHint === false && !event.isError) return true;
-  return false;
 }
 
 function applyReadonlyCommand(
@@ -184,6 +86,7 @@ interface GuardGateRuntimeState {
   readonlyModeEnabled: boolean;
   gitWriteAuthorizedOnce: boolean;
   pendingBlockedCommit: PendingBlockedCommit | null;
+  mutationVersion: number;
   hasMutationThisRun: boolean;
   lastBeforeSettlePassed: boolean;
   totalAutoContinue: number;
@@ -194,6 +97,12 @@ interface GuardGateRuntimeState {
   readonly optionalGuards: OptionalGuardsState;
 }
 
+function recordWorkspaceMutation(state: GuardGateRuntimeState): void {
+  state.mutationVersion += 1;
+  state.hasMutationThisRun = true;
+  state.lastBeforeSettlePassed = false;
+}
+
 function resetTurnCounters(state: GuardGateRuntimeState): void {
   state.totalAutoContinue = 0;
   state.consecutiveSameSummary = 0;
@@ -202,6 +111,7 @@ function resetTurnCounters(state: GuardGateRuntimeState): void {
 }
 
 function resetRunTracking(state: GuardGateRuntimeState): void {
+  state.mutationVersion += 1;
   state.hasMutationThisRun = false;
   state.lastBeforeSettlePassed = false;
   resetTurnCounters(state);
@@ -330,6 +240,7 @@ async function handleGuardToolCall(
       gitWriteAuthorizedOnce: state.gitWriteAuthorizedOnce,
       activeWorkflowRunPaths: readSessionActiveWorkflowRunPaths(ctx),
       planMode,
+      teaHome,
     },
   );
 
@@ -367,7 +278,54 @@ async function handleGuardToolCall(
     state.gitWriteAuthorizedOnce = false;
     syncGuardTokenStatus(ctx, state);
   }
+  applyDefaultBashTimeout(event.toolName, event.input as Record<string, unknown> | undefined, env);
   return undefined;
+}
+
+function buildBeforeSettleBlockedResult(
+  event: { entries: unknown[] },
+  ctx: ExtensionContext,
+  state: GuardGateRuntimeState,
+  summary: string,
+  snapshotVersion: number,
+): { entries: unknown[]; continue: boolean } {
+  state.consecutiveSameSummary = summary === state.lastBlockedSummary ? state.consecutiveSameSummary + 1 : 1;
+  state.lastBlockedSummary = summary;
+  const canAutoContinue =
+    state.consecutiveSameSummary <= MAX_CONSECUTIVE_SAME_SUMMARY && state.totalAutoContinue < MAX_TOTAL_AUTO_CONTINUE;
+  const baseEntries = Array.isArray(event.entries) ? event.entries : [];
+
+  if (canAutoContinue) {
+    state.totalAutoContinue += 1;
+    return {
+      entries: [
+        ...baseEntries,
+        {
+          type: "custom_message",
+          customType: "tea-gate-remediation",
+          content: `External gate failed before settle (attempt ${state.totalAutoContinue}/${MAX_TOTAL_AUTO_CONTINUE}). Fix the issue and retry:\n${summary}`,
+          display: true,
+        },
+      ],
+      continue: true,
+    };
+  }
+
+  if (state.mutationVersion === snapshotVersion) {
+    state.hasMutationThisRun = false;
+  }
+  const blockedMsg =
+    `External gate blocked settlement after loop-breaker limit (${state.totalAutoContinue} auto-continues).\n` +
+    `${summary}\n` +
+    `To override once with audit: /gate bypass --once "<reason>"`;
+  ctx.ui.notify(blockedMsg, "error");
+  return {
+    entries: [
+      ...baseEntries,
+      { type: "custom_message", customType: "tea-gate-blocked", content: blockedMsg, display: true },
+    ],
+    continue: false,
+  };
 }
 
 async function handleBeforeSettle(
@@ -378,6 +336,7 @@ async function handleBeforeSettle(
   env: NodeJS.ProcessEnv,
 ): Promise<{ entries: unknown[]; continue: boolean } | undefined> {
   if (ctx.signal?.aborted || event.outcome !== "completed" || !state.hasMutationThisRun) return undefined;
+  const snapshotVersion = state.mutationVersion;
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
   const suite = await runGatesWithWorkingStatus(
@@ -394,49 +353,15 @@ async function handleBeforeSettle(
     if (r.status === "missing_warn") ctx.ui.notify(r.summary, "warning");
   }
   if (!suite.blocked) {
-    state.hasMutationThisRun = false;
-    state.lastBeforeSettlePassed = true;
+    if (state.mutationVersion === snapshotVersion) {
+      state.hasMutationThisRun = false;
+      state.lastBeforeSettlePassed = true;
+    }
     state.consecutiveSameSummary = 0;
     state.lastBlockedSummary = "";
     return undefined;
   }
-
-  state.consecutiveSameSummary = suite.summary === state.lastBlockedSummary ? state.consecutiveSameSummary + 1 : 1;
-  state.lastBlockedSummary = suite.summary;
-  const canAutoContinue =
-    state.consecutiveSameSummary <= MAX_CONSECUTIVE_SAME_SUMMARY && state.totalAutoContinue < MAX_TOTAL_AUTO_CONTINUE;
-
-  if (canAutoContinue) {
-    state.totalAutoContinue += 1;
-    const baseEntries = Array.isArray(event.entries) ? event.entries : [];
-    return {
-      entries: [
-        ...baseEntries,
-        {
-          type: "custom_message",
-          customType: "tea-gate-remediation",
-          content: `External gate failed before settle (attempt ${state.totalAutoContinue}/${MAX_TOTAL_AUTO_CONTINUE}). Fix the issue and retry:\n${suite.summary}`,
-          display: true,
-        },
-      ],
-      continue: true,
-    };
-  }
-
-  state.hasMutationThisRun = false;
-  const blockedMsg =
-    `External gate blocked settlement after loop-breaker limit (${state.totalAutoContinue} auto-continues).\n` +
-    `${suite.summary}\n` +
-    `To override once with audit: /gate bypass --once "<reason>"`;
-  ctx.ui.notify(blockedMsg, "error");
-  const baseEntries = Array.isArray(event.entries) ? event.entries : [];
-  return {
-    entries: [
-      ...baseEntries,
-      { type: "custom_message", customType: "tea-gate-blocked", content: blockedMsg, display: true },
-    ],
-    continue: false,
-  };
+  return buildBeforeSettleBlockedResult(event, ctx, state, suite.summary, snapshotVersion);
 }
 
 function registerGuardGateCommands(
@@ -537,11 +462,15 @@ function registerGuardSessionLifecycle(
   });
 }
 
-export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+export function registerGuardGateExtension(
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv = process.env,
+): { markWorkspaceMutated: () => void } {
   const state: GuardGateRuntimeState = {
     readonlyModeEnabled: false,
     gitWriteAuthorizedOnce: false,
     pendingBlockedCommit: null,
+    mutationVersion: 0,
     hasMutationThisRun: false,
     lastBeforeSettlePassed: false,
     totalAutoContinue: 0,
@@ -566,10 +495,17 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
   });
 
   pi.on("user_bash", (event, ctx) => {
-    if (typeof event.command === "string" && isShellMutatingCommand(event.command)) {
-      state.hasMutationThisRun = true;
-      if (isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env)) {
-        ctx.ui.notify("Note: /readonly is active; direct user shell command was allowed and marked for before_settle gates.", "warning");
+    if (typeof event.command === "string") {
+      const teaHome = resolveTeaHome(env);
+      const planMode = resolveActivePlanGuardState(ctx, env);
+      const allowRedir = planMode?.active
+        ? createPlanRedirMatcher(planMode, ctx.cwd)
+        : createTempRedirMatcher([ctx.cwd, teaHome]);
+      if (isShellMutatingCommand(event.command, 0, { isAllowedRedirTarget: allowRedir })) {
+        recordWorkspaceMutation(state);
+        if (isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env)) {
+          ctx.ui.notify("Note: /readonly is active; direct user shell command was allowed and marked for before_settle gates.", "warning");
+        }
       }
     }
     return undefined;
@@ -579,7 +515,7 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
   pi.on("tool_result", (event, ctx) => {
     if (event.toolCallId && state.blockedToolCallIds.delete(event.toolCallId)) return undefined;
     if (didToolResultMutateWorkspace(pi, event, ctx.cwd, env, resolveActivePlanGuardState(ctx, env))) {
-      state.hasMutationThisRun = true;
+      recordWorkspaceMutation(state);
     }
     const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
     return applyOptionalPostToolGuards(
@@ -593,4 +529,5 @@ export function registerGuardGateExtension(pi: ExtensionAPI, env: NodeJS.Process
 
   registerGateMessageRenderers(pi);
   registerGuardGateCommands(pi, state, env);
+  return { markWorkspaceMutated: () => recordWorkspaceMutation(state) };
 }

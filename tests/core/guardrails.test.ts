@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_BASH_TIMEOUT_MS,
+  MAX_BASH_TIMEOUT_MS,
+  applyDefaultBashTimeout,
   detectGitWriteSubcommand,
   evaluateToolCallGuardrail,
   isShellMutatingCommand,
@@ -9,6 +12,7 @@ import {
 import {
   extractRedirectionTargets,
   findProtectedPathHitInCommand,
+  splitShellSegments,
   tokenizeSegment,
 } from "../../src/core/protected-paths.js";
 
@@ -203,7 +207,7 @@ describe("runtime guardrails engine", () => {
     );
     expect(editAbsBlocked.action).toBe("block");
 
-    // Shell direct writers, deleters, fd redirections, sed/perl variants, quoted inline scripts, and compound attacks blocked
+    // Shell direct writers, deleters, fd redirections, sed in-place variants, and compound attacks blocked
     for (const cmd of [
       "echo '{}' > .state/v1/run-1/state.json",
       "echo '{}'>.state/v1/run-1/state.json",
@@ -220,10 +224,7 @@ describe("runtime guardrails engine", () => {
       "sed 's/a/b/' -i .state/v1/run-1/state.json",
       "sed --in-place 's/a/b/' .state/v1/run-1/state.json",
       "sed -Ei 's/a/b/' .state/v1/run-1/state.json",
-      "perl -pie 's/a/b/' .state/v1/run-1/state.json",
       "cat tmp.json | tee .state/v1/run-1/state.json",
-      "node -e \"require('fs').writeFileSync('.state/v1/run-1/state.json', '{}')\"",
-      "python3 -c \"import pathlib; pathlib.Path('.state/v1/run-1/state.json').write_text('{}')\"",
       "node scripts/controller.js complete --run .state/v1/run-1/state.json && rm .state/v1/run-1/state.json",
     ]) {
       const res = evaluateToolCallGuardrail({ toolName: "bash", cwd: "/repo", input: { command: cmd } }, cfg, normalState);
@@ -251,7 +252,7 @@ describe("runtime guardrails engine", () => {
       expect(res.action).toBe("allow");
     }
 
-    // Read-only guardrail / readonly-shell mutating command detection covers fd redirects, nested shells, inline evals, git mutators, and avoids false positives
+    // Read-only guardrail / readonly-shell mutating command detection covers fd redirects, nested shells, git mutators, and avoids false positives
     for (const mutating of [
       "echo hi>out.txt",
       "echo hi >/dev/null.txt",
@@ -263,8 +264,6 @@ describe("runtime guardrails engine", () => {
       "sh -ce 'echo x > out.txt'",
       'bash -o errexit -c "rm -f src/a.ts"',
       'bash -c \'bash -c "bash -c \\"bash -c \\\\\\"bash -c echo\\\\\\"\\""\'',
-      'node -e "require(\'fs\').writeFileSync(\'x\', \'y\')"',
-      'python3 -c "open(\'x\', \'w\').write(\'y\')"',
       "find . -name '*.tmp' -delete",
       "git restore src/a.ts",
       "git stash",
@@ -506,18 +505,12 @@ describe("runtime guardrails engine", () => {
       expect(isShellMutatingCommand(cmd)).toBe(true);
     }
 
-    // cd/pushd/env -C, quoted paths with spaces, embedded-quote redirection, and directory-level deletion/rename
+    // Quoted paths with spaces, embedded-quote redirection, and directory-level deletion/rename
     for (const cmd of [
-      "cd .tea && rm config.json",
-      "cd .tea && echo {} > config.json",
-      "cd secrets && rm api.key",
-      "pushd .tea && rm config.json",
-      "env -C .tea rm config.json",
       'rm "my dir/secret.txt"',
       'echo hi > ./".env"',
       "rm -rf .github/workflows",
       "mv secrets secrets.bak",
-      'cd "$SUB" && rm .env',
     ]) {
       const hit = findProtectedPathHitInCommand(cmd, protectedCfg.protectedPaths, "/repo");
       expect(hit, `expected protected hit for: ${cmd}`).not.toBeNull();
@@ -572,9 +565,6 @@ describe("runtime guardrails engine", () => {
     expect(findProtectedPathHitInCommand("echo a#b > .env", protectedCfg.protectedPaths, "/repo")).not.toBeNull();
     expect(findProtectedPathHitInCommand("echo ${#PATH} > .env", protectedCfg.protectedPaths, "/repo")).not.toBeNull();
 
-    expect(detectGitWriteSubcommand("echo $'don\\'t' && git commit -m bypass").isGitCommit).toBe(true);
-    expect(findProtectedPathHitInCommand("echo $'a\\'b' && rm -rf .env", protectedCfg.protectedPaths, "/repo")).not.toBeNull();
-
     expect(detectGitWriteSubcommand('eval "git commit -m bypass"').isGitCommit).toBe(true);
     expect(findProtectedPathHitInCommand('eval "rm -f .env"', protectedCfg.protectedPaths, "/repo")).not.toBeNull();
     expect(detectGitWriteSubcommand('builtin eval "git commit -m bypass"').isGitCommit).toBe(true);
@@ -614,18 +604,6 @@ describe("runtime guardrails engine", () => {
       expect(isShellMutatingCommand(cmd), `expected mutating: ${cmd}`).toBe(true);
     }
     expect(isShellMutatingCommand("(cd sub && git status)")).toBe(false);
-
-    // Subshell-local cd must apply inside the subshell without leaking to outer cwd
-    expect(findProtectedPathHitInCommand("(cd sub && rm secret.txt)", secretRules, "/repo", 0, "/repo")).not.toBeNull();
-    expect(
-      findProtectedPathHitInCommand("cd sub && (cd /tmp && ls) && rm secret.txt", secretRules, "/repo", 0, "/repo"),
-    ).not.toBeNull();
-    expect(
-      findProtectedPathHitInCommand("(cd /tmp && ls) && rm secret.txt", secretRules, "/repo/sub", 0, "/repo"),
-    ).not.toBeNull();
-    expect(
-      findProtectedPathHitInCommand("echo $(cd /tmp && ls) && rm secret.txt", secretRules, "/repo/sub", 0, "/repo"),
-    ).not.toBeNull();
 
     // PowerShell -c / -Command joins remaining multi-token arguments
     for (const cmd of [
@@ -695,17 +673,6 @@ describe("runtime guardrails engine", () => {
     expect(detectGitWriteSubcommand("cat <<EOF\ndon't\nEOF\ngit commit -m bypass").isGitCommit).toBe(true);
     expect(detectGitWriteSubcommand("cat <<EOF\n$(git commit -m bypass)\nEOF").isGitCommit).toBe(true);
 
-    // Wrapper chdir with preceding value flags / attached -C, and pushd/popd tracking
-    expect(findProtectedPathHitInCommand("env -u FOO -C .tea touch config.json", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("env -C.tea touch config.json", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sudo -u root -D .tea touch config.json", secretRules, "/repo")).not.toBeNull();
-    expect(
-      findProtectedPathHitInCommand("cd sub && pushd /tmp && popd && rm secret.txt", secretRules, "/repo", 0, "/repo"),
-    ).not.toBeNull();
-    expect(
-      findProtectedPathHitInCommand("pushd /tmp && popd && rm secret.txt", secretRules, "/repo/sub", 0, "/repo"),
-    ).not.toBeNull();
-
     // bash -O, env -S inner flags, time (...), double-quoted backtick \", and >& file targets starting with digit/dash
     expect(detectGitWriteSubcommand('bash -O extglob -c "git commit -m bypass"').isGitCommit).toBe(true);
     expect(findProtectedPathHitInCommand('bash -O extglob -c "rm .env"', secretRules, "/repo")).not.toBeNull();
@@ -718,26 +685,9 @@ describe("runtime guardrails engine", () => {
     expect(findProtectedPathHitInCommand("echo hi >& 1.env", secretRules, "/repo")).not.toBeNull();
     expect(findProtectedPathHitInCommand("echo hi >& -.env", secretRules, "/repo")).not.toBeNull();
     expect(isShellMutatingCommand("if true; then [[ a > b ]]; fi")).toBe(false);
-
-    // Parent-shell redirections ignore wrapper chdir; non-wrapper args never trigger chdir; subprocess cd does not shift parent cwd
-    expect(
-      findProtectedPathHitInCommand("cd sub && env -C /tmp echo pwned > secret.txt", secretRules, "/repo", 0, "/repo"),
-    ).not.toBeNull();
-    expect(
-      findProtectedPathHitInCommand("sudo -D /tmp echo pwned > secret.txt", secretRules, "/repo/sub", 0, "/repo"),
-    ).not.toBeNull();
-    expect(
-      findProtectedPathHitInCommand("cd sub && rm -f env -C /tmp secret.txt", secretRules, "/repo", 0, "/repo"),
-    ).not.toBeNull();
-    expect(
-      findProtectedPathHitInCommand("echo env -C .tea > config.json", secretRules, "/repo", 0, "/repo"),
-    ).toBeNull();
-    expect(
-      findProtectedPathHitInCommand("cd sub && env cd /tmp && rm secret.txt", secretRules, "/repo", 0, "/repo"),
-    ).not.toBeNull();
   });
 
-  it("keeps precompiled secret regexes re-entrant and preserves sticky redirection lexing and per-cwd matcher caching", () => {
+  it("keeps precompiled secret regexes re-entrant and preserves sticky redirection lexing", () => {
     const aws1 = ["AKIA", "1111222233334444"].join("");
     const aws2 = ["ASIA", "5555666677778888"].join("");
     const ghp = ["ghp_", "AaBbCcDdEeFfGgHhIiJjKkLlMmNnOoPp1234"].join("");
@@ -759,63 +709,15 @@ describe("runtime guardrails engine", () => {
     expect(tokenizeSegment("echo 123abc 2>/dev/null >>out.log <<<word")).toEqual(["echo", "123abc"]);
     expect(tokenizeSegment("diff <(cat a) >(cat b)")).toEqual(["diff", "<(cat", "a)", ">(cat", "b)"]);
 
-    // Multi-segment cd chains reuse & invalidate per-cwd protected path matchers accurately
-    const rules = [
-      { glob: "sub/secret.txt", sourceLayer: "shared" as const },
-      { glob: "root-only/secret.env", sourceLayer: "shared" as const },
-    ];
-    expect(
-      findProtectedPathHitInCommand("echo 1 && echo 2 && cd sub && echo 3 && rm secret.txt", rules, "/repo", 0, "/repo"),
-    ).toMatchObject({ glob: "sub/secret.txt" });
-    expect(
-      findProtectedPathHitInCommand("cd sub && cd ../root-only && rm secret.env", rules, "/repo", 0, "/repo"),
-    ).toMatchObject({ glob: "root-only/secret.env" });
-    expect(
-      findProtectedPathHitInCommand("cd sub && rm secret.env", rules, "/repo", 0, "/repo"),
-    ).toBeNull();
+    // Deeply nested subshells terminate cleanly at flatten depth cap without dropping content
+    const deepSub = `${"(".repeat(20)}git commit -m hi${")".repeat(20)}`;
+    expect(splitShellSegments(deepSub).length).toBeGreaterThan(0);
   });
 
-  it("decodes ANSI-C quoting ($'...'), handles Bash 4.1+ named FD redirections, interpreter value flags, versioned python, sed writers, and mutating git subcommands", () => {
+  it("enforces cooperative seatbelt: allows interpreters and /tmp redirections while blocking explicit writers, git mutators, and protected roots", () => {
     const secretRules = [{ glob: ".env", sourceLayer: "shared" as const }];
 
-    // P0-1: ANSI-C quoting in redirections and escape sequences (\xHH, \0nnn, \uHHHH)
-    expect(findProtectedPathHitInCommand("echo x > $'.env'", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("echo x >> $'\\x2eenv'", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("rm $'\\x2eenv'", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("rm $'\\056env'", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("rm $'\\u002eenv'", secretRules, "/repo")).not.toBeNull();
-    expect(detectGitWriteSubcommand("$'\\x67it' commit -m hi").isGitCommit).toBe(true);
-    expect(detectGitWriteSubcommand("$'git' $'commit' -m hi").isGitCommit).toBe(true);
-    expect(isShellMutatingCommand("$'\\x72m' foo.txt")).toBe(true);
-    // Bidirectional positive: read-only ANSI-C commands remain allowed
-    expect(isShellMutatingCommand("echo $'hello\\nworld'")).toBe(false);
-    expect(findProtectedPathHitInCommand("cat $'.env'", secretRules, "/repo")).toBeNull();
-
-    // P1-4: Bash 4.1+ named FD redirection prefix {fd}>/dev/null
-    expect(detectGitWriteSubcommand("{fd}>/dev/null git commit -m hi").isGitCommit).toBe(true);
-    expect(findProtectedPathHitInCommand("{fd}>/dev/null rm .env", secretRules, "/repo")).not.toBeNull();
-    expect(isShellMutatingCommand("{fd}>/dev/null rm foo.txt")).toBe(true);
-    // Bidirectional positive: named FD on read-only command stays read-only
-    expect(isShellMutatingCommand("{fd}>/dev/null git status")).toBe(false);
-
-    // P1-3: Interpreter value flags before -c/-e and versioned python3.X
-    for (const cmd of [
-      'python3 -W ignore -c "open(\'.env\',\'w\').write(\'x\')"',
-      'python3.11 -c "open(\'.env\',\'w\').write(\'x\')"',
-      'python3.12 -X utf8 -c "open(\'.env\',\'w\').write(\'x\')"',
-      'node -r fs -e "fs.writeFileSync(\'.env\',\'x\')"',
-      'node --require fs -e "fs.writeFileSync(\'.env\',\'x\')"',
-      'ruby -r fileutils -e "File.write(\'.env\',\'x\')"',
-      'perl -I lib -e "open F, \'>\', \'.env\'"',
-    ]) {
-      expect(isShellMutatingCommand(cmd), `expected mutating: ${cmd}`).toBe(true);
-      expect(findProtectedPathHitInCommand(cmd, secretRules, "/repo"), `expected protected hit: ${cmd}`).not.toBeNull();
-    }
-    // Bidirectional positive: interpreter info/read commands stay non-mutating
-    expect(isShellMutatingCommand("python3 --version")).toBe(false);
-    expect(isShellMutatingCommand("node -v")).toBe(false);
-
-    // P1-2: Mutating git subcommands and sed write/script forms
+    // Mutating git subcommands and explicit sed in-place forms remain blocked
     for (const cmd of [
       "git clone https://example.com/repo.git",
       "git init",
@@ -827,89 +729,172 @@ describe("runtime guardrails engine", () => {
       "git submodule update --init",
       "git remote add origin https://example.com/a.git",
       "git remote set-url origin https://example.com/b.git",
-      "sed -n '1w pwned.txt' README.md",
-      "sed -f /tmp/script.sed README.md",
-      "sed '/foo/w .env' README.md",
-      "sed '/foo/s/a/b/w .env' README.md",
-      "sed '1{w .env}' README.md",
-      "sed '1w.env' README.md",
-      "sed -e'1w .env' README.md",
-      "sed -e '1p' -ne '1w .env' README.md",
-      'sed -e "1e rm .env" README.md',
-      'sed "s/^/rm .env #/e" README.md',
-      "sed '/foo/e' README.md",
-      "sed 's/foo/[bar/w .env' README.md",
-      "sed 's/foo/[bar/e' README.md",
-      "sed 'y/a/[/; 1w .env' README.md",
-      "sed '1W .env' README.md",
-      "sed -l 80 '1w .env' README.md",
-      "sed --line-length 80 '1w .env' README.md",
-      "sed -l '1w .env' README.md",
       "sed -I '' 's/a/b/' .env",
       "sed -I.bak 's/a/b/' .env",
-      "sed -nl 80 '1w .env' README.md",
-      "sed -nl80 '1w .env' README.md",
       "sed -il80 '1p' .env",
-      "sed 's[a[b[w .env' README.md",
-      "sed ':a; 1w .env' README.md",
-      "gawk --include=inplace '{print}' .env",
-      "awk --include=inplace '{print}' .env",
+      "sed -ie 's/a/b/' .env",
     ]) {
       expect(isShellMutatingCommand(cmd), `expected mutating: ${cmd}`).toBe(true);
     }
-    expect(findProtectedPathHitInCommand("gawk --include=inplace '{print}' .env", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed '/foo/w .env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed '1w.env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed -e'1w.env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed -e'1w .env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand('sed -e "1e rm .env" README.md', secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand('sed "s/^/rm .env #/e" README.md', secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed 's/^/rm .env/e' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed 's/foo/[bar/w .env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed 'y/a/[/; 1w .env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed '1W .env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed -l 80 '1w .env' README.md", secretRules, "/repo")).not.toBeNull();
     expect(findProtectedPathHitInCommand("sed -I '' 's/a/b/' .env", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed -nl 80 '1w .env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed 's[a[b[w .env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed ':a; 1w .env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed 's/a/echo ok/ew.env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed 's/a/echo ok/e; 1w.env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed 's/a/b/e; s/c/d/w.env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed -i '' '1w.env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed -I '' '1w.env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed -I .bak '1w.env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed -i .bak '1w.env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed -i '1w.env' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("sed $'1e touch \\x2eenv' README.md", secretRules, "/repo")).not.toBeNull();
-    expect(findProtectedPathHitInCommand("perl -e $'unlink q(\\x2eenv)'", secretRules, "/repo")).not.toBeNull();
-    expect(
-      findProtectedPathHitInCommand("sed 's/a/b/w /tmp/out\ns/c/d/w.env' README.md", secretRules, "/repo"),
-    ).not.toBeNull();
-    // Bidirectional positive: read-only git remote / sed print / awk print queries remain allowed
-    for (const roCmd of [
+    expect(findProtectedPathHitInCommand("sed -i .bak 's/a/b/' .env", secretRules, "/repo")).not.toBeNull();
+
+    // Cooperative seatbelt: interpreters, read-only sed/awk, and find -exec ... > /tmp/... are allowed in /readonly
+    const readonlyState = { readonlyModeEnabled: true, gitWriteAuthorizedOnce: false, teaHome: "/tmp/tea-home" };
+    for (const allowedCmd of [
+      'node -e "console.log(1)"',
+      'python3 -c "print(1)"',
+      'perl -e "print 1"',
+      'ruby -e "puts 1"',
+      "gawk '{print $1}' README.md",
+      "pytest > /tmp/tea-ro-check.log",
+      "find . -exec sh -c 'echo \"$1\" > /tmp/out.txt' _ {} \\;",
       "git remote",
       "git remote -v",
       "git remote show origin",
       "git remote get-url origin",
       "sed -n '1,10p' README.md",
       "sed 's/foo/bar/g' README.md",
-      "sed 's/foo/[bar]/g' README.md",
-      "sed 's[a[b[g' README.md",
-      "sed 'y/a/[/' README.md",
-      "sed -l 80 '1,5p' README.md",
-      "sed -nl 80 '1,5p' README.md",
       "sed -e'i\\nhello' README.md",
       "sed -e'I\\nhello' README.md",
+      "sed -finit.sed README.md",
+      "sed -ne '-i' README.md",
+      "sed -nf init.sed README.md",
       "sed ':loop; N; $!b loop; s/foo/bar/g' README.md",
-      "sed -n '/error/p' README.md",
-      "sed 's/echo/write/g' README.md",
-      "sed -n '1,5{p;q}' README.md",
-      "sed -e '1,5p' -ne '/echo/p' README.md",
-      "sed 'y/ew/WE/' README.md",
-      "gawk '{print $1}' README.md",
     ]) {
-      expect(isShellMutatingCommand(roCmd), `expected readonly: ${roCmd}`).toBe(false);
+      const dec = evaluateToolCallGuardrail(
+        { toolName: "bash", cwd: "/repo", input: { command: allowedCmd } },
+        DEFAULT_CFG,
+        readonlyState,
+      );
+      expect(dec.action, `expected allow in readonly: ${allowedCmd}`).toBe("allow");
     }
+
+    // /tmp redirections targeting cwd, policyBaseCwd, or teaHome are still blocked in /readonly
+    for (const blockedTmp of [
+      { cwd: "/tmp/my-repo", policyBaseCwd: undefined, cmd: "echo x > /tmp/my-repo/a.txt" },
+      { cwd: "/repo", policyBaseCwd: "/tmp/base-repo", cmd: "echo x > /tmp/base-repo/a.txt" },
+      { cwd: "/repo", policyBaseCwd: undefined, cmd: "echo x > /tmp/tea-home/settings.json" },
+    ]) {
+      const dec = evaluateToolCallGuardrail(
+        { toolName: "bash", cwd: blockedTmp.cwd, policyBaseCwd: blockedTmp.policyBaseCwd, input: { command: blockedTmp.cmd } },
+        DEFAULT_CFG,
+        readonlyState,
+      );
+      expect(dec.action, `expected block for: ${blockedTmp.cmd}`).toBe("block");
+    }
+  });
+
+  it("derives accurate readonlySource block reasons without misleading /readonly off hints (S4)", () => {
+    const configOnly = evaluateToolCallGuardrail(
+      { toolName: "bash", input: { command: "rm foo.txt" } },
+      { ...DEFAULT_CFG, readonly: true },
+      { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false },
+    );
+    expect(configOnly.action).toBe("block");
+    if (configOnly.action === "block") {
+      expect(configOnly.reason).toContain("guardrails.readonly");
+      expect(configOnly.reason).not.toContain("/readonly off");
+    }
+
+    // Even when session readonlyModeEnabled is also true, config.readonly: true must still report config source
+    const configPlusSession = evaluateToolCallGuardrail(
+      { toolName: "write", input: { path: "a.txt", content: "x" } },
+      { ...DEFAULT_CFG, readonly: true },
+      { readonlyModeEnabled: true, gitWriteAuthorizedOnce: false },
+    );
+    expect(configPlusSession.action).toBe("block");
+    if (configPlusSession.action === "block") {
+      expect(configPlusSession.reason).toContain("guardrails.readonly");
+      expect(configPlusSession.reason).not.toContain("/readonly off");
+    }
+
+    const subagentBlock = evaluateToolCallGuardrail(
+      { toolName: "bash", input: { command: "rm foo.txt" } },
+      DEFAULT_CFG,
+      { readonlyModeEnabled: true, gitWriteAuthorizedOnce: false, readonlySource: "subagent" },
+    );
+    expect(subagentBlock.action).toBe("block");
+    if (subagentBlock.action === "block") {
+      expect(subagentBlock.reason).toContain("read-only subagent");
+      expect(subagentBlock.reason).not.toContain("/readonly off");
+    }
+
+    const btwBlock = evaluateToolCallGuardrail(
+      { toolName: "write", input: { path: "a.txt", content: "x" } },
+      DEFAULT_CFG,
+      { readonlyModeEnabled: true, gitWriteAuthorizedOnce: false, readonlySource: "btw-readonly" },
+    );
+    expect(btwBlock.action).toBe("block");
+    if (btwBlock.action === "block") {
+      expect(btwBlock.reason).toContain("/btw");
+      expect(btwBlock.reason).not.toContain("/readonly off");
+    }
+
+    const sessionBlock = evaluateToolCallGuardrail(
+      { toolName: "bash", input: { command: "rm foo.txt" } },
+      DEFAULT_CFG,
+      { readonlyModeEnabled: true, gitWriteAuthorizedOnce: false },
+    );
+    expect(sessionBlock.action).toBe("block");
+    if (sessionBlock.action === "block") {
+      expect(sessionBlock.reason).toContain("/readonly off");
+    }
+  });
+
+  it("injects default 120s and max 600s bash/powershell timeouts with strict env parsing and SDK ceiling clamping (S3)", () => {
+    expect(DEFAULT_BASH_TIMEOUT_MS).toBe(120_000);
+    expect(MAX_BASH_TIMEOUT_MS).toBe(600_000);
+
+    const omitted: Record<string, unknown> = { command: "sleep 1" };
+    applyDefaultBashTimeout("bash", omitted, {});
+    expect(omitted.timeout).toBe(120);
+
+    const validExplicit: Record<string, unknown> = { command: "sleep 1", timeout: 300 };
+    applyDefaultBashTimeout("powershell", validExplicit, {});
+    expect(validExplicit.timeout).toBe(300);
+
+    const capped: Record<string, unknown> = { command: "sleep 1", timeout: 900 };
+    applyDefaultBashTimeout("bash", capped, {});
+    expect(capped.timeout).toBe(600);
+
+    // Custom env values
+    const customDefault: Record<string, unknown> = { command: "sleep 1" };
+    applyDefaultBashTimeout("bash", customDefault, { BASH_DEFAULT_TIMEOUT_MS: "180000", BASH_MAX_TIMEOUT_MS: "900000" });
+    expect(customDefault.timeout).toBe(180);
+
+    const customMax: Record<string, unknown> = { command: "sleep 1", timeout: 1000 };
+    applyDefaultBashTimeout("bash", customMax, { BASH_DEFAULT_TIMEOUT_MS: "180000", BASH_MAX_TIMEOUT_MS: "900000" });
+    expect(customMax.timeout).toBe(900);
+
+    // default > max raises max = default
+    const raisedMax: Record<string, unknown> = { command: "sleep 1", timeout: 500 };
+    applyDefaultBashTimeout("bash", raisedMax, { BASH_DEFAULT_TIMEOUT_MS: "700000", BASH_MAX_TIMEOUT_MS: "300000" });
+    expect(raisedMax.timeout).toBe(500);
+    const raisedDefault: Record<string, unknown> = { command: "sleep 1" };
+    applyDefaultBashTimeout("bash", raisedDefault, { BASH_DEFAULT_TIMEOUT_MS: "700000", BASH_MAX_TIMEOUT_MS: "300000" });
+    expect(raisedDefault.timeout).toBe(700);
+
+    // Invalid / dirty / huge env strings fallback or clamp to Pi SDK 32-bit timer ceiling (2_147_483s)
+    for (const dirty of ["120abc", "NaN", "-1", "0", "Infinity", ""]) {
+      const inp: Record<string, unknown> = { command: "echo hi" };
+      applyDefaultBashTimeout("bash", inp, { BASH_DEFAULT_TIMEOUT_MS: dirty, BASH_MAX_TIMEOUT_MS: dirty });
+      expect(inp.timeout, `dirty=${dirty}`).toBe(120);
+    }
+    const hugeEnv: Record<string, unknown> = { command: "echo hi" };
+    applyDefaultBashTimeout("bash", hugeEnv, { BASH_DEFAULT_TIMEOUT_MS: "9e15", BASH_MAX_TIMEOUT_MS: "9e15" });
+    expect(hugeEnv.timeout).toBe(2_147_483);
+
+    // Non-positive / non-finite explicit input timeouts are left untouched for SDK validation
+    for (const bad of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const inp: Record<string, unknown> = { command: "echo hi", timeout: bad };
+      applyDefaultBashTimeout("bash", inp, {});
+      expect(Object.is(inp.timeout, bad)).toBe(true);
+    }
+
+    // Non-shell tools are untouched
+    const readInput: Record<string, unknown> = { path: "README.md" };
+    applyDefaultBashTimeout("read", readInput, {});
+    expect(readInput.timeout).toBeUndefined();
   });
 });

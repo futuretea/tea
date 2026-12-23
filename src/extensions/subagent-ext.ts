@@ -4,7 +4,6 @@ import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { type SubagentCapability, resolveTeaHome } from "../core/config-layers.js";
 import {
   type ParallelReadonlySubagentsResult,
-  type ParallelSubagentTaskSpec,
   formatParallelSubagentOutput,
   formatParallelSubagentProgress,
   runParallelReadonlySubagents,
@@ -20,7 +19,6 @@ import {
   createSingleActivityUpdater,
   formatSubagentOutput,
   handleSubagentSlashCommand,
-  normalizeTaskId,
   persistRunHistory,
   renderParallelCallComponent,
   renderParallelResultComponent,
@@ -48,14 +46,13 @@ import {
   ParallelReadonlySubagentsParams,
   type SingleTaskInput,
   SubagentParams,
+  buildParallelTaskSpecs,
   loadSubagentRuntimeContext,
-  precomputeSubagentContext,
   prepareSubagentRequest,
 } from "./subagent/subagent-request.js";
 import { attachAgentAutocompleteProvider } from "./subagent/agent-autocomplete.js";
 import { BG_SUBAGENT_RESULT_MESSAGE_TYPE, BackgroundSubagentManager, registerBackgroundSubagentRenderer } from "./subagent/background-manager.js";
 import { ForegroundSubagentTracker, instrumentParallelSpecsForTracker } from "./subagent/foreground-tracker.js";
-import { isEffectiveSessionReadonly } from "./plan/plan-state.js";
 import { buildSubagentDashboardData, openSubagentDashboard } from "./subagent/subagent-panel.js";
 
 export { readSessionReadonlyMode };
@@ -101,7 +98,7 @@ function resolveConfiguredSubagentInput(args: {
     teaHome,
     effective,
     mounted,
-    readonlyModeEnabled: isEffectiveSessionReadonly(args.ctx, args.env),
+    readonlyModeEnabled: readSessionReadonlyMode(args.ctx),
     signal: args.signal,
     ctx: args.ctx,
   });
@@ -185,42 +182,6 @@ async function executeConfiguredSubagent(args: {
       syncActiveSubagentsWidget(args.ctx, args.activeRuns);
     }
   }
-}
-
-function buildParallelTaskSpecs(
-  tasks: ReadonlyArray<SingleTaskInput & { id?: string }>,
-  ctx: ExtensionContext,
-  env: NodeJS.ProcessEnv,
-  signal?: AbortSignal,
-): { ok: true; specs: ParallelSubagentTaskSpec[] } | { ok: false; errorText: string } {
-  if (!Array.isArray(tasks) || tasks.length === 0) {
-    return { ok: false, errorText: "[parallel_readonly_subagents] At least 1 task is required." };
-  }
-  const { teaHome, effective, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
-  const precomputed = precomputeSubagentContext(ctx, effective, teaHome);
-  const usedIds = new Set<string>();
-  const specs: ParallelSubagentTaskSpec[] = [];
-  for (let i = 0; i < tasks.length; i += 1) {
-    const raw = tasks[i];
-    if (!raw) continue;
-    const id = normalizeTaskId(raw.id, raw.agent, i, usedIds);
-    const prepared = prepareSubagentRequest({
-      task: raw,
-      mode: "parallel-readonly",
-      teaHome,
-      effective,
-      mounted,
-      readonlyModeEnabled: true,
-      signal,
-      ctx,
-      precomputed,
-    });
-    if (!prepared.ok) {
-      return { ok: false, errorText: `[parallel_readonly_subagents] Task "${id}" preflight failed: ${prepared.error}` };
-    }
-    specs.push({ id, request: prepared.request, skippedSkills: prepared.skipped });
-  }
-  return { ok: true, specs };
 }
 
 async function executeParallelReadonlySubagents(args: {
@@ -507,17 +468,74 @@ function publishManualResultCard(pi: ExtensionAPI, text: string, result: Subagen
   }
 }
 
+function registerAgentsSlashCommand(args: {
+  pi: ExtensionAPI;
+  env: NodeJS.ProcessEnv;
+  activeRuns: Map<string, ActiveSubagentWidgetEntry>;
+  foregroundTracker: ForegroundSubagentTracker;
+  historyStore: SubagentRunHistoryStore;
+  completionCache: SubagentCompletionCache;
+  runtimeCache: SessionModelRuntimeCache;
+  bgManager: BackgroundSubagentManager;
+  getEpoch: () => number;
+  setActiveCloser: (close: (() => void) | null) => void;
+  loadRuntime: (cwd: string) => ReturnType<typeof loadSubagentRuntimeContext>;
+}): void {
+  const { pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager, getEpoch, setActiveCloser, loadRuntime } = args;
+  pi.registerCommand("agents", {
+    description:
+      "Open agents dashboard, switch model/effort, or run/bg/resume/stop: /agents [dashboard | bg [@<agent>] <prompt> | model ... | effort ... | @<agent> <prompt> | resume <id> <prompt> | stop <sa-id> | history [id] | list]",
+    getArgumentCompletions: (prefix) =>
+      getSubagentArgumentCompletions(prefix, completionCache, { listRunning: () => bgManager.listRunning(), listHistory: () => historyStore.list() }),
+    async handler(rawArgs, ctx) {
+      await handleSubagentSlashCommand({
+        rawArgs,
+        ctx,
+        historyStore,
+        loadMounted: () => {
+          const { mounted } = loadRuntime(ctx.cwd);
+          return { ...mounted, agents: applyOverridesToMountedAgents(mounted.agents, readSessionSubagentOverrides(ctx)) };
+        },
+        openDashboard: (initialRunId) =>
+          openSubagentDashboard({
+            pi, ctx, bgManager, foregroundTracker, initialRunId, env, getEpoch, setActiveCloser,
+            loadData: () => {
+              const { effective, mounted } = loadRuntime(ctx.cwd);
+              return buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker });
+            },
+            loadLiveRuns: () => ({
+              running: [...bgManager.listRunning(), ...foregroundTracker.listRunning()],
+              history: historyStore.list(),
+              completedIdMap: { ...bgManager.getCompletedHistoryIdMap(), ...foregroundTracker.getCompletedHistoryIdMap() },
+            }),
+          }),
+        stopBackground: (bgId) => bgManager.stop(bgId),
+        launchBackground: (task) => {
+          const resolved = resolveConfiguredSubagentInput({ task, mode: "configured", toolLabel: "subagent", historyStore, signal: ctx.signal, ctx, env });
+          return resolved.ok ? bgManager.launch({ ...resolved, ctx, pi, env, historyStore, runtimeCache }) : resolved;
+        },
+        publishResultCard: (text, result) => publishManualResultCard(pi, text, result),
+        onOverrideCommand: (kind, overrideArgs) =>
+          executeSubagentOverrideCommand({ kind, rawArgs: overrideArgs, pi, ctx, env, completionCache, loadRuntime }),
+        runTask: (task) =>
+          executeConfiguredSubagent({ task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`, activeRuns, foregroundTracker, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache }),
+      });
+    },
+  });
+}
+
 export function registerSubagentExtension(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv = process.env,
   foregroundTracker: ForegroundSubagentTracker = new ForegroundSubagentTracker(),
+  onWorkspaceMutated?: () => void,
 ): void {
   const activeRuns = new Map<string, ActiveSubagentWidgetEntry>();
   const historyStore = new SubagentRunHistoryStore();
   const completionCache = createCompletionCache();
   const blink = createSubagentBlinkController();
   const runtimeCache = new SessionModelRuntimeCache();
-  const bgManager = new BackgroundSubagentManager(activeRuns);
+  const bgManager = new BackgroundSubagentManager(activeRuns, onWorkspaceMutated ? { onWorkspaceMutated } : undefined);
   let sessionEpoch = 0;
   let closeActiveDashboard: (() => void) | null = null;
   const onSessionLifecycleChange = () => {
@@ -544,46 +562,10 @@ export function registerSubagentExtension(
   registerBackgroundSubagentRenderer(pi);
   registerSingleSubagentTool(pi, env, activeRuns, foregroundTracker, historyStore, blink, runtimeCache, bgManager);
   registerParallelReadonlySubagentsTool(pi, env, activeRuns, foregroundTracker, historyStore, blink, runtimeCache);
-
-  pi.registerCommand("agents", {
-    description:
-      "Open agents dashboard, switch model/effort, or run/bg/resume/stop: /agents [dashboard | bg [@<agent>] <prompt> | model ... | effort ... | @<agent> <prompt> | resume <id> <prompt> | stop <sa-id> | history [id] | list]",
-    getArgumentCompletions: (prefix) =>
-      getSubagentArgumentCompletions(prefix, completionCache, { listRunning: () => bgManager.listRunning(), listHistory: () => historyStore.list() }),
-    async handler(args, ctx) {
-      await handleSubagentSlashCommand({
-        rawArgs: args,
-        ctx,
-        historyStore,
-        loadMounted: () => {
-          const { mounted } = loadRuntime(ctx.cwd);
-          return { ...mounted, agents: applyOverridesToMountedAgents(mounted.agents, readSessionSubagentOverrides(ctx)) };
-        },
-        openDashboard: (initialRunId) =>
-          openSubagentDashboard({
-            pi, ctx, bgManager, foregroundTracker, initialRunId, env, getEpoch: () => sessionEpoch,
-            setActiveCloser: (fn) => { closeActiveDashboard = fn; },
-            loadData: () => {
-              const { effective, mounted } = loadRuntime(ctx.cwd);
-              return buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker });
-            },
-            loadLiveRuns: () => ({
-              running: [...bgManager.listRunning(), ...foregroundTracker.listRunning()],
-              history: historyStore.list(),
-              completedIdMap: { ...bgManager.getCompletedHistoryIdMap(), ...foregroundTracker.getCompletedHistoryIdMap() },
-            }),
-          }),
-        stopBackground: (bgId) => bgManager.stop(bgId),
-        launchBackground: (task) => {
-          const resolved = resolveConfiguredSubagentInput({ task, mode: "configured", toolLabel: "subagent", historyStore, signal: ctx.signal, ctx, env });
-          return resolved.ok ? bgManager.launch({ ...resolved, ctx, pi, env, historyStore, runtimeCache }) : resolved;
-        },
-        publishResultCard: (text, result) => publishManualResultCard(pi, text, result),
-        onOverrideCommand: (kind, overrideArgs) =>
-          executeSubagentOverrideCommand({ kind, rawArgs: overrideArgs, pi, ctx, env, completionCache, loadRuntime }),
-        runTask: (task) =>
-          executeConfiguredSubagent({ task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`, activeRuns, foregroundTracker, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache }),
-      });
-    },
+  registerAgentsSlashCommand({
+    pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager,
+    getEpoch: () => sessionEpoch,
+    setActiveCloser: (close) => { closeActiveDashboard = close; },
+    loadRuntime,
   });
 }

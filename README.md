@@ -74,7 +74,7 @@ tea
 
 | Command | Purpose |
 |---|---|
-| `/readonly [on\|off\|status]` | Toggle hard session read-only guardrail (shows `[READONLY]` in footer, persisted across `/reload`) |
+| `/readonly [on\|off\|status]` | Toggle session read-only guardrail (strict on `write`/`edit`, cooperative seatbelt on `bash` allowing interpreters & literal `/tmp/...` redirections; shows `[READONLY]` in footer, persisted across `/reload`) |
 | `/git-allow [--once\|status\|clear]` | Authorize or clear one Git write command in the current session |
 | `/gate [run\|status\|bypass --once "<reason>" [--trigger pre_commit\|before_settle]\|bypass clear]` | Run external gates or issue/clear a single-use audited bypass |
 | `/footer [compact\|detailed\|on\|off\|status]` | Switch compact vs detailed TUI footer & per-turn telemetry (default: `compact`) |
@@ -103,6 +103,8 @@ tea
 | `TEA_GUARD_BIN` | Override bundled `tea-guard` binary with a custom local executable path |
 | `TEA_WORKFLOW_BIN` | Override bundled `tea-workflow` binary with a custom local executable path |
 | `TEA_NO_AUTO_UPDATE` | Set to `1` (`true`/`yes`) to disable background auto-updates (also skipped under `CI` and `VITEST`) |
+| `BASH_DEFAULT_TIMEOUT_MS` | Default `bash`/`powershell` tool timeout in milliseconds when omitted (default `120000` / 120s) |
+| `BASH_MAX_TIMEOUT_MS` | Maximum `bash`/`powershell` tool timeout cap in milliseconds (default `600000` / 600s, clamped to Pi SDK's 32-bit timer limit) |
 
 ## Layered Configuration
 
@@ -265,7 +267,7 @@ Mount portable Markdown agent cards (`*.md` with frontmatter `name`/`description
 - **Workspace & Conversation Rewind (`/rewind` or double-`Esc` when empty)** — captures pre-turn file snapshots in an isolated bare shadow Git repository under `<TEA_HOME>/rewind/` without modifying the repository's `.git/index`, `HEAD`, branches, or stash. Offers restoring code+conversation, conversation only, code only, or summarizing from a checkpoint; excludes `.gitignore`d files, `protectedPaths`, submodules, and `.tea-workflow/runs/**`; degrades to conversation-only outside Git repositories; and blocks file restoration while `/readonly` or `/plan` (`planning`/`reviewing`) is active.
 - **Managed Background Processes (`/tasks`, `/bg`, and `background_task` tool)** — starts and tracks detached shell process groups (`sh-N`) with live auto-tailing logs, secret redaction, guardrail and `protectedPaths` enforcement, unconditional `git commit` blocking, and automatic process-group cleanup when `tea` exits.
 - **Structured Clarifying Questions (`ask_user` tool)** — lets the agent ask 1–4 single- or multi-choice questions (with optional `recommended` badges and inline `Other…` input) inside an inline TUI panel; fails closed outside interactive TUI mode and is also used for clarifying tradeoffs during `/plan`.
-- **Built-In Plan Mode (`/plan`)** — Tea-native, fail-closed collaborative planning workflow: run `/plan <prompt>` (or `/plan`) to research the repository strictly read-only while authoring a private Markdown plan under `<TEA_HOME>/plans/<planId>/plan.md`. Project writes, mutating/dynamic shell wrappers, write-capable subagents, background mutations, workflow writes, `/btw` writes, and `/rewind` file restores are hard-blocked until approval (only `<TEA_HOME>/plans/<planId>/plan.md` during planning and literal `/tmp/...` shell redirections are allowed). When the agent calls `plan_submit`, an inline bottom review panel opens (`y`/`Enter` approve & execute, `r` request revisions, `e` export to a project path, `Esc` dismiss); `/plan show|approve|revise|export|status|exit` work in both TUI and headless sessions.
+- **Built-In Plan Mode (`/plan`)** — Tea-native collaborative planning workflow: run `/plan <prompt>` (or `/plan`) to research the repository read-only while authoring a private Markdown plan under `<TEA_HOME>/plans/<planId>/plan.md`. Project `write`/`edit` calls, write-capable subagents, background mutations, workflow writes, `/btw` writes, and `/rewind` file restores are strictly blocked until approval, while `bash` uses a cooperative seatbelt blocking explicit file-writing commands and non-`/tmp` redirections (allowing read-only commands, scripting interpreters, `<TEA_HOME>/plans/<planId>/...` redirections during planning, and absolute literal `/tmp/...` redirections). When the agent calls `plan_submit`, an inline bottom review panel opens (`y`/`Enter` approve & execute, `r` request revisions, `e` export to a project path, `Esc` dismiss); `/plan show|approve|revise|export|status|exit` work in both TUI and headless sessions.
 
 `tea` also bundles one MIT-licensed Pi 1.x extension via Pi's native `-e` mechanism (isolated to `<TEA_HOME>` via Pi's `getAgentDir()`):
 

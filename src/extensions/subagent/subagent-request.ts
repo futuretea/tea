@@ -14,6 +14,7 @@ import {
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import {
   DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY,
+  type ParallelSubagentTaskSpec,
   clampParallelReadonlyCapability,
 } from "../../core/subagent-parallel.js";
 import {
@@ -31,7 +32,7 @@ import {
   resolveEffectiveSubagentModel,
 } from "../subagent-overrides.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
-import { clampOptionalCeiling } from "../subagent-ui.js";
+import { clampOptionalCeiling, normalizeTaskId } from "../subagent-ui.js";
 
 const CommonTaskBudgetFields = {
   skills: Type.Optional(
@@ -224,6 +225,42 @@ export function prepareSubagentRequest(args: {
       effortPolicy,
     },
   };
+}
+
+export function buildParallelTaskSpecs(
+  tasks: ReadonlyArray<SingleTaskInput & { id?: string }>,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): { ok: true; specs: ParallelSubagentTaskSpec[] } | { ok: false; errorText: string } {
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    return { ok: false, errorText: "[parallel_readonly_subagents] At least 1 task is required." };
+  }
+  const { teaHome, effective, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
+  const precomputed = precomputeSubagentContext(ctx, effective, teaHome);
+  const usedIds = new Set<string>();
+  const specs: ParallelSubagentTaskSpec[] = [];
+  for (let i = 0; i < tasks.length; i += 1) {
+    const raw = tasks[i];
+    if (!raw) continue;
+    const id = normalizeTaskId(raw.id, raw.agent, i, usedIds);
+    const prepared = prepareSubagentRequest({
+      task: raw,
+      mode: "parallel-readonly",
+      teaHome,
+      effective,
+      mounted,
+      readonlyModeEnabled: true,
+      signal,
+      ctx,
+      precomputed,
+    });
+    if (!prepared.ok) {
+      return { ok: false, errorText: `[parallel_readonly_subagents] Task "${id}" preflight failed: ${prepared.error}` };
+    }
+    specs.push({ id, request: prepared.request, skippedSkills: prepared.skipped });
+  }
+  return { ok: true, specs };
 }
 
 export function loadSubagentRuntimeContext(cwd: string, env: NodeJS.ProcessEnv): {

@@ -1,22 +1,17 @@
-import { basename, isAbsolute, resolve } from "node:path";
+import { basename } from "node:path";
 import {
-  type ShellStep,
   cleanCandidateToken,
-  collectWriterPathCandidates as collectBaseWriterPathCandidates,
+  collectWriterPathCandidates,
   extractRedirectionTargets,
   splitShellSegments,
-  splitShellSteps,
   tokenizeSegment,
 } from "./shell-lexer.js";
-import { extractSedWriterTargets, isSedCommandMutating } from "./shell-sed.js";
 
 export {
-  type ShellStep,
   cleanCandidateToken,
+  collectWriterPathCandidates,
   extractRedirectionTargets,
-  isSedCommandMutating,
   splitShellSegments,
-  splitShellSteps,
   tokenizeSegment,
 };
 
@@ -72,12 +67,10 @@ const WRAPPER_VALUE_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ],
 ]);
 
-const SUBPROCESS_WRAPPER_BINS = new Set(["env", "sudo", "exec", "nohup", "nice", "timeout", "xargs"]);
-
 function skipLeadingRedirToken(tokens: string[], idx: number): number {
   const tok = tokens[idx] ?? "";
-  if (/^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:>>?|>\||<|<>|&>>?|>&|<&)$/.test(tok)) return idx + 2;
-  if (/^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:>>?|>\||<|&>>?|>&|<&).+/.test(tok)) return idx + 1;
+  if (/^\d*(?:>>?|>\||<|<>|&>>?|>&|<&)$/.test(tok)) return idx + 2;
+  if (/^\d*(?:>>?|>\||<|&>>?|>&|<&).+/.test(tok)) return idx + 1;
   return idx;
 }
 
@@ -138,10 +131,9 @@ function stripLeadingGroupPrefix(tokens: string[], idx: number): number | null {
   return null;
 }
 
-export function parseCommandHead(segment: string): { bin: string; args: string[]; wrappedInSubprocess?: boolean } | null {
+export function parseCommandHead(segment: string): { bin: string; args: string[] } | null {
   const tokens = tokenizeSegment(segment);
   let idx = 0;
-  let wrappedInSubprocess = false;
   while (idx < tokens.length) {
     const afterGroup = stripLeadingGroupPrefix(tokens, idx);
     if (afterGroup !== null) { idx = afterGroup; continue; }
@@ -154,7 +146,6 @@ export function parseCommandHead(segment: string): { bin: string; args: string[]
     if (base === "env" && hasEnvSplitInFlags(tokens, idx + 1)) break;
     if (base === "command" && isCommandLookupFlags(tokens, idx + 1)) break;
     if (COMMAND_WRAPPER_BINS.has(base)) {
-      if (SUBPROCESS_WRAPPER_BINS.has(base)) wrappedInSubprocess = true;
       idx = skipWrapperOptions(base, tokens, idx + 1);
       continue;
     }
@@ -165,7 +156,6 @@ export function parseCommandHead(segment: string): { bin: string; args: string[]
   return {
     bin: basename(rawBin).toLowerCase(),
     args: tokens.slice(idx + 1),
-    ...(wrappedInSubprocess ? { wrappedInSubprocess: true } : {}),
   };
 }
 
@@ -311,105 +301,4 @@ export function extractGitSubcommand(args: string[]): { subcommand: string; rest
     return { subcommand: tok, rest: args.slice(i + 1) };
   }
   return null;
-}
-
-function resolveChdirValue(dirVal: string, baseCwd: string): { cwd: string; dynamic: boolean } {
-  if (!dirVal || dirVal.startsWith("~") || /[$`]/.test(dirVal)) return { cwd: baseCwd, dynamic: true };
-  return { cwd: isAbsolute(dirVal) ? resolve(dirVal) : resolve(baseCwd, dirVal), dynamic: false };
-}
-
-function scanWrapperChdirArg(
-  tokens: readonly string[],
-  start: number,
-  wrapper: "env" | "sudo",
-): string | undefined {
-  const chdirFlag = wrapper === "env" ? "-C" : "-D";
-  const valueFlags = WRAPPER_VALUE_FLAGS.get(wrapper);
-  for (let j = start; j < tokens.length; j += 1) {
-    const arg = tokens[j] ?? "";
-    if (arg === "--") break;
-    if ((arg === chdirFlag || arg === "--chdir") && tokens[j + 1]) return tokens[j + 1];
-    if (arg.startsWith("--chdir=")) return arg.slice("--chdir=".length);
-    if (arg.startsWith(chdirFlag) && arg.length > chdirFlag.length) return arg.slice(chdirFlag.length);
-    if (valueFlags?.has(arg)) { j += 1; continue; }
-    if (arg.startsWith("-") || (wrapper === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg))) continue;
-    break;
-  }
-  return undefined;
-}
-
-function applyWrapperChdirToken(
-  base: string,
-  tokens: readonly string[],
-  idx: number,
-  state: { cwd: string; dynamic: boolean },
-): void {
-  if (base !== "env" && base !== "sudo") return;
-  const found = scanWrapperChdirArg(tokens, idx + 1, base);
-  if (found === undefined) return;
-  const next = resolveChdirValue(found, state.cwd);
-  state.cwd = next.cwd;
-  state.dynamic = state.dynamic || next.dynamic;
-}
-
-export function extractWrapperChdir(segment: string, baseCwd: string): { cwd: string; dynamic: boolean } {
-  const tokens = tokenizeSegment(segment);
-  const state = { cwd: baseCwd, dynamic: false };
-  let idx = 0;
-  while (idx < tokens.length) {
-    const afterGroup = stripLeadingGroupPrefix(tokens, idx);
-    if (afterGroup !== null) { idx = afterGroup; continue; }
-    const tok = tokens[idx] ?? "";
-    if (COMPOUND_CONTROL_KEYWORDS.has(tok) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) { idx += 1; continue; }
-    const base = basename(tok).toLowerCase();
-    applyWrapperChdirToken(base, tokens, idx, state);
-    if ((base === "env" && hasEnvSplitInFlags(tokens, idx + 1)) || (base === "command" && isCommandLookupFlags(tokens, idx + 1))) {
-      break;
-    }
-    if (!COMMAND_WRAPPER_BINS.has(base)) break;
-    idx = skipWrapperOptions(base, tokens, idx + 1);
-  }
-  return state;
-}
-
-function applyPopdSegment(
-  args: readonly string[],
-  currentCwd: string,
-  dirStack?: string[],
-): { cwd: string; dynamic: boolean } {
-  const hasNumericOffset = args.some((a) => /^[+-]\d+$/.test(a));
-  if (!hasNumericOffset && dirStack && dirStack.length > 0) {
-    return { cwd: dirStack.pop()!, dynamic: false };
-  }
-  return { cwd: currentCwd, dynamic: true };
-}
-
-export function applyCdSegment(
-  head: { bin: string; args: string[]; wrappedInSubprocess?: boolean },
-  currentCwd: string,
-  dirStack?: string[],
-): { cwd: string; dynamic: boolean } | null {
-  if (head.wrappedInSubprocess) return null;
-  if (head.bin === "popd") return applyPopdSegment(head.args, currentCwd, dirStack);
-  if (head.bin !== "cd" && head.bin !== "pushd") return null;
-  let target: string | undefined;
-  let stopFlags = false;
-  for (const arg of head.args) {
-    if (!stopFlags && arg === "--") { stopFlags = true; continue; }
-    if (!stopFlags && arg.startsWith("-") && arg !== "-") continue;
-    target = cleanCandidateToken(arg);
-    break;
-  }
-  if (!target || target === "-") return { cwd: currentCwd, dynamic: true };
-  const resolved = resolveChdirValue(target, currentCwd);
-  if (head.bin === "pushd" && dirStack) dirStack.push(currentCwd);
-  return resolved;
-}
-
-export function collectWriterPathCandidates(segment: string): string[] {
-  const base = collectBaseWriterPathCandidates(segment);
-  const head = parseCommandHead(segment);
-  if (head?.bin !== "sed") return base;
-  const targets = extractSedWriterTargets(head.args);
-  return targets.length > 0 ? Array.from(new Set([...base, ...targets])) : base;
 }

@@ -155,7 +155,7 @@ describe("TWL workflow state guard (run.json & .run.lock)", () => {
     expect(allowedFixture.action).toBe("allow");
   });
 
-  it("blocks shell bypasses (cd, env -C, dir rm/mv, globs, grouping, touch, find -delete, spaced inline scripts, nested shells) while allowing tea-workflow CLI and reads", () => {
+  it("blocks explicit shell writes (dir rm/mv, globs, grouping, touch, find -delete, nested shells) while allowing tea-workflow CLI and reads", () => {
     const repo = makeTempDir("tea-wf-shell-");
     const spacedDir = join(repo, "my runs", "a[1]", "(app)");
     const spacedRun = writeTwlRun(spacedDir);
@@ -168,14 +168,9 @@ describe("TWL workflow state guard (run.json & .run.lock)", () => {
       `echo '{}' > "${spacedRun}"`,
       `echo '{}' > "${aliasLink}"`,
       `sed -i '' 's/active/completed/' "${spacedRun}"`,
-      `python3 -c 'open("my runs/a[1]/(app)/run.json","w").write("{}")'`,
-      `node -e 'require("fs").writeFileSync("alias.json", "{}")'`,
       `bash -c 'rm "${spacedRun}"'`,
       `bash -c 'echo x > "${aliasLink}"'`,
       `sh -c "sh -c 'sh -c \\"sh -c \\\\\\"sh -c echo\\\\\\"\\"'"`,
-      `cd .tea-workflow/runs/wf/r1 && echo '{}' > run.json`,
-      `cd "my runs/a[1]/(app)" && rm run.json`,
-      `env -C .tea-workflow/runs/wf/r1 rm run.json`,
       `rm -rf .tea-workflow/runs/wf/r1`,
       `rm -rf .tea-workflow/runs`,
       `rm -rf .tea-workflow`,
@@ -193,24 +188,7 @@ describe("TWL workflow state guard (run.json & .run.lock)", () => {
       `echo $(( ((1) + 2) )) && rm .tea-workflow/runs/wf/r1/run.json`,
       `rm</dev/null .tea-workflow/runs/wf/r1/run.json`,
       `pwsh -c "rm .tea-workflow/runs/wf/r1/run.json" ";"`,
-      `env -u FOO -C .tea-workflow/runs/wf/r1 cp /tmp/x run.json`,
-      `cd .tea-workflow/runs/wf/r1 && pushd /tmp && popd && rm run.json`,
       `bash -O extglob -c "rm .tea-workflow/runs/wf/r1/run.json"`,
-      `cd .tea-workflow/runs/wf/r1 && env -C /tmp echo {} > run.json`,
-      `cd .tea-workflow/runs/wf/r1 && sudo -D /tmp echo {} > run.json`,
-      `cd .tea-workflow/runs/wf/r1 && rm -f env -C /tmp run.json`,
-      `cd .tea-workflow/runs/wf/r1 && env cd /tmp && rm run.json`,
-      `echo '{}' > $'.tea-workflow/runs/wf/r1/run.json'`,
-      `rm $'.tea-workflow/runs/wf/r1/\\x72un.json'`,
-      `{fd}>/dev/null rm .tea-workflow/runs/wf/r1/run.json`,
-      `python3 -W ignore -c 'open(".tea-workflow/runs/wf/r1/run.json","w").write("{}")'`,
-      `python3.11 -c 'open(".tea-workflow/runs/wf/r1/run.json","w").write("{}")'`,
-      `sed '1w.tea-workflow/runs/wf/r1/run.json' README.md`,
-      `sed 's/foo/[bar/w .tea-workflow/runs/wf/r1/run.json' README.md`,
-      `sed $'1e rm .tea-workflow/runs/wf/r1/run\\x2ejson' README.md`,
-      `sed 's|^|rm .tea-workflow/runs/wf/r1/run.json|e' README.md`,
-      `sed 's/a/echo ok/ew.tea-workflow/runs/wf/r1/run.json' README.md`,
-      `sed -i '' '1w.tea-workflow/runs/wf/r1/run.json' README.md`,
     ];
 
     for (const command of blockedCommands) {
