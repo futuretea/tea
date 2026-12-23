@@ -33,7 +33,7 @@ import {
 import { SessionModelRuntimeCache } from "../../src/core/subagent/usage-bridge.js";
 import { PLAN_STATE_ENTRY_TYPE } from "../../src/extensions/plan/plan-state.js";
 import { BackgroundSubagentManager } from "../../src/extensions/subagent/background-manager.js";
-import { clampOptionalCeiling } from "../../src/extensions/subagent-ui.js";
+import { clampOptionalCeiling } from "../../src/extensions/subagent/subagent-ui.js";
 
 const tempDirs: string[] = [];
 

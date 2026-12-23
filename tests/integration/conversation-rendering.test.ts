@@ -19,7 +19,7 @@ import {
   extractSkillBodyFromContent,
   extractSkillMentionNames,
 } from "../../src/extensions/session/skill-invocation.js";
-import { extractUserPromptDisplayText } from "../../src/core/tui/rewind-checkpoint-index.js";
+import { extractUserPromptDisplayText } from "../../src/core/tui/rewind/checkpoint-index.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {

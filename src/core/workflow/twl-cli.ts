@@ -1,10 +1,11 @@
 import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { GuardrailsConfig, ProtectedPathRule } from "../config-schema.js";
 import { resolveBundledToolBinary } from "../config/bundled-tools.js";
+import { writeFileExclusive } from "../fs-atomic.js";
 import { scrubSubprocessEnv } from "../guard/subprocess-env.js";
 import { scanHighConfidenceSecrets } from "../guardrails.js";
 import { canonicalizePathBestEffort, findProtectedPathHitForFile } from "../protected-paths.js";
@@ -177,7 +178,7 @@ function createTempTwlFile(name: string, content: string): { dir: string; filePa
   const safeLeaf = name.replace(/[^a-zA-Z0-9._-]/g, "_") || "draft";
   const filePath = join(dir, safeLeaf.endsWith(".twl") ? safeLeaf : `${safeLeaf}.twl`);
   try {
-    writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
+    writeFileExclusive(filePath, content, 0o600);
     return { dir, filePath };
   } catch (err) {
     rmSync(dir, { recursive: true, force: true });
@@ -571,7 +572,7 @@ export function writeRunEvidenceNoteNoSymlink(args: {
     return { ok: false, error: `[guard-protected-paths] Evidence note overlaps protected path "${protectedHit.glob}".` };
   }
   try {
-    writeFileSync(absPath, `${args.content.trim()}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    writeFileExclusive(absPath, `${args.content.trim()}\n`, 0o600);
   } catch (err) {
     return { ok: false, error: `Failed to create evidence note: ${err instanceof Error ? err.message : String(err)}` };
   }

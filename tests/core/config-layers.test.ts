@@ -11,7 +11,7 @@ import {
   syncGlobalPiSettings,
 } from "../../src/core/config-layers.js";
 import { runSingleGate } from "../../src/core/gate-engine.js";
-import { persistSubagentConfigUpdate } from "../../src/core/subagent-config-store.js";
+import { persistSubagentConfigUpdate } from "../../src/core/subagent/config-store.js";
 import { approveProjectTrust } from "../../src/core/trust-ledger.js";
 
 const tempDirs: string[] = [];

@@ -1,18 +1,18 @@
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type DiscoveredAgentCard, type ResolvedAgentCards, formatModelRef, resolveSubagentModel } from "../core/agent-cards.js";
+import { type DiscoveredAgentCard, type ResolvedAgentCards, formatModelRef, resolveSubagentModel } from "../../core/agent-cards.js";
 import {
   type SubagentEffort,
   type TeaEffectiveConfig,
   VALID_SUBAGENT_EFFORTS,
   resolveSharedConfigPath,
-} from "../core/config-layers.js";
-import { isVirtualModelLike } from "../core/config/routing/config.js";
+} from "../../core/config-layers.js";
+import { isVirtualModelLike } from "../../core/config/routing/config.js";
 import {
   type SubagentConfigTarget,
   type SubagentConfigUpdate,
   persistSubagentConfigUpdate,
-} from "../core/subagent-config-store.js";
+} from "../../core/subagent/config-store.js";
 import {
   type SubagentCompletionCache,
   type SubagentSessionOverrides,
@@ -31,7 +31,7 @@ import {
   persistSubagentModelAndEffort,
   pickSubagentModelWithEffortCascade,
   promptSubagentSaveTarget,
-} from "./subagent/subagent-model-cascade.js";
+} from "./subagent-model-cascade.js";
 
 const MODEL_USAGE =
   "Usage: /agents model [@<role>] [<provider>/<modelId> | clear [--all] | status] [--save | --save=local]";

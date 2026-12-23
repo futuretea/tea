@@ -26,7 +26,7 @@ import {
   formatSubagentOutput,
   persistRunHistory,
   syncActiveSubagentsWidget,
-} from "../subagent-ui.js";
+} from "./subagent-ui.js";
 
 export const MAX_CONCURRENT_BACKGROUND_SUBAGENTS: number | undefined = undefined;
 export const BG_SUBAGENT_RESULT_MESSAGE_TYPE = "tea-subagent-bg-result";

@@ -1,5 +1,5 @@
-import { sanitizeAskUserText } from "../ask-user/schema.js";
-import { type RewindDiffStats, isValidGitHash } from "./rewind-snapshot-store.js";
+import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
+import { type RewindDiffStats, isValidGitHash } from "./snapshot-store.js";
 
 export const REWIND_CHECKPOINT_ENTRY_TYPE = "tea-rewind-checkpoint";
 export const REWIND_UNDO_ENTRY_TYPE = "tea-rewind-undo";
@@ -73,7 +73,7 @@ function splitLeadingSkillHeaders(raw: string): { skillNames: string[]; rest: st
     LEADING_SKILL_SEP_RE.lastIndex = bodyStart;
     const sep = LEADING_SKILL_SEP_RE.exec(raw);
     if (sep) {
-      const name = sanitizeAskUserText(header[1]);
+      const name = sanitizeTerminalInlineText(header[1]);
       if (name) skillNames.push(name);
       cursor = sep.index + "\n</skill>\n\n".length;
       continue;
@@ -85,7 +85,7 @@ function splitLeadingSkillHeaders(raw: string): { skillNames: string[]; rest: st
       closeIdx = raw.lastIndexOf("\n</skill>", closeIdx - 1);
     }
     if (closeIdx < bodyStart) break;
-    const name = sanitizeAskUserText(header[1]);
+    const name = sanitizeTerminalInlineText(header[1]);
     if (name) skillNames.push(name);
     return { skillNames, rest: raw.slice(closeIdx + "\n</skill>".length).trim() };
   }
@@ -97,13 +97,13 @@ export function extractUserPromptDisplayText(content: unknown): string {
   if (!raw) return "(empty prompt)";
   const { skillNames, rest } = splitLeadingSkillHeaders(raw);
   if (skillNames.length > 0) {
-    const userMsg = sanitizeAskUserText(rest);
+    const userMsg = sanitizeTerminalInlineText(rest);
     const missing = skillNames.filter((n) => !userMsg.includes(`/skill:${n}`));
     const prefix = missing.map((n) => `/skill:${n}`).join(" ");
     if (!userMsg) return skillNames.map((n) => `/skill:${n}`).join(" ");
     return prefix ? `${prefix} ${userMsg}` : userMsg;
   }
-  return sanitizeAskUserText(raw) || "(empty prompt)";
+  return sanitizeTerminalInlineText(raw) || "(empty prompt)";
 }
 
 function parseTimestamp(raw: unknown): number | undefined {
@@ -192,12 +192,12 @@ function parseTurnHeaderSkillRef(data: unknown): TurnHeaderSkillRef | null {
 
 function formatPairedSkillDisplayPrompt(header: TurnHeaderSkillRef, rawUserText: string): string {
   if (header.displayText) {
-    const sanitized = sanitizeAskUserText(header.displayText);
+    const sanitized = sanitizeTerminalInlineText(header.displayText);
     if (sanitized) return sanitized;
   }
-  const skillName = sanitizeAskUserText(header.skillName);
+  const skillName = sanitizeTerminalInlineText(header.skillName);
   const trimmed = rawUserText.trim();
-  const args = trimmed === `Use skill: ${header.skillName}` ? "" : sanitizeAskUserText(trimmed);
+  const args = trimmed === `Use skill: ${header.skillName}` ? "" : sanitizeTerminalInlineText(trimmed);
   return args ? `/skill:${skillName} ${args}` : `/skill:${skillName}`;
 }
 

@@ -30,9 +30,9 @@ import {
   registerWorkingStatusExtension,
 } from "../../src/extensions/working-status-ext.js";
 import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
-import { readSessionReadonlyMode } from "../../src/extensions/subagent-ext.js";
+import { readSessionReadonlyMode } from "../../src/extensions/subagent/subagent-ext.js";
 import { isEffectiveSessionReadonly, readSessionPlanState } from "../../src/extensions/plan/plan-state.js";
-import { clampCapabilityCeiling, persistRunHistory, resolveResumeTarget } from "../../src/extensions/subagent-ui.js";
+import { clampCapabilityCeiling, persistRunHistory, resolveResumeTarget } from "../../src/extensions/subagent/subagent-ui.js";
 import { SubagentRunHistoryStore } from "../../src/core/subagent-activity.js";
 
 const tempDirs: string[] = [];

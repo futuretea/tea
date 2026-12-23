@@ -9,7 +9,7 @@ import { isVirtualModelLike } from "../../core/config/routing/config.js";
 import {
   type SubagentConfigTarget,
   persistSubagentConfigUpdate,
-} from "../../core/subagent-config-store.js";
+} from "../../core/subagent/config-store.js";
 import type { SubagentRunHistoryStore } from "../../core/subagent-activity.js";
 import { type SubagentDashboardHitMap, renderSubagentDashboard } from "../../core/subagent/panel-render.js";
 import {
@@ -35,7 +35,7 @@ import {
   readSessionSubagentOverrides,
   resolveEffectiveSubagentEffort,
   resolveEffectiveSubagentModel,
-} from "../subagent-overrides.js";
+} from "./subagent-overrides.js";
 import type { BackgroundSubagentManager } from "./background-manager.js";
 import type { ForegroundSubagentTracker } from "./foreground-tracker.js";
 import {

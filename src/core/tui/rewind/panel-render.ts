@@ -1,14 +1,14 @@
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../tui-footer.js";
 import {
   computeBoundedListWindow,
   renderFittedActionHints,
   renderPanelBottomRule,
   renderPanelDivider,
   resolveAdaptivePanelViewport,
-} from "./action-hint.js";
-import type { RewindCandidate } from "./rewind-checkpoint-index.js";
-import type { RewindActionOption, RewindPanelState } from "./rewind-panel-state.js";
+} from "../action-hint.js";
+import type { RewindCandidate } from "./checkpoint-index.js";
+import type { RewindActionOption, RewindPanelState } from "./panel-state.js";
 
 const MAX_VISIBLE_CHECKPOINTS = 8;
 

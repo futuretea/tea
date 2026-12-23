@@ -26,14 +26,14 @@ import {
   measureVisibleWidth,
   stripAnsi,
 } from "../../src/core/tui-footer.js";
-import { registerSubagentExtension } from "../../src/extensions/subagent-ext.js";
+import { registerSubagentExtension } from "../../src/extensions/subagent/subagent-ext.js";
 import {
   createSingleActivityUpdater,
   formatHistoryEntryDetail,
   handleSubagentSlashCommand,
   normalizeTaskId,
   syncActiveSubagentsWidget,
-} from "../../src/extensions/subagent-ui.js";
+} from "../../src/extensions/subagent/subagent-ui.js";
 
 const COLOR_CODES: Record<FooterThemeColor, string> = {
   accent: "36",

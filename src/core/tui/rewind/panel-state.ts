@@ -1,6 +1,6 @@
 import { matchesKey } from "@earendil-works/pi-tui";
-import { resolveListNavigationIndex } from "./action-hint.js";
-import type { RewindCandidate } from "./rewind-checkpoint-index.js";
+import { resolveListNavigationIndex } from "../action-hint.js";
+import type { RewindCandidate } from "./checkpoint-index.js";
 
 export type RewindActionId =
   | "restore_code_and_conversation"

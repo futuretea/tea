@@ -19,7 +19,7 @@ import { PrefixStabilityMonitor, fingerprintSystemPromptOptions } from "../../sr
 import { formatTurnTimingLines, parseTurnTimingData } from "../../src/core/tui/turn-telemetry.js";
 import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
 import { registerGuardGateExtension } from "../../src/extensions/guard-gate-ext.js";
-import { registerSubagentExtension } from "../../src/extensions/subagent-ext.js";
+import { registerSubagentExtension } from "../../src/extensions/subagent/subagent-ext.js";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => void> = [];

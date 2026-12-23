@@ -14,7 +14,7 @@ import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
 import { registerRouterExtension } from "./router/index.js";
 import { registerAutoUpdateExtension } from "./session/auto-update-ext.js";
 import { registerStartupHeaderExtension } from "./startup-header-ext.js";
-import { registerSubagentExtension } from "./subagent-ext.js";
+import { registerSubagentExtension } from "./subagent/subagent-ext.js";
 import { ForegroundSubagentTracker } from "./subagent/foreground-tracker.js";
 import { registerTuiFooterExtension } from "./tui-footer-ext.js";
 import { registerWorkflowObserverExtension } from "./workflow/workflow-observer-ext.js";

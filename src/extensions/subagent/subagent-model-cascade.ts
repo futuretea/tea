@@ -15,7 +15,7 @@ import {
   type SubagentConfigTarget,
   type SubagentConfigUpdate,
   persistSubagentConfigUpdate,
-} from "../../core/subagent-config-store.js";
+} from "../../core/subagent/config-store.js";
 import type { PickerModelItem } from "../../core/tui/model-picker-state.js";
 import { resolveAvailableMainEfforts } from "../effort-ext.js";
 import {

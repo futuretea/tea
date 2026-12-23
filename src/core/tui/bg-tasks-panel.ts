@@ -1,5 +1,5 @@
 import { matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { alignRow, alignRowWithDroppableHint, formatSubagentDuration } from "../subagent/subagent-render-helpers.js";
+import { alignRow, alignRowWithDroppableHint, formatDurationMs as formatSubagentDuration } from "./row-layout.js";
 import {
   type FooterThemeAdapter,
   type FooterThemeColor,

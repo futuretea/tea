@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { writeFileExclusive } from "../fs-atomic.js";
 
 export interface HeadTailTruncationOptions {
   maxChars: number;
@@ -55,7 +56,7 @@ function spillFullOutputBestEffort(text: string, prefix: string, baseDir?: strin
   try {
     const dir = mkdtempSync(join(baseDir ?? tmpdir(), `${prefix}-`));
     const filePath = join(dir, "output.log");
-    writeFileSync(filePath, text, { encoding: "utf8", mode: 0o600 });
+    writeFileExclusive(filePath, text, 0o600);
     trackedSpillDirs.push(dir);
     while (trackedSpillDirs.length > MAX_TRACKED_SPILL_DIRS) {
       const oldest = trackedSpillDirs.shift();

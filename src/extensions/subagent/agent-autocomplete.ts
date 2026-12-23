@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions } from "@earendil-works/pi-tui";
-import type { SubagentCompletionCache } from "../subagent-overrides.js";
+import type { SubagentCompletionCache } from "./subagent-overrides.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 
 function extractAgentMentionPrefix(line: string, cursorCol: number): string | null {

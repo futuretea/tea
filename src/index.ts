@@ -1,6 +1,11 @@
 export * from "./core/agent-cards.js";
 export * from "./core/config-layers.js";
-export * from "./core/fs-atomic.js";
+export {
+  acquireFileLockWithBackoff,
+  atomicWriteJsonFile,
+  copyFileAtomicWithMode,
+  createIfMissingAtomicWx,
+} from "./core/fs-atomic.js";
 export * from "./core/gate-engine.js";
 export * from "./core/guardrails.js";
 export * from "./core/mounts.js";

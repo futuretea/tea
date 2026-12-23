@@ -13,8 +13,8 @@ import { registerTuiFooterExtension } from "../../src/extensions/tui-footer-ext.
 import { registerPromptEditorExtension } from "../../src/extensions/prompt-editor-ext.js";
 import { registerStartupHeaderExtension } from "../../src/extensions/startup-header-ext.js";
 import { registerWorkingStatusExtension, TURN_TIMING_ENTRY_TYPE } from "../../src/extensions/working-status-ext.js";
-import { readSessionSubagentOverrides } from "../../src/extensions/subagent-overrides.js";
-import { formatSubagentOutput } from "../../src/extensions/subagent-ui.js";
+import { readSessionSubagentOverrides } from "../../src/extensions/subagent/subagent-overrides.js";
+import { formatSubagentOutput } from "../../src/extensions/subagent/subagent-ui.js";
 
 const tempDirs: string[] = [];
 

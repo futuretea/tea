@@ -1,18 +1,18 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { formatAgentCatalogSection, formatModelRef } from "../core/agent-cards.js";
-import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
-import { type SubagentCapability, resolveTeaHome } from "../core/config-layers.js";
+import { formatAgentCatalogSection, formatModelRef } from "../../core/agent-cards.js";
+import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import { type SubagentCapability, resolveTeaHome } from "../../core/config-layers.js";
 import {
   type ParallelReadonlySubagentsResult,
   formatParallelSubagentOutput,
   formatParallelSubagentProgress,
   runParallelReadonlySubagents,
-} from "../core/subagent-parallel.js";
-import { cleanupSpilledOutputs } from "../core/guard/output-truncation.js";
-import { SubagentRunHistoryStore } from "../core/subagent-activity.js";
-import { SessionModelRuntimeCache, recordSubagentUsage } from "../core/subagent/usage-bridge.js";
-import { type SubagentRequest, type SubagentResult, runSubagent } from "../core/subagent-policy.js";
-import type { ActiveSubagentWidgetEntry } from "../core/subagent-render.js";
+} from "../../core/subagent-parallel.js";
+import { cleanupSpilledOutputs } from "../../core/guard/output-truncation.js";
+import { SubagentRunHistoryStore } from "../../core/subagent-activity.js";
+import { SessionModelRuntimeCache, recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
+import { type SubagentRequest, type SubagentResult, runSubagent } from "../../core/subagent-policy.js";
+import type { ActiveSubagentWidgetEntry } from "../../core/subagent-render.js";
 import {
   clampCapabilityCeiling,
   createInitialSubagentProgress,
@@ -31,7 +31,7 @@ import {
   syncActiveSubagentsWidget,
 } from "./subagent-ui.js";
 import { executeSubagentOverrideCommand } from "./subagent-override-commands.js";
-import { getSubagentArgumentCompletions } from "./subagent/subagent-slash.js";
+import { getSubagentArgumentCompletions } from "./subagent-slash.js";
 import {
   type SubagentCompletionCache,
   applyOverridesToMountedAgents,
@@ -50,11 +50,11 @@ import {
   buildParallelTaskSpecs,
   loadSubagentRuntimeContext,
   prepareSubagentRequest,
-} from "./subagent/subagent-request.js";
-import { attachAgentAutocompleteProvider } from "./subagent/agent-autocomplete.js";
-import { BG_SUBAGENT_RESULT_MESSAGE_TYPE, BackgroundSubagentManager, registerBackgroundSubagentRenderer } from "./subagent/background-manager.js";
-import { ForegroundSubagentTracker, instrumentParallelSpecsForTracker } from "./subagent/foreground-tracker.js";
-import { buildSubagentDashboardData, openSubagentDashboard } from "./subagent/subagent-panel.js";
+} from "./subagent-request.js";
+import { attachAgentAutocompleteProvider } from "./agent-autocomplete.js";
+import { BG_SUBAGENT_RESULT_MESSAGE_TYPE, BackgroundSubagentManager, registerBackgroundSubagentRenderer } from "./background-manager.js";
+import { ForegroundSubagentTracker, instrumentParallelSpecsForTracker } from "./foreground-tracker.js";
+import { buildSubagentDashboardData, openSubagentDashboard } from "./subagent-panel.js";
 
 export { readSessionReadonlyMode };
 

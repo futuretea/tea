@@ -13,7 +13,7 @@ import { BackgroundSubagentManager } from "../../src/extensions/subagent/backgro
 import { pickSubagentModelWithEffortCascade, resolveTargetSubagentEfforts } from "../../src/extensions/subagent/subagent-model-cascade.js";
 import { buildSubagentDashboardData } from "../../src/extensions/subagent/subagent-panel.js";
 import { loadSubagentRuntimeContext, precomputeSubagentContext, prepareSubagentRequest } from "../../src/extensions/subagent/subagent-request.js";
-import { persistRunHistory } from "../../src/extensions/subagent-ui.js";
+import { persistRunHistory } from "../../src/extensions/subagent/subagent-ui.js";
 
 const tempDirs: string[] = [];
 

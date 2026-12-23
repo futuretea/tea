@@ -1,7 +1,6 @@
-import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { SubagentEffort } from "../config-schema.js";
-import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicWx } from "../fs-atomic.js";
+import { updateJsonObjectFileLocked } from "../fs-atomic.js";
 
 const MODELS_SCHEMA_URL = "https://pi.dev/schemas/models.schema.json";
 
@@ -38,42 +37,6 @@ export function sanitizePersistedBaseUrl(raw?: string): string | undefined {
     return parsed.toString().replace(/\/+$/, "");
   } catch {
     return undefined;
-  }
-}
-
-function validateParentDirNoSymlink(dirPath: string): { ok: true } | { ok: false; error: string } {
-  try {
-    const stat = lstatSync(dirPath);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      return { ok: false, error: `Refusing to write through symlink or non-directory "${dirPath}".` };
-    }
-    return { ok: true };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      try {
-        mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-        return { ok: true };
-      } catch (mkdirErr) {
-        return { ok: false, error: `Failed to create directory "${dirPath}": ${String(mkdirErr)}` };
-      }
-    }
-    return { ok: false, error: `Failed to inspect directory "${dirPath}": ${String(err)}` };
-  }
-}
-
-function validateRegularFileNoSymlink(filePath: string): { ok: true } | { ok: false; error: string } {
-  try {
-    const stat = lstatSync(filePath);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      return { ok: false, error: `Refusing to overwrite symlink or non-regular file "${filePath}".` };
-    }
-    if (!statSync(realpathSync(filePath)).isFile()) {
-      return { ok: false, error: `Refusing to overwrite non-regular file "${filePath}".` };
-    }
-    return { ok: true };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { ok: true };
-    return { ok: false, error: `Failed to inspect file "${filePath}": ${String(err)}` };
   }
 }
 
@@ -153,25 +116,6 @@ function mergeProviderModelsJson(
   return { ok: true, next, addedIds };
 }
 
-function readExistingModelsJson(
-  modelsPath: string,
-): { readonly ok: true; readonly root: Record<string, unknown> } | { readonly ok: false; readonly error: string } {
-  let parsed: unknown;
-  try {
-    const text = readFileSync(modelsPath, "utf8").trim();
-    parsed = text.length === 0 ? { $schema: MODELS_SCHEMA_URL, providers: {} } : JSON.parse(text);
-  } catch (err) {
-    return {
-      ok: false,
-      error: `Refusing to overwrite invalid JSON at ${modelsPath}: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-  if (!isRecord(parsed)) {
-    return { ok: false, error: `Refusing to overwrite non-object JSON at ${modelsPath}.` };
-  }
-  return { ok: true, root: parsed };
-}
-
 export async function persistSyncedModelsToFile(
   teaHome: string,
   params: {
@@ -186,41 +130,23 @@ export async function persistSyncedModelsToFile(
   if (!provider) return { ok: false, modelsPath, error: "Provider name is empty." };
   if (params.models.length === 0) return { ok: true, modelsPath, addedIds: [] };
 
-  const dirCheck = validateParentDirNoSymlink(dirname(modelsPath));
-  if (!dirCheck.ok) return { ok: false, modelsPath, error: dirCheck.error };
-  const preCheck = validateRegularFileNoSymlink(modelsPath);
-  if (!preCheck.ok) return { ok: false, modelsPath, error: preCheck.error };
+  const res = await updateJsonObjectFileLocked<
+    { ok: true; addedIds: readonly string[] } | { ok: false; error: string }
+  >({
+    filePath: modelsPath,
+    initialContent: `${JSON.stringify({ $schema: MODELS_SCHEMA_URL, providers: {} }, null, 2)}\n`,
+    mutate: (current) => {
+      const root = Object.keys(current).length === 0 ? { $schema: MODELS_SCHEMA_URL, providers: {} } : current;
+      const merged = mergeProviderModelsJson(root, { ...params, provider });
+      if (!merged.ok) return { result: { ok: false, error: merged.error } };
+      return {
+        ...(merged.addedIds.length > 0 ? { next: merged.next } : {}),
+        result: { ok: true, addedIds: merged.addedIds },
+      };
+    },
+  });
 
-  let release: (() => void) | undefined;
-  try {
-    createIfMissingAtomicWx(modelsPath, `${JSON.stringify({ $schema: MODELS_SCHEMA_URL, providers: {} }, null, 2)}\n`);
-    release = await acquireFileLockWithBackoff(modelsPath);
-  } catch (err) {
-    return {
-      ok: false,
-      modelsPath,
-      error: `Failed to lock or initialize ${modelsPath}: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-
-  try {
-    const postCheck = validateRegularFileNoSymlink(modelsPath);
-    if (!postCheck.ok) return { ok: false, modelsPath, error: postCheck.error };
-
-    const existing = readExistingModelsJson(modelsPath);
-    if (!existing.ok) return { ok: false, modelsPath, error: existing.error };
-
-    const merged = mergeProviderModelsJson(existing.root, { ...params, provider });
-    if (!merged.ok) return { ok: false, modelsPath, error: merged.error };
-    if (merged.addedIds.length > 0) atomicWriteJsonFile(modelsPath, merged.next);
-    return { ok: true, modelsPath, addedIds: merged.addedIds };
-  } catch (err) {
-    return {
-      ok: false,
-      modelsPath,
-      error: `Failed to write ${modelsPath}: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  } finally {
-    release?.();
-  }
+  if (!res.ok) return { ok: false, modelsPath, error: res.error };
+  if (!res.result.ok) return { ok: false, modelsPath, error: res.result.error };
+  return { ok: true, modelsPath, addedIds: res.result.addedIds };
 }

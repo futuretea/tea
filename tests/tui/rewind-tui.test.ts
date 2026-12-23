@@ -8,9 +8,9 @@ import {
   REWIND_CHECKPOINT_ENTRY_TYPE,
   REWIND_UNDO_ENTRY_TYPE,
   type RewindCandidate,
-} from "../../src/core/tui/rewind-checkpoint-index.js";
-import { renderRewindPanel } from "../../src/core/tui/rewind-panel-render.js";
-import { RewindPanelState } from "../../src/core/tui/rewind-panel-state.js";
+} from "../../src/core/tui/rewind/checkpoint-index.js";
+import { renderRewindPanel } from "../../src/core/tui/rewind/panel-render.js";
+import { RewindPanelState } from "../../src/core/tui/rewind/panel-state.js";
 import {
   type FooterThemeAdapter,
   type FooterThemeColor,

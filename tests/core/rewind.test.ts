@@ -8,8 +8,8 @@ import {
   REWIND_UNDO_ENTRY_TYPE,
   buildRewindCandidates,
   extractUserPromptDisplayText,
-} from "../../src/core/tui/rewind-checkpoint-index.js";
-import { RewindPanelState } from "../../src/core/tui/rewind-panel-state.js";
+} from "../../src/core/tui/rewind/checkpoint-index.js";
+import { RewindPanelState } from "../../src/core/tui/rewind/panel-state.js";
 import {
   captureRewindSnapshot,
   computeSnapshotDiffStats,
@@ -17,8 +17,8 @@ import {
   resolveRewindRepoRoot,
   resolveShadowGitDir,
   restoreRewindSnapshot,
-} from "../../src/core/tui/rewind-snapshot-store.js";
-import { resolveShadowIndexCachePath, seedTempIndexFromCache } from "../../src/core/tui/rewind-index-cache.js";
+} from "../../src/core/tui/rewind/snapshot-store.js";
+import { resolveShadowIndexCachePath, seedTempIndexFromCache } from "../../src/core/tui/rewind/index-cache.js";
 import { createProtectedPathFileMatcher, matchesProtectedPath } from "../../src/core/protected-paths.js";
 
 const tempDirs: string[] = [];

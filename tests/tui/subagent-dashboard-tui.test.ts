@@ -37,7 +37,7 @@ import {
   buildSubagentDashboardData,
   openSubagentDashboard,
 } from "../../src/extensions/subagent/subagent-panel.js";
-import { parseOverrideCommandArgs } from "../../src/extensions/subagent-override-commands.js";
+import { parseOverrideCommandArgs } from "../../src/extensions/subagent/subagent-override-commands.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
 
 const COLOR_CODES: Record<FooterThemeColor, string> = {
@@ -1542,7 +1542,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
   });
 
   it("passes dashboardRunId (not widget key) when clicking tea-subagents dock rows", async () => {
-    const { registerSubagentWidgetOpener, syncActiveSubagentsWidget } = await import("../../src/extensions/subagent-ui.js");
+    const { registerSubagentWidgetOpener, syncActiveSubagentsWidget } = await import("../../src/extensions/subagent/subagent-ui.js");
     const activated: Array<string | undefined> = [];
     let widget: { render(w: number): string[]; handleMouse?(e: unknown): unknown; dispose?(): void } | undefined;
     const ctx = {

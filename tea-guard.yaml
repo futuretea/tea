@@ -104,6 +104,15 @@ pattern:
       why: "Invoking a shell enables command injection and cross-platform quoting hazards."
       hint: "Use `shell: false` with an explicit argv array."
 
+    - id: fs-atomic-write
+      paths: ["src/**/*.ts"]
+      exclude: ["src/core/fs-atomic.ts"]
+      regex: "\\bwriteFileSync\\b"
+      mask_comments_and_strings: true
+      message: "Do not call or import `writeFileSync` directly outside src/core/fs-atomic.ts."
+      why: "Production file writes must enforce atomic temp+rename, wx exclusivity, symlink refusal, or backoff locking via src/core/fs-atomic.ts."
+      hint: "Use atomicWriteTextFile, atomicWriteJsonFile, writeFileExclusive, createIfMissingAtomicWx, or updateJsonObjectFileLocked from src/core/fs-atomic.ts."
+
     - id: no-floating-overlay
       paths: ["src/extensions/**/*.ts"]
       regex: "\\boverlay\\s*:\\s*true\\b"
@@ -156,6 +165,11 @@ graph:
       to: ["src/**"]
       why: "src/core/guard/terminal-sanitize.ts is a zero-internal-import leaf guard shared across all layers."
       hint: "Keep terminal-sanitize.ts self-contained with zero imports from src/**."
+    - name: tui-no-domain-back-imports
+      from: ["src/core/tui/**"]
+      to: ["src/core/ask-user/**", "src/core/subagent/**"]
+      why: "src/core/tui/** provides shared TUI primitives consumed by ask-user and subagent and must not depend back on them."
+      hint: "Use shared helpers in src/core/tui/row-layout.ts or src/core/guard/terminal-sanitize.ts instead."
   layer_stacks:
     - name: tea-layers
       scope: "src/**"

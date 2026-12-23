@@ -1,5 +1,5 @@
-import { sanitizeAskUserText } from "../ask-user/schema.js";
-import { alignRow } from "../subagent/subagent-render-helpers.js";
+import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
+import { alignRow } from "./row-layout.js";
 import {
   type ActionHintItem,
   type MouseHitBox,
@@ -42,7 +42,7 @@ function isSameTabHit(a: ModelPickerTabHit | undefined, b: ModelPickerTabHit): b
 }
 
 function formatTabChipPlain(tab: ModelPickerTab, active: boolean): string {
-  const safeName = sanitizeAskUserText(tab.name);
+  const safeName = sanitizeTerminalInlineText(tab.name);
   const core = `${tab.isCustom ? "★ " : ""}${safeName} (${tab.count})`;
   return active ? `[${core}]` : core;
 }
@@ -164,11 +164,11 @@ function renderModelRow(
   const isDefault = Boolean(defaultRef && refLower === defaultRef.toLowerCase());
   const dot = isCurrent ? theme.fg("success", "●") : theme.fg("dim", "·");
   const rawLabel = row.groupName.toLowerCase() === row.item.provider.toLowerCase() ? row.item.id : row.item.ref;
-  const label = sanitizeAskUserText(rawLabel);
+  const label = sanitizeTerminalInlineText(rawLabel);
   const styledLabel = focused ? theme.bold(theme.fg("accent", label)) : theme.fg("text", label);
-  const safeName = row.item.name ? sanitizeAskUserText(row.item.name) : "";
+  const safeName = row.item.name ? sanitizeTerminalInlineText(row.item.name) : "";
   const displayName =
-    safeName && safeName.toLowerCase() !== sanitizeAskUserText(row.item.id).toLowerCase()
+    safeName && safeName.toLowerCase() !== sanitizeTerminalInlineText(row.item.id).toLowerCase()
       ? ` ${theme.fg("dim", `(${safeName})`)}`
       : "";
   const badges: string[] = [];
@@ -190,11 +190,11 @@ function renderPickerRow(
 ): string {
   if (row.kind === "clear") {
     const cursor = focused ? theme.bold(theme.fg("accent", "›")) : " ";
-    return clamp(` ${cursor} ${theme.fg(focused ? "accent" : "muted", sanitizeAskUserText(row.label))}`, width);
+    return clamp(` ${cursor} ${theme.fg(focused ? "accent" : "muted", sanitizeTerminalInlineText(row.label))}`, width);
   }
   if (row.kind === "group") {
     const icon = row.isCustom ? "★" : "▾";
-    return clamp(`  ${theme.bold(theme.fg(row.isCustom ? "warning" : "accent", `${icon} ${sanitizeAskUserText(row.name)}`))} ${theme.fg("dim", `(${row.count})`)}`, width);
+    return clamp(`  ${theme.bold(theme.fg(row.isCustom ? "warning" : "accent", `${icon} ${sanitizeTerminalInlineText(row.name)}`))} ${theme.fg("dim", `(${row.count})`)}`, width);
   }
   return renderModelRow(row, focused, currentRef, defaultRef, width, theme);
 }
@@ -266,16 +266,16 @@ export function renderGroupedModelPicker(
   state.setPageStep(Math.max(1, maxPickerRows - 2));
   const countTag =
     snap.query.trim().length > 0 ? ` (${snap.matchingModels}/${snap.totalModels})` : ` (${snap.totalModels})`;
-  const safeQuery = sanitizeAskUserText(snap.query);
+  const safeQuery = sanitizeTerminalInlineText(snap.query);
   const searchLine = safeQuery
     ? `  ${theme.fg("muted", "Filter:")} ${theme.fg("text", safeQuery)}${theme.fg("accent", "▏")}`
     : `  ${theme.fg("dim", "Filter: type to search models or groups…")}`;
-  const safeStatus = snap.statusMessage ? sanitizeAskUserText(snap.statusMessage) : "";
+  const safeStatus = snap.statusMessage ? sanitizeTerminalInlineText(snap.statusMessage) : "";
   const headerLine = safeStatus
     ? clamp(alignRow(searchLine, `${theme.fg("dim", safeStatus)} `, safeWidth), safeWidth)
     : clamp(searchLine, safeWidth);
 
-  const lines: string[] = [renderPanelDivider(`${sanitizeAskUserText(snap.title)}${countTag}`, safeWidth, theme), headerLine];
+  const lines: string[] = [renderPanelDivider(`${sanitizeTerminalInlineText(snap.title)}${countTag}`, safeWidth, theme), headerLine];
   const tabs = renderGroupTabBar(snap.groups, snap.activeGroupIndex, options?.hoveredTab, safeWidth, theme, lines.length);
   if (tabs.line !== undefined) lines.push(tabs.line);
   lines.push("");

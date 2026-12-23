@@ -8,7 +8,7 @@ import {
   type RewindCandidate,
   buildRewindCandidates,
   findLatestUserEntryId,
-} from "../../core/tui/rewind-checkpoint-index.js";
+} from "../../core/tui/rewind/checkpoint-index.js";
 import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,
@@ -16,8 +16,8 @@ import {
   isPointerHoverOrPress,
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
-import { type RewindPanelHitMap, renderRewindPanel } from "../../core/tui/rewind-panel-render.js";
-import { type RewindPanelOutcome, RewindPanelState } from "../../core/tui/rewind-panel-state.js";
+import { type RewindPanelHitMap, renderRewindPanel } from "../../core/tui/rewind/panel-render.js";
+import { type RewindPanelOutcome, RewindPanelState } from "../../core/tui/rewind/panel-state.js";
 import {
   type RewindDiffStats,
   type RewindSnapshot,
@@ -25,7 +25,7 @@ import {
   computeSnapshotDiffStats,
   resolveRewindRepoRoot,
   restoreRewindSnapshot,
-} from "../../core/tui/rewind-snapshot-store.js";
+} from "../../core/tui/rewind/snapshot-store.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { isEffectiveSessionReadonly } from "../plan/plan-state.js";
 import { getSessionBranchEntries, isInteractiveTuiMode } from "../session/branch-state.js";

@@ -31,9 +31,9 @@ import {
   readSessionSubagentOverrides,
   resolveEffectiveSubagentEffort,
   resolveEffectiveSubagentModel,
-} from "../subagent-overrides.js";
+} from "./subagent-overrides.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
-import { clampOptionalCeiling, normalizeTaskId } from "../subagent-ui.js";
+import { clampOptionalCeiling, normalizeTaskId } from "./subagent-ui.js";
 
 const CommonTaskBudgetFields = {
   skills: Type.Optional(

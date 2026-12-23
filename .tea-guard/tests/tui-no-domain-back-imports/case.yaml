@@ -1,0 +1,6 @@
+rule: "graph/forbid/tui-no-domain-back-imports"
+fail_expect:
+  - file: "src/core/tui/bad-ask.ts"
+    line: 1
+  - file: "src/core/tui/bad-sub.ts"
+    line: 1

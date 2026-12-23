@@ -1,20 +1,15 @@
-import { randomUUID } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   constants,
   fstatSync,
   lstatSync,
-  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import type { GuardrailsConfig } from "../config-schema.js";
+import { atomicWriteTextFile } from "../fs-atomic.js";
 import { scanHighConfidenceSecrets } from "../guardrails.js";
 import { findProtectedPathHitForFile } from "../protected-paths.js";
 import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
@@ -291,27 +286,13 @@ export function saveWorkflowDefinition(args: {
     if (!validated.ok) return { ok: false, error: `Workflow failed TWL validation:\n${validated.error}` };
   }
 
-  const targetDir = dirname(targetPath);
   const dirMode = args.scope === "user" ? 0o700 : 0o755;
   const fileMode = args.scope === "user" ? 0o600 : 0o644;
-  mkdirSync(targetDir, { recursive: true, mode: dirMode });
-
-  const tmpPath = join(targetDir, `.${args.name}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
+  const content = args.twlContent.endsWith("\n") ? args.twlContent : `${args.twlContent}\n`;
   try {
-    writeFileSync(tmpPath, args.twlContent.endsWith("\n") ? args.twlContent : `${args.twlContent}\n`, {
-      encoding: "utf8",
-      flag: "wx",
-      mode: fileMode,
-    });
-    chmodSync(tmpPath, fileMode);
-    renameSync(tmpPath, targetPath);
+    atomicWriteTextFile(targetPath, content, { dirMode, mode: fileMode });
     return { ok: true, filePath: targetPath };
   } catch (err) {
-    try {
-      unlinkSync(tmpPath);
-    } catch (cleanupErr) {
-      void cleanupErr;
-    }
     return { ok: false, error: `Failed to save workflow: ${err instanceof Error ? err.message : String(err)}` };
   }
 }

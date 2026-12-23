@@ -22,7 +22,7 @@ import {
   type SubagentCompletionCache,
   getSubagentEffortCompletions,
   getSubagentModelCompletions,
-} from "../subagent-overrides.js";
+} from "./subagent-overrides.js";
 
 const SUBAGENT_USAGE =
   "Usage: /agents [dashboard] | [@<agent>] <prompt> | bg [@<agent>] <prompt> | model [...] | effort [...] | resume <run-id> <prompt> | stop <sa-id> | history [id] | list | help";

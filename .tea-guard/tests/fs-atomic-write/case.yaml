@@ -1,0 +1,8 @@
+rule: "pattern/fs-atomic-write"
+fail_expect:
+  - file: "src/core/bad-named.ts"
+    line: 1
+  - file: "src/core/bad-named.ts"
+    line: 3
+  - file: "src/extensions/bad-ns.ts"
+    line: 3

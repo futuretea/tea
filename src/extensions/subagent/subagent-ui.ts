@@ -1,13 +1,13 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type SubagentCapability } from "../core/config-layers.js";
+import { type SubagentCapability } from "../../core/config-layers.js";
 import {
   type SubagentRunHistoryEntry,
   type SubagentRunHistoryStore,
   createEmptySubagentUsage,
   sanitizeSubagentDisplayText,
-} from "../core/subagent-activity.js";
+} from "../../core/subagent-activity.js";
 import {
   DEFAULT_SUBAGENT_MAX_TURNS,
   type SubagentActivityEvent,
@@ -15,7 +15,7 @@ import {
   type SubagentLiveProgress,
   type SubagentResult,
   formatSubagentActivity,
-} from "../core/subagent-policy.js";
+} from "../../core/subagent-policy.js";
 import {
   type ActiveSubagentWidgetEntry,
   type PlainRenderComponent,
@@ -28,19 +28,19 @@ import {
   renderParallelResultLines,
   renderSubagentCallLines,
   renderSubagentResultLines,
-} from "../core/subagent-render.js";
+} from "../../core/subagent-render.js";
 import {
   type TuiMouseEventLike,
   isLeftClick,
-} from "../core/tui/action-hint.js";
-import type { FooterThemeAdapter } from "../core/tui-footer.js";
-import { isInteractiveTuiMode } from "./session/branch-state.js";
+} from "../../core/tui/action-hint.js";
+import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import { isInteractiveTuiMode } from "../session/branch-state.js";
 import {
   formatHistoryEntryDetail,
   formatHistorySummaryLine,
   formatSubagentOutput,
   handleSubagentSlashCommand,
-} from "./subagent/subagent-slash.js";
+} from "./subagent-slash.js";
 
 export {
   formatHistoryEntryDetail,

@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AutoUpdateConfig } from "../config-schema.js";
-import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicWx } from "../fs-atomic.js";
+import { updateJsonObjectFileLocked, validateRegularFileNoSymlink } from "../fs-atomic.js";
 import { scrubSubprocessEnv } from "../guard/subprocess-env.js";
 
 export const TEA_NPM_PACKAGE = "@futuretea/tea";
@@ -93,55 +93,23 @@ export function isGlobalNodeModulesInstall(moduleDir?: string): boolean {
   }
 }
 
-function validateRegularPath(filePath: string): { ok: true } | { ok: false; error: string } {
-  try {
-    const stat = lstatSync(filePath);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      return { ok: false, error: `Refusing to access symlink or non-regular file "${filePath}".` };
-    }
-    if (!statSync(realpathSync(filePath)).isFile()) {
-      return { ok: false, error: `Refusing to access non-regular file "${filePath}".` };
-    }
-    return { ok: true };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { ok: true };
-    return { ok: false, error: `Failed to inspect "${filePath}": ${String(err)}` };
-  }
-}
-
-function validateParentDir(dirPath: string): { ok: true } | { ok: false; error: string } {
-  try {
-    const stat = lstatSync(dirPath);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      return { ok: false, error: `Refusing to write through symlink or non-directory "${dirPath}".` };
-    }
-    return { ok: true };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      try {
-        mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-        return { ok: true };
-      } catch (mkdirErr) {
-        return { ok: false, error: `Failed to create "${dirPath}": ${String(mkdirErr)}` };
-      }
-    }
-    return { ok: false, error: `Failed to inspect "${dirPath}": ${String(err)}` };
-  }
+function parseAutoUpdateStateRecord(parsed: Record<string, unknown>): AutoUpdateStateRecord {
+  return {
+    ...(typeof parsed.lastCheckedAt === "number" ? { lastCheckedAt: parsed.lastCheckedAt } : {}),
+    ...(typeof parsed.latestVersion === "string" ? { latestVersion: parsed.latestVersion } : {}),
+    ...(typeof parsed.lastInstalledVersion === "string" ? { lastInstalledVersion: parsed.lastInstalledVersion } : {}),
+    ...(typeof parsed.lastError === "string" ? { lastError: parsed.lastError } : {}),
+    ...(typeof parsed.installInProgressAt === "number" ? { installInProgressAt: parsed.installInProgressAt } : {}),
+  };
 }
 
 export function readAutoUpdateState(teaHome: string): AutoUpdateStateRecord {
   const statePath = join(teaHome, "update-state.json");
-  if (!validateRegularPath(statePath).ok) return {};
+  if (!validateRegularFileNoSymlink(statePath).ok) return {};
   try {
     const parsed: unknown = JSON.parse(readFileSync(statePath, "utf8"));
     if (!isRecord(parsed)) return {};
-    return {
-      ...(typeof parsed.lastCheckedAt === "number" ? { lastCheckedAt: parsed.lastCheckedAt } : {}),
-      ...(typeof parsed.latestVersion === "string" ? { latestVersion: parsed.latestVersion } : {}),
-      ...(typeof parsed.lastInstalledVersion === "string" ? { lastInstalledVersion: parsed.lastInstalledVersion } : {}),
-      ...(typeof parsed.lastError === "string" ? { lastError: parsed.lastError } : {}),
-      ...(typeof parsed.installInProgressAt === "number" ? { installInProgressAt: parsed.installInProgressAt } : {}),
-    };
+    return parseAutoUpdateStateRecord(parsed);
   } catch {
     return {};
   }
@@ -153,23 +121,15 @@ async function withLockedAutoUpdateState<T>(
   onLockFailed: () => T,
 ): Promise<T> {
   const statePath = join(teaHome, "update-state.json");
-  if (!validateParentDir(dirname(statePath)).ok || !validateRegularPath(statePath).ok) {
-    return onLockFailed();
-  }
-  let release: (() => void) | undefined;
-  try {
-    createIfMissingAtomicWx(statePath, "{}\n");
-    release = await acquireFileLockWithBackoff(statePath);
-    if (!validateRegularPath(statePath).ok) return onLockFailed();
-    const current = readAutoUpdateState(teaHome);
-    const { next, result } = mutator(current);
-    if (next) atomicWriteJsonFile(statePath, next);
-    return result;
-  } catch {
-    return onLockFailed();
-  } finally {
-    release?.();
-  }
+  const res = await updateJsonObjectFileLocked({
+    filePath: statePath,
+    allowCorruptFallback: true,
+    mutate: (raw) => {
+      const { next, result } = mutator(parseAutoUpdateStateRecord(raw));
+      return { ...(next ? { next: { ...next } } : {}), result };
+    },
+  });
+  return res.ok ? res.result : onLockFailed();
 }
 
 function getInFlightMap(): Map<string, Promise<AutoUpdateOutcome>> {
@@ -187,34 +147,12 @@ export async function persistAutoUpdateConfig(
   enabled: boolean,
 ): Promise<{ ok: true; configPath: string } | { ok: false; configPath: string; error: string }> {
   const configPath = join(teaHome, "tea.local.json");
-  const dirCheck = validateParentDir(dirname(configPath));
-  if (!dirCheck.ok) return { ok: false, configPath, error: dirCheck.error };
-  const preCheck = validateRegularPath(configPath);
-  if (!preCheck.ok) return { ok: false, configPath, error: preCheck.error };
-
-  let release: (() => void) | undefined;
-  try {
-    createIfMissingAtomicWx(configPath, "{}\n");
-    release = await acquireFileLockWithBackoff(configPath);
-  } catch (err) {
-    return { ok: false, configPath, error: `Failed to lock ${configPath}: ${err instanceof Error ? err.message : String(err)}` };
-  }
-  try {
-    const postCheck = validateRegularPath(configPath);
-    if (!postCheck.ok) return { ok: false, configPath, error: postCheck.error };
-    const text = readFileSync(configPath, "utf8").trim();
-    const parsed: unknown = text.length === 0 ? {} : JSON.parse(text);
-    if (!isRecord(parsed)) {
-      return { ok: false, configPath, error: `Refusing to overwrite non-object JSON at ${configPath}.` };
-    }
-    const next: Record<string, unknown> = { ...parsed, autoUpdate: { enabled } };
-    atomicWriteJsonFile(configPath, next);
-    return { ok: true, configPath };
-  } catch (err) {
-    return { ok: false, configPath, error: `Refusing to overwrite invalid JSON at ${configPath}: ${err instanceof Error ? err.message : String(err)}` };
-  } finally {
-    release?.();
-  }
+  const res = await updateJsonObjectFileLocked({
+    filePath: configPath,
+    mutate: (current) => ({ next: { ...current, autoUpdate: { enabled } }, result: undefined }),
+  });
+  if (!res.ok) return { ok: false, configPath, error: res.error };
+  return { ok: true, configPath };
 }
 
 async function defaultFetchLatestVersion(): Promise<string> {

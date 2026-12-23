@@ -1,7 +1,7 @@
-import { randomBytes } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, readFileSync, renameSync, unlinkSync, utimesSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { canonicalizePathBestEffort } from "../protected-paths.js";
+import { atomicWriteTextFile } from "../../fs-atomic.js";
+import { canonicalizePathBestEffort } from "../../protected-paths.js";
 
 const SHADOW_INDEX_CACHE_NAME = "index.cache";
 
@@ -69,15 +69,7 @@ export function syncShadowExcludeFile(shadowDir: string, repoRoot: string, workf
   if (repoExcludeContent) lines.push("", repoExcludeContent);
   const desired = `${lines.join("\n")}\n`;
   if (hasExactRegularFileContent(excludePath, desired)) return;
-  mkdirSync(infoDir, { recursive: true, mode: 0o700 });
-  const tmpPath = join(infoDir, `exclude.tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
-  try {
-    writeFileSync(tmpPath, desired, { encoding: "utf8", mode: 0o600 });
-    renameSync(tmpPath, excludePath);
-  } catch (err) {
-    tryUnlinkQuietly(tmpPath);
-    throw err;
-  }
+  atomicWriteTextFile(excludePath, desired, { dirMode: 0o700, mode: 0o600 });
 }
 
 /**

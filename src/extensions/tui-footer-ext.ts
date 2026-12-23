@@ -1,8 +1,9 @@
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getCapabilities } from "@earendil-works/pi-tui";
 import { TEA_RESUME_HINT_FILE_ENV, type TeaResumeHintPayload } from "../core/config-schema.js";
+import { atomicWriteTextFile } from "../core/fs-atomic.js";
 import { type VirtualRouteFooterInfo, isTeaVirtualRouteModel } from "../core/config/routing/config.js";
 import { type RouteBranchEntryLike, readLatestRouteBranchState } from "../core/config/routing/engine.js";
 import {
@@ -397,7 +398,7 @@ function writeSessionResumeHint(ctx: ExtensionContext, env: NodeJS.ProcessEnv): 
       sessionTarget: inSessionDir && sessionId ? sessionId : sessionFile,
       ...(customSessionDir ? { customSessionDir } : {}),
     };
-    writeFileSync(hintPath, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
+    atomicWriteTextFile(hintPath, JSON.stringify(payload), { mode: 0o600 });
     return true;
   } catch {
     return false;

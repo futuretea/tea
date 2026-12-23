@@ -16,7 +16,7 @@ import {
   createEmptySessionOverrides,
   listAuthenticatedModelRefs,
   resolveEffectiveSubagentModel,
-} from "../../src/extensions/subagent-overrides.js";
+} from "../../src/extensions/subagent/subagent-overrides.js";
 import {
   type ModelPickerRefresher,
   createModelRegistryRefresher,

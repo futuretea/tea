@@ -1,12 +1,11 @@
-import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname } from "node:path";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import {
   VALID_SUBAGENT_EFFORTS,
   resolveLocalConfigPath,
   resolveSharedConfigPath,
   type SubagentEffort,
-} from "./config-layers.js";
-import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicWx } from "./fs-atomic.js";
+} from "../config-layers.js";
+import { updateJsonObjectFileLocked } from "../fs-atomic.js";
 
 export type SubagentConfigTarget = "shared" | "local";
 
@@ -125,29 +124,6 @@ function resolveWritableConfigTarget(
     return { ok: false, error: `Refusing to overwrite non-file config path: ${rawPath}` };
   }
   return { ok: true, writablePath: rawPath, exists: true };
-}
-
-function readExistingConfigObject(configPath: string): { ok: true; root: Record<string, unknown> } | { ok: false; error: string } {
-  let rawText: string;
-  try {
-    rawText = readFileSync(configPath, "utf8");
-  } catch (err) {
-    return { ok: false, error: `Failed to read ${configPath}: ${err instanceof Error ? err.message : String(err)}` };
-  }
-  const trimmed = rawText.trim();
-  if (!trimmed) return { ok: true, root: {} };
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (!isRecord(parsed)) {
-      return { ok: false, error: `Refusing to overwrite non-object config file: ${configPath}` };
-    }
-    return { ok: true, root: { ...parsed } };
-  } catch (err) {
-    return {
-      ok: false,
-      error: `Refusing to overwrite invalid JSON config file ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
 }
 
 function ensureSubagentsObject(root: Record<string, unknown>): Record<string, unknown> {
@@ -283,28 +259,15 @@ export async function persistSubagentConfigUpdate(
     return { ok: true, target, configPath };
   }
 
-  const writablePath = resolvedTarget.writablePath;
-  try {
-    mkdirSync(dirname(writablePath), { recursive: true });
-    createIfMissingAtomicWx(writablePath, "{}\n");
-    const release = await acquireFileLockWithBackoff(writablePath);
-    try {
-      const readRes = readExistingConfigObject(writablePath);
-      if (!readRes.ok) {
-        return { ok: false, target, configPath, error: readRes.error };
-      }
-      applySubagentConfigUpdate(readRes.root, validated.normalized);
-      atomicWriteJsonFile(writablePath, readRes.root);
-      return { ok: true, target, configPath };
-    } finally {
-      release();
-    }
-  } catch (err) {
-    return {
-      ok: false,
-      target,
-      configPath,
-      error: `Failed to update ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
+  const res = await updateJsonObjectFileLocked({
+    filePath: resolvedTarget.writablePath,
+    symlinkPolicy: "pre-resolved",
+    mutate: (current) => {
+      const next: Record<string, unknown> = { ...current };
+      applySubagentConfigUpdate(next, validated.normalized);
+      return { next, result: undefined };
+    },
+  });
+  if (!res.ok) return { ok: false, target, configPath, error: res.error };
+  return { ok: true, target, configPath };
 }

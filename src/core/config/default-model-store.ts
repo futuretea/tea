@@ -1,7 +1,7 @@
-import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { SubagentEffort } from "../config-schema.js";
-import { acquireFileLockWithBackoff, atomicWriteJsonFile, createIfMissingAtomicWx } from "../fs-atomic.js";
+import { updateJsonObjectFileLocked, validateRegularFileNoSymlink } from "../fs-atomic.js";
 
 export interface PersistDefaultPiModelResult {
   readonly ok: true;
@@ -26,43 +26,6 @@ export interface PersistDefaultPiSettingError {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function validateParentDir(dirPath: string): { ok: true } | { ok: false; error: string } {
-  try {
-    const stat = lstatSync(dirPath);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      return { ok: false, error: `Refusing to write through symlink or non-directory "${dirPath}".` };
-    }
-    return { ok: true };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      try {
-        mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-        return { ok: true };
-      } catch (mkdirErr) {
-        return { ok: false, error: `Failed to create settings directory "${dirPath}": ${String(mkdirErr)}` };
-      }
-    }
-    return { ok: false, error: `Failed to inspect settings directory "${dirPath}": ${String(err)}` };
-  }
-}
-
-function validateSettingsFile(settingsPath: string): { ok: true } | { ok: false; error: string } {
-  try {
-    const stat = lstatSync(settingsPath);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      return { ok: false, error: `Refusing to overwrite symlink or non-regular file "${settingsPath}".` };
-    }
-    const real = realpathSync(settingsPath);
-    if (!statSync(real).isFile()) {
-      return { ok: false, error: `Refusing to overwrite non-regular file "${settingsPath}".` };
-    }
-    return { ok: true };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { ok: true };
-    return { ok: false, error: `Failed to inspect settings file "${settingsPath}": ${String(err)}` };
-  }
 }
 
 function readExistingSettingsObject(
@@ -105,47 +68,16 @@ async function mutatePiSettingsFile(
   apply: (settings: Record<string, unknown>) => boolean,
 ): Promise<{ ok: true; settingsPath: string; changed: boolean } | PersistDefaultPiSettingError> {
   const settingsPath = join(teaHome, "settings.json");
-  const dirCheck = validateParentDir(dirname(settingsPath));
-  if (!dirCheck.ok) return { ok: false, settingsPath, error: dirCheck.error };
-
-  const preCheck = validateSettingsFile(settingsPath);
-  if (!preCheck.ok) return { ok: false, settingsPath, error: preCheck.error };
-
-  let release: (() => void) | undefined;
-  try {
-    createIfMissingAtomicWx(settingsPath, "{}\n");
-    release = await acquireFileLockWithBackoff(settingsPath);
-  } catch (err) {
-    return {
-      ok: false,
-      settingsPath,
-      error: `Failed to lock or initialize ${settingsPath}: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-
-  try {
-    // Keep critical section synchronous so Pi's synchronous FileSettingsStorage never starves.
-    const postCheck = validateSettingsFile(settingsPath);
-    if (!postCheck.ok) return { ok: false, settingsPath, error: postCheck.error };
-
-    const existing = readExistingSettingsObject(settingsPath);
-    if (!existing.ok) return { ok: false, settingsPath, error: existing.error };
-
-    const next: Record<string, unknown> = { ...existing.data };
-    const changed = apply(next);
-    if (changed) {
-      atomicWriteJsonFile(settingsPath, next);
-    }
-    return { ok: true, settingsPath, changed };
-  } catch (err) {
-    return {
-      ok: false,
-      settingsPath,
-      error: `Failed to persist setting at ${settingsPath}: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  } finally {
-    release?.();
-  }
+  const res = await updateJsonObjectFileLocked({
+    filePath: settingsPath,
+    mutate: (current) => {
+      const next: Record<string, unknown> = { ...current };
+      const changed = apply(next);
+      return { ...(changed ? { next } : {}), result: changed };
+    },
+  });
+  if (!res.ok) return { ok: false, settingsPath, error: res.error };
+  return { ok: true, settingsPath, changed: res.result };
 }
 
 export interface PersistedPiDefaults {
@@ -156,8 +88,7 @@ export interface PersistedPiDefaults {
 
 export function readPersistedPiDefaults(teaHome: string): PersistedPiDefaults {
   const settingsPath = join(teaHome, "settings.json");
-  const check = validateSettingsFile(settingsPath);
-  if (!check.ok) return {};
+  if (!validateRegularFileNoSymlink(settingsPath).ok) return {};
   let parsed: ReturnType<typeof readExistingSettingsObject>;
   try {
     parsed = readExistingSettingsObject(settingsPath);

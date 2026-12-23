@@ -7,16 +7,16 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import type { ProtectedPathRule } from "../config-schema.js";
-import { scrubSubprocessEnv } from "../guard/subprocess-env.js";
-import { createProtectedPathFileMatcher, findProtectedPathHitForFile } from "../protected-paths.js";
-import { isVerifiedTwlRunStatePath } from "../workflow/run-guard.js";
+import type { ProtectedPathRule } from "../../config-schema.js";
+import { scrubSubprocessEnv } from "../../guard/subprocess-env.js";
+import { createProtectedPathFileMatcher, findProtectedPathHitForFile } from "../../protected-paths.js";
+import { isVerifiedTwlRunStatePath } from "../../workflow/run-guard.js";
 import {
   createSnapshotPathCanonicalizer,
   persistShadowIndexCache,
   stageAndWriteTreeWithIndexCache,
   syncShadowExcludeFile,
-} from "./rewind-index-cache.js";
+} from "./index-cache.js";
 
 const execFileAsync = promisify(execFile);
 

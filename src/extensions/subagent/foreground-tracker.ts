@@ -9,7 +9,7 @@ import {
 import type { ParallelSubagentsProgress, ParallelSubagentTaskSpec } from "../../core/subagent-parallel.js";
 import type { SubagentActivityEvent, SubagentRequest } from "../../core/subagent-policy.js";
 import type { DashboardRunningItem } from "../../core/subagent/panel-state.js";
-import { createSingleActivityUpdater } from "../subagent-ui.js";
+import { createSingleActivityUpdater } from "./subagent-ui.js";
 
 export interface ForegroundRunStartSpec {
   readonly role: string;
