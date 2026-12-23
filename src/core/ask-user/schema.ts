@@ -1,5 +1,5 @@
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
+import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
 
 export const ASK_USER_TOOL_NAME = "ask_user";
 export const ASK_USER_MIN_QUESTIONS = 1;
@@ -79,16 +79,8 @@ export type NormalizeAskUserResult =
   | { readonly ok: true; readonly request: NormalizedAskUserRequest }
   | { readonly ok: false; readonly error: string };
 
-// Strip C0/C1 control characters (including 8-bit CSI \u009b), DEL, and Unicode bidi controls.
-const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
-
 export function sanitizeAskUserText(raw: string): string {
-  return stripTerminalSequences(raw)
-    .replace(/\r\n|\r|\n/g, " ")
-    .replace(/\t/g, " ")
-    .replace(UNSAFE_TERMINAL_CHARS_RE, "")
-    .replace(/\s{2,}/g, " ")
-    .trim();
+  return sanitizeTerminalInlineText(raw);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

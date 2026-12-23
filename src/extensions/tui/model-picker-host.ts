@@ -4,6 +4,7 @@ import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import type { ModelGroupConfig } from "../../core/config-schema.js";
 import { groupModels } from "../../core/config/model-groups.js";
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { resolvePositiveTerminalRows } from "../../core/tui/action-hint.js";
 import { renderGroupedModelPicker } from "../../core/tui/model-picker-render.js";
 import {
   GroupedModelPickerState,
@@ -26,10 +27,15 @@ export type ModelPickerRefresher = (options: {
   readonly signal: AbortSignal;
 }) => Promise<ModelPickerRefreshResult>;
 
+interface PickerTuiLike {
+  requestRender(): void;
+  readonly terminal?: { readonly rows?: number };
+}
+
 interface PickerUiLike {
   custom?: <T>(
     factory: (
-      tui: { requestRender(): void },
+      tui: PickerTuiLike,
       theme: FooterThemeAdapter,
       kb: unknown,
       done: (value: T) => void,
@@ -49,7 +55,7 @@ class TeaGroupedModelPickerComponent {
   focused = false;
   readonly capturesViewportInput = true;
   private readonly state: GroupedModelPickerState;
-  private readonly tui: { requestRender(): void };
+  private readonly tui: PickerTuiLike;
   private readonly theme: FooterThemeAdapter;
   private readonly done: (action: ModelPickerAction) => void;
   private readonly onRefresh?: ModelPickerRefresher;
@@ -57,11 +63,12 @@ class TeaGroupedModelPickerComponent {
   private refreshGen = 0;
   private closed = false;
   private cachedWidth = -1;
+  private cachedRows: number | undefined = undefined;
   private cachedLines: string[] | null = null;
 
   constructor(
     state: GroupedModelPickerState,
-    tui: { requestRender(): void },
+    tui: PickerTuiLike,
     theme: FooterThemeAdapter,
     done: (action: ModelPickerAction) => void,
     onRefresh?: ModelPickerRefresher,
@@ -150,9 +157,13 @@ class TeaGroupedModelPickerComponent {
 
   render(width: number): string[] {
     const safeWidth = Math.max(1, Math.floor(width));
-    if (this.cachedLines && this.cachedWidth === safeWidth) return this.cachedLines;
+    const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
+    if (this.cachedLines && this.cachedWidth === safeWidth && this.cachedRows === terminalRows) {
+      return this.cachedLines;
+    }
     this.cachedWidth = safeWidth;
-    this.cachedLines = renderGroupedModelPicker(this.state, safeWidth, this.theme);
+    this.cachedRows = terminalRows;
+    this.cachedLines = renderGroupedModelPicker(this.state, safeWidth, this.theme, { terminalRows });
     return this.cachedLines;
   }
 

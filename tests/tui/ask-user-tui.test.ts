@@ -665,4 +665,23 @@ describe("ask_user blocked notification pairing", () => {
     expect(customCalled).toBe(false);
     expect(hPre.emitSpy).not.toHaveBeenCalled();
   });
+
+  it("fits footer action hints cleanly on narrow 52-col panes while preserving primary actions and Esc cancel", () => {
+    const state = makeFixtureState();
+    // Single-choice step
+    const singleLines = renderAskUserPanel(state, 52, ANSI_THEME, true);
+    expect(singleLines.every((l) => measureVisibleWidth(l) <= 52)).toBe(true);
+    const singleFooter = stripTerminalSequences(singleLines.at(-2) ?? "");
+    expect(singleFooter).toContain("Enter next");
+    expect(singleFooter).toContain("Esc cancel");
+
+    // Answer first question to advance to final multi-choice step
+    state.handleInput("1");
+    const multiLines = renderAskUserPanel(state, 52, ANSI_THEME, true);
+    expect(multiLines.every((l) => measureVisibleWidth(l) <= 52)).toBe(true);
+    const multiFooter = stripTerminalSequences(multiLines.at(-2) ?? "");
+    expect(multiFooter).toContain("Space toggle");
+    expect(multiFooter).toContain("Enter submit");
+    expect(multiFooter).toContain("Esc cancel");
+  });
 });

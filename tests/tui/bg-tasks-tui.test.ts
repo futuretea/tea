@@ -943,4 +943,45 @@ describe("background_task wakeOnExit delivery", () => {
     const bareEnv = { ...process.env, TEA_HOME: makeTempDir("tea-bg-wake-bare-") };
     expect(() => createExtensionHarness(bareManager, bareEnv)).not.toThrow();
   });
+
+  it("scales /tasks log viewport with terminal height, adapts PageDown step, and preserves Esc on 60-col panes", () => {
+    const now = Date.now();
+    const task = {
+      id: "bg1",
+      label: "dev server",
+      command: "npm run dev",
+      cwd: "/repo",
+      pid: 1234,
+      status: "running" as const,
+      startedAt: now - 5000,
+      exitCode: null,
+      signal: null,
+      lineCount: 100,
+      droppedLines: 0,
+    };
+    const logs = Array.from({ length: 100 }, (_, i) => `log-line-${i + 1}`);
+    const state = new BgTasksPanelState([task], "bg1");
+
+    const tallLines = renderBgTasksPanel(state, () => logs, 80, ANSI_THEME, () => now, { terminalRows: 56 });
+    const shortLines = renderBgTasksPanel(state, () => logs, 80, ANSI_THEME, () => now, { terminalRows: 14 });
+    expect(tallLines.length).toBeGreaterThan(28);
+    expect(shortLines.length).toBeLessThanOrEqual(12);
+
+    // Dynamic PageDown scales with tall viewport instead of hardcoded 8
+    renderBgTasksPanel(state, () => logs, 80, ANSI_THEME, () => now, { terminalRows: 56 });
+    state.handleInput("g");
+    expect(state.snapshot.logScroll).toBe(0);
+    state.handleInput("\x1b[6~"); // PageDown
+    expect(state.snapshot.logScroll).toBeGreaterThan(20);
+
+    // Narrow 60-col list & logs views preserve Esc close / Esc back without clipping
+    const narrowLogs = renderBgTasksPanel(state, () => logs, 60, ANSI_THEME, () => now, { terminalRows: 24 });
+    expect(narrowLogs.every((l) => measureVisibleWidth(l) <= 60)).toBe(true);
+    expect(stripAnsi(narrowLogs.at(-2) ?? "")).toContain("Esc back");
+
+    state.handleInput("\x1b"); // back to list
+    const narrowList = renderBgTasksPanel(state, () => logs, 60, ANSI_THEME, () => now, { terminalRows: 24 });
+    expect(narrowList.every((l) => measureVisibleWidth(l) <= 60)).toBe(true);
+    expect(stripAnsi(narrowList.at(-2) ?? "")).toContain("Esc close");
+  });
 });

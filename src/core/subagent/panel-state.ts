@@ -91,6 +91,7 @@ export class SubagentDashboardState {
   private agentIndex = 0;
   private detailScroll = 0;
   private detailMaxScroll = 0;
+  private detailViewportRows = 14;
   private followTail = false;
   private detailCache: { rowItem: unknown; bodyWidth: number; theme: unknown; lines: string[] } | null = null;
 
@@ -168,8 +169,9 @@ export class SubagentDashboardState {
     else if (this.agentIndex >= this.data.agents.length) this.agentIndex = this.data.agents.length - 1;
   }
 
-  setDetailMaxScroll(maxScroll: number): void {
+  setDetailMaxScroll(maxScroll: number, viewportRows?: number): void {
     this.detailMaxScroll = Math.max(0, maxScroll);
+    if (viewportRows !== undefined && viewportRows > 0) this.detailViewportRows = Math.floor(viewportRows);
     if (this.followTail) this.detailScroll = this.detailMaxScroll;
     else if (this.detailScroll > this.detailMaxScroll) this.detailScroll = this.detailMaxScroll;
   }
@@ -261,6 +263,7 @@ export class SubagentDashboardState {
   }
 
   private applyDetailScrollKey(data: string): boolean {
+    const pageStep = Math.max(1, this.detailViewportRows - 1);
     if (matchesKey(data, "up") || data === "k") {
       this.scrollDetailTo(this.detailScroll - 1, false);
       return true;
@@ -270,11 +273,11 @@ export class SubagentDashboardState {
       return true;
     }
     if (matchesKey(data, "pageUp")) {
-      this.scrollDetailTo(this.detailScroll - 8, false);
+      this.scrollDetailTo(this.detailScroll - pageStep, false);
       return true;
     }
     if (matchesKey(data, "pageDown")) {
-      this.scrollDetailTo(this.detailScroll + 8, true);
+      this.scrollDetailTo(this.detailScroll + pageStep, true);
       return true;
     }
     if (matchesKey(data, "home") || data === "g") {

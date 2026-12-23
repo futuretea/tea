@@ -1,9 +1,6 @@
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import type { SubagentCapability } from "./config-schema.js";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "./guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets, scanHighConfidenceSecrets } from "./guardrails.js";
-
-const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
-const UNSAFE_MULTILINE_TERMINAL_CHARS_RE = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
 
 export const MAX_SUBAGENT_STORED_STEPS = 20;
 export const MAX_SUBAGENT_HISTORY_ENTRIES = 12;
@@ -104,19 +101,11 @@ export function mergeSubagentUsages(usages: ReadonlyArray<SubagentUsageTotals | 
 }
 
 export function sanitizeSubagentDisplayText(raw: string): string {
-  return stripTerminalSequences(raw)
-    .replace(/\r\n|\r|\n|\t/g, " ")
-    .replace(UNSAFE_TERMINAL_CHARS_RE, "")
-    .replace(/\s{2,}/g, " ")
-    .trim();
+  return sanitizeTerminalInlineText(raw);
 }
 
 export function sanitizeRedactedMultilineText(raw: string): string {
-  const cleaned = stripTerminalSequences(raw)
-    .replace(/\r\n?/g, "\n")
-    .replace(/\t/g, " ")
-    .replace(UNSAFE_MULTILINE_TERMINAL_CHARS_RE, "");
-  return redactHighConfidenceSecrets(cleaned).text;
+  return redactHighConfidenceSecrets(sanitizeTerminalMultilineText(raw, { tabReplacement: " " })).text;
 }
 
 export function clipRedactedPreview(raw: string, maxChars = 80): string {

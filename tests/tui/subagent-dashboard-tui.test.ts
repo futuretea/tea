@@ -1379,4 +1379,93 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     scopedA.dispose();
     scopedB.dispose();
   });
+
+  it("scales detail viewport with terminal height, adapts PageDown step, and preserves Esc on 60-col panes", () => {
+    const summaryLines = Array.from({ length: 100 }, (_, i) => `summary-line-${i + 1}`).join("\n");
+    const data: SubagentDashboardData = {
+      running: [],
+      history: [
+        {
+          id: "run-1",
+          role: "explorer",
+          capability: "readonly",
+          cwd: "/repo",
+          prompt: "inspect architecture",
+          status: "done",
+          summary: summaryLines,
+          turnsUsed: 2,
+          durationMs: 1200,
+          toolCalls: 3,
+          usage: createEmptySubagentUsage(),
+          steps: [],
+          mutated: false,
+          resumedCount: 0,
+          completedAt: Date.now() - 1000,
+          messages: [{ role: "user", content: "inspect architecture" }],
+        },
+      ],
+      agents: [
+        {
+          name: "default",
+          isDefault: true,
+          capability: "readonly",
+          modelLabel: "openai/gpt-5",
+          effortLabel: "medium",
+          effortPolicy: "config",
+          description: "default",
+        },
+      ],
+      settings: {
+        defaultModelLabel: "openai/gpt-5",
+        defaultEffortLabel: "medium",
+        sessionOverrideCount: 1,
+        defaultTimeoutSec: 3600,
+      },
+    };
+
+    const state = new SubagentDashboardState(data, "run-1");
+    const tall = renderSubagentDashboard(state, 80, ANSI_THEME, () => Date.now(), { terminalRows: 56 });
+    const short = renderSubagentDashboard(state, 80, ANSI_THEME, () => Date.now(), { terminalRows: 14 });
+    expect(tall.length).toBeGreaterThan(28);
+    expect(short.length).toBeLessThanOrEqual(12);
+
+    // Dynamic PageDown steps by tall detail viewport rather than hardcoded 8
+    renderSubagentDashboard(state, 80, ANSI_THEME, () => Date.now(), { terminalRows: 56 });
+    state.handleInput("g");
+    expect(state.snapshot.detailScroll).toBe(0);
+    state.handleInput("\x1b[6~"); // PageDown
+    expect(state.snapshot.detailScroll).toBeGreaterThan(20);
+
+    // Narrow 60-col detail and agents tabs preserve Esc
+    const narrowDetail = renderSubagentDashboard(state, 60, ANSI_THEME, () => Date.now(), { terminalRows: 24 });
+    expect(narrowDetail.every((l) => measureVisibleWidth(l) <= 60)).toBe(true);
+    expect(stripAnsi(narrowDetail.at(-2) ?? "")).toContain("Esc back");
+
+    state.handleInput("\x1b"); // list
+    state.handleInput("2"); // agents tab
+    const narrowAgents = renderSubagentDashboard(state, 60, ANSI_THEME, () => Date.now(), { terminalRows: 24 });
+    expect(narrowAgents.every((l) => measureVisibleWidth(l) <= 60)).toBe(true);
+    expect(stripAnsi(narrowAgents.at(-2) ?? "")).toContain("Esc close");
+
+    // Non-positive terminalRows falls back to default 5 agents; short 12-row terminal stays bounded
+    const manyAgentsData: SubagentDashboardData = {
+      ...data,
+      agents: Array.from({ length: 10 }, (_, i) => ({
+        name: `role-${i + 1}`,
+        isDefault: false,
+        capability: "readonly",
+        modelLabel: "openai/gpt-5",
+        effortLabel: "medium",
+        effortPolicy: "config",
+        description: `Agent description ${i + 1}`,
+      })),
+    };
+    const manyState = new SubagentDashboardState(manyAgentsData);
+    manyState.handleInput("2"); // agents tab
+    const defaultAgents = renderSubagentDashboard(manyState, 80, ANSI_THEME, () => Date.now());
+    const zeroRowAgents = renderSubagentDashboard(manyState, 80, ANSI_THEME, () => Date.now(), { terminalRows: 0 });
+    expect(zeroRowAgents).toEqual(defaultAgents);
+    const short12Agents = renderSubagentDashboard(manyState, 80, ANSI_THEME, () => Date.now(), { terminalRows: 12 });
+    expect(short12Agents.length).toBeLessThanOrEqual(10);
+  });
 });

@@ -2,14 +2,19 @@ import { sanitizeAskUserText } from "../ask-user/schema.js";
 import { alignRow } from "../subagent/subagent-render-helpers.js";
 import {
   type ActionHintItem,
-  formatActionHintItems,
+  renderFittedActionHints,
   renderPanelBottomRule,
   renderPanelDivider,
+  resolveAdaptivePanelViewport,
 } from "./action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 import type { GroupedModelPickerState, ModelPickerRow } from "./model-picker-state.js";
 
 const MAX_PICKER_ROWS = 12;
+
+export interface ModelPickerRenderOptions {
+  readonly terminalRows?: number;
+}
 
 function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
@@ -94,10 +99,20 @@ export function renderGroupedModelPicker(
   state: GroupedModelPickerState,
   width: number,
   theme: FooterThemeAdapter,
+  options?: ModelPickerRenderOptions,
 ): string[] {
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth === 0) return [];
   const snap = state.snapshot;
+  const maxPickerRows = resolveAdaptivePanelViewport({
+    terminalRows: options?.terminalRows,
+    chromeRows: 6,
+    ratio: 0.65,
+    minRows: 5,
+    maxRows: 28,
+    defaultRows: MAX_PICKER_ROWS,
+  });
+  state.setPageStep(Math.max(1, maxPickerRows - 2));
   const countTag =
     snap.query.trim().length > 0 ? ` (${snap.matchingModels}/${snap.totalModels})` : ` (${snap.totalModels})`;
   const safeQuery = sanitizeAskUserText(snap.query);
@@ -114,7 +129,7 @@ export function renderGroupedModelPicker(
   if (snap.rows.length === 0) {
     lines.push(clamp(`  ${theme.fg("muted", "No matching models.")}`, safeWidth));
   } else {
-    const win = computePickerWindow(snap.rows, snap.selectedRowIndex, MAX_PICKER_ROWS);
+    const win = computePickerWindow(snap.rows, snap.selectedRowIndex, maxPickerRows);
     if (win.start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, safeWidth));
     for (let i = win.start; i < win.end; i += 1) {
       lines.push(
@@ -134,13 +149,13 @@ export function renderGroupedModelPicker(
   }
 
   const hints: ActionHintItem[] = [
-    { key: "↑↓", label: "move" },
-    { key: "Tab", label: "group" },
-    ...(snap.canRefresh ? [{ key: "Ctrl+R", label: "refresh" }] : []),
-    ...(snap.query.length > 0 ? [{ key: "Ctrl+U", label: "clear" }] : []),
-    { key: "Enter", label: "select" },
-    { key: "Esc", label: "cancel" },
+    { key: "↑↓", label: "move", priority: "optional" },
+    { key: "Tab", label: "group", priority: "secondary" },
+    ...(snap.canRefresh ? [{ key: "Ctrl+R", label: "refresh", priority: "secondary" as const }] : []),
+    ...(snap.query.length > 0 ? [{ key: "Ctrl+U", label: "clear", priority: "optional" as const }] : []),
+    { key: "Enter", label: "select", priority: "primary" },
+    { key: "Esc", label: "cancel", priority: "primary" },
   ];
-  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, safeWidth), renderPanelBottomRule(safeWidth, theme));
+  lines.push("", renderFittedActionHints(hints, safeWidth, theme), renderPanelBottomRule(safeWidth, theme));
   return lines;
 }

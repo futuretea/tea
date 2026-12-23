@@ -1,7 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
 import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
-import { renderPanelBottomRule, renderPanelDivider } from "../../core/tui/action-hint.js";
+import { renderPanelBottomRule, renderPanelDivider, resolvePositiveTerminalRows } from "../../core/tui/action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
 import type { DiscoveredWorkflow } from "../../core/workflow/catalog.js";
 import {
@@ -122,7 +122,9 @@ export class WorkflowDashboardOverlay {
   private readonly previewCache = new Map<string, string>();
   private lastRunMaxScroll = 0;
   private lastRunTotalLines = 0;
+  private lastRunBodyHeight = 8;
   private lastPreviewMaxScroll = 0;
+  private lastPreviewBodyHeight = 6;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private lastLiveFingerprint = "";
   private runLinesCache: { run: WorkflowRunSnapshot | null; width: number; theme: FooterThemeAdapter; lines: string[] } | null = null;
@@ -288,10 +290,11 @@ export class WorkflowDashboardOverlay {
   }
 
   private handleRunScrollKey(data: string): boolean {
+    const pageStep = Math.max(1, this.lastRunBodyHeight - 1);
     if (matchesKey(data, "up") || data === "k") { this.scrollRunBy(-1); return true; }
     if (matchesKey(data, "down") || data === "j") { this.scrollRunBy(1); return true; }
-    if (matchesKey(data, "pageUp")) { this.scrollRunBy(-6); return true; }
-    if (matchesKey(data, "pageDown")) { this.scrollRunBy(6); return true; }
+    if (matchesKey(data, "pageUp")) { this.scrollRunBy(-pageStep); return true; }
+    if (matchesKey(data, "pageDown")) { this.scrollRunBy(pageStep); return true; }
     if (matchesKey(data, "home") || data === "g") { this.runScroll = 0; return true; }
     if (matchesKey(data, "end") || data === "G") { this.runScroll = this.lastRunMaxScroll; return true; }
     return false;
@@ -313,8 +316,9 @@ export class WorkflowDashboardOverlay {
   }
 
   private handleCatalogScrollKey(data: string): boolean {
-    if (matchesKey(data, "pageUp") || data === "[") { this.scrollPreviewBy(-4); return true; }
-    if (matchesKey(data, "pageDown") || data === "]") { this.scrollPreviewBy(4); return true; }
+    const pageStep = Math.max(1, this.lastPreviewBodyHeight - 1);
+    if (matchesKey(data, "pageUp") || data === "[") { this.scrollPreviewBy(-pageStep); return true; }
+    if (matchesKey(data, "pageDown") || data === "]") { this.scrollPreviewBy(pageStep); return true; }
     if (matchesKey(data, "home") || data === "g") { this.previewScroll = 0; return true; }
     if (matchesKey(data, "end") || data === "G") { this.previewScroll = this.lastPreviewMaxScroll; return true; }
     return false;
@@ -388,6 +392,7 @@ export class WorkflowDashboardOverlay {
 
   private renderBodyLines(innerWidth: number, bodyHeight: number): string[] {
     if (this.tab === "run") {
+      this.lastRunBodyHeight = Math.max(1, bodyHeight);
       const all = this.getRunTabLines(innerWidth);
       this.lastRunTotalLines = all.length;
       this.lastRunMaxScroll = Math.max(0, all.length - bodyHeight);
@@ -405,6 +410,7 @@ export class WorkflowDashboardOverlay {
     });
     const rule = this.theme.fg("borderMuted", "─".repeat(innerWidth));
     const previewBudget = Math.max(1, bodyHeight - listLines.length - 1);
+    this.lastPreviewBodyHeight = Math.max(1, previewBudget - 1);
     const preview = renderWorkflowPreviewLines({
       previewText: this.previewText,
       preSplitLines: this.getPreSplitPreviewLines(),
@@ -429,7 +435,7 @@ export class WorkflowDashboardOverlay {
     const innerWidth = Math.max(1, Math.floor(width));
     const clamp = (line: string) => this.clampRow(line, innerWidth);
     const { dialogHeight, compactChrome, bodyHeight } = resolveWorkflowDialogLayout(
-      this.tui.terminal?.rows ?? process.stdout.rows,
+      resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows),
     );
 
     const body = bodyHeight > 0 ? this.renderBodyLines(innerWidth, bodyHeight).map(clamp) : [];

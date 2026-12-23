@@ -8,9 +8,12 @@ import {
 } from "../subagent-activity.js";
 import {
   type ActionHintItem,
-  formatActionHintItems,
+  computeBoundedListWindow,
+  renderFittedActionHints,
   renderPanelBottomRule,
   renderPanelDivider,
+  resolveAdaptivePanelViewport,
+  resolvePositiveTerminalRows,
 } from "../tui/action-hint.js";
 import {
   type FooterThemeAdapter,
@@ -34,6 +37,10 @@ import {
 const MAX_LIST_ROWS = 8;
 const MAX_DETAIL_VIEWPORT_ROWS = 14;
 const STATUS_BADGE_WIDTH = 7;
+
+export interface SubagentDashboardRenderOptions {
+  readonly terminalRows?: number;
+}
 
 function formatStatusInline(status: string, theme: FooterThemeAdapter, padWidth = 0): string {
   if (status === "running") {
@@ -61,12 +68,6 @@ function renderTabBar(active: SubagentDashboardTab, runningCount: number, histor
     t.id === active ? theme.bold(theme.fg("accent", `[${t.label}]`)) : theme.fg("dim", t.label),
   );
   return clamp(`  ${rendered.join("  ")}`, width);
-}
-
-function computeWindow(total: number, cursor: number, maxVisible: number): { start: number; end: number } {
-  if (total <= maxVisible) return { start: 0, end: total };
-  const start = Math.max(0, Math.min(cursor - Math.floor(maxVisible / 2), total - maxVisible));
-  return { start, end: Math.min(total, start + maxVisible) };
 }
 
 function renderRunRow(row: SubagentDashboardRunRow, focused: boolean, width: number, theme: FooterThemeAdapter, nowMs: number): string {
@@ -101,7 +102,13 @@ function renderRunRow(row: SubagentDashboardRunRow, focused: boolean, width: num
   return clamp(alignRow(left, theme.fg("dim", rightParts.join(" · ")), width), width);
 }
 
-function renderRunsTab(state: SubagentDashboardState, width: number, theme: FooterThemeAdapter, nowMs: number): string[] {
+function renderRunsTab(
+  state: SubagentDashboardState,
+  width: number,
+  theme: FooterThemeAdapter,
+  nowMs: number,
+  terminalRows?: number,
+): string[] {
   const snap = state.snapshot;
   const rows = snap.runRows;
   if (rows.length === 0) {
@@ -110,7 +117,15 @@ function renderRunsTab(state: SubagentDashboardState, width: number, theme: Foot
       clamp(`  ${theme.fg("dim", "Use /agents @<role> <prompt> or press Tab to switch to Agents.")}`, width),
     ];
   }
-  const win = computeWindow(rows.length, snap.runIndex, MAX_LIST_ROWS);
+  const maxListRows = resolveAdaptivePanelViewport({
+    terminalRows,
+    chromeRows: 6,
+    ratio: 0.5,
+    minRows: 4,
+    maxRows: 18,
+    defaultRows: MAX_LIST_ROWS,
+  });
+  const win = computeBoundedListWindow(rows.length, snap.runIndex, maxListRows);
   const out: string[] = [];
   if (win.start > 0) out.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, width));
   for (let i = win.start; i < win.end; i += 1) {
@@ -132,10 +147,29 @@ function renderAgentRow(agent: DashboardAgentItem, focused: boolean, width: numb
   return lines;
 }
 
-function renderAgentsTab(state: SubagentDashboardState, width: number, theme: FooterThemeAdapter): string[] {
+function renderAgentsTab(
+  state: SubagentDashboardState,
+  width: number,
+  theme: FooterThemeAdapter,
+  terminalRows?: number,
+): string[] {
   const { agents } = state.snapshot.data;
   if (agents.length === 0) return [clamp(`  ${theme.fg("muted", "No agent roles available.")}`, width)];
-  const win = computeWindow(agents.length, state.snapshot.agentIndex, 5);
+  const hasTerminalRows = resolvePositiveTerminalRows(terminalRows) !== undefined;
+  let maxAgentRows = 5;
+  if (hasTerminalRows) {
+    const lineBudget = resolveAdaptivePanelViewport({
+      terminalRows,
+      chromeRows: 6,
+      ratio: 0.5,
+      minRows: 2,
+      maxRows: 18,
+      defaultRows: MAX_LIST_ROWS,
+    });
+    const slots = agents.length * 2 <= lineBudget ? agents.length : Math.max(1, Math.floor(Math.max(2, lineBudget - 2) / 2));
+    maxAgentRows = slots;
+  }
+  const win = computeBoundedListWindow(agents.length, state.snapshot.agentIndex, maxAgentRows);
   const out: string[] = [];
   if (win.start > 0) out.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, width));
   for (let i = win.start; i < win.end; i += 1) {
@@ -276,36 +310,51 @@ function buildDetailBodyLines(row: SubagentDashboardRunRow, bodyWidth: number, t
   return out;
 }
 
-function renderDetailView(state: SubagentDashboardState, width: number, theme: FooterThemeAdapter, nowMs: number): string[] {
+function renderDetailView(
+  state: SubagentDashboardState,
+  width: number,
+  theme: FooterThemeAdapter,
+  nowMs: number,
+  terminalRows?: number,
+): string[] {
   const row = state.snapshot.selectedRun;
-  if (!row) return renderRunsTab(state, width, theme, nowMs);
+  if (!row) return renderRunsTab(state, width, theme, nowMs, terminalRows);
   const bodyWidth = Math.max(12, width - 4);
+  const pinnedHeader = buildPinnedDetailHeader(row, width, theme, nowMs);
+  const viewportRows = resolveAdaptivePanelViewport({
+    terminalRows,
+    chromeRows: pinnedHeader.length + 5,
+    ratio: 0.72,
+    minRows: 4,
+    maxRows: 48,
+    defaultRows: MAX_DETAIL_VIEWPORT_ROWS,
+  });
   const allLines = state.getDetailBodyLines(row, bodyWidth, theme, () => buildDetailBodyLines(row, bodyWidth, theme));
-  const maxScroll = Math.max(0, allLines.length - MAX_DETAIL_VIEWPORT_ROWS);
-  state.setDetailMaxScroll(maxScroll);
+  const maxScroll = Math.max(0, allLines.length - viewportRows);
+  state.setDetailMaxScroll(maxScroll, viewportRows);
   const start = state.snapshot.detailScroll;
-  const visible = allLines.slice(start, start + MAX_DETAIL_VIEWPORT_ROWS);
+  const visible = allLines.slice(start, start + viewportRows);
 
   const rangeTag =
-    allLines.length > MAX_DETAIL_VIEWPORT_ROWS
-      ? ` (${start + 1}-${Math.min(allLines.length, start + MAX_DETAIL_VIEWPORT_ROWS)}/${allLines.length})`
+    allLines.length > viewportRows
+      ? ` (${start + 1}-${Math.min(allLines.length, start + viewportRows)}/${allLines.length})`
       : "";
   const liveTag = row.kind === "running" && state.snapshot.followTail ? " · LIVE" : "";
   const lines: string[] = [
     renderPanelDivider(`Subagent #${row.item.id} · @${row.item.role}${rangeTag}${liveTag}`, width, theme),
-    ...buildPinnedDetailHeader(row, width, theme, nowMs),
+    ...pinnedHeader,
     "",
   ];
   for (const line of visible) lines.push(clamp(`  ${line}`, width));
 
   const hints: ActionHintItem[] = [
-    { key: "↑↓/PgUp/PgDn", label: "scroll" },
-    { key: "g/End", label: "top/tail" },
-    ...(row.kind === "history" && row.item.messages.length > 0 ? [{ key: "r", label: "resume" }] : []),
-    ...(row.kind === "running" && row.item.stoppable !== false ? [{ key: "x", label: "stop" }] : []),
-    { key: "Esc", label: "back" },
+    { key: "↑↓/PgUp/PgDn", compactKey: "↑↓", label: "scroll", priority: "optional" },
+    { key: "g/End", label: "top/tail", priority: "optional" },
+    ...(row.kind === "history" && row.item.messages.length > 0 ? [{ key: "r", label: "resume", priority: "primary" as const }] : []),
+    ...(row.kind === "running" && row.item.stoppable !== false ? [{ key: "x", label: "stop", priority: "primary" as const }] : []),
+    { key: "Esc", label: "back", priority: "primary" },
   ];
-  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, width), renderPanelBottomRule(width, theme));
+  lines.push("", renderFittedActionHints(hints, width, theme), renderPanelBottomRule(width, theme));
   return lines;
 }
 
@@ -314,30 +363,30 @@ function buildListFooterHints(state: SubagentDashboardState): ActionHintItem[] {
   if (snap.tab === "runs") {
     const sel = snap.selectedRun;
     return [
-      { key: "↑↓", label: "move" },
-      ...(sel ? [{ key: "Enter", label: "inspect" }] : []),
-      ...(sel?.kind === "history" && sel.item.messages.length > 0 ? [{ key: "r", label: "resume" }] : []),
-      ...(sel?.kind === "running" && sel.item.stoppable !== false ? [{ key: "x", label: "stop" }] : []),
-      { key: "Tab", label: "switch" },
-      { key: "Esc", label: "close" },
+      { key: "↑↓", label: "move", priority: "optional" },
+      ...(sel ? [{ key: "Enter", label: "inspect", priority: "primary" as const }] : []),
+      ...(sel?.kind === "history" && sel.item.messages.length > 0 ? [{ key: "r", label: "resume", priority: "secondary" as const }] : []),
+      ...(sel?.kind === "running" && sel.item.stoppable !== false ? [{ key: "x", label: "stop", priority: "primary" as const }] : []),
+      { key: "Tab", label: "switch", priority: "secondary" },
+      { key: "Esc", label: "close", priority: "primary" },
     ];
   }
   if (snap.tab === "agents") {
     return [
-      { key: "↑↓", label: "move" },
-      { key: "Enter", label: "launch" },
-      { key: "e", label: "effort" },
-      { key: "m", label: "model" },
-      { key: "Tab", label: "switch" },
-      { key: "Esc", label: "close" },
+      { key: "↑↓", label: "move", priority: "optional" },
+      { key: "Enter", label: "launch", priority: "primary" },
+      { key: "e", label: "effort", priority: "secondary" },
+      { key: "m", label: "model", priority: "secondary" },
+      { key: "Tab", label: "switch", priority: "secondary" },
+      { key: "Esc", label: "close", priority: "primary" },
     ];
   }
   return [
-    { key: "e", label: "effort" },
-    { key: "m", label: "model" },
-    ...(snap.data.settings.sessionOverrideCount > 0 ? [{ key: "c", label: "clear overrides" }] : []),
-    { key: "Tab", label: "switch" },
-    { key: "Esc", label: "close" },
+    { key: "e", label: "effort", priority: "secondary" },
+    { key: "m", label: "model", priority: "secondary" },
+    ...(snap.data.settings.sessionOverrideCount > 0 ? [{ key: "c", label: "clear overrides", priority: "secondary" as const }] : []),
+    { key: "Tab", label: "switch", priority: "secondary" },
+    { key: "Esc", label: "close", priority: "primary" },
   ];
 }
 
@@ -346,18 +395,19 @@ export function renderSubagentDashboard(
   width: number,
   theme: FooterThemeAdapter,
   now: () => number = () => Date.now(),
+  options?: SubagentDashboardRenderOptions,
 ): string[] {
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth === 0) return [];
   const nowMs = now();
   const snap = state.snapshot;
-  if (snap.view === "detail") return renderDetailView(state, safeWidth, theme, nowMs);
+  if (snap.view === "detail") return renderDetailView(state, safeWidth, theme, nowMs, options?.terminalRows);
 
   const body =
     snap.tab === "runs"
-      ? renderRunsTab(state, safeWidth, theme, nowMs)
+      ? renderRunsTab(state, safeWidth, theme, nowMs, options?.terminalRows)
       : snap.tab === "agents"
-        ? renderAgentsTab(state, safeWidth, theme)
+        ? renderAgentsTab(state, safeWidth, theme, options?.terminalRows)
         : renderSettingsTab(state, safeWidth, theme);
 
   return [
@@ -366,7 +416,7 @@ export function renderSubagentDashboard(
     "",
     ...body,
     "",
-    clamp(`  ${formatActionHintItems(buildListFooterHints(state), theme)}`, safeWidth),
+    renderFittedActionHints(buildListFooterHints(state), safeWidth, theme),
     renderPanelBottomRule(safeWidth, theme),
   ];
 }

@@ -1,4 +1,5 @@
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
+import { sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
 import { measureVisibleWidth, stripAnsi, truncateAnsiToWidth } from "../tui-footer.js";
 import { renderUserBannerLines, wrapPlainLineToWidth } from "./turn-telemetry.js";
 
@@ -11,10 +12,6 @@ export const DEFAULT_INPUT_FULL_MAX_LINES = 20;
 const MIN_COPY_BADGE_CARD_WIDTH = 28;
 const PATH_HEADER_TOOLS = new Set(["read", "edit", "write", "ls"]);
 const HEADER_ONLY_INPUT_TOOLS = new Set(["read", "grep", "find", "ls"]);
-
-// Strip OSC/DCS/APC/PM/SOS, CSI, ESC sequences, C0/C1 controls (except \n), and bidi overrides.
-const ESC_SEQ_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][\s\S]*?\x1b\\|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
-const CTRL_AND_BIDI_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 export interface CodeBlockTheme {
   fg(color: string, text: string): string;
@@ -55,11 +52,11 @@ export interface ToolCardResultInput {
 }
 
 export function sanitizeCopyText(raw: string): string {
-  return raw.replace(/\r\n?/g, "\n").replace(ESC_SEQ_RE, "").replace(CTRL_AND_BIDI_RE, "");
+  return sanitizeTerminalMultilineText(raw);
 }
 
 export function sanitizeCardText(raw: string): string {
-  return sanitizeCopyText(raw).replace(/\t/g, "  ");
+  return sanitizeTerminalMultilineText(raw, { tabReplacement: "  " });
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

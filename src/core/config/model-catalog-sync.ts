@@ -1,4 +1,5 @@
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../config-schema.js";
+import { hasUnsafeTerminalChars, sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../guardrails.js";
 
 export {
@@ -15,9 +16,6 @@ const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
 const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_MAX_TOKENS = 32_768;
 
-const ANSI_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[@-~]/g;
-const CONTROL_AND_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
-const CONTROL_AND_BIDI_TEST_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 const SENSITIVE_HEADER_RE = /(?:^|-)(?:auth|authorization|token|key|secret|cookie|credential)(?:$|-)/i;
 
 const PROVIDER_DEFAULT_USER_AGENTS: Readonly<Record<string, string>> = {
@@ -56,17 +54,6 @@ function parsePositiveInt(value: unknown): number | undefined {
   return Math.floor(value);
 }
 
-function stripControlAndAnsi(value: string): string {
-  return value
-    .replace(ANSI_ESCAPE_RE, "")
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(CONTROL_AND_BIDI_RE, "");
-}
-
-function hasUnsafeTerminalChars(value: string): boolean {
-  return value.includes("\x1b") || CONTROL_AND_BIDI_TEST_RE.test(value);
-}
-
 function collectSecretTokens(apiKey?: string, headers?: Readonly<Record<string, string>>): string[] {
   const tokens = new Set<string>();
   const add = (val: string | undefined): void => {
@@ -83,7 +70,7 @@ function collectSecretTokens(apiKey?: string, headers?: Readonly<Record<string, 
 }
 
 function sanitizeErrorSnippet(raw: string, secrets: readonly string[] = []): string {
-  let cleaned = stripControlAndAnsi(raw).replace(/\s+/g, " ").trim();
+  let cleaned = sanitizeTerminalInlineText(raw);
   for (const secret of secrets) {
     cleaned = cleaned.split(secret).join("[REDACTED]");
   }
@@ -341,7 +328,7 @@ function resolveRemoteName(entry: RemoteModelEntry): string {
   for (const key of ["display_name", "name"] as const) {
     const val = entry.raw[key];
     if (typeof val === "string") {
-      const clean = stripControlAndAnsi(val).replace(/\s+/g, " ").trim();
+      const clean = sanitizeTerminalInlineText(val);
       if (clean) return clean;
     }
   }

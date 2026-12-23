@@ -6,6 +6,7 @@ import { exportPlanArtifactAtomic } from "../../core/config/plan-store.js";
 import { findProtectedPathHitForFile, formatProtectedPathBlockReason } from "../../core/protected-paths.js";
 import { evaluateWorkflowStateGuard } from "../../core/workflow/run-guard.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
+import { resolvePositiveTerminalRows } from "../../core/tui/action-hint.js";
 import {
   type PlanPanelAction,
   type PlanPanelInput,
@@ -18,13 +19,6 @@ import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch
 export interface PlanPanelTui {
   requestRender(): void;
   readonly terminal?: { readonly rows?: number };
-}
-
-function resolvePositiveRows(...candidates: ReadonlyArray<number | undefined>): number | undefined {
-  for (const value of candidates) {
-    if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.floor(value);
-  }
-  return undefined;
 }
 
 export class TeaPlanReviewPanel {
@@ -66,7 +60,7 @@ export class TeaPlanReviewPanel {
   }
 
   render(width: number): string[] {
-    const terminalRows = resolvePositiveRows(this.tui.terminal?.rows, process.stdout.rows);
+    const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
     return renderPlanReviewPanel(this.state, width, this.theme, { terminalRows });
   }
 

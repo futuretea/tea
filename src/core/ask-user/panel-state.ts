@@ -1,4 +1,5 @@
 import { matchesKey } from "@earendil-works/pi-tui";
+import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
 import type { AskUserAnswer, AskUserPanelOutcome } from "./format.js";
 import {
   ASK_USER_MAX_TEXT_LENGTH,
@@ -23,16 +24,15 @@ export interface AskUserPanelStepSnapshot {
   readonly finished: AskUserPanelOutcome | null;
 }
 
-const TERMINAL_ESCAPE_SEQ_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[@-~]/g;
-const UNSAFE_INSERT_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
-
 function extractInsertableText(data: string): string | null {
   const hasPasteMarker = data.includes(BRACKETED_PASTE_START) || data.includes(BRACKETED_PASTE_END);
   if (!hasPasteMarker && data.startsWith("\x1b")) return null;
-  const normalized = data
-    .replace(TERMINAL_ESCAPE_SEQ_RE, "")
-    .replace(/\r\n|\r|\n/g, " ")
-    .replace(UNSAFE_INSERT_CHARS_RE, "");
+  const normalized = sanitizeTerminalInlineText(data, {
+    newlineReplacement: " ",
+    tabReplacement: "",
+    collapseWhitespace: false,
+    trim: false,
+  });
   return normalized.length > 0 ? normalized : null;
 }
 

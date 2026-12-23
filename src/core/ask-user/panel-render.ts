@@ -1,7 +1,7 @@
 import { CURSOR_MARKER, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
   type ActionHintItem,
-  formatActionHintItems,
+  renderFittedActionHints,
   renderPanelBottomRule,
   renderPanelDivider,
 } from "../tui/action-hint.js";
@@ -222,28 +222,32 @@ function buildFooterItems(state: AskUserPanelState): ActionHintItem[] {
   const q = state.currentQuestion;
   const action = state.isLastUnansweredStep() ? "submit" : "next";
   const switchItem: ActionHintItem[] =
-    state.request.questions.length > 1 ? [{ key: "Tab", label: "switch" }] : [];
+    state.request.questions.length > 1 ? [{ key: "Tab", label: "switch", priority: "secondary" }] : [];
   if (snap.mode === "text") {
-    return [{ key: "Enter", label: action }, ...switchItem, { key: "Esc", label: "back" }];
+    return [
+      { key: "Enter", label: action, priority: "primary" },
+      ...switchItem,
+      { key: "Esc", label: "back", priority: "primary" },
+    ];
   }
   if (q.selectionMode === "multiple") {
     return [
-      { key: "↑↓", label: "move" },
-      { key: "Space", label: "toggle" },
-      { key: "o", label: "other" },
-      { key: "Enter", label: action },
+      { key: "↑↓", label: "move", priority: "optional" },
+      { key: "Space", label: "toggle", priority: "primary" },
+      { key: "o", label: "other", priority: "secondary" },
+      { key: "Enter", label: action, priority: "primary" },
       ...switchItem,
-      { key: "Esc", label: "cancel" },
+      { key: "Esc", label: "cancel", priority: "primary" },
     ];
   }
   const maxKey = q.options.length + 1;
   return [
-    { key: "↑↓", label: "move" },
-    { key: `1-${maxKey}`, label: "select" },
-    { key: "o", label: "other" },
-    { key: "Enter", label: action },
+    { key: "↑↓", label: "move", priority: "optional" },
+    { key: `1-${maxKey}`, label: "select", priority: "optional" },
+    { key: "o", label: "other", priority: "secondary" },
+    { key: "Enter", label: action, priority: "primary" },
     ...switchItem,
-    { key: "Esc", label: "cancel" },
+    { key: "Esc", label: "cancel", priority: "primary" },
   ];
 }
 
@@ -263,15 +267,13 @@ export function renderAskUserPanel(
       "",
       clamp(`  ${theme.fg("muted", "Your unsent answers will be discarded.")}`, safeWidth),
       "",
-      clamp(
-        `  ${formatActionHintItems(
-          [
-            { key: "Enter", label: "cancel" },
-            { key: "Esc", label: "keep answering" },
-          ],
-          theme,
-        )}`,
+      renderFittedActionHints(
+        [
+          { key: "Enter", label: "cancel", priority: "primary" },
+          { key: "Esc", label: "keep answering", priority: "primary" },
+        ],
         safeWidth,
+        theme,
       ),
       renderPanelBottomRule(safeWidth, theme),
     ];
@@ -321,7 +323,7 @@ export function renderAskUserPanel(
   }
 
   lines.push("");
-  lines.push(clamp(`  ${formatActionHintItems(buildFooterItems(state), theme)}`, safeWidth));
+  lines.push(renderFittedActionHints(buildFooterItems(state), safeWidth, theme));
   lines.push(renderPanelBottomRule(safeWidth, theme));
   return lines;
 }

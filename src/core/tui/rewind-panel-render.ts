@@ -1,10 +1,20 @@
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
-import { formatActionHintItems, renderPanelBottomRule, renderPanelDivider } from "./action-hint.js";
+import {
+  computeBoundedListWindow,
+  renderFittedActionHints,
+  renderPanelBottomRule,
+  renderPanelDivider,
+  resolveAdaptivePanelViewport,
+} from "./action-hint.js";
 import type { RewindCandidate } from "./rewind-checkpoint-index.js";
 import type { RewindActionOption, RewindPanelState } from "./rewind-panel-state.js";
 
 const MAX_VISIBLE_CHECKPOINTS = 8;
+
+export interface RewindPanelRenderOptions {
+  readonly terminalRows?: number;
+}
 
 function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
@@ -23,13 +33,6 @@ function formatDiffBadge(candidate: RewindCandidate, theme: FooterThemeAdapter):
   if (stats.filesChanged === 0) return theme.fg("dim", "no code changes");
   const files = stats.filesChanged === 1 ? "1 file" : `${stats.filesChanged} files`;
   return `${theme.fg("success", `+${stats.insertions}`)} ${theme.fg("error", `-${stats.deletions}`)} ${theme.fg("dim", `· ${files}`)}`;
-}
-
-function computeWindow(total: number, cursor: number, maxVisible: number): { start: number; end: number } {
-  if (total <= maxVisible) return { start: 0, end: total };
-  const half = Math.floor(maxVisible / 2);
-  const start = Math.max(0, Math.min(cursor - half, total - maxVisible));
-  return { start, end: Math.min(total, start + maxVisible) };
 }
 
 function renderCheckpointRow(
@@ -59,7 +62,12 @@ function renderCheckpointRow(
   return clamp(`${prefix}${styled}${pad}${badge}`, width);
 }
 
-function renderCheckpointListPhase(state: RewindPanelState, width: number, theme: FooterThemeAdapter): string[] {
+function renderCheckpointListPhase(
+  state: RewindPanelState,
+  width: number,
+  theme: FooterThemeAdapter,
+  terminalRows?: number,
+): string[] {
   const snap = state.snapshot;
   const lines: string[] = [renderPanelDivider("Rewind · Choose a checkpoint", width, theme, "accent")];
   if (!snap.isGitRepo) {
@@ -70,12 +78,20 @@ function renderCheckpointListPhase(state: RewindPanelState, width: number, theme
   lines.push("");
   if (snap.candidates.length === 0) {
     lines.push(clamp(`  ${theme.fg("muted", "No previous turns in this session yet.")}`, width), "");
-    lines.push(clamp(`  ${formatActionHintItems([{ key: "Esc", label: "close" }], theme)}`, width));
+    lines.push(renderFittedActionHints([{ key: "Esc", label: "close", priority: "primary" }], width, theme));
     lines.push(renderPanelBottomRule(width, theme));
     return lines;
   }
 
-  const win = computeWindow(snap.candidates.length, snap.checkpointIndex, MAX_VISIBLE_CHECKPOINTS);
+  const maxVisible = resolveAdaptivePanelViewport({
+    terminalRows,
+    chromeRows: lines.length + 3,
+    ratio: 0.52,
+    minRows: 4,
+    maxRows: 18,
+    defaultRows: MAX_VISIBLE_CHECKPOINTS,
+  });
+  const win = computeBoundedListWindow(snap.candidates.length, snap.checkpointIndex, maxVisible);
   if (win.start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${win.start} newer above`)}`, width));
   for (let i = win.start; i < win.end; i += 1) {
     lines.push(renderCheckpointRow(snap.candidates[i]!, i, i === snap.checkpointIndex, width, theme));
@@ -87,17 +103,15 @@ function renderCheckpointListPhase(state: RewindPanelState, width: number, theme
   const maxKey = Math.min(9, snap.candidates.length);
   lines.push("");
   lines.push(
-    clamp(
-      `  ${formatActionHintItems(
-        [
-          { key: "↑↓", label: "move" },
-          { key: `1-${maxKey}`, label: "pick" },
-          { key: "Enter", label: "choose" },
-          { key: "Esc", label: "cancel" },
-        ],
-        theme,
-      )}`,
+    renderFittedActionHints(
+      [
+        { key: "↑↓", label: "move", priority: "optional" },
+        { key: `1-${maxKey}`, label: "pick", priority: "secondary" },
+        { key: "Enter", label: "choose", priority: "primary" },
+        { key: "Esc", label: "cancel", priority: "primary" },
+      ],
       width,
+      theme,
     ),
   );
   lines.push(renderPanelBottomRule(width, theme));
@@ -128,10 +142,15 @@ function renderActionRow(
   return out;
 }
 
-function renderActionPhase(state: RewindPanelState, width: number, theme: FooterThemeAdapter): string[] {
+function renderActionPhase(
+  state: RewindPanelState,
+  width: number,
+  theme: FooterThemeAdapter,
+  terminalRows?: number,
+): string[] {
   const snap = state.snapshot;
   const candidate = snap.selectedCandidate;
-  if (!candidate) return renderCheckpointListPhase(state, width, theme);
+  if (!candidate) return renderCheckpointListPhase(state, width, theme, terminalRows);
 
   const lines: string[] = [renderPanelDivider("Rewind · Choose action", width, theme, "accent")];
   const headerPrefix = candidate.kind === "undo" ? "↩ " : candidate.turnNumber ? `#${candidate.turnNumber} ` : "";
@@ -154,29 +173,32 @@ function renderActionPhase(state: RewindPanelState, width: number, theme: Footer
   const enabledCount = snap.actions.filter((a) => a.enabled).length;
   lines.push("");
   lines.push(
-    clamp(
-      `  ${formatActionHintItems(
-        enabledCount > 0
-          ? [
-              ...(enabledCount > 1 ? [{ key: "↑↓", label: "move" }] : []),
-              { key: `1-${snap.actions.length}`, label: "run" },
-              { key: "Enter", label: "confirm" },
-              { key: "Esc", label: "back" },
-            ]
-          : [{ key: "Esc", label: "back" }],
-        theme,
-      )}`,
+    renderFittedActionHints(
+      enabledCount > 0
+        ? [
+            ...(enabledCount > 1 ? [{ key: "↑↓", label: "move", priority: "optional" as const }] : []),
+            { key: `1-${snap.actions.length}`, label: "run", priority: "secondary" },
+            { key: "Enter", label: "confirm", priority: "primary" },
+            { key: "Esc", label: "back", priority: "primary" },
+          ]
+        : [{ key: "Esc", label: "back", priority: "primary" }],
       width,
+      theme,
     ),
   );
   lines.push(renderPanelBottomRule(width, theme));
   return lines;
 }
 
-export function renderRewindPanel(state: RewindPanelState, width: number, theme: FooterThemeAdapter): string[] {
+export function renderRewindPanel(
+  state: RewindPanelState,
+  width: number,
+  theme: FooterThemeAdapter,
+  options?: RewindPanelRenderOptions,
+): string[] {
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth === 0) return [];
   return state.snapshot.phase === "select_checkpoint"
-    ? renderCheckpointListPhase(state, safeWidth, theme)
-    : renderActionPhase(state, safeWidth, theme);
+    ? renderCheckpointListPhase(state, safeWidth, theme, options?.terminalRows)
+    : renderActionPhase(state, safeWidth, theme, options?.terminalRows);
 }

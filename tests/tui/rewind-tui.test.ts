@@ -782,4 +782,26 @@ describe("registerRewindExtension end-to-end command and checkpoint lifecycle", 
     expect(skipMsg).not.toContain("\x1b]");
     expect(skipMsg).not.toMatch(/[\u202a-\u202e]/);
   });
+
+  it("scales rewind checkpoint list with terminal height and preserves Esc on narrow 44-col panes", () => {
+    const candidates: RewindCandidate[] = Array.from({ length: 24 }, (_, i) => ({
+      kind: "turn",
+      id: `u${i + 1}`,
+      userEntryId: `u${i + 1}`,
+      turnNumber: i + 1,
+      displayPrompt: `Checkpoint turn ${i + 1}`,
+      timestamp: Date.now() - i * 60_000,
+    }));
+    const state = new RewindPanelState({ candidates, readonlyActive: false, isGitRepo: true });
+
+    const tallLines = renderRewindPanel(state, 80, ANSI_THEME, { terminalRows: 56 });
+    const shortLines = renderRewindPanel(state, 80, ANSI_THEME, { terminalRows: 14 });
+    expect(tallLines.length).toBeGreaterThan(18);
+    expect(shortLines.length).toBeLessThanOrEqual(12);
+
+    const narrowList = renderRewindPanel(state, 44, ANSI_THEME, { terminalRows: 24 });
+    expect(narrowList.every((l) => measureVisibleWidth(l) <= 44)).toBe(true);
+    expect(narrowList.at(-2) ?? "").toContain("Esc");
+    expect(narrowList.at(-2) ?? "").toContain("cancel");
+  });
 });

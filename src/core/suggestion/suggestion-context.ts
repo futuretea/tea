@@ -1,4 +1,4 @@
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../guardrails.js";
 
 export type PromptSuggestionMode = "main" | "btw";
@@ -15,8 +15,6 @@ const MAX_PATH_CHARS = 48;
 const MAX_CMD_CHARS = 60;
 const MAX_SESSION_STATE_CHARS = 600;
 
-// Strip C0/C1 control characters, DEL, and Unicode bidi override / implicit mark controls.
-const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 const ASCII_TOKEN_RE = /[a-z0-9]{2,}/g;
 const CJK_RUN_RE = /[\u4e00-\u9fff]{2,}/g;
 const READONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -87,7 +85,12 @@ interface NormalizedSkill {
 }
 
 export function sanitizeSuggestionText(raw: string): string {
-  return stripTerminalSequences(raw).replace(UNSAFE_TERMINAL_CHARS_RE, "").trim();
+  return sanitizeTerminalInlineText(raw, {
+    newlineReplacement: "",
+    tabReplacement: "",
+    collapseWhitespace: false,
+    trim: true,
+  });
 }
 
 function sanitizeAndRedactField(raw: string, maxChars: number): string {

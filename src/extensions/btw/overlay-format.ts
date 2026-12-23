@@ -1,16 +1,15 @@
 import { type KeyId, Markdown, type MarkdownTheme, matchesKey, stripTerminalSequences } from "@earendil-works/pi-tui";
 import type { BtwThreadMode } from "../../core/btw/side-session.js";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
 import { measureVisibleWidth } from "../../core/tui-footer.js";
 import { formatTurnHeaderLines } from "../prompt-editor-ext.js";
 import type { TeaTurnTimingData } from "../working-status-ext.js";
 
 const BRACKETED_PASTE_START = "\x1b[200~";
 const BRACKETED_PASTE_END = "\x1b[201~";
-const UNSAFE_BTW_CTRL_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
-const UNSAFE_BTW_MULTILINE_CTRL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
 export function sanitizeBtwMultilineText(text: string): string {
-  return stripTerminalSequences(text).replace(/\r\n?/g, "\n").replace(UNSAFE_BTW_MULTILINE_CTRL_RE, "");
+  return sanitizeTerminalMultilineText(text);
 }
 
 export interface BtwOverlayTheme {
@@ -88,7 +87,12 @@ export function extractInsertableText(data: string): string | null {
   } else if (raw.startsWith("\x1b")) {
     return null;
   }
-  const normalized = raw.replace(/\r\n|\r|\n/g, " ").replace(UNSAFE_BTW_CTRL_RE, "");
+  const normalized = sanitizeTerminalInlineText(raw, {
+    newlineReplacement: " ",
+    tabReplacement: "",
+    collapseWhitespace: false,
+    trim: false,
+  });
   return normalized.length > 0 ? normalized : null;
 }
 

@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { hyperlink, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { sanitizeTerminalInlineText } from "./guard/terminal-sanitize.js";
 import { formatCompactTokens, formatTurnDuration, truncateAnsiToWidth } from "./tui/turn-telemetry.js";
 
 export { formatCompactTokens, truncateAnsiToWidth };
@@ -91,11 +92,10 @@ export function formatFooterCwd(cwd: string, homeDir?: string): string {
   return formatted;
 }
 
-const UNSAFE_FOOTER_CTRL_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 const SGR_TOKEN_RE = /\x1b\[[0-9;]*m/g;
 
 function cleanFooterFragment(text: string): string {
-  return stripTerminalSequences(text).replace(/[\r\n\t]/g, " ").replace(UNSAFE_FOOTER_CTRL_RE, "");
+  return sanitizeTerminalInlineText(text, { collapseWhitespace: false, trim: false });
 }
 
 function sanitizeFooterPlainText(text: string): string {

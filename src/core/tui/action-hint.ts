@@ -5,9 +5,13 @@ export interface ActionHintTheme {
   bold(text: string): string;
 }
 
+export type ActionHintPriority = "primary" | "secondary" | "optional";
+
 export interface ActionHintItem {
   readonly key: string;
   readonly label?: string;
+  readonly compactKey?: string;
+  readonly priority?: ActionHintPriority;
 }
 
 /**
@@ -22,6 +26,118 @@ export function formatActionHintItem(item: ActionHintItem, theme: ActionHintThem
 export function formatActionHintItems(items: readonly ActionHintItem[], theme: ActionHintTheme): string {
   const sep = theme.fg("dim", " · ");
   return items.map((item) => formatActionHintItem(item, theme)).join(sep);
+}
+
+function measurePlainHintItemsWidth(items: readonly ActionHintItem[], indent: string): number {
+  if (items.length === 0) return measureVisibleWidth(indent);
+  const plain = items.map((item) => (item.label ? `${item.key} ${item.label}` : item.key)).join(" · ");
+  return measureVisibleWidth(`${indent}${plain}`);
+}
+
+function compactHintKeys(items: readonly ActionHintItem[], includePrimary: boolean): ActionHintItem[] {
+  return items.map((item) => {
+    if (!item.compactKey) return item;
+    const priority = item.priority ?? "primary";
+    if (!includePrimary && priority === "primary") return item;
+    return { ...item, key: item.compactKey };
+  });
+}
+
+function selectFittedActionHints(
+  items: readonly ActionHintItem[],
+  safeWidth: number,
+  indent: string,
+): readonly ActionHintItem[] {
+  if (measurePlainHintItemsWidth(items, indent) <= safeWidth) return items;
+
+  const nonPrimaryCompact = compactHintKeys(items, false);
+  if (measurePlainHintItemsWidth(nonPrimaryCompact, indent) <= safeWidth) return nonPrimaryCompact;
+
+  const withoutOptional = nonPrimaryCompact.filter((item) => item.priority !== "optional");
+  if (measurePlainHintItemsWidth(withoutOptional, indent) <= safeWidth) return withoutOptional;
+
+  // Drop secondary hints from right to left so primary actions + Esc survive narrow panes.
+  const trimmed = [...withoutOptional];
+  for (let i = trimmed.length - 1; i >= 0; i -= 1) {
+    if (trimmed[i]?.priority !== "secondary") continue;
+    trimmed.splice(i, 1);
+    if (measurePlainHintItemsWidth(trimmed, indent) <= safeWidth) return trimmed;
+  }
+
+  const primaryCompact = compactHintKeys(trimmed, true);
+  return primaryCompact.length > 0 ? primaryCompact : items.slice(-1);
+}
+
+/**
+ * Renders footer action hints fitted to `maxWidth` by compacting keys and dropping
+ * optional/secondary hints before clamping. Measures plain widths first to avoid
+ * redundant `theme.fg` calls during scroll re-renders.
+ */
+export function renderFittedActionHints(
+  items: readonly ActionHintItem[],
+  maxWidth: number,
+  theme: ActionHintTheme,
+  indent = "  ",
+): string {
+  const safeWidth = clampSafeWidth(maxWidth);
+  if (safeWidth === 0 || items.length === 0) return "";
+  const chosen = selectFittedActionHints(items, safeWidth, indent);
+  const rendered = `${indent}${formatActionHintItems(chosen, theme)}`;
+  return measureVisibleWidth(rendered) <= safeWidth ? rendered : truncateAnsiToWidth(rendered, safeWidth, "");
+}
+
+export function resolvePositiveTerminalRows(...candidates: ReadonlyArray<number | undefined>): number | undefined {
+  for (const value of candidates) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.floor(value);
+  }
+  return undefined;
+}
+
+export interface AdaptivePanelViewportParams {
+  readonly terminalRows?: number;
+  readonly chromeRows: number;
+  readonly ratio: number;
+  readonly minRows: number;
+  readonly maxRows: number;
+  readonly defaultRows: number;
+}
+
+/**
+ * Computes a bounded body row budget scaled to terminal height while preserving
+ * deterministic `defaultRows` when `terminalRows` is omitted.
+ */
+export function resolveAdaptivePanelViewport(params: AdaptivePanelViewportParams): number {
+  const rows = resolvePositiveTerminalRows(params.terminalRows);
+  if (rows === undefined) return params.defaultRows;
+  const reservedOuter = rows >= 30 ? 8 : rows >= 20 ? 6 : rows >= 12 ? 4 : rows >= 6 ? 2 : 1;
+  const availablePanelRows = Math.max(1, rows - reservedOuter);
+  const maxBodyRows = Math.max(1, availablePanelRows - params.chromeRows);
+  const targetBodyRows = Math.floor(rows * params.ratio) - params.chromeRows;
+  const boundedTarget = Math.min(params.maxRows, Math.max(params.minRows, targetBodyRows));
+  return Math.min(maxBodyRows, boundedTarget);
+}
+
+/**
+ * Computes a `[start, end)` slice centered on `cursor` whose rendered rows plus
+ * optional `… above`/`… below` overflow indicators stay within `maxTotalRows`.
+ */
+export function computeBoundedListWindow(
+  total: number,
+  cursor: number,
+  maxTotalRows: number,
+): { readonly start: number; readonly end: number } {
+  const budget = Math.max(1, Math.floor(maxTotalRows));
+  if (total <= budget) return { start: 0, end: total };
+  const innerSlots = Math.max(1, budget - 2);
+  let start = Math.max(0, Math.min(cursor - Math.floor(innerSlots / 2), total - innerSlots));
+  const slotsAfterTop = Math.max(1, budget - (start > 0 ? 1 : 0));
+  const hasBelow = start + slotsAfterTop < total;
+  const visibleCount = hasBelow ? Math.max(1, slotsAfterTop - 1) : total - start;
+  const end = Math.min(total, start + visibleCount);
+  if (!hasBelow && end - start < slotsAfterTop) {
+    start = Math.max(0, end - slotsAfterTop);
+  }
+  return { start, end };
 }
 
 function clampSafeWidth(width: number): number {

@@ -8,15 +8,21 @@ import {
 } from "../tui-footer.js";
 import {
   type ActionHintItem,
-  formatActionHintItems,
+  computeBoundedListWindow,
   renderDockHairline,
+  renderFittedActionHints,
   renderPanelBottomRule,
   renderPanelDivider,
+  resolveAdaptivePanelViewport,
 } from "./action-hint.js";
 import { type BgTaskRecord, type BgTaskStatus, sanitizeBgLogLine } from "./bg-process-manager.js";
 
 const MAX_LIST_ROWS = 8;
 const MAX_LOG_VIEWPORT_ROWS = 14;
+
+export interface BgTasksPanelRenderOptions {
+  readonly terminalRows?: number;
+}
 
 export type BgTasksPanelAction =
   | { readonly kind: "close" }
@@ -58,6 +64,7 @@ export class BgTasksPanelState {
   private selectedIndex = 0;
   private logScroll = 0;
   private maxLogScroll = 0;
+  private logViewportRows = MAX_LOG_VIEWPORT_ROWS;
   private followTail = true;
   private logWrapCache: BgLogWrapCache | null = null;
 
@@ -92,8 +99,9 @@ export class BgTasksPanelState {
     if (this.selectedIndex >= next.length) this.selectedIndex = next.length - 1;
   }
 
-  syncLogBounds(maxScroll: number): void {
+  syncLogBounds(maxScroll: number, viewportRows?: number): void {
     this.maxLogScroll = Math.max(0, maxScroll);
+    if (viewportRows !== undefined && viewportRows > 0) this.logViewportRows = Math.floor(viewportRows);
     if (this.followTail) this.logScroll = this.maxLogScroll;
     else if (this.logScroll > this.maxLogScroll) this.logScroll = this.maxLogScroll;
   }
@@ -204,6 +212,7 @@ export class BgTasksPanelState {
   }
 
   private applyLogScrollKey(data: string): boolean {
+    const pageStep = Math.max(1, this.logViewportRows - 1);
     if (matchesKey(data, "up") || data === "k") {
       this.followTail = false;
       this.logScroll = Math.max(0, this.logScroll - 1);
@@ -216,11 +225,11 @@ export class BgTasksPanelState {
     }
     if (matchesKey(data, "pageUp")) {
       this.followTail = false;
-      this.logScroll = Math.max(0, this.logScroll - 8);
+      this.logScroll = Math.max(0, this.logScroll - pageStep);
       return true;
     }
     if (matchesKey(data, "pageDown")) {
-      this.logScroll = Math.min(this.maxLogScroll, this.logScroll + 8);
+      this.logScroll = Math.min(this.maxLogScroll, this.logScroll + pageStep);
       if (this.logScroll >= this.maxLogScroll) this.followTail = true;
       return true;
     }
@@ -274,7 +283,13 @@ function formatTaskMeta(task: BgTaskRecord, nowMs: number): string {
   return [exitTag, elapsed].filter(Boolean).join(" · ");
 }
 
-function renderListView(state: BgTasksPanelState, width: number, theme: FooterThemeAdapter, nowMs: number): string[] {
+function renderListView(
+  state: BgTasksPanelState,
+  width: number,
+  theme: FooterThemeAdapter,
+  nowMs: number,
+  terminalRows?: number,
+): string[] {
   const snap = state.snapshot;
   const runningCount = snap.tasks.filter((t) => t.status === "running").length;
   const title = runningCount > 0 ? `Background Tasks · ${runningCount} running` : "Background Tasks";
@@ -285,14 +300,28 @@ function renderListView(state: BgTasksPanelState, width: number, theme: FooterTh
       clamp(`  ${theme.fg("muted", "No managed background processes yet.")}`, width),
       clamp(`  ${theme.fg("dim", "Press r or run /tasks run <command> to start one.")}`, width),
       "",
-      clamp(`  ${formatActionHintItems([{ key: "r", label: "run" }, { key: "Esc", label: "close" }], theme)}`, width),
+      renderFittedActionHints(
+        [
+          { key: "r", label: "run", priority: "primary" },
+          { key: "Esc", label: "close", priority: "primary" },
+        ],
+        width,
+        theme,
+      ),
       renderPanelBottomRule(width, theme),
     );
     return lines;
   }
 
-  const start = Math.max(0, Math.min(snap.selectedIndex - Math.floor(MAX_LIST_ROWS / 2), Math.max(0, snap.tasks.length - MAX_LIST_ROWS)));
-  const end = Math.min(snap.tasks.length, start + MAX_LIST_ROWS);
+  const maxListRows = resolveAdaptivePanelViewport({
+    terminalRows,
+    chromeRows: 5,
+    ratio: 0.5,
+    minRows: 4,
+    maxRows: 18,
+    defaultRows: MAX_LIST_ROWS,
+  });
+  const { start, end } = computeBoundedListWindow(snap.tasks.length, snap.selectedIndex, maxListRows);
   if (start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${start} above`)}`, width));
 
   for (let i = start; i < end; i += 1) {
@@ -314,14 +343,14 @@ function renderListView(state: BgTasksPanelState, width: number, theme: FooterTh
   const selected = snap.selectedTask;
   const hasCompleted = snap.tasks.some((t) => t.status !== "running");
   const hints: ActionHintItem[] = [
-    { key: "↑↓", label: "move" },
-    { key: "Enter", label: "logs" },
-    ...(selected?.status === "running" ? [{ key: "x", label: "stop" }] : []),
-    { key: "r", label: "run" },
-    ...(hasCompleted ? [{ key: "c", label: "clear done" }] : []),
-    { key: "Esc", label: "close" },
+    { key: "↑↓", label: "move", priority: "optional" },
+    { key: "Enter", label: "logs", priority: "primary" },
+    ...(selected?.status === "running" ? [{ key: "x", label: "stop", priority: "primary" as const }] : []),
+    { key: "r", label: "run", priority: "secondary" },
+    ...(hasCompleted ? [{ key: "c", label: "clear done", priority: "secondary" as const }] : []),
+    { key: "Esc", label: "close", priority: "primary" },
   ];
-  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, width), renderPanelBottomRule(width, theme));
+  lines.push("", renderFittedActionHints(hints, width, theme), renderPanelBottomRule(width, theme));
   return lines;
 }
 
@@ -331,19 +360,28 @@ function renderLogsView(
   width: number,
   theme: FooterThemeAdapter,
   nowMs: number,
+  terminalRows?: number,
 ): string[] {
   const task = state.snapshot.selectedTask;
-  if (!task) return renderListView(state, width, theme, nowMs);
+  if (!task) return renderListView(state, width, theme, nowMs, terminalRows);
 
   const bodyWidth = Math.max(12, width - 4);
   const wrapped = state.getWrappedLogLines(task, logLines, bodyWidth, theme);
+  const viewportRows = resolveAdaptivePanelViewport({
+    terminalRows,
+    chromeRows: 6,
+    ratio: 0.72,
+    minRows: 4,
+    maxRows: 48,
+    defaultRows: MAX_LOG_VIEWPORT_ROWS,
+  });
 
-  state.syncLogBounds(Math.max(0, wrapped.length - MAX_LOG_VIEWPORT_ROWS));
+  state.syncLogBounds(Math.max(0, wrapped.length - viewportRows), viewportRows);
   const snap = state.snapshot;
-  const visible = wrapped.slice(snap.logScroll, snap.logScroll + MAX_LOG_VIEWPORT_ROWS);
+  const visible = wrapped.slice(snap.logScroll, snap.logScroll + viewportRows);
   const rangeTag =
-    wrapped.length > MAX_LOG_VIEWPORT_ROWS
-      ? ` · ${snap.logScroll + 1}-${Math.min(wrapped.length, snap.logScroll + MAX_LOG_VIEWPORT_ROWS)}/${wrapped.length}`
+    wrapped.length > viewportRows
+      ? ` · ${snap.logScroll + 1}-${Math.min(wrapped.length, snap.logScroll + viewportRows)}/${wrapped.length}`
       : "";
   const liveTag = task.status === "running" && snap.followTail ? " · LIVE" : "";
   const title = `${task.id} · ${task.label} (${formatTaskMeta(task, nowMs)}${rangeTag}${liveTag})`;
@@ -355,12 +393,12 @@ function renderLogsView(
     ...visible.map((l) => clamp(`  ${l}`, width)),
   ];
   const hints: ActionHintItem[] = [
-    { key: "↑↓/PgUp/PgDn", label: "scroll" },
-    { key: "g/End", label: "top/tail" },
-    ...(task.status === "running" ? [{ key: "x", label: "stop" }] : []),
-    { key: "Esc", label: "back" },
+    { key: "↑↓/PgUp/PgDn", compactKey: "↑↓", label: "scroll", priority: "optional" },
+    { key: "g/End", label: "top/tail", priority: "optional" },
+    ...(task.status === "running" ? [{ key: "x", label: "stop", priority: "primary" as const }] : []),
+    { key: "Esc", label: "back", priority: "primary" },
   ];
-  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, width), renderPanelBottomRule(width, theme));
+  lines.push("", renderFittedActionHints(hints, width, theme), renderPanelBottomRule(width, theme));
   return lines;
 }
 
@@ -447,13 +485,14 @@ export function renderBgTasksPanel(
   width: number,
   theme: FooterThemeAdapter,
   now: () => number = () => Date.now(),
+  options?: BgTasksPanelRenderOptions,
 ): string[] {
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth === 0) return [];
   const nowMs = now();
   if (state.snapshot.view === "logs") {
     const task = state.snapshot.selectedTask;
-    return renderLogsView(state, task ? getTaskLogs(task.id) : [], safeWidth, theme, nowMs);
+    return renderLogsView(state, task ? getTaskLogs(task.id) : [], safeWidth, theme, nowMs, options?.terminalRows);
   }
-  return renderListView(state, safeWidth, theme, nowMs);
+  return renderListView(state, safeWidth, theme, nowMs, options?.terminalRows);
 }

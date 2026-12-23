@@ -1,4 +1,5 @@
 import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
 import type { PrefixDriftKind } from "./prefix-fingerprint.js";
 
 export type { PrefixDriftKind };
@@ -502,11 +503,8 @@ export interface UserBannerTheme {
   bold(text: string): string;
 }
 
-const BANNER_ESC_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][\s\S]*?\x1b\\|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
-const BANNER_CTRL_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-
 function sanitizeBannerText(raw: string): string {
-  return raw.replace(/\r\n?/g, "\n").replace(BANNER_ESC_RE, "").replace(BANNER_CTRL_RE, "").replace(/\t/g, "  ");
+  return sanitizeTerminalMultilineText(raw, { tabReplacement: "  " });
 }
 
 function paintBannerRow(

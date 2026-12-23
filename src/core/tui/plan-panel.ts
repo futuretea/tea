@@ -1,9 +1,11 @@
-import { matchesKey, stripTerminalSequences, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
 import {
   type ActionHintItem,
-  formatActionHintItems,
+  renderFittedActionHints,
   renderPanelBottomRule,
   renderPanelDivider,
+  resolvePositiveTerminalRows,
 } from "./action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 
@@ -31,20 +33,17 @@ export interface PlanPanelInput {
 
 const DEFAULT_FALLBACK_TERMINAL_ROWS = 36;
 const MIN_COMPACT_VIEWPORT_ROWS = 4;
-const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
 function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
 }
 
 function sanitizeDisplayLine(raw: string): string {
-  return stripTerminalSequences(raw)
-    .replace(/\t/g, "  ")
-    .replace(UNSAFE_TERMINAL_CHARS_RE, "");
+  return sanitizeTerminalMultilineText(raw, { tabReplacement: "  " });
 }
 
 function sanitizeInlineText(raw: string): string {
-  return sanitizeDisplayLine(raw).replace(/\s+/g, " ").trim();
+  return sanitizeTerminalInlineText(raw);
 }
 
 interface PlanWrapCache {
@@ -173,10 +172,7 @@ function resolvePlanViewportLayout(
   terminalRows: number | undefined,
   fullChromeRows: number,
 ): PlanViewportLayout {
-  const rows =
-    typeof terminalRows === "number" && Number.isFinite(terminalRows) && terminalRows > 0
-      ? Math.floor(terminalRows)
-      : DEFAULT_FALLBACK_TERMINAL_ROWS;
+  const rows = resolvePositiveTerminalRows(terminalRows) ?? DEFAULT_FALLBACK_TERMINAL_ROWS;
   const reservedOuter = rows >= 30 ? 8 : rows >= 20 ? 6 : rows >= 12 ? 4 : rows >= 6 ? 2 : 1;
   const maxPanelRows = Math.max(1, rows - reservedOuter);
 
@@ -206,38 +202,6 @@ function resolvePlanViewportLayout(
   };
 }
 
-function buildPlanFooterHintCandidates(
-  mode: PlanPanelMode,
-  scrollable: boolean,
-  sizeToggleLabel?: "compact" | "tall",
-): ActionHintItem[][] {
-  const primary: ActionHintItem[] =
-    mode === "review"
-      ? [{ key: "y/Enter", label: "approve" }, { key: "r", label: "revise" }]
-      : [];
-  const exportItem: ActionHintItem = { key: "e", label: "export" };
-  const resizeItem: ActionHintItem[] = sizeToggleLabel ? [{ key: "Shift+Tab", label: sizeToggleLabel }] : [];
-  const closeItem: ActionHintItem = { key: "Esc", label: "close" };
-
-  const candidates: ActionHintItem[][] = [];
-  if (scrollable) {
-    candidates.push([{ key: "↑↓/PgUp/PgDn", label: "scroll" }, ...primary, exportItem, ...resizeItem, closeItem]);
-    candidates.push([{ key: "↑↓", label: "scroll" }, ...primary, exportItem, ...resizeItem, closeItem]);
-  }
-  candidates.push([...primary, exportItem, ...resizeItem, closeItem]);
-  if (resizeItem.length > 0) candidates.push([...primary, exportItem, closeItem]);
-  if (primary.length > 0) {
-    candidates.push([...primary, closeItem]);
-    candidates.push([{ key: "y", label: "approve" }, { key: "r", label: "revise" }, closeItem]);
-  }
-  return candidates;
-}
-
-function measurePlainHintItemsWidth(items: readonly ActionHintItem[]): number {
-  const plain = items.map((item) => (item.label ? `${item.key} ${item.label}` : item.key)).join(" · ");
-  return measureVisibleWidth(`  ${plain}`);
-}
-
 function renderPlanFooterHintsLine(
   mode: PlanPanelMode,
   scrollable: boolean,
@@ -245,11 +209,21 @@ function renderPlanFooterHintsLine(
   safeWidth: number,
   theme: FooterThemeAdapter,
 ): string {
-  const candidates = buildPlanFooterHintCandidates(mode, scrollable, sizeToggleLabel);
-  const chosen =
-    candidates.find((items) => measurePlainHintItemsWidth(items) <= safeWidth) ??
-    candidates[candidates.length - 1] ?? [{ key: "Esc", label: "close" }];
-  return clamp(`  ${formatActionHintItems(chosen, theme)}`, safeWidth);
+  const items: ActionHintItem[] = [
+    ...(scrollable
+      ? [{ key: "↑↓/PgUp/PgDn", compactKey: "↑↓", label: "scroll", priority: "optional" as const }]
+      : []),
+    ...(mode === "review"
+      ? [
+          { key: "y/Enter", compactKey: "y", label: "approve", priority: "primary" as const },
+          { key: "r", label: "revise", priority: "primary" as const },
+        ]
+      : []),
+    { key: "e", label: "export", priority: "secondary" },
+    ...(sizeToggleLabel ? [{ key: "Shift+Tab", label: sizeToggleLabel, priority: "secondary" as const }] : []),
+    { key: "Esc", label: "close", priority: "primary" },
+  ];
+  return renderFittedActionHints(items, safeWidth, theme);
 }
 
 function buildPlanHeaderTitle(

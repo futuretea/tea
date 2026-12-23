@@ -680,4 +680,54 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
     expect(blockedRes.isError).toBe(true);
     expect(blockedRes.content[0]?.text).toContain("already tracked");
   });
+
+  it("uses unified › cursor in catalog, preserves Esc close at 60 cols, and scales PageDown step to tall viewport", () => {
+    const repo = makeTempDir("tea-wf-unified-");
+    const longNodes: Record<string, unknown> = {};
+    for (let i = 1; i <= 30; i += 1) {
+      longNodes[`step_${String(i).padStart(2, "0")}`] = {
+        status: i === 1 ? "running" : "pending",
+        spec: { execution: "coordinator", readonly: false, max_visits: 2 },
+        attempts: [],
+      };
+    }
+    const activeRun = writeSampleRun(repo, { nodes: longNodes });
+    const catalog = BUILTIN_WORKFLOW_TEMPLATES.map((tpl) => ({
+      name: tpl.name,
+      description: tpl.description,
+      source: "builtin" as const,
+      sourceLabel: "builtin",
+      sourcePath: `<builtin:${tpl.name}>`,
+      readText: () => tpl.source,
+    }));
+
+    const overlay = new WorkflowDashboardOverlay(
+      { requestRender: () => {}, terminal: { rows: 50, columns: 80 } },
+      plainTheme,
+      {
+        activeRun,
+        discoveredRuns: [],
+        catalog,
+        initialTab: "catalog",
+        loadPreview: async () => Array.from({ length: 40 }, (_, i) => `preview-line-${i + 1}`).join("\n"),
+      },
+      () => {},
+    );
+
+    // Catalog uses › selection cursor and preserves Esc close even at 60 cols
+    const catalogAt60 = overlay.render(60);
+    expect(catalogAt60.some((line) => line.includes(" › "))).toBe(true);
+    expect(catalogAt60.some((line) => line.includes(" ▸ "))).toBe(false);
+    expect(catalogAt60.every((l) => measureVisibleWidth(l) <= 60)).toBe(true);
+    expect(catalogAt60.at(-2) ?? "").toContain("Esc close");
+
+    // Run tab dynamic PageDown step scales with body height (> hardcoded 6) on tall 50-row terminal
+    overlay.handleInput("1"); // switch to Run tab
+    const runLinesBefore = overlay.render(80);
+    expect(runLinesBefore.join("\n")).toContain("step_01");
+    overlay.handleInput("\x1b[6~"); // PageDown
+    const runLinesAfter = overlay.render(80);
+    expect(runLinesAfter[1]).toMatch(/\(1[0-9]-/);
+    overlay.dispose();
+  });
 });

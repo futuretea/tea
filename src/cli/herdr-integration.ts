@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, lstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { redactHighConfidenceSecrets } from "../core/guardrails.js";
+import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import { scrubSubprocessEnv } from "../core/guard/subprocess-env.js";
 
 const HERDR_INTEGRATION_DIR_NAME = "extensions";
@@ -91,12 +92,16 @@ function hasValidInstalledMarker(filePath: string): boolean {
 
 function sanitizeErrorText(raw: string): string {
   const redacted = redactHighConfidenceSecrets(raw).text;
-  const cleaned = redacted.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim();
-  return cleaned.slice(0, STDERR_SNIPPET_MAX_CHARS);
+  return sanitizeTerminalInlineText(redacted, { controlReplacement: " " }).slice(0, STDERR_SNIPPET_MAX_CHARS);
 }
 
 function cleanCommandLabel(command: string): string {
-  return command.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+  return sanitizeTerminalInlineText(command, {
+    newlineReplacement: "",
+    tabReplacement: "",
+    collapseWhitespace: false,
+    trim: false,
+  });
 }
 
 function formatStderrSnippet(raw: string | Buffer | null | undefined): string {

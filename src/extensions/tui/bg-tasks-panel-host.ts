@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import { resolvePositiveTerminalRows } from "../../core/tui/action-hint.js";
 import type { BgProcessManager, BgTaskRecord } from "../../core/tui/bg-process-manager.js";
 import {
   type BgTasksPanelAction,
@@ -14,6 +15,7 @@ const OUTPUT_REFRESH_DEBOUNCE_MS = 100;
 
 export interface BgTasksPanelTui {
   requestRender(): void;
+  readonly terminal?: { readonly rows?: number };
 }
 
 export class TeaBgTasksPanel {
@@ -76,7 +78,8 @@ export class TeaBgTasksPanel {
   }
 
   render(width: number): string[] {
-    return renderBgTasksPanel(this.state, this.getTaskLogs, width, this.theme);
+    const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
+    return renderBgTasksPanel(this.state, this.getTaskLogs, width, this.theme, undefined, { terminalRows });
   }
 
   invalidate(): void {

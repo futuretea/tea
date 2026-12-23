@@ -1,5 +1,5 @@
 import { alignRowWithDroppableHint } from "../subagent-render.js";
-import { type ActionHintItem, formatActionHintItems } from "../tui/action-hint.js";
+import { type ActionHintItem, renderFittedActionHints } from "../tui/action-hint.js";
 import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 import type { DiscoveredWorkflow, WorkflowSource } from "./catalog.js";
@@ -132,7 +132,7 @@ function renderCatalogRowLine(
   innerWidth: number,
   theme: FooterThemeAdapter,
 ): string {
-  const cursor = selected ? theme.bold(theme.fg("accent", "▸")) : " ";
+  const cursor = selected ? theme.bold(theme.fg("accent", "›")) : " ";
   if (row.kind === "workflow") {
     const badge = theme.fg(sourceBadgeColor(row.entry.source), `[${row.entry.source}]`);
     const safeName = sanitizeSingleLine(row.entry.name);
@@ -219,37 +219,33 @@ export function renderWorkflowPanelFooter(args: {
   const { tab, activeRun, selectedRow, previewMode, hasScrollableRun, hasScrollablePreview, innerWidth, theme } = args;
   const items: ActionHintItem[] = [];
   if (tab === "run") {
-    if (activeRun?.pendingDecisions.length) items.push({ key: "a", label: "answer" });
+    if (activeRun?.pendingDecisions.length) items.push({ key: "a", label: "answer", priority: "primary" });
     if (activeRun?.status === "active") {
-      items.push({ key: "r", label: "resume" }, { key: "m", label: "amend" }, { key: "x", label: "stop" });
+      items.push(
+        { key: "r", label: "resume", priority: "primary" },
+        { key: "m", label: "amend", priority: "secondary" },
+        { key: "x", label: "stop", priority: "primary" },
+      );
     } else if (activeRun?.status === "blocked") {
-      items.push({ key: "x", label: "stop" });
+      items.push({ key: "x", label: "stop", priority: "primary" });
     }
-    if (activeRun) items.push({ key: "d", label: "detach" });
-    if (hasScrollableRun) items.push({ key: "↑↓/PgUp/PgDn", label: "scroll" });
-    items.push({ key: "Tab", label: "catalog" }, { key: "Esc", label: "close" });
+    if (activeRun) items.push({ key: "d", label: "detach", priority: "secondary" });
+    if (hasScrollableRun) {
+      items.push({ key: "↑↓/PgUp/PgDn", compactKey: "↑↓", label: "scroll", priority: "optional" });
+    }
+    items.push({ key: "Tab", label: "catalog", priority: "secondary" }, { key: "Esc", label: "close", priority: "primary" });
   } else {
     items.push(
-      { key: "Enter", label: selectedRow?.kind === "discovered_run" ? "attach" : "run" },
-      { key: "v", label: previewMode === "raw" ? "contract" : "raw .twl" },
+      { key: "Enter", label: selectedRow?.kind === "discovered_run" ? "attach" : "run", priority: "primary" },
+      { key: "v", label: previewMode === "raw" ? "contract" : "raw .twl", priority: "secondary" },
     );
-    if (hasScrollablePreview) items.push({ key: "PgUp/PgDn", label: "scroll" });
+    if (hasScrollablePreview) items.push({ key: "PgUp/PgDn", label: "scroll", priority: "optional" });
     items.push(
-      { key: "n", label: "new" },
-      { key: "s", label: "save session" },
-      { key: "Tab", label: "run" },
-      { key: "Esc", label: "close" },
+      { key: "n", label: "new", priority: "secondary" },
+      { key: "s", label: "save session", priority: "secondary" },
+      { key: "Tab", label: "run", priority: "secondary" },
+      { key: "Esc", label: "close", priority: "primary" },
     );
   }
-  const formatFittedFooter = (allItems: readonly ActionHintItem[]): string => {
-    const plainWidth = (list: readonly ActionHintItem[]) =>
-      measureVisibleWidth(`  ${list.map((it) => (it.label ? `${it.key} ${it.label}` : it.key)).join(" · ")}`);
-    const scrollKeys = new Set(["↑↓/PgUp/PgDn", "PgUp/PgDn"]);
-    const chosen =
-      plainWidth(allItems) <= innerWidth
-        ? allItems
-        : allItems.filter((it) => !scrollKeys.has(it.key));
-    return truncateAnsiToWidth(`  ${formatActionHintItems(chosen, theme)}`, innerWidth);
-  };
-  return formatFittedFooter(items);
+  return renderFittedActionHints(items, innerWidth, theme);
 }

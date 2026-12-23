@@ -9,6 +9,7 @@ import {
   buildRewindCandidates,
   findLatestUserEntryId,
 } from "../../core/tui/rewind-checkpoint-index.js";
+import { resolvePositiveTerminalRows } from "../../core/tui/action-hint.js";
 import { renderRewindPanel } from "../../core/tui/rewind-panel-render.js";
 import { type RewindPanelOutcome, RewindPanelState } from "../../core/tui/rewind-panel-state.js";
 import {
@@ -25,6 +26,7 @@ import { getSessionBranchEntries, isInteractiveTuiMode } from "../session/branch
 
 export interface RewindPanelTui {
   requestRender(): void;
+  readonly terminal?: { readonly rows?: number };
 }
 
 export class TeaRewindPanel {
@@ -59,7 +61,8 @@ export class TeaRewindPanel {
   }
 
   render(width: number): string[] {
-    return renderRewindPanel(this.state, width, this.theme);
+    const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
+    return renderRewindPanel(this.state, width, this.theme, { terminalRows });
   }
 
   invalidate(): void {

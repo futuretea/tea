@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../guardrails.js";
 
 export const MAX_RUNNING_BG_TASKS = 8;
@@ -12,7 +12,6 @@ export const MAX_BG_LOG_BYTES = 256 * 1024;
 export const BG_KILL_GRACE_MS = 2000;
 
 const MAX_BG_PARTIAL_CHARS = 16 * 1024;
-const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
 const PEM_BODY_OR_HEADER_RE = /^(?:[ \t]*|[A-Za-z0-9-]+:[^\r\n]*|[A-Za-z0-9+/= \t]+)$/;
@@ -70,10 +69,12 @@ interface InternalBgTask {
 }
 
 function stripUnsafeTerminalText(raw: string): string {
-  return stripTerminalSequences(raw)
-    .replace(/\r/g, "")
-    .replace(/\t/g, "  ")
-    .replace(UNSAFE_TERMINAL_CHARS_RE, "");
+  return sanitizeTerminalInlineText(raw, {
+    newlineReplacement: "",
+    tabReplacement: "  ",
+    collapseWhitespace: false,
+    trim: false,
+  });
 }
 
 export function sanitizeBgLogLine(raw: string): string {

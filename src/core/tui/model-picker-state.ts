@@ -1,6 +1,7 @@
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { ModelGroupConfig } from "../config-schema.js";
 import { type GroupableModelItem, groupModels } from "../config/model-groups.js";
+import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
 
 export interface PickerModelItem extends GroupableModelItem {
   readonly ref: string;
@@ -70,16 +71,15 @@ function matchesClearTokens(clearLabel: string, tokens: readonly string[]): bool
   return tokens.every((tok) => hay.includes(tok));
 }
 
-const TERMINAL_ESCAPE_SEQ_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[@-~]/g;
-const UNSAFE_QUERY_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
-
 function extractPickerInsertText(data: string): string | null {
   const hasPasteMarker = data.includes("\x1b[200~") || data.includes("\x1b[201~");
   if (!hasPasteMarker && data.startsWith("\x1b")) return null;
-  const cleaned = data
-    .replace(TERMINAL_ESCAPE_SEQ_RE, "")
-    .replace(/\r\n|\r|\n/g, " ")
-    .replace(UNSAFE_QUERY_CHARS_RE, "");
+  const cleaned = sanitizeTerminalInlineText(data, {
+    newlineReplacement: " ",
+    tabReplacement: "",
+    collapseWhitespace: false,
+    trim: false,
+  });
   return cleaned.length > 0 ? cleaned : null;
 }
 
@@ -98,6 +98,7 @@ export class GroupedModelPickerState {
   private rows: ModelPickerRow[] = [];
   private selectedRowIndex = -1;
   private matchingModels = 0;
+  private pageStep = 8;
 
   constructor(params: {
     title: string;
@@ -132,11 +133,7 @@ export class GroupedModelPickerState {
   }
 
   setStatusMessage(message: string | undefined): void {
-    const cleaned = message
-      ?.replace(TERMINAL_ESCAPE_SEQ_RE, "")
-      .replace(UNSAFE_QUERY_CHARS_RE, " ")
-      .replace(/\s+/g, " ")
-      .trim();
+    const cleaned = message ? sanitizeTerminalInlineText(message, { controlReplacement: " " }) : "";
     this.statusMessage = cleaned ? cleaned : undefined;
   }
 
@@ -212,9 +209,13 @@ export class GroupedModelPickerState {
     this.selectedRowIndex = groupFirstIndices[nextIdx] ?? this.selectedRowIndex;
   }
 
+  setPageStep(step: number): void {
+    if (Number.isFinite(step) && step > 0) this.pageStep = Math.floor(step);
+  }
+
   private movePage(delta: -1 | 1): void {
     if (this.selectedRowIndex < 0) return;
-    let remaining = 8;
+    let remaining = this.pageStep;
     let idx = this.selectedRowIndex;
     while (remaining > 0) {
       let next = idx + delta;

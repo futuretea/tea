@@ -18,6 +18,7 @@ import {
   SubagentDashboardState,
 } from "../../core/subagent/panel-state.js";
 import { DEFAULT_SUBAGENT_MAX_TURNS, DEFAULT_SUBAGENT_TIMEOUT_MS } from "../../core/subagent/subagent-isolation.js";
+import { resolvePositiveTerminalRows } from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 import {
@@ -45,6 +46,7 @@ const LIVE_TICK_MS = 1000;
 
 export interface SubagentDashboardTui {
   requestRender(): void;
+  readonly terminal?: { readonly rows?: number };
 }
 
 export class TeaSubagentDashboard {
@@ -109,7 +111,8 @@ export class TeaSubagentDashboard {
   }
 
   render(width: number): string[] {
-    return renderSubagentDashboard(this.state, width, this.theme);
+    const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
+    return renderSubagentDashboard(this.state, width, this.theme, undefined, { terminalRows });
   }
 
   handleMouse(event: { type?: string; wheelDelta?: number }): { handled: boolean } | undefined {

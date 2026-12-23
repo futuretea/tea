@@ -1033,4 +1033,71 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     });
     expect(fallbackOptions[0]).toBe("[Grp] evil/m1");
   });
+
+  it("scales model picker rows with terminal height, adapts PageDown step, and preserves Esc cancel at 60 cols", () => {
+    const manyModels: PickerModelItem[] = Array.from({ length: 40 }, (_, i) => ({
+      provider: "openai",
+      id: `model-${String(i + 1).padStart(2, "0")}`,
+      ref: `openai/model-${String(i + 1).padStart(2, "0")}`,
+      reasoning: true,
+    }));
+    const state = new GroupedModelPickerState({
+      title: "Select Model",
+      models: manyModels,
+      canRefresh: true,
+      initialQuery: "model",
+    });
+
+    const tallLines = renderGroupedModelPicker(state, 80, ANSI_THEME, { terminalRows: 56 });
+    const shortLines = renderGroupedModelPicker(state, 80, ANSI_THEME, { terminalRows: 14 });
+    expect(tallLines.length).toBeGreaterThan(24);
+    expect(shortLines.length).toBeLessThanOrEqual(12);
+
+    // Dynamic PageDown steps by adaptive tall viewport rather than hardcoded 8
+    renderGroupedModelPicker(state, 80, ANSI_THEME, { terminalRows: 56 });
+    const startIdx = state.snapshot.selectedRowIndex;
+    state.handleInput("\x1b[6~"); // PageDown
+    expect(state.snapshot.selectedRowIndex - startIdx).toBeGreaterThan(15);
+
+    // Narrow 60-col footer drops optional/secondary hints cleanly and preserves Esc cancel
+    const narrowLines = renderGroupedModelPicker(state, 60, ANSI_THEME, { terminalRows: 24 });
+    expect(narrowLines.every((l) => measureVisibleWidth(l) <= 60)).toBe(true);
+    const footerPlain = stripAnsi(narrowLines.at(-2) ?? "");
+    expect(footerPlain).toContain("Enter select");
+    expect(footerPlain).toContain("Esc cancel");
+  });
+
+  it("invalidates model picker host render cache when terminal rows change at the same width", async () => {
+    const manyModels: PickerModelItem[] = Array.from({ length: 30 }, (_, i) => ({
+      provider: "openai",
+      id: `model-${String(i + 1).padStart(2, "0")}`,
+      ref: `openai/model-${String(i + 1).padStart(2, "0")}`,
+      reasoning: true,
+    }));
+    const terminal = { rows: 14 };
+    let shortHeight = 0;
+    let tallHeight = 0;
+    const ctx = {
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        custom: async (factory: Function) =>
+          await new Promise((resolve) => {
+            const comp = factory({ requestRender: () => {}, terminal }, ANSI_THEME, {}, resolve) as {
+              render(width: number): string[];
+              handleInput(data: string): void;
+            };
+            shortHeight = comp.render(80).length;
+            terminal.rows = 56;
+            tallHeight = comp.render(80).length;
+            comp.handleInput("\x1b");
+          }),
+      },
+    } as unknown as ExtensionContext;
+
+    const action = await openGroupedModelPicker({ ctx, title: "Select Model", models: manyModels });
+    expect(action).toEqual({ kind: "cancel" });
+    expect(shortHeight).toBeLessThanOrEqual(12);
+    expect(tallHeight).toBeGreaterThan(24);
+  });
 });

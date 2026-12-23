@@ -1,0 +1,146 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  hasUnsafeTerminalChars,
+  sanitizeTerminalInlineText,
+  sanitizeTerminalMultilineText,
+  stripAllTerminalEscapes,
+} from "../../src/core/guard/terminal-sanitize.js";
+import {
+  type ActionHintItem,
+  type ActionHintTheme,
+  renderFittedActionHints,
+  resolveAdaptivePanelViewport,
+  resolvePositiveTerminalRows,
+} from "../../src/core/tui/action-hint.js";
+import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
+
+const PLAIN_THEME: ActionHintTheme = {
+  fg: (_color, text) => text,
+  bold: (text) => text,
+};
+
+describe("terminal-sanitize guard", () => {
+  it("strips CSI, OSC (BEL & ST), DCS, APC, SS3, and 2-byte escapes while fast-pathing plain strings", () => {
+    expect(stripAllTerminalEscapes("plain ascii 123")).toBe("plain ascii 123");
+    const poisoned =
+      "ok\x1b]0;title\x07\x1b]52;c;YWJj\x1b\\\x1bP1$r\x1b\\\x1b_apc\x1b\\\x1b[31mred\x1b[0m\x1bOPend";
+    expect(stripAllTerminalEscapes(poisoned)).toBe("okredend");
+    // ECMA-48 CSI final byte '~' (e.g. bracketed paste) must not consume following text
+    expect(stripAllTerminalEscapes("\x1b[200~Custom SSO\x1b[201~")).toBe("Custom SSO");
+    // BEL-terminated APC (including Pi CURSOR_MARKER) & mixed BEL/ST must not swallow intervening text
+    expect(stripAllTerminalEscapes("hi\x1b_pi:c\x07there")).toBe("hithere");
+    expect(stripAllTerminalEscapes("a\x1b_pi:c\x07KEEP\x1b_x\x1b\\b")).toBe("aKEEPb");
+    // Nested / split escape reassembly must converge to fixed point
+    expect(stripAllTerminalEscapes("\x1b[\x1b]0;x\x07200~hello")).toBe("hello");
+    expect(stripAllTerminalEscapes("\x1b[\x1b]0;x\x072Ahello")).toBe("hello");
+    // Unterminated escape prefix leaves no raw ESC
+    expect(sanitizeTerminalInlineText("pre\x1b]0;unterminated")).not.toContain("\x1b");
+    expect(hasUnsafeTerminalChars("safe-model_1.0")).toBe(false);
+    expect(hasUnsafeTerminalChars("bad\u200fmodel")).toBe(true);
+    expect(hasUnsafeTerminalChars("bad\x1b[31m")).toBe(true);
+  });
+
+  it("sanitizes multiline text with consistent C0/C1/BiDi stripping and configurable tab handling", () => {
+    const raw = "line1\r\n\tcol\x07\u009b31m\u061c\u200e\u200f\u202espoof\u2066\rline3";
+    expect(sanitizeTerminalMultilineText(raw)).toBe("line1\n\tcol31mspoof\nline3");
+    expect(sanitizeTerminalMultilineText(raw, { tabReplacement: "  " })).toBe("line1\n  col31mspoof\nline3");
+    expect(sanitizeTerminalMultilineText(raw, { tabReplacement: " " })).toBe("line1\n col31mspoof\nline3");
+  });
+
+  it("sanitizes inline text with default whitespace collapsing and custom caller modes", () => {
+    const raw = "  \x1b[32mhello\x1b[0m\r\n\tworld\u061c\u200e\u200f\u202e\x07  ";
+    expect(sanitizeTerminalInlineText(raw)).toBe("hello world");
+    expect(
+      sanitizeTerminalInlineText("a\r\nb\tc", {
+        newlineReplacement: "",
+        tabReplacement: "  ",
+        collapseWhitespace: false,
+        trim: false,
+      }),
+    ).toBe("ab  c");
+    expect(
+      sanitizeTerminalInlineText("  a  b\n ", {
+        newlineReplacement: "",
+        tabReplacement: "",
+        collapseWhitespace: false,
+        trim: true,
+      }),
+    ).toBe("a  b");
+    // Explicit empty newlineReplacement/tabReplacement must not fall through to non-empty controlReplacement
+    expect(
+      sanitizeTerminalInlineText("a\nb\tc\u202ed", {
+        newlineReplacement: "",
+        tabReplacement: "",
+        controlReplacement: " ",
+        collapseWhitespace: false,
+        trim: false,
+      }),
+    ).toBe("abc d");
+  });
+});
+
+describe("action-hint fitted footer & adaptive viewport primitives", () => {
+  it("progressively compacts keys, drops optional then secondary hints, preserves Esc, and avoids redundant theme.fg calls", () => {
+    const items: ActionHintItem[] = [
+      { key: "↑↓/PgUp/PgDn", compactKey: "↑↓", label: "scroll", priority: "optional" },
+      { key: "y/Enter", compactKey: "y", label: "approve", priority: "primary" },
+      { key: "r", label: "revise", priority: "primary" },
+      { key: "e", label: "export", priority: "secondary" },
+      { key: "Shift+Tab", label: "compact", priority: "secondary" },
+      { key: "Esc", label: "close", priority: "primary" },
+    ];
+
+    const fgSpy = vi.fn((_color: string, text: string) => `\x1b[36m${text}\x1b[0m`);
+    const boldSpy = vi.fn((text: string) => `\x1b[1m${text}\x1b[0m`);
+    const spyTheme: ActionHintTheme = { fg: fgSpy, bold: boldSpy };
+
+    // Wide: full items rendered
+    const wide = stripAnsi(renderFittedActionHints(items, 100, spyTheme));
+    expect(wide).toContain("↑↓/PgUp/PgDn scroll");
+    expect(wide).toContain("Shift+Tab compact");
+    expect(wide).toContain("Esc close");
+
+    // Medium-narrow (80 cols): drops optional scroll hint while keeping secondary + Esc, and calls theme.fg only once per winning token
+    fgSpy.mockClear();
+    const w80 = renderFittedActionHints(items, 80, spyTheme);
+    expect(measureVisibleWidth(w80)).toBeLessThanOrEqual(80);
+    const w80Plain = stripAnsi(w80);
+    expect(w80Plain).not.toContain("scroll");
+    expect(w80Plain).toContain("y/Enter approve");
+    expect(w80Plain).toContain("Shift+Tab compact");
+    expect(w80Plain).toContain("Esc close");
+    // 5 items * 2 fg calls + 1 sep fg call = 11 (would be 3x+ if candidates were styled before measuring)
+    expect(fgSpy.mock.calls.length).toBeLessThanOrEqual(15);
+
+    // Narrow (60 cols): drops Shift+Tab first, keeps e export and Esc close
+    const w60 = stripAnsi(renderFittedActionHints(items, 60, PLAIN_THEME));
+    expect(measureVisibleWidth(w60)).toBeLessThanOrEqual(60);
+    expect(w60).toContain("y/Enter approve");
+    expect(w60).toContain("e export");
+    expect(w60).not.toContain("Shift+Tab");
+    expect(w60).toContain("Esc close");
+
+    // Very narrow (34 cols): compacts primary y/Enter -> y and still keeps Esc close
+    const w34 = stripAnsi(renderFittedActionHints(items, 34, PLAIN_THEME));
+    expect(measureVisibleWidth(w34)).toBeLessThanOrEqual(34);
+    expect(w34).toContain("y approve");
+    expect(w34).toContain("Esc close");
+  });
+
+  it("resolves positive terminal rows and scales adaptive panel viewports safely across 12/24/56 rows", () => {
+    expect(resolvePositiveTerminalRows(undefined, 0, -5, Number.NaN, Number.POSITIVE_INFINITY, 42.9)).toBe(42);
+    expect(resolvePositiveTerminalRows(0, undefined, Number.NaN)).toBeUndefined();
+
+    const base = { chromeRows: 6, ratio: 0.72, minRows: 4, maxRows: 48, defaultRows: 14 };
+    expect(resolveAdaptivePanelViewport({ ...base, terminalRows: undefined })).toBe(14);
+    expect(resolveAdaptivePanelViewport({ ...base, terminalRows: 0 })).toBe(14);
+
+    const short12 = resolveAdaptivePanelViewport({ ...base, terminalRows: 12 });
+    const std24 = resolveAdaptivePanelViewport({ ...base, terminalRows: 24 });
+    const tall56 = resolveAdaptivePanelViewport({ ...base, terminalRows: 56 });
+    expect(short12).toBeLessThanOrEqual(2);
+    expect(std24).toBeGreaterThan(short12);
+    expect(tall56).toBeGreaterThan(24);
+    expect(tall56).toBeLessThanOrEqual(48);
+  });
+});
