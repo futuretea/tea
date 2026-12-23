@@ -1252,4 +1252,31 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     chosen = await openGroupedModelPicker({ ctx, title: "Select Model", models: SAMPLE_MODELS, allowClear: true });
     expect(chosen).toMatchObject({ kind: "select", item: { ref: "anthropic/claude-sonnet-4" } });
   });
+
+  it("preserves `this` binding when calling class-based ModelRegistry.hasConfiguredAuth", () => {
+    class ClassModelRegistry {
+      private readonly runtime = {
+        configured: new Set(["openai", "tea"]),
+        models: [
+          { provider: "openai", id: "gpt-5", name: "GPT-5", reasoning: true },
+          { provider: "anthropic", id: "claude-sonnet-4", name: "Claude Sonnet 4", reasoning: true },
+          { provider: "tea", id: "smart", name: "Smart Route", api: "pi-virtual", reasoning: false },
+        ],
+      };
+
+      getAll() {
+        return [...this.runtime.models];
+      }
+
+      hasConfiguredAuth(model: { provider: string }) {
+        return this.runtime.configured.has(model.provider);
+      }
+    }
+
+    const registry = new ClassModelRegistry();
+    expect(listAuthenticatedPickerModels(registry).map((m) => m.ref)).toEqual(["openai/gpt-5", "tea/smart"]);
+    expect(listAuthenticatedPickerModels(registry, { excludeVirtual: true }).map((m) => m.ref)).toEqual([
+      "openai/gpt-5",
+    ]);
+  });
 });

@@ -296,9 +296,14 @@ export function createModelRegistryRefresher(
   };
 }
 
+interface PickerModelRegistryLike {
+  getAll?: () => ReadonlyArray<{ provider?: unknown; id?: unknown; name?: unknown; reasoning?: unknown }>;
+  hasConfiguredAuth?: (model: unknown) => boolean;
+}
+
 function toAuthenticatedPickerModelItem(
   raw: { provider?: unknown; id?: unknown; name?: unknown; reasoning?: unknown } | undefined,
-  hasConfiguredAuth: ((model: unknown) => boolean) | undefined,
+  reg: PickerModelRegistryLike,
   excludeVirtual: boolean,
 ): PickerModelItem | null {
   if (!raw || typeof raw.provider !== "string" || typeof raw.id !== "string") return null;
@@ -306,7 +311,7 @@ function toAuthenticatedPickerModelItem(
   const provider = raw.provider.trim();
   const id = raw.id.trim();
   if (!provider || !id) return null;
-  if (typeof hasConfiguredAuth === "function" && !hasConfiguredAuth(raw)) return null;
+  if (typeof reg.hasConfiguredAuth === "function" && !reg.hasConfiguredAuth(raw)) return null;
   return {
     provider,
     id,
@@ -321,16 +326,13 @@ export function listAuthenticatedPickerModels(
   registry: unknown,
   options?: { readonly excludeVirtual?: boolean },
 ): PickerModelItem[] {
-  const reg = registry as {
-    getAll?: () => ReadonlyArray<{ provider?: unknown; id?: unknown; name?: unknown; reasoning?: unknown }>;
-    hasConfiguredAuth?: (model: unknown) => boolean;
-  } | undefined;
+  const reg = registry as PickerModelRegistryLike | undefined;
   if (!reg || typeof reg.getAll !== "function") return [];
   const excludeVirtual = Boolean(options?.excludeVirtual);
   const seen = new Set<string>();
   const out: PickerModelItem[] = [];
   for (const raw of reg.getAll()) {
-    const item = toAuthenticatedPickerModelItem(raw, reg.hasConfiguredAuth, excludeVirtual);
+    const item = toAuthenticatedPickerModelItem(raw, reg, excludeVirtual);
     if (!item) continue;
     const key = item.ref.toLowerCase();
     if (seen.has(key)) continue;
