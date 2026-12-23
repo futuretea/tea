@@ -1,12 +1,13 @@
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type ResolvedAgentCards, formatModelRef, resolveSubagentModel } from "../core/agent-cards.js";
+import { type DiscoveredAgentCard, type ResolvedAgentCards, formatModelRef, resolveSubagentModel } from "../core/agent-cards.js";
 import {
   type SubagentEffort,
   type TeaEffectiveConfig,
   VALID_SUBAGENT_EFFORTS,
   resolveSharedConfigPath,
 } from "../core/config-layers.js";
+import { isVirtualModelLike } from "../core/config/routing/config.js";
 import {
   type SubagentConfigTarget,
   type SubagentConfigUpdate,
@@ -24,6 +25,7 @@ import {
   pruneEmptyRoleOverride,
   readSessionSubagentOverrides,
   refreshCompletionCache,
+  resolveEffectiveSubagentModel,
 } from "./subagent-overrides.js";
 import {
   persistSubagentModelAndEffort,
@@ -151,6 +153,31 @@ function validateRoleForAction(
   return `Unknown subagent role "@${role}". Mounted roles: ${available}.`;
 }
 
+function describeInheritedParentValue(
+  kind: OverrideKind,
+  card: Pick<DiscoveredAgentCard, "name" | "model" | "capability"> | undefined,
+  runtime: SubagentRuntimeSnapshot,
+  overrides: SubagentSessionOverrides,
+  ctx: ExtensionContext,
+): string {
+  if (!isVirtualModelLike(ctx.model)) {
+    const parentVal = kind === "model" ? formatModelRef(ctx.model) ?? "(none)" : ctx.thinkingLevel ?? "default";
+    return `${parentVal} (inherit parent)`;
+  }
+  const resolved = resolveEffectiveSubagentModel({
+    card,
+    configDefaultModel: runtime.effective.subagents.defaultModel,
+    overrides,
+    ctx,
+    capability: card?.capability ?? runtime.effective.subagents.defaultCapability,
+    routingRoutes: runtime.effective.routing?.routes,
+  });
+  if (kind === "model") {
+    return `${resolved.ok ? formatModelRef(resolved.model) ?? "(none)" : "unresolved"} (inherit parent)`;
+  }
+  return `${resolved.ok && resolved.thinkingLevel ? resolved.thinkingLevel : "default"} (inherit parent)`;
+}
+
 function describeEffectiveValue(
   kind: OverrideKind,
   role: string | undefined,
@@ -158,20 +185,19 @@ function describeEffectiveValue(
   overrides: SubagentSessionOverrides,
   ctx: ExtensionContext,
 ): string {
-  const parentVal = kind === "model" ? formatModelRef(ctx.model) ?? "(none)" : ctx.thinkingLevel ?? "default";
   const cfgDefault = kind === "model" ? runtime.effective.subagents.defaultModel : runtime.effective.subagents.defaultEffort;
   const sessionDefault = kind === "model" ? overrides.defaultModel : overrides.defaultEffort;
+  const card = role ? runtime.mounted.byName.get(role) : undefined;
 
   if (role) {
     const roleSession = Object.hasOwn(overrides.profiles, role) ? overrides.profiles[role]?.[kind] : undefined;
     if (roleSession) return `${roleSession} (session @${role} override)`;
-    const card = runtime.mounted.byName.get(role);
     const roleConfig = kind === "model" ? card?.model : card?.effort;
     if (roleConfig) return `${roleConfig} (profile config)`;
   }
   if (sessionDefault) return `${sessionDefault} (${role ? "session default" : "session override"})`;
   if (cfgDefault) return `${cfgDefault} (config default)`;
-  return `${parentVal} (inherit parent)`;
+  return describeInheritedParentValue(kind, card, runtime, overrides, ctx);
 }
 
 function formatStatusReport(

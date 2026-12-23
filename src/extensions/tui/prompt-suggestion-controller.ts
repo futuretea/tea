@@ -3,6 +3,7 @@ import { CURSOR_MARKER, renderFakeCursor, truncateToWidth, visibleWidth } from "
 import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import { type RouteDefinitionConfig, isVirtualModelLike } from "../../core/config/routing/config.js";
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import { recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
 import {
@@ -222,9 +223,14 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     this.notify();
   }
 
-  private isEnabledForCwd(cwd: string): { enabled: boolean; model?: string } {
+  private isEnabledForCwd(cwd: string): {
+    enabled: boolean;
+    model?: string;
+    routingRoutes: readonly RouteDefinitionConfig[];
+  } {
     const teaHome = resolveTeaHome(this.env);
-    return resolveEffectiveConfigCached(teaHome, cwd, this.env).effective.promptSuggestion;
+    const effective = resolveEffectiveConfigCached(teaHome, cwd, this.env).effective;
+    return { ...effective.promptSuggestion, routingRoutes: effective.routing?.routes ?? [] };
   }
 
   private isStillCurrent(gen: number, sessionId: string, leafId: string | null | undefined, ctx: ExtensionContext): boolean {
@@ -317,9 +323,10 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       configuredModelRef: cfg.model,
       sessionModel: ctx.model,
       registry: ctx.modelRegistry,
+      routingRoutes: cfg.routingRoutes,
     });
     if (!resolved.ok) {
-      this.lastModelError = resolved.configured ? resolved.error : undefined;
+      this.lastModelError = resolved.configured || isVirtualModelLike(ctx.model) ? resolved.error : undefined;
       this.notify();
       return;
     }

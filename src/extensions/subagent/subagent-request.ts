@@ -12,6 +12,7 @@ import {
   resolveTeaHome,
 } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import { isVirtualModelLike } from "../../core/config/routing/config.js";
 import {
   DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY,
   type ParallelSubagentTaskSpec,
@@ -177,15 +178,17 @@ export function prepareSubagentRequest(args: {
   }
 
   const pre = args.precomputed ?? precomputeSubagentContext(args.ctx, args.effective, args.teaHome);
+  const capability = resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability);
   const resolvedModel = resolveEffectiveSubagentModel({
     card,
     configDefaultModel: args.effective.subagents.defaultModel,
     overrides: pre.overrides,
     ctx: args.ctx,
+    capability,
+    routingRoutes: args.effective.routing?.routes,
   });
   if (!resolvedModel.ok) return { ok: false, error: resolvedModel.error };
 
-  const capability = resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability);
   const requestedSkills = [...(card?.defaultSkills ?? []), ...(args.task.skills ?? [])];
   const { granted, skipped } = resolveGrantedSkills(
     requestedSkills,
@@ -199,7 +202,8 @@ export function prepareSubagentRequest(args: {
     card,
     configDefaultEffort: args.effective.subagents.defaultEffort,
     overrides: pre.overrides,
-    parentThinkingLevel: args.ctx.thinkingLevel,
+    parentThinkingLevel:
+      resolvedModel.thinkingLevel ?? (isVirtualModelLike(args.ctx.model) ? undefined : args.ctx.thinkingLevel),
   });
 
   return {

@@ -1,8 +1,16 @@
+import { type ExtensionAPI, type ExtensionContext, VIRTUAL_MODEL_STATE_ENTRY } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import {
+  type VirtualRouteFooterInfo,
+  VIRTUAL_MODEL_API,
+  formatVirtualRouteFooterModel,
+} from "../../src/core/config/routing/config.js";
+import { registerTuiFooterExtension } from "../../src/extensions/tui-footer-ext.js";
+import {
   type FooterThemeAdapter,
   type FooterThemeColor,
+  type TeaFooterRenderInput,
   TokenRateTracker,
   accumulateSessionUsageEntries,
   extractSessionUsageTotals,
@@ -493,5 +501,278 @@ describe("tui-footer core", () => {
       expect(joined).toContain("\x1b]8;;file://");
       expect(stripAnsi(joined)).toContain("gpt-5");
     }
+  });
+});
+
+type FooterInputWithVirtualRoute = TeaFooterRenderInput & { virtualRoute?: VirtualRouteFooterInfo };
+
+function makeVirtualRouteFooterInput(overrides: Partial<FooterInputWithVirtualRoute>): FooterInputWithVirtualRoute {
+  return {
+    width: 110,
+    cwd: "/Users/dev/futuretea/tea",
+    homeDir: "/Users/dev",
+    gitBranch: "main",
+    provider: "tea",
+    modelId: "auto",
+    modelSupportsReasoning: false,
+    thinkingLevel: "off",
+    availableProviderCount: 2,
+    usageTotals: { input: 1200, output: 300, cacheRead: 0, cacheWrite: 0, cost: 0.01 },
+    contextUsage: { tokens: 20000, contextWindow: 200000, percent: 10 },
+    tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
+    extensionStatuses: new Map(),
+    ...overrides,
+  };
+}
+
+describe("tui-footer virtual route rendering", () => {
+  it("renders routed physical model and effort in formatter and both compact and detailed footer layouts", () => {
+    const virtualRoute: VirtualRouteFooterInfo = {
+      routeId: "auto",
+      physicalProvider: "anthropic",
+      physicalModelId: "claude-sonnet-4-6",
+      thinkingLevel: "high",
+      pin: "auto",
+    };
+
+    expect(stripAnsi(formatVirtualRouteFooterModel(virtualRoute, COLOR_THEME))).toBe("auto → claude-sonnet-4-6 · high");
+
+    for (const layout of ["compact", "detailed"] as const) {
+      const lines = renderTeaFooterLines(makeVirtualRouteFooterInput({ layout, virtualRoute }), COLOR_THEME);
+      const plain = stripAnsi(lines[0] ?? "");
+      expect(plain).toContain("auto → claude-sonnet-4-6 · high");
+      expect(plain).not.toContain("tea/auto");
+      expect(visibleWidth(lines[0] ?? "")).toBeLessThanOrEqual(110);
+    }
+  });
+
+  it("appends primary and economy pin badges and omits badge in auto mode", () => {
+    const primaryRoute: VirtualRouteFooterInfo = {
+      routeId: "auto",
+      physicalModelId: "claude-sonnet-4-6",
+      thinkingLevel: "high",
+      pin: "primary",
+    };
+    const economyRoute: VirtualRouteFooterInfo = {
+      routeId: "auto",
+      physicalModelId: "claude-haiku-4-5",
+      thinkingLevel: "low",
+      pin: "economy",
+    };
+    const autoRoute: VirtualRouteFooterInfo = {
+      routeId: "auto",
+      physicalModelId: "claude-sonnet-4-6",
+      thinkingLevel: "high",
+      pin: "auto",
+    };
+
+    expect(stripAnsi(formatVirtualRouteFooterModel(primaryRoute, COLOR_THEME))).toBe(
+      "auto → claude-sonnet-4-6 · high [pin:pri]",
+    );
+    expect(stripAnsi(formatVirtualRouteFooterModel(economyRoute, COLOR_THEME))).toBe(
+      "auto → claude-haiku-4-5 · low [pin:eco]",
+    );
+    const autoFormatted = stripAnsi(formatVirtualRouteFooterModel(autoRoute, COLOR_THEME));
+    expect(autoFormatted).toBe("auto → claude-sonnet-4-6 · high");
+    expect(autoFormatted).not.toContain("[pin:");
+
+    for (const layout of ["compact", "detailed"] as const) {
+      const priLines = renderTeaFooterLines(makeVirtualRouteFooterInput({ layout, virtualRoute: primaryRoute }), COLOR_THEME);
+      const ecoLines = renderTeaFooterLines(makeVirtualRouteFooterInput({ layout, virtualRoute: economyRoute }), COLOR_THEME);
+      const autoLines = renderTeaFooterLines(makeVirtualRouteFooterInput({ layout, virtualRoute: autoRoute }), COLOR_THEME);
+      expect(stripAnsi(priLines[0] ?? "")).toContain("auto → claude-sonnet-4-6 · high [pin:pri]");
+      expect(stripAnsi(ecoLines[0] ?? "")).toContain("auto → claude-haiku-4-5 · low [pin:eco]");
+      expect(stripAnsi(autoLines[0] ?? "")).toContain("auto → claude-sonnet-4-6 · high");
+      expect(stripAnsi(autoLines[0] ?? "")).not.toContain("[pin:");
+    }
+  });
+
+  it("falls back to the route id without an arrow before the first routed turn", () => {
+    const initialRoute: VirtualRouteFooterInfo = { routeId: "auto", pin: "auto" };
+    const pinnedInitialRoute: VirtualRouteFooterInfo = { routeId: "auto", pin: "primary" };
+
+    expect(stripAnsi(formatVirtualRouteFooterModel(initialRoute, COLOR_THEME))).toBe("auto");
+    expect(stripAnsi(formatVirtualRouteFooterModel(pinnedInitialRoute, COLOR_THEME))).toBe("auto [pin:pri]");
+
+    for (const layout of ["compact", "detailed"] as const) {
+      const initialLines = renderTeaFooterLines(makeVirtualRouteFooterInput({ layout, virtualRoute: initialRoute }), COLOR_THEME);
+      const initialPlain = stripAnsi(initialLines[0] ?? "");
+      expect(initialPlain).toContain("auto");
+      expect(initialPlain).not.toContain("→");
+      expect(initialPlain).not.toContain("tea/auto");
+      expect(initialPlain).not.toContain("[pin:");
+
+      const pinnedLines = renderTeaFooterLines(makeVirtualRouteFooterInput({ layout, virtualRoute: pinnedInitialRoute }), COLOR_THEME);
+      const pinnedPlain = stripAnsi(pinnedLines[0] ?? "");
+      expect(pinnedPlain).toContain("auto [pin:pri]");
+      expect(pinnedPlain).not.toContain("→");
+      expect(pinnedPlain).not.toContain("tea/auto");
+    }
+  });
+
+  it("fits routed labels within narrow terminal widths and strips unsafe terminal control sequences", () => {
+    const unsafeRoute: VirtualRouteFooterInfo = {
+      routeId: "auto\x1b]52;c;YWJj\x07\u202e",
+      physicalModelId: "claude\x1b]0;pwn\x07-sonnet-4-6\x1b[2J\u200f",
+      thinkingLevel: "high",
+      pin: "primary",
+    };
+
+    const formatted = formatVirtualRouteFooterModel(unsafeRoute, COLOR_THEME);
+    expect(formatted).not.toContain("\x1b]52;");
+    expect(formatted).not.toContain("\x1b]0;");
+    expect(formatted).not.toContain("\x1b[2J");
+    expect(formatted).not.toMatch(/[\u009b\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
+    expect(stripAnsi(formatted)).toBe("auto → claude-sonnet-4-6 · high [pin:pri]");
+
+    for (const layout of ["compact", "detailed"] as const) {
+      for (const width of [110, 36, 24]) {
+        const lines = renderTeaFooterLines(makeVirtualRouteFooterInput({ width, layout, virtualRoute: unsafeRoute }), COLOR_THEME);
+        const joined = lines.join("\n");
+        expect(joined).not.toContain("\x1b]52;");
+        expect(joined).not.toContain("\x1b]0;");
+        expect(joined).not.toContain("\x1b[2J");
+        expect(joined).not.toMatch(/[\u009b\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+        }
+        const plainRow0 = stripAnsi(lines[0] ?? "");
+        expect(plainRow0).toContain("auto →");
+        if (width === 110) {
+          expect(plainRow0).toContain("auto → claude-sonnet-4-6 · high [pin:pri]");
+        }
+      }
+    }
+  });
+
+  it("reads branch virtual-model state, invalidates render cache on changes, and redraws on tea:route-state-changed", () => {
+    const handlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => void>>();
+    const eventListeners = new Map<string, Set<(data: unknown) => void>>();
+    let unsubscribed = false;
+
+    const pi = {
+      on(ev: string, fn: (e: unknown, ctx: ExtensionContext) => void) {
+        const list = handlers.get(ev) ?? [];
+        list.push(fn);
+        handlers.set(ev, list);
+      },
+      registerCommand() {},
+      appendEntry() {},
+      events: {
+        on(channel: string, handler: (data: unknown) => void) {
+          const set = eventListeners.get(channel) ?? new Set();
+          set.add(handler);
+          eventListeners.set(channel, set);
+          return () => {
+            unsubscribed = true;
+            set.delete(handler);
+          };
+        },
+        emit(channel: string, data: unknown) {
+          for (const fn of eventListeners.get(channel) ?? []) fn(data);
+        },
+      },
+    } as unknown as ExtensionAPI;
+
+    registerTuiFooterExtension(pi, {});
+
+    let branch: Array<Record<string, unknown>> = [];
+    let footerFactory: ((
+      tui: { requestRender(): void },
+      theme: FooterThemeAdapter,
+      data: { getGitBranch(): string | null; getExtensionStatuses(): Map<string, string>; getAvailableProviderCount(): number; onBranchChange(): () => void },
+    ) => { render(w: number): string[]; dispose?(): void }) | undefined;
+
+    const ctx = {
+      cwd: "/Users/dev/futuretea/tea",
+      hasUI: true,
+      mode: "tui",
+      model: { provider: "tea", id: "auto", api: VIRTUAL_MODEL_API, reasoning: false },
+      sessionManager: {
+        getSessionId: () => "s-route",
+        getBranch: () => branch,
+        getEntries: () => branch,
+      },
+      getContextUsage: () => undefined,
+      ui: {
+        setFooter(factory: typeof footerFactory) {
+          footerFactory = factory;
+        },
+        notify() {},
+      },
+    } as unknown as ExtensionContext;
+
+    for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+    expect(typeof footerFactory).toBe("function");
+
+    let renderRequests = 0;
+    const component = footerFactory!(
+      { requestRender: () => { renderRequests += 1; } },
+      COLOR_THEME,
+      { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 2, onBranchChange: () => () => {} },
+    );
+
+    // Before first routed turn: routeId only, no arrow
+    const initial = stripAnsi(component.render(110)[0] ?? "");
+    expect(initial).toContain("auto");
+    expect(initial).not.toContain("→");
+
+    // Routed turn updates branch state -> render key invalidates cache
+    branch = [
+      {
+        type: "custom",
+        customType: VIRTUAL_MODEL_STATE_ENTRY,
+        data: {
+          provider: "tea",
+          modelId: "auto",
+          state: {
+            tier: "primary",
+            modelRef: "anthropic/claude-sonnet-4-6",
+            thinkingLevel: "high",
+            pin: "auto",
+            lastReason: "complex task",
+            lastSource: "heuristic",
+            history: [],
+          },
+        },
+      },
+    ];
+    const routed = stripAnsi(component.render(110)[0] ?? "");
+    expect(routed).toContain("auto → claude-sonnet-4-6 · high");
+
+    // /route pin emits tea:route-state-changed and updates branch state (bare modelRef without "/" also handled)
+    branch = [
+      ...branch,
+      {
+        type: "custom",
+        customType: VIRTUAL_MODEL_STATE_ENTRY,
+        data: {
+          provider: "tea",
+          modelId: "auto",
+          state: {
+            tier: "economy",
+            modelRef: "claude-haiku-4-5",
+            thinkingLevel: "low",
+            pin: "economy",
+            lastReason: "pinned to economy",
+            lastSource: "pin",
+            history: [],
+          },
+        },
+      },
+    ];
+    const beforeEmit = renderRequests;
+    pi.events.emit("tea:route-state-changed", { routeId: "auto" });
+    expect(renderRequests).toBe(beforeEmit + 1);
+    const pinned = stripAnsi(component.render(110)[0] ?? "");
+    expect(pinned).toContain("auto → claude-haiku-4-5 · low [pin:eco]");
+
+    // session_shutdown unsubscribes from tea:route-state-changed
+    for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
+    expect(unsubscribed).toBe(true);
+    const afterShutdown = renderRequests;
+    pi.events.emit("tea:route-state-changed", { routeId: "auto" });
+    expect(renderRequests).toBe(afterShutdown);
+    component.dispose?.();
   });
 });

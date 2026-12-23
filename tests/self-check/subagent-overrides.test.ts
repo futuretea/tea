@@ -2,10 +2,17 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as btwSideSession from "../../src/core/btw/side-session.js";
+import { VIRTUAL_MODEL_API, VIRTUAL_ROUTE_PROVIDER } from "../../src/core/config/routing/config.js";
+import { registerBtwExtension } from "../../src/extensions/btw/index.js";
+import { resolveBtwSessionModelAndEffort } from "../../src/extensions/btw/suggestion.js";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
 import { SubagentRunHistoryStore } from "../../src/core/subagent-activity.js";
-import { precomputeSubagentContext, prepareSubagentRequest } from "../../src/extensions/subagent/subagent-request.js";
+import { BackgroundSubagentManager } from "../../src/extensions/subagent/background-manager.js";
+import { pickSubagentModelWithEffortCascade, resolveTargetSubagentEfforts } from "../../src/extensions/subagent/subagent-model-cascade.js";
+import { buildSubagentDashboardData } from "../../src/extensions/subagent/subagent-panel.js";
+import { loadSubagentRuntimeContext, precomputeSubagentContext, prepareSubagentRequest } from "../../src/extensions/subagent/subagent-request.js";
 import { persistRunHistory } from "../../src/extensions/subagent-ui.js";
 
 const tempDirs: string[] = [];
@@ -17,6 +24,7 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) rmSync(dir, { recursive: true, force: true });
@@ -27,6 +35,8 @@ interface MockModel {
   provider: string;
   id: string;
   authed: boolean;
+  api?: string;
+  reasoning?: boolean;
 }
 
 interface RegisteredCmd {
@@ -80,7 +90,7 @@ function createOverrideHarness(env: NodeJS.ProcessEnv, models: MockModel[]) {
     cwd: string,
     opts: {
       hasUI?: boolean;
-      parentModel?: { provider: string; id: string };
+      parentModel?: { provider: string; id: string; api?: string; reasoning?: boolean };
       thinkingLevel?: string;
       modelsOverride?: MockModel[];
     } = {},
@@ -93,7 +103,13 @@ function createOverrideHarness(env: NodeJS.ProcessEnv, models: MockModel[]) {
       model: opts.parentModel ?? { provider: "parent", id: "parent-main" },
       thinkingLevel: opts.thinkingLevel,
       modelRegistry: {
-        getAll: () => activeModels.map((m) => ({ provider: m.provider, id: m.id })),
+        getAll: () =>
+          activeModels.map((m) => ({
+            provider: m.provider,
+            id: m.id,
+            ...(m.api ? { api: m.api } : {}),
+            ...(m.reasoning !== undefined ? { reasoning: m.reasoning } : {}),
+          })),
         hasConfiguredAuth: (m: { provider: string; id: string }) =>
           activeModels.some((item) => item.provider === m.provider && item.id === m.id && item.authed),
       },
@@ -606,5 +622,230 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     expect(mountCalls).toBe(2);
     // Underlying resolveExternalMounts result is memoized by reference
     expect(origGet()).toBe(origGet());
+  });
+
+  it("unwraps virtual session routes across subagents, parallel clamp, /agents status/dashboard/picker, and effort inspection", async () => {
+    const teaHome = makeTempDir("tea-route-sub-home-");
+    const repo = makeTempDir("tea-route-sub-repo-");
+    const agentsDir = join(repo, "agents");
+    mkdirSync(agentsDir, { recursive: true });
+    writeFileSync(join(agentsDir, "reader.md"), "---\nname: reader\ndescription: Reader\n---\nInspect.\n", "utf8");
+    writeFileSync(join(agentsDir, "writer.md"), "---\nname: writer\ndescription: Writer\n---\nEdit.\n", "utf8");
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: { agents: [agentsDir] },
+        subagents: {
+          defaultCapability: "readonly",
+          profiles: {
+            reader: { capability: "readonly-shell" },
+            writer: { capability: "write" },
+          },
+        },
+        routing: {
+          routes: [
+            {
+              id: "auto",
+              name: "Auto Router",
+              economy: { model: "prov/eco", effort: "low" },
+              primary: { model: "prov/pri", effort: "high" },
+            },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    const routeModels: MockModel[] = [
+      { provider: "prov", id: "eco", authed: true, api: "openai-responses", reasoning: false },
+      { provider: "prov", id: "pri", authed: true, api: "anthropic-messages", reasoning: true },
+      { provider: VIRTUAL_ROUTE_PROVIDER, id: "auto", authed: true, api: VIRTUAL_MODEL_API, reasoning: false },
+    ];
+    const virtualParent = { provider: VIRTUAL_ROUTE_PROVIDER, id: "auto", api: VIRTUAL_MODEL_API, reasoning: false };
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const h = createOverrideHarness(env, routeModels);
+    const ctx = h.makeCtx(repo, { hasUI: true, parentModel: virtualParent, thinkingLevel: "off" });
+    await h.emit("session_start", { type: "session_start" }, ctx);
+
+    // 1. Subagent execution unwraps economy for readonly-shell and primary for write, inheriting tier effort (not dummy "off")
+    const readerRes = await runPreAbortedSubagent(h.tools, { agent: "reader", prompt: "inspect" }, ctx);
+    expect(readerRes.details?.model).toBe("prov/eco");
+    expect(readerRes.details?.effort).toBe("low");
+    expect(readerRes.details?.effortPolicy).toBe("inherit_parent");
+
+    const writerRes = await runPreAbortedSubagent(h.tools, { agent: "writer", prompt: "edit" }, ctx);
+    expect(writerRes.details?.model).toBe("prov/pri");
+    expect(writerRes.details?.effort).toBe("high");
+    expect(writerRes.details?.effortPolicy).toBe("inherit_parent");
+
+    // 2. parallel_readonly_subagents clamps @writer to readonly BEFORE unwrapping -> economy model & effort
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const parRes = (await h.tools.get("parallel_readonly_subagents")!.execute(
+      "p-route",
+      { tasks: [{ agent: "writer", prompt: "read only check" }] },
+      preAborted.signal,
+      undefined,
+      ctx,
+    )) as { details?: { results?: Array<{ result: { model?: string; effort?: string } }> } };
+    expect(parRes.details?.results?.[0]?.result.model).toBe("prov/eco");
+    expect(parRes.details?.results?.[0]?.result.effort).toBe("low");
+
+    // 3. /agents model status & effort status reflect unwrapped models and efforts per role capability
+    await h.runCmd("agents", "model status", ctx);
+    const modelStatus = h.notifications.at(-1)?.message ?? "";
+    expect(modelStatus).toContain("- default: prov/eco (inherit parent)");
+    expect(modelStatus).toContain("- @reader: prov/eco (inherit parent)");
+    expect(modelStatus).toContain("- @writer: prov/pri (inherit parent)");
+
+    await h.runCmd("agents", "effort status", ctx);
+    const effortStatus = h.notifications.at(-1)?.message ?? "";
+    expect(effortStatus).toContain("- default: low (inherit parent)");
+    expect(effortStatus).toContain("- @reader: low (inherit parent)");
+    expect(effortStatus).toContain("- @writer: high (inherit parent)");
+
+    // 4. Dashboard data matches unwrapped physical models and tier efforts
+    const runtime = loadSubagentRuntimeContext(repo, env);
+    const dash = buildSubagentDashboardData({
+      ctx,
+      effective: runtime.effective,
+      mounted: runtime.mounted,
+      historyStore: new SubagentRunHistoryStore(),
+      bgManager: new BackgroundSubagentManager(),
+    });
+    expect(dash.agents.find((a) => a.isDefault)).toMatchObject({ modelLabel: "prov/eco", effortLabel: "low" });
+    expect(dash.agents.find((a) => a.name === "reader")).toMatchObject({ modelLabel: "prov/eco", effortLabel: "low" });
+    expect(dash.agents.find((a) => a.name === "writer")).toMatchObject({ modelLabel: "prov/pri", effortLabel: "high" });
+
+    // 5. Completions and interactive picker exclude tea/auto; explicit /agents model tea/auto fails closed
+    const comps = h.commands.get("agents")!.getArgumentCompletions!("model ") ?? [];
+    expect(comps.some((c) => c.value.includes("tea/auto"))).toBe(false);
+    expect(comps.some((c) => c.value === "model prov/eco")).toBe(true);
+
+    await h.runCmd("agents", "model tea/auto", ctx);
+    expect(h.notifications.at(-1)?.level).toBe("warning");
+    expect(h.notifications.at(-1)?.message).toMatch(/virtual|physical/i);
+
+    h.selectPrompts.length = 0;
+    h.selectQueue.push(undefined);
+    await pickSubagentModelWithEffortCascade({
+      ctx,
+      title: "Pick subagent model",
+      targetLabel: "default subagents",
+      customGroups: [],
+      clearLabel: "clear",
+      env,
+    });
+    expect(h.selectPrompts[0]?.options.some((opt) => opt.includes("tea/auto"))).toBe(false);
+    expect(h.selectPrompts[0]?.options.some((opt) => opt.includes("prov/eco"))).toBe(true);
+
+    // 6. resolveTargetSubagentEfforts inspects unwrapped physical model reasoning capabilities
+    expect(
+      resolveTargetSubagentEfforts(ctx, undefined, { routingRoutes: runtime.effective.routing.routes, capability: "readonly" }),
+    ).toEqual(["off"]);
+    expect(
+      resolveTargetSubagentEfforts(ctx, undefined, { routingRoutes: runtime.effective.routing.routes, capability: "write" }),
+    ).toContain("high");
+  });
+
+  it("unwraps virtual session routes for /btw modes (model + effort) and fails closed on broken routes", async () => {
+    const teaHome = makeTempDir("tea-route-btw-home-");
+    const repo = makeTempDir("tea-route-btw-repo-");
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        routing: {
+          routes: [
+            {
+              id: "auto",
+              name: "Auto Router",
+              economy: { model: "prov/eco", effort: "low" },
+              primary: { model: "prov/pri", effort: "high" },
+            },
+            {
+              id: "no-effort",
+              name: "No Effort Router",
+              economy: { model: "prov/eco" },
+              primary: { model: "prov/pri" },
+            },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    const ecoModel = { provider: "prov", id: "eco", api: "openai-responses", reasoning: true };
+    const priModel = { provider: "prov", id: "pri", api: "anthropic-messages", reasoning: true };
+    const virtualAuto = { provider: VIRTUAL_ROUTE_PROVIDER, id: "auto", api: VIRTUAL_MODEL_API, reasoning: false };
+    const virtualNoEffort = { provider: VIRTUAL_ROUTE_PROVIDER, id: "no-effort", api: VIRTUAL_MODEL_API, reasoning: false };
+    const virtualMissing = { provider: VIRTUAL_ROUTE_PROVIDER, id: "missing", api: VIRTUAL_MODEL_API, reasoning: false };
+    const allModels = [ecoModel, priModel, virtualAuto, virtualNoEffort, virtualMissing];
+    const registry = {
+      getAll: () => allModels,
+      hasConfiguredAuth: (m: { provider: string; id: string }) => m.provider === "prov" || m.provider === VIRTUAL_ROUTE_PROVIDER,
+    };
+
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const commands = new Map<string, RegisteredCmd>();
+    const pi = {
+      on() { return () => {}; },
+      registerCommand(name: string, opts: RegisteredCmd) { commands.set(name, opts); },
+      registerShortcut() {},
+      sendUserMessage() {},
+      getThinkingLevel: () => "medium",
+    } as unknown as ExtensionAPI;
+
+    const makeBtwCtx = (model: unknown): ExtensionContext => ({
+      cwd: repo,
+      mode: "print",
+      hasUI: false,
+      model,
+      modelRegistry: registry,
+      sessionManager: { getEntries: () => [], getBranch: () => [], getLeafId: () => null },
+      ui: { notify: () => {} },
+    }) as unknown as ExtensionContext;
+
+    // Direct helper check: tier without explicit effort falls back to pi.getThinkingLevel()
+    const noEffortResolved = resolveBtwSessionModelAndEffort({
+      ctx: makeBtwCtx(virtualNoEffort),
+      mode: "readonly",
+      routes: loadSubagentRuntimeContext(repo, env).effective.routing.routes,
+      pi,
+    });
+    expect(noEffortResolved).toEqual({ ok: true, model: ecoModel, thinkingLevel: "medium" });
+
+    registerBtwExtension(pi, env);
+    const btwCmd = commands.get("btw")!;
+    const received: Array<{ mode: string; model: unknown; thinkingLevel?: string }> = [];
+    const spy = vi.spyOn(btwSideSession, "createBtwSideSession").mockImplementation(async (opts) => {
+      received.push({ mode: opts.mode, model: opts.model, thinkingLevel: opts.thinkingLevel });
+      return {
+        mode: opts.mode,
+        modelId: (opts.model as { id?: string } | undefined)?.id,
+        thinkingLevel: opts.thinkingLevel ?? "off",
+        ask: async () => "ok",
+        abort: async () => {},
+        summarize: async () => "sum",
+        getExchanges: () => [],
+        getActiveToolNames: () => [],
+        isBusy: () => false,
+        dispose: () => {},
+      };
+    });
+
+    await btwCmd.handler("ask check this", makeBtwCtx(virtualAuto));
+    await btwCmd.handler("deep question", makeBtwCtx(virtualAuto));
+    await btwCmd.handler("tangent side topic", makeBtwCtx(virtualAuto));
+
+    expect(received).toEqual([
+      { mode: "readonly", model: ecoModel, thinkingLevel: "low" },
+      { mode: "contextual", model: priModel, thinkingLevel: "high" },
+      { mode: "tangent", model: priModel, thinkingLevel: "high" },
+    ]);
+
+    // Missing/broken virtual route fails closed without calling createBtwSideSession
+    const callsBeforeFailure = spy.mock.calls.length;
+    await expect(btwCmd.handler("ask broken", makeBtwCtx(virtualMissing))).rejects.toThrow(/missing|route/i);
+    expect(spy.mock.calls.length).toBe(callsBeforeFailure);
   });
 });

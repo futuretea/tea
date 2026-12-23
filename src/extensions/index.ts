@@ -11,6 +11,7 @@ import { registerGuardGateExtension } from "./guard-gate-ext.js";
 import { registerMountsExtension } from "./mounts-ext.js";
 import { registerPlanExtension } from "./plan/index.js";
 import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
+import { registerRouterExtension } from "./router/index.js";
 import { registerAutoUpdateExtension } from "./session/auto-update-ext.js";
 import { registerStartupHeaderExtension } from "./startup-header-ext.js";
 import { registerSubagentExtension } from "./subagent-ext.js";
@@ -21,6 +22,7 @@ import { registerWorkingStatusExtension } from "./working-status-ext.js";
 
 export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   registerMountsExtension(pi, env);
+  registerRouterExtension(pi, env);
   const { markWorkspaceMutated } = registerGuardGateExtension(pi, env);
   registerPlanExtension(pi, env);
   const foregroundSubagents = new ForegroundSubagentTracker();

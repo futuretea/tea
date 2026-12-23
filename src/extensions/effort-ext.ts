@@ -7,6 +7,7 @@ import {
   persistDefaultPiThinkingLevel,
   readPersistedPiDefaults,
 } from "../core/config/default-model-store.js";
+import { isVirtualModelLike } from "../core/config/routing/config.js";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-schema.js";
 import { redactHighConfidenceSecrets } from "../core/guardrails.js";
 import type { PickerModelItem } from "../core/tui/model-picker-state.js";
@@ -138,6 +139,25 @@ async function handleEffortCommand(
   const current = pi.getThinkingLevel();
   const tokens = args.trim().split(/\s+/).filter(Boolean);
 
+  if (tokens.length === 1) {
+    const normalized = (tokens[0] ?? "").toLowerCase();
+    if (normalized === "help" || normalized === "-h" || normalized === "--help") {
+      safeNotify(ctx, `${EFFORT_USAGE} (available: ${available.join(", ")})`, "info");
+      return;
+    }
+  }
+
+  if (isVirtualModelLike(ctx.model)) {
+    const model = ctx.model as { provider?: unknown; id?: unknown };
+    const ref = `${String(model.provider ?? "tea")}/${String(model.id ?? "route")}`;
+    safeNotify(
+      ctx,
+      `Reasoning effort for virtual route "${ref}" is managed per route tier. Use /route pin primary|economy|auto to override.`,
+      "info",
+    );
+    return;
+  }
+
   if (tokens.length === 0) {
     await pickMainEffortInteractively(pi, ctx, current, available, env, signal);
     return;
@@ -149,10 +169,6 @@ async function handleEffortCommand(
 
   const raw = tokens[0] ?? "";
   const normalized = raw.toLowerCase();
-  if (normalized === "help" || normalized === "-h" || normalized === "--help") {
-    safeNotify(ctx, `${EFFORT_USAGE} (available: ${available.join(", ")})`, "info");
-    return;
-  }
   if (normalized === "status") {
     safeNotify(ctx, `Main session effort: ${current} (available: ${available.join(", ")})`, "info");
     return;

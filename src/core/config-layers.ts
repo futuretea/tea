@@ -14,6 +14,7 @@ import { mergeDisplayLayer } from "./config/display-config.js";
 import { mergeModelsConfig } from "./config/model-groups.js";
 import { syncPiSettingsFile } from "./config/pi-settings-sync.js";
 import { mergePromptSuggestionConfig } from "./config/prompt-suggestion-config.js";
+import { createEmptyRoutingConfig, mergeRoutingConfig } from "./config/routing/config.js";
 
 export * from "./config-schema.js";
 
@@ -397,6 +398,7 @@ function mergeGlobalLayer(
   raw: Record<string, unknown>,
   layer: "shared" | "local",
   warnings: string[],
+  errors: string[],
   explicitCapabilityProfiles: Set<string>,
   thinkingSyncState: { explicitHide?: boolean },
 ): void {
@@ -406,6 +408,7 @@ function mergeGlobalLayer(
   mergePromptSuggestionConfig(effective.promptSuggestion, raw.promptSuggestion);
   mergeAutoUpdateConfig(effective.autoUpdate, raw.autoUpdate);
   mergeModelsConfig(effective.models, raw.models);
+  mergeRoutingConfig(effective.routing, raw.routing, layer, warnings, errors);
   mergeMounts(effective.mounts, raw.mounts);
   mergeMountsAppend(effective.mounts, raw.mountsAppend);
   mergeSubagents(effective.subagents, raw.subagents, warnings, explicitCapabilityProfiles);
@@ -533,6 +536,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     promptSuggestion: { enabled: true },
     autoUpdate: { enabled: true },
     models: { groups: [] },
+    routing: createEmptyRoutingConfig(),
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET } },
     guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [] },
     subagents: { defaultCapability: "readonly", profiles: {} },
@@ -543,14 +547,14 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
   const sharedRaw = readOptionalJson(sharedPath, warnings, errors);
   if (sharedRaw) {
     sources.push(sharedPath);
-    mergeGlobalLayer(effective, sharedRaw, "shared", warnings, explicitCapabilityProfiles, thinkingSyncState);
+    mergeGlobalLayer(effective, sharedRaw, "shared", warnings, errors, explicitCapabilityProfiles, thinkingSyncState);
   }
 
   const localPath = resolveLocalConfigPath(teaHome);
   const localRaw = readOptionalJson(localPath, warnings, errors);
   if (localRaw) {
     sources.push(localPath);
-    mergeGlobalLayer(effective, localRaw, "local", warnings, explicitCapabilityProfiles, thinkingSyncState);
+    mergeGlobalLayer(effective, localRaw, "local", warnings, errors, explicitCapabilityProfiles, thinkingSyncState);
   }
 
   applyBundledPacks(effective, explicitCapabilityProfiles, warnings);

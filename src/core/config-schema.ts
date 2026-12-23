@@ -92,6 +92,35 @@ export interface ModelsConfig {
   groups: ModelGroupConfig[];
 }
 
+export type RouteTierName = "economy" | "primary" | "fallback";
+export type RoutePinMode = "auto" | "economy" | "primary";
+export type RouteConsumerTier = "economy" | "primary";
+
+export interface RouteTierConfig {
+  model: string;
+  effort?: SubagentEffort;
+}
+
+export interface RouteClassifierConfig {
+  model: string;
+  timeoutMs: number;
+}
+
+export interface RouteDefinitionConfig {
+  id: string;
+  name: string;
+  economy: RouteTierConfig;
+  primary: RouteTierConfig;
+  fallback: string[];
+  classifier?: RouteClassifierConfig;
+  primarySkills: string[];
+  primaryPatterns: string[];
+}
+
+export interface RoutingConfig {
+  routes: RouteDefinitionConfig[];
+}
+
 export interface ProtectedPathRule {
   glob: string;
   reason?: string;
@@ -135,6 +164,7 @@ export interface TeaEffectiveConfig {
   promptSuggestion: PromptSuggestionConfig;
   autoUpdate: AutoUpdateConfig;
   models: ModelsConfig;
+  routing: RoutingConfig;
   mounts: MountsConfig;
   guardrails: GuardrailsConfig;
   subagents: SubagentsConfig;

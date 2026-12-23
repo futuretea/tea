@@ -3,6 +3,7 @@ import { matchesKey } from "@earendil-works/pi-tui";
 import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import type { ModelGroupConfig } from "../../core/config-schema.js";
 import { groupModels } from "../../core/config/model-groups.js";
+import { isVirtualModelLike } from "../../core/config/routing/config.js";
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import {
   type TuiMouseEventLike,
@@ -270,15 +271,16 @@ class TeaGroupedModelPickerComponent {
 export function createModelRegistryRefresher(
   registry: unknown,
   env: NodeJS.ProcessEnv = process.env,
+  options?: { readonly excludeVirtual?: boolean },
 ): ModelPickerRefresher | undefined {
   const reg = registry as {
     refresh?: (opts?: { force?: boolean; signal?: AbortSignal }) => Promise<{ aborted?: boolean; errors?: ReadonlyMap<string, unknown> } | undefined>;
   } | undefined;
   if (env.PI_OFFLINE || typeof reg?.refresh !== "function") return undefined;
   return async ({ force, signal }) => {
-    const beforeCount = listAuthenticatedPickerModels(registry).length;
+    const beforeCount = listAuthenticatedPickerModels(registry, options).length;
     const res = await reg.refresh!({ force, signal });
-    const models = listAuthenticatedPickerModels(registry);
+    const models = listAuthenticatedPickerModels(registry, options);
     if (res?.aborted) return { models, ...(force ? { error: "Refresh timed out" } : {}) };
     const errCount = res?.errors instanceof Map ? res.errors.size : 0;
     if (errCount > 0) {
@@ -294,32 +296,46 @@ export function createModelRegistryRefresher(
   };
 }
 
-export function listAuthenticatedPickerModels(registry: unknown): PickerModelItem[] {
+function toAuthenticatedPickerModelItem(
+  raw: { provider?: unknown; id?: unknown; name?: unknown; reasoning?: unknown } | undefined,
+  hasConfiguredAuth: ((model: unknown) => boolean) | undefined,
+  excludeVirtual: boolean,
+): PickerModelItem | null {
+  if (!raw || typeof raw.provider !== "string" || typeof raw.id !== "string") return null;
+  if (excludeVirtual && isVirtualModelLike(raw)) return null;
+  const provider = raw.provider.trim();
+  const id = raw.id.trim();
+  if (!provider || !id) return null;
+  if (typeof hasConfiguredAuth === "function" && !hasConfiguredAuth(raw)) return null;
+  return {
+    provider,
+    id,
+    ref: `${provider}/${id}`,
+    ...(typeof raw.name === "string" && raw.name.trim() ? { name: raw.name.trim() } : {}),
+    ...(typeof raw.reasoning === "boolean" ? { reasoning: raw.reasoning } : {}),
+    raw,
+  };
+}
+
+export function listAuthenticatedPickerModels(
+  registry: unknown,
+  options?: { readonly excludeVirtual?: boolean },
+): PickerModelItem[] {
   const reg = registry as {
     getAll?: () => ReadonlyArray<{ provider?: unknown; id?: unknown; name?: unknown; reasoning?: unknown }>;
     hasConfiguredAuth?: (model: unknown) => boolean;
   } | undefined;
   if (!reg || typeof reg.getAll !== "function") return [];
+  const excludeVirtual = Boolean(options?.excludeVirtual);
   const seen = new Set<string>();
   const out: PickerModelItem[] = [];
   for (const raw of reg.getAll()) {
-    if (!raw || typeof raw.provider !== "string" || typeof raw.id !== "string") continue;
-    const provider = raw.provider.trim();
-    const id = raw.id.trim();
-    if (!provider || !id) continue;
-    if (typeof reg.hasConfiguredAuth === "function" && !reg.hasConfiguredAuth(raw)) continue;
-    const ref = `${provider}/${id}`;
-    const key = ref.toLowerCase();
+    const item = toAuthenticatedPickerModelItem(raw, reg.hasConfiguredAuth, excludeVirtual);
+    if (!item) continue;
+    const key = item.ref.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({
-      provider,
-      id,
-      ref,
-      ...(typeof raw.name === "string" && raw.name.trim() ? { name: raw.name.trim() } : {}),
-      ...(typeof raw.reasoning === "boolean" ? { reasoning: raw.reasoning } : {}),
-      raw,
-    });
+    out.push(item);
   }
   return out;
 }

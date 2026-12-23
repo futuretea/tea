@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { hyperlink, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { type VirtualRouteFooterInfo, formatVirtualRouteFooterModel } from "./config/routing/config.js";
 import { sanitizeTerminalInlineText } from "./guard/terminal-sanitize.js";
 import { formatCompactTokens, formatTurnDuration, truncateAnsiToWidth } from "./tui/turn-telemetry.js";
 
@@ -57,6 +58,7 @@ export interface TeaFooterRenderInput {
   modelId?: string;
   modelSupportsReasoning?: boolean;
   thinkingLevel?: string;
+  virtualRoute?: VirtualRouteFooterInfo;
   availableProviderCount?: number;
   usageTotals: FooterUsageTotals;
   contextUsage?: FooterContextUsage;
@@ -385,6 +387,7 @@ function formatStatsLeft(
 }
 
 function formatModelRight(input: TeaFooterRenderInput, theme: FooterThemeAdapter): string {
+  if (input.virtualRoute) return formatVirtualRouteFooterModel(input.virtualRoute, theme);
   const modelId = sanitizeFooterPlainText(input.modelId || "") || "no-model";
   const provider = input.provider ? sanitizeFooterPlainText(input.provider) : "";
   const showProvider = (input.availableProviderCount ?? 0) > 1 && Boolean(provider);

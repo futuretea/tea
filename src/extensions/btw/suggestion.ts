@@ -1,7 +1,13 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { BtwExchange } from "../../core/btw/side-session.js";
+import type { BtwExchange, BtwThreadMode } from "../../core/btw/side-session.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import {
+  type RouteDefinitionConfig,
+  type RoutingModelRegistryLike,
+  isVirtualModelLike,
+  unwrapVirtualRouteTarget,
+} from "../../core/config/routing/config.js";
 import { recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
 import {
   PROMPT_SUGGESTION_TIMEOUT_MS,
@@ -13,6 +19,26 @@ import {
   validatePromptSuggestion,
 } from "../../core/suggestion/prompt-suggestion.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
+
+export function resolveBtwSessionModelAndEffort(args: {
+  ctx: ExtensionContext;
+  mode: BtwThreadMode;
+  routes: readonly RouteDefinitionConfig[];
+  pi: ExtensionAPI;
+}): { ok: true; model: unknown; thinkingLevel?: string } | { ok: false; error: string } {
+  const defaultThinking = typeof args.pi.getThinkingLevel === "function" ? args.pi.getThinkingLevel() : undefined;
+  if (!isVirtualModelLike(args.ctx.model)) {
+    return { ok: true, model: args.ctx.model, thinkingLevel: defaultThinking };
+  }
+  const unwrapped = unwrapVirtualRouteTarget({
+    sessionModel: args.ctx.model,
+    routes: args.routes,
+    consumerTier: args.mode === "readonly" ? "economy" : "primary",
+    registry: args.ctx.modelRegistry as RoutingModelRegistryLike | undefined,
+  });
+  if (!unwrapped.ok) return unwrapped;
+  return { ok: true, model: unwrapped.model, thinkingLevel: unwrapped.thinkingLevel ?? defaultThinking };
+}
 
 function exchangesToEntries(exchanges: readonly BtwExchange[]): PromptSuggestionEntryLike[] {
   const entries: PromptSuggestionEntryLike[] = [];
@@ -77,8 +103,13 @@ export class BtwSuggestionController {
     }
   }
 
-  private readConfig(cwd: string): { enabled: boolean; model?: string } {
-    return resolveEffectiveConfigCached(resolveTeaHome(this.env), cwd, this.env).effective.promptSuggestion;
+  private readConfig(cwd: string): {
+    enabled: boolean;
+    model?: string;
+    routingRoutes: readonly RouteDefinitionConfig[];
+  } {
+    const effective = resolveEffectiveConfigCached(resolveTeaHome(this.env), cwd, this.env).effective;
+    return { ...effective.promptSuggestion, routingRoutes: effective.routing?.routes ?? [] };
   }
 
   scheduleAfterTurn(args: ScheduleBtwSuggestionArgs): void {
@@ -97,6 +128,7 @@ export class BtwSuggestionController {
       configuredModelRef: cfg.model,
       sessionModel: args.sessionModel ?? ctx.model,
       registry: ctx.modelRegistry,
+      routingRoutes: cfg.routingRoutes,
     });
     if (!resolved.ok) return;
 

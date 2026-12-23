@@ -5,7 +5,14 @@ import {
   type SubagentModelRegistryLike,
   resolveSubagentModel,
 } from "../core/agent-cards.js";
-import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-layers.js";
+import { type SubagentCapability, type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-layers.js";
+import {
+  type RouteDefinitionConfig,
+  type RoutingModelRegistryLike,
+  isVirtualModelLike,
+  resolveRouteConsumerTierForSubagent,
+  unwrapVirtualRouteTarget,
+} from "../core/config/routing/config.js";
 import type { SubagentEffortPolicy } from "../core/subagent-policy.js";
 import { findLatestBranchCustomEntryData, readSessionReadonlyMode } from "./session/branch-state.js";
 
@@ -166,12 +173,29 @@ export function resolveEffectiveSubagentModel(args: {
   configDefaultModel?: string;
   overrides: SubagentSessionOverrides;
   ctx: ExtensionContext;
-}): { ok: true; model: unknown } | { ok: false; error: string } {
+  capability?: SubagentCapability;
+  routingRoutes?: readonly RouteDefinitionConfig[];
+}): { ok: true; model: unknown; thinkingLevel?: SubagentEffort } | { ok: false; error: string } {
   const roleOverride = args.card && Object.hasOwn(args.overrides.profiles, args.card.name)
     ? args.overrides.profiles[args.card.name]?.model
     : undefined;
   const targetRef = roleOverride ?? args.card?.model ?? args.overrides.defaultModel ?? args.configDefaultModel;
   if (!targetRef) {
+    if (isVirtualModelLike(args.ctx.model)) {
+      const consumerTier = resolveRouteConsumerTierForSubagent(args.capability ?? "readonly");
+      const unwrapped = unwrapVirtualRouteTarget({
+        sessionModel: args.ctx.model,
+        routes: args.routingRoutes ?? [],
+        consumerTier,
+        registry: args.ctx.modelRegistry as RoutingModelRegistryLike | undefined,
+      });
+      if (!unwrapped.ok) return { ok: false, error: unwrapped.error };
+      return {
+        ok: true,
+        model: unwrapped.model,
+        ...(unwrapped.thinkingLevel !== undefined ? { thinkingLevel: unwrapped.thinkingLevel } : {}),
+      };
+    }
     return { ok: true, model: args.ctx.model };
   }
   const resolved = resolveSubagentModel(targetRef, args.ctx.modelRegistry);
@@ -217,6 +241,7 @@ export function listAuthenticatedModelRefs(registry: SubagentModelRegistryLike |
   const seen = new Set<string>();
   const refs: string[] = [];
   for (const model of registry.getAll() as ReadonlyArray<SubagentModelDescriptor>) {
+    if (isVirtualModelLike(model)) continue;
     if (!registry.hasConfiguredAuth(model)) continue;
     const ref = `${model.provider}/${model.id}`;
     if (seen.has(ref)) continue;

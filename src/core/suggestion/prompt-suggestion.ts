@@ -1,5 +1,11 @@
 import { type SubagentModelDescriptor, resolveSubagentModel } from "../agent-cards.js";
 import {
+  type RouteDefinitionConfig,
+  type RoutingModelRegistryLike,
+  isVirtualModelLike,
+  unwrapVirtualRouteTarget,
+} from "../config/routing/config.js";
+import {
   type PromptSuggestionContextEntryLike,
   type PromptSuggestionContextMessageLike,
   type PromptSuggestionMode,
@@ -386,6 +392,7 @@ export function resolvePromptSuggestionModel<TModel extends SubagentModelDescrip
   readonly configuredModelRef?: string;
   readonly sessionModel?: TModel;
   readonly registry: { getAll(): ReadonlyArray<TModel>; hasConfiguredAuth(model: TModel): boolean } | undefined;
+  readonly routingRoutes?: readonly RouteDefinitionConfig[];
 }): PromptSuggestionModelResult<TModel> {
   const configuredRef = args.configuredModelRef?.trim();
   if (configuredRef) {
@@ -401,6 +408,18 @@ export function resolvePromptSuggestionModel<TModel extends SubagentModelDescrip
   }
   if (!args.sessionModel) {
     return { ok: false, configured: false, error: "No active session model available for prompt suggestions." };
+  }
+  if (isVirtualModelLike(args.sessionModel)) {
+    const unwrapped = unwrapVirtualRouteTarget({
+      sessionModel: args.sessionModel,
+      routes: args.routingRoutes ?? [],
+      consumerTier: "economy",
+      registry: args.registry as RoutingModelRegistryLike | undefined,
+    });
+    if (!unwrapped.ok) {
+      return { ok: false, configured: false, error: unwrapped.error };
+    }
+    return { ok: true, model: unwrapped.model as TModel, source: "session" };
   }
   return { ok: true, model: args.sessionModel, source: "session" };
 }

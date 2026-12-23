@@ -1,8 +1,15 @@
 import { basename } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { ModelGroupConfig, SubagentEffort } from "../../core/config-schema.js";
+import type { ModelGroupConfig, SubagentCapability, SubagentEffort } from "../../core/config-schema.js";
 import { VALID_SUBAGENT_EFFORTS } from "../../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import {
+  type RouteDefinitionConfig,
+  type RoutingModelRegistryLike,
+  isVirtualModelLike,
+  resolveRouteConsumerTierForSubagent,
+  unwrapVirtualRouteTarget,
+} from "../../core/config/routing/config.js";
 import { resolveSharedConfigPath, resolveTeaHome } from "../../core/config-layers.js";
 import {
   type SubagentConfigTarget,
@@ -51,12 +58,25 @@ export function resolveSubagentModelEfforts(rawModel: unknown): SubagentEffort[]
   return resolveAvailableMainEfforts({ reasoning: rec.reasoning, thinkingLevelMap: rec.thinkingLevelMap });
 }
 
-export function resolveTargetSubagentEfforts(ctx: ExtensionContext, modelRef: string | undefined): SubagentEffort[] {
+export function resolveTargetSubagentEfforts(
+  ctx: ExtensionContext,
+  modelRef: string | undefined,
+  options?: { readonly routingRoutes?: readonly RouteDefinitionConfig[]; readonly capability?: SubagentCapability },
+): SubagentEffort[] {
   if (modelRef) {
-    const match = listAuthenticatedPickerModels(ctx.modelRegistry).find(
+    const match = listAuthenticatedPickerModels(ctx.modelRegistry, { excludeVirtual: true }).find(
       (m) => m.ref.toLowerCase() === modelRef.toLowerCase(),
     );
     return match?.raw ? resolveSubagentModelEfforts(match.raw) : [...VALID_SUBAGENT_EFFORTS];
+  }
+  if (isVirtualModelLike(ctx.model)) {
+    const unwrapped = unwrapVirtualRouteTarget({
+      sessionModel: ctx.model,
+      routes: options?.routingRoutes ?? [],
+      consumerTier: resolveRouteConsumerTierForSubagent(options?.capability ?? "readonly"),
+      registry: ctx.modelRegistry as RoutingModelRegistryLike | undefined,
+    });
+    return unwrapped.ok ? resolveSubagentModelEfforts(unwrapped.model) : [...VALID_SUBAGENT_EFFORTS];
   }
   return resolveSubagentModelEfforts(ctx.model);
 }
@@ -69,11 +89,13 @@ export async function pickSubagentEffortOnly(params: {
   canClear: boolean;
   clearLabel: string;
   signal?: AbortSignal;
+  routingRoutes?: readonly RouteDefinitionConfig[];
+  capability?: SubagentCapability;
 }): Promise<{ kind: "cancel" | "unsupported" | "clear" } | { kind: "select"; effort: SubagentEffort }> {
-  const { ctx, targetLabel, currentModelRef, currentEffort, canClear, clearLabel, signal } = params;
+  const { ctx, targetLabel, currentModelRef, currentEffort, canClear, clearLabel, signal, routingRoutes, capability } = params;
   const ui = ctx.ui as SelectUiLike | undefined;
   if (typeof ui?.select !== "function") return { kind: "cancel" };
-  const available = resolveTargetSubagentEfforts(ctx, currentModelRef);
+  const available = resolveTargetSubagentEfforts(ctx, currentModelRef, { routingRoutes, capability });
   if (available.length <= 1 && !canClear) return { kind: "unsupported" };
   const normCurrent = currentEffort?.trim().toLowerCase();
   const options = available.map((lvl) => (normCurrent && lvl === normCurrent ? `${lvl} (current)` : lvl));
@@ -107,7 +129,7 @@ export async function pickSubagentModelWithEffortCascade(params: {
   env?: NodeJS.ProcessEnv;
 }): Promise<SubagentModelCascadeResult> {
   const { ctx, title, targetLabel, customGroups, currentModelRef, currentEffort, clearLabel, signal, env } = params;
-  const models: PickerModelItem[] = listAuthenticatedPickerModels(ctx.modelRegistry);
+  const models: PickerModelItem[] = listAuthenticatedPickerModels(ctx.modelRegistry, { excludeVirtual: true });
   if (models.length === 0) return { kind: "no_models" };
 
   const picked = await openGroupedModelPicker({
@@ -119,7 +141,7 @@ export async function pickSubagentModelWithEffortCascade(params: {
     allowClear: true,
     clearLabel,
     signal,
-    onRefresh: createModelRegistryRefresher(ctx.modelRegistry, env),
+    onRefresh: createModelRegistryRefresher(ctx.modelRegistry, env, { excludeVirtual: true }),
   });
   if (picked.kind === "cancel" || signal?.aborted) return { kind: "cancel" };
   if (picked.kind === "clear") return { kind: "clear" };

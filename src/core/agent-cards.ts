@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import type { MountsConfig, SubagentCapability, SubagentEffort, SubagentsConfig } from "./config-layers.js";
+import { isVirtualModelLike } from "./config/routing/config.js";
 import { evaluateSkillTier, expandMountPacks, inferCanonicalSkillName, resolveExternalMounts } from "./mounts.js";
 
 export const MAX_SUBAGENT_GRANTED_SKILLS = 5;
@@ -388,6 +389,49 @@ function findLongestMatchingProvider(lowerRef: string, allModels: ReadonlyArray<
   return bestProvider;
 }
 
+function matchSubagentModelCandidate<TModel extends SubagentModelDescriptor>(
+  trimmed: string,
+  registry: { getAll(): ReadonlyArray<TModel>; hasConfiguredAuth(model: TModel): boolean },
+): SubagentModelResolveResult<TModel> {
+  const allModels = registry.getAll();
+  const lowerRef = trimmed.toLowerCase();
+  const providerPrefix = findLongestMatchingProvider(lowerRef, allModels);
+
+  if (providerPrefix) {
+    const lowerId = trimmed.slice(providerPrefix.length + 1).toLowerCase();
+    const lowerProvider = providerPrefix.toLowerCase();
+    const matched = allModels.find((m) => m.provider.toLowerCase() === lowerProvider && m.id.toLowerCase() === lowerId);
+    if (matched) return { ok: true, model: matched };
+    return {
+      ok: false,
+      error: `Configured subagent model "${trimmed}" was not found in model registry. Specify "<provider>/<modelId>" from your configured models.`,
+    };
+  }
+
+  const candidates = allModels.filter((m) => m.id.toLowerCase() === lowerRef);
+  if (candidates.length === 1) return { ok: true, model: candidates[0]! };
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      error: `Configured subagent model "${trimmed}" was not found in model registry. Specify "<provider>/<modelId>" from your configured models.`,
+    };
+  }
+  const authed = candidates.filter((m) => registry.hasConfiguredAuth(m));
+  if (authed.length === 1) return { ok: true, model: authed[0]! };
+  if (authed.length > 1) {
+    const providers = authed.map((m) => `${m.provider}/${m.id}`).join(", ");
+    return {
+      ok: false,
+      error: `Configured subagent model "${trimmed}" is ambiguous across authenticated providers (${providers}). Specify "<provider>/<modelId>".`,
+    };
+  }
+  const providers = candidates.map((m) => m.provider).join(", ");
+  return {
+    ok: false,
+    error: `Configured subagent model "${trimmed}" has no configured authentication (matching providers: ${providers}).`,
+  };
+}
+
 export function resolveSubagentModel<TModel extends SubagentModelDescriptor>(
   modelRef: string,
   registry: { getAll(): ReadonlyArray<TModel>; hasConfiguredAuth(model: TModel): boolean } | undefined,
@@ -400,52 +444,21 @@ export function resolveSubagentModel<TModel extends SubagentModelDescriptor>(
     return { ok: false, error: `Cannot resolve configured subagent model "${trimmed}": model registry is unavailable.` };
   }
 
-  const allModels = registry.getAll();
-  const lowerRef = trimmed.toLowerCase();
-  const providerPrefix = findLongestMatchingProvider(lowerRef, allModels);
-
-  let matched: TModel | undefined;
-  if (providerPrefix) {
-    const lowerId = trimmed.slice(providerPrefix.length + 1).toLowerCase();
-    const lowerProvider = providerPrefix.toLowerCase();
-    matched = allModels.find((m) => m.provider.toLowerCase() === lowerProvider && m.id.toLowerCase() === lowerId);
-  } else {
-    const candidates = allModels.filter((m) => m.id.toLowerCase() === lowerRef);
-    if (candidates.length === 1) {
-      matched = candidates[0];
-    } else if (candidates.length > 1) {
-      const authed = candidates.filter((m) => registry.hasConfiguredAuth(m));
-      if (authed.length === 1) {
-        matched = authed[0];
-      } else if (authed.length > 1) {
-        const providers = authed.map((m) => `${m.provider}/${m.id}`).join(", ");
-        return {
-          ok: false,
-          error: `Configured subagent model "${trimmed}" is ambiguous across authenticated providers (${providers}). Specify "<provider>/<modelId>".`,
-        };
-      } else {
-        const providers = candidates.map((m) => m.provider).join(", ");
-        return {
-          ok: false,
-          error: `Configured subagent model "${trimmed}" has no configured authentication (matching providers: ${providers}).`,
-        };
-      }
-    }
-  }
-
-  if (!matched) {
+  const match = matchSubagentModelCandidate(trimmed, registry);
+  if (!match.ok) return match;
+  if (isVirtualModelLike(match.model)) {
     return {
       ok: false,
-      error: `Configured subagent model "${trimmed}" was not found in model registry. Specify "<provider>/<modelId>" from your configured models.`,
+      error: `Virtual route model "${match.model.provider}/${match.model.id}" is only supported in the main session; specify a physical model.`,
     };
   }
-  if (!registry.hasConfiguredAuth(matched)) {
+  if (!registry.hasConfiguredAuth(match.model)) {
     return {
       ok: false,
-      error: `Configured subagent model "${matched.provider}/${matched.id}" has no configured authentication for provider "${matched.provider}".`,
+      error: `Configured subagent model "${match.model.provider}/${match.model.id}" has no configured authentication for provider "${match.model.provider}".`,
     };
   }
-  return { ok: true, model: matched };
+  return { ok: true, model: match.model };
 }
 
 export function formatAgentProfileBadge(agent: Pick<DiscoveredAgentCard, "capability" | "model" | "effort">): string {

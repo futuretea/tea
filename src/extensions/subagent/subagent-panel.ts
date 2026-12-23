@@ -5,6 +5,7 @@ import {
   type TeaEffectiveConfig,
   resolveTeaHome,
 } from "../../core/config-layers.js";
+import { isVirtualModelLike } from "../../core/config/routing/config.js";
 import {
   type SubagentConfigTarget,
   persistSubagentConfigUpdate,
@@ -183,63 +184,56 @@ export class TeaSubagentDashboard {
   }
 }
 
+function resolveDashboardAgentRow(
+  shared: {
+    configDefaultModel?: string; configDefaultEffort?: SubagentEffort;
+    overrides: ReturnType<typeof readSessionSubagentOverrides>; ctx: ExtensionContext;
+    routingRoutes: TeaEffectiveConfig["routing"]["routes"] | undefined;
+    parentModelLabel: string; parentThinking: unknown;
+  },
+  row: {
+    name: string; isDefault: boolean; capability: DashboardAgentItem["capability"];
+    description: string; card?: ResolvedAgentCards["agents"][number]; unresolvedLabel: string;
+  },
+): DashboardAgentItem {
+  const m = resolveEffectiveSubagentModel({
+    card: row.card, configDefaultModel: shared.configDefaultModel, overrides: shared.overrides,
+    ctx: shared.ctx, capability: row.capability, routingRoutes: shared.routingRoutes,
+  });
+  const e = resolveEffectiveSubagentEffort({
+    card: row.card, configDefaultEffort: shared.configDefaultEffort, overrides: shared.overrides,
+    parentThinkingLevel: (m.ok ? m.thinkingLevel : undefined) ?? shared.parentThinking,
+  });
+  return {
+    name: row.name, isDefault: row.isDefault, capability: row.capability, description: row.description,
+    modelLabel: m.ok ? formatModelRef(m.model) ?? shared.parentModelLabel : row.unresolvedLabel,
+    effortLabel: e.thinkingLevel ?? "default", effortPolicy: e.effortPolicy,
+  };
+}
+
 export function buildSubagentDashboardData(params: {
-  ctx: ExtensionContext;
-  effective: TeaEffectiveConfig;
-  mounted: ResolvedAgentCards;
-  historyStore: SubagentRunHistoryStore;
-  bgManager: BackgroundSubagentManager;
+  ctx: ExtensionContext; effective: TeaEffectiveConfig; mounted: ResolvedAgentCards;
+  historyStore: SubagentRunHistoryStore; bgManager: BackgroundSubagentManager;
   foregroundTracker?: ForegroundSubagentTracker;
 }): SubagentDashboardData {
   const overrides = readSessionSubagentOverrides(params.ctx);
-  const parentModelLabel = formatModelRef(params.ctx.model) ?? "(parent)";
-  const parentThinking = (params.ctx as { thinkingLevel?: unknown }).thinkingLevel;
-  const defaultModelResolved = resolveEffectiveSubagentModel({
-    card: undefined,
+  const shared = {
     configDefaultModel: params.effective.subagents.defaultModel,
-    overrides,
-    ctx: params.ctx,
-  });
-  const defaultEffortResolved = resolveEffectiveSubagentEffort({
-    card: undefined,
     configDefaultEffort: params.effective.subagents.defaultEffort,
-    overrides,
-    parentThinkingLevel: parentThinking,
-  });
-
-  const defaultAgent: DashboardAgentItem = {
-    name: "default",
-    isDefault: true,
-    capability: params.effective.subagents.defaultCapability,
-    modelLabel: defaultModelResolved.ok ? formatModelRef(defaultModelResolved.model) ?? parentModelLabel : "invalid",
-    effortLabel: defaultEffortResolved.thinkingLevel ?? "default",
-    effortPolicy: defaultEffortResolved.effortPolicy,
-    description: "Built-in isolated subagent when no @role is specified",
+    overrides, ctx: params.ctx, routingRoutes: params.effective.routing?.routes,
+    parentModelLabel: formatModelRef(params.ctx.model) ?? "(parent)",
+    parentThinking: isVirtualModelLike(params.ctx.model) ? undefined : (params.ctx as { thinkingLevel?: unknown }).thinkingLevel,
   };
-
-  const roleAgents: DashboardAgentItem[] = params.mounted.agents.map((card) => {
-    const m = resolveEffectiveSubagentModel({
-      card,
-      configDefaultModel: params.effective.subagents.defaultModel,
-      overrides,
-      ctx: params.ctx,
-    });
-    const e = resolveEffectiveSubagentEffort({
-      card,
-      configDefaultEffort: params.effective.subagents.defaultEffort,
-      overrides,
-      parentThinkingLevel: parentThinking,
-    });
-    return {
-      name: card.name,
-      isDefault: false,
-      capability: card.capability,
-      modelLabel: m.ok ? formatModelRef(m.model) ?? parentModelLabel : "unresolved",
-      effortLabel: e.thinkingLevel ?? "default",
-      effortPolicy: e.effortPolicy,
-      description: card.description,
-    };
+  const defaultAgent = resolveDashboardAgentRow(shared, {
+    name: "default", isDefault: true, capability: params.effective.subagents.defaultCapability,
+    description: "Built-in isolated subagent when no @role is specified", unresolvedLabel: "invalid",
   });
+  const roleAgents: DashboardAgentItem[] = params.mounted.agents.map((card) =>
+    resolveDashboardAgentRow(shared, {
+      name: card.name, isDefault: false, capability: card.capability,
+      description: card.description, card, unresolvedLabel: "unresolved",
+    }),
+  );
 
   const overrideCount =
     (overrides.defaultModel ? 1 : 0) +

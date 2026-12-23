@@ -62,7 +62,7 @@ tea
 | Command | Purpose |
 |---|---|
 | `tea init [--import-pi-auth]` | Initialize isolated `<TEA_HOME>` (`~/.tea`) without silently reading `~/.pi/agent` |
-| `tea doctor [--json] [--install-herdr]` | Inspect Node, Pi runtime, profile, config sources, mounts, guardrails, gates, trust, and configured subagent models (exits `1` on blocking errors such as corrupt config/trust JSON, missing `onMissing: "block"` gate binaries, or unresolved/unauthenticated subagent models). With `--install-herdr` (incompatible with `--json`), explicitly installs Herdr's official Pi status integration into `<TEA_HOME>/extensions` by running Herdr's own `herdr integration install pi` (prefers `HERDR_BIN_PATH`, falls back to `herdr` on `PATH`), refusing symlinked targets and verifying the managed file exists afterward; session startup never writes extensions automatically |
+| `tea doctor [--json] [--install-herdr]` | Inspect Node, Pi runtime, profile, config sources, mounts, guardrails, gates, trust, and configured subagent/routing models (exits `1` on blocking errors such as corrupt config/trust JSON, missing `onMissing: "block"` gate binaries, or unresolved/unauthenticated subagent or routing models). With `--install-herdr` (incompatible with `--json`), explicitly installs Herdr's official Pi status integration into `<TEA_HOME>/extensions` by running Herdr's own `herdr integration install pi` (prefers `HERDR_BIN_PATH`, falls back to `herdr` on `PATH`), refusing symlinked targets and verifying the managed file exists afterward; session startup never writes extensions automatically |
 | `tea trust <list\|approve [path]\|revoke [path]>` | Manage `<TEA_HOME>/trust.json` project approvals for repo gates (`approve` previews repo gate commands) |
 | `tea mcp [args...]` | Run bundled [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) MCP CLI client (`tea-mcp` is also on `PATH` inside sessions) |
 | `tea guard [args...]` | Run bundled [`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard) architecture & entropy gate CLI (`tea-guard` is also on `PATH` inside sessions) |
@@ -84,7 +84,8 @@ tea
 | `/rewind` (or double-`Esc` when empty) | Rewind conversation and/or workspace files via an isolated shadow Git checkpoint store (`<TEA_HOME>/rewind/`) |
 | `/tasks` (alias `/bg`) `[run <cmd>\|list\|logs <id>\|stop <id\|all>\|clear]` | Inspect live logs and manage detached background shell processes (`sh-N`) |
 | `/model [query \| refresh \| sync [provider]]` (or `Ctrl+L`) | Open grouped model picker (`Ctrl+R` force-refreshes catalogs), cascade effort selection, force-refresh `pi.dev` catalogs (`/model refresh`), or sync new models from a provider's `/v1/models` into `<TEA_HOME>/models.json` (`/model sync [provider]`) |
-| `/effort [<level> \| status]` | Switch main-session reasoning effort (interactive picker or direct level; alias for Pi `/thinking`) |
+| `/effort [<level> \| status]` | Switch main-session reasoning effort (interactive picker or direct level; alias for Pi `/thinking`; on virtual routes prints a `/route pin` hint) |
+| `/route [status \| pin <primary\|economy\|auto> \| explain \| help]` | Inspect active two-tier virtual route session cost/turns, pin the current branch to `primary`/`economy`/`auto`, or explain recent routing decisions |
 | `/agents [dashboard \| [@<agent>] <prompt> \| bg [@<agent>] <prompt> \| model ... \| effort ... \| resume <id> <prompt> \| stop <sa-id> \| history [id] \| list \| help]` | Open inline agents dashboard (live in-place `m`/`e`/`x`/`c`), configure grouped model/effort overrides, or run/resume/stop isolated subagents |
 | `/autoupdate [on \| off \| status \| check]` | Toggle or trigger background `@futuretea/tea` npm auto-updates (default: on, 24h throttle) |
 | `/plan [<prompt> \| show \| approve \| revise [feedback] \| export [path] \| status \| exit]` | Built-in AGY-style read-only Plan Mode with managed `<TEA_HOME>/plans/` artifact, inline review panel, and explicit approval handoff |
@@ -116,7 +117,7 @@ Configuration layers merge in ascending priority:
 4. **Repository layer**: `<repo>/.tea/config.json` (evaluated strictly in-memory per `(teaHome, cwd)` and never synced into `<TEA_HOME>/settings.json`).
 
 Security sanitization on Layer 4 (`<repo>/.tea/config.json`):
-- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `models`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
+- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `models`, `routing`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
 - Repository `gates[]` and `protectedPaths[]` are strictly monotonic: they cannot disable or weaken higher-trust rules declared in Layers 1–3. Any new or command-modified repository gate is flagged `requiresTrust: true` and blocked until the project path is trusted via `tea trust approve` (or Pi's project trust prompt).
 
 ## Public Extension Contracts
@@ -313,6 +314,41 @@ All five bundled packs sit at **lowest mount priority** (any user-mounted skills
 ```
 
 - You can still mount an external checkout or custom fork directly via `mounts.packs: ["~/tea-stack"]`.
+
+### 9. Opt-In Smart Model Routing (`routing.routes`)
+
+Configure native two-tier virtual models (`tea/<id>`) in Layer 2 (`<TEA_HOME>/tea.config.json`) or Layer 3 (`<TEA_HOME>/tea.local.json`) only. Layer 4 (`.tea/config.json`) strips `routing` with a security warning, and zero virtual models are registered when `routing.routes` is unconfigured. Both cross-model routing (`economy` / `primary` / `fallback` / optional `classifier`) and same-model dual-effort routing (`low` vs `high`) are supported:
+
+```json
+{
+  "routing": {
+    "routes": [
+      {
+        "id": "auto",
+        "name": "Auto (Haiku / Sonnet)",
+        "economy": { "model": "anthropic/claude-haiku-4-5", "effort": "off" },
+        "primary": { "model": "anthropic/claude-sonnet-4-6", "effort": "high" },
+        "fallback": ["openai/gpt-5"],
+        "classifier": { "model": "anthropic/claude-haiku-4-5", "timeoutMs": 3000 },
+        "primarySkills": ["review-code"],
+        "primaryPatterns": ["migration", "security"]
+      },
+      {
+        "id": "auto-effort",
+        "name": "Sonnet Dual Effort",
+        "economy": { "model": "anthropic/claude-sonnet-4-6", "effort": "low" },
+        "primary": { "model": "anthropic/claude-sonnet-4-6", "effort": "high" }
+      }
+    ]
+  }
+}
+```
+
+- **Selection & lifecycle**: Pick `tea/<id>` in `/model` (effort is managed per route tier, so `/model` skips cascading effort selection and `/effort` points to `/route pin`), pass `--model tea/<id>`, or save it as default in `<TEA_HOME>/settings.json` (supported across `tea -r` / `tea -c` resume and `/reload`).
+- **Four-reason routing & quality-conservative heuristics**: Same-turn tool continuations lock `(model, thinkingLevel)` for prompt-cache stability; `direct` requests route statelessly to `economy`; retries escalate monotonically along `economy -> primary -> fallback[]` without ever downgrading back to `economy`; new user prompts route conservatively to `primary` for `/plan` (`planning`/`reviewing`), `primarySkills`, `primaryPatterns`, code edits, errors/corrections, multimodal inputs, and ambiguous prompts while sending explicit simple read-only lookups to `economy` (with optional timeout-bounded, secret-redacted `classifier` fallback).
+- **In-session control & Footer**: Run `/route status` (session turns, cost, and estimated primary-only savings), `/route pin <primary|economy|auto>` (persisted on the active branch), `/route explain` (recent decisions), or `/route help`. The TUI Footer displays the active physical target and pin state (e.g. `auto → claude-sonnet-4-6 · high [pin:pri]`).
+- **Isolated consumer unwrapping**: When the main session runs on a virtual route and no explicit override is configured, `readonly` / `readonly-shell` subagents, `/btw ask`, and main/`/btw` prompt suggestions deterministically unwrap to `economy`, while `shell` / `write` subagents and contextual/tangent `/btw` unwrap to `primary` (forwarding tier effort). Explicit virtual-model assignments in `subagents` or `promptSuggestion.model` are rejected fail-closed, and `/agents` model pickers exclude virtual models.
+- **Offline `tea doctor` validation**: `tea doctor` validates every configured `economy`, `primary`, `fallback[]`, and `classifier` target offline fail-closed and exits `1` if any target is missing, virtual, or unauthenticated.
 
 ## Security Boundaries & Known Limitations
 

@@ -16,6 +16,11 @@ import {
   resolveBundledToolCommandOverride,
   withBundledToolsPath,
 } from "../core/config/bundled-tools.js";
+import {
+  collectRoutingDoctorTargets,
+  resolvePhysicalRouteModel,
+  type RoutingConfig,
+} from "../core/config/routing/config.js";
 import { resolveGateExecutionCwd, verifyGateTrust } from "../core/gate-engine.js";
 import { type SkillBudgetReport, resolveExternalMounts } from "../core/mounts.js";
 import { listTrustedProjects } from "../core/trust-ledger.js";
@@ -24,6 +29,14 @@ import { resolvePiExecutable } from "./pi-runner.js";
 import { installHerdrPiIntegration } from "./herdr-integration.js";
 
 export interface DoctorSubagentModelCheck {
+  role: string;
+  model: string;
+  ok: boolean;
+  error?: string;
+}
+
+export interface DoctorRoutingModelCheck {
+  routeId: string;
   role: string;
   model: string;
   ok: boolean;
@@ -66,6 +79,7 @@ export interface DoctorReport {
     binaryFound: boolean;
   }>;
   subagentModelChecks: DoctorSubagentModelCheck[];
+  routingModelChecks: DoctorRoutingModelCheck[];
   trustLedger: { entriesCount: number; corrupt: boolean };
 }
 
@@ -124,6 +138,7 @@ function collectBlockingIssues(args: {
   configErrors: readonly string[];
   gates: DoctorReport["gates"];
   subagentModelChecks: readonly DoctorSubagentModelCheck[];
+  routingModelChecks: readonly DoctorRoutingModelCheck[];
 }): string[] {
   const issues: string[] = [];
   if (!args.nodeOk) issues.push("Node.js version must be >= 22.19.0.");
@@ -138,6 +153,9 @@ function collectBlockingIssues(args: {
   for (const check of args.subagentModelChecks) {
     if (!check.ok) issues.push(`Subagent model '${check.role}' (${check.model}): ${check.error ?? "unresolved"}`);
   }
+  for (const check of args.routingModelChecks) {
+    if (!check.ok) issues.push(`Routing model '${check.routeId}.${check.role}' (${check.model}): ${check.error ?? "unresolved"}`);
+  }
   return issues;
 }
 
@@ -150,12 +168,16 @@ function collectConfiguredSubagentModels(subagents: SubagentsConfig): Array<{ ro
   return targets;
 }
 
-async function checkConfiguredSubagentModels(
+async function checkConfiguredModels(
   teaHome: string,
   subagents: SubagentsConfig,
-): Promise<DoctorSubagentModelCheck[]> {
-  const targets = collectConfiguredSubagentModels(subagents);
-  if (targets.length === 0) return [];
+  routing: RoutingConfig,
+): Promise<{ subagentModelChecks: DoctorSubagentModelCheck[]; routingModelChecks: DoctorRoutingModelCheck[] }> {
+  const subagentTargets = collectConfiguredSubagentModels(subagents);
+  const routingTargets = collectRoutingDoctorTargets(routing);
+  if (subagentTargets.length === 0 && routingTargets.length === 0) {
+    return { subagentModelChecks: [], routingModelChecks: [] };
+  }
   try {
     const runtime = await ModelRuntime.create({
       authPath: join(teaHome, "auth.json"),
@@ -164,15 +186,25 @@ async function checkConfiguredSubagentModels(
       signal: AbortSignal.timeout(5_000),
     });
     const registry = new ModelRegistry(runtime);
-    return targets.map((t) => {
+    const subagentModelChecks = subagentTargets.map((t) => {
       const resolved = resolveSubagentModel(t.model, registry as never);
       return resolved.ok
         ? { role: t.role, model: t.model, ok: true }
         : { role: t.role, model: t.model, ok: false, error: resolved.error };
     });
+    const routingModelChecks = routingTargets.map((t) => {
+      const resolved = resolvePhysicalRouteModel(t.model, registry as never, `Route "${t.routeId}" ${t.role}`);
+      return resolved.ok
+        ? { routeId: t.routeId, role: t.role, model: t.model, ok: true }
+        : { routeId: t.routeId, role: t.role, model: t.model, ok: false, error: resolved.error };
+    });
+    return { subagentModelChecks, routingModelChecks };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return targets.map((t) => ({ role: t.role, model: t.model, ok: false, error: message }));
+    return {
+      subagentModelChecks: subagentTargets.map((t) => ({ role: t.role, model: t.model, ok: false, error: message })),
+      routingModelChecks: routingTargets.map((t) => ({ routeId: t.routeId, role: t.role, model: t.model, ok: false, error: message })),
+    };
   }
 }
 
@@ -204,16 +236,10 @@ function probeBundledTools(cwd: string, env: NodeJS.ProcessEnv): DoctorReport["b
   return { teaMcp: probe("tea-mcp"), teaGuard: probe("tea-guard"), teaWorkflow: probe("tea-workflow") };
 }
 
-function buildDoctorReportInternal(
+function buildDoctorMountsReport(
+  effective: ReturnType<typeof resolveEffectiveConfig>["effective"],
   cwd: string,
-  env: NodeJS.ProcessEnv,
-): { report: DoctorReport; teaHome: string; subagents: ReturnType<typeof resolveEffectiveConfig>["effective"]["subagents"] } {
-  const teaHome = resolveTeaHome(env);
-  const nodeVersion = process.versions.node;
-  const nodeOk = isVersionAtLeast(nodeVersion, [22, 19, 0]);
-  const pi = probePiRuntime(teaHome, cwd, env);
-
-  const { effective, sources, warnings: configWarnings, errors: configErrors } = resolveEffectiveConfig(teaHome, cwd, env);
+): DoctorReport["mounts"] {
   const mounts = resolveExternalMounts(effective.mounts, cwd);
   const mountedAgents = resolveMountedAgents(
     effective.mounts.agents,
@@ -222,10 +248,43 @@ function buildDoctorReportInternal(
     undefined,
     effective.mounts.packs,
   );
+  return {
+    packsCount: mounts.packsCount,
+    rulesCount: mounts.rules.length,
+    skills: {
+      always: mounts.skills.always.length,
+      manual: mounts.skills.manual.length,
+      disabled: mounts.skills.disabled.length,
+    },
+    agents: mountedAgents.agents.map((a) => ({
+      name: a.name,
+      capability: a.capability,
+      model: a.model,
+      effort: a.effort,
+      filePath: a.filePath,
+    })),
+    budget: mounts.budget,
+    warnings: [...new Set([...mounts.warnings, ...mountedAgents.warnings])],
+  };
+}
+
+function buildDoctorReportInternal(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): {
+  report: DoctorReport;
+  teaHome: string;
+  subagents: ReturnType<typeof resolveEffectiveConfig>["effective"]["subagents"];
+  routing: RoutingConfig;
+} {
+  const teaHome = resolveTeaHome(env);
+  const nodeVersion = process.versions.node;
+  const nodeOk = isVersionAtLeast(nodeVersion, [22, 19, 0]);
+  const pi = probePiRuntime(teaHome, cwd, env);
+  const { effective, sources, warnings: configWarnings, errors: configErrors } = resolveEffectiveConfig(teaHome, cwd, env);
   const ledgerInfo = listTrustedProjects(teaHome);
   const probeEnv = withBundledToolsPath(env, effective.bundledExtensions);
   const gates = buildGateReports(effective.gates, teaHome, cwd, probeEnv);
-  const bundledTools = probeBundledTools(cwd, env);
   const blockingIssues = collectBlockingIssues({
     nodeOk,
     piOk: pi.ok,
@@ -233,6 +292,7 @@ function buildDoctorReportInternal(
     configErrors,
     gates,
     subagentModelChecks: [],
+    routingModelChecks: [],
   });
 
   const report: DoctorReport = {
@@ -246,26 +306,9 @@ function buildDoctorReportInternal(
       authConfigured: hasConfiguredAuthFile(join(teaHome, "auth.json")),
     },
     bundledExtensions: effective.bundledExtensions,
-    bundledTools,
+    bundledTools: probeBundledTools(cwd, env),
     config: { sources, warnings: configWarnings, errors: configErrors },
-    mounts: {
-      packsCount: mounts.packsCount,
-      rulesCount: mounts.rules.length,
-      skills: {
-        always: mounts.skills.always.length,
-        manual: mounts.skills.manual.length,
-        disabled: mounts.skills.disabled.length,
-      },
-      agents: mountedAgents.agents.map((a) => ({
-        name: a.name,
-        capability: a.capability,
-        model: a.model,
-        effort: a.effort,
-        filePath: a.filePath,
-      })),
-      budget: mounts.budget,
-      warnings: [...new Set([...mounts.warnings, ...mountedAgents.warnings])],
-    },
+    mounts: buildDoctorMountsReport(effective, cwd),
     guardrails: {
       readonly: effective.guardrails.readonly,
       gitWriteAuth: effective.guardrails.gitWriteAuth,
@@ -274,12 +317,13 @@ function buildDoctorReportInternal(
     },
     gates,
     subagentModelChecks: [],
+    routingModelChecks: [],
     trustLedger: {
       entriesCount: ledgerInfo.entries.filter((e) => e.decision).length,
       corrupt: ledgerInfo.corrupt,
     },
   };
-  return { report, teaHome, subagents: effective.subagents };
+  return { report, teaHome, subagents: effective.subagents, routing: effective.routing };
 }
 
 export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.env): DoctorReport {
@@ -287,8 +331,8 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
 }
 
 export async function buildDoctorReportAsync(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<DoctorReport> {
-  const { report, teaHome, subagents } = buildDoctorReportInternal(cwd, env);
-  const subagentModelChecks = await checkConfiguredSubagentModels(teaHome, subagents);
+  const { report, teaHome, subagents, routing } = buildDoctorReportInternal(cwd, env);
+  const { subagentModelChecks, routingModelChecks } = await checkConfiguredModels(teaHome, subagents, routing);
   const blockingIssues = collectBlockingIssues({
     nodeOk: report.node.ok,
     piOk: report.pi.ok,
@@ -296,8 +340,9 @@ export async function buildDoctorReportAsync(cwd: string, env: NodeJS.ProcessEnv
     configErrors: report.config.errors,
     gates: report.gates,
     subagentModelChecks,
+    routingModelChecks,
   });
-  return { ...report, subagentModelChecks, blockingIssues, ok: blockingIssues.length === 0 };
+  return { ...report, subagentModelChecks, routingModelChecks, blockingIssues, ok: blockingIssues.length === 0 };
 }
 
 function formatMountsLine(mounts: DoctorReport["mounts"]): string {
@@ -365,6 +410,17 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
   ];
 }
 
+function formatDoctorModelCheckLines(report: DoctorReport): string[] {
+  const lines: string[] = [];
+  for (const check of report.subagentModelChecks) {
+    lines.push(`  * subagent model ${check.role}: ${check.model} (${check.ok ? "ok" : `error: ${check.error ?? "unresolved"}`})`);
+  }
+  for (const check of report.routingModelChecks) {
+    lines.push(`  * routing model ${check.routeId}.${check.role}: ${check.model} (${check.ok ? "ok" : `error: ${check.error ?? "unresolved"}`})`);
+  }
+  return lines;
+}
+
 function formatDoctorReportLines(report: DoctorReport): string[] {
   const lines = formatDoctorHeaderLines(report);
   if (report.mounts.agents.length > 0) {
@@ -377,9 +433,7 @@ function formatDoctorReportLines(report: DoctorReport): string[] {
     const trustPart = gate.trustStatus ? ` trust=${gate.trustStatus}` : "";
     lines.push(`  * gate ${gate.id}: enabled=${gate.enabled} onMissing=${gate.onMissing} bin=${gate.binaryFound ? "found" : "missing"}${trustPart}`);
   }
-  for (const check of report.subagentModelChecks) {
-    lines.push(`  * subagent model ${check.role}: ${check.model} (${check.ok ? "ok" : `error: ${check.error ?? "unresolved"}`})`);
-  }
+  lines.push(...formatDoctorModelCheckLines(report));
   for (const issue of report.blockingIssues) {
     lines.push(`  x blocking: ${issue}`);
   }

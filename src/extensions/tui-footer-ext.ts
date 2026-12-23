@@ -3,6 +3,8 @@ import { dirname, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getCapabilities } from "@earendil-works/pi-tui";
 import { TEA_RESUME_HINT_FILE_ENV, type TeaResumeHintPayload } from "../core/config-schema.js";
+import { type VirtualRouteFooterInfo, isTeaVirtualRouteModel } from "../core/config/routing/config.js";
+import { type RouteBranchEntryLike, readLatestRouteBranchState } from "../core/config/routing/engine.js";
 import {
   type FooterLayoutMode,
   type FooterThemeAdapter,
@@ -75,7 +77,33 @@ interface FooterControllerState {
   activeCtx: ExtensionContext | null;
   requestRender: (() => void) | null;
   throttleTimer: ReturnType<typeof setTimeout> | null;
+  unsubRouteState: (() => void) | null;
   cachedUsage: CachedUsage | null;
+}
+
+function resolveVirtualRouteFooterInfo(ctx: ExtensionContext): VirtualRouteFooterInfo | undefined {
+  if (!isTeaVirtualRouteModel(ctx.model)) return undefined;
+  const model = ctx.model as { provider: string; id: string };
+  const routeId = model.id.trim();
+  const sm = ctx.sessionManager as { getBranch?: () => readonly unknown[] } | undefined;
+  const branchEntries = typeof sm?.getBranch === "function" ? sm.getBranch() : [];
+  const branchState = readLatestRouteBranchState(
+    branchEntries as readonly RouteBranchEntryLike[],
+    model.provider,
+    routeId,
+  );
+  if (!branchState) return { routeId };
+  const slashIdx = branchState.modelRef.indexOf("/");
+  const hasProvider = slashIdx > 0 && slashIdx < branchState.modelRef.length - 1;
+  const physicalProvider = hasProvider ? branchState.modelRef.slice(0, slashIdx) : undefined;
+  const physicalModelId = hasProvider ? branchState.modelRef.slice(slashIdx + 1) : branchState.modelRef;
+  return {
+    routeId,
+    ...(physicalProvider ? { physicalProvider } : {}),
+    physicalModelId,
+    thinkingLevel: branchState.thinkingLevel,
+    pin: branchState.pin,
+  };
 }
 
 function readAssistantOutputTokens(message: unknown): number | undefined {
@@ -204,6 +232,7 @@ function buildFooterRenderKey(input: Parameters<typeof renderTeaFooterLines>[0])
   const u = input.usageTotals;
   const c = input.contextUsage;
   const r = input.tokenRate;
+  const vr = input.virtualRoute;
   const rateRounded = r.tokensPerSec !== null ? Math.round(r.tokensPerSec * 10) : null;
   return JSON.stringify([
     input.cwd,
@@ -213,6 +242,11 @@ function buildFooterRenderKey(input: Parameters<typeof renderTeaFooterLines>[0])
     input.modelId,
     input.modelSupportsReasoning,
     input.thinkingLevel,
+    vr?.routeId,
+    vr?.physicalProvider,
+    vr?.physicalModelId,
+    vr?.thinkingLevel,
+    vr?.pin,
     input.availableProviderCount,
     u.input,
     u.output,
@@ -273,6 +307,7 @@ function buildFooterComponent(
         modelId: model?.id,
         modelSupportsReasoning: model?.reasoning,
         thinkingLevel: typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined,
+        virtualRoute: resolveVirtualRouteFooterInfo(currentCtx),
         availableProviderCount: footerData.getAvailableProviderCount(),
         usageTotals: state.cachedUsage.totals,
         contextUsage: typeof currentCtx.getContextUsage === "function" ? currentCtx.getContextUsage() : undefined,
@@ -403,6 +438,14 @@ function wireFooterStreamEvents(pi: ExtensionAPI, state: FooterControllerState):
   pi.on("model_select", (_event, ctx) => { state.activeCtx = ctx; scheduleFooterRender(state, true); });
 }
 
+function subscribeRouteStateChanged(pi: ExtensionAPI, state: FooterControllerState): void {
+  if (state.unsubRouteState || typeof pi.events?.on !== "function") return;
+  const unsub = pi.events.on("tea:route-state-changed", () => {
+    if (state.activeCtx) scheduleFooterRender(state, true);
+  });
+  state.unsubRouteState = typeof unsub === "function" ? unsub : null;
+}
+
 export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   const state: FooterControllerState = {
     rateTracker: new TokenRateTracker(),
@@ -411,8 +454,10 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
     activeCtx: null,
     requestRender: null,
     throttleTimer: null,
+    unsubRouteState: null,
     cachedUsage: null,
   };
+  subscribeRouteStateChanged(pi, state);
 
   pi.on("session_start", (_event, ctx) => {
     const restored = restoreFooterSettings(ctx);
@@ -420,10 +465,12 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
     state.layout = restored.layout;
     state.rateTracker.reset();
     state.cachedUsage = null;
+    subscribeRouteStateChanged(pi, state);
     applyFooterInstall(pi, state, ctx);
   });
 
   pi.on("session_tree", (_event, ctx) => {
+    state.activeCtx = ctx;
     const restored = restoreFooterSettings(ctx);
     state.cachedUsage = null;
     if (restored.enabled !== state.enabled || restored.layout !== state.layout) {
@@ -437,6 +484,8 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
 
   pi.on("session_shutdown", (_event, ctx) => {
     writeSessionResumeHint(ctx, env);
+    state.unsubRouteState?.();
+    state.unsubRouteState = null;
     clearRenderThrottle(state);
     state.requestRender = null;
     state.activeCtx = null;

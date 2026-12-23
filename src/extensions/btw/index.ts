@@ -11,7 +11,7 @@ import { isSessionPlanReadonlyActive } from "../plan/plan-state.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import { type BtwDrawerSize, type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOverlay } from "./overlay.js";
 import { registerBtwToggleShortcuts, renderMinimizedBtwDockLines } from "./overlay-format.js";
-import { BtwSuggestionController } from "./suggestion.js";
+import { BtwSuggestionController, resolveBtwSessionModelAndEffort } from "./suggestion.js";
 
 const BTW_DOCK_WIDGET_KEY = "tea-btw-dock";
 
@@ -215,7 +215,8 @@ function createSideSessionPromise(
   const mainLeafId = typeof sm.getLeafId === "function" ? sm.getLeafId() : null;
   const modelRuntime = ctrl.runtimeCache.peek(teaHome);
 
-  return createBtwSideSession({
+  const target = resolveBtwSessionModelAndEffort({ ctx, mode, routes: resolveEffectiveConfigCached(teaHome, ctx.cwd, env).effective.routing?.routes ?? [], pi });
+  const creation = target.ok ? createBtwSideSession({
     cwd: ctx.cwd,
     agentDir: teaHome,
     mode,
@@ -223,9 +224,9 @@ function createSideSessionPromise(
     readonlyModeEnabled: initialPolicy.readonlyModeEnabled,
     planMode: initialPolicy.planMode,
     resolvePolicy: readLivePolicy,
-    model: ctx.model,
+    model: target.model,
     modelRuntime,
-    thinkingLevel: typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined,
+    thinkingLevel: target.thinkingLevel,
     mainEntries,
     mainLeafId,
     onEvent: (ev) => handleBtwStreamEvent(ctrl, ctx, gen, ev),
@@ -237,7 +238,8 @@ function createSideSessionPromise(
         void err;
       }
     },
-  }).then((created) => {
+  }) : Promise.reject(new Error(target.error));
+  return creation.then((created) => {
     if (ctrl.sessionGen !== gen) {
       created.dispose();
       throw new BtwSessionSupersededError();
