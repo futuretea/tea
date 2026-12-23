@@ -17,6 +17,14 @@ import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch
 
 export interface PlanPanelTui {
   requestRender(): void;
+  readonly terminal?: { readonly rows?: number };
+}
+
+function resolvePositiveRows(...candidates: ReadonlyArray<number | undefined>): number | undefined {
+  for (const value of candidates) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.floor(value);
+  }
+  return undefined;
 }
 
 export class TeaPlanReviewPanel {
@@ -58,7 +66,8 @@ export class TeaPlanReviewPanel {
   }
 
   render(width: number): string[] {
-    return renderPlanReviewPanel(this.state, width, this.theme);
+    const terminalRows = resolvePositiveRows(this.tui.terminal?.rows, process.stdout.rows);
+    return renderPlanReviewPanel(this.state, width, this.theme, { terminalRows });
   }
 
   invalidate(): void {

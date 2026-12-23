@@ -97,6 +97,9 @@ describe("Plan review inline panel state & rendering", () => {
       expect(plain).toContain("rev 2");
       expect(plain).toContain("approve");
       expect(plain).toContain("revise");
+      expect(plain).toContain("Esc");
+      expect(plain).toContain("close");
+      if (cols >= 80) expect(plain).toContain("Shift+Tab");
       expect(plain).not.toContain("YWJj");
     }
 
@@ -159,7 +162,7 @@ describe("Plan review inline panel state & rendering", () => {
         mode: "review",
         revision: 1,
       },
-      { requestRender() {} },
+      { requestRender() {}, terminal: { rows: 36 } },
       countingTheme,
       () => {},
     );
@@ -187,6 +190,127 @@ describe("Plan review inline panel state & rendering", () => {
     expect(fgCalls - callsBeforeResize).toBeGreaterThan(100);
     expect(narrow.every((l) => measureVisibleWidth(l) <= 52)).toBe(true);
     expect(first.length).toBeGreaterThan(0);
+  });
+
+  it("scales viewport height with terminal rows, toggles compact/tall via Shift+Tab, and scales PageDown step", () => {
+    const body = Array.from({ length: 120 }, (_, i) => `- Step ${i + 1}: verify adaptive viewport sizing`).join("\n");
+    const panel = new TeaPlanReviewPanel(
+      {
+        title: "Plan Review",
+        planPath: "/tmp/tea/plans/p-size/plan.md",
+        content: body,
+        mode: "review",
+        revision: 1,
+        summary: "Adaptive height plan",
+      },
+      { requestRender() {}, terminal: { rows: 56 } },
+      ANSI_THEME,
+      () => {},
+    );
+
+    // Tall terminal defaults to expanded viewport (well above the old 16-row cap, while leaving outer dock headroom)
+    const expandedLines = panel.render(100);
+    expect(expandedLines.length).toBe(48); // 56 - 8 reserved outer rows
+    expect(expandedLines.map(stripAnsi).join("\n")).toContain("Shift+Tab");
+    expect(expandedLines.map(stripAnsi).join("\n")).toContain("compact");
+    expect(expandedLines.map(stripAnsi).join("\n")).toContain("Step 41:");
+
+    // At 80 cols, hints adapt cleanly so Shift+Tab and Esc close are both preserved without mid-word clipping
+    const plain80 = panel.render(80).map(stripAnsi).join("\n");
+    expect(plain80).toContain("approve");
+    expect(plain80).toContain("Shift+Tab");
+    expect(plain80).toContain("compact");
+    expect(plain80).toContain("Esc");
+    expect(plain80).toContain("close");
+
+    // PageDown steps by viewportRows - 1 (= 40), not hardcoded 8
+    panel.handleInput("\x1b[6~");
+    expect(panel.state.snapshot.scrollOffset).toBe(40);
+
+    // Shift+Tab toggles to compact height, PageDown/PageUp step scales to compact viewport,
+    // and scrolling to bottom in compact mode clamps cleanly when expanding back
+    panel.handleInput("\x1b[Z");
+    expect(panel.state.snapshot.sizeMode).toBe("compact");
+    const compactLines = panel.render(100);
+    expect(compactLines.length).toBeLessThan(expandedLines.length);
+    expect(compactLines.map(stripAnsi).join("\n")).toContain("tall");
+
+    panel.handleInput("g");
+    panel.handleInput("\x1b[6~");
+    expect(panel.state.snapshot.scrollOffset).toBe(17); // compact viewportRows (18) - 1
+    panel.handleInput("G");
+    const compactMaxScroll = panel.state.snapshot.maxScroll;
+    expect(panel.state.snapshot.scrollOffset).toBe(compactMaxScroll);
+
+    panel.handleInput("\x1b[Z");
+    expect(panel.state.snapshot.sizeMode).toBe("expanded");
+    expect(panel.render(100).length).toBe(48);
+    expect(panel.state.snapshot.scrollOffset).toBe(panel.state.snapshot.maxScroll);
+    expect(panel.state.snapshot.scrollOffset).toBeLessThan(compactMaxScroll);
+
+    // Short & ultra-small terminals never overflow terminalRows and preserve approve + Esc hints
+    for (const rows of [2, 6, 8, 10, 24]) {
+      const tinyState = new PlanReviewPanelState({
+        title: "Plan Review",
+        planPath: "/tmp/tea/plans/p-small/plan.md",
+        content: body,
+        mode: "review",
+        revision: 1,
+        summary: "Tight terminal summary",
+      });
+      const tinyLines = renderPlanReviewPanel(tinyState, 80, ANSI_THEME, { terminalRows: rows });
+      expect(tinyLines.length).toBeLessThanOrEqual(rows);
+      expect(tinyLines.length).toBeGreaterThanOrEqual(1);
+      const tinyPlain = tinyLines.map(stripAnsi).join("\n");
+      expect(tinyPlain).toContain("approve");
+      expect(tinyPlain).toContain("Esc");
+    }
+
+    // Invalid terminalRows values fall back safely, and tui.terminal.rows=0 falls through instead of overriding stdout
+    for (const invalidRows of [0, -5, Number.NaN, undefined]) {
+      const fallbackState = new PlanReviewPanelState({
+        title: "Plan Review",
+        planPath: "/tmp/tea/plans/p-fallback/plan.md",
+        content: body,
+        mode: "review",
+        revision: 1,
+      });
+      const fallbackLines = renderPlanReviewPanel(fallbackState, 80, ANSI_THEME, { terminalRows: invalidRows });
+      expect(fallbackLines.length).toBe(28); // DEFAULT_FALLBACK_TERMINAL_ROWS (36) - 8
+    }
+
+    const zeroTuiPanel = new TeaPlanReviewPanel(
+      {
+        title: "Plan Review",
+        planPath: "/tmp/tea/plans/p-zero/plan.md",
+        content: body,
+        mode: "review",
+        revision: 1,
+      },
+      { requestRender() {}, terminal: { rows: 0 } },
+      ANSI_THEME,
+      () => {},
+    );
+    const origStdoutRowsDesc = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+    Object.defineProperty(process.stdout, "rows", { value: 24, configurable: true, writable: true });
+    try {
+      expect(zeroTuiPanel.render(80).length).toBe(18);
+    } finally {
+      if (origStdoutRowsDesc) Object.defineProperty(process.stdout, "rows", origStdoutRowsDesc);
+      else delete (process.stdout as { rows?: number }).rows;
+    }
+
+    // Short plan stays compact and omits resize/scroll hints
+    const shortState = new PlanReviewPanelState({
+      title: "Plan Review",
+      planPath: "/tmp/tea/plans/p-short/plan.md",
+      content: "# Short\n- One\n- Two",
+      mode: "review",
+      revision: 1,
+    });
+    const shortLines = renderPlanReviewPanel(shortState, 80, ANSI_THEME, { terminalRows: 56 });
+    expect(shortLines.length).toBe(9);
+    expect(shortLines.map(stripAnsi).join("\n")).not.toContain("Shift+Tab");
   });
 });
 

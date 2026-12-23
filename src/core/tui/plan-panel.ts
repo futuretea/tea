@@ -3,6 +3,11 @@ import { type ActionHintItem, formatActionHintItems } from "./action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
 
 export type PlanPanelMode = "review" | "view";
+export type PlanPanelSizeMode = "expanded" | "compact";
+
+export interface PlanPanelRenderOptions {
+  readonly terminalRows?: number;
+}
 
 export type PlanPanelAction =
   | { readonly kind: "approve" }
@@ -19,7 +24,8 @@ export interface PlanPanelInput {
   readonly summary?: string;
 }
 
-const MAX_VIEWPORT_ROWS = 16;
+const DEFAULT_FALLBACK_TERMINAL_ROWS = 36;
+const MIN_COMPACT_VIEWPORT_ROWS = 4;
 const UNSAFE_TERMINAL_CHARS_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
 function clamp(line: string, width: number): string {
@@ -46,6 +52,8 @@ export class PlanReviewPanelState {
   readonly input: PlanPanelInput;
   private scrollOffset = 0;
   private maxScroll = 0;
+  private viewportRows = 16;
+  private sizeMode: PlanPanelSizeMode = "expanded";
   private wrapCache: PlanWrapCache | null = null;
 
   constructor(input: PlanPanelInput) {
@@ -65,12 +73,27 @@ export class PlanReviewPanelState {
     this.wrapCache = null;
   }
 
-  get snapshot(): { readonly scrollOffset: number; readonly maxScroll: number; readonly mode: PlanPanelMode } {
-    return { scrollOffset: this.scrollOffset, maxScroll: this.maxScroll, mode: this.input.mode };
+  get snapshot(): {
+    readonly scrollOffset: number;
+    readonly maxScroll: number;
+    readonly mode: PlanPanelMode;
+    readonly sizeMode: PlanPanelSizeMode;
+  } {
+    return {
+      scrollOffset: this.scrollOffset,
+      maxScroll: this.maxScroll,
+      mode: this.input.mode,
+      sizeMode: this.sizeMode,
+    };
   }
 
-  setMaxScroll(maxScroll: number): void {
+  toggleSizeMode(): void {
+    this.sizeMode = this.sizeMode === "expanded" ? "compact" : "expanded";
+  }
+
+  setMaxScroll(maxScroll: number, viewportRows?: number): void {
     this.maxScroll = Math.max(0, maxScroll);
+    if (viewportRows !== undefined && viewportRows > 0) this.viewportRows = Math.floor(viewportRows);
     if (this.scrollOffset > this.maxScroll) this.scrollOffset = this.maxScroll;
   }
 
@@ -80,10 +103,11 @@ export class PlanReviewPanelState {
   }
 
   private handleScrollKey(data: string): boolean {
+    const pageStep = Math.max(1, this.viewportRows - 1);
     if (matchesKey(data, "up") || data === "k") { this.scrollByDelta(-1); return true; }
     if (matchesKey(data, "down") || data === "j") { this.scrollByDelta(1); return true; }
-    if (matchesKey(data, "pageUp")) { this.scrollByDelta(-8); return true; }
-    if (matchesKey(data, "pageDown")) { this.scrollByDelta(8); return true; }
+    if (matchesKey(data, "pageUp")) { this.scrollByDelta(-pageStep); return true; }
+    if (matchesKey(data, "pageDown")) { this.scrollByDelta(pageStep); return true; }
     if (matchesKey(data, "home") || data === "g") { this.scrollOffset = 0; return true; }
     if (matchesKey(data, "end") || data === "G") { this.scrollOffset = this.maxScroll; return true; }
     return false;
@@ -91,6 +115,7 @@ export class PlanReviewPanelState {
 
   handleInput(data: string): PlanPanelAction | null {
     if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c") || data === "q") return { kind: "close" };
+    if (matchesKey(data, "shift+tab")) { this.toggleSizeMode(); return null; }
     if (this.handleScrollKey(data)) return null;
     if (data === "e") return { kind: "export" };
     if (this.input.mode === "review") {
@@ -141,48 +166,162 @@ function buildWrappedPlanLines(content: string, bodyWidth: number, theme: Footer
   return out.length > 0 ? out : [theme.fg("dim", "(empty plan)")];
 }
 
-function buildPlanFooterHints(mode: PlanPanelMode, scrollable: boolean): ActionHintItem[] {
-  const hints: ActionHintItem[] = [];
-  if (scrollable) hints.push({ key: "↑↓/PgUp/PgDn", label: "scroll" });
-  if (mode === "review") {
-    hints.push({ key: "y/Enter", label: "approve" });
-    hints.push({ key: "r", label: "revise" });
+interface PlanViewportLayout {
+  readonly compactChrome: boolean;
+  readonly maxPanelRows: number;
+  readonly expandedViewportRows: number;
+  readonly compactViewportRows: number;
+  readonly canResize: boolean;
+}
+
+function resolvePlanViewportLayout(
+  terminalRows: number | undefined,
+  fullChromeRows: number,
+): PlanViewportLayout {
+  const rows =
+    typeof terminalRows === "number" && Number.isFinite(terminalRows) && terminalRows > 0
+      ? Math.floor(terminalRows)
+      : DEFAULT_FALLBACK_TERMINAL_ROWS;
+  const reservedOuter = rows >= 30 ? 8 : rows >= 20 ? 6 : rows >= 12 ? 4 : rows >= 6 ? 2 : 1;
+  const maxPanelRows = Math.max(1, rows - reservedOuter);
+
+  if (maxPanelRows <= fullChromeRows) {
+    const bodyRows = Math.max(0, maxPanelRows - 2);
+    return {
+      compactChrome: true,
+      maxPanelRows,
+      expandedViewportRows: bodyRows,
+      compactViewportRows: bodyRows,
+      canResize: false,
+    };
   }
-  hints.push({ key: "e", label: "export" });
-  hints.push({ key: "Esc", label: "close" });
-  return hints;
+
+  const expandedViewportRows = maxPanelRows - fullChromeRows;
+  const compactPanelRows = Math.min(
+    maxPanelRows,
+    Math.max(fullChromeRows + MIN_COMPACT_VIEWPORT_ROWS, Math.floor(rows * 0.45)),
+  );
+  const compactViewportRows = Math.min(expandedViewportRows, Math.max(1, compactPanelRows - fullChromeRows));
+  return {
+    compactChrome: false,
+    maxPanelRows,
+    expandedViewportRows,
+    compactViewportRows,
+    canResize: expandedViewportRows > compactViewportRows,
+  };
+}
+
+function buildPlanFooterHintCandidates(
+  mode: PlanPanelMode,
+  scrollable: boolean,
+  sizeToggleLabel?: "compact" | "tall",
+): ActionHintItem[][] {
+  const primary: ActionHintItem[] =
+    mode === "review"
+      ? [{ key: "y/Enter", label: "approve" }, { key: "r", label: "revise" }]
+      : [];
+  const exportItem: ActionHintItem = { key: "e", label: "export" };
+  const resizeItem: ActionHintItem[] = sizeToggleLabel ? [{ key: "Shift+Tab", label: sizeToggleLabel }] : [];
+  const closeItem: ActionHintItem = { key: "Esc", label: "close" };
+
+  const candidates: ActionHintItem[][] = [];
+  if (scrollable) {
+    candidates.push([{ key: "↑↓/PgUp/PgDn", label: "scroll" }, ...primary, exportItem, ...resizeItem, closeItem]);
+    candidates.push([{ key: "↑↓", label: "scroll" }, ...primary, exportItem, ...resizeItem, closeItem]);
+  }
+  candidates.push([...primary, exportItem, ...resizeItem, closeItem]);
+  if (resizeItem.length > 0) candidates.push([...primary, exportItem, closeItem]);
+  if (primary.length > 0) {
+    candidates.push([...primary, closeItem]);
+    candidates.push([{ key: "y", label: "approve" }, { key: "r", label: "revise" }, closeItem]);
+  }
+  return candidates;
+}
+
+function measurePlainHintItemsWidth(items: readonly ActionHintItem[]): number {
+  const plain = items.map((item) => (item.label ? `${item.key} ${item.label}` : item.key)).join(" · ");
+  return measureVisibleWidth(`  ${plain}`);
+}
+
+function renderPlanFooterHintsLine(
+  mode: PlanPanelMode,
+  scrollable: boolean,
+  sizeToggleLabel: "compact" | "tall" | undefined,
+  safeWidth: number,
+  theme: FooterThemeAdapter,
+): string {
+  const candidates = buildPlanFooterHintCandidates(mode, scrollable, sizeToggleLabel);
+  const chosen =
+    candidates.find((items) => measurePlainHintItemsWidth(items) <= safeWidth) ??
+    candidates[candidates.length - 1] ?? [{ key: "Esc", label: "close" }];
+  return clamp(`  ${formatActionHintItems(chosen, theme)}`, safeWidth);
+}
+
+function buildPlanHeaderTitle(
+  input: PlanPanelInput,
+  start: number,
+  viewportRows: number,
+  totalLines: number,
+): string {
+  const revTag = input.revision !== undefined ? ` · rev ${input.revision}` : "";
+  const rangeTag =
+    viewportRows > 0 && totalLines > viewportRows
+      ? ` (${start + 1}-${Math.min(totalLines, start + viewportRows)}/${totalLines})`
+      : "";
+  return `${sanitizeInlineText(input.title)}${revTag}${rangeTag}`;
+}
+
+function resolveSizeToggleLabel(
+  layout: PlanViewportLayout,
+  sizeMode: PlanPanelSizeMode,
+  totalLines: number,
+): "compact" | "tall" | undefined {
+  if (!layout.canResize || totalLines <= layout.compactViewportRows) return undefined;
+  return sizeMode === "expanded" ? "compact" : "tall";
 }
 
 export function renderPlanReviewPanel(
   state: PlanReviewPanelState,
   width: number,
   theme: FooterThemeAdapter,
+  options?: PlanPanelRenderOptions,
 ): string[] {
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth === 0) return [];
 
   const bodyWidth = Math.max(12, safeWidth - 4);
   const allLines = state.getWrappedLines(bodyWidth, theme);
-  const maxScroll = Math.max(0, allLines.length - MAX_VIEWPORT_ROWS);
-  state.setMaxScroll(maxScroll);
+  const fullChromeRows = state.input.summary ? 7 : 6;
+  const layout = resolvePlanViewportLayout(options?.terminalRows, fullChromeRows);
+  const viewportRows =
+    state.snapshot.sizeMode === "compact" ? layout.compactViewportRows : layout.expandedViewportRows;
+  const maxScroll = Math.max(0, allLines.length - Math.max(1, viewportRows));
+  state.setMaxScroll(maxScroll, Math.max(1, viewportRows));
   const start = state.snapshot.scrollOffset;
-  const visible = allLines.slice(start, start + MAX_VIEWPORT_ROWS);
+  const visible = viewportRows > 0 ? allLines.slice(start, start + viewportRows) : [];
 
-  const revTag = state.input.revision !== undefined ? ` · rev ${state.input.revision}` : "";
-  const rangeTag =
-    allLines.length > MAX_VIEWPORT_ROWS
-      ? ` (${start + 1}-${Math.min(allLines.length, start + MAX_VIEWPORT_ROWS)}/${allLines.length})`
-      : "";
-  const lines: string[] = [renderDivider(`${sanitizeInlineText(state.input.title)}${revTag}${rangeTag}`, safeWidth, theme)];
+  const sizeToggleLabel = resolveSizeToggleLabel(layout, state.snapshot.sizeMode, allLines.length);
+  const hintsLine = renderPlanFooterHintsLine(
+    state.input.mode,
+    viewportRows > 0 && maxScroll > 0,
+    sizeToggleLabel,
+    safeWidth,
+    theme,
+  );
+  if (layout.compactChrome && layout.maxPanelRows <= 1) return [hintsLine];
 
+  const header = renderDivider(buildPlanHeaderTitle(state.input, start, viewportRows, allLines.length), safeWidth, theme);
+  if (layout.compactChrome) {
+    return [header, ...visible.map((row) => clamp(`  ${row}`, safeWidth)), hintsLine];
+  }
+
+  const lines: string[] = [header];
   if (state.input.summary) {
     lines.push(clamp(`  ${theme.fg("muted", sanitizeInlineText(state.input.summary))}`, safeWidth));
   }
   lines.push(clamp(`  ${theme.fg("dim", sanitizeInlineText(state.input.planPath))}`, safeWidth), "");
   for (const row of visible) lines.push(clamp(`  ${row}`, safeWidth));
-
-  const hints = buildPlanFooterHints(state.input.mode, maxScroll > 0);
-  lines.push("", clamp(`  ${formatActionHintItems(hints, theme)}`, safeWidth), renderBottomRule(safeWidth, theme));
+  lines.push("", hintsLine, renderBottomRule(safeWidth, theme));
   return lines;
 }
 
