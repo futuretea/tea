@@ -18,6 +18,7 @@ export const SUBAGENT_ALWAYS_EXCLUDED_TOOLS = [
   "background_task",
   "plan_submit",
   "advisor",
+  "todo_write",
 ] as const;
 
 export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
@@ -34,6 +35,7 @@ export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
   "background_task",
   "plan_submit",
   "advisor",
+  "todo_write",
 ] as const;
 
 const READONLY_TOOL_SET = new Set<string>(READONLY_SUBAGENT_TOOLS);

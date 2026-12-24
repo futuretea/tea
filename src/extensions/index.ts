@@ -3,6 +3,7 @@ import { registerAskUserExtension } from "./tui/ask-user-ext.js";
 import { registerBgTasksExtension } from "./tui/bg-tasks-ext.js";
 import { registerCodeBlockCopyExtension } from "./tui/codeblock-copy-ext.js";
 import { registerRewindExtension } from "./tui/rewind-ext.js";
+import { registerTodoExtension } from "./tui/todo/index.js";
 import { registerBtwExtension } from "./btw/index.js";
 import { registerClearExtension } from "./clear-ext.js";
 import { registerCompactToolsExtension } from "./compact-tools-ext.js";
@@ -29,6 +30,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   const { markWorkspaceMutated } = registerGuardGateExtension(pi, env, { canSuggestAdvisor });
   registerWebToolsExtension(pi, env);
   registerPlanExtension(pi, env);
+  registerTodoExtension(pi, env);
   const foregroundSubagents = new ForegroundSubagentTracker();
   registerWorkflowObserverExtension(pi, env, foregroundSubagents);
   registerSubagentExtension(pi, env, foregroundSubagents, markWorkspaceMutated);
