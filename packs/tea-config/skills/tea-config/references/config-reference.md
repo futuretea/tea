@@ -27,7 +27,7 @@ Merge priority (lowest → highest):
 
 Layer 4 (`.tea/config.json`) security sanitization:
 - **Allowed top-level keys**: `gates`, `protectedPaths` ONLY.
-- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `models`, `routing`, `web`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
+- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `models`, `routing`, `advisor`, `web`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
 - **Strictly monotonic**: Layer 4 cannot disable or weaken gates or `protectedPaths` defined in Layers 1–3.
 - **Trust gate**: Any new or command-modified gate in Layer 4 is marked `requiresTrust: true` and blocked until the repo path is approved in `<TEA_HOME>/trust.json` via `tea trust approve [path]`.
 
@@ -146,7 +146,32 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 }
 ```
 
-- `groups` (Layer 2–3 only): optional custom pinned model groups shown ahead of automatic Provider groups in `/model`, `Ctrl+L`, `/agents model`, and `/agents` dashboard (`m`). Supports exact refs (`provider/id`), model IDs, and `*` glob patterns.
+- `groups` (Layer 2–3 only): optional custom pinned model groups shown ahead of automatic Provider groups in `/model`, `Ctrl+L`, `/agents model`, `/agents` dashboard (`m`), and `/advisor`. Supports exact refs (`provider/id`), model IDs, and `*` glob patterns.
+
+### `advisor`
+
+Opt-in native Model Advisor (Layers 2–3 only; stripped in Layer 4 `.tea/config.json`) allowing the executing model—or the user via `/advisor ask <question>`—to consult a stronger or cross-provider physical model in a single tool-free turn with budgeted context packing and hybrid summarization:
+
+```json
+{
+  "advisor": {
+    "enabled": false,
+    "model": "anthropic/claude-opus-4-6",
+    "effort": "high",
+    "summaryModel": "openai/gpt-5-mini",
+    "maxContextChars": 48000,
+    "maxCallsPerTurn": 2
+  }
+}
+```
+
+- `enabled` (default `false`): enables autonomous `advisor` tool consultations by the main agent (manual `/advisor ask <question>` works whenever a valid `advisor.model` is configured).
+- `model` (optional, required when `enabled: true`): physical `"<provider>/<modelId>"` (or unambiguous `"<modelId>"`); fails closed if unresolved, unauthenticated, or `pi-virtual`. Validated offline by `tea doctor`.
+- `effort` (optional): `"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"` passed to reasoning advisor models.
+- `summaryModel` (optional): explicit physical model for summarizing overflowing earlier turns (fails closed if configured and invalid). When omitted, auto-selects the active virtual route's `economy` model or the current physical session model, safely falling back to a deterministic action digest on runtime timeout/error.
+- `maxContextChars` (default `48000`, clamped `4000..200000`): outbound context budget (further clamped to the advisor model's context window). High-confidence secrets are redacted before any truncation.
+- `maxCallsPerTurn` (default `2`, clamped `1..5`): maximum autonomous `advisor` tool calls per user turn.
+- Manage in-session via `/advisor [on | off | status | reset | ask <question> | <provider/model> [effort]]`.
 
 ### `web`
 

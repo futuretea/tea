@@ -465,6 +465,7 @@ function registerGuardSessionLifecycle(
 export function registerGuardGateExtension(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv = process.env,
+  options?: { canSuggestAdvisor?: (ctx: ExtensionContext) => boolean },
 ): { markWorkspaceMutated: () => void } {
   const state: GuardGateRuntimeState = {
     readonlyModeEnabled: false,
@@ -523,6 +524,7 @@ export function registerGuardGateExtension(
       effective.guardrails,
       ctx,
       state.optionalGuards,
+      options?.canSuggestAdvisor ? () => Boolean(options.canSuggestAdvisor?.(ctx)) : undefined,
     ) as never;
   });
   pi.on("agent_before_settle", (event, ctx) => handleBeforeSettle(pi, event, ctx, state, env) as never);

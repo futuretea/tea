@@ -144,6 +144,15 @@ export interface WebConfig {
   glm?: WebGlmConfig;
 }
 
+export interface AdvisorConfig {
+  enabled: boolean;
+  model?: string;
+  effort?: SubagentEffort;
+  summaryModel?: string;
+  maxContextChars: number;
+  maxCallsPerTurn: number;
+}
+
 export interface ProtectedPathRule {
   glob: string;
   reason?: string;
@@ -189,6 +198,7 @@ export interface TeaEffectiveConfig {
   models: ModelsConfig;
   routing: RoutingConfig;
   web: WebConfig;
+  advisor: AdvisorConfig;
   mounts: MountsConfig;
   guardrails: GuardrailsConfig;
   subagents: SubagentsConfig;
