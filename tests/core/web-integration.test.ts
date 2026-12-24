@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildDoctorReport, buildDoctorReportAsync } from "../../src/cli/doctor.js";
 import { createBtwSideSession } from "../../src/core/btw/side-session.js";
@@ -34,6 +35,19 @@ afterEach(() => {
     if (dir) rmSync(dir, { recursive: true, force: true });
   }
 });
+
+async function createOfflineRuntime(agentDir: string) {
+  const runtime = await ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"),
+    modelsPath: null,
+    allowModelNetwork: false,
+    refreshOnCreate: false,
+  });
+  const model = runtime.getModels()[0];
+  if (!model) throw new Error("Expected at least one builtin model in Pi ModelRuntime");
+  await runtime.setRuntimeApiKey(model.provider, "test-offline-key-0000");
+  return { runtime, model };
+}
 
 function makeOfflineStreamFn(reply = "done") {
   return (modelArg: unknown) => {
@@ -113,12 +127,16 @@ describe("web tools cross-module integration", () => {
     });
     expect(inactiveTools).toEqual([]);
 
+    const { runtime, model } = await createOfflineRuntime(teaHome);
+
     let seenSubagentTools: string[] = [];
     const subRes = await runSubagent({
       prompt: "inspect",
       cwd,
       agentDir: teaHome,
       capability: "readonly",
+      model,
+      modelRuntime: runtime,
       extraReadonlyTools: activeTools,
       streamFn: makeOfflineStreamFn("subagent ok"),
       onSessionCreated: (info) => {
@@ -136,6 +154,8 @@ describe("web tools cross-module integration", () => {
       mode: "readonly",
       guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, protectedPaths: [] },
       readonlyModeEnabled: false,
+      model,
+      modelRuntime: runtime,
       extraReadonlyTools: activeTools,
       streamFn: makeOfflineStreamFn("btw ok"),
     });
@@ -149,6 +169,8 @@ describe("web tools cross-module integration", () => {
       mode: "readonly",
       guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, protectedPaths: [] },
       readonlyModeEnabled: false,
+      model,
+      modelRuntime: runtime,
       streamFn: makeOfflineStreamFn("btw ok"),
     });
     expect(btwInactive.getActiveToolNames()).not.toContain(WEB_SEARCH_TOOL_NAME);
