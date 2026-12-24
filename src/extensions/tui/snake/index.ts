@@ -1,0 +1,231 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { matchesKey } from "@earendil-works/pi-tui";
+import { resolveTeaHome } from "../../../core/config-layers.js";
+import { resolvePositiveTerminalRows } from "../../../core/tui/action-hint.js";
+import { type SnakeDirection, SnakeGameEngine } from "../../../core/tui/snake/engine.js";
+import { computeSnakeBoardSize, renderSnakePanel } from "../../../core/tui/snake/panel-render.js";
+import { readSnakeBestScore, saveSnakeBestScore } from "../../../core/tui/snake/store.js";
+import type { FooterThemeAdapter } from "../../../core/tui-footer.js";
+import { isInteractiveTuiMode } from "../../session/branch-state.js";
+
+interface SnakeTuiLike {
+  requestRender(): void;
+  readonly terminal?: { readonly rows?: number; readonly columns?: number };
+}
+
+interface SnakeUiLike {
+  custom?: <T>(
+    factory: (
+      tui: SnakeTuiLike,
+      theme: FooterThemeAdapter,
+      kb: unknown,
+      done: (value: T) => void,
+    ) => TeaSnakePanel,
+  ) => Promise<T | undefined>;
+  notify?: (message: string, level?: "info" | "warning" | "error") => void;
+}
+
+const CHAR_TO_DIRECTION: Readonly<Record<string, SnakeDirection>> = {
+  w: "up",
+  W: "up",
+  k: "up",
+  s: "down",
+  S: "down",
+  j: "down",
+  a: "left",
+  A: "left",
+  h: "left",
+  d: "right",
+  D: "right",
+  l: "right",
+};
+
+const ARROW_KEYS: readonly SnakeDirection[] = ["up", "down", "left", "right"];
+
+function mapInputToDirection(data: string): SnakeDirection | null {
+  const mapped = CHAR_TO_DIRECTION[data];
+  if (mapped) return mapped;
+  for (const dir of ARROW_KEYS) {
+    if (matchesKey(data, dir)) return dir;
+  }
+  return null;
+}
+
+function isCloseKey(data: string): boolean {
+  return data === "q" || data === "Q" || matchesKey(data, "escape") || matchesKey(data, "ctrl+c");
+}
+
+function isRestartKey(data: string, ended: boolean): boolean {
+  if (data === "r" || data === "R") return true;
+  return ended && (data === "\r" || matchesKey(data, "enter"));
+}
+
+function isPauseKey(data: string): boolean {
+  return data === " " || data === "p" || data === "P";
+}
+
+export class TeaSnakePanel {
+  focused = false;
+  readonly capturesViewportInput = true;
+  readonly engine: SnakeGameEngine;
+  private readonly tui: SnakeTuiLike;
+  private readonly theme: FooterThemeAdapter;
+  private readonly onDone: (finalBestScore: number) => void;
+  private readonly onNewBest: (score: number) => void;
+  private tickTimer: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
+
+  constructor(params: {
+    readonly bestScore: number;
+    readonly tui: SnakeTuiLike;
+    readonly theme: FooterThemeAdapter;
+    readonly onDone: (finalBestScore: number) => void;
+    readonly onNewBest: (score: number) => void;
+    readonly rng?: () => number;
+  }) {
+    const termCols = params.tui.terminal?.columns ?? process.stdout.columns ?? 80;
+    const termRows = resolvePositiveTerminalRows(params.tui.terminal?.rows, process.stdout.rows);
+    const { boardW, boardH } = computeSnakeBoardSize(termCols, termRows);
+    this.engine = new SnakeGameEngine({
+      width: boardW,
+      height: boardH,
+      bestScore: params.bestScore,
+      rng: params.rng,
+    });
+    this.tui = params.tui;
+    this.theme = params.theme;
+    this.onDone = params.onDone;
+    this.onNewBest = params.onNewBest;
+  }
+
+  handleInput(data: string): void {
+    if (this.closed) return;
+    if (isCloseKey(data)) {
+      this.close();
+      return;
+    }
+    const status = this.engine.getStatus();
+    if (isRestartKey(data, status === "gameover" || status === "won")) {
+      this.clearTimer();
+      this.engine.reset(true);
+      this.ensureTimerRunning();
+      this.tui.requestRender();
+      return;
+    }
+    if (isPauseKey(data)) {
+      this.engine.togglePause();
+      if (this.engine.getStatus() === "running") this.ensureTimerRunning();
+      else this.clearTimer();
+      this.tui.requestRender();
+      return;
+    }
+    const dir = mapInputToDirection(data);
+    if (dir) {
+      this.engine.queueDirection(dir);
+      // Do not cancel an already-scheduled tick on directional input (prevents key-repeat freeze).
+      this.ensureTimerRunning();
+      this.tui.requestRender();
+    }
+  }
+
+  render(width: number): string[] {
+    const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
+    return renderSnakePanel(this.engine, width, this.theme, { terminalRows });
+  }
+
+  invalidate(): void {
+    // Stateless per-frame rendering.
+  }
+
+  forceClose(): void {
+    this.close();
+  }
+
+  private clearTimer(): void {
+    if (this.tickTimer !== null) {
+      clearTimeout(this.tickTimer);
+      this.tickTimer = null;
+    }
+  }
+
+  private ensureTimerRunning(): void {
+    if (this.closed || this.tickTimer !== null || this.engine.getStatus() !== "running") return;
+    const delay = this.engine.getTickIntervalMs();
+    this.tickTimer = setTimeout(() => {
+      this.tickTimer = null;
+      if (this.closed || this.engine.getStatus() !== "running") return;
+      const stepRes = this.engine.step();
+      if (stepRes.newBest) {
+        this.onNewBest(this.engine.getBestScore());
+      }
+      this.tui.requestRender();
+      this.ensureTimerRunning();
+    }, delay);
+    this.tickTimer.unref?.();
+  }
+
+  private close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.clearTimer();
+    this.onDone(this.engine.getBestScore());
+  }
+}
+
+export function registerSnakeExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+  if (typeof pi.registerCommand !== "function") return;
+  let activeCloser: (() => void) | null = null;
+
+  const closeActive = () => {
+    activeCloser?.();
+    activeCloser = null;
+  };
+
+  pi.on("session_start", () => closeActive());
+  pi.on("session_tree", () => closeActive());
+  pi.on("session_compact", () => closeActive());
+  pi.on("session_shutdown", () => closeActive());
+
+  pi.registerCommand("snake", {
+    description: "Play Snake inside an inline TUI panel",
+    handler: async (_args, ctx: ExtensionContext) => {
+      const ui = ctx.ui as SnakeUiLike | undefined;
+      if (!isInteractiveTuiMode(ctx) || typeof ui?.custom !== "function") {
+        ui?.notify?.("/snake requires interactive TUI mode.", "warning");
+        return;
+      }
+      if (activeCloser) return;
+      const teaHome = resolveTeaHome(env);
+      const initialBest = readSnakeBestScore(teaHome);
+      let persistedBest = initialBest;
+      const owned: { close: (() => void) | null } = { close: null };
+
+      try {
+        const finalBest = await ui.custom<number>((tui, theme, _kb, done) => {
+          const panel = new TeaSnakePanel({
+            bestScore: initialBest,
+            tui,
+            theme,
+            onDone: done,
+            onNewBest: (score) => {
+              if (score > persistedBest) {
+                persistedBest = score;
+                void saveSnakeBestScore(teaHome, score).catch(() => {});
+              }
+            },
+          });
+          const closer = () => panel.forceClose();
+          owned.close = closer;
+          activeCloser = closer;
+          return panel;
+        });
+        if (typeof finalBest === "number" && finalBest > persistedBest) {
+          await saveSnakeBestScore(teaHome, finalBest).catch(() => {});
+        }
+      } finally {
+        owned.close?.();
+        if (owned.close && activeCloser === owned.close) activeCloser = null;
+      }
+    },
+  });
+}
