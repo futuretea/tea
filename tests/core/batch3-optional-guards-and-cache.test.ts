@@ -280,6 +280,33 @@ describe("Batch 3 optional guards integration and Layer 4 boundary", () => {
     );
     expect(r3).toBeUndefined();
 
+    // Nested codemode calls (parentToolCallId set) still redact secrets but skip runawayGuard
+    const nested1 = toolResult(
+      {
+        toolCallId: "cm/1",
+        parentToolCallId: "cm",
+        toolName: "read",
+        input: { path: "missing.ts" },
+        isError: true,
+        content: [{ type: "text", text: `err=${fakeSecret}` }],
+      },
+      ctx,
+    ) as { content: Array<{ type: string; text?: string }> };
+    expect(nested1.content[0]?.text).toContain("[REDACTED:");
+    expect(nested1.content).toHaveLength(1);
+    const nested2 = toolResult(
+      {
+        toolCallId: "cm/2",
+        parentToolCallId: "cm",
+        toolName: "read",
+        input: { path: "missing.ts" },
+        isError: true,
+        content: [{ type: "text", text: "not found" }],
+      },
+      ctx,
+    );
+    expect(nested2).toBeUndefined();
+
     // Switching staleWriteCheck to "warn" notifies instead of blocking
     writeFileSync(join(repo, "other.ts"), "export const y = 2;\n", "utf8");
     writeFileSync(localCfg, JSON.stringify({ guardrails: { staleWriteCheck: "warn" } }), "utf8");

@@ -297,6 +297,7 @@ function registerPlanSubmitTool(pi: ExtensionAPI, env: NodeJS.ProcessEnv, runtim
       "Submit the completed implementation plan written to the managed Plan file for interactive user review and approval. Only available while Plan mode is active.",
     promptSnippet: "Submit the completed Markdown plan file for user review and approval (Plan mode only).",
     parameters: PlanSubmitParams,
+    exposure: "model-only",
     executionMode: "sequential",
     renderShell: "self",
     renderCall: (args, theme, context) => {

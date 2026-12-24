@@ -3,6 +3,7 @@ import { resolveLocalConfigPath, resolveTeaHome, syncGlobalPiSettings } from "..
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { normalizeThinkingDisplayMode, normalizeToolDisplayMode, persistDisplayConfig } from "../core/config/display-config.js";
 import { makeCachedLinesComponent, makeLinesComponent } from "../core/subagent-render.js";
+import { formatCodemodeCompactCallsLabel } from "../core/tui/tool-codeblock-codemode.js";
 import { DEFAULT_EXPANDED_PREVIEW_LINES, DEFAULT_FULL_EXPAND_MAX_LINES } from "../core/tui/tool-codeblock-render.js";
 import { registerTurnHeaders } from "./prompt-editor-ext.js";
 import { findLatestBranchCustomEntryData, isInteractiveTuiMode } from "./session/branch-state.js";
@@ -103,6 +104,25 @@ function syncBlinkTimer(state: CompactToolsState, tracker: ToolTimelineGroupTrac
   state.blinkTimer.unref?.();
 }
 
+function resolveCallTimelineLabel(toolName: string, args: unknown, state: Record<string, unknown>): string {
+  if (toolName === "codemode" && typeof state.__teaCodemodeLabel === "string") {
+    return state.__teaCodemodeLabel;
+  }
+  return extractToolTargetLabel(toolName, args);
+}
+
+function resolveResultTimelineLabel(toolName: string, res: CodeBlockResultLike, ctx: CodeBlockRenderContext): string | undefined {
+  if (toolName === "codemode") {
+    const codemodeLabel = formatCodemodeCompactCallsLabel(res.details);
+    if (codemodeLabel !== undefined) {
+      ctx.state.__teaCodemodeLabel = codemodeLabel;
+      return codemodeLabel;
+    }
+    delete ctx.state.__teaCodemodeLabel;
+  }
+  return ctx.args ? extractToolTargetLabel(toolName, ctx.args) : undefined;
+}
+
 function buildBulletTimelineRenderers(
   toolName: string,
   base: ToolRenderers | undefined,
@@ -121,7 +141,7 @@ function buildBulletTimelineRenderers(
       tracker.upsert({
         id,
         toolName,
-        label: extractToolTargetLabel(toolName, args),
+        label: resolveCallTimelineLabel(toolName, args, ctx.state),
         isPartial: ctx.isPartial,
         isError: ctx.isError,
         expanded: ctx.expanded,
@@ -130,8 +150,7 @@ function buildBulletTimelineRenderers(
       syncBlinkTimer(state, tracker);
 
       if (!state.compact || tracker.isEpochExpanded(id)) {
-        const detailExpanded = !state.compact && ctx.expanded;
-        return codeBlockController.buildCallComponent(toolName, args, t, ctx, { detailExpanded }) as never;
+        return codeBlockController.buildCallComponent(toolName, args, t, ctx, { detailExpanded: !state.compact && ctx.expanded }) as never;
       }
 
       const expandHint = typeof ctx.keyHint === "function" ? ctx.keyHint("app.tools.expand", "to expand") : undefined;
@@ -154,7 +173,7 @@ function buildBulletTimelineRenderers(
       tracker.upsert({
         id,
         toolName,
-        label: ctx.args ? extractToolTargetLabel(toolName, ctx.args) : undefined,
+        label: resolveResultTimelineLabel(toolName, res, ctx),
         isPartial: options.isPartial,
         isError: ctx.isError,
         expanded: options.expanded,
@@ -164,12 +183,10 @@ function buildBulletTimelineRenderers(
       syncBlinkTimer(state, tracker);
 
       if (!state.compact || tracker.isEpochExpanded(id)) {
-        const detailExpanded = !state.compact && options.expanded;
-        const canExpandMore = !state.compact && !options.expanded;
         return codeBlockController.buildResultComponent(
           toolName,
           res,
-          { expanded: detailExpanded, canExpandMore, isPartial: options.isPartial, maxPreviewLines: state.maxToolLines },
+          { expanded: !state.compact && options.expanded, canExpandMore: !state.compact && !options.expanded, isPartial: options.isPartial, maxPreviewLines: state.maxToolLines },
           t,
           ctx,
           diffStats,

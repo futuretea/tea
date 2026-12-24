@@ -720,4 +720,151 @@ describe("tech-blog tool code-block cards & thinking blockquote rendering", () =
     expect(tracker.lookupThinkingDuration("completely different thinking text")).toBeUndefined();
     expect(tracker.lookupThinkingDuration("   \n\t  ")).toBeUndefined();
   });
+
+  it("renders codemode nested calls, strips Pi Script header, updates cache on partial details.calls, and offsets output [copy] hit row", async () => {
+    // 1. Partial streaming with details.calls and empty content renders calls section cleanly (no "(no output)")
+    const partialResult = {
+      content: [],
+      details: {
+        calls: [
+          { id: "c1/1", name: "read", args: '{"path":"src/a.ts"}', status: "ok", durationMs: 14 },
+          { id: "c1/2", name: "mcp__github__list_issues", args: '{"repo":"futuretea/tea"}', status: "running" },
+        ],
+      },
+    };
+    const partialRendered = renderToolCodeBlockResult(
+      {
+        toolName: "codemode",
+        args: { code: "const a = await tools.read({ path: 'src/a.ts' });" },
+        result: partialResult,
+        isPartial: true,
+        isError: false,
+        expanded: false,
+        copied: false,
+      },
+      80,
+      1,
+      ANSI_THEME,
+    );
+    const partialPlain = stripAnsi(partialRendered.lines.join("\n"));
+    expect(partialPlain).toContain("calls · 1/2");
+    expect(partialPlain).toContain("✓ read");
+    expect(partialPlain).toContain("… github/list_issues");
+    expect(partialPlain).not.toContain("(no output)");
+
+    // 2. Final result strips Pi's boilerplate header, shows nested calls + model cost, wraps cleanly across widths, and offsets [copy] row
+    const finalResult = {
+      content: [
+        { type: "text", text: "Script completed\nWall time 1.4 seconds\nOutput:\n" },
+        { type: "text", text: "summary: 2 checks passed" },
+      ],
+      details: {
+        calls: [
+          { id: "c1/1", name: "read", args: '{"path":"src/a.ts\x1b[31m"}', status: "ok", durationMs: 12 },
+          { id: "c1/2", name: "models.classify", args: "classifier-a", status: "ok", durationMs: 420, cost: 0.002 },
+          { id: "c1/3", name: "models.classify", args: "classifier-b", status: "error", durationMs: 180, cost: 0.003, error: "rate limit" },
+        ],
+      },
+    };
+    for (const cols of [40, 60, 80, 120]) {
+      const rendered = renderToolCodeBlockResult(
+        {
+          toolName: "codemode",
+          args: { code: "return 'summary: 2 checks passed';" },
+          result: finalResult,
+          isPartial: false,
+          isError: false,
+          expanded: true,
+          copied: false,
+        },
+        cols,
+        1,
+        ANSI_THEME,
+      );
+      for (const line of rendered.lines) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(cols);
+      const vt = await renderInVirtualTerminal(rendered.lines, { cols });
+      expect(vt.wrappedRows).toEqual([]);
+      const plain = vt.rows.join("\n");
+      expect(plain).toContain("calls · 3 · 1 err");
+      expect(plain).toContain("Model calls: $0.0050");
+      expect(plain).toContain("rate limit");
+      expect(plain).toContain("summary: 2 checks passed");
+      expect(plain).not.toContain("Script completed");
+      expect(rendered.copyPayload).toBe("summary: 2 checks passed");
+      if (cols >= 60) {
+        expect(rendered.copyHitRange).toBeDefined();
+        expect(rendered.copyHitRange!.row).toBeGreaterThan(0);
+        expect(stripAnsi(rendered.lines[rendered.copyHitRange!.row]!)).toContain("[copy]");
+      }
+    }
+
+    // 3. ToolCodeBlockController invalidates render cache when details.calls mutates in place & handles [copy] click at offset row
+    const copied: string[] = [];
+    const controller = new ToolCodeBlockController((text) => { copied.push(text); });
+    const ctx = {
+      toolCallId: "cm-live",
+      args: { code: "return 1;" },
+      state: {} as Record<string, unknown>,
+      cwd: "/repo",
+      isPartial: false,
+      expanded: false,
+      isError: false,
+      outputPad: 1,
+    };
+    const mutableResult = {
+      content: [
+        { type: "text", text: "Script completed\nWall time 0.2 seconds\nOutput:\n" },
+        { type: "text", text: "clean-output" },
+      ],
+      details: { calls: [{ id: "cm/1", name: "read", status: "running" }] as Array<Record<string, unknown>> },
+    };
+    const comp = controller.buildResultComponent("codemode", mutableResult, { expanded: false, isPartial: false }, ANSI_THEME, ctx);
+    const firstPass = stripAnsi(comp.render(80).join("\n"));
+    expect(firstPass).toContain("calls · 0/1");
+    mutableResult.details.calls[0]!.status = "ok";
+    const secondPass = stripAnsi(comp.render(80).join("\n"));
+    expect(secondPass).toContain("calls · 1");
+    const copyRowIdx = secondPass.split("\n").findIndex((l) => l.includes("[copy]"));
+    const copyColIdx = secondPass.split("\n")[copyRowIdx]!.indexOf("[copy]");
+    expect(comp.handleMouse({ type: "click", button: "left", x: copyColIdx, y: copyRowIdx })).toEqual({ handled: true });
+    expect(copied).toEqual(["clean-output"]);
+    controller.dispose();
+
+    // 4. Long nested-call args keep trailing durationMs visible in collapsed mode and wrap onto continuation lines in expanded mode at 80 cols
+    const longCallResult = {
+      content: [],
+      details: {
+        calls: [
+          {
+            id: "c-long/1",
+            name: "bash",
+            args: '{"command":"pnpm vitest run tests/core/config-layers.test.ts --reporter=verbose"}',
+            status: "ok",
+            durationMs: 1420,
+          },
+        ],
+      },
+    };
+    const collapsedLong = renderToolCodeBlockResult(
+      { toolName: "codemode", args: { code: "await tools.bash();" }, result: longCallResult, isPartial: false, isError: false, expanded: false, copied: false },
+      80,
+      1,
+      ANSI_THEME,
+    );
+    const collapsedVt = await renderInVirtualTerminal(collapsedLong.lines, { cols: 80 });
+    expect(collapsedVt.wrappedRows).toEqual([]);
+    expect(collapsedVt.rows.join("\n")).toContain("1.4s");
+
+    const expandedLong = renderToolCodeBlockResult(
+      { toolName: "codemode", args: { code: "await tools.bash();" }, result: longCallResult, isPartial: false, isError: false, expanded: true, copied: false },
+      80,
+      1,
+      ANSI_THEME,
+    );
+    const expandedVt = await renderInVirtualTerminal(expandedLong.lines, { cols: 80 });
+    expect(expandedVt.wrappedRows).toEqual([]);
+    const expandedPlain = expandedVt.rows.join("\n");
+    expect(expandedPlain).toContain("1.4s");
+    expect(expandedPlain).toContain("--reporter=verbose");
+  });
 });

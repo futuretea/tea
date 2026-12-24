@@ -201,6 +201,7 @@ export const NON_EXECUTABLE_PI_KEYS = [
   "branchSummary",
   "editorPaddingX",
   "defaultTools",
+  "codemode",
   "notices",
 ] as const;
 

@@ -247,6 +247,7 @@ export function registerAskUserExtension(pi: ExtensionAPI): void {
     description: ASK_USER_TOOL_DESCRIPTION,
     promptSnippet: ASK_USER_PROMPT_SNIPPET,
     parameters: AskUserParameters,
+    exposure: "model-only",
     executionMode: "sequential",
     renderShell: "self",
     renderCall: (args, theme, context) =>

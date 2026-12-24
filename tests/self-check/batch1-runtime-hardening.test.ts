@@ -323,6 +323,39 @@ describe("Batch 1 runtime hardening self-check", () => {
 
     expect(workingMessages).toEqual([]);
     expect(appended.filter((e) => e.type === TURN_TIMING_ENTRY_TYPE)).toEqual([]);
+
+    // Interactive TUI mode suppresses parent codemode label while nested children run and counts only top-level tool calls
+    const tuiMessages: Array<string | undefined> = [];
+    const tuiCtx = {
+      cwd: "/tmp",
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        setWorkingMessage(msg: string | undefined) {
+          tuiMessages.push(msg);
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    for (const h of handlers.get("agent_start") ?? []) h({}, tuiCtx);
+    for (const h of handlers.get("tool_execution_start") ?? []) h({ toolCallId: "cm1", toolName: "codemode", args: { code: "return 1;" } }, tuiCtx);
+    expect(tuiMessages.at(-1)).toBe("Running codemode");
+    for (const h of handlers.get("tool_execution_start") ?? []) {
+      h({ toolCallId: "cm1/1", parentToolCallId: "cm1", toolName: "read", args: { path: "a.ts" } }, tuiCtx);
+    }
+    expect(tuiMessages.at(-1)).toBe("Reading a.ts");
+    for (const h of handlers.get("tool_execution_start") ?? []) {
+      h({ toolCallId: "cm1/2", parentToolCallId: "cm1", toolName: "grep", args: { pattern: "foo" } }, tuiCtx);
+    }
+    expect(tuiMessages.at(-1)).toBe("Searching /foo/ (+1)");
+    for (const h of handlers.get("tool_execution_end") ?? []) h({ toolCallId: "cm1/1", parentToolCallId: "cm1", toolName: "read" }, tuiCtx);
+    for (const h of handlers.get("tool_execution_end") ?? []) h({ toolCallId: "cm1/2", parentToolCallId: "cm1", toolName: "grep" }, tuiCtx);
+    expect(tuiMessages.at(-1)).toBe("Running codemode");
+    for (const h of handlers.get("tool_execution_end") ?? []) h({ toolCallId: "cm1", toolName: "codemode" }, tuiCtx);
+    for (const h of handlers.get("agent_end") ?? []) h({ messages: [{ role: "assistant", stopReason: "stop" }] }, tuiCtx);
+
+    const timing = appended.filter((e) => e.type === TURN_TIMING_ENTRY_TYPE).at(-1)?.data as { toolCalls?: number } | undefined;
+    expect(timing?.toolCalls).toBe(1);
   });
 
   it("propagates user_bash, background_task, and non-readonly MCP mutations to before_settle and sets terminate: true on hard security blocks", async () => {

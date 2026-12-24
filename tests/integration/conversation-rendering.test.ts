@@ -830,4 +830,89 @@ it("unifies MCP and codemode tools into compact bullet timeline even when base d
     expect(expandedResult).toContain('{"ok":true}');
     expect(expandedResult).toContain("╰─");
   }
+
+  // Codemode compact bullet live-updates with nested call summaries when details.calls is present
+  await runner.emit({ type: "agent_start" });
+  const cmRenderer = runner.resolveToolRenderers("codemode", () => baseWithResult)!;
+  const cmCtx = {
+    toolCallId: "id-codemode-nested",
+    args: { code: "const a = await tools.read(); await tools.bash();" },
+    state: {},
+    outputPad: 1,
+    isPartial: true,
+    expanded: false,
+    isError: false,
+  };
+  cmRenderer.renderCall!(cmCtx.args, theme as never, cmCtx as never).render(100);
+  cmRenderer.renderResult!(
+    {
+      content: [],
+      details: {
+        calls: [
+          { name: "read", status: "ok" },
+          { name: "bash", status: "running" },
+        ],
+      },
+    },
+    { isPartial: true, expanded: false },
+    theme as never,
+    cmCtx as never,
+  );
+  const runningLine = cmRenderer.renderCall!(cmCtx.args, theme as never, cmCtx as never).render(100).join("\n");
+  expect(runningLine).toContain("Running codemode (1/2: bash…)");
+
+  const doneCtx = { ...cmCtx, isPartial: false };
+  cmRenderer.renderResult!(
+    {
+      content: [{ type: "text", text: "Script completed\nWall time 0.5 seconds\nOutput:\n" }, { type: "text", text: "ok" }],
+      details: {
+        calls: [
+          { name: "read", status: "ok" },
+          { name: "read", status: "ok" },
+          { name: "bash", status: "error" },
+        ],
+      },
+    },
+    { isPartial: false, expanded: false },
+    theme as never,
+    doneCtx as never,
+  );
+  const settledLine = cmRenderer.renderCall!(doneCtx.args, theme as never, doneCtx as never).render(100).join("\n");
+  expect(settledLine).toContain("Ran codemode (3 calls: read ×2, bash, 1 err)");
+
+  // Interactive & orchestrating Tea tools declare exposure: "model-only" so codemode scripts never invoke them
+  const dir = mkdtempSync(join(tmpdir(), "tea-model-only-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const settingsManager = SettingsManager.inMemory({ defaultTools: ["+codemode"] });
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: dir, agentDir: dir, settingsManager, noExtensions: true, noSkills: true,
+    noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    extensionFactories: [(pi) => registerTeaBuiltinExtensions(pi, { ...process.env, TEA_HOME: dir })],
+  });
+  await resourceLoader.reload();
+  const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
+  const { session: fullSession } = await createAgentSession({
+    cwd: dir,
+    agentDir: dir,
+    sessionManager: SessionManager.inMemory(dir),
+    settingsManager,
+    resourceLoader,
+    modelRuntime,
+    model: modelRuntime.getModels()[0]!,
+  });
+  cleanup.push(() => fullSession.dispose());
+  const toolsByName = new Map(fullSession.getAllTools().map((t) => [t.name, t]));
+  const callableSet = new Set(fullSession.getCallableToolNames());
+  for (const name of [
+    "ask_user",
+    "plan_submit",
+    "background_task",
+    "subagent",
+    "parallel_readonly_subagents",
+    "workflow_draft",
+    "workflow_step",
+  ]) {
+    expect(toolsByName.get(name)?.exposure).toBe("model-only");
+    expect(callableSet.has(name)).toBe(false);
+  }
 });

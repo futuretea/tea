@@ -1,6 +1,7 @@
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
 import { measureVisibleWidth, stripAnsi, truncateAnsiToWidth } from "../tui-footer.js";
+import { renderCodemodeCallsSectionLines, stripCodemodeHeaderParts } from "./tool-codeblock-codemode.js";
 import { renderUserBannerLines, wrapPlainLineToWidth } from "./turn-telemetry.js";
 
 export { renderUserBannerLines };
@@ -331,7 +332,8 @@ function extractJoinedToolText(
   toolName: string,
   isPartial: boolean,
 ): string {
-  const raw = content
+  const effectiveContent = toolName === "codemode" ? stripCodemodeHeaderParts(content) : content;
+  const raw = effectiveContent
     .filter((part) => part.type === "text" && typeof part.text === "string")
     .map((part) => part.text ?? "")
     .join("\n");
@@ -512,12 +514,7 @@ function applyGradedPreview(
   return [...full.rows, theme.fg("dim", `… ${label}${cue}`)];
 }
 
-export function renderToolCodeBlockCall(
-  input: ToolCardCallInput,
-  width: number,
-  outputPad: number,
-  theme: CodeBlockTheme,
-): RenderedCodeBlockPart {
+export function renderToolCodeBlockCall(input: ToolCardCallInput, width: number, outputPad: number, theme: CodeBlockTheme): RenderedCodeBlockPart {
   const m = computeFrameMetrics(width, outputPad);
   const frameColor = resolveFrameColor(input.isPartial, input.isError);
   const toolLabel = theme.bold(theme.fg(resolveToolAccent(input.toolName), formatCodeBlockToolLabel(input.toolName)));
@@ -533,50 +530,49 @@ export function renderToolCodeBlockCall(
   return { lines, ...(header.copyHitRange ? { copyHitRange: header.copyHitRange } : {}), ...(copyPayload ? { copyPayload } : {}) };
 }
 
-export function renderToolCodeBlockResult(
-  input: ToolCardResultInput,
-  width: number,
-  outputPad: number,
-  theme: CodeBlockTheme,
-): RenderedCodeBlockPart {
+function formatResultDividerHeader(built: BuiltResultLines, isError: boolean, copied: boolean, theme: CodeBlockTheme) {
+  const count = built.plainLines.length;
+  const titleStyled = isError ? theme.bold(theme.fg("error", built.sectionTitle)) : theme.fg("muted", built.sectionTitle);
+  const label = count > 0 ? `${titleStyled}${theme.fg("dim", ` · ${count} ${count === 1 ? "line" : "lines"}`)}` : theme.fg("dim", "(no output)");
+  const copyPayload = built.rawText.trim().length > 0 ? built.rawText : undefined;
+  const badge = copyPayload ? { text: copied ? "[copied ✓]" : "[copy]", color: copied ? "success" : "muted" } : undefined;
+  return { label, copyPayload, badge };
+}
+
+export function renderToolCodeBlockResult(input: ToolCardResultInput, width: number, outputPad: number, theme: CodeBlockTheme): RenderedCodeBlockPart {
   const m = computeFrameMetrics(width, outputPad);
   const frameColor = resolveFrameColor(input.isPartial, input.isError);
   const cap = resolveResultVisualCap(input.expanded, input.maxPreviewLines);
   const built = buildResultLines(input, cap, m.innerWidth, theme);
   const warnings = collectTruncationWarnings(asRecord(input.result.details));
+  const canExpandMore = input.canExpandMore ?? !input.expanded;
+  const lines = input.toolName === "codemode"
+    ? renderCodemodeCallsSectionLines(
+      input.result.details,
+      { expanded: input.expanded, canExpandMore, innerWidth: m.innerWidth, expandHint: input.expandHint },
+      theme,
+      (label) => renderRuleRow(["├", "┤"], label, undefined, frameColor, m, theme).line,
+      (row) => renderBoxRow(row, m, frameColor, theme),
+    )
+    : [];
+  if (lines.length > 0 && built.plainLines.length === 0 && warnings.length === 0) {
+    return { lines: [...lines, renderBottomBorder(m, frameColor, theme)] };
+  }
 
-  const count = built.plainLines.length;
-  const titleStyled = input.isError ? theme.bold(theme.fg("error", built.sectionTitle)) : theme.fg("muted", built.sectionTitle);
-  const dividerLabel =
-    count > 0 ? `${titleStyled}${theme.fg("dim", ` · ${count} ${count === 1 ? "line" : "lines"}`)}` : theme.fg("dim", "(no output)");
-  const copyPayload = built.rawText.trim().length > 0 ? built.rawText : undefined;
-  const badge = copyPayload ? { text: input.copied ? "[copied ✓]" : "[copy]", color: input.copied ? "success" : "muted" } : undefined;
+  const { label: dividerLabel, copyPayload, badge } = formatResultDividerHeader(built, input.isError, input.copied, theme);
+  const dividerRowOffset = lines.length;
   const divider = renderRuleRow(["├", "┤"], dividerLabel, badge, frameColor, m, theme);
-
-  const bodyRows = applyGradedPreview(built, {
-    cap,
-    canExpandMore: input.canExpandMore ?? !input.expanded,
-    innerWidth: m.innerWidth,
-    expandHint: input.expandHint,
-    theme,
-  });
-  const lines = [divider.line, ...bodyRows.map((row) => renderBoxRow(row, m, frameColor, theme))];
+  const copyHitRange = divider.copyHitRange ? { ...divider.copyHitRange, row: divider.copyHitRange.row + dividerRowOffset } : undefined;
+  const bodyRows = applyGradedPreview(built, { cap, canExpandMore, innerWidth: m.innerWidth, expandHint: input.expandHint, theme });
+  lines.push(divider.line, ...bodyRows.map((row) => renderBoxRow(row, m, frameColor, theme)));
   for (const warning of warnings) {
-    for (const wrapped of wrapPlainLineToWidth(`[${warning}]`, m.innerWidth)) {
-      lines.push(renderBoxRow(theme.fg("warning", wrapped), m, frameColor, theme));
-    }
+    for (const wrapped of wrapPlainLineToWidth(`[${warning}]`, m.innerWidth)) lines.push(renderBoxRow(theme.fg("warning", wrapped), m, frameColor, theme));
   }
   lines.push(renderBottomBorder(m, frameColor, theme));
-  return { lines, ...(divider.copyHitRange ? { copyHitRange: divider.copyHitRange } : {}), ...(copyPayload ? { copyPayload } : {}) };
+  return { lines, ...(copyHitRange ? { copyHitRange } : {}), ...(copyPayload ? { copyPayload } : {}) };
 }
 
-export function renderSkillCardLines(
-  names: readonly string[],
-  body: string,
-  width: number,
-  theme: CodeBlockTheme,
-  outputPad = 1,
-): string[] {
+export function renderSkillCardLines(names: readonly string[], body: string, width: number, theme: CodeBlockTheme, outputPad = 1): string[] {
   const m = computeFrameMetrics(width, outputPad);
   const title = names.length > 1 ? "skills" : "skill";
   const nameLabel = sanitizeCardText(names.join(", ") || "skill").replace(/\n/g, " ");

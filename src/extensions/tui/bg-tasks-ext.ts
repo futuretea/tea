@@ -471,6 +471,7 @@ function registerBgTaskTool(
     promptSnippet:
       "Manage background shell processes (start, list, logs, stop) in status bar and /tasks; wakeOnExit triggers a follow-up turn on natural exit.",
     parameters: BgTaskParameters,
+    exposure: "model-only",
     executionMode: "sequential",
     renderShell: "self",
     renderCall: (args, theme, context) =>

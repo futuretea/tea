@@ -84,7 +84,7 @@ function recordStaleLedgerIfApplicable(
 }
 
 export function applyOptionalPostToolGuards(
-  event: { toolName: string; input?: unknown; isError?: boolean; content?: ReadonlyArray<TextPartLike> },
+  event: { toolName: string; input?: unknown; isError?: boolean; content?: ReadonlyArray<TextPartLike>; parentToolCallId?: string },
   guardrails: GuardrailsConfig,
   ctx: ExtensionContext,
   state: OptionalGuardsState,
@@ -92,7 +92,7 @@ export function applyOptionalPostToolGuards(
   recordStaleLedgerIfApplicable(event, guardrails, ctx, state);
 
   const redactEnabled = guardrails.redactToolOutput === true;
-  const runawayEnabled = guardrails.runawayGuard?.enabled === true;
+  const runawayEnabled = guardrails.runawayGuard?.enabled === true && !event.parentToolCallId;
   if (!redactEnabled && !runawayEnabled) return undefined;
 
   let modified = false;

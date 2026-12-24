@@ -286,6 +286,7 @@ describe("config-layers", () => {
     expect(saved.quietStartup).toBe(true);
     expect(saved.radiusIntroShown).toBe(true);
     expect(saved.hideThinkingBlock).toBe(true);
+    expect(saved.defaultTools).toEqual(["+codemode"]);
     expect(saved.defaultProvider).toBe("anthropic");
     expect(saved.defaultModel).toBe("claude-sonnet");
     expect(saved.extensions).toBeUndefined();
@@ -293,12 +294,33 @@ describe("config-layers", () => {
     expect(saved.defaultProjectTrust).toBeUndefined();
     expect(readFileSync(join(teaHome, "auth.json"), "utf8")).toBe(JSON.stringify({ sentinel: true }));
 
-    // Explicit user preference for radiusIntroShown and hideThinkingBlock is preserved
-    writeFileSync(join(teaHome, "settings.json"), JSON.stringify({ ...saved, radiusIntroShown: false, hideThinkingBlock: false }));
+    // Explicit user preference for radiusIntroShown, hideThinkingBlock, and defaultTools is preserved
+    writeFileSync(
+      join(teaHome, "settings.json"),
+      JSON.stringify({ ...saved, radiusIntroShown: false, hideThinkingBlock: false, defaultTools: ["-codemode"] }),
+    );
     await syncGlobalPiSettings(teaHome, {});
     const afterExplicit = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8"));
     expect(afterExplicit.radiusIntroShown).toBe(false);
     expect(afterExplicit.hideThinkingBlock).toBe(false);
+    expect(afterExplicit.defaultTools).toEqual(["-codemode"]);
+
+    // Whitelisted piSettings.codemode and explicit piSettings.defaultTools sync cleanly
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({
+        piSettings: {
+          theme: "solarized",
+          codemode: { mode: "on", inlineBudget: 1200 },
+          defaultTools: ["+codemode", "+grep"],
+        },
+      }),
+    );
+    const syncedCodemode = await syncGlobalPiSettings(teaHome, {});
+    expect(syncedCodemode.syncedKeys).toEqual(expect.arrayContaining(["codemode", "defaultTools"]));
+    const afterCodemode = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8"));
+    expect(afterCodemode.codemode).toEqual({ mode: "on", inlineBudget: 1200 });
+    expect(afterCodemode.defaultTools).toEqual(["+codemode", "+grep"]);
   });
 
   it("handles concurrent cold-start sync and concurrent Pi SettingsManager writes without JSON corruption or lost keys", async () => {

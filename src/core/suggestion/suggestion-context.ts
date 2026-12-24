@@ -27,6 +27,12 @@ export interface PromptSuggestionToolCallPart {
   readonly text?: string;
 }
 
+export interface PromptSuggestionNestedCallLike {
+  readonly name?: string;
+  readonly arguments?: unknown;
+  readonly status?: string;
+}
+
 export interface PromptSuggestionContextMessageLike {
   readonly role?: string;
   readonly content?: string | readonly PromptSuggestionToolCallPart[];
@@ -35,6 +41,9 @@ export interface PromptSuggestionContextMessageLike {
   readonly isError?: boolean;
   readonly stopReason?: string;
   readonly errorMessage?: string;
+  readonly nestedCalls?: {
+    readonly calls?: readonly PromptSuggestionNestedCallLike[];
+  };
 }
 
 export interface PromptSuggestionContextEntryLike {
@@ -124,12 +133,36 @@ function collectFinalTurnSlice(
   return entries.slice(start);
 }
 
+interface RecordedNestedCall {
+  readonly name: string;
+  readonly args: Record<string, unknown>;
+  readonly isError: boolean;
+}
+
+function extractRecordedNestedCalls(
+  rawCalls: readonly PromptSuggestionNestedCallLike[] | undefined,
+): RecordedNestedCall[] {
+  if (!Array.isArray(rawCalls) || rawCalls.length === 0) return [];
+  const nested: RecordedNestedCall[] = [];
+  for (const item of rawCalls) {
+    if (typeof item?.name !== "string" || !item.name.trim()) continue;
+    nested.push({
+      name: item.name.trim(),
+      args: readArgsRecord(item.arguments),
+      isError: item.status === "error",
+    });
+  }
+  return nested;
+}
+
 function collectToolCallsAndErrors(slice: readonly PromptSuggestionContextEntryLike[]): {
   calls: RecordedToolCall[];
   errorById: Map<string, boolean>;
+  nestedById: Map<string, RecordedNestedCall[]>;
 } {
   const calls: RecordedToolCall[] = [];
   const errorById = new Map<string, boolean>();
+  const nestedById = new Map<string, RecordedNestedCall[]>();
   for (const entry of slice) {
     if (entry?.type !== "message" || !entry.message) continue;
     const msg = entry.message;
@@ -145,9 +178,11 @@ function collectToolCallsAndErrors(slice: readonly PromptSuggestionContextEntryL
       }
     } else if (msg.role === "toolResult" && typeof msg.toolCallId === "string") {
       errorById.set(msg.toolCallId, Boolean(msg.isError));
+      const nested = extractRecordedNestedCalls(msg.nestedCalls?.calls);
+      if (nested.length > 0) nestedById.set(msg.toolCallId, nested);
     }
   }
-  return { calls, errorById };
+  return { calls, errorById, nestedById };
 }
 
 function recordEditCall(call: RecordedToolCall, isError: boolean, acc: FootprintAccumulator): void {
@@ -197,7 +232,7 @@ export function extractLastTurnActionFootprint(
   entries: readonly PromptSuggestionContextEntryLike[],
 ): LastTurnActionFootprint | undefined {
   const slice = collectFinalTurnSlice(entries);
-  const { calls, errorById } = collectToolCallsAndErrors(slice);
+  const { calls, errorById, nestedById } = collectToolCallsAndErrors(slice);
   if (calls.length === 0) return undefined;
 
   const acc: FootprintAccumulator = {
@@ -209,6 +244,18 @@ export function extractLastTurnActionFootprint(
   };
   for (const call of calls) {
     const isError = call.id ? Boolean(errorById.get(call.id)) : false;
+    const nested = call.name === "codemode" && call.id ? nestedById.get(call.id) : undefined;
+    if (nested && nested.length > 0) {
+      let anyNestedErr = false;
+      for (const sub of nested) {
+        if (sub.isError) anyNestedErr = true;
+        recordFootprintCall({ name: sub.name, args: sub.args }, sub.isError, acc);
+      }
+      if (isError && !anyNestedErr) {
+        pushUniqueBounded(acc.failedTools, sanitizeSuggestionText(call.name), MAX_FAILED_TOOLS);
+      }
+      continue;
+    }
     recordFootprintCall(call, isError, acc);
   }
 
