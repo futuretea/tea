@@ -2,17 +2,19 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderSessionRefPanel } from "../../src/core/tui/session-ref/panel-render.js";
 import { SessionRefPanelState } from "../../src/core/tui/session-ref/panel-state.js";
 import type { SessionListItem } from "../../src/core/tui/session-ref/service.js";
-import { stripAnsi } from "../../src/core/tui-footer.js";
+import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
 import { registerSessionRefExtension } from "../../src/extensions/session/session-ref-ext.js";
 import { openSessionRefPanel } from "../../src/extensions/session/session-ref-panel-host.js";
 import {
   READ_REFERENCED_SESSION_TOOL,
   SESSION_REF_DOCK_WIDGET_KEY,
   SESSION_REF_NOTICE_MESSAGE_TYPE,
+  formatSessionRefDockLines,
 } from "../../src/extensions/session/session-ref-state.js";
 
 const tempDirs: string[] = [];
@@ -54,13 +56,29 @@ afterEach(() => {
   }
 });
 
+interface PanelLike {
+  handleInput: (d: string) => void;
+  render: (w: number) => string[];
+}
+
 function createExtensionHarness(
   teaHome: string,
   cwd: string,
-  options?: { currentSessionId?: string; hasUI?: boolean; mode?: "tui" | "print"; onPanelRender?: (lines: string[]) => void },
+  options?: {
+    currentSessionId?: string;
+    hasUI?: boolean;
+    mode?: "tui" | "print";
+    onPanelOpen?: (panel: PanelLike) => void | Promise<void>;
+  },
 ) {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
-  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+  const commands = new Map<
+    string,
+    {
+      handler: (args: string, ctx: ExtensionContext) => Promise<void>;
+      getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string; description?: string }> | null;
+    }
+  >();
   let registeredTool: ToolDefinition | undefined;
   let activeTools: string[] = ["read", "bash"];
   let branchEntries: Array<Record<string, unknown>> = [];
@@ -69,6 +87,15 @@ function createExtensionHarness(
   const widgets = new Map<string, unknown>();
   const sentUserMessages: Array<{ content: unknown; options?: unknown }> = [];
   let editorText = "";
+  let autocompleteProvider: AutocompleteProvider = {
+    triggerCharacters: ["@"],
+    async getSuggestions() {
+      return null;
+    },
+    applyCompletion(lines, cursorLine, cursorCol) {
+      return { lines, cursorLine, cursorCol };
+    },
+  };
 
   const pi = {
     on(event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) {
@@ -80,7 +107,13 @@ function createExtensionHarness(
     registerTool(tool: ToolDefinition) {
       registeredTool = tool;
     },
-    registerCommand(name: string, spec: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+    registerCommand(
+      name: string,
+      spec: {
+        handler: (args: string, ctx: ExtensionContext) => Promise<void>;
+        getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string; description?: string }> | null;
+      },
+    ) {
       commands.set(name, spec);
     },
     appendEntry(customType: string, data?: unknown) {
@@ -115,19 +148,19 @@ function createExtensionHarness(
         if (content === undefined) widgets.delete(key);
         else widgets.set(key, content);
       },
+      addAutocompleteProvider(factory: (base: AutocompleteProvider) => AutocompleteProvider) {
+        autocompleteProvider = factory(autocompleteProvider);
+      },
       getEditorText: () => editorText,
       setEditorText: (next: string) => {
         editorText = next;
       },
       async custom(factory: (...args: unknown[]) => unknown) {
         return new Promise((resolveDone) => {
-          const panel = factory({ requestRender() {}, terminal: { rows: 28 } }, plainTheme, {}, resolveDone) as {
-            handleInput: (d: string) => void;
-            render: (w: number) => string[];
-          };
-          const lines = panel.render(90);
-          options?.onPanelRender?.(lines);
-          panel.handleInput("\r");
+          const panel = factory({ requestRender() {}, terminal: { rows: 28 } }, plainTheme, {}, resolveDone) as PanelLike;
+          void Promise.resolve(options?.onPanelOpen?.(panel)).then(() => {
+            panel.handleInput("\x03");
+          });
         });
       },
     },
@@ -144,6 +177,8 @@ function createExtensionHarness(
     ctx,
     getTool: () => registeredTool,
     getActiveTools: () => [...activeTools],
+    getAutocompleteProvider: () => autocompleteProvider,
+    getRefCompletions: (prefix: string) => commands.get("ref")?.getArgumentCompletions?.(prefix) ?? null,
     setBranchEntries: (next: Array<Record<string, unknown>>) => {
       branchEntries = next;
     },
@@ -170,7 +205,7 @@ function createExtensionHarness(
 }
 
 describe("tui/session-ref", () => {
-  it("renders sanitized inline panel with scope switching, live filter, and sanitized IDs", () => {
+  it("supports Attached tab, pinned attached items, multi-word + paste search while multi-selecting, Ctrl+P preview, Ctrl+X clear, and Esc hierarchy", () => {
     const currentItem: SessionListItem = {
       refKey: "pi:sess-cur-1",
       source: "pi",
@@ -197,22 +232,147 @@ describe("tui/session-ref", () => {
       isCurrentProject: false,
     };
 
-    const state = new SessionRefPanelState({ currentItems: [currentItem], attachedRefs: [] });
+    const state = new SessionRefPanelState({
+      currentItems: [currentItem],
+      attachedRefs: [
+        {
+          refKey: otherItem.refKey,
+          source: "pi",
+          id: otherItem.id,
+          locator: otherItem.locator,
+          cwd: otherItem.cwd,
+          title: otherItem.title,
+          attachedAtMs: 1_700_000_070_000,
+        },
+      ],
+    });
+
+    // Cross-project attached item is pinned at row 0 even on Current tab!
+    expect(state.snapshot.filtered.map((i) => i.refKey)).toEqual(["pi:sess-other-2", "pi:sess-cur-1"]);
     const plain = stripAnsi(
       renderSessionRefPanel(state, 90, plainTheme, { terminalRows: 26, nowMs: 1_700_000_120_000 }).join("\n"),
     );
-    expect(plain).toContain("Current Project (1)");
+    expect(plain).toContain("Current (1)");
+    expect(plain).toContain("Attached (1)");
     expect(plain).toContain("Fix ANSI BiDi title");
     expect(plain).not.toContain("\u202e");
 
+    // Unchecking pinned item keeps it in place (does not vanish) and stays open for multi-select
+    const detachRes = state.handleInput("\r");
+    expect(detachRes.outcome).toBeUndefined();
+    expect(detachRes.toggled?.nextAttached).toBe(false);
+    expect(state.snapshot.attachedCount).toBe(0);
+    expect(state.snapshot.filtered[0]?.refKey).toBe("pi:sess-other-2");
+
+    // Switch to All Projects (Tab), load items, paste multi-word query, toggle with Enter while searching
     expect(state.handleInput("\t").needsAllLoad).toBe(true);
-    // Before allItems loads, filtered list must be empty so loading indicator renders
     expect(state.snapshot.filtered).toHaveLength(0);
     state.setAllItems([currentItem, otherItem]);
-    for (const ch of "cross") state.handleInput(ch);
+    state.handleInput("\x1b[200~project-b api\x1b[201~");
     expect(state.snapshot.filtered.map((i) => i.id)).toEqual(["sess-other-2"]);
-    const applyRes = state.handleInput("\r");
-    expect(applyRes.outcome?.kind === "apply" && applyRes.outcome.selectedKeys[0] === "pi:sess-other-2").toBe(true);
+    const attachWhileSearch = state.handleInput("\r");
+    expect(attachWhileSearch.toggled?.nextAttached).toBe(true);
+    expect(attachWhileSearch.outcome).toBeUndefined();
+
+    // Ctrl+P opens preview, first Esc closes preview, second Esc clears filter, third Esc closes panel
+    const previewOpen = state.handleInput("\x10");
+    expect(previewOpen.previewItem?.refKey).toBe("pi:sess-other-2");
+    state.setOutlinePreview("pi:sess-other-2", { ok: true, lines: ["#1 U: API design", "    A: Use REST."] });
+    expect(stripAnsi(renderSessionRefPanel(state, 90, plainTheme).join("\n"))).toContain("Use REST.");
+
+    // Tab while previewOpen emits previewItem for newly focused tab item
+    expect(state.handleInput("\t").previewItem?.refKey).toBe("pi:sess-other-2");
+    state.handleInput("\x1b[Z"); // Shift+Tab back to all
+
+    expect(state.handleInput("\x1b").outcome).toBeUndefined(); // closes preview
+    expect(state.snapshot.previewOpen).toBe(false);
+    expect(state.handleInput("\x1b").outcome).toBeUndefined(); // clears filter
+    expect(state.snapshot.query).toBe("");
+
+    // Tab to Attached tab -> Ctrl+X clears all
+    state.handleInput("\t");
+    expect(state.snapshot.tab).toBe("attached");
+    expect(state.handleInput("\x18").clearedAll).toBe(true);
+    expect(state.snapshot.attachedCount).toBe(0);
+
+    // Final Esc closes cleanly
+    expect(state.handleInput("\x1b").outcome?.kind).toBe("close");
+  });
+
+  it("wires # inline autocomplete and resolves multiple #ref:... mentions on send fail-closed", async () => {
+    const root = makeTempDir("tea-sref-inline-");
+    const teaHome = join(root, "tea-home");
+    const projA = join(root, "proj-a");
+    const projB = join(root, "proj-b");
+    mkdirSync(projA, { recursive: true });
+    mkdirSync(projB, { recursive: true });
+    writePiSessionFile(teaHome, projA, "sess-1111aaaa", "缓存优化讨论", "Keep prefix immutable.");
+    writePiSessionFile(teaHome, projB, "sess-2222bbbb", "路由设计评审", "Fail closed on virtual models.");
+
+    const harness = createExtensionHarness(teaHome, projA);
+    await harness.emit("session_start", { reason: "startup" });
+
+    // # autocomplete triggers and lists both current + cross-project sessions,
+    // and aborting the first keystroke's signal does NOT kill the second keystroke's suggestions
+    const provider = harness.getAutocompleteProvider();
+    expect(provider.triggerCharacters).toContain("#");
+    const ac1 = new AbortController();
+    const firstReq = provider.getSuggestions(["看下 #"], 0, 4, { signal: ac1.signal });
+    ac1.abort();
+    const secondReq = provider.getSuggestions(["看下 #缓存"], 0, 6, { signal: new AbortController().signal });
+    await firstReq;
+    const suggestions = await secondReq;
+    expect(suggestions?.prefix).toBe("#缓存");
+    expect(suggestions?.items).toHaveLength(1);
+    expect(suggestions?.items[0]!.value).toBe("#ref:缓存优化讨论:sess-111");
+
+    const applied = provider.applyCompletion(["看下 #缓存"], 0, 6, suggestions!.items[0]!, suggestions!.prefix);
+    expect(applied.lines[0]).toBe("看下 #ref:缓存优化讨论:sess-111 ");
+
+    // Sending a prompt with two #ref:... mentions attaches both and activates read_referenced_session
+    const okInput = (await harness.emit("input", {
+      text: "看下 #ref:缓存优化讨论:sess-1111 和 #ref:路由设计评审:sess-2222，对比一下",
+    }))[0] as { action: string };
+    expect(okInput.action).toBe("continue");
+    expect(harness.getActiveTools()).toContain(READ_REFERENCED_SESSION_TOOL);
+
+    // /ref remove Tab completion emits full IDs (avoiding 8-char prefix collisions)
+    const removeCompletions = harness.getRefCompletions("remove ");
+    expect(removeCompletions?.map((c) => c.value)).toEqual(["remove sess-1111aaaa", "remove sess-2222bbbb"]);
+
+    // Pre-aborted ctx.signal on input with #ref:... fails closed instead of rejecting
+    const abortedAc = new AbortController();
+    abortedAc.abort();
+    (harness.ctx as { signal?: AbortSignal }).signal = abortedAc.signal;
+    const abortedInput = (await harness.emit("input", { text: "看下 #ref:sess-1111" }))[0] as { action: string };
+    expect(abortedInput.action).toBe("handled");
+    (harness.ctx as { signal?: AbortSignal }).signal = undefined;
+
+    // Sending a prompt with an invalid #ref:... fails closed without attaching partially and restores draft
+    harness.setEditorText("");
+    const badInput = (await harness.emit("input", {
+      text: "看下 #ref:不存在:missing999",
+    }))[0] as { action: string };
+    expect(badInput.action).toBe("handled");
+    expect(harness.getEditorText()).toBe("看下 #ref:不存在:missing999");
+
+    // Dock truncates CJK titles cleanly within width budget
+    const dockLines = formatSessionRefDockLines(
+      [
+        {
+          refKey: "pi:s1",
+          source: "pi",
+          id: "sess-cjk1",
+          locator: "/tmp/s1.jsonl",
+          cwd: projA,
+          title: "这是一个非常非常长的中文会话标题用来测试列宽截断是否正确",
+          attachedAtMs: Date.now(),
+        },
+      ],
+      60,
+      plainTheme,
+    );
+    expect(measureVisibleWidth(dockLines[0]!)).toBeLessThanOrEqual(60);
   });
 
   it("handles pre-aborted AbortSignal in panel host and tool execute without hanging", async () => {
@@ -234,7 +394,7 @@ describe("tui/session-ref", () => {
       setActiveCloser: () => {},
       clearActiveCloser: () => {},
     });
-    expect(panelRes.kind).toBe("cancel");
+    expect(panelRes).toBeUndefined();
 
     const toolRes = await harness.getTool()!.execute(
       "tc-abort",
@@ -246,16 +406,25 @@ describe("tui/session-ref", () => {
     expect((toolRes.details as { aborted?: boolean }).aborted).toBe(true);
   });
 
-  it("re-emits notice after session_compact, resyncs on session_tree/reload/shutdown, and supports /ref <id> <prompt>, list, remove", async () => {
+  it("opens pre-filtered panel on /ref <keyword>, re-emits notice after compaction, and supports /ref <id> <prompt>, list, remove", async () => {
     const root = makeTempDir("tea-sref-lifecycle-");
     const teaHome = join(root, "tea-home");
     const projA = join(root, "proj-a");
     mkdirSync(projA, { recursive: true });
     writePiSessionFile(teaHome, projA, "sess-12345678", "Cache optimization notes", "Keep prompt prefix immutable.");
 
-    const harness = createExtensionHarness(teaHome, projA);
+    let capturedFilterLine = "";
+    const harness = createExtensionHarness(teaHome, projA, {
+      onPanelOpen: (panel) => {
+        capturedFilterLine = stripAnsi(panel.render(90).join("\n"));
+      },
+    });
     expect(harness.getTool()?.defaultActive).toBe(false);
     expect(harness.getActiveTools()).not.toContain(READ_REFERENCED_SESSION_TOOL);
+
+    // /ref <non-id keyword> opens panel pre-filtered with the keyword (matching /model <query>)
+    await harness.runRef("cache");
+    expect(capturedFilterLine).toContain("Filter: cache");
 
     // Direct attach with follow-up prompt
     await harness.runRef("sess-1234 summarize cache decisions");
@@ -320,7 +489,7 @@ describe("tui/session-ref", () => {
     expect(harness.widgets.has(SESSION_REF_DOCK_WIDGET_KEY)).toBe(false);
   });
 
-  it("blocks text and image-only sends on broken source, writes stderr in print mode, and lets /ref panel detach unavailable refs", async () => {
+  it("blocks text and image-only sends on broken source, writes stderr in print mode, and lets /ref panel detach unavailable or cross-project refs", async () => {
     const root = makeTempDir("tea-sref-broken-");
     const teaHome = join(root, "tea-home");
     const projA = join(root, "proj-a");
@@ -329,8 +498,9 @@ describe("tui/session-ref", () => {
 
     let renderedPanelText = "";
     const harness = createExtensionHarness(teaHome, projA, {
-      onPanelRender: (lines) => {
-        renderedPanelText = stripAnsi(lines.join("\n"));
+      onPanelOpen: (panel) => {
+        renderedPanelText = stripAnsi(panel.render(90).join("\n"));
+        panel.handleInput("\r"); // live-detach row 0
       },
     });
     await harness.runRef("sess-deadbeef");
@@ -348,25 +518,28 @@ describe("tui/session-ref", () => {
     expect(blockedText.action).toBe("handled");
     expect(harness.getEditorText()).toBe("continue please");
 
-    // Opening /ref surfaces the [unavailable] broken ref at top and Enter detaches it!
+    // Opening /ref surfaces the [unavailable] broken ref at top and Enter live-detaches it!
     await harness.runRef("");
     expect(renderedPanelText).toContain("[unavailable]");
     expect(harness.getActiveTools()).not.toContain(READ_REFERENCED_SESSION_TOOL);
 
-    // Healthy cross-project attached ref must NOT be flagged [unavailable] on Current Project tab
+    // Healthy cross-project attached ref IS pinned at top (NOT marked [unavailable]) and Enter detaches it immediately!
     const projB = join(root, "proj-b");
     mkdirSync(projB, { recursive: true });
     writePiSessionFile(teaHome, projB, "sess-cross888", "Healthy cross-project ref", "Cross answer.");
     let crossPanelText = "";
     const crossHarness = createExtensionHarness(teaHome, projA, {
-      onPanelRender: (lines) => {
-        crossPanelText = stripAnsi(lines.join("\n"));
+      onPanelOpen: (panel) => {
+        crossPanelText = stripAnsi(panel.render(90).join("\n"));
+        panel.handleInput("\r");
       },
     });
     await crossHarness.runRef("sess-cross888");
     await crossHarness.runRef("");
     expect(crossPanelText).not.toContain("[unavailable]");
-    expect(crossPanelText).toContain("Attached: 1");
+    expect(crossPanelText).toContain("Healthy cross-project ref");
+    expect(crossPanelText).toContain("Attached (1)");
+    expect(crossHarness.getActiveTools()).not.toContain(READ_REFERENCED_SESSION_TOOL);
 
     // Non-UI print mode writes error to stderr when blocking
     const sourceFile2 = writePiSessionFile(teaHome, projA, "sess-print999", "Print ref", "Answer.");

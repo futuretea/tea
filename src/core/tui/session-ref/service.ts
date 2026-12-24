@@ -1,24 +1,29 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../../guardrails.js";
+import {
+  MAX_NOTICE_TOTAL_CHARS,
+  clipPlain,
+  formatOutlineOutput,
+  formatOutlinePreviewLines,
+  formatReadTurnsOutput,
+  formatRefOverviewBlock,
+  formatSearchOutput,
+} from "./format.js";
 import { SessionRefIndexStore, toCatalogEntry } from "./index-store.js";
+import { resolveGitCommonDir } from "./mention.js";
 import { PI_SESSION_SOURCE_KIND, createPiSessionSourceAdapter } from "./pi-adapter.js";
 import type {
   AttachedSessionRef,
   SessionCatalogEntry,
   SessionDiscoverScope,
   SessionIndexRecord,
-  SessionReadTurnsResult,
-  SessionSearchResult,
   SessionSourceAdapter,
   SessionSourceDescriptor,
   SessionSourceKind,
   SourceFailureCode,
 } from "./types.js";
 
-const MAX_NOTICE_PER_REF_CHARS = 420;
-const MAX_NOTICE_TOTAL_CHARS = 2200;
 const DEFAULT_READ_TURNS_WINDOW = 5;
 const DEFAULT_READ_MAX_CHARS = 12_000;
 const MAX_READ_MAX_CHARS = 24_000;
@@ -71,20 +76,22 @@ function normalizePathSafe(p: string): string {
   }
 }
 
-function sameProjectDir(a: string, b: string): boolean {
-  if (!a || !b) return false;
-  return normalizePathSafe(a) === normalizePathSafe(b);
-}
-
-function formatIsoDateShort(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return "unknown";
-  return new Date(ms).toISOString().replace("T", " ").slice(0, 16);
-}
-
-function clipPlain(text: string, maxChars: number): string {
-  const safe = sanitizeTerminalInlineText(redactHighConfidenceSecrets(text).text).trim();
-  if (safe.length <= maxChars) return safe;
-  return `${safe.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+function createProjectMatcher(targetCwd: string): (candidateCwd: string) => boolean {
+  const targetNorm = normalizePathSafe(targetCwd);
+  const targetCommon = targetNorm ? resolveGitCommonDir(targetNorm) : undefined;
+  const cache = new Map<string, boolean>();
+  return (candidateCwd: string): boolean => {
+    if (!candidateCwd || !targetNorm) return false;
+    const hit = cache.get(candidateCwd);
+    if (hit !== undefined) return hit;
+    const candNorm = normalizePathSafe(candidateCwd);
+    let matched = candNorm === targetNorm;
+    if (!matched && targetCommon) {
+      matched = resolveGitCommonDir(candNorm) === targetCommon;
+    }
+    cache.set(candidateCwd, matched);
+    return matched;
+  };
 }
 
 function findAuthorizedRef(
@@ -126,83 +133,6 @@ function buildDescriptorFromRef(ref: AttachedSessionRef, mtimeMs: number, sizeBy
   };
 }
 
-function formatOutlineOutput(ref: AttachedSessionRef, index: SessionIndexRecord): string {
-  const lines: string[] = [
-    `Session ${ref.id} · ${clipPlain(index.title, 100)}`,
-    `Project: ${sanitizeTerminalInlineText(index.cwd || "(unknown)")}`,
-    `Updated: ${formatIsoDateShort(index.updatedAtMs)} · Turns: ${index.turnCount} · Messages: ${index.messageCount}${index.hasCompaction ? " · Compacted" : ""}`,
-  ];
-  if (index.filesTouched.length > 0) {
-    lines.push(`Files touched: ${index.filesTouched.slice(0, 15).join(", ")}`);
-  }
-  lines.push("", "Turn outline:");
-  if (index.turns.length === 0) {
-    lines.push("  (no conversation turns recorded)");
-  } else {
-    if (index.turnCount > index.turns.length) {
-      const omitted = index.turnCount - index.turns.length;
-      lines.push(`  (earlier turns 1-${omitted} omitted from outline; use search or read_turns to inspect them)`);
-    }
-    for (const turn of index.turns) {
-      const tools = turn.toolsUsed.length > 0 ? ` [tools: ${turn.toolsUsed.join(", ")}]` : "";
-      lines.push(`- Turn ${turn.turnIndex}: User: ${turn.userPreview || "(empty)"}${tools}`);
-      if (turn.assistantPreview) lines.push(`  Assistant: ${turn.assistantPreview}`);
-    }
-  }
-  return lines.join("\n");
-}
-
-function formatReadTurnsOutput(ref: AttachedSessionRef, result: SessionReadTurnsResult): string {
-  const lines: string[] = [
-    `Session ${ref.id} · Turns ${result.startTurn}-${result.endTurn} of ${result.totalTurns}${result.truncated ? " (truncated)" : ""}`,
-  ];
-  if (result.messages.length === 0) {
-    lines.push("(no messages in requested turn range)");
-    return lines.join("\n");
-  }
-  for (const msg of result.messages) {
-    const label =
-      msg.role === "toolResult" && msg.toolName
-        ? `Turn ${msg.turnIndex} · toolResult (${msg.toolName}${msg.isError ? ", error" : ""})`
-        : `Turn ${msg.turnIndex} · ${msg.role}`;
-    lines.push("", `### ${label}`, msg.text);
-  }
-  return lines.join("\n");
-}
-
-function formatSearchOutput(ref: AttachedSessionRef, query: string, result: SessionSearchResult): string {
-  const lines: string[] = [
-    `Session ${ref.id} · Search "${sanitizeTerminalInlineText(query)}" · ${result.totalHits} match${result.totalHits === 1 ? "" : "es"}`,
-  ];
-  if (result.hits.length === 0) {
-    lines.push("(no matches found)");
-    return lines.join("\n");
-  }
-  for (const hit of result.hits) {
-    const roleLabel = hit.toolName ? `${hit.role}:${hit.toolName}` : hit.role;
-    lines.push(`- Turn ${hit.turnIndex} (${roleLabel}): ${hit.snippet}`);
-  }
-  if (result.totalHits > result.hits.length) {
-    lines.push(`… showing first ${result.hits.length} of ${result.totalHits} matches. Narrow query or use read_turns.`);
-  }
-  return lines.join("\n");
-}
-
-function formatRefOverviewBlock(ref: AttachedSessionRef, index: SessionIndexRecord | undefined): string {
-  const lines = [
-    `- ref: ${ref.id} | title: ${clipPlain(index?.title ?? ref.title, 80)} | cwd: ${sanitizeTerminalInlineText(ref.cwd || "(unknown)")}`,
-  ];
-  if (index) {
-    lines.push(`  updated: ${formatIsoDateShort(index.updatedAtMs)} | turns: ${index.turnCount}`);
-    if (index.filesTouched.length > 0) lines.push(`  files: ${index.filesTouched.slice(0, 6).join(", ")}`);
-    if (index.recentTopics.length > 0) {
-      lines.push(`  topics: ${index.recentTopics.slice(0, 3).map((t) => clipPlain(t, 64)).join(" ; ")}`);
-    }
-  }
-  const joined = lines.join("\n");
-  return joined.length <= MAX_NOTICE_PER_REF_CHARS ? joined : `${joined.slice(0, MAX_NOTICE_PER_REF_CHARS - 1).trimEnd()}…`;
-}
-
 export class SessionRefService {
   private readonly adapters = new Map<SessionSourceKind, SessionSourceAdapter>();
   readonly indexStore: SessionRefIndexStore;
@@ -234,14 +164,36 @@ export class SessionRefService {
     }
   }
 
+  listCachedSessions(options: {
+    cwd: string;
+    scope: SessionDiscoverScope;
+    currentSessionId?: string;
+    includeRefKeys?: ReadonlySet<string>;
+  }): readonly SessionListItem[] {
+    const catalog = this.indexStore.loadCatalog();
+    const isCurrent = createProjectMatcher(options.cwd);
+    const items: SessionListItem[] = [];
+    for (const entry of catalog.values()) {
+      if (options.currentSessionId && entry.id === options.currentSessionId) continue;
+      if (entry.turnCount <= 0 && !options.includeRefKeys?.has(entry.refKey)) continue;
+      const currentProj = isCurrent(entry.cwd);
+      if (options.scope === "current" && !currentProj) continue;
+      items.push({ ...entry, isCurrentProject: currentProj });
+    }
+    items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    return items;
+  }
+
   async listSessions(options: {
     cwd: string;
     scope: SessionDiscoverScope;
     currentSessionId?: string;
     sessionDir?: string;
+    includeRefKeys?: ReadonlySet<string>;
     signal?: AbortSignal;
   }): Promise<readonly SessionListItem[]> {
     const catalog = this.indexStore.loadCatalog();
+    const isCurrent = createProjectMatcher(options.cwd);
     let catalogDirty = false;
     let completed = false;
     const items: SessionListItem[] = [];
@@ -259,9 +211,10 @@ export class SessionRefService {
             catalogDirty = true;
             await new Promise<void>((r) => setImmediate(r));
           }
-          if (resolved.entry) {
-            items.push({ ...resolved.entry, isCurrentProject: sameProjectDir(resolved.entry.cwd, options.cwd) });
-          }
+          const entry = resolved.entry;
+          if (!entry) continue;
+          if (entry.turnCount <= 0 && !options.includeRefKeys?.has(entry.refKey)) continue;
+          items.push({ ...entry, isCurrentProject: isCurrent(entry.cwd) });
         }
       }
       completed = true;
@@ -276,10 +229,36 @@ export class SessionRefService {
       if (catalogDirty) this.indexStore.saveCatalog(catalog);
     }
 
-    items.sort((a, b) =>
-      a.isCurrentProject !== b.isCurrentProject ? (a.isCurrentProject ? -1 : 1) : b.updatedAtMs - a.updatedAtMs,
-    );
+    items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
     return items;
+  }
+
+  getSessionOutlinePreview(
+    item: Pick<SessionCatalogEntry, "refKey" | "source" | "id" | "locator" | "cwd" | "title" | "createdAtMs">,
+    sessionDir?: string,
+  ): { readonly ok: true; readonly lines: readonly string[] } | { readonly ok: false; readonly error: string } {
+    const adapter = this.adapters.get(item.source);
+    if (!adapter) return { ok: false, error: `Unsupported session source "${item.source}".` };
+    const verified = adapter.verifyLocator(item.locator, item.id, sessionDir);
+    if (!verified.ok) return { ok: false, error: verified.error };
+    try {
+      const index = this.indexStore.getOrBuildSessionIndex(adapter, {
+        refKey: item.refKey,
+        source: item.source,
+        id: item.id,
+        locator: item.locator,
+        cwd: item.cwd,
+        title: item.title,
+        createdAtMs: item.createdAtMs,
+        updatedAtMs: verified.mtimeMs,
+        sizeBytes: verified.sizeBytes,
+        mtimeMs: verified.mtimeMs,
+      });
+      return { ok: true, lines: formatOutlinePreviewLines(index) };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: `Failed to load outline: ${msg}` };
+    }
   }
 
   private buildAttachedFromDescriptor(

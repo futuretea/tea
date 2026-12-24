@@ -1,9 +1,14 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { type SessionRefPanelHitMap, renderSessionRefPanel } from "../../core/tui/session-ref/panel-render.js";
-import { type SessionRefPanelOutcome, SessionRefPanelState } from "../../core/tui/session-ref/panel-state.js";
+import {
+  type SessionRefPanelOutcome,
+  SessionRefPanelState,
+  type SessionRefPanelTab,
+  type SessionRefToggleEvent,
+} from "../../core/tui/session-ref/panel-state.js";
 import type { SessionListItem } from "../../core/tui/session-ref/service.js";
-import type { AttachedSessionRef, SessionDiscoverScope } from "../../core/tui/session-ref/types.js";
+import type { AttachedSessionRef } from "../../core/tui/session-ref/types.js";
 import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,
@@ -20,6 +25,14 @@ export interface SessionRefPanelTui {
   readonly terminal?: { readonly rows?: number };
 }
 
+export type SessionRefToggleHandler = (
+  event: SessionRefToggleEvent,
+) => { readonly ok: true } | { readonly ok: false; readonly error: string };
+
+export type SessionRefOutlineLoader = (
+  item: SessionListItem,
+) => { readonly ok: true; readonly lines: readonly string[] } | { readonly ok: false; readonly error: string };
+
 export class TeaSessionRefPanel {
   focused = false;
   readonly capturesViewportInput = true;
@@ -27,10 +40,14 @@ export class TeaSessionRefPanel {
   private readonly tui: SessionRefPanelTui;
   private readonly theme: FooterThemeAdapter;
   private readonly onDone: (outcome: SessionRefPanelOutcome) => void;
+  private readonly loadCurrentSessions?: () => Promise<readonly SessionListItem[]>;
   private readonly loadAllSessions: () => Promise<readonly SessionListItem[]>;
+  private readonly onToggle?: SessionRefToggleHandler;
+  private readonly onClearAll?: () => void;
+  private readonly loadOutline?: SessionRefOutlineLoader;
   private lastHitMap: SessionRefPanelHitMap | null = null;
   private lastWindowStart: number | undefined = undefined;
-  private hoveredTab: SessionDiscoverScope | undefined = undefined;
+  private hoveredTab: SessionRefPanelTab | undefined = undefined;
   private allLoadTriggered = false;
   private closed = false;
 
@@ -38,7 +55,14 @@ export class TeaSessionRefPanel {
     params: {
       currentItems: readonly SessionListItem[];
       attachedRefs: readonly AttachedSessionRef[];
+      brokenKeys?: ReadonlySet<string>;
+      initialQuery?: string;
+      initialTab?: SessionRefPanelTab;
+      loadCurrentSessions?: () => Promise<readonly SessionListItem[]>;
       loadAllSessions: () => Promise<readonly SessionListItem[]>;
+      onToggle?: SessionRefToggleHandler;
+      onClearAll?: () => void;
+      loadOutline?: SessionRefOutlineLoader;
     },
     tui: SessionRefPanelTui,
     theme: FooterThemeAdapter,
@@ -47,11 +71,38 @@ export class TeaSessionRefPanel {
     this.state = new SessionRefPanelState({
       currentItems: params.currentItems,
       attachedRefs: params.attachedRefs,
+      brokenKeys: params.brokenKeys,
+      initialQuery: params.initialQuery,
+      initialTab: params.initialTab,
+      loadingCurrent: Boolean(params.loadCurrentSessions),
     });
     this.tui = tui;
     this.theme = theme;
     this.onDone = onDone;
+    this.loadCurrentSessions = params.loadCurrentSessions;
     this.loadAllSessions = params.loadAllSessions;
+    this.onToggle = params.onToggle;
+    this.onClearAll = params.onClearAll;
+    this.loadOutline = params.loadOutline;
+    if (this.loadCurrentSessions) this.triggerCurrentLoad();
+    if (params.initialTab === "all") this.triggerAllLoadIfNeeded();
+  }
+
+  private triggerCurrentLoad(): void {
+    if (!this.loadCurrentSessions || this.closed) return;
+    void this.loadCurrentSessions()
+      .then((items) => {
+        if (this.closed) return;
+        this.state.setCurrentItems(items);
+        if (this.state.snapshot.previewOpen) this.ensureOutlineLoaded(this.state.getSelectedItem());
+        this.tui.requestRender();
+      })
+      .catch((err: unknown) => {
+        if (this.closed) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.state.setCurrentLoadError(`Failed to load sessions: ${sanitizeTerminalInlineText(msg)}`);
+        this.tui.requestRender();
+      });
   }
 
   private triggerAllLoadIfNeeded(): void {
@@ -64,6 +115,7 @@ export class TeaSessionRefPanel {
         if (this.closed) return;
         this.state.setAllItems(items);
         this.lastWindowStart = undefined;
+        if (this.state.snapshot.previewOpen) this.ensureOutlineLoaded(this.state.getSelectedItem());
         this.tui.requestRender();
       })
       .catch((err: unknown) => {
@@ -75,6 +127,23 @@ export class TeaSessionRefPanel {
       });
   }
 
+  private applyToggle(toggled: SessionRefToggleEvent): void {
+    if (!this.onToggle) return;
+    const res = this.onToggle(toggled);
+    if (!res.ok) {
+      this.state.revertToggle(toggled.refKey, !toggled.nextAttached);
+      this.state.setStatusMessage(res.error);
+      return;
+    }
+    const shortId = sanitizeTerminalInlineText(toggled.item.id).slice(0, 8) || "session";
+    this.state.setStatusMessage(toggled.nextAttached ? `Attached ${shortId}` : `Detached ${shortId}`);
+  }
+
+  private ensureOutlineLoaded(item: SessionListItem | undefined): void {
+    if (!item || !this.loadOutline || this.state.hasOutlinePreview(item.refKey)) return;
+    this.state.setOutlinePreview(item.refKey, this.loadOutline(item));
+  }
+
   handleInput(data: string): void {
     if (this.closed) return;
     const res = this.state.handleInput(data);
@@ -82,7 +151,10 @@ export class TeaSessionRefPanel {
       this.closeWith(res.outcome);
       return;
     }
+    if (res.toggled) this.applyToggle(res.toggled);
+    if (res.clearedAll) this.onClearAll?.();
     if (res.needsAllLoad) this.triggerAllLoadIfNeeded();
+    if (res.previewItem) this.ensureOutlineLoaded(res.previewItem);
     this.tui.requestRender();
   }
 
@@ -98,7 +170,10 @@ export class TeaSessionRefPanel {
     this.hoveredTab = undefined;
     if (typeof event.y === "number") {
       const rowIdx = this.lastHitMap?.rowMap.get(event.y);
-      if (rowIdx !== undefined && this.state.hoverRowAt(rowIdx)) changed = true;
+      if (rowIdx !== undefined && this.state.hoverRowAt(rowIdx)) {
+        changed = true;
+        if (this.state.snapshot.previewOpen) this.ensureOutlineLoaded(this.state.getSelectedItem());
+      }
     }
     if (changed) this.tui.requestRender();
     return changed ? { handled: true, render: true } : undefined;
@@ -107,25 +182,30 @@ export class TeaSessionRefPanel {
   private handleClickMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
     const tabHit = this.lastHitMap ? findMouseHit(this.lastHitMap.tabHits, event.x, event.y) : undefined;
     if (tabHit !== undefined) {
-      const switched = this.state.switchScope(tabHit);
+      const switched = this.state.switchTab(tabHit);
       this.lastWindowStart = undefined;
       if (switched.needsAllLoad) this.triggerAllLoadIfNeeded();
+      if (this.state.snapshot.previewOpen) this.ensureOutlineLoaded(this.state.getSelectedItem());
       this.tui.requestRender();
       return { handled: true };
     }
     if (typeof event.y !== "number") return undefined;
     const rowIdx = this.lastHitMap?.rowMap.get(event.y);
     if (rowIdx === undefined) return undefined;
-    const outcome = this.state.activateRowAt(rowIdx);
-    if (!outcome) return undefined;
-    this.closeWith(outcome);
+    const toggled = this.state.toggleRowAt(rowIdx);
+    if (!toggled) return undefined;
+    this.applyToggle(toggled);
+    this.tui.requestRender();
     return { handled: true };
   }
 
   handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
     if (this.closed) return undefined;
     if (event.type === "wheel" && event.wheelDelta) {
-      if (this.state.scrollByDelta(event.wheelDelta)) this.tui.requestRender();
+      if (this.state.scrollByDelta(event.wheelDelta)) {
+        if (this.state.snapshot.previewOpen) this.ensureOutlineLoaded(this.state.getSelectedItem());
+        this.tui.requestRender();
+      }
       return { handled: true };
     }
     if (isPointerHoverOrPress(event)) return this.handleHoverMouse(event);
@@ -152,8 +232,8 @@ export class TeaSessionRefPanel {
     // Stateless per-width rendering.
   }
 
-  forceClose(outcome: SessionRefPanelOutcome): void {
-    this.closeWith(outcome);
+  forceClose(): void {
+    this.closeWith(this.state.buildCloseOutcome());
   }
 
   private closeWith(outcome: SessionRefPanelOutcome): void {
@@ -167,7 +247,14 @@ export interface OpenSessionRefPanelParams {
   readonly ctx: ExtensionContext;
   readonly currentItems: readonly SessionListItem[];
   readonly attachedRefs: readonly AttachedSessionRef[];
+  readonly brokenKeys?: ReadonlySet<string>;
+  readonly initialQuery?: string;
+  readonly initialTab?: SessionRefPanelTab;
+  readonly loadCurrentSessions?: (signal?: AbortSignal) => Promise<readonly SessionListItem[]>;
   readonly loadAllSessions: (signal?: AbortSignal) => Promise<readonly SessionListItem[]>;
+  readonly onToggle?: SessionRefToggleHandler;
+  readonly onClearAll?: () => void;
+  readonly loadOutline?: SessionRefOutlineLoader;
   readonly signal?: AbortSignal;
   readonly getEpoch: () => number;
   readonly setActiveCloser: (closer: () => void) => void;
@@ -177,11 +264,12 @@ export interface OpenSessionRefPanelParams {
 async function openFallbackSelectRefPanel(
   params: OpenSessionRefPanelParams,
   startEpoch: number,
-): Promise<SessionRefPanelOutcome> {
-  const { ctx, currentItems, attachedRefs, loadAllSessions, signal, getEpoch } = params;
-  if (!ctx.hasUI || typeof ctx.ui?.select !== "function") return { kind: "cancel" };
-  const items = currentItems.length > 0 ? currentItems : await loadAllSessions(signal);
-  if (signal?.aborted || getEpoch() !== startEpoch || items.length === 0) return { kind: "cancel" };
+): Promise<SessionRefPanelOutcome | undefined> {
+  const { ctx, currentItems, attachedRefs, loadCurrentSessions, loadAllSessions, onToggle, signal, getEpoch } = params;
+  if (!ctx.hasUI || typeof ctx.ui?.select !== "function") return undefined;
+  const loadedCurrent = loadCurrentSessions ? await loadCurrentSessions(signal) : currentItems;
+  const items = loadedCurrent.length > 0 ? loadedCurrent : await loadAllSessions(signal);
+  if (signal?.aborted || getEpoch() !== startEpoch || items.length === 0) return undefined;
 
   const attachedSet = new Set(attachedRefs.map((r) => r.refKey));
   const options = items.map((item) => {
@@ -189,22 +277,40 @@ async function openFallbackSelectRefPanel(
     return `${mark}${sanitizeTerminalInlineText(item.id).slice(0, 8)} · ${sanitizeTerminalInlineText(item.title)}`;
   });
   const picked = await ctx.ui.select("Toggle session reference", options, { signal });
-  if (!picked || signal?.aborted || getEpoch() !== startEpoch) return { kind: "cancel" };
+  if (!picked || signal?.aborted || getEpoch() !== startEpoch) return undefined;
   const chosen = items[options.indexOf(picked)];
-  if (!chosen) return { kind: "cancel" };
+  if (!chosen) return undefined;
 
-  if (attachedSet.has(chosen.refKey)) attachedSet.delete(chosen.refKey);
-  else attachedSet.add(chosen.refKey);
+  const nextAttached = !attachedSet.has(chosen.refKey);
+  if (nextAttached) attachedSet.add(chosen.refKey);
+  else attachedSet.delete(chosen.refKey);
+  onToggle?.({ refKey: chosen.refKey, nextAttached, item: chosen });
   return {
-    kind: "apply",
+    kind: "close",
     selectedKeys: Array.from(attachedSet),
     itemsByKey: new Map(items.map((i) => [i.refKey, i])),
   };
 }
 
-export async function openSessionRefPanel(params: OpenSessionRefPanelParams): Promise<SessionRefPanelOutcome> {
-  const { ctx, currentItems, attachedRefs, loadAllSessions, signal, getEpoch, setActiveCloser, clearActiveCloser } = params;
-  if (signal?.aborted) return { kind: "cancel" };
+export async function openSessionRefPanel(params: OpenSessionRefPanelParams): Promise<SessionRefPanelOutcome | undefined> {
+  const {
+    ctx,
+    currentItems,
+    attachedRefs,
+    brokenKeys,
+    initialQuery,
+    initialTab,
+    loadCurrentSessions,
+    loadAllSessions,
+    onToggle,
+    onClearAll,
+    loadOutline,
+    signal,
+    getEpoch,
+    setActiveCloser,
+    clearActiveCloser,
+  } = params;
+  if (signal?.aborted) return undefined;
   const startEpoch = getEpoch();
 
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") {
@@ -225,7 +331,14 @@ export async function openSessionRefPanel(params: OpenSessionRefPanelParams): Pr
         {
           currentItems,
           attachedRefs,
+          brokenKeys,
+          initialQuery,
+          initialTab,
+          ...(loadCurrentSessions ? { loadCurrentSessions: () => loadCurrentSessions(panelAbort.signal) } : {}),
           loadAllSessions: () => loadAllSessions(panelAbort.signal),
+          onToggle,
+          onClearAll,
+          loadOutline,
         },
         tui as SessionRefPanelTui,
         theme as unknown as FooterThemeAdapter,
@@ -233,13 +346,13 @@ export async function openSessionRefPanel(params: OpenSessionRefPanelParams): Pr
       );
       closer = () => {
         panelAbort.abort();
-        panel.forceClose({ kind: "cancel" });
+        panel.forceClose();
       };
       setActiveCloser(closer);
       if (signal?.aborted || getEpoch() !== startEpoch) closer();
       return panel;
     });
-    return getEpoch() === startEpoch ? (outcome ?? { kind: "cancel" }) : { kind: "cancel" };
+    return getEpoch() === startEpoch ? outcome : undefined;
   } finally {
     panelAbort.abort();
     signal?.removeEventListener("abort", onExternalAbort);

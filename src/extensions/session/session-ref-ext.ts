@@ -2,13 +2,15 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
+import { extractSessionRefMentions } from "../../core/tui/session-ref/mention.js";
+import type { SessionRefPanelTab, SessionRefToggleEvent } from "../../core/tui/session-ref/panel-state.js";
 import {
-  type SessionListItem,
   SessionRefService,
   createDefaultSessionRefService,
 } from "../../core/tui/session-ref/service.js";
 import type { AttachedSessionRef } from "../../core/tui/session-ref/types.js";
 import { isInteractiveTuiMode } from "./branch-state.js";
+import { attachSessionRefAutocompleteProvider, buildRefCommandCompletions } from "./session-ref-autocomplete.js";
 import { openSessionRefPanel } from "./session-ref-panel-host.js";
 import {
   READ_REFERENCED_SESSION_TOOL,
@@ -21,11 +23,15 @@ import {
   syncSessionRefToolActivation,
 } from "./session-ref-state.js";
 
-const REF_SUBCOMMANDS = [
-  { value: "list", label: "list", description: "List sessions currently referenced in this branch" },
-  { value: "remove", label: "remove", description: "Detach a referenced session by id or prefix" },
-  { value: "clear", label: "clear", description: "Detach all referenced sessions from this branch" },
-] as const;
+const REF_HELP_TEXT = [
+  "Session References (/ref & inline #):",
+  "  #<query>                Type # anywhere in your prompt to pick & insert a session reference",
+  "  /ref [query]            Open session manager (Attached pinned on top, Enter/click to toggle)",
+  "  /ref <id> [prompt]      Attach a session by ID/prefix (and optionally send a prompt)",
+  "  /ref list               List sessions currently attached to this branch",
+  "  /ref remove <id>        Detach an attached session (Tab completes attached sessions)",
+  "  /ref clear              Detach all referenced sessions",
+].join("\n");
 
 const ReadReferencedSessionParams = Type.Object({
   ref: Type.String({
@@ -47,6 +53,7 @@ interface SessionRefRuntime {
   sessionEpoch: number;
   activeCloser: (() => void) | null;
   panelOpen: boolean;
+  activeCtx?: ExtensionContext;
 }
 
 interface SessionManagerDirProbe {
@@ -59,12 +66,12 @@ function safeShortId(id: string): string {
   return sanitizeTerminalInlineText(id).slice(0, 8) || "session";
 }
 
-function getSessionProbe(ctx: ExtensionContext): { currentSessionId?: string; sessionDir?: string } {
+function getSessionProbe(ctx: ExtensionContext): { cwd: string; currentSessionId?: string; sessionDir?: string } {
   const sm = ctx.sessionManager as unknown as SessionManagerDirProbe | undefined;
   const currentSessionId = typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
   const customDir = typeof sm?.getCustomSessionDir === "function" ? sm.getCustomSessionDir() : undefined;
   const sessionDir = customDir ?? (typeof sm?.getSessionDir === "function" ? sm.getSessionDir() : undefined);
-  return { currentSessionId, sessionDir };
+  return { cwd: ctx.cwd, currentSessionId, sessionDir };
 }
 
 function isRefManagementInput(rawText: string): boolean {
@@ -83,70 +90,22 @@ function applyRefsUpdate(
   syncSessionRefDockWidget(ctx, refs, () => openPicker(ctx));
 }
 
-function prependUnavailableAttachedItems(
-  discovered: readonly SessionListItem[],
-  attachedRefs: readonly AttachedSessionRef[],
-  brokenKeys: ReadonlySet<string>,
-): readonly SessionListItem[] {
-  if (attachedRefs.length === 0 || brokenKeys.size === 0) return discovered;
-  const presentKeys = new Set(discovered.map((i) => i.refKey));
-  const missing: SessionListItem[] = [];
-  for (const ref of attachedRefs) {
-    if (!brokenKeys.has(ref.refKey) || presentKeys.has(ref.refKey)) continue;
-    missing.push({
-      refKey: ref.refKey,
-      source: ref.source,
-      id: ref.id,
-      locator: ref.locator,
-      cwd: ref.cwd,
-      title: `[unavailable] ${sanitizeTerminalInlineText(ref.title) || safeShortId(ref.id)}`,
-      createdAtMs: ref.attachedAtMs,
-      updatedAtMs: ref.attachedAtMs,
-      sourceMtimeMs: 0,
-      sourceSizeBytes: 0,
-      turnCount: 0,
-      messageCount: 0,
-      filesTouched: [],
-      recentTopics: ["Source file missing or corrupted — press Enter to detach"],
-      isCurrentProject: true,
-    });
-  }
-  return missing.length > 0 ? [...missing, ...discovered] : discovered;
-}
-
-function reconcileSelectedRefs(
-  service: SessionRefService,
-  existingRefs: readonly AttachedSessionRef[],
-  selectedKeys: readonly string[],
-  itemsByKey: ReadonlyMap<string, SessionListItem>,
-  sessionDir?: string,
-): { ok: true; refs: AttachedSessionRef[]; added: number; removed: number } | { ok: false; error: string } {
-  const existingByKey = new Map(existingRefs.map((r) => [r.refKey, r]));
-  const selectedSet = new Set(selectedKeys);
-  const nextRefs = existingRefs.filter((ref) => selectedSet.has(ref.refKey));
-  const removed = existingRefs.length - nextRefs.length;
-  let added = 0;
-
-  for (const key of selectedKeys) {
-    if (existingByKey.has(key)) continue;
-    const item = itemsByKey.get(key);
-    if (!item) return { ok: false, error: `Selected session "${sanitizeTerminalInlineText(key)}" is no longer available.` };
-    const prepared = service.prepareAttachedFromCatalogItem(item, sessionDir);
-    if (!prepared.ok) return { ok: false, error: sanitizeTerminalInlineText(prepared.error) };
-    nextRefs.push(prepared.ref);
-    added += 1;
-  }
-
-  return { ok: true, refs: nextRefs, added, removed };
-}
-
 function formatAttachedListNotice(refs: readonly AttachedSessionRef[]): string {
-  if (refs.length === 0) return "No historical sessions are referenced in this branch. Run /ref to attach one.";
+  if (refs.length === 0) return "No historical sessions are referenced in this branch. Type # in prompt or run /ref to attach one.";
   const lines = [`Referenced sessions (${refs.length}):`];
   for (const ref of refs) {
     lines.push(`- ${safeShortId(ref.id)} · ${sanitizeTerminalInlineText(ref.title)} (${sanitizeTerminalInlineText(ref.cwd || "unknown")})`);
   }
   return lines.join("\n");
+}
+
+function restoreDraftAndReportBlock(ctx: ExtensionContext, rawText: string, message: string): void {
+  ctx.ui.notify(message, "error");
+  if (!ctx.hasUI) process.stderr.write(`${message}\n`);
+  if (rawText && isInteractiveTuiMode(ctx) && typeof ctx.ui.setEditorText === "function") {
+    const existingDraft = typeof ctx.ui.getEditorText === "function" ? ctx.ui.getEditorText() : "";
+    if (!existingDraft) ctx.ui.setEditorText(rawText);
+  }
 }
 
 function handleRemoveSubcommand(
@@ -177,51 +136,31 @@ function handleRemoveSubcommand(
   ctx.ui.notify(`Detached session ${safeShortId(victim.id)} (${sanitizeTerminalInlineText(victim.title)}).`, "info");
 }
 
-async function handleDirectAttach(params: {
+function formatAttachFailureMessage(resolved: {
+  readonly code: string;
+  readonly error: string;
+  readonly candidates?: ReadonlyArray<{ readonly id: string }>;
+}): string {
+  const suffix =
+    resolved.code === "ambiguous" && resolved.candidates?.length
+      ? `\nCandidates: ${resolved.candidates.map((c) => sanitizeTerminalInlineText(c.id).slice(0, 12)).join(", ")}`
+      : "";
+  return `${sanitizeTerminalInlineText(resolved.error)}${suffix}`;
+}
+
+function commitDirectAttach(params: {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
-  service: SessionRefService;
-  runtime: SessionRefRuntime;
-  queryId: string;
+  ref: AttachedSessionRef;
   followUpPrompt: string;
-  openPicker: (c: ExtensionContext) => void;
-}): Promise<void> {
-  const { pi, ctx, service, runtime, queryId, followUpPrompt, openPicker } = params;
-  const startEpoch = runtime.sessionEpoch;
-  if (ctx.signal?.aborted) return;
-
-  const probe = getSessionProbe(ctx);
-  let resolved;
-  try {
-    resolved = await service.resolveAndPrepareRef({
-      queryId,
-      cwd: ctx.cwd,
-      currentSessionId: probe.currentSessionId,
-      sessionDir: probe.sessionDir,
-      signal: ctx.signal,
-    });
-  } catch (err) {
-    if (ctx.signal?.aborted || runtime.sessionEpoch !== startEpoch) return;
-    const msg = err instanceof Error ? err.message : String(err);
-    ctx.ui.notify(`Failed to attach session: ${sanitizeTerminalInlineText(msg)}`, "error");
-    return;
-  }
-  if (ctx.signal?.aborted || runtime.sessionEpoch !== startEpoch) return;
-
-  if (!resolved.ok) {
-    const suffix =
-      resolved.code === "ambiguous" && resolved.candidates?.length
-        ? `\nCandidates: ${resolved.candidates.map((c) => sanitizeTerminalInlineText(c.id).slice(0, 12)).join(", ")}`
-        : "";
-    ctx.ui.notify(`${sanitizeTerminalInlineText(resolved.error)}${suffix}`, "error");
-    return;
-  }
-
+  openPicker: (c: ExtensionContext, opts?: { initialQuery?: string; initialTab?: SessionRefPanelTab }) => void;
+}): void {
+  const { pi, ctx, ref, followUpPrompt, openPicker } = params;
   const existing = readBranchSessionRefs(ctx);
-  const already = existing.some((r) => r.refKey === resolved.ref.refKey);
-  if (!already) applyRefsUpdate(pi, ctx, [...existing, resolved.ref], openPicker);
-  const safeTitle = sanitizeTerminalInlineText(resolved.ref.title);
-  const shortId = safeShortId(resolved.ref.id);
+  const already = existing.some((r) => r.refKey === ref.refKey);
+  if (!already) applyRefsUpdate(pi, ctx, [...existing, ref], (c) => openPicker(c));
+  const safeTitle = sanitizeTerminalInlineText(ref.title);
+  const shortId = safeShortId(ref.id);
   ctx.ui.notify(
     already ? `Session ${shortId} (${safeTitle}) is already referenced.` : `Referenced session ${shortId} (${safeTitle}).`,
     "info",
@@ -231,72 +170,120 @@ async function handleDirectAttach(params: {
   }
 }
 
+async function handleDirectAttach(params: {
+  pi: ExtensionAPI;
+  ctx: ExtensionContext;
+  service: SessionRefService;
+  runtime: SessionRefRuntime;
+  queryId: string;
+  followUpPrompt: string;
+  rawArgs: string;
+  openPicker: (c: ExtensionContext, opts?: { initialQuery?: string; initialTab?: SessionRefPanelTab }) => void;
+}): Promise<void> {
+  const { pi, ctx, service, runtime, queryId, followUpPrompt, rawArgs, openPicker } = params;
+  const startEpoch = runtime.sessionEpoch;
+  if (ctx.signal?.aborted) return;
+
+  const probe = getSessionProbe(ctx);
+  let resolved;
+  try {
+    resolved = await service.resolveAndPrepareRef({
+      queryId,
+      cwd: probe.cwd,
+      currentSessionId: probe.currentSessionId,
+      sessionDir: probe.sessionDir,
+      signal: ctx.signal,
+    });
+  } catch (err) {
+    if (ctx.signal?.aborted || runtime.sessionEpoch !== startEpoch) return;
+    ctx.ui.notify(`Failed to attach session: ${sanitizeTerminalInlineText(err instanceof Error ? err.message : String(err))}`, "error");
+    return;
+  }
+  if (ctx.signal?.aborted || runtime.sessionEpoch !== startEpoch) return;
+
+  if (!resolved.ok) {
+    if (resolved.code === "not_found" && !followUpPrompt && isInteractiveTuiMode(ctx)) {
+      await runPickerFlow({ pi, ctx, service, runtime, openFromDock: openPicker, initialQuery: rawArgs });
+      return;
+    }
+    ctx.ui.notify(formatAttachFailureMessage(resolved), "error");
+    return;
+  }
+
+  commitDirectAttach({ pi, ctx, ref: resolved.ref, followUpPrompt, openPicker });
+}
+
+function createLiveToggleHandler(params: {
+  pi: ExtensionAPI;
+  ctx: ExtensionContext;
+  service: SessionRefService;
+  runtime: SessionRefRuntime;
+  startEpoch: number;
+  sessionDir?: string;
+  openFromDock: (c: ExtensionContext, opts?: { initialQuery?: string; initialTab?: SessionRefPanelTab }) => void;
+}) {
+  const { pi, ctx, service, runtime, startEpoch, sessionDir, openFromDock } = params;
+  return (event: SessionRefToggleEvent): { ok: true } | { ok: false; error: string } => {
+    if (runtime.sessionEpoch !== startEpoch) return { ok: false, error: "Session changed." };
+    const current = readBranchSessionRefs(ctx);
+    if (!event.nextAttached) {
+      const next = current.filter((r) => r.refKey !== event.refKey);
+      if (next.length !== current.length) applyRefsUpdate(pi, ctx, next, (c) => openFromDock(c));
+      return { ok: true };
+    }
+    if (current.some((r) => r.refKey === event.refKey)) return { ok: true };
+    const prepared = service.prepareAttachedFromCatalogItem(event.item, sessionDir);
+    if (!prepared.ok) return { ok: false, error: sanitizeTerminalInlineText(prepared.error) };
+    applyRefsUpdate(pi, ctx, [...current, prepared.ref], (c) => openFromDock(c));
+    return { ok: true };
+  };
+}
+
 async function runPickerFlow(params: {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
   service: SessionRefService;
   runtime: SessionRefRuntime;
-  openFromDock: (c: ExtensionContext) => void;
+  openFromDock: (c: ExtensionContext, opts?: { initialQuery?: string; initialTab?: SessionRefPanelTab }) => void;
+  initialQuery?: string;
+  initialTab?: SessionRefPanelTab;
 }): Promise<void> {
-  const { pi, ctx, service, runtime, openFromDock } = params;
+  const { pi, ctx, service, runtime, openFromDock, initialQuery, initialTab } = params;
   if (runtime.panelOpen) return;
   runtime.panelOpen = true;
   const startEpoch = runtime.sessionEpoch;
   try {
     const probe = getSessionProbe(ctx);
     const attachedRefs = readBranchSessionRefs(ctx);
+    const attachedKeys = new Set(attachedRefs.map((r) => r.refKey));
     const verifiedAttached = service.verifyAttachedRefs(attachedRefs, probe.sessionDir);
     const brokenKeys = new Set(verifiedAttached.ok ? [] : verifiedAttached.failures.map((f) => f.ref.refKey));
-    const discoveredCurrent = await service.listSessions({
-      cwd: ctx.cwd,
-      scope: "current",
-      currentSessionId: probe.currentSessionId,
-      sessionDir: probe.sessionDir,
-      signal: ctx.signal,
-    });
-    if (ctx.signal?.aborted || runtime.sessionEpoch !== startEpoch) return;
-    const currentItems = prependUnavailableAttachedItems(discoveredCurrent, attachedRefs, brokenKeys);
-    const outcome = await openSessionRefPanel({
+    const listOpts = { cwd: probe.cwd, currentSessionId: probe.currentSessionId, sessionDir: probe.sessionDir, includeRefKeys: attachedKeys };
+
+    await openSessionRefPanel({
       ctx,
-      currentItems,
+      currentItems: service.listCachedSessions({ cwd: probe.cwd, scope: "current", currentSessionId: probe.currentSessionId, includeRefKeys: attachedKeys }),
       attachedRefs,
-      loadAllSessions: async (sig) =>
-        prependUnavailableAttachedItems(
-          await service.listSessions({
-            cwd: ctx.cwd,
-            scope: "all",
-            currentSessionId: probe.currentSessionId,
-            sessionDir: probe.sessionDir,
-            signal: sig,
-          }),
-          attachedRefs,
-          brokenKeys,
-        ),
+      brokenKeys,
+      initialQuery,
+      initialTab,
+      loadCurrentSessions: (sig) => service.listSessions({ ...listOpts, scope: "current", signal: sig }),
+      loadAllSessions: (sig) => service.listSessions({ ...listOpts, scope: "all", signal: sig }),
+      onToggle: createLiveToggleHandler({ pi, ctx, service, runtime, startEpoch, sessionDir: probe.sessionDir, openFromDock }),
+      onClearAll: () => {
+        if (runtime.sessionEpoch === startEpoch && readBranchSessionRefs(ctx).length > 0) {
+          applyRefsUpdate(pi, ctx, [], (c) => openFromDock(c));
+        }
+      },
+      loadOutline: (item) => service.getSessionOutlinePreview(item, probe.sessionDir),
       signal: ctx.signal,
       getEpoch: () => runtime.sessionEpoch,
-      setActiveCloser: (c) => {
-        runtime.activeCloser = c;
-      },
-      clearActiveCloser: (c) => {
-        if (runtime.activeCloser === c) runtime.activeCloser = null;
-      },
+      setActiveCloser: (c) => { runtime.activeCloser = c; },
+      clearActiveCloser: (c) => { if (runtime.activeCloser === c) runtime.activeCloser = null; },
     });
-    if (outcome.kind !== "apply" || runtime.sessionEpoch !== startEpoch) return;
-    const reconciled = reconcileSelectedRefs(service, attachedRefs, outcome.selectedKeys, outcome.itemsByKey, probe.sessionDir);
-    if (!reconciled.ok) {
-      ctx.ui.notify(sanitizeTerminalInlineText(reconciled.error), "error");
-      return;
-    }
-    if (reconciled.added === 0 && reconciled.removed === 0) return;
-    applyRefsUpdate(pi, ctx, reconciled.refs, openFromDock);
-    ctx.ui.notify(
-      `Session references updated (${reconciled.refs.length} attached: +${reconciled.added} / -${reconciled.removed}).`,
-      "info",
-    );
   } catch (err) {
     if (ctx.signal?.aborted || runtime.sessionEpoch !== startEpoch) return;
-    const msg = err instanceof Error ? err.message : String(err);
-    ctx.ui.notify(`Failed to open session picker: ${sanitizeTerminalInlineText(msg)}`, "error");
+    ctx.ui.notify(`Failed to open session picker: ${sanitizeTerminalInlineText(err instanceof Error ? err.message : String(err))}`, "error");
   } finally {
     runtime.panelOpen = false;
   }
@@ -307,7 +294,7 @@ function registerReadReferencedSessionTool(pi: ExtensionAPI, service: SessionRef
     name: READ_REFERENCED_SESSION_TOOL,
     label: "Read Referenced Session",
     description:
-      "Read-only on-demand inspector for historical sessions explicitly attached by the user via /ref. Supports 'outline' (turn TOC), 'search' (keyword hits), and 'read_turns' (bounded turn window).",
+      "Read-only on-demand inspector for historical sessions explicitly attached by the user via /ref or inline #ref: mentions. Supports 'outline' (turn TOC), 'search' (keyword hits), and 'read_turns' (bounded turn window).",
     promptSnippet: "Inspect explicitly referenced historical sessions on demand (`outline`, `search`, `read_turns`).",
     parameters: ReadReferencedSessionParams,
     defaultActive: false,
@@ -334,7 +321,7 @@ async function handleRefCommand(params: {
   ctx: ExtensionContext;
   service: SessionRefService;
   runtime: SessionRefRuntime;
-  openFromDock: (c: ExtensionContext) => void;
+  openFromDock: (c: ExtensionContext, opts?: { initialQuery?: string; initialTab?: SessionRefPanelTab }) => void;
 }): Promise<void> {
   const { args, pi, ctx, service, runtime, openFromDock } = params;
   const trimmed = args.trim();
@@ -347,6 +334,10 @@ async function handleRefCommand(params: {
   const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
   const lower = first.toLowerCase();
 
+  if (lower === "help" || lower === "-h" || lower === "--help") {
+    ctx.ui.notify(REF_HELP_TEXT, "info");
+    return;
+  }
   if (lower === "list" || lower === "ls") {
     ctx.ui.notify(formatAttachedListNotice(readBranchSessionRefs(ctx)), "info");
     return;
@@ -357,25 +348,103 @@ async function handleRefCommand(params: {
       ctx.ui.notify("No referenced sessions to clear.", "info");
       return;
     }
-    applyRefsUpdate(pi, ctx, [], openFromDock);
+    applyRefsUpdate(pi, ctx, [], (c) => openFromDock(c));
     ctx.ui.notify(`Cleared ${current.length} referenced session${current.length === 1 ? "" : "s"}.`, "info");
     return;
   }
   if (lower === "remove" || lower === "rm" || lower === "detach") {
-    handleRemoveSubcommand(pi, ctx, rest, openFromDock);
+    handleRemoveSubcommand(pi, ctx, rest, (c) => openFromDock(c));
     return;
   }
-  await handleDirectAttach({ pi, ctx, service, runtime, queryId: first, followUpPrompt: rest, openPicker: openFromDock });
+  await handleDirectAttach({
+    pi,
+    ctx,
+    service,
+    runtime,
+    queryId: first,
+    followUpPrompt: rest,
+    rawArgs: trimmed,
+    openPicker: openFromDock,
+  });
 }
 
-function handleRefInputGuard(
-  service: SessionRefService,
-  event: { text?: unknown; images?: unknown },
-  ctx: ExtensionContext,
-): { action: "continue" | "handled" } {
+async function resolveInlineMentionsOnInput(params: {
+  pi: ExtensionAPI;
+  ctx: ExtensionContext;
+  service: SessionRefService;
+  runtime: SessionRefRuntime;
+  rawText: string;
+  openPicker: (c: ExtensionContext) => void;
+}): Promise<{ ok: true } | { ok: false }> {
+  const { pi, ctx, service, runtime, rawText, openPicker } = params;
+  const mentions = extractSessionRefMentions(rawText);
+  if (mentions.length === 0) return { ok: true };
+  if (ctx.signal?.aborted) return { ok: false };
+
+  const startEpoch = runtime.sessionEpoch;
+  const probe = getSessionProbe(ctx);
+  const existing = readBranchSessionRefs(ctx);
+  const merged = [...existing];
+  const existingKeys = new Set(existing.map((r) => r.refKey));
+  const errors: string[] = [];
+
+  for (const mention of mentions) {
+    let res;
+    try {
+      res = await service.resolveAndPrepareRef({
+        queryId: mention.idQuery,
+        cwd: probe.cwd,
+        currentSessionId: probe.currentSessionId,
+        sessionDir: probe.sessionDir,
+        signal: ctx.signal,
+      });
+    } catch (err) {
+      if (ctx.signal?.aborted || runtime.sessionEpoch !== startEpoch) return { ok: false };
+      errors.push(`- ${sanitizeTerminalInlineText(mention.raw)}: ${sanitizeTerminalInlineText(err instanceof Error ? err.message : String(err))}`);
+      continue;
+    }
+    if (ctx.signal?.aborted || runtime.sessionEpoch !== startEpoch) return { ok: false };
+    if (!res.ok) {
+      errors.push(`- ${sanitizeTerminalInlineText(mention.raw)}: ${sanitizeTerminalInlineText(res.error)}`);
+      continue;
+    }
+    if (!existingKeys.has(res.ref.refKey)) {
+      existingKeys.add(res.ref.refKey);
+      merged.push(res.ref);
+    }
+  }
+
+  if (errors.length > 0) {
+    restoreDraftAndReportBlock(
+      ctx,
+      rawText,
+      `Blocked send: invalid inline session reference.\n${errors.join("\n")}\nUse # to pick a valid session or edit your message.`,
+    );
+    return { ok: false };
+  }
+
+  if (merged.length !== existing.length) applyRefsUpdate(pi, ctx, merged, openPicker);
+  return { ok: true };
+}
+
+async function handleRefInputGuard(params: {
+  pi: ExtensionAPI;
+  service: SessionRefService;
+  runtime: SessionRefRuntime;
+  event: { text?: unknown; images?: unknown };
+  ctx: ExtensionContext;
+  openPicker: (c: ExtensionContext) => void;
+}): Promise<{ action: "continue" | "handled" }> {
+  const { pi, service, runtime, event, ctx, openPicker } = params;
   const rawText = typeof event.text === "string" ? event.text : "";
   const hasImages = Array.isArray(event.images) && event.images.length > 0;
   if ((!rawText.trim() && !hasImages) || isRefManagementInput(rawText)) return { action: "continue" };
+
+  if (rawText) {
+    const inlineRes = await resolveInlineMentionsOnInput({ pi, ctx, service, runtime, rawText, openPicker });
+    if (!inlineRes.ok) return { action: "handled" };
+  }
+
   const refs = readBranchSessionRefs(ctx);
   if (refs.length === 0) return { action: "continue" };
 
@@ -389,14 +458,11 @@ function handleRefInputGuard(
     verified.failures.length === 1
       ? `Run /ref remove ${safeShortId(verified.failures[0]!.ref.id)} or /ref clear to recover.`
       : "Run /ref or /ref clear to remove broken references.";
-  const fullMessage = `Blocked send: referenced source session is unavailable.\n${detailLines.join("\n")}\n${recovery}`;
-  ctx.ui.notify(fullMessage, "error");
-  if (!ctx.hasUI) process.stderr.write(`${fullMessage}\n`);
-
-  if (rawText && isInteractiveTuiMode(ctx) && typeof ctx.ui.setEditorText === "function") {
-    const existingDraft = typeof ctx.ui.getEditorText === "function" ? ctx.ui.getEditorText() : "";
-    if (!existingDraft) ctx.ui.setEditorText(rawText);
-  }
+  restoreDraftAndReportBlock(
+    ctx,
+    rawText,
+    `Blocked send: referenced source session is unavailable.\n${detailLines.join("\n")}\n${recovery}`,
+  );
   return { action: "handled" };
 }
 
@@ -426,8 +492,8 @@ export function registerSessionRefExtension(
 ): void {
   const service = serviceOverride ?? createDefaultSessionRefService(resolveTeaHome(env));
   const runtime: SessionRefRuntime = { sessionEpoch: 0, activeCloser: null, panelOpen: false };
-  const openFromDock = (ctx: ExtensionContext): void => {
-    void runPickerFlow({ pi, ctx, service, runtime, openFromDock }).catch((err: unknown) => {
+  const openFromDock = (ctx: ExtensionContext, opts?: { initialQuery?: string; initialTab?: SessionRefPanelTab }): void => {
+    void runPickerFlow({ pi, ctx, service, runtime, openFromDock, initialQuery: opts?.initialQuery, initialTab: opts?.initialTab }).catch((err: unknown) => {
       void err;
     });
   };
@@ -444,31 +510,27 @@ export function registerSessionRefExtension(
 
   registerReadReferencedSessionTool(pi, service);
   pi.registerCommand("ref", {
-    description: "Reference historical sessions on demand (/ref [id [prompt] | list | remove <id> | clear])",
-    getArgumentCompletions(prefix) {
-      const needle = prefix.trim().toLowerCase();
-      const hits = REF_SUBCOMMANDS.filter((item) => item.value.startsWith(needle));
-      return hits.length > 0 ? hits.map((h) => ({ ...h })) : null;
-    },
+    description: "Reference historical sessions (/ref [query | id [prompt] | list | remove <id> | clear], or type # in prompt)",
+    getArgumentCompletions: (prefix) =>
+      buildRefCommandCompletions(prefix, runtime.activeCtx ? readBranchSessionRefs(runtime.activeCtx) : []),
     async handler(args, ctx) {
+      runtime.activeCtx = ctx;
       await handleRefCommand({ args, pi, ctx, service, runtime, openFromDock });
     },
   });
-  pi.on("input", (event, ctx) => handleRefInputGuard(service, event, ctx));
+  pi.on("input", (event, ctx) => handleRefInputGuard({ pi, service, runtime, event, ctx, openPicker: (c) => openFromDock(c) }));
   pi.on("before_agent_start", (_event, ctx) => handleBeforeAgentStart(pi, service, ctx));
   pi.on("session_start", (_event, ctx) => {
     resetTransient();
+    runtime.activeCtx = ctx;
+    attachSessionRefAutocompleteProvider(ctx, {
+      service,
+      getProbe: () => getSessionProbe(runtime.activeCtx ?? ctx),
+      getAttachedRefs: () => readBranchSessionRefs(runtime.activeCtx ?? ctx),
+    });
     syncFromBranch(ctx);
   });
-  pi.on("session_tree", (_event, ctx) => {
-    resetTransient();
-    syncFromBranch(ctx);
-  });
-  pi.on("session_compact", (_event, ctx) => {
-    syncFromBranch(ctx);
-  });
-  pi.on("session_shutdown", (_event, ctx) => {
-    resetTransient();
-    syncSessionRefDockWidget(ctx, [], () => {});
-  });
+  pi.on("session_tree", (_event, ctx) => { resetTransient(); runtime.activeCtx = ctx; syncFromBranch(ctx); });
+  pi.on("session_compact", (_event, ctx) => { runtime.activeCtx = ctx; syncFromBranch(ctx); });
+  pi.on("session_shutdown", (_event, ctx) => { resetTransient(); runtime.activeCtx = undefined; syncSessionRefDockWidget(ctx, [], () => {}); });
 }

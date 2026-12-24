@@ -117,13 +117,13 @@ export function formatSessionRefDockLines(
   const safeWidth = Math.max(1, Math.floor(width));
   const labels = refs.slice(0, 2).map((r) => {
     const safeTitle = sanitizeTerminalInlineText(r.title) || sanitizeTerminalInlineText(r.id).slice(0, 8);
-    return safeTitle.length > 26 ? `${safeTitle.slice(0, 25)}…` : safeTitle;
+    return truncateAnsiToWidth(safeTitle, 24, "…");
   });
   const overflow = refs.length > 2 ? ` +${refs.length - 2}` : "";
   const prefix = theme.bold(theme.fg("accent", `Refs (${refs.length})`));
   const sep = theme.fg("dim", " · ");
   const names = theme.fg("muted", `${labels.join(", ")}${overflow}`);
-  const hint = theme.fg("dim", "/ref to manage");
+  const hint = theme.fg("dim", "/ref manage · # insert");
   const line = truncateAnsiToWidth(` ${prefix}${sep}${names}${sep}${hint}`, safeWidth, "…");
   return [line, renderDockHairline(safeWidth, theme)];
 }

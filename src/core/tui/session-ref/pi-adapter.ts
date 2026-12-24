@@ -3,6 +3,7 @@ import { readdir } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { SessionHeader } from "@earendil-works/pi-coding-agent";
 import { hasUnsafeTerminalChars, sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
+import { isSameProjectOrWorktree, resolveGitWorktreeProjectDirs } from "./mention.js";
 import {
   MAX_SESSION_FILE_BYTES,
   extractPiSessionIndexRecord,
@@ -39,15 +40,6 @@ function encodePiSessionDirName(cwd: string): string {
 
 function resolvePiCwdSessionDir(teaHome: string, cwd: string): string {
   return join(resolve(teaHome), "sessions", encodePiSessionDirName(cwd));
-}
-
-function normalizeCwdForMatch(cwd: string): string {
-  if (!cwd) return "";
-  try {
-    return realpathSync(cwd);
-  } catch {
-    return resolve(cwd);
-  }
 }
 
 function resolveAllowedRoots(teaHome: string, allowedSessionDir?: string): string[] {
@@ -233,10 +225,21 @@ async function collectAllSessionDirs(teaHome: string, extraDir: string | undefin
   return dirs;
 }
 
+function collectCurrentProjectSessionDirs(teaHome: string, cwd: string, sessionDir?: string): Set<string> {
+  const defaultDir = resolvePiCwdSessionDir(teaHome, cwd);
+  if (sessionDir && resolve(sessionDir) !== defaultDir) return new Set([resolve(sessionDir)]);
+  const dirs = new Set<string>([defaultDir]);
+  if (sessionDir) dirs.add(resolve(sessionDir));
+  for (const projectDir of resolveGitWorktreeProjectDirs(cwd)) {
+    dirs.add(resolvePiCwdSessionDir(teaHome, projectDir));
+  }
+  return dirs;
+}
+
 async function collectCandidateFiles(teaHome: string, options: SessionDiscoverOptions): Promise<string[]> {
   const dirs =
     options.scope === "current"
-      ? new Set([options.sessionDir ? resolve(options.sessionDir) : resolvePiCwdSessionDir(teaHome, options.cwd)])
+      ? collectCurrentProjectSessionDirs(teaHome, options.cwd, options.sessionDir)
       : await collectAllSessionDirs(teaHome, options.sessionDir, options.signal);
 
   const seenPaths = new Set<string>();
@@ -374,7 +377,6 @@ function verifyPiSessionLocator(
 async function discoverPiSessions(teaHome: string, options: SessionDiscoverOptions): Promise<readonly SessionSourceDescriptor[]> {
   const files = await collectCandidateFiles(teaHome, options);
   const allowedRoots = resolveAllowedRoots(teaHome, options.sessionDir);
-  const currentCwdNorm = options.scope === "current" ? normalizeCwdForMatch(options.cwd) : "";
   const defaultDir = resolvePiCwdSessionDir(teaHome, options.cwd);
   const shouldFilterCwd = options.scope === "current" && Boolean(options.sessionDir && resolve(options.sessionDir) !== defaultDir);
 
@@ -389,7 +391,7 @@ async function discoverPiSessions(teaHome: string, options: SessionDiscoverOptio
     scanned += 1;
     const desc = inspectSessionFileDescriptor(file, allowedRoots);
     if (!desc) continue;
-    if (shouldFilterCwd && desc.cwd && normalizeCwdForMatch(desc.cwd) !== currentCwdNorm) continue;
+    if (shouldFilterCwd && desc.cwd && !isSameProjectOrWorktree(desc.cwd, options.cwd)) continue;
     const existing = byKey.get(desc.refKey);
     if (!existing || desc.updatedAtMs > existing.updatedAtMs) byKey.set(desc.refKey, desc);
   }

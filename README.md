@@ -99,7 +99,7 @@ tea
 | `/web [status \| on \| off \| auto \| provider <auto\|deepseek\|kimi\|glm>]` | Inspect or toggle native `web_search` / `web_fetch` provider settings (persists to Layer 3 `tea.local.json`) |
 | `/advisor [on \| off \| status \| reset \| ask <question> \| <provider/model> [effort]]` | Configure, toggle, or manually consult the native single-shot Model Advisor |
 | `/todo [show \| clear \| export [name] [--scope project\|user] [--overwrite]]` | Inspect, clear, or export the branch-local session todo task graph to a validated `.twl` workflow |
-| `/ref [<id> [prompt] \| list \| remove <id> \| clear]` | Attach, manage, and inspect read-only historical sessions on demand via `read_referenced_session` |
+| `/ref [query \| <id> [prompt] \| list \| remove <id> \| clear \| help]` (or type `#` in prompt) | Pick & insert inline `#ref:...` historical session references directly while typing (`#`), or manage attached sessions (`Current` / `All Projects` / `Attached` tabs, pinned attached items, live toggle, `Ctrl+P` preview, `Ctrl+X` clear) inspected on demand via `read_referenced_session` |
 | `/snake` | Play Snake inside an inline TUI panel (`↑↓←→`/`WASD`/`hjkl` move, `Space` pause, `r` restart, saves best score to `<TEA_HOME>/snake-state.json`) |
 | `/novel [<path> \| list]` | Read local `.txt` novels inside an inline TUI panel with UTF-8/GB18030 decoding, searchable chapter TOC (`t`/`Tab`, `/`), CJK wrapping, and saved bookshelf progress (`<TEA_HOME>/novel-state.json`) |
 

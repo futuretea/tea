@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 import {
+  type ActionHintItem,
   type MouseHitBox,
   computeBoundedListWindow,
   renderFittedActionHints,
@@ -9,21 +10,20 @@ import {
   resolveAdaptivePanelViewport,
 } from "../action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../tui-footer.js";
-import type { SessionRefPanelSnapshot, SessionRefPanelState } from "./panel-state.js";
+import type { SessionRefPanelSnapshot, SessionRefPanelState, SessionRefPanelTab } from "./panel-state.js";
 import type { SessionListItem } from "./service.js";
-import type { SessionDiscoverScope } from "./types.js";
 
 const DEFAULT_VISIBLE_ROWS = 8;
 
 export interface SessionRefPanelHitMap {
-  readonly tabHits: readonly MouseHitBox<SessionDiscoverScope>[];
+  readonly tabHits: readonly MouseHitBox<SessionRefPanelTab>[];
   readonly rowMap: ReadonlyMap<number, number>;
 }
 
 export interface SessionRefPanelRenderOptions {
   readonly terminalRows?: number;
   readonly windowStart?: number;
-  readonly hoveredTab?: SessionDiscoverScope;
+  readonly hoveredTab?: SessionRefPanelTab;
   readonly nowMs?: number;
   readonly onWindowStart?: (start: number) => void;
   readonly onHitMap?: (map: SessionRefPanelHitMap) => void;
@@ -33,7 +33,8 @@ function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
 }
 
-function formatRelativeAge(updatedAtMs: number, nowMs: number): string {
+export function formatRelativeAge(updatedAtMs: number, nowMs: number): string {
+  if (!Number.isFinite(updatedAtMs) || updatedAtMs <= 0) return "-";
   const diffSec = Math.max(0, Math.floor((nowMs - updatedAtMs) / 1000));
   if (diffSec < 60) return "now";
   const diffMin = Math.floor(diffSec / 60);
@@ -52,42 +53,48 @@ function shortProjectLabel(cwd: string): string {
 
 function renderScopeTabsLine(
   snap: SessionRefPanelSnapshot,
-  hoveredTab: SessionDiscoverScope | undefined,
+  hoveredTab: SessionRefPanelTab | undefined,
   rowIndex: number,
   width: number,
   theme: FooterThemeAdapter,
-): { line: string; hits: MouseHitBox<SessionDiscoverScope>[] } {
-  const currentLabel = `Current Project (${snap.currentCount})`;
-  const allSuffix = snap.loadingAll ? "…" : snap.allCount !== null ? `${snap.allCount}` : "+";
-  const allLabel = `All Projects (${allSuffix})`;
+): { line: string; hits: MouseHitBox<SessionRefPanelTab>[] } {
+  const curSuffix = snap.loadingCurrent && snap.currentCount === 0 ? "…" : `${snap.currentCount}`;
+  const allSuffix = snap.loadingAll ? "…" : snap.allCount !== null ? `${snap.allCount}` : "all";
+  const tabs: ReadonlyArray<{ readonly id: SessionRefPanelTab; readonly label: string }> = [
+    { id: "current", label: `Current (${curSuffix})` },
+    { id: "all", label: `All Projects (${allSuffix})` },
+    { id: "attached", label: `Attached (${snap.attachedCount})` },
+  ];
 
-  const styleTab = (tab: SessionDiscoverScope, label: string): string => {
-    if (snap.scope === tab) return theme.bold(theme.fg("accent", `[${label}]`));
+  const styleTab = (tab: SessionRefPanelTab, label: string): string => {
+    if (snap.tab === tab) return theme.bold(theme.fg("accent", `[${label}]`));
     if (hoveredTab === tab) return theme.fg("text", ` ${label} `);
+    if (tab === "attached" && snap.attachedCount > 0) return theme.fg("accent", ` ${label} `);
     return theme.fg("muted", ` ${label} `);
   };
 
-  const prefix = "  ";
-  const curStyled = styleTab("current", currentLabel);
-  const sep = theme.fg("dim", "  ");
-  const allStyled = styleTab("all", allLabel);
+  const sep = theme.fg("dim", " ");
+  const sepW = measureVisibleWidth(sep);
+  let cursorX = 2;
+  const parts: string[] = ["  "];
+  const hits: MouseHitBox<SessionRefPanelTab>[] = [];
 
-  const curStart = measureVisibleWidth(prefix);
-  const curWidth = measureVisibleWidth(curStyled);
-  const allStart = curStart + curWidth + measureVisibleWidth(sep);
-  const allWidth = measureVisibleWidth(allStyled);
+  for (let i = 0; i < tabs.length; i += 1) {
+    if (i > 0) {
+      parts.push(sep);
+      cursorX += sepW;
+    }
+    const t = tabs[i]!;
+    const styled = styleTab(t.id, t.label);
+    const w = measureVisibleWidth(styled);
+    parts.push(styled);
+    if (cursorX < width) {
+      hits.push({ row: rowIndex, startX: cursorX, endX: Math.min(width, cursorX + w), value: t.id });
+    }
+    cursorX += w;
+  }
 
-  const hits: MouseHitBox<SessionDiscoverScope>[] = [
-    { row: rowIndex, startX: curStart, endX: curStart + curWidth, value: "current" },
-    { row: rowIndex, startX: allStart, endX: allStart + allWidth, value: "all" },
-  ];
-
-  const left = `${prefix}${curStyled}${sep}${allStyled}`;
-  const attachedCount = snap.attachedKeys.size;
-  const right = attachedCount > 0 ? theme.fg("accent", `Attached: ${attachedCount}`) : theme.fg("dim", "Attached: 0");
-  const gap = width - measureVisibleWidth(left) - measureVisibleWidth(right);
-  const line = gap >= 2 ? `${left}${" ".repeat(gap)}${right}` : left;
-  return { line: clamp(line, width), hits };
+  return { line: clamp(parts.join(""), width), hits };
 }
 
 function renderSessionRow(
@@ -102,13 +109,15 @@ function renderSessionRow(
   const cursor = focused ? theme.bold(theme.fg("accent", "›")) : " ";
   const mark = attached ? theme.bold(theme.fg("accent", "●")) : theme.fg("dim", "○");
   const age = formatRelativeAge(item.updatedAtMs, nowMs).padStart(3, " ");
-  const shortId = sanitizeTerminalInlineText(item.id).slice(0, 8);
-  const proj = showProject ? shortProjectLabel(item.cwd) : "";
-  const meta = theme.fg("dim", proj ? `${proj} · ${shortId} · ${age}` : `${shortId} · ${age}`);
+  const turns = item.turnCount > 0 ? `${item.turnCount}t` : "-";
+  const proj = showProject || !item.isCurrentProject ? shortProjectLabel(item.cwd) : "";
+  const metaParts = [proj, turns, age].filter(Boolean);
+  const meta = theme.fg("dim", metaParts.join(" · "));
 
   const prefix = ` ${cursor} ${mark}  `;
   const prefixW = measureVisibleWidth(prefix);
   const metaW = measureVisibleWidth(meta);
+  const shortId = sanitizeTerminalInlineText(item.id).slice(0, 8);
   const safeTitle = sanitizeTerminalInlineText(item.title) || shortId;
 
   const availForTitle = width - prefixW - metaW - 2;
@@ -124,21 +133,52 @@ function renderSessionRow(
   return clamp(`${prefix}${styled}${pad}${meta}`, width);
 }
 
-function renderHighlightedPreview(item: SessionListItem | undefined, width: number, theme: FooterThemeAdapter): string[] {
+function renderHighlightedPreview(
+  snap: SessionRefPanelSnapshot,
+  item: SessionListItem | undefined,
+  width: number,
+  theme: FooterThemeAdapter,
+): string[] {
   if (!item) return [];
+  const shortId = sanitizeTerminalInlineText(item.id).slice(0, 8);
   const cwdText = sanitizeTerminalInlineText(item.cwd || "(unknown)");
   const files = item.filesTouched.slice(0, 3).map((f) => sanitizeTerminalInlineText(basename(f) || f));
   const filesPart = files.length > 0 ? ` · files: ${files.join(", ")}` : "";
-  const out = [clamp(`  ${theme.fg("dim", `${item.turnCount} turns · ${cwdText}${filesPart}`)}`, width)];
-  const topic = item.recentTopics[item.recentTopics.length - 1];
-  out.push(topic ? clamp(`  ${theme.fg("muted", `↳ ${sanitizeTerminalInlineText(topic)}`)}`, width) : "");
-  return out;
+  const metaLine = clamp(`  ${theme.fg("dim", `${shortId} · ${item.turnCount} turns · ${cwdText}${filesPart}`)}`, width);
+
+  if (snap.previewOpen) {
+    const out = [metaLine];
+    if (snap.previewError) {
+      out.push(clamp(`  ${theme.fg("warning", snap.previewError)}`, width));
+      return out;
+    }
+    const previewLines = snap.previewLines;
+    if (!previewLines) {
+      out.push(clamp(`  ${theme.fg("dim", "Loading turn outline…")}`, width));
+      return out;
+    }
+    for (const line of previewLines.slice(0, 7)) {
+      out.push(clamp(`  ${theme.fg("muted", sanitizeTerminalInlineText(line))}`, width));
+    }
+    return out;
+  }
+
+  const rawTopic = item.recentTopics[item.recentTopics.length - 1];
+  const safeTopic = rawTopic ? sanitizeTerminalInlineText(rawTopic) : "";
+  const safeTitle = sanitizeTerminalInlineText(item.title);
+  const distinctTopic = safeTopic && safeTopic !== safeTitle ? safeTopic : "";
+  const second = distinctTopic
+    ? clamp(`  ${theme.fg("muted", `↳ ${distinctTopic}`)}`, width)
+    : clamp(`  ${theme.fg("dim", "Tip: Ctrl+P to preview turns · type # in prompt for inline ref")}`, width);
+  return [metaLine, second];
 }
 
 function formatEmptyStateMessage(snap: SessionRefPanelSnapshot): string {
-  if (snap.loadingAll) return "Loading sessions across all projects…";
+  if (snap.tab === "current" && snap.loadingCurrent) return "Loading sessions in this project…";
+  if (snap.tab === "all" && snap.loadingAll) return "Loading sessions across all projects…";
   if (snap.query) return "No sessions match the current filter.";
-  if (snap.scope === "current") return "No other sessions in this project yet. Press Tab for All Projects.";
+  if (snap.tab === "attached") return "No sessions are currently attached. Switch tabs or type # in prompt.";
+  if (snap.tab === "current") return "No other sessions in this project yet. Press Tab for All Projects.";
   return "No historical sessions found.";
 }
 
@@ -157,9 +197,10 @@ function appendSessionListBody(
     return rowMap;
   }
 
+  const previewReserve = snap.previewOpen ? 10 : 6;
   const maxVisible = resolveAdaptivePanelViewport({
     terminalRows: options?.terminalRows,
-    chromeRows: lines.length + 6,
+    chromeRows: lines.length + previewReserve,
     ratio: 0.52,
     minRows: 4,
     maxRows: 16,
@@ -170,7 +211,7 @@ function appendSessionListBody(
   options?.onWindowStart?.(win.start);
 
   if (win.start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, width));
-  const showProject = snap.scope === "all";
+  const showProject = snap.tab !== "current";
   for (let i = win.start; i < win.end; i += 1) {
     const item = snap.filtered[i]!;
     rowMap.set(lines.length, i);
@@ -178,7 +219,7 @@ function appendSessionListBody(
   }
   if (win.end < snap.filtered.length) lines.push(clamp(`  ${theme.fg("dim", `… ${snap.filtered.length - win.end} below`)}`, width));
 
-  const preview = renderHighlightedPreview(snap.filtered[snap.selectedIndex], width, theme);
+  const preview = renderHighlightedPreview(snap, snap.filtered[snap.selectedIndex], width, theme);
   if (preview.length > 0) lines.push("", ...preview);
   return rowMap;
 }
@@ -198,29 +239,27 @@ export function renderSessionRefPanel(
 
   const filterDisplay = snap.query
     ? `${theme.fg("muted", "Filter: ")}${theme.fg("text", sanitizeTerminalInlineText(snap.query))}${theme.fg("accent", "▏")}`
-    : theme.fg("dim", "Filter: type to search title, id, project, or file…");
+    : theme.fg("dim", "Filter: type words to search title, project, file, or id…");
   lines.push(clamp(`  ${filterDisplay}`, width));
 
   if (snap.loadError) lines.push(clamp(`  ${theme.fg("warning", sanitizeTerminalInlineText(snap.loadError))}`, width));
+  else if (snap.statusMessage) lines.push(clamp(`  ${theme.fg("accent", sanitizeTerminalInlineText(snap.statusMessage))}`, width));
   lines.push("");
 
   const rowMap = appendSessionListBody(state, snap, lines, width, theme, nowMs, options);
   options?.onHitMap?.({ tabHits: tabs.hits, rowMap });
 
   lines.push("");
-  lines.push(
-    renderFittedActionHints(
-      [
-        { key: "↑↓", label: "move", priority: "optional" },
-        { key: "Tab", label: "scope", priority: "secondary" },
-        ...(snap.query.length === 0 ? [{ key: "Space", label: "toggle", priority: "secondary" as const }] : []),
-        { key: "Enter", label: snap.dirty ? "apply" : "toggle & apply", priority: "primary" },
-        { key: "Esc", label: "cancel", priority: "primary" },
-      ],
-      width,
-      theme,
-    ),
-  );
+  const escLabel = snap.previewOpen ? "close preview" : snap.query.length > 0 ? "clear filter" : "done";
+  const hints: ActionHintItem[] = [
+    { key: "↑↓", label: "move", priority: "optional" },
+    { key: "Tab", label: "tabs", priority: "secondary" },
+    { key: "Enter", label: "toggle", priority: "primary" },
+    { key: "Ctrl+P", label: snap.previewOpen ? "hide" : "preview", priority: "secondary" },
+    ...(snap.attachedCount > 0 ? [{ key: "Ctrl+X", label: "clear all", priority: "secondary" as const }] : []),
+    { key: "Esc", label: escLabel, priority: "primary" },
+  ];
+  lines.push(renderFittedActionHints(hints, width, theme));
   lines.push(renderPanelBottomRule(width, theme));
   return lines;
 }

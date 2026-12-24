@@ -10,6 +10,7 @@ import {
   statSync,
   symlinkSync,
   truncateSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,6 +21,11 @@ import {
   SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
 } from "../../src/core/subagent/subagent-isolation.js";
 import { SessionRefIndexStore } from "../../src/core/tui/session-ref/index-store.js";
+import {
+  extractSessionRefAutocompletePrefix,
+  extractSessionRefMentions,
+  formatSessionRefToken,
+} from "../../src/core/tui/session-ref/mention.js";
 import { createPiSessionSourceAdapter } from "../../src/core/tui/session-ref/pi-adapter.js";
 import { MAX_SESSION_FILE_BYTES } from "../../src/core/tui/session-ref/pi-extract.js";
 import { createDefaultSessionRefService } from "../../src/core/tui/session-ref/service.js";
@@ -134,9 +140,9 @@ describe("core/session-ref", () => {
     expect(customOnly.map((s) => s.id)).toEqual(["sess-custom-3333"]);
 
     const allSessions = await service.listSessions({ cwd: projA, scope: "all" });
-    expect(allSessions.map((s) => s.id)).toEqual(["sess-alpha-1111", "sess-beta-2222"]);
-    expect(allSessions[0]!.isCurrentProject).toBe(true);
-    expect(allSessions[1]!.isCurrentProject).toBe(false);
+    expect(new Set(allSessions.map((s) => s.id))).toEqual(new Set(["sess-alpha-1111", "sess-beta-2222"]));
+    expect(allSessions.find((s) => s.id === "sess-alpha-1111")?.isCurrentProject).toBe(true);
+    expect(allSessions.find((s) => s.id === "sess-beta-2222")?.isCurrentProject).toBe(false);
 
     const attached = await service.resolveAndPrepareRef({ queryId: "sess-alpha", cwd: projA });
     expect(attached.ok).toBe(true);
@@ -441,5 +447,91 @@ describe("core/session-ref", () => {
     expect(lstatSync(service.indexStore.catalogPath).isSymbolicLink()).toBe(true);
     expect(readFileSync(leafTarget, "utf8")).toBe("{\"keep\":true}");
     expect(existsSync(legitimatePath) && existsSync(currentPath)).toBe(true);
+  });
+
+  it("extracts # autocomplete prefixes and #ref: mentions while ignoring code spans, URLs, headings, and bare #123 issues", () => {
+    expect(extractSessionRefAutocompletePrefix("看下 #缓存", 6)).toEqual({ prefix: "#缓存", start: 3, needle: "缓存" });
+    expect(extractSessionRefAutocompletePrefix("compare #ref:auth", 17)).toEqual({ prefix: "#ref:auth", start: 8, needle: "auth" });
+    expect(extractSessionRefAutocompletePrefix("## heading", 2)).toBeNull();
+    expect(extractSessionRefAutocompletePrefix("https://a.com#sec", 17)).toBeNull();
+    expect(extractSessionRefAutocompletePrefix("C#", 2)).toBeNull();
+
+    expect(formatSessionRefToken({ id: "a1b2c3d49999", title: "缓存优化 讨论" })).toBe("#ref:缓存优化-讨论:a1b2c3d4");
+    expect(formatSessionRefToken({ id: "a1b2c3d49999", title: "a1b2c3d4" })).toBe("#ref:a1b2c3d4");
+    // Punctuated ASCII & CJK titles must always round-trip cleanly through extractSessionRefMentions
+    for (const trickyTitle of ["How does routing work?", "Fix auth, retry!", "为什么报错？"]) {
+      const token = formatSessionRefToken({ id: "deadbeef1234", title: trickyTitle });
+      expect(extractSessionRefMentions(`看看 ${token} 吧`).map((m) => m.idQuery)).toEqual(["deadbeef"]);
+    }
+
+    const prompt = [
+      "看下 #ref:缓存优化:sess-1111 和 #ref:sess-2222，以及 PR #1234。",
+      "```code``` #ref:inline-ok:sess-6666",
+      "忽略行内 `#ref:in-code-3333` 与 https://example.com#ref:in-url-4444。",
+      "```ts",
+      "// #ref:in-fence-5555",
+      "```",
+      "重复引用 #ref:dup:sess-1111 应去重。",
+    ].join("\n");
+    const mentions = extractSessionRefMentions(prompt);
+    expect(mentions.map((m) => m.idQuery)).toEqual(["sess-1111", "sess-2222", "sess-6666"]);
+  });
+
+  it("filters 0-turn empty sessions unless attached, sorts All Projects chronologically, and groups sibling git worktrees", async () => {
+    const root = makeTempDir("tea-sref-ux-");
+    const teaHome = join(root, "tea-home");
+    const repoMain = join(root, "repo-main");
+    const repoWt = join(root, "repo-wt-a");
+    const otherProj = join(root, "other-proj");
+    mkdirSync(join(repoMain, ".git", "worktrees", "wt-a"), { recursive: true });
+    mkdirSync(repoWt, { recursive: true });
+    mkdirSync(otherProj, { recursive: true });
+    writeFileSync(join(repoWt, ".git"), `gitdir: ${join(repoMain, ".git", "worktrees", "wt-a")}\n`, "utf8");
+    writeFileSync(join(repoMain, ".git", "worktrees", "wt-a", "commondir"), "../..\n", "utf8");
+    writeFileSync(join(repoMain, ".git", "worktrees", "wt-a", "gitdir"), `${join(repoWt, ".git")}\n`, "utf8");
+
+    const mainFile = writePiSessionFile(teaHome, repoMain, "sess-main-old", [
+      { type: "message", id: "u1", parentId: null, timestamp: "2026-12-10T10:00:00.000Z", message: { role: "user", content: "Main repo task" } },
+      { type: "message", id: "a1", parentId: "u1", timestamp: "2026-12-10T10:00:05.000Z", message: { role: "assistant", content: [{ type: "text", text: "Done on main." }] } },
+    ]);
+    const wtFile = writePiSessionFile(teaHome, repoWt, "sess-wt-mid", [
+      { type: "message", id: "u2", parentId: null, timestamp: "2026-12-15T10:00:00.000Z", message: { role: "user", content: "Worktree feature" } },
+    ]);
+    const otherFile = writePiSessionFile(teaHome, otherProj, "sess-other-newest", [
+      { type: "message", id: "u3", parentId: null, timestamp: "2026-12-22T10:00:00.000Z", message: { role: "user", content: "Newest cross-project" } },
+    ]);
+    // 0-turn empty session (header only)
+    writePiSessionFile(teaHome, repoWt, "sess-empty-0000", []);
+
+    utimesSync(mainFile, new Date("2026-12-10T10:00:00Z"), new Date("2026-12-10T10:00:00Z"));
+    utimesSync(wtFile, new Date("2026-12-15T10:00:00Z"), new Date("2026-12-15T10:00:00Z"));
+    utimesSync(otherFile, new Date("2026-12-22T10:00:00Z"), new Date("2026-12-22T10:00:00Z"));
+
+    const service = createDefaultSessionRefService(teaHome);
+
+    // From worktree: Current Project discovers both wt and main repo sessions, hiding 0-turn empty session,
+    // even when Pi passes its default cwd sessionDir!
+    const defaultWtSessionDir = join(teaHome, "sessions", encodePiDir(repoWt));
+    const cur = await service.listSessions({ cwd: repoWt, scope: "current", sessionDir: defaultWtSessionDir });
+    expect(cur.map((s) => s.id)).toEqual(["sess-wt-mid", "sess-main-old"]);
+    expect(cur.every((s) => s.isCurrentProject)).toBe(true);
+
+    // If the empty session is explicitly included (e.g. attached), it remains visible for detachment
+    const curWithAttachedEmpty = await service.listSessions({
+      cwd: repoWt,
+      scope: "current",
+      includeRefKeys: new Set(["pi:sess-empty-0000"]),
+    });
+    expect(curWithAttachedEmpty.map((s) => s.id)).toContain("sess-empty-0000");
+
+    // All Projects sorts purely chronologically (newest cross-project first!)
+    const all = await service.listSessions({ cwd: repoWt, scope: "all" });
+    expect(all.map((s) => s.id)).toEqual(["sess-other-newest", "sess-wt-mid", "sess-main-old"]);
+
+    // Cached list & outline preview work offline
+    const cached = service.listCachedSessions({ cwd: repoWt, scope: "current" });
+    expect(cached.map((s) => s.id)).toEqual(["sess-wt-mid", "sess-main-old"]);
+    const preview = service.getSessionOutlinePreview(cur[1]!);
+    expect(preview.ok && preview.lines.some((l) => l.includes("Done on main."))).toBe(true);
   });
 });

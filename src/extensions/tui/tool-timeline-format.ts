@@ -73,6 +73,7 @@ function extractCommandLabel(rec: Record<string, unknown>, fallback: string): st
 }
 
 export function formatToolDisplayName(toolName: string): string {
+  if (toolName === "read_referenced_session") return "session_ref";
   const mcp = /^mcp__(.+?)__(.+)$/.exec(toolName);
   return mcp ? `${mcp[1]}/${mcp[2]}` : toolName;
 }
