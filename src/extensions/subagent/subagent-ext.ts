@@ -318,7 +318,7 @@ function registerParallelReadonlySubagentsTool(
     name: "parallel_readonly_subagents",
     label: "Parallel Read-Only Subagents",
     description:
-      "Runs isolated, non-nested read-only Pi subagents concurrently (default concurrency 6), with live progress updates and deterministic ordered results. Mounted readonly and readonly-shell roles are preserved under read-only guardrails; shell/write roles are clamped to readonly.",
+      "Runs isolated, non-nested read-only Pi subagents concurrently (default concurrency 6), with live progress updates and deterministic ordered results. Roles with Bash (readonly-shell, shell, write) run as readonly-shell with read-only command guards; readonly has no Bash.",
     promptSnippet: "Run multiple isolated read-only subagents concurrently (e.g., parallel code/security/structure review or research).",
     parameters: ParallelReadonlySubagentsParams,
     annotations: { readOnlyHint: true },

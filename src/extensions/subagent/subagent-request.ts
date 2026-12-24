@@ -82,7 +82,7 @@ export const ParallelSubagentTaskItemParams = Type.Object({
   id: Type.Optional(Type.String({ description: "Optional short label for this task in progress and summary output." })),
   agent: Type.Optional(
     Type.String({
-      description: "Optional mounted agent role name (allows readonly and readonly-shell; shell/write cards are clamped to readonly).",
+      description: "Optional mounted agent role name (readonly and readonly-shell are preserved; shell/write are capped at readonly-shell).",
     }),
   ),
   prompt: Type.String({ description: "Read-only research or review task prompt for this parallel worker." }),
@@ -102,7 +102,7 @@ export const ParallelReadonlySubagentsParams = Type.Object({
   ),
 });
 
-export type CapabilityClampMode = "configured" | "parallel-readonly";
+export type CapabilityClampMode = "configured" | "readonly-ceiling";
 
 export interface SingleTaskInput {
   agent?: string;
@@ -120,7 +120,7 @@ function resolveEffectiveCapability(
   defaultCapability: SubagentCapability,
 ): SubagentCapability {
   const base = cardCapability ?? defaultCapability;
-  if (mode === "parallel-readonly") return clampParallelReadonlyCapability(base);
+  if (mode === "readonly-ceiling") return clampParallelReadonlyCapability(base);
   return base;
 }
 
@@ -268,7 +268,7 @@ export function prepareSubagentRequest(
       grantedSkills: granted,
       ...(catalogSkills.length > 0 ? { catalogSkills } : {}),
       guardrails: args.effective.guardrails,
-      readonlyModeEnabled: args.mode === "parallel-readonly" ? true : args.readonlyModeEnabled,
+      readonlyModeEnabled: args.mode === "readonly-ceiling" || args.readonlyModeEnabled,
       planMode: pre.planMode,
       activeWorkflowRunPaths: pre.activeWorkflowRunPaths,
       maxTurns: clampOptionalCeiling(args.task.maxTurns, card?.maxTurns),
@@ -300,7 +300,7 @@ export function buildParallelTaskSpecs(
     const id = normalizeTaskId(raw.id, raw.agent, i, usedIds);
     const prepared = prepareSubagentRequest({
       task: raw,
-      mode: "parallel-readonly",
+      mode: "readonly-ceiling",
       teaHome,
       effective,
       mounted,

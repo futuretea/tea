@@ -956,7 +956,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       undefined,
       authedCtx,
     );
-    expect(parReviewRes.details?.results?.[0]?.result.capability).toBe("readonly");
+    expect(parReviewRes.details?.results?.[0]?.result.capability).toBe("readonly-shell");
     expect(parReviewRes.details?.results?.[0]?.result.model).toBe("prov/review-strong");
     expect(parReviewRes.details?.results?.[0]?.result.effort).toBe("xhigh");
 
@@ -1111,7 +1111,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(unauthModelRes.isError).toBe(true);
     expect(unauthModelRes.content[0]?.text).toContain("missing-provider/sec-model");
 
-    // 3. Preserves readonly-shell on code-reviewer, clamps write on coding to readonly, deduplicates task IDs, and streams onUpdate
+    // 3. Cap coding at readonly-shell, preserve the anonymous readonly default, deduplicate IDs, and stream updates.
     const updates: string[] = [];
     const preAborted = new AbortController();
     preAborted.abort();
@@ -1121,15 +1121,17 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
         tasks: [
           { id: "dup", agent: "code-reviewer", prompt: "diff audit" },
           { id: "dup", agent: "coding", prompt: "code audit" },
+          { id: "default", prompt: "inspect files" },
         ],
       },
       preAborted.signal,
       (partial) => updates.push(partial.content[0]?.text ?? ""),
       ctx,
     );
-    expect(clampedRes.details?.results?.map((r) => r.id)).toEqual(["dup", "dup#2"]);
+    expect(clampedRes.details?.results?.map((r) => r.id)).toEqual(["dup", "dup#2", "default"]);
     expect(clampedRes.details?.results?.[0]?.result.capability).toBe("readonly-shell");
-    expect(clampedRes.details?.results?.[1]?.result.capability).toBe("readonly");
+    expect(clampedRes.details?.results?.[1]?.result.capability).toBe("readonly-shell");
+    expect(clampedRes.details?.results?.[2]?.result.capability).toBe("readonly");
     expect(updates.some((u) => u.includes("[parallel_readonly_subagents]"))).toBe(true);
 
     // 4. parallel_readonly_subagents tool_result with details.mutated === true triggers before_settle gate even when isError is true

@@ -84,8 +84,8 @@ describe("parallel read-only subagent orchestration", () => {
   it("enforces capability clamping, concurrency bounds, and non-nested tool exclusions", () => {
     expect(clampParallelReadonlyCapability("readonly")).toBe("readonly");
     expect(clampParallelReadonlyCapability("readonly-shell")).toBe("readonly-shell");
-    expect(clampParallelReadonlyCapability("shell")).toBe("readonly");
-    expect(clampParallelReadonlyCapability("write")).toBe("readonly");
+    expect(clampParallelReadonlyCapability("shell")).toBe("readonly-shell");
+    expect(clampParallelReadonlyCapability("write")).toBe("readonly-shell");
     expect(clampParallelReadonlyCapability(undefined)).toBe("readonly");
 
     expect(resolveParallelConcurrency(undefined)).toBe(DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY);
@@ -137,7 +137,7 @@ describe("parallel read-only subagent orchestration", () => {
     expect(res.maxConcurrency).toBe(2);
     expect(res.results.map((r) => r.id)).toEqual(["t1", "t2", "t3", "t4", "t5"]);
     expect(res.results[1]?.result.capability).toBe("readonly-shell");
-    expect(res.results[2]?.result.capability).toBe("readonly");
+    expect(res.results[2]?.result.capability).toBe("readonly-shell");
     expect(progressEvents.length).toBeGreaterThan(2);
     expect(progressEvents[progressEvents.length - 1]?.completed).toBe(5);
     expect(formatParallelSubagentProgress(progressEvents[progressEvents.length - 1]!)).toContain("5/5 completed");
@@ -200,7 +200,7 @@ describe("parallel read-only subagent orchestration", () => {
     expect(res.maxConcurrency).toBe(DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY);
   });
 
-  it("executes real offline Pi SDK sessions concurrently without nesting or cross-session leakage", async () => {
+  it.each(["readonly-shell", "shell", "write"] as const)("isolates parallel %s and readonly tool sets in offline Pi SDK sessions", async (capability) => {
     const dir = makeTempDir("tea-parallel-sdk-");
     const agentDir = makeTempDir("tea-parallel-agent-");
     const runtime = await ModelRuntime.create({
@@ -213,7 +213,7 @@ describe("parallel read-only subagent orchestration", () => {
     if (!model) throw new Error("Expected at least one builtin model in Pi ModelRuntime");
     await runtime.setRuntimeApiKey(model.provider, "test-offline-key-0000");
 
-    const activeToolSets: string[][] = [];
+    const activeTools: Record<string, string[]> = {};
     let disposedCount = 0;
 
     const res = await runParallelReadonlySubagents({
@@ -230,7 +230,7 @@ describe("parallel read-only subagent orchestration", () => {
             modelRuntime: runtime,
             model,
             streamFn: makeFakeStreamFn("security-ok", 40),
-            onSessionCreated: (info) => activeToolSets.push(info.activeTools),
+            onSessionCreated: (info) => { activeTools.sec = info.activeTools; },
             onDispose: () => {
               disposedCount += 1;
             },
@@ -243,11 +243,11 @@ describe("parallel read-only subagent orchestration", () => {
             cwd: dir,
             agentDir,
             agentName: "code-reviewer",
-            capability: "readonly-shell",
+            capability,
             modelRuntime: runtime,
             model,
             streamFn: makeFakeStreamFn("code-ok", 10),
-            onSessionCreated: (info) => activeToolSets.push(info.activeTools),
+            onSessionCreated: (info) => { activeTools.code = info.activeTools; },
             onDispose: () => {
               disposedCount += 1;
             },
@@ -260,7 +260,10 @@ describe("parallel read-only subagent orchestration", () => {
     expect(res.failed).toBe(0);
     expect(disposedCount).toBe(2);
     expect(res.results.map((r) => r.result.summary)).toEqual(["security-ok", "code-ok"]);
-    for (const tools of activeToolSets) {
+    expect(activeTools.sec).not.toContain("bash");
+    expect(activeTools.code).toContain("bash");
+    expect(res.results[1]?.result.capability).toBe("readonly-shell");
+    for (const tools of Object.values(activeTools)) {
       expect(tools).not.toContain("parallel_readonly_subagents");
       expect(tools).not.toContain("subagent");
       expect(tools).not.toContain("write");

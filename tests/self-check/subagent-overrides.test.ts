@@ -615,8 +615,8 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     const origGet = pre.getExternalMounts;
     pre.getExternalMounts = () => { mountCalls += 1; return origGet(); };
     const mounted = { agents: [], byName: new Map(), warnings: [] };
-    const r1 = prepareSubagentRequest({ task: { prompt: "a", skills: ["audit-skill"] }, mode: "parallel-readonly", teaHome, effective, mounted, readonlyModeEnabled: true, ctx, precomputed: pre });
-    const r2 = prepareSubagentRequest({ task: { prompt: "b", skills: ["audit-skill"] }, mode: "parallel-readonly", teaHome, effective, mounted, readonlyModeEnabled: true, ctx, precomputed: pre });
+    const r1 = prepareSubagentRequest({ task: { prompt: "a", skills: ["audit-skill"] }, mode: "readonly-ceiling", teaHome, effective, mounted, readonlyModeEnabled: true, ctx, precomputed: pre });
+    const r2 = prepareSubagentRequest({ task: { prompt: "b", skills: ["audit-skill"] }, mode: "readonly-ceiling", teaHome, effective, mounted, readonlyModeEnabled: true, ctx, precomputed: pre });
     expect(r1.ok && r1.request.grantedSkills?.map((s) => s.name)).toEqual(["audit-skill"]);
     expect(r2.ok && r2.request.grantedSkills?.map((s) => s.name)).toEqual(["audit-skill"]);
     expect(mountCalls).toBe(2);
@@ -678,7 +678,7 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     expect(writerRes.details?.effort).toBe("high");
     expect(writerRes.details?.effortPolicy).toBe("inherit_parent");
 
-    // 2. parallel_readonly_subagents clamps @writer to readonly BEFORE unwrapping -> economy model & effort
+    // 2. parallel_readonly_subagents clamps @writer to readonly-shell BEFORE unwrapping -> economy model & effort
     const preAborted = new AbortController();
     preAborted.abort();
     const parRes = (await h.tools.get("parallel_readonly_subagents")!.execute(

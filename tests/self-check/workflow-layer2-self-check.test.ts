@@ -241,7 +241,12 @@ afterEach(() => {
 });
 
 describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cycle execution", () => {
-  it("runs a full review-cycle (fail -> rework -> pass -> finish) with real tea-workflow CLI, unforgeable subagent bind, and readonly clamping", async () => {
+  it.each([
+    ["readonly", "readonly"],
+    ["readonly-shell", "readonly-shell"],
+    ["shell", "readonly-shell"],
+    ["write", "readonly-shell"],
+  ] as const)("runs a full review-cycle with a %s reviewer capped at %s", async (capability, expected) => {
     const repo = makeTempDir("tea-wf-e2e-repo-");
     mkdirSync(join(repo, "docs"), { recursive: true });
     writeFileSync(join(repo, "docs", "request.md"), "# Spec\nBuild feature.\n", "utf8");
@@ -253,6 +258,11 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
       modelRuntime: runtime,
       streamFn: makeSimpleAssistantStream(model, "Independent review completed."),
     });
+    if (capability !== "readonly-shell") {
+      writeFileSync(join(harness.teaHome, "tea.local.json"), JSON.stringify({
+        subagents: { profiles: { "code-reviewer": { capability } } },
+      }));
+    }
     const ctx = harness.makeCtx(repo, { mode: "tui" });
     const ctxWithModel = harness.makeCtx(repo, { mode: "tui", model });
 
@@ -292,7 +302,7 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
     );
     expect(r1ReviewDispatch.isError).toBeUndefined();
     expect(String(r1ReviewDispatch.details.boundExecutionBody)).toMatch(/^tea-subagent:code-reviewer:/);
-    expect(r1ReviewDispatch.details.capability).toBe("readonly-shell");
+    expect(r1ReviewDispatch.details.capability).toBe(expected);
     expect(r1ReviewDispatch.details.mutated).toBe(false);
 
     // Round 1 review fails (1 blocker) -> routes directly back to work#2 with rework cost 1
@@ -313,7 +323,9 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
     const manifestRel2 = `${runDirRel}/files-r2.json`;
     writeFileSync(join(repo, manifestRel2), JSON.stringify(["docs/draft.md"]), "utf8");
     expect((await wfStep.execute("tc-6", { action: "complete", outcome: "ok", outputs: { files: manifestRel2 } }, undefined, undefined, ctxWithModel)).isError).toBeUndefined();
-    expect((await wfStep.execute("tc-7", { action: "dispatch_delegated", agent: "code-reviewer", prompt: "Re-review v2" }, undefined, undefined, ctxWithModel)).isError).toBeUndefined();
+    const r2ReviewDispatch = await wfStep.execute("tc-7", { action: "dispatch_delegated", agent: "code-reviewer", prompt: "Re-review v2" }, undefined, undefined, ctxWithModel);
+    expect(r2ReviewDispatch.isError).toBeUndefined();
+    expect(r2ReviewDispatch.details.capability).toBe(expected);
     expect((await wfStep.execute("tc-8", { action: "complete", outcome: "ok", facts: { verdict: "pass", blockers: 0 } }, undefined, undefined, ctxWithModel)).isError).toBeUndefined();
     expect(readWorkflowRunSnapshot(runPath)?.finishReached).toBe(true);
 

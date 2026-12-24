@@ -83,7 +83,9 @@ export interface ParallelReadonlySubagentsResult {
 }
 
 export function clampParallelReadonlyCapability(capability: SubagentCapability | undefined): ParallelReadonlyCapability {
-  return capability === "readonly-shell" ? "readonly-shell" : "readonly";
+  return capability === "readonly-shell" || capability === "shell" || capability === "write"
+    ? "readonly-shell"
+    : "readonly";
 }
 
 export function resolveParallelConcurrency(requested?: number): number {

@@ -38,7 +38,7 @@ const WorkflowStepParams = Type.Object({
   scope: Type.Optional(Type.Array(Type.String(), { description: "Optional repo-relative write scope paths for action='start'." })),
   confirmed: Type.Optional(Type.Boolean({ description: "Required in headless mode for action='start' after explicit user approval." })),
   nodeId: Type.Optional(Type.String({ description: "Target workflow node ID." })),
-  agent: Type.Optional(Type.String({ description: "Mounted subagent role for dispatch_delegated." })),
+  agent: Type.Optional(Type.String({ description: "Mounted subagent role for dispatch_delegated. Read-only nodes cap shell/write at readonly-shell (guarded Bash)." })),
   prompt: Type.Optional(Type.String({ description: "Task prompt for dispatch_delegated." })),
   skills: Type.Optional(Type.Array(Type.String())),
   outcome: Type.Optional(Type.Union([Type.Literal("ok"), Type.Literal("needs_decision"), Type.Literal("failed")])),
@@ -197,7 +197,7 @@ async function prepareAndBindDelegatedAttempt(
   const grantedSkills = [...new Set([...(targetRes.target.skill ? [targetRes.target.skill] : []), ...(params.skills ?? [])])];
   const prepared = prepareSubagentRequest({
     task: { agent: chosenAgent, prompt: params.prompt, skills: grantedSkills },
-    mode: targetRes.target.readonly ? "parallel-readonly" : "configured",
+    mode: targetRes.target.readonly ? "readonly-ceiling" : "configured",
     teaHome,
     effective,
     mounted,
