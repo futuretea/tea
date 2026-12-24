@@ -53,6 +53,7 @@ System-level primitives (#1, #6, #8) are specified directly below; domain-heavy 
 | 13. Native Two-Tier Smart Model Routing | `src/core/config/routing/{config,engine,stats}.ts`, `src/extensions/router/{index,commands}.ts` | [src/core/config/CONTRACT.md](src/core/config/CONTRACT.md#2-native-two-tier-smart-model-routing) | `tea-guard` (`virtual-model-registration`, `routing-no-core-hub-imports`) + tests + review |
 | 14. Native Web Search & Fetch (`web_search`, `web_fetch`) | `src/core/config/web/{config,auth,providers,tools}.ts`, `src/extensions/web-tools-ext.ts` | [src/core/config/CONTRACT.md](src/core/config/CONTRACT.md#3-native-web-search--fetch) | `tea-guard` (`fs-atomic-write`, `terminal-bidi-sanitize`) + tests + review |
 | 15. Native Model Advisor | `src/core/config/advisor/{config,context,engine,render}.ts`, `src/extensions/router/advisor/{index,commands,state}.ts` | [src/core/config/CONTRACT.md](src/core/config/CONTRACT.md#4-native-model-advisor) | `tea-guard` (`isolated-agent-session`, `no-before-agent-start-system-prompt`, `fs-atomic-write`) + tests + review |
+| 16. Cross-Session Reference & Derived Index | `src/core/tui/session-ref/**`, `src/extensions/session/session-ref-*.ts` | [src/core/tui/session-ref/CONTRACT.md](src/core/tui/session-ref/CONTRACT.md#1-source-agnostic-session-references-derived-index--on-demand-inspection) | `tea-guard` (`fs-atomic-write`, `no-floating-overlay`, `no-force-system-prompt`, `no-before-agent-start-system-prompt`) + tests + review |
 
 ### 1. Atomic FS & Lock
 

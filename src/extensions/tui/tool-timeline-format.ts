@@ -132,6 +132,19 @@ const TARGET_LABEL_EXTRACTORS: Readonly<Record<string, (rec: Record<string, unkn
   bash: (rec, name) => extractCommandLabel(rec, name),
   powershell: (rec, name) => extractCommandLabel(rec, name),
   codemode: (rec) => extractCodemodeLabel(rec),
+  read_referenced_session: (rec) => {
+    const ref = typeof rec.ref === "string" && rec.ref.trim() ? rec.ref.trim().slice(0, 8) : "session";
+    const action = typeof rec.action === "string" ? rec.action : "inspect";
+    if (action === "search" && typeof rec.query === "string" && rec.query.trim()) {
+      return clipRedactedPreview(normalizeInlineText(`${ref} · search "${rec.query.trim()}"`), 100);
+    }
+    if (action === "read_turns") {
+      const start = typeof rec.startTurn === "number" ? Math.max(1, Math.floor(rec.startTurn)) : 1;
+      const end = typeof rec.endTurn === "number" ? Math.max(start, Math.floor(rec.endTurn)) : start + 4;
+      return clipRedactedPreview(`${ref} · turns ${start}-${end}`, 100);
+    }
+    return clipRedactedPreview(`${ref} · ${action}`, 100);
+  },
 };
 
 export function extractToolTargetLabel(toolName: string, args: unknown): string {

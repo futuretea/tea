@@ -14,6 +14,7 @@ import { registerPlanExtension } from "./plan/index.js";
 import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
 import { registerAdvisorExtension } from "./router/advisor/index.js";
 import { registerRouterExtension } from "./router/index.js";
+import { registerSessionRefExtension } from "./session/session-ref-ext.js";
 import { registerAutoUpdateExtension } from "./session/auto-update-ext.js";
 import { registerStartupHeaderExtension } from "./startup-header-ext.js";
 import { registerSubagentExtension } from "./subagent/subagent-ext.js";
@@ -31,6 +32,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerWebToolsExtension(pi, env);
   registerPlanExtension(pi, env);
   registerTodoExtension(pi, env);
+  registerSessionRefExtension(pi, env);
   const foregroundSubagents = new ForegroundSubagentTracker();
   registerWorkflowObserverExtension(pi, env, foregroundSubagents);
   registerSubagentExtension(pi, env, foregroundSubagents, markWorkspaceMutated);

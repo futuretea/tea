@@ -19,6 +19,7 @@ export const SUBAGENT_ALWAYS_EXCLUDED_TOOLS = [
   "plan_submit",
   "advisor",
   "todo_write",
+  "read_referenced_session",
 ] as const;
 
 export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
@@ -36,6 +37,7 @@ export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
   "plan_submit",
   "advisor",
   "todo_write",
+  "read_referenced_session",
 ] as const;
 
 const READONLY_TOOL_SET = new Set<string>(READONLY_SUBAGENT_TOOLS);
