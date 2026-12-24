@@ -264,9 +264,9 @@ Allowed in Layers 2–4 (Layer 4 entries are monotonic and require `tea trust ap
 Only non-executable keys from `NON_EXECUTABLE_PI_KEYS` are synced (plain-object values shallow-merge via `{ ...existing, ...incoming }`; primitives/arrays replace):
 - `theme` (defaults to `"tea-light/tea-dark"` when unset in both `settings.json` and `piSettings.theme`)
 - `quietStartup` (`tea init` writes starter `"header"`), `tuiMode`, `defaultThinkingLevel`, `hideThinkingBlock`
-- `compaction`, `terminal`, `markdown`, `images`, `retry`, `cacheWarming`, `branchSummary`, `editorPaddingX`, `defaultTools`, `notices`
+- `compaction`, `terminal`, `markdown`, `images`, `retry`, `cacheWarming`, `branchSummary`, `editorPaddingX`, `defaultTools`, `codemode`, `notices`
 
 Startup sync notes:
-- `syncGlobalPiSettings` seeds `radiusIntroShown: true` and `hideThinkingBlock: true` in `<TEA_HOME>/settings.json` **only when unset (`undefined`)**—explicit `false` values are preserved.
+- `syncGlobalPiSettings` seeds `radiusIntroShown: true`, `hideThinkingBlock: true`, and `defaultTools: ["+codemode"]` in `<TEA_HOME>/settings.json` **only when unset (`undefined`)**—explicit user values in `settings.json` or Layer 2/3 `piSettings` (e.g. `defaultTools: ["-codemode"]` or `hideThinkingBlock: false`) are preserved.
 - Any key explicitly set in Layer 2/3 `piSettings` (including `defaultThinkingLevel`) overwrites `<TEA_HOME>/settings.json` on every `tea` launch. Leave `piSettings.defaultThinkingLevel` unset if you want `/effort` saves to stick across restarts.
 - Executable keys (`extensions`, `packages`, `skills`, `prompts`, `themes`, `shellPath`, `defaultProjectTrust`) are intentionally ignored by `piSettings` sync.

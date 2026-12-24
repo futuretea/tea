@@ -1,4 +1,5 @@
 import { copyToClipboard } from "@earendil-works/pi-coding-agent";
+import { getCodemodeCallsCacheKey } from "../../core/tui/tool-codeblock-codemode.js";
 import {
   type CodeBlockTheme,
   type CopyHitRange,
@@ -286,9 +287,15 @@ export class ToolCodeBlockController {
     let lastHit: CopyHitRange | undefined;
     let lastPayload: string | undefined;
 
+    const renderKey = () => {
+      const codemodeKey = toolName === "codemode" ? getCodemodeCallsCacheKey(result.details) : "";
+      const flags = `${Number(shared.resultCopied)}${Number(options.isPartial)}${Number(ctx.isError)}${Number(options.expanded)}${Number(canExpandMore)}`;
+      return `${flags}:${options.maxPreviewLines ?? ""}:${ctx.outputPad}:${codemodeKey}`;
+    };
+
     return {
       render(width: number): string[] {
-        const key = `${shared.resultCopied ? 1 : 0}:${options.isPartial ? 1 : 0}:${ctx.isError ? 1 : 0}:${options.expanded ? 1 : 0}:${canExpandMore ? 1 : 0}:${options.maxPreviewLines ?? ""}:${ctx.outputPad}`;
+        const key = renderKey();
         if (cachedLines !== null && cachedWidth === width && cachedKey === key) return cachedLines;
         const rendered = renderToolCodeBlockResult(
           {

@@ -460,6 +460,7 @@ export function registerWorkflowTools(
     description:
       "Validate or save a single-file declarative TWL (.twl) workflow definition. Always call action='validate' first, present the preview card to the user, and call action='save' only after user confirmation.",
     parameters: WorkflowDraftParams,
+    exposure: "model-only",
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       if (!observer.isEnabled(ctx.cwd)) {
@@ -476,6 +477,7 @@ export function registerWorkflowTools(
     description:
       "Start or drive a TWL workflow run safely (start with user confirmation, status, begin, dispatch_delegated with unforgeable subagent bind, complete, finish) without hand-tracking --revision or editing run.json.",
     parameters: WorkflowStepParams,
+    exposure: "model-only",
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       return await executeWorkflowStepTool(pi, params, ctx, env, runtimeCache, observer, signal, overrides, foregroundTracker);

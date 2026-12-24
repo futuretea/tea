@@ -365,6 +365,49 @@ describe("prompt suggestion context builder and validator", () => {
     ];
     expect(extractLastTurnActionFootprint(fourShellEntries)?.failedTools).toEqual(["bash"]);
 
+    // Codemode nestedCalls unwrap into accurate readOnly / editedPaths / shellCommands / failedTools footprints
+    const readonlyCodemode: PromptSuggestionEntryLike[] = [
+      { type: "message", message: { role: "user", content: "Inspect auth files" } },
+      { type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "cm-ro", name: "codemode", arguments: { code: "await tools.read({ path: 'a.ts' });" } }] } },
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "cm-ro",
+          toolName: "codemode",
+          isError: false,
+          nestedCalls: { calls: [{ name: "read", arguments: { path: "src/a.ts" }, status: "ok" }, { name: "grep", arguments: { pattern: "auth" }, status: "ok" }] },
+        },
+      },
+      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Reviewed." }] } },
+    ];
+    expect(extractLastTurnActionFootprint(readonlyCodemode)?.readOnly).toBe(true);
+
+    const mutatingCodemode: PromptSuggestionEntryLike[] = [
+      { type: "message", message: { role: "user", content: "Edit and test via codemode" } },
+      { type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "cm-rw", name: "codemode", arguments: { code: "await tools.edit();" } }] } },
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "cm-rw",
+          toolName: "codemode",
+          isError: false,
+          nestedCalls: {
+            calls: [
+              { name: "edit", arguments: { path: "src/x.ts" }, status: "ok" },
+              { name: "bash", arguments: { command: "pnpm test" }, status: "error" },
+            ],
+          },
+        },
+      },
+      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Test failed." }] } },
+    ];
+    const cmFootprint = extractLastTurnActionFootprint(mutatingCodemode);
+    expect(cmFootprint?.readOnly).toBe(false);
+    expect(cmFootprint?.editedPaths).toEqual(["src/x.ts"]);
+    expect(cmFootprint?.shellCommands).toEqual(["pnpm test (failed)"]);
+
     const builtMain = buildRecentConversationPromptFromEntries(entries, {
       mode: "main",
       sessionState: { planPhase: "reviewing", readonlyMode: true, lastGateBlocked: true, lastInvokedSkills: ["review-code"] },

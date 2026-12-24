@@ -51,7 +51,7 @@ interface WorkingControllerState {
   phase: WorkingPhase;
   readonly telemetry: TurnTelemetryTracker;
   readonly prefixMonitor: PrefixStabilityMonitor;
-  activeTools: Map<string, string>;
+  activeTools: Map<string, { readonly label: string; readonly parentId?: string }>;
   activeCtx: ExtensionContext | null;
   tickTimer: ReturnType<typeof setInterval> | null;
   lastRendered: string | undefined;
@@ -158,13 +158,27 @@ export function formatWorkingStatusMessage(snapshot: WorkingStatusSnapshot): str
   return `${verb}${elapsedSuffix}${stopCue}`;
 }
 
+function resolveVisibleWorkingLabels(
+  activeTools: ReadonlyMap<string, { readonly label: string; readonly parentId?: string }>,
+): string[] {
+  const parentsWithActiveChild = new Set<string>();
+  for (const entry of activeTools.values()) {
+    if (entry.parentId) parentsWithActiveChild.add(entry.parentId);
+  }
+  const labels: string[] = [];
+  for (const [id, entry] of activeTools.entries()) {
+    if (!parentsWithActiveChild.has(id)) labels.push(entry.label);
+  }
+  return labels;
+}
+
 function applyWorkingMessage(state: WorkingControllerState, ctx: ExtensionContext | null, now: () => number): void {
   if (!ctx || !isInteractiveTuiMode(ctx) || typeof ctx.ui.setWorkingMessage !== "function") return;
   const startedAt = state.telemetry.getStartedAt();
   const elapsedMs = startedAt !== null ? Math.max(0, now() - startedAt) : 0;
   const nextMessage = formatWorkingStatusMessage({
     phase: state.phase,
-    activeToolLabels: Array.from(state.activeTools.values()),
+    activeToolLabels: resolveVisibleWorkingLabels(state.activeTools),
     elapsedMs,
     includeInterruptHint: true,
   });
@@ -322,12 +336,17 @@ function resetSessionWorkingState(state: WorkingControllerState, ctx: ExtensionC
   resetWorkingState(state, ctx, now);
 }
 
+function readParentToolCallId(event: unknown): string | undefined {
+  const raw = (event as { parentToolCallId?: unknown } | undefined)?.parentToolCallId;
+  return typeof raw === "string" && raw.trim() ? raw : undefined;
+}
+
 export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => number = () => Date.now()): void {
   const state: WorkingControllerState = {
     phase: "idle",
     telemetry: new TurnTelemetryTracker(),
     prefixMonitor: new PrefixStabilityMonitor(),
-    activeTools: new Map<string, string>(),
+    activeTools: new Map(),
     activeCtx: null,
     tickTimer: null,
     lastRendered: undefined,
@@ -374,9 +393,10 @@ export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => numb
 
   pi.on("tool_execution_start", (event, ctx) => {
     state.activeCtx = ctx;
-    state.telemetry.onToolStart(now());
+    const parentId = readParentToolCallId(event);
+    if (!parentId) state.telemetry.onToolStart(now());
     state.phase = "tool";
-    state.activeTools.set(event.toolCallId, formatToolWorkingLabel(event.toolName, event.args));
+    state.activeTools.set(event.toolCallId, { label: formatToolWorkingLabel(event.toolName, event.args), ...(parentId ? { parentId } : {}) });
     if (isInteractiveTuiMode(ctx)) {
       applyWorkingMessage(state, ctx, now);
       ensureWorkingTicker(state, now);
