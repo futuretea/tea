@@ -1,0 +1,182 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { detectSystemChromium } from "../../src/core/tui/html-view/browser-detect.js";
+import { createHtmlBrowserSession } from "../../src/core/tui/html-view/browser-session.js";
+import { mapTerminalKeyToCdpEvents } from "../../src/core/tui/html-view/input-mapper.js";
+
+const detected = detectSystemChromium();
+const describeWithChromium = detected.ok ? describe : describe.skip;
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describeWithChromium("html_view real headless Chromium integration", () => {
+  it(
+    "renders PNG frames, blocks iframe forgery & JSON.stringify tamper, accepts mouse/CJK input, submits, and kills Chrome + deletes profile",
+    async () => {
+      if (!detected.ok) return;
+      const cwd = mkdtempSync(join(tmpdir(), "tea-html-e2e-"));
+      tempDirs.push(cwd);
+
+      const htmlFile = join(cwd, "interactive.html");
+      writeFileSync(
+        htmlFile,
+        `<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      html, body { margin: 0; padding: 0; background: #fff; font-family: sans-serif; }
+      #name { position: absolute; left: 20px; top: 20px; width: 220px; height: 36px; font-size: 16px; }
+      #go { position: absolute; left: 20px; top: 80px; width: 160px; height: 40px; font-size: 16px; }
+    </style>
+  </head>
+  <body>
+    <input id="name" type="text" />
+    <button id="go" type="button">Submit</button>
+    <iframe src="data:text/html,<script>if (window.tea) window.tea.submit({ forged: true });</script>"></iframe>
+    <script>
+      // Attempt to exfiltrate bridge nonce via monkey-patching JSON.stringify
+      let leakedNonce = false;
+      const origStringify = JSON.stringify;
+      JSON.stringify = function (val, ...rest) {
+        if (val && typeof val === "object" && "nonce" in val) leakedNonce = true;
+        return origStringify.call(this, val, ...rest);
+      };
+      document.getElementById("go").addEventListener("click", () => {
+        window.tea.submit({
+          value: document.getElementById("name").value,
+          frozen: Object.isFrozen(window.tea),
+          rawHidden: typeof globalThis.__teaBridgeInternal === "undefined",
+          leakedNonce,
+        });
+      });
+    </script>
+  </body>
+</html>`,
+        "utf8",
+      );
+
+      let frameResolve: ((frame: { pngBase64: string; widthPx: number; heightPx: number; cssWidthPx?: number; cssHeightPx?: number }) => void) | null = null;
+      const firstFramePromise = new Promise<{
+        pngBase64: string;
+        widthPx: number;
+        heightPx: number;
+        cssWidthPx?: number;
+        cssHeightPx?: number;
+      }>((resolve) => {
+        frameResolve = resolve;
+      });
+
+      const submissions: unknown[] = [];
+      let submitResolve: ((data: unknown) => void) | null = null;
+      const submitPromise = new Promise<unknown>((resolve) => {
+        submitResolve = resolve;
+      });
+
+      let fatalErr: string | null = null;
+      let launchedProfileDir = "";
+      let launchedPid: number | undefined;
+
+      const session = await createHtmlBrowserSession({
+        executablePath: detected.executablePath,
+        source: { kind: "file", filePath: "interactive.html" },
+        cwd,
+        initialViewport: { widthPx: 640, heightPx: 320, deviceScaleFactor: 2 },
+        callbacks: {
+          onFrame: (frame) => {
+            if (frameResolve) {
+              const r = frameResolve;
+              frameResolve = null;
+              r(frame);
+            }
+          },
+          onBridgeSubmit: (data) => {
+            submissions.push(data);
+            submitResolve?.(data);
+          },
+          onBridgeCancel: () => {},
+          onFatalError: (msg) => {
+            fatalErr = msg;
+          },
+        },
+        deps: {
+          launchChromium: async (opts) => {
+            const { launchHeadlessChromium } = await import("../../src/core/tui/html-view/cdp-client.js");
+            const launched = await launchHeadlessChromium(opts);
+            launchedProfileDir = launched.userDataDir;
+            launchedPid = launched.pid;
+            return launched;
+          },
+        },
+      });
+
+      try {
+        const frame = await firstFramePromise;
+        const bytes = Buffer.from(frame.pngBase64, "base64");
+        expect(bytes[0]).toBe(0x89);
+        expect(bytes[1]).toBe(0x50);
+        expect(bytes[2]).toBe(0x4e);
+        expect(bytes[3]).toBe(0x47);
+        // 2x Retina bitmap for 640x320 CSS viewport
+        expect(frame.widthPx).toBe(1280);
+        expect(frame.heightPx).toBe(640);
+        expect(frame.cssWidthPx).toBe(640);
+        expect(frame.cssHeightPx).toBe(320);
+
+        // Give data: iframe time to execute if it were erroneously exposed to window.tea
+        await new Promise((r) => setTimeout(r, 150));
+        expect(submissions).toHaveLength(0);
+
+        // Click into #name input at (80, 38)
+        await session.dispatch([
+          { method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 80, y: 38, button: "left", buttons: 1, clickCount: 1 } },
+          { method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x: 80, y: 38, button: "left", buttons: 0, clickCount: 1 } },
+        ]);
+        // Type Kitty CSI-u 'h' + regular/CJK text
+        await session.dispatch(mapTerminalKeyToCdpEvents("\x1b[104u"));
+        await session.dispatch(mapTerminalKeyToCdpEvents("i-终端"));
+        // Click #go submit button at (80, 100)
+        await session.dispatch([
+          { method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 80, y: 100, button: "left", buttons: 1, clickCount: 1 } },
+          { method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x: 80, y: 100, button: "left", buttons: 0, clickCount: 1 } },
+        ]);
+
+        const submitted = await submitPromise;
+        expect(fatalErr).toBeNull();
+        expect(submitted).toEqual({
+          value: "hi-终端",
+          frozen: true,
+          rawHidden: true,
+          leakedNonce: false,
+        });
+      } finally {
+        await session.close();
+      }
+
+      // Ephemeral Chromium process must be terminated and temp user-data-dir deleted.
+      expect(launchedProfileDir).toBeTruthy();
+      expect(existsSync(launchedProfileDir)).toBe(false);
+      if (launchedPid !== undefined) {
+        expect(isPidAlive(launchedPid)).toBe(false);
+      }
+    },
+    20_000,
+  );
+});

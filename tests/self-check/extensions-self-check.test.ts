@@ -278,7 +278,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       { type: "resources_discover", cwd: repo, reason: "startup" } satisfies ResourcesDiscoverEvent,
       ctx,
     );
-    expect((defaultDiscover[0] as { skillPaths: string[] }).skillPaths).toHaveLength(9);
+    expect((defaultDiscover[0] as { skillPaths: string[] }).skillPaths).toHaveLength(10);
 
     // Explicit opt-out of bundled packs yields true zero-mount
     writeFileSync(

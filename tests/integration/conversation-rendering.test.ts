@@ -905,6 +905,7 @@ it("unifies MCP and codemode tools into compact bullet timeline even when base d
   const callableSet = new Set(fullSession.getCallableToolNames());
   for (const name of [
     "ask_user",
+    "html_view",
     "plan_submit",
     "background_task",
     "subagent",

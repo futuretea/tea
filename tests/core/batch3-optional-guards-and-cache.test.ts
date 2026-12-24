@@ -536,6 +536,7 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     expect(mounts.skills.always.map((s) => s.name).sort()).toEqual([
       "debug",
       "feature-ready",
+      "html-view",
       "review-code",
       "tea-config",
       "tea-guard",

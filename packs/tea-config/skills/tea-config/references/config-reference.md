@@ -100,7 +100,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 
 - `plan`: Tea built-in `/plan` extension (`plan_submit`, managed artifacts under `<TEA_HOME>/plans/`, strict `write`/`edit` blocking + cooperative `bash` read-only seatbelt & inline review panel).
 - `goal`: bundled `@narumitw/pi-goal` (`/goal`, config at `<TEA_HOME>/pi-goal.json`).
-- `teaConfig`: bundled `tea-config` skill (lowest mount priority; shadowed by user skills of the same name).
+- `teaConfig`: bundled `tea-config` and `html-view` skills (lowest mount priority; shadowed by user skills of the same name).
 - `teaStack`: vendored `tea-stack` rules/skills + `code-reviewer` agent (defaults to `readonly-shell`).
 - `teaMcp`: bundled `tea-mcp` CLI + `tea-mcp` skill.
 - `teaGuard`: bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate.

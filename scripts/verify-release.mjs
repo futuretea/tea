@@ -12,6 +12,7 @@ const REQUIRED_TARBALL_FILES = [
   "LICENSE",
   "packs/tea-config/skills/tea-config/SKILL.md",
   "packs/tea-config/skills/tea-config/references/config-reference.md",
+  "packs/tea-config/skills/html-view/SKILL.md",
   "packs/tea-stack/rules/AGENTS.md",
   "packs/tea-stack/agents/code-reviewer.md",
   "packs/tea-mcp/skills/tea-mcp/SKILL.md",
