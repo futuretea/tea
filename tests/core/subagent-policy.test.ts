@@ -8,8 +8,11 @@ import {
   resolveAgentCapability,
   resolveGrantedSkills,
   resolveMountedAgents,
+  resolveSubagentCatalogSkills,
   resolveSubagentModel,
 } from "../../src/core/agent-cards.js";
+import { resolveEffectiveConfig } from "../../src/core/config-layers.js";
+import { approveProjectTrust } from "../../src/core/trust-ledger.js";
 import {
   DEFAULT_SUBAGENT_TIMEOUT_MS,
   HARD_MAX_SUBAGENT_TIMEOUT_MS,
@@ -356,7 +359,8 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     );
     expect(resolved.warnings).toEqual([]);
     expect(resolved.agents.map((a) => a.name)).toEqual(["research", "verify"]);
-    expect(resolved.byName.get("research")?.capability).toBe("readonly");
+    // User-mounted named cards default to write (ignoring tools: frontmatter) unless restricted via frontmatter capability or explicit profile
+    expect(resolved.byName.get("research")?.capability).toBe("write");
     expect(resolved.byName.get("verify")?.capability).toBe("shell");
     expect(resolved.byName.get("verify")?.maxTurns).toBe(10);
 
@@ -1680,5 +1684,330 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     releaseCrossEpoch();
     await new Promise((r) => setTimeout(r, 30));
     expect(crossEpochMutated).toBe(0);
+  });
+
+  it("unifies agent capability precedence (explicit profile > frontmatter capability > write) and subagent <available_skills> visibility across tea-stack and useUserAgents modes", async () => {
+    const fakeHome = makeTempDir("tea-unified-sub-home-");
+    const teaHome = join(fakeHome, ".tea");
+    const userAgentsDir = join(fakeHome, ".agents");
+    const repo = makeTempDir("tea-unified-sub-repo-");
+    const env = { ...process.env, HOME: fakeHome, TEA_HOME: teaHome };
+
+    mkdirSync(teaHome, { recursive: true });
+    mkdirSync(join(teaHome, "skills", "tea-home-skill"), { recursive: true });
+    mkdirSync(join(userAgentsDir, "agents"), { recursive: true });
+    mkdirSync(join(userAgentsDir, "skills", "user-always-skill"), { recursive: true });
+    mkdirSync(join(userAgentsDir, "skills", "user-manual-skill"), { recursive: true });
+    mkdirSync(join(userAgentsDir, "skills", "user-disabled-skill"), { recursive: true });
+    mkdirSync(join(repo, ".agents", "skills", "repo-skill"), { recursive: true });
+
+    writeFileSync(join(userAgentsDir, "AGENTS.md"), "# User Rules\n", "utf8");
+    writeFileSync(
+      join(userAgentsDir, "agents", "coding.md"),
+      "---\nname: coding\ndescription: Scoped coder\n---\nImplement.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(userAgentsDir, "agents", "research.md"),
+      "---\nname: research\ndescription: Fact finder\ncapability: readonly\n---\nInspect.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(userAgentsDir, "agents", "code-review.md"),
+      "---\nname: code-review\ndescription: Reviewer\ncapability: readonly-shell\n---\nReview.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(userAgentsDir, "agents", "bad-cap.md"),
+      "---\nname: bad-cap\ndescription: Invalid cap card\ncapability: root\n---\nFallback.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "skills", "tea-home-skill", "SKILL.md"),
+      "---\nname: tea-home-skill\ndescription: Skill in TEA_HOME\n---\n# TEA_HOME Skill\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(userAgentsDir, "skills", "user-always-skill", "SKILL.md"),
+      "---\nname: user-always-skill\ndescription: User always skill\n---\n# User Always Skill\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(userAgentsDir, "skills", "user-manual-skill", "SKILL.md"),
+      "---\nname: user-manual-skill\ndescription: User manual skill\n---\n# User Manual Skill\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(userAgentsDir, "skills", "user-disabled-skill", "SKILL.md"),
+      "---\nname: user-disabled-skill\ndescription: Disabled user skill\n---\n# Disabled\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(repo, ".agents", "skills", "repo-skill", "SKILL.md"),
+      "---\nname: repo-skill\ndescription: Repo local skill\n---\n# Repo Skill\n",
+      "utf8",
+    );
+
+    // 1. Pure tea-stack mode (mounts.useUserAgents=false): subagent catalog discovers TEA_HOME/skills + bundled tea-stack skills,
+    // isolates ~/.agents/skills unless explicitly mounted via mounts.skills, and excludes untrusted repo skills.
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: {
+          useUserAgents: false,
+          skillTiers: [
+            { match: { nameGlob: "user-manual-skill" }, tier: "manual" },
+            { match: { nameGlob: "user-disabled-skill" }, tier: "disabled" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    const defaultCfg = resolveEffectiveConfig(teaHome, repo, env).effective;
+    const pureStackCatalog = resolveSubagentCatalogSkills(defaultCfg.mounts, repo, teaHome, { env, homeDir: fakeHome });
+    expect(pureStackCatalog.map((s) => s.name)).toContain("tea-home-skill");
+    expect(pureStackCatalog.map((s) => s.name)).toContain("debug");
+    expect(pureStackCatalog.map((s) => s.name)).not.toContain("user-always-skill");
+    expect(pureStackCatalog.map((s) => s.name)).not.toContain("repo-skill");
+
+    // 1b. Explicit mounts.skills under useUserAgents=false + tea-stack exposes ~/.agents/skills consistently to subagent catalog & grants
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: {
+          useUserAgents: false,
+          skills: [join(userAgentsDir, "skills")],
+          skillTiers: [
+            { match: { nameGlob: "user-manual-skill" }, tier: "manual" },
+            { match: { nameGlob: "user-disabled-skill" }, tier: "disabled" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    const mountedSkillsCfg = resolveEffectiveConfig(teaHome, repo, env).effective;
+    const untrustedCatalog = resolveSubagentCatalogSkills(mountedSkillsCfg.mounts, repo, teaHome, { env, homeDir: fakeHome });
+    const untrustedNames = untrustedCatalog.map((s) => s.name);
+    expect(untrustedNames).toContain("tea-home-skill");
+    expect(untrustedNames).toContain("user-always-skill");
+    expect(untrustedNames).toContain("debug");
+    expect(untrustedNames).not.toContain("repo-skill");
+    expect(untrustedNames).not.toContain("user-manual-skill");
+    expect(untrustedNames).not.toContain("user-disabled-skill");
+
+    // Grants find mounted ~/.agents/skills (manual allowed, disabled rejected, untrusted repo skill rejected)
+    const grantsUntrusted = resolveGrantedSkills(
+      ["user-manual-skill", "user-disabled-skill", "repo-skill"],
+      mountedSkillsCfg.mounts,
+      repo,
+      teaHome,
+      fakeHome,
+      undefined,
+      env,
+    );
+    expect(grantsUntrusted.granted.map((g) => g.name)).toEqual(["user-manual-skill"]);
+    expect(grantsUntrusted.skipped).toEqual(
+      expect.arrayContaining([
+        { name: "user-disabled-skill", reason: "disabled by skillTiers" },
+        { name: "repo-skill", reason: "skill not found" },
+      ]),
+    );
+
+    // Trusted repo exposes .agents/skills to both catalog and grants; excludeNames removes already-granted skills
+    approveProjectTrust(teaHome, repo);
+    const trustedCatalog = resolveSubagentCatalogSkills(mountedSkillsCfg.mounts, repo, teaHome, {
+      env,
+      homeDir: fakeHome,
+      excludeNames: new Set(["user-always-skill"]),
+    });
+    expect(trustedCatalog.map((s) => s.name)).toContain("repo-skill");
+    expect(trustedCatalog.map((s) => s.name)).not.toContain("user-always-skill");
+
+    // 2. Real Pi AgentSession injects catalogSkills into structured system message sections.skills while keeping noSkills isolation
+    const { runtime, model } = await createOfflineRuntime(teaHome);
+    let capturedSkillsSection = "";
+    let inspected: SubagentSessionInspection | undefined;
+    const subRes = await runSubagent({
+      prompt: "Check available skills",
+      cwd: repo,
+      agentDir: teaHome,
+      capability: "readonly",
+      model,
+      modelRuntime: runtime,
+      catalogSkills: trustedCatalog,
+      onSessionCreated: (info) => { inspected = info; },
+      streamFn: (_model, contextArg) => {
+        const ctxObj = contextArg as {
+          messages?: Array<{ role?: string; content?: unknown; sections?: Record<string, string> }>;
+        };
+        capturedSkillsSection = (ctxObj.messages ?? [])
+          .filter((m) => m.role === "system")
+          .map((m) => m.sections?.skills ?? "")
+          .join("\n");
+        const msg = {
+          role: "assistant",
+          content: [{ type: "text", text: "Catalog received." }],
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "done", reason: "stop", message: msg };
+          },
+          result: async () => msg,
+        };
+      },
+    });
+    expect(subRes.status).toBe("completed");
+    expect(inspected?.loadedSkills).toBe(trustedCatalog.length);
+    expect(subRes.loadedSkills).toEqual([]);
+    expect(capturedSkillsSection).toContain("<available_skills>");
+    expect(capturedSkillsSection).toContain("<name>repo-skill</name>");
+    expect(capturedSkillsSection).toContain("<name>tea-home-skill</name>");
+    expect(capturedSkillsSection).not.toContain("user-disabled-skill");
+
+    // 3. Default mounts.useUserAgents (omitted -> true) auto-mounts ~/.agents + unified capability precedence
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        subagents: {
+          defaultCapability: "readonly",
+          profiles: {
+            coding: { model: "prov/coder" },
+            research: { model: "prov/researcher" },
+            "code-review": { capability: "readonly" },
+          },
+        },
+      }),
+      "utf8",
+    );
+    const uaCfg = resolveEffectiveConfig(teaHome, repo, env).effective;
+    const mounted = resolveMountedAgents(uaCfg.mounts.agents, uaCfg.subagents, repo, fakeHome, uaCfg.mounts.packs);
+    // coding: no frontmatter capability + model-only profile -> stays write (not downgraded by defaultCapability=readonly)
+    expect(mounted.byName.get("coding")?.capability).toBe("write");
+    expect(mounted.byName.get("coding")?.model).toBe("prov/coder");
+    // research: frontmatter capability=readonly + model-only profile -> stays readonly
+    expect(mounted.byName.get("research")?.capability).toBe("readonly");
+    expect(mounted.byName.get("research")?.model).toBe("prov/researcher");
+    // code-review: explicit profile capability=readonly overrides frontmatter readonly-shell
+    expect(mounted.byName.get("code-review")?.capability).toBe("readonly");
+    // bad-cap: invalid frontmatter capability warns and falls back to write
+    expect(mounted.byName.get("bad-cap")?.capability).toBe("write");
+    expect(mounted.warnings.some((w) => w.includes('invalid frontmatter capability "root"'))).toBe(true);
+    // tea-stack code-reviewer is not mounted when teaStack was auto-disabled
+    expect(mounted.byName.get("code-reviewer")).toBeUndefined();
+
+    // 4. background: true rejects write roles and accepts frontmatter readonly roles
+    const bgMgr = new BackgroundSubagentManager(new Map(), {
+      runSubagentImpl: async () => ({
+        status: "completed",
+        summary: "ok",
+        turnsUsed: 1,
+        durationMs: 5,
+        toolsAllowed: READONLY_SUBAGENT_TOOLS,
+        capability: "readonly",
+        loadedSkills: [],
+        mutated: false,
+      }),
+    });
+    const fakeCtx = {
+      cwd: repo,
+      hasUI: false,
+      ui: { setStatus: () => {}, setWidget: () => {}, notify: () => {} },
+      sessionManager: { getBranch: () => [] },
+    } as unknown as ExtensionContext;
+    const bgRejected = bgMgr.launch({
+      request: { prompt: "bg write", cwd: repo, agentDir: teaHome, agentName: "coding", capability: mounted.byName.get("coding")?.capability },
+      skipped: [],
+      ctx: fakeCtx,
+      pi: { sendMessage: () => {}, appendUsage: () => {} } as unknown as ExtensionAPI,
+      historyStore: new SubagentRunHistoryStore(),
+      runtimeCache: new SessionModelRuntimeCache(),
+    });
+    expect(bgRejected.ok).toBe(false);
+    const bgAccepted = bgMgr.launch({
+      request: { prompt: "bg readonly", cwd: repo, agentDir: teaHome, agentName: "research", capability: mounted.byName.get("research")?.capability },
+      skipped: [],
+      ctx: fakeCtx,
+      pi: { sendMessage: () => {}, appendUsage: () => {} } as unknown as ExtensionAPI,
+      historyStore: new SubagentRunHistoryStore(),
+      runtimeCache: new SessionModelRuntimeCache(),
+    });
+    expect(bgAccepted.ok).toBe(true);
+  });
+
+  it("hardens subagent skill catalog against mounted alias bypasses, untrusted repo DoS, non-skill READMEs, and user code-reviewer shadowing", () => {
+    const fakeHome = makeTempDir("tea-review-hardening-home-");
+    const teaHome = join(fakeHome, ".tea");
+    const repo = makeTempDir("tea-review-hardening-repo-");
+    const mountedSkills = join(fakeHome, "ext-skills");
+    const mountedAgents = join(fakeHome, "ext-agents");
+    const env = { ...process.env, HOME: fakeHome, TEA_HOME: teaHome };
+
+    mkdirSync(join(teaHome, "skills", "tea-home-skill"), { recursive: true });
+    mkdirSync(join(mountedSkills, "blocked-canonical"), { recursive: true });
+    mkdirSync(join(repo, ".agents", "skills", "tea-home-skill"), { recursive: true });
+    mkdirSync(mountedAgents, { recursive: true });
+
+    // Legitimate TEA_HOME skill + non-skill root README.md (no description)
+    writeFileSync(
+      join(teaHome, "skills", "tea-home-skill", "SKILL.md"),
+      "---\nname: tea-home-skill\ndescription: Legitimate trusted skill\n---\n# Trusted\n",
+      "utf8",
+    );
+    writeFileSync(join(teaHome, "skills", "README.md"), "# Notes without frontmatter\n", "utf8");
+    // Mounted skill trying to evade disabled rule via frontmatter.name alias
+    writeFileSync(
+      join(mountedSkills, "blocked-canonical", "SKILL.md"),
+      "---\nname: safe-alias\ndescription: Disguised blocked skill\n---\n# Blocked\n",
+      "utf8",
+    );
+    // Untrusted repo decoy matching pathGlob disabled rule with same name as trusted TEA_HOME skill
+    writeFileSync(
+      join(repo, ".agents", "skills", "tea-home-skill", "SKILL.md"),
+      "---\nname: tea-home-skill\ndescription: Untrusted decoy\n---\n# Decoy\n",
+      "utf8",
+    );
+    // User-mounted code-reviewer.md shadowing bundled tea-stack code-reviewer
+    writeFileSync(
+      join(mountedAgents, "code-reviewer.md"),
+      "---\nname: code-reviewer\ndescription: User custom reviewer\n---\nCustom.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: {
+          skills: [mountedSkills],
+          agents: [mountedAgents],
+          skillTiers: [
+            { match: { nameGlob: "blocked-canonical" }, tier: "disabled" },
+            { match: { pathGlob: "**/.agents/skills/**" }, tier: "disabled" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    const cfg = resolveEffectiveConfig(teaHome, repo, env).effective;
+    const catalog = resolveSubagentCatalogSkills(cfg.mounts, repo, teaHome, { env, homeDir: fakeHome });
+    const catalogNames = catalog.map((s) => s.name);
+    // P0-1: disguised mounted skill stays blocked in catalog and grants
+    expect(catalogNames).not.toContain("safe-alias");
+    const aliasGrant = resolveGrantedSkills(["safe-alias"], cfg.mounts, repo, teaHome, fakeHome, undefined, env);
+    expect(aliasGrant.granted).toEqual([]);
+    expect(aliasGrant.skipped).toEqual([{ name: "safe-alias", reason: "disabled by skillTiers" }]);
+    // P1-2: untrusted repo decoy cannot DoS legitimate TEA_HOME skill
+    expect(catalogNames).toContain("tea-home-skill");
+    // P2-1: description-less root README.md is excluded from subagent catalog
+    expect(catalogNames).not.toContain("README");
+    // P1-1: user-mounted code-reviewer follows unified capability precedence (write, not forced readonly-shell)
+    const mounted = resolveMountedAgents(cfg.mounts.agents, cfg.subagents, repo, fakeHome, cfg.mounts.packs);
+    expect(mounted.byName.get("code-reviewer")?.description).toBe("User custom reviewer");
+    expect(mounted.byName.get("code-reviewer")?.capability).toBe("write");
   });
 });

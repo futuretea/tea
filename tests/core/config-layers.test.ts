@@ -786,4 +786,120 @@ describe("config-layers", () => {
     expect(okParsed.defaultModel).toBe("gpt-5");
     expect(okParsed.radiusIntroShown).toBe(true);
   });
+
+  it("defaults mounts.useUserAgents=true to prefer ~/.agents when rules/agents exist, falls back cleanly otherwise, supports opt-out false, and rejects Layer 4 tampering", async () => {
+    const emptyHome = makeTempDir("tea-ua-empty-home-");
+    const emptyTeaHome = join(emptyHome, ".tea");
+    const repo = makeTempDir("tea-use-user-agents-repo-");
+    mkdirSync(emptyTeaHome, { recursive: true });
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+
+    // 1. No ~/.agents directory: silently falls back to bundled tea-stack with zero warnings
+    const noUaEnv = { ...process.env, HOME: emptyHome, TEA_HOME: emptyTeaHome };
+    const fallbackCfg = resolveEffectiveConfig(emptyTeaHome, repo, noUaEnv);
+    expect(fallbackCfg.effective.mounts.useUserAgents).toBe(true);
+    expect(fallbackCfg.effective.bundledExtensions.teaStack).toBe(true);
+    expect(fallbackCfg.warnings).toEqual([]);
+
+    // 2. ~/.agents with only skills/ (no AGENTS.md, rules/*.md, or agents/*.md): keeps tea-stack active
+    const skillsOnlyHome = makeTempDir("tea-ua-skills-only-home-");
+    const skillsOnlyTeaHome = join(skillsOnlyHome, ".tea");
+    mkdirSync(skillsOnlyTeaHome, { recursive: true });
+    mkdirSync(join(skillsOnlyHome, ".agents", "skills", "custom-skill"), { recursive: true });
+    writeFileSync(
+      join(skillsOnlyHome, ".agents", "skills", "custom-skill", "SKILL.md"),
+      "---\nname: custom-skill\ndescription: Personal skill\n---\nSkill body.\n",
+      "utf8",
+    );
+    const skillsOnlyCfg = resolveEffectiveConfig(skillsOnlyTeaHome, repo, {
+      ...process.env,
+      HOME: skillsOnlyHome,
+      TEA_HOME: skillsOnlyTeaHome,
+    });
+    expect(skillsOnlyCfg.effective.bundledExtensions.teaStack).toBe(true);
+    expect(skillsOnlyCfg.effective.mounts.packs).not.toContain(join(skillsOnlyHome, ".agents"));
+
+    // 3. ~/.agents with AGENTS.md + agents/ + skills/: automatically mounts ~/.agents and disables tea-stack by default,
+    //    cleans stale settings.json exclude pattern, preserves non-teaStack bundled extensions, and rejects Layer 4 overrides.
+    const fakeHome = makeTempDir("tea-use-user-agents-home-");
+    const teaHome = join(fakeHome, ".tea");
+    const userAgentsDir = join(fakeHome, ".agents");
+    mkdirSync(teaHome, { recursive: true });
+    mkdirSync(join(userAgentsDir, "agents"), { recursive: true });
+    mkdirSync(join(userAgentsDir, "skills", "custom-skill"), { recursive: true });
+
+    writeFileSync(join(userAgentsDir, "AGENTS.md"), "# Personal Global Rules\n", "utf8");
+    writeFileSync(
+      join(userAgentsDir, "agents", "coding.md"),
+      "---\nname: coding\ndescription: Scoped coder\n---\nEdit scoped files.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(userAgentsDir, "skills", "custom-skill", "SKILL.md"),
+      "---\nname: custom-skill\ndescription: Personal skill\n---\nSkill body.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "settings.json"),
+      JSON.stringify({ skills: ["!**/.agents/skills/**"] }),
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        subagents: {
+          defaultCapability: "readonly",
+          profiles: { coding: { model: "prov/coder-fast" } },
+        },
+      }),
+      "utf8",
+    );
+    // Layer 4 cannot disable or modify mounts.useUserAgents
+    writeFileSync(join(repo, ".tea", "config.json"), JSON.stringify({ mounts: { useUserAgents: false } }), "utf8");
+
+    const env = { ...process.env, HOME: fakeHome, TEA_HOME: teaHome };
+    const resolved = resolveEffectiveConfig(teaHome, repo, env);
+    expect(resolved.effective.mounts.useUserAgents).toBe(true);
+    expect(resolved.effective.mounts.packs).toContain(userAgentsDir);
+    expect(resolved.effective.bundledExtensions.teaStack).toBe(false);
+    expect(resolved.effective.bundledExtensions.teaMcp).toBe(true);
+    expect(resolved.effective.bundledExtensions.teaGuard).toBe(true);
+    expect(resolved.effective.bundledExtensions.teaWorkflow).toBe(true);
+    expect(resolved.effective.bundledExtensions.teaConfig).toBe(true);
+    expect(resolved.effective.bundledExtensions.plan).toBe(true);
+    expect(resolved.effective.bundledExtensions.goal).toBe(true);
+    expect(resolved.warnings.some((w) => w.includes('disallowed project config top-level key "mounts"'))).toBe(true);
+    // Model-only profile marks non-enumerable capabilityExplicit=false while preserving clean JSON shape
+    expect(resolved.effective.subagents.profiles.coding?.capabilityExplicit).toBe(false);
+    expect(resolved.effective.subagents.profiles.coding).toEqual({ capability: "readonly", model: "prov/coder-fast" });
+
+    const synced = await syncGlobalPiSettings(teaHome, env);
+    expect(synced.warnings).toEqual([]);
+    const syncedSettings = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as { skills?: string[] };
+    expect(syncedSettings.skills).toBeUndefined();
+
+    // 4. Explicit bundledExtensions.teaStack: true in Layer 3 keeps tea-stack alongside ~/.agents
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({ bundledExtensions: { teaStack: true } }),
+      "utf8",
+    );
+    const explicitStack = resolveEffectiveConfig(teaHome, repo, env);
+    expect(explicitStack.effective.bundledExtensions.teaStack).toBe(true);
+    expect(explicitStack.effective.mounts.packs).toContain(userAgentsDir);
+
+    // 5. Explicit mounts.useUserAgents: false opts into pure tea-stack and isolates ~/.agents/skills/* in settings.json
+    writeFileSync(
+      join(teaHome, "tea.local.json"),
+      JSON.stringify({ mounts: { useUserAgents: false } }),
+      "utf8",
+    );
+    const optedOut = resolveEffectiveConfig(teaHome, repo, env);
+    expect(optedOut.effective.mounts.useUserAgents).toBe(false);
+    expect(optedOut.effective.mounts.packs).not.toContain(userAgentsDir);
+    expect(optedOut.effective.bundledExtensions.teaStack).toBe(true);
+    await syncGlobalPiSettings(teaHome, env);
+    const isolatedSettings = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as { skills?: string[] };
+    expect(isolatedSettings.skills).toEqual(["!**/.agents/skills/**"]);
+  });
 });

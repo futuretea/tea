@@ -8,7 +8,7 @@ import {
   type MountsConfig,
   type SkillTier,
   type SkillTierRule,
-} from "./config-layers.js";
+} from "./config-schema.js";
 
 export interface MountedRule {
   path: string;
@@ -254,29 +254,51 @@ function isExistingDir(targetPath: string): boolean {
   }
 }
 
-function collectPackRuleFiles(rulesDir: string): string[] {
-  if (!isExistingDir(rulesDir)) return [];
+function isExistingFileOrSymlinkFile(targetPath: string): boolean {
+  try {
+    return statSync(targetPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function collectPackRuleFiles(realPack: string): string[] {
+  const files: string[] = [];
+  const seenRealPaths = new Set<string>();
+  const addRuleFile = (candidate: string): void => {
+    let real: string;
+    try {
+      real = realpathSync(candidate);
+    } catch {
+      real = candidate;
+    }
+    if (seenRealPaths.has(real)) return;
+    seenRealPaths.add(real);
+    files.push(candidate);
+  };
+
+  const rootAgentsMd = join(realPack, "AGENTS.md");
+  if (isExistingFileOrSymlinkFile(rootAgentsMd)) {
+    addRuleFile(rootAgentsMd);
+  }
+
+  const rulesDir = join(realPack, "rules");
+  if (!isExistingDir(rulesDir)) return files;
   let entries;
   try {
     entries = readdirSync(rulesDir, { withFileTypes: true });
   } catch {
-    return [];
+    return files;
   }
-  const files: string[] = [];
+  const dirFiles: string[] = [];
   for (const entry of entries) {
     if (entry.name.startsWith(".") || !entry.name.endsWith(".md")) continue;
     const candidate = join(rulesDir, entry.name);
-    let isFile = entry.isFile();
-    if (!isFile && entry.isSymbolicLink()) {
-      try {
-        isFile = statSync(candidate).isFile();
-      } catch {
-        isFile = false;
-      }
-    }
-    if (isFile) files.push(candidate);
+    const isFile = entry.isFile() || (entry.isSymbolicLink() && isExistingFileOrSymlinkFile(candidate));
+    if (isFile) dirFiles.push(candidate);
   }
-  files.sort();
+  dirFiles.sort();
+  for (const file of dirFiles) addRuleFile(file);
   return files;
 }
 
@@ -290,7 +312,7 @@ interface PackInspection {
 }
 
 function inspectPackDir(realPack: string): PackInspection | null {
-  const rules = collectPackRuleFiles(join(realPack, "rules"));
+  const rules = collectPackRuleFiles(realPack);
   const skillsDir = isExistingDir(join(realPack, "skills")) ? join(realPack, "skills") : undefined;
   const agentsDir = isExistingDir(join(realPack, "agents")) ? join(realPack, "agents") : undefined;
   const promptsDir = isExistingDir(join(realPack, "prompts")) ? join(realPack, "prompts") : undefined;
@@ -340,7 +362,9 @@ export function expandMountPacks(
 
     const inspected = inspectPackDir(realPack);
     if (!inspected) {
-      warnings.push(`Mounted pack directory contains no rules/*.md, skills/, agents/, prompts/, themes/, or workflows/: ${resolved}`);
+      warnings.push(
+        `Mounted pack directory contains no rules/*.md, AGENTS.md, skills/, agents/, prompts/, themes/, or workflows/: ${resolved}`,
+      );
       continue;
     }
     packsCount += 1;
@@ -380,6 +404,34 @@ function loadMountedRules(rulePaths: readonly string[], cwd: string, homeDir: st
   return rules;
 }
 
+function evaluateMountedSkillTier(
+  names: readonly string[],
+  realPath: string,
+  frontmatter: Record<string, unknown>,
+  skillTiers: SkillTierRule[],
+  nameLists: Map<string, Set<string>>,
+): SkillTier {
+  let sawManual = false;
+  for (const candidateName of names) {
+    const tier = evaluateSkillTier({ name: candidateName, filePath: realPath, frontmatter }, skillTiers, nameLists);
+    if (tier === "disabled") return "disabled";
+    if (tier === "manual") sawManual = true;
+  }
+  return sawManual ? "manual" : "always";
+}
+
+function collectMountedSkillCandidates(resolvedRoot: string, visitedDirs: Set<string>, warnings: string[]): string[] {
+  const candidateFiles: string[] = [];
+  try {
+    const st = statSync(resolvedRoot);
+    if (st.isFile() && resolvedRoot.endsWith(".md")) candidateFiles.push(resolvedRoot);
+    else if (st.isDirectory()) collectSkillFiles(resolvedRoot, candidateFiles, visitedDirs);
+  } catch (err) {
+    warnings.push(`Failed to inspect mounted skills path ${resolvedRoot}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return candidateFiles;
+}
+
 function loadMountedSkillsFromRoot(
   rawSkillRoot: string,
   cwd: string,
@@ -396,35 +448,20 @@ function loadMountedSkillsFromRoot(
     warnings.push(`Mounted skills path not found: ${resolvedRoot}`);
     return;
   }
-  const candidateFiles: string[] = [];
-  try {
-    const st = statSync(resolvedRoot);
-    if (st.isFile() && resolvedRoot.endsWith(".md")) {
-      candidateFiles.push(resolvedRoot);
-    } else if (st.isDirectory()) {
-      collectSkillFiles(resolvedRoot, candidateFiles, visitedDirs);
-    }
-  } catch (err) {
-    warnings.push(`Failed to inspect mounted skills path ${resolvedRoot}: ${err instanceof Error ? err.message : String(err)}`);
-    return;
-  }
-
-  for (const filePath of candidateFiles) {
+  for (const filePath of collectMountedSkillCandidates(resolvedRoot, visitedDirs, warnings)) {
     try {
       const realPath = realpathSync(filePath);
       if (seen.realPaths.has(realPath)) continue;
       seen.realPaths.add(realPath);
-      const rawText = readFileSync(realPath, "utf8");
-      const parsed = parseFrontmatter<Record<string, unknown>>(rawText);
+      const parsed = parseFrontmatter<Record<string, unknown>>(readFileSync(realPath, "utf8"));
       const frontmatter = parsed.frontmatter ?? {};
       const baseDir = dirname(realPath);
-      const name =
-        typeof frontmatter.name === "string" && frontmatter.name.trim().length > 0
-          ? frontmatter.name.trim()
-          : basename(baseDir);
+      const fmName = typeof frontmatter.name === "string" && frontmatter.name.trim() ? frontmatter.name.trim() : undefined;
+      const name = fmName ?? basename(baseDir);
       if (seen.names.has(name)) continue;
       seen.names.add(name);
-      const tier = evaluateSkillTier({ name, filePath: realPath, frontmatter }, skillTiers, nameLists);
+      const candidateNames = [...new Set([name, inferCanonicalSkillName(realPath), inferCanonicalSkillName(filePath)].filter(Boolean))];
+      const tier = evaluateMountedSkillTier(candidateNames, realPath, frontmatter, skillTiers, nameLists);
       skills[tier].push({ name, filePath: realPath, baseDir, frontmatter, tier });
     } catch (err) {
       warnings.push(`Failed to parse mounted skill ${filePath}: ${err instanceof Error ? err.message : String(err)}`);

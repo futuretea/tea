@@ -8,6 +8,8 @@ export const VALID_SUBAGENT_EFFORTS = ["off", "minimal", "low", "medium", "high"
 
 export interface SubagentProfileConfig {
   capability: SubagentCapability;
+  /** Non-enumerable marker set to false when capability was backfilled rather than explicitly configured. */
+  capabilityExplicit?: boolean;
   model?: string;
   effort?: SubagentEffort;
   maxTurns?: number;
@@ -44,7 +46,7 @@ export interface MountsConfig {
   packs?: string[];
   skillTiers: SkillTierRule[];
   skillBudget?: Partial<SkillBudgetConfig>;
-  ignoreUserAgentsSkills?: boolean;
+  useUserAgents?: boolean;
 }
 
 export interface MountsAppendConfig {

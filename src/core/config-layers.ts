@@ -4,26 +4,23 @@ import { join, resolve } from "node:path";
 import {
   type ConfigResolveResult, DEFAULT_SKILL_BUDGET, type GateConfig, type GateTrigger,
   type MountsConfig, NON_EXECUTABLE_PI_KEYS, type ProtectedPathRule, type SkillBudgetConfig,
-  type SkillTierRule, type SourceLayer, type SubagentCapability, type SubagentEffort,
-  type SubagentProfileConfig, type SubagentsConfig, type SyncPiSettingsResult,
-  type TeaEffectiveConfig, VALID_SUBAGENT_EFFORTS,
+  type SkillTierRule, type SourceLayer, type SyncPiSettingsResult, type TeaEffectiveConfig,
 } from "./config-schema.js";
 import { mergeAutoUpdateConfig } from "./config/auto-update.js";
 import { applyBundledPacks, mergeBundledExtensions } from "./config/bundled-packs.js";
+import { applyUserAgentsMount } from "./config/user-agents.js";
 import { mergeDisplayLayer } from "./config/display-config.js";
 import { mergeModelsConfig } from "./config/model-groups.js";
 import { syncPiSettingsFile } from "./config/pi-settings-sync.js";
 import { mergePromptSuggestionConfig } from "./config/prompt-suggestion-config.js";
 import { createEmptyRoutingConfig, mergeRoutingConfig } from "./config/routing/config.js";
+import { mergeSubagents } from "./config/subagent-config.js";
 
 export * from "./config-schema.js";
 
 const NON_EXECUTABLE_PI_KEY_SET = new Set<string>(NON_EXECUTABLE_PI_KEYS);
 const PROJECT_ALLOWED_TOP_LEVEL_KEYS = new Set<string>(["gates", "protectedPaths"]);
 const VALID_TRIGGERS = new Set<GateTrigger>(["before_settle", "pre_commit", "manual"]);
-const VALID_SUBAGENT_CAPABILITIES = new Set<SubagentCapability>(["readonly", "readonly-shell", "shell", "write"]);
-const VALID_SUBAGENT_EFFORT_SET = new Set<SubagentEffort>(VALID_SUBAGENT_EFFORTS);
-const SAFE_PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 const DEFAULT_TEA_GUARD_GATE: GateConfig = {
   id: "tea-guard",
@@ -183,8 +180,8 @@ function mergeMounts(target: MountsConfig, raw: unknown): void {
   if (isRecord(raw.skillBudget)) {
     target.skillBudget = mergeSkillBudget(target.skillBudget, raw.skillBudget);
   }
-  if (typeof raw.ignoreUserAgentsSkills === "boolean") {
-    target.ignoreUserAgentsSkills = raw.ignoreUserAgentsSkills;
+  if (typeof raw.useUserAgents === "boolean") {
+    target.useUserAgents = raw.useUserAgents;
   }
 }
 
@@ -192,99 +189,6 @@ function parsePositiveInt(raw: unknown, min: number): number | undefined {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
   const floored = Math.floor(raw);
   return floored >= min ? floored : undefined;
-}
-
-function parseSubagentEffort(raw: unknown, fieldPath: string, warnings: string[]): SubagentEffort | undefined {
-  if (raw === undefined) return undefined;
-  if (typeof raw === "string" && VALID_SUBAGENT_EFFORT_SET.has(raw as SubagentEffort)) {
-    return raw as SubagentEffort;
-  }
-  warnings.push(`Ignoring invalid effort "${String(raw)}" on ${fieldPath}`);
-  return undefined;
-}
-
-function applySubagentProfileFields(
-  name: string,
-  entry: Record<string, unknown>,
-  profile: SubagentProfileConfig,
-  warnings: string[],
-): boolean {
-  let hasValid = false;
-  const model = typeof entry.model === "string" ? entry.model.trim() : "";
-  if (model) { profile.model = model; hasValid = true; }
-  const effort = parseSubagentEffort(entry.effort ?? entry.thinkingLevel, `subagents.profiles.${name}`, warnings);
-  if (effort) { profile.effort = effort; hasValid = true; }
-  const maxTurns = parsePositiveInt(entry.maxTurns, 1);
-  if (maxTurns !== undefined) { profile.maxTurns = maxTurns; hasValid = true; }
-  const timeoutMs = parsePositiveInt(entry.timeoutMs, 50);
-  if (timeoutMs !== undefined) { profile.timeoutMs = timeoutMs; hasValid = true; }
-  if (Array.isArray(entry.skills)) { profile.skills = normalizeStringArray(entry.skills); hasValid = true; }
-  return hasValid;
-}
-
-function normalizeSubagentProfile(
-  name: string,
-  entry: unknown,
-  existing: SubagentProfileConfig | undefined,
-  defaultCapability: SubagentCapability,
-  warnings: string[],
-): SubagentProfileConfig | null {
-  if (typeof entry === "string") {
-    return VALID_SUBAGENT_CAPABILITIES.has(entry as SubagentCapability)
-      ? { ...existing, capability: entry as SubagentCapability }
-      : null;
-  }
-  if (!isRecord(entry)) return null;
-
-  let capability = existing?.capability ?? defaultCapability;
-  let hasValidField = false;
-
-  if (entry.capability !== undefined) {
-    if (typeof entry.capability !== "string" || !VALID_SUBAGENT_CAPABILITIES.has(entry.capability as SubagentCapability)) {
-      warnings.push(`Ignoring subagents.profiles.${name}: invalid capability "${String(entry.capability)}"`);
-      return null;
-    }
-    capability = entry.capability as SubagentCapability;
-    hasValidField = true;
-  }
-
-  const profile: SubagentProfileConfig = { ...existing, capability };
-  if (applySubagentProfileFields(name, entry, profile, warnings)) hasValidField = true;
-  return hasValidField ? profile : null;
-}
-
-function hasExplicitProfileCapability(entry: unknown): boolean {
-  return typeof entry === "string" || (isRecord(entry) && entry.capability !== undefined);
-}
-
-function mergeSubagents(
-  target: SubagentsConfig,
-  raw: unknown,
-  warnings: string[],
-  explicitCapabilityProfiles: Set<string>,
-): void {
-  if (!isRecord(raw)) return;
-  if (typeof raw.defaultCapability === "string" && VALID_SUBAGENT_CAPABILITIES.has(raw.defaultCapability as SubagentCapability)) {
-    target.defaultCapability = raw.defaultCapability as SubagentCapability;
-  }
-  if (typeof raw.defaultModel === "string") {
-    const trimmed = raw.defaultModel.trim();
-    if (trimmed) target.defaultModel = trimmed;
-  }
-  const defaultEffort = parseSubagentEffort(raw.defaultEffort ?? raw.defaultThinkingLevel, "subagents.defaultEffort", warnings);
-  if (defaultEffort) {
-    target.defaultEffort = defaultEffort;
-  }
-  if (!isRecord(raw.profiles)) return;
-  for (const [name, entry] of Object.entries(raw.profiles)) {
-    if (!SAFE_PROFILE_NAME_RE.test(name) || name.includes("..")) continue;
-    const existing = Object.hasOwn(target.profiles, name) ? target.profiles[name] : undefined;
-    const normalized = normalizeSubagentProfile(name, entry, existing, target.defaultCapability, warnings);
-    if (normalized) {
-      target.profiles[name] = normalized;
-      if (hasExplicitProfileCapability(entry)) explicitCapabilityProfiles.add(name);
-    }
-  }
 }
 
 function parseRunawayGuard(
@@ -401,8 +305,16 @@ function mergeGlobalLayer(
   errors: string[],
   explicitCapabilityProfiles: Set<string>,
   thinkingSyncState: { explicitHide?: boolean },
+  teaStackState: { explicit?: boolean },
+  useUserAgentsState: { explicit?: boolean },
 ): void {
   mergeGlobalPiSettings(effective.piSettings, raw.piSettings, warnings, layer);
+  if (isRecord(raw.bundledExtensions) && typeof raw.bundledExtensions.teaStack === "boolean") {
+    teaStackState.explicit = true;
+  }
+  if (isRecord(raw.mounts) && typeof raw.mounts.useUserAgents === "boolean") {
+    useUserAgentsState.explicit = true;
+  }
   mergeBundledExtensions(effective.bundledExtensions, raw.bundledExtensions);
   mergeDisplayLayer(effective.display, raw, thinkingSyncState);
   mergePromptSuggestionConfig(effective.promptSuggestion, raw.promptSuggestion);
@@ -528,6 +440,8 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
   const errors: string[] = [];
   const explicitCapabilityProfiles = new Set<string>();
   const thinkingSyncState: { explicitHide?: boolean } = {};
+  const teaStackState: { explicit?: boolean } = {};
+  const useUserAgentsState: { explicit?: boolean } = {};
   const effective: TeaEffectiveConfig = {
     teaHome,
     piSettings: {},
@@ -537,7 +451,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     autoUpdate: { enabled: true },
     models: { groups: [] },
     routing: createEmptyRoutingConfig(),
-    mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET } },
+    mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET }, useUserAgents: true },
     guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [] },
     subagents: { defaultCapability: "readonly", profiles: {} },
     gates: [{ ...DEFAULT_TEA_GUARD_GATE, command: [...DEFAULT_TEA_GUARD_GATE.command], triggers: [...DEFAULT_TEA_GUARD_GATE.triggers] }],
@@ -547,16 +461,23 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
   const sharedRaw = readOptionalJson(sharedPath, warnings, errors);
   if (sharedRaw) {
     sources.push(sharedPath);
-    mergeGlobalLayer(effective, sharedRaw, "shared", warnings, errors, explicitCapabilityProfiles, thinkingSyncState);
+    mergeGlobalLayer(effective, sharedRaw, "shared", warnings, errors, explicitCapabilityProfiles, thinkingSyncState, teaStackState, useUserAgentsState);
   }
 
   const localPath = resolveLocalConfigPath(teaHome);
   const localRaw = readOptionalJson(localPath, warnings, errors);
   if (localRaw) {
     sources.push(localPath);
-    mergeGlobalLayer(effective, localRaw, "local", warnings, errors, explicitCapabilityProfiles, thinkingSyncState);
+    mergeGlobalLayer(effective, localRaw, "local", warnings, errors, explicitCapabilityProfiles, thinkingSyncState, teaStackState, useUserAgentsState);
   }
 
+  applyUserAgentsMount(
+    effective,
+    Boolean(teaStackState.explicit),
+    Boolean(useUserAgentsState.explicit),
+    warnings,
+    env,
+  );
   applyBundledPacks(effective, explicitCapabilityProfiles, warnings);
   return { effective, sources, warnings, errors, explicitThinkingHide: thinkingSyncState.explicitHide };
 }

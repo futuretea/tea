@@ -39,7 +39,7 @@ export async function syncPiSettingsFile(params: {
       if (syncDefaultTeaTheme(current, Object.hasOwn(effective.piSettings, "theme"))) syncedKeys.push("theme");
       if (current.radiusIntroShown === undefined) current.radiusIntroShown = true;
       syncThinkingSetting(current, explicitThinkingHide, syncedKeys);
-      syncUserAgentsSkillsIsolation(current, Boolean(effective.mounts.ignoreUserAgentsSkills));
+      syncUserAgentsSkillsIsolation(current, effective.mounts.useUserAgents === false);
       return { next: current, result: syncedKeys };
     },
   });

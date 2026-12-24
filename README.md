@@ -137,7 +137,7 @@ Configure external Markdown rules, skill directories, agent cards, and starter p
     "rules": ["~/team-rules/coding-standards.md"],
     "skills": ["~/team-skills"],
     "agents": ["~/team-agents"],
-    "ignoreUserAgentsSkills": false,
+    "useUserAgents": true,
     "skillTiers": [
       { "match": { "nameListFile": "~/team-profiles/core.txt" }, "tier": "always" },
       { "match": { "nameGlob": "experimental-*" }, "tier": "disabled" },
@@ -148,8 +148,8 @@ Configure external Markdown rules, skill directories, agent cards, and starter p
 }
 ```
 
-- `mounts.packs`: mount any directory following the conventional `rules/*.md`, `skills/`, `agents/`, `prompts/`, `themes/`, and `workflows/*.twl` layout in one line (read-only, non-invasive; Layer 2–3 only).
-- `mounts.ignoreUserAgentsSkills` (Layer 2–3, default `false`): opt in to exclude Pi's automatic discovery of shared `~/.agents/skills/*` (writes `"!**/.agents/skills/**"` into `<TEA_HOME>/settings.json`, and removes it when turned back off) while keeping `<TEA_HOME>/skills/*`, project `.agents/skills/*`, and bundled/explicitly mounted skills active. By default (`false`), `~/.agents/skills/*` remains enabled and bundled pack skills automatically yield on name conflicts with zero `[Skill warnings]`.
+- `mounts.packs`: mount any directory following the conventional root `AGENTS.md`, `rules/*.md`, `skills/`, `agents/`, `prompts/`, `themes/`, and `workflows/*.twl` layout in one line (read-only, non-invasive; Layer 2–3 only).
+- `mounts.useUserAgents` (Layer 2–3, default `true`): single switch for shared `~/.agents`. By default (`true`), Tea automatically prefers your `~/.agents` assets: when `~/.agents` has rules (`AGENTS.md` / `rules/*.md`) or agent cards (`agents/*.md`), Tea mounts `~/.agents` in full and disables bundled `tea-stack` (keeping `plan`, `goal`, `teaConfig`, `teaMcp`, `teaGuard`, `teaWorkflow` enabled); when `~/.agents` only has `skills/`, Tea loads `~/.agents/skills/*` (shadowing colliding bundled skills cleanly) while keeping `tea-stack` active; when `~/.agents` does not exist, Tea falls back silently to `tea-stack`. Set `mounts.useUserAgents: false` to stay on pure `tea-stack` and exclude Pi's automatic `~/.agents/skills/*` discovery via `"!**/.agents/skills/**"` in `<TEA_HOME>/settings.json` (explicit `mounts.skills`, `<TEA_HOME>/skills/*`, and trusted project `.agents/skills/*` remain active).
 - `mountsAppend` (Layer 3 `tea.local.json`): deduplicated append onto Layer 2 `mounts` arrays (`rules`, `skills`, `agents`, `packs`, `skillTiers`) without replacing them.
 - `skillTiers`: `always` (default, injected into system prompt and invocable via `/skill:<name>`), `manual` (hidden from `<available_skills>` while keeping `/skill:<name>` available), and `disabled` (excluded from discovery/prompt and blocked on `/skill:<name>` anywhere in a message). One message may reference multiple `/skill:<name>` tokens at any position (with mid-message `/skill:` TUI autocomplete; fenced/inline code spans and URLs are ignored).
 - `nameListFile`: plain-text manifest (supports `#` comments and `@include <name>` relative to the file's directory).

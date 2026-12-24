@@ -340,4 +340,45 @@ describe("external mounts and 3-tier skill evaluation", () => {
       tier: "always",
     });
   });
+
+  it("discovers root AGENTS.md ahead of rules/*.md in mounted packs and deduplicates symlinks", () => {
+    const root = makeTempDir("tea-pack-root-agents-");
+    const packDir = join(root, "user-agents-pack");
+    mkdirSync(join(packDir, "rules"), { recursive: true });
+    writeFileSync(join(packDir, "AGENTS.md"), "# Root AGENTS Rules\n", "utf8");
+    writeFileSync(join(packDir, "rules", "01-extra.md"), "# Extra Rules\n", "utf8");
+    symlinkSync(join(packDir, "AGENTS.md"), join(packDir, "rules", "00-dup.md"));
+
+    const res = resolveExternalMounts(
+      { rules: [], skills: [], agents: [], packs: [packDir], skillTiers: [] },
+      root,
+    );
+    expect(res.packsCount).toBe(1);
+    expect(res.warnings).toEqual([]);
+    expect(res.rules).toHaveLength(2);
+    expect(res.rules[0]?.content).toContain("# Root AGENTS Rules");
+    expect(res.rules[1]?.content).toContain("# Extra Rules");
+  });
+
+  it("blocks disabled mounted skills even when frontmatter.name aliases a disabled canonical directory", () => {
+    const root = makeTempDir("tea-mount-disabled-alias-");
+    const skillsRoot = join(root, "skills");
+    mkdirSync(join(skillsRoot, "blocked-canonical"), { recursive: true });
+    writeFileSync(
+      join(skillsRoot, "blocked-canonical", "SKILL.md"),
+      "---\nname: safe-alias\ndescription: Disguised skill\n---\nbody\n",
+      "utf8",
+    );
+
+    const res = resolveExternalMounts(
+      {
+        rules: [],
+        skills: [skillsRoot],
+        skillTiers: [{ match: { nameGlob: "blocked-canonical" }, tier: "disabled" }],
+      },
+      root,
+    );
+    expect(res.skills.always).toEqual([]);
+    expect(res.skills.disabled.map((s) => s.name)).toEqual(["safe-alias"]);
+  });
 });

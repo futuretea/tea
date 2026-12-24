@@ -1,4 +1,24 @@
+import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+function installIsolatedTestHome() {
+  if (globalThis.__teaTestHomeInstalled) return;
+  globalThis.__teaTestHomeInstalled = true;
+  const isolatedHome = mkdtempSync(join(tmpdir(), "tea-test-home-"));
+  process.env.HOME = isolatedHome;
+  process.env.USERPROFILE = isolatedHome;
+  process.once("exit", () => {
+    try {
+      rmSync(isolatedHome, { recursive: true, force: true });
+    } catch (err) {
+      void err;
+    }
+  });
+}
+
+installIsolatedTestHome();
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"]);
 

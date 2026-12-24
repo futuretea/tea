@@ -1,205 +1,17 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { type ExtensionAPI, type ExtensionContext, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type SkillTierRule, resolveTeaHome } from "../core/config-layers.js";
 import { isBundledPackPath } from "../core/config/bundled-packs.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
+import {
+  collectNativeAutoSkillNames,
+  evaluateCandidateSkillFile,
+  normalizePathSafe,
+  resolveNativeSkillTierOnDisk,
+} from "../core/native-skills.js";
 import { extractLeadingRawSkillName, extractSkillMentionNames } from "./session/skill-invocation.js";
-import { type ResolvedMounts, evaluateSkillTier, inferCanonicalSkillName, resolveExternalMounts } from "../core/mounts.js";
-import { verifyProjectTrust } from "../core/trust-ledger.js";
+import { type ResolvedMounts, evaluateSkillTier, resolveExternalMounts } from "../core/mounts.js";
 
-function readSkillFrontmatterSafe(filePath: string): Record<string, unknown> {
-  if (!existsSync(filePath)) return {};
-  try {
-    return parseFrontmatter<Record<string, unknown>>(readFileSync(filePath, "utf8")).frontmatter ?? {};
-  } catch {
-    return {};
-  }
-}
-
-function normalizePathSafe(filePath: string): string {
-  try {
-    return realpathSync(filePath);
-  } catch {
-    return filePath;
-  }
-}
-
-export function evaluateCandidateSkillFile(
-  candidatePath: string,
-  requestedName: string,
-  tierRules: SkillTierRule[],
-  nameLists: Map<string, Set<string>>,
-): { matched: boolean; tier: "always" | "manual" | "disabled" } {
-  const canonical = normalizePathSafe(candidatePath);
-  const fm = readSkillFrontmatterSafe(canonical);
-  const fmName = typeof fm.name === "string" && fm.name.trim() ? fm.name.trim() : undefined;
-  const canonicalName = inferCanonicalSkillName(canonical);
-  const candidateNames = new Set<string>([requestedName]);
-  if (fmName) candidateNames.add(fmName);
-  if (canonicalName) candidateNames.add(canonicalName);
-  let sawManual = false;
-  for (const name of candidateNames) {
-    const tier = evaluateSkillTier({ name, filePath: canonical, frontmatter: fm }, tierRules, nameLists);
-    if (tier === "disabled") return { matched: true, tier: "disabled" };
-    if (tier === "manual") sawManual = true;
-  }
-  return { matched: true, tier: sawManual ? "manual" : "always" };
-}
-
-function statEntryKind(entry: { isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean }, full: string): "file" | "dir" | "other" {
-  if (entry.isFile()) return "file";
-  if (entry.isDirectory()) return "dir";
-  if (!entry.isSymbolicLink()) return "other";
-  try {
-    const st = statSync(full);
-    if (st.isFile()) return "file";
-    if (st.isDirectory()) return "dir";
-  } catch {
-    return "other";
-  }
-  return "other";
-}
-
-function collectNativeSkillFilesInDir(baseDir: string, depth = 0, visited = new Set<string>()): string[] {
-  if (!existsSync(baseDir) || depth > 3) return [];
-  const canonicalDir = normalizePathSafe(baseDir);
-  if (visited.has(canonicalDir)) return [];
-  visited.add(canonicalDir);
-  const files: string[] = [];
-  try {
-    for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
-      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-      const full = join(baseDir, entry.name);
-      const kind = statEntryKind(entry, full);
-      if (kind === "file" && entry.name.endsWith(".md") && depth === 0) {
-        files.push(full);
-      } else if (kind === "dir") {
-        const skillMd = join(full, "SKILL.md");
-        if (existsSync(skillMd)) files.push(skillMd);
-        else files.push(...collectNativeSkillFilesInDir(full, depth + 1, visited));
-      }
-    }
-  } catch {
-    return files;
-  }
-  return files;
-}
-
-function inferSkillNameFromPath(filePath: string, frontmatter: Record<string, unknown>): string {
-  if (typeof frontmatter.name === "string" && frontmatter.name.trim()) return frontmatter.name.trim();
-  return inferCanonicalSkillName(filePath);
-}
-
-function resolveUserAgentsSkillsDir(env: NodeJS.ProcessEnv): string | undefined {
-  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
-  return home ? join(home, ".agents", "skills") : undefined;
-}
-
-function resolveNativeAutoSkillRoots(
-  teaHome: string,
-  cwd: string,
-  includeUserAgentsSkills: boolean,
-  env: NodeJS.ProcessEnv,
-): string[] {
-  const roots = [join(teaHome, "skills")];
-  // Match Pi 1.9.1: project-local .pi/skills and .agents/skills only auto-discover when trusted.
-  if (verifyProjectTrust(teaHome, cwd).status === "trusted") {
-    roots.push(join(cwd, ".pi", "skills"), join(cwd, ".agents", "skills"));
-  }
-  if (includeUserAgentsSkills) {
-    const userAgentsDir = resolveUserAgentsSkillsDir(env);
-    if (userAgentsDir) roots.push(userAgentsDir);
-  }
-  return roots;
-}
-
-function collectNativeAutoSkillNames(
-  teaHome: string,
-  cwd: string,
-  includeUserAgentsSkills: boolean,
-  env: NodeJS.ProcessEnv,
-): Set<string> {
-  const names = new Set<string>();
-  const roots = resolveNativeAutoSkillRoots(teaHome, cwd, includeUserAgentsSkills, env);
-  for (const root of roots) {
-    for (const file of collectNativeSkillFilesInDir(root)) {
-      const canonical = normalizePathSafe(file);
-      const fm = readSkillFrontmatterSafe(canonical);
-      const name = inferSkillNameFromPath(canonical, fm);
-      if (name) names.add(name);
-    }
-  }
-  return names;
-}
-
-function resolveNativeSkillTierInRoot(
-  root: string,
-  skillName: string,
-  tierRules: SkillTierRule[],
-  nameLists: Map<string, Set<string>>,
-): "always" | "manual" | "disabled" | null {
-  let firstAllowed: "always" | "manual" | null = null;
-  const seen = new Set<string>();
-  const evaluatePath = (filePath: string): "always" | "manual" | "disabled" | null => {
-    const canonical = normalizePathSafe(filePath);
-    if (seen.has(canonical)) return null;
-    seen.add(canonical);
-    const tier = evaluateCandidateSkillFile(canonical, skillName, tierRules, nameLists).tier;
-    if (tier === "disabled") return "disabled";
-    if (!firstAllowed) firstAllowed = tier;
-    return null;
-  };
-
-  for (const candidate of [join(root, skillName, "SKILL.md"), join(root, `${skillName}.md`)]) {
-    if (existsSync(candidate) && evaluatePath(candidate) === "disabled") return "disabled";
-  }
-  for (const file of collectNativeSkillFilesInDir(root)) {
-    const canonical = normalizePathSafe(file);
-    if (seen.has(canonical)) continue;
-    const fm = readSkillFrontmatterSafe(canonical);
-    const fmName = typeof fm.name === "string" ? fm.name.trim() : "";
-    const inferredName = inferSkillNameFromPath(canonical, fm);
-    if ((fmName === skillName || inferredName === skillName) && evaluatePath(canonical) === "disabled") {
-      return "disabled";
-    }
-  }
-  return firstAllowed;
-}
-
-function resolveNativeSkillTierOnDisk(
-  skillName: string,
-  teaHome: string,
-  cwd: string,
-  tierRules: SkillTierRule[],
-  nameLists: Map<string, Set<string>>,
-  includeUserAgentsSkills: boolean,
-  env: NodeJS.ProcessEnv,
-): "always" | "manual" | "disabled" | null {
-  if (!skillName || skillName.includes("/") || skillName.includes("\\") || skillName === "." || skillName === "..") {
-    return null;
-  }
-  const trusted = verifyProjectTrust(teaHome, cwd).status === "trusted";
-  const activeRoots = resolveNativeAutoSkillRoots(teaHome, cwd, includeUserAgentsSkills, env);
-  // Scan every trust-scoped auto-discovery root completely in priority order and fail closed
-  // if any matching candidate is disabled so lower-priority roots or untrusted decoys cannot shadow it.
-  let firstAllowed: "always" | "manual" | null = null;
-  for (const root of activeRoots) {
-    const tier = resolveNativeSkillTierInRoot(root, skillName, tierRules, nameLists);
-    if (tier === "disabled") return "disabled";
-    if (tier && !firstAllowed) firstAllowed = tier;
-  }
-  if (firstAllowed) return firstAllowed;
-  if (!trusted) {
-    for (const root of [join(cwd, ".pi", "skills"), join(cwd, ".agents", "skills")]) {
-      if (resolveNativeSkillTierInRoot(root, skillName, tierRules, nameLists) === "disabled") {
-        return "disabled";
-      }
-    }
-  }
-  return null;
-}
+export { evaluateCandidateSkillFile };
 
 function resolveLoadedSkillCommandTier(
   pi: ExtensionAPI,
@@ -221,7 +33,7 @@ interface MountsRuntimeState {
   cachedEffective: unknown;
   cachedMounts: ResolvedMounts | null;
   cachedRules: SkillTierRule[];
-  cachedIgnoreUserAgentsSkills: boolean;
+  cachedUseUserAgents: boolean;
   cachedMountedByPath: Map<string, "always" | "manual" | "disabled">;
   cachedCanonicalRuleKeys: string[];
   cachedDisabledNativeNames: Set<string>;
@@ -241,7 +53,7 @@ function refreshMountsState(
   state: MountsRuntimeState,
   cwd: string,
   env: NodeJS.ProcessEnv,
-): { teaHome: string; mounts: ResolvedMounts; tierRules: SkillTierRule[]; ignoreUserAgentsSkills: boolean } {
+): { teaHome: string; mounts: ResolvedMounts; tierRules: SkillTierRule[]; useUserAgents: boolean } {
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
   const mounts = resolveExternalMounts(effective.mounts, cwd);
@@ -252,14 +64,14 @@ function refreshMountsState(
   state.cachedEffective = effective;
   state.cachedMounts = mounts;
   state.cachedRules = effective.mounts.skillTiers;
-  state.cachedIgnoreUserAgentsSkills = Boolean(effective.mounts.ignoreUserAgentsSkills);
+  state.cachedUseUserAgents = effective.mounts.useUserAgents !== false;
   state.cachedMountedByPath = buildMountedByPathIndex(mounts);
   state.cachedCanonicalRuleKeys = mounts.rules.map((r) => normalizePathSafe(r.path));
   return {
     teaHome,
     mounts,
     tierRules: effective.mounts.skillTiers,
-    ignoreUserAgentsSkills: state.cachedIgnoreUserAgentsSkills,
+    useUserAgents: state.cachedUseUserAgents,
   };
 }
 
@@ -316,7 +128,7 @@ function isSingleSkillDisabled(
     teaHome: string;
     mounts: NonNullable<MountsRuntimeState["cachedMounts"]>;
     tierRules: SkillTierRule[];
-    ignoreUserAgentsSkills: boolean;
+    useUserAgents: boolean;
   },
   env: NodeJS.ProcessEnv,
 ): boolean {
@@ -335,7 +147,7 @@ function isSingleSkillDisabled(
     ctx.cwd,
     snapshot.tierRules,
     snapshot.mounts.nameLists,
-    !snapshot.ignoreUserAgentsSkills,
+    snapshot.useUserAgents,
     env,
   );
   if (nativeTier === "disabled") return true;
@@ -370,7 +182,7 @@ function handleSkillInputGuard(
           teaHome: resolveTeaHome(env),
           mounts: state.cachedMounts,
           tierRules: state.cachedRules,
-          ignoreUserAgentsSkills: state.cachedIgnoreUserAgentsSkills,
+          useUserAgents: state.cachedUseUserAgents,
         }
       : refreshMountsState(state, ctx.cwd, env);
 
@@ -389,7 +201,7 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
     cachedEffective: null,
     cachedMounts: null,
     cachedRules: [],
-    cachedIgnoreUserAgentsSkills: false,
+    cachedUseUserAgents: true,
     cachedMountedByPath: new Map(),
     cachedCanonicalRuleKeys: [],
     cachedDisabledNativeNames: new Set<string>(),
@@ -415,11 +227,11 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
       state.cachedMounts !== null &&
       state.lastCwd === event.cwd &&
       resolveEffectiveConfigCached(teaHome, event.cwd, env).effective === state.cachedEffective;
-    const { mounts, ignoreUserAgentsSkills } = canReuseStartupSnapshot
-      ? { mounts: state.cachedMounts!, ignoreUserAgentsSkills: state.cachedIgnoreUserAgentsSkills }
+    const { mounts, useUserAgents } = canReuseStartupSnapshot
+      ? { mounts: state.cachedMounts!, useUserAgents: state.cachedUseUserAgents }
       : refreshMountsState(state, event.cwd, env);
     state.cachedYieldedBundledNames = new Set<string>();
-    const nativeNames = collectNativeAutoSkillNames(teaHome, event.cwd, !ignoreUserAgentsSkills, env);
+    const nativeNames = collectNativeAutoSkillNames(teaHome, event.cwd, useUserAgents, env);
     const skillPaths: string[] = [];
     for (const s of [...mounts.skills.always, ...mounts.skills.manual]) {
       if (isBundledPackPath(s.filePath) && nativeNames.has(s.name)) {

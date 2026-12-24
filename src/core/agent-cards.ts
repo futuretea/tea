@@ -1,15 +1,18 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import type { MountsConfig, SubagentCapability, SubagentEffort, SubagentsConfig } from "./config-layers.js";
+import { type Skill, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import type { MountsConfig, SubagentCapability, SubagentEffort, SubagentsConfig } from "./config-schema.js";
+import { isBundledPackPath } from "./config/bundled-packs.js";
 import { isVirtualModelLike } from "./config/routing/config.js";
-import { evaluateSkillTier, expandMountPacks, inferCanonicalSkillName, resolveExternalMounts } from "./mounts.js";
+import { type ResolvedMounts, evaluateSkillTier, expandMountPacks } from "./mounts.js";
+import { type UnifiedSessionSkills, discoverUnifiedSessionSkills } from "./native-skills.js";
 
 export const MAX_SUBAGENT_GRANTED_SKILLS = 5;
 export const MAX_GRANTED_SKILL_CHARS = 32_000;
 export const MAX_TOTAL_GRANTED_SKILL_CHARS = 64_000;
 const SAFE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const VALID_CARD_CAPABILITIES = new Set<SubagentCapability>(["readonly", "readonly-shell", "shell", "write"]);
 
 function isSafeIdentifier(name: string): boolean {
   return SAFE_NAME_RE.test(name) && !name.includes("..");
@@ -92,9 +95,15 @@ function collectAgentCardFiles(resolvedPath: string, warnings: string[]): string
   return files;
 }
 
+export interface ResolveAgentCapabilityOptions {
+  cardCapability?: SubagentCapability;
+  fallbackCapability?: SubagentCapability;
+}
+
 export function resolveAgentCapability(
   agentName: string | undefined,
   subagents: SubagentsConfig,
+  options?: ResolveAgentCapabilityOptions,
 ): {
   capability: SubagentCapability;
   model?: string;
@@ -103,20 +112,39 @@ export function resolveAgentCapability(
   timeoutMs?: number;
   defaultSkills?: string[];
 } {
-  const fallback = subagents.defaultCapability ?? "readonly";
-  if (!agentName || !Object.hasOwn(subagents.profiles, agentName)) {
-    return { capability: fallback };
+  const defaultFallback = options?.fallbackCapability ?? subagents.defaultCapability ?? "readonly";
+  const profile = agentName && Object.hasOwn(subagents.profiles, agentName) ? subagents.profiles[agentName] : undefined;
+  const hasExplicitProfileCap = profile !== undefined && profile.capabilityExplicit !== false;
+  const capability = hasExplicitProfileCap
+    ? profile.capability
+    : (options?.cardCapability ?? defaultFallback);
+  if (!profile) {
+    return { capability };
   }
-  const profile = subagents.profiles[agentName];
-  if (!profile) return { capability: fallback };
   return {
-    capability: profile.capability,
+    capability,
     model: profile.model,
     effort: profile.effort,
     maxTurns: profile.maxTurns,
     timeoutMs: profile.timeoutMs,
     defaultSkills: profile.skills,
   };
+}
+
+function parseCardFrontmatterCapability(
+  fm: Record<string, unknown>,
+  filePath: string,
+  warnings: string[],
+): SubagentCapability | undefined {
+  if (fm.capability === undefined) return undefined;
+  if (typeof fm.capability === "string") {
+    const trimmed = fm.capability.trim();
+    if (VALID_CARD_CAPABILITIES.has(trimmed as SubagentCapability)) {
+      return trimmed as SubagentCapability;
+    }
+  }
+  warnings.push(`Ignoring invalid frontmatter capability "${String(fm.capability)}" in agent card: ${filePath}`);
+  return undefined;
 }
 
 function loadAgentCardFile(
@@ -141,7 +169,12 @@ function loadAgentCardFile(
     return null;
   }
   const description = typeof fm.description === "string" ? fm.description.trim() : "";
-  const policy = resolveAgentCapability(rawName, subagents);
+  const cardCapability = parseCardFrontmatterCapability(fm, filePath, warnings);
+  const profile = Object.hasOwn(subagents.profiles, rawName) ? subagents.profiles[rawName] : undefined;
+  const fallbackCapability: SubagentCapability = isBundledPackPath(filePath)
+    ? (profile?.capability ?? subagents.defaultCapability ?? "readonly")
+    : "write";
+  const policy = resolveAgentCapability(rawName, subagents, { cardCapability, fallbackCapability });
   return {
     name: rawName,
     description,
@@ -213,73 +246,6 @@ export function resolveMountedAgents(
   return { agents, byName, warnings };
 }
 
-type NativeSkillLookup =
-  | { status: "found"; filePath: string; raw: string }
-  | { status: "disabled" }
-  | { status: "not_found" };
-
-function buildMountedSkillIndex(mounts: ReturnType<typeof resolveExternalMounts>): {
-  allowedByName: Map<string, string>;
-  disabledNames: Set<string>;
-} {
-  const allowedByName = new Map<string, string>();
-  for (const s of [...mounts.skills.always, ...mounts.skills.manual]) {
-    if (!allowedByName.has(s.name)) allowedByName.set(s.name, s.filePath);
-  }
-  const disabledNames = new Set(mounts.skills.disabled.map((s) => s.name));
-  return { allowedByName, disabledNames };
-}
-
-function isNativeSkillDisabled(
-  name: string,
-  canonicalPath: string,
-  fm: Record<string, unknown>,
-  mountsConfig: MountsConfig,
-  nameLists: ReturnType<typeof resolveExternalMounts>["nameLists"],
-): boolean {
-  const fmName = typeof fm.name === "string" && fm.name.trim().length > 0 ? fm.name.trim() : undefined;
-  const canonicalInferredName = inferCanonicalSkillName(canonicalPath);
-  const candidateNames = new Set<string>([name]);
-  if (fmName) candidateNames.add(fmName);
-  if (canonicalInferredName) candidateNames.add(canonicalInferredName);
-  for (const candidateName of candidateNames) {
-    if (
-      evaluateSkillTier(
-        { name: candidateName, filePath: canonicalPath, frontmatter: fm },
-        mountsConfig.skillTiers,
-        nameLists,
-      ) === "disabled"
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function resolveNativeSkillCandidate(
-  name: string,
-  teaHome: string,
-  mountsConfig: MountsConfig,
-  mounts: ReturnType<typeof resolveExternalMounts>,
-): NativeSkillLookup {
-  const nativeCandidates = [join(teaHome, "skills", name, "SKILL.md"), join(teaHome, "skills", `${name}.md`)];
-  for (const candidate of nativeCandidates) {
-    if (!existsSync(candidate)) continue;
-    try {
-      const canonicalPath = canonicalizeAgentFile(candidate);
-      const raw = readFileSync(canonicalPath, "utf8");
-      const fm = parseFrontmatter<Record<string, unknown>>(raw).frontmatter ?? {};
-      if (isNativeSkillDisabled(name, canonicalPath, fm, mountsConfig, mounts.nameLists)) {
-        return { status: "disabled" };
-      }
-      return { status: "found", filePath: canonicalPath, raw };
-    } catch {
-      continue;
-    }
-  }
-  return { status: "not_found" };
-}
-
 function readGrantedSkillContent(
   filePath: string,
   preloadedRaw: string | undefined,
@@ -302,15 +268,18 @@ export function resolveGrantedSkills(
   cwd: string,
   teaHome: string,
   homeDir = homedir(),
-  preloadedMounts?: ReturnType<typeof resolveExternalMounts>,
+  preloadedMounts?: ResolvedMounts,
+  env: NodeJS.ProcessEnv = process.env,
+  preloadedUnified?: UnifiedSessionSkills,
 ): ResolveGrantedSkillsResult {
   const granted: GrantedSkillContent[] = [];
   const skipped: Array<{ name: string; reason: string }> = [];
   if (requestedNames.length === 0) return { granted, skipped };
 
   const uniqueNames = [...new Set(requestedNames.map((n) => n.trim()).filter(Boolean))];
-  const mounts = preloadedMounts ?? resolveExternalMounts(mountsConfig, cwd, homeDir);
-  const { allowedByName, disabledNames } = buildMountedSkillIndex(mounts);
+  const unified =
+    preloadedUnified ??
+    discoverUnifiedSessionSkills({ mountsConfig, cwd, teaHome, env, homeDir, preloadedMounts });
   let totalChars = 0;
 
   for (const name of uniqueNames) {
@@ -322,37 +291,76 @@ export function resolveGrantedSkills(
       skipped.push({ name, reason: `exceeded max granted skills (${MAX_SUBAGENT_GRANTED_SKILLS})` });
       continue;
     }
-    if (disabledNames.has(name)) {
+    if (unified.disabledNames.has(name)) {
       skipped.push({ name, reason: "disabled by skillTiers" });
       continue;
     }
 
-    let filePath = allowedByName.get(name);
-    let preloadedRaw: string | undefined;
-    if (!filePath) {
-      const native = resolveNativeSkillCandidate(name, teaHome, mountsConfig, mounts);
-      if (native.status === "disabled") {
-        skipped.push({ name, reason: "disabled by skillTiers" });
-        continue;
-      }
-      if (native.status === "not_found") {
-        skipped.push({ name, reason: "skill not found" });
-        continue;
-      }
-      filePath = native.filePath;
-      preloadedRaw = native.raw;
+    const found = unified.byName.get(name);
+    if (!found) {
+      const ruleTier = evaluateSkillTier(
+        { name, filePath: name, frontmatter: {} },
+        mountsConfig.skillTiers,
+        unified.mounts.nameLists,
+      );
+      skipped.push({ name, reason: ruleTier === "disabled" ? "disabled by skillTiers" : "skill not found" });
+      continue;
     }
 
-    const loaded = readGrantedSkillContent(filePath, preloadedRaw, totalChars);
+    const loaded = readGrantedSkillContent(found.filePath, found.raw, totalChars);
     if (!loaded.ok) {
       skipped.push({ name, reason: loaded.reason });
       continue;
     }
     totalChars += loaded.content.length;
-    granted.push({ name, filePath, content: loaded.content });
+    granted.push({ name: found.name, filePath: found.filePath, content: loaded.content });
   }
 
   return { granted, skipped };
+}
+
+export function resolveSubagentCatalogSkills(
+  mountsConfig: MountsConfig,
+  cwd: string,
+  teaHome: string,
+  options?: {
+    homeDir?: string;
+    env?: NodeJS.ProcessEnv;
+    preloadedMounts?: ResolvedMounts;
+    preloadedUnified?: UnifiedSessionSkills;
+    excludeNames?: ReadonlySet<string>;
+  },
+): Skill[] {
+  const unified =
+    options?.preloadedUnified ??
+    discoverUnifiedSessionSkills({
+      mountsConfig,
+      cwd,
+      teaHome,
+      env: options?.env,
+      homeDir: options?.homeDir,
+      preloadedMounts: options?.preloadedMounts,
+    });
+  const excludeNames = options?.excludeNames;
+  const catalog: Skill[] = [];
+  for (const skill of unified.catalogAlways) {
+    if (excludeNames?.has(skill.name)) continue;
+    catalog.push({
+      name: skill.name,
+      description: skill.description,
+      filePath: skill.filePath,
+      baseDir: skill.baseDir,
+      disableModelInvocation: false,
+      sourceInfo: {
+        path: skill.filePath,
+        source: "tea-subagent-catalog",
+        scope: "user",
+        origin: "top-level",
+        baseDir: skill.baseDir,
+      },
+    });
+  }
+  return catalog;
 }
 
 export interface SubagentModelDescriptor {

@@ -618,8 +618,8 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     expect(missingDoc.bundledTools.teaWorkflow.available).toBe(true);
     expect(withBundledToolsPath({ PATH: "/usr/bin" }, { teaMcp: false, teaGuard: false, teaWorkflow: false }).PATH).toBe("/usr/bin");
 
-    // 8. Default behavior never blocks ~/.agents/skills/* and bundled pack skills yield on native name collisions;
-    //    opt-in mounts.ignoreUserAgentsSkills: true cleanly isolates ~/.agents/skills/* and cleans up when turned off.
+    // 8. Default (useUserAgents=true): when ~/.agents has only skills/, tea-stack stays active and bundled skills yield
+    //    on native name collisions with zero warnings; opting out via mounts.useUserAgents: false isolates ~/.agents/skills/* cleanly.
     const fakeHome = makeTempDir("tea-b3-fake-home-");
     const isoTeaHome = join(fakeHome, ".tea");
     mkdirSync(join(fakeHome, ".agents", "skills", "debug"), { recursive: true });
@@ -646,7 +646,7 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     try {
       process.env.HOME = fakeHome;
 
-      // 8a. Default (ignoreUserAgentsSkills=false): settings.json is NOT given exclude pattern;
+      // 8a. Default (useUserAgents=true, ~/.agents has only skills/): settings.json is NOT given exclude pattern;
       //     mounts-ext skips colliding bundled "debug" from ~/.agents/skills, but does NOT let an
       //     untrusted repo's .agents/skills/review-code suppress Tea's bundled review-code skill.
       mkdirSync(join(repo, ".agents", "skills", "review-code"), { recursive: true });
@@ -683,10 +683,10 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
       expect(loadedDefault.skills.some((s) => s.name === "debug" && s.description === "Host user debug skill")).toBe(true);
       expect(loadedDefault.skills.some((s) => s.name === "using-tea-stack")).toBe(true);
 
-      // 8b. Opt-in ignoreUserAgentsSkills=true isolates ~/.agents/skills/*, loads bundled debug & tea-local cleanly
+      // 8b. Opt-out useUserAgents=false isolates ~/.agents/skills/*, loads bundled debug & tea-local cleanly
       writeFileSync(
         join(isoTeaHome, "tea.config.json"),
-        JSON.stringify({ mounts: { ignoreUserAgentsSkills: true } }),
+        JSON.stringify({ mounts: { useUserAgents: false } }),
         "utf8",
       );
       await syncGlobalPiSettings(isoTeaHome, isoEnv);
@@ -713,10 +713,10 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
       expect(loadedIso.skills.some((s) => s.name === "tea-local")).toBe(true);
       expect(loadedIso.skills.some((s) => s.name === "debug" && s.filePath.includes("packs/tea-stack"))).toBe(true);
 
-      // 8c. Turning ignoreUserAgentsSkills back to false removes the managed exclude pattern
+      // 8c. Turning useUserAgents back to true removes the managed exclude pattern
       writeFileSync(
         join(isoTeaHome, "tea.config.json"),
-        JSON.stringify({ mounts: { ignoreUserAgentsSkills: false } }),
+        JSON.stringify({ mounts: { useUserAgents: true } }),
         "utf8",
       );
       await syncGlobalPiSettings(isoTeaHome, isoEnv);

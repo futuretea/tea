@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
+import { resolveEffectiveHomeDir } from "../core/config/user-agents.js";
 import { copyFileAtomicWithMode, createIfMissingAtomicWx } from "../core/fs-atomic.js";
 
 const STARTER_TEA_CONFIG = {
@@ -67,6 +68,44 @@ function parseInitArgs(args: readonly string[]): { help: boolean; importPiAuth: 
   return { help: false, importPiAuth };
 }
 
+async function maybeImportLegacyPiAuth(
+  teaAuthPath: string,
+  legacyPiAuthPath: string,
+  importPiAuthFlag: boolean,
+): Promise<number> {
+  if (hasConfiguredAuthFile(teaAuthPath)) {
+    process.stdout.write(`[tea init] Credentials already configured at ${teaAuthPath}\n`);
+    return 0;
+  }
+  if (!existsSync(legacyPiAuthPath)) {
+    if (importPiAuthFlag) {
+      process.stderr.write(`[tea init] Cannot import Pi auth: file not found at ${legacyPiAuthPath}.\n`);
+      return 1;
+    }
+    process.stdout.write(
+      `[tea init] No credentials configured yet. Run 'tea auth login <provider> [--api-key]' (or launch 'tea' and run '/login').\n`,
+    );
+    return 0;
+  }
+
+  let shouldImport = importPiAuthFlag;
+  if (!shouldImport && process.stdin.isTTY && process.stdout.isTTY) {
+    shouldImport = await promptYesNo(
+      `Detected existing Pi auth at ${legacyPiAuthPath}. Copy it to ${teaAuthPath} (mode 0600)? [y/N] `,
+    );
+  }
+  if (shouldImport) {
+    copyFileAtomicWithMode(legacyPiAuthPath, teaAuthPath, 0o600);
+    process.stdout.write(`[tea init] Imported auth.json to ${teaAuthPath} (mode 0600).\n`);
+    return 0;
+  }
+  process.stdout.write(
+    `[tea init] Existing Pi auth at ${legacyPiAuthPath} was NOT imported (profile isolation).\n` +
+      `[tea init] Run 'tea init --import-pi-auth' to explicitly copy it, or 'tea auth login <provider> [--api-key]' (or launch 'tea' and run '/login').\n`,
+  );
+  return 0;
+}
+
 export async function runInitCommand(
   args: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
@@ -81,53 +120,16 @@ export async function runInitCommand(
     return 1;
   }
 
-  const importPiAuthFlag = parsed.importPiAuth;
   const teaHome = resolveTeaHome(env);
   mkdirSync(teaHome, { recursive: true });
-
   const configPath = join(teaHome, "tea.config.json");
   createIfMissingAtomicWx(configPath, `${JSON.stringify(STARTER_TEA_CONFIG, null, 2)}\n`);
   await syncGlobalPiSettings(teaHome, env);
 
-  const teaAuthPath = join(teaHome, "auth.json");
-  const userHome = env.HOME?.trim() || homedir();
-  const legacyPiAuthPath = join(userHome, ".pi", "agent", "auth.json");
-
   process.stdout.write(`[tea init] Profile ready at ${teaHome}\n`);
   process.stdout.write(`[tea init] Config file: ${configPath}\n`);
 
-  if (hasConfiguredAuthFile(teaAuthPath)) {
-    process.stdout.write(`[tea init] Credentials already configured at ${teaAuthPath}\n`);
-    return 0;
-  }
-
-  if (existsSync(legacyPiAuthPath)) {
-    let shouldImport = importPiAuthFlag;
-    if (!shouldImport && process.stdin.isTTY && process.stdout.isTTY) {
-      shouldImport = await promptYesNo(
-        `Detected existing Pi auth at ${legacyPiAuthPath}. Copy it to ${teaAuthPath} (mode 0600)? [y/N] `,
-      );
-    }
-
-    if (shouldImport) {
-      copyFileAtomicWithMode(legacyPiAuthPath, teaAuthPath, 0o600);
-      process.stdout.write(`[tea init] Imported auth.json to ${teaAuthPath} (mode 0600).\n`);
-    } else {
-      process.stdout.write(
-        `[tea init] Existing Pi auth at ${legacyPiAuthPath} was NOT imported (profile isolation).\n` +
-          `[tea init] Run 'tea init --import-pi-auth' to explicitly copy it, or 'tea auth login <provider> [--api-key]' (or launch 'tea' and run '/login').\n`,
-      );
-    }
-    return 0;
-  }
-
-  if (importPiAuthFlag) {
-    process.stderr.write(`[tea init] Cannot import Pi auth: file not found at ${legacyPiAuthPath}.\n`);
-    return 1;
-  }
-
-  process.stdout.write(
-    `[tea init] No credentials configured yet. Run 'tea auth login <provider> [--api-key]' (or launch 'tea' and run '/login').\n`,
-  );
-  return 0;
+  const teaAuthPath = join(teaHome, "auth.json");
+  const legacyPiAuthPath = join(resolveEffectiveHomeDir(env, homedir()), ".pi", "agent", "auth.json");
+  return maybeImportLegacyPiAuth(teaAuthPath, legacyPiAuthPath, parsed.importPiAuth);
 }

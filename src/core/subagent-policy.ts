@@ -4,6 +4,7 @@ import {
   type ExtensionAPI,
   type ModelRuntime,
   SessionManager,
+  type Skill,
   createAgentSession,
 } from "@earendil-works/pi-coding-agent";
 import { type GrantedSkillContent, formatModelRef } from "./agent-cards.js";
@@ -80,6 +81,8 @@ export interface SubagentRequest {
   agentName?: string;
   rolePrompt?: string;
   grantedSkills?: ReadonlyArray<GrantedSkillContent>;
+  /** Lightweight always-tier skill catalog surfaced to the subagent via DefaultResourceLoader skillsOverride. */
+  catalogSkills?: ReadonlyArray<Skill>;
   guardrails?: GuardrailsConfig;
   readonlyModeEnabled?: boolean;
   planMode?: PlanModeGuardState;
@@ -406,12 +409,16 @@ async function initializeSubagentSession(args: {
   const { request, capability, tools, excludedTools, policyExtension, tracker, requestedModelRef } = args;
   const settingsManager = createSubagentIsolationSettings();
   const appendSections = buildAppendSections(request, capability, tools);
+  const catalogSkills = request.catalogSkills;
   const loader = new DefaultResourceLoader({
     cwd: request.cwd,
     agentDir: request.agentDir,
     settingsManager,
     noExtensions: true,
     noSkills: true,
+    ...(catalogSkills && catalogSkills.length > 0
+      ? { skillsOverride: () => ({ skills: [...catalogSkills], diagnostics: [] }) }
+      : {}),
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,

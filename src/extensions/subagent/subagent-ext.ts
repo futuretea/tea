@@ -102,6 +102,7 @@ function resolveConfiguredSubagentInput(args: {
     readonlyModeEnabled: readSessionReadonlyMode(args.ctx),
     signal: args.signal,
     ctx: args.ctx,
+    env: args.env,
   });
   if (!prepared.ok) return { ok: false, errorText: `[${args.toolLabel}] ${prepared.error}` };
 

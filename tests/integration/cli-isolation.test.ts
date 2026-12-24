@@ -399,4 +399,37 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
       ),
     ).toBe("TEA_HOME='/tmp/custom tea' tea --session-dir '/tmp/my sessions' --session 01a26a13-7e26-7795-9f4e-f95c308100b5");
   });
+
+  it("auto-prefers ~/.agents by default on tea init / doctor and cleans stale settings.json exclusions", () => {
+    const fakeHome = makeTempDir("tea-init-ua-home-");
+    const teaHome = join(fakeHome, ".tea");
+    const userAgentsDir = join(fakeHome, ".agents");
+    mkdirSync(join(userAgentsDir, "agents"), { recursive: true });
+    mkdirSync(join(userAgentsDir, "skills", "my-skill"), { recursive: true });
+    writeFileSync(join(userAgentsDir, "AGENTS.md"), "# User Rules\n", "utf8");
+    writeFileSync(join(userAgentsDir, "agents", "coding.md"), "---\nname: coding\ndescription: Coder\n---\nCode.\n", "utf8");
+    writeFileSync(join(userAgentsDir, "skills", "my-skill", "SKILL.md"), "---\nname: my-skill\ndescription: Skill\n---\nBody.\n", "utf8");
+    mkdirSync(teaHome, { recursive: true });
+    writeFileSync(join(teaHome, "settings.json"), JSON.stringify({ skills: ["!**/.agents/skills/**"] }), "utf8");
+
+    const env = { ...process.env, HOME: fakeHome, TEA_HOME: teaHome };
+    const initRes = spawnSync(process.execPath, [CLI_ENTRY, "init"], { env, encoding: "utf8" });
+    expect(initRes.status).toBe(0);
+    const syncedSettings = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as { skills?: string[] };
+    expect(syncedSettings.skills).toBeUndefined();
+
+    const docRes = spawnSync(process.execPath, [CLI_ENTRY, "doctor", "--json"], { env, encoding: "utf8", timeout: 15_000 });
+    expect(docRes.status).toBe(0);
+    const doc = JSON.parse(docRes.stdout) as {
+      ok: boolean;
+      bundledExtensions: { teaStack: boolean; teaMcp: boolean; teaGuard: boolean };
+      mounts: { rulesCount: number; agents: Array<{ name: string; capability: string }> };
+    };
+    expect(doc.ok).toBe(true);
+    expect(doc.bundledExtensions.teaStack).toBe(false);
+    expect(doc.bundledExtensions.teaMcp).toBe(true);
+    expect(doc.bundledExtensions.teaGuard).toBe(true);
+    expect(doc.mounts.rulesCount).toBe(1);
+    expect(doc.mounts.agents).toEqual([expect.objectContaining({ name: "coding", capability: "write" })]);
+  });
 });

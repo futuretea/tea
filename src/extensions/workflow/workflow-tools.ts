@@ -204,6 +204,7 @@ async function prepareAndBindDelegatedAttempt(
     readonlyModeEnabled: targetRes.target.readonly ? true : isEffectiveSessionReadonly(ctx, env),
     signal,
     ctx,
+    env,
   });
   if (!prepared.ok) return { ok: false, error: prepared.error };
 

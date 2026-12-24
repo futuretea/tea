@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { TeaEffectiveConfig } from "../config-schema.js";
+import { markImplicitCapability } from "./subagent-config.js";
 
 export const BUNDLED_TEA_STACK_AGENT = "code-reviewer";
 export const USER_AGENTS_SKILLS_EXCLUDE_PATTERN = "!**/.agents/skills/**";
@@ -45,19 +46,19 @@ export function isBundledPackPath(filePath: string): boolean {
 }
 
 /**
- * Syncs opt-in isolation of shared ~/.agents/skills/* in <TEA_HOME>/settings.json:
- * - When mounts.ignoreUserAgentsSkills is true, adds "!**\/.agents/skills/**" idempotently.
- * - When false (default), removes that managed entry if previously written (never auto-blocking).
+ * Syncs isolation of shared ~/.agents/skills/* in <TEA_HOME>/settings.json:
+ * - When mounts.useUserAgents is explicitly false, adds "!**\/.agents/skills/**" idempotently so default tea-stack stays isolated.
+ * - When mounts.useUserAgents is true (default), removes that managed entry if previously written.
  */
 export function syncUserAgentsSkillsIsolation(
   settings: Record<string, unknown>,
-  ignoreUserAgentsSkills: boolean,
+  isolateUserAgentsSkills: boolean,
 ): void {
   const hadArray = Array.isArray(settings.skills);
   const existing = hadArray
     ? (settings.skills as unknown[]).filter((s): s is string => typeof s === "string")
     : [];
-  if (ignoreUserAgentsSkills) {
+  if (isolateUserAgentsSkills) {
     if (!existing.includes(USER_AGENTS_SKILLS_EXCLUDE_PATTERN)) {
       settings.skills = [...existing, USER_AGENTS_SKILLS_EXCLUDE_PATTERN];
     }
@@ -124,7 +125,7 @@ export function applyBundledPacks(
       ? effective.subagents.profiles[BUNDLED_TEA_STACK_AGENT]
       : undefined;
     if (!existing) {
-      effective.subagents.profiles[BUNDLED_TEA_STACK_AGENT] = { capability: "readonly-shell" };
+      effective.subagents.profiles[BUNDLED_TEA_STACK_AGENT] = markImplicitCapability({ capability: "readonly-shell" });
     } else if (!explicitCapabilityProfiles.has(BUNDLED_TEA_STACK_AGENT)) {
       existing.capability = "readonly-shell";
     }

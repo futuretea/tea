@@ -6,6 +6,7 @@ import {
   resolveSharedConfigPath,
 } from "../config-layers.js";
 import type { ConfigResolveResult } from "../config-schema.js";
+import { hasUserAgentsRulesOrAgents, resolveEffectiveHomeDir, resolveUserAgentsDir } from "./user-agents.js";
 
 interface CachedConfigEntry {
   signature: string;
@@ -29,8 +30,13 @@ function buildConfigSignature(teaHome: string, cwd: string, env: NodeJS.ProcessE
   const sharedPath = resolveSharedConfigPath(teaHome, env);
   const localPath = resolveLocalConfigPath(teaHome);
   const projectPath = join(resolvedCwd, ".tea", "config.json");
-  const key = `${teaHome}\0${resolvedCwd}\0${sharedPath}`;
-  const sig = `${fileStatSignature(sharedPath)}|${fileStatSignature(localPath)}|${fileStatSignature(projectPath)}`;
+  const effectiveHome = resolveEffectiveHomeDir(env);
+  const userAgentsDir = resolveUserAgentsDir(env, effectiveHome);
+  const userAgentsSig = userAgentsDir
+    ? `${fileStatSignature(userAgentsDir)}:${hasUserAgentsRulesOrAgents(userAgentsDir) ? "1" : "0"}`
+    : "0";
+  const key = `${teaHome}\0${resolvedCwd}\0${sharedPath}\0${effectiveHome}`;
+  const sig = `${fileStatSignature(sharedPath)}|${fileStatSignature(localPath)}|${fileStatSignature(projectPath)}|${userAgentsSig}`;
   return { key, sig };
 }
 

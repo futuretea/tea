@@ -44,7 +44,7 @@ Layer 4 (`.tea/config.json`) security sanitization:
     "rules": ["~/team-rules/standards.md"],
     "skills": ["~/team-skills"],
     "agents": ["~/team-agents"],
-    "ignoreUserAgentsSkills": false,
+    "useUserAgents": true,
     "skillTiers": [
       { "match": { "nameListFile": "~/profiles/core-skills.txt" }, "tier": "always" },
       { "match": { "nameGlob": "experimental-*" }, "tier": "disabled" },
@@ -56,8 +56,8 @@ Layer 4 (`.tea/config.json`) security sanitization:
 }
 ```
 
-- `mounts.packs`: directories with conventional `rules/*.md`, `skills/`, `agents/`, `prompts/`, `themes/`, `workflows/*.twl` layout (read-only, non-invasive).
-- `mounts.ignoreUserAgentsSkills` (default `false`): when `true`, adds `"!**/.agents/skills/**"` to `<TEA_HOME>/settings.json` to exclude shared `~/.agents/skills/*` while keeping `<TEA_HOME>/skills/*`, project `.agents/skills/*`, and mounted/bundled skills active.
+- `mounts.packs`: directories with conventional root `AGENTS.md`, `rules/*.md`, `skills/`, `agents/`, `prompts/`, `themes/`, `workflows/*.twl` layout (read-only, non-invasive).
+- `mounts.useUserAgents` (default `true`, Layer 2–3 only): single switch for shared `~/.agents`. By default (`true`), startup sync removes any `"!**/.agents/skills/**"` exclusion from `<TEA_HOME>/settings.json`: if `~/.agents` contains rules (`AGENTS.md` / `rules/*.md`) or agents (`agents/*.md`), Tea mounts `~/.agents` as a pack ahead of bundled packs and disables `tea-stack` (unless Layer 2–3 explicitly set `bundledExtensions.teaStack`, keeping `plan`, `goal`, `teaConfig`, `teaMcp`, `teaGuard`, `teaWorkflow` enabled); if `~/.agents` only contains `skills/`, Tea keeps `tea-stack` active while auto-discovering `~/.agents/skills/*`; if `~/.agents` is absent, Tea falls back silently to `tea-stack`. Set `mounts.useUserAgents: false` to isolate `~/.agents/skills/*` via `"!**/.agents/skills/**"` in `<TEA_HOME>/settings.json` and stay on pure `tea-stack` (explicit `mounts.skills` still works).
 - `skillTiers` tiers: `"always"` (default, in system prompt + `/skill:<name>`), `"manual"` (hidden from system prompt, invocable via `/skill:<name>`), `"disabled"` (excluded and blocked on `/skill:<name>`).
 - `skillTiers[].match`: any combination of `pathGlob`, `nameGlob`, `nameListFile` (plain-text list supporting `#` comments and `@include <file>`), and `frontmatter`.
 
@@ -198,7 +198,9 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 }
 ```
 
-- `capability` values: `"readonly"` (default), `"readonly-shell"`, `"shell"`, `"write"`.
+- `capability` values: `"readonly"`, `"readonly-shell"`, `"shell"`, `"write"`.
+- Unified capability precedence across all mounted named agent cards (`tea-stack`, `mounts.agents`, `mounts.packs`, and `~/.agents/agents`): explicit `subagents.profiles.<name>.capability` > card frontmatter `capability` (`tools:` is ignored) > source default (`"write"` for Layer 2–3 user-mounted named cards, `"readonly-shell"` for bundled `tea-stack` `code-reviewer`, and `subagents.defaultCapability` defaulting to `"readonly"` for anonymous `subagent` calls without an agent card). Profile entries that only override `model`/`effort`/`skills` preserve lower-priority capability defaults. `background: true` continues to require `"readonly"` or `"readonly-shell"`, and `parallel_readonly_subagents` clamps `"shell"`/`"write"` roles to `"readonly"`.
+- Subagent skill visibility: every subagent inherits the session's `always`-tier `<available_skills>` index (covering mounted/bundled packs, `<TEA_HOME>/skills`, trusted `<cwd>/.pi/skills` & `.agents/skills`, and `~/.agents/skills` unless `mounts.useUserAgents` is `false`, respecting `skillTiers` and project trust) and reads `SKILL.md` on demand; explicit `skills: [...]` / `profiles.*.skills` continue to preload full skill bodies (up to 5 skills / 64 KB) from the same unified sources.
 - `effort` values: `"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`.
 - Profile names: keys under `subagents.profiles` must match `/^[A-Za-z0-9][A-Za-z0-9._-]*$/` and must not contain `..`.
 - Precedence: session `@<role>` override (`/agents model`, `/agents effort`) > profile config > session default > `subagents.defaultModel`/`defaultEffort` > parent session.

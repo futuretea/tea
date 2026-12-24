@@ -5,6 +5,7 @@ import {
   formatAgentProfileBadge,
   resolveGrantedSkills,
   resolveMountedAgents,
+  resolveSubagentCatalogSkills,
 } from "../../core/agent-cards.js";
 import {
   type SubagentCapability,
@@ -23,7 +24,8 @@ import {
   HARD_MAX_SUBAGENT_TIMEOUT_MS,
   type SubagentRequest,
 } from "../../core/subagent-policy.js";
-import { resolveExternalMounts } from "../../core/mounts.js";
+import { type ResolvedMounts } from "../../core/mounts.js";
+import { type UnifiedSessionSkills, discoverUnifiedSessionSkills } from "../../core/native-skills.js";
 import type { PlanModeGuardState } from "../../core/guard/plan-guard.js";
 import { readSessionPlanState } from "../plan/plan-state.js";
 import {
@@ -126,13 +128,15 @@ export interface PrecomputedSubagentContext {
   overrides: SubagentSessionOverrides;
   planMode: PlanModeGuardState | undefined;
   activeWorkflowRunPaths: readonly string[];
-  getExternalMounts: () => ReturnType<typeof resolveExternalMounts>;
+  getExternalMounts: () => ResolvedMounts;
+  getUnifiedSkills: () => UnifiedSessionSkills;
 }
 
 export function precomputeSubagentContext(
   ctx: ExtensionContext,
   effective: TeaEffectiveConfig,
   teaHome: string,
+  env: NodeJS.ProcessEnv = process.env,
 ): PrecomputedSubagentContext {
   const overrides = readSessionSubagentOverrides(ctx);
   const planPhase = effective.bundledExtensions.plan !== false ? readSessionPlanState(ctx).phase : "idle";
@@ -141,19 +145,58 @@ export function precomputeSubagentContext(
       ? { active: true, allowPlanFileWrite: false, teaHome }
       : undefined;
   const activeWorkflowRunPaths = readSessionActiveWorkflowRunPaths(ctx);
-  let cachedMounts: ReturnType<typeof resolveExternalMounts> | undefined;
+  let cachedUnified: UnifiedSessionSkills | undefined;
+  const getUnifiedSkills = (): UnifiedSessionSkills => {
+    if (!cachedUnified) {
+      cachedUnified = discoverUnifiedSessionSkills({
+        mountsConfig: effective.mounts,
+        cwd: ctx.cwd,
+        teaHome,
+        env,
+      });
+    }
+    return cachedUnified;
+  };
   return {
     overrides,
     planMode,
     activeWorkflowRunPaths,
-    getExternalMounts: () => {
-      if (!cachedMounts) cachedMounts = resolveExternalMounts(effective.mounts, ctx.cwd);
-      return cachedMounts;
-    },
+    getExternalMounts: () => getUnifiedSkills().mounts,
+    getUnifiedSkills,
   };
 }
 
-export function prepareSubagentRequest(args: {
+function resolveTaskSkillsForSubagent(args: {
+  cardDefaultSkills?: readonly string[];
+  taskSkills?: readonly string[];
+  effective: TeaEffectiveConfig;
+  cwd: string;
+  teaHome: string;
+  env: NodeJS.ProcessEnv;
+  unifiedSkills: UnifiedSessionSkills;
+}) {
+  const requestedSkills = [...(args.cardDefaultSkills ?? []), ...(args.taskSkills ?? [])];
+  const { granted, skipped } = resolveGrantedSkills(
+    requestedSkills,
+    args.effective.mounts,
+    args.cwd,
+    args.teaHome,
+    undefined,
+    args.unifiedSkills.mounts,
+    args.env,
+    args.unifiedSkills,
+  );
+  const grantedNames = new Set(granted.map((g) => g.name));
+  const catalogSkills = resolveSubagentCatalogSkills(args.effective.mounts, args.cwd, args.teaHome, {
+    env: args.env,
+    preloadedMounts: args.unifiedSkills.mounts,
+    preloadedUnified: args.unifiedSkills,
+    excludeNames: grantedNames.size > 0 ? grantedNames : undefined,
+  });
+  return { granted, skipped, catalogSkills };
+}
+
+export interface PrepareSubagentRequestArgs {
   task: SingleTaskInput;
   mode: CapabilityClampMode;
   teaHome: string;
@@ -162,10 +205,13 @@ export function prepareSubagentRequest(args: {
   readonlyModeEnabled: boolean;
   signal?: AbortSignal;
   ctx: ExtensionContext;
+  env?: NodeJS.ProcessEnv;
   precomputed?: PrecomputedSubagentContext;
-}):
-  | { ok: true; request: SubagentRequest; skipped: Array<{ name: string; reason: string }> }
-  | { ok: false; error: string } {
+}
+
+export function prepareSubagentRequest(
+  args: PrepareSubagentRequestArgs,
+): { ok: true; request: SubagentRequest; skipped: Array<{ name: string; reason: string }> } | { ok: false; error: string } {
   if (!args.task.prompt || !args.task.prompt.trim()) {
     return { ok: false, error: "Subagent prompt must be a non-empty string." };
   }
@@ -177,7 +223,8 @@ export function prepareSubagentRequest(args: {
     return { ok: false, error: `Unknown agent "${requestedAgent}". Mounted agents: ${available}.` };
   }
 
-  const pre = args.precomputed ?? precomputeSubagentContext(args.ctx, args.effective, args.teaHome);
+  const env = args.env ?? process.env;
+  const pre = args.precomputed ?? precomputeSubagentContext(args.ctx, args.effective, args.teaHome, env);
   const capability = resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability);
   const resolvedModel = resolveEffectiveSubagentModel({
     card,
@@ -189,21 +236,23 @@ export function prepareSubagentRequest(args: {
   });
   if (!resolvedModel.ok) return { ok: false, error: resolvedModel.error };
 
-  const requestedSkills = [...(card?.defaultSkills ?? []), ...(args.task.skills ?? [])];
-  const { granted, skipped } = resolveGrantedSkills(
-    requestedSkills,
-    args.effective.mounts,
-    args.ctx.cwd,
-    args.teaHome,
-    undefined,
-    requestedSkills.length > 0 ? pre.getExternalMounts() : undefined,
-  );
+  const preloadedMounts = pre.getExternalMounts();
+  const { granted, skipped, catalogSkills } = resolveTaskSkillsForSubagent({
+    cardDefaultSkills: card?.defaultSkills,
+    taskSkills: args.task.skills,
+    effective: args.effective,
+    cwd: args.ctx.cwd,
+    teaHome: args.teaHome,
+    env,
+    unifiedSkills: { ...pre.getUnifiedSkills(), mounts: preloadedMounts },
+  });
+  const parentThinkingLevel =
+    resolvedModel.thinkingLevel ?? (isVirtualModelLike(args.ctx.model) ? undefined : args.ctx.thinkingLevel);
   const { thinkingLevel, effortPolicy } = resolveEffectiveSubagentEffort({
     card,
     configDefaultEffort: args.effective.subagents.defaultEffort,
     overrides: pre.overrides,
-    parentThinkingLevel:
-      resolvedModel.thinkingLevel ?? (isVirtualModelLike(args.ctx.model) ? undefined : args.ctx.thinkingLevel),
+    parentThinkingLevel,
   });
 
   return {
@@ -217,6 +266,7 @@ export function prepareSubagentRequest(args: {
       agentName: card?.name,
       rolePrompt: card?.body,
       grantedSkills: granted,
+      ...(catalogSkills.length > 0 ? { catalogSkills } : {}),
       guardrails: args.effective.guardrails,
       readonlyModeEnabled: args.mode === "parallel-readonly" ? true : args.readonlyModeEnabled,
       planMode: pre.planMode,
@@ -241,7 +291,7 @@ export function buildParallelTaskSpecs(
     return { ok: false, errorText: "[parallel_readonly_subagents] At least 1 task is required." };
   }
   const { teaHome, effective, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
-  const precomputed = precomputeSubagentContext(ctx, effective, teaHome);
+  const precomputed = precomputeSubagentContext(ctx, effective, teaHome, env);
   const usedIds = new Set<string>();
   const specs: ParallelSubagentTaskSpec[] = [];
   for (let i = 0; i < tasks.length; i += 1) {
@@ -257,6 +307,7 @@ export function buildParallelTaskSpecs(
       readonlyModeEnabled: true,
       signal,
       ctx,
+      env,
       precomputed,
     });
     if (!prepared.ok) {

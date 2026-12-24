@@ -808,7 +808,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     );
     expect(beforeResults.every((r) => !(r as { systemPrompt?: string } | undefined)?.systemPrompt)).toBe(true);
     expect(agentSections.tea_agents).toContain("[tea-agents]");
-    expect(agentSections.tea_agents).toContain("research [readonly]");
+    expect(agentSections.tea_agents).toContain("research [write]");
     expect(agentSections.tea_agents).toContain("coding [write]");
 
     // 2. Unknown agent name fails explicitly with available list, and /agents @coding without prompt warns cleanly
@@ -886,7 +886,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
       } as unknown as BeforeAgentStartEvent,
       baseCtx,
     );
-    expect(sections.tea_agents).toContain("code-review [readonly, model=prov/review-strong, effort=xhigh]");
+    expect(sections.tea_agents).toContain("code-review [write, model=prov/review-strong, effort=xhigh]");
 
     const subagentTool = harness.tools.get("subagent") as {
       execute: (
@@ -932,7 +932,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     preAborted.abort();
     const resolvedRes = await subagentTool.execute("m2", { agent: "code-review", prompt: "review" }, preAborted.signal, undefined, authedCtx);
     expect(resolvedRes.isError).toBeUndefined();
-    expect(resolvedRes.details?.capability).toBe("readonly");
+    expect(resolvedRes.details?.capability).toBe("write");
     expect(resolvedRes.details?.model).toBe("prov/review-strong");
     expect(resolvedRes.details?.effort).toBe("xhigh");
     expect(resolvedRes.details?.effortPolicy).toBe("profile_override");
