@@ -22,6 +22,7 @@ import {
 } from "../../src/core/subagent/subagent-isolation.js";
 import { SessionRefIndexStore } from "../../src/core/tui/session-ref/index-store.js";
 import {
+  computeUniqueSessionRefPrefixes,
   extractSessionRefAutocompletePrefix,
   extractSessionRefMentions,
   formatSessionRefToken,
@@ -467,14 +468,26 @@ describe("core/session-ref", () => {
     const prompt = [
       "看下 #ref:缓存优化:sess-1111 和 #ref:sess-2222，以及 PR #1234。",
       "```code``` #ref:inline-ok:sess-6666",
-      "忽略行内 `#ref:in-code-3333` 与 https://example.com#ref:in-url-4444。",
+      "忽略行内 `#ref:in-code-3333` 与 `example ``` #ref:in-inline-7777` 与 https://example.com#ref:in-url-4444。",
+      "单独的反引号 ` 不应吞掉下一行代码块",
       "```ts",
       "// #ref:in-fence-5555",
       "```",
+      "代码块后的真实引用 #ref:after-fence:sess-8888。",
       "重复引用 #ref:dup:sess-1111 应去重。",
     ].join("\n");
     const mentions = extractSessionRefMentions(prompt);
-    expect(mentions.map((m) => m.idQuery)).toEqual(["sess-1111", "sess-2222", "sess-6666"]);
+    expect(mentions.map((m) => m.idQuery)).toEqual(["sess-1111", "sess-2222", "sess-6666", "sess-8888"]);
+
+    // Colliding UUIDv7 8-char prefixes are automatically disambiguated while non-colliding IDs stay 8 chars
+    const prefixes = computeUniqueSessionRefPrefixes([
+      { id: "0194abcd-1111-7000-8000-aaaaaaaaaaaa" },
+      { id: "0194abcd-2222-7000-8000-bbbbbbbbbbbb" },
+      { id: "0194ffff-3333-7000-8000-cccccccccccc" },
+    ]);
+    expect(prefixes.get("0194abcd-1111-7000-8000-aaaaaaaaaaaa")).toBe("0194abcd-1111");
+    expect(prefixes.get("0194abcd-2222-7000-8000-bbbbbbbbbbbb")).toBe("0194abcd-2222");
+    expect(prefixes.get("0194ffff-3333-7000-8000-cccccccccccc")).toBe("0194ffff");
   });
 
   it("filters 0-turn empty sessions unless attached, sorts All Projects chronologically, and groups sibling git worktrees", async () => {

@@ -4,6 +4,7 @@ import type { AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions } 
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { truncateAnsiToWidth } from "../../core/tui-footer.js";
 import {
+  computeUniqueSessionRefPrefixes,
   extractSessionRefAutocompletePrefix,
   formatSessionRefToken,
   matchesSessionSearchTokens,
@@ -15,12 +16,15 @@ import type { AttachedSessionRef } from "../../core/tui/session-ref/types.js";
 import { isInteractiveTuiMode } from "./branch-state.js";
 
 const SESSION_REF_PROVIDER_WRAPPED = Symbol.for("tea.sessionRefAutocompleteWrapped");
+const TEA_AUTOCOMPLETE_BASE = Symbol.for("tea.autocompleteWrappedBase");
 const AUTOCOMPLETE_CACHE_TTL_MS = 12_000;
 const MAX_AUTOCOMPLETE_ITEMS = 25;
 
 export interface SessionRefAutocompleteDeps {
   readonly service: SessionRefService;
-  readonly getProbe: () => { readonly cwd: string; readonly currentSessionId?: string; readonly sessionDir?: string };
+  readonly getProbe: () =>
+    | { readonly cwd: string; readonly currentSessionId?: string; readonly sessionDir?: string }
+    | undefined;
   readonly getAttachedRefs: () => readonly AttachedSessionRef[];
 }
 
@@ -59,9 +63,10 @@ function formatAutocompleteItems(
     return diff !== 0 ? diff : b.updatedAtMs - a.updatedAtMs;
   });
 
+  const uniquePrefixes = computeUniqueSessionRefPrefixes(items);
   return matched.slice(0, MAX_AUTOCOMPLETE_ITEMS).map((item) => {
     const isAttached = attachedSet.has(item.refKey);
-    const shortId = sanitizeTerminalInlineText(item.id).slice(0, 8) || "session";
+    const shortId = uniquePrefixes.get(item.id) ?? (sanitizeTerminalInlineText(item.id).slice(0, 8) || "session");
     const safeTitle = sanitizeTerminalInlineText(item.title) || shortId;
     const clippedTitle = truncateAnsiToWidth(safeTitle, 28, "…");
     const label = isAttached ? `● ${clippedTitle}` : clippedTitle;
@@ -70,7 +75,7 @@ function formatAutocompleteItems(
     const age = formatRelativeAge(item.updatedAtMs, nowMs);
     const descParts = [isAttached ? "attached" : "", proj, turns, age, shortId].filter(Boolean);
     return {
-      value: formatSessionRefToken(item),
+      value: formatSessionRefToken(item, shortId),
       label,
       description: descParts.join(" · "),
     };
@@ -121,18 +126,24 @@ function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
   });
 }
 
-function createSessionRefCandidateLoader(deps: SessionRefAutocompleteDeps) {
-  let cachedItems: readonly SessionListItem[] | null = null;
-  let cachedScopeKey = "";
-  let cachedAtMs = 0;
-  let inFlight: Promise<readonly SessionListItem[]> | null = null;
+class SessionRefCandidateCache {
+  private readonly deps: SessionRefAutocompleteDeps;
+  private cachedItems: readonly SessionListItem[] | null = null;
+  private cachedScopeKey = "";
+  private cachedAtMs = 0;
+  private inFlight: Promise<readonly SessionListItem[]> | null = null;
 
-  const refreshAsync = (): Promise<readonly SessionListItem[]> => {
-    const probe = deps.getProbe();
+  constructor(deps: SessionRefAutocompleteDeps) {
+    this.deps = deps;
+  }
+
+  private refreshAsync(): Promise<readonly SessionListItem[]> {
+    const probe = this.deps.getProbe();
+    if (!probe) return Promise.resolve([]);
     const scopeKey = makeAutocompleteScopeKey(probe);
-    if (inFlight && scopeKey === cachedScopeKey) return inFlight;
-    const attachedKeys = new Set(deps.getAttachedRefs().map((r) => r.refKey));
-    const task = deps.service
+    if (this.inFlight && scopeKey === this.cachedScopeKey) return this.inFlight;
+    const attachedKeys = new Set(this.deps.getAttachedRefs().map((r) => r.refKey));
+    const task = this.deps.service
       .listSessions({
         cwd: probe.cwd,
         scope: "all",
@@ -141,63 +152,91 @@ function createSessionRefCandidateLoader(deps: SessionRefAutocompleteDeps) {
         includeRefKeys: attachedKeys,
       })
       .then((items) => {
-        if (makeAutocompleteScopeKey(deps.getProbe()) === scopeKey) {
-          cachedItems = items;
-          cachedScopeKey = scopeKey;
-          cachedAtMs = Date.now();
+        const latestProbe = this.deps.getProbe();
+        if (latestProbe && makeAutocompleteScopeKey(latestProbe) === scopeKey) {
+          this.cachedItems = items;
+          this.cachedScopeKey = scopeKey;
+          this.cachedAtMs = Date.now();
         }
         return items;
       })
       .finally(() => {
-        if (inFlight === task) inFlight = null;
+        if (this.inFlight === task) this.inFlight = null;
       });
-    cachedScopeKey = scopeKey;
-    inFlight = task;
+    this.cachedScopeKey = scopeKey;
+    this.inFlight = task;
     return task;
-  };
+  }
 
-  return async (signal?: AbortSignal): Promise<readonly SessionListItem[]> => {
+  async load(signal?: AbortSignal): Promise<readonly SessionListItem[]> {
     if (signal?.aborted) return [];
-    const probe = deps.getProbe();
+    const probe = this.deps.getProbe();
+    if (!probe) {
+      this.cachedItems = null;
+      this.cachedAtMs = 0;
+      this.cachedScopeKey = "";
+      return [];
+    }
     const scopeKey = makeAutocompleteScopeKey(probe);
-    if (cachedScopeKey !== scopeKey) {
-      cachedItems = null;
-      cachedAtMs = 0;
-      cachedScopeKey = scopeKey;
+    if (this.cachedScopeKey !== scopeKey) {
+      this.cachedItems = null;
+      this.cachedAtMs = 0;
+      this.cachedScopeKey = scopeKey;
     }
-    if (cachedItems && Date.now() - cachedAtMs < AUTOCOMPLETE_CACHE_TTL_MS) return cachedItems;
-    if (cachedItems) {
-      void refreshAsync().catch(() => undefined);
-      return cachedItems;
+    if (this.cachedItems && Date.now() - this.cachedAtMs < AUTOCOMPLETE_CACHE_TTL_MS) return this.cachedItems;
+    if (this.cachedItems) {
+      void this.refreshAsync().catch(() => undefined);
+      return this.cachedItems;
     }
-    const seeded = deps.service.listCachedSessions({
+    const seeded = this.deps.service.listCachedSessions({
       cwd: probe.cwd,
       scope: "all",
       currentSessionId: probe.currentSessionId,
-      includeRefKeys: new Set(deps.getAttachedRefs().map((r) => r.refKey)),
+      includeRefKeys: new Set(this.deps.getAttachedRefs().map((r) => r.refKey)),
     });
     if (seeded.length > 0) {
-      cachedItems = seeded;
-      void refreshAsync().catch(() => undefined);
+      this.cachedItems = seeded;
+      void this.refreshAsync().catch(() => undefined);
       return seeded;
     }
     try {
-      return (await awaitWithSignal(refreshAsync(), signal)) ?? cachedItems ?? [];
+      return (await awaitWithSignal(this.refreshAsync(), signal)) ?? this.cachedItems ?? [];
     } catch {
-      return cachedItems ?? [];
+      return this.cachedItems ?? [];
     }
-  };
+  }
+}
+
+function createSessionRefCandidateLoader(deps: SessionRefAutocompleteDeps) {
+  const cache = new SessionRefCandidateCache(deps);
+  return (signal?: AbortSignal) => cache.load(signal);
+}
+
+function isProviderWrappedInChain(provider: AutocompleteProvider, marker: symbol): boolean {
+  let cur: unknown = provider;
+  const seen = new Set<unknown>();
+  while (cur && typeof cur === "object" && !seen.has(cur)) {
+    seen.add(cur);
+    const rec = cur as Record<symbol, unknown>;
+    if (rec[marker]) return true;
+    cur = rec[TEA_AUTOCOMPLETE_BASE];
+  }
+  return false;
 }
 
 export function wrapSessionRefAutocompleteProvider(
   base: AutocompleteProvider,
   deps: SessionRefAutocompleteDeps,
 ): AutocompleteProvider {
-  if ((base as unknown as Record<symbol, unknown>)[SESSION_REF_PROVIDER_WRAPPED]) return base;
+  if (isProviderWrappedInChain(base, SESSION_REF_PROVIDER_WRAPPED)) return base;
   const loadCandidates = createSessionRefCandidateLoader(deps);
   const triggerCharacters = Array.from(new Set([...(base.triggerCharacters ?? []), "#"]));
-  const wrapped: AutocompleteProvider & { [SESSION_REF_PROVIDER_WRAPPED]: true } = {
+  const wrapped: AutocompleteProvider & {
+    [SESSION_REF_PROVIDER_WRAPPED]: true;
+    [TEA_AUTOCOMPLETE_BASE]: AutocompleteProvider;
+  } = {
     [SESSION_REF_PROVIDER_WRAPPED]: true,
+    [TEA_AUTOCOMPLETE_BASE]: base,
     triggerCharacters,
     async getSuggestions(lines, cursorLine, cursorCol, options): Promise<AutocompleteSuggestions | null> {
       const hit = extractSessionRefAutocompletePrefix(lines[cursorLine] ?? "", cursorCol);

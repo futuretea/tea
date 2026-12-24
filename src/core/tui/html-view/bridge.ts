@@ -56,12 +56,14 @@ export function buildTeaBridgeBootstrapScript(bridgeNonce: string): string {
 }
 
 export function parseBridgePayload(rawPayload: string, expectedNonce: string): BridgePayloadOutcome {
-  let parsed: Record<string, unknown>;
+  let raw: unknown;
   try {
-    parsed = JSON.parse(rawPayload) as Record<string, unknown>;
+    raw = JSON.parse(rawPayload);
   } catch {
     return { kind: "ignore" };
   }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { kind: "ignore" };
+  const parsed = raw as Record<string, unknown>;
   if (parsed.nonce !== expectedNonce) return { kind: "ignore" };
 
   if (parsed.action === "error") {

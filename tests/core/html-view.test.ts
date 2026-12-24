@@ -18,7 +18,7 @@ import {
   buildTeaBridgeBootstrapScript,
   createHtmlBrowserSession,
 } from "../../src/core/tui/html-view/browser-session.js";
-import { HtmlInputCoalescer } from "../../src/core/tui/html-view/bridge.js";
+import { HtmlInputCoalescer, parseBridgePayload } from "../../src/core/tui/html-view/bridge.js";
 import {
   buildChromiumArgs,
   createChromiumDisposers,
@@ -507,5 +507,55 @@ describe("createHtmlBrowserSession with mocked CDP transport", () => {
 
     await session.close();
     expect(disposeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores non-object JSON bridge payloads without throwing and aborts cleanly during CDP connect", async () => {
+    expect(parseBridgePayload("null", "nonce-1")).toEqual({ kind: "ignore" });
+    expect(parseBridgePayload("[]", "nonce-1")).toEqual({ kind: "ignore" });
+    expect(parseBridgePayload("123", "nonce-1")).toEqual({ kind: "ignore" });
+
+    const cwd = makeTempDir("tea-html-abort-");
+    const ac = new AbortController();
+    const disposeSpy = vi.fn(async () => {});
+    const cdpCloseSpy = vi.fn(async () => {});
+    const mockChromium: LaunchedChromium = {
+      wsEndpoint: "ws://127.0.0.1:9222/devtools/browser/test",
+      pid: 99998,
+      userDataDir: "/tmp/mock-profile-2",
+      dispose: disposeSpy,
+      disposeSync: vi.fn(),
+    };
+    const mockCdp: CdpTransport = {
+      send: vi.fn(async () => ({}) as never),
+      onEvent: () => () => {},
+      onClose: () => () => {},
+      close: cdpCloseSpy,
+    };
+
+    await expect(
+      createHtmlBrowserSession({
+        executablePath: "/mock/chrome",
+        source: { kind: "inline", html: "<p>abort</p>" },
+        cwd,
+        initialViewport: { widthPx: 720, heightPx: 360 },
+        signal: ac.signal,
+        callbacks: {
+          onFrame: () => {},
+          onBridgeSubmit: vi.fn(),
+          onBridgeCancel: vi.fn(),
+          onStatus: vi.fn(),
+          onFatalError: vi.fn(),
+        },
+        deps: {
+          launchChromium: async () => mockChromium,
+          connectCdp: async () => {
+            ac.abort();
+            return mockCdp;
+          },
+        },
+      }),
+    ).rejects.toThrow("aborted during startup");
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(cdpCloseSpy).toHaveBeenCalledTimes(1);
   });
 });

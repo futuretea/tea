@@ -97,8 +97,9 @@ function notifyCommandOutcome(ctx: ExtensionContext, outcome: HtmlViewPanelOutco
 
 interface HtmlViewPanelLifecycle {
   getEpoch(): number;
-  hasActivePanel(): boolean;
-  setActiveClose(close: HtmlPanelCloseFn | null): void;
+  tryAcquire(): number | null;
+  setActiveClose(token: number, close: HtmlPanelCloseFn): void;
+  release(token: number): void;
 }
 
 function registerHtmlViewTool(
@@ -140,7 +141,8 @@ function registerHtmlViewTool(
         const formatted = formatHtmlViewModelResult(normalized.request, { kind: "ui_unavailable" });
         return { content: [{ type: "text", text: formatted.text }], details: formatted.details };
       }
-      if (lifecycle.hasActivePanel()) {
+      const token = lifecycle.tryAcquire();
+      if (token === null) {
         const formatted = formatHtmlViewModelResult(normalized.request, {
           kind: "error",
           message: "Another HTML view panel is already open.",
@@ -149,16 +151,22 @@ function registerHtmlViewTool(
       }
 
       const startEpoch = lifecycle.getEpoch();
-      const outcome = await openHtmlViewInlinePanel(
-        pi,
-        normalized.request,
-        ctx,
-        signal,
-        env,
-        (close) => lifecycle.setActiveClose(close),
-        () => lifecycle.setActiveClose(null),
-        deps,
-      );
+      let outcome: HtmlViewPanelOutcome;
+      try {
+        outcome = await openHtmlViewInlinePanel(
+          pi,
+          normalized.request,
+          ctx,
+          signal,
+          env,
+          (close) => lifecycle.setActiveClose(token, close),
+          () => lifecycle.release(token),
+          deps,
+          () => lifecycle.getEpoch() !== startEpoch,
+        );
+      } finally {
+        lifecycle.release(token);
+      }
       const effectiveOutcome: HtmlViewPanelOutcome =
         lifecycle.getEpoch() !== startEpoch ? { kind: "aborted" } : outcome;
       const formatted = formatHtmlViewModelResult(normalized.request, effectiveOutcome);
@@ -181,26 +189,36 @@ function registerHtmlSlashCommand(
         ctx.ui?.notify?.("Usage: /html <workspace-html-file>", "info");
         return;
       }
-      if (lifecycle.hasActivePanel()) {
-        ctx.ui?.notify?.("Another HTML view panel is already open.", "warning");
-        return;
-      }
       const normalized = normalizeHtmlViewRequest({ file: fileArg });
       if (!normalized.ok) {
         ctx.ui?.notify?.(normalized.error, "error");
         return;
       }
-      const outcome = await openHtmlViewInlinePanel(
-        pi,
-        normalized.request,
-        ctx,
-        undefined,
-        env,
-        (close) => lifecycle.setActiveClose(close),
-        () => lifecycle.setActiveClose(null),
-        deps,
-      );
-      notifyCommandOutcome(ctx, outcome);
+      const token = lifecycle.tryAcquire();
+      if (token === null) {
+        ctx.ui?.notify?.("Another HTML view panel is already open.", "warning");
+        return;
+      }
+      const startEpoch = lifecycle.getEpoch();
+      let outcome: HtmlViewPanelOutcome;
+      try {
+        outcome = await openHtmlViewInlinePanel(
+          pi,
+          normalized.request,
+          ctx,
+          undefined,
+          env,
+          (close) => lifecycle.setActiveClose(token, close),
+          () => lifecycle.release(token),
+          deps,
+          () => lifecycle.getEpoch() !== startEpoch,
+        );
+      } finally {
+        lifecycle.release(token);
+      }
+      const effectiveOutcome: HtmlViewPanelOutcome =
+        lifecycle.getEpoch() !== startEpoch ? { kind: "aborted" } : outcome;
+      notifyCommandOutcome(ctx, effectiveOutcome);
     },
   });
 }
@@ -211,10 +229,13 @@ export function registerHtmlViewExtension(
   deps: HtmlViewHostDeps = {},
 ): void {
   let closeRunningPanel: HtmlPanelCloseFn | null = null;
+  let activeToken: number | null = null;
+  let nextToken = 0;
   let sessionEpoch = 0;
 
   const abortRunningPanel = (sync: boolean) => {
     sessionEpoch += 1;
+    activeToken = null;
     const close = closeRunningPanel;
     closeRunningPanel = null;
     close?.({ kind: "aborted" }, { sync });
@@ -226,9 +247,20 @@ export function registerHtmlViewExtension(
 
   const lifecycle: HtmlViewPanelLifecycle = {
     getEpoch: () => sessionEpoch,
-    hasActivePanel: () => closeRunningPanel !== null,
-    setActiveClose: (close) => {
+    tryAcquire: () => {
+      if (activeToken !== null) return null;
+      nextToken += 1;
+      activeToken = nextToken;
+      return activeToken;
+    },
+    setActiveClose: (token, close) => {
+      if (activeToken !== token) return;
       closeRunningPanel = close;
+    },
+    release: (token) => {
+      if (activeToken !== token) return;
+      activeToken = null;
+      closeRunningPanel = null;
     },
   };
 

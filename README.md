@@ -102,6 +102,7 @@ tea
 | `/ref [query \| <id> [prompt] \| list \| remove <id> \| clear \| help]` (or type `#` in prompt) | Pick & insert inline `#ref:...` historical session references directly while typing (`#`), or manage attached sessions (`Current` / `All Projects` / `Attached` tabs, pinned attached items, live toggle, `Ctrl+P` preview, `Ctrl+X` clear) inspected on demand via `read_referenced_session` |
 | `/snake` | Play Snake inside an inline TUI panel (`↑↓←→`/`WASD`/`hjkl` move, `Space` pause, `r` restart, saves best score to `<TEA_HOME>/snake-state.json`) |
 | `/novel [<path> \| list]` | Read local `.txt` novels inside an inline TUI panel with UTF-8/GB18030 decoding, searchable chapter TOC (`t`/`Tab`, `/`), CJK wrapping, and saved bookshelf progress (`<TEA_HOME>/novel-state.json`) |
+| `/html <file>` | Open and interact with a workspace HTML file inline inside the terminal via headless Chromium + Kitty/iTerm2 graphics (`html_view` tool also supports agent-rendered interactive HTML UIs with `window.tea.submit()`/`cancel()`) |
 
 ### Environment Variables
 
@@ -113,6 +114,7 @@ tea
 | `TEA_MCP_BIN` | Override bundled `tea-mcp` binary with a custom local executable path |
 | `TEA_GUARD_BIN` | Override bundled `tea-guard` binary with a custom local executable path |
 | `TEA_WORKFLOW_BIN` | Override bundled `tea-workflow` binary with a custom local executable path |
+| `TEA_HTML_VIEW_CHROME_BIN` | Override system Chromium/Chrome executable path used by `/html` and `html_view` |
 | `TEA_NO_AUTO_UPDATE` | Set to `1` (`true`/`yes`) to disable startup update check notifications (also skipped under `CI` and `VITEST`) |
 | `BASH_DEFAULT_TIMEOUT_MS` | Default `bash`/`powershell` tool timeout in milliseconds when omitted (default `120000` / 120s) |
 | `BASH_MAX_TIMEOUT_MS` | Maximum `bash`/`powershell` tool timeout cap in milliseconds (default `600000` / 600s, clamped to Pi SDK's 32-bit timer limit) |

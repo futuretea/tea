@@ -8,6 +8,7 @@ import {
   type BtwMainActivitySnapshot,
   BtwMainSyncTracker,
   countSafeSeedEntries,
+  formatBtwMainToolArgsSummary,
 } from "../../src/core/btw/main-sync.js";
 import { createBtwSideSession } from "../../src/core/btw/side-session.js";
 import type { GuardrailsConfig } from "../../src/core/config-schema.js";
@@ -572,5 +573,69 @@ describe("BTW main-session incremental sync", () => {
     } finally {
       side.dispose();
     }
+  });
+
+  it("strips ANSI/OSC/BiDi before redacting secrets across sync & activity, trims orphan trailing toolResults, and preserves surrogate pairs", () => {
+    const secretTail = "Q".repeat(36);
+    const ansiWrappedSecret = `\x1b[31msk-ant-\x1b[0mapi03-${secretTail}\u202e\x1b]0;evil\x07`;
+
+    // 1. formatBtwMainToolArgsSummary strips ANSI/BiDi before redacting and avoids splitting trailing emoji surrogate pairs
+    const summarized = formatBtwMainToolArgsSummary("bash", { command: `curl -H ${ansiWrappedSecret}` });
+    expect(summarized).toBeDefined();
+    expect(summarized).not.toContain(secretTail);
+    expect(summarized).not.toContain("\x1b");
+    expect(summarized).not.toContain("\u202e");
+
+    const emojiCmd = `${"x".repeat(118)}😀tail`;
+    const truncated = formatBtwMainToolArgsSummary("bash", { command: emojiCmd })!;
+    expect(truncated.endsWith("…")).toBe(true);
+    const beforeEllipsis = truncated.charCodeAt(truncated.length - 2);
+    expect(beforeEllipsis < 0xd800 || beforeEllipsis > 0xdbff).toBe(true);
+
+    // 2. BtwMainSyncTracker.consumeDelta sanitizes ANSI/BiDi before redaction (toolName, content, live activity)
+    const tracker = new BtwMainSyncTracker(true);
+    tracker.seedSession("/tmp", { entries: [], leafId: null });
+    const delta = tracker.consumeDelta({
+      entries: [
+        {
+          type: "message",
+          id: "e1",
+          parentId: null,
+          timestamp: "2026-01-01T00:00:00.000Z",
+          message: { role: "user", content: `Check ${ansiWrappedSecret}` },
+        },
+      ],
+      leafId: "e1",
+      activity: {
+        busy: true,
+        activeTools: [{ toolCallId: "t1", toolName: "bash\x1b[31m", argsSummary: ansiWrappedSecret }],
+        streamingText: `Draft ${ansiWrappedSecret}`,
+      },
+    });
+    expect(delta).toBeTruthy();
+    expect(delta).not.toContain(secretTail);
+    expect(delta).not.toContain("\x1b");
+    expect(delta).not.toContain("\u202e");
+
+    // 3. BtwMainActivityTracker rollover sanitizes ANSI-wrapped secrets before slicing
+    const act = new BtwMainActivityTracker();
+    act.onAgentStart();
+    act.onMessageStart("assistant");
+    act.onMessageUpdate("assistant", {
+      type: "text_delta",
+      delta: `${"a".repeat(2_020)}${ansiWrappedSecret}${"b".repeat(1_990)}`,
+    });
+    const snap = act.snapshot();
+    expect(snap.streamingText).toBeDefined();
+    expect(snap.streamingText).not.toContain(secretTail);
+    expect(snap.streamingText).not.toContain("\x1b");
+
+    // 4. countSafeSeedEntries trims orphan trailing toolResult runs with no preceding assistant toolCall
+    const projected = [
+      { sourceEntry: { id: "u1" }, messages: [{ role: "user", content: "hi" }] },
+      { sourceEntry: { id: "tr1" }, messages: [{ role: "toolResult", toolCallId: "orphan-1", content: "out" }] },
+      { sourceEntry: { id: "tr2" }, messages: [{ role: "toolResult", toolCallId: "orphan-2", content: "out2" }] },
+    ];
+    expect(countSafeSeedEntries(projected as never)).toBe(1);
   });
 });

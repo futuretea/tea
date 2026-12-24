@@ -192,10 +192,8 @@ export class TeaHtmlViewPanel {
         }
       },
       (err) => {
-        if (this.closed) {
-          process.removeListener("exit", this.onProcessExit);
-          return;
-        }
+        process.removeListener("exit", this.onProcessExit);
+        if (this.closed) return;
         const message = err instanceof Error ? err.message : String(err);
         this.closeWith({ kind: "error", message: sanitizeTerminalInlineText(message) });
       },
@@ -412,7 +410,7 @@ export class TeaHtmlViewPanel {
     }
     if (this.session) {
       this.closeActiveSession(sync);
-    } else if (sync) {
+    } else {
       process.removeListener("exit", this.onProcessExit);
     }
     this.onDone(outcome);
@@ -514,7 +512,9 @@ export async function openHtmlViewInlinePanel(
   onPanelOpen: (close: HtmlPanelCloseFn) => void,
   onPanelClose: () => void,
   deps: HtmlViewHostDeps = {},
+  isStale?: () => boolean,
 ): Promise<HtmlViewPanelOutcome> {
+  if (isStale?.()) return { kind: "aborted" };
   const preflight = preflightHtmlViewOpen(request, ctx, signal, env, deps);
   if (!preflight.ok) return preflight.outcome;
 
@@ -528,7 +528,7 @@ export async function openHtmlViewInlinePanel(
   try {
     const outcome = await ctx.ui.custom<HtmlViewPanelOutcome>(
       (tui, theme, _kb, done) => {
-        if (signal?.aborted) {
+        if (signal?.aborted || isStale?.()) {
           done({ kind: "aborted" });
           return { render: () => [], invalidate: () => {} };
         }

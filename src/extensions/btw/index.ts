@@ -219,7 +219,6 @@ function createSideSessionPromise(
   };
   const initialPolicy = readLivePolicy();
   const readMainSession = () => readBtwMainSessionSnapshot(ctrl.activeCtx ?? ctx, ctrl.mainActivity);
-  const initialMain = readMainSession();
   const modelRuntime = ctrl.runtimeCache.peek(teaHome);
 
   const target = resolveBtwSessionModelAndEffort({ ctx, mode, pi, teaHome, env });
@@ -235,8 +234,6 @@ function createSideSessionPromise(
     modelRuntime,
     thinkingLevel: target.thinkingLevel,
     extraReadonlyTools: target.extraReadonlyTools,
-    mainEntries: initialMain.entries,
-    mainLeafId: initialMain.leafId,
     readMainSession,
     onEvent: (ev) => handleBtwStreamEvent(ctrl, ctx, gen, ev),
     onUsage: (record) => {

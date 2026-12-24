@@ -56,8 +56,46 @@ export function buildSessionRefSlug(title: string, fallbackId: string): string {
   return clipped.replace(/-+$/, "");
 }
 
-export function formatSessionRefToken(item: Pick<SessionCatalogEntry, "id" | "title">): string {
-  const shortId = sanitizeTerminalInlineText(item.id).slice(0, 8) || "session";
+export function computeUniqueSessionRefPrefixes(
+  items: ReadonlyArray<Pick<SessionCatalogEntry, "id">>,
+  minLen = 8,
+): ReadonlyMap<string, string> {
+  const sanitized = items.map((item) => ({
+    id: item.id,
+    clean: sanitizeTerminalInlineText(item.id) || "session",
+  }));
+  const result = new Map<string, string>();
+  const candidateLens = [minLen, 13, 18];
+  for (const entry of sanitized) {
+    const lower = entry.clean.toLowerCase();
+    let chosen = entry.clean;
+    for (const len of candidateLens) {
+      if (entry.clean.length <= len) {
+        chosen = entry.clean;
+        break;
+      }
+      const prefixLower = lower.slice(0, len);
+      const collides = sanitized.some(
+        (other) => other.id !== entry.id && other.clean.toLowerCase().startsWith(prefixLower),
+      );
+      if (!collides) {
+        chosen = entry.clean.slice(0, len);
+        break;
+      }
+    }
+    result.set(entry.id, chosen);
+  }
+  return result;
+}
+
+export function formatSessionRefToken(
+  item: Pick<SessionCatalogEntry, "id" | "title">,
+  shortIdOverride?: string,
+): string {
+  const shortId =
+    (shortIdOverride ? sanitizeTerminalInlineText(shortIdOverride) : "") ||
+    sanitizeTerminalInlineText(item.id).slice(0, 8) ||
+    "session";
   const slug = buildSessionRefSlug(item.title, item.id);
   return slug ? `#ref:${slug}:${shortId}` : `#ref:${shortId}`;
 }
@@ -87,6 +125,27 @@ function matchFencedCodeSpan(text: string, start: number): number | undefined {
   return pos;
 }
 
+function scanBacktickRun(text: string, start: number): number {
+  let end = start;
+  while (end < text.length && text[end] === "`") end += 1;
+  return end - start;
+}
+
+function findInlineCodeEnd(text: string, afterOpen: number, tickCount: number): number {
+  let i = afterOpen;
+  while (i < text.length) {
+    if (text[i] === "\n") return -1;
+    if (text[i] === "`") {
+      const run = scanBacktickRun(text, i);
+      if (run === tickCount) return i + run;
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
 function findExcludedCodeSpans(text: string): TextSpan[] {
   const spans: TextSpan[] = [];
   let i = 0;
@@ -103,12 +162,11 @@ function findExcludedCodeSpans(text: string): TextSpan[] {
     }
     const ch = text[i]!;
     if (ch === "`") {
-      let ticks = 1;
-      while (i + ticks < text.length && text[i + ticks] === "`") ticks += 1;
-      const closeIdx = text.indexOf("`".repeat(ticks), i + ticks);
-      if (closeIdx !== -1) {
-        spans.push({ start: i, end: closeIdx + ticks });
-        i = closeIdx + ticks;
+      const ticks = scanBacktickRun(text, i);
+      const endIdx = findInlineCodeEnd(text, i + ticks, ticks);
+      if (endIdx !== -1) {
+        spans.push({ start: i, end: endIdx });
+        i = endIdx;
       } else {
         i += ticks;
       }

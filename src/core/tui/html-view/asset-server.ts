@@ -91,7 +91,10 @@ function checkScopedPathRules(
 function openScopedFileDescriptor(
   canonicalPath: string,
 ): { readonly ok: true; readonly fd: number; readonly size: number } | { readonly ok: false; readonly status: number; readonly error: string } {
-  const flags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+  const flags =
+    constants.O_RDONLY |
+    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0) |
+    (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
   let fd: number;
   try {
     fd = openSync(canonicalPath, flags);
@@ -238,6 +241,9 @@ function serveScopedFile(
     return;
   }
   const stream = createReadStream("", { fd: opened.fd, autoClose: true });
+  res.once("close", () => {
+    if (!res.writableEnded) stream.destroy();
+  });
   stream.on("error", () => {
     if (!res.headersSent) sendPlainError(res, 500, "Failed to read asset.");
     else res.destroy();

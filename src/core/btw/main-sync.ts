@@ -4,6 +4,7 @@ import {
   buildSessionProjection,
 } from "@earendil-works/pi-coding-agent";
 import { truncateHeadTail } from "../guard/output-truncation.js";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../guardrails.js";
 
 export const BTW_MAIN_SYNC_MESSAGE_TYPE = "tea-btw-main-sync";
@@ -41,7 +42,8 @@ export interface SeededBtwSession {
 }
 
 function sanitizeAndTruncate(raw: string, maxChars: number, headRatio = 0.45): string {
-  const redacted = redactHighConfidenceSecrets(raw).text.trim();
+  const cleaned = sanitizeTerminalMultilineText(raw, { tabReplacement: " " });
+  const redacted = redactHighConfidenceSecrets(cleaned).text.trim();
   if (!redacted) return "";
   return truncateHeadTail(redacted, { maxChars, headRatio }).text;
 }
@@ -58,6 +60,21 @@ function extractTextAndImageSummary(content: unknown): { text: string; imageCoun
     else if (block.type === "image") imageCount += 1;
   }
   return { text: texts.join(""), imageCount };
+}
+
+function summarizeSingleToolArg(rawVal: unknown): string | undefined {
+  if (typeof rawVal !== "string") return undefined;
+  const firstLine = rawVal.split(/\r?\n/u).find((line) => line.trim().length > 0)?.trim() ?? "";
+  if (!firstLine) return undefined;
+  const cleaned = sanitizeTerminalInlineText(firstLine);
+  if (!cleaned) return undefined;
+  const redacted = redactHighConfidenceSecrets(cleaned).text.replace(/\s+/gu, " ").trim();
+  if (!redacted) return undefined;
+  if (redacted.length <= MAX_TOOL_ARG_CHARS) return redacted;
+  let cut = MAX_TOOL_ARG_CHARS - 1;
+  const lastCode = redacted.charCodeAt(cut - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) cut -= 1;
+  return `${redacted.slice(0, cut)}…`;
 }
 
 export function formatBtwMainToolArgsSummary(toolName: string, args: unknown): string | undefined {
@@ -77,12 +94,8 @@ export function formatBtwMainToolArgsSummary(toolName: string, args: unknown): s
           ["action", rec.action],
         ];
   for (const [, rawVal] of candidates) {
-    if (typeof rawVal !== "string") continue;
-    const firstLine = rawVal.split(/\r?\n/u).find((line) => line.trim().length > 0)?.trim() ?? "";
-    if (!firstLine) continue;
-    const redacted = redactHighConfidenceSecrets(firstLine).text.replace(/\s+/gu, " ").trim();
-    if (redacted.length <= MAX_TOOL_ARG_CHARS) return redacted;
-    return `${redacted.slice(0, MAX_TOOL_ARG_CHARS - 1)}…`;
+    const summary = summarizeSingleToolArg(rawVal);
+    if (summary) return summary;
   }
   return undefined;
 }
@@ -148,7 +161,9 @@ function findUnclosedToolTurnEntryIdx(flat: readonly FlatProjectedMessage[], end
     idx -= 1;
   }
   const prev = idx >= 0 ? flat[idx] : undefined;
-  if (!prev || prev.msg.role !== "assistant" || !hasAnyToolCallPart(prev.msg.content)) return -1;
+  if (!prev || prev.msg.role !== "assistant" || !hasAnyToolCallPart(prev.msg.content)) {
+    return flat[idx + 1]!.entryIdx;
+  }
   return areAllToolCallsSatisfied(prev.msg.content, resultIds) ? -1 : prev.entryIdx;
 }
 
@@ -164,8 +179,9 @@ export function countSafeSeedEntries(projected: readonly ProjectedSessionEntry[]
     const trimTo = findUnclosedToolTurnEntryIdx(flat, endFlat);
     if (trimTo < 0) break;
     limitEntryCount = trimTo;
-    const nextEnd = flat.findIndex((item) => item.entryIdx >= limitEntryCount);
-    endFlat = nextEnd < 0 ? 0 : nextEnd;
+    while (endFlat > 0 && flat[endFlat - 1]!.entryIdx >= limitEntryCount) {
+      endFlat -= 1;
+    }
   }
   return limitEntryCount;
 }
@@ -176,8 +192,9 @@ function formatAssistantToolCalls(content: unknown): string[] {
   for (const part of content) {
     if (!part || typeof part !== "object") continue;
     const block = part as { type?: unknown; name?: unknown; arguments?: unknown };
-    if (block.type !== "toolCall" || typeof block.name !== "string" || !block.name.trim()) continue;
-    const name = block.name.trim();
+    if (block.type !== "toolCall" || typeof block.name !== "string") continue;
+    const name = sanitizeTerminalInlineText(block.name).trim();
+    if (!name) continue;
     const summary = formatBtwMainToolArgsSummary(name, block.arguments);
     calls.push(summary ? `${name}(${JSON.stringify(summary)})` : `${name}()`);
   }
@@ -211,7 +228,8 @@ function formatAssistantMessage(msg: Record<string, unknown>): string | null {
 }
 
 function formatToolResultMessage(msg: Record<string, unknown>): string | null {
-  const toolName = typeof msg.toolName === "string" && msg.toolName.trim() ? msg.toolName.trim() : "tool";
+  const cleanName = typeof msg.toolName === "string" ? sanitizeTerminalInlineText(msg.toolName).trim() : "";
+  const toolName = cleanName || "tool";
   const status = msg.isError ? "error" : "ok";
   const { text, imageCount } = extractTextAndImageSummary(msg.content);
   const body = sanitizeAndTruncate(text, MAX_TOOL_RESULT_CHARS);
@@ -241,7 +259,8 @@ function formatSummaryMessage(header: string, msg: Record<string, unknown>): str
 }
 
 function formatCustomMessage(msg: Record<string, unknown>): string | null {
-  const customType = typeof msg.customType === "string" && msg.customType.trim() ? msg.customType.trim() : "notice";
+  const cleanType = typeof msg.customType === "string" ? sanitizeTerminalInlineText(msg.customType).trim() : "";
+  const customType = cleanType || "notice";
   const { text } = extractTextAndImageSummary(msg.content);
   const body = sanitizeAndTruncate(text, MAX_CUSTOM_TEXT_CHARS);
   return body ? `[Notice (${customType})]: ${body}` : null;
@@ -272,9 +291,13 @@ function formatLiveActivitySection(
   if (activity?.busy) {
     const lines: string[] = [];
     if (activity.activeTools.length > 0) {
-      const formattedTools = activity.activeTools.map((tool) =>
-        tool.argsSummary ? `${tool.toolName}(${JSON.stringify(tool.argsSummary)})` : `${tool.toolName}()`,
-      );
+      const formattedTools = activity.activeTools.map((tool) => {
+        const safeName = sanitizeTerminalInlineText(tool.toolName).trim() || "tool";
+        const safeArgs = tool.argsSummary
+          ? redactHighConfidenceSecrets(sanitizeTerminalInlineText(tool.argsSummary)).text.replace(/\s+/gu, " ").trim()
+          : "";
+        return safeArgs ? `${safeName}(${JSON.stringify(safeArgs)})` : `${safeName}()`;
+      });
       lines.push(`Main session status: busy — running tools: ${formattedTools.join(", ")}`);
     } else {
       lines.push("Main session status: busy (generating response).");
@@ -385,6 +408,21 @@ export class BtwMainSyncTracker {
     };
   }
 
+  private collectUnseenDeltaBlocks(snapshot: BtwMainSessionSnapshot): string[] {
+    const blocks: string[] = [];
+    for (const entry of projectMainSessionSafely(snapshot)) {
+      const entryId = (entry.sourceEntry as { id?: unknown }).id;
+      const hasId = typeof entryId === "string" && entryId.length > 0;
+      if (hasId && this.seenEntryIds.has(entryId)) continue;
+      if (hasId) this.seenEntryIds.add(entryId);
+      for (const msg of entry.messages) {
+        const formatted = formatProjectedMessage(msg);
+        if (formatted) blocks.push(formatted);
+      }
+    }
+    return blocks;
+  }
+
   consumeDelta(snapshot: BtwMainSessionSnapshot | undefined): string | null {
     if (!this.enabled || !snapshot) return null;
     const isBusy = Boolean(snapshot.activity?.busy);
@@ -397,18 +435,7 @@ export class BtwMainSyncTracker {
       return null;
     }
 
-    const projected = projectMainSessionSafely(snapshot);
-    const blocks: string[] = [];
-    for (const entry of projected) {
-      const entryId = (entry.sourceEntry as { id?: unknown }).id;
-      const hasId = typeof entryId === "string" && entryId.length > 0;
-      if (hasId && this.seenEntryIds.has(entryId)) continue;
-      if (hasId) this.seenEntryIds.add(entryId);
-      for (const msg of entry.messages) {
-        const formatted = formatProjectedMessage(msg);
-        if (formatted) blocks.push(formatted);
-      }
-    }
+    const blocks = sameLeafAndCount ? [] : this.collectUnseenDeltaBlocks(snapshot);
 
     const liveStatus = formatLiveActivitySection(snapshot.activity, this.lastReportedBusy);
     this.lastRawLeafId = snapshot.leafId;

@@ -9,7 +9,11 @@ import {
   renderHtmlViewResultLines,
 } from "../../src/core/tui/html-view/panel-render.js";
 import { HTML_VIEW_TOOL_NAME } from "../../src/core/tui/html-view/schema.js";
-import type { FooterThemeAdapter, FooterThemeColor } from "../../src/core/tui-footer.js";
+import {
+  type FooterThemeAdapter,
+  type FooterThemeColor,
+  measureVisibleWidth,
+} from "../../src/core/tui-footer.js";
 import { registerHtmlViewExtension } from "../../src/extensions/tui/html-view/index.js";
 import { TeaHtmlViewPanel, type HtmlViewHostDeps } from "../../src/extensions/tui/html-view/panel-host.js";
 
@@ -426,5 +430,97 @@ describe("registerHtmlViewExtension runtime behavior", () => {
     );
     expect(rendered.layout.targetPageSize.widthPx).toBe(900);
     expect(rendered.layout.targetPageSize.heightPx).toBe(324);
+  });
+
+  it("clamps narrow widths 1..20, prevents exit-listener leaks on createSession failure, and guards pre-factory re-entrancy/stale epochs", async () => {
+    for (let w = 1; w <= 20; w += 1) {
+      const rendered = renderHtmlViewPanel(
+        {
+          title: "Very Long Panel Title For Narrow Width Check",
+          tallMode: false,
+          frame: null,
+          imageId: 1,
+          statusMessage: "Starting local Chromium session…",
+          terminalRows: 24,
+        },
+        w,
+        ANSI_THEME,
+        { protocol: "kitty", cellDimensions: { widthPx: 9, heightPx: 18 } },
+      );
+      for (const line of rendered.lines) {
+        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+      }
+    }
+
+    // 1. Rejecting createSession must not leak process.once('exit') listener
+    const { pi, tools, handlers, events } = makeFakePi();
+    const blockedEvents: unknown[] = [];
+    events.on("herdr:blocked", (ev) => blockedEvents.push(ev));
+    const createSessionSpy = vi.fn(async () => {
+      throw new Error("Chromium failed to start");
+    });
+    registerHtmlViewExtension(pi, {}, {
+      getCapabilities: () => ({ images: "kitty", trueColor: true, hyperlinks: true }),
+      detectBrowser: () => ({ ok: true, executablePath: "/mock/chrome", browserName: "Mock Chrome" }),
+      createSession: createSessionSpy,
+    });
+    const execute = tools.get(HTML_VIEW_TOOL_NAME)!.execute as (
+      id: string,
+      params: unknown,
+      signal: AbortSignal | undefined,
+      onUpdate: unknown,
+      ctx: ExtensionContext,
+    ) => Promise<{ details: { status: string; message?: string } }>;
+
+    const exitBefore = process.listenerCount("exit");
+    const ctxFail = {
+      cwd: process.cwd(),
+      hasUI: true,
+      ui: {
+        custom: vi.fn(
+          async (factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: unknown) => void) => TeaHtmlViewPanel) =>
+            await new Promise((resolve) => {
+              factory({ requestRender: vi.fn(), terminal: { columns: 80, rows: 30 } }, ANSI_THEME, undefined, resolve);
+            }),
+        ),
+      },
+    } as unknown as ExtensionContext;
+    const failRes = await execute("tc-fail", { html: "<p>fail</p>" }, undefined, undefined, ctxFail);
+    expect(failRes.details.status).toBe("error");
+    expect(process.listenerCount("exit")).toBe(exitBefore);
+
+    // 2. Pre-factory re-entrancy is rejected and stale sessionEpoch aborts before launching Chromium or emitting herdr:blocked
+    createSessionSpy.mockClear();
+    blockedEvents.length = 0;
+    let releaseQueuedFactory: (() => void) | null = null;
+    const ctxQueued = {
+      cwd: process.cwd(),
+      hasUI: true,
+      ui: {
+        custom: vi.fn(
+          async (factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: unknown) => void) => unknown) => {
+            await new Promise<void>((r) => {
+              releaseQueuedFactory = r;
+            });
+            return await new Promise((resolve) => {
+              factory({ requestRender: vi.fn(), terminal: { columns: 80, rows: 30 } }, ANSI_THEME, undefined, resolve);
+            });
+          },
+        ),
+      },
+    } as unknown as ExtensionContext;
+
+    const first = execute("tc-q1", { html: "<p>q1</p>" }, undefined, undefined, ctxQueued);
+    const second = await execute("tc-q2", { html: "<p>q2</p>" }, undefined, undefined, ctxQueued);
+    expect(second.details.status).toBe("error");
+    expect(second.details.message).toContain("already open");
+
+    // Fire session_tree BEFORE queued factory runs -> factory must immediately abort without launching Chromium or emitting herdr:blocked
+    for (const fn of handlers.get("session_tree") ?? []) fn();
+    releaseQueuedFactory!();
+    const firstRes = await first;
+    expect(firstRes.details.status).toBe("aborted");
+    expect(createSessionSpy).not.toHaveBeenCalled();
+    expect(blockedEvents).toEqual([]);
   });
 });

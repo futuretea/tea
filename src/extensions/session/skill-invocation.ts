@@ -505,10 +505,16 @@ function applySkillAutocompleteCompletion(
   return { lines: nextLines, cursorLine, cursorCol: start + item.value.length + 1 };
 }
 
+const TEA_AUTOCOMPLETE_BASE = Symbol.for("tea.autocompleteWrappedBase");
+
 function wrapSkillAutocompleteProvider(pi: ExtensionAPI, base: AutocompleteProvider): AutocompleteProvider {
   if ((base as unknown as Record<symbol, unknown>)[SKILL_PROVIDER_WRAPPED]) return base;
-  const wrapped: AutocompleteProvider & { [SKILL_PROVIDER_WRAPPED]: true } = {
+  const wrapped: AutocompleteProvider & {
+    [SKILL_PROVIDER_WRAPPED]: true;
+    [TEA_AUTOCOMPLETE_BASE]: AutocompleteProvider;
+  } = {
     [SKILL_PROVIDER_WRAPPED]: true,
+    [TEA_AUTOCOMPLETE_BASE]: base,
     triggerCharacters: base.triggerCharacters,
     async getSuggestions(lines, cursorLine, cursorCol, options): Promise<AutocompleteSuggestions | null> {
       const hit = extractSkillAutocompletePrefix(lines[cursorLine] ?? "", cursorCol);

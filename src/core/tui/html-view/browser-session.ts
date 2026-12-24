@@ -156,8 +156,12 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
   async start(options: HtmlBrowserSessionOptions): Promise<void> {
     const launchBrowser = options.deps?.launchChromium ?? launchHeadlessChromium;
     const connectCdp = options.deps?.connectCdp ?? connectCdpWebSocket;
+    const onAbort = () => {
+      void this.close();
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      this.chromium = await launchBrowser({
+      const launched = await launchBrowser({
         executablePath: options.executablePath,
         ...(options.env ? { env: options.env } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
@@ -165,17 +169,26 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
         windowSize: { widthPx: this.currentSize.widthPx, heightPx: this.currentSize.heightPx },
       });
       if (options.signal?.aborted || this.closing) {
+        await launched.dispose().catch(() => {});
         throw new Error("HTML view session aborted during startup.");
       }
-      this.cdp = await connectCdp(this.chromium.wsEndpoint);
+      this.chromium = launched;
+      const connectedCdp = await connectCdp(launched.wsEndpoint);
+      if (options.signal?.aborted || this.closing) {
+        await connectedCdp.close().catch(() => {});
+        throw new Error("HTML view session aborted during startup.");
+      }
+      this.cdp = connectedCdp;
       this.unsubEvent = this.cdp.onEvent((event) => this.handleCdpEvent(event));
       this.unsubClose = this.cdp.onClose((reason) => {
         if (!this.closing && !this.bridgeSettled) this.callbacks.onFatalError(reason);
       });
-      await this.configureTargetAndNavigate();
+      await this.configureTargetAndNavigate(options.signal);
     } catch (err) {
       await this.close();
       throw err;
+    } finally {
+      options.signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -257,6 +270,9 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
     this.cleanupTimers();
     this.unsubEvent?.();
     this.unsubClose?.();
+    const activeCdp = this.cdp;
+    this.cdp = null;
+    if (activeCdp) void activeCdp.close().catch(() => {});
     this.chromium?.disposeSync();
     this.chromium = null;
     void this.assetServer.close().catch(() => {});
@@ -272,7 +288,7 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
     return created.targetId;
   }
 
-  private async configureTargetAndNavigate(): Promise<void> {
+  private async configureTargetAndNavigate(signal?: AbortSignal): Promise<void> {
     const cdp = this.cdp!;
     const [, , targetId] = await Promise.all([
       cdp.send("Browser.setDownloadBehavior", { behavior: "deny" }).catch(() => {}),
@@ -316,8 +332,12 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
       ),
     ]);
     await this.startScreencast(cdp, this.currentSize);
+    if (signal?.aborted || this.closing) {
+      throw new Error("HTML view session aborted during startup.");
+    }
 
     await cdp.send("Page.navigate", { url: this.assetServer.entryUrl }, this.sessionId);
+    if (signal?.aborted || this.closing) return;
 
     this.fallbackTimer = setTimeout(() => {
       this.fallbackTimer = null;

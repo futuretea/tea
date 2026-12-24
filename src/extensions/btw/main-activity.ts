@@ -5,6 +5,7 @@ import {
   type BtwMainSessionSnapshot,
   formatBtwMainToolArgsSummary,
 } from "../../core/btw/main-sync.js";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 
 const MAX_ACTIVE_TOOLS = 8;
@@ -45,8 +46,9 @@ export class BtwMainActivityTracker {
       this.busy = true;
       this.streamingText += assistantEvent.delta;
       if (this.streamingText.length > MAX_STREAMING_BUFFER_CHARS) {
-        // Redact before slicing so secrets straddling the rollover boundary cannot be sheared and leaked (REVIEW.md #10).
-        this.streamingText = redactHighConfidenceSecrets(this.streamingText).text;
+        // Sanitize and redact before slicing so ANSI-wrapped or boundary-straddling secrets cannot leak (REVIEW.md #10).
+        const cleaned = sanitizeTerminalMultilineText(this.streamingText, { tabReplacement: " " });
+        this.streamingText = redactHighConfidenceSecrets(cleaned).text;
         if (this.streamingText.length > MAX_STREAMING_BUFFER_CHARS) {
           let start = this.streamingText.length - KEEP_STREAMING_TAIL_CHARS;
           const code = this.streamingText.charCodeAt(start);
@@ -65,16 +67,18 @@ export class BtwMainActivityTracker {
 
   onToolStart(event: { toolCallId?: unknown; toolName?: unknown; args?: unknown }): void {
     if (typeof event.toolCallId !== "string" || !event.toolCallId) return;
-    if (typeof event.toolName !== "string" || !event.toolName) return;
+    if (typeof event.toolName !== "string") return;
+    const cleanName = sanitizeTerminalInlineText(event.toolName).trim();
+    if (!cleanName) return;
     this.busy = true;
     if (!this.activeTools.has(event.toolCallId) && this.activeTools.size >= MAX_ACTIVE_TOOLS) {
       const oldestKey = this.activeTools.keys().next().value;
       if (oldestKey !== undefined) this.activeTools.delete(oldestKey);
     }
-    const argsSummary = formatBtwMainToolArgsSummary(event.toolName, event.args);
+    const argsSummary = formatBtwMainToolArgsSummary(cleanName, event.args);
     this.activeTools.set(event.toolCallId, {
       toolCallId: event.toolCallId,
-      toolName: event.toolName,
+      toolName: cleanName,
       ...(argsSummary ? { argsSummary } : {}),
     });
   }

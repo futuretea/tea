@@ -195,6 +195,7 @@ export class TeaSessionRefPanel {
     const toggled = this.state.toggleRowAt(rowIdx);
     if (!toggled) return undefined;
     this.applyToggle(toggled);
+    if (this.state.snapshot.previewOpen) this.ensureOutlineLoaded(toggled.item);
     this.tui.requestRender();
     return { handled: true };
   }
@@ -264,20 +265,21 @@ export interface OpenSessionRefPanelParams {
 async function openFallbackSelectRefPanel(
   params: OpenSessionRefPanelParams,
   startEpoch: number,
+  panelSignal: AbortSignal,
 ): Promise<SessionRefPanelOutcome | undefined> {
-  const { ctx, currentItems, attachedRefs, loadCurrentSessions, loadAllSessions, onToggle, signal, getEpoch } = params;
+  const { ctx, currentItems, attachedRefs, loadCurrentSessions, loadAllSessions, onToggle, getEpoch } = params;
   if (!ctx.hasUI || typeof ctx.ui?.select !== "function") return undefined;
-  const loadedCurrent = loadCurrentSessions ? await loadCurrentSessions(signal) : currentItems;
-  const items = loadedCurrent.length > 0 ? loadedCurrent : await loadAllSessions(signal);
-  if (signal?.aborted || getEpoch() !== startEpoch || items.length === 0) return undefined;
+  const loadedCurrent = loadCurrentSessions ? await loadCurrentSessions(panelSignal) : currentItems;
+  const items = loadedCurrent.length > 0 ? loadedCurrent : await loadAllSessions(panelSignal);
+  if (panelSignal.aborted || getEpoch() !== startEpoch || items.length === 0) return undefined;
 
   const attachedSet = new Set(attachedRefs.map((r) => r.refKey));
   const options = items.map((item) => {
     const mark = attachedSet.has(item.refKey) ? "[attached] " : "";
     return `${mark}${sanitizeTerminalInlineText(item.id).slice(0, 8)} · ${sanitizeTerminalInlineText(item.title)}`;
   });
-  const picked = await ctx.ui.select("Toggle session reference", options, { signal });
-  if (!picked || signal?.aborted || getEpoch() !== startEpoch) return undefined;
+  const picked = await ctx.ui.select("Toggle session reference", options, { signal: panelSignal });
+  if (!picked || panelSignal.aborted || getEpoch() !== startEpoch) return undefined;
   const chosen = items[options.indexOf(picked)];
   if (!chosen) return undefined;
 
@@ -313,10 +315,6 @@ export async function openSessionRefPanel(params: OpenSessionRefPanelParams): Pr
   if (signal?.aborted) return undefined;
   const startEpoch = getEpoch();
 
-  if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") {
-    return openFallbackSelectRefPanel(params, startEpoch);
-  }
-
   const panelAbort = new AbortController();
   let closer: (() => void) | null = null;
   const onExternalAbort = (): void => {
@@ -325,8 +323,24 @@ export async function openSessionRefPanel(params: OpenSessionRefPanelParams): Pr
   };
   signal?.addEventListener("abort", onExternalAbort, { once: true });
 
+  if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") {
+    closer = () => panelAbort.abort();
+    setActiveCloser(closer);
+    try {
+      return await openFallbackSelectRefPanel(params, startEpoch, panelAbort.signal);
+    } finally {
+      panelAbort.abort();
+      signal?.removeEventListener("abort", onExternalAbort);
+      clearActiveCloser(closer);
+    }
+  }
+
   try {
     const outcome = await ctx.ui.custom<SessionRefPanelOutcome>((tui, theme, _keybindings, done) => {
+      if (signal?.aborted || getEpoch() !== startEpoch) {
+        done({ kind: "close", selectedKeys: attachedRefs.map((r) => r.refKey), itemsByKey: new Map() });
+        return { render: () => [], invalidate: () => {} };
+      }
       const panel = new TeaSessionRefPanel(
         {
           currentItems,

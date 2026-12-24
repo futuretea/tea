@@ -9,7 +9,8 @@ import { SessionRefPanelState } from "../../src/core/tui/session-ref/panel-state
 import type { SessionListItem } from "../../src/core/tui/session-ref/service.js";
 import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
 import { registerSessionRefExtension } from "../../src/extensions/session/session-ref-ext.js";
-import { openSessionRefPanel } from "../../src/extensions/session/session-ref-panel-host.js";
+import { openSessionRefPanel, TeaSessionRefPanel } from "../../src/extensions/session/session-ref-panel-host.js";
+import { wrapSessionRefAutocompleteProvider } from "../../src/extensions/session/session-ref-autocomplete.js";
 import {
   READ_REFERENCED_SESSION_TOOL,
   SESSION_REF_DOCK_WIDGET_KEY,
@@ -554,5 +555,78 @@ describe("tui/session-ref", () => {
     } finally {
       stderrSpy.mockRestore();
     }
+  });
+
+  it("disambiguates colliding UUIDv7 prefixes in # autocomplete, loads preview on row click, and keeps provider wrapping idempotent under outer wrappers", async () => {
+    const root = makeTempDir("tea-sref-uuidv7-");
+    const teaHome = join(root, "tea-home");
+    const proj = join(root, "proj");
+    mkdirSync(proj, { recursive: true });
+    writePiSessionFile(teaHome, proj, "0194abcd-1111-7000-8000-aaaaaaaaaaaa", "First auth pass", "Answer A.");
+    writePiSessionFile(teaHome, proj, "0194abcd-2222-7000-8000-bbbbbbbbbbbb", "Second auth pass", "Answer B.");
+
+    const harness = createExtensionHarness(teaHome, proj);
+    await harness.emit("session_start", { reason: "startup" });
+
+    const provider = harness.getAutocompleteProvider();
+    const res = await provider.getSuggestions(["看看 #auth"], 0, 8, { signal: new AbortController().signal });
+    expect(res?.items).toHaveLength(2);
+    const values = res!.items.map((i) => i.value);
+    expect(values.some((v) => v.endsWith(":0194abcd-1111"))).toBe(true);
+    expect(values.some((v) => v.endsWith(":0194abcd-2222"))).toBe(true);
+
+    // Selecting either suggestion resolves unambiguously on send
+    const sendRes = (await harness.emit("input", { text: `对比 ${values[0]}` }))[0] as { action: string };
+    expect(sendRes.action).toBe("continue");
+    expect(harness.getActiveTools()).toContain(READ_REFERENCED_SESSION_TOOL);
+
+    // Outer wrapper carrying tea.autocompleteWrappedBase preserves idempotency
+    const outerWrapper: AutocompleteProvider & { [key: symbol]: unknown } = {
+      [Symbol.for("tea.autocompleteWrappedBase")]: provider,
+      triggerCharacters: provider.triggerCharacters,
+      getSuggestions: provider.getSuggestions.bind(provider),
+      applyCompletion: provider.applyCompletion.bind(provider),
+    };
+    const rewrapped = wrapSessionRefAutocompleteProvider(outerWrapper, {
+      service: {} as never,
+      getProbe: () => undefined,
+      getAttachedRefs: () => [],
+    });
+    expect(rewrapped).toBe(outerWrapper);
+
+    // Clicking a row while previewOpen is true loads its outline preview
+    const loadOutlineSpy = vi.fn(() => ({ ok: true as const, lines: ["#1 U: Click target"] }));
+    const itemA: SessionListItem = {
+      refKey: "pi:a",
+      source: "pi",
+      id: "sess-aaaa1111",
+      locator: "/tmp/a.jsonl",
+      cwd: proj,
+      title: "Row A",
+      updatedAtMs: 200,
+      turnCount: 2,
+      filesTouched: [],
+      recentTopics: [],
+      isCurrentProject: true,
+    };
+    const itemB: SessionListItem = { ...itemA, refKey: "pi:b", id: "sess-bbbb2222", title: "Row B", updatedAtMs: 100 };
+    const panel = new TeaSessionRefPanel(
+      {
+        currentItems: [itemA, itemB],
+        attachedRefs: [],
+        loadAllSessions: async () => [itemA, itemB],
+        onToggle: () => ({ ok: true }),
+        loadOutline: loadOutlineSpy,
+      },
+      { requestRender: vi.fn(), terminal: { rows: 30 } },
+      plainTheme,
+      vi.fn(),
+    );
+    panel.handleInput("\x10"); // Ctrl+P opens preview (loads itemA)
+    const lines = panel.render(90);
+    const rowBY = lines.findIndex((l) => stripAnsi(l).includes("Row B"));
+    expect(rowBY).toBeGreaterThanOrEqual(0);
+    panel.handleMouse({ type: "click", button: "left", x: 4, y: rowBY });
+    expect(loadOutlineSpy).toHaveBeenCalledWith(expect.objectContaining({ refKey: "pi:b" }));
   });
 });

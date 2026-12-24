@@ -52,7 +52,8 @@ const ReadReferencedSessionParams = Type.Object({
 interface SessionRefRuntime {
   sessionEpoch: number;
   activeCloser: (() => void) | null;
-  panelOpen: boolean;
+  panelToken: number | null;
+  nextPanelToken: number;
   activeCtx?: ExtensionContext;
 }
 
@@ -249,8 +250,10 @@ async function runPickerFlow(params: {
   initialTab?: SessionRefPanelTab;
 }): Promise<void> {
   const { pi, ctx, service, runtime, openFromDock, initialQuery, initialTab } = params;
-  if (runtime.panelOpen) return;
-  runtime.panelOpen = true;
+  if (runtime.panelToken !== null) return;
+  runtime.nextPanelToken += 1;
+  const token = runtime.nextPanelToken;
+  runtime.panelToken = token;
   const startEpoch = runtime.sessionEpoch;
   try {
     const probe = getSessionProbe(ctx);
@@ -278,14 +281,16 @@ async function runPickerFlow(params: {
       loadOutline: (item) => service.getSessionOutlinePreview(item, probe.sessionDir),
       signal: ctx.signal,
       getEpoch: () => runtime.sessionEpoch,
-      setActiveCloser: (c) => { runtime.activeCloser = c; },
+      setActiveCloser: (c) => {
+        if (runtime.panelToken === token) runtime.activeCloser = c;
+      },
       clearActiveCloser: (c) => { if (runtime.activeCloser === c) runtime.activeCloser = null; },
     });
   } catch (err) {
     if (ctx.signal?.aborted || runtime.sessionEpoch !== startEpoch) return;
     ctx.ui.notify(`Failed to open session picker: ${sanitizeTerminalInlineText(err instanceof Error ? err.message : String(err))}`, "error");
   } finally {
-    runtime.panelOpen = false;
+    if (runtime.panelToken === token) runtime.panelToken = null;
   }
 }
 
@@ -491,7 +496,7 @@ export function registerSessionRefExtension(
   serviceOverride?: SessionRefService,
 ): void {
   const service = serviceOverride ?? createDefaultSessionRefService(resolveTeaHome(env));
-  const runtime: SessionRefRuntime = { sessionEpoch: 0, activeCloser: null, panelOpen: false };
+  const runtime: SessionRefRuntime = { sessionEpoch: 0, activeCloser: null, panelToken: null, nextPanelToken: 0 };
   const openFromDock = (ctx: ExtensionContext, opts?: { initialQuery?: string; initialTab?: SessionRefPanelTab }): void => {
     void runPickerFlow({ pi, ctx, service, runtime, openFromDock, initialQuery: opts?.initialQuery, initialTab: opts?.initialTab }).catch((err: unknown) => {
       void err;
@@ -504,8 +509,10 @@ export function registerSessionRefExtension(
   };
   const resetTransient = (): void => {
     runtime.sessionEpoch += 1;
-    runtime.activeCloser?.();
+    runtime.panelToken = null;
+    const closer = runtime.activeCloser;
     runtime.activeCloser = null;
+    closer?.();
   };
 
   registerReadReferencedSessionTool(pi, service);
@@ -525,8 +532,8 @@ export function registerSessionRefExtension(
     runtime.activeCtx = ctx;
     attachSessionRefAutocompleteProvider(ctx, {
       service,
-      getProbe: () => getSessionProbe(runtime.activeCtx ?? ctx),
-      getAttachedRefs: () => readBranchSessionRefs(runtime.activeCtx ?? ctx),
+      getProbe: () => (runtime.activeCtx ? getSessionProbe(runtime.activeCtx) : undefined),
+      getAttachedRefs: () => (runtime.activeCtx ? readBranchSessionRefs(runtime.activeCtx) : []),
     });
     syncFromBranch(ctx);
   });

@@ -10,6 +10,7 @@ function extractAgentMentionPrefix(line: string, cursorCol: number): string | nu
 }
 
 const AGENT_PROVIDER_WRAPPED = Symbol.for("tea.agentAutocompleteWrapped");
+const TEA_AUTOCOMPLETE_BASE = Symbol.for("tea.autocompleteWrappedBase");
 
 export function attachAgentAutocompleteProvider(
   ctx: ExtensionContext,
@@ -23,8 +24,12 @@ export function attachAgentAutocompleteProvider(
 
   ui.addAutocompleteProvider((base) => {
     if ((base as unknown as Record<symbol, unknown>)[AGENT_PROVIDER_WRAPPED]) return base;
-    const wrapped: AutocompleteProvider & { [AGENT_PROVIDER_WRAPPED]: true } = {
+    const wrapped: AutocompleteProvider & {
+      [AGENT_PROVIDER_WRAPPED]: true;
+      [TEA_AUTOCOMPLETE_BASE]: AutocompleteProvider;
+    } = {
       [AGENT_PROVIDER_WRAPPED]: true,
+      [TEA_AUTOCOMPLETE_BASE]: base,
       triggerCharacters: [...new Set([...(base.triggerCharacters ?? []), "@"])],
       async getSuggestions(lines, cursorLine, cursorCol, options): Promise<AutocompleteSuggestions | null> {
         const currentLine = lines[cursorLine] ?? "";

@@ -78,8 +78,9 @@ export function computeHtmlViewportLayout(
   cellDims: CellDimensions = getCellDimensions(),
   platform: NodeJS.Platform = process.platform,
 ): HtmlViewportLayout {
-  const safeWidth = Math.max(20, Math.floor(panelWidth));
-  const cols = Math.max(16, safeWidth - BODY_INSET * 2);
+  const safeWidth = Math.max(1, Math.floor(panelWidth));
+  const inset = safeWidth < 6 ? 0 : BODY_INSET;
+  const cols = Math.max(1, safeWidth - inset * 2);
   const rows = resolveAdaptivePanelViewport({
     ...(terminalRows !== undefined ? { terminalRows } : {}),
     chromeRows: CHROME_ROWS,
@@ -99,7 +100,7 @@ export function computeHtmlViewportLayout(
     baseDpr > 1 && widthPx * heightPx * baseDpr * baseDpr > MAX_HIDPI_PHYSICAL_PIXELS ? 1.5 : baseDpr;
   return {
     rect: {
-      originX: BODY_INSET,
+      originX: inset,
       originY: 2, // row 0 = divider, row 1 = blank line
       cols,
       rows,
@@ -128,7 +129,7 @@ function buildImageBodyLines(
   );
   if (!rendered) return null;
 
-  const indent = " ".repeat(BODY_INSET);
+  const indent = " ".repeat(layout.rect.originX);
   const reservedRows = Math.max(layout.rect.rows, rendered.rows);
   const lines: string[] = [];
 
@@ -160,6 +161,7 @@ function buildPlaceholderBodyLines(
   message: string,
   width: number,
   rows: number,
+  inset: number,
   theme: FooterThemeAdapter,
 ): string[] {
   const safeRows = Math.max(1, rows);
@@ -168,12 +170,24 @@ function buildPlaceholderBodyLines(
   const lines: string[] = [];
   for (let i = 0; i < safeRows; i += 1) {
     if (i === midRow) {
-      lines.push(clampLine(`${" ".repeat(BODY_INSET)}${theme.fg("muted", safeMessage)}`, width));
+      lines.push(clampLine(`${" ".repeat(inset)}${theme.fg("muted", safeMessage)}`, width));
     } else {
       lines.push("");
     }
   }
   return lines;
+}
+
+function resolveHtmlFooterIndent(
+  state: HtmlPanelRenderState,
+  safeWidth: number,
+  theme: FooterThemeAdapter,
+): string {
+  const baseIndent = safeWidth < 4 ? "" : "  ";
+  if (!state.statusMessage || !state.frame) return baseIndent;
+  const cleanStatus = sanitizeTerminalInlineText(state.statusMessage);
+  const candidatePrefix = `  ${theme.fg("warning", cleanStatus)}  ${theme.fg("dim", "·")} `;
+  return measureVisibleWidth(candidatePrefix) + 12 <= safeWidth ? candidatePrefix : baseIndent;
 }
 
 export function renderHtmlViewPanel(
@@ -182,40 +196,34 @@ export function renderHtmlViewPanel(
   theme: FooterThemeAdapter,
   deps: HtmlPanelRenderDeps = {},
 ): HtmlPanelRenderResult {
-  const safeWidth = Math.max(20, Math.floor(width));
+  const safeWidth = Math.max(1, Math.floor(width));
   const protocol = deps.protocol !== undefined ? deps.protocol : getCapabilities().images;
   const cellDims = deps.cellDimensions ?? getCellDimensions();
   const renderImageFn = deps.renderImageFn ?? renderImage;
 
   const baseLayout = computeHtmlViewportLayout(safeWidth, state.terminalRows, state.tallMode, cellDims);
   const headerTitle = `HTML View · ${sanitizeTerminalInlineText(state.title)}`;
-  const lines: string[] = [renderPanelDivider(headerTitle, safeWidth, theme, "accent"), ""];
+  const lines: string[] = [clampLine(renderPanelDivider(headerTitle, safeWidth, theme, "accent"), safeWidth), ""];
 
   let effectiveLayout = baseLayout;
-  if (state.frame && protocol) {
-    const imageBlock = buildImageBodyLines(state.frame, baseLayout, state.imageId, protocol, renderImageFn);
-    if (imageBlock) {
-      lines.push(...imageBlock.lines);
-      effectiveLayout = {
-        rect: {
-          ...baseLayout.rect,
-          cols: imageBlock.renderedCols,
-          rows: imageBlock.renderedRows,
-        },
-        targetPageSize: {
-          widthPx: state.frame.cssWidthPx ?? state.frame.widthPx,
-          heightPx: state.frame.cssHeightPx ?? state.frame.heightPx,
-          ...(baseLayout.targetPageSize.deviceScaleFactor !== undefined
-            ? { deviceScaleFactor: baseLayout.targetPageSize.deviceScaleFactor }
-            : {}),
-        },
-      };
-    } else {
-      lines.push(...buildPlaceholderBodyLines("Rendering HTML frame…", safeWidth, baseLayout.rect.rows, theme));
-    }
+  const imageBlock =
+    state.frame && protocol ? buildImageBodyLines(state.frame, baseLayout, state.imageId, protocol, renderImageFn) : null;
+  if (imageBlock && state.frame) {
+    lines.push(...imageBlock.lines);
+    effectiveLayout = {
+      rect: { ...baseLayout.rect, cols: imageBlock.renderedCols, rows: imageBlock.renderedRows },
+      targetPageSize: {
+        widthPx: state.frame.cssWidthPx ?? state.frame.widthPx,
+        heightPx: state.frame.cssHeightPx ?? state.frame.heightPx,
+        ...(baseLayout.targetPageSize.deviceScaleFactor !== undefined
+          ? { deviceScaleFactor: baseLayout.targetPageSize.deviceScaleFactor }
+          : {}),
+      },
+    };
   } else {
-    const placeholder = state.statusMessage || "Starting local Chromium session…";
-    lines.push(...buildPlaceholderBodyLines(placeholder, safeWidth, baseLayout.rect.rows, theme));
+    const placeholder =
+      state.frame && protocol ? "Rendering HTML frame…" : state.statusMessage || "Starting local Chromium session…";
+    lines.push(...buildPlaceholderBodyLines(placeholder, safeWidth, baseLayout.rect.rows, baseLayout.rect.originX, theme));
   }
 
   lines.push("");
@@ -233,17 +241,10 @@ export function renderHtmlViewPanel(
     { key: "Ctrl+R", label: "reload", compactKey: "C-r", priority: "optional" },
     { key: "Esc", label: "close", priority: "primary" },
   ];
-  let footerIndent = "  ";
-  if (state.statusMessage && state.frame) {
-    const cleanStatus = sanitizeTerminalInlineText(state.statusMessage);
-    const candidatePrefix = `  ${theme.fg("warning", cleanStatus)}  ${theme.fg("dim", "·")} `;
-    if (measureVisibleWidth(candidatePrefix) + 12 <= safeWidth) {
-      footerIndent = candidatePrefix;
-    }
-  }
+  const footerIndent = resolveHtmlFooterIndent(state, safeWidth, theme);
   const fitted = renderFittedActionHintsWithHits(hintItems, safeWidth, theme, hintRow, footerIndent);
-  lines.push(fitted.line);
-  lines.push(renderPanelBottomRule(safeWidth, theme));
+  lines.push(clampLine(fitted.line, safeWidth));
+  lines.push(clampLine(renderPanelBottomRule(safeWidth, theme), safeWidth));
 
   return {
     lines,
