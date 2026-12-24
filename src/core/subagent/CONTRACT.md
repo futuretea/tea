@@ -1,6 +1,6 @@
 # Isolated Subagents & Guarded `/btw` Session Contract (`src/core/subagent/**`)
 
-> Scope: `src/core/agent-cards.ts`, `src/core/subagent-*.ts`, `src/core/subagent/**`, `src/core/btw/side-session.ts`, `src/extensions/subagent/**`, and `src/extensions/btw/**`. Parent contract: [CONTRACT.md](../../../CONTRACT.md).
+> Scope: `src/core/agent-cards.ts`, `src/core/subagent-*.ts`, `src/core/subagent/**`, `src/core/btw/**`, `src/extensions/subagent/**`, and `src/extensions/btw/**`. Parent contract: [CONTRACT.md](../../../CONTRACT.md).
 
 ## 1. Isolated Role-Capable Subagents
 
@@ -22,14 +22,15 @@
 
 ## 2. Guarded `/btw` Side Session Isolation
 
-- **Entry**: `src/core/btw/side-session.ts` (`createBtwSideSession`) + `src/extensions/btw/index.ts` (`registerBtwExtension`). For the docked `/btw` console UI and follow-up ghost suggestions, see [src/extensions/tui/CONTRACT.md](../../extensions/tui/CONTRACT.md#3-prompt-suggestions--docked-btw-console).
+- **Entry**: `src/core/btw/{side-session,main-sync}.ts` (`createBtwSideSession`, `BtwMainSyncTracker`, `countSafeSeedEntries`) + `src/extensions/btw/{index,commands,main-activity}.ts` (`registerBtwExtension`, `BtwMainActivityTracker`, `attachBtwMainActivityListeners`). For the docked `/btw` console UI and follow-up ghost suggestions, see [src/extensions/tui/CONTRACT.md](../../extensions/tui/CONTRACT.md#3-prompt-suggestions--docked-btw-console).
 - **Invariants**:
   - Consolidated under `/btw [question | ask | new | tangent | inject | summarize | clear]` with in-drawer `/inject`/`/summarize`/`/clear` interception.
   - When inheriting a virtual main-session route, `/btw` deterministically unwraps it via `unwrapVirtualRouteTarget` (`/btw ask` → `economy`, contextual/tangent `/btw` → `primary`, forwarding both resolved physical `model` and tier `thinkingLevel` to `createBtwSideSession`).
   - `readonly` `/btw ask` restricts active executable tools to `read`/`grep`/`find`/`ls` (plus read-only `web_search`/`web_fetch` via `extraReadonlyTools` only when active in the parent session) with defense-in-depth `tool_call` allowlist and excludes nested subagents, `ask_user`, `background_task`, `plan_submit`, `advisor`, `todo_write`, and `read_referenced_session`.
   - Contextual/tangent `/btw` excludes nested subagents, `ask_user`, `background_task`, `plan_submit`, `advisor`, `todo_write`, and `read_referenced_session`, dynamically re-evaluates current `guardrails` + session `/readonly` + active `/plan` read-only via `evaluateToolCallGuardrail` on every `tool_call` (reporting `btw-readonly` scope without `/readonly off` when `/btw ask` blocks), injects `applyDefaultBashTimeout` (`120s` default / `600s` max) on allowed `bash`/`powershell` calls, and unconditionally blocks `git commit`.
   - For seeded `contextual`/`readonly` threads starting with a parent `role: "system"` message, preserves the parent leading system message(s) verbatim on outbound LLM calls and delivers `[tea-btw]` mode guidance via an append-only tail `tea-btw-boundary` message to maximize parent prompt-cache reuse without relaxing any `tool_call` or executable tool restriction.
+  - **Incremental main-session delta sync & live activity**: Initial seeding in `contextual`/`readonly` modes trims incomplete trailing `assistant(toolCall)` + partial `toolResult` turns via `countSafeSeedEntries` so mid-turn main sessions never seed dangling `toolCall` blocks; before each `ask()` turn (never during `summarize()` or in `tangent` mode), `BtwMainSyncTracker` projects the live main session via `buildSessionProjection`, diffs unseen entries (handling compaction summaries without duplicating already-seen kept entries and skipping `system` / `excludeFromContext` bash entries), redacts high-confidence secrets before recency-first head+tail truncation, and appends a bounded `display: false` `tea-btw-main-sync` tail notice carrying new turns plus in-flight main-session busy/tool/streaming status (`BtwMainActivityTracker`), emitting nothing when the main session is idle and unchanged.
   - `before_settle` gate mutation propagation applies to main-session turns and subagents, not interactive `/btw` side chats.
 - **Forbidden Bypasses**:
   - Allowing nested subagents/`ask_user`/`background_task`, `git commit`, or guardrail bypasses inside `/btw`.
-- **Enforcement**: `tea-guard.yaml` (`isolated-agent-session`) + unit & integration tests (`tests/core/btw-side-session.test.ts`, `tests/integration/btw-interactions.test.ts`, `tests/core/prompt-cache-optimizations.test.ts`) + review.
+- **Enforcement**: `tea-guard.yaml` (`isolated-agent-session`) + unit & integration tests (`tests/core/btw-side-session.test.ts`, `tests/core/btw-main-sync.test.ts`, `tests/integration/btw-interactions.test.ts`, `tests/core/prompt-cache-optimizations.test.ts`) + review.

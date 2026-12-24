@@ -4,12 +4,15 @@ import {
   DefaultResourceLoader,
   type ExtensionAPI,
   type ModelRuntime,
-  SessionManager,
   type ToolDefinition,
   type UsageRecord,
-  buildSessionContext,
   createAgentSession,
 } from "@earendil-works/pi-coding-agent";
+import {
+  BTW_MAIN_SYNC_MESSAGE_TYPE,
+  type BtwMainSessionSnapshot,
+  BtwMainSyncTracker,
+} from "./main-sync.js";
 import type { GuardrailsConfig } from "../config-schema.js";
 import type { PlanModeGuardState } from "../guard/plan-guard.js";
 import { applyDefaultBashTimeout, detectGitWriteSubcommand, evaluateToolCallGuardrail } from "../guardrails.js";
@@ -87,6 +90,7 @@ export interface CreateBtwSideSessionOptions {
   readonly extraReadonlyTools?: ReadonlyArray<ToolDefinition<any, any, any>>;
   readonly mainEntries?: ReadonlyArray<unknown>;
   readonly mainLeafId?: string | null;
+  readonly readMainSession?: () => BtwMainSessionSnapshot;
   readonly onEvent?: (event: BtwStreamEvent) => void;
   readonly onUsage?: (record: UsageRecord) => void;
 }
@@ -167,16 +171,28 @@ function createBtwGuardExtension(options: {
   hasParentSystemPrefix: boolean;
   allowedTools: ReadonlySet<string>;
   getPolicy: () => BtwGuardPolicy;
+  shouldSyncMainSession: () => boolean;
+  consumeMainSessionDelta: () => string | null;
 }): (pi: ExtensionAPI) => void {
   return (pi: ExtensionAPI) => {
     let boundaryInjected = false;
     pi.on("before_agent_start", () => {
-      if (!options.hasParentSystemPrefix || boundaryInjected) return undefined;
-      boundaryInjected = true;
+      const parts: string[] = [];
+      let customType = BTW_MAIN_SYNC_MESSAGE_TYPE;
+      if (options.hasParentSystemPrefix && !boundaryInjected) {
+        boundaryInjected = true;
+        customType = BTW_BOUNDARY_MESSAGE_TYPE;
+        parts.push(`[tea-btw]\n${BTW_SYSTEM_PROMPT}\n${options.modeNote}`);
+      }
+      if (options.shouldSyncMainSession()) {
+        const delta = options.consumeMainSessionDelta();
+        if (delta) parts.push(delta);
+      }
+      if (parts.length === 0) return undefined;
       return {
         message: {
-          customType: BTW_BOUNDARY_MESSAGE_TYPE,
-          content: `[tea-btw]\n${BTW_SYSTEM_PROMPT}\n${options.modeNote}`,
+          customType,
+          content: parts.join("\n\n"),
           display: false,
         },
       };
@@ -196,35 +212,6 @@ function createBtwGuardExtension(options: {
       return undefined;
     });
   };
-}
-
-interface SeededBtwSession {
-  readonly sessionManager: SessionManager;
-  readonly parentSystemMessageCount: number;
-}
-
-function buildSeededBtwSessionManager(
-  cwd: string,
-  mode: BtwThreadMode,
-  mainEntries?: ReadonlyArray<unknown>,
-  mainLeafId?: string | null,
-): SeededBtwSession {
-  const sm = SessionManager.inMemory(cwd);
-  if (mode === "tangent" || !mainEntries || mainEntries.length === 0) {
-    return { sessionManager: sm, parentSystemMessageCount: 0 };
-  }
-  try {
-    const built = buildSessionContext(mainEntries as never, mainLeafId ?? null);
-    let parentSystemMessageCount = 0;
-    for (const msg of built.messages) {
-      if ((msg as { role?: unknown }).role === "system") parentSystemMessageCount += 1;
-      sm.appendMessage(msg as never);
-    }
-    const startsWithSystem = (built.messages[0] as { role?: unknown } | undefined)?.role === "system";
-    return { sessionManager: sm, parentSystemMessageCount: startsWithSystem ? parentSystemMessageCount : 0 };
-  } catch {
-    return { sessionManager: sm, parentSystemMessageCount: 0 };
-  }
 }
 
 function wrapBtwStreamFn(
@@ -274,6 +261,7 @@ interface BtwRunState {
   busy: boolean;
   disposed: boolean;
   suppressEvents: boolean;
+  syncMainOnTurn: boolean;
   readonly telemetry: TurnTelemetryTracker;
   currentAnswer: string;
   outcome: NonNullable<BtwStreamEvent["outcome"]>;
@@ -389,6 +377,7 @@ async function runBtwAskTurn(
   onEvent?: (event: BtwStreamEvent) => void,
 ): Promise<string> {
   run.busy = true;
+  run.syncMainOnTurn = true;
   const startedAt = Date.now();
   run.telemetry.startTurn(startedAt);
   resetAttempt(run);
@@ -404,6 +393,7 @@ async function runBtwAskTurn(
     onEvent?.({ kind: "error", text: err instanceof Error ? err.message : String(err) });
     return "";
   } finally {
+    run.syncMainOnTurn = false;
     run.busy = false;
     const summary = run.telemetry.finish(Date.now(), run.outcome);
     onEvent?.({
@@ -423,18 +413,11 @@ async function runBtwAskTurn(
 function buildBtwSessionHandle(
   session: AgentSession,
   mode: BtwThreadMode,
+  run: BtwRunState,
   onEvent?: (event: BtwStreamEvent) => void,
   onUsage?: (record: UsageRecord) => void,
 ): BtwSideSession {
   const exchanges: BtwExchange[] = [];
-  const run: BtwRunState = {
-    busy: false,
-    disposed: false,
-    suppressEvents: false,
-    telemetry: new TurnTelemetryTracker(),
-    currentAnswer: "",
-    outcome: "aborted",
-  };
   const unsub = subscribeBtwSessionEvents(session, run, mode, onEvent, onUsage);
 
   return {
@@ -478,6 +461,34 @@ function buildBtwSessionHandle(
   };
 }
 
+function resolveBtwModeNote(mode: BtwThreadMode, tools: readonly string[]): string {
+  if (mode === "readonly") return `Mode: read-only (/btw ask). Only ${tools.join("/")} tools are available.`;
+  if (mode === "tangent") return "Mode: contextless tangent (/btw tangent).";
+  return "Mode: contextual side conversation (/btw).";
+}
+
+function createInitialBtwRunState(): BtwRunState {
+  return {
+    busy: false,
+    disposed: false,
+    suppressEvents: false,
+    syncMainOnTurn: false,
+    telemetry: new TurnTelemetryTracker(),
+    currentAnswer: "",
+    outcome: "aborted",
+  };
+}
+
+function createMainSnapshotReader(options: CreateBtwSideSessionOptions): () => BtwMainSessionSnapshot | undefined {
+  return () => {
+    if (options.readMainSession) return options.readMainSession();
+    if (options.mainEntries !== undefined) {
+      return { entries: options.mainEntries, leafId: options.mainLeafId ?? null };
+    }
+    return undefined;
+  };
+}
+
 export async function createBtwSideSession(options: CreateBtwSideSessionOptions): Promise<BtwSideSession> {
   const settingsManager = createSubagentIsolationSettings();
   const { tools: baseTools, excludeTools } = resolveBtwToolLists(options.mode);
@@ -493,15 +504,12 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
           planMode: options.planMode,
           activeWorkflowRunPaths: options.activeWorkflowRunPaths,
         };
-  const modeNote =
-    options.mode === "readonly"
-      ? `Mode: read-only (/btw ask). Only ${tools.join("/")} tools are available.`
-      : options.mode === "tangent"
-        ? "Mode: contextless tangent (/btw tangent)."
-        : "Mode: contextual side conversation (/btw).";
-
-  const seeded = buildSeededBtwSessionManager(options.cwd, options.mode, options.mainEntries, options.mainLeafId);
+  const modeNote = resolveBtwModeNote(options.mode, tools);
+  const readMainSnapshot = createMainSnapshotReader(options);
+  const syncTracker = new BtwMainSyncTracker(options.mode !== "tangent");
+  const seeded = syncTracker.seedSession(options.cwd, readMainSnapshot());
   const hasParentSystemPrefix = seeded.parentSystemMessageCount > 0;
+  const run = createInitialBtwRunState();
 
   const loader = new DefaultResourceLoader({
     cwd: options.cwd,
@@ -523,6 +531,8 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
         hasParentSystemPrefix,
         allowedTools,
         getPolicy,
+        shouldSyncMainSession: () => run.syncMainOnTurn,
+        consumeMainSessionDelta: () => syncTracker.consumeDelta(readMainSnapshot()),
       }),
     ],
   });
@@ -547,7 +557,7 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
     seeded.parentSystemMessageCount,
   );
 
-  return buildBtwSessionHandle(created.session, options.mode, options.onEvent, options.onUsage);
+  return buildBtwSessionHandle(created.session, options.mode, run, options.onEvent, options.onUsage);
 }
 
 export function formatBtwHandoffThread(exchanges: ReadonlyArray<BtwExchange>): string {

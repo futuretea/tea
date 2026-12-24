@@ -9,8 +9,14 @@ import { SessionModelRuntimeCache } from "../../core/subagent/usage-bridge.js";
 import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
 import { isSessionPlanReadonlyActive } from "../plan/plan-state.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
+import { BTW_USAGE, parseBtwCommandArgs, registerBtwSlashCommand } from "./commands.js";
 import { type BtwDrawerSize, type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOverlay } from "./overlay.js";
 import { registerBtwToggleShortcuts, renderMinimizedBtwDockLines } from "./overlay-format.js";
+import {
+  BtwMainActivityTracker,
+  attachBtwMainActivityListeners,
+  readBtwMainSessionSnapshot,
+} from "./main-activity.js";
 import { BtwSuggestionController, resolveBtwSessionModelAndEffort } from "./suggestion.js";
 
 const BTW_DOCK_WIDGET_KEY = "tea-btw-dock";
@@ -68,6 +74,7 @@ interface BtwController {
   dockWidgetRender: (() => void) | null;
   readonly suggestions: BtwSuggestionController;
   readonly runtimeCache: SessionModelRuntimeCache;
+  readonly mainActivity: BtwMainActivityTracker;
 }
 
 function resolveMetaLabel(ctrl: BtwController, pi: ExtensionAPI): string {
@@ -211,9 +218,8 @@ function createSideSessionPromise(
     };
   };
   const initialPolicy = readLivePolicy();
-  const sm = ctx.sessionManager as { getEntries?: () => unknown[]; getLeafId?: () => string | null };
-  const mainEntries = typeof sm.getEntries === "function" ? sm.getEntries() : [];
-  const mainLeafId = typeof sm.getLeafId === "function" ? sm.getLeafId() : null;
+  const readMainSession = () => readBtwMainSessionSnapshot(ctrl.activeCtx ?? ctx, ctrl.mainActivity);
+  const initialMain = readMainSession();
   const modelRuntime = ctrl.runtimeCache.peek(teaHome);
 
   const target = resolveBtwSessionModelAndEffort({ ctx, mode, pi, teaHome, env });
@@ -229,8 +235,9 @@ function createSideSessionPromise(
     modelRuntime,
     thinkingLevel: target.thinkingLevel,
     extraReadonlyTools: target.extraReadonlyTools,
-    mainEntries,
-    mainLeafId,
+    mainEntries: initialMain.entries,
+    mainLeafId: initialMain.leafId,
+    readMainSession,
     onEvent: (ev) => handleBtwStreamEvent(ctrl, ctx, gen, ev),
     onUsage: (record) => {
       if (ctrl.sessionGen !== gen || typeof pi.appendUsage !== "function") return;
@@ -493,24 +500,6 @@ async function handleBtwHandoff(ctrl: BtwController, pi: ExtensionAPI, ctx: Exte
   ctx.ui.notify(summarize ? "Injected BTW summary into main session." : "Injected BTW thread into main session.", "info");
 }
 
-const BTW_USAGE = "Usage: /btw [question] | ask [question] | new [question] | tangent [question] | inject | summarize | clear";
-const BTW_SUBCOMMANDS: ReadonlyArray<readonly [string, string]> = [
-  ["ask", "Read-only side question (read/grep/find/ls only)"],
-  ["new", "Start a fresh contextual side thread"],
-  ["tangent", "Start a contextless side thread"],
-  ["inject", "Inject BTW thread into the main session"],
-  ["summarize", "Summarize and inject BTW thread into main session"],
-  ["clear", "Clear the current BTW side thread"],
-  ["help", "Show /btw usage"],
-];
-
-const BTW_MODE_SUBCOMMANDS: Readonly<Record<string, { readonly mode: BtwThreadMode; readonly fresh: boolean }>> = {
-  ask: { mode: "readonly", fresh: false },
-  new: { mode: "contextual", fresh: true },
-  tangent: { mode: "tangent", fresh: true },
-};
-const BTW_HELP_TOKENS = new Set(["help", "--help", "-h"]);
-
 async function dispatchBtwCommand(
   ctrl: BtwController,
   pi: ExtensionAPI,
@@ -518,36 +507,11 @@ async function dispatchBtwCommand(
   env: NodeJS.ProcessEnv,
   rawArgs: string,
 ): Promise<void> {
-  const trimmed = rawArgs.trim();
-  const tokenMatch = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
-  const head = (tokenMatch?.[1] ?? "").toLowerCase();
-  const rest = tokenMatch?.[2]?.trim() ?? "";
-
-  if (!rest) {
-    if (BTW_HELP_TOKENS.has(head)) { ctx.ui.notify(BTW_USAGE, "info"); return; }
-    if (head === "clear") { disposeAll(ctrl); ctx.ui.notify("Cleared BTW side conversation.", "info"); return; }
-    if (head === "inject") { await handleBtwHandoff(ctrl, pi, ctx, false); return; }
-    if (head === "summarize") { await handleBtwHandoff(ctrl, pi, ctx, true); return; }
-  }
-  const modeSpec = Object.hasOwn(BTW_MODE_SUBCOMMANDS, head) ? BTW_MODE_SUBCOMMANDS[head] : undefined;
-  if (modeSpec) {
-    await handleBtwAskStyleCommand(ctrl, pi, ctx, env, modeSpec.mode, rest, modeSpec.fresh);
-    return;
-  }
-  await handleBtwAskStyleCommand(ctrl, pi, ctx, env, "contextual", trimmed, false);
-}
-
-function registerBtwSlashCommands(pi: ExtensionAPI, ctrl: BtwController, env: NodeJS.ProcessEnv): void {
-  pi.registerCommand("btw", {
-    description: "Guarded side conversation: /btw [question | ask | new | tangent | inject | summarize | clear]",
-    getArgumentCompletions(prefix: string) {
-      if (prefix.includes(" ")) return null;
-      const needle = prefix.trim().toLowerCase();
-      const matches = BTW_SUBCOMMANDS.filter(([v]) => v.startsWith(needle)).map(([v, description]) => ({ value: v, label: v, description }));
-      return matches.length > 0 ? matches : null;
-    },
-    async handler(args, ctx) { await dispatchBtwCommand(ctrl, pi, ctx, env, args); },
-  });
+  const parsed = parseBtwCommandArgs(rawArgs);
+  if (parsed.kind === "help") { ctx.ui.notify(BTW_USAGE, "info"); return; }
+  if (parsed.kind === "clear") { disposeAll(ctrl); ctx.ui.notify("Cleared BTW side conversation.", "info"); return; }
+  if (parsed.kind === "handoff") { await handleBtwHandoff(ctrl, pi, ctx, parsed.summarize); return; }
+  await handleBtwAskStyleCommand(ctrl, pi, ctx, env, parsed.mode, parsed.rest, parsed.fresh);
 }
 
 export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
@@ -572,20 +536,29 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
     dockWidgetRender: null,
     suggestions,
     runtimeCache: new SessionModelRuntimeCache(),
+    mainActivity: new BtwMainActivityTracker(),
   };
 
   pi.on("session_start", (_event, ctx) => {
     disposeAll(ctrl);
+    ctrl.mainActivity.reset();
     ctrl.activeCtx = ctx;
     ctrl.runtimeCache.warm(resolveTeaHome(env));
   });
   pi.on("session_tree", (_event, ctx) => {
     disposeAll(ctrl);
+    ctrl.mainActivity.reset();
     ctrl.activeCtx = ctx;
   });
-  pi.on("session_shutdown", () => disposeAll(ctrl));
+  pi.on("session_shutdown", () => {
+    ctrl.mainActivity.reset();
+    disposeAll(ctrl);
+  });
+  attachBtwMainActivityListeners(pi, ctrl.mainActivity, (ctx) => {
+    ctrl.activeCtx = ctx;
+  });
 
-  registerBtwSlashCommands(pi, ctrl, env);
+  registerBtwSlashCommand(pi, (args, ctx) => dispatchBtwCommand(ctrl, pi, ctx, env, args));
   registerBtwToggleShortcuts(pi, (ctx) => {
     ctrl.activeCtx = ctx;
     if (ctrl.mounted) closeDrawer(ctrl, true);

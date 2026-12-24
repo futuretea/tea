@@ -863,3 +863,138 @@ it("registers Ctrl+\\ as primary /btw toggle, opens from minimized dock click, a
   expect(unfocusCount).toBe(0);
   tiny.dispose();
 });
+
+it("syncs main-session progress and live running activity into an already-open BTW drawer", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tea-btw-live-sync-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
+  const model = runtime.getModels()[0]!;
+  await runtime.setRuntimeApiKey(model.provider, "offline");
+
+  const entries: unknown[] = [
+    {
+      type: "message",
+      id: "m1",
+      parentId: null,
+      timestamp: "2026-01-01T00:00:01.000Z",
+      message: { role: "user", content: [{ type: "text", text: "Start refactor" }], timestamp: 1001 },
+    },
+    {
+      type: "message",
+      id: "m2",
+      parentId: "m1",
+      timestamp: "2026-01-01T00:00:02.000Z",
+      message: {
+        role: "assistant",
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        timestamp: 1002,
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        content: [{ type: "text", text: "Refactor step 1 done." }],
+        stopReason: "stop",
+      },
+    },
+  ];
+  let leafId: string | null = "m2";
+
+  const capturedContexts: string[] = [];
+  const stream = vi.fn((_m: unknown, ctxArg: unknown) => {
+    const msgs = (ctxArg as { messages?: Array<{ content?: unknown }> }).messages ?? [];
+    const textDump = msgs
+      .map((m) =>
+        typeof m.content === "string"
+          ? m.content
+          : Array.isArray(m.content)
+            ? m.content.map((p) => (p && typeof p === "object" && typeof (p as { text?: unknown }).text === "string" ? (p as { text: string }).text : "")).join("")
+            : "",
+      )
+      .join("\n");
+    capturedContexts.push(textDump);
+    const text = `Reply #${capturedContexts.length}`;
+    const message = {
+      role: "assistant",
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      timestamp: Date.now(),
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      content: [{ type: "text", text }],
+      stopReason: "stop",
+    };
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "start", partial: { ...message, content: [] } };
+        yield { type: "done", reason: "stop", message };
+      },
+      result: async () => message,
+    };
+  });
+
+  const create = btw.createBtwSideSession;
+  vi.spyOn(btw, "createBtwSideSession").mockImplementation(async (options) => {
+    const side = await create({ ...options, model, modelRuntime: runtime, streamFn: stream });
+    cleanup.push(side.dispose);
+    return side;
+  });
+
+  const ui = setupUi(dir, {
+    model,
+    getBranch: () => [...entries],
+    getLeafId: () => leafId,
+  });
+
+  // Turn 1: open BTW on initial main state
+  await ui.command("btw", "Check initial state");
+  await vi.waitFor(() => expect(ui.screen()).toContain("Reply #1"));
+  expect(capturedContexts[0]).toContain("Refactor step 1 done.");
+
+  // Main session starts working, runs bash tool, streams partial text, and appends a new user message
+  ui.emit("agent_start");
+  entries.push({
+    type: "message",
+    id: "m3",
+    parentId: "m2",
+    timestamp: "2026-01-01T00:00:03.000Z",
+    message: { role: "user", content: [{ type: "text", text: "Now run full tests" }], timestamp: 1003 },
+  });
+  leafId = "m3";
+  ui.emit("tool_execution_start", { toolCallId: "tc-live", toolName: "bash", args: { command: "pnpm test" } });
+  ui.emit("message_start", { message: { role: "assistant" } });
+  ui.emit("message_update", { message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta: "Checking vitest output..." } });
+
+  // Turn 2: ask inside the SAME BTW session while main is busy
+  await ui.command("btw", "What is main doing now?");
+  await vi.waitFor(() => expect(ui.screen()).toContain("Reply #2"));
+  expect(capturedContexts[1]).toContain("Now run full tests");
+  expect(capturedContexts[1]).toContain('bash("pnpm test")');
+  expect(capturedContexts[1]).toContain("Checking vitest output...");
+
+  // Main finishes tool & run
+  ui.emit("tool_execution_end", { toolCallId: "tc-live", toolName: "bash", isError: false });
+  ui.emit("message_end", { message: { role: "assistant" } });
+  entries.push({
+    type: "message",
+    id: "m4",
+    parentId: "m3",
+    timestamp: "2026-01-01T00:00:04.000Z",
+    message: {
+      role: "assistant",
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      timestamp: 1004,
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      content: [{ type: "text", text: "Main tests passed completely." }],
+      stopReason: "stop",
+    },
+  });
+  leafId = "m4";
+  ui.emit("agent_end");
+
+  // Turn 3: ask again -> receives finished main reply and idle transition
+  await ui.command("btw", "Summarize main result");
+  await vi.waitFor(() => expect(ui.screen()).toContain("Reply #3"));
+  expect(capturedContexts[2]).toContain("Main tests passed completely.");
+  expect(capturedContexts[2]).toContain("Main session status: idle");
+});
