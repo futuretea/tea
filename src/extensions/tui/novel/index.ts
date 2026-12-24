@@ -1,6 +1,7 @@
+import { statSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome } from "../../../core/config-layers.js";
-import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
+import { hasUnsafeTerminalChars, sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,
@@ -20,6 +21,7 @@ import {
   type NovelShelfEntry,
   readNovelShelf,
   removeNovelShelfEntry,
+  resolveNovelStatePath,
   resolveUserNovelPath,
   saveNovelProgress,
 } from "../../../core/tui/novel/store.js";
@@ -212,6 +214,7 @@ export class TeaNovelPanel {
     }
     const saved = this.state.shelf.find((entry) => entry.path === resolved);
     this.state.setNovel(loaded.novel, saved?.chapterIndex ?? 0, saved?.lineOffset ?? 0);
+    this.state.getWrappedLines(computeNovelContentWidth(this.lastWidth));
     this.lastWindowStart = undefined;
     this.persistCurrentProgress();
   }
@@ -240,8 +243,31 @@ export class TeaNovelPanel {
   }
 }
 
-function buildNovelArgumentCompletions(env: NodeJS.ProcessEnv, prefix: string) {
-  const shelf = readNovelShelf(resolveTeaHome(env));
+interface ShelfCompletionCache {
+  statePath: string;
+  sig: string;
+  entries: NovelShelfEntry[];
+}
+
+function readNovelShelfCached(teaHome: string, cache: ShelfCompletionCache): NovelShelfEntry[] {
+  const statePath = resolveNovelStatePath(teaHome);
+  let sig = "missing";
+  try {
+    const st = statSync(statePath);
+    sig = `${st.ino}:${st.mtimeMs}:${st.size}`;
+  } catch {
+    sig = "missing";
+  }
+  if (cache.statePath === statePath && cache.sig === sig) return cache.entries;
+  const entries = readNovelShelf(teaHome);
+  cache.statePath = statePath;
+  cache.sig = sig;
+  cache.entries = entries;
+  return entries;
+}
+
+function buildNovelArgumentCompletions(env: NodeJS.ProcessEnv, prefix: string, cache: ShelfCompletionCache) {
+  const shelf = readNovelShelfCached(resolveTeaHome(env), cache).filter((b) => !hasUnsafeTerminalChars(b.path));
   const items = [
     { value: "list", label: "list", description: "Open recent novel bookshelf" },
     ...shelf.map((b) => ({
@@ -279,8 +305,12 @@ function loadInitialNovelArg(
 export function registerNovelExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   if (typeof pi.registerCommand !== "function") return;
   let activeCloser: (() => void) | null = null;
+  let opening = false;
+  let sessionEpoch = 0;
+  const completionCache: ShelfCompletionCache = { statePath: "", sig: "", entries: [] };
 
   const closeActive = () => {
+    sessionEpoch += 1;
     activeCloser?.();
     activeCloser = null;
   };
@@ -292,29 +322,30 @@ export function registerNovelExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv 
 
   pi.registerCommand("novel", {
     description: "Read local .txt novels with chapter TOC & saved progress: /novel [<path> | list]",
-    getArgumentCompletions: (prefix) => buildNovelArgumentCompletions(env, prefix),
+    getArgumentCompletions: (prefix) => buildNovelArgumentCompletions(env, prefix, completionCache),
     handler: async (args: string, ctx: ExtensionContext) => {
       const ui = ctx.ui as NovelUiLike | undefined;
       if (!isInteractiveTuiMode(ctx) || typeof ui?.custom !== "function") {
         ui?.notify?.("/novel requires interactive TUI mode.", "warning");
         return;
       }
-      if (activeCloser) return;
-
-      const teaHome = resolveTeaHome(env);
-      const cwd = ctx.cwd || process.cwd();
-      const shelf = readNovelShelf(teaHome);
-      const loaded = loadInitialNovelArg(args, cwd, shelf);
-      if (!loaded.ok) {
-        ui.notify?.(loaded.error, "error");
-        return;
-      }
+      if (opening || activeCloser) return;
+      opening = true;
+      const startEpoch = sessionEpoch;
 
       const owned: { close: (() => void) | null; flush: (() => Promise<void>) | null } = {
         close: null,
         flush: null,
       };
       try {
+        const teaHome = resolveTeaHome(env);
+        const cwd = ctx.cwd || process.cwd();
+        const shelf = readNovelShelf(teaHome);
+        const loaded = loadInitialNovelArg(args, cwd, shelf);
+        if (!loaded.ok) {
+          ui.notify?.(loaded.error, "error");
+          return;
+        }
         const finalSnap = await ui.custom<NovelShelfEntry | null>((tui, theme, _kb, done) => {
           const panel = new TeaNovelPanel({
             teaHome,
@@ -325,6 +356,10 @@ export function registerNovelExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv 
             theme,
             onDone: done,
           });
+          if (sessionEpoch !== startEpoch || ctx.signal?.aborted) {
+            queueMicrotask(() => panel.forceClose());
+            return panel;
+          }
           const closer = () => panel.forceClose();
           owned.close = closer;
           owned.flush = () => panel.flushPersistence();
@@ -336,6 +371,7 @@ export function registerNovelExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv 
           await saveNovelProgress(teaHome, finalSnap).catch(() => {});
         }
       } finally {
+        opening = false;
         owned.close?.();
         if (owned.close && activeCloser === owned.close) activeCloser = null;
       }

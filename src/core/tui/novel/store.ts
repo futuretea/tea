@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { updateJsonObjectFileLocked, validateRegularFileNoSymlink } from "../../fs-atomic.js";
-import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
+import { hasUnsafeTerminalChars, sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 
 const NOVEL_STATE_FILENAME = "novel-state.json";
 const MAX_BOOKSHELF_ENTRIES = 20;
@@ -50,7 +50,7 @@ function readCleanText(raw: unknown, fallback: string): string {
 function parseShelfEntry(raw: unknown): NovelShelfEntry | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
-  if (typeof rec.path !== "string" || !rec.path.trim()) return null;
+  if (typeof rec.path !== "string" || !rec.path.trim() || hasUnsafeTerminalChars(rec.path)) return null;
   return {
     path: rec.path,
     title: readCleanText(rec.title, "Untitled"),

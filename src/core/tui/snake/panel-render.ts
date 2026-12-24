@@ -8,10 +8,6 @@ import {
 } from "../action-hint.js";
 import type { SnakeDirection, SnakeGameEngine, SnakeStatus } from "./engine.js";
 
-export interface SnakePanelRenderOptions {
-  readonly terminalRows?: number;
-}
-
 const HEAD_GLYPHS: Readonly<Record<SnakeDirection, string>> = {
   up: "▲ ",
   down: "▼ ",
@@ -107,7 +103,6 @@ export function renderSnakePanel(
   engine: SnakeGameEngine,
   width: number,
   theme: FooterThemeAdapter,
-  _options: SnakePanelRenderOptions = {},
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
   const lines: string[] = [];

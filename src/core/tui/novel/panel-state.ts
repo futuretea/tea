@@ -221,7 +221,18 @@ export class NovelPanelState {
     return null;
   }
 
-  private handleTocSearchInput(data: string, filtered: readonly NovelChapter[]): NovelPanelAction | null {
+  private resolveTocSearchNav(data: string, total: number, pageStep: number): number | undefined {
+    if (total <= 0) return undefined;
+    if (matchesKey(data, "up")) return Math.max(0, this.tocCursor - 1);
+    if (matchesKey(data, "down")) return Math.min(total - 1, this.tocCursor + 1);
+    if (matchesKey(data, "pageUp")) return Math.max(0, this.tocCursor - pageStep);
+    if (matchesKey(data, "pageDown")) return Math.min(total - 1, this.tocCursor + pageStep);
+    if (matchesKey(data, "home")) return 0;
+    if (matchesKey(data, "end")) return total - 1;
+    return undefined;
+  }
+
+  private handleTocSearchInput(data: string, filtered: readonly NovelChapter[], bodyRows: number): NovelPanelAction | null {
     if (matchesKey(data, "escape")) {
       this.tocSearchActive = false;
       return null;
@@ -232,6 +243,11 @@ export class NovelPanelState {
       if (!picked) return null;
       this.jumpToChapter(picked.index);
       return { kind: "save_progress" };
+    }
+    const nav = this.resolveTocSearchNav(data, filtered.length, Math.max(1, bodyRows - 2));
+    if (nav !== undefined) {
+      this.tocCursor = nav;
+      return null;
     }
     if (isBackspaceKey(data)) {
       this.tocQuery = this.tocQuery.slice(0, -1);
@@ -248,7 +264,7 @@ export class NovelPanelState {
 
   private handleTocInput(data: string, bodyRows: number): NovelPanelAction | null {
     const filtered = this.getFilteredChapters();
-    if (this.tocSearchActive) return this.handleTocSearchInput(data, filtered);
+    if (this.tocSearchActive) return this.handleTocSearchInput(data, filtered, bodyRows);
 
     const isEsc = matchesKey(data, "escape");
     if (isEsc || matchesKey(data, "tab") || data === "t" || data === "q") {

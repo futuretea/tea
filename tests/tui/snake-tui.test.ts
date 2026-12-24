@@ -187,4 +187,54 @@ describe("Snake TUI extension", () => {
     panel.handleInput("q");
     await runPromise;
   });
+
+  it("blocks pre-factory re-entrancy and closes stale panels if session transitions before ui.custom mounts", async () => {
+    const teaHome = makeTempDir("tea-snake-race-");
+    const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+    const listeners = new Map<string, Array<() => void>>();
+    let factoryCalls = 0;
+    let releaseFactory!: () => void;
+    const factoryGate = new Promise<void>((r) => { releaseFactory = r; });
+
+    const pi = {
+      registerCommand: (name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
+        commands.set(name, def);
+      },
+      on: (event: string, fn: () => void) => {
+        const list = listeners.get(event) ?? [];
+        list.push(fn);
+        listeners.set(event, list);
+      },
+    } as unknown as ExtensionAPI;
+
+    registerSnakeExtension(pi, { TEA_HOME: teaHome });
+
+    const ctx = {
+      cwd: teaHome,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        custom: async <T>(factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: T) => void) => TeaSnakePanel) => {
+          await factoryGate;
+          factoryCalls += 1;
+          return await new Promise<T>((resolve) => {
+            factory(
+              { requestRender() {}, terminal: { rows: 30, columns: 80 } },
+              { fg: (_c: string, s: string) => s, bold: (s: string) => s },
+              {},
+              resolve,
+            );
+          });
+        },
+        notify() {},
+      },
+    } as unknown as ExtensionContext;
+
+    const first = commands.get("snake")!.handler("", ctx);
+    const second = commands.get("snake")!.handler("", ctx); // must be ignored while opening
+    for (const fn of listeners.get("session_tree") ?? []) fn();
+    releaseFactory();
+    await Promise.all([first, second]);
+    expect(factoryCalls).toBe(1);
+  });
 });

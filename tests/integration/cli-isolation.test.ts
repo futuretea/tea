@@ -253,6 +253,8 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
       "/web [status|on|off|auto|provider <auto|deepseek|kimi|glm>]",
       "/todo",
       "/ref",
+      "/novel [<path> | list]",
+      "/snake",
       "/suggestions [on|off|status|model]",
     ]) {
       expect(helpRes.stdout).toContain(cmd);

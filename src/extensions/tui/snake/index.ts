@@ -106,6 +106,7 @@ export class TeaSnakePanel {
     }
     const status = this.engine.getStatus();
     if (isRestartKey(data, status === "gameover" || status === "won")) {
+      this.onNewBest(this.engine.getBestScore());
       this.clearTimer();
       this.engine.reset(true);
       this.ensureTimerRunning();
@@ -114,8 +115,12 @@ export class TeaSnakePanel {
     }
     if (isPauseKey(data)) {
       this.engine.togglePause();
-      if (this.engine.getStatus() === "running") this.ensureTimerRunning();
-      else this.clearTimer();
+      if (this.engine.getStatus() === "running") {
+        this.ensureTimerRunning();
+      } else {
+        this.clearTimer();
+        this.onNewBest(this.engine.getBestScore());
+      }
       this.tui.requestRender();
       return;
     }
@@ -129,8 +134,7 @@ export class TeaSnakePanel {
   }
 
   render(width: number): string[] {
-    const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
-    return renderSnakePanel(this.engine, width, this.theme, { terminalRows });
+    return renderSnakePanel(this.engine, width, this.theme);
   }
 
   invalidate(): void {
@@ -155,7 +159,7 @@ export class TeaSnakePanel {
       this.tickTimer = null;
       if (this.closed || this.engine.getStatus() !== "running") return;
       const stepRes = this.engine.step();
-      if (stepRes.newBest) {
+      if (stepRes.ended) {
         this.onNewBest(this.engine.getBestScore());
       }
       this.tui.requestRender();
@@ -175,8 +179,11 @@ export class TeaSnakePanel {
 export function registerSnakeExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   if (typeof pi.registerCommand !== "function") return;
   let activeCloser: (() => void) | null = null;
+  let opening = false;
+  let sessionEpoch = 0;
 
   const closeActive = () => {
+    sessionEpoch += 1;
     activeCloser?.();
     activeCloser = null;
   };
@@ -194,10 +201,23 @@ export function registerSnakeExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv 
         ui?.notify?.("/snake requires interactive TUI mode.", "warning");
         return;
       }
-      if (activeCloser) return;
+      if (opening || activeCloser) return;
+      opening = true;
+      const startEpoch = sessionEpoch;
       const teaHome = resolveTeaHome(env);
       const initialBest = readSnakeBestScore(teaHome);
       let persistedBest = initialBest;
+      let persistQueue: Promise<void> = Promise.resolve();
+      const enqueueBestPersist = (score: number) => {
+        if (score <= persistedBest) return;
+        persistQueue = persistQueue
+          .then(async () => {
+            if (score <= persistedBest) return;
+            const saved = await saveSnakeBestScore(teaHome, score);
+            persistedBest = Math.max(persistedBest, saved);
+          })
+          .catch(() => {});
+      };
       const owned: { close: (() => void) | null } = { close: null };
 
       try {
@@ -207,22 +227,24 @@ export function registerSnakeExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv 
             tui,
             theme,
             onDone: done,
-            onNewBest: (score) => {
-              if (score > persistedBest) {
-                persistedBest = score;
-                void saveSnakeBestScore(teaHome, score).catch(() => {});
-              }
-            },
+            onNewBest: enqueueBestPersist,
           });
+          if (sessionEpoch !== startEpoch || ctx.signal?.aborted) {
+            queueMicrotask(() => panel.forceClose());
+            return panel;
+          }
           const closer = () => panel.forceClose();
           owned.close = closer;
           activeCloser = closer;
           return panel;
         });
+        await persistQueue;
         if (typeof finalBest === "number" && finalBest > persistedBest) {
-          await saveSnakeBestScore(teaHome, finalBest).catch(() => {});
+          const saved = await saveSnakeBestScore(teaHome, finalBest).catch(() => persistedBest);
+          persistedBest = Math.max(persistedBest, saved);
         }
       } finally {
+        opening = false;
         owned.close?.();
         if (owned.close && activeCloser === owned.close) activeCloser = null;
       }

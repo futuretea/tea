@@ -180,5 +180,10 @@ describe("Novel bookshelf store", () => {
       updatedAt: "2026-12-24T00:03:00.000Z",
     });
     expect(readFileSync(victim, "utf8")).toBe('{"books":[{"path":"/secret","title":"secret"}]}\n');
+
+    // Non-regular file (directory) is rejected cleanly via fd fstat
+    const dirRes = loadNovelFile(symHome);
+    expect(dirRes.ok).toBe(false);
+    if (!dirRes.ok) expect(dirRes.error).toContain("Not a regular file");
   });
 });

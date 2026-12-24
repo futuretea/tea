@@ -69,7 +69,10 @@ export function computeNovelContentWidth(panelWidth: number): number {
 function renderPathInputPrompt(state: NovelPanelState, safeWidth: number, theme: FooterThemeAdapter): string[] {
   const safeInput = sanitizeTerminalInlineText(state.pathInput, { collapseWhitespace: false, trim: false });
   const prompt = `  ${theme.bold(theme.fg("accent", "Open .txt path:"))} ${theme.fg("text", safeInput)}${theme.fg("accent", "▏")}`;
-  return [truncateAnsiToWidth(prompt, safeWidth, ""), theme.fg("dim", "  Supports absolute, relative, or ~/ paths (UTF-8 / GB18030)")];
+  return [
+    truncateAnsiToWidth(prompt, safeWidth, ""),
+    truncateAnsiToWidth(theme.fg("dim", "  Supports absolute, relative, or ~/ paths (UTF-8 / GB18030)"), safeWidth, ""),
+  ];
 }
 
 function renderBookshelfView(
@@ -91,12 +94,12 @@ function renderBookshelfView(
   if (state.pathInputActive) {
     lines.push(...renderPathInputPrompt(state, safeWidth, theme));
   } else if (state.shelf.length === 0) {
-    lines.push(`  ${theme.fg("muted", "No recent novels yet.")}`);
-    lines.push(`  ${theme.fg("dim", "Press o to open a .txt file, or run /novel <path>")}`);
+    lines.push(truncateAnsiToWidth(`  ${theme.fg("muted", "No recent novels yet.")}`, safeWidth, ""));
+    lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", "Press o to open a .txt file, or run /novel <path>")}`, safeWidth, ""));
   } else {
     const win = computeBoundedListWindow(state.shelf.length, state.shelfCursor, bodyRows, options.windowStart);
     options.onWindowStart?.(win.start);
-    if (win.start > 0) lines.push(`  ${theme.fg("dim", `… ${win.start} more above`)}`);
+    if (win.start > 0) lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `… ${win.start} more above`)}`, safeWidth, ""));
     for (let i = win.start; i < win.end; i += 1) {
       const entry = state.shelf[i]!;
       const selected = i === state.shelfCursor;
@@ -109,7 +112,7 @@ function renderBookshelfView(
       lines.push(alignRowWithDroppableHint(left, right, safeWidth));
     }
     if (win.end < state.shelf.length) {
-      lines.push(`  ${theme.fg("dim", `… ${state.shelf.length - win.end} more below`)}`);
+      lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `… ${state.shelf.length - win.end} more below`)}`, safeWidth, ""));
     }
   }
 
@@ -146,12 +149,12 @@ function renderTocView(
 
   const listBudget = Math.max(3, bodyRows - (state.tocSearchActive || state.tocQuery ? 1 : 0));
   if (filtered.length === 0) {
-    lines.push(`  ${theme.fg("muted", "No chapters match your search.")}`);
+    lines.push(truncateAnsiToWidth(`  ${theme.fg("muted", "No chapters match your search.")}`, safeWidth, ""));
   } else {
     const clampedCursor = Math.max(0, Math.min(filtered.length - 1, state.tocCursor));
     const win = computeBoundedListWindow(filtered.length, clampedCursor, listBudget, options.windowStart);
     options.onWindowStart?.(win.start);
-    if (win.start > 0) lines.push(`  ${theme.fg("dim", `… ${win.start} more above`)}`);
+    if (win.start > 0) lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `… ${win.start} more above`)}`, safeWidth, ""));
     for (let i = win.start; i < win.end; i += 1) {
       const ch = filtered[i]!;
       const selected = i === clampedCursor;
@@ -164,7 +167,7 @@ function renderTocView(
       lines.push(truncateAnsiToWidth(`  ${cursor} ${marker} ${num} ${text}`, safeWidth, ""));
     }
     if (win.end < filtered.length) {
-      lines.push(`  ${theme.fg("dim", `… ${filtered.length - win.end} more below`)}`);
+      lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `… ${filtered.length - win.end} more below`)}`, safeWidth, ""));
     }
   }
 
@@ -233,11 +236,11 @@ export function renderNovelPanel(
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
   const bodyRows = computeNovelBodyRows(options.terminalRows);
-  if (state.view === "bookshelf" || !state.novel) {
-    return renderBookshelfView(state, safeWidth, bodyRows, theme, options);
-  }
-  if (state.view === "toc") {
-    return renderTocView(state, safeWidth, bodyRows, theme, options);
-  }
-  return renderReaderView(state, safeWidth, bodyRows, theme, options);
+  const lines =
+    state.view === "bookshelf" || !state.novel
+      ? renderBookshelfView(state, safeWidth, bodyRows, theme, options)
+      : state.view === "toc"
+        ? renderTocView(state, safeWidth, bodyRows, theme, options)
+        : renderReaderView(state, safeWidth, bodyRows, theme, options);
+  return lines.map((line) => truncateAnsiToWidth(line, safeWidth, ""));
 }

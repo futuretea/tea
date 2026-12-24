@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { basename, extname } from "node:path";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../guard/terminal-sanitize.js";
 import { measureVisibleWidth } from "../../tui-footer.js";
@@ -158,11 +158,16 @@ export function parseNovelText(
   };
 }
 
-export function loadNovelFile(filePath: string): LoadNovelResult {
-  const safePath = sanitizeTerminalInlineText(filePath);
+const NOVEL_READ_CHUNK_BYTES = 64 * 1024;
+
+function readBoundedRegularFile(
+  filePath: string,
+  safePath: string,
+): { readonly ok: true; readonly buf: Buffer } | { readonly ok: false; readonly error: string } {
+  const nonBlock = typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
+  const fd = openSync(filePath, constants.O_RDONLY | nonBlock);
   try {
-    const lst = lstatSync(filePath);
-    const st = lst.isSymbolicLink() ? statSync(filePath) : lst;
+    const st = fstatSync(fd);
     if (!st.isFile()) {
       return { ok: false, error: `Not a regular file: ${safePath}` };
     }
@@ -170,7 +175,35 @@ export function loadNovelFile(filePath: string): LoadNovelResult {
       const mb = (st.size / (1024 * 1024)).toFixed(1);
       return { ok: false, error: `File too large (${mb} MiB; max 32 MiB): ${safePath}` };
     }
-    const buf = readFileSync(filePath);
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const scratch = Buffer.allocUnsafe(NOVEL_READ_CHUNK_BYTES);
+    while (true) {
+      const bytesRead = readSync(fd, scratch, 0, scratch.length, null);
+      if (bytesRead <= 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > MAX_NOVEL_FILE_BYTES) {
+        const mb = (totalBytes / (1024 * 1024)).toFixed(1);
+        return { ok: false, error: `File too large (${mb} MiB; max 32 MiB): ${safePath}` };
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    return { ok: true, buf: Buffer.concat(chunks, totalBytes) };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch (err) {
+      void err;
+    }
+  }
+}
+
+export function loadNovelFile(filePath: string): LoadNovelResult {
+  const safePath = sanitizeTerminalInlineText(filePath);
+  try {
+    const readRes = readBoundedRegularFile(filePath, safePath);
+    if (!readRes.ok) return readRes;
+    const { buf } = readRes;
     const hasUtf16Bom =
       buf.length >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff));
     if (!hasUtf16Bom && hasLikelyBinaryNul(buf)) {

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -9,7 +9,7 @@ import {
   measureVisibleWidth,
   stripAnsi,
 } from "../../src/core/tui-footer.js";
-import { readNovelShelf } from "../../src/core/tui/novel/store.js";
+import { readNovelShelf, resolveNovelStatePath } from "../../src/core/tui/novel/store.js";
 import { TeaNovelPanel, registerNovelExtension } from "../../src/extensions/tui/novel/index.js";
 
 const tempDirs: string[] = [];
@@ -227,5 +227,74 @@ describe("Novel TUI extension", () => {
     const h = createNovelHarness(dir, dir, { hasUI: false });
     await h.commands.get("novel")!.handler("", h.ctx);
     expect(h.notifications[0]?.message).toContain("interactive TUI");
+  });
+
+  it("clamps every novel view within width 1..60, supports arrow navigation during TOC search, and filters unsafe shelf paths from autocomplete", async () => {
+    const dir = makeTempDir("tea-novel-narrow-");
+    const teaHome = join(dir, "tea-home");
+    mkdirSync(teaHome, { recursive: true });
+    const bookPath = join(dir, "saga.txt");
+    const chapters = Array.from({ length: 18 }, (_, i) => `第${i + 1}章 旅程 ${i + 1}\n内容段落 ${i + 1}\n`).join("\n");
+    writeFileSync(bookPath, chapters, "utf8");
+
+    // Seed shelf with both a safe path and an ANSI/BiDi-injected path
+    writeFileSync(
+      resolveNovelStatePath(teaHome),
+      JSON.stringify({
+        books: [
+          { path: bookPath, title: "saga", chapterIndex: 0, chapterTitle: "第1章", lineOffset: 0, totalChapters: 18, percent: 0, updatedAt: "" },
+          { path: "/tmp/evil\x1b[31m.txt", title: "evil", chapterIndex: 0, chapterTitle: "", lineOffset: 0, totalChapters: 1, percent: 0, updatedAt: "" },
+        ],
+      }),
+      "utf8",
+    );
+
+    const h = createNovelHarness(teaHome, dir);
+    const completions = h.commands.get("novel")!.getArgumentCompletions?.("") ?? [];
+    expect(completions.some((c) => c.value === bookPath)).toBe(true);
+    expect(completions.some((c) => c.value.includes("\x1b"))).toBe(false);
+
+    // Narrow-width checks across empty bookshelf, path prompt, reader, TOC overflow, and TOC zero-match
+    const emptyHome = join(dir, "empty-home");
+    const hEmpty = createNovelHarness(emptyHome, dir);
+    const emptyPromise = hEmpty.commands.get("novel")!.handler("", hEmpty.ctx);
+    const emptyPanel = hEmpty.getActivePanel()!;
+    for (const w of [1, 8, 16, 30, 50, 55, 60]) {
+      for (const line of emptyPanel.render(w)) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+    }
+    emptyPanel.handleInput("o");
+    for (const w of [1, 8, 16, 30, 50, 55, 60]) {
+      for (const line of emptyPanel.render(w)) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+    }
+    emptyPanel.handleInput("\x1b");
+    emptyPanel.handleInput("q");
+    await emptyPromise;
+
+    // Open book, enter TOC search mode, navigate matches with Down arrow without leaving search, and jump
+    const runPromise = h.commands.get("novel")!.handler(bookPath, h.ctx);
+    const panel = h.getActivePanel()!;
+    for (const w of [1, 8, 16, 30, 50, 55, 60]) {
+      for (const line of panel.render(w)) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+    }
+    panel.handleInput("t");
+    for (const w of [1, 8, 16, 30, 50, 55, 60]) {
+      for (const line of panel.render(w)) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+    }
+    panel.handleInput("/");
+    panel.handleInput("1");
+    panel.handleInput("\x1b[B"); // Down arrow while tocSearchActive === true
+    panel.handleInput("\r");
+    expect(panel.state.view).toBe("reader");
+    expect(panel.state.chapterIndex).toBe(9); // "第10章 旅程 10" is the 2nd chapter matching "1"
+
+    // Zero-match TOC search stays within narrow widths
+    panel.handleInput("t");
+    panel.handleInput("/");
+    panel.handleInput("zzzz-nomatch");
+    for (const w of [1, 8, 16, 30, 50]) {
+      for (const line of panel.render(w)) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+    }
+    panel.handleInput("\x03");
+    await runPromise;
   });
 });

@@ -23,6 +23,8 @@ const TEA_MAIN_HELP = [
   "  /btw [ask|new|tangent|inject|summarize|clear]  Guarded side chat (Ctrl+\\ to toggle)",
   "  /ref [query]                            Browse and reference past sessions",
   "  /todo                                   Inspect and manage session task checklist",
+  "  /novel [<path> | list]                  Read local .txt novels with chapter TOC & saved progress",
+  "  /snake                                  Play Snake inside an inline TUI panel",
   "",
   "In-session slash commands (models, routing & web):",
   "  /effort [<level>|status]                Switch main session reasoning effort",
