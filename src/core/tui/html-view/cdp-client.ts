@@ -9,6 +9,7 @@ import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 const DEFAULT_CDP_TIMEOUT_MS = 10_000;
 const DEFAULT_LAUNCH_TIMEOUT_MS = 10_000;
 const KILL_GRACE_MS = 800;
+const SIGKILL_REAP_MS = 2_000;
 const MAX_STDERR_CHARS = 1_000;
 
 export interface CdpEventEnvelope {
@@ -303,10 +304,35 @@ export function buildChromiumArgs(
   ];
 }
 
-export function createChromiumDisposers(child: ChildProcess, userDataDir: string): {
+function waitForChildExit(
+  child: ChildProcess,
+  isExited: () => boolean,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (isExited()) return Promise.resolve(true);
+  return new Promise<boolean>((resolveExit) => {
+    const onExit = () => {
+      clearTimeout(timer);
+      resolveExit(true);
+    };
+    const timer = setTimeout(() => {
+      child.removeListener("exit", onExit);
+      resolveExit(isExited());
+    }, timeoutMs);
+    child.once("exit", onExit);
+  });
+}
+
+export function createChromiumDisposers(
+  child: ChildProcess,
+  userDataDir: string,
+  timings?: { readonly graceMs?: number; readonly reapMs?: number },
+): {
   readonly dispose: () => Promise<void>;
   readonly disposeSync: () => void;
 } {
+  const graceMs = timings?.graceMs ?? KILL_GRACE_MS;
+  const reapMs = timings?.reapMs ?? SIGKILL_REAP_MS;
   let exited = false;
   let cleanedUp = false;
   let disposePromise: Promise<void> | null = null;
@@ -338,20 +364,11 @@ export function createChromiumDisposers(child: ChildProcess, userDataDir: string
     disposePromise = (async () => {
       if (!exited) {
         killProcessTree(child, "SIGTERM");
-        await new Promise<void>((done) => {
-          if (exited) {
-            done();
-            return;
-          }
-          const timer = setTimeout(() => {
-            if (!exited) killProcessTree(child, "SIGKILL");
-            done();
-          }, KILL_GRACE_MS);
-          child.once("exit", () => {
-            clearTimeout(timer);
-            done();
-          });
-        });
+        const terminated = await waitForChildExit(child, () => exited, graceMs);
+        if (!terminated && !exited && !cleanedUp) {
+          killProcessTree(child, "SIGKILL");
+          await waitForChildExit(child, () => exited, reapMs);
+        }
       }
       if (!cleanedUp) finalizeCleanup();
     })();

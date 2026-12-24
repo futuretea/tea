@@ -181,6 +181,33 @@ describe("detectSystemChromium and Chromium launch flags", () => {
 
     fakeChild.emit("exit", 0, "SIGKILL");
     await asyncDispose;
+
+    // Escalation from SIGTERM to SIGKILL must wait for child 'exit' before resolving & deleting userDataDir
+    const profileDir2 = makeTempDir("tea-html-reap-");
+    const signals2: string[] = [];
+    const fakeChild2 = Object.assign(new EventEmitter(), {
+      pid: undefined,
+      kill(sig?: NodeJS.Signals) {
+        signals2.push(String(sig ?? "SIGTERM"));
+        if (sig === "SIGKILL") {
+          setTimeout(() => fakeChild2.emit("exit", null, "SIGKILL"), 40);
+        }
+        return true;
+      },
+    }) as unknown as ChildProcess;
+
+    let resolvedBeforeExit = false;
+    let exitedYet = false;
+    fakeChild2.once("exit", () => {
+      exitedYet = true;
+    });
+    const { dispose: dispose2 } = createChromiumDisposers(fakeChild2, profileDir2, { graceMs: 25, reapMs: 500 });
+    await dispose2().then(() => {
+      if (!exitedYet) resolvedBeforeExit = true;
+    });
+    expect(signals2).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(resolvedBeforeExit).toBe(false);
+    expect(existsSync(profileDir2)).toBe(false);
   });
 });
 
