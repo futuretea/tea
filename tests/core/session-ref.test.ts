@@ -9,6 +9,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,6 +21,7 @@ import {
 } from "../../src/core/subagent/subagent-isolation.js";
 import { SessionRefIndexStore } from "../../src/core/tui/session-ref/index-store.js";
 import { createPiSessionSourceAdapter } from "../../src/core/tui/session-ref/pi-adapter.js";
+import { MAX_SESSION_FILE_BYTES } from "../../src/core/tui/session-ref/pi-extract.js";
 import { createDefaultSessionRefService } from "../../src/core/tui/session-ref/service.js";
 import { READ_REFERENCED_SESSION_TOOL } from "../../src/extensions/session/session-ref-state.js";
 
@@ -354,5 +356,90 @@ describe("core/session-ref", () => {
         chmodSync(prefixRes.ref.locator, 0o600);
       }
     }
+  });
+
+  it("refuses symlinks, out-of-root locators, oversized files, symlinked cache leaves, and keeps currentSessionId in catalog", async () => {
+    const root = makeTempDir("tea-sref-confine-");
+    const teaHome = join(root, "tea-home");
+    const proj = join(root, "proj");
+    const outsideDir = join(root, "outside");
+    mkdirSync(proj, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    const legitimatePath = writePiSessionFile(teaHome, proj, "sess-legit-1111", [
+      { type: "message", id: "m1", parentId: null, timestamp: "2026-12-20T10:00:00.000Z", message: { role: "user", content: "Legit" } },
+    ]);
+    const currentPath = writePiSessionFile(teaHome, proj, "sess-cur-0000", [
+      { type: "message", id: "c1", parentId: null, timestamp: "2026-12-20T10:00:01.000Z", message: { role: "user", content: "Current" } },
+    ]);
+    const outsideSession = writePiSessionFile(
+      teaHome,
+      proj,
+      "sess-escape-9999",
+      [{ type: "message", id: "x1", parentId: null, timestamp: "2026-12-20T10:00:02.000Z", message: { role: "user", content: "SECRET_OUTSIDE" } }],
+      { dir: outsideDir },
+    );
+
+    // Plant symlinked subdir & symlinked .jsonl inside <TEA_HOME>/sessions
+    const sessionsRoot = join(teaHome, "sessions");
+    symlinkSync(outsideDir, join(sessionsRoot, "--symlink-dir--"));
+    symlinkSync(outsideSession, join(sessionsRoot, encodePiDir(proj), "linked.jsonl"));
+
+    // Oversized sparse session file (> MAX_SESSION_FILE_BYTES)
+    const hugePath = writePiSessionFile(teaHome, proj, "sess-huge-2222", [
+      { type: "message", id: "h1", parentId: null, timestamp: "2026-12-20T10:00:03.000Z", message: { role: "user", content: "Huge" } },
+    ]);
+    truncateSync(hugePath, MAX_SESSION_FILE_BYTES + 4096);
+
+    const service = createDefaultSessionRefService(teaHome);
+    const listedAll = await service.listSessions({ cwd: proj, scope: "all", currentSessionId: "sess-cur-0000" });
+    expect(listedAll.map((s) => s.id)).toEqual(["sess-legit-1111"]);
+
+    // Crafted out-of-root locator MUST be rejected by verifyAttachedRefs and inspectAuthorizedRef
+    const forgedOutsideRef = {
+      refKey: "pi:sess-escape-9999",
+      source: "pi",
+      id: "sess-escape-9999",
+      locator: outsideSession,
+      cwd: proj,
+      title: "Forged",
+      attachedAtMs: Date.now(),
+    };
+    const forgedSymlinkRef = {
+      ...forgedOutsideRef,
+      locator: join(sessionsRoot, encodePiDir(proj), "linked.jsonl"),
+    };
+    const hugeRef = {
+      refKey: "pi:sess-huge-2222",
+      source: "pi",
+      id: "sess-huge-2222",
+      locator: hugePath,
+      cwd: proj,
+      title: "Huge",
+      attachedAtMs: Date.now(),
+    };
+
+    expect(service.verifyAttachedRefs([forgedOutsideRef]).ok).toBe(false);
+    expect(service.inspectAuthorizedRef([forgedOutsideRef], { ref: "sess-escape-9999", action: "outline" }).ok).toBe(false);
+    expect(service.verifyAttachedRefs([forgedSymlinkRef]).ok).toBe(false);
+    expect(service.inspectAuthorizedRef([forgedSymlinkRef], { ref: "sess-escape-9999", action: "outline" }).ok).toBe(false);
+    expect(service.verifyAttachedRefs([hugeRef]).ok).toBe(false);
+
+    // Pre-seed current session in catalog, then list scope="all" with currentSessionId -> must NOT evict current session
+    const curAttach = await service.resolveAndPrepareRef({ queryId: "sess-cur-0000", cwd: proj });
+    expect(curAttach.ok).toBe(true);
+    expect(service.indexStore.loadCatalog().has("pi:sess-cur-0000")).toBe(true);
+    await service.listSessions({ cwd: proj, scope: "all", currentSessionId: "sess-cur-0000" });
+    expect(service.indexStore.loadCatalog().has("pi:sess-cur-0000")).toBe(true);
+
+    // Symlinked leaf cache file must be refused rather than unlinked
+    const leafTarget = join(outsideDir, "catalog-sentinel.json");
+    writeFileSync(leafTarget, "{\"keep\":true}", "utf8");
+    rmSync(service.indexStore.catalogPath, { force: true });
+    symlinkSync(leafTarget, service.indexStore.catalogPath);
+    service.indexStore.saveCatalog(new Map());
+    expect(lstatSync(service.indexStore.catalogPath).isSymbolicLink()).toBe(true);
+    expect(readFileSync(leafTarget, "utf8")).toBe("{\"keep\":true}");
+    expect(existsSync(legitimatePath) && existsSync(currentPath)).toBe(true);
   });
 });

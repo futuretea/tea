@@ -151,7 +151,7 @@ export interface SessionSourceAdapter {
   readonly kind: SessionSourceKind;
   discover(options: SessionDiscoverOptions): Promise<readonly SessionSourceDescriptor[]>;
   resolveById(options: SessionResolveByIdOptions): Promise<SourceResolveResult>;
-  verifyLocator(locator: string, expectedId: string): SourceVerifyResult;
+  verifyLocator(locator: string, expectedId: string, allowedSessionDir?: string): SourceVerifyResult;
   extractIndexRecord(descriptor: SessionSourceDescriptor): SessionIndexRecord;
   readTurns(locator: string, options: SessionReadTurnsOptions): SessionReadTurnsResult;
   searchText(locator: string, options: SessionSearchOptions): SessionSearchResult;

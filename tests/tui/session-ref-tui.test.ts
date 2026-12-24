@@ -206,6 +206,8 @@ describe("tui/session-ref", () => {
     expect(plain).not.toContain("\u202e");
 
     expect(state.handleInput("\t").needsAllLoad).toBe(true);
+    // Before allItems loads, filtered list must be empty so loading indicator renders
+    expect(state.snapshot.filtered).toHaveLength(0);
     state.setAllItems([currentItem, otherItem]);
     for (const ch of "cross") state.handleInput(ch);
     expect(state.snapshot.filtered.map((i) => i.id)).toEqual(["sess-other-2"]);
@@ -261,7 +263,13 @@ describe("tui/session-ref", () => {
     expect(harness.sentUserMessages).toHaveLength(1);
     expect(harness.sentUserMessages[0]!.content).toBe("summarize cache decisions");
 
-    // Turn 1 emits display:false notice; Turn 2 is silent (cache-stable)
+    // Turn 1 returns display:false notice. If turn aborts BEFORE persistence, next turn MUST retry!
+    const abortedAttempt = (await harness.emit("before_agent_start", { prompt: "aborted" }))[0] as {
+      message?: { customType: string; display: boolean; content: string; details?: unknown };
+      systemPrompt?: unknown;
+    };
+    expect(abortedAttempt?.message?.customType).toBe(SESSION_REF_NOTICE_MESSAGE_TYPE);
+
     const firstTurn = (await harness.emit("before_agent_start", { prompt: "summarize" }))[0] as {
       message?: { customType: string; display: boolean; content: string; details?: unknown };
       systemPrompt?: unknown;
@@ -278,8 +286,15 @@ describe("tui/session-ref", () => {
     expect(harness.getActiveTools()).toContain(READ_REFERENCED_SESSION_TOOL);
     expect((await harness.emit("before_agent_start", { prompt: "after reload" }))[0]).toBeUndefined();
 
-    // session_compact drops old notice from buildContextEntries() -> MUST re-emit on next turn!
+    // Boundary-draft compaction drops old notice from buildContextEntries() WITHOUT firing session_compact -> MUST re-emit!
     harness.simulateCompactionDroppingNotices();
+    const afterBoundaryCompact = (await harness.emit("before_agent_start", { prompt: "after boundary compact" }))[0] as {
+      message?: { customType: string; content: string };
+    };
+    expect(afterBoundaryCompact?.message?.customType).toBe(SESSION_REF_NOTICE_MESSAGE_TYPE);
+    expect(afterBoundaryCompact?.message?.content).toContain("sess-12345678");
+
+    // Explicit session_compact also re-emits when notice is evicted
     await harness.emit("session_compact", {});
     const afterCompact = (await harness.emit("before_agent_start", { prompt: "after compact" }))[0] as {
       message?: { customType: string; content: string };

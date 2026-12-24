@@ -17,7 +17,7 @@ const MAX_SESSION_STATE_CHARS = 600;
 
 const ASCII_TOKEN_RE = /[a-z0-9]{2,}/g;
 const CJK_RUN_RE = /[\u4e00-\u9fff]{2,}/g;
-const READONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const READONLY_TOOLS = new Set(["read", "grep", "find", "ls", "web_search", "web_fetch", "read_referenced_session"]);
 
 export interface PromptSuggestionToolCallPart {
   readonly type: string;

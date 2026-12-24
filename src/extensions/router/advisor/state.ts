@@ -256,6 +256,14 @@ export function collectAdvisorSessionState(
   } catch {
     planPhase = "idle";
   }
+  let configReadonly = false;
+  try {
+    if (ctx.cwd) {
+      configReadonly = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env).effective.guardrails.readonly;
+    }
+  } catch {
+    configReadonly = false;
+  }
   const model = ctx.model as { provider?: unknown; id?: unknown } | undefined;
   const mainModelRef =
     typeof model?.provider === "string" && typeof model?.id === "string"
@@ -265,7 +273,7 @@ export function collectAdvisorSessionState(
     cwd: ctx.cwd,
     ...(mainModelRef ? { mainModelRef } : {}),
     planPhase,
-    readonlyMode: readSessionReadonlyMode(ctx),
+    readonlyMode: readSessionReadonlyMode(ctx) || configReadonly,
   };
 }
 

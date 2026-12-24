@@ -64,7 +64,7 @@ tea
 | Command | Purpose |
 |---|---|
 | `tea init [--import-pi-auth]` | Initialize isolated `<TEA_HOME>` (`~/.tea`) without silently reading `~/.pi/agent` |
-| `tea doctor [--json] [--install-herdr]` | Inspect Node, Pi runtime, profile, config sources, mounts, guardrails, gates, trust, and configured subagent/routing models (exits `1` on blocking errors such as corrupt config/trust JSON, missing `onMissing: "block"` gate binaries, or unresolved/unauthenticated subagent or routing models). With `--install-herdr` (incompatible with `--json`), explicitly installs Herdr's official Pi status integration into `<TEA_HOME>/extensions` by running Herdr's own `herdr integration install pi` (prefers `HERDR_BIN_PATH`, falls back to `herdr` on `PATH`), refusing symlinked targets and verifying the managed file exists afterward; session startup never writes extensions automatically |
+| `tea doctor [--json] [--install-herdr]` | Inspect Node, Pi runtime, profile, config sources, mounts, guardrails, gates, trust, web search backend, and configured subagent/routing/advisor models (exits `1` on blocking errors such as corrupt config/trust JSON, missing `onMissing: "block"` gate binaries, misconfigured explicit `web` settings, or unresolved/unauthenticated subagent, routing, or advisor models). With `--install-herdr` (incompatible with `--json`), explicitly installs Herdr's official Pi status integration into `<TEA_HOME>/extensions` by running Herdr's own `herdr integration install pi` (prefers `HERDR_BIN_PATH`, falls back to `herdr` on `PATH`), refusing symlinked targets and verifying the managed file exists afterward; session startup never writes extensions automatically |
 | `tea trust <list\|approve [path]\|revoke [path]>` | Manage `<TEA_HOME>/trust.json` project approvals for repo gates (`approve` previews repo gate commands) |
 | `tea update [--check] [--force]` | Check npm for a newer stable `@futuretea/tea` release and upgrade via the matching global package manager (`npm` or `pnpm`) |
 | `tea mcp [args...]` | Run bundled [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) MCP CLI client (`tea-mcp` is also on `PATH` inside sessions) |
@@ -96,6 +96,10 @@ tea
 | `/goal [<objective> \| status \| pause \| resume \| clear]` | Bundled autonomous single-objective goal loop (`@narumitw/pi-goal`, explicit `goal_complete`/`goal_blocked`/`goal_wait` tools) |
 | `/btw [question \| ask \| new \| tangent \| inject \| summarize \| clear]` | Built-in guarded side conversation in an inline docked bottom console (``Ctrl+` `` or `Alt+/` toggles console, `Shift+Tab` toggles height; `/btw ask` is read-only; `/inject`/`/summarize`/`/clear` also work inside the drawer) |
 | `/workflow` (alias `/wf`) `[list\|show\|new\|save\|run\|status\|answer\|amend\|stop\|resume\|attach\|detach]` | Inline TWL workflow dashboard & CLI orchestration (`[project]` > `[user]` > `[pack]` > `[builtin]`, free-text `/wf run <name> <goal>`, `<param>=` Tab completion, lightweight Launch Sheet, controlled agent start via `workflow_step(action="start")`, live footer badge, above-editor progress widget, and `run.json`/`.run.lock` write protection) |
+| `/web [status \| on \| off \| auto \| provider <auto\|deepseek\|kimi\|glm>]` | Inspect or toggle native `web_search` / `web_fetch` provider settings (persists to Layer 3 `tea.local.json`) |
+| `/advisor [on \| off \| status \| reset \| ask <question> \| <provider/model> [effort]]` | Configure, toggle, or manually consult the native single-shot Model Advisor |
+| `/todo [show \| clear \| export [name] [--scope project\|user] [--overwrite]]` | Inspect, clear, or export the branch-local session todo task graph to a validated `.twl` workflow |
+| `/ref [<id> [prompt] \| list \| remove <id> \| clear]` | Attach, manage, and inspect read-only historical sessions on demand via `read_referenced_session` |
 
 ### Environment Variables
 
@@ -121,7 +125,7 @@ Configuration layers merge in ascending priority:
 4. **Repository layer**: `<repo>/.tea/config.json` (evaluated strictly in-memory per `(teaHome, cwd)` and never synced into `<TEA_HOME>/settings.json`).
 
 Security sanitization on Layer 4 (`<repo>/.tea/config.json`):
-- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `models`, `routing`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
+- Only top-level `gates` and `protectedPaths` keys are accepted; `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `models`, `routing`, `advisor`, `web`, `guardrails`, `subagents`, `trust`, `teaHome`, and unknown keys are stripped with a warning.
 - Repository `gates[]` and `protectedPaths[]` are strictly monotonic: they cannot disable or weaken higher-trust rules declared in Layers 1–3. Any new or command-modified repository gate is flagged `requiresTrust: true` and blocked until the project path is trusted via `tea trust approve` (or Pi's project trust prompt).
 
 ## Public Extension Contracts

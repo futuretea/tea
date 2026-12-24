@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
 import {
   type FileEntry,
   type ProjectedSessionEntry,
@@ -23,6 +23,70 @@ import type {
   SessionSourceDescriptor,
   SessionTurnSummary,
 } from "./types.js";
+
+export const MAX_SESSION_FILE_BYTES = 32 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
+
+export interface OpenedSessionFile {
+  readonly fd: number;
+  readonly sizeBytes: number;
+  readonly mtimeMs: number;
+  readonly birthtimeMs: number;
+}
+
+export function openSessionFileNoFollow(filePath: string): OpenedSessionFile {
+  const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  const fd = openSync(filePath, fsConstants.O_RDONLY | noFollow);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      const err = new Error("Session path is not a regular file.") as NodeJS.ErrnoException;
+      err.code = "ENOTREG";
+      throw err;
+    }
+    if (st.size > MAX_SESSION_FILE_BYTES) {
+      const err = new Error(`Session file exceeds maximum supported size (${MAX_SESSION_FILE_BYTES} bytes).`) as NodeJS.ErrnoException;
+      err.code = "EFBIG";
+      throw err;
+    }
+    return {
+      fd,
+      sizeBytes: st.size,
+      mtimeMs: Math.floor(st.mtimeMs),
+      birthtimeMs: Math.floor(st.birthtimeMs || st.mtimeMs),
+    };
+  } catch (err) {
+    closeSync(fd);
+    throw err;
+  }
+}
+
+function readFdBoundedUtf8(fd: number, maxBytes: number): string {
+  const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (true) {
+    const bytesRead = readSync(fd, buf, 0, buf.length, total);
+    if (bytesRead <= 0) break;
+    total += bytesRead;
+    if (total > maxBytes) {
+      const err = new Error(`Session file exceeds maximum supported size (${maxBytes} bytes).`) as NodeJS.ErrnoException;
+      err.code = "EFBIG";
+      throw err;
+    }
+    chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
+function readBoundedSessionFileUtf8(locator: string): string {
+  const opened = openSessionFileNoFollow(locator);
+  try {
+    return readFdBoundedUtf8(opened.fd, MAX_SESSION_FILE_BYTES);
+  } finally {
+    closeSync(opened.fd);
+  }
+}
 
 const MAX_TITLE_CHARS = 100;
 const MAX_PREVIEW_CHARS = 180;
@@ -242,7 +306,7 @@ function loadProjectedSession(locator: string): {
   allEntries: SessionEntry[];
   projectedEntries: ProjectedSessionEntry[];
 } {
-  const raw = readFileSync(locator, "utf8");
+  const raw = readBoundedSessionFileUtf8(locator);
   const parsed: FileEntry[] = parseSessionEntries(raw);
   const header = parsed.find((e): e is SessionHeader => e.type === "session");
   if (!header || typeof header.id !== "string" || !header.id.trim()) {

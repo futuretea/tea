@@ -250,10 +250,13 @@ export class SessionRefService {
       const descriptors = await adapter.discover(options);
       for (const desc of descriptors) {
         options.signal?.throwIfAborted();
-        if (options.currentSessionId && desc.id === options.currentSessionId) continue;
         seenKeys.add(desc.refKey);
+        if (options.currentSessionId && desc.id === options.currentSessionId) continue;
         const resolved = this.resolveCatalogEntry(adapter, desc, catalog);
-        if (resolved.dirty) catalogDirty = true;
+        if (resolved.dirty) {
+          catalogDirty = true;
+          await new Promise<void>((r) => setImmediate(r));
+        }
         if (resolved.entry) {
           items.push({ ...resolved.entry, isCurrentProject: sameProjectDir(resolved.entry.cwd, options.cwd) });
         }
@@ -347,10 +350,10 @@ export class SessionRefService {
     return { ok: false, code: "not_found", error: `Session "${raw}" was not found.` };
   }
 
-  prepareAttachedFromCatalogItem(item: SessionCatalogEntry): AttachResolveResult {
+  prepareAttachedFromCatalogItem(item: SessionCatalogEntry, sessionDir?: string): AttachResolveResult {
     const adapter = this.adapters.get(item.source);
     if (!adapter) return { ok: false, code: "unreadable", error: `Unsupported session source "${item.source}".` };
-    const verified = adapter.verifyLocator(item.locator, item.id);
+    const verified = adapter.verifyLocator(item.locator, item.id, sessionDir);
     if (!verified.ok) return verified;
 
     return this.buildAttachedFromDescriptor(
@@ -371,7 +374,7 @@ export class SessionRefService {
     );
   }
 
-  verifyAttachedRefs(refs: readonly AttachedSessionRef[]): VerifyAttachedResult {
+  verifyAttachedRefs(refs: readonly AttachedSessionRef[], sessionDir?: string): VerifyAttachedResult {
     const failures: VerifyAttachedFailure[] = [];
     for (const ref of refs) {
       const adapter = this.adapters.get(ref.source);
@@ -379,7 +382,7 @@ export class SessionRefService {
         failures.push({ ref, code: "unreadable", error: `Unsupported session source "${ref.source}".` });
         continue;
       }
-      const verified = adapter.verifyLocator(ref.locator, ref.id);
+      const verified = adapter.verifyLocator(ref.locator, ref.id, sessionDir);
       if (!verified.ok) failures.push({ ref, code: verified.code, error: verified.error });
     }
     return failures.length === 0 ? { ok: true } : { ok: false, failures };
@@ -443,7 +446,7 @@ export class SessionRefService {
     };
   }
 
-  inspectAuthorizedRef(refs: readonly AttachedSessionRef[], request: InspectRefRequest): InspectRefResult {
+  inspectAuthorizedRef(refs: readonly AttachedSessionRef[], request: InspectRefRequest, sessionDir?: string): InspectRefResult {
     const lookup = findAuthorizedRef(refs, request.ref);
     if (!lookup.ref) {
       const safeRef = sanitizeTerminalInlineText(request.ref);
@@ -455,7 +458,7 @@ export class SessionRefService {
     const authorized = lookup.ref;
     const adapter = this.adapters.get(authorized.source);
     if (!adapter) return { ok: false, error: `Unsupported session source "${authorized.source}".` };
-    const verified = adapter.verifyLocator(authorized.locator, authorized.id);
+    const verified = adapter.verifyLocator(authorized.locator, authorized.id, sessionDir);
     if (!verified.ok) return { ok: false, error: verified.error };
 
     try {
@@ -468,10 +471,10 @@ export class SessionRefService {
     }
   }
 
-  private tryLoadIndexForNotice(ref: AttachedSessionRef): SessionIndexRecord | undefined {
+  private tryLoadIndexForNotice(ref: AttachedSessionRef, sessionDir?: string): SessionIndexRecord | undefined {
     const adapter = this.adapters.get(ref.source);
     if (!adapter) return undefined;
-    const verified = adapter.verifyLocator(ref.locator, ref.id);
+    const verified = adapter.verifyLocator(ref.locator, ref.id, sessionDir);
     if (!verified.ok) return undefined;
     try {
       return this.indexStore.getOrBuildSessionIndex(adapter, buildDescriptorFromRef(ref, verified.mtimeMs, verified.sizeBytes));
@@ -480,7 +483,7 @@ export class SessionRefService {
     }
   }
 
-  buildCatalogNoticeContent(refs: readonly AttachedSessionRef[]): string {
+  buildCatalogNoticeContent(refs: readonly AttachedSessionRef[], sessionDir?: string): string {
     if (refs.length === 0) {
       return `<tea-session-refs status="cleared">All previously referenced sessions have been detached.</tea-session-refs>`;
     }
@@ -490,7 +493,7 @@ export class SessionRefService {
     ];
     let budget = MAX_NOTICE_TOTAL_CHARS;
     for (const ref of refs) {
-      const block = formatRefOverviewBlock(ref, this.tryLoadIndexForNotice(ref));
+      const block = formatRefOverviewBlock(ref, this.tryLoadIndexForNotice(ref, sessionDir));
       if (block.length > budget && blocks.length > 2) break;
       blocks.push(block);
       budget -= block.length;

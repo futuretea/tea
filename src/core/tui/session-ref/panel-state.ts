@@ -223,7 +223,8 @@ export class SessionRefPanelState {
   }
 
   private getFilteredItems(): readonly SessionListItem[] {
-    const base = this.scope === "current" ? this.currentItems : (this.allItems ?? this.currentItems);
+    if (this.scope === "all" && this.allItems === null) return [];
+    const base = this.scope === "current" ? this.currentItems : this.allItems!;
     const needle = this.query.trim().toLowerCase();
     return needle ? base.filter((item) => matchesFilter(item, needle)) : base;
   }

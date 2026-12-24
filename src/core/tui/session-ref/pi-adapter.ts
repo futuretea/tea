@@ -1,10 +1,12 @@
-import { closeSync, existsSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, readSync, realpathSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { SessionHeader } from "@earendil-works/pi-coding-agent";
 import { hasUnsafeTerminalChars, sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 import {
+  MAX_SESSION_FILE_BYTES,
   extractPiSessionIndexRecord,
+  openSessionFileNoFollow,
   parseTimestampMs,
   readPiSessionTurns,
   searchPiSessionText,
@@ -48,29 +50,101 @@ function normalizeCwdForMatch(cwd: string): string {
   }
 }
 
-function readFirstLineBounded(filePath: string): string | undefined {
-  const fd = openSync(filePath, "r");
-  try {
-    const buf = Buffer.allocUnsafe(HEADER_CHUNK_BYTES);
-    const chunks: Buffer[] = [];
-    let total = 0;
-    while (total < MAX_HEADER_SCAN_BYTES) {
-      const toRead = Math.min(HEADER_CHUNK_BYTES, MAX_HEADER_SCAN_BYTES - total);
-      const bytesRead = readSync(fd, buf, 0, toRead, total);
-      if (bytesRead <= 0) break;
-      const slice = buf.subarray(0, bytesRead);
-      const nl = slice.indexOf(0x0a);
-      if (nl >= 0) {
-        chunks.push(Buffer.from(slice.subarray(0, nl)));
-        return Buffer.concat(chunks).toString("utf8").trim();
-      }
-      chunks.push(Buffer.from(slice));
-      total += bytesRead;
+function resolveAllowedRoots(teaHome: string, allowedSessionDir?: string): string[] {
+  const roots: string[] = [];
+  const candidates = [join(resolve(teaHome), "sessions")];
+  if (allowedSessionDir) candidates.push(resolve(allowedSessionDir));
+  for (const candidate of candidates) {
+    try {
+      const canonical = realpathSync(candidate);
+      if (!roots.includes(canonical)) roots.push(canonical);
+    } catch (err) {
+      void err;
     }
-    return chunks.length > 0 ? Buffer.concat(chunks).toString("utf8").trim() : undefined;
-  } finally {
-    closeSync(fd);
   }
+  return roots;
+}
+
+function isWithinRootDir(candidateCanonical: string, rootReal: string): boolean {
+  const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
+  return candidateCanonical === rootReal || candidateCanonical.startsWith(prefix);
+}
+
+function hasSymlinkSegmentBelowRoot(targetPath: string, rootReal: string): boolean {
+  let current = resolve(targetPath);
+  while (true) {
+    let lst;
+    try {
+      lst = lstatSync(current);
+    } catch {
+      return true;
+    }
+    if (lst.isSymbolicLink()) return true;
+    let curReal: string;
+    try {
+      curReal = realpathSync(current);
+    } catch {
+      return true;
+    }
+    if (curReal === rootReal) return false;
+    const parent = dirname(current);
+    if (parent === current) return true;
+    current = parent;
+  }
+}
+
+function isExistingDirContainedNoSymlink(dirPath: string, allowedRoots: readonly string[]): boolean {
+  const absDir = resolve(dirPath);
+  let canonicalDir: string;
+  try {
+    const lst = lstatSync(absDir);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return false;
+    canonicalDir = realpathSync(absDir);
+  } catch {
+    return false;
+  }
+  return allowedRoots.some(
+    (rootReal) => isWithinRootDir(canonicalDir, rootReal) && !hasSymlinkSegmentBelowRoot(absDir, rootReal),
+  );
+}
+
+function resolveConfinedSessionFile(filePath: string, allowedRoots: readonly string[]): string | null {
+  const absFile = resolve(filePath);
+  let canonicalFile: string;
+  try {
+    const lst = lstatSync(absFile);
+    if (lst.isSymbolicLink() || !lst.isFile()) return null;
+    canonicalFile = realpathSync(absFile);
+  } catch {
+    return null;
+  }
+  for (const rootReal of allowedRoots) {
+    const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
+    if (canonicalFile.startsWith(prefix) && !hasSymlinkSegmentBelowRoot(absFile, rootReal)) {
+      return canonicalFile;
+    }
+  }
+  return null;
+}
+
+function readFirstLineFromFd(fd: number): string | undefined {
+  const buf = Buffer.allocUnsafe(HEADER_CHUNK_BYTES);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (total < MAX_HEADER_SCAN_BYTES) {
+    const toRead = Math.min(HEADER_CHUNK_BYTES, MAX_HEADER_SCAN_BYTES - total);
+    const bytesRead = readSync(fd, buf, 0, toRead, total);
+    if (bytesRead <= 0) break;
+    const slice = buf.subarray(0, bytesRead);
+    const nl = slice.indexOf(0x0a);
+    if (nl >= 0) {
+      chunks.push(Buffer.from(slice.subarray(0, nl)));
+      return Buffer.concat(chunks).toString("utf8").trim();
+    }
+    chunks.push(Buffer.from(slice));
+    total += bytesRead;
+  }
+  return chunks.length > 0 ? Buffer.concat(chunks).toString("utf8").trim() : undefined;
 }
 
 function parseHeaderLine(line: string | undefined): ParsedHeaderInfo | undefined {
@@ -88,25 +162,28 @@ function parseHeaderLine(line: string | undefined): ParsedHeaderInfo | undefined
   }
 }
 
-function inspectSessionFileDescriptor(filePath: string): SessionSourceDescriptor | undefined {
-  let canonicalPath: string;
+function inspectSessionFileDescriptor(
+  filePath: string,
+  allowedRoots: readonly string[],
+): SessionSourceDescriptor | undefined {
+  const canonicalPath = resolveConfinedSessionFile(filePath, allowedRoots);
+  if (!canonicalPath) return undefined;
+
+  let opened;
   try {
-    canonicalPath = realpathSync(filePath);
+    opened = openSessionFileNoFollow(canonicalPath);
   } catch {
     return undefined;
   }
-  let st;
-  try {
-    st = statSync(canonicalPath);
-    if (!st.isFile() || st.size <= 0) return undefined;
-  } catch {
-    return undefined;
-  }
+
   let headerInfo: ParsedHeaderInfo | undefined;
   try {
-    headerInfo = parseHeaderLine(readFirstLineBounded(canonicalPath));
+    if (opened.sizeBytes <= 0) return undefined;
+    headerInfo = parseHeaderLine(readFirstLineFromFd(opened.fd));
   } catch {
     return undefined;
+  } finally {
+    closeSync(opened.fd);
   }
   if (!headerInfo) return undefined;
 
@@ -117,10 +194,10 @@ function inspectSessionFileDescriptor(filePath: string): SessionSourceDescriptor
     locator: canonicalPath,
     cwd: headerInfo.cwd,
     title: sanitizeTerminalInlineText(headerInfo.id).slice(0, 12),
-    createdAtMs: headerInfo.createdAtMs || Math.floor(st.birthtimeMs || st.mtimeMs),
-    updatedAtMs: Math.floor(st.mtimeMs),
-    sizeBytes: st.size,
-    mtimeMs: Math.floor(st.mtimeMs),
+    createdAtMs: headerInfo.createdAtMs || opened.birthtimeMs,
+    updatedAtMs: opened.mtimeMs,
+    sizeBytes: opened.sizeBytes,
+    mtimeMs: opened.mtimeMs,
   };
 }
 
@@ -130,7 +207,7 @@ async function listJsonlFilesInDir(dirPath: string, signal?: AbortSignal): Promi
   try {
     const entries = await readdir(dirPath, { withFileTypes: true });
     return entries
-      .filter((e) => (e.isFile() || e.isSymbolicLink()) && e.name.endsWith(".jsonl"))
+      .filter((e) => e.isFile() && !e.isSymbolicLink() && e.name.endsWith(".jsonl"))
       .map((e) => join(dirPath, e.name));
   } catch {
     return [];
@@ -145,8 +222,8 @@ async function collectAllSessionDirs(teaHome: string, extraDir: string | undefin
       const subdirs = await readdir(sessionsRoot, { withFileTypes: true });
       for (const sub of subdirs) {
         signal?.throwIfAborted();
-        if (sub.isDirectory() || sub.isSymbolicLink()) dirs.add(join(sessionsRoot, sub.name));
-        else if (sub.isFile() && sub.name.endsWith(".jsonl")) dirs.add(sessionsRoot);
+        if (sub.isDirectory() && !sub.isSymbolicLink()) dirs.add(join(sessionsRoot, sub.name));
+        else if (sub.isFile() && !sub.isSymbolicLink() && sub.name.endsWith(".jsonl")) dirs.add(sessionsRoot);
       }
     } catch (err) {
       void err;
@@ -191,36 +268,95 @@ function filterMatchById(
   return { prefixMatches };
 }
 
-function verifyPiSessionLocator(locator: string, expectedId: string): SourceVerifyResult {
-  const safeBase = sanitizeTerminalInlineText(basename(locator));
-  let st;
+function classifyVerifyOpenError(err: unknown, safeBase: string): SourceVerifyResult {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  if (code === "ENOENT") {
+    return { ok: false, code: "not_found", error: `Referenced session file no longer exists: ${safeBase}` };
+  }
+  if (code === "EFBIG") {
+    return {
+      ok: false,
+      code: "unreadable",
+      error: `Referenced session file exceeds ${Math.floor(MAX_SESSION_FILE_BYTES / (1024 * 1024))} MiB limit: ${safeBase}`,
+    };
+  }
+  if (code === "ELOOP") {
+    return { ok: false, code: "unreadable", error: `Refusing symlinked referenced session path: ${safeBase}` };
+  }
+  return { ok: false, code: "unreadable", error: `Cannot access referenced session file: ${safeBase}` };
+}
+
+function checkLocatorConfinement(
+  locator: string,
+  allowedRoots: readonly string[],
+  safeBase: string,
+): { ok: true; canonicalPath: string } | { ok: false; failure: SourceVerifyResult } {
+  const absLocator = resolve(locator);
+  let lst;
   try {
-    const lst = lstatSync(locator);
-    if (!lst.isFile() && !lst.isSymbolicLink()) {
-      return { ok: false, code: "unreadable", error: `Session path is not a regular file: ${safeBase}` };
-    }
-    st = statSync(locator);
-    if (!st.isFile()) {
-      return { ok: false, code: "unreadable", error: `Session target is not a regular file: ${safeBase}` };
-    }
+    lst = lstatSync(absLocator);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code === "ENOENT") {
-      return { ok: false, code: "not_found", error: `Referenced session file no longer exists: ${safeBase}` };
+    if (code === "ENOENT" && isExistingDirContainedNoSymlink(dirname(absLocator), allowedRoots)) {
+      return {
+        ok: false,
+        failure: { ok: false, code: "not_found", error: `Referenced session file no longer exists: ${safeBase}` },
+      };
     }
-    return { ok: false, code: "unreadable", error: `Cannot access referenced session file: ${safeBase}` };
+    if (code === "ENOENT") {
+      return {
+        ok: false,
+        failure: { ok: false, code: "unreadable", error: `Referenced session path is outside allowed session directories: ${safeBase}` },
+      };
+    }
+    return { ok: false, failure: classifyVerifyOpenError(err, safeBase) };
   }
+  if (lst.isSymbolicLink()) {
+    return { ok: false, failure: { ok: false, code: "unreadable", error: `Refusing symlinked referenced session path: ${safeBase}` } };
+  }
+  if (!lst.isFile()) {
+    return { ok: false, failure: { ok: false, code: "unreadable", error: `Session path is not a regular file: ${safeBase}` } };
+  }
+  const canonicalPath = resolveConfinedSessionFile(absLocator, allowedRoots);
+  if (!canonicalPath) {
+    return {
+      ok: false,
+      failure: { ok: false, code: "unreadable", error: `Referenced session path is outside allowed session directories: ${safeBase}` },
+    };
+  }
+  return { ok: true, canonicalPath };
+}
 
-  if (st.size <= 0) {
-    return { ok: false, code: "corrupt", error: `Referenced session file is empty: ${safeBase}` };
+function verifyPiSessionLocator(
+  teaHome: string,
+  locator: string,
+  expectedId: string,
+  allowedSessionDir?: string,
+): SourceVerifyResult {
+  const safeBase = sanitizeTerminalInlineText(basename(locator));
+  const allowedRoots = resolveAllowedRoots(teaHome, allowedSessionDir);
+  const confined = checkLocatorConfinement(locator, allowedRoots, safeBase);
+  if (!confined.ok) return confined.failure;
+
+  let opened;
+  try {
+    opened = openSessionFileNoFollow(confined.canonicalPath);
+  } catch (err) {
+    return classifyVerifyOpenError(err, safeBase);
   }
 
   let firstLine: string | undefined;
   try {
-    firstLine = readFirstLineBounded(locator);
+    if (opened.sizeBytes <= 0) {
+      return { ok: false, code: "corrupt", error: `Referenced session file is empty: ${safeBase}` };
+    }
+    firstLine = readFirstLineFromFd(opened.fd);
   } catch {
     return { ok: false, code: "unreadable", error: `Failed to read referenced session header: ${safeBase}` };
+  } finally {
+    closeSync(opened.fd);
   }
+
   const header = parseHeaderLine(firstLine);
   if (!header) {
     return { ok: false, code: "corrupt", error: `Referenced session file has a corrupted or missing header: ${safeBase}` };
@@ -232,11 +368,12 @@ function verifyPiSessionLocator(locator: string, expectedId: string): SourceVeri
       error: `Referenced session ID mismatch (expected ${sanitizeTerminalInlineText(expectedId)}, found ${sanitizeTerminalInlineText(header.id)}).`,
     };
   }
-  return { ok: true, mtimeMs: Math.floor(st.mtimeMs), sizeBytes: st.size };
+  return { ok: true, mtimeMs: opened.mtimeMs, sizeBytes: opened.sizeBytes };
 }
 
 async function discoverPiSessions(teaHome: string, options: SessionDiscoverOptions): Promise<readonly SessionSourceDescriptor[]> {
   const files = await collectCandidateFiles(teaHome, options);
+  const allowedRoots = resolveAllowedRoots(teaHome, options.sessionDir);
   const currentCwdNorm = options.scope === "current" ? normalizeCwdForMatch(options.cwd) : "";
   const defaultDir = resolvePiCwdSessionDir(teaHome, options.cwd);
   const shouldFilterCwd = options.scope === "current" && Boolean(options.sessionDir && resolve(options.sessionDir) !== defaultDir);
@@ -244,7 +381,7 @@ async function discoverPiSessions(teaHome: string, options: SessionDiscoverOptio
   const byKey = new Map<string, SessionSourceDescriptor>();
   for (const file of files) {
     options.signal?.throwIfAborted();
-    const desc = inspectSessionFileDescriptor(file);
+    const desc = inspectSessionFileDescriptor(file, allowedRoots);
     if (!desc) continue;
     if (shouldFilterCwd && desc.cwd && normalizeCwdForMatch(desc.cwd) !== currentCwdNorm) continue;
     const existing = byKey.get(desc.refKey);
@@ -253,8 +390,12 @@ async function discoverPiSessions(teaHome: string, options: SessionDiscoverOptio
   return Array.from(byKey.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
 }
 
-function verifyChosenDescriptor(desc: SessionSourceDescriptor): SourceResolveResult {
-  const verified = verifyPiSessionLocator(desc.locator, desc.id);
+function verifyChosenDescriptor(
+  teaHome: string,
+  desc: SessionSourceDescriptor,
+  allowedSessionDir?: string,
+): SourceResolveResult {
+  const verified = verifyPiSessionLocator(teaHome, desc.locator, desc.id, allowedSessionDir);
   return verified.ok ? { ok: true, descriptor: desc } : verified;
 }
 
@@ -272,7 +413,7 @@ async function resolvePiSessionById(teaHome: string, options: SessionResolveById
     signal: options.signal,
   });
   const currentMatch = filterMatchById(currentList, rawId, options.excludeId);
-  if (currentMatch.exact) return verifyChosenDescriptor(currentMatch.exact);
+  if (currentMatch.exact) return verifyChosenDescriptor(teaHome, currentMatch.exact, options.sessionDir);
 
   const allList = await discoverPiSessions(teaHome, {
     cwd: options.cwd,
@@ -281,10 +422,10 @@ async function resolvePiSessionById(teaHome: string, options: SessionResolveById
     signal: options.signal,
   });
   const allMatch = filterMatchById(allList, rawId, options.excludeId);
-  if (allMatch.exact) return verifyChosenDescriptor(allMatch.exact);
+  if (allMatch.exact) return verifyChosenDescriptor(teaHome, allMatch.exact, options.sessionDir);
 
   const candidates = currentMatch.prefixMatches.length > 0 ? currentMatch.prefixMatches : allMatch.prefixMatches;
-  if (candidates.length === 1) return verifyChosenDescriptor(candidates[0]!);
+  if (candidates.length === 1) return verifyChosenDescriptor(teaHome, candidates[0]!, options.sessionDir);
   if (candidates.length > 1) {
     return {
       ok: false,
@@ -302,7 +443,8 @@ export function createPiSessionSourceAdapter(teaHome: string): SessionSourceAdap
     kind: PI_SESSION_SOURCE_KIND,
     discover: (options) => discoverPiSessions(resolvedTeaHome, options),
     resolveById: (options) => resolvePiSessionById(resolvedTeaHome, options),
-    verifyLocator: verifyPiSessionLocator,
+    verifyLocator: (locator, expectedId, allowedSessionDir) =>
+      verifyPiSessionLocator(resolvedTeaHome, locator, expectedId, allowedSessionDir),
     extractIndexRecord: extractPiSessionIndexRecord,
     readTurns: readPiSessionTurns,
     searchText: searchPiSessionText,

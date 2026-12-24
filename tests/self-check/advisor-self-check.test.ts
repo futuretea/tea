@@ -406,6 +406,8 @@ describe("advisor extension self-check", () => {
     const h2 = createHarness(repo, registry, sonnet);
     h2.entries.push(...h.entries);
     registerTeaBuiltinExtensions(h2.pi, env);
+    expect(h2.tools.get("advisor")?.exposure).toBe("model-only");
+    expect((h2.tools.get("advisor")?.annotations as { readOnlyHint?: boolean } | undefined)?.readOnlyHint).toBe(true);
     for (const fn of h2.handlers.get("session_start") ?? []) fn({}, h2.ctx);
     const afterReloadNotices = (h2.handlers.get("before_agent_start") ?? [])
       .map((fn) => fn({ systemPromptOptions: { contextFiles: [], skills: [], sections: {} } }, h2.ctx))

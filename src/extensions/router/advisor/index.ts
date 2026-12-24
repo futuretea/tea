@@ -197,7 +197,9 @@ function registerAdvisorTool(
     promptSnippet:
       "Consult the configured Model Advisor (single-shot, no tools) on complex decisions, recurring failures, or final review when active.",
     parameters: AdvisorParams,
+    exposure: "model-only",
     executionMode: "sequential",
+    annotations: { readOnlyHint: true },
     renderShell: "self",
     renderCall: (args, theme, context) => {
       const state = (context as { state?: Record<string, unknown> }).state;

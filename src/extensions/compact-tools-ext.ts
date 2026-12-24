@@ -26,7 +26,7 @@ export { countDiffLineStats };
 const TOOLS_DISPLAY_ENTRY_TYPE = "tea-tools-display";
 const RUNNING_BLINK_INTERVAL_MS = 500;
 const COMPACT_BUILTINS = new Set(["read", "edit", "write", "grep", "find", "ls", "bash", "powershell"]);
-const SKIP_TOOLS = new Set(["subagent", "parallel_readonly_subagents", "ask_user", "background_task", "plan_submit", "todo_write"]);
+const SKIP_TOOLS = new Set(["subagent", "parallel_readonly_subagents", "ask_user", "background_task", "plan_submit", "todo_write", "advisor"]);
 
 function isCompactableTool(toolName: string, base: ToolRenderers | undefined): boolean {
   if (SKIP_TOOLS.has(toolName)) return false;

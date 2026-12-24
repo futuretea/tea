@@ -207,6 +207,7 @@ function registerTodoWriteTool(
       "Replace the current session-branch task graph (lightweight checklist with optional blockedBy DAG dependencies). Persists across compaction and /rewind; pass an empty array to clear.",
     promptSnippet: "Maintain a lightweight session task checklist / DAG (supports optional blockedBy dependencies) for multi-step work.",
     parameters: TodoWriteParams,
+    exposure: "model-only",
     executionMode: "sequential",
     renderShell: "self",
     renderCall: (args, theme, context) => {
@@ -356,7 +357,9 @@ export function registerTodoExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv =
   };
 
   const onActivate = (targetCtx: ExtensionContext) => {
-    void openTodoPanelAndHandleAction({ pi, ctx: targetCtx, env, runtime, onActivate });
+    void openTodoPanelAndHandleAction({ pi, ctx: targetCtx, env, runtime, onActivate }).catch((err: unknown) => {
+      void err;
+    });
   };
 
   registerTodoWriteTool(pi, env, runtime, onActivate);

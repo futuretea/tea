@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { atomicWriteJsonFile, validateRegularFileNoSymlink } from "../../fs-atomic.js";
 import type {
@@ -12,6 +12,7 @@ import type {
 
 const INDEX_SCHEMA_VERSION = 1;
 const MAX_DETAIL_CACHE_FILES = 200;
+const MAX_CATALOG_ENTRIES = 1_000;
 const CATALOG_STRING_KEYS = ["refKey", "source", "id", "locator", "cwd", "title"] as const;
 const CATALOG_NUMBER_KEYS = [
   "createdAtMs",
@@ -157,15 +158,17 @@ export class SessionRefIndexStore {
 
   saveCatalog(entries: ReadonlyMap<string, SessionCatalogEntry>): void {
     if (!this.ensureDirs()) return;
-    if (!validateRegularFileNoSymlink(this.catalogPath).ok) {
-      try {
-        rmSync(this.catalogPath, { force: true });
-      } catch {
-        return;
-      }
+    if (existsSync(this.catalogPath) && !validateRegularFileNoSymlink(this.catalogPath).ok) {
+      return;
     }
+    const sorted =
+      entries.size > MAX_CATALOG_ENTRIES
+        ? Array.from(entries.entries())
+            .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
+            .slice(0, MAX_CATALOG_ENTRIES)
+        : Array.from(entries.entries());
     const recordObj: Record<string, SessionCatalogEntry> = {};
-    for (const [key, value] of entries) recordObj[key] = value;
+    for (const [key, value] of sorted) recordObj[key] = value;
     try {
       atomicWriteJsonFile(this.catalogPath, { schemaVersion: INDEX_SCHEMA_VERSION, entries: recordObj } satisfies CatalogFilePayload);
     } catch (err) {
@@ -197,12 +200,8 @@ export class SessionRefIndexStore {
   writeDetail(record: SessionIndexRecord): void {
     if (!this.ensureDirs()) return;
     const filePath = this.detailFilePath(record.refKey);
-    if (!validateRegularFileNoSymlink(filePath).ok) {
-      try {
-        rmSync(filePath, { force: true });
-      } catch {
-        return;
-      }
+    if (existsSync(filePath) && !validateRegularFileNoSymlink(filePath).ok) {
+      return;
     }
     try {
       atomicWriteJsonFile(filePath, record);
@@ -229,11 +228,14 @@ export class SessionRefIndexStore {
         .map((name) => {
           const full = join(this.detailDir, name);
           try {
-            return { full, mtimeMs: statSync(full).mtimeMs };
+            const st = lstatSync(full);
+            if (st.isSymbolicLink() || !st.isFile()) return null;
+            return { full, mtimeMs: st.mtimeMs };
           } catch {
-            return { full, mtimeMs: 0 };
+            return null;
           }
         })
+        .filter((item): item is { full: string; mtimeMs: number } => item !== null)
         .sort((a, b) => a.mtimeMs - b.mtimeMs);
       const excess = ranked.length - MAX_DETAIL_CACHE_FILES;
       for (let i = 0; i < excess; i += 1) {

@@ -45,7 +45,6 @@ const ReadReferencedSessionParams = Type.Object({
 
 interface SessionRefRuntime {
   sessionEpoch: number;
-  lastAnnouncedDigest: string;
   activeCloser: (() => void) | null;
   panelOpen: boolean;
 }
@@ -120,6 +119,7 @@ function reconcileSelectedRefs(
   existingRefs: readonly AttachedSessionRef[],
   selectedKeys: readonly string[],
   itemsByKey: ReadonlyMap<string, SessionListItem>,
+  sessionDir?: string,
 ): { ok: true; refs: AttachedSessionRef[]; added: number; removed: number } | { ok: false; error: string } {
   const existingByKey = new Map(existingRefs.map((r) => [r.refKey, r]));
   const selectedSet = new Set(selectedKeys);
@@ -131,7 +131,7 @@ function reconcileSelectedRefs(
     if (existingByKey.has(key)) continue;
     const item = itemsByKey.get(key);
     if (!item) return { ok: false, error: `Selected session "${sanitizeTerminalInlineText(key)}" is no longer available.` };
-    const prepared = service.prepareAttachedFromCatalogItem(item);
+    const prepared = service.prepareAttachedFromCatalogItem(item, sessionDir);
     if (!prepared.ok) return { ok: false, error: sanitizeTerminalInlineText(prepared.error) };
     nextRefs.push(prepared.ref);
     added += 1;
@@ -245,7 +245,7 @@ async function runPickerFlow(params: {
   try {
     const probe = getSessionProbe(ctx);
     const attachedRefs = readBranchSessionRefs(ctx);
-    const verifiedAttached = service.verifyAttachedRefs(attachedRefs);
+    const verifiedAttached = service.verifyAttachedRefs(attachedRefs, probe.sessionDir);
     const brokenKeys = new Set(verifiedAttached.ok ? [] : verifiedAttached.failures.map((f) => f.ref.refKey));
     const discoveredCurrent = await service.listSessions({
       cwd: ctx.cwd,
@@ -282,7 +282,7 @@ async function runPickerFlow(params: {
       },
     });
     if (outcome.kind !== "apply" || runtime.sessionEpoch !== startEpoch) return;
-    const reconciled = reconcileSelectedRefs(service, attachedRefs, outcome.selectedKeys, outcome.itemsByKey);
+    const reconciled = reconcileSelectedRefs(service, attachedRefs, outcome.selectedKeys, outcome.itemsByKey, probe.sessionDir);
     if (!reconciled.ok) {
       ctx.ui.notify(sanitizeTerminalInlineText(reconciled.error), "error");
       return;
@@ -315,7 +315,8 @@ function registerReadReferencedSessionTool(pi: ExtensionAPI, service: SessionRef
     annotations: { readOnlyHint: true, idempotentHint: true },
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       if (signal?.aborted) return { content: [{ type: "text", text: "Aborted." }], details: { ok: false, aborted: true } };
-      const res = service.inspectAuthorizedRef(readBranchSessionRefs(ctx), params);
+      const probe = getSessionProbe(ctx);
+      const res = service.inspectAuthorizedRef(readBranchSessionRefs(ctx), params, probe.sessionDir);
       if (!res.ok) {
         return { content: [{ type: "text", text: res.error }], isError: true, details: { ok: false, error: res.error } };
       }
@@ -378,7 +379,7 @@ function handleRefInputGuard(
   const refs = readBranchSessionRefs(ctx);
   if (refs.length === 0) return { action: "continue" };
 
-  const verified = service.verifyAttachedRefs(refs);
+  const verified = service.verifyAttachedRefs(refs, getSessionProbe(ctx).sessionDir);
   if (verified.ok) return { action: "continue" };
 
   const detailLines = verified.failures.map(
@@ -402,18 +403,16 @@ function handleRefInputGuard(
 function handleBeforeAgentStart(
   pi: ExtensionAPI,
   service: SessionRefService,
-  runtime: SessionRefRuntime,
   ctx: ExtensionContext,
 ) {
   const refs = readBranchSessionRefs(ctx);
   syncSessionRefToolActivation(pi, refs);
   const digest = computeRefsDigest(refs);
-  if (digest === runtime.lastAnnouncedDigest) return undefined;
-  runtime.lastAnnouncedDigest = digest;
+  if (digest === restoreLastAnnouncedRefDigest(ctx)) return undefined;
   return {
     message: {
       customType: SESSION_REF_NOTICE_MESSAGE_TYPE,
-      content: service.buildCatalogNoticeContent(refs),
+      content: service.buildCatalogNoticeContent(refs, getSessionProbe(ctx).sessionDir),
       display: false,
       details: { digest, refKeys: refs.map((r) => r.refKey) },
     },
@@ -426,7 +425,7 @@ export function registerSessionRefExtension(
   serviceOverride?: SessionRefService,
 ): void {
   const service = serviceOverride ?? createDefaultSessionRefService(resolveTeaHome(env));
-  const runtime: SessionRefRuntime = { sessionEpoch: 0, lastAnnouncedDigest: "", activeCloser: null, panelOpen: false };
+  const runtime: SessionRefRuntime = { sessionEpoch: 0, activeCloser: null, panelOpen: false };
   const openFromDock = (ctx: ExtensionContext): void => {
     void runPickerFlow({ pi, ctx, service, runtime, openFromDock }).catch((err: unknown) => {
       void err;
@@ -434,7 +433,6 @@ export function registerSessionRefExtension(
   };
   const syncFromBranch = (ctx: ExtensionContext): void => {
     const refs = readBranchSessionRefs(ctx);
-    runtime.lastAnnouncedDigest = restoreLastAnnouncedRefDigest(ctx);
     syncSessionRefToolActivation(pi, refs);
     syncSessionRefDockWidget(ctx, refs, () => openFromDock(ctx));
   };
@@ -457,7 +455,7 @@ export function registerSessionRefExtension(
     },
   });
   pi.on("input", (event, ctx) => handleRefInputGuard(service, event, ctx));
-  pi.on("before_agent_start", (_event, ctx) => handleBeforeAgentStart(pi, service, runtime, ctx));
+  pi.on("before_agent_start", (_event, ctx) => handleBeforeAgentStart(pi, service, ctx));
   pi.on("session_start", (_event, ctx) => {
     resetTransient();
     syncFromBranch(ctx);
@@ -471,7 +469,6 @@ export function registerSessionRefExtension(
   });
   pi.on("session_shutdown", (_event, ctx) => {
     resetTransient();
-    runtime.lastAnnouncedDigest = "";
     syncSessionRefDockWidget(ctx, [], () => {});
   });
 }

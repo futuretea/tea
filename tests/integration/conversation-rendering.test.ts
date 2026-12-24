@@ -911,6 +911,8 @@ it("unifies MCP and codemode tools into compact bullet timeline even when base d
     "parallel_readonly_subagents",
     "workflow_draft",
     "workflow_step",
+    "advisor",
+    "todo_write",
   ]) {
     expect(toolsByName.get(name)?.exposure).toBe("model-only");
     expect(callableSet.has(name)).toBe(false);

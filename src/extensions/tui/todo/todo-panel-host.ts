@@ -276,9 +276,10 @@ async function authorizeWorkflowExport(params: {
     const chain = nodeIds.join(" -> ");
     const skipNote = skippedCount > 0 ? `\nSkipped tasks omitted: ${skippedCount}` : "";
     const overwriteNote = options.overwrite ? "\n(overwrites existing file)" : "";
+    const safeTargetPath = sanitizeTerminalInlineText(targetPath);
     const ok = await ctx.ui.confirm(
       "Export todo graph to TWL?",
-      `Write validated TWL workflow "${workflowName}" (${nodeIds.length} nodes) to:\n${targetPath}\nChain: ${chain}${skipNote}${overwriteNote}`,
+      `Write validated TWL workflow "${workflowName}" (${nodeIds.length} nodes) to:\n${safeTargetPath}\nChain: ${chain}${skipNote}${overwriteNote}`,
       { blockedKind: "permission", signal },
     );
     return !signal?.aborted && getEpoch() === startEpoch && ok ? { ok: true } : { ok: false, cancelled: true };
@@ -386,10 +387,18 @@ export async function runTodoTwlExportFlow(params: {
   });
   if (!auth.ok) return auth;
 
+  if (isSessionPlanReadonlyActive(ctx, env)) {
+    const msg = "[guard-plan-readonly] Blocked /todo export while Plan mode is active.";
+    notifySafe(ctx, msg, "warning");
+    return { ok: false, error: msg };
+  }
+  const latestReadonlyModeEnabled = isEffectiveSessionReadonly(ctx, env);
+  const { effective: latestEffective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
+
   const saved = saveWorkflowDefinition({
     name: workflowName, twlContent: prepared.twlContent, scope: options.scope,
     cwd: ctx.cwd, teaHome, overwrite: options.overwrite,
-    guardrails: effective.guardrails, readonlyModeEnabled, env, skipValidation: true,
+    guardrails: latestEffective.guardrails, readonlyModeEnabled: latestReadonlyModeEnabled, env, skipValidation: true,
   });
   if (!saved.ok) {
     notifySafe(ctx, saved.error, "error");
