@@ -17,6 +17,7 @@ import { registerStartupHeaderExtension } from "./startup-header-ext.js";
 import { registerSubagentExtension } from "./subagent/subagent-ext.js";
 import { ForegroundSubagentTracker } from "./subagent/foreground-tracker.js";
 import { registerTuiFooterExtension } from "./tui-footer-ext.js";
+import { registerWebToolsExtension } from "./web-tools-ext.js";
 import { registerWorkflowObserverExtension } from "./workflow/workflow-observer-ext.js";
 import { registerWorkingStatusExtension } from "./working-status-ext.js";
 
@@ -24,6 +25,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerMountsExtension(pi, env);
   registerRouterExtension(pi, env);
   const { markWorkspaceMutated } = registerGuardGateExtension(pi, env);
+  registerWebToolsExtension(pi, env);
   registerPlanExtension(pi, env);
   const foregroundSubagents = new ForegroundSubagentTracker();
   registerWorkflowObserverExtension(pi, env, foregroundSubagents);

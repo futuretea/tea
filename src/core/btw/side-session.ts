@@ -5,6 +5,7 @@ import {
   type ExtensionAPI,
   type ModelRuntime,
   SessionManager,
+  type ToolDefinition,
   type UsageRecord,
   buildSessionContext,
   createAgentSession,
@@ -83,6 +84,7 @@ export interface CreateBtwSideSessionOptions {
   readonly modelRuntime?: ModelRuntime;
   readonly streamFn?: (...args: unknown[]) => unknown;
   readonly thinkingLevel?: string;
+  readonly extraReadonlyTools?: ReadonlyArray<ToolDefinition<any, any, any>>;
   readonly mainEntries?: ReadonlyArray<unknown>;
   readonly mainLeafId?: string | null;
   readonly onEvent?: (event: BtwStreamEvent) => void;
@@ -478,7 +480,9 @@ function buildBtwSessionHandle(
 
 export async function createBtwSideSession(options: CreateBtwSideSessionOptions): Promise<BtwSideSession> {
   const settingsManager = createSubagentIsolationSettings();
-  const { tools, excludeTools } = resolveBtwToolLists(options.mode);
+  const { tools: baseTools, excludeTools } = resolveBtwToolLists(options.mode);
+  const extraNames = (options.extraReadonlyTools ?? []).map((t) => t.name);
+  const tools = extraNames.length > 0 ? [...baseTools, ...extraNames] : baseTools;
   const allowedTools = new Set<string>(tools);
   const getPolicy = (): BtwGuardPolicy =>
     options.resolvePolicy
@@ -491,7 +495,7 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
         };
   const modeNote =
     options.mode === "readonly"
-      ? "Mode: read-only (/btw ask). Only read/grep/find/ls tools are available."
+      ? `Mode: read-only (/btw ask). Only ${tools.join("/")} tools are available.`
       : options.mode === "tangent"
         ? "Mode: contextless tangent (/btw tangent)."
         : "Mode: contextual side conversation (/btw).";
@@ -532,6 +536,7 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
     thinkingLevel: options.thinkingLevel as never,
     tools,
     excludeTools,
+    ...(options.extraReadonlyTools?.length ? { customTools: [...options.extraReadonlyTools] } : {}),
     resourceLoader: loader,
     sessionManager: seeded.sessionManager,
     settingsManager,

@@ -123,6 +123,27 @@ export interface RoutingConfig {
   routes: RouteDefinitionConfig[];
 }
 
+export type WebProviderId = "deepseek" | "kimi" | "glm";
+export type WebEnabledMode = "auto" | boolean;
+
+export interface WebKimiConfig {
+  mode?: "basic" | "pro";
+}
+
+export interface WebGlmConfig {
+  searchEngine?: string;
+}
+
+export interface WebConfig {
+  enabled: WebEnabledMode;
+  provider?: WebProviderId;
+  baseUrl?: string;
+  apiKeyEnv?: string;
+  timeoutMs: number;
+  kimi?: WebKimiConfig;
+  glm?: WebGlmConfig;
+}
+
 export interface ProtectedPathRule {
   glob: string;
   reason?: string;
@@ -167,6 +188,7 @@ export interface TeaEffectiveConfig {
   autoUpdate: AutoUpdateConfig;
   models: ModelsConfig;
   routing: RoutingConfig;
+  web: WebConfig;
   mounts: MountsConfig;
   guardrails: GuardrailsConfig;
   subagents: SubagentsConfig;

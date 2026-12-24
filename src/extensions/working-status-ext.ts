@@ -111,6 +111,14 @@ const TOOL_LABEL_FORMATTERS: Readonly<Record<string, (rec: Record<string, unknow
     const count = Array.isArray(rec.tasks) ? rec.tasks.length : 0;
     return count > 0 ? `Running ${count} subagents` : "Running parallel subagents";
   },
+  web_search: (rec) => {
+    const query = clippedArg(rec.query, 32);
+    return query ? `Searching web: ${query}` : "Searching web";
+  },
+  web_fetch: (rec) => {
+    const url = clippedArg(rec.url, 36);
+    return url ? `Fetching ${url}` : "Fetching web page";
+  },
 };
 
 export function formatToolWorkingLabel(toolName: string, args: unknown): string {

@@ -92,12 +92,13 @@ function resolveConfiguredSubagentInput(args: {
     effectiveTask = { ...args.task, agent: args.task.agent?.trim() || resolved.entry.agent };
   }
 
-  const { teaHome, effective, mounted } = loadSubagentRuntimeContext(args.ctx.cwd, args.env);
+  const { teaHome, effective, configErrors, mounted } = loadSubagentRuntimeContext(args.ctx.cwd, args.env);
   const prepared = prepareSubagentRequest({
     task: effectiveTask,
     mode: args.mode,
     teaHome,
     effective,
+    configErrors,
     mounted,
     readonlyModeEnabled: readSessionReadonlyMode(args.ctx),
     signal: args.signal,

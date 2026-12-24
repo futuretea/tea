@@ -14,6 +14,8 @@ import {
 } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { isVirtualModelLike } from "../../core/config/routing/config.js";
+import type { WebModelLike, WebModelRegistryLike } from "../../core/config/web/auth.js";
+import { createActiveWebToolsForChildSession } from "../../core/config/web/tools.js";
 import {
   DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY,
   type ParallelSubagentTaskSpec,
@@ -201,6 +203,7 @@ export interface PrepareSubagentRequestArgs {
   mode: CapabilityClampMode;
   teaHome: string;
   effective: TeaEffectiveConfig;
+  configErrors?: readonly string[];
   mounted: ResolvedAgentCards;
   readonlyModeEnabled: boolean;
   signal?: AbortSignal;
@@ -255,6 +258,14 @@ export function prepareSubagentRequest(
     parentThinkingLevel,
   });
 
+  const extraReadonlyTools = createActiveWebToolsForChildSession({
+    config: args.effective.web,
+    configErrors: args.configErrors,
+    registry: args.ctx.modelRegistry as WebModelRegistryLike | undefined,
+    activeModel: args.ctx.model as WebModelLike | undefined,
+    env,
+  });
+
   return {
     ok: true,
     skipped,
@@ -267,6 +278,7 @@ export function prepareSubagentRequest(
       rolePrompt: card?.body,
       grantedSkills: granted,
       ...(catalogSkills.length > 0 ? { catalogSkills } : {}),
+      ...(extraReadonlyTools.length > 0 ? { extraReadonlyTools } : {}),
       guardrails: args.effective.guardrails,
       readonlyModeEnabled: args.mode === "readonly-ceiling" || args.readonlyModeEnabled,
       planMode: pre.planMode,
@@ -290,7 +302,7 @@ export function buildParallelTaskSpecs(
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return { ok: false, errorText: "[parallel_readonly_subagents] At least 1 task is required." };
   }
-  const { teaHome, effective, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
+  const { teaHome, effective, configErrors, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
   const precomputed = precomputeSubagentContext(ctx, effective, teaHome, env);
   const usedIds = new Set<string>();
   const specs: ParallelSubagentTaskSpec[] = [];
@@ -303,6 +315,7 @@ export function buildParallelTaskSpecs(
       mode: "readonly-ceiling",
       teaHome,
       effective,
+      configErrors,
       mounted,
       readonlyModeEnabled: true,
       signal,
@@ -321,10 +334,11 @@ export function buildParallelTaskSpecs(
 export function loadSubagentRuntimeContext(cwd: string, env: NodeJS.ProcessEnv): {
   teaHome: string;
   effective: TeaEffectiveConfig;
+  configErrors: string[];
   mounted: ResolvedAgentCards;
 } {
   const teaHome = resolveTeaHome(env);
-  const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
+  const { effective, errors } = resolveEffectiveConfigCached(teaHome, cwd, env);
   const mounted = resolveMountedAgents(
     effective.mounts.agents,
     effective.subagents,
@@ -332,5 +346,5 @@ export function loadSubagentRuntimeContext(cwd: string, env: NodeJS.ProcessEnv):
     undefined,
     effective.mounts.packs,
   );
-  return { teaHome, effective, mounted };
+  return { teaHome, effective, configErrors: errors, mounted };
 }

@@ -199,7 +199,11 @@ export function summarizeSubagentToolInput(toolName: string, rawInput: unknown):
     const pathPart = asNonEmptyString(input.path);
     return clipRedactedPreview(pathPart ? `/${pattern}/ ${pathPart}` : `/${pattern}/`);
   }
-  const target = asNonEmptyString(input.path) ?? asNonEmptyString(input.pattern);
+  const target =
+    asNonEmptyString(input.path) ??
+    asNonEmptyString(input.pattern) ??
+    asNonEmptyString(input.query) ??
+    asNonEmptyString(input.url);
   return target ? clipRedactedPreview(target) : undefined;
 }
 

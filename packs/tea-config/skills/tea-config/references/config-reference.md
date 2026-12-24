@@ -27,7 +27,7 @@ Merge priority (lowest → highest):
 
 Layer 4 (`.tea/config.json`) security sanitization:
 - **Allowed top-level keys**: `gates`, `protectedPaths` ONLY.
-- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `models`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
+- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `models`, `routing`, `web`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
 - **Strictly monotonic**: Layer 4 cannot disable or weaken gates or `protectedPaths` defined in Layers 1–3.
 - **Trust gate**: Any new or command-modified gate in Layer 4 is marked `requiresTrust: true` and blocked until the repo path is approved in `<TEA_HOME>/trust.json` via `tea trust approve [path]`.
 
@@ -147,6 +147,31 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 ```
 
 - `groups` (Layer 2–3 only): optional custom pinned model groups shown ahead of automatic Provider groups in `/model`, `Ctrl+L`, `/agents model`, and `/agents` dashboard (`m`). Supports exact refs (`provider/id`), model IDs, and `*` glob patterns.
+
+### `web`
+
+Controls native `web_search` and `web_fetch` tools backed by standalone REST APIs (DeepSeek, Kimi/Moonshot Open Platform, GLM/BigModel/Z.AI; Layers 2–3 only):
+
+```json
+{
+  "web": {
+    "enabled": "auto",
+    "provider": "deepseek",
+    "baseUrl": "https://api.deepseek.com",
+    "apiKeyEnv": "DEEPSEEK_API_KEY",
+    "timeoutMs": 20000,
+    "kimi": { "mode": "basic" },
+    "glm": { "searchEngine": "search_std" }
+  }
+}
+```
+
+- `enabled` (default `"auto"`): `"auto"` enables `web_search` and `web_fetch` only when supported credentials exist (zero tool footprint when unconfigured); `true` requires credentials and fails loud at startup and in `tea doctor`; `false` disables both tools. Toggle interactively via `/web [status|on|off|auto|provider <auto|deepseek|kimi|glm>]` (persists to Layer 3 `tea.local.json`).
+- `provider` (optional): `"deepseek" | "kimi" | "glm"`. When omitted in `"auto"` mode, Tea prefers the active session model's provider/region, then falls back in fixed order `deepseek -> kimi -> glm` (explicitly excluding subscription `kimi-coding`).
+- `baseUrl` / `apiKeyEnv` (optional, both require an explicit `provider`): custom HTTP(S) base URL (no embedded credentials) and environment variable name (never a literal API key).
+- `timeoutMs` (default `20000`, clamped `2000..60000`): per-request HTTP timeout.
+- `kimi.mode` (default `"basic"`): `"basic"` (`/v1/tools/search`) or `"pro"` (`/v1/tools/search_pro`).
+- `glm.searchEngine` (optional): defaults to `"search-prime"` on `api.z.ai` and `"search_std"` on `open.bigmodel.cn`.
 
 ### `guardrails`
 

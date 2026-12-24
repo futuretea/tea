@@ -227,6 +227,28 @@ function buildExploreGroupSummary(
   return { action: `${anyPartial ? "Exploring" : "Explored"} ${count} ${noun}`, rawDetail: preview };
 }
 
+const CUSTOM_TOOL_VERBS: Readonly<Record<string, readonly [string, string]>> = {
+  web_search: ["Searching web", "Searched web"],
+  web_fetch: ["Fetching", "Fetched"],
+};
+
+function buildCustomToolGroupSummary(
+  last: ToolGroupNode,
+  count: number,
+  anyPartial: boolean,
+): { action: string; rawDetail: string } {
+  const customVerbs = CUSTOM_TOOL_VERBS[last.toolName];
+  if (customVerbs) {
+    const verb = anyPartial ? customVerbs[0] : customVerbs[1];
+    return { action: count > 1 ? `${verb} ×${count}` : verb, rawDetail: last.label === last.toolName ? "" : last.label };
+  }
+  const toolLabel = formatToolDisplayName(last.toolName);
+  const prefix = anyPartial ? "Running" : "Ran";
+  const action = count > 1 ? `${prefix} ${toolLabel} ×${count}` : `${prefix} ${toolLabel}`;
+  const rawDetail = last.label === toolLabel || last.label === last.toolName ? "" : last.label;
+  return { action, rawDetail };
+}
+
 function buildGroupHeaderAndDetail(nodes: readonly ToolGroupNode[], anyPartial: boolean): {
   action: string;
   rawDetail: string;
@@ -237,13 +259,7 @@ function buildGroupHeaderAndDetail(nodes: readonly ToolGroupNode[], anyPartial: 
   if (last.category === "run") return buildRunGroupSummary(nodes, anyPartial);
   if (last.category === "edit") return buildEditGroupSummary(nodes, anyPartial);
   if (last.category === "explore") return buildExploreGroupSummary(nodes, anyPartial);
-
-  const count = nodes.length;
-  const toolLabel = formatToolDisplayName(last.toolName);
-  const prefix = anyPartial ? "Running" : "Ran";
-  const action = count > 1 ? `${prefix} ${toolLabel} ×${count}` : `${prefix} ${toolLabel}`;
-  const rawDetail = last.label === toolLabel || last.label === last.toolName ? "" : last.label;
-  return { action, rawDetail };
+  return buildCustomToolGroupSummary(last, nodes.length, anyPartial);
 }
 
 function formatDiffStatsSuffix(diffStats: { readonly added: number; readonly removed: number }, theme: ToolTimelineTheme): { plain: string; styled: string } {
@@ -279,7 +295,11 @@ function formatFailedToolBulletLine(
         ? "Edited"
         : last.category === "explore"
           ? "Explored"
-          : `Ran ${formatToolDisplayName(last.toolName)}`;
+          : last.toolName === "web_search"
+            ? "Searched web"
+            : last.toolName === "web_fetch"
+              ? "Fetched"
+              : `Ran ${formatToolDisplayName(last.toolName)}`;
   const dot = theme.fg("error", "●");
   const headPlain = `${prefix.plain}● ${failVerb}`;
   const headStyled = `${prefix.styled}${dot} ${theme.fg("toolTitle", failVerb)}`;

@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { BtwExchange, BtwThreadMode } from "../../core/btw/side-session.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
@@ -8,6 +8,8 @@ import {
   isVirtualModelLike,
   unwrapVirtualRouteTarget,
 } from "../../core/config/routing/config.js";
+import type { WebModelLike, WebModelRegistryLike } from "../../core/config/web/auth.js";
+import { createActiveWebToolsForChildSession } from "../../core/config/web/tools.js";
 import { recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
 import {
   PROMPT_SUGGESTION_TIMEOUT_MS,
@@ -23,21 +25,53 @@ import { isInteractiveTuiMode } from "../session/branch-state.js";
 export function resolveBtwSessionModelAndEffort(args: {
   ctx: ExtensionContext;
   mode: BtwThreadMode;
-  routes: readonly RouteDefinitionConfig[];
+  routes?: readonly RouteDefinitionConfig[];
   pi: ExtensionAPI;
-}): { ok: true; model: unknown; thinkingLevel?: string } | { ok: false; error: string } {
+  teaHome?: string;
+  env?: NodeJS.ProcessEnv;
+}):
+  | {
+      ok: true;
+      model: unknown;
+      thinkingLevel?: string;
+      extraReadonlyTools?: ReadonlyArray<ToolDefinition<any, any, any>>;
+    }
+  | { ok: false; error: string } {
+  const resolved = args.teaHome
+    ? resolveEffectiveConfigCached(args.teaHome, args.ctx.cwd, args.env ?? process.env)
+    : undefined;
+  const routes = args.routes ?? resolved?.effective.routing?.routes ?? [];
+  const extraReadonlyTools = resolved
+    ? createActiveWebToolsForChildSession({
+        config: resolved.effective.web,
+        configErrors: resolved.errors,
+        registry: args.ctx.modelRegistry as WebModelRegistryLike | undefined,
+        activeModel: args.ctx.model as WebModelLike | undefined,
+        env: args.env,
+      })
+    : undefined;
   const defaultThinking = typeof args.pi.getThinkingLevel === "function" ? args.pi.getThinkingLevel() : undefined;
   if (!isVirtualModelLike(args.ctx.model)) {
-    return { ok: true, model: args.ctx.model, thinkingLevel: defaultThinking };
+    return {
+      ok: true,
+      model: args.ctx.model,
+      thinkingLevel: defaultThinking,
+      ...(extraReadonlyTools?.length ? { extraReadonlyTools } : {}),
+    };
   }
   const unwrapped = unwrapVirtualRouteTarget({
     sessionModel: args.ctx.model,
-    routes: args.routes,
+    routes,
     consumerTier: args.mode === "readonly" ? "economy" : "primary",
     registry: args.ctx.modelRegistry as RoutingModelRegistryLike | undefined,
   });
   if (!unwrapped.ok) return unwrapped;
-  return { ok: true, model: unwrapped.model, thinkingLevel: unwrapped.thinkingLevel ?? defaultThinking };
+  return {
+    ok: true,
+    model: unwrapped.model,
+    thinkingLevel: unwrapped.thinkingLevel ?? defaultThinking,
+    ...(extraReadonlyTools?.length ? { extraReadonlyTools } : {}),
+  };
 }
 
 function exchangesToEntries(exchanges: readonly BtwExchange[]): PromptSuggestionEntryLike[] {

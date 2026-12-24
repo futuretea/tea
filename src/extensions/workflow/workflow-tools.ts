@@ -192,7 +192,7 @@ async function prepareAndBindDelegatedAttempt(
   const targetRes = resolveDelegatedTargetBeforeBegin(snap, params.nodeId);
   if (!targetRes.ok) return targetRes;
 
-  const { teaHome, effective, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
+  const { teaHome, effective, configErrors, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
   const chosenAgent = chooseDelegatedAgent(params.agent, targetRes.target.skill, mounted.byName);
   const grantedSkills = [...new Set([...(targetRes.target.skill ? [targetRes.target.skill] : []), ...(params.skills ?? [])])];
   const prepared = prepareSubagentRequest({
@@ -200,6 +200,7 @@ async function prepareAndBindDelegatedAttempt(
     mode: targetRes.target.readonly ? "readonly-ceiling" : "configured",
     teaHome,
     effective,
+    configErrors,
     mounted,
     readonlyModeEnabled: targetRes.target.readonly ? true : isEffectiveSessionReadonly(ctx, env),
     signal,

@@ -5,6 +5,7 @@ import {
   type ModelRuntime,
   SessionManager,
   type Skill,
+  type ToolDefinition,
   createAgentSession,
 } from "@earendil-works/pi-coding-agent";
 import { type GrantedSkillContent, formatModelRef } from "./agent-cards.js";
@@ -96,6 +97,8 @@ export interface SubagentRequest {
   thinkingLevel?: SubagentEffort;
   effortPolicy?: SubagentEffortPolicy;
   modelRuntime?: ModelRuntime;
+  /** Optional extra read-only tools (such as web_search/web_fetch) injected when active in parent. */
+  extraReadonlyTools?: ReadonlyArray<ToolDefinition<any, any, any>>;
   /** Optional deterministic stream function override for offline tests. */
   streamFn?: (...args: unknown[]) => unknown;
   onSessionCreated?: (info: SubagentSessionInspection) => void;
@@ -437,6 +440,7 @@ async function initializeSubagentSession(args: {
     thinkingLevel: request.thinkingLevel as never,
     tools: [...tools],
     excludeTools: [...excludedTools],
+    ...(request.extraReadonlyTools?.length ? { customTools: [...request.extraReadonlyTools] } : {}),
     resourceLoader: loader,
     sessionManager,
     settingsManager,
@@ -460,7 +464,10 @@ async function initializeSubagentSession(args: {
 export async function runSubagent(request: SubagentRequest): Promise<SubagentResult> {
   const start = Date.now();
   const capability: SubagentCapability = request.capability ?? "readonly";
-  const { tools, excludedTools } = resolveSubagentTools(capability);
+  const resolvedBase = resolveSubagentTools(capability);
+  const extraToolNames = (request.extraReadonlyTools ?? []).map((t) => t.name);
+  const tools = extraToolNames.length > 0 ? [...resolvedBase.tools, ...extraToolNames] : resolvedBase.tools;
+  const excludedTools = resolvedBase.excludedTools;
   const budget = resolveSubagentBudget({ maxTurns: request.maxTurns, timeoutMs: request.timeoutMs });
   const loadedSkills = (request.grantedSkills ?? []).map((s) => ({ name: s.name, filePath: s.filePath }));
   const requestedModelRef = formatModelRef(request.model);

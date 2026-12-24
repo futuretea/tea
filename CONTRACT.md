@@ -51,6 +51,7 @@ System-level primitives (#1, #6, #8) are specified directly below; domain-heavy 
 | 11. Interactive TUI Panels (`ask_user`, `/tasks`, `/rewind`) | `src/extensions/tui/{ask-user-ext,bg-tasks-ext,rewind-ext}.ts`, `src/core/{ask-user,tui}/**` | [src/extensions/tui/CONTRACT.md](src/extensions/tui/CONTRACT.md#2-interactive-tui-panels-ask_user-tasks-rewind) | `tea-guard` (`no-floating-overlay`) + tests + review |
 | 12. Prompt Suggestions & Guarded `/btw` Console | `src/core/suggestion/{prompt-suggestion,suggestion-context}.ts`, `src/core/btw/side-session.ts`, `src/extensions/btw/**` | [subagent/CONTRACT.md](src/core/subagent/CONTRACT.md#2-guarded-btw-side-session-isolation) & [tui/CONTRACT.md](src/extensions/tui/CONTRACT.md#3-prompt-suggestions--docked-btw-console) | `tea-guard` (`isolated-agent-session`, `no-floating-overlay`) + tests + review |
 | 13. Native Two-Tier Smart Model Routing | `src/core/config/routing/{config,engine,stats}.ts`, `src/extensions/router/{index,commands}.ts` | [src/core/config/CONTRACT.md](src/core/config/CONTRACT.md#2-native-two-tier-smart-model-routing) | `tea-guard` (`virtual-model-registration`, `routing-no-core-hub-imports`) + tests + review |
+| 14. Native Web Search & Fetch (`web_search`, `web_fetch`) | `src/core/config/web/{config,auth,providers,tools}.ts`, `src/extensions/web-tools-ext.ts` | [src/core/config/CONTRACT.md](src/core/config/CONTRACT.md#3-native-web-search--fetch) | `tea-guard` (`fs-atomic-write`, `terminal-bidi-sanitize`) + tests + review |
 
 ### 1. Atomic FS & Lock
 

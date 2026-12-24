@@ -14,6 +14,7 @@ import { mergeModelsConfig } from "./config/model-groups.js";
 import { syncPiSettingsFile } from "./config/pi-settings-sync.js";
 import { mergePromptSuggestionConfig } from "./config/prompt-suggestion-config.js";
 import { createEmptyRoutingConfig, mergeRoutingConfig } from "./config/routing/config.js";
+import { createDefaultWebConfig, mergeWebConfig } from "./config/web/config.js";
 import { mergeSubagents } from "./config/subagent-config.js";
 
 export * from "./config-schema.js";
@@ -321,6 +322,7 @@ function mergeGlobalLayer(
   mergeAutoUpdateConfig(effective.autoUpdate, raw.autoUpdate);
   mergeModelsConfig(effective.models, raw.models);
   mergeRoutingConfig(effective.routing, raw.routing, layer, warnings, errors);
+  mergeWebConfig(effective.web, raw.web, layer, warnings, errors);
   mergeMounts(effective.mounts, raw.mounts);
   mergeMountsAppend(effective.mounts, raw.mountsAppend);
   mergeSubagents(effective.subagents, raw.subagents, warnings, explicitCapabilityProfiles);
@@ -451,6 +453,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     autoUpdate: { enabled: true },
     models: { groups: [] },
     routing: createEmptyRoutingConfig(),
+    web: createDefaultWebConfig(),
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET }, useUserAgents: true },
     guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [] },
     subagents: { defaultCapability: "readonly", profiles: {} },

@@ -215,7 +215,7 @@ function createSideSessionPromise(
   const mainLeafId = typeof sm.getLeafId === "function" ? sm.getLeafId() : null;
   const modelRuntime = ctrl.runtimeCache.peek(teaHome);
 
-  const target = resolveBtwSessionModelAndEffort({ ctx, mode, routes: resolveEffectiveConfigCached(teaHome, ctx.cwd, env).effective.routing?.routes ?? [], pi });
+  const target = resolveBtwSessionModelAndEffort({ ctx, mode, pi, teaHome, env });
   const creation = target.ok ? createBtwSideSession({
     cwd: ctx.cwd,
     agentDir: teaHome,
@@ -227,16 +227,13 @@ function createSideSessionPromise(
     model: target.model,
     modelRuntime,
     thinkingLevel: target.thinkingLevel,
+    extraReadonlyTools: target.extraReadonlyTools,
     mainEntries,
     mainLeafId,
     onEvent: (ev) => handleBtwStreamEvent(ctrl, ctx, gen, ev),
     onUsage: (record) => {
       if (ctrl.sessionGen !== gen || typeof pi.appendUsage !== "function") return;
-      try {
-        pi.appendUsage(record);
-      } catch (err) {
-        void err;
-      }
+      try { pi.appendUsage(record); } catch (err) { void err; }
     },
   }) : Promise.reject(new Error(target.error));
   return creation.then((created) => {

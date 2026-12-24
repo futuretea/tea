@@ -21,6 +21,11 @@ import {
   resolvePhysicalRouteModel,
   type RoutingConfig,
 } from "../core/config/routing/config.js";
+import {
+  type DoctorWebCheck,
+  evaluateWebDoctorCheck,
+} from "../core/config/web/auth.js";
+import type { WebConfig } from "../core/config-schema.js";
 import { resolveGateExecutionCwd, verifyGateTrust } from "../core/gate-engine.js";
 import { type SkillBudgetReport, resolveExternalMounts } from "../core/mounts.js";
 import { listTrustedProjects } from "../core/trust-ledger.js";
@@ -80,6 +85,7 @@ export interface DoctorReport {
   }>;
   subagentModelChecks: DoctorSubagentModelCheck[];
   routingModelChecks: DoctorRoutingModelCheck[];
+  webCheck: DoctorWebCheck;
   trustLedger: { entriesCount: number; corrupt: boolean };
 }
 
@@ -131,6 +137,24 @@ function buildGateReports(
   });
 }
 
+function collectModelAndWebBlockingIssues(args: {
+  subagentModelChecks: readonly DoctorSubagentModelCheck[];
+  routingModelChecks: readonly DoctorRoutingModelCheck[];
+  webCheck?: DoctorWebCheck;
+}): string[] {
+  const issues: string[] = [];
+  for (const check of args.subagentModelChecks) {
+    if (!check.ok) issues.push(`Subagent model '${check.role}' (${check.model}): ${check.error ?? "unresolved"}`);
+  }
+  for (const check of args.routingModelChecks) {
+    if (!check.ok) issues.push(`Routing model '${check.routeId}.${check.role}' (${check.model}): ${check.error ?? "unresolved"}`);
+  }
+  if (args.webCheck && !args.webCheck.ok && !args.webCheck.fromConfigError) {
+    issues.push(`Web search: ${args.webCheck.error ?? "misconfigured"}`);
+  }
+  return issues;
+}
+
 function collectBlockingIssues(args: {
   nodeOk: boolean;
   piOk: boolean;
@@ -139,6 +163,7 @@ function collectBlockingIssues(args: {
   gates: DoctorReport["gates"];
   subagentModelChecks: readonly DoctorSubagentModelCheck[];
   routingModelChecks: readonly DoctorRoutingModelCheck[];
+  webCheck?: DoctorWebCheck;
 }): string[] {
   const issues: string[] = [];
   if (!args.nodeOk) issues.push("Node.js version must be >= 22.19.0.");
@@ -150,12 +175,7 @@ function collectBlockingIssues(args: {
       issues.push(`Required gate '${g.id}' binary not found (onMissing=block).`);
     }
   }
-  for (const check of args.subagentModelChecks) {
-    if (!check.ok) issues.push(`Subagent model '${check.role}' (${check.model}): ${check.error ?? "unresolved"}`);
-  }
-  for (const check of args.routingModelChecks) {
-    if (!check.ok) issues.push(`Routing model '${check.routeId}.${check.role}' (${check.model}): ${check.error ?? "unresolved"}`);
-  }
+  issues.push(...collectModelAndWebBlockingIssues(args));
   return issues;
 }
 
@@ -168,20 +188,54 @@ function collectConfiguredSubagentModels(subagents: SubagentsConfig): Array<{ ro
   return targets;
 }
 
+const READONLY_EMPTY_CREDENTIALS = {
+  read: async () => undefined,
+  list: async () => [],
+  modify: async () => {
+    throw new Error("tea doctor credential store is read-only");
+  },
+  delete: async () => {},
+};
+
+const READONLY_EMPTY_MODELS_STORE = {
+  read: async () => undefined,
+  write: async () => {},
+  delete: async () => {},
+};
+
 async function checkConfiguredModels(
   teaHome: string,
   subagents: SubagentsConfig,
   routing: RoutingConfig,
-): Promise<{ subagentModelChecks: DoctorSubagentModelCheck[]; routingModelChecks: DoctorRoutingModelCheck[] }> {
+  web: WebConfig,
+  configErrors: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{
+  subagentModelChecks: DoctorSubagentModelCheck[];
+  routingModelChecks: DoctorRoutingModelCheck[];
+  webCheck: DoctorWebCheck;
+}> {
   const subagentTargets = collectConfiguredSubagentModels(subagents);
   const routingTargets = collectRoutingDoctorTargets(routing);
-  if (subagentTargets.length === 0 && routingTargets.length === 0) {
-    return { subagentModelChecks: [], routingModelChecks: [] };
+  const authPath = join(teaHome, "auth.json");
+  const modelsPath = join(teaHome, "models.json");
+  const modelsStorePath = join(teaHome, "models-store.json");
+  const hasAuthFile = existsSync(authPath);
+  const hasModelsFile = existsSync(modelsPath);
+  const hasModelsStoreFile = existsSync(modelsStorePath);
+  const needsWebRegistry = web.enabled !== false && (hasAuthFile || hasModelsFile);
+  if (subagentTargets.length === 0 && routingTargets.length === 0 && !needsWebRegistry) {
+    return {
+      subagentModelChecks: [],
+      routingModelChecks: [],
+      webCheck: evaluateWebDoctorCheck(web, configErrors, undefined, env),
+    };
   }
   try {
     const runtime = await ModelRuntime.create({
-      authPath: join(teaHome, "auth.json"),
-      modelsPath: join(teaHome, "models.json"),
+      ...(hasAuthFile ? { authPath } : { credentials: READONLY_EMPTY_CREDENTIALS }),
+      ...(hasModelsFile ? { modelsPath } : { modelsPath: null }),
+      ...(hasModelsStoreFile ? { modelsStorePath } : { modelsStore: READONLY_EMPTY_MODELS_STORE }),
       allowModelNetwork: false,
       signal: AbortSignal.timeout(5_000),
     });
@@ -198,12 +252,14 @@ async function checkConfiguredModels(
         ? { routeId: t.routeId, role: t.role, model: t.model, ok: true }
         : { routeId: t.routeId, role: t.role, model: t.model, ok: false, error: resolved.error };
     });
-    return { subagentModelChecks, routingModelChecks };
+    const webCheck = evaluateWebDoctorCheck(web, configErrors, registry, env);
+    return { subagentModelChecks, routingModelChecks, webCheck };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return {
       subagentModelChecks: subagentTargets.map((t) => ({ role: t.role, model: t.model, ok: false, error: message })),
       routingModelChecks: routingTargets.map((t) => ({ routeId: t.routeId, role: t.role, model: t.model, ok: false, error: message })),
+      webCheck: evaluateWebDoctorCheck(web, configErrors, undefined, env),
     };
   }
 }
@@ -276,6 +332,7 @@ function buildDoctorReportInternal(
   teaHome: string;
   subagents: ReturnType<typeof resolveEffectiveConfig>["effective"]["subagents"];
   routing: RoutingConfig;
+  web: WebConfig;
 } {
   const teaHome = resolveTeaHome(env);
   const nodeVersion = process.versions.node;
@@ -318,12 +375,13 @@ function buildDoctorReportInternal(
     gates,
     subagentModelChecks: [],
     routingModelChecks: [],
+    webCheck: evaluateWebDoctorCheck(effective.web, configErrors, undefined, env),
     trustLedger: {
       entriesCount: ledgerInfo.entries.filter((e) => e.decision).length,
       corrupt: ledgerInfo.corrupt,
     },
   };
-  return { report, teaHome, subagents: effective.subagents, routing: effective.routing };
+  return { report, teaHome, subagents: effective.subagents, routing: effective.routing, web: effective.web };
 }
 
 export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.env): DoctorReport {
@@ -331,8 +389,15 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
 }
 
 export async function buildDoctorReportAsync(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<DoctorReport> {
-  const { report, teaHome, subagents, routing } = buildDoctorReportInternal(cwd, env);
-  const { subagentModelChecks, routingModelChecks } = await checkConfiguredModels(teaHome, subagents, routing);
+  const { report, teaHome, subagents, routing, web } = buildDoctorReportInternal(cwd, env);
+  const { subagentModelChecks, routingModelChecks, webCheck } = await checkConfiguredModels(
+    teaHome,
+    subagents,
+    routing,
+    web,
+    report.config.errors,
+    env,
+  );
   const blockingIssues = collectBlockingIssues({
     nodeOk: report.node.ok,
     piOk: report.pi.ok,
@@ -341,8 +406,9 @@ export async function buildDoctorReportAsync(cwd: string, env: NodeJS.ProcessEnv
     gates: report.gates,
     subagentModelChecks,
     routingModelChecks,
+    webCheck,
   });
-  return { ...report, subagentModelChecks, routingModelChecks, blockingIssues, ok: blockingIssues.length === 0 };
+  return { ...report, subagentModelChecks, routingModelChecks, webCheck, blockingIssues, ok: blockingIssues.length === 0 };
 }
 
 function formatMountsLine(mounts: DoctorReport["mounts"]): string {
@@ -394,6 +460,15 @@ function collectDoctorNextSteps(report: DoctorReport): string[] {
   return steps;
 }
 
+function formatWebDoctorLine(webCheck: DoctorWebCheck): string {
+  if (webCheck.status === "active") {
+    return `- Web Search: active (provider=${webCheck.provider}, source=${webCheck.source}, baseUrl=${webCheck.baseUrl})`;
+  }
+  if (webCheck.status === "disabled") return "- Web Search: disabled (web.enabled=false)";
+  if (webCheck.status === "unconfigured") return "- Web Search: inactive (unconfigured)";
+  return `- Web Search: ERROR (${webCheck.error ?? "misconfigured"})`;
+}
+
 function formatDoctorHeaderLines(report: DoctorReport): string[] {
   const g = report.guardrails;
   const onOff = (flag: boolean) => (flag ? "on" : "off");
@@ -406,6 +481,7 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
     `- Config sources: ${report.config.sources.length > 0 ? report.config.sources.join(", ") : "defaults only"}`,
     formatMountsLine(report.mounts),
     `- Guardrails: readonly=${onOff(g.readonly)} | gitWriteAuth=${onOff(g.gitWriteAuth)} | secretDrop=${onOff(g.secretDrop)} | protectedPaths=${g.protectedPathsCount}`,
+    formatWebDoctorLine(report.webCheck),
     `- Trust Ledger: ${report.trustLedger.corrupt ? "CORRUPT (fail-closed)" : `${report.trustLedger.entriesCount} approved entries`}`,
   ];
 }
