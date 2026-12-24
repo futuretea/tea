@@ -131,7 +131,7 @@ function renderHighlightedPreview(item: SessionListItem | undefined, width: numb
   const filesPart = files.length > 0 ? ` · files: ${files.join(", ")}` : "";
   const out = [clamp(`  ${theme.fg("dim", `${item.turnCount} turns · ${cwdText}${filesPart}`)}`, width)];
   const topic = item.recentTopics[item.recentTopics.length - 1];
-  if (topic) out.push(clamp(`  ${theme.fg("muted", `↳ ${sanitizeTerminalInlineText(topic)}`)}`, width));
+  out.push(topic ? clamp(`  ${theme.fg("muted", `↳ ${sanitizeTerminalInlineText(topic)}`)}`, width) : "");
   return out;
 }
 
@@ -213,7 +213,7 @@ export function renderSessionRefPanel(
       [
         { key: "↑↓", label: "move", priority: "optional" },
         { key: "Tab", label: "scope", priority: "secondary" },
-        { key: "Space", label: "toggle", priority: "secondary" },
+        ...(snap.query.length === 0 ? [{ key: "Space", label: "toggle", priority: "secondary" as const }] : []),
         { key: "Enter", label: snap.dirty ? "apply" : "toggle & apply", priority: "primary" },
         { key: "Esc", label: "cancel", priority: "primary" },
       ],

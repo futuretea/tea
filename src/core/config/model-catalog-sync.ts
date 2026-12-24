@@ -168,15 +168,18 @@ async function cancelBodyQuietly(res: Response): Promise<boolean> {
 async function readBoundedText(
   res: Response,
   maxBytes: number,
+  failOnExceed = true,
 ): Promise<{ readonly ok: true; readonly text: string } | { readonly ok: false; readonly overflow: true }> {
   const contentLength = Number(res.headers.get("content-length") ?? "");
-  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+  if (failOnExceed && Number.isFinite(contentLength) && contentLength > maxBytes) {
     await cancelBodyQuietly(res);
     return { ok: false, overflow: true };
   }
   if (!res.body) {
     const text = await res.text();
-    if (Buffer.byteLength(text, "utf8") > maxBytes) return { ok: false, overflow: true };
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      return failOnExceed ? { ok: false, overflow: true } : { ok: true, text: text.slice(0, maxBytes) };
+    }
     return { ok: true, text };
   }
   const reader = res.body.getReader();
@@ -186,11 +189,18 @@ async function readBoundedText(
     const { done, value } = await reader.read();
     if (done) break;
     if (!value) continue;
-    totalBytes += value.byteLength;
-    if (totalBytes > maxBytes) {
+    if (totalBytes + value.byteLength > maxBytes) {
+      if (!failOnExceed) {
+        const take = Math.max(0, maxBytes - totalBytes);
+        if (take > 0) chunks.push(value.subarray(0, take));
+        totalBytes += take;
+      }
       await reader.cancel();
-      return { ok: false, overflow: true };
+      return failOnExceed
+        ? { ok: false, overflow: true }
+        : { ok: true, text: Buffer.concat(chunks, totalBytes).toString("utf8") };
     }
+    totalBytes += value.byteLength;
     chunks.push(value);
   }
   return { ok: true, text: Buffer.concat(chunks, totalBytes).toString("utf8") };
@@ -202,7 +212,7 @@ async function readAndParseRemoteModels(
   secrets: readonly string[],
 ): Promise<FetchRemoteModelsResult> {
   if (!res.ok) {
-    const errBody = await readBoundedText(res, MAX_ERROR_BODY_BYTES);
+    const errBody = await readBoundedText(res, MAX_ERROR_BODY_BYTES, false);
     const detail = errBody.ok ? sanitizeErrorSnippet(errBody.text, secrets) : "";
     return { ok: false, endpoint, error: `HTTP ${res.status}${detail ? `: ${detail}` : ""}` };
   }
@@ -229,6 +239,7 @@ export async function fetchProviderRemoteModels(params: {
 }): Promise<FetchRemoteModelsResult> {
   const endpointRes = resolveProviderModelsEndpoint(params.baseUrl);
   if (!endpointRes.ok) return { ok: false, error: endpointRes.error };
+  if (params.signal?.aborted) return { ok: false, endpoint: endpointRes.url, error: "Request aborted." };
 
   const headers = buildRemoteRequestHeaders(params);
   const secrets = collectSecretTokens(params.apiKey, headers);

@@ -151,6 +151,7 @@ export class TeaPromptEditor extends CustomEditor {
   private outerWidth = 0;
   private lastHiddenTop = 0;
   private lastBottomBorder = "";
+  private renderChrome: ReturnType<typeof resolveComposerChrome> | null = null;
 
   constructor(
     tui: CustomEditorConstructorArgs[0],
@@ -181,6 +182,7 @@ export class TeaPromptEditor extends CustomEditor {
   }
 
   private resolveCurrentChrome() {
+    if (this.renderChrome) return this.renderChrome;
     const text = typeof this.getText === "function" ? this.getText() : "";
     return resolveComposerChrome(classifyComposerIntent(text));
   }
@@ -319,52 +321,47 @@ export class TeaPromptEditor extends CustomEditor {
   }
 
   override render(width: number): string[] {
-    const gutterWidth = this.resolveGutterWidth(width);
-    if (gutterWidth === 0) {
+    this.renderChrome = resolveComposerChrome(classifyComposerIntent(typeof this.getText === "function" ? this.getText() : ""));
+    try {
+      const gutterWidth = this.resolveGutterWidth(width);
+      if (gutterWidth === 0) {
+        this.outerWidth = 0;
+        const lines = super.render(width);
+        const ghost = this.resolveActiveGhostSuggestion();
+        if (ghost && lines.length >= 2) lines[1] = formatGhostPlaceholderLine(ghost, width, this.getPaddingX(), this.focused, this.getUiTheme());
+        return lines;
+      }
+      this.outerWidth = width;
+      this.lastHiddenTop = 0;
+      this.lastBottomBorder = "";
+      const innerWidth = width - gutterWidth;
+      const lines = super.render(innerWidth);
       this.outerWidth = 0;
-      const lines = super.render(width);
+      const bottomIdx = this.isShowingAutocomplete() && this.lastBottomBorder ? lines.lastIndexOf(this.lastBottomBorder) : lines.length - 1;
+      const promptPrefix = this.buildPromptPrefix(gutterWidth);
+      const blankPrefix = " ".repeat(gutterWidth);
       const ghost = this.resolveActiveGhostSuggestion();
-      if (ghost && lines.length >= 2) {
-        lines[1] = formatGhostPlaceholderLine(ghost, width, this.getPaddingX(), this.focused, this.getUiTheme());
-      }
-      return lines;
+      return lines.map((line, idx) => {
+        if (idx === 0 || idx === bottomIdx) return line;
+        if (idx === 1 && this.lastHiddenTop === 0) {
+          return `${promptPrefix}${ghost ? formatGhostPlaceholderLine(ghost, innerWidth, this.getPaddingX(), this.focused, this.getUiTheme()) : line}`;
+        }
+        return `${blankPrefix}${line}`;
+      });
+    } finally {
+      this.renderChrome = null;
     }
-
-    this.outerWidth = width;
-    this.lastHiddenTop = 0;
-    this.lastBottomBorder = "";
-    const innerWidth = width - gutterWidth;
-    const lines = super.render(innerWidth);
-    this.outerWidth = 0;
-
-    const bottomIdx =
-      this.isShowingAutocomplete() && this.lastBottomBorder
-        ? lines.lastIndexOf(this.lastBottomBorder)
-        : lines.length - 1;
-    const promptPrefix = this.buildPromptPrefix(gutterWidth);
-    const blankPrefix = " ".repeat(gutterWidth);
-    const ghost = this.resolveActiveGhostSuggestion();
-
-    return lines.map((line, idx) => {
-      if (idx === 0 || idx === bottomIdx) return line;
-      if (idx === 1 && this.lastHiddenTop === 0) {
-        const content = ghost
-          ? formatGhostPlaceholderLine(ghost, innerWidth, this.getPaddingX(), this.focused, this.getUiTheme())
-          : line;
-        return `${promptPrefix}${content}`;
-      }
-      return `${blankPrefix}${line}`;
-    });
   }
 
   override handleMouse(event: MouseEventArg): MouseEventResult {
+    const beforeText = this.getText();
     const gutterWidth = this.resolveGutterWidth(event.width);
-    if (gutterWidth === 0) return super.handleMouse(event);
-    return super.handleMouse({
-      ...event,
-      x: Math.max(0, event.x - gutterWidth),
-      width: Math.max(1, event.width - gutterWidth),
-    });
+    const res = gutterWidth === 0
+      ? super.handleMouse(event)
+      : super.handleMouse({ ...event, x: Math.max(0, event.x - gutterWidth), width: Math.max(1, event.width - gutterWidth) });
+    const afterText = this.getText();
+    if (afterText !== beforeText) this.onDraftChange?.(afterText);
+    return res;
   }
 }
 

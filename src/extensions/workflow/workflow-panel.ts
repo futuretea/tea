@@ -59,6 +59,7 @@ export interface WorkflowPanelInput {
 }
 
 const WORKFLOW_LIVE_REFRESH_MS = 1500;
+const WORKFLOW_PREVIEW_HOVER_DEBOUNCE_MS = 120;
 
 interface UiWithCustomPanel {
   custom?: <T>(
@@ -125,8 +126,10 @@ export class WorkflowDashboardOverlay {
   private previewMode: "card" | "raw" = "card";
   private previewText = "";
   private previewLoading = false;
+  private previewLoaded = false;
   private previewGen = 0;
   private previewAbort: AbortController | null = null;
+  private previewDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private readonly parentAbortListener?: () => void;
   private readonly previewCache = new Map<string, string>();
@@ -169,24 +172,18 @@ export class WorkflowDashboardOverlay {
       this.parentAbortListener = () => this.finish({ kind: "close" });
       input.signal.addEventListener("abort", this.parentAbortListener, { once: true });
     }
-    this.refreshSelectedPreview();
+    if (this.tab === "catalog") this.refreshSelectedPreview();
     this.startLiveRefresh();
   }
 
   private startLiveRefresh(): void {
     if (!this.input.refreshSnapshot) return;
-    this.refreshTimer = setInterval(() => {
-      if (this.closed) return;
-      this.refreshLiveState();
-    }, WORKFLOW_LIVE_REFRESH_MS);
+    this.refreshTimer = setInterval(() => { if (!this.closed) this.refreshLiveState(); }, WORKFLOW_LIVE_REFRESH_MS);
     this.refreshTimer.unref?.();
   }
 
   private stopLiveRefresh(): void {
-    if (this.refreshTimer !== null) {
-      clearInterval(this.refreshTimer);
-      this.refreshTimer = null;
-    }
+    if (this.refreshTimer !== null) { clearInterval(this.refreshTimer); this.refreshTimer = null; }
   }
 
   private refreshLiveState(): void {
@@ -207,12 +204,11 @@ export class WorkflowDashboardOverlay {
     }
     const nextKey = this.selectedRowKey();
     if (nextKey !== prevKey) {
-      this.refreshSelectedPreview();
-    } else {
+      if (this.tab === "catalog") this.refreshSelectedPreview();
+      else this.resetPendingPreview();
+    } else if (this.tab === "catalog") {
       const sel = this.selectedRow();
-      if (sel?.kind === "discovered_run") {
-        this.previewText = formatWorkflowStatusReport(sel.run);
-      }
+      if (sel?.kind === "discovered_run") this.previewText = formatWorkflowStatusReport(sel.run);
     }
     this.tui.requestRender();
   }
@@ -226,7 +222,21 @@ export class WorkflowDashboardOverlay {
     return row ? this.rowKey(row) : undefined;
   }
 
+  private resetPendingPreview(): void {
+    this.previewGen += 1;
+    this.cancelPreviewLoad();
+    this.previewLoading = false;
+    this.previewLoaded = false;
+  }
+
+  private setTab(next: WorkflowPanelTab): void {
+    if (next !== "catalog" && (this.previewLoading || this.previewDebounceTimer !== null)) this.resetPendingPreview();
+    this.tab = next;
+    if (next === "catalog" && !this.previewLoaded && !this.previewLoading && this.rows.length > 0) this.refreshSelectedPreview();
+  }
+
   private cancelPreviewLoad(): void {
+    if (this.previewDebounceTimer !== null) { clearTimeout(this.previewDebounceTimer); this.previewDebounceTimer = null; }
     this.previewAbort?.abort();
     this.previewAbort = null;
   }
@@ -256,29 +266,17 @@ export class WorkflowDashboardOverlay {
     // Always invalidate prior in-flight loads before any early return (cached/discovered/empty).
     const gen = ++this.previewGen;
     this.cancelPreviewLoad();
+    this.previewLoaded = true;
     const row = this.selectedRow();
     this.previewScroll = 0;
-    if (!row) {
-      this.previewText = "";
-      this.previewLoading = false;
-      return;
-    }
-    if (row.kind === "discovered_run") {
-      this.previewText = formatWorkflowStatusReport(row.run);
-      this.previewLoading = false;
-      return;
-    }
+    if (!row) { this.previewText = ""; this.previewLoading = false; return; }
+    if (row.kind === "discovered_run") { this.previewText = formatWorkflowStatusReport(row.run); this.previewLoading = false; return; }
     const cacheKey = `${row.entry.name}:${this.previewMode}`;
     const cached = this.previewCache.get(cacheKey);
-    if (cached !== undefined) {
-      this.previewText = cached;
-      this.previewLoading = false;
-      return;
-    }
+    if (cached !== undefined) { this.previewText = cached; this.previewLoading = false; return; }
     const ac = new AbortController();
     this.previewAbort = ac;
     this.previewLoading = true;
-    this.previewText = "";
     void this.input
       .loadPreview(row.entry, this.previewMode, ac.signal)
       .then((text) => {
@@ -366,23 +364,33 @@ export class WorkflowDashboardOverlay {
     return { handled: true };
   }
 
+  private scheduleHoverPreview(): void {
+    const row = this.selectedRow();
+    if (!row || row.kind !== "workflow" || this.previewCache.has(`${row.entry.name}:${this.previewMode}`)) {
+      this.refreshSelectedPreview();
+      return;
+    }
+    this.previewGen += 1;
+    this.cancelPreviewLoad();
+    this.previewLoading = true;
+    this.previewDebounceTimer = setTimeout(() => {
+      this.previewDebounceTimer = null;
+      if (!this.closed) this.refreshSelectedPreview();
+    }, WORKFLOW_PREVIEW_HOVER_DEBOUNCE_MS);
+    this.previewDebounceTimer.unref?.();
+  }
+
   private handleHoverMouse(x: number | undefined, y: number | undefined): TuiMouseResultLike | undefined {
     const hitTab = findMouseHit(this.tabHits, x, y);
-    let changed = false;
-    if (hitTab !== this.hoveredTab) {
-      this.hoveredTab = hitTab;
-      changed = true;
-    }
+    let changed = hitTab !== this.hoveredTab;
+    this.hoveredTab = hitTab;
     const idx = hitTab === undefined && this.tab === "catalog" && typeof y === "number" ? this.catalogRowMap.get(y) : undefined;
     if (idx !== undefined && idx >= 0 && idx < this.rows.length && this.selectedIndex !== idx) {
       this.selectedIndex = idx;
-      this.refreshSelectedPreview();
+      this.scheduleHoverPreview();
       changed = true;
     }
-    if (changed) {
-      this.tui.requestRender();
-      return { handled: true, render: true };
-    }
+    if (changed) { this.tui.requestRender(); return { handled: true, render: true }; }
     return hitTab !== undefined || idx !== undefined ? { handled: true, render: false } : undefined;
   }
 
@@ -390,7 +398,7 @@ export class WorkflowDashboardOverlay {
     const hitTab = findMouseHit(this.tabHits, x, y);
     if (hitTab && hitTab !== this.tab) {
       this.hoveredTab = undefined;
-      this.tab = hitTab;
+      this.setTab(hitTab);
       this.tui.requestRender();
       return { handled: true };
     }
@@ -423,12 +431,12 @@ export class WorkflowDashboardOverlay {
       return;
     }
     if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
-      this.tab = this.tab === "run" ? "catalog" : "run";
+      this.setTab(this.tab === "run" ? "catalog" : "run");
       this.tui.requestRender();
       return;
     }
-    if (data === "1") { this.tab = "run"; this.tui.requestRender(); return; }
-    if (data === "2") { this.tab = "catalog"; this.tui.requestRender(); return; }
+    if (data === "1") { this.setTab("run"); this.tui.requestRender(); return; }
+    if (data === "2") { this.setTab("catalog"); this.tui.requestRender(); return; }
     const shouldRender = this.tab === "run" ? this.handleRunTabKey(data) : this.handleCatalogTabKey(data);
     if (shouldRender && !this.closed) this.tui.requestRender();
   }

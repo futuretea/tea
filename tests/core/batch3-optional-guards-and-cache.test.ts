@@ -331,6 +331,26 @@ describe("Batch 3 optional guards integration and Layer 4 boundary", () => {
     const redactedTrunc = redactHighConfidenceSecrets(truncatedPem);
     expect(redactedTrunc.text).toBe("before\n[REDACTED:secret/pem-private-key]\nnormal log line");
 
+    // Unterminated PEM followed by large normal text and a second PEM must NOT swallow the normal text in between
+    const middleLog = "normal log line\n".repeat(1000);
+    const twoPems = `${pemHeader}\n${bodyLine1}\n${middleLog}${pemHeader}\n${bodyLine2}\n${pemFooter}`;
+    const redactedTwo = redactHighConfidenceSecrets(twoPems);
+    expect(redactedTwo.text).toContain(middleLog);
+    expect(redactedTwo.text.match(/\[REDACTED:secret\/pem-private-key\]/g)).toHaveLength(2);
+
+    // JSON-escaped, YAML-indented, space-separated flattened, and 4096-bit single-line PEMs must all redact in full
+    const jsonEscaped = `{"private_key":"${pemHeader}\\n${bodyLine1}\\n${bodyLine2}\\n${pemFooter}\\n"}`;
+    expect(redactHighConfidenceSecrets(jsonEscaped).text).toBe('{"private_key":"[REDACTED:secret/pem-private-key]\\n"}');
+
+    const yamlIndented = `key: |\n  ${pemHeader}\n  ${bodyLine1}\n  ${bodyLine2}\n  ${pemFooter}\nnext: ok`;
+    expect(redactHighConfidenceSecrets(yamlIndented).text).toBe("key: |\n  [REDACTED:secret/pem-private-key]\nnext: ok");
+
+    const flattened = `inline ${pemHeader} ${bodyLine1} ${bodyLine2} ${pemFooter} tail`;
+    expect(redactHighConfidenceSecrets(flattened).text).toBe("inline [REDACTED:secret/pem-private-key] tail");
+
+    const rsa4096SingleLine = `${pemHeader} ${"A".repeat(3400)}== ${pemFooter}`;
+    expect(redactHighConfidenceSecrets(rsa4096SingleLine).text).toBe("[REDACTED:secret/pem-private-key]");
+
     const teaHome = makeTempDir("tea-b3-merge-home-");
     const repo = makeTempDir("tea-b3-merge-repo-");
     const env = { ...process.env, TEA_HOME: teaHome };

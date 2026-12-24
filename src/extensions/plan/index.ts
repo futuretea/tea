@@ -42,7 +42,6 @@ const PlanSubmitParams = Type.Object({
 
 interface PlanRuntime {
   sessionEpoch: number;
-  lastAnnouncedKey: string | null;
   activeCloser: (() => void) | null;
   pendingReview: { readonly epoch: number; readonly planId: string; readonly revision: number } | null;
 }
@@ -352,20 +351,18 @@ function registerPlanLifecycleHooks(pi: ExtensionAPI, env: NodeJS.ProcessEnv, ru
     const closer = runtime.activeCloser;
     runtime.activeCloser = null;
     closer?.();
-    runtime.lastAnnouncedKey = restoreLastAnnouncedPlanKey(ctx);
     syncPlanUiStatus(ctx, readSessionPlanState(ctx), isPlanExtensionEnabled(ctx.cwd, env));
   };
 
   pi.on("session_start", (_event, ctx) => resetSession(ctx));
   pi.on("session_tree", (_event, ctx) => resetSession(ctx));
-  pi.on("session_compact", (_event, ctx) => { runtime.lastAnnouncedKey = restoreLastAnnouncedPlanKey(ctx); });
+  pi.on("session_compact", () => {});
   pi.on("session_shutdown", (_event, ctx) => {
     runtime.sessionEpoch += 1;
     runtime.pendingReview = null;
     const closer = runtime.activeCloser;
     runtime.activeCloser = null;
     closer?.();
-    runtime.lastAnnouncedKey = null;
     syncPlanUiStatus(ctx, { phase: "idle", revision: 0 }, false);
   });
 
@@ -382,8 +379,7 @@ function registerPlanLifecycleHooks(pi: ExtensionAPI, env: NodeJS.ProcessEnv, ru
       runtime.pendingReview = null;
     }
     syncPlanUiStatus(ctx, state, true);
-    const notice = buildPlanTransitionNotice(state, resolveTeaHome(env), runtime.lastAnnouncedKey);
-    runtime.lastAnnouncedKey = notice.nextKey;
+    const notice = buildPlanTransitionNotice(state, resolveTeaHome(env), restoreLastAnnouncedPlanKey(ctx));
     return notice.message ? { message: notice.message } : undefined;
   });
 
@@ -402,7 +398,7 @@ function registerPlanLifecycleHooks(pi: ExtensionAPI, env: NodeJS.ProcessEnv, ru
 }
 
 export function registerPlanExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
-  const runtime: PlanRuntime = { sessionEpoch: 0, lastAnnouncedKey: null, activeCloser: null, pendingReview: null };
+  const runtime: PlanRuntime = { sessionEpoch: 0, activeCloser: null, pendingReview: null };
   registerPlanSubmitTool(pi, env, runtime);
   registerPlanLifecycleHooks(pi, env, runtime);
   pi.registerCommand("plan", {

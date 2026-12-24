@@ -274,11 +274,13 @@ describe("advisor extension self-check", () => {
       { modelRef: "anthropic/claude-opus-4-6", durationMs: 2400, inputTokens: 1200, outputTokens: 180, costUsd: 0.02 },
       "Primary recommendation\nSecond line details",
       false,
-      120,
+      80,
       theme,
     );
-    expect(collapsed).toHaveLength(1);
-    expect(collapsed[0]).toContain("Primary recommendation");
+    expect(collapsed).toHaveLength(2);
+    expect(collapsed[0]).toContain("claude-opus-4-6");
+    expect(collapsed[1]).toContain("Primary recommendation");
+    expect(collapsed[1]).toContain("(ctrl+o to expand)");
 
     const expanded = renderAdvisorResultLines(
       {
@@ -360,7 +362,9 @@ describe("advisor extension self-check", () => {
       theme,
       { state: sharedState, outputPad: 1 },
     );
-    expect(finalComp.render(100).length).toBe(1);
+    const finalLines = finalComp.render(100);
+    expect(finalLines).toHaveLength(2);
+    expect(finalLines[1]).toContain("Final advice");
     expect(callComp.render(100)).toEqual([]);
 
     // Runaway guard must NOT suggest consulting advisor when advisor itself is the failing tool

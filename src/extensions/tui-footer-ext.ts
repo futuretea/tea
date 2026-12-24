@@ -45,6 +45,18 @@ interface CachedUsage {
   totals: FooterUsageTotals;
 }
 
+interface CachedContextSnapshot {
+  sm: unknown;
+  sessionId: string;
+  leafId: string | null;
+  smCount: number | undefined;
+  entryCount: number;
+  lastEntry: unknown;
+  provider: string | undefined;
+  modelId: string | undefined;
+  virtualRoute: VirtualRouteFooterInfo | undefined;
+}
+
 interface FooterSessionManagerProbe {
   getSessionId(): string;
   getEntries(): ReadonlyArray<unknown>;
@@ -80,6 +92,7 @@ interface FooterControllerState {
   throttleTimer: ReturnType<typeof setTimeout> | null;
   unsubRouteState: (() => void) | null;
   cachedUsage: CachedUsage | null;
+  cachedContext: CachedContextSnapshot | null;
 }
 
 function resolveVirtualRouteFooterInfo(ctx: ExtensionContext): VirtualRouteFooterInfo | undefined {
@@ -200,6 +213,44 @@ function readCachedUsageTotals(ctx: ExtensionContext, prev: CachedUsage | null):
   };
 }
 
+function isContextCacheHit(
+  prev: CachedContextSnapshot,
+  usage: CachedUsage,
+  provider: string | undefined,
+  modelId: string | undefined,
+): boolean {
+  return (
+    prev.sm === usage.sm &&
+    prev.sessionId === usage.sessionId &&
+    prev.leafId === usage.leafId &&
+    prev.smCount === usage.smCount &&
+    prev.entryCount === usage.entryCount &&
+    prev.lastEntry === usage.lastEntry &&
+    prev.provider === provider &&
+    prev.modelId === modelId
+  );
+}
+
+function readCachedContextSnapshot(
+  ctx: ExtensionContext,
+  usage: CachedUsage,
+  model: { id?: string; provider?: string } | undefined,
+  prev: CachedContextSnapshot | null,
+): CachedContextSnapshot {
+  if (prev && isContextCacheHit(prev, usage, model?.provider, model?.id)) return prev;
+  return {
+    sm: usage.sm,
+    sessionId: usage.sessionId,
+    leafId: usage.leafId,
+    smCount: usage.smCount,
+    entryCount: usage.entryCount,
+    lastEntry: usage.lastEntry,
+    provider: model?.provider,
+    modelId: model?.id,
+    virtualRoute: resolveVirtualRouteFooterInfo(ctx),
+  };
+}
+
 function clearRenderThrottle(state: FooterControllerState): void {
   if (state.throttleTimer !== null) {
     clearTimeout(state.throttleTimer);
@@ -285,6 +336,7 @@ function buildFooterComponent(
 
   return {
     invalidate() {
+      state.cachedContext = null;
       cachedLines = null;
     },
     dispose() {
@@ -298,6 +350,7 @@ function buildFooterComponent(
       state.cachedUsage = readCachedUsageTotals(currentCtx, state.cachedUsage);
       const sm = currentCtx.sessionManager as { getSessionName?: () => string | undefined };
       const model = currentCtx.model as { id?: string; provider?: string; reasoning?: boolean } | undefined;
+      state.cachedContext = readCachedContextSnapshot(currentCtx, state.cachedUsage, model, state.cachedContext);
       const input = {
         width,
         cwd: currentCtx.cwd,
@@ -308,7 +361,7 @@ function buildFooterComponent(
         modelId: model?.id,
         modelSupportsReasoning: model?.reasoning,
         thinkingLevel: typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined,
-        virtualRoute: resolveVirtualRouteFooterInfo(currentCtx),
+        virtualRoute: state.cachedContext.virtualRoute,
         availableProviderCount: footerData.getAvailableProviderCount(),
         usageTotals: state.cachedUsage.totals,
         contextUsage: typeof currentCtx.getContextUsage === "function" ? currentCtx.getContextUsage() : undefined,
@@ -436,12 +489,13 @@ function wireFooterStreamEvents(pi: ExtensionAPI, state: FooterControllerState):
   pi.on("turn_end", (_event, ctx) => { state.activeCtx = ctx; scheduleFooterRender(state, true); });
   pi.on("agent_end", (_event, ctx) => { state.activeCtx = ctx; state.rateTracker.onStreamEnd(); scheduleFooterRender(state, true); });
   pi.on("thinking_level_select", (_event, ctx) => { state.activeCtx = ctx; scheduleFooterRender(state, true); });
-  pi.on("model_select", (_event, ctx) => { state.activeCtx = ctx; scheduleFooterRender(state, true); });
+  pi.on("model_select", (_event, ctx) => { state.activeCtx = ctx; state.cachedContext = null; scheduleFooterRender(state, true); });
 }
 
 function subscribeRouteStateChanged(pi: ExtensionAPI, state: FooterControllerState): void {
   if (state.unsubRouteState || typeof pi.events?.on !== "function") return;
   const unsub = pi.events.on("tea:route-state-changed", () => {
+    state.cachedContext = null;
     if (state.activeCtx) scheduleFooterRender(state, true);
   });
   state.unsubRouteState = typeof unsub === "function" ? unsub : null;
@@ -457,6 +511,7 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
     throttleTimer: null,
     unsubRouteState: null,
     cachedUsage: null,
+    cachedContext: null,
   };
   subscribeRouteStateChanged(pi, state);
 
@@ -466,6 +521,7 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
     state.layout = restored.layout;
     state.rateTracker.reset();
     state.cachedUsage = null;
+    state.cachedContext = null;
     subscribeRouteStateChanged(pi, state);
     applyFooterInstall(pi, state, ctx);
   });
@@ -474,6 +530,7 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
     state.activeCtx = ctx;
     const restored = restoreFooterSettings(ctx);
     state.cachedUsage = null;
+    state.cachedContext = null;
     if (restored.enabled !== state.enabled || restored.layout !== state.layout) {
       state.enabled = restored.enabled;
       state.layout = restored.layout;
@@ -490,6 +547,8 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
     clearRenderThrottle(state);
     state.requestRender = null;
     state.activeCtx = null;
+    state.cachedUsage = null;
+    state.cachedContext = null;
   });
 
   wireFooterStreamEvents(pi, state);

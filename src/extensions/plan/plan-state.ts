@@ -60,8 +60,9 @@ export function readSessionPlanState(ctx: ExtensionContext): PlanBranchState {
 export function resolveActivePlanGuardState(
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
+  planEnabled?: boolean,
 ): PlanModeGuardState | undefined {
-  if (!isPlanExtensionEnabled(ctx.cwd, env)) return undefined;
+  if (planEnabled === false || (planEnabled === undefined && !isPlanExtensionEnabled(ctx.cwd, env))) return undefined;
   const state = readSessionPlanState(ctx);
   if (state.phase !== "planning" && state.phase !== "reviewing") return undefined;
   const teaHome = resolveTeaHome(env);

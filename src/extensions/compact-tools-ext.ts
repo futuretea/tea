@@ -3,6 +3,7 @@ import { resolveLocalConfigPath, resolveTeaHome, syncGlobalPiSettings } from "..
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { normalizeThinkingDisplayMode, normalizeToolDisplayMode, persistDisplayConfig } from "../core/config/display-config.js";
 import { makeCachedLinesComponent, makeLinesComponent } from "../core/subagent-render.js";
+import { isLeftClick, type TuiMouseEventLike } from "../core/tui/action-hint.js";
 import { formatCodemodeCompactCallsLabel } from "../core/tui/tool-codeblock-codemode.js";
 import { DEFAULT_EXPANDED_PREVIEW_LINES, DEFAULT_FULL_EXPAND_MAX_LINES } from "../core/tui/tool-codeblock-render.js";
 import { registerTurnHeaders } from "./prompt-editor-ext.js";
@@ -149,19 +150,21 @@ function buildBulletTimelineRenderers(
       });
       syncBlinkTimer(state, tracker);
 
+      const onCompactCardClick = state.compact ? () => { tracker.toggleEpochManualExpand(id); return true; } : undefined;
       if (!state.compact || tracker.isEpochExpanded(id)) {
-        return codeBlockController.buildCallComponent(toolName, args, t, ctx, { detailExpanded: !state.compact && ctx.expanded }) as never;
+        return codeBlockController.buildCallComponent(toolName, args, t, ctx, { detailExpanded: !state.compact && ctx.expanded, onCardClick: onCompactCardClick }) as never;
       }
 
       const expandHint = typeof ctx.keyHint === "function" ? ctx.keyHint("app.tools.expand", "to expand") : undefined;
-      return makeCachedLinesComponent(
-        (width) =>
-          formatEpochToolLines(tracker.getLeaderGroups(id), width, ctx.outputPad, t, {
-            runningFilled: state.runningBlinkFilled,
-            ...(expandHint ? { expandHint } : {}),
-          }),
+      const bulletComp = makeCachedLinesComponent(
+        (width) => formatEpochToolLines(tracker.getLeaderGroups(id), width, ctx.outputPad, t, { runningFilled: state.runningBlinkFilled, ...(expandHint ? { expandHint } : {}) }),
         () => tracker.getEpochRenderKey(id, state.runningBlinkFilled),
-      ) as never;
+      );
+      return {
+        ...bulletComp,
+        invalidate: () => { codeBlockController.clearCallRenderCache(ctx.state); bulletComp.invalidate(); },
+        handleMouse: (event: TuiMouseEventLike) => (isLeftClick(event) ? (tracker.toggleEpochManualExpand(id), { handled: true }) : undefined),
+      } as never;
     },
     renderResult(result, options, theme, context) {
       const ctx = context as unknown as CodeBlockRenderContext;
@@ -183,10 +186,11 @@ function buildBulletTimelineRenderers(
       syncBlinkTimer(state, tracker);
 
       if (!state.compact || tracker.isEpochExpanded(id)) {
+        const onCompactCardClick = state.compact ? () => { tracker.toggleEpochManualExpand(id); return true; } : undefined;
         return codeBlockController.buildResultComponent(
           toolName,
           res,
-          { expanded: !state.compact && options.expanded, canExpandMore: !state.compact && !options.expanded, isPartial: options.isPartial, maxPreviewLines: state.maxToolLines },
+          { expanded: !state.compact && options.expanded, canExpandMore: !state.compact && !options.expanded, isPartial: options.isPartial, maxPreviewLines: state.maxToolLines, onCardClick: onCompactCardClick },
           t,
           ctx,
           diffStats,

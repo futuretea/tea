@@ -379,8 +379,14 @@ async function discoverPiSessions(teaHome: string, options: SessionDiscoverOptio
   const shouldFilterCwd = options.scope === "current" && Boolean(options.sessionDir && resolve(options.sessionDir) !== defaultDir);
 
   const byKey = new Map<string, SessionSourceDescriptor>();
+  let scanned = 0;
   for (const file of files) {
     options.signal?.throwIfAborted();
+    if (scanned > 0 && scanned % 32 === 0) {
+      await new Promise<void>((r) => setImmediate(r));
+      options.signal?.throwIfAborted();
+    }
+    scanned += 1;
     const desc = inspectSessionFileDescriptor(file, allowedRoots);
     if (!desc) continue;
     if (shouldFilterCwd && desc.cwd && normalizeCwdForMatch(desc.cwd) !== currentCwdNorm) continue;

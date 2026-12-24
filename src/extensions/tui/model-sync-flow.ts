@@ -329,6 +329,41 @@ async function reloadSyncedProvider(
   }
 }
 
+async function persistAndReloadSyncedModels(params: {
+  ctx: ExtensionContext;
+  env: NodeJS.ProcessEnv;
+  reg: RefreshableRegistry | undefined;
+  target: ReturnType<typeof collectSyncableProviders>[number];
+  selected: readonly ReturnType<typeof diffSyncedModels>[number][];
+  signal: AbortSignal;
+}): Promise<void> {
+  const { ctx, env, reg, target, selected, signal } = params;
+  const saved = await persistSyncedModelsToFile(resolveTeaHome(env), {
+    provider: target.provider,
+    baseUrl: target.baseUrl,
+    api: target.template.api,
+    models: selected,
+  });
+  if (signal.aborted) return;
+  if (!saved.ok) {
+    notify(ctx, `Failed to update models.json: ${saved.error}`, "warning");
+    return;
+  }
+
+  const reloaded = await reloadSyncedProvider(reg, target.provider, signal);
+  if (signal.aborted) return;
+  if (!reloaded.ok) {
+    const detail = reloaded.error ? `: ${reloaded.error}` : "";
+    notify(
+      ctx,
+      `Synced ${saved.addedIds.join(", ")} for ${target.provider} -> ${saved.modelsPath}, but reload did not complete${detail} (run /reload).`,
+      "warning",
+    );
+    return;
+  }
+  notify(ctx, `Synced ${saved.addedIds.join(", ")} for ${target.provider} -> ${saved.modelsPath} (ready in /model).`, "info");
+}
+
 export async function runModelSyncFlow(params: {
   ctx: ExtensionContext;
   env: NodeJS.ProcessEnv;
@@ -352,6 +387,7 @@ export async function runModelSyncFlow(params: {
   if (!target || signal.aborted) return;
 
   const auth = await resolveSyncRequestAuth(reg, target);
+  if (signal.aborted) return;
   if (!auth.ok) {
     notify(ctx, `Cannot resolve credentials for ${target.provider}: ${auth.error}`, "warning");
     return;
@@ -380,27 +416,5 @@ export async function runModelSyncFlow(params: {
 
   const selected = await promptModelsToPersist(ctx, target.provider, added, signal);
   if (!selected || selected.length === 0 || signal.aborted) return;
-
-  const saved = await persistSyncedModelsToFile(resolveTeaHome(env), {
-    provider: target.provider,
-    baseUrl: target.baseUrl,
-    api: target.template.api,
-    models: selected,
-  });
-  if (!saved.ok) {
-    notify(ctx, `Failed to update models.json: ${saved.error}`, "warning");
-    return;
-  }
-
-  const reloaded = await reloadSyncedProvider(reg, target.provider, signal);
-  if (!reloaded.ok) {
-    const detail = reloaded.error ? `: ${reloaded.error}` : "";
-    notify(
-      ctx,
-      `Synced ${saved.addedIds.join(", ")} for ${target.provider} -> ${saved.modelsPath}, but reload did not complete${detail} (run /reload).`,
-      "warning",
-    );
-    return;
-  }
-  notify(ctx, `Synced ${saved.addedIds.join(", ")} for ${target.provider} -> ${saved.modelsPath} (ready in /model).`, "info");
+  await persistAndReloadSyncedModels({ ctx, env, reg, target, selected, signal });
 }

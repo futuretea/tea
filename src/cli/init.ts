@@ -124,7 +124,10 @@ export async function runInitCommand(
   mkdirSync(teaHome, { recursive: true });
   const configPath = join(teaHome, "tea.config.json");
   createIfMissingAtomicWx(configPath, `${JSON.stringify(STARTER_TEA_CONFIG, null, 2)}\n`);
-  await syncGlobalPiSettings(teaHome, env);
+  const syncResult = await syncGlobalPiSettings(teaHome, env);
+  for (const warn of syncResult.warnings) {
+    process.stderr.write(`[tea init] warning: ${warn}\n`);
+  }
 
   process.stdout.write(`[tea init] Profile ready at ${teaHome}\n`);
   process.stdout.write(`[tea init] Config file: ${configPath}\n`);

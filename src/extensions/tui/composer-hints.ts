@@ -29,7 +29,7 @@ export function classifyComposerIntent(draft: string): ComposerIntent {
   if (trimmed.startsWith("!")) return "bash";
   if (trimmed.startsWith("/skill:")) return "skill";
   if (trimmed.startsWith("/")) return "command";
-  if (extractSkillMentionNames(trimmed).length > 0) return "skill";
+  if (trimmed.includes("/skill:") && extractSkillMentionNames(trimmed).length > 0) return "skill";
   return "prompt";
 }
 

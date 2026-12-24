@@ -97,7 +97,7 @@ export function renderAdvisorCallLines(
   theme: FooterThemeAdapter,
   outputPad = 1,
 ): string[] {
-  const safeWidth = Math.max(20, width);
+  const safeWidth = Math.max(1, Math.floor(width));
   const pad = " ".repeat(Math.max(0, Math.floor(outputPad)));
   const badge = formatModelBadge(details?.modelRef, details?.effort);
   const phaseLabel =
@@ -137,20 +137,22 @@ function appendExpandedResultBody(
   theme: FooterThemeAdapter,
 ): void {
   const isError = Boolean(details?.isError);
-  const bodyWidth = Math.max(12, safeWidth - measureVisibleWidth(bodyIndent));
+  const bodyWidth = Math.max(1, safeWidth - measureVisibleWidth(bodyIndent));
   if (details?.question) {
     const sit = details.situation ? ` [${sanitizeTerminalInlineText(details.situation)}]` : "";
-    lines.push(clampLine(`${bodyIndent}${theme.fg("muted", `Q${sit}:`)} ${theme.fg("text", sanitizeTerminalInlineText(details.question))}`, safeWidth));
+    const qLine = `${theme.fg("muted", `Q${sit}:`)} ${theme.fg("text", sanitizeTerminalInlineText(details.question))}`;
+    for (const wLine of wrapTextWithAnsi(qLine, bodyWidth)) lines.push(clampLine(`${bodyIndent}${wLine}`, safeWidth));
   }
   if (details?.contextStats) {
-    lines.push(clampLine(`${bodyIndent}${theme.fg("dim", formatSummaryTelemetry(details.contextStats))}`, safeWidth));
+    const statsLine = theme.fg("dim", formatSummaryTelemetry(details.contextStats));
+    for (const wLine of wrapTextWithAnsi(statsLine, bodyWidth)) lines.push(clampLine(`${bodyIndent}${wLine}`, safeWidth));
   }
   const cleanBody = sanitizeTerminalMultilineText(fallbackText, { tabReplacement: "  " }).trim();
   if (!cleanBody) return;
   lines.push("");
   for (const rawLine of cleanBody.split(/\r?\n/)) {
     for (const wLine of wrapTextWithAnsi(rawLine, bodyWidth)) {
-      lines.push(`${bodyIndent}${theme.fg(isError ? "error" : "text", wLine)}`);
+      lines.push(clampLine(`${bodyIndent}${theme.fg(isError ? "error" : "text", wLine)}`, safeWidth));
     }
   }
 }
@@ -163,7 +165,7 @@ export function renderAdvisorResultLines(
   theme: FooterThemeAdapter,
   outputPad = 1,
 ): string[] {
-  const safeWidth = Math.max(20, width);
+  const safeWidth = Math.max(1, Math.floor(width));
   const pad = " ".repeat(Math.max(0, Math.floor(outputPad)));
   const badge = formatModelBadge(details?.modelRef, details?.effort);
   const label = details?.manual ? "◆ Advisor (manual)" : "◆ Advisor";
@@ -173,8 +175,15 @@ export function renderAdvisorResultLines(
   if (!expanded) {
     const takeaway = extractFirstTakeawayLine(fallbackText);
     const cue = formatExpandCue("ctrl+o to expand", theme);
-    const preview = takeaway ? ` · ${theme.fg(isError ? "error" : "text", takeaway)}` : "";
-    return [clampLine(`${headerBase}${preview} ${cue}`, safeWidth)];
+    const indent = `${pad}  `;
+    const cueW = measureVisibleWidth(cue);
+    const indentW = measureVisibleWidth(indent);
+    if (!takeaway) {
+      return [clampLine(headerBase, safeWidth), clampLine(`${indent}${cue}`, safeWidth)];
+    }
+    const maxPreviewW = Math.max(8, safeWidth - indentW - cueW - 1);
+    const clippedTakeaway = truncateAnsiToWidth(theme.fg(isError ? "error" : "text", takeaway), maxPreviewW, "…");
+    return [clampLine(headerBase, safeWidth), clampLine(`${indent}${clippedTakeaway} ${cue}`, safeWidth)];
   }
 
   const lines: string[] = [clampLine(headerBase, safeWidth)];

@@ -158,7 +158,7 @@ export class SessionRefIndexStore {
 
   saveCatalog(entries: ReadonlyMap<string, SessionCatalogEntry>): void {
     if (!this.ensureDirs()) return;
-    if (existsSync(this.catalogPath) && !validateRegularFileNoSymlink(this.catalogPath).ok) {
+    if (!validateRegularFileNoSymlink(this.catalogPath).ok) {
       return;
     }
     const sorted =
@@ -200,7 +200,7 @@ export class SessionRefIndexStore {
   writeDetail(record: SessionIndexRecord): void {
     if (!this.ensureDirs()) return;
     const filePath = this.detailFilePath(record.refKey);
-    if (existsSync(filePath) && !validateRegularFileNoSymlink(filePath).ok) {
+    if (!validateRegularFileNoSymlink(filePath).ok) {
       return;
     }
     try {

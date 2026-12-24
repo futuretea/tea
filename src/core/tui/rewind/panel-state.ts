@@ -31,19 +31,23 @@ export interface RewindPanelSnapshot {
   readonly actions: readonly RewindActionOption[];
   readonly selectedCandidate: RewindCandidate | undefined;
   readonly readonlyActive: boolean;
+  readonly readonlyReason?: "readonly" | "plan";
   readonly isGitRepo: boolean;
 }
 
 export function buildRewindActionsForCandidate(
   candidate: RewindCandidate,
   readonlyActive: boolean,
+  readonlyReason: "readonly" | "plan" = "readonly",
 ): RewindActionOption[] {
   const hasSnapshot = Boolean(candidate.snapshot);
   const canRestoreCode = hasSnapshot && !readonlyActive;
   const codeDisabledReason = !hasSnapshot
     ? "no code snapshot for this turn"
     : readonlyActive
-      ? "disabled while /readonly is ON"
+      ? readonlyReason === "plan"
+        ? "disabled while /plan read-only is active"
+        : "disabled while /readonly is ON"
       : undefined;
 
   if (candidate.kind === "undo") {
@@ -96,6 +100,7 @@ function firstEnabledActionIndex(actions: readonly RewindActionOption[]): number
 export class RewindPanelState {
   private readonly candidates: readonly RewindCandidate[];
   private readonly readonlyActive: boolean;
+  private readonly readonlyReason: "readonly" | "plan";
   private readonly isGitRepo: boolean;
   private phase: RewindPanelPhase = "select_checkpoint";
   private checkpointIndex = 0;
@@ -107,10 +112,12 @@ export class RewindPanelState {
   constructor(params: {
     candidates: readonly RewindCandidate[];
     readonlyActive: boolean;
+    readonlyReason?: "readonly" | "plan";
     isGitRepo: boolean;
   }) {
     this.candidates = params.candidates;
     this.readonlyActive = params.readonlyActive;
+    this.readonlyReason = params.readonlyReason ?? "readonly";
     this.isGitRepo = params.isGitRepo;
   }
 
@@ -124,6 +131,7 @@ export class RewindPanelState {
       actions: this.actions,
       selectedCandidate,
       readonlyActive: this.readonlyActive,
+      readonlyReason: this.readonlyReason,
       isGitRepo: this.isGitRepo,
     };
   }
@@ -199,7 +207,7 @@ export class RewindPanelState {
   private enterActionPhase(): void {
     const candidate = this.candidates[this.checkpointIndex];
     if (!candidate) return;
-    this.actions = buildRewindActionsForCandidate(candidate, this.readonlyActive);
+    this.actions = buildRewindActionsForCandidate(candidate, this.readonlyActive, this.readonlyReason);
     this.actionIndex = firstEnabledActionIndex(this.actions);
     this.phase = "select_action";
   }

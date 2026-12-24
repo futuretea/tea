@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { resolveMountedAgents } from "../../core/agent-cards.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { resolveExternalMounts } from "../../core/mounts.js";
+import { discoverUnifiedSessionSkills } from "../../core/native-skills.js";
 import { verifyProjectTrust } from "../../core/trust-ledger.js";
 import {
   isValidWorkflowName,
@@ -54,11 +54,8 @@ export async function handleWorkflowDraftValidate(
     return textResult(`[workflow_draft] Validation failed:\n${draft.error}`, { ok: false }, true);
   }
 
-  const mounts = resolveExternalMounts(effective.mounts, ctx.cwd);
-  const mountedSkillNames = new Set([
-    ...mounts.skills.always.map((s) => s.name),
-    ...mounts.skills.manual.map((s) => s.name),
-  ]);
+  const unified = discoverUnifiedSessionSkills({ mountsConfig: effective.mounts, cwd: ctx.cwd, teaHome, env });
+  const mountedSkillNames = new Set(unified.byName.keys());
   const mountedAgents = resolveMountedAgents(
     effective.mounts.agents,
     effective.subagents,

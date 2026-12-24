@@ -260,11 +260,12 @@ export function renderTodoPanel(
   const snap = panelState.snapshot;
   const { ordered, stats } = snap.analysis;
   const hitMap = new Map<number, number>();
+  const hasAnyDetail = ordered.some((entry) => Boolean(entry.item.note) || entry.unmetDependencies.length > 0);
   const detailLine = renderPanelDetailLine(snap.selectedTask, safeWidth, theme);
 
   const bodyRows = resolveAdaptivePanelViewport({
     terminalRows: options?.terminalRows,
-    chromeRows: detailLine ? 7 : 6,
+    chromeRows: hasAnyDetail ? 7 : 6,
     ratio: 0.45,
     minRows: 4,
     maxRows: 18,
@@ -294,7 +295,7 @@ export function renderTodoPanel(
     }
   }
 
-  if (detailLine) lines.push(detailLine);
+  if (hasAnyDetail) lines.push(detailLine ?? "");
   lines.push("");
   lines.push(renderFittedActionHints(buildPanelActionHints(ordered, options?.canExportTwl), safeWidth, theme));
   lines.push(renderPanelBottomRule(safeWidth, theme));

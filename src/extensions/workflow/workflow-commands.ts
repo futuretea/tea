@@ -3,7 +3,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolveMountedAgents } from "../../core/agent-cards.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { expandMountPacks, resolveExternalMounts } from "../../core/mounts.js";
+import { expandMountPacks } from "../../core/mounts.js";
+import { discoverUnifiedSessionSkills } from "../../core/native-skills.js";
 import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
 import {
   type DiscoveredWorkflow,
@@ -21,7 +22,11 @@ import {
   formatWorkflowPreviewCard,
 } from "../../core/workflow/preview-render.js";
 import { formatWorkflowStatusReport } from "../../core/workflow/run-render.js";
-import { discoverActiveWorkflowRuns, readWorkflowRunSnapshot } from "../../core/workflow/run-snapshot.js";
+import {
+  type WorkflowRunDiscoveryCacheEntry,
+  discoverActiveWorkflowRuns,
+  readWorkflowRunSnapshot,
+} from "../../core/workflow/run-snapshot.js";
 import { compileTwlFileAsync, withTempTwlFileAsync } from "../../core/workflow/twl-cli.js";
 import { type WorkflowObserverController, readSessionWorkflowRunPath } from "./active-run-state.js";
 import { extractSessionWorkflowSummary, formatSessionWorkflowSummary } from "./session-summary.js";
@@ -230,10 +235,8 @@ const WORKFLOW_USAGE = [
 function loadCatalogContext(cwd: string, env: NodeJS.ProcessEnv) {
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
-  const mounts = resolveExternalMounts(effective.mounts, cwd);
-  const mountedSkillNames = Array.from(
-    new Set([...mounts.skills.always.map((s) => s.name), ...mounts.skills.manual.map((s) => s.name)]),
-  ).sort();
+  const unified = discoverUnifiedSessionSkills({ mountsConfig: effective.mounts, cwd, teaHome, env });
+  const mountedSkillNames = Array.from(unified.byName.keys()).sort();
   const mountedAgents = resolveMountedAgents(
     effective.mounts.agents,
     effective.subagents,
@@ -241,7 +244,7 @@ function loadCatalogContext(cwd: string, env: NodeJS.ProcessEnv) {
     undefined,
     effective.mounts.packs,
   ).agents;
-  const catalog = discoverWorkflowCatalog({ cwd, teaHome, packWorkflowDirs: mounts.workflowDirs });
+  const catalog = discoverWorkflowCatalog({ cwd, teaHome, packWorkflowDirs: unified.mounts.workflowDirs });
   return { teaHome, effective, mountedSkillNames, mountedAgents, catalog };
 }
 
@@ -459,9 +462,10 @@ async function handleDefaultOverviewCommand(
   observer.syncFromBranchBash(ctx, false);
   const { catalog, mountedSkillNames, mountedAgents } = loadCatalogContext(ctx.cwd, env);
   const skillSet = new Set(mountedSkillNames);
+  const discoveryCache = new Map<string, WorkflowRunDiscoveryCacheEntry>();
   const loadLiveSnapshot = (force = false) => ({
     activeRun: observer.refreshRun(ctx, { notifyOnTerminal: false, force }),
-    discoveredRuns: discoverActiveWorkflowRuns(ctx.cwd, { maxRuns: 20, includeBlocked: true }),
+    discoveredRuns: discoverActiveWorkflowRuns(ctx.cwd, { maxRuns: 20, includeBlocked: true, cache: discoveryCache }),
   });
 
   let initialTab: "run" | "catalog" | undefined;

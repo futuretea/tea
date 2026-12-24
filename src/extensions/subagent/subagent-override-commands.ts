@@ -29,6 +29,7 @@ import {
 } from "./subagent-overrides.js";
 import {
   persistSubagentModelAndEffort,
+  pickSubagentEffortOnly,
   pickSubagentModelWithEffortCascade,
   promptSubagentSaveTarget,
 } from "./subagent-model-cascade.js";
@@ -62,7 +63,7 @@ export interface SubagentOverrideCommandContext {
 }
 
 interface UiWithSelect {
-  select?: (title: string, options: string[]) => Promise<string | undefined>;
+  select?: (title: string, options: string[], opts?: { signal?: AbortSignal }) => Promise<string | undefined>;
 }
 
 function parseSaveFlag(token: string): SubagentConfigTarget | null {
@@ -358,7 +359,7 @@ async function choosePersistenceTarget(
   if (presetTarget) return { cancelled: false, saveTarget: presetTarget };
   const ui = ctx.ui as UiWithSelect;
   if (!ctx.hasUI || typeof ui.select !== "function") return { cancelled: false, saveTarget: undefined };
-  return promptSubagentSaveTarget(ui, env);
+  return promptSubagentSaveTarget(ui, env, ctx.signal);
 }
 
 async function applyInteractiveModelAndEffort(args: {
@@ -434,6 +435,7 @@ async function runInteractiveModelPicker(args: {
     currentModelRef,
     currentEffort,
     clearLabel,
+    signal: cmd.ctx.signal,
     env: cmd.env,
   });
   if (picked.kind === "no_models") {
@@ -457,44 +459,57 @@ async function runInteractiveModelPicker(args: {
   });
 }
 
+interface InteractiveEffortArgs {
+  cmd: SubagentOverrideCommandContext; role?: string; presetSaveTarget?: SubagentConfigTarget;
+  runtime: SubagentRuntimeSnapshot; overrides: SubagentSessionOverrides; clearLabel: string; current: string;
+}
+
+function hasConfiguredEffortOverride(role: string | undefined, runtime: SubagentRuntimeSnapshot, overrides: SubagentSessionOverrides): boolean {
+  if (!role) return Boolean(overrides.defaultEffort ?? runtime.effective.subagents.defaultEffort);
+  const roleSession = Object.hasOwn(overrides.profiles, role) ? overrides.profiles[role]?.effort : undefined;
+  const roleCfg = Object.hasOwn(runtime.effective.subagents.profiles, role) ? runtime.effective.subagents.profiles[role]?.effort : undefined;
+  return Boolean(roleSession ?? runtime.mounted.byName.get(role)?.effort ?? roleCfg);
+}
+
+async function runInteractiveEffortPicker(args: InteractiveEffortArgs): Promise<void> {
+  const { cmd, role, presetSaveTarget, runtime, overrides, clearLabel, current } = args;
+  const modelHead = describeEffectiveValue("model", role, runtime, overrides, cmd.ctx).split(" ")[0] ?? "";
+  const card = role ? runtime.mounted.byName.get(role) : undefined;
+  const targetLabel = role ? `@${role}` : "default subagents";
+  const picked = await pickSubagentEffortOnly({
+    ctx: cmd.ctx, targetLabel,
+    currentModelRef: modelHead.includes("/") ? modelHead : undefined,
+    currentEffort: current.split(" ")[0] ?? undefined,
+    canClear: hasConfiguredEffortOverride(role, runtime, overrides),
+    clearLabel, signal: cmd.ctx.signal,
+    routingRoutes: runtime.effective.routing?.routes,
+    capability: card?.capability ?? runtime.effective.subagents.defaultCapability,
+  });
+  if (picked.kind === "unsupported") { cmd.ctx.ui.notify(`Selected model for ${targetLabel} does not support configurable reasoning effort.`, "info"); return; }
+  if (picked.kind === "cancel") return;
+  const targetChoice = await choosePersistenceTarget(cmd.ctx, cmd.env, presetSaveTarget);
+  if (targetChoice.cancelled) return;
+  await applyOverrideChange({
+    cmd, kind: "effort", scope: role ? "role" : "default", role,
+    value: picked.kind === "select" ? picked.effort : null, saveTarget: targetChoice.saveTarget, runtime, overrides,
+  });
+}
+
 async function runInteractivePicker(args: {
-  cmd: SubagentOverrideCommandContext;
-  kind: OverrideKind;
-  role?: string;
-  presetSaveTarget?: SubagentConfigTarget;
-  runtime: SubagentRuntimeSnapshot;
-  overrides: SubagentSessionOverrides;
+  cmd: SubagentOverrideCommandContext; kind: OverrideKind; role?: string;
+  presetSaveTarget?: SubagentConfigTarget; runtime: SubagentRuntimeSnapshot; overrides: SubagentSessionOverrides;
 }): Promise<void> {
   const { cmd, kind, role, presetSaveTarget, runtime, overrides } = args;
   const ui = cmd.ctx.ui as UiWithSelect;
-  if (!cmd.ctx.hasUI || typeof ui.select !== "function") {
-    cmd.ctx.ui.notify(formatStatusReport(kind, role, runtime, overrides, cmd.ctx), "info");
-    return;
-  }
-
+  if (!cmd.ctx.hasUI || typeof ui.select !== "function") { cmd.ctx.ui.notify(formatStatusReport(kind, role, runtime, overrides, cmd.ctx), "info"); return; }
   const clearLabel = role ? `Reset @${role} ${kind} override` : `Reset default subagent ${kind} override`;
   const current = describeEffectiveValue(kind, role, runtime, overrides, cmd.ctx);
-  const title = role ? `Select ${kind} for @${role} (${current})` : `Select default subagent ${kind} (${current})`;
   if (kind === "model") {
+    const title = role ? `Select ${kind} for @${role} (${current})` : `Select default subagent ${kind} (${current})`;
     await runInteractiveModelPicker({ cmd, role, presetSaveTarget, runtime, overrides, title, clearLabel });
     return;
   }
-
-  const picked = await ui.select(title, [clearLabel, ...VALID_SUBAGENT_EFFORTS]);
-  if (!picked) return;
-  const targetChoice = await choosePersistenceTarget(cmd.ctx, cmd.env, presetSaveTarget);
-  if (targetChoice.cancelled) return;
-
-  await applyOverrideChange({
-    cmd,
-    kind: "effort",
-    scope: role ? "role" : "default",
-    role,
-    value: picked === clearLabel ? null : picked,
-    saveTarget: targetChoice.saveTarget,
-    runtime,
-    overrides,
-  });
+  await runInteractiveEffortPicker({ cmd, role, presetSaveTarget, runtime, overrides, clearLabel, current });
 }
 
 function validateAndCanonicalizeValue(

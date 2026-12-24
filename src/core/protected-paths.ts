@@ -320,27 +320,36 @@ function isDirPrefixAncestor(dirRel: string, rulePrefix: string): boolean {
   return rulePrefix === norm || rulePrefix.startsWith(`${norm}/`);
 }
 
-function matchesProtectedDirectory(
-  rawDir: string,
-  rule: ProtectedPathRule,
-  cwd?: string,
-  matchBaseCwd?: string,
-): boolean {
-  const cleaned = rawDir.trim().replace(/^["']|["']$/g, "").replace(/\/+$/, "");
-  if (!cleaned || cleaned.startsWith("-")) return false;
-  if (matchesProtectedPath(`${cleaned}/__tea_dir_probe__`, rule, cwd, matchBaseCwd)) return true;
-
-  const prefix = extractRuleStaticPrefix(rule.glob);
-  if (!prefix) return false;
-  if (isDirPrefixAncestor(toPosixPath(cleaned), prefix)) return true;
-  if (!cwd) return false;
-  const abs = isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned);
-  const canonicalAbs = canonicalizePathBestEffort(abs);
-  for (const base of matchBaseCwd && matchBaseCwd !== cwd ? [cwd, matchBaseCwd] : [cwd]) {
-    if (isDirPrefixAncestor(toPosixPath(relative(base, abs)), prefix)) return true;
-    if (isDirPrefixAncestor(toPosixPath(relative(canonicalizePathBestEffort(base), canonicalAbs)), prefix)) return true;
+function collectDirectoryRelPaths(abs: string | undefined, canonicalAbs: string | undefined, base: MatcherBaseContext): string[] {
+  const dirRels: string[] = [];
+  if (!abs || !canonicalAbs || !base.cwd || !base.canonicalCwd) return dirRels;
+  collectCandidateRelativePaths(abs, canonicalAbs, base.cwd, base.canonicalCwd, dirRels);
+  if (base.matchBaseCwd && base.canonicalMatchBase) {
+    collectCandidateRelativePaths(abs, canonicalAbs, base.matchBaseCwd, base.canonicalMatchBase, dirRels);
   }
-  return false;
+  return dirRels;
+}
+
+function matchesProtectedDirectoryFast(
+  cleaned: string,
+  abs: string | undefined,
+  canonicalAbs: string | undefined,
+  fileMatcher: ProtectedPathFileMatcher,
+  compiledDirs: ReadonlyArray<{ readonly rule: ProtectedPathRule; readonly prefix: string | null }>,
+  base: MatcherBaseContext,
+): ProtectedPathRule | null {
+  if (!cleaned || cleaned.startsWith("-")) return null;
+  const probeCanonical = canonicalAbs ? `${canonicalAbs}/__tea_dir_probe__` : undefined;
+  const probeHit = fileMatcher.match(`${cleaned}/__tea_dir_probe__`, probeCanonical);
+  if (probeHit) return probeHit;
+
+  const posixCleaned = toPosixPath(cleaned);
+  const dirRels = collectDirectoryRelPaths(abs, canonicalAbs, base);
+  for (const { rule, prefix } of compiledDirs) {
+    if (!prefix) continue;
+    if (isDirPrefixAncestor(posixCleaned, prefix) || dirRels.some((rel) => isDirPrefixAncestor(rel, prefix))) return rule;
+  }
+  return null;
 }
 
 export function findShellWriteTargetHit<T>(
@@ -390,16 +399,20 @@ export function findProtectedPathHitInCommand(
   if (rules.length === 0) return null;
   const effectivePolicyBase = matchBaseCwd ?? cwd;
   const fileMatcher = createProtectedPathFileMatcher(rules, cwd, effectivePolicyBase);
+  const base = buildMatcherBaseContext(cwd, effectivePolicyBase);
+  const compiledDirs = rules.map((rule) => ({ rule, prefix: extractRuleStaticPrefix(rule.glob) }));
   return findShellWriteTargetHit(
     command,
     (candidate, ctx) => {
-      const direct = fileMatcher.match(candidate);
+      const cleaned = candidate.trim().replace(/^["']|["']$/g, "");
+      if (!cleaned) return null;
+      const abs = cwd ? (isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned)) : undefined;
+      const canonicalAbs = abs ? canonicalizePathBestEffort(abs) : undefined;
+      const direct = fileMatcher.match(cleaned, canonicalAbs);
       if (direct) return direct;
       if (!ctx.checkDir) return null;
-      for (const rule of rules) {
-        if (matchesProtectedDirectory(candidate, rule, cwd, effectivePolicyBase)) return rule;
-      }
-      return null;
+      const dirCleaned = cleaned.replace(/\/+$/, "");
+      return matchesProtectedDirectoryFast(dirCleaned, abs, canonicalAbs, fileMatcher, compiledDirs, base);
     },
     () => NESTED_DEPTH_FAIL_CLOSED_RULE,
     depth,

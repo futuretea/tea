@@ -125,7 +125,7 @@ export function formatSessionRefDockLines(
   const names = theme.fg("muted", `${labels.join(", ")}${overflow}`);
   const hint = theme.fg("dim", "/ref to manage");
   const line = truncateAnsiToWidth(` ${prefix}${sep}${names}${sep}${hint}`, safeWidth, "…");
-  return [renderDockHairline(safeWidth, theme), line];
+  return [line, renderDockHairline(safeWidth, theme)];
 }
 
 export function syncSessionRefDockWidget(
@@ -149,7 +149,7 @@ export function syncSessionRefDockWidget(
       },
       invalidate(): void {},
       handleMouse(event: TuiMouseEventLike): { handled?: boolean } | undefined {
-        if (!isLeftClick(event)) return undefined;
+        if (!isLeftClick(event) || event.y !== 0) return undefined;
         onOpenPicker();
         return { handled: true };
       },

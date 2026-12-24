@@ -23,7 +23,7 @@ export interface CopyHitRange { readonly row: number; readonly startX: number; r
 export interface RenderedCodeBlockPart { readonly lines: string[]; readonly copyHitRange?: CopyHitRange; readonly copyPayload?: string; }
 interface FrameMetrics { readonly safeWidth: number; readonly pad: string; readonly cardWidth: number; readonly innerWidth: number; }
 interface InputRowsResult { readonly rows: string[]; readonly copyPayload?: string; readonly tintBg?: string; }
-interface BuiltResultLines { readonly sectionTitle: string; readonly rawText: string; readonly styleLine: (index: number) => string; readonly plainLines: string[]; readonly headTail: boolean; }
+interface BuiltResultLines { readonly sectionTitle: string; readonly rawText: string; readonly styleLine: (index: number) => string; readonly styleRow?: (index: number) => (row: string) => string; readonly plainLines: string[]; readonly headTail: boolean; }
 
 export interface ToolCardCallInput {
   readonly toolName: string;
@@ -177,23 +177,16 @@ function safeHighlightLines(code: string, lang?: string): string[] {
   return clean.split("\n");
 }
 
-function wrapStyledLineBounded(
-  lineAnsi: string,
-  maxWidth: number,
-  fallbackPlain: string | undefined,
-  maxRows: number,
-  fromEnd = false,
-): { rows: string[]; truncated: boolean } {
+function wrapStyledLineBounded(lineAnsi: string, maxWidth: number, fallbackPlain: string | undefined, maxRows: number, fromEnd = false, restyleRow?: (plainRow: string) => string): { rows: string[]; truncated: boolean } {
   if (maxWidth <= 0) return { rows: [""], truncated: false };
   if (measureVisibleWidth(lineAnsi) <= maxWidth) return { rows: [lineAnsi], truncated: false };
   const plain = fallbackPlain ?? stripAnsi(lineAnsi);
   const charBudget = Math.max(32, (maxRows + 1) * maxWidth * 2);
   const clipped = plain.length > charBudget;
   const slice = clipped ? (fromEnd ? plain.slice(plain.length - charBudget) : plain.slice(0, charBudget)) : plain;
-  const wrapped = wrapPlainLineToWidth(slice, maxWidth);
-  if (wrapped.length > maxRows) {
-    return { rows: fromEnd ? wrapped.slice(wrapped.length - maxRows) : wrapped.slice(0, maxRows), truncated: true };
-  }
+  const rawWrapped = wrapPlainLineToWidth(slice, maxWidth);
+  const wrapped = restyleRow ? rawWrapped.map(restyleRow) : rawWrapped;
+  if (wrapped.length > maxRows) return { rows: fromEnd ? wrapped.slice(wrapped.length - maxRows) : wrapped.slice(0, maxRows), truncated: true };
   return { rows: wrapped, truncated: clipped };
 }
 
@@ -372,11 +365,15 @@ function trimTrailingBlankLines(lines: string[]): string[] {
   return lines.slice(0, end);
 }
 
+function resolveDiffLineColor(rawLine: string): string {
+  if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) return "toolDiffAdded";
+  if (rawLine.startsWith("-") && !rawLine.startsWith("---")) return "toolDiffRemoved";
+  if (rawLine.startsWith("@@") || rawLine.startsWith("---") || rawLine.startsWith("+++")) return "accent";
+  return "toolDiffContext";
+}
+
 function styleDiffLine(rawLine: string, theme: CodeBlockTheme): string {
-  if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) return theme.fg("toolDiffAdded", rawLine);
-  if (rawLine.startsWith("-") && !rawLine.startsWith("---")) return theme.fg("toolDiffRemoved", rawLine);
-  if (rawLine.startsWith("@@") || rawLine.startsWith("---") || rawLine.startsWith("+++")) return theme.fg("accent", rawLine);
-  return theme.fg("toolDiffContext", rawLine);
+  return theme.fg(resolveDiffLineColor(rawLine), rawLine);
 }
 
 function looksLikeJsonPayload(text: string): boolean {
@@ -402,7 +399,7 @@ function buildResultLines(input: ToolCardResultInput, cap: number, innerWidth: n
   if (input.toolName === "edit" && !input.isError && typeof details.diff === "string" && details.diff.length > 0) {
     const copyDiff = sanitizeCopyText(details.diff);
     const plainLines = trimTrailingBlankLines(copyDiff.replace(/\t/g, "  ").split("\n"));
-    return { sectionTitle: "diff", rawText: copyDiff, styleLine: (i) => styleDiffLine(plainLines[i]!, theme), plainLines, headTail: false };
+    return { sectionTitle: "diff", rawText: copyDiff, styleLine: (i) => styleDiffLine(plainLines[i]!, theme), styleRow: (i) => { const c = resolveDiffLineColor(plainLines[i]!); return (row) => theme.fg(c, row); }, plainLines, headTail: false };
   }
 
   const rawText = extractJoinedToolText(input.result.content, details, input.toolName, input.isPartial);
@@ -411,7 +408,8 @@ function buildResultLines(input: ToolCardResultInput, cap: number, innerWidth: n
     return { sectionTitle: input.isError ? "error" : "output", rawText: "", styleLine: () => "", plainLines: [], headTail: false };
   }
   if (input.isError) {
-    return { sectionTitle: "error", rawText, styleLine: (i) => theme.fg("error", plainLines[i]!), plainLines, headTail: isShellTool(input.toolName) };
+    const restyleError = (row: string) => theme.fg("error", row);
+    return { sectionTitle: "error", rawText, styleLine: (i) => restyleError(plainLines[i]!), styleRow: () => restyleError, plainLines, headTail: isShellTool(input.toolName) };
   }
   if (input.toolName === "read") {
     const rawPath = readStr(asRecord(input.args), "file_path", "path");
@@ -424,7 +422,8 @@ function buildResultLines(input: ToolCardResultInput, cap: number, innerWidth: n
     const styled = styleSampleLines(plainLines, "json", cap, innerWidth, "toolOutput", theme);
     return { sectionTitle, rawText, styleLine: (i) => styled[i] ?? plainLines[i]!, plainLines, headTail: false };
   }
-  return { sectionTitle, rawText, styleLine: (i) => theme.fg("toolOutput", plainLines[i]!), plainLines, headTail: isShellTool(input.toolName) };
+  const restyleOutput = (row: string) => theme.fg("toolOutput", row);
+  return { sectionTitle, rawText, styleLine: (i) => restyleOutput(plainLines[i]!), styleRow: () => restyleOutput, plainLines, headTail: isShellTool(input.toolName) };
 }
 
 function collectTruncationWarnings(details: Record<string, unknown>): string[] {
@@ -449,13 +448,14 @@ function clipVisualHead(
   plainLines: readonly string[],
   cap: number,
   innerWidth: number,
+  styleRow?: (index: number) => (row: string) => string,
 ): { rows: string[]; clipped: boolean; hiddenLogical: number } {
   const rows: string[] = [];
   const total = plainLines.length;
   for (let i = 0; i < total; i += 1) {
     const remaining = cap - rows.length;
     if (remaining <= 0) return { rows, clipped: true, hiddenLogical: total - i };
-    const { rows: wrapped, truncated } = wrapStyledLineBounded(styleLine(i), innerWidth, plainLines[i], remaining);
+    const { rows: wrapped, truncated } = wrapStyledLineBounded(styleLine(i), innerWidth, plainLines[i], remaining, false, styleRow?.(i));
     rows.push(...wrapped);
     if (truncated) return { rows, clipped: true, hiddenLogical: total - i - 1 };
   }
@@ -467,12 +467,13 @@ function clipVisualTail(
   plainLines: readonly string[],
   cap: number,
   innerWidth: number,
+  styleRow?: (index: number) => (row: string) => string,
 ): { rows: string[]; usedLogical: number } {
   const reversed: string[] = [];
   let usedLogical = 0;
   for (let i = plainLines.length - 1; i >= 0 && reversed.length < cap; i -= 1) {
     const remaining = cap - reversed.length;
-    const { rows: wrapped } = wrapStyledLineBounded(styleLine(i), innerWidth, plainLines[i], remaining, true);
+    const { rows: wrapped } = wrapStyledLineBounded(styleLine(i), innerWidth, plainLines[i], remaining, true, styleRow?.(i));
     usedLogical += 1;
     for (let j = wrapped.length - 1; j >= 0 && reversed.length < cap; j -= 1) reversed.push(wrapped[j]!);
   }
@@ -493,7 +494,7 @@ function applyGradedPreview(
   options: { cap: number; canExpandMore: boolean; innerWidth: number; expandHint?: string; theme: CodeBlockTheme },
 ): string[] {
   const { cap, canExpandMore, innerWidth, expandHint, theme } = options;
-  const full = clipVisualHead(built.styleLine, built.plainLines, cap, innerWidth);
+  const full = clipVisualHead(built.styleLine, built.plainLines, cap, innerWidth, built.styleRow);
   if (!full.clipped) return full.rows;
 
   const cue = !canExpandMore
@@ -504,8 +505,8 @@ function applyGradedPreview(
   if (built.headTail && cap >= 4) {
     const headCap = Math.max(1, Math.floor((cap * 3) / 8));
     const tailCap = Math.max(1, cap - headCap);
-    const head = clipVisualHead(built.styleLine, built.plainLines, headCap, innerWidth);
-    const tail = clipVisualTail(built.styleLine, built.plainLines, tailCap, innerWidth);
+    const head = clipVisualHead(built.styleLine, built.plainLines, headCap, innerWidth, built.styleRow);
+    const tail = clipVisualTail(built.styleLine, built.plainLines, tailCap, innerWidth, built.styleRow);
     const omitted = Math.max(0, head.hiddenLogical - tail.usedLogical);
     const label = omitted > 0 ? `${omitted} lines hidden` : "output clipped";
     return [...head.rows, theme.fg("dim", `… ${label}${cue} …`), ...tail.rows];

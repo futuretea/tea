@@ -219,4 +219,63 @@ describe("advisor context packing & secret hygiene", () => {
     expect(prompt).not.toContain("\u001b[");
     expect(packed.packedChars).toBeLessThanOrEqual(4_800);
   });
+
+  it("extracts codemode nestedCalls, preserves literal <skill> tags in user questions, and unwraps leading skill blocks", () => {
+    const entries: AdvisorContextEntryLike[] = [
+      {
+        id: "u-skill",
+        type: "message",
+        message: {
+          role: "user",
+          content: '<skill name="review-code" location="/tmp/SKILL.md">\nBODY_SHOULD_BE_STRIPPED\nWith inner </skill> mention inside body\n</skill>\n\nAudit <skill> parser edge case',
+        },
+      },
+      {
+        id: "a-cm",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "tc-cm", name: "codemode", arguments: { code: "runBatch()" } },
+          ],
+        },
+      },
+      {
+        id: "tr-cm",
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "tc-cm",
+          toolName: "codemode",
+          isError: true,
+          nestedCalls: {
+            calls: [
+              { id: "nc-1", name: "read", arguments: { path: "src/nested-alpha.ts" }, status: "done" },
+              { id: "nc-2", name: "edit", arguments: { path: "src/nested-beta.ts" }, status: "error", error: "patch mismatch" },
+            ],
+          },
+          content: "TypeError in edit",
+        },
+      },
+    ];
+
+    const packed = packAdvisorContext({
+      entries,
+      request: {
+        question: "Why does <skill> parsing fail on nested <skill> examples?",
+        relevantContext: "Sample: <skill name=\"x\">demo</skill>",
+      },
+      maxContextChars: 12_000,
+    });
+    const prompt = buildAdvisorUserPrompt(packed);
+
+    expect(prompt).not.toContain("BODY_SHOULD_BE_STRIPPED");
+    expect(prompt).not.toContain("With inner </skill> mention inside body");
+    expect(prompt).toContain("Audit <skill> parser edge case");
+    expect(prompt).toContain("Why does <skill> parsing fail on nested <skill> examples?");
+    expect(prompt).toContain("Sample: <skill name=\"x\">demo</skill>");
+    expect(prompt).toContain('ToolCall read(path="src/nested-alpha.ts")');
+    expect(prompt).toContain('ToolCall edit(path="src/nested-beta.ts")');
+    expect(prompt).toContain("ToolError[edit]:\npatch mismatch");
+  });
 });

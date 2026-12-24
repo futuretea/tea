@@ -352,7 +352,18 @@ async function handleAdvisorModelArg(
 
   const canonicalRef = `${resolved.model.provider}/${resolved.model.id}`;
   const state = resolveEffectiveAdvisorState(ctx, env);
-  const supportsReasoning = resolveSubagentModelEfforts(resolved.model).length > 1;
+  const supportedEfforts = resolveSubagentModelEfforts(resolved.model);
+  const supportsReasoning = supportedEfforts.length > 1;
+  if (effortArg && !supportsReasoning) {
+    safeNotify(ctx, `Model ${sanitizeTerminalInlineText(canonicalRef)} does not support reasoning effort; ignoring "${effortArg}".`, "warning");
+  } else if (effortArg && !supportedEfforts.includes(effortArg as SubagentEffort)) {
+    safeNotify(
+      ctx,
+      `Effort "${effortArg}" is not supported by ${sanitizeTerminalInlineText(canonicalRef)} (supported: ${supportedEfforts.join(", ")}).`,
+      "warning",
+    );
+    return;
+  }
   const effortPatch: SubagentEffort | null | undefined = supportsReasoning
     ? (effortArg as SubagentEffort | undefined)
     : null;

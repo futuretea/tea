@@ -54,6 +54,7 @@ interface BgLogWrapCache {
   readonly theme: FooterThemeAdapter;
   readonly sourceLines: readonly string[];
   readonly wrapped: string[];
+  readonly lineWraps: Map<string, string[]>;
 }
 
 function sameStringList(a: readonly string[], b: readonly string[]): boolean {
@@ -63,6 +64,44 @@ function sameStringList(a: readonly string[], b: readonly string[]): boolean {
     if (a[i] !== b[i]) return false;
   }
   return true;
+}
+
+function wrapLogLinesIncremental(
+  logLines: readonly string[],
+  bodyWidth: number,
+  theme: FooterThemeAdapter,
+  prevLineWraps: ReadonlyMap<string, string[]> | null,
+): { wrapped: string[]; lineWraps: Map<string, string[]> } {
+  const lineWraps = new Map<string, string[]>();
+  const wrapped: string[] = [];
+  for (const line of logLines) {
+    if (!line) {
+      wrapped.push("");
+      continue;
+    }
+    const rows = prevLineWraps?.get(line) ?? lineWraps.get(line) ?? wrapTextWithAnsi(theme.fg("text", line), bodyWidth);
+    lineWraps.set(line, rows);
+    wrapped.push(...rows);
+  }
+  return { wrapped, lineWraps };
+}
+
+function isLogWrapCacheHit(
+  cached: BgLogWrapCache,
+  task: BgTaskRecord,
+  isRunning: boolean,
+  bodyWidth: number,
+  theme: FooterThemeAdapter,
+  logLines: readonly string[],
+): boolean {
+  return (
+    cached.taskId === task.id &&
+    cached.droppedLines === task.droppedLines &&
+    cached.isRunning === isRunning &&
+    cached.bodyWidth === bodyWidth &&
+    cached.theme === theme &&
+    sameStringList(cached.sourceLines, logLines)
+  );
 }
 
 export class BgTasksPanelState {
@@ -157,27 +196,24 @@ export class BgTasksPanelState {
   ): string[] {
     const isRunning = task.status === "running";
     const cached = this.logWrapCache;
-    if (
-      cached &&
-      cached.taskId === task.id &&
-      cached.droppedLines === task.droppedLines &&
-      cached.isRunning === isRunning &&
-      cached.bodyWidth === bodyWidth &&
-      cached.theme === theme &&
-      sameStringList(cached.sourceLines, logLines)
-    ) {
+    if (cached && isLogWrapCacheHit(cached, task, isRunning, bodyWidth, theme, logLines)) {
       return cached.wrapped;
     }
+    const prevLineWraps =
+      cached && cached.taskId === task.id && cached.bodyWidth === bodyWidth && cached.theme === theme
+        ? cached.lineWraps
+        : null;
     const wrapped: string[] = [];
     if (task.droppedLines > 0) {
       wrapped.push(theme.fg("dim", `… ${task.droppedLines} earlier line(s) trimmed from ring buffer`));
     }
+    let lineWraps = new Map<string, string[]>();
     if (logLines.length === 0) {
       wrapped.push(theme.fg("dim", isRunning ? "(waiting for output…)" : "(no output captured)"));
     } else {
-      for (const line of logLines) {
-        wrapped.push(...(line ? wrapTextWithAnsi(theme.fg("text", line), bodyWidth) : [""]));
-      }
+      const inc = wrapLogLinesIncremental(logLines, bodyWidth, theme, prevLineWraps);
+      wrapped.push(...inc.wrapped);
+      lineWraps = inc.lineWraps;
     }
     this.logWrapCache = {
       taskId: task.id,
@@ -187,6 +223,7 @@ export class BgTasksPanelState {
       theme,
       sourceLines: [...logLines],
       wrapped,
+      lineWraps,
     };
     return wrapped;
   }
@@ -387,10 +424,14 @@ function renderListView(
     const right = theme.fg("dim", formatTaskMeta(task, nowMs));
     const statusBadge = `${theme.fg(st.color, st.glyph)} ${theme.fg(st.color, st.label.padEnd(BG_STATUS_BADGE_WIDTH))}`;
     const leftPrefix = ` ${cursor} ${theme.fg(focused ? "accent" : "dim", num)} ${statusBadge} ${idStyled}  `;
-    const labelBudget = Math.max(10, width - measureVisibleWidth(leftPrefix) - measureVisibleWidth(right) - 2);
+    const prefixW = measureVisibleWidth(leftPrefix);
+    const rightW = measureVisibleWidth(right);
+    const showRight = width - prefixW - rightW - 2 >= 10;
+    const labelBudget = Math.max(4, showRight ? width - prefixW - rightW - 2 : width - prefixW - 1);
     const label = truncateAnsiToWidth(task.label, labelBudget, "…");
+    const leftText = `${leftPrefix}${theme.fg(focused ? "text" : "muted", label)}`;
     taskRowMap.set(lines.length, i);
-    lines.push(clamp(alignRow(`${leftPrefix}${theme.fg(focused ? "text" : "muted", label)}`, right, width), width));
+    lines.push(clamp(showRight ? alignRow(leftText, right, width) : leftText, width));
   }
   if (end < snap.tasks.length) lines.push(clamp(`  ${theme.fg("dim", `… ${snap.tasks.length - end} below`)}`, width));
   options?.onHitMap?.({ taskRowMap });

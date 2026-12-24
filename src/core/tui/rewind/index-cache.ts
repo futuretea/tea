@@ -1,9 +1,12 @@
+import { spawn } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, lstatSync, readFileSync, renameSync, unlinkSync, utimesSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { atomicWriteTextFile } from "../../fs-atomic.js";
 import { canonicalizePathBestEffort } from "../../protected-paths.js";
 
 const SHADOW_INDEX_CACHE_NAME = "index.cache";
+const SHADOW_GC_STAMP_NAME = "gc.stamp";
+const SHADOW_GC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Per-snapshot path canonicalizer that caches directory realpaths while checking
@@ -192,5 +195,40 @@ export async function stageAndWriteTreeWithIndexCache(
   } catch {
     tryUnlinkQuietly(resolveShadowIndexCachePath(params.shadowDir));
     return runCold();
+  }
+}
+
+/**
+ * Rate-limited (24h) best-effort background GC for shadow rewind bare repos.
+ * Plumbing commands (`update-index` / `write-tree`) never trigger Git auto-GC,
+ * so scheduling `gc --auto --prune=14.days.ago` prevents unbounded disk growth
+ * while preserving recent session checkpoint trees.
+ */
+export function maybeScheduleShadowRepoGc(shadowDir: string, env: NodeJS.ProcessEnv): void {
+  const stampPath = join(shadowDir, SHADOW_GC_STAMP_NAME);
+  const now = Date.now();
+  try {
+    const st = lstatSync(stampPath);
+    if (st.isSymbolicLink()) return;
+    if (st.isFile() && now - st.mtimeMs < SHADOW_GC_INTERVAL_MS) return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") return;
+  }
+  try {
+    atomicWriteTextFile(stampPath, `${now}\n`, { dirMode: 0o700, mode: 0o600 });
+  } catch {
+    return;
+  }
+  try {
+    const child = spawn("git", ["--git-dir", shadowDir, "gc", "--auto", "--prune=14.days.ago"], {
+      env,
+      shell: false,
+      stdio: "ignore",
+      detached: true,
+    });
+    child.on("error", () => {});
+    child.unref();
+  } catch (err) {
+    void err;
   }
 }

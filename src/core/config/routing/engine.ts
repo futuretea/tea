@@ -28,7 +28,7 @@ export interface EvaluateRouteDecisionInput {
   previous?: { modelRef: string; thinkingLevel?: SubagentEffort };
   failed?: { modelRef: string; thinkingLevel?: SubagentEffort; stopReason?: string; errorMessage?: string };
   branchState?: TeaRouteBranchState; planPhase?: string; invokedSkills?: readonly string[];
-  now?: number; callClassifier?: (input: ClassifierCallInput) => Promise<ClassifierCallResult>;
+  now?: number; callClassifier?: (input: ClassifierCallInput) => Promise<ClassifierCallResult>; signal?: AbortSignal;
 }
 export interface EvaluateRouteDecisionResult {
   tier: RouteTierName; fallbackIndex?: number; modelRef: string; thinkingLevel: SubagentEffort;
@@ -294,10 +294,11 @@ function evaluateContinuationDecision(input: EvaluateRouteDecisionInput, now: nu
 function findContextPrimarySignal(input: EvaluateRouteDecisionInput, latestUser: RouteMessageLike | undefined): string | null {
   if (input.planPhase === "planning" || input.planPhase === "reviewing") return `plan phase ${input.planPhase}`;
   const rawLatest = latestUser ? extractRawText(latestUser.content) : "";
-  const skills = new Set([
-    ...(input.invokedSkills ?? []).map((s) => s.toLowerCase()),
-    ...extractInvokedSkillsFromBranch(input.branchEntries ?? [], rawLatest).map((s) => s.toLowerCase()),
-  ]);
+  const skillList =
+    input.invokedSkills !== undefined
+      ? input.invokedSkills
+      : extractInvokedSkillsFromBranch(input.branchEntries ?? [], rawLatest);
+  const skills = new Set(skillList.map((s) => s.toLowerCase()));
   const hitSkill = input.route.primarySkills.find((s) => skills.has(s.toLowerCase()));
   if (hitSkill) return `primarySkill "${hitSkill}"`;
   if (!latestUser) return "missing user prompt";
@@ -334,10 +335,12 @@ async function tryClassifierDecision(input: EvaluateRouteDecisionInput): Promise
   if (!input.route.classifier || !input.callClassifier) return { fallbackNote: "" };
   try {
     const res = await input.callClassifier(buildClassifierInput(input.branchEntries ?? [], input.messages));
+    if (input.signal?.aborted) throw input.signal.reason ?? new Error("Route request aborted.");
     if (!res.ok) return { fallbackNote: `classifier fallback (${sanitizeReason(res.error)})` };
     const parsed = parseClassifierResponse(res.rawText);
     return parsed.ok ? { tier: parsed.tier, reason: parsed.reason } : { fallbackNote: `classifier fallback (${parsed.error})` };
   } catch (err) {
+    if (input.signal?.aborted) throw err;
     return { fallbackNote: `classifier fallback (${sanitizeReason(err instanceof Error ? err.message : String(err))})` };
   }
 }

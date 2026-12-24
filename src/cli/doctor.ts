@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { accessSync, constants as fsConstants, existsSync, statSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { resolveMountedAgents, resolveSubagentModel } from "../core/agent-cards.js";
 import {
@@ -41,7 +41,7 @@ import {
   parseDoctorArgs,
 } from "./doctor-format.js";
 import { hasConfiguredAuthFile } from "./init.js";
-import { resolvePiExecutable } from "./pi-runner.js";
+import { readBundledPiVersion, resolvePiExecutable } from "./pi-runner.js";
 import { installHerdrPiIntegration } from "./herdr-integration.js";
 
 export type {
@@ -67,17 +67,40 @@ function isVersionAtLeast(raw: string, min: [number, number, number]): boolean {
   return true;
 }
 
+function isExecutableFile(filePath: string): boolean {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    if (process.platform === "win32") return true;
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolvePathLookupExtensions(bin: string, env: NodeJS.ProcessEnv): string[] {
+  if (process.platform !== "win32") return [""];
+  const exts = (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean);
+  return exts.some((ext) => bin.toLowerCase().endsWith(ext.toLowerCase())) ? [""] : exts;
+}
+
 function probeBinaryOnPath(bin: string, cwd: string, env: NodeJS.ProcessEnv): boolean {
   if (!bin) return false;
   if (bin.includes("/") || bin.includes("\\")) {
     return existsSync(bin) || existsSync(join(cwd, bin));
   }
-  const probe = spawnSync(process.platform === "win32" ? "where" : "which", [bin], {
-    env,
-    shell: false,
-    encoding: "utf8",
-  });
-  return probe.status === 0;
+  const pathEnv = env.PATH ?? env.Path ?? "";
+  if (!pathEnv) return false;
+  const candidates = resolvePathLookupExtensions(bin, env);
+  for (const rawDir of pathEnv.split(delimiter)) {
+    const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
+    if (!dir) continue;
+    for (const ext of candidates) {
+      if (isExecutableFile(join(dir, `${bin}${ext}`))) return true;
+    }
+  }
+  return false;
 }
 
 function buildGateReports(
@@ -275,6 +298,17 @@ async function checkConfiguredModels(
 
 function probePiRuntime(teaHome: string, cwd: string, env: NodeJS.ProcessEnv): DoctorReport["pi"] {
   const piExec = resolvePiExecutable(env);
+  if (piExec.source === "bundled" && existsSync(piExec.displayPath)) {
+    const bundledVersion = readBundledPiVersion();
+    if (bundledVersion) {
+      return {
+        source: piExec.source,
+        path: piExec.displayPath,
+        version: bundledVersion,
+        ok: isVersionAtLeast(bundledVersion, [1, 9, 0]),
+      };
+    }
+  }
   const piProbe = spawnSync(piExec.command, [...piExec.prefixArgs, "--version"], {
     cwd,
     env: { ...env, PI_CODING_AGENT_DIR: teaHome },

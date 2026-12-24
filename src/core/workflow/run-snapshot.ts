@@ -384,8 +384,13 @@ function isRealDir(dirPath: string): boolean {
   }
 }
 
-function collectRunFileCandidates(runsRoot: string): Array<{ filePath: string; mtimeMs: number }> {
-  const candidates: Array<{ filePath: string; mtimeMs: number }> = [];
+export interface WorkflowRunDiscoveryCacheEntry {
+  readonly statKey: string;
+  readonly snapshot: WorkflowRunSnapshot | null;
+}
+
+function collectRunFileCandidates(runsRoot: string): Array<{ filePath: string; mtimeMs: number; statKey: string }> {
+  const candidates: Array<{ filePath: string; mtimeMs: number; statKey: string }> = [];
   let wfDirs: string[];
   try {
     wfDirs = readdirSync(runsRoot);
@@ -410,7 +415,7 @@ function collectRunFileCandidates(runsRoot: string): Array<{ filePath: string; m
       try {
         const st = lstatSync(filePath);
         if (st.isFile() && !st.isSymbolicLink()) {
-          candidates.push({ filePath, mtimeMs: st.mtimeMs });
+          candidates.push({ filePath, mtimeMs: st.mtimeMs, statKey: `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}` });
         }
       } catch (err) {
         void err;
@@ -420,25 +425,34 @@ function collectRunFileCandidates(runsRoot: string): Array<{ filePath: string; m
   return candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
+function readSnapshotCached(
+  filePath: string, statKey: string, root: string, cache?: Map<string, WorkflowRunDiscoveryCacheEntry>,
+): WorkflowRunSnapshot | null {
+  const hit = cache?.get(filePath);
+  if (hit && hit.statKey === statKey) return hit.snapshot;
+  const snap = readWorkflowRunSnapshot(filePath, { rootBoundary: root });
+  cache?.set(filePath, { statKey, snapshot: snap });
+  return snap;
+}
+
 export function discoverActiveWorkflowRuns(
-  cwd: string,
-  options?: { maxRuns?: number; includeBlocked?: boolean },
+  cwd: string, options?: { maxRuns?: number; includeBlocked?: boolean; cache?: Map<string, WorkflowRunDiscoveryCacheEntry> },
 ): WorkflowRunSnapshot[] {
   const root = resolve(cwd);
   const dotDir = join(root, ".tea-workflow");
   const runsRoot = join(dotDir, "runs");
-  if (!isRealDir(dotDir) || !isRealDir(runsRoot)) return [];
-
-  const maxReads = Math.min(options?.maxRuns ?? MAX_DISCOVERY_CANDIDATES, MAX_DISCOVERY_CANDIDATES);
-  const candidates = collectRunFileCandidates(runsRoot).slice(0, maxReads);
+  const cache = options?.cache;
+  if (!isRealDir(dotDir) || !isRealDir(runsRoot)) { cache?.clear(); return []; }
+  const candidates = collectRunFileCandidates(runsRoot).slice(0, Math.min(options?.maxRuns ?? MAX_DISCOVERY_CANDIDATES, MAX_DISCOVERY_CANDIDATES));
   const includeBlocked = Boolean(options?.includeBlocked);
+  const seenPaths = cache ? new Set<string>() : undefined;
   const active: WorkflowRunSnapshot[] = [];
-  for (const { filePath } of candidates) {
-    const snap = readWorkflowRunSnapshot(filePath, { rootBoundary: root });
-    if (snap && (snap.status === "active" || (includeBlocked && snap.status === "blocked"))) {
-      active.push(snap);
-    }
+  for (const { filePath, statKey } of candidates) {
+    seenPaths?.add(filePath);
+    const snap = readSnapshotCached(filePath, statKey, root, cache);
+    if (snap && (snap.status === "active" || (includeBlocked && snap.status === "blocked"))) active.push(snap);
   }
+  if (cache && seenPaths) for (const key of cache.keys()) if (!seenPaths.has(key)) cache.delete(key);
   return active.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 

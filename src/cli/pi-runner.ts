@@ -4,7 +4,6 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import { resolveEffectiveConfig, resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
 import {
   type BundledExtensionsConfig,
@@ -15,6 +14,42 @@ import { withBundledToolsPath } from "../core/config/bundled-tools.js";
 import { resolveBundledThemePaths, resolveBundledThemesDir } from "../core/config/bundled-themes.js";
 
 const requireFromHere = createRequire(import.meta.url);
+let cachedBundledPiPackageDir: string | undefined;
+
+function resolveBundledPiPackageDir(): string {
+  if (cachedBundledPiPackageDir) return cachedBundledPiPackageDir;
+  const entryPath = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+  let dir = dirname(entryPath);
+  while (true) {
+    const pkgPath = join(dir, "package.json");
+    if (existsSync(pkgPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown };
+        if (parsed.name === "@earendil-works/pi-coding-agent") {
+          cachedBundledPiPackageDir = dir;
+          return dir;
+        }
+      } catch (err) {
+        void err;
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  throw new Error("Unable to locate bundled @earendil-works/pi-coding-agent package directory");
+}
+
+export function readBundledPiVersion(): string | null {
+  try {
+    const parsed = JSON.parse(readFileSync(join(resolveBundledPiPackageDir(), "package.json"), "utf8")) as {
+      version?: unknown;
+    };
+    return typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : null;
+  } catch {
+    return null;
+  }
+}
 
 export const PI_BUILTIN_SUBCOMMANDS = new Set<string>([
   "auth",
@@ -67,7 +102,7 @@ export function resolvePiExecutable(env: NodeJS.ProcessEnv = process.env): Resol
       displayPath: override,
     };
   }
-  const cliJsPath = join(getPackageDir(), "dist", "bundle", "cli.js");
+  const cliJsPath = join(resolveBundledPiPackageDir(), "dist", "bundle", "cli.js");
   return {
     command: process.execPath,
     prefixArgs: [cliJsPath],
@@ -197,7 +232,9 @@ export async function runPiPassthrough(
 
   const piExec = resolvePiExecutable(env);
   const injectExt = shouldInjectBuiltinExtension(userArgs);
-  const bundled = injectExt ? resolveEffectiveConfig(teaHome, cwd, env).effective.bundledExtensions : undefined;
+  const bundled = injectExt
+    ? (syncResult.bundledExtensions ?? resolveEffectiveConfig(teaHome, cwd, env).effective.bundledExtensions)
+    : undefined;
   const extArgs = injectExt ? resolveBuiltinExtensionEntries(bundled).flatMap((entry) => ["-e", entry]) : [];
   const themeArgs = resolveBundledThemeArgs(injectExt, userArgs);
   const finalArgs = [...piExec.prefixArgs, ...extArgs, ...themeArgs, ...userArgs];

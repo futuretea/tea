@@ -2,6 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { GuardrailsConfig } from "../../core/config-schema.js";
 import { FileReadLedger } from "../../core/guard/read-ledger.js";
 import { RunawayLoopGuard } from "../../core/guard/runaway-guard.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 
 export interface OptionalGuardsState {
@@ -37,10 +38,11 @@ export function evaluateOptionalPreWriteGuard(
   const check = state.readLedger.checkBeforeWrite(targetPath, ctx.cwd);
   if (check.status === "ok") return undefined;
 
+  const safePath = sanitizeTerminalInlineText(targetPath);
   const detail =
     check.status === "unread"
-      ? `File "${targetPath}" has not been read in this session yet.`
-      : `File "${targetPath}" changed on disk since it was last read in this session.`;
+      ? `File "${safePath}" has not been read in this session yet.`
+      : `File "${safePath}" changed on disk since it was last read in this session.`;
   if (mode === "block") {
     return {
       block: true,

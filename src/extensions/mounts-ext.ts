@@ -39,6 +39,15 @@ interface MountsRuntimeState {
   cachedDisabledNativeNames: Set<string>;
   cachedYieldedBundledNames: Set<string>;
   cachedNativeSkillTiers: Map<string, "always" | "manual" | "disabled">;
+  cachedRealPaths: Map<string, string>;
+}
+
+function normalizePathCached(filePath: string, cache: Map<string, string>): string {
+  const hit = cache.get(filePath);
+  if (hit !== undefined) return hit;
+  const resolved = normalizePathSafe(filePath);
+  cache.set(filePath, resolved);
+  return resolved;
 }
 
 function buildMountedByPathIndex(mounts: ResolvedMounts): Map<string, "always" | "manual" | "disabled"> {
@@ -59,6 +68,7 @@ function refreshMountsState(
   const mounts = resolveExternalMounts(effective.mounts, cwd);
   state.cachedDisabledNativeNames = new Set<string>();
   state.cachedNativeSkillTiers = new Map<string, "always" | "manual" | "disabled">();
+  state.cachedRealPaths = new Map<string, string>();
   if (state.lastCwd !== cwd) state.cachedYieldedBundledNames = new Set<string>();
   state.lastCwd = cwd;
   state.cachedEffective = effective;
@@ -86,11 +96,12 @@ function applyMountsToSystemPrompt(
   canonicalRuleKeys: readonly string[],
   cachedDisabledNativeNames: Set<string>,
   cachedNativeSkillTiers: Map<string, "always" | "manual" | "disabled">,
+  cachedRealPaths: Map<string, string>,
 ): void {
-  const existingContextPaths = new Set(opts.contextFiles.map((f) => normalizePathSafe(f.path)));
+  const existingContextPaths = new Set(opts.contextFiles.map((f) => normalizePathCached(f.path, cachedRealPaths)));
   for (let i = 0; i < mounts.rules.length; i += 1) {
     const rule = mounts.rules[i]!;
-    const key = canonicalRuleKeys[i] ?? normalizePathSafe(rule.path);
+    const key = canonicalRuleKeys[i] ?? normalizePathCached(rule.path, cachedRealPaths);
     if (!existingContextPaths.has(key)) {
       existingContextPaths.add(key);
       opts.contextFiles.push({ path: rule.path, content: rule.content });
@@ -100,7 +111,7 @@ function applyMountsToSystemPrompt(
   const nextSkills: typeof opts.skills = [];
   const seenSkillPaths = new Set<string>();
   for (const skill of opts.skills) {
-    const canonical = normalizePathSafe(skill.filePath);
+    const canonical = normalizePathCached(skill.filePath, cachedRealPaths);
     if (seenSkillPaths.has(canonical)) continue;
     seenSkillPaths.add(canonical);
 
@@ -186,6 +197,10 @@ function handleSkillInputGuard(
         }
       : refreshMountsState(state, ctx.cwd, env);
 
+  if (!snapshot.tierRules.some((r) => r.tier === "disabled") && snapshot.mounts.skills.disabled.length === 0) {
+    return { action: "continue" };
+  }
+
   for (const skillName of skillNames) {
     if (isSingleSkillDisabled(pi, skillName, ctx, state, snapshot, env)) {
       ctx.ui.notify(`Skill '/skill:${skillName}' is disabled by tea mounts.skillTiers policy.`, "warning");
@@ -207,6 +222,7 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
     cachedDisabledNativeNames: new Set<string>(),
     cachedYieldedBundledNames: new Set<string>(),
     cachedNativeSkillTiers: new Map<string, "always" | "manual" | "disabled">(),
+    cachedRealPaths: new Map<string, string>(),
   };
 
   pi.on("session_start", (_event, ctx) => {
@@ -260,6 +276,7 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
       state.cachedCanonicalRuleKeys,
       state.cachedDisabledNativeNames,
       state.cachedNativeSkillTiers,
+      state.cachedRealPaths,
     );
   });
 

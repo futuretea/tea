@@ -867,4 +867,58 @@ describe("tech-blog tool code-block cards & thinking blockquote rendering", () =
     expect(expandedPlain).toContain("1.4s");
     expect(expandedPlain).toContain("--reporter=verbose");
   });
+
+  it("toggles multi-tool compact epoch cleanly via any member and preserves ANSI color on wrapped error/diff lines", () => {
+    const tracker = new ToolTimelineGroupTracker();
+    tracker.upsert({ id: "t1", toolName: "read", label: "a.ts", isPartial: false, isError: false, expanded: false });
+    tracker.upsert({ id: "t2", toolName: "read", label: "b.ts", isPartial: false, isError: false, expanded: false });
+    tracker.upsert({ id: "t3", toolName: "read", label: "c.ts", isPartial: false, isError: false, expanded: false });
+
+    // Expanding leader expands entire epoch; clicking non-leader collapses entire epoch cleanly
+    expect(tracker.toggleEpochManualExpand("t3")).toBe(true);
+    expect(tracker.isEpochExpanded("t1")).toBe(true);
+    expect(tracker.isEpochExpanded("t3")).toBe(true);
+    expect(tracker.toggleEpochManualExpand("t1")).toBe(false);
+    expect(tracker.isEpochExpanded("t1")).toBe(false);
+    expect(tracker.isEpochExpanded("t3")).toBe(false);
+
+    // Clicking a Ctrl+O-expanded card collapses it and stays collapsed when Pi re-upserts unchanged expanded:true
+    tracker.upsert({ id: "t1", toolName: "read", label: "a.ts", isPartial: false, isError: false, expanded: true });
+    tracker.upsert({ id: "t2", toolName: "read", label: "b.ts", isPartial: false, isError: false, expanded: true });
+    expect(tracker.isEpochExpanded("t1")).toBe(true);
+    expect(tracker.toggleEpochManualExpand("t1")).toBe(false);
+    expect(tracker.isEpochExpanded("t1")).toBe(false);
+    // Simulate Pi invalidate() -> updateDisplay() passing unchanged expanded:true
+    tracker.upsert({ id: "t1", toolName: "read", label: "a.ts", isPartial: false, isError: false, expanded: true });
+    expect(tracker.isEpochExpanded("t1")).toBe(false);
+    // Genuine global Ctrl+O transition (true -> false -> true) resynchronizes cleanly
+    tracker.upsert({ id: "t1", toolName: "read", label: "a.ts", isPartial: false, isError: false, expanded: false });
+    tracker.upsert({ id: "t2", toolName: "read", label: "b.ts", isPartial: false, isError: false, expanded: false });
+    expect(tracker.isEpochExpanded("t1")).toBe(false);
+    tracker.upsert({ id: "t1", toolName: "read", label: "a.ts", isPartial: false, isError: false, expanded: true });
+    expect(tracker.isEpochExpanded("t1")).toBe(true);
+
+    // Long wrapped error and edit-diff lines keep their semantic color on wrapped continuation rows
+    const longErr = "E".repeat(120);
+    const errCard = renderToolCodeBlockResult(
+      { toolName: "bash", args: { command: "false" }, result: { content: [{ type: "text", text: longErr }] }, isPartial: false, isError: true, expanded: false, copied: false },
+      44,
+      1,
+      ANSI_THEME,
+    );
+    const errContentRows = errCard.lines.filter((l) => stripAnsi(l).includes("EEEE"));
+    expect(errContentRows.length).toBeGreaterThanOrEqual(2);
+    for (const row of errContentRows) expect(row).toContain("\x1b[31m");
+
+    const longDiff = `+${"A".repeat(120)}`;
+    const diffCard = renderToolCodeBlockResult(
+      { toolName: "edit", args: { path: "a.ts" }, result: { content: [], details: { diff: longDiff } }, isPartial: false, isError: false, expanded: false, copied: false },
+      44,
+      1,
+      ANSI_THEME,
+    );
+    const diffContentRows = diffCard.lines.filter((l) => stripAnsi(l).includes("AAAA"));
+    expect(diffContentRows.length).toBeGreaterThanOrEqual(2);
+    for (const row of diffContentRows) expect(row).toContain("\x1b[32m");
+  });
 });

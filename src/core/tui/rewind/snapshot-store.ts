@@ -13,6 +13,7 @@ import { createProtectedPathFileMatcher, findProtectedPathHitForFile } from "../
 import { isVerifiedTwlRunStatePath } from "../../workflow/run-guard.js";
 import {
   createSnapshotPathCanonicalizer,
+  maybeScheduleShadowRepoGc,
   persistShadowIndexCache,
   stageAndWriteTreeWithIndexCache,
   syncShadowExcludeFile,
@@ -314,6 +315,7 @@ export async function captureRewindSnapshot(params: {
       throw new Error(`Invalid rewind tree hash: ${treeHash || "(empty)"}`);
     }
     persistShadowIndexCache(shadowDir, indexPath, safeFiles.length > 0, unchangedSeededMtimeMs);
+    maybeScheduleShadowRepoGc(shadowDir, buildGitEnv(env));
     return { treeHash, headCommit, repoRoot: params.repoRoot, capturedAt: Date.now() };
   } finally {
     cleanupTempIndex(indexPath);

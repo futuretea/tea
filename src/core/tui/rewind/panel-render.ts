@@ -81,7 +81,10 @@ function renderCheckpointListPhase(
   if (!snap.isGitRepo) {
     lines.push(clamp(`  ${theme.fg("muted", "Not a Git repository — conversation rewind only.")}`, width));
   } else if (snap.readonlyActive) {
-    lines.push(clamp(`  ${theme.fg("warning", "Read-only mode is ON — code restoration is disabled.")}`, width));
+    const notice = snap.readonlyReason === "plan"
+      ? "Plan read-only mode is active — code restoration is disabled."
+      : "Read-only mode is ON — code restoration is disabled.";
+    lines.push(clamp(`  ${theme.fg("warning", notice)}`, width));
   }
   lines.push("");
   const checkpointRowMap = new Map<number, number>();
@@ -156,6 +159,19 @@ function renderActionRow(
   return out;
 }
 
+const MAX_ACTION_PROMPT_LINES = 3;
+
+function formatBoundedActionPromptLines(candidate: RewindCandidate, width: number, theme: FooterThemeAdapter): string[] {
+  const headerPrefix = candidate.kind === "undo" ? "↩ " : candidate.turnNumber ? `#${candidate.turnNumber} ` : "";
+  const bodyWidth = Math.max(12, width - 4);
+  const wrapped = wrapTextWithAnsi(theme.bold(theme.fg("text", `${headerPrefix}${candidate.displayPrompt}`)), bodyWidth);
+  const bounded = wrapped.slice(0, MAX_ACTION_PROMPT_LINES);
+  if (wrapped.length > MAX_ACTION_PROMPT_LINES) {
+    bounded[MAX_ACTION_PROMPT_LINES - 1] = truncateAnsiToWidth(`${bounded[MAX_ACTION_PROMPT_LINES - 1] ?? ""}…`, bodyWidth, "…");
+  }
+  return bounded.map((line) => clamp(`  ${line}`, width));
+}
+
 function renderActionPhase(
   state: RewindPanelState,
   width: number,
@@ -166,17 +182,20 @@ function renderActionPhase(
   const candidate = snap.selectedCandidate;
   if (!candidate) return renderCheckpointListPhase(state, width, theme, options);
 
-  const lines: string[] = [renderPanelDivider("Rewind · Choose action", width, theme, "accent")];
-  const headerPrefix = candidate.kind === "undo" ? "↩ " : candidate.turnNumber ? `#${candidate.turnNumber} ` : "";
-  for (const wrapped of wrapTextWithAnsi(theme.bold(theme.fg("text", `${headerPrefix}${candidate.displayPrompt}`)), Math.max(12, width - 4))) {
-    lines.push(clamp(`  ${wrapped}`, width));
-  }
-  lines.push(clamp(`  ${formatDiffBadge(candidate, theme)}`, width));
+  const lines: string[] = [
+    renderPanelDivider("Rewind · Choose action", width, theme, "accent"),
+    ...formatBoundedActionPromptLines(candidate, width, theme),
+    clamp(`  ${formatDiffBadge(candidate, theme)}`, width),
+  ];
   if (candidate.headChanged) {
     lines.push(clamp(`  ${theme.fg("warning", "Note: Git HEAD changed since this turn; HEAD stays untouched (files restore as unstaged).")}`, width));
   }
   if (snap.readonlyActive && candidate.snapshot) {
-    lines.push(clamp(`  ${theme.fg("warning", "Read-only mode is ON — file restore is disabled.")}`, width));
+    const roMsg =
+      snap.readonlyReason === "plan"
+        ? "Plan read-only mode is active — file restore is disabled."
+        : "Read-only mode is ON — file restore is disabled.";
+    lines.push(clamp(`  ${theme.fg("warning", roMsg)}`, width));
   }
   lines.push("");
 

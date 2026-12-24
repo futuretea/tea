@@ -129,6 +129,12 @@ function waitForStreamResult(
   });
 }
 
+function throwIfRouteAborted(signal: AbortSignal | undefined): void {
+  if (!signal?.aborted) return;
+  const reason = signal.reason;
+  throw reason instanceof Error ? reason : new Error(typeof reason === "string" && reason ? reason : "Route request aborted.");
+}
+
 function createClassifierCaller(
   classifierModel: PhysicalModel,
   timeoutMs: number,
@@ -136,6 +142,7 @@ function createClassifierCaller(
   registry: ExtensionContext["modelRegistry"],
 ): (input: ClassifierCallInput) => Promise<ClassifierCallResult> {
   return async (input: ClassifierCallInput): Promise<ClassifierCallResult> => {
+    throwIfRouteAborted(requestSignal);
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const signal = requestSignal ? AbortSignal.any([requestSignal, timeoutSignal]) : timeoutSignal;
     try {
@@ -148,11 +155,13 @@ function createClassifierCaller(
         { maxRetries: 0, cacheRetention: "none", maxTokens: 64, signal },
       );
       const message = await waitForStreamResult(stream, signal);
+      throwIfRouteAborted(requestSignal);
       if (message.stopReason === "error" || message.stopReason === "aborted") {
         return { ok: false, error: sanitizeClassifierError(message.errorMessage || message.stopReason) };
       }
       return { ok: true, rawText: extractMessageText(message.content) };
     } catch (err) {
+      throwIfRouteAborted(requestSignal);
       const raw = err instanceof Error ? err.message : String(err);
       return { ok: false, error: sanitizeClassifierError(raw) };
     }
@@ -177,23 +186,44 @@ function extractRequestRefs(request: ModelRouteRequest<TeaRouteBranchState>) {
   return { previous, failed };
 }
 
+function collectRouteContextInputs(
+  route: RouteDefinitionConfig,
+  request: ModelRouteRequest<TeaRouteBranchState>,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+) {
+  const isUserReason = request.reason === "user";
+  const hasRequestState = isTeaRouteBranchState(request.state);
+  const needsBranchEntries = isUserReason || (request.reason !== "direct" && !hasRequestState);
+  const branchEntries = needsBranchEntries ? readBranchEntries(ctx) : [];
+  const requestMessages = request.messages as unknown as readonly RouteMessageLike[];
+  return {
+    isUserReason,
+    branchEntries,
+    requestMessages,
+    planPhase: isUserReason ? readPlanPhaseSafe(ctx, env) : "idle",
+    invokedSkills: isUserReason
+      ? extractInvokedSkillsFromBranch(branchEntries, extractLatestUserFallbackText(requestMessages))
+      : undefined,
+    branchState: hasRequestState
+      ? request.state
+      : readLatestRouteBranchState(branchEntries, VIRTUAL_ROUTE_PROVIDER, route.id),
+  };
+}
+
 async function executeRouteRequest(
   route: RouteDefinitionConfig,
   request: ModelRouteRequest<TeaRouteBranchState>,
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
 ): Promise<ModelRoute<TeaRouteBranchState>> {
+  throwIfRouteAborted(request.signal);
   const { classifierModel } = validateAllRouteTargets(route, ctx.modelRegistry);
-  const branchEntries = readBranchEntries(ctx);
-  const requestMessages = request.messages as unknown as readonly RouteMessageLike[];
-  const planPhase = readPlanPhaseSafe(ctx, env);
-  const invokedSkills = extractInvokedSkillsFromBranch(branchEntries, extractLatestUserFallbackText(requestMessages));
+  const { isUserReason, branchEntries, requestMessages, planPhase, invokedSkills, branchState } =
+    collectRouteContextInputs(route, request, ctx, env);
   const { previous, failed } = extractRequestRefs(request);
-  const branchState = isTeaRouteBranchState(request.state)
-    ? request.state
-    : readLatestRouteBranchState(branchEntries, VIRTUAL_ROUTE_PROVIDER, route.id);
   const callClassifier =
-    route.classifier && classifierModel
+    isUserReason && route.classifier && classifierModel
       ? createClassifierCaller(classifierModel, route.classifier.timeoutMs, request.signal, ctx.modelRegistry)
       : undefined;
 
@@ -206,9 +236,11 @@ async function executeRouteRequest(
     ...(failed ? { failed } : {}),
     ...(branchState ? { branchState } : {}),
     planPhase,
-    invokedSkills,
+    ...(invokedSkills ? { invokedSkills } : {}),
     ...(callClassifier ? { callClassifier } : {}),
+    ...(request.signal ? { signal: request.signal } : {}),
   });
+  throwIfRouteAborted(request.signal);
 
   const resolvedTarget = resolvePhysicalRouteModel(
     decision.modelRef,

@@ -2,22 +2,13 @@
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { VERSION as PI_BUNDLED_VERSION } from "@earendil-works/pi-coding-agent";
-import { resolveTeaHome } from "../core/config-layers.js";
-import { readInstalledTeaVersion } from "../core/config/auto-update.js";
-import { runBundledToolCommand } from "./bundled-tool.js";
-import { runDoctorCommand } from "./doctor.js";
-import { runInitCommand } from "./init.js";
-import { buildPiChildEnv, resolvePiExecutable, runPiPassthrough } from "./pi-runner.js";
-import { runTrustCommand } from "./trust.js";
-import { runUpdateCommand } from "./update.js";
 
 const TEA_MAIN_HELP = [
   "Usage: tea [command] [options]",
   "",
   "Tea CLI commands:",
   "  tea init [--import-pi-auth]             Initialize isolated profile (~/.tea)",
-  "  tea doctor [--json] [--install-herdr]   Verify Node, Pi, profile, mounts, gates, and trust, or install Herdr's Pi integration",
+  "  tea doctor [--json] [--install-herdr]   Verify Node, Pi, profile, mounts, models, web search, gates, and trust",
   "  tea trust <list|approve|revoke> [path]  Manage project trust for repo gates",
   "  tea update [--check] [--force]          Check for or install the latest @futuretea/tea release",
   "  tea mcp [args...]                       Run bundled tea-mcp CLI client",
@@ -30,6 +21,14 @@ const TEA_MAIN_HELP = [
   "  /clear                                  Start a new session (alias for /new)",
   "  /rewind  (or double-Esc when empty)     Rewind conversation and/or workspace checkpoint",
   "  /btw [ask|new|tangent|inject|summarize|clear]  Guarded side chat (Ctrl+\\ to toggle)",
+  "  /ref [query]                            Browse and reference past sessions",
+  "  /todo                                   Inspect and manage session task checklist",
+  "",
+  "In-session slash commands (models, routing & web):",
+  "  /effort [<level>|status]                Switch main session reasoning effort",
+  "  /route [status|pin <primary|economy|auto>|explain]  Control smart model routing",
+  "  /advisor [on|off|ask|status|reset|<model>]          Configure or consult the model advisor",
+  "  /web [status|on|off|auto|provider <auto|deepseek|kimi|glm>]  Manage built-in web_search and web_fetch tools",
   "",
   "In-session slash commands (tasks & orchestration):",
   "  /tasks [list|logs|stop|run]             Inspect and control managed background processes",
@@ -39,11 +38,10 @@ const TEA_MAIN_HELP = [
   "",
   "In-session slash commands (guardrails & view):",
   "  /readonly [on|off|status]               Toggle session read-only guardrail",
-  "  /effort [<level>|status]                Switch main session reasoning effort",
   "  /tools [compact|expanded|default|copy|status]  Toggle tool timeline/cards, save defaults, or copy output",
   "  /code [number|all]                      Preview and copy Markdown code blocks from assistant replies",
   "  /footer [compact|detailed|on|off|status]  Toggle compact vs detailed footer & turn telemetry",
-  "  /suggestions [on|off|status]            Toggle next-message ghost-text suggestions",
+  "  /suggestions [on|off|status|model]      Toggle or configure next-message ghost-text suggestions",
   "  /autoupdate [on|off|status|check]       Toggle or run @futuretea/tea update notifications",
   "  /git-allow, /gate                       Authorize one Git write or run external gates",
   "",
@@ -59,11 +57,13 @@ const TEA_MAIN_HELP = [
   "Run 'tea <command> --help' for command options, or 'tea auth --help' for Pi auth commands.",
 ].join("\n");
 
-function resolvePiVersionForCli(cwd: string, env: NodeJS.ProcessEnv): string | null {
+async function resolvePiVersionForCli(cwd: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  const { buildPiChildEnv, readBundledPiVersion, resolvePiExecutable } = await import("./pi-runner.js");
   const piExec = resolvePiExecutable(env);
   if (piExec.source === "bundled") {
-    return PI_BUNDLED_VERSION;
+    return readBundledPiVersion();
   }
+  const { resolveTeaHome } = await import("../core/config-layers.js");
   const teaHome = resolveTeaHome(env);
   const probe = spawnSync(piExec.command, [...piExec.prefixArgs, "--version"], {
     cwd,
@@ -80,22 +80,25 @@ function resolvePiVersionForCli(cwd: string, env: NodeJS.ProcessEnv): string | n
   return firstLine ?? null;
 }
 
-export function formatTeaVersionLine(cwd: string, env: NodeJS.ProcessEnv): string {
+export async function formatTeaVersionLine(cwd: string, env: NodeJS.ProcessEnv): Promise<string> {
+  const [{ readInstalledTeaVersion }, piVersion] = await Promise.all([
+    import("../core/config/auto-update.js"),
+    resolvePiVersionForCli(cwd, env),
+  ]);
   const teaVersion = readInstalledTeaVersion();
-  const piVersion = resolvePiVersionForCli(cwd, env);
   return `tea ${teaVersion} (pi ${piVersion ?? "unknown"})`;
 }
 
 type SubcommandHandler = (args: readonly string[], cwd: string, env: NodeJS.ProcessEnv) => Promise<number>;
 
 const TEA_SUBCOMMAND_HANDLERS = new Map<string, SubcommandHandler>([
-  ["init", (args, _cwd, env) => runInitCommand(args, env)],
-  ["doctor", (args, cwd, env) => runDoctorCommand(args, cwd, env)],
-  ["trust", (args, cwd, env) => runTrustCommand(args, cwd, env)],
-  ["update", (args, cwd, env) => runUpdateCommand(args, cwd, env)],
-  ["mcp", (args, cwd, env) => runBundledToolCommand("tea-mcp", args, cwd, env)],
-  ["guard", (args, cwd, env) => runBundledToolCommand("tea-guard", args, cwd, env)],
-  ["workflow", (args, cwd, env) => runBundledToolCommand("tea-workflow", args, cwd, env)],
+  ["init", async (args, _cwd, env) => (await import("./init.js")).runInitCommand(args, env)],
+  ["doctor", async (args, cwd, env) => (await import("./doctor.js")).runDoctorCommand(args, cwd, env)],
+  ["trust", async (args, cwd, env) => (await import("./trust.js")).runTrustCommand(args, cwd, env)],
+  ["update", async (args, cwd, env) => (await import("./update.js")).runUpdateCommand(args, cwd, env)],
+  ["mcp", async (args, cwd, env) => (await import("./bundled-tool.js")).runBundledToolCommand("tea-mcp", args, cwd, env)],
+  ["guard", async (args, cwd, env) => (await import("./bundled-tool.js")).runBundledToolCommand("tea-guard", args, cwd, env)],
+  ["workflow", async (args, cwd, env) => (await import("./bundled-tool.js")).runBundledToolCommand("tea-workflow", args, cwd, env)],
 ]);
 
 export async function runCli(
@@ -111,13 +114,14 @@ export async function runCli(
     return 0;
   }
   if (argv.length === 1 && (cmd === "--version" || cmd === "-v")) {
-    process.stdout.write(`${formatTeaVersionLine(cwd, env)}\n`);
+    process.stdout.write(`${await formatTeaVersionLine(cwd, env)}\n`);
     return 0;
   }
   const handler = cmd ? TEA_SUBCOMMAND_HANDLERS.get(cmd) : undefined;
   if (handler) {
     return await handler(argv.slice(1), cwd, env);
   }
+  const { runPiPassthrough } = await import("./pi-runner.js");
   return await runPiPassthrough(argv, { cwd, env });
 }
 

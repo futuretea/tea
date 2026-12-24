@@ -1,4 +1,5 @@
 import { copyToClipboard } from "@earendil-works/pi-coding-agent";
+import { isLeftClick } from "../../core/tui/action-hint.js";
 import { getCodemodeCallsCacheKey } from "../../core/tui/tool-codeblock-codemode.js";
 import {
   type CodeBlockTheme,
@@ -25,6 +26,15 @@ export interface InteractiveCodeBlockComponent {
   handleMouse(event: MouseEventLike): { handled: boolean } | undefined;
 }
 
+export interface ToolCallRenderCache {
+  width: number;
+  key: string;
+  args: unknown;
+  lines: string[];
+  copyHitRange?: CopyHitRange;
+  copyPayload?: string;
+}
+
 export interface ToolCardSharedState {
   hasResult: boolean;
   callCopied: boolean;
@@ -32,6 +42,7 @@ export interface ToolCardSharedState {
   diffStats?: { readonly added: number; readonly removed: number };
   callTimer: ReturnType<typeof setTimeout> | null;
   resultTimer: ReturnType<typeof setTimeout> | null;
+  callRenderCache?: ToolCallRenderCache;
 }
 
 export interface ToolClipboardEntry {
@@ -99,6 +110,36 @@ export interface CodeBlockResultLike {
 }
 
 export type CopyFn = (text: string) => Promise<void> | void;
+
+function buildCallCacheKey(
+  toolName: string,
+  shared: ToolCardSharedState,
+  ctx: CodeBlockRenderContext,
+  detailExpanded: boolean,
+): string {
+  const diff = shared.diffStats;
+  const flags = `${Number(shared.hasResult)}${Number(shared.callCopied)}${Number(ctx.isPartial)}${Number(ctx.isError)}${Number(detailExpanded)}`;
+  return `${toolName}:${flags}:${diff?.added ?? 0}:${diff?.removed ?? 0}:${ctx.durationMs ?? ""}:${ctx.outputPad}`;
+}
+
+function makeCardMouseHandler(
+  getHit: () => CopyHitRange | undefined,
+  getPayload: () => string | undefined,
+  onCopy: (payload: string) => void,
+  onCardClick?: () => boolean,
+): (event: MouseEventLike) => { handled: boolean } | undefined {
+  return (event: MouseEventLike) => {
+    const payload = getPayload();
+    if (payload && isHit(event, getHit())) {
+      onCopy(payload);
+      return { handled: true };
+    }
+    if (onCardClick && isLeftClick(event) && onCardClick()) {
+      return { handled: true };
+    }
+    return undefined;
+  };
+}
 
 function getOrCreateSharedState(ctxState: Record<string, unknown>): ToolCardSharedState {
   const existing = ctxState.__teaCodeBlockCardState as ToolCardSharedState | undefined;
@@ -213,26 +254,33 @@ export class ToolCodeBlockController {
     return { ok: true, toolName: latest.toolName, label, chars: payload.length };
   }
 
+  clearCallRenderCache(state: Record<string, unknown>): void {
+    const shared = state.__teaCodeBlockCardState as ToolCardSharedState | undefined;
+    if (shared) shared.callRenderCache = undefined;
+  }
+
   buildCallComponent(
     toolName: string,
     args: unknown,
     theme: CodeBlockTheme,
     ctx: CodeBlockRenderContext,
-    renderOptions?: { readonly detailExpanded?: boolean },
+    renderOptions?: { readonly detailExpanded?: boolean; readonly onCardClick?: () => boolean },
   ): InteractiveCodeBlockComponent {
     const shared = getOrCreateSharedState(ctx.state);
     shared.hasResult = false;
-    let cachedWidth = -1;
-    let cachedKey = "";
-    let cachedLines: string[] | null = null;
-    let lastHit: CopyHitRange | undefined;
-    let lastPayload: string | undefined;
+    let lastHit = shared.callRenderCache?.copyHitRange;
+    let lastPayload = shared.callRenderCache?.copyPayload;
 
     return {
       render(width: number): string[] {
         const detailExpanded = renderOptions?.detailExpanded ?? ctx.expanded;
-        const key = `${shared.hasResult ? 1 : 0}:${shared.callCopied ? 1 : 0}:${shared.diffStats?.added ?? 0}:${shared.diffStats?.removed ?? 0}:${ctx.isPartial ? 1 : 0}:${ctx.isError ? 1 : 0}:${detailExpanded ? 1 : 0}:${ctx.durationMs ?? ""}:${ctx.outputPad}`;
-        if (cachedLines !== null && cachedWidth === width && cachedKey === key) return cachedLines;
+        const key = buildCallCacheKey(toolName, shared, ctx, detailExpanded);
+        const prev = shared.callRenderCache;
+        if (prev && prev.width === width && prev.key === key && prev.args === args) {
+          lastHit = prev.copyHitRange;
+          lastPayload = prev.copyPayload;
+          return prev.lines;
+        }
         const rendered = renderToolCodeBlockCall(
           {
             toolName,
@@ -250,28 +298,40 @@ export class ToolCodeBlockController {
           ctx.outputPad,
           theme,
         );
-        cachedWidth = width;
-        cachedKey = key;
-        cachedLines = rendered.lines;
+        shared.callRenderCache = {
+          width,
+          key,
+          args,
+          lines: rendered.lines,
+          copyHitRange: rendered.copyHitRange,
+          copyPayload: rendered.copyPayload,
+        };
         lastHit = rendered.copyHitRange;
         lastPayload = rendered.copyPayload;
-        return cachedLines;
+        return rendered.lines;
       },
       invalidate(): void {
-        cachedLines = null;
+        shared.callRenderCache = undefined;
       },
-      handleMouse: (event: MouseEventLike) => {
-        if (!lastPayload || !isHit(event, lastHit)) return undefined;
-        this.triggerCopyFlash(shared, "call", lastPayload, ctx.invalidate);
-        return { handled: true };
-      },
+      handleMouse: makeCardMouseHandler(
+        () => lastHit,
+        () => lastPayload,
+        (payload) => this.triggerCopyFlash(shared, "call", payload, ctx.invalidate),
+        renderOptions?.onCardClick,
+      ),
     };
   }
 
   buildResultComponent(
     toolName: string,
     result: CodeBlockResultLike,
-    options: { readonly expanded: boolean; readonly canExpandMore?: boolean; readonly isPartial: boolean; readonly maxPreviewLines?: number },
+    options: {
+      readonly expanded: boolean;
+      readonly canExpandMore?: boolean;
+      readonly isPartial: boolean;
+      readonly maxPreviewLines?: number;
+      readonly onCardClick?: () => boolean;
+    },
     theme: CodeBlockTheme,
     ctx: CodeBlockRenderContext,
     diffStats?: { readonly added: number; readonly removed: number },
@@ -325,11 +385,12 @@ export class ToolCodeBlockController {
       invalidate(): void {
         cachedLines = null;
       },
-      handleMouse: (event: MouseEventLike) => {
-        if (!lastPayload || !isHit(event, lastHit)) return undefined;
-        this.triggerCopyFlash(shared, "result", lastPayload, ctx.invalidate);
-        return { handled: true };
-      },
+      handleMouse: makeCardMouseHandler(
+        () => lastHit,
+        () => lastPayload,
+        (payload) => this.triggerCopyFlash(shared, "result", payload, ctx.invalidate),
+        options.onCardClick,
+      ),
     };
   }
 

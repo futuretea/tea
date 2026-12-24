@@ -216,6 +216,34 @@ export function createBgTasksDockWidget(params: {
   };
 }
 
+function createDebouncedTaskRefresher(
+  getPanel: () => TeaBgTasksPanel | null,
+  manager: BgProcessManager,
+): { schedule: (immediate: boolean) => void; clear: () => void } {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const clear = () => {
+    if (!timer) return;
+    clearTimeout(timer);
+    timer = null;
+  };
+  return {
+    clear,
+    schedule(immediate: boolean) {
+      if (immediate) {
+        clear();
+        getPanel()?.refreshTasks(manager.list());
+        return;
+      }
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        getPanel()?.refreshTasks(manager.list());
+      }, OUTPUT_REFRESH_DEBOUNCE_MS);
+      timer.unref?.();
+    },
+  };
+}
+
 export async function openBgTasksPanel(params: {
   ctx: ExtensionContext;
   manager: BgProcessManager;
@@ -225,6 +253,8 @@ export async function openBgTasksPanel(params: {
   setActiveCloser: (close: (() => void) | null) => void;
 }): Promise<void> {
   const { ctx, manager, syncStatus, initialLogTaskId, getEpoch, setActiveCloser } = params;
+  const signal = ctx.signal;
+  if (signal?.aborted) return;
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") {
     const tasks = manager.list();
     const summary = tasks.length === 0 ? "No managed background tasks." : tasks.map((t) => formatBgTaskSummaryLine(t)).join("\n");
@@ -234,25 +264,10 @@ export async function openBgTasksPanel(params: {
 
   const startEpoch = getEpoch();
   let panelRef: TeaBgTasksPanel | null = null;
-  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
-  const scheduleRefresh = (immediate: boolean) => {
-    if (immediate) {
-      if (refreshTimer) {
-        clearTimeout(refreshTimer);
-        refreshTimer = null;
-      }
-      panelRef?.refreshTasks(manager.list());
-      return;
-    }
-    if (refreshTimer) return;
-    refreshTimer = setTimeout(() => {
-      refreshTimer = null;
-      panelRef?.refreshTasks(manager.list());
-    }, OUTPUT_REFRESH_DEBOUNCE_MS);
-    refreshTimer.unref?.();
-  };
-
-  const unsubscribe = manager.subscribe((ev) => scheduleRefresh(ev.kind !== "output"));
+  const refresher = createDebouncedTaskRefresher(() => panelRef, manager);
+  const unsubscribe = manager.subscribe((ev) => refresher.schedule(ev.kind !== "output"));
+  const onAbort = () => panelRef?.forceClose();
+  signal?.addEventListener("abort", onAbort, { once: true });
   let action: BgTasksPanelAction | undefined;
   try {
     action = await ctx.ui.custom<BgTasksPanelAction>((tui, theme, _kb, done) => {
@@ -271,19 +286,21 @@ export async function openBgTasksPanel(params: {
         initialLogTaskId,
       });
       panelRef = panel;
-      setActiveCloser(() => panel.forceClose());
+      if (signal?.aborted || getEpoch() !== startEpoch) panel.forceClose();
+      else setActiveCloser(() => panel.forceClose());
       return panel;
     });
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     unsubscribe();
-    if (refreshTimer) clearTimeout(refreshTimer);
-    setActiveCloser(null);
+    refresher.clear();
+    if (getEpoch() === startEpoch) setActiveCloser(null);
     const activePanel = panelRef as TeaBgTasksPanel | null;
     activePanel?.dispose();
     panelRef = null;
   }
 
-  if (getEpoch() === startEpoch && action?.kind === "prefill_run") {
+  if (!signal?.aborted && getEpoch() === startEpoch && action?.kind === "prefill_run") {
     ctx.ui.setEditorText("/tasks run ");
   }
 }

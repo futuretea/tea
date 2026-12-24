@@ -181,6 +181,17 @@ function renderAgentRow(agent: DashboardAgentItem, focused: boolean, width: numb
   return lines;
 }
 
+function computeStickyItemWindow(total: number, focusedIndex: number, visibleCount: number, prevStart?: number): { start: number; end: number } {
+  const count = Math.max(1, Math.min(total, visibleCount));
+  const maxStart = Math.max(0, total - count);
+  let start = prevStart !== undefined && Number.isFinite(prevStart)
+    ? Math.max(0, Math.min(Math.floor(prevStart), maxStart))
+    : Math.max(0, Math.min(focusedIndex - Math.floor(count / 2), maxStart));
+  if (focusedIndex < start) start = focusedIndex;
+  else if (focusedIndex >= start + count) start = Math.min(maxStart, focusedIndex - count + 1);
+  return { start, end: Math.min(total, start + count) };
+}
+
 function renderAgentsTab(
   state: SubagentDashboardState,
   width: number,
@@ -192,7 +203,7 @@ function renderAgentsTab(
   const { agents } = state.snapshot.data;
   if (agents.length === 0) return [clamp(`  ${theme.fg("muted", "No agent roles available.")}`, width)];
   const hasTerminalRows = resolvePositiveTerminalRows(terminalRows) !== undefined;
-  let maxAgentRows = 5;
+  let win: { start: number; end: number };
   if (hasTerminalRows) {
     const lineBudget = resolveAdaptivePanelViewport({
       terminalRows,
@@ -203,10 +214,12 @@ function renderAgentsTab(
       defaultRows: MAX_LIST_ROWS,
     });
     const slots = agents.length * 2 <= lineBudget ? agents.length : Math.max(1, Math.floor(Math.max(2, lineBudget - 2) / 2));
-    maxAgentRows = slots;
+    state.setListViewportRows(slots * 2);
+    win = computeStickyItemWindow(agents.length, state.snapshot.agentIndex, slots, state.getAgentWindowStart());
+  } else {
+    state.setListViewportRows(10);
+    win = computeBoundedListWindow(agents.length, state.snapshot.agentIndex, 5, state.getAgentWindowStart());
   }
-  state.setListViewportRows(maxAgentRows * 2);
-  const win = computeBoundedListWindow(agents.length, state.snapshot.agentIndex, maxAgentRows, state.getAgentWindowStart());
   state.setAgentWindowStart(win.start);
   const out: string[] = [];
   if (win.start > 0) out.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, width));

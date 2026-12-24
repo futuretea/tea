@@ -6,6 +6,7 @@ import {
   createPlanRedirMatcher,
   createTempRedirMatcher,
 } from "../core/guard/plan-guard.js";
+import { sanitizeTerminalMultilineText } from "../core/guard/terminal-sanitize.js";
 import {
   applyDefaultBashTimeout,
   evaluateToolCallGuardrail,
@@ -123,6 +124,12 @@ function resetSessionAuthState(state: GuardGateRuntimeState): void {
   state.bypassManager.clear();
 }
 
+function buildTrustBlockedGuidance(ledgerCorrupt: boolean): string {
+  return ledgerCorrupt
+    ? "Trust ledger (trust.json) is corrupted. Inspect or repair <TEA_HOME>/trust.json before running repository gates."
+    : "Project is not trusted for repository gates. Run 'tea trust approve' in your terminal to authorize this repo.";
+}
+
 async function runPreCommitGateCheck(params: {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
@@ -143,13 +150,14 @@ async function runPreCommitGateCheck(params: {
     { manager: state.bypassManager, writeAudit: (record) => pi.appendEntry(GATE_AUDIT_ENTRY_TYPE, record) },
   );
   for (const r of suite.results) {
-    if (r.status === "missing_warn") ctx.ui.notify(r.summary, "warning");
+    if (r.status === "missing_warn") ctx.ui.notify(sanitizeTerminalMultilineText(r.summary), "warning");
   }
   if (suite.blocked) {
-    const nonResumable =
-      Boolean(ctx.signal?.aborted) ||
-      suite.results.some((r) => r.status === "aborted" || r.status === "untrusted_block");
-    if (nonResumable) {
+    const safeSummary = sanitizeTerminalMultilineText(suite.summary);
+    const untrusted = suite.results.some((r) => r.status === "untrusted_block");
+    const ledgerCorrupt = suite.results.some((r) => r.status === "untrusted_block" && r.trustCheck?.status === "ledger_corrupt");
+    const aborted = Boolean(ctx.signal?.aborted) || suite.results.some((r) => r.status === "aborted");
+    if (aborted || untrusted) {
       state.pendingBlockedCommit = null;
     } else if (cmd.trim()) {
       state.pendingBlockedCommit = {
@@ -162,9 +170,14 @@ async function runPreCommitGateCheck(params: {
     }
     syncGuardTokenStatus(ctx, state);
     if (toolCallId) state.blockedToolCallIds.add(toolCallId);
+    const guidance = untrusted
+      ? buildTrustBlockedGuidance(ledgerCorrupt)
+      : aborted
+        ? "Pre-commit gate was aborted."
+        : 'Use /gate bypass --once "<reason>" --trigger pre_commit only when justified.';
     return {
       block: true,
-      reason: `[pre_commit gate blocked]\n${suite.summary}\nUse /gate bypass --once "<reason>" --trigger pre_commit only when justified.`,
+      reason: `[pre_commit gate blocked]\n${safeSummary}\n${guidance}`,
     };
   }
   state.pendingBlockedCommit = null;
@@ -220,7 +233,7 @@ async function handleGuardToolCall(
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
   const input = (event.input ?? {}) as Record<string, unknown>;
-  const planMode = resolveActivePlanGuardState(ctx, env);
+  const planMode = resolveActivePlanGuardState(ctx, env, effective.bundledExtensions.plan !== false);
   const toolAnnotations = lookupGuardToolAnnotations(
     pi,
     event.toolName,
@@ -288,12 +301,25 @@ function buildBeforeSettleBlockedResult(
   state: GuardGateRuntimeState,
   summary: string,
   snapshotVersion: number,
+  untrustedBlocked: boolean,
+  ledgerCorrupt: boolean,
 ): { entries: unknown[]; continue: boolean } {
-  state.consecutiveSameSummary = summary === state.lastBlockedSummary ? state.consecutiveSameSummary + 1 : 1;
-  state.lastBlockedSummary = summary;
+  const safeSummary = sanitizeTerminalMultilineText(summary);
+  const baseEntries = Array.isArray(event.entries) ? event.entries : [];
+  if (untrustedBlocked) {
+    if (state.mutationVersion === snapshotVersion) state.hasMutationThisRun = false;
+    const blockedMsg = `External gate blocked settlement (untrusted project).\n${safeSummary}\n${buildTrustBlockedGuidance(ledgerCorrupt)}`;
+    ctx.ui.notify(blockedMsg, "error");
+    return {
+      entries: [...baseEntries, { type: "custom_message", customType: "tea-gate-blocked", content: blockedMsg, display: true }],
+      continue: false,
+    };
+  }
+
+  state.consecutiveSameSummary = safeSummary === state.lastBlockedSummary ? state.consecutiveSameSummary + 1 : 1;
+  state.lastBlockedSummary = safeSummary;
   const canAutoContinue =
     state.consecutiveSameSummary <= MAX_CONSECUTIVE_SAME_SUMMARY && state.totalAutoContinue < MAX_TOTAL_AUTO_CONTINUE;
-  const baseEntries = Array.isArray(event.entries) ? event.entries : [];
 
   if (canAutoContinue) {
     state.totalAutoContinue += 1;
@@ -303,7 +329,7 @@ function buildBeforeSettleBlockedResult(
         {
           type: "custom_message",
           customType: "tea-gate-remediation",
-          content: `External gate failed before settle (attempt ${state.totalAutoContinue}/${MAX_TOTAL_AUTO_CONTINUE}). Fix the issue and retry:\n${summary}`,
+          content: `External gate failed before settle (attempt ${state.totalAutoContinue}/${MAX_TOTAL_AUTO_CONTINUE}). Fix the issue and retry:\n${safeSummary}`,
           display: true,
         },
       ],
@@ -316,7 +342,7 @@ function buildBeforeSettleBlockedResult(
   }
   const blockedMsg =
     `External gate blocked settlement after loop-breaker limit (${state.totalAutoContinue} auto-continues).\n` +
-    `${summary}\n` +
+    `${safeSummary}\n` +
     `To override once with audit: /gate bypass --once "<reason>"`;
   ctx.ui.notify(blockedMsg, "error");
   return {
@@ -350,7 +376,7 @@ async function handleBeforeSettle(
     return undefined;
   }
   for (const r of suite.results) {
-    if (r.status === "missing_warn") ctx.ui.notify(r.summary, "warning");
+    if (r.status === "missing_warn") ctx.ui.notify(sanitizeTerminalMultilineText(r.summary), "warning");
   }
   if (!suite.blocked) {
     if (state.mutationVersion === snapshotVersion) {
@@ -361,7 +387,9 @@ async function handleBeforeSettle(
     state.lastBlockedSummary = "";
     return undefined;
   }
-  return buildBeforeSettleBlockedResult(event, ctx, state, suite.summary, snapshotVersion);
+  const untrustedBlocked = suite.results.some((r) => r.status === "untrusted_block");
+  const ledgerCorrupt = suite.results.some((r) => r.status === "untrusted_block" && r.trustCheck?.status === "ledger_corrupt");
+  return buildBeforeSettleBlockedResult(event, ctx, state, suite.summary, snapshotVersion, untrustedBlocked, ledgerCorrupt);
 }
 
 function registerGuardGateCommands(
@@ -452,11 +480,13 @@ function registerGuardSessionLifecycle(
         syncGuardTokenStatus(ctx, state);
       }
     }
-    const active = isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env);
+    const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
+    const active = state.readonlyModeEnabled || effective.guardrails.readonly;
+    const source = !active ? undefined : effective.guardrails.readonly ? "config" : "session";
     syncReadonlyUiStatus(ctx, active);
     // Deliver /readonly transitions via an append-only tail custom message instead of mutating
     // systemPromptOptions.sections so prompt caches survive toggling across all model providers.
-    const transition = buildReadonlyTransitionMessage(active, lastAnnouncedReadonly);
+    const transition = buildReadonlyTransitionMessage(active, lastAnnouncedReadonly, source);
     lastAnnouncedReadonly = transition.nextAnnounced;
     return transition.message ? { message: transition.message } : undefined;
   });
@@ -515,10 +545,11 @@ export function registerGuardGateExtension(
   pi.on("tool_call", (event, ctx) => handleGuardToolCall(pi, event, ctx, state, env));
   pi.on("tool_result", (event, ctx) => {
     if (event.toolCallId && state.blockedToolCallIds.delete(event.toolCallId)) return undefined;
-    if (didToolResultMutateWorkspace(pi, event, ctx.cwd, env, resolveActivePlanGuardState(ctx, env))) {
+    const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
+    const planMode = resolveActivePlanGuardState(ctx, env, effective.bundledExtensions.plan !== false);
+    if (didToolResultMutateWorkspace(pi, event, ctx.cwd, env, planMode)) {
       recordWorkspaceMutation(state);
     }
-    const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
     return applyOptionalPostToolGuards(
       event as unknown as Parameters<typeof applyOptionalPostToolGuards>[0],
       effective.guardrails,

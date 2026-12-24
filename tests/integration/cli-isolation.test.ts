@@ -245,6 +245,19 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(revokeRes.status).toBe(0);
     expect(revokeRes.stdout).toContain("Revoked project trust");
 
+    const helpRes = spawnSync(process.execPath, [CLI_ENTRY, "--help"], { cwd: repo, env, encoding: "utf8" });
+    expect(helpRes.status).toBe(0);
+    for (const cmd of [
+      "/route [status|pin <primary|economy|auto>|explain]",
+      "/advisor",
+      "/web [status|on|off|auto|provider <auto|deepseek|kimi|glm>]",
+      "/todo",
+      "/ref",
+      "/suggestions [on|off|status|model]",
+    ]) {
+      expect(helpRes.stdout).toContain(cmd);
+    }
+
     const extraArgRes = spawnSync(process.execPath, [CLI_ENTRY, "trust", "approve", repo, "extra"], {
       cwd: repo,
       env,

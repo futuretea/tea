@@ -775,4 +775,82 @@ describe("tui-footer virtual route rendering", () => {
     expect(renderRequests).toBe(afterShutdown);
     component.dispose?.();
   });
+
+  it("caches getContextUsage and getBranch across repeated renders when session leaf/model are unchanged", () => {
+    let contextUsageCalls = 0;
+    let branchCalls = 0;
+    let leafId = "leaf-1";
+    let entryCount = 2;
+    let installedFactory:
+      | ((tui: { requestRender(): void }, theme: typeof COLOR_THEME, footerData: unknown) => {
+          render(width: number): string[];
+          dispose?(): void;
+        })
+      | undefined;
+
+    const handlers = new Map<string, Array<(e: unknown, ctx: unknown) => void>>();
+    const pi = {
+      on(event: string, fn: (e: unknown, ctx: unknown) => void) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerCommand() {},
+      appendEntry() {},
+      getThinkingLevel: () => "off",
+      events: { on: () => () => {} },
+    };
+    registerTuiFooterExtension(pi as never, {});
+
+    const ctx = {
+      cwd: "/repo",
+      mode: "tui",
+      hasUI: true,
+      model: { provider: "tea", id: "auto", api: "pi-virtual" },
+      sessionManager: {
+        getSessionId: () => "s-cache",
+        getLeafId: () => leafId,
+        getEntryCount: () => entryCount,
+        getEntries: () => [],
+        getBranch: () => {
+          branchCalls += 1;
+          return [];
+        },
+      },
+      getContextUsage: () => {
+        contextUsageCalls += 1;
+        return { tokens: 1000, contextWindow: 100000, percent: 1 };
+      },
+      ui: {
+        setFooter(fn: typeof installedFactory) {
+          installedFactory = fn;
+        },
+      },
+    };
+    for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+    const comp = installedFactory!(
+      { requestRender() {} },
+      COLOR_THEME,
+      {
+        getGitBranch: () => "main",
+        getExtensionStatuses: () => new Map(),
+        getAvailableProviderCount: () => 1,
+        onBranchChange: () => () => {},
+      },
+    );
+
+    const beforeBranch = branchCalls;
+    comp.render(100);
+    comp.render(100);
+    comp.render(120);
+    expect(branchCalls - beforeBranch).toBe(1);
+    expect(contextUsageCalls).toBeGreaterThan(0);
+
+    // Advancing leaf/entryCount invalidates cached virtualRoute branch scan cleanly
+    leafId = "leaf-2";
+    entryCount = 3;
+    comp.render(100);
+    expect(branchCalls - beforeBranch).toBe(2);
+    comp.dispose?.();
+  });
 });

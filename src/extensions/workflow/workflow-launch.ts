@@ -3,7 +3,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolveMountedAgents } from "../../core/agent-cards.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { expandMountPacks, resolveExternalMounts } from "../../core/mounts.js";
+import { expandMountPacks } from "../../core/mounts.js";
+import { discoverUnifiedSessionSkills } from "../../core/native-skills.js";
 import { verifyProjectTrust } from "../../core/trust-ledger.js";
 import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
 import {
@@ -130,14 +131,12 @@ async function prepareWorkflowLaunchGate(
 function buildConfirmCard(
   gate: Extract<PreparedLaunchGate, { ok: true }>,
   ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
   scope: readonly string[],
   params: Readonly<Record<string, unknown>>,
 ): string {
-  const mounts = resolveExternalMounts(gate.effective.mounts, ctx.cwd);
-  const mountedSkillNames = new Set([
-    ...mounts.skills.always.map((s) => s.name),
-    ...mounts.skills.manual.map((s) => s.name),
-  ]);
+  const unified = discoverUnifiedSessionSkills({ mountsConfig: gate.effective.mounts, cwd: ctx.cwd, teaHome: gate.teaHome, env });
+  const mountedSkillNames = new Set(unified.byName.keys());
   const mountedAgents = resolveMountedAgents(
     gate.effective.mounts.agents,
     gate.effective.subagents,
@@ -449,7 +448,7 @@ export async function launchWorkflowFromCommand(args: {
   }
 
   if (gate.entry.source === "project" && args.ctx.hasUI) {
-    const card = buildConfirmCard(gate, args.ctx, resolved.scope, resolved.params);
+    const card = buildConfirmCard(gate, args.ctx, args.env, resolved.scope, resolved.params);
     const approved = await args.ctx.ui.confirm("Run repository workflow?", card, {
       blockedKind: "permission",
       signal: args.ctx.signal,
@@ -502,10 +501,11 @@ async function authorizeWorkflowStartTool(args: {
   params: Readonly<Record<string, unknown>>;
   confirmed?: boolean;
   ctx: ExtensionContext;
+  env: NodeJS.ProcessEnv;
   signal?: AbortSignal;
 }): Promise<{ ok: true } | { ok: false; text: string; cancelled?: boolean }> {
   if (args.ctx.hasUI) {
-    const card = buildConfirmCard(args.gate, args.ctx, args.scope, args.params);
+    const card = buildConfirmCard(args.gate, args.ctx, args.env, args.scope, args.params);
     const approved = await args.ctx.ui.confirm("Start workflow run?", card, {
       blockedKind: "permission",
       signal: args.signal,
@@ -548,6 +548,7 @@ export async function handleWorkflowStartToolAction(args: {
     params: coerced.params,
     confirmed: args.params.confirmed,
     ctx: args.ctx,
+    env: args.env,
     signal: effectiveSignal,
   });
   if (!auth.ok) {

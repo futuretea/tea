@@ -1,3 +1,4 @@
+import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../../guardrails.js";
 import { DEFAULT_ADVISOR_MAX_CONTEXT_CHARS, MIN_ADVISOR_MAX_CONTEXT_CHARS } from "./config.js";
@@ -14,6 +15,14 @@ export interface AdvisorContextContentPart {
   readonly arguments?: unknown;
 }
 
+export interface AdvisorNestedToolCallLike {
+  readonly id?: string;
+  readonly name?: string;
+  readonly arguments?: unknown;
+  readonly status?: string;
+  readonly error?: string;
+}
+
 export interface AdvisorContextMessageLike {
   readonly role?: string;
   readonly content?: string | readonly AdvisorContextContentPart[];
@@ -21,6 +30,7 @@ export interface AdvisorContextMessageLike {
   readonly toolName?: string;
   readonly isError?: boolean;
   readonly customType?: string;
+  readonly nestedCalls?: { readonly calls?: readonly AdvisorNestedToolCallLike[] };
 }
 
 export interface AdvisorContextEntryLike {
@@ -113,6 +123,16 @@ interface ParsedTurn {
   readonly toolResults: ParsedToolOutcome[];
 }
 
+function unwrapLeadingSkillBlocks(raw: string): string {
+  let remaining = raw;
+  for (let i = 0; i < 8; i += 1) {
+    const parsed = parseSkillBlock(remaining);
+    if (!parsed) break;
+    remaining = parsed.userMessage ?? "";
+  }
+  return remaining;
+}
+
 function stripNoiseBlocks(raw: string): string {
   return raw.replace(SKILL_TAG_RE, "").replace(NOISE_TAG_RE, "").trim();
 }
@@ -131,8 +151,10 @@ function redactAndSliceHeadTail(
   maxChars: number,
   counter: { count: number },
   headRatio = 0.45,
+  stripNoise = true,
 ): string {
-  const cleaned = sanitizeTerminalMultilineText(stripNoiseBlocks(raw), { tabReplacement: "  " }).trim();
+  const prepped = stripNoise ? stripNoiseBlocks(raw) : raw;
+  const cleaned = sanitizeTerminalMultilineText(prepped, { tabReplacement: "  " }).trim();
   if (!cleaned) return "";
   const redacted = redactHighConfidenceSecrets(cleaned);
   counter.count += redacted.matchedRuleIds.length;
@@ -202,7 +224,8 @@ function ensureActiveTurn(acc: TurnAccumulator, cutoffId: string): ParsedTurn {
 }
 
 function ingestUserMessage(acc: TurnAccumulator, entryId: string, content: unknown, counter: { count: number }): void {
-  const text = redactAndSliceHeadTail(extractTextFromContent(content), MAX_USER_TURN_CHARS, counter, 0.75);
+  const unwrapped = unwrapLeadingSkillBlocks(extractTextFromContent(content));
+  const text = redactAndSliceHeadTail(unwrapped, MAX_USER_TURN_CHARS, counter, 0.75);
   if (!text) return;
   const cur = acc.current;
   if (!cur || cur.assistantTexts.length > 0 || cur.toolCalls.length > 0 || cur.toolResults.length > 0) {
@@ -236,6 +259,31 @@ function ingestAssistantMessage(
   }
 }
 
+function ingestCodemodeNestedCalls(
+  turn: ParsedTurn,
+  nestedCalls: AdvisorContextMessageLike["nestedCalls"],
+  counter: { count: number },
+): void {
+  const calls = nestedCalls?.calls;
+  if (!Array.isArray(calls) || calls.length === 0) return;
+  for (const call of calls.slice(0, 16)) {
+    const name = typeof call?.name === "string" && call.name.trim() ? call.name.trim() : "";
+    if (!name) continue;
+    const argsInfo = summarizeToolArgs(call.arguments, counter);
+    turn.toolCalls.push({
+      id: typeof call.id === "string" ? call.id : undefined,
+      name,
+      argsSummary: argsInfo.summary,
+      targetPath: argsInfo.targetPath,
+      command: argsInfo.command,
+    });
+    if (call.status === "error" || (typeof call.error === "string" && call.error.trim())) {
+      const errText = redactAndSliceHeadTail(call.error ?? "(nested tool error)", 600, counter, 0.5);
+      turn.toolResults.push({ toolCallId: typeof call.id === "string" ? call.id : undefined, toolName: name, isError: true, text: errText || "(nested tool error)" });
+    }
+  }
+}
+
 function ingestToolResultMessage(
   acc: TurnAccumulator,
   entryId: string,
@@ -251,6 +299,7 @@ function ingestToolResultMessage(
     return;
   }
   const turn = ensureActiveTurn(acc, entryId);
+  if (toolName === "codemode") ingestCodemodeNestedCalls(turn, msg.nestedCalls, counter);
   const cap = isError ? MAX_ERROR_TOOL_RESULT_CHARS : MAX_NORMAL_TOOL_RESULT_CHARS;
   const text = redactAndSliceHeadTail(rawText, cap, counter, isError ? 0.35 : 0.5);
   if (!text && !isError) return;
@@ -434,9 +483,9 @@ export function packAdvisorContext(args: {
   const anchorCap = Math.min(MAX_ANCHOR_CHARS, Math.max(300, Math.floor(effectiveBudgetChars * 0.12)));
   const compactedCap = Math.min(2_800, Math.max(400, Math.floor(effectiveBudgetChars * 0.18)));
 
-  const question = redactAndSliceHeadTail(args.request.question, questionCap, counter, 0.7);
+  const question = redactAndSliceHeadTail(args.request.question, questionCap, counter, 0.7, false);
   const relevantContext = args.request.relevantContext
-    ? redactAndSliceHeadTail(args.request.relevantContext, relevantCap, counter, 0.55)
+    ? redactAndSliceHeadTail(args.request.relevantContext, relevantCap, counter, 0.55, false)
     : "";
   const { turns, priorAdvisorNotes, compactedSummaries } = collectTurnsAndPriorNotes(args.entries, counter);
   const firstUser = turns.find((t) => t.userTexts.length > 0)?.userTexts[0] ?? "";

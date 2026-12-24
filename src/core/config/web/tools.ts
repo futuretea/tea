@@ -171,6 +171,7 @@ function buildWebSearchTool(deps: WebToolsFactoryDeps, env: NodeJS.ProcessEnv): 
     executionMode: "parallel",
     defaultActive: deps.defaultActive,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      if (signal?.aborted) return makeErrorResult("[web_search] Request aborted.");
       const query = params.query.trim();
       if (!query) return makeErrorResult("[web_search] query must be non-empty.");
       const count = clampInt(params.count, DEFAULT_SEARCH_COUNT, 1, MAX_SEARCH_COUNT);
@@ -223,6 +224,7 @@ function buildWebFetchTool(deps: WebToolsFactoryDeps, env: NodeJS.ProcessEnv): T
     executionMode: "parallel",
     defaultActive: deps.defaultActive,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      if (signal?.aborted) return makeErrorResult("[web_fetch] Request aborted.");
       const validated = validateFetchTargetUrl(params.url);
       if (!validated.ok) return makeErrorResult(`[web_fetch] ${validated.error}`);
       const maxChars = clampInt(params.maxChars, DEFAULT_FETCH_MAX_CHARS, MIN_FETCH_MAX_CHARS, MAX_FETCH_MAX_CHARS);

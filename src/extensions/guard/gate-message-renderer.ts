@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
 import { formatExpandCue, makeToggleableLinesComponent } from "../../core/tui/action-hint.js";
 import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../core/tui-footer.js";
 
@@ -20,9 +21,9 @@ function renderGateCard(
   theme: FooterThemeAdapter,
   expandHint?: string,
 ) {
-  const raw = extractContentText(content).trim();
+  const raw = sanitizeTerminalMultilineText(extractContentText(content)).trim();
   const rawLines = raw.split(/\r?\n/);
-  const firstLine = rawLines[0] ?? title;
+  const firstLine = sanitizeTerminalInlineText(rawLines[0] ?? title);
 
   return makeToggleableLinesComponent(expanded, (width: number, isExpanded: boolean): string[] => {
     const safeWidth = Math.max(12, Math.floor(width));

@@ -1,4 +1,5 @@
 import type { GuardrailsConfig } from "./config-schema.js";
+import { redactPemPrivateKeys } from "./guard/pem-redact.js";
 import { type PlanModeGuardState, createTempRedirMatcher, evaluatePlanModeGuard } from "./guard/plan-guard.js";
 import {
   extractFindExecCommands,
@@ -54,21 +55,14 @@ export interface ShellMutationCheckOptions {
   readonly isAllowedRedirTarget?: (target: string) => boolean;
 }
 
-const PEM_REDACT_REGEX =
-  /-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----(?:[\s\S]*?-----END \1-----|(?:[ \t]*\r?\n(?:[A-Za-z0-9+/]{16,}={0,2}[ \t]*|[A-Za-z0-9-]+:[^\r\n]*|[ \t]*(?=\r?\n[A-Za-z0-9+/]{16,})))*(?:[ \t]*\r?\n[A-Za-z0-9+/]{1,64}={1,2}[ \t]*)?)/;
-
-function toGlobalRegex(pattern: RegExp): RegExp {
-  return new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`);
-}
-
 interface CompiledSecretRule {
   readonly id: string;
   readonly regex: RegExp;
-  readonly redactGlobalRegex: RegExp;
+  readonly redactGlobalRegex?: RegExp;
 }
 
 const SECRET_RULES: ReadonlyArray<CompiledSecretRule> = [
-  { id: "secret/pem-private-key", regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/, redactGlobalRegex: toGlobalRegex(PEM_REDACT_REGEX) },
+  { id: "secret/pem-private-key", regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
   { id: "secret/aws-access-key", regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/, redactGlobalRegex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
   { id: "secret/github-token", regex: /\bgh[pousr]_[A-Za-z0-9_]{36,}\b/, redactGlobalRegex: /\bgh[pousr]_[A-Za-z0-9_]{36,}\b/g },
   {
@@ -366,6 +360,14 @@ export function redactHighConfidenceSecrets(text: string): { text: string; match
   let redacted = text;
   const matchedRuleIds: string[] = [];
   for (const rule of SECRET_RULES) {
+    if (!rule.redactGlobalRegex) {
+      const pem = redactPemPrivateKeys(redacted, `[REDACTED:${rule.id}]`);
+      if (pem.matched) {
+        matchedRuleIds.push(rule.id);
+        redacted = pem.text;
+      }
+      continue;
+    }
     const globalRegex = rule.redactGlobalRegex;
     globalRegex.lastIndex = 0;
     if (!globalRegex.test(redacted)) continue;

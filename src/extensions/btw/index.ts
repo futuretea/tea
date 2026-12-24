@@ -126,6 +126,7 @@ function syncMinimizedDockWidget(ctrl: BtwController): void {
         invalidate() {},
         dispose: () => {
           ctrl.dockWidgetRender = null;
+          ctrl.dockWidgetMounted = false;
         },
       };
     },
@@ -372,23 +373,20 @@ function mountDrawerCustomUi(
   existingOverlay: TeaBtwOverlay | null,
 ): void {
   const ui = ctx.ui as unknown as UiWithDrawer;
-  if (!isInteractiveTuiMode(ctx) || typeof ui.custom !== "function") return;
+  if (ctx.signal?.aborted || !isInteractiveTuiMode(ctx) || typeof ui.custom !== "function") return;
+  const mountGen = ctrl.sessionGen;
   ctrl.openingDrawer = true;
   clearMinimizedDockWidget(ctrl);
   let ownCloseDone: (() => void) | null = null;
 
   void ui
     .custom<void>((tui, theme, _keybindings, done) => {
+      if (ctrl.sessionGen !== mountGen || ctx.signal?.aborted) { ctrl.openingDrawer = false; done(undefined); return { render: () => [], invalidate() {} } as unknown as TeaBtwOverlay; }
       ownCloseDone = () => done(undefined);
       ctrl.closeDone = ownCloseDone;
       ctrl.openingDrawer = false;
       ctrl.mounted = true;
-      if (existingOverlay) {
-        existingOverlay.setMounted(true);
-        existingOverlay.setMode(mode);
-        ctrl.overlay = existingOverlay;
-        return existingOverlay;
-      }
+      if (existingOverlay) { existingOverlay.setMounted(true); existingOverlay.setMode(mode); ctrl.overlay = existingOverlay; return existingOverlay; }
       const overlay = createDrawerComponent(ctrl, pi, ctx, env, mode, tui, theme);
       ctrl.overlay = overlay;
       return overlay;

@@ -36,7 +36,8 @@ export interface OpenedSessionFile {
 
 export function openSessionFileNoFollow(filePath: string): OpenedSessionFile {
   const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
-  const fd = openSync(filePath, fsConstants.O_RDONLY | noFollow);
+  const nonBlock = typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0;
+  const fd = openSync(filePath, fsConstants.O_RDONLY | noFollow | nonBlock);
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {

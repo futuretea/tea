@@ -7,6 +7,7 @@ import {
   createTempRedirMatcher,
   isManagedPlanArtifactPath,
 } from "../../core/guard/plan-guard.js";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
 import {
   type GuardrailDecision,
   detectGitWriteSubcommand,
@@ -18,6 +19,8 @@ import { canonicalizePathBestEffort } from "../../core/protected-paths.js";
 const READONLY_NOTICE_MESSAGE_TYPE = "tea-readonly-notice";
 const READONLY_PROMPT_NOTICE =
   "[tea-readonly] Session read-only guardrail mode is ON. Do not attempt file edits, writes, or mutating shell commands; the user can run /readonly off when ready to edit.";
+const READONLY_CONFIG_PROMPT_NOTICE =
+  "[tea-readonly] Read-only guardrail mode is ON via configuration (guardrails.readonly). Do not attempt file edits, writes, or mutating shell commands; the user must update tea.config.json or tea.local.json to disable it.";
 const READONLY_OFF_PROMPT_NOTICE =
   "[tea-readonly] Session read-only guardrail mode is now OFF. File edits, writes, and workspace mutations are permitted again (subject to normal guardrails).";
 const SUBAGENT_MUTATION_TOOLS = new Set(["subagent", "parallel_readonly_subagents", "workflow_step"]);
@@ -46,13 +49,14 @@ export function restoreLastAnnouncedReadonly(ctx: ExtensionContext): boolean | n
 export function buildReadonlyTransitionMessage(
   active: boolean,
   lastAnnounced: boolean | null,
+  source: "session" | "config" = "session",
 ): { nextAnnounced: boolean | null; message?: { customType: string; content: string; display: false; details: { enabled: boolean } } } {
   if (active && lastAnnounced !== true) {
     return {
       nextAnnounced: true,
       message: {
         customType: READONLY_NOTICE_MESSAGE_TYPE,
-        content: READONLY_PROMPT_NOTICE,
+        content: source === "config" ? READONLY_CONFIG_PROMPT_NOTICE : READONLY_PROMPT_NOTICE,
         display: false,
         details: { enabled: true },
       },
@@ -192,7 +196,7 @@ export async function resolveGitAuthorizationAndCommit(args: {
       if (ctx.hasUI) {
         const confirmed = await ctx.ui.confirm(
           "Authorize Git write operation?",
-          `Command: ${cmd}\n\nAllow this single Git write command?`,
+          `Command: ${sanitizeTerminalMultilineText(cmd)}\n\nAllow this single Git write command?`,
           { blockedKind: "permission", signal: ctx.signal },
         );
         if (!confirmed) {
@@ -343,7 +347,7 @@ function handleGateBypassSubcommand(params: {
   const { pi, trimmed, ctx, state, isReadonlyActive, syncTokens } = params;
   const parsed = parseBypassCommandArgs(trimmed);
   if (parsed.action === "error") {
-    ctx.ui.notify(parsed.error, "warning");
+    ctx.ui.notify(sanitizeTerminalInlineText(parsed.error), "warning");
     return;
   }
   if (parsed.action === "clear") {
@@ -365,7 +369,7 @@ function handleGateBypassSubcommand(params: {
         })
       : false;
   ctx.ui.notify(
-    `Issued single-use gate bypass (scope=${token.triggerScope}, reason="${token.reason}"). Audit will be logged on consumption.${resumed ? " Resuming blocked commit..." : ""}`,
+    `Issued single-use gate bypass (scope=${token.triggerScope}, reason="${sanitizeTerminalInlineText(token.reason)}"). Audit will be logged on consumption.${resumed ? " Resuming blocked commit..." : ""}`,
     "warning",
   );
 }
@@ -405,10 +409,10 @@ async function handleGateRunSubcommand(params: {
     signal: ctx.signal,
   });
   if (suite.blocked || isGateSuiteAborted(suite, ctx.signal)) {
-    ctx.ui.notify(suite.summary, suite.blocked ? "error" : "warning");
+    ctx.ui.notify(sanitizeTerminalMultilineText(suite.summary), suite.blocked ? "error" : "warning");
     return;
   }
-  let summaryText = suite.summary;
+  let summaryText = sanitizeTerminalMultilineText(suite.summary);
   const preCommitOnlyGates = effective.gates.filter(
     (g) => g.enabled && g.triggers.includes("pre_commit") && !g.triggers.includes("manual"),
   );
@@ -421,11 +425,12 @@ async function handleGateRunSubcommand(params: {
       bundledExtensions: effective.bundledExtensions,
       signal: ctx.signal,
     });
+    const safePreSummary = sanitizeTerminalMultilineText(preCommitSuite.summary);
     if (preCommitSuite.blocked || isGateSuiteAborted(preCommitSuite, ctx.signal)) {
-      ctx.ui.notify(preCommitSuite.summary, preCommitSuite.blocked ? "error" : "warning");
+      ctx.ui.notify(safePreSummary, preCommitSuite.blocked ? "error" : "warning");
       return;
     }
-    summaryText = suite.results.length > 0 ? `${suite.summary}\n${preCommitSuite.summary}` : preCommitSuite.summary;
+    summaryText = suite.results.length > 0 ? `${summaryText}\n${safePreSummary}` : safePreSummary;
   }
   const resumed = tryResumeBlockedCommit({
     pi,
@@ -458,10 +463,10 @@ export async function handleGateSlashCommand(params: {
   if (trimmed === "status") {
     const active = state.bypassManager.getActive();
     const gateNames = effective.gates
-      .map((g) => `${g.id}(${g.enabled ? "on" : "off"},${g.triggers.join("+")},${g.onMissing})`)
+      .map((g) => `${sanitizeTerminalInlineText(g.id)}(${g.enabled ? "on" : "off"},${g.triggers.join("+")},${g.onMissing})`)
       .join(", ");
     ctx.ui.notify(
-      `Gates: ${gateNames || "none"} | Pending bypass: ${active ? `${active.triggerScope} ("${active.reason}")` : "none"}`,
+      `Gates: ${gateNames || "none"} | Pending bypass: ${active ? `${active.triggerScope} ("${sanitizeTerminalInlineText(active.reason)}")` : "none"}`,
       "info",
     );
     return;

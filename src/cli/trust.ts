@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { resolveEffectiveConfig, resolveTeaHome } from "../core/config-layers.js";
+import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import {
   approveProjectTrust,
   getTrustStorePath,
@@ -11,14 +12,14 @@ import {
 function handleTrustList(teaHome: string, cwd: string, env: NodeJS.ProcessEnv): number {
   const { entries, corrupt } = listTrustedProjects(teaHome);
   if (corrupt) {
-    process.stderr.write(`[tea trust] Trust store at ${getTrustStorePath(teaHome)} is corrupted.\n`);
+    process.stderr.write(`[tea trust] Trust store at ${sanitizeTerminalInlineText(getTrustStorePath(teaHome))} is corrupted.\n`);
     return 1;
   }
   if (entries.length === 0) {
-    process.stdout.write(`[tea trust] No project trust entries in ${getTrustStorePath(teaHome)}.\n`);
+    process.stdout.write(`[tea trust] No project trust entries in ${sanitizeTerminalInlineText(getTrustStorePath(teaHome))}.\n`);
   } else {
     for (const entry of entries) {
-      process.stdout.write(`- [${entry.decision ? "trusted" : "untrusted"}] ${entry.path}\n`);
+      process.stdout.write(`- [${entry.decision ? "trusted" : "untrusted"}] ${sanitizeTerminalInlineText(entry.path)}\n`);
     }
   }
 
@@ -27,8 +28,8 @@ function handleTrustList(teaHome: string, cwd: string, env: NodeJS.ProcessEnv): 
   if (repoGates.length > 0) {
     const check = verifyProjectTrust(teaHome, cwd);
     if (check.status !== "trusted") {
-      const ids = repoGates.map((g) => g.id).join(", ");
-      process.stdout.write(`[pending] ${check.status}: ${check.displaySummary} (repo gates: ${ids}) | run: tea trust approve\n`);
+      const ids = repoGates.map((g) => sanitizeTerminalInlineText(g.id)).join(", ");
+      process.stdout.write(`[pending] ${check.status}: ${sanitizeTerminalInlineText(check.displaySummary)} (repo gates: ${ids}) | run: tea trust approve\n`);
     }
   }
   return 0;
@@ -38,18 +39,18 @@ function handleTrustApprove(teaHome: string, rawPath: string | undefined, cwd: s
   const targetDir = rawPath ? resolve(cwd, rawPath) : cwd;
   try {
     const { repoRealPath } = approveProjectTrust(teaHome, targetDir);
-    process.stdout.write(`[tea trust] Approved project: ${repoRealPath}\n`);
+    process.stdout.write(`[tea trust] Approved project: ${sanitizeTerminalInlineText(repoRealPath)}\n`);
     const { effective } = resolveEffectiveConfig(teaHome, repoRealPath, env);
     const repoGates = effective.gates.filter((g) => g.requiresTrust);
     if (repoGates.length > 0) {
       process.stdout.write(`[tea trust] Authorized repository gate command(s):\n`);
       for (const gate of repoGates) {
-        process.stdout.write(`  - ${gate.id} [${gate.triggers.join(",")}]: ${gate.command.join(" ")}\n`);
+        process.stdout.write(`  - ${sanitizeTerminalInlineText(gate.id)} [${gate.triggers.join(",")}]: ${sanitizeTerminalInlineText(gate.command.join(" "))}\n`);
       }
     }
     return 0;
   } catch (err) {
-    process.stderr.write(`[tea trust] ${err instanceof Error ? err.message : String(err)}\n`);
+    process.stderr.write(`[tea trust] ${sanitizeTerminalInlineText(err instanceof Error ? err.message : String(err))}\n`);
     return 1;
   }
 }
@@ -63,13 +64,13 @@ function handleTrustRevoke(teaHome: string, rawPath: string | undefined, cwd: st
         result.mode === "overridden_untrusted"
           ? "marked untrusted (overrides trusted ancestor)"
           : "removed from trust store";
-      process.stdout.write(`[tea trust] Revoked project trust for '${result.repoRealPath}' (${detail}).\n`);
+      process.stdout.write(`[tea trust] Revoked project trust for '${sanitizeTerminalInlineText(result.repoRealPath)}' (${detail}).\n`);
       return 0;
     }
-    process.stderr.write(`[tea trust] No active trust entry found for '${result.repoRealPath}'.\n`);
+    process.stderr.write(`[tea trust] No active trust entry found for '${sanitizeTerminalInlineText(result.repoRealPath)}'.\n`);
     return 1;
   } catch (err) {
-    process.stderr.write(`[tea trust] ${err instanceof Error ? err.message : String(err)}\n`);
+    process.stderr.write(`[tea trust] ${sanitizeTerminalInlineText(err instanceof Error ? err.message : String(err))}\n`);
     return 1;
   }
 }

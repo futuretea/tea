@@ -1160,4 +1160,26 @@ describe("routing session stats and explain formatting", () => {
     expect(emptyExplain.length).toBeGreaterThan(0);
     expect(CONTROL_CHAR_EXCEPT_NEWLINE_RE.test(emptyExplain)).toBe(false);
   });
+
+  it("rethrows caller AbortError instead of falling back when signal aborts during classifier", async () => {
+    const route = makeCrossModelRoute({
+      classifier: { model: "openai/gpt-4.1-mini", timeoutMs: 2_000 },
+    });
+    const ac = new AbortController();
+    const callClassifier = vi.fn(async () => {
+      ac.abort();
+      return { ok: false as const, error: "aborted" };
+    });
+
+    await expect(
+      evaluateRouteDecision({
+        route,
+        reason: "user",
+        messages: [makeUserMessage("Compare these two approaches for the helper")],
+        signal: ac.signal,
+        callClassifier,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(callClassifier).toHaveBeenCalledTimes(1);
+  });
 });

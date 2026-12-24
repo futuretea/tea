@@ -243,34 +243,38 @@ export class SessionRefService {
   }): Promise<readonly SessionListItem[]> {
     const catalog = this.indexStore.loadCatalog();
     let catalogDirty = false;
+    let completed = false;
     const items: SessionListItem[] = [];
     const seenKeys = new Set<string>();
 
-    for (const adapter of this.adapters.values()) {
-      const descriptors = await adapter.discover(options);
-      for (const desc of descriptors) {
-        options.signal?.throwIfAborted();
-        seenKeys.add(desc.refKey);
-        if (options.currentSessionId && desc.id === options.currentSessionId) continue;
-        const resolved = this.resolveCatalogEntry(adapter, desc, catalog);
-        if (resolved.dirty) {
+    try {
+      for (const adapter of this.adapters.values()) {
+        const descriptors = await adapter.discover(options);
+        for (const desc of descriptors) {
+          options.signal?.throwIfAborted();
+          seenKeys.add(desc.refKey);
+          if (options.currentSessionId && desc.id === options.currentSessionId) continue;
+          const resolved = this.resolveCatalogEntry(adapter, desc, catalog);
+          if (resolved.dirty) {
+            catalogDirty = true;
+            await new Promise<void>((r) => setImmediate(r));
+          }
+          if (resolved.entry) {
+            items.push({ ...resolved.entry, isCurrentProject: sameProjectDir(resolved.entry.cwd, options.cwd) });
+          }
+        }
+      }
+      completed = true;
+    } finally {
+      if (completed && options.scope === "all") {
+        for (const key of Array.from(catalog.keys())) {
+          if (seenKeys.has(key)) continue;
+          catalog.delete(key);
           catalogDirty = true;
-          await new Promise<void>((r) => setImmediate(r));
-        }
-        if (resolved.entry) {
-          items.push({ ...resolved.entry, isCurrentProject: sameProjectDir(resolved.entry.cwd, options.cwd) });
         }
       }
+      if (catalogDirty) this.indexStore.saveCatalog(catalog);
     }
-
-    if (options.scope === "all") {
-      for (const key of Array.from(catalog.keys())) {
-        if (seenKeys.has(key)) continue;
-        catalog.delete(key);
-        catalogDirty = true;
-      }
-    }
-    if (catalogDirty) this.indexStore.saveCatalog(catalog);
 
     items.sort((a, b) =>
       a.isCurrentProject !== b.isCurrentProject ? (a.isCurrentProject ? -1 : 1) : b.updatedAtMs - a.updatedAtMs,

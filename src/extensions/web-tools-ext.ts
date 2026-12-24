@@ -13,13 +13,19 @@ import {
   persistWebConfig,
 } from "../core/config/web/config.js";
 import type { WebFetchImpl } from "../core/config/web/providers.js";
-import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../core/guard/terminal-sanitize.js";
+import { redactHighConfidenceSecrets } from "../core/guardrails.js";
 import { WEB_TOOL_NAMES, createWebToolDefinitions } from "../core/config/web/tools.js";
 
 const WEB_TOOL_NAME_SET = new Set<string>(WEB_TOOL_NAMES);
 
 const WEB_USAGE =
   "Usage: /web [status | on | off | auto | provider <auto|deepseek|kimi|glm>]";
+
+function safeNotify(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error"): void {
+  const safe = sanitizeTerminalMultilineText(redactHighConfidenceSecrets(message).text);
+  ctx.ui.notify(safe, level);
+}
 
 function syncWebActiveTools(pi: ExtensionAPI, shouldBeActive: boolean): void {
   if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
@@ -51,38 +57,43 @@ function evaluateAndSyncWebTools(
   syncWebActiveTools(pi, avail.status === "active");
   if (notifyOnError && avail.status === "error") {
     const msg = avail.error.startsWith("[web] ") ? avail.error : `[web] ${avail.error}`;
-    ctx.ui.notify(sanitizeTerminalInlineText(msg), "warning");
+    safeNotify(ctx, sanitizeTerminalInlineText(msg), "warning");
   }
   return avail;
 }
 
-function formatWebStatusMessage(avail: WebAvailabilityResult): string {
-  if (avail.status === "disabled") return "Web search/fetch: disabled (web.enabled=false).";
-  if (avail.status === "unconfigured") {
-    return "Web search/fetch: inactive (unconfigured — configure DeepSeek, Kimi/Moonshot, or GLM auth or env key to enable).";
+function formatWebStatusMessage(avail: WebAvailabilityResult, savedPrefix?: string): string {
+  const prefix = savedPrefix ? `${savedPrefix} ` : "";
+  if (avail.status === "disabled") {
+    return `${prefix}Web search/fetch: disabled (web.enabled=false${savedPrefix ? "; run /web on or /web auto to enable" : ""}).`;
   }
-  if (avail.status === "error") return `Web search/fetch: error — ${avail.error}`;
-  return `Web search/fetch: active (provider=${avail.provider}, source=${avail.source}, baseUrl=${avail.endpoints.baseUrl}).`;
+  if (avail.status === "unconfigured") {
+    return `${prefix}Web search/fetch: inactive (unconfigured — run /login or set DEEPSEEK_API_KEY, MOONSHOT_API_KEY, or ZHIPU_API_KEY/ZAI_API_KEY to enable).`;
+  }
+  if (avail.status === "error") return `${prefix}Web search/fetch: error — ${avail.error}`;
+  return `${prefix}Web search/fetch: active (provider=${avail.provider}, source=${avail.source}, baseUrl=${avail.endpoints.baseUrl}).`;
 }
 
 function parseWebCommandPatch(
   rawArgs: string,
-): { kind: "status" } | { kind: "patch"; patch: WebConfigPatch } | { kind: "usage" } {
+): { kind: "status" } | { kind: "patch"; patch: WebConfigPatch; savedPrefix?: string } | { kind: "usage" } {
   const tokens = rawArgs.trim().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0 || tokens[0] === "status") return { kind: "status" };
-  if (tokens.length === 1 && tokens[0] === "on") return { kind: "patch", patch: { enabled: true } };
-  if (tokens.length === 1 && tokens[0] === "off") return { kind: "patch", patch: { enabled: false } };
-  if (tokens.length === 1 && tokens[0] === "auto") return { kind: "patch", patch: { enabled: "auto" } };
-  if (tokens.length === 2 && tokens[0] === "provider") {
+  const head = tokens[0]?.toLowerCase();
+  if (tokens.length === 0 || head === "status") return { kind: "status" };
+  if (tokens.length === 1 && head === "on") return { kind: "patch", patch: { enabled: true } };
+  if (tokens.length === 1 && head === "off") return { kind: "patch", patch: { enabled: false } };
+  if (tokens.length === 1 && head === "auto") return { kind: "patch", patch: { enabled: "auto" } };
+  if (tokens.length === 2 && head === "provider") {
     const val = tokens[1]!.toLowerCase();
-    if (val === "auto") return { kind: "patch", patch: { provider: null } };
-    if (isValidWebProviderId(val)) return { kind: "patch", patch: { provider: val } };
+    if (val === "auto") return { kind: "patch", patch: { provider: null }, savedPrefix: "Saved web.provider=auto." };
+    if (isValidWebProviderId(val)) return { kind: "patch", patch: { provider: val }, savedPrefix: `Saved web.provider=${val}.` };
   }
   return { kind: "usage" };
 }
 
 function getWebArgumentCompletions(prefix: string) {
   const trimmed = prefix.trimStart();
+  const lower = trimmed.toLowerCase();
   const baseOptions = [
     { value: "status", label: "status", description: "Show web search/fetch status and active provider" },
     { value: "on", label: "on", description: "Enable web search/fetch (persisted to tea.local.json)" },
@@ -90,13 +101,13 @@ function getWebArgumentCompletions(prefix: string) {
     { value: "auto", label: "auto", description: "Auto-enable when supported credentials exist" },
     { value: "provider ", label: "provider <auto|deepseek|kimi|glm>", description: "Select web provider" },
   ];
-  if (trimmed.startsWith("provider ")) {
-    const sub = trimmed.slice("provider ".length).toLowerCase();
+  if (lower.startsWith("provider ")) {
+    const sub = lower.slice("provider ".length);
     return ["auto", "deepseek", "kimi", "glm"]
       .filter((p) => p.startsWith(sub))
       .map((p) => ({ value: `provider ${p}`, label: `provider ${p}`, description: `Use ${p}` }));
   }
-  return baseOptions.filter((o) => o.value.startsWith(trimmed.toLowerCase()));
+  return baseOptions.filter((o) => o.value.startsWith(lower));
 }
 
 export function registerWebToolsExtension(
@@ -122,28 +133,32 @@ export function registerWebToolsExtension(
     evaluateAndSyncWebTools(pi, ctx, env, true);
   });
 
+  pi.on("model_select", (_event, ctx) => {
+    evaluateAndSyncWebTools(pi, ctx, env, false);
+  });
+
   pi.registerCommand("web", {
     description: "Inspect or configure native web_search/web_fetch (status|on|off|auto|provider)",
     getArgumentCompletions: getWebArgumentCompletions,
     handler: async (args, ctx) => {
       const parsed = parseWebCommandPatch(args);
       if (parsed.kind === "usage") {
-        ctx.ui.notify(WEB_USAGE, "warning");
+        safeNotify(ctx, WEB_USAGE, "warning");
         return;
       }
       if (parsed.kind === "status") {
         const avail = evaluateAndSyncWebTools(pi, ctx, env, false);
-        ctx.ui.notify(formatWebStatusMessage(avail), avail.status === "error" ? "warning" : "info");
+        safeNotify(ctx, formatWebStatusMessage(avail), avail.status === "error" ? "warning" : "info");
         return;
       }
       const localPath = resolveLocalConfigPath(resolveTeaHome(env));
       const saved = await persistWebConfig(localPath, parsed.patch);
       if (!saved.ok) {
-        ctx.ui.notify(`Failed to save web config: ${saved.error}`, "warning");
+        safeNotify(ctx, `Failed to save web config: ${saved.error}`, "warning");
         return;
       }
       const avail = evaluateAndSyncWebTools(pi, ctx, env, false);
-      ctx.ui.notify(formatWebStatusMessage(avail), avail.status === "error" ? "warning" : "info");
+      safeNotify(ctx, formatWebStatusMessage(avail, parsed.savedPrefix), avail.status === "error" ? "warning" : "info");
     },
   });
 }

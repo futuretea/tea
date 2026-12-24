@@ -32,6 +32,7 @@ interface WorkflowObserverState {
   lastStatKey: string | null;
   lastSnapshot: WorkflowRunSnapshot | null;
   lastObservedBashKey: string | null;
+  lastScannedBashHeadKey: string | null;
   lastSyncedUi: unknown;
   lastSyncedSnapshot: WorkflowRunSnapshot | null;
   openingDashboard?: boolean;
@@ -109,6 +110,7 @@ function resetState(state: WorkflowObserverState): void {
   state.lastStatKey = null;
   state.lastSnapshot = null;
   state.lastObservedBashKey = null;
+  state.lastScannedBashHeadKey = null;
   state.lastSyncedUi = null;
   state.lastSyncedSnapshot = null;
 }
@@ -197,17 +199,23 @@ function syncFromBranchBashExecution(
   notifyOnTerminalTransition: boolean,
 ): boolean {
   const bashEntries = extractBashExecutionsSinceRunEntry(ctx);
+  const head = bashEntries[0];
+  if (!head) return false;
+  const headKey = `${head.index}\0${head.command}\0${head.output}`;
+  if (headKey === state.lastObservedBashKey || headKey === state.lastScannedBashHeadKey) return false;
   for (const entry of bashEntries) {
     const key = `${entry.index}\0${entry.command}\0${entry.output}`;
-    if (key === state.lastObservedBashKey) return false;
+    if (key === state.lastObservedBashKey || key === state.lastScannedBashHeadKey) break;
     const hints = extractWorkflowRunHintsFromBash(entry.command, entry.output, ctx.cwd, env);
     const newest = hints[hints.length - 1];
     if (newest) {
-      state.lastObservedBashKey = key;
+      state.lastObservedBashKey = headKey;
+      state.lastScannedBashHeadKey = headKey;
       pinActiveRunPath(pi, ctx, state, newest, notifyOnTerminalTransition);
       return true;
     }
   }
+  state.lastScannedBashHeadKey = headKey;
   return false;
 }
 
@@ -326,6 +334,7 @@ export function registerWorkflowObserverExtension(
     lastStatKey: null,
     lastSnapshot: null,
     lastObservedBashKey: null,
+    lastScannedBashHeadKey: null,
     lastSyncedUi: null,
     lastSyncedSnapshot: null,
     openingDashboard: false,

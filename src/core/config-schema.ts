@@ -216,6 +216,7 @@ export interface SyncPiSettingsResult {
   settingsPath: string;
   syncedKeys: string[];
   warnings: string[];
+  bundledExtensions?: BundledExtensionsConfig;
 }
 
 export const NON_EXECUTABLE_PI_KEYS = [

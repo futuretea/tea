@@ -6,6 +6,7 @@ import type {
   SubagentEffort,
 } from "../core/config-layers.js";
 import type { DoctorWebCheck } from "../core/config/web/auth.js";
+import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import type { SkillBudgetReport } from "../core/mounts.js";
 
 export interface DoctorSubagentModelCheck {
@@ -120,31 +121,49 @@ function collectDoctorNextSteps(report: DoctorReport): string[] {
   if (report.gates.some((g) => g.requiresTrust && g.trustStatus && g.trustStatus !== "trusted")) {
     steps.push("Run 'tea trust approve' to authorize repository gates in this project.");
   }
+  const missingBlockGates = report.gates.filter((g) => g.enabled && g.onMissing === "block" && !g.binaryFound);
+  if (missingBlockGates.length > 0) {
+    const names = missingBlockGates.map((g) => sanitizeTerminalInlineText(g.id)).join(", ");
+    steps.push(`Install missing blocking gate binary (gates: ${names}) or adjust gate onMissing/enabled in tea.config.json.`);
+  }
+  if (report.subagentModelChecks.some((c) => !c.ok)) {
+    steps.push("Update failing subagent model refs via '/agents model' or tea.config.json (subagents.defaultModel / profiles).");
+  }
+  if (report.routingModelChecks.some((c) => !c.ok)) {
+    steps.push("Fix failing smart-routing model refs in tea.config.json (routing.routes) or authenticate their providers via '/login'.");
+  }
+  if (report.advisorModelChecks.some((c) => !c.ok)) {
+    steps.push("Fix failing advisor model config via '/advisor' or tea.config.json (advisor.model / summaryModel).");
+  }
+  if (!report.webCheck.ok) {
+    steps.push("Configure web search credentials (DEEPSEEK_API_KEY / MOONSHOT_API_KEY / ZAI_API_KEY or '/login') or run '/web off'.");
+  }
   if (report.trustLedger.corrupt) {
-    steps.push(`Inspect or repair corrupted trust store at ${join(report.profile.teaHome, "trust.json")}.`);
+    steps.push(`Inspect or repair corrupted trust store at ${sanitizeTerminalInlineText(join(report.profile.teaHome, "trust.json"))}.`);
   }
   return steps;
 }
 
 function formatWebDoctorLine(webCheck: DoctorWebCheck): string {
   if (webCheck.status === "active") {
-    return `- Web Search: active (provider=${webCheck.provider}, source=${webCheck.source}, baseUrl=${webCheck.baseUrl})`;
+    return `- Web Search: active (provider=${sanitizeTerminalInlineText(webCheck.provider ?? "")}, source=${sanitizeTerminalInlineText(webCheck.source ?? "")}, baseUrl=${sanitizeTerminalInlineText(webCheck.baseUrl ?? "")})`;
   }
   if (webCheck.status === "disabled") return "- Web Search: disabled (web.enabled=false)";
   if (webCheck.status === "unconfigured") return "- Web Search: inactive (unconfigured)";
-  return `- Web Search: ERROR (${webCheck.error ?? "misconfigured"})`;
+  return `- Web Search: ERROR (${sanitizeTerminalInlineText(webCheck.error ?? "misconfigured")})`;
 }
 
 function formatDoctorHeaderLines(report: DoctorReport): string[] {
   const g = report.guardrails;
   const onOff = (flag: boolean) => (flag ? "on" : "off");
+  const safeSources = report.config.sources.map((s) => sanitizeTerminalInlineText(s));
   return [
     `tea doctor (${report.ok ? "OK" : "ISSUES DETECTED"})`,
-    `- Node: ${report.node.version} (${report.node.ok ? "ok" : "requires >=22.19.0"})`,
-    `- Pi: ${report.pi.version ?? "unavailable"} [${report.pi.source}] (${report.pi.ok ? "ok" : "requires >=1.9.0"})`,
+    `- Node: ${sanitizeTerminalInlineText(report.node.version)} (${report.node.ok ? "ok" : "requires >=22.19.0"})`,
+    `- Pi: ${sanitizeTerminalInlineText(report.pi.version ?? "unavailable")} [${report.pi.source}] (${report.pi.ok ? "ok" : "requires >=1.9.0"})`,
     `- Bundled tools: tea-mcp=${report.bundledTools.teaMcp.available ? `ok [${report.bundledTools.teaMcp.source}]` : "missing"} | tea-guard=${report.bundledTools.teaGuard.available ? `ok [${report.bundledTools.teaGuard.source}]` : "missing"} | tea-workflow=${report.bundledTools.teaWorkflow.available ? `ok [${report.bundledTools.teaWorkflow.source}]` : "missing"}`,
-    `- Profile (TEA_HOME): ${report.profile.teaHome} | settings=${report.profile.settingsExists ? "yes" : "no"} | auth=${report.profile.authConfigured ? "configured" : "missing"}`,
-    `- Config sources: ${report.config.sources.length > 0 ? report.config.sources.join(", ") : "defaults only"}`,
+    `- Profile (TEA_HOME): ${sanitizeTerminalInlineText(report.profile.teaHome)} | settings=${report.profile.settingsExists ? "yes" : "no"} | auth=${report.profile.authConfigured ? "configured" : "missing"}`,
+    `- Config sources: ${safeSources.length > 0 ? safeSources.join(", ") : "defaults only"}`,
     formatMountsLine(report.mounts),
     `- Guardrails: readonly=${onOff(g.readonly)} | gitWriteAuth=${onOff(g.gitWriteAuth)} | secretDrop=${onOff(g.secretDrop)} | protectedPaths=${g.protectedPathsCount}`,
     formatWebDoctorLine(report.webCheck),
@@ -155,13 +174,13 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
 function formatDoctorModelCheckLines(report: DoctorReport): string[] {
   const lines: string[] = [];
   for (const check of report.subagentModelChecks) {
-    lines.push(`  * subagent model ${check.role}: ${check.model} (${check.ok ? "ok" : `error: ${check.error ?? "unresolved"}`})`);
+    lines.push(`  * subagent model ${sanitizeTerminalInlineText(check.role)}: ${sanitizeTerminalInlineText(check.model)} (${check.ok ? "ok" : `error: ${sanitizeTerminalInlineText(check.error ?? "unresolved")}`})`);
   }
   for (const check of report.routingModelChecks) {
-    lines.push(`  * routing model ${check.routeId}.${check.role}: ${check.model} (${check.ok ? "ok" : `error: ${check.error ?? "unresolved"}`})`);
+    lines.push(`  * routing model ${sanitizeTerminalInlineText(check.routeId)}.${sanitizeTerminalInlineText(check.role)}: ${sanitizeTerminalInlineText(check.model)} (${check.ok ? "ok" : `error: ${sanitizeTerminalInlineText(check.error ?? "unresolved")}`})`);
   }
   for (const check of report.advisorModelChecks) {
-    lines.push(`  * advisor ${check.role}: ${check.model || "(unset)"} (${check.ok ? "ok" : `error: ${check.error ?? "unresolved"}`})`);
+    lines.push(`  * advisor ${check.role}: ${sanitizeTerminalInlineText(check.model || "(unset)")} (${check.ok ? "ok" : `error: ${sanitizeTerminalInlineText(check.error ?? "unresolved")}`})`);
   }
   return lines;
 }
@@ -169,21 +188,21 @@ function formatDoctorModelCheckLines(report: DoctorReport): string[] {
 export function formatDoctorReportLines(report: DoctorReport): string[] {
   const lines = formatDoctorHeaderLines(report);
   if (report.mounts.agents.length > 0) {
-    lines.push(`  * agents: ${report.mounts.agents.map((a) => `${a.name}[${formatAgentProfileBadge(a)}]`).join(", ")}`);
+    lines.push(`  * agents: ${report.mounts.agents.map((a) => `${sanitizeTerminalInlineText(a.name)}[${sanitizeTerminalInlineText(formatAgentProfileBadge(a))}]`).join(", ")}`);
   }
   if (report.mounts.budget.exceeded && report.mounts.budget.warning) {
-    lines.push(`  ! advisory: ${report.mounts.budget.warning}`);
+    lines.push(`  ! advisory: ${sanitizeTerminalInlineText(report.mounts.budget.warning)}`);
   }
   for (const gate of report.gates) {
-    const trustPart = gate.trustStatus ? ` trust=${gate.trustStatus}` : "";
-    lines.push(`  * gate ${gate.id}: enabled=${gate.enabled} onMissing=${gate.onMissing} bin=${gate.binaryFound ? "found" : "missing"}${trustPart}`);
+    const trustPart = gate.trustStatus ? ` trust=${sanitizeTerminalInlineText(gate.trustStatus)}` : "";
+    lines.push(`  * gate ${sanitizeTerminalInlineText(gate.id)}: enabled=${gate.enabled} onMissing=${gate.onMissing} bin=${gate.binaryFound ? "found" : "missing"}${trustPart}`);
   }
   lines.push(...formatDoctorModelCheckLines(report));
   for (const issue of report.blockingIssues) {
-    lines.push(`  x blocking: ${issue}`);
+    lines.push(`  x blocking: ${sanitizeTerminalInlineText(issue)}`);
   }
   for (const w of [...report.config.warnings, ...report.mounts.warnings]) {
-    lines.push(`  ! warning: ${w}`);
+    lines.push(`  ! warning: ${sanitizeTerminalInlineText(w)}`);
   }
   for (const step of collectDoctorNextSteps(report)) {
     lines.push(`  > next: ${step}`);

@@ -27,7 +27,7 @@ import {
   restoreRewindSnapshot,
 } from "../../core/tui/rewind/snapshot-store.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
-import { isEffectiveSessionReadonly } from "../plan/plan-state.js";
+import { isEffectiveSessionReadonly, isSessionPlanReadonlyActive } from "../plan/plan-state.js";
 import { getSessionBranchEntries, isInteractiveTuiMode } from "../session/branch-state.js";
 
 export interface RewindPanelTui {
@@ -47,7 +47,7 @@ export class TeaRewindPanel {
   private closed = false;
 
   constructor(
-    params: { candidates: readonly RewindCandidate[]; readonlyActive: boolean; isGitRepo: boolean },
+    params: { candidates: readonly RewindCandidate[]; readonlyActive: boolean; readonlyReason?: "readonly" | "plan"; isGitRepo: boolean },
     tui: RewindPanelTui,
     theme: FooterThemeAdapter,
     onDone: (outcome: RewindPanelOutcome) => void,
@@ -179,6 +179,7 @@ async function tryComputeDiffStats(params: {
 }
 
 const MAX_DIFF_CONCURRENCY = 6;
+const MAX_UPFRONT_DIFF_HASHES = 12;
 
 async function computeDiffStatsBounded(params: {
   hashes: readonly string[];
@@ -232,7 +233,7 @@ async function enrichCandidatesWithDiffs(params: {
 
   const uniqueHashes = [
     ...new Set<string>(params.candidates.map((c) => c.snapshot?.treeHash).filter((h): h is string => Boolean(h))),
-  ];
+  ].slice(0, MAX_UPFRONT_DIFF_HASHES);
   const diffCache = await computeDiffStatsBounded({
     hashes: uniqueHashes,
     teaHome: params.teaHome,
@@ -326,14 +327,52 @@ async function applyRewindSelection(params: {
   }
 }
 
+async function mountRewindPanelCustom(params: {
+  ctx: ExtensionCommandContext;
+  candidates: readonly RewindCandidate[];
+  readonlyActive: boolean;
+  readonlyReason: "readonly" | "plan";
+  isGitRepo: boolean;
+  signal: AbortSignal | undefined;
+  startEpoch: number;
+  getEpoch: () => number;
+  setActiveCloser: (close: ((outcome: RewindPanelOutcome) => void) | null) => void;
+  clearActiveCloser: (close: (outcome: RewindPanelOutcome) => void) => void;
+}): Promise<RewindPanelOutcome | undefined> {
+  const { ctx, candidates, readonlyActive, readonlyReason, isGitRepo, signal, startEpoch, getEpoch, setActiveCloser, clearActiveCloser } = params;
+  let ownCloser: ((res: RewindPanelOutcome) => void) | null = null;
+  const onAbort = () => ownCloser?.({ kind: "aborted" });
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await ctx.ui.custom<RewindPanelOutcome>((tui, theme, _kb, done) => {
+      const panel = new TeaRewindPanel(
+        { candidates, readonlyActive, readonlyReason, isGitRepo },
+        tui,
+        theme as FooterThemeAdapter,
+        (res) => done(res),
+      );
+      ownCloser = (res) => panel.forceClose(res);
+      if (signal?.aborted || getEpoch() !== startEpoch) panel.forceClose({ kind: "aborted" });
+      else setActiveCloser(ownCloser);
+      return panel;
+    });
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    if (ownCloser) clearActiveCloser(ownCloser);
+  }
+}
+
 async function handleRewindCommand(params: {
   pi: ExtensionAPI;
   env: NodeJS.ProcessEnv;
   ctx: ExtensionCommandContext;
   getEpoch: () => number;
   setActiveCloser: (close: ((outcome: RewindPanelOutcome) => void) | null) => void;
+  clearActiveCloser: (close: (outcome: RewindPanelOutcome) => void) => void;
 }): Promise<void> {
-  const { pi, env, ctx, getEpoch, setActiveCloser } = params;
+  const { pi, env, ctx, getEpoch, setActiveCloser, clearActiveCloser } = params;
+  const signal = ctx.signal;
+  if (signal?.aborted) return;
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") {
     ctx.ui?.notify?.("/rewind requires interactive TUI mode.", "warning");
     return;
@@ -347,8 +386,9 @@ async function handleRewindCommand(params: {
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
   const repoRoot = await resolveRewindRepoRoot(ctx.cwd, env);
-  if (getEpoch() !== startEpoch) return;
+  if (signal?.aborted || getEpoch() !== startEpoch) return;
   const readonlyActive = isEffectiveReadonly(ctx, env);
+  const readonlyReason: "readonly" | "plan" = isSessionPlanReadonlyActive(ctx, env) ? "plan" : "readonly";
   const rawCandidates = buildRewindCandidates({
     branchEntries: getSessionBranchEntries(ctx),
     allEntries: getAllSessionEntries(ctx),
@@ -367,25 +407,21 @@ async function handleRewindCommand(params: {
     protectedPaths: effective.guardrails.protectedPaths,
     env,
   });
-  if (getEpoch() !== startEpoch) return;
+  if (signal?.aborted || getEpoch() !== startEpoch) return;
 
-  let outcome: RewindPanelOutcome | undefined;
-  try {
-    outcome = await ctx.ui.custom<RewindPanelOutcome>((tui, theme, _kb, done) => {
-      const panel = new TeaRewindPanel(
-        { candidates, readonlyActive, isGitRepo: repoRoot !== null },
-        tui,
-        theme as FooterThemeAdapter,
-        (res) => done(res),
-      );
-      setActiveCloser((res) => panel.forceClose(res));
-      return panel;
-    });
-  } finally {
-    setActiveCloser(null);
-  }
-
-  if (getEpoch() === startEpoch && outcome?.kind === "selected") {
+  const outcome = await mountRewindPanelCustom({
+    ctx,
+    candidates,
+    readonlyActive,
+    readonlyReason,
+    isGitRepo: repoRoot !== null,
+    signal,
+    startEpoch,
+    getEpoch,
+    setActiveCloser,
+    clearActiveCloser,
+  });
+  if (!signal?.aborted && getEpoch() === startEpoch && outcome?.kind === "selected") {
     await applyRewindSelection({ pi, ctx, env, outcome, repoRoot, readonlyActive });
   }
 }
@@ -500,6 +536,7 @@ function createPendingSnapshotCoordinator(pi: ExtensionAPI, env: NodeJS.ProcessE
 export function registerRewindExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   const snapshots = createPendingSnapshotCoordinator(pi, env);
   let sessionEpoch = 0;
+  let panelOpen = false;
   let closeActivePanel: ((outcome: RewindPanelOutcome) => void) | null = null;
 
   const resetPending = (ctx?: ExtensionContext) => {
@@ -526,16 +563,23 @@ export function registerRewindExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
   pi.registerCommand("rewind", {
     description: "Rewind conversation and/or workspace files to a previous turn checkpoint",
     async handler(_args, ctx) {
-      if (typeof ctx.isIdle !== "function" || ctx.isIdle()) {
-        await snapshots.settleAndBind(ctx);
+      if (panelOpen) return;
+      panelOpen = true;
+      try {
+        if (typeof ctx.isIdle !== "function" || ctx.isIdle()) {
+          await snapshots.settleAndBind(ctx);
+        }
+        await handleRewindCommand({
+          pi,
+          env,
+          ctx,
+          getEpoch: () => sessionEpoch,
+          setActiveCloser: (fn) => { closeActivePanel = fn; },
+          clearActiveCloser: (fn) => { if (closeActivePanel === fn) closeActivePanel = null; },
+        });
+      } finally {
+        panelOpen = false;
       }
-      await handleRewindCommand({
-        pi,
-        env,
-        ctx,
-        getEpoch: () => sessionEpoch,
-        setActiveCloser: (fn) => { closeActivePanel = fn; },
-      });
     },
   });
 }

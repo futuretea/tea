@@ -71,6 +71,7 @@ export class ToolTimelineGroupTracker {
   private readonly nodesByGroup = new Map<number, ToolGroupNode[]>();
   private readonly partialCountByEpoch = new Map<number, number>();
   private readonly expandedCountByEpoch = new Map<number, number>();
+  private readonly manualEpochOverride = new Map<number, boolean>();
   private readonly epochRevisions = new Map<number, number>();
   private readonly thinkingDurations = new Map<string, number>();
   private resetVersion = 0;
@@ -99,6 +100,7 @@ export class ToolTimelineGroupTracker {
     this.nodesByGroup.clear();
     this.partialCountByEpoch.clear();
     this.expandedCountByEpoch.clear();
+    this.manualEpochOverride.clear();
     this.epochRevisions.clear();
     this.thinkingDurations.clear();
     this.resetVersion += 1;
@@ -144,6 +146,8 @@ export class ToolTimelineGroupTracker {
         addToIndexList(this.nodesByGroup, groupId, node);
       }
     }
+    const oldOverride = this.manualEpochOverride.get(oldEpoch);
+    if (oldOverride !== undefined) this.manualEpochOverride.set(oldEpoch + 1, oldOverride);
     this.touchEpoch(oldEpoch);
     this.scheduleInvalidate(affected);
   }
@@ -218,7 +222,20 @@ export class ToolTimelineGroupTracker {
 
   isEpochExpanded(id: string): boolean {
     const node = this.byId.get(id);
-    return node ? (this.expandedCountByEpoch.get(node.epoch) ?? 0) > 0 : false;
+    if (!node) return false;
+    const override = this.manualEpochOverride.get(node.epoch);
+    if (override !== undefined) return override;
+    return (this.expandedCountByEpoch.get(node.epoch) ?? 0) > 0;
+  }
+
+  toggleEpochManualExpand(id: string): boolean {
+    const node = this.byId.get(id);
+    if (!node) return false;
+    const nextExpanded = !this.isEpochExpanded(id);
+    this.manualEpochOverride.set(node.epoch, nextExpanded);
+    this.touchEpoch(node.epoch);
+    this.scheduleInvalidate(this.getEpochNodes(node.epoch));
+    return nextExpanded;
   }
 
   isGroupLeader(id: string): boolean {
@@ -254,6 +271,7 @@ export class ToolTimelineGroupTracker {
     }
     if (prevExpanded !== existing.expanded) {
       adjustEpochCount(this.expandedCountByEpoch, existing.epoch, existing.expanded ? 1 : -1);
+      this.manualEpochOverride.delete(existing.epoch);
     }
     if (!prevError && existing.isError) {
       const oldMembers = this.getGroupMembers(existing.groupId);
