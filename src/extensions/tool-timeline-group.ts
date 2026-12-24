@@ -3,7 +3,6 @@ export {
   type ToolBulletRenderOptions,
   type ToolGroupCategory,
   type ToolGroupNode,
-  type ToolRailPosition,
   type ToolTimelineTheme,
   classifyToolCategory,
   countDiffLineStats,

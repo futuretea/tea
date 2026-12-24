@@ -301,7 +301,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  it("formats operable keycap hints, epoch tree rails, compact edit diffs, redacted error tails, and streaming thinking tails", async () => {
+  it("formats operable keycap hints, flat epoch bullet chains, compact edit diffs, redacted error tails, and streaming thinking tails", async () => {
     const taggedTheme = {
       fg: (c: string, s: string) => `<${c}>${s}</${c}>`,
       bold: (s: string) => `<b>${s}</b>`,
@@ -323,13 +323,16 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       id: "b1", toolName: "bash", category: "run", epoch: 1, label: "pnpm test",
       isPartial: false, isError: false, expanded: false, groupId: 2,
     };
-    const railLines = formatEpochToolLines([readNodes, [runNode]], 80, 1, ANY_ANSI_THEME);
-    const railRendered = await renderInVirtualTerminal(railLines, { cols: 80 });
-    expect(railRendered.wrappedRows).toEqual([]);
-    expect(railRendered.rows[0]).toContain("┌ ● Explored 5 files (a.ts, b.ts, c.ts, +2)");
-    expect(railRendered.rows[1]).toContain("└ ● Ran (pnpm test) (ctrl+o to expand)");
+    const bulletLines = formatEpochToolLines([readNodes, [runNode]], 80, 1, ANY_ANSI_THEME);
+    const bulletRendered = await renderInVirtualTerminal(bulletLines, { cols: 80 });
+    expect(bulletRendered.wrappedRows).toEqual([]);
+    expect(bulletRendered.rows[0]).toContain("● Explored 5 files (a.ts, b.ts, c.ts, +2)");
+    expect(bulletRendered.rows[1]).toContain("● Ran (pnpm test) (ctrl+o to expand)");
+    for (const row of bulletRendered.rows) {
+      expect(row).not.toMatch(/[┌├└│]/);
+    }
 
-    // Long epochs (> 5 groups) fold middle actions on the tree spine without wrapping
+    // Long epochs (> 5 groups) fold middle actions cleanly without tree rails or wrapping
     const longGroups: ToolGroupNode[][] = [
       [{ id: "g1", toolName: "read", category: "explore", epoch: 2, label: "first.ts", isPartial: false, isError: false, expanded: false, groupId: 1 }],
       [{ id: "g2", toolName: "edit", category: "edit", epoch: 2, label: "second.ts", isPartial: false, isError: false, expanded: false, groupId: 2 }],
@@ -347,11 +350,14 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       expect(folded).toHaveLength(5);
       const foldedVt = await renderInVirtualTerminal(folded, { cols });
       expect(foldedVt.wrappedRows).toEqual([]);
-      expect(foldedVt.rows[0]).toContain("┌ ● Explored 1 file (first.ts)");
-      expect(foldedVt.rows[1]).toContain("├ ● Edited 1 file (second.ts)");
-      expect(foldedVt.rows[2]).toContain("│ … 4 more actions (2 reads, 1 edit, 1 command: 1 failed)");
-      expect(foldedVt.rows[3]).toContain("├ ● Edited 1 file (penult.ts)");
-      expect(foldedVt.rows[4]).toContain("└ ● Ran (git status -s) (ctrl+o to expand)");
+      expect(foldedVt.rows[0]).toContain("● Explored 1 file (first.ts)");
+      expect(foldedVt.rows[1]).toContain("● Edited 1 file (second.ts)");
+      expect(foldedVt.rows[2]).toContain("… 4 more actions (2 reads, 1 edit, 1 command: 1 failed)");
+      expect(foldedVt.rows[3]).toContain("● Edited 1 file (penult.ts)");
+      expect(foldedVt.rows[4]).toContain("● Ran (git status -s) (ctrl+o to expand)");
+      for (const row of foldedVt.rows) {
+        expect(row).not.toMatch(/[┌├└│]/);
+      }
     }
 
     // /btw overlay uses the same flat bullet + top-3,+N + middle-folding timeline without (ctrl+o to expand)
@@ -390,9 +396,10 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     const btwVt = await renderInVirtualTerminal(btwLines, { cols: 80, rows: btwLines.length + 2 });
     expect(btwVt.wrappedRows).toEqual([]);
     const btwText = btwVt.rows.join("\n");
-    expect(btwText).toContain("┌ ● Explored 4 files (one.ts, two.ts, three.ts, +1)");
-    expect(btwText).toContain("│ … 3 more actions (1 read, 1 edit, 1 command: 1 failed) …");
-    expect(btwText).toContain("└ ● Ran (git status)");
+    expect(btwText).toContain("● Explored 4 files (one.ts, two.ts, three.ts, +1)");
+    expect(btwText).toContain("… 3 more actions (1 read, 1 edit, 1 command: 1 failed) …");
+    expect(btwText).toContain("● Ran (git status)");
+    expect(btwText).not.toMatch(/[┌├└│]/);
     expect(btwText).not.toContain("ctrl+o to expand");
 
     // /btw leading whitespace text_delta still bumps epoch so earlier tools do not reorder below assistant narration
@@ -422,13 +429,11 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     expect(orderText.indexOf("Middle narration")).toBeGreaterThan(orderText.indexOf("before.ts"));
     expect(orderText.indexOf("after.ts")).toBeGreaterThan(orderText.indexOf("Middle narration"));
 
-    // formatFoldedActionsLine strictly respects narrow widths even when width <= padX (with or without rail)
+    // formatFoldedActionsLine strictly respects narrow widths even when width <= padX
     for (const width of [1, 2, 4, 12]) {
       for (const padX of [1, 2]) {
-        for (const withRail of [false, true]) {
-          const line = formatFoldedActionsLine(longGroups.slice(2, -2), width, padX, ANY_ANSI_THEME, withRail);
-          expect(line.replace(/\x1b\[[0-9;]*m/g, "").length).toBeLessThanOrEqual(width);
-        }
+        const line = formatFoldedActionsLine(longGroups.slice(2, -2), width, padX, ANY_ANSI_THEME);
+        expect(line.replace(/\x1b\[[0-9;]*m/g, "").length).toBeLessThanOrEqual(width);
       }
     }
 

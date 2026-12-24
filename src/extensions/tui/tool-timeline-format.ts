@@ -281,22 +281,10 @@ function formatDiffStatsSuffix(diffStats: { readonly added: number; readonly rem
   return { plain, styled };
 }
 
-export type ToolRailPosition = "only" | "first" | "middle" | "last";
-
-function formatRailPrefix(
-  pad: string,
-  rail: ToolRailPosition | undefined,
-  theme: ToolTimelineTheme,
-): { plain: string; styled: string } {
-  if (!rail || rail === "only") return { plain: pad, styled: pad };
-  const glyph = rail === "first" ? "┌ " : rail === "last" ? "└ " : "├ ";
-  return { plain: `${pad}${glyph}`, styled: `${pad}${theme.fg("dim", glyph)}` };
-}
-
 function formatFailedToolBulletLine(
   last: ToolGroupNode,
   safeWidth: number,
-  prefix: { plain: string; styled: string },
+  pad: string,
   theme: ToolTimelineTheme,
   showExpandHint = true,
   expandHint = "ctrl+o to expand",
@@ -314,8 +302,8 @@ function formatFailedToolBulletLine(
               ? "Fetched"
               : `Ran ${formatToolDisplayName(last.toolName)}`;
   const dot = theme.fg("error", "●");
-  const headPlain = `${prefix.plain}● ${failVerb}`;
-  const headStyled = `${prefix.styled}${dot} ${theme.fg("toolTitle", failVerb)}`;
+  const headPlain = `${pad}● ${failVerb}`;
+  const headStyled = `${pad}${dot} ${theme.fg("toolTitle", failVerb)}`;
   const cue = showExpandHint ? formatExpandCue(expandHint, theme) : "";
   const tailPlain = showExpandHint && expandHint ? ` failed (${expandHint})` : " failed";
   const tailStyled = cue ? ` ${theme.fg("error", "failed")} ${cue}` : ` ${theme.fg("error", "failed")}`;
@@ -331,7 +319,6 @@ export interface ToolBulletRenderOptions {
   readonly runningFilled?: boolean;
   readonly showExpandHint?: boolean;
   readonly expandHint?: string;
-  readonly rail?: ToolRailPosition;
 }
 
 function buildExpandCueSuffix(
@@ -363,15 +350,15 @@ export function formatGroupedToolBulletLine(
   options: ToolBulletRenderOptions = {},
 ): string {
   const safeWidth = Math.max(1, Math.floor(width));
-  const prefix = formatRailPrefix(" ".repeat(Math.max(0, padX)), options.rail, theme);
+  const pad = " ".repeat(Math.max(0, padX));
   const last = nodes[nodes.length - 1]!;
-  if (last.isError) return formatFailedToolBulletLine(last, safeWidth, prefix, theme, options.showExpandHint, options.expandHint);
+  if (last.isError) return formatFailedToolBulletLine(last, safeWidth, pad, theme, options.showExpandHint, options.expandHint);
 
   const anyPartial = nodes.some((n) => n.isPartial);
   const { action, rawDetail, repeatSuffix, diffStats } = buildGroupHeaderAndDetail(nodes, anyPartial);
   const dot = formatBulletDot(anyPartial, options.runningFilled, theme);
-  const headPlain = `${prefix.plain}${dot.plain} ${action}`;
-  const headStyled = `${prefix.styled}${dot.styled} ${theme.fg("toolTitle", action)}`;
+  const headPlain = `${pad}${dot.plain} ${action}`;
+  const headStyled = `${pad}${dot.styled} ${theme.fg("toolTitle", action)}`;
   const cue = buildExpandCueSuffix(Boolean(options.showExpandHint && !anyPartial), options.expandHint, theme);
 
   if (!rawDetail && !diffStats) {
@@ -400,7 +387,6 @@ export function formatFoldedActionsLine(
   width: number,
   padX: number,
   theme: ToolTimelineTheme,
-  withRail = false,
 ): string {
   const safeWidth = Math.max(1, Math.floor(width));
   const pad = " ".repeat(Math.max(0, padX));
@@ -426,8 +412,7 @@ export function formatFoldedActionsLine(
   if (counts.other.total > 0) parts.push(formatFoldedBucket(counts.other.total, counts.other.failed, "tool", "tools"));
   const noun = total === 1 ? "action" : "actions";
   const summary = parts.length > 0 ? `… ${total} more ${noun} (${parts.join(", ")}) …` : `… ${total} more ${noun} …`;
-  const prefix = withRail ? `${pad}${theme.fg("dim", "│ ")}` : pad;
-  return truncateAnsiToWidth(`${prefix}${theme.fg("dim", summary)}`, safeWidth, "…");
+  return truncateAnsiToWidth(`${pad}${theme.fg("dim", summary)}`, safeWidth, "…");
 }
 
 export function formatEpochToolLines(
@@ -439,31 +424,22 @@ export function formatEpochToolLines(
 ): string[] {
   if (groups.length === 0) return [];
   const allowExpandHint = options.showExpandHint !== false;
-  const hasMultiple = groups.length > 1;
-  const renderBullet = (members: readonly ToolGroupNode[], rail: ToolRailPosition, isLast: boolean) =>
+  const renderBullet = (members: readonly ToolGroupNode[], isLast: boolean) =>
     formatGroupedToolBulletLine(members, width, padX, theme, {
       runningFilled: options.runningFilled,
       showExpandHint: allowExpandHint && (isLast || Boolean(members[members.length - 1]?.isError)),
-      rail,
       ...(options.expandHint ? { expandHint: options.expandHint } : {}),
     });
 
   if (groups.length <= FOLD_THRESHOLD_GROUPS) {
-    return groups.map((members, idx) => {
-      const isLast = idx === groups.length - 1;
-      const rail: ToolRailPosition = !hasMultiple ? "only" : idx === 0 ? "first" : isLast ? "last" : "middle";
-      return renderBullet(members, rail, isLast);
-    });
+    return groups.map((members, idx) => renderBullet(members, idx === groups.length - 1));
   }
   const head = groups.slice(0, FOLD_HEAD_GROUPS);
   const middle = groups.slice(FOLD_HEAD_GROUPS, groups.length - FOLD_TAIL_GROUPS);
   const tail = groups.slice(groups.length - FOLD_TAIL_GROUPS);
   return [
-    ...head.map((members, idx) => renderBullet(members, idx === 0 ? "first" : "middle", false)),
-    formatFoldedActionsLine(middle, width, padX, theme, true),
-    ...tail.map((members, idx) => {
-      const isLast = idx === tail.length - 1;
-      return renderBullet(members, isLast ? "last" : "middle", isLast);
-    }),
+    ...head.map((members) => renderBullet(members, false)),
+    formatFoldedActionsLine(middle, width, padX, theme),
+    ...tail.map((members, idx) => renderBullet(members, idx === tail.length - 1)),
   ];
 }
