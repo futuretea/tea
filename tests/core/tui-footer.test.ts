@@ -853,4 +853,69 @@ describe("tui-footer virtual route rendering", () => {
     expect(branchCalls - beforeBranch).toBe(2);
     comp.dispose?.();
   });
+
+  it("keeps priority safety badges ([READONLY], [GIT-ALLOW], [GATE-BYPASS]) visible in compact footer at 40-60 cols even with wide model/virtual-route labels", () => {
+    const badges: Array<[string, string]> = [
+      ["tea-readonly", "[READONLY]"],
+      ["tea-git-allow", "[GIT-ALLOW once]"],
+      ["tea-gate-bypass", "[GATE-BYPASS once]"],
+    ];
+    for (const [key, badge] of badges) {
+      for (const width of [40, 48, 54, 60]) {
+        const linesLongModel = renderTeaFooterLines(
+          {
+            width,
+            layout: "compact",
+            cwd: "/workspace/my-project",
+            gitBranch: "feature/narrow-pane",
+            modelId: "claude-sonnet-4-5-20250929",
+            provider: "anthropic",
+            availableProviderCount: 2,
+            modelSupportsReasoning: true,
+            thinkingLevel: "high",
+            usageTotals: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, cost: 0 },
+            tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
+            extensionStatuses: new Map([[key, badge]]),
+          },
+          COLOR_THEME,
+        );
+        expect(linesLongModel).toHaveLength(1);
+        expect(measureVisibleWidth(linesLongModel[0]!)).toBeLessThanOrEqual(width);
+        const longPlain = stripAnsi(linesLongModel[0]!);
+        expect(longPlain).toContain(badge);
+        expect(longPlain).toContain("anthropic/");
+        if (width <= 54) expect(longPlain).toContain("…");
+
+        const linesVirtual = renderTeaFooterLines(
+          {
+            width,
+            layout: "compact",
+            cwd: "/workspace/my-project",
+            gitBranch: "main",
+            modelId: "smart",
+            provider: "tea",
+            availableProviderCount: 2,
+            thinkingLevel: "off",
+            virtualRoute: {
+              routeId: "smart",
+              physicalProvider: "anthropic",
+              physicalModelId: "claude-sonnet-4-5-20250929",
+              thinkingLevel: "medium",
+              pin: "primary",
+            },
+            usageTotals: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, cost: 0 },
+            tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
+            extensionStatuses: new Map([[key, badge]]),
+          },
+          COLOR_THEME,
+        );
+        expect(linesVirtual).toHaveLength(1);
+        expect(measureVisibleWidth(linesVirtual[0]!)).toBeLessThanOrEqual(width);
+        const virtualPlain = stripAnsi(linesVirtual[0]!);
+        expect(virtualPlain).toContain(badge);
+        expect(virtualPlain).toContain("smart →");
+        expect(virtualPlain).toContain("…");
+      }
+    }
+  });
 });

@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
+import { cleanupSpilledOutputs } from "../../src/core/guard/output-truncation.js";
 import {
   DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY,
   type ParallelSubagentsProgress,
@@ -295,5 +296,58 @@ describe("parallel read-only subagent orchestration", () => {
     expect(res.completed).toBe(2);
     expect(res.failed).toBe(0);
     expect(renderedSnapshots.some((text) => text.includes("running — turn 2/8 · read src/index.ts"))).toBe(true);
+  });
+
+  it("redacts boundary-straddling tokens and PEM private keys before formatParallelSubagentOutput truncation and /tmp spill", () => {
+    const token = `ghp_${"P".repeat(36)}`;
+    const pemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9";
+    const pem = `${"-----BEGIN "}PRIVATE KEY-----\n${pemBody}\n${"-----END "}PRIVATE KEY-----`;
+    const errToken = `ghp_${"Q".repeat(36)}`;
+    // Place token right across the 45% head cut of 6,000 chars (~2,700) and PEM across the tail cut
+    const summary = `${"a".repeat(2_685)} ${token} ${"b".repeat(2_000)} ${pem} ${"c".repeat(2_500)}`;
+
+    try {
+      const formatted = formatParallelSubagentOutput({
+        total: 1,
+        completed: 0,
+        failed: 1,
+        maxConcurrency: 2,
+        durationMs: 15,
+        mutated: false,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        results: [
+          {
+            id: "audit-1",
+            skippedSkills: [],
+            result: {
+              status: "error",
+              summary,
+              error: `token leaked: ${errToken}`,
+              turnsUsed: 1,
+              durationMs: 15,
+              toolsAllowed: ["read"],
+              capability: "readonly",
+              agent: "security",
+              loadedSkills: [],
+              mutated: false,
+            },
+          },
+        ],
+      });
+
+      expect(formatted).not.toContain("ghp_P");
+      expect(formatted).not.toContain("ghp_Q");
+      expect(formatted).not.toContain(pemBody);
+      expect(formatted).toContain("[REDACTED:");
+
+      const spillMatch = /full output saved to\s+(\S+\/output\.log)/i.exec(formatted);
+      expect(spillMatch?.[1]).toBeTruthy();
+      const spilled = readFileSync(spillMatch![1]!, "utf8");
+      expect(spilled).not.toContain(token);
+      expect(spilled).not.toContain(pemBody);
+      expect(spilled).toContain("[REDACTED:");
+    } finally {
+      cleanupSpilledOutputs();
+    }
   });
 });

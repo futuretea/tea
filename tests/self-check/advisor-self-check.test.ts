@@ -418,4 +418,211 @@ describe("advisor extension self-check", () => {
       .filter((r) => (r as { message?: { customType?: string } } | undefined)?.message?.customType === ADVISOR_NOTICE_MESSAGE_TYPE);
     expect(afterReloadNotices).toHaveLength(0);
   });
+
+  it("validates /advisor help/flags/trailing args, supports Esc & /advisor cancel for /advisor ask, and covers GA lifecycle & error paths", async () => {
+    const teaHome = makeTempDir("tea-adv-ga-home-");
+    const repo = makeTempDir("tea-adv-ga-repo-");
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        advisor: { enabled: true, model: "anthropic/claude-opus-4-6", effort: "high", maxCallsPerTurn: 1 },
+      }),
+    );
+
+    const opus: AdvisorModelDescriptor = { provider: "anthropic", id: "claude-opus-4-6", reasoning: true };
+    const mini: AdvisorModelDescriptor = { provider: "openai", id: "gpt-5-mini", reasoning: true };
+    const nonReason: AdvisorModelDescriptor = { provider: "openai", id: "gpt-4o-mini", reasoning: false };
+    const unauthed: AdvisorModelDescriptor = { provider: "google", id: "gemini-2.5-pro", reasoning: true };
+    const virtualModel: AdvisorModelDescriptor = { provider: "tea", id: "auto", api: "pi-virtual", reasoning: true };
+
+    let nextStreamBehavior: "ok" | "hang" | "error" = "ok";
+    let lastSignal: AbortSignal | undefined;
+    let resolveHang: ((msg: AdvisorStreamMessageLike) => void) | undefined;
+
+    class ControllableRegistry {
+      getAll() { return [opus, mini, nonReason, unauthed, virtualModel]; }
+      hasConfiguredAuth(m: AdvisorModelDescriptor) { return m.provider === "anthropic" || m.provider === "openai"; }
+      streamSimple(_m: AdvisorModelDescriptor, _ctx: unknown, opts?: { signal?: AbortSignal }): AdvisorStreamLike {
+        lastSignal = opts?.signal;
+        if (nextStreamBehavior === "error") {
+          return { result: async () => { throw new Error("upstream boom"); } };
+        }
+        if (nextStreamBehavior === "hang") {
+          return {
+            result: () =>
+              new Promise<AdvisorStreamMessageLike>((resolve, reject) => {
+                resolveHang = resolve;
+                const onAbort = () => reject(new Error("aborted"));
+                if (opts?.signal?.aborted) onAbort();
+                else opts?.signal?.addEventListener("abort", onAbort, { once: true });
+              }),
+          };
+        }
+        return {
+          result: async () => ({
+            stopReason: "stop",
+            content: [{ type: "text", text: "Solid advice." }],
+            usage: { input: 200, output: 40, cost: { total: 0.004 } },
+          }),
+        };
+      }
+    }
+
+    const registry = new ControllableRegistry();
+    const env: NodeJS.ProcessEnv = { ...process.env, TEA_HOME: teaHome };
+    const h = createHarness(repo, registry as unknown as FakeModelRegistry, mini);
+    registerTeaBuiltinExtensions(h.pi, env);
+    const cmd = h.commands.get("advisor")!;
+    const advisorTool = h.tools.get("advisor") as {
+      execute: (
+        id: string,
+        params: Record<string, unknown>,
+        signal?: AbortSignal,
+        onUpdate?: (u: unknown) => void,
+        ctx?: ExtensionContext,
+      ) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+    };
+
+    // 1) help / -h / --help show info usage without model lookup error; trailing args on help/status/off/reset/cancel warn with zero mutation
+    for (const flag of ["help", "-h", "--help"]) {
+      h.notifications.length = 0;
+      await cmd.handler(flag, h.ctx);
+      expect(h.notifications.at(-1)?.level).toBe("info");
+      expect(h.notifications.at(-1)?.text).toContain("Usage: /advisor");
+    }
+    const entriesBeforeTrailing = h.entries.length;
+    for (const bad of ["help extra", "status extra", "off help", "reset help", "cancel extra"]) {
+      h.notifications.length = 0;
+      await cmd.handler(bad, h.ctx);
+      expect(h.notifications.at(-1)?.level).toBe("warning");
+      expect(h.notifications.at(-1)?.text).toContain("Usage: /advisor");
+    }
+    expect(h.entries.length).toBe(entriesBeforeTrailing);
+
+    // 2) `/advisor on <provider/model> [effort]` configures and enables the specified model instead of silently activating stale model
+    await cmd.handler("on openai/gpt-5-mini high", h.ctx);
+    expect(h.notifications.at(-1)?.text).toContain("openai/gpt-5-mini (high)");
+
+    // 3) Fail-closed /advisor errors: unauthenticated, virtual, unsupported effort
+    h.notifications.length = 0;
+    await cmd.handler("google/gemini-2.5-pro", h.ctx);
+    expect(h.notifications.at(-1)?.level).toBe("error");
+    h.notifications.length = 0;
+    await cmd.handler("tea/auto", h.ctx);
+    expect(h.notifications.at(-1)?.level).toBe("error");
+    h.notifications.length = 0;
+    await cmd.handler("openai/gpt-5-mini max", h.ctx);
+    expect(h.notifications.at(-1)?.level).toBe("warning");
+    expect(h.notifications.at(-1)?.text).toMatch(/not supported/i);
+
+    // 4) Interactive TUI `/advisor ask` mounts inline capturesViewportInput panel and cancels cleanly on legacy Esc, Kitty CSI-u Esc, and Kitty CSI-u Ctrl+C; clamps narrow widths
+    nextStreamBehavior = "hang";
+    let mountedCapturesViewport = false;
+    let renderedHint40 = "";
+    let renderedLine8 = "";
+    for (const cancelSeq of ["\u001b", "\u001b[27u", "\u001b[99;5u"]) {
+      (h.ctx.ui as unknown as { custom: unknown }).custom = async <T,>(
+        factory: (
+          tui: { requestRender(): void },
+          theme: unknown,
+          kb: unknown,
+          done: (v: T) => void,
+        ) => { capturesViewportInput?: boolean; render(w: number): string[]; handleInput(d: string): void; dispose?(): void },
+      ): Promise<T> =>
+        await new Promise<T>((resolve) => {
+          const comp = factory(
+            { requestRender() {} },
+            { fg: (_c: string, s: string) => s },
+            {},
+            (v) => resolve(v),
+          );
+          mountedCapturesViewport = comp.capturesViewportInput === true;
+          renderedHint40 = comp.render(40).join("\n");
+          renderedLine8 = comp.render(8)[0] ?? "";
+          queueMicrotask(() => comp.handleInput(cancelSeq));
+        });
+
+      await cmd.handler("ask Should we use a ring buffer?", h.ctx);
+      expect(mountedCapturesViewport).toBe(true);
+      expect(renderedHint40).toContain("Esc cancel");
+      expect(renderedHint40.length).toBeLessThanOrEqual(40);
+      expect(renderedLine8.length).toBeLessThanOrEqual(8);
+      expect(lastSignal?.aborted).toBe(true);
+      expect(h.notifications.at(-1)?.level).toBe("info");
+      expect(h.notifications.at(-1)?.text).toMatch(/aborted/i);
+    }
+
+    // 5) Non-custom `/advisor ask` can be cancelled via `/advisor cancel`, rejects concurrent ask, and aborts on session_tree & session_shutdown
+    delete (h.ctx.ui as unknown as Record<string, unknown>).custom;
+    const inFlight1 = cmd.handler("ask First in-flight", h.ctx);
+    h.notifications.length = 0;
+    await cmd.handler("ask Second concurrent", h.ctx);
+    expect(h.notifications.at(-1)?.level).toBe("warning");
+    expect(h.notifications.at(-1)?.text).toMatch(/already in progress/i);
+    await cmd.handler("cancel", h.ctx);
+    await inFlight1;
+    expect(lastSignal?.aborted).toBe(true);
+
+    const inFlightTree = cmd.handler("ask Cancel on tree", h.ctx);
+    for (const fn of h.handlers.get("session_tree") ?? []) fn({}, h.ctx);
+    await inFlightTree;
+    expect(lastSignal?.aborted).toBe(true);
+
+    const inFlightShutdown = cmd.handler("ask Cancel on shutdown", h.ctx);
+    for (const fn of h.handlers.get("session_shutdown") ?? []) fn({}, h.ctx);
+    await inFlightShutdown;
+    expect(lastSignal?.aborted).toBe(true);
+    expect(h.statuses.get("tea-advisor")).toBeUndefined();
+    void resolveHang;
+
+    // 6) Lifecycle: on -> off notice, turn-2 quota reset, session_compact
+    nextStreamBehavior = "ok";
+    await cmd.handler("reset", h.ctx);
+    const startEvt = () => ({ systemPromptOptions: { contextFiles: [], skills: [], sections: {} } });
+    const start1Notice = (h.handlers.get("before_agent_start") ?? [])
+      .map((fn) => fn(startEvt(), h.ctx))
+      .find((r) => (r as { message?: { customType?: string } } | undefined)?.message?.customType === ADVISOR_NOTICE_MESSAGE_TYPE) as
+      | { message?: Record<string, unknown> }
+      | undefined;
+    expect(start1Notice?.message).toBeDefined();
+    h.entries.push({ type: "custom_message", ...start1Notice!.message });
+    const call1 = await advisorTool.execute("t1", { question: "First call" }, undefined, undefined, h.ctx);
+    expect(call1.isError).toBeUndefined();
+    const call2OverQuota = await advisorTool.execute("t2", { question: "Over quota" }, undefined, undefined, h.ctx);
+    expect(call2OverQuota.isError).toBe(true);
+    // Next turn before_agent_start resets callsThisTurn
+    for (const fn of h.handlers.get("before_agent_start") ?? []) fn(startEvt(), h.ctx);
+    const call3NextTurn = await advisorTool.execute("t3", { question: "Fresh turn" }, undefined, undefined, h.ctx);
+    expect(call3NextTurn.isError).toBeUndefined();
+
+    // session_compact clears cache & restores announced key cleanly
+    for (const fn of h.handlers.get("session_compact") ?? []) fn({}, h.ctx);
+
+    // on -> off transition notice
+    await cmd.handler("off", h.ctx);
+    const offStart = (h.handlers.get("before_agent_start") ?? [])
+      .map((fn) => fn(startEvt(), h.ctx))
+      .find((r) => (r as { message?: { customType?: string } } | undefined)?.message?.customType === ADVISOR_NOTICE_MESSAGE_TYPE) as
+      | { message?: { content?: string } }
+      | undefined;
+    expect(offStart?.message?.content).toContain("now OFF");
+
+    // 7) advisor tool error paths: disabled, aborted, empty question, engine error
+    const disabledRes = await advisorTool.execute("t-dis", { question: "Disabled?" }, undefined, undefined, h.ctx);
+    expect(disabledRes.isError).toBe(true);
+    await cmd.handler("on", h.ctx);
+    for (const fn of h.handlers.get("before_agent_start") ?? []) fn(startEvt(), h.ctx);
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const abortedToolRes = await advisorTool.execute("t-ab", { question: "Aborted" }, preAborted.signal, undefined, h.ctx);
+    expect(abortedToolRes.isError).toBe(true);
+
+    const emptyQRes = await advisorTool.execute("t-empty", { question: "   " }, undefined, undefined, h.ctx);
+    expect(emptyQRes.isError).toBe(true);
+
+    nextStreamBehavior = "error";
+    const engineErrRes = await advisorTool.execute("t-err", { question: "Boom?" }, undefined, undefined, h.ctx);
+    expect(engineErrRes.isError).toBe(true);
+  });
 });

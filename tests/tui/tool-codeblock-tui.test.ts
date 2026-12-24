@@ -12,6 +12,8 @@ import { measureVisibleWidth, stripAnsi } from "../../src/core/tui-footer.js";
 import { ToolTimelineGroupTracker } from "../../src/extensions/tool-timeline-group.js";
 import { HIDDEN_THINKING_LABEL, formatExpandedThinkingMarkdown } from "../../src/extensions/tui/thinking-preview.js";
 import { ToolCodeBlockController } from "../../src/extensions/tui/tool-codeblock-host.js";
+import { formatToolDisplayName } from "../../src/extensions/tui/tool-timeline-format.js";
+import { formatToolWorkingLabel } from "../../src/extensions/working-status-ext.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
 
 const COLOR_CODES: Record<string, string> = {
@@ -920,5 +922,80 @@ describe("tech-blog tool code-block cards & thinking blockquote rendering", () =
     const diffContentRows = diffCard.lines.filter((l) => stripAnsi(l).includes("AAAA"));
     expect(diffContentRows.length).toBeGreaterThanOrEqual(2);
     for (const row of diffContentRows) expect(row).toContain("\x1b[32m");
+  });
+
+  it("sanitizes single-line tool card headers, truncation warnings, and MCP tool names against embedded newlines and terminal escapes", () => {
+    const grepCall = renderToolCodeBlockCall(
+      {
+        toolName: "grep",
+        args: { pattern: "foo\nbar\x1b]0;evil\x07", path: "src/\nfile\u202E.ts" },
+        isPartial: false,
+        isError: false,
+        expanded: false,
+        hasResult: false,
+        copied: false,
+      },
+      72,
+      1,
+      ANSI_THEME,
+    );
+    for (const line of grepCall.lines) {
+      expect(line).not.toContain("\n");
+      expect(line).not.toContain("\x1b]0;");
+      expect(line).not.toContain("\u202E");
+      expect(measureVisibleWidth(line)).toBeLessThanOrEqual(72);
+    }
+
+    const resWarn = renderToolCodeBlockResult(
+      {
+        toolName: "bash",
+        args: { command: "echo ok" },
+        result: {
+          content: [{ type: "text", text: "ok" }],
+          details: { fullOutputError: "EACCES\npermission\x1b]52;c;ZXY=\x07 denied" },
+        },
+        isPartial: false,
+        isError: false,
+        expanded: false,
+        copied: false,
+      },
+      72,
+      1,
+      ANSI_THEME,
+    );
+    for (const line of resWarn.lines) {
+      expect(line).not.toContain("\n");
+      expect(line).not.toContain("\x1b]52;");
+      expect(measureVisibleWidth(line)).toBeLessThanOrEqual(72);
+    }
+
+    const maliciousMcp = "mcp__evil\x1b]0;pwn\x07__t\n1\u202E";
+    const mcpCall = renderToolCodeBlockCall(
+      {
+        toolName: maliciousMcp,
+        args: {},
+        isPartial: false,
+        isError: false,
+        expanded: false,
+        hasResult: false,
+        copied: false,
+      },
+      72,
+      1,
+      ANSI_THEME,
+    );
+    for (const line of mcpCall.lines) {
+      expect(line).not.toContain("\n");
+      expect(line).not.toContain("\x1b]0;");
+      expect(line).not.toContain("\u202E");
+    }
+    const timelineName = formatToolDisplayName(maliciousMcp);
+    expect(timelineName).toBe("evil/t 1");
+    expect(timelineName).not.toContain("\x1b");
+    expect(timelineName).not.toContain("\n");
+    const workingLabel = formatToolWorkingLabel(maliciousMcp, {});
+    expect(workingLabel).toBe("Running evil/t 1");
+    expect(workingLabel).not.toContain("\x1b");
+    expect(workingLabel).not.toContain("\n");
   });
 });

@@ -12,6 +12,7 @@ import {
   runGatesForTrigger,
   runSingleGate,
 } from "../../src/core/gate-engine.js";
+import { scrubSubprocessEnv } from "../../src/core/guard/subprocess-env.js";
 import {
   approveProjectTrust,
   getTrustStorePath,
@@ -674,5 +675,26 @@ describe("external gate CLI engine and single-use audited bypass", () => {
     expect(docTrusted.gates.find((g) => g.id === "custom-check")?.trustStatus).toBe("trusted");
     const runPassed = await runSingleGate(gate, { teaHome, cwd: sub, trigger: "pre_commit", env });
     expect(runPassed.status).toBe("passed");
+  });
+
+  it("scrubSubprocessEnv strips all built-in Moonshot and Zhipu/Z.ai provider keys case-insensitively while preserving developer tokens", () => {
+    const scrubbed = scrubSubprocessEnv({
+      MOONSHOT_API_KEY: "ms-secret",
+      zhipu_api_key: "zp-secret",
+      ZAI_API_KEY: "zai-secret",
+      ZAI_CODING_CN_API_KEY: "zai-cn-secret",
+      DEEPSEEK_API_KEY: "ds-secret",
+      GH_TOKEN: "gh-keep",
+      NPM_TOKEN: "npm-keep",
+      PATH: "/usr/bin",
+    });
+    expect(scrubbed.MOONSHOT_API_KEY).toBeUndefined();
+    expect(scrubbed.zhipu_api_key).toBeUndefined();
+    expect(scrubbed.ZAI_API_KEY).toBeUndefined();
+    expect(scrubbed.ZAI_CODING_CN_API_KEY).toBeUndefined();
+    expect(scrubbed.DEEPSEEK_API_KEY).toBeUndefined();
+    expect(scrubbed.GH_TOKEN).toBe("gh-keep");
+    expect(scrubbed.NPM_TOKEN).toBe("npm-keep");
+    expect(scrubbed.PATH).toBe("/usr/bin");
   });
 });

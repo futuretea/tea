@@ -217,6 +217,7 @@ export class TeaHtmlViewPanel {
     }
     const commands = mapTerminalKeyToCdpEvents(data);
     if (commands.length > 0 && this.session) {
+      this.clearTransientWarningStatus();
       void this.session.dispatch(commands);
     }
   }
@@ -244,7 +245,10 @@ export class TeaHtmlViewPanel {
     if (mapped === undefined) return undefined;
     if (mapped === null) return { handled: true, render: false };
 
-    if (event.type === "press") this.pointerCaptured = true;
+    if (event.type === "press") {
+      this.pointerCaptured = true;
+      this.clearTransientWarningStatus();
+    }
     this.forwardViewportMouse(event.type, mapped);
     return {
       handled: true,
@@ -358,6 +362,18 @@ export class TeaHtmlViewPanel {
     this.tui.requestRender();
   }
 
+  private clearTransientWarningStatus(): void {
+    if (
+      this.statusMessage &&
+      this.statusMessage !== "Starting local Chromium session…" &&
+      this.statusMessage !== "Reloading…"
+    ) {
+      this.statusMessage = undefined;
+      this.cachedRender = null;
+      this.tui.requestRender();
+    }
+  }
+
   private triggerReload(): void {
     if (!this.session) return;
     this.statusMessage = "Reloading…";
@@ -452,7 +468,17 @@ function resolveProtectedPathsForCwd(
   env: NodeJS.ProcessEnv,
 ): { readonly ok: true; readonly rules: readonly ProtectedPathRule[] } | { readonly ok: false; readonly error: string } {
   try {
-    const rules = resolveEffectiveConfigCached(resolveTeaHome(env), cwd, env).effective.guardrails.protectedPaths ?? [];
+    const resolved = resolveEffectiveConfigCached(resolveTeaHome(env), cwd, env);
+    const configErrors = resolved.errors.filter(
+      (msg) => !msg.startsWith("[routing] ") && !msg.startsWith("[web] ") && !msg.startsWith("[advisor] "),
+    );
+    if (configErrors.length > 0) {
+      return {
+        ok: false,
+        error: `Failed to resolve protectedPaths guardrails before opening HTML view: ${configErrors[0]}`,
+      };
+    }
+    const rules = resolved.effective.guardrails.protectedPaths ?? [];
     return { ok: true, rules };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);

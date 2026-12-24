@@ -56,6 +56,7 @@ export interface WorkflowPanelInput {
   };
   readonly initialTab?: WorkflowPanelTab;
   readonly signal?: AbortSignal;
+  readonly registerCloser?: (closer: (() => void) | null) => void;
 }
 
 const WORKFLOW_LIVE_REFRESH_MS = 1500;
@@ -75,7 +76,7 @@ interface UiWithCustomPanel {
 function resolveRunTabAction(data: string, run: WorkflowRunSnapshot): WorkflowPanelAction | null {
   const isEnter = matchesKey(data, "enter");
   if ((data === "a" || isEnter) && run.pendingDecisions.length > 0) return { kind: "answer" };
-  if ((data === "r" || isEnter) && run.status === "active") return { kind: "resume", runPath: run.runPath };
+  if (data === "r" && run.status === "active") return { kind: "resume", runPath: run.runPath };
   if (data === "m" && run.status === "active") return { kind: "amend" };
   if (data === "x" && (run.status === "active" || run.status === "blocked")) return { kind: "stop" };
   if (data === "d") return { kind: "detach" };
@@ -213,14 +214,9 @@ export class WorkflowDashboardOverlay {
     this.tui.requestRender();
   }
 
-  private rowKey(row: WorkflowCatalogRow): string {
-    return row.kind === "workflow" ? `wf:${row.entry.name}` : `run:${row.run.runPath}`;
-  }
+  private rowKey(row: WorkflowCatalogRow): string { return row.kind === "workflow" ? `wf:${row.entry.name}` : `run:${row.run.runPath}`; }
 
-  private selectedRowKey(): string | undefined {
-    const row = this.selectedRow();
-    return row ? this.rowKey(row) : undefined;
-  }
+  private selectedRowKey(): string | undefined { const row = this.selectedRow(); return row ? this.rowKey(row) : undefined; }
 
   private resetPendingPreview(): void {
     this.previewGen += 1;
@@ -571,6 +567,7 @@ export class WorkflowDashboardOverlay {
     if (compactChrome) return [topDivider, header, ...body, footer];
     return [topDivider, header, "", ...body, "", footer, renderPanelBottomRule(innerWidth, this.theme)];
   }
+  forceClose(): void { this.finish({ kind: "close" }); }
 }
 
 export async function openWorkflowDashboardOverlay(
@@ -587,12 +584,13 @@ export async function openWorkflowDashboardOverlay(
     const result = await ui.custom<WorkflowPanelAction | undefined>((tui, theme, _kb, done) => {
       const overlay = new WorkflowDashboardOverlay(tui, theme, mergedInput, done);
       overlayRef = overlay;
+      input.registerCloser?.(() => overlay.forceClose());
       return overlay;
     });
     return result ?? { kind: "close" };
   } finally {
-    const active = overlayRef as WorkflowDashboardOverlay | null;
-    active?.dispose();
+    input.registerCloser?.(null);
+    (overlayRef as WorkflowDashboardOverlay | null)?.dispose();
     overlayRef = null;
   }
 }

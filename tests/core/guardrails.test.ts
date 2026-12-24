@@ -897,4 +897,110 @@ describe("runtime guardrails engine", () => {
     applyDefaultBashTimeout("read", readInput, {});
     expect(readInput.timeout).toBeUndefined();
   });
+
+  it("unwraps bundled short option clusters with value arguments across POSIX shells and command wrappers without read-only false positives", () => {
+    const normalState = { readonlyModeEnabled: false, gitWriteAuthorizedOnce: false };
+    const protectedCfg = {
+      ...DEFAULT_CFG,
+      protectedPaths: [{ glob: "**/.state/**", sourceLayer: "shared" as const }],
+    };
+
+    for (const gitCommitCmd of [
+      'bash -euo pipefail -c "git commit -m bundled-euo"',
+      'bash -eo pipefail -c "git commit -m bundled-eo"',
+      'bash -co pipefail "git commit -m bundled-co"',
+      'bash -oo errexit pipefail -c "git commit -m bundled-oo"',
+      'sudo -Eu root git commit -m "sudo-bundled"',
+      'env -iC /tmp git commit -m "env-bundled"',
+      'env -iC /tmp -S "git commit -m env-split-bundled"',
+    ]) {
+      const git = detectGitWriteSubcommand(gitCommitCmd);
+      expect(git.isGitWrite, gitCommitCmd).toBe(true);
+      expect(git.isGitCommit, gitCommitCmd).toBe(true);
+      expect(isShellMutatingCommand(gitCommitCmd), gitCommitCmd).toBe(true);
+      const decision = evaluateToolCallGuardrail(
+        { toolName: "bash", cwd: "/repo", input: { command: gitCommitCmd } },
+        DEFAULT_CFG,
+        normalState,
+      );
+      expect(decision.action, gitCommitCmd).toBe("block");
+    }
+
+    for (const mutatingProtectedCmd of [
+      'bash -euo pipefail -c "rm -f .state/secret"',
+      'bash -co pipefail "rm -f .state/secret"',
+      'find . -print0 | xargs -0I {} rm {} .state/secret',
+      'find . -print0 | xargs -0n 1 rm .state/secret',
+      'sudo -Eu root rm .state/secret',
+      'env -iC /tmp rm .state/secret',
+    ]) {
+      expect(isShellMutatingCommand(mutatingProtectedCmd), mutatingProtectedCmd).toBe(true);
+      const hit = findProtectedPathHitInCommand(mutatingProtectedCmd, protectedCfg.protectedPaths, "/repo");
+      expect(hit, mutatingProtectedCmd).not.toBeNull();
+      const decision = evaluateToolCallGuardrail(
+        { toolName: "bash", cwd: "/repo", input: { command: mutatingProtectedCmd } },
+        protectedCfg,
+        normalState,
+      );
+      expect(decision.action, mutatingProtectedCmd).toBe("block");
+    }
+
+    // Read-only equivalents with bundled short flags must remain non-mutating and allowed
+    for (const safeCmd of [
+      'bash -euo pipefail -c "ls -la"',
+      'bash -co pipefail "git status"',
+      'bash -oo errexit pipefail -c "git diff HEAD~1"',
+      'find . -print0 | xargs -0n 1 ls',
+      'find . -print0 | xargs -0I {} echo {}',
+      'sudo -Eu root git status',
+      'env -iC /tmp git diff',
+    ]) {
+      expect(isShellMutatingCommand(safeCmd), safeCmd).toBe(false);
+      expect(detectGitWriteSubcommand(safeCmd).isGitWrite, safeCmd).toBe(false);
+    }
+  });
+
+  it("handles POSIX backslash-newline line continuations (LF and CRLF) across tokenizer, redirections, wrappers, and guardrails", () => {
+    const envRule = [{ glob: ".env", sourceLayer: "local" as const }];
+
+    for (const gitCmd of [
+      'git \\\n  commit -m "hello"',
+      'git \\\r\n  commit -m "hello-crlf"',
+      'git \\\ncommit -m "no-indent"',
+      'bash \\\n  -c "git commit -m hi"',
+      'env FOO=1 \\\n  git commit -m "env-cont"',
+    ]) {
+      const git = detectGitWriteSubcommand(gitCmd);
+      expect(git.isGitWrite, gitCmd).toBe(true);
+      expect(git.isGitCommit, gitCmd).toBe(true);
+      expect(isShellMutatingCommand(gitCmd), gitCmd).toBe(true);
+    }
+
+    for (const writeCmd of [
+      "env FOO=1 \\\n  rm -rf .env",
+      "sudo \\\n  rm -rf .env",
+      "\\\nrm -rf .env",
+      "echo hi > \\\n  .env",
+      "echo hi > \\\r\n  .env",
+      "echo hi > .e\\\nnv",
+    ]) {
+      expect(isShellMutatingCommand(writeCmd), writeCmd).toBe(true);
+      expect(findProtectedPathHitInCommand(writeCmd, envRule, "/repo")?.glob, writeCmd).toBe(".env");
+    }
+
+    expect(extractRedirectionTargets("echo hi > \\\n  .env")).toEqual([".env"]);
+    expect(extractRedirectionTargets("echo hi > \\\r\n  .env")).toEqual([".env"]);
+    expect(tokenizeSegment("git \\\n  commit -m 'a\\\nb'")).toEqual(["git", "commit", "-m", "a\\\nb"]);
+    expect(tokenizeSegment('echo "a\\\nb"')).toEqual(["echo", "ab"]);
+
+    // Escaped backslash before newline (\\\\\n) splits segments rather than acting as line continuation
+    const escapedBackslashCmd = "echo ok \\\\\nrm -rf .env";
+    expect(splitShellSegments(escapedBackslashCmd)).toEqual(["echo ok \\\\", "rm -rf .env"]);
+    expect(isShellMutatingCommand(escapedBackslashCmd)).toBe(true);
+    expect(findProtectedPathHitInCommand(escapedBackslashCmd, envRule, "/repo")?.glob).toBe(".env");
+
+    // Read-only multi-line commands with continuations remain non-mutating
+    expect(isShellMutatingCommand("git \\\n  diff HEAD~1")).toBe(false);
+    expect(detectGitWriteSubcommand("git \\\n  status --short").isGitWrite).toBe(false);
+  });
 });

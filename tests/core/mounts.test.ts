@@ -381,4 +381,27 @@ describe("external mounts and 3-tier skill evaluation", () => {
     expect(res.skills.always).toEqual([]);
     expect(res.skills.disabled.map((s) => s.name)).toEqual(["safe-alias"]);
   });
+
+  it("derives canonical file-stem names for standalone mounted .md skills without frontmatter.name so siblings do not collide", () => {
+    const root = makeTempDir("tea-mount-standalone-md-");
+    const skillsDir = join(root, "skills");
+    mkdirSync(skillsDir, { recursive: true });
+    const alphaPath = join(skillsDir, "alpha.md");
+    const betaPath = join(skillsDir, "beta.md");
+    const blockedPath = join(skillsDir, "gamma.md");
+    writeFileSync(alphaPath, "# Alpha standalone skill\n", "utf8");
+    writeFileSync(betaPath, "# Beta standalone skill\n", "utf8");
+    writeFileSync(blockedPath, "# Gamma disabled standalone skill\n", "utf8");
+
+    const res = resolveExternalMounts(
+      {
+        rules: [],
+        skills: [alphaPath, betaPath, blockedPath],
+        skillTiers: [{ match: { pathGlob: "**/gamma.md" }, tier: "disabled" }],
+      },
+      root,
+    );
+    expect(res.skills.always.map((s) => s.name)).toEqual(["alpha", "beta"]);
+    expect(res.skills.disabled.map((s) => s.name)).toEqual(["gamma"]);
+  });
 });

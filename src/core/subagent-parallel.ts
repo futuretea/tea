@@ -1,6 +1,7 @@
 import { formatModelRef } from "./agent-cards.js";
 import type { SubagentCapability } from "./config-schema.js";
 import { truncateHeadTail } from "./guard/output-truncation.js";
+import { redactHighConfidenceSecrets } from "./guardrails.js";
 import {
   clipRedactedPreview,
   mergeSubagentUsages,
@@ -321,10 +322,12 @@ export function formatParallelSubagentOutput(res: ParallelReadonlySubagentsResul
       skippedSkills.length > 0
         ? `\nSkipped skills: ${skippedSkills.map((s) => `${s.name} (${s.reason})`).join(", ")}`
         : "";
-    const boundedSummary = result.summary
-      ? truncateHeadTail(result.summary, { maxChars: MAX_PARALLEL_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" }).text
+    const redactedSummary = result.summary ? redactHighConfidenceSecrets(result.summary).text : "";
+    const redactedError = result.error ? redactHighConfidenceSecrets(result.error).text : undefined;
+    const boundedSummary = redactedSummary
+      ? truncateHeadTail(redactedSummary, { maxChars: MAX_PARALLEL_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" }).text
       : "";
-    const body = formatParallelBody(boundedSummary, result.error) || "(no summary returned)";
+    const body = formatParallelBody(boundedSummary, redactedError) || "(no summary returned)";
     return `${meta}${warnings}\n\n${body}`;
   });
   return `${header}\n\n${blocks.join("\n\n---\n\n")}`;

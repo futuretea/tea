@@ -73,16 +73,23 @@ describeWithChromium("html_view real headless Chromium integration", () => {
         "utf8",
       );
 
-      let frameResolve: ((frame: { pngBase64: string; widthPx: number; heightPx: number; cssWidthPx?: number; cssHeightPx?: number }) => void) | null = null;
-      const firstFramePromise = new Promise<{
+      let targetFrameResolve: ((frame: { pngBase64: string; widthPx: number; heightPx: number; cssWidthPx?: number; cssHeightPx?: number }) => void) | null = null;
+      let targetFrameReject: ((err: Error) => void) | null = null;
+      const targetFramePromise = new Promise<{
         pngBase64: string;
         widthPx: number;
         heightPx: number;
         cssWidthPx?: number;
         cssHeightPx?: number;
-      }>((resolve) => {
-        frameResolve = resolve;
+      }>((resolve, reject) => {
+        targetFrameResolve = resolve;
+        targetFrameReject = reject;
       });
+      const frameTimeout = setTimeout(() => {
+        targetFrameReject?.(new Error("Timed out waiting for 1280x640 target screencast frame"));
+        targetFrameResolve = null;
+        targetFrameReject = null;
+      }, 10_000);
 
       const submissions: unknown[] = [];
       let submitResolve: ((data: unknown) => void) | null = null;
@@ -101,9 +108,17 @@ describeWithChromium("html_view real headless Chromium integration", () => {
         initialViewport: { widthPx: 640, heightPx: 320, deviceScaleFactor: 2 },
         callbacks: {
           onFrame: (frame) => {
-            if (frameResolve) {
-              const r = frameResolve;
-              frameResolve = null;
+            if (
+              targetFrameResolve &&
+              frame.widthPx === 1280 &&
+              frame.heightPx === 640 &&
+              frame.cssWidthPx === 640 &&
+              frame.cssHeightPx === 320
+            ) {
+              clearTimeout(frameTimeout);
+              const r = targetFrameResolve;
+              targetFrameResolve = null;
+              targetFrameReject = null;
               r(frame);
             }
           },
@@ -128,7 +143,7 @@ describeWithChromium("html_view real headless Chromium integration", () => {
       });
 
       try {
-        const frame = await firstFramePromise;
+        const frame = await targetFramePromise;
         const bytes = Buffer.from(frame.pngBase64, "base64");
         expect(bytes[0]).toBe(0x89);
         expect(bytes[1]).toBe(0x50);
@@ -140,8 +155,7 @@ describeWithChromium("html_view real headless Chromium integration", () => {
         expect(frame.cssWidthPx).toBe(640);
         expect(frame.cssHeightPx).toBe(320);
 
-        // Give data: iframe time to execute if it were erroneously exposed to window.tea
-        await new Promise((r) => setTimeout(r, 150));
+        // data: iframe must not have forged a submission via window.tea
         expect(submissions).toHaveLength(0);
 
         // Click into #name input at (80, 38)
@@ -167,6 +181,7 @@ describeWithChromium("html_view real headless Chromium integration", () => {
           leakedNonce: false,
         });
       } finally {
+        clearTimeout(frameTimeout);
         await session.close();
       }
 

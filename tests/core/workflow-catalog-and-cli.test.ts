@@ -41,6 +41,8 @@ import {
   extractTwlEnumValues,
   resolveVerifiedWorkflowRepoRoot,
   validateRunsDirSafety,
+  validateAndRenderTwlDraftAsync,
+  validateTwlTextAsync,
   validateTwlTextSync,
   writeRunEvidenceNoteNoSymlink,
 } from "../../src/core/workflow/twl-cli.js";
@@ -264,6 +266,46 @@ describe("Layer 2 workflow templates, catalog, TWL compiler bridge, and safety h
     expect(danglingParentRes.ok ? "" : danglingParentRes.error).toContain("symlink");
   });
 
+  it("enforces the 256 KiB TWL source byte cap across catalog discovery, validation, and saving", async () => {
+    const repo = makeTempDir("tea-wf-size-repo-");
+    const teaHome = makeTempDir("tea-wf-size-home-");
+    const validTwl = BUILTIN_WORKFLOW_TEMPLATES[0]!.sourceText;
+    const oversizedTwl = `${validTwl}\n# ${"a".repeat(256 * 1024 + 64)}\n`;
+    expect(Buffer.byteLength(oversizedTwl, "utf8")).toBeGreaterThan(256 * 1024);
+
+    mkdirSync(join(repo, ".tea", "workflows"), { recursive: true });
+    writeFileSync(join(repo, ".tea", "workflows", "ok-small.twl"), validTwl, "utf8");
+    writeFileSync(join(repo, ".tea", "workflows", "too-large.twl"), oversizedTwl, "utf8");
+
+    const catalog = discoverWorkflowCatalog({ cwd: repo, teaHome });
+    const names = new Set(catalog.map((e) => e.name));
+    expect(names.has("ok-small")).toBe(true);
+    expect(names.has("too-large")).toBe(false);
+
+    const syncRes = validateTwlTextSync(oversizedTwl, repo);
+    expect(syncRes.ok).toBe(false);
+    if (!syncRes.ok) expect(syncRes.error).toContain("262144 byte limit");
+
+    const asyncRes = await validateTwlTextAsync(oversizedTwl, repo);
+    expect(asyncRes.ok).toBe(false);
+    if (!asyncRes.ok) expect(asyncRes.error).toContain("262144 byte limit");
+
+    const draftRes = await validateAndRenderTwlDraftAsync(oversizedTwl, repo);
+    expect(draftRes.ok).toBe(false);
+    if (!draftRes.ok) expect(draftRes.error).toContain("262144 byte limit");
+
+    const saveRes = saveWorkflowDefinition({
+      name: "oversized-save",
+      twlContent: oversizedTwl,
+      scope: "project",
+      cwd: repo,
+      teaHome,
+    });
+    expect(saveRes.ok).toBe(false);
+    if (!saveRes.ok) expect(saveRes.error).toContain("262144 byte limit");
+    expect(existsSync(join(repo, ".tea", "workflows", "oversized-save.twl"))).toBe(false);
+  });
+
   it("coerces typed request params, validates runs_dir safety (including symlinks & Windows paths), and writes symlink-free POSIX evidence notes", () => {
     const repo = makeTempDir("tea-wf-helper-");
     const coerced = coerceTwlRequestParams(
@@ -329,6 +371,9 @@ describe("Layer 2 workflow templates, catalog, TWL compiler bridge, and safety h
     expect(coerceTwlRequestParams({ count: "abc" }, { types: { count: "int" } }).ok).toBe(false);
     expect(validateRunsDirSafety(".tea-workflow/runs", repo).ok).toBe(true);
     expect(validateRunsDirSafety(".git/hooks", repo).ok).toBe(false);
+    expect(validateRunsDirSafety(".GIT/hooks", repo).ok).toBe(false);
+    expect(validateRunsDirSafety(".Git/sub", repo).ok).toBe(false);
+    expect(validateRunsDirSafety("sub/.GIT", repo).ok).toBe(false);
     expect(validateRunsDirSafety("../outside", repo).ok).toBe(false);
     expect(validateRunsDirSafety("C:\\temp\\runs", repo).ok).toBe(false);
     expect(validateRunsDirSafety(".", repo).ok).toBe(false);

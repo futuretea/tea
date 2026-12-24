@@ -312,17 +312,18 @@ async function handleNewCommand(
   rawGoal: string,
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
-): Promise<void> {
+): Promise<boolean> {
   let goal = rawGoal.trim();
   if (!goal && ctx.hasUI) {
     const prompted = await ctx.ui.input("New workflow goal", "e.g. Implement feature with independent code review (max 3 reworks)", {
       signal: ctx.signal,
     });
-    goal = prompted?.trim() ?? "";
+    if (prompted === undefined) return false;
+    goal = prompted.trim();
   }
   if (!goal) {
     ctx.ui.notify("Usage: /wf new <goal description>", "warning");
-    return;
+    return true;
   }
   const { mountedSkillNames, mountedAgents } = loadCatalogContext(ctx.cwd, env);
   pi.sendUserMessage(
@@ -334,6 +335,7 @@ async function handleNewCommand(
     }),
     { deliverAs: "followUp" },
   );
+  return true;
 }
 
 function handleSaveCommand(
@@ -421,36 +423,73 @@ async function applyWorkflowPanelAction(
   ctx: ExtensionContext,
   observer: WorkflowObserverController,
   env: NodeJS.ProcessEnv,
-): Promise<"done" | "reopen_run"> {
-  switch (action.kind) {
-    case "close": return "done";
-    case "run": await handleWorkflowRunSubcommand(pi, action.name, ctx, observer, env, { preferLaunchSheet: true }); return "done";
-    case "new": await handleNewCommand(pi, "", ctx, env); return "done";
-    case "save": handleSaveCommand(pi, "", ctx, env); return "done";
-    case "attach": {
-      const snap = readWorkflowRunSnapshot(action.runPath);
+): Promise<"done" | "reopen_run" | "reopen_catalog"> {
+  const reopenOnCancel = (completed: boolean, tab: "reopen_run" | "reopen_catalog") => (completed ? "done" : tab);
+  const handlers: Record<WorkflowPanelAction["kind"], () => Promise<"done" | "reopen_run" | "reopen_catalog">> = {
+    close: async () => "done",
+    run: async () => {
+      const name = (action as Extract<WorkflowPanelAction, { kind: "run" }>).name;
+      await handleWorkflowRunSubcommand(pi, name, ctx, observer, env, { preferLaunchSheet: true });
+      return "done";
+    },
+    new: async () => reopenOnCancel(await handleNewCommand(pi, "", ctx, env), "reopen_catalog"),
+    save: async () => { handleSaveCommand(pi, "", ctx, env); return "done"; },
+    attach: async () => {
+      const runPath = (action as Extract<WorkflowPanelAction, { kind: "attach" }>).runPath;
+      const snap = readWorkflowRunSnapshot(runPath);
       if (!snap) {
-        notifySafe(ctx, `Unable to read valid workflow run at: ${sanitizeSingleLine(action.runPath)}`, "error");
+        notifySafe(ctx, `Unable to read valid workflow run at: ${sanitizeSingleLine(runPath)}`, "error");
         return "done";
       }
       observer.pinRun(ctx, snap.runPath, false);
       return "reopen_run";
-    }
-    case "answer": await handleWorkflowAnswerSubcommand(pi, "", ctx, observer, env); return "done";
-    case "amend": {
-      const completed = await handleWorkflowAmendSubcommand("", ctx, observer, env);
-      return completed ? "done" : "reopen_run";
-    }
-    case "resume": await handleWorkflowResumeSubcommand(pi, action.runPath ?? "", ctx, observer, env); return "done";
-    case "stop": {
-      const completed = await handleWorkflowStopSubcommand("", ctx, observer, env);
-      return completed ? "done" : "reopen_run";
-    }
-    case "detach":
+    },
+    answer: async () => reopenOnCancel(await handleWorkflowAnswerSubcommand(pi, "", ctx, observer, env), "reopen_run"),
+    amend: async () => reopenOnCancel(await handleWorkflowAmendSubcommand("", ctx, observer, env), "reopen_run"),
+    resume: async () => {
+      const runPath = (action as Extract<WorkflowPanelAction, { kind: "resume" }>).runPath ?? "";
+      return reopenOnCancel(await handleWorkflowResumeSubcommand(pi, runPath, ctx, observer, env), "reopen_run");
+    },
+    stop: async () => reopenOnCancel(await handleWorkflowStopSubcommand("", ctx, observer, env), "reopen_run"),
+    detach: async () => {
       observer.detachRun(ctx);
       ctx.ui.notify("Detached workflow observer for this session.", "info");
       return "done";
+    },
+  };
+  return await handlers[action.kind]();
+}
+
+async function runOverviewFallbackMenu(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  observer: WorkflowObserverController,
+  env: NodeJS.ProcessEnv,
+  catalog: readonly DiscoveredWorkflow[],
+  activeSnap: ReturnType<typeof observer.refreshRun>,
+  isStaleEpoch: () => boolean,
+): Promise<void> {
+  if (activeSnap && (activeSnap.status === "active" || activeSnap.status === "blocked")) {
+    ctx.ui.notify(formatWorkflowStatusReport(activeSnap), "info");
+    return;
   }
+  if (!ctx.hasUI) {
+    ctx.ui.notify(formatWorkflowCatalogList(catalog), "info");
+    return;
+  }
+  const CREATE_LABEL = "+ Create new workflow (/wf new)";
+  const SAVE_LABEL = "+ Crystallize current session (/wf save)";
+  const options = [
+    ...catalog.map((e) => `${sanitizeSingleLine(e.name)} [${e.source}] — ${sanitizeSingleLine(e.description)}`),
+    CREATE_LABEL,
+    SAVE_LABEL,
+  ];
+  const picked = await ctx.ui.select("Workflows (select to run or create)", options, { signal: ctx.signal });
+  if (!picked || isStaleEpoch()) return;
+  if (picked === CREATE_LABEL) { await handleNewCommand(pi, "", ctx, env); return; }
+  if (picked === SAVE_LABEL) { handleSaveCommand(pi, "", ctx, env); return; }
+  const wfName = picked.split(/\s+/)[0] ?? "";
+  if (wfName) await handleWorkflowRunSubcommand(pi, wfName, ctx, observer, env, { preferLaunchSheet: true });
 }
 
 async function handleDefaultOverviewCommand(
@@ -459,6 +498,8 @@ async function handleDefaultOverviewCommand(
   observer: WorkflowObserverController,
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
+  const startEpoch = observer.getSessionEpoch?.() ?? 0;
+  const isStaleEpoch = () => (observer.getSessionEpoch?.() ?? 0) !== startEpoch;
   observer.syncFromBranchBash(ctx, false);
   const { catalog, mountedSkillNames, mountedAgents } = loadCatalogContext(ctx.cwd, env);
   const skillSet = new Set(mountedSkillNames);
@@ -471,7 +512,7 @@ async function handleDefaultOverviewCommand(
   let initialTab: "run" | "catalog" | undefined;
   let activeSnap: ReturnType<typeof observer.refreshRun> = null;
   let openedOverlay = false;
-  while (!ctx.signal?.aborted) {
+  while (!ctx.signal?.aborted && !isStaleEpoch()) {
     const live = loadLiveSnapshot(true);
     activeSnap = live.activeRun;
     const panelAction = await openWorkflowDashboardOverlay(ctx, {
@@ -483,45 +524,16 @@ async function handleDefaultOverviewCommand(
       loadPreview: (entry, mode, signal) =>
         renderWorkflowEntryPreview(entry, mode, skillSet, mountedAgents, ctx.cwd, env, signal),
       signal: ctx.signal,
+      registerCloser: (closer) => observer.registerActivePanelCloser?.(closer),
     });
-    if (panelAction === null) break;
+    if (panelAction === null || isStaleEpoch()) break;
     openedOverlay = true;
     const next = await applyWorkflowPanelAction(panelAction, pi, ctx, observer, env);
-    if (next !== "reopen_run") return;
-    initialTab = "run";
+    if (next === "done" || isStaleEpoch()) return;
+    initialTab = next === "reopen_run" ? "run" : "catalog";
   }
-  if (openedOverlay || ctx.signal?.aborted) return;
-
-  if (activeSnap && (activeSnap.status === "active" || activeSnap.status === "blocked")) {
-    ctx.ui.notify(formatWorkflowStatusReport(activeSnap), "info");
-    return;
-  }
-  if (!ctx.hasUI) {
-    ctx.ui.notify(formatWorkflowCatalogList(catalog), "info");
-    return;
-  }
-
-  const CREATE_LABEL = "+ Create new workflow (/wf new)";
-  const SAVE_LABEL = "+ Crystallize current session (/wf save)";
-  const options = [
-    ...catalog.map((e) => `${sanitizeSingleLine(e.name)} [${e.source}] — ${sanitizeSingleLine(e.description)}`),
-    CREATE_LABEL,
-    SAVE_LABEL,
-  ];
-  const picked = await ctx.ui.select("Workflows (select to run or create)", options, { signal: ctx.signal });
-  if (!picked) return;
-  if (picked === CREATE_LABEL) {
-    await handleNewCommand(pi, "", ctx, env);
-    return;
-  }
-  if (picked === SAVE_LABEL) {
-    handleSaveCommand(pi, "", ctx, env);
-    return;
-  }
-  const wfName = picked.split(/\s+/)[0] ?? "";
-  if (wfName) {
-    await handleWorkflowRunSubcommand(pi, wfName, ctx, observer, env, { preferLaunchSheet: true });
-  }
+  if (openedOverlay || ctx.signal?.aborted || isStaleEpoch()) return;
+  await runOverviewFallbackMenu(pi, ctx, observer, env, catalog, activeSnap, isStaleEpoch);
 }
 
 export async function dispatchWorkflowSlashCommand(

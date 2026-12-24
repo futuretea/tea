@@ -441,6 +441,7 @@ function applyDashboardAction(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   bgManager: BackgroundSubagentManager,
+  foregroundTracker?: ForegroundSubagentTracker,
 ): void {
   if (action.kind === "close") return;
   if (action.kind === "prefill_resume") {
@@ -456,8 +457,8 @@ function applyDashboardAction(
     return;
   }
   if (action.kind === "stop_bg") {
-    const ok = bgManager.stop(action.bgId);
-    ctx.ui.notify(ok ? `Stopping background subagent #${action.bgId}...` : `Background subagent #${action.bgId} is no longer running.`, ok ? "info" : "warning");
+    const ok = bgManager.stop(action.bgId) || (foregroundTracker?.stop(action.bgId) ?? false);
+    ctx.ui.notify(ok ? `Stopping subagent #${action.bgId}...` : `Subagent #${action.bgId} is no longer running.`, ok ? "info" : "warning");
     return;
   }
   if (action.kind === "cycle_effort") {
@@ -473,12 +474,13 @@ function createDashboardLiveActionHandler(params: {
   ctx: ExtensionContext;
   env: NodeJS.ProcessEnv;
   bgManager: BackgroundSubagentManager;
+  foregroundTracker?: ForegroundSubagentTracker;
   panel: TeaSubagentDashboard;
   loadData: () => SubagentDashboardData;
   isCurrent: () => boolean;
   selectAbortRef: { current: AbortController | null };
 }): (liveAction: SubagentDashboardAction) => void {
-  const { pi, ctx, env, bgManager, panel, loadData, isCurrent, selectAbortRef } = params;
+  const { pi, ctx, env, bgManager, foregroundTracker, panel, loadData, isCurrent, selectAbortRef } = params;
   let modalOpen = false;
   return (liveAction) => {
     if (!isCurrent()) return;
@@ -490,7 +492,7 @@ function createDashboardLiveActionHandler(params: {
           ? "effort"
           : null;
     if (!selectKind) {
-      applyDashboardAction(liveAction, pi, ctx, bgManager);
+      applyDashboardAction(liveAction, pi, ctx, bgManager, foregroundTracker);
       panel.refreshData(loadData());
       return;
     }
@@ -563,7 +565,7 @@ export async function openSubagentDashboard(params: {
     action = await ctx.ui.custom<SubagentDashboardAction>((tui, theme, _kb, done) => {
       let liveHandler: ((liveAction: SubagentDashboardAction) => void) | undefined;
       const panel = new TeaSubagentDashboard(initialData, tui, theme as FooterThemeAdapter, done, initialRunId, (a) => liveHandler?.(a));
-      liveHandler = createDashboardLiveActionHandler({ pi, ctx, env, bgManager, panel, loadData, isCurrent, selectAbortRef });
+      liveHandler = createDashboardLiveActionHandler({ pi, ctx, env, bgManager, foregroundTracker, panel, loadData, isCurrent, selectAbortRef });
       panelRef = panel;
       setActiveCloser?.(() => { selectAbortRef.current?.abort(); panel.forceClose(); });
       return panel;
@@ -581,5 +583,5 @@ export async function openSubagentDashboard(params: {
   }
 
   if ((getEpoch && getEpoch() !== startEpoch) || !action) return;
-  applyDashboardAction(action, pi, ctx, bgManager);
+  applyDashboardAction(action, pi, ctx, bgManager, foregroundTracker);
 }

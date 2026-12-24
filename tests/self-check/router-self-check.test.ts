@@ -537,7 +537,8 @@ describe("offline Pi 1.9.1 smart router extension self-check", () => {
       "utf8",
     );
 
-    let clsMode: "error-secret" | "timeout" = "error-secret";
+    let clsMode: "error-secret" | "timeout" | "ok-economy" = "error-secret";
+    let timeoutSignalAborted = false;
     const { session, modelRuntime, sessionManager } = await createOfflineRouterSession({
       teaHome,
       cwd,
@@ -552,17 +553,46 @@ describe("offline Pi 1.9.1 smart router extension self-check", () => {
             { id: "cls", name: "Cls", reasoning: false, cost: { input: 0.1, output: 0.2, cacheRead: 0, cacheWrite: 0 } },
           ],
           {
-            streamSimple: () => {
+            streamSimple: (modelArg: unknown, _context: unknown, optionsArg?: unknown) => {
+              const mod = modelArg as { api: string; provider: string; id: string };
+              const options = optionsArg as { signal?: AbortSignal } | undefined;
+              if (clsMode === "ok-economy") {
+                return makeStreamForMessage(
+                  makeAssistantMessage(mod, { text: JSON.stringify({ tier: "economy", reason: "simple factual query" }) }),
+                );
+              }
               if (clsMode === "error-secret") {
+                const err = new Error(`Upstream 500 with token ${leakedSecret}`);
                 return {
+                  async *[Symbol.asyncIterator]() {
+                    throw err;
+                  },
                   result: async () => {
-                    throw new Error(`Upstream 500 with token ${leakedSecret}`);
+                    throw err;
                   },
                 };
               }
-              // Hang forever so AbortSignal.timeout(500) triggers
+              // Hang until AbortSignal.timeout(500) fires on options.signal
+              const waitAbort = () =>
+                new Promise<never>((_resolve, reject) => {
+                  const sig = options?.signal;
+                  const onAbort = () => {
+                    timeoutSignalAborted = true;
+                    const err = new Error("classifier timed out");
+                    err.name = "TimeoutError";
+                    reject(err);
+                  };
+                  if (sig?.aborted) {
+                    onAbort();
+                  } else {
+                    sig?.addEventListener("abort", onAbort, { once: true });
+                  }
+                });
               return {
-                result: () => new Promise(() => {}),
+                async *[Symbol.asyncIterator]() {
+                  await waitAbort();
+                },
+                result: () => waitAbort(),
               };
             },
           },
@@ -588,14 +618,26 @@ describe("offline Pi 1.9.1 smart router extension self-check", () => {
     expect(calls[0]).toBe("mockprov/eco");
     const state1 = readLatestRouteBranchState(sessionManager.getBranch() as never, VIRTUAL_ROUTE_PROVIDER, "with-cls");
     expect(state1?.lastReason).toContain("classifier fallback");
+    expect(state1?.lastReason).toContain("Upstream 500");
+    expect(state1?.lastReason).toContain("[REDACTED");
     expect(state1?.lastReason).not.toContain(leakedSecret);
 
-    // 2. Classifier times out -> falls back safely to conservative primary for ambiguous prompt
+    // 2. Classifier times out -> triggers AbortSignal.timeout(500) and falls back safely to primary for ambiguous prompt
     clsMode = "timeout";
     await session.prompt("帮我看下这个");
     expect(calls[1]).toBe("mockprov/pri");
+    expect(timeoutSignalAborted).toBe(true);
     const state2 = readLatestRouteBranchState(sessionManager.getBranch() as never, VIRTUAL_ROUTE_PROVIDER, "with-cls");
     expect(state2?.lastReason).toContain("classifier fallback");
+    expect(state2?.lastReason).toMatch(/timed out|timeout|aborted/i);
+
+    // 3. Positive end-to-end classifier call -> routes directly via createClassifierCaller (source === "classifier")
+    clsMode = "ok-economy";
+    await session.prompt("帮我看下这个");
+    expect(calls[2]).toBe("mockprov/eco");
+    const state3 = readLatestRouteBranchState(sessionManager.getBranch() as never, VIRTUAL_ROUTE_PROVIDER, "with-cls");
+    expect(state3?.lastSource).toBe("classifier");
+    expect(state3?.lastReason).toContain("simple factual query");
 
     // 3. Unauthenticated physical target fails closed
     const unauthVirtual = modelRuntime.getModel(VIRTUAL_ROUTE_PROVIDER, "bad-unauth")!;

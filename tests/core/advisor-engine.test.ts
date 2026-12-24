@@ -310,4 +310,78 @@ describe("runAdvisorConsultation engine", () => {
     expect(secondSummary.length).toBeLessThan(firstSummary.length);
     expect(secondSummary.endsWith("…")).toBe(true);
   });
+
+  it("handles stream timeout, aborts during summary without invoking main advisor, and redacts secrets in LLM summary output", async () => {
+    // 1) Stream timeout triggers cleanly via advisorTimeoutMs
+    let timeoutSignalAborted = false;
+    const timeoutRegistry = new MockStreamRegistry([opus, mini], ["anthropic", "openai"], async (_m, _ctx, opts) => {
+      const sig = opts?.signal as AbortSignal | undefined;
+      return await new Promise<AdvisorStreamMessageLike>((_resolve, reject) => {
+        const onAbort = () => {
+          timeoutSignalAborted = true;
+          reject(new Error("aborted"));
+        };
+        if (sig?.aborted) onAbort();
+        else sig?.addEventListener("abort", onAbort, { once: true });
+      });
+    });
+    const timedOut = await runAdvisorConsultation({
+      modelRef: "anthropic/claude-opus-4-6",
+      maxContextChars: 48_000,
+      advisorTimeoutMs: 40,
+      entries: makeLongEntries(1),
+      request: { question: "Hang test" },
+      registry: timeoutRegistry,
+    });
+    expect(timedOut.ok).toBe(false);
+    expect(timeoutSignalAborted).toBe(true);
+    if (!timedOut.ok) {
+      expect(timedOut.aborted).toBeFalsy();
+      expect(timedOut.error).toMatch(/timed out|aborted/i);
+    }
+
+    // 2) Caller abort during summary phase returns aborted:true and NEVER calls main advisor model
+    const callerAbort = new AbortController();
+    const summaryAbortRegistry = new MockStreamRegistry([opus, mini], ["anthropic", "openai"], async (_m, _ctx, opts) => {
+      const sig = opts?.signal as AbortSignal | undefined;
+      return await new Promise<AdvisorStreamMessageLike>((_resolve, reject) => {
+        const onAbort = () => reject(new Error("caller aborted"));
+        if (sig?.aborted) onAbort();
+        else sig?.addEventListener("abort", onAbort, { once: true });
+        queueMicrotask(() => callerAbort.abort());
+      });
+    });
+    const abortedDuringSummary = await runAdvisorConsultation({
+      modelRef: "anthropic/claude-opus-4-6",
+      maxContextChars: 4_000,
+      entries: makeLongEntries(8),
+      request: { question: "Abort during summary" },
+      sessionModel: mini,
+      registry: summaryAbortRegistry,
+      signal: callerAbort.signal,
+    });
+    expect(abortedDuringSummary.ok).toBe(false);
+    if (!abortedDuringSummary.ok) expect(abortedDuringSummary.aborted).toBe(true);
+    expect(summaryAbortRegistry.calls.map((c) => c.modelRef)).toEqual(["openai/gpt-5-mini"]);
+
+    // 3) LLM summary output containing high-confidence secret is redacted before reaching main advisor
+    const leakedToken = `ghp_${"S".repeat(36)}`;
+    const secretSummaryRegistry = new MockStreamRegistry([opus, mini], ["anthropic", "openai"], async (model) => ({
+      stopReason: "stop",
+      content: [{ type: "text", text: model.id === "gpt-5-mini" ? `- Key found: ${leakedToken}` : "Safe advice." }],
+    }));
+    const redactedSummaryRes = await runAdvisorConsultation({
+      modelRef: "anthropic/claude-opus-4-6",
+      maxContextChars: 4_200,
+      entries: makeLongEntries(8),
+      request: { question: "Review summary redaction" },
+      sessionModel: mini,
+      registry: secretSummaryRegistry,
+    });
+    expect(redactedSummaryRes.ok).toBe(true);
+    const mainCall = secretSummaryRegistry.calls.find((c) => c.modelRef === "anthropic/claude-opus-4-6");
+    expect(mainCall).toBeDefined();
+    expect(mainCall!.userPrompt).not.toContain(leakedToken);
+    expect(mainCall!.userPrompt).toContain("[REDACTED");
+  });
 });

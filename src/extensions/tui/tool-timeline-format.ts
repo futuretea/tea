@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { clipRedactedPreview } from "../../core/subagent-activity.js";
 import { formatExpandCue } from "../../core/tui/action-hint.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
@@ -73,9 +74,10 @@ function extractCommandLabel(rec: Record<string, unknown>, fallback: string): st
 }
 
 export function formatToolDisplayName(toolName: string): string {
-  if (toolName === "read_referenced_session") return "session_ref";
-  const mcp = /^mcp__(.+?)__(.+)$/.exec(toolName);
-  return mcp ? `${mcp[1]}/${mcp[2]}` : toolName;
+  const clean = sanitizeTerminalInlineText(toolName);
+  if (clean === "read_referenced_session") return "session_ref";
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(clean);
+  return mcp ? `${mcp[1]}/${mcp[2]}` : clean;
 }
 
 function extractCodemodeLabel(rec: Record<string, unknown>): string {

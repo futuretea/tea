@@ -74,6 +74,18 @@ function skipLeadingRedirToken(tokens: string[], idx: number): number {
   return idx;
 }
 
+function consumesNextWrapperArg(valueFlags: ReadonlySet<string> | undefined, tok: string): boolean {
+  if (!valueFlags) return false;
+  if (valueFlags.has(tok)) return true;
+  if (!tok.startsWith("-") || tok.startsWith("--") || tok.length <= 2) return false;
+  for (let i = 1; i < tok.length; i += 1) {
+    if (valueFlags.has(`-${tok[i]}`)) {
+      return i === tok.length - 1;
+    }
+  }
+  return false;
+}
+
 function isEnvSplitFlag(tok: string): boolean {
   if (tok === "-S" || tok === "--split-string" || tok.startsWith("--split-string=")) return true;
   return /^-[A-Za-z]*S/.test(tok);
@@ -86,7 +98,7 @@ function hasEnvSplitInFlags(tokens: readonly string[], start: number): boolean {
     const tok = tokens[idx] ?? "";
     if (tok === "--") return false;
     if (isEnvSplitFlag(tok)) return true;
-    if (valueFlags?.has(tok)) { idx += 2; continue; }
+    if (consumesNextWrapperArg(valueFlags, tok)) { idx += 2; continue; }
     if (tok.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) { idx += 1; continue; }
     return false;
   }
@@ -108,7 +120,7 @@ function skipWrapperOptions(wrapper: string, tokens: string[], start: number): n
   while (idx < tokens.length) {
     const tok = tokens[idx] ?? "";
     if (tok === "--") { idx += 1; break; }
-    if (valueFlags?.has(tok)) { idx += 2; continue; }
+    if (consumesNextWrapperArg(valueFlags, tok)) { idx += 2; continue; }
     if (tok.startsWith("-") || (wrapper === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok))) {
       idx += 1;
       continue;
@@ -159,14 +171,6 @@ export function parseCommandHead(segment: string): { bin: string; args: string[]
   };
 }
 
-function isShellCommandFlag(bin: string, arg: string): boolean {
-  if (bin === "pwsh" || bin === "powershell") {
-    const lower = arg.toLowerCase();
-    return lower === "-c" || lower === "-command";
-  }
-  return /^-[A-Za-z]*c[A-Za-z]*$/.test(arg);
-}
-
 function quotePosixArg(arg: string): string {
   if (!arg) return "''";
   return /[\s"'`\\$&|;<>()#]/.test(arg) ? `'${arg.replace(/'/g, "'\\''")}'` : arg;
@@ -201,7 +205,7 @@ function extractEnvSplitCommand(args: string[]): string | null {
     if (arg === "--") return null;
     const matched = matchEnvSplitArg(args, i);
     if (matched !== undefined) return matched;
-    if (valueFlags?.has(arg)) { i += 1; continue; }
+    if (consumesNextWrapperArg(valueFlags, arg)) { i += 1; continue; }
     if (arg.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) continue;
     return null;
   }
@@ -270,13 +274,31 @@ function extractPowerShellCommand(args: readonly string[]): string | null {
   return null;
 }
 
-function extractPosixShellCommand(bin: string, args: readonly string[]): string | null {
+function parsePosixShortCluster(arg: string): { hasCommandFlag: boolean; valueArgs: number } | null {
+  if (!/^[-+][A-Za-z]+$/.test(arg)) return null;
+  const flags = arg.slice(1);
+  let valueArgs = 0;
+  for (const ch of flags) {
+    if (ch === "o" || ch === "O") valueArgs += 1;
+  }
+  return {
+    hasCommandFlag: arg.startsWith("-") && flags.includes("c"),
+    valueArgs,
+  };
+}
+
+function extractPosixShellCommand(args: readonly string[]): string | null {
   let sawCommandFlag = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? "";
     if (arg === "--") return sawCommandFlag ? (args[i + 1] ?? null) : null;
     if (POSIX_SHELL_VALUE_FLAGS.has(arg)) { i += 1; continue; }
-    if (isShellCommandFlag(bin, arg)) { sawCommandFlag = true; continue; }
+    const shortCluster = parsePosixShortCluster(arg);
+    if (shortCluster) {
+      if (shortCluster.hasCommandFlag) sawCommandFlag = true;
+      i += shortCluster.valueArgs;
+      continue;
+    }
     if (arg.startsWith("-") || arg.startsWith("+")) continue;
     return sawCommandFlag ? arg : null;
   }
@@ -288,7 +310,7 @@ export function extractNestedShellCommand(bin: string, args: string[]): string |
   if (bin === "eval") return extractEvalCommand(args);
   if (bin === "pwsh" || bin === "powershell") return extractPowerShellCommand(args);
   if (!SHELL_RUNNER_BINS.has(bin)) return null;
-  return extractPosixShellCommand(bin, args);
+  return extractPosixShellCommand(args);
 }
 
 export function extractGitSubcommand(args: string[]): { subcommand: string; rest: string[] } | null {

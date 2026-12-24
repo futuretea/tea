@@ -297,4 +297,65 @@ describe("Novel TUI extension", () => {
     panel.handleInput("\x03");
     await runPromise;
   });
+
+  it("keeps long path input tail and caret visible at 40/50/80 cols, preserves draft on error, and clears transient errors on navigation", async () => {
+    const dir = makeTempDir("tea-novel-path-input-");
+    const teaHome = join(dir, "tea-home");
+    const bookPath = join(dir, "book.txt");
+    writeFileSync(bookPath, "第一章 开篇\n第一行\n第二行\n第三行\n第四行\n", "utf8");
+
+    const h = createNovelHarness(teaHome, dir);
+    const runPromise = h.commands.get("novel")!.handler(bookPath, h.ctx);
+    const panel = h.getActivePanel()!;
+
+    panel.handleInput("o");
+    const longPath = "/very/deep/nested/workspace/directory/structure/my-long-novel-filename-final.txt";
+    panel.handleInput(longPath);
+
+    for (const width of [40, 50, 80]) {
+      const lines = panel.render(width);
+      const plain = stripAnsi(lines.join("\n"));
+      expect(plain).toContain("final.txt▏");
+      for (const line of lines) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(width);
+    }
+
+    // Submitting a nonexistent path keeps pathInputActive=true with draft intact and shows error
+    panel.handleInput("\r");
+    expect(panel.state.pathInputActive).toBe(true);
+    expect(panel.state.pathInput).toBe(longPath);
+    expect(panel.state.errorMessage).toBeTruthy();
+
+    // Esc cancels path input and clears error; also verify transient reader error clears on navigation
+    panel.handleInput("\x1b");
+    expect(panel.state.pathInputActive).toBe(false);
+    expect(panel.state.errorMessage).toBeNull();
+
+    panel.state.errorMessage = "Transient error";
+    panel.handleInput("j");
+    expect(panel.state.errorMessage).toBeNull();
+
+    panel.handleInput("q");
+    await runPromise;
+  });
+
+  it("honors pre-aborted and mid-open ctx.signal aborts in /novel", async () => {
+    const dir = makeTempDir("tea-novel-abort-");
+    const teaHome = join(dir, "tea-home");
+
+    const preAc = new AbortController();
+    preAc.abort();
+    const hPre = createNovelHarness(teaHome, dir);
+    (hPre.ctx as unknown as { signal: AbortSignal }).signal = preAc.signal;
+    await hPre.commands.get("novel")!.handler("", hPre.ctx);
+    expect(hPre.getActivePanel()).toBeNull();
+
+    const midAc = new AbortController();
+    const hMid = createNovelHarness(teaHome, dir);
+    (hMid.ctx as unknown as { signal: AbortSignal }).signal = midAc.signal;
+    const runPromise = hMid.commands.get("novel")!.handler("", hMid.ctx);
+    expect(hMid.getActivePanel()).not.toBeNull();
+    midAc.abort();
+    await runPromise;
+    expect(hMid.getActivePanel()).toBeNull();
+  });
 });

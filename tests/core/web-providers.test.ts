@@ -339,4 +339,58 @@ describe("web provider adapters & safe HTTP execution", () => {
       expect(fetchRes.title.length).toBeLessThanOrEqual(500);
     }
   });
+
+  it("handles request timeout, redacts apiKey and high-confidence secrets in thrown transport errors, and fails loud on invalid 200 JSON", async () => {
+    // 1) Request timeout via AbortSignal.timeout(timeoutMs)
+    let signalAborted = false;
+    const hangingFetch: WebFetchImpl = async (_input, init) =>
+      await new Promise<Response>((_resolve, reject) => {
+        const sig = init?.signal;
+        const onAbort = () => {
+          signalAborted = true;
+          const err = new Error("timed out");
+          err.name = "TimeoutError";
+          reject(err);
+        };
+        if (sig?.aborted) onAbort();
+        else sig?.addEventListener("abort", onAbort, { once: true });
+      });
+    const timeoutCtx = makeCtx("deepseek", "https://api.deepseek.com", {
+      fetchImpl: hangingFetch,
+      config: { timeoutMs: 40 },
+    });
+    const timeoutRes = await executeWebSearch(timeoutCtx, "timeout query", 3);
+    expect(timeoutRes.ok).toBe(false);
+    expect(signalAborted).toBe(true);
+    if (!timeoutRes.ok) {
+      expect(timeoutRes.error).toMatch(/timed out|aborted/i);
+    }
+
+    // 2) Thrown transport error containing both ctx.apiKey and a high-confidence secret is redacted
+    const rawApiKey = "ds-custom-secret-key-999";
+    const highConfSecret = `ghp_${"W".repeat(36)}`;
+    const throwingFetch: WebFetchImpl = async () => {
+      throw new Error(`ECONNRESET auth=${rawApiKey} token=${highConfSecret}`);
+    };
+    const errCtx = makeCtx("deepseek", "https://api.deepseek.com", {
+      apiKey: rawApiKey,
+      fetchImpl: throwingFetch,
+    });
+    const errRes = await executeWebSearch(errCtx, "err query", 3);
+    expect(errRes.ok).toBe(false);
+    if (!errRes.ok) {
+      expect(errRes.error).not.toContain(rawApiKey);
+      expect(errRes.error).not.toContain(highConfSecret);
+      expect(errRes.error).toContain("[REDACTED");
+    }
+
+    // 3) 200 OK with malformed JSON fails loud
+    const badJsonFetch: WebFetchImpl = async () => new Response("{not-json", { status: 200 });
+    const badJsonCtx = makeCtx("deepseek", "https://api.deepseek.com", { fetchImpl: badJsonFetch });
+    const badJsonRes = await executeWebFetch(badJsonCtx, "https://example.com");
+    expect(badJsonRes.ok).toBe(false);
+    if (!badJsonRes.ok) {
+      expect(badJsonRes.error).toMatch(/json|parse/i);
+    }
+  });
 });

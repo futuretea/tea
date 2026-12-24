@@ -52,6 +52,13 @@ function skipLineComment(text: string, hashIdx: number): number {
   return j - 1;
 }
 
+function matchLineContinuation(text: string, i: number): number {
+  if (text[i] !== "\\") return 0;
+  if (text[i + 1] === "\n") return 2;
+  if (text[i + 1] === "\r" && text[i + 2] === "\n") return 3;
+  return 0;
+}
+
 function readSimpleQuotedPiece(text: string, start: number, quote: "'" | '"'): { text: string; nextIdx: number } {
   let out = "";
   let i = start + 1;
@@ -59,6 +66,11 @@ function readSimpleQuotedPiece(text: string, start: number, quote: "'" | '"'): {
     const ch = text[i] ?? "";
     if (ch === quote) return { text: out, nextIdx: i + 1 };
     if (quote === '"' && ch === "\\" && i + 1 < text.length) {
+      const contLen = matchLineContinuation(text, i);
+      if (contLen > 0) {
+        i += contLen;
+        continue;
+      }
       out += text[i + 1] ?? "";
       i += 2;
       continue;
@@ -89,13 +101,22 @@ function readRedirSubPiece(segment: string, j: number): { text: string; nextIdx:
     return { text: sub ? sub.raw : segment.slice(j), nextIdx: sub ? sub.end + 1 : segment.length };
   }
   if (ch === "'" || ch === '"') return readSimpleQuotedPiece(segment, j, ch);
-  if (ch === "\\" && j + 1 < segment.length) return { text: segment[j + 1] ?? "", nextIdx: j + 2 };
+  if (ch === "\\" && j + 1 < segment.length) {
+    const contLen = matchLineContinuation(segment, j);
+    if (contLen > 0) return { text: "", nextIdx: j + contLen };
+    return { text: segment[j + 1] ?? "", nextIdx: j + 2 };
+  }
   return null;
 }
 
 function readRedirToken(segment: string, start: number): { target: string; nextIdx: number } {
   let j = start;
-  while (j < segment.length && (segment[j] === " " || segment[j] === "\t")) j += 1;
+  while (j < segment.length) {
+    if (segment[j] === " " || segment[j] === "\t") { j += 1; continue; }
+    const contLen = matchLineContinuation(segment, j);
+    if (contLen > 0) { j += contLen; continue; }
+    break;
+  }
   let target = "";
   while (j < segment.length) {
     const piece = readRedirSubPiece(segment, j);
@@ -186,13 +207,17 @@ function isUnquoted(state: SegmentScanState): boolean {
   return !state.inSingle && !state.inDouble;
 }
 
-function consumeQuoteOrEscape(text: string, i: number, state: SegmentScanState): boolean {
+function consumeQuoteOrEscape(text: string, i: number, state: SegmentScanState): number {
   const ch = text[i] ?? "";
-  if (state.escaped) { state.current += ch; state.escaped = false; return true; }
-  if (ch === "\\" && !state.inSingle) { state.current += ch; state.escaped = true; return true; }
-  if (ch === "'" && !state.inDouble) { state.inSingle = !state.inSingle; state.current += ch; return true; }
-  if (ch === '"' && !state.inSingle) { state.inDouble = !state.inDouble; state.current += ch; return true; }
-  return false;
+  if (state.escaped) { state.current += ch; state.escaped = false; return 1; }
+  if (!state.inSingle) {
+    const contLen = matchLineContinuation(text, i);
+    if (contLen > 0) return contLen;
+  }
+  if (ch === "\\" && !state.inSingle) { state.current += ch; state.escaped = true; return 1; }
+  if (ch === "'" && !state.inDouble) { state.inSingle = !state.inSingle; state.current += ch; return 1; }
+  if (ch === '"' && !state.inSingle) { state.inDouble = !state.inDouble; state.current += ch; return 1; }
+  return 0;
 }
 
 function consumeBalancedParenSubshell(
@@ -204,7 +229,8 @@ function consumeBalancedParenSubshell(
   let j = start + prefixLen;
   const subState: SegmentScanState = { current: "", inSingle: false, inDouble: false, escaped: false };
   while (j < command.length && depth > 0) {
-    if (consumeQuoteOrEscape(command, j, subState)) { j += 1; continue; }
+    const step = consumeQuoteOrEscape(command, j, subState);
+    if (step > 0) { j += step; continue; }
     const sc = command[j] ?? "";
     if (isUnquoted(subState) && sc === "#" && isCommentBoundary(j > start + prefixLen ? (command[j - 1] ?? "") : "")) {
       j = skipLineComment(command, j) + 1;
@@ -413,7 +439,8 @@ function scanShellSteps(command: string): RawShellStep[] {
     state.current = "";
   };
   for (let i = 0; i < command.length; i += 1) {
-    if (consumeQuoteOrEscape(command, i, state)) continue;
+    const quoteStep = consumeQuoteOrEscape(command, i, state);
+    if (quoteStep > 0) { i += quoteStep - 1; continue; }
     const ch = command[i] ?? "";
     const prev = i > 0 ? (command[i - 1] ?? "") : "";
     if (isUnquoted(state) && ch === "#" && isCommentBoundary(prev)) { i = skipLineComment(command, i); continue; }
@@ -451,18 +478,24 @@ function matchUnquotedRedirOp(segment: string, i: number): number {
   return op.length;
 }
 
+function isWordRedirStop(segment: string, i: number): boolean {
+  const ch = segment[i] ?? "";
+  return ((ch === "<" || ch === ">") && segment[i + 1] !== "(") || (ch === "&" && segment[i + 1] === ">");
+}
+
 function readSegmentWord(segment: string, start: number): { token: string; nextIdx: number; hasContent: boolean } {
   let i = start;
   let tok = "";
   let hasContent = false;
-  while (i < segment.length && !/\s/.test(segment[i] ?? "")) {
+  while (i < segment.length && !/\s/.test(segment[i] ?? "") && !isWordRedirStop(segment, i)) {
     const ch = segment[i] ?? "";
-    if (((ch === "<" || ch === ">") && segment[i + 1] !== "(") || (ch === "&" && segment[i + 1] === ">")) break;
     if (ch === "'" || ch === '"') {
       const piece = readSimpleQuotedPiece(segment, i, ch);
       tok += piece.text;
       i = piece.nextIdx;
     } else if (ch === "\\" && i + 1 < segment.length) {
+      const contLen = matchLineContinuation(segment, i);
+      if (contLen > 0) { i += contLen; continue; }
       tok += segment[i + 1] ?? "";
       i += 2;
     } else {
@@ -474,16 +507,27 @@ function readSegmentWord(segment: string, start: number): { token: string; nextI
   return { token: tok, nextIdx: i, hasContent };
 }
 
+function skipWordWhitespace(segment: string, start: number, inlineOnly = false): number {
+  let i = start;
+  while (i < segment.length) {
+    const ch = segment[i] ?? "";
+    if (inlineOnly ? (ch === " " || ch === "\t") : /\s/.test(ch)) { i += 1; continue; }
+    const contLen = matchLineContinuation(segment, i);
+    if (contLen > 0) { i += contLen; continue; }
+    break;
+  }
+  return i;
+}
+
 export function tokenizeSegment(segment: string): string[] {
   const tokens: string[] = [];
   let i = 0;
   while (i < segment.length) {
-    while (i < segment.length && /\s/.test(segment[i] ?? "")) i += 1;
+    i = skipWordWhitespace(segment, i);
     if (i >= segment.length || segment[i] === "#") break;
     const redirLen = matchUnquotedRedirOp(segment, i);
     if (redirLen > 0) {
-      i += redirLen;
-      while (i < segment.length && (segment[i] === " " || segment[i] === "\t")) i += 1;
+      i = skipWordWhitespace(segment, i + redirLen, true);
       i = readSegmentWord(segment, i).nextIdx;
       continue;
     }

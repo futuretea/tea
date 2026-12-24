@@ -12,6 +12,8 @@ export interface WorkflowObserverController {
   syncFromBranchBash(ctx: ExtensionContext, notifyOnTerminal?: boolean): boolean;
   isEnabled(cwd: string): boolean;
   clearUi(ctx: ExtensionContext): void;
+  getSessionEpoch?(): number;
+  registerActivePanelCloser?(closer: (() => void) | null): void;
 }
 
 export interface SessionWorkflowRunState {

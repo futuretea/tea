@@ -1,5 +1,5 @@
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
-import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../tui-footer.js";
 import {
   type ActionHintItem,
   computeBoundedListWindow,
@@ -66,9 +66,28 @@ export function computeNovelContentWidth(panelWidth: number): number {
   return Math.max(4, Math.floor(panelWidth) - 4);
 }
 
+function sliceTrailingTextToWidth(text: string, maxCols: number): string {
+  if (maxCols <= 0 || !text) return "";
+  if (measureVisibleWidth(text) <= maxCols) return text;
+  if (maxCols === 1) return "…";
+  const chars = Array.from(text);
+  let width = 1; // leading ellipsis
+  let start = chars.length;
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const chWidth = Math.max(1, measureVisibleWidth(chars[i]!));
+    if (width + chWidth > maxCols) break;
+    width += chWidth;
+    start = i;
+  }
+  return `…${chars.slice(start).join("")}`;
+}
+
 function renderPathInputPrompt(state: NovelPanelState, safeWidth: number, theme: FooterThemeAdapter): string[] {
   const safeInput = sanitizeTerminalInlineText(state.pathInput, { collapseWhitespace: false, trim: false });
-  const prompt = `  ${theme.bold(theme.fg("accent", "Open .txt path:"))} ${theme.fg("text", safeInput)}${theme.fg("accent", "▏")}`;
+  const labelText = safeWidth >= 26 ? "  Open .txt path: " : "  Path: ";
+  const inputBudget = Math.max(1, safeWidth - measureVisibleWidth(labelText) - 1);
+  const visibleInput = sliceTrailingTextToWidth(safeInput, inputBudget);
+  const prompt = `${labelText.slice(0, 2)}${theme.bold(theme.fg("accent", labelText.slice(2).trimEnd()))} ${theme.fg("text", visibleInput)}${theme.fg("accent", "▏")}`;
   return [
     truncateAnsiToWidth(prompt, safeWidth, ""),
     truncateAnsiToWidth(theme.fg("dim", "  Supports absolute, relative, or ~/ paths (UTF-8 / GB18030)"), safeWidth, ""),

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -249,5 +249,93 @@ describe("web tools extension & /web command", () => {
     await h.runCommand("web", "provider auto", ctx);
     expect(h.getActiveTools()).toContain(WEB_SEARCH_TOOL_NAME);
     expect(h.notifications.at(-1)?.message).toContain("provider=deepseek");
+  });
+
+  it("covers web_search/web_fetch execute() error & truncation boundaries, model_select re-sync, and /web command edge paths", async () => {
+    const teaHome = makeTempDir("tea-web-ext-edges-");
+    const cwd = makeTempDir("tea-web-cwd-edges-");
+    const apiKey = "ds-edge-secret-key-42";
+    let fetchMode: "empty-search" | "long-fetch" | "http-500" = "empty-search";
+
+    const fetchImpl: WebFetchImpl = async () => {
+      if (fetchMode === "http-500") {
+        return new Response(`Internal error with key ${apiKey}`, { status: 500 });
+      }
+      if (fetchMode === "empty-search") {
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ title: "Long Page", content: "L".repeat(4_000) }),
+        { status: 200 },
+      );
+    };
+
+    const h = createHarness({ teaHome, env: { DEEPSEEK_API_KEY: apiKey }, fetchImpl });
+    const ctx = h.makeCtx(cwd);
+    await h.emit("session_start", {}, ctx);
+    const searchTool = h.tools.get(WEB_SEARCH_TOOL_NAME)!;
+    const fetchTool = h.tools.get(WEB_FETCH_TOOL_NAME)!;
+
+    // Pre-aborted signal
+    const aborted = new AbortController();
+    aborted.abort();
+    const abortRes = await searchTool.execute("c-ab", { query: "tea" }, aborted.signal, undefined, ctx as never);
+    expect(abortRes.isError).toBe(true);
+
+    // Empty query
+    const emptyQ = await searchTool.execute("c-empty", { query: "   " }, undefined, undefined, ctx as never);
+    expect(emptyQ.isError).toBe(true);
+
+    // Invalid URLs (non-http scheme and embedded credentials)
+    const badScheme = await fetchTool.execute("c-file", { url: "file:///etc/passwd" }, undefined, undefined, ctx as never);
+    expect(badScheme.isError).toBe(true);
+    const credUrl = await fetchTool.execute("c-cred", { url: "https://user:pass@example.com" }, undefined, undefined, ctx as never);
+    expect(credUrl.isError).toBe(true);
+
+    // Empty search results
+    const emptySearchRes = await searchTool.execute("c-nores", { query: "obscure query" }, undefined, undefined, ctx as never);
+    expect(emptySearchRes.isError).toBeFalsy();
+    expect((emptySearchRes.content[0] as { text: string }).text).toMatch(/no web results/i);
+
+    // maxChars truncation on web_fetch
+    fetchMode = "long-fetch";
+    const truncRes = await fetchTool.execute("c-trunc", { url: "https://example.com/long", maxChars: 600 }, undefined, undefined, ctx as never);
+    expect(truncRes.isError).toBeFalsy();
+    const truncText = (truncRes.content[0] as { text: string }).text;
+    expect(truncText.length).toBeLessThan(1_200);
+
+    // Upstream HTTP 500 error: isError: true and zero apiKey leakage in content or details
+    fetchMode = "http-500";
+    const errRes = await searchTool.execute("c-500", { query: "boom" }, undefined, undefined, ctx as never);
+    expect(errRes.isError).toBe(true);
+    expect((errRes.content[0] as { text: string }).text).not.toContain(apiKey);
+    expect(JSON.stringify(errRes.details ?? {})).not.toContain(apiKey);
+
+    // Missing credentials at execute() time
+    const noCredHarness = createHarness({ teaHome, env: {}, registry: new StubRegistry({}, {}), fetchImpl });
+    const noCredCtx = noCredHarness.makeCtx(cwd);
+    const noCredRes = await noCredHarness.tools.get(WEB_SEARCH_TOOL_NAME)!.execute("c-nocred", { query: "q" }, undefined, undefined, noCredCtx as never);
+    expect(noCredRes.isError).toBe(true);
+
+    // model_select re-syncs active tools
+    await h.emit("model_select", {}, ctx);
+    expect(h.getActiveTools()).toContain(WEB_SEARCH_TOOL_NAME);
+
+    // /web status, auto, invalid subcommand, and persistWebConfig failure warning on symlinked tea.local.json
+    await h.runCommand("web", "status", ctx);
+    expect(h.notifications.at(-1)?.level).toBe("info");
+    await h.runCommand("web", "auto", ctx);
+    expect(h.notifications.at(-1)?.level).toBe("info");
+    await h.runCommand("web", "bogus", ctx);
+    expect(h.notifications.at(-1)?.level).toBe("warning");
+
+    // Symlinked tea.local.json makes persistWebConfig fail safely with warning
+    const symlinkHome = makeTempDir("tea-web-sym-home-");
+    const targetFile = join(symlinkHome, "real.json");
+    writeFileSync(targetFile, "{}", "utf8");
+    symlinkSync(targetFile, join(symlinkHome, "tea.local.json"));
+    const symHarness = createHarness({ teaHome: symlinkHome, env: { DEEPSEEK_API_KEY: apiKey }, fetchImpl });
+    await symHarness.runCommand("web", "off", symHarness.makeCtx(cwd));
+    expect(symHarness.notifications.at(-1)?.level).toBe("warning");
   });
 });

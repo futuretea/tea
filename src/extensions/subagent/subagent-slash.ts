@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type ResolvedAgentCards, formatAgentProfileBadge } from "../../core/agent-cards.js";
 import { truncateHeadTail } from "../../core/guard/output-truncation.js";
+import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import {
   type SubagentRunHistoryEntry,
   type SubagentRunHistoryStore,
@@ -25,7 +26,7 @@ import {
 } from "./subagent-overrides.js";
 
 const SUBAGENT_USAGE =
-  "Usage: /agents [dashboard] | [@<agent>] <prompt> | bg [@<agent>] <prompt> | model [...] | effort [...] | resume <run-id> <prompt> | stop <sa-id> | history [id] | list | help";
+  "Usage: /agents [dashboard] | [@<agent>] <prompt> | bg [@<agent>] <prompt> | model [...] | effort [...] | resume <run-id> <prompt> | stop <run-id> | history [id] | list | help";
 const MAX_SINGLE_SUBAGENT_SUMMARY_CHARS = 16_000;
 
 const SUBAGENT_SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }> = [
@@ -315,17 +316,17 @@ function parseDirectSlashPrompt(trimmed: string): { ok: true; agent?: string; pr
 }
 
 function handleStopSubcommand(
-  rawBgId: string,
+  rawRunId: string,
   ctx: ExtensionContext,
-  stopBackground?: (bgId: string) => boolean,
+  stopRunning?: (runId: string) => boolean,
 ): void {
-  const bgId = rawBgId.trim().replace(/^#/, "");
-  if (!bgId) {
-    ctx.ui.notify("Usage: /agents stop <sa-id>", "warning");
+  const runId = rawRunId.trim().replace(/^#/, "");
+  if (!runId) {
+    ctx.ui.notify("Usage: /agents stop <run-id>", "warning");
     return;
   }
-  const stopped = stopBackground?.(bgId) ?? false;
-  ctx.ui.notify(stopped ? `Stopping background subagent #${bgId}...` : `No running background subagent "${bgId}".`, stopped ? "info" : "warning");
+  const stopped = stopRunning?.(runId) ?? false;
+  ctx.ui.notify(stopped ? `Stopping subagent #${runId}...` : `No stoppable running subagent "${runId}".`, stopped ? "info" : "warning");
 }
 
 async function openDashboardOrHistory(args: {
@@ -417,11 +418,13 @@ export async function handleSubagentSlashCommand(args: SubagentSlashArgs): Promi
 }
 
 function formatSubagentBody(summary: string, error: string | undefined): string {
-  const bounded = summary
-    ? truncateHeadTail(summary, { maxChars: MAX_SINGLE_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" }).text
+  const redactedSummary = summary ? redactHighConfidenceSecrets(summary).text : "";
+  const redactedError = error ? redactHighConfidenceSecrets(error).text : undefined;
+  const bounded = redactedSummary
+    ? truncateHeadTail(redactedSummary, { maxChars: MAX_SINGLE_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" }).text
     : "";
-  if (bounded && error) return `${bounded}\n\nError: ${error}`;
-  if (error) return `Error: ${error}`;
+  if (bounded && redactedError) return `${bounded}\n\nError: ${redactedError}`;
+  if (redactedError) return `Error: ${redactedError}`;
   return bounded || "(no summary returned)";
 }
 

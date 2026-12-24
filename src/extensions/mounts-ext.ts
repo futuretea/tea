@@ -2,9 +2,11 @@ import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-cod
 import { type SkillTierRule, resolveTeaHome } from "../core/config-layers.js";
 import { isBundledPackPath } from "../core/config/bundled-packs.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
+import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import {
   collectNativeAutoSkillNames,
   evaluateCandidateSkillFile,
+  isSkillDisabledInUntrustedProjectRoots,
   normalizePathSafe,
   resolveNativeSkillTierOnDisk,
 } from "../core/native-skills.js";
@@ -160,6 +162,8 @@ function isSingleSkillDisabled(
     snapshot.mounts.nameLists,
     snapshot.useUserAgents,
     env,
+    undefined,
+    { includeUntrustedProjectFallback: false },
   );
   if (nativeTier === "disabled") return true;
 
@@ -168,6 +172,18 @@ function isSingleSkillDisabled(
     snapshot.mounts.skills.manual.some((s) => s.name === skillName);
   if ((!state.cachedYieldedBundledNames.has(skillName) && inMountedAllowed) || nativeTier || loadedTier) {
     return false;
+  }
+
+  if (
+    isSkillDisabledInUntrustedProjectRoots(
+      skillName,
+      snapshot.teaHome,
+      ctx.cwd,
+      snapshot.tierRules,
+      snapshot.mounts.nameLists,
+    )
+  ) {
+    return true;
   }
 
   return (
@@ -203,7 +219,7 @@ function handleSkillInputGuard(
 
   for (const skillName of skillNames) {
     if (isSingleSkillDisabled(pi, skillName, ctx, state, snapshot, env)) {
-      ctx.ui.notify(`Skill '/skill:${skillName}' is disabled by tea mounts.skillTiers policy.`, "warning");
+      ctx.ui.notify(`Skill '/skill:${sanitizeTerminalInlineText(skillName)}' is disabled by tea mounts.skillTiers policy.`, "warning");
       return { action: "handled" };
     }
   }

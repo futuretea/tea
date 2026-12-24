@@ -532,6 +532,63 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
     const snapAfterSheet = readWorkflowRunSnapshot(pinnedPath!);
     expect(snapAfterSheet?.status).toBe("active");
 
+    // 2b. /wf run on a [project] workflow in TUI mode gates via ctx.ui.confirm (decline & approve)
+    const projConfirmRepo = makeTempDir("tea-wf-proj-confirm-");
+    mkdirSync(join(projConfirmRepo, ".tea", "workflows"), { recursive: true });
+    writeFileSync(join(projConfirmRepo, ".tea", "workflows", "proj-deploy.twl"), multiTwl, "utf8");
+    pinnedPath = null;
+    sentMessages.length = 0;
+    const projNotes: string[] = [];
+    const projConfirmCalls: Array<{ title: string; body: string; opts?: unknown }> = [];
+    let projConfirmApprove = false;
+    const projCmdCtx = {
+      cwd: projConfirmRepo,
+      hasUI: true,
+      mode: "tui",
+      sessionManager: { getBranch: () => [], getEntries: () => [], getSessionId: () => "s2b", getLeafId: () => null },
+      ui: {
+        notify: (t: string) => projNotes.push(t),
+        confirm: async (title: string, body: string, opts?: unknown) => {
+          projConfirmCalls.push({ title, body, opts });
+          return projConfirmApprove;
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    // Decline: creates no run.json, pins nothing, sends 0 followUp messages, and notifies cancelled
+    await launchWorkflowFromCommand({
+      pi: piStub,
+      rawRest: 'proj-deploy scope=src/auth goal="Check auth" mode=strict retries=2',
+      ctx: projCmdCtx,
+      observer: observerStub,
+      env,
+    });
+    expect(projConfirmCalls).toHaveLength(1);
+    expect(projConfirmCalls[0]?.title).toBe("Run repository workflow?");
+    expect(projConfirmCalls[0]?.body).toContain("Workflow Preview: proj-deploy [project]");
+    expect(projConfirmCalls[0]?.body).toContain("Scope:   src/auth");
+    expect(projConfirmCalls[0]?.body).toContain("Params:");
+    expect(projConfirmCalls[0]?.body).toContain("Check auth");
+    expect(discoverActiveWorkflowRuns(projConfirmRepo)).toHaveLength(0);
+    expect(pinnedPath).toBeNull();
+    expect(sentMessages).toHaveLength(0);
+    expect(projNotes.some((n) => n.includes("cancelled"))).toBe(true);
+
+    // Approve: initializes and pins run, and sends 1 kickoff followUp message
+    projConfirmApprove = true;
+    await launchWorkflowFromCommand({
+      pi: piStub,
+      rawRest: 'proj-deploy scope=src/auth goal="Check auth" mode=strict retries=2',
+      ctx: projCmdCtx,
+      observer: observerStub,
+      env,
+    });
+    expect(projConfirmCalls).toHaveLength(2);
+    expect(discoverActiveWorkflowRuns(projConfirmRepo)).toHaveLength(1);
+    expect(pinnedPath).not.toBeNull();
+    expect(sentMessages).toHaveLength(1);
+    expect(readWorkflowRunSnapshot(pinnedPath!)?.status).toBe("active");
+
     // 3. handleWorkflowStartToolAction: active run guard blocks starting a second run
     const blockedActive = await handleWorkflowStartToolAction({
       params: { workflow: "deploy-check", params: { goal: "g", mode: "fast", retries: 1 } },
@@ -692,14 +749,22 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
       };
     }
     const activeRun = writeSampleRun(repo, { nodes: longNodes });
-    const catalog = BUILTIN_WORKFLOW_TEMPLATES.map((tpl) => ({
-      name: tpl.name,
-      description: tpl.description,
-      source: "builtin" as const,
-      sourceLabel: "builtin",
-      sourcePath: `<builtin:${tpl.name}>`,
-      readText: () => tpl.source,
-    }));
+    const catalog = [
+      ...BUILTIN_WORKFLOW_TEMPLATES.map((tpl) => ({
+        name: tpl.name,
+        description: tpl.description,
+        source: "builtin" as const,
+        readOnly: true,
+        sourceText: tpl.sourceText,
+      })),
+      {
+        name: "release-check",
+        description: "Second catalog workflow for hover and click verification",
+        source: "project" as const,
+        readOnly: false,
+        sourceText: BUILTIN_WORKFLOW_TEMPLATES[0]!.sourceText,
+      },
+    ];
 
     const overlay = new WorkflowDashboardOverlay(
       { requestRender: () => {}, terminal: { rows: 50, columns: 80 } },
@@ -739,17 +804,29 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
     const catLines = overlay.render(80);
     expect(catLines[1]).toContain("[Catalog");
 
-    // Hovering second catalog row moves › cursor before click
-    const secondName = catalog[1]?.name;
-    if (secondName) {
-      const secondRow = catLines.findIndex((l) => l.includes(secondName));
-      expect(secondRow).toBeGreaterThan(0);
-      expect(overlay.handleMouse({ type: "move", button: "none", x: 8, y: secondRow })).toEqual({ handled: true, render: true });
-      expect(overlay.render(80)[secondRow]).toContain(" › ");
-      expect(overlay.handleMouse({ type: "click", button: "left", x: 8, y: secondRow })).toEqual({ handled: true });
-      const afterClick = overlay.render(80);
-      expect(afterClick[secondRow]).toContain(" › ");
-    }
+    // Active Run tab without pending decisions does NOT silently trigger resume on Enter (only explicit 'r')
+    const runActions: WorkflowPanelAction[] = [];
+    const runOnlyOverlay = new WorkflowDashboardOverlay(
+      { requestRender: () => {}, terminal: { rows: 30, columns: 80 } },
+      plainTheme,
+      { activeRun, discoveredRuns: [], catalog, initialTab: "run", loadPreview: async () => "" },
+      (a) => runActions.push(a),
+    );
+    runOnlyOverlay.handleInput("\r");
+    expect(runActions).toEqual([]);
+    runOnlyOverlay.handleInput("r");
+    expect(runActions).toEqual([{ kind: "resume", runPath: activeRun.runPath }]);
+    runOnlyOverlay.dispose();
+
+    // Hovering second catalog row moves › cursor before click (unconditionally executed on 2-entry catalog)
+    const secondName = catalog[1]!.name;
+    const secondRow = catLines.findIndex((l) => l.includes(secondName));
+    expect(secondRow).toBeGreaterThan(0);
+    expect(overlay.handleMouse({ type: "move", button: "none", x: 8, y: secondRow })).toEqual({ handled: true, render: true });
+    expect(overlay.render(80)[secondRow]).toContain(" › ");
+    expect(overlay.handleMouse({ type: "click", button: "left", x: 8, y: secondRow })).toEqual({ handled: true });
+    const afterClick = overlay.render(80);
+    expect(afterClick[secondRow]).toContain(" › ");
 
     // Ultra-short dialogHeight <= 2 clears tabHits so clicking footer row 1 does not switch tabs
     const tinyOverlay = new WorkflowDashboardOverlay(
@@ -763,5 +840,86 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
     expect(tinyOverlay.handleMouse({ type: "click", button: "left", x: 16, y: 1 })).toBeUndefined();
     tinyOverlay.dispose();
     overlay.dispose();
+  });
+
+  it("closes idle /wf overlay, stops refresh timers, resets openingDashboard, and suppresses stale actions on session_tree and session_shutdown", async () => {
+    const { registerWorkflowObserverExtension } = await import("../../src/extensions/workflow/workflow-observer-ext.js");
+    const repo = makeTempDir("tea-wf-lifecycle-repo-");
+    const teaHome = makeTempDir("tea-wf-lifecycle-home-");
+    writeSampleRun(repo);
+
+    const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }>();
+    const sentMessages: string[] = [];
+    const pi = {
+      on(name: string, fn: (event: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(name) ?? [];
+        list.push(fn);
+        handlers.set(name, list);
+      },
+      registerCommand(name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }) {
+        commands.set(name, def);
+      },
+      registerTool() {},
+      appendEntry() {},
+      appendUsage() {},
+      sendUserMessage(msg: string) { sentMessages.push(msg); },
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+
+    registerWorkflowObserverExtension(pi, { ...process.env, TEA_HOME: teaHome });
+    const wfCmd = commands.get("wf")!;
+
+    let customMounts = 0;
+    let settledActions: WorkflowPanelAction[] = [];
+    let pendingDone: ((res: WorkflowPanelAction) => void) | null = null;
+    const makeIdleCtx = () =>
+      ({
+        cwd: repo,
+        hasUI: true,
+        mode: "tui",
+        signal: undefined,
+        sessionManager: { getBranch: () => [], getEntries: () => [], getSessionId: () => "s1", getLeafId: () => null },
+        ui: {
+          notify() {},
+          setStatus() {},
+          setWidget() {},
+          custom: async <T,>(factory: (tui: unknown, theme: unknown, kb: unknown, done: (res: T) => void) => WorkflowDashboardOverlay) => {
+            customMounts += 1;
+            return await new Promise<T>((resolve) => {
+              pendingDone = (action) => {
+                settledActions.push(action);
+                resolve(action as T);
+              };
+              factory({ requestRender: () => {}, terminal: { rows: 30, columns: 80 } }, plainTheme, undefined, pendingDone as (res: T) => void);
+            });
+          },
+        },
+      }) as unknown as ExtensionContext;
+
+    const ctx = makeIdleCtx();
+    for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
+
+    // 1. session_tree closes idle panel (ctx.signal === undefined) and clears openingDashboard so /wf can reopen
+    const openPromise1 = Promise.resolve(wfCmd.handler("", ctx));
+    await Promise.resolve();
+    expect(customMounts).toBe(1);
+    // Reentrant /wf call while open is suppressed
+    await wfCmd.handler("", ctx);
+    expect(customMounts).toBe(1);
+
+    for (const fn of handlers.get("session_tree") ?? []) await fn({}, ctx);
+    await openPromise1;
+    expect(settledActions).toEqual([{ kind: "close" }]);
+    expect(sentMessages).toEqual([]);
+
+    // 2. /wf can reopen after session_tree, and session_shutdown force-closes it cleanly
+    settledActions = [];
+    const openPromise2 = Promise.resolve(wfCmd.handler("", ctx));
+    await Promise.resolve();
+    expect(customMounts).toBe(2);
+    for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, ctx);
+    await openPromise2;
+    expect(settledActions).toEqual([{ kind: "close" }]);
   });
 });

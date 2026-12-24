@@ -561,36 +561,34 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
     mkdirSync(join(guardRepo, ".tea", "workflows"), { recursive: true });
     writeFileSync(join(guardRepo, ".tea", "workflows", "mut-wf.twl"), mutTwl, "utf8");
     const guardRunPathHolder = { path: "" };
+    let guardTurns = 0;
     const guardHarness = createHarness({
       modelRuntime: runtime,
-      streamFn: (() => {
-        let turn = 0;
-        return () => {
-          turn += 1;
-          const msg = turn === 1
-            ? {
-                role: "assistant",
-                content: [{ type: "toolCall", id: "tc-g1", name: "write", arguments: { path: guardRunPathHolder.path, content: '{"corrupted":true}' } }],
-                api: model.api, provider: model.provider, model: model.id,
-                usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-                stopReason: "toolUse", timestamp: Date.now(),
-              }
-            : {
-                role: "assistant",
-                content: [{ type: "text", text: "blocked as expected" }],
-                api: model.api, provider: model.provider, model: model.id,
-                usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-                stopReason: "stop", timestamp: Date.now(),
-              };
-          return {
-            async *[Symbol.asyncIterator]() {
-              yield { type: "start", partial: { ...msg, content: [] } };
-              yield { type: "done", reason: msg.stopReason, message: msg };
-            },
-            result: async () => msg,
-          };
+      streamFn: () => {
+        guardTurns += 1;
+        const msg = guardTurns === 1
+          ? {
+              role: "assistant",
+              content: [{ type: "toolCall", id: "tc-g1", name: "write", arguments: { path: guardRunPathHolder.path, content: '{"corrupted":true}' } }],
+              api: model.api, provider: model.provider, model: model.id,
+              usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+              stopReason: "toolUse", timestamp: Date.now(),
+            }
+          : {
+              role: "assistant",
+              content: [{ type: "text", text: "blocked as expected" }],
+              api: model.api, provider: model.provider, model: model.id,
+              usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+              stopReason: "stop", timestamp: Date.now(),
+            };
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "start", partial: { ...msg, content: [] } };
+            yield { type: "done", reason: msg.stopReason, message: msg };
+          },
+          result: async () => msg,
         };
-      })(),
+      },
     });
     const guardAgentsDir = join(guardHarness.teaHome, "agents");
     mkdirSync(guardAgentsDir, { recursive: true });
@@ -613,13 +611,17 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
     guardRunPathHolder.path = guardRunEntry.data.runPath;
     expect(guardRunPathHolder.path).toContain("custom-runs");
 
-    await guardHarness.tools.get("workflow_step")!.execute(
+    const guardRes = await guardHarness.tools.get("workflow_step")!.execute(
       "tc-g-exec",
       { action: "dispatch_delegated", nodeId: "impl", agent: "writer", prompt: "Try overwriting run.json" },
       undefined,
       undefined,
       guardCtx,
     );
+    expect(guardRes.isError).toBeUndefined();
+    expect(guardRes.details.status).toBe("completed");
+    expect(guardRes.details.mutated).toBe(false);
+    expect(guardTurns).toBe(2);
     expect(readWorkflowRunSnapshot(guardRunPathHolder.path)?.workflowId).toBe("mut-wf");
 
     // 3. dispatch_delegated on a ready coordinator node fails BEFORE calling begin (revision unchanged)
@@ -736,8 +738,20 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
       "utf8",
     );
 
-    harness.confirmResponse = true;
+    // Cancelling (Esc -> undefined) on /wf resume with active attempts aborts cleanly without sending a followUp message
+    const msgsBeforeCancel = harness.sentUserMessages.length;
     await wfCmd.handler(`resume "${badRunPath}"`, tuiCtx);
+    expect(harness.sentUserMessages.length).toBe(msgsBeforeCancel);
+
+    // Selecting "Recover interrupted attempt(s) & resume" runs recovery and sanitizes control escapes in errors
+    const recoverSelectCtx = {
+      ...tuiCtx,
+      ui: {
+        ...tuiCtx.ui,
+        select: async (_title: string, options: string[]) => options[0],
+      },
+    } as unknown as ExtensionContext;
+    await wfCmd.handler(`resume "${badRunPath}"`, recoverSelectCtx);
     const resumeNote = harness.notifications[harness.notifications.length - 1]?.text ?? "";
     expect(resumeNote).toContain("Failed to recover attempt");
     for (const bad of ["\x1b", "\x07", "\x9b", bidi]) {
@@ -1012,5 +1026,296 @@ describe("Layer 2 workflow authoring, catalog commands, and end-to-end review-cy
 
     // 7. Timeline label formatting for workflow_step(action="start")
     expect(extractToolTargetLabel("workflow_step", { action: "start", workflow: "quick-review" })).toBe("start quick-review");
+  });
+
+  it("enforces workflow_draft(save) /plan, /readonly, protectedPaths, and secretDrop guardrails before confirm", async () => {
+    const repo = makeTempDir("tea-wf-draft-guards-");
+    const harness = createHarness();
+    const tuiCtx = harness.makeCtx(repo, { mode: "tui" });
+    const draftTool = harness.tools.get("workflow_draft")!;
+    const validTwl = BUILTIN_WORKFLOW_TEMPLATES[0]!.sourceText;
+
+    // 1. Active Plan mode blocks both project and user saves with [guard-plan-readonly] and 0 confirms
+    harness.entries.push({ type: "custom", customType: PLAN_STATE_ENTRY_TYPE, data: { phase: "planning", planId: "plan-1", revision: 1 } });
+    for (const scope of ["project", "user"] as const) {
+      const res = await draftTool.execute(
+        `draft-plan-${scope}`,
+        { action: "save", name: `plan-blocked-${scope}`, scope, twlContent: validTwl },
+        undefined,
+        undefined,
+        tuiCtx,
+      );
+      expect(res.isError).toBe(true);
+      expect(res.content[0]?.text).toContain("[guard-plan-readonly]");
+    }
+    expect(harness.confirmCalls).toBe(0);
+    expect(existsSync(join(repo, ".tea", "workflows", "plan-blocked-project.twl"))).toBe(false);
+    expect(existsSync(join(harness.teaHome, "workflows", "plan-blocked-user.twl"))).toBe(false);
+    harness.entries.push({ type: "custom", customType: PLAN_STATE_ENTRY_TYPE, data: { phase: "idle", revision: 2 } });
+
+    // 2. Session /readonly blocks project save before confirm
+    harness.entries.push({ type: "custom", customType: "tea-readonly-mode", data: { enabled: true } });
+    const roRes = await draftTool.execute(
+      "draft-ro",
+      { action: "save", name: "ro-blocked", scope: "project", twlContent: validTwl },
+      undefined,
+      undefined,
+      tuiCtx,
+    );
+    expect(roRes.isError).toBe(true);
+    expect(roRes.content[0]?.text).toContain("[guard-readonly]");
+    expect(harness.confirmCalls).toBe(0);
+    expect(existsSync(join(repo, ".tea", "workflows", "ro-blocked.twl"))).toBe(false);
+    harness.entries.push({ type: "custom", customType: "tea-readonly-mode", data: { enabled: false } });
+
+    // 3. protectedPaths blocks matching .tea/workflows save before confirm
+    writeFileSync(
+      join(harness.teaHome, "tea.local.json"),
+      JSON.stringify({ guardrails: { protectedPaths: [{ glob: ".tea/workflows/**", reason: "Locked" }] } }),
+      "utf8",
+    );
+    const protRes = await draftTool.execute(
+      "draft-prot",
+      { action: "save", name: "prot-blocked", scope: "project", twlContent: validTwl },
+      undefined,
+      undefined,
+      tuiCtx,
+    );
+    expect(protRes.isError).toBe(true);
+    expect(protRes.content[0]?.text).toContain("[guard-protected-paths]");
+    expect(harness.confirmCalls).toBe(0);
+    expect(existsSync(join(repo, ".tea", "workflows", "prot-blocked.twl"))).toBe(false);
+
+    // 4. secretDrop blocks embedded credential before confirm
+    writeFileSync(join(harness.teaHome, "tea.local.json"), JSON.stringify({ guardrails: { secretDrop: true } }), "utf8");
+    const synthAws = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+    const secretTwl = validTwl.replace("review-cycle", "secret-wf").replace("Produce", `Token ${synthAws}`);
+    const secRes = await draftTool.execute(
+      "draft-sec",
+      { action: "save", name: "sec-blocked", scope: "project", twlContent: secretTwl },
+      undefined,
+      undefined,
+      tuiCtx,
+    );
+    expect(secRes.isError).toBe(true);
+    expect(secRes.content[0]?.text).toContain("[guard-secret-drop]");
+    expect(harness.confirmCalls).toBe(0);
+    expect(existsSync(join(repo, ".tea", "workflows", "sec-blocked.twl"))).toBe(false);
+  });
+
+  it("covers no-arg /wf overview (non-TUI fallback, panel action routing, reopen loops, answer title & Esc cancel)", async () => {
+    const repo = makeTempDir("tea-wf-overview-");
+    const harness = createHarness();
+    const wfCmd = harness.commands.get("wf")!;
+    const printCtx = harness.makeCtx(repo, { mode: "print" });
+
+    // 1. Non-TUI /wf with no active run prints catalog list
+    await wfCmd.handler("", printCtx);
+    expect(harness.notifications.at(-1)?.text).toContain("review-cycle");
+
+    // Create a run with a pending decision so we can test non-TUI status fallback & panel actions
+    const decTwl = [
+      'workflow "dec-wf" {',
+      '  runs_dir = ".tea-workflow/runs"',
+      "  entry = ask",
+      "  request { required = [] }",
+      "  node ask {",
+      '    execution = "coordinator"',
+      '    skill = "tdd"',
+      '    goal = "Ask user"',
+      '    on "ok" -> finish',
+      '    on "needs_decision" -> pause',
+      "  }",
+      "}",
+    ].join("\n");
+    mkdirSync(join(repo, ".tea", "workflows"), { recursive: true });
+    writeFileSync(join(repo, ".tea", "workflows", "dec-wf.twl"), decTwl, "utf8");
+    approveProjectTrust(harness.teaHome, repo);
+    await wfCmd.handler("run dec-wf", printCtx);
+    const runPath = ([...harness.entries].reverse().find(
+      (e) => Boolean(e && typeof e === "object" && (e as { customType?: unknown }).customType === WORKFLOW_ACTIVE_RUN_ENTRY_TYPE),
+    ) as { data: { runPath: string } }).data.runPath;
+    const snap = readWorkflowRunSnapshot(runPath)!;
+    const attId = snap.activeAttempts[0]!.attemptId;
+    const decRes = runTwlCommandSync(
+      [
+        "complete",
+        `--run=${runPath}`,
+        `--attempt=${attId}`,
+        `--revision=${snap.revision}`,
+        `--result=${JSON.stringify({ outcome: "needs_decision", decision_prompt: { question: "Approve deploy to prod?" } })}`,
+        "--json",
+      ],
+      { cwd: repo, env: harness.env },
+    );
+    expect(decRes.ok).toBe(true);
+
+    // 2. Non-TUI /wf with active/pending-decision run prints status report
+    await wfCmd.handler("", printCtx);
+    expect(harness.notifications.at(-1)?.text).toContain("dec-wf");
+    expect(harness.notifications.at(-1)?.text).toContain("Pending decisions:");
+
+    // 3. TUI /wf panel actions: answer cancel (Esc -> title carries question, 0 Usage warnings, reopens run),
+    //    new cancel (Esc -> 0 Usage warnings, reopens catalog), attach -> reopen_run, detach, close
+    const observedInitialTabs: Array<string | undefined> = [];
+    const inputCalls: Array<{ title: string; placeholder?: string }> = [];
+    const actionQueue: Array<{ kind: string; runPath?: string }> = [
+      { kind: "answer" },
+      { kind: "new" },
+      { kind: "attach", runPath },
+      { kind: "detach" },
+    ];
+    const baseTui = harness.makeCtx(repo, { mode: "tui" });
+    const panelCtx = {
+      ...baseTui,
+      ui: {
+        ...baseTui.ui,
+        input: async (title: string, placeholder?: string) => {
+          inputCalls.push({ title, placeholder });
+          return undefined;
+        },
+        custom: async <T,>(factory: (tui: unknown, theme: unknown, kb: unknown, done: (res: T) => void) => { render(w: number): string[]; dispose(): void }) => {
+          const nextAction = actionQueue.shift() ?? { kind: "close" };
+          let capturedTab: string | undefined;
+          const comp = factory(
+            { requestRender: () => {}, terminal: { rows: 30, columns: 80 } },
+            { fg: (_c: string, s: string) => s, bold: (s: string) => s },
+            undefined,
+            () => {},
+          );
+          const rendered = comp.render(80).join("\n");
+          capturedTab = rendered.includes("Tab catalog") ? "run" : "catalog";
+          observedInitialTabs.push(capturedTab);
+          comp.dispose();
+          return nextAction as T;
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const notesBefore = harness.notifications.length;
+    await wfCmd.handler("", panelCtx);
+    expect(inputCalls[0]?.title).toContain("Approve deploy to prod?");
+    expect(inputCalls[0]?.placeholder).toBe("Enter your decision");
+    expect(observedInitialTabs).toEqual(["run", "run", "catalog", "run"]);
+    const newNotes = harness.notifications.slice(notesBefore).map((n) => n.text);
+    expect(newNotes.some((t) => t.includes("Usage:"))).toBe(false);
+    expect(newNotes.some((t) => t.includes("Detached workflow observer"))).toBe(true);
+  });
+
+  it("covers workflow_step action=begin, pre-execution bind fail-fast with 0 subagent calls, and public error paths", async () => {
+    const repo = makeTempDir("tea-wf-step-paths-");
+    const runtimeDir = makeTempDir("tea-wf-step-rt-");
+    const { runtime, model } = await createOfflineRuntime(runtimeDir);
+    let streamCalls = 0;
+    const harness = createHarness({
+      modelRuntime: runtime,
+      streamFn: () => {
+        streamCalls += 1;
+        return makeSimpleAssistantStream(model, "should not run")();
+      },
+    });
+    const wfStep = harness.tools.get("workflow_step")!;
+    const wfCmd = harness.commands.get("wf")!;
+    const agentsDir = join(harness.teaHome, "agents");
+    mkdirSync(agentsDir, { recursive: true });
+    writeFileSync(join(agentsDir, "reviewer.md"), "---\nname: reviewer\ndescription: Read-only reviewer\ncapability: readonly-shell\n---\nReview.\n", "utf8");
+    writeFileSync(join(harness.teaHome, "tea.local.json"), JSON.stringify({ mounts: { agents: [agentsDir] } }), "utf8");
+    approveProjectTrust(harness.teaHome, repo);
+    const ctx = harness.makeCtx(repo, { mode: "print", model });
+
+    // 1. Error when no active run exists
+    const noRun = await wfStep.execute("s-norun", { action: "begin", nodeId: "work" }, undefined, undefined, ctx);
+    expect(noRun.isError).toBe(true);
+    expect(noRun.content[0]?.text).toContain("No active workflow run");
+
+    // 2. Start a workflow with two delegated nodes where review has distinct_from = [work.executor]
+    const distinctTwl = [
+      'workflow "distinct-wf" {',
+      '  runs_dir = ".tea-workflow/runs"',
+      "  entry = work",
+      "  request { required = [] }",
+      "  node work {",
+      '    execution = "delegated"',
+      '    skill = "tdd"',
+      '    goal = "Do work"',
+      '    on "ok" -> review',
+      "  }",
+      "  node review {",
+      '    execution = "delegated"',
+      '    skill = "review-code"',
+      '    goal = "Review work"',
+      "    distinct_from = [node.work.executors]",
+      '    on "ok" -> finish',
+      "  }",
+      "}",
+    ].join("\n");
+    mkdirSync(join(repo, ".tea", "workflows"), { recursive: true });
+    writeFileSync(join(repo, ".tea", "workflows", "distinct-wf.twl"), distinctTwl, "utf8");
+    await wfCmd.handler("run distinct-wf", ctx);
+
+    // 3. Complete before any attempt is active returns error; finish before finish_reached returns error
+    const noAttComplete = await wfStep.execute("s-noatt", { action: "complete", outcome: "ok" }, undefined, undefined, ctx);
+    expect(noAttComplete.isError).toBe(true);
+    const earlyFinish = await wfStep.execute("s-earlyfin", { action: "finish" }, undefined, undefined, ctx);
+    expect(earlyFinish.isError).toBe(true);
+
+    // 4. action="begin" starts ready node 'work', and empty prompt on dispatch_delegated fails
+    const begun = await wfStep.execute("s-begin", { action: "begin", nodeId: "work" }, undefined, undefined, ctx);
+    expect(begun.isError).toBeUndefined();
+    expect(begun.content[0]?.text).toContain("work#1");
+
+    const emptyPrompt = await wfStep.execute(
+      "s-empty-p",
+      { action: "dispatch_delegated", nodeId: "work", agent: "reviewer", prompt: "   " },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(emptyPrompt.isError).toBe(true);
+    expect(emptyPrompt.content[0]?.text).toContain("requires a non-empty prompt");
+
+    // Bind & complete work#1 with the exact same deterministic identity that dispatch_delegated will bind for 'reviewer'
+    const runPath = ([...harness.entries].reverse().find(
+      (e) => Boolean(e && typeof e === "object" && (e as { customType?: unknown }).customType === WORKFLOW_ACTIVE_RUN_ENTRY_TYPE),
+    ) as { data: { runPath: string } }).data.runPath;
+    const snap1 = readWorkflowRunSnapshot(runPath)!;
+    const sameBody = `tea-subagent:reviewer:${model.provider}/${model.id}`;
+    expect(
+      runTwlCommandSync(
+        ["bind", `--run=${runPath}`, "--attempt=work#1", `--revision=${snap1.revision}`, `--execution=${JSON.stringify({ body: sameBody, mode: "delegated" })}`, "--json"],
+        { cwd: repo, env: harness.env },
+      ).ok,
+    ).toBe(true);
+
+    // 5. Already-bound attempt rejected by dispatch_delegated without launching subagent
+    const alreadyBound = await wfStep.execute(
+      "s-bound",
+      { action: "dispatch_delegated", nodeId: "work", agent: "reviewer", prompt: "Try reuse bound" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(alreadyBound.isError).toBe(true);
+    expect(alreadyBound.content[0]?.text).toContain("already bound");
+    expect(streamCalls).toBe(0);
+
+    // Complete work#1 so review becomes ready; dispatching same reviewer violates distinct_from at bind BEFORE runSubagent
+    const snap2 = readWorkflowRunSnapshot(runPath)!;
+    expect(
+      runTwlCommandSync(
+        ["complete", `--run=${runPath}`, "--attempt=work#1", `--revision=${snap2.revision}`, '--result={"outcome":"ok"}', "--json"],
+        { cwd: repo, env: harness.env },
+      ).ok,
+    ).toBe(true);
+    const bindFail = await wfStep.execute(
+      "s-distinct",
+      { action: "dispatch_delegated", nodeId: "review", agent: "reviewer", prompt: "Review own work" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(bindFail.isError).toBe(true);
+    expect(bindFail.content[0]?.text).toContain("Pre-execution bind failed");
+    expect(streamCalls).toBe(0);
   });
 });

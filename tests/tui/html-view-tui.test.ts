@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createEventBus, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
@@ -522,5 +525,202 @@ describe("registerHtmlViewExtension runtime behavior", () => {
     expect(firstRes.details.status).toBe("aborted");
     expect(createSessionSpy).not.toHaveBeenCalled();
     expect(blockedEvents).toEqual([]);
+  });
+
+  it("fails closed in file mode when guardrail config fails to parse, and succeeds with valid config", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tea-html-cfg-failclosed-"));
+    try {
+      const teaHome = join(root, "tea-home");
+      const cwd = join(root, "workspace");
+      mkdirSync(teaHome, { recursive: true });
+      mkdirSync(join(cwd, ".tea"), { recursive: true });
+      writeFileSync(join(cwd, "page.html"), "<h1>Safe</h1>", "utf8");
+
+      const createSessionSpy = vi.fn(async (opts: HtmlBrowserSessionOptions): Promise<HtmlBrowserSession> => ({
+        pageSize: opts.initialViewport,
+        resize: vi.fn(async () => {}),
+        dispatch: vi.fn(async () => {}),
+        reload: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+        disposeSync: vi.fn(),
+      }));
+
+      const makeDeps = (): HtmlViewHostDeps => ({
+        getCapabilities: () => ({ images: "kitty", trueColor: true, hyperlinks: true }),
+        detectBrowser: () => ({ ok: true, executablePath: "/mock/chrome", browserName: "Mock Chrome" }),
+        createSession: createSessionSpy,
+      });
+
+      const makeCtx = (notifications: Array<{ msg: string; level?: string }>) =>
+        ({
+          cwd,
+          hasUI: true,
+          ui: {
+            notify: (msg: string, level?: string) => notifications.push({ msg, level }),
+            custom: vi.fn(
+              async (factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: unknown) => void) => TeaHtmlViewPanel) =>
+                await new Promise((resolve) => {
+                  const panel = factory({ requestRender: vi.fn(), terminal: { columns: 80, rows: 30 } }, ANSI_THEME, undefined, resolve);
+                  queueMicrotask(() => panel.handleInput("\x1b"));
+                }),
+            ),
+          },
+        }) as unknown as ExtensionContext;
+
+      // 1. Corrupt tea.config.json -> html_view tool file mode fails closed without calling createSession
+      writeFileSync(join(teaHome, "tea.config.json"), "{ invalid json", "utf8");
+      const env = { TEA_HOME: teaHome };
+      const { pi, tools, commands } = makeFakePi();
+      registerHtmlViewExtension(pi, env, makeDeps());
+      const execute = tools.get(HTML_VIEW_TOOL_NAME)!.execute as (
+        id: string,
+        params: unknown,
+        signal: AbortSignal | undefined,
+        onUpdate: unknown,
+        ctx: ExtensionContext,
+      ) => Promise<{ details: { status: string; message?: string } }>;
+
+      const notes1: Array<{ msg: string; level?: string }> = [];
+      const resToolBadGlobal = await execute("tc-bad-global", { file: "page.html" }, undefined, undefined, makeCtx(notes1));
+      expect(resToolBadGlobal.details.status).toBe("error");
+      expect(resToolBadGlobal.details.message).toContain("protectedPaths");
+      expect(createSessionSpy).not.toHaveBeenCalled();
+
+      // 2. Valid tea.config.json + corrupt .tea/config.json -> /html slash command fails closed
+      writeFileSync(join(teaHome, "tea.config.json"), JSON.stringify({ guardrails: { protectedPaths: [] } }), "utf8");
+      writeFileSync(join(cwd, ".tea", "config.json"), "{ broken project config", "utf8");
+      const notes2: Array<{ msg: string; level?: string }> = [];
+      await commands.get("html")!.handler("page.html", makeCtx(notes2));
+      expect(notes2.some((n) => n.level === "error" && n.msg.includes("protectedPaths"))).toBe(true);
+      expect(createSessionSpy).not.toHaveBeenCalled();
+
+      // 3. Valid configs -> file mode opens and invokes createSession
+      writeFileSync(join(cwd, ".tea", "config.json"), JSON.stringify({}), "utf8");
+      const notes3: Array<{ msg: string; level?: string }> = [];
+      const resValid = await execute("tc-valid-cfg", { file: "page.html" }, undefined, undefined, makeCtx(notes3));
+      expect(resValid.details.status).toBe("cancelled");
+      expect(createSessionSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("renders long statusMessage warnings without dropping them at 40/60/80 cols and clears stale warnings on input", async () => {
+    const longErr = "window.tea.submit(data) payload exceeds 65536 bytes (got 70000 bytes).";
+    for (const width of [40, 60, 80]) {
+      const rendered = renderHtmlViewPanel(
+        {
+          title: "Warning Test",
+          tallMode: false,
+          frame: { pngBase64: TINY_PNG_BASE64, widthPx: 540, heightPx: 288 },
+          statusMessage: longErr,
+          imageId: 42,
+          terminalRows: 24,
+        },
+        width,
+        ANSI_THEME,
+        {
+          protocol: "kitty",
+          renderImageFn: () => ({ sequence: "\x1b_Ga=T;X\x1b\\", columns: 30, rows: 10, imageId: 42 }),
+        },
+      );
+      const plain = stripTerminalSequences(rendered.lines.join("\n"));
+      expect(plain).toContain("window.tea.submit");
+      expect(plain).toContain("Esc");
+      for (const line of rendered.lines) {
+        expect(measureVisibleWidth(line)).toBeLessThanOrEqual(width);
+      }
+    }
+
+    // Also verify TeaHtmlViewPanel clears stale warning on subsequent keyboard input
+    let callbacks: HtmlBrowserSessionOptions["callbacks"] | null = null;
+    const panel = new TeaHtmlViewPanel(
+      { title: "Clear Warn", source: { kind: "inline", html: "<p>x</p>" } },
+      "/mock/chrome",
+      process.cwd(),
+      [],
+      {},
+      { requestRender: vi.fn(), terminal: { columns: 80, rows: 24 } },
+      ANSI_THEME,
+      vi.fn(),
+      {
+        createSession: async (opts) => {
+          callbacks = opts.callbacks;
+          return {
+            pageSize: opts.initialViewport,
+            resize: vi.fn(async () => {}),
+            dispatch: vi.fn(async () => {}),
+            reload: vi.fn(async () => {}),
+            close: vi.fn(async () => {}),
+            disposeSync: vi.fn(),
+          };
+        },
+        renderDeps: {
+          protocol: "kitty",
+          renderImageFn: () => ({ sequence: "\x1b_Ga=T;X\x1b\\", columns: 40, rows: 10, imageId: 1 }),
+        },
+      },
+    );
+    await Promise.resolve();
+    callbacks!.onFrame({ pngBase64: TINY_PNG_BASE64, widthPx: 540, heightPx: 288 });
+    callbacks!.onStatus!("Blocked navigation outside local HTML view");
+    expect(stripTerminalSequences(panel.render(60).join("\n"))).toContain("Blocked navigation");
+
+    panel.handleInput("a");
+    expect(stripTerminalSequences(panel.render(60).join("\n"))).not.toContain("Blocked navigation");
+    panel.forceClose({ kind: "cancelled" });
+  });
+
+  it("honors pre-aborted and mid-open ctx.signal aborts in /html slash command", async () => {
+    const createSessionSpy = vi.fn(async (opts: HtmlBrowserSessionOptions): Promise<HtmlBrowserSession> => ({
+      pageSize: opts.initialViewport,
+      resize: vi.fn(async () => {}),
+      dispatch: vi.fn(async () => {}),
+      reload: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      disposeSync: vi.fn(),
+    }));
+    const { pi, commands } = makeFakePi();
+    registerHtmlViewExtension(pi, {}, {
+      getCapabilities: () => ({ images: "kitty", trueColor: true, hyperlinks: true }),
+      detectBrowser: () => ({ ok: true, executablePath: "/mock/chrome", browserName: "Mock Chrome" }),
+      createSession: createSessionSpy,
+    });
+
+    // Pre-aborted signal returns immediately without opening custom UI or launching Chromium
+    const preAc = new AbortController();
+    preAc.abort();
+    const preCustom = vi.fn();
+    await commands.get("html")!.handler("page.html", {
+      cwd: process.cwd(),
+      hasUI: true,
+      signal: preAc.signal,
+      ui: { custom: preCustom, notify: vi.fn() },
+    } as unknown as ExtensionContext);
+    expect(preCustom).not.toHaveBeenCalled();
+    expect(createSessionSpy).not.toHaveBeenCalled();
+
+    // Mid-open abort closes the panel immediately
+    const midAc = new AbortController();
+    let mounted = false;
+    const run = commands.get("html")!.handler("page.html", {
+      cwd: process.cwd(),
+      hasUI: true,
+      signal: midAc.signal,
+      ui: {
+        notify: vi.fn(),
+        custom: vi.fn(
+          async (factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: unknown) => void) => TeaHtmlViewPanel) =>
+            await new Promise((resolve) => {
+              factory({ requestRender: vi.fn(), terminal: { columns: 80, rows: 24 } }, ANSI_THEME, undefined, resolve);
+              mounted = true;
+            }),
+        ),
+      },
+    } as unknown as ExtensionContext);
+    await Promise.resolve();
+    expect(mounted).toBe(true);
+    midAc.abort();
+    await run;
   });
 });

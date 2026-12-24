@@ -178,16 +178,35 @@ function buildPlaceholderBodyLines(
   return lines;
 }
 
-function resolveHtmlFooterIndent(
+function resolveHtmlStatusPlacement(
   state: HtmlPanelRenderState,
   safeWidth: number,
   theme: FooterThemeAdapter,
-): string {
+): { readonly separatorLine: string; readonly footerIndent: string } {
   const baseIndent = safeWidth < 4 ? "" : "  ";
-  if (!state.statusMessage || !state.frame) return baseIndent;
+  if (!state.statusMessage || !state.frame) {
+    return { separatorLine: "", footerIndent: baseIndent };
+  }
   const cleanStatus = sanitizeTerminalInlineText(state.statusMessage);
+  if (!cleanStatus) return { separatorLine: "", footerIndent: baseIndent };
   const candidatePrefix = `  ${theme.fg("warning", cleanStatus)}  ${theme.fg("dim", "·")} `;
-  return measureVisibleWidth(candidatePrefix) + 12 <= safeWidth ? candidatePrefix : baseIndent;
+  if (measureVisibleWidth(candidatePrefix) + 12 <= safeWidth) {
+    return { separatorLine: "", footerIndent: candidatePrefix };
+  }
+  return {
+    separatorLine: clampLine(`${baseIndent}${theme.fg("warning", cleanStatus)}`, safeWidth),
+    footerIndent: baseIndent,
+  };
+}
+
+function buildHtmlHintItems(tallMode: boolean): ActionHintItem[] {
+  return [
+    { key: "Click/Type", label: "interact", priority: "secondary" },
+    { key: "Wheel", label: "scroll", priority: "optional" },
+    { key: "Shift+Tab", label: tallMode ? "compact" : "tall", compactKey: "S-Tab", priority: "secondary" },
+    { key: "Ctrl+R", label: "reload", compactKey: "C-r", priority: "optional" },
+    { key: "Esc", label: "close", priority: "primary" },
+  ];
 }
 
 export function renderHtmlViewPanel(
@@ -226,23 +245,17 @@ export function renderHtmlViewPanel(
     lines.push(...buildPlaceholderBodyLines(placeholder, safeWidth, baseLayout.rect.rows, baseLayout.rect.originX, theme));
   }
 
-  lines.push("");
+  const statusPlacement = resolveHtmlStatusPlacement(state, safeWidth, theme);
+  lines.push(statusPlacement.separatorLine);
 
   const hintRow = lines.length;
-  const hintItems: ActionHintItem[] = [
-    { key: "Click/Type", label: "interact", priority: "secondary" },
-    { key: "Wheel", label: "scroll", priority: "optional" },
-    {
-      key: "Shift+Tab",
-      label: state.tallMode ? "compact" : "tall",
-      compactKey: "S-Tab",
-      priority: "secondary",
-    },
-    { key: "Ctrl+R", label: "reload", compactKey: "C-r", priority: "optional" },
-    { key: "Esc", label: "close", priority: "primary" },
-  ];
-  const footerIndent = resolveHtmlFooterIndent(state, safeWidth, theme);
-  const fitted = renderFittedActionHintsWithHits(hintItems, safeWidth, theme, hintRow, footerIndent);
+  const fitted = renderFittedActionHintsWithHits(
+    buildHtmlHintItems(state.tallMode),
+    safeWidth,
+    theme,
+    hintRow,
+    statusPlacement.footerIndent,
+  );
   lines.push(clampLine(fitted.line, safeWidth));
   lines.push(clampLine(renderPanelBottomRule(safeWidth, theme), safeWidth));
 

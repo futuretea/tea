@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -1284,7 +1284,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
         model: mod.id,
         usage: makeUsage(),
         stopReason: "error",
-        errorMessage: "429 rate limited",
+        errorMessage: "400 invalid_request_error: bad payload",
         timestamp: Date.now(),
       };
       return {
@@ -1297,7 +1297,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     };
 
     const freshErr = await runSubagent({
-      prompt: "Rate-limited fresh call",
+      prompt: "Non-retryable error fresh call",
       cwd: repo,
       agentDir,
       model,
@@ -1305,10 +1305,10 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
       streamFn: makeErrorStream,
     });
     expect(freshErr.status).toBe("error");
-    expect(freshErr.error).toContain("429 rate limited");
+    expect(freshErr.error).toContain("400 invalid_request_error");
 
     const resumedErr = await runSubagent({
-      prompt: "Rate-limited resumed call",
+      prompt: "Non-retryable error resumed call",
       cwd: repo,
       agentDir,
       model,
@@ -1318,7 +1318,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     });
     expect(resumedErr.status).toBe("error");
     expect(resumedErr.summary).toBe("");
-    expect(resumedErr.error).toContain("429 rate limited");
+    expect(resumedErr.error).toContain("400 invalid_request_error");
 
     // 3) SessionModelRuntimeCache serves cached runtime while unchanged, invalidates on models.json/auth.json edits,
     //    and never poisons the cache when a file changes mid-flight or promises settle out of order
@@ -2009,5 +2009,44 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     const mounted = resolveMountedAgents(cfg.mounts.agents, cfg.subagents, repo, fakeHome, cfg.mounts.packs);
     expect(mounted.byName.get("code-reviewer")?.description).toBe("User custom reviewer");
     expect(mounted.byName.get("code-reviewer")?.capability).toBe("write");
+  });
+
+  it("redacts boundary-straddling tokens and PEM private keys before formatSubagentOutput truncation and /tmp spill", async () => {
+    const { cleanupSpilledOutputs } = await import("../../src/core/guard/output-truncation.js");
+    const { formatSubagentOutput } = await import("../../src/extensions/subagent/subagent-slash.js");
+    const token = `ghp_${"B".repeat(36)}`;
+    const pemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+    const pem = `${"-----BEGIN "}PRIVATE KEY-----\n${pemBody}\n${"-----END "}PRIVATE KEY-----`;
+    const errToken = `ghp_${"E".repeat(36)}`;
+    // Place token right across the 45% head cut of 16,000 chars (~7,200) and PEM across the tail cut
+    const summary = `${"x".repeat(7_185)} ${token} ${"y".repeat(6_000)} ${pem} ${"z".repeat(4_500)}`;
+
+    try {
+      const formatted = formatSubagentOutput("subagent", {
+        status: "error",
+        summary,
+        error: `upstream failed with ${errToken}`,
+        turnsUsed: 1,
+        durationMs: 20,
+        toolsAllowed: ["read"],
+        capability: "readonly",
+        loadedSkills: [],
+        mutated: false,
+      });
+
+      expect(formatted).not.toContain("ghp_B");
+      expect(formatted).not.toContain("ghp_E");
+      expect(formatted).not.toContain(pemBody);
+      expect(formatted).toContain("[REDACTED:");
+
+      const spillMatch = /full output saved to\s+(\S+\/output\.log)/i.exec(formatted);
+      expect(spillMatch?.[1]).toBeTruthy();
+      const spilled = readFileSync(spillMatch![1]!, "utf8");
+      expect(spilled).not.toContain(token);
+      expect(spilled).not.toContain(pemBody);
+      expect(spilled).toContain("[REDACTED:");
+    } finally {
+      cleanupSpilledOutputs();
+    }
   });
 });

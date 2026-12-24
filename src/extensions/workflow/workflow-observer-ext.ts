@@ -36,6 +36,8 @@ interface WorkflowObserverState {
   lastSyncedUi: unknown;
   lastSyncedSnapshot: WorkflowRunSnapshot | null;
   openingDashboard?: boolean;
+  sessionEpoch: number;
+  activePanelCloser: (() => void) | null;
   onActivate?: (ctx: ExtensionContext) => void;
 }
 
@@ -103,6 +105,14 @@ function syncWorkflowUi(
     },
     { placement: "aboveEditor" },
   );
+}
+
+function invalidateSessionPanel(state: WorkflowObserverState): void {
+  state.sessionEpoch += 1;
+  const closer = state.activePanelCloser;
+  state.activePanelCloser = null;
+  state.openingDashboard = false;
+  closer?.();
 }
 
 function resetState(state: WorkflowObserverState): void {
@@ -276,6 +286,10 @@ function createObserverController(
     syncFromBranchBash: (ctx, notify = false) => syncFromBranchBashExecution(pi, ctx, state, env, notify),
     isEnabled: (cwd) => isTeaWorkflowEnabled(cwd, env),
     clearUi: (ctx) => clearWorkflowUi(ctx, state),
+    getSessionEpoch: () => state.sessionEpoch,
+    registerActivePanelCloser: (closer) => {
+      state.activePanelCloser = closer;
+    },
   };
 }
 
@@ -313,6 +327,7 @@ async function dispatchGuardedWorkflowCommand(
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
   const isDashboardLaunch = !args.trim();
+  const startEpoch = state.sessionEpoch;
   if (isDashboardLaunch) {
     if (state.openingDashboard) return;
     state.openingDashboard = true;
@@ -320,7 +335,7 @@ async function dispatchGuardedWorkflowCommand(
   try {
     await dispatchWorkflowSlashCommand(pi, args, ctx, controller, env);
   } finally {
-    if (isDashboardLaunch) state.openingDashboard = false;
+    if (isDashboardLaunch && state.sessionEpoch === startEpoch) state.openingDashboard = false;
   }
 }
 
@@ -338,6 +353,8 @@ export function registerWorkflowObserverExtension(
     lastSyncedUi: null,
     lastSyncedSnapshot: null,
     openingDashboard: false,
+    sessionEpoch: 0,
+    activePanelCloser: null,
   };
   let lastCwd: string | null = null;
   const completionCache = { cwd: "", atMs: 0, entries: [] as never[] };
@@ -350,14 +367,17 @@ export function registerWorkflowObserverExtension(
 
   pi.on("session_start", (_event, ctx) => {
     lastCwd = ctx.cwd;
+    invalidateSessionPanel(state);
     tools.clearRuntimeCache();
     restoreFromSessionOrDiscovery(pi, ctx, state, env);
   });
   pi.on("session_tree", (_event, ctx) => {
     lastCwd = ctx.cwd;
+    invalidateSessionPanel(state);
     restoreFromSessionOrDiscovery(pi, ctx, state, env);
   });
   pi.on("session_shutdown", (_event, ctx) => {
+    invalidateSessionPanel(state);
     tools.clearRuntimeCache();
     resetState(state);
     clearWorkflowUi(ctx);

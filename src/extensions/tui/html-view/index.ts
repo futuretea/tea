@@ -184,6 +184,7 @@ function registerHtmlSlashCommand(
   pi.registerCommand("html", {
     description: "Open and interact with a workspace HTML file inline inside the terminal",
     handler: async (args, ctx) => {
+      if (ctx.signal?.aborted) return;
       const fileArg = stripOuterQuotes(args);
       if (!fileArg) {
         ctx.ui?.notify?.("Usage: /html <workspace-html-file>", "info");
@@ -206,7 +207,7 @@ function registerHtmlSlashCommand(
           pi,
           normalized.request,
           ctx,
-          undefined,
+          ctx.signal,
           env,
           (close) => lifecycle.setActiveClose(token, close),
           () => lifecycle.release(token),

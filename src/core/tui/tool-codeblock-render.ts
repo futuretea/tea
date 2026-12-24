@@ -1,5 +1,5 @@
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
-import { sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
 import { measureVisibleWidth, stripAnsi, truncateAnsiToWidth } from "../tui-footer.js";
 import { renderCodemodeCallsSectionLines, stripCodemodeHeaderParts } from "./tool-codeblock-codemode.js";
 import { renderUserBannerLines, wrapPlainLineToWidth } from "./turn-telemetry.js";
@@ -73,7 +73,7 @@ function readStr(rec: Record<string, unknown>, ...keys: string[]): string | unde
 }
 
 function shortenDisplayPath(rawPath: string, cwd?: string): string {
-  const cleaned = sanitizeCardText(rawPath).trim();
+  const cleaned = sanitizeTerminalInlineText(rawPath);
   if (!cwd) return cleaned;
   const prefix = cwd.endsWith("/") ? cwd : `${cwd}/`;
   return cleaned.startsWith(prefix) ? cleaned.slice(prefix.length) : cleaned;
@@ -87,8 +87,9 @@ function formatDurationShort(durationMs?: number): string | undefined {
 }
 
 export function formatCodeBlockToolLabel(toolName: string): string {
-  if (!toolName.startsWith("mcp__")) return toolName;
-  const rest = toolName.slice(5);
+  const clean = sanitizeTerminalInlineText(toolName);
+  if (!clean.startsWith("mcp__")) return clean;
+  const rest = clean.slice(5);
   const sep = rest.indexOf("__");
   return sep > 0 ? `mcp · ${rest.slice(0, sep)}/${rest.slice(sep + 2)}` : `mcp · ${rest}`;
 }
@@ -206,7 +207,7 @@ function formatHeaderTarget(input: ToolCardCallInput, rec: Record<string, unknow
   } else if (input.toolName === "grep" || input.toolName === "find") {
     const pattern = readStr(rec, "pattern");
     const targetPath = readStr(rec, "path");
-    if (pattern) parts.push(theme.fg("text", sanitizeCardText(pattern)));
+    if (pattern) parts.push(theme.fg("text", sanitizeTerminalInlineText(pattern)));
     if (targetPath) parts.push(theme.fg("dim", shortenDisplayPath(targetPath, input.cwd)));
   }
   return parts;
@@ -428,8 +429,8 @@ function buildResultLines(input: ToolCardResultInput, cap: number, innerWidth: n
 
 function collectTruncationWarnings(details: Record<string, unknown>): string[] {
   const warnings: string[] = [];
-  if (typeof details.fullOutputPath === "string") warnings.push(`Full output: ${sanitizeCardText(details.fullOutputPath)}`);
-  else if (typeof details.fullOutputError === "string") warnings.push(`Could not save full output: ${sanitizeCardText(details.fullOutputError)}`);
+  if (typeof details.fullOutputPath === "string") warnings.push(`Full output: ${sanitizeTerminalInlineText(details.fullOutputPath)}`);
+  else if (typeof details.fullOutputError === "string") warnings.push(`Could not save full output: ${sanitizeTerminalInlineText(details.fullOutputError)}`);
   const truncation = asRecord(details.truncation);
   if (truncation.truncated === true) {
     const shown = typeof truncation.outputLines === "number" ? truncation.outputLines : undefined;

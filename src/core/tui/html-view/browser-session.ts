@@ -331,12 +331,14 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
         this.sessionId,
       ),
     ]);
-    await this.startScreencast(cdp, this.currentSize);
     if (signal?.aborted || this.closing) {
       throw new Error("HTML view session aborted during startup.");
     }
 
     await cdp.send("Page.navigate", { url: this.assetServer.entryUrl }, this.sessionId);
+    if (signal?.aborted || this.closing) return;
+
+    await this.startScreencast(cdp, this.currentSize);
     if (signal?.aborted || this.closing) return;
 
     this.fallbackTimer = setTimeout(() => {

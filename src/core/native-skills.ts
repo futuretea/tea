@@ -193,6 +193,25 @@ function resolveNativeSkillTierInRoot(
   return firstAllowed;
 }
 
+export function isSkillDisabledInUntrustedProjectRoots(
+  skillName: string,
+  teaHome: string,
+  cwd: string,
+  tierRules: SkillTierRule[],
+  nameLists: Map<string, Set<string>>,
+): boolean {
+  if (!skillName || skillName.includes("/") || skillName.includes("\\") || skillName === "." || skillName === "..") {
+    return false;
+  }
+  if (verifyProjectTrust(teaHome, cwd).status === "trusted") return false;
+  for (const root of [join(cwd, ".pi", "skills"), join(cwd, ".agents", "skills")]) {
+    if (resolveNativeSkillTierInRoot(root, skillName, tierRules, nameLists) === "disabled") {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveNativeSkillTierOnDisk(
   skillName: string,
   teaHome: string,
@@ -202,11 +221,11 @@ export function resolveNativeSkillTierOnDisk(
   includeUserAgentsSkills: boolean,
   env: NodeJS.ProcessEnv = process.env,
   fallbackHome = homedir(),
+  options?: { includeUntrustedProjectFallback?: boolean },
 ): SkillTier | null {
   if (!skillName || skillName.includes("/") || skillName.includes("\\") || skillName === "." || skillName === "..") {
     return null;
   }
-  const trusted = verifyProjectTrust(teaHome, cwd).status === "trusted";
   const activeRoots = resolveNativeAutoSkillRoots(teaHome, cwd, includeUserAgentsSkills, env, fallbackHome);
   // Scan every trust-scoped auto-discovery root completely in priority order and fail closed
   // if any matching candidate is disabled so lower-priority roots or untrusted decoys cannot shadow it.
@@ -217,11 +236,9 @@ export function resolveNativeSkillTierOnDisk(
     if (tier && !firstAllowed) firstAllowed = tier;
   }
   if (firstAllowed) return firstAllowed;
-  if (!trusted) {
-    for (const root of [join(cwd, ".pi", "skills"), join(cwd, ".agents", "skills")]) {
-      if (resolveNativeSkillTierInRoot(root, skillName, tierRules, nameLists) === "disabled") {
-        return "disabled";
-      }
+  if (options?.includeUntrustedProjectFallback !== false) {
+    if (isSkillDisabledInUntrustedProjectRoots(skillName, teaHome, cwd, tierRules, nameLists)) {
+      return "disabled";
     }
   }
   return null;

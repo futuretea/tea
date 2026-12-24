@@ -85,32 +85,34 @@ export async function handleWorkflowAnswerSubcommand(
   ctx: ExtensionContext,
   observer: WorkflowObserverController,
   env: NodeJS.ProcessEnv,
-): Promise<void> {
-  if (isWorkflowMutationBlockedByReadonly("answer a workflow decision", ctx, env)) return;
+): Promise<boolean> {
+  if (isWorkflowMutationBlockedByReadonly("answer a workflow decision", ctx, env)) return true;
   const runPath = resolveTrackedOrPinnedRunPath(ctx, observer);
   const snap = runPath ? readWorkflowRunSnapshot(runPath) : null;
   if (!runPath || !snap) {
     notifySafe(ctx, "No active workflow run tracked. Use /wf status or /wf attach <run.json>.", "warning");
-    return;
+    return true;
   }
   const pending = snap.pendingDecisions[0];
   if (!pending) {
     notifySafe(ctx, "Current workflow run has no pending decision.", "info");
-    return;
+    return true;
   }
   let text = answerText.trim();
   if (!text && ctx.hasUI) {
     const safeId = sanitizeSingleLine(pending.id);
     const safeNodeId = sanitizeSingleLine(pending.nodeId);
     const safePrompt = sanitizeSingleLine(pending.promptPreview);
-    const prompted = await ctx.ui.input(`Decision (${safeId} on ${safeNodeId})`, safePrompt || "Enter decision", {
+    const title = safePrompt ? `Decision (${safeId} on ${safeNodeId}): ${safePrompt}` : `Decision (${safeId} on ${safeNodeId})`;
+    const prompted = await ctx.ui.input(title, "Enter your decision", {
       signal: ctx.signal,
     });
-    text = prompted?.trim() ?? "";
+    if (prompted === undefined) return false;
+    text = prompted.trim();
   }
   if (!text) {
     notifySafe(ctx, "Usage: /wf answer <decision text>", "warning");
-    return;
+    return true;
   }
 
   const repoRoot = resolveVerifiedWorkflowRepoRoot(snap.repoRoot, runPath, ctx.cwd);
@@ -127,7 +129,7 @@ export async function handleWorkflowAnswerSubcommand(
   );
   if (!res.ok) {
     notifySafe(ctx, `Failed to answer decision: ${res.error}`, "error");
-    return;
+    return true;
   }
 
   let updated = readWorkflowRunSnapshot(runPath);
@@ -135,7 +137,7 @@ export async function handleWorkflowAnswerSubcommand(
     updated = await maybeAutoBeginSoleCoordinator(runPath, updated, repoRoot, env);
   }
   const refreshed = observer.refreshRun(ctx, { notifyOnTerminal: true, force: true }) ?? updated;
-  if (!refreshed) return;
+  if (!refreshed) return true;
 
   const runDirRel = `${refreshed.runsDir}/${refreshed.workflowId}/${refreshed.runId}`;
   pi.sendUserMessage(
@@ -148,6 +150,7 @@ export async function handleWorkflowAnswerSubcommand(
     }),
     { deliverAs: "followUp" },
   );
+  return true;
 }
 
 async function resolveAmendArgs(
@@ -287,22 +290,30 @@ export async function handleWorkflowStopSubcommand(
   return true;
 }
 
+const RESUME_RECOVER_OPTION = "Recover interrupted attempt(s) & resume";
+const RESUME_WITHOUT_RECOVER_OPTION = "Resume without recovering";
+const RESUME_CANCEL_OPTION = "Cancel";
+
 async function recoverActiveAttempts(
   runPath: string,
   snap: WorkflowRunSnapshot,
   repoRoot: string,
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
-): Promise<{ ok: true; snap: WorkflowRunSnapshot } | { ok: false }> {
+): Promise<{ ok: true; snap: WorkflowRunSnapshot } | { ok: false; cancelled?: boolean }> {
   if (snap.activeAttempts.length === 0) return { ok: true, snap };
-  const shouldRecover = !ctx.hasUI
-    ? true
-    : await ctx.ui.confirm(
-        "Recover interrupted workflow attempts?",
-        `Active attempt(s) found: ${snap.activeAttempts.map((a) => sanitizeSingleLine(a.attemptId)).join(", ")}.\nMark as interrupted and return node(s) to ready?`,
-        { blockedKind: "permission", signal: ctx.signal },
-      );
-  if (!shouldRecover) return { ok: true, snap };
+  if (ctx.hasUI) {
+    const attemptList = snap.activeAttempts.map((a) => sanitizeSingleLine(a.attemptId)).join(", ");
+    const choice = await ctx.ui.select(
+      `Active attempt(s) found (${attemptList}). How would you like to resume?`,
+      [RESUME_RECOVER_OPTION, RESUME_WITHOUT_RECOVER_OPTION, RESUME_CANCEL_OPTION],
+      { signal: ctx.signal },
+    );
+    if (!choice || choice === RESUME_CANCEL_OPTION || ctx.signal?.aborted) {
+      return { ok: false, cancelled: true };
+    }
+    if (choice === RESUME_WITHOUT_RECOVER_OPTION) return { ok: true, snap };
+  }
 
   let current = snap;
   for (const att of snap.activeAttempts) {
@@ -332,12 +343,12 @@ export async function handleWorkflowResumeSubcommand(
   ctx: ExtensionContext,
   observer: WorkflowObserverController,
   env: NodeJS.ProcessEnv,
-): Promise<void> {
-  if (isWorkflowMutationBlockedByReadonly("resume a workflow run", ctx, env)) return;
+): Promise<boolean> {
+  if (isWorkflowMutationBlockedByReadonly("resume a workflow run", ctx, env)) return true;
   const teaHome = resolveTeaHome(env);
   if (!ctx.hasUI && verifyProjectTrust(teaHome, ctx.cwd).status !== "trusted") {
     notifySafe(ctx, "Workflow resume blocked in non-TUI mode until project is trusted (run 'tea trust approve').", "error");
-    return;
+    return true;
   }
   const cleaned = rawTarget.trim().replace(/^["']|["']$/g, "");
   const runPath = cleaned
@@ -346,7 +357,7 @@ export async function handleWorkflowResumeSubcommand(
   const initialSnap = runPath ? readWorkflowRunSnapshot(runPath) : null;
   if (!runPath || !initialSnap) {
     notifySafe(ctx, "No resumable active TWL workflow run found.", "info");
-    return;
+    return true;
   }
   if (initialSnap.status !== "active") {
     notifySafe(
@@ -354,12 +365,13 @@ export async function handleWorkflowResumeSubcommand(
       `Workflow "${sanitizeSingleLine(initialSnap.workflowId)}" (${sanitizeSingleLine(initialSnap.runId)}) is "${initialSnap.status}" and cannot be resumed.`,
       "warning",
     );
-    return;
+    return true;
   }
 
   const repoRoot = resolveVerifiedWorkflowRepoRoot(initialSnap.repoRoot, runPath, ctx.cwd);
   const recovered = await recoverActiveAttempts(runPath, initialSnap, repoRoot, ctx, env);
-  if (!recovered.ok) return;
+  if (!recovered.ok) return !recovered.cancelled;
+  if (ctx.signal?.aborted) return false;
   const snap = await maybeAutoBeginSoleCoordinator(runPath, recovered.snap, repoRoot, env);
   const pinned = observer.pinRun(ctx, runPath, false) ?? snap;
   const runDirRel = `${pinned.runsDir}/${pinned.workflowId}/${pinned.runId}`;
@@ -367,4 +379,5 @@ export async function handleWorkflowResumeSubcommand(
     buildWorkflowRunKickoffPrompt({ workflowId: pinned.workflowId, runPath: pinned.runPath, snapshot: pinned, runDirRel }),
     { deliverAs: "followUp" },
   );
+  return true;
 }

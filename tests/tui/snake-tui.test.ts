@@ -237,4 +237,27 @@ describe("Snake TUI extension", () => {
     await Promise.all([first, second]);
     expect(factoryCalls).toBe(1);
   });
+
+  it("honors pre-aborted and mid-open ctx.signal aborts in /snake", async () => {
+    vi.useFakeTimers();
+    const teaHome = makeTempDir("tea-snake-abort-");
+
+    const preAc = new AbortController();
+    preAc.abort();
+    const hPre = createSnakeHarness(teaHome);
+    (hPre.ctx as unknown as { signal: AbortSignal }).signal = preAc.signal;
+    await hPre.commands.get("snake")!.handler("", hPre.ctx);
+    expect(hPre.getActivePanel()).toBeNull();
+
+    const midAc = new AbortController();
+    const hMid = createSnakeHarness(teaHome);
+    (hMid.ctx as unknown as { signal: AbortSignal }).signal = midAc.signal;
+    const runPromise = hMid.commands.get("snake")!.handler("", hMid.ctx);
+    const panel = hMid.getActivePanel();
+    expect(panel).not.toBeNull();
+    panel!.handleInput("w"); // starts tick timer
+    midAc.abort();
+    await runPromise;
+    expect(hMid.getActivePanel()).toBeNull();
+  });
 });

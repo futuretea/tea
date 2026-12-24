@@ -466,4 +466,30 @@ describe("prompt suggestion context builder and validator", () => {
       reasoning: "minimal",
     });
   });
+
+  it("redacts high-confidence secrets in <task_goal> and <conversation> BEFORE truncation", () => {
+    const boundarySecret = `${"ghp"}_${"1234567890abcdefghijklmnopqrstuvwxyz1234"}`;
+    const assistantSecret = `${"sk-proj"}-${"abcdefghijklmnopqrstuvwxyz1234567890ABCD"}`;
+    // Place secret straddling the 280-char <task_goal> boundary AND the head/tail truncation boundary
+    const goalWithStraddlingSecret = `${"a".repeat(264)} ${boundarySecret} trailing goal text`;
+    const userWithStraddlingSecret = `${"x".repeat(1485)} ${boundarySecret} ${"y".repeat(1600)}`;
+    const assistantWithSecret = `Here is the leaked key ${assistantSecret} and more text.`;
+
+    const entries = [
+      { type: "message", message: { role: "user", content: goalWithStraddlingSecret } },
+      { type: "message", message: { role: "assistant", content: "ack 1", stopReason: "stop" } },
+      { type: "message", message: { role: "user", content: "turn 2" } },
+      { type: "message", message: { role: "assistant", content: "ack 2", stopReason: "stop" } },
+      { type: "message", message: { role: "user", content: "turn 3" } },
+      { type: "message", message: { role: "assistant", content: "ack 3", stopReason: "stop" } },
+      { type: "message", message: { role: "user", content: userWithStraddlingSecret } },
+      { type: "message", message: { role: "assistant", content: assistantWithSecret, stopReason: "stop" } },
+    ];
+
+    const built = buildRecentConversationPromptFromEntries(entries, { mode: "main" });
+    expect(built.hasContext).toBe(true);
+    expect(built.prompt).not.toContain("ghp_1234567890");
+    expect(built.prompt).not.toContain("sk-proj-abcdefgh");
+    expect(built.prompt).toContain("[REDACTED");
+  });
 });

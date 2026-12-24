@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import { clipRedactedPreview } from "../core/subagent-activity.js";
 import { makeCachedLinesComponent } from "../core/subagent-render.js";
 import { PrefixStabilityMonitor } from "../core/tui/prefix-fingerprint.js";
@@ -129,7 +130,10 @@ export function formatToolWorkingLabel(toolName: string, args: unknown): string 
     return target ? `${pathVerb[0]} ${target}` : pathVerb[1];
   }
   const formatter = TOOL_LABEL_FORMATTERS[toolName];
-  return formatter ? formatter(rec, toolName) : `Running ${toolName}`;
+  if (formatter) return formatter(rec, toolName);
+  const cleanName = sanitizeTerminalInlineText(toolName);
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(cleanName);
+  return `Running ${mcp ? `${mcp[1]}/${mcp[2]}` : cleanName}`;
 }
 
 export function formatWorkingStatusMessage(snapshot: WorkingStatusSnapshot): string | undefined {

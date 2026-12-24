@@ -299,7 +299,7 @@ function parseSafeRelativeRunsDirSegments(runsDir: string): string[] | null {
     return null;
   }
   const segments = normalized.split("/");
-  if (segments.some((seg) => !seg || seg === "." || seg === ".." || seg === ".git")) return null;
+  if (segments.some((seg) => !seg || seg === "." || seg === ".." || seg.toLowerCase() === ".git")) return null;
   return segments;
 }
 
@@ -320,7 +320,7 @@ export function validateRunsDirSafety(
   const targetDir = join(realRoot, ...segments);
   const canonicalTarget = canonicalizePathBestEffort(targetDir);
   const canonicalRel = relative(realRoot, canonicalTarget).replace(/\\/g, "/");
-  if (!canonicalRel || canonicalRel.startsWith("..") || isAbsolute(canonicalRel) || canonicalRel.split("/").includes(".git")) {
+  if (!canonicalRel || canonicalRel.startsWith("..") || isAbsolute(canonicalRel) || canonicalRel.split("/").some((seg) => seg.toLowerCase() === ".git")) {
     return { ok: false, error: `Unsafe workflow runs_dir "${runsDir}": resolves outside repository or into .git.` };
   }
 

@@ -535,24 +535,22 @@ function renderCompactFooterRow(input: TeaFooterRenderInput, width: number, them
   const padX = width >= 16 ? 1 : 0;
   const innerWidth = Math.max(1, width - padX * 2);
   const divider = theme.fg("dim", " │ ");
-  const right = buildCompactRight(input, innerWidth, divider, theme);
-  const leftBudget = Math.max(1, innerWidth - measureVisibleWidth(right) - 2);
-
+  const statusText = formatPriorityStatuses(input.extensionStatuses, theme);
+  let right = buildCompactRight(input, innerWidth, divider, theme);
+  const statusW = statusText ? measureVisibleWidth(statusText) : 0;
+  if (statusText && statusW + 2 + measureVisibleWidth(right) > innerWidth) {
+    const rightBudget = innerWidth - Math.min(statusW, innerWidth) - 2;
+    right = rightBudget >= 8 ? truncateAnsiToWidth(right, rightBudget) : "";
+  }
+  const leftBudget = right ? Math.max(1, innerWidth - measureVisibleWidth(right) - 2) : innerWidth;
   const leafRaw = sanitizeFooterPlainText(extractWorkspaceLeaf(input.cwd, input.homeDir));
   const styledLeaf = maybeHyperlinkCwd(theme.fg("text", leafRaw), input.cwd, input.enableHyperlinks);
   const branch = input.gitBranch ? sanitizeFooterPlainText(input.gitBranch) : "";
   const branchPart = branch ? `${divider}${theme.fg("muted", branch)}` : "";
-  const statusText = formatPriorityStatuses(input.extensionStatuses, theme);
-
-  // Preserve safety status badges ([READONLY], [GIT-ALLOW], [GATE-BYPASS]) ahead of branch or workspace name.
   const candidates = statusText
-    ? [
-        `${styledLeaf}${branchPart}${divider}${statusText}`,
-        `${styledLeaf}${divider}${statusText}`,
-        statusText,
-      ]
+    ? [`${styledLeaf}${branchPart}${divider}${statusText}`, `${styledLeaf}${divider}${statusText}`, statusText]
     : [`${styledLeaf}${branchPart}`, styledLeaf];
-  const fallback = statusText ? truncateAnsiToWidth(statusText, leftBudget) : truncateAnsiToWidth(styledLeaf, leftBudget);
+  const fallback = truncateAnsiToWidth(statusText || styledLeaf, leftBudget);
   const left = candidates.find((c) => measureVisibleWidth(c) <= leftBudget) ?? fallback;
   const aligned = alignLeftRight(left, right, innerWidth);
   return padX > 0 ? ` ${aligned} ` : aligned;

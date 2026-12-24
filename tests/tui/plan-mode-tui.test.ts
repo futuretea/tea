@@ -782,4 +782,53 @@ describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache st
     expect(panel.handleMouse({ type: "click", button: "left", x: 10, y: 0 })).toEqual({ handled: true });
     expect(panel.state.snapshot.sizeMode).toBe("expanded");
   });
+
+  it("treats /plan help, -h, and --help as read-only usage inquiries without mutating active plan state or sending LLM turns", async () => {
+    const root = makeTempDir("tea-plan-help-");
+    const teaHome = join(root, "tea-home");
+    const cwd = join(root, "repo");
+    mkdirSync(teaHome, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    const env = { TEA_HOME: teaHome };
+    const h = createPlanHarness(env);
+    const ctx = h.makeCtx(cwd);
+
+    // 1. Idle state: help/-h/--help notify usage without creating state or sending user messages
+    for (const token of ["help", "-h", "--help", "HELP"]) {
+      await h.commands.get("plan")!.handler(token, ctx);
+    }
+    expect(h.branchEntries.filter((e) => e.customType === PLAN_STATE_ENTRY_TYPE)).toHaveLength(0);
+    expect(h.sentUserMessages).toHaveLength(0);
+    expect(h.notifications.filter((n) => n.level === "info" && n.message.includes("Usage: /plan"))).toHaveLength(4);
+
+    // 2. Active reviewing & executing states: help tokens preserve planId, phase, and revision
+    await h.commands.get("plan")!.handler("start", ctx);
+    const planStateBefore = h.branchEntries.filter((e) => e.customType === PLAN_STATE_ENTRY_TYPE).at(-1)!.data as {
+      phase: string;
+      planId: string;
+      revision: number;
+    };
+    const planPath = join(teaHome, "plans", planStateBefore.planId, "plan.md");
+    writeFileSync(planPath, "# Plan\n1. Step one\n", "utf8");
+    await h.tools.get("plan_submit")!.execute("call-submit", { summary: "Step one" }, undefined, undefined, ctx);
+    const reviewingBefore = h.branchEntries.filter((e) => e.customType === PLAN_STATE_ENTRY_TYPE).at(-1)!.data;
+    const countBefore = h.branchEntries.length;
+
+    await h.commands.get("plan")!.handler("help", ctx);
+    await h.commands.get("plan")!.handler("--help", ctx);
+    await h.commands.get("plan")!.handler("-h", ctx);
+    expect(h.branchEntries.length).toBe(countBefore);
+    expect(h.branchEntries.filter((e) => e.customType === PLAN_STATE_ENTRY_TYPE).at(-1)!.data).toEqual(reviewingBefore);
+    expect(h.sentUserMessages).toHaveLength(0);
+
+    await h.commands.get("plan")!.handler("approve", ctx);
+    const executingBefore = h.branchEntries.filter((e) => e.customType === PLAN_STATE_ENTRY_TYPE).at(-1)!.data;
+    const execCountBefore = h.branchEntries.length;
+    const msgsAfterApprove = h.sentUserMessages.length;
+
+    await h.commands.get("plan")!.handler("help", ctx);
+    expect(h.branchEntries.length).toBe(execCountBefore);
+    expect(h.branchEntries.filter((e) => e.customType === PLAN_STATE_ENTRY_TYPE).at(-1)!.data).toEqual(executingBefore);
+    expect(h.sentUserMessages).toHaveLength(msgsAfterApprove);
+  });
 });

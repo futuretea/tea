@@ -4,12 +4,15 @@ import { join } from "node:path";
 import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as btwSideSession from "../../src/core/btw/side-session.js";
+import * as subagentPolicy from "../../src/core/subagent-policy.js";
 import { VIRTUAL_MODEL_API, VIRTUAL_ROUTE_PROVIDER } from "../../src/core/config/routing/config.js";
 import { registerBtwExtension } from "../../src/extensions/btw/index.js";
 import { resolveBtwSessionModelAndEffort } from "../../src/extensions/btw/suggestion.js";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
 import { SubagentRunHistoryStore } from "../../src/core/subagent-activity.js";
 import { BackgroundSubagentManager } from "../../src/extensions/subagent/background-manager.js";
+import { ForegroundSubagentTracker } from "../../src/extensions/subagent/foreground-tracker.js";
+import { registerSubagentExtension } from "../../src/extensions/subagent/subagent-ext.js";
 import { pickSubagentModelWithEffortCascade, resolveTargetSubagentEfforts } from "../../src/extensions/subagent/subagent-model-cascade.js";
 import { buildSubagentDashboardData } from "../../src/extensions/subagent/subagent-panel.js";
 import { loadSubagentRuntimeContext, precomputeSubagentContext, prepareSubagentRequest } from "../../src/extensions/subagent/subagent-request.js";
@@ -847,5 +850,193 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     const callsBeforeFailure = spy.mock.calls.length;
     await expect(btwCmd.handler("ask broken", makeBtwCtx(virtualMissing))).rejects.toThrow(/missing|route/i);
     expect(spy.mock.calls.length).toBe(callsBeforeFailure);
+  });
+
+  it("allows stopping idle manual /agents runs in-session and propagates workspace mutation only in current sessionEpoch", async () => {
+    const teaHome = makeTempDir("tea-sub-manual-home-");
+    const repo = makeTempDir("tea-sub-manual-repo-");
+    const agentsDir = join(teaHome, "agents");
+    mkdirSync(agentsDir, { recursive: true });
+    writeFileSync(
+      join(agentsDir, "writer.md"),
+      "---\nname: writer\ndescription: Writable test agent\n---\nWrite code.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ mounts: { agents: [agentsDir] } }),
+      "utf8",
+    );
+
+    const env: NodeJS.ProcessEnv = { ...process.env, TEA_HOME: teaHome };
+    const handlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => unknown>>();
+    const commands = new Map<string, RegisteredCmd>();
+    const notifications: Array<{ text: string; level: string }> = [];
+    const foregroundTracker = new ForegroundSubagentTracker();
+    let workspaceMutatedCount = 0;
+
+    const pi = {
+      on(event: string, handler: (e: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+        return () => {};
+      },
+      registerCommand(name: string, opts: RegisteredCmd) {
+        commands.set(name, opts);
+      },
+      registerTool() {},
+      registerMessageRenderer() {},
+      sendMessage() {},
+      appendEntry() {},
+      getThinkingLevel: () => "medium",
+    } as unknown as ExtensionAPI;
+
+    registerSubagentExtension(pi, env, foregroundTracker, () => {
+      workspaceMutatedCount += 1;
+    });
+
+    const model = { provider: "openai", id: "gpt-5", api: "openai-responses", reasoning: true };
+    const makeCtx = (): ExtensionContext => ({
+      cwd: repo,
+      mode: "tui",
+      hasUI: true,
+      signal: undefined,
+      model,
+      modelRegistry: {
+        getAll: () => [model],
+        hasConfiguredAuth: () => true,
+      },
+      sessionManager: { getEntries: () => [], getBranch: () => [], getLeafId: () => null },
+      ui: {
+        notify: (text: string, level: string) => { notifications.push({ text, level }); },
+        setStatus: () => {},
+        setWidget: () => {},
+        setEditorText: () => {},
+        custom: async <T,>(factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => { handleInput(k: string): void; render(w: number): string[]; dispose?(): void }): Promise<T> => {
+          return await new Promise<T>((resolve) => {
+            const panel = factory(
+              { requestRender() {} },
+              { fg: (_c: string, s: string) => s, bg: (_c: string, s: string) => s, bold: (s: string) => s, italic: (s: string) => s },
+              {},
+              (val) => resolve(val),
+            );
+            // Verify x stop is visible in detail view and pressing x stops the foreground run
+            const rendered = panel.render(80).join("\n");
+            expect(rendered).toContain("x");
+            panel.handleInput("x");
+            panel.handleInput("\u001b");
+            panel.handleInput("\u001b");
+          });
+        },
+      },
+    }) as unknown as ExtensionContext;
+
+    const agentsCmd = commands.get("agents")!;
+    let capturedAbortSignal: AbortSignal | undefined;
+    let resolveRun!: (res: subagentPolicy.SubagentResult) => void;
+    const spy = vi.spyOn(subagentPolicy, "runSubagent").mockImplementation(async (req) => {
+      capturedAbortSignal = req.signal;
+      return await new Promise<subagentPolicy.SubagentResult>((resolve) => {
+        resolveRun = resolve;
+        req.signal?.addEventListener(
+          "abort",
+          () => {
+            resolve({
+              status: "aborted",
+              summary: "",
+              turnsUsed: 1,
+              durationMs: 10,
+              toolsAllowed: ["read", "write"],
+              capability: req.capability ?? "write",
+              agent: req.agentName,
+              loadedSkills: [],
+              mutated: false,
+            });
+          },
+          { once: true },
+        );
+      });
+    });
+
+    // 1) Idle manual /agents run is stoppable via /agents dashboard (x) and /agents stop completions
+    const ctx1 = makeCtx();
+    const firstRunPromise = agentsCmd.handler("@writer slow task", ctx1);
+    await vi.waitFor(() => {
+      expect(foregroundTracker.listRunning()).toHaveLength(1);
+    });
+    const runningItem = foregroundTracker.listRunning()[0]!;
+    expect(runningItem.stoppable).toBe(true);
+    const stopCompletions = agentsCmd.getArgumentCompletions?.("stop ") ?? [];
+    expect(stopCompletions.some((c) => c.value === `stop ${runningItem.id}`)).toBe(true);
+
+    // Open dashboard focused on the running fg id and press x to stop it
+    await agentsCmd.handler(`history ${runningItem.id}`, ctx1);
+    await firstRunPromise;
+    expect(capturedAbortSignal?.aborted).toBe(true);
+    expect(workspaceMutatedCount).toBe(0);
+
+    // 2) Second idle manual /agents run stopped via `/agents stop <fg-id>`
+    const secondRunPromise = agentsCmd.handler("@writer stop by command", ctx1);
+    await vi.waitFor(() => {
+      expect(foregroundTracker.listRunning()).toHaveLength(1);
+    });
+    const fg2 = foregroundTracker.listRunning()[0]!;
+    await agentsCmd.handler(`stop ${fg2.id}`, ctx1);
+    await secondRunPromise;
+    expect(capturedAbortSignal?.aborted).toBe(true);
+
+    // 3) Mutating manual /agents run in current sessionEpoch propagates to onWorkspaceMutated
+    spy.mockImplementationOnce(async (req) => ({
+      status: "completed",
+      summary: "Edited file.",
+      turnsUsed: 1,
+      durationMs: 12,
+      toolsAllowed: ["read", "write"],
+      capability: req.capability ?? "write",
+      agent: req.agentName,
+      loadedSkills: [],
+      mutated: true,
+      messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "done" }] as unknown as subagentPolicy.SubagentResult["messages"],
+    }));
+    await agentsCmd.handler("@writer update readme", ctx1);
+    expect(workspaceMutatedCount).toBe(1);
+
+    // 4) Mutating `/agents resume` run in current sessionEpoch also propagates to onWorkspaceMutated
+    spy.mockImplementationOnce(async (req) => ({
+      status: "completed",
+      summary: "Resumed edit.",
+      turnsUsed: 1,
+      durationMs: 12,
+      toolsAllowed: ["read", "write"],
+      capability: req.capability ?? "write",
+      agent: req.agentName,
+      loadedSkills: [],
+      mutated: true,
+    }));
+    await agentsCmd.handler("resume #writer-3 apply follow-up", ctx1);
+    expect(workspaceMutatedCount).toBe(2);
+
+    // 5) Stale manual /agents run completing after session_start does NOT mark new session mutated
+    const stalePromise = agentsCmd.handler("@writer stale mutation", ctx1);
+    await vi.waitFor(() => {
+      expect(foregroundTracker.listRunning()).toHaveLength(1);
+    });
+    for (const h of handlers.get("session_start") ?? []) {
+      await h({}, ctx1);
+    }
+    resolveRun({
+      status: "completed",
+      summary: "Late edit.",
+      turnsUsed: 1,
+      durationMs: 15,
+      toolsAllowed: ["read", "write"],
+      capability: "write",
+      agent: "writer",
+      loadedSkills: [],
+      mutated: true,
+    });
+    await stalePromise;
+    expect(workspaceMutatedCount).toBe(2);
   });
 });

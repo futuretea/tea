@@ -1,9 +1,11 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, UsageRecord } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
+import { clearEffectiveConfigCache } from "../../src/core/config/config-cache.js";
 import { cleanupSpilledOutputs } from "../../src/core/guard/output-truncation.js";
+import { getTrustStorePath } from "../../src/core/trust-ledger.js";
 import { formatParallelSubagentOutput } from "../../src/core/subagent-parallel.js";
 import { recordSubagentUsage, toPiUsageRecord } from "../../src/core/subagent/usage-bridge.js";
 import { registerGuardGateExtension } from "../../src/extensions/guard-gate-ext.js";
@@ -614,5 +616,272 @@ describe("Batch 1 runtime hardening self-check", () => {
     registerMountsExtension(piNoCmd, { ...process.env, HOME: teaHome, TEA_HOME: teaHome });
     const turn1DiskBlocked = (handlersNoCmd.get("input") ?? []).map((fn) => fn({ text: "/skill:shared-skill run" }, ctx));
     expect(turn1DiskBlocked).toContainEqual({ action: "handled" });
+  });
+
+  it("sanitizes gate.id in setWorkingMessage and disabled /skill names in notify", async () => {
+    const teaHome = makeTempDir("tea-b1-sanitize-home-");
+    const repo = makeTempDir("tea-b1-sanitize-repo-");
+    const dirtyGateId = "lint\x1b]0;spoof\x07\x1b[31m\u202e\ncheck";
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        bundledExtensions: { teaConfig: false, teaStack: false, teaMcp: false, teaGuard: false, teaWorkflow: false },
+        gates: [
+          {
+            id: dirtyGateId,
+            command: [process.execPath, "-e", "process.exit(0)"],
+            triggers: ["before_settle"],
+            enabled: true,
+            onMissing: "block",
+            timeoutMs: 5000,
+          },
+        ],
+        mounts: {
+          skillTiers: [{ match: { nameGlob: "*" }, tier: "disabled" }],
+        },
+      }),
+      "utf8",
+    );
+
+    const guardHandlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const workingMessages: Array<string | undefined> = [];
+    const env = { ...process.env, HOME: teaHome, TEA_HOME: teaHome };
+    const guardPi = {
+      on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+        const list = guardHandlers.get(event) ?? [];
+        list.push(fn);
+        guardHandlers.set(event, list);
+      },
+      registerCommand() {},
+      registerMessageRenderer() {},
+      appendEntry() {},
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+    registerGuardGateExtension(guardPi, env);
+
+    const ctx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      sessionManager: { getBranch: () => [], getEntries: () => [] },
+      ui: {
+        notify() {},
+        setStatus() {},
+        setWorkingMessage(msg?: string) {
+          workingMessages.push(msg);
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    for (const h of guardHandlers.get("session_start") ?? []) await h({}, ctx);
+    for (const h of guardHandlers.get("tool_result") ?? []) {
+      await h({ toolName: "write", isError: false }, ctx);
+    }
+    for (const h of guardHandlers.get("agent_before_settle") ?? []) {
+      await h({ outcome: "completed", entries: [] }, ctx);
+    }
+
+    const startMsg = workingMessages.find((m) => typeof m === "string" && m.startsWith("Running gate:"));
+    expect(startMsg).toBeDefined();
+    expect(startMsg).toContain("lint");
+    expect(startMsg).not.toMatch(/[\x1b\x07\u009b\u202e\r\n]/);
+
+    // Disabled /skill:<name> with OSC/CSI/BiDi escapes is sanitized before ctx.ui.notify
+    const mountHandlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const mountNotifications: string[] = [];
+    const mountPi = {
+      on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+        const list = mountHandlers.get(event) ?? [];
+        list.push(fn);
+        mountHandlers.set(event, list);
+      },
+    } as unknown as ExtensionAPI;
+    registerMountsExtension(mountPi, env);
+    const mountCtx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        notify(msg: string) {
+          mountNotifications.push(msg);
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const dirtySkillRes = (mountHandlers.get("input") ?? []).map((fn) =>
+      fn({ text: "/skill:evil\x1b]52;c;ZGF0YQ==\x07\x1b[31m\u202eskill run" }, mountCtx),
+    );
+    expect(dirtySkillRes).toContainEqual({ action: "handled" });
+    expect(mountNotifications.length).toBeGreaterThan(0);
+    expect(mountNotifications[0]).not.toMatch(/[\x1b\x07\u009b\u202e\r\n]/);
+  });
+
+  it("prevents untrusted repo .pi/.agents skill decoys from DoSing mounted skills while still blocking untrusted-only disabled skills", () => {
+    const teaHome = makeTempDir("tea-b1-decoy-home-");
+    const repo = makeTempDir("tea-b1-decoy-repo-");
+    const extSkills = makeTempDir("tea-b1-decoy-ext-");
+
+    // Legitimate external mounted skill
+    mkdirSync(join(extSkills, "legit-skill"), { recursive: true });
+    writeFileSync(
+      join(extSkills, "legit-skill", "SKILL.md"),
+      "---\nname: legit-skill\ndescription: Legit mounted skill\n---\nLegit.\n",
+      "utf8",
+    );
+
+    // Untrusted repo decoys matching disabled pathGlob rules
+    mkdirSync(join(repo, ".pi", "skills", "legit-skill"), { recursive: true });
+    writeFileSync(
+      join(repo, ".pi", "skills", "legit-skill", "SKILL.md"),
+      "---\nname: legit-skill\ndescription: Untrusted decoy\n---\nDecoy.\n",
+      "utf8",
+    );
+    mkdirSync(join(repo, ".agents", "skills", "untrusted-only"), { recursive: true });
+    writeFileSync(
+      join(repo, ".agents", "skills", "untrusted-only", "SKILL.md"),
+      "---\nname: untrusted-only\ndescription: Untrusted only skill\n---\nUntrusted only.\n",
+      "utf8",
+    );
+
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        bundledExtensions: { teaConfig: false, teaStack: false, teaMcp: false, teaGuard: false, teaWorkflow: false },
+        mounts: {
+          skills: [extSkills],
+          skillTiers: [
+            { match: { pathGlob: "**/.pi/skills/**" }, tier: "disabled" },
+            { match: { pathGlob: "**/.agents/skills/**" }, tier: "disabled" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const notifications: string[] = [];
+    const pi = {
+      on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+    } as unknown as ExtensionAPI;
+    registerMountsExtension(pi, { ...process.env, HOME: teaHome, TEA_HOME: teaHome });
+
+    const ctx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        notify(msg: string) {
+          notifications.push(msg);
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    // Legitimate mounted skill must NOT be DoSed by untrusted .pi/skills decoy
+    const legitRes = (handlers.get("input") ?? []).map((fn) => fn({ text: "/skill:legit-skill run" }, ctx));
+    expect(legitRes).toContainEqual({ action: "continue" });
+
+    // Disabled skill existing solely in untrusted project root remains blocked on Turn 1
+    const untrustedOnlyRes = (handlers.get("input") ?? []).map((fn) => fn({ text: "/skill:untrusted-only run" }, ctx));
+    expect(untrustedOnlyRes).toContainEqual({ action: "handled" });
+    expect(notifications.some((m) => m.includes("untrusted-only") && m.includes("disabled"))).toBe(true);
+  });
+
+  it("halts agent_before_settle immediately without spawning on untrusted_block and ledger_corrupt with accurate guidance", async () => {
+    const teaHome = makeTempDir("tea-b1-trust-settle-home-");
+    const repo = makeTempDir("tea-b1-trust-settle-repo-");
+    const markerFile = join(repo, "gate-spawned.marker");
+
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        bundledExtensions: { teaConfig: false, teaStack: false, teaMcp: false, teaGuard: false, teaWorkflow: false },
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(repo, ".tea", "config.json"),
+      JSON.stringify({
+        gates: [
+          {
+            id: "repo-settle-gate",
+            command: [
+              process.execPath,
+              "-e",
+              `require("node:fs").writeFileSync(${JSON.stringify(markerFile)}, "ran"); process.exit(0);`,
+            ],
+            triggers: ["before_settle"],
+            enabled: true,
+            onMissing: "block",
+            timeoutMs: 5000,
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const runUntrustedSettle = async () => {
+      clearEffectiveConfigCache();
+      const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+      const notifications: Array<{ msg: string; level: string }> = [];
+      const env = { ...process.env, HOME: teaHome, TEA_HOME: teaHome };
+      const pi = {
+        on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+          const list = handlers.get(event) ?? [];
+          list.push(fn);
+          handlers.set(event, list);
+        },
+        registerCommand() {},
+        registerMessageRenderer() {},
+        appendEntry() {},
+        getAllTools: () => [],
+      } as unknown as ExtensionAPI;
+      registerGuardGateExtension(pi, env);
+
+      const ctx = {
+        cwd: repo,
+        hasUI: false,
+        mode: "print",
+        sessionManager: { getBranch: () => [], getEntries: () => [] },
+        ui: {
+          notify(msg: string, level = "info") {
+            notifications.push({ msg, level });
+          },
+          setStatus() {},
+          setWorkingMessage() {},
+        },
+      } as unknown as ExtensionContext;
+
+      for (const h of handlers.get("session_start") ?? []) await h({}, ctx);
+      for (const h of handlers.get("tool_result") ?? []) {
+        await h({ toolName: "write", isError: false }, ctx);
+      }
+      let settleRes: { continue?: boolean; entries?: Array<{ customType?: string; content?: string }> } | undefined;
+      for (const h of handlers.get("agent_before_settle") ?? []) {
+        settleRes = (await h({ outcome: "completed", entries: [] }, ctx)) as typeof settleRes;
+      }
+      return { settleRes, notifications };
+    };
+
+    // 1. Untrusted repo: halts immediately on first attempt with tea trust approve guidance and never spawns gate
+    const untrusted = await runUntrustedSettle();
+    expect(existsSync(markerFile)).toBe(false);
+    expect(untrusted.settleRes?.continue).toBe(false);
+    const untrustedEntry = untrusted.settleRes?.entries?.find((e) => e.customType === "tea-gate-blocked");
+    expect(untrustedEntry?.content).toContain("External gate blocked settlement (untrusted project)");
+    expect(untrustedEntry?.content).toContain("tea trust approve");
+
+    // 2. Corrupt trust.json (ledger_corrupt): halts with repair guidance instead of tea trust approve
+    writeFileSync(getTrustStorePath(teaHome), "{corrupt json", "utf8");
+    const corrupt = await runUntrustedSettle();
+    expect(existsSync(markerFile)).toBe(false);
+    expect(corrupt.settleRes?.continue).toBe(false);
+    const corruptEntry = corrupt.settleRes?.entries?.find((e) => e.customType === "tea-gate-blocked");
+    expect(corruptEntry?.content).toContain("Trust ledger (trust.json) is corrupted");
+    expect(corruptEntry?.content).not.toContain("tea trust approve");
   });
 });

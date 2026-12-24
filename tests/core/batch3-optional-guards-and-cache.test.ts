@@ -2,7 +2,8 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DefaultResourceLoader, type ExtensionAPI, type ExtensionContext, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { runBundledToolCommand } from "../../src/cli/bundled-tool.js";
 import { buildDoctorReport } from "../../src/cli/doctor.js";
 import { runCli } from "../../src/cli/main.js";
 import { resolveMountedAgents } from "../../src/core/agent-cards.js";
@@ -774,5 +775,118 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
     }
+  });
+
+  it("runBundledToolCommand propagates non-zero exit codes, handles ENOENT without leaking signal listeners, and reports unavailable binaries", async () => {
+    const repo = makeTempDir("tea-b3-bundled-tool-");
+    const exit1Bin = join(repo, "exit1.sh");
+    const exit2Bin = join(repo, "exit2.sh");
+    writeFileSync(exit1Bin, "#!/bin/sh\nexit 1\n", "utf8");
+    writeFileSync(exit2Bin, "#!/bin/sh\nexit 2\n", "utf8");
+    chmodSync(exit1Bin, 0o755);
+    chmodSync(exit2Bin, 0o755);
+
+    const sigIntBefore = process.listenerCount("SIGINT");
+    const sigTermBefore = process.listenerCount("SIGTERM");
+
+    expect(await runBundledToolCommand("tea-guard", [], repo, { ...process.env, TEA_GUARD_BIN: exit1Bin })).toBe(1);
+    expect(await runCli(["guard"], { cwd: repo, env: { ...process.env, TEA_GUARD_BIN: exit2Bin } })).toBe(2);
+    expect(process.listenerCount("SIGINT")).toBe(sigIntBefore);
+    expect(process.listenerCount("SIGTERM")).toBe(sigTermBefore);
+
+    // Spawn ENOENT returns 1, writes diagnostic to stderr, and cleans up signal listeners
+    const stderrChunks: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write);
+    try {
+      const enoentCode = await runBundledToolCommand("tea-mcp", [], repo, {
+        ...process.env,
+        TEA_MCP_BIN: join(repo, "nonexistent-bundled-binary"),
+      });
+      expect(enoentCode).toBe(1);
+      expect(stderrChunks.join("")).toContain("failed to launch 'tea-mcp'");
+      expect(process.listenerCount("SIGINT")).toBe(sigIntBefore);
+      expect(process.listenerCount("SIGTERM")).toBe(sigTermBefore);
+
+      // Unavailable binary (resolveBundledToolBinary returns undefined) returns 1 with install/env guidance
+      stderrChunks.length = 0;
+      vi.resetModules();
+      vi.doMock("../../src/core/config/bundled-tools.js", async () => {
+        const actual = await vi.importActual<typeof import("../../src/core/config/bundled-tools.js")>(
+          "../../src/core/config/bundled-tools.js",
+        );
+        return {
+          ...actual,
+          resolveBundledToolBinary: () => undefined,
+        };
+      });
+      try {
+        const { runBundledToolCommand: runWithMissing } = await import("../../src/cli/bundled-tool.js");
+        const unavailableCode = await runWithMissing("tea-workflow", [], repo, process.env);
+        expect(unavailableCode).toBe(1);
+        expect(stderrChunks.join("")).toContain("bundled 'tea-workflow' binary is unavailable");
+        expect(stderrChunks.join("")).toContain("TEA_WORKFLOW_BIN");
+      } finally {
+        vi.doUnmock("../../src/core/config/bundled-tools.js");
+        vi.resetModules();
+      }
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it("tea doctor binary probe requires executable regular files, resolves relative paths against target cwd, and never joins cwd onto missing absolute paths", () => {
+    const repo = makeTempDir("tea-b3-doctor-probe-");
+    const teaHome = makeTempDir("tea-b3-doctor-probe-home-");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    mkdirSync(join(repo, "bin-dir"), { recursive: true });
+    mkdirSync(join(repo, "opt", "missing"), { recursive: true });
+
+    const execScript = join(repo, "scripts", "ok-gate.sh");
+    const nonExecScript = join(repo, "scripts", "noexec-gate.sh");
+    const fakeAbsUnderCwd = join(repo, "opt", "missing", "tool");
+    writeFileSync(execScript, "#!/bin/sh\nexit 0\n", "utf8");
+    writeFileSync(nonExecScript, "#!/bin/sh\nexit 0\n", "utf8");
+    writeFileSync(fakeAbsUnderCwd, "#!/bin/sh\nexit 0\n", "utf8");
+    chmodSync(execScript, 0o755);
+    chmodSync(nonExecScript, 0o644);
+    chmodSync(fakeAbsUnderCwd, 0o755);
+
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        gates: [
+          { id: "ok-rel", command: ["./scripts/ok-gate.sh"], triggers: ["manual"], onMissing: "block" },
+          { id: "noexec-rel", command: ["./scripts/noexec-gate.sh"], triggers: ["manual"], onMissing: "block" },
+          { id: "dir-rel", command: ["./bin-dir"], triggers: ["manual"], onMissing: "block" },
+          { id: "proc-cwd-leak", command: ["./node_modules/.bin/vitest"], triggers: ["manual"], onMissing: "block" },
+          { id: "missing-abs", command: ["/opt/missing/tool"], triggers: ["manual"], onMissing: "block" },
+        ],
+      }),
+      "utf8",
+    );
+
+    const report = buildDoctorReport(repo, {
+      ...process.env,
+      TEA_HOME: teaHome,
+      TEA_GUARD_BIN: join(repo, "bin-dir"),
+      TEA_MCP_BIN: nonExecScript,
+    });
+    const byId = new Map(report.gates.map((g) => [g.id, g]));
+    expect(byId.get("ok-rel")?.binaryFound).toBe(true);
+    expect(byId.get("noexec-rel")?.binaryFound).toBe(false);
+    expect(byId.get("dir-rel")?.binaryFound).toBe(false);
+    expect(byId.get("proc-cwd-leak")?.binaryFound).toBe(false);
+    expect(byId.get("missing-abs")?.binaryFound).toBe(false);
+    expect(report.blockingIssues.some((msg) => msg.includes("noexec-rel"))).toBe(true);
+    expect(report.blockingIssues.some((msg) => msg.includes("dir-rel"))).toBe(true);
+    expect(report.blockingIssues.some((msg) => msg.includes("proc-cwd-leak"))).toBe(true);
+    expect(report.blockingIssues.some((msg) => msg.includes("missing-abs"))).toBe(true);
+
+    expect(report.bundledTools.teaGuard.available).toBe(false);
+    expect(report.bundledTools.teaMcp.available).toBe(false);
   });
 });

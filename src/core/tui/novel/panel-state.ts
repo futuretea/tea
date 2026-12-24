@@ -146,12 +146,14 @@ export class NovelPanelState {
     this.chapterIndex = clamped;
     this.lineOffset = 0;
     this.tocCursor = clamped;
+    this.errorMessage = null;
     this.wrappedCache = null;
     this.view = "reader";
     return true;
   }
 
   scrollReader(deltaLines: number, bodyRows: number, contentWidth: number): boolean {
+    this.errorMessage = null;
     const lines = this.getWrappedLines(contentWidth);
     const maxOffset = Math.max(0, lines.length - Math.max(1, bodyRows));
     const next = Math.max(0, Math.min(maxOffset, this.lineOffset + deltaLines));
@@ -177,16 +179,25 @@ export class NovelPanelState {
     }
     if (isEnterKey(data)) {
       const rawPath = this.pathInput.trim();
-      this.pathInputActive = false;
-      this.pathInput = "";
-      return rawPath ? { kind: "open_path", rawPath } : null;
+      if (!rawPath) {
+        this.pathInputActive = false;
+        this.pathInput = "";
+        this.errorMessage = null;
+        return null;
+      }
+      this.errorMessage = null;
+      return { kind: "open_path", rawPath };
     }
     if (isBackspaceKey(data)) {
       this.pathInput = this.pathInput.slice(0, -1);
+      this.errorMessage = null;
       return null;
     }
     const inserted = extractInlineInsertText(data);
-    if (inserted) this.pathInput += inserted;
+    if (inserted) {
+      this.pathInput += inserted;
+      this.errorMessage = null;
+    }
     return null;
   }
 
@@ -208,9 +219,11 @@ export class NovelPanelState {
     const nav = resolveListNavigationIndex(data, this.shelfCursor, this.shelf.length, Math.max(1, bodyRows - 2));
     if (nav !== undefined) {
       this.shelfCursor = nav;
+      this.errorMessage = null;
       return null;
     }
     if (isEnterKey(data)) {
+      this.errorMessage = null;
       const entry = this.shelf[this.shelfCursor];
       return entry ? { kind: "open_path", rawPath: entry.path } : null;
     }
@@ -322,10 +335,12 @@ export class NovelPanelState {
       return null;
     }
     if (data === "g" || matchesKey(data, "home")) {
+      this.errorMessage = null;
       this.lineOffset = 0;
       return null;
     }
     if (data === "G" || matchesKey(data, "end")) {
+      this.errorMessage = null;
       const lines = this.getWrappedLines(contentWidth);
       this.lineOffset = Math.max(0, lines.length - Math.max(1, bodyRows));
     }
@@ -335,6 +350,7 @@ export class NovelPanelState {
   private handleReaderInput(data: string, bodyRows: number, contentWidth: number): NovelPanelAction | null {
     if (data === "q" || matchesKey(data, "escape")) return { kind: "close" };
     if (data === "t" || matchesKey(data, "tab")) {
+      this.errorMessage = null;
       this.tocQuery = "";
       this.tocSearchActive = false;
       this.tocCursor = this.chapterIndex;
@@ -342,6 +358,7 @@ export class NovelPanelState {
       return null;
     }
     if (data === "b") {
+      this.errorMessage = null;
       this.view = "bookshelf";
       return { kind: "save_progress" };
     }

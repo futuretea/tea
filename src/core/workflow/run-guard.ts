@@ -12,6 +12,15 @@ import {
 const MAX_VERIFY_FILE_BYTES = 4 * 1024 * 1024;
 const TWL_RUN_SCHEMA = "twl.run.v1";
 const WORKFLOW_STATE_BASENAMES = new Set(["run.json", ".run.lock"]);
+const IS_CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
+
+function foldPathCase(p: string): string {
+  return IS_CASE_INSENSITIVE_FS ? p.toLowerCase() : p;
+}
+
+function isWorkflowStateBasename(base: string): boolean {
+  return WORKFLOW_STATE_BASENAMES.has(base.toLowerCase());
+}
 
 const DEFAULT_WORKFLOW_STATE_RULES: readonly ProtectedPathRule[] = [
   {
@@ -79,18 +88,22 @@ function isTwlRunJsonOnDisk(filePath: string): boolean {
 }
 
 function matchesDefaultWorkflowRules(cleaned: string, abs: string, canonical: string, cwd?: string): boolean {
+  const lowerCleaned = cleaned.toLowerCase();
+  const lowerAbs = abs.toLowerCase();
+  const lowerCanonical = canonical.toLowerCase();
   if (
-    !cleaned.includes(".tea-workflow") &&
-    !abs.includes(".tea-workflow") &&
-    !canonical.includes(".tea-workflow")
+    !lowerCleaned.includes(".tea-workflow") &&
+    !lowerAbs.includes(".tea-workflow") &&
+    !lowerCanonical.includes(".tea-workflow")
   ) {
     return false;
   }
+  const lowerCwd = cwd?.toLowerCase();
   for (const rule of DEFAULT_WORKFLOW_STATE_RULES) {
     if (
-      matchesProtectedPath(cleaned, rule, cwd) ||
-      matchesProtectedPath(abs, rule, cwd) ||
-      matchesProtectedPath(canonical, rule, cwd)
+      matchesProtectedPath(lowerCleaned, rule, lowerCwd) ||
+      matchesProtectedPath(lowerAbs, rule, lowerCwd) ||
+      matchesProtectedPath(lowerCanonical, rule, lowerCwd)
     ) {
       return true;
     }
@@ -99,9 +112,9 @@ function matchesDefaultWorkflowRules(cleaned: string, abs: string, canonical: st
 }
 
 function checkVerifiedStateAtPath(targetPath: string): boolean {
-  const base = basename(targetPath);
-  if (base === "run.json") return isTwlRunJsonOnDisk(targetPath);
-  if (base === ".run.lock") return isTwlRunJsonOnDisk(join(dirname(targetPath), "run.json"));
+  const lowerBase = basename(targetPath).toLowerCase();
+  if (lowerBase === "run.json") return isTwlRunJsonOnDisk(targetPath);
+  if (lowerBase === ".run.lock") return isTwlRunJsonOnDisk(join(dirname(targetPath), "run.json"));
   return false;
 }
 
@@ -113,12 +126,12 @@ export function isVerifiedTwlRunStatePath(rawPath: string, cwd?: string, precomp
   const rawBase = basename(abs);
   const canonicalBase = basename(canonical);
 
-  if (!WORKFLOW_STATE_BASENAMES.has(rawBase) && !WORKFLOW_STATE_BASENAMES.has(canonicalBase)) {
+  if (!isWorkflowStateBasename(rawBase) && !isWorkflowStateBasename(canonicalBase)) {
     return false;
   }
   if (matchesDefaultWorkflowRules(cleaned, abs, canonical, cwd)) return true;
-  if (WORKFLOW_STATE_BASENAMES.has(canonicalBase) && checkVerifiedStateAtPath(canonical)) return true;
-  if (canonical !== abs && WORKFLOW_STATE_BASENAMES.has(rawBase) && checkVerifiedStateAtPath(abs)) return true;
+  if (isWorkflowStateBasename(canonicalBase) && checkVerifiedStateAtPath(canonical)) return true;
+  if (canonical !== abs && isWorkflowStateBasename(rawBase) && checkVerifiedStateAtPath(abs)) return true;
   return false;
 }
 
@@ -131,18 +144,18 @@ function buildTrackedTargets(activeRunPaths: readonly string[], cwd?: string): T
     if (!trimmed) continue;
     const abs = isAbsolute(trimmed) ? resolve(trimmed) : resolve(baseDir, trimmed);
     const canonical = canonicalizePathBestEffort(abs);
-    files.add(abs);
-    files.add(join(dirname(abs), ".run.lock"));
-    files.add(canonical);
-    files.add(join(dirname(canonical), ".run.lock"));
-    dirs.add(dirname(abs));
-    dirs.add(dirname(canonical));
+    files.add(foldPathCase(abs));
+    files.add(foldPathCase(join(dirname(abs), ".run.lock")));
+    files.add(foldPathCase(canonical));
+    files.add(foldPathCase(join(dirname(canonical), ".run.lock")));
+    dirs.add(foldPathCase(dirname(abs)));
+    dirs.add(foldPathCase(dirname(canonical)));
   }
   return { files, dirs };
 }
 
 function isDefaultWorkflowDirPath(p: string): boolean {
-  const posix = toPosix(p).replace(/\/+$/, "");
+  const posix = toPosix(p).replace(/\/+$/, "").toLowerCase();
   return (
     posix === ".tea-workflow" ||
     posix.endsWith("/.tea-workflow") ||
@@ -160,9 +173,11 @@ function isProtectedWorkflowDirectory(rawPath: string, tracked: TrackedWorkflowT
   const canonical = canonicalizePathBestEffort(abs);
   if (isDefaultWorkflowDirPath(abs) || isDefaultWorkflowDirPath(canonical)) return true;
   if (isTwlRunJsonOnDisk(join(canonical, "run.json"))) return true;
+  const foldAbs = foldPathCase(abs);
+  const foldCanonical = foldPathCase(canonical);
   for (const target of tracked.files) {
-    if (target === abs || target === canonical) return true;
-    if (target.startsWith(`${abs}${sep}`) || target.startsWith(`${canonical}${sep}`)) return true;
+    if (target === foldAbs || target === foldCanonical) return true;
+    if (target.startsWith(`${foldAbs}${sep}`) || target.startsWith(`${foldCanonical}${sep}`)) return true;
   }
   return false;
 }
@@ -173,18 +188,20 @@ function matchesGlobWorkflowTarget(rawPath: string, tracked: TrackedWorkflowTarg
   const abs = isAbsolute(cleaned) ? resolve(cleaned) : resolve(cwd ?? process.cwd(), cleaned);
   const canonical = canonicalizePathBestEffort(abs);
   const globCandidates = [toPosix(abs), toPosix(canonical)];
+  const globOpts = { dot: true, nocase: IS_CASE_INSENSITIVE_FS };
 
   for (const target of tracked.files) {
     const posixTarget = toPosix(target);
-    if (globCandidates.some((g) => minimatch(posixTarget, g, { dot: true }))) return true;
+    if (globCandidates.some((g) => minimatch(posixTarget, g, globOpts))) return true;
   }
 
   const baseGlob = basename(abs);
   const parent = dirname(abs);
   const matchesStateLeaf =
-    minimatch("run.json", baseGlob, { dot: true }) || minimatch(".run.lock", baseGlob, { dot: true });
+    minimatch("run.json", baseGlob, { dot: true, nocase: true }) ||
+    minimatch(".run.lock", baseGlob, { dot: true, nocase: true });
   if (matchesStateLeaf && isProtectedWorkflowDirectory(parent, tracked, cwd)) return true;
-  if (matchesStateLeaf && (toPosix(abs).includes("/.tea-workflow/runs/") || isTwlRunJsonOnDisk(join(canonicalizePathBestEffort(parent), "run.json")))) {
+  if (matchesStateLeaf && (toPosix(abs).toLowerCase().includes("/.tea-workflow/runs/") || isTwlRunJsonOnDisk(join(canonicalizePathBestEffort(parent), "run.json")))) {
     return true;
   }
   return false;
@@ -200,7 +217,9 @@ function isProtectedWorkflowTarget(
   if (!cleaned) return false;
   const abs = isAbsolute(cleaned) ? resolve(cleaned) : resolve(cwd ?? process.cwd(), cleaned);
   const canonical = canonicalizePathBestEffort(abs);
-  if (tracked.files.size > 0 && (tracked.files.has(abs) || tracked.files.has(canonical))) return true;
+  if (tracked.files.size > 0 && (tracked.files.has(foldPathCase(abs)) || tracked.files.has(foldPathCase(canonical)))) {
+    return true;
+  }
   if (isVerifiedTwlRunStatePath(cleaned, cwd, canonical)) return true;
   if (hasGlobMeta(cleaned) && matchesGlobWorkflowTarget(cleaned, tracked, cwd)) return true;
   if (checkDir && isProtectedWorkflowDirectory(cleaned, tracked, cwd)) return true;

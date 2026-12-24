@@ -302,6 +302,63 @@ function loadInitialNovelArg(
   };
 }
 
+async function runNovelPanelSession(params: {
+  readonly ui: NovelUiLike;
+  readonly args: string;
+  readonly ctx: ExtensionContext;
+  readonly env: NodeJS.ProcessEnv;
+  readonly startEpoch: number;
+  readonly getEpoch: () => number;
+  readonly setActiveCloser: (closer: (() => void) | null, expected?: (() => void) | null) => void;
+}): Promise<void> {
+  const { ui, args, ctx, env, startEpoch, getEpoch, setActiveCloser } = params;
+  const owned: { close: (() => void) | null; flush: (() => Promise<void>) | null } = {
+    close: null,
+    flush: null,
+  };
+  const onAbort = () => owned.close?.();
+  ctx.signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const teaHome = resolveTeaHome(env);
+    const cwd = ctx.cwd || process.cwd();
+    const shelf = readNovelShelf(teaHome);
+    const loaded = loadInitialNovelArg(args, cwd, shelf);
+    if (!loaded.ok) {
+      ui.notify?.(loaded.error, "error");
+      return;
+    }
+    if (ctx.signal?.aborted || getEpoch() !== startEpoch) return;
+    const finalSnap = await ui.custom!<NovelShelfEntry | null>((tui, theme, _kb, done) => {
+      const panel = new TeaNovelPanel({
+        teaHome,
+        cwd,
+        shelf,
+        initialNovel: loaded.initialNovel,
+        tui,
+        theme,
+        onDone: done,
+      });
+      if (getEpoch() !== startEpoch || ctx.signal?.aborted) {
+        queueMicrotask(() => panel.forceClose());
+        return panel;
+      }
+      const closer = () => panel.forceClose();
+      owned.close = closer;
+      owned.flush = () => panel.flushPersistence();
+      setActiveCloser(closer);
+      return panel;
+    });
+    await owned.flush?.();
+    if (finalSnap) {
+      await saveNovelProgress(teaHome, finalSnap).catch(() => {});
+    }
+  } finally {
+    ctx.signal?.removeEventListener("abort", onAbort);
+    owned.close?.();
+    if (owned.close) setActiveCloser(null, owned.close);
+  }
+}
+
 export function registerNovelExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   if (typeof pi.registerCommand !== "function") return;
   let activeCloser: (() => void) | null = null;
@@ -324,6 +381,7 @@ export function registerNovelExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv 
     description: "Read local .txt novels with chapter TOC & saved progress: /novel [<path> | list]",
     getArgumentCompletions: (prefix) => buildNovelArgumentCompletions(env, prefix, completionCache),
     handler: async (args: string, ctx: ExtensionContext) => {
+      if (ctx.signal?.aborted) return;
       const ui = ctx.ui as NovelUiLike | undefined;
       if (!isInteractiveTuiMode(ctx) || typeof ui?.custom !== "function") {
         ui?.notify?.("/novel requires interactive TUI mode.", "warning");
@@ -331,49 +389,21 @@ export function registerNovelExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv 
       }
       if (opening || activeCloser) return;
       opening = true;
-      const startEpoch = sessionEpoch;
-
-      const owned: { close: (() => void) | null; flush: (() => Promise<void>) | null } = {
-        close: null,
-        flush: null,
-      };
       try {
-        const teaHome = resolveTeaHome(env);
-        const cwd = ctx.cwd || process.cwd();
-        const shelf = readNovelShelf(teaHome);
-        const loaded = loadInitialNovelArg(args, cwd, shelf);
-        if (!loaded.ok) {
-          ui.notify?.(loaded.error, "error");
-          return;
-        }
-        const finalSnap = await ui.custom<NovelShelfEntry | null>((tui, theme, _kb, done) => {
-          const panel = new TeaNovelPanel({
-            teaHome,
-            cwd,
-            shelf,
-            initialNovel: loaded.initialNovel,
-            tui,
-            theme,
-            onDone: done,
-          });
-          if (sessionEpoch !== startEpoch || ctx.signal?.aborted) {
-            queueMicrotask(() => panel.forceClose());
-            return panel;
-          }
-          const closer = () => panel.forceClose();
-          owned.close = closer;
-          owned.flush = () => panel.flushPersistence();
-          activeCloser = closer;
-          return panel;
+        await runNovelPanelSession({
+          ui,
+          args,
+          ctx,
+          env,
+          startEpoch: sessionEpoch,
+          getEpoch: () => sessionEpoch,
+          setActiveCloser: (closer, expected) => {
+            if (expected !== undefined && activeCloser !== expected) return;
+            activeCloser = closer;
+          },
         });
-        await owned.flush?.();
-        if (finalSnap) {
-          await saveNovelProgress(teaHome, finalSnap).catch(() => {});
-        }
       } finally {
         opening = false;
-        owned.close?.();
-        if (owned.close && activeCloser === owned.close) activeCloser = null;
       }
     },
   });

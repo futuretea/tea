@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { accessSync, constants as fsConstants, existsSync, statSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { resolveMountedAgents, resolveSubagentModel } from "../core/agent-cards.js";
 import {
@@ -88,7 +88,8 @@ function resolvePathLookupExtensions(bin: string, env: NodeJS.ProcessEnv): strin
 function probeBinaryOnPath(bin: string, cwd: string, env: NodeJS.ProcessEnv): boolean {
   if (!bin) return false;
   if (bin.includes("/") || bin.includes("\\")) {
-    return existsSync(bin) || existsSync(join(cwd, bin));
+    const target = resolve(cwd, bin);
+    return resolvePathLookupExtensions(bin, env).some((ext) => isExecutableFile(`${target}${ext}`));
   }
   const pathEnv = env.PATH ?? env.Path ?? "";
   if (!pathEnv) return false;

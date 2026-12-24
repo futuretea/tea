@@ -30,7 +30,12 @@ const PLAN_SUBCOMMANDS = [
   { value: "export", label: "export", description: "Export the current plan to a target file path" },
   { value: "status", label: "status", description: "Show current Plan mode phase and artifact path" },
   { value: "exit", label: "exit", description: "Exit Plan mode and restore normal editing" },
+  { value: "help", label: "help", description: "Show Plan mode usage and subcommands" },
 ] as const;
+
+const PLAN_HELP_TOKENS = new Set(["help", "-h", "--help"]);
+const PLAN_USAGE =
+  "Usage: /plan [start [prompt] | show | approve | revise [feedback] | export [path] | status | exit | help | <prompt>]";
 
 const PlanSubmitParams = Type.Object({
   summary: Type.Optional(
@@ -271,6 +276,10 @@ async function handlePlanSlashCommand(params: {
   const state = readSessionPlanState(ctx);
 
   if (!trimmed) { await handleBarePlanCommand({ pi, ctx, env, runtime, state }); return; }
+  if (PLAN_HELP_TOKENS.has(head) && rest.length === 0) {
+    ctx.ui?.notify?.(PLAN_USAGE, "info");
+    return;
+  }
   if (ZERO_ARG_PLAN_SUBCOMMANDS.has(head)) {
     if (rest.length > 0) { ctx.ui?.notify?.(`Usage: /plan ${head}`, "warning"); return; }
     await runZeroArgPlanSubcommand({ head, pi, ctx, env, runtime, state });

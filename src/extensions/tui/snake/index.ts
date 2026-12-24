@@ -176,6 +176,64 @@ export class TeaSnakePanel {
   }
 }
 
+async function runSnakePanelSession(params: {
+  readonly ui: SnakeUiLike;
+  readonly ctx: ExtensionContext;
+  readonly env: NodeJS.ProcessEnv;
+  readonly startEpoch: number;
+  readonly getEpoch: () => number;
+  readonly setActiveCloser: (closer: (() => void) | null, expected?: (() => void) | null) => void;
+}): Promise<void> {
+  const { ui, ctx, env, startEpoch, getEpoch, setActiveCloser } = params;
+  const owned: { close: (() => void) | null } = { close: null };
+  const onAbort = () => owned.close?.();
+  ctx.signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    const teaHome = resolveTeaHome(env);
+    const initialBest = readSnakeBestScore(teaHome);
+    let persistedBest = initialBest;
+    let persistQueue: Promise<void> = Promise.resolve();
+    const enqueueBestPersist = (score: number) => {
+      if (score <= persistedBest) return;
+      persistQueue = persistQueue
+        .then(async () => {
+          if (score <= persistedBest) return;
+          const saved = await saveSnakeBestScore(teaHome, score);
+          persistedBest = Math.max(persistedBest, saved);
+        })
+        .catch(() => {});
+    };
+
+    if (ctx.signal?.aborted || getEpoch() !== startEpoch) return;
+    const finalBest = await ui.custom!<number>((tui, theme, _kb, done) => {
+      const panel = new TeaSnakePanel({
+        bestScore: initialBest,
+        tui,
+        theme,
+        onDone: done,
+        onNewBest: enqueueBestPersist,
+      });
+      if (getEpoch() !== startEpoch || ctx.signal?.aborted) {
+        queueMicrotask(() => panel.forceClose());
+        return panel;
+      }
+      const closer = () => panel.forceClose();
+      owned.close = closer;
+      setActiveCloser(closer);
+      return panel;
+    });
+    await persistQueue;
+    if (typeof finalBest === "number" && finalBest > persistedBest) {
+      await saveSnakeBestScore(teaHome, finalBest).catch(() => {});
+    }
+  } finally {
+    ctx.signal?.removeEventListener("abort", onAbort);
+    owned.close?.();
+    if (owned.close) setActiveCloser(null, owned.close);
+  }
+}
+
 export function registerSnakeExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   if (typeof pi.registerCommand !== "function") return;
   let activeCloser: (() => void) | null = null;
@@ -196,6 +254,7 @@ export function registerSnakeExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv 
   pi.registerCommand("snake", {
     description: "Play Snake inside an inline TUI panel",
     handler: async (_args, ctx: ExtensionContext) => {
+      if (ctx.signal?.aborted) return;
       const ui = ctx.ui as SnakeUiLike | undefined;
       if (!isInteractiveTuiMode(ctx) || typeof ui?.custom !== "function") {
         ui?.notify?.("/snake requires interactive TUI mode.", "warning");
@@ -203,50 +262,20 @@ export function registerSnakeExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv 
       }
       if (opening || activeCloser) return;
       opening = true;
-      const startEpoch = sessionEpoch;
-      const teaHome = resolveTeaHome(env);
-      const initialBest = readSnakeBestScore(teaHome);
-      let persistedBest = initialBest;
-      let persistQueue: Promise<void> = Promise.resolve();
-      const enqueueBestPersist = (score: number) => {
-        if (score <= persistedBest) return;
-        persistQueue = persistQueue
-          .then(async () => {
-            if (score <= persistedBest) return;
-            const saved = await saveSnakeBestScore(teaHome, score);
-            persistedBest = Math.max(persistedBest, saved);
-          })
-          .catch(() => {});
-      };
-      const owned: { close: (() => void) | null } = { close: null };
-
       try {
-        const finalBest = await ui.custom<number>((tui, theme, _kb, done) => {
-          const panel = new TeaSnakePanel({
-            bestScore: initialBest,
-            tui,
-            theme,
-            onDone: done,
-            onNewBest: enqueueBestPersist,
-          });
-          if (sessionEpoch !== startEpoch || ctx.signal?.aborted) {
-            queueMicrotask(() => panel.forceClose());
-            return panel;
-          }
-          const closer = () => panel.forceClose();
-          owned.close = closer;
-          activeCloser = closer;
-          return panel;
+        await runSnakePanelSession({
+          ui,
+          ctx,
+          env,
+          startEpoch: sessionEpoch,
+          getEpoch: () => sessionEpoch,
+          setActiveCloser: (closer, expected) => {
+            if (expected !== undefined && activeCloser !== expected) return;
+            activeCloser = closer;
+          },
         });
-        await persistQueue;
-        if (typeof finalBest === "number" && finalBest > persistedBest) {
-          const saved = await saveSnakeBestScore(teaHome, finalBest).catch(() => persistedBest);
-          persistedBest = Math.max(persistedBest, saved);
-        }
       } finally {
         opening = false;
-        owned.close?.();
-        if (owned.close && activeCloser === owned.close) activeCloser = null;
       }
     },
   });

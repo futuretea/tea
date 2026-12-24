@@ -20,6 +20,7 @@ export interface ForegroundRunStartSpec {
   readonly startedAt?: number;
   readonly maxTurns?: number;
   readonly detail?: string;
+  readonly onStop?: () => void;
 }
 
 export interface ForegroundRunHandle {
@@ -45,6 +46,7 @@ interface ActiveForegroundRun {
   steps: SubagentStepRecord[];
   preview?: string;
   streamLines?: string[];
+  onStop?: () => void;
 }
 
 function applyProgressToEntry(entry: ActiveForegroundRun, progress: Partial<SubagentLiveProgress>): void {
@@ -59,6 +61,7 @@ function applyProgressToEntry(entry: ActiveForegroundRun, progress: Partial<Suba
 
 export interface ScopedRunAbortHandle {
   readonly signal: AbortSignal;
+  abort(): void;
   isCurrent(): boolean;
   dispose(): void;
 }
@@ -91,6 +94,7 @@ export class ForegroundSubagentTracker {
     this.activeAbortControllers.add(controller);
     return {
       signal: controller.signal,
+      abort: () => controller.abort(),
       isCurrent: () => this.sessionEpoch === startEpoch,
       dispose: () => {
         this.activeAbortControllers.delete(controller);
@@ -165,8 +169,22 @@ export class ForegroundSubagentTracker {
       steps: r.steps.map((s) => ({ ...s })),
       ...(r.preview ? { preview: r.preview } : {}),
       ...(r.streamLines ? { streamLines: [...r.streamLines] } : {}),
-      stoppable: false,
+      stoppable: Boolean(r.onStop),
     }));
+  }
+
+  stop(id: string): boolean {
+    const normalized = id.trim().replace(/^#/, "");
+    const entry = this.running.get(normalized);
+    if (!entry?.onStop) return false;
+    entry.detail = "stopping...";
+    this.onChange?.();
+    try {
+      entry.onStop();
+    } catch (err) {
+      void err;
+    }
+    return true;
   }
 
   start(spec: ForegroundRunStartSpec): ForegroundRunHandle {
@@ -186,6 +204,7 @@ export class ForegroundSubagentTracker {
       detail: spec.detail ?? "starting",
       usage: createEmptySubagentUsage(),
       steps: [],
+      onStop: spec.onStop,
     };
     this.running.set(id, entry);
     this.onChange?.();

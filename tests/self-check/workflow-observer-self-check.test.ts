@@ -405,4 +405,72 @@ describe("workflow observer extension self-check", () => {
     const updatedComp = lastFactory!(undefined, { fg: (_c: string, s: string) => s, bold: (s: string) => s });
     expect(updatedComp.render(80).join("\n")).toContain("blocked");
   });
+
+  it("auto-pins runs on successful bash/powershell tool_result, skips pinning on isError=true while refreshing tracked run, and clears UI/state on session_shutdown", async () => {
+    const harness = createHarness();
+    const repo = makeTempDir("tea-wf-toolres-shutdown-");
+    const runDir1 = join(repo, ".tea-workflow", "runs", "pin-flow", "r1");
+    const runDir2 = join(repo, ".tea-workflow", "runs", "pin-flow", "r2");
+    mkdirSync(runDir1, { recursive: true });
+    mkdirSync(runDir2, { recursive: true });
+    const runPath1 = join(runDir1, "run.json");
+    const runPath2 = join(runDir2, "run.json");
+    writeRun(runPath1, "pin-flow", "active", 1);
+    writeRun(runPath2, "pin-flow", "active", 1);
+
+    const ctx = harness.makeCtx(repo, "tui");
+
+    // 1. Failed bash tool_result (isError: true) does NOT auto-pin an untracked run
+    await harness.emit(
+      "tool_result",
+      {
+        toolName: "bash",
+        isError: true,
+        input: { command: "tea-workflow init --workflow review-cycle --json" },
+        content: JSON.stringify({ run_ref: ".tea-workflow/runs/pin-flow/r1/run.json" }),
+      },
+      ctx,
+    );
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
+    expect(harness.widgets.get("tea-workflow-active")).toBeUndefined();
+
+    // 2. Successful bash tool_result auto-pins the run and updates status & widget
+    await harness.emit(
+      "tool_result",
+      {
+        toolName: "bash",
+        isError: false,
+        input: { command: "tea-workflow init --workflow review-cycle --json" },
+        content: [{ type: "text", text: JSON.stringify({ run_ref: ".tea-workflow/runs/pin-flow/r1/run.json" }) }],
+      },
+      ctx,
+    );
+    expect(harness.statuses.get("tea-workflow")).toContain("pin-flow");
+    expect(harness.widgets.get("tea-workflow-active")).toBeDefined();
+
+    // 3. isError: true does NOT switch tracked run to r2, but still refreshes the already-tracked r1 snapshot
+    writeRun(runPath1, "pin-flow", "blocked", 5);
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(runPath1, future, future);
+    await harness.emit(
+      "tool_result",
+      {
+        toolName: "powershell",
+        isError: true,
+        input: { command: "tea-workflow init --workflow review-cycle --json" },
+        content: JSON.stringify({ run_ref: ".tea-workflow/runs/pin-flow/r2/run.json" }),
+      },
+      ctx,
+    );
+    expect(harness.statuses.get("tea-workflow")).toContain("BLOCKED");
+
+    // 4. session_shutdown clears status, widget, and tracked run state
+    await harness.emit("session_shutdown", {}, ctx);
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
+    expect(harness.widgets.get("tea-workflow-active")).toBeUndefined();
+
+    // Subsequent agent_settled with no active session does not resurrect cleared tracked run
+    await harness.emit("agent_settled", { aborted: false }, ctx);
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
+  });
 });

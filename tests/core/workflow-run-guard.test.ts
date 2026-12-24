@@ -134,6 +134,10 @@ describe("TWL workflow state guard (run.json & .run.lock)", () => {
         defaultState,
       );
       expect(writeDecision.action, `write ${target}`).toBe("block");
+      if (writeDecision.action === "block") {
+        expect(writeDecision.ruleId, `write ruleId ${target}`).toBe("guard-protected-paths");
+        expect(writeDecision.reason, `write reason ${target}`).toContain("TWL workflow state");
+      }
 
       const editDecision = evaluateToolCallGuardrail(
         { toolName: "edit", input: { path: target, oldText: "a", newText: "b" }, cwd: repo },
@@ -141,6 +145,10 @@ describe("TWL workflow state guard (run.json & .run.lock)", () => {
         defaultState,
       );
       expect(editDecision.action, `edit ${target}`).toBe("block");
+      if (editDecision.action === "block") {
+        expect(editDecision.ruleId, `edit ruleId ${target}`).toBe("guard-protected-paths");
+        expect(editDecision.reason, `edit reason ${target}`).toContain("TWL workflow state");
+      }
     }
 
     // Unrelated non-TWL run.json fixture remains writable
@@ -198,7 +206,69 @@ describe("TWL workflow state guard (run.json & .run.lock)", () => {
         { ...defaultState, activeWorkflowRunPaths: [spacedRun] },
       );
       expect(res.action, `expected block for: ${command}`).toBe("block");
+      if (res.action === "block") {
+        expect(res.ruleId, `expected guard-protected-paths for: ${command}`).toBe("guard-protected-paths");
+        expect(res.reason, `expected workflow state reason for: ${command}`).toMatch(/TWL workflow state|Nested shell depth limit/);
+      }
     }
+
+    // Nested shell depth limit must still be enforced by workflow state guard when gitWriteAuth is false
+    const depthNoGitAuth = evaluateToolCallGuardrail(
+      { toolName: "bash", input: { command: `sh -c "sh -c 'sh -c \\"sh -c \\\\\\"sh -c echo\\\\\\"\\"'"` }, cwd: repo },
+      { ...defaultGuardrails, gitWriteAuth: false },
+      { ...defaultState, activeWorkflowRunPaths: [spacedRun] },
+    );
+    expect(depthNoGitAuth.action).toBe("block");
+    if (depthNoGitAuth.action === "block") {
+      expect(depthNoGitAuth.ruleId).toBe("guard-protected-paths");
+      expect(depthNoGitAuth.reason).toContain("Nested shell depth limit");
+    }
+
+    // Case-variant workflow state paths must be blocked without blocking legitimate non-TWL writes
+    const caseGuardrails = { ...defaultGuardrails, gitWriteAuth: false };
+    for (const caseTarget of [
+      ".tea-workflow/runs/wf/r1/RUN.JSON",
+      ".tea-workflow/runs/wf/r1/.RUN.LOCK",
+      ".TEA-WORKFLOW/RUNS/wf/r1/Run.Json",
+    ]) {
+      const wRes = evaluateToolCallGuardrail(
+        { toolName: "write", input: { path: caseTarget, content: "{}" }, cwd: repo },
+        caseGuardrails,
+        { ...defaultState, activeWorkflowRunPaths: [spacedRun] },
+      );
+      expect(wRes.action, `case write ${caseTarget}`).toBe("block");
+      if (wRes.action === "block") expect(wRes.ruleId).toBe("guard-protected-paths");
+    }
+    for (const caseCmd of [
+      `rm -rf .TEA-WORKFLOW`,
+      `rm -rf .TEA-WORKFLOW/runs`,
+      `echo '{}' > .tea-workflow/runs/wf/r1/RUN.JSON`,
+      `touch .tea-workflow/runs/wf/r1/.RUN.LOCK`,
+    ]) {
+      const cRes = evaluateToolCallGuardrail(
+        { toolName: "bash", input: { command: caseCmd }, cwd: repo },
+        caseGuardrails,
+        { ...defaultState, activeWorkflowRunPaths: [spacedRun] },
+      );
+      expect(cRes.action, `case bash ${caseCmd}`).toBe("block");
+      if (cRes.action === "block") expect(cRes.ruleId).toBe("guard-protected-paths");
+    }
+    if (process.platform === "darwin" || process.platform === "win32") {
+      const upperTracked = spacedRun.replace(/run\.json$/, "RUN.JSON");
+      const customCase = evaluateToolCallGuardrail(
+        { toolName: "write", input: { path: upperTracked, content: "{}" }, cwd: repo },
+        caseGuardrails,
+        { ...defaultState, activeWorkflowRunPaths: [spacedRun] },
+      );
+      expect(customCase.action).toBe("block");
+      if (customCase.action === "block") expect(customCase.ruleId).toBe("guard-protected-paths");
+    }
+    const allowedArtifact = evaluateToolCallGuardrail(
+      { toolName: "write", input: { path: ".tea-workflow/runs/wf/r1/report.md", content: "ok" }, cwd: repo },
+      caseGuardrails,
+      defaultState,
+    );
+    expect(allowedArtifact.action).toBe("allow");
 
     const allowedCommands = [
       `tea-workflow complete --run "${spacedRun}" --attempt a#1 --revision 1 --result '{"outcome":"ok"}' --json`,

@@ -1,4 +1,5 @@
 import { type SubagentModelDescriptor, resolveSubagentModel } from "../agent-cards.js";
+import { redactHighConfidenceSecrets } from "../guardrails.js";
 import {
   type RouteDefinitionConfig,
   type RoutingModelRegistryLike,
@@ -148,7 +149,7 @@ function cleanUserText(raw: string): string {
 }
 
 function headTail(value: string, limit: number, headShare: number): string {
-  const text = squeezeText(value);
+  const text = redactHighConfidenceSecrets(squeezeText(value)).text;
   if (text.length <= limit) return text;
   const head = Math.floor(limit * headShare);
   const tail = limit - head;
@@ -253,7 +254,9 @@ function buildMainContextBlocks(args: {
   readonly blocks: string[];
 } {
   const rawGoal =
-    args.allTurns.length > PROMPT_SUGGESTION_RECENT_TURNS ? squeezeText(args.allTurns[0]?.users.join(" ") ?? "") : "";
+    args.allTurns.length > PROMPT_SUGGESTION_RECENT_TURNS
+      ? redactHighConfidenceSecrets(squeezeText(args.allTurns[0]?.users.join(" ") ?? "")).text
+      : "";
   const firstUserGoal =
     rawGoal.length > PROMPT_SUGGESTION_GOAL_CHARS ? `${rawGoal.slice(0, PROMPT_SUGGESTION_GOAL_CHARS - 1)}…` : rawGoal;
   const taskGoalBlock = firstUserGoal ? `<task_goal>\n${firstUserGoal}\n</task_goal>` : "";

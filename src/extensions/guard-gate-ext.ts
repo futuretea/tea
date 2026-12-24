@@ -6,7 +6,7 @@ import {
   createPlanRedirMatcher,
   createTempRedirMatcher,
 } from "../core/guard/plan-guard.js";
-import { sanitizeTerminalMultilineText } from "../core/guard/terminal-sanitize.js";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../core/guard/terminal-sanitize.js";
 import {
   applyDefaultBashTimeout,
   evaluateToolCallGuardrail,
@@ -199,7 +199,7 @@ async function runGatesWithWorkingStatus(
         ...runCtx,
         onGateStart: (gate) => {
           if (typeof ctx.ui.setWorkingMessage === "function") {
-            ctx.ui.setWorkingMessage(`Running gate: ${gate.id}...`);
+            ctx.ui.setWorkingMessage(`Running gate: ${sanitizeTerminalInlineText(gate.id)}...`);
             setMsg = true;
           }
         },

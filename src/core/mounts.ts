@@ -457,7 +457,7 @@ function loadMountedSkillsFromRoot(
       const frontmatter = parsed.frontmatter ?? {};
       const baseDir = dirname(realPath);
       const fmName = typeof frontmatter.name === "string" && frontmatter.name.trim() ? frontmatter.name.trim() : undefined;
-      const name = fmName ?? basename(baseDir);
+      const name = fmName ?? inferCanonicalSkillName(realPath);
       if (seen.names.has(name)) continue;
       seen.names.add(name);
       const candidateNames = [...new Set([name, inferCanonicalSkillName(realPath), inferCanonicalSkillName(filePath)].filter(Boolean))];
