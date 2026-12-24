@@ -88,6 +88,7 @@ export function applyOptionalPostToolGuards(
   guardrails: GuardrailsConfig,
   ctx: ExtensionContext,
   state: OptionalGuardsState,
+  canSuggestAdvisor?: () => boolean,
 ): { content: TextPartLike[] } | undefined {
   recordStaleLedgerIfApplicable(event, guardrails, ctx, state);
 
@@ -107,11 +108,15 @@ export function applyOptionalPostToolGuards(
   }
 
   if (runawayEnabled) {
-    const hint = state.runawayGuard.observe(
+    const rawHint = state.runawayGuard.observe(
       { toolName: event.toolName, input: event.input, isError: Boolean(event.isError) },
       guardrails.runawayGuard!.threshold,
     );
-    if (hint) {
+    if (rawHint) {
+      const hint =
+        event.toolName !== "advisor" && canSuggestAdvisor?.() && rawHint.endsWith("</tea-runaway-hint>")
+          ? `${rawHint.slice(0, -"</tea-runaway-hint>".length)} Consider consulting the "advisor" tool for a fresh perspective.</tea-runaway-hint>`
+          : rawHint;
       content = [...content, { type: "text", text: hint }];
       modified = true;
     }

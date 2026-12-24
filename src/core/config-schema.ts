@@ -123,6 +123,15 @@ export interface RoutingConfig {
   routes: RouteDefinitionConfig[];
 }
 
+export interface AdvisorConfig {
+  enabled: boolean;
+  model?: string;
+  effort?: SubagentEffort;
+  summaryModel?: string;
+  maxContextChars: number;
+  maxCallsPerTurn: number;
+}
+
 export interface ProtectedPathRule {
   glob: string;
   reason?: string;
@@ -167,6 +176,7 @@ export interface TeaEffectiveConfig {
   autoUpdate: AutoUpdateConfig;
   models: ModelsConfig;
   routing: RoutingConfig;
+  advisor: AdvisorConfig;
   mounts: MountsConfig;
   guardrails: GuardrailsConfig;
   subagents: SubagentsConfig;

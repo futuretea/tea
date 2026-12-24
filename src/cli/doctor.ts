@@ -17,6 +17,11 @@ import {
   withBundledToolsPath,
 } from "../core/config/bundled-tools.js";
 import {
+  type AdvisorConfig,
+  collectAdvisorDoctorTargets,
+  resolveAdvisorModel,
+} from "../core/config/advisor/config.js";
+import {
   collectRoutingDoctorTargets,
   resolvePhysicalRouteModel,
   type RoutingConfig,
@@ -38,6 +43,13 @@ export interface DoctorSubagentModelCheck {
 export interface DoctorRoutingModelCheck {
   routeId: string;
   role: string;
+  model: string;
+  ok: boolean;
+  error?: string;
+}
+
+export interface DoctorAdvisorModelCheck {
+  role: "model" | "summaryModel";
   model: string;
   ok: boolean;
   error?: string;
@@ -80,6 +92,7 @@ export interface DoctorReport {
   }>;
   subagentModelChecks: DoctorSubagentModelCheck[];
   routingModelChecks: DoctorRoutingModelCheck[];
+  advisorModelChecks: DoctorAdvisorModelCheck[];
   trustLedger: { entriesCount: number; corrupt: boolean };
 }
 
@@ -131,6 +144,24 @@ function buildGateReports(
   });
 }
 
+function collectModelBlockingIssues(args: {
+  subagentModelChecks: readonly DoctorSubagentModelCheck[];
+  routingModelChecks: readonly DoctorRoutingModelCheck[];
+  advisorModelChecks: readonly DoctorAdvisorModelCheck[];
+}): string[] {
+  const issues: string[] = [];
+  for (const check of args.subagentModelChecks) {
+    if (!check.ok) issues.push(`Subagent model '${check.role}' (${check.model}): ${check.error ?? "unresolved"}`);
+  }
+  for (const check of args.routingModelChecks) {
+    if (!check.ok) issues.push(`Routing model '${check.routeId}.${check.role}' (${check.model}): ${check.error ?? "unresolved"}`);
+  }
+  for (const check of args.advisorModelChecks) {
+    if (!check.ok) issues.push(`Advisor ${check.role} (${check.model || "(unset)"}): ${check.error ?? "unresolved"}`);
+  }
+  return issues;
+}
+
 function collectBlockingIssues(args: {
   nodeOk: boolean;
   piOk: boolean;
@@ -139,6 +170,7 @@ function collectBlockingIssues(args: {
   gates: DoctorReport["gates"];
   subagentModelChecks: readonly DoctorSubagentModelCheck[];
   routingModelChecks: readonly DoctorRoutingModelCheck[];
+  advisorModelChecks: readonly DoctorAdvisorModelCheck[];
 }): string[] {
   const issues: string[] = [];
   if (!args.nodeOk) issues.push("Node.js version must be >= 22.19.0.");
@@ -150,12 +182,7 @@ function collectBlockingIssues(args: {
       issues.push(`Required gate '${g.id}' binary not found (onMissing=block).`);
     }
   }
-  for (const check of args.subagentModelChecks) {
-    if (!check.ok) issues.push(`Subagent model '${check.role}' (${check.model}): ${check.error ?? "unresolved"}`);
-  }
-  for (const check of args.routingModelChecks) {
-    if (!check.ok) issues.push(`Routing model '${check.routeId}.${check.role}' (${check.model}): ${check.error ?? "unresolved"}`);
-  }
+  issues.push(...collectModelBlockingIssues(args));
   return issues;
 }
 
@@ -172,11 +199,17 @@ async function checkConfiguredModels(
   teaHome: string,
   subagents: SubagentsConfig,
   routing: RoutingConfig,
-): Promise<{ subagentModelChecks: DoctorSubagentModelCheck[]; routingModelChecks: DoctorRoutingModelCheck[] }> {
+  advisor: AdvisorConfig,
+): Promise<{
+  subagentModelChecks: DoctorSubagentModelCheck[];
+  routingModelChecks: DoctorRoutingModelCheck[];
+  advisorModelChecks: DoctorAdvisorModelCheck[];
+}> {
   const subagentTargets = collectConfiguredSubagentModels(subagents);
   const routingTargets = collectRoutingDoctorTargets(routing);
-  if (subagentTargets.length === 0 && routingTargets.length === 0) {
-    return { subagentModelChecks: [], routingModelChecks: [] };
+  const advisorTargets = collectAdvisorDoctorTargets(advisor);
+  if (subagentTargets.length === 0 && routingTargets.length === 0 && advisorTargets.length === 0) {
+    return { subagentModelChecks: [], routingModelChecks: [], advisorModelChecks: [] };
   }
   try {
     const runtime = await ModelRuntime.create({
@@ -198,12 +231,23 @@ async function checkConfiguredModels(
         ? { routeId: t.routeId, role: t.role, model: t.model, ok: true }
         : { routeId: t.routeId, role: t.role, model: t.model, ok: false, error: resolved.error };
     });
-    return { subagentModelChecks, routingModelChecks };
+    const advisorModelChecks = advisorTargets.map((t) => {
+      const label = t.role === "summaryModel" ? "Advisor summaryModel" : "Advisor";
+      if (!t.model) {
+        return { role: t.role, model: "", ok: false, error: "Advisor is enabled but advisor.model is not configured." };
+      }
+      const resolved = resolveAdvisorModel(t.model, registry as never, label);
+      return resolved.ok
+        ? { role: t.role, model: t.model, ok: true }
+        : { role: t.role, model: t.model, ok: false, error: resolved.error };
+    });
+    return { subagentModelChecks, routingModelChecks, advisorModelChecks };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return {
       subagentModelChecks: subagentTargets.map((t) => ({ role: t.role, model: t.model, ok: false, error: message })),
       routingModelChecks: routingTargets.map((t) => ({ routeId: t.routeId, role: t.role, model: t.model, ok: false, error: message })),
+      advisorModelChecks: advisorTargets.map((t) => ({ role: t.role, model: t.model, ok: false, error: message })),
     };
   }
 }
@@ -276,6 +320,7 @@ function buildDoctorReportInternal(
   teaHome: string;
   subagents: ReturnType<typeof resolveEffectiveConfig>["effective"]["subagents"];
   routing: RoutingConfig;
+  advisor: AdvisorConfig;
 } {
   const teaHome = resolveTeaHome(env);
   const nodeVersion = process.versions.node;
@@ -293,6 +338,7 @@ function buildDoctorReportInternal(
     gates,
     subagentModelChecks: [],
     routingModelChecks: [],
+    advisorModelChecks: [],
   });
 
   const report: DoctorReport = {
@@ -318,12 +364,13 @@ function buildDoctorReportInternal(
     gates,
     subagentModelChecks: [],
     routingModelChecks: [],
+    advisorModelChecks: [],
     trustLedger: {
       entriesCount: ledgerInfo.entries.filter((e) => e.decision).length,
       corrupt: ledgerInfo.corrupt,
     },
   };
-  return { report, teaHome, subagents: effective.subagents, routing: effective.routing };
+  return { report, teaHome, subagents: effective.subagents, routing: effective.routing, advisor: effective.advisor };
 }
 
 export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.env): DoctorReport {
@@ -331,8 +378,13 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
 }
 
 export async function buildDoctorReportAsync(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<DoctorReport> {
-  const { report, teaHome, subagents, routing } = buildDoctorReportInternal(cwd, env);
-  const { subagentModelChecks, routingModelChecks } = await checkConfiguredModels(teaHome, subagents, routing);
+  const { report, teaHome, subagents, routing, advisor } = buildDoctorReportInternal(cwd, env);
+  const { subagentModelChecks, routingModelChecks, advisorModelChecks } = await checkConfiguredModels(
+    teaHome,
+    subagents,
+    routing,
+    advisor,
+  );
   const blockingIssues = collectBlockingIssues({
     nodeOk: report.node.ok,
     piOk: report.pi.ok,
@@ -341,8 +393,16 @@ export async function buildDoctorReportAsync(cwd: string, env: NodeJS.ProcessEnv
     gates: report.gates,
     subagentModelChecks,
     routingModelChecks,
+    advisorModelChecks,
   });
-  return { ...report, subagentModelChecks, routingModelChecks, blockingIssues, ok: blockingIssues.length === 0 };
+  return {
+    ...report,
+    subagentModelChecks,
+    routingModelChecks,
+    advisorModelChecks,
+    blockingIssues,
+    ok: blockingIssues.length === 0,
+  };
 }
 
 function formatMountsLine(mounts: DoctorReport["mounts"]): string {
@@ -417,6 +477,9 @@ function formatDoctorModelCheckLines(report: DoctorReport): string[] {
   }
   for (const check of report.routingModelChecks) {
     lines.push(`  * routing model ${check.routeId}.${check.role}: ${check.model} (${check.ok ? "ok" : `error: ${check.error ?? "unresolved"}`})`);
+  }
+  for (const check of report.advisorModelChecks) {
+    lines.push(`  * advisor ${check.role}: ${check.model || "(unset)"} (${check.ok ? "ok" : `error: ${check.error ?? "unresolved"}`})`);
   }
   return lines;
 }
