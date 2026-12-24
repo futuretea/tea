@@ -137,7 +137,7 @@ function buildExecutingNoticeText(teaHome: string, state: PlanBranchState): stri
   const planPath = state.planId ? resolveManagedPlanFilePath(teaHome, state.planId) : "";
   const loaded = state.planId ? readManagedPlanFile(teaHome, state.planId) : undefined;
   const finishDiscipline =
-    "Run the plan's declared build, test, and review/verification steps before concluding, and report any deviations or blockers explicitly instead of silently skipping them.";
+    "Initialize the session task graph with todo_write from the approved plan's key steps (using blockedBy for dependent steps), keep task statuses synced as you work, run the plan's declared build, test, and review/verification steps before concluding, and report any deviations or blockers explicitly instead of silently skipping them.";
   if (!loaded || !loaded.ok) {
     return `[tea-plan] Plan approved (rev ${state.approvedRevision ?? state.revision}). Workspace edits are now unlocked; follow the approved plan at ${planPath}. ${finishDiscipline}`;
   }
