@@ -80,6 +80,7 @@ export interface CompactionCacheConfig {
   toolOutputClearing: boolean;
   antiThrash: boolean;
   preserveActiveWork: boolean;
+  archiveTranscript: boolean;
 }
 
 export type ToolDisplayMode = "compact" | "expanded";
@@ -177,6 +178,8 @@ export interface GuardrailsConfig {
   gitWriteAuth: boolean;
   secretDrop: boolean;
   protectWorkflowState?: boolean;
+  streamLoopGuard?: boolean;
+  announcedNextStepNudge?: boolean;
   redactToolOutput?: boolean;
   staleWriteCheck?: StaleWriteCheckMode;
   runawayGuard?: RunawayGuardConfig;

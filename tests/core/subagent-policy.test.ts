@@ -1059,7 +1059,7 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
         if (callCount <= 22) {
           return makeAssistantStream({
             role: "assistant",
-            content: [{ type: "toolCall", id: `tc-${callCount}`, name: "ls", arguments: { path: "." } }],
+            content: [{ type: "toolCall", id: `tc-${callCount}`, name: "ls", arguments: { path: ".", limit: callCount } }],
             api: mod.api,
             provider: mod.provider,
             model: mod.id,

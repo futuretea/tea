@@ -11,6 +11,12 @@ import {
 import { type GrantedSkillContent, formatModelRef } from "./agent-cards.js";
 import type { GuardrailsConfig, SubagentCapability, SubagentEffort } from "./config-schema.js";
 import type { PlanModeGuardState } from "./guard/plan-guard.js";
+import {
+  type AssistantDeltaEventLike,
+  RepeatedIdenticalToolCallGuard,
+  StreamDegenerateLoopGuard,
+  isWatchdogDeltaEvent,
+} from "./guard/stream-loop-guard.js";
 import { applyDefaultBashTimeout } from "./guardrails.js";
 import {
   type SubagentActivityEvent,
@@ -171,6 +177,7 @@ interface SubagentRunTracker {
   softDeadlineReached: boolean;
   softDeadlineSteerEmitted: boolean;
   hardDeadlineAtMs: number;
+  loopTripError?: string;
   lastPartialAssistantText?: string;
   activityLog: SubagentActivityLog;
 }
@@ -222,6 +229,41 @@ function appendFinalTurnWrapUpNotice(
   return { content: base };
 }
 
+function createSubagentLoopHooks(
+  request: SubagentRequest,
+  effectiveGuardrails: GuardrailsConfig,
+  tracker: SubagentRunTracker,
+  triggerAbort: () => void,
+) {
+  const streamLoopGuard = new StreamDegenerateLoopGuard();
+  const repeatedCallGuard = new RepeatedIdenticalToolCallGuard();
+  const resolveGuardrails = () => request.resolvePolicy?.().guardrails ?? effectiveGuardrails;
+  let streamEnabled = resolveGuardrails().streamLoopGuard !== false;
+  return {
+    resetMessage: () => {
+      streamLoopGuard.resetMessage();
+      streamEnabled = resolveGuardrails().streamLoopGuard !== false;
+    },
+    onUpdate: (event: unknown): boolean => {
+      const deltaEvent = (event as { assistantMessageEvent?: AssistantDeltaEventLike }).assistantMessageEvent;
+      if (!streamEnabled || !isWatchdogDeltaEvent(deltaEvent)) return false;
+      const trip = streamLoopGuard.observeDelta(deltaEvent);
+      if (!trip) return false;
+      tracker.loopTripError = trip.message;
+      triggerAbort();
+      return true;
+    },
+    onToolResult: (event: { toolName: string; input?: unknown; isError?: boolean; content?: unknown; parentToolCallId?: unknown }): boolean => {
+      if (resolveGuardrails().streamLoopGuard === false || event.parentToolCallId) return false;
+      const hardStop = repeatedCallGuard.observe({ toolName: event.toolName, input: event.input, isError: Boolean(event.isError), output: event.content });
+      if (!hardStop) return false;
+      tracker.loopTripError = hardStop;
+      triggerAbort();
+      return true;
+    },
+  };
+}
+
 function createSubagentPolicyExtension(
   request: SubagentRequest,
   capability: SubagentCapability,
@@ -235,17 +277,11 @@ function createSubagentPolicyExtension(
   const currentTurn = () => (maxTurns !== undefined ? Math.min(maxTurns, tracker.turnsUsed + 1) : tracker.turnsUsed + 1);
   let finalTurnHintEmitted = false;
   const onMessageUpdate = createThrottledPreviewEmitter(request, currentTurn, maxTurns, tracker);
+  const loopHooks = createSubagentLoopHooks(request, effectiveGuardrails, tracker, triggerAbort);
 
   return (pi: ExtensionAPI) => {
     pi.on("tool_call", (event) => {
-      const reason = evaluateSubagentToolBlock(
-        event.toolName,
-        event.input,
-        request,
-        capability,
-        allowedToolSet,
-        effectiveGuardrails,
-      );
+      const reason = evaluateSubagentToolBlock(event.toolName, event.input, request, capability, allowedToolSet, effectiveGuardrails);
       if (reason) {
         blockedToolCallIds.add(event.toolCallId);
         tracker.activityLog.recordToolBlocked(event.toolName, reason, event.toolCallId);
@@ -265,6 +301,7 @@ function createSubagentPolicyExtension(
       recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, request.cwd, request.agentDir, tracker);
       tracker.activityLog.recordToolResult(event.toolName, isError, event.toolCallId);
       emitActivitySafe(request, { kind: "tool_result", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, isError });
+      if (loopHooks.onToolResult(event as never)) return undefined;
       if (shouldEmitFinalTurnNotice(finalTurnHintEmitted, tracker.turnsUsed, maxTurns)) {
         finalTurnHintEmitted = true;
         return appendFinalTurnWrapUpNotice(event.content, maxTurns);
@@ -273,9 +310,12 @@ function createSubagentPolicyExtension(
     });
 
     pi.on("message_start", (event) => {
+      loopHooks.resetMessage();
       if ((event.message as { role?: unknown } | undefined)?.role === "assistant") tracker.lastPartialAssistantText = undefined;
     });
-    pi.on("message_update", onMessageUpdate);
+    pi.on("message_update", (event) => {
+      if (!loopHooks.onUpdate(event)) onMessageUpdate(event);
+    });
     pi.on("message_end", (event) => {
       clearCommittedPartialText(tracker, event.message);
       if (tracker.activityLog.addMessageUsage(event.message)) {
@@ -306,7 +346,7 @@ function wrapAbortAwareStreamFn(
 ): (...args: unknown[]) => unknown {
   return (modelArg: unknown, contextArg: unknown, optionsArg?: unknown) => {
     const optSignal = (optionsArg as { signal?: AbortSignal } | undefined)?.signal;
-    if (tracker.turnBudgetExceeded || tracker.timedOut || tracker.abortedByParent || optSignal?.aborted) {
+    if (tracker.loopTripError || tracker.turnBudgetExceeded || tracker.timedOut || tracker.abortedByParent || optSignal?.aborted) {
       const mod = (modelArg ?? {}) as { api?: string; provider?: string; id?: string };
       const abortedMsg = {
         role: "assistant",
@@ -337,6 +377,7 @@ function wrapAbortAwareStreamFn(
 }
 
 function resolveRunStatus(tracker: SubagentRunTracker, fallback: "completed" | "error"): SubagentRunStatus {
+  if (tracker.loopTripError) return "error";
   if (tracker.turnBudgetExceeded) return "turn_budget_exceeded";
   if (tracker.timedOut) return "timeout";
   if (tracker.abortedByParent) return "aborted";
@@ -371,12 +412,13 @@ function buildSubagentResult(args: {
   err?: unknown;
 }): SubagentResult {
   const { status: rawStatus, start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount = 0, err } = args;
+  const effectiveErr = err ?? (tracker?.loopTripError ? new Error(tracker.loopTripError) : undefined);
   const outcome = resolveSubagentSegmentOutcome({
     rawStatus,
     sessionMessages: session?.messages,
     seededMessageCount,
     partialAssistantText: tracker?.lastPartialAssistantText,
-    err,
+    err: effectiveErr,
   });
   return {
     status: outcome.status,
@@ -497,7 +539,7 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
     tracker.abortedByParent = true;
     triggerAbort();
   };
-  const effectiveGuardrails: GuardrailsConfig = request.guardrails ?? { readonly: false, gitWriteAuth: false, secretDrop: true, protectedPaths: [] };
+  const effectiveGuardrails: GuardrailsConfig = request.guardrails ?? { readonly: false, gitWriteAuth: false, secretDrop: true, streamLoopGuard: true, protectedPaths: [] };
   const policyExtension = createSubagentPolicyExtension(request, capability, new Set<string>(tools), effectiveGuardrails, budget.maxTurns, tracker, triggerAbort);
 
   // Register parent abort listener BEFORE async init so cancellations during reload/createAgentSession are never lost.

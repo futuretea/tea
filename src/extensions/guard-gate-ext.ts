@@ -6,6 +6,7 @@ import {
   createPlanRedirMatcher,
   createTempRedirMatcher,
 } from "../core/guard/plan-guard.js";
+import { isWatchdogDeltaEvent } from "../core/guard/stream-loop-guard.js";
 import { sanitizeTerminalMultilineText } from "../core/guard/terminal-sanitize.js";
 import {
   applyDefaultBashTimeout,
@@ -36,6 +37,8 @@ import {
   applyOptionalPostToolGuards,
   createOptionalGuardsState,
   evaluateOptionalPreWriteGuard,
+  handleStreamLoopWatchdogUpdate,
+  resetRunLoopGuards,
 } from "./guard/tool-output-guard.js";
 import { isSessionPlanReadonlyActive, resolveActivePlanGuardState } from "./plan/plan-state.js";
 import { readSessionReadonlyMode } from "./session/branch-state.js";
@@ -373,14 +376,16 @@ function registerGuardSessionLifecycle(
   env: NodeJS.ProcessEnv,
 ): void {
   let lastAnnouncedReadonly: boolean | null = null;
+  let streamLoopGuardEnabled = true;
 
   pi.on("session_start", (_event, ctx) => {
     state.readonlyModeEnabled = readSessionReadonlyMode(ctx);
     lastAnnouncedReadonly = restoreLastAnnouncedReadonly(ctx);
+    streamLoopGuardEnabled = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env).effective.guardrails.streamLoopGuard !== false;
     resetRunTracking(state);
     resetSessionAuthState(state);
     state.optionalGuards.readLedger.clear();
-    state.optionalGuards.runawayGuard.reset();
+    resetRunLoopGuards(state.optionalGuards);
     syncReadonlyUiStatus(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env));
     syncGuardTokenStatus(ctx, state);
   });
@@ -389,6 +394,7 @@ function registerGuardSessionLifecycle(
     state.readonlyModeEnabled = readSessionReadonlyMode(ctx);
     lastAnnouncedReadonly = restoreLastAnnouncedReadonly(ctx);
     state.pendingBlockedCommit = null;
+    resetRunLoopGuards(state.optionalGuards);
     syncReadonlyUiStatus(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env));
     syncGuardTokenStatus(ctx, state);
   });
@@ -402,13 +408,13 @@ function registerGuardSessionLifecycle(
     resetRunTracking(state);
     resetSessionAuthState(state);
     state.optionalGuards.readLedger.clear();
-    state.optionalGuards.runawayGuard.reset();
+    resetRunLoopGuards(state.optionalGuards);
     syncGuardTokenStatus(ctx, state);
   });
 
   pi.on("before_agent_start", (_event, ctx) => {
     resetTurnCounters(state);
-    state.optionalGuards.runawayGuard.reset();
+    resetRunLoopGuards(state.optionalGuards);
     if (state.pendingBlockedCommit) {
       if (state.pendingBlockedCommit.resumePhase === "queued") {
         state.pendingBlockedCommit.resumePhase = "active";
@@ -418,6 +424,7 @@ function registerGuardSessionLifecycle(
       }
     }
     const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
+    streamLoopGuardEnabled = effective.guardrails.streamLoopGuard !== false;
     const active = state.readonlyModeEnabled || effective.guardrails.readonly;
     const source = !active ? undefined : effective.guardrails.readonly ? "config" : "session";
     syncReadonlyUiStatus(ctx, active);
@@ -426,6 +433,16 @@ function registerGuardSessionLifecycle(
     const transition = buildReadonlyTransitionMessage(active, lastAnnouncedReadonly, source);
     lastAnnouncedReadonly = transition.nextAnnounced;
     return transition.message ? { message: transition.message } : undefined;
+  });
+
+  pi.on("message_start", (_event, ctx) => {
+    state.optionalGuards.streamLoopGuard.resetMessage();
+    streamLoopGuardEnabled = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env).effective.guardrails.streamLoopGuard !== false;
+  });
+  pi.on("message_update", (event, ctx) => {
+    const deltaEvent = (event as { assistantMessageEvent?: Parameters<typeof isWatchdogDeltaEvent>[0] }).assistantMessageEvent;
+    if (!streamLoopGuardEnabled || !isWatchdogDeltaEvent(deltaEvent)) return;
+    handleStreamLoopWatchdogUpdate({ assistantMessageEvent: deltaEvent }, streamLoopGuardEnabled, ctx, state.optionalGuards);
   });
 }
 

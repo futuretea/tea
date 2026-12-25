@@ -407,6 +407,9 @@ export function queueStreamingSkillMessage(
     },
     { triggerTurn: true, deliverAs: streamingBehavior },
   );
+  if (streamingBehavior === "steer") {
+    pi.events?.emit?.("tea:subagent-steer-queued", {});
+  }
 }
 
 export function registerSkillInvocationRenderer(

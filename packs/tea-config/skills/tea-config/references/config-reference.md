@@ -142,7 +142,8 @@ Controls compaction-boundary prompt-cache and anti-amnesia optimizations (Layers
   "compactionCache": {
     "toolOutputClearing": true,
     "antiThrash": true,
-    "preserveActiveWork": true
+    "preserveActiveWork": true,
+    "archiveTranscript": true
   }
 }
 ```
@@ -150,6 +151,7 @@ Controls compaction-boundary prompt-cache and anti-amnesia optimizations (Layers
 - `toolOutputClearing` (default `true`): on `session_compact` boundaries only (never mid-window), persists a monotonic `tea-compaction-cache-watermark` entry that replaces older kept text-only `toolResult` blocks (`>= 600` chars) with deterministic one-line placeholders when doing so saves `>= 8,000` estimated tokens while keeping the newest 3 tool outputs and up to `min(40k, 25% * contextWindow)` tokens verbatim.
 - `antiThrash` (default `true`): pauses repeated `threshold` auto-compactions when post-compaction usage fails to drop below trigger (`verify -> suspended`), re-arming after net growth (`min(50k, 10% * contextWindow)`, capped at 95% window), model tokenizer-family switch, or genuine convergence. Never blocks manual `/compact` or real `"overflow"` recovery.
 - `preserveActiveWork` (default `true`): prevents compaction amnesia with zero extra LLM calls by appending a secret-redacted `<identifiers>` checklist to compaction focus instructions and prepending a bounded `## Active Work` anchor built from branch-local `/plan`, `/todo`, `/workflow`, the earliest user request, and missing verbatim handle carry-over (`<= 25` lines / `3,000` chars).
+- `archiveTranscript` (default `true`): after a compaction succeeds, writes a secret-redacted, greppable Markdown archive (`0600`, `256 MiB` bounded store with oldest-first pruning) under `<TEA_HOME>/compaction-archive/<sessionId>/` and appends a bounded `<compaction_archives>` pointer block (`<= 10` newest files) to the summary so exact error traces, commands, and quotes stay searchable on demand.
 
 ### `models`
 
@@ -225,6 +227,8 @@ Controls native `web_search` and `web_fetch` tools backed by standalone REST API
     "gitWriteAuth": false,
     "secretDrop": true,
     "protectWorkflowState": true,
+    "streamLoopGuard": true,
+    "announcedNextStepNudge": true,
     "redactToolOutput": false,
     "staleWriteCheck": "off",
     "runawayGuard": { "enabled": false, "threshold": 3 },
@@ -239,6 +243,8 @@ Controls native `web_search` and `web_fetch` tools backed by standalone REST API
 - `gitWriteAuth` (default `false`): opt-in guardrail that blocks Git write commands unless authorized once via `/git-allow` (subagents, `/btw`, and `background_task` unconditionally block `git commit` regardless of this setting).
 - `secretDrop` (default `true`): blocks writing high-confidence secrets in `write`/`edit` and mutating shell commands.
 - `protectWorkflowState` (defaults to `bundledExtensions.teaWorkflow`): blocks direct writes to `twl.run.v1` `run.json`/`.run.lock` while allowing `tea-workflow` CLI updates.
+- `streamLoopGuard` (default `true`, main session & subagents): aborts degenerate streaming loops (`thinking_delta` verbatim repetition `>= 4,000` chars / `>= 4` copies, `toolcall_delta` argument repetition across `16 KiB`) and stops `20` consecutive identical top-level tool calls (fingerprinting output with `*Ms`/`*At` timing keys stripped so legitimate polling is unaffected).
+- `announcedNextStepNudge` (default `true`, main session): automatically nudges up to `2` times per run when a turn ends with `stopReason: "stop"` and zero tool calls right after announcing a next action (excluding questions, conditional offers, sign-offs, code blocks, and `/plan` review).
 - `redactToolOutput` (default `false`, main session): redacts high-confidence secrets from `tool_result` text blocks.
 - `staleWriteCheck` (default `"off"`, main session): `"off" | "warn" | "block"` — checks file was read and unchanged before `write`/`edit`.
 - `runawayGuard` (default disabled, main session): `boolean | { enabled: boolean, threshold?: number }` — injects a `<tea-runaway-hint>` on repeated identical calls or consecutive failures (`threshold` defaults to `3`, valid range `2`–`10`; values `< 2` are ignored and values `> 10` are clamped to `10`).

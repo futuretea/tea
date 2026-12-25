@@ -19,6 +19,7 @@ import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
 import { registerAdvisorExtension } from "./router/advisor/index.js";
 import { registerRouterExtension } from "./router/index.js";
 import { registerInteractionBridgeExtension } from "./session/interaction-bridge.js";
+import { registerAnnouncedNextStepExtension } from "./session/announced-next-step-ext.js";
 import { registerCompactionCacheExtension } from "./session/compaction-cache-ext.js";
 import { registerSessionRefExtension } from "./session/session-ref-ext.js";
 import { registerAutoUpdateExtension } from "./session/auto-update-ext.js";
@@ -39,6 +40,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   const { markWorkspaceMutated } = registerGuardGateExtension(pi, env, { canSuggestAdvisor, interactionBridge });
   registerWebToolsExtension(pi, env);
   registerPlanExtension(pi, env, { interactionBridge });
+  registerAnnouncedNextStepExtension(pi, env);
   registerTodoExtension(pi, env);
   registerSessionRefExtension(pi, env);
   const foregroundSubagents = new ForegroundSubagentTracker();

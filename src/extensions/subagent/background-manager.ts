@@ -86,6 +86,14 @@ export interface BackgroundLaunchResult {
   readonly effort?: string;
 }
 
+export interface PromotedRunAdoptionResult {
+  readonly ok: true;
+  readonly bgId: string;
+  readonly applyProgress: (partial: { details?: unknown }) => void;
+  readonly applyDetail: (detail: string) => void;
+  readonly onLiveController: NonNullable<SubagentRequest["onLiveController"]>;
+}
+
 interface BgSubagentDeliveryPayload {
   readonly bgId: string;
   readonly content: string;
@@ -168,7 +176,7 @@ export function registerBackgroundSubagentRenderer(pi: ExtensionAPI): void {
   });
 }
 
-function createBackgroundLivePolicyResolver(
+export function createBackgroundLivePolicyResolver(
   agentDir: string,
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
@@ -342,6 +350,27 @@ export class BackgroundSubagentManager {
     }));
   }
 
+  private applyProgressSnapshot(entry: ActiveBgRun, startEpoch: number, partial: { details?: unknown }): void {
+    if (this.sessionEpoch !== startEpoch || !this.running.has(entry.id)) return;
+    const details = partial.details as Partial<SubagentLiveProgress> | undefined;
+    if (details?.kind !== "subagent_progress") return;
+    entry.turn = details.turn ?? entry.turn;
+    entry.maxTurns = details.maxTurns;
+    entry.toolCalls = details.toolCalls ?? entry.toolCalls;
+    if (details.usage) entry.usage = { ...details.usage };
+    if (Array.isArray(details.steps)) entry.steps = details.steps.map((s) => ({ ...s }));
+    entry.preview = details.preview;
+    entry.streamLines = Array.isArray(details.streamLines) ? [...details.streamLines] : undefined;
+    this.onChange?.();
+  }
+
+  private applyDetailUpdate(entry: ActiveBgRun, widgetKey: string, startEpoch: number, ctx: ExtensionContext, detail: string): void {
+    if (this.sessionEpoch !== startEpoch || !this.running.has(entry.id)) return;
+    entry.detail = detail;
+    this.activeRuns.set(widgetKey, { id: widgetKey, dashboardRunId: entry.id, role: `@${entry.role} [${entry.id}]`, model: entry.model, detail, startedAt: entry.startedAt });
+    syncActiveSubagentsWidget(ctx, this.activeRuns);
+  }
+
   private buildActivityHandler(
     entry: ActiveBgRun,
     widgetKey: string,
@@ -356,32 +385,8 @@ export class BackgroundSubagentManager {
       effort: entry.effort,
       maxTurns: entry.maxTurns,
       startedAt: entry.startedAt,
-      onUpdate: (partial) => {
-        if (this.sessionEpoch !== startEpoch || !this.running.has(entry.id)) return;
-        const details = partial.details as Partial<SubagentLiveProgress> | undefined;
-        if (details?.kind !== "subagent_progress") return;
-        entry.turn = details.turn ?? entry.turn;
-        entry.maxTurns = details.maxTurns;
-        entry.toolCalls = details.toolCalls ?? entry.toolCalls;
-        if (details.usage) entry.usage = { ...details.usage };
-        if (Array.isArray(details.steps)) entry.steps = details.steps.map((s) => ({ ...s }));
-        entry.preview = details.preview;
-        entry.streamLines = Array.isArray(details.streamLines) ? [...details.streamLines] : undefined;
-        this.onChange?.();
-      },
-      onDetailChange: (detail) => {
-        if (this.sessionEpoch !== startEpoch || !this.running.has(entry.id)) return;
-        entry.detail = detail;
-        this.activeRuns.set(widgetKey, {
-          id: widgetKey,
-          dashboardRunId: entry.id,
-          role: `@${entry.role} [${entry.id}]`,
-          model: entry.model,
-          detail,
-          startedAt: entry.startedAt,
-        });
-        syncActiveSubagentsWidget(ctx, this.activeRuns);
-      },
+      onUpdate: (partial) => this.applyProgressSnapshot(entry, startEpoch, partial),
+      onDetailChange: (detail) => this.applyDetailUpdate(entry, widgetKey, startEpoch, ctx, detail),
     });
     return (event) => {
       entry.turn = event.turn;
@@ -398,100 +403,121 @@ export class BackgroundSubagentManager {
     };
   }
 
-  launch(args: {
+  private registerActiveBgRun(params: {
+    capability: "readonly" | "readonly-shell";
     request: SubagentRequest;
-    skipped: Array<{ name: string; reason: string }>;
-    resumedId?: string;
-    resumeMessages?: ReadonlyArray<unknown>;
-    resumeSessionId?: string;
+    startedAt: number;
+    controller: AbortController;
+    detail: string;
+    turn: number;
+    maxTurns?: number;
+    toolCalls: number;
+    usage: SubagentUsageTotals;
+    steps: SubagentStepRecord[];
+    preview?: string;
+    streamLines?: string[];
+    liveController?: SubagentLiveController | null;
     ctx: ExtensionContext;
-    pi: ExtensionAPI;
-    env?: NodeJS.ProcessEnv;
-    historyStore: SubagentRunHistoryStore;
-    runtimeCache: SessionModelRuntimeCache;
-  }): BackgroundLaunchResult | { readonly ok: false; readonly errorText: string } {
-    const capability = args.request.capability ?? "readonly";
-    if (capability !== "readonly" && capability !== "readonly-shell") {
-      return {
-        ok: false,
-        errorText: `[subagent] background: true only supports readonly and readonly-shell roles (got "${capability}"). Run mutating subagents in foreground.`,
-      };
-    }
-
-    this.attachExtension(args.pi);
-
+  }): { entry: ActiveBgRun; widgetKey: string; startEpoch: number; onActivity: NonNullable<SubagentRequest["onActivity"]>; onLiveController: NonNullable<SubagentRequest["onLiveController"]> } {
     const bgId = `sa-${++this.nextSeq}`;
-    const role = args.request.agentName ?? "subagent";
-    const model = formatModelRef(args.request.model);
-    const effort = args.request.thinkingLevel;
-    const startedAt = Date.now();
-    const controller = new AbortController();
+    const role = params.request.agentName ?? "subagent";
+    const model = formatModelRef(params.request.model);
     const startEpoch = this.sessionEpoch;
     const widgetKey = `bg:${bgId}`;
     const entry: ActiveBgRun = {
-      id: bgId,
-      role,
-      capability,
-      prompt: args.request.prompt,
-      model,
-      effort,
-      startedAt,
-      turn: 1,
-      maxTurns: resolveSubagentBudget({ maxTurns: args.request.maxTurns }).maxTurns,
-      toolCalls: 0,
-      detail: args.resumedId ? `resuming #${args.resumedId}` : "starting",
-      usage: createEmptySubagentUsage(),
-      steps: [],
-      controller,
+      id: bgId, role, capability: params.capability, prompt: params.request.prompt, model, effort: params.request.thinkingLevel,
+      startedAt: params.startedAt, turn: params.turn, maxTurns: params.maxTurns, toolCalls: params.toolCalls, detail: params.detail,
+      usage: { ...params.usage }, steps: params.steps.map((s) => ({ ...s })), controller: params.controller,
+      ...(params.preview ? { preview: params.preview } : {}),
+      ...(params.streamLines ? { streamLines: [...params.streamLines] } : {}),
+      ...(params.liveController !== undefined ? { liveController: params.liveController } : {}),
     };
     this.running.set(bgId, entry);
-    this.activeRuns.set(widgetKey, { id: widgetKey, dashboardRunId: bgId, role: `@${role} [${bgId}]`, model, detail: entry.detail, startedAt });
-    syncActiveSubagentsWidget(args.ctx, this.activeRuns);
+    this.activeRuns.set(widgetKey, { id: widgetKey, dashboardRunId: bgId, role: `@${role} [${bgId}]`, model, detail: entry.detail, startedAt: params.startedAt });
+    syncActiveSubagentsWidget(params.ctx, this.activeRuns);
     this.onChange?.();
-
-    const onActivity = this.buildActivityHandler(entry, widgetKey, startEpoch, args.ctx);
-    const resolvePolicy = args.request.resolvePolicy ?? createBackgroundLivePolicyResolver(args.request.agentDir, args.ctx, args.env ?? process.env);
-    void this.runInBackground({
-      entry,
-      widgetKey,
-      startEpoch,
-      request: { ...args.request, capability, readonlyModeEnabled: true, resolvePolicy, signal: controller.signal, onActivity, onLiveController: this.bindLiveController(entry, startEpoch) },
-      skipped: args.skipped,
-      resumedId: args.resumedId,
-      resumeMessages: args.resumeMessages,
-      resumeSessionId: args.resumeSessionId,
-      ctx: args.ctx,
-      pi: args.pi,
-      historyStore: args.historyStore,
-      runtimeCache: args.runtimeCache,
-    });
-
-    return { ok: true, bgId, role, capability, model, effort };
+    return {
+      entry, widgetKey, startEpoch,
+      onActivity: this.buildActivityHandler(entry, widgetKey, startEpoch, params.ctx),
+      onLiveController: this.bindLiveController(entry, startEpoch),
+    };
   }
 
-  private async runInBackground(params: {
+  launch(args: {
+    request: SubagentRequest; skipped: Array<{ name: string; reason: string }>;
+    resumedId?: string; resumeMessages?: ReadonlyArray<unknown>; resumeSessionId?: string;
+    ctx: ExtensionContext; pi: ExtensionAPI; env?: NodeJS.ProcessEnv;
+    historyStore: SubagentRunHistoryStore; runtimeCache: SessionModelRuntimeCache;
+  }): BackgroundLaunchResult | { readonly ok: false; readonly errorText: string } {
+    const capability = args.request.capability ?? "readonly";
+    if (capability !== "readonly" && capability !== "readonly-shell") {
+      return { ok: false, errorText: `[subagent] background: true only supports readonly and readonly-shell roles (got "${capability}"). Run mutating subagents in foreground.` };
+    }
+    this.attachExtension(args.pi);
+    const controller = new AbortController();
+    const reg = this.registerActiveBgRun({
+      capability, request: args.request, startedAt: Date.now(), controller,
+      detail: args.resumedId ? `resuming #${args.resumedId}` : "starting",
+      turn: 1, maxTurns: resolveSubagentBudget({ maxTurns: args.request.maxTurns }).maxTurns,
+      toolCalls: 0, usage: createEmptySubagentUsage(), steps: [], ctx: args.ctx,
+    });
+    const resolvePolicy = args.request.resolvePolicy ?? createBackgroundLivePolicyResolver(args.request.agentDir, args.ctx, args.env ?? process.env);
+    const runRequest: SubagentRequest = {
+      ...args.request, capability, readonlyModeEnabled: true, resolvePolicy, signal: controller.signal,
+      onActivity: reg.onActivity, onLiveController: reg.onLiveController,
+    };
+    const runPromise = args.runtimeCache
+      .get(runRequest.agentDir)
+      .catch(() => undefined)
+      .then((modelRuntime) => this.runSubagentImpl({ ...runRequest, modelRuntime, resumeMessages: args.resumeMessages, resumeSessionId: args.resumeSessionId }));
+    void this.awaitAndFinalizeRun({
+      entry: reg.entry, widgetKey: reg.widgetKey, startEpoch: reg.startEpoch, runPromise, request: runRequest,
+      skipped: args.skipped, resumedId: args.resumedId, ctx: args.ctx, pi: args.pi, historyStore: args.historyStore,
+    });
+    return { ok: true, bgId: reg.entry.id, role: reg.entry.role, capability, model: reg.entry.model, effort: reg.entry.effort };
+  }
+
+  adoptPromoted(args: {
+    runPromise: Promise<SubagentResult>; controller: AbortController;
+    snapshot: { readonly turn: number; readonly maxTurns?: number; readonly toolCalls: number; readonly detail: string; readonly usage: SubagentUsageTotals; readonly steps: SubagentStepRecord[]; readonly preview?: string; readonly streamLines?: string[]; readonly liveController?: SubagentLiveController | null };
+    request: SubagentRequest; skipped: Array<{ name: string; reason: string }>;
+    resumedId?: string; startedAt: number; ctx: ExtensionContext; pi: ExtensionAPI; historyStore: SubagentRunHistoryStore;
+  }): PromotedRunAdoptionResult | { readonly ok: false } {
+    const capability = args.request.capability ?? "readonly";
+    if (capability !== "readonly" && capability !== "readonly-shell") return { ok: false };
+    this.attachExtension(args.pi);
+    const reg = this.registerActiveBgRun({
+      capability, request: args.request, startedAt: args.startedAt, controller: args.controller,
+      ...args.snapshot, ctx: args.ctx,
+    });
+    void this.awaitAndFinalizeRun({
+      entry: reg.entry, widgetKey: reg.widgetKey, startEpoch: reg.startEpoch, runPromise: args.runPromise, request: args.request,
+      skipped: args.skipped, resumedId: args.resumedId, ctx: args.ctx, pi: args.pi, historyStore: args.historyStore,
+    });
+    return {
+      ok: true,
+      bgId: reg.entry.id,
+      applyProgress: (partial) => this.applyProgressSnapshot(reg.entry, reg.startEpoch, partial),
+      applyDetail: (detail) => this.applyDetailUpdate(reg.entry, reg.widgetKey, reg.startEpoch, args.ctx, detail),
+      onLiveController: reg.onLiveController,
+    };
+  }
+
+  private async awaitAndFinalizeRun(params: {
     entry: ActiveBgRun;
     widgetKey: string;
     startEpoch: number;
+    runPromise: Promise<SubagentResult>;
     request: SubagentRequest;
     skipped: Array<{ name: string; reason: string }>;
     resumedId?: string;
-    resumeMessages?: ReadonlyArray<unknown>;
-    resumeSessionId?: string;
     ctx: ExtensionContext;
     pi: ExtensionAPI;
     historyStore: SubagentRunHistoryStore;
-    runtimeCache: SessionModelRuntimeCache;
   }): Promise<void> {
     let publicResult: SubagentResult | undefined;
     try {
-      const modelRuntime = await params.runtimeCache.get(params.request.agentDir).catch(() => undefined);
-      const raw = await this.runSubagentImpl({
-        ...params.request,
-        modelRuntime,
-        resumeMessages: params.resumeMessages,
-        resumeSessionId: params.resumeSessionId,
-      });
+      const raw = await params.runPromise;
       if (this.sessionEpoch !== params.startEpoch) return;
       if (raw.mutated) this.onWorkspaceMutated?.();
       publicResult = persistRunHistory(params.historyStore, raw, {

@@ -16,6 +16,12 @@ import {
   mergePriorHookCompactionFileOps,
 } from "../../core/config/compaction/active-work.js";
 import {
+  applyCompactionArchiveBlock,
+  parseArchiveRefs,
+  stripArchiveBlocks,
+  writeCompactionArchive,
+} from "../../core/config/compaction/archive.js";
+import {
   buildIdentifierChecklistPrompt,
   extractIdentifiersFromCompactionInput,
 } from "../../core/config/compaction/identifiers.js";
@@ -334,24 +340,52 @@ function formatSafeCompactionError(err: unknown): string {
   return cps.length > 240 ? `${cps.slice(0, 239).join("")}…` : cleaned || "Unknown error";
 }
 
-async function runAnchoredCompaction(
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-  effective: TeaEffectiveConfig,
-  typed: CompactionBeforeEventLike,
+function resolveCompactionSessionId(ctx: ExtensionContext): string {
+  const id = typeof ctx.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : "";
+  return typeof id === "string" && id.trim() ? id.trim() : "unknown";
+}
+
+function finalizeAnchoredSummary(args: {
+  summary: string;
+  cfg: CompactionCacheConfig;
+  prep: CompactPreparationParam;
+  snapshot: ReturnType<typeof extractBranchActiveWorkSnapshot> | undefined;
+  identifiers: ReturnType<typeof extractIdentifiersFromCompactionInput>;
+  teaHome: string;
+  sessionId: string;
+}): string {
+  // Always strip LLM-echoed `<compaction_archives>` before anchoring so spoofed paths never survive.
+  const cleanedSummary = stripArchiveBlocks(args.summary);
+  const anchored = args.cfg.preserveActiveWork && args.snapshot
+    ? applyActiveWorkAnchor(cleanedSummary, { snapshot: args.snapshot, identifiers: args.identifiers })
+    : cleanedSummary;
+  if (!args.cfg.archiveTranscript) return anchored;
+  const priorRefs = parseArchiveRefs(args.prep.previousSummary ?? "", args.teaHome);
+  const archive = writeCompactionArchive({
+    teaHome: args.teaHome,
+    sessionId: args.sessionId,
+    messages: [...(args.prep.messagesToSummarize ?? []), ...(args.prep.turnPrefixMessages ?? [])],
+    previous: priorRefs,
+  });
+  const allRefs = archive
+    ? [...priorRefs, { path: archive.path, messageCount: archive.messageCount }]
+    : priorRefs;
+  return allRefs.length > 0 ? applyCompactionArchiveBlock(anchored, allRefs) : anchored;
+}
+
+function prepareAnchoredInputs(
+  cfg: CompactionCacheConfig,
+  prep: CompactPreparationParam,
   branchEntries: readonly unknown[],
-): Promise<{ compaction: CompactionResult } | { cancel: true } | undefined> {
-  if (typed.signal?.aborted) return { cancel: true };
-  const prep = typed.preparation;
-  if (!prep || (!Array.isArray(prep.messagesToSummarize) && !Array.isArray(prep.turnPrefixMessages))) {
-    return undefined;
+  baseCustomInstructions: string | undefined,
+) {
+  if (!cfg.preserveActiveWork) {
+    return {
+      snapshot: undefined,
+      identifiers: [] as ReturnType<typeof extractIdentifiersFromCompactionInput>,
+      augmentedInstructions: combineCompactionInstructions(baseCustomInstructions, ""),
+    };
   }
-  const msgCount = (prep.messagesToSummarize?.length ?? 0) + (prep.turnPrefixMessages?.length ?? 0);
-  if (msgCount === 0) return undefined;
-
-  const target = resolveSummarizationTarget(ctx, pi, effective);
-  if (!target) return undefined;
-
   const snapshot = extractBranchActiveWorkSnapshot(branchEntries, prep.previousSummary);
   const identifiers = extractIdentifiersFromCompactionInput({
     messagesToSummarize: prep.messagesToSummarize ?? [],
@@ -360,10 +394,33 @@ async function runAnchoredCompaction(
     priorHardFacts: snapshot.priorHardFacts,
   });
   const checklist = buildIdentifierChecklistPrompt(identifiers);
-  const augmentedInstructions = combineCompactionInstructions(typed.customInstructions, checklist);
+  return {
+    snapshot,
+    identifiers,
+    augmentedInstructions: combineCompactionInstructions(baseCustomInstructions, checklist),
+  };
+}
+
+async function runAnchoredCompaction(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  effective: TeaEffectiveConfig,
+  typed: CompactionBeforeEventLike,
+  branchEntries: readonly unknown[],
+): Promise<{ compaction: CompactionResult } | { cancel: true } | undefined> {
+  if (typed.signal?.aborted) return { cancel: true };
+  const prep = typed.preparation;
+  const msgCount = (prep?.messagesToSummarize?.length ?? 0) + (prep?.turnPrefixMessages?.length ?? 0);
+  if (!prep || msgCount === 0) return undefined;
+
+  const target = resolveSummarizationTarget(ctx, pi, effective);
+  if (!target) return undefined;
+
+  const cfg = effective.compactionCache;
+  const { snapshot, identifiers, augmentedInstructions } = prepareAnchoredInputs(cfg, prep, branchEntries, typed.customInstructions);
   const registry = ctx.modelRegistry;
-  const streamFn: CompactStreamFnParam = (model, context, options) =>
-    registry.streamSimple(model, context, options);
+  const streamFn: CompactStreamFnParam = (model, context, options) => registry.streamSimple(model, context, options);
   const mergedPrep = { ...prep, fileOps: mergePriorHookCompactionFileOps(prep.fileOps, branchEntries) };
 
   try {
@@ -380,7 +437,15 @@ async function runAnchoredCompaction(
       resolveCompactionRetryPolicy(pi),
     );
     if (typed.signal?.aborted) return { cancel: true };
-    const summary = applyActiveWorkAnchor(result.summary, { snapshot, identifiers });
+    const summary = finalizeAnchoredSummary({
+      summary: result.summary,
+      cfg,
+      prep,
+      snapshot,
+      identifiers,
+      teaHome: resolveTeaHome(env),
+      sessionId: resolveCompactionSessionId(ctx),
+    });
     return { compaction: { ...result, summary } };
   } catch (err) {
     // Never rethrow after compact() ran: Pi's ExtensionRunner catches errors and falls through to
@@ -425,8 +490,8 @@ async function handleBeforeCompact(
     }
   }
 
-  if (!cfg.preserveActiveWork || !typed) return undefined;
-  return runAnchoredCompaction(pi, ctx, effective, typed, branchEntries);
+  if ((!cfg.preserveActiveWork && !cfg.archiveTranscript) || !typed) return undefined;
+  return runAnchoredCompaction(pi, ctx, env, effective, typed, branchEntries);
 }
 
 function updateWatermarkAfterCompact(

@@ -167,9 +167,15 @@ function registerSingleSubagentTool(
       }
       const outcome = await executeConfiguredSubagent({
         task: params, mode: "configured", toolLabel: "subagent", runKey: `sub:${toolCallId}`,
-        activeRuns, foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache,
+        activeRuns, foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache, bgManager,
         onResumed: (runId) => bgManager.markConsumedByRunId(runId),
       });
+      if (outcome.promoted) {
+        return {
+          content: [{ type: "text", text: outcome.text }],
+          details: { status: "running_background", ok: true, promotedFromForeground: true, ...outcome.promoted },
+        };
+      }
       return { content: [{ type: "text", text: outcome.text }], details: outcome.result, ...(outcome.isError ? { isError: true } : {}) };
     },
   });
@@ -192,6 +198,80 @@ function commitAgentCatalogWindow(windowState: AgentCatalogWindowState, event: u
   windowState.lastAnnouncedCatalog = windowState.pendingCatalog;
 }
 
+const SUBAGENT_STEER_QUEUED_EVENT = "tea:subagent-steer-queued";
+
+function safeNotifyPromoted(ctx: ExtensionContext | null, count: number): void {
+  if (count <= 0 || !ctx?.hasUI) return;
+  try {
+    ctx.ui.notify(
+      `Moved ${count} foreground read-only subagent${count === 1 ? "" : "s"} to background to answer your steer.`,
+      "info",
+    );
+  } catch (err) {
+    void err;
+  }
+}
+
+function safeHasPendingMessages(ctx: ExtensionContext): boolean | undefined {
+  if (typeof ctx.hasPendingMessages !== "function") return undefined;
+  try {
+    return ctx.hasPendingMessages();
+  } catch (err) {
+    void err;
+    return false;
+  }
+}
+
+function registerSteerPromotionHook(
+  pi: ExtensionAPI,
+  foregroundTracker: ForegroundSubagentTracker,
+): { clearPendingTimer: () => void; disposeEventListener: () => void } {
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSteerCtx: ExtensionContext | null = null;
+  const clearPendingTimer = (): void => {
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    lastSteerCtx = null;
+  };
+  const unsubscribeSteerEvent =
+    typeof pi.events?.on === "function"
+      ? pi.events.on(SUBAGENT_STEER_QUEUED_EVENT, () => {
+          const ctx = lastSteerCtx;
+          clearPendingTimer();
+          if (!foregroundTracker.hasPromotableRuns()) return;
+          const promotedCount = foregroundTracker.promoteAllPromotable();
+          safeNotifyPromoted(ctx, promotedCount);
+        })
+      : undefined;
+
+  pi.on("input", (event, ctx) => {
+    if (event.streamingBehavior === "steer" && foregroundTracker.hasPromotableRuns()) {
+      clearPendingTimer();
+      lastSteerCtx = ctx;
+      const startEpoch = foregroundTracker.getSessionEpoch();
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        if (foregroundTracker.getSessionEpoch() !== startEpoch) return;
+        if (safeHasPendingMessages(ctx) === false) return;
+        safeNotifyPromoted(ctx, foregroundTracker.promoteAllPromotable());
+      }, 0);
+      pendingTimer.unref?.();
+    }
+    return { action: "continue" as const };
+  });
+
+  return {
+    clearPendingTimer,
+    disposeEventListener: () => {
+      clearPendingTimer();
+      lastSteerCtx = null;
+      unsubscribeSteerEvent?.();
+    },
+  };
+}
+
 function registerSubagentLifecycleHooks(args: {
   pi: ExtensionAPI;
   activeRuns: Map<string, ActiveSubagentWidgetEntry>;
@@ -209,7 +289,10 @@ function registerSubagentLifecycleHooks(args: {
 }): void {
   const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime, onDockActivate } = args;
 
+  const steerPromotion = registerSteerPromotionHook(pi, foregroundTracker);
+
   pi.on("session_start", (_event, ctx) => {
+    steerPromotion.clearPendingTimer();
     blink.stop();
     onSessionLifecycleChange();
     bgManager.resetSession();
@@ -227,6 +310,7 @@ function registerSubagentLifecycleHooks(args: {
   });
 
   pi.on("session_tree", (_event, ctx) => {
+    steerPromotion.clearPendingTimer();
     blink.stop();
     onSessionLifecycleChange();
     bgManager.resetSession();
@@ -251,6 +335,7 @@ function registerSubagentLifecycleHooks(args: {
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
+    steerPromotion.disposeEventListener();
     blink.stop();
     onSessionLifecycleChange();
     bgManager.disposeSession();

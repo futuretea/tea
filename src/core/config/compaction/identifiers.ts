@@ -1,6 +1,7 @@
 import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 import { stripSkillBlocksAndNoise } from "../routing/engine.js";
+import { stripArchiveBlocks } from "./archive.js";
 
 export const MAX_EXTRACTED_IDENTIFIERS = 120;
 export const MAX_IDENTIFIER_LINE_CHARS = 160;
@@ -71,7 +72,11 @@ function nextFenceState(trimmedLine: string, activeFence: string | null): string
 }
 
 function isActiveWorkStopLine(trimmed: string, sawBlankLine: boolean): boolean {
-  if (/^#{1,2}\s+/.test(trimmed) || /^---\s*$/.test(trimmed) || /^<(?:read-files|modified-files)\b/i.test(trimmed)) {
+  if (
+    /^#{1,2}\s+/.test(trimmed) ||
+    /^---\s*$/.test(trimmed) ||
+    /^<(?:read-files|modified-files|compaction_archives)\b/i.test(trimmed)
+  ) {
     return true;
   }
   if (!sawBlankLine) return false;
@@ -158,7 +163,7 @@ export function stripDoneSubsections(summary: string): string {
       skippingDone = true;
       continue;
     }
-    if (skippingDone && !activeFence && (/^#{1,3}\s+/.test(trimmed) || /^---\s*$/.test(trimmed) || /^<(?:read-files|modified-files)\b/i.test(trimmed))) {
+    if (skippingDone && !activeFence && (/^#{1,3}\s+/.test(trimmed) || /^---\s*$/.test(trimmed) || /^<(?:read-files|modified-files|compaction_archives)\b/i.test(trimmed))) {
       skippingDone = false;
     }
     activeFence = nextFenceState(trimmed, activeFence);
@@ -203,7 +208,8 @@ export function extractIdentifiersFromCompactionInput(input: {
     chunks.push(input.priorHardFacts.join("\n"));
   }
   if (typeof input.previousSummary === "string" && input.previousSummary.trim()) {
-    const bodyWithoutActiveWork = stripActiveWorkSection(input.previousSummary);
+    const withoutArchives = stripArchiveBlocks(input.previousSummary);
+    const bodyWithoutActiveWork = stripActiveWorkSection(withoutArchives);
     chunks.push(stripDoneSubsections(bodyWithoutActiveWork));
   }
   for (const msg of input.messagesToSummarize) {

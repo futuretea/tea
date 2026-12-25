@@ -1,6 +1,7 @@
 import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 import { stripSkillBlocksAndNoise } from "../routing/engine.js";
+import { stripArchiveBlocks } from "./archive.js";
 import { type ExtractedIdentifier, MAX_IDENTIFIER_LINE_CHARS, stripActiveWorkSection } from "./identifiers.js";
 
 export { stripActiveWorkSection };
@@ -65,23 +66,35 @@ function nextFenceState(trimmedLine: string, activeFence: string | null): string
   return activeFence;
 }
 
+function isActiveWorkFieldStopLine(trimmed: string, sawBlankLine: boolean): boolean {
+  if (/^#{1,2}\s+/.test(trimmed) || /^---\s*$/.test(trimmed) || /^<(?:read-files|modified-files|compaction_archives)\b/i.test(trimmed)) {
+    return true;
+  }
+  if (!sawBlankLine) return false;
+  return !trimmed.startsWith("- ") && !/^\*\*[A-Za-z][^*]*:\*\*/.test(trimmed);
+}
+
 function collectActiveWorkSectionLines(redactedSummary: string): string[] {
   const sectionLines: string[] = [];
   let activeFence: string | null = null;
   let inActiveWork = false;
-  for (const rawLine of redactedSummary.split(/\r?\n/u)) {
+  let sawBlankLine = false;
+  for (const rawLine of stripArchiveBlocks(redactedSummary).split(/\r?\n/u)) {
     const trimmed = rawLine.trim();
     if (!inActiveWork) {
       if (!activeFence && /^##\s+active\s+work\s*$/i.test(trimmed)) {
         inActiveWork = true;
+        sawBlankLine = false;
       } else {
         activeFence = nextFenceState(trimmed, activeFence);
       }
       continue;
     }
-    if (/^#{1,2}\s+/.test(trimmed) || /^---\s*$/.test(trimmed) || /^<(?:read-files|modified-files)\b/i.test(trimmed)) {
-      break;
+    if (!trimmed) {
+      sawBlankLine = true;
+      continue;
     }
+    if (isActiveWorkFieldStopLine(trimmed, sawBlankLine)) break;
     sectionLines.push(trimmed);
   }
   return sectionLines;

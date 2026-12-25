@@ -11,7 +11,12 @@ import { type SubagentRequest, type SubagentResult, runSubagent } from "../../co
 import type { ActiveSubagentWidgetEntry } from "../../core/subagent/parallel-render.js";
 import type { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
 import { type SessionModelRuntimeCache, recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
-import { BG_SUBAGENT_RESULT_MESSAGE_TYPE } from "./background-manager.js";
+import {
+  BG_SUBAGENT_RESULT_MESSAGE_TYPE,
+  type BackgroundSubagentManager,
+  type PromotedRunAdoptionResult,
+  createBackgroundLivePolicyResolver,
+} from "./background-manager.js";
 import { type ForegroundSubagentTracker, instrumentParallelSpecsForTracker } from "./foreground-tracker.js";
 import { readSessionReadonlyMode } from "./subagent-overrides.js";
 import {
@@ -91,14 +96,211 @@ export function resolveConfiguredSubagentInput(args: {
   };
 }
 
+export interface PromotedForegroundInfo {
+  readonly bgId: string;
+  readonly role: string;
+  readonly capability: "readonly" | "readonly-shell";
+  readonly model?: string;
+  readonly effort?: string;
+}
+
+function buildPromotedForegroundText(info: PromotedForegroundInfo): string {
+  return (
+    `[subagent] The user sent a steering message while @${info.role} [${info.capability}] was working, so it was moved to background run ${info.bgId}. ` +
+    `It is still running and its result will arrive automatically when finished. Read and respond to the user's new message now.`
+  );
+}
+
+function createForegroundPromotionBridge(params: {
+  canPromote: boolean;
+  bgManager?: BackgroundSubagentManager;
+  scope: ReturnType<ForegroundSubagentTracker["createScopedSignal"]>;
+  getRunPromise: () => Promise<SubagentResult>;
+  getFgHandle: () => ReturnType<ForegroundSubagentTracker["start"]>;
+  request: SubagentRequest;
+  skipped: Array<{ name: string; reason: string }>;
+  resumedId?: string;
+  startedAt: number;
+  runKey: string;
+  activeRuns: Map<string, ActiveSubagentWidgetEntry>;
+  ctx: ExtensionContext;
+  pi: ExtensionAPI;
+  historyStore: SubagentRunHistoryStore;
+}) {
+  let promotedTarget: PromotedRunAdoptionResult | null = null;
+  let settled = false;
+  let resolvePromoted!: (bgId: string) => void;
+  const promotedPromise = new Promise<string>((resolve) => { resolvePromoted = resolve; });
+
+  const onPromote = (): boolean => {
+    if (settled || promotedTarget !== null || !params.scope.isCurrent() || params.scope.signal.aborted || !params.bgManager) {
+      return false;
+    }
+    const prevWidgetEntry = params.activeRuns.get(params.runKey);
+    params.activeRuns.delete(params.runKey);
+    const adopted = params.bgManager.adoptPromoted({
+      runPromise: params.getRunPromise(),
+      controller: params.scope.controller,
+      snapshot: params.getFgHandle().getSnapshot(),
+      request: params.request,
+      skipped: params.skipped,
+      resumedId: params.resumedId,
+      startedAt: params.startedAt,
+      ctx: params.ctx,
+      pi: params.pi,
+      historyStore: params.historyStore,
+    });
+    if (!adopted.ok) {
+      if (prevWidgetEntry) params.activeRuns.set(params.runKey, prevWidgetEntry);
+      return false;
+    }
+    params.scope.detachParentAbort();
+    promotedTarget = adopted;
+    resolvePromoted(adopted.bgId);
+    return true;
+  };
+
+  return {
+    promotedPromise,
+    onPromote: params.canPromote ? onPromote : undefined,
+    getTarget: () => promotedTarget,
+    markSettled: () => { settled = true; },
+  };
+}
+
+function finalizeForegroundSubagentOutcome(params: {
+  rawResult: SubagentResult;
+  isCurrent: boolean;
+  toolLabel: string;
+  skipped: Array<{ name: string; reason: string }>;
+  historyStore: SubagentRunHistoryStore;
+  prompt: string;
+  cwd: string;
+  resumedId?: string;
+  onWorkspaceMutated?: () => void;
+  pi: ExtensionAPI;
+}): { text: string; result: SubagentResult; completedRunId?: string; isError?: boolean; stale?: boolean } {
+  if (!params.isCurrent) {
+    const { messages: _m, sessionId: _s, ...staleResult } = params.rawResult;
+    return { text: formatSubagentOutput(params.toolLabel, staleResult, params.skipped), result: staleResult, stale: true };
+  }
+  const publicResult = persistRunHistory(params.historyStore, params.rawResult, { prompt: params.prompt, cwd: params.cwd, resumedId: params.resumedId });
+  if (params.rawResult.mutated) params.onWorkspaceMutated?.();
+  recordSubagentUsage(params.pi, publicResult, "subagent");
+  return {
+    text: formatSubagentOutput(params.toolLabel, publicResult, params.skipped),
+    result: publicResult,
+    completedRunId: publicResult.runId,
+    ...(publicResult.status === "error" ? { isError: true } : {}),
+  };
+}
+
+function createForegroundCallbacks(params: {
+  toolLabel: string; role: string; capability: SubagentCapability; model?: string; effort?: string;
+  maxTurns?: number; startedAt: number; runKey: string;
+  activeRuns: Map<string, ActiveSubagentWidgetEntry>; ctx: ExtensionContext;
+  scope: ReturnType<ForegroundSubagentTracker["createScopedSignal"]>;
+  fgHandle: ReturnType<ForegroundSubagentTracker["start"]>;
+  getPromotedTarget: () => PromotedRunAdoptionResult | null;
+  onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
+}): { onActivity: NonNullable<SubagentRequest["onActivity"]>; onLiveController: NonNullable<SubagentRequest["onLiveController"]> } {
+  const sharedActivityUpdater = createSingleActivityUpdater({
+    toolLabel: params.toolLabel, role: params.role, capability: params.capability, model: params.model,
+    effort: params.effort, maxTurns: params.maxTurns, startedAt: params.startedAt,
+    onUpdate: (partial) => {
+      const target = params.getPromotedTarget();
+      if (target) { target.applyProgress(partial); return; }
+      if (!params.scope.isCurrent()) return;
+      params.fgHandle.updateFromProgress(partial.details as never);
+      params.onUpdate?.(partial);
+    },
+    onDetailChange: (detail) => {
+      const target = params.getPromotedTarget();
+      if (target) { target.applyDetail(detail); return; }
+      if (!params.scope.isCurrent()) return;
+      params.fgHandle.updateDetail(detail);
+      params.activeRuns.set(params.runKey, { id: params.runKey, dashboardRunId: params.fgHandle.id, role: params.role, model: params.model, detail, startedAt: params.startedAt });
+      syncActiveSubagentsWidget(params.ctx, params.activeRuns);
+    },
+  });
+  return {
+    onActivity: sharedActivityUpdater,
+    onLiveController: (ctrl) => {
+      const target = params.getPromotedTarget();
+      if (target) target.onLiveController(ctrl);
+      else if (params.scope.isCurrent()) params.fgHandle.attachSteer(ctrl);
+    },
+  };
+}
+
+async function awaitForegroundOrPromoted(params: {
+  runPromise: Promise<SubagentResult>;
+  canPromote: boolean;
+  bridge: ReturnType<typeof createForegroundPromotionBridge>;
+}): Promise<{ kind: "promoted"; bgId: string } | { kind: "finished"; rawResult: SubagentResult }> {
+  const runOutcomePromise = params.runPromise.then(
+    (rawResult) => {
+      const promoted = params.bridge.getTarget();
+      if (promoted) return { kind: "promoted" as const, bgId: promoted.bgId };
+      params.bridge.markSettled();
+      return { kind: "finished" as const, rawResult };
+    },
+    (err) => {
+      const promoted = params.bridge.getTarget();
+      if (promoted) return { kind: "promoted" as const, bgId: promoted.bgId };
+      params.bridge.markSettled();
+      throw err;
+    },
+  );
+  if (!params.canPromote) return runOutcomePromise;
+  const raceOutcome = await Promise.race([
+    runOutcomePromise,
+    params.bridge.promotedPromise.then((bgId) => ({ kind: "promoted" as const, bgId })),
+  ]);
+  const promoted = params.bridge.getTarget();
+  if (raceOutcome.kind === "promoted" || promoted) {
+    return { kind: "promoted", bgId: raceOutcome.kind === "promoted" ? raceOutcome.bgId : promoted!.bgId };
+  }
+  return raceOutcome;
+}
+
+function resolveEffectiveSubagentPolicy(
+  canPromote: boolean,
+  capability: SubagentCapability,
+  request: SubagentRequest,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+): SubagentRequest["resolvePolicy"] {
+  if (request.resolvePolicy) return request.resolvePolicy;
+  return canPromote && capability === "readonly-shell"
+    ? createBackgroundLivePolicyResolver(request.agentDir, ctx, env)
+    : undefined;
+}
+
+function cleanupUnpromotedForegroundRun(params: {
+  scope: ReturnType<ForegroundSubagentTracker["createScopedSignal"]>;
+  fgHandle: ReturnType<ForegroundSubagentTracker["start"]>;
+  completedRunId?: string;
+  activeRuns: Map<string, ActiveSubagentWidgetEntry>;
+  runKey: string;
+  ctx: ExtensionContext;
+}): void {
+  params.scope.dispose();
+  params.fgHandle.finish(params.completedRunId);
+  if (!params.scope.isCurrent()) return;
+  params.activeRuns.delete(params.runKey);
+  syncActiveSubagentsWidget(params.ctx, params.activeRuns);
+}
+
 export async function executeConfiguredSubagent(args: {
   task: SingleTaskInput; mode: CapabilityClampMode; toolLabel: string; runKey: string;
   activeRuns: Map<string, ActiveSubagentWidgetEntry>; foregroundTracker: ForegroundSubagentTracker;
   historyStore: SubagentRunHistoryStore; signal?: AbortSignal;
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
   ctx: ExtensionContext; env: NodeJS.ProcessEnv; pi: ExtensionAPI; runtimeCache: SessionModelRuntimeCache;
+  bgManager?: BackgroundSubagentManager; runSubagentImpl?: typeof runSubagent;
   stoppable?: boolean; onWorkspaceMutated?: () => void; onResumed?: (runId: string) => void;
-}): Promise<{ text: string; result?: SubagentResult; isError?: boolean; stale?: boolean }> {
+}): Promise<{ text: string; result?: SubagentResult; promoted?: PromotedForegroundInfo; isError?: boolean; stale?: boolean }> {
   const scope = args.foregroundTracker.createScopedSignal(args.signal);
   const resolved = resolveConfiguredSubagentInput({ ...args, signal: scope.signal });
   if (!resolved.ok) { scope.dispose(); return { text: resolved.errorText, isError: true }; }
@@ -112,55 +314,49 @@ export async function executeConfiguredSubagent(args: {
   const initialProgress = createInitialSubagentProgress({ role, capability, model, effort: request.thinkingLevel, maxTurns: request.maxTurns, startedAt });
   args.onUpdate?.({ content: [{ type: "text", text: `[${args.toolLabel}] Running @${role} [${capability}]...` }], details: initialProgress });
 
+  const canPromote = Boolean(args.bgManager && (capability === "readonly" || capability === "readonly-shell"));
+  let runPromise!: Promise<SubagentResult>;
+  let fgHandle!: ReturnType<ForegroundSubagentTracker["start"]>;
+  const bridge = createForegroundPromotionBridge({
+    canPromote, bgManager: args.bgManager, scope, getRunPromise: () => runPromise, getFgHandle: () => fgHandle,
+    request, skipped, resumedId, startedAt, runKey: args.runKey, activeRuns: args.activeRuns, ctx: args.ctx, pi: args.pi, historyStore: args.historyStore,
+  });
+
   const initialDetail = resumedId ? `resuming #${resumedId}` : "starting";
-  const fgHandle = args.foregroundTracker.start({
+  fgHandle = args.foregroundTracker.start({
     role, capability, prompt: request.prompt, model, effort: request.thinkingLevel,
     startedAt, maxTurns: initialProgress.maxTurns, detail: initialDetail,
     ...(args.stoppable ? { onStop: () => scope.abort() } : {}),
+    ...(bridge.onPromote ? { onPromote: bridge.onPromote } : {}),
   });
   args.activeRuns.set(args.runKey, { id: args.runKey, dashboardRunId: fgHandle.id, role, model, detail: initialDetail, startedAt });
   syncActiveSubagentsWidget(args.ctx, args.activeRuns);
 
-  const onActivity = createSingleActivityUpdater({
-    toolLabel: args.toolLabel, role, capability, model, effort: request.thinkingLevel,
-    maxTurns: initialProgress.maxTurns, startedAt,
-    onUpdate: (partial) => {
-      if (!scope.isCurrent()) return;
-      fgHandle.updateFromProgress(partial.details as never);
-      args.onUpdate?.(partial);
-    },
-    onDetailChange: (detail) => {
-      if (!scope.isCurrent()) return;
-      fgHandle.updateDetail(detail);
-      args.activeRuns.set(args.runKey, { id: args.runKey, dashboardRunId: fgHandle.id, role, model, detail, startedAt });
-      syncActiveSubagentsWidget(args.ctx, args.activeRuns);
-    },
+  const callbacks = createForegroundCallbacks({
+    toolLabel: args.toolLabel, role, capability, model, effort: request.thinkingLevel, maxTurns: initialProgress.maxTurns,
+    startedAt, runKey: args.runKey, activeRuns: args.activeRuns, ctx: args.ctx, scope, fgHandle, getPromotedTarget: bridge.getTarget, onUpdate: args.onUpdate,
   });
+  const runImpl = args.runSubagentImpl ?? runSubagent;
+  const resolvePolicy = resolveEffectiveSubagentPolicy(canPromote, capability, request, args.ctx, args.env);
+  runPromise = args.runtimeCache
+    .get(request.agentDir)
+    .catch(() => undefined)
+    .then((modelRuntime) => runImpl({ ...request, ...(resolvePolicy ? { resolvePolicy } : {}), signal: scope.signal, modelRuntime, resumeMessages, resumeSessionId, ...callbacks }));
 
   let completedRunId: string | undefined;
   try {
-    const modelRuntime = await args.runtimeCache.get(request.agentDir).catch(() => undefined);
-    const onLiveController: SubagentRequest["onLiveController"] = (ctrl) => { if (scope.isCurrent()) fgHandle.attachSteer(ctrl); };
-    const rawResult = await runSubagent({ ...request, signal: scope.signal, modelRuntime, resumeMessages, resumeSessionId, onActivity, onLiveController });
-    if (!scope.isCurrent()) {
-      const { messages: _m, sessionId: _s, ...staleResult } = rawResult;
-      return { text: formatSubagentOutput(args.toolLabel, staleResult, skipped), result: staleResult, stale: true };
+    const raceOutcome = await awaitForegroundOrPromoted({ runPromise, canPromote, bridge });
+    if (raceOutcome.kind === "promoted") {
+      const info: PromotedForegroundInfo = { bgId: raceOutcome.bgId, role, capability: capability as "readonly" | "readonly-shell", model, effort: request.thinkingLevel };
+      return { text: buildPromotedForegroundText(info), promoted: info };
     }
-    const publicResult = persistRunHistory(args.historyStore, rawResult, { prompt: request.prompt, cwd: args.ctx.cwd, resumedId });
-    completedRunId = publicResult.runId;
-    if (rawResult.mutated) args.onWorkspaceMutated?.();
-    recordSubagentUsage(args.pi, publicResult, "subagent");
-    return {
-      text: formatSubagentOutput(args.toolLabel, publicResult, skipped),
-      result: publicResult,
-      ...(publicResult.status === "error" ? { isError: true } : {}),
-    };
+    const finalized = finalizeForegroundSubagentOutcome({ rawResult: raceOutcome.rawResult, isCurrent: scope.isCurrent(), toolLabel: args.toolLabel, skipped, historyStore: args.historyStore, prompt: request.prompt, cwd: args.ctx.cwd, resumedId, onWorkspaceMutated: args.onWorkspaceMutated, pi: args.pi });
+    completedRunId = finalized.completedRunId;
+    return { text: finalized.text, result: finalized.result, isError: finalized.isError, stale: finalized.stale };
   } finally {
-    scope.dispose();
-    fgHandle.finish(completedRunId);
-    if (scope.isCurrent()) {
-      args.activeRuns.delete(args.runKey);
-      syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+    bridge.markSettled();
+    if (!bridge.getTarget()) {
+      cleanupUnpromotedForegroundRun({ scope, fgHandle, completedRunId, activeRuns: args.activeRuns, runKey: args.runKey, ctx: args.ctx });
     }
   }
 }

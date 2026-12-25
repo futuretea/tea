@@ -227,6 +227,8 @@ function mergeGuardrails(effective: TeaEffectiveConfig, raw: unknown, layer: "sh
   if (typeof raw.gitWriteAuth === "boolean") effective.guardrails.gitWriteAuth = raw.gitWriteAuth;
   if (typeof raw.secretDrop === "boolean") effective.guardrails.secretDrop = raw.secretDrop;
   if (typeof raw.protectWorkflowState === "boolean") effective.guardrails.protectWorkflowState = raw.protectWorkflowState;
+  if (typeof raw.streamLoopGuard === "boolean") effective.guardrails.streamLoopGuard = raw.streamLoopGuard;
+  if (typeof raw.announcedNextStepNudge === "boolean") effective.guardrails.announcedNextStepNudge = raw.announcedNextStepNudge;
   if (typeof raw.redactToolOutput === "boolean") effective.guardrails.redactToolOutput = raw.redactToolOutput;
   if (raw.staleWriteCheck === "off" || raw.staleWriteCheck === "warn" || raw.staleWriteCheck === "block") {
     effective.guardrails.staleWriteCheck = raw.staleWriteCheck;
@@ -461,7 +463,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     web: createDefaultWebConfig(),
     advisor: createDefaultAdvisorConfig(),
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET }, useUserAgents: true },
-    guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [] },
+    guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, streamLoopGuard: true, announcedNextStepNudge: true, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [] },
     subagents: { defaultCapability: "readonly", profiles: {} },
     gates: [{ ...DEFAULT_TEA_GUARD_GATE, command: [...DEFAULT_TEA_GUARD_GATE.command], triggers: [...DEFAULT_TEA_GUARD_GATE.triggers] }],
   };

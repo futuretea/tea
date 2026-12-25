@@ -26,6 +26,19 @@ export interface ForegroundRunStartSpec {
   readonly maxTurns?: number;
   readonly detail?: string;
   readonly onStop?: () => void;
+  readonly onPromote?: () => boolean;
+}
+
+export interface ForegroundRunSnapshot {
+  readonly turn: number;
+  readonly maxTurns?: number;
+  readonly toolCalls: number;
+  readonly detail: string;
+  readonly usage: SubagentUsageTotals;
+  readonly steps: SubagentStepRecord[];
+  readonly preview?: string;
+  readonly streamLines?: string[];
+  readonly liveController?: SubagentLiveController | null;
 }
 
 export interface ForegroundRunHandle {
@@ -33,6 +46,7 @@ export interface ForegroundRunHandle {
   updateFromProgress(progress: Partial<SubagentLiveProgress> | undefined): void;
   updateDetail(detail: string): void;
   attachSteer(controller: SubagentLiveController | null): void;
+  getSnapshot(): ForegroundRunSnapshot;
   finish(completedHistoryId?: string): void;
 }
 
@@ -53,6 +67,7 @@ interface ActiveForegroundRun {
   preview?: string;
   streamLines?: string[];
   onStop?: () => void;
+  onPromote?: () => boolean;
   liveController?: SubagentLiveController | null;
 }
 
@@ -67,9 +82,11 @@ function applyProgressToEntry(entry: ActiveForegroundRun, progress: Partial<Suba
 }
 
 export interface ScopedRunAbortHandle {
+  readonly controller: AbortController;
   readonly signal: AbortSignal;
   abort(): void;
   isCurrent(): boolean;
+  detachParentAbort(): void;
   dispose(): void;
 }
 
@@ -100,9 +117,14 @@ export class ForegroundSubagentTracker {
     }
     this.activeAbortControllers.add(controller);
     return {
+      controller,
       signal: controller.signal,
       abort: () => controller.abort(),
       isCurrent: () => this.sessionEpoch === startEpoch,
+      detachParentAbort: () => {
+        this.activeAbortControllers.delete(controller);
+        parentSignal?.removeEventListener("abort", onParentAbort);
+      },
       dispose: () => {
         this.activeAbortControllers.delete(controller);
         parentSignal?.removeEventListener("abort", onParentAbort);
@@ -185,6 +207,33 @@ export class ForegroundSubagentTracker {
     return this.running.has(id.trim().replace(/^#/, ""));
   }
 
+  hasPromotableRuns(): boolean {
+    for (const entry of this.running.values()) {
+      if (typeof entry.onPromote === "function") return true;
+    }
+    return false;
+  }
+
+  promoteAllPromotable(): number {
+    let promoted = 0;
+    for (const [id, entry] of [...this.running.entries()]) {
+      if (typeof entry.onPromote !== "function") continue;
+      let ok = false;
+      try {
+        ok = entry.onPromote();
+      } catch (err) {
+        void err;
+      }
+      if (ok) {
+        entry.liveController = null;
+        this.running.delete(id);
+        promoted += 1;
+      }
+    }
+    if (promoted > 0) this.onChange?.();
+    return promoted;
+  }
+
   async steer(id: string, text: string): Promise<SubagentSteerResult> {
     const normalized = id.trim().replace(/^#/, "");
     const entry = this.running.get(normalized);
@@ -234,6 +283,7 @@ export class ForegroundSubagentTracker {
       usage: createEmptySubagentUsage(),
       steps: [],
       onStop: spec.onStop,
+      onPromote: spec.onPromote,
     };
     this.running.set(id, entry);
     this.onChange?.();
@@ -255,6 +305,17 @@ export class ForegroundSubagentTracker {
         entry.liveController = controller;
         this.onChange?.();
       },
+      getSnapshot: () => ({
+        turn: entry.turn,
+        maxTurns: entry.maxTurns,
+        toolCalls: entry.toolCalls,
+        detail: entry.detail,
+        usage: { ...entry.usage },
+        steps: entry.steps.map((s) => ({ ...s })),
+        ...(entry.preview ? { preview: entry.preview } : {}),
+        ...(entry.streamLines ? { streamLines: [...entry.streamLines] } : {}),
+        liveController: entry.liveController,
+      }),
       finish: (completedHistoryId) => {
         if (finished) return;
         finished = true;
