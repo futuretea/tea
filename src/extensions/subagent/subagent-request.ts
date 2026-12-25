@@ -7,11 +7,8 @@ import {
   resolveMountedAgents,
   resolveSubagentCatalogSkills,
 } from "../../core/agent-cards.js";
-import {
-  type SubagentCapability,
-  type TeaEffectiveConfig,
-  resolveTeaHome,
-} from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
+import type { SubagentCapability, TeaEffectiveConfig } from "../../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { isVirtualModelLike } from "../../core/config/routing/config.js";
 import type { WebModelLike, WebModelRegistryLike } from "../../core/config/web/auth.js";

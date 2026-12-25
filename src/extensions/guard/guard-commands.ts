@@ -1,5 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type TeaEffectiveConfig, resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers.js";
+import { resolveEffectiveConfig } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
+import type { TeaEffectiveConfig } from "../../core/config-schema.js";
 import { type BypassTriggerScope, type GateBypassManager, runGatesForTrigger } from "../../core/gate-engine.js";
 import {
   type PlanModeGuardState,

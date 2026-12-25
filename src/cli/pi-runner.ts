@@ -4,7 +4,8 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveEffectiveConfig, resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
+import { resolveEffectiveConfig, syncGlobalPiSettings } from "../core/config-layers.js";
+import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import {
   type BundledExtensionsConfig,
   TEA_RESUME_HINT_FILE_ENV,

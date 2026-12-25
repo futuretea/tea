@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import type { BundledExtensionsConfig, GateConfig, GateTrigger } from "./config-layers.js";
+import type { BundledExtensionsConfig, GateConfig, GateTrigger } from "./config-schema.js";
 import { resolveBundledToolCommandOverride, withBundledToolsPath } from "./config/bundled-tools.js";
 import {
   type ActiveBypassToken,

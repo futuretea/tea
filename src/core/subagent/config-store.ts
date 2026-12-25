@@ -1,10 +1,6 @@
 import { lstatSync, realpathSync, statSync } from "node:fs";
-import {
-  VALID_SUBAGENT_EFFORTS,
-  resolveLocalConfigPath,
-  resolveSharedConfigPath,
-  type SubagentEffort,
-} from "../config-layers.js";
+import { resolveLocalConfigPath, resolveSharedConfigPath } from "../config/paths/tea-paths.js";
+import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../config-schema.js";
 import { updateJsonObjectFileLocked } from "../fs-atomic.js";
 
 export type SubagentConfigTarget = "shared" | "local";

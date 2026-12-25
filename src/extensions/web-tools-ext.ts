@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { resolveLocalConfigPath, resolveTeaHome } from "../core/config-layers.js";
+import { resolveLocalConfigPath, resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import {
   type WebAvailabilityResult,

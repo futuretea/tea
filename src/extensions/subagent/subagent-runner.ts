@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { formatModelRef } from "../../core/agent-cards.js";
-import type { SubagentCapability } from "../../core/config-layers.js";
+import type { SubagentCapability } from "../../core/config-schema.js";
 import {
   type ParallelReadonlySubagentsResult,
   formatParallelSubagentOutput,

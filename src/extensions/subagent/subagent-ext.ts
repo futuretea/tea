@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { formatAgentCatalogSection } from "../../core/agent-cards.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { cleanupSpilledOutputs } from "../../core/guard/output-truncation.js";
 import type { ActiveSubagentWidgetEntry } from "../../core/subagent/parallel-render.js";
 import { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";

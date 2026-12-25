@@ -2,7 +2,8 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
+import { syncGlobalPiSettings } from "../core/config-layers.js";
+import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import { resolveEffectiveHomeDir } from "../core/config/user-agents.js";
 import { copyFileAtomicWithMode, createIfMissingAtomicWx } from "../core/fs-atomic.js";
 

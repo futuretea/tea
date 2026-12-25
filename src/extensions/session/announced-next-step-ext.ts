@@ -1,6 +1,6 @@
 import type { AgentBeforeSettleEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import {
   ANNOUNCED_NEXT_STEP_MESSAGE_TYPE,
   ANNOUNCED_NEXT_STEP_NUDGE,

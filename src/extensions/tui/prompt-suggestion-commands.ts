@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
-import { resolveLocalConfigPath, resolveTeaHome } from "../../core/config-layers.js";
+import { resolveLocalConfigPath, resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { persistPromptSuggestionConfig } from "../../core/config/prompt-suggestion-config.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";

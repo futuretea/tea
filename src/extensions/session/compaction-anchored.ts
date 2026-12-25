@@ -25,7 +25,7 @@ import {
   isVirtualModelLike,
   unwrapVirtualRouteTarget,
 } from "../../core/config/routing/config.js";
-import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import type { CompactionCacheConfig, TeaEffectiveConfig } from "../../core/config-schema.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";

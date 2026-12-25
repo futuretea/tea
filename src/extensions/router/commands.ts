@@ -1,5 +1,5 @@
 import { type ExtensionAPI, type ExtensionContext, VIRTUAL_MODEL_STATE_ENTRY } from "@earendil-works/pi-coding-agent";
-import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import {
   type RouteDefinitionConfig,
   type RoutePinMode,

@@ -1,7 +1,7 @@
 import { isAbsolute, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveMountedAgents } from "../../core/agent-cards.js";
-import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { expandMountPacks } from "../../core/mounts.js";
 import { discoverUnifiedSessionSkills } from "../../core/native-skills.js";

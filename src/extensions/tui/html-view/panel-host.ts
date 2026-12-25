@@ -9,7 +9,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { resolve } from "node:path";
 import type { ProtectedPathRule } from "../../../core/config-schema.js";
-import { resolveTeaHome } from "../../../core/config-layers.js";
+import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import {

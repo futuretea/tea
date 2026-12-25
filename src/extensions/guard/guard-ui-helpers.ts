@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { runGatesForTrigger } from "../../core/gate-engine.js";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";

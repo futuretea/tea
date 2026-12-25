@@ -1,0 +1,6 @@
+rule: "graph/forbid/no-config-layers-path-or-schema-import"
+fail_expect:
+  - file: "src/extensions/btw/bad-home.ts"
+    line: 1
+  - file: "src/cli/bad-schema.ts"
+    line: 1

@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type ResolvedAgentCards, formatModelRef } from "../../core/agent-cards.js";
-import type { SubagentEffort, TeaEffectiveConfig } from "../../core/config-layers.js";
+import type { SubagentEffort, TeaEffectiveConfig } from "../../core/config-schema.js";
 import { isVirtualModelLike } from "../../core/config/routing/config.js";
 import type { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
 import { type SubagentDashboardHitMap, renderSubagentDashboard } from "../../core/subagent/panel-render.js";

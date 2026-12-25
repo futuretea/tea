@@ -1,6 +1,6 @@
 import { lstatSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { type TuiMouseEventLike, isLeftClick, makeCachedLinesComponent } from "../../core/tui/action-hint.js";
 import { sanitizeCardText } from "../../core/guard/terminal-sanitize.js";

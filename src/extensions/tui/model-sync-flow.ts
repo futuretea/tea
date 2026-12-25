@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
-import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import {
   type SyncTemplateModel,
   type SyncedModelDefinition,

@@ -10,7 +10,7 @@ import {
   resolveRouteConsumerTierForSubagent,
   unwrapVirtualRouteTarget,
 } from "../../core/config/routing/config.js";
-import { resolveSharedConfigPath, resolveTeaHome } from "../../core/config-layers.js";
+import { resolveSharedConfigPath, resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import {
   type SubagentConfigTarget,
   type SubagentConfigUpdate,

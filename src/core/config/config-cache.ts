@@ -1,10 +1,7 @@
 import { statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import {
-  resolveEffectiveConfig,
-  resolveLocalConfigPath,
-  resolveSharedConfigPath,
-} from "../config-layers.js";
+import { resolveEffectiveConfig } from "../config-layers.js";
+import { resolveLocalConfigPath, resolveSharedConfigPath } from "./paths/tea-paths.js";
 import type { ConfigResolveResult } from "../config-schema.js";
 import { resolveEffectiveHomeDir, resolveUserAgentsDir } from "./user-agents.js";
 

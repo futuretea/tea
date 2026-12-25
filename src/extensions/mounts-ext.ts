@@ -1,5 +1,6 @@
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type SkillTierRule, resolveTeaHome } from "../core/config-layers.js";
+import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
+import type { SkillTierRule } from "../core/config-schema.js";
 import { isBundledPackPath } from "../core/config/bundled-packs.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";

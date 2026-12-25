@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { resolveTeaHome } from "../core/config-layers.js";
+import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import {
   type PackageManagerInvocation,
   type TeaInstallKind,

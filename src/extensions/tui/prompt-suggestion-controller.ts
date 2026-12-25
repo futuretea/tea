@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, renderFakeCursor, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
-import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { type RouteDefinitionConfig, isVirtualModelLike } from "../../core/config/routing/config.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";

@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
-import { resolveEffectiveConfig, resolveTeaHome } from "../core/config-layers.js";
+import { resolveEffectiveConfig } from "../core/config-layers.js";
+import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import {
   approveProjectTrust,

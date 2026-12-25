@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { resolveTeaHome } from "../../../core/config-layers.js";
+import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { hasUnsafeTerminalChars, sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import {
   type TuiMouseEventLike,

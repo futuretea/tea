@@ -1,10 +1,6 @@
 import { join } from "node:path";
 import { formatAgentProfileBadge } from "../core/agent-cards.js";
-import type {
-  BundledExtensionsConfig,
-  SubagentCapability,
-  SubagentEffort,
-} from "../core/config-layers.js";
+import type { BundledExtensionsConfig, SubagentCapability, SubagentEffort } from "../core/config-schema.js";
 import type { DoctorWebCheck } from "../core/config/web/auth.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import type { SkillBudgetReport } from "../core/mounts.js";

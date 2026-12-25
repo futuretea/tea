@@ -5,7 +5,7 @@ import {
   type SubagentModelRegistryLike,
   resolveSubagentModel,
 } from "../../core/agent-cards.js";
-import { type SubagentCapability, type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../../core/config-layers.js";
+import { type SubagentCapability, type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../../core/config-schema.js";
 import {
   type RouteDefinitionConfig,
   type RoutingModelRegistryLike,

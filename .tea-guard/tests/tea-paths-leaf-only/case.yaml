@@ -1,0 +1,4 @@
+rule: "graph/forbid/tea-paths-leaf-only"
+fail_expect:
+  - file: "src/core/config/paths/tea-paths.ts"
+    line: 1

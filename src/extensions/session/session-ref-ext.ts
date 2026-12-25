@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { extractSessionRefMentions } from "../../core/tui/session-ref/mention.js";
 import type { SessionRefPanelTab, SessionRefToggleEvent } from "../../core/tui/session-ref/panel-state.js";

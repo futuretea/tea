@@ -3,11 +3,8 @@ import { accessSync, constants as fsConstants, existsSync, statSync } from "node
 import { delimiter, join, resolve } from "node:path";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { resolveMountedAgents, resolveSubagentModel } from "../core/agent-cards.js";
-import {
-  resolveEffectiveConfig,
-  resolveTeaHome,
-  type SubagentsConfig,
-} from "../core/config-layers.js";
+import { resolveEffectiveConfig } from "../core/config-layers.js";
+import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import {
   resolveBundledToolBinary,
   resolveBundledToolCommandOverride,
@@ -27,7 +24,7 @@ import {
   type DoctorWebCheck,
   evaluateWebDoctorCheck,
 } from "../core/config/web/auth.js";
-import type { WebConfig } from "../core/config-schema.js";
+import type { SubagentsConfig, WebConfig } from "../core/config-schema.js";
 import { resolveGateExecutionCwd, verifyGateTrust } from "../core/gate-engine.js";
 import { resolveExternalMounts } from "../core/mounts.js";
 import { listTrustedProjects } from "../core/trust-ledger.js";

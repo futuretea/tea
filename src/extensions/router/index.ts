@@ -4,7 +4,7 @@ import type {
   ModelRoute,
   ModelRouteRequest,
 } from "@earendil-works/pi-coding-agent";
-import { resolveTeaHome } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import type { SubagentEffort } from "../../core/config-schema.js";
 import {
   type RouteDefinitionConfig,

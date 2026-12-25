@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   type ConfigResolveResult, DEFAULT_SKILL_BUDGET, type GateConfig, type GateTrigger,
@@ -12,6 +11,7 @@ import { applyBundledPacks, mergeBundledExtensions } from "./config/bundled-pack
 import { applyUserAgentsMount } from "./config/user-agents.js";
 import { mergeDisplayLayer } from "./config/display-config.js";
 import { mergeModelsConfig } from "./config/model-groups.js";
+import { resolveLocalConfigPath, resolveSharedConfigPath, resolveTeaHome } from "./config/paths/tea-paths.js";
 import { syncPiSettingsFile } from "./config/pi-settings-sync.js";
 import { mergePromptSuggestionConfig } from "./config/prompt-suggestion-config.js";
 import { createDefaultAdvisorConfig, mergeAdvisorConfig } from "./config/advisor/config.js";
@@ -20,6 +20,7 @@ import { createDefaultWebConfig, mergeWebConfig } from "./config/web/config.js";
 import { mergeSubagents } from "./config/subagent-config.js";
 
 export * from "./config-schema.js";
+export { resolveLocalConfigPath, resolveSharedConfigPath, resolveTeaHome };
 
 const NON_EXECUTABLE_PI_KEY_SET = new Set<string>(NON_EXECUTABLE_PI_KEYS);
 const PROJECT_ALLOWED_TOP_LEVEL_KEYS = new Set<string>(["gates", "protectedPaths"]);
@@ -61,20 +62,6 @@ function readOptionalJson(
     errors.push(msg);
     return null;
   }
-}
-
-export function resolveSharedConfigPath(teaHome: string, env: NodeJS.ProcessEnv = process.env): string {
-  return env.TEA_CONFIG?.trim() ? resolve(env.TEA_CONFIG.trim()) : join(teaHome, "tea.config.json");
-}
-
-export function resolveLocalConfigPath(teaHome: string): string {
-  return join(teaHome, "tea.local.json");
-}
-
-export function resolveTeaHome(env: NodeJS.ProcessEnv = process.env, homeDir = homedir()): string {
-  const override = env.TEA_HOME?.trim();
-  if (override) return resolve(override);
-  return join(homeDir, ".tea");
 }
 
 function normalizeTriggers(raw: unknown, fallback: GateTrigger[]): GateTrigger[] {

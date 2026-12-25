@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, MessageUpdateEvent, ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { resolveLocalConfigPath, resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
+import { syncGlobalPiSettings } from "../core/config-layers.js";
+import { resolveLocalConfigPath, resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { normalizeThinkingDisplayMode, normalizeToolDisplayMode, persistDisplayConfig } from "../core/config/display-config.js";
 import { isLeftClick, makeCachedLinesComponent, makeLinesComponent, type TuiMouseEventLike } from "../core/tui/action-hint.js";

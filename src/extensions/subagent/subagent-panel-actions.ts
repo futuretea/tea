@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type SubagentEffort, resolveTeaHome } from "../../core/config-layers.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
+import type { SubagentEffort } from "../../core/config-schema.js";
 import {
   type SubagentConfigTarget,
   persistSubagentConfigUpdate,

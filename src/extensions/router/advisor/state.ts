@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { resolveTeaHome } from "../../../core/config-layers.js";
+import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { type RouteDefinitionConfig, type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../../../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
 import type { AdvisorContextEntryLike, AdvisorSessionStateSnapshot } from "../../../core/config/advisor/context.js";

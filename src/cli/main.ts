@@ -67,7 +67,7 @@ async function resolvePiVersionForCli(cwd: string, env: NodeJS.ProcessEnv): Prom
   if (piExec.source === "bundled") {
     return readBundledPiVersion();
   }
-  const { resolveTeaHome } = await import("../core/config-layers.js");
+  const { resolveTeaHome } = await import("../core/config/paths/tea-paths.js");
   const teaHome = resolveTeaHome(env);
   const probe = spawnSync(piExec.command, [...piExec.prefixArgs, "--version"], {
     cwd,

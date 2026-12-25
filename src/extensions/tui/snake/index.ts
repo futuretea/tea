@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
-import { resolveTeaHome } from "../../../core/config-layers.js";
+import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { resolvePositiveTerminalRows } from "../../../core/tui/action-hint.js";
 import { type SnakeDirection, SnakeGameEngine } from "../../../core/tui/snake/engine.js";
 import { computeSnakeBoardSize, renderSnakePanel } from "../../../core/tui/snake/panel-render.js";

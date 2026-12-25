@@ -5,7 +5,7 @@ import { isInteractiveTuiMode } from "./session/branch-state.js";
 import { resolveMountedAgents } from "../core/agent-cards.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
-import { resolveTeaHome } from "../core/config-layers.js";
+import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import { makeCachedLinesComponent } from "../core/tui/action-hint.js";
 import { type FooterThemeAdapter, type FooterThemeColor, truncateAnsiToWidth } from "../core/tui/tui-primitives.js";
 

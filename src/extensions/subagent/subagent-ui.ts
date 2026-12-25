@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type SubagentCapability } from "../../core/config-layers.js";
+import type { SubagentCapability } from "../../core/config-schema.js";
 import {
   createEmptySubagentUsage,
   sanitizeSubagentDisplayText,

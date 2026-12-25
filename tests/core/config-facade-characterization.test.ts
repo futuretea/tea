@@ -1,9 +1,15 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
-import { resolveEffectiveConfig, resolveLocalConfigPath, resolveSharedConfigPath, resolveTeaHome } from "../../src/index.js";
+import {
+  VALID_SUBAGENT_EFFORTS,
+  resolveEffectiveConfig,
+  resolveLocalConfigPath,
+  resolveSharedConfigPath,
+  resolveTeaHome,
+} from "../../src/index.js";
 import {
   buildAdvisorSummarySystemPrompt,
   buildAdvisorSystemPrompt,
@@ -36,8 +42,15 @@ describe("S3 config public facade and advisor context/commands characterization"
     const env = { ...process.env, TEA_HOME: teaHome };
 
     expect(resolveTeaHome(env)).toBe(teaHome);
+    expect(resolveTeaHome({ TEA_HOME: " ./rel-tea-home " })).toBe(resolve("./rel-tea-home"));
+    expect(resolveTeaHome({ TEA_HOME: "   " }, "/tmp/custom-home")).toBe(join("/tmp/custom-home", ".tea"));
     expect(resolveSharedConfigPath(teaHome, env)).toBe(join(teaHome, "tea.config.json"));
+    expect(resolveSharedConfigPath(teaHome, { TEA_CONFIG: "   " })).toBe(join(teaHome, "tea.config.json"));
+    expect(resolveSharedConfigPath(teaHome, { TEA_CONFIG: " ./custom/tea.config.json " })).toBe(
+      resolve("./custom/tea.config.json"),
+    );
     expect(resolveLocalConfigPath(teaHome)).toBe(join(teaHome, "tea.local.json"));
+    expect(VALID_SUBAGENT_EFFORTS).toContain("medium");
 
     mkdirSync(join(repo, ".tea"), { recursive: true });
     writeFileSync(
