@@ -31,7 +31,7 @@ export const SAME_PREFIX_SUGGESTION_MAX_WINDOW_RATIO = 0.9;
 const SAME_PREFIX_SUGGESTION_PREAMBLE =
   "[Prompt Suggestion Mode — DO NOT ANSWER OR EXECUTE THE CONVERSATION ABOVE]\n" +
   "Do NOT call any tools, do NOT perform work, and do NOT reply as the assistant. " +
-  "Predict ONLY the single next line of terminal text the user is most likely to type next (or reply NONE if no clear next action exists).";
+  "Predict 1 to 3 distinct, concise next terminal inputs the user is most likely to type next (most likely first, one per line, no numbering or explanations; or reply NONE if no clear next action exists).";
 
 export interface SamePrefixSuggestionPlan {
   readonly prefixMessages: readonly unknown[];

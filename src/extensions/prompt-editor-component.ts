@@ -9,7 +9,8 @@ import { installModelCommandInterceptor } from "./tui/model-picker-host.js";
 import {
   type PromptSuggestionController,
   type PromptSuggestionEditorBridge,
-  formatGhostPlaceholderLine,
+  type PromptSuggestionPrefixMatch,
+  formatInlineGhostLine,
 } from "./tui/prompt-suggestion-controller.js";
 
 const MIN_GUTTER_RENDER_WIDTH = 8;
@@ -51,6 +52,7 @@ export class TeaPromptEditor extends CustomEditor {
   private inBracketedPaste = false;
   private lastEmptyEscAt = 0;
   private lastEmptyTabAt: number | null = null;
+  private acceptedSuggestionState: { readonly text: string; readonly index: number } | null = null;
   private outerWidth = 0;
   private lastHiddenTop = 0;
   private lastBottomBorder = "";
@@ -80,6 +82,7 @@ export class TeaPromptEditor extends CustomEditor {
   resetDoubleEscape(): void {
     this.lastEmptyEscAt = 0;
     this.lastEmptyTabAt = null;
+    this.acceptedSuggestionState = null;
     this.pasteBurst.reset();
   }
 
@@ -179,13 +182,75 @@ export class TeaPromptEditor extends CustomEditor {
     return false;
   }
 
-  private tryHandleEmptySuggestionKey(data: string, insidePaste: boolean): boolean {
-    if (insidePaste || this.getText().length > 0 || this.isShowingAutocomplete()) return false;
-    const suggestion = this.suggestionBridge?.getVisibleSuggestion();
-    if (!suggestion) return false;
+  private isSingleLineCursorAtEnd(text: string): boolean {
+    if (text.includes("\n") || text.includes("\t")) return false;
+    const { line, col } = this.getCursor();
+    return line === 0 && col === text.length;
+  }
+
+  private getSuggestionCandidates(): readonly string[] {
+    if (typeof this.suggestionBridge?.getVisibleSuggestions === "function") {
+      return this.suggestionBridge.getVisibleSuggestions();
+    }
+    const single = this.suggestionBridge?.getVisibleSuggestion();
+    return single ? [single] : [];
+  }
+
+  private resolvePrefixSuggestionMatch(text: string): PromptSuggestionPrefixMatch | undefined {
+    if (!this.isSingleLineCursorAtEnd(text)) return undefined;
+    if (typeof this.suggestionBridge?.matchPrefixSuggestion === "function") {
+      return this.suggestionBridge.matchPrefixSuggestion(text);
+    }
+    const single = this.suggestionBridge?.getVisibleSuggestion();
+    if (!single) return undefined;
+    if (text.length === 0) return { fullText: single, suffix: single, index: 0, total: 1 };
+    if (text.trim().length > 0 && single.length > text.length && single.startsWith(text)) {
+      return { fullText: single, suffix: single.slice(text.length), index: 0, total: 1 };
+    }
+    return undefined;
+  }
+
+  private syncAcceptedSuggestionState(text: string, candidates: readonly string[]): void {
+    if (!this.acceptedSuggestionState) return;
+    if (text !== this.acceptedSuggestionState.text || candidates.length <= 1) {
+      this.acceptedSuggestionState = null;
+    }
+  }
+
+  private tryHandleAcceptedCycleKey(data: string, text: string, candidates: readonly string[]): boolean {
+    this.syncAcceptedSuggestionState(text, candidates);
+    if (!this.acceptedSuggestionState || !this.isSingleLineCursorAtEnd(text)) return false;
+    if (this.matchesEditorAction(data, "tui.input.tab")) {
+      const nextIdx = (this.acceptedSuggestionState.index + 1) % candidates.length;
+      const nextText = candidates[nextIdx]!;
+      this.lastEmptyEscAt = 0;
+      this.lastEmptyTabAt = null;
+      this.setText(nextText);
+      this.acceptedSuggestionState = { text: nextText, index: nextIdx };
+      this.tui.requestRender();
+      return true;
+    }
     if (matchesKey(data, "escape")) {
       this.lastEmptyEscAt = 0;
       this.lastEmptyTabAt = null;
+      this.acceptedSuggestionState = null;
+      this.tui.requestRender();
+      return true;
+    }
+    return false;
+  }
+
+  private tryHandleSuggestionKey(data: string, insidePaste: boolean): boolean {
+    if (insidePaste || this.isShowingAutocomplete()) return false;
+    const text = this.getText();
+    const candidates = this.getSuggestionCandidates();
+    if (this.tryHandleAcceptedCycleKey(data, text, candidates)) return true;
+    const match = this.resolvePrefixSuggestionMatch(text);
+    if (!match) return false;
+    if (matchesKey(data, "escape")) {
+      this.lastEmptyEscAt = 0;
+      this.lastEmptyTabAt = null;
+      this.acceptedSuggestionState = null;
       this.suggestionBridge?.dismiss?.();
       this.tui.requestRender();
       return true;
@@ -193,7 +258,8 @@ export class TeaPromptEditor extends CustomEditor {
     if (this.matchesEditorAction(data, "tui.input.tab") || matchesKey(data, "right")) {
       this.lastEmptyEscAt = 0;
       this.lastEmptyTabAt = null;
-      this.setText(suggestion);
+      this.setText(match.fullText);
+      this.acceptedSuggestionState = match.total > 1 ? { text: match.fullText, index: match.index } : null;
       this.tui.requestRender();
       return true;
     }
@@ -263,11 +329,12 @@ export class TeaPromptEditor extends CustomEditor {
     if (!insidePaste && this.onModelCommand && this.matchesEditorAction(data, "app.model.select")) {
       if (this.onModelCommand()) return;
     }
-    if (this.tryHandleEmptySuggestionKey(data, insidePaste)) return;
+    if (this.tryHandleSuggestionKey(data, insidePaste)) return;
     if (this.tryHandleDoubleTabSuggest(data, insidePaste)) return;
     if (this.tryHandleDoubleEscapeRewind(data, insidePaste)) return;
     const beforeText = this.getText();
     super.handleInput(data);
+    this.syncAcceptedSuggestionState(this.getText(), this.getSuggestionCandidates());
     this.tryTriggerMidMessageSkillAutocomplete(beforeText, insidePaste);
     this.onDraftChange?.(this.getText());
   }
@@ -279,9 +346,32 @@ export class TeaPromptEditor extends CustomEditor {
     (this as unknown as { tryTriggerAutocomplete?: () => void }).tryTriggerAutocomplete?.();
   }
 
-  private resolveActiveGhostSuggestion(): string | undefined {
-    if (this.lastHiddenTop !== 0 || this.getText().length > 0 || this.isShowingAutocomplete()) return undefined;
-    return this.suggestionBridge?.getVisibleSuggestion() ?? this.suggestionBridge?.getLoadingPlaceholder?.();
+  private resolveInlineGhostOverlay(
+    renderedLineCount: number,
+    targetInnerWidth: number,
+  ): { readonly typed: string; readonly suffix: string; readonly badge?: string } | undefined {
+    if (this.lastHiddenTop !== 0 || this.isShowingAutocomplete() || renderedLineCount !== 3) return undefined;
+    const text = this.getText();
+    if (!this.isSingleLineCursorAtEnd(text)) return undefined;
+    const maxPad = Math.max(0, Math.floor((Math.max(1, targetInnerWidth) - 1) / 2));
+    const contentWidth = Math.max(1, targetInnerWidth - Math.min(Math.max(0, this.getPaddingX()), maxPad) * 2);
+    if (measureVisibleWidth(text) >= contentWidth) return undefined;
+
+    const candidates = this.getSuggestionCandidates();
+    this.syncAcceptedSuggestionState(text, candidates);
+    if (this.acceptedSuggestionState && candidates.length > 1) {
+      return { typed: text, suffix: "", badge: `  Tab ${candidates.length - 1} more` };
+    }
+    const match = this.resolvePrefixSuggestionMatch(text);
+    if (match) {
+      const badge = text.length === 0 && match.total > 1 ? ` · ${match.index + 1}/${match.total}` : undefined;
+      return { typed: text, suffix: match.suffix, ...(badge ? { badge } : {}) };
+    }
+    if (text.length === 0) {
+      const loading = this.suggestionBridge?.getLoadingPlaceholder?.();
+      if (loading) return { typed: "", suffix: loading };
+    }
+    return undefined;
   }
 
   override render(width: number): string[] {
@@ -291,8 +381,10 @@ export class TeaPromptEditor extends CustomEditor {
       if (gutterWidth === 0) {
         this.outerWidth = 0;
         const lines = super.render(width);
-        const ghost = this.resolveActiveGhostSuggestion();
-        if (ghost && lines.length >= 2) lines[1] = formatGhostPlaceholderLine(ghost, width, this.getPaddingX(), this.focused, this.getUiTheme());
+        const overlay = this.resolveInlineGhostOverlay(lines.length, width);
+        if (overlay && lines.length >= 2) {
+          lines[1] = formatInlineGhostLine({ ...overlay, innerWidth: width, paddingX: this.getPaddingX(), focused: this.focused, theme: this.getUiTheme() });
+        }
         return lines;
       }
       this.outerWidth = width;
@@ -304,11 +396,11 @@ export class TeaPromptEditor extends CustomEditor {
       const bottomIdx = this.isShowingAutocomplete() && this.lastBottomBorder ? lines.lastIndexOf(this.lastBottomBorder) : lines.length - 1;
       const promptPrefix = this.buildPromptPrefix(gutterWidth);
       const blankPrefix = " ".repeat(gutterWidth);
-      const ghost = this.resolveActiveGhostSuggestion();
+      const overlay = this.resolveInlineGhostOverlay(lines.length, innerWidth);
       return lines.map((line, idx) => {
         if (idx === 0 || idx === bottomIdx) return line;
         if (idx === 1 && this.lastHiddenTop === 0) {
-          return `${promptPrefix}${ghost ? formatGhostPlaceholderLine(ghost, innerWidth, this.getPaddingX(), this.focused, this.getUiTheme()) : line}`;
+          return `${promptPrefix}${overlay ? formatInlineGhostLine({ ...overlay, innerWidth, paddingX: this.getPaddingX(), focused: this.focused, theme: this.getUiTheme() }) : line}`;
         }
         return `${blankPrefix}${line}`;
       });

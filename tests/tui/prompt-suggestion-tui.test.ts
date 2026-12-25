@@ -919,6 +919,109 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     expect(mock.notifications.at(-1)?.level).toBe("warning");
     expect(mock.notifications.at(-1)?.message).toContain("promptSuggestion.model");
   });
+
+  it("supports prefix-preserving inline ghost text, 1..3 multi-candidate Tab cycling, zero-cost /reload & session_tree restore, and Mode A cache-miss bypass", async () => {
+    const teaHome = makeTempDir("tea-sug-v2-home-");
+    const cwd = makeTempDir("tea-sug-v2-cwd-");
+    const env = { TEA_HOME: teaHome };
+    const entries = [
+      { type: "message", id: "u1", message: { role: "user", content: "Fix auth validation" } },
+      { type: "message", id: "a1", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Fixed auth validation." }] } },
+    ];
+
+    const streamSpy = vi.fn(() => ({
+      result: async () => ({
+        role: "assistant",
+        stopReason: "stop",
+        content: [{ type: "text", text: "运行 pnpm test\n提交这次改动\n继续排查边界用例" }],
+        usage: { input: 50, output: 18, totalTokens: 68, cost: { total: 0.0003 } },
+      }),
+    }));
+
+    const mock = makeMockCtx({ cwd, entries, streamSimple: streamSpy });
+    const harness = createExtensionHarness(env, () => mock.advanceLeafId());
+    harness.emit("session_start", {}, mock.ctx);
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Fix auth validation" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+
+    const editor = mock.getEditor()!;
+
+    // 1. Empty editor shows candidate #1 with multi-candidate badge (· 1/3) and zero wrapping at cols 60 & 120
+    for (const cols of [60, 120]) {
+      const rendered = await renderInVirtualTerminal(
+        editor.render(cols).map((line) => line.replace(/\x1b_[^\x07]*\x07/g, "")),
+        { cols },
+      );
+      expect(rendered.wrappedRows).toEqual([]);
+      expect(rendered.rows[1]).toContain("运行 pnpm test");
+      if (cols === 120) expect(rendered.rows[1]).toContain("· 1/3");
+    }
+
+    // 2. Typing prefix of candidate #2 ("提交") switches live ghost to candidate #2's suffix ("这次改动")
+    editor.setText("提交");
+    for (const cols of [60, 120]) {
+      const rendered = await renderInVirtualTerminal(
+        editor.render(cols).map((line) => line.replace(/\x1b_[^\x07]*\x07/g, "")),
+        { cols },
+      );
+      expect(rendered.wrappedRows).toEqual([]);
+      expect(rendered.rows[1]).toContain("提交这次改动");
+    }
+    editor.handleInput("\t");
+    expect(editor.getText()).toBe("提交这次改动");
+
+    // 3. Just-accepted multi-candidate shows "Tab 2 more" and re-pressing Tab cycles #2 -> #3 -> #1 -> #2
+    expect(stripTerminalSequences(editor.render(100)[1] ?? "")).toContain("Tab 2 more");
+    editor.handleInput("\t");
+    expect(editor.getText()).toBe("继续排查边界用例");
+    editor.handleInput("\t");
+    expect(editor.getText()).toBe("运行 pnpm test");
+    editor.handleInput("\t");
+    expect(editor.getText()).toBe("提交这次改动");
+
+    // 4. Editing the accepted draft exits cycling immediately
+    editor.handleInput("!");
+    expect(editor.getText()).toBe("提交这次改动!");
+    expect(stripTerminalSequences(editor.render(100)[1] ?? "")).not.toContain("Tab 2 more");
+
+    // 5. Clearing back to "" restores ghost; Esc while typing a matching prefix dismisses ghost without erasing typed text
+    editor.setText("");
+    expect(stripTerminalSequences(editor.render(100)[1] ?? "")).toContain("运行 pnpm test");
+
+    // 6. /reload (new extension instance on same teaHome+cwd+sessionId+anchor) restores cached suggestions at ZERO LLM cost
+    const reloadMock = makeMockCtx({ cwd, entries, streamSimple: streamSpy });
+    const reloadHarness = createExtensionHarness(env);
+    reloadHarness.emit("session_start", {}, reloadMock.ctx);
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    const reloadedEditor = reloadMock.getEditor()!;
+    expect(stripTerminalSequences(reloadedEditor.render(100)[1] ?? "")).toContain("运行 pnpm test");
+
+    // 6b. Turning /suggestions off prevents /reload and session_tree from auto-resurrecting cached suggestions
+    await reloadHarness.runCommand("suggestions", "off", reloadMock.ctx);
+    const offReloadMock = makeMockCtx({ cwd, entries, streamSimple: streamSpy });
+    const offReloadHarness = createExtensionHarness(env);
+    offReloadHarness.emit("session_start", {}, offReloadMock.ctx);
+    const offEditor = offReloadMock.getEditor()!;
+    expect(stripTerminalSequences(offEditor.render(100)[1] ?? "")).not.toContain("运行 pnpm test");
+    offReloadHarness.emit("session_tree", {}, offReloadMock.ctx);
+    expect(stripTerminalSequences(offEditor.render(100)[1] ?? "")).not.toContain("运行 pnpm test");
+    await reloadHarness.runCommand("suggestions", "on", reloadMock.ctx);
+    reloadHarness.emit("session_tree", {}, reloadMock.ctx);
+    expect(stripTerminalSequences(reloadedEditor.render(100)[1] ?? "")).toContain("运行 pnpm test");
+
+    // 7. Typing matching prefix then pressing Esc dismisses ghost while keeping typed text AND retires cache
+    reloadedEditor.setText("运行");
+    reloadedEditor.handleInput("\x1b");
+    expect(reloadedEditor.getText()).toBe("运行");
+    expect(stripTerminalSequences(reloadedEditor.render(100)[1] ?? "")).not.toContain("pnpm test");
+
+    // Subsequent session_tree revisit on retired anchor does NOT resurrect dismissed suggestions
+    reloadHarness.emit("session_tree", {}, reloadMock.ctx);
+    reloadedEditor.setText("");
+    expect(stripTerminalSequences(reloadedEditor.render(100)[1] ?? "")).not.toContain("运行 pnpm test");
+  });
 });
 
 describe("Subdomain 5 extension lifecycles and terminal sanitization", () => {

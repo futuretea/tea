@@ -67,7 +67,7 @@ describe("prompt-cache optimizations", () => {
       signal: controller.signal,
       cacheRetention: "none",
       disableContinuation: true,
-      maxTokens: 128,
+      maxTokens: 220,
     });
 
     const built = buildRecentConversationPromptFromEntries(

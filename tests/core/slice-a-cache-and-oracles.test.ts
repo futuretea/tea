@@ -291,6 +291,128 @@ describe("Slice A: WireSnapshotHub + Same-Prefix Prompt Suggestions", () => {
     expect(controller.getVisibleSuggestion()).toBeUndefined();
   });
 
+  it("bypasses Mode A directly to Mode B after 2 consecutive large uncached (cacheRead === 0) responses", async () => {
+    const cwd = makeTempDir("tea-slice-a-bypass-");
+    const env = { ...process.env, TEA_HOME: makeTempDir("tea-slice-a-bypass-home-") };
+    const { pi, emit } = createFakeExtensionPi();
+    const hub = registerWireSnapshotHub(pi);
+    const model = { provider: "openai", id: "gpt-4o", contextWindow: 128_000, reasoning: false };
+
+    const largeSystem = "S".repeat(20_000); // > 4,000 estimated tokens
+    const baseMessages = [
+      { role: "system", content: largeSystem, timestamp: 0 },
+      { role: "user", content: "Check auth tests", timestamp: 100 },
+    ];
+    const assistantMsg = {
+      role: "assistant",
+      content: [{ type: "text", text: "Tests passed." }],
+      stopReason: "stop",
+      timestamp: 200,
+    };
+
+    let modeACalls = 0;
+    let modeBCalls = 0;
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      model,
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+      sessionManager: {
+        getSessionId: () => "sess-bypass",
+        getLeafId: () => "leaf-b",
+        buildContextEntries: () => [
+          { type: "message", id: "m1", message: baseMessages[1] },
+          { type: "message", id: "m2", message: assistantMsg },
+        ],
+      },
+      modelRegistry: {
+        getAll: () => [model],
+        hasConfiguredAuth: () => true,
+        streamSimple: (_m: unknown, _context: unknown, options: Record<string, unknown>) => {
+          if (options.cacheRetention === "none") {
+            modeBCalls += 1;
+            return {
+              result: async () => ({
+                role: "assistant",
+                content: [{ type: "text", text: "Commit the fix" }],
+                stopReason: "stop",
+                usage: { input: 300, output: 5, cacheRead: 0 },
+              }),
+            };
+          }
+          modeACalls += 1;
+          return {
+            result: async () => ({
+              role: "assistant",
+              content: [{ type: "text", text: "Run pnpm lint" }],
+              stopReason: "stop",
+              usage: { input: 6_000, output: 5, cacheRead: 0 },
+            }),
+          };
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    emit("context_with_system", { messages: baseMessages }, ctx);
+    emit("turn_end", { message: assistantMsg, toolResults: [] }, ctx);
+
+    const controller = new PromptSuggestionController(pi, env, () => {}, () => true, () => true, hub);
+    for (let turn = 1; turn <= 3; turn += 1) {
+      controller.onBeforeAgentStart({ messageType: "user", prompt: `Turn ${turn}` });
+      controller.onAgentSettled({ aborted: false }, ctx);
+      await new Promise((r) => setTimeout(r, 35));
+    }
+
+    // Turns 1 & 2 hit Mode A with cacheRead=0 -> Turn 3 bypasses straight to Mode B!
+    expect(modeACalls).toBe(2);
+    expect(modeBCalls).toBe(1);
+    expect(controller.getVisibleSuggestion()).toBe("Commit the fix");
+
+    // Starting a new session (onSessionStart) resets Mode A cache-miss bypass:
+    controller.onSessionStart(ctx);
+    controller.onBeforeAgentStart({ messageType: "user", prompt: "Fresh session turn" });
+    controller.onAgentSettled({ aborted: false }, ctx);
+    await new Promise((r) => setTimeout(r, 35));
+    expect(modeACalls).toBe(3);
+
+    // Mode A returning a fenced code block falls back cleanly to Mode B:
+    const fbCwd = makeTempDir("tea-slice-a-fence-");
+    const fbEnv = { ...process.env, TEA_HOME: makeTempDir("tea-slice-a-fence-home-") };
+    let fenceModeA = 0;
+    let fenceModeB = 0;
+    const fenceCtx = {
+      ...ctx,
+      cwd: fbCwd,
+      modelRegistry: {
+        getAll: () => [model],
+        hasConfiguredAuth: () => true,
+        streamSimple: (_m: unknown, _context: unknown, options: Record<string, unknown>) => {
+          if (options.cacheRetention === "none") {
+            fenceModeB += 1;
+            return { result: async () => ({ role: "assistant", content: [{ type: "text", text: "Run pnpm test" }], stopReason: "stop" }) };
+          }
+          fenceModeA += 1;
+          return {
+            result: async () => ({
+              role: "assistant",
+              content: [{ type: "text", text: "Here is the patch:\n```ts\nexport const ok = true;\n```" }],
+              stopReason: "stop",
+            }),
+          };
+        },
+      },
+    } as unknown as ExtensionContext;
+    const fenceController = new PromptSuggestionController(pi, fbEnv, () => {}, () => true, () => true, hub);
+    fenceController.onBeforeAgentStart({ messageType: "user", prompt: "Fix bug" });
+    fenceController.onAgentSettled({ aborted: false }, fenceCtx);
+    await new Promise((r) => setTimeout(r, 35));
+    expect(fenceModeA).toBe(1);
+    expect(fenceModeB).toBe(1);
+    expect(fenceController.getVisibleSuggestion()).toBe("Run pnpm test");
+  });
+
   it("preserves thinkingLevel for reasoning models in Mode A stream options and rejects stale/unclosed snapshots", () => {
     const opts = buildSamePrefixSuggestionStreamOptions(
       { reasoning: true },

@@ -12,13 +12,23 @@ import {
   type PromptSuggestionEntryLike,
   buildPromptSuggestionStreamOptions,
   buildRecentConversationPromptFromEntries,
+  cleanSuggestionLine,
   extractLastTurnActionFootprint,
   hasStoppedFinalAssistant,
   rankSkillsForSuggestion,
   resolvePromptSuggestionModel,
   sanitizeSuggestionText,
   validatePromptSuggestion,
+  validatePromptSuggestions,
 } from "../../src/core/suggestion/prompt-suggestion.js";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import {
+  ModeACacheMissTracker,
+  PromptSuggestionResultCache,
+  formatInlineGhostLine,
+  matchPrefixSuggestionInList,
+  resolveConversationAnchor,
+} from "../../src/core/suggestion/suggestion-runtime.js";
 
 const tempDirs: string[] = [];
 
@@ -491,5 +501,158 @@ describe("prompt suggestion context builder and validator", () => {
     expect(built.prompt).not.toContain("ghp_1234567890");
     expect(built.prompt).not.toContain("sk-proj-abcdefgh");
     expect(built.prompt).toContain("[REDACTED");
+  });
+
+  it("cleans stray formatting safely, validates 1..3 multi-alternative suggestions, and tracks conversation anchor, LRU cache, and Mode A misses", () => {
+    // CleanReply strips bullets, numbers, bold, quotes, and sentence-final periods while keeping git add . / ellipsis / multi-backticks
+    expect(cleanSuggestionLine("1. **Run pnpm test.**")).toBe("Run pnpm test");
+    expect(cleanSuggestionLine("- “提交这次改动。”")).toBe("提交这次改动");
+    expect(cleanSuggestionLine("git add .")).toBe("git add .");
+    expect(cleanSuggestionLine("Keep debugging...")).toBe("Keep debugging...");
+    expect(cleanSuggestionLine("`pnpm test` and `pnpm build`")).toBe("`pnpm test` and `pnpm build`");
+
+    // Multi-candidate parser: drops colon preamble, strips list markers, deduplicates, filters fillers & disallowed commands, caps at 3
+    const parsed = validatePromptSuggestions(
+      {
+        role: "assistant",
+        stopReason: "stop",
+        content: [
+          {
+            type: "text",
+            text: [
+              "Next steps:",
+              "1. Run pnpm test.",
+              "- run pnpm test",
+              "2. thanks",
+              "3. /clear",
+              "4. **Commit the fix**",
+              "5. /plan approve",
+              "6. Extra fourth candidate",
+            ].join("\n"),
+          },
+        ],
+      },
+      "update auth",
+      { allowedCommands: new Set(["plan"]) },
+    );
+    expect(parsed).toEqual({ ok: true, texts: ["Run pnpm test", "Commit the fix", "/plan approve"] });
+
+    // First-line abstention aborts ALL candidates cleanly
+    expect(
+      validatePromptSuggestions(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "NO_PREDICTION\nRun pnpm test" }] },
+        "hi",
+      ),
+    ).toEqual({ ok: false, abstained: true });
+
+    // Rejects fenced code blocks, assistant-voice prose, and runaway multi-line replies so Mode A falls back cleanly to Mode B
+    expect(
+      validatePromptSuggestions(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "```ts\nconst x = 1;\n```" }] },
+        "fix auth",
+      ),
+    ).toEqual({ ok: false, abstained: false });
+    expect(
+      validatePromptSuggestions(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Sure, here is the fix:\nLet me update src/auth.ts" }] },
+        "fix auth",
+      ),
+    ).toEqual({ ok: false, abstained: false });
+    expect(
+      validatePromptSuggestions(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "I've reviewed the diff and looks solid" }] },
+        "fix auth",
+      ),
+    ).toEqual({ ok: false, abstained: false });
+    expect(
+      validatePromptSuggestions(
+        {
+          role: "assistant",
+          stopReason: "stop",
+          content: [{ type: "text", text: "a\nb\nc\nd\ne\nf\ng\nh\ni" }],
+        },
+        "fix auth",
+      ),
+    ).toEqual({ ok: false, abstained: false });
+    expect(
+      validatePromptSuggestions(
+        {
+          role: "assistant",
+          stopReason: "stop",
+          content: [
+            {
+              type: "text",
+              text: `${"x".repeat(130)}\nRun pnpm test`,
+            },
+          ],
+        },
+        "fix auth",
+      ),
+    ).toEqual({ ok: false, abstained: false });
+
+    // formatInlineGhostLine: never leaks raw "[0m" SGR fragments or overflows width at available === 1 or typedWidth >= contentWidth
+    const theme = { fg: (_c: string, t: string) => `\x1b[2m${t}\x1b[0m` };
+    for (const sample of [
+      { typed: "abcdefghi", suffix: "jklmnop", innerWidth: 10 }, // available === 1 (ASCII)
+      { typed: "abcdefghi", suffix: "测试文本", innerWidth: 10 }, // available === 1 (CJK)
+      { typed: "abcde", suffix: "fghijklmnop", innerWidth: 10 }, // available === 5
+      { typed: "abcdefghijkl", suffix: "more", innerWidth: 10 }, // typedWidth > contentWidth
+    ]) {
+      const line = formatInlineGhostLine({ ...sample, paddingX: 0, focused: true, theme });
+      const plain = stripTerminalSequences(line);
+      expect(plain).not.toContain("[0m");
+      expect(visibleWidth(plain)).toBeLessThanOrEqual(sample.innerWidth);
+    }
+
+    // Prefix matching disambiguates multi-candidates by typed prefix
+    expect(matchPrefixSuggestionInList(["Run pnpm test", "Commit the fix"], "")).toEqual({
+      fullText: "Run pnpm test",
+      suffix: "Run pnpm test",
+      index: 0,
+      total: 2,
+    });
+    expect(matchPrefixSuggestionInList(["Run pnpm test", "Commit the fix"], "Com")).toEqual({
+      fullText: "Commit the fix",
+      suffix: "mit the fix",
+      index: 1,
+      total: 2,
+    });
+    expect(matchPrefixSuggestionInList(["Run pnpm test", "Commit the fix"], "Commit the fix")).toBeUndefined();
+    expect(matchPrefixSuggestionInList(["Run pnpm test", "Commit the fix"], "   ")).toBeUndefined();
+
+    // Conversation anchor ignores trailing custom/usage entries and updates on new conversational turns
+    const baseEntries = [
+      { type: "message", id: "u1", message: { role: "user", content: "Fix bug" } },
+      { type: "message", id: "a1", message: { role: "assistant", content: "Fixed." } },
+    ];
+    const withCustom = [...baseEntries, { type: "custom", customType: "tea-usage", data: { tokens: 100 } }];
+    expect(resolveConversationAnchor(baseEntries, "leaf-1")).toBe(resolveConversationAnchor(withCustom, "leaf-2"));
+    const nextTurn = [...withCustom, { type: "message", id: "u2", message: { role: "user", content: "Test it" } }];
+    expect(resolveConversationAnchor(nextTurn, "leaf-3")).not.toBe(resolveConversationAnchor(baseEntries, "leaf-1"));
+
+    // PromptSuggestionResultCache: TTL expiry, LRU eviction, and answered-text retirement
+    const cache = new PromptSuggestionResultCache({ ttlMs: 1_000, maxEntries: 2 });
+    cache.set("scope-1", "s1", "a1", ["Run tests"], 100);
+    cache.set("scope-1", "s1", "a2", ["Commit"], 200);
+    expect(cache.get("scope-1", "s1", "a1", 500)).toEqual(["Run tests"]); // refreshes a1
+    cache.set("scope-1", "s1", "a3", ["Build"], 600); // evicts oldest (a2)
+    expect(cache.get("scope-1", "s1", "a2", 700)).toBeUndefined();
+    expect(cache.get("scope-1", "s1", "a1", 700)).toEqual(["Run tests"]);
+    expect(cache.get("scope-1", "s1", "a1", 1_200)).toBeUndefined(); // expired (> 1000ms)
+    cache.retire("scope-1", "s1", "a3");
+    expect(cache.get("scope-1", "s1", "a3", 700)).toBeUndefined();
+
+    // ModeACacheMissTracker: ignores small prefixes, trips after 2 misses >= 4k, resets on cacheRead > 0
+    const tracker = new ModeACacheMissTracker();
+    tracker.record("m/1", { input: 2_000, cacheRead: 0 }, 2_000);
+    tracker.record("m/1", { input: 2_000, cacheRead: 0 }, 2_000);
+    expect(tracker.isBypassed("m/1")).toBe(false);
+    tracker.record("m/1", { input: 6_000, cacheRead: 0 }, 6_000);
+    expect(tracker.isBypassed("m/1")).toBe(false);
+    tracker.record("m/1", { input: 6_000, cacheRead: 4_000 }, 6_000); // cache hit resets streak
+    tracker.record("m/1", { input: 6_000, cacheRead: 0 }, 6_000);
+    expect(tracker.isBypassed("m/1")).toBe(false);
+    tracker.record("m/1", { input: 6_000, cacheRead: 0 }, 6_000);
+    expect(tracker.isBypassed("m/1")).toBe(true);
   });
 });
