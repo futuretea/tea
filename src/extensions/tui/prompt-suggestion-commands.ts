@@ -162,18 +162,19 @@ function formatSuggestionStatus(
     : ctx.model
       ? `current session model (${ctx.model.provider}/${ctx.model.id})`
       : "current session model";
-  if (cfg.enabled && lastModelError) {
+  if (lastModelError) {
     const safeError = sanitizeTerminalInlineText(redactHighConfidenceSecrets(lastModelError).text);
+    const modeLabel = cfg.enabled ? "on" : "auto off (Tab×2 manual)";
     return {
       level: "warning",
-      message: `Next-message suggestions: on · model: ${modelLabel} · skipped: ${safeError}`,
+      message: `Next-message suggestions: ${modeLabel} · model: ${modelLabel} · skipped: ${safeError}`,
     };
   }
   return {
     level: "info",
     message: cfg.enabled
-      ? `Next-message suggestions: on · model: ${modelLabel} · Tab/→ accepts · /suggestions off to disable`
-      : `Next-message suggestions: off · model: ${modelLabel} · /suggestions on to enable`,
+      ? `Next-message suggestions: on · model: ${modelLabel} · Tab/→ accepts · Tab×2 triggers manually · /suggestions off to disable auto`
+      : `Next-message suggestions: auto off (Tab×2 still triggers manually) · model: ${modelLabel} · /suggestions on to enable auto`,
   };
 }
 
@@ -273,7 +274,7 @@ export function registerSuggestionsCommand(
       ctx.ui.notify(
         enabled
           ? `Next-message suggestions enabled (saved to ${basename(saved.configPath)}).`
-          : `Next-message suggestions disabled (saved to ${basename(saved.configPath)}).`,
+          : `Auto next-message suggestions disabled (double-Tab on empty input still triggers manually; saved to ${basename(saved.configPath)}).`,
         "info",
       );
     },

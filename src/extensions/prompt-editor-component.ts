@@ -15,6 +15,7 @@ import {
 const MIN_GUTTER_RENDER_WIDTH = 8;
 const MIN_BORDER_INSET_WIDTH = 6;
 const DOUBLE_ESC_REWIND_WINDOW_MS = 500;
+const DOUBLE_TAB_SUGGEST_WINDOW_MS = 500;
 
 export interface PromptUiTheme {
   fg(color: string, text: string): string;
@@ -49,6 +50,7 @@ export class TeaPromptEditor extends CustomEditor {
   private readonly pasteBurst: PasteBurstDetector;
   private inBracketedPaste = false;
   private lastEmptyEscAt = 0;
+  private lastEmptyTabAt: number | null = null;
   private outerWidth = 0;
   private lastHiddenTop = 0;
   private lastBottomBorder = "";
@@ -77,6 +79,7 @@ export class TeaPromptEditor extends CustomEditor {
 
   resetDoubleEscape(): void {
     this.lastEmptyEscAt = 0;
+    this.lastEmptyTabAt = null;
     this.pasteBurst.reset();
   }
 
@@ -182,16 +185,62 @@ export class TeaPromptEditor extends CustomEditor {
     if (!suggestion) return false;
     if (matchesKey(data, "escape")) {
       this.lastEmptyEscAt = 0;
+      this.lastEmptyTabAt = null;
       this.suggestionBridge?.dismiss?.();
       this.tui.requestRender();
       return true;
     }
     if (this.matchesEditorAction(data, "tui.input.tab") || matchesKey(data, "right")) {
+      this.lastEmptyEscAt = 0;
+      this.lastEmptyTabAt = null;
       this.setText(suggestion);
       this.tui.requestRender();
       return true;
     }
     return false;
+  }
+
+  private tryHandleDoubleTabSuggest(data: string, insidePaste: boolean): boolean {
+    if (
+      insidePaste ||
+      !this.isIdleForRewind() ||
+      this.getText().length > 0 ||
+      this.isShowingAutocomplete() ||
+      typeof this.suggestionBridge?.triggerManual !== "function"
+    ) {
+      this.lastEmptyTabAt = null;
+      return false;
+    }
+    if (this.suggestionBridge.getLoadingPlaceholder?.()) {
+      if (matchesKey(data, "escape")) {
+        this.lastEmptyEscAt = 0;
+        this.lastEmptyTabAt = null;
+        this.suggestionBridge.dismiss?.();
+        this.tui.requestRender();
+        return true;
+      }
+      if (this.matchesEditorAction(data, "tui.input.tab")) {
+        this.lastEmptyEscAt = 0;
+        this.lastEmptyTabAt = null;
+        return true;
+      }
+      this.lastEmptyTabAt = null;
+      return false;
+    }
+    if (!this.matchesEditorAction(data, "tui.input.tab")) {
+      this.lastEmptyTabAt = null;
+      return false;
+    }
+    this.lastEmptyEscAt = 0;
+    const now = this.now();
+    if (this.lastEmptyTabAt !== null && now - this.lastEmptyTabAt < DOUBLE_TAB_SUGGEST_WINDOW_MS) {
+      this.lastEmptyTabAt = null;
+      this.suggestionBridge.triggerManual();
+      this.tui.requestRender();
+      return true;
+    }
+    this.lastEmptyTabAt = now;
+    return true;
   }
 
   override handleInput(rawData: string): void {
@@ -215,6 +264,7 @@ export class TeaPromptEditor extends CustomEditor {
       if (this.onModelCommand()) return;
     }
     if (this.tryHandleEmptySuggestionKey(data, insidePaste)) return;
+    if (this.tryHandleDoubleTabSuggest(data, insidePaste)) return;
     if (this.tryHandleDoubleEscapeRewind(data, insidePaste)) return;
     const beforeText = this.getText();
     super.handleInput(data);
@@ -231,7 +281,7 @@ export class TeaPromptEditor extends CustomEditor {
 
   private resolveActiveGhostSuggestion(): string | undefined {
     if (this.lastHiddenTop !== 0 || this.getText().length > 0 || this.isShowingAutocomplete()) return undefined;
-    return this.suggestionBridge?.getVisibleSuggestion();
+    return this.suggestionBridge?.getVisibleSuggestion() ?? this.suggestionBridge?.getLoadingPlaceholder?.();
   }
 
   override render(width: number): string[] {

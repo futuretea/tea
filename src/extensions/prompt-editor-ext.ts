@@ -137,12 +137,12 @@ export function registerPromptEditorExtension(
   );
   registerSuggestionsCommand(pi, suggestions, env);
   pi.on("session_start", (_event, ctx) => {
-    activeCtx = ctx; isWorking = false; bashStartEntryCount = null; suggestions.onSessionStart();
+    activeCtx = ctx; isWorking = false; bashStartEntryCount = null; suggestions.onSessionStart(ctx);
     attachSkillAutocompleteProvider(pi, ctx);
     const modelHook = onModelCommand ? (query?: string) => (activeCtx ? onModelCommand(activeCtx, query) : false) : undefined;
     if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; }, modelHook)) hints.mount(ctx);
   });
-  pi.on("session_tree", () => { bashStartEntryCount = null; activeEditor?.resetDoubleEscape(); suggestions.onSessionTree(); });
+  pi.on("session_tree", (_event, ctx) => { activeCtx = ctx; bashStartEntryCount = null; activeEditor?.resetDoubleEscape(); suggestions.onSessionTree(ctx); });
   pi.on("user_bash", (_event, ctx) => {
     activeCtx = ctx; bashStartEntryCount = ctx.sessionManager?.getEntries?.().length ?? 0; activeEditor?.resetDoubleEscape();
   });
@@ -152,7 +152,7 @@ export function registerPromptEditorExtension(
   pi.on("before_agent_start", (event) => { bashStartEntryCount = null; suggestions.onBeforeAgentStart(event as { messageType?: string; prompt?: string }); });
   pi.on("agent_start", () => { isWorking = true; activeEditor?.resetDoubleEscape(); hints.setWorking(true); suggestions.onAgentStart(); });
   pi.on("agent_end", () => { isWorking = false; hints.setWorking(false); suggestions.onAgentEnd(); });
-  pi.on("agent_settled", (event, ctx) => suggestions.onAgentSettled(event, ctx));
+  pi.on("agent_settled", (event, ctx) => { activeCtx = ctx; suggestions.onAgentSettled(event, ctx); });
   pi.on("session_shutdown", (_event, ctx) => {
     activeCtx = undefined; isWorking = false; bashStartEntryCount = null; activeEditor = undefined;
     suggestions.onSessionShutdown(); hints.dispose(ctx);

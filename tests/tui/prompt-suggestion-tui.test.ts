@@ -756,6 +756,169 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     expect(mock.notifications.at(-1)?.message).toContain("current session model");
     expect(mock.notifications.at(-1)?.message).not.toContain("missing-layer2-model");
   });
+
+  it("triggers prompt suggestions on idle empty-editor double-Tab (including when /suggestions off), shows Suggesting… placeholder, and respects Esc/typing/timing/non-empty guards", async () => {
+    vi.useFakeTimers();
+    const teaHome = makeTempDir("tea-sug-dtab-home-");
+    const cwd = makeTempDir("tea-sug-dtab-cwd-");
+    const env = { TEA_HOME: teaHome };
+    let resolveManual!: (val: unknown) => void;
+    let activeSignal: AbortSignal | undefined;
+    let replyText = "Run pnpm test";
+    let deferStream = true;
+
+    const streamSpy = vi.fn((_m: unknown, _ctx: unknown, opts: { signal?: AbortSignal }) => {
+      activeSignal = opts.signal;
+      if (deferStream) {
+        return { result: () => new Promise((resolve) => { resolveManual = resolve; }) };
+      }
+      return {
+        result: async () => ({
+          role: "assistant",
+          stopReason: "stop",
+          content: [{ type: "text", text: replyText }],
+          usage: { input: 30, output: 6, totalTokens: 36, cost: { total: 0.0002 } },
+        }),
+      };
+    });
+
+    const mock = makeMockCtx({ cwd, streamSimple: streamSpy });
+    const harness = createExtensionHarness(env, () => mock.advanceLeafId());
+    harness.emit("session_start", {}, mock.ctx);
+    const editor = mock.getEditor()!;
+    const onSubmit = vi.fn();
+    editor.onSubmit = onSubmit;
+
+    // 1. Turn off auto suggestions: agent_settled skips auto call, /suggestions status notes Tab×2 manual trigger
+    await harness.runCommand("suggestions", "off", mock.ctx);
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).not.toHaveBeenCalled();
+
+    await harness.runCommand("suggestions", "status", mock.ctx);
+    expect(mock.notifications.at(-1)?.message).toContain("Tab×2");
+
+    // 2. Single Tab or slow Tabs (>= 500ms) or Tab->Esc->Tab do NOT trigger manual suggestion or /rewind
+    editor.handleInput("\t");
+    expect(streamSpy).not.toHaveBeenCalled();
+    expect(editor.getText()).toBe("");
+    await vi.advanceTimersByTimeAsync(600);
+    editor.handleInput("\t");
+    expect(streamSpy).not.toHaveBeenCalled();
+    editor.handleInput("\x1b"); // Esc cancels Tab window
+    editor.handleInput("\t");
+    expect(streamSpy).not.toHaveBeenCalled();
+    // Esc -> Tab -> Esc must NOT fire /rewind
+    editor.handleInput("\x1b");
+    editor.handleInput("\t");
+    editor.handleInput("\x1b");
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // 3. Double Tab within 500ms triggers manual suggestion even while /suggestions off,
+    //    displays dimmed "Suggesting…" without accepting it on Tab/RightArrow, then accepts real suggestion on Tab
+    await vi.advanceTimersByTimeAsync(600);
+    editor.handleInput("\t");
+    await vi.advanceTimersByTimeAsync(150);
+    editor.handleInput("\t");
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    expect(stripTerminalSequences(editor.render(80)[1] ?? "")).toContain("Suggesting…");
+    editor.handleInput("\t");
+    editor.handleInput("\x1b[C");
+    expect(editor.getText()).toBe("");
+    expect(streamSpy).toHaveBeenCalledTimes(1); // no duplicate request while loading
+
+    resolveManual({
+      role: "assistant",
+      stopReason: "stop",
+      content: [{ type: "text", text: "Run pnpm test" }],
+      usage: { input: 40, output: 5, totalTokens: 45, cost: { total: 0.0002 } },
+    });
+    await flushMicroAndMacroTasks();
+    expect(stripTerminalSequences(editor.render(80)[1] ?? "")).toContain("Run pnpm test");
+    expect(harness.usageRecords).toHaveLength(1);
+    editor.handleInput("\t");
+    expect(editor.getText()).toBe("Run pnpm test");
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // 4. Dismissing a visible suggestion with Esc, then double-Tab regenerates; pressing Esc while "Suggesting…" cancels without firing /rewind
+    editor.setText("");
+    editor.handleInput("\x1b"); // dismiss previous visible suggestion
+    await vi.advanceTimersByTimeAsync(600);
+    editor.handleInput("\t");
+    await vi.advanceTimersByTimeAsync(100);
+    editor.handleInput("\t");
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+    expect(activeSignal?.aborted).toBe(false);
+    editor.handleInput("\x1b");
+    expect(activeSignal?.aborted).toBe(true);
+    expect(stripTerminalSequences(editor.render(80)[1] ?? "")).not.toContain("Suggesting…");
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // 5. Typing while "Suggesting…" is in-flight aborts generation and clears placeholder
+    await vi.advanceTimersByTimeAsync(600);
+    editor.handleInput("\t");
+    await vi.advanceTimersByTimeAsync(100);
+    editor.handleInput("\t");
+    expect(streamSpy).toHaveBeenCalledTimes(3);
+    expect(activeSignal?.aborted).toBe(false);
+    editor.handleInput("x");
+    expect(activeSignal?.aborted).toBe(true);
+    expect(editor.getText()).toBe("x");
+
+    // 6. Double-Tab promotes an already in-flight auto generation instead of issuing a duplicate call
+    editor.setText("");
+    await harness.runCommand("suggestions", "on", mock.ctx);
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).toHaveBeenCalledTimes(4);
+    expect(stripTerminalSequences(editor.render(80)[1] ?? "")).not.toContain("Suggesting…");
+    await vi.advanceTimersByTimeAsync(600);
+    editor.handleInput("\t");
+    await vi.advanceTimersByTimeAsync(100);
+    editor.handleInput("\t");
+    expect(streamSpy).toHaveBeenCalledTimes(4);
+    expect(stripTerminalSequences(editor.render(80)[1] ?? "")).toContain("Suggesting…");
+    resolveManual({
+      role: "assistant",
+      stopReason: "stop",
+      content: [{ type: "text", text: "NONE" }],
+    });
+    await flushMicroAndMacroTasks();
+    expect(stripTerminalSequences(editor.render(80)[1] ?? "")).not.toContain("Suggesting…");
+    expect(mock.notifications.at(-1)?.message).toContain("No next-step suggestion");
+
+    // 7. Manual double-Tab with empty conversation notifies cleanly without calling model
+    deferStream = false;
+    replyText = "Should not run";
+    const emptyMock = makeMockCtx({ cwd, entries: [], streamSimple: streamSpy });
+    const emptyHarness = createExtensionHarness(env);
+    emptyHarness.emit("session_start", {}, emptyMock.ctx);
+    const emptyEditor = emptyMock.getEditor()!;
+    emptyEditor.handleInput("\t");
+    await vi.advanceTimersByTimeAsync(100);
+    emptyEditor.handleInput("\t");
+    expect(streamSpy).toHaveBeenCalledTimes(4);
+    expect(emptyMock.notifications.at(-1)?.message).toContain("No conversation context yet");
+
+    // 8. Manual double-Tab fails closed on broken configured model even when auto is off
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ promptSuggestion: { enabled: false, model: "openai/missing-manual-model" } }),
+      "utf8",
+    );
+    await vi.advanceTimersByTimeAsync(600);
+    editor.handleInput("\t");
+    await vi.advanceTimersByTimeAsync(100);
+    editor.handleInput("\t");
+    expect(streamSpy).toHaveBeenCalledTimes(4);
+    expect(mock.notifications.at(-1)?.level).toBe("warning");
+    expect(mock.notifications.at(-1)?.message).toContain("promptSuggestion.model");
+    await harness.runCommand("suggestions", "status", mock.ctx);
+    expect(mock.notifications.at(-1)?.level).toBe("warning");
+    expect(mock.notifications.at(-1)?.message).toContain("promptSuggestion.model");
+  });
 });
 
 describe("Subdomain 5 extension lifecycles and terminal sanitization", () => {
