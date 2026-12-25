@@ -123,7 +123,7 @@ function createForegroundPromotionBridge(params: {
   resumedId?: string;
   startedAt: number;
   runKey: string;
-  activeRuns: Map<string, ActiveSubagentWidgetEntry>;
+  dockRuns?: Map<string, ActiveSubagentWidgetEntry>;
   ctx: ExtensionContext;
   pi: ExtensionAPI;
   historyStore: SubagentRunHistoryStore;
@@ -137,8 +137,8 @@ function createForegroundPromotionBridge(params: {
     if (settled || promotedTarget !== null || !params.scope.isCurrent() || params.scope.signal.aborted || !params.bgManager) {
       return false;
     }
-    const prevWidgetEntry = params.activeRuns.get(params.runKey);
-    params.activeRuns.delete(params.runKey);
+    const prevWidgetEntry = params.dockRuns?.get(params.runKey);
+    params.dockRuns?.delete(params.runKey);
     const adopted = params.bgManager.adoptPromoted({
       runPromise: params.getRunPromise(),
       controller: params.scope.controller,
@@ -152,7 +152,7 @@ function createForegroundPromotionBridge(params: {
       historyStore: params.historyStore,
     });
     if (!adopted.ok) {
-      if (prevWidgetEntry) params.activeRuns.set(params.runKey, prevWidgetEntry);
+      if (prevWidgetEntry) params.dockRuns?.set(params.runKey, prevWidgetEntry);
       return false;
     }
     params.scope.detachParentAbort();
@@ -196,10 +196,20 @@ function finalizeForegroundSubagentOutcome(params: {
   };
 }
 
+function upsertDockRun(
+  dockRuns: Map<string, ActiveSubagentWidgetEntry> | undefined,
+  entry: ActiveSubagentWidgetEntry,
+  ctx: ExtensionContext,
+): void {
+  if (!dockRuns) return;
+  dockRuns.set(entry.id, entry);
+  syncActiveSubagentsWidget(ctx, dockRuns);
+}
+
 function createForegroundCallbacks(params: {
   toolLabel: string; role: string; capability: SubagentCapability; model?: string; effort?: string;
   maxTurns?: number; startedAt: number; runKey: string;
-  activeRuns: Map<string, ActiveSubagentWidgetEntry>; ctx: ExtensionContext;
+  dockRuns?: Map<string, ActiveSubagentWidgetEntry>; ctx: ExtensionContext;
   scope: ReturnType<ForegroundSubagentTracker["createScopedSignal"]>;
   fgHandle: ReturnType<ForegroundSubagentTracker["start"]>;
   getPromotedTarget: () => PromotedRunAdoptionResult | null;
@@ -220,8 +230,7 @@ function createForegroundCallbacks(params: {
       if (target) { target.applyDetail(detail); return; }
       if (!params.scope.isCurrent()) return;
       params.fgHandle.updateDetail(detail);
-      params.activeRuns.set(params.runKey, { id: params.runKey, dashboardRunId: params.fgHandle.id, role: params.role, model: params.model, detail, startedAt: params.startedAt });
-      syncActiveSubagentsWidget(params.ctx, params.activeRuns);
+      upsertDockRun(params.dockRuns, { id: params.runKey, dashboardRunId: params.fgHandle.id, role: params.role, model: params.model, detail, startedAt: params.startedAt }, params.ctx);
     },
   });
   return {
@@ -282,15 +291,15 @@ function cleanupUnpromotedForegroundRun(params: {
   scope: ReturnType<ForegroundSubagentTracker["createScopedSignal"]>;
   fgHandle: ReturnType<ForegroundSubagentTracker["start"]>;
   completedRunId?: string;
-  activeRuns: Map<string, ActiveSubagentWidgetEntry>;
+  dockRuns?: Map<string, ActiveSubagentWidgetEntry>;
   runKey: string;
   ctx: ExtensionContext;
 }): void {
   params.scope.dispose();
   params.fgHandle.finish(params.completedRunId);
-  if (!params.scope.isCurrent()) return;
-  params.activeRuns.delete(params.runKey);
-  syncActiveSubagentsWidget(params.ctx, params.activeRuns);
+  if (!params.dockRuns || !params.scope.isCurrent()) return;
+  params.dockRuns.delete(params.runKey);
+  syncActiveSubagentsWidget(params.ctx, params.dockRuns);
 }
 
 function maybePromotePreQueuedSteer(
@@ -307,7 +316,8 @@ function maybePromotePreQueuedSteer(
 
 export async function executeConfiguredSubagent(args: {
   task: SingleTaskInput; mode: CapabilityClampMode; toolLabel: string; runKey: string;
-  activeRuns: Map<string, ActiveSubagentWidgetEntry>; foregroundTracker: ForegroundSubagentTracker;
+  dockRuns?: Map<string, ActiveSubagentWidgetEntry>;
+  foregroundTracker: ForegroundSubagentTracker;
   historyStore: SubagentRunHistoryStore; signal?: AbortSignal;
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
   ctx: ExtensionContext; env: NodeJS.ProcessEnv; pi: ExtensionAPI; runtimeCache: SessionModelRuntimeCache;
@@ -325,6 +335,7 @@ export async function executeConfiguredSubagent(args: {
   const capability = request.capability ?? "readonly";
   const model = formatModelRef(request.model);
   const startedAt = Date.now();
+  const dockRuns = args.dockRuns;
   const initialProgress = createInitialSubagentProgress({ role, capability, model, effort: request.thinkingLevel, maxTurns: request.maxTurns, startedAt });
   args.onUpdate?.({ content: [{ type: "text", text: `[${args.toolLabel}] Running @${role} [${capability}]...` }], details: initialProgress });
 
@@ -333,7 +344,7 @@ export async function executeConfiguredSubagent(args: {
   let fgHandle!: ReturnType<ForegroundSubagentTracker["start"]>;
   const bridge = createForegroundPromotionBridge({
     canPromote, bgManager: args.bgManager, scope, getRunPromise: () => runPromise, getFgHandle: () => fgHandle,
-    request, skipped, resumedId, startedAt, runKey: args.runKey, activeRuns: args.activeRuns, ctx: args.ctx, pi: args.pi, historyStore: args.historyStore,
+    request, skipped, resumedId, startedAt, runKey: args.runKey, dockRuns, ctx: args.ctx, pi: args.pi, historyStore: args.historyStore,
   });
 
   const initialDetail = resumedId ? `resuming #${resumedId}` : "starting";
@@ -343,12 +354,11 @@ export async function executeConfiguredSubagent(args: {
     ...(args.stoppable ? { onStop: () => scope.abort() } : {}),
     ...(bridge.onPromote ? { onPromote: bridge.onPromote } : {}),
   });
-  args.activeRuns.set(args.runKey, { id: args.runKey, dashboardRunId: fgHandle.id, role, model, detail: initialDetail, startedAt });
-  syncActiveSubagentsWidget(args.ctx, args.activeRuns);
+  upsertDockRun(dockRuns, { id: args.runKey, dashboardRunId: fgHandle.id, role, model, detail: initialDetail, startedAt }, args.ctx);
 
   const callbacks = createForegroundCallbacks({
     toolLabel: args.toolLabel, role, capability, model, effort: request.thinkingLevel, maxTurns: initialProgress.maxTurns,
-    startedAt, runKey: args.runKey, activeRuns: args.activeRuns, ctx: args.ctx, scope, fgHandle, getPromotedTarget: bridge.getTarget, onUpdate: args.onUpdate,
+    startedAt, runKey: args.runKey, dockRuns, ctx: args.ctx, scope, fgHandle, getPromotedTarget: bridge.getTarget, onUpdate: args.onUpdate,
   });
   const runImpl = args.runSubagentImpl ?? runSubagent;
   const resolvePolicy = resolveEffectiveSubagentPolicy(canPromote, capability, request, args.ctx, args.env);
@@ -374,14 +384,14 @@ export async function executeConfiguredSubagent(args: {
   } finally {
     bridge.markSettled();
     if (!bridge.getTarget()) {
-      cleanupUnpromotedForegroundRun({ scope, fgHandle, completedRunId, activeRuns: args.activeRuns, runKey: args.runKey, ctx: args.ctx });
+      cleanupUnpromotedForegroundRun({ scope, fgHandle, completedRunId, dockRuns, runKey: args.runKey, ctx: args.ctx });
     }
   }
 }
 
 export async function executeParallelReadonlySubagents(args: {
-  tasks: ReadonlyArray<SingleTaskInput & { id?: string }>; maxConcurrency?: number; runKey: string;
-  activeRuns: Map<string, ActiveSubagentWidgetEntry>; foregroundTracker: ForegroundSubagentTracker;
+  tasks: ReadonlyArray<SingleTaskInput & { id?: string }>; maxConcurrency?: number;
+  foregroundTracker: ForegroundSubagentTracker;
   historyStore: SubagentRunHistoryStore; signal?: AbortSignal;
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
   ctx: ExtensionContext; env: NodeJS.ProcessEnv; pi: ExtensionAPI; runtimeCache: SessionModelRuntimeCache;
@@ -396,12 +406,6 @@ export async function executeParallelReadonlySubagents(args: {
   const tracked = instrumentParallelSpecsForTracker(args.foregroundTracker, baseSpecs);
   const specs = tracked.specs;
 
-  const startedAt = Date.now();
-  if (scope.isCurrent()) {
-    args.activeRuns.set(args.runKey, { id: args.runKey, role: `parallel(${specs.length})`, detail: `0/${specs.length} done`, startedAt });
-    syncActiveSubagentsWidget(args.ctx, args.activeRuns);
-  }
-
   let savedRunIds: Array<string | undefined> | undefined;
   try {
     const rawResult = await runParallelReadonlySubagents({
@@ -409,8 +413,6 @@ export async function executeParallelReadonlySubagents(args: {
       onProgress: (progress) => {
         if (!scope.isCurrent()) return;
         tracked.syncProgress(progress);
-        args.activeRuns.set(args.runKey, { id: args.runKey, role: `parallel(${progress.total})`, detail: `${progress.completed}/${progress.total} done, ${progress.running} running`, startedAt });
-        syncActiveSubagentsWidget(args.ctx, args.activeRuns);
         args.onUpdate?.({ content: [{ type: "text", text: formatParallelSubagentProgress(progress) }], details: progress });
       },
     });
@@ -433,10 +435,6 @@ export async function executeParallelReadonlySubagents(args: {
   } finally {
     scope.dispose();
     tracked.finishAll(savedRunIds);
-    if (scope.isCurrent()) {
-      args.activeRuns.delete(args.runKey);
-      syncActiveSubagentsWidget(args.ctx, args.activeRuns);
-    }
   }
 }
 

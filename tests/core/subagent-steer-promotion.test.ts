@@ -102,7 +102,6 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
       mode: "configured",
       toolLabel: "subagent",
       runKey: "sub:tc-1",
-      activeRuns,
       foregroundTracker,
       historyStore,
       signal: parentAbort.signal,
@@ -117,6 +116,8 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
     await started.promise;
     expect(foregroundTracker.hasPromotableRuns()).toBe(true);
     expect(bgManager.listRunning()).toHaveLength(0);
+    // Foreground tool call renders inline streaming card and does not duplicate into belowEditor dock
+    expect(activeRuns.size).toBe(0);
 
     // Promote foreground readonly run to background
     expect(foregroundTracker.promoteAllPromotable()).toBe(1);
@@ -125,7 +126,7 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
     expect(fgOutcome.text).toContain("moved to background run sa-1");
     expect(foregroundTracker.listRunning()).toHaveLength(0);
     expect(bgManager.listRunning()).toHaveLength(1);
-    // Foreground widget entry removed immediately; only bg:sa-1 remains
+    // Promoted background run mounts into belowEditor dock as bg:sa-1
     expect([...activeRuns.keys()]).toEqual(["bg:sa-1"]);
 
     // Post-promotion activity preserves pre-promotion steps, toolCalls, and usage!
@@ -184,7 +185,6 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
       mode: "configured",
       toolLabel: "subagent",
       runKey: "sub:tc-2",
-      activeRuns,
       foregroundTracker,
       historyStore,
       ctx,
@@ -234,7 +234,6 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
       mode: "configured",
       toolLabel: "subagent",
       runKey: "sub:tc-3",
-      activeRuns,
       foregroundTracker,
       historyStore,
       ctx,
@@ -290,7 +289,6 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
       mode: "configured",
       toolLabel: "subagent",
       runKey: "sub:tc-race",
-      activeRuns,
       foregroundTracker,
       historyStore,
       ctx,
@@ -397,5 +395,100 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
     expect(inputHandler({ type: "input", text: "/skill:debug check logs", source: "interactive", streamingBehavior: "steer" }, ctx)).toEqual({ action: "continue" });
     pi.events.emit("tea:subagent-steer-queued", {});
     expect(onPromoteSkill).toHaveBeenCalledTimes(1);
+  });
+
+  it("mounts belowEditor dock only when dockRuns is provided (manual /agents runs) without disturbing existing background entries", async () => {
+    const teaHome = makeTempDir("tea-dock-scope-home-");
+    const repo = makeTempDir("tea-dock-scope-repo-");
+    const { pi, ctx, env } = makeFakeEnv(teaHome, repo);
+    const setWidgetSpy = ctx.ui.setWidget as ReturnType<typeof vi.fn>;
+
+    const activeRuns = new Map<string, ActiveSubagentWidgetEntry>([
+      ["bg:sa-9", { id: "bg:sa-9", dashboardRunId: "sa-9", role: "@explorer [sa-9]", detail: "scanning", startedAt: Date.now() }],
+    ]);
+    const foregroundTracker = new ForegroundSubagentTracker();
+    const historyStore = new SubagentRunHistoryStore();
+    const runtimeCache = new SessionModelRuntimeCache();
+
+    // 1. Default foreground tool run (dockRuns omitted) leaves activeRuns and setWidget untouched
+    const toolStarted = createDeferred<void>();
+    const toolDeferred = createDeferred<SubagentResult>();
+    const toolPromise = executeConfiguredSubagent({
+      task: { prompt: "Foreground tool run" },
+      mode: "configured",
+      toolLabel: "subagent",
+      runKey: "sub:tc-dock",
+      foregroundTracker,
+      historyStore,
+      ctx,
+      env,
+      pi,
+      runtimeCache,
+      runSubagentImpl: ((req: SubagentRequest) => {
+        req.onActivity?.({ kind: "tool_call", turn: 1, toolCallId: "t1", toolName: "read", detail: "a.ts" });
+        toolStarted.resolve();
+        return toolDeferred.promise;
+      }) as never,
+    });
+    await toolStarted.promise;
+    expect([...activeRuns.keys()]).toEqual(["bg:sa-9"]);
+    expect(setWidgetSpy).not.toHaveBeenCalled();
+    expect(foregroundTracker.listRunning()).toHaveLength(1);
+    toolDeferred.resolve({
+      status: "completed",
+      summary: "Done.",
+      turnsUsed: 1,
+      durationMs: 25,
+      toolsAllowed: ["read"],
+      capability: "readonly",
+      loadedSkills: [],
+      mutated: false,
+    });
+    await toolPromise;
+    expect([...activeRuns.keys()]).toEqual(["bg:sa-9"]);
+    expect(setWidgetSpy).not.toHaveBeenCalled();
+
+    // 2. Manual /agents foreground run (dockRuns provided) mounts, updates, and cleans up its dock row
+    const manualStarted = createDeferred<void>();
+    const manualDeferred = createDeferred<SubagentResult>();
+    const manualPromise = executeConfiguredSubagent({
+      task: { prompt: "Manual slash run" },
+      mode: "configured",
+      toolLabel: "subagent",
+      runKey: "cmd-123",
+      dockRuns: activeRuns,
+      foregroundTracker,
+      historyStore,
+      ctx,
+      env,
+      pi,
+      runtimeCache,
+      runSubagentImpl: ((req: SubagentRequest) => {
+        req.onActivity?.({ kind: "tool_call", turn: 1, toolCallId: "m1", toolName: "grep", detail: "foo" });
+        manualStarted.resolve();
+        return manualDeferred.promise;
+      }) as never,
+    });
+    await manualStarted.promise;
+    expect([...activeRuns.keys()]).toEqual(["bg:sa-9", "cmd-123"]);
+    expect(activeRuns.get("cmd-123")?.detail).toContain("grep foo");
+    expect(setWidgetSpy).toHaveBeenCalledWith("tea-subagents", expect.any(Function), { placement: "belowEditor" });
+    manualDeferred.resolve({
+      status: "completed",
+      summary: "Manual done.",
+      turnsUsed: 1,
+      durationMs: 30,
+      toolsAllowed: ["grep"],
+      capability: "readonly",
+      loadedSkills: [],
+      mutated: false,
+    });
+    await manualPromise;
+    expect([...activeRuns.keys()]).toEqual(["bg:sa-9"]);
+    // Clearing remaining background run unmounts the dock widget
+    activeRuns.clear();
+    const { syncActiveSubagentsWidget } = await import("../../src/extensions/subagent/subagent-ui.js");
+    syncActiveSubagentsWidget(ctx, activeRuns);
+    expect(setWidgetSpy).toHaveBeenLastCalledWith("tea-subagents", undefined);
   });
 });

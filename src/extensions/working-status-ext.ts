@@ -104,13 +104,11 @@ const TOOL_LABEL_FORMATTERS: Readonly<Record<string, (rec: Record<string, unknow
     const cmd = clippedArg(rec.command, 38);
     return cmd ? `Running ${cmd}` : `Running ${name}`;
   },
-  subagent: (rec) => {
-    const agent = clippedArg(rec.agent, 24);
-    return agent ? `Agent @${agent}` : "Agent subagent";
-  },
+  subagent: () => "Waiting on subagent",
   parallel_readonly_subagents: (rec) => {
     const count = Array.isArray(rec.tasks) ? rec.tasks.length : 0;
-    return count > 0 ? `Running ${count} subagents` : "Running parallel subagents";
+    if (count === 1) return "Waiting on subagent";
+    return count > 1 ? `Waiting on ${count} subagents` : "Waiting on subagents";
   },
   web_search: (rec) => {
     const query = clippedArg(rec.query, 32);

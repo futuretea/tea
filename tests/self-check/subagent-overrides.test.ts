@@ -897,6 +897,8 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     });
 
     const model = { provider: "openai", id: "gpt-5", api: "openai-responses", reasoning: true };
+    const mountedWidgets = new Map<string, boolean>();
+    const statusBadges = new Map<string, string | undefined>();
     const makeCtx = (): ExtensionContext => ({
       cwd: repo,
       mode: "tui",
@@ -910,8 +912,8 @@ describe("session & persistent /agents model and /agents effort commands", () =>
       sessionManager: { getEntries: () => [], getBranch: () => [], getLeafId: () => null },
       ui: {
         notify: (text: string, level: string) => { notifications.push({ text, level }); },
-        setStatus: () => {},
-        setWidget: () => {},
+        setStatus: (key: string, text: string | undefined) => { statusBadges.set(key, text); },
+        setWidget: (key: string, factory: unknown) => { mountedWidgets.set(key, typeof factory === "function"); },
         setEditorText: () => {},
         custom: async <T,>(factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => { handleInput(k: string): void; render(w: number): string[]; dispose?(): void }): Promise<T> => {
           return await new Promise<T>((resolve) => {
@@ -967,12 +969,15 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     });
     const runningItem = foregroundTracker.listRunning()[0]!;
     expect(runningItem.stoppable).toBe(true);
+    expect(mountedWidgets.get("tea-subagents")).toBe(true);
+    expect(statusBadges.get("tea-subagents-active")).toBeUndefined();
     const stopCompletions = agentsCmd.getArgumentCompletions?.("stop ") ?? [];
     expect(stopCompletions.some((c) => c.value === `stop ${runningItem.id}`)).toBe(true);
 
     // Open dashboard focused on the running fg id and press x to stop it
     await agentsCmd.handler(`history ${runningItem.id}`, ctx1);
     await firstRunPromise;
+    expect(mountedWidgets.get("tea-subagents")).toBe(false);
     expect(capturedAbortSignal?.aborted).toBe(true);
     expect(workspaceMutatedCount).toBe(0);
 

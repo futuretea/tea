@@ -139,9 +139,10 @@ export function syncActiveSubagentsWidget(
     ) => void;
   } | undefined;
   const count = activeRuns.size;
+  const canMountWidget = isInteractiveTuiMode(ctx) && typeof ui?.setWidget === "function";
   ui?.setStatus?.(
     ACTIVE_STATUS_KEY,
-    count > 0 ? `${count} ${count === 1 ? "subagent" : "subagents"} · /agents` : undefined,
+    !canMountWidget && count > 0 ? `${count} ${count === 1 ? "subagent" : "subagents"} · /agents` : undefined,
   );
   if (!isInteractiveTuiMode(ctx) || typeof ui?.setWidget !== "function") return;
   if (count === 0) {

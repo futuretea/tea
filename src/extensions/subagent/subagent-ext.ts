@@ -111,7 +111,7 @@ function injectMountedAgentCatalog(
 }
 
 function registerParallelReadonlySubagentsTool(
-  pi: ExtensionAPI, env: NodeJS.ProcessEnv, activeRuns: Map<string, ActiveSubagentWidgetEntry>,
+  pi: ExtensionAPI, env: NodeJS.ProcessEnv,
   foregroundTracker: ForegroundSubagentTracker, historyStore: SubagentRunHistoryStore,
   blink: SubagentBlinkController, runtimeCache: SessionModelRuntimeCache,
 ): void {
@@ -127,10 +127,10 @@ function registerParallelReadonlySubagentsTool(
     renderShell: "self",
     renderCall: (args, theme, context) => renderParallelCallComponent(args, theme, context, blink),
     renderResult: (result, options, theme, context) => renderParallelResultComponent(result, options, theme, context, blink),
-    async execute(toolCallId, params, signal, onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const outcome = await executeParallelReadonlySubagents({
-        tasks: params.tasks, maxConcurrency: params.maxConcurrency, runKey: `parallel:${toolCallId}`,
-        activeRuns, foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache,
+        tasks: params.tasks, maxConcurrency: params.maxConcurrency,
+        foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache,
       });
       return { content: [{ type: "text", text: outcome.text }], details: outcome.result, ...(outcome.isError ? { isError: true } : {}) };
     },
@@ -138,7 +138,7 @@ function registerParallelReadonlySubagentsTool(
 }
 
 function registerSingleSubagentTool(
-  pi: ExtensionAPI, env: NodeJS.ProcessEnv, activeRuns: Map<string, ActiveSubagentWidgetEntry>,
+  pi: ExtensionAPI, env: NodeJS.ProcessEnv,
   foregroundTracker: ForegroundSubagentTracker, historyStore: SubagentRunHistoryStore,
   blink: SubagentBlinkController, runtimeCache: SessionModelRuntimeCache, bgManager: BackgroundSubagentManager,
   consumePreQueuedSteer: (ctx: ExtensionContext) => boolean,
@@ -168,7 +168,7 @@ function registerSingleSubagentTool(
       }
       const outcome = await executeConfiguredSubagent({
         task: params, mode: "configured", toolLabel: "subagent", runKey: `sub:${toolCallId}`,
-        activeRuns, foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache, bgManager,
+        foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache, bgManager,
         onResumed: (runId) => bgManager.markConsumedByRunId(runId),
         consumePreQueuedSteer,
       });
@@ -420,7 +420,7 @@ function registerAgentsSlashCommand(args: {
         runTask: (task) =>
           executeConfiguredSubagent({
             task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`,
-            activeRuns, foregroundTracker, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache,
+            dockRuns: activeRuns, foregroundTracker, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache,
             stoppable: true, onWorkspaceMutated, onResumed: (runId) => bgManager.markConsumedByRunId(runId),
           }),
       });
@@ -488,8 +488,8 @@ export function registerSubagentExtension(
 
   const { consumePreQueuedSteer } = registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime, onDockActivate });
   registerBackgroundSubagentRenderer(pi);
-  registerSingleSubagentTool(pi, env, activeRuns, foregroundTracker, historyStore, blink, runtimeCache, bgManager, consumePreQueuedSteer);
-  registerParallelReadonlySubagentsTool(pi, env, activeRuns, foregroundTracker, historyStore, blink, runtimeCache);
+  registerSingleSubagentTool(pi, env, foregroundTracker, historyStore, blink, runtimeCache, bgManager, consumePreQueuedSteer);
+  registerParallelReadonlySubagentsTool(pi, env, foregroundTracker, historyStore, blink, runtimeCache);
   registerAgentsSlashCommand({
     pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager,
     getEpoch: () => sessionEpoch,

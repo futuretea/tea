@@ -301,7 +301,7 @@ describe("subagent activity log and tree card renderer", () => {
       expect(measureVisibleWidth(line)).toBeLessThanOrEqual(70);
     }
 
-    // syncActiveSubagentsWidget mounts belowEditor with ticking dispose() and syncs footer status badge
+    // syncActiveSubagentsWidget mounts belowEditor with ticking dispose() and suppresses duplicate footer status badge in interactive TUI
     const subWidgetCalls: Array<{ key: string; mounted: boolean; placement?: string }> = [];
     const subStatuses = new Map<string, string | undefined>();
     let subWidgetComp: { render(w: number): string[]; dispose?(): void } | undefined;
@@ -333,12 +333,57 @@ describe("subagent activity log and tree card renderer", () => {
     ]]);
     syncActiveSubagentsWidget(mockCtx, runs);
     expect(subWidgetCalls.at(-1)).toEqual({ key: "tea-subagents", mounted: true, placement: "belowEditor" });
-    expect(subStatuses.get("tea-subagents-active")).toBe("1 subagent · /agents");
+    expect(subStatuses.get("tea-subagents-active")).toBeUndefined();
     expect(stripAnsi(subWidgetComp!.render(80)[0] ?? "")).toContain("● Agent(research) · gpt-5");
     runs.clear();
     syncActiveSubagentsWidget(mockCtx, runs);
     expect(subWidgetCalls.at(-1)).toEqual({ key: "tea-subagents", mounted: false });
     expect(subStatuses.get("tea-subagents-active")).toBeUndefined();
+
+    // Non-widget fallback UI keeps tea-subagents-active status badge synced when setWidget is unavailable
+    const fallbackStatuses = new Map<string, string | undefined>();
+    const fallbackCtx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        setStatus(key: string, text: string | undefined) { fallbackStatuses.set(key, text); },
+      },
+    } as never;
+    const fallbackRuns = new Map([[
+      "r1",
+      { id: "r1", role: "research", model: "openai/gpt-5", detail: "grep /auth/ src/", startedAt: Date.now() - 5000 },
+    ]]);
+    syncActiveSubagentsWidget(fallbackCtx, fallbackRuns);
+    expect(fallbackStatuses.get("tea-subagents-active")).toBe("1 subagent · /agents");
+    fallbackRuns.set("r2", { id: "r2", role: "reviewer", model: "openai/gpt-5", detail: "read a.ts", startedAt: Date.now() - 2000 });
+    syncActiveSubagentsWidget(fallbackCtx, fallbackRuns);
+    expect(fallbackStatuses.get("tea-subagents-active")).toBe("2 subagents · /agents");
+    fallbackRuns.clear();
+    syncActiveSubagentsWidget(fallbackCtx, fallbackRuns);
+    expect(fallbackStatuses.get("tea-subagents-active")).toBeUndefined();
+
+    // RPC mode (mode: "rpc" with setWidget function present) skips widget mounting and keeps tea-subagents-active status badge
+    const rpcStatuses = new Map<string, string | undefined>();
+    let rpcWidgetCalls = 0;
+    const rpcCtx = {
+      hasUI: true,
+      mode: "rpc",
+      ui: {
+        setStatus(key: string, text: string | undefined) { rpcStatuses.set(key, text); },
+        setWidget() { rpcWidgetCalls += 1; },
+      },
+    } as never;
+    const rpcRuns = new Map([[
+      "r1",
+      { id: "r1", role: "research", model: "openai/gpt-5", detail: "grep /auth/ src/", startedAt: Date.now() - 5000 },
+    ]]);
+    syncActiveSubagentsWidget(rpcCtx, rpcRuns);
+    expect(rpcWidgetCalls).toBe(0);
+    expect(rpcStatuses.get("tea-subagents-active")).toBe("1 subagent · /agents");
+    rpcRuns.clear();
+    syncActiveSubagentsWidget(rpcCtx, rpcRuns);
+    expect(rpcWidgetCalls).toBe(0);
+    expect(rpcStatuses.get("tea-subagents-active")).toBeUndefined();
 
     // Narrow (< 6 cols), 60-col long-detail elapsed preservation, and ANSI/OSC/bidi/secret sanitization
     const dirtyToken = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");

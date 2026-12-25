@@ -2061,8 +2061,10 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const fakeToken = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
     expect(formatToolWorkingLabel("read", { path: "src/core/tui-footer.ts" })).toBe("Reading tui-footer.ts");
     expect(formatToolWorkingLabel("edit", { path: "src/cli/main.ts" })).toBe("Editing main.ts");
-    expect(formatToolWorkingLabel("subagent", { agent: "code-review" })).toBe("Agent @code-review");
-    expect(formatToolWorkingLabel("parallel_readonly_subagents", { tasks: [{}, {}, {}] })).toBe("Running 3 subagents");
+    expect(formatToolWorkingLabel("subagent", { agent: "code-review" })).toBe("Waiting on subagent");
+    expect(formatToolWorkingLabel("parallel_readonly_subagents", { tasks: [{}] })).toBe("Waiting on subagent");
+    expect(formatToolWorkingLabel("parallel_readonly_subagents", { tasks: [{}, {}, {}] })).toBe("Waiting on 3 subagents");
+    expect(formatToolWorkingLabel("parallel_readonly_subagents", {})).toBe("Waiting on subagents");
     expect(formatToolWorkingLabel("bash", { command: `curl -H "Authorization: ${fakeToken}"` })).not.toContain(fakeToken);
 
     expect(formatWorkingStatusMessage({ phase: "starting", activeToolLabels: [], elapsedMs: 0 })).toBe("Brewing");
