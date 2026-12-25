@@ -306,7 +306,13 @@ async function handleDispatchDelegated(
 
   const redactedSummary = subResult.summary ? redactHighConfidenceSecrets(subResult.summary).text : "";
   const redactedError = subResult.error ? redactHighConfidenceSecrets(subResult.error).text : undefined;
-  const formattedBody = formatSubagentPartialBody(subResult.status, redactedSummary, redactedError);
+  const formattedBody = formatSubagentPartialBody(subResult.status, redactedSummary, redactedError, {
+    turnsUsed: subResult.turnsUsed,
+    toolCalls: subResult.toolCalls,
+    steps: subResult.steps,
+    lastStopReason: subResult.lastStopReason,
+    mutated: subResult.mutated,
+  });
   const outputText = [
     `Delegated attempt ${attempt.attemptId} (${attempt.nodeId}) bound to ${executionBody} -> ${subResult.status}`,
     formattedBody,

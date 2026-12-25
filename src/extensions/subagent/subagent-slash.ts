@@ -458,17 +458,21 @@ export async function handleSubagentSlashCommand(args: SubagentSlashArgs): Promi
   await runAndNotifySlashSubagent(args.ctx, notice, args.runTask, { agent: parsed.agent, prompt: parsed.prompt }, args.publishResultCard);
 }
 
-function formatSubagentBody(
-  status: SubagentResult["status"],
-  summary: string,
-  error: string | undefined,
-): string {
-  const redactedSummary = summary ? redactHighConfidenceSecrets(summary).text : "";
-  const redactedError = error ? redactHighConfidenceSecrets(error).text : undefined;
+function formatSubagentBody(res: SubagentResult): string {
+  const redactedSummary = res.summary ? redactHighConfidenceSecrets(res.summary).text : "";
+  const redactedError = res.error ? redactHighConfidenceSecrets(res.error).text : undefined;
   const bounded = redactedSummary
     ? truncateHeadTail(redactedSummary, { maxChars: MAX_SINGLE_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" }).text
     : "";
-  return formatSubagentPartialBody(status, bounded, redactedError) || "(no summary returned)";
+  return (
+    formatSubagentPartialBody(res.status, bounded, redactedError, {
+      turnsUsed: res.turnsUsed,
+      toolCalls: res.toolCalls,
+      steps: res.steps,
+      lastStopReason: res.lastStopReason,
+      mutated: res.mutated,
+    }) || "(no summary returned)"
+  );
 }
 
 export function formatSubagentOutput(
@@ -493,6 +497,6 @@ export function formatSubagentOutput(
     skippedSkills.length > 0
       ? `\nSkipped skills: ${skippedSkills.map((s) => `${s.name} (${s.reason})`).join(", ")}`
       : "";
-  const body = formatSubagentBody(res.status, res.summary, res.error);
+  const body = formatSubagentBody(res);
   return `${parts.join(" ")}${warnings}\n\n${body}`;
 }

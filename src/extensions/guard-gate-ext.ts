@@ -7,6 +7,7 @@ import {
   createTempRedirMatcher,
 } from "../core/guard/plan-guard.js";
 import { isWatchdogDeltaEvent } from "../core/guard/stream-loop-guard.js";
+import { sanitizeOutboundContextEvent } from "../core/guard/context/message-sanitizer.js";
 import { sanitizeTerminalMultilineText } from "../core/guard/terminal-sanitize.js";
 import {
   applyDefaultBashTimeout,
@@ -498,6 +499,8 @@ export function registerGuardGateExtension(
     }
     return undefined;
   });
+
+  pi.on("context", (event) => sanitizeOutboundContextEvent(event));
 
   pi.on("tool_call", (event, ctx) => handleGuardToolCall(pi, event, ctx, state, env, options?.interactionBridge));
   pi.on("tool_result", (event, ctx) => {

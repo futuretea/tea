@@ -147,12 +147,14 @@ export function handleSubagentTurnEnd(params: {
   };
   maxTurns: number | undefined;
   finalTurnHintEmitted: boolean;
+  consumeMissedBudgetNotice?: (completedTurnIndex: number) => { notice: string; isFinal: boolean } | null;
   currentTurn: () => number;
   triggerAbort: () => void;
   onSteerEvent: (turn: number, detail: string) => void;
 }): void {
   const { tracker, maxTurns } = params;
   if (tracker.turnBudgetExceeded || tracker.timedOut || tracker.abortedByParent) return;
+  const completedTurnIndex = tracker.turnsUsed;
   tracker.turnsUsed += 1;
   const hasToolFollowup = Array.isArray(params.event.toolResults) && params.event.toolResults.length > 0;
   if (!hasToolFollowup) return;
@@ -161,7 +163,16 @@ export function handleSubagentTurnEnd(params: {
     params.triggerAbort();
     return;
   }
-  if (!params.finalTurnHintEmitted) {
+  let finalEmitted = params.finalTurnHintEmitted;
+  const missed = params.consumeMissedBudgetNotice?.(completedTurnIndex);
+  if (missed) {
+    if (missed.isFinal) finalEmitted = true;
+    params.pi.sendMessage?.(
+      { customType: "tea-subagent-budget-notice", content: missed.notice, display: false },
+      { triggerTurn: true, deliverAs: "steer" },
+    );
+  }
+  if (!finalEmitted) {
     emitSoftDeadlineSteerIfContinuing({
       pi: params.pi,
       tracker,
@@ -206,12 +217,83 @@ export function isTurnBudgetReached(turnsUsed: number, maxTurns: number | undefi
   return maxTurns !== undefined && turnsUsed >= maxTurns;
 }
 
+export function isFinalReportTurn(turnsUsed: number, maxTurns: number | undefined): boolean {
+  return maxTurns !== undefined && maxTurns >= 2 && turnsUsed === maxTurns - 1;
+}
+
+/**
+ * Pi 1.9.1's `bedrock-converse-stream` omits `toolConfig` when `toolChoice === "none"`,
+ * which AWS Bedrock rejects with HTTP 400 when prior `toolUse`/`toolResult` blocks exist.
+ */
+export function supportsFinalTurnToolChoiceNone(modelArg: unknown): boolean {
+  const api = (modelArg as { api?: unknown } | undefined)?.api;
+  return api !== "bedrock-converse-stream";
+}
+
 export function shouldEmitFinalTurnNotice(
   emitted: boolean,
   turnsUsed: number,
   maxTurns: number | undefined,
 ): maxTurns is number {
   return !emitted && maxTurns !== undefined && maxTurns >= 2 && turnsUsed === maxTurns - 2;
+}
+
+export function buildFinalTurnWrapUpNotice(maxTurns: number): string {
+  return `[tea-subagent] Final turn remaining (turn ${maxTurns}/${maxTurns}). Do not call more tools — synthesize your complete findings and answer now.`;
+}
+
+/**
+ * Step-budget ramp notice for bounded runs with `maxTurns >= 10` entering the final 20% window
+ * before the reserved final report-only turn. Returns null outside that window.
+ */
+export function buildStepBudgetRampNotice(turnsUsed: number, maxTurns: number | undefined): string | null {
+  if (maxTurns === undefined || maxTurns < 10) return null;
+  const nextTurn = turnsUsed + 2;
+  const rampStartTurn = maxTurns - Math.ceil(maxTurns / 5);
+  if (nextTurn < rampStartTurn || nextTurn >= maxTurns) return null;
+  const toolTurnsLeft = maxTurns - nextTurn;
+  const unit = toolTurnsLeft === 1 ? "turn" : "turns";
+  return (
+    `[tea-subagent] Step budget: entering turn ${nextTurn}/${maxTurns} ` +
+    `(${toolTurnsLeft} tool-calling ${unit} left before the final report-only turn). ` +
+    "Lock in finished work and run remaining checks before starting anything new."
+  );
+}
+
+export function appendSubagentToolNotice(
+  content: unknown,
+  notice: string,
+): { content: Array<{ type: "text"; text: string }> } {
+  const base = Array.isArray(content) ? ([...content] as Array<{ type: "text"; text: string }>) : [];
+  base.push({ type: "text", text: notice });
+  return { content: base };
+}
+
+export function createSubagentBudgetNoticeHook(maxTurns: number | undefined) {
+  let finalTurnHintEmitted = false;
+  let lastBudgetRampTurn = -1;
+  const takeNotice = (turnsUsed: number): { notice: string; isFinal: boolean } | null => {
+    if (shouldEmitFinalTurnNotice(finalTurnHintEmitted, turnsUsed, maxTurns)) {
+      finalTurnHintEmitted = true;
+      return { notice: buildFinalTurnWrapUpNotice(maxTurns), isFinal: true };
+    }
+    if (lastBudgetRampTurn !== turnsUsed) {
+      const rampNotice = buildStepBudgetRampNotice(turnsUsed, maxTurns);
+      if (rampNotice) {
+        lastBudgetRampTurn = turnsUsed;
+        return { notice: rampNotice, isFinal: false };
+      }
+    }
+    return null;
+  };
+  return {
+    wasFinalHintEmitted: () => finalTurnHintEmitted,
+    consumeMissedNotice: takeNotice,
+    maybeAppendNotice: (content: unknown, turnsUsed: number) => {
+      const next = takeNotice(turnsUsed);
+      return next ? appendSubagentToolNotice(content, next.notice) : undefined;
+    },
+  };
 }
 
 export function isReadonlyToolAllowed(toolName: string): boolean {
@@ -268,6 +350,69 @@ export function clampEphemeralCacheRetention(optionsArg: unknown): unknown {
     return optionsArg;
   }
   return { ...opts, cacheRetention: "short" };
+}
+
+/**
+ * Apply subagent outbound stream options: always clamp ephemeral cache retention to at most
+ * `"short"`, and force `toolChoice: "none"` on the final report turn of bounded runs so tools
+ * remain declared for history compatibility while preventing late tool calls.
+ */
+export function applySubagentStreamOptions(optionsArg: unknown, forceFinalNoTools: boolean): unknown {
+  const clamped = clampEphemeralCacheRetention(optionsArg);
+  if (!forceFinalNoTools) return clamped;
+  return { ...(clamped as Record<string, unknown>), toolChoice: "none" };
+}
+
+export interface SubagentAbortStreamTracker {
+  turnsUsed: number;
+  turnBudgetExceeded: boolean;
+  timedOut: boolean;
+  abortedByParent: boolean;
+  loopTripError?: string;
+}
+
+export function wrapSubagentAbortAwareStreamFn(
+  baseStreamFn: (...args: unknown[]) => unknown,
+  tracker: SubagentAbortStreamTracker,
+  maxTurns: number | undefined,
+): (...args: unknown[]) => unknown {
+  return (modelArg: unknown, contextArg: unknown, optionsArg?: unknown) => {
+    const optSignal = (optionsArg as { signal?: AbortSignal } | undefined)?.signal;
+    if (tracker.loopTripError || tracker.turnBudgetExceeded || tracker.timedOut || tracker.abortedByParent || optSignal?.aborted) {
+      const mod = (modelArg ?? {}) as { api?: string; provider?: string; id?: string };
+      const abortedMsg = {
+        role: "assistant",
+        content: [],
+        api: mod.api ?? "unknown",
+        provider: mod.provider ?? "unknown",
+        model: mod.id ?? "unknown",
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "aborted",
+        timestamp: Date.now(),
+      };
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "error", reason: "aborted", error: abortedMsg };
+        },
+        result: async () => abortedMsg,
+      };
+    }
+    return baseStreamFn(
+      modelArg,
+      contextArg,
+      applySubagentStreamOptions(
+        optionsArg,
+        isFinalReportTurn(tracker.turnsUsed, maxTurns) && supportsFinalTurnToolChoiceNone(modelArg),
+      ),
+    );
+  };
 }
 
 export interface SubagentLivePolicy {

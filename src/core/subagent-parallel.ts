@@ -322,7 +322,14 @@ export function formatParallelSubagentOutput(res: ParallelReadonlySubagentsResul
     const boundedSummary = redactedSummary
       ? truncateHeadTail(redactedSummary, { maxChars: MAX_PARALLEL_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" }).text
       : "";
-    const body = formatSubagentPartialBody(result.status, boundedSummary, redactedError) || "(no summary returned)";
+    const body =
+      formatSubagentPartialBody(result.status, boundedSummary, redactedError, {
+        turnsUsed: result.turnsUsed,
+        toolCalls: result.toolCalls,
+        steps: result.steps,
+        lastStopReason: result.lastStopReason,
+        mutated: result.mutated,
+      }) || "(no summary returned)";
     return `${meta}${warnings}\n\n${body}`;
   });
   return `${header}\n\n${blocks.join("\n\n---\n\n")}`;

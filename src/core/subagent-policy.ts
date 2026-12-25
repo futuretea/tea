@@ -17,6 +17,7 @@ import {
   StreamDegenerateLoopGuard,
   isWatchdogDeltaEvent,
 } from "./guard/stream-loop-guard.js";
+import { sanitizeOutboundContextEvent } from "./guard/context/message-sanitizer.js";
 import { applyDefaultBashTimeout } from "./guardrails.js";
 import {
   type SubagentActivityEvent,
@@ -35,21 +36,29 @@ import {
   HARD_MAX_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TURNS, READONLY_SUBAGENT_EXCLUDED_TOOLS,
   READONLY_SUBAGENT_TOOLS, SHELL_SUBAGENT_TOOLS, SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
   type SubagentBudget, type SubagentLiveController, type SubagentLivePolicy, type SubagentSteerResult,
-  WRITE_SUBAGENT_TOOLS, attachSubagentLiveController, buildSoftDeadlineSteerMessage,
-  clampEphemeralCacheRetention, clearCommittedPartialText, createSubagentIsolationSettings,
-  evaluateSubagentToolBlock, handleSubagentTurnEnd, isReadonlyToolAllowed,
-  isTurnBudgetReached, recordSubagentMutation, resolveSoftTimeoutDelayMs, resolveSubagentBudget,
-  resolveSubagentTools, scheduleSubagentSoftDeadline, shouldEmitFinalTurnNotice,
+  WRITE_SUBAGENT_TOOLS, applySubagentStreamOptions, attachSubagentLiveController,
+  buildSoftDeadlineSteerMessage, buildStepBudgetRampNotice,
+  clampEphemeralCacheRetention, clearCommittedPartialText, createSubagentBudgetNoticeHook,
+  createSubagentIsolationSettings, evaluateSubagentToolBlock, handleSubagentTurnEnd,
+  isFinalReportTurn, isReadonlyToolAllowed, isTurnBudgetReached, recordSubagentMutation,
+  resolveSoftTimeoutDelayMs, resolveSubagentBudget, resolveSubagentTools,
+  scheduleSubagentSoftDeadline, shouldEmitFinalTurnNotice,
+  supportsFinalTurnToolChoiceNone, wrapSubagentAbortAwareStreamFn,
 } from "./subagent/subagent-isolation.js";
-import { extractPartialAssistantText, formatSubagentPartialBody } from "./subagent/run-history.js";
+import {
+  type EmptySubagentDiagnosticContext,
+  describeEmptySubagentResult,
+  extractPartialAssistantText,
+  formatSubagentPartialBody,
+} from "./subagent/run-history.js";
 
 export {
   DEFAULT_SUBAGENT_MAX_TURNS, DEFAULT_SUBAGENT_SOFT_TIMEOUT_RATIO, DEFAULT_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TURNS,
   READONLY_SUBAGENT_EXCLUDED_TOOLS, READONLY_SUBAGENT_TOOLS, SHELL_SUBAGENT_TOOLS, SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
-  type SubagentActivityEvent, SubagentActivityLog, type SubagentBudget, type SubagentLiveController, type SubagentLivePolicy, type SubagentLiveProgress,
-  type SubagentSteerResult, type SubagentStepRecord, type SubagentUsageTotals, WRITE_SUBAGENT_TOOLS, buildSoftDeadlineSteerMessage, clampEphemeralCacheRetention,
-  createSubagentIsolationSettings, formatSubagentActivity, formatSubagentPartialBody, isReadonlyToolAllowed, isTurnBudgetReached,
-  resolveSoftTimeoutDelayMs, resolveSubagentBudget, resolveSubagentTools, shouldEmitFinalTurnNotice, summarizeSubagentToolInput,
+  type EmptySubagentDiagnosticContext, type SubagentActivityEvent, SubagentActivityLog, type SubagentBudget, type SubagentLiveController, type SubagentLivePolicy, type SubagentLiveProgress,
+  type SubagentSteerResult, type SubagentStepRecord, type SubagentUsageTotals, WRITE_SUBAGENT_TOOLS, applySubagentStreamOptions, buildSoftDeadlineSteerMessage, buildStepBudgetRampNotice, clampEphemeralCacheRetention,
+  createSubagentIsolationSettings, describeEmptySubagentResult, formatSubagentActivity, formatSubagentPartialBody, isFinalReportTurn, isReadonlyToolAllowed, isTurnBudgetReached,
+  resolveSoftTimeoutDelayMs, resolveSubagentBudget, resolveSubagentTools, shouldEmitFinalTurnNotice, summarizeSubagentToolInput, supportsFinalTurnToolChoiceNone,
 };
 
 export type SubagentEffortPolicy =
@@ -124,6 +133,7 @@ export interface SubagentResult {
   effortPolicy?: SubagentEffortPolicy;
   loadedSkills: Array<{ name: string; filePath: string }>;
   mutated: boolean;
+  lastStopReason?: string;
   toolCalls?: number;
   usage?: SubagentUsageTotals;
   steps?: SubagentStepRecord[];
@@ -179,6 +189,7 @@ interface SubagentRunTracker {
   hardDeadlineAtMs: number;
   loopTripError?: string;
   lastPartialAssistantText?: string;
+  lastAssistantStopReason?: string;
   activityLog: SubagentActivityLog;
 }
 
@@ -217,18 +228,6 @@ function createThrottledPreviewEmitter(
   };
 }
 
-function appendFinalTurnWrapUpNotice(
-  content: unknown,
-  maxTurns: number,
-): { content: Array<{ type: "text"; text: string }> } {
-  const base = Array.isArray(content) ? ([...content] as Array<{ type: "text"; text: string }>) : [];
-  base.push({
-    type: "text",
-    text: `[tea-subagent] Final turn remaining (turn ${maxTurns}/${maxTurns}). Do not call more tools — synthesize your complete findings and answer now.`,
-  });
-  return { content: base };
-}
-
 function createSubagentLoopHooks(
   request: SubagentRequest,
   effectiveGuardrails: GuardrailsConfig,
@@ -264,6 +263,34 @@ function createSubagentLoopHooks(
   };
 }
 
+function registerSubagentMessageHooks(
+  pi: ExtensionAPI,
+  request: SubagentRequest,
+  tracker: SubagentRunTracker,
+  maxTurns: number | undefined,
+  currentTurn: () => number,
+  loopHooks: ReturnType<typeof createSubagentLoopHooks>,
+  onMessageUpdate: (event: unknown) => void,
+): void {
+  pi.on("message_start", (event) => {
+    loopHooks.resetMessage();
+    if ((event.message as { role?: unknown } | undefined)?.role === "assistant") tracker.lastPartialAssistantText = undefined;
+  });
+  pi.on("message_update", (event) => {
+    if (!loopHooks.onUpdate(event)) onMessageUpdate(event);
+  });
+  pi.on("message_end", (event) => {
+    const msg = event.message as { role?: unknown; stopReason?: unknown } | undefined;
+    if (msg?.role === "assistant" && typeof msg.stopReason === "string" && msg.stopReason.trim()) {
+      tracker.lastAssistantStopReason = msg.stopReason.trim();
+    }
+    clearCommittedPartialText(tracker, event.message);
+    if (tracker.activityLog.addMessageUsage(event.message)) {
+      emitActivitySafe(request, { kind: "usage_update", turn: currentTurn(), maxTurns, usage: tracker.activityLog.getUsage() });
+    }
+  });
+}
+
 function createSubagentPolicyExtension(
   request: SubagentRequest,
   capability: SubagentCapability,
@@ -275,11 +302,13 @@ function createSubagentPolicyExtension(
 ): (pi: ExtensionAPI) => void {
   const blockedToolCallIds = new Set<string>();
   const currentTurn = () => (maxTurns !== undefined ? Math.min(maxTurns, tracker.turnsUsed + 1) : tracker.turnsUsed + 1);
-  let finalTurnHintEmitted = false;
+  const budgetNotice = createSubagentBudgetNoticeHook(maxTurns);
   const onMessageUpdate = createThrottledPreviewEmitter(request, currentTurn, maxTurns, tracker);
   const loopHooks = createSubagentLoopHooks(request, effectiveGuardrails, tracker, triggerAbort);
 
   return (pi: ExtensionAPI) => {
+    pi.on("context", (event) => sanitizeOutboundContextEvent(event));
+
     pi.on("tool_call", (event) => {
       const reason = evaluateSubagentToolBlock(event.toolName, event.input, request, capability, allowedToolSet, effectiveGuardrails);
       if (reason) {
@@ -296,32 +325,19 @@ function createSubagentPolicyExtension(
     });
 
     pi.on("tool_result", (event) => {
-      if (blockedToolCallIds.delete(event.toolCallId)) return undefined;
+      if (blockedToolCallIds.delete(event.toolCallId)) {
+        return budgetNotice.maybeAppendNotice(event.content, tracker.turnsUsed);
+      }
       const isError = Boolean(event.isError);
       recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, request.cwd, request.agentDir, tracker);
       tracker.activityLog.recordToolResult(event.toolName, isError, event.toolCallId);
       emitActivitySafe(request, { kind: "tool_result", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, isError });
       if (loopHooks.onToolResult(event as never)) return undefined;
-      if (shouldEmitFinalTurnNotice(finalTurnHintEmitted, tracker.turnsUsed, maxTurns)) {
-        finalTurnHintEmitted = true;
-        return appendFinalTurnWrapUpNotice(event.content, maxTurns);
-      }
-      return undefined;
+      return budgetNotice.maybeAppendNotice(event.content, tracker.turnsUsed);
     });
 
-    pi.on("message_start", (event) => {
-      loopHooks.resetMessage();
-      if ((event.message as { role?: unknown } | undefined)?.role === "assistant") tracker.lastPartialAssistantText = undefined;
-    });
-    pi.on("message_update", (event) => {
-      if (!loopHooks.onUpdate(event)) onMessageUpdate(event);
-    });
-    pi.on("message_end", (event) => {
-      clearCommittedPartialText(tracker, event.message);
-      if (tracker.activityLog.addMessageUsage(event.message)) {
-        emitActivitySafe(request, { kind: "usage_update", turn: currentTurn(), maxTurns, usage: tracker.activityLog.getUsage() });
-      }
-    });
+    registerSubagentMessageHooks(pi, request, tracker, maxTurns, currentTurn, loopHooks, onMessageUpdate);
+
     pi.on("turn_start", () => {
       tracker.lastPartialAssistantText = undefined;
       if (isTurnBudgetReached(tracker.turnsUsed, maxTurns)) {
@@ -333,46 +349,17 @@ function createSubagentPolicyExtension(
     });
     pi.on("turn_end", (event) => {
       handleSubagentTurnEnd({
-        pi, event, tracker, maxTurns, finalTurnHintEmitted, currentTurn, triggerAbort,
+        pi,
+        event,
+        tracker,
+        maxTurns,
+        finalTurnHintEmitted: budgetNotice.wasFinalHintEmitted(),
+        consumeMissedBudgetNotice: budgetNotice.consumeMissedNotice,
+        currentTurn,
+        triggerAbort,
         onSteerEvent: (turn, detail) => emitActivitySafe(request, { kind: "steer", turn, maxTurns, detail }),
       });
     });
-  };
-}
-
-function wrapAbortAwareStreamFn(
-  baseStreamFn: (...args: unknown[]) => unknown,
-  tracker: SubagentRunTracker,
-): (...args: unknown[]) => unknown {
-  return (modelArg: unknown, contextArg: unknown, optionsArg?: unknown) => {
-    const optSignal = (optionsArg as { signal?: AbortSignal } | undefined)?.signal;
-    if (tracker.loopTripError || tracker.turnBudgetExceeded || tracker.timedOut || tracker.abortedByParent || optSignal?.aborted) {
-      const mod = (modelArg ?? {}) as { api?: string; provider?: string; id?: string };
-      const abortedMsg = {
-        role: "assistant",
-        content: [],
-        api: mod.api ?? "unknown",
-        provider: mod.provider ?? "unknown",
-        model: mod.id ?? "unknown",
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 0,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
-        stopReason: "aborted",
-        timestamp: Date.now(),
-      };
-      return {
-        async *[Symbol.asyncIterator]() {
-          yield { type: "error", reason: "aborted", error: abortedMsg };
-        },
-        result: async () => abortedMsg,
-      };
-    }
-    return baseStreamFn(modelArg, contextArg, clampEphemeralCacheRetention(optionsArg));
   };
 }
 
@@ -420,6 +407,7 @@ function buildSubagentResult(args: {
     partialAssistantText: tracker?.lastPartialAssistantText,
     err: effectiveErr,
   });
+  const lastStopReason = tracker?.lastAssistantStopReason ?? outcome.lastStopReason;
   return {
     status: outcome.status,
     summary: outcome.summary,
@@ -433,6 +421,7 @@ function buildSubagentResult(args: {
     effortPolicy: request.effortPolicy,
     loadedSkills,
     mutated: tracker?.mutated ?? false,
+    ...(lastStopReason ? { lastStopReason } : {}),
     toolCalls: tracker?.activityLog.getTotalSteps() ?? 0,
     usage: tracker?.activityLog.getUsage() ?? createEmptySubagentUsage(),
     steps: tracker?.activityLog.getSteps() ?? [],
@@ -449,9 +438,10 @@ async function initializeSubagentSession(args: {
   excludedTools: readonly string[];
   policyExtension: (pi: ExtensionAPI) => void;
   tracker: SubagentRunTracker;
+  maxTurns: number | undefined;
   requestedModelRef: string | undefined;
 }): Promise<{ session: AgentSession; seededMessageCount: number }> {
-  const { request, capability, tools, excludedTools, policyExtension, tracker, requestedModelRef } = args;
+  const { request, capability, tools, excludedTools, policyExtension, tracker, maxTurns, requestedModelRef } = args;
   const settingsManager = createSubagentIsolationSettings();
   const appendSections = buildAppendSections(request, capability, tools);
   const catalogSkills = request.catalogSkills;
@@ -490,7 +480,7 @@ async function initializeSubagentSession(args: {
   const { session } = created;
   const seededMessageCount = session.messages.length;
   const agentWithStream = session.agent as unknown as { streamFunction: (...a: unknown[]) => unknown };
-  agentWithStream.streamFunction = wrapAbortAwareStreamFn(request.streamFn ?? agentWithStream.streamFunction, tracker);
+  agentWithStream.streamFunction = wrapSubagentAbortAwareStreamFn(request.streamFn ?? agentWithStream.streamFunction, tracker, maxTurns);
 
   request.onSessionCreated?.({
     activeTools: session.getActiveToolNames(),
@@ -545,7 +535,7 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
   // Register parent abort listener BEFORE async init so cancellations during reload/createAgentSession are never lost.
   request.signal?.addEventListener("abort", onParentAbort, { once: true });
   try {
-    const initialized = await initializeSubagentSession({ request, capability, tools, excludedTools, policyExtension, tracker, requestedModelRef });
+    const initialized = await initializeSubagentSession({ request, capability, tools, excludedTools, policyExtension, tracker, maxTurns: budget.maxTurns, requestedModelRef });
     session = initialized.session;
     seededMessageCount = initialized.seededMessageCount;
 

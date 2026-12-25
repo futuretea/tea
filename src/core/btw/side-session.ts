@@ -15,6 +15,7 @@ import {
 } from "./main-sync.js";
 import type { GuardrailsConfig } from "../config-schema.js";
 import type { PlanModeGuardState } from "../guard/plan-guard.js";
+import { sanitizeOutboundContextEvent } from "../guard/context/message-sanitizer.js";
 import { applyDefaultBashTimeout, detectGitWriteSubcommand, evaluateToolCallGuardrail } from "../guardrails.js";
 import { toPiUsageRecord } from "../subagent/usage-bridge.js";
 import type { TurnUsageBreakdown } from "../tui/turn-telemetry.js";
@@ -177,6 +178,7 @@ function createBtwGuardExtension(options: {
   consumeMainSessionDelta: () => string | null;
 }): (pi: ExtensionAPI) => void {
   return (pi: ExtensionAPI) => {
+    pi.on("context", (event) => sanitizeOutboundContextEvent(event));
     let boundaryInjected = false;
     pi.on("before_agent_start", () => {
       const parts: string[] = [];

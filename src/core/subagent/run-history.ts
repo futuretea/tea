@@ -4,6 +4,7 @@ import {
   type SubagentStepRecord,
   type SubagentUsageTotals,
   mergeSubagentUsages,
+  sanitizeSubagentDisplayText,
 } from "./activity-log.js";
 
 export const MAX_SUBAGENT_HISTORY_ENTRIES = 12;
@@ -53,20 +54,86 @@ const PARTIAL_OUTPUT_LABELS: Readonly<Record<"turn_budget_exceeded" | "timeout" 
   error: "Partial output produced before failure (incomplete evidence, not a final conclusion):",
 };
 
+export interface EmptySubagentDiagnosticContext {
+  readonly turnsUsed: number;
+  readonly toolCalls?: number;
+  readonly steps?: ReadonlyArray<SubagentStepRecord>;
+  readonly lastStopReason?: string;
+  readonly mutated?: boolean;
+}
+
+const EMPTY_SUBAGENT_OPENERS: Readonly<
+  Record<"completed" | "turn_budget_exceeded" | "timeout" | "aborted" | "error", string>
+> = {
+  completed: "The subagent finished without writing a final answer.",
+  turn_budget_exceeded: "The subagent reached its turn limit without writing a final answer.",
+  timeout: "The subagent timed out without writing a final answer.",
+  aborted: "The subagent was aborted without writing a final answer.",
+  error: "The subagent ended without writing a final answer.",
+};
+
+function isToolStepRecord(step: SubagentStepRecord): boolean {
+  return !(step.toolName === "steer" && step.toolCallId === undefined);
+}
+
+export function describeEmptySubagentResult(
+  opts: EmptySubagentDiagnosticContext & {
+    readonly status: "completed" | "turn_budget_exceeded" | "timeout" | "aborted" | "error";
+  },
+): string {
+  const parts: string[] = [EMPTY_SUBAGENT_OPENERS[opts.status]];
+  const toolSteps = (opts.steps ?? []).filter(isToolStepRecord);
+  const totalToolCalls = Math.max(opts.toolCalls ?? 0, toolSteps.length);
+  const turns = Math.max(0, Math.floor(opts.turnsUsed));
+
+  if (totalToolCalls > 0) {
+    if (toolSteps.length > 0) {
+      const counted = new Map<string, number>();
+      for (const step of toolSteps) {
+        const name = sanitizeSubagentDisplayText(step.toolName) || "tool";
+        counted.set(name, (counted.get(name) ?? 0) + 1);
+      }
+      const counts = [...counted.entries()].map(([n, c]) => (c > 1 ? `${n}×${c}` : n));
+      if (totalToolCalls > toolSteps.length) counts.push("...");
+      parts.push(`It ran ${totalToolCalls} tool call(s) over ${turns} turn(s): ${counts.join(", ")}.`);
+    } else {
+      parts.push(`It ran ${totalToolCalls} tool call(s) over ${turns} turn(s).`);
+    }
+  } else {
+    parts.push(`It ran no tools over ${turns} turn(s).`);
+  }
+
+  const safeStopReason = opts.lastStopReason ? sanitizeSubagentDisplayText(opts.lastStopReason) : "";
+  if (safeStopReason) {
+    parts.push(`Finish reason: ${safeStopReason}.`);
+    if (safeStopReason === "length") {
+      parts.push("That means it hit the output token limit before finishing — re-run with a narrower task.");
+    }
+  }
+  if (opts.mutated) {
+    parts.push("Workspace files were modified during this run.");
+  }
+  parts.push("Treat this as an INCOMPLETE result: inspect any workspace changes or re-run with a more specific instruction.");
+  return parts.join(" ");
+}
+
 export function formatSubagentPartialBody(
   status: "completed" | "turn_budget_exceeded" | "timeout" | "aborted" | "error",
   boundedSummary: string,
   redactedError: string | undefined,
+  emptyDiagnostic?: EmptySubagentDiagnosticContext,
 ): string {
   if (status === "completed") {
     if (boundedSummary && redactedError) return `${boundedSummary}\n\nError: ${redactedError}`;
     if (redactedError) return `Error: ${redactedError}`;
-    return boundedSummary;
+    if (boundedSummary) return boundedSummary;
+    return emptyDiagnostic ? describeEmptySubagentResult({ status, ...emptyDiagnostic }) : "";
   }
   const labeledSummary = boundedSummary ? `${PARTIAL_OUTPUT_LABELS[status]}\n${boundedSummary}` : "";
   if (redactedError && labeledSummary) return `Error: ${redactedError}\n\n${labeledSummary}`;
   if (redactedError) return `Error: ${redactedError}`;
-  return labeledSummary;
+  if (labeledSummary) return labeledSummary;
+  return emptyDiagnostic ? describeEmptySubagentResult({ status, ...emptyDiagnostic }) : "";
 }
 
 export function extractAssistantSummary(messages: ReadonlyArray<unknown>): string {
@@ -132,6 +199,17 @@ function formatFallbackError(err: unknown): string {
   return err !== undefined ? String(err) : "Subagent failed.";
 }
 
+function extractLastAssistantStopReason(messages: ReadonlyArray<unknown>): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== "object") continue;
+    const rec = msg as { role?: unknown; stopReason?: unknown };
+    if (rec.role !== "assistant") continue;
+    return typeof rec.stopReason === "string" && rec.stopReason.trim() ? rec.stopReason.trim() : undefined;
+  }
+  return undefined;
+}
+
 export function resolveSubagentSegmentOutcome(args: {
   rawStatus: "completed" | "turn_budget_exceeded" | "timeout" | "aborted" | "error";
   sessionMessages: ReadonlyArray<unknown> | undefined;
@@ -141,6 +219,7 @@ export function resolveSubagentSegmentOutcome(args: {
 }): {
   status: "completed" | "turn_budget_exceeded" | "timeout" | "aborted" | "error";
   summary: string;
+  lastStopReason?: string;
   error?: string;
   messages?: unknown[];
 } {
@@ -156,9 +235,11 @@ export function resolveSubagentSegmentOutcome(args: {
   const segmentMessages = sessionMessages.length >= seededMessageCount ? sessionMessages.slice(seededMessageCount) : sessionMessages;
   const assistantError = rawStatus === "completed" ? extractAssistantErrorMessage(segmentMessages) : undefined;
   const status = assistantError ? "error" : rawStatus;
+  const lastStopReason = extractLastAssistantStopReason(segmentMessages);
   return {
     status,
     summary: resolveSegmentSummary(status, segmentMessages, fallbackPartial),
+    ...(lastStopReason ? { lastStopReason } : {}),
     error: status === "error" ? assistantError ?? formatFallbackError(err) : undefined,
     messages: extractResumableMessages(sessionMessages),
   };
