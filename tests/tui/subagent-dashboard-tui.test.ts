@@ -25,6 +25,7 @@ import {
 import {
   BG_SUBAGENT_RESULT_MESSAGE_TYPE,
   BackgroundSubagentManager,
+  registerBackgroundSubagentRenderer,
 } from "../../src/extensions/subagent/background-manager.js";
 import {
   ForegroundSubagentTracker,
@@ -1761,5 +1762,147 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     });
 
     handle.finish();
+  });
+
+  it("batches busy background subagent completions via turn_end steer, renders batch cards, parks on abort, and suppresses consumed resume runs", async () => {
+    const repo = makeTempDir("tea-bg-sub-proj-");
+    const agentDir = makeTempDir("tea-bg-sub-home-");
+    const runtime = await ModelRuntime.create({
+      authPath: join(agentDir, "auth.json"),
+      modelsPath: null,
+      allowModelNetwork: false,
+      refreshOnCreate: false,
+    });
+    const model = runtime.getModels()[0]!;
+    await runtime.setRuntimeApiKey(model.provider, "test-offline-key-0000");
+    const activeRuns = new Map<string, ActiveSubagentWidgetEntry>();
+    const historyStore = new SubagentRunHistoryStore();
+    const runtimeCache = { get: async () => runtime } as unknown as SessionModelRuntimeCache;
+
+    let idle = false;
+    const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+    const sent: Array<{ msg: Record<string, unknown>; opts: Record<string, unknown> }> = [];
+    const renderers = new Map<string, (message: unknown, options: unknown, theme: unknown) => { render(w: number): string[] }>();
+    const pi = {
+      on(event: string, fn: (event: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      sendMessage(msg: Record<string, unknown>, opts: Record<string, unknown>) {
+        sent.push({ msg, opts });
+      },
+      appendUsage() {},
+      registerMessageRenderer(
+        customType: string,
+        renderer: (message: unknown, options: unknown, theme: unknown) => { render(w: number): string[] },
+      ) {
+        renderers.set(customType, renderer);
+      },
+    } as unknown as ExtensionAPI;
+
+    const ctx = {
+      cwd: repo,
+      mode: "tui",
+      hasUI: true,
+      isIdle: () => idle,
+      ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {} },
+    } as unknown as ExtensionContext;
+
+    const emit = async (event: string, payload: unknown = {}) => {
+      for (const fn of handlers.get(event) ?? []) await fn(payload, ctx);
+    };
+
+    registerBackgroundSubagentRenderer(pi);
+    const bgManager = new BackgroundSubagentManager(activeRuns, { pi });
+    const makeStreamFn = (text: string) => (m: unknown) => {
+      const mod = m as { api: string; provider: string; id: string };
+      const msg = {
+        role: "assistant",
+        content: [{ type: "text", text }],
+        api: mod.api,
+        provider: mod.provider,
+        model: mod.id,
+        usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "stop",
+        timestamp: Date.now(),
+      };
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "done", reason: "stop", message: msg };
+        },
+        result: async () => msg,
+      };
+    };
+
+    bgManager.launch({
+      request: { prompt: "audit one", cwd: repo, agentDir, agentName: "explorer", capability: "readonly", model, streamFn: makeStreamFn("Finding Alpha.") },
+      skipped: [],
+      ctx,
+      pi,
+      historyStore,
+      runtimeCache,
+    });
+    bgManager.launch({
+      request: { prompt: "audit two", cwd: repo, agentDir, agentName: "reviewer", capability: "readonly", model, streamFn: makeStreamFn("Finding Beta.") },
+      skipped: [],
+      ctx,
+      pi,
+      historyStore,
+      runtimeCache,
+    });
+
+    const deadline = Date.now() + 5000;
+    while (bgManager.listRunning().length > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(bgManager.listRunning()).toEqual([]);
+    // Busy session does not fire followUp immediately.
+    expect(sent).toHaveLength(0);
+
+    // Completed turn_end merges both into one steer batch.
+    await emit("turn_end", { outcome: "completed" });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "steer" });
+    expect(sent[0]!.msg.customType).toBe(BG_SUBAGENT_RESULT_MESSAGE_TYPE);
+    expect(String(sent[0]!.msg.content)).toContain("Finding Alpha.");
+    expect(String(sent[0]!.msg.content)).toContain("Finding Beta.");
+    expect(sent[0]!.msg.details).toMatchObject({ batch: true, count: 2 });
+
+    // Batch renderer draws both subagent cards cleanly when collapsed and expanded.
+    const renderer = renderers.get(BG_SUBAGENT_RESULT_MESSAGE_TYPE)!;
+    const expandedText = renderer(sent[0]!.msg, { expanded: true }, ANSI_THEME).render(100).map(stripAnsi).join("\n");
+    expect(expandedText).toContain("Finding Alpha.");
+    expect(expandedText).toContain("Finding Beta.");
+
+    // Esc abort before message_end parks the batch quietly via nextTurn.
+    await emit("agent_settled", { aborted: true });
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.opts).toEqual({ triggerTurn: false, deliverAs: "nextTurn" });
+    await emit("message_end", {
+      message: { role: "custom", customType: BG_SUBAGENT_RESULT_MESSAGE_TYPE, details: sent[1]!.msg.details },
+    });
+
+    // Launching a 3rd run while busy and marking its runId consumed (simulating resume) suppresses notification.
+    const third = bgManager.launch({
+      request: { prompt: "audit three", cwd: repo, agentDir, agentName: "explorer", capability: "readonly", model, streamFn: makeStreamFn("Finding Gamma.") },
+      skipped: [],
+      ctx,
+      pi,
+      historyStore,
+      runtimeCache,
+    });
+    expect(third.ok).toBe(true);
+    const deadline3 = Date.now() + 5000;
+    while (bgManager.listRunning().length > 0 && Date.now() < deadline3) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const runId3 = third.ok ? bgManager.getCompletedHistoryIdMap()[third.bgId] : undefined;
+    expect(runId3).toBeTruthy();
+    bgManager.markConsumedByRunId(runId3);
+    idle = true;
+    await emit("turn_end", { outcome: "completed" });
+    await emit("agent_settled", { aborted: false });
+    expect(sent).toHaveLength(2);
   });
 });

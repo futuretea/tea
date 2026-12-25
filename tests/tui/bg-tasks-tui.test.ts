@@ -799,7 +799,8 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
 });
 
 describe("background_task wakeOnExit delivery", () => {
-  function setupWakeHarness(options: { withRenderer?: boolean; sendImpl?: () => void } = {}) {
+  function setupWakeHarness(options: { withRenderer?: boolean; sendImpl?: () => void; idle?: boolean } = {}) {
+    let idle = options.idle ?? true;
     const manager = createTestManager();
     const cwd = makeTempDir("tea-bg-wake-cwd-");
     const env = { ...process.env, TEA_HOME: makeTempDir("tea-bg-wake-home-") };
@@ -836,11 +837,12 @@ describe("background_task wakeOnExit delivery", () => {
 
     registerBgTasksExtension(pi, env, manager);
     const tool = tools.get(BG_TASK_TOOL_NAME)!;
-    const { ctx, notifications } = createMockCtx({ cwd, mode: "tui" });
+    const { ctx: baseCtx, notifications } = createMockCtx({ cwd, mode: "tui" });
+    const ctx = Object.assign(baseCtx, { isIdle: () => idle }) as ExtensionContext;
 
-    const emitLifecycle = async (event: string) => {
+    const emitLifecycle = async (event: string, payload: unknown = { reason: "reload" }) => {
       for (const fn of handlers.get(event) ?? []) {
-        await fn({ reason: "reload" }, ctx);
+        await fn(payload, ctx);
       }
     };
 
@@ -851,7 +853,26 @@ describe("background_task wakeOnExit delivery", () => {
       return res.details.task.id;
     };
 
-    return { manager, ctx, notifications, sendMessageMock, renderers, startTask, emitLifecycle };
+    const readLogs = async (id: string) =>
+      tool.execute("w-logs", { action: "logs", id }, undefined, undefined, ctx);
+
+    const stopTask = async (id: string) =>
+      tool.execute("w-stop", { action: "stop", id }, undefined, undefined, ctx);
+
+    return {
+      manager,
+      ctx,
+      notifications,
+      sendMessageMock,
+      renderers,
+      startTask,
+      readLogs,
+      stopTask,
+      emitLifecycle,
+      setIdle: (next: boolean) => {
+        idle = next;
+      },
+    };
   }
 
   const exitNode = (script: string) => `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`;
@@ -942,6 +963,55 @@ describe("background_task wakeOnExit delivery", () => {
     const bareManager = createTestManager();
     const bareEnv = { ...process.env, TEA_HOME: makeTempDir("tea-bg-wake-bare-") };
     expect(() => createExtensionHarness(bareManager, bareEnv)).not.toThrow();
+  });
+
+  it("batches busy wakeOnExit completions into one turn_end steer, parks via nextTurn on abort, and suppresses after terminal logs read", async () => {
+    const h = setupWakeHarness({ idle: false });
+    const id1 = await h.startTask(exitNode("console.log('first-done'); process.exit(0);"), { wakeOnExit: true, label: "job-1" });
+    await waitFor(() => h.manager.get(id1)?.status !== "running");
+    const id2 = await h.startTask(exitNode("console.log('second-fail'); process.exit(3);"), { wakeOnExit: true, label: "job-2" });
+    await waitFor(() => h.manager.get(id2)?.status !== "running");
+
+    // Busy session must not fire followUp immediately.
+    expect(h.sendMessageMock).not.toHaveBeenCalled();
+
+    // turn_end merges both into a single steer batch.
+    await h.emitLifecycle("turn_end", { outcome: "completed" });
+    expect(h.sendMessageMock).toHaveBeenCalledTimes(1);
+    const [batchMsg, batchOpts] = h.sendMessageMock.mock.calls[0] as [Record<string, unknown>, Record<string, unknown>];
+    expect(batchOpts).toEqual({ triggerTurn: true, deliverAs: "steer" });
+    expect(batchMsg.details).toMatchObject({ batch: true, count: 2, status: "failed", taskIds: [id1, id2] });
+    expect(String(batchMsg.content)).toContain("[2 background tasks finished]");
+    expect(String(batchMsg.content)).toContain("first-done");
+    expect(String(batchMsg.content)).toContain("second-fail");
+
+    // No message_end arrived before Esc -> agent_settled({ aborted: true }) parks quietly via nextTurn.
+    await h.emitLifecycle("agent_settled", { aborted: true });
+    expect(h.sendMessageMock).toHaveBeenCalledTimes(2);
+    const [parkedMsg, parkedOpts] = h.sendMessageMock.mock.calls[1] as [Record<string, unknown>, Record<string, unknown>];
+    expect(parkedOpts).toEqual({ triggerTurn: false, deliverAs: "nextTurn" });
+    expect(parkedMsg.details).toMatchObject({ batch: true, count: 2 });
+
+    // Ack parked batch on next user turn's message_end.
+    await h.emitLifecycle("message_end", {
+      message: { role: "custom", customType: "tea-bg-task-exit", details: parkedMsg.details },
+    });
+
+    // If model inspects terminal logs before turn_end, the redundant wake is suppressed.
+    const id3 = await h.startTask(exitNode("console.log('inspected-already'); process.exit(0);"), { wakeOnExit: true });
+    await waitFor(() => h.manager.get(id3)?.status !== "running");
+    await h.readLogs(id3);
+    await h.emitLifecycle("turn_end", { outcome: "completed" });
+    await h.emitLifecycle("agent_settled", { aborted: false });
+    expect(h.sendMessageMock).toHaveBeenCalledTimes(2);
+
+    // Calling stop with a leading "#" on an already-exited task still normalizes ID and suppresses wake.
+    const id4 = await h.startTask(exitNode("console.log('hash-stopped'); process.exit(0);"), { wakeOnExit: true });
+    await waitFor(() => h.manager.get(id4)?.status !== "running");
+    await h.stopTask(`#${id4}`);
+    await h.emitLifecycle("turn_end", { outcome: "completed" });
+    await h.emitLifecycle("agent_settled", { aborted: false });
+    expect(h.sendMessageMock).toHaveBeenCalledTimes(2);
   });
 
   it("scales /tasks log viewport with terminal height, adapts PageDown step, and preserves Esc on 60-col panes", () => {

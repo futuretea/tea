@@ -97,13 +97,14 @@ export async function executeConfiguredSubagent(args: {
   historyStore: SubagentRunHistoryStore; signal?: AbortSignal;
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
   ctx: ExtensionContext; env: NodeJS.ProcessEnv; pi: ExtensionAPI; runtimeCache: SessionModelRuntimeCache;
-  stoppable?: boolean; onWorkspaceMutated?: () => void;
+  stoppable?: boolean; onWorkspaceMutated?: () => void; onResumed?: (runId: string) => void;
 }): Promise<{ text: string; result?: SubagentResult; isError?: boolean; stale?: boolean }> {
   const scope = args.foregroundTracker.createScopedSignal(args.signal);
   const resolved = resolveConfiguredSubagentInput({ ...args, signal: scope.signal });
   if (!resolved.ok) { scope.dispose(); return { text: resolved.errorText, isError: true }; }
 
   const { request, skipped, resumedId, resumeMessages, resumeSessionId } = resolved;
+  if (resumedId) args.onResumed?.(resumedId);
   const role = request.agentName ?? "subagent";
   const capability = request.capability ?? "readonly";
   const model = formatModelRef(request.model);

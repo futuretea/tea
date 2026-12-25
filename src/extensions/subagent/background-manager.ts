@@ -22,6 +22,11 @@ import { makeToggleableLinesComponent } from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { type SessionModelRuntimeCache, recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
 import { readSessionPlanState } from "../plan/plan-state.js";
+import {
+  type BgNotificationHost,
+  type BgNotificationItem,
+  createBgNotificationHost,
+} from "../session/bg-notification-delivery.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import {
   createSingleActivityUpdater,
@@ -81,20 +86,85 @@ export interface BackgroundLaunchResult {
   readonly effort?: string;
 }
 
+interface BgSubagentDeliveryPayload {
+  readonly bgId: string;
+  readonly content: string;
+  readonly result: SubagentResult;
+}
+
+interface BgSubagentBatchItem {
+  readonly bgId: string;
+  readonly content: string;
+  readonly result: SubagentResult;
+}
+
+interface BgSubagentBatchDetails {
+  readonly batch: true;
+  readonly count: number;
+  readonly items: ReadonlyArray<BgSubagentBatchItem>;
+}
+
+function isBgSubagentBatchDetails(value: unknown): value is BgSubagentBatchDetails {
+  if (!value || typeof value !== "object") return false;
+  const rec = value as Record<string, unknown>;
+  return rec.batch === true && Array.isArray(rec.items);
+}
+
+function buildBgSubagentDeliveryMessage(items: ReadonlyArray<BgNotificationItem<BgSubagentDeliveryPayload>>): {
+  content: string;
+  details: Record<string, unknown>;
+} {
+  if (items.length === 1) {
+    const only = items[0]!;
+    return {
+      content: only.payload.content,
+      details: { ...only.payload.result },
+    };
+  }
+  return {
+    content: items.map((item) => item.payload.content).join("\n\n"),
+    details: {
+      batch: true,
+      count: items.length,
+      items: items.map((item) => ({
+        bgId: item.payload.bgId,
+        content: item.payload.content,
+        result: item.payload.result,
+      })),
+    },
+  };
+}
+
 export function registerBackgroundSubagentRenderer(pi: ExtensionAPI): void {
   if (typeof pi.registerMessageRenderer !== "function") return;
   pi.registerMessageRenderer(BG_SUBAGENT_RESULT_MESSAGE_TYPE, (message, options, theme) => {
     const contentText = typeof message.content === "string" ? message.content : "";
     const keyHintFn = (options as { keyHint?: (binding: string, desc: string) => string } | undefined)?.keyHint;
     const expandHint = typeof keyHintFn === "function" ? keyHintFn("app.tools.expand", "to expand") : undefined;
-    return makeToggleableLinesComponent(options.expanded, (width, isExpanded) =>
-      renderSubagentResultLines(
+    return makeToggleableLinesComponent(options.expanded, (width, isExpanded) => {
+      if (isBgSubagentBatchDetails(message.details)) {
+        const lines: string[] = [];
+        for (let i = 0; i < message.details.items.length; i += 1) {
+          const item = message.details.items[i]!;
+          if (i > 0) lines.push("");
+          lines.push(
+            ...renderSubagentResultLines(
+              { content: [{ type: "text", text: item.content }], details: item.result },
+              { expanded: isExpanded, isPartial: false, padX: 1, ...(expandHint ? { expandHint } : {}) },
+              width,
+              theme as FooterThemeAdapter,
+            ),
+          );
+        }
+        return lines;
+      }
+      return renderSubagentResultLines(
         { content: [{ type: "text", text: contentText }], details: message.details },
         { expanded: isExpanded, isPartial: false, padX: 1, ...(expandHint ? { expandHint } : {}) },
         width,
         theme as FooterThemeAdapter,
-      ),
-    );
+      );
+    });
   });
 }
 
@@ -118,22 +188,62 @@ function createBackgroundLivePolicyResolver(
   };
 }
 
+function notifyUiSafe(ctx: ExtensionContext | null, message: string): boolean {
+  try {
+    ctx?.ui?.notify?.(message, "info");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export class BackgroundSubagentManager {
   private readonly running = new Map<string, ActiveBgRun>();
   private readonly completedHistoryIds = new Map<string, string>();
+  private readonly runIdToBgId = new Map<string, string>();
   private nextSeq = 0;
   private sessionEpoch = 0;
   private onChange?: () => void;
+  private attachedPi?: ExtensionAPI;
+  private deliveryHost?: BgNotificationHost<BgSubagentDeliveryPayload>;
 
   private readonly onWorkspaceMutated?: () => void;
   private readonly runSubagentImpl: typeof runSubagent;
 
   constructor(
     private readonly activeRuns: Map<string, ActiveSubagentWidgetEntry>,
-    options?: { onWorkspaceMutated?: () => void; runSubagentImpl?: typeof runSubagent },
+    options?: { pi?: ExtensionAPI; onWorkspaceMutated?: () => void; runSubagentImpl?: typeof runSubagent },
   ) {
     this.onWorkspaceMutated = options?.onWorkspaceMutated;
     this.runSubagentImpl = options?.runSubagentImpl ?? runSubagent;
+    if (options?.pi) this.attachExtension(options.pi);
+  }
+
+  attachExtension(pi: ExtensionAPI): void {
+    if (this.attachedPi === pi && this.deliveryHost) {
+      this.deliveryHost.activate();
+      return;
+    }
+    this.deliveryHost?.dispose();
+    this.attachedPi = pi;
+    this.deliveryHost = createBgNotificationHost<BgSubagentDeliveryPayload>({
+      pi,
+      customType: BG_SUBAGENT_RESULT_MESSAGE_TYPE,
+      manageSessionLifecycle: false,
+      measureItemChars: (item) => item.payload.content.length,
+      buildMessage: (items) => buildBgSubagentDeliveryMessage(items),
+      onDeliveryError: (items, _err, ctx) => {
+        for (const item of items) {
+          notifyUiSafe(ctx, `Background subagent ${item.payload.bgId} finished (${item.payload.result.status}).`);
+        }
+      },
+    });
+  }
+
+  markConsumedByRunId(runId: string | undefined): void {
+    if (!runId) return;
+    const bgId = this.runIdToBgId.get(runId);
+    if (bgId) this.deliveryHost?.markConsumed(bgId);
   }
 
   setOnChange(listener: (() => void) | undefined): void {
@@ -147,15 +257,31 @@ export class BackgroundSubagentManager {
   private recordCompletedHistoryId(bgId: string, runId: string | undefined): void {
     if (!runId) return;
     this.completedHistoryIds.set(bgId, runId);
+    this.runIdToBgId.set(runId, bgId);
     if (this.completedHistoryIds.size > 32) {
       const oldest = this.completedHistoryIds.keys().next().value;
-      if (oldest !== undefined) this.completedHistoryIds.delete(oldest);
+      if (oldest !== undefined) {
+        const oldestRunId = this.completedHistoryIds.get(oldest);
+        this.completedHistoryIds.delete(oldest);
+        if (oldestRunId) this.runIdToBgId.delete(oldestRunId);
+      }
     }
   }
 
   resetSession(): void {
     this.sessionEpoch += 1;
     this.completedHistoryIds.clear();
+    this.runIdToBgId.clear();
+    this.deliveryHost?.activate();
+    this.deliveryHost?.reset();
+    this.abortAll();
+  }
+
+  disposeSession(): void {
+    this.sessionEpoch += 1;
+    this.completedHistoryIds.clear();
+    this.runIdToBgId.clear();
+    this.deliveryHost?.dispose();
     this.abortAll();
   }
 
@@ -172,6 +298,7 @@ export class BackgroundSubagentManager {
     const id = rawId.trim().replace(/^#/, "");
     const entry = this.running.get(id);
     if (!entry) return false;
+    this.deliveryHost?.markConsumed(id);
     entry.controller.abort();
     return true;
   }
@@ -291,6 +418,8 @@ export class BackgroundSubagentManager {
       };
     }
 
+    this.attachExtension(args.pi);
+
     const bgId = `sa-${++this.nextSeq}`;
     const role = args.request.agentName ?? "subagent";
     const model = formatModelRef(args.request.model);
@@ -400,22 +529,17 @@ export class BackgroundSubagentManager {
 
     if (!publicResult || this.sessionEpoch !== params.startEpoch) return;
     if (params.entry.controller.signal.aborted) {
-      params.ctx.ui?.notify?.(`Background subagent #${params.entry.id} stopped.`, "info");
+      this.deliveryHost?.markConsumed(params.entry.id);
+      notifyUiSafe(params.ctx, `Background subagent #${params.entry.id} stopped.`);
       return;
     }
     const output = formatSubagentOutput("subagent", publicResult, params.skipped);
-    try {
-      params.pi.sendMessage(
-        {
-          customType: BG_SUBAGENT_RESULT_MESSAGE_TYPE,
-          content: `[background ${params.entry.id} finished]\n${output}`,
-          display: true,
-          details: publicResult,
-        },
-        { triggerTurn: true, deliverAs: "followUp" },
-      );
-    } catch {
-      params.ctx.ui?.notify?.(`Background subagent ${params.entry.id} finished (${publicResult.status}).`, "info");
-    }
+    const content = `[background ${params.entry.id} finished]\n${output}`;
+    this.deliveryHost?.notifyReady(
+      params.entry.id,
+      { bgId: params.entry.id, content, result: publicResult },
+      params.ctx,
+      Date.now(),
+    );
   }
 }

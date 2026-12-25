@@ -443,12 +443,30 @@ function notifyBgTaskTransition(ctx: ExtensionContext | null, event: BgTaskEvent
   }
 }
 
+function syncWakeAfterBgTool(
+  params: BgTaskToolParams,
+  result: BgTaskToolResult,
+  ctx: ExtensionContext,
+  wake: Pick<BgTaskWakeController, "arm" | "markConsumed">,
+): void {
+  const task = (result.details as { task?: { id?: unknown; status?: unknown } }).task;
+  const taskId = typeof task?.id === "string" ? task.id : undefined;
+  if (params.action === "start" && params.wakeOnExit === true && taskId) {
+    wake.arm(taskId, ctx);
+  } else if (params.action === "logs" && taskId && task?.status !== "running") {
+    wake.markConsumed(taskId);
+  } else if (params.action === "stop") {
+    const normalizedId = taskId ?? params.id?.trim().replace(/^#/, "");
+    if (normalizedId) wake.markConsumed(normalizedId);
+  }
+}
+
 function registerBgTaskTool(
   pi: ExtensionAPI,
   manager: BgProcessManager,
   env: NodeJS.ProcessEnv,
   activateCtx: (ctx: ExtensionContext) => void,
-  wake: Pick<BgTaskWakeController, "arm">,
+  wake: Pick<BgTaskWakeController, "arm" | "markConsumed">,
 ): void {
   pi.on("tool_call", (event, ctx) => {
     if (event.toolName !== BG_TASK_TOOL_NAME) return undefined;
@@ -487,10 +505,7 @@ function registerBgTaskTool(
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       activateCtx(ctx);
       const result = executeBgTaskTool(params, ctx, manager, env);
-      if (params.action === "start" && params.wakeOnExit === true) {
-        const task = (result.details as { task?: { id?: unknown } }).task;
-        if (task && typeof task.id === "string") wake.arm(task.id, ctx);
-      }
+      syncWakeAfterBgTool(params, result, ctx, wake);
       return result;
     },
   });

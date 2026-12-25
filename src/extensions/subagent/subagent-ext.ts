@@ -157,6 +157,7 @@ function registerSingleSubagentTool(
       if (params.background === true) {
         const resolved = resolveConfiguredSubagentInput({ task: params, mode: "configured", toolLabel: "subagent", historyStore, signal, ctx, env });
         if (!resolved.ok) return { content: [{ type: "text", text: resolved.errorText }], details: undefined, isError: true };
+        if (resolved.resumedId) bgManager.markConsumedByRunId(resolved.resumedId);
         const launched = bgManager.launch({ ...resolved, ctx, pi, env, historyStore, runtimeCache });
         if (!launched.ok) return { content: [{ type: "text", text: launched.errorText }], details: undefined, isError: true };
         return {
@@ -164,7 +165,11 @@ function registerSingleSubagentTool(
           details: { status: "running_background", ...launched },
         };
       }
-      const outcome = await executeConfiguredSubagent({ task: params, mode: "configured", toolLabel: "subagent", runKey: `sub:${toolCallId}`, activeRuns, foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache });
+      const outcome = await executeConfiguredSubagent({
+        task: params, mode: "configured", toolLabel: "subagent", runKey: `sub:${toolCallId}`,
+        activeRuns, foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache,
+        onResumed: (runId) => bgManager.markConsumedByRunId(runId),
+      });
       return { content: [{ type: "text", text: outcome.text }], details: outcome.result, ...(outcome.isError ? { isError: true } : {}) };
     },
   });
@@ -248,7 +253,7 @@ function registerSubagentLifecycleHooks(args: {
   pi.on("session_shutdown", (_event, ctx) => {
     blink.stop();
     onSessionLifecycleChange();
-    bgManager.resetSession();
+    bgManager.disposeSession();
     foregroundTracker.resetSession();
     activeRuns.clear();
     historyStore.clear();
@@ -311,7 +316,11 @@ function registerAgentsSlashCommand(args: {
         onOverrideCommand: (kind, overrideArgs) =>
           executeSubagentOverrideCommand({ kind, rawArgs: overrideArgs, pi, ctx, env, completionCache, loadRuntime }),
         runTask: (task) =>
-          executeConfiguredSubagent({ task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`, activeRuns, foregroundTracker, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache, stoppable: true, onWorkspaceMutated }),
+          executeConfiguredSubagent({
+            task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`,
+            activeRuns, foregroundTracker, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache,
+            stoppable: true, onWorkspaceMutated, onResumed: (runId) => bgManager.markConsumedByRunId(runId),
+          }),
       });
     },
   });
@@ -328,7 +337,7 @@ export function registerSubagentExtension(
   const completionCache = createCompletionCache();
   const blink = createSubagentBlinkController();
   const runtimeCache = new SessionModelRuntimeCache();
-  const bgManager = new BackgroundSubagentManager(activeRuns, onWorkspaceMutated ? { onWorkspaceMutated } : undefined);
+  const bgManager = new BackgroundSubagentManager(activeRuns, { pi, ...(onWorkspaceMutated ? { onWorkspaceMutated } : {}) });
   let sessionEpoch = 0;
   let closeActiveDashboard: (() => void) | null = null;
   const onSessionLifecycleChange = () => {
