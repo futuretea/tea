@@ -27,6 +27,12 @@ import {
   pruneEmptyRoleOverride,
   readSessionSubagentOverrides,
 } from "./subagent-overrides.js";
+import {
+  type InputUiLike,
+  createUnifiedSubagentSteerer,
+  promptAndSteerSubagentInPlace,
+  sanitizeSteerError,
+} from "./subagent-steer.js";
 
 const CLEAR_OVERRIDE_LABEL = "(clear override — inherit default)";
 
@@ -218,6 +224,18 @@ async function selectSubagentSettingInPlace(params: {
   });
 }
 
+function resolvePrefillEditorText(action: SubagentDashboardAction): string | undefined {
+  if (action.kind === "prefill_resume") return `/agents resume #${action.runId} `;
+  if (action.kind === "prefill_launch") return action.agentName ? `/agents @${action.agentName} ` : "/agents ";
+  if (action.kind === "prefill_model" || action.kind === "select_model") {
+    return action.role ? `/agents model @${action.role} ` : "/agents model ";
+  }
+  if (action.kind === "prefill_steer" || action.kind === "steer_running") {
+    return `/agents steer #${action.runId} `;
+  }
+  return undefined;
+}
+
 export function applyDashboardAction(
   action: SubagentDashboardAction,
   pi: ExtensionAPI,
@@ -226,16 +244,9 @@ export function applyDashboardAction(
   foregroundTracker?: ForegroundSubagentTracker,
 ): void {
   if (action.kind === "close") return;
-  if (action.kind === "prefill_resume") {
-    ctx.ui.setEditorText(`/agents resume #${action.runId} `);
-    return;
-  }
-  if (action.kind === "prefill_launch") {
-    ctx.ui.setEditorText(action.agentName ? `/agents @${action.agentName} ` : "/agents ");
-    return;
-  }
-  if (action.kind === "prefill_model" || action.kind === "select_model") {
-    ctx.ui.setEditorText(action.role ? `/agents model @${action.role} ` : "/agents model ");
+  const prefill = resolvePrefillEditorText(action);
+  if (prefill !== undefined) {
+    ctx.ui.setEditorText(prefill);
     return;
   }
   if (action.kind === "stop_bg") {
@@ -251,6 +262,26 @@ export function applyDashboardAction(
   ctx.ui.notify("Cleared all session subagent overrides.", "info");
 }
 
+function runDashboardModal(
+  selectAbortRef: { current: AbortController | null },
+  state: { modalOpen: boolean },
+  work: (signal: AbortSignal) => Promise<void>,
+  onError: (err: unknown) => void,
+): void {
+  if (state.modalOpen) return;
+  state.modalOpen = true;
+  const ac = new AbortController();
+  selectAbortRef.current = ac;
+  void work(ac.signal)
+    .catch((err) => {
+      if (!ac.signal.aborted) onError(err);
+    })
+    .finally(() => {
+      if (selectAbortRef.current === ac) selectAbortRef.current = null;
+      state.modalOpen = false;
+    });
+}
+
 export function createDashboardLiveActionHandler(params: {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
@@ -263,46 +294,44 @@ export function createDashboardLiveActionHandler(params: {
   selectAbortRef: { current: AbortController | null };
 }): (liveAction: SubagentDashboardAction) => void {
   const { pi, ctx, env, bgManager, foregroundTracker, panel, loadData, isCurrent, selectAbortRef } = params;
-  let modalOpen = false;
+  const steerRunning = createUnifiedSubagentSteerer(bgManager, foregroundTracker);
+  const modalState = { modalOpen: false };
   return (liveAction) => {
     if (!isCurrent()) return;
+    if (liveAction.kind === "steer_running") {
+      if (typeof (ctx.ui as InputUiLike | undefined)?.input !== "function") {
+        panel.closeWithAction({ kind: "prefill_steer", runId: liveAction.runId });
+        return;
+      }
+      runDashboardModal(
+        selectAbortRef,
+        modalState,
+        (signal) => promptAndSteerSubagentInPlace({ ctx, runId: liveAction.runId, role: liveAction.role, steerRunning, signal, isCurrent }),
+        (err) => {
+          if (isCurrent()) {
+            const safeMsg = sanitizeSteerError(err instanceof Error ? err.message : String(err));
+            ctx.ui?.notify?.(`Failed to steer subagent #${liveAction.runId}: ${safeMsg}`, "warning");
+          }
+        },
+      );
+      return;
+    }
     const hasSelectUi = typeof (ctx.ui as SelectUiLike | undefined)?.select === "function";
     const selectKind: "model" | "effort" | null =
-      liveAction.kind === "select_model"
-        ? "model"
-        : liveAction.kind === "cycle_effort" && hasSelectUi
-          ? "effort"
-          : null;
+      liveAction.kind === "select_model" ? "model" : liveAction.kind === "cycle_effort" && hasSelectUi ? "effort" : null;
     if (!selectKind) {
       applyDashboardAction(liveAction, pi, ctx, bgManager, foregroundTracker);
       panel.refreshData(loadData());
       return;
     }
-    if (modalOpen) return;
-    modalOpen = true;
-    const ac = new AbortController();
-    selectAbortRef.current = ac;
     const role = liveAction.kind === "select_model" || liveAction.kind === "cycle_effort" ? liveAction.role : undefined;
-    void selectSubagentSettingInPlace({
-      pi,
-      ctx,
-      env,
-      kind: selectKind,
-      role,
-      panel,
-      loadData,
-      signal: ac.signal,
-      isCurrent,
-    })
-      .catch((err) => {
-        if (isCurrent() && !ac.signal.aborted) {
-          const msg = err instanceof Error ? err.message : String(err);
-          ctx.ui?.notify?.(`Failed to select subagent ${selectKind}: ${msg}`, "warning");
-        }
-      })
-      .finally(() => {
-        if (selectAbortRef.current === ac) selectAbortRef.current = null;
-        modalOpen = false;
-      });
+    runDashboardModal(
+      selectAbortRef,
+      modalState,
+      (signal) => selectSubagentSettingInPlace({ pi, ctx, env, kind: selectKind, role, panel, loadData, signal, isCurrent }),
+      (err) => {
+        if (isCurrent()) ctx.ui?.notify?.(`Failed to select subagent ${selectKind}: ${err instanceof Error ? err.message : String(err)}`, "warning");
+      },
+    );
   };
 }

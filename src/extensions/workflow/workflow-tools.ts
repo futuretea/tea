@@ -238,6 +238,19 @@ async function prepareAndBindDelegatedAttempt(
   return { ok: true, teaHome, attempt, request: prepared.request, executionBody: identity.body };
 }
 
+function buildDelegatedTrackingCallbacks(
+  tracked: ReturnType<typeof trackSingleSubagentActivity> | undefined,
+  scope: { isCurrent(): boolean } | undefined,
+): Pick<SubagentRequest, "onActivity" | "onLiveController"> {
+  if (!tracked) return {};
+  return {
+    onActivity: tracked.onActivity,
+    onLiveController: (ctrl) => {
+      if (scope?.isCurrent() ?? true) tracked.handle.attachSteer(ctrl);
+    },
+  };
+}
+
 async function handleDispatchDelegated(
   pi: ExtensionAPI,
   params: { nodeId?: string; agent?: string; prompt?: string; skills?: string[] },
@@ -278,7 +291,7 @@ async function handleDispatchDelegated(
       prompt: buildDelegatedPrompt(params.prompt, attempt.readonly, attempt.writeScope),
       activeWorkflowRunPaths: Array.from(new Set([...(request.activeWorkflowRunPaths ?? []), runPath])),
       modelRuntime,
-      ...(tracked ? { onActivity: tracked.onActivity } : {}),
+      ...buildDelegatedTrackingCallbacks(tracked, scope),
       ...(overrides?.streamFn ? { streamFn: overrides.streamFn } : {}),
     });
   } finally {

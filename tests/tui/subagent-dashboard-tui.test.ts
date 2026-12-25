@@ -1567,4 +1567,199 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     expect(activated).toEqual(["sa-1", undefined]);
     widget?.dispose?.();
   });
+
+  it("supports live steering via dashboard 's' key (in-place input & prefill fallback) and /agents steer command + completions", async () => {
+    const fixture = makeDashboardFixture();
+    fixture.running = [
+      { ...fixture.running[0]!, steerable: true },
+    ];
+
+    // State machine & render hints for steerable running subagent
+    const state = new SubagentDashboardState(fixture);
+    const listPlain = renderSubagentDashboard(state, 90, ANSI_THEME).map(stripAnsi).join("\n");
+    expect(listPlain).toContain("s steer");
+    expect(state.handleInput("s")).toEqual({ kind: "steer_running", runId: "bg-1", role: "code-reviewer" });
+
+    // Also works inside Detail view
+    state.openRunDetailAt(0);
+    const detailPlain = renderSubagentDashboard(state, 90, ANSI_THEME).map(stripAnsi).join("\n");
+    expect(detailPlain).toContain("s steer");
+    expect(state.handleInput("s")).toEqual({ kind: "steer_running", runId: "bg-1", role: "code-reviewer" });
+
+    // Non-steerable running item ignores 's'
+    const nonSteerable = makeDashboardFixture();
+    const stateNoSteer = new SubagentDashboardState(nonSteerable);
+    expect(stateNoSteer.handleInput("s")).toBeNull();
+
+    // ForegroundSubagentTracker attachSteer + steer + completions + /agents steer command
+    const fgTracker = new ForegroundSubagentTracker();
+    const steeredMessages: string[] = [];
+    const handle = fgTracker.start({ role: "scout", capability: "readonly", prompt: "Audit src/" });
+    expect(fgTracker.listRunning()[0]?.steerable).toBe(false);
+    expect(await fgTracker.steer(handle.id, "narrow scope")).toEqual({
+      ok: false,
+      error: `Subagent #${handle.id} is still initializing; retry in a moment.`,
+    });
+    handle.attachSteer({
+      steer: async (text) => {
+        steeredMessages.push(text);
+        return { ok: true };
+      },
+    });
+    expect(fgTracker.listRunning()[0]?.steerable).toBe(true);
+
+    const completions = getSubagentArgumentCompletions(
+      "steer ",
+      { roles: ["scout"], models: [] },
+      { listSteerable: () => fgTracker.listRunning().filter((r) => r.steerable) },
+    );
+    expect(completions?.map((c) => c.value)).toEqual([`steer ${handle.id}`]);
+
+    const notices: Array<{ msg: string; level: string }> = [];
+    const mockCtx = {
+      cwd: "/repo",
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        notify: (msg: string, level = "info") => notices.push({ msg, level }),
+        setEditorText: () => {},
+      },
+    } as unknown as ExtensionContext;
+
+    await handleSubagentSlashCommand({
+      rawArgs: `steer #${handle.id} focus on auth.ts`,
+      ctx: mockCtx,
+      historyStore: new SubagentRunHistoryStore(),
+      loadMounted: () => ({ agents: [], byName: new Map(), warnings: [] }),
+      steerRunning: (id, text) => fgTracker.steer(id, text),
+      runTask: async () => ({ text: "" }),
+    });
+    expect(steeredMessages).toEqual(["focus on auth.ts"]);
+    expect(notices.some((n) => n.msg.includes(`Queued steering message for #${handle.id}`))).toBe(true);
+
+    // Dashboard in-place ctx.ui.input keeps panel open while steering
+    const bgManager = new BackgroundSubagentManager(new Map());
+    const editorPrefills: string[] = [];
+    let panelInstance: TeaSubagentDashboard | null = null;
+    const tuiCtxWithInput = {
+      cwd: "/repo",
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        notify: (msg: string, level = "info") => notices.push({ msg, level }),
+        setEditorText: (t: string) => editorPrefills.push(t),
+        input: async () => "check edge cases too",
+        custom: (factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: unknown) => void) => TeaSubagentDashboard) =>
+          new Promise((resolve) => {
+            panelInstance = factory({ requestRender: () => {}, terminal: { rows: 24 } }, ANSI_THEME, {}, resolve);
+          }),
+      },
+    } as unknown as ExtensionContext;
+    const openPromise = openSubagentDashboard({
+      pi: {} as ExtensionAPI,
+      ctx: tuiCtxWithInput,
+      bgManager,
+      foregroundTracker: fgTracker,
+      loadData: () => ({
+        running: fgTracker.listRunning(),
+        history: [],
+        agents: [],
+        settings: { defaultModelLabel: "m", defaultEffortLabel: "medium", sessionOverrideCount: 0, defaultTimeoutSec: 3600 },
+      }),
+    });
+    expect(panelInstance).not.toBeNull();
+    panelInstance!.handleInput("s");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(steeredMessages).toEqual(["focus on auth.ts", "check edge cases too"]);
+    expect(editorPrefills).toEqual([]);
+    panelInstance!.forceClose();
+    await openPromise;
+
+    // Without ctx.ui.input, pressing 's' closes and prefills `/agents steer #<id> `
+    const tuiCtxNoInput = {
+      cwd: "/repo",
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        setEditorText: (t: string) => editorPrefills.push(t),
+        custom: (factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: unknown) => void) => TeaSubagentDashboard) =>
+          new Promise((resolve) => {
+            panelInstance = factory({ requestRender: () => {}, terminal: { rows: 24 } }, ANSI_THEME, {}, resolve);
+          }),
+      },
+    } as unknown as ExtensionContext;
+    const prefillPromise = openSubagentDashboard({
+      pi: {} as ExtensionAPI,
+      ctx: tuiCtxNoInput,
+      bgManager,
+      foregroundTracker: fgTracker,
+      loadData: () => ({
+        running: fgTracker.listRunning(),
+        history: [],
+        agents: [],
+        settings: { defaultModelLabel: "m", defaultEffortLabel: "medium", sessionOverrideCount: 0, defaultTimeoutSec: 3600 },
+      }),
+    });
+    panelInstance!.handleInput("s");
+    await prefillPromise;
+    expect(editorPrefills).toEqual([`/agents steer #${handle.id} `]);
+
+    // Sanitizes escape-only & secret-bearing steer errors in slash and dashboard modal paths
+    const errNotices: string[] = [];
+    const secretToken = `ghp_${"S".repeat(36)}`;
+    const errCtx = {
+      cwd: "/repo",
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        notify: (msg: string) => errNotices.push(msg),
+        setEditorText: () => {},
+        input: async () => { throw new Error(`\x1b[31m\u202eboom ${secretToken}`); },
+        custom: (factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: unknown) => void) => TeaSubagentDashboard) =>
+          new Promise((resolve) => {
+            panelInstance = factory({ requestRender: () => {}, terminal: { rows: 24 } }, ANSI_THEME, {}, resolve);
+          }),
+      },
+    } as unknown as ExtensionContext;
+    await handleSubagentSlashCommand({
+      rawArgs: `steer #${handle.id} hello`,
+      ctx: errCtx,
+      historyStore: new SubagentRunHistoryStore(),
+      loadMounted: () => ({ agents: [], byName: new Map(), warnings: [] }),
+      steerRunning: async () => ({ ok: false, error: "\x1b]0;pwn\x07" }),
+      runTask: async () => ({ text: "" }),
+    });
+    expect(errNotices[0]).toBe("Failed to steer subagent.");
+
+    const errModalPromise = openSubagentDashboard({
+      pi: {} as ExtensionAPI,
+      ctx: errCtx,
+      bgManager,
+      foregroundTracker: fgTracker,
+      loadData: () => ({
+        running: fgTracker.listRunning(),
+        history: [],
+        agents: [],
+        settings: { defaultModelLabel: "m", defaultEffortLabel: "medium", sessionOverrideCount: 0, defaultTimeoutSec: 3600 },
+      }),
+    });
+    panelInstance!.handleInput("s");
+    await new Promise((r) => setTimeout(r, 20));
+    panelInstance!.forceClose();
+    await errModalPromise;
+    expect(errNotices[1]).toContain("Failed to steer subagent");
+    expect(errNotices[1]).not.toContain("\x1b[");
+    expect(errNotices[1]).not.toContain("\u202e");
+    expect(errNotices[1]).not.toContain(secretToken);
+
+    // Detached liveController reports no longer accepting steering instead of still initializing
+    handle.attachSteer(null);
+    expect(await fgTracker.steer(handle.id, "after detach")).toEqual({
+      ok: false,
+      error: `Subagent #${handle.id} is no longer accepting steering.`,
+    });
+
+    handle.finish();
+  });
 });

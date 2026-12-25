@@ -33,6 +33,7 @@ import {
   resolveConfiguredSubagentInput,
 } from "./subagent-runner.js";
 import { getSubagentArgumentCompletions } from "./subagent-slash.js";
+import { createUnifiedSubagentSteerer } from "./subagent-steer.js";
 import {
   type SubagentBlinkController,
   createSubagentBlinkController,
@@ -275,10 +276,14 @@ function registerAgentsSlashCommand(args: {
   const { pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager, getEpoch, setActiveCloser, loadRuntime, loadLiveRuns, onWorkspaceMutated } = args;
   pi.registerCommand("agents", {
     description:
-      "Open agents dashboard, switch model/effort, or run/bg/resume/stop: /agents [dashboard | bg [@<agent>] <prompt> | model ... | effort ... | @<agent> <prompt> | resume <id> <prompt> | stop <run-id> | history [id] | list]",
+      "Open agents dashboard, switch model/effort, or run/bg/resume/steer/stop: /agents [dashboard | bg [@<agent>] <prompt> | model ... | effort ... | @<agent> <prompt> | resume <id> <prompt> | steer <run-id> <message> | stop <run-id> | history [id] | list]",
     getArgumentCompletions: (prefix) =>
       getSubagentArgumentCompletions(prefix, completionCache, {
         listRunning: () => [...bgManager.listRunning(), ...foregroundTracker.listRunning().filter((r) => r.stoppable)],
+        listSteerable: () => [
+          ...bgManager.listRunning().filter((r) => r.steerable),
+          ...foregroundTracker.listRunning().filter((r) => r.steerable),
+        ],
         listHistory: () => historyStore.list(),
       }),
     async handler(rawArgs, ctx) {
@@ -297,6 +302,7 @@ function registerAgentsSlashCommand(args: {
             },
           }),
         stopBackground: (runId) => bgManager.stop(runId) || foregroundTracker.stop(runId),
+        steerRunning: createUnifiedSubagentSteerer(bgManager, foregroundTracker),
         launchBackground: (task) => {
           const resolved = resolveConfiguredSubagentInput({ task, mode: "configured", toolLabel: "subagent", historyStore, signal: ctx.signal, ctx, env });
           return resolved.ok ? bgManager.launch({ ...resolved, ctx, pi, env, historyStore, runtimeCache }) : resolved;

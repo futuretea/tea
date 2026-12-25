@@ -34,8 +34,11 @@ import {
   SHELL_SUBAGENT_TOOLS,
   SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
   type SubagentBudget,
+  type SubagentLiveController,
   type SubagentLivePolicy,
+  type SubagentSteerResult,
   WRITE_SUBAGENT_TOOLS,
+  attachSubagentLiveController,
   clampEphemeralCacheRetention,
   createSubagentIsolationSettings,
   evaluateSubagentToolBlock,
@@ -50,8 +53,8 @@ import {
 export {
   DEFAULT_SUBAGENT_MAX_TURNS, DEFAULT_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TURNS,
   READONLY_SUBAGENT_EXCLUDED_TOOLS, READONLY_SUBAGENT_TOOLS, SHELL_SUBAGENT_TOOLS, SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
-  type SubagentActivityEvent, SubagentActivityLog, type SubagentBudget, type SubagentLivePolicy, type SubagentLiveProgress,
-  type SubagentStepRecord, type SubagentUsageTotals, WRITE_SUBAGENT_TOOLS, clampEphemeralCacheRetention,
+  type SubagentActivityEvent, SubagentActivityLog, type SubagentBudget, type SubagentLiveController, type SubagentLivePolicy, type SubagentLiveProgress,
+  type SubagentSteerResult, type SubagentStepRecord, type SubagentUsageTotals, WRITE_SUBAGENT_TOOLS, clampEphemeralCacheRetention,
   createSubagentIsolationSettings, formatSubagentActivity, isReadonlyToolAllowed, isTurnBudgetReached,
   resolveSubagentBudget, resolveSubagentTools, shouldEmitFinalTurnNotice, summarizeSubagentToolInput,
 };
@@ -102,6 +105,7 @@ export interface SubagentRequest {
   /** Optional deterministic stream function override for offline tests. */
   streamFn?: (...args: unknown[]) => unknown;
   onSessionCreated?: (info: SubagentSessionInspection) => void;
+  onLiveController?: (controller: SubagentLiveController | null) => void;
   onActivity?: (event: SubagentActivityEvent) => void;
   onDispose?: () => void;
   /** Prior conversation messages seeded into a fresh in-memory session for same-session resume. */
@@ -479,6 +483,7 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
   let session: AgentSession | undefined;
   let seededMessageCount = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let detachLiveController: (() => void) | undefined;
   const tracker: SubagentRunTracker = {
     turnsUsed: 0,
     turnBudgetExceeded: false,
@@ -492,45 +497,34 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
     tracker.abortedByParent = true;
     triggerAbort();
   };
-  const effectiveGuardrails: GuardrailsConfig = request.guardrails ?? {
-    readonly: false,
-    gitWriteAuth: false,
-    secretDrop: true,
-    protectedPaths: [],
-  };
-  const policyExtension = createSubagentPolicyExtension(
-    request, capability, new Set<string>(tools), effectiveGuardrails, budget.maxTurns, tracker, triggerAbort,
-  );
+  const effectiveGuardrails: GuardrailsConfig = request.guardrails ?? { readonly: false, gitWriteAuth: false, secretDrop: true, protectedPaths: [] };
+  const policyExtension = createSubagentPolicyExtension(request, capability, new Set<string>(tools), effectiveGuardrails, budget.maxTurns, tracker, triggerAbort);
 
   // Register parent abort listener BEFORE async init so cancellations during reload/createAgentSession are never lost.
   request.signal?.addEventListener("abort", onParentAbort, { once: true });
   try {
-    const initialized = await initializeSubagentSession({
-      request, capability, tools, excludedTools, policyExtension, tracker, requestedModelRef,
-    });
+    const initialized = await initializeSubagentSession({ request, capability, tools, excludedTools, policyExtension, tracker, requestedModelRef });
     session = initialized.session;
     seededMessageCount = initialized.seededMessageCount;
 
     if (request.signal?.aborted || tracker.abortedByParent) {
       tracker.abortedByParent = true;
-      return buildSubagentResult({
-        status: "aborted", start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount,
-      });
+      return buildSubagentResult({ status: "aborted", start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount });
     }
 
     timer = setTimeout(() => { tracker.timedOut = true; triggerAbort(); }, budget.timeoutMs);
     timer.unref?.();
+    detachLiveController = attachSubagentLiveController({
+      session, signal: request.signal, tracker, maxTurns: budget.maxTurns, onLiveController: request.onLiveController,
+      onSteerEvent: (turn, detail) => emitActivitySafe(request, { kind: "steer", turn, maxTurns: budget.maxTurns, detail }),
+    });
     await session.prompt(request.prompt, { expandPromptTemplates: false });
-    return buildSubagentResult({
-      status: resolveRunStatus(tracker, "completed"),
-      start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount,
-    });
+    detachLiveController();
+    return buildSubagentResult({ status: resolveRunStatus(tracker, "completed"), start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount });
   } catch (err) {
-    return buildSubagentResult({
-      status: resolveRunStatus(tracker, "error"),
-      start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount, err,
-    });
+    return buildSubagentResult({ status: resolveRunStatus(tracker, "error"), start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount, err });
   } finally {
+    detachLiveController?.();
     if (timer) clearTimeout(timer);
     request.signal?.removeEventListener("abort", onParentAbort);
     if (session) {

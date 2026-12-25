@@ -9,8 +9,10 @@ import {
   createEmptySubagentUsage,
 } from "../../core/subagent-activity.js";
 import {
+  type SubagentLiveController,
   type SubagentRequest,
   type SubagentResult,
+  type SubagentSteerResult,
   resolveSubagentBudget,
   runSubagent,
 } from "../../core/subagent-policy.js";
@@ -47,6 +49,7 @@ export interface BackgroundSubagentView {
   readonly steps: readonly SubagentStepRecord[];
   readonly preview?: string;
   readonly streamLines?: readonly string[];
+  readonly steerable?: boolean;
 }
 
 interface ActiveBgRun {
@@ -66,6 +69,7 @@ interface ActiveBgRun {
   preview?: string;
   streamLines?: string[];
   controller: AbortController;
+  liveController?: SubagentLiveController | null;
 }
 
 export interface BackgroundLaunchResult {
@@ -172,6 +176,24 @@ export class BackgroundSubagentManager {
     return true;
   }
 
+  hasRunning(rawId: string): boolean {
+    const id = rawId.trim().replace(/^#/, "");
+    return this.running.has(id);
+  }
+
+  async steer(rawId: string, text: string): Promise<SubagentSteerResult> {
+    const id = rawId.trim().replace(/^#/, "");
+    const entry = this.running.get(id);
+    if (!entry) return { ok: false, error: `Background subagent #${id} is not running.` };
+    if (entry.liveController === null) {
+      return { ok: false, error: `Background subagent #${id} is no longer accepting steering.` };
+    }
+    if (!entry.liveController) {
+      return { ok: false, error: `Background subagent #${id} is still initializing; retry in a moment.` };
+    }
+    return entry.liveController.steer(text);
+  }
+
   listRunning(): BackgroundSubagentView[] {
     return [...this.running.values()].map((r) => ({
       id: r.id,
@@ -189,6 +211,7 @@ export class BackgroundSubagentManager {
       steps: r.steps.map((s) => ({ ...s })),
       ...(r.preview ? { preview: r.preview } : {}),
       ...(r.streamLines ? { streamLines: [...r.streamLines] } : {}),
+      steerable: Boolean(r.liveController),
     }));
   }
 
@@ -240,6 +263,14 @@ export class BackgroundSubagentManager {
     };
   }
 
+  private bindLiveController(entry: ActiveBgRun, startEpoch: number): NonNullable<SubagentRequest["onLiveController"]> {
+    return (liveCtrl) => {
+      if (this.sessionEpoch !== startEpoch || !this.running.has(entry.id)) return;
+      entry.liveController = liveCtrl;
+      this.onChange?.();
+    };
+  }
+
   launch(args: {
     request: SubagentRequest;
     skipped: Array<{ name: string; reason: string }>;
@@ -268,7 +299,6 @@ export class BackgroundSubagentManager {
     const controller = new AbortController();
     const startEpoch = this.sessionEpoch;
     const widgetKey = `bg:${bgId}`;
-
     const entry: ActiveBgRun = {
       id: bgId,
       role,
@@ -286,26 +316,17 @@ export class BackgroundSubagentManager {
       controller,
     };
     this.running.set(bgId, entry);
-    this.activeRuns.set(widgetKey, {
-      id: widgetKey,
-      dashboardRunId: bgId,
-      role: `@${role} [${bgId}]`,
-      model,
-      detail: entry.detail,
-      startedAt,
-    });
+    this.activeRuns.set(widgetKey, { id: widgetKey, dashboardRunId: bgId, role: `@${role} [${bgId}]`, model, detail: entry.detail, startedAt });
     syncActiveSubagentsWidget(args.ctx, this.activeRuns);
     this.onChange?.();
 
     const onActivity = this.buildActivityHandler(entry, widgetKey, startEpoch, args.ctx);
-    const resolvePolicy =
-      args.request.resolvePolicy ??
-      createBackgroundLivePolicyResolver(args.request.agentDir, args.ctx, args.env ?? process.env);
+    const resolvePolicy = args.request.resolvePolicy ?? createBackgroundLivePolicyResolver(args.request.agentDir, args.ctx, args.env ?? process.env);
     void this.runInBackground({
       entry,
       widgetKey,
       startEpoch,
-      request: { ...args.request, capability, readonlyModeEnabled: true, resolvePolicy, signal: controller.signal, onActivity },
+      request: { ...args.request, capability, readonlyModeEnabled: true, resolvePolicy, signal: controller.signal, onActivity, onLiveController: this.bindLiveController(entry, startEpoch) },
       skipped: args.skipped,
       resumedId: args.resumedId,
       resumeMessages: args.resumeMessages,

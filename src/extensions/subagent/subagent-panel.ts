@@ -85,6 +85,7 @@ export class TeaSubagentDashboard {
         (action.kind === "cycle_effort" ||
           action.kind === "select_model" ||
           action.kind === "stop_bg" ||
+          action.kind === "steer_running" ||
           action.kind === "clear_overrides")
       ) {
         this.onLiveAction(action);

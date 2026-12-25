@@ -21,7 +21,7 @@ export interface SubagentStepRecord {
 }
 
 export interface SubagentActivityEvent {
-  kind: "turn_start" | "tool_call" | "tool_blocked" | "tool_result" | "usage_update" | "text_delta";
+  kind: "turn_start" | "tool_call" | "tool_blocked" | "tool_result" | "usage_update" | "text_delta" | "steer";
   turn: number;
   maxTurns?: number;
   toolCallId?: string;
@@ -165,22 +165,26 @@ export function summarizeSubagentToolInput(toolName: string, rawInput: unknown):
   return target ? clipRedactedPreview(target) : undefined;
 }
 
-export function formatSubagentActivity(event: SubagentActivityEvent): string {
-  const prefix = event.maxTurns !== undefined ? `turn ${event.turn}/${event.maxTurns}` : `turn ${event.turn}`;
+function formatToolActivitySuffix(event: SubagentActivityEvent): string {
   const safeTool = sanitizeSubagentDisplayText(event.toolName ?? "") || "tool";
   const safeDetail = event.detail ? clipRedactedPreview(event.detail, 90) : "";
+  if (event.kind === "tool_blocked") return `blocked ${safeTool}${safeDetail ? `: ${safeDetail}` : ""}`;
+  if (event.kind === "tool_result") return `${safeTool} ${event.isError ? "failed" : "done"}`;
+  return `${safeTool}${safeDetail ? ` ${safeDetail}` : ""}`;
+}
+
+export function formatSubagentActivity(event: SubagentActivityEvent): string {
+  const prefix = event.maxTurns !== undefined ? `turn ${event.turn}/${event.maxTurns}` : `turn ${event.turn}`;
   if (event.kind === "turn_start") return `${prefix} · thinking...`;
   if (event.kind === "usage_update") return `${prefix} · updating usage`;
   if (event.kind === "text_delta") {
     return event.preview ? `${prefix} · ${clipRedactedTailPreview(event.preview, 90)}` : `${prefix} · streaming...`;
   }
-  if (event.kind === "tool_blocked") {
-    return `${prefix} · blocked ${safeTool}${safeDetail ? `: ${safeDetail}` : ""}`;
+  if (event.kind === "steer") {
+    const safeDetail = event.detail ? clipRedactedPreview(event.detail, 90) : "";
+    return `${prefix} · steered${safeDetail ? `: ${safeDetail}` : ""}`;
   }
-  if (event.kind === "tool_result") {
-    return `${prefix} · ${safeTool} ${event.isError ? "failed" : "done"}`;
-  }
-  return `${prefix} · ${safeTool}${safeDetail ? ` ${safeDetail}` : ""}`;
+  return `${prefix} · ${formatToolActivitySuffix(event)}`;
 }
 
 export class SubagentActivityLog {
@@ -217,6 +221,17 @@ export class SubagentActivityLog {
       detail: clipRedactedPreview(reason, 90),
       status: "blocked",
     });
+  }
+
+  recordSteer(text: string): void {
+    this.steps.push({
+      toolName: "steer",
+      detail: clipRedactedPreview(text, 90),
+      status: "done",
+    });
+    if (this.steps.length > this.maxStoredSteps) {
+      this.steps.shift();
+    }
   }
 
   recordToolResult(toolName: string, isError: boolean, toolCallId?: string): void {

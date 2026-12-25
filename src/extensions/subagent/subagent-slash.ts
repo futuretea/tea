@@ -24,9 +24,10 @@ import {
   getSubagentEffortCompletions,
   getSubagentModelCompletions,
 } from "./subagent-overrides.js";
+import { type SubagentSteerFn, sanitizeSteerError } from "./subagent-steer.js";
 
 const SUBAGENT_USAGE =
-  "Usage: /agents [dashboard] | [@<agent>] <prompt> | bg [@<agent>] <prompt> | model [...] | effort [...] | resume <run-id> <prompt> | stop <run-id> | history [id] | list | help";
+  "Usage: /agents [dashboard] | [@<agent>] <prompt> | bg [@<agent>] <prompt> | model [...] | effort [...] | resume <run-id> <prompt> | steer <run-id> <message> | stop <run-id> | history [id] | list | help";
 const MAX_SINGLE_SUBAGENT_SUMMARY_CHARS = 16_000;
 
 const SUBAGENT_SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }> = [
@@ -35,6 +36,7 @@ const SUBAGENT_SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }
   { value: "model", description: "Switch model for subagents (default or @<role>)" },
   { value: "effort", description: "Switch effort for subagents (default or @<role>)" },
   { value: "resume", description: "Resume a previous subagent run by id" },
+  { value: "steer", description: "Send a live steering message to a running subagent" },
   { value: "stop", description: "Stop a running background subagent" },
   { value: "history", description: "Inspect recent subagent runs" },
   { value: "list", description: "List mounted subagent roles" },
@@ -43,6 +45,7 @@ const SUBAGENT_SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }
 
 export interface SubagentLiveCompletionSources {
   readonly listRunning?: () => ReadonlyArray<{ readonly id: string; readonly role: string }>;
+  readonly listSteerable?: () => ReadonlyArray<{ readonly id: string; readonly role: string }>;
   readonly listHistory?: () => ReadonlyArray<SubagentRunHistoryEntry>;
 }
 
@@ -68,16 +71,24 @@ function completeBgRoles(restPrefix: string, roles: readonly string[]): Array<{ 
   return matched.length > 0 ? matched : null;
 }
 
+function completeRunningIdList(
+  subcommand: string,
+  restPrefix: string,
+  list: (() => ReadonlyArray<{ readonly id: string; readonly role: string }>) | undefined,
+): Array<{ value: string; label: string; description?: string }> | null {
+  if (!list) return null;
+  const items = list().map((r) => ({ value: r.id, label: `#${r.id}`, description: `@${r.role} (running)` }));
+  return buildIdCompletions(subcommand, restPrefix, items);
+}
+
 function completeSubcommandId(
   prefix: string,
   sources?: SubagentLiveCompletionSources,
 ): Array<{ value: string; label: string; description?: string }> | null | undefined {
   const stopMatch = /^stop\s+([\s\S]*)$/i.exec(prefix);
-  if (stopMatch) {
-    if (!sources?.listRunning) return null;
-    const items = sources.listRunning().map((r) => ({ value: r.id, label: `#${r.id}`, description: `@${r.role} (running)` }));
-    return buildIdCompletions("stop", stopMatch[1] ?? "", items);
-  }
+  if (stopMatch) return completeRunningIdList("stop", stopMatch[1] ?? "", sources?.listRunning);
+  const steerMatch = /^steer\s+([\s\S]*)$/i.exec(prefix);
+  if (steerMatch) return completeRunningIdList("steer", steerMatch[1] ?? "", sources?.listSteerable ?? sources?.listRunning);
   const resumeMatch = /^resume\s+([\s\S]*)$/i.exec(prefix);
   if (resumeMatch) {
     if (!sources?.listHistory) return null;
@@ -329,6 +340,29 @@ function handleStopSubcommand(
   ctx.ui.notify(stopped ? `Stopping subagent #${runId}...` : `No stoppable running subagent "${runId}".`, stopped ? "info" : "warning");
 }
 
+async function handleSteerSubcommand(
+  rawArgs: string,
+  ctx: ExtensionContext,
+  steerRunning?: SubagentSteerFn,
+): Promise<void> {
+  const match = /^(\S+)\s+([\s\S]+)$/.exec(rawArgs.trim());
+  if (!match?.[1] || !match[2]?.trim()) {
+    ctx.ui.notify("Usage: /agents steer <run-id> <message>", "warning");
+    return;
+  }
+  if (!steerRunning) {
+    ctx.ui.notify("Subagent steering is unavailable in this session.", "warning");
+    return;
+  }
+  const normalizedId = match[1].replace(/^#/, "");
+  const outcome = await steerRunning(normalizedId, match[2].trim());
+  if (outcome.ok) {
+    ctx.ui.notify(`Queued steering message for #${normalizedId}.`, "info");
+  } else {
+    ctx.ui.notify(sanitizeSteerError(outcome.error), "warning");
+  }
+}
+
 async function openDashboardOrHistory(args: {
   targetId?: string;
   ctx: ExtensionContext;
@@ -351,6 +385,7 @@ type SubagentSlashArgs = {
   loadMounted: () => ResolvedAgentCards;
   openDashboard?: (initialRunId?: string) => Promise<void>;
   stopBackground?: (bgId: string) => boolean;
+  steerRunning?: SubagentSteerFn;
   launchBackground?: (task: { agent?: string; prompt: string }) => { ok: true; bgId: string; role: string; capability: string } | { ok: false; errorText: string };
   publishResultCard?: (text: string, result: SubagentResult) => boolean;
   onOverrideCommand?: (kind: "model" | "effort", rawArgs: string) => Promise<void>;
@@ -400,6 +435,11 @@ async function tryDispatchSubagentSubcommand(trimmed: string, args: SubagentSlas
   const resumeMatch = /^resume(?:\s+([\s\S]*))?$/.exec(trimmed);
   if (resumeMatch) {
     await handleResumeSubcommand(resumeMatch[1]?.trim() ?? "", args.ctx, args.runTask, args.publishResultCard);
+    return true;
+  }
+  const steerMatch = /^steer(?:\s+([\s\S]*))?$/.exec(trimmed);
+  if (steerMatch) {
+    await handleSteerSubcommand(steerMatch[1] ?? "", args.ctx, args.steerRunning);
     return true;
   }
   return false;

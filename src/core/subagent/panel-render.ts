@@ -403,6 +403,7 @@ function renderDetailView(
     { key: "↑↓/PgUp/PgDn", compactKey: "↑↓", label: "scroll", priority: "optional" },
     { key: "g/End", label: "top/tail", priority: "optional" },
     ...(row.kind === "history" && row.item.messages.length > 0 ? [{ key: "r", label: "resume", priority: "primary" as const }] : []),
+    ...(row.kind === "running" && row.item.steerable ? [{ key: "s", label: "steer", priority: "primary" as const }] : []),
     ...(row.kind === "running" && row.item.stoppable !== false ? [{ key: "x", label: "stop", priority: "primary" as const }] : []),
     { key: "Esc", label: "back", priority: "primary" },
   ];
@@ -418,6 +419,7 @@ function buildListFooterHints(state: SubagentDashboardState): ActionHintItem[] {
       { key: "↑↓", label: "move", priority: "optional" },
       ...(sel ? [{ key: "Enter", label: "inspect", priority: "primary" as const }] : []),
       ...(sel?.kind === "history" && sel.item.messages.length > 0 ? [{ key: "r", label: "resume", priority: "secondary" as const }] : []),
+      ...(sel?.kind === "running" && sel.item.steerable ? [{ key: "s", label: "steer", priority: "secondary" as const }] : []),
       ...(sel?.kind === "running" && sel.item.stoppable !== false ? [{ key: "x", label: "stop", priority: "primary" as const }] : []),
       { key: "Tab", label: "switch", priority: "secondary" },
       { key: "Esc", label: "close", priority: "primary" },

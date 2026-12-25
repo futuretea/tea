@@ -139,7 +139,8 @@ export async function executeConfiguredSubagent(args: {
   let completedRunId: string | undefined;
   try {
     const modelRuntime = await args.runtimeCache.get(request.agentDir).catch(() => undefined);
-    const rawResult = await runSubagent({ ...request, signal: scope.signal, modelRuntime, resumeMessages, resumeSessionId, onActivity });
+    const onLiveController: SubagentRequest["onLiveController"] = (ctrl) => { if (scope.isCurrent()) fgHandle.attachSteer(ctrl); };
+    const rawResult = await runSubagent({ ...request, signal: scope.signal, modelRuntime, resumeMessages, resumeSessionId, onActivity, onLiveController });
     if (!scope.isCurrent()) {
       const { messages: _m, sessionId: _s, ...staleResult } = rawResult;
       return { text: formatSubagentOutput(args.toolLabel, staleResult, skipped), result: staleResult, stale: true };

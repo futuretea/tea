@@ -31,6 +31,7 @@ export interface DashboardRunningItem {
   readonly preview?: string;
   readonly streamLines?: readonly string[];
   readonly stoppable?: boolean;
+  readonly steerable?: boolean;
 }
 
 export interface DashboardAgentItem {
@@ -68,6 +69,8 @@ export type SubagentDashboardAction =
   | { readonly kind: "prefill_resume"; readonly runId: string }
   | { readonly kind: "prefill_launch"; readonly agentName?: string }
   | { readonly kind: "stop_bg"; readonly bgId: string }
+  | { readonly kind: "steer_running"; readonly runId: string; readonly role: string }
+  | { readonly kind: "prefill_steer"; readonly runId: string }
   | { readonly kind: "cycle_effort"; readonly role?: string; readonly nextEffort: SubagentEffort | "clear" }
   | { readonly kind: "select_model"; readonly role?: string }
   | { readonly kind: "prefill_model"; readonly role?: string }
@@ -405,6 +408,9 @@ export class SubagentDashboardState {
     if (data === "r" && current.kind === "history" && current.item.messages.length > 0) {
       return { kind: "prefill_resume", runId: current.item.id };
     }
+    if (data === "s" && current.kind === "running" && current.item.steerable) {
+      return { kind: "steer_running", runId: current.item.id, role: current.item.role };
+    }
     if (data === "x" && current.kind === "running" && current.item.stoppable !== false) {
       return { kind: "stop_bg", bgId: current.item.id };
     }
@@ -460,6 +466,9 @@ export class SubagentDashboardState {
     const current = this.buildRunRows()[this.runIndex];
     if (data === "r" && current?.kind === "history" && current.item.messages.length > 0) {
       return { kind: "prefill_resume", runId: current.item.id };
+    }
+    if (data === "s" && current?.kind === "running" && current.item.steerable) {
+      return { kind: "steer_running", runId: current.item.id, role: current.item.role };
     }
     if (data === "x" && current?.kind === "running" && current.item.stoppable !== false) {
       return { kind: "stop_bg", bgId: current.item.id };

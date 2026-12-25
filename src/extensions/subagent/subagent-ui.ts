@@ -225,6 +225,10 @@ function applyActivityEventToLog(
     log.recordToolResult(event.toolName ?? "tool", Boolean(event.isError), event.toolCallId);
     return currentPreview;
   }
+  if (event.kind === "steer") {
+    log.recordSteer(event.detail ?? "");
+    return currentPreview;
+  }
   if (event.kind === "turn_start") return undefined;
   if (event.kind === "text_delta" && event.preview) return event.preview;
   return currentPreview;
@@ -232,6 +236,7 @@ function applyActivityEventToLog(
 
 function formatLiveDetailLabel(event: SubagentActivityEvent, preview: string | undefined): string {
   if (event.kind === "text_delta" && preview) return preview;
+  if (event.kind === "steer") return event.detail ? `steered: ${event.detail}` : "steered";
   if (!event.toolName) return "thinking";
   return event.detail ? `${event.toolName} ${event.detail}` : event.toolName;
 }

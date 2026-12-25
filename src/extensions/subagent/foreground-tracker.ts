@@ -7,7 +7,12 @@ import {
   createEmptySubagentUsage,
 } from "../../core/subagent-activity.js";
 import type { ParallelSubagentsProgress, ParallelSubagentTaskSpec } from "../../core/subagent-parallel.js";
-import type { SubagentActivityEvent, SubagentRequest } from "../../core/subagent-policy.js";
+import type {
+  SubagentActivityEvent,
+  SubagentLiveController,
+  SubagentRequest,
+  SubagentSteerResult,
+} from "../../core/subagent-policy.js";
 import type { DashboardRunningItem } from "../../core/subagent/panel-state.js";
 import { createSingleActivityUpdater } from "./subagent-ui.js";
 
@@ -27,6 +32,7 @@ export interface ForegroundRunHandle {
   readonly id: string;
   updateFromProgress(progress: Partial<SubagentLiveProgress> | undefined): void;
   updateDetail(detail: string): void;
+  attachSteer(controller: SubagentLiveController | null): void;
   finish(completedHistoryId?: string): void;
 }
 
@@ -47,6 +53,7 @@ interface ActiveForegroundRun {
   preview?: string;
   streamLines?: string[];
   onStop?: () => void;
+  liveController?: SubagentLiveController | null;
 }
 
 function applyProgressToEntry(entry: ActiveForegroundRun, progress: Partial<SubagentLiveProgress>): void {
@@ -170,7 +177,25 @@ export class ForegroundSubagentTracker {
       ...(r.preview ? { preview: r.preview } : {}),
       ...(r.streamLines ? { streamLines: [...r.streamLines] } : {}),
       stoppable: Boolean(r.onStop),
+      steerable: Boolean(r.liveController),
     }));
+  }
+
+  hasRunning(id: string): boolean {
+    return this.running.has(id.trim().replace(/^#/, ""));
+  }
+
+  async steer(id: string, text: string): Promise<SubagentSteerResult> {
+    const normalized = id.trim().replace(/^#/, "");
+    const entry = this.running.get(normalized);
+    if (!entry) return { ok: false, error: `Subagent #${normalized} is not running.` };
+    if (entry.liveController === null) {
+      return { ok: false, error: `Subagent #${normalized} is no longer accepting steering.` };
+    }
+    if (!entry.liveController) {
+      return { ok: false, error: `Subagent #${normalized} is still initializing; retry in a moment.` };
+    }
+    return entry.liveController.steer(text);
   }
 
   stop(id: string): boolean {
@@ -185,6 +210,10 @@ export class ForegroundSubagentTracker {
       void err;
     }
     return true;
+  }
+
+  private isActiveRun(id: string, startEpoch: number, finished: boolean): boolean {
+    return !finished && this.sessionEpoch === startEpoch && this.running.has(id);
   }
 
   start(spec: ForegroundRunStartSpec): ForegroundRunHandle {
@@ -212,18 +241,24 @@ export class ForegroundSubagentTracker {
     return {
       id,
       updateFromProgress: (progress) => {
-        if (finished || this.sessionEpoch !== startEpoch || !this.running.has(id) || progress?.kind !== "subagent_progress") return;
+        if (!this.isActiveRun(id, startEpoch, finished) || progress?.kind !== "subagent_progress") return;
         applyProgressToEntry(entry, progress);
         this.onChange?.();
       },
       updateDetail: (detail) => {
-        if (finished || this.sessionEpoch !== startEpoch || !this.running.has(id)) return;
+        if (!this.isActiveRun(id, startEpoch, finished)) return;
         entry.detail = detail;
+        this.onChange?.();
+      },
+      attachSteer: (controller) => {
+        if (!this.isActiveRun(id, startEpoch, finished)) return;
+        entry.liveController = controller;
         this.onChange?.();
       },
       finish: (completedHistoryId) => {
         if (finished) return;
         finished = true;
+        entry.liveController = null;
         if (this.sessionEpoch !== startEpoch) return;
         const removed = this.running.delete(id);
         if (completedHistoryId) this.storeCompletedHistoryId(id, completedHistoryId);
@@ -266,6 +301,34 @@ export function trackSingleSubagentActivity(
   return { handle, onActivity: updater };
 }
 
+function wrapParallelTaskSpec(
+  spec: ParallelSubagentTaskSpec,
+  idx: number,
+  isStale: () => boolean,
+  ensureStarted: (i: number) => ForegroundRunHandle | undefined,
+  updaters: Array<((event: SubagentActivityEvent) => void) | undefined>,
+): ParallelSubagentTaskSpec {
+  const prevOnActivity = spec.request.onActivity;
+  const prevOnLiveController = spec.request.onLiveController;
+  return {
+    ...spec,
+    request: {
+      ...spec.request,
+      onActivity: (event) => {
+        if (!isStale()) {
+          ensureStarted(idx);
+          updaters[idx]?.(event);
+        }
+        prevOnActivity?.(event);
+      },
+      onLiveController: (ctrl) => {
+        if (!isStale()) ensureStarted(idx)?.attachSteer(ctrl);
+        prevOnLiveController?.(ctrl);
+      },
+    },
+  };
+}
+
 export function instrumentParallelSpecsForTracker(
   tracker: ForegroundSubagentTracker,
   specs: readonly ParallelSubagentTaskSpec[],
@@ -293,22 +356,7 @@ export function instrumentParallelSpecsForTracker(
     return tracked.handle;
   };
 
-  const wrappedSpecs = specs.map((spec, idx): ParallelSubagentTaskSpec => {
-    const prevOnActivity = spec.request.onActivity;
-    return {
-      ...spec,
-      request: {
-        ...spec.request,
-        onActivity: (event) => {
-          if (!isStale()) {
-            ensureStarted(idx);
-            updaters[idx]?.(event);
-          }
-          prevOnActivity?.(event);
-        },
-      },
-    };
-  });
+  const wrappedSpecs = specs.map((spec, idx) => wrapParallelTaskSpec(spec, idx, isStale, ensureStarted, updaters));
 
   return {
     specs: wrappedSpecs,

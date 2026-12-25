@@ -2049,4 +2049,118 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
       cleanupSpilledOutputs();
     }
   });
+
+  it("supports live steering via onLiveController during multi-turn execution and rejects late/empty/post-detach steers", async () => {
+    const repo = makeTempDir("tea-subagent-steer-repo-");
+    const agentDir = makeTempDir("tea-subagent-steer-agent-");
+    writeFileSync(join(repo, "hello.txt"), "hello world\n", "utf8");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+
+    let liveCtrl: { steer(text: string): Promise<{ ok: true } | { ok: false; error: string }> } | null = null;
+    let retainedCtrl: { steer(text: string): Promise<{ ok: true } | { ok: false; error: string }> } | null = null;
+    const ctrlEvents: Array<boolean> = [];
+    const activities: SubagentActivityEvent[] = [];
+    let turn = 0;
+    let sawSteerMessage = false;
+    let inFlightSteerPromise: Promise<void> | null = null;
+
+    const result = await runSubagent({
+      prompt: "Inspect workspace",
+      cwd: repo,
+      agentDir,
+      capability: "readonly",
+      maxTurns: 4,
+      timeoutMs: 5000,
+      model,
+      modelRuntime: runtime,
+      onLiveController: (ctrl) => {
+        liveCtrl = ctrl;
+        if (ctrl) retainedCtrl = ctrl;
+        ctrlEvents.push(ctrl !== null);
+      },
+      onActivity: (ev) => {
+        activities.push(ev);
+      },
+      streamFn: (m: unknown, ctxArg: unknown) => {
+        turn += 1;
+        const mod = m as { api: string; provider: string; id: string };
+        const msgs = JSON.stringify((ctxArg as { messages?: unknown })?.messages ?? []);
+        if (msgs.includes("Focus only on hello.txt")) {
+          sawSteerMessage = true;
+        }
+        if (turn === 1) {
+          // Queue a steering message while turn 1 is in flight (tool call will execute, then steer is delivered before turn 2)
+          inFlightSteerPromise = (async () => {
+            expect(liveCtrl).not.toBeNull();
+            expect(await liveCtrl!.steer("   ")).toEqual({ ok: false, error: "Steer message cannot be empty." });
+            const steered = await liveCtrl!.steer("Focus only on hello.txt");
+            expect(steered).toEqual({ ok: true });
+          })();
+          return makeAssistantStream(
+            {
+              role: "assistant",
+              content: [{ type: "toolCall", id: "steer-tc-1", name: "ls", arguments: { path: "." } }],
+              api: mod.api,
+              provider: mod.provider,
+              model: mod.id,
+              usage: makeUsage(),
+              stopReason: "toolUse",
+              timestamp: Date.now(),
+            },
+            30,
+          );
+        }
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: "Focused on hello.txt." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+    });
+
+    await inFlightSteerPromise;
+    expect(result.status).toBe("completed");
+    expect(sawSteerMessage).toBe(true);
+    expect(ctrlEvents[0]).toBe(true);
+    expect(ctrlEvents[ctrlEvents.length - 1]).toBe(false);
+    expect(liveCtrl).toBeNull();
+    expect(retainedCtrl).not.toBeNull();
+    expect(await retainedCtrl!.steer("too late")).toEqual({
+      ok: false,
+      error: "Subagent is no longer accepting steering.",
+    });
+    expect(activities.some((a) => a.kind === "steer" && a.detail === "Focus only on hello.txt")).toBe(true);
+    expect(result.steps?.some((s) => s.toolName === "steer" && s.detail === "Focus only on hello.txt")).toBe(true);
+
+    // Post-await detach race: if detach fires while session.steer() is pending, do not emit late steer or report ok
+    const { attachSubagentLiveController } = await import("../../src/core/subagent/subagent-isolation.js");
+    let resolveSteer!: () => void;
+    let boundCtrl: { steer(text: string): Promise<{ ok: true } | { ok: false; error: string }> } | null = null;
+    const lateEvents: string[] = [];
+    const detach = attachSubagentLiveController({
+      session: {
+        steer: () => new Promise<void>((r) => { resolveSteer = r; }),
+      },
+      tracker: {
+        turnsUsed: 1,
+        abortedByParent: false,
+        timedOut: false,
+        turnBudgetExceeded: false,
+        activityLog: { recordSteer: (d) => lateEvents.push(`record:${d}`) },
+      },
+      maxTurns: 4,
+      onLiveController: (c) => { if (c) boundCtrl = c; },
+      onSteerEvent: (_t, d) => lateEvents.push(`emit:${d}`),
+    });
+    const racingSteer = boundCtrl!.steer("in-flight during dispose");
+    detach();
+    resolveSteer();
+    expect(await racingSteer).toEqual({ ok: false, error: "Subagent is no longer accepting steering." });
+    expect(lateEvents).toEqual([]);
+  });
 });

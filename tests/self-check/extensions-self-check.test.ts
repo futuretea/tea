@@ -271,6 +271,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(harness.commands.has("tools")).toBe(true);
     expect(harness.commands.has("footer")).toBe(true);
     expect(harness.commands.has("workflow")).toBe(true);
+    expect(harness.commands.has("context")).toBe(true);
 
     const ctx = harness.makeCtx(repo);
     const defaultDiscover = await harness.emit(

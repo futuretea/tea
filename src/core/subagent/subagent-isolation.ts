@@ -229,3 +229,70 @@ export function recordSubagentMutation(
     }
   }
 }
+
+export type SubagentSteerResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly error: string };
+
+export interface SubagentLiveController {
+  steer(text: string): Promise<SubagentSteerResult>;
+}
+
+export function createSubagentLiveController(params: {
+  session: { steer(text: string, images?: undefined, opts?: { source?: "interactive" }): Promise<unknown> };
+  canAcceptSteer: () => boolean;
+  onSteered: (text: string) => void;
+}): SubagentLiveController {
+  return {
+    steer: async (rawText: string): Promise<SubagentSteerResult> => {
+      const trimmed = rawText.trim();
+      if (!trimmed) return { ok: false, error: "Steer message cannot be empty." };
+      if (!params.canAcceptSteer()) return { ok: false, error: "Subagent is no longer accepting steering." };
+      try {
+        await params.session.steer(trimmed, undefined, { source: "interactive" });
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+      if (!params.canAcceptSteer()) return { ok: false, error: "Subagent is no longer accepting steering." };
+      params.onSteered(trimmed);
+      return { ok: true };
+    },
+  };
+}
+
+export function attachSubagentLiveController(params: {
+  session: { steer(text: string, images?: undefined, opts?: { source?: "interactive" }): Promise<unknown> };
+  signal?: AbortSignal;
+  tracker: {
+    turnsUsed: number;
+    abortedByParent: boolean;
+    timedOut: boolean;
+    turnBudgetExceeded: boolean;
+    activityLog: { recordSteer(detail: string): void };
+  };
+  maxTurns: number | undefined;
+  onLiveController?: (controller: SubagentLiveController | null) => void;
+  onSteerEvent: (turn: number, detail: string) => void;
+}): () => void {
+  let active = true;
+  const isSteerable = () =>
+    active &&
+    !params.signal?.aborted &&
+    !params.tracker.abortedByParent &&
+    !params.tracker.timedOut &&
+    !params.tracker.turnBudgetExceeded;
+  const onSteered = (detail: string) => {
+    params.tracker.activityLog.recordSteer(detail);
+    const nextTurn = params.tracker.turnsUsed + 1;
+    const turn = params.maxTurns !== undefined ? Math.min(params.maxTurns, nextTurn) : nextTurn;
+    params.onSteerEvent(turn, detail);
+  };
+  params.onLiveController?.(
+    createSubagentLiveController({ session: params.session, canAcceptSteer: isSteerable, onSteered }),
+  );
+  return () => {
+    if (!active) return;
+    active = false;
+    params.onLiveController?.(null);
+  };
+}
