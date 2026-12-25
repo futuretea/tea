@@ -5,7 +5,7 @@ import {
   type SubagentStepRecord,
   type SubagentUsageTotals,
   createEmptySubagentUsage,
-} from "../../core/subagent-activity.js";
+} from "../../core/subagent/activity-log.js";
 import type { ParallelSubagentsProgress, ParallelSubagentTaskSpec } from "../../core/subagent-parallel.js";
 import type {
   SubagentActivityEvent,

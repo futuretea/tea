@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   alignRowWithDroppableHint,
   formatRelativeAge,
@@ -11,6 +12,7 @@ import {
   renderParallelResultLines,
   renderSubagentCallLines,
   renderSubagentResultLines,
+  runSubagent,
 } from "../../src/index.js";
 import {
   clipRedactedPreview,
@@ -19,6 +21,10 @@ import {
   sanitizeRedactedMultilineText,
 } from "../../src/core/subagent-activity.js";
 import type { FooterThemeAdapter } from "../../src/core/tui-footer.js";
+import {
+  BG_SUBAGENT_RESULT_MESSAGE_TYPE,
+  registerBackgroundSubagentRenderer,
+} from "../../src/extensions/subagent/background-manager.js";
 
 const PLAIN_THEME: FooterThemeAdapter = {
   fg: (_color, text) => text,
@@ -150,5 +156,62 @@ describe("S1 subagent public facade and shared primitive characterization", () =
     expect(downgraded.summary).toBe("");
     expect(downgraded.error).toBe("rate limited");
     expect(downgraded.messages).toHaveLength(2);
+  });
+
+  it("locks S8 pre-aborted runSubagent fast path and batched background subagent message renderer", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await runSubagent({
+      prompt: "noop",
+      cwd: process.cwd(),
+      agentDir: process.cwd(),
+      signal: controller.signal,
+    });
+    expect(aborted.status).toBe("aborted");
+    expect(aborted.turnsUsed).toBe(0);
+    expect(aborted.mutated).toBe(false);
+
+    let registeredType: string | undefined;
+    let rendererFn:
+      | ((msg: { content: string; details?: unknown }, opts: { expanded: boolean }, theme: FooterThemeAdapter) => {
+          render(width: number): string[];
+        })
+      | undefined;
+    const pi = {
+      registerMessageRenderer(type: string, fn: typeof rendererFn) {
+        registeredType = type;
+        rendererFn = fn;
+      },
+    } as unknown as ExtensionAPI;
+
+    registerBackgroundSubagentRenderer(pi);
+    expect(registeredType).toBe(BG_SUBAGENT_RESULT_MESSAGE_TYPE);
+    expect(rendererFn).toBeTypeOf("function");
+
+    const singleComp = rendererFn!(
+      { content: "single bg summary", details: { status: "completed", agent: "reviewer" } },
+      { expanded: false },
+      PLAIN_THEME,
+    );
+    expect(singleComp.render(80).join("\n")).toContain("single bg summary");
+
+    const batchComp = rendererFn!(
+      {
+        content: "combined",
+        details: {
+          batch: true,
+          count: 2,
+          items: [
+            { bgId: "sa-1", content: "first bg done", result: { status: "completed", agent: "a1" } },
+            { bgId: "sa-2", content: "second bg done", result: { status: "completed", agent: "a2" } },
+          ],
+        },
+      },
+      { expanded: false },
+      PLAIN_THEME,
+    );
+    const renderedBatch = batchComp.render(80).join("\n");
+    expect(renderedBatch).toContain("first bg done");
+    expect(renderedBatch).toContain("second bg done");
   });
 });

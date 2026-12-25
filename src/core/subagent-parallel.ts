@@ -2,11 +2,8 @@ import { formatModelRef } from "./agent-cards.js";
 import type { SubagentCapability } from "./config-schema.js";
 import { truncateHeadTail } from "./guard/output-truncation.js";
 import { redactHighConfidenceSecrets } from "./guard/secret-redact.js";
-import {
-  clipRedactedPreview,
-  mergeSubagentUsages,
-  sumSubagentUsageTokens,
-} from "./subagent-activity.js";
+import { clipRedactedPreview } from "./guard/redacted-preview.js";
+import { mergeSubagentUsages, sumSubagentUsageTokens } from "./subagent/activity-log.js";
 import { formatSubagentPartialBody } from "./subagent/run-history.js";
 import {
   type SubagentActivityEvent,

@@ -1,0 +1,6 @@
+rule: "graph/forbid/no-subagent-activity-facade-import"
+fail_expect:
+  - file: "src/core/subagent-policy.ts"
+    line: 1
+  - file: "src/extensions/subagent/bad-activity.ts"
+    line: 1

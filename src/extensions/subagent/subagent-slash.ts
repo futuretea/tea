@@ -2,15 +2,13 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type ResolvedAgentCards, formatAgentProfileBadge } from "../../core/agent-cards.js";
 import { truncateHeadTail } from "../../core/guard/output-truncation.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
+import { clipRedactedPreview, sanitizeRedactedMultilineText } from "../../core/guard/redacted-preview.js";
+import { sanitizeSubagentDisplayText, sumSubagentUsageTokens } from "../../core/subagent/activity-log.js";
 import {
   type SubagentRunHistoryEntry,
   type SubagentRunHistoryStore,
-  clipRedactedPreview,
-  sanitizeRedactedMultilineText,
-  sanitizeSubagentDisplayText,
-  sumSubagentUsageTokens,
-} from "../../core/subagent-activity.js";
-import { formatSubagentPartialBody } from "../../core/subagent/run-history.js";
+  formatSubagentPartialBody,
+} from "../../core/subagent/run-history.js";
 import type { SubagentResult } from "../../core/subagent-policy.js";
 import {
   formatRelativeAge,

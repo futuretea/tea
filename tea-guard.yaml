@@ -372,6 +372,12 @@ graph:
         - "TeaResumeHintPayload"
       why: "Path resolvers and schema types/constants live in zero-dependency leaves so callers do not couple to the 4-layer config hub."
       hint: "Import resolveTeaHome/resolveSharedConfigPath/resolveLocalConfigPath from src/core/config/paths/tea-paths.ts, or schema types/constants from src/core/config-schema.ts."
+    - name: no-subagent-activity-facade-import
+      from: ["src/**"]
+      to:
+        - "src/core/subagent-activity.ts"
+      why: "src/core/subagent-activity.ts is a test-only compatibility facade; all internal modules must import activity-log.ts, run-history.ts, or guard/redacted-preview.ts directly."
+      hint: "Import directly from src/core/subagent/activity-log.ts, src/core/subagent/run-history.ts, or src/core/guard/redacted-preview.ts."
   layer_stacks:
     - name: tea-layers
       scope: "src/**"
