@@ -5,7 +5,7 @@ import { resolveTeaHome } from "../../core/config-layers.js";
 import { cleanupSpilledOutputs } from "../../core/guard/output-truncation.js";
 import type { ActiveSubagentWidgetEntry } from "../../core/subagent/parallel-render.js";
 import { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
-import { SessionModelRuntimeCache } from "../../core/subagent/usage-bridge.js";
+import { SessionModelRuntimeCache } from "../../core/guard/session/usage-bridge.js";
 import { attachAgentAutocompleteProvider } from "./agent-autocomplete.js";
 import { BackgroundSubagentManager, registerBackgroundSubagentRenderer } from "./background-manager.js";
 import { ForegroundSubagentTracker } from "./foreground-tracker.js";

@@ -10,7 +10,7 @@ import {
 import { type SubagentRequest, type SubagentResult, runSubagent } from "../../core/subagent-policy.js";
 import type { ActiveSubagentWidgetEntry } from "../../core/subagent/parallel-render.js";
 import type { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
-import { type SessionModelRuntimeCache, recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
+import { type SessionModelRuntimeCache, recordSubagentUsage } from "../../core/guard/session/usage-bridge.js";
 import {
   BG_SUBAGENT_RESULT_MESSAGE_TYPE,
   type BackgroundSubagentManager,

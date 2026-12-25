@@ -1,46 +1,25 @@
-import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { GuardrailsConfig, SubagentCapability } from "../config-schema.js";
 import { type PlanModeGuardState, createTempRedirMatcher } from "../guard/plan-guard.js";
+import {
+  READONLY_SUBAGENT_EXCLUDED_TOOLS,
+  READONLY_SUBAGENT_TOOLS,
+  SHELL_SUBAGENT_TOOLS,
+  SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
+  WRITE_SUBAGENT_TOOLS,
+  clampEphemeralCacheRetention,
+  createSubagentIsolationSettings,
+} from "../guard/session/session-isolation.js";
 import { detectGitWriteSubcommand, evaluateToolCallGuardrail, isShellMutatingCommand } from "../guardrails.js";
 
-export const READONLY_SUBAGENT_TOOLS = ["read", "grep", "find", "ls"] as const;
-export const SHELL_SUBAGENT_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
-export const WRITE_SUBAGENT_TOOLS = ["read", "grep", "find", "ls", "edit", "write", "bash"] as const;
-
-export const SUBAGENT_ALWAYS_EXCLUDED_TOOLS = [
-  "powershell",
-  "codemode",
-  "tool_search",
-  "mcp__*",
-  "subagent",
-  "parallel_readonly_subagents",
-  "ask_user",
-  "html_view",
-  "background_task",
-  "plan_submit",
-  "advisor",
-  "todo_write",
-  "read_referenced_session",
-] as const;
-
-export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
-  "bash",
-  "powershell",
-  "edit",
-  "write",
-  "codemode",
-  "tool_search",
-  "mcp__*",
-  "subagent",
-  "parallel_readonly_subagents",
-  "ask_user",
-  "html_view",
-  "background_task",
-  "plan_submit",
-  "advisor",
-  "todo_write",
-  "read_referenced_session",
-] as const;
+export {
+  READONLY_SUBAGENT_EXCLUDED_TOOLS,
+  READONLY_SUBAGENT_TOOLS,
+  SHELL_SUBAGENT_TOOLS,
+  SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
+  WRITE_SUBAGENT_TOOLS,
+  clampEphemeralCacheRetention,
+  createSubagentIsolationSettings,
+};
 
 const READONLY_TOOL_SET = new Set<string>(READONLY_SUBAGENT_TOOLS);
 
@@ -320,36 +299,6 @@ export function resolveSubagentTools(capability: SubagentCapability): {
     tools: READONLY_SUBAGENT_TOOLS,
     excludedTools: READONLY_SUBAGENT_EXCLUDED_TOOLS,
   };
-}
-
-export function createSubagentIsolationSettings(): SettingsManager {
-  return SettingsManager.inMemory(
-    {
-      packages: [],
-      extensions: [],
-      skills: [],
-      prompts: [],
-      themes: [],
-      cacheWarming: "off",
-    },
-    { projectTrusted: false },
-  );
-}
-
-/**
- * Clamp ephemeral subagent/BTW requests to at most "short" (5m) cache retention
- * so short-lived child sessions never pay 1h ("long") cache-write surcharges when
- * PI_CACHE_RETENTION=long is enabled for the main session.
- */
-export function clampEphemeralCacheRetention(optionsArg: unknown): unknown {
-  if (!optionsArg || typeof optionsArg !== "object") {
-    return { cacheRetention: "short" };
-  }
-  const opts = optionsArg as Record<string, unknown>;
-  if (opts.cacheRetention === "none" || opts.cacheRetention === "short") {
-    return optionsArg;
-  }
-  return { ...opts, cacheRetention: "short" };
 }
 
 /**

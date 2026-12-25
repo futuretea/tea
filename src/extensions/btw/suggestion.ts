@@ -10,7 +10,7 @@ import {
 } from "../../core/config/routing/config.js";
 import type { WebModelLike, WebModelRegistryLike } from "../../core/config/web/auth.js";
 import { createActiveWebToolsForChildSession } from "../../core/config/web/tools.js";
-import { recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
+import { recordSubagentUsage } from "../../core/guard/session/usage-bridge.js";
 import {
   PROMPT_SUGGESTION_TIMEOUT_MS,
   type PromptSuggestionEntryLike,

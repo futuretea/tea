@@ -1,15 +1,11 @@
 import { CURSOR_MARKER } from "@earendil-works/pi-tui";
-import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import type { BtwExchange, BtwStreamEvent, BtwThreadMode } from "../../core/btw/side-session.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
-import { alignRowWithDroppableHint } from "../../core/tui/row-layout.js";
 import {
-  type ActionHintItem,
   type MouseHitBox,
   type TuiMouseEventLike,
   type TuiMouseResultLike,
   findMouseHit,
-  formatActionHintItems,
   isLeftClick,
 } from "../../core/tui/action-hint.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
@@ -24,12 +20,14 @@ import {
 import { formatGhostPlaceholderLine } from "../tui/prompt-suggestion-controller.js";
 import {
   type BtwBlock,
+  type BtwHeaderHitValue,
   type BtwOverlayTheme,
   type BtwSpecialKey,
+  applyBtwDraftEditKey,
   extractInsertableText,
   matchSpecialKey,
   needsBtwBlankSeparator,
-  overlayTitle,
+  renderBtwHeaderRow,
   renderMarkdownLines,
   renderUserLines,
   sanitizeBtwMultilineText,
@@ -74,7 +72,7 @@ export class TeaBtwOverlay {
   private scrollOffset = 0;
   private followTail = true;
   private viewportHeight = 14;
-  private headerHits: MouseHitBox<"toggle_focus" | "toggle_size" | "escape">[] = [];
+  private headerHits: MouseHitBox<BtwHeaderHitValue>[] = [];
   private blinkFilled = false;
   private blinkTimer: ReturnType<typeof setInterval> | null = null;
   private mounted = true;
@@ -325,37 +323,6 @@ export class TeaBtwOverlay {
     return undefined;
   }
 
-  private deleteCharBeforeCursor(): void {
-    if (this.cursorPos <= 0) return;
-    const before = Array.from(this.draft.slice(0, this.cursorPos));
-    const removed = before.pop() ?? "";
-    this.draft = before.join("") + this.draft.slice(this.cursorPos);
-    this.cursorPos -= removed.length;
-  }
-
-  private deleteWordBeforeCursor(): void {
-    if (this.cursorPos <= 0) return;
-    const before = this.draft.slice(0, this.cursorPos).replace(/\S+\s*$/, "");
-    this.draft = before + this.draft.slice(this.cursorPos);
-    this.cursorPos = before.length;
-  }
-
-  private deleteCharAtCursor(): void {
-    if (this.cursorPos >= this.draft.length) return;
-    const next = Array.from(this.draft.slice(this.cursorPos))[0] ?? "";
-    this.draft = this.draft.slice(0, this.cursorPos) + this.draft.slice(this.cursorPos + next.length);
-  }
-
-  private moveCursor(direction: -1 | 1): void {
-    if (direction < 0 && this.cursorPos > 0) {
-      const prev = Array.from(this.draft.slice(0, this.cursorPos)).pop() ?? "";
-      this.cursorPos -= prev.length;
-    } else if (direction > 0 && this.cursorPos < this.draft.length) {
-      const next = Array.from(this.draft.slice(this.cursorPos))[0] ?? "";
-      this.cursorPos += next.length;
-    }
-  }
-
   private resolveVisibleSuggestion(): string | null {
     if (this.draft.length > 0 || this.cb.isBusy()) return null;
     const text = this.cb.getSuggestion?.();
@@ -382,14 +349,10 @@ export class TeaBtwOverlay {
       return true;
     }
     if (key === "enter") { this.submitDraft(); return true; }
-    if (key === "backspace") { this.deleteCharBeforeCursor(); return true; }
-    if (key === "delete") { this.deleteCharAtCursor(); return true; }
-    if (key === "delete_word") { this.deleteWordBeforeCursor(); return true; }
-    if (key === "home") { this.cursorPos = 0; return true; }
-    if (key === "end") { this.cursorPos = this.draft.length; return true; }
-    if (key === "kill_line") { this.draft = this.draft.slice(this.cursorPos); this.cursorPos = 0; return true; }
-    if (key === "kill_to_end") { this.draft = this.draft.slice(0, this.cursorPos); return true; }
-    this.moveCursor(key === "left" ? -1 : 1);
+    const edited = applyBtwDraftEditKey(this.draft, this.cursorPos, key);
+    if (!edited) return false;
+    this.draft = edited.draft;
+    this.cursorPos = edited.cursorPos;
     return true;
   }
 
@@ -418,61 +381,20 @@ export class TeaBtwOverlay {
     this.tui.requestRender();
   }
 
-  private buildHeaderHintCandidates(
-    hasSuggestion: boolean,
-    sizeLabel: "compact" | "tall",
-    escLabel: "stop" | "close",
-  ): ReadonlyArray<readonly (ActionHintItem & { readonly hit?: "toggle_focus" | "toggle_size" | "escape" })[]> {
-    const toggleMain = { key: "Ctrl+\\", label: "main", hit: "toggle_focus" as const };
-    const toggleSize = { key: "Shift+Tab", label: sizeLabel, hit: "toggle_size" as const };
-    const escItem = { key: "Esc", label: escLabel, hit: "escape" as const };
-    if (hasSuggestion) {
-      return [
-        [{ key: "Tab/→", label: "accept" }, toggleMain, toggleSize, escItem],
-        [{ key: "Tab/→", label: "accept" }, toggleMain, escItem],
-        [{ key: "Tab", label: "accept" }, toggleMain, escItem],
-        [toggleMain, escItem],
-        [escItem],
-      ];
-    }
-    return [
-      [toggleMain, toggleSize, escItem],
-      [toggleMain, escItem],
-      [escItem],
-    ];
-  }
-
   private renderHeader(width: number, scrollTag: string, headerRow: number): string {
-    this.headerHits = [];
-    const title = ` ${this.theme.bold(this.theme.fg("accent", overlayTitle(this.mode)))}`;
-    const escLabel = this.cb.isBusy() ? "stop" : "close";
-    const sizeLabel = this.cb.getSizeMode() === "expanded" ? "compact" : "tall";
-    const budget = width - measureVisibleWidth(title) - 3;
-    const candidates = this.buildHeaderHintCandidates(this.resolveVisibleSuggestion() !== null, sizeLabel, escLabel);
-    const plainOf = (items: readonly ActionHintItem[]) =>
-      items.map((it) => (it.label ? `${it.key} ${it.label}` : it.key)).join(" · ");
-    const chosen =
-      candidates.find((items) => measureVisibleWidth(`${plainOf(items)}${scrollTag}`) <= budget) ??
-      candidates[candidates.length - 1]!;
-    const actionPlain = `${plainOf(chosen)}${scrollTag} `;
-    const actionStyled = `${formatActionHintItems(chosen, this.theme)}${scrollTag ? this.theme.fg("dim", scrollTag) : ""} `;
-    const meta = sanitizeTerminalInlineText(this.cb.getMetaLabel());
-    const showMeta = meta && measureVisibleWidth(meta) + 2 + measureVisibleWidth(actionPlain) <= budget;
-    const left = showMeta ? `${title}  ${this.theme.fg("dim", meta)}` : title;
-    const leftW = measureVisibleWidth(left);
-    const rightW = measureVisibleWidth(actionPlain);
-    if (leftW + 2 + rightW <= width) {
-      let cursorX = width - rightW;
-      const sepW = measureVisibleWidth(" · ");
-      for (let i = 0; i < chosen.length; i += 1) {
-        if (i > 0) cursorX += sepW;
-        const item = chosen[i]!;
-        const w = measureVisibleWidth(item.label ? `${item.key} ${item.label}` : item.key);
-        if (item.hit) this.headerHits.push({ row: headerRow, startX: cursorX, endX: cursorX + w, value: item.hit });
-        cursorX += w;
-      }
-    }
-    return alignRowWithDroppableHint(left, actionStyled, width);
+    const rendered = renderBtwHeaderRow({
+      mode: this.mode,
+      width,
+      scrollTag,
+      headerRow,
+      metaLabel: this.cb.getMetaLabel(),
+      busy: this.cb.isBusy(),
+      expanded: this.cb.getSizeMode() === "expanded",
+      hasSuggestion: this.resolveVisibleSuggestion() !== null,
+      theme: this.theme,
+    });
+    this.headerHits = rendered.hits;
+    return rendered.line;
   }
 
   private renderInputRow(innerWidth: number): string {

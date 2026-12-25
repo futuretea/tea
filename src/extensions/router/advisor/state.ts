@@ -8,7 +8,7 @@ import {
   AdvisorSummaryCache,
 } from "../../../core/config/advisor/engine.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
-import { toPiUsageRecord } from "../../../core/subagent/usage-bridge.js";
+import { toPiUsageRecord } from "../../../core/guard/session/usage-bridge.js";
 import { isPlanExtensionEnabled, readSessionPlanState } from "../../plan/plan-state.js";
 import {
   findLatestBranchCustomEntryData,

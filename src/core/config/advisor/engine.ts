@@ -1,7 +1,7 @@
 import type { RouteDefinitionConfig, SubagentEffort } from "../../config-schema.js";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
-import type { UsageRecordInput } from "../../subagent/usage-bridge.js";
+import type { UsageRecordInput } from "../../guard/session/usage-bridge.js";
 import type { RoutingModelRegistryLike } from "../routing/config.js";
 import {
   type AdvisorModelDescriptor,

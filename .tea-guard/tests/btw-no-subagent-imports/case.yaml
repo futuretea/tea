@@ -1,0 +1,6 @@
+rule: "graph/forbid/btw-no-subagent-imports"
+fail_expect:
+  - file: "src/core/btw/bad-policy.ts"
+    line: 1
+  - file: "src/extensions/btw/bad-subagent.ts"
+    line: 1

@@ -3,7 +3,12 @@ import { type KeyId, Markdown, type MarkdownTheme, matchesKey, stripTerminalSequ
 import type { BtwThreadMode } from "../../core/btw/side-session.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
 import { alignRowWithDroppableHint } from "../../core/tui/row-layout.js";
-import { renderDockHairline } from "../../core/tui/action-hint.js";
+import {
+  type ActionHintItem,
+  type MouseHitBox,
+  formatActionHintItems,
+  renderDockHairline,
+} from "../../core/tui/action-hint.js";
 import { measureVisibleWidth } from "../../core/tui/tui-primitives.js";
 import { renderUserBannerLines } from "../../core/tui/tool-codeblock-render.js";
 import type { TeaTurnTimingData } from "../../core/tui/turn-telemetry.js";
@@ -233,4 +238,118 @@ export function overlayTitle(mode: BtwThreadMode): string {
   if (mode === "readonly") return "BTW · read-only";
   if (mode === "tangent") return "BTW · tangent";
   return "BTW";
+}
+
+export type BtwHeaderHitValue = "toggle_focus" | "toggle_size" | "escape";
+
+type DraftEditResult = { draft: string; cursorPos: number };
+
+const DRAFT_EDIT_HANDLERS: Partial<Record<BtwSpecialKey, (draft: string, cursorPos: number) => DraftEditResult>> = {
+  backspace: (draft, cursorPos) => {
+    if (cursorPos <= 0) return { draft, cursorPos };
+    const before = Array.from(draft.slice(0, cursorPos));
+    const removed = before.pop() ?? "";
+    return { draft: before.join("") + draft.slice(cursorPos), cursorPos: cursorPos - removed.length };
+  },
+  delete: (draft, cursorPos) => {
+    if (cursorPos >= draft.length) return { draft, cursorPos };
+    const next = Array.from(draft.slice(cursorPos))[0] ?? "";
+    return { draft: draft.slice(0, cursorPos) + draft.slice(cursorPos + next.length), cursorPos };
+  },
+  delete_word: (draft, cursorPos) => {
+    if (cursorPos <= 0) return { draft, cursorPos };
+    const before = draft.slice(0, cursorPos).replace(/\S+\s*$/, "");
+    return { draft: before + draft.slice(cursorPos), cursorPos: before.length };
+  },
+  home: (draft) => ({ draft, cursorPos: 0 }),
+  end: (draft) => ({ draft, cursorPos: draft.length }),
+  kill_line: (draft, cursorPos) => ({ draft: draft.slice(cursorPos), cursorPos: 0 }),
+  kill_to_end: (draft, cursorPos) => ({ draft: draft.slice(0, cursorPos), cursorPos }),
+  left: (draft, cursorPos) => {
+    if (cursorPos <= 0) return { draft, cursorPos };
+    const prev = Array.from(draft.slice(0, cursorPos)).pop() ?? "";
+    return { draft, cursorPos: cursorPos - prev.length };
+  },
+  right: (draft, cursorPos) => {
+    if (cursorPos >= draft.length) return { draft, cursorPos };
+    const next = Array.from(draft.slice(cursorPos))[0] ?? "";
+    return { draft, cursorPos: cursorPos + next.length };
+  },
+};
+
+export function applyBtwDraftEditKey(
+  draft: string,
+  cursorPos: number,
+  key: BtwSpecialKey,
+): DraftEditResult | null {
+  const handler = DRAFT_EDIT_HANDLERS[key];
+  return handler ? handler(draft, cursorPos) : null;
+}
+
+function buildBtwHeaderHintCandidates(
+  hasSuggestion: boolean,
+  sizeLabel: "compact" | "tall",
+  escLabel: "stop" | "close",
+): ReadonlyArray<readonly (ActionHintItem & { readonly hit?: BtwHeaderHitValue })[]> {
+  const toggleMain = { key: "Ctrl+\\", label: "main", hit: "toggle_focus" as const };
+  const toggleSize = { key: "Shift+Tab", label: sizeLabel, hit: "toggle_size" as const };
+  const escItem = { key: "Esc", label: escLabel, hit: "escape" as const };
+  if (hasSuggestion) {
+    return [
+      [{ key: "Tab/→", label: "accept" }, toggleMain, toggleSize, escItem],
+      [{ key: "Tab/→", label: "accept" }, toggleMain, escItem],
+      [{ key: "Tab", label: "accept" }, toggleMain, escItem],
+      [toggleMain, escItem],
+      [escItem],
+    ];
+  }
+  return [
+    [toggleMain, toggleSize, escItem],
+    [toggleMain, escItem],
+    [escItem],
+  ];
+}
+
+export function renderBtwHeaderRow(params: {
+  readonly mode: BtwThreadMode;
+  readonly width: number;
+  readonly scrollTag: string;
+  readonly headerRow: number;
+  readonly metaLabel: string;
+  readonly busy: boolean;
+  readonly expanded: boolean;
+  readonly hasSuggestion: boolean;
+  readonly theme: BtwOverlayTheme;
+}): { readonly line: string; readonly hits: MouseHitBox<BtwHeaderHitValue>[] } {
+  const { mode, width, scrollTag, headerRow, metaLabel, busy, expanded, hasSuggestion, theme } = params;
+  const hits: MouseHitBox<BtwHeaderHitValue>[] = [];
+  const title = ` ${theme.bold(theme.fg("accent", overlayTitle(mode)))}`;
+  const escLabel = busy ? "stop" : "close";
+  const sizeLabel = expanded ? "compact" : "tall";
+  const budget = width - measureVisibleWidth(title) - 3;
+  const candidates = buildBtwHeaderHintCandidates(hasSuggestion, sizeLabel, escLabel);
+  const plainOf = (items: readonly ActionHintItem[]) =>
+    items.map((it) => (it.label ? `${it.key} ${it.label}` : it.key)).join(" · ");
+  const chosen =
+    candidates.find((items) => measureVisibleWidth(`${plainOf(items)}${scrollTag}`) <= budget) ??
+    candidates[candidates.length - 1]!;
+  const actionPlain = `${plainOf(chosen)}${scrollTag} `;
+  const actionStyled = `${formatActionHintItems(chosen, theme)}${scrollTag ? theme.fg("dim", scrollTag) : ""} `;
+  const meta = sanitizeTerminalInlineText(metaLabel);
+  const showMeta = meta && measureVisibleWidth(meta) + 2 + measureVisibleWidth(actionPlain) <= budget;
+  const left = showMeta ? `${title}  ${theme.fg("dim", meta)}` : title;
+  const leftW = measureVisibleWidth(left);
+  const rightW = measureVisibleWidth(actionPlain);
+  if (leftW + 2 + rightW <= width) {
+    let cursorX = width - rightW;
+    const sepW = measureVisibleWidth(" · ");
+    for (let i = 0; i < chosen.length; i += 1) {
+      if (i > 0) cursorX += sepW;
+      const item = chosen[i]!;
+      const w = measureVisibleWidth(item.label ? `${item.key} ${item.label}` : item.key);
+      if (item.hit) hits.push({ row: headerRow, startX: cursorX, endX: cursorX + w, value: item.hit });
+      cursorX += w;
+    }
+  }
+  return { line: alignRowWithDroppableHint(left, actionStyled, width), hits };
 }

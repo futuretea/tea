@@ -1,0 +1,6 @@
+rule: "graph/forbid/no-subagent-usage-bridge-facade-import"
+fail_expect:
+  - file: "src/extensions/btw/bad-usage.ts"
+    line: 1
+  - file: "src/extensions/workflow/bad-usage.ts"
+    line: 1

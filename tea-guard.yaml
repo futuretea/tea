@@ -284,6 +284,22 @@ graph:
         - "scanHighConfidenceSecrets"
       why: "Pure secret scanning/redaction helpers live in src/core/guard/secret-redact.ts so non-guardrail callers do not couple to src/core/guardrails.ts."
       hint: "Import redactHighConfidenceSecrets or scanHighConfidenceSecrets from src/core/guard/secret-redact.ts."
+    - name: no-subagent-usage-bridge-facade-import
+      from: ["src/**"]
+      to:
+        - "src/core/subagent/usage-bridge.ts"
+      why: "src/core/subagent/usage-bridge.ts is a compatibility facade; shared isolated-session usage accounting and runtime caching live in src/core/guard/session/usage-bridge.ts."
+      hint: "Import toPiUsageRecord, recordSubagentUsage, SessionModelRuntimeCache, or UsageRecordInput from src/core/guard/session/usage-bridge.ts."
+    - name: btw-no-subagent-imports
+      from:
+        - "src/core/btw/**"
+        - "src/extensions/btw/**"
+      to:
+        - "src/core/subagent-*.ts"
+        - "src/core/subagent/**"
+        - "src/extensions/subagent/**"
+      why: "BTW side sessions and drawer extensions must stay decoupled from subagent internals; shared child-session isolation settings, tool lists, and usage helpers live in src/core/guard/session/."
+      hint: "Import shared isolation primitives from src/core/guard/session/session-isolation.ts or usage helpers from src/core/guard/session/usage-bridge.ts."
   layer_stacks:
     - name: tea-layers
       scope: "src/**"

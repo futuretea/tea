@@ -4,7 +4,7 @@ import { Type } from "typebox";
 import { formatModelRef } from "../../core/agent-cards.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { type SubagentRequest, formatSubagentPartialBody, runSubagent } from "../../core/subagent-policy.js";
-import { SessionModelRuntimeCache, recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
+import { SessionModelRuntimeCache, recordSubagentUsage } from "../../core/guard/session/usage-bridge.js";
 import { formatWorkflowStatusReport } from "../../core/workflow/run-render.js";
 import { validateDelegatedReviewSettlement } from "../../core/workflow/review-grading.js";
 import { type WorkflowRunSnapshot, readWorkflowRunSnapshot } from "../../core/workflow/run-snapshot.js";
