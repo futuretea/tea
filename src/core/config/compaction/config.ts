@@ -8,7 +8,24 @@ export function createDefaultCompactionCacheConfig(): CompactionCacheConfig {
   return {
     toolOutputClearing: true,
     antiThrash: true,
+    preserveActiveWork: true,
   };
+}
+
+function mergeBooleanField(
+  raw: Record<string, unknown>,
+  key: keyof CompactionCacheConfig,
+  target: CompactionCacheConfig,
+  warnings: string[],
+  layerName: string,
+): void {
+  const value = raw[key];
+  if (value === undefined) return;
+  if (typeof value === "boolean") {
+    target[key] = value;
+  } else {
+    warnings.push(`Ignoring invalid compactionCache.${key} from ${layerName} layer (expected boolean)`);
+  }
 }
 
 export function mergeCompactionCacheConfig(
@@ -22,18 +39,7 @@ export function mergeCompactionCacheConfig(
     warnings.push(`Ignoring non-object compactionCache config from ${layerName} layer`);
     return;
   }
-  if (raw.toolOutputClearing !== undefined) {
-    if (typeof raw.toolOutputClearing === "boolean") {
-      target.toolOutputClearing = raw.toolOutputClearing;
-    } else {
-      warnings.push(`Ignoring invalid compactionCache.toolOutputClearing from ${layerName} layer (expected boolean)`);
-    }
-  }
-  if (raw.antiThrash !== undefined) {
-    if (typeof raw.antiThrash === "boolean") {
-      target.antiThrash = raw.antiThrash;
-    } else {
-      warnings.push(`Ignoring invalid compactionCache.antiThrash from ${layerName} layer (expected boolean)`);
-    }
-  }
+  mergeBooleanField(raw, "toolOutputClearing", target, warnings, layerName);
+  mergeBooleanField(raw, "antiThrash", target, warnings, layerName);
+  mergeBooleanField(raw, "preserveActiveWork", target, warnings, layerName);
 }

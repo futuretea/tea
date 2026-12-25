@@ -79,6 +79,7 @@ export interface AutoUpdateConfig {
 export interface CompactionCacheConfig {
   toolOutputClearing: boolean;
   antiThrash: boolean;
+  preserveActiveWork: boolean;
 }
 
 export type ToolDisplayMode = "compact" | "expanded";

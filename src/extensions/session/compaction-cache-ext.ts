@@ -1,4 +1,5 @@
 import {
+  type CompactionResult,
   type CompactionSettings,
   DEFAULT_COMPACTION_SETTINGS,
   type ExtensionAPI,
@@ -6,8 +7,18 @@ import {
   type SessionEntry,
   buildSessionProjection,
   calculateContextTokens,
+  compact,
   sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
+import {
+  applyActiveWorkAnchor,
+  extractBranchActiveWorkSnapshot,
+  mergePriorHookCompactionFileOps,
+} from "../../core/config/compaction/active-work.js";
+import {
+  buildIdentifierChecklistPrompt,
+  extractIdentifiersFromCompactionInput,
+} from "../../core/config/compaction/identifiers.js";
 import {
   type CompactionThrashState,
   createIdleCompactionThrashState,
@@ -23,10 +34,16 @@ import {
   readLatestCompactionWatermark,
 } from "../../core/config/compaction/tool-output-clearing.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { isVirtualModelLike } from "../../core/config/routing/config.js";
+import {
+  isTeaVirtualRouteModel,
+  isVirtualModelLike,
+  unwrapVirtualRouteTarget,
+} from "../../core/config/routing/config.js";
 import { type RouteBranchEntryLike, readLatestRouteBranchState } from "../../core/config/routing/engine.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
-import type { CompactionCacheConfig } from "../../core/config-schema.js";
+import type { CompactionCacheConfig, TeaEffectiveConfig } from "../../core/config-schema.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { getSessionBranchEntries } from "./branch-state.js";
 
 interface CompactionCacheRuntime {
@@ -45,11 +62,18 @@ interface MessageModelHint {
   readonly model?: unknown;
 }
 
+function readEffectiveConfig(
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+): TeaEffectiveConfig {
+  return resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env).effective;
+}
+
 function readCompactionCacheConfig(
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
 ): CompactionCacheConfig {
-  return resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env).effective.compactionCache;
+  return readEffectiveConfig(ctx, env).compactionCache;
 }
 
 function lookupPhysicalInRegistry(
@@ -230,35 +254,179 @@ function handleTurnEnd(
   });
 }
 
-function handleBeforeCompact(
+type CompactPreparationParam = Parameters<typeof compact>[0];
+type CompactModelParam = Parameters<typeof compact>[1];
+type CompactThinkingParam = Parameters<typeof compact>[6];
+type CompactStreamFnParam = Parameters<typeof compact>[7];
+type CompactRetryParam = Parameters<typeof compact>[9];
+
+interface CompactionBeforeEventLike {
+  readonly reason?: "manual" | "threshold" | "overflow";
+  readonly preparation?: CompactPreparationParam;
+  readonly branchEntries?: readonly unknown[];
+  readonly customInstructions?: string;
+  readonly signal?: AbortSignal;
+}
+
+function resolveCompactionRetryPolicy(pi: ExtensionAPI): CompactRetryParam {
+  try {
+    const raw = typeof pi.getSettings === "function" ? pi.getSettings().retry : undefined;
+    return raw && typeof raw === "object" ? (raw as CompactRetryParam) : undefined;
+  } catch (err) {
+    void err;
+    return undefined;
+  }
+}
+
+function resolveSummarizationTarget(
+  ctx: ExtensionContext,
+  pi: ExtensionAPI,
+  effective: TeaEffectiveConfig,
+): { model: CompactModelParam; thinkingLevel: CompactThinkingParam } | undefined {
+  const active = ctx.model;
+  const registry = ctx.modelRegistry;
+  if (!active || !registry || typeof registry.streamSimple !== "function") return undefined;
+
+  if (isTeaVirtualRouteModel(active)) {
+    if (typeof registry.getAll !== "function" || typeof registry.hasConfiguredAuth !== "function") {
+      return undefined;
+    }
+    const unwrapped = unwrapVirtualRouteTarget({
+      sessionModel: active,
+      routes: effective.routing.routes,
+      consumerTier: "economy",
+      registry: {
+        getAll: () => registry.getAll(),
+        hasConfiguredAuth: (m) => registry.hasConfiguredAuth(m),
+      },
+    });
+    if (!unwrapped.ok) return undefined;
+    return {
+      model: unwrapped.model as CompactModelParam,
+      thinkingLevel: unwrapped.thinkingLevel as CompactThinkingParam,
+    };
+  }
+
+  if (isVirtualModelLike(active)) return undefined;
+  const thinkingLevel = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined;
+  return {
+    model: active as CompactModelParam,
+    thinkingLevel: thinkingLevel as CompactThinkingParam,
+  };
+}
+
+function combineCompactionInstructions(
+  baseInstructions: string | undefined,
+  checklistPrompt: string,
+): string | undefined {
+  const base = baseInstructions?.trim() ?? "";
+  if (!base && !checklistPrompt) return undefined;
+  if (!base) return checklistPrompt;
+  if (!checklistPrompt) return base;
+  return `${base}\n\n${checklistPrompt}`;
+}
+
+function formatSafeCompactionError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const redacted = redactHighConfidenceSecrets(raw).text;
+  const cleaned = sanitizeTerminalInlineText(redacted).replace(/\s+/gu, " ").trim();
+  const cps = Array.from(cleaned);
+  return cps.length > 240 ? `${cps.slice(0, 239).join("")}…` : cleaned || "Unknown error";
+}
+
+async function runAnchoredCompaction(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  effective: TeaEffectiveConfig,
+  typed: CompactionBeforeEventLike,
+  branchEntries: readonly unknown[],
+): Promise<{ compaction: CompactionResult } | { cancel: true } | undefined> {
+  if (typed.signal?.aborted) return { cancel: true };
+  const prep = typed.preparation;
+  if (!prep || (!Array.isArray(prep.messagesToSummarize) && !Array.isArray(prep.turnPrefixMessages))) {
+    return undefined;
+  }
+  const msgCount = (prep.messagesToSummarize?.length ?? 0) + (prep.turnPrefixMessages?.length ?? 0);
+  if (msgCount === 0) return undefined;
+
+  const target = resolveSummarizationTarget(ctx, pi, effective);
+  if (!target) return undefined;
+
+  const snapshot = extractBranchActiveWorkSnapshot(branchEntries, prep.previousSummary);
+  const identifiers = extractIdentifiersFromCompactionInput({
+    messagesToSummarize: prep.messagesToSummarize ?? [],
+    turnPrefixMessages: prep.turnPrefixMessages ?? [],
+    previousSummary: prep.previousSummary,
+    priorHardFacts: snapshot.priorHardFacts,
+  });
+  const checklist = buildIdentifierChecklistPrompt(identifiers);
+  const augmentedInstructions = combineCompactionInstructions(typed.customInstructions, checklist);
+  const registry = ctx.modelRegistry;
+  const streamFn: CompactStreamFnParam = (model, context, options) =>
+    registry.streamSimple(model, context, options);
+  const mergedPrep = { ...prep, fileOps: mergePriorHookCompactionFileOps(prep.fileOps, branchEntries) };
+
+  try {
+    const result = await compact(
+      mergedPrep,
+      target.model,
+      undefined,
+      undefined,
+      augmentedInstructions,
+      typed.signal,
+      target.thinkingLevel,
+      streamFn,
+      undefined,
+      resolveCompactionRetryPolicy(pi),
+    );
+    if (typed.signal?.aborted) return { cancel: true };
+    const summary = applyActiveWorkAnchor(result.summary, { snapshot, identifiers });
+    return { compaction: { ...result, summary } };
+  } catch (err) {
+    // Never rethrow after compact() ran: Pi's ExtensionRunner catches errors and falls through to
+    // _runDefaultCompaction(), which would issue a duplicate LLM call and retry loop.
+    if (!typed.signal?.aborted && ctx.hasUI) {
+      ctx.ui.notify(`Compaction failed: ${formatSafeCompactionError(err)}`, "error");
+    }
+    return { cancel: true };
+  }
+}
+
+async function handleBeforeCompact(
   runtime: CompactionCacheRuntime,
+  pi: ExtensionAPI,
   env: NodeJS.ProcessEnv,
   event: unknown,
   ctx: ExtensionContext,
-): { cancel: true } | undefined {
-  if (!readCompactionCacheConfig(ctx, env).antiThrash) return undefined;
-  const typed = event as { reason?: "manual" | "threshold" | "overflow"; preparation?: { tokensBefore?: number }; branchEntries?: readonly unknown[] } | undefined;
-  if (!typed?.reason) return undefined;
+): Promise<{ cancel: true } | { compaction: CompactionResult } | undefined> {
+  const effective = readEffectiveConfig(ctx, env);
+  const cfg = effective.compactionCache;
+  const typed = event as CompactionBeforeEventLike | undefined;
+  const branchEntries = Array.isArray(typed?.branchEntries) ? typed.branchEntries : getSessionBranchEntries(ctx);
 
-  const branchEntries = Array.isArray(typed.branchEntries) ? typed.branchEntries : getSessionBranchEntries(ctx);
-  const physical = resolveEffectivePhysicalModel(ctx, branchEntries);
-  const decision = evaluateThresholdCompactionGate(runtime.thrashState, {
-    reason: typed.reason,
-    tokensBefore: typed.preparation?.tokensBefore ?? 0,
-    contextWindow: physical.contextWindow,
-    modelId: physical.id,
-  });
-  runtime.thrashState = decision.nextState;
-  if (decision.allow) return undefined;
-
-  if (decision.trippedNow) {
-    const reArmLabel = decision.reArmTokens ? `~${formatCompactTokenCount(decision.reArmTokens)} tokens` : "further growth";
-    ctx.ui.notify(
-      `Threshold auto-compaction paused to preserve prompt cache (context stayed above trigger after compaction; will re-arm at ${reArmLabel}, /compact, or overflow).`,
-      "info",
-    );
+  if (cfg.antiThrash && typed?.reason) {
+    const physical = resolveEffectivePhysicalModel(ctx, branchEntries);
+    const decision = evaluateThresholdCompactionGate(runtime.thrashState, {
+      reason: typed.reason,
+      tokensBefore: typed.preparation?.tokensBefore ?? 0,
+      contextWindow: physical.contextWindow,
+      modelId: physical.id,
+    });
+    runtime.thrashState = decision.nextState;
+    if (!decision.allow) {
+      if (decision.trippedNow) {
+        const reArmLabel = decision.reArmTokens ? `~${formatCompactTokenCount(decision.reArmTokens)} tokens` : "further growth";
+        ctx.ui.notify(
+          `Threshold auto-compaction paused to preserve prompt cache (context stayed above trigger after compaction; will re-arm at ${reArmLabel}, /compact, or overflow).`,
+          "info",
+        );
+      }
+      return { cancel: true };
+    }
   }
-  return { cancel: true };
+
+  if (!cfg.preserveActiveWork || !typed) return undefined;
+  return runAnchoredCompaction(pi, ctx, effective, typed, branchEntries);
 }
 
 function updateWatermarkAfterCompact(
@@ -325,9 +493,10 @@ function handleSessionCompact(
 }
 
 /**
- * Compaction cache optimizations layered over Pi's native compaction lifecycle:
+ * Compaction cache & anti-amnesia optimizations layered over Pi's native compaction lifecycle:
  * 1. Monotonic watermark clearing of older kept tool outputs on compaction boundaries.
  * 2. Convergence circuit breaker + hysteresis re-arm for repeated threshold auto-compactions.
+ * 3. Deterministic `<identifiers>` preservation & bounded `## Active Work` anchor injection.
  */
 export function registerCompactionCacheExtension(
   pi: ExtensionAPI,
@@ -350,7 +519,7 @@ export function registerCompactionCacheExtension(
     runtime.thrashState = createIdleCompactionThrashState();
   });
   pi.on("turn_end", (event, ctx) => handleTurnEnd(runtime, pi, env, event, ctx));
-  pi.on("session_before_compact", (event, ctx) => handleBeforeCompact(runtime, env, event, ctx));
+  pi.on("session_before_compact", (event, ctx) => handleBeforeCompact(runtime, pi, env, event, ctx));
   pi.on("session_compact", (event, ctx) => handleSessionCompact(runtime, pi, env, event, ctx));
   pi.on("context", (event, ctx) => {
     if (!runtime.activeWatermark || !readCompactionCacheConfig(ctx, env).toolOutputClearing) return undefined;

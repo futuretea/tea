@@ -135,19 +135,21 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 
 ### `compactionCache`
 
-Controls compaction-boundary prompt-cache optimizations (Layers 2–3 only; both default `true`):
+Controls compaction-boundary prompt-cache and anti-amnesia optimizations (Layers 2–3 only; all default `true`):
 
 ```json
 {
   "compactionCache": {
     "toolOutputClearing": true,
-    "antiThrash": true
+    "antiThrash": true,
+    "preserveActiveWork": true
   }
 }
 ```
 
 - `toolOutputClearing` (default `true`): on `session_compact` boundaries only (never mid-window), persists a monotonic `tea-compaction-cache-watermark` entry that replaces older kept text-only `toolResult` blocks (`>= 600` chars) with deterministic one-line placeholders when doing so saves `>= 8,000` estimated tokens while keeping the newest 3 tool outputs and up to `min(40k, 25% * contextWindow)` tokens verbatim.
 - `antiThrash` (default `true`): pauses repeated `threshold` auto-compactions when post-compaction usage fails to drop below trigger (`verify -> suspended`), re-arming after net growth (`min(50k, 10% * contextWindow)`, capped at 95% window), model tokenizer-family switch, or genuine convergence. Never blocks manual `/compact` or real `"overflow"` recovery.
+- `preserveActiveWork` (default `true`): prevents compaction amnesia with zero extra LLM calls by appending a secret-redacted `<identifiers>` checklist to compaction focus instructions and prepending a bounded `## Active Work` anchor built from branch-local `/plan`, `/todo`, `/workflow`, the earliest user request, and missing verbatim handle carry-over (`<= 25` lines / `3,000` chars).
 
 ### `models`
 
