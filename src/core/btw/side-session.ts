@@ -88,6 +88,7 @@ export interface CreateBtwSideSessionOptions {
   readonly streamFn?: (...args: unknown[]) => unknown;
   readonly thinkingLevel?: string;
   readonly extraReadonlyTools?: ReadonlyArray<ToolDefinition<any, any, any>>;
+  readonly parentSessionId?: string;
   readonly mainEntries?: ReadonlyArray<unknown>;
   readonly mainLeafId?: string | null;
   readonly readMainSession?: () => BtwMainSessionSnapshot;
@@ -214,18 +215,39 @@ function createBtwGuardExtension(options: {
   };
 }
 
+function resolveParentCacheSessionId(
+  mode: BtwThreadMode,
+  hasParentSystemPrefix: boolean,
+  parentSessionId?: string,
+): string | undefined {
+  if (mode === "tangent" || !hasParentSystemPrefix) return undefined;
+  const trimmed = parentSessionId?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+export function applyBtwStreamOptions(optionsArg: unknown, parentCacheSessionId?: string): unknown {
+  const clamped = clampEphemeralCacheRetention(optionsArg) as Record<string, unknown>;
+  if (!parentCacheSessionId || clamped.cacheRetention === "none") return clamped;
+  return {
+    ...clamped,
+    sessionId: parentCacheSessionId,
+    disableContinuation: true,
+  };
+}
+
 function wrapBtwStreamFn(
   baseStreamFn: (...args: unknown[]) => unknown,
   parentSystemMessageCount: number,
+  parentCacheSessionId?: string,
 ): (...args: unknown[]) => unknown {
   return (modelArg: unknown, contextArg: unknown, optionsArg?: unknown) => {
-    const clampedOptions = clampEphemeralCacheRetention(optionsArg);
+    const streamOptions = applyBtwStreamOptions(optionsArg, parentCacheSessionId);
     if (parentSystemMessageCount <= 0 || !contextArg || typeof contextArg !== "object") {
-      return baseStreamFn(modelArg, contextArg, clampedOptions);
+      return baseStreamFn(modelArg, contextArg, streamOptions);
     }
     const ctxObj = contextArg as { messages?: unknown };
     if (!Array.isArray(ctxObj.messages)) {
-      return baseStreamFn(modelArg, contextArg, clampedOptions);
+      return baseStreamFn(modelArg, contextArg, streamOptions);
     }
     // Preserve parent leading system message(s) (sections + tools) verbatim and drop child-synthesized
     // system diffs so providers hit the parent prompt cache instead of rewriting token 0.
@@ -235,7 +257,7 @@ function wrapBtwStreamFn(
       seenSystem += 1;
       return seenSystem <= parentSystemMessageCount;
     });
-    return baseStreamFn(modelArg, { ...ctxObj, messages: preservedMessages }, clampedOptions);
+    return baseStreamFn(modelArg, { ...ctxObj, messages: preservedMessages }, streamOptions);
   };
 }
 
@@ -551,10 +573,16 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
     sessionManager: seeded.sessionManager,
     settingsManager,
   });
+  const parentCacheSessionId = resolveParentCacheSessionId(
+    options.mode,
+    hasParentSystemPrefix,
+    options.parentSessionId,
+  );
   const agentWithStream = created.session.agent as unknown as { streamFunction: (...a: unknown[]) => unknown };
   agentWithStream.streamFunction = wrapBtwStreamFn(
     options.streamFn ?? agentWithStream.streamFunction,
     seeded.parentSystemMessageCount,
+    parentCacheSessionId,
   );
 
   return buildBtwSessionHandle(created.session, options.mode, run, options.onEvent, options.onUsage);

@@ -1,9 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createBtwSideSession } from "../../src/core/btw/side-session.js";
+import { applyBtwStreamOptions, createBtwSideSession } from "../../src/core/btw/side-session.js";
 import { resolveExternalMounts } from "../../src/core/mounts.js";
 import { extractResumableMessages } from "../../src/core/subagent-activity.js";
 import {
@@ -205,8 +205,15 @@ describe("prompt-cache optimizations", () => {
       },
     ];
 
-    const captured: Array<{ messages: Array<{ role?: string; content?: unknown; sections?: unknown; toolsAdded?: unknown }>; options?: { cacheRetention?: string } }> = [];
-    const streamFn = vi.fn((_m: unknown, ctxArg: { messages: Array<{ role?: string; content?: unknown; sections?: unknown; toolsAdded?: unknown }> }, optsArg?: { cacheRetention?: string }) => {
+    const captured: Array<{
+      messages: Array<{ role?: string; content?: unknown; sections?: unknown; toolsAdded?: unknown }>;
+      options?: { cacheRetention?: string; sessionId?: string; disableContinuation?: boolean };
+    }> = [];
+    const streamFn = vi.fn((
+      _m: unknown,
+      ctxArg: { messages: Array<{ role?: string; content?: unknown; sections?: unknown; toolsAdded?: unknown }> },
+      optsArg?: { cacheRetention?: string; sessionId?: string; disableContinuation?: boolean },
+    ) => {
       captured.push({ messages: ctxArg.messages, options: optsArg });
       const msg = {
         role: "assistant",
@@ -227,6 +234,15 @@ describe("prompt-cache optimizations", () => {
       };
     });
 
+    const realInMemory = SessionManager.inMemory.bind(SessionManager);
+    const createdChildManagers: Array<{ opts: unknown; manager: SessionManager }> = [];
+    const inMemorySpy = vi.spyOn(SessionManager, "inMemory").mockImplementation((cwdArg, optsArg, entriesArg) => {
+      const manager = realInMemory(cwdArg, optsArg, entriesArg);
+      createdChildManagers.push({ opts: optsArg, manager });
+      return manager;
+    });
+    cleanups.push(() => inMemorySpy.mockRestore());
+
     const side = await createBtwSideSession({
       cwd: dir,
       agentDir: dir,
@@ -236,10 +252,18 @@ describe("prompt-cache optimizations", () => {
       model,
       modelRuntime: runtime,
       streamFn,
+      parentSessionId: "main-session-cache-1",
       mainEntries,
       mainLeafId: "m2",
     });
     cleanups.push(() => side.dispose());
+
+    // Child SessionManager MUST keep a distinct random lifecycle sessionId so dispose() never cleans up parentSessionId
+    expect(createdChildManagers).toHaveLength(1);
+    expect(createdChildManagers[0]!.opts).toBeUndefined();
+    const childLifecycleId = createdChildManagers[0]!.manager.getSessionId();
+    expect(childLifecycleId).toBeTruthy();
+    expect(childLifecycleId).not.toBe("main-session-cache-1");
 
     // Executable active tools stay strictly readonly
     expect(side.getActiveToolNames().sort()).toEqual(["find", "grep", "ls", "read"]);
@@ -248,6 +272,8 @@ describe("prompt-cache optimizations", () => {
     expect(answer).toBe("Side answer.");
     expect(captured).toHaveLength(1);
     expect(captured[0]?.options?.cacheRetention).toBe("short");
+    expect(captured[0]?.options?.sessionId).toBe("main-session-cache-1");
+    expect(captured[0]?.options?.disableContinuation).toBe(true);
     // Exactly 1 system message (the parent's verbatim leading system message, no child system diff!)
     const systemMsgs = captured[0]!.messages.filter((m) => m.role === "system");
     expect(systemMsgs).toHaveLength(1);
@@ -257,6 +283,66 @@ describe("prompt-cache optimizations", () => {
     const trailingText = JSON.stringify(captured[0]!.messages.slice(3));
     expect(trailingText).toContain("[tea-btw]");
     expect(trailingText).toContain("Explain Parent A");
+
+    // summarize() also inherits parentSessionId + disableContinuation on the shared prefix
+    const summary = await side.summarize();
+    expect(summary).toBe("Side answer.");
+    expect(captured).toHaveLength(2);
+    expect(captured[1]?.options?.cacheRetention).toBe("short");
+    expect(captured[1]?.options?.sessionId).toBe("main-session-cache-1");
+    expect(captured[1]?.options?.disableContinuation).toBe(true);
+
+    // Disposing the side session uses the child lifecycle ID, never the parent sessionId
+    side.dispose();
+    expect(createdChildManagers[0]!.manager.getSessionId()).toBe(childLifecycleId);
+    expect(createdChildManagers[0]!.manager.getSessionId()).not.toBe("main-session-cache-1");
+
+    // Uncached calls (cacheRetention: "none", e.g., internal Pi compaction summaries) must NOT inherit parentSessionId
+    expect(
+      applyBtwStreamOptions({ cacheRetention: "none", sessionId: "summary-call-id" }, "main-session-cache-1"),
+    ).toEqual({ cacheRetention: "none", sessionId: "summary-call-id" });
+
+    // Tangent mode does NOT share parent token-0 prefix and must NOT inherit parentSessionId or force disableContinuation
+    const tangent = await createBtwSideSession({
+      cwd: dir,
+      agentDir: dir,
+      mode: "tangent",
+      guardrails: { readonly: false, gitWriteAuth: true, secretDrop: true, protectedPaths: [] },
+      readonlyModeEnabled: false,
+      model,
+      modelRuntime: runtime,
+      streamFn,
+      parentSessionId: "main-session-cache-1",
+      mainEntries,
+      mainLeafId: "m2",
+    });
+    cleanups.push(() => tangent.dispose());
+    expect(await tangent.ask("Unrelated tangent")).toBe("Side answer.");
+    expect(captured).toHaveLength(3);
+    expect(captured[2]?.options?.sessionId).toBeTruthy();
+    expect(captured[2]?.options?.sessionId).not.toBe("main-session-cache-1");
+    expect(captured[2]?.options?.disableContinuation).toBeUndefined();
+
+    // Unseeded contextual/readonly mode (no parent leading role: "system" message) must NOT inherit parentSessionId
+    const unseeded = await createBtwSideSession({
+      cwd: dir,
+      agentDir: dir,
+      mode: "contextual",
+      guardrails: { readonly: false, gitWriteAuth: true, secretDrop: true, protectedPaths: [] },
+      readonlyModeEnabled: false,
+      model,
+      modelRuntime: runtime,
+      streamFn,
+      parentSessionId: "main-session-cache-1",
+      mainEntries: [],
+      mainLeafId: null,
+    });
+    cleanups.push(() => unseeded.dispose());
+    expect(await unseeded.ask("Fresh session question")).toBe("Side answer.");
+    expect(captured).toHaveLength(4);
+    expect(captured[3]?.options?.sessionId).toBeTruthy();
+    expect(captured[3]?.options?.sessionId).not.toBe("main-session-cache-1");
+    expect(captured[3]?.options?.disableContinuation).toBeUndefined();
   });
 
   it("sorts mounted skill files deterministically and freezes tea_agents mid-window with tail update messages", async () => {

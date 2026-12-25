@@ -218,7 +218,10 @@ function createSideSessionPromise(
     };
   };
   const initialPolicy = readLivePolicy();
+  const liveCtx = ctrl.activeCtx ?? ctx;
   const readMainSession = () => readBtwMainSessionSnapshot(ctrl.activeCtx ?? ctx, ctrl.mainActivity);
+  const parentSessionId =
+    typeof liveCtx.sessionManager?.getSessionId === "function" ? liveCtx.sessionManager.getSessionId() : undefined;
   const modelRuntime = ctrl.runtimeCache.peek(teaHome);
 
   const target = resolveBtwSessionModelAndEffort({ ctx, mode, pi, teaHome, env });
@@ -234,6 +237,7 @@ function createSideSessionPromise(
     modelRuntime,
     thinkingLevel: target.thinkingLevel,
     extraReadonlyTools: target.extraReadonlyTools,
+    parentSessionId,
     readMainSession,
     onEvent: (ev) => handleBtwStreamEvent(ctrl, ctx, gen, ev),
     onUsage: (record) => {

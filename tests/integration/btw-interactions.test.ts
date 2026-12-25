@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type ExtensionAPI, type ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 import * as btw from "../../src/core/btw/side-session.js";
 import { registerBtwExtension } from "../../src/extensions/btw/index.js";
@@ -997,4 +997,134 @@ it("syncs main-session progress and live running activity into an already-open B
   await vi.waitFor(() => expect(ui.screen()).toContain("Reply #3"));
   expect(capturedContexts[2]).toContain("Main tests passed completely.");
   expect(capturedContexts[2]).toContain("Main session status: idle");
+});
+
+it("forwards parent sessionId with receiver-bound getSessionId() for seeded /btw cache affinity without sharing child lifecycle ID", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tea-btw-cache-key-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
+  const model = runtime.getModels()[0]!;
+  await runtime.setRuntimeApiKey(model.provider, "offline");
+
+  const capturedOptions: Array<{ sessionId?: string; disableContinuation?: boolean; cacheRetention?: string } | undefined> = [];
+  const stream = vi.fn((_m: unknown, _ctxArg: unknown, optsArg?: { sessionId?: string; disableContinuation?: boolean; cacheRetention?: string }) => {
+    capturedOptions.push(optsArg);
+    const message = {
+      role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+      usage: { input: 1, output: 1, cacheRead: 10, cacheWrite: 0, totalTokens: 12, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      content: [{ type: "text", text: "Cache-aligned reply" }], stopReason: "stop",
+    };
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "start", partial: { ...message, content: [] } };
+        yield { type: "done", reason: "stop", message };
+      },
+      result: async () => message,
+    };
+  });
+
+  const realInMemory = SessionManager.inMemory.bind(SessionManager);
+  const childSessionIds: string[] = [];
+  vi.spyOn(SessionManager, "inMemory").mockImplementation((cwdArg, optsArg, entriesArg) => {
+    expect(optsArg).toBeUndefined();
+    const sm = realInMemory(cwdArg, optsArg, entriesArg);
+    childSessionIds.push(sm.getSessionId());
+    return sm;
+  });
+
+  const realCreate = btw.createBtwSideSession;
+  let passedParentSessionId: string | undefined;
+  let createdSide: btw.BtwSideSession | undefined;
+  vi.spyOn(btw, "createBtwSideSession").mockImplementation(async (options) => {
+    passedParentSessionId = options.parentSessionId;
+    const side = await realCreate({ ...options, model, modelRuntime: runtime, streamFn: stream });
+    createdSide = side;
+    cleanup.push(side.dispose);
+    return side;
+  });
+
+  class PrototypeSessionManager {
+    private readonly id = "main-proto-session-42";
+    private readonly branch = [
+      {
+        type: "message",
+        id: "m0",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        message: {
+          role: "system",
+          content: "",
+          sections: { preamble: "MAIN_SYS" },
+          toolsAdded: [{ name: "read", description: "read", parameters: { type: "object", properties: {} } }],
+          timestamp: 1000,
+        },
+      },
+      {
+        type: "message",
+        id: "m1",
+        parentId: "m0",
+        timestamp: "2026-01-01T00:00:01.000Z",
+        message: { role: "user", content: [{ type: "text", text: "Hello" }], timestamp: 1001 },
+      },
+      {
+        type: "message",
+        id: "m2",
+        parentId: "m1",
+        timestamp: "2026-01-01T00:00:02.000Z",
+        message: {
+          role: "assistant",
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          timestamp: 1002,
+          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          content: [{ type: "text", text: "Hi there" }],
+          stopReason: "stop",
+        },
+      },
+    ];
+    getEntries() { return this.branch; }
+    getBranch() { return this.branch; }
+    getLeafId() { return "m2"; }
+    getSessionId() { return this.id; }
+  }
+
+  const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+  const commands = new Map<string, { handler(args: string, ctx: ExtensionContext): Promise<void> }>();
+  const pi = {
+    on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+    },
+    registerCommand: commands.set.bind(commands),
+    registerShortcut() {},
+    sendUserMessage: vi.fn(),
+    appendUsage: vi.fn(),
+  };
+  registerBtwExtension(pi as unknown as ExtensionAPI, { TEA_HOME: dir });
+
+  const notify = vi.fn();
+  const ctx = {
+    mode: "print",
+    hasUI: false,
+    cwd: dir,
+    model,
+    sessionManager: new PrototypeSessionManager(),
+    ui: { notify, setWidget() {}, custom: vi.fn() },
+  } as unknown as ExtensionContext;
+
+  await commands.get("btw")!.handler("ask Check cache key", ctx);
+  expect(passedParentSessionId).toBe("main-proto-session-42");
+  expect(childSessionIds).toHaveLength(1);
+  expect(childSessionIds[0]).toBeTruthy();
+  expect(childSessionIds[0]).not.toBe("main-proto-session-42");
+  expect(notify).toHaveBeenCalledWith("Cache-aligned reply", "info");
+  expect(capturedOptions).toHaveLength(1);
+  expect(capturedOptions[0]).toMatchObject({
+    sessionId: "main-proto-session-42",
+    disableContinuation: true,
+    cacheRetention: "short",
+  });
+  createdSide?.dispose();
 });
