@@ -1111,7 +1111,7 @@ describe("session_before_compact preserveActiveWork integration", () => {
     expect(cancelled).toEqual({ cancel: true });
     expect(streamCalls.length).toBe(callsBeforeThrash);
 
-    // 4. Cumulative <read-files>/<modified-files> preserved across prior fromHook: true compaction entries
+    // 4. Current-round fileOps are recorded in details without cumulative historical union or <read-files>/<modified-files> text blocks
     branchEntries.push({
       type: "compaction",
       id: "cmp-hook-prev",
@@ -1140,10 +1140,12 @@ describe("session_before_compact preserveActiveWork integration", () => {
       },
       branchEntries,
     })) as { compaction?: { summary: string; details?: { readFiles?: string[]; modifiedFiles?: string[] } } } | undefined;
-    expect(round2Result?.compaction?.details?.readFiles).toEqual(["src/new/read.ts", "src/prior/read-only.ts"]);
-    expect(round2Result?.compaction?.details?.modifiedFiles).toEqual(["src/new/edited.ts", "src/prior/edited.ts"]);
-    expect(round2Result?.compaction?.summary).toContain("src/prior/read-only.ts");
-    expect(round2Result?.compaction?.summary).toContain("src/prior/edited.ts");
+    expect(round2Result?.compaction?.details?.readFiles).toEqual(["src/new/read.ts"]);
+    expect(round2Result?.compaction?.details?.modifiedFiles).toEqual(["src/new/edited.ts"]);
+    expect(round2Result?.compaction?.summary).not.toContain("<read-files>");
+    expect(round2Result?.compaction?.summary).not.toContain("<modified-files>");
+    expect(round2Result?.compaction?.summary).not.toContain("src/prior/read-only.ts");
+    expect(round2Result?.compaction?.summary).not.toContain("src/prior/edited.ts");
 
     // 5. Non-abort compact() failure notifies redacted error and returns { cancel: true } (never rethrows into duplicate Pi call)
     const notifySpy = ctx.ui.notify as ReturnType<typeof vi.fn>;
@@ -1279,7 +1281,7 @@ describe("compaction pre-archive transcript & <compaction_archives> pointer", ()
     expect(parseArchiveRefs(unclosedSummary)).toEqual([]);
     expect(stripArchiveBlocks(unclosedSummary)).toContain("Trailing body");
 
-    // Pointer block caps at MAX_RENDERED_ARCHIVE_REFS (10), ignores fenced examples, and never pollutes <identifiers>
+    // Pointer block caps at MAX_RENDERED_ARCHIVE_REFS (3), ignores fenced examples, and never pollutes <identifiers>
     const manyRefs = Array.from({ length: 14 }, (_, i) => ({
       path: `/tmp/compaction-archive/s-1/${String(i + 1).padStart(4, "0")}.md`,
       messageCount: i + 1,
@@ -1287,7 +1289,7 @@ describe("compaction pre-archive transcript & <compaction_archives> pointer", ()
     const withBlock = applyCompactionArchiveBlock("## Goal\n```md\n<compaction_archives>\n- `/fake/in-fence.md` (1 message)\n</compaction_archives>\n```", manyRefs);
     const parsed = parseArchiveRefs(withBlock);
     expect(parsed).toHaveLength(MAX_RENDERED_ARCHIVE_REFS);
-    expect(parsed[0]!.path).toContain("0005.md");
+    expect(parsed[0]!.path).toContain("0012.md");
     expect(parsed.at(-1)!.path).toContain("0014.md");
     expect(stripArchiveBlocks(withBlock)).toContain("/fake/in-fence.md");
     const ids = extractIdentifiersFromCompactionInput({

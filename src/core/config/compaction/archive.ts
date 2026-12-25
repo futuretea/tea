@@ -9,7 +9,7 @@ export const COMPACTION_ARCHIVES_TAG = "compaction_archives";
 export const MAX_ARCHIVE_VALUE_CHARS = 2 * 1024 * 1024;
 export const MAX_ARCHIVE_FILE_CHARS = 32 * 1024 * 1024;
 export const MAX_ARCHIVE_STORE_BYTES = 256 * 1024 * 1024;
-export const MAX_RENDERED_ARCHIVE_REFS = 10;
+export const MAX_RENDERED_ARCHIVE_REFS = 3;
 
 const BINARY_KEYS = new Set(["data", "image", "base64", "url", "file_data", "bytes"]);
 const ARCHIVE_LINE_RE = /^- `([^`]+)` \((\d+) messages?\)/;
@@ -510,10 +510,20 @@ export function renderArchiveBlock(refs: readonly CompactionArchiveRef[]): strin
   );
 }
 
+function closeUnclosedFenceBeforeFooter(text: string): string {
+  let activeFence: string | null = null;
+  for (const line of text.split(/\r?\n/u)) {
+    activeFence = nextFenceState(line.trim(), activeFence);
+  }
+  if (!activeFence) return text;
+  return `${text.trimEnd()}\n${activeFence[0]!.repeat(activeFence.length)}`;
+}
+
 /** Replaces any existing `<compaction_archives>` block and appends the updated bounded pointer block. */
 export function applyCompactionArchiveBlock(summary: string, refs: readonly CompactionArchiveRef[]): string {
   const body = stripArchiveBlocks(summary);
   const block = renderArchiveBlock(refs);
   if (!block) return body;
-  return body ? `${body}\n\n${block}` : block;
+  if (!body) return block;
+  return `${closeUnclosedFenceBeforeFooter(body)}\n\n${block}`;
 }

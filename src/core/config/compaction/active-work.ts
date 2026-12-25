@@ -14,8 +14,8 @@ export { stripActiveWorkSection };
 export const ACTIVE_WORK_HEADING = "## Active Work";
 export const MAX_OPEN_TODOS_IN_ANCHOR = 15;
 export const MAX_ORIGINAL_REQUEST_CHARS = 300;
-export const MAX_HARD_FACTS_LINES = 25;
-export const MAX_HARD_FACTS_CHARS = 3_000;
+export const MAX_HARD_FACTS_LINES = 12;
+export const MAX_HARD_FACTS_CHARS = 1_500;
 const MAX_PRIOR_FACT_LINE_CHARS = MAX_IDENTIFIER_LINE_CHARS + 80;
 
 const PLAN_STATE_ENTRY_TYPE = "tea-plan-state";
@@ -154,34 +154,6 @@ function extractPriorActiveWorkFields(previousSummary: string | undefined): {
     }
   }
   return { originalRequest, priorHardFacts, priorConstraints };
-}
-
-/**
- * Merges prior `fromHook: true` compaction entry file lists into `fileOps` because Pi's
- * `extractFileOperations` skips prior details whenever `prevCompaction.fromHook` is truthy.
- */
-export function mergePriorHookCompactionFileOps<
-  TFileOps extends { read: Set<string>; written: Set<string>; edited: Set<string> },
->(fileOps: TFileOps, branchEntries: readonly unknown[]): TFileOps {
-  for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
-    const entry = branchEntries[i];
-    if (!isRecord(entry) || entry.type !== "compaction") continue;
-    if (entry.fromHook !== true || !isRecord(entry.details)) return fileOps;
-    const priorRead = Array.isArray(entry.details.readFiles)
-      ? entry.details.readFiles.filter((f): f is string => typeof f === "string")
-      : [];
-    const priorModified = Array.isArray(entry.details.modifiedFiles)
-      ? entry.details.modifiedFiles.filter((f): f is string => typeof f === "string")
-      : [];
-    if (priorRead.length === 0 && priorModified.length === 0) return fileOps;
-    const read = new Set(fileOps.read);
-    const written = new Set(fileOps.written);
-    const edited = new Set(fileOps.edited);
-    for (const file of priorRead) read.add(file);
-    for (const file of priorModified) edited.add(file);
-    return { ...fileOps, read, written, edited };
-  }
-  return fileOps;
 }
 
 function findLatestCustomData(entries: readonly unknown[], customType: string): Record<string, unknown> | undefined {

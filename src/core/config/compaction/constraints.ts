@@ -144,7 +144,7 @@ export function isHandleRetiredInSummary(summaryBody: string, handle: string): b
   let inDoneSection = false;
   for (const rawLine of summaryBody.split(/\r?\n/u)) {
     const trimmed = rawLine.trim();
-    if (/^#{2,3}\s+(?:done|completed|finished|已完成)\b/i.test(trimmed)) {
+    if (/^#{2,3}\s+(?:(?:done|completed|finished)\b|已完成)/iu.test(trimmed)) {
       inDoneSection = true;
       continue;
     }

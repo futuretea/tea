@@ -3,10 +3,10 @@ import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 import { stripSkillBlocksAndNoise } from "../routing/engine.js";
 import { stripArchiveBlocks } from "./archive.js";
 
-export const MAX_EXTRACTED_IDENTIFIERS = 120;
+export const MAX_EXTRACTED_IDENTIFIERS = 50;
 export const MAX_IDENTIFIER_LINE_CHARS = 160;
 export const MAX_IDENTIFIER_SPAN_CHARS = 200;
-export const MAX_IDENTIFIER_CHECKLIST_CHARS = 8_000;
+export const MAX_IDENTIFIER_CHECKLIST_CHARS = 3_500;
 
 const CODE_SPAN_RE = /`([^`\n]+)`/g;
 const URL_RE = /https?:\/\/[^ \t\r\n\f\v`'"<>)\]）」]+/g;
@@ -81,6 +81,45 @@ function isActiveWorkStopLine(trimmed: string, sawBlankLine: boolean): boolean {
   }
   if (!sawBlankLine) return false;
   return !trimmed.startsWith("- ") && !/^\*\*[A-Za-z][^*]*:\*\*/.test(trimmed);
+}
+
+const FILE_OP_TAGS = new Set(["read-files", "modified-files"]);
+
+/**
+ * Fence-aware removal of closed `<read-files>` and `<modified-files>` XML blocks
+ * so mechanical file lists never re-enter identifier checklists or prompt inputs.
+ */
+export function stripFileOpTagBlocks(text: string): string {
+  if (!text) return "";
+  const out: string[] = [];
+  let activeFence: string | null = null;
+  let openTag: string | null = null;
+  let buffered: string[] = [];
+
+  for (const line of text.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (!openTag) {
+      if (!activeFence) {
+        const openMatch = /^<([a-z-]+)\b[^>]*>$/i.exec(trimmed);
+        const tagName = openMatch?.[1]?.toLowerCase();
+        if (tagName && FILE_OP_TAGS.has(tagName)) {
+          openTag = tagName;
+          buffered = [line];
+          continue;
+        }
+      }
+      activeFence = nextFenceState(trimmed, activeFence);
+      out.push(line);
+      continue;
+    }
+    buffered.push(line);
+    if (trimmed.toLowerCase() === `</${openTag}>`) {
+      openTag = null;
+      buffered = [];
+    }
+  }
+  if (openTag && buffered.length > 0) out.push(...buffered);
+  return out.join("\n");
 }
 
 /**
@@ -159,7 +198,7 @@ export function stripDoneSubsections(summary: string): string {
   let skippingDone = false;
   for (const line of lines) {
     const trimmed = line.trim();
-    if (!activeFence && /^###\s+done\b/i.test(trimmed)) {
+    if (!activeFence && /^###\s+(?:(?:done|completed|finished)\b|已完成)/iu.test(trimmed)) {
       skippingDone = true;
       continue;
     }
@@ -209,7 +248,8 @@ export function extractIdentifiersFromCompactionInput(input: {
   }
   if (typeof input.previousSummary === "string" && input.previousSummary.trim()) {
     const withoutArchives = stripArchiveBlocks(input.previousSummary);
-    const bodyWithoutActiveWork = stripActiveWorkSection(withoutArchives);
+    const withoutFileTags = stripFileOpTagBlocks(withoutArchives);
+    const bodyWithoutActiveWork = stripActiveWorkSection(withoutFileTags);
     chunks.push(stripDoneSubsections(bodyWithoutActiveWork));
   }
   for (const msg of input.messagesToSummarize) {
