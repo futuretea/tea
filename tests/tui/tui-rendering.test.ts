@@ -578,10 +578,10 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       const rendered = await renderInVirtualTerminal(combined, { cols });
       expect(rendered.wrappedRows).toEqual([]);
       expect(rendered.rows[0]).toBe("");
-      expect(rendered.rows[1]).toContain("┃ You");
-      expect(rendered.rows[2]).toContain("┃ hello turn");
-      expect(rendered.rows[3]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
-      expect(rendered.rows[5]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
+      expect(rendered.rows[1]).toContain("┃ hello turn");
+      expect(rendered.rows[1]).not.toContain("You");
+      expect(rendered.rows[2]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
+      expect(rendered.rows[4]).toBe(` ╶${"─".repeat(cols - 4)}╴ `);
     }
   });
 
@@ -679,7 +679,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     expect(settled).toContain("○ Thought for 1.8s (Initial plan summary");
   });
 
-  it("renders timestamped turn header and 2-line turn telemetry closing bar at 60, 80, and 120 cols without wrapping", async () => {
+  it("renders user hero banner and 2-line turn telemetry closing bar at 60, 80, and 120 cols without wrapping", async () => {
     const startedAt = new Date(2026, 11, 20, 17, 42, 2).getTime();
     const finishedAt = new Date(2026, 11, 20, 17, 42, 20).getTime();
     const telemetry = {
@@ -709,13 +709,12 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       expect(rendered.wrappedRows).toEqual([]);
       expect(rendered.rows.length).toBe(lines.length);
       const joined = rendered.rows.join("\n");
-      // Banner header, prompt text, end clock, and row-2 tokens all align vertically on column 3
+      // Banner prompt text, end clock, and row-2 tokens all align vertically on column 3
       expect(rendered.rows[0]).toBe("");
-      expect(rendered.rows[1]?.indexOf("You")).toBe(3);
-      expect(rendered.rows[1]).toContain("17:42:02");
-      expect(rendered.rows[2]?.indexOf("Fix Linux libc")).toBe(3);
-      expect(rendered.rows[3]?.indexOf("17:42:20")).toBe(3);
-      expect(rendered.rows[4]?.indexOf("in 1.2k")).toBe(3);
+      expect(rendered.rows[1]?.indexOf("Fix Linux libc")).toBe(3);
+      expect(rendered.rows[1]).not.toContain("You");
+      expect(rendered.rows[2]?.indexOf("17:42:20")).toBe(3);
+      expect(rendered.rows[3]?.indexOf("in 1.2k")).toBe(3);
       expect(joined).toContain("17.9s");
       expect(joined).toContain("TTFT 1.2s");
       expect(joined).toContain("in 1.2k");
@@ -735,21 +734,22 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       const defaultVt = await renderInVirtualTerminal(defaultLines, { cols });
       expect(defaultVt.wrappedRows).toEqual([]);
       expect(defaultVt.rows[0]).toBe("");
-      expect(defaultVt.rows[1]).toContain("┃ You · 17:42:02");
-      expect(defaultVt.rows[2]).toContain("┃ Fix Linux libc");
-      expect(defaultVt.rows[3]).toContain("17.9s");
-      expect(defaultVt.rows[3]).not.toContain("TTFT");
+      expect(defaultVt.rows[1]).toContain("┃ Fix Linux libc");
+      expect(defaultVt.rows[1]).not.toContain("┃ You");
+      expect(defaultVt.rows[2]).toContain("17.9s");
+      expect(defaultVt.rows[2]).not.toContain("TTFT");
 
       const noRuleLines = formatTurnHeaderLines("Fix Linux libc and release 0.5.1", cols, ANY_ANSI_THEME, startedAt, { showRule: false });
       expect(noRuleLines[0]).toContain("┃");
-      expect(noRuleLines[0]).toContain("You");
+      expect(noRuleLines[0]).toContain("Fix Linux libc");
+      expect(noRuleLines[0]).not.toContain("You");
 
       // Custom outputPad shifts transcript header & timing consistently, and non-finite/fractional pads fall back safely
       const paddedHeader = formatTurnHeaderLines("Fix Linux libc", cols, ANY_ANSI_THEME, startedAt, { showRule: false, outputPad: 2 });
       const paddedTiming = formatTurnTimingLines(telemetry, cols, ANSI_THEME, { minimal: true, outputPad: 2 });
-      expect(stripAnsi(paddedHeader[0] ?? "")).toMatch(/^  ┃ You/);
+      expect(stripAnsi(paddedHeader[0] ?? "")).toMatch(/^  ┃ Fix Linux libc/);
       expect(stripAnsi(paddedTiming[0] ?? "")).toMatch(/^  17\.9s/);
-      expect(stripAnsi(formatTurnHeaderLines("Fix", cols, ANY_ANSI_THEME, startedAt, { showRule: false, outputPad: Number.NaN })[0] ?? "")).toMatch(/^ ┃ You/);
+      expect(stripAnsi(formatTurnHeaderLines("Fix", cols, ANY_ANSI_THEME, startedAt, { showRule: false, outputPad: Number.NaN })[0] ?? "")).toMatch(/^ ┃ Fix/);
       expect(stripAnsi(formatTurnTimingLines(telemetry, cols, ANSI_THEME, { minimal: true, outputPad: Number.POSITIVE_INFINITY })[0] ?? "")).toMatch(/^ 17\.9s/);
     }
   });

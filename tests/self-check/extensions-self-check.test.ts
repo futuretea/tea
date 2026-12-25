@@ -2566,17 +2566,17 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     };
     const headerComp = headerRenderer?.({ customType: "tea-turn-header", data: headerEntry?.data }, { expanded: false }, headerTheme);
     const headerLines = headerComp?.render(40) ?? [];
+    expect(headerLines).toHaveLength(3);
     expect(stripAnsi(headerLines[0] ?? "")).toBe("");
-    expect(stripAnsi(headerLines[1] ?? "").trimEnd()).toMatch(/^ ┃ You · \d{2}:\d{2}:\d{2}$/);
-    expect(stripAnsi(headerLines[2] ?? "").trimEnd()).toBe(" ┃ 一起push");
-    expect(stripAnsi(headerLines[3] ?? "").trimEnd()).toBe(" ┃ 第二行");
+    expect(stripAnsi(headerLines[1] ?? "").trimEnd()).toBe(" ┃ 一起push");
+    expect(stripAnsi(headerLines[2] ?? "").trimEnd()).toBe(" ┃ 第二行");
 
     // Legacy header without startedAt still renders Hero Callout Banner cleanly
     const legacyHeaderComp = headerRenderer?.({ customType: "tea-turn-header", data: { text: "legacy" } }, { expanded: false }, headerTheme);
     const legacyLines = legacyHeaderComp?.render(40) ?? [];
+    expect(legacyLines).toHaveLength(2);
     expect(stripAnsi(legacyLines[0] ?? "")).toBe("");
-    expect(stripAnsi(legacyLines[1] ?? "").trimEnd()).toBe(" ┃ You");
-    expect(stripAnsi(legacyLines[2] ?? "").trimEnd()).toBe(" ┃ legacy");
+    expect(stripAnsi(legacyLines[1] ?? "").trimEnd()).toBe(" ┃ legacy");
 
     // Suppresses duplicate UserMessageComponent on live turns while preserving un-headed user messages
     const runUserTransformers = (md: string, messageId?: string) =>
@@ -2774,7 +2774,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     }
     const plain = lines.map((l) => stripAnsi(l)).join("\n");
     expect(plain).toContain("BTW · read-only");
-    expect(plain).toContain("┃ You");
+    expect(plain).not.toContain("┃ You");
     expect(plain).toContain("┃ What does auth.ts do?");
     expect(plain).toContain("○ Thought (Inspecting auth helper paths first.)");
     expect(plain).toContain("● Explored 2 files (auth.ts, index.ts)");
@@ -2787,10 +2787,10 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     // Second BTW turn separates cleanly with a blank line above the user Hero Banner
     overlay.pushStreamEvent({ kind: "user", text: "Second question?", startedAt: new Date(2026, 11, 20, 17, 43, 5).getTime() });
     const turn2Lines = overlay.render(76).map((l) => stripAnsi(l));
-    const q2HeaderIdx = turn2Lines.findIndex((l) => l.includes("┃ You · 17:43:05"));
-    expect(q2HeaderIdx).toBeGreaterThan(0);
-    expect(turn2Lines[q2HeaderIdx - 1]?.trim()).toBe("");
-    expect(turn2Lines[q2HeaderIdx + 1]).toContain("┃ Second question?");
+    const q2Idx = turn2Lines.findIndex((l) => l.includes("┃ Second question?"));
+    expect(q2Idx).toBeGreaterThan(0);
+    expect(turn2Lines[q2Idx - 1]?.trim()).toBe("");
+    expect(turn2Lines.join("\n")).not.toContain("┃ You");
     expect(plain).toContain("It validates tokens cleanly.");
     expect(plain).toContain(" 2.4s · 2 steps · 2 tools");
     expect(plain).not.toContain("TTFT");

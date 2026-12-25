@@ -450,7 +450,7 @@ describe("tech-blog tool code-block cards & thinking blockquote rendering", () =
       const vt = await renderInVirtualTerminal([...userLines, ...skillLines], { cols });
       expect(vt.wrappedRows).toEqual([]);
       const plain = vt.rows.join("\n");
-      expect(plain).toContain("┃ You · 17:42:02");
+      expect(plain).not.toContain("┃ You");
       expect(plain).toContain("┃ 请帮我排查 /skill:debug");
       expect(plain).toContain("╭─ skill · debug");
       expect(plain).toContain("Check assumptions first.");

@@ -133,7 +133,7 @@ it("hides abandoned turn headers when editing an earlier user message in the tre
   const render = runner.getEntryRenderer("tea-turn-header")!;
   const headers = () => sessionManager.buildContextEntries().flatMap((entry) =>
     entry.type === "custom" ? render(entry, {} as never, theme as never)?.render(50) ?? [] : [],
-  ).filter((line) => line.includes("┃") && !line.includes("┃ You")).map((line) => line.trimEnd());
+  ).filter((line) => line.includes("┃")).map((line) => line.trimEnd());
   expect(headers()).toEqual([" ┃ Original"]);
   expect(await session.navigateTree(id)).toMatchObject({ editorText: prompt, cancelled: false });
   expect.soft(headers()).toEqual([]);
@@ -157,7 +157,7 @@ it("hides abandoned turn headers when editing an earlier user message in the tre
     }
   } });
   expect(
-    restored.flatMap((render) => render()).filter((line) => line.includes("┃") && !line.includes("┃ You")).map((line) => line.trimEnd()),
+    restored.flatMap((render) => render()).filter((line) => line.includes("┃")).map((line) => line.trimEnd()),
   ).toEqual([" ┃ Edited"]);
 });
 
