@@ -84,7 +84,7 @@ export interface SubagentRequest {
   /** Optional extra read-only tools (such as web_search/web_fetch) injected when active in parent. */
   extraReadonlyTools?: ReadonlyArray<ToolDefinition<any, any, any>>;
   /** Optional deterministic stream function override for offline tests. */
-  streamFn?: (...args: unknown[]) => unknown;
+  streamFn?: (...args: any[]) => unknown;
   onSessionCreated?: (info: SubagentSessionInspection) => void;
   onLiveController?: (controller: SubagentLiveController | null) => void;
   onActivity?: (event: SubagentActivityEvent) => void;
@@ -328,7 +328,7 @@ export function createSubagentPolicyExtension(
       recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, request.cwd, request.agentDir, tracker);
       tracker.activityLog.recordToolResult(event.toolName, isError, event.toolCallId);
       emitActivitySafe(request, { kind: "tool_result", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, isError });
-      if (loopHooks.onToolResult(event as never)) return undefined;
+      if (loopHooks.onToolResult(event)) return undefined;
       return budgetNotice.maybeAppendNotice(event.content, tracker.turnsUsed);
     });
 

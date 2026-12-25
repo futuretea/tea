@@ -203,7 +203,7 @@ function registerHeaderHistory(
     return makeToggleableLinesComponent(
       expanded,
       (width: number, isExpanded: boolean) =>
-        visible() ? renderTurnHeaderEntry(parsed, width, theme as unknown as PromptUiTheme, { expanded: isExpanded, body: resolveBody(), expandHint, outputPad }) : [],
+        visible() ? renderTurnHeaderEntry(parsed, width, theme, { expanded: isExpanded, body: resolveBody(), expandHint, outputPad }) : [],
       {
         canToggle: Boolean(parsed.skillName),
         getCacheKey: () => {

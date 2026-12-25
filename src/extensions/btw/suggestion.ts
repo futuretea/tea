@@ -239,7 +239,7 @@ export class BtwSuggestionController {
       );
 
       const verdict = validatePromptSuggestion(
-        message as unknown as PromptSuggestionMessageLike,
+        message,
         latestUserText,
       );
       if (!verdict.ok || !this.isStillCurrent(controller, gen, isStillValid)) return;

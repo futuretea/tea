@@ -305,7 +305,7 @@ describe("subagent activity log and tree card renderer", () => {
     const subWidgetCalls: Array<{ key: string; mounted: boolean; placement?: string }> = [];
     const subStatuses = new Map<string, string | undefined>();
     let subWidgetComp: { render(w: number): string[]; dispose?(): void } | undefined;
-    const mockCtx = {
+    const mockCtxObj = {
       hasUI: true,
       mode: "tui",
       ui: {
@@ -325,7 +325,8 @@ describe("subagent activity log and tree card renderer", () => {
           subWidgetCalls.push({ key, mounted: true, placement: opts?.placement });
         },
       },
-    } as never;
+    };
+    const mockCtx = mockCtxObj as never;
     const runs = new Map([[
       "r1",
       { id: "r1", role: "research", model: "openai/gpt-5", detail: "grep /auth/ src/", startedAt: Date.now() - 5000 },
@@ -378,7 +379,7 @@ describe("subagent activity log and tree card renderer", () => {
     subStatuses.set("tea-subagents-active", "1 subagent · /agents");
     for (const fn of extHandlers.get("session_tree") ?? []) {
       fn({ type: "session_tree" }, {
-        ...mockCtx,
+        ...mockCtxObj,
         cwd: process.cwd(),
         sessionManager: { getEntries: () => [], getBranch: () => [] },
       });
@@ -756,6 +757,7 @@ describe("subagent activity log and tree card renderer", () => {
       usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, cost: 0 },
       steps: [{ toolName: "read\x1b]52;c;YWJj\x07", detail: `secret=${fakeToken}`, status: "done" }],
       mutated: false,
+      completedAt: Date.now(),
       messages: [],
     });
     const detail = formatHistoryEntryDetail(entry);
@@ -776,8 +778,8 @@ describe("subagent activity log and tree card renderer", () => {
           description: "desc\x1b]52;c;YWJj\x07\u202e\nline2",
           capability: "readonly",
           filePath: "/tmp/rev.md",
-          systemPrompt: "sys",
-          sourceLayer: "shared",
+          body: "sys",
+          frontmatter: {},
         }],
         byName: new Map(),
         warnings: [],

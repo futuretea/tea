@@ -288,7 +288,7 @@ function registerTurnTimingRenderer(pi: ExtensionAPI, getCtx: () => ExtensionCon
     const outputPad = typeof rawPad === "number" && Number.isFinite(rawPad) ? Math.max(0, Math.floor(rawPad)) : undefined;
     return makeCachedLinesComponent(
       (width: number) =>
-        formatTurnTimingLines(parsed, width, theme as unknown as TurnTimingTheme, {
+        formatTurnTimingLines(parsed, width, theme, {
           minimal: !isDetailed(),
           ...(outputPad !== undefined ? { outputPad } : {}),
         }),

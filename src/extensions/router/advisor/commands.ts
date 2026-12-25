@@ -95,7 +95,7 @@ async function maybePersistInteractiveUpdate(args: {
   savedPrefix: string;
 }): Promise<void> {
   const { ctx, env, runtime, epoch, signal, update, sessionSummary, savedPrefix } = args;
-  const saveChoice = await promptSubagentSaveTarget(ctx.ui as never, env, signal);
+  const saveChoice = await promptSubagentSaveTarget(ctx.ui, env, signal);
   if (runtime.sessionEpoch !== epoch || signal.aborted) return;
   if (saveChoice.cancelled || !saveChoice.saveTarget) {
     safeNotifyAdvisor(ctx, sessionSummary, "info");
@@ -116,7 +116,7 @@ async function maybePersistInteractiveUpdate(args: {
 function resolveModelSupportsReasoning(ctx: ExtensionContext, modelRef: string): boolean {
   const resolved = resolveAdvisorModel(
     modelRef,
-    ctx.modelRegistry as unknown as AdvisorModelRegistryLike | undefined,
+    ctx.modelRegistry,
     "Advisor",
   );
   if (!resolved.ok) return true;
@@ -250,7 +250,7 @@ async function handleAdvisorModelArg(
   }
   const resolved = resolveAdvisorModel(
     modelArg,
-    ctx.modelRegistry as unknown as AdvisorModelRegistryLike | undefined,
+    ctx.modelRegistry,
     "Advisor",
   );
   if (!resolved.ok) {
@@ -369,7 +369,7 @@ export function registerAdvisorCommands(
         }
         const resolved = resolveAdvisorModel(
           current.model,
-          ctx.modelRegistry as unknown as AdvisorModelRegistryLike | undefined,
+          ctx.modelRegistry,
           "Advisor",
         );
         if (!resolved.ok) {

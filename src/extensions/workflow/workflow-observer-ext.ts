@@ -356,7 +356,7 @@ export function registerWorkflowObserverExtension(
     activePanelCloser: null,
   };
   let lastCwd: string | null = null;
-  const completionCache = { cwd: "", atMs: 0, entries: [] as never[] };
+  const completionCache: Parameters<typeof getWorkflowArgumentCompletions>[3] = { cwd: "", atMs: 0, entries: [] };
   const controller = createObserverController(pi, state, env);
   state.onActivate = (ctx: ExtensionContext) => {
     lastCwd = ctx.cwd;
@@ -394,7 +394,7 @@ export function registerWorkflowObserverExtension(
     refreshTrackedSnapshot(ctx, state, { notifyOnTerminalTransition: true });
   });
   pi.on("tool_result", (event, ctx) => {
-    handleObserverToolResult(pi, event as never, ctx, state, env);
+    handleObserverToolResult(pi, event, ctx, state, env);
     return undefined;
   });
 

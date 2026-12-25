@@ -363,7 +363,7 @@ async function openMainModelAndEffortFlow(params: {
   let switched = false;
   suppressModelSelectRef.count += 1;
   try {
-    switched = await pi.setModel(picked.item.raw as never);
+    switched = await pi.setModel(picked.item.raw as Parameters<ExtensionAPI["setModel"]>[0]);
   } finally {
     suppressModelSelectRef.count = Math.max(0, suppressModelSelectRef.count - 1);
   }

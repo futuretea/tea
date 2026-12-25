@@ -17,24 +17,6 @@ export function formatBtwErrorMessage(err: unknown): string {
   return sanitizeTerminalInlineText(redactHighConfidenceSecrets(raw).text);
 }
 
-interface UiWithDrawer {
-  custom?: <T>(
-    factory: (tui: BtwOverlayTui, theme: BtwOverlayTheme, keybindings: unknown, done: (v: T) => void) => TeaBtwOverlay,
-  ) => Promise<T>;
-  setWidget?: (
-    key: string,
-    content:
-      | ((tui: { requestRender(): void }, theme: BtwOverlayTheme) => {
-          render(width: number): string[];
-          invalidate(): void;
-          handleMouse?(event: TuiMouseEventLike): TuiMouseResultLike | undefined;
-          dispose?(): void;
-        })
-      | undefined,
-    options?: { placement?: "aboveEditor" | "belowEditor" },
-  ) => void;
-}
-
 export interface PendingSessionEntry {
   readonly mode: BtwThreadMode;
   readonly gen: number;
@@ -80,8 +62,7 @@ function resolveMetaLabel(ctrl: BtwController, pi: ExtensionAPI): string {
 export function clearMinimizedDockWidget(ctrl: BtwController): void {
   const ctx = ctrl.activeCtx;
   if (ctrl.dockWidgetMounted && ctx && isInteractiveTuiMode(ctx)) {
-    const ui = ctx.ui as unknown as UiWithDrawer;
-    ui.setWidget?.(BTW_DOCK_WIDGET_KEY, undefined);
+    ctx.ui.setWidget?.(BTW_DOCK_WIDGET_KEY, undefined);
   }
   ctrl.dockWidgetMounted = false;
   ctrl.dockWidgetRender = null;
@@ -98,10 +79,9 @@ export function syncMinimizedDockWidget(ctrl: BtwController): void {
     ctrl.dockWidgetRender?.();
     return;
   }
-  const ui = ctx.ui as unknown as UiWithDrawer;
-  if (typeof ui.setWidget !== "function") return;
+  if (typeof ctx.ui.setWidget !== "function") return;
   ctrl.dockWidgetMounted = true;
-  ui.setWidget(
+  ctx.ui.setWidget(
     BTW_DOCK_WIDGET_KEY,
     (tui, theme) => {
       ctrl.dockWidgetRender = () => tui.requestRender();
@@ -234,19 +214,18 @@ function mountDrawerCustomUi(
   mode: BtwThreadMode,
   existingOverlay: TeaBtwOverlay | null,
 ): void {
-  const ui = ctx.ui as unknown as UiWithDrawer;
-  if (ctx.signal?.aborted || !isInteractiveTuiMode(ctx) || typeof ui.custom !== "function") return;
+  if (ctx.signal?.aborted || !isInteractiveTuiMode(ctx) || typeof ctx.ui.custom !== "function") return;
   const mountGen = ctrl.sessionGen;
   ctrl.openingDrawer = true;
   clearMinimizedDockWidget(ctrl);
   let ownCloseDone: (() => void) | null = null;
 
-  void ui
+  void ctx.ui
     .custom<void>((tui, theme, _keybindings, done) => {
       if (ctrl.sessionGen !== mountGen || ctx.signal?.aborted) {
         ctrl.openingDrawer = false;
         done(undefined);
-        return { render: () => [], invalidate() {} } as unknown as TeaBtwOverlay;
+        return { render: () => [], invalidate() {} };
       }
       ownCloseDone = () => done(undefined);
       ctrl.closeDone = ownCloseDone;

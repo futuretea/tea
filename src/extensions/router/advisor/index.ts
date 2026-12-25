@@ -151,7 +151,7 @@ async function executeAdvisorTool(args: {
     sessionState: collectAdvisorSessionState(args.ctx, args.env),
     sessionModel: args.ctx.model as AdvisorModelDescriptor | undefined,
     routingRoutes: state.routingRoutes,
-    registry: args.ctx.modelRegistry as unknown as AdvisorModelRegistryLike | undefined,
+    registry: args.ctx.modelRegistry,
     summaryCache: args.runtime.summaryCache,
     signal: args.signal,
     onPhase: emitProgress,
@@ -208,7 +208,7 @@ function registerAdvisorTool(
         (w) =>
           state?.__teaHasAdvisorResult
             ? []
-            : renderAdvisorCallLines(args as Record<string, unknown> | undefined, undefined, w, theme as unknown as FooterThemeAdapter, context.outputPad),
+            : renderAdvisorCallLines(args as Record<string, unknown> | undefined, undefined, w, theme, context.outputPad),
         () => (state?.__teaHasAdvisorResult ? 1 : 0),
       );
     },
@@ -218,15 +218,15 @@ function registerAdvisorTool(
       if (state) state.__teaHasAdvisorResult = true;
       if (options.isPartial) {
         return makeCachedLinesComponent((w) =>
-          renderAdvisorCallLines(undefined, details, w, theme as unknown as FooterThemeAdapter, context.outputPad),
+          renderAdvisorCallLines(undefined, details, w, theme, context.outputPad),
         );
       }
       return makeCachedLinesComponent((w) =>
-        renderAdvisorResultLines(details, firstResultText(result), options.expanded, w, theme as unknown as FooterThemeAdapter, context.outputPad),
+        renderAdvisorResultLines(details, firstResultText(result), options.expanded, w, theme, context.outputPad),
       );
     },
     execute: (_toolCallId, params, signal, onUpdate, ctx) =>
-      executeAdvisorTool({ pi, env, runtime, params, signal, onUpdate: onUpdate as never, ctx }),
+      executeAdvisorTool({ pi, env, runtime, params, signal, onUpdate, ctx }),
   });
 }
 

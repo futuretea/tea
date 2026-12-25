@@ -60,7 +60,7 @@ describe("model-catalog-sync", () => {
   it("enforces redirect:error, deduplicates headers, bounds streaming response size, and redacts credentials", async () => {
     let seenHeaders: Record<string, string> = {};
     let seenUrl = "";
-    let seenRedirect: RequestRedirect | undefined;
+    let seenRedirect: NonNullable<RequestInit["redirect"]> | undefined;
     const mockFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       seenUrl = String(input);
       seenHeaders = (init?.headers ?? {}) as Record<string, string>;

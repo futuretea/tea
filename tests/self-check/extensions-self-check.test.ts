@@ -59,7 +59,7 @@ interface MockHarness {
   pi: ExtensionAPI;
   handlers: Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>;
   commands: Map<string, MockCommandSpec>;
-  tools: Map<string, { name: string }>;
+  tools: Map<string, Record<string, unknown>>;
   entries: Array<{ type: "custom"; customType: string; data: unknown }>;
   sentUserMessages: Array<{ content: unknown; options?: unknown }>;
   getConfirmCalls(): number;
@@ -67,7 +67,13 @@ interface MockHarness {
   statuses: Map<string, string>;
   widgets: Map<string, unknown>;
   headerFactories: Array<unknown>;
-  footerFactories: Array<unknown>;
+  footerFactories: Array<
+    ((tui: unknown, theme: unknown, footerData: unknown) => {
+      render(w: number): string[];
+      invalidate(): void;
+      dispose?(): void;
+    }) | undefined
+  >;
   workingMessages: Array<string | undefined>;
   toolRenderers: Array<(toolName: string, next: () => unknown) => unknown>;
   markdownTransformers: Array<{
@@ -94,7 +100,7 @@ interface MockHarness {
 function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
   const commands = new Map<string, MockCommandSpec>();
-  const tools = new Map<string, { name: string }>();
+  const tools = new Map<string, Record<string, unknown>>();
   const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
   const sentUserMessages: Array<{ content: unknown; options?: unknown }> = [];
   let confirmCalls = 0;
@@ -102,7 +108,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
   const statuses = new Map<string, string>();
   const widgets = new Map<string, unknown>();
   const headerFactories: Array<unknown> = [];
-  const footerFactories: Array<unknown> = [];
+  const footerFactories: MockHarness["footerFactories"] = [];
   const workingMessages: Array<string | undefined> = [];
   const toolRenderers: Array<(toolName: string, next: () => unknown) => unknown> = [];
   const markdownTransformers: Array<{
@@ -122,7 +128,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     registerCommand(name: string, opts: MockCommandSpec) {
       commands.set(name, opts);
     },
-    registerTool(tool: { name: string }) {
+    registerTool(tool: Record<string, unknown> & { name: string }) {
       tools.set(tool.name, tool);
     },
     registerToolRenderer(resolver: (toolName: string, next: () => unknown) => unknown) {
@@ -199,7 +205,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
         setHeader: (factory: unknown) => {
           headerFactories.push(factory);
         },
-        setFooter: (factory: unknown) => {
+        setFooter: (factory: MockHarness["footerFactories"][number]) => {
           footerFactories.push(factory);
         },
         setWorkingMessage: (message?: string) => {
@@ -2576,7 +2582,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
         ],
       },
     };
-    await harness.emit("session_start", { type: "session_start" }, reloadCtx);
+    await harness.emit("session_start", { type: "session_start" }, reloadCtx as unknown as ExtensionContext);
     expect(runUserTransformers("reloaded prompt", "u1")).toBe("");
     expect(runUserTransformers("older unheaded prompt", "u2")).toBe("older unheaded prompt");
   });

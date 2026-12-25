@@ -264,6 +264,7 @@ describe("Batch 1 runtime hardening self-check", () => {
       failed: 0,
       maxConcurrency: 3,
       durationMs: 200,
+      mutated: false,
       results: [
         {
           id: "t1",

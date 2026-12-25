@@ -78,7 +78,7 @@ describe("rewind Git shadow-tree snapshot store", () => {
       "utf8",
     );
 
-    const protectedPaths = [{ glob: "vault.txt", reason: "protected" }];
+    const protectedPaths = [{ glob: "vault.txt", reason: "protected", sourceLayer: "shared" as const }];
     const snap1 = await captureRewindSnapshot({ teaHome, repoRoot, protectedPaths });
     expect(snap1.treeHash).toMatch(/^[0-9a-f]{40}$/);
     expect(snap1.headCommit).toMatch(/^[0-9a-f]{40}$/);
@@ -331,8 +331,8 @@ describe("rewind Git shadow-tree snapshot store", () => {
 
     // 3) Newly protected file + symlink to protected external file must be purged from warm index.cache
     const protectedPaths = [
-      { glob: "vault.txt", reason: "protected" },
-      { glob: "**/*.key", reason: "key" },
+      { glob: "vault.txt", reason: "protected", sourceLayer: "shared" as const },
+      { glob: "**/*.key", reason: "key", sourceLayer: "shared" as const },
     ];
     const snap3 = await captureRewindSnapshot({ teaHome, repoRoot, protectedPaths });
     const treeEntries = execFileSync("git", ["--git-dir", shadowDir, "ls-tree", "-r", "--name-only", snap3.treeHash], {
@@ -389,8 +389,8 @@ describe("rewind Git shadow-tree snapshot store", () => {
 
     const rules = [
       { glob: "secrets/**", reason: "first-rule", sourceLayer: "project" as const },
-      { glob: "**/*.pem", reason: "second-rule", sourceLayer: "user" as const },
-      { glob: "**/.env.*", reason: "env-rule", sourceLayer: "user" as const },
+      { glob: "**/*.pem", reason: "second-rule", sourceLayer: "shared" as const },
+      { glob: "**/.env.*", reason: "env-rule", sourceLayer: "shared" as const },
     ];
     const matcher = createProtectedPathFileMatcher(rules, repo, subDir);
     const samples = [

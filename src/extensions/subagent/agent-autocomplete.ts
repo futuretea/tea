@@ -17,12 +17,9 @@ export function attachAgentAutocompleteProvider(
   cache: SubagentCompletionCache,
 ): boolean {
   if (!isInteractiveTuiMode(ctx)) return false;
-  const ui = ctx.ui as unknown as {
-    addAutocompleteProvider?: (factory: (base: AutocompleteProvider) => AutocompleteProvider) => void;
-  };
-  if (typeof ui.addAutocompleteProvider !== "function") return false;
+  if (typeof ctx.ui.addAutocompleteProvider !== "function") return false;
 
-  ui.addAutocompleteProvider((base) => {
+  ctx.ui.addAutocompleteProvider((base) => {
     if ((base as unknown as Record<symbol, unknown>)[AGENT_PROVIDER_WRAPPED]) return base;
     const wrapped: AutocompleteProvider & {
       [AGENT_PROVIDER_WRAPPED]: true;

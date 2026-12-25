@@ -517,7 +517,7 @@ describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache st
       execute: (...args: unknown[]) => Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean; details?: unknown }>;
       renderCall: (args: unknown, theme: FooterThemeAdapter, ctx: { state: Record<string, unknown>; outputPad: number }) => { render(w: number): string[] };
       renderResult: (
-        result: { content: Array<{ type: string; text: string }>; details: unknown },
+        result: { content: Array<{ type: string; text: string }>; details?: unknown },
         opts: { expanded: boolean; isPartial: boolean },
         theme: FooterThemeAdapter,
         ctx: { state: Record<string, unknown>; outputPad: number },
@@ -591,12 +591,12 @@ describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache st
     const h = createPlanHarness(env);
 
     // 1. Branch switch restores exact phase
-    let pendingDone: ((v: unknown) => void) | null = null;
+    const pendingDoneRef: { current: ((v: unknown) => void) | null } = { current: null };
     const ctx = h.makeCtx(repo, {
       hasUI: true,
       inputReply: "docs/exported-plan.md",
       onCustom: (_panel, _opts, done) => {
-        pendingDone = done;
+        pendingDoneRef.current = done;
       },
     });
     await h.emit("session_start", { type: "session_start" }, ctx);
@@ -657,14 +657,14 @@ describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache st
     await h.tools.get("plan_submit")!.execute("call-stale", { summary: "Stale test" }, undefined, undefined, ctx);
     const reviewEntries = [...h.branchEntries];
     const settledPromise = h.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx);
-    for (let i = 0; i < 8 && !pendingDone; i += 1) {
+    for (let i = 0; i < 8 && !pendingDoneRef.current; i += 1) {
       await Promise.resolve();
     }
-    expect(pendingDone).not.toBeNull();
+    expect(pendingDoneRef.current).not.toBeNull();
     // Simulate branch switch while panel is open -> forces close & increments sessionEpoch
     h.branchEntries = [...reviewEntries];
     await h.emit("session_tree", { type: "session_tree" }, ctx);
-    pendingDone?.({ kind: "approve" });
+    pendingDoneRef.current?.({ kind: "approve" });
     await settledPromise;
     expect(readSessionPlanState(ctx).phase).toBe("reviewing");
 

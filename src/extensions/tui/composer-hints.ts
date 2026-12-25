@@ -149,7 +149,7 @@ export class ComposerHintController {
     this.isWorking = false;
     this.isPromptActive = false;
     if (!isInteractiveTuiMode(ctx)) return;
-    const ui = ctx.ui as unknown as WidgetUiLike;
+    const ui: WidgetUiLike = ctx.ui;
     if (typeof ui.setWidget !== "function") return;
     ui.setWidget(
       COMPOSER_HINT_WIDGET_KEY,
@@ -173,7 +173,7 @@ export class ComposerHintController {
     this.isPromptActive = false;
     this.intent = "empty";
     if (!ctx || !isInteractiveTuiMode(ctx)) return;
-    const ui = ctx.ui as unknown as WidgetUiLike;
+    const ui: WidgetUiLike = ctx.ui;
     ui.setWidget?.(COMPOSER_HINT_WIDGET_KEY, undefined);
   }
 }

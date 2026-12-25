@@ -141,10 +141,10 @@ describe("compaction tool-output clearing (monotonic watermark)", () => {
     expect(applyMonotonicToolOutputClearing(firstPass.messages, plan!.watermarkToolCallId).clearedCount).toBe(0);
 
     // Cleared entries carry deterministic placeholder; media and post-watermark entries stay verbatim
-    const tc1Text = ((firstPass.messages[1] as { content: Array<{ text: string }> }).content[0])!.text;
+    const tc1Text = ((firstPass.messages[1] as unknown as { content: Array<{ text: string }> }).content[0])!.text;
     expect(tc1Text).toContain("[Output cleared at compaction to save context: 24000 chars from bash (tc-1).");
-    expect((firstPass.messages[3] as { content: unknown[] }).content).toHaveLength(2);
-    expect(((firstPass.messages[4] as { content: Array<{ text: string }> }).content[0])!.text).toHaveLength(16_000);
+    expect((firstPass.messages[3] as unknown as { content: unknown[] }).content).toHaveLength(2);
+    expect(((firstPass.messages[4] as unknown as { content: Array<{ text: string }> }).content[0])!.text).toHaveLength(16_000);
 
     // Missing watermark (folded away by later compaction) is a zero-copy no-op
     const folded = messages.slice(4);

@@ -11,6 +11,8 @@ import {
   createEmptySubagentUsage,
 } from "../../src/core/subagent-activity.js";
 import { renderSubagentResultLines } from "../../src/core/subagent-render.js";
+import type { ActiveSubagentWidgetEntry } from "../../src/core/subagent/parallel-render.js";
+import type { SessionModelRuntimeCache } from "../../src/core/guard/session/usage-bridge.js";
 import { renderSubagentDashboard } from "../../src/core/subagent/panel-render.js";
 import {
   type SubagentDashboardData,
@@ -1068,7 +1070,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
       rawArgs: "bg @research check cache",
       ctx: slashCtx,
       historyStore,
-      loadMounted: () => ({ agents: [], warnings: [] }),
+      loadMounted: () => ({ agents: [], byName: new Map(), warnings: [] }),
       launchBackground: (task) => {
         bgCalls.push(task);
         return { ok: true, bgId: "sa-9", role: task.agent ?? "subagent", capability: "readonly" };
@@ -1083,7 +1085,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
       rawArgs: "@research summarize architecture",
       ctx: slashCtx,
       historyStore,
-      loadMounted: () => ({ agents: [], warnings: [] }),
+      loadMounted: () => ({ agents: [], byName: new Map(), warnings: [] }),
       publishResultCard: (text, result) => {
         publishedCards.push({ text, result });
         return true;
@@ -1112,7 +1114,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
       rawArgs: "@research fallback check",
       ctx: slashCtx,
       historyStore,
-      loadMounted: () => ({ agents: [], warnings: [] }),
+      loadMounted: () => ({ agents: [], byName: new Map(), warnings: [] }),
       publishResultCard: () => false,
       runTask: async () => ({
         text: "[subagent] fallback text",
@@ -1331,6 +1333,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
       usage: createEmptySubagentUsage(),
       steps: [],
       mutated: false,
+      completedAt: Date.now(),
       messages: [],
     });
     instrumented.finishAll([savedSec.id, undefined]);
@@ -1570,10 +1573,11 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
   });
 
   it("supports live steering via dashboard 's' key (in-place input & prefill fallback) and /agents steer command + completions", async () => {
-    const fixture = makeDashboardFixture();
-    fixture.running = [
-      { ...fixture.running[0]!, steerable: true },
-    ];
+    const baseFixture = makeDashboardFixture();
+    const fixture: SubagentDashboardData = {
+      ...baseFixture,
+      running: [{ ...baseFixture.running[0]!, steerable: true }],
+    };
 
     // State machine & render hints for steerable running subagent
     const state = new SubagentDashboardState(fixture);

@@ -91,7 +91,7 @@ function mountManualAskProgressPanel(
       } else {
         controller.signal.addEventListener("abort", onAbort, { once: true });
       }
-      const t = theme as unknown as FooterThemeAdapter;
+      const t: FooterThemeAdapter = theme;
       return {
         capturesViewportInput: true,
         render(width: number): string[] {
@@ -167,7 +167,7 @@ export async function handleManualAdvisorAsk(
       sessionState: collectAdvisorSessionState(ctx, env),
       sessionModel: ctx.model as AdvisorModelDescriptor | undefined,
       routingRoutes: state.routingRoutes,
-      registry: ctx.modelRegistry as unknown as AdvisorModelRegistryLike | undefined,
+      registry: ctx.modelRegistry,
       summaryCache: runtime.summaryCache,
       signal: controller.signal,
       onPhase: (phase) => {
@@ -208,7 +208,7 @@ export function registerAdvisorManualRenderer(pi: ExtensionAPI): void {
     const content = typeof message.content === "string" ? message.content : "";
     const details = (message.details ?? undefined) as AdvisorCardDetails | undefined;
     return makeToggleableLinesComponent(expanded, (w, isExpanded) =>
-      renderAdvisorResultLines(details, content, isExpanded, w, theme as unknown as FooterThemeAdapter),
+      renderAdvisorResultLines(details, content, isExpanded, w, theme),
     );
   });
 }

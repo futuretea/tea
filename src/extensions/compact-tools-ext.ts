@@ -136,7 +136,7 @@ function buildBulletTimelineRenderers(
     renderShell: "self",
     renderCall(args, theme, context) {
       const ctx = context as unknown as CodeBlockRenderContext;
-      const t = theme as unknown as ThemeLike;
+      const t: ThemeLike = theme;
       const id = resolveCallId(toolName, ctx);
       codeBlockController.recordCall(id, toolName, args);
       tracker.upsert({
@@ -152,7 +152,7 @@ function buildBulletTimelineRenderers(
 
       const onCompactCardClick = state.compact ? () => { tracker.toggleEpochManualExpand(id); return true; } : undefined;
       if (!state.compact || tracker.isEpochExpanded(id)) {
-        return codeBlockController.buildCallComponent(toolName, args, t, ctx, { detailExpanded: !state.compact && ctx.expanded, onCardClick: onCompactCardClick }) as never;
+        return codeBlockController.buildCallComponent(toolName, args, t, ctx, { detailExpanded: !state.compact && ctx.expanded, onCardClick: onCompactCardClick });
       }
 
       const expandHint = typeof ctx.keyHint === "function" ? ctx.keyHint("app.tools.expand", "to expand") : undefined;
@@ -164,11 +164,11 @@ function buildBulletTimelineRenderers(
         ...bulletComp,
         invalidate: () => { codeBlockController.clearCallRenderCache(ctx.state); bulletComp.invalidate(); },
         handleMouse: (event: TuiMouseEventLike) => (isLeftClick(event) ? (tracker.toggleEpochManualExpand(id), { handled: true }) : undefined),
-      } as never;
+      };
     },
     renderResult(result, options, theme, context) {
       const ctx = context as unknown as CodeBlockRenderContext;
-      const t = theme as unknown as ThemeLike;
+      const t: ThemeLike = theme;
       const res = result as CodeBlockResultLike;
       const id = resolveCallId(toolName, ctx);
       const diffStats = extractEditDiffStats(toolName, res.details);
@@ -194,9 +194,9 @@ function buildBulletTimelineRenderers(
           t,
           ctx,
           diffStats,
-        ) as never;
+        );
       }
-      return makeLinesComponent(() => []) as never;
+      return makeLinesComponent(() => []);
     },
   };
 }

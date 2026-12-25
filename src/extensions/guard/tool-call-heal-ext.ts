@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, MessageEndEventResult } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { planDeferredToolAutoActivation } from "../../core/guard/tool-call/deferred-tool-activate.js";
@@ -36,7 +36,7 @@ export function registerToolCallHealExtension(
       const patched = healAssistantToolCallsMessage(msg, activeTools, {
         maxBashTimeoutSec: resolveMaxBashTimeoutSec(env),
       });
-      return patched ? { message: patched as never } : undefined;
+      return patched ? { message: patched as unknown as NonNullable<MessageEndEventResult["message"]> } : undefined;
     }
 
     if (effective.guardrails.deferredToolAutoActivate === false || typeof pi.setActiveTools !== "function") {
@@ -50,6 +50,6 @@ export function registerToolCallHealExtension(
     pi.setActiveTools([...activeList, activation.toolName]);
     // Verify Pi actually accepted activation (e.g. not restricted by --tools allowlist) before rewriting.
     if (!pi.getActiveTools().includes(activation.toolName)) return undefined;
-    return { message: activation.rewrittenMessage as never };
+    return { message: activation.rewrittenMessage as unknown as NonNullable<MessageEndEventResult["message"]> };
   });
 }

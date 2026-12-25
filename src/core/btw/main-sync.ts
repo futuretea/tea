@@ -355,7 +355,10 @@ function assembleDeltaNotice(blocks: readonly string[], liveStatus: string | nul
 function projectMainSessionSafely(snapshot: BtwMainSessionSnapshot | undefined): ProjectedSessionEntry[] {
   if (!snapshot || !Array.isArray(snapshot.entries) || snapshot.entries.length === 0) return [];
   try {
-    return buildSessionProjection(snapshot.entries as never, snapshot.leafId ?? null).entries;
+    return buildSessionProjection(
+      snapshot.entries as Parameters<typeof buildSessionProjection>[0],
+      snapshot.leafId ?? null,
+    ).entries;
   } catch {
     return [];
   }
@@ -419,7 +422,7 @@ export class BtwMainSyncTracker {
         ? readLatestCompactionWatermarkForBranch(snapshot.entries, snapshot.leafId)
         : undefined;
     for (const msg of applyMonotonicToolOutputClearing(rawMessages, watermark).messages) {
-      sm.appendMessage(msg as never);
+      sm.appendMessage(msg as Parameters<SessionManager["appendMessage"]>[0]);
     }
 
     // Only freeze fast-path leaf tracking when every projected entry was seeded cleanly.

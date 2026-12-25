@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentBeforeSettleEvent, BoundaryResult, ExtensionAPI, ExtensionContext, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { GateBypassManager } from "../core/gate-engine.js";
@@ -254,14 +254,14 @@ async function handleGuardToolCall(
 }
 
 function buildBeforeSettleBlockedResult(
-  event: { entries: unknown[] },
+  event: Pick<AgentBeforeSettleEvent, "entries">,
   ctx: ExtensionContext,
   state: GuardGateRuntimeState,
   summary: string,
   snapshotVersion: number,
   untrustedBlocked: boolean,
   ledgerCorrupt: boolean,
-): { entries: unknown[]; continue: boolean } {
+): BoundaryResult {
   const safeSummary = sanitizeTerminalMultilineText(summary);
   const baseEntries = Array.isArray(event.entries) ? event.entries : [];
   if (untrustedBlocked) {
@@ -314,11 +314,11 @@ function buildBeforeSettleBlockedResult(
 
 async function handleBeforeSettle(
   pi: ExtensionAPI,
-  event: { outcome: string; entries: unknown[] },
+  event: Pick<AgentBeforeSettleEvent, "outcome" | "entries">,
   ctx: ExtensionContext,
   state: GuardGateRuntimeState,
   env: NodeJS.ProcessEnv,
-): Promise<{ entries: unknown[]; continue: boolean } | undefined> {
+): Promise<BoundaryResult | undefined> {
   if (ctx.signal?.aborted || event.outcome !== "completed" || !state.hasMutationThisRun) return undefined;
   const snapshotVersion = state.mutationVersion;
   const teaHome = resolveTeaHome(env);
@@ -536,9 +536,9 @@ export function registerGuardGateExtension(
       ctx,
       state.optionalGuards,
       options?.canSuggestAdvisor ? () => Boolean(options.canSuggestAdvisor?.(ctx)) : undefined,
-    ) as never;
+    ) as ToolResultEventResult | undefined;
   });
-  pi.on("agent_before_settle", (event, ctx) => handleBeforeSettle(pi, event, ctx, state, env) as never);
+  pi.on("agent_before_settle", (event, ctx) => handleBeforeSettle(pi, event, ctx, state, env));
 
   registerGateMessageRenderers(pi);
   registerGuardGateCommands(pi, state, env);

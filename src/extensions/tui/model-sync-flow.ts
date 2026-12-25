@@ -1,4 +1,4 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import {
@@ -38,31 +38,17 @@ interface NotifySelectUi {
   select?: (title: string, options: string[], opts?: { signal?: AbortSignal }) => Promise<string | undefined>;
 }
 
-interface RefreshableRegistry {
-  getAll?: () => ReadonlyArray<unknown>;
-  getError?: () => string | undefined;
-  hasConfiguredAuth?: (model: unknown) => boolean;
-  refresh?: (opts?: {
-    force?: boolean;
-    providers?: string[];
-    allowNetwork?: boolean;
-    signal?: AbortSignal;
-  }) => Promise<{ aborted?: boolean; errors?: ReadonlyMap<string, unknown> } | undefined>;
-  getApiKeyAndHeaders?: (model: unknown) => Promise<{
-    ok: boolean;
-    apiKey?: string;
-    headers?: Record<string, string>;
-    baseUrl?: string;
-    error?: string;
-  }>;
-}
+type SyncModelItem = ReturnType<ModelRegistry["getAll"]>[number];
+type SyncModelRegistry = Partial<
+  Pick<ModelRegistry, "getAll" | "getError" | "hasConfiguredAuth" | "refresh" | "getApiKeyAndHeaders">
+>;
 
 interface SyncableProviderGroup {
   readonly provider: string;
   readonly baseUrl: string;
   readonly existingIds: Set<string>;
   readonly template: SyncTemplateModel;
-  readonly templateRaw: unknown;
+  readonly templateRaw: SyncModelItem;
 }
 
 function sanitizeSyncText(text: string): string {
@@ -119,9 +105,9 @@ function toTemplateModel(rec: Record<string, unknown>): SyncTemplateModel {
 }
 
 function groupAuthenticatedModels(
-  registry: RefreshableRegistry,
-): Map<string, Array<{ template: SyncTemplateModel; raw: unknown }>> {
-  const grouped = new Map<string, Array<{ template: SyncTemplateModel; raw: unknown }>>();
+  registry: SyncModelRegistry,
+): Map<string, Array<{ template: SyncTemplateModel; raw: SyncModelItem }>> {
+  const grouped = new Map<string, Array<{ template: SyncTemplateModel; raw: SyncModelItem }>>();
   for (const item of registry.getAll?.() ?? []) {
     const rec = readPlainObject(item);
     if (!rec || typeof rec.provider !== "string" || typeof rec.id !== "string") continue;
@@ -135,7 +121,7 @@ function groupAuthenticatedModels(
   return grouped;
 }
 
-function collectSyncableProviders(registry: RefreshableRegistry | undefined): SyncableProviderGroup[] {
+function collectSyncableProviders(registry: SyncModelRegistry | undefined): SyncableProviderGroup[] {
   if (!registry || typeof registry.getAll !== "function") return [];
   const out: SyncableProviderGroup[] = [];
   for (const [provider, entries] of groupAuthenticatedModels(registry).entries()) {
@@ -250,7 +236,7 @@ export async function runModelRefreshFlow(params: {
     notify(ctx, "Offline mode (PI_OFFLINE is set); skipped remote model catalog refresh.", "warning");
     return;
   }
-  const reg = ctx.modelRegistry as unknown as RefreshableRegistry | undefined;
+  const reg: SyncModelRegistry | undefined = ctx.modelRegistry;
   if (typeof reg?.refresh !== "function") {
     notify(ctx, "Model registry does not support remote catalog refresh.", "warning");
     return;
@@ -287,7 +273,7 @@ export async function runModelRefreshFlow(params: {
 }
 
 async function resolveSyncRequestAuth(
-  reg: RefreshableRegistry | undefined,
+  reg: SyncModelRegistry | undefined,
   target: SyncableProviderGroup,
 ): Promise<
   | { readonly ok: true; readonly apiKey?: string; readonly headers?: Record<string, string>; readonly baseUrl: string }
@@ -300,16 +286,24 @@ async function resolveSyncRequestAuth(
   if (!auth.ok) {
     return { ok: false, error: auth.error ?? "unauthenticated" };
   }
+  let headers: Record<string, string> | undefined;
+  if (auth.headers) {
+    const filtered: Record<string, string> = {};
+    for (const [key, value] of Object.entries(auth.headers)) {
+      if (typeof value === "string") filtered[key] = value;
+    }
+    if (Object.keys(filtered).length > 0) headers = filtered;
+  }
   return {
     ok: true,
     apiKey: auth.apiKey,
-    headers: auth.headers,
+    headers,
     baseUrl: auth.baseUrl ?? target.baseUrl,
   };
 }
 
 async function reloadSyncedProvider(
-  reg: RefreshableRegistry | undefined,
+  reg: SyncModelRegistry | undefined,
   provider: string,
   signal: AbortSignal,
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error?: string }> {
@@ -332,7 +326,7 @@ async function reloadSyncedProvider(
 async function persistAndReloadSyncedModels(params: {
   ctx: ExtensionContext;
   env: NodeJS.ProcessEnv;
-  reg: RefreshableRegistry | undefined;
+  reg: SyncModelRegistry | undefined;
   target: ReturnType<typeof collectSyncableProviders>[number];
   selected: readonly ReturnType<typeof diffSyncedModels>[number][];
   signal: AbortSignal;
@@ -376,7 +370,7 @@ export async function runModelSyncFlow(params: {
     notify(ctx, "Offline mode (PI_OFFLINE is set); cannot sync remote provider models.", "warning");
     return;
   }
-  const reg = ctx.modelRegistry as unknown as RefreshableRegistry | undefined;
+  const reg: SyncModelRegistry | undefined = ctx.modelRegistry;
   const providers = collectSyncableProviders(reg);
   if (providers.length === 0) {
     notify(ctx, "No authenticated providers with an HTTP(S) baseUrl found to sync.", "warning");

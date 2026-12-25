@@ -48,7 +48,7 @@ const TINY_PNG_BASE64 =
 function makeFakePi() {
   const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
   const tools = new Map<string, Record<string, unknown>>();
-  const commands = new Map<string, Record<string, unknown>>();
+  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
   const events = createEventBus();
 
   const pi = {
@@ -61,7 +61,7 @@ function makeFakePi() {
     registerTool(tool: Record<string, unknown>) {
       tools.set(String(tool.name), tool);
     },
-    registerCommand(name: string, cmd: Record<string, unknown>) {
+    registerCommand(name: string, cmd: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
       commands.set(name, cmd);
     },
   } as unknown as ExtensionAPI;

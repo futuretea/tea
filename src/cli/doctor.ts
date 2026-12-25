@@ -196,7 +196,7 @@ function evaluateSubagentModelChecks(
   registry: ModelRegistry,
 ): DoctorSubagentModelCheck[] {
   return targets.map((t) => {
-    const resolved = resolveSubagentModel(t.model, registry as never);
+    const resolved = resolveSubagentModel(t.model, registry);
     return resolved.ok
       ? { role: t.role, model: t.model, ok: true }
       : { role: t.role, model: t.model, ok: false, error: resolved.error };
@@ -208,7 +208,7 @@ function evaluateRoutingModelChecks(
   registry: ModelRegistry,
 ): DoctorRoutingModelCheck[] {
   return targets.map((t) => {
-    const resolved = resolvePhysicalRouteModel(t.model, registry as never, `Route "${t.routeId}" ${t.role}`);
+    const resolved = resolvePhysicalRouteModel(t.model, registry, `Route "${t.routeId}" ${t.role}`);
     return resolved.ok
       ? { routeId: t.routeId, role: t.role, model: t.model, ok: true }
       : { routeId: t.routeId, role: t.role, model: t.model, ok: false, error: resolved.error };
@@ -224,7 +224,7 @@ function evaluateAdvisorModelChecks(
     if (!t.model) {
       return { role: t.role, model: "", ok: false, error: "Advisor is enabled but advisor.model is not configured." };
     }
-    const resolved = resolveAdvisorModel(t.model, registry as never, label);
+    const resolved = resolveAdvisorModel(t.model, registry, label);
     return resolved.ok
       ? { role: t.role, model: t.model, ok: true }
       : { role: t.role, model: t.model, ok: false, error: resolved.error };

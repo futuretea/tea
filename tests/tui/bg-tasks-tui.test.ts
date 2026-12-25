@@ -575,10 +575,13 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
       command: `cmd ${i + 1}`,
       label: `worker-${i + 1}`,
       cwd,
+      pid: 1000 + i,
       status: "running" as const,
       startedAt: 1000,
       exitCode: null,
       signal: null,
+      lineCount: 0,
+      droppedLines: 0,
     }));
     const overflowLines = renderActiveBgTasksWidgetLines(fakeTasks, 80, ANSI_THEME, () => 5000);
     expect(overflowLines.map(stripAnsi).join("\n")).toContain("… +1 more background tasks");
@@ -594,10 +597,13 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
       command: "pnpm dev",
       label: "very-long-background-watcher-label-that-exceeds-sixty-columns-easily \x1b]52;c;YWJj\x07",
       cwd,
+      pid: 2009,
       status: "running" as const,
       startedAt: 1000,
       exitCode: null,
       signal: null,
+      lineCount: 0,
+      droppedLines: 0,
     };
     const row60 = stripAnsi(renderActiveBgTasksWidgetLines([longTask], 60, ANSI_THEME, () => 53_000)[0] ?? "");
     expect(row60).toMatch(/^ ● Task\(sh-9\)/);

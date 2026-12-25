@@ -134,7 +134,7 @@ export function syncSessionRefDockWidget(
   onOpenPicker: () => void,
 ): void {
   if (!isInteractiveTuiMode(ctx)) return;
-  const ui = ctx.ui as unknown as WidgetUiLike | undefined;
+  const ui: WidgetUiLike | undefined = ctx.ui;
   if (typeof ui?.setWidget !== "function") return;
   if (refs.length === 0) {
     ui.setWidget(SESSION_REF_DOCK_WIDGET_KEY, undefined, { placement: "belowEditor" });

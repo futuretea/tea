@@ -714,7 +714,7 @@ describe("session & persistent /agents model and /agents effort commands", () =>
       effective: runtime.effective,
       mounted: runtime.mounted,
       historyStore: new SubagentRunHistoryStore(),
-      bgManager: new BackgroundSubagentManager(),
+      bgManager: new BackgroundSubagentManager(new Map()),
     });
     expect(dash.agents.find((a) => a.isDefault)).toMatchObject({ modelLabel: "prov/eco", effortLabel: "low" });
     expect(dash.agents.find((a) => a.name === "reader")).toMatchObject({ modelLabel: "prov/eco", effortLabel: "low" });

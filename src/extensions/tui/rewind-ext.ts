@@ -142,7 +142,7 @@ export class TeaRewindPanel {
 
 function getAllSessionEntries(ctx: ExtensionContext): ReadonlyArray<unknown> {
   try {
-    const sm = ctx.sessionManager as unknown as { getEntries?: () => ReadonlyArray<unknown> } | undefined;
+    const sm: { getEntries?: () => ReadonlyArray<unknown> } | undefined = ctx.sessionManager;
     return typeof sm?.getEntries === "function" ? sm.getEntries() : [];
   } catch {
     return [];

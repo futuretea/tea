@@ -286,7 +286,7 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
         ? { mounts: state.cachedMounts, tierRules: state.cachedRules }
         : refreshMountsState(state, ctx.cwd, env);
     applyMountsToSystemPrompt(
-      event.systemPromptOptions as never,
+      event.systemPromptOptions,
       mounts,
       tierRules,
       state.cachedMountedByPath,

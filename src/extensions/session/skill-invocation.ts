@@ -437,7 +437,7 @@ export function registerSkillInvocationRenderer(
     const rawPad = (options as { outputPad?: unknown } | undefined)?.outputPad;
     const outputPad = typeof rawPad === "number" && Number.isFinite(rawPad) ? Math.max(0, Math.floor(rawPad)) : undefined;
     const expandHint = resolveSkillExpandHint(options);
-    const t = theme as unknown as SkillRenderTheme;
+    const t: SkillRenderTheme = theme;
     return makeToggleableLinesComponent(expanded, (width: number, isExpanded: boolean) => [
       ...formatHeaderLines(displayText, width, t, undefined, outputPad !== undefined ? { outputPad } : undefined),
       "",
@@ -545,11 +545,8 @@ function wrapSkillAutocompleteProvider(pi: ExtensionAPI, base: AutocompleteProvi
 
 export function attachSkillAutocompleteProvider(pi: ExtensionAPI, ctx: ExtensionContext): boolean {
   if (!isInteractiveTuiMode(ctx)) return false;
-  const ui = ctx.ui as unknown as {
-    addAutocompleteProvider?: (factory: (base: AutocompleteProvider) => AutocompleteProvider) => void;
-  };
-  if (typeof ui.addAutocompleteProvider !== "function") return false;
-  ui.addAutocompleteProvider((base) => wrapSkillAutocompleteProvider(pi, base));
+  if (typeof ctx.ui.addAutocompleteProvider !== "function") return false;
+  ctx.ui.addAutocompleteProvider((base) => wrapSkillAutocompleteProvider(pi, base));
   return true;
 }
 

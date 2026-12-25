@@ -373,6 +373,7 @@ describe("subagent step-budget ramp, final-turn toolChoice, and empty-answer dia
       failed: 0,
       maxConcurrency: 1,
       durationMs: res.durationMs,
+      mutated: false,
       results: [{ id: "task-1", result: res, skippedSkills: [] }],
     });
     expect(parallelOut).toContain("The subagent finished without writing a final answer.");

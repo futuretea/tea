@@ -51,7 +51,13 @@ const ANSI_THEME: FooterThemeAdapter = {
 
 function createNovelHarness(teaHome: string, cwd: string, options?: { hasUI?: boolean }) {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
-  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+  const commands = new Map<
+    string,
+    {
+      handler: (args: string, ctx: ExtensionContext) => Promise<void>;
+      getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string; description?: string }> | null;
+    }
+  >();
   const notifications: Array<{ message: string; level?: string }> = [];
   let activePanel: TeaNovelPanel | null = null;
 
@@ -62,7 +68,13 @@ function createNovelHarness(teaHome: string, cwd: string, options?: { hasUI?: bo
       handlers.set(event, list);
       return () => {};
     },
-    registerCommand(name: string, spec: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+    registerCommand(
+      name: string,
+      spec: {
+        handler: (args: string, ctx: ExtensionContext) => Promise<void>;
+        getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string; description?: string }> | null;
+      },
+    ) {
       commands.set(name, spec);
     },
   } as unknown as ExtensionAPI;

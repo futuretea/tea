@@ -260,7 +260,7 @@ describe("advisor extension self-check", () => {
   });
 
   it("sanitizes terminal escapes and avoids duplicate call+result headers in rendered cards", () => {
-    const theme = { fg: (_c: string, t: string) => t };
+    const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
     const callLines = renderAdvisorCallLines(
       { question: "Bad \u001b[31mCSI\u001b[0m and \u202eBiDi" },
       { modelRef: "anthropic/claude-opus-4-6", effort: "high", phase: "summarizing", durationMs: 1200 },

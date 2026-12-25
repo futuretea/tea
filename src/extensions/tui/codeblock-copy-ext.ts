@@ -447,7 +447,7 @@ function registerCopyBarEntryRenderer(
       resolveBlocks: createEntryBlockResolver(runtime, entry, parsed.messageId),
       displayMeta,
       outputPad: readOptionalOutputPad(options),
-      theme: theme as unknown as FooterThemeAdapter,
+      theme,
       copyFn,
       timers: runtime.timers,
       onRequestRender: () => requestPassiveRender(runtime),

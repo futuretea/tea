@@ -77,8 +77,7 @@ interface GenerationInput {
 }
 
 function readBranchEntries(ctx: ExtensionContext): readonly PromptSuggestionEntryLike[] {
-  const raw = ctx.sessionManager.buildContextEntries?.() ?? ctx.sessionManager.getBranch();
-  return raw as unknown as readonly PromptSuggestionEntryLike[];
+  return ctx.sessionManager.buildContextEntries?.() ?? ctx.sessionManager.getBranch();
 }
 
 export class PromptSuggestionController implements PromptSuggestionEditorBridge {
@@ -381,7 +380,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       );
 
       const verdict = validatePromptSuggestion(
-        message as unknown as PromptSuggestionMessageLike,
+        message,
         latestUserText,
         { allowedSkillNames, allowedCommands },
       );

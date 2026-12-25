@@ -1,3 +1,4 @@
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import type { GuardrailsConfig, SubagentCapability } from "../config-schema.js";
 import { type PlanModeGuardState, createTempRedirMatcher } from "../guard/plan-guard.js";
 import {
@@ -320,12 +321,15 @@ export interface SubagentAbortStreamTracker {
   loopTripError?: string;
 }
 
+export type AgentStreamFn = AgentSession["agent"]["streamFunction"];
+
 export function wrapSubagentAbortAwareStreamFn(
-  baseStreamFn: (...args: unknown[]) => unknown,
+  baseStreamFn: AgentStreamFn | ((...args: any[]) => unknown),
   tracker: SubagentAbortStreamTracker,
   maxTurns: number | undefined,
-): (...args: unknown[]) => unknown {
-  return (modelArg: unknown, contextArg: unknown, optionsArg?: unknown) => {
+): AgentStreamFn {
+  const invokeBase = baseStreamFn as (...args: unknown[]) => ReturnType<AgentStreamFn>;
+  return ((modelArg: unknown, contextArg: unknown, optionsArg?: unknown) => {
     const optSignal = (optionsArg as { signal?: AbortSignal } | undefined)?.signal;
     if (tracker.loopTripError || tracker.turnBudgetExceeded || tracker.timedOut || tracker.abortedByParent || optSignal?.aborted) {
       const mod = (modelArg ?? {}) as { api?: string; provider?: string; id?: string };
@@ -353,7 +357,7 @@ export function wrapSubagentAbortAwareStreamFn(
         result: async () => abortedMsg,
       };
     }
-    return baseStreamFn(
+    return invokeBase(
       modelArg,
       contextArg,
       applySubagentStreamOptions(
@@ -361,7 +365,7 @@ export function wrapSubagentAbortAwareStreamFn(
         isFinalReportTurn(tracker.turnsUsed, maxTurns) && supportsFinalTurnToolChoiceNone(modelArg),
       ),
     );
-  };
+  }) as unknown as AgentStreamFn;
 }
 
 export interface SubagentLivePolicy {

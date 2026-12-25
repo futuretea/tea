@@ -1,4 +1,5 @@
 import {
+  type AgentSession,
   DefaultResourceLoader,
   type ExtensionAPI,
   type ModelRuntime,
@@ -35,6 +36,8 @@ import { applyDefaultBashTimeout, detectGitWriteSubcommand, evaluateToolCallGuar
 
 export type { BtwExchange, BtwSideSession, BtwStreamEvent, BtwThreadMode, BtwToolEvent };
 
+type BtwAgentStreamFn = AgentSession["agent"]["streamFunction"];
+
 export interface BtwGuardPolicy {
   readonly guardrails: GuardrailsConfig;
   readonly readonlyModeEnabled: boolean;
@@ -53,7 +56,7 @@ export interface CreateBtwSideSessionOptions {
   readonly resolvePolicy?: () => BtwGuardPolicy;
   readonly model?: unknown;
   readonly modelRuntime?: ModelRuntime;
-  readonly streamFn?: (...args: unknown[]) => unknown;
+  readonly streamFn?: (...args: any[]) => unknown;
   readonly thinkingLevel?: string;
   readonly extraReadonlyTools?: ReadonlyArray<ToolDefinition<any, any, any>>;
   readonly parentSessionId?: string;
@@ -181,18 +184,19 @@ export function applyBtwStreamOptions(optionsArg: unknown, parentCacheSessionId?
 }
 
 function wrapBtwStreamFn(
-  baseStreamFn: (...args: unknown[]) => unknown,
+  baseStreamFn: BtwAgentStreamFn | ((...args: any[]) => unknown),
   parentSystemMessageCount: number,
   parentCacheSessionId?: string,
-): (...args: unknown[]) => unknown {
-  return (modelArg: unknown, contextArg: unknown, optionsArg?: unknown) => {
+): BtwAgentStreamFn {
+  const invokeBase = baseStreamFn as (...args: unknown[]) => ReturnType<BtwAgentStreamFn>;
+  return ((modelArg: unknown, contextArg: unknown, optionsArg?: unknown) => {
     const streamOptions = applyBtwStreamOptions(optionsArg, parentCacheSessionId);
     if (parentSystemMessageCount <= 0 || !contextArg || typeof contextArg !== "object") {
-      return baseStreamFn(modelArg, contextArg, streamOptions);
+      return invokeBase(modelArg, contextArg, streamOptions);
     }
     const ctxObj = contextArg as { messages?: unknown };
     if (!Array.isArray(ctxObj.messages)) {
-      return baseStreamFn(modelArg, contextArg, streamOptions);
+      return invokeBase(modelArg, contextArg, streamOptions);
     }
     // Preserve parent leading system message(s) (sections + tools) verbatim and drop child-synthesized
     // system diffs so providers hit the parent prompt cache instead of rewriting token 0.
@@ -202,8 +206,8 @@ function wrapBtwStreamFn(
       seenSystem += 1;
       return seenSystem <= parentSystemMessageCount;
     });
-    return baseStreamFn(modelArg, { ...ctxObj, messages: preservedMessages }, streamOptions);
-  };
+    return invokeBase(modelArg, { ...ctxObj, messages: preservedMessages }, streamOptions);
+  }) as unknown as BtwAgentStreamFn;
 }
 
 function resolveBtwToolLists(mode: BtwThreadMode): { tools: string[]; excludeTools: string[] } {
@@ -284,12 +288,13 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
   });
   await loader.reload();
 
+  type CreateSessionOpts = NonNullable<Parameters<typeof createAgentSession>[0]>;
   const created = await createAgentSession({
     cwd: options.cwd,
     agentDir: options.agentDir,
     modelRuntime: options.modelRuntime,
-    model: options.model as never,
-    thinkingLevel: options.thinkingLevel as never,
+    model: options.model as CreateSessionOpts["model"],
+    thinkingLevel: options.thinkingLevel as CreateSessionOpts["thinkingLevel"],
     tools,
     excludeTools,
     ...(options.extraReadonlyTools?.length ? { customTools: [...options.extraReadonlyTools] } : {}),
@@ -302,9 +307,8 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
     hasParentSystemPrefix,
     options.parentSessionId,
   );
-  const agentWithStream = created.session.agent as unknown as { streamFunction: (...a: unknown[]) => unknown };
-  agentWithStream.streamFunction = wrapBtwStreamFn(
-    options.streamFn ?? agentWithStream.streamFunction,
+  created.session.agent.streamFunction = wrapBtwStreamFn(
+    options.streamFn ?? created.session.agent.streamFunction,
     seeded.parentSystemMessageCount,
     parentCacheSessionId,
   );

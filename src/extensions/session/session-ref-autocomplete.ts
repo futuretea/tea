@@ -299,10 +299,7 @@ export function attachSessionRefAutocompleteProvider(
   deps: SessionRefAutocompleteDeps,
 ): boolean {
   if (!isInteractiveTuiMode(ctx)) return false;
-  const ui = ctx.ui as unknown as {
-    addAutocompleteProvider?: (factory: (base: AutocompleteProvider) => AutocompleteProvider) => void;
-  };
-  if (typeof ui.addAutocompleteProvider !== "function") return false;
-  ui.addAutocompleteProvider((base) => wrapSessionRefAutocompleteProvider(base, deps));
+  if (typeof ctx.ui.addAutocompleteProvider !== "function") return false;
+  ctx.ui.addAutocompleteProvider((base) => wrapSessionRefAutocompleteProvider(base, deps));
   return true;
 }

@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import * as btw from "../../src/core/btw/side-session.js";
 import { registerBtwExtension } from "../../src/extensions/btw/index.js";
 import { extractInsertableText } from "../../src/extensions/btw/overlay-format.js";
-import { TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
+import { type BtwOverlayTheme, TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
 import { stripAnsi } from "../../src/core/tui-footer.js";
 
 interface Reply {

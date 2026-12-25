@@ -88,7 +88,7 @@ function createSeededSessionManager(
   const sessionManager = SessionManager.inMemory(cwd, resumeSessionId ? { id: resumeSessionId } : undefined);
   if (resumeMessages) {
     for (const priorMsg of resumeMessages) {
-      sessionManager.appendMessage(priorMsg as never);
+      sessionManager.appendMessage(priorMsg as Parameters<SessionManager["appendMessage"]>[0]);
     }
   }
   return sessionManager;
@@ -127,12 +127,13 @@ async function initializeSubagentSession(args: {
   await loader.reload();
 
   const sessionManager = createSeededSessionManager(request.cwd, request.resumeMessages, request.resumeSessionId);
+  type CreateSessionOpts = NonNullable<Parameters<typeof createAgentSession>[0]>;
   const created = await createAgentSession({
     cwd: request.cwd,
     agentDir: request.agentDir,
     modelRuntime: request.modelRuntime,
-    model: request.model as never,
-    thinkingLevel: request.thinkingLevel as never,
+    model: request.model as CreateSessionOpts["model"],
+    thinkingLevel: request.thinkingLevel as CreateSessionOpts["thinkingLevel"],
     tools: [...tools],
     excludeTools: [...excludedTools],
     ...(request.extraReadonlyTools?.length ? { customTools: [...request.extraReadonlyTools] } : {}),
@@ -142,8 +143,11 @@ async function initializeSubagentSession(args: {
   });
   const { session } = created;
   const seededMessageCount = session.messages.length;
-  const agentWithStream = session.agent as unknown as { streamFunction: (...a: unknown[]) => unknown };
-  agentWithStream.streamFunction = wrapSubagentAbortAwareStreamFn(request.streamFn ?? agentWithStream.streamFunction, tracker, maxTurns);
+  session.agent.streamFunction = wrapSubagentAbortAwareStreamFn(
+    request.streamFn ?? session.agent.streamFunction,
+    tracker,
+    maxTurns,
+  );
 
   request.onSessionCreated?.({
     activeTools: session.getActiveToolNames(),

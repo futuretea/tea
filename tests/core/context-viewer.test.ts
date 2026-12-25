@@ -10,7 +10,7 @@ function makeTool(name: string, description: string, source = "builtin"): ToolIn
     name,
     description,
     parameters: { type: "object", properties: { path: { type: "string" } } } as never,
-    exposure: "always",
+    exposure: "direct",
     sourceInfo: { source, scope: "builtin" } as never,
   };
 }

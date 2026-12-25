@@ -431,7 +431,7 @@ it("renders /skill: turns with unified borderless turn header and expandable ski
   expect(userEntries).toHaveLength(2);
   // Pi never receives raw <skill ...> as a user message, so Pi's boxed SkillInvocationMessageComponent is never constructed
   for (const entry of userEntries) {
-    if (entry.type !== "message") continue;
+    if (entry.type !== "message" || entry.message.role !== "user") continue;
     const text = typeof entry.message.content === "string"
       ? entry.message.content
       : entry.message.content.map((p) => (p.type === "text" ? p.text : "")).join("");
@@ -522,7 +522,7 @@ it("renders queued streaming /skill: invocations without Pi skill boxes and leav
     .filter((e) => e.type === "message" && e.message.role === "user");
   expect(printUsers).toHaveLength(1);
   const firstUser = printUsers[0]!;
-  if (firstUser.type === "message") {
+  if (firstUser.type === "message" && firstUser.message.role === "user") {
     const text = typeof firstUser.message.content === "string"
       ? firstUser.message.content
       : firstUser.message.content.map((p) => (p.type === "text" ? p.text : "")).join("");
@@ -702,15 +702,17 @@ it("supports multiple skills and arbitrary-position /skill: mentions across TUI,
     .buildContextEntries()
     .filter((e) => e.type === "message" && e.message.role === "user");
   expect(printUsers).toHaveLength(2);
-  const printText = typeof printUsers[0]!.message.content === "string"
-    ? printUsers[0]!.message.content
-    : printUsers[0]!.message.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+  const extractUserText = (entry: (typeof printUsers)[number]): string => {
+    if (entry.type !== "message" || entry.message.role !== "user") return "";
+    return typeof entry.message.content === "string"
+      ? entry.message.content
+      : entry.message.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+  };
+  const printText = extractUserText(printUsers[0]!);
   expect(printText).toContain('<skill name="debug"');
   expect(printText).toContain('<skill name="tdd"');
   expect(printText).toContain("fix auth with /skill:debug and /skill:tdd");
-  const printText2 = typeof printUsers[1]!.message.content === "string"
-    ? printUsers[1]!.message.content
-    : printUsers[1]!.message.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+  const printText2 = extractUserText(printUsers[1]!);
   expect(printText2).toContain('<skill name="debug"');
   expect(printText2).toContain("multiline fix");
 

@@ -17,7 +17,7 @@ interface CustomEntryLike {
  */
 export function getSessionBranchEntries(ctx: ExtensionContext): ReadonlyArray<unknown> {
   try {
-    const sm = ctx.sessionManager as unknown as SessionManagerLike | undefined;
+    const sm: SessionManagerLike | undefined = ctx.sessionManager;
     if (typeof sm?.getBranch === "function") return sm.getBranch();
     if (typeof sm?.getEntries === "function") return sm.getEntries();
   } catch {

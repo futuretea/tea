@@ -56,7 +56,7 @@ function registerSingleGateRenderer(
       color,
       message.content,
       Boolean(options?.expanded),
-      theme as unknown as FooterThemeAdapter,
+      theme,
       hint,
     );
   });

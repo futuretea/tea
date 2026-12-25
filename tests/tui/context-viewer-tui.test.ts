@@ -40,14 +40,14 @@ function makeSnapshot() {
         name: "read",
         description: "Read file",
         parameters: { type: "object", properties: { path: { type: "string" } } } as never,
-        exposure: "always",
+        exposure: "direct",
         sourceInfo: { source: "builtin", scope: "builtin" } as never,
       },
       {
         name: "bash",
         description: "Execute shell command with long description ".repeat(15),
         parameters: { type: "object", properties: { command: { type: "string" } } } as never,
-        exposure: "always",
+        exposure: "direct",
         sourceInfo: { source: "builtin", scope: "builtin" } as never,
       },
     ],
@@ -70,10 +70,10 @@ function makeSnapshot() {
 describe("/context inline TUI panel", () => {
   it("supports Overview -> Category -> Detail navigation, sort toggle, mouse hover/click, and width clamping", () => {
     const state = new ContextViewerPanelState(makeSnapshot());
-    let hitMap: { readonly rowMap: ReadonlyMap<number, number> } | null = null;
+    const hitMapRef: { current: { readonly rowMap: ReadonlyMap<number, number> } | null } = { current: null };
     const overviewLines = renderContextViewerPanel(state, 72, ANSI_THEME, {
       terminalRows: 24,
-      onHitMap: (m) => { hitMap = m; },
+      onHitMap: (m) => { hitMapRef.current = m; },
     });
     expect(overviewLines.every((l) => measureVisibleWidth(l) <= 72)).toBe(true);
     const plainOverview = overviewLines.map(stripAnsi).join("\n");
@@ -88,9 +88,9 @@ describe("/context inline TUI panel", () => {
 
     // Click Tools category via hitMap
     const toolsIdx = state.snapshot.data.categories.findIndex((c) => c.id === "tools");
-    const toolsRow = [...(hitMap?.rowMap.entries() ?? [])].find(([, idx]) => idx === toolsIdx)?.[0];
+    const toolsRow = [...(hitMapRef.current?.rowMap.entries() ?? [])].find(([, idx]) => idx === toolsIdx)?.[0];
     expect(toolsRow).toBeDefined();
-    const clickRes = state.handleMouse({ type: "click", button: "left", x: 5, y: toolsRow }, hitMap);
+    const clickRes = state.handleMouse({ type: "click", button: "left", x: 5, y: toolsRow }, hitMapRef.current);
     expect(clickRes.render).toBe(true);
     expect(state.snapshot.view).toBe("category");
 
@@ -134,7 +134,7 @@ describe("/context inline TUI panel", () => {
           name: "read",
           description: "Read file",
           parameters: { type: "object" } as never,
-          exposure: "always",
+          exposure: "direct",
           sourceInfo: { source: "builtin", scope: "builtin" } as never,
         },
       ],

@@ -91,14 +91,14 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
       // Emit pre-promotion activity & usage to verify they survive promotion intact
       req.onActivity?.({ kind: "tool_call", turn: 1, toolCallId: "pre-1", toolName: "read", detail: "src/auth.ts" });
       req.onActivity?.({ kind: "tool_result", turn: 1, toolCallId: "pre-1", toolName: "read", isError: false });
-      req.onActivity?.({ kind: "usage_update", turn: 1, usage: { input: 200, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 250, cost: 0.002 } });
+      req.onActivity?.({ kind: "usage_update", turn: 1, usage: { input: 200, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0.002 } });
       started.resolve();
       return deferred.promise;
     });
 
     const parentAbort = new AbortController();
     const fgPromise = executeConfiguredSubagent({
-      task: { prompt: "Audit auth module", capability: "readonly" },
+      task: { prompt: "Audit auth module" },
       mode: "configured",
       toolLabel: "subagent",
       runKey: "sub:tc-1",
@@ -133,7 +133,7 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
     const liveBg = bgManager.listRunning()[0]!;
     expect(liveBg.toolCalls).toBe(2);
     expect(liveBg.steps).toHaveLength(2);
-    expect(liveBg.usage.totalTokens).toBe(250);
+    expect(liveBg.usage.input + liveBg.usage.output).toBe(250);
 
     // Aborting parent turn after promotion MUST NOT abort the promoted background subagent
     parentAbort.abort();
@@ -155,7 +155,7 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
       model: "anthropic/claude-sonnet-4-6",
       loadedSkills: [],
       mutated: false,
-      usage: { input: 500, output: 120, cacheRead: 0, cacheWrite: 0, totalTokens: 620, cost: 0.01 },
+      usage: { input: 500, output: 120, cacheRead: 0, cacheWrite: 0, cost: 0.01 },
     });
 
     await new Promise((r) => setTimeout(r, 20));
@@ -230,7 +230,7 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
     const deferred = createDeferred<SubagentResult>();
     let capturedSignal: AbortSignal | undefined;
     const fgPromise = executeConfiguredSubagent({
-      task: { prompt: "Long scan", capability: "readonly-shell" },
+      task: { prompt: "Long scan" },
       mode: "configured",
       toolLabel: "subagent",
       runKey: "sub:tc-3",
@@ -286,7 +286,7 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
     const started = createDeferred<void>();
     const deferred = createDeferred<SubagentResult>();
     const fgPromise = executeConfiguredSubagent({
-      task: { prompt: "Race test", capability: "readonly" },
+      task: { prompt: "Race test" },
       mode: "configured",
       toolLabel: "subagent",
       runKey: "sub:tc-race",
@@ -312,7 +312,7 @@ describe("steer-triggered foreground readonly subagent auto-promotion", () => {
       capability: "readonly",
       loadedSkills: [],
       mutated: false,
-      usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120, cost: 0.001 },
+      usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cost: 0.001 },
     });
     foregroundTracker.promoteAllPromotable();
 

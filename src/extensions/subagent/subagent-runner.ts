@@ -7,6 +7,7 @@ import {
   formatParallelSubagentProgress,
   runParallelReadonlySubagents,
 } from "../../core/subagent-parallel.js";
+import type { SubagentLiveProgress } from "../../core/subagent/activity-log.js";
 import { type SubagentRequest, type SubagentResult, runSubagent } from "../../core/subagent-policy.js";
 import type { ActiveSubagentWidgetEntry } from "../../core/subagent/parallel-render.js";
 import type { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
@@ -211,7 +212,7 @@ function createForegroundCallbacks(params: {
       const target = params.getPromotedTarget();
       if (target) { target.applyProgress(partial); return; }
       if (!params.scope.isCurrent()) return;
-      params.fgHandle.updateFromProgress(partial.details as never);
+      params.fgHandle.updateFromProgress(partial.details as Partial<SubagentLiveProgress> | undefined);
       params.onUpdate?.(partial);
     },
     onDetailChange: (detail) => {

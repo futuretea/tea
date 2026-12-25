@@ -196,7 +196,7 @@ function collectRouteContextInputs(
   const hasRequestState = isTeaRouteBranchState(request.state);
   const needsBranchEntries = isUserReason || (request.reason !== "direct" && !hasRequestState);
   const branchEntries = needsBranchEntries ? readBranchEntries(ctx) : [];
-  const requestMessages = request.messages as unknown as readonly RouteMessageLike[];
+  const requestMessages: readonly RouteMessageLike[] = request.messages;
   return {
     isUserReason,
     branchEntries,

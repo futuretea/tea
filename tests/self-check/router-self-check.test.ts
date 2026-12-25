@@ -149,7 +149,7 @@ async function createOfflineRouterSession(args: {
   const env = { ...process.env, HOME: args.teaHome, TEA_HOME: args.teaHome };
   const eventBus = createEventBus();
   const settingsManager = SettingsManager.inMemory({
-    retry: { enabled: true, maxRetries: 3, baseDelayMs: 1, maxDelayMs: 5 },
+    retry: { enabled: true, maxRetries: 3, baseDelayMs: 1, maxAgentDelayMs: 5 },
     ...(args.settings ?? {}),
   });
   const sessionManager = args.sessionManager ?? SessionManager.inMemory(args.cwd);
@@ -699,7 +699,8 @@ describe("offline Pi 1.9.1 smart router extension self-check", () => {
     expect(effortCmd).toBeDefined();
 
     // Static completions check
-    expect(routeCmd!.getArgumentCompletions?.("")?.map((c) => c.value)).toEqual([
+    const allRouteCompletions = await routeCmd!.getArgumentCompletions?.("");
+    expect(allRouteCompletions?.map((c) => c.value)).toEqual([
       "status",
       "pin primary",
       "pin economy",
@@ -707,7 +708,8 @@ describe("offline Pi 1.9.1 smart router extension self-check", () => {
       "explain",
       "help",
     ]);
-    expect(routeCmd!.getArgumentCompletions?.("pin p")?.map((c) => c.value)).toEqual(["pin primary"]);
+    const pinCompletions = await routeCmd!.getArgumentCompletions?.("pin p");
+    expect(pinCompletions?.map((c) => c.value)).toEqual(["pin primary"]);
 
     // Subscribe to ROUTE_STATE_CHANGED_EVENT via eventBus
     const emittedEvents: unknown[] = [];

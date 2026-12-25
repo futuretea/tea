@@ -355,7 +355,7 @@ export async function openSessionRefPanel(params: OpenSessionRefPanelParams): Pr
           loadOutline,
         },
         tui as SessionRefPanelTui,
-        theme as unknown as FooterThemeAdapter,
+        theme,
         done,
       );
       closer = () => {
