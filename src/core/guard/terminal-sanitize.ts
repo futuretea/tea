@@ -59,6 +59,10 @@ export function sanitizeTerminalMultilineText(
     : normalized;
 }
 
+export function sanitizeCardText(raw: string): string {
+  return sanitizeTerminalMultilineText(raw, { tabReplacement: "  " });
+}
+
 export function sanitizeTerminalInlineText(
   raw: string,
   options?: SanitizeTerminalInlineOptions,

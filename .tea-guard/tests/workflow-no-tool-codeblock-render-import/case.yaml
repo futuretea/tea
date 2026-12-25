@@ -1,0 +1,6 @@
+rule: "graph/forbid/workflow-no-tool-codeblock-render-import"
+fail_expect:
+  - file: "src/core/workflow/bad-sanitize.ts"
+    line: 1
+  - file: "src/extensions/workflow/bad-sanitize.ts"
+    line: 1

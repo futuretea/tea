@@ -1,10 +1,14 @@
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
-import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
+import {
+  sanitizeCardText,
+  sanitizeTerminalInlineText,
+  sanitizeTerminalMultilineText,
+} from "../guard/terminal-sanitize.js";
 import { measureVisibleWidth, stripAnsi, truncateAnsiToWidth } from "./tui-primitives.js";
 import { renderCodemodeCallsSectionLines, stripCodemodeHeaderParts } from "./tool-codeblock-codemode.js";
 import { renderUserBannerLines, wrapPlainLineToWidth } from "./turn-telemetry.js";
 
-export { renderUserBannerLines };
+export { renderUserBannerLines, sanitizeCardText };
 
 export const DEFAULT_EXPANDED_PREVIEW_LINES = 8;
 export const DEFAULT_FULL_EXPAND_MAX_LINES = 40;
@@ -54,10 +58,6 @@ export interface ToolCardResultInput {
 
 export function sanitizeCopyText(raw: string): string {
   return sanitizeTerminalMultilineText(raw);
-}
-
-export function sanitizeCardText(raw: string): string {
-  return sanitizeTerminalMultilineText(raw, { tabReplacement: "  " });
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

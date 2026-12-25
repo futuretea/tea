@@ -1,5 +1,5 @@
 import type { DiscoveredAgentCard } from "../agent-cards.js";
-import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
+import { sanitizeCardText } from "../guard/terminal-sanitize.js";
 import type { DiscoveredWorkflow } from "./catalog.js";
 import { buildWorkflowParamFields } from "./launch-plan.js";
 import { type WorkflowRunSnapshot, orderWorkflowNodeIds } from "./run-snapshot.js";

@@ -300,6 +300,14 @@ graph:
         - "src/extensions/subagent/**"
       why: "BTW side sessions and drawer extensions must stay decoupled from subagent internals; shared child-session isolation settings, tool lists, and usage helpers live in src/core/guard/session/."
       hint: "Import shared isolation primitives from src/core/guard/session/session-isolation.ts or usage helpers from src/core/guard/session/usage-bridge.ts."
+    - name: workflow-no-tool-codeblock-render-import
+      from:
+        - "src/core/workflow/**"
+        - "src/extensions/workflow/**"
+      to:
+        - "src/core/tui/tool-codeblock-render.ts"
+      why: "Workflow modules must not depend on the TUI tool code-block renderer just for terminal text sanitization."
+      hint: "Import sanitizeCardText or sanitizeTerminalInlineText from src/core/guard/terminal-sanitize.ts instead."
   layer_stacks:
     - name: tea-layers
       scope: "src/**"

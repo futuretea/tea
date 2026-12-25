@@ -1,6 +1,6 @@
 import { alignRowWithDroppableHint } from "../tui/row-layout.js";
 import { type ActionHintItem, type MouseHitBox, renderFittedActionHints } from "../tui/action-hint.js";
-import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
+import { sanitizeCardText } from "../guard/terminal-sanitize.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui/tui-primitives.js";
 import type { DiscoveredWorkflow, WorkflowSource } from "./catalog.js";
 import { formatWorkflowNodeGlyph, renderWorkflowNodeRail } from "./run-render.js";

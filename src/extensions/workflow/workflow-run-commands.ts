@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { verifyProjectTrust } from "../../core/trust-ledger.js";
-import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
+import { sanitizeCardText } from "../../core/guard/terminal-sanitize.js";
 import { tokenizeWorkflowRunArgs } from "../../core/workflow/launch-plan.js";
 import { buildWorkflowRunKickoffPrompt } from "../../core/workflow/preview-render.js";
 import {

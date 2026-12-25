@@ -1,4 +1,4 @@
-import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
+import { sanitizeCardText } from "../guard/terminal-sanitize.js";
 import { type CompiledTwlRequestSpec, extractTwlEnumValues, formatTwlTypeSpec } from "./twl-cli.js";
 
 export interface ShellArgToken {

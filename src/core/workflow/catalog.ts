@@ -12,7 +12,7 @@ import type { GuardrailsConfig } from "../config-schema.js";
 import { atomicWriteTextFile } from "../fs-atomic.js";
 import { scanHighConfidenceSecrets } from "../guard/secret-redact.js";
 import { findProtectedPathHitForFile } from "../protected-paths.js";
-import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
+import { sanitizeCardText } from "../guard/terminal-sanitize.js";
 import { BUILTIN_WORKFLOW_TEMPLATES } from "./builtin-templates.js";
 import { MAX_TWL_SOURCE_BYTES, validateTwlTextSync } from "./twl-cli.js";
 

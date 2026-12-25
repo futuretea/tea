@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { type TuiMouseEventLike, isLeftClick, makeCachedLinesComponent } from "../../core/tui/action-hint.js";
-import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
+import { sanitizeCardText } from "../../core/guard/terminal-sanitize.js";
 import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { formatWorkflowFooterBadge, renderWorkflowActiveWidgetLines } from "../../core/workflow/run-render.js";
 import {

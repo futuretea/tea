@@ -6,7 +6,7 @@ import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js"
 import { expandMountPacks } from "../../core/mounts.js";
 import { discoverUnifiedSessionSkills } from "../../core/native-skills.js";
 import { verifyProjectTrust } from "../../core/trust-ledger.js";
-import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
+import { sanitizeCardText } from "../../core/guard/terminal-sanitize.js";
 import {
   type DiscoveredWorkflow,
   readWorkflowSourceText,

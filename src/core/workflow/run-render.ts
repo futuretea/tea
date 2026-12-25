@@ -1,4 +1,4 @@
-import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
+import { sanitizeCardText } from "../guard/terminal-sanitize.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui/tui-primitives.js";
 import type { WorkflowNodeSnapshot, WorkflowRunSnapshot } from "./run-snapshot.js";
 

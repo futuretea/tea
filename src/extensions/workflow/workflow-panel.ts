@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
-import { sanitizeCardText } from "../../core/tui/tool-codeblock-render.js";
+import { sanitizeCardText } from "../../core/guard/terminal-sanitize.js";
 import {
   type MouseHitBox,
   type TuiMouseEventLike,
@@ -8,11 +8,9 @@ import {
   findMouseHit,
   isLeftClick,
   isPointerHoverOrPress,
-  renderPanelBottomRule,
-  renderPanelDivider,
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import type { DiscoveredWorkflow } from "../../core/workflow/catalog.js";
 import {
   type WorkflowCatalogRow,
@@ -27,6 +25,12 @@ import {
 import { formatWorkflowStatusReport } from "../../core/workflow/run-render.js";
 import type { WorkflowRunSnapshot } from "../../core/workflow/run-snapshot.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
+import {
+  assembleWorkflowPanelFrame,
+  clampWorkflowPanelRow,
+  resolveWorkflowDialogLayout,
+  workflowLiveStateFingerprint,
+} from "./workflow-panel-layout.js";
 
 export type WorkflowPanelAction =
   | { readonly kind: "close" }
@@ -83,36 +87,11 @@ function resolveRunTabAction(data: string, run: WorkflowRunSnapshot): WorkflowPa
   return null;
 }
 
-function snapshotFingerprint(snap: WorkflowRunSnapshot | null): string {
-  if (!snap) return "none";
-  return `${snap.runPath}:${snap.revision}:${snap.status}:${snap.updatedAt}:${snap.pendingDecisions.length}`;
-}
-
-function liveStateFingerprint(
-  activeRun: WorkflowRunSnapshot | null,
-  discoveredRuns: readonly WorkflowRunSnapshot[],
-): string {
-  return `${snapshotFingerprint(activeRun)}|${discoveredRuns.map(snapshotFingerprint).join(",")}`;
-}
 function resolveCatalogShortcutAction(data: string, row: WorkflowCatalogRow | undefined): WorkflowPanelAction | null {
   if (data === "n") return { kind: "new" };
   if (data === "s") return { kind: "save" };
   if (!matchesKey(data, "enter") || !row) return null;
   return row.kind === "workflow" ? { kind: "run", name: row.entry.name } : { kind: "attach", runPath: row.run.runPath };
-}
-
-function resolveWorkflowDialogLayout(rawRows: unknown): {
-  readonly dialogHeight: number;
-  readonly compactChrome: boolean;
-  readonly bodyHeight: number;
-} {
-  const rows = typeof rawRows === "number" && Number.isFinite(rawRows) && rawRows > 0 ? Math.floor(rawRows) : 30;
-  const reservedOuter = rows >= 14 ? 4 : rows >= 10 ? 3 : rows >= 6 ? 2 : 1;
-  const maxPanelRows = Math.max(1, rows - reservedOuter);
-  const dialogHeight = Math.min(Math.max(17, Math.floor(rows * 0.72)), 24, maxPanelRows);
-  const compactChrome = dialogHeight < 10;
-  const bodyHeight = compactChrome ? Math.max(0, dialogHeight - 3) : Math.max(4, dialogHeight - 6);
-  return { dialogHeight, compactChrome, bodyHeight };
 }
 
 export class WorkflowDashboardOverlay {
@@ -163,7 +142,7 @@ export class WorkflowDashboardOverlay {
         ? "run"
         : "catalog");
     this.rows = buildWorkflowCatalogRows(input.catalog, input.discoveredRuns, this.activeRun?.runPath ?? null);
-    this.lastLiveFingerprint = liveStateFingerprint(this.activeRun, input.discoveredRuns);
+    this.lastLiveFingerprint = workflowLiveStateFingerprint(this.activeRun, input.discoveredRuns);
     if (input.signal) {
       if (input.signal.aborted) {
         this.closed = true;
@@ -190,7 +169,7 @@ export class WorkflowDashboardOverlay {
   private refreshLiveState(): void {
     const next = this.input.refreshSnapshot?.();
     if (!next) return;
-    const fp = liveStateFingerprint(next.activeRun, next.discoveredRuns);
+    const fp = workflowLiveStateFingerprint(next.activeRun, next.discoveredRuns);
     if (fp === this.lastLiveFingerprint) return;
     this.lastLiveFingerprint = fp;
     this.runLinesCache = null;
@@ -437,12 +416,6 @@ export class WorkflowDashboardOverlay {
     if (shouldRender && !this.closed) this.tui.requestRender();
   }
 
-  private clampRow(content: string, innerWidth: number): string {
-    const clipped = truncateAnsiToWidth(content, innerWidth);
-    const pad = " ".repeat(Math.max(0, innerWidth - measureVisibleWidth(clipped)));
-    return `${clipped}${pad}`;
-  }
-
   private getRunTabLines(innerWidth: number): string[] {
     const hit = this.runLinesCache;
     if (hit && hit.run === this.activeRun && hit.width === innerWidth && hit.theme === this.theme) {
@@ -515,11 +488,10 @@ export class WorkflowDashboardOverlay {
 
   render(width: number): string[] {
     const innerWidth = Math.max(1, Math.floor(width));
-    const clamp = (line: string) => this.clampRow(line, innerWidth);
+    const clamp = (line: string) => clampWorkflowPanelRow(line, innerWidth);
     const { dialogHeight, compactChrome, bodyHeight } = resolveWorkflowDialogLayout(
       resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows),
     );
-
     const bodyStartRow = compactChrome ? 2 : 3;
     const body = bodyHeight > 0 ? this.renderBodyLines(innerWidth, bodyHeight, bodyStartRow).map(clamp) : [];
     if (bodyHeight === 0) {
@@ -532,40 +504,18 @@ export class WorkflowDashboardOverlay {
       this.tab === "run" && hasRunScroll
         ? `(${this.runScroll + 1}-${Math.min(this.lastRunTotalLines, this.runScroll + bodyHeight)}/${this.lastRunTotalLines})`
         : undefined;
-    const topDivider = renderPanelDivider("Workflows", innerWidth, this.theme);
     this.tabHits = [];
-    const header =
-      dialogHeight > 2
-        ? clamp(
-            renderWorkflowPanelHeader({
-              tab: this.tab,
-              hoveredTab: this.hoveredTab,
-              hasActiveRun: Boolean(this.activeRun),
-              catalogCount: this.rows.length,
-              runScrollTag,
-              width: innerWidth,
-              theme: this.theme,
-              headerRow: 1,
-              onTabHits: (hits) => { this.tabHits = hits; },
-            }),
-          )
-        : "";
-    const footer = clamp(
-      renderWorkflowPanelFooter({
-        tab: this.tab,
-        activeRun: this.activeRun,
-        selectedRow: this.selectedRow(),
-        previewMode: this.previewMode,
-        hasScrollableRun: hasRunScroll,
-        hasScrollablePreview: bodyHeight > 0 && this.lastPreviewMaxScroll > 0,
-        innerWidth,
-        theme: this.theme,
-      }),
-    );
-    if (dialogHeight <= 1) return [footer];
-    if (dialogHeight === 2) return [topDivider, footer];
-    if (compactChrome) return [topDivider, header, ...body, footer];
-    return [topDivider, header, "", ...body, "", footer, renderPanelBottomRule(innerWidth, this.theme)];
+    const header = dialogHeight > 2 ? clamp(renderWorkflowPanelHeader({
+      tab: this.tab, hoveredTab: this.hoveredTab, hasActiveRun: Boolean(this.activeRun),
+      catalogCount: this.rows.length, runScrollTag, width: innerWidth, theme: this.theme,
+      headerRow: 1, onTabHits: (hits) => { this.tabHits = hits; },
+    })) : "";
+    const footer = clamp(renderWorkflowPanelFooter({
+      tab: this.tab, activeRun: this.activeRun, selectedRow: this.selectedRow(),
+      previewMode: this.previewMode, hasScrollableRun: hasRunScroll,
+      hasScrollablePreview: bodyHeight > 0 && this.lastPreviewMaxScroll > 0, innerWidth, theme: this.theme,
+    }));
+    return assembleWorkflowPanelFrame({ dialogHeight, compactChrome, innerWidth, header, body, footer, theme: this.theme });
   }
   forceClose(): void { this.finish({ kind: "close" }); }
 }
