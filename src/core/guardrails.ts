@@ -141,6 +141,33 @@ function parsePositiveEnvMs(raw: string | undefined, fallbackMs: number): number
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackMs;
 }
 
+export function normalizeBashTimeoutSeconds(input: Record<string, unknown>, maxSec: number): boolean {
+  let changed = false;
+  for (const msKey of ["timeout_ms", "timeoutMs"] as const) {
+    if (!(msKey in input)) continue;
+    const rawMs = input[msKey];
+    const parsedMs = typeof rawMs === "number" ? rawMs : typeof rawMs === "string" && /^\d+(?:\.\d+)?$/.test(rawMs.trim()) ? Number(rawMs.trim()) : NaN;
+    if (input.timeout === undefined && Number.isFinite(parsedMs) && parsedMs > 0) {
+      input.timeout = Math.max(1, Math.ceil(parsedMs / 1000));
+      changed = true;
+    }
+    delete input[msKey];
+    changed = true;
+  }
+  // Guard against models passing milliseconds into Pi's seconds-based `timeout` field (e.g., 30000 or 120000).
+  if (
+    typeof input.timeout === "number" &&
+    Number.isFinite(input.timeout) &&
+    input.timeout > maxSec &&
+    input.timeout >= 10_000 &&
+    (input.timeout % 1_000 === 0 || input.timeout >= 30_000)
+  ) {
+    input.timeout = Math.max(1, Math.ceil(input.timeout / 1000));
+    changed = true;
+  }
+  return changed;
+}
+
 export function applyDefaultBashTimeout(
   toolName: string,
   input: Record<string, unknown> | undefined,
@@ -151,6 +178,7 @@ export function applyDefaultBashTimeout(
   const maxMs = Math.max(defaultMs, parsePositiveEnvMs(env.BASH_MAX_TIMEOUT_MS, MAX_BASH_TIMEOUT_MS));
   const defaultSec = Math.min(HARD_MAX_BASH_TIMEOUT_SEC, Math.max(1, Math.ceil(defaultMs / 1000)));
   const maxSec = Math.min(HARD_MAX_BASH_TIMEOUT_SEC, Math.max(defaultSec, Math.ceil(maxMs / 1000)));
+  normalizeBashTimeoutSeconds(input, maxSec);
   if (input.timeout === undefined) {
     input.timeout = defaultSec;
   } else if (typeof input.timeout === "number" && Number.isFinite(input.timeout) && input.timeout > maxSec) {

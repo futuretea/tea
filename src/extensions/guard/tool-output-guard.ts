@@ -10,6 +10,10 @@ import {
 } from "../../core/guard/stream-loop-guard.js";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
+import {
+  applyCustomToolOutputCap,
+  redactStructuredContent,
+} from "../../core/guard/tool-call/structured-redact.js";
 
 export interface OptionalGuardsState {
   readonly readLedger: FileReadLedger;
@@ -149,42 +153,104 @@ function buildRunawayHintText(
   return rawHint;
 }
 
+function transformContentAndStructured(params: {
+  readonly toolName: string;
+  readonly content: ReadonlyArray<TextPartLike>;
+  readonly structuredContent: unknown;
+  readonly hasStructured: boolean;
+  readonly redactEnabled: boolean;
+  readonly outputCapBytes: number;
+}): { modified: boolean; content: ReadonlyArray<TextPartLike>; structuredContent: unknown } {
+  let modified = false;
+  let content = params.content;
+  let structuredContent = params.structuredContent;
+
+  if (params.redactEnabled) {
+    const redacted = redactContentBlocks(content);
+    if (redacted.changed) { content = redacted.next; modified = true; }
+    if (params.hasStructured) {
+      const redactedStructured = redactStructuredContent(structuredContent);
+      if (redactedStructured.changed) { structuredContent = redactedStructured.value; modified = true; }
+    }
+  }
+  if (params.outputCapBytes > 0) {
+    const capped = applyCustomToolOutputCap({
+      toolName: params.toolName,
+      content,
+      structuredContent: params.hasStructured ? structuredContent : undefined,
+      capBytes: params.outputCapBytes,
+    });
+    if (capped.changed) {
+      content = capped.content;
+      if (params.hasStructured) structuredContent = capped.structuredContent;
+      modified = true;
+    }
+  }
+  return { modified, content, structuredContent };
+}
+
+function buildPostToolGuardResult(
+  modified: boolean,
+  content: ReadonlyArray<TextPartLike>,
+  hasStructured: boolean,
+  structuredContent: unknown,
+): { content: TextPartLike[]; structuredContent?: unknown } | undefined {
+  if (!modified) return undefined;
+  return hasStructured
+    ? { content: content as TextPartLike[], structuredContent }
+    : { content: content as TextPartLike[] };
+}
+
+function resolvePostToolFlags(guardrails: GuardrailsConfig, parentToolCallId: string | undefined) {
+  const redactEnabled = guardrails.redactToolOutput === true;
+  const outputCapBytes = typeof guardrails.toolOutputCapBytes === "number" && guardrails.toolOutputCapBytes > 0
+    ? guardrails.toolOutputCapBytes
+    : 0;
+  const runawayEnabled = guardrails.runawayGuard?.enabled === true && !parentToolCallId;
+  const hardLoopEnabled = guardrails.streamLoopGuard !== false && !parentToolCallId;
+  const anyActive = redactEnabled || outputCapBytes > 0 || runawayEnabled || hardLoopEnabled;
+  return { redactEnabled, outputCapBytes, runawayEnabled, hardLoopEnabled, anyActive };
+}
+
 export function applyOptionalPostToolGuards(
-  event: { toolName: string; input?: unknown; isError?: boolean; content?: ReadonlyArray<TextPartLike>; parentToolCallId?: string },
+  event: {
+    toolName: string;
+    input?: unknown;
+    isError?: boolean;
+    content?: ReadonlyArray<TextPartLike>;
+    structuredContent?: unknown;
+    parentToolCallId?: string;
+  },
   guardrails: GuardrailsConfig,
   ctx: ExtensionContext,
   state: OptionalGuardsState,
   canSuggestAdvisor?: () => boolean,
-): { content: TextPartLike[] } | undefined {
+): { content: TextPartLike[]; structuredContent?: unknown } | undefined {
   recordStaleLedgerIfApplicable(event, guardrails, ctx, state);
+  const flags = resolvePostToolFlags(guardrails, event.parentToolCallId);
+  if (!flags.anyActive) return undefined;
 
-  const redactEnabled = guardrails.redactToolOutput === true;
-  const runawayEnabled = guardrails.runawayGuard?.enabled === true && !event.parentToolCallId;
-  const hardLoopEnabled = guardrails.streamLoopGuard !== false && !event.parentToolCallId;
-  if (!redactEnabled && !runawayEnabled && !hardLoopEnabled) return undefined;
+  const hasStructured = event.structuredContent !== undefined;
+  const transformed = transformContentAndStructured({
+    toolName: event.toolName,
+    content: Array.isArray(event.content) ? event.content : [],
+    structuredContent: event.structuredContent,
+    hasStructured,
+    redactEnabled: flags.redactEnabled,
+    outputCapBytes: flags.outputCapBytes,
+  });
+  let { modified, content } = transformed;
+  const { structuredContent } = transformed;
 
-  let modified = false;
-  let content: ReadonlyArray<TextPartLike> = Array.isArray(event.content) ? event.content : [];
-
-  if (redactEnabled) {
-    const redacted = redactContentBlocks(content);
-    if (redacted.changed) {
-      content = redacted.next;
-      modified = true;
-    }
+  if (flags.hardLoopEnabled && checkHardRepeatedToolCall(event, content, ctx, state)) {
+    return buildPostToolGuardResult(modified, content, hasStructured, structuredContent);
   }
-
-  if (hardLoopEnabled && checkHardRepeatedToolCall(event, content, ctx, state)) {
-    return modified ? { content: content as TextPartLike[] } : undefined;
-  }
-
-  if (runawayEnabled) {
+  if (flags.runawayEnabled) {
     const hint = buildRunawayHintText(event, guardrails.runawayGuard!.threshold, state, canSuggestAdvisor);
     if (hint) {
       content = [...content, { type: "text", text: hint }];
       modified = true;
     }
   }
-
-  return modified ? { content: content as TextPartLike[] } : undefined;
+  return buildPostToolGuardResult(modified, content, hasStructured, structuredContent);
 }

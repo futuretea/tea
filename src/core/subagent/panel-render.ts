@@ -98,23 +98,35 @@ function renderTabBar(
   return { line: clamp(`  ${rendered.join("  ")}`, width), tabHits };
 }
 
+function renderRunningRow(
+  r: Extract<SubagentDashboardRunRow, { kind: "running" }>["item"],
+  cursor: string,
+  focused: boolean,
+  width: number,
+  theme: FooterThemeAdapter,
+  nowMs: number,
+): string {
+  const elapsed = formatSubagentDuration(Math.max(0, nowMs - r.startedAt));
+  const idleMs = r.lastActivityAt !== undefined ? Math.max(0, nowMs - r.lastActivityAt) : 0;
+  const idleTag = idleMs >= 30_000 ? `idle ${formatSubagentDuration(idleMs)}` : undefined;
+  const head = ` ${cursor} ${formatStatusInline("running", theme, STATUS_BADGE_WIDTH)} ${theme.bold(theme.fg(focused ? "accent" : "text", `#${r.id}`))} ${theme.fg("muted", `@${r.role}`)}`;
+  const turnTag = r.maxTurns !== undefined ? `t${r.turn}/${r.maxTurns}` : `t${r.turn}`;
+  const tok = sumSubagentUsageTokens(r.usage);
+  const rightParts = [turnTag, `${r.toolCalls}t`, tok > 0 ? formatCompactTokens(tok) : undefined, idleTag, elapsed].filter(Boolean);
+  const right = theme.fg("dim", rightParts.join(" · "));
+  const clippedDetail = r.detail
+    ? r.preview && r.detail === r.preview
+      ? clipRedactedTailPreview(r.preview, 42)
+      : clipRedactedPreview(r.detail, 42)
+    : "";
+  const detail = clippedDetail ? `  ${theme.fg("muted", clippedDetail)}` : "";
+  return clamp(alignRow(`${head}${detail}`, right, width), width);
+}
+
 function renderRunRow(row: SubagentDashboardRunRow, focused: boolean, width: number, theme: FooterThemeAdapter, nowMs: number): string {
   const cursor = focused ? theme.bold(theme.fg("accent", "›")) : " ";
   if (row.kind === "running") {
-    const r = row.item;
-    const elapsed = formatSubagentDuration(Math.max(0, nowMs - r.startedAt));
-    const head = ` ${cursor} ${formatStatusInline("running", theme, STATUS_BADGE_WIDTH)} ${theme.bold(theme.fg(focused ? "accent" : "text", `#${r.id}`))} ${theme.fg("muted", `@${r.role}`)}`;
-    const turnTag = r.maxTurns !== undefined ? `t${r.turn}/${r.maxTurns}` : `t${r.turn}`;
-    const tok = sumSubagentUsageTokens(r.usage);
-    const rightParts = [turnTag, `${r.toolCalls}t`, tok > 0 ? formatCompactTokens(tok) : undefined, elapsed].filter(Boolean);
-    const right = theme.fg("dim", rightParts.join(" · "));
-    const clippedDetail = r.detail
-      ? r.preview && r.detail === r.preview
-        ? clipRedactedTailPreview(r.preview, 42)
-        : clipRedactedPreview(r.detail, 42)
-      : "";
-    const detail = clippedDetail ? `  ${theme.fg("muted", clippedDetail)}` : "";
-    return clamp(alignRow(`${head}${detail}`, right, width), width);
+    return renderRunningRow(row.item, cursor, focused, width, theme, nowMs);
   }
   const h = row.item;
   const tok = sumSubagentUsageTokens(h.usage);

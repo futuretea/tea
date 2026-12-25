@@ -229,6 +229,12 @@ Controls native `web_search` and `web_fetch` tools backed by standalone REST API
     "protectWorkflowState": true,
     "streamLoopGuard": true,
     "announcedNextStepNudge": true,
+    "toolCallRepair": true,
+    "deferredToolAutoActivate": true,
+    "toolOutputCapBytes": 0,
+    "streamInactivityWatchdog": true,
+    "cacheControlFallback": true,
+    "rtkBridge": false,
     "redactToolOutput": false,
     "staleWriteCheck": "off",
     "runawayGuard": { "enabled": false, "threshold": 3 },
@@ -244,8 +250,14 @@ Controls native `web_search` and `web_fetch` tools backed by standalone REST API
 - `secretDrop` (default `true`): blocks writing high-confidence secrets in `write`/`edit` and mutating shell commands.
 - `protectWorkflowState` (defaults to `bundledExtensions.teaWorkflow`): blocks direct writes to `twl.run.v1` `run.json`/`.run.lock` while allowing `tea-workflow` CLI updates.
 - `streamLoopGuard` (default `true`, main session & subagents): aborts degenerate streaming loops (`thinking_delta` verbatim repetition `>= 4,000` chars / `>= 4` copies, `toolcall_delta` argument repetition across `16 KiB`) and stops `20` consecutive identical top-level tool calls (fingerprinting output with `*Ms`/`*At` timing keys stripped so legitimate polling is unaffected).
-- `announcedNextStepNudge` (default `true`, main session): automatically nudges up to `2` times per run when a turn ends with `stopReason: "stop"` and zero tool calls right after announcing a next action (excluding questions, conditional offers, sign-offs, code blocks, and `/plan` review).
-- `redactToolOutput` (default `false`, main session): redacts high-confidence secrets from `tool_result` text blocks.
+- `announcedNextStepNudge` (default `true`, main session): automatically nudges up to `2` times per run when a turn ends with `stopReason: "stop"` and zero tool calls right after announcing a next action (excluding questions, conditional offers, sign-offs, code blocks, `/plan` review, and near-duplicate restated replies).
+- `toolCallRepair` (default `true`, Layer 2–3): deterministically heals recoverable assistant tool-call mismatches in `message_end` strictly within active tools (namespace stripping, aliased names/keys, optional `null`s, stringified scalars/JSON, enum casing, and `bash` `timeout_ms` conversion; skips truncated `stopReason: "length"` messages).
+- `deferredToolAutoActivate` (default `true`, Layer 2–3): when a model directly invokes a registered-but-inactive `deferred` or `codemode` tool (`"Tool <name> not found"`), activates it for subsequent turns and prompts an immediate retry (never activates `hidden` or `direct` `defaultActive: false` tools).
+- `toolOutputCapBytes` (default `0` / disabled, Layer 2–3; valid non-zero range `4096..2097152`): optional safety-net byte ceiling with head+tail spill archiving and completeness-flag flipping for uncapped custom/`codemode` tool outputs.
+- `streamInactivityWatchdog` (default `true`, Layer 2–3): `boolean | { enabled: boolean, idleMs?: number, reasoningIdleMs?: number, keepaliveDeadMs?: number }` — aborts stalled streams with two-tier timeouts (`120s` normal / `480s` reasoning / `60s` post-keepalive dead-socket), pausing during tool execution and blocking UI prompts and re-arming up to `3` times on local event-loop stalls/sleep.
+- `cacheControlFallback` (default `true`, Layer 2–3): remembers `(provider, baseUrl, model)` endpoints that explicitly reject `cache_control` and strips `cache_control` from subsequent outbound payloads.
+- `rtkBridge` (default `false`, opt-in Layer 2–3): transparently rewrites eligible `bash` commands via user-installed `rtk` strictly after all guardrails validate the original command.
+- `redactToolOutput` (default `false`, main session): redacts high-confidence secrets from both `tool_result` text blocks and `structuredContent`.
 - `staleWriteCheck` (default `"off"`, main session): `"off" | "warn" | "block"` — checks file was read and unchanged before `write`/`edit`.
 - `runawayGuard` (default disabled, main session): `boolean | { enabled: boolean, threshold?: number }` — injects a `<tea-runaway-hint>` on repeated identical calls or consecutive failures (`threshold` defaults to `3`, valid range `2`–`10`; values `< 2` are ignored and values `> 10` are clamped to `10`).
 - `protectedPaths`: array of `{ glob: string, reason?: string }` or shorthand glob strings (also allowed in Layer 4 `.tea/config.json`).

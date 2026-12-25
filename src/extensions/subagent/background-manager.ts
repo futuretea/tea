@@ -46,6 +46,7 @@ export interface BackgroundSubagentView {
   readonly model?: string;
   readonly effort?: string;
   readonly startedAt: number;
+  readonly lastActivityAt?: number;
   readonly turn: number;
   readonly maxTurns?: number;
   readonly toolCalls: number;
@@ -65,6 +66,7 @@ interface ActiveBgRun {
   model?: string;
   effort?: string;
   startedAt: number;
+  lastActivityAt: number;
   turn: number;
   maxTurns?: number;
   toolCalls: number;
@@ -338,6 +340,7 @@ export class BackgroundSubagentManager {
       model: r.model,
       effort: r.effort,
       startedAt: r.startedAt,
+      lastActivityAt: r.lastActivityAt,
       turn: r.turn,
       maxTurns: r.maxTurns,
       toolCalls: r.toolCalls,
@@ -361,12 +364,14 @@ export class BackgroundSubagentManager {
     if (Array.isArray(details.steps)) entry.steps = details.steps.map((s) => ({ ...s }));
     entry.preview = details.preview;
     entry.streamLines = Array.isArray(details.streamLines) ? [...details.streamLines] : undefined;
+    entry.lastActivityAt = Date.now();
     this.onChange?.();
   }
 
   private applyDetailUpdate(entry: ActiveBgRun, widgetKey: string, startEpoch: number, ctx: ExtensionContext, detail: string): void {
     if (this.sessionEpoch !== startEpoch || !this.running.has(entry.id)) return;
     entry.detail = detail;
+    entry.lastActivityAt = Date.now();
     this.activeRuns.set(widgetKey, { id: widgetKey, dashboardRunId: entry.id, role: `@${entry.role} [${entry.id}]`, model: entry.model, detail, startedAt: entry.startedAt });
     syncActiveSubagentsWidget(ctx, this.activeRuns);
   }
@@ -407,6 +412,7 @@ export class BackgroundSubagentManager {
     capability: "readonly" | "readonly-shell";
     request: SubagentRequest;
     startedAt: number;
+    lastActivityAt?: number;
     controller: AbortController;
     detail: string;
     turn: number;
@@ -426,7 +432,7 @@ export class BackgroundSubagentManager {
     const widgetKey = `bg:${bgId}`;
     const entry: ActiveBgRun = {
       id: bgId, role, capability: params.capability, prompt: params.request.prompt, model, effort: params.request.thinkingLevel,
-      startedAt: params.startedAt, turn: params.turn, maxTurns: params.maxTurns, toolCalls: params.toolCalls, detail: params.detail,
+      startedAt: params.startedAt, lastActivityAt: params.lastActivityAt ?? params.startedAt, turn: params.turn, maxTurns: params.maxTurns, toolCalls: params.toolCalls, detail: params.detail,
       usage: { ...params.usage }, steps: params.steps.map((s) => ({ ...s })), controller: params.controller,
       ...(params.preview ? { preview: params.preview } : {}),
       ...(params.streamLines ? { streamLines: [...params.streamLines] } : {}),
@@ -479,7 +485,7 @@ export class BackgroundSubagentManager {
 
   adoptPromoted(args: {
     runPromise: Promise<SubagentResult>; controller: AbortController;
-    snapshot: { readonly turn: number; readonly maxTurns?: number; readonly toolCalls: number; readonly detail: string; readonly usage: SubagentUsageTotals; readonly steps: SubagentStepRecord[]; readonly preview?: string; readonly streamLines?: string[]; readonly liveController?: SubagentLiveController | null };
+    snapshot: { readonly turn: number; readonly maxTurns?: number; readonly toolCalls: number; readonly detail: string; readonly usage: SubagentUsageTotals; readonly steps: SubagentStepRecord[]; readonly preview?: string; readonly streamLines?: string[]; readonly lastActivityAt?: number; readonly liveController?: SubagentLiveController | null };
     request: SubagentRequest; skipped: Array<{ name: string; reason: string }>;
     resumedId?: string; startedAt: number; ctx: ExtensionContext; pi: ExtensionAPI; historyStore: SubagentRunHistoryStore;
   }): PromotedRunAdoptionResult | { readonly ok: false } {

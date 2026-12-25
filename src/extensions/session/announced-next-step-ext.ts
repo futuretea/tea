@@ -5,9 +5,24 @@ import {
   ANNOUNCED_NEXT_STEP_MESSAGE_TYPE,
   ANNOUNCED_NEXT_STEP_NUDGE,
   MAX_ANNOUNCED_CONTINUES,
+  extractAssistantVisibleText,
   isAnnouncedNextStepStop,
 } from "../../core/guard/announced-next-step.js";
+import { isNearDuplicateReply } from "../../core/guard/stream/duplicate-reply.js";
 import { readSessionPlanState } from "../plan/plan-state.js";
+
+function isEligibleForAnnouncedNudge(
+  event: AgentBeforeSettleEvent | undefined,
+  ctx: ExtensionContext,
+  continuesUsed: number,
+): event is AgentBeforeSettleEvent {
+  if (ctx.signal?.aborted || !event || event.outcome !== "completed" || event.continue === true) return false;
+  if (continuesUsed >= MAX_ANNOUNCED_CONTINUES) return false;
+  if (Array.isArray(event.entries) && event.entries.length > 0) return false;
+  const pending = event.context?.pendingMessages;
+  if (Array.isArray(pending) && pending.length > 0) return false;
+  return Array.isArray(event.context?.contextMessages);
+}
 
 /**
  * Catches assistant turns that announce a next tool step and prematurely stop with
@@ -19,8 +34,10 @@ export function registerAnnouncedNextStepExtension(
   env: NodeJS.ProcessEnv = process.env,
 ): void {
   let continuesUsed = 0;
+  let lastNudgedReplyText: string | undefined;
   const reset = (): void => {
     continuesUsed = 0;
+    lastNudgedReplyText = undefined;
   };
 
   pi.on("session_start", reset);
@@ -29,23 +46,7 @@ export function registerAnnouncedNextStepExtension(
   pi.on("before_agent_start", reset);
 
   pi.on("agent_before_settle", (event: AgentBeforeSettleEvent, ctx: ExtensionContext) => {
-    // Never override an earlier boundary handler (e.g., guard-gate-ext `tea-gate-blocked` or
-    // `tea-gate-remediation`), pending messages, aborts, or per-run continue cap.
-    const entries = Array.isArray(event?.entries) ? event.entries : [];
-    const pendingMessages = event?.context?.pendingMessages;
-    const contextMessages = event?.context?.contextMessages;
-    if (
-      ctx.signal?.aborted ||
-      !event ||
-      event.outcome !== "completed" ||
-      event.continue === true ||
-      entries.length > 0 ||
-      (Array.isArray(pendingMessages) && pendingMessages.length > 0) ||
-      !Array.isArray(contextMessages) ||
-      continuesUsed >= MAX_ANNOUNCED_CONTINUES
-    ) {
-      return undefined;
-    }
+    if (!isEligibleForAnnouncedNudge(event, ctx, continuesUsed)) return undefined;
 
     const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
     if (effective.guardrails.announcedNextStepNudge === false) return undefined;
@@ -54,13 +55,19 @@ export function registerAnnouncedNextStepExtension(
     }
 
     // Inspect strictly the final context message (never walk backwards past trailing entries).
-    const finalMessage = contextMessages.at(-1);
+    const finalMessage = event.context!.contextMessages!.at(-1);
     if (!isAnnouncedNextStepStop(finalMessage)) return undefined;
 
+    const currentText = extractAssistantVisibleText(finalMessage);
+    if (continuesUsed > 0 && isNearDuplicateReply(lastNudgedReplyText, currentText)) {
+      return undefined;
+    }
+
     continuesUsed += 1;
+    lastNudgedReplyText = currentText;
     return {
       entries: [
-        ...entries,
+        ...(Array.isArray(event.entries) ? event.entries : []),
         {
           type: "custom_message" as const,
           customType: ANNOUNCED_NEXT_STEP_MESSAGE_TYPE,

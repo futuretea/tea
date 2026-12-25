@@ -13,6 +13,8 @@ import { registerClearExtension } from "./clear-ext.js";
 import { registerCompactToolsExtension } from "./compact-tools-ext.js";
 import { registerEffortExtension } from "./effort-ext.js";
 import { registerGuardGateExtension } from "./guard-gate-ext.js";
+import { registerToolCallHealExtension } from "./guard/tool-call-heal-ext.js";
+import { registerStreamResilienceExtension } from "./guard/stream-resilience-ext.js";
 import { registerMountsExtension } from "./mounts-ext.js";
 import { registerPlanExtension } from "./plan/index.js";
 import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
@@ -37,6 +39,8 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   const interactionBridge = registerInteractionBridgeExtension(pi);
   registerRouterExtension(pi, env);
   const { canSuggestAdvisor } = registerAdvisorExtension(pi, env);
+  registerToolCallHealExtension(pi, env);
+  registerStreamResilienceExtension(pi, env);
   const { markWorkspaceMutated } = registerGuardGateExtension(pi, env, { canSuggestAdvisor, interactionBridge });
   registerWebToolsExtension(pi, env);
   registerPlanExtension(pi, env, { interactionBridge });

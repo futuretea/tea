@@ -22,6 +22,7 @@ export interface DashboardRunningItem {
   readonly model?: string;
   readonly effort?: string;
   readonly startedAt: number;
+  readonly lastActivityAt?: number;
   readonly turn: number;
   readonly maxTurns?: number;
   readonly toolCalls: number;

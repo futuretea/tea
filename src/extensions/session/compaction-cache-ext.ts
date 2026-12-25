@@ -7,24 +7,13 @@ import {
   type SessionEntry,
   buildSessionProjection,
   calculateContextTokens,
-  compact,
   sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
+import { extractBranchActiveWorkSnapshot } from "../../core/config/compaction/active-work.js";
 import {
-  applyActiveWorkAnchor,
-  extractBranchActiveWorkSnapshot,
-  mergePriorHookCompactionFileOps,
-} from "../../core/config/compaction/active-work.js";
-import {
-  applyCompactionArchiveBlock,
-  parseArchiveRefs,
-  stripArchiveBlocks,
-  writeCompactionArchive,
-} from "../../core/config/compaction/archive.js";
-import {
-  buildIdentifierChecklistPrompt,
-  extractIdentifiersFromCompactionInput,
-} from "../../core/config/compaction/identifiers.js";
+  COMPACTION_RESUME_HINT_MESSAGE_TYPE,
+  buildPostCompactionResumeHint,
+} from "../../core/config/compaction/constraints.js";
 import {
   type CompactionThrashState,
   createIdleCompactionThrashState,
@@ -40,21 +29,17 @@ import {
   readLatestCompactionWatermark,
 } from "../../core/config/compaction/tool-output-clearing.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import {
-  isTeaVirtualRouteModel,
-  isVirtualModelLike,
-  unwrapVirtualRouteTarget,
-} from "../../core/config/routing/config.js";
+import { isVirtualModelLike } from "../../core/config/routing/config.js";
 import { type RouteBranchEntryLike, readLatestRouteBranchState } from "../../core/config/routing/engine.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import type { CompactionCacheConfig, TeaEffectiveConfig } from "../../core/config-schema.js";
-import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
-import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { getSessionBranchEntries } from "./branch-state.js";
+import { type CompactionBeforeEventLike, runAnchoredCompaction } from "./compaction-anchored.js";
 
 interface CompactionCacheRuntime {
   activeWatermark?: string;
   thrashState: CompactionThrashState;
+  pendingResumeHint?: string;
 }
 
 interface EffectivePhysicalModel {
@@ -68,17 +53,11 @@ interface MessageModelHint {
   readonly model?: unknown;
 }
 
-function readEffectiveConfig(
-  ctx: ExtensionContext,
-  env: NodeJS.ProcessEnv,
-): TeaEffectiveConfig {
+function readEffectiveConfig(ctx: ExtensionContext, env: NodeJS.ProcessEnv): TeaEffectiveConfig {
   return resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env).effective;
 }
 
-function readCompactionCacheConfig(
-  ctx: ExtensionContext,
-  env: NodeJS.ProcessEnv,
-): CompactionCacheConfig {
+function readCompactionCacheConfig(ctx: ExtensionContext, env: NodeJS.ProcessEnv): CompactionCacheConfig {
   return readEffectiveConfig(ctx, env).compactionCache;
 }
 
@@ -154,10 +133,7 @@ function pickNonNegative(primary: unknown, secondary: unknown, fallback: number)
   return fallback;
 }
 
-function resolvePiCompactionSettings(
-  pi: ExtensionAPI,
-  model: EffectivePhysicalModel,
-): CompactionSettings {
+function resolvePiCompactionSettings(pi: ExtensionAPI, model: EffectivePhysicalModel): CompactionSettings {
   try {
     const raw = typeof pi.getSettings === "function" ? pi.getSettings().compaction : undefined;
     if (!raw || typeof raw !== "object") return { ...DEFAULT_COMPACTION_SETTINGS };
@@ -190,9 +166,7 @@ function extractKeptMessagesRaw(
     if (!entry || typeof entry !== "object") continue;
     const typed = entry as SessionEntry;
     if (typed.type === "compaction" || (compactionEntryId && typed.id === compactionEntryId)) continue;
-    for (const msg of sessionEntryToContextMessages(typed)) {
-      messages.push(msg);
-    }
+    for (const msg of sessionEntryToContextMessages(typed)) messages.push(msg);
   }
   return messages;
 }
@@ -246,6 +220,10 @@ function handleTurnEnd(
   ctx: ExtensionContext,
 ): void {
   const msg = (event as { message?: { role?: unknown; stopReason?: unknown; usage?: unknown; provider?: unknown; model?: unknown } } | undefined)?.message;
+  if (msg?.role === "assistant") {
+    // One-shot post-compaction resume hint expires as soon as any assistant turn responds.
+    runtime.pendingResumeHint = undefined;
+  }
   if (!msg || msg.role !== "assistant" || msg.stopReason === "aborted" || msg.stopReason === "error" || !msg.usage) {
     return;
   }
@@ -260,203 +238,6 @@ function handleTurnEnd(
   });
 }
 
-type CompactPreparationParam = Parameters<typeof compact>[0];
-type CompactModelParam = Parameters<typeof compact>[1];
-type CompactThinkingParam = Parameters<typeof compact>[6];
-type CompactStreamFnParam = Parameters<typeof compact>[7];
-type CompactRetryParam = Parameters<typeof compact>[9];
-
-interface CompactionBeforeEventLike {
-  readonly reason?: "manual" | "threshold" | "overflow";
-  readonly preparation?: CompactPreparationParam;
-  readonly branchEntries?: readonly unknown[];
-  readonly customInstructions?: string;
-  readonly signal?: AbortSignal;
-}
-
-function resolveCompactionRetryPolicy(pi: ExtensionAPI): CompactRetryParam {
-  try {
-    const raw = typeof pi.getSettings === "function" ? pi.getSettings().retry : undefined;
-    return raw && typeof raw === "object" ? (raw as CompactRetryParam) : undefined;
-  } catch (err) {
-    void err;
-    return undefined;
-  }
-}
-
-function resolveSummarizationTarget(
-  ctx: ExtensionContext,
-  pi: ExtensionAPI,
-  effective: TeaEffectiveConfig,
-): { model: CompactModelParam; thinkingLevel: CompactThinkingParam } | undefined {
-  const active = ctx.model;
-  const registry = ctx.modelRegistry;
-  if (!active || !registry || typeof registry.streamSimple !== "function") return undefined;
-
-  if (isTeaVirtualRouteModel(active)) {
-    if (typeof registry.getAll !== "function" || typeof registry.hasConfiguredAuth !== "function") {
-      return undefined;
-    }
-    const unwrapped = unwrapVirtualRouteTarget({
-      sessionModel: active,
-      routes: effective.routing.routes,
-      consumerTier: "economy",
-      registry: {
-        getAll: () => registry.getAll(),
-        hasConfiguredAuth: (m) => registry.hasConfiguredAuth(m),
-      },
-    });
-    if (!unwrapped.ok) return undefined;
-    return {
-      model: unwrapped.model as CompactModelParam,
-      thinkingLevel: unwrapped.thinkingLevel as CompactThinkingParam,
-    };
-  }
-
-  if (isVirtualModelLike(active)) return undefined;
-  const thinkingLevel = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined;
-  return {
-    model: active as CompactModelParam,
-    thinkingLevel: thinkingLevel as CompactThinkingParam,
-  };
-}
-
-function combineCompactionInstructions(
-  baseInstructions: string | undefined,
-  checklistPrompt: string,
-): string | undefined {
-  const base = baseInstructions?.trim() ?? "";
-  if (!base && !checklistPrompt) return undefined;
-  if (!base) return checklistPrompt;
-  if (!checklistPrompt) return base;
-  return `${base}\n\n${checklistPrompt}`;
-}
-
-function formatSafeCompactionError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  const redacted = redactHighConfidenceSecrets(raw).text;
-  const cleaned = sanitizeTerminalInlineText(redacted).replace(/\s+/gu, " ").trim();
-  const cps = Array.from(cleaned);
-  return cps.length > 240 ? `${cps.slice(0, 239).join("")}…` : cleaned || "Unknown error";
-}
-
-function resolveCompactionSessionId(ctx: ExtensionContext): string {
-  const id = typeof ctx.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : "";
-  return typeof id === "string" && id.trim() ? id.trim() : "unknown";
-}
-
-function finalizeAnchoredSummary(args: {
-  summary: string;
-  cfg: CompactionCacheConfig;
-  prep: CompactPreparationParam;
-  snapshot: ReturnType<typeof extractBranchActiveWorkSnapshot> | undefined;
-  identifiers: ReturnType<typeof extractIdentifiersFromCompactionInput>;
-  teaHome: string;
-  sessionId: string;
-}): string {
-  // Always strip LLM-echoed `<compaction_archives>` before anchoring so spoofed paths never survive.
-  const cleanedSummary = stripArchiveBlocks(args.summary);
-  const anchored = args.cfg.preserveActiveWork && args.snapshot
-    ? applyActiveWorkAnchor(cleanedSummary, { snapshot: args.snapshot, identifiers: args.identifiers })
-    : cleanedSummary;
-  if (!args.cfg.archiveTranscript) return anchored;
-  const priorRefs = parseArchiveRefs(args.prep.previousSummary ?? "", args.teaHome);
-  const archive = writeCompactionArchive({
-    teaHome: args.teaHome,
-    sessionId: args.sessionId,
-    messages: [...(args.prep.messagesToSummarize ?? []), ...(args.prep.turnPrefixMessages ?? [])],
-    previous: priorRefs,
-  });
-  const allRefs = archive
-    ? [...priorRefs, { path: archive.path, messageCount: archive.messageCount }]
-    : priorRefs;
-  return allRefs.length > 0 ? applyCompactionArchiveBlock(anchored, allRefs) : anchored;
-}
-
-function prepareAnchoredInputs(
-  cfg: CompactionCacheConfig,
-  prep: CompactPreparationParam,
-  branchEntries: readonly unknown[],
-  baseCustomInstructions: string | undefined,
-) {
-  if (!cfg.preserveActiveWork) {
-    return {
-      snapshot: undefined,
-      identifiers: [] as ReturnType<typeof extractIdentifiersFromCompactionInput>,
-      augmentedInstructions: combineCompactionInstructions(baseCustomInstructions, ""),
-    };
-  }
-  const snapshot = extractBranchActiveWorkSnapshot(branchEntries, prep.previousSummary);
-  const identifiers = extractIdentifiersFromCompactionInput({
-    messagesToSummarize: prep.messagesToSummarize ?? [],
-    turnPrefixMessages: prep.turnPrefixMessages ?? [],
-    previousSummary: prep.previousSummary,
-    priorHardFacts: snapshot.priorHardFacts,
-  });
-  const checklist = buildIdentifierChecklistPrompt(identifiers);
-  return {
-    snapshot,
-    identifiers,
-    augmentedInstructions: combineCompactionInstructions(baseCustomInstructions, checklist),
-  };
-}
-
-async function runAnchoredCompaction(
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-  env: NodeJS.ProcessEnv,
-  effective: TeaEffectiveConfig,
-  typed: CompactionBeforeEventLike,
-  branchEntries: readonly unknown[],
-): Promise<{ compaction: CompactionResult } | { cancel: true } | undefined> {
-  if (typed.signal?.aborted) return { cancel: true };
-  const prep = typed.preparation;
-  const msgCount = (prep?.messagesToSummarize?.length ?? 0) + (prep?.turnPrefixMessages?.length ?? 0);
-  if (!prep || msgCount === 0) return undefined;
-
-  const target = resolveSummarizationTarget(ctx, pi, effective);
-  if (!target) return undefined;
-
-  const cfg = effective.compactionCache;
-  const { snapshot, identifiers, augmentedInstructions } = prepareAnchoredInputs(cfg, prep, branchEntries, typed.customInstructions);
-  const registry = ctx.modelRegistry;
-  const streamFn: CompactStreamFnParam = (model, context, options) => registry.streamSimple(model, context, options);
-  const mergedPrep = { ...prep, fileOps: mergePriorHookCompactionFileOps(prep.fileOps, branchEntries) };
-
-  try {
-    const result = await compact(
-      mergedPrep,
-      target.model,
-      undefined,
-      undefined,
-      augmentedInstructions,
-      typed.signal,
-      target.thinkingLevel,
-      streamFn,
-      undefined,
-      resolveCompactionRetryPolicy(pi),
-    );
-    if (typed.signal?.aborted) return { cancel: true };
-    const summary = finalizeAnchoredSummary({
-      summary: result.summary,
-      cfg,
-      prep,
-      snapshot,
-      identifiers,
-      teaHome: resolveTeaHome(env),
-      sessionId: resolveCompactionSessionId(ctx),
-    });
-    return { compaction: { ...result, summary } };
-  } catch (err) {
-    // Never rethrow after compact() ran: Pi's ExtensionRunner catches errors and falls through to
-    // _runDefaultCompaction(), which would issue a duplicate LLM call and retry loop.
-    if (!typed.signal?.aborted && ctx.hasUI) {
-      ctx.ui.notify(`Compaction failed: ${formatSafeCompactionError(err)}`, "error");
-    }
-    return { cancel: true };
-  }
-}
-
 async function handleBeforeCompact(
   runtime: CompactionCacheRuntime,
   pi: ExtensionAPI,
@@ -464,9 +245,12 @@ async function handleBeforeCompact(
   event: unknown,
   ctx: ExtensionContext,
 ): Promise<{ cancel: true } | { compaction: CompactionResult } | undefined> {
+  const typed = event as CompactionBeforeEventLike | undefined;
+  // PM-469: user aborts MUST cancel immediately before advancing/tripping anti-thrash state.
+  if (typed?.signal?.aborted) return { cancel: true };
+
   const effective = readEffectiveConfig(ctx, env);
   const cfg = effective.compactionCache;
-  const typed = event as CompactionBeforeEventLike | undefined;
   const branchEntries = Array.isArray(typed?.branchEntries) ? typed.branchEntries : getSessionBranchEntries(ctx);
 
   if (cfg.antiThrash && typed?.reason) {
@@ -506,11 +290,7 @@ function updateWatermarkAfterCompact(
     runtime.activeWatermark = readLatestCompactionWatermark(branchEntries);
     return;
   }
-  const keptMessages = extractKeptCompactionMessages(
-    branchEntries,
-    compactionEntry.firstKeptEntryId,
-    compactionEntry.id,
-  );
+  const keptMessages = extractKeptCompactionMessages(branchEntries, compactionEntry.firstKeptEntryId, compactionEntry.id);
   const prevWatermark = runtime.activeWatermark ?? readLatestCompactionWatermark(branchEntries);
   const alreadyCleared = applyMonotonicToolOutputClearing(keptMessages, prevWatermark).messages;
   const plan = planMonotonicToolOutputClearing(alreadyCleared, physical.contextWindow);
@@ -550,6 +330,10 @@ function handleSessionCompact(
       })
     : createIdleCompactionThrashState();
 
+  runtime.pendingResumeHint = cfg.preserveActiveWork
+    ? buildPostCompactionResumeHint(extractBranchActiveWorkSnapshot(branchEntries))
+    : undefined;
+
   if (!cfg.toolOutputClearing) {
     runtime.activeWatermark = undefined;
     return;
@@ -557,11 +341,17 @@ function handleSessionCompact(
   updateWatermarkAfterCompact(runtime, pi, ctx, branchEntries, physical, typed?.compactionEntry);
 }
 
+function shouldAttachResumeHint(messages: readonly unknown[]): boolean {
+  const last = messages.at(-1) as { role?: unknown; content?: unknown } | undefined;
+  if (!last || last.role === "assistant") return false;
+  return true;
+}
+
 /**
  * Compaction cache & anti-amnesia optimizations layered over Pi's native compaction lifecycle:
  * 1. Monotonic watermark clearing of older kept tool outputs on compaction boundaries.
  * 2. Convergence circuit breaker + hysteresis re-arm for repeated threshold auto-compactions.
- * 3. Deterministic `<identifiers>` preservation & bounded `## Active Work` anchor injection.
+ * 3. Deterministic `<identifiers>`, `## Constraints`, `## Active Work`, progressive retry, and one-shot resume hint.
  */
 export function registerCompactionCacheExtension(
   pi: ExtensionAPI,
@@ -570,11 +360,13 @@ export function registerCompactionCacheExtension(
   const runtime: CompactionCacheRuntime = {
     activeWatermark: undefined,
     thrashState: createIdleCompactionThrashState(),
+    pendingResumeHint: undefined,
   };
 
   const resyncFromBranch = (ctx: ExtensionContext): void => {
     runtime.activeWatermark = readLatestCompactionWatermark(getSessionBranchEntries(ctx));
     runtime.thrashState = createIdleCompactionThrashState();
+    runtime.pendingResumeHint = undefined;
   };
 
   pi.on("session_start", (_event, ctx) => resyncFromBranch(ctx));
@@ -582,13 +374,38 @@ export function registerCompactionCacheExtension(
   pi.on("session_shutdown", () => {
     runtime.activeWatermark = undefined;
     runtime.thrashState = createIdleCompactionThrashState();
+    runtime.pendingResumeHint = undefined;
   });
   pi.on("turn_end", (event, ctx) => handleTurnEnd(runtime, pi, env, event, ctx));
   pi.on("session_before_compact", (event, ctx) => handleBeforeCompact(runtime, pi, env, event, ctx));
   pi.on("session_compact", (event, ctx) => handleSessionCompact(runtime, pi, env, event, ctx));
   pi.on("context", (event, ctx) => {
-    if (!runtime.activeWatermark || !readCompactionCacheConfig(ctx, env).toolOutputClearing) return undefined;
-    const { messages, clearedCount } = applyMonotonicToolOutputClearing(event.messages, runtime.activeWatermark);
-    return clearedCount > 0 ? { messages } : undefined;
+    const cfg = readCompactionCacheConfig(ctx, env);
+    let nextMessages: unknown[] = event.messages;
+    let changed = false;
+
+    if (runtime.activeWatermark && cfg.toolOutputClearing) {
+      const cleared = applyMonotonicToolOutputClearing(nextMessages, runtime.activeWatermark);
+      if (cleared.clearedCount > 0) {
+        nextMessages = cleared.messages;
+        changed = true;
+      }
+    }
+
+    if (runtime.pendingResumeHint && cfg.preserveActiveWork && shouldAttachResumeHint(nextMessages)) {
+      nextMessages = [
+        ...nextMessages,
+        {
+          role: "custom",
+          customType: COMPACTION_RESUME_HINT_MESSAGE_TYPE,
+          content: runtime.pendingResumeHint,
+          display: false,
+          timestamp: Date.now(),
+        },
+      ];
+      changed = true;
+    }
+
+    return changed ? { messages: nextMessages as typeof event.messages } : undefined;
   });
 }

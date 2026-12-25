@@ -220,16 +220,60 @@ function mergeProtectedPathsList(effective: TeaEffectiveConfig, rawPaths: unknow
   effective.guardrails.protectedPaths = list;
 }
 
+function clampWatchdogMs(raw: unknown, fallback: number | undefined): number | undefined {
+  const n = parsePositiveInt(raw, 5_000);
+  return n !== undefined ? Math.min(3_600_000, n) : fallback;
+}
+
+function parseStreamInactivityWatchdog(
+  current: TeaEffectiveConfig["guardrails"]["streamInactivityWatchdog"],
+  raw: unknown,
+): TeaEffectiveConfig["guardrails"]["streamInactivityWatchdog"] | undefined {
+  if (typeof raw === "boolean") return raw;
+  if (!isRecord(raw)) return undefined;
+  const prevObj = isRecord(current) ? current : undefined;
+  const enabled = typeof raw.enabled === "boolean" ? raw.enabled : (prevObj ? prevObj.enabled !== false : current !== false);
+  const idleMs = clampWatchdogMs(raw.idleMs, typeof prevObj?.idleMs === "number" ? prevObj.idleMs : undefined);
+  const reasoningIdleMs = clampWatchdogMs(raw.reasoningIdleMs, typeof prevObj?.reasoningIdleMs === "number" ? prevObj.reasoningIdleMs : undefined);
+  const keepaliveDeadMs = clampWatchdogMs(raw.keepaliveDeadMs, typeof prevObj?.keepaliveDeadMs === "number" ? prevObj.keepaliveDeadMs : undefined);
+  return {
+    enabled,
+    ...(idleMs !== undefined ? { idleMs } : {}),
+    ...(reasoningIdleMs !== undefined ? { reasoningIdleMs } : {}),
+    ...(keepaliveDeadMs !== undefined ? { keepaliveDeadMs } : {}),
+  };
+}
+
+const GUARDRAIL_BOOL_KEYS = [
+  "gitWriteAuth",
+  "secretDrop",
+  "protectWorkflowState",
+  "streamLoopGuard",
+  "announcedNextStepNudge",
+  "toolCallRepair",
+  "deferredToolAutoActivate",
+  "cacheControlFallback",
+  "rtkBridge",
+  "redactToolOutput",
+] as const;
+
+function parseToolOutputCapBytes(raw: unknown): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+  const floored = Math.floor(raw);
+  return floored <= 0 ? 0 : Math.min(2_097_152, Math.max(4_096, floored));
+}
+
 function mergeGuardrails(effective: TeaEffectiveConfig, raw: unknown, layer: "shared" | "local"): void {
   if (!isRecord(raw)) return;
   if (typeof raw.readonly === "boolean") effective.guardrails.readonly = raw.readonly;
   else if (typeof raw.planReadonly === "boolean") effective.guardrails.readonly = raw.planReadonly;
-  if (typeof raw.gitWriteAuth === "boolean") effective.guardrails.gitWriteAuth = raw.gitWriteAuth;
-  if (typeof raw.secretDrop === "boolean") effective.guardrails.secretDrop = raw.secretDrop;
-  if (typeof raw.protectWorkflowState === "boolean") effective.guardrails.protectWorkflowState = raw.protectWorkflowState;
-  if (typeof raw.streamLoopGuard === "boolean") effective.guardrails.streamLoopGuard = raw.streamLoopGuard;
-  if (typeof raw.announcedNextStepNudge === "boolean") effective.guardrails.announcedNextStepNudge = raw.announcedNextStepNudge;
-  if (typeof raw.redactToolOutput === "boolean") effective.guardrails.redactToolOutput = raw.redactToolOutput;
+  for (const key of GUARDRAIL_BOOL_KEYS) {
+    if (typeof raw[key] === "boolean") effective.guardrails[key] = raw[key];
+  }
+  const capBytes = parseToolOutputCapBytes(raw.toolOutputCapBytes);
+  if (capBytes !== undefined) effective.guardrails.toolOutputCapBytes = capBytes;
+  const watchdog = parseStreamInactivityWatchdog(effective.guardrails.streamInactivityWatchdog, raw.streamInactivityWatchdog);
+  if (watchdog !== undefined) effective.guardrails.streamInactivityWatchdog = watchdog;
   if (raw.staleWriteCheck === "off" || raw.staleWriteCheck === "warn" || raw.staleWriteCheck === "block") {
     effective.guardrails.staleWriteCheck = raw.staleWriteCheck;
   }
@@ -463,7 +507,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     web: createDefaultWebConfig(),
     advisor: createDefaultAdvisorConfig(),
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET }, useUserAgents: true },
-    guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, streamLoopGuard: true, announcedNextStepNudge: true, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [] },
+    guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, streamLoopGuard: true, announcedNextStepNudge: true, toolCallRepair: true, deferredToolAutoActivate: true, toolOutputCapBytes: 0, streamInactivityWatchdog: true, cacheControlFallback: true, rtkBridge: false, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [] },
     subagents: { defaultCapability: "readonly", profiles: {} },
     gates: [{ ...DEFAULT_TEA_GUARD_GATE, command: [...DEFAULT_TEA_GUARD_GATE.command], triggers: [...DEFAULT_TEA_GUARD_GATE.triggers] }],
   };

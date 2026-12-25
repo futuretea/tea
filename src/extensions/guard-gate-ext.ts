@@ -7,6 +7,7 @@ import {
   createTempRedirMatcher,
 } from "../core/guard/plan-guard.js";
 import { isWatchdogDeltaEvent } from "../core/guard/stream-loop-guard.js";
+import { RtkCommandBridge } from "../core/guard/stream/rtk-bridge.js";
 import { sanitizeOutboundContextEvent } from "../core/guard/context/message-sanitizer.js";
 import { sanitizeTerminalMultilineText } from "../core/guard/terminal-sanitize.js";
 import {
@@ -64,6 +65,7 @@ interface GuardGateRuntimeState {
   readonly blockedToolCallIds: Set<string>;
   readonly bypassManager: GateBypassManager;
   readonly optionalGuards: OptionalGuardsState;
+  readonly rtkBridge: RtkCommandBridge;
 }
 
 function recordWorkspaceMutation(state: GuardGateRuntimeState): void {
@@ -163,6 +165,20 @@ function lookupGuardToolAnnotations(
   return lookupToolAnnotations(pi, toolName);
 }
 
+async function maybeRewriteBashWithRtk(
+  enabled: boolean | undefined,
+  toolName: string,
+  input: Record<string, unknown>,
+  bridge: RtkCommandBridge,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  if (enabled !== true || toolName !== "bash" || typeof input.command !== "string") return;
+  // Never wrap mutating commands with `rtk` so `tool_result` workspace mutation tracking stays accurate.
+  if (isShellMutatingCommand(input.command)) return;
+  const rewritten = await bridge.maybeRewrite(input.command, env);
+  if (rewritten) input.command = rewritten;
+}
+
 async function handleGuardToolCall(
   pi: ExtensionAPI,
   event: { toolCallId?: string; toolName: string; input?: unknown },
@@ -233,6 +249,7 @@ async function handleGuardToolCall(
     syncGuardTokenStatus(ctx, state);
   }
   applyDefaultBashTimeout(event.toolName, event.input as Record<string, unknown> | undefined, env);
+  await maybeRewriteBashWithRtk(effective.guardrails.rtkBridge, event.toolName, input, state.rtkBridge, env);
   return undefined;
 }
 
@@ -386,6 +403,7 @@ function registerGuardSessionLifecycle(
     resetRunTracking(state);
     resetSessionAuthState(state);
     state.optionalGuards.readLedger.clear();
+    state.rtkBridge.reset();
     resetRunLoopGuards(state.optionalGuards);
     syncReadonlyUiStatus(ctx, isEffectiveReadonlyActive(state.readonlyModeEnabled, ctx.cwd, env));
     syncGuardTokenStatus(ctx, state);
@@ -409,6 +427,7 @@ function registerGuardSessionLifecycle(
     resetRunTracking(state);
     resetSessionAuthState(state);
     state.optionalGuards.readLedger.clear();
+    state.rtkBridge.reset();
     resetRunLoopGuards(state.optionalGuards);
     syncGuardTokenStatus(ctx, state);
   });
@@ -468,6 +487,7 @@ export function registerGuardGateExtension(
     blockedToolCallIds: new Set<string>(),
     bypassManager: new GateBypassManager(),
     optionalGuards: createOptionalGuardsState(),
+    rtkBridge: new RtkCommandBridge(),
   };
 
   registerGuardSessionLifecycle(pi, state, env);

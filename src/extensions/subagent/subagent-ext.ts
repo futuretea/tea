@@ -141,6 +141,7 @@ function registerSingleSubagentTool(
   pi: ExtensionAPI, env: NodeJS.ProcessEnv, activeRuns: Map<string, ActiveSubagentWidgetEntry>,
   foregroundTracker: ForegroundSubagentTracker, historyStore: SubagentRunHistoryStore,
   blink: SubagentBlinkController, runtimeCache: SessionModelRuntimeCache, bgManager: BackgroundSubagentManager,
+  consumePreQueuedSteer: (ctx: ExtensionContext) => boolean,
 ): void {
   pi.registerTool({
     name: "subagent",
@@ -169,6 +170,7 @@ function registerSingleSubagentTool(
         task: params, mode: "configured", toolLabel: "subagent", runKey: `sub:${toolCallId}`,
         activeRuns, foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache, bgManager,
         onResumed: (runId) => bgManager.markConsumedByRunId(runId),
+        consumePreQueuedSteer,
       });
       if (outcome.promoted) {
         return {
@@ -225,15 +227,26 @@ function safeHasPendingMessages(ctx: ExtensionContext): boolean | undefined {
 function registerSteerPromotionHook(
   pi: ExtensionAPI,
   foregroundTracker: ForegroundSubagentTracker,
-): { clearPendingTimer: () => void; disposeEventListener: () => void } {
+): {
+  clearPendingTimer: () => void;
+  consumePreQueuedSteer: (ctx: ExtensionContext) => boolean;
+  disposeEventListener: () => void;
+} {
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let lastSteerCtx: ExtensionContext | null = null;
+  let preQueuedSteerEpoch = -1;
   const clearPendingTimer = (): void => {
     if (pendingTimer) {
       clearTimeout(pendingTimer);
       pendingTimer = null;
     }
     lastSteerCtx = null;
+    preQueuedSteerEpoch = -1;
+  };
+  const consumePreQueuedSteer = (ctx: ExtensionContext): boolean => {
+    const matched = preQueuedSteerEpoch === foregroundTracker.getSessionEpoch();
+    preQueuedSteerEpoch = -1;
+    return matched && safeHasPendingMessages(ctx) !== false;
   };
   const unsubscribeSteerEvent =
     typeof pi.events?.on === "function"
@@ -247,23 +260,28 @@ function registerSteerPromotionHook(
       : undefined;
 
   pi.on("input", (event, ctx) => {
-    if (event.streamingBehavior === "steer" && foregroundTracker.hasPromotableRuns()) {
-      clearPendingTimer();
-      lastSteerCtx = ctx;
-      const startEpoch = foregroundTracker.getSessionEpoch();
-      pendingTimer = setTimeout(() => {
-        pendingTimer = null;
-        if (foregroundTracker.getSessionEpoch() !== startEpoch) return;
-        if (safeHasPendingMessages(ctx) === false) return;
-        safeNotifyPromoted(ctx, foregroundTracker.promoteAllPromotable());
-      }, 0);
-      pendingTimer.unref?.();
+    if (event.streamingBehavior === "steer") {
+      if (foregroundTracker.hasPromotableRuns()) {
+        clearPendingTimer();
+        lastSteerCtx = ctx;
+        const startEpoch = foregroundTracker.getSessionEpoch();
+        pendingTimer = setTimeout(() => {
+          pendingTimer = null;
+          if (foregroundTracker.getSessionEpoch() !== startEpoch) return;
+          if (safeHasPendingMessages(ctx) === false) return;
+          safeNotifyPromoted(ctx, foregroundTracker.promoteAllPromotable());
+        }, 0);
+        pendingTimer.unref?.();
+      } else {
+        preQueuedSteerEpoch = foregroundTracker.getSessionEpoch();
+      }
     }
     return { action: "continue" as const };
   });
 
   return {
     clearPendingTimer,
+    consumePreQueuedSteer,
     disposeEventListener: () => {
       clearPendingTimer();
       lastSteerCtx = null;
@@ -286,41 +304,35 @@ function registerSubagentLifecycleHooks(args: {
   resetCachedCatalog: () => void;
   loadSessionCatalogRuntime: (cwd: string, forceRefresh?: boolean) => ReturnType<typeof loadSubagentRuntimeContext>;
   onDockActivate: (ctx: ExtensionContext, runId?: string) => void;
-}): void {
+}): { consumePreQueuedSteer: (ctx: ExtensionContext) => boolean } {
   const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime, onDockActivate } = args;
 
   const steerPromotion = registerSteerPromotionHook(pi, foregroundTracker);
+  const resetActiveUiState = (ctx: ExtensionContext, clearHistory: boolean): void => {
+    steerPromotion.clearPendingTimer();
+    blink.stop();
+    onSessionLifecycleChange();
+    bgManager.resetSession();
+    foregroundTracker.resetSession();
+    activeRuns.clear();
+    if (clearHistory) {
+      historyStore.clear();
+      runtimeCache.clear();
+      resetCachedCatalog();
+    }
+    resetAgentCatalogWindow(catalogWindow);
+    registerSubagentWidgetOpener(ctx, onDockActivate);
+    syncActiveSubagentsWidget(ctx, activeRuns);
+    syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
+  };
 
   pi.on("session_start", (_event, ctx) => {
-    steerPromotion.clearPendingTimer();
-    blink.stop();
-    onSessionLifecycleChange();
-    bgManager.resetSession();
-    foregroundTracker.resetSession();
-    activeRuns.clear();
-    historyStore.clear();
-    runtimeCache.clear();
-    resetCachedCatalog();
-    resetAgentCatalogWindow(catalogWindow);
+    resetActiveUiState(ctx, true);
     attachAgentAutocompleteProvider(ctx, completionCache);
-    registerSubagentWidgetOpener(ctx, onDockActivate);
-    syncActiveSubagentsWidget(ctx, activeRuns);
     refreshCompletionCache(completionCache, loadSessionCatalogRuntime(ctx.cwd, true).mounted.agents, ctx.modelRegistry);
-    syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
   });
 
-  pi.on("session_tree", (_event, ctx) => {
-    steerPromotion.clearPendingTimer();
-    blink.stop();
-    onSessionLifecycleChange();
-    bgManager.resetSession();
-    foregroundTracker.resetSession();
-    activeRuns.clear();
-    registerSubagentWidgetOpener(ctx, onDockActivate);
-    syncActiveSubagentsWidget(ctx, activeRuns);
-    resetAgentCatalogWindow(catalogWindow);
-    syncSubagentOverridesStatus(ctx, readSessionSubagentOverrides(ctx));
-  });
+  pi.on("session_tree", (_event, ctx) => resetActiveUiState(ctx, false));
 
   pi.on("session_compact", () => resetAgentCatalogWindow(catalogWindow));
 
@@ -329,7 +341,10 @@ function registerSubagentLifecycleHooks(args: {
     return updateMessage ? { message: updateMessage } : undefined;
   });
 
+  pi.on("turn_start", () => steerPromotion.clearPendingTimer());
+
   pi.on("agent_end", (event) => {
+    steerPromotion.clearPendingTimer();
     blink.stop();
     commitAgentCatalogWindow(catalogWindow, event);
   });
@@ -351,6 +366,8 @@ function registerSubagentLifecycleHooks(args: {
     syncActiveSubagentsWidget(ctx, activeRuns);
     syncSubagentOverridesStatus(ctx, createEmptySessionOverrides());
   });
+
+  return { consumePreQueuedSteer: steerPromotion.consumePreQueuedSteer };
 }
 
 function registerAgentsSlashCommand(args: {
@@ -469,9 +486,9 @@ export function registerSubagentExtension(
     });
   };
 
-  registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime, onDockActivate });
+  const { consumePreQueuedSteer } = registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime, onDockActivate });
   registerBackgroundSubagentRenderer(pi);
-  registerSingleSubagentTool(pi, env, activeRuns, foregroundTracker, historyStore, blink, runtimeCache, bgManager);
+  registerSingleSubagentTool(pi, env, activeRuns, foregroundTracker, historyStore, blink, runtimeCache, bgManager, consumePreQueuedSteer);
   registerParallelReadonlySubagentsTool(pi, env, activeRuns, foregroundTracker, historyStore, blink, runtimeCache);
   registerAgentsSlashCommand({
     pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager,

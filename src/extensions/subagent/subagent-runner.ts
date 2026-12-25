@@ -292,6 +292,18 @@ function cleanupUnpromotedForegroundRun(params: {
   syncActiveSubagentsWidget(params.ctx, params.activeRuns);
 }
 
+function maybePromotePreQueuedSteer(
+  canPromote: boolean,
+  ctx: ExtensionContext,
+  foregroundTracker: ForegroundSubagentTracker,
+  fgId: string,
+  consumePreQueuedSteer?: (ctx: ExtensionContext) => boolean,
+): void {
+  if (canPromote && consumePreQueuedSteer?.(ctx)) {
+    foregroundTracker.promoteRun(fgId);
+  }
+}
+
 export async function executeConfiguredSubagent(args: {
   task: SingleTaskInput; mode: CapabilityClampMode; toolLabel: string; runKey: string;
   activeRuns: Map<string, ActiveSubagentWidgetEntry>; foregroundTracker: ForegroundSubagentTracker;
@@ -300,6 +312,7 @@ export async function executeConfiguredSubagent(args: {
   ctx: ExtensionContext; env: NodeJS.ProcessEnv; pi: ExtensionAPI; runtimeCache: SessionModelRuntimeCache;
   bgManager?: BackgroundSubagentManager; runSubagentImpl?: typeof runSubagent;
   stoppable?: boolean; onWorkspaceMutated?: () => void; onResumed?: (runId: string) => void;
+  consumePreQueuedSteer?: (ctx: ExtensionContext) => boolean;
 }): Promise<{ text: string; result?: SubagentResult; promoted?: PromotedForegroundInfo; isError?: boolean; stale?: boolean }> {
   const scope = args.foregroundTracker.createScopedSignal(args.signal);
   const resolved = resolveConfiguredSubagentInput({ ...args, signal: scope.signal });
@@ -342,6 +355,10 @@ export async function executeConfiguredSubagent(args: {
     .get(request.agentDir)
     .catch(() => undefined)
     .then((modelRuntime) => runImpl({ ...request, ...(resolvePolicy ? { resolvePolicy } : {}), signal: scope.signal, modelRuntime, resumeMessages, resumeSessionId, ...callbacks }));
+
+  // Close pre-queued steer race: only promote on an actual `streamingBehavior === "steer"` input
+  // (never queued followUp messages), removing fgHandle from ForegroundSubagentTracker cleanly.
+  maybePromotePreQueuedSteer(canPromote, args.ctx, args.foregroundTracker, fgHandle.id, args.consumePreQueuedSteer);
 
   let completedRunId: string | undefined;
   try {

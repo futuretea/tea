@@ -2,6 +2,11 @@ import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 import { stripSkillBlocksAndNoise } from "../routing/engine.js";
 import { stripArchiveBlocks } from "./archive.js";
+import {
+  computeHandleShape,
+  extractStandingConstraints,
+  isHandleRetiredInSummary,
+} from "./constraints.js";
 import { type ExtractedIdentifier, MAX_IDENTIFIER_LINE_CHARS, stripActiveWorkSection } from "./identifiers.js";
 
 export { stripActiveWorkSection };
@@ -36,6 +41,7 @@ export interface BranchActiveWorkSnapshot {
   readonly openTodos: readonly ActiveTodoItem[];
   readonly workflowRunPath?: string;
   readonly priorHardFacts: readonly string[];
+  readonly standingConstraints?: readonly string[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -110,35 +116,44 @@ function parseSafePriorHardFactLine(trimmed: string): string | undefined {
 function extractPriorActiveWorkFields(previousSummary: string | undefined): {
   originalRequest?: string;
   priorHardFacts: string[];
+  priorConstraints: string[];
 } {
-  if (!previousSummary) return { priorHardFacts: [] };
+  if (!previousSummary) return { priorHardFacts: [], priorConstraints: [] };
   // Redact full multi-line summary BEFORE splitting lines so multi-line PEM keys cannot leak.
   const redactedSummary = redactHighConfidenceSecrets(previousSummary).text;
-  let inHardFacts = false;
+  let section: "none" | "hardFacts" | "constraints" = "none";
   let originalRequest: string | undefined;
   const priorHardFacts: string[] = [];
+  const priorConstraints: string[] = [];
 
   for (const trimmed of collectActiveWorkSectionLines(redactedSummary)) {
     const reqMatch = /^(?:-\s+)?\*\*Original request:\*\*\s*(.+)$/i.exec(trimmed);
     if (reqMatch?.[1]) {
       originalRequest = redactAndClipInline(reqMatch[1], MAX_ORIGINAL_REQUEST_CHARS) || undefined;
-      inHardFacts = false;
+      section = "none";
       continue;
     }
     if (/^(?:-\s+)?\*\*Hard facts\b.*:\*\*$/i.test(trimmed)) {
-      inHardFacts = true;
+      section = "hardFacts";
+      continue;
+    }
+    if (/^(?:-\s+)?\*\*Constraints\b.*:\*\*$/i.test(trimmed)) {
+      section = "constraints";
       continue;
     }
     if (/^(?:-\s+)?\*\*[^*]+:\*\*/.test(trimmed)) {
-      inHardFacts = false;
+      section = "none";
       continue;
     }
-    if (inHardFacts) {
+    if (section === "hardFacts") {
       const parsed = parseSafePriorHardFactLine(trimmed);
       if (parsed) priorHardFacts.push(parsed);
+    } else if (section === "constraints" && trimmed.startsWith("- ")) {
+      const rule = redactAndClipInline(trimmed.slice(2), 180);
+      if (rule && !/\[REDACTED/i.test(rule)) priorConstraints.push(rule);
     }
   }
-  return { originalRequest, priorHardFacts };
+  return { originalRequest, priorHardFacts, priorConstraints };
 }
 
 /**
@@ -247,14 +262,24 @@ function findEarliestUserRequest(entries: readonly unknown[]): string | undefine
 export function extractBranchActiveWorkSnapshot(
   branchEntries: readonly unknown[],
   previousSummary?: string,
+  compactionMessages?: {
+    readonly messagesToSummarize?: readonly unknown[];
+    readonly turnPrefixMessages?: readonly unknown[];
+  },
 ): BranchActiveWorkSnapshot {
   const prior = extractPriorActiveWorkFields(previousSummary);
+  const standingConstraints = extractStandingConstraints({
+    messagesToSummarize: compactionMessages?.messagesToSummarize,
+    turnPrefixMessages: compactionMessages?.turnPrefixMessages,
+    priorConstraints: prior.priorConstraints,
+  });
   return {
     originalRequest: prior.originalRequest ?? findEarliestUserRequest(branchEntries),
     plan: readPlanAnchor(branchEntries),
     openTodos: readOpenTodos(branchEntries),
     workflowRunPath: readWorkflowRunPath(branchEntries),
     priorHardFacts: prior.priorHardFacts,
+    standingConstraints,
   };
 }
 
@@ -265,33 +290,34 @@ function extractPrimaryHandleFromFactLine(line: string): string | undefined {
   return url?.[0];
 }
 
-/**
- * Collects high-signal handles absent verbatim from `summaryBody` (and not already
- * anchored as the active planId/workflowRunPath), capped strictly to
- * MAX_HARD_FACTS_LINES and MAX_HARD_FACTS_CHARS.
- */
-export function findMissingHardFactLines(args: {
-  readonly summaryBody: string;
-  readonly identifiers: readonly ExtractedIdentifier[];
-  readonly priorHardFacts: readonly string[];
-  readonly excludeHandles?: readonly string[];
-}): string[] {
-  const candidates: Array<{ handle: string; line: string }> = [];
-  const seenHandles = new Set<string>(args.excludeHandles ?? []);
-
-  for (const rawLine of args.priorHardFacts) {
-    const handle = extractPrimaryHandleFromFactLine(rawLine);
-    if (!handle || seenHandles.has(handle) || args.summaryBody.includes(handle)) continue;
-    seenHandles.add(handle);
-    candidates.push({ handle, line: rawLine });
+function collectActiveHandleShapes(summaryBody: string, identifiers: readonly ExtractedIdentifier[]): Set<string> {
+  const shapes = new Set<string>();
+  for (const item of identifiers) {
+    const shape = computeHandleShape(item.value);
+    if (shape) shapes.add(shape);
   }
-  for (const item of args.identifiers) {
-    if (seenHandles.has(item.value) || args.summaryBody.includes(item.value)) continue;
-    seenHandles.add(item.value);
-    candidates.push({ handle: item.value, line: `- \`${item.value}\` — ${item.line}` });
+  for (const match of summaryBody.matchAll(/`([^`\n]{2,80})`/g)) {
+    const token = match[1]?.trim();
+    const shape = token ? computeHandleShape(token) : undefined;
+    if (shape) shapes.add(shape);
   }
+  return shapes;
+}
 
-  // Keep newest candidates within strict line & char ceilings so summaries never snowball.
+function shouldKeepPriorFactHandle(
+  handle: string | undefined,
+  summaryBody: string,
+  previousSummary: string | undefined,
+  seenHandles: ReadonlySet<string>,
+  activeNewShapes: ReadonlySet<string>,
+): handle is string {
+  if (!handle || seenHandles.has(handle) || summaryBody.includes(handle)) return false;
+  if (previousSummary && isHandleRetiredInSummary(previousSummary, handle)) return false;
+  const shape = computeHandleShape(handle);
+  return !(shape && activeNewShapes.has(shape));
+}
+
+function boundHardFactCandidates(candidates: readonly { handle: string; line: string }[]): string[] {
   const boundedReversed: string[] = [];
   let usedChars = 0;
   for (let i = candidates.length - 1; i >= 0; i -= 1) {
@@ -303,6 +329,37 @@ export function findMissingHardFactLines(args: {
     usedChars += addChars;
   }
   return boundedReversed.reverse();
+}
+
+/**
+ * Collects high-signal handles absent verbatim from `summaryBody` (and not already
+ * anchored as the active planId/workflowRunPath), capped strictly to
+ * MAX_HARD_FACTS_LINES and MAX_HARD_FACTS_CHARS.
+ */
+export function findMissingHardFactLines(args: {
+  readonly summaryBody: string;
+  readonly identifiers: readonly ExtractedIdentifier[];
+  readonly priorHardFacts: readonly string[];
+  readonly previousSummary?: string;
+  readonly excludeHandles?: readonly string[];
+}): string[] {
+  const candidates: Array<{ handle: string; line: string }> = [];
+  const seenHandles = new Set<string>(args.excludeHandles ?? []);
+  const activeNewShapes = collectActiveHandleShapes(args.summaryBody, args.identifiers);
+
+  for (const rawLine of args.priorHardFacts) {
+    const handle = extractPrimaryHandleFromFactLine(rawLine);
+    if (!shouldKeepPriorFactHandle(handle, args.summaryBody, args.previousSummary, seenHandles, activeNewShapes)) continue;
+    seenHandles.add(handle);
+    candidates.push({ handle, line: rawLine });
+  }
+  for (const item of args.identifiers) {
+    if (seenHandles.has(item.value) || args.summaryBody.includes(item.value)) continue;
+    if (args.previousSummary && isHandleRetiredInSummary(args.previousSummary, item.value)) continue;
+    seenHandles.add(item.value);
+    candidates.push({ handle: item.value, line: `- \`${item.value}\` — ${item.line}` });
+  }
+  return boundHardFactCandidates(candidates);
 }
 
 function buildActiveWorkLines(
@@ -326,6 +383,12 @@ function buildActiveWorkLines(
       lines.push(`  - [${task.status}] (${task.id}) ${task.title}`);
     }
   }
+  if (snapshot.standingConstraints && snapshot.standingConstraints.length > 0) {
+    lines.push("- **Constraints:**");
+    for (const rule of snapshot.standingConstraints) {
+      lines.push(`  - ${rule}`);
+    }
+  }
   if (missingFacts.length > 0) {
     lines.push("- **Hard facts (verbatim):**");
     for (const fact of missingFacts) {
@@ -345,6 +408,7 @@ export function applyActiveWorkAnchor(
   input: {
     readonly snapshot: BranchActiveWorkSnapshot;
     readonly identifiers: readonly ExtractedIdentifier[];
+    readonly previousSummary?: string;
   },
 ): string {
   const body = stripActiveWorkSection(summary);
@@ -355,6 +419,7 @@ export function applyActiveWorkAnchor(
     summaryBody: body,
     identifiers: input.identifiers,
     priorHardFacts: input.snapshot.priorHardFacts,
+    previousSummary: input.previousSummary,
     excludeHandles,
   });
   const sectionLines = buildActiveWorkLines(input.snapshot, missingFacts);

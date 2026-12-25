@@ -38,6 +38,7 @@ export interface ForegroundRunSnapshot {
   readonly steps: SubagentStepRecord[];
   readonly preview?: string;
   readonly streamLines?: string[];
+  readonly lastActivityAt?: number;
   readonly liveController?: SubagentLiveController | null;
 }
 
@@ -58,6 +59,7 @@ interface ActiveForegroundRun {
   model?: string;
   effort?: string;
   startedAt: number;
+  lastActivityAt: number;
   turn: number;
   maxTurns?: number;
   toolCalls: number;
@@ -190,6 +192,7 @@ export class ForegroundSubagentTracker {
       model: r.model,
       effort: r.effort,
       startedAt: r.startedAt,
+      lastActivityAt: r.lastActivityAt,
       turn: r.turn,
       maxTurns: r.maxTurns,
       toolCalls: r.toolCalls,
@@ -214,23 +217,27 @@ export class ForegroundSubagentTracker {
     return false;
   }
 
+  promoteRun(id: string): boolean {
+    const entry = this.running.get(id);
+    if (!entry || typeof entry.onPromote !== "function") return false;
+    let ok = false;
+    try {
+      ok = entry.onPromote();
+    } catch (err) {
+      void err;
+    }
+    if (!ok) return false;
+    entry.liveController = null;
+    this.running.delete(id);
+    this.onChange?.();
+    return true;
+  }
+
   promoteAllPromotable(): number {
     let promoted = 0;
-    for (const [id, entry] of [...this.running.entries()]) {
-      if (typeof entry.onPromote !== "function") continue;
-      let ok = false;
-      try {
-        ok = entry.onPromote();
-      } catch (err) {
-        void err;
-      }
-      if (ok) {
-        entry.liveController = null;
-        this.running.delete(id);
-        promoted += 1;
-      }
+    for (const id of [...this.running.keys()]) {
+      if (this.promoteRun(id)) promoted += 1;
     }
-    if (promoted > 0) this.onChange?.();
     return promoted;
   }
 
@@ -276,6 +283,7 @@ export class ForegroundSubagentTracker {
       model: spec.model,
       effort: spec.effort,
       startedAt: spec.startedAt ?? Date.now(),
+      lastActivityAt: spec.startedAt ?? Date.now(),
       turn: 1,
       maxTurns: spec.maxTurns,
       toolCalls: 0,
@@ -293,11 +301,13 @@ export class ForegroundSubagentTracker {
       updateFromProgress: (progress) => {
         if (!this.isActiveRun(id, startEpoch, finished) || progress?.kind !== "subagent_progress") return;
         applyProgressToEntry(entry, progress);
+        entry.lastActivityAt = Date.now();
         this.onChange?.();
       },
       updateDetail: (detail) => {
         if (!this.isActiveRun(id, startEpoch, finished)) return;
         entry.detail = detail;
+        entry.lastActivityAt = Date.now();
         this.onChange?.();
       },
       attachSteer: (controller) => {
@@ -314,6 +324,7 @@ export class ForegroundSubagentTracker {
         steps: entry.steps.map((s) => ({ ...s })),
         ...(entry.preview ? { preview: entry.preview } : {}),
         ...(entry.streamLines ? { streamLines: [...entry.streamLines] } : {}),
+        lastActivityAt: entry.lastActivityAt,
         liveController: entry.liveController,
       }),
       finish: (completedHistoryId) => {

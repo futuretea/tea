@@ -31,6 +31,7 @@ import {
   resolveSubagentSegmentOutcome,
   summarizeSubagentToolInput,
 } from "./subagent-activity.js";
+import { registerSubagentCompactionGuard } from "./subagent/subagent-compaction.js";
 import {
   DEFAULT_SUBAGENT_MAX_TURNS, DEFAULT_SUBAGENT_SOFT_TIMEOUT_RATIO, DEFAULT_SUBAGENT_TIMEOUT_MS,
   HARD_MAX_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TURNS, READONLY_SUBAGENT_EXCLUDED_TOOLS,
@@ -308,6 +309,7 @@ function createSubagentPolicyExtension(
 
   return (pi: ExtensionAPI) => {
     pi.on("context", (event) => sanitizeOutboundContextEvent(event));
+    registerSubagentCompactionGuard(pi, request.model);
 
     pi.on("tool_call", (event) => {
       const reason = evaluateSubagentToolBlock(event.toolName, event.input, request, capability, allowedToolSet, effectiveGuardrails);

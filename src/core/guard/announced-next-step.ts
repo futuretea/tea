@@ -57,6 +57,11 @@ function extractVisibleAssistantText(message: Record<string, unknown>): { text: 
   return { text: parts.join("\n"), hasToolCalls };
 }
 
+export function extractAssistantVisibleText(message: unknown): string {
+  if (!isRecord(message) || message.role !== "assistant") return "";
+  return extractVisibleAssistantText(message).text;
+}
+
 function extractLastSentence(text: string): string {
   const body = text.replace(/[\s。．.!！…~～:：]+$/u, "");
   let cut = -1;

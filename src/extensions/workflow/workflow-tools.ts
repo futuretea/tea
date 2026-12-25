@@ -6,6 +6,7 @@ import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { type SubagentRequest, formatSubagentPartialBody, runSubagent } from "../../core/subagent-policy.js";
 import { SessionModelRuntimeCache, recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
 import { formatWorkflowStatusReport } from "../../core/workflow/run-render.js";
+import { validateDelegatedReviewSettlement } from "../../core/workflow/review-grading.js";
 import { type WorkflowRunSnapshot, readWorkflowRunSnapshot } from "../../core/workflow/run-snapshot.js";
 import {
   resolveVerifiedWorkflowRepoRoot,
@@ -129,7 +130,13 @@ function buildDelegatedExecutionIdentity(
 }
 
 function buildDelegatedPrompt(basePrompt: string, readonly: boolean, writeScope: readonly string[]): string {
-  if (readonly) return `${basePrompt}\n\nConstraint: This workflow node is read-only. Do NOT modify files.`;
+  if (readonly) {
+    return (
+      `${basePrompt}\n\n` +
+      `Constraint: This workflow node is read-only. Do NOT modify files.\n` +
+      `Evidence requirement: Report concrete findings with file:line references, what commands/checks you ran and observed, and anything you did not verify and why.`
+    );
+  }
   if (writeScope.length > 0) return `${basePrompt}\n\nWorkflow declared commit-time write_scope: ${writeScope.join(", ")}`;
   return basePrompt;
 }
@@ -265,6 +272,7 @@ async function handleDispatchDelegated(
   signal?: AbortSignal,
   overrides?: { streamFn?: SubagentRequest["streamFn"]; modelRuntime?: ModelRuntime },
   foregroundTracker?: ForegroundSubagentTracker,
+  delegatedStatuses?: Map<string, string>,
 ) {
   if (!params.prompt?.trim()) {
     return textResult("[workflow_step] dispatch_delegated requires a non-empty prompt.", { mutated: false }, true);
@@ -300,6 +308,7 @@ async function handleDispatchDelegated(
     tracked?.handle.finish();
   }
   if (scope?.isCurrent() ?? true) {
+    delegatedStatuses?.set(`${runPath}::${attempt.attemptId}`, subResult.status);
     recordSubagentUsage(pi, subResult, "subagent");
     observer.refreshRun(ctx, { notifyOnTerminal: false, force: true });
   }
@@ -331,6 +340,17 @@ async function handleDispatchDelegated(
   );
 }
 
+function buildCompletePayload(
+  outcome: "ok" | "needs_decision" | "failed",
+  params: { outputs?: Record<string, string>; facts?: Record<string, unknown>; decisionPrompt?: string },
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = { outcome };
+  if (params.outputs && Object.keys(params.outputs).length > 0) payload.outputs = params.outputs;
+  if (params.facts && Object.keys(params.facts).length > 0) payload.facts = params.facts;
+  if (params.decisionPrompt) payload.decision_prompt = params.decisionPrompt;
+  return payload;
+}
+
 async function handleCompleteAction(
   params: {
     nodeId?: string;
@@ -346,6 +366,7 @@ async function handleCompleteAction(
   env: NodeJS.ProcessEnv,
   observer: WorkflowObserverController,
   signal?: AbortSignal,
+  delegatedStatuses?: Map<string, string>,
 ) {
   const attempt = params.nodeId
     ? snap.activeAttempts.find((a) => a.nodeId === params.nodeId)
@@ -361,10 +382,17 @@ async function handleCompleteAction(
     );
   }
   const outcome = params.outcome ?? "ok";
-  const payload: Record<string, unknown> = { outcome };
-  if (params.outputs && Object.keys(params.outputs).length > 0) payload.outputs = params.outputs;
-  if (params.facts && Object.keys(params.facts).length > 0) payload.facts = params.facts;
-  if (params.decisionPrompt) payload.decision_prompt = params.decisionPrompt;
+  const attemptKey = `${runPath}::${attempt.attemptId}`;
+  const settlementCheck = validateDelegatedReviewSettlement({
+    attemptId: attempt.attemptId,
+    lastDelegatedStatus: attempt.executionMode === "delegated" ? delegatedStatuses?.get(attemptKey) : undefined,
+    outcome,
+    facts: params.facts,
+  });
+  if (!settlementCheck.ok) {
+    return textResult(`[workflow_step] Settlement rejected: ${settlementCheck.reason}`, { mutated: false }, true);
+  }
+  const payload = buildCompletePayload(outcome, params);
 
   const res = await runTwlCommandAsync(
     [
@@ -382,6 +410,7 @@ async function handleCompleteAction(
   if (!res.ok) {
     return textResult(`[workflow_step] complete failed: ${res.error}`, { mutated: false }, true);
   }
+  delegatedStatuses?.delete(attemptKey);
   const summary = refreshed ? formatWorkflowStatusReport(refreshed) : JSON.stringify(res.data ?? {});
   return textResult(`Completed ${attempt.attemptId} (${outcome}).\n\n${summary}`, {
     mutated: false,
@@ -415,6 +444,7 @@ async function executeWorkflowStepTool(
   signal?: AbortSignal,
   overrides?: { streamFn?: SubagentRequest["streamFn"]; modelRuntime?: ModelRuntime },
   foregroundTracker?: ForegroundSubagentTracker,
+  delegatedStatuses?: Map<string, string>,
 ) {
   if (!observer.isEnabled(ctx.cwd)) {
     return textResult("[workflow_step] Bundled tea-workflow is disabled.", { mutated: false }, true);
@@ -450,10 +480,10 @@ async function executeWorkflowStepTool(
     });
   }
   if (params.action === "dispatch_delegated") {
-    return await handleDispatchDelegated(pi, params, runPath, snap, repoRoot, ctx, env, runtimeCache, observer, signal, overrides, foregroundTracker);
+    return await handleDispatchDelegated(pi, params, runPath, snap, repoRoot, ctx, env, runtimeCache, observer, signal, overrides, foregroundTracker, delegatedStatuses);
   }
   if (params.action === "complete") {
-    return await handleCompleteAction(params, runPath, snap, repoRoot, ctx, env, observer, signal);
+    return await handleCompleteAction(params, runPath, snap, repoRoot, ctx, env, observer, signal, delegatedStatuses);
   }
   const finishRes = await runTwlCommandAsync(
     ["finish", `--run=${runPath}`, `--revision=${snap.revision}`, "--json"],
@@ -475,6 +505,7 @@ export function registerWorkflowTools(
   foregroundTracker?: ForegroundSubagentTracker,
 ): { clearRuntimeCache: () => void } {
   const runtimeCache = new SessionModelRuntimeCache();
+  const delegatedStatuses = new Map<string, string>();
 
   pi.registerTool({
     name: "workflow_draft",
@@ -502,9 +533,14 @@ export function registerWorkflowTools(
     exposure: "model-only",
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      return await executeWorkflowStepTool(pi, params, ctx, env, runtimeCache, observer, signal, overrides, foregroundTracker);
+      return await executeWorkflowStepTool(pi, params, ctx, env, runtimeCache, observer, signal, overrides, foregroundTracker, delegatedStatuses);
     },
   });
 
-  return { clearRuntimeCache: () => runtimeCache.clear() };
+  return {
+    clearRuntimeCache: () => {
+      runtimeCache.clear();
+      delegatedStatuses.clear();
+    },
+  };
 }

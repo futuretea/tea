@@ -173,6 +173,13 @@ export interface RunawayGuardConfig {
   threshold: number;
 }
 
+export interface StreamInactivityWatchdogConfig {
+  enabled: boolean;
+  idleMs?: number;
+  reasoningIdleMs?: number;
+  keepaliveDeadMs?: number;
+}
+
 export interface GuardrailsConfig {
   readonly: boolean;
   gitWriteAuth: boolean;
@@ -180,6 +187,12 @@ export interface GuardrailsConfig {
   protectWorkflowState?: boolean;
   streamLoopGuard?: boolean;
   announcedNextStepNudge?: boolean;
+  toolCallRepair?: boolean;
+  deferredToolAutoActivate?: boolean;
+  toolOutputCapBytes?: number;
+  streamInactivityWatchdog?: boolean | StreamInactivityWatchdogConfig;
+  cacheControlFallback?: boolean;
+  rtkBridge?: boolean;
   redactToolOutput?: boolean;
   staleWriteCheck?: StaleWriteCheckMode;
   runawayGuard?: RunawayGuardConfig;
