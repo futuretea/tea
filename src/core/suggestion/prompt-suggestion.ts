@@ -1,5 +1,5 @@
 import { type SubagentModelDescriptor, resolveSubagentModel } from "../agent-cards.js";
-import { redactHighConfidenceSecrets } from "../guardrails.js";
+import { redactHighConfidenceSecrets } from "../guard/secret-redact.js";
 import {
   type RouteDefinitionConfig,
   type RoutingModelRegistryLike,

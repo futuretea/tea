@@ -4,7 +4,7 @@ import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.j
 import type { ModelGroupConfig } from "../../core/config-schema.js";
 import { groupModels } from "../../core/config/model-groups.js";
 import { isVirtualModelLike } from "../../core/config/routing/config.js";
-import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,

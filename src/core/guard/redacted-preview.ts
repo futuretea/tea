@@ -1,5 +1,5 @@
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "./terminal-sanitize.js";
-import { redactHighConfidenceSecrets, scanHighConfidenceSecrets } from "../guardrails.js";
+import { redactHighConfidenceSecrets, scanHighConfidenceSecrets } from "./secret-redact.js";
 
 export function sanitizeRedactedMultilineText(raw: string): string {
   return redactHighConfidenceSecrets(sanitizeTerminalMultilineText(raw, { tabReplacement: " " })).text;

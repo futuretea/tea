@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import type { ProtectedPathRule } from "../../config-schema.js";
 import { scrubSubprocessEnv } from "../../guard/subprocess-env.js";
 import { createProtectedPathFileMatcher, findProtectedPathHitForFile } from "../../protected-paths.js";
-import { isVerifiedTwlRunStatePath } from "../../workflow/run-guard.js";
+import { isVerifiedTwlRunStatePath } from "../../guard/workflow-run-guard.js";
 import {
   createSnapshotPathCanonicalizer,
   maybeScheduleShadowRepoGc,

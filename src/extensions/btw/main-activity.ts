@@ -6,7 +6,7 @@ import {
   formatBtwMainToolArgsSummary,
 } from "../../core/btw/main-sync.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 
 const MAX_ACTIVE_TOOLS = 8;
 const MAX_STREAMING_BUFFER_CHARS = 4_000;

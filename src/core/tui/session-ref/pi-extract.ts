@@ -10,7 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { truncateHeadTail } from "../../guard/output-truncation.js";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../../guardrails.js";
+import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import type {
   SessionIndexRecord,
   SessionMessageRole,

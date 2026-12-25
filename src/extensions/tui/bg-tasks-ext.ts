@@ -23,7 +23,7 @@ import {
   renderBgCallLines,
   renderBgResultLines,
 } from "../../core/tui/bg-tasks-panel.js";
-import { evaluateWorkflowStateGuard } from "../../core/workflow/run-guard.js";
+import { evaluateWorkflowStateGuard } from "../../core/guard/workflow-run-guard.js";
 import { resolveActivePlanGuardState } from "../plan/plan-state.js";
 import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
 import { createBgTaskWakeController, type BgTaskWakeController } from "./bg-task-wake.js";

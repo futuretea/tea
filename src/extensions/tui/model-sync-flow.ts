@@ -10,7 +10,7 @@ import {
   resolveProviderModelsEndpoint,
   selectSyncTemplateModel,
 } from "../../core/config/model-catalog-sync.js";
-import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { listAuthenticatedPickerModels } from "./model-picker-host.js";
 
 const REFRESH_TIMEOUT_MS = 15_000;

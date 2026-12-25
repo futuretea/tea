@@ -1,6 +1,6 @@
 import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../../guardrails.js";
+import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 
 export interface AdvisorContextContentPart {
   readonly type: string;

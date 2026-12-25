@@ -1,7 +1,7 @@
 import { CURSOR_MARKER } from "@earendil-works/pi-tui";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import type { BtwExchange, BtwStreamEvent, BtwThreadMode } from "../../core/btw/side-session.js";
-import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { alignRowWithDroppableHint } from "../../core/tui/row-layout.js";
 import {
   type ActionHintItem,

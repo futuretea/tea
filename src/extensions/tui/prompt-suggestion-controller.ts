@@ -4,7 +4,7 @@ import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.j
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { type RouteDefinitionConfig, isVirtualModelLike } from "../../core/config/routing/config.js";
-import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
 import {
   PROMPT_SUGGESTION_TIMEOUT_MS,

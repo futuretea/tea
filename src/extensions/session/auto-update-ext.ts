@@ -12,7 +12,7 @@ import {
   readAutoUpdateState,
   readInstalledTeaVersion,
 } from "../../core/config/auto-update.js";
-import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { isInteractiveTuiMode } from "./branch-state.js";
 
 const AUTO_UPDATE_USAGE = "Usage: /autoupdate [on | off | status | check]";

@@ -3,7 +3,7 @@ import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.j
 import { type BtwSideSession, type BtwThreadMode, createBtwSideSession, formatBtwHandoffThread } from "../../core/btw/side-session.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { type TuiMouseEventLike, type TuiMouseResultLike, isLeftClick } from "../../core/tui/action-hint.js";
 import { SessionModelRuntimeCache } from "../../core/subagent/usage-bridge.js";
 import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";

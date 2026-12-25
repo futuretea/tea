@@ -1,7 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type ResolvedAgentCards, formatAgentProfileBadge } from "../../core/agent-cards.js";
 import { truncateHeadTail } from "../../core/guard/output-truncation.js";
-import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import {
   type SubagentRunHistoryEntry,
   type SubagentRunHistoryStore,

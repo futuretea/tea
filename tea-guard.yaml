@@ -247,6 +247,43 @@ graph:
         - "src/core/agent-cards.ts"
       why: "src/core/config/** submodules are composed by src/core/config-layers.ts and must not import back into core hub orchestrators."
       hint: "Depend on leaf modules such as src/core/config-schema.ts, src/core/fs-atomic.ts, or sibling modules under src/core/config/**."
+    - name: guard-no-workflow-import
+      from:
+        - "src/core/guard/**"
+        - "src/core/guardrails.ts"
+        - "src/core/protected-paths.ts"
+        - "src/core/gate-engine.ts"
+        - "src/core/trust-ledger.ts"
+      to:
+        - "src/core/workflow/**"
+      why: "Core guard modules must not depend on src/core/workflow/** (TWL run-state protection lives in src/core/guard/workflow-run-guard.ts)."
+      hint: "Import evaluateWorkflowStateGuard or isVerifiedTwlRunStatePath from src/core/guard/workflow-run-guard.ts."
+    - name: guard-submodules-no-root-guardrails-back-import
+      from: ["src/core/guard/**"]
+      to:
+        - "src/core/guardrails.ts"
+        - "src/core/gate-engine.ts"
+      why: "src/core/guard/** provides low-level security primitives consumed by guardrails.ts and gate-engine.ts and must not import back from them."
+      hint: "Import sibling primitives under src/core/guard/** (e.g., ./secret-redact.js, ./gate-bypass.js, ./workflow-run-guard.js)."
+    - name: non-index-no-workflow-run-guard-facade-import
+      from: ["src/**"]
+      except_from:
+        - "src/index.ts"
+      to:
+        - "src/core/workflow/run-guard.ts"
+      why: "src/core/workflow/run-guard.ts is a public compatibility facade for src/index.ts; internal modules must import src/core/guard/workflow-run-guard.ts directly."
+      hint: "Import evaluateWorkflowStateGuard or isVerifiedTwlRunStatePath from src/core/guard/workflow-run-guard.ts."
+    - name: no-guardrails-secret-redact-import
+      from: ["src/**"]
+      except_from:
+        - "src/index.ts"
+      to:
+        - "src/core/guardrails.ts"
+      symbols:
+        - "redactHighConfidenceSecrets"
+        - "scanHighConfidenceSecrets"
+      why: "Pure secret scanning/redaction helpers live in src/core/guard/secret-redact.ts so non-guardrail callers do not couple to src/core/guardrails.ts."
+      hint: "Import redactHighConfidenceSecrets or scanHighConfidenceSecrets from src/core/guard/secret-redact.ts."
   layer_stacks:
     - name: tea-layers
       scope: "src/**"

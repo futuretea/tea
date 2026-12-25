@@ -1,0 +1,6 @@
+rule: "graph/forbid/guard-no-workflow-import"
+fail_expect:
+  - file: "src/core/guardrails.ts"
+    line: 1
+  - file: "src/core/guard/bad-wf.ts"
+    line: 1

@@ -11,7 +11,7 @@ import {
 } from "../core/config/auto-update.js";
 import { scrubSubprocessEnv } from "../core/guard/subprocess-env.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../core/guard/secret-redact.js";
 
 const CLI_FETCH_TIMEOUT_MS = 10_000;
 

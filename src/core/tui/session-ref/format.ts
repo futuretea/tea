@@ -1,5 +1,5 @@
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../../guardrails.js";
+import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import type {
   AttachedSessionRef,
   SessionIndexRecord,

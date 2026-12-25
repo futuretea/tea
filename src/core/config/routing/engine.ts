@@ -1,7 +1,7 @@
 import { parseSkillBlock, VIRTUAL_MODEL_STATE_ENTRY } from "@earendil-works/pi-coding-agent";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../../config-schema.js";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../../guardrails.js";
+import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import type { RouteDefinitionConfig, RoutePinMode, RouteTierConfig, RouteTierName } from "./config.js";
 
 export type RouteDecisionSource = "heuristic" | "classifier" | "pin" | "retry" | "direct" | "continuation";

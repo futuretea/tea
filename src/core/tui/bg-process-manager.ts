@@ -3,7 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../guardrails.js";
+import { redactHighConfidenceSecrets } from "../guard/secret-redact.js";
 
 export const MAX_RUNNING_BG_TASKS = 8;
 export const MAX_HISTORY_BG_TASKS = 20;

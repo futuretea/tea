@@ -1,6 +1,6 @@
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../config-schema.js";
 import { hasUnsafeTerminalChars, sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../guardrails.js";
+import { redactHighConfidenceSecrets } from "../guard/secret-redact.js";
 
 export {
   type PersistSyncedModelsResult,

@@ -4,9 +4,22 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { BundledExtensionsConfig, GateConfig, GateTrigger } from "./config-layers.js";
 import { resolveBundledToolCommandOverride, withBundledToolsPath } from "./config/bundled-tools.js";
+import {
+  type ActiveBypassToken,
+  type BypassTriggerScope,
+  type GateBypassAuditRecord,
+  GateBypassManager,
+} from "./guard/gate-bypass.js";
 import { truncateHeadTail } from "./guard/output-truncation.js";
 import { scrubSubprocessEnv } from "./guard/subprocess-env.js";
 import { type TrustCheckResult, verifyProjectTrust } from "./trust-ledger.js";
+
+export {
+  type ActiveBypassToken,
+  type BypassTriggerScope,
+  type GateBypassAuditRecord,
+  GateBypassManager,
+};
 
 export type GateStatus =
   | "passed"
@@ -39,13 +52,6 @@ export interface GateRunResult {
   trustCheck?: TrustCheckResult;
 }
 
-export interface GateBypassAuditRecord {
-  reason: string;
-  trigger: GateTrigger;
-  gateIds: string[];
-  timestamp: string;
-}
-
 export interface GateSuiteResult {
   passed: boolean;
   blocked: boolean;
@@ -56,78 +62,12 @@ export interface GateSuiteResult {
   error?: string;
 }
 
-export type BypassTriggerScope = "any" | "pre_commit" | "before_settle";
-
-export interface ActiveBypassToken {
-  reason: string;
-  triggerScope: BypassTriggerScope;
-  issuedAt: string;
-}
-
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const HALF_OUTPUT_BYTES = MAX_OUTPUT_BYTES / 2;
 const MAX_SUMMARY_CHARS = 2400;
 
 function truncateOutput(text: string): string {
   return truncateHeadTail(text, { maxChars: MAX_SUMMARY_CHARS, headRatio: 0.45 }).text;
-}
-
-export class GateBypassManager {
-  private active: ActiveBypassToken | null = null;
-
-  issueOnce(reason: string, triggerScope: BypassTriggerScope = "any"): ActiveBypassToken {
-    const trimmed = reason.trim();
-    if (!trimmed) {
-      throw new Error("Gate bypass requires a non-empty reason.");
-    }
-    this.active = {
-      reason: trimmed,
-      triggerScope,
-      issuedAt: new Date().toISOString(),
-    };
-    return { ...this.active };
-  }
-
-  getActive(): ActiveBypassToken | null {
-    return this.active ? { ...this.active } : null;
-  }
-
-  clear(): void {
-    this.active = null;
-  }
-
-  tryConsume(
-    trigger: GateTrigger,
-    gateIds: string[],
-    writeAudit: (record: GateBypassAuditRecord) => void,
-  ): { bypassed: boolean; auditRecord?: GateBypassAuditRecord; error?: string } {
-    if (!this.active) return { bypassed: false };
-    const scopeMatches =
-      this.active.triggerScope === "any"
-        ? trigger === "pre_commit" || trigger === "before_settle"
-        : this.active.triggerScope === trigger;
-    if (!scopeMatches) return { bypassed: false };
-
-    const record: GateBypassAuditRecord = {
-      reason: this.active.reason,
-      trigger,
-      gateIds: [...gateIds],
-      timestamp: new Date().toISOString(),
-    };
-
-    try {
-      writeAudit(record);
-    } catch (err) {
-      this.active = null;
-      return {
-        bypassed: false,
-        error: `Gate bypass refused because audit persistence failed: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-
-    this.active = null;
-    return { bypassed: true, auditRecord: record };
-  }
 }
 
 function canonicalizeDirSafe(dirPath: string): string | undefined {

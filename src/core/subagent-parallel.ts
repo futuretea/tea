@@ -1,7 +1,7 @@
 import { formatModelRef } from "./agent-cards.js";
 import type { SubagentCapability } from "./config-schema.js";
 import { truncateHeadTail } from "./guard/output-truncation.js";
-import { redactHighConfidenceSecrets } from "./guardrails.js";
+import { redactHighConfidenceSecrets } from "./guard/secret-redact.js";
 import {
   clipRedactedPreview,
   mergeSubagentUsages,

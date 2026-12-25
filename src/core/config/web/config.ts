@@ -1,6 +1,6 @@
 import type { WebConfig, WebEnabledMode, WebProviderId } from "../../config-schema.js";
 import { updateJsonObjectFileLocked } from "../../fs-atomic.js";
-import { redactHighConfidenceSecrets } from "../../guardrails.js";
+import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import { hasUnsafeTerminalChars } from "../../guard/terminal-sanitize.js";
 import { sanitizePersistedBaseUrl } from "../model-catalog-store.js";
 

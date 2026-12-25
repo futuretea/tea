@@ -4,7 +4,7 @@ import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.j
 import { resolveLocalConfigPath, resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { persistPromptSuggestionConfig } from "../../core/config/prompt-suggestion-config.js";
-import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { loadNameListFile } from "../../core/mounts.js";
 import {
   type PromptSuggestionSessionState,

@@ -7,12 +7,12 @@ import {
   createTempRedirMatcher,
   isManagedPlanArtifactPath,
 } from "../../core/guard/plan-guard.js";
+import { scanHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
 import {
   type GuardrailDecision,
   detectGitWriteSubcommand,
   isShellMutatingCommand,
-  scanHighConfidenceSecrets,
 } from "../../core/guardrails.js";
 import { canonicalizePathBestEffort } from "../../core/protected-paths.js";
 

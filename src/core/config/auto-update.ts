@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { AutoUpdateConfig } from "../config-schema.js";
 import { updateJsonObjectFileLocked, validateRegularFileNoSymlink } from "../fs-atomic.js";
 import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../guardrails.js";
+import { redactHighConfidenceSecrets } from "../guard/secret-redact.js";
 
 export const TEA_NPM_PACKAGE = "@futuretea/tea";
 export const TEA_NPM_LATEST_URL = "https://registry.npmjs.org/%40futuretea%2Ftea/latest";

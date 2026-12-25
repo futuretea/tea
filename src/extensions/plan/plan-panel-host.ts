@@ -4,7 +4,7 @@ import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { exportPlanArtifactAtomic } from "../../core/config/plan-store.js";
 import { findProtectedPathHitForFile, formatProtectedPathBlockReason } from "../../core/protected-paths.js";
-import { evaluateWorkflowStateGuard } from "../../core/workflow/run-guard.js";
+import { evaluateWorkflowStateGuard } from "../../core/guard/workflow-run-guard.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import {
   type TuiMouseEventLike,

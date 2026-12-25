@@ -5,7 +5,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { truncateHeadTail } from "../guard/output-truncation.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../guardrails.js";
+import { redactHighConfidenceSecrets } from "../guard/secret-redact.js";
 
 export const BTW_MAIN_SYNC_MESSAGE_TYPE = "tea-btw-main-sync";
 

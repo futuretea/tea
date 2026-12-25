@@ -1,0 +1,4 @@
+rule: "graph/forbid/non-index-no-workflow-run-guard-facade-import"
+fail_expect:
+  - file: "src/extensions/plan/bad-wf-guard.ts"
+    line: 1

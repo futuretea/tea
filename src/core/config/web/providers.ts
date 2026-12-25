@@ -1,5 +1,5 @@
 import type { WebConfig, WebProviderId } from "../../config-schema.js";
-import { redactHighConfidenceSecrets } from "../../guardrails.js";
+import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../guard/terminal-sanitize.js";
 import type { WebProviderEndpoints } from "./auth.js";
 

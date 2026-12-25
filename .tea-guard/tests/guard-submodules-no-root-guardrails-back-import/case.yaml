@@ -1,0 +1,6 @@
+rule: "graph/forbid/guard-submodules-no-root-guardrails-back-import"
+fail_expect:
+  - file: "src/core/guard/bad-back.ts"
+    line: 1
+  - file: "src/core/guard/bad-gate.ts"
+    line: 1

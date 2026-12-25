@@ -20,7 +20,7 @@ import {
   formatRouteStatusText,
 } from "../../core/config/routing/stats.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 
 export const ROUTE_STATE_CHANGED_EVENT = "tea:route-state-changed";
 

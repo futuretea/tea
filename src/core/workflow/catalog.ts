@@ -10,7 +10,7 @@ import {
 import { basename, join, resolve } from "node:path";
 import type { GuardrailsConfig } from "../config-schema.js";
 import { atomicWriteTextFile } from "../fs-atomic.js";
-import { scanHighConfidenceSecrets } from "../guardrails.js";
+import { scanHighConfidenceSecrets } from "../guard/secret-redact.js";
 import { findProtectedPathHitForFile } from "../protected-paths.js";
 import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
 import { BUILTIN_WORKFLOW_TEMPLATES } from "./builtin-templates.js";

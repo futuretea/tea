@@ -1,0 +1,6 @@
+rule: "graph/forbid/no-guardrails-secret-redact-import"
+fail_expect:
+  - file: "src/core/workflow/bad-redact.ts"
+    line: 1
+  - file: "src/extensions/btw/bad-scan.ts"
+    line: 1

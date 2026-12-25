@@ -25,7 +25,7 @@ import {
   readLatestRouteBranchState,
 } from "../../core/config/routing/engine.js";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { isPlanExtensionEnabled, readSessionPlanState } from "../plan/plan-state.js";
 import { ROUTE_STATE_CHANGED_EVENT, registerRouterCommands } from "./commands.js";
 

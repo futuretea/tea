@@ -3,7 +3,7 @@ import type { GuardrailsConfig } from "../../core/config-schema.js";
 import { FileReadLedger } from "../../core/guard/read-ledger.js";
 import { RunawayLoopGuard } from "../../core/guard/runaway-guard.js";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 
 export interface OptionalGuardsState {
   readonly readLedger: FileReadLedger;

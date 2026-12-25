@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, lstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
-import { redactHighConfidenceSecrets } from "../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../core/guard/secret-redact.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import { scrubSubprocessEnv } from "../core/guard/subprocess-env.js";
 

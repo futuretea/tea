@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { redactHighConfidenceSecrets } from "../../guardrails.js";
+import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import { scrubSubprocessEnv } from "../../guard/subprocess-env.js";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 

@@ -14,7 +14,7 @@ import {
 } from "../core/config/web/config.js";
 import type { WebFetchImpl } from "../core/config/web/providers.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../core/guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../core/guard/secret-redact.js";
 import { WEB_TOOL_NAMES, createWebToolDefinitions } from "../core/config/web/tools.js";
 
 const WEB_TOOL_NAME_SET = new Set<string>(WEB_TOOL_NAMES);

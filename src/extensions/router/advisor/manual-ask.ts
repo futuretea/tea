@@ -10,7 +10,7 @@ import {
   renderAdvisorResultLines,
 } from "../../../core/config/advisor/render.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../../core/guard/terminal-sanitize.js";
-import { redactHighConfidenceSecrets } from "../../../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../../../core/guard/secret-redact.js";
 import { makeToggleableLinesComponent } from "../../../core/tui/action-hint.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../../session/branch-state.js";

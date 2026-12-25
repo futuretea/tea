@@ -7,7 +7,7 @@ import type { GuardrailsConfig, ProtectedPathRule } from "../config-schema.js";
 import { resolveBundledToolBinary } from "../config/bundled-tools.js";
 import { writeFileExclusive } from "../fs-atomic.js";
 import { scrubSubprocessEnv } from "../guard/subprocess-env.js";
-import { scanHighConfidenceSecrets } from "../guardrails.js";
+import { scanHighConfidenceSecrets } from "../guard/secret-redact.js";
 import { canonicalizePathBestEffort, findProtectedPathHitForFile } from "../protected-paths.js";
 
 export const MAX_TWL_SOURCE_BYTES = 256 * 1024;

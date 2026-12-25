@@ -9,7 +9,7 @@ import {
 } from "../core/config/default-model-store.js";
 import { isVirtualModelLike } from "../core/config/routing/config.js";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-schema.js";
-import { redactHighConfidenceSecrets } from "../core/guardrails.js";
+import { redactHighConfidenceSecrets } from "../core/guard/secret-redact.js";
 import type { PickerModelItem } from "../core/tui/model-picker-state.js";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
 import {
