@@ -87,6 +87,22 @@ function detectTurnOutcome(messages: unknown): TurnTimingOutcome {
   return "completed";
 }
 
+const BG_TASK_ACTION_LABELS: ReadonlyMap<string, string> = new Map([
+  ["start", "Starting background task"],
+  ["stop", "Stopping background task"],
+  ["logs", "Reading task logs"],
+  ["list", "Listing background tasks"],
+]);
+
+const WORKFLOW_STEP_ACTION_LABELS: ReadonlyMap<string, string> = new Map([
+  ["start", "Starting workflow"],
+  ["status", "Checking workflow status"],
+  ["begin", "Starting workflow step"],
+  ["dispatch_delegated", "Waiting on workflow agent"],
+  ["complete", "Completing workflow step"],
+  ["finish", "Finishing workflow"],
+]);
+
 const TOOL_LABEL_FORMATTERS: Readonly<Record<string, (rec: Record<string, unknown>, toolName: string) => string>> = {
   find: (rec) => {
     const pattern = clippedArg(rec.pattern, 28);
@@ -119,6 +135,16 @@ const TOOL_LABEL_FORMATTERS: Readonly<Record<string, (rec: Record<string, unknow
     return url ? `Fetching ${url}` : "Fetching web page";
   },
   todo_write: () => "Updating todo",
+  ask_user: () => "Waiting for input",
+  html_view: () => "Waiting on HTML view",
+  advisor: () => "Consulting advisor",
+  background_task: (rec) =>
+    (typeof rec.action === "string" ? BG_TASK_ACTION_LABELS.get(rec.action) : undefined) ?? "Managing background task",
+  plan_submit: () => "Submitting plan",
+  workflow_draft: (rec) => (rec.action === "save" ? "Saving workflow" : "Validating workflow"),
+  workflow_step: (rec) =>
+    (typeof rec.action === "string" ? WORKFLOW_STEP_ACTION_LABELS.get(rec.action) : undefined) ?? "Running workflow step",
+  read_referenced_session: () => "Reading referenced session",
 };
 
 export function formatToolWorkingLabel(toolName: string, args: unknown): string {

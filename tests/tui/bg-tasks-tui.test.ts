@@ -522,6 +522,7 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     const tool = harness.tools.get(BG_TASK_TOOL_NAME)!;
 
     const widgetCalls: Array<{ key: string; mounted: boolean; placement?: string; disposed?: boolean }> = [];
+    const tuiStatuses = new Map<string, string | undefined>();
     let activeComponent: { render(w: number): string[]; dispose?(): void } | undefined;
     const ctx = {
       cwd,
@@ -530,7 +531,7 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
       sessionManager: { getEntries: () => [], getBranch: () => [] },
       ui: {
         notify() {},
-        setStatus() {},
+        setStatus(key: string, text: string | undefined) { tuiStatuses.set(key, text); },
         setWidget(
           key: string,
           factory: ((tui: { requestRender(): void }, theme: FooterThemeAdapter) => { render(w: number): string[]; dispose?(): void }) | undefined,
@@ -557,6 +558,7 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     );
     const id = started.details.task.id as string;
     expect(widgetCalls.at(-1)).toEqual({ key: BG_TASKS_WIDGET_KEY, mounted: true, placement: "belowEditor" });
+    expect(tuiStatuses.get(BG_TASKS_STATUS_KEY)).toBeUndefined();
     expect(activeComponent).toBeDefined();
 
     for (const cols of [60, 80, 120]) {
@@ -590,6 +592,7 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     await tool.execute("w2", { action: "stop", id }, undefined, undefined, ctx);
     await waitFor(() => manager.runningCount() === 0);
     expect(widgetCalls.at(-1)).toEqual({ key: BG_TASKS_WIDGET_KEY, mounted: false });
+    expect(tuiStatuses.get(BG_TASKS_STATUS_KEY)).toBeUndefined();
 
     // 60-col long label preserves elapsed time, narrow widths (<6) never overflow, and RPC mode never calls setWidget
     const longTask = {
@@ -616,6 +619,7 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     }
 
     let rpcWidgetCalls = 0;
+    const rpcStatuses = new Map<string, string | undefined>();
     const rpcCtx = {
       cwd,
       hasUI: true,
@@ -623,11 +627,25 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
       sessionManager: { getEntries: () => [], getBranch: () => [] },
       ui: {
         notify() {},
-        setStatus() {},
+        setStatus(key: string, text: string | undefined) { rpcStatuses.set(key, text); },
         setWidget() { rpcWidgetCalls += 1; },
       },
     } as unknown as ExtensionContext;
+    // RPC mode skips setWidget even when present, keeping the footer status badge as fallback
+    const rpcStarted = await tool.execute(
+      "w-rpc",
+      { action: "start", command: `${JSON.stringify(process.execPath)} -e "setInterval(() => {}, 1000);"`, label: "rpc worker" },
+      undefined,
+      undefined,
+      rpcCtx,
+    );
+    expect(rpcWidgetCalls).toBe(0);
+    expect(rpcStatuses.get(BG_TASKS_STATUS_KEY)).toBe("[bg: 1 running · /tasks]");
     for (const fn of harness.handlers.get("session_start") ?? []) await fn({ type: "session_start" }, rpcCtx);
+    expect(rpcStatuses.get(BG_TASKS_STATUS_KEY)).toBe("[bg: 1 running · /tasks]");
+    await tool.execute("w-rpc-stop", { action: "stop", id: rpcStarted.details.task.id as string }, undefined, undefined, rpcCtx);
+    await waitFor(() => manager.runningCount() === 0);
+    expect(rpcStatuses.get(BG_TASKS_STATUS_KEY)).toBeUndefined();
     for (const fn of harness.handlers.get("session_shutdown") ?? []) await fn({ type: "session_shutdown", reason: "exit" }, rpcCtx);
     expect(rpcWidgetCalls).toBe(0);
   });

@@ -165,7 +165,8 @@ function syncBgStatusBar(ctx: ExtensionContext | null, manager: BgProcessManager
   } | undefined;
   const runningTasks = manager.list().filter((t) => t.status === "running");
   const running = runningTasks.length;
-  ui?.setStatus?.(BG_TASKS_STATUS_KEY, running > 0 ? `[bg: ${running} running · /tasks]` : undefined);
+  const canMountWidget = isInteractiveTuiMode(ctx) && typeof ui?.setWidget === "function";
+  ui?.setStatus?.(BG_TASKS_STATUS_KEY, !canMountWidget && running > 0 ? `[bg: ${running} running · /tasks]` : undefined);
   if (!isInteractiveTuiMode(ctx) || typeof ui?.setWidget !== "function") return;
   if (running === 0) {
     ui.setWidget(BG_TASKS_WIDGET_KEY, undefined);

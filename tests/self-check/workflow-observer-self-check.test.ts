@@ -23,8 +23,18 @@ interface MockHarness {
   readonly notifications: Array<{ text: string; level?: string }>;
   readonly statuses: Map<string, string | undefined>;
   readonly widgets: Map<string, unknown>;
-  makeCtx(cwd: string, mode?: string): ExtensionContext;
+  makeCtx(cwd: string, mode?: string, options?: { hasUI?: boolean; includeSetWidget?: boolean }): ExtensionContext;
   emit(eventName: string, event: unknown, ctx: ExtensionContext): Promise<unknown[]>;
+}
+
+const PLAIN_THEME = { fg: (_c: string, text: string) => text, bold: (text: string) => text };
+
+function renderWorkflowWidgetText(harness: MockHarness): string {
+  const factory = harness.widgets.get("tea-workflow-active") as
+    | ((tui: unknown, theme: typeof PLAIN_THEME) => { render(w: number): string[] })
+    | undefined;
+  if (typeof factory !== "function") return "";
+  return factory({}, PLAIN_THEME).render(120).join("\n");
 }
 
 function createHarness(): MockHarness {
@@ -46,10 +56,10 @@ function createHarness(): MockHarness {
     notifications,
     statuses,
     widgets,
-    makeCtx(cwd: string, mode = "tui"): ExtensionContext {
+    makeCtx(cwd: string, mode = "tui", options?: { hasUI?: boolean; includeSetWidget?: boolean }): ExtensionContext {
       return {
         cwd,
-        hasUI: mode === "tui",
+        hasUI: options?.hasUI ?? mode === "tui",
         mode,
         sessionManager: {
           getBranch: () => harness.entries,
@@ -60,10 +70,14 @@ function createHarness(): MockHarness {
         ui: {
           notify: (text: string, level?: string) => notifications.push({ text, level }),
           setStatus: (key: string, text: string | undefined) => statuses.set(key, text),
-          setWidget: (key: string, content: unknown) => {
-            if (content === undefined) widgets.delete(key);
-            else widgets.set(key, content);
-          },
+          ...(options?.includeSetWidget === false
+            ? {}
+            : {
+                setWidget: (key: string, content: unknown) => {
+                  if (content === undefined) widgets.delete(key);
+                  else widgets.set(key, content);
+                },
+              }),
           setHeader: () => {},
           setFooter: () => {},
           setEditorComponent: () => {},
@@ -169,8 +183,9 @@ describe("workflow observer extension self-check", () => {
       },
     );
     await harness.emit("session_start", {}, ctx);
-    expect(harness.statuses.get("tea-workflow")).toBe("[WF:sample-flow 0/1]");
     expect(harness.widgets.has("tea-workflow-active")).toBe(true);
+    expect(renderWorkflowWidgetText(harness)).toContain("sample-flow (0/1)");
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
 
     // Repeated /reload does not append duplicate pin entries
     const pinCountBefore = harness.entries.filter(
@@ -212,10 +227,22 @@ describe("workflow observer extension self-check", () => {
     expect(harness.statuses.get("tea-workflow")).toBeUndefined();
     expect(harness.widgets.has("tea-workflow-active")).toBe(false);
 
-    // Non-TUI mode never mounts widget
+    // Non-TUI / RPC mode never mounts widget and retains footer status badge fallback
     const printCtx = harness.makeCtx(repo, "print");
     await wfCmd!.handler(`attach "${runPath}"`, printCtx);
     expect(harness.widgets.has("tea-workflow-active")).toBe(false);
+    expect(harness.statuses.get("tea-workflow")).toBe("[WF:sample-flow 0/1]");
+
+    const rpcCtx = harness.makeCtx(repo, "rpc", { hasUI: true, includeSetWidget: true });
+    await harness.emit("session_start", {}, rpcCtx);
+    expect(harness.widgets.has("tea-workflow-active")).toBe(false);
+    expect(harness.statuses.get("tea-workflow")).toBe("[WF:sample-flow 0/1]");
+
+    // Non-widget TUI host (missing setWidget) also falls back to footer status badge
+    const noWidgetCtx = harness.makeCtx(repo, "tui", { hasUI: true, includeSetWidget: false });
+    await harness.emit("session_start", {}, noWidgetCtx);
+    expect(harness.widgets.has("tea-workflow-active")).toBe(false);
+    expect(harness.statuses.get("tea-workflow")).toBe("[WF:sample-flow 0/1]");
   });
 
   it("supports session_tree branch switching, persists explicit attach on auto-discovered runs, respects teaWorkflow=false opt-out, and reports TEA_WORKFLOW_BIN in doctor", async () => {
@@ -235,7 +262,8 @@ describe("workflow observer extension self-check", () => {
 
     // Auto-discovers flow-a on startup, and explicit /workflow attach persists the pin entry
     await harness.emit("session_start", {}, ctx);
-    expect(harness.statuses.get("tea-workflow")).toBe("[WF:flow-a 0/1]");
+    expect(renderWorkflowWidgetText(harness)).toContain("flow-a (0/1)");
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
     await wfCmd.handler(`attach "${runA}"`, ctx);
     const branchA = [...harness.entries];
     expect(
@@ -245,7 +273,8 @@ describe("workflow observer extension self-check", () => {
     // Switch session_tree to branch B pinned to flow-b
     harness.entries = [{ type: "custom", customType: "tea-workflow-active-run", data: { runPath: runB } }];
     await harness.emit("session_tree", {}, ctx);
-    expect(harness.statuses.get("tea-workflow")).toBe("[WF:flow-b 0/1]");
+    expect(renderWorkflowWidgetText(harness)).toContain("flow-b (0/1)");
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
 
     // Switch session_tree to branch C explicitly detached
     harness.entries = [{ type: "custom", customType: "tea-workflow-active-run", data: { runPath: null } }];
@@ -445,8 +474,9 @@ describe("workflow observer extension self-check", () => {
       },
       ctx,
     );
-    expect(harness.statuses.get("tea-workflow")).toContain("pin-flow");
     expect(harness.widgets.get("tea-workflow-active")).toBeDefined();
+    expect(renderWorkflowWidgetText(harness)).toContain("pin-flow");
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
 
     // 3. isError: true does NOT switch tracked run to r2, but still refreshes the already-tracked r1 snapshot
     writeRun(runPath1, "pin-flow", "blocked", 5);
@@ -462,6 +492,12 @@ describe("workflow observer extension self-check", () => {
       },
       ctx,
     );
+    expect(renderWorkflowWidgetText(harness)).toContain("Blocked");
+    expect(harness.statuses.get("tea-workflow")).toBeUndefined();
+
+    // Verify RPC fallback surfaces BLOCKED in footer status badge when widget cannot mount
+    const rpcCtx = harness.makeCtx(repo, "rpc", { hasUI: true, includeSetWidget: true });
+    await harness.emit("before_agent_start", { systemPromptOptions: { contextFiles: [], skills: [], sections: {} } }, rpcCtx);
     expect(harness.statuses.get("tea-workflow")).toContain("BLOCKED");
 
     // 4. session_shutdown clears status, widget, and tracked run state

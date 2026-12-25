@@ -73,7 +73,8 @@ function syncWorkflowUi(
       options?: { placement?: "aboveEditor" | "belowEditor" },
     ) => void;
   };
-  ui.setStatus?.(WORKFLOW_STATUS_KEY, formatWorkflowFooterBadge(snapshot));
+  const canMountWidget = isInteractiveTuiMode(ctx) && typeof ui.setWidget === "function";
+  ui.setStatus?.(WORKFLOW_STATUS_KEY, !canMountWidget ? formatWorkflowFooterBadge(snapshot) : undefined);
   if (state) {
     state.lastSyncedUi = ctx.ui;
     state.lastSyncedSnapshot = snapshot;

@@ -2066,6 +2066,21 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(formatToolWorkingLabel("parallel_readonly_subagents", { tasks: [{}, {}, {}] })).toBe("Waiting on 3 subagents");
     expect(formatToolWorkingLabel("parallel_readonly_subagents", {})).toBe("Waiting on subagents");
     expect(formatToolWorkingLabel("todo_write", { tasks: [] })).toBe("Updating todo");
+    expect(formatToolWorkingLabel("ask_user", { questions: [] })).toBe("Waiting for input");
+    expect(formatToolWorkingLabel("html_view", { title: "Demo" })).toBe("Waiting on HTML view");
+    expect(formatToolWorkingLabel("advisor", { question: "Check" })).toBe("Consulting advisor");
+    expect(formatToolWorkingLabel("background_task", { action: "start" })).toBe("Starting background task");
+    expect(formatToolWorkingLabel("background_task", { action: "stop" })).toBe("Stopping background task");
+    expect(formatToolWorkingLabel("background_task", { action: "logs" })).toBe("Reading task logs");
+    expect(formatToolWorkingLabel("background_task", { action: "list" })).toBe("Listing background tasks");
+    expect(formatToolWorkingLabel("background_task", { action: "constructor" })).toBe("Managing background task");
+    expect(formatToolWorkingLabel("plan_submit", { summary: "Done" })).toBe("Submitting plan");
+    expect(formatToolWorkingLabel("workflow_draft", { action: "validate" })).toBe("Validating workflow");
+    expect(formatToolWorkingLabel("workflow_draft", { action: "save" })).toBe("Saving workflow");
+    expect(formatToolWorkingLabel("workflow_step", { action: "start" })).toBe("Starting workflow");
+    expect(formatToolWorkingLabel("workflow_step", { action: "dispatch_delegated" })).toBe("Waiting on workflow agent");
+    expect(formatToolWorkingLabel("workflow_step", { action: "toString" })).toBe("Running workflow step");
+    expect(formatToolWorkingLabel("read_referenced_session", { action: "outline" })).toBe("Reading referenced session");
     expect(formatToolWorkingLabel("bash", { command: `curl -H "Authorization: ${fakeToken}"` })).not.toContain(fakeToken);
 
     expect(formatWorkingStatusMessage({ phase: "starting", activeToolLabels: [], elapsedMs: 0 })).toBe("Brewing");
