@@ -2163,4 +2163,271 @@ describe("readonly subagent policy and Pi 1.9.0 SDK isolation", () => {
     expect(await racingSteer).toEqual({ ok: false, error: "Subagent is no longer accepting steering." });
     expect(lateEvents).toEqual([]);
   });
+
+  it("steers a wrap-up reminder at the soft deadline so cooperative subagents finish cleanly before hard timeout", async () => {
+    const { buildSoftDeadlineSteerMessage, resolveSoftTimeoutDelayMs } = await import("../../src/core/subagent-policy.js");
+    expect(resolveSoftTimeoutDelayMs(1000)).toBe(600);
+    expect(resolveSoftTimeoutDelayMs(1000, 0)).toBeUndefined();
+    expect(resolveSoftTimeoutDelayMs(1000, 1)).toBeUndefined();
+    expect(resolveSoftTimeoutDelayMs(50)).toBeUndefined();
+    expect(buildSoftDeadlineSteerMessage(500)).toContain("<1s");
+    expect(buildSoftDeadlineSteerMessage(40_000)).toContain("40s");
+    expect(buildSoftDeadlineSteerMessage(125_000)).toContain("2m 5s");
+    expect(buildSoftDeadlineSteerMessage(9.6 * 3600 * 1000)).toContain("9h 36m");
+    expect(buildSoftDeadlineSteerMessage(2.8 * 24 * 3600 * 1000)).toContain("2d 19h");
+
+    const repo = makeTempDir("tea-subagent-soft-deadline-repo-");
+    const agentDir = makeTempDir("tea-subagent-soft-deadline-agent-");
+    writeFileSync(join(repo, "note.txt"), "important fact\n", "utf8");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+
+    const activities: SubagentActivityEvent[] = [];
+    let turn = 0;
+    let sawSoftDeadlineSteer = false;
+
+    const result = await runSubagent({
+      prompt: "Investigate note.txt thoroughly",
+      cwd: repo,
+      agentDir,
+      capability: "readonly",
+      maxTurns: 4,
+      timeoutMs: 600,
+      softTimeoutRatio: 0.25,
+      model,
+      modelRuntime: runtime,
+      onActivity: (ev) => {
+        activities.push(ev);
+      },
+      streamFn: (m: unknown, ctxArg: unknown, opts: unknown) => {
+        turn += 1;
+        const mod = m as { api: string; provider: string; id: string };
+        const signal = (opts as { signal?: AbortSignal } | undefined)?.signal;
+        const msgs = JSON.stringify((ctxArg as { messages?: unknown })?.messages ?? []);
+        if (msgs.includes("[tea-subagent] Time check:")) {
+          sawSoftDeadlineSteer = true;
+        }
+        if (turn === 1) {
+          // Spend >150ms on turn 1 so the soft deadline (150ms) fires before turn 2 while hard timeout (600ms) has not.
+          return makeAssistantStream(
+            {
+              role: "assistant",
+              content: [{ type: "toolCall", id: "tc-soft-1", name: "read", arguments: { path: "note.txt" } }],
+              api: mod.api,
+              provider: mod.provider,
+              model: mod.id,
+              usage: makeUsage(),
+              stopReason: "toolUse",
+              timestamp: Date.now(),
+            },
+            220,
+            signal,
+          );
+        }
+        return makeAssistantStream({
+          role: "assistant",
+          content: [{ type: "text", text: sawSoftDeadlineSteer ? "Wrapped up cleanly on soft deadline." : "Finished without steer." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        });
+      },
+    });
+
+    expect(sawSoftDeadlineSteer).toBe(true);
+    expect(result.status).toBe("completed");
+    expect(result.summary).toBe("Wrapped up cleanly on soft deadline.");
+    expect(activities.some((a) => a.kind === "steer" && a.detail?.includes("soft-deadline wrap-up"))).toBe(true);
+
+    // P0 regression: clean stop completion after soft deadline (including maxTurns: 1) must NOT force an extra turn or turn_budget_exceeded.
+    let singleTurnCalls = 0;
+    const singleTurnActivities: SubagentActivityEvent[] = [];
+    const cleanSingle = await runSubagent({
+      prompt: "Quick single-turn answer that finishes after soft deadline",
+      cwd: repo,
+      agentDir,
+      capability: "readonly",
+      maxTurns: 1,
+      timeoutMs: 600,
+      softTimeoutRatio: 0.2,
+      model,
+      modelRuntime: runtime,
+      onActivity: (ev) => singleTurnActivities.push(ev),
+      streamFn: (m: unknown, _ctxArg: unknown, opts: unknown) => {
+        singleTurnCalls += 1;
+        const mod = m as { api: string; provider: string; id: string };
+        const signal = (opts as { signal?: AbortSignal } | undefined)?.signal;
+        return makeAssistantStream(
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Completed cleanly on turn 1." }],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "stop",
+            timestamp: Date.now(),
+          },
+          180,
+          signal,
+        );
+      },
+    });
+    expect(singleTurnCalls).toBe(1);
+    expect(cleanSingle.status).toBe("completed");
+    expect(cleanSingle.summary).toBe("Completed cleanly on turn 1.");
+    expect(singleTurnActivities.some((a) => a.kind === "steer")).toBe(false);
+  });
+
+  it("retains streamed partial assistant text on timeout/abort and labels incomplete evidence in formatSubagentOutput", async () => {
+    const { formatSubagentOutput } = await import("../../src/extensions/subagent/subagent-slash.js");
+    const repo = makeTempDir("tea-subagent-partial-repo-");
+    const agentDir = makeTempDir("tea-subagent-partial-agent-");
+    const { runtime, model } = await createOfflineRuntime(agentDir);
+
+    const result = await runSubagent({
+      prompt: "Stream partial findings before hard timeout",
+      cwd: repo,
+      agentDir,
+      capability: "readonly",
+      maxTurns: 2,
+      timeoutMs: 180,
+      softTimeoutRatio: 0,
+      model,
+      modelRuntime: runtime,
+      streamFn: (m: unknown, _ctxArg: unknown, opts: unknown) => {
+        const mod = m as { api: string; provider: string; id: string };
+        const signal = (opts as { signal?: AbortSignal } | undefined)?.signal;
+        const partialMsg = {
+          role: "assistant",
+          content: [{ type: "text", text: "Checked auth.ts: found missing nonce validation." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+        const abortedEmptyMsg = {
+          ...partialMsg,
+          content: [],
+          stopReason: "aborted",
+        };
+        const donePromise = new Promise<Record<string, unknown>>((resolveMsg) => {
+          const timer = setTimeout(() => resolveMsg(partialMsg), 5000);
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolveMsg(abortedEmptyMsg);
+          };
+          if (signal?.aborted) onAbort();
+          else signal?.addEventListener("abort", onAbort, { once: true });
+        });
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "start", partial: { ...partialMsg, content: [] } };
+            yield {
+              type: "text_delta",
+              contentIndex: 0,
+              delta: "Checked auth.ts: found missing nonce validation.",
+              partial: partialMsg,
+            };
+            const finalMsg = await donePromise;
+            if (finalMsg.stopReason === "aborted") {
+              yield { type: "error", reason: "aborted", error: finalMsg };
+            } else {
+              yield { type: "done", reason: "stop", message: finalMsg };
+            }
+          },
+          result: () => donePromise,
+        };
+      },
+    });
+
+    expect(result.status).toBe("timeout");
+    expect(result.summary).toBe("Checked auth.ts: found missing nonce validation.");
+
+    const formattedTimeout = formatSubagentOutput("subagent", result);
+    expect(formattedTimeout).toContain("Partial output produced before timeout (incomplete evidence, not a final conclusion):");
+    expect(formattedTimeout).toContain("Checked auth.ts: found missing nonce validation.");
+
+    const formattedCompleted = formatSubagentOutput("subagent", { ...result, status: "completed" });
+    expect(formattedCompleted).not.toContain("Partial output produced before");
+    expect(formattedCompleted).toContain("Checked auth.ts: found missing nonce validation.");
+
+    const formattedError = formatSubagentOutput("subagent", { ...result, status: "error", error: "provider 503" });
+    expect(formattedError).toContain("Error: provider 503");
+    expect(formattedError).toContain("Partial output produced before failure (incomplete evidence, not a final conclusion):");
+
+    // P1 regression: multi-turn run where Turn 1 emitted preamble text + toolCall and Turn 2 streamed partial findings before abort
+    // must prefer Turn 2's streamed partial findings over Turn 1's preamble.
+    writeFileSync(join(repo, "auth.ts"), "export const ok = true;\n", "utf8");
+    let multiTurn = 0;
+    const multiRes = await runSubagent({
+      prompt: "Inspect auth.ts then report",
+      cwd: repo,
+      agentDir,
+      capability: "readonly",
+      maxTurns: 4,
+      timeoutMs: 260,
+      softTimeoutRatio: 0,
+      model,
+      modelRuntime: runtime,
+      streamFn: (m: unknown, _ctxArg: unknown, opts: unknown) => {
+        multiTurn += 1;
+        const mod = m as { api: string; provider: string; id: string };
+        const signal = (opts as { signal?: AbortSignal } | undefined)?.signal;
+        if (multiTurn === 1) {
+          return makeAssistantStream({
+            role: "assistant",
+            content: [
+              { type: "text", text: "Let me inspect auth.ts first." },
+              { type: "toolCall", id: "tc-multi-1", name: "read", arguments: { path: "auth.ts" } },
+            ],
+            api: mod.api,
+            provider: mod.provider,
+            model: mod.id,
+            usage: makeUsage(),
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          });
+        }
+        const turn2Partial = {
+          role: "assistant",
+          content: [{ type: "text", text: "Turn 2 finding: missing CSRF check." }],
+          api: mod.api,
+          provider: mod.provider,
+          model: mod.id,
+          usage: makeUsage(),
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+        const turn2Aborted = { ...turn2Partial, content: [], stopReason: "aborted" };
+        const done = new Promise<Record<string, unknown>>((resolveMsg) => {
+          const t = setTimeout(() => resolveMsg(turn2Partial), 5000);
+          const onAbort = () => {
+            clearTimeout(t);
+            resolveMsg(turn2Aborted);
+          };
+          if (signal?.aborted) onAbort();
+          else signal?.addEventListener("abort", onAbort, { once: true });
+        });
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "start", partial: { ...turn2Partial, content: [] } };
+            yield { type: "text_delta", contentIndex: 0, delta: "Turn 2 finding: missing CSRF check.", partial: turn2Partial };
+            const finalMsg = await done;
+            yield finalMsg.stopReason === "aborted"
+              ? { type: "error", reason: "aborted", error: finalMsg }
+              : { type: "done", reason: "stop", message: finalMsg };
+          },
+          result: () => done,
+        };
+      },
+    });
+    expect(multiTurn).toBe(2);
+    expect(multiRes.status).toBe("timeout");
+    expect(multiRes.summary).toBe("Turn 2 finding: missing CSRF check.");
+  });
 });

@@ -10,6 +10,7 @@ import {
   sanitizeSubagentDisplayText,
   sumSubagentUsageTokens,
 } from "../../core/subagent-activity.js";
+import { formatSubagentPartialBody } from "../../core/subagent/run-history.js";
 import type { SubagentResult } from "../../core/subagent-policy.js";
 import {
   formatRelativeAge,
@@ -457,15 +458,17 @@ export async function handleSubagentSlashCommand(args: SubagentSlashArgs): Promi
   await runAndNotifySlashSubagent(args.ctx, notice, args.runTask, { agent: parsed.agent, prompt: parsed.prompt }, args.publishResultCard);
 }
 
-function formatSubagentBody(summary: string, error: string | undefined): string {
+function formatSubagentBody(
+  status: SubagentResult["status"],
+  summary: string,
+  error: string | undefined,
+): string {
   const redactedSummary = summary ? redactHighConfidenceSecrets(summary).text : "";
   const redactedError = error ? redactHighConfidenceSecrets(error).text : undefined;
   const bounded = redactedSummary
     ? truncateHeadTail(redactedSummary, { maxChars: MAX_SINGLE_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" }).text
     : "";
-  if (bounded && redactedError) return `${bounded}\n\nError: ${redactedError}`;
-  if (redactedError) return `Error: ${redactedError}`;
-  return bounded || "(no summary returned)";
+  return formatSubagentPartialBody(status, bounded, redactedError) || "(no summary returned)";
 }
 
 export function formatSubagentOutput(
@@ -490,6 +493,6 @@ export function formatSubagentOutput(
     skippedSkills.length > 0
       ? `\nSkipped skills: ${skippedSkills.map((s) => `${s.name} (${s.reason})`).join(", ")}`
       : "";
-  const body = formatSubagentBody(res.summary, res.error);
+  const body = formatSubagentBody(res.status, res.summary, res.error);
   return `${parts.join(" ")}${warnings}\n\n${body}`;
 }

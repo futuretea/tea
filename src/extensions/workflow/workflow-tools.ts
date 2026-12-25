@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { formatModelRef } from "../../core/agent-cards.js";
-import { type SubagentRequest, runSubagent } from "../../core/subagent-policy.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
+import { type SubagentRequest, formatSubagentPartialBody, runSubagent } from "../../core/subagent-policy.js";
 import { SessionModelRuntimeCache, recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
 import { formatWorkflowStatusReport } from "../../core/workflow/run-render.js";
 import { type WorkflowRunSnapshot, readWorkflowRunSnapshot } from "../../core/workflow/run-snapshot.js";
@@ -303,10 +304,12 @@ async function handleDispatchDelegated(
     observer.refreshRun(ctx, { notifyOnTerminal: false, force: true });
   }
 
+  const redactedSummary = subResult.summary ? redactHighConfidenceSecrets(subResult.summary).text : "";
+  const redactedError = subResult.error ? redactHighConfidenceSecrets(subResult.error).text : undefined;
+  const formattedBody = formatSubagentPartialBody(subResult.status, redactedSummary, redactedError);
   const outputText = [
     `Delegated attempt ${attempt.attemptId} (${attempt.nodeId}) bound to ${executionBody} -> ${subResult.status}`,
-    subResult.error ? `Error: ${subResult.error}` : "",
-    subResult.summary,
+    formattedBody,
   ].filter(Boolean).join("\n\n");
   return textResult(
     outputText,

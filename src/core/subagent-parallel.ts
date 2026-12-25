@@ -7,6 +7,7 @@ import {
   mergeSubagentUsages,
   sumSubagentUsageTokens,
 } from "./subagent-activity.js";
+import { formatSubagentPartialBody } from "./subagent/run-history.js";
 import {
   type SubagentActivityEvent,
   type SubagentRequest,
@@ -145,12 +146,6 @@ function applyParallelTaskActivity(liveItem: ParallelTaskProgressItem, event: Su
   if (event.kind !== "usage_update") {
     liveItem.lastActivity = formatSubagentActivity(event);
   }
-}
-
-function formatParallelBody(summary: string, error: string | undefined): string {
-  if (summary && error) return `${summary}\n\nError: ${error}`;
-  if (error) return `Error: ${error}`;
-  return summary;
 }
 
 function applyParallelTaskOutcome(liveItem: ParallelTaskProgressItem, result: SubagentResult): void {
@@ -327,7 +322,7 @@ export function formatParallelSubagentOutput(res: ParallelReadonlySubagentsResul
     const boundedSummary = redactedSummary
       ? truncateHeadTail(redactedSummary, { maxChars: MAX_PARALLEL_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" }).text
       : "";
-    const body = formatParallelBody(boundedSummary, redactedError) || "(no summary returned)";
+    const body = formatSubagentPartialBody(result.status, boundedSummary, redactedError) || "(no summary returned)";
     return `${meta}${warnings}\n\n${body}`;
   });
   return `${header}\n\n${blocks.join("\n\n---\n\n")}`;

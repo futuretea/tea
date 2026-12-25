@@ -25,38 +25,25 @@ import {
   summarizeSubagentToolInput,
 } from "./subagent-activity.js";
 import {
-  DEFAULT_SUBAGENT_MAX_TURNS,
-  DEFAULT_SUBAGENT_TIMEOUT_MS,
-  HARD_MAX_SUBAGENT_TIMEOUT_MS,
-  HARD_MAX_SUBAGENT_TURNS,
-  READONLY_SUBAGENT_EXCLUDED_TOOLS,
-  READONLY_SUBAGENT_TOOLS,
-  SHELL_SUBAGENT_TOOLS,
-  SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
-  type SubagentBudget,
-  type SubagentLiveController,
-  type SubagentLivePolicy,
-  type SubagentSteerResult,
-  WRITE_SUBAGENT_TOOLS,
-  attachSubagentLiveController,
-  clampEphemeralCacheRetention,
-  createSubagentIsolationSettings,
-  evaluateSubagentToolBlock,
-  isReadonlyToolAllowed,
-  isTurnBudgetReached,
-  recordSubagentMutation,
-  resolveSubagentBudget,
-  resolveSubagentTools,
-  shouldEmitFinalTurnNotice,
+  DEFAULT_SUBAGENT_MAX_TURNS, DEFAULT_SUBAGENT_SOFT_TIMEOUT_RATIO, DEFAULT_SUBAGENT_TIMEOUT_MS,
+  HARD_MAX_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TURNS, READONLY_SUBAGENT_EXCLUDED_TOOLS,
+  READONLY_SUBAGENT_TOOLS, SHELL_SUBAGENT_TOOLS, SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
+  type SubagentBudget, type SubagentLiveController, type SubagentLivePolicy, type SubagentSteerResult,
+  WRITE_SUBAGENT_TOOLS, attachSubagentLiveController, buildSoftDeadlineSteerMessage,
+  clampEphemeralCacheRetention, clearCommittedPartialText, createSubagentIsolationSettings,
+  evaluateSubagentToolBlock, handleSubagentTurnEnd, isReadonlyToolAllowed,
+  isTurnBudgetReached, recordSubagentMutation, resolveSoftTimeoutDelayMs, resolveSubagentBudget,
+  resolveSubagentTools, scheduleSubagentSoftDeadline, shouldEmitFinalTurnNotice,
 } from "./subagent/subagent-isolation.js";
+import { extractPartialAssistantText, formatSubagentPartialBody } from "./subagent/run-history.js";
 
 export {
-  DEFAULT_SUBAGENT_MAX_TURNS, DEFAULT_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TURNS,
+  DEFAULT_SUBAGENT_MAX_TURNS, DEFAULT_SUBAGENT_SOFT_TIMEOUT_RATIO, DEFAULT_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_TURNS,
   READONLY_SUBAGENT_EXCLUDED_TOOLS, READONLY_SUBAGENT_TOOLS, SHELL_SUBAGENT_TOOLS, SUBAGENT_ALWAYS_EXCLUDED_TOOLS,
   type SubagentActivityEvent, SubagentActivityLog, type SubagentBudget, type SubagentLiveController, type SubagentLivePolicy, type SubagentLiveProgress,
-  type SubagentSteerResult, type SubagentStepRecord, type SubagentUsageTotals, WRITE_SUBAGENT_TOOLS, clampEphemeralCacheRetention,
-  createSubagentIsolationSettings, formatSubagentActivity, isReadonlyToolAllowed, isTurnBudgetReached,
-  resolveSubagentBudget, resolveSubagentTools, shouldEmitFinalTurnNotice, summarizeSubagentToolInput,
+  type SubagentSteerResult, type SubagentStepRecord, type SubagentUsageTotals, WRITE_SUBAGENT_TOOLS, buildSoftDeadlineSteerMessage, clampEphemeralCacheRetention,
+  createSubagentIsolationSettings, formatSubagentActivity, formatSubagentPartialBody, isReadonlyToolAllowed, isTurnBudgetReached,
+  resolveSoftTimeoutDelayMs, resolveSubagentBudget, resolveSubagentTools, shouldEmitFinalTurnNotice, summarizeSubagentToolInput,
 };
 
 export type SubagentEffortPolicy =
@@ -95,6 +82,8 @@ export interface SubagentRequest {
   resolvePolicy?: () => SubagentLivePolicy;
   maxTurns?: number;
   timeoutMs?: number;
+  /** Optional soft-deadline ratio in (0, 1) to steer wrap-up before hard timeout (default 0.6; 0 disables). */
+  softTimeoutRatio?: number;
   signal?: AbortSignal;
   model?: unknown;
   thinkingLevel?: SubagentEffort;
@@ -179,6 +168,10 @@ interface SubagentRunTracker {
   timedOut: boolean;
   abortedByParent: boolean;
   mutated: boolean;
+  softDeadlineReached: boolean;
+  softDeadlineSteerEmitted: boolean;
+  hardDeadlineAtMs: number;
+  lastPartialAssistantText?: string;
   activityLog: SubagentActivityLog;
 }
 
@@ -198,10 +191,13 @@ function createThrottledPreviewEmitter(
   request: SubagentRequest,
   currentTurn: () => number,
   maxTurns: number | undefined,
+  tracker: SubagentRunTracker,
 ): (event: unknown) => void {
   let lastPreviewAt = 0;
   let lastKey = "";
   return (event) => {
+    const partial = extractPartialAssistantText((event as { message?: unknown }).message);
+    if (partial) tracker.lastPartialAssistantText = partial;
     const now = Date.now();
     if (now - lastPreviewAt < STREAM_PREVIEW_THROTTLE_MS) return;
     const { preview, streamLines } = extractSanitizedStreamTail((event as { message?: unknown }).message);
@@ -238,7 +234,7 @@ function createSubagentPolicyExtension(
   const blockedToolCallIds = new Set<string>();
   const currentTurn = () => (maxTurns !== undefined ? Math.min(maxTurns, tracker.turnsUsed + 1) : tracker.turnsUsed + 1);
   let finalTurnHintEmitted = false;
-  const onMessageUpdate = createThrottledPreviewEmitter(request, currentTurn, maxTurns);
+  const onMessageUpdate = createThrottledPreviewEmitter(request, currentTurn, maxTurns, tracker);
 
   return (pi: ExtensionAPI) => {
     pi.on("tool_call", (event) => {
@@ -276,15 +272,18 @@ function createSubagentPolicyExtension(
       return undefined;
     });
 
+    pi.on("message_start", (event) => {
+      if ((event.message as { role?: unknown } | undefined)?.role === "assistant") tracker.lastPartialAssistantText = undefined;
+    });
     pi.on("message_update", onMessageUpdate);
-
     pi.on("message_end", (event) => {
+      clearCommittedPartialText(tracker, event.message);
       if (tracker.activityLog.addMessageUsage(event.message)) {
         emitActivitySafe(request, { kind: "usage_update", turn: currentTurn(), maxTurns, usage: tracker.activityLog.getUsage() });
       }
     });
-
     pi.on("turn_start", () => {
+      tracker.lastPartialAssistantText = undefined;
       if (isTurnBudgetReached(tracker.turnsUsed, maxTurns)) {
         tracker.turnBudgetExceeded = true;
         triggerAbort();
@@ -292,15 +291,11 @@ function createSubagentPolicyExtension(
       }
       emitActivitySafe(request, { kind: "turn_start", turn: currentTurn(), maxTurns });
     });
-
     pi.on("turn_end", (event) => {
-      if (tracker.turnBudgetExceeded || tracker.timedOut || tracker.abortedByParent) return;
-      tracker.turnsUsed += 1;
-      const hasToolFollowup = Array.isArray(event.toolResults) && event.toolResults.length > 0;
-      if (hasToolFollowup && isTurnBudgetReached(tracker.turnsUsed, maxTurns)) {
-        tracker.turnBudgetExceeded = true;
-        triggerAbort();
-      }
+      handleSubagentTurnEnd({
+        pi, event, tracker, maxTurns, finalTurnHintEmitted, currentTurn, triggerAbort,
+        onSteerEvent: (turn, detail) => emitActivitySafe(request, { kind: "steer", turn, maxTurns, detail }),
+      });
     });
   };
 }
@@ -380,6 +375,7 @@ function buildSubagentResult(args: {
     rawStatus,
     sessionMessages: session?.messages,
     seededMessageCount,
+    partialAssistantText: tracker?.lastPartialAssistantText,
     err,
   });
   return {
@@ -483,6 +479,7 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
   let session: AgentSession | undefined;
   let seededMessageCount = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancelSoftDeadline: (() => void) | undefined;
   let detachLiveController: (() => void) | undefined;
   const tracker: SubagentRunTracker = {
     turnsUsed: 0,
@@ -490,6 +487,9 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
     timedOut: false,
     abortedByParent: false,
     mutated: false,
+    softDeadlineReached: false,
+    softDeadlineSteerEmitted: false,
+    hardDeadlineAtMs: start + budget.timeoutMs,
     activityLog: new SubagentActivityLog(),
   };
   const triggerAbort = () => { if (session) void session.abort(); };
@@ -512,18 +512,26 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
       return buildSubagentResult({ status: "aborted", start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount });
     }
 
+    tracker.hardDeadlineAtMs = Date.now() + budget.timeoutMs;
     timer = setTimeout(() => { tracker.timedOut = true; triggerAbort(); }, budget.timeoutMs);
     timer.unref?.();
+    cancelSoftDeadline = scheduleSubagentSoftDeadline({
+      timeoutMs: budget.timeoutMs, softTimeoutRatio: request.softTimeoutRatio,
+      onReached: () => { tracker.softDeadlineReached = true; },
+    });
     detachLiveController = attachSubagentLiveController({
-      session, signal: request.signal, tracker, maxTurns: budget.maxTurns, onLiveController: request.onLiveController,
+      session, signal: request.signal, tracker, maxTurns: budget.maxTurns,
+      onLiveController: request.onLiveController,
       onSteerEvent: (turn, detail) => emitActivitySafe(request, { kind: "steer", turn, maxTurns: budget.maxTurns, detail }),
     });
     await session.prompt(request.prompt, { expandPromptTemplates: false });
+    cancelSoftDeadline();
     detachLiveController();
     return buildSubagentResult({ status: resolveRunStatus(tracker, "completed"), start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount });
   } catch (err) {
     return buildSubagentResult({ status: resolveRunStatus(tracker, "error"), start, tools, capability, request, loadedSkills, requestedModelRef, tracker, session, seededMessageCount, err });
   } finally {
+    cancelSoftDeadline?.();
     detachLiveController?.();
     if (timer) clearTimeout(timer);
     request.signal?.removeEventListener("abort", onParentAbort);

@@ -350,4 +350,49 @@ describe("parallel read-only subagent orchestration", () => {
       cleanupSpilledOutputs();
     }
   });
+
+  it("labels partial summaries on timeout/aborted/turn_budget_exceeded while leaving completed outputs unlabeled", () => {
+    const formatted = formatParallelSubagentOutput({
+      total: 2,
+      completed: 1,
+      failed: 1,
+      maxConcurrency: 2,
+      durationMs: 30,
+      mutated: false,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+      results: [
+        {
+          id: "ok-1",
+          skippedSkills: [],
+          result: {
+            status: "completed",
+            summary: "Complete audit report.",
+            turnsUsed: 1,
+            durationMs: 10,
+            toolsAllowed: ["read"],
+            capability: "readonly",
+            loadedSkills: [],
+            mutated: false,
+          },
+        },
+        {
+          id: "to-2",
+          skippedSkills: [],
+          result: {
+            status: "timeout",
+            summary: "Inspected first 2 modules.",
+            turnsUsed: 3,
+            durationMs: 20,
+            toolsAllowed: ["read"],
+            capability: "readonly",
+            loadedSkills: [],
+            mutated: false,
+          },
+        },
+      ],
+    });
+    expect(formatted).toContain("Complete audit report.");
+    expect(formatted).toContain("Partial output produced before timeout (incomplete evidence, not a final conclusion):");
+    expect(formatted).toContain("Inspected first 2 modules.");
+  });
 });

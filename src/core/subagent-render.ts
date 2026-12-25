@@ -142,8 +142,7 @@ function renderAbnormalCollapsedLines(res: SubagentResult, width: number, theme:
   const sumText = res.summary.trim();
   if (errText) lines.push(...formatWrappedLeafLines(`Error: ${clipRedactedPreview(errText, 240)}`, width, meta.color, theme, 3, indent));
   if (sumText) {
-    const label = errText ? `Partial: ${clipRedactedPreview(sumText, 200)}` : clipRedactedPreview(sumText, 200);
-    lines.push(...formatWrappedLeafLines(label, width, "muted", theme, 2, indent));
+    lines.push(...formatWrappedLeafLines(`Partial: ${clipRedactedPreview(sumText, 200)}`, width, "muted", theme, 2, indent));
   } else if (!errText) {
     lines.push(truncateAnsiToWidth(`${indent}${theme.fg("dim", "⎿")} ${theme.fg("muted", "(no summary returned)")}`, width));
   }

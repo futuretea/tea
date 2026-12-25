@@ -50,6 +50,8 @@ export const DEFAULT_SUBAGENT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 // Cap at 7 days (well below Node's 32-bit signed setTimeout limit of ~24.85 days to prevent 1ms overflow).
 export const HARD_MAX_SUBAGENT_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_SUBAGENT_TIMEOUT_MS = 50;
+export const DEFAULT_SUBAGENT_SOFT_TIMEOUT_RATIO = 0.6;
+export const MIN_SUBAGENT_SOFT_TIMEOUT_MS = 100;
 
 export interface SubagentBudget {
   maxTurns?: number;
@@ -69,6 +71,135 @@ export function resolveSubagentBudget(input?: { maxTurns?: number; timeoutMs?: n
     : DEFAULT_SUBAGENT_TIMEOUT_MS;
 
   return { maxTurns, timeoutMs };
+}
+
+export function resolveSoftTimeoutDelayMs(
+  timeoutMs: number,
+  ratio: number | undefined = DEFAULT_SUBAGENT_SOFT_TIMEOUT_RATIO,
+): number | undefined {
+  if (!Number.isFinite(timeoutMs) || timeoutMs < MIN_SUBAGENT_SOFT_TIMEOUT_MS) return undefined;
+  const effectiveRatio = ratio ?? DEFAULT_SUBAGENT_SOFT_TIMEOUT_RATIO;
+  if (!Number.isFinite(effectiveRatio) || effectiveRatio <= 0 || effectiveRatio >= 1) return undefined;
+  const delayMs = Math.floor(timeoutMs * effectiveRatio);
+  return delayMs >= 1 && delayMs < timeoutMs ? delayMs : undefined;
+}
+
+export function formatSoftDeadlineRemaining(remainingMs: number): string {
+  const safeMs = Math.max(0, Math.floor(remainingMs));
+  if (safeMs < 1000) return "<1s";
+  const totalSec = Math.round(safeMs / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const totalMin = Math.floor(totalSec / 60);
+  if (totalMin < 60) {
+    const secs = totalSec % 60;
+    return secs > 0 ? `${totalMin}m ${secs}s` : `${totalMin}m`;
+  }
+  const totalHours = Math.floor(totalMin / 60);
+  if (totalHours < 24) {
+    const mins = totalMin % 60;
+    return mins > 0 ? `${totalHours}h ${mins}m` : `${totalHours}h`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+}
+
+export function buildSoftDeadlineSteerMessage(remainingMs: number): string {
+  const remaining = formatSoftDeadlineRemaining(remainingMs);
+  return `[tea-subagent] Time check: about ${remaining} of your wall-clock budget remain. Stop starting new explorations and synthesize your complete findings and answer now before the hard timeout stops this run.`;
+}
+
+export function emitSoftDeadlineSteerIfContinuing(params: {
+  pi: { sendMessage?: (message: { customType: string; content: string; display: false }, options: { triggerTurn: true; deliverAs: "steer" }) => void };
+  tracker: {
+    softDeadlineReached: boolean;
+    softDeadlineSteerEmitted: boolean;
+    hardDeadlineAtMs: number;
+    activityLog: { recordSteer(detail: string): void };
+  };
+  turn: number;
+  onSteerEvent: (turn: number, detail: string) => void;
+}): void {
+  if (!params.tracker.softDeadlineReached || params.tracker.softDeadlineSteerEmitted) return;
+  params.tracker.softDeadlineSteerEmitted = true;
+  const remainingMs = Math.max(0, params.tracker.hardDeadlineAtMs - Date.now());
+  const detail = `soft-deadline wrap-up (${formatSoftDeadlineRemaining(remainingMs)} left)`;
+  params.pi.sendMessage?.(
+    { customType: "tea-subagent-soft-deadline", content: buildSoftDeadlineSteerMessage(remainingMs), display: false },
+    { triggerTurn: true, deliverAs: "steer" },
+  );
+  params.tracker.activityLog.recordSteer(detail);
+  params.onSteerEvent(params.turn, detail);
+}
+
+export function handleSubagentTurnEnd(params: {
+  pi: { sendMessage?: (message: { customType: string; content: string; display: false }, options: { triggerTurn: true; deliverAs: "steer" }) => void };
+  event: { toolResults?: unknown };
+  tracker: {
+    turnsUsed: number;
+    turnBudgetExceeded: boolean;
+    timedOut: boolean;
+    abortedByParent: boolean;
+    softDeadlineReached: boolean;
+    softDeadlineSteerEmitted: boolean;
+    hardDeadlineAtMs: number;
+    activityLog: { recordSteer(detail: string): void };
+  };
+  maxTurns: number | undefined;
+  finalTurnHintEmitted: boolean;
+  currentTurn: () => number;
+  triggerAbort: () => void;
+  onSteerEvent: (turn: number, detail: string) => void;
+}): void {
+  const { tracker, maxTurns } = params;
+  if (tracker.turnBudgetExceeded || tracker.timedOut || tracker.abortedByParent) return;
+  tracker.turnsUsed += 1;
+  const hasToolFollowup = Array.isArray(params.event.toolResults) && params.event.toolResults.length > 0;
+  if (!hasToolFollowup) return;
+  if (isTurnBudgetReached(tracker.turnsUsed, maxTurns)) {
+    tracker.turnBudgetExceeded = true;
+    params.triggerAbort();
+    return;
+  }
+  if (!params.finalTurnHintEmitted) {
+    emitSoftDeadlineSteerIfContinuing({
+      pi: params.pi,
+      tracker,
+      turn: params.currentTurn(),
+      onSteerEvent: params.onSteerEvent,
+    });
+  }
+}
+
+export function clearCommittedPartialText(
+  tracker: { lastPartialAssistantText?: string },
+  message: unknown,
+): void {
+  const rec = message as { role?: unknown; stopReason?: unknown } | undefined;
+  if (rec?.role === "assistant" && rec.stopReason !== "aborted" && rec.stopReason !== "error") {
+    tracker.lastPartialAssistantText = undefined;
+  }
+}
+
+export function scheduleSubagentSoftDeadline(params: {
+  timeoutMs: number;
+  softTimeoutRatio?: number;
+  onReached: () => void;
+}): () => void {
+  const softDelayMs = resolveSoftTimeoutDelayMs(params.timeoutMs, params.softTimeoutRatio);
+  if (softDelayMs === undefined) return () => {};
+
+  let cancelled = false;
+  const timer = setTimeout(() => {
+    if (!cancelled) params.onReached();
+  }, softDelayMs);
+  timer.unref?.();
+
+  return () => {
+    if (cancelled) return;
+    cancelled = true;
+    clearTimeout(timer);
+  };
 }
 
 export function isTurnBudgetReached(turnsUsed: number, maxTurns: number | undefined): boolean {

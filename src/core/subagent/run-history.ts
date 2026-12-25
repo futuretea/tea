@@ -31,6 +31,44 @@ export interface SubagentRunHistoryEntry {
   messages: unknown[];
 }
 
+export function extractPartialAssistantText(message: unknown): string {
+  if (typeof message !== "object" || message === null) return "";
+  const record = message as { role?: unknown; content?: unknown };
+  if (record.role !== "assistant" || !Array.isArray(record.content)) return "";
+  const texts: string[] = [];
+  for (const block of record.content) {
+    if (typeof block !== "object" || block === null) continue;
+    const b = block as { type?: unknown; text?: unknown };
+    if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
+      texts.push(b.text.trim());
+    }
+  }
+  return texts.join("\n");
+}
+
+const PARTIAL_OUTPUT_LABELS: Readonly<Record<"turn_budget_exceeded" | "timeout" | "aborted" | "error", string>> = {
+  timeout: "Partial output produced before timeout (incomplete evidence, not a final conclusion):",
+  aborted: "Partial output produced before abort (incomplete evidence, not a final conclusion):",
+  turn_budget_exceeded: "Partial output produced before reaching turn limit (incomplete evidence, not a final conclusion):",
+  error: "Partial output produced before failure (incomplete evidence, not a final conclusion):",
+};
+
+export function formatSubagentPartialBody(
+  status: "completed" | "turn_budget_exceeded" | "timeout" | "aborted" | "error",
+  boundedSummary: string,
+  redactedError: string | undefined,
+): string {
+  if (status === "completed") {
+    if (boundedSummary && redactedError) return `${boundedSummary}\n\nError: ${redactedError}`;
+    if (redactedError) return `Error: ${redactedError}`;
+    return boundedSummary;
+  }
+  const labeledSummary = boundedSummary ? `${PARTIAL_OUTPUT_LABELS[status]}\n${boundedSummary}` : "";
+  if (redactedError && labeledSummary) return `Error: ${redactedError}\n\n${labeledSummary}`;
+  if (redactedError) return `Error: ${redactedError}`;
+  return labeledSummary;
+}
+
 export function extractAssistantSummary(messages: ReadonlyArray<unknown>): string {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
@@ -67,10 +105,38 @@ export function extractAssistantErrorMessage(messages: ReadonlyArray<unknown>): 
   return undefined;
 }
 
+function extractLatestAssistantText(messages: ReadonlyArray<unknown>): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (typeof msg !== "object" || msg === null) continue;
+    if ((msg as { role?: unknown }).role !== "assistant") continue;
+    return extractPartialAssistantText(msg);
+  }
+  return "";
+}
+
+function resolveSegmentSummary(
+  status: "completed" | "turn_budget_exceeded" | "timeout" | "aborted" | "error",
+  segmentMessages: ReadonlyArray<unknown>,
+  fallbackPartial: string,
+): string {
+  const committedSummary = extractAssistantSummary(segmentMessages);
+  if (status === "completed") return committedSummary;
+  // On abnormal termination, prefer the interrupted latest assistant turn's committed or
+  // streamed partial text over earlier turns' preambles before falling back to earlier text.
+  return extractLatestAssistantText(segmentMessages) || fallbackPartial || committedSummary;
+}
+
+function formatFallbackError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return err !== undefined ? String(err) : "Subagent failed.";
+}
+
 export function resolveSubagentSegmentOutcome(args: {
   rawStatus: "completed" | "turn_budget_exceeded" | "timeout" | "aborted" | "error";
   sessionMessages: ReadonlyArray<unknown> | undefined;
   seededMessageCount: number;
+  partialAssistantText?: string;
   err: unknown;
 }): {
   status: "completed" | "turn_budget_exceeded" | "timeout" | "aborted" | "error";
@@ -78,19 +144,22 @@ export function resolveSubagentSegmentOutcome(args: {
   error?: string;
   messages?: unknown[];
 } {
-  const { rawStatus, sessionMessages, seededMessageCount, err } = args;
+  const { rawStatus, sessionMessages, seededMessageCount, partialAssistantText, err } = args;
+  const fallbackPartial = partialAssistantText?.trim() ?? "";
   if (!sessionMessages) {
-    const error = rawStatus === "error" ? (err instanceof Error ? err.message : String(err ?? "Subagent failed.")) : undefined;
-    return { status: rawStatus, summary: "", error };
+    return {
+      status: rawStatus,
+      summary: rawStatus === "completed" ? "" : fallbackPartial,
+      error: rawStatus === "error" ? formatFallbackError(err) : undefined,
+    };
   }
   const segmentMessages = sessionMessages.length >= seededMessageCount ? sessionMessages.slice(seededMessageCount) : sessionMessages;
   const assistantError = rawStatus === "completed" ? extractAssistantErrorMessage(segmentMessages) : undefined;
   const status = assistantError ? "error" : rawStatus;
-  const fallbackErr = err instanceof Error ? err.message : err !== undefined ? String(err) : "Subagent failed.";
   return {
     status,
-    summary: extractAssistantSummary(segmentMessages),
-    error: status === "error" ? assistantError ?? fallbackErr : undefined,
+    summary: resolveSegmentSummary(status, segmentMessages, fallbackPartial),
+    error: status === "error" ? assistantError ?? formatFallbackError(err) : undefined,
     messages: extractResumableMessages(sessionMessages),
   };
 }
