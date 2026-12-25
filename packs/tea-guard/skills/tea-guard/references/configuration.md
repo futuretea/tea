@@ -23,6 +23,7 @@ Complete offline schema reference for `tea-guard.yaml` (`version: 1`). Every sec
 | `structure` | object | `{}` | Directory caps/tombstones and monorepo `workspace_deps`. |
 | `docs` | object | `{}` | Broken path/link, local-path leak, CJK bold, and symbol `coverage` checks. |
 | `co_change` | list | `[]` | Diff-mode cross-file synchronization contracts. |
+| `sync` | object | `{}` | Deterministic content `mirrors` and structured `key_parity` gates. |
 | `openapi` | object | `{}` | Pure-static OpenAPI 3.0/3.1 contract gate. |
 | `sql` | object | `{}` | Pure-static SQL DDL & migration replay gate. |
 | `class` | object | `{}` | Pure-Rust JVM `.class` bytecode architecture gate. |
@@ -89,17 +90,22 @@ primitives:
 
 ### `structure`
 
-Fields: `paths`, `exclude`, `forbid_dir_names`, `forbid_paths`, `max_files_per_dir`, `max_subdirs_per_dir`, `max_depth`, `overrides: [{ path, max_files, max_subdirs }]`, and `workspace_deps: { enabled: false, check_version_drift: true, require_catalog: true, exclude_workspaces, allowlist, severity }` (JS/TS pnpm/package.json workspaces and Cargo workspaces).
+Fields: `paths`, `exclude`, `forbid_dir_names`, `forbid_paths`, `frozen_paths: [{ name, paths, exclude, allow_delete: true, severity, why, hint }]` (diff-mode read-only freeze gate `structure/frozen-path/<name>`), `max_files_per_dir`, `max_subdirs_per_dir`, `max_depth`, `overrides: [{ path, max_files, max_subdirs }]`, and `workspace_deps: { enabled: false, check_version_drift: true, require_catalog: true, exclude_workspaces, allowlist, severity }` (JS/TS pnpm/package.json workspaces and Cargo workspaces).
 
 ### `docs`
 
-Fields: `paths`, `exclude`, `roots`, `ignore_patterns`, `check_unrendered_bold: false`, and `coverage[]`: `{ name, from, exclude, extract, mask_comments: true, require_in: [{ paths, pattern }], allowlist, severity, why, hint }`.
-- `extract` is a regex with a capture group; `{symbol}` in `require_in[].pattern` matches the extracted symbol.
+Fields: `paths`, `exclude`, `roots`, `ignore_patterns`, `check_unrendered_bold: false`, and `coverage[]`: `{ name, from, exclude, extract, extract_template, mask_comments: true, diff_new_only: false, forbid_dangling_targets: false, require_in: [{ paths, pattern, extract }], allowlist, severity, why, hint }`.
+- `extract` is a regex with capture group(s); optional `extract_template` (e.g. `"{1:upper} {2}"`) composes multiple groups; `{symbol}` in `require_in[].pattern` matches the extracted symbol; `diff_new_only: true` checks only newly added symbols in `--diff` mode; `forbid_dangling_targets: true` uses `require_in[].extract` to flag target declarations absent from source (`docs/coverage-dangling/<name>`).
 
 ### `co_change`
 
 List of `{ id, when, exclude, when_matching, require, require_all: false, severity, message, why, hint }` (`message` is required non-empty).
 - Supports `{name}` (single segment) and `{**name}` (0+ directory segments) captures across `when` and `require` without breaking `{a,b}` glob alternations; every placeholder used in `require` must be captured by every `when` pattern.
+
+### `sync`
+
+- `mirrors[]`: `{ name, source, target, exclude, ignore_line_endings: true, severity, why, hint }` (`sync/mirror/<name>`; supports `{name}` / `{**name}` placeholders).
+- `key_parity[]`: `{ name, base, targets, exclude, forbid_extra: true, forbid_empty: false, ignore_plural_suffixes, allowlist, severity, why, hint }` (`sync/key-parity/<name>` + `sync/key-parity-stale-allowlist/<name>` across `.json`, `.yaml`/`.yml`, `.toml`, `.strings`).
 
 ---
 
@@ -145,13 +151,14 @@ List of `{ id, when, exclude, when_matching, require, require_all: false, severi
 ### `pattern`
 
 - `presets`: default (`extends_defaults: true`): `no-bare-to-throw`, `no-empty-catch`, `no-only-tests`; opt-in: `no-bare-todo`.
-- `rules[]`: `{ id, paths: ["**/*"], exclude, regex, mask_comments_and_strings: false, multiline: false, query, language, severity, message, why, hint }` (`message` is required non-empty). Set **either** `regex` **or** Tree-sitter `query` + `language`; `mask_comments_and_strings` and `multiline` are rejected on `query` rules.
+- `rules[]`: `{ id, paths: ["**/*"], exclude, regex, all_of: [], unless_matching, within: file|function, mask_comments_and_strings: false, multiline: false, query, language, severity, message, why, hint }` (`message` is required non-empty). Set **either** regex matcher(s) (`regex` and/or `all_of`) **or** Tree-sitter `query` + `language`; `within: function`, `all_of`, `unless_matching`, `mask_comments_and_strings`, and `multiline` are rejected on `query` rules.
+  - `within: function` evaluates `all_of` / `regex` and `unless_matching` inside each parsed Tree-sitter function body independently (masking out nested closures/functions; combinable with `mask_comments_and_strings: true`). Scoped rules always match multi-line slices with `(?m)` line anchors.
 - Accepted `language` values (for `pattern.rules` and `primitives`): `typescript`, `tsx`, `javascript`, `jsx`, `go`, `python`, `rust`, `java`, `kotlin`, `scala`, `swift`, `php`, `ruby`, `csharp`/`c#`, `c`, `cpp`/`c++`, `lua`.
 
 ### `radar`
 
 All fields optional (for read-only `tea-guard report`):
-`window_days: 14`, `max_commits: 200`, `dir_depth: 2`, `fix_streak_threshold: 3`, `top_hotspots: 10`, `orphan_exclude: []`, `top_orphans: 20`, `cross_domain_fix_threshold: 3` (`>= 2`), `top_cross_domain_fixes: 10`, `bypass_min_wrapper_callers: 3` (`>= 3`), `bypass_ignore: []`, `top_bypasses: 10`, `top_dirs: 10`, `top_todos: 10`.
+`window_days: 14`, `max_commits: 200`, `ignore_commit_patterns: []` (regexes filtering noisy subjects like release bumps before capping `max_commits`; scans up to `max(max_commits * 10, 2000)` commits within `window_days` and warns if capped), `dir_depth: 2`, `fix_streak_threshold: 3`, `top_hotspots: 10`, `orphan_exclude: []`, `top_orphans: 20`, `cross_domain_fix_threshold: 3` (`>= 2`), `top_cross_domain_fixes: 10`, `co_change_min_commits: 3` (`>= 2`), `co_change_min_confidence_pct: 70` (`1..=100`), `top_hidden_co_changes: 10` (surfaces unconfigured co-change pairs not covered by `co_change`, `sync.mirrors`, or `sync.key_parity`), `bypass_min_wrapper_callers: 3` (`>= 3`), `bypass_ignore: []`, `top_bypasses: 10`, `top_dirs: 10` (also caps `REVERT_HOTSPOT` entries), `top_todos: 10`.
 
 ### `languages`
 

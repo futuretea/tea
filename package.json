@@ -71,7 +71,7 @@
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.9.1",
     "@earendil-works/pi-tui": "1.9.1",
-    "@futuretea/tea-guard": "0.11.0",
+    "@futuretea/tea-guard": "0.12.0",
     "@futuretea/tea-mcp": "0.1.3",
     "@futuretea/tea-workflow": "0.3.2",
     "@narumitw/pi-goal": "0.55.13",
