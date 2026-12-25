@@ -18,6 +18,9 @@ export interface OutboundSanitizeResult<T> {
   readonly messages: T[];
   readonly droppedImages: number;
   readonly repairedToolCalls: number;
+  readonly droppedOrphanToolResults: number;
+  readonly droppedDuplicateToolResults: number;
+  readonly droppedVacuousMessages: number;
   readonly coordinates: string[];
 }
 
@@ -90,12 +93,43 @@ export function repairToolCallArguments(raw: unknown): Record<string, unknown> |
 interface MessageLike {
   role?: unknown;
   content?: unknown;
+  toolCallId?: unknown;
 }
 
 interface ContentBlockLike {
   type?: unknown;
+  id?: unknown;
+  text?: unknown;
   data?: unknown;
   arguments?: unknown;
+}
+
+function collectAssistantToolCallIds(content: readonly unknown[], target: Set<string>): void {
+  for (const rawBlock of content) {
+    if (!rawBlock || typeof rawBlock !== "object") continue;
+    const block = rawBlock as ContentBlockLike;
+    if (block.type === "toolCall" && typeof block.id === "string" && block.id.length > 0) {
+      target.add(block.id);
+    }
+  }
+}
+
+function isVacuousConversationMessage(role: unknown, content: unknown): boolean {
+  if (role !== "user" && role !== "assistant") return false;
+  if (typeof content === "string") return content.trim().length === 0;
+  if (!Array.isArray(content)) return false;
+  if (content.length === 0) return true;
+  for (const rawBlock of content) {
+    if (!rawBlock || typeof rawBlock !== "object") continue;
+    const block = rawBlock as ContentBlockLike;
+    if (block.type === "text") {
+      if (typeof block.text === "string" && block.text.trim().length > 0) return false;
+      continue;
+    }
+    // Preserve thinking/redacted_thinking/toolCall/image/other structured blocks.
+    return false;
+  }
+  return true;
 }
 
 function sanitizeMessageContent(
@@ -135,39 +169,118 @@ function sanitizeMessageContent(
   return nextContent ? { content: nextContent, droppedImages, repairedToolCalls } : null;
 }
 
+interface SanitizeCounters {
+  droppedImages: number;
+  repairedToolCalls: number;
+  droppedOrphanToolResults: number;
+  droppedDuplicateToolResults: number;
+  droppedVacuousMessages: number;
+}
+
+const EXCHANGE_BOUNDARY_ROLES = new Set(["user", "assistant", "compactionSummary", "branchSummary"]);
+
+interface OutboundSanitizeState {
+  sawExchangeBoundary: boolean;
+  readonly pendingToolCallIds: Set<string>;
+  readonly answeredInRound: Set<string>;
+  readonly counters: SanitizeCounters;
+  readonly coordinates: string[];
+}
+
+function shouldDropToolResultMessage(msg: MessageLike, idx: number, state: OutboundSanitizeState): boolean {
+  const id = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
+  if (!id) return false;
+  if (state.answeredInRound.has(id)) {
+    state.counters.droppedDuplicateToolResults += 1;
+    state.coordinates.push(`messages.${idx}.toolResult.duplicate`);
+    return true;
+  }
+  if (state.sawExchangeBoundary && !state.pendingToolCallIds.has(id)) {
+    state.counters.droppedOrphanToolResults += 1;
+    state.coordinates.push(`messages.${idx}.toolResult.orphan`);
+    return true;
+  }
+  state.pendingToolCallIds.delete(id);
+  state.answeredInRound.add(id);
+  return false;
+}
+
+function shouldDropOutboundMessage(msg: MessageLike, idx: number, state: OutboundSanitizeState): boolean {
+  if (msg.role === "toolResult") return shouldDropToolResultMessage(msg, idx, state);
+  if (typeof msg.role !== "string" || !EXCHANGE_BOUNDARY_ROLES.has(msg.role)) return false;
+  if ((msg.role === "user" || msg.role === "assistant") && isVacuousConversationMessage(msg.role, msg.content)) {
+    state.counters.droppedVacuousMessages += 1;
+    state.coordinates.push(`messages.${idx}.${msg.role}.vacuous`);
+    return true;
+  }
+  state.sawExchangeBoundary = true;
+  state.pendingToolCallIds.clear();
+  state.answeredInRound.clear();
+  if (msg.role === "assistant" && Array.isArray(msg.content)) {
+    collectAssistantToolCallIds(msg.content, state.pendingToolCallIds);
+  }
+  return false;
+}
+
 export function sanitizeOutboundContextMessages<T>(messages: readonly T[]): OutboundSanitizeResult<T> {
-  let nextMessages: T[] | null = null;
-  let droppedImages = 0;
-  let repairedToolCalls = 0;
+  const copyHolder: { nextMessages: T[] | null } = { nextMessages: null };
+  const counters: SanitizeCounters = {
+    droppedImages: 0,
+    repairedToolCalls: 0,
+    droppedOrphanToolResults: 0,
+    droppedDuplicateToolResults: 0,
+    droppedVacuousMessages: 0,
+  };
   const coordinates: string[] = [];
+  const track = {
+    sawExchangeBoundary: false,
+    pendingToolCallIds: new Set<string>(),
+    answeredInRound: new Set<string>(),
+    counters,
+    coordinates,
+  };
+  const ensureCopyUpTo = (index: number): T[] => {
+    if (!copyHolder.nextMessages) copyHolder.nextMessages = messages.slice(0, index);
+    return copyHolder.nextMessages;
+  };
 
   for (let i = 0; i < messages.length; i += 1) {
     const rawMsg = messages[i];
-    if (!rawMsg || typeof rawMsg !== "object") continue;
+    if (!rawMsg || typeof rawMsg !== "object") {
+      if (copyHolder.nextMessages) copyHolder.nextMessages.push(rawMsg as T);
+      continue;
+    }
     const msg = rawMsg as MessageLike;
-    if (!Array.isArray(msg.content)) continue;
-
-    const updated = sanitizeMessageContent(msg.role, msg.content, i, coordinates);
-    if (!updated) continue;
-
-    if (!nextMessages) nextMessages = messages.slice();
-    nextMessages[i] = { ...(rawMsg as Record<string, unknown>), content: updated.content } as T;
-    droppedImages += updated.droppedImages;
-    repairedToolCalls += updated.repairedToolCalls;
+    if (shouldDropOutboundMessage(msg, i, track)) {
+      ensureCopyUpTo(i);
+      continue;
+    }
+    if (Array.isArray(msg.content)) {
+      const updated = sanitizeMessageContent(msg.role, msg.content, i, coordinates);
+      if (updated) {
+        ensureCopyUpTo(i).push({ ...(rawMsg as Record<string, unknown>), content: updated.content } as T);
+        counters.droppedImages += updated.droppedImages;
+        counters.repairedToolCalls += updated.repairedToolCalls;
+        continue;
+      }
+    }
+    if (copyHolder.nextMessages) copyHolder.nextMessages.push(rawMsg as T);
   }
 
-  if (!nextMessages) {
-    return {
-      messages: messages as T[],
-      droppedImages: 0,
-      repairedToolCalls: 0,
-      coordinates,
-    };
-  }
-  return { messages: nextMessages, droppedImages, repairedToolCalls, coordinates };
+  return {
+    messages: copyHolder.nextMessages ?? (messages as T[]),
+    ...counters,
+    coordinates,
+  };
 }
 
 export function sanitizeOutboundContextEvent<T>(event: { messages: readonly T[] }): { messages: T[] } | undefined {
   const sanitized = sanitizeOutboundContextMessages(event.messages);
-  return sanitized.droppedImages > 0 || sanitized.repairedToolCalls > 0 ? { messages: sanitized.messages } : undefined;
+  const changed =
+    sanitized.droppedImages > 0 ||
+    sanitized.repairedToolCalls > 0 ||
+    sanitized.droppedOrphanToolResults > 0 ||
+    sanitized.droppedDuplicateToolResults > 0 ||
+    sanitized.droppedVacuousMessages > 0;
+  return changed ? { messages: sanitized.messages } : undefined;
 }

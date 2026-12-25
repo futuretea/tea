@@ -247,13 +247,21 @@ function createSubagentLoopHooks(
       triggerAbort();
       return true;
     },
-    onToolResult: (event: { toolName: string; input?: unknown; isError?: boolean; content?: unknown; parentToolCallId?: unknown }): boolean => {
-      if (resolveGuardrails().streamLoopGuard === false || event.parentToolCallId) return false;
-      const hardStop = repeatedCallGuard.observe({ toolName: event.toolName, input: event.input, isError: Boolean(event.isError), output: event.content });
-      if (!hardStop) return false;
-      tracker.loopTripError = hardStop;
-      triggerAbort();
-      return true;
+    onToolResult: (event: { toolName: string; input?: unknown; isError?: boolean; content?: unknown; parentToolCallId?: unknown }): { readonly aborted: boolean; readonly nudgeText?: string } => {
+      if (resolveGuardrails().streamLoopGuard === false || event.parentToolCallId) return { aborted: false };
+      const verdict = repeatedCallGuard.observeProgressive({
+        toolName: event.toolName,
+        input: event.input,
+        isError: Boolean(event.isError),
+        output: event.content,
+      });
+      if (verdict.kind === "abort") {
+        tracker.loopTripError = verdict.message;
+        triggerAbort();
+        return { aborted: true };
+      }
+      if (verdict.kind === "nudge") return { aborted: false, nudgeText: verdict.text };
+      return { aborted: false };
     },
   };
 }
@@ -284,6 +292,30 @@ function registerSubagentMessageHooks(
       emitActivitySafe(request, { kind: "usage_update", turn: currentTurn(), maxTurns, usage: tracker.activityLog.getUsage() });
     }
   });
+}
+
+function applySubagentToolResultPostProcessing(
+  event: { toolName: string; input?: unknown; isError?: boolean; content: unknown; structuredContent?: unknown; parentToolCallId?: unknown },
+  loopHooks: ReturnType<typeof createSubagentLoopHooks>,
+  budgetNotice: ReturnType<typeof createSubagentBudgetNoticeHook>,
+  turnsUsed: number,
+) {
+  const loopVerdict = loopHooks.onToolResult(event);
+  if (loopVerdict.aborted) return undefined;
+  const baseContent = loopVerdict.nudgeText
+    ? [...(Array.isArray(event.content) ? event.content : []), { type: "text" as const, text: loopVerdict.nudgeText }]
+    : event.content;
+  const budgeted = budgetNotice.maybeAppendNotice(baseContent, turnsUsed);
+  const structured = event.structuredContent;
+  if (budgeted) {
+    return structured !== undefined
+      ? ({ ...budgeted, structuredContent: structured } as ReturnType<typeof budgetNotice.maybeAppendNotice>)
+      : budgeted;
+  }
+  if (!loopVerdict.nudgeText) return undefined;
+  return structured !== undefined
+    ? ({ content: baseContent, structuredContent: structured } as ReturnType<typeof budgetNotice.maybeAppendNotice>)
+    : ({ content: baseContent } as ReturnType<typeof budgetNotice.maybeAppendNotice>);
 }
 
 export function createSubagentPolicyExtension(
@@ -328,8 +360,7 @@ export function createSubagentPolicyExtension(
       recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, request.cwd, request.agentDir, tracker);
       tracker.activityLog.recordToolResult(event.toolName, isError, event.toolCallId);
       emitActivitySafe(request, { kind: "tool_result", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, isError });
-      if (loopHooks.onToolResult(event)) return undefined;
-      return budgetNotice.maybeAppendNotice(event.content, tracker.turnsUsed);
+      return applySubagentToolResultPostProcessing(event, loopHooks, budgetNotice, tracker.turnsUsed);
     });
 
     registerSubagentMessageHooks(pi, request, tracker, maxTurns, currentTurn, loopHooks, onMessageUpdate);

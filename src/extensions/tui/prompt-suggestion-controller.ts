@@ -16,7 +16,13 @@ import {
   resolvePromptSuggestionModel,
   validatePromptSuggestion,
 } from "../../core/suggestion/prompt-suggestion.js";
+import {
+  type SamePrefixSuggestionPlan,
+  buildSamePrefixSuggestionStreamOptions,
+  resolveSamePrefixSuggestionPlan,
+} from "../../core/suggestion/same-prefix-suggestion.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
+import type { WireSnapshotReader } from "../session/wire-snapshot-hub.js";
 import {
   collectAllowedSuggestionCommands,
   collectAvailableSkillsForSuggestion,
@@ -67,6 +73,7 @@ interface GenerationInput {
   readonly sessionId: string;
   readonly leafId: string | null | undefined;
   readonly model: NonNullable<ExtensionContext["model"]>;
+  readonly samePrefixPlan?: SamePrefixSuggestionPlan;
   readonly prompt: string;
   readonly latestUserText: string;
   readonly allowedSkillNames: ReadonlySet<string>;
@@ -86,6 +93,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
   private readonly onVisibilityChange: () => void;
   private readonly isEditorMounted: () => boolean;
   private readonly isDraftEmpty: () => boolean;
+  private readonly wireSnapshotReader?: WireSnapshotReader;
   private activeSuggestion: string | null = null;
   private inFlight: AbortController | null = null;
   private scheduledTimer: ReturnType<typeof setTimeout> | null = null;
@@ -103,12 +111,14 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     onVisibilityChange: () => void,
     isEditorMounted: () => boolean = () => true,
     isDraftEmpty: () => boolean = () => true,
+    wireSnapshotReader?: WireSnapshotReader,
   ) {
     this.pi = pi;
     this.env = env;
     this.onVisibilityChange = onVisibilityChange;
     this.isEditorMounted = isEditorMounted;
     this.isDraftEmpty = isDraftEmpty;
+    this.wireSnapshotReader = wireSnapshotReader;
   }
 
   getVisibleSuggestion(): string | undefined {
@@ -236,7 +246,8 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     if (this.disposed || gen !== this.gen || this.isWorking || this.uiPromptActive) return false;
     if (!this.isEditorMounted() || !this.isDraftEmpty()) return false;
     if (!ctx.isIdle() || ctx.hasPendingMessages()) return false;
-    const currentSessionId = ctx.sessionManager.getSessionId?.() ?? "";
+    const rawCurrentId = ctx.sessionManager.getSessionId?.() ?? "";
+    const currentSessionId = rawCurrentId.trim() || "unknown";
     const currentLeafId = ctx.sessionManager.getLeafId?.();
     return currentSessionId === sessionId && currentLeafId === leafId;
   }
@@ -256,6 +267,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     readonly sessionId: string;
     readonly leafId: string | null | undefined;
     readonly model: NonNullable<ExtensionContext["model"]>;
+    readonly modelSource: "configured" | "session";
     readonly ctx: ExtensionContext;
   }): void {
     // Yield one macrotask so later agent_settled listeners (e.g. /goal continuations)
@@ -278,6 +290,21 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       });
       if (!recent.hasContext) return;
 
+      const thinkingLevel =
+        typeof this.pi.getThinkingLevel === "function" ? String(this.pi.getThinkingLevel() ?? "off") : "off";
+      const samePrefix = resolveSamePrefixSuggestionPlan({
+        snapshot: this.wireSnapshotReader?.getSnapshot(),
+        modelSource: args.modelSource,
+        sessionModel: args.ctx.model,
+        targetModel: args.model,
+        sessionId: args.sessionId,
+        thinkingLevel,
+        sessionState,
+        availableSkills,
+        allowedCommands,
+        queryText: recent.latestUserText,
+      });
+
       const controller = new AbortController();
       this.inFlight = controller;
       const timeoutTimer = setTimeout(() => controller.abort(), PROMPT_SUGGESTION_TIMEOUT_MS);
@@ -286,6 +313,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
 
       void this.runGeneration({
         ...args,
+        ...(samePrefix.ok ? { samePrefixPlan: samePrefix.plan } : {}),
         prompt: recent.prompt,
         latestUserText: recent.latestUserText,
         allowedSkillNames: new Set(availableSkills.map((skill) => skill.name)),
@@ -332,13 +360,63 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     this.lastModelError = undefined;
 
     this.cancelAndClear();
+    const rawSessionId = ctx.sessionManager.getSessionId?.() ?? "";
+    const normalizedSessionId = rawSessionId.trim() || "unknown";
     this.scheduleDeferredGeneration({
       gen: this.gen,
-      sessionId: ctx.sessionManager.getSessionId?.() ?? "",
+      sessionId: normalizedSessionId,
       leafId: ctx.sessionManager.getLeafId?.(),
       model: resolved.model,
+      modelSource: resolved.source,
       ctx,
     });
+  }
+
+  private async requestSuggestionMessage(
+    input: GenerationInput,
+  ): Promise<{ readonly message: PromptSuggestionMessageLike; readonly usages: readonly unknown[] } | null> {
+    const { model, samePrefixPlan, prompt, latestUserText, allowedSkillNames, allowedCommands, ctx, controller } = input;
+    const usages: unknown[] = [];
+    if (samePrefixPlan) {
+      try {
+        const stream = ctx.modelRegistry.streamSimple(
+          model,
+          {
+            messages: [
+              ...samePrefixPlan.prefixMessages,
+              { role: "user", content: samePrefixPlan.instructionText, timestamp: Date.now() },
+            ] as Parameters<typeof ctx.modelRegistry.streamSimple>[1]["messages"],
+          },
+          buildSamePrefixSuggestionStreamOptions(
+            model,
+            samePrefixPlan.sessionId,
+            samePrefixPlan.thinkingLevel,
+            controller.signal,
+          ) as Parameters<typeof ctx.modelRegistry.streamSimple>[2],
+        );
+        const msg = await stream.result();
+        if (msg.usage) usages.push(msg.usage);
+        if (controller.signal.aborted || msg.stopReason === "aborted") return null;
+        const verdict = validatePromptSuggestion(msg, latestUserText, { allowedSkillNames, allowedCommands });
+        if (verdict.ok || verdict.abstained) {
+          return { message: msg, usages };
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return null;
+        void err;
+      }
+    }
+    if (controller.signal.aborted) return null;
+    const fallbackStream = ctx.modelRegistry.streamSimple(
+      model,
+      {
+        messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+      },
+      buildPromptSuggestionStreamOptions(model, controller.signal),
+    );
+    const fallbackMsg = await fallbackStream.result();
+    if (fallbackMsg.usage) usages.push(fallbackMsg.usage);
+    return { message: fallbackMsg, usages };
   }
 
   private async runGeneration(input: GenerationInput): Promise<void> {
@@ -347,7 +425,6 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       sessionId,
       leafId,
       model,
-      prompt,
       latestUserText,
       allowedSkillNames,
       allowedCommands,
@@ -356,28 +433,25 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       timeoutTimer,
     } = input;
     try {
-      const stream = ctx.modelRegistry.streamSimple(
-        model,
-        {
-          messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
-        },
-        buildPromptSuggestionStreamOptions(model, controller.signal),
-      );
-      const message = await stream.result();
+      const response = await this.requestSuggestionMessage(input);
+      if (!response) return;
+      const { message } = response;
 
       // Verify staleness BEFORE appendUsage: Pi's SessionManager.appendUsage() advances
       // leafId, and stale/branch-switched runs must not append usage to another branch.
       if (controller.signal.aborted || !this.isStillCurrent(gen, sessionId, leafId, ctx)) return;
       if (!this.isEnabledForCwd(ctx.cwd).enabled) return;
 
-      recordSubagentUsage(
-        this.pi,
-        {
-          model: `${model.provider}/${model.id}`,
-          usage: message.usage,
-        },
-        "prompt-suggestion",
-      );
+      for (const usage of response.usages) {
+        recordSubagentUsage(
+          this.pi,
+          {
+            model: `${model.provider}/${model.id}`,
+            usage: usage as Parameters<typeof recordSubagentUsage>[1]["usage"],
+          },
+          "prompt-suggestion",
+        );
+      }
 
       const verdict = validatePromptSuggestion(
         message,

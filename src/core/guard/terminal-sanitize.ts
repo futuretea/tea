@@ -6,8 +6,8 @@ import { stripTerminalSequences } from "@earendil-works/pi-tui";
 export const UNSAFE_TERMINAL_CTRL_RE =
   /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
-const UNSAFE_TERMINAL_CTRL_TEST_RE =
-  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+const UNSAFE_SHELL_CTRL_TEST_RE =
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 
 /**
  * Same as UNSAFE_TERMINAL_CTRL_RE while preserving horizontal tab (\u0009) and line feed (\u000a).
@@ -32,8 +32,36 @@ export interface SanitizeTerminalInlineOptions {
   readonly trim?: boolean;
 }
 
+const UNSAFE_TERMINAL_CTRL_TEST_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+
+function hasLoneUtf16Surrogate(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
+}
+
 export function hasUnsafeTerminalChars(raw: string): boolean {
   return raw.includes("\x1b") || UNSAFE_TERMINAL_CTRL_TEST_RE.test(raw);
+}
+
+/**
+ * Returns true when a shell command contains unsafe invisible controls (C0 except
+ * `\t`/`\n`/`\r`, C1, ESC, DEL, Unicode BiDi overrides, or lone UTF-16 surrogates).
+ */
+export function hasUnsafeShellChars(raw: string): boolean {
+  if (!raw) return false;
+  return raw.includes("\x1b") || UNSAFE_SHELL_CTRL_TEST_RE.test(raw) || hasLoneUtf16Surrogate(raw);
 }
 
 export function stripAllTerminalEscapes(raw: string): string {

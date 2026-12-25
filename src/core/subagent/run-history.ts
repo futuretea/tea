@@ -76,6 +76,15 @@ function isToolStepRecord(step: SubagentStepRecord): boolean {
   return !(step.toolName === "steer" && step.toolCallId === undefined);
 }
 
+const ABNORMAL_NEXT_STEP_HINTS: Readonly<
+  Record<"turn_budget_exceeded" | "timeout" | "aborted" | "error", string>
+> = {
+  aborted: "Next step: This subagent was aborted (likely by the user). Do NOT restart it automatically unless the user asks.",
+  timeout: "Next step: Timed out before finishing. Inspect partial findings above, narrow the scope, or call subagent with resume=\"<runId>\" if resumable.",
+  turn_budget_exceeded: "Next step: Reached turn limit. Review partial progress above and resume with a narrower follow-up or finish directly.",
+  error: "Next step: Inspect the error above before retrying or switching models/parameters.",
+};
+
 export function describeEmptySubagentResult(
   opts: EmptySubagentDiagnosticContext & {
     readonly status: "completed" | "turn_budget_exceeded" | "timeout" | "aborted" | "error";
@@ -113,7 +122,11 @@ export function describeEmptySubagentResult(
   if (opts.mutated) {
     parts.push("Workspace files were modified during this run.");
   }
-  parts.push("Treat this as an INCOMPLETE result: inspect any workspace changes or re-run with a more specific instruction.");
+  parts.push(
+    opts.status === "completed"
+      ? "Treat this as an INCOMPLETE result: inspect any workspace changes or re-run with a more specific instruction."
+      : ABNORMAL_NEXT_STEP_HINTS[opts.status],
+  );
   return parts.join(" ");
 }
 
@@ -130,10 +143,11 @@ export function formatSubagentPartialBody(
     return emptyDiagnostic ? describeEmptySubagentResult({ status, ...emptyDiagnostic }) : "";
   }
   const labeledSummary = boundedSummary ? `${PARTIAL_OUTPUT_LABELS[status]}\n${boundedSummary}` : "";
-  if (redactedError && labeledSummary) return `Error: ${redactedError}\n\n${labeledSummary}`;
-  if (redactedError) return `Error: ${redactedError}`;
-  if (labeledSummary) return labeledSummary;
-  return emptyDiagnostic ? describeEmptySubagentResult({ status, ...emptyDiagnostic }) : "";
+  const hint = ABNORMAL_NEXT_STEP_HINTS[status];
+  if (redactedError && labeledSummary) return `Error: ${redactedError}\n\n${labeledSummary}\n\n${hint}`;
+  if (redactedError) return `Error: ${redactedError}\n\n${hint}`;
+  if (labeledSummary) return `${labeledSummary}\n\n${hint}`;
+  return emptyDiagnostic ? describeEmptySubagentResult({ status, ...emptyDiagnostic }) : hint;
 }
 
 export function extractAssistantSummary(messages: ReadonlyArray<unknown>): string {

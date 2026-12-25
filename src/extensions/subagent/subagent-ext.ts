@@ -433,7 +433,7 @@ export function registerSubagentExtension(
   env: NodeJS.ProcessEnv = process.env,
   foregroundTracker: ForegroundSubagentTracker = new ForegroundSubagentTracker(),
   onWorkspaceMutated?: () => void,
-): void {
+): { readonly listRunningBackgroundSubagents: () => Array<{ readonly id: string; readonly label: string }> } {
   const activeRuns = new Map<string, ActiveSubagentWidgetEntry>();
   const historyStore = new SubagentRunHistoryStore();
   const completionCache = createCompletionCache();
@@ -496,4 +496,12 @@ export function registerSubagentExtension(
     setActiveCloser: (close) => { closeActiveDashboard = close; },
     loadRuntime, loadLiveRuns, onWorkspaceMutated,
   });
+
+  return {
+    listRunningBackgroundSubagents: () =>
+      bgManager.listRunning().map((run) => ({
+        id: run.id,
+        label: run.role ? `@${run.role}: ${run.prompt}` : run.prompt,
+      })),
+  };
 }

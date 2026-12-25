@@ -16,10 +16,16 @@ import type { TeaTurnOrigin } from "../session/turn-origin.js";
 import { openPlanReviewPanel, promptPlanRevisionFeedback, runPlanExportFlow } from "./plan-panel-host.js";
 import {
   type PlanBranchState,
+  buildPlanApprovalPrompt,
   buildPlanTransitionNotice,
+  countPlanningAssistantTurnsSinceLastNotice,
+  formatPlanNonTuiReviewText,
+  formatPlanOptionsMarkdown,
   isPlanExtensionEnabled,
+  normalizePlanSubmitOptions,
   persistSessionPlanState,
   readSessionPlanState,
+  resolvePlanApproveOptionArg,
   restoreLastAnnouncedPlanKey,
   syncPlanUiStatus,
 } from "./plan-state.js";
@@ -37,13 +43,15 @@ const PLAN_SUBCOMMANDS = [
 
 const PLAN_HELP_TOKENS = new Set(["help", "-h", "--help"]);
 const PLAN_USAGE =
-  "Usage: /plan [start [prompt] | show | approve | revise [feedback] | export [path] | status | exit | help | <prompt>]";
+  "Usage: /plan [start [prompt] | show | approve [1..N] | revise [feedback] | export [path] | status | exit | help | <prompt>]";
 
 const PlanSubmitParams = Type.Object({
-  summary: Type.Optional(
-    Type.String({
-      description: "Optional 1-line summary of the implementation plan shown on the submission card.",
-    }),
+  summary: Type.Optional(Type.String({ description: "Optional 1-line summary of the implementation plan shown on the submission card." })),
+  options: Type.Optional(
+    Type.Array(
+      Type.Object({ label: Type.String({ description: "Short approach label." }), description: Type.Optional(Type.String({ description: "Optional tradeoff summary." })) }),
+      { minItems: 2, maxItems: 6, description: "Optional mutually exclusive approaches for the user to choose from when approving." },
+    ),
   ),
 });
 
@@ -107,6 +115,7 @@ function approveSubmittedPlan(
   state: PlanBranchState,
   runtime?: PlanRuntime,
   origin?: TeaTurnOrigin,
+  selectedOption?: string,
 ): boolean {
   if (state.phase !== "reviewing" || !state.planId) {
     ctx.ui?.notify?.("No submitted plan is awaiting approval (call plan_submit first).", "warning");
@@ -119,18 +128,18 @@ function approveSubmittedPlan(
     return false;
   }
   if (runtime) cancelActiveReview(runtime);
+  const resolvedOption = selectedOption?.trim() || state.options?.[0]?.label;
   const next: PlanBranchState = {
-    phase: "executing",
-    planId: state.planId,
-    revision: state.revision,
+    phase: "executing", planId: state.planId, revision: state.revision,
     ...(state.summary ? { summary: state.summary } : {}),
     approvedRevision: state.revision,
+    ...(resolvedOption ? { selectedOption: resolvedOption } : {}),
   };
   persistSessionPlanState(pi, next);
   syncPlanUiStatus(ctx, next, true);
-  ctx.ui?.notify?.(`Plan rev ${state.revision} approved. Starting implementation.`, "info");
+  ctx.ui?.notify?.(resolvedOption ? `Plan rev ${state.revision} approved (${resolvedOption}). Starting implementation.` : `Plan rev ${state.revision} approved. Starting implementation.`, "info");
   if (typeof pi.sendUserMessage === "function") {
-    const prompt = "The implementation plan has been approved. Proceed with implementation now.";
+    const prompt = buildPlanApprovalPrompt(resolvedOption);
     if (origin) runtime?.interactionBridge?.enqueueOrigin(origin, prompt);
     pi.sendUserMessage(prompt, { deliverAs: "followUp" });
   }
@@ -184,7 +193,7 @@ async function presentReviewViaBridge(params: {
       revision: state.revision,
       title,
       ...(state.summary ? { summary: state.summary } : {}),
-      content: loaded.content,
+      content: `${loaded.content}${formatPlanOptionsMarkdown(state.options)}`,
       ...(origin ? { origin } : {}),
       signal: reviewController.signal,
       canUseTui,
@@ -197,7 +206,7 @@ async function presentReviewViaBridge(params: {
 
   if (runtime.sessionEpoch !== startEpoch || raced.source === "aborted") return "handled";
   if (raced.source === "unclaimed") {
-    ctx.ui?.notify?.(`${loaded.content}\n\nRun /plan approve to execute or reply to revise.`, "info");
+    ctx.ui?.notify?.(formatPlanNonTuiReviewText(loaded.content, state.options, true), "info");
     return "handled";
   }
   if (raced.source === "external") {
@@ -223,7 +232,7 @@ async function applyPlanPanelAction(params: {
   const { pi, ctx, env, runtime, planId, action } = params;
   if (!action || action.kind === "close") return;
   if (action.kind === "approve") {
-    approveSubmittedPlan(pi, ctx, env, readSessionPlanState(ctx), runtime);
+    approveSubmittedPlan(pi, ctx, env, readSessionPlanState(ctx), runtime, undefined, action.selectedOptionLabel);
     return;
   }
   if (action.kind === "export") {
@@ -259,7 +268,7 @@ async function presentPlanPanel(params: {
   const runTui = (raceSignal: AbortSignal | undefined) =>
     openPlanReviewPanel({
       ctx,
-      input: { title, planPath: loaded.path, content: loaded.content, mode, revision: state.revision || undefined, summary: state.summary },
+      input: { title, planPath: loaded.path, content: loaded.content, mode, revision: state.revision || undefined, summary: state.summary, ...(state.options ? { options: state.options } : {}) },
       signal: raceSignal,
       getEpoch: () => runtime.sessionEpoch,
       setActiveCloser: (closer) => { runtime.activeCloser = closer; },
@@ -274,8 +283,7 @@ async function presentPlanPanel(params: {
     if (bridged === "handled") return;
     action = bridged;
   } else if (!canUseTui) {
-    const hint = mode === "review" ? "\n\nRun /plan approve to execute or reply to revise." : "";
-    ctx.ui?.notify?.(`${loaded.content}${hint}`, "info");
+    ctx.ui?.notify?.(formatPlanNonTuiReviewText(loaded.content, state.options, mode === "review"), "info");
     return;
   } else {
     action = await runTui(ctx.signal);
@@ -357,16 +365,28 @@ async function handleExportSubcommand(params: {
   await runPlanExportFlow({ ctx, env, planId: state.planId, rawDestPath: destArg, signal: ctx.signal, getEpoch: () => runtime.sessionEpoch });
 }
 
-const ZERO_ARG_PLAN_SUBCOMMANDS = new Set(["exit", "off", "approve", "show", "status"]);
+const ZERO_ARG_PLAN_SUBCOMMANDS = new Set(["exit", "off", "show", "status"]);
 
 async function runZeroArgPlanSubcommand(params: {
   head: string; pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv; runtime: PlanRuntime; state: PlanBranchState;
 }): Promise<void> {
   const { head, pi, ctx, env, runtime, state } = params;
   if (head === "exit" || head === "off") { exitPlanMode(pi, ctx, runtime, state); return; }
-  if (head === "approve") { approveSubmittedPlan(pi, ctx, env, state, runtime); return; }
   if (head === "show") { await presentPlanPanel({ pi, ctx, env, runtime, state, mode: state.phase === "reviewing" ? "review" : "view" }); return; }
   reportPlanStatus(ctx, env, state);
+}
+
+function handleApproveSubcommand(params: {
+  pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv; runtime: PlanRuntime; state: PlanBranchState; optionArg: string;
+}): void {
+  const { pi, ctx, env, runtime, state, optionArg } = params;
+  if (state.phase !== "reviewing" || !state.planId) {
+    approveSubmittedPlan(pi, ctx, env, state, runtime);
+    return;
+  }
+  const resolved = resolvePlanApproveOptionArg(optionArg, state.options);
+  if (!resolved.ok) { ctx.ui?.notify?.(resolved.error, "warning"); return; }
+  approveSubmittedPlan(pi, ctx, env, state, runtime, undefined, resolved.selectedOption);
 }
 
 async function handlePlanSlashCommand(params: {
@@ -388,6 +408,7 @@ async function handlePlanSlashCommand(params: {
     ctx.ui?.notify?.(PLAN_USAGE, "info");
     return;
   }
+  if (head === "approve") { handleApproveSubcommand({ pi, ctx, env, runtime, state, optionArg: tail }); return; }
   if (ZERO_ARG_PLAN_SUBCOMMANDS.has(head)) {
     if (rest.length > 0) { ctx.ui?.notify?.(`Usage: /plan ${head}`, "warning"); return; }
     await runZeroArgPlanSubcommand({ head, pi, ctx, env, runtime, state });
@@ -448,7 +469,14 @@ function registerPlanSubmitTool(pi: ExtensionAPI, env: NodeJS.ProcessEnv, runtim
       }
       const revision = state.revision + 1;
       const summary = params.summary?.trim() || undefined;
-      const next: PlanBranchState = { phase: "reviewing", planId: state.planId, revision, ...(summary ? { summary } : {}) };
+      const options = normalizePlanSubmitOptions(params.options);
+      const next: PlanBranchState = {
+        phase: "reviewing",
+        planId: state.planId,
+        revision,
+        ...(summary ? { summary } : {}),
+        ...(options ? { options } : {}),
+      };
       persistSessionPlanState(pi, next);
       syncPlanUiStatus(ctx, next, true);
       cancelActiveReview(runtime);
@@ -468,13 +496,46 @@ function registerPlanSubmitTool(pi: ExtensionAPI, env: NodeJS.ProcessEnv, runtim
   });
 }
 
+function handlePlanBeforeAgentStart(
+  pi: ExtensionAPI, env: NodeJS.ProcessEnv, runtime: PlanRuntime, event: unknown, ctx: ExtensionContext,
+) {
+  if (!isPlanExtensionEnabled(ctx.cwd, env)) {
+    syncPlanUiStatus(ctx, { phase: "idle", revision: 0 }, false);
+    return undefined;
+  }
+  let state = readSessionPlanState(ctx);
+  if (state.phase === "reviewing" && (event as { messageType?: unknown } | undefined)?.messageType === "user") {
+    state = { ...state, phase: "planning" };
+    persistSessionPlanState(pi, state);
+    cancelActiveReview(runtime);
+  }
+  syncPlanUiStatus(ctx, state, true);
+  const planningTurns = state.phase === "planning" ? countPlanningAssistantTurnsSinceLastNotice(ctx) : 0;
+  const notice = buildPlanTransitionNotice(state, resolveTeaHome(env), restoreLastAnnouncedPlanKey(ctx), planningTurns);
+  return notice.message ? { message: notice.message } : undefined;
+}
+
+async function handlePlanAgentSettled(
+  pi: ExtensionAPI, env: NodeJS.ProcessEnv, runtime: PlanRuntime, event: unknown, ctx: ExtensionContext,
+): Promise<void> {
+  const pending = runtime.pendingReview;
+  if (!pending || pending.epoch !== runtime.sessionEpoch) return;
+  if ((event as { aborted?: unknown } | undefined)?.aborted) { runtime.pendingReview = null; return; }
+  if (typeof ctx.isIdle === "function" && !ctx.isIdle()) return;
+  if (typeof ctx.hasPendingMessages === "function" && ctx.hasPendingMessages()) return;
+  runtime.pendingReview = null;
+  if (!isPlanExtensionEnabled(ctx.cwd, env)) return;
+  const state = readSessionPlanState(ctx);
+  if (state.phase !== "reviewing" || state.planId !== pending.planId) return;
+  await presentPlanPanel({ pi, ctx, env, runtime, state, mode: "review", origin: pending.origin });
+}
+
 function registerPlanLifecycleHooks(pi: ExtensionAPI, env: NodeJS.ProcessEnv, runtime: PlanRuntime): void {
   const resetSession = (ctx: ExtensionContext) => {
     runtime.sessionEpoch += 1;
     cancelActiveReview(runtime);
     syncPlanUiStatus(ctx, readSessionPlanState(ctx), isPlanExtensionEnabled(ctx.cwd, env));
   };
-
   pi.on("session_start", (_event, ctx) => resetSession(ctx));
   pi.on("session_tree", (_event, ctx) => resetSession(ctx));
   pi.on("session_compact", () => {});
@@ -483,36 +544,8 @@ function registerPlanLifecycleHooks(pi: ExtensionAPI, env: NodeJS.ProcessEnv, ru
     cancelActiveReview(runtime);
     syncPlanUiStatus(ctx, { phase: "idle", revision: 0 }, false);
   });
-
-  pi.on("before_agent_start", (event, ctx) => {
-    if (!isPlanExtensionEnabled(ctx.cwd, env)) {
-      syncPlanUiStatus(ctx, { phase: "idle", revision: 0 }, false);
-      return undefined;
-    }
-    let state = readSessionPlanState(ctx);
-    const messageType = (event as { messageType?: unknown } | undefined)?.messageType;
-    if (state.phase === "reviewing" && messageType === "user") {
-      state = { ...state, phase: "planning" };
-      persistSessionPlanState(pi, state);
-      cancelActiveReview(runtime);
-    }
-    syncPlanUiStatus(ctx, state, true);
-    const notice = buildPlanTransitionNotice(state, resolveTeaHome(env), restoreLastAnnouncedPlanKey(ctx));
-    return notice.message ? { message: notice.message } : undefined;
-  });
-
-  pi.on("agent_settled", async (event, ctx) => {
-    const pending = runtime.pendingReview;
-    if (!pending || pending.epoch !== runtime.sessionEpoch) return;
-    if ((event as { aborted?: unknown } | undefined)?.aborted) { runtime.pendingReview = null; return; }
-    if (typeof ctx.isIdle === "function" && !ctx.isIdle()) return;
-    if (typeof ctx.hasPendingMessages === "function" && ctx.hasPendingMessages()) return;
-    runtime.pendingReview = null;
-    if (!isPlanExtensionEnabled(ctx.cwd, env)) return;
-    const state = readSessionPlanState(ctx);
-    if (state.phase !== "reviewing" || state.planId !== pending.planId) return;
-    await presentPlanPanel({ pi, ctx, env, runtime, state, mode: "review", origin: pending.origin });
-  });
+  pi.on("before_agent_start", (event, ctx) => handlePlanBeforeAgentStart(pi, env, runtime, event, ctx));
+  pi.on("agent_settled", (event, ctx) => handlePlanAgentSettled(pi, env, runtime, event, ctx));
 }
 
 export function registerPlanExtension(

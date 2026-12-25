@@ -8,15 +8,23 @@ import {
   resolveManagedPlanFilePath,
 } from "../../core/config/plan-store.js";
 import type { PlanModeGuardState } from "../../core/guard/plan-guard.js";
-import { findLatestBranchCustomEntryData, readSessionReadonlyMode } from "../session/branch-state.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
+import { findLatestBranchCustomEntryData, getSessionBranchEntries, readSessionReadonlyMode } from "../session/branch-state.js";
 
 export const PLAN_STATE_ENTRY_TYPE = "tea-plan-state";
 export const PLAN_NOTICE_MESSAGE_TYPE = "tea-plan-notice";
 export const PLAN_STATUS_KEY = "tea-plan";
+export const PLAN_SPARSE_REFRESH_TURNS = 5;
 
 const MAX_INLINE_PLAN_SNAPSHOT_CHARS = 24_000;
+const MAX_PLAN_APPROACH_OPTIONS = 6;
 
 export type PlanPhase = "idle" | "planning" | "reviewing" | "executing";
+
+export interface PlanApproachOption {
+  readonly label: string;
+  readonly description?: string;
+}
 
 export interface PlanBranchState {
   readonly phase: PlanPhase;
@@ -24,6 +32,8 @@ export interface PlanBranchState {
   readonly revision: number;
   readonly summary?: string;
   readonly approvedRevision?: number;
+  readonly options?: readonly PlanApproachOption[];
+  readonly selectedOption?: string;
 }
 
 const VALID_PHASES = new Set<PlanPhase>(["idle", "planning", "reviewing", "executing"]);
@@ -37,23 +47,50 @@ function readNonNegInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
 }
 
+export function normalizePlanSubmitOptions(raw: unknown): PlanApproachOption[] | undefined {
+  if (!Array.isArray(raw) || raw.length < 2) return undefined;
+  const out: PlanApproachOption[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as { label?: unknown; description?: unknown };
+    const label = typeof rec.label === "string" ? sanitizeTerminalInlineText(rec.label).slice(0, 80) : "";
+    if (!label) continue;
+    const key = label.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const desc = typeof rec.description === "string" ? sanitizeTerminalInlineText(rec.description).slice(0, 160) : "";
+    out.push(desc ? { label, description: desc } : { label });
+    if (out.length >= MAX_PLAN_APPROACH_OPTIONS) break;
+  }
+  return out.length >= 2 ? out : undefined;
+}
+
+function readOptionalTrimmed(value: unknown, sanitizeMax?: number): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  return sanitizeMax !== undefined ? sanitizeTerminalInlineText(value).slice(0, sanitizeMax) : value.trim();
+}
+
 export function readSessionPlanState(ctx: ExtensionContext): PlanBranchState {
   const raw = findLatestBranchCustomEntryData<Record<string, unknown>>(ctx, [PLAN_STATE_ENTRY_TYPE]);
   if (!raw || typeof raw !== "object") return { phase: "idle", revision: 0 };
-  const phase = typeof raw.phase === "string" && VALID_PHASES.has(raw.phase as PlanPhase)
+  const phase: PlanPhase = typeof raw.phase === "string" && VALID_PHASES.has(raw.phase as PlanPhase)
     ? (raw.phase as PlanPhase)
     : "idle";
   const planId = typeof raw.planId === "string" && isValidPlanId(raw.planId) ? raw.planId : undefined;
   if (phase !== "idle" && !planId) return { phase: "idle", revision: 0 };
-  const revision = readNonNegInt(raw.revision) ?? 0;
-  const summary = typeof raw.summary === "string" && raw.summary.trim() ? raw.summary.trim() : undefined;
+  const summary = readOptionalTrimmed(raw.summary);
   const approvedRevision = readNonNegInt(raw.approvedRevision);
+  const options = normalizePlanSubmitOptions(raw.options);
+  const selectedOption = readOptionalTrimmed(raw.selectedOption, 80);
   return {
     phase,
     ...(planId ? { planId } : {}),
-    revision,
+    revision: readNonNegInt(raw.revision) ?? 0,
     ...(summary ? { summary } : {}),
     ...(approvedRevision !== undefined ? { approvedRevision } : {}),
+    ...(options ? { options } : {}),
+    ...(selectedOption ? { selectedOption } : {}),
   };
 }
 
@@ -134,20 +171,92 @@ function buildPlanningNoticeText(planPath: string): string {
   ].join("\n");
 }
 
+export function countPlanningAssistantTurnsSinceLastNotice(ctx: ExtensionContext): number {
+  const entries = getSessionBranchEntries(ctx);
+  let assistantTurns = 0;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const raw = entries[i];
+    if (!raw || typeof raw !== "object") continue;
+    const entry = raw as { type?: unknown; customType?: unknown; message?: { role?: unknown } };
+    if (entry.type === "compaction") break;
+    if (entry.type === "custom_message" && entry.customType === PLAN_NOTICE_MESSAGE_TYPE) break;
+    if (entry.type === "message" && entry.message?.role === "assistant") assistantTurns += 1;
+  }
+  return assistantTurns;
+}
+
+export function buildPlanApprovalPrompt(selectedOption?: string): string {
+  if (!selectedOption) {
+    return "The implementation plan has been approved. Proceed with implementation now.";
+  }
+  return `The implementation plan has been approved. Selected approach: ${selectedOption}. Execute ONLY the selected approach.`;
+}
+
+export function formatPlanOptionsMarkdown(options?: readonly PlanApproachOption[]): string {
+  if (!options || options.length < 2) return "";
+  const lines = options.map((opt, idx) =>
+    opt.description ? `${idx + 1}. ${opt.label} — ${opt.description}` : `${idx + 1}. ${opt.label}`,
+  );
+  return `\n\nApproaches:\n${lines.join("\n")}`;
+}
+
+export function formatPlanNonTuiReviewText(
+  content: string,
+  options?: readonly PlanApproachOption[],
+  includeApproveHint = true,
+): string {
+  const optsBlock = formatPlanOptionsMarkdown(options);
+  if (!includeApproveHint) return `${content}${optsBlock}`;
+  const approveCmd = options && options.length >= 2 ? `/plan approve [1..${options.length}]` : "/plan approve";
+  return `${content}${optsBlock}\n\nRun ${approveCmd} to execute or reply to revise.`;
+}
+
+export function resolvePlanApproveOptionArg(
+  rawArg: string,
+  options?: readonly PlanApproachOption[],
+): { readonly ok: true; readonly selectedOption?: string } | { readonly ok: false; readonly error: string } {
+  const trimmed = rawArg.trim();
+  if (!trimmed) return { ok: true };
+  if (!options || options.length < 2) {
+    return { ok: false, error: "Usage: /plan approve (no approach options were submitted for this plan)." };
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const idx = Number.parseInt(trimmed, 10) - 1;
+    if (idx >= 0 && idx < options.length) return { ok: true, selectedOption: options[idx]!.label };
+    return { ok: false, error: `Invalid approach option "${trimmed}". Choose 1..${options.length}.` };
+  }
+  const lower = trimmed.toLowerCase();
+  const exact = options.find((opt) => opt.label.toLowerCase() === lower);
+  if (exact) return { ok: true, selectedOption: exact.label };
+  return {
+    ok: false,
+    error: `Unknown approach "${trimmed}". Choose 1..${options.length} (${options.map((o, i) => `${i + 1}: ${o.label}`).join(", ")}).`,
+  };
+}
+
 function buildExecutingNoticeText(teaHome: string, state: PlanBranchState): string {
   const planPath = state.planId ? resolveManagedPlanFilePath(teaHome, state.planId) : "";
   const loaded = state.planId ? readManagedPlanFile(teaHome, state.planId) : undefined;
+  const selectedLine = state.selectedOption
+    ? `Selected approach: ${state.selectedOption}. Execute ONLY the selected approach.`
+    : "";
   const finishDiscipline =
     "Initialize the session task graph with todo_write from the approved plan's key steps (using blockedBy for dependent steps), keep task statuses synced as you work, run the plan's declared build, test, and review/verification steps before concluding, and report any deviations or blockers explicitly instead of silently skipping them.";
   if (!loaded || !loaded.ok) {
-    return `[tea-plan] Plan approved (rev ${state.approvedRevision ?? state.revision}). Workspace edits are now unlocked; follow the approved plan at ${planPath}. ${finishDiscipline}`;
+    return [
+      `[tea-plan] Plan approved (rev ${state.approvedRevision ?? state.revision}). Workspace edits are now unlocked; follow the approved plan at ${planPath}.`,
+      selectedLine,
+      finishDiscipline,
+    ]
+      .filter(Boolean)
+      .join(" ");
   }
   const clipped =
     loaded.content.length > MAX_INLINE_PLAN_SNAPSHOT_CHARS
       ? `${loaded.content.slice(0, MAX_INLINE_PLAN_SNAPSHOT_CHARS)}\n\n[Plan truncated; read full plan at ${loaded.path}]`
       : loaded.content;
   return [
-    `[tea-plan] Plan approved (rev ${state.approvedRevision ?? state.revision}). Workspace edits are now unlocked (subject to normal guardrails and gates). ${finishDiscipline}`,
+    `[tea-plan] Plan approved (rev ${state.approvedRevision ?? state.revision}). Workspace edits are now unlocked (subject to normal guardrails and gates). ${selectedLine ? `${selectedLine} ` : ""}${finishDiscipline}`,
     "",
     "Approved plan:",
     "",
@@ -159,9 +268,10 @@ export function buildPlanTransitionNotice(
   state: PlanBranchState,
   teaHome: string,
   lastAnnouncedKey: string | null,
+  planningTurnsSinceNotice = 0,
 ): {
   readonly nextKey: string | null;
-  readonly message?: { customType: string; content: string; display: false; details: { key: string; phase: PlanPhase } };
+  readonly message?: { customType: string; content: string; display: false; details: { key: string; phase: PlanPhase; sparse?: boolean } };
 } {
   if (state.phase === "idle") {
     if (!lastAnnouncedKey || lastAnnouncedKey === "idle") return { nextKey: lastAnnouncedKey };
@@ -179,8 +289,21 @@ export function buildPlanTransitionNotice(
 
   if (state.phase === "planning") {
     const key = `planning:${state.planId}:${state.revision}`;
-    if (lastAnnouncedKey === key) return { nextKey: key };
     const planPath = resolveManagedPlanFilePath(teaHome, state.planId);
+    if (lastAnnouncedKey === key) {
+      if (planningTurnsSinceNotice >= PLAN_SPARSE_REFRESH_TURNS) {
+        return {
+          nextKey: key,
+          message: {
+            customType: PLAN_NOTICE_MESSAGE_TYPE,
+            content: `[tea-plan] Reminder: Plan mode is still ACTIVE (read-only repo). Write or update the plan only at ${planPath} and call plan_submit when ready for user review.`,
+            display: false,
+            details: { key, phase: "planning", sparse: true },
+          },
+        };
+      }
+      return { nextKey: key };
+    }
     return {
       nextKey: key,
       message: {

@@ -36,12 +36,14 @@ import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import type { CompactionCacheConfig, TeaEffectiveConfig } from "../../core/config-schema.js";
 import { getSessionBranchEntries } from "./branch-state.js";
 import { type CompactionBeforeEventLike, runAnchoredCompaction } from "./compaction-anchored.js";
+import type { WireSnapshotReader } from "./wire-snapshot-hub.js";
 
 interface CompactionCacheRuntime {
   activeWatermark?: string;
   thrashState: CompactionThrashState;
   pendingResumeHint?: string;
   lastWireSnapshot?: WireTranscriptSnapshot;
+  readonly externalWireSnapshotReader?: WireSnapshotReader;
 }
 
 interface EffectivePhysicalModel {
@@ -341,7 +343,10 @@ async function handleBeforeCompact(
   }
 
   if ((!cfg.preserveActiveWork && !cfg.archiveTranscript) || !typed) return undefined;
-  return runAnchoredCompaction(pi, ctx, env, effective, typed, branchEntries, runtime.lastWireSnapshot);
+  const wireSnapshot = runtime.externalWireSnapshotReader
+    ? runtime.externalWireSnapshotReader.getSnapshot()
+    : runtime.lastWireSnapshot;
+  return runAnchoredCompaction(pi, ctx, env, effective, typed, branchEntries, wireSnapshot);
 }
 
 function updateWatermarkAfterCompact(
@@ -423,11 +428,13 @@ function shouldAttachResumeHint(messages: readonly unknown[]): boolean {
 export function registerCompactionCacheExtension(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv = process.env,
+  wireSnapshotReader?: WireSnapshotReader,
 ): void {
   const runtime: CompactionCacheRuntime = {
     activeWatermark: undefined,
     thrashState: createIdleCompactionThrashState(),
     pendingResumeHint: undefined,
+    externalWireSnapshotReader: wireSnapshotReader,
   };
 
   const resyncFromBranch = (ctx: ExtensionContext): void => {
@@ -439,12 +446,18 @@ export function registerCompactionCacheExtension(
 
   pi.on("session_start", (_event, ctx) => resyncFromBranch(ctx));
   pi.on("session_tree", (_event, ctx) => resyncFromBranch(ctx));
-  pi.on("model_select", () => {
-    runtime.lastWireSnapshot = undefined;
-  });
-  pi.on("thinking_level_select", () => {
-    runtime.lastWireSnapshot = undefined;
-  });
+  if (!wireSnapshotReader) {
+    pi.on("model_select", () => {
+      runtime.lastWireSnapshot = undefined;
+    });
+    pi.on("thinking_level_select", () => {
+      runtime.lastWireSnapshot = undefined;
+    });
+    pi.on("context_with_system", (event, ctx) => {
+      captureWireTranscriptSnapshot(runtime, pi, event, ctx);
+      return undefined;
+    });
+  }
   pi.on("session_shutdown", () => {
     runtime.activeWatermark = undefined;
     runtime.thrashState = createIdleCompactionThrashState();
@@ -454,10 +467,6 @@ export function registerCompactionCacheExtension(
   pi.on("turn_end", (event, ctx) => handleTurnEnd(runtime, pi, env, event, ctx));
   pi.on("session_before_compact", (event, ctx) => handleBeforeCompact(runtime, pi, env, event, ctx));
   pi.on("session_compact", (event, ctx) => handleSessionCompact(runtime, pi, env, event, ctx));
-  pi.on("context_with_system", (event, ctx) => {
-    captureWireTranscriptSnapshot(runtime, pi, event, ctx);
-    return undefined;
-  });
   pi.on("context", (event, ctx) => {
     const cfg = readCompactionCacheConfig(ctx, env);
     let nextMessages: unknown[] = event.messages;

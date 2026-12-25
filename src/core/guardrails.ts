@@ -1,6 +1,8 @@
 import type { GuardrailsConfig } from "./config-schema.js";
 import { type PlanModeGuardState, createTempRedirMatcher, evaluatePlanModeGuard } from "./guard/plan-guard.js";
 import { redactHighConfidenceSecrets, scanHighConfidenceSecrets } from "./guard/secret-redact.js";
+import { hasAnsiCNulEscape, isBareGitRepoDir } from "./guard/shell/shell-safety.js";
+import { hasUnsafeShellChars } from "./guard/terminal-sanitize.js";
 import { evaluateWorkflowStateGuard } from "./guard/workflow-run-guard.js";
 import {
   extractFindExecCommands,
@@ -296,7 +298,13 @@ export function isShellMutatingCommand(
   depth = 0,
   options?: ShellMutationCheckOptions,
 ): boolean {
+  if (hasUnsafeShellChars(command) || hasAnsiCNulEscape(command)) return true;
   return hasMatchingShellSegment(command, isCommandHeadMutating, depth, options);
+}
+
+function isBareGitShellCommand(command: string, cwd: string | undefined): boolean {
+  if (!isBareGitRepoDir(cwd)) return false;
+  return hasMatchingShellSegment(command, (head) => head.bin === "git");
 }
 
 function classifyGitWriteArgs(args: string[]): { isGitCommit: boolean; subcommand: string } | null {
@@ -326,6 +334,9 @@ function mergeGitWriteDetection(target: GitWriteDetection, incoming: GitWriteDet
 }
 
 export function detectGitWriteSubcommand(command: string, depth = 0): GitWriteDetection {
+  if (hasUnsafeShellChars(command) || hasAnsiCNulEscape(command)) {
+    return { isGitWrite: true, isGitCommit: true, subcommand: "unsafe-control-chars" };
+  }
   if (depth > 3) {
     return { isGitWrite: true, isGitCommit: true, subcommand: "nested-depth-limit" };
   }
@@ -439,13 +450,10 @@ function evaluateReadonlyGuard(
     };
   }
   if (isShellTool(call.toolName)) {
+    const cmd = readShellCommand(call.input);
     const allowRedir = createTempRedirMatcher([call.cwd, call.policyBaseCwd, teaHome]);
-    if (isShellMutatingCommand(readShellCommand(call.input), 0, { isAllowedRedirTarget: allowRedir })) {
-      return {
-        action: "block",
-        ruleId: "guard-readonly",
-        reason: formatReadonlyReason(readonlySource, "mutating shell command", "mutations"),
-      };
+    if (isBareGitShellCommand(cmd, call.cwd) || isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir })) {
+      return { action: "block", ruleId: "guard-readonly", reason: formatReadonlyReason(readonlySource, "mutating shell command", "mutations") };
     }
   }
   if (call.toolAnnotations?.readOnlyHint === false) {
@@ -472,9 +480,7 @@ function evaluateProtectedPathsGuard(
   }
   if (isShellTool(call.toolName)) {
     const hit = findProtectedPathHitInCommand(readShellCommand(call.input), protectedPaths, call.cwd, 0, call.policyBaseCwd);
-    if (hit) {
-      return { action: "block", ruleId: "guard-protected-paths", reason: formatProtectedPathBlockReason(hit) };
-    }
+    if (hit) return { action: "block", ruleId: "guard-protected-paths", reason: formatProtectedPathBlockReason(hit) };
   }
   return null;
 }
@@ -535,7 +541,7 @@ export function evaluateToolCallGuardrail(
   return (
     evaluateReadonlyGuard(call, readonlyActive, readonlySource, state.teaHome) ??
     evaluatePlanModeGuard(call, state.planMode, (cmd, allowRedir) =>
-      isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir }),
+      isBareGitShellCommand(cmd, call.cwd) || isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir }),
     ) ??
     evaluateProtectedPathsGuard(call, config.protectedPaths ?? []) ??
     (config.protectWorkflowState !== false

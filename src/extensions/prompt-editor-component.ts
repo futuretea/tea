@@ -1,6 +1,7 @@
 import { CustomEditor, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, matchesKey } from "@earendil-works/pi-tui";
 import { measureVisibleWidth } from "../core/tui/tui-primitives.js";
+import { PasteBurstDetector, normalizeCapsLockedCtrl } from "../core/tui/terminal-ux.js";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
 import { extractSkillAutocompletePrefix } from "./session/skill-invocation.js";
 import { type ComposerHintController, classifyComposerIntent, resolveComposerChrome } from "./tui/composer-hints.js";
@@ -45,6 +46,7 @@ export class TeaPromptEditor extends CustomEditor {
   private readonly now: () => number;
   private readonly onModelCommand?: (query?: string) => boolean;
   private readonly editorKeybindings: CustomEditorConstructorArgs[2];
+  private readonly pasteBurst: PasteBurstDetector;
   private inBracketedPaste = false;
   private lastEmptyEscAt = 0;
   private outerWidth = 0;
@@ -68,12 +70,14 @@ export class TeaPromptEditor extends CustomEditor {
     this.suggestionBridge = suggestionBridge;
     this.isIdleForRewind = options?.isIdle ?? (() => true);
     this.now = options?.now ?? Date.now;
+    this.pasteBurst = new PasteBurstDetector(this.now);
     this.onModelCommand = options?.onModelCommand;
     if (this.onModelCommand) installModelCommandInterceptor(this, this.onModelCommand);
   }
 
   resetDoubleEscape(): void {
     this.lastEmptyEscAt = 0;
+    this.pasteBurst.reset();
   }
 
   requestRender(): void {
@@ -190,12 +194,23 @@ export class TeaPromptEditor extends CustomEditor {
     return false;
   }
 
-  override handleInput(data: string): void {
+  override handleInput(rawData: string): void {
+    const data = normalizeCapsLockedCtrl(rawData);
     const startsPaste = data.includes("\x1b[200~");
     const endsPaste = data.includes("\x1b[201~");
     const insidePaste = this.inBracketedPaste || startsPaste;
-    if (startsPaste && !endsPaste) this.inBracketedPaste = true;
-    else if (endsPaste) this.inBracketedPaste = false;
+    if (startsPaste && !endsPaste) {
+      this.inBracketedPaste = true;
+      this.pasteBurst.reset();
+    } else if (endsPaste) {
+      this.inBracketedPaste = false;
+      this.pasteBurst.reset();
+    }
+    if (!insidePaste && this.pasteBurst.observe(data) === "newline") {
+      this.insertTextAtCursor("\n");
+      this.tui.requestRender();
+      return;
+    }
     if (!insidePaste && this.onModelCommand && this.matchesEditorAction(data, "app.model.select")) {
       if (this.onModelCommand()) return;
     }

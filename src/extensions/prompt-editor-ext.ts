@@ -18,6 +18,7 @@ import {
 } from "./session/skill-invocation.js";
 import { ComposerHintController } from "./tui/composer-hints.js";
 import { PromptSuggestionController, registerSuggestionsCommand } from "./tui/prompt-suggestion-controller.js";
+import type { WireSnapshotReader } from "./session/wire-snapshot-hub.js";
 
 export { TURN_HEADER_ENTRY_TYPE, TeaPromptEditor, wrapPlainLineToWidth };
 
@@ -107,7 +108,12 @@ function indexTurnHeaders(session: ExtensionContext["sessionManager"]) {
   return { leaf: session.getLeafId?.(), paired: state.paired, skillBodies: state.skillBodies };
 }
 
-export function registerPromptEditorExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env, onModelCommand?: (ctx: ExtensionContext, query?: string) => boolean): void {
+export function registerPromptEditorExtension(
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv = process.env,
+  onModelCommand?: (ctx: ExtensionContext, query?: string) => boolean,
+  wireSnapshotReader?: WireSnapshotReader,
+): void {
   const hints = new ComposerHintController();
   let activeEditor: TeaPromptEditor | undefined;
   let activeCtx: ExtensionContext | undefined;
@@ -127,6 +133,7 @@ export function registerPromptEditorExtension(pi: ExtensionAPI, env: NodeJS.Proc
     () => { activeEditor?.requestRender(); },
     () => activeEditor !== undefined,
     () => (activeEditor ? activeEditor.getText().length === 0 : true),
+    wireSnapshotReader,
   );
   registerSuggestionsCommand(pi, suggestions, env);
   pi.on("session_start", (_event, ctx) => {

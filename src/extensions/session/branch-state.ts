@@ -80,3 +80,33 @@ export function readSessionDetailedTelemetryMode(ctx: ExtensionContext): boolean
   const data = findLatestBranchCustomEntryData<{ layout?: unknown }>(ctx, [FOOTER_MODE_ENTRY_TYPE]);
   return data?.layout === "detailed";
 }
+
+/**
+ * Returns branch entries strictly after the latest `compaction` entry (or all
+ * entries when no compaction has occurred on the active branch).
+ */
+export function getBranchEntriesAfterLatestCompaction(entries: ReadonlyArray<unknown>): ReadonlyArray<unknown> {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const raw = entries[i];
+    if (raw && typeof raw === "object" && (raw as { type?: unknown }).type === "compaction") {
+      return entries.slice(i + 1);
+    }
+  }
+  return entries;
+}
+
+/**
+ * Pure left-fold over active branch entries following the latest compaction
+ * boundary so append-only reminders self-heal across `/compact` and `/tree`.
+ */
+export function foldBranchAfterCompaction<S>(
+  entries: ReadonlyArray<unknown>,
+  initialState: S,
+  reducer: (state: S, entry: unknown) => S,
+): S {
+  let state = initialState;
+  for (const entry of getBranchEntriesAfterLatestCompaction(entries)) {
+    state = reducer(state, entry);
+  }
+  return state;
+}

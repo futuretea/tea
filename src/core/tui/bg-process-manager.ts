@@ -230,6 +230,34 @@ export class BgProcessManager {
     return { task: toPublicRecord(task), lines };
   }
 
+  getIncrementalLogs(rawId: string, cursorLine?: number, maxLines = 80, overlapCount = 8) {
+    const task = this.tasks.get(rawId.trim().replace(/^#/, ""));
+    if (!task) return undefined;
+    const limit = Math.max(1, Math.min(MAX_BG_LOG_LINES, Math.floor(maxLines)));
+    const firstAvail = task.droppedLines;
+    const totalLines = firstAvail + task.logCount;
+    const readSlice = (fromAbs: number, toAbs: number): string[] => {
+      const s = Math.max(firstAvail, Math.min(fromAbs, totalLines));
+      const e = Math.max(s, Math.min(toAbs, totalLines));
+      const out = new Array<string>(e - s);
+      for (let i = 0; i < out.length; i += 1) out[i] = task.logs[(task.logHead + (s - firstAvail) + i) % MAX_BG_LOG_LINES]!;
+      return out;
+    };
+    if (cursorLine === undefined || !Number.isFinite(cursorLine) || cursorLine < 0) {
+      return { task: toPublicRecord(task), overlapLines: [] as string[], newLines: readSlice(totalLines - limit, totalLines), omittedLines: 0, nextCursor: totalLines, usedCursor: false };
+    }
+    const cur = Math.floor(cursorLine);
+    const omittedByRing = Math.max(0, firstAvail - cur);
+    const newStart = Math.max(firstAvail, Math.min(cur, totalLines));
+    const availNew = totalLines - newStart;
+    const truncNew = Math.max(0, availNew - limit);
+    const newLines = readSlice(totalLines - Math.min(availNew, limit), totalLines);
+    const overlapLines = newLines.length > 0 && omittedByRing === 0 && truncNew === 0
+      ? readSlice(newStart - Math.max(0, overlapCount), newStart)
+      : [];
+    return { task: toPublicRecord(task), overlapLines, newLines, omittedLines: omittedByRing + truncNew, nextCursor: totalLines, usedCursor: true };
+  }
+
   start(params: {
     command: string;
     cwd: string;
@@ -451,6 +479,16 @@ export class BgProcessManager {
       this.tasks.delete(stale.id);
     }
   }
+}
+
+export function formatIncrementalBgLogsBody(res: { readonly overlapLines: readonly string[]; readonly newLines: readonly string[]; readonly omittedLines: number; readonly usedCursor: boolean }): string {
+  if (!res.usedCursor) return res.newLines.length > 0 ? res.newLines.join("\n") : "(no output captured yet)";
+  if (res.newLines.length === 0 && res.omittedLines === 0) return "(no new output since last check)";
+  const sections: string[] = [];
+  if (res.overlapLines.length > 0) sections.push(`[previous_context]\n${res.overlapLines.join("\n")}`);
+  if (res.omittedLines > 0) sections.push(`[... ${res.omittedLines} earlier unread line(s) omitted ...]`);
+  if (res.newLines.length > 0) sections.push(`[new_output]\n${res.newLines.join("\n")}`);
+  return sections.join("\n\n");
 }
 
 export function getSharedBgProcessManager(): BgProcessManager {

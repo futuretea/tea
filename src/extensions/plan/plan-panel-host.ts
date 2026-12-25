@@ -11,6 +11,7 @@ import {
   type TuiMouseResultLike,
   findMouseHit,
   isLeftClick,
+  isPointerHoverOrPress,
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
 import {
@@ -66,6 +67,13 @@ export class TeaPlanReviewPanel {
       this.state.scrollByDelta(event.wheelDelta);
       this.tui.requestRender();
       return { handled: true };
+    }
+    if (this.lastHitMap?.optionHits && (isPointerHoverOrPress(event) || isLeftClick(event))) {
+      const hitOpt = findMouseHit(this.lastHitMap.optionHits, event.x, event.y);
+      if (hitOpt !== undefined) {
+        if (this.state.selectOption(hitOpt)) this.tui.requestRender();
+        if (isLeftClick(event)) return { handled: true };
+      }
     }
     if (isLeftClick(event) && this.lastHitMap?.canResize) {
       const hitHeader = this.lastHitMap.headerRow >= 0 && event.y === this.lastHitMap.headerRow;

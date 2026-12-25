@@ -25,7 +25,11 @@ import { registerAnnouncedNextStepExtension } from "./session/announced-next-ste
 import { registerCompactionCacheExtension } from "./session/compaction-cache-ext.js";
 import { registerSessionRefExtension } from "./session/session-ref-ext.js";
 import { registerAutoUpdateExtension } from "./session/auto-update-ext.js";
+import { getSharedBgProcessManager } from "../core/tui/bg-process-manager.js";
+import { registerSessionRemindersExtension } from "./session/reminders/index.js";
+import { registerWireSnapshotHub } from "./session/wire-snapshot-hub.js";
 import { registerStartupHeaderExtension } from "./startup-header-ext.js";
+import { registerTerminalUxExtension } from "./tui/terminal-ux/index.js";
 import { registerSubagentExtension } from "./subagent/subagent-ext.js";
 import { ForegroundSubagentTracker } from "./subagent/foreground-tracker.js";
 import { registerTuiFooterExtension } from "./tui-footer-ext.js";
@@ -35,7 +39,8 @@ import { registerWorkingStatusExtension } from "./working-status-ext.js";
 
 export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   registerMountsExtension(pi, env);
-  registerCompactionCacheExtension(pi, env);
+  const wireSnapshotReader = registerWireSnapshotHub(pi);
+  registerCompactionCacheExtension(pi, env, wireSnapshotReader);
   const interactionBridge = registerInteractionBridgeExtension(pi);
   registerRouterExtension(pi, env);
   const { canSuggestAdvisor } = registerAdvisorExtension(pi, env);
@@ -49,7 +54,20 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerSessionRefExtension(pi, env);
   const foregroundSubagents = new ForegroundSubagentTracker();
   registerWorkflowObserverExtension(pi, env, foregroundSubagents);
-  registerSubagentExtension(pi, env, foregroundSubagents, markWorkspaceMutated);
+  const subagentHandle = registerSubagentExtension(pi, env, foregroundSubagents, markWorkspaceMutated);
+  registerSessionRemindersExtension(pi, env, {
+    getActiveBackgroundTasks: () => [
+      ...getSharedBgProcessManager()
+        .list()
+        .filter((t) => t.status === "running")
+        .map((t) => ({ id: t.id, kind: "process" as const, label: t.label })),
+      ...subagentHandle.listRunningBackgroundSubagents().map((s) => ({
+        id: s.id,
+        kind: "subagent" as const,
+        label: s.label,
+      })),
+    ],
+  });
   registerAskUserExtension(pi, { interactionBridge });
   registerHtmlViewExtension(pi, env);
   registerBgTasksExtension(pi, env);
@@ -58,8 +76,9 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerClearExtension(pi);
   const onMainModelCommand = registerEffortExtension(pi, env);
   registerCompactToolsExtension(pi, env);
-  registerPromptEditorExtension(pi, env, onMainModelCommand);
+  registerPromptEditorExtension(pi, env, onMainModelCommand, wireSnapshotReader);
   registerStartupHeaderExtension(pi, env);
+  registerTerminalUxExtension(pi, env);
   registerAutoUpdateExtension(pi, env);
   registerTuiFooterExtension(pi, env);
   registerCodeBlockCopyExtension(pi);

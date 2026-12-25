@@ -13,10 +13,16 @@ import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } fro
 export type PlanPanelMode = "review" | "view";
 export type PlanPanelSizeMode = "expanded" | "compact";
 
+export interface PlanPanelApproachOption {
+  readonly label: string;
+  readonly description?: string;
+}
+
 export interface PlanPanelHitMap {
   readonly canResize: boolean;
   readonly headerRow: number;
   readonly sizeToggleHits: readonly MouseHitBox<string>[];
+  readonly optionHits?: readonly MouseHitBox<number>[];
 }
 
 export interface PlanPanelRenderOptions {
@@ -25,7 +31,7 @@ export interface PlanPanelRenderOptions {
 }
 
 export type PlanPanelAction =
-  | { readonly kind: "approve" }
+  | { readonly kind: "approve"; readonly selectedOptionLabel?: string }
   | { readonly kind: "revise" }
   | { readonly kind: "export" }
   | { readonly kind: "close" };
@@ -37,6 +43,7 @@ export interface PlanPanelInput {
   readonly mode: PlanPanelMode;
   readonly revision?: number;
   readonly summary?: string;
+  readonly options?: readonly PlanPanelApproachOption[];
 }
 
 const DEFAULT_FALLBACK_TERMINAL_ROWS = 36;
@@ -66,6 +73,7 @@ export class PlanReviewPanelState {
   private maxScroll = 0;
   private viewportRows = 16;
   private sizeMode: PlanPanelSizeMode = "expanded";
+  private selectedOptionIdx = 0;
   private wrapCache: PlanWrapCache | null = null;
 
   constructor(input: PlanPanelInput) {
@@ -90,13 +98,33 @@ export class PlanReviewPanelState {
     readonly maxScroll: number;
     readonly mode: PlanPanelMode;
     readonly sizeMode: PlanPanelSizeMode;
+    readonly selectedOptionIdx: number;
   } {
     return {
       scrollOffset: this.scrollOffset,
       maxScroll: this.maxScroll,
       mode: this.input.mode,
       sizeMode: this.sizeMode,
+      selectedOptionIdx: this.selectedOptionIdx,
     };
+  }
+
+  get hasApproachOptions(): boolean {
+    return this.input.mode === "review" && Boolean(this.input.options && this.input.options.length >= 2);
+  }
+
+  selectOption(idx: number): boolean {
+    if (!this.hasApproachOptions || !this.input.options) return false;
+    const clamped = Math.max(0, Math.min(this.input.options.length - 1, idx));
+    if (clamped === this.selectedOptionIdx) return false;
+    this.selectedOptionIdx = clamped;
+    return true;
+  }
+
+  cycleOption(delta: number): void {
+    if (!this.hasApproachOptions || !this.input.options) return;
+    const len = this.input.options.length;
+    this.selectedOptionIdx = (this.selectedOptionIdx + delta + len) % len;
   }
 
   toggleSizeMode(): void {
@@ -125,13 +153,33 @@ export class PlanReviewPanelState {
     return false;
   }
 
+  private handleOptionKey(data: string): boolean {
+    if (!this.hasApproachOptions || !this.input.options) return false;
+    if (matchesKey(data, "tab") || matchesKey(data, "right")) { this.cycleOption(1); return true; }
+    if (matchesKey(data, "left")) { this.cycleOption(-1); return true; }
+    if (/^[1-9]$/.test(data)) {
+      const idx = Number(data) - 1;
+      if (idx < this.input.options.length) {
+        this.selectedOptionIdx = idx;
+        return true;
+      }
+    }
+    return false;
+  }
+
   handleInput(data: string): PlanPanelAction | null {
     if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c") || data === "q") return { kind: "close" };
     if (matchesKey(data, "shift+tab")) { this.toggleSizeMode(); return null; }
+    if (this.handleOptionKey(data)) return null;
     if (this.handleScrollKey(data)) return null;
     if (data === "e") return { kind: "export" };
     if (this.input.mode === "review") {
-      if (data === "y" || matchesKey(data, "enter")) return { kind: "approve" };
+      if (data === "y" || matchesKey(data, "enter")) {
+        const selectedOptionLabel = this.hasApproachOptions
+          ? this.input.options?.[this.selectedOptionIdx]?.label
+          : undefined;
+        return selectedOptionLabel ? { kind: "approve", selectedOptionLabel } : { kind: "approve" };
+      }
       if (data === "r") return { kind: "revise" };
     }
     return null;
@@ -213,6 +261,7 @@ function resolvePlanViewportLayout(
 function renderPlanFooterHintsLine(
   mode: PlanPanelMode,
   scrollable: boolean,
+  hasOptions: boolean,
   sizeToggleLabel: "compact" | "tall" | undefined,
   safeWidth: number,
   theme: FooterThemeAdapter,
@@ -222,6 +271,7 @@ function renderPlanFooterHintsLine(
     ...(scrollable
       ? [{ key: "↑↓/PgUp/PgDn", compactKey: "↑↓", label: "scroll", priority: "optional" as const }]
       : []),
+    ...(hasOptions ? [{ key: "1-6/Tab", compactKey: "Tab", label: "approach", priority: "primary" as const }] : []),
     ...(mode === "review"
       ? [
           { key: "y/Enter", compactKey: "y", label: "approve", priority: "primary" as const },
@@ -233,6 +283,29 @@ function renderPlanFooterHintsLine(
     { key: "Esc", label: "close", priority: "primary" },
   ];
   return renderFittedActionHintsWithHits(items, safeWidth, theme, footerRow);
+}
+
+function renderPlanOptionRows(
+  options: readonly PlanPanelApproachOption[],
+  selectedIdx: number,
+  startRow: number,
+  safeWidth: number,
+  theme: FooterThemeAdapter,
+): { readonly lines: string[]; readonly hits: MouseHitBox<number>[] } {
+  const lines: string[] = [clamp(`  ${theme.bold(theme.fg("accent", "Approaches"))}`, safeWidth)];
+  const hits: MouseHitBox<number>[] = [];
+  for (let i = 0; i < options.length; i += 1) {
+    const opt = options[i]!;
+    const selected = i === selectedIdx;
+    const cursor = selected ? theme.bold(theme.fg("accent", "›")) : " ";
+    const num = theme.fg(selected ? "accent" : "dim", `${i + 1}.`);
+    const label = selected ? theme.bold(theme.fg("text", sanitizeInlineText(opt.label))) : theme.fg("text", sanitizeInlineText(opt.label));
+    const desc = opt.description ? theme.fg("dim", ` — ${sanitizeInlineText(opt.description)}`) : "";
+    const rowIdx = startRow + lines.length;
+    lines.push(clamp(`  ${cursor} ${num} ${label}${desc}`, safeWidth));
+    hits.push({ row: rowIdx, startX: 0, endX: safeWidth, value: i });
+  }
+  return { lines, hits };
 }
 
 function buildPlanHeaderTitle(
@@ -258,6 +331,77 @@ function resolveSizeToggleLabel(
   return sizeMode === "expanded" ? "compact" : "tall";
 }
 
+function renderExpandedPlanPanelBody(params: {
+  readonly state: PlanReviewPanelState;
+  readonly header: string;
+  readonly visible: readonly string[];
+  readonly scrollable: boolean;
+  readonly sizeToggleLabel: "compact" | "tall" | undefined;
+  readonly canResize: boolean;
+  readonly safeWidth: number;
+  readonly theme: FooterThemeAdapter;
+  readonly onHitMap?: (map: PlanPanelHitMap) => void;
+}): string[] {
+  const { state, header, visible, scrollable, sizeToggleLabel, canResize, safeWidth, theme, onHitMap } = params;
+  const hasOptions = state.hasApproachOptions;
+  const lines: string[] = [header];
+  if (state.input.summary) {
+    lines.push(clamp(`  ${theme.fg("muted", sanitizeInlineText(state.input.summary))}`, safeWidth));
+  }
+  lines.push(clamp(`  ${theme.fg("dim", sanitizeInlineText(state.input.planPath))}`, safeWidth), "");
+  for (const row of visible) lines.push(clamp(`  ${row}`, safeWidth));
+  lines.push("");
+  let optionHits: MouseHitBox<number>[] | undefined;
+  if (hasOptions && state.input.options) {
+    const renderedOpts = renderPlanOptionRows(state.input.options, state.snapshot.selectedOptionIdx, lines.length, safeWidth, theme);
+    lines.push(...renderedOpts.lines, "");
+    optionHits = renderedOpts.hits;
+  }
+  const hints = renderPlanFooterHintsLine(state.input.mode, scrollable, hasOptions, sizeToggleLabel, safeWidth, theme, lines.length);
+  onHitMap?.({ canResize, headerRow: 0, sizeToggleHits: hints.hits, ...(optionHits ? { optionHits } : {}) });
+  lines.push(hints.line, renderPanelBottomRule(safeWidth, theme));
+  return lines;
+}
+
+function formatCompactOptionBadge(state: PlanReviewPanelState, theme: FooterThemeAdapter): string | null {
+  if (!state.hasApproachOptions || !state.input.options) return null;
+  const opt = state.input.options[state.snapshot.selectedOptionIdx];
+  if (!opt) return null;
+  return theme.fg("accent", `[${state.snapshot.selectedOptionIdx + 1}/${state.input.options.length}: ${sanitizeInlineText(opt.label)}]`);
+}
+
+function renderCompactPlanPanel(params: {
+  readonly state: PlanReviewPanelState;
+  readonly layout: PlanViewportLayout;
+  readonly header: string;
+  readonly visible: readonly string[];
+  readonly scrollable: boolean;
+  readonly sizeToggleLabel: "compact" | "tall" | undefined;
+  readonly canResize: boolean;
+  readonly safeWidth: number;
+  readonly theme: FooterThemeAdapter;
+  readonly onHitMap?: (map: PlanPanelHitMap) => void;
+}): string[] {
+  const { state, layout, header, visible, scrollable, sizeToggleLabel, canResize, safeWidth, theme, onHitMap } = params;
+  const badge = formatCompactOptionBadge(state, theme);
+  if (layout.maxPanelRows <= 1) {
+    const hints = renderPlanFooterHintsLine(state.input.mode, scrollable, state.hasApproachOptions, sizeToggleLabel, safeWidth, theme, 0);
+    onHitMap?.({ canResize, headerRow: -1, sizeToggleHits: hints.hits });
+    return [badge ? clamp(`${badge} ${hints.line}`, safeWidth) : hints.line];
+  }
+  const activeOpt = state.hasApproachOptions ? state.input.options?.[state.snapshot.selectedOptionIdx] : undefined;
+  const reserveOptLine = activeOpt && layout.maxPanelRows >= 3 ? 1 : 0;
+  const trimmedBody = visible.map((row) => clamp(`  ${row}`, safeWidth));
+  const optLines = reserveOptLine && activeOpt
+    ? [clamp(`  ${theme.bold(theme.fg("accent", "›"))} ${theme.fg("accent", `Approach ${state.snapshot.selectedOptionIdx + 1}/${state.input.options!.length}:`)} ${theme.bold(theme.fg("text", sanitizeInlineText(activeOpt.label)))}`, safeWidth)]
+    : [];
+  const footerRow = 1 + trimmedBody.length + optLines.length;
+  const hints = renderPlanFooterHintsLine(state.input.mode, scrollable, state.hasApproachOptions, sizeToggleLabel, safeWidth, theme, footerRow);
+  const footerLine = !reserveOptLine && badge ? clamp(`${badge} ${hints.line}`, safeWidth) : hints.line;
+  onHitMap?.({ canResize, headerRow: 0, sizeToggleHits: hints.hits });
+  return [header, ...trimmedBody, ...optLines, footerLine];
+}
+
 export function renderPlanReviewPanel(
   state: PlanReviewPanelState,
   width: number,
@@ -269,43 +413,30 @@ export function renderPlanReviewPanel(
 
   const bodyWidth = Math.max(12, safeWidth - 4);
   const allLines = state.getWrappedLines(bodyWidth, theme);
-  const fullChromeRows = state.input.summary ? 7 : 6;
+  const hasOptions = state.hasApproachOptions;
+  const optionRowsCount = hasOptions ? (state.input.options?.length ?? 0) + 2 : 0;
+  const fullChromeRows = (state.input.summary ? 7 : 6) + optionRowsCount;
   const layout = resolvePlanViewportLayout(options?.terminalRows, fullChromeRows);
-  const viewportRows =
-    state.snapshot.sizeMode === "compact" ? layout.compactViewportRows : layout.expandedViewportRows;
+  const rawViewportRows = state.snapshot.sizeMode === "compact" ? layout.compactViewportRows : layout.expandedViewportRows;
+  const compactOptReserve = layout.compactChrome && hasOptions && layout.maxPanelRows >= 3 ? 1 : 0;
+  const viewportRows = Math.max(0, rawViewportRows - compactOptReserve);
   const maxScroll = Math.max(0, allLines.length - Math.max(1, viewportRows));
   state.setMaxScroll(maxScroll, Math.max(1, viewportRows));
   const start = state.snapshot.scrollOffset;
   const visible = viewportRows > 0 ? allLines.slice(start, start + viewportRows) : [];
-
+  const scrollable = viewportRows > 0 && maxScroll > 0;
   const sizeToggleLabel = resolveSizeToggleLabel(layout, state.snapshot.sizeMode, allLines.length);
   const canResize = Boolean(sizeToggleLabel);
-  if (layout.compactChrome && layout.maxPanelRows <= 1) {
-    const hints = renderPlanFooterHintsLine(state.input.mode, viewportRows > 0 && maxScroll > 0, sizeToggleLabel, safeWidth, theme, 0);
-    options?.onHitMap?.({ canResize, headerRow: -1, sizeToggleHits: hints.hits });
-    return [hints.line];
-  }
-
   const header = renderPanelDivider(buildPlanHeaderTitle(state.input, start, viewportRows, allLines.length), safeWidth, theme);
-  if (layout.compactChrome) {
-    const bodyLines = visible.map((row) => clamp(`  ${row}`, safeWidth));
-    const footerRow = 1 + bodyLines.length;
-    const hints = renderPlanFooterHintsLine(state.input.mode, viewportRows > 0 && maxScroll > 0, sizeToggleLabel, safeWidth, theme, footerRow);
-    options?.onHitMap?.({ canResize, headerRow: 0, sizeToggleHits: hints.hits });
-    return [header, ...bodyLines, hints.line];
-  }
 
-  const lines: string[] = [header];
-  if (state.input.summary) {
-    lines.push(clamp(`  ${theme.fg("muted", sanitizeInlineText(state.input.summary))}`, safeWidth));
+  if (layout.compactChrome) {
+    return renderCompactPlanPanel({
+      state, layout, header, visible, scrollable, sizeToggleLabel, canResize, safeWidth, theme, onHitMap: options?.onHitMap,
+    });
   }
-  lines.push(clamp(`  ${theme.fg("dim", sanitizeInlineText(state.input.planPath))}`, safeWidth), "");
-  for (const row of visible) lines.push(clamp(`  ${row}`, safeWidth));
-  lines.push("");
-  const hints = renderPlanFooterHintsLine(state.input.mode, viewportRows > 0 && maxScroll > 0, sizeToggleLabel, safeWidth, theme, lines.length);
-  options?.onHitMap?.({ canResize, headerRow: 0, sizeToggleHits: hints.hits });
-  lines.push(hints.line, renderPanelBottomRule(safeWidth, theme));
-  return lines;
+  return renderExpandedPlanPanelBody({
+    state, header, visible, scrollable, sizeToggleLabel, canResize, safeWidth, theme, onHitMap: options?.onHitMap,
+  });
 }
 
 export function renderPlanSubmitCallLines(

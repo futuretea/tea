@@ -118,22 +118,27 @@ function recordStaleLedgerIfApplicable(
   if (path) state.readLedger.recordRead(path, ctx.cwd);
 }
 
-function checkHardRepeatedToolCall(
+function evaluateHardRepeatedToolCall(
   event: { toolName: string; input?: unknown; isError?: boolean },
   content: ReadonlyArray<TextPartLike>,
   ctx: ExtensionContext,
   state: OptionalGuardsState,
-): boolean {
-  const hardStopMessage = state.repeatedCallGuard.observe({
+): { readonly aborted: boolean; readonly nudgeText?: string } {
+  const verdict = state.repeatedCallGuard.observeProgressive({
     toolName: event.toolName,
     input: event.input,
     isError: Boolean(event.isError),
     output: content,
   });
-  if (!hardStopMessage) return false;
-  if (ctx.hasUI) ctx.ui.notify(sanitizeTerminalInlineText(hardStopMessage), "warning");
-  if (typeof ctx.abort === "function") ctx.abort();
-  return true;
+  if (verdict.kind === "abort") {
+    if (ctx.hasUI) ctx.ui.notify(sanitizeTerminalInlineText(verdict.message), "warning");
+    if (typeof ctx.abort === "function") ctx.abort();
+    return { aborted: true };
+  }
+  if (verdict.kind === "nudge") {
+    return { aborted: false, nudgeText: verdict.text };
+  }
+  return { aborted: false };
 }
 
 function buildRunawayHintText(
@@ -242,8 +247,15 @@ export function applyOptionalPostToolGuards(
   let { modified, content } = transformed;
   const { structuredContent } = transformed;
 
-  if (flags.hardLoopEnabled && checkHardRepeatedToolCall(event, content, ctx, state)) {
-    return buildPostToolGuardResult(modified, content, hasStructured, structuredContent);
+  if (flags.hardLoopEnabled) {
+    const loopVerdict = evaluateHardRepeatedToolCall(event, content, ctx, state);
+    if (loopVerdict.aborted) {
+      return buildPostToolGuardResult(modified, content, hasStructured, structuredContent);
+    }
+    if (loopVerdict.nudgeText) {
+      content = [...content, { type: "text", text: loopVerdict.nudgeText }];
+      modified = true;
+    }
   }
   if (flags.runawayEnabled) {
     const hint = buildRunawayHintText(event, guardrails.runawayGuard!.threshold, state, canSuggestAdvisor);

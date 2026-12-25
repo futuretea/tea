@@ -1,6 +1,9 @@
+import { readAnsiCSingleQuoted } from "./shell/shell-safety.js";
+
 interface QuoteScanState {
   quote: "'" | '"' | null;
   escaped: boolean;
+  inAnsiC?: boolean;
 }
 
 interface SegmentScanState {
@@ -8,6 +11,7 @@ interface SegmentScanState {
   inSingle: boolean;
   inDouble: boolean;
   escaped: boolean;
+  inAnsiC?: boolean;
 }
 
 type RawShellStep =
@@ -23,17 +27,7 @@ interface PendingHeredoc {
 const MAX_SUBSHELL_FLATTEN_DEPTH = 16;
 const CONDITIONAL_PREFIX_KEYWORDS = new Set(["if", "elif", "while", "until", "then", "else", "do", "!"]);
 const SUBSHELL_PREFIX_KEYWORDS = new Set([
-  "if",
-  "then",
-  "elif",
-  "else",
-  "do",
-  "while",
-  "until",
-  "coproc",
-  "time",
-  "!",
-  "{",
+  "if", "then", "elif", "else", "do", "while", "until", "coproc", "time", "!", "{",
 ]);
 
 function isSubshellPrefix(current: string): boolean {
@@ -84,14 +78,24 @@ function readSimpleQuotedPiece(text: string, start: number, quote: "'" | '"'): {
 function advanceQuoteScanMeta(text: string, i: number, state: QuoteScanState): boolean {
   const ch = text[i] ?? "";
   if (state.escaped) { state.escaped = false; return true; }
-  if (ch === "\\" && state.quote !== "'") { state.escaped = true; return true; }
-  if (state.quote) { if (ch === state.quote) state.quote = null; return true; }
-  if (ch === "'" || ch === '"') { state.quote = ch; return true; }
+  if (ch === "\\" && (state.quote !== "'" || state.inAnsiC)) { state.escaped = true; return true; }
+  if (state.quote) {
+    if (ch === state.quote) { state.quote = null; state.inAnsiC = false; }
+    return true;
+  }
+  if (ch === "$" && text[i + 1] === "'") { state.inAnsiC = true; return true; }
+  if (ch === "'" || ch === '"') {
+    state.quote = ch;
+    if (ch !== "'") state.inAnsiC = false;
+    return true;
+  }
+  state.inAnsiC = false;
   return false;
 }
 
 function readRedirSubPiece(segment: string, j: number): { text: string; nextIdx: number } | null {
   const ch = segment[j] ?? "";
+  if (ch === "$" && segment[j + 1] === "'") return readAnsiCSingleQuoted(segment, j);
   if (ch === "$" && segment[j + 1] === "(") {
     const sub = consumeBalancedParenSubshell(segment, j, 2);
     return { text: sub.raw, nextIdx: sub.end + 1 };
@@ -207,17 +211,34 @@ function isUnquoted(state: SegmentScanState): boolean {
   return !state.inSingle && !state.inDouble;
 }
 
+function consumeQuoteDelimiter(text: string, i: number, ch: string, state: SegmentScanState): number {
+  if (isUnquoted(state) && ch === "$" && text[i + 1] === "'") {
+    state.current += "$'";
+    state.inSingle = true;
+    state.inAnsiC = true;
+    return 2;
+  }
+  if (ch === "'" && !state.inDouble) {
+    state.inSingle = !state.inSingle;
+    if (!state.inSingle) state.inAnsiC = false;
+    state.current += ch;
+    return 1;
+  }
+  if (ch === '"' && !state.inSingle) {
+    state.inDouble = !state.inDouble;
+    state.current += ch;
+    return 1;
+  }
+  return 0;
+}
+
 function consumeQuoteOrEscape(text: string, i: number, state: SegmentScanState): number {
   const ch = text[i] ?? "";
   if (state.escaped) { state.current += ch; state.escaped = false; return 1; }
-  if (!state.inSingle) {
-    const contLen = matchLineContinuation(text, i);
-    if (contLen > 0) return contLen;
-  }
-  if (ch === "\\" && !state.inSingle) { state.current += ch; state.escaped = true; return 1; }
-  if (ch === "'" && !state.inDouble) { state.inSingle = !state.inSingle; state.current += ch; return 1; }
-  if (ch === '"' && !state.inSingle) { state.inDouble = !state.inDouble; state.current += ch; return 1; }
-  return 0;
+  const contLen = state.inSingle ? 0 : matchLineContinuation(text, i);
+  if (contLen > 0) return contLen;
+  if (ch === "\\" && (!state.inSingle || state.inAnsiC)) { state.current += ch; state.escaped = true; return 1; }
+  return consumeQuoteDelimiter(text, i, ch, state);
 }
 
 function consumeBalancedParenSubshell(
@@ -489,7 +510,11 @@ function readSegmentWord(segment: string, start: number): { token: string; nextI
   let hasContent = false;
   while (i < segment.length && !/\s/.test(segment[i] ?? "") && !isWordRedirStop(segment, i)) {
     const ch = segment[i] ?? "";
-    if (ch === "'" || ch === '"') {
+    if (ch === "$" && segment[i + 1] === "'") {
+      const piece = readAnsiCSingleQuoted(segment, i);
+      tok += piece.text;
+      i = piece.nextIdx;
+    } else if (ch === "'" || ch === '"') {
       const piece = readSimpleQuotedPiece(segment, i, ch);
       tok += piece.text;
       i = piece.nextIdx;

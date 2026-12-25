@@ -223,8 +223,13 @@ function resolveBtwToolLists(mode: BtwThreadMode): { tools: string[]; excludeToo
   };
 }
 
-function resolveBtwModeNote(mode: BtwThreadMode, tools: readonly string[]): string {
-  if (mode === "readonly") return `Mode: read-only (/btw ask). Only ${tools.join("/")} tools are available.`;
+function resolveBtwModeNote(mode: BtwThreadMode, tools: readonly string[], hasParentSystemPrefix = false): string {
+  if (mode === "readonly") {
+    const cacheNote = hasParentSystemPrefix
+      ? " Other tool declarations may remain visible solely for prompt-cache compatibility and will be rejected if called."
+      : "";
+    return `Mode: read-only (/btw ask). Only ${tools.join("/")} tools are available.${cacheNote}`;
+  }
   if (mode === "tangent") return "Mode: contextless tangent (/btw tangent).";
   return "Mode: contextual side conversation (/btw).";
 }
@@ -254,11 +259,11 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
           planMode: options.planMode,
           activeWorkflowRunPaths: options.activeWorkflowRunPaths,
         };
-  const modeNote = resolveBtwModeNote(options.mode, tools);
   const readMainSnapshot = createMainSnapshotReader(options);
   const syncTracker = new BtwMainSyncTracker(options.mode !== "tangent", options.toolOutputClearing ?? true);
   const seeded = syncTracker.seedSession(options.cwd, readMainSnapshot());
   const hasParentSystemPrefix = seeded.parentSystemMessageCount > 0;
+  const modeNote = resolveBtwModeNote(options.mode, tools, hasParentSystemPrefix);
   const run = createInitialBtwRunState();
 
   const loader = new DefaultResourceLoader({

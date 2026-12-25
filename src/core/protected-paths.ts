@@ -2,6 +2,7 @@ import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Minimatch } from "minimatch";
 import type { ProtectedPathRule } from "./config-schema.js";
+import { hasAnsiCNulEscape } from "./guard/shell/shell-safety.js";
 import {
   COMMAND_WRAPPER_BINS,
   GIT_GLOBAL_VALUE_FLAGS,
@@ -14,6 +15,7 @@ import {
   splitShellSegments,
   tokenizeSegment,
 } from "./guard/shell-parser.js";
+import { hasUnsafeShellChars } from "./guard/terminal-sanitize.js";
 
 export {
   COMMAND_WRAPPER_BINS,
@@ -54,6 +56,18 @@ const NESTED_DEPTH_FAIL_CLOSED_RULE: ProtectedPathRule = {
   sourceLayer: "default",
 };
 
+const DANGLING_SYMLINK_FAIL_CLOSED_RULE: ProtectedPathRule = {
+  glob: "<dangling-symlink>",
+  reason: "Refusing path traversing a dangling or cyclic symlink while protectedPaths are active.",
+  sourceLayer: "default",
+};
+
+const UNSAFE_SHELL_CONTROL_FAIL_CLOSED_RULE: ProtectedPathRule = {
+  glob: "<unsafe-shell-controls>",
+  reason: "Refusing shell command containing unsafe control, BiDi, or NUL characters while protectedPaths are active.",
+  sourceLayer: "default",
+};
+
 export interface ShellWriteMatchContext {
   readonly kind: "redirection" | "writer_arg";
   readonly checkDir: boolean;
@@ -87,8 +101,36 @@ export function canonicalizePathBestEffort(filePath: string, depth = 0): string 
   }
 }
 
+/**
+ * Returns true when `filePath` (or any existing ancestor prefix) is a dangling or
+ * cyclic symlink whose target cannot be resolved with `realpathSync`.
+ * Non-existent regular paths (ENOENT on lstat) return false.
+ */
+export function hasDanglingSymlinkInChain(filePath: string): boolean {
+  let cur = resolve(filePath);
+  for (let i = 0; i < 64; i += 1) {
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        try {
+          realpathSync(cur);
+        } catch {
+          return true;
+        }
+      }
+      return false;
+    } catch (err) {
+      void err;
+    }
+    const parent = dirname(cur);
+    if (!parent || parent === cur) return false;
+    cur = parent;
+  }
+  return true;
+}
+
 function toPosixPath(p: string): string {
-  return p.replace(/\\/g, "/").replace(/^\.\//, "");
+  return p.normalize("NFC").replace(/\\/g, "/").replace(/^\.\//, "");
 }
 
 function isGitFileMutation(args: string[]): boolean {
@@ -159,14 +201,15 @@ const MAX_MINIMATCH_CACHE = 512;
 const dotMinimatchCache = new Map<string, Minimatch>();
 
 function getCompiledDotMinimatch(glob: string): Minimatch {
-  let cached = dotMinimatchCache.get(glob);
+  const normalizedGlob = glob.normalize("NFC");
+  let cached = dotMinimatchCache.get(normalizedGlob);
   if (cached) return cached;
-  cached = new Minimatch(glob, { dot: true });
+  cached = new Minimatch(normalizedGlob, { dot: true });
   if (dotMinimatchCache.size >= MAX_MINIMATCH_CACHE) {
     const oldest = dotMinimatchCache.keys().next().value;
     if (oldest !== undefined) dotMinimatchCache.delete(oldest);
   }
-  dotMinimatchCache.set(glob, cached);
+  dotMinimatchCache.set(normalizedGlob, cached);
   return cached;
 }
 
@@ -189,6 +232,7 @@ export function matchesProtectedPath(
   if (mm.match(toPosixPath(cleaned))) return true;
   if (!cwd) return false;
   const abs = isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned);
+  if (hasDanglingSymlinkInChain(abs)) return true;
   const canonicalAbs = canonicalizePathBestEffort(abs);
   if (mm.match(toPosixPath(abs))) return true;
   if (mm.match(toPosixPath(canonicalAbs))) return true;
@@ -279,6 +323,10 @@ export function createProtectedPathFileMatcher(
     match(rawPath: string, precomputedCanonicalAbs?: string): ProtectedPathRule | null {
       const cleaned = rawPath.trim().replace(/^["']|["']$/g, "");
       if (!cleaned) return null;
+      if (base.cwd) {
+        const abs = isAbsolute(cleaned) ? cleaned : resolve(base.cwd, cleaned);
+        if (hasDanglingSymlinkInChain(abs)) return DANGLING_SYMLINK_FAIL_CLOSED_RULE;
+      }
       const forms = resolveCandidateForms(cleaned, base, precomputedCanonicalAbs);
       for (const entry of compiled) {
         if (matchesCompiledRule(entry.matcher, forms.posixCleaned, forms.posixAbs, forms.posixCanonicalAbs, forms.relPaths)) {
@@ -297,6 +345,13 @@ export function findProtectedPathHitForFile(
   matchBaseCwd?: string,
 ): ProtectedPathRule | null {
   if (rules.length === 0) return null;
+  if (cwd) {
+    const cleaned = rawPath.trim().replace(/^["']|["']$/g, "");
+    if (cleaned) {
+      const abs = isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned);
+      if (hasDanglingSymlinkInChain(abs)) return DANGLING_SYMLINK_FAIL_CLOSED_RULE;
+    }
+  }
   if (rules.length === 1) {
     const only = rules[0]!;
     return matchesProtectedPath(rawPath, only, cwd, matchBaseCwd) ? only : null;
@@ -352,39 +407,53 @@ function matchesProtectedDirectoryFast(
   return null;
 }
 
+function findSegmentWriteTargetHit<T>(
+  segment: string,
+  matchCandidate: (candidate: string, ctx: ShellWriteMatchContext) => T | null,
+  onDepthLimit: () => T,
+  depth: number,
+  onUnsafeChars?: () => T,
+): T | null {
+  for (const target of extractRedirectionTargets(segment)) {
+    if (target === "/dev/null") continue;
+    const hit = matchCandidate(target, { kind: "redirection", checkDir: false });
+    if (hit !== null) return hit;
+  }
+  const head = parseCommandHead(segment);
+  if (!head) return null;
+  const nestedCmd = extractNestedShellCommand(head.bin, head.args);
+  if (nestedCmd) {
+    return findShellWriteTargetHit(nestedCmd, matchCandidate, onDepthLimit, depth + 1, onUnsafeChars);
+  }
+  if (head.bin === "find") {
+    for (const execCmd of extractFindExecCommands(head.args)) {
+      const execHit = findShellWriteTargetHit(execCmd, matchCandidate, onDepthLimit, depth + 1, onUnsafeChars);
+      if (execHit !== null) return execHit;
+    }
+  }
+  if (!isExplicitFileWriterHead(head, depth)) return null;
+  const checkDir = isDirectoryMutatorHead(head);
+  for (const candidate of collectWriterPathCandidates(segment)) {
+    const hit = matchCandidate(candidate, { kind: "writer_arg", checkDir });
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
 export function findShellWriteTargetHit<T>(
   command: string,
   matchCandidate: (candidate: string, ctx: ShellWriteMatchContext) => T | null,
   onDepthLimit: () => T,
   depth = 0,
+  onUnsafeChars?: () => T,
 ): T | null {
   if (depth > 3) return onDepthLimit();
+  if (onUnsafeChars && (hasUnsafeShellChars(command) || hasAnsiCNulEscape(command))) {
+    return onUnsafeChars();
+  }
   for (const segment of splitShellSegments(command)) {
-    for (const target of extractRedirectionTargets(segment)) {
-      if (target === "/dev/null") continue;
-      const hit = matchCandidate(target, { kind: "redirection", checkDir: false });
-      if (hit !== null) return hit;
-    }
-    const head = parseCommandHead(segment);
-    if (!head) continue;
-    const nestedCmd = extractNestedShellCommand(head.bin, head.args);
-    if (nestedCmd) {
-      const nestedHit = findShellWriteTargetHit(nestedCmd, matchCandidate, onDepthLimit, depth + 1);
-      if (nestedHit !== null) return nestedHit;
-      continue;
-    }
-    if (head.bin === "find") {
-      for (const execCmd of extractFindExecCommands(head.args)) {
-        const execHit = findShellWriteTargetHit(execCmd, matchCandidate, onDepthLimit, depth + 1);
-        if (execHit !== null) return execHit;
-      }
-    }
-    if (!isExplicitFileWriterHead(head, depth)) continue;
-    const checkDir = isDirectoryMutatorHead(head);
-    for (const candidate of collectWriterPathCandidates(segment)) {
-      const hit = matchCandidate(candidate, { kind: "writer_arg", checkDir });
-      if (hit !== null) return hit;
-    }
+    const hit = findSegmentWriteTargetHit(segment, matchCandidate, onDepthLimit, depth, onUnsafeChars);
+    if (hit !== null) return hit;
   }
   return null;
 }
@@ -416,6 +485,7 @@ export function findProtectedPathHitInCommand(
     },
     () => NESTED_DEPTH_FAIL_CLOSED_RULE,
     depth,
+    () => UNSAFE_SHELL_CONTROL_FAIL_CLOSED_RULE,
   );
 }
 

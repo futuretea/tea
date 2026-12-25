@@ -15,6 +15,7 @@ import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import {
   type BgProcessManager,
   type BgTaskEvent,
+  formatIncrementalBgLogsBody,
   getSharedBgProcessManager,
   resolveBgTargetCwd,
 } from "../../core/tui/bg-process-manager.js";
@@ -152,38 +153,15 @@ function syncBgStatusBar(ctx: ExtensionContext | null, manager: BgProcessManager
   if (!ctx) return;
   const ui = ctx.ui as {
     setStatus?: (key: string, text: string | undefined) => void;
-    setWidget?: (
-      key: string,
-      content:
-        | ((
-            tui: { requestRender?: () => void },
-            theme: FooterThemeAdapter,
-          ) => ReturnType<typeof createBgTasksDockWidget>)
-        | undefined,
-      options?: { placement?: "aboveEditor" | "belowEditor" },
-    ) => void;
+    setWidget?: (key: string, content: ((tui: { requestRender?: () => void }, theme: FooterThemeAdapter) => ReturnType<typeof createBgTasksDockWidget>) | undefined, options?: { placement?: "aboveEditor" | "belowEditor" }) => void;
   } | undefined;
   const runningTasks = manager.list().filter((t) => t.status === "running");
   const running = runningTasks.length;
   const canMountWidget = isInteractiveTuiMode(ctx) && typeof ui?.setWidget === "function";
   ui?.setStatus?.(BG_TASKS_STATUS_KEY, !canMountWidget && running > 0 ? `[bg: ${running} running · /tasks]` : undefined);
   if (!isInteractiveTuiMode(ctx) || typeof ui?.setWidget !== "function") return;
-  if (running === 0) {
-    ui.setWidget(BG_TASKS_WIDGET_KEY, undefined);
-    return;
-  }
-  ui.setWidget(
-    BG_TASKS_WIDGET_KEY,
-    (tui, theme) =>
-      createBgTasksDockWidget({
-        runningTasks,
-        tui,
-        theme,
-        tickMs: BG_WIDGET_TICK_MS,
-        onOpenTask: bgDockOpeners.get(manager),
-      }),
-    { placement: "belowEditor" },
-  );
+  if (running === 0) { ui.setWidget(BG_TASKS_WIDGET_KEY, undefined); return; }
+  ui.setWidget(BG_TASKS_WIDGET_KEY, (tui, theme) => createBgTasksDockWidget({ runningTasks, tui, theme, tickMs: BG_WIDGET_TICK_MS, onOpenTask: bgDockOpeners.get(manager) }), { placement: "belowEditor" });
 }
 
 type BgTaskToolParams = {
@@ -228,14 +206,14 @@ function runBgToolStart(
   };
 }
 
-function runBgToolLogs(id: string, tailRaw: number | undefined, manager: BgProcessManager): BgTaskToolResult {
-  const tail = typeof tailRaw === "number" && Number.isFinite(tailRaw) ? tailRaw : DEFAULT_TOOL_LOG_TAIL;
-  const found = manager.getLogs(id, tail);
+function runBgToolLogs(id: string, tailRaw: number | undefined, manager: BgProcessManager, cursors: Map<string, number>): BgTaskToolResult {
+  const hasTail = typeof tailRaw === "number" && Number.isFinite(tailRaw);
+  const found = manager.getIncrementalLogs(id, hasTail ? undefined : cursors.get(id.replace(/^#/, "")), hasTail ? tailRaw : DEFAULT_TOOL_LOG_TAIL);
   if (!found) throw new Error(`Unknown background task: ${id}`);
-  const body = found.lines.length > 0 ? found.lines.join("\n") : "(no output captured yet)";
+  cursors.set(found.task.id, found.nextCursor);
   return {
-    content: [{ type: "text", text: `${formatBgTaskSummaryLine(found.task)}\n$ ${found.task.command}\n\n${body}` }],
-    details: { action: "logs", task: found.task, returnedLines: found.lines.length },
+    content: [{ type: "text", text: `${formatBgTaskSummaryLine(found.task)}\n$ ${found.task.command}\n\n${formatIncrementalBgLogsBody(found)}` }],
+    details: { action: "logs", task: found.task, returnedLines: found.newLines.length, usedCursor: found.usedCursor },
   };
 }
 
@@ -261,6 +239,7 @@ function executeBgTaskTool(
   ctx: ExtensionContext,
   manager: BgProcessManager,
   env: NodeJS.ProcessEnv,
+  cursors: Map<string, number>,
 ): BgTaskToolResult {
   if (params.action === "start") return runBgToolStart(params, ctx, manager, env);
   if (params.action === "list") {
@@ -270,7 +249,7 @@ function executeBgTaskTool(
   }
   const id = params.id?.trim();
   if (!id) throw new Error(`Parameter "id" is required for action="${params.action}".`);
-  if (params.action === "logs") return runBgToolLogs(id, params.tail, manager);
+  if (params.action === "logs") return runBgToolLogs(id, params.tail, manager, cursors);
   return runBgToolStop(id, ctx, manager);
 }
 
@@ -468,6 +447,7 @@ function registerBgTaskTool(
   env: NodeJS.ProcessEnv,
   activateCtx: (ctx: ExtensionContext) => void,
   wake: Pick<BgTaskWakeController, "arm" | "markConsumed">,
+  logCursors: Map<string, number>,
 ): void {
   pi.on("tool_call", (event, ctx) => {
     if (event.toolName !== BG_TASK_TOOL_NAME) return undefined;
@@ -505,7 +485,7 @@ function registerBgTaskTool(
       ),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       activateCtx(ctx);
-      const result = executeBgTaskTool(params, ctx, manager, env);
+      const result = executeBgTaskTool(params, ctx, manager, env, logCursors);
       syncWakeAfterBgTool(params, result, ctx, wake);
       return result;
     },
@@ -547,8 +527,10 @@ export function registerBgTasksExtension(
     });
   };
 
+  const logCursors = new Map<string, number>();
   const resetUiForBoundary = (ctx: ExtensionContext) => {
     sessionEpoch += 1;
+    logCursors.clear();
     const close = closeActivePanel;
     closeActivePanel = null;
     close?.();
@@ -558,8 +540,10 @@ export function registerBgTasksExtension(
 
   pi.on("session_start", (_event, ctx) => resetUiForBoundary(ctx));
   pi.on("session_tree", (_event, ctx) => resetUiForBoundary(ctx));
+  pi.on("session_compact", () => { logCursors.clear(); });
   pi.on("session_shutdown", (event, ctx) => {
     sessionEpoch += 1;
+    logCursors.clear();
     const close = closeActivePanel;
     closeActivePanel = null;
     close?.();
@@ -571,7 +555,7 @@ export function registerBgTasksExtension(
   });
 
   const wake = createBgTaskWakeController(pi, manager);
-  registerBgTaskTool(pi, manager, env, activateCtx, wake);
+  registerBgTaskTool(pi, manager, env, activateCtx, wake, logCursors);
 
   const commandSpec = {
     description: "Inspect and manage background processes: /tasks [run <cmd> | list | logs <id> | stop <id|all> | clear]",

@@ -269,9 +269,37 @@ export function normalizeToolOutputForFingerprint(output: unknown): string {
   return String(output);
 }
 
+export type RepeatedToolCallVerdict =
+  | { readonly kind: "none"; readonly streak: number }
+  | { readonly kind: "nudge"; readonly streak: number; readonly stage: 1 | 2 | 3; readonly text: string }
+  | { readonly kind: "abort"; readonly streak: number; readonly message: string };
+
+function buildProgressiveRepeatNudge(safeTool: string, streak: number): { stage: 1 | 2 | 3; text: string } | null {
+  if (streak === 3) {
+    return {
+      stage: 1,
+      text: `<system-reminder>You have called ${safeTool} 3 times in a row with identical input and identical output. Before calling another tool, state in one sentence what genuinely new information the next call will produce; otherwise stop repeating this call.</system-reminder>`,
+    };
+  }
+  if (streak === 5) {
+    return {
+      stage: 2,
+      text: `<system-reminder>Repeated identical ${safeTool} call with no new output (${streak} consecutive times). Choose ONE of: (1) run the cheapest different check that can falsify your hypothesis, (2) ask the user for the missing input/decision, or (3) conclude now using the evidence already gathered.</system-reminder>`,
+    };
+  }
+  if (streak === 8) {
+    return {
+      stage: 3,
+      text: `<system-reminder>Loop guard (${streak} identical ${safeTool} calls with identical results): stop calling tools now and write your final response using the evidence already gathered.</system-reminder>`,
+    };
+  }
+  return null;
+}
+
 /**
- * Per-run circuit breaker stopping a turn once the exact same tool + input + status + output
- * repeats HARD_REPEATED_TOOL_CALL_MAX consecutive times without progress.
+ * Per-run output-aware repeat breaker: emits progressive `<system-reminder>`
+ * nudges at streaks 3, 5, and 8, and hard-aborts once the exact same tool +
+ * input + status + output repeats HARD_REPEATED_TOOL_CALL_MAX consecutive times.
  */
 export class RepeatedIdenticalToolCallGuard {
   private lastKey = "";
@@ -284,11 +312,11 @@ export class RepeatedIdenticalToolCallGuard {
     this.tripped = false;
   }
 
-  observe(
+  observeProgressive(
     obs: { readonly toolName: string; readonly input: unknown; readonly isError: boolean; readonly output: unknown },
     maxRepeats = HARD_REPEATED_TOOL_CALL_MAX,
-  ): string | null {
-    if (this.tripped) return null;
+  ): RepeatedToolCallVerdict {
+    if (this.tripped) return { kind: "none", streak: this.consecutive };
     const limit = Math.max(2, Math.floor(maxRepeats));
     // Preserve ALL input keys (including *Ms/*At cursors or timeouts); only strip volatile timings from output.
     const inputStr = JSON.stringify(canonicalizeJsonValue(obs.input ?? null, false));
@@ -302,9 +330,27 @@ export class RepeatedIdenticalToolCallGuard {
       this.lastKey = key;
       this.consecutive = 1;
     }
-    if (this.consecutive < limit) return null;
-    this.tripped = true;
     const safeTool = sanitizeTerminalInlineText(obs.toolName);
-    return `The model kept making the same ${safeTool} call with the same result without moving on, so the reply was stopped. Tell it what to do differently, or pick another model.`;
+    if (this.consecutive >= limit) {
+      this.tripped = true;
+      return {
+        kind: "abort",
+        streak: this.consecutive,
+        message: `The model kept making the same ${safeTool} call with the same result without moving on, so the reply was stopped. Tell it what to do differently, or pick another model.`,
+      };
+    }
+    const nudge = buildProgressiveRepeatNudge(safeTool, this.consecutive);
+    if (nudge) {
+      return { kind: "nudge", streak: this.consecutive, stage: nudge.stage, text: nudge.text };
+    }
+    return { kind: "none", streak: this.consecutive };
+  }
+
+  observe(
+    obs: { readonly toolName: string; readonly input: unknown; readonly isError: boolean; readonly output: unknown },
+    maxRepeats = HARD_REPEATED_TOOL_CALL_MAX,
+  ): string | null {
+    const verdict = this.observeProgressive(obs, maxRepeats);
+    return verdict.kind === "abort" ? verdict.message : null;
   }
 }

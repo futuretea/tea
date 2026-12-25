@@ -356,7 +356,18 @@ export function formatTodoToolSummary(state: TodoBranchState): string {
   if (active.length > 0) parts.push(`in_progress: ${active.join(", ")}`);
   if (readyIds.length > 0) parts.push(`ready: ${readyIds.join(", ")}`);
   if (stats.blocked > 0) parts.push(`blocked: ${stats.blocked}`);
-  return `${parts.join(" · ")}.`;
+  const summary = `${parts.join(" · ")}.`;
+
+  if (stats.remaining > 0 && active.length === 0 && readyIds.length > 0) {
+    return `${summary} Hint: mark the task you are actively working on as in_progress.`;
+  }
+  if (active.length > 1) {
+    return `${summary} Hint: keep only one task in_progress at a time unless running independent parallel work.`;
+  }
+  if (stats.remaining === 1 && active.length === 1) {
+    return `${summary} Hint: last open task — mark it done before concluding, or keep it in_progress with a note if blocked.`;
+  }
+  return summary;
 }
 
 export function formatTodoResumeNotice(state: TodoBranchState): string {
