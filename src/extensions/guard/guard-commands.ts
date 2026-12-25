@@ -15,6 +15,7 @@ import {
   isShellMutatingCommand,
 } from "../../core/guardrails.js";
 import { canonicalizePathBestEffort } from "../../core/protected-paths.js";
+import type { TeaInteractionBridge } from "../session/interaction-bridge.js";
 
 const READONLY_NOTICE_MESSAGE_TYPE = "tea-readonly-notice";
 const READONLY_PROMPT_NOTICE =
@@ -178,13 +179,45 @@ export function syncGuardTokenStatus(ctx: ExtensionContext, state: GuardSlashSta
   uiWithStatus.setStatus?.(GATE_BYPASS_STATUS_KEY, bypassBadge);
 }
 
+async function confirmGitWriteOperation(params: {
+  cmd: string;
+  ctx: ExtensionContext;
+  interactionBridge?: TeaInteractionBridge;
+}): Promise<boolean> {
+  const { cmd, ctx, interactionBridge } = params;
+  const confirmTitle = "Authorize Git write operation?";
+  const confirmMessage = `Command: ${sanitizeTerminalMultilineText(cmd)}\n\nAllow this single Git write command?`;
+  const canUseTui = Boolean(ctx.hasUI && typeof ctx.ui?.confirm === "function");
+  if (interactionBridge) {
+    const raced = await interactionBridge.requestConfirm({
+      category: "git-write-auth",
+      title: confirmTitle,
+      message: confirmMessage,
+      command: cmd,
+      signal: ctx.signal,
+      canUseTui,
+      runTui: (raceSignal) =>
+        ctx.ui.confirm(confirmTitle, confirmMessage, { blockedKind: "permission", signal: raceSignal }),
+    });
+    return (
+      (raced.source === "tui" && raced.value === true) ||
+      (raced.source === "external" && raced.response.kind === "approved")
+    );
+  }
+  if (!canUseTui) return false;
+  return Boolean(
+    await ctx.ui.confirm(confirmTitle, confirmMessage, { blockedKind: "permission", signal: ctx.signal }),
+  );
+}
+
 export async function resolveGitAuthorizationAndCommit(args: {
   event: { toolName: string; input?: unknown };
   decision: GuardrailDecision;
   state: GuardSlashStateLike;
   ctx: ExtensionContext;
+  interactionBridge?: TeaInteractionBridge;
 }): Promise<GitAuthResolution> {
-  const { event, decision, state, ctx } = args;
+  const { event, decision, state, ctx, interactionBridge } = args;
   const input = (event.input ?? {}) as Record<string, unknown>;
   const cmd = typeof input.command === "string" ? input.command : "";
 
@@ -193,21 +226,7 @@ export async function resolveGitAuthorizationAndCommit(args: {
       if (canReusePreservedCommitAuth(state.pendingBlockedCommit, event.toolName, cmd, ctx.cwd)) {
         return { usedOnceToken: false, confirmedInteractive: false, reusedPreservedCommitAuth: true, isGitCommit: true };
       }
-      if (ctx.hasUI) {
-        const confirmed = await ctx.ui.confirm(
-          "Authorize Git write operation?",
-          `Command: ${sanitizeTerminalMultilineText(cmd)}\n\nAllow this single Git write command?`,
-          { blockedKind: "permission", signal: ctx.signal },
-        );
-        if (!confirmed) {
-          return {
-            blocked: { block: true, reason: decision.reason },
-            usedOnceToken: false,
-            confirmedInteractive: false,
-            reusedPreservedCommitAuth: false,
-            isGitCommit: false,
-          };
-        }
+      if (await confirmGitWriteOperation({ cmd, ctx, interactionBridge })) {
         return {
           usedOnceToken: false,
           confirmedInteractive: true,

@@ -657,7 +657,9 @@ describe("Tea built-in /plan lifecycle, inline review panel, and prompt-cache st
     await h.tools.get("plan_submit")!.execute("call-stale", { summary: "Stale test" }, undefined, undefined, ctx);
     const reviewEntries = [...h.branchEntries];
     const settledPromise = h.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx);
-    await Promise.resolve();
+    for (let i = 0; i < 8 && !pendingDone; i += 1) {
+      await Promise.resolve();
+    }
     expect(pendingDone).not.toBeNull();
     // Simulate branch switch while panel is open -> forces close & increments sessionEpoch
     h.branchEntries = [...reviewEntries];

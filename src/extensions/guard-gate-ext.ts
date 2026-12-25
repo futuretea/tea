@@ -39,6 +39,7 @@ import {
 } from "./guard/tool-output-guard.js";
 import { isSessionPlanReadonlyActive, resolveActivePlanGuardState } from "./plan/plan-state.js";
 import { readSessionReadonlyMode } from "./session/branch-state.js";
+import type { TeaInteractionBridge } from "./session/interaction-bridge.js";
 import { readSessionActiveWorkflowRunPaths } from "./workflow/active-run-state.js";
 
 const BUILTIN_GUARDED_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
@@ -164,6 +165,7 @@ async function handleGuardToolCall(
   ctx: ExtensionContext,
   state: GuardGateRuntimeState,
   env: NodeJS.ProcessEnv,
+  interactionBridge?: TeaInteractionBridge,
 ): Promise<{ block: true; reason: string; terminate?: boolean } | undefined> {
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd, env);
@@ -192,7 +194,7 @@ async function handleGuardToolCall(
     },
   );
 
-  const auth = await resolveGitAuthorizationAndCommit({ event, decision, state, ctx });
+  const auth = await resolveGitAuthorizationAndCommit({ event, decision, state, ctx, interactionBridge });
   if (auth.blocked) {
     if (event.toolCallId) state.blockedToolCallIds.add(event.toolCallId);
     return auth.blocked;
@@ -430,7 +432,10 @@ function registerGuardSessionLifecycle(
 export function registerGuardGateExtension(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv = process.env,
-  options?: { canSuggestAdvisor?: (ctx: ExtensionContext) => boolean },
+  options?: {
+    canSuggestAdvisor?: (ctx: ExtensionContext) => boolean;
+    interactionBridge?: TeaInteractionBridge;
+  },
 ): { markWorkspaceMutated: () => void } {
   const state: GuardGateRuntimeState = {
     readonlyModeEnabled: false,
@@ -477,7 +482,7 @@ export function registerGuardGateExtension(
     return undefined;
   });
 
-  pi.on("tool_call", (event, ctx) => handleGuardToolCall(pi, event, ctx, state, env));
+  pi.on("tool_call", (event, ctx) => handleGuardToolCall(pi, event, ctx, state, env, options?.interactionBridge));
   pi.on("tool_result", (event, ctx) => {
     if (event.toolCallId && state.blockedToolCallIds.delete(event.toolCallId)) return undefined;
     const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
