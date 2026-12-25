@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { ModelRuntime, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveEffectiveConfig } from "../../src/core/config-layers.js";
 import {
@@ -252,6 +252,16 @@ describe("guardrails.streamLoopGuard config & guard-gate-ext integration", () =>
   it("aborts subagent with status=error when streamLoopGuard detects a thinking loop", async () => {
     const teaHome = makeTempDir("tea-slg-sub-home-");
     const repo = makeTempDir("tea-slg-sub-repo-");
+    const runtime = await ModelRuntime.create({
+      authPath: join(teaHome, "auth.json"),
+      modelsPath: null,
+      allowModelNetwork: false,
+      refreshOnCreate: false,
+    });
+    const model = runtime.getModels()[0];
+    if (!model) throw new Error("Expected at least one built-in model");
+    await runtime.setRuntimeApiKey(model.provider, "test-offline-key-0000");
+
     const passage = makeVariedReasoningParagraph("sub");
     const fullThinking = passage.repeat(5);
 
@@ -260,6 +270,8 @@ describe("guardrails.streamLoopGuard config & guard-gate-ext integration", () =>
       agentDir: teaHome,
       prompt: "Inspect repo",
       capability: "readonly",
+      model,
+      modelRuntime: runtime,
       guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, streamLoopGuard: true, protectedPaths: [] },
       streamFn: (m: unknown, _c: unknown, opts?: unknown) => {
         const mod = m as { api: string; provider: string; id: string };
@@ -303,6 +315,8 @@ describe("guardrails.streamLoopGuard config & guard-gate-ext integration", () =>
       agentDir: teaHome,
       prompt: "Inspect repo without watchdog",
       capability: "readonly",
+      model,
+      modelRuntime: runtime,
       guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, streamLoopGuard: false, protectedPaths: [] },
       streamFn: (m: unknown) => {
         const mod = m as { api: string; provider: string; id: string };
