@@ -108,19 +108,6 @@ export function renderTodoActiveWidgetLines(
   return lines;
 }
 
-export function renderTodoWriteCallLines(
-  count: number | undefined,
-  width: number,
-  theme: FooterThemeAdapter,
-  outputPad = 1,
-): string[] {
-  const safeWidth = Math.max(1, Math.floor(width));
-  const pad = " ".repeat(Math.max(0, outputPad));
-  const detail = typeof count === "number" && count > 0 ? ` (${count} tasks)` : "";
-  const line = `${pad}${theme.fg("accent", "●")} ${theme.fg("muted", `Updating todo graph${detail}…`)}`;
-  return [truncateAnsiToWidth(line, safeWidth)];
-}
-
 function formatSafeDeps(deps: readonly string[] | undefined): string {
   return deps && deps.length > 0 ? deps.map((d) => sanitizeTerminalInlineText(d)).join(", ") : "";
 }
@@ -153,7 +140,7 @@ export function renderTodoWriteResultLines(
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
   const pad = " ".repeat(Math.max(0, outputPad));
-  if (!state) {
+  if (!state || !Array.isArray(state.tasks)) {
     const safe = sanitizeTerminalInlineText(fallbackText);
     return [truncateAnsiToWidth(`${pad}${theme.fg("error", "✕")} ${theme.fg("muted", safe || "Todo update failed.")}`, safeWidth)];
   }
@@ -162,8 +149,12 @@ export function renderTodoWriteResultLines(
   }
 
   const { stats, ordered } = analyzeTodoGraph(state.tasks);
-  const active = ordered.find((e) => e.readiness === "active");
   const isAllDone = stats.remaining === 0;
+  // In-progress updates are already pinned in the aboveEditor `tea-todo-active` widget;
+  // suppress collapsed intermediate transcript lines while keeping terminal/error/expanded views.
+  if (!expanded && !isAllDone) return [];
+
+  const active = ordered.find((e) => e.readiness === "active");
   const icon = isAllDone ? theme.fg("success", "✓") : stats.blocked > 0 ? theme.fg("warning", "◐") : theme.fg("accent", "●");
   const activeSuffix = active ? ` · ● ${sanitizeTerminalInlineText(active.item.title)}` : "";
   const headline = isAllDone

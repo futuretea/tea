@@ -8,7 +8,7 @@ import {
   type TuiMouseEventLike,
   isLeftClick,
   makeCachedLinesComponent,
-  makeToggleableLinesComponent,
+  makeLinesComponent,
 } from "../../../core/tui/action-hint.js";
 import {
   type TodoBranchState,
@@ -20,7 +20,6 @@ import {
 } from "../../../core/tui/todo/graph.js";
 import {
   renderTodoActiveWidgetLines,
-  renderTodoWriteCallLines,
   renderTodoWriteResultLines,
 } from "../../../core/tui/todo/panel-render.js";
 import { isPlanExtensionEnabled, readSessionPlanState } from "../../plan/plan-state.js";
@@ -210,36 +209,19 @@ function registerTodoWriteTool(
     exposure: "model-only",
     executionMode: "sequential",
     renderShell: "self",
-    renderCall: (args, theme, context) => {
-      const toolState = (context as { state?: Record<string, unknown> }).state;
-      if (toolState) toolState.__teaHasTodoResult = false;
-      const count = Array.isArray((args as { tasks?: unknown } | undefined)?.tasks)
-        ? ((args as { tasks: unknown[] }).tasks.length)
-        : undefined;
-      return makeCachedLinesComponent(
-        (w) =>
-          toolState?.__teaHasTodoResult
-            ? []
-            : renderTodoWriteCallLines(count, w, theme as FooterThemeAdapter, context.outputPad),
-        () => (toolState?.__teaHasTodoResult ? 1 : 0),
-      );
-    },
+    renderCall: () => makeLinesComponent(() => []),
     renderResult: (result, options, theme, context) => {
-      const toolState = (context as { state?: Record<string, unknown> }).state;
-      if (toolState) toolState.__teaHasTodoResult = true;
       const details = result.details as { state?: TodoBranchState } | undefined;
       const fallbackText = firstResultText(result);
-      return makeToggleableLinesComponent(
-        Boolean(options.expanded),
-        (w, expanded) =>
-          renderTodoWriteResultLines(
-            details?.state,
-            fallbackText,
-            w,
-            expanded,
-            theme as FooterThemeAdapter,
-            context.outputPad,
-          ),
+      return makeCachedLinesComponent((w) =>
+        renderTodoWriteResultLines(
+          details?.state,
+          fallbackText,
+          w,
+          Boolean(options.expanded),
+          theme as FooterThemeAdapter,
+          context.outputPad,
+        ),
       );
     },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {

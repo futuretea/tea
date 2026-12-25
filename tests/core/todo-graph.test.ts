@@ -268,20 +268,33 @@ describe("todo TUI rendering & subagent isolation", () => {
       }
     }
 
+    // Collapsed in-progress updates return empty lines (aboveEditor widget is the live surface),
+    // while expanded snapshots, terminal all-done/cleared states, and errors remain visible.
+    expect(renderTodoWriteResultLines(dirtyState, "", 80, false, ANSI_THEME)).toEqual([]);
+    expect(renderTodoWriteResultLines(dirtyState, "", 80, true, ANSI_THEME).length).toBeGreaterThan(1);
+
+    const allDoneState = {
+      revision: 3,
+      tasks: [
+        { id: "t1", title: "Done", status: "done" as const },
+        { id: "t2", title: "Skipped", status: "skipped" as const },
+      ],
+    };
+    const doneCollapsed = renderTodoWriteResultLines(allDoneState, "", 80, false, ANSI_THEME);
+    expect(doneCollapsed).toHaveLength(1);
+    expect(stripAnsi(doneCollapsed[0] ?? "")).toContain("Todo complete (1/2)");
+    expect(stripAnsi(doneCollapsed[0] ?? "")).toContain("ctrl+o to expand");
+
+    const clearedCollapsed = renderTodoWriteResultLines({ revision: 4, tasks: [] }, "", 80, false, ANSI_THEME);
+    expect(clearedCollapsed).toHaveLength(1);
+    expect(stripAnsi(clearedCollapsed[0] ?? "")).toContain("Todo list cleared");
+
+    const errCollapsed = renderTodoWriteResultLines(undefined, "[todo_write] Duplicate task id", 80, false, ANSI_THEME);
+    expect(errCollapsed).toHaveLength(1);
+    expect(stripAnsi(errCollapsed[0] ?? "")).toContain("Duplicate task id");
+
     // Auto-hide widget once all tasks are done or skipped.
-    expect(
-      renderTodoActiveWidgetLines(
-        {
-          revision: 3,
-          tasks: [
-            { id: "t1", title: "Done", status: "done" },
-            { id: "t2", title: "Skipped", status: "skipped" },
-          ],
-        },
-        80,
-        ANSI_THEME,
-      ),
-    ).toEqual([]);
+    expect(renderTodoActiveWidgetLines(allDoneState, 80, ANSI_THEME)).toEqual([]);
   });
 
   it("handles TodoPanelState keyboard navigation and respects canExportTwl=false", () => {

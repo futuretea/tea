@@ -58,6 +58,18 @@ type EventHandler = (event: unknown, ctx: ExtensionContext) => unknown;
 
 interface RegisteredToolLike {
   name: string;
+  renderShell?: string;
+  renderCall?: (
+    args: unknown,
+    theme: FooterThemeAdapter,
+    context: { outputPad?: number },
+  ) => { render(width: number): string[] };
+  renderResult?: (
+    result: { content: Array<{ type: string; text?: string }>; details?: Record<string, unknown> },
+    options: { expanded: boolean; isPartial: boolean },
+    theme: FooterThemeAdapter,
+    context: { outputPad?: number },
+  ) => { render(width: number): string[]; handleMouse?: unknown };
   execute: (
     toolCallId: string,
     params: Record<string, unknown>,
@@ -544,5 +556,97 @@ describe("/todo inline panel, non-TUI fallback, and TWL export guardrails", () =
     );
     await cancelled.commands.get("todo")!.handler("export cancelled-flow", cancelled.ctx);
     expect(existsSync(join(h.cwd, ".tea", "workflows", "cancelled-flow.twl"))).toBe(false);
+  });
+
+  it("suppresses inline todo_write call/collapsed-progress lines while retaining terminal, error, and expanded views", async () => {
+    const h = createTodoHarness();
+    const todoWrite = h.tools.get("todo_write")!;
+    expect(todoWrite.renderShell).toBe("self");
+    expect(todoWrite.renderCall?.({ tasks: [{ id: "1", title: "Work", status: "in_progress" }] }, ANSI_THEME, { outputPad: 1 }).render(80)).toEqual([]);
+
+    // In-progress update: widget is mounted, collapsed transcript card is empty, expanded shows snapshot.
+    const activeRes = await todoWrite.execute(
+      "tc-active",
+      {
+        tasks: [
+          { id: "1", title: "Inspect", status: "done" },
+          { id: "2", title: "Implement", status: "in_progress" },
+        ],
+      },
+      undefined,
+      undefined,
+      h.ctx,
+    );
+    expect(h.widgets.has(TODO_WIDGET_KEY)).toBe(true);
+    const activeCollapsedComp = todoWrite.renderResult?.(activeRes, { expanded: false, isPartial: false }, ANSI_THEME, { outputPad: 1 });
+    expect(activeCollapsedComp?.render(80)).toEqual([]);
+    // Click-to-toggle delegates to Pi's ToolExecutionComponent MouseRegion (no shadowing handleMouse).
+    expect(activeCollapsedComp?.handleMouse).toBeUndefined();
+    const expandedComp = todoWrite.renderResult?.(activeRes, { expanded: true, isPartial: false }, ANSI_THEME, { outputPad: 1 });
+    expect(expandedComp?.handleMouse).toBeUndefined();
+    const expandedLines = expandedComp?.render(80) ?? [];
+    expect(expandedLines.map(stripAnsi).join("\n")).toContain("Implement");
+
+    // All-done and all-skipped updates: widget auto-hides, collapsed transcript card renders terminal summary.
+    const doneRes = await todoWrite.execute(
+      "tc-done",
+      {
+        tasks: [
+          { id: "1", title: "Inspect", status: "done" },
+          { id: "2", title: "Implement", status: "done" },
+        ],
+      },
+      undefined,
+      undefined,
+      h.ctx,
+    );
+    expect(h.widgets.has(TODO_WIDGET_KEY)).toBe(false);
+    const doneLines = todoWrite.renderResult?.(doneRes, { expanded: false, isPartial: false }, ANSI_THEME, { outputPad: 1 }).render(80) ?? [];
+    expect(doneLines).toHaveLength(1);
+    expect(stripAnsi(doneLines[0] ?? "")).toContain("Todo complete (2/2)");
+
+    const skippedRes = await todoWrite.execute(
+      "tc-skipped",
+      { tasks: [{ id: "1", title: "Optional", status: "skipped" }] },
+      undefined,
+      undefined,
+      h.ctx,
+    );
+    expect(h.widgets.has(TODO_WIDGET_KEY)).toBe(false);
+    const skippedLines = todoWrite.renderResult?.(skippedRes, { expanded: false, isPartial: false }, ANSI_THEME, { outputPad: 1 }).render(80) ?? [];
+    expect(skippedLines).toHaveLength(1);
+    expect(stripAnsi(skippedLines[0] ?? "")).toContain("Todo complete (0/1)");
+
+    // Clear, validation error, missing details, and malformed persisted state all remain visible without throwing.
+    const clearRes = await todoWrite.execute("tc-clear", { tasks: [] }, undefined, undefined, h.ctx);
+    const clearLines = todoWrite.renderResult?.(clearRes, { expanded: false, isPartial: false }, ANSI_THEME, { outputPad: 1 }).render(80) ?? [];
+    expect(stripAnsi(clearLines[0] ?? "")).toContain("Todo list cleared");
+
+    const errRes = await todoWrite.execute(
+      "tc-err",
+      { tasks: [{ id: "1", title: "Bad", status: "pending", blockedBy: ["missing"] }] },
+      undefined,
+      undefined,
+      h.ctx,
+    );
+    expect(errRes.isError).toBe(true);
+    const errLines = todoWrite.renderResult?.(errRes, { expanded: false, isPartial: false }, ANSI_THEME, { outputPad: 1 }).render(80) ?? [];
+    expect(stripAnsi(errLines[0] ?? "")).toContain("missing");
+
+    const missingDetailsLines = todoWrite.renderResult?.(
+      { content: [{ type: "text", text: "Tool aborted." }], details: undefined },
+      { expanded: false, isPartial: false },
+      ANSI_THEME,
+      { outputPad: 1 },
+    ).render(80) ?? [];
+    expect(stripAnsi(missingDetailsLines[0] ?? "")).toContain("Tool aborted.");
+
+    const malformedDetailsLines = todoWrite.renderResult?.(
+      { content: [{ type: "text", text: "Corrupted snapshot" }], details: { state: {} } },
+      { expanded: false, isPartial: false },
+      ANSI_THEME,
+      { outputPad: 1 },
+    ).render(80) ?? [];
+    expect(stripAnsi(malformedDetailsLines[0] ?? "")).toContain("Corrupted snapshot");
   });
 });

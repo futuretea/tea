@@ -2065,6 +2065,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     expect(formatToolWorkingLabel("parallel_readonly_subagents", { tasks: [{}] })).toBe("Waiting on subagent");
     expect(formatToolWorkingLabel("parallel_readonly_subagents", { tasks: [{}, {}, {}] })).toBe("Waiting on 3 subagents");
     expect(formatToolWorkingLabel("parallel_readonly_subagents", {})).toBe("Waiting on subagents");
+    expect(formatToolWorkingLabel("todo_write", { tasks: [] })).toBe("Updating todo");
     expect(formatToolWorkingLabel("bash", { command: `curl -H "Authorization: ${fakeToken}"` })).not.toContain(fakeToken);
 
     expect(formatWorkingStatusMessage({ phase: "starting", activeToolLabels: [], elapsedMs: 0 })).toBe("Brewing");

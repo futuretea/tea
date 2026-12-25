@@ -118,6 +118,7 @@ const TOOL_LABEL_FORMATTERS: Readonly<Record<string, (rec: Record<string, unknow
     const url = clippedArg(rec.url, 36);
     return url ? `Fetching ${url}` : "Fetching web page";
   },
+  todo_write: () => "Updating todo",
 };
 
 export function formatToolWorkingLabel(toolName: string, args: unknown): string {
