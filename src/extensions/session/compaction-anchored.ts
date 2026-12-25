@@ -16,21 +16,35 @@ import {
   parseArchiveRefs,
   writeCompactionArchive,
 } from "../../core/config/compaction/archive.js";
-import { enforceCompactionSummaryBudget } from "../../core/config/compaction/budget-trim.js";
 import {
   buildIdentifierChecklistPrompt,
   extractIdentifiersFromCompactionInput,
 } from "../../core/config/compaction/identifiers.js";
+import {
+  extractCompactedRealUserMessages,
+  renderPreservedUserMessagesBlock,
+  selectHeadTailUserMessages,
+} from "../../core/config/compaction/preserved-user-messages.js";
 import { runCompactionWithProgressiveRetry } from "../../core/config/compaction/retry-budget.js";
 import {
+  type WireTranscriptSnapshot,
+  buildSamePrefixCorrectionMessages,
+  buildSamePrefixStreamCallOptions,
+  classifySamePrefixResponse,
+  resolveSamePrefixPlan,
+} from "../../core/config/compaction/same-prefix.js";
+import {
   type CompactionModelLike,
+  type SnapshotAssistantResponseLike,
+  type SnapshotRetryPolicyLike,
   boundToolCallArgumentsForSerialization,
   buildSnapshotCompactionPrompt,
   buildSnapshotStreamContext,
-  parseSnapshotSummaryText,
-  resolveCompactionCallOptions,
+  buildStandaloneStreamCallOptions,
   stripMechanicalCompactionBlocks,
+  validateStandaloneSnapshotResponse,
 } from "../../core/config/compaction/snapshot-prompt.js";
+import { captureWorkspaceGitSnapshot } from "../../core/config/compaction/workspace-git-snapshot.js";
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import {
   isTeaVirtualRouteModel,
@@ -54,24 +68,10 @@ export interface CompactionBeforeEventLike {
   readonly signal?: AbortSignal;
 }
 
-interface RetrySettingsLike {
-  readonly enabled?: boolean;
-  readonly maxRetries?: number;
-  readonly baseDelayMs?: number;
-  readonly maxDelayMs?: number;
-}
-
-interface StreamAssistantMessageLike {
-  readonly stopReason?: string;
-  readonly errorMessage?: string;
-  readonly content?: readonly unknown[];
-  readonly usage?: CompactionResult["usage"];
-}
-
-function resolveCompactionRetryPolicy(pi: ExtensionAPI): RetrySettingsLike | undefined {
+function resolveCompactionRetryPolicy(pi: ExtensionAPI): SnapshotRetryPolicyLike | undefined {
   try {
     const raw = typeof pi.getSettings === "function" ? pi.getSettings().retry : undefined;
-    return raw && typeof raw === "object" ? (raw as RetrySettingsLike) : undefined;
+    return raw && typeof raw === "object" ? (raw as SnapshotRetryPolicyLike) : undefined;
   } catch (err) {
     void err;
     return undefined;
@@ -82,7 +82,7 @@ function resolveSummarizationTarget(
   ctx: ExtensionContext,
   pi: ExtensionAPI,
   effective: TeaEffectiveConfig,
-): { model: CompactModelParam; thinkingLevel: CompactThinkingParam } | undefined {
+): { model: CompactModelParam; thinkingLevel: CompactThinkingParam; isDirectPhysical: boolean } | undefined {
   const active = ctx.model;
   const registry = ctx.modelRegistry;
   if (!active || !registry || typeof registry.streamSimple !== "function") return undefined;
@@ -104,6 +104,7 @@ function resolveSummarizationTarget(
     return {
       model: unwrapped.model as CompactModelParam,
       thinkingLevel: unwrapped.thinkingLevel as CompactThinkingParam,
+      isDirectPhysical: false,
     };
   }
 
@@ -112,6 +113,7 @@ function resolveSummarizationTarget(
   return {
     model: active as CompactModelParam,
     thinkingLevel: thinkingLevel as CompactThinkingParam,
+    isDirectPhysical: true,
   };
 }
 
@@ -156,109 +158,36 @@ function serializePreboundedMessages(messages: readonly unknown[] | undefined): 
   return serializeConversation(llmMessages).trim();
 }
 
-function extractResponseVisibleText(response: StreamAssistantMessageLike): string {
-  if (!Array.isArray(response.content)) return "";
-  const parts: string[] = [];
-  for (const block of response.content) {
-    if (block && typeof block === "object") {
-      const rec = block as { type?: unknown; text?: unknown };
-      if (rec.type === "text" && typeof rec.text === "string") parts.push(rec.text);
-    }
-  }
-  return parts.join("");
-}
-
-function hasToolCallBlock(response: StreamAssistantMessageLike): boolean {
-  if (!Array.isArray(response.content)) return false;
-  return response.content.some(
-    (block) => block !== null && typeof block === "object" && (block as { type?: unknown }).type === "toolCall",
-  );
-}
-
-function validateSnapshotResponse(
-  response: StreamAssistantMessageLike,
-  signal: AbortSignal | undefined,
-  contextWindow: number | undefined,
-): { summary: string; usage: CompactionResult["usage"] } {
-  if (signal?.aborted || response.stopReason === "aborted") {
-    throw new Error("Compaction aborted");
-  }
-  if (response.stopReason === "error") {
-    throw new Error(`Summarization failed: ${response.errorMessage || "Unknown error"}`);
-  }
-  if (response.stopReason === "length") {
-    throw new Error("Summarization failed: generation hit the token cap and the summary is incomplete");
-  }
-  if (hasToolCallBlock(response)) {
-    throw new Error("Summarization attempted to call a tool");
-  }
-
-  const parsed = parseSnapshotSummaryText(extractResponseVisibleText(response));
-  if (!parsed.ok) {
-    throw new Error(
-      parsed.reason === "empty"
-        ? "Summarization returned an empty summary"
-        : "Summarization returned malformed <summary> tags",
-    );
-  }
-  const cleaned = stripMechanicalCompactionBlocks(parsed.summary);
-  if (!cleaned) {
-    throw new Error("Summarization returned an empty summary");
-  }
-  const bounded = enforceCompactionSummaryBudget(cleaned, { contextWindow });
-  return { summary: bounded, usage: response.usage };
-}
-
-function buildStreamCallOptions(args: {
-  readonly model: CompactModelParam;
-  readonly thinkingLevel: CompactThinkingParam;
-  readonly signal: AbortSignal | undefined;
-  readonly sessionId: string;
-  readonly retryPolicy: RetrySettingsLike | undefined;
-}): StreamSimpleOptionsParam {
-  const modelBudget = resolveCompactionCallOptions(
-    args.model as CompactionModelLike,
-    args.thinkingLevel,
-  );
-  const opts: Record<string, unknown> = {
-    signal: args.signal,
-    cacheRetention: "none",
-    disableContinuation: true,
-    ...(args.sessionId !== "unknown" ? { sessionId: args.sessionId } : {}),
-    ...(modelBudget.reasoning ? { reasoning: modelBudget.reasoning } : {}),
-    ...(modelBudget.maxTokens !== undefined ? { maxTokens: modelBudget.maxTokens } : {}),
-  };
-  if (args.retryPolicy) {
-    if (args.retryPolicy.enabled === false) {
-      opts.maxRetries = 0;
-    } else if (typeof args.retryPolicy.maxRetries === "number" && Number.isFinite(args.retryPolicy.maxRetries)) {
-      opts.maxRetries = Math.max(0, Math.min(3, Math.floor(args.retryPolicy.maxRetries)));
-    }
-    if (typeof args.retryPolicy.maxDelayMs === "number" && Number.isFinite(args.retryPolicy.maxDelayMs) && args.retryPolicy.maxDelayMs > 0) {
-      opts.maxRetryDelayMs = Math.floor(args.retryPolicy.maxDelayMs);
-    }
-  }
-  return opts as StreamSimpleOptionsParam;
-}
-
 function finalizeAnchoredSummary(args: {
   summary: string;
   cfg: CompactionCacheConfig;
   prep: CompactPreparationParam;
+  branchEntries: readonly unknown[];
   snapshot: ReturnType<typeof extractBranchActiveWorkSnapshot> | undefined;
   identifiers: ReturnType<typeof extractIdentifiersFromCompactionInput>;
+  contextWindow: number | undefined;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
   teaHome: string;
   sessionId: string;
 }): string {
   // Strip any echoed mechanical blocks before anchoring so spoofed/stale tags never survive.
   const cleanedSummary = stripMechanicalCompactionBlocks(args.summary);
-  const anchored = args.cfg.preserveActiveWork && args.snapshot
-    ? applyActiveWorkAnchor(cleanedSummary, {
-        snapshot: args.snapshot,
-        identifiers: args.identifiers,
-        previousSummary: args.prep.previousSummary,
-      })
-    : cleanedSummary;
+  let anchored = cleanedSummary;
+  if (args.cfg.preserveActiveWork && args.snapshot) {
+    const workspaceGit = captureWorkspaceGitSnapshot(args.cwd, args.env);
+    const snapshotWithGit = workspaceGit ? { ...args.snapshot, workspaceGit } : args.snapshot;
+    const compactedUsers = extractCompactedRealUserMessages(args.branchEntries, args.prep.firstKeptEntryId);
+    const preservedUserMessagesBlock = renderPreservedUserMessagesBlock(
+      selectHeadTailUserMessages(compactedUsers, { contextWindow: args.contextWindow }),
+    );
+    anchored = applyActiveWorkAnchor(cleanedSummary, {
+      snapshot: snapshotWithGit,
+      identifiers: args.identifiers,
+      previousSummary: args.prep.previousSummary,
+      preservedUserMessagesBlock,
+    });
+  }
   if (!args.cfg.archiveTranscript) return anchored;
   const priorRefs = parseArchiveRefs(args.prep.previousSummary ?? "", args.teaHome);
   const archive = writeCompactionArchive({
@@ -324,8 +253,9 @@ async function executeSnapshotStreamAttempt(args: {
   });
   const context = buildSnapshotStreamContext({ systemPrompt, userPrompt });
   const stream = args.registry.streamSimple(args.model, context, args.streamOptions);
-  const response = (await stream.result()) as StreamAssistantMessageLike;
-  return validateSnapshotResponse(response, args.signal, args.model.contextWindow);
+  const response = (await stream.result()) as SnapshotAssistantResponseLike;
+  const validated = validateStandaloneSnapshotResponse(response, args.signal, args.model.contextWindow);
+  return { summary: validated.summary, usage: validated.usage as CompactionResult["usage"] };
 }
 
 interface InitialSnapshotContent {
@@ -356,23 +286,23 @@ function runSnapshotRetryLoop(args: {
   readonly instructions: string | undefined;
   readonly signal: AbortSignal | undefined;
   readonly sessionId: string;
-  readonly retryPolicy: RetrySettingsLike | undefined;
+  readonly retryPolicy: SnapshotRetryPolicyLike | undefined;
 }): Promise<{ summary: string; usage: CompactionResult["usage"] }> {
-  const firstAttemptOptions = buildStreamCallOptions({
-    model: args.target.model,
+  const firstAttemptOptions = buildStandaloneStreamCallOptions({
+    model: args.target.model as CompactionModelLike,
     thinkingLevel: args.target.thinkingLevel,
     signal: args.signal,
     sessionId: args.sessionId,
     retryPolicy: args.retryPolicy,
-  });
+  }) as StreamSimpleOptionsParam;
   // Disable inner SDK retries on outer retries so attempts never multiply.
-  const retryAttemptOptions = buildStreamCallOptions({
-    model: args.target.model,
+  const retryAttemptOptions = buildStandaloneStreamCallOptions({
+    model: args.target.model as CompactionModelLike,
     thinkingLevel: args.target.thinkingLevel,
     signal: args.signal,
     sessionId: args.sessionId,
     retryPolicy: { ...args.retryPolicy, enabled: false, maxRetries: 0 },
-  });
+  }) as StreamSimpleOptionsParam;
   const allowOuterTransientRetry =
     args.retryPolicy?.enabled !== false &&
     args.retryPolicy?.maxRetries !== 0;
@@ -406,6 +336,89 @@ function runSnapshotRetryLoop(args: {
   });
 }
 
+class SamePrefixAbortError extends Error {
+  constructor() {
+    super("Compaction aborted");
+    this.name = "SamePrefixAbortError";
+  }
+}
+
+async function trySamePrefixCompaction(args: {
+  readonly ctx: ExtensionContext;
+  readonly prep: CompactPreparationParam;
+  readonly target: { model: CompactModelParam; thinkingLevel: CompactThinkingParam; isDirectPhysical: boolean };
+  readonly wireSnapshot: WireTranscriptSnapshot | undefined;
+  readonly instructions: string | undefined;
+  readonly signal: AbortSignal | undefined;
+  readonly sessionId: string;
+  readonly retryPolicy: SnapshotRetryPolicyLike | undefined;
+}): Promise<{ summary: string; usage: CompactionResult["usage"] } | undefined> {
+  if (!args.target.isDirectPhysical) return undefined;
+  const plan = resolveSamePrefixPlan({
+    snapshot: args.wireSnapshot,
+    sessionId: args.sessionId,
+    modelKey: `${args.target.model.provider}/${args.target.model.id}`,
+    modelApi: args.target.model.api,
+    thinkingLevel: String(args.target.thinkingLevel ?? "off"),
+    contextWindow: args.target.model.contextWindow,
+    messagesToSummarize: args.prep.messagesToSummarize ?? [],
+    turnPrefixMessages: args.prep.turnPrefixMessages ?? [],
+    isSplitTurn: args.prep.isSplitTurn,
+    customInstructions: args.instructions,
+  });
+  if (!plan.ok) return undefined;
+
+  let conversation: unknown[] = [
+    ...plan.prefixMessages,
+    { role: "user" as const, content: [{ type: "text" as const, text: plan.instructionText }], timestamp: Date.now() },
+  ];
+
+  try {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      if (args.signal?.aborted) throw new SamePrefixAbortError();
+      const llmMessages = convertToLlm(conversation as Parameters<typeof convertToLlm>[0]);
+      const options = buildSamePrefixStreamCallOptions({
+        model: args.target.model as CompactionModelLike,
+        thinkingLevel: args.target.thinkingLevel,
+        signal: args.signal,
+        sessionId: args.sessionId,
+        retryPolicy: args.retryPolicy,
+        isCorrectiveRetry: attempt > 1,
+      }) as StreamSimpleOptionsParam;
+      const stream = args.ctx.modelRegistry.streamSimple(args.target.model, { messages: llmMessages }, options);
+      const response = (await stream.result()) as SnapshotAssistantResponseLike;
+      const verdict = classifySamePrefixResponse(response, args.signal, args.target.model.contextWindow);
+      if (verdict.kind === "abort") throw new SamePrefixAbortError();
+      if (verdict.kind === "ok") {
+        return { summary: verdict.summary, usage: verdict.usage as CompactionResult["usage"] };
+      }
+      if (verdict.kind === "fallback" || attempt === 2) return undefined;
+      conversation = [...conversation, ...buildSamePrefixCorrectionMessages(response, verdict.reason)];
+    }
+    return undefined;
+  } catch (err) {
+    if (args.signal?.aborted || err instanceof SamePrefixAbortError) throw err;
+    // Any non-abort same-prefix error falls back transparently to standalone rolling snapshot.
+    return undefined;
+  }
+}
+
+async function runDualModeSummarization(args: {
+  readonly ctx: ExtensionContext;
+  readonly prep: CompactPreparationParam;
+  readonly initial: InitialSnapshotContent;
+  readonly target: { model: CompactModelParam; thinkingLevel: CompactThinkingParam; isDirectPhysical: boolean };
+  readonly wireSnapshot: WireTranscriptSnapshot | undefined;
+  readonly instructions: string | undefined;
+  readonly signal: AbortSignal | undefined;
+  readonly sessionId: string;
+  readonly retryPolicy: SnapshotRetryPolicyLike | undefined;
+}): Promise<{ summary: string; usage: CompactionResult["usage"] }> {
+  const samePrefixResult = await trySamePrefixCompaction(args);
+  if (samePrefixResult) return samePrefixResult;
+  return runSnapshotRetryLoop(args);
+}
+
 export async function runAnchoredCompaction(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -413,6 +426,7 @@ export async function runAnchoredCompaction(
   effective: TeaEffectiveConfig,
   typed: CompactionBeforeEventLike,
   branchEntries: readonly unknown[],
+  wireSnapshot?: WireTranscriptSnapshot,
 ): Promise<{ compaction: CompactionResult } | { cancel: true } | undefined> {
   if (typed.signal?.aborted) return { cancel: true };
   const prep = typed.preparation;
@@ -433,10 +447,12 @@ export async function runAnchoredCompaction(
   const sessionId = resolveCompactionSessionId(ctx);
 
   try {
-    const result = await runSnapshotRetryLoop({
+    const result = await runDualModeSummarization({
       ctx,
+      prep,
       initial,
       target,
+      wireSnapshot,
       instructions: augmentedInstructions,
       signal: typed.signal,
       sessionId,
@@ -448,8 +464,12 @@ export async function runAnchoredCompaction(
       summary: result.summary,
       cfg,
       prep,
+      branchEntries,
       snapshot,
       identifiers,
+      contextWindow: target.model.contextWindow,
+      cwd: ctx.cwd,
+      env,
       teaHome: resolveTeaHome(env),
       sessionId,
     });

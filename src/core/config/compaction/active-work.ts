@@ -8,6 +8,11 @@ import {
   isHandleRetiredInSummary,
 } from "./constraints.js";
 import { type ExtractedIdentifier, MAX_IDENTIFIER_LINE_CHARS, stripActiveWorkSection } from "./identifiers.js";
+import { stripPreservedUserMessagesBlocks } from "./preserved-user-messages.js";
+import {
+  type WorkspaceGitSnapshot,
+  formatWorkspaceGitAnchorLines,
+} from "./workspace-git-snapshot.js";
 
 export { stripActiveWorkSection };
 
@@ -40,6 +45,7 @@ export interface BranchActiveWorkSnapshot {
   readonly plan?: ActivePlanAnchor;
   readonly openTodos: readonly ActiveTodoItem[];
   readonly workflowRunPath?: string;
+  readonly workspaceGit?: WorkspaceGitSnapshot;
   readonly priorHardFacts: readonly string[];
   readonly standingConstraints?: readonly string[];
 }
@@ -73,7 +79,7 @@ function nextFenceState(trimmedLine: string, activeFence: string | null): string
 }
 
 function isActiveWorkFieldStopLine(trimmed: string, sawBlankLine: boolean): boolean {
-  if (/^#{1,2}\s+/.test(trimmed) || /^---\s*$/.test(trimmed) || /^<(?:read-files|modified-files|compaction_archives)\b/i.test(trimmed)) {
+  if (/^#{1,2}\s+/.test(trimmed) || /^---\s*$/.test(trimmed) || /^<(?:read-files|modified-files|compaction_archives|preserved_user_messages)\b/i.test(trimmed)) {
     return true;
   }
   if (!sawBlankLine) return false;
@@ -85,6 +91,8 @@ function collectActiveWorkSectionLines(redactedSummary: string): string[] {
   let activeFence: string | null = null;
   let inActiveWork = false;
   let sawBlankLine = false;
+  // Do NOT pre-strip `<preserved_user_messages>` so `isActiveWorkFieldStopLine` stops
+  // cleanly before `<preserved_user_messages>` instead of reading bullet-only body lines.
   for (const rawLine of stripArchiveBlocks(redactedSummary).split(/\r?\n/u)) {
     const trimmed = rawLine.trim();
     if (!inActiveWork) {
@@ -237,6 +245,7 @@ export function extractBranchActiveWorkSnapshot(
   compactionMessages?: {
     readonly messagesToSummarize?: readonly unknown[];
     readonly turnPrefixMessages?: readonly unknown[];
+    readonly workspaceGit?: WorkspaceGitSnapshot;
   },
 ): BranchActiveWorkSnapshot {
   const prior = extractPriorActiveWorkFields(previousSummary);
@@ -250,6 +259,7 @@ export function extractBranchActiveWorkSnapshot(
     plan: readPlanAnchor(branchEntries),
     openTodos: readOpenTodos(branchEntries),
     workflowRunPath: readWorkflowRunPath(branchEntries),
+    ...(compactionMessages?.workspaceGit ? { workspaceGit: compactionMessages.workspaceGit } : {}),
     priorHardFacts: prior.priorHardFacts,
     standingConstraints,
   };
@@ -303,6 +313,11 @@ function boundHardFactCandidates(candidates: readonly { handle: string; line: st
   return boundedReversed.reverse();
 }
 
+function stripMechanicalSummaryForRetirement(previousSummary: string | undefined): string | undefined {
+  if (!previousSummary) return undefined;
+  return stripPreservedUserMessagesBlocks(stripActiveWorkSection(stripArchiveBlocks(previousSummary)));
+}
+
 /**
  * Collects high-signal handles absent verbatim from `summaryBody` (and not already
  * anchored as the active planId/workflowRunPath), capped strictly to
@@ -318,16 +333,17 @@ export function findMissingHardFactLines(args: {
   const candidates: Array<{ handle: string; line: string }> = [];
   const seenHandles = new Set<string>(args.excludeHandles ?? []);
   const activeNewShapes = collectActiveHandleShapes(args.summaryBody, args.identifiers);
+  const retirementSource = stripMechanicalSummaryForRetirement(args.previousSummary);
 
   for (const rawLine of args.priorHardFacts) {
     const handle = extractPrimaryHandleFromFactLine(rawLine);
-    if (!shouldKeepPriorFactHandle(handle, args.summaryBody, args.previousSummary, seenHandles, activeNewShapes)) continue;
+    if (!shouldKeepPriorFactHandle(handle, args.summaryBody, retirementSource, seenHandles, activeNewShapes)) continue;
     seenHandles.add(handle);
     candidates.push({ handle, line: rawLine });
   }
   for (const item of args.identifiers) {
     if (seenHandles.has(item.value) || args.summaryBody.includes(item.value)) continue;
-    if (args.previousSummary && isHandleRetiredInSummary(args.previousSummary, item.value)) continue;
+    if (retirementSource && isHandleRetiredInSummary(retirementSource, item.value)) continue;
     seenHandles.add(item.value);
     candidates.push({ handle: item.value, line: `- \`${item.value}\` — ${item.line}` });
   }
@@ -348,6 +364,9 @@ function buildActiveWorkLines(
   }
   if (snapshot.workflowRunPath) {
     lines.push(`- **Active workflow run:** \`${snapshot.workflowRunPath}\``);
+  }
+  if (snapshot.workspaceGit) {
+    lines.push(...formatWorkspaceGitAnchorLines(snapshot.workspaceGit));
   }
   if (snapshot.openTodos.length > 0) {
     lines.push("- **Open todos:**");
@@ -381,9 +400,10 @@ export function applyActiveWorkAnchor(
     readonly snapshot: BranchActiveWorkSnapshot;
     readonly identifiers: readonly ExtractedIdentifier[];
     readonly previousSummary?: string;
+    readonly preservedUserMessagesBlock?: string;
   },
 ): string {
-  const body = stripActiveWorkSection(summary);
+  const body = stripPreservedUserMessagesBlocks(stripActiveWorkSection(summary));
   const excludeHandles: string[] = [];
   if (input.snapshot.plan?.planId) excludeHandles.push(input.snapshot.plan.planId);
   if (input.snapshot.workflowRunPath) excludeHandles.push(input.snapshot.workflowRunPath);
@@ -395,6 +415,12 @@ export function applyActiveWorkAnchor(
     excludeHandles,
   });
   const sectionLines = buildActiveWorkLines(input.snapshot, missingFacts);
-  if (sectionLines.length === 0) return summary;
-  return `${ACTIVE_WORK_HEADING}\n${sectionLines.join("\n")}\n\n${body}`;
+  const preservedBlock = input.preservedUserMessagesBlock?.trim() ?? "";
+  if (sectionLines.length === 0 && !preservedBlock) return summary;
+
+  const blocks: string[] = [];
+  if (sectionLines.length > 0) blocks.push(`${ACTIVE_WORK_HEADING}\n${sectionLines.join("\n")}`);
+  if (preservedBlock) blocks.push(preservedBlock);
+  if (body) blocks.push(body);
+  return blocks.join("\n\n");
 }

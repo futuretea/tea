@@ -14,6 +14,7 @@ import {
   COMPACTION_RESUME_HINT_MESSAGE_TYPE,
   buildPostCompactionResumeHint,
 } from "../../core/config/compaction/constraints.js";
+import type { WireTranscriptSnapshot } from "../../core/config/compaction/same-prefix.js";
 import {
   type CompactionThrashState,
   createIdleCompactionThrashState,
@@ -40,6 +41,7 @@ interface CompactionCacheRuntime {
   activeWatermark?: string;
   thrashState: CompactionThrashState;
   pendingResumeHint?: string;
+  lastWireSnapshot?: WireTranscriptSnapshot;
 }
 
 interface EffectivePhysicalModel {
@@ -212,6 +214,69 @@ function formatCompactTokenCount(tokens: number): string {
   return tokens >= 1_000 ? `${Math.round(tokens / 1_000)}k` : String(tokens);
 }
 
+function resolveWireSessionId(ctx: ExtensionContext): string {
+  const id = typeof ctx.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : "";
+  return typeof id === "string" && id.trim() ? id.trim() : "unknown";
+}
+
+function captureWireTranscriptSnapshot(
+  runtime: CompactionCacheRuntime,
+  pi: ExtensionAPI,
+  event: unknown,
+  ctx: ExtensionContext,
+): void {
+  const active = ctx.model;
+  if (!active || isVirtualModelLike(active)) {
+    runtime.lastWireSnapshot = undefined;
+    return;
+  }
+  const messages = (event as { messages?: readonly unknown[] } | undefined)?.messages;
+  if (!Array.isArray(messages) || messages.length === 0) {
+    runtime.lastWireSnapshot = undefined;
+    return;
+  }
+  const first = messages[0] as { role?: unknown } | undefined;
+  if (!first || first.role !== "system") {
+    runtime.lastWireSnapshot = undefined;
+    return;
+  }
+
+  const thinkingLevel = typeof pi.getThinkingLevel === "function" ? String(pi.getThinkingLevel() ?? "off") : "off";
+  runtime.lastWireSnapshot = {
+    sessionId: resolveWireSessionId(ctx),
+    modelKey: `${active.provider}/${active.id}`,
+    thinkingLevel,
+    capturedAtMs: Date.now(),
+    messages: messages.slice(),
+  };
+}
+
+function attachTurnEndToWireSnapshot(
+  runtime: CompactionCacheRuntime,
+  event: unknown,
+  ctx: ExtensionContext,
+): void {
+  const snap = runtime.lastWireSnapshot;
+  const active = ctx.model;
+  if (!snap || !active || isVirtualModelLike(active)) return;
+  if (snap.sessionId !== resolveWireSessionId(ctx) || snap.modelKey !== `${active.provider}/${active.id}`) {
+    return;
+  }
+  const typed = event as {
+    message?: { role?: unknown; stopReason?: unknown };
+    toolResults?: readonly unknown[];
+  } | undefined;
+  const msg = typed?.message;
+  if (!msg || msg.role !== "assistant" || msg.stopReason === "aborted" || msg.stopReason === "error") {
+    return;
+  }
+  const tail: unknown[] = [msg];
+  if (Array.isArray(typed?.toolResults) && typed.toolResults.length > 0) {
+    tail.push(...typed.toolResults);
+  }
+  snap.turnEndMessages = tail;
+}
+
 function handleTurnEnd(
   runtime: CompactionCacheRuntime,
   pi: ExtensionAPI,
@@ -219,6 +284,7 @@ function handleTurnEnd(
   event: unknown,
   ctx: ExtensionContext,
 ): void {
+  attachTurnEndToWireSnapshot(runtime, event, ctx);
   const msg = (event as { message?: { role?: unknown; stopReason?: unknown; usage?: unknown; provider?: unknown; model?: unknown } } | undefined)?.message;
   if (msg?.role === "assistant") {
     // One-shot post-compaction resume hint expires as soon as any assistant turn responds.
@@ -275,7 +341,7 @@ async function handleBeforeCompact(
   }
 
   if ((!cfg.preserveActiveWork && !cfg.archiveTranscript) || !typed) return undefined;
-  return runAnchoredCompaction(pi, ctx, env, effective, typed, branchEntries);
+  return runAnchoredCompaction(pi, ctx, env, effective, typed, branchEntries, runtime.lastWireSnapshot);
 }
 
 function updateWatermarkAfterCompact(
@@ -317,6 +383,7 @@ function handleSessionCompact(
   event: unknown,
   ctx: ExtensionContext,
 ): void {
+  runtime.lastWireSnapshot = undefined;
   const cfg = readCompactionCacheConfig(ctx, env);
   const branchEntries = getSessionBranchEntries(ctx);
   const physical = resolveEffectivePhysicalModel(ctx, branchEntries);
@@ -367,18 +434,30 @@ export function registerCompactionCacheExtension(
     runtime.activeWatermark = readLatestCompactionWatermark(getSessionBranchEntries(ctx));
     runtime.thrashState = createIdleCompactionThrashState();
     runtime.pendingResumeHint = undefined;
+    runtime.lastWireSnapshot = undefined;
   };
 
   pi.on("session_start", (_event, ctx) => resyncFromBranch(ctx));
   pi.on("session_tree", (_event, ctx) => resyncFromBranch(ctx));
+  pi.on("model_select", () => {
+    runtime.lastWireSnapshot = undefined;
+  });
+  pi.on("thinking_level_select", () => {
+    runtime.lastWireSnapshot = undefined;
+  });
   pi.on("session_shutdown", () => {
     runtime.activeWatermark = undefined;
     runtime.thrashState = createIdleCompactionThrashState();
     runtime.pendingResumeHint = undefined;
+    runtime.lastWireSnapshot = undefined;
   });
   pi.on("turn_end", (event, ctx) => handleTurnEnd(runtime, pi, env, event, ctx));
   pi.on("session_before_compact", (event, ctx) => handleBeforeCompact(runtime, pi, env, event, ctx));
   pi.on("session_compact", (event, ctx) => handleSessionCompact(runtime, pi, env, event, ctx));
+  pi.on("context_with_system", (event, ctx) => {
+    captureWireTranscriptSnapshot(runtime, pi, event, ctx);
+    return undefined;
+  });
   pi.on("context", (event, ctx) => {
     const cfg = readCompactionCacheConfig(ctx, env);
     let nextMessages: unknown[] = event.messages;

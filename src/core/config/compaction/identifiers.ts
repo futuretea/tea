@@ -2,6 +2,7 @@ import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 import { stripSkillBlocksAndNoise } from "../routing/engine.js";
 import { stripArchiveBlocks } from "./archive.js";
+import { stripPreservedUserMessagesBlocks } from "./preserved-user-messages.js";
 
 export const MAX_EXTRACTED_IDENTIFIERS = 50;
 export const MAX_IDENTIFIER_LINE_CHARS = 160;
@@ -75,7 +76,7 @@ function isActiveWorkStopLine(trimmed: string, sawBlankLine: boolean): boolean {
   if (
     /^#{1,2}\s+/.test(trimmed) ||
     /^---\s*$/.test(trimmed) ||
-    /^<(?:read-files|modified-files|compaction_archives)\b/i.test(trimmed)
+    /^<(?:read-files|modified-files|compaction_archives|preserved_user_messages)\b/i.test(trimmed)
   ) {
     return true;
   }
@@ -202,7 +203,7 @@ export function stripDoneSubsections(summary: string): string {
       skippingDone = true;
       continue;
     }
-    if (skippingDone && !activeFence && (/^#{1,3}\s+/.test(trimmed) || /^---\s*$/.test(trimmed) || /^<(?:read-files|modified-files|compaction_archives)\b/i.test(trimmed))) {
+    if (skippingDone && !activeFence && (/^#{1,3}\s+/.test(trimmed) || /^---\s*$/.test(trimmed) || /^<(?:read-files|modified-files|compaction_archives|preserved_user_messages)\b/i.test(trimmed))) {
       skippingDone = false;
     }
     activeFence = nextFenceState(trimmed, activeFence);
@@ -247,10 +248,13 @@ export function extractIdentifiersFromCompactionInput(input: {
     chunks.push(input.priorHardFacts.join("\n"));
   }
   if (typeof input.previousSummary === "string" && input.previousSummary.trim()) {
+    // Strip `## Active Work` BEFORE `<preserved_user_messages>` so `<preserved_user_messages>`
+    // terminates `## Active Work` cleanly even if the summary body starts with bullets.
     const withoutArchives = stripArchiveBlocks(input.previousSummary);
-    const withoutFileTags = stripFileOpTagBlocks(withoutArchives);
-    const bodyWithoutActiveWork = stripActiveWorkSection(withoutFileTags);
-    chunks.push(stripDoneSubsections(bodyWithoutActiveWork));
+    const bodyWithoutActiveWork = stripActiveWorkSection(withoutArchives);
+    const withoutPreserved = stripPreservedUserMessagesBlocks(bodyWithoutActiveWork);
+    const withoutFileTags = stripFileOpTagBlocks(withoutPreserved);
+    chunks.push(stripDoneSubsections(withoutFileTags));
   }
   for (const msg of input.messagesToSummarize) {
     const txt = extractMessageVisibleText(msg);

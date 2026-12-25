@@ -12,6 +12,7 @@ import {
   estimateSummaryTokens,
 } from "./budget-trim.js";
 import { stripActiveWorkSection, stripFileOpTagBlocks } from "./identifiers.js";
+import { stripPreservedUserMessagesBlocks } from "./preserved-user-messages.js";
 
 export const COMPACTION_NON_REASONING_MAX_TOKENS = 8_192;
 export const MAX_COMPACTION_TOOL_ARG_CHARS = 1_500;
@@ -69,7 +70,7 @@ Rules:
 - Consolidate into a clean current-state handoff snapshot rather than accumulating a chronological log.
 - Wrap the entire summary inside <summary>...</summary> tags and output nothing outside those tags.`;
 
-const SNAPSHOT_INSTRUCTIONS_SHARED = `Produce a rolling state-snapshot handoff summary wrapped in <summary>...</summary> tags.
+export const SNAPSHOT_INSTRUCTIONS_SHARED = `Produce a rolling state-snapshot handoff summary wrapped in <summary>...</summary> tags.
 
 Core principles:
 1. Consolidate, never accumulate: later decisions, code, and states supersede earlier ones. Keep concise one-line outcomes of earlier completed requests and exact commands, file paths, returned values, or error text that still matter, while dropping intermediate attempts, dead ends, and already-resolved errors. Keep only the final working state of any code.
@@ -78,7 +79,7 @@ Core principles:
    - Keep settled decisions separate from open questions so the next turn neither silently reopens closed choices nor treats undecided points as decided.
    - Name concrete gaps the next step depends on (referenced-but-unread files, unconfirmed schemas/APIs, unanswered user questions).
    - If a test/build/check passed earlier but covered code changed afterward—or a claim was never verified—mark it explicitly as \`unverified\`.
-4. Do NOT duplicate live external anchors: active \`/plan\`, \`/todo\`, \`/workflow\`, standing user constraints, and local archive pointers are attached automatically outside this summary. Do NOT transcribe TODO lists or output \`## Active Work\`, \`<compaction_archives>\`, \`<read-files>\`, or \`<modified-files>\` tags; record only reasoning/dependencies and files relevant to active or remaining work.
+4. Do NOT duplicate live external anchors: active \`/plan\`, \`/todo\`, \`/workflow\`, live workspace Git status, standing user constraints, preserved verbatim user requests, and local archive pointers are attached automatically outside this summary. Do NOT transcribe TODO lists or output \`## Active Work\`, \`<preserved_user_messages>\`, \`<compaction_archives>\`, \`<read-files>\`, or \`<modified-files>\` tags; record only reasoning/dependencies and files relevant to active or remaining work.
 5. Keep the exact English markdown headings below, and write bullet contents in the same language the conversation uses:
 
 <summary>
@@ -158,10 +159,13 @@ function stripSplitTurnMarkers(text: string): string {
  */
 export function stripMechanicalCompactionBlocks(summary: string): string {
   if (!summary) return "";
+  // Strip `## Active Work` BEFORE `<preserved_user_messages>` so `<preserved_user_messages>` acts
+  // as an explicit stop-line and bullet-only summary bodies after it are never swallowed.
   const withoutArchives = stripArchiveBlocks(summary);
-  const withoutFileTags = stripFileOpTagBlocks(withoutArchives);
-  const withoutActiveWork = stripActiveWorkSection(withoutFileTags);
-  const withoutSplitMarkers = stripSplitTurnMarkers(withoutActiveWork);
+  const withoutActiveWork = stripActiveWorkSection(withoutArchives);
+  const withoutPreservedUsers = stripPreservedUserMessagesBlocks(withoutActiveWork);
+  const withoutFileTags = stripFileOpTagBlocks(withoutPreservedUsers);
+  const withoutSplitMarkers = stripSplitTurnMarkers(withoutFileTags);
   return withoutSplitMarkers.replace(/\n{3,}/g, "\n\n").trim();
 }
 
@@ -201,10 +205,15 @@ function findLastClosingSummaryTag(normalizedText: string, fromIndex: number): n
 
 /**
  * Tolerant `<summary>...</summary>` extractor: unwraps outer `<summary>` tags,
- * accepts plain text without tags, and rejects empty text or unclosed standalone
- * `<summary>` tags (ignoring `</summary>` mentions inside code fences or inline code).
+ * optionally requires explicit tags (`requireTags: true` for same-prefix mode where
+ * an untagged conversational reply must never be committed as a compaction summary),
+ * and rejects empty text or unclosed standalone `<summary>` tags (ignoring `</summary>`
+ * mentions inside code fences or inline code).
  */
-export function parseSnapshotSummaryText(rawText: string): ParsedSnapshotSummary {
+export function parseSnapshotSummaryText(
+  rawText: string,
+  options?: { readonly requireTags?: boolean },
+): ParsedSnapshotSummary {
   const trimmed = rawText.replace(/\r\n/g, "\n").trim();
   if (!trimmed) return { ok: false, reason: "empty" };
 
@@ -223,6 +232,10 @@ export function parseSnapshotSummaryText(rawText: string): ParsedSnapshotSummary
     if (closeIdx < afterOpen) return { ok: false, reason: "malformed_summary" };
     const inner = trimmed.slice(afterOpen, closeIdx).trim();
     return inner ? { ok: true, summary: inner } : { ok: false, reason: "malformed_summary" };
+  }
+
+  if (options?.requireTags) {
+    return { ok: false, reason: "malformed_summary" };
   }
 
   return { ok: true, summary: trimmed };
@@ -411,5 +424,100 @@ export function buildSnapshotStreamContext(args: {
         timestamp: args.timestamp ?? Date.now(),
       },
     ],
+  };
+}
+
+export interface SnapshotRetryPolicyLike {
+  readonly enabled?: boolean;
+  readonly maxRetries?: number;
+  readonly baseDelayMs?: number;
+  readonly maxDelayMs?: number;
+}
+
+export interface SnapshotAssistantResponseLike {
+  readonly stopReason?: string;
+  readonly errorMessage?: string;
+  readonly content?: readonly unknown[];
+  readonly usage?: unknown;
+}
+
+/**
+ * Builds standalone `streamSimple` options (`cacheRetention: "none"`, `disableContinuation: true`,
+ * provider-safe thinking/maxTokens, and bounded SDK retry forwarding).
+ */
+export function buildStandaloneStreamCallOptions(args: {
+  readonly model: CompactionModelLike;
+  readonly thinkingLevel: string | undefined;
+  readonly signal: AbortSignal | undefined;
+  readonly sessionId: string;
+  readonly retryPolicy: SnapshotRetryPolicyLike | undefined;
+}): Record<string, unknown> {
+  const modelBudget = resolveCompactionCallOptions(args.model, args.thinkingLevel);
+  const opts: Record<string, unknown> = {
+    signal: args.signal,
+    cacheRetention: "none",
+    disableContinuation: true,
+    ...(args.sessionId !== "unknown" ? { sessionId: args.sessionId } : {}),
+    ...(modelBudget.reasoning ? { reasoning: modelBudget.reasoning } : {}),
+    ...(modelBudget.maxTokens !== undefined ? { maxTokens: modelBudget.maxTokens } : {}),
+  };
+  if (args.retryPolicy) {
+    if (args.retryPolicy.enabled === false) {
+      opts.maxRetries = 0;
+    } else if (typeof args.retryPolicy.maxRetries === "number" && Number.isFinite(args.retryPolicy.maxRetries)) {
+      opts.maxRetries = Math.max(0, Math.min(3, Math.floor(args.retryPolicy.maxRetries)));
+    }
+    if (typeof args.retryPolicy.maxDelayMs === "number" && Number.isFinite(args.retryPolicy.maxDelayMs) && args.retryPolicy.maxDelayMs > 0) {
+      opts.maxRetryDelayMs = Math.floor(args.retryPolicy.maxDelayMs);
+    }
+  }
+  return opts;
+}
+
+/**
+ * Validates a standalone snapshot summarization response, unwrapping `<summary>`,
+ * stripping echoed mechanical blocks, and enforcing the O(1) summary budget.
+ */
+export function validateStandaloneSnapshotResponse(
+  response: SnapshotAssistantResponseLike,
+  signal: AbortSignal | undefined,
+  contextWindow: number | undefined,
+): { summary: string; usage: unknown } {
+  if (signal?.aborted || response.stopReason === "aborted") {
+    throw new Error("Compaction aborted");
+  }
+  if (response.stopReason === "error") {
+    throw new Error(`Summarization failed: ${response.errorMessage || "Unknown error"}`);
+  }
+  if (response.stopReason === "length") {
+    throw new Error("Summarization failed: generation hit the token cap and the summary is incomplete");
+  }
+  if (
+    Array.isArray(response.content) &&
+    response.content.some((b) => isRecord(b) && b.type === "toolCall")
+  ) {
+    throw new Error("Summarization attempted to call a tool");
+  }
+  const rawText = Array.isArray(response.content)
+    ? response.content
+        .filter((b): b is { type: string; text: string } => isRecord(b) && b.type === "text" && typeof b.text === "string")
+        .map((b) => b.text)
+        .join("")
+    : "";
+  const parsed = parseSnapshotSummaryText(rawText);
+  if (!parsed.ok) {
+    throw new Error(
+      parsed.reason === "empty"
+        ? "Summarization returned an empty summary"
+        : "Summarization returned malformed <summary> tags",
+    );
+  }
+  const cleaned = stripMechanicalCompactionBlocks(parsed.summary);
+  if (!cleaned) {
+    throw new Error("Summarization returned an empty summary");
+  }
+  return {
+    summary: enforceCompactionSummaryBudget(cleaned, { contextWindow }),
+    usage: response.usage,
   };
 }
