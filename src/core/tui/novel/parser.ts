@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { basename, extname } from "node:path";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../guard/terminal-sanitize.js";
-import { measureVisibleWidth } from "../../tui-footer.js";
+import { measureVisibleWidth } from "../tui-primitives.js";
 
 export const MAX_NOVEL_FILE_BYTES = 32 * 1024 * 1024; // 32 MiB
 const FALLBACK_SECTION_LINES = 120;

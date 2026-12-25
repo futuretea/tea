@@ -1,4 +1,4 @@
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-primitives.js";
 import {
   type ActionHintItem,
   renderFittedActionHints,

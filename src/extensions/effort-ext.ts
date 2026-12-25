@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { sanitizeAskUserText } from "../core/ask-user/schema.js";
+import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import { resolveTeaHome } from "../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import {
@@ -50,7 +50,7 @@ function isKnownEffort(value: string): value is SubagentEffort {
 
 function safeNotify(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error" = "info"): boolean {
   try {
-    const safeMessage = sanitizeAskUserText(redactHighConfidenceSecrets(message).text);
+    const safeMessage = sanitizeTerminalInlineText(redactHighConfidenceSecrets(message).text);
     (ctx.ui as SelectUiLike | undefined)?.notify?.(safeMessage, level);
     return true;
   } catch (err) {

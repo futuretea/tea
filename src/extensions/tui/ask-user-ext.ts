@@ -23,7 +23,7 @@ import {
   isPointerHoverOrPress,
   makeCachedLinesComponent,
 } from "../../core/tui/action-hint.js";
-import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 
 export interface AskUserPanelTui {

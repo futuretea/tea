@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
-import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import type { ModelGroupConfig } from "../../core/config-schema.js";
 import { groupModels } from "../../core/config/model-groups.js";
 import { isVirtualModelLike } from "../../core/config/routing/config.js";
@@ -23,7 +23,7 @@ import {
   type ModelPickerAction,
   type PickerModelItem,
 } from "../../core/tui/model-picker-state.js";
-import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 
 const PICKER_REFRESH_TIMEOUT_MS = 15_000;
@@ -132,7 +132,7 @@ class TeaGroupedModelPickerComponent {
       this.applyRefreshOutcome(gen, await this.onRefresh({ force, signal: ac.signal }));
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
-      const safeMsg = sanitizeAskUserText(redactHighConfidenceSecrets(rawMsg).text);
+      const safeMsg = sanitizeTerminalInlineText(redactHighConfidenceSecrets(rawMsg).text);
       const msg = force ? `Refresh failed: ${safeMsg}` : undefined;
       this.applyRefreshOutcome(gen, { error: msg });
     } finally {
@@ -286,7 +286,7 @@ export function createModelRegistryRefresher(
     if (errCount > 0) {
       const names = [...res!.errors!.keys()]
         .slice(0, 3)
-        .map((name) => sanitizeAskUserText(name))
+        .map((name) => sanitizeTerminalInlineText(name))
         .join(", ");
       return { models, error: `Refresh warning (${names})` };
     }
@@ -353,8 +353,8 @@ function formatFallbackModelOptionLabel(
   if (curLower && refLower === curLower) tags.push("current");
   if (defLower && refLower === defLower) tags.push("default");
   const suffix = tags.length > 0 ? ` (${tags.join(", ")})` : "";
-  const safeRef = sanitizeAskUserText(item.ref);
-  const safeGroup = sanitizeAskUserText(bucket.name);
+  const safeRef = sanitizeTerminalInlineText(item.ref);
+  const safeGroup = sanitizeTerminalInlineText(bucket.name);
   return `${bucket.isCustom ? `[${safeGroup}] ${safeRef}` : safeRef}${suffix}`;
 }
 

@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,

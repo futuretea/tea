@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import type { AttachedSessionRef } from "../../core/tui/session-ref/types.js";
 import { type TuiMouseEventLike, isLeftClick, renderDockHairline } from "../../core/tui/action-hint.js";
-import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../core/tui-footer.js";
+import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
 import { findLatestBranchCustomEntryData, getSessionBranchEntries, isInteractiveTuiMode } from "./branch-state.js";
 
 export const SESSION_REFS_ENTRY_TYPE = "tea-session-refs";

@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import {
@@ -26,7 +26,7 @@ import {
   resolveRewindRepoRoot,
   restoreRewindSnapshot,
 } from "../../core/tui/rewind/snapshot-store.js";
-import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { isEffectiveSessionReadonly, isSessionPlanReadonlyActive } from "../plan/plan-state.js";
 import { getSessionBranchEntries, isInteractiveTuiMode } from "../session/branch-state.js";
 
@@ -287,7 +287,7 @@ async function executeCodeRestore(params: {
       : `Restored ${restored.changedFiles} file(s), removed ${restored.removedFiles} file(s). Run /rewind to undo.`;
   params.ctx.ui.notify(summary, "info");
   if (restored.skippedProtected.length > 0) {
-    const safeSkipped = restored.skippedProtected.map((p) => sanitizeAskUserText(p)).filter(Boolean);
+    const safeSkipped = restored.skippedProtected.map((p) => sanitizeTerminalInlineText(p)).filter(Boolean);
     params.ctx.ui.notify(`Skipped protected path(s): ${safeSkipped.join(", ")}`, "warning");
   }
 }

@@ -5,7 +5,7 @@ import { resolvePositiveTerminalRows } from "../../../core/tui/action-hint.js";
 import { type SnakeDirection, SnakeGameEngine } from "../../../core/tui/snake/engine.js";
 import { computeSnakeBoardSize, renderSnakePanel } from "../../../core/tui/snake/panel-render.js";
 import { readSnakeBestScore, saveSnakeBestScore } from "../../../core/tui/snake/store.js";
-import type { FooterThemeAdapter } from "../../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../../session/branch-state.js";
 
 interface SnakeTuiLike {

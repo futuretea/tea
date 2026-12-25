@@ -9,7 +9,7 @@ import {
   renderPanelDivider,
   resolveAdaptivePanelViewport,
 } from "./action-hint.js";
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "./tui-primitives.js";
 import type { GroupedModelPickerState, ModelPickerRow, ModelPickerTab } from "./model-picker-state.js";
 
 const MAX_PICKER_ROWS = 12;

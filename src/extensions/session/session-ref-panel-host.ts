@@ -17,7 +17,7 @@ import {
   isPointerHoverOrPress,
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
-import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "./branch-state.js";
 
 export interface SessionRefPanelTui {

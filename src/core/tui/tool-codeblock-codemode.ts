@@ -1,5 +1,5 @@
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
-import { measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
+import { measureVisibleWidth, truncateAnsiToWidth } from "./tui-primitives.js";
 import { wrapPlainLineToWidth } from "./turn-telemetry.js";
 
 const CODEMODE_SCRIPT_HEADER_RE = /^Script (?:completed|failed)\nWall time [\d.]+ seconds\nOutput:\n$/;

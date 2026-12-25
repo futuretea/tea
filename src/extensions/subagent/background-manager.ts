@@ -17,7 +17,7 @@ import {
 import type { ActiveSubagentWidgetEntry } from "../../core/subagent-render.js";
 import { renderSubagentResultLines } from "../../core/subagent-render.js";
 import { makeToggleableLinesComponent } from "../../core/tui/action-hint.js";
-import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { type SessionModelRuntimeCache, recordSubagentUsage } from "../../core/subagent/usage-bridge.js";
 import { readSessionPlanState } from "../plan/plan-state.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";

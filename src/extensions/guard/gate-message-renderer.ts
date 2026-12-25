@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
 import { formatExpandCue, makeToggleableLinesComponent } from "../../core/tui/action-hint.js";
-import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../core/tui-footer.js";
+import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
 
 function extractContentText(content: unknown): string {
   if (typeof content === "string") return content;

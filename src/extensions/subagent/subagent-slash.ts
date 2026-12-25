@@ -16,7 +16,7 @@ import {
   formatSubagentDuration,
   formatSubagentStatusMeta,
 } from "../../core/subagent/subagent-render-helpers.js";
-import { formatCompactTokens } from "../../core/tui-footer.js";
+import { formatCompactTokens } from "../../core/tui/tui-primitives.js";
 
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 import {

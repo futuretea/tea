@@ -1,7 +1,6 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { type ExtensionContext, parseSkillBlock } from "@earendil-works/pi-coding-agent";
-import { TURN_HEADER_ENTRY_TYPE } from "../prompt-editor-ext.js";
-import { getSessionBranchEntries } from "../session/branch-state.js";
+import { TURN_HEADER_ENTRY_TYPE, getSessionBranchEntries } from "../session/branch-state.js";
 import {
   SKILL_INVOCATION_MESSAGE_TYPE,
   extractSkillMentionNames,

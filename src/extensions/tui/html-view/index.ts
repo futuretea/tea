@@ -14,7 +14,7 @@ import {
   formatHtmlViewModelResult,
   normalizeHtmlViewRequest,
 } from "../../../core/tui/html-view/schema.js";
-import type { FooterThemeAdapter } from "../../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../../session/branch-state.js";
 import { type HtmlPanelCloseFn, type HtmlViewHostDeps, openHtmlViewInlinePanel } from "./panel-host.js";
 

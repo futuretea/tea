@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, renderFakeCursor, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { type RouteDefinitionConfig, isVirtualModelLike } from "../../core/config/routing/config.js";
@@ -394,7 +394,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       // record non-abort failures for `/suggestions status` inspection.
       if (!controller.signal.aborted && gen === this.gen) {
         const rawErr = err instanceof Error ? err.message : String(err);
-        this.lastModelError = sanitizeAskUserText(redactHighConfidenceSecrets(rawErr).text);
+        this.lastModelError = sanitizeTerminalInlineText(redactHighConfidenceSecrets(rawErr).text);
       }
     } finally {
       clearTimeout(timeoutTimer);

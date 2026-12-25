@@ -1,5 +1,5 @@
 import { CURSOR_MARKER } from "@earendil-works/pi-tui";
-import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import type { BtwExchange, BtwStreamEvent, BtwThreadMode } from "../../core/btw/side-session.js";
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
 import { alignRowWithDroppableHint } from "../../core/tui/row-layout.js";
@@ -12,8 +12,8 @@ import {
   formatActionHintItems,
   isLeftClick,
 } from "../../core/tui/action-hint.js";
-import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
-import { wrapPlainLineToWidth as wrapPlainLine } from "../prompt-editor-ext.js";
+import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
+import { formatTurnTimingLines, wrapPlainLineToWidth as wrapPlainLine } from "../../core/tui/turn-telemetry.js";
 import {
   ToolTimelineGroupTracker,
   countDiffLineStats,
@@ -22,7 +22,6 @@ import {
   formatEpochToolLines,
 } from "../tool-timeline-group.js";
 import { formatGhostPlaceholderLine } from "../tui/prompt-suggestion-controller.js";
-import { formatTurnTimingLines } from "../working-status-ext.js";
 import {
   type BtwBlock,
   type BtwOverlayTheme,
@@ -457,7 +456,7 @@ export class TeaBtwOverlay {
       candidates[candidates.length - 1]!;
     const actionPlain = `${plainOf(chosen)}${scrollTag} `;
     const actionStyled = `${formatActionHintItems(chosen, this.theme)}${scrollTag ? this.theme.fg("dim", scrollTag) : ""} `;
-    const meta = sanitizeAskUserText(this.cb.getMetaLabel());
+    const meta = sanitizeTerminalInlineText(this.cb.getMetaLabel());
     const showMeta = meta && measureVisibleWidth(meta) + 2 + measureVisibleWidth(actionPlain) <= budget;
     const left = showMeta ? `${title}  ${this.theme.fg("dim", meta)}` : title;
     const leftW = measureVisibleWidth(left);

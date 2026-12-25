@@ -9,7 +9,7 @@ import {
 } from "../../core/config/plan-store.js";
 import { makeCachedLinesComponent } from "../../core/tui/action-hint.js";
 import { renderPlanSubmitCallLines, renderPlanSubmitResultLines } from "../../core/tui/plan-panel.js";
-import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 import { openPlanReviewPanel, promptPlanRevisionFeedback, runPlanExportFlow } from "./plan-panel-host.js";
 import {

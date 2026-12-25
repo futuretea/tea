@@ -1,0 +1,4 @@
+rule: "graph/forbid/no-cross-ext-working-status-import"
+fail_expect:
+  - file: "src/extensions/btw/bad-status.ts"
+    line: 1

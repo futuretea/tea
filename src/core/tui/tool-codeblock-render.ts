@@ -1,6 +1,6 @@
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
-import { measureVisibleWidth, stripAnsi, truncateAnsiToWidth } from "../tui-footer.js";
+import { measureVisibleWidth, stripAnsi, truncateAnsiToWidth } from "./tui-primitives.js";
 import { renderCodemodeCallsSectionLines, stripCodemodeHeaderParts } from "./tool-codeblock-codemode.js";
 import { renderUserBannerLines, wrapPlainLineToWidth } from "./turn-telemetry.js";
 

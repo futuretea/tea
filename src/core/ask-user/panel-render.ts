@@ -6,7 +6,7 @@ import {
   renderPanelBottomRule,
   renderPanelDivider,
 } from "../tui/action-hint.js";
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui/tui-primitives.js";
 import {
   formatAnswerSummaryText,
   formatOptionDisplayLabel,

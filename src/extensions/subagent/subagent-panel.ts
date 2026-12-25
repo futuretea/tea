@@ -16,7 +16,7 @@ import {
   type TuiMouseResultLike,
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
-import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 import type { BackgroundSubagentManager } from "./background-manager.js";
 import type { ForegroundSubagentTracker } from "./foreground-tracker.js";

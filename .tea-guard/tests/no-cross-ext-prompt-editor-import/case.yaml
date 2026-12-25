@@ -1,0 +1,6 @@
+rule: "graph/forbid/no-cross-ext-prompt-editor-import"
+fail_expect:
+  - file: "src/extensions/btw/bad-prompt.ts"
+    line: 1
+  - file: "src/extensions/workflow/bad-comp.ts"
+    line: 1

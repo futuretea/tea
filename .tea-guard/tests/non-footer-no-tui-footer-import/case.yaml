@@ -1,0 +1,4 @@
+rule: "graph/forbid/non-footer-no-tui-footer-import"
+fail_expect:
+  - file: "src/extensions/btw/bad-footer.ts"
+    line: 1

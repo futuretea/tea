@@ -20,7 +20,7 @@ import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../..
 import { redactHighConfidenceSecrets } from "../../../core/guardrails.js";
 import { makeToggleableLinesComponent } from "../../../core/tui/action-hint.js";
 import { truncateAnsiToWidth } from "../../../core/tui/turn-telemetry.js";
-import { type FooterThemeAdapter, measureVisibleWidth } from "../../../core/tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth } from "../../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../../session/branch-state.js";
 import {
   loadModelGroupsSafe,

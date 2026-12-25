@@ -11,7 +11,7 @@ import {
   formatCompactTokens,
   measureVisibleWidth,
   truncateAnsiToWidth,
-} from "../tui-footer.js";
+} from "../tui/tui-primitives.js";
 import { sanitizeSubagentDisplayText, sumSubagentUsageTokens } from "./activity-log.js";
 import {
   type SubagentRenderOptions,

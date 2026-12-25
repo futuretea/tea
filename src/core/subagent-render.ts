@@ -34,7 +34,7 @@ import {
   makeCachedLinesComponent,
   makeLinesComponent,
 } from "./tui/action-hint.js";
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "./tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "./tui/tui-primitives.js";
 
 // Compatibility facade re-exports preserving the public src/index.ts contract.
 // Non-subagent internal modules must import shared primitives from core/tui/{action-hint,row-layout}.ts.

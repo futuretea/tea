@@ -7,7 +7,7 @@ import {
   formatCompactTokens,
   measureVisibleWidth,
   truncateAnsiToWidth,
-} from "../tui-footer.js";
+} from "../tui/tui-primitives.js";
 import {
   type SubagentStepRecord,
   type SubagentUsageTotals,

@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type ActionHintItem, type ActionHintTheme, formatActionHintItems } from "../../core/tui/action-hint.js";
-import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
+import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 import { extractSkillMentionNames } from "../session/skill-invocation.js";
 

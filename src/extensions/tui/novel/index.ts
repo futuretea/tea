@@ -25,7 +25,7 @@ import {
   resolveUserNovelPath,
   saveNovelProgress,
 } from "../../../core/tui/novel/store.js";
-import type { FooterThemeAdapter } from "../../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../../session/branch-state.js";
 
 interface NovelTuiLike {

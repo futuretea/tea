@@ -8,7 +8,7 @@ import {
   renderPanelDivider,
   resolvePositiveTerminalRows,
 } from "./action-hint.js";
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "./tui-primitives.js";
 
 export type PlanPanelMode = "review" | "view";
 export type PlanPanelSizeMode = "expanded" | "compact";

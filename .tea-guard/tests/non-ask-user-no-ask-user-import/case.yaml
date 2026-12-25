@@ -1,0 +1,4 @@
+rule: "graph/forbid/non-ask-user-no-ask-user-import"
+fail_expect:
+  - file: "src/extensions/btw/bad-ask.ts"
+    line: 1

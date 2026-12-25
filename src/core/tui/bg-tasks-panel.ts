@@ -5,7 +5,7 @@ import {
   type FooterThemeColor,
   measureVisibleWidth,
   truncateAnsiToWidth,
-} from "../tui-footer.js";
+} from "./tui-primitives.js";
 import {
   type ActionHintItem,
   computeBoundedListWindow,

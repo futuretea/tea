@@ -20,7 +20,7 @@ import {
   PlanReviewPanelState,
   renderPlanReviewPanel,
 } from "../../core/tui/plan-panel.js";
-import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
 
 export interface PlanPanelTui {

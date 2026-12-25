@@ -11,10 +11,10 @@ import {
   type AutocompleteProvider,
   type AutocompleteSuggestions,
 } from "@earendil-works/pi-tui";
-import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { formatExpandCue, makeToggleableLinesComponent } from "../../core/tui/action-hint.js";
 import { renderSkillCardLines } from "../../core/tui/tool-codeblock-render.js";
-import { truncateAnsiToWidth } from "../../core/tui-footer.js";
+import { truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "./branch-state.js";
 
 export const SKILL_INVOCATION_MESSAGE_TYPE = "tea-skill-invocation";
@@ -369,7 +369,7 @@ export function formatSkillBulletLines(
   const pad = " ".repeat(padX);
   const names = normalizeSkillNames(skillNames);
   const label = names.length > 1 ? "Skills" : "Skill";
-  const nameLabel = sanitizeAskUserText(names.join(", ") || "skill") || "skill";
+  const nameLabel = sanitizeTerminalInlineText(names.join(", ") || "skill") || "skill";
   const dot = theme.fg("success", "●");
   const title = theme.fg("toolTitle", label);
   const namePart = theme.fg("dim", `(${nameLabel})`);

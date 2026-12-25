@@ -11,7 +11,7 @@ import {
 } from "../../core/guardrails.js";
 import { findProtectedPathHitForFile, formatProtectedPathBlockReason } from "../../core/protected-paths.js";
 import { makeCachedLinesComponent } from "../../core/tui/action-hint.js";
-import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import {
   type BgProcessManager,
   type BgTaskEvent,

@@ -4,9 +4,9 @@ import type { BtwThreadMode } from "../../core/btw/side-session.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
 import { alignRowWithDroppableHint } from "../../core/tui/row-layout.js";
 import { renderDockHairline } from "../../core/tui/action-hint.js";
-import { measureVisibleWidth } from "../../core/tui-footer.js";
-import { formatTurnHeaderLines } from "../prompt-editor-ext.js";
-import type { TeaTurnTimingData } from "../working-status-ext.js";
+import { measureVisibleWidth } from "../../core/tui/tui-primitives.js";
+import { renderUserBannerLines } from "../../core/tui/tool-codeblock-render.js";
+import type { TeaTurnTimingData } from "../../core/tui/turn-telemetry.js";
 
 const BRACKETED_PASTE_START = "\x1b[200~";
 const BRACKETED_PASTE_END = "\x1b[201~";
@@ -190,7 +190,7 @@ export function renderUserLines(
   _showDivider: boolean,
   startedAt?: number,
 ): string[] {
-  const lines = formatTurnHeaderLines(text.replace(/\t/g, "    "), width, theme, startedAt);
+  const lines = renderUserBannerLines(text.replace(/\t/g, "    "), width, theme, startedAt, { showLeadSpacer: true });
   return lines.slice(1);
 }
 

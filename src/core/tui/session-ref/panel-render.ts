@@ -9,7 +9,7 @@ import {
   renderPanelDivider,
   resolveAdaptivePanelViewport,
 } from "../action-hint.js";
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-primitives.js";
 import type { SessionRefPanelSnapshot, SessionRefPanelState, SessionRefPanelTab } from "./panel-state.js";
 import type { SessionListItem } from "./service.js";
 

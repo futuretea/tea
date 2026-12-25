@@ -196,6 +196,43 @@ graph:
         - "src/core/subagent-render.ts"
       why: "src/core/subagent/** owns internal subagent modules and must not import back from root compatibility facades."
       hint: "Import ./activity-log.js, ./run-history.js, ./parallel-render.js, or ../guard/redacted-preview.js directly."
+    - name: non-footer-no-tui-footer-import
+      from: ["src/**"]
+      except_from:
+        - "src/index.ts"
+        - "src/extensions/tui-footer-ext.ts"
+      to:
+        - "src/core/tui-footer.ts"
+      why: "src/core/tui-footer.ts is the footer renderer and root public compatibility facade; shared TUI theme/width/token primitives live in src/core/tui/tui-primitives.ts."
+      hint: "Import FooterThemeAdapter, FooterThemeColor, measureVisibleWidth, stripAnsi, truncateAnsiToWidth, or formatCompactTokens from src/core/tui/tui-primitives.ts."
+    - name: non-ask-user-no-ask-user-import
+      from: ["src/**"]
+      except_from:
+        - "src/core/ask-user/**"
+        - "src/extensions/tui/ask-user-ext.ts"
+      to:
+        - "src/core/ask-user/**"
+      why: "src/core/ask-user/** is internal to the ask_user panel; generic inline terminal text sanitization lives in src/core/guard/terminal-sanitize.ts."
+      hint: "Import sanitizeTerminalInlineText from src/core/guard/terminal-sanitize.ts instead of sanitizeAskUserText."
+    - name: no-cross-ext-prompt-editor-import
+      from: ["src/**"]
+      except_from:
+        - "src/extensions/index.ts"
+        - "src/extensions/compact-tools-ext.ts"
+        - "src/extensions/prompt-editor-ext.ts"
+      to:
+        - "src/extensions/prompt-editor-ext.ts"
+        - "src/extensions/prompt-editor-component.ts"
+      why: "Other extensions must not import prompt-editor extension internals for shared helpers or entry constants."
+      hint: "Use src/core/tui/turn-telemetry.ts, src/core/tui/tool-codeblock-render.ts, or src/extensions/session/branch-state.ts instead."
+    - name: no-cross-ext-working-status-import
+      from: ["src/**"]
+      except_from:
+        - "src/extensions/index.ts"
+      to:
+        - "src/extensions/working-status-ext.ts"
+      why: "Other extensions must not import working-status-ext.ts for turn timing types or formatting helpers."
+      hint: "Import TeaTurnTimingData, formatTurnDuration, or formatTurnTimingLines directly from src/core/tui/turn-telemetry.ts."
   layer_stacks:
     - name: tea-layers
       scope: "src/**"

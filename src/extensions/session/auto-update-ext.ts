@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { resolveEffectiveConfig, resolveTeaHome } from "../../core/config-layers.js";
 import {
   type TeaInstallKind,
@@ -20,7 +20,7 @@ const AUTO_UPDATE_USAGE = "Usage: /autoupdate [on | off | status | check]";
 function safeNotify(ctx: ExtensionContext | undefined, msg: string, level: "info" | "warning" | "error" = "info"): boolean {
   if (!ctx) return false;
   try {
-    const safeMsg = sanitizeAskUserText(redactHighConfidenceSecrets(msg).text);
+    const safeMsg = sanitizeTerminalInlineText(redactHighConfidenceSecrets(msg).text);
     ctx.ui?.notify?.(safeMsg, level);
     return true;
   } catch (err) {

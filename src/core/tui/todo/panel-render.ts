@@ -3,7 +3,7 @@ import {
   type FooterThemeAdapter,
   measureVisibleWidth,
   truncateAnsiToWidth,
-} from "../../tui-footer.js";
+} from "../tui-primitives.js";
 import {
   type ActionHintItem,
   computeBoundedListWindow,

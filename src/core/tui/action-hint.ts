@@ -1,6 +1,6 @@
 import { matchesKey } from "@earendil-works/pi-tui";
 import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
-import { measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
+import { measureVisibleWidth, truncateAnsiToWidth } from "./tui-primitives.js";
 
 export interface ActionHintTheme {
   fg(color: string, text: string): string;

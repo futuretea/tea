@@ -38,7 +38,7 @@ import {
   renderHtmlViewPanel,
 } from "../../../core/tui/html-view/panel-render.js";
 import type { HtmlViewPanelOutcome, NormalizedHtmlViewRequest } from "../../../core/tui/html-view/schema.js";
-import type { FooterThemeAdapter } from "../../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../../session/branch-state.js";
 
 const RESIZE_DEBOUNCE_MS = 60;

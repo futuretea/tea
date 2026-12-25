@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { resolveLocalConfigPath, resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { persistPromptSuggestionConfig } from "../../core/config/prompt-suggestion-config.js";
@@ -163,7 +163,7 @@ function formatSuggestionStatus(
       ? `current session model (${ctx.model.provider}/${ctx.model.id})`
       : "current session model";
   if (cfg.enabled && lastModelError) {
-    const safeError = sanitizeAskUserText(redactHighConfidenceSecrets(lastModelError).text);
+    const safeError = sanitizeTerminalInlineText(redactHighConfidenceSecrets(lastModelError).text);
     return {
       level: "warning",
       message: `Next-message suggestions: on · model: ${modelLabel} · skipped: ${safeError}`,
@@ -192,7 +192,7 @@ async function handleSuggestionsModelCommand(
   if (MODEL_RESET_KEYWORDS.has(rest.toLowerCase())) {
     const saved = await persistPromptSuggestionConfig(localPath, "local", { model: null });
     if (!saved.ok) {
-      ctx.ui.notify(`Failed to reset suggestion model: ${sanitizeAskUserText(saved.error)}`, "error");
+      ctx.ui.notify(`Failed to reset suggestion model: ${sanitizeTerminalInlineText(saved.error)}`, "error");
       return;
     }
     controller.clearLastModelError();
@@ -205,14 +205,14 @@ async function handleSuggestionsModelCommand(
     registry: ctx.modelRegistry,
   });
   if (!resolved.ok) {
-    const safeErr = sanitizeAskUserText(redactHighConfidenceSecrets(resolved.error).text);
+    const safeErr = sanitizeTerminalInlineText(redactHighConfidenceSecrets(resolved.error).text);
     ctx.ui.notify(`Cannot set suggestion model: ${safeErr}`, "error");
     return;
   }
   const canonicalRef = `${resolved.model.provider}/${resolved.model.id}`;
   const saved = await persistPromptSuggestionConfig(localPath, "local", { model: canonicalRef });
   if (!saved.ok) {
-    ctx.ui.notify(`Failed to save suggestion model: ${sanitizeAskUserText(saved.error)}`, "error");
+    ctx.ui.notify(`Failed to save suggestion model: ${sanitizeTerminalInlineText(saved.error)}`, "error");
     return;
   }
   controller.clearLastModelError();
@@ -266,7 +266,7 @@ export function registerSuggestionsCommand(
       const enabled = action === "on";
       const saved = await persistPromptSuggestionConfig(localPath, "local", { enabled });
       if (!saved.ok) {
-        ctx.ui.notify(`Failed to save suggestion setting: ${sanitizeAskUserText(saved.error)}`, "error");
+        ctx.ui.notify(`Failed to save suggestion setting: ${sanitizeTerminalInlineText(saved.error)}`, "error");
         return;
       }
       if (!enabled) controller.cancelAndClear();

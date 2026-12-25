@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import {
   type SyncTemplateModel,
@@ -66,7 +66,7 @@ interface SyncableProviderGroup {
 }
 
 function sanitizeSyncText(text: string): string {
-  return sanitizeAskUserText(redactHighConfidenceSecrets(text).text);
+  return sanitizeTerminalInlineText(redactHighConfidenceSecrets(text).text);
 }
 
 function notify(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error" = "info"): boolean {
@@ -172,8 +172,8 @@ function formatHostHint(baseUrl: string): string {
 }
 
 function formatCandidateOption(model: SyncedModelDefinition): string {
-  const safeId = sanitizeAskUserText(model.id);
-  const safeName = sanitizeAskUserText(model.name);
+  const safeId = sanitizeTerminalInlineText(model.id);
+  const safeName = sanitizeTerminalInlineText(model.name);
   const details = [
     safeName !== safeId ? safeName : undefined,
     formatContextShort(model.contextWindow),

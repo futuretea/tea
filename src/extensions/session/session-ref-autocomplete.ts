@@ -2,7 +2,7 @@ import { basename } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions } from "@earendil-works/pi-tui";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
-import { truncateAnsiToWidth } from "../../core/tui-footer.js";
+import { truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
 import {
   computeUniqueSessionRefPrefixes,
   extractSessionRefAutocompletePrefix,

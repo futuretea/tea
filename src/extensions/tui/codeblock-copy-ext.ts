@@ -27,7 +27,7 @@ import {
   renderCodeBlockCopyBar,
   renderCodeBlockPicker,
 } from "../../core/tui/code-copy/panel.js";
-import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { getSessionBranchEntries, isInteractiveTuiMode } from "../session/branch-state.js";
 
 const COPY_FLASH_MS = 2000;

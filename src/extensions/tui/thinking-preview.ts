@@ -1,5 +1,5 @@
-import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
-import { formatTurnDuration } from "../working-status-ext.js";
+import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
+import { formatTurnDuration } from "../../core/tui/turn-telemetry.js";
 
 export const HIDDEN_THINKING_LABEL = "▸ Thought (click or Ctrl+T to expand)";
 

@@ -2,7 +2,7 @@ import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { SubagentEffort } from "../../config-schema.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../guard/terminal-sanitize.js";
 import { formatExpandCue } from "../../tui/action-hint.js";
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../tui/tui-primitives.js";
 import type { AdvisorContextTelemetry } from "./engine.js";
 
 export interface AdvisorCardDetails {

@@ -63,6 +63,7 @@ export function isInteractiveTuiMode(ctx: ExtensionContext): boolean {
 
 const SESSION_READONLY_ENTRY_TYPES = ["tea-readonly-mode", "tea-plan-mode"] as const;
 const FOOTER_MODE_ENTRY_TYPE = "tea-footer-mode";
+export const TURN_HEADER_ENTRY_TYPE = "tea-turn-header";
 
 /**
  * Reads the active branch's session read-only toggle (`tea-readonly-mode` / legacy `tea-plan-mode`).

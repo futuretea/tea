@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { type BtwSideSession, type BtwThreadMode, createBtwSideSession, formatBtwHandoffThread } from "../../core/btw/side-session.js";
 import { resolveTeaHome } from "../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
@@ -23,7 +23,7 @@ const BTW_DOCK_WIDGET_KEY = "tea-btw-dock";
 
 function formatBtwErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
-  return sanitizeAskUserText(redactHighConfidenceSecrets(raw).text);
+  return sanitizeTerminalInlineText(redactHighConfidenceSecrets(raw).text);
 }
 
 interface UiWithDrawer {

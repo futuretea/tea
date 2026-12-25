@@ -3,7 +3,7 @@ import { resolveTeaHome } from "../../../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import { verifyProjectTrust } from "../../../core/trust-ledger.js";
-import type { FooterThemeAdapter } from "../../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../../core/tui/tui-primitives.js";
 import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,

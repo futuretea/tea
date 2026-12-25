@@ -1,6 +1,6 @@
 import { matchesKey } from "@earendil-works/pi-tui";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-primitives.js";
 import {
   type ActionHintItem,
   type MouseHitBox,

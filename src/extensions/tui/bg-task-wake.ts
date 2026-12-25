@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { BgProcessManager, BgTaskEvent, BgTaskRecord } from "../../core/tui/bg-process-manager.js";
 import { formatBgTaskSummaryLine, renderBgResultLines } from "../../core/tui/bg-tasks-panel.js";
 import { makeToggleableLinesComponent } from "../../core/tui/action-hint.js";
-import type { FooterThemeAdapter } from "../../core/tui-footer.js";
+import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 
 export const BG_TASK_WAKE_MESSAGE_TYPE = "tea-bg-task-exit";
 

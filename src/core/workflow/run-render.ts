@@ -1,5 +1,5 @@
 import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui/tui-primitives.js";
 import type { WorkflowNodeSnapshot, WorkflowRunSnapshot } from "./run-snapshot.js";
 
 const MAX_FOOTER_WORKFLOW_ID_CHARS = 18;

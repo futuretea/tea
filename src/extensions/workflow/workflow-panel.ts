@@ -12,7 +12,7 @@ import {
   renderPanelDivider,
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
+import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
 import type { DiscoveredWorkflow } from "../../core/workflow/catalog.js";
 import {
   type WorkflowCatalogRow,
