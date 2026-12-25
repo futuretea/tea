@@ -1,0 +1,4 @@
+rule: "graph/forbid/config-schema-leaf-only"
+fail_expect:
+  - file: "src/core/config-schema.ts"
+    line: 1

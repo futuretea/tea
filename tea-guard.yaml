@@ -233,6 +233,20 @@ graph:
         - "src/extensions/working-status-ext.ts"
       why: "Other extensions must not import working-status-ext.ts for turn timing types or formatting helpers."
       hint: "Import TeaTurnTimingData, formatTurnDuration, or formatTurnTimingLines directly from src/core/tui/turn-telemetry.ts."
+    - name: config-schema-leaf-only
+      from: ["src/core/config-schema.ts"]
+      to: ["src/**"]
+      why: "src/core/config-schema.ts is the shared type/constant leaf imported across all layers and must stay zero-internal-import."
+      hint: "Keep src/core/config-schema.ts self-contained with zero imports from src/**."
+    - name: config-submodules-no-core-hub-imports
+      from: ["src/core/config/**"]
+      except_from:
+        - "src/core/config/config-cache.ts"
+      to:
+        - "src/core/config-layers.ts"
+        - "src/core/agent-cards.ts"
+      why: "src/core/config/** submodules are composed by src/core/config-layers.ts and must not import back into core hub orchestrators."
+      hint: "Depend on leaf modules such as src/core/config-schema.ts, src/core/fs-atomic.ts, or sibling modules under src/core/config/**."
   layer_stacks:
     - name: tea-layers
       scope: "src/**"

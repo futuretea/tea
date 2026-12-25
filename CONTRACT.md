@@ -26,6 +26,8 @@ flowchart TD
 - `src/core/**` MUST NOT import from `src/cli/**` or `src/extensions/**`.
 - `src/cli/**` and `src/extensions/**` MAY import from `src/core/**` and same-layer modules, and MUST NOT import from each other.
 - Zero file-level import cycles across `src/**` (`tea-guard` `no_cycles: file`).
+- `src/core/config-schema.ts` MUST stay a zero-internal-import leaf (`tea-guard` `config-schema-leaf-only`).
+- `src/core/config/**` submodules (outside `src/core/config/config-cache.ts`) MUST NOT import `src/core/config-layers.ts` or `src/core/agent-cards.ts` (`tea-guard` `config-submodules-no-core-hub-imports`, generalizing `routing-no-core-hub-imports`).
 - `src/core/config/routing/**` MUST NOT import `src/core/config-layers.ts` or `src/core/agent-cards.ts` (`tea-guard` `routing-no-core-hub-imports`).
 - `src/core/guard/terminal-sanitize.ts` MUST stay a zero-internal-import leaf (`tea-guard` `terminal-sanitize-leaf-only`).
 - `src/core/tui/**` MUST NOT import back from `src/core/ask-user/**` or `src/core/subagent/**` (`tea-guard` `tui-no-domain-back-imports`).
@@ -44,7 +46,7 @@ System-level primitives (#1, #6, #8) are specified directly below; domain-heavy 
 | Primitive | Primary Entry | Detailed Contract | Enforcement |
 | --- | --- | --- | --- |
 | 1. Atomic FS & Lock | `src/core/fs-atomic.ts` | [§1 below](#1-atomic-fs--lock) | `tea-guard` (`fs-atomic-lock`, `fs-atomic-write`) + tests |
-| 2. 4-Layer Config & Sanitization | `src/core/config-layers.ts`, `src/core/config/**`, `src/core/subagent/config-store.ts` | [src/core/config/CONTRACT.md](src/core/config/CONTRACT.md#1-4-layer-config--sanitization) | `tea-guard` (`legacy-pi-dir-isolation`, `no-shell-true`, `fs-atomic-write`) + tests + review |
+| 2. 4-Layer Config & Sanitization | `src/core/config-layers.ts`, `src/core/config/**`, `src/core/subagent/config-store.ts` | [src/core/config/CONTRACT.md](src/core/config/CONTRACT.md#1-4-layer-config--sanitization) | `tea-guard` (`legacy-pi-dir-isolation`, `no-shell-true`, `fs-atomic-write`, `config-schema-leaf-only`, `config-submodules-no-core-hub-imports`) + tests + review |
 | 3. Project Trust Store | `src/core/trust-ledger.ts` | [src/core/guard/CONTRACT.md](src/core/guard/CONTRACT.md#1-project-trust-store) | Unit & integration tests + review |
 | 4. Runtime Guardrails & Shell Parser | `src/core/guardrails.ts`, `src/core/protected-paths.ts`, `src/core/guard/**`, `src/core/workflow/run-guard.ts` | [src/core/guard/CONTRACT.md](src/core/guard/CONTRACT.md#2-runtime-guardrails-shell-seatbelt--terminal-sanitization) | `tea-guard` (`terminal-bidi-sanitize`, `terminal-sanitize-leaf-only`) + tests + review |
 | 5. External Gate Engine & Bypass Audit | `src/core/gate-engine.ts`, `src/core/guard/{subprocess-env,output-truncation}.ts` | [src/core/guard/CONTRACT.md](src/core/guard/CONTRACT.md#3-external-gate-engine--bypass-audit) | `tea-guard` (`no-shell-true`) + tests + review |
@@ -57,7 +59,7 @@ System-level primitives (#1, #6, #8) are specified directly below; domain-heavy 
 | 12. Prompt Suggestions & Guarded `/btw` Console | `src/core/suggestion/{prompt-suggestion,suggestion-context}.ts`, `src/core/btw/{side-session,main-sync}.ts`, `src/extensions/btw/**` | [subagent/CONTRACT.md](src/core/subagent/CONTRACT.md#2-guarded-btw-side-session-isolation) & [tui/CONTRACT.md](src/extensions/tui/CONTRACT.md#3-prompt-suggestions--docked-btw-console) | `tea-guard` (`isolated-agent-session`, `no-floating-overlay`) + tests + review |
 | 13. Native Two-Tier Smart Model Routing | `src/core/config/routing/{config,engine,stats}.ts`, `src/extensions/router/{index,commands}.ts` | [src/core/config/CONTRACT.md](src/core/config/CONTRACT.md#2-native-two-tier-smart-model-routing) | `tea-guard` (`virtual-model-registration`, `routing-no-core-hub-imports`) + tests + review |
 | 14. Native Web Search & Fetch (`web_search`, `web_fetch`) | `src/core/config/web/{config,auth,providers,tools}.ts`, `src/extensions/web-tools-ext.ts` | [src/core/config/CONTRACT.md](src/core/config/CONTRACT.md#3-native-web-search--fetch) | `tea-guard` (`fs-atomic-write`, `terminal-bidi-sanitize`) + tests + review |
-| 15. Native Model Advisor | `src/core/config/advisor/{config,context,engine,render}.ts`, `src/extensions/router/advisor/{index,commands,state}.ts` | [src/core/config/CONTRACT.md](src/core/config/CONTRACT.md#4-native-model-advisor) | `tea-guard` (`isolated-agent-session`, `no-before-agent-start-system-prompt`, `fs-atomic-write`) + tests + review |
+| 15. Native Model Advisor | `src/core/config/advisor/{config,context,transcript,engine,render}.ts`, `src/extensions/router/advisor/{index,commands,manual-ask,state}.ts` | [src/core/config/CONTRACT.md](src/core/config/CONTRACT.md#4-native-model-advisor) | `tea-guard` (`isolated-agent-session`, `no-before-agent-start-system-prompt`, `fs-atomic-write`, `config-submodules-no-core-hub-imports`) + tests + review |
 | 16. Cross-Session Reference & Derived Index | `src/core/tui/session-ref/**`, `src/extensions/session/session-ref-*.ts` | [src/core/tui/session-ref/CONTRACT.md](src/core/tui/session-ref/CONTRACT.md#1-source-agnostic-session-references-derived-index--on-demand-inspection) | `tea-guard` (`fs-atomic-write`, `no-floating-overlay`, `no-force-system-prompt`, `no-before-agent-start-system-prompt`) + tests + review |
 
 ### 1. Atomic FS & Lock

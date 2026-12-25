@@ -1,0 +1,6 @@
+rule: "graph/forbid/config-submodules-no-core-hub-imports"
+fail_expect:
+  - file: "src/core/config/advisor/bad-hub.ts"
+    line: 1
+  - file: "src/core/config/web/bad-cards.ts"
+    line: 1
