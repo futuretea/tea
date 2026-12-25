@@ -89,6 +89,7 @@ export interface CreateBtwSideSessionOptions {
   readonly thinkingLevel?: string;
   readonly extraReadonlyTools?: ReadonlyArray<ToolDefinition<any, any, any>>;
   readonly parentSessionId?: string;
+  readonly toolOutputClearing?: boolean;
   readonly mainEntries?: ReadonlyArray<unknown>;
   readonly mainLeafId?: string | null;
   readonly readMainSession?: () => BtwMainSessionSnapshot;
@@ -528,7 +529,7 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
         };
   const modeNote = resolveBtwModeNote(options.mode, tools);
   const readMainSnapshot = createMainSnapshotReader(options);
-  const syncTracker = new BtwMainSyncTracker(options.mode !== "tangent");
+  const syncTracker = new BtwMainSyncTracker(options.mode !== "tangent", options.toolOutputClearing ?? true);
   const seeded = syncTracker.seedSession(options.cwd, readMainSnapshot());
   const hasParentSystemPrefix = seeded.parentSystemMessageCount > 0;
   const run = createInitialBtwRunState();

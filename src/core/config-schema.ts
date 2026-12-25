@@ -76,6 +76,11 @@ export interface AutoUpdateConfig {
   enabled: boolean;
 }
 
+export interface CompactionCacheConfig {
+  toolOutputClearing: boolean;
+  antiThrash: boolean;
+}
+
 export type ToolDisplayMode = "compact" | "expanded";
 export type ThinkingDisplayMode = "collapsed" | "expanded";
 
@@ -195,6 +200,7 @@ export interface TeaEffectiveConfig {
   display: DisplayConfig;
   promptSuggestion: PromptSuggestionConfig;
   autoUpdate: AutoUpdateConfig;
+  compactionCache: CompactionCacheConfig;
   models: ModelsConfig;
   routing: RoutingConfig;
   web: WebConfig;

@@ -19,6 +19,7 @@ import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
 import { registerAdvisorExtension } from "./router/advisor/index.js";
 import { registerRouterExtension } from "./router/index.js";
 import { registerInteractionBridgeExtension } from "./session/interaction-bridge.js";
+import { registerCompactionCacheExtension } from "./session/compaction-cache-ext.js";
 import { registerSessionRefExtension } from "./session/session-ref-ext.js";
 import { registerAutoUpdateExtension } from "./session/auto-update-ext.js";
 import { registerStartupHeaderExtension } from "./startup-header-ext.js";
@@ -31,6 +32,7 @@ import { registerWorkingStatusExtension } from "./working-status-ext.js";
 
 export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   registerMountsExtension(pi, env);
+  registerCompactionCacheExtension(pi, env);
   const interactionBridge = registerInteractionBridgeExtension(pi);
   registerRouterExtension(pi, env);
   const { canSuggestAdvisor } = registerAdvisorExtension(pi, env);

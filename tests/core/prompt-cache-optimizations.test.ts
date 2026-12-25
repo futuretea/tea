@@ -343,6 +343,138 @@ describe("prompt-cache optimizations", () => {
     expect(captured[3]?.options?.sessionId).toBeTruthy();
     expect(captured[3]?.options?.sessionId).not.toBe("main-session-cache-1");
     expect(captured[3]?.options?.disableContinuation).toBeUndefined();
+
+    // Seeded /btw applies active branch tea-compaction-cache-watermark so prefix stays byte-aligned with main session
+    const watermarkEntries = [
+      ...mainEntries,
+      {
+        type: "message",
+        id: "m3",
+        parentId: "m2",
+        timestamp: "2026-01-01T00:00:03.000Z",
+        message: {
+          role: "assistant",
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          content: [{ type: "toolCall", id: "tc-old", name: "bash", arguments: { command: "echo hi" } }],
+          stopReason: "toolUse",
+          usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          timestamp: 1003,
+        },
+      },
+      {
+        type: "message",
+        id: "m4",
+        parentId: "m3",
+        timestamp: "2026-01-01T00:00:04.000Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "tc-old",
+          toolName: "bash",
+          content: [{ type: "text", text: "Z".repeat(2_000) }],
+          isError: false,
+          timestamp: 1004,
+        },
+      },
+      {
+        type: "custom",
+        id: "c1",
+        parentId: "m4",
+        timestamp: "2026-01-01T00:00:05.000Z",
+        customType: "tea-compaction-cache-watermark",
+        data: { watermarkToolCallId: "tc-old", clearedCount: 1, savedTokens: 8_500 },
+      },
+    ];
+    const aligned = await createBtwSideSession({
+      cwd: dir,
+      agentDir: dir,
+      mode: "readonly",
+      guardrails: { readonly: false, gitWriteAuth: true, secretDrop: true, protectedPaths: [] },
+      readonlyModeEnabled: false,
+      model,
+      modelRuntime: runtime,
+      streamFn,
+      parentSessionId: "main-session-cache-1",
+      mainEntries: watermarkEntries,
+      mainLeafId: "c1",
+    });
+    cleanups.push(() => aligned.dispose());
+    expect(await aligned.ask("Check cleared prefix")).toBe("Side answer.");
+    expect(captured).toHaveLength(5);
+    const alignedSerialized = JSON.stringify(captured[4]!.messages);
+    expect(alignedSerialized).toContain("[Output cleared at compaction to save context: 2000 chars from bash (tc-old).");
+    expect(alignedSerialized).not.toContain("Z".repeat(2_000));
+
+    // When toolOutputClearing is disabled, /btw preserves raw tool output verbatim
+    const rawBtw = await createBtwSideSession({
+      cwd: dir,
+      agentDir: dir,
+      mode: "readonly",
+      guardrails: { readonly: false, gitWriteAuth: true, secretDrop: true, protectedPaths: [] },
+      readonlyModeEnabled: false,
+      model,
+      modelRuntime: runtime,
+      streamFn,
+      parentSessionId: "main-session-cache-1",
+      toolOutputClearing: false,
+      mainEntries: watermarkEntries,
+      mainLeafId: "c1",
+    });
+    cleanups.push(() => rawBtw.dispose());
+    expect(await rawBtw.ask("Check raw prefix")).toBe("Side answer.");
+    expect(captured).toHaveLength(6);
+    expect(JSON.stringify(captured[5]!.messages)).toContain("Z".repeat(2_000));
+
+    // Inactive sibling branch watermark must NEVER leak onto or shadow the active branch when seeding /btw
+    const branchedEntries = [
+      ...watermarkEntries,
+      {
+        type: "custom",
+        id: "sibling-wm",
+        parentId: "m4",
+        timestamp: "2026-01-01T00:00:06.000Z",
+        customType: "tea-compaction-cache-watermark",
+        data: { watermarkToolCallId: "tc-sibling-only", clearedCount: 1, savedTokens: 8_500 },
+      },
+    ];
+    // Leaf is m4 (before both c1 and sibling-wm): neither watermark is on the active branch -> raw output stays intact!
+    const preWatermarkBranch = await createBtwSideSession({
+      cwd: dir,
+      agentDir: dir,
+      mode: "readonly",
+      guardrails: { readonly: false, gitWriteAuth: true, secretDrop: true, protectedPaths: [] },
+      readonlyModeEnabled: false,
+      model,
+      modelRuntime: runtime,
+      streamFn,
+      parentSessionId: "main-session-cache-1",
+      mainEntries: branchedEntries,
+      mainLeafId: "m4",
+    });
+    cleanups.push(() => preWatermarkBranch.dispose());
+    expect(await preWatermarkBranch.ask("Check branch isolation")).toBe("Side answer.");
+    expect(captured).toHaveLength(7);
+    expect(JSON.stringify(captured[6]!.messages)).toContain("Z".repeat(2_000));
+
+    // Leaf is c1 (active branch has c1 = tc-old, even though sibling-wm appears later in the flat tree array!)
+    const activeBranchWithLaterSibling = await createBtwSideSession({
+      cwd: dir,
+      agentDir: dir,
+      mode: "readonly",
+      guardrails: { readonly: false, gitWriteAuth: true, secretDrop: true, protectedPaths: [] },
+      readonlyModeEnabled: false,
+      model,
+      modelRuntime: runtime,
+      streamFn,
+      parentSessionId: "main-session-cache-1",
+      mainEntries: branchedEntries,
+      mainLeafId: "c1",
+    });
+    cleanups.push(() => activeBranchWithLaterSibling.dispose());
+    expect(await activeBranchWithLaterSibling.ask("Check non-shadowed active branch")).toBe("Side answer.");
+    expect(captured).toHaveLength(8);
+    expect(JSON.stringify(captured[7]!.messages)).toContain("[Output cleared at compaction to save context: 2000 chars from bash (tc-old).");
   });
 
   it("sorts mounted skill files deterministically and freezes tea_agents mid-window with tail update messages", async () => {

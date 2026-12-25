@@ -7,6 +7,7 @@ import {
   type SkillTierRule, type SourceLayer, type SyncPiSettingsResult, type TeaEffectiveConfig,
 } from "./config-schema.js";
 import { mergeAutoUpdateConfig } from "./config/auto-update.js";
+import { createDefaultCompactionCacheConfig, mergeCompactionCacheConfig } from "./config/compaction/config.js";
 import { applyBundledPacks, mergeBundledExtensions } from "./config/bundled-packs.js";
 import { applyUserAgentsMount } from "./config/user-agents.js";
 import { mergeDisplayLayer } from "./config/display-config.js";
@@ -321,6 +322,7 @@ function mergeGlobalLayer(
   mergeDisplayLayer(effective.display, raw, thinkingSyncState);
   mergePromptSuggestionConfig(effective.promptSuggestion, raw.promptSuggestion);
   mergeAutoUpdateConfig(effective.autoUpdate, raw.autoUpdate);
+  mergeCompactionCacheConfig(effective.compactionCache, raw.compactionCache, warnings, layer);
   mergeModelsConfig(effective.models, raw.models);
   mergeRoutingConfig(effective.routing, raw.routing, layer, warnings, errors);
   mergeWebConfig(effective.web, raw.web, layer, warnings, errors);
@@ -453,6 +455,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     display: { tools: "compact", thinking: "collapsed" },
     promptSuggestion: { enabled: true },
     autoUpdate: { enabled: true },
+    compactionCache: createDefaultCompactionCacheConfig(),
     models: { groups: [] },
     routing: createEmptyRoutingConfig(),
     web: createDefaultWebConfig(),

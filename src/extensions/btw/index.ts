@@ -219,6 +219,7 @@ function createSideSessionPromise(
   };
   const initialPolicy = readLivePolicy();
   const liveCtx = ctrl.activeCtx ?? ctx;
+  const initialCompactionCache = resolveEffectiveConfigCached(teaHome, liveCtx.cwd, env).effective.compactionCache;
   const readMainSession = () => readBtwMainSessionSnapshot(ctrl.activeCtx ?? ctx, ctrl.mainActivity);
   const parentSessionId =
     typeof liveCtx.sessionManager?.getSessionId === "function" ? liveCtx.sessionManager.getSessionId() : undefined;
@@ -238,6 +239,7 @@ function createSideSessionPromise(
     thinkingLevel: target.thinkingLevel,
     extraReadonlyTools: target.extraReadonlyTools,
     parentSessionId,
+    toolOutputClearing: initialCompactionCache.toolOutputClearing,
     readMainSession,
     onEvent: (ev) => handleBtwStreamEvent(ctrl, ctx, gen, ev),
     onUsage: (record) => {

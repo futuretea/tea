@@ -3,6 +3,10 @@ import {
   SessionManager,
   buildSessionProjection,
 } from "@earendil-works/pi-coding-agent";
+import {
+  applyMonotonicToolOutputClearing,
+  readLatestCompactionWatermarkForBranch,
+} from "../config/compaction/tool-output-clearing.js";
 import { truncateHeadTail } from "../guard/output-truncation.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../guard/secret-redact.js";
@@ -357,22 +361,46 @@ function projectMainSessionSafely(snapshot: BtwMainSessionSnapshot | undefined):
   }
 }
 
+function collectSafeSeedMessages(
+  projected: readonly ProjectedSessionEntry[],
+  safeCount: number,
+  seenEntryIds: Set<string>,
+): { rawMessages: unknown[]; parentSystemMessageCount: number; startsWithSystem: boolean } {
+  let parentSystemMessageCount = 0;
+  let firstRole: unknown = undefined;
+  const rawMessages: unknown[] = [];
+
+  for (let i = 0; i < safeCount; i += 1) {
+    const entry = projected[i]!;
+    const entryId = (entry.sourceEntry as { id?: unknown }).id;
+    if (typeof entryId === "string" && entryId.length > 0) seenEntryIds.add(entryId);
+    for (const msg of entry.messages) {
+      const role = (msg as { role?: unknown }).role;
+      if (firstRole === undefined) firstRole = role;
+      if (role === "system") parentSystemMessageCount += 1;
+      rawMessages.push(msg);
+    }
+  }
+  return { rawMessages, parentSystemMessageCount, startsWithSystem: firstRole === "system" };
+}
+
 export class BtwMainSyncTracker {
   private readonly enabled: boolean;
+  private readonly toolOutputClearing: boolean;
   private readonly seenEntryIds = new Set<string>();
   private lastRawLeafId: string | null | undefined = undefined;
   private lastRawEntryCount = -1;
   private lastReportedBusy = false;
 
-  constructor(enabled: boolean) {
+  constructor(enabled: boolean, toolOutputClearing = true) {
     this.enabled = enabled;
+    this.toolOutputClearing = toolOutputClearing;
   }
 
   seedSession(cwd: string, snapshot?: BtwMainSessionSnapshot): SeededBtwSession {
     const sm = SessionManager.inMemory(cwd);
-    if (!this.enabled) {
-      return { sessionManager: sm, parentSystemMessageCount: 0 };
-    }
+    if (!this.enabled) return { sessionManager: sm, parentSystemMessageCount: 0 };
+
     const projected = projectMainSessionSafely(snapshot);
     if (projected.length === 0) {
       this.lastRawLeafId = snapshot?.leafId ?? null;
@@ -381,19 +409,17 @@ export class BtwMainSyncTracker {
     }
 
     const safeCount = countSafeSeedEntries(projected);
-    let parentSystemMessageCount = 0;
-    let firstRole: unknown = undefined;
-
-    for (let i = 0; i < safeCount; i += 1) {
-      const entry = projected[i]!;
-      const entryId = (entry.sourceEntry as { id?: unknown }).id;
-      if (typeof entryId === "string" && entryId.length > 0) this.seenEntryIds.add(entryId);
-      for (const msg of entry.messages) {
-        const role = (msg as { role?: unknown }).role;
-        if (firstRole === undefined) firstRole = role;
-        if (role === "system") parentSystemMessageCount += 1;
-        sm.appendMessage(msg as never);
-      }
+    const { rawMessages, parentSystemMessageCount, startsWithSystem } = collectSafeSeedMessages(
+      projected,
+      safeCount,
+      this.seenEntryIds,
+    );
+    const watermark =
+      this.toolOutputClearing && snapshot
+        ? readLatestCompactionWatermarkForBranch(snapshot.entries, snapshot.leafId)
+        : undefined;
+    for (const msg of applyMonotonicToolOutputClearing(rawMessages, watermark).messages) {
+      sm.appendMessage(msg as never);
     }
 
     // Only freeze fast-path leaf tracking when every projected entry was seeded cleanly.
@@ -404,7 +430,7 @@ export class BtwMainSyncTracker {
 
     return {
       sessionManager: sm,
-      parentSystemMessageCount: firstRole === "system" ? parentSystemMessageCount : 0,
+      parentSystemMessageCount: startsWithSystem ? parentSystemMessageCount : 0,
     };
   }
 

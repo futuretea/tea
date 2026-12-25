@@ -27,7 +27,7 @@ Merge priority (lowest → highest):
 
 Layer 4 (`.tea/config.json`) security sanitization:
 - **Allowed top-level keys**: `gates`, `protectedPaths` ONLY.
-- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `models`, `routing`, `advisor`, `web`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
+- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `compactionCache`, `models`, `routing`, `advisor`, `web`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
 - **Strictly monotonic**: Layer 4 cannot disable or weaken gates or `protectedPaths` defined in Layers 1–3.
 - **Trust gate**: Any new or command-modified gate in Layer 4 is marked `requiresTrust: true` and blocked until the repo path is approved in `<TEA_HOME>/trust.json` via `tea trust approve [path]`.
 
@@ -132,6 +132,22 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 
 - `enabled` (default `true`, Layer 2–3 only): performs a read-only npm check (`@futuretea/tea`) asynchronously on interactive TUI startup (throttled to 24h on success / 1h retry on error via `<TEA_HOME>/update-state.json`) and notifies you when a newer stable version is available (never overwrites running installations in the background).
 - Upgrade explicitly with `tea update` (`--check` / `--force`), toggle in-session via `/autoupdate [on|off|status|check]` (persists to Layer 3 `tea.local.json`), or disable via `TEA_NO_AUTO_UPDATE=1` (also skipped under `CI` and `VITEST`).
+
+### `compactionCache`
+
+Controls compaction-boundary prompt-cache optimizations (Layers 2–3 only; both default `true`):
+
+```json
+{
+  "compactionCache": {
+    "toolOutputClearing": true,
+    "antiThrash": true
+  }
+}
+```
+
+- `toolOutputClearing` (default `true`): on `session_compact` boundaries only (never mid-window), persists a monotonic `tea-compaction-cache-watermark` entry that replaces older kept text-only `toolResult` blocks (`>= 600` chars) with deterministic one-line placeholders when doing so saves `>= 8,000` estimated tokens while keeping the newest 3 tool outputs and up to `min(40k, 25% * contextWindow)` tokens verbatim.
+- `antiThrash` (default `true`): pauses repeated `threshold` auto-compactions when post-compaction usage fails to drop below trigger (`verify -> suspended`), re-arming after net growth (`min(50k, 10% * contextWindow)`, capped at 95% window), model tokenizer-family switch, or genuine convergence. Never blocks manual `/compact` or real `"overflow"` recovery.
 
 ### `models`
 
