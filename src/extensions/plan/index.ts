@@ -7,7 +7,7 @@ import {
   readManagedPlanFile,
   resolveManagedPlanFilePath,
 } from "../../core/config/plan-store.js";
-import { makeCachedLinesComponent } from "../../core/subagent-render.js";
+import { makeCachedLinesComponent } from "../../core/tui/action-hint.js";
 import { renderPlanSubmitCallLines, renderPlanSubmitResultLines } from "../../core/tui/plan-panel.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";

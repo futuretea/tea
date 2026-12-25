@@ -1,12 +1,5 @@
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import {
-  type SubagentStepRecord,
-  type SubagentUsageTotals,
-  clipRedactedPreview,
-  sanitizeRedactedMultilineText,
-  sanitizeSubagentDisplayText,
-  sumSubagentUsageTokens,
-} from "../subagent-activity.js";
+import { clipRedactedPreview, sanitizeRedactedMultilineText } from "../guard/redacted-preview.js";
 import { alignRow, alignRowWithDroppableHint, formatDurationMs as formatSubagentDuration } from "../tui/row-layout.js";
 import {
   type FooterThemeAdapter,
@@ -15,10 +8,89 @@ import {
   measureVisibleWidth,
   truncateAnsiToWidth,
 } from "../tui-footer.js";
+import {
+  type SubagentStepRecord,
+  type SubagentUsageTotals,
+  sanitizeSubagentDisplayText,
+  sumSubagentUsageTokens,
+} from "./activity-log.js";
 
 export { alignRow, alignRowWithDroppableHint, formatSubagentDuration };
 
+export interface SubagentRenderOptions {
+  expanded: boolean;
+  isPartial: boolean;
+  now?: () => number;
+  padX?: number;
+  runningFilled?: boolean;
+  expandHint?: string;
+}
+
+export interface ToolResultLike {
+  content: ReadonlyArray<{ type: string; text?: string }>;
+  details?: unknown;
+  isError?: boolean;
+}
+
 const EXPANDED_MAX_BODY_LINES = 80;
+
+export function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null;
+}
+
+export function firstTextContent(result: ToolResultLike): string {
+  const hit = result.content.find((p) => p.type === "text" && typeof p.text === "string" && p.text.trim());
+  return hit?.text?.trim() ?? "";
+}
+
+export function formatBulletDot(state: "running" | "success" | "error", theme: FooterThemeAdapter, runningFilled = false): string {
+  if (state === "error") return theme.fg("error", "●");
+  if (state === "success") return theme.fg("success", "●");
+  return runningFilled ? theme.fg("warning", "●") : theme.fg("dim", "○");
+}
+
+export function formatParensSegment(raw: string, budget: number, theme: FooterThemeAdapter): string {
+  if (budget < 4 || !raw) return "";
+  const clipped = measureVisibleWidth(raw) <= budget ? raw : truncateAnsiToWidth(raw, budget, "...");
+  return ` ${theme.fg("dim", `(${clipped})`)}`;
+}
+
+export function renderFallbackBullet(result: ToolResultLike, width: number, padX: number, theme: FooterThemeAdapter): string[] {
+  const pad = " ".repeat(Math.max(0, padX));
+  const fallback = firstTextContent(result) || "(empty result)";
+  const dot = formatBulletDot(result.isError ? "error" : "success", theme);
+  const color: FooterThemeColor = result.isError ? "error" : "muted";
+  return [truncateAnsiToWidth(`${pad}${dot} ${theme.fg(color, clipRedactedPreview(fallback, 160))}`, width)];
+}
+
+export function isAbnormalSubagentStatus(status: string): boolean {
+  return status !== "completed" && status !== "done" && status !== "running" && status !== "queued";
+}
+
+export function combineSummaryAndError(summary: string, error: string | undefined): string {
+  if (summary && error) return `${summary}\n\nError: ${error}`;
+  if (error) return `Error: ${error}`;
+  return summary;
+}
+
+export function formatWrappedLeafLines(
+  text: string,
+  width: number,
+  color: FooterThemeColor,
+  theme: FooterThemeAdapter,
+  maxLines: number,
+  indent = "  ",
+): string[] {
+  const lead = `${indent}${theme.fg("dim", "⎿")} `;
+  const cont = `${indent}  `;
+  const bodyWidth = Math.max(8, width - indent.length - 2);
+  const wrapped = text ? wrapTextWithAnsi(text, bodyWidth) : [""];
+  const shown = wrapped.slice(0, maxLines);
+  if (wrapped.length > maxLines && shown.length > 0) {
+    shown[shown.length - 1] = truncateAnsiToWidth(`${shown[shown.length - 1] ?? ""}...`, bodyWidth);
+  }
+  return shown.map((line, idx) => truncateAnsiToWidth(`${idx === 0 ? lead : cont}${theme.fg(color, line)}`, width));
+}
 
 export function formatRelativeAge(timestampMs: number, nowMs: number = Date.now()): string {
   const deltaSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));

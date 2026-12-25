@@ -2,8 +2,7 @@ import type { ExtensionAPI, ExtensionContext, MessageUpdateEvent, ToolRenderers 
 import { resolveLocalConfigPath, resolveTeaHome, syncGlobalPiSettings } from "../core/config-layers.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { normalizeThinkingDisplayMode, normalizeToolDisplayMode, persistDisplayConfig } from "../core/config/display-config.js";
-import { makeCachedLinesComponent, makeLinesComponent } from "../core/subagent-render.js";
-import { isLeftClick, type TuiMouseEventLike } from "../core/tui/action-hint.js";
+import { isLeftClick, makeCachedLinesComponent, makeLinesComponent, type TuiMouseEventLike } from "../core/tui/action-hint.js";
 import { formatCodemodeCompactCallsLabel } from "../core/tui/tool-codeblock-codemode.js";
 import { DEFAULT_EXPANDED_PREVIEW_LINES, DEFAULT_FULL_EXPAND_MAX_LINES } from "../core/tui/tool-codeblock-render.js";
 import { registerTurnHeaders } from "./prompt-editor-ext.js";

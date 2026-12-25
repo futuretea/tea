@@ -3,11 +3,10 @@ import { resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type SubagentCapability } from "../../core/config-layers.js";
 import {
-  type SubagentRunHistoryEntry,
-  type SubagentRunHistoryStore,
   createEmptySubagentUsage,
   sanitizeSubagentDisplayText,
-} from "../../core/subagent-activity.js";
+} from "../../core/subagent/activity-log.js";
+import type { SubagentRunHistoryEntry, SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
 import {
   DEFAULT_SUBAGENT_MAX_TURNS,
   type SubagentActivityEvent,
@@ -18,20 +17,21 @@ import {
 } from "../../core/subagent-policy.js";
 import {
   type ActiveSubagentWidgetEntry,
-  type PlainRenderComponent,
-  type SubagentRenderOptions,
-  type ToolResultLike,
-  makeCachedLinesComponent,
-  makeLinesComponent,
   renderActiveSubagentsWidgetLines,
   renderParallelCallLines,
   renderParallelResultLines,
+} from "../../core/subagent/parallel-render.js";
+import type { SubagentRenderOptions, ToolResultLike } from "../../core/subagent/subagent-render-helpers.js";
+import {
   renderSubagentCallLines,
   renderSubagentResultLines,
 } from "../../core/subagent-render.js";
 import {
+  type PlainRenderComponent,
   type TuiMouseEventLike,
   isLeftClick,
+  makeCachedLinesComponent,
+  makeLinesComponent,
 } from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";

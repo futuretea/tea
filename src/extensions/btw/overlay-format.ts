@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { type KeyId, Markdown, type MarkdownTheme, matchesKey, stripTerminalSequences } from "@earendil-works/pi-tui";
 import type { BtwThreadMode } from "../../core/btw/side-session.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
-import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
+import { alignRowWithDroppableHint } from "../../core/tui/row-layout.js";
 import { renderDockHairline } from "../../core/tui/action-hint.js";
 import { measureVisibleWidth } from "../../core/tui-footer.js";
 import { formatTurnHeaderLines } from "../prompt-editor-ext.js";

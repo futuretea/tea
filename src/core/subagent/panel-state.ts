@@ -1,6 +1,7 @@
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { SubagentCapability, SubagentEffort } from "../config-schema.js";
-import type { SubagentRunHistoryEntry, SubagentStepRecord, SubagentUsageTotals } from "../subagent-activity.js";
+import type { SubagentStepRecord, SubagentUsageTotals } from "./activity-log.js";
+import type { SubagentRunHistoryEntry } from "./run-history.js";
 import {
   type MouseHitBox,
   type TuiMouseEventLike,

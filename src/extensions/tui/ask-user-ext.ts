@@ -15,13 +15,13 @@ import {
   type NormalizedAskUserRequest,
   normalizeAskUserRequest,
 } from "../../core/ask-user/schema.js";
-import { makeCachedLinesComponent } from "../../core/subagent-render.js";
 import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,
   findMouseHit,
   isLeftClick,
   isPointerHoverOrPress,
+  makeCachedLinesComponent,
 } from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";

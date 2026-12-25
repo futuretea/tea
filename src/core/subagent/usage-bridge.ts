@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { ModelRuntime, type UsageRecord } from "@earendil-works/pi-coding-agent";
-import type { SubagentUsageTotals } from "../subagent-activity.js";
+import type { SubagentUsageTotals } from "./activity-log.js";
 
 export interface UsageRecordInput {
   kind: string;

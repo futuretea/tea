@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
-import { makeCachedLinesComponent } from "../../../core/subagent-render.js";
+import { makeCachedLinesComponent } from "../../../core/tui/action-hint.js";
 import {
   renderHtmlViewCallLines,
   renderHtmlViewResultLines,

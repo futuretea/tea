@@ -1,4 +1,4 @@
-import { alignRowWithDroppableHint } from "../subagent-render.js";
+import { alignRowWithDroppableHint } from "../tui/row-layout.js";
 import { type ActionHintItem, type MouseHitBox, renderFittedActionHints } from "../tui/action-hint.js";
 import { sanitizeCardText } from "../tui/tool-codeblock-render.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui-footer.js";

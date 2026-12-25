@@ -2,7 +2,7 @@ import { CURSOR_MARKER } from "@earendil-works/pi-tui";
 import { sanitizeAskUserText } from "../../core/ask-user/schema.js";
 import type { BtwExchange, BtwStreamEvent, BtwThreadMode } from "../../core/btw/side-session.js";
 import { redactHighConfidenceSecrets } from "../../core/guardrails.js";
-import { alignRowWithDroppableHint } from "../../core/subagent-render.js";
+import { alignRowWithDroppableHint } from "../../core/tui/row-layout.js";
 import {
   type ActionHintItem,
   type MouseHitBox,

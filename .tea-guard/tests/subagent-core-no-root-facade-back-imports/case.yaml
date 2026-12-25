@@ -1,0 +1,6 @@
+rule: "graph/forbid/subagent-core-no-root-facade-back-imports"
+fail_expect:
+  - file: "src/core/subagent/bad-back.ts"
+    line: 1
+  - file: "src/core/subagent/bad-render-back.ts"
+    line: 1

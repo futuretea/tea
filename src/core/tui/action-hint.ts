@@ -132,6 +132,47 @@ export function findMouseHit<T>(
   return undefined;
 }
 
+export interface PlainRenderComponent {
+  render(width: number): string[];
+  invalidate(): void;
+  dispose?(): void;
+}
+
+export function makeLinesComponent(renderFn: (width: number) => string[]): PlainRenderComponent {
+  return {
+    invalidate() {},
+    render(width: number): string[] {
+      return renderFn(width);
+    },
+  };
+}
+
+export function makeCachedLinesComponent(
+  renderFn: (width: number) => string[],
+  getKey?: () => string | number,
+  onInvalidate?: () => void,
+): PlainRenderComponent {
+  let cachedWidth = -1;
+  let cachedKey: string | number | undefined;
+  let cachedLines: string[] | null = null;
+  return {
+    invalidate() {
+      cachedLines = null;
+      onInvalidate?.();
+    },
+    render(width: number): string[] {
+      const key = getKey ? getKey() : undefined;
+      if (cachedLines !== null && cachedWidth === width && cachedKey === key) {
+        return cachedLines;
+      }
+      cachedWidth = width;
+      cachedKey = key;
+      cachedLines = renderFn(width);
+      return cachedLines;
+    },
+  };
+}
+
 export interface ToggleableLinesComponentOptions {
   readonly canToggle?: boolean;
   readonly getCacheKey?: (expanded: boolean) => unknown;

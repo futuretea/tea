@@ -170,6 +170,32 @@ graph:
       to: ["src/core/ask-user/**", "src/core/subagent/**"]
       why: "src/core/tui/** provides shared TUI primitives consumed by ask-user and subagent and must not depend back on them."
       hint: "Use shared helpers in src/core/tui/row-layout.ts or src/core/guard/terminal-sanitize.ts instead."
+    - name: non-subagent-no-subagent-render-or-activity
+      from: ["src/**"]
+      except_from:
+        - "src/index.ts"
+        - "src/core/agent-cards.ts"
+        - "src/core/subagent-*.ts"
+        - "src/core/subagent/**"
+        - "src/extensions/subagent/**"
+      to:
+        - "src/core/subagent-render.ts"
+        - "src/core/subagent-activity.ts"
+        - "src/core/subagent/activity-log.ts"
+        - "src/core/subagent/run-history.ts"
+        - "src/core/subagent/parallel-render.ts"
+        - "src/core/subagent/panel-render.ts"
+        - "src/core/subagent/panel-state.ts"
+        - "src/core/subagent/subagent-render-helpers.ts"
+      why: "Subagent rendering and activity modules are subagent-internal; shared TUI line components, row layout, and redacted preview helpers live in src/core/tui/ and src/core/guard/redacted-preview.ts."
+      hint: "Import makeLinesComponent/makeCachedLinesComponent from src/core/tui/action-hint.ts, alignRowWithDroppableHint from src/core/tui/row-layout.ts, or clipRedactedPreview from src/core/guard/redacted-preview.ts."
+    - name: subagent-core-no-root-facade-back-imports
+      from: ["src/core/subagent/**"]
+      to:
+        - "src/core/subagent-activity.ts"
+        - "src/core/subagent-render.ts"
+      why: "src/core/subagent/** owns internal subagent modules and must not import back from root compatibility facades."
+      hint: "Import ./activity-log.js, ./run-history.js, ./parallel-render.js, or ../guard/redacted-preview.js directly."
   layer_stacks:
     - name: tea-layers
       scope: "src/**"

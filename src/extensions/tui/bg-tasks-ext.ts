@@ -10,7 +10,7 @@ import {
   isShellMutatingCommand,
 } from "../../core/guardrails.js";
 import { findProtectedPathHitForFile, formatProtectedPathBlockReason } from "../../core/protected-paths.js";
-import { makeCachedLinesComponent } from "../../core/subagent-render.js";
+import { makeCachedLinesComponent } from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui-footer.js";
 import {
   type BgProcessManager,

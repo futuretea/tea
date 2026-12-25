@@ -1,0 +1,8 @@
+rule: "graph/forbid/non-subagent-no-subagent-render-or-activity"
+fail_expect:
+  - file: "src/extensions/btw/bad-render.ts"
+    line: 1
+  - file: "src/extensions/tui/bad-activity.ts"
+    line: 1
+  - file: "src/extensions/workflow/bad-panel.ts"
+    line: 1

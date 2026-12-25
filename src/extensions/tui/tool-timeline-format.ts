@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
-import { clipRedactedPreview } from "../../core/subagent-activity.js";
+import { clipRedactedPreview } from "../../core/guard/redacted-preview.js";
 import { formatExpandCue } from "../../core/tui/action-hint.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui-footer.js";
 

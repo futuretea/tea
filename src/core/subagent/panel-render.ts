@@ -3,9 +3,8 @@ import {
   clipRedactedPreview,
   clipRedactedTailPreview,
   sanitizeRedactedMultilineText,
-  sanitizeSubagentDisplayText,
-  sumSubagentUsageTokens,
-} from "../subagent-activity.js";
+} from "../guard/redacted-preview.js";
+import { sanitizeSubagentDisplayText, sumSubagentUsageTokens } from "./activity-log.js";
 import {
   type ActionHintItem,
   type MouseHitBox,

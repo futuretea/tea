@@ -6,7 +6,7 @@ import { resolveMountedAgents } from "../core/agent-cards.js";
 import { sanitizeAskUserText } from "../core/ask-user/schema.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { resolveTeaHome } from "../core/config-layers.js";
-import { makeCachedLinesComponent } from "../core/subagent-render.js";
+import { makeCachedLinesComponent } from "../core/tui/action-hint.js";
 import { type FooterThemeAdapter, type FooterThemeColor, truncateAnsiToWidth } from "../core/tui-footer.js";
 
 const LETTER_TOP = ["▀█▀", "█▀▀", "▄▀█"] as const;

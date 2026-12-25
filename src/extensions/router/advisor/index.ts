@@ -11,7 +11,7 @@ import {
   renderAdvisorCallLines,
   renderAdvisorResultLines,
 } from "../../../core/config/advisor/render.js";
-import { makeCachedLinesComponent } from "../../../core/subagent-render.js";
+import { makeCachedLinesComponent } from "../../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../../core/tui-footer.js";
 import { registerAdvisorCommands } from "./commands.js";
 import {

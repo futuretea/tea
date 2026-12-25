@@ -1,8 +1,8 @@
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
-import { clipRedactedPreview } from "../core/subagent-activity.js";
-import { makeCachedLinesComponent } from "../core/subagent-render.js";
+import { clipRedactedPreview } from "../core/guard/redacted-preview.js";
+import { makeCachedLinesComponent } from "../core/tui/action-hint.js";
 import { PrefixStabilityMonitor } from "../core/tui/prefix-fingerprint.js";
 import {
   type TeaTurnTimingData,
