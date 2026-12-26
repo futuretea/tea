@@ -53,6 +53,7 @@ export interface DoctorReport {
     gitWriteAuth: boolean;
     secretDrop: boolean;
     protectedPathsCount: number;
+    prefixRulesCount: number;
   };
   gates: Array<{
     id: string;
@@ -161,7 +162,7 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
     `- Profile (TEA_HOME): ${sanitizeTerminalInlineText(report.profile.teaHome)} | settings=${report.profile.settingsExists ? "yes" : "no"} | auth=${report.profile.authConfigured ? "configured" : "missing"}`,
     `- Config sources: ${safeSources.length > 0 ? safeSources.join(", ") : "defaults only"}`,
     formatMountsLine(report.mounts),
-    `- Guardrails: readonly=${onOff(g.readonly)} | gitWriteAuth=${onOff(g.gitWriteAuth)} | secretDrop=${onOff(g.secretDrop)} | protectedPaths=${g.protectedPathsCount}`,
+    `- Guardrails: readonly=${onOff(g.readonly)} | gitWriteAuth=${onOff(g.gitWriteAuth)} | secretDrop=${onOff(g.secretDrop)} | protectedPaths=${g.protectedPathsCount}${g.prefixRulesCount > 0 ? ` | prefixRules=${g.prefixRulesCount}` : ""}`,
     formatWebDoctorLine(report.webCheck),
     `- Trust Ledger: ${report.trustLedger.corrupt ? "CORRUPT (fail-closed)" : `${report.trustLedger.entriesCount} approved entries`}`,
   ];

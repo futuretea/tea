@@ -72,15 +72,17 @@ Controls default collapse/expand behavior for tool calls and thinking blocks (La
   "display": {
     "tools": "compact",
     "thinking": "collapsed",
+    "narration": "auto",
     "maxToolLines": 8
   }
 }
 ```
 
 - `tools`: `"compact"` (default grouped single-line bullet timeline; `Ctrl+O` previews compact 8-line tech-blog code-block cards) or `"expanded"` (alias `"verbose"`: render code-block cards by default with a `maxToolLines`-visual-line preview, expanding up to `Math.max(40, maxToolLines * 5)` visual lines (`40` by default) on `Ctrl+O`/click; `[copy]` and `/tools copy` always copy 100% untruncated content).
-- `thinking`: `"collapsed"` (default; synced to `<TEA_HOME>/settings.json` `hideThinkingBlock: true`) or `"expanded"` (synced to `hideThinkingBlock: false`; expanded thinking renders as a continuous Markdown callout).
+- `thinking`: `"collapsed"` (default; synced to `<TEA_HOME>/settings.json` `hideThinkingBlock: true`) or `"expanded"` (synced to `hideThinkingBlock: false`; expanded thinking renders as a continuous Markdown callout). Even while `"collapsed"`, Tea's working-status bar surfaces live reasoning summary headings as the model thinks.
+- `narration`: `"auto"` (default: injects concise pre-tool progress narration instructions via `sections.tea_narration`—using OpenAI `commentary`/`final` channel guidance for OpenAI Responses/Codex models and all-OpenAI virtual routes, and brief grouped preamble guidance for other models), `"openai"` (injects commentary narration only for OpenAI Responses/Codex models), or `"off"` (disables built-in narration instructions).
 - `maxToolLines` (optional integer clamped to `3..200`, default `8`): visual-line preview cap per tool card output.
-- Persist interactively from any session via `/tools default <compact|expanded>` or `/tools default thinking <collapsed|expanded>`.
+- Persist interactively from any session via `/tools default <compact|expanded>`, `/tools default thinking <collapsed|expanded>`, or `/tools default narration <auto|openai|off>`.
 
 ### `bundledExtensions`
 
@@ -280,6 +282,22 @@ Controls native `web_search` and `web_fetch` tools backed by standalone REST API
     "runawayGuard": { "enabled": false, "threshold": 3 },
     "protectedPaths": [
       { "glob": "**/.state/v1/**/state.json", "reason": "Use controller CLI instead." }
+    ],
+    "prefixRules": [
+      {
+        "id": "no-force-push",
+        "pattern": ["git", "push", ["--force", "-f"]],
+        "decision": "deny",
+        "justification": "Never force-push; use --force-with-lease after explicit user approval.",
+        "match": ["git push --force origin main", "git -C repo push -f"],
+        "notMatch": ["git push origin main", "git status"]
+      },
+      {
+        "id": "confirm-docker-push",
+        "pattern": ["docker", "push"],
+        "decision": "prompt",
+        "justification": "Publishing container images affects shared registries."
+      }
     ]
   }
 }
@@ -301,6 +319,11 @@ Controls native `web_search` and `web_fetch` tools backed by standalone REST API
 - `staleWriteCheck` (default `"off"`, main session): `"off" | "warn" | "block"` — checks file was read and unchanged before `write`/`edit`.
 - `runawayGuard` (default disabled, main session): `boolean | { enabled: boolean, threshold?: number }` — injects a `<tea-runaway-hint>` on repeated identical calls or consecutive failures (`threshold` defaults to `3`, valid range `2`–`10`; values `< 2` are ignored and values `> 10` are clamped to `10`).
 - `protectedPaths`: array of `{ glob: string, reason?: string }` or shorthand glob strings (also allowed in Layer 4 `.tea/config.json`).
+- `prefixRules` (Layer 2–3 only; stripped in Layer 4 `.tea/config.json`): array of declarative shell command prefix rules `{ id?, pattern, decision: "prompt" | "deny", justification?, match?, notMatch? }`.
+  - `pattern`: non-empty positional token list where each slot is a string or string array of alternatives (e.g. `["git", ["push", "tag"]]`). First token matches basename case-insensitively (or exact normalized path if it contains `/`); matches across shell segments, wrappers (`sudo`, `env`, `timeout`), canonical `git` global flags (`git -C ...`), nested shells (`bash -c`, `eval`), and `find -exec` (fail-closed at nesting depth `> 3` or unsafe control chars).
+  - `decision`: `"deny"` (hard block with `terminate: true`, evaluated ahead of `gitWriteAuth` so `/git-allow` cannot bypass explicit denials) or `"prompt"` (requires interactive TUI or external bridge confirmation in main session; fails closed in subagents, `/btw`, `background_task`, and unclaimed non-TUI sessions). Strictest decision wins (`deny > prompt`); never weakens built-in hard guardrails.
+  - `justification`: optional rationale/alternative shown in confirmation prompts and block messages.
+  - `match` / `notMatch`: optional example strings or token arrays validated at config load time and reported as blocking errors by `tea doctor` if any example fails.
 
 ### `subagents`
 

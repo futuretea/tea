@@ -3,6 +3,7 @@ import {
   TEA_INTERACTION_CANCEL_EVENT,
   TEA_INTERACTION_REQUEST_EVENT,
   TEA_INTERACTION_RESPOND_EVENT,
+  type TeaConfirmCategory,
   type TeaConfirmExternalResponse,
   type TeaInteractionCancelPayload,
   type TeaInteractionCancelReason,
@@ -55,7 +56,7 @@ export interface TeaInteractionBridge {
     readonly runTui: (signal: AbortSignal) => Promise<TTui>;
   }): Promise<TeaInteractionRaceResult<TTui, TeaQuestionExternalResponse>>;
   requestConfirm<TTui>(params: {
-    readonly category: "git-write-auth";
+    readonly category: TeaConfirmCategory;
     readonly title: string;
     readonly message: string;
     readonly command?: string;

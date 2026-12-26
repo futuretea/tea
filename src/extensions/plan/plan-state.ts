@@ -165,8 +165,11 @@ function buildPlanningNoticeText(planPath: string): string {
     "[tea-plan] Plan mode is ACTIVE (project repository is strictly read-only until explicit user approval).",
     `- Write or revise the complete implementation plan ONLY at: ${planPath}`,
     "- Project file writes, mutating shell commands, and non-/tmp redirections are blocked (read-only commands and absolute literal /tmp/... redirections are allowed).",
-    "- Read relevant source files first; clarify blocking ambiguities or high-impact tradeoffs with ask_user instead of guessing.",
-    "- Keep the plan focused on a single deliverable slice (goals, non-goals, concrete file/module changes, risks/invariants, and final verification/review steps); simplify before submitting and omit speculative phases or unrequested promises.",
+    "- Separate two kinds of unknowns before asking:",
+    "  1. Discoverable facts (repo code, symbols, configs, existing contracts): explore with read-only tools first; never ask the user questions you can answer from the codebase.",
+    "  2. Preferences and tradeoffs (intent, scope, risk tolerance, UX choices): clarify early via ask_user with 2-4 distinct options and a recommended default instead of guessing.",
+    "- Make the plan decision-complete for a single deliverable slice (goals, non-goals, concrete file/module changes, risks/invariants, and final verification/review steps) so implementation leaves no design decisions open; omit speculative phases or unrequested promises.",
+    "- Plan mode governs read-only design alignment (do not confuse it with todo_write, which tracks execution progress after approval).",
     "- For non-trivial changes, you may delegate a read-only subagent to review the plan file before calling plan_submit({ summary }) alone for user review and approval.",
   ].join("\n");
 }

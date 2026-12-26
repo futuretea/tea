@@ -85,10 +85,12 @@ export interface CompactionCacheConfig {
 
 export type ToolDisplayMode = "compact" | "expanded";
 export type ThinkingDisplayMode = "collapsed" | "expanded";
+export type NarrationDisplayMode = "auto" | "openai" | "off";
 
 export interface DisplayConfig {
   tools: ToolDisplayMode;
   thinking: ThinkingDisplayMode;
+  narration?: NarrationDisplayMode;
   maxToolLines?: number;
 }
 
@@ -166,6 +168,19 @@ export interface ProtectedPathRule {
   sourceLayer: SourceLayer;
 }
 
+export type PrefixRuleDecision = "prompt" | "deny";
+export type PrefixPatternToken = string | string[];
+
+export interface CommandPrefixRule {
+  id?: string;
+  pattern: PrefixPatternToken[];
+  decision: PrefixRuleDecision;
+  justification?: string;
+  match?: Array<string | string[]>;
+  notMatch?: Array<string | string[]>;
+  sourceLayer: SourceLayer;
+}
+
 export type StaleWriteCheckMode = "off" | "warn" | "block";
 
 export interface RunawayGuardConfig {
@@ -197,6 +212,7 @@ export interface GuardrailsConfig {
   staleWriteCheck?: StaleWriteCheckMode;
   runawayGuard?: RunawayGuardConfig;
   protectedPaths?: ProtectedPathRule[];
+  prefixRules?: CommandPrefixRule[];
 }
 
 export interface GateConfig {

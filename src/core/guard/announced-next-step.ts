@@ -1,3 +1,5 @@
+import { classifyAssistantMessageText } from "./stream/message-phase.js";
+
 export const MAX_ANNOUNCED_CONTINUES = 2;
 export const ANNOUNCED_NEXT_STEP_MESSAGE_TYPE = "tea-announced-next-step-nudge";
 
@@ -40,26 +42,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function extractVisibleAssistantText(message: Record<string, unknown>): { text: string; hasToolCalls: boolean } {
-  const content = message.content;
-  if (typeof content === "string") return { text: content, hasToolCalls: false };
-  if (!Array.isArray(content)) return { text: "", hasToolCalls: false };
-  const parts: string[] = [];
-  let hasToolCalls = false;
-  for (const block of content) {
-    if (!isRecord(block)) continue;
-    if (block.type === "toolCall") {
-      hasToolCalls = true;
-    } else if (block.type === "text" && typeof block.text === "string") {
-      parts.push(block.text);
-    }
-  }
-  return { text: parts.join("\n"), hasToolCalls };
-}
-
 export function extractAssistantVisibleText(message: unknown): string {
   if (!isRecord(message) || message.role !== "assistant") return "";
-  return extractVisibleAssistantText(message).text;
+  return classifyAssistantMessageText(message).allText;
 }
 
 function extractLastSentence(text: string): string {
@@ -109,24 +94,34 @@ function matchesAnnouncementClause(sentence: string): boolean {
   return false;
 }
 
+function endsWithDirectQuestion(rawTrimmedEnd: string): { readonly isQuestion: boolean; readonly text: string } {
+  if (rawTrimmedEnd.endsWith("?") || rawTrimmedEnd.endsWith("？")) {
+    return { isQuestion: true, text: "" };
+  }
+  const text = rawTrimmedEnd.replace(/[\s*_`]+$/u, "");
+  return { isQuestion: !text || text.endsWith("?") || text.endsWith("？"), text };
+}
+
 /**
  * Returns true when an assistant message stopped (`stopReason === "stop"`) with zero tool
- * calls immediately after announcing its next action (CN/EN), excluding questions,
- * conditional offers/deferrals, completed narration, sign-offs, and code-block endings.
+ * calls after either emitting only OpenAI Responses `phase: "commentary"` text or ending
+ * by announcing its next action (CN/EN), excluding questions, explicit `phase: "final_answer"`
+ * replies, conditional offers/deferrals, completed narration, sign-offs, and code-block endings.
  */
 export function isAnnouncedNextStepStop(message: unknown): boolean {
   if (!isRecord(message) || message.role !== "assistant" || message.stopReason !== "stop") return false;
-  const { text: rawText, hasToolCalls } = extractVisibleAssistantText(message);
-  if (hasToolCalls || !rawText.trim() || endsWithCodeFence(rawText)) return false;
+  const classified = classifyAssistantMessageText(message);
+  const rawText = classified.allText;
+  if (classified.hasToolCalls || !rawText.trim() || endsWithCodeFence(rawText)) return false;
 
   const rawTrimmedEnd = rawText.trimEnd();
-  if (rawTrimmedEnd.endsWith("?") || rawTrimmedEnd.endsWith("？")) return false;
+  const { isQuestion, text } = endsWithDirectQuestion(rawTrimmedEnd);
+  if (isQuestion) return false;
 
-  const text = rawTrimmedEnd.replace(/[\s*_`]+$/u, "");
-  if (!text || text.endsWith("?") || text.endsWith("？")) return false;
+  if (classified.isCommentaryOnly) return true;
+  if (classified.hasExplicitFinalAnswer) return false;
 
   const sentence = extractLastSentence(text);
   if (isExcludedSentence(sentence)) return false;
-  if (isActionTrailingColon(rawTrimmedEnd, sentence)) return true;
-  return matchesAnnouncementClause(sentence);
+  return isActionTrailingColon(rawTrimmedEnd, sentence) || matchesAnnouncementClause(sentence);
 }

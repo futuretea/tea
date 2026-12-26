@@ -16,6 +16,7 @@ import { registerGuardGateExtension } from "./guard-gate-ext.js";
 import { registerToolCallHealExtension } from "./guard/tool-call-heal-ext.js";
 import { registerStreamResilienceExtension } from "./guard/stream-resilience-ext.js";
 import { registerMountsExtension } from "./mounts-ext.js";
+import { registerNarrationExtension } from "./narration-ext.js";
 import { registerPlanExtension } from "./plan/index.js";
 import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
 import { registerAdvisorExtension } from "./router/advisor/index.js";
@@ -39,6 +40,7 @@ import { registerWorkingStatusExtension } from "./working-status-ext.js";
 
 export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   registerMountsExtension(pi, env);
+  registerNarrationExtension(pi, env);
   const wireSnapshotReader = registerWireSnapshotHub(pi);
   registerCompactionCacheExtension(pi, env, wireSnapshotReader);
   const interactionBridge = registerInteractionBridgeExtension(pi);

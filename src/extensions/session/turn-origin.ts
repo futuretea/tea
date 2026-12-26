@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
+import { classifyAssistantMessageText } from "../../core/guard/stream/message-phase.js";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 
 export const TEA_TURN_ORIGIN_EVENT = "tea:turn-origin";
@@ -52,8 +53,10 @@ interface TurnOriginRuntimeState {
   queuedSteerOrigins: Array<TeaTurnOrigin | undefined>;
   queuedFollowUpOrigins: Array<TeaTurnOrigin | undefined>;
   awaitingInitialMessageStart: boolean;
+  turnBoundaryPassed: boolean;
   activeOrigin: TeaTurnOrigin | undefined;
-  lastAssistantText: string;
+  lastFinalAnswerText: string;
+  lastCommentaryText: string;
   hasAssistantReply: boolean;
   lastAssistantError: string | undefined;
   unsubOriginBus: (() => void) | null;
@@ -95,20 +98,6 @@ function extractCustomMessageOrigin(message: unknown): TeaTurnOrigin | undefined
   return normalizeTeaTurnOrigin((details as Record<string, unknown>).teaOrigin);
 }
 
-function extractAssistantTextParts(content: unknown): string {
-  if (typeof content === "string") return content.trim();
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
-  for (const part of content) {
-    if (!part || typeof part !== "object") continue;
-    const typed = part as { type?: unknown; text?: unknown };
-    if (typed.type === "text" && typeof typed.text === "string") {
-      parts.push(typed.text);
-    }
-  }
-  return parts.join("\n").trim();
-}
-
 function extractAssistantError(rec: { stopReason?: unknown; errorMessage?: unknown }): string | undefined {
   if (rec.stopReason !== "error") return undefined;
   const rawErr =
@@ -121,7 +110,8 @@ function extractAssistantError(rec: { stopReason?: unknown; errorMessage?: unkno
 }
 
 function extractAssistantSummary(message: unknown): {
-  readonly text?: string;
+  readonly finalText?: string;
+  readonly commentaryText?: string;
   readonly error?: string;
 } | null {
   if (!message || typeof message !== "object") return null;
@@ -132,10 +122,18 @@ function extractAssistantSummary(message: unknown): {
     errorMessage?: unknown;
   };
   if (rec.role !== "assistant") return null;
-  const rawText = extractAssistantTextParts(rec.content);
-  const text = rawText ? redactHighConfidenceSecrets(rawText).text : undefined;
+  const classified = classifyAssistantMessageText(rec);
+  const rawFinal = classified.finalAnswerText ?? (!classified.hasToolCalls ? classified.unphasedText : undefined);
+  const rawCommentary =
+    classified.commentaryText ?? (classified.hasToolCalls ? classified.unphasedText : undefined);
+  const finalText = rawFinal ? redactHighConfidenceSecrets(rawFinal).text : undefined;
+  const commentaryText = rawCommentary ? redactHighConfidenceSecrets(rawCommentary).text : undefined;
   const error = extractAssistantError(rec);
-  return { ...(text ? { text } : {}), ...(error ? { error } : {}) };
+  return {
+    ...(finalText ? { finalText } : {}),
+    ...(commentaryText ? { commentaryText } : {}),
+    ...(error ? { error } : {}),
+  };
 }
 
 function pruneExpiredPending(state: TurnOriginRuntimeState, now: () => number): void {
@@ -168,9 +166,11 @@ function consumeMatchingPendingOrigin(
 }
 
 function resetRunAccumulators(state: TurnOriginRuntimeState): void {
-  state.lastAssistantText = "";
+  state.lastFinalAnswerText = "";
+  state.lastCommentaryText = "";
   state.hasAssistantReply = false;
   state.lastAssistantError = undefined;
+  state.turnBoundaryPassed = false;
 }
 
 function resetAllOriginState(state: TurnOriginRuntimeState): void {
@@ -218,13 +218,20 @@ function handleOriginInput(
   }
 }
 
+const TURN_RESET_CUSTOM_TYPES = new Set([
+  "tea-gate-remediation",
+  "tea-announced-next-step-nudge",
+]);
+
 function handleOriginMessageStart(state: TurnOriginRuntimeState, message: unknown): void {
-  const role = (message as { role?: unknown } | undefined)?.role;
+  const rec = message as { role?: unknown; customType?: unknown } | undefined;
+  const role = rec?.role;
   if (state.awaitingInitialMessageStart && (role === "user" || role === "custom")) {
     state.awaitingInitialMessageStart = false;
     return;
   }
   if (role === "user") {
+    state.turnBoundaryPassed = true;
     if (state.queuedSteerOrigins.length > 0) {
       state.activeOrigin = state.queuedSteerOrigins.shift();
     } else if (state.queuedFollowUpOrigins.length > 0) {
@@ -236,15 +243,27 @@ function handleOriginMessageStart(state: TurnOriginRuntimeState, message: unknow
   }
   if (role === "custom") {
     const customOrigin = extractCustomMessageOrigin(message);
-    if (customOrigin) state.activeOrigin = customOrigin;
+    if (customOrigin) {
+      state.activeOrigin = customOrigin;
+      state.turnBoundaryPassed = true;
+    } else if (typeof rec?.customType === "string" && TURN_RESET_CUSTOM_TYPES.has(rec.customType)) {
+      state.turnBoundaryPassed = true;
+    }
   }
 }
 
 function handleOriginMessageEnd(state: TurnOriginRuntimeState, message: unknown): void {
   const summary = extractAssistantSummary(message);
   if (!summary) return;
-  if (summary.text !== undefined) {
-    state.lastAssistantText = summary.text;
+  if (state.turnBoundaryPassed) {
+    resetRunAccumulators(state);
+  }
+  if (summary.finalText !== undefined) {
+    state.lastFinalAnswerText = summary.finalText;
+    state.lastCommentaryText = "";
+    state.hasAssistantReply = true;
+  } else if (summary.commentaryText !== undefined) {
+    state.lastCommentaryText = summary.commentaryText;
     state.hasAssistantReply = true;
   }
   // Always overwrite so a successful retry clears a prior transient error.
@@ -256,10 +275,13 @@ function handleOriginAgentSettled(
   state: TurnOriginRuntimeState,
   aborted: boolean,
 ): void {
+  if (aborted && state.turnBoundaryPassed) {
+    resetRunAccumulators(state);
+  }
   const payload: TeaTurnSettledPayload = {
     ...(state.activeOrigin ? { origin: state.activeOrigin } : {}),
     aborted,
-    text: state.lastAssistantText,
+    text: state.lastFinalAnswerText || state.lastCommentaryText,
     hasAssistantReply: state.hasAssistantReply,
     ...(state.lastAssistantError ? { error: state.lastAssistantError } : {}),
   };
@@ -315,8 +337,10 @@ export function registerTurnOriginTracker(
     queuedSteerOrigins: [],
     queuedFollowUpOrigins: [],
     awaitingInitialMessageStart: false,
+    turnBoundaryPassed: false,
     activeOrigin: undefined,
-    lastAssistantText: "",
+    lastFinalAnswerText: "",
+    lastCommentaryText: "",
     hasAssistantReply: false,
     lastAssistantError: undefined,
     unsubOriginBus: null,

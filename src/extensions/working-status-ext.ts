@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import { clipRedactedPreview } from "../core/guard/redacted-preview.js";
+import { LiveReasoningHeadingTracker } from "../core/guard/stream/reasoning-heading.js";
 import { makeCachedLinesComponent } from "../core/tui/action-hint.js";
 import { PrefixStabilityMonitor } from "../core/tui/prefix-fingerprint.js";
 import {
@@ -46,12 +47,14 @@ export interface WorkingStatusSnapshot {
   readonly activeToolLabels: readonly string[];
   readonly elapsedMs: number;
   readonly includeInterruptHint?: boolean;
+  readonly reasoningHeading?: string;
 }
 
 interface WorkingControllerState {
   phase: WorkingPhase;
   readonly telemetry: TurnTelemetryTracker;
   readonly prefixMonitor: PrefixStabilityMonitor;
+  readonly reasoningHeading: LiveReasoningHeadingTracker;
   activeTools: Map<string, { readonly label: string; readonly parentId?: string }>;
   activeCtx: ExtensionContext | null;
   tickTimer: ReturnType<typeof setInterval> | null;
@@ -174,6 +177,8 @@ export function formatWorkingStatusMessage(snapshot: WorkingStatusSnapshot): str
     return `${latest}${extra}${elapsedSuffix}${stopCue}`;
   }
   if (snapshot.phase === "thinking") {
+    const heading = snapshot.reasoningHeading?.trim();
+    if (heading) return `${heading}${elapsedSuffix}${stopCue}`;
     const verb = THINKING_VERBS[Math.floor(elapsedSec / 5) % THINKING_VERBS.length] ?? "Thinking";
     return `${verb}${elapsedSuffix}${stopCue}`;
   }
@@ -210,6 +215,7 @@ function applyWorkingMessage(state: WorkingControllerState, ctx: ExtensionContex
     activeToolLabels: resolveVisibleWorkingLabels(state.activeTools),
     elapsedMs,
     includeInterruptHint: true,
+    ...(state.phase === "thinking" ? { reasoningHeading: state.reasoningHeading.getHeading() } : {}),
   });
   if (nextMessage === state.lastRendered) return;
   state.lastRendered = nextMessage;
@@ -227,6 +233,7 @@ function resetWorkingState(state: WorkingControllerState, ctx: ExtensionContext 
   stopWorkingTicker(state);
   state.phase = "idle";
   state.telemetry.reset();
+  state.reasoningHeading.reset();
   state.activeTools.clear();
   applyWorkingMessage(state, ctx, now);
   state.activeCtx = null;
@@ -350,13 +357,25 @@ function handleWorkingMessageUpdate(
   }
   if (state.phase === "idle" || state.activeTools.size > 0) return;
   state.activeCtx = ctx;
-  const evType = (assistantMessageEvent as { type?: unknown } | undefined)?.type;
-  if (evType === "thinking_delta" && state.phase !== "thinking") {
-    state.phase = "thinking";
-    applyWorkingMessage(state, ctx, now);
-  } else if (evType === "text_delta" && state.phase !== "responding") {
-    state.phase = "responding";
-    applyWorkingMessage(state, ctx, now);
+  const ev = assistantMessageEvent as { type?: unknown; delta?: unknown } | undefined;
+  const evType = ev?.type;
+  if (evType === "thinking_start") {
+    state.reasoningHeading.startBlock();
+  } else if (evType === "thinking_delta") {
+    const prevHeading = state.reasoningHeading.getHeading();
+    const nextHeading = typeof ev?.delta === "string" && ev.delta.length > 0
+      ? state.reasoningHeading.pushDelta(ev.delta)
+      : prevHeading;
+    if (state.phase !== "thinking" || nextHeading !== prevHeading) {
+      state.phase = "thinking";
+      applyWorkingMessage(state, ctx, now);
+    }
+  } else if (evType === "text_delta") {
+    state.reasoningHeading.reset();
+    if (state.phase !== "responding") {
+      state.phase = "responding";
+      applyWorkingMessage(state, ctx, now);
+    }
   }
 }
 
@@ -370,11 +389,49 @@ function readParentToolCallId(event: unknown): string | undefined {
   return typeof raw === "string" && raw.trim() ? raw : undefined;
 }
 
+function bindWorkingToolAndEndHooks(
+  pi: ExtensionAPI,
+  state: WorkingControllerState,
+  now: () => number,
+): void {
+  pi.on("tool_execution_start", (event, ctx) => {
+    state.activeCtx = ctx;
+    state.reasoningHeading.reset();
+    const parentId = readParentToolCallId(event);
+    if (!parentId) state.telemetry.onToolStart(now());
+    state.phase = "tool";
+    state.activeTools.set(event.toolCallId, {
+      label: formatToolWorkingLabel(event.toolName, event.args),
+      ...(parentId ? { parentId } : {}),
+    });
+    if (isInteractiveTuiMode(ctx)) {
+      applyWorkingMessage(state, ctx, now);
+      ensureWorkingTicker(state, now);
+    }
+  });
+
+  pi.on("tool_execution_end", (event, ctx) => {
+    state.activeCtx = ctx;
+    state.activeTools.delete(event.toolCallId);
+    if (state.phase !== "idle") {
+      state.phase = state.activeTools.size > 0 ? "tool" : "analyzing";
+      applyWorkingMessage(state, ctx, now);
+    }
+  });
+
+  pi.on("agent_end", (event, ctx) => {
+    recordTurnTiming(pi, state, event, ctx, now);
+    resetWorkingState(state, ctx, now);
+    state.activeCtx = ctx;
+  });
+}
+
 export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => number = () => Date.now()): void {
   const state: WorkingControllerState = {
     phase: "idle",
     telemetry: new TurnTelemetryTracker(),
     prefixMonitor: new PrefixStabilityMonitor(),
+    reasoningHeading: new LiveReasoningHeadingTracker(),
     activeTools: new Map(),
     activeCtx: null,
     tickTimer: null,
@@ -399,6 +456,7 @@ export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => numb
     state.activeCtx = ctx;
     state.phase = "starting";
     state.telemetry.startTurn(now());
+    state.reasoningHeading.reset();
     state.activeTools.clear();
     if (isInteractiveTuiMode(ctx)) {
       applyWorkingMessage(state, ctx, now);
@@ -410,7 +468,10 @@ export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => numb
 
   pi.on("message_start", (event) => {
     const msg = event.message as { role?: unknown } | undefined;
-    if (msg?.role === "assistant" && state.telemetry.isActive()) state.telemetry.onAssistantStart(now());
+    if (msg?.role === "assistant") {
+      state.reasoningHeading.reset();
+      if (state.telemetry.isActive()) state.telemetry.onAssistantStart(now());
+    }
   });
 
   pi.on("message_update", (event, ctx) => handleWorkingMessageUpdate(state, event.assistantMessageEvent, ctx, now));
@@ -420,30 +481,5 @@ export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => numb
     if (msg?.role === "assistant" && state.telemetry.isActive()) state.telemetry.onAssistantEnd(now(), msg.usage);
   });
 
-  pi.on("tool_execution_start", (event, ctx) => {
-    state.activeCtx = ctx;
-    const parentId = readParentToolCallId(event);
-    if (!parentId) state.telemetry.onToolStart(now());
-    state.phase = "tool";
-    state.activeTools.set(event.toolCallId, { label: formatToolWorkingLabel(event.toolName, event.args), ...(parentId ? { parentId } : {}) });
-    if (isInteractiveTuiMode(ctx)) {
-      applyWorkingMessage(state, ctx, now);
-      ensureWorkingTicker(state, now);
-    }
-  });
-
-  pi.on("tool_execution_end", (event, ctx) => {
-    state.activeCtx = ctx;
-    state.activeTools.delete(event.toolCallId);
-    if (state.phase !== "idle") {
-      state.phase = state.activeTools.size > 0 ? "tool" : "analyzing";
-      applyWorkingMessage(state, ctx, now);
-    }
-  });
-
-  pi.on("agent_end", (event, ctx) => {
-    recordTurnTiming(pi, state, event, ctx, now);
-    resetWorkingState(state, ctx, now);
-    state.activeCtx = ctx;
-  });
+  bindWorkingToolAndEndHooks(pi, state, now);
 }

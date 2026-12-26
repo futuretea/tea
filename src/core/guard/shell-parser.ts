@@ -143,9 +143,8 @@ function stripLeadingGroupPrefix(tokens: string[], idx: number): number | null {
   return null;
 }
 
-export function parseCommandHead(segment: string): { bin: string; args: string[] } | null {
-  const tokens = tokenizeSegment(segment);
-  let idx = 0;
+function advancePastLeadingSyntax(tokens: string[], start: number): number {
+  let idx = start;
   while (idx < tokens.length) {
     const afterGroup = stripLeadingGroupPrefix(tokens, idx);
     if (afterGroup !== null) { idx = afterGroup; continue; }
@@ -154,20 +153,37 @@ export function parseCommandHead(segment: string): { bin: string; args: string[]
     const afterRedir = skipLeadingRedirToken(tokens, idx);
     if (afterRedir !== idx) { idx = afterRedir; continue; }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) { idx += 1; continue; }
-    const base = basename(tok).toLowerCase();
-    if (base === "env" && hasEnvSplitInFlags(tokens, idx + 1)) break;
-    if (base === "command" && isCommandLookupFlags(tokens, idx + 1)) break;
-    if (COMMAND_WRAPPER_BINS.has(base)) {
-      idx = skipWrapperOptions(base, tokens, idx + 1);
-      continue;
-    }
     break;
   }
-  const rawBin = tokens[idx];
-  if (!rawBin) return null;
+  return idx;
+}
+
+/**
+ * Peels leading shell wrappers iteratively and returns each command token layer
+ * with its original program token preserved (so both wrapper-targeting rules and
+ * path-qualified wrapped commands match reliably).
+ */
+export function collectCommandTokenLayers(rawTokens: readonly string[]): string[][] {
+  const tokens = [...rawTokens];
+  const layers: string[][] = [];
+  let idx = advancePastLeadingSyntax(tokens, 0);
+  while (idx < tokens.length) {
+    layers.push(tokens.slice(idx));
+    const base = basename((tokens[idx] ?? "").replace(/\\/g, "/")).toLowerCase();
+    if (base === "env" && hasEnvSplitInFlags(tokens, idx + 1)) break;
+    if (base === "command" && isCommandLookupFlags(tokens, idx + 1)) break;
+    if (!COMMAND_WRAPPER_BINS.has(base)) break;
+    idx = advancePastLeadingSyntax(tokens, skipWrapperOptions(base, tokens, idx + 1));
+  }
+  return layers;
+}
+
+export function parseCommandHead(segment: string): { bin: string; args: string[] } | null {
+  const innermost = collectCommandTokenLayers(tokenizeSegment(segment)).at(-1);
+  if (!innermost || innermost.length === 0) return null;
   return {
-    bin: basename(rawBin).toLowerCase(),
-    args: tokens.slice(idx + 1),
+    bin: basename(innermost[0]!.replace(/\\/g, "/")).toLowerCase(),
+    args: innermost.slice(1),
   };
 }
 

@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { ASK_USER_TOOL_DESCRIPTION } from "../../src/core/ask-user/schema.js";
 import {
   MAX_PLAN_FILE_BYTES,
   createPlanId,
@@ -19,6 +20,7 @@ import {
 } from "../../src/core/guard/plan-guard.js";
 import { extractRedirectionTargets } from "../../src/core/guard/shell-lexer.js";
 import { evaluateToolCallGuardrail, isShellMutatingCommand } from "../../src/core/guardrails.js";
+import { buildPlanTransitionNotice } from "../../src/extensions/plan/plan-state.js";
 
 const tempDirs: string[] = [];
 
@@ -320,5 +322,21 @@ describe("Managed Plan artifact store & atomic export", () => {
     writeFileSync(planFile, "x".repeat(MAX_PLAN_FILE_BYTES + 10), "utf8");
     expect(readManagedPlanFile(teaHome, generated).ok).toBe(false);
     expect(exportPlanArtifactAtomic(teaHome, generated, join(outDir, "big.md")).ok).toBe(false);
+  });
+
+  it("encodes two-kinds-of-unknowns, decision-complete bar, and ask_user non-escalation rules", () => {
+    const teaHome = makeTempDir("tea-plan-notice-");
+    const notice = buildPlanTransitionNotice(
+      { phase: "planning", planId: "plan-1234abcd", revision: 0 },
+      teaHome,
+      null,
+    );
+    expect(notice.message?.content).toContain("Discoverable facts");
+    expect(notice.message?.content).toContain("Preferences and tradeoffs");
+    expect(notice.message?.content).toContain("decision-complete");
+    expect(notice.message?.content).toContain("todo_write");
+
+    expect(ASK_USER_TOOL_DESCRIPTION).toContain("Outside Plan mode");
+    expect(ASK_USER_TOOL_DESCRIPTION).toContain("Never use ask_user for shell or git permission escalations");
   });
 });

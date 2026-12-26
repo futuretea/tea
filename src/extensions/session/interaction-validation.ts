@@ -37,11 +37,13 @@ export interface TeaQuestionInteractionRequest {
   readonly questions: readonly TeaQuestionSpec[];
 }
 
+export type TeaConfirmCategory = "git-write-auth" | "prefix-rule-prompt";
+
 export interface TeaConfirmInteractionRequest {
   readonly kind: "confirm";
   readonly requestId: string;
   readonly origin?: TeaTurnOrigin;
-  readonly category: "git-write-auth";
+  readonly category: TeaConfirmCategory;
   readonly title: string;
   readonly message: string;
   readonly command?: string;
@@ -149,7 +151,7 @@ export function buildQuestionInteractionRequest(params: {
 }
 
 export function buildConfirmInteractionRequest(params: {
-  readonly category: "git-write-auth";
+  readonly category: TeaConfirmCategory;
   readonly title: string;
   readonly message: string;
   readonly command?: string;

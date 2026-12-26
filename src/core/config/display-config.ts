@@ -1,4 +1,4 @@
-import type { DisplayConfig, ThinkingDisplayMode, ToolDisplayMode } from "../config-schema.js";
+import type { DisplayConfig, NarrationDisplayMode, ThinkingDisplayMode, ToolDisplayMode } from "../config-schema.js";
 import { updateJsonObjectFileLocked } from "../fs-atomic.js";
 
 export type DisplayConfigTarget = "shared" | "local";
@@ -6,6 +6,7 @@ export type DisplayConfigTarget = "shared" | "local";
 export interface DisplayConfigUpdate {
   readonly tools?: ToolDisplayMode;
   readonly thinking?: ThinkingDisplayMode;
+  readonly narration?: NarrationDisplayMode;
   readonly maxToolLines?: number;
 }
 
@@ -39,6 +40,11 @@ export function normalizeToolDisplayMode(raw: unknown): ToolDisplayMode | undefi
 
 export function normalizeThinkingDisplayMode(raw: unknown): ThinkingDisplayMode | undefined {
   if (raw === "collapsed" || raw === "expanded") return raw;
+  return undefined;
+}
+
+export function normalizeNarrationDisplayMode(raw: unknown): NarrationDisplayMode | undefined {
+  if (raw === "auto" || raw === "openai" || raw === "off") return raw;
   return undefined;
 }
 
@@ -79,9 +85,11 @@ export function mergeDisplayConfig(target: DisplayConfig, raw: unknown): MergeDi
   if (!isRecord(raw)) return { toolsSet: false, thinkingSet: false };
   const tools = normalizeToolDisplayMode(raw.tools);
   const thinking = normalizeThinkingDisplayMode(raw.thinking);
+  const narration = normalizeNarrationDisplayMode(raw.narration);
   const maxToolLines = normalizeMaxToolLines(raw.maxToolLines);
   if (tools) target.tools = tools;
   if (thinking) target.thinking = thinking;
+  if (narration) target.narration = narration;
   if (maxToolLines !== undefined) target.maxToolLines = maxToolLines;
   return { toolsSet: tools !== undefined, thinkingSet: thinking !== undefined };
 }
@@ -90,6 +98,7 @@ function applyDisplayPatch(root: Record<string, unknown>, update: DisplayConfigU
   const existing = isRecord(root.display) ? { ...root.display } : {};
   if (update.tools) existing.tools = update.tools;
   if (update.thinking) existing.thinking = update.thinking;
+  if (update.narration) existing.narration = update.narration;
   const maxToolLines = normalizeMaxToolLines(update.maxToolLines);
   if (maxToolLines !== undefined) existing.maxToolLines = maxToolLines;
   if (Object.keys(existing).length === 0) {

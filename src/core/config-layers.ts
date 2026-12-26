@@ -18,6 +18,7 @@ import { createDefaultAdvisorConfig, mergeAdvisorConfig } from "./config/advisor
 import { createEmptyRoutingConfig, mergeRoutingConfig } from "./config/routing/config.js";
 import { createDefaultWebConfig, mergeWebConfig } from "./config/web/config.js";
 import { mergeSubagents } from "./config/subagent-config.js";
+import { mergePrefixRulesConfig } from "./guard/shell/prefix-rules.js";
 
 export * from "./config-schema.js";
 export { resolveLocalConfigPath, resolveSharedConfigPath, resolveTeaHome };
@@ -250,7 +251,7 @@ function parseToolOutputCapBytes(raw: unknown): number | undefined {
   return floored <= 0 ? 0 : Math.min(2_097_152, Math.max(4_096, floored));
 }
 
-function mergeGuardrails(effective: TeaEffectiveConfig, raw: unknown, layer: "shared" | "local"): void {
+function mergeGuardrails(effective: TeaEffectiveConfig, raw: unknown, layer: "shared" | "local", warnings: string[], errors: string[]): void {
   if (!isRecord(raw)) return;
   if (typeof raw.readonly === "boolean") effective.guardrails.readonly = raw.readonly;
   else if (typeof raw.planReadonly === "boolean") effective.guardrails.readonly = raw.planReadonly;
@@ -261,12 +262,11 @@ function mergeGuardrails(effective: TeaEffectiveConfig, raw: unknown, layer: "sh
   if (capBytes !== undefined) effective.guardrails.toolOutputCapBytes = capBytes;
   const watchdog = parseStreamInactivityWatchdog(effective.guardrails.streamInactivityWatchdog, raw.streamInactivityWatchdog);
   if (watchdog !== undefined) effective.guardrails.streamInactivityWatchdog = watchdog;
-  if (raw.staleWriteCheck === "off" || raw.staleWriteCheck === "warn" || raw.staleWriteCheck === "block") {
-    effective.guardrails.staleWriteCheck = raw.staleWriteCheck;
-  }
+  if (raw.staleWriteCheck === "off" || raw.staleWriteCheck === "warn" || raw.staleWriteCheck === "block") effective.guardrails.staleWriteCheck = raw.staleWriteCheck;
   const runaway = parseRunawayGuard(effective.guardrails.runawayGuard, raw.runawayGuard);
   if (runaway) effective.guardrails.runawayGuard = runaway;
   mergeProtectedPathsList(effective, raw.protectedPaths, layer);
+  mergePrefixRulesConfig(effective.guardrails, raw.prefixRules, layer, warnings, errors);
 }
 
 function applyGateOverrides(
@@ -363,7 +363,7 @@ function mergeGlobalLayer(
   mergeMounts(effective.mounts, raw.mounts);
   mergeMountsAppend(effective.mounts, raw.mountsAppend);
   mergeSubagents(effective.subagents, raw.subagents, warnings, explicitCapabilityProfiles);
-  mergeGuardrails(effective, raw.guardrails, layer);
+  mergeGuardrails(effective, raw.guardrails, layer, warnings, errors);
   mergeGlobalGates(effective, raw.gates, layer);
 }
 
@@ -485,7 +485,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     teaHome,
     piSettings: {},
     bundledExtensions: { plan: true, goal: true, teaConfig: true, teaStack: true, teaMcp: true, teaGuard: true, teaWorkflow: true },
-    display: { tools: "compact", thinking: "collapsed" },
+    display: { tools: "compact", thinking: "collapsed", narration: "auto" },
     promptSuggestion: { enabled: true },
     autoUpdate: { enabled: true },
     compactionCache: createDefaultCompactionCacheConfig(),
@@ -494,7 +494,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     web: createDefaultWebConfig(),
     advisor: createDefaultAdvisorConfig(),
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET }, useUserAgents: true },
-    guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, streamLoopGuard: true, announcedNextStepNudge: true, toolCallRepair: true, deferredToolAutoActivate: true, toolOutputCapBytes: 0, streamInactivityWatchdog: true, cacheControlFallback: true, rtkBridge: false, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [] },
+    guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, streamLoopGuard: true, announcedNextStepNudge: true, toolCallRepair: true, deferredToolAutoActivate: true, toolOutputCapBytes: 0, streamInactivityWatchdog: true, cacheControlFallback: true, rtkBridge: false, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [], prefixRules: [] },
     subagents: { defaultCapability: "readonly", profiles: {} },
     gates: [{ ...DEFAULT_TEA_GUARD_GATE, command: [...DEFAULT_TEA_GUARD_GATE.command], triggers: [...DEFAULT_TEA_GUARD_GATE.triggers] }],
   };

@@ -14,7 +14,8 @@ export const ASK_USER_PROMPT_SNIPPET =
 export const ASK_USER_TOOL_DESCRIPTION = [
   "Ask the user 1-4 concise structured questions in an interactive inline terminal prompt and wait for their answers.",
   "Use when a genuinely important preference, tradeoff, or missing requirement needs human input before proceeding.",
-  "Do not use for trivial yes/no confirmations you can resolve from the repo, and do not add a manual 'Other' option (the UI always appends 'Other...' automatically).",
+  "Outside Plan mode, explore the repo first and prefer reasonable reversible assumptions over interrupting for routine details; reserve ask_user for decisions that materially change the outcome.",
+  "Never use ask_user for shell or git permission escalations (those are enforced by runtime guardrails), do not use it for facts you can read from the repo, and do not add a manual 'Other' option (the UI always appends 'Other...' automatically).",
   "Each question must have 2-4 distinct options. Use recommended: true on the preferred option instead of prefixing '(Recommended)' into its label.",
   "If interactive UI is unavailable or the user cancels, ask concisely in plain text rather than retrying ask_user.",
 ].join(" ");

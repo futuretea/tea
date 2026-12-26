@@ -414,6 +414,7 @@ function buildDoctorReportInternal(
       gitWriteAuth: effective.guardrails.gitWriteAuth,
       secretDrop: effective.guardrails.secretDrop,
       protectedPathsCount: effective.guardrails.protectedPaths?.length ?? 0,
+      prefixRulesCount: effective.guardrails.prefixRules?.length ?? 0,
     },
     gates,
     subagentModelChecks: [],

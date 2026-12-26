@@ -1,6 +1,7 @@
 import type { GuardrailsConfig } from "./config-schema.js";
 import { type PlanModeGuardState, createTempRedirMatcher, evaluatePlanModeGuard } from "./guard/plan-guard.js";
 import { redactHighConfidenceSecrets, scanHighConfidenceSecrets } from "./guard/secret-redact.js";
+import { type PrefixRuleMatchInfo, evaluatePrefixRulesGuardDecision } from "./guard/shell/prefix-rules.js";
 import { hasAnsiCNulEscape, isBareGitRepoDir } from "./guard/shell/shell-safety.js";
 import { hasUnsafeShellChars } from "./guard/terminal-sanitize.js";
 import { evaluateWorkflowStateGuard } from "./guard/workflow-run-guard.js";
@@ -47,7 +48,14 @@ export interface ToolCallGuardInput {
 
 export type GuardrailDecision =
   | { action: "allow"; gitWriteMatched?: boolean; gitCommitMatched?: boolean }
-  | { action: "block"; ruleId: string; reason: string };
+  | {
+      action: "block";
+      ruleId: string;
+      reason: string;
+      prefixRuleMatch?: PrefixRuleMatchInfo;
+      gitWriteMatched?: boolean;
+      gitCommitMatched?: boolean;
+    };
 
 export interface GitWriteDetection {
   isGitWrite: boolean;
@@ -531,11 +539,11 @@ function evaluateGitWriteAuthGuard(
   return { action: "allow", gitWriteMatched: true, gitCommitMatched: git.isGitCommit };
 }
 
-export function evaluateToolCallGuardrail(
+function evaluateHardGuardrails(
   call: ToolCallGuardInput,
   config: GuardrailsConfig,
   state: GuardrailState,
-): GuardrailDecision {
+): GuardrailDecision | null {
   const readonlyActive = state.readonlyModeEnabled || config.readonly;
   const readonlySource: ReadonlySource = state.readonlySource ?? (config.readonly ? "config" : "session");
   return (
@@ -544,10 +552,26 @@ export function evaluateToolCallGuardrail(
       isBareGitShellCommand(cmd, call.cwd) || isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir }),
     ) ??
     evaluateProtectedPathsGuard(call, config.protectedPaths ?? []) ??
-    (config.protectWorkflowState !== false
-      ? evaluateWorkflowStateGuard(call, state.activeWorkflowRunPaths ?? [])
-      : null) ??
+    (config.protectWorkflowState !== false ? evaluateWorkflowStateGuard(call, state.activeWorkflowRunPaths ?? []) : null) ??
     evaluateSecretDropGuard(call.toolName, call.input, config.secretDrop) ??
-    evaluateGitWriteAuthGuard(call.toolName, call.input, config, state) ?? { action: "allow" }
+    evaluatePrefixRulesGuardDecision(call.toolName, readShellCommand(call.input), config.prefixRules, "deny")
+  );
+}
+
+export function evaluateToolCallGuardrail(
+  call: ToolCallGuardInput,
+  config: GuardrailsConfig,
+  state: GuardrailState,
+): GuardrailDecision {
+  const hardBlock = evaluateHardGuardrails(call, config, state);
+  if (hardBlock) return hardBlock;
+
+  const gitDecision = evaluateGitWriteAuthGuard(call.toolName, call.input, config, state);
+  if (gitDecision?.action === "block") return gitDecision;
+
+  const gitAllow = gitDecision?.action === "allow" ? gitDecision : undefined;
+  return (
+    evaluatePrefixRulesGuardDecision(call.toolName, readShellCommand(call.input), config.prefixRules, "prompt", gitAllow) ??
+    gitDecision ?? { action: "allow" }
   );
 }

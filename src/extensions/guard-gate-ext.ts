@@ -15,6 +15,7 @@ import {
   evaluateToolCallGuardrail,
   isShellMutatingCommand,
 } from "../core/guardrails.js";
+import { notifyPrefixRuleConfigErrors, resolveToolCallAuthAndPrefixPrompt } from "./guard/prefix-rule-prompt.js";
 import {
   type GitAuthResolution,
   type PendingBlockedCommit,
@@ -23,7 +24,6 @@ import {
   handleGateSlashCommand,
   handleGitAllowSlashCommand,
   lookupToolAnnotations,
-  resolveGitAuthorizationAndCommit,
   restoreLastAnnouncedReadonly,
   syncGuardTokenStatus,
 } from "./guard/guard-commands.js";
@@ -214,7 +214,7 @@ async function handleGuardToolCall(
     },
   );
 
-  const auth = await resolveGitAuthorizationAndCommit({ event, decision, state, ctx, interactionBridge });
+  const auth = await resolveToolCallAuthAndPrefixPrompt({ event, decision, prefixRules: effective.guardrails.prefixRules, state, ctx, interactionBridge });
   if (auth.blocked) {
     if (event.toolCallId) state.blockedToolCallIds.add(event.toolCallId);
     return auth.blocked;
@@ -399,7 +399,9 @@ function registerGuardSessionLifecycle(
   pi.on("session_start", (_event, ctx) => {
     state.readonlyModeEnabled = readSessionReadonlyMode(ctx);
     lastAnnouncedReadonly = restoreLastAnnouncedReadonly(ctx);
-    streamLoopGuardEnabled = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env).effective.guardrails.streamLoopGuard !== false;
+    const resolved = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
+    streamLoopGuardEnabled = resolved.effective.guardrails.streamLoopGuard !== false;
+    notifyPrefixRuleConfigErrors(ctx, resolved.errors);
     resetRunTracking(state);
     resetSessionAuthState(state);
     state.optionalGuards.readLedger.clear();

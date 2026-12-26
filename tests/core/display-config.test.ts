@@ -23,7 +23,7 @@ describe("display config layering, Pi sync, sanitization, and atomic persistence
     const env = { ...process.env, TEA_HOME: teaHome };
 
     const { effective } = resolveEffectiveConfig(teaHome, repo, env);
-    expect(effective.display).toEqual({ tools: "compact", thinking: "collapsed" });
+    expect(effective.display).toEqual({ tools: "compact", thinking: "collapsed", narration: "auto" });
 
     await syncGlobalPiSettings(teaHome, env);
     const first = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as Record<string, unknown>;
@@ -46,7 +46,7 @@ describe("display config layering, Pi sync, sanitization, and atomic persistence
       JSON.stringify({ display: { tools: "verbose", thinking: "expanded", maxToolLines: 12 } }),
     );
     const shared = resolveEffectiveConfig(teaHome, repo, env);
-    expect(shared.effective.display).toEqual({ tools: "expanded", thinking: "expanded", maxToolLines: 12 });
+    expect(shared.effective.display).toEqual({ tools: "expanded", thinking: "expanded", narration: "auto", maxToolLines: 12 });
 
     const synced = await syncGlobalPiSettings(teaHome, env);
     expect(synced.syncedKeys).toContain("hideThinkingBlock");
@@ -59,7 +59,7 @@ describe("display config layering, Pi sync, sanitization, and atomic persistence
       JSON.stringify({ display: { tools: "compact", thinking: "collapsed", maxToolLines: 500 } }),
     );
     const local = resolveEffectiveConfig(teaHome, repo, env);
-    expect(local.effective.display).toEqual({ tools: "compact", thinking: "collapsed", maxToolLines: 200 });
+    expect(local.effective.display).toEqual({ tools: "compact", thinking: "collapsed", narration: "auto", maxToolLines: 200 });
 
     await syncGlobalPiSettings(teaHome, env);
     const afterLocal = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as Record<string, unknown>;
@@ -83,7 +83,7 @@ describe("display config layering, Pi sync, sanitization, and atomic persistence
     );
 
     const res = resolveEffectiveConfig(teaHome, repo, env);
-    expect(res.effective.display).toEqual({ tools: "compact", thinking: "collapsed" });
+    expect(res.effective.display).toEqual({ tools: "compact", thinking: "collapsed", narration: "auto" });
     expect(res.warnings.some((w) => w.includes('disallowed project config top-level key "display"'))).toBe(true);
   });
 
