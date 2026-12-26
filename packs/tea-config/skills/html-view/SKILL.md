@@ -16,7 +16,7 @@ Use `html_view` when **2D visuals + client-side interactivity + structured retur
 | Side-by-side visual/UI previews, batch triage tables, clickable DAG/architecture graphs, live parameter/chart explorers, multi-field forms | `html_view` | High visual density + immediate structured JSON return |
 | Long-lived web apps or DevTools debugging | External browser | `html_view` is ephemeral and single-turn |
 
-If `html_view` returns `graphics_unsupported`, `browser_unavailable`, or `ui_unavailable`, do **not** retry it—fall back immediately to `ask_user` or concise plain text (and share the saved `.html` path if you wrote one).
+If `html_view` fails with `details.status` of `graphics_unsupported`, `browser_unavailable`, or `ui_unavailable` (or an error indicating missing terminal graphics, Chromium, or interactive TUI mode), do **not** retry it—fall back immediately to `ask_user` or concise plain text (and share the saved `.html` path if you wrote one).
 
 ## Runtime Contract
 
@@ -104,14 +104,15 @@ Treat this purely as the viewport + bridge wiring; customize tokens and layout t
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
     padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--surface);
   }
-  main { flex: 1; min-height: 0; overflow: auto; }
+  main { flex: 1; min-height: 0; overflow: auto; } /* min-height: 0 prevents flex overflow clipping */
   footer {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     padding: 8px 14px; border-top: 1px solid var(--border); background: var(--surface);
   }
   .actions { display: flex; gap: 8px; }
   button {
-    min-height: 30px; padding: 0 12px; border-radius: 5px; border: 1px solid var(--border);
+    min-height: 30px; /* >= 28px hit target for character-cell mouse clicks */
+    padding: 0 12px; border-radius: 5px; border: 1px solid var(--border);
     background: var(--surface-2); color: var(--text); cursor: pointer; font: 500 13px/1 var(--sans);
   }
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
@@ -131,6 +132,7 @@ Treat this purely as the viewport + bridge wiring; customize tokens and layout t
   </footer>
   <script>
     document.getElementById("submitBtn").addEventListener("click", () => {
+      // Return minimal structured JSON (<= 64 KiB) — never raw HTML
       window.tea.submit({ /* minimal structured JSON */ });
     });
   </script>

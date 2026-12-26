@@ -1,0 +1,383 @@
+# `@futuretea/tea`
+
+[English](../README.md) | 简体中文
+
+基于 [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)（`1.9.1`，不修改、不 fork 上游内核）构建的开源 CLI 启动器与扩展套件。
+
+`tea` 为 Pi 提供独立的 `~/.tea` 配置环境、只读外部规则/技能/Agent 挂载、同步运行时护栏、基于项目信任的质量门禁、双层智能模型路由、隔离式子代理以及丰富的终端交互工作流，同时 100% 兼容原生 Pi 参数与子命令。
+
+## 为什么选择 Tea？
+
+- **默认环境隔离**：使用 `~/.tea` 目录，不静默读取或修改 `~/.pi/agent`；支持 4 层配置合并与严格的仓库层安全裁剪。
+- **零拷贝外部挂载**：以只读方式挂载外部规则、技能、Agent 卡片与整套 Pack，也可自动复用已有的 `~/.agents`。
+- **安全护栏与仓库门禁**：内置 `/readonly`、可选 `/git-allow`、高置信度密钥写入拦截、受保护路径（`protectedPaths`），以及受项目信任保护的外部 CLI 门禁（`0`/`1`/`2`）。
+- **智能路由、模型顾问与联网检索**：分组 `/model` 选择器与 `/v1/models` 同步、双层智能路由（`tea/<id>`）、单次咨询 `/advisor`，以及原生 `web_search` / `web_fetch`。
+- **子代理与结构化工作流**：分角色权限隔离的子代理与实时 `/agents` 面板、只读并行扇出、`/plan`、`/wf`（TWL）与 `/goal`。
+- **高效终端交互体验**：底部停靠式 `/btw` 侧边对话（`Ctrl+\`）、影子 Git `/rewind` 回退、后台进程 `/tasks`、`/todo`、`/context`、`#` 跨会话引用 `/ref`、`/code` 与内联 `/html`。
+
+## 快速开始
+
+### 环境要求
+
+- Node.js `>= 22.19.0`
+- pnpm `>= 10`（仅本地源码开发需要）
+
+### 安装
+
+```bash
+npm install -g @futuretea/tea
+# 或
+pnpm add -g @futuretea/tea
+```
+
+### 首次使用
+
+```bash
+# 1. 初始化独立的 ~/.tea 环境（不会静默读取 ~/.pi/agent）
+tea init
+
+# 可选：显式导入现有 Pi 的 auth.json（权限 0600）
+tea init --import-pi-auth
+
+# 2. 登录模型提供商（也可启动 `tea` 后在会话内运行 `/login`）
+tea auth login <provider> [--api-key]
+
+# 3. 检查 Node、Pi 运行时、配置、模型、Web 搜索、挂载、门禁与项目信任状态
+tea doctor
+
+# 4. 启动 Tea（完全透传 Pi 参数与子命令，例如 `tea -p "..."`）
+tea
+```
+
+> **已有 `~/.agents` 目录？** 默认开启 `mounts.useUserAgents: true`，Tea 会零拷贝自动复用 `~/.agents`：若其中包含规则（`AGENTS.md` / `rules/*.md`）或 Agent 卡片（`agents/*.md`），Tea 会完整挂载它并自动让出内置 `tea-stack`；若仅包含 `skills/`，则同时加载这些技能并保留 `tea-stack`。如需使用纯内置 `tea-stack`，在 `~/.tea/tea.config.json` 中设置 `"mounts": { "useUserAgents": false }` 即可。
+
+## 核心能力
+
+完整的配置键、默认值、取值区间与 `piSettings` 白名单请参阅[配置参考文档](../packs/tea-config/skills/tea-config/references/config-reference.md)——也可在任意 Tea 会话中调用 `/skill:tea-config`，让助手协助检查并安全修改配置。
+
+### 1. 四层配置与安全的仓库级覆盖
+
+Tea 按优先级从低到高合并 4 层配置：
+
+1. **内置默认层**：包含默认 `tea-guard` 门禁预设（`onMissing: "warn"`，当仓库没有 `tea-guard.yaml` 或 `.tea-guard.yaml` 时自动跳过）。
+2. **团队/共享层**：`<TEA_HOME>/tea.config.json`（或环境变量 `TEA_CONFIG` 指定路径）。
+3. **本机个人层**：`<TEA_HOME>/tea.local.json`。
+4. **仓库项目层**：`<repo>/.tea/config.json`（仅按 `(teaHome, cwd)` 在内存中求值，永不写回 `<TEA_HOME>/settings.json`）。
+
+**仓库层（Layer 4）安全边界：**
+- **仅接受**顶层键 `gates` 与 `protectedPaths`。其余所有键（`mounts`、`mountsAppend`、`bundledExtensions`、`display`、`promptSuggestion`、`autoUpdate`、`compactionCache`、`models`、`routing`、`advisor`、`web`、`guardrails`、`subagents`、`piSettings`、`trust`、`teaHome` 及未知键）均会被剥离并输出安全告警。
+- **严格单调不降级**：`.tea/config.json` 不能禁用或削弱更高层规则，不能重新启用更高层已禁用的 gate，也不能覆盖更高层 gate 的 `timeoutMs`（直接剥离并告警）。
+- **项目信任门禁**：任何新增的仓库 gate、修改了 `command` 的 gate，或新增了自动触发器（`before_settle` / `pre_commit`）的 gate，都必须先经 `tea trust approve` 显式授权才会执行。
+
+### 2. 规则、技能、Agent 与 Pack 只读挂载
+
+在 Layer 2 或 Layer 3 中直接挂载外部 Markdown 规则、技能目录、Agent 卡片或完整 Pack，不复制也不改写源文件：
+
+```json
+{
+  "mounts": {
+    "packs": ["~/team-workflow-pack"],
+    "rules": ["~/team-rules/coding-standards.md"],
+    "skills": ["~/team-skills"],
+    "agents": ["~/team-agents"],
+    "useUserAgents": true,
+    "skillTiers": [
+      { "match": { "nameListFile": "~/team-profiles/core.txt" }, "tier": "always" },
+      { "match": { "nameGlob": "experimental-*" }, "tier": "disabled" },
+      { "match": { "nameGlob": "*" }, "tier": "manual" }
+    ],
+    "skillBudget": { "maxAlwaysCount": 30, "maxAlwaysChars": 16000 }
+  }
+}
+```
+
+- **`mounts.packs`**：一行挂载符合约定目录结构（`AGENTS.md`、`rules/*.md`、`skills/`、`agents/`、`prompts/`、`themes/`、`workflows/*.twl`）的目录。
+- **`mountsAppend`**（Layer 3 `tea.local.json`）：在 Layer 2 基础上以去重方式追加本机 `rules`、`skills`、`agents`、`packs` 或 `skillTiers`，不会覆盖团队配置。
+- **`skillTiers`**：将技能划分为 `always`（默认：注入 `<available_skills>` 索引且支持 `/skill:<name>`）、`manual`（从提示词索引隐藏，仍可通过 `/skill:<name>` 显式调用）或 `disabled`（完全排除并在消息任意位置拦截）。单条消息可在任意位置引用多个 `/skill:<name>`，支持句中自动补全。
+- **`skillBudget`**：当 `always` 技能超出数量或字符预算时，在 `tea doctor` 与会话启动时给出非阻塞提醒。
+
+### 3. 运行时护栏、外部质量门禁与项目信任
+
+在 Layer 2–3 配置同步运行时护栏（`protectedPaths` 亦可在 Layer 4 单调追加）：
+
+```json
+{
+  "guardrails": {
+    "readonly": false,
+    "gitWriteAuth": false,
+    "secretDrop": true,
+    "protectWorkflowState": true,
+    "redactToolOutput": false,
+    "staleWriteCheck": "off",
+    "runawayGuard": { "enabled": false, "threshold": 3 },
+    "protectedPaths": [
+      { "glob": "**/.state/v1/**/state.json", "reason": "Use the controller CLI instead." }
+    ]
+  }
+}
+```
+
+- **写入与密钥护栏**：`/readonly` 严格拦截 `write`/`edit` 并对 shell 写入启用协作式安全带；`gitWriteAuth`（可选，默认 `false`）要求主会话在执行 Git 写操作前获得一次性确认（`/git-allow` 或弹窗确认；子代理、`/btw` 与后台任务无条件禁止 `git commit`）；`secretDrop` 阻止高置信度密钥落盘；`protectedPaths` 与 `protectWorkflowState` 防止直接篡改受保护文件和 TWL 工作流运行状态。
+- **稳定性保护与上下文压缩**：默认开启多项运行时保护，包括流式死循环熔断（`streamLoopGuard`）、流式无响应看门狗（`streamInactivityWatchdog`）、工具调用参数自愈（`toolCallRepair`）、延迟工具自动激活（`deferredToolAutoActivate`）、`cache_control` 网关兼容回退（`cacheControlFallback`）、提前停顿续推（`announcedNextStepNudge`），以及 `compactionCache`（缓存友好压缩、防抖动熔断、活跃工作锚定与脱敏对话归档）。可选主会话护栏（`redactToolOutput` 同时脱敏 `tool_result` 文本块与 `structuredContent`、`staleWriteCheck`、`runawayGuard`、`toolOutputCapBytes`、`rtkBridge`）默认关闭，按需开启。完整字段见[配置参考文档](../packs/tea-config/skills/tea-config/references/config-reference.md#guardrails)。
+- **外部 Gate CLI 退出码契约（`0` / `1` / `2`）**：可将任意遵循退出码约定的 CLI 工具接入 `before_settle`、`pre_commit` 或 `/gate`：
+  - 退出码 `0`：通过
+  - 退出码 `1`：策略或代码违规（阻断并在 settle 前触发有上限的自动修复）
+  - 退出码 `2`、其他非零或超时：环境或配置错误（fail-closed 阻断）
+  - 可执行文件不存在（`ENOENT`）：仅在 `onMissing: "warn"` 时告警放行，否则阻断
+- **项目信任（`<TEA_HOME>/trust.json`）**：仓库声明的自定义 gate 需先通过 Pi 原生 `ProjectTrustStore` 授权（自动兼容已在 Pi TUI 中信任的项目）：
+
+```bash
+tea trust list
+tea trust approve [path]
+tea trust revoke [path]
+```
+
+### 4. 模型选择、智能路由、模型顾问与 Web 搜索
+
+- **分组模型选择器与 `/v1/models` 同步**：通过 `models.groups` 在 `/model`（`Ctrl+L`）、`/agents` 与 `/advisor` 中将常用模型分组置顶。打开 `/model` 会后台刷新远端目录（`Ctrl+R` 或 `/model refresh` 强制刷新）；`/model sync [provider]` 可从已认证提供商的 `/v1/models` 拉取新模型并在确认后原子合并到 `<TEA_HOME>/models.json`。
+- **双层智能模型路由（`routing.routes`）**：在 Layer 2–3 按需配置虚拟模型 `tea/<id>`，同时支持跨模型分层（`economy` / `primary` / `fallback` / 可选 `classifier`）与同模型双档推理强度路由：
+
+```json
+{
+  "routing": {
+    "routes": [
+      {
+        "id": "auto",
+        "name": "Auto (Haiku / Sonnet)",
+        "economy": { "model": "anthropic/claude-haiku-4-5", "effort": "off" },
+        "primary": { "model": "anthropic/claude-sonnet-4-6", "effort": "high" },
+        "fallback": ["openai/gpt-5"],
+        "classifier": { "model": "anthropic/claude-haiku-4-5", "timeoutMs": 3000 },
+        "primarySkills": ["review-code"],
+        "primaryPatterns": ["migration", "security"]
+      },
+      {
+        "id": "auto-effort",
+        "name": "Sonnet Dual Effort",
+        "economy": { "model": "anthropic/claude-sonnet-4-6", "effort": "low" },
+        "primary": { "model": "anthropic/claude-sonnet-4-6", "effort": "high" }
+      }
+    ]
+  }
+}
+```
+
+  在 `/model` 中选择 `tea/<id>` 或通过 `--model tea/<id>` 启动；使用 `/route [status|pin <primary|economy|auto>|explain]` 查看成本估算、固定分支档位或解释路由决策；`tea doctor` 会离线校验全部路由目标。同轮工具续跑锁定 `(model, effort)` 以保住 prompt cache；重试单调升级（`economy -> primary -> fallback[]`）；只读子代理、`/btw ask` 与输入建议确定性解包至 `economy`，读写/Shell 子代理与上下文/独立 `/btw` 解包至 `primary`。
+- **模型顾问（`/advisor`）**：可选的单次、无工具咨询能力（`advisor.model`、`advisor.effort`、可选 `advisor.summaryModel`），支持向更强或跨提供商的物理模型请求第二意见。用 `/advisor on` 允许主 Agent 自主咨询，或随时运行 `/advisor ask <question>` 手动提问（`/advisor cancel` 可取消进行中的请求）；由 `tea doctor` 离线校验。
+- **原生 Web 搜索与抓取（`/web`）**：提供商无关的只读 `web_search` 与 `web_fetch` 工具，直连 DeepSeek、Kimi/Moonshot 开放平台（不含 `kimi-coding`）或 GLM/BigModel/Z.AI 的独立 REST API。默认 `enabled: "auto"`，自动复用现有 Pi 认证或环境变量，未配置时零工具占用；自动透传到 `/readonly`、`/plan`、子代理与 `/btw`，配置错误或运行异常直接显式报错，不做静默降级。
+- **输入幽灵建议与版本检查**：在空输入框中提供下一步幽灵文本建议（`Tab` 或 `→` 采纳，连续按 `Tab` 轮换 1–3 条候选，空输入框双击 `Tab` 可在自动建议关闭时手动触发）。直连物理模型会话复用热前缀并保持当前 `thinkingLevel`，自定义 `promptSuggestion.model`、虚拟路由与独立回落路径使用 `reasoning: "minimal"`（非推理模型省略）；通过 `/suggestions [on|off|status|model <provider/model|reset>]` 管理。默认开启只读启动版本检查（`autoUpdate.enabled`，24 小时节流），有新版本时提醒并通过 `tea update` 显式升级。
+
+### 5. 权限隔离的分角色子代理
+
+通过 `mounts.agents` 挂载 Markdown 格式的 Agent 卡片（frontmatter 包含 `name` 与 `description`），并在 Layer 2–3 中按角色配置权限与模型：
+
+```json
+{
+  "subagents": {
+    "defaultCapability": "readonly",
+    "defaultModel": "provider/default-subagent-model",
+    "defaultEffort": "medium",
+    "profiles": {
+      "review": { "capability": "readonly-shell", "model": "provider/model-id", "effort": "high", "skills": ["review-checklist"] },
+      "verify": { "capability": "shell" },
+      "coding": { "capability": "write" }
+    }
+  }
+}
+```
+
+- **四级权限档位**：`readonly`（仅 `read`/`grep`/`find`/`ls`）、`readonly-shell`（增加只读安全带保护的 `bash`）、`shell`（开放 `bash`，无 `edit`/`write`）、`write`（完整文件读写 + `bash`，并将工作区变更传播至父会话 `before_settle` 门禁）。匿名调用默认 `readonly`，用户挂载的命名卡片默认 `write`，内置 `code-reviewer` 默认 `readonly-shell`。优先级为显式 `profiles.<role>.capability` > 卡片 frontmatter > 来源默认值。
+- **隔离边界与技能可见性**：每个子代理运行在内存隔离会话中，禁用项目信任与嵌套调用，不加载外部扩展、context files、prompt 模板或主题；同时会继承主会话的 `always`-tier `<available_skills>` 索引（遵循 `skillTiers` 与项目信任）以便按需读取 `SKILL.md`，显式 `skills: [...]` 或 `profiles.<role>.skills` 则额外预加载完整技能正文（上限 5 个 / 64 KB；`disabled` 技能会被拒绝）。
+- **只读并行上限**：`parallel_readonly_subagents`（默认并发 `6`）以及 `readonly = true` 的委派工作流节点会将 `shell`/`write` 限制在 `readonly-shell`（保留受保护的 Bash、禁用 `edit`/`write`；如需彻底禁用 Bash 请使用 `readonly`）。`background: true` 仍仅允许 `readonly` 与 `readonly-shell`。
+- **实时控制与续跑**：运行 `/agents` 打开内联控制台，可实时查看步骤、Token 消耗、向运行中子代理发送引导（`s`）、切换模型/推理强度（`m`/`e`）及查看历史；传入 `resume: "<run-id>"`（或 `/agents resume <id> <prompt>`）可在同会话内续跑已完成或中断的子代理。所有显式配置或覆盖的模型在未解析或未认证时均 fail-closed 报错。
+
+### 6. 终端交互工作流
+
+- **计划模式（`/plan`）**：只读调研仓库并在 `<TEA_HOME>/plans/` 下起草私有方案；批准前严格阻止项目写入、可写子代理、后台写入、`/btw` 写入与 `/rewind` 文件回退。方案提交后弹出内联审阅面板，支持批准执行（`y`/`Enter`）、退回修改（`r`）或导出到仓库（`e`）。
+- **受保护侧边对话（`/btw`，按 `Ctrl+\` 开关）**：底部停靠式分屏控制台，将主对话流向上推移而非遮挡最新输出。推荐使用 `/btw ask`（默认带主会话上下文且严格只读），也可用 `/btw [question]` / `new` / `tangent` 在 Tea 护栏保护下发起完整或无上下文侧边对话，并通过 `/inject` 或 `/summarize` 把结论回传主会话。
+- **工作区与对话回退（`/rewind` 或空输入框双击 `Esc`）**：通过 `<TEA_HOME>/rewind/` 下的独立裸影子 Git 仓库记录每轮前快照，绝不改动仓库自身的 `.git/index`、`HEAD`、分支或 stash。支持同时回退代码与对话、仅回退对话、仅回退代码或从检查点摘要继续（自动排除 `.gitignore`、`protectedPaths`、submodule 与 `.tea-workflow/runs/**`；在 `/readonly` 或 `/plan` 规划/审阅期间禁止恢复文件）。
+- **受管后台进程（`/tasks` / `/bg` 与 `background_task`）**：启动独立进程组（`sh-N`），提供实时脱敏日志追踪、可选 `wakeOnExit: true` 退出回调通知、护栏检查、无条件 `git commit` 拦截，并在退出 Tea 时自动清理进程组。
+- **工作流、任务图与上下文工具**：
+  - **`/workflow`（`/wf`）**：发现、编写、启动并监控声明式 TWL 工作流（`[project]` > `[user]` > `[pack]` > `[builtin]`），自动保护 `run.json`/`.run.lock`。
+  - **`/todo`（`todo_write`）**：分支局部 DAG 任务清单，跨压缩与 `/rewind` 保持状态，支持 `/todo export` 导出为经校验的 `.twl` 工作流。
+  - **`/context`**：只读查看当前上下文各部分 Token 占比（系统提示词、指令文件、技能、工具、消息、思考、工具 I/O 与摘要）并逐层下钻。
+  - **`/ref`（或在输入框输入 `#`）**：关联并按需通过 `read_referenced_session` 查阅历史会话。
+  - **`ask_user`**：内联单选/多选澄清面板（1–4 个问题，内置 `Other…` 自由输入）。
+  - **`/goal`**：内置 [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions)（MIT）自主目标循环，持续推进单个目标直至调用 `goal_complete`、`goal_blocked`、`goal_wait` 或触及预算上限。
+- **代码复制与内联交互 HTML（`/code`、`/html` 与 `html_view`）**：通过可点击 `[copy]` 按钮或 `/code` 一键预览并复制助手回复中的 Markdown 代码块；借助无头 Chromium + Kitty/iTerm2 终端图形协议在终端内直接渲染交互式 HTML/CSS/JS 页面（通过 `window.tea.submit()` / `cancel()` 回传结构化数据）。
+
+### 7. 开箱即用的内置 Pack 套件
+
+`tea` 默认内置并启用 5 个基础 Pack，均处于**最低挂载优先级**（同名技能或 Agent 卡片一律以用户挂载为准）：
+
+- **`tea-config`**（内置，Apache-2.0）：提供 `tea-config` 配置助手技能（附完整[配置参考文档](../packs/tea-config/skills/tea-config/references/config-reference.md)）与 `html-view` 终端交互 HTML 技能。
+- **`tea-stack`**（[`futuretea/tea-stack`](https://github.com/futuretea/tea-stack)，MIT）：轻量基础规则、5 个研发工作流技能（`using-tea-stack`、`write-plan`、`debug`、`review-code`、`feature-ready`）及默认 `readonly-shell` 的 `code-reviewer` 子代理。
+- **`tea-mcp`**（[`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp)，Apache-2.0）：预构建跨平台 MCP CLI（`tea mcp`，会话内自动进入 `PATH`）与 `tea-mcp` 技能。
+- **`tea-guard`**（[`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard)，Apache-2.0）：预构建架构与熵增门禁 CLI（`tea guard`，会话内自动进入 `PATH`）、默认门禁预设及 `tea-guard` 技能。
+- **`tea-workflow`**（[`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow)，Apache-2.0）：预构建声明式 TWL 工作流控制面 CLI（`tea workflow`，会话内自动进入 `PATH`）、`/wf` 面板与 `tea-workflow` 技能。
+
+面向 `/skill:tea-guard` 工作流，内置技能还附带离线[配置参考](../packs/tea-guard/skills/tea-guard/references/configuration.md)、纯静态检查的[复用审查指南](../packs/tea-guard/skills/tea-guard/references/reuse-review.md)，以及可选的 [Go](../packs/tea-guard/skills/tea-guard/references/go-mutation.md) 与 [TypeScript (Vitest)](../packs/tea-guard/skills/tea-guard/references/ts-mutation.md) 变异测试指南。两种变异测试执行器都会运行目标项目代码，请仅在受信任安装与经授权的隔离环境中手动使用；安装 Tea、挂载技能及运行默认静态门禁绝不会触发这些执行器或下载其依赖。
+
+所有内置扩展与 Pack 均可在 `~/.tea/tea.config.json` 或 `~/.tea/tea.local.json` 中单独开关：
+
+```json
+{
+  "display": {
+    "tools": "compact",
+    "thinking": "collapsed"
+  },
+  "bundledExtensions": {
+    "plan": true,
+    "goal": true,
+    "teaConfig": true,
+    "teaStack": false,
+    "teaMcp": true,
+    "teaGuard": true,
+    "teaWorkflow": true
+  }
+}
+```
+
+## 命令与快捷键参考
+
+### CLI 命令
+
+| 命令 | 说明 |
+|---|---|
+| `tea init [--import-pi-auth]` | 初始化独立 `<TEA_HOME>`（`~/.tea`），不静默读取 `~/.pi/agent` |
+| `tea doctor [--json] [--install-herdr]` | 检查 Node、Pi 运行时、配置、挂载、护栏、门禁、信任、Web 搜索与已配置的子代理/路由/顾问模型（存在阻塞错误时退出码为 `1`）。`--install-herdr`（与 `--json` 互斥）通过 `herdr integration install pi` 将 Herdr 的 Pi 状态集成安装到 `<TEA_HOME>/extensions` |
+| `tea trust <list\|approve [path]\|revoke [path]>` | 管理 `<TEA_HOME>/trust.json` 中的仓库门禁授权（`approve` 写入信任并打印已放行的仓库 gate 命令） |
+| `tea update [--check] [--force]` | 检查 npm 上最新的稳定版 `@futuretea/tea`，并通过对应的全局 `npm` 或 `pnpm` 执行升级 |
+| `tea mcp [args...]` | 运行内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) CLI（会话内 `tea-mcp` 同样在 `PATH` 上） |
+| `tea guard [args...]` | 运行内置 [`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard) CLI（会话内 `tea-guard` 同样在 `PATH` 上） |
+| `tea workflow [args...]` | 运行内置 [`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow) CLI（会话内 `tea-workflow` 同样在 `PATH` 上） |
+| `tea --help` / `tea <cmd> --help` | 输出零副作用的 Tea CLI 或子命令帮助信息 |
+| `tea --version` / `tea -v` | 输出 Tea 与 Pi 运行时版本（例如 `tea 0.15.1 (pi 1.9.1)`） |
+| `tea [pi-args...]` | 原样透传给内置 Pi（例如 `tea auth login <provider>`、`tea -p "..."`） |
+
+### 会话内斜杠命令
+
+#### 模型、路由与上下文
+
+| 命令 | 说明 |
+|---|---|
+| `/model [query \| refresh \| sync [provider]]` | 打开分组模型选择器（`Ctrl+L`）、刷新远端目录，或同步 `/v1/models` 至 `<TEA_HOME>/models.json` |
+| `/effort [<level> \| status]` | 切换主会话推理强度（当前为虚拟路由时提示使用 `/route pin`） |
+| `/route [status \| pin <primary\|economy\|auto> \| explain \| help]` | 查看双层路由消耗与轮次、锁定当前分支档位，或解释近期路由决策 |
+| `/advisor [on \| off \| status \| reset \| ask <question> \| cancel \| help \| <provider/model> [effort]]` | 配置、开关、手动咨询或取消单次模型顾问 |
+| `/web [status \| on \| off \| auto \| provider <auto\|deepseek\|kimi\|glm>]` | 查看或切换原生 `web_search` / `web_fetch` 设置 |
+| `/context` | 以只读面板查看当前上下文 Token 分布并逐层下钻 |
+| `/ref [query \| <id> [prompt] \| list \| remove <id> \| clear \| help]` | 关联或管理历史会话（也可直接输入 `#`），供 `read_referenced_session` 按需查阅 |
+| `/clear` | 开启新会话（Pi `/new` 别名） |
+
+#### 规划、子代理与工作流
+
+| 命令 | 说明 |
+|---|---|
+| `/plan [start [<prompt>] \| <prompt> \| show \| approve [1..N] \| revise [feedback] \| export [path] \| status \| exit \| off \| help]` | 内置只读计划模式，管理 `<TEA_HOME>/plans/` 草案并弹出内联审阅面板 |
+| `/goal [[--tokens <budget>] <objective> \| edit [--tokens <budget>] <objective> \| status \| pause \| resume \| clear \| stop]` | 内置单目标自主推进循环（`@narumitw/pi-goal`） |
+| `/agents [dashboard \| [@<agent>] <prompt> \| bg [@<agent>] <prompt> \| model ... \| effort ... \| resume <id> <prompt> \| steer <id> <msg> \| stop <id> \| history [id] \| list \| help]` | 打开实时子代理面板、管理模型/强度覆盖，或启动/续跑/引导/停止子代理 |
+| `/workflow`（`/wf`）`[list\|show\|new\|save\|run\|status\|answer\|amend\|stop\|resume\|attach\|detach]` | 内联 TWL 工作流控制台、编写与受控执行 |
+| `/todo [show \| clear \| export [name] [--scope project\|user] [--overwrite]]` | 查看、清空分支局部任务 DAG，或导出为 `.twl` 工作流 |
+| `/tasks`（`/bg`）`[run <cmd>\|list\|logs <id>\|stop <id\|all>\|clear]` | 查看实时日志并管理受管后台进程（`sh-N`） |
+| `/btw [question \| ask \| new \| tangent \| inject \| summarize \| clear]` | 底部停靠式受保护侧边对话（`Ctrl+\` 开关；抽屉内可直接使用 `/inject`、`/summarize`、`/clear`） |
+| `/rewind` | 通过影子 Git 检查点回退对话和/或工作区文件（空输入框双击 `Esc` 同样可触发） |
+
+#### 护栏与质量门禁
+
+| 命令 | 说明 |
+|---|---|
+| `/readonly [on\|off\|status]` | 开关会话只读护栏（页脚显示 `[READONLY]`，跨 `/reload` 保持） |
+| `/git-allow [--once\|status\|clear]` | 为当前会话授权或清除一次 Git 写操作许可 |
+| `/gate [run\|status\|bypass --once "<reason>" [--trigger pre_commit\|before_settle]\|bypass clear]` | 运行外部门禁，或签发/清除带审计记录的一次性绕过 |
+
+#### 展示、复制与实用工具
+
+| 命令 | 说明 |
+|---|---|
+| `/tools [compact\|expanded\|default <compact\|expanded>\|default thinking <collapsed\|expanded>\|copy [cmd\|output\|both]\|status]` | 切换紧凑时间线与代码块卡片、复制完整命令/输出，或持久化默认展示模式（`verbose` 等价于 `expanded`） |
+| `/code [number \| all]` | 预览并复制助手回复中的 Markdown 代码块 |
+| `/html <file>` | 通过无头 Chromium 与 Kitty/iTerm2 图形协议在终端内交互式打开工作区 HTML 文件 |
+| `/footer [compact\|detailed\|on\|off\|status]` | 切换紧凑/详细页脚与每轮遥测信息（默认 `compact`） |
+| `/suggestions [on\|off\|status\|model <provider/model\|reset>]` | 开关或配置下一步幽灵文本建议 |
+| `/autoupdate [on\|off\|status\|check]` | 开关或手动触发只读 `@futuretea/tea` npm 更新检查 |
+| `/snake` | 在内联 TUI 面板中游玩贪吃蛇（最高分保存在 `<TEA_HOME>/snake-state.json`） |
+| `/novel [<path> \| list]` | 在内联 TUI 面板中阅读本地 `.txt` 小说（支持 UTF-8/GB18030、章节目录与 `<TEA_HOME>/novel-state.json` 书架进度） |
+
+### 快捷键速查
+
+| 快捷键 | 作用 |
+|---|---|
+| `Ctrl+L` | 打开分组 `/model` 选择器（面板内按 `Ctrl+R` 强制刷新目录） |
+| `Ctrl+\` | 开关底部 `/btw` 控制台（兼容别名：``Ctrl+` ``、`Alt+/`） |
+| `Shift+Tab` | 切换 `/btw`、`/plan`、`/html` 面板的紧凑/高视图高度 |
+| `Ctrl+O` | 展开/折叠工具卡片与可折叠提示卡片 |
+| `Ctrl+T` | 全局展开/折叠思考块 |
+| `Tab` / `→` | 采纳幽灵建议（再次按 `Tab` 轮换候选；空输入框双击 `Tab` 按需请求建议） |
+| 双击 `Esc` | 输入框为空时打开 `/rewind`（若有可见幽灵建议，首次 `Esc` 先关闭建议） |
+| `#` / `/skill:` | 输入框内联补全历史会话引用（`#ref:...`）与已挂载技能 |
+
+### 环境变量
+
+| 变量 | 说明 |
+|---|---|
+| `TEA_HOME` | 覆盖独立配置目录（默认 `~/.tea`，注入为 `PI_CODING_AGENT_DIR`） |
+| `TEA_CONFIG` | 覆盖 Layer 2 共享配置文件路径（默认 `<TEA_HOME>/tea.config.json`） |
+| `TEA_PI_BIN` | 使用本地自定义可执行文件覆盖内置 Pi |
+| `TEA_MCP_BIN` | 覆盖内置 `tea-mcp` 可执行文件路径 |
+| `TEA_GUARD_BIN` | 覆盖内置 `tea-guard` 可执行文件路径 |
+| `TEA_WORKFLOW_BIN` | 覆盖内置 `tea-workflow` 可执行文件路径 |
+| `TEA_HTML_VIEW_CHROME_BIN` | 覆盖 `/html` 与 `html_view` 使用的 Chromium/Chrome 路径 |
+| `HERDR_BIN_PATH` | 覆盖 `tea doctor --install-herdr` 使用的 `herdr` 可执行文件路径 |
+| `TEA_NO_AUTO_UPDATE` | 设为 `1`（或 `true`/`yes`）禁用启动更新提醒（`CI` 与 `VITEST` 环境下自动跳过） |
+| `BASH_DEFAULT_TIMEOUT_MS` | 未指定超时时的默认 `bash`/`powershell` 工具超时毫秒数（默认 `120000` / 120s） |
+| `BASH_MAX_TIMEOUT_MS` | `bash`/`powershell` 工具超时上限毫秒数（默认 `600000` / 600s） |
+| `PI_OFFLINE` | 跳过 `/model` 与 `/model sync` 的网络目录刷新 |
+| `npm_config_registry` | 覆盖 `tea update` 与 `/autoupdate` 使用的 HTTPS npm 镜像源 |
+
+## 安全边界与已知限制
+
+- **上游 Pi 完整性**：`@futuretea/tea` 直接调用未修改的上游 `@earendil-works/pi-coding-agent` 运行时，不 fork 也不打补丁。提供商认证与订阅使用遵循上游 Pi 及各模型提供商的服务条款。
+- **配置目录隔离**：`tea` 从不静默读取或改动 `~/.pi/agent`。
+- **密钥拦截与脱敏**：写入文件前拦截高置信度密钥（PEM 私钥、AWS/GitHub/API/Slack Token 等）且不回显明文。
+- **侧边会话与工作流边界**：
+  - **内置 `/btw`**：实时执行 `/readonly`、`protectedPaths`、`secretDrop`、`gitWriteAuth` 并无条件拦截 `git commit`；`/btw ask` 严格限制为只读工具。`before_settle` 门禁变更传播适用于主会话与子代理，不适用于 `/btw` 侧边对话。
+  - **内置 `/plan`**：起草私有计划的同时保持项目文件只读；若同时开启 `/readonly on`，全局写入仍保持阻塞直至 `/readonly off`。
+  - **内置打包 `/goal`**：运行在主会话内，持续受 Tea 护栏与门禁约束；自动续跑在触发安全/预算上限前可能产生多次付费模型调用。
+- **已知限制（命令模式护栏）**：只读模式与 Git 写入拦截基于工具名与 shell 命令语法分析，属于协作式安全带而非操作系统级沙箱。隐藏在不透明脚本内部的间接写入仍需依赖系统权限、禁用 `bash`（`readonly` 子代理档位 / `/btw ask`）以及外部门禁。
+
+## 常见问题排查
+
+- **启动时出现配置、模型或 Web 搜索报错**：运行 `tea doctor`（或 `tea doctor --json`）。遇到损坏 JSON、缺失 `onMissing: "block"` 门禁程序、显式 `web` 配置有误，或子代理/路由/顾问模型无法解析或未认证时均以退出码 `1` 报错。
+- **仓库门禁因未信任被阻塞**：在仓库根目录执行 `tea trust approve`，并用 `tea trust list` 确认。
+- **`.tea/config.json` 触发 `Security strip` 警告**：将非门禁配置（`mounts`、`subagents`、`routing`、`advisor`、`web`、`guardrails`、`compactionCache`、`display`、`piSettings`）移至 `~/.tea/tea.config.json` 或 `~/.tea/tea.local.json`。
+- **希望忽略 `~/.agents` 并使用纯内置 `tea-stack`**：在 `~/.tea/tea.config.json` 中设置 `"mounts": { "useUserAgents": false }` 并重启 `tea`。
+
+## 本地开发与离线验证
+
+### 源码安装
+
+```bash
+pnpm install
+pnpm build
+
+# 方式 A：通过 pnpm 全局链接
+pnpm link --global
+
+# 方式 B：软链到已在 PATH 中的目录
+ln -sf "$(pwd)/dist/cli/main.js" ~/.local/bin/tea
+```
+
+### 离线全量校验
+
+```bash
+pnpm run verify:release
+```
+
+`verify:release` 会依次执行 `pnpm build`、`pnpm run typecheck`、`pnpm run lint`、`pnpm test`（默认禁止外网请求，并包含真实 VT100 `@xterm/headless` TUI 断言）、`pnpm run self-check`、`tea-guard`（已安装时）、`scripts/pre-commit-leak-guard.mjs`，以及严格的 `npm pack --dry-run` 打包白名单检查。
+
+可选本地防泄漏规则：新建被 `.gitignore` 忽略的 `.tea-local-denylist`（每行一条模式），并在提交前运行 `node scripts/pre-commit-leak-guard.mjs`。
+
+## 许可证
+
+[Apache-2.0](../LICENSE)

@@ -14,7 +14,9 @@ Complete reference for `@futuretea/tea` configuration layers, keys, defaults, an
 | Custom models catalog | `<TEA_HOME>/models.json` (provider/model overrides; explicit `/v1/models` sync via `/model sync [provider]`) |
 | Auth credentials | `<TEA_HOME>/auth.json` (`0600`; manage via `tea auth` or `tea init --import-pi-auth`) |
 | Project trust ledger | `<TEA_HOME>/trust.json` (manage via `tea trust list\|approve\|revoke`) |
-| Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_WORKFLOW_BIN` |
+| Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_WORKFLOW_BIN`, `TEA_HTML_VIEW_CHROME_BIN`, `HERDR_BIN_PATH` |
+| Shell timeout overrides | `BASH_DEFAULT_TIMEOUT_MS` (default `120000` / 120s), `BASH_MAX_TIMEOUT_MS` (default `600000` / 600s) |
+| Offline & registry overrides | `PI_OFFLINE` (skip `/model` catalog network refreshes), `npm_config_registry` (HTTPS registry override for `tea update` / `/autoupdate`) |
 | Disable update checks | `TEA_NO_AUTO_UPDATE` (set to `1`/`true`/`yes` to disable startup update check notifications; also skipped under `CI` and `VITEST`) |
 
 ## 2. Layer Merge & Layer 4 Security Rules
@@ -29,7 +31,7 @@ Layer 4 (`.tea/config.json`) security sanitization:
 - **Allowed top-level keys**: `gates`, `protectedPaths` ONLY.
 - **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `compactionCache`, `models`, `routing`, `advisor`, `web`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
 - **Strictly monotonic**: Layer 4 cannot disable or weaken gates or `protectedPaths` defined in Layers 1–3.
-- **Trust gate**: Any new or command-modified gate in Layer 4 is marked `requiresTrust: true` and blocked until the repo path is approved in `<TEA_HOME>/trust.json` via `tea trust approve [path]`.
+- **Trust gate**: Any new, command-modified, or auto-trigger-widened (`before_settle` / `pre_commit`) gate in Layer 4 is marked `requiresTrust: true` and blocked until the repo path is approved in `<TEA_HOME>/trust.json` via `tea trust approve [path]`.
 
 ## 3. Top-Level Sections (Layers 2–3)
 
@@ -75,7 +77,7 @@ Controls default collapse/expand behavior for tool calls and thinking blocks (La
 }
 ```
 
-- `tools`: `"compact"` (default grouped single-line bullet timeline; `Ctrl+O` previews compact 8-line tech-blog code-block cards) or `"expanded"` (alias `"verbose"`: render code-block cards by default with an 8-visual-line preview, expanding up to 40 visual lines on `Ctrl+O`/click; `[copy]` and `/tools copy` always copy 100% untruncated content).
+- `tools`: `"compact"` (default grouped single-line bullet timeline; `Ctrl+O` previews compact 8-line tech-blog code-block cards) or `"expanded"` (alias `"verbose"`: render code-block cards by default with a `maxToolLines`-visual-line preview, expanding up to `Math.max(40, maxToolLines * 5)` visual lines (`40` by default) on `Ctrl+O`/click; `[copy]` and `/tools copy` always copy 100% untruncated content).
 - `thinking`: `"collapsed"` (default; synced to `<TEA_HOME>/settings.json` `hideThinkingBlock: true`) or `"expanded"` (synced to `hideThinkingBlock: false`; expanded thinking renders as a continuous Markdown callout).
 - `maxToolLines` (optional integer clamped to `3..200`, default `8`): visual-line preview cap per tool card output.
 - Persist interactively from any session via `/tools default <compact|expanded>` or `/tools default thinking <collapsed|expanded>`.
@@ -117,7 +119,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 }
 ```
 
-- `enabled` (default `true`): empty-editor ghost-text suggestions in main session and `/btw` (`Tab` accepts). Toggle in-session with `/suggestions [on|off|status]` (persists to Layer 3 `tea.local.json`).
+- `enabled` (default `true`): empty-editor ghost-text suggestions in main session and `/btw` (`Tab` or `→` accepts, repeated `Tab` cycles 1–3 candidates, double-`Tab` on an empty prompt triggers on demand even when auto suggestions are off). Direct physical sessions reuse the warm session prefix at the active `thinkingLevel`; standalone/override/virtual-route runs use `reasoning: "minimal"` (omitted for non-reasoning models). Manage in-session with `/suggestions [on|off|status|model <provider/model|reset>]` (persists to Layer 3 `tea.local.json`).
 - `model` (optional): `"<provider>/<modelId>"` or `"<modelId>"`. Fails closed if unresolved or unauthenticated (never silently falls back to the main model). Set `""` or `null` in Layer 3 to clear a Layer 2 override (omit to use the active session model when no Layer 2 override is set).
 
 ### `autoUpdate`
@@ -150,8 +152,8 @@ Controls compaction-boundary prompt-cache and anti-amnesia optimizations (Layers
 
 - `toolOutputClearing` (default `true`): on `session_compact` boundaries only (never mid-window), persists a monotonic `tea-compaction-cache-watermark` entry that replaces older kept text-only `toolResult` blocks (`>= 600` chars) with deterministic one-line placeholders when doing so saves `>= 8,000` estimated tokens while keeping the newest 3 tool outputs and up to `min(40k, 25% * contextWindow)` tokens verbatim.
 - `antiThrash` (default `true`): pauses repeated `threshold` auto-compactions when post-compaction usage fails to drop below trigger (`verify -> suspended`), re-arming after net growth (`min(50k, 10% * contextWindow)`, capped at 95% window), model tokenizer-family switch, or genuine convergence. Never blocks manual `/compact` or real `"overflow"` recovery.
-- `preserveActiveWork` (default `true`): prevents compaction amnesia with zero extra LLM calls by appending a secret-redacted `<identifiers>` checklist to compaction focus instructions and prepending a bounded `## Active Work` anchor built from branch-local `/plan`, `/todo`, `/workflow`, the earliest user request, and missing verbatim handle carry-over (`<= 25` lines / `3,000` chars).
-- `archiveTranscript` (default `true`): after a compaction succeeds, writes a secret-redacted, greppable Markdown archive (`0600`, `256 MiB` bounded store with oldest-first pruning) under `<TEA_HOME>/compaction-archive/<sessionId>/` and appends a bounded `<compaction_archives>` pointer block (`<= 10` newest files) to the summary so exact error traces, commands, and quotes stay searchable on demand.
+- `preserveActiveWork` (default `true`): replaces cumulative compaction with a bounded rolling state-snapshot (reusing the warm KV-cache prefix on direct physical models when eligible) and zero extra LLM calls; appends a secret-redacted `<identifiers>` checklist (`<= 50` handles / `3,500` chars) to compaction focus instructions, prepends a bounded `## Active Work` anchor built from branch-local `/plan`, `/todo`, `/workflow`, a read-only `Workspace git` snapshot (`<= 20` dirty lines), the earliest user request (`<= 300` chars), standing `Constraints` (`<= 12` lines / `1,500` chars), and missing-handle `Hard facts (verbatim)` (`<= 12` lines / `1,500` chars), and attaches Head-Tail verbatim `<preserved_user_messages>` (up to `2,500` tokens).
+- `archiveTranscript` (default `true`): after a compaction succeeds, writes a secret-redacted, greppable Markdown archive (`0600`, `256 MiB` bounded store with oldest-first pruning) under `<TEA_HOME>/compaction-archive/<sessionId>/` and appends a bounded `<compaction_archives>` pointer block (`<= 3` newest files, chaining earlier archives in headers) to the summary so exact error traces, commands, and quotes stay searchable on demand.
 
 ### `models`
 
@@ -167,6 +169,44 @@ Controls compaction-boundary prompt-cache and anti-amnesia optimizations (Layers
 ```
 
 - `groups` (Layer 2–3 only): optional custom pinned model groups shown ahead of automatic Provider groups in `/model`, `Ctrl+L`, `/agents model`, `/agents` dashboard (`m`), and `/advisor`. Supports exact refs (`provider/id`), model IDs, and `*` glob patterns.
+
+### `routing`
+
+Opt-in native two-tier smart model routing exposing virtual models `tea/<id>` (Layers 2–3 only, merged by `route.id`; stripped in Layer 4 `.tea/config.json`; registers zero virtual models when unconfigured):
+
+```json
+{
+  "routing": {
+    "routes": [
+      {
+        "id": "auto",
+        "name": "Auto (Haiku / Sonnet)",
+        "economy": { "model": "anthropic/claude-haiku-4-5", "effort": "off" },
+        "primary": { "model": "anthropic/claude-sonnet-4-6", "effort": "high" },
+        "fallback": ["openai/gpt-5"],
+        "classifier": { "model": "anthropic/claude-haiku-4-5", "timeoutMs": 3000 },
+        "primarySkills": ["review-code"],
+        "primaryPatterns": ["migration", "security"]
+      },
+      {
+        "id": "auto-effort",
+        "name": "Sonnet Dual Effort",
+        "economy": { "model": "anthropic/claude-sonnet-4-6", "effort": "low" },
+        "primary": { "model": "anthropic/claude-sonnet-4-6", "effort": "high" }
+      }
+    ]
+  }
+}
+```
+
+- `routes[].id` (required): lowercase route identifier matching `/^[a-z0-9][a-z0-9._-]*$/` and must not contain `..`; registered as virtual model `tea/<id>`.
+- `routes[].name` (optional): display label shown in `/model` and `/route status`.
+- `routes[].economy` / `routes[].primary` (required): `{ model: "<provider>/<modelId>" | "<modelId>", effort?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" }`. Same-model dual-effort routes are supported.
+- `routes[].fallback` (optional): ordered list of physical fallback models escalated monotonically on retry (`economy -> primary -> fallback[]`).
+- `routes[].classifier` (optional): `{ model, timeoutMs? }` (`timeoutMs` defaults to `3000`, clamped to `500..15000` with a warning). Receives only secret-redacted text from the last 2 turns and falls back to local quality-conservative heuristics on timeout/error.
+- `routes[].primarySkills` / `routes[].primaryPatterns` (optional): skill names or case-insensitive literal substring hints that force routing to `primary`.
+- Fail-closed validation & unwrapping: every `economy`, `primary`, `fallback[]`, and `classifier` target must resolve to an authenticated non-virtual physical model (validated offline by `tea doctor`). Read-only subagents, `/btw ask`, and prompt suggestions unwrap inherited virtual routes to `economy`; `shell`/`write` subagents and contextual/tangent `/btw` unwrap to `primary`.
+- Manage in-session via `/route [status | pin <primary|economy|auto> | explain | help]` (or select `tea/<id>` in `/model` / `--model tea/<id>`).
 
 ### `advisor`
 
@@ -191,7 +231,7 @@ Opt-in native Model Advisor (Layers 2–3 only; stripped in Layer 4 `.tea/config
 - `summaryModel` (optional): explicit physical model for summarizing overflowing earlier turns (fails closed if configured and invalid). When omitted, auto-selects the active virtual route's `economy` model or the current physical session model, safely falling back to a deterministic action digest on runtime timeout/error.
 - `maxContextChars` (default `48000`, clamped `4000..200000`): outbound context budget (further clamped to the advisor model's context window). High-confidence secrets are redacted before any truncation.
 - `maxCallsPerTurn` (default `2`, clamped `1..5`): maximum autonomous `advisor` tool calls per user turn.
-- Manage in-session via `/advisor [on | off | status | reset | ask <question> | <provider/model> [effort]]`.
+- Manage in-session via `/advisor [on | off | status | reset | ask <question> | cancel | help | <provider/model> [effort]]`.
 
 ### `web`
 
@@ -296,7 +336,7 @@ Controls native `web_search` and `web_fetch` tools backed by standalone REST API
 
 ### `gates`
 
-Allowed in Layers 2–4 (Layer 4 entries are monotonic and require `tea trust approve` when new or command-modified):
+Allowed in Layers 2–4 (Layer 4 entries are monotonic and require `tea trust approve` when new, command-modified, or auto-trigger-widened with `before_settle`/`pre_commit`):
 
 ```json
 {
@@ -317,7 +357,7 @@ Allowed in Layers 2–4 (Layer 4 entries are monotonic and require `tea trust ap
 - Omitted field defaults for new gates: `timeoutMs: 60000`, `enabled: true`, `onMissing: "block"`.
 - Built-in default gate: `id: "tea-guard"`, `command: ["tea-guard", "check", "--format", "agent"]`, `triggers: ["before_settle", "pre_commit", "manual"]`, `timeoutMs: 60000`, `enabled: true`, `onMissing: "warn"` (disabled when `bundledExtensions.teaGuard` is `false` unless overridden in Layers 2–3).
 - `onMissing`: `"warn" | "block"`.
-- Layer 4 monotonic merge on existing higher-trust gates: cannot disable (`enabled: false`) or downgrade `onMissing` from `"block"` to `"warn"`; `triggers` merges as a union (additive only); `timeoutMs` is clamped via `Math.min` (can only tighten); changing `command` marks `requiresTrust: true`.
+- Layer 4 monotonic merge on existing gates: cannot disable (`enabled: false`) or re-enable (`enabled: true` when disabled) a higher-trust gate (stripped with warning); cannot downgrade `onMissing` from `"block"` to `"warn"`; cannot override `timeoutMs` on a higher-trust gate (stripped with warning; `Math.min` tightening applies only when merging onto an existing `project`-layer gate); `triggers` merges as a union (additive only), and adding any new non-`manual` trigger (`before_settle` or `pre_commit`) or changing `command` marks `requiresTrust: true`.
 - Exit-code contract: `0` pass, `1` violation (blocks + bounded auto-remediation), `2`/other/timeout fail-closed.
 
 ### `piSettings` (Synced to `<TEA_HOME>/settings.json` on `tea` launch)
