@@ -568,4 +568,38 @@ describe("extractSessionWorkflowSummary & formatSessionWorkflowSummary", () => {
       vi.useRealTimers();
     }
   });
+
+  it("deduplicates bash hints resolved via cd + --repo-root and stops nested shell scanning past depth 3", () => {
+    const dir = makeTempDir("tea-wf-hints-depth-");
+    const subDir = join(dir, "sub");
+    const runDir = join(dir, ".tea-workflow", "runs", "wf", "r1");
+    mkdirSync(subDir, { recursive: true });
+    mkdirSync(runDir, { recursive: true });
+    const runPath = join(runDir, "run.json");
+    writeFileSync(runPath, JSON.stringify(makeRunJson()), "utf8");
+    const expectedPath = readWorkflowRunSnapshot(runPath)!.runPath;
+
+    // cd + --repo-root=.. + both plain run_ref and trailing JSON run_ref deduplicate to a single verified path
+    const hints = extractWorkflowRunHintsFromBash(
+      "cd sub && tea workflow status --repo-root=.. --run .tea-workflow/runs/wf/r1/run.json",
+      `run_ref: .tea-workflow/runs/wf/r1/run.json\n${JSON.stringify({ run_ref: ".tea-workflow/runs/wf/r1/run.json" })}\n`,
+      dir,
+    );
+    expect(hints).toEqual([expectedPath]);
+    // JSON-only run_ref extraction without --run flag
+    const jsonOnlyHints = extractWorkflowRunHintsFromBash(
+      "cd sub && tea workflow start --repo-root=..",
+      `booting...\n${JSON.stringify({ run_ref: ".tea-workflow/runs/wf/r1/run.json" })}\n`,
+      dir,
+    );
+    expect(jsonOnlyHints).toEqual([expectedPath]);
+
+    // Recursive POSIX single-quoting proves depth 3 succeeds while depth 4 stops fail-closed
+    const wrapSh = (cmd: string) => `sh -c '${cmd.replace(/'/g, "'\\''")}'`;
+    const inner = `tea-workflow status --run '${runPath.replace(/'/g, "'\\''")}'`;
+    const depth3 = wrapSh(wrapSh(wrapSh(inner)));
+    const depth4 = wrapSh(depth3);
+    expect(extractWorkflowRunHintsFromBash(depth3, "", dir)).toEqual([expectedPath]);
+    expect(extractWorkflowRunHintsFromBash(depth4, "", dir)).toEqual([]);
+  });
 });
