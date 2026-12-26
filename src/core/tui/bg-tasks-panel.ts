@@ -14,6 +14,7 @@ import {
   renderPanelBottomRule,
   renderPanelDivider,
   resolveAdaptivePanelViewport,
+  resolveListNavigationIndex,
 } from "./action-hint.js";
 import { type BgTaskRecord, type BgTaskStatus, sanitizeBgLogLine } from "./bg-process-manager.js";
 
@@ -58,12 +59,7 @@ interface BgLogWrapCache {
 }
 
 function sameStringList(a: readonly string[], b: readonly string[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
+  return a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
 }
 
 function wrapLogLinesIncremental(
@@ -120,12 +116,21 @@ export class BgTasksPanelState {
     if (initialLogTaskId) {
       const target = initialLogTaskId.trim().replace(/^#/, "");
       const idx = tasks.findIndex((t) => t.id === target);
-      if (idx >= 0) {
-        this.selectedIndex = idx;
-        this.view = "logs";
-        this.followTail = true;
-      }
+      if (idx >= 0) this.openLogsFor(idx);
     }
+  }
+
+  private openLogsFor(index: number): void {
+    this.selectedIndex = index;
+    this.view = "logs";
+    this.followTail = true;
+  }
+
+  private resetToListView(): void {
+    this.view = "list";
+    this.logScroll = 0;
+    this.followTail = true;
+    this.logWrapCache = null;
   }
 
   updateTasks(next: readonly BgTaskRecord[]): void {
@@ -133,7 +138,7 @@ export class BgTasksPanelState {
     this.tasks = next;
     if (next.length === 0) {
       this.selectedIndex = 0;
-      this.view = "list";
+      this.resetToListView();
       return;
     }
     if (prevId) {
@@ -142,6 +147,7 @@ export class BgTasksPanelState {
         this.selectedIndex = found;
         return;
       }
+      if (this.view === "logs") this.resetToListView();
     }
     if (this.selectedIndex >= next.length) this.selectedIndex = next.length - 1;
   }
@@ -164,9 +170,7 @@ export class BgTasksPanelState {
 
   openTaskLogsAt(index: number): boolean {
     if (this.view !== "list" || index < 0 || index >= this.tasks.length) return false;
-    this.selectedIndex = index;
-    this.view = "logs";
-    this.followTail = true;
+    this.openLogsFor(index);
     return true;
   }
 
@@ -181,7 +185,7 @@ export class BgTasksPanelState {
     if (this.view !== "logs" || delta === 0) return;
     if (delta < 0) this.followTail = false;
     this.logScroll = Math.max(0, Math.min(this.maxLogScroll, this.logScroll + delta));
-    if (this.logScroll >= this.maxLogScroll) this.followTail = true;
+    if (delta > 0 && this.logScroll >= this.maxLogScroll) this.followTail = true;
   }
 
   invalidateWrapCache(): void {
@@ -245,43 +249,18 @@ export class BgTasksPanelState {
   }
 
   private handleListSelectionKey(data: string, total: number): boolean {
-    const pageStep = Math.max(1, this.listViewportRows - 1);
-    if (matchesKey(data, "up") || data === "k") {
-      this.selectedIndex = (this.selectedIndex - 1 + total) % total;
-      return true;
-    }
-    if (matchesKey(data, "down") || data === "j") {
-      this.selectedIndex = (this.selectedIndex + 1) % total;
-      return true;
-    }
-    if (matchesKey(data, "pageUp")) {
-      this.selectedIndex = Math.max(0, this.selectedIndex - pageStep);
-      return true;
-    }
-    if (matchesKey(data, "pageDown")) {
-      this.selectedIndex = Math.min(total - 1, this.selectedIndex + pageStep);
-      return true;
-    }
-    if (matchesKey(data, "home") || data === "g") {
-      this.selectedIndex = 0;
-      return true;
-    }
-    if (matchesKey(data, "end") || data === "G") {
-      this.selectedIndex = total - 1;
+    const nextIdx = resolveListNavigationIndex(data, this.selectedIndex, total, this.listViewportRows - 1);
+    if (nextIdx !== undefined) {
+      this.selectedIndex = nextIdx;
       return true;
     }
     if (/^[1-9]$/.test(data)) {
       const idx = Number(data) - 1;
-      if (idx < total) {
-        this.selectedIndex = idx;
-        this.view = "logs";
-        this.followTail = true;
-      }
+      if (idx < total) this.openLogsFor(idx);
       return true;
     }
     if (matchesKey(data, "enter") || matchesKey(data, "right")) {
-      this.view = "logs";
-      this.followTail = true;
+      this.openLogsFor(this.selectedIndex);
       return true;
     }
     return false;
@@ -299,36 +278,12 @@ export class BgTasksPanelState {
 
   private applyLogScrollKey(data: string): boolean {
     const pageStep = Math.max(1, this.logViewportRows - 1);
-    if (matchesKey(data, "up") || data === "k") {
-      this.followTail = false;
-      this.logScroll = Math.max(0, this.logScroll - 1);
-      return true;
-    }
-    if (matchesKey(data, "down") || data === "j") {
-      this.logScroll = Math.min(this.maxLogScroll, this.logScroll + 1);
-      if (this.logScroll >= this.maxLogScroll) this.followTail = true;
-      return true;
-    }
-    if (matchesKey(data, "pageUp")) {
-      this.followTail = false;
-      this.logScroll = Math.max(0, this.logScroll - pageStep);
-      return true;
-    }
-    if (matchesKey(data, "pageDown")) {
-      this.logScroll = Math.min(this.maxLogScroll, this.logScroll + pageStep);
-      if (this.logScroll >= this.maxLogScroll) this.followTail = true;
-      return true;
-    }
-    if (matchesKey(data, "home") || data === "g") {
-      this.followTail = false;
-      this.logScroll = 0;
-      return true;
-    }
-    if (matchesKey(data, "end") || data === "G") {
-      this.followTail = true;
-      this.logScroll = this.maxLogScroll;
-      return true;
-    }
+    if (matchesKey(data, "up") || data === "k") { this.scrollLogsByDelta(-1); return true; }
+    if (matchesKey(data, "down") || data === "j") { this.scrollLogsByDelta(1); return true; }
+    if (matchesKey(data, "pageUp")) { this.scrollLogsByDelta(-pageStep); return true; }
+    if (matchesKey(data, "pageDown")) { this.scrollLogsByDelta(pageStep); return true; }
+    if (matchesKey(data, "home") || data === "g") { this.followTail = false; this.logScroll = 0; return true; }
+    if (matchesKey(data, "end") || data === "G") { this.followTail = true; this.logScroll = this.maxLogScroll; return true; }
     return false;
   }
 
@@ -353,19 +308,20 @@ function clamp(line: string, width: number): string {
 
 const BG_STATUS_BADGE_WIDTH = 7;
 
-function statusStyle(status: BgTaskStatus): { glyph: string; color: FooterThemeColor; label: string } {
-  if (status === "running") return { glyph: "●", color: "warning", label: "running" };
-  if (status === "exited") return { glyph: "✓", color: "success", label: "done" };
-  if (status === "stopped") return { glyph: "○", color: "dim", label: "stopped" };
-  return { glyph: "✗", color: "error", label: "failed" };
-}
+const STATUS_STYLES: Record<BgTaskStatus, { glyph: string; color: FooterThemeColor; label: string }> = {
+  running: { glyph: "●", color: "warning", label: "running" },
+  exited: { glyph: "✓", color: "success", label: "done" },
+  stopped: { glyph: "○", color: "dim", label: "stopped" },
+  failed: { glyph: "✗", color: "error", label: "failed" },
+};
 
 function formatTaskMeta(task: BgTaskRecord, nowMs: number): string {
   const elapsed = formatSubagentDuration(Math.max(0, (task.endedAt ?? nowMs) - task.startedAt));
   if (task.status === "running") {
     return [task.pid ? `pid ${task.pid}` : undefined, elapsed, `${task.lineCount} lines`].filter(Boolean).join(" · ");
   }
-  const exitTag = task.exitCode !== null ? `exit ${task.exitCode}` : task.signal ? task.signal : task.status;
+  const cleanSignal = task.signal ? sanitizeBgLogLine(task.signal) : "";
+  const exitTag = task.exitCode !== null ? `exit ${task.exitCode}` : cleanSignal || task.status;
   return [exitTag, elapsed].filter(Boolean).join(" · ");
 }
 
@@ -417,10 +373,10 @@ function renderListView(
   for (let i = start; i < end; i += 1) {
     const task = snap.tasks[i]!;
     const focused = i === snap.selectedIndex;
-    const st = statusStyle(task.status);
+    const st = STATUS_STYLES[task.status];
     const cursor = focused ? theme.bold(theme.fg("accent", "›")) : " ";
     const num = i < 9 ? String(i + 1) : "·";
-    const idStyled = theme.bold(theme.fg(focused ? "accent" : "text", task.id));
+    const idStyled = theme.bold(theme.fg(focused ? "accent" : "text", sanitizeBgLogLine(task.id)));
     const right = theme.fg("dim", formatTaskMeta(task, nowMs));
     const statusBadge = `${theme.fg(st.color, st.glyph)} ${theme.fg(st.color, st.label.padEnd(BG_STATUS_BADGE_WIDTH))}`;
     const leftPrefix = ` ${cursor} ${theme.fg(focused ? "accent" : "dim", num)} ${statusBadge} ${idStyled}  `;
@@ -428,7 +384,7 @@ function renderListView(
     const rightW = measureVisibleWidth(right);
     const showRight = width - prefixW - rightW - 2 >= 10;
     const labelBudget = Math.max(4, showRight ? width - prefixW - rightW - 2 : width - prefixW - 1);
-    const label = truncateAnsiToWidth(task.label, labelBudget, "…");
+    const label = truncateAnsiToWidth(sanitizeBgLogLine(task.label), labelBudget, "…");
     const leftText = `${leftPrefix}${theme.fg(focused ? "text" : "muted", label)}`;
     taskRowMap.set(lines.length, i);
     lines.push(clamp(showRight ? alignRow(leftText, right, width) : leftText, width));
@@ -481,11 +437,11 @@ function renderLogsView(
       ? ` · ${snap.logScroll + 1}-${Math.min(wrapped.length, snap.logScroll + viewportRows)}/${wrapped.length}`
       : "";
   const liveTag = task.status === "running" && snap.followTail ? " · LIVE" : "";
-  const title = `${task.id} · ${task.label} (${formatTaskMeta(task, nowMs)}${rangeTag}${liveTag})`;
+  const title = `${sanitizeBgLogLine(task.id)} · ${sanitizeBgLogLine(task.label)} (${formatTaskMeta(task, nowMs)}${rangeTag}${liveTag})`;
 
   const lines: string[] = [
     renderPanelDivider(title, width, theme),
-    clamp(`  ${theme.fg("dim", `$ ${task.command}`)}`, width),
+    clamp(`  ${theme.fg("dim", `$ ${sanitizeBgLogLine(task.command)}`)}`, width),
     "",
     ...visible.map((l) => clamp(`  ${l}`, width)),
   ];
@@ -501,7 +457,7 @@ function renderLogsView(
 
 export function formatBgTaskSummaryLine(task: BgTaskRecord, nowMs = Date.now()): string {
   const detail = formatTaskMeta(task, nowMs);
-  return `${task.id} [${task.status}] ${task.label} (${detail})`;
+  return `${sanitizeBgLogLine(task.id)} [${task.status}] ${sanitizeBgLogLine(task.label)} (${detail})`;
 }
 
 export function renderBgCallLines(args: unknown, width: number, theme: FooterThemeAdapter, padX: number): string[] {

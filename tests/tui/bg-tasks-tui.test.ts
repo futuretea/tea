@@ -14,7 +14,13 @@ import {
   stripAnsi,
 } from "../../src/core/tui-footer.js";
 import { BgProcessManager } from "../../src/core/tui/bg-process-manager.js";
-import { BgTasksPanelState, renderActiveBgTasksWidgetLines, renderBgCallLines, renderBgTasksPanel } from "../../src/core/tui/bg-tasks-panel.js";
+import {
+  BgTasksPanelState,
+  formatBgTaskSummaryLine,
+  renderActiveBgTasksWidgetLines,
+  renderBgCallLines,
+  renderBgTasksPanel,
+} from "../../src/core/tui/bg-tasks-panel.js";
 import {
   BG_TASKS_STATUS_KEY,
   BG_TASKS_WIDGET_KEY,
@@ -1161,5 +1167,81 @@ describe("background_task wakeOnExit delivery", () => {
     expect(mountedWidget!.handleMouse?.({ type: "click", button: "left", x: 4, y: 0 })).toEqual({ handled: true });
     expect(opened).toEqual([started.id]);
     mountedWidget?.dispose?.();
+  });
+
+  it("sanitizes untrusted task metadata across panel/summary renderers and exits logs view when inspected task is evicted", () => {
+    const dirtyTask = {
+      id: "sh-1\x1b]2;pwn\x07\n",
+      label: "dev \x1b[31mserver\u202e\nspoof",
+      command: "echo \x1b]52;c;YQ==\x07\nhi",
+      cwd: "/tmp/demo",
+      pid: null,
+      status: "failed" as const,
+      startedAt: 1000,
+      endedAt: 2500,
+      exitCode: null,
+      signal: "SIGKILL\x1b[31m\nFAKE",
+      lineCount: 2,
+      droppedLines: 0,
+    };
+    const fallbackTask = {
+      id: "sh-2",
+      label: "healthy-task",
+      command: "echo ok",
+      cwd: "/tmp/demo",
+      pid: 9001,
+      status: "running" as const,
+      startedAt: 2000,
+      exitCode: null,
+      signal: null,
+      lineCount: 1,
+      droppedLines: 0,
+    };
+
+    const summary = formatBgTaskSummaryLine(dirtyTask, 3000);
+    expect(summary).not.toMatch(/[\x1b\r\n\u202e]/);
+    expect(summary).toContain("sh-1");
+    expect(summary).toContain("SIGKILL");
+
+    const state = new BgTasksPanelState([dirtyTask, fallbackTask]);
+    const listLines = renderBgTasksPanel(state, () => ["line 1"], 80, ANSI_THEME, () => 3000);
+    for (const line of listLines) {
+      expect(line).not.toContain("\n");
+      expect(line).not.toContain("\u202e");
+      expect(line).not.toContain("\x1b]");
+      expect(measureVisibleWidth(line)).toBeLessThanOrEqual(80);
+    }
+
+    // Open logs view on dirtyTask: when maxLogScroll === 0, up/k/PageUp/wheel-up MUST keep followTail === false
+    expect(state.openTaskLogsAt(0)).toBe(true);
+    state.syncLogBounds(0, 14);
+    state.handleInput("k");
+    expect(state.snapshot.followTail).toBe(false);
+    state.scrollLogsByDelta(1);
+    expect(state.snapshot.followTail).toBe(true);
+    state.scrollLogsByDelta(-1);
+    expect(state.snapshot.followTail).toBe(false);
+
+    // Render >14 log lines so logScroll > 0 immediately before eviction, proving resetToListView clears it
+    const manyLogs = Array.from({ length: 30 }, (_, i) => `log line ${i + 1}`);
+    const logsLines = renderBgTasksPanel(state, () => manyLogs, 80, ANSI_THEME, () => 3000);
+    for (const line of logsLines) {
+      expect(line).not.toContain("\n");
+      expect(line).not.toContain("\u202e");
+      expect(line).not.toContain("\x1b]");
+      expect(measureVisibleWidth(line)).toBeLessThanOrEqual(80);
+    }
+    state.handleInput("G");
+    state.scrollLogsByDelta(-3);
+    expect(state.snapshot.view).toBe("logs");
+    expect(state.snapshot.logScroll).toBeGreaterThan(0);
+    expect(state.snapshot.followTail).toBe(false);
+
+    // Evicting inspected task while other tasks remain MUST return to list view and reset stale scroll state
+    state.updateTasks([fallbackTask]);
+    expect(state.snapshot.view).toBe("list");
+    expect(state.snapshot.selectedTask?.id).toBe("sh-2");
+    expect(state.snapshot.logScroll).toBe(0);
+    expect(state.snapshot.followTail).toBe(true);
   });
 });
