@@ -235,6 +235,28 @@ describe("todo -> TWL export", () => {
 });
 
 describe("todo TUI rendering & subagent isolation", () => {
+  it("separates the focused title and status rail, dropping the rail before the title", () => {
+    const state = {
+      revision: 1,
+      tasks: [
+        { id: "read", title: "Inspect", status: "done" as const },
+        { id: "ui", title: "调整任务状态与文字间距", status: "in_progress" as const },
+        { id: "verify", title: "Verify", status: "pending" as const, blockedBy: ["ui"] },
+        { id: "ship", title: "Release", status: "blocked" as const, note: "Awaiting approval" },
+      ],
+    };
+    for (const width of [60, 80, 100, 120, 160]) {
+      const [bar, blocked] = renderTodoActiveWidgetLines(state, width, ANSI_THEME).map(stripAnsi);
+      expect(bar).toContain("/todo  1/4   ●  调整任务状态与文字间距");
+      expect(bar?.match(/todo/gi)).toHaveLength(1);
+      if (width >= 80) expect(bar).toContain("✓ read   ● ui   · verify   ◐ ship");
+      else expect(bar).not.toContain("✓ read");
+      expect(blocked).toContain("Blocked (ship)  Release: Awaiting approval");
+    }
+    const ready = { revision: 2, tasks: [{ id: "next", title: "Verify", status: "pending" as const }] };
+    expect(stripAnsi(renderTodoActiveWidgetLines(ready, 80, ANSI_THEME)[0]!)).toContain("○  ready: Verify");
+  });
+
   it("sanitizes ANSI/OSC/BiDi escapes and fits 60/80/120 columns without overflow", () => {
     const dirtyState = {
       revision: 2,

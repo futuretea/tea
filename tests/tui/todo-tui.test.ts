@@ -429,7 +429,17 @@ describe("/todo inline panel, non-TUI fallback, and TWL export guardrails", () =
       hLive.ctx,
     );
 
-    await hLive.commands.get("todo")!.handler("", hLive.ctx);
+    const factory = hLive.widgets.get(TODO_WIDGET_KEY)!.factory as (tui: unknown, theme: FooterThemeAdapter) => {
+      render(width: number): string[];
+      handleMouse(event: { type: string; button: string; y: number }): unknown;
+    };
+    const bar = factory({}, ANSI_THEME);
+    expect(bar.render(80).map(stripAnsi).join("\n")).toContain("Review PR");
+    const opening = hLive.commands.get("todo")!.handler("", hLive.ctx);
+    expect(bar.render(80)).toEqual([]);
+    expect(bar.handleMouse({ type: "click", button: "left", y: 0 })).toBeUndefined();
+    await opening;
+    expect(bar.render(80).map(stripAnsi).join("\n")).toContain("Review PR");
     const panel = hLive.getLastMountedPanel() as {
       capturesViewportInput?: boolean;
       state?: { snapshot: { selectedIndex: number } };
@@ -455,6 +465,9 @@ describe("/todo inline panel, non-TUI fallback, and TWL export guardrails", () =
     (hLive.ctx as { signal?: AbortSignal }).signal = aborted.signal;
     await hLive.commands.get("todo")!.handler("", hLive.ctx);
     (hLive.ctx as { signal?: AbortSignal }).signal = undefined;
+    expect(bar.handleMouse({ type: "click", button: "left", y: 0 })).toEqual({ handled: true });
+    expect(hLive.getLastMountedPanel()).not.toBe(panel);
+    expect(bar.render(80)).toEqual([]);
 
     // Non-TUI fallback
     const headless = createTodoHarness({ hasUI: true, mode: "print" });
@@ -586,6 +599,8 @@ describe("/todo inline panel, non-TUI fallback, and TWL export guardrails", () =
     expect(expandedComp?.handleMouse).toBeUndefined();
     const expandedLines = expandedComp?.render(80) ?? [];
     expect(expandedLines.map(stripAnsi).join("\n")).toContain("Implement");
+    expect(stripAnsi(expandedLines[0]!)).toContain("1/2 done");
+    expect(expandedLines.map(stripAnsi).join("\n").match(/Implement/g)).toHaveLength(1);
 
     // All-done and all-skipped updates: widget auto-hides, collapsed transcript card renders terminal summary.
     const doneRes = await todoWrite.execute(

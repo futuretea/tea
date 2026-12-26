@@ -95,6 +95,7 @@ function firstResultText(result: { content: ReadonlyArray<{ type: string; text?:
 }
 
 function syncTodoWidget(
+  runtime: TodoRuntime,
   ctx: ExtensionContext,
   state: TodoBranchState,
   onActivate?: (targetCtx: ExtensionContext) => void,
@@ -109,12 +110,12 @@ function syncTodoWidget(
   ui.setWidget(
     TODO_WIDGET_KEY,
     (_tui, theme) => {
-      let lastLineCount = 1;
+      let lastLineCount = 0;
       const comp = makeCachedLinesComponent((w) => {
-        const lines = renderTodoActiveWidgetLines(state, w, theme);
+        const lines = runtime.activePanel ? [] : renderTodoActiveWidgetLines(state, w, theme);
         lastLineCount = lines.length;
         return lines;
-      });
+      }, () => runtime.activePanel ? "panel" : "bar");
       return {
         ...comp,
         handleMouse: (event: TuiMouseEventLike) => {
@@ -143,7 +144,7 @@ function clearTodoTasks(
   const cleared = createEmptyTodoState(current.revision + 1);
   persistSessionTodoState(pi, cleared);
   runtime.midRunRecoveryPending = false;
-  syncTodoWidget(ctx, cleared, onActivate);
+  syncTodoWidget(runtime, ctx, cleared, onActivate);
   runtime.activePanel?.updateState(cleared);
   ctx.ui?.notify?.("Cleared session todo list.", "info");
 }
@@ -184,7 +185,7 @@ function executeTodoWrite(
   };
   persistSessionTodoState(pi, next);
   runtime.midRunRecoveryPending = false;
-  syncTodoWidget(ctx, next, onActivate);
+  syncTodoWidget(runtime, ctx, next, onActivate);
   runtime.activePanel?.updateState(next);
 
   return {
@@ -288,7 +289,7 @@ function registerTodoLifecycleHooks(
       panel?.forceClose();
     }
     const state = readSessionTodoState(ctx);
-    syncTodoWidget(ctx, state, onActivate);
+    syncTodoWidget(runtime, ctx, state, onActivate);
     runtime.activePanel?.updateState(state);
     return state;
   };
@@ -307,13 +308,13 @@ function registerTodoLifecycleHooks(
     const panel = runtime.activePanel;
     runtime.activePanel = null;
     panel?.forceClose();
-    syncTodoWidget(ctx, createEmptyTodoState(0));
+    syncTodoWidget(runtime, ctx, createEmptyTodoState(0));
   });
 
   pi.on("before_agent_start", (_event, ctx) => {
     runtime.midRunRecoveryPending = false;
     const state = readSessionTodoState(ctx);
-    syncTodoWidget(ctx, state, onActivate);
+    syncTodoWidget(runtime, ctx, state, onActivate);
     const windowState = restoreLastContextTodoState(ctx);
     const sync = buildTodoContextSyncNotice(state, windowState);
     return sync.message ? { message: sync.message } : undefined;

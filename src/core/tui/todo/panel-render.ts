@@ -1,9 +1,5 @@
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
-import {
-  type FooterThemeAdapter,
-  measureVisibleWidth,
-  truncateAnsiToWidth,
-} from "../tui-primitives.js";
+import { type FooterThemeAdapter, truncateAnsiToWidth } from "../tui-primitives.js";
 import {
   type ActionHintItem,
   computeBoundedListWindow,
@@ -62,10 +58,10 @@ function renderTodoCompactRail(
     const label = entry.readiness === "active"
       ? theme.bold(theme.fg("text", safeId))
       : theme.fg(entry.readiness === "done" || entry.readiness === "skipped" ? "muted" : "dim", safeId);
-    return `${glyph}${label}`;
+    return `${glyph} ${label}`;
   });
-  const suffix = ordered.length > maxItems ? theme.fg("dim", ` +${ordered.length - maxItems}`) : "";
-  return `${items.join(theme.fg("dim", " "))}${suffix}`;
+  if (ordered.length > maxItems) items.push(theme.fg("dim", `+${ordered.length - maxItems}`));
+  return items.join("   ");
 }
 
 export function renderTodoActiveWidgetLines(
@@ -74,35 +70,29 @@ export function renderTodoActiveWidgetLines(
   theme: FooterThemeAdapter,
 ): string[] {
   if (!state || state.tasks.length === 0) return [];
-  const analysis = analyzeTodoGraph(state.tasks);
-  const { stats, ordered } = analysis;
+  const { stats, ordered } = analyzeTodoGraph(state.tasks);
   if (stats.remaining === 0) return [];
 
   const safeWidth = Math.max(1, Math.floor(width));
-  const sep = theme.fg("dim", " · ");
-  const headerColor = stats.blocked > 0 ? "warning" : "accent";
-  const prefix = theme.bold(theme.fg(headerColor, "▸ Todo"));
-  const progress = theme.fg("muted", `(${stats.done}/${stats.total})`);
-  const activeEntry = ordered.find((e) => e.readiness === "active");
-  const nextReady = ordered.find((e) => e.readiness === "ready");
-  const focusLabel = activeEntry
-    ? `${theme.fg("accent", "●")} ${theme.fg("text", sanitizeTerminalInlineText(activeEntry.item.title))}`
-    : nextReady
-      ? `${theme.fg("accent", "○")} ${theme.fg("muted", `ready: ${sanitizeTerminalInlineText(nextReady.item.title)}`)}`
-      : theme.fg("muted", `${stats.remaining} remaining`);
-  const panelHint = theme.fg("dim", "/todo");
+  const prefix = theme.bold(theme.fg(stats.blocked > 0 ? "warning" : "accent", "▸ /todo"));
+  const progress = theme.fg("muted", `${stats.done}/${stats.total}`);
+  const focus = ordered.find((e) => e.readiness === "active") ?? ordered.find((e) => e.readiness === "ready");
+  let summary = theme.fg("muted", `${stats.remaining} remaining`);
+  if (focus) {
+    const title = sanitizeTerminalInlineText(focus.item.title);
+    const label = focus.readiness === "active" ? theme.fg("text", title) : theme.fg("muted", `ready: ${title}`);
+    summary = `${formatTodoReadinessGlyph(focus.readiness, theme)}  ${label}`;
+  }
+  const left = ` ${prefix}  ${progress}   ${summary}`;
   const rail = renderTodoCompactRail(ordered, theme);
-  const withRail = ` ${prefix} ${progress}${sep}${focusLabel}${rail ? `${sep}${rail}` : ""}${sep}${panelHint}`;
-  const compact = ` ${prefix} ${progress}${sep}${focusLabel}${sep}${panelHint}`;
-  const primary = measureVisibleWidth(withRail) <= safeWidth ? withRail : compact;
-
-  const lines: string[] = [truncateAnsiToWidth(primary, safeWidth)];
+  const lines = [alignRowWithDroppableHint(left, rail, safeWidth, 4)];
   const firstBlocked = ordered.find((e) => e.readiness === "blocked");
   if (firstBlocked) {
     const title = sanitizeTerminalInlineText(firstBlocked.item.title);
     const note = firstBlocked.item.note ? `: ${sanitizeTerminalInlineText(firstBlocked.item.note)}` : "";
     const more = stats.blocked > 1 ? ` (+${stats.blocked - 1} more)` : "";
-    const blockedLine = `   ${theme.fg("dim", "⎿")} ${theme.fg("warning", `Blocked (${sanitizeTerminalInlineText(firstBlocked.item.id)})`)}${theme.fg("muted", ` ${title}${note}${more}`)}`;
+    const status = theme.fg("warning", `Blocked (${sanitizeTerminalInlineText(firstBlocked.item.id)})`);
+    const blockedLine = `   ${theme.fg("dim", "⎿")} ${status}  ${theme.fg("muted", `${title}${note}${more}`)}`;
     lines.push(truncateAnsiToWidth(blockedLine, safeWidth));
   }
   return lines;
@@ -150,16 +140,13 @@ export function renderTodoWriteResultLines(
 
   const { stats, ordered } = analyzeTodoGraph(state.tasks);
   const isAllDone = stats.remaining === 0;
-  // In-progress updates are already pinned in the aboveEditor `tea-todo-active` widget;
-  // suppress collapsed intermediate transcript lines while keeping terminal/error/expanded views.
+  // The live widget or open panel already shows intermediate progress.
   if (!expanded && !isAllDone) return [];
 
-  const active = ordered.find((e) => e.readiness === "active");
   const icon = isAllDone ? theme.fg("success", "✓") : stats.blocked > 0 ? theme.fg("warning", "◐") : theme.fg("accent", "●");
-  const activeSuffix = active ? ` · ● ${sanitizeTerminalInlineText(active.item.title)}` : "";
   const headline = isAllDone
     ? `Todo complete (${stats.done}/${stats.total})`
-    : `Todo (${stats.done}/${stats.total} done${activeSuffix})`;
+    : `Todo (${stats.done}/${stats.total} done)`;
   const cue = expanded ? "" : ` ${formatExpandCue("ctrl+o to expand", theme)}`;
   const lines: string[] = [
     truncateAnsiToWidth(`${pad}${icon} ${theme.fg("text", headline)}${cue}`, safeWidth),
