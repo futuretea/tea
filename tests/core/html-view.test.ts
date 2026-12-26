@@ -585,4 +585,153 @@ describe("createHtmlBrowserSession with mocked CDP transport", () => {
     expect(disposeSpy).toHaveBeenCalledTimes(1);
     expect(cdpCloseSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("fails fast on pre-aborted or asset-server-aborted signal without launching Chromium, and closes popup targets", async () => {
+    const cwd = makeTempDir("tea-html-preabort-");
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const startServerSpy = vi.fn();
+    const launchSpy = vi.fn();
+
+    await expect(
+      createHtmlBrowserSession({
+        executablePath: "/mock/chrome",
+        source: { kind: "inline", html: "<p>pre-abort</p>" },
+        cwd,
+        initialViewport: { widthPx: 720, heightPx: 360 },
+        signal: preAborted.signal,
+        callbacks: {
+          onFrame: () => {},
+          onBridgeSubmit: vi.fn(),
+          onBridgeCancel: vi.fn(),
+          onStatus: vi.fn(),
+          onFatalError: vi.fn(),
+        },
+        deps: {
+          startAssetServer: startServerSpy,
+          launchChromium: launchSpy,
+        },
+      }),
+    ).rejects.toThrow("aborted before startup");
+    expect(startServerSpy).not.toHaveBeenCalled();
+    expect(launchSpy).not.toHaveBeenCalled();
+
+    // Abort arriving while startAssetServer is resolving closes the server and skips Chromium launch
+    const midAbort = new AbortController();
+    const serverCloseSpy = vi.fn(async () => {});
+    await expect(
+      createHtmlBrowserSession({
+        executablePath: "/mock/chrome",
+        source: { kind: "inline", html: "<p>mid-abort</p>" },
+        cwd,
+        initialViewport: { widthPx: 720, heightPx: 360 },
+        signal: midAbort.signal,
+        callbacks: {
+          onFrame: () => {},
+          onBridgeSubmit: vi.fn(),
+          onBridgeCancel: vi.fn(),
+          onStatus: vi.fn(),
+          onFatalError: vi.fn(),
+        },
+        deps: {
+          startAssetServer: async () => {
+            midAbort.abort();
+            return {
+              origin: "http://127.0.0.1:41234",
+              nonce: "abc123",
+              entryUrl: "http://127.0.0.1:41234/abc123/index.html",
+              close: serverCloseSpy,
+            };
+          },
+          launchChromium: launchSpy,
+        },
+      }),
+    ).rejects.toThrow("aborted during startup");
+    expect(serverCloseSpy).toHaveBeenCalledTimes(1);
+    expect(launchSpy).not.toHaveBeenCalled();
+
+    // Popup page targets are closed, subframe file:// is blocked while https:// continues, and destroyed contexts lose bridge trust
+    const sent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
+    const eventHandlers = new Set<(ev: CdpEventEnvelope) => void>();
+    const mockCdp: CdpTransport = {
+      async send<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<T> {
+        sent.push({ method, params, sessionId });
+        if (method === "Target.createTarget") return { targetId: "t-main" } as T;
+        if (method === "Target.attachToTarget") return { sessionId: "s-main" } as T;
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "f-main" } } } as T;
+        return {} as T;
+      },
+      onEvent(listener) {
+        eventHandlers.add(listener);
+        return () => eventHandlers.delete(listener);
+      },
+      onClose: () => () => {},
+      async close() {},
+    };
+    const mockChromium: LaunchedChromium = {
+      wsEndpoint: "ws://127.0.0.1:9222/devtools/browser/test",
+      pid: 99997,
+      userDataDir: "/tmp/mock-profile-3",
+      dispose: vi.fn(async () => {}),
+      disposeSync: vi.fn(),
+    };
+    const submissions: unknown[] = [];
+    const session = await createHtmlBrowserSession({
+      executablePath: "/mock/chrome",
+      source: { kind: "inline", html: "<p>events</p>" },
+      cwd,
+      initialViewport: { widthPx: 720, heightPx: 360 },
+      callbacks: {
+        onFrame: () => {},
+        onBridgeSubmit: (data) => submissions.push(data),
+        onBridgeCancel: vi.fn(),
+        onStatus: vi.fn(),
+        onFatalError: vi.fn(),
+      },
+      deps: {
+        launchChromium: async () => mockChromium,
+        connectCdp: async () => mockCdp,
+      },
+    });
+    const emit = (ev: CdpEventEnvelope) => {
+      for (const h of eventHandlers) h(ev);
+    };
+    const addScriptCall = sent.find((c) => c.method === "Page.addScriptToEvaluateOnNewDocument");
+    const bridgeNonce = /const nonce = "([0-9a-f]+)"/.exec(String(addScriptCall?.params?.source ?? ""))![1]!;
+
+    emit({ method: "Target.targetCreated", params: { targetInfo: { type: "page", targetId: "t-popup" } } });
+    expect(sent.some((c) => c.method === "Target.closeTarget" && c.params?.targetId === "t-popup")).toBe(true);
+
+    emit({
+      method: "Fetch.requestPaused",
+      params: { requestId: "r-sub-ok", frameId: "f-child", request: { url: "https://example.com/embed" } },
+      sessionId: "s-main",
+    });
+    emit({
+      method: "Fetch.requestPaused",
+      params: { requestId: "r-sub-bad", frameId: "f-child", request: { url: "file:///etc/hosts" } },
+      sessionId: "s-main",
+    });
+    expect(sent.some((c) => c.method === "Fetch.continueRequest" && c.params?.requestId === "r-sub-ok")).toBe(true);
+    expect(sent.some((c) => c.method === "Fetch.failRequest" && c.params?.requestId === "r-sub-bad")).toBe(true);
+
+    emit({
+      method: "Runtime.executionContextCreated",
+      params: { context: { id: 42, auxData: { isDefault: true, frameId: "f-main" } } },
+      sessionId: "s-main",
+    });
+    emit({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 42 }, sessionId: "s-main" });
+    emit({
+      method: "Runtime.bindingCalled",
+      params: {
+        name: "__teaBridgeInternal",
+        executionContextId: 42,
+        payload: JSON.stringify({ nonce: bridgeNonce, action: "submit", data: { stale: true } }),
+      },
+      sessionId: "s-main",
+    });
+    expect(submissions).toEqual([]);
+
+    await session.close();
+  });
 });

@@ -7,15 +7,14 @@ import {
   buildHtmlFrameSnapshot,
   buildTeaBridgeBootstrapScript,
   clampHtmlViewportSize,
-  parseBridgePayload,
 } from "./bridge.js";
 import {
   connectCdpWebSocket,
   launchHeadlessChromium,
-  type CdpEventEnvelope,
   type CdpTransport,
   type LaunchedChromium,
 } from "./cdp-client.js";
+import { HtmlCdpEventRouter } from "./cdp-events.js";
 import type { CdpDispatchCommand, HtmlPagePixelSize } from "./input-mapper.js";
 import type { HtmlViewSource } from "./schema.js";
 
@@ -79,19 +78,10 @@ export interface HtmlBrowserSession {
   disposeSync(): void;
 }
 
-function isAllowedSubframeUrl(url: string): boolean {
-  const lower = url.toLowerCase();
-  return (
-    lower === "about:blank" ||
-    lower.startsWith("http://") ||
-    lower.startsWith("https://") ||
-    lower.startsWith("data:")
-  );
-}
-
 function raceWithTimeout(promise: Promise<unknown>, ms: number): Promise<void> {
   return new Promise<void>((done) => {
     const timer = setTimeout(done, ms);
+    timer.unref?.();
     void promise.then(
       () => {
         clearTimeout(timer);
@@ -110,7 +100,7 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
   private readonly bridgeNonce: string;
   private readonly imageFormat: HtmlFrameImageFormat;
   private readonly callbacks: HtmlBrowserSessionCallbacks;
-  private readonly mainExecutionContextIds = new Set<number>();
+  private readonly eventRouter: HtmlCdpEventRouter;
   private readonly inputCoalescer: HtmlInputCoalescer;
   private chromium: LaunchedChromium | null = null;
   private cdp: CdpTransport | null = null;
@@ -118,7 +108,6 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
   private closing = false;
   private fullyClosed = false;
   private closePromise: Promise<void> | null = null;
-  private bridgeSettled = false;
   private sessionId = "";
   private mainTargetId = "";
   private mainFrameId = "";
@@ -139,6 +128,26 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
     this.imageFormat = options.imageFormat ?? "png";
     this.callbacks = options.callbacks;
     this.currentSize = clampHtmlViewportSize(options.initialViewport);
+    this.eventRouter = new HtmlCdpEventRouter({
+      bridgeNonce: this.bridgeNonce,
+      allowedMainFramePrefix: `${this.assetServer.origin}/${this.assetServer.nonce}/`,
+      imageFormat: this.imageFormat,
+      callbacks: this.callbacks,
+      isClosing: () => this.closing,
+      getCdp: () => this.cdp,
+      getSessionId: () => this.sessionId,
+      getMainTargetId: () => this.mainTargetId,
+      getMainFrameId: () => this.mainFrameId,
+      getCurrentSize: () => this.currentSize,
+      onScreencastFrame: (frame, ackId) => {
+        this.screencastCount += 1;
+        this.deliverFrame(frame, ackId);
+      },
+      ackScreencastFrame: (ackId) => this.ackScreencastFrame(ackId),
+      onDocumentReady: () => {
+        if (this.screencastCount === 0) this.captureFallbackScreenshot();
+      },
+    });
     this.inputCoalescer = new HtmlInputCoalescer((cmd) => {
       if (this.closing || !this.cdp || !this.sessionId) return;
       void this.cdp.send(cmd.method, cmd.params, this.sessionId).catch(() => {});
@@ -161,6 +170,9 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
     };
     options.signal?.addEventListener("abort", onAbort, { once: true });
     try {
+      if (options.signal?.aborted || this.closing) {
+        throw new Error("HTML view session aborted during startup.");
+      }
       const launched = await launchBrowser({
         executablePath: options.executablePath,
         ...(options.env ? { env: options.env } : {}),
@@ -179,9 +191,9 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
         throw new Error("HTML view session aborted during startup.");
       }
       this.cdp = connectedCdp;
-      this.unsubEvent = this.cdp.onEvent((event) => this.handleCdpEvent(event));
+      this.unsubEvent = this.cdp.onEvent((event) => this.eventRouter.handleEvent(event));
       this.unsubClose = this.cdp.onClose((reason) => {
-        if (!this.closing && !this.bridgeSettled) this.callbacks.onFatalError(reason);
+        if (!this.closing && !this.eventRouter.isBridgeSettled()) this.callbacks.onFatalError(reason);
       });
       await this.configureTargetAndNavigate(options.signal);
     } catch (err) {
@@ -345,6 +357,7 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
       this.fallbackTimer = null;
       if (this.screencastCount === 0) this.captureFallbackScreenshot();
     }, INITIAL_FALLBACK_SCREENSHOT_MS);
+    this.fallbackTimer.unref?.();
   }
 
   private startScreencast(cdp: CdpTransport, size: HtmlPagePixelSize): Promise<unknown> {
@@ -425,6 +438,7 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
       this.callbacks.onFrame(latest);
       this.ackScreencastFrame(latestAck);
     }, Math.max(4, FRAME_THROTTLE_MS - elapsed));
+    this.frameTimer.unref?.();
   }
 
   private captureFallbackScreenshot(): void {
@@ -441,138 +455,12 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
       })
       .catch(() => {});
   }
-
-  private handleBridgePayload(rawPayload: string): void {
-    if (this.closing || this.bridgeSettled) return;
-    const outcome = parseBridgePayload(rawPayload, this.bridgeNonce);
-    if (outcome.kind === "error") {
-      this.callbacks.onStatus?.(outcome.message);
-      return;
-    }
-    if (outcome.kind === "cancel") {
-      this.bridgeSettled = true;
-      this.callbacks.onBridgeCancel(outcome.reason);
-      return;
-    }
-    if (outcome.kind === "submit") {
-      this.bridgeSettled = true;
-      this.callbacks.onBridgeSubmit(outcome.data, outcome.serializedJson);
-    }
-  }
-
-  private handleExecutionContextCreated(params: Record<string, unknown>): void {
-    const ctx = params.context as {
-      id?: number;
-      auxData?: { isDefault?: boolean; frameId?: string };
-    } | undefined;
-    if (
-      typeof ctx?.id === "number" &&
-      ctx.auxData?.isDefault === true &&
-      this.mainFrameId &&
-      ctx.auxData.frameId === this.mainFrameId
-    ) {
-      this.mainExecutionContextIds.add(ctx.id);
-    }
-  }
-
-  private handleFetchRequestPaused(params: Record<string, unknown>): void {
-    const requestId = typeof params.requestId === "string" ? params.requestId : "";
-    if (!requestId || !this.cdp) return;
-    const req = params.request as { url?: string } | undefined;
-    const url = typeof req?.url === "string" ? req.url : "";
-    const frameId = typeof params.frameId === "string" ? params.frameId : "";
-    const isMainFrame = !this.mainFrameId || !frameId || frameId === this.mainFrameId;
-    const allowedPrefix = `${this.assetServer.origin}/${this.assetServer.nonce}/`;
-    const allowed = isMainFrame ? url.startsWith(allowedPrefix) : isAllowedSubframeUrl(url);
-    if (allowed) {
-      void this.cdp.send("Fetch.continueRequest", { requestId }, this.sessionId).catch(() => {});
-      return;
-    }
-    this.callbacks.onStatus?.("Blocked navigation outside local HTML view");
-    void this.cdp
-      .send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, this.sessionId)
-      .catch(() => {});
-  }
-
-  private handleScreencastFrame(params: Record<string, unknown>): void {
-    const data = typeof params.data === "string" ? params.data : "";
-    const ackId = typeof params.sessionId === "number" ? params.sessionId : undefined;
-    if (!data) {
-      this.ackScreencastFrame(ackId);
-      return;
-    }
-    this.screencastCount += 1;
-    const meta = params.metadata as { deviceWidth?: number; deviceHeight?: number } | undefined;
-    this.deliverFrame(buildHtmlFrameSnapshot(data, this.imageFormat, this.currentSize, meta), ackId);
-  }
-
-  private handleTargetCreated(params: Record<string, unknown>): void {
-    const info = params.targetInfo as { targetId?: string; type?: string } | undefined;
-    if (info?.type === "page" && info.targetId && this.mainTargetId && info.targetId !== this.mainTargetId) {
-      void this.cdp?.send("Target.closeTarget", { targetId: info.targetId }).catch(() => {});
-    }
-  }
-
-  private handleBindingCalled(params: Record<string, unknown>): void {
-    if (params.name !== BRIDGE_BINDING_NAME || typeof params.payload !== "string") return;
-    if (typeof params.executionContextId !== "number" || !this.mainExecutionContextIds.has(params.executionContextId)) {
-      return;
-    }
-    this.handleBridgePayload(params.payload);
-  }
-
-  private handleRuntimeEvent(event: CdpEventEnvelope): boolean {
-    if (event.method === "Runtime.executionContextCreated") {
-      this.handleExecutionContextCreated(event.params);
-      return true;
-    }
-    if (event.method === "Runtime.executionContextDestroyed") {
-      if (typeof event.params.executionContextId === "number") {
-        this.mainExecutionContextIds.delete(event.params.executionContextId);
-      }
-      return true;
-    }
-    if (event.method === "Runtime.executionContextsCleared") {
-      this.mainExecutionContextIds.clear();
-      return true;
-    }
-    if (event.method === "Runtime.bindingCalled") {
-      this.handleBindingCalled(event.params);
-      return true;
-    }
-    return false;
-  }
-
-  private handleCdpEvent(event: CdpEventEnvelope): void {
-    if (this.closing || !this.cdp) return;
-    if (event.method === "Target.targetCreated") {
-      this.handleTargetCreated(event.params);
-      return;
-    }
-    if (event.sessionId && this.sessionId && event.sessionId !== this.sessionId) return;
-    if (this.handleRuntimeEvent(event)) return;
-
-    switch (event.method) {
-      case "Page.javascriptDialogOpening":
-        void this.cdp.send("Page.handleJavaScriptDialog", { accept: false }, this.sessionId).catch(() => {});
-        return;
-      case "Fetch.requestPaused":
-        this.handleFetchRequestPaused(event.params);
-        return;
-      case "Page.screencastFrame":
-        this.handleScreencastFrame(event.params);
-        return;
-      case "Page.domContentEventFired":
-      case "Page.loadEventFired":
-        if (this.screencastCount === 0) this.captureFallbackScreenshot();
-        return;
-      default:
-        return;
-    }
-  }
 }
 
 export async function createHtmlBrowserSession(options: HtmlBrowserSessionOptions): Promise<HtmlBrowserSession> {
+  if (options.signal?.aborted) {
+    throw new Error("HTML view session aborted before startup.");
+  }
   const startServer = options.deps?.startAssetServer ?? startHtmlAssetServer;
   const assetServer = await startServer({
     source: options.source,
