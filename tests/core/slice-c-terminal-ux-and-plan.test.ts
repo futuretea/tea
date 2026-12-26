@@ -125,6 +125,21 @@ describe("Slice C: Terminal Micro-UX Primitives", () => {
     expect(rendered[0]).toContain("/model [query]");
   });
 
+  it.each([
+    ["/gate status", '/gate [run|status|bypass --once "<reason>"|bypass clear]'],
+    ["/ref list", "/ref [query|<id> [prompt]|list|remove <id>|clear|help]"],
+    ["/effort help", "/effort [<level>|status|help]"],
+  ])("shows supported syntax and keeps Enter visible for %s", (draft, syntax) => {
+    const hints = new ComposerHintController();
+    hints.onDraftChange(draft);
+    for (const width of [80, 120]) {
+      const [line] = formatComposerHintLines(hints.getSnapshot(), width, plainTheme);
+      expect(line).toContain(syntax);
+      expect(line).toContain("Enter run");
+      expect(line).toHaveLength(width);
+    }
+  });
+
   it("wires global CapsLock+Ctrl normalization via onTerminalInput, silent tmux error handling, idle cache hint, and session_tree cleanup", async () => {
     const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
     const inputSlot: { fn: ((data: string) => { consume?: boolean; data?: string } | undefined) | null } = { fn: null };

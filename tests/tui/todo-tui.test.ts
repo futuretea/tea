@@ -618,7 +618,7 @@ describe("/todo inline panel, non-TUI fallback, and TWL export guardrails", () =
     expect(h.widgets.has(TODO_WIDGET_KEY)).toBe(false);
     const doneLines = todoWrite.renderResult?.(doneRes, { expanded: false, isPartial: false }, ANSI_THEME, { outputPad: 1 }).render(80) ?? [];
     expect(doneLines).toHaveLength(1);
-    expect(stripAnsi(doneLines[0] ?? "")).toContain("Todo complete (2/2)");
+    expect(stripAnsi(doneLines[0] ?? "")).toContain("✓ Todo complete · 2/2 done");
 
     const skippedRes = await todoWrite.execute(
       "tc-skipped",
@@ -630,7 +630,7 @@ describe("/todo inline panel, non-TUI fallback, and TWL export guardrails", () =
     expect(h.widgets.has(TODO_WIDGET_KEY)).toBe(false);
     const skippedLines = todoWrite.renderResult?.(skippedRes, { expanded: false, isPartial: false }, ANSI_THEME, { outputPad: 1 }).render(80) ?? [];
     expect(skippedLines).toHaveLength(1);
-    expect(stripAnsi(skippedLines[0] ?? "")).toContain("Todo complete (0/1)");
+    expect(stripAnsi(skippedLines[0] ?? "")).toContain("– Todo finished · 1 skipped");
 
     // Clear, validation error, missing details, and malformed persisted state all remain visible without throwing.
     const clearRes = await todoWrite.execute("tc-clear", { tasks: [] }, undefined, undefined, h.ctx);

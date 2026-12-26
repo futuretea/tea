@@ -201,12 +201,15 @@ export interface CodeBlockPickerRenderOptions {
 export class CodeBlockPickerState {
   private readonly title: string;
   private readonly blocks: readonly SessionCodeBlockItem[];
+  readonly latestBlocks: readonly SessionCodeBlockItem[];
   private selectedIndex = 0;
   private listViewportRows = DEFAULT_PICKER_LIST_ROWS;
 
   constructor(blocks: readonly SessionCodeBlockItem[], title = "Code Blocks") {
     this.title = title;
     this.blocks = blocks;
+    const latest = blocks[0]?.messageIndex;
+    this.latestBlocks = blocks.filter((block) => block.messageIndex === latest);
   }
 
   get snapshot(): CodeBlockPickerSnapshot {
@@ -270,9 +273,7 @@ export class CodeBlockPickerState {
       return null;
     }
     if (data === "a" || data === "A") {
-      const firstMsgIdx = this.blocks[0]!.messageIndex;
-      const latestMsgBlocks = this.blocks.filter((b) => b.messageIndex === firstMsgIdx);
-      return { kind: "copy_all", blocks: latestMsgBlocks };
+      return { kind: "copy_all", blocks: this.latestBlocks };
     }
     if (matchesKey(data, "enter")) {
       const picked = this.blocks[this.selectedIndex];
@@ -317,7 +318,7 @@ function renderSelectedBlockPreview(
   const bodyBudget = Math.max(1, maxLines - 1);
   const clipped = codeLines.length > bodyBudget;
   const visibleCount = clipped ? Math.max(1, bodyBudget - 1) : codeLines.length;
-  const out: string[] = [rule];
+  const out: string[] = [clamp(rule, width)];
   for (let i = 0; i < visibleCount; i += 1) {
     const safe = sanitizeTerminalInlineText(codeLines[i] ?? "", { collapseWhitespace: false, trim: false, tabReplacement: "  " });
     out.push(clamp(`  ${theme.fg("muted", safe)}`, width));
@@ -366,7 +367,8 @@ export function renderCodeBlockPicker(
   const previewMax = Math.max(0, totalBodyBudget - listMax);
   state.setListViewportRows(listMax);
 
-  const hasMultipleMessages = snap.blocks.some((b) => b.messageIndex > 0);
+  const latestCount = state.latestBlocks.length;
+  const hasMultipleMessages = latestCount < snap.blocks.length;
   const win = computeBoundedListWindow(snap.blocks.length, snap.selectedIndex, listMax, options?.windowStart);
   options?.onWindowStart?.(win.start);
   if (win.start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, safeWidth));
@@ -384,12 +386,14 @@ export function renderCodeBlockPicker(
   }
 
   const maxKey = Math.min(9, snap.blocks.length);
-  const latestCount = snap.blocks.filter((b) => b.messageIndex === snap.blocks[0]!.messageIndex).length;
+  const batchLabel = hasMultipleMessages ? `copy latest (${latestCount})` : `copy all (${latestCount})`;
   const hints: ActionHintItem[] = [
     { key: "↑↓", label: "move", priority: "optional" },
-    ...(maxKey > 1 ? [{ key: `1-${maxKey}`, label: "copy", priority: "secondary" as const }] : []),
-    ...(latestCount > 1 ? [{ key: "a", label: `copy all (${latestCount})`, priority: "secondary" as const }] : []),
-    { key: "Enter", label: "copy", priority: "primary" },
+    ...(maxKey > 1 ? [
+      { key: `1-${maxKey}`, label: "copy", priority: "optional" as const },
+      { key: "a", label: batchLabel, priority: "secondary" as const },
+    ] : []),
+    { key: "Enter", label: "copy selected", priority: "primary" },
     { key: "Esc", label: "close", priority: "primary" },
   ];
   lines.push("", renderFittedActionHints(hints, safeWidth, theme), renderPanelBottomRule(safeWidth, theme));

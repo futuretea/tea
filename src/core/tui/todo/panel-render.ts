@@ -14,6 +14,7 @@ import {
   type TodoAnalyzedTask,
   type TodoBranchState,
   type TodoDerivedReadiness,
+  type TodoGraphStats,
   analyzeTodoGraph,
 } from "./graph.js";
 import type { TodoPanelState } from "./panel-state.js";
@@ -120,6 +121,13 @@ function formatExpandedTaskLine(
   return truncateAnsiToWidth(`${pad}  ${glyph} ${theme.fg("dim", id)} ${titleStyled}${deps}${note}`, safeWidth);
 }
 
+function formatTodoProgress({ done, skipped, total, remaining }: TodoGraphStats): string {
+  if (!skipped) return `${done}/${total} done`;
+  if (skipped === total) return `${skipped} skipped`;
+  const completed = remaining ? `${done}/${total}` : String(done);
+  return `${completed} done · ${skipped} skipped`;
+}
+
 export function renderTodoWriteResultLines(
   state: TodoBranchState | undefined,
   fallbackText: string,
@@ -139,14 +147,16 @@ export function renderTodoWriteResultLines(
   }
 
   const { stats, ordered } = analyzeTodoGraph(state.tasks);
-  const isAllDone = stats.remaining === 0;
+  const finished = stats.remaining === 0;
   // The live widget or open panel already shows intermediate progress.
-  if (!expanded && !isAllDone) return [];
+  if (!expanded && !finished) return [];
 
-  const icon = isAllDone ? theme.fg("success", "✓") : stats.blocked > 0 ? theme.fg("warning", "◐") : theme.fg("accent", "●");
-  const headline = isAllDone
-    ? `Todo complete (${stats.done}/${stats.total})`
-    : `Todo (${stats.done}/${stats.total} done)`;
+  const status = finished ? (stats.done ? "done" : "skipped") : stats.blocked ? "blocked" : "active";
+  const icon = formatTodoReadinessGlyph(status, theme);
+  const progress = formatTodoProgress(stats);
+  const headline = finished
+    ? `Todo ${stats.skipped ? "finished" : "complete"} · ${progress}`
+    : `Todo (${progress})`;
   const cue = expanded ? "" : ` ${formatExpandCue("ctrl+o to expand", theme)}`;
   const lines: string[] = [
     truncateAnsiToWidth(`${pad}${icon} ${theme.fg("text", headline)}${cue}`, safeWidth),
@@ -189,7 +199,7 @@ function renderPanelHeaderLine(
   const snap = panelState.snapshot;
   const { ordered, stats } = snap.analysis;
   const planTag = snap.state.planRef ? ` · Plan rev ${snap.state.planRef.revision}` : "";
-  const summaryParts = [`${stats.done}/${stats.total} done`];
+  const summaryParts = [formatTodoProgress(stats)];
   if (stats.inProgress > 0) summaryParts.push(`${stats.inProgress} active`);
   if (stats.ready > 0) summaryParts.push(`${stats.ready} ready`);
   if (stats.blocked > 0) summaryParts.push(`${stats.blocked} blocked`);

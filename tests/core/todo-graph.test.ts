@@ -304,7 +304,7 @@ describe("todo TUI rendering & subagent isolation", () => {
     };
     const doneCollapsed = renderTodoWriteResultLines(allDoneState, "", 80, false, ANSI_THEME);
     expect(doneCollapsed).toHaveLength(1);
-    expect(stripAnsi(doneCollapsed[0] ?? "")).toContain("Todo complete (1/2)");
+    expect(stripAnsi(doneCollapsed[0] ?? "")).toContain("✓ Todo finished · 1 done · 1 skipped");
     expect(stripAnsi(doneCollapsed[0] ?? "")).toContain("ctrl+o to expand");
 
     const clearedCollapsed = renderTodoWriteResultLines({ revision: 4, tasks: [] }, "", 80, false, ANSI_THEME);
@@ -317,6 +317,21 @@ describe("todo TUI rendering & subagent isolation", () => {
 
     // Auto-hide widget once all tasks are done or skipped.
     expect(renderTodoActiveWidgetLines(allDoneState, 80, ANSI_THEME)).toEqual([]);
+  });
+
+  it.each([
+    [["done", "done"], "2/2 done"],
+    [["done", "skipped"], "1 done · 1 skipped"],
+    [["skipped", "skipped"], "2 skipped"],
+    [["done", "skipped", "in_progress"], "1/3 done · 1 skipped"],
+  ] as const)("keeps the Todo panel and expanded snapshot counts consistent for %j", (statuses, counts) => {
+    const tasks = statuses.map((status, i) => ({ id: String(i), title: `Step ${i}`, status }));
+    const state = { revision: 1, tasks };
+    const header = renderTodoPanel(new TodoPanelState(state), 60, ANSI_THEME)[1]!;
+    const expanded = renderTodoWriteResultLines(state, "", 60, true, ANSI_THEME);
+    expect(stripAnsi(header)).toContain(counts);
+    expect(stripAnsi(expanded[0]!)).toContain(counts);
+    expect(expanded).toHaveLength(tasks.length + 1);
   });
 
   it("handles TodoPanelState keyboard navigation and respects canExportTwl=false", () => {

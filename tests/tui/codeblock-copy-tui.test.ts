@@ -168,6 +168,10 @@ describe("Assistant Markdown code block extraction, copy bar, and /code picker",
     // Short terminal (rows=8) never overflows body budget
     const shortState = new CodeBlockPickerState(collected);
     expect(renderCodeBlockPicker(shortState, 60, THEME, { terminalRows: 8 }).length).toBeLessThanOrEqual(7);
+    for (const width of [1, 2]) {
+      const preview = renderCodeBlockPicker(shortState, width, THEME, { terminalRows: 24 });
+      expect(preview.every((line) => measureVisibleWidth(line) <= width)).toBe(true);
+    }
     expect(collected.map((b) => ({ lang: b.lang, msg: b.messageIndex }))).toEqual([
       { lang: "bash", msg: 0 },
       { lang: "json", msg: 0 },
@@ -198,8 +202,16 @@ describe("Assistant Markdown code block extraction, copy bar, and /code picker",
     expect(panel.handleMouse({ type: "click", button: "left", x: 8, y: jsonRow })).toEqual({ handled: true });
     expect(doneAction).toMatchObject({ kind: "copy_one", block: { lang: "json", code: '{"ok":true}' } });
 
-    // 'a' copies all blocks from the latest message only
+    // Enter follows the preview, while 'a' still targets the newest reply with code.
     const state = new CodeBlockPickerState(collected);
+    state.handleInput("G");
+    for (const width of [60, 80, 120]) {
+      const hint = stripAnsi(renderCodeBlockPicker(state, width, THEME).at(-2)!);
+      expect(hint).toContain("a copy latest (2)");
+      expect(hint).toContain("Enter copy selected");
+      expect(hint).toContain("Esc close");
+    }
+    expect(state.handleInput("\r")).toMatchObject({ kind: "copy_one", block: { code: "const old = 1;" } });
     expect(state.handleInput("a")).toMatchObject({
       kind: "copy_all",
       blocks: [
@@ -208,6 +220,11 @@ describe("Assistant Markdown code block extraction, copy bar, and /code picker",
       ],
     });
     expect(renderCodeBlockPicker(state, 60, THEME).every((l) => measureVisibleWidth(l) <= 60)).toBe(true);
+
+    const singleReply = new CodeBlockPickerState(collected.slice(0, 2));
+    expect(stripAnsi(renderCodeBlockPicker(singleReply, 80, THEME).at(-2)!)).toContain("a copy all (2)");
+    const oneLatest = new CodeBlockPickerState(collected.slice(1));
+    expect(stripAnsi(renderCodeBlockPicker(oneLatest, 80, THEME).at(-2)!)).toContain("a copy latest (1)");
   });
 
   it("appends lightweight copy entry on turn_end with messageEntryId, handles reload/sync-error/flash-render, and cleans up on compact/shutdown", async () => {
