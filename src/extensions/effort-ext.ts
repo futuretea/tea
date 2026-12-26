@@ -11,7 +11,7 @@ import { isVirtualModelLike } from "../core/config/routing/config.js";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-schema.js";
 import { redactHighConfidenceSecrets } from "../core/guard/secret-redact.js";
 import type { PickerModelItem } from "../core/tui/model-picker-state.js";
-import { isInteractiveTuiMode } from "./session/branch-state.js";
+import { isInteractiveTuiMode, readSelectedModel } from "./session/branch-state.js";
 import {
   createModelRegistryRefresher,
   listAuthenticatedPickerModels,
@@ -281,7 +281,7 @@ function loadCustomModelGroupsSafe(teaHome: string, cwd: string | undefined, env
 }
 
 function resolveCurrentModelRef(ctx: ExtensionContext): string | undefined {
-  const m = ctx.model as { provider?: unknown; id?: unknown } | undefined;
+  const m = readSelectedModel(ctx);
   return typeof m?.provider === "string" && typeof m?.id === "string" ? `${m.provider}/${m.id}` : undefined;
 }
 
@@ -338,9 +338,11 @@ async function openMainModelAndEffortFlow(params: {
     return;
   }
 
-  const models = listAuthenticatedPickerModels(ctx.modelRegistry);
+  const registry = ctx.modelRegistry;
+  const models = listAuthenticatedPickerModels(registry);
   if (models.length === 0) {
-    safeNotify(ctx, "No authenticated models available in model registry.", "warning");
+    const error = registry.getError?.();
+    safeNotify(ctx, error ? `Model registry error: ${error}` : "No models available. Use /login to connect a provider.", "warning");
     return;
   }
 
@@ -356,7 +358,7 @@ async function openMainModelAndEffortFlow(params: {
     defaultModelRef,
     initialQuery: sub.query,
     signal,
-    onRefresh: createModelRegistryRefresher(ctx.modelRegistry, env),
+    onRefresh: createModelRegistryRefresher(registry, env),
   });
   if (picked.kind !== "select" || signal.aborted) return;
 

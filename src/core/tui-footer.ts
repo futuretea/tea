@@ -7,6 +7,7 @@ import {
   type FooterContextUsage,
   type FooterUsageTotals,
   type TokenRateSnapshot,
+  NO_MODEL_HINTS,
   TokenRateTracker,
   accumulateSessionUsageEntries,
   extractSessionUsageTotals,
@@ -318,6 +319,17 @@ function fitRouteLabel(route: VirtualRouteFooterInfo, budget: number, theme: Foo
   return truncateAnsiToWidth(label, available) + pin;
 }
 
+function fitModelLabel(input: TeaFooterRenderInput, label: string, budget: number, theme: FooterThemeAdapter): string {
+  if (measureVisibleWidth(label) <= budget) return label;
+  // Only the unselected state can shorten to a command; real model IDs are opaque.
+  const id = input.modelId;
+  if (!input.provider && (id === NO_MODEL_HINTS.login || id === NO_MODEL_HINTS.select)) {
+    const command = id.slice(id.indexOf("/"));
+    return command.length <= budget ? theme.fg("accent", command) : "";
+  }
+  return truncateAnsiToWidth(label, budget);
+}
+
 function fitCompactModel(input: TeaFooterRenderInput, budget: number, divider: string, theme: FooterThemeAdapter): string {
   const model = formatModelRight(input, theme);
   const context = formatMinimalContextSegment(input.contextUsage, theme);
@@ -332,10 +344,10 @@ function fitCompactModel(input: TeaFooterRenderInput, budget: number, divider: s
     if (modelBudget < Math.min(8, measureVisibleWidth(shortModel))) return context;
     const fitted = input.virtualRoute
       ? fitRouteLabel({ ...input.virtualRoute, thinkingLevel: undefined }, modelBudget, theme)
-      : truncateAnsiToWidth(shortModel, modelBudget);
+      : fitModelLabel(input, shortModel, modelBudget, theme);
     return fitted + suffix;
   }
-  return input.virtualRoute ? fitRouteLabel(input.virtualRoute, budget, theme) : truncateAnsiToWidth(model, budget);
+  return input.virtualRoute ? fitRouteLabel(input.virtualRoute, budget, theme) : fitModelLabel(input, model, budget, theme);
 }
 
 function renderCompactFooterRow(input: TeaFooterRenderInput, width: number, theme: FooterThemeAdapter): string {

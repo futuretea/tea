@@ -7,7 +7,7 @@ import {
   renderPanelDivider,
   resolveAdaptivePanelViewport,
 } from "../action-hint.js";
-import { alignRow } from "../row-layout.js";
+import { alignRow, alignRowWithDroppableHint } from "../row-layout.js";
 import {
   type FooterThemeAdapter,
   formatCompactTokens,
@@ -34,19 +34,10 @@ function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
 }
 
-function computeUsageFillCells(snapshot: ContextViewerSnapshot, barWidth: number): number {
-  if (snapshot.estimatedTotalTokens <= 0) return 0;
-  const windowSize = snapshot.usage?.contextWindow ?? 0;
-  if (windowSize <= 0) return barWidth;
-  const used = snapshot.usage?.tokens ?? snapshot.estimatedTotalTokens;
-  const fraction = Math.min(1, Math.max(0, used / windowSize));
-  return Math.max(1, Math.round(barWidth * fraction));
-}
-
-function renderUsageBar(snapshot: ContextViewerSnapshot, barWidth: number, theme: FooterThemeAdapter): string {
+function renderUsageBar(snapshot: ContextViewerSnapshot, percent: number, barWidth: number, theme: FooterThemeAdapter): string {
   if (barWidth < 6) return "";
   const totalEst = Math.max(1, snapshot.estimatedTotalTokens);
-  const filledCells = computeUsageFillCells(snapshot, barWidth);
+  const filledCells = percent > 0 ? Math.min(barWidth, Math.max(1, Math.round(barWidth * percent / 100))) : 0;
   const nonEmpty = snapshot.categories.filter((c) => c.estimatedTokens > 0);
   let bar = "";
   let usedCells = 0;
@@ -59,34 +50,37 @@ function renderUsageBar(snapshot: ContextViewerSnapshot, barWidth: number, theme
     bar += theme.fg(BAR_COLORS[i % BAR_COLORS.length]!, BAR_CHARS[i % BAR_CHARS.length]!.repeat(cells));
     usedCells += cells;
   }
+  if (nonEmpty.length === 0 && filledCells > 0) {
+    bar = theme.fg("accent", "█".repeat(filledCells));
+    usedCells = filledCells;
+  }
   const emptyCells = barWidth - usedCells;
   if (emptyCells > 0) bar += theme.fg("dim", "·".repeat(emptyCells));
   return `[${bar}]`;
 }
 
 function renderOverviewHeader(snapshot: ContextViewerSnapshot, width: number, theme: FooterThemeAdapter): string[] {
-  const usage = snapshot.usage;
-  let usageLabel: string;
-  if (usage && usage.tokens !== null && usage.contextWindow > 0) {
-    const pct = usage.percent !== null ? `${usage.percent.toFixed(1)}%` : `${((usage.tokens / usage.contextWindow) * 100).toFixed(1)}%`;
-    usageLabel = `${formatCompactTokens(usage.tokens)} / ${formatCompactTokens(usage.contextWindow)} tok (${pct})`;
-  } else if (usage && usage.contextWindow > 0) {
-    usageLabel = `~${formatCompactTokens(snapshot.estimatedTotalTokens)} / ${formatCompactTokens(usage.contextWindow)} tok (est)`;
+  const { usage, activeToolCount, inactiveToolCount } = snapshot;
+  const estimated = usage?.tokens == null;
+  const used = usage?.tokens ?? snapshot.estimatedTotalTokens;
+  const prefix = estimated ? "~" : "";
+  const usedLabel = prefix + formatCompactTokens(used);
+  const lines: string[] = [];
+  if (usage && usage.contextWindow > 0) {
+    const percent = usage.percent ?? (used / usage.contextWindow) * 100;
+    const remaining = Math.max(0, usage.contextWindow - used);
+    const label = `${usedLabel} / ${formatCompactTokens(usage.contextWindow)} tok (${percent.toFixed(1)}%${estimated ? " est" : ""})`;
+    const right = theme.fg("accent", `${prefix}${formatCompactTokens(remaining)} remaining`);
+    lines.push(alignRowWithDroppableHint(`  ${theme.bold(theme.fg("text", label))}`, right, width));
+    const bar = renderUsageBar(snapshot, percent, Math.min(44, width - 8), theme);
+    if (bar) lines.push(`  ${bar}`);
   } else {
-    usageLabel = `~${formatCompactTokens(snapshot.estimatedTotalTokens)} tok (est)`;
+    const label = `${usedLabel} tok${estimated ? " (est)" : ""}`;
+    lines.push(clamp(`  ${theme.bold(theme.fg("text", label))}${theme.fg("muted", " · Capacity unknown")}`, width));
   }
-  const toolSuffix =
-    snapshot.inactiveToolCount > 0
-      ? `${snapshot.activeToolCount} active tools (${snapshot.inactiveToolCount} inactive)`
-      : `${snapshot.activeToolCount} active tools`;
-  const left = `  ${theme.bold(theme.fg("text", snapshot.modelLabel))}  ${theme.fg("muted", usageLabel)}`;
-  const right = theme.fg("dim", toolSuffix);
-  const barWidth = Math.max(0, Math.min(44, width - 8));
-  const bar = renderUsageBar(snapshot, barWidth, theme);
-  return [
-    clamp(alignRow(left, right, width), width),
-    ...(bar ? [clamp(`  ${bar}`, width)] : []),
-  ];
+  const tools = `${activeToolCount} active tools${inactiveToolCount ? ` (${inactiveToolCount} inactive)` : ""}`;
+  lines.push(alignRowWithDroppableHint(`  ${theme.fg("muted", snapshot.modelLabel)}`, theme.fg("dim", tools), width));
+  return lines;
 }
 
 function renderOverviewRow(
@@ -123,39 +117,40 @@ function renderOverviewView(
   const snap = state.snapshot;
   const headerLines = renderOverviewHeader(snap.data, width, theme);
   const categories = snap.data.categories;
-  const maxListRows = resolveAdaptivePanelViewport({
+  // Leave room for the transcript and a detailed footer, including its optional status row.
+  const chromeRows = headerLines.length + 6;
+  const budget = resolveAdaptivePanelViewport({
     terminalRows: options?.terminalRows,
-    chromeRows: headerLines.length + 6,
+    chromeRows: 0,
     ratio: 0.55,
-    minRows: 4,
-    maxRows: 16,
-    defaultRows: DEFAULT_LIST_ROWS,
+    minRows: chromeRows + 5,
+    maxRows: chromeRows + 16,
+    defaultRows: chromeRows + DEFAULT_LIST_ROWS,
   });
+  const compact = budget < chromeRows + 3;
+  const compactRows = Math.min(budget, (options?.terminalRows ?? Infinity) - 4);
+  const maxListRows = compact ? Math.max(1, compactRows - 3) : budget - chromeRows;
   state.setListViewportRows(maxListRows);
   const win = computeBoundedListWindow(categories.length, snap.categoryIndex, maxListRows, state.getOverviewWindowStart());
   state.setOverviewWindowStart(win.start);
 
-  const lines: string[] = [
-    renderPanelDivider("Context Breakdown", width, theme),
-    ...headerLines,
-    "",
-  ];
-  const baseRow = lines.length;
+  const lines = [renderPanelDivider("Context Breakdown", width, theme), headerLines[0]!];
+  if (!compact) lines.push(...headerLines.slice(1), "");
   const rowMap = new Map<number, number>();
   const reportedTokens = snap.data.usage?.tokens ?? null;
-  if (win.start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, width));
+  if (maxListRows >= 3 && win.start > 0) lines.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, width));
   for (let i = win.start; i < win.end; i += 1) {
-    rowMap.set(baseRow + (lines.length - baseRow), i);
+    rowMap.set(lines.length, i);
     lines.push(renderOverviewRow(categories[i]!, i === snap.categoryIndex, snap.data.estimatedTotalTokens, reportedTokens, width, theme));
   }
-  if (win.end < categories.length) lines.push(clamp(`  ${theme.fg("dim", `… ${categories.length - win.end} below`)}`, width));
+  if (maxListRows >= 3 && win.end < categories.length) lines.push(clamp(`  ${theme.fg("dim", `… ${categories.length - win.end} below`)}`, width));
   options?.onHitMap?.({ rowMap });
 
   const legend =
     reportedTokens !== null
-      ? "Category totals scaled to reported usage; item details show unscaled local estimates."
-      : "Local CJK-aware token estimates (provider usage reported after first reply).";
-  lines.push(clamp(`  ${theme.fg("dim", legend)}`, width));
+      ? "Totals scaled to usage; item details are local estimates."
+      : "Local estimates until the next model reply.";
+  if (!compact) lines.push(clamp(`  ${theme.fg("dim", legend)}`, width), "");
 
   const canOpen = (snap.selectedCategory?.items.length ?? 0) > 0;
   const hints: ActionHintItem[] = [
@@ -163,7 +158,8 @@ function renderOverviewView(
     ...(canOpen ? [{ key: "Enter", label: "inspect", priority: "primary" as const }] : []),
     { key: "Esc", label: "close", priority: "primary" },
   ];
-  lines.push("", renderFittedActionHints(hints, width, theme), renderPanelBottomRule(width, theme));
+  lines.push(renderFittedActionHints(hints, width, theme));
+  if (!compact) lines.push(renderPanelBottomRule(width, theme));
   return lines;
 }
 

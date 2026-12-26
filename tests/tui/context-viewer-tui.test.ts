@@ -68,6 +68,59 @@ function makeSnapshot() {
 }
 
 describe("/context inline TUI panel", () => {
+  it("keeps usage and remaining capacity ahead of long model and tool labels", () => {
+    const data = {
+      ...makeSnapshot(),
+      modelLabel: "anthropic/claude-sonnet-4-20250514",
+      activeToolCount: 18, inactiveToolCount: 8,
+      usage: { tokens: 128_000, contextWindow: 200_000, percent: null },
+    };
+    const state = new ContextViewerPanelState(data);
+    for (const width of [60, 80, 100, 120, 160]) {
+      const lines = renderContextViewerPanel(state, width, ANSI_THEME, { terminalRows: 24 }).map(stripAnsi);
+      expect(lines[1]).toContain("128k / 200k tok (64.0%)");
+      expect(lines[1]).toContain("72k remaining");
+      expect(lines.join("\n")).toContain(data.modelLabel);
+      const firstRow = lines.findIndex((line) => line.includes("› System Prompt"));
+      expect(lines[firstRow - 1]).toBe("");
+      expect(lines.at(-3)).toBe("");
+      expect(lines.at(-2)).toContain("Esc close");
+      expect(lines.at(-1)).toMatch(/^ ╌+$/);
+      if (width >= 80) expect(lines.join("\n")).toContain("18 active tools (8 inactive)");
+      expect(lines.every((line) => measureVisibleWidth(line) <= width)).toBe(true);
+    }
+  });
+
+  it("keeps the selection and exit hint visible in a short overview", () => {
+    const state = new ContextViewerPanelState(makeSnapshot());
+    for (let i = 0; i < 3; i++) state.handleInput("j");
+    const rows = renderContextViewerPanel(state, 60, ANSI_THEME, { terminalRows: 8 }).map(stripAnsi);
+    // Fullscreen reserves a transcript row and two detailed footer rows.
+    expect(rows.length).toBeLessThanOrEqual(5);
+    expect(rows[1]).toContain("180k remaining");
+    expect(rows.join("\n")).toContain("› Tools (2)");
+    expect(rows.join("\n")).toContain("Esc close");
+  });
+
+  it("distinguishes local estimates, a zero reading, and unknown capacity", () => {
+    const data = { ...makeSnapshot(), estimatedTotalTokens: 10_000 };
+    const render = (usage?: typeof data.usage) => renderContextViewerPanel(
+      new ContextViewerPanelState({ ...data, usage }), 60, ANSI_THEME,
+    ).map(stripAnsi);
+    const unknown = render();
+    expect(unknown[1]).toContain("~10k tok (est)");
+    expect(unknown[1]).toContain("Capacity unknown");
+    expect(unknown.join("\n")).not.toMatch(/[█▓▒░]|remaining/);
+    const estimated = render({ tokens: null, contextWindow: 100_000, percent: null });
+    expect(estimated[1]).toContain("~10k / 100k tok (10.0% est)");
+    expect(estimated[1]).toContain("~90k remaining");
+    expect(estimated[2]).toMatch(/[█▓▒░]/);
+    const empty = render({ tokens: 0, contextWindow: 100_000, percent: 0 });
+    expect(empty[1]).toContain("0 / 100k tok (0.0%)");
+    expect(empty[2]).not.toMatch(/[█▓▒░]/);
+    expect(render({ tokens: 110_000, contextWindow: 100_000, percent: 110 })[1]).toContain(" 0 remaining");
+  });
+
   it("supports Overview -> Category -> Detail navigation, sort toggle, mouse hover/click, and width clamping", () => {
     const state = new ContextViewerPanelState(makeSnapshot());
     const hitMapRef: { current: { readonly rowMap: ReadonlyMap<number, number> } | null } = { current: null };
@@ -191,6 +244,15 @@ describe("/context inline TUI panel", () => {
     // Emitting session_tree force-closes the active panel
     for (const fn of handlers.get("session_tree") ?? []) fn({}, tuiCtx);
     await runPromise;
+
+    const noModel = cmd!.handler("", {
+      ...tuiCtx, model: { provider: "unknown", id: "unknown", api: "unknown" }, getContextUsage: () => undefined,
+    } as unknown as ExtensionContext);
+    const overview = mountedPanel!.render(80).map(stripAnsi).join("\n");
+    expect(overview).not.toContain("unknown/unknown");
+    expect(overview).toContain("Capacity unknown");
+    mountedPanel!.handleInput("q");
+    await noModel;
 
     // Pre-aborted signal returns immediately without mounting
     const ac = new AbortController();

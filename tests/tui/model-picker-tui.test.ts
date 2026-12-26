@@ -247,6 +247,30 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     expect(passthrough).toEqual(["/rewind", "hello"]);
   });
 
+  it("suggests login for an empty main picker but reports registry failures separately", async () => {
+    const pi = { on() {}, registerCommand() {} } as unknown as ExtensionAPI;
+    const trigger = registerEffortExtension(pi, {});
+    const notices: string[] = [];
+    const registry = {
+      error: "",
+      getAll: () => SAMPLE_MODELS.map((m) => m.raw),
+      hasConfiguredAuth: () => false,
+      getError() { return this.error; },
+    };
+    const ctx = {
+      mode: "tui", hasUI: true, modelRegistry: registry,
+      ui: { notify: (msg: string) => notices.push(msg) },
+    } as unknown as ExtensionContext;
+    expect(trigger(ctx)).toBe(true);
+    await waitFor(() => notices.length === 1);
+    expect(notices[0]).toContain("/login");
+    registry.error = "invalid models.json schema";
+    expect(trigger(ctx)).toBe(true);
+    await waitFor(() => notices.length === 2);
+    expect(notices[1]).toContain(registry.error);
+    expect(notices[1]).not.toContain("/login");
+  });
+
   it("cascades model -> effort -> single save prompt for main session Ctrl+L / /model and skips effort for non-reasoning models", async () => {
     const teaHome = makeTempDir("tea-main-cascade-home-");
     const repo = makeTempDir("tea-main-cascade-repo-");

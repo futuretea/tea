@@ -229,6 +229,11 @@ export interface CachedFooterContextSnapshot {
   virtualRoute: VirtualRouteFooterInfo | undefined;
 }
 
+export const NO_MODEL_HINTS = {
+  login: "No model · /login",
+  select: "No model · /model",
+} as const;
+
 export interface FooterRenderKeyInput {
   readonly cwd: string;
   readonly gitBranch: string | null;

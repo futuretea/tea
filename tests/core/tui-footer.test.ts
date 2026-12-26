@@ -819,6 +819,62 @@ describe("tui-footer virtual route rendering", () => {
     component.dispose?.();
   });
 
+  it("replaces Pi's placeholder with an actionable hint without masking a real model or a registry error", () => {
+    let start!: (event: unknown, ctx: unknown) => void;
+    let footer!: { render(width: number): string[]; dispose(): void };
+    let providers = 0;
+    const statuses = new Map<string, string>();
+    class Registry {
+      error = "";
+      available: string[] = [];
+      getError() { return this.error; }
+      getAvailable() { return this.available; }
+    }
+    const pi = {
+      on(event: string, handler: typeof start) { if (event === "session_start") start = handler; },
+      registerCommand() {},
+    } as unknown as ExtensionAPI;
+    registerTuiFooterExtension(pi, {});
+    const ctx = {
+      cwd: "/repo", mode: "tui", hasUI: true,
+      model: { provider: "unknown", id: "unknown", api: "unknown" },
+      modelRegistry: new Registry(),
+      sessionManager: { getSessionId: () => "fresh", getEntries: () => [] },
+      ui: {
+        setFooter(factory: (tui: unknown, theme: FooterThemeAdapter, data: unknown) => typeof footer) {
+          footer = factory({ requestRender() {} }, COLOR_THEME, {
+            getGitBranch: () => null, getExtensionStatuses: () => statuses,
+            getAvailableProviderCount: () => providers, onBranchChange: () => () => {},
+          });
+        },
+      },
+    };
+    start({}, ctx);
+    const render = () => stripAnsi(footer.render(60)[0]!);
+    expect(render()).toContain("No model · /login");
+    ctx.modelRegistry.error = "invalid models.json";
+    expect(render()).not.toContain("/login");
+    ctx.modelRegistry.error = "";
+    // /model refresh changes the registry before Pi updates its provider count.
+    ctx.modelRegistry.available = ["demo/preview"];
+    expect(render()).toContain("No model · /model");
+    providers = 1;
+    expect(render()).toContain("No model · /model");
+    ctx.modelRegistry.available = [];
+    expect(render()).toContain("No model · /login");
+    ctx.model.api = "openai-completions";
+    expect(render()).toContain("unknown");
+    expect(render()).not.toContain("No model");
+    ctx.model.api = "unknown";
+    const advisor = "[Advisor: example/extended-model-preview]";
+    statuses.set("tea-advisor", advisor);
+    expect(render()).toContain(advisor);
+    expect(render()).toContain("/login");
+    ctx.modelRegistry.available = ["demo/preview"];
+    expect(render()).toContain("/model");
+    footer.dispose();
+  });
+
   it("caches getContextUsage and getBranch across repeated renders when session leaf/model are unchanged", () => {
     let contextUsageCalls = 0;
     let branchCalls = 0;

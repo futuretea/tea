@@ -61,6 +61,13 @@ export function isInteractiveTuiMode(ctx: ExtensionContext): boolean {
   return true;
 }
 
+/** Pi uses an all-unknown placeholder before a session has a selected model. */
+export function readSelectedModel(ctx: ExtensionContext): ExtensionContext["model"] {
+  const model = ctx.model;
+  if (model?.provider === "unknown" && model.id === "unknown" && model.api === "unknown") return undefined;
+  return model;
+}
+
 const SESSION_READONLY_ENTRY_TYPES = ["tea-readonly-mode", "tea-plan-mode"] as const;
 const FOOTER_MODE_ENTRY_TYPE = "tea-footer-mode";
 export const TURN_HEADER_ENTRY_TYPE = "tea-turn-header";

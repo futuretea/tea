@@ -14,13 +14,14 @@ import {
   type CachedFooterContextSnapshot,
   type CachedFooterUsage,
   type FooterSessionManagerProbe,
+  NO_MODEL_HINTS,
   buildFooterRenderKey,
   extractDeltaFromAssistantEvent,
   readAssistantOutputTokens,
   readCachedContextSnapshot,
   readCachedUsageTotals,
 } from "../core/tui/footer-usage.js";
-import { findLatestBranchCustomEntryData, isInteractiveTuiMode } from "./session/branch-state.js";
+import { findLatestBranchCustomEntryData, isInteractiveTuiMode, readSelectedModel } from "./session/branch-state.js";
 
 const STREAM_RENDER_THROTTLE_MS = 100;
 const FOOTER_MODE_ENTRY_TYPE = "tea-footer-mode";
@@ -127,7 +128,11 @@ function buildFooterComponent(
       const currentCtx = state.activeCtx ?? initialCtx;
       const sm = currentCtx.sessionManager as FooterSessionManagerProbe & { getSessionName?: () => string | undefined };
       state.cachedUsage = readCachedUsageTotals(sm, state.cachedUsage);
-      const model = currentCtx.model as { id?: string; provider?: string; reasoning?: boolean } | undefined;
+      const model = readSelectedModel(currentCtx);
+      const registry = currentCtx.modelRegistry;
+      const modelLabel = model?.id ?? (registry?.getError?.() || registry?.getAvailable?.().length
+        ? NO_MODEL_HINTS.select
+        : NO_MODEL_HINTS.login);
       state.cachedContext = readCachedContextSnapshot(model, sm, state.cachedUsage, state.cachedContext);
       const input = {
         width,
@@ -136,7 +141,7 @@ function buildFooterComponent(
         gitBranch: footerData.getGitBranch(),
         sessionName: typeof sm.getSessionName === "function" ? sm.getSessionName() : undefined,
         provider: model?.provider,
-        modelId: model?.id,
+        modelId: modelLabel,
         modelSupportsReasoning: model?.reasoning,
         thinkingLevel: typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined,
         virtualRoute: state.cachedContext.virtualRoute,

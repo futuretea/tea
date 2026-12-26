@@ -10,11 +10,11 @@ import {
   buildContextViewerSnapshot,
   formatContextSnapshotPlainText,
 } from "../../../core/tui/context/snapshot.js";
-import { isInteractiveTuiMode } from "../../session/branch-state.js";
+import { isInteractiveTuiMode, readSelectedModel } from "../../session/branch-state.js";
 import { openContextViewerPanel } from "./panel-host.js";
 
 function resolveModelLabel(ctx: ExtensionContext): string | undefined {
-  const model = ctx.model as { provider?: unknown; id?: unknown } | undefined;
+  const model = isInteractiveTuiMode(ctx) ? readSelectedModel(ctx) : ctx.model;
   if (!model || typeof model !== "object") return undefined;
   const provider = typeof model.provider === "string" ? model.provider : "";
   const id = typeof model.id === "string" ? model.id : "";
