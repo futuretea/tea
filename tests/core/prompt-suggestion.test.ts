@@ -655,4 +655,67 @@ describe("prompt suggestion context builder and validator", () => {
     tracker.record("m/1", { input: 6_000, cacheRead: 0 }, 6_000);
     expect(tracker.isBypassed("m/1")).toBe(true);
   });
+
+  it("hardens preamble sanitization, asymmetric quotes, and non-finite maxCandidates in validatePromptSuggestions", () => {
+    // ANSI/BiDi/bold-wrapped assistant-voice colon preambles are rejected rather than stripped
+    expect(
+      validatePromptSuggestions(
+        {
+          role: "assistant",
+          stopReason: "stop",
+          content: [{ type: "text", text: "\x1b[1mSure, here is the fix:\x1b[0m\nRun pnpm test" }],
+        },
+        "fix auth",
+      ),
+    ).toEqual({ ok: false, abstained: false });
+    expect(
+      validatePromptSuggestions(
+        {
+          role: "assistant",
+          stopReason: "stop",
+          content: [{ type: "text", text: "**Let me check:**\nRun pnpm test" }],
+        },
+        "fix auth",
+      ),
+    ).toEqual({ ok: false, abstained: false });
+
+    // Neutral bold/ANSI-styled colon preamble is cleanly stripped
+    expect(
+      validatePromptSuggestions(
+        {
+          role: "assistant",
+          stopReason: "stop",
+          content: [{ type: "text", text: "**Next steps:**\n1. Run pnpm test" }],
+        },
+        "fix auth",
+      ),
+    ).toEqual({ ok: true, texts: ["Run pnpm test"] });
+
+    // Unbalanced asymmetric smart quotes are preserved rather than mangled
+    expect(cleanSuggestionLine("“foo “bar”")).toBe("“foo “bar”");
+
+    // Non-finite maxCandidates falls back to default cap (3) and keeps runaway-line guard active
+    const fourValid = ["Run pnpm test", "Run pnpm build", "Review git diff", "Deploy staging"].join("\n");
+    expect(
+      validatePromptSuggestions(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: fourValid }] },
+        "fix auth",
+        { maxCandidates: Number.NaN },
+      ),
+    ).toEqual({ ok: true, texts: ["Run pnpm test", "Run pnpm build", "Review git diff"] });
+    expect(
+      validatePromptSuggestions(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "a\nb\nc\nd\ne\nf\ng\nh\ni" }] },
+        "fix auth",
+        { maxCandidates: Number.POSITIVE_INFINITY },
+      ),
+    ).toEqual({ ok: false, abstained: false });
+    expect(
+      validatePromptSuggestions(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: fourValid }] },
+        "fix auth",
+        { maxCandidates: 2.9 },
+      ),
+    ).toEqual({ ok: true, texts: ["Run pnpm test", "Run pnpm build"] });
+  });
 });
