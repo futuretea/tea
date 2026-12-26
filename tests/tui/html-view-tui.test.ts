@@ -723,4 +723,45 @@ describe("registerHtmlViewExtension runtime behavior", () => {
     midAc.abort();
     await run;
   });
+
+  it("handles rejecting reload() and dispatch() without unhandled rejections and surfaces sanitized reload errors", async () => {
+    const requestRender = vi.fn();
+    let resolveDone!: (outcome: unknown) => void;
+    const donePromise = new Promise((r) => { resolveDone = r; });
+    const panel = new TeaHtmlViewPanel(
+      { source: { kind: "inline", html: "<p>hi</p>" }, title: "Reload Test" },
+      "/mock/chrome",
+      process.cwd(),
+      [],
+      {},
+      { requestRender, terminal: { columns: 80, rows: 24 } },
+      ANSI_THEME,
+      (outcome) => resolveDone(outcome),
+      {
+        getCellDimensions: () => ({ widthPx: 9, heightPx: 18 }),
+        createSession: async (opts) => ({
+          pageSize: opts.initialViewport,
+          resize: vi.fn(async () => {}),
+          dispatch: vi.fn(async () => { throw new Error("cdp dispatch dropped"); }),
+          reload: vi.fn(async () => { throw new Error("cdp \x1b]2;pwn\x07\nreload failed"); }),
+          close: vi.fn(async () => {}),
+          disposeSync: vi.fn(),
+        }),
+      },
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Dispatch rejection on key input must not throw unhandled rejection
+    panel.handleInput("a");
+    // Ctrl+R reload rejection must clear "Reloading…" and render sanitized status error
+    panel.handleInput("\x12");
+    await new Promise((r) => setTimeout(r, 10));
+    const rendered = panel.render(80).join("\n");
+    expect(rendered).toContain("Reload failed:");
+    expect(rendered).not.toContain("Reloading…");
+    expect(rendered).not.toContain("\x1b]");
+
+    panel.forceClose({ kind: "cancelled" });
+    await donePromise;
+  });
 });
