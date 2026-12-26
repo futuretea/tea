@@ -191,6 +191,41 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     expect(richState.snapshot.query).toBe("");
   });
 
+  it.each([60, 80, 100, 120, 160])("keeps provider, version and selection visible at %i columns", async (cols) => {
+    const models = ["google", "google-vertex"].flatMap((provider) =>
+      ["gemini-2.0-flash-lite", "gemini-2.5-flash-lite"].map((id) => ({ provider, id, ref: provider + "/" + id })),
+    );
+    const state = new GroupedModelPickerState({
+      title: "Select Model", models, customGroups: [{ name: "Favorites", models: ["google/*", "google-vertex/*"] }],
+      currentModelRef: models[3]!.ref, defaultModelRef: models[3]!.ref, canRefresh: true,
+    });
+    const frame = await renderInVirtualTerminal(renderGroupedModelPicker(state, cols, ANSI_THEME), { cols });
+    expect(frame.wrappedRows).toEqual([]);
+    for (const [i, model] of models.entries()) expect(frame.rows[4 + i]).toContain(model.ref);
+    expect(frame.rows[7]).toMatch(/› ● .*current · default/);
+    expect(frame.rows.at(-2)).toContain("Enter select · Esc cancel");
+    state.handleInput("\x1b[A");
+    expect(state.handleInput("\r")).toEqual({ kind: "select", item: models[2] });
+  });
+
+  it("keeps release dates before secondary names when resizing a split pane", async () => {
+    const models = ["20250929", "20251220"].map((date) => {
+      const id = "claude-sonnet-4-5-extended-context-with-tools-" + date;
+      return { id, provider: "vendor", ref: "vendor/" + id, name: "聊天模型" };
+    });
+    const state = new GroupedModelPickerState({
+      title: "Select Model", models, customGroups: [{ name: "Favorites", models: ["vendor/*"] }],
+    });
+    for (const cols of [120, 60, 80]) {
+      const frame = await renderInVirtualTerminal(renderGroupedModelPicker(state, cols, ANSI_THEME), { cols });
+      expect(frame.wrappedRows).toEqual([]);
+      expect(frame.rows[4]).toMatch(/vendor\/claude.*20250929/);
+      expect(frame.rows[5]).toMatch(/vendor\/claude.*20251220/);
+      if (cols >= 80) expect(frame.rows[4]).toContain(models[0]!.ref + " (聊天模型)");
+      else expect(frame.rows[4]).not.toContain("聊天模型");
+    }
+  });
+
   it("intercepts /model and /model <query> on editor submit without blocking unrelated commands", () => {
     expect(parseModelSlashCommand("/model")).toEqual({ matched: true });
     expect(parseModelSlashCommand("/model  sonnet ")).toEqual({ matched: true, query: "sonnet" });

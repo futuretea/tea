@@ -1,3 +1,4 @@
+import { sliceByColumn } from "@earendil-works/pi-tui";
 import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
 import { alignRow } from "./row-layout.js";
 import {
@@ -150,6 +151,14 @@ function renderGroupTabBar(
   return { line: clamp(`  ${parts.join("")}`, width), tabHits };
 }
 
+function fitModelLabel(label: string, budget: number): string {
+  const width = measureVisibleWidth(label);
+  if (width <= budget) return label;
+  // Keep both the provider and the release suffix without splitting wide characters.
+  const tail = Math.floor((budget - 1) / 2);
+  return truncateAnsiToWidth(label, budget, "…" + sliceByColumn(label, width - tail, tail, true));
+}
+
 function renderModelRow(
   row: Extract<ModelPickerRow, { kind: "model" }>,
   focused: boolean,
@@ -160,24 +169,26 @@ function renderModelRow(
 ): string {
   const cursor = focused ? theme.bold(theme.fg("accent", "›")) : " ";
   const refLower = row.item.ref.toLowerCase();
-  const isCurrent = Boolean(currentRef && refLower === currentRef.toLowerCase());
-  const isDefault = Boolean(defaultRef && refLower === defaultRef.toLowerCase());
+  const isCurrent = refLower === currentRef?.toLowerCase();
+  const isDefault = refLower === defaultRef?.toLowerCase();
   const dot = isCurrent ? theme.fg("success", "●") : theme.fg("dim", "·");
   const rawLabel = row.groupName.toLowerCase() === row.item.provider.toLowerCase() ? row.item.id : row.item.ref;
-  const label = sanitizeTerminalInlineText(rawLabel);
-  const styledLabel = focused ? theme.bold(theme.fg("accent", label)) : theme.fg("text", label);
-  const safeName = row.item.name ? sanitizeTerminalInlineText(row.item.name) : "";
-  const displayName =
-    safeName && safeName.toLowerCase() !== sanitizeTerminalInlineText(row.item.id).toLowerCase()
-      ? ` ${theme.fg("dim", `(${safeName})`)}`
-      : "";
+  const prefix = ` ${cursor} ${dot} `;
+  const space = width - measureVisibleWidth(prefix);
+  if (space <= 0) return clamp(prefix, width);
+
   const badges: string[] = [];
   if (isCurrent) badges.push(theme.fg("success", "current"));
   if (isDefault) badges.push(theme.fg("muted", "default"));
-  const left = ` ${cursor} ${dot} ${styledLabel}${displayName}`;
-  if (badges.length === 0) return clamp(left, width);
-  const right = `${badges.join(theme.fg("dim", " · "))} `;
-  return clamp(alignRow(left, right, width), width);
+  const right = width >= 60 ? badges.join(theme.fg("dim", " · ")) : "";
+  const budget = space - (right ? measureVisibleWidth(right) + 2 : 0);
+  const label = fitModelLabel(sanitizeTerminalInlineText(rawLabel), budget);
+  const styled = focused ? theme.bold(theme.fg("accent", label)) : theme.fg("text", label);
+  const name = sanitizeTerminalInlineText(row.item.name ?? "");
+  const showName = name && measureVisibleWidth(label + name) + 3 <= budget
+    && name.toLowerCase() !== sanitizeTerminalInlineText(row.item.id).toLowerCase();
+  const left = prefix + styled + (showName ? theme.fg("dim", ` (${name})`) : "");
+  return alignRow(left, right, width);
 }
 
 function renderPickerRow(
