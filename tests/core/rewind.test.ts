@@ -18,6 +18,10 @@ import {
   resolveShadowGitDir,
   restoreRewindSnapshot,
 } from "../../src/core/tui/rewind/snapshot-store.js";
+import {
+  isSafeRepoRelativePath,
+  planInitialRestoreOperations,
+} from "../../src/core/tui/rewind/restore-safety.js";
 import { resolveShadowIndexCachePath, seedTempIndexFromCache } from "../../src/core/tui/rewind/index-cache.js";
 import { createProtectedPathFileMatcher, matchesProtectedPath } from "../../src/core/protected-paths.js";
 
@@ -637,5 +641,57 @@ describe("rewind checkpoint indexing and panel state machine", () => {
     // Bidirectional positive: subsequent capture on healthy rebuilt cache succeeds
     const snap3 = await captureRewindSnapshot({ teaHome, repoRoot });
     expect(snap3.treeHash).toBe(snap2.treeHash);
+  });
+
+  it("blocks case-variant .git and .tea-workflow/runs paths in restore-safety and counts newline filenames in numstat", async () => {
+    // Case-insensitive .git (root or nested) and .tea-workflow/runs must be rejected
+    for (const badPath of [
+      ".git/config",
+      ".GIT/hooks/pre-commit",
+      "nested/.Git/HEAD",
+      ".tea-workflow/runs/demo/r1/run.json",
+      ".TEA-WORKFLOW/Runs/demo/r1/run.json",
+      "../escape.txt",
+      "a/\0/b",
+    ]) {
+      expect(isSafeRepoRelativePath(badPath)).toBe(false);
+    }
+    for (const goodPath of [".gitignore", ".github/workflows/ci.yml", "src/app.ts", ".tea-workflow/templates/demo.twl"]) {
+      expect(isSafeRepoRelativePath(goodPath)).toBe(true);
+    }
+
+    const plan = planInitialRestoreOperations(
+      [
+        { oldMode: "160000", newMode: "160000", status: "M", path: "submod" },
+        { oldMode: "100644", newMode: "100644", status: "M", path: ".GIT/config" },
+        { oldMode: "100644", newMode: "100644", status: "M", path: ".TEA-WORKFLOW/runs/x/run.json" },
+        { oldMode: "100644", newMode: "120000", status: "T", path: "src/link.ts" },
+        { oldMode: "100644", newMode: "000000", status: "D", path: "src/deleted.ts" },
+      ],
+      "/repo",
+      [],
+    );
+    expect(plan.skippedProtected).toEqual([".GIT/config", ".TEA-WORKFLOW/runs/x/run.json"]);
+    expect(plan.toUnlinkBeforeCheckout).toEqual(["src/link.ts"]);
+    expect(plan.toDelete).toEqual(["src/deleted.ts"]);
+    expect(plan.checkoutCandidates.map((e) => e.path)).toEqual(["src/link.ts"]);
+
+    if (process.platform !== "win32") {
+      const teaHome = makeTempDir("tea-rw-nl-home-");
+      const repoRoot = makeTempDir("tea-rw-nl-repo-");
+      initGitRepo(repoRoot);
+      const snap1 = await captureRewindSnapshot({ teaHome, repoRoot });
+      writeFileSync(join(repoRoot, "line1\nline2.txt"), "a\nb\nc\n", "utf8");
+      const snap2 = await captureRewindSnapshot({ teaHome, repoRoot });
+      const stats = await computeSnapshotDiffStats({
+        teaHome,
+        repoRoot,
+        fromTreeHash: snap1.treeHash,
+        toTreeHash: snap2.treeHash,
+      });
+      expect(stats.filesChanged).toBe(1);
+      expect(stats.insertions).toBe(3);
+      expect(stats.deletions).toBe(0);
+    }
   });
 });
