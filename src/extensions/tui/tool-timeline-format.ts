@@ -156,12 +156,6 @@ export function extractToolTargetLabel(toolName: string, args: unknown): string 
   return extractor ? extractor(rec, toolName) : extractGenericTargetLabel(rec, toolName);
 }
 
-function clipInsideParens(raw: string, maxInnerWidth: number): string {
-  if (maxInnerWidth <= 0) return "";
-  if (measureVisibleWidth(raw) <= maxInnerWidth) return raw;
-  return truncateAnsiToWidth(raw, maxInnerWidth, "...");
-}
-
 function buildUniqueLabelsSummary(labels: readonly string[]): { uniqueCount: number; preview: string } {
   const counts = new Map<string, number>();
   for (const label of labels) {
@@ -272,50 +266,18 @@ function buildGroupHeaderAndDetail(nodes: readonly ToolGroupNode[], anyPartial: 
   diffStats?: { readonly added: number; readonly removed: number };
 } {
   const last = nodes[nodes.length - 1]!;
+  if (last.isError) return { action: failedAction(last), rawDetail: last.label };
   if (last.category === "run") return buildRunGroupSummary(nodes, anyPartial);
   if (last.category === "edit") return buildEditGroupSummary(nodes, anyPartial);
   if (last.category === "explore") return buildExploreGroupSummary(nodes, anyPartial);
   return buildCustomToolGroupSummary(last, nodes.length, anyPartial);
 }
 
-function formatDiffStatsSuffix(diffStats: { readonly added: number; readonly removed: number }, theme: ToolTimelineTheme): { plain: string; styled: string } {
-  const plain = ` +${diffStats.added} -${diffStats.removed}`;
-  const styled = ` ${theme.fg("success", `+${diffStats.added}`)} ${theme.fg("error", `-${diffStats.removed}`)}`;
-  return { plain, styled };
-}
-
-function formatFailedToolBulletLine(
-  last: ToolGroupNode,
-  safeWidth: number,
-  pad: string,
-  theme: ToolTimelineTheme,
-  showExpandHint = true,
-  expandHint = "ctrl+o to expand",
-): string {
-  const failVerb =
-    last.category === "run"
-      ? "Ran"
-      : last.category === "edit"
-        ? "Edited"
-        : last.category === "explore"
-          ? "Explored"
-          : last.toolName === "web_search"
-            ? "Searched web"
-            : last.toolName === "web_fetch"
-              ? "Fetched"
-              : `Ran ${formatToolDisplayName(last.toolName)}`;
-  const dot = theme.fg("error", "●");
-  const headPlain = `${pad}● ${failVerb}`;
-  const headStyled = `${pad}${dot} ${theme.fg("toolTitle", failVerb)}`;
-  const cue = showExpandHint ? formatExpandCue(expandHint, theme) : "";
-  const tailPlain = showExpandHint && expandHint ? ` failed (${expandHint})` : " failed";
-  const tailStyled = cue ? ` ${theme.fg("error", "failed")} ${cue}` : ` ${theme.fg("error", "failed")}`;
-  const innerBudget = safeWidth - measureVisibleWidth(headPlain) - measureVisibleWidth(tailPlain) - 3;
-  if (innerBudget >= 6 && last.label) {
-    const clipped = clipInsideParens(last.label, innerBudget);
-    return `${headStyled} ${theme.fg("dim", `(${clipped})`)}${tailStyled}`;
-  }
-  return truncateAnsiToWidth(`${headStyled}${tailStyled}`, safeWidth);
+function failedAction(node: ToolGroupNode): string {
+  if (node.category === "run") return "Ran";
+  if (node.category === "edit") return "Edited";
+  if (node.category === "explore") return "Explored";
+  return CUSTOM_TOOL_VERBS[node.toolName]?.[1] ?? `Ran ${formatToolDisplayName(node.toolName)}`;
 }
 
 export interface ToolBulletRenderOptions {
@@ -324,25 +286,20 @@ export interface ToolBulletRenderOptions {
   readonly expandHint?: string;
 }
 
-function buildExpandCueSuffix(
-  show: boolean,
-  expandHint: string | undefined,
-  theme: ToolTimelineTheme,
-): { plainLen: number; styled: string } {
-  const label = expandHint ?? "ctrl+o to expand";
-  if (!show || !label) return { plainLen: 0, styled: "" };
-  return { plainLen: measureVisibleWidth(` (${label})`), styled: ` ${formatExpandCue(label, theme)}` };
+function fitExpandCue(label: string, budget: number, theme: ToolTimelineTheme): string {
+  if (budget <= 0) return "";
+  const full = formatExpandCue(label, theme);
+  if (!full) return "";
+  if (measureVisibleWidth(full) + 1 <= budget) return ` ${full}`;
+  const key = sanitizeTerminalInlineText(label).replace(/ to expand$/i, "");
+  const short = formatExpandCue(key, theme);
+  return short && measureVisibleWidth(short) + 1 <= budget ? ` ${short}` : "";
 }
 
-function formatBulletDot(
-  anyPartial: boolean,
-  runningFilled: boolean | undefined,
-  theme: ToolTimelineTheme,
-): { plain: string; styled: string } {
-  if (!anyPartial) return { plain: "●", styled: theme.fg("success", "●") };
-  return runningFilled
-    ? { plain: "●", styled: theme.fg("warning", "●") }
-    : { plain: "○", styled: theme.fg("dim", "○") };
+function formatBulletDot(failed: boolean, running: boolean, filled: boolean | undefined, theme: ToolTimelineTheme): string {
+  if (failed) return theme.fg("error", "●");
+  if (!running) return theme.fg("success", "●");
+  return filled ? theme.fg("warning", "●") : theme.fg("dim", "○");
 }
 
 export function formatGroupedToolBulletLine(
@@ -355,49 +312,38 @@ export function formatGroupedToolBulletLine(
   const safeWidth = Math.max(1, Math.floor(width));
   const pad = " ".repeat(Math.max(0, padX));
   const last = nodes[nodes.length - 1]!;
-  if (last.isError) return formatFailedToolBulletLine(last, safeWidth, pad, theme, options.showExpandHint, options.expandHint);
-
-  const anyPartial = nodes.some((n) => n.isPartial);
-  const { action, rawDetail, repeatSuffix, diffStats } = buildGroupHeaderAndDetail(nodes, anyPartial);
-  const dot = formatBulletDot(anyPartial, options.runningFilled, theme);
-  const headPlain = `${pad}${dot.plain} ${action}`;
-  const headStyled = `${pad}${dot.styled} ${theme.fg("toolTitle", action)}`;
-  const cue = buildExpandCueSuffix(Boolean(options.showExpandHint && !anyPartial), options.expandHint, theme);
-
-  if (!rawDetail && !diffStats) {
-    return truncateAnsiToWidth(`${headStyled}${cue.styled}`, safeWidth);
+  const running = !last.isError && nodes.some((n) => n.isPartial);
+  const { action, rawDetail, repeatSuffix = "", diffStats } = buildGroupHeaderAndDetail(nodes, running);
+  const dot = formatBulletDot(last.isError, running, options.runningFilled, theme);
+  const head = `${pad}${dot} ${theme.fg("toolTitle", action)}`;
+  const failure = last.isError ? ` ${theme.bold(theme.fg("error", "failed"))}` : "";
+  const stats = diffStats ? ` ${theme.fg("success", `+${diffStats.added}`)} ${theme.fg("error", `-${diffStats.removed}`)}` : "";
+  const space = safeWidth - measureVisibleWidth(head + stats + failure);
+  if (space < 0) {
+    if (!failure) return truncateAnsiToWidth(head + stats, safeWidth);
+    const headWidth = safeWidth - measureVisibleWidth(failure);
+    return headWidth > 0 ? truncateAnsiToWidth(head, headWidth) + failure : truncateAnsiToWidth(head, safeWidth);
   }
 
-  const stats = diffStats ? formatDiffStatsSuffix(diffStats, theme) : undefined;
-  const fixedSuffixLen = (repeatSuffix ? measureVisibleWidth(repeatSuffix) : 0) + (stats?.plain.length ?? 0) + cue.plainLen;
-  const innerBudget = safeWidth - measureVisibleWidth(headPlain) - 3 - fixedSuffixLen;
-  if (innerBudget < 4) {
-    return truncateAnsiToWidth(`${headStyled}${stats?.styled ?? ""}${cue.styled}`, safeWidth);
-  }
-
-  const detailText = `${clipInsideParens(rawDetail, innerBudget)}${repeatSuffix ?? ""}`;
-  const parens = `${theme.fg("dim", `(${detailText}`)}${stats?.styled ?? ""}${theme.fg("dim", ")")}`;
-  return `${headStyled} ${parens}${cue.styled}`;
+  // Leave a readable target before spending columns on an optional shortcut.
+  const overhead = 3 + measureVisibleWidth(repeatSuffix); // space and parentheses
+  const targetWidth = measureVisibleWidth(rawDetail);
+  const reserve = rawDetail ? overhead + Math.min(20, targetWidth) : 0;
+  const showCue = !running && (options.showExpandHint ?? last.isError);
+  const cue = showCue ? fitExpandCue(options.expandHint ?? "ctrl+o to expand", space - reserve, theme) : "";
+  const budget = space - overhead - measureVisibleWidth(cue);
+  if (!rawDetail || budget < Math.min(2, targetWidth)) return head + stats + failure + cue;
+  const target = truncateAnsiToWidth(rawDetail, budget);
+  const detail = theme.fg("dim", "(") + theme.fg("muted", target + repeatSuffix);
+  return `${head} ${detail}${stats}${theme.fg("dim", ")")}${failure}${cue}`;
 }
 
-function formatFoldedBucket(count: number, failed: number, singular: string, plural: string): string {
-  const base = `${count} ${count === 1 ? singular : plural}`;
-  return failed > 0 ? `${base}: ${failed} failed` : base;
-}
-
-export function formatFoldedActionsLine(
-  middleGroups: readonly (readonly ToolGroupNode[])[],
-  width: number,
-  padX: number,
-  theme: ToolTimelineTheme,
-): string {
-  const safeWidth = Math.max(1, Math.floor(width));
-  const pad = " ".repeat(Math.max(0, padX));
+function summarizeFoldedActions(middleGroups: readonly (readonly ToolGroupNode[])[]) {
   const counts = {
-    explore: { total: 0, failed: 0 },
-    edit: { total: 0, failed: 0 },
-    run: { total: 0, failed: 0 },
-    other: { total: 0, failed: 0 },
+    explore: { noun: "read", total: 0, failed: 0 },
+    edit: { noun: "edit", total: 0, failed: 0 },
+    run: { noun: "command", total: 0, failed: 0 },
+    other: { noun: "tool", total: 0, failed: 0 },
   };
   let total = 0;
   for (const group of middleGroups) {
@@ -408,14 +354,36 @@ export function formatFoldedActionsLine(
       if (node.isError) counts[key].failed += 1;
     }
   }
-  const parts: string[] = [];
-  if (counts.explore.total > 0) parts.push(formatFoldedBucket(counts.explore.total, counts.explore.failed, "read", "reads"));
-  if (counts.edit.total > 0) parts.push(formatFoldedBucket(counts.edit.total, counts.edit.failed, "edit", "edits"));
-  if (counts.run.total > 0) parts.push(formatFoldedBucket(counts.run.total, counts.run.failed, "command", "commands"));
-  if (counts.other.total > 0) parts.push(formatFoldedBucket(counts.other.total, counts.other.failed, "tool", "tools"));
+  const parts: { label: string; failed: number }[] = [];
+  let failures = 0;
+  for (const bucket of Object.values(counts)) {
+    if (!bucket.total) continue;
+    failures += bucket.failed;
+    const count = `${bucket.total} ${bucket.noun}${bucket.total === 1 ? "" : "s"}`;
+    const label = bucket.failed ? `${count}: ${bucket.failed} failed` : count;
+    parts.push({ label, failed: bucket.failed });
+  }
+  return { total, failures, parts };
+}
+
+export function formatFoldedActionsLine(
+  middleGroups: readonly (readonly ToolGroupNode[])[],
+  width: number,
+  padX: number,
+  theme: ToolTimelineTheme,
+): string {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const pad = " ".repeat(Math.max(0, padX));
+  const { total, failures, parts } = summarizeFoldedActions(middleGroups);
   const noun = total === 1 ? "action" : "actions";
-  const summary = parts.length > 0 ? `… ${total} more ${noun} (${parts.join(", ")}) …` : `… ${total} more ${noun} …`;
-  return truncateAnsiToWidth(`${pad}${theme.fg("dim", summary)}`, safeWidth, "…");
+  const lead = `… ${total} more ${noun}`;
+  const details = parts.map(({ label, failed }) => theme.fg(failed ? "error" : "dim", label));
+  const body = details.length ? theme.fg("dim", " (") + details.join(theme.fg("dim", ", ")) + theme.fg("dim", ")") : "";
+  const summary = pad + theme.fg("dim", lead) + body + theme.fg("dim", " …");
+  if (!failures || measureVisibleWidth(summary) <= safeWidth) return truncateAnsiToWidth(summary, safeWidth);
+  const failed = theme.fg("error", `${failures} failed`);
+  const compact = `${pad}${theme.fg("dim", lead)} · ${failed}`;
+  return measureVisibleWidth(compact) <= safeWidth ? compact : truncateAnsiToWidth(pad + failed, safeWidth);
 }
 
 export function formatEpochToolLines(

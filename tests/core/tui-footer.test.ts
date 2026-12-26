@@ -207,6 +207,29 @@ describe("tui-footer core", () => {
     expect(plainStream).not.toContain("ctx ?");
   });
 
+  it("keeps compact context warnings intact and the working branch stable during streaming", () => {
+    const input: TeaFooterRenderInput = {
+      width: 80, cwd: "/work/tea", gitBranch: "main", provider: "anthropic", availableProviderCount: 2,
+      modelId: "claude-sonnet-4-5", modelSupportsReasoning: true, thinkingLevel: "high",
+      usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+      contextUsage: { tokens: 93000, contextWindow: 100000, percent: 93 },
+      tokenRate: { active: true, tokensPerSec: 72.9, estimated: false, ttftMs: 20 },
+      extensionStatuses: new Map([["tea-readonly", "[READONLY]"]]),
+    };
+    for (const width of [24, 40, 56, 80, 96]) {
+      const [line] = renderTeaFooterLines({ ...input, width }, COLOR_THEME);
+      const plain = stripAnsi(line!);
+      expect(visibleWidth(line!)).toBeLessThanOrEqual(width);
+      expect(plain).toContain("[READONLY]");
+      expect(plain).toMatch(/93% ctx $/);
+      if (width >= 40) expect(plain).toContain("claude-");
+      if (width >= 80) expect(plain).toContain("tea │ main │ [READONLY]");
+      if (width === 96) expect(plain).toContain("72.9 tok/s");
+    }
+    const [short] = renderTeaFooterLines({ ...input, width: 30, provider: "openai", modelId: "gpt-5" }, COLOR_THEME);
+    expect(stripAnsi(short!)).toMatch(/\[READONLY\] +gpt-5 │ 93% ctx $/);
+  });
+
   it("renders color-coded context bar, live tok/s, model/thinking, and extension statuses without ever exceeding width", () => {
     const statuses = new Map<string, string>([
       ["tea-readonly", "[READONLY]"],
@@ -588,6 +611,22 @@ describe("tui-footer virtual route rendering", () => {
       expect(stripAnsi(ecoLines[0] ?? "")).toContain("auto → claude-haiku-4-5 · low [pin:eco]");
       expect(stripAnsi(autoLines[0] ?? "")).toContain("auto → claude-sonnet-4-6 · high");
       expect(stripAnsi(autoLines[0] ?? "")).not.toContain("[pin:");
+    }
+  });
+
+  it.each(["primary", "economy"] as const)("fits the %s pin beside a compact context warning", (pin) => {
+    for (const width of [40, 52, 80]) {
+      const input = makeVirtualRouteFooterInput({
+        width,
+        virtualRoute: { routeId: "auto", physicalModelId: "claude-sonnet-4-6", thinkingLevel: "high", pin },
+        contextUsage: { tokens: 93000, contextWindow: 100000, percent: 93 },
+      });
+      const [line] = renderTeaFooterLines(input, COLOR_THEME);
+      const plain = stripAnsi(line!);
+      expect(visibleWidth(line!)).toBeLessThanOrEqual(width);
+      expect(plain).toContain(pin === "primary" ? "[pin:pri] │ 93% ctx" : "[pin:eco] │ 93% ctx");
+      expect(plain).toContain(width >= 52 ? "auto → claude-sonnet-4-6" : "auto → claud…");
+      if (width === 80) expect(plain).toContain(" · high");
     }
   });
 

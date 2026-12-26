@@ -336,7 +336,7 @@ function resolveFooterLevelColor(level: string): "warning" | "dim" | "muted" {
   return level === "off" ? "dim" : "muted";
 }
 
-function formatFooterPinBadge(
+export function formatFooterPinBadge(
   pin: RoutePinMode | undefined,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   theme: { fg(color: any, text: string): string },

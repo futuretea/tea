@@ -104,20 +104,20 @@ export class TeaPromptEditor extends CustomEditor {
   private buildPromptPrefix(gutterWidth: number): string {
     const uiTheme = this.getUiTheme();
     const chrome = this.resolveCurrentChrome();
-    const styled = uiTheme
-      ? chrome.gutterColor === "dim"
-        ? uiTheme.fg("dim", ">")
-        : uiTheme.bold(uiTheme.fg(chrome.gutterColor, ">"))
-      : ">";
+    const glyph = uiTheme?.fg(chrome.gutterColor, ">") ?? ">";
+    const styled = uiTheme && (this.focused || chrome.gutterColor !== "dim") ? uiTheme.bold(glyph) : glyph;
     return gutterWidth === 3 ? ` ${styled} ` : ` ${styled}`;
   }
 
-  private renderInsetBorder(width: number, renderInner: (innerWidth: number) => string): string {
+  private renderInsetBorder(
+    width: number,
+    color: ReturnType<typeof resolveComposerChrome>["borderColor"],
+    renderInner: (innerWidth: number) => string,
+  ): string {
     const targetWidth = this.outerWidth > 0 ? this.outerWidth : width;
     const inset = targetWidth >= MIN_BORDER_INSET_WIDTH ? 1 : 0;
     const innerWidth = Math.max(1, targetWidth - inset * 2);
     const uiTheme = this.getUiTheme();
-    const color = this.resolveCurrentChrome().borderColor;
     const prev = this.borderColor;
     let callIndex = 0;
     this.borderColor = (text: string) => {
@@ -135,11 +135,12 @@ export class TeaPromptEditor extends CustomEditor {
 
   protected override renderTopBorder(width: number, hiddenLineCount: number): string {
     this.lastHiddenTop = hiddenLineCount;
-    return this.renderInsetBorder(width, (innerWidth) => super.renderTopBorder(innerWidth, hiddenLineCount));
+    return this.renderInsetBorder(width, this.resolveCurrentChrome().borderColor, (innerWidth) =>
+      super.renderTopBorder(innerWidth, hiddenLineCount));
   }
 
   protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
-    const rendered = this.renderInsetBorder(width, (innerWidth) => super.renderBottomBorder(innerWidth, hiddenLineCount));
+    const rendered = this.renderInsetBorder(width, "borderMuted", (innerWidth) => super.renderBottomBorder(innerWidth, hiddenLineCount));
     this.lastBottomBorder = rendered;
     return rendered;
   }

@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CURSOR_MARKER } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, foregroundAnsi } from "@earendil-works/pi-tui";
 import { DefaultResourceLoader, type ExtensionAPI, type ExtensionContext, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { syncGlobalPiSettings } from "../../src/core/config-layers.js";
@@ -153,6 +153,22 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       expect(rendered.rows[0]).toContain("-4");
       expect(rendered.rows[1]).toContain("failed (ctrl+e to expand)");
     }
+
+    const single = { ...failedNode, toolName: "read", category: "explore" as const, isError: false, label: "a" };
+    for (const width of [30, 31, 32, 41]) {
+      const [line] = formatEpochToolLines([[single]], width, 1, ANY_ANSI_THEME);
+      expect(stripAnsi(line!)).toContain("Explored 1 file (a)");
+    }
+    const narrow = await renderInVirtualTerminal([
+      ...formatEpochToolLines([[{ ...editNode, label: "测试面板.ts" }]], 40, 1, ANY_ANSI_THEME),
+      ...formatEpochToolLines([[failedNode]], 40, 1, ANY_ANSI_THEME, { expandHint: "Ctrl+E to expand" }),
+      formatFoldedActionsLine([[editNode], [failedNode]], 40, 1, ANY_ANSI_THEME),
+    ], { cols: 40 });
+    expect(narrow.wrappedRows).toEqual([]);
+    expect(narrow.rows[0]).toContain("(测试面板.ts +18 -4)");
+    expect(narrow.rows[1]).toContain("(pnpm test) failed (ctrl+e)");
+    expect(narrow.rows[2]).toContain("2 more actions · 1 failed");
+    expect(stripAnsi(formatFoldedActionsLine([[failedNode]], 12, 1, ANY_ANSI_THEME))).toContain("1 failed");
   });
 
   it("renders single and parallel subagent tree cards cleanly at 60 and 120 cols without wrapping", async () => {
@@ -464,6 +480,11 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     expect(formatComposerHintLines({ intent: "empty", isWorking: true }, 120, ANY_ANSI_THEME)).toEqual([]);
     expect(formatComposerHintLines({ intent: "empty", isWorking: false, isPromptActive: true }, 120, ANY_ANSI_THEME)).toEqual([]);
 
+    const command = { intent: "command", commandSyntax: "/model [query]", isWorking: false } as const;
+    const narrowHint = stripAnsi(formatComposerHintLines(command, 40, ANY_ANSI_THEME)[0]!);
+    expect(narrowHint).toMatch(/^ Command · \/model \[query\] +Enter run $/);
+    expect(narrowHint).toHaveLength(40);
+    expect(stripAnsi(formatComposerHintLines(command, 80, ANY_ANSI_THEME)[0]!)).toContain("Enter run · Tab complete");
     const shellLines = formatComposerHintLines({ intent: "bash", isWorking: false }, 80, ANY_ANSI_THEME);
     const shellRendered = await renderInVirtualTerminal(shellLines, { cols: 80 });
     expect(shellRendered.rows[0]).toContain("Shell");
@@ -570,6 +591,10 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       renderInBorder: () => "⠋ Brewing · 2s",
       renderSpinnerInBorder: () => "⠋",
     } as never);
+    promptEditor.setText("!git status");
+    const shellEditor = promptEditor.render(40);
+    expect(shellEditor[0]).toContain(ANY_ANSI_THEME.fg("warning", "╶" + "─".repeat(36) + "╴"));
+    expect(shellEditor[2]).toContain(ANY_ANSI_THEME.fg("borderMuted", "╶" + "─".repeat(36) + "╴"));
     promptEditor.setText("check borders");
     for (const cols of [60, 120]) {
       const editorLines = promptEditor.render(cols);
@@ -607,6 +632,13 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     const loadedThemes = loader.getThemes();
     expect(loadedThemes.diagnostics).toEqual([]);
     expect(loadedThemes.themes.map((t) => t.name).sort()).toEqual(["tea-dark", "tea-light", "tea-terminal"]);
+
+    for (const { name, colors } of loadedThemes.themes) {
+      if (name === "tea-terminal") continue;
+      const ink = (role: "text" | "accent" | "muted" | "dim") => foregroundAnsi(colors[role], "256color");
+      expect(ink("text")).not.toBe(ink("accent"));
+      expect(ink("muted")).not.toBe(ink("dim"));
+    }
 
     // Fresh TEA_HOME gets tea-light/tea-dark default
     const teaHome = mkdtempSync(join(tmpdir(), "tea-theme-default-"));

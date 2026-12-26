@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type ActionHintItem, type ActionHintTheme, formatActionHintItems } from "../../core/tui/action-hint.js";
+import { alignRow } from "../../core/tui/row-layout.js";
 import { resolveSlashCommandSyntaxHint } from "../../core/tui/terminal-ux.js";
 import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
@@ -93,25 +94,17 @@ export function formatComposerHintLines(
   if (state.intent === "empty" || state.intent === "prompt") return [];
   const safeWidth = Math.max(1, Math.floor(width));
   const chrome = resolveComposerChrome(state.intent);
-  const sep = theme.fg("dim", " · ");
-  const modeText = theme.bold(theme.fg(chrome.modeColor, chrome.modeLabel));
-  const hintsFull = formatActionHintItems(chrome.hints, theme);
-  const syntaxPart =
-    state.intent === "command" && state.commandSyntax ? `${sep}${theme.fg("muted", state.commandSyntax)}` : "";
-  const fullWithSyntax = ` ${modeText}${syntaxPart}${sep}${hintsFull}`;
-  const fullLeft = ` ${modeText}${sep}${hintsFull}`;
-
-  const compactLeft =
-    chrome.hints[0] !== undefined
-      ? ` ${modeText}${sep}${formatActionHintItems([chrome.hints[0]], theme)}`
-      : ` ${modeText}`;
-  const left =
-    syntaxPart && measureVisibleWidth(fullWithSyntax) <= safeWidth
-      ? fullWithSyntax
-      : measureVisibleWidth(fullLeft) <= safeWidth
-        ? fullLeft
-        : compactLeft;
-  return [truncateAnsiToWidth(left, safeWidth)];
+  const mode = ` ${theme.bold(theme.fg(chrome.modeColor, chrome.modeLabel))}`;
+  const primary = formatActionHintItems(chrome.hints.slice(0, 1), theme);
+  const innerWidth = safeWidth - 1;
+  const syntax = state.intent === "command" ? state.commandSyntax : undefined;
+  const withSyntax = syntax ? `${mode}${theme.fg("dim", " · ")}${theme.fg("muted", syntax)}` : mode;
+  const left = measureVisibleWidth(withSyntax) + 2 + measureVisibleWidth(primary) <= innerWidth ? withSyntax : mode;
+  const space = innerWidth - measureVisibleWidth(left) - 2;
+  if (space < measureVisibleWidth(primary)) return [truncateAnsiToWidth(left, safeWidth)];
+  const full = formatActionHintItems(chrome.hints, theme);
+  const right = measureVisibleWidth(full) <= space ? full : primary;
+  return [`${alignRow(left, right, innerWidth)} `];
 }
 
 interface WidgetUiLike {
