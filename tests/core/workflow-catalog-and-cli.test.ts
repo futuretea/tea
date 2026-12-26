@@ -686,4 +686,23 @@ describe("Layer 2 workflow templates, catalog, TWL compiler bridge, and safety h
       { key: "target", typeLabel: "string", required: true, hasDefault: false },
     ]);
   });
+
+  it("rejects out-of-range unsafe integers and malformed list params in TWL param coercion", () => {
+    const maxSafe = coerceTwlRequestParams({ n: String(Number.MAX_SAFE_INTEGER), neg: "-42" }, { types: { n: "int", neg: "int" } });
+    expect(maxSafe.ok).toBe(true);
+    if (maxSafe.ok) expect(maxSafe.params).toEqual({ n: Number.MAX_SAFE_INTEGER, neg: -42 });
+
+    const overflowStr = coerceTwlRequestParams({ n: "99999999999999999999999" }, { types: { n: "int" } });
+    expect(overflowStr.ok).toBe(false);
+    if (!overflowStr.ok) expect(overflowStr.error).toMatch(/safe integer/i);
+
+    const overflowNum = coerceTwlRequestParams({ n: Number.MAX_SAFE_INTEGER + 1 }, { types: { n: "int" } });
+    expect(overflowNum.ok).toBe(false);
+    if (!overflowNum.ok) expect(overflowNum.error).toMatch(/safe int/i);
+
+    const badJsonList = coerceTwlRequestParams({ xs: "[broken" }, { types: { xs: "list" } });
+    expect(badJsonList.ok).toBe(false);
+    const badObjItem = coerceTwlRequestParams({ xs: [{ nested: 1 }] }, { types: { xs: "list" } });
+    expect(badObjItem.ok).toBe(false);
+  });
 });
