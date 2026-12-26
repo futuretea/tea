@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it } from "vitest";
 
 const PTY_TUI_SCRIPT = resolve(process.cwd(), "scripts/self-improve/pty-tui.mjs");
@@ -17,6 +18,7 @@ interface PtyFrame {
   lines: string[];
   maxRenderedWidth: number;
   wrappedRows: number[];
+  cells?: Array<{ fg: number | null; inverse: boolean }>;
 }
 
 interface PtyRunResult {
@@ -52,6 +54,42 @@ function runPtySpec(spec: Record<string, unknown>, timeoutMs = 20_000): PtyRunRe
   });
   expect(res.status, `stderr=${res.stderr} stdout=${res.stdout}`).toBe(0);
   return JSON.parse(res.stdout) as PtyRunResult;
+}
+
+function composerSteps(draft: string, continuation: string) {
+  const wideCursor = { x: 3 + visibleWidth(draft), y: 25 };
+  const narrowCursor = { x: 3 + visibleWidth(continuation), y: 17 };
+  return [
+    { op: "wait", match: "╶", timeoutMs: 8000 },
+    // End the bracketed paste before Enter so the paste guard never treats it as a newline.
+    { op: "input", data: "\x1b[200~/readonly on\x1b[201~" },
+    { op: "wait", match: "> /readonly on" },
+    { op: "input", data: "\r" },
+    { op: "wait", match: "[READONLY]" },
+    { op: "input", data: draft },
+    { op: "wait", match: draft },
+    { op: "capture", label: "wide", cells: [wideCursor] },
+    { op: "resize", cols: 60, rows: 20 },
+    { op: "wait", match: "╶" + "─".repeat(56) + "╴" },
+    { op: "capture", label: "narrow", cells: [narrowCursor] },
+    { op: "resize", cols: 120, rows: 28 },
+    { op: "wait", match: "╶" + "─".repeat(116) + "╴" },
+    { op: "wait", match: draft },
+    { op: "capture", label: "restored", cells: [wideCursor] },
+    { op: "input", data: "\x15/model " },
+    { op: "wait", match: "Command · /model [query]" },
+    { op: "capture", label: "command", cells: [{ x: 1, y: 25 }] },
+    { op: "resize", cols: 60, rows: 20 },
+    { op: "wait", match: "╶" + "─".repeat(56) + "╴" },
+    { op: "capture", label: "command-narrow" },
+    { op: "input", data: "\x15!git status" },
+    { op: "wait", match: "> !git status" },
+    { op: "capture", label: "shell", cells: [{ x: 1, y: 17 }, { x: 1, y: 16 }] },
+    { op: "input", data: "\x15" },
+    { op: "wait", notMatch: "!git status" },
+    { op: "input", data: "\x04" },
+    { op: "waitExit", timeoutMs: 4000 },
+  ];
 }
 
 afterEach(() => {
@@ -186,6 +224,47 @@ describe("pty-tui POSIX python3 + xterm/headless driver", () => {
     const pids = JSON.parse(readFileSync(pidFile, "utf8")) as { child: number; grand: number };
     expect(isPidAlive(pids.child)).toBe(false);
     expect(isPidAlive(pids.grand)).toBe(false);
+  });
+
+  it.each(["tea-dark", "tea-light"])("preserves the offline composer across 120 → 60 → 120 columns (%s)", (theme) => {
+    const home = makeTempDir("tea-composer-");
+    const cwd = join(home, "tea");
+    mkdirSync(cwd);
+    const firstLine = "请检查终端界面在分屏和恢复窗口宽度之后中文输入与光标位置";
+    const continuation = "是否保持正确";
+    const draft = firstLine + continuation;
+    const steps = composerSteps(draft, continuation);
+    const result = runPtySpec({
+      cmd: process.execPath, cwd, cols: 120, rows: 28, steps, timeoutMs: 20_000,
+      args: [DIST_TEA_CLI, "--offline", "--no-session", "--no-mcp", "--no-approve", "--use-theme", theme],
+      env: {
+        HOME: home, USERPROFILE: home, TEA_HOME: join(home, ".tea"), PATH: process.env.PATH,
+        TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "en_US.UTF-8", TEA_NO_AUTO_UPDATE: "1", PI_SKIP_VERSION_CHECK: "1",
+      },
+    }, 25_000);
+    expect(result.oracleProblems).toEqual([]);
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).toBe(0);
+    expect(result.frames.map((f) => f.cols)).toEqual([120, 60, 120, 120, 60, 60]);
+    for (const frame of result.frames) expect(frame.lines.at(-1), frame.label).toContain("[READONLY]");
+    // Ignore only right padding; the prompt and continuation indents are significant.
+    const [wide, narrow, restored, command, smallCommand, shell] = result.frames.map((frame) => ({
+      ...frame, lines: frame.lines.map((line) => line.trimEnd()),
+    }));
+    expect(wide!.lines.at(-3)).toBe(" > " + draft);
+    expect(narrow!.lines.slice(-4, -2)).toEqual([" > " + firstLine, "   " + continuation]);
+    expect(restored!.lines.slice(-4)).toEqual(wide!.lines.slice(-4));
+    for (const frame of result.frames.slice(0, 3)) expect(frame.cells?.[0]?.inverse, frame.label).toBe(true);
+    for (const frame of [command!, smallCommand!]) {
+      expect(frame.lines.at(-3)).toBe(" > /model");
+      expect(frame.lines.at(-5)).toMatch(/Command · \/model \[query\] +Enter run · Tab complete$/);
+    }
+    expect(shell!.lines.at(-3)).toBe(" > !git status");
+    expect(shell!.lines.at(-5)).toMatch(/Shell +Enter run · !! no context$/);
+    const palette = JSON.parse(readFileSync(resolve("themes", theme + ".json"), "utf8"));
+    const ink = (role: string) => Number.parseInt(palette.vars[palette.colors[role]].slice(1), 16);
+    expect(command!.cells?.[0]?.fg).toBe(ink("accent"));
+    expect(shell!.cells?.map((cell) => cell.fg)).toEqual([ink("warning"), ink("warning")]);
   });
 
   it("runs offline S-TUI-01 against real built tea CLI under blank HOME with zero credentials", () => {

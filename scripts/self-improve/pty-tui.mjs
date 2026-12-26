@@ -341,6 +341,13 @@ async function executePtyStep(step, state, deadline) {
   if (step.op === "capture") {
     await flushTerminal(state.term);
     const frame = readViewportFrame(state.term, step.label ?? `frame-${state.frames.length + 1}`);
+    if (step.cells) {
+      const buf = state.term.buffer.active;
+      frame.cells = step.cells.map(({ x, y }) => {
+        const cell = buf.getLine(buf.viewportY + y)?.getCell(x);
+        return { fg: cell?.isFgRGB() ? cell.getFgColor() : null, inverse: Boolean(cell?.isInverse()) };
+      });
+    }
     state.frames.push(frame);
     state.oracleProblems.push(...checkFrameOracles(frame));
     return true;
