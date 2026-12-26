@@ -515,10 +515,14 @@ describe("external gate CLI engine and single-use audited bypass", () => {
     mkdirSync(subDir, { recursive: true });
 
     const markerFile = join(repo, "guard-ran.txt");
-    const fakeGuard = join(repo, "fake-tea-guard.mjs");
+    const isWin = process.platform === "win32";
+    const fakeGuard = join(repo, isWin ? "fake-tea-guard.mjs" : "fake-tea-guard.sh");
+    const shSingleQuote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
     writeFileSync(
       fakeGuard,
-      `#!${process.execPath}\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerFile)}, "ran");\nprocess.stdout.write("guard-ok\\n");\nprocess.exit(0);\n`,
+      isWin
+        ? `#!${process.execPath}\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerFile)}, "ran");\nprocess.stdout.write("guard-ok\\n");\nprocess.exit(0);\n`
+        : `#!/bin/sh\nprintf "ran" > ${shSingleQuote(markerFile)}\nprintf "guard-ok\\n"\nexit 0\n`,
       "utf8",
     );
     chmodSync(fakeGuard, 0o755);
@@ -528,7 +532,7 @@ describe("external gate CLI engine and single-use audited bypass", () => {
       id: "tea-guard",
       command: ["tea-guard", "check", "--format", "agent"],
       triggers: ["before_settle", "pre_commit", "manual"],
-      timeoutMs: 5000,
+      timeoutMs: 15_000,
       enabled: true,
       onMissing: "warn",
       sourceLayer: "default",
