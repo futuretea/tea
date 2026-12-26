@@ -67,6 +67,43 @@ function initGitRepo(dir: string): void {
 }
 
 describe("rewind TUI panel virtual-terminal rendering", () => {
+  it.each([60, 80, 100, 120, 160])("fits actions at %i×16 without moving mouse targets on hover", async (cols) => {
+    const candidate: RewindCandidate = {
+      kind: "turn", id: "u2", turnNumber: 2, displayPrompt: "优化缓存命中率并重构遥测显示模块".repeat(3),
+      snapshot: { treeHash: "a".repeat(40), headCommit: null, repoRoot: "/repo" },
+      diffStats: { filesChanged: 5, insertions: 120, deletions: 35 }, headChanged: true,
+    };
+    const terminal = { rows: 16 };
+    let outcome: unknown;
+    const panel = new TeaRewindPanel(
+      { candidates: [candidate], readonlyActive: false, isGitRepo: true },
+      { requestRender() {}, terminal }, ANSI_THEME, (result) => { outcome = result; },
+    );
+    panel.handleInput("1");
+    const lines = panel.render(cols);
+    expect(lines.length).toBeLessThanOrEqual(12);
+    const frame = await renderInVirtualTerminal(lines, { cols, rows: 16 });
+    expect(frame.wrappedRows).toEqual([]);
+    const text = frame.rows.join("\n");
+    expect(text).toContain("HEAD changed");
+    expect(text).toContain("5 files");
+    expect(text).toContain("› 1  Restore code and conversation");
+    expect(text).toContain("files restore unstaged");
+    expect(text).toContain("Enter confirm · Esc back");
+    const y = frame.rows.findIndex((row) => row.includes("Restore code") && row.includes("3  "));
+    expect(y).toBeGreaterThan(0);
+    panel.handleMouse({ type: "move", x: 8, y });
+    expect(panel.render(cols)[y]).toContain("› 3");
+    panel.handleInput("j");
+    expect(panel.render(cols)[y + 1]).toContain("› 4");
+    terminal.rows = 56;
+    expect(panel.render(80).join("\n")).toContain("keep current chat");
+    terminal.rows = 16;
+    panel.render(cols);
+    panel.handleMouse({ type: "click", button: "left", x: 8, y });
+    expect(outcome).toMatchObject({ kind: "selected", action: "restore_code" });
+  });
+
   it("renders checkpoint list and action phase with zero wrapped rows at 60/80/120 cols", async () => {
     const candidates: RewindCandidate[] = [
       {
@@ -125,6 +162,10 @@ describe("rewind TUI panel virtual-terminal rendering", () => {
     const readonlyState = new RewindPanelState({ candidates, readonlyActive: true, isGitRepo: true });
     readonlyState.handleInput("2"); // turn #2 under readonly: actions 0 & 2 disabled, 1 & 3 enabled
     expect(readonlyState.snapshot.actions[readonlyState.snapshot.actionIndex]?.enabled).toBe(true);
+    const blocked = renderRewindPanel(readonlyState, 60, ANSI_THEME, { terminalRows: 16 });
+    expect(blocked.length).toBeLessThanOrEqual(12);
+    expect(blocked.join("\n")).toContain("Read-only");
+    expect(blocked.join("\n")).toContain("› 2");
     const firstEnabled = readonlyState.snapshot.actionIndex;
     readonlyState.handleInput("\x1b[B"); // Down skips disabled action -> lands on next enabled action
     expect(readonlyState.snapshot.actions[readonlyState.snapshot.actionIndex]?.enabled).toBe(true);
@@ -132,6 +173,10 @@ describe("rewind TUI panel virtual-terminal rendering", () => {
 
     const readonlyUndoState = new RewindPanelState({ candidates: [candidates[0]!], readonlyActive: true, isGitRepo: true });
     readonlyUndoState.handleInput("\r");
+    const smallUndo = renderRewindPanel(readonlyUndoState, 60, ANSI_THEME, { terminalRows: 12 }).join("\n");
+    expect(smallUndo).toContain("Read-only: file restore disabled");
+    expect(smallUndo).toContain("Restore pre-rewind code");
+    expect(smallUndo).not.toContain("Enter");
     const undoRendered = renderRewindPanel(readonlyUndoState, 80, ANSI_THEME).join("\n");
     expect(undoRendered).not.toContain("Enter confirm");
     expect(undoRendered).toContain("Esc");

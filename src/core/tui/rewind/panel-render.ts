@@ -8,7 +8,7 @@ import {
   resolveAdaptivePanelViewport,
 } from "../action-hint.js";
 import type { RewindCandidate } from "./checkpoint-index.js";
-import type { RewindActionOption, RewindPanelState } from "./panel-state.js";
+import type { RewindActionOption, RewindPanelSnapshot, RewindPanelState } from "./panel-state.js";
 
 const MAX_VISIBLE_CHECKPOINTS = 8;
 
@@ -143,13 +143,11 @@ function renderActionRow(
   theme: FooterThemeAdapter,
 ): string[] {
   const activeFocus = focused && action.enabled;
-  const prefixPlain = ` ${activeFocus ? "›" : " "} ${index + 1}  `;
+  const prefixPlain = ` ${activeFocus ? "›" : action.enabled ? " " : "×"} ${index + 1}  `;
   const prefixStyled = activeFocus ? theme.bold(theme.fg("accent", prefixPlain)) : theme.fg("dim", prefixPlain);
-  const labelText = action.enabled
-    ? activeFocus
-      ? theme.bold(theme.fg("accent", action.label))
-      : theme.fg("text", action.label)
-    : theme.fg("dim", action.label);
+  const labelText = activeFocus
+    ? theme.bold(theme.fg("accent", action.label))
+    : theme.fg(action.enabled ? "text" : "dim", action.label);
   const detail = action.enabled ? action.description : action.disabledReason ?? "unavailable";
   const indent = " ".repeat(measureVisibleWidth(prefixPlain));
   const out = [clamp(`${prefixStyled}${labelText}`, width)];
@@ -172,6 +170,51 @@ function formatBoundedActionPromptLines(candidate: RewindCandidate, width: numbe
   return bounded.map((line) => clamp(`  ${line}`, width));
 }
 
+function actionWarnings(snap: RewindPanelSnapshot, width: number, theme: FooterThemeAdapter): string[] {
+  const warnings: string[] = [];
+  if (snap.selectedCandidate?.headChanged) {
+    warnings.push("HEAD changed; files restore unstaged without moving HEAD.");
+  }
+  if (snap.readonlyActive && snap.selectedCandidate?.snapshot) {
+    const mode = snap.readonlyReason === "plan" ? "Plan" : "Read-only";
+    warnings.push(`${mode}: file restore disabled`);
+  }
+  return warnings.map((msg) => clamp(`  ${theme.fg("warning", msg)}`, width));
+}
+
+function actionHints(snap: RewindPanelSnapshot, width: number, theme: FooterThemeAdapter): string {
+  const enabledCount = snap.actions.filter((a) => a.enabled).length;
+  const back = { key: "Esc", label: "back" };
+  if (!enabledCount) return renderFittedActionHints([back], width, theme);
+  return renderFittedActionHints([
+    ...(enabledCount > 1 ? [{ key: "↑↓", label: "move", priority: "optional" as const }] : []),
+    { key: `1-${snap.actions.length}`, label: "run", priority: "secondary" },
+    { key: "Enter", label: "confirm" },
+    back,
+  ], width, theme);
+}
+
+function actionHeader(
+  candidate: RewindCandidate,
+  prompt: string[],
+  warnings: string[],
+  budget: number,
+  width: number,
+  theme: FooterThemeAdapter,
+): string[] {
+  const room = budget - warnings.length;
+  if (room <= 0) return warnings.slice(0, Math.max(0, budget));
+  const lines: string[] = [];
+  if (room >= 3) lines.push(renderPanelDivider("Rewind · Choose action", width, theme));
+  if (room >= 2) {
+    // Keep the header and footer rules and both spacers before expanding the prompt.
+    if (prompt.length === 1 || room >= prompt.length + 5) lines.push(...prompt);
+    else lines.push(truncateAnsiToWidth(`${prompt[0] ?? ""}…`, width));
+  }
+  lines.push(clamp(`  ${formatDiffBadge(candidate, theme)}`, width), ...warnings);
+  return lines;
+}
+
 function renderActionPhase(
   state: RewindPanelState,
   width: number,
@@ -182,51 +225,34 @@ function renderActionPhase(
   const candidate = snap.selectedCandidate;
   if (!candidate) return renderCheckpointListPhase(state, width, theme, options);
 
-  const lines: string[] = [
-    renderPanelDivider("Rewind · Choose action", width, theme, "accent"),
-    ...formatBoundedActionPromptLines(candidate, width, theme),
-    clamp(`  ${formatDiffBadge(candidate, theme)}`, width),
-  ];
-  if (candidate.headChanged) {
-    lines.push(clamp(`  ${theme.fg("warning", "Note: Git HEAD changed since this turn; HEAD stays untouched (files restore as unstaged).")}`, width));
-  }
-  if (snap.readonlyActive && candidate.snapshot) {
-    const roMsg =
-      snap.readonlyReason === "plan"
-        ? "Plan read-only mode is active — file restore is disabled."
-        : "Read-only mode is ON — file restore is disabled.";
-    lines.push(clamp(`  ${theme.fg("warning", roMsg)}`, width));
-  }
-  lines.push("");
-
+  const prompt = formatBoundedActionPromptLines(candidate, width, theme);
+  const warnings = actionWarnings(snap, width, theme);
+  const groups = snap.actions.map((action, i) => renderActionRow(action, i, i === snap.actionIndex, width, theme));
+  const expandedRows = groups.reduce((n, rows) => n + rows.length, 0);
+  const fullRows = expandedRows + prompt.length + warnings.length + 6;
+  const limit = resolveAdaptivePanelViewport({
+    terminalRows: options?.terminalRows, chromeRows: 0, ratio: 1, minRows: 1, maxRows: fullRows, defaultRows: fullRows,
+  });
+  // Compact all actions together so hovering cannot shift another action under the pointer.
+  const compact = fullRows > limit;
+  const focusOnly = limit < warnings.length + groups.length + 1;
+  const actionRows = focusOnly ? 1 : compact ? groups.length : expandedRows;
+  const headerBudget = limit - actionRows - 1; // reserve the hint line
+  const lines = actionHeader(candidate, prompt, warnings, headerBudget, width, theme);
+  const spare = headerBudget - lines.length;
+  if (spare >= 3) lines.push("");
   const actionRowMap = new Map<number, number>();
-  for (let i = 0; i < snap.actions.length; i += 1) {
-    const action = snap.actions[i]!;
-    const startLen = lines.length;
-    lines.push(...renderActionRow(action, i, i === snap.actionIndex, width, theme));
-    if (action.enabled) {
-      for (let r = startLen; r < lines.length; r += 1) actionRowMap.set(r, i);
+  for (const [i, rows] of groups.entries()) {
+    if (focusOnly && i !== snap.actionIndex) continue;
+    for (const line of compact ? rows.slice(0, 1) : rows) {
+      if (snap.actions[i]!.enabled) actionRowMap.set(lines.length, i);
+      lines.push(line);
     }
   }
   options?.onHitMap?.({ checkpointRowMap: new Map(), actionRowMap });
-
-  const enabledCount = snap.actions.filter((a) => a.enabled).length;
-  lines.push("");
-  lines.push(
-    renderFittedActionHints(
-      enabledCount > 0
-        ? [
-            ...(enabledCount > 1 ? [{ key: "↑↓", label: "move", priority: "optional" as const }] : []),
-            { key: `1-${snap.actions.length}`, label: "run", priority: "secondary" },
-            { key: "Enter", label: "confirm", priority: "primary" },
-            { key: "Esc", label: "back", priority: "primary" },
-          ]
-        : [{ key: "Esc", label: "back", priority: "primary" }],
-      width,
-      theme,
-    ),
-  );
-  lines.push(renderPanelBottomRule(width, theme));
+  if (spare >= 2) lines.push("");
+  if (lines.length < limit) lines.push(actionHints(snap, width, theme));
+  if (lines.length < limit) lines.push(renderPanelBottomRule(width, theme));
   return lines;
 }
 
