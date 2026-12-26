@@ -36,6 +36,11 @@ import {
 import { isSessionPlanReadonlyActive } from "../plan/plan-state.js";
 import { readSessionReadonlyMode } from "../session/branch-state.js";
 import { type WorkflowObserverController, readSessionWorkflowRunPath } from "./active-run-state.js";
+import {
+  isMissingFieldValue,
+  promptSingleFieldWithRetry,
+  runWorkflowLaunchSheet,
+} from "./workflow-launch-sheet.js";
 
 export type WorkflowMutationGuardResult =
   | { readonly blocked: false }
@@ -156,154 +161,6 @@ function buildConfirmCard(
   });
 }
 
-type FieldPromptOutcome =
-  | { readonly status: "value"; readonly value: unknown }
-  | { readonly status: "cleared" }
-  | { readonly status: "cancelled" };
-
-async function promptSingleFieldOnce(
-  field: WorkflowParamFieldSpec,
-  ctx: ExtensionContext,
-  options: { allowEmptyClear: boolean; signal?: AbortSignal },
-): Promise<FieldPromptOutcome | { readonly status: "invalid"; readonly error: string }> {
-  const safeKey = sanitizeSingleLine(field.key);
-  const safeType = sanitizeSingleLine(field.typeLabel);
-  if (options.signal?.aborted) return { status: "cancelled" };
-
-  let raw: string | undefined;
-  if (field.kind === "enum" && field.enumValues?.length && typeof ctx.ui.select === "function") {
-    const cleanValues = field.enumValues.map(sanitizeSingleLine);
-    raw = await ctx.ui.select(`Workflow parameter: ${safeKey} (${safeType})`, cleanValues, { signal: options.signal });
-  } else if (field.kind === "bool" && typeof ctx.ui.select === "function") {
-    raw = await ctx.ui.select(`Workflow parameter: ${safeKey} (bool)`, ["true", "false"], { signal: options.signal });
-  } else {
-    raw = await ctx.ui.input(`Workflow parameter: ${safeKey} (${safeType})`, `Enter ${safeKey}`, { signal: options.signal });
-  }
-
-  if (raw === undefined || options.signal?.aborted) return { status: "cancelled" };
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    if (options.allowEmptyClear && (!field.required || field.hasDefault)) return { status: "cleared" };
-    if (options.allowEmptyClear) return { status: "invalid", error: `Parameter "${safeKey}" is required.` };
-    return { status: "cancelled" };
-  }
-  const coerced = coerceSingleTwlParam(field.key, trimmed, field.rawType);
-  return coerced.ok ? { status: "value", value: coerced.value } : { status: "invalid", error: coerced.error };
-}
-
-async function promptSingleFieldWithRetry(
-  field: WorkflowParamFieldSpec,
-  ctx: ExtensionContext,
-  signal?: AbortSignal,
-): Promise<FieldPromptOutcome> {
-  while (!signal?.aborted) {
-    const outcome = await promptSingleFieldOnce(field, ctx, { allowEmptyClear: false, signal });
-    if (outcome.status !== "invalid") return outcome;
-    notifySafe(ctx, outcome.error, "warning");
-  }
-  return { status: "cancelled" };
-}
-
-function formatFieldSheetLabel(field: WorkflowParamFieldSpec, explicitValues: Readonly<Record<string, unknown>>): string {
-  const safeKey = sanitizeSingleLine(field.key);
-  const safeType = sanitizeSingleLine(field.typeLabel);
-  if (Object.hasOwn(explicitValues, field.key) && explicitValues[field.key] !== undefined) {
-    return `${safeKey} (${safeType}): ${sanitizeSingleLine(JSON.stringify(explicitValues[field.key]))}`;
-  }
-  if (field.hasDefault) {
-    return `${safeKey} (${safeType}): ${sanitizeSingleLine(JSON.stringify(field.defaultValue))} (default)`;
-  }
-  return field.required ? `[REQUIRED] ${safeKey} (${safeType}): (missing)` : `${safeKey} (${safeType}): (optional)`;
-}
-
-type SheetAction =
-  | { readonly kind: "start" }
-  | { readonly kind: "scope" }
-  | { readonly kind: "cancel" }
-  | { readonly kind: "field"; readonly field: WorkflowParamFieldSpec };
-
-function buildFlowTitle(name: string, ir: CompiledTwlWorkflow): string {
-  const safeName = sanitizeSingleLine(name);
-  const nodeIds = Object.keys(ir.nodes ?? {}).map(sanitizeSingleLine);
-  if (nodeIds.length === 0) return `Launch workflow: ${safeName}`;
-  const flow = nodeIds.length <= 4 ? nodeIds.join(" -> ") : `${nodeIds.slice(0, 3).join(" -> ")} -> ... (+${nodeIds.length - 3})`;
-  return `Launch workflow: ${safeName} (${flow})`;
-}
-
-function isMissingFieldValue(field: WorkflowParamFieldSpec, values: Readonly<Record<string, unknown>>): boolean {
-  if (!field.required || field.hasDefault) return false;
-  const val = values[field.key];
-  return val === undefined || val === "";
-}
-
-function buildLaunchSheetMenu(
-  name: string,
-  fields: readonly WorkflowParamFieldSpec[],
-  values: Readonly<Record<string, unknown>>,
-  scope: readonly string[],
-): { options: string[]; actionMap: Map<string, SheetAction>; missingRequired: WorkflowParamFieldSpec[] } {
-  const missingRequired = fields.filter((f) => isMissingFieldValue(f, values));
-  const actionMap = new Map<string, SheetAction>();
-  const options: string[] = [];
-  const addOption = (label: string, action: SheetAction) => {
-    let unique = label;
-    while (actionMap.has(unique)) unique = `${unique} `;
-    actionMap.set(unique, action);
-    options.push(unique);
-  };
-  if (missingRequired.length === 0) addOption(`▶ Start workflow (${sanitizeSingleLine(name)})`, { kind: "start" });
-  for (const field of fields) addOption(formatFieldSheetLabel(field, values), { kind: "field", field });
-  addOption(`Scope: ${scope.map(sanitizeSingleLine).join(", ")}`, { kind: "scope" });
-  addOption("Cancel", { kind: "cancel" });
-  return { options, actionMap, missingRequired };
-}
-
-async function runWorkflowLaunchSheet(args: {
-  name: string;
-  ir: CompiledTwlWorkflow;
-  fields: readonly WorkflowParamFieldSpec[];
-  initialValues: Record<string, unknown>;
-  initialScope: string[];
-  ctx: ExtensionContext;
-}): Promise<{ ok: true; params: Record<string, unknown>; scope: string[] } | { ok: false; missingKey?: string }> {
-  const values: Record<string, unknown> = { ...args.initialValues };
-  let scope = args.initialScope.length > 0 ? [...args.initialScope] : ["."];
-  const signal = args.ctx.signal;
-  const title = buildFlowTitle(args.name, args.ir);
-
-  while (!signal?.aborted) {
-    const { options, actionMap, missingRequired } = buildLaunchSheetMenu(args.name, args.fields, values, scope);
-    const picked = await args.ctx.ui.select(title, options, { signal });
-    const action = picked ? actionMap.get(picked) : undefined;
-    if (!action || action.kind === "cancel" || signal?.aborted) {
-      return { ok: false, missingKey: missingRequired[0]?.key };
-    }
-    if (action.kind === "start") {
-      const coerced = coerceTwlRequestParams(values, args.ir.request);
-      if (coerced.ok) return { ok: true, params: coerced.params, scope };
-      notifySafe(args.ctx, coerced.error, "warning");
-      continue;
-    }
-    if (action.kind === "scope") {
-      const edited = await args.ctx.ui.input(
-        "Workflow write scope (comma-separated repo-relative paths)",
-        scope.map(sanitizeSingleLine).join(", "),
-        { signal },
-      );
-      if (edited !== undefined) {
-        const next = edited.split(",").map((s) => s.trim()).filter(Boolean);
-        scope = next.length > 0 ? next : ["."];
-      }
-      continue;
-    }
-    const outcome = await promptSingleFieldOnce(action.field, args.ctx, { allowEmptyClear: true, signal });
-    if (outcome.status === "value") values[action.field.key] = outcome.value;
-    else if (outcome.status === "cleared") delete values[action.field.key];
-    else if (outcome.status === "invalid") notifySafe(args.ctx, outcome.error, "warning");
-  }
-  return { ok: false };
-}
-
 async function initWorkflowRunCore(args: {
   entry: DiscoveredWorkflow;
   requestPayload: Record<string, unknown>;
@@ -412,6 +269,27 @@ async function resolveCommandLaunchParams(args: {
   return final.ok ? { ok: true, params: final.params, scope: args.initialScope } : { ok: false, error: final.error };
 }
 
+async function confirmProjectCommandLaunch(args: {
+  gate: Extract<PreparedLaunchGate, { ok: true }>;
+  ctx: ExtensionContext;
+  env: NodeJS.ProcessEnv;
+  scope: readonly string[];
+  params: Readonly<Record<string, unknown>>;
+}): Promise<boolean> {
+  if (args.gate.entry.source !== "project" || !args.ctx.hasUI) return true;
+  if (args.ctx.signal?.aborted) return false;
+  const card = buildConfirmCard(args.gate, args.ctx, args.env, args.scope, args.params);
+  const approved = await args.ctx.ui.confirm("Run repository workflow?", card, {
+    blockedKind: "permission",
+    signal: args.ctx.signal,
+  });
+  if (!approved || args.ctx.signal?.aborted) {
+    notifySafe(args.ctx, "Workflow run cancelled.", "info");
+    return false;
+  }
+  return true;
+}
+
 export async function launchWorkflowFromCommand(args: {
   pi: ExtensionAPI;
   rawRest: string;
@@ -420,6 +298,7 @@ export async function launchWorkflowFromCommand(args: {
   env: NodeJS.ProcessEnv;
   preferLaunchSheet?: boolean;
 }): Promise<void> {
+  if (args.ctx.signal?.aborted) return;
   const { target, restTokens } = extractWorkflowRunTarget(args.rawRest);
   if (!target) {
     notifySafe(args.ctx, 'Usage: /wf run <name> [goal text | scope=src,docs param=value ...]', "warning");
@@ -447,14 +326,14 @@ export async function launchWorkflowFromCommand(args: {
     return;
   }
 
-  if (gate.entry.source === "project" && args.ctx.hasUI) {
-    const card = buildConfirmCard(gate, args.ctx, args.env, resolved.scope, resolved.params);
-    const approved = await args.ctx.ui.confirm("Run repository workflow?", card, {
-      blockedKind: "permission",
-      signal: args.ctx.signal,
-    });
-    if (!approved) { notifySafe(args.ctx, "Workflow run cancelled.", "info"); return; }
-  }
+  const confirmed = await confirmProjectCommandLaunch({
+    gate,
+    ctx: args.ctx,
+    env: args.env,
+    scope: resolved.scope,
+    params: resolved.params,
+  });
+  if (!confirmed) return;
 
   const sessionId = args.ctx.sessionManager.getSessionId?.() ?? "session";
   const initialized = await initWorkflowRunCore({
@@ -504,13 +383,18 @@ async function authorizeWorkflowStartTool(args: {
   env: NodeJS.ProcessEnv;
   signal?: AbortSignal;
 }): Promise<{ ok: true } | { ok: false; text: string; cancelled?: boolean }> {
+  if (args.signal?.aborted) {
+    return { ok: false, text: "[workflow_step] Workflow start cancelled by user.", cancelled: true };
+  }
   if (args.ctx.hasUI) {
     const card = buildConfirmCard(args.gate, args.ctx, args.env, args.scope, args.params);
     const approved = await args.ctx.ui.confirm("Start workflow run?", card, {
       blockedKind: "permission",
       signal: args.signal,
     });
-    return approved ? { ok: true } : { ok: false, text: "[workflow_step] Workflow start cancelled by user.", cancelled: true };
+    return approved && !args.signal?.aborted
+      ? { ok: true }
+      : { ok: false, text: "[workflow_step] Workflow start cancelled by user.", cancelled: true };
   }
   return args.confirmed === true
     ? { ok: true }
@@ -524,6 +408,10 @@ export async function handleWorkflowStartToolAction(args: {
   env: NodeJS.ProcessEnv;
   signal?: AbortSignal;
 }) {
+  const effectiveSignal = args.signal ?? args.ctx.signal;
+  if (effectiveSignal?.aborted) {
+    return toolResult("[workflow_step] Workflow start cancelled by user.", { mutated: false, cancelled: true }, true);
+  }
   if (!args.observer.isEnabled(args.ctx.cwd)) {
     return toolResult("[workflow_step] Bundled tea-workflow is disabled.", { mutated: false }, true);
   }
@@ -534,7 +422,6 @@ export async function handleWorkflowStartToolAction(args: {
   if (!workflowName) {
     return toolResult('[workflow_step] action="start" requires a non-empty workflow name.', { mutated: false }, true);
   }
-  const effectiveSignal = args.signal ?? args.ctx.signal;
   const gate = await prepareWorkflowLaunchGate(workflowName, 'workflow_step(action="start")', args.ctx, args.env, effectiveSignal);
   if (!gate.ok) return toolResult(`[workflow_step] ${gate.error}`, { mutated: false }, true);
 

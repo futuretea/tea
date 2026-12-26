@@ -966,4 +966,51 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
     expect(notices[2]!.msg).toContain("Unable to read valid twl.run.v1 file at:");
     expect(notices[3]!.msg).toContain('Unknown /workflow subcommand "badcmd"');
   });
+
+  it("aborts launchWorkflowFromCommand and handleWorkflowStartToolAction immediately on pre-aborted AbortSignal", async () => {
+    const repo = makeTempDir("tea-wf-abort-repo-");
+    const teaHome = makeTempDir("tea-wf-abort-home-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const ac = new AbortController();
+    ac.abort();
+
+    let confirmCalls = 0;
+    let notifyCalls = 0;
+    let sentCalls = 0;
+    const ctx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      signal: ac.signal,
+      sessionManager: { getBranch: () => [], getEntries: () => [], getSessionId: () => "s-abort", getLeafId: () => null },
+      ui: {
+        notify: () => { notifyCalls += 1; },
+        confirm: async () => { confirmCalls += 1; return true; },
+      },
+    } as unknown as ExtensionContext;
+    const observer = {
+      isEnabled: () => true,
+      getTrackedPath: () => null,
+      pinRun: () => null,
+    } as unknown as WorkflowObserverController;
+    const pi = {
+      sendUserMessage: () => { sentCalls += 1; },
+    } as unknown as ExtensionAPI;
+
+    await launchWorkflowFromCommand({ pi, rawRest: "review-cycle goal=demo", ctx, observer, env });
+    expect(notifyCalls).toBe(0);
+    expect(confirmCalls).toBe(0);
+    expect(sentCalls).toBe(0);
+
+    const startRes = await handleWorkflowStartToolAction({
+      params: { workflow: "review-cycle", params: { goal: "demo" } },
+      ctx,
+      observer,
+      env,
+      signal: ac.signal,
+    });
+    expect(startRes.isError).toBe(true);
+    expect(startRes.details.cancelled).toBe(true);
+    expect(confirmCalls).toBe(0);
+  });
 });
