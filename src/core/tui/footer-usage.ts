@@ -1,3 +1,6 @@
+import { type VirtualRouteFooterInfo, isTeaVirtualRouteModel } from "../config/routing/config.js";
+import { type RouteBranchEntryLike, readLatestRouteBranchState } from "../config/routing/engine.js";
+
 export interface FooterUsageTotals {
   input: number;
   output: number;
@@ -194,4 +197,256 @@ export function accumulateSessionUsageEntries(
 
 export function extractSessionUsageTotals(entries: ReadonlyArray<unknown>): FooterUsageTotals {
   return accumulateSessionUsageEntries({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }, entries, 0);
+}
+
+export interface FooterSessionManagerProbe {
+  getSessionId(): string;
+  getEntries(): ReadonlyArray<unknown>;
+  getLeafId?: () => string | null;
+  getEntryCount?: () => number;
+  getBranch?: () => readonly unknown[];
+}
+
+export interface CachedFooterUsage {
+  sm: unknown;
+  sessionId: string;
+  leafId: string | null;
+  smCount: number | undefined;
+  entryCount: number;
+  lastEntry: unknown;
+  totals: FooterUsageTotals;
+}
+
+export interface CachedFooterContextSnapshot {
+  sm: unknown;
+  sessionId: string;
+  leafId: string | null;
+  smCount: number | undefined;
+  entryCount: number;
+  lastEntry: unknown;
+  provider: string | undefined;
+  modelId: string | undefined;
+  virtualRoute: VirtualRouteFooterInfo | undefined;
+}
+
+export interface FooterRenderKeyInput {
+  readonly cwd: string;
+  readonly gitBranch: string | null;
+  readonly sessionName?: string;
+  readonly provider?: string;
+  readonly modelId?: string;
+  readonly modelSupportsReasoning?: boolean;
+  readonly thinkingLevel?: string;
+  readonly virtualRoute?: VirtualRouteFooterInfo;
+  readonly availableProviderCount: number;
+  readonly usageTotals: FooterUsageTotals;
+  readonly contextUsage?: FooterContextUsage;
+  readonly tokenRate: TokenRateSnapshot;
+  readonly extensionStatuses: ReadonlyMap<string, string>;
+  readonly layout?: string;
+}
+
+export function resolveVirtualRouteFooterInfo(
+  model: unknown,
+  sessionManager: FooterSessionManagerProbe | undefined,
+): VirtualRouteFooterInfo | undefined {
+  if (!isTeaVirtualRouteModel(model)) return undefined;
+  const typedModel = model as { provider: string; id: string };
+  const routeId = typedModel.id.trim();
+  const branchEntries = typeof sessionManager?.getBranch === "function" ? sessionManager.getBranch() : [];
+  const branchState = readLatestRouteBranchState(
+    branchEntries as readonly RouteBranchEntryLike[],
+    typedModel.provider,
+    routeId,
+  );
+  if (!branchState) return { routeId };
+  const slashIdx = branchState.modelRef.indexOf("/");
+  const hasProvider = slashIdx > 0 && slashIdx < branchState.modelRef.length - 1;
+  const physicalProvider = hasProvider ? branchState.modelRef.slice(0, slashIdx) : undefined;
+  const physicalModelId = hasProvider ? branchState.modelRef.slice(slashIdx + 1) : branchState.modelRef;
+  return {
+    routeId,
+    ...(physicalProvider ? { physicalProvider } : {}),
+    physicalModelId,
+    thinkingLevel: branchState.thinkingLevel,
+    pin: branchState.pin,
+  };
+}
+
+export function readAssistantOutputTokens(message: unknown): number | undefined {
+  if (!message || typeof message !== "object") return undefined;
+  const m = message as { role?: unknown; usage?: { output?: unknown } };
+  if (m.role !== "assistant") return undefined;
+  return typeof m.usage?.output === "number" ? m.usage.output : undefined;
+}
+
+export function extractDeltaFromAssistantEvent(ev: unknown): { delta: string; partialOutput?: number } {
+  if (!ev || typeof ev !== "object") return { delta: "" };
+  const e = ev as { type?: unknown; delta?: unknown; partial?: unknown };
+  const partialOutput = readAssistantOutputTokens(e.partial);
+  if (e.type === "text_delta" || e.type === "thinking_delta" || e.type === "toolcall_delta") {
+    return { delta: typeof e.delta === "string" ? e.delta : "", partialOutput };
+  }
+  return { delta: "", partialOutput };
+}
+
+function isFastUsageCacheHit(
+  prev: CachedFooterUsage,
+  sm: unknown,
+  sessionId: string,
+  hasLeafId: boolean,
+  leafId: string | null,
+  smCount: number | undefined,
+): boolean {
+  return (
+    hasLeafId &&
+    smCount !== undefined &&
+    prev.sm === sm &&
+    prev.sessionId === sessionId &&
+    prev.leafId === leafId &&
+    prev.smCount === smCount
+  );
+}
+
+function isExactEntriesCacheHit(
+  prev: CachedFooterUsage,
+  sm: unknown,
+  sessionId: string,
+  leafId: string | null,
+  entryCount: number,
+  lastEntry: unknown,
+): boolean {
+  return (
+    prev.sm === sm &&
+    prev.sessionId === sessionId &&
+    prev.leafId === leafId &&
+    prev.entryCount === entryCount &&
+    prev.lastEntry === lastEntry
+  );
+}
+
+function canIncrementUsageCache(
+  prev: CachedFooterUsage,
+  sm: unknown,
+  sessionId: string,
+  entries: ReadonlyArray<unknown>,
+): boolean {
+  return (
+    prev.sm === sm &&
+    prev.sessionId === sessionId &&
+    entries.length > prev.entryCount &&
+    (prev.entryCount === 0 || entries[prev.entryCount - 1] === prev.lastEntry)
+  );
+}
+
+export function readCachedUsageTotals(
+  sm: FooterSessionManagerProbe,
+  prev: CachedFooterUsage | null,
+): CachedFooterUsage {
+  const sessionId = sm.getSessionId();
+  const hasLeafId = typeof sm.getLeafId === "function";
+  const leafId = hasLeafId ? sm.getLeafId!() : null;
+  const smCount = typeof sm.getEntryCount === "function" ? sm.getEntryCount() : undefined;
+  if (prev && isFastUsageCacheHit(prev, sm, sessionId, hasLeafId, leafId, smCount)) return prev;
+
+  const entries = sm.getEntries();
+  const lastEntry = entries.length > 0 ? entries[entries.length - 1] : undefined;
+  if (prev && isExactEntriesCacheHit(prev, sm, sessionId, leafId, entries.length, lastEntry)) return prev;
+  if (prev && canIncrementUsageCache(prev, sm, sessionId, entries)) {
+    const nextTotals: FooterUsageTotals = { ...prev.totals };
+    accumulateSessionUsageEntries(nextTotals, entries, prev.entryCount);
+    return { sm, sessionId, leafId, smCount, entryCount: entries.length, lastEntry, totals: nextTotals };
+  }
+  return {
+    sm,
+    sessionId,
+    leafId,
+    smCount,
+    entryCount: entries.length,
+    lastEntry,
+    totals: extractSessionUsageTotals(entries),
+  };
+}
+
+function isContextCacheHit(
+  prev: CachedFooterContextSnapshot,
+  usage: CachedFooterUsage,
+  provider: string | undefined,
+  modelId: string | undefined,
+): boolean {
+  return (
+    prev.sm === usage.sm &&
+    prev.sessionId === usage.sessionId &&
+    prev.leafId === usage.leafId &&
+    prev.smCount === usage.smCount &&
+    prev.entryCount === usage.entryCount &&
+    prev.lastEntry === usage.lastEntry &&
+    prev.provider === provider &&
+    prev.modelId === modelId
+  );
+}
+
+export function readCachedContextSnapshot(
+  model: { id?: string; provider?: string } | undefined,
+  sm: FooterSessionManagerProbe | undefined,
+  usage: CachedFooterUsage,
+  prev: CachedFooterContextSnapshot | null,
+): CachedFooterContextSnapshot {
+  if (prev && isContextCacheHit(prev, usage, model?.provider, model?.id)) return prev;
+  return {
+    sm: usage.sm,
+    sessionId: usage.sessionId,
+    leafId: usage.leafId,
+    smCount: usage.smCount,
+    entryCount: usage.entryCount,
+    lastEntry: usage.lastEntry,
+    provider: model?.provider,
+    modelId: model?.id,
+    virtualRoute: resolveVirtualRouteFooterInfo(model, sm),
+  };
+}
+
+function serializeExtensionStatuses(statuses: ReadonlyMap<string, string>): string {
+  if (statuses.size === 0) return "";
+  let out = "";
+  for (const [k, v] of statuses) out += `${k}=${v}\0`;
+  return out;
+}
+
+export function buildFooterRenderKey(input: FooterRenderKeyInput): string {
+  const u = input.usageTotals;
+  const c = input.contextUsage;
+  const r = input.tokenRate;
+  const vr = input.virtualRoute;
+  const rateRounded = r.tokensPerSec !== null ? Math.round(r.tokensPerSec * 10) : null;
+  return JSON.stringify([
+    input.cwd,
+    input.gitBranch,
+    input.sessionName,
+    input.provider,
+    input.modelId,
+    input.modelSupportsReasoning,
+    input.thinkingLevel,
+    vr?.routeId,
+    vr?.physicalProvider,
+    vr?.physicalModelId,
+    vr?.thinkingLevel,
+    vr?.pin,
+    input.availableProviderCount,
+    u.input,
+    u.output,
+    u.cacheRead,
+    u.cacheWrite,
+    u.cost,
+    u.latestCacheHitRate,
+    c?.tokens,
+    c?.contextWindow,
+    c?.percent,
+    r.active,
+    rateRounded,
+    r.estimated,
+    r.ttftMs,
+    input.layout,
+    serializeExtensionStatuses(input.extensionStatuses),
+  ]);
 }

@@ -4,17 +4,22 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { getCapabilities } from "@earendil-works/pi-tui";
 import { TEA_RESUME_HINT_FILE_ENV, type TeaResumeHintPayload } from "../core/config-schema.js";
 import { atomicWriteTextFile } from "../core/fs-atomic.js";
-import { type VirtualRouteFooterInfo, isTeaVirtualRouteModel } from "../core/config/routing/config.js";
-import { type RouteBranchEntryLike, readLatestRouteBranchState } from "../core/config/routing/engine.js";
 import {
   type FooterLayoutMode,
   type FooterThemeAdapter,
-  type FooterUsageTotals,
   TokenRateTracker,
-  accumulateSessionUsageEntries,
-  extractSessionUsageTotals,
   renderTeaFooterLines,
 } from "../core/tui-footer.js";
+import {
+  type CachedFooterContextSnapshot,
+  type CachedFooterUsage,
+  type FooterSessionManagerProbe,
+  buildFooterRenderKey,
+  extractDeltaFromAssistantEvent,
+  readAssistantOutputTokens,
+  readCachedContextSnapshot,
+  readCachedUsageTotals,
+} from "../core/tui/footer-usage.js";
 import { findLatestBranchCustomEntryData, isInteractiveTuiMode } from "./session/branch-state.js";
 
 const STREAM_RENDER_THROTTLE_MS = 100;
@@ -33,35 +38,6 @@ function supportsTerminalHyperlinks(): boolean {
   } catch {
     return false;
   }
-}
-
-interface CachedUsage {
-  sm: unknown;
-  sessionId: string;
-  leafId: string | null;
-  smCount: number | undefined;
-  entryCount: number;
-  lastEntry: unknown;
-  totals: FooterUsageTotals;
-}
-
-interface CachedContextSnapshot {
-  sm: unknown;
-  sessionId: string;
-  leafId: string | null;
-  smCount: number | undefined;
-  entryCount: number;
-  lastEntry: unknown;
-  provider: string | undefined;
-  modelId: string | undefined;
-  virtualRoute: VirtualRouteFooterInfo | undefined;
-}
-
-interface FooterSessionManagerProbe {
-  getSessionId(): string;
-  getEntries(): ReadonlyArray<unknown>;
-  getLeafId?: () => string | null;
-  getEntryCount?: () => number;
 }
 
 interface FooterDataView {
@@ -91,164 +67,8 @@ interface FooterControllerState {
   requestRender: (() => void) | null;
   throttleTimer: ReturnType<typeof setTimeout> | null;
   unsubRouteState: (() => void) | null;
-  cachedUsage: CachedUsage | null;
-  cachedContext: CachedContextSnapshot | null;
-}
-
-function resolveVirtualRouteFooterInfo(ctx: ExtensionContext): VirtualRouteFooterInfo | undefined {
-  if (!isTeaVirtualRouteModel(ctx.model)) return undefined;
-  const model = ctx.model as { provider: string; id: string };
-  const routeId = model.id.trim();
-  const sm = ctx.sessionManager as { getBranch?: () => readonly unknown[] } | undefined;
-  const branchEntries = typeof sm?.getBranch === "function" ? sm.getBranch() : [];
-  const branchState = readLatestRouteBranchState(
-    branchEntries as readonly RouteBranchEntryLike[],
-    model.provider,
-    routeId,
-  );
-  if (!branchState) return { routeId };
-  const slashIdx = branchState.modelRef.indexOf("/");
-  const hasProvider = slashIdx > 0 && slashIdx < branchState.modelRef.length - 1;
-  const physicalProvider = hasProvider ? branchState.modelRef.slice(0, slashIdx) : undefined;
-  const physicalModelId = hasProvider ? branchState.modelRef.slice(slashIdx + 1) : branchState.modelRef;
-  return {
-    routeId,
-    ...(physicalProvider ? { physicalProvider } : {}),
-    physicalModelId,
-    thinkingLevel: branchState.thinkingLevel,
-    pin: branchState.pin,
-  };
-}
-
-function readAssistantOutputTokens(message: unknown): number | undefined {
-  if (!message || typeof message !== "object") return undefined;
-  const m = message as { role?: unknown; usage?: { output?: unknown } };
-  if (m.role !== "assistant") return undefined;
-  return typeof m.usage?.output === "number" ? m.usage.output : undefined;
-}
-
-function extractDeltaFromAssistantEvent(ev: unknown): { delta: string; partialOutput?: number } {
-  if (!ev || typeof ev !== "object") return { delta: "" };
-  const e = ev as { type?: unknown; delta?: unknown; partial?: unknown };
-  const partialOutput = readAssistantOutputTokens(e.partial);
-  if (e.type === "text_delta" || e.type === "thinking_delta" || e.type === "toolcall_delta") {
-    return { delta: typeof e.delta === "string" ? e.delta : "", partialOutput };
-  }
-  return { delta: "", partialOutput };
-}
-
-function isFastUsageCacheHit(
-  prev: CachedUsage,
-  sm: unknown,
-  sessionId: string,
-  hasLeafId: boolean,
-  leafId: string | null,
-  smCount: number | undefined,
-): boolean {
-  return (
-    hasLeafId &&
-    smCount !== undefined &&
-    prev.sm === sm &&
-    prev.sessionId === sessionId &&
-    prev.leafId === leafId &&
-    prev.smCount === smCount
-  );
-}
-
-function isExactEntriesCacheHit(
-  prev: CachedUsage,
-  sm: unknown,
-  sessionId: string,
-  leafId: string | null,
-  entryCount: number,
-  lastEntry: unknown,
-): boolean {
-  return (
-    prev.sm === sm &&
-    prev.sessionId === sessionId &&
-    prev.leafId === leafId &&
-    prev.entryCount === entryCount &&
-    prev.lastEntry === lastEntry
-  );
-}
-
-function canIncrementUsageCache(
-  prev: CachedUsage,
-  sm: unknown,
-  sessionId: string,
-  entries: ReadonlyArray<unknown>,
-): boolean {
-  return (
-    prev.sm === sm &&
-    prev.sessionId === sessionId &&
-    entries.length > prev.entryCount &&
-    (prev.entryCount === 0 || entries[prev.entryCount - 1] === prev.lastEntry)
-  );
-}
-
-function readCachedUsageTotals(ctx: ExtensionContext, prev: CachedUsage | null): CachedUsage {
-  const sm = ctx.sessionManager as FooterSessionManagerProbe;
-  const sessionId = sm.getSessionId();
-  const hasLeafId = typeof sm.getLeafId === "function";
-  const leafId = hasLeafId ? sm.getLeafId!() : null;
-  const smCount = typeof sm.getEntryCount === "function" ? sm.getEntryCount() : undefined;
-  if (prev && isFastUsageCacheHit(prev, sm, sessionId, hasLeafId, leafId, smCount)) return prev;
-
-  const entries = sm.getEntries();
-  const lastEntry = entries.length > 0 ? entries[entries.length - 1] : undefined;
-  if (prev && isExactEntriesCacheHit(prev, sm, sessionId, leafId, entries.length, lastEntry)) return prev;
-  if (prev && canIncrementUsageCache(prev, sm, sessionId, entries)) {
-    const nextTotals: FooterUsageTotals = { ...prev.totals };
-    accumulateSessionUsageEntries(nextTotals, entries, prev.entryCount);
-    return { sm, sessionId, leafId, smCount, entryCount: entries.length, lastEntry, totals: nextTotals };
-  }
-  return {
-    sm,
-    sessionId,
-    leafId,
-    smCount,
-    entryCount: entries.length,
-    lastEntry,
-    totals: extractSessionUsageTotals(entries),
-  };
-}
-
-function isContextCacheHit(
-  prev: CachedContextSnapshot,
-  usage: CachedUsage,
-  provider: string | undefined,
-  modelId: string | undefined,
-): boolean {
-  return (
-    prev.sm === usage.sm &&
-    prev.sessionId === usage.sessionId &&
-    prev.leafId === usage.leafId &&
-    prev.smCount === usage.smCount &&
-    prev.entryCount === usage.entryCount &&
-    prev.lastEntry === usage.lastEntry &&
-    prev.provider === provider &&
-    prev.modelId === modelId
-  );
-}
-
-function readCachedContextSnapshot(
-  ctx: ExtensionContext,
-  usage: CachedUsage,
-  model: { id?: string; provider?: string } | undefined,
-  prev: CachedContextSnapshot | null,
-): CachedContextSnapshot {
-  if (prev && isContextCacheHit(prev, usage, model?.provider, model?.id)) return prev;
-  return {
-    sm: usage.sm,
-    sessionId: usage.sessionId,
-    leafId: usage.leafId,
-    smCount: usage.smCount,
-    entryCount: usage.entryCount,
-    lastEntry: usage.lastEntry,
-    provider: model?.provider,
-    modelId: model?.id,
-    virtualRoute: resolveVirtualRouteFooterInfo(ctx),
-  };
+  cachedUsage: CachedFooterUsage | null;
+  cachedContext: CachedFooterContextSnapshot | null;
 }
 
 function clearRenderThrottle(state: FooterControllerState): void {
@@ -273,51 +93,6 @@ function scheduleFooterRender(state: FooterControllerState, immediate = false): 
   state.throttleTimer.unref?.();
 }
 
-function serializeExtensionStatuses(statuses: ReadonlyMap<string, string>): string {
-  if (statuses.size === 0) return "";
-  let out = "";
-  for (const [k, v] of statuses) out += `${k}=${v}\0`;
-  return out;
-}
-
-function buildFooterRenderKey(input: Parameters<typeof renderTeaFooterLines>[0]): string {
-  const u = input.usageTotals;
-  const c = input.contextUsage;
-  const r = input.tokenRate;
-  const vr = input.virtualRoute;
-  const rateRounded = r.tokensPerSec !== null ? Math.round(r.tokensPerSec * 10) : null;
-  return JSON.stringify([
-    input.cwd,
-    input.gitBranch,
-    input.sessionName,
-    input.provider,
-    input.modelId,
-    input.modelSupportsReasoning,
-    input.thinkingLevel,
-    vr?.routeId,
-    vr?.physicalProvider,
-    vr?.physicalModelId,
-    vr?.thinkingLevel,
-    vr?.pin,
-    input.availableProviderCount,
-    u.input,
-    u.output,
-    u.cacheRead,
-    u.cacheWrite,
-    u.cost,
-    u.latestCacheHitRate,
-    c?.tokens,
-    c?.contextWindow,
-    c?.percent,
-    r.active,
-    rateRounded,
-    r.estimated,
-    r.ttftMs,
-    input.layout,
-    serializeExtensionStatuses(input.extensionStatuses),
-  ]);
-}
-
 function buildFooterComponent(
   pi: ExtensionAPI,
   state: FooterControllerState,
@@ -326,7 +101,8 @@ function buildFooterComponent(
   theme: FooterThemeAdapter,
   footerData: FooterDataView,
 ): FooterComponentInstance {
-  state.requestRender = () => tui.requestRender();
+  const requestRender = () => tui.requestRender();
+  state.requestRender = requestRender;
   const unsubBranch = footerData.onBranchChange(() => tui.requestRender());
   const enableHyperlinks = supportsTerminalHyperlinks();
   const homeDir = process.env.HOME || process.env.USERPROFILE;
@@ -340,17 +116,19 @@ function buildFooterComponent(
       cachedLines = null;
     },
     dispose() {
-      clearRenderThrottle(state);
-      state.requestRender = null;
+      if (state.requestRender === requestRender) {
+        clearRenderThrottle(state);
+        state.requestRender = null;
+      }
       cachedLines = null;
       unsubBranch();
     },
     render(width: number): string[] {
       const currentCtx = state.activeCtx ?? initialCtx;
-      state.cachedUsage = readCachedUsageTotals(currentCtx, state.cachedUsage);
-      const sm = currentCtx.sessionManager as { getSessionName?: () => string | undefined };
+      const sm = currentCtx.sessionManager as FooterSessionManagerProbe & { getSessionName?: () => string | undefined };
+      state.cachedUsage = readCachedUsageTotals(sm, state.cachedUsage);
       const model = currentCtx.model as { id?: string; provider?: string; reasoning?: boolean } | undefined;
-      state.cachedContext = readCachedContextSnapshot(currentCtx, state.cachedUsage, model, state.cachedContext);
+      state.cachedContext = readCachedContextSnapshot(model, sm, state.cachedUsage, state.cachedContext);
       const input = {
         width,
         cwd: currentCtx.cwd,

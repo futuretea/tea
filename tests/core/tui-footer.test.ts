@@ -8,6 +8,10 @@ import {
 } from "../../src/core/config/routing/config.js";
 import { registerTuiFooterExtension } from "../../src/extensions/tui-footer-ext.js";
 import {
+  buildFooterRenderKey,
+  extractDeltaFromAssistantEvent,
+} from "../../src/core/tui/footer-usage.js";
+import {
   type FooterThemeAdapter,
   type FooterThemeColor,
   type TeaFooterRenderInput,
@@ -917,5 +921,100 @@ describe("tui-footer virtual route rendering", () => {
         expect(virtualPlain).toContain("…");
       }
     }
+  });
+
+  it("preserves newer footer requestRender when an older footer instance disposes out of order, and builds sensitive render keys", () => {
+    const handlers = new Map<string, Array<(e: unknown, ctx: unknown) => void>>();
+    const routeListeners = new Set<() => void>();
+    const factories: Array<
+      (tui: { requestRender(): void }, theme: typeof COLOR_THEME, footerData: unknown) => {
+        render(width: number): string[];
+        dispose?(): void;
+      }
+    > = [];
+    const pi = {
+      on(event: string, fn: (e: unknown, ctx: unknown) => void) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerCommand() {},
+      appendEntry() {},
+      getThinkingLevel: () => "medium",
+      events: {
+        on(_name: string, fn: () => void) {
+          routeListeners.add(fn);
+          return () => routeListeners.delete(fn);
+        },
+      },
+    };
+    registerTuiFooterExtension(pi as never, {});
+
+    const ctx = {
+      cwd: "/repo",
+      mode: "tui",
+      hasUI: true,
+      model: { provider: "openai", id: "gpt-5", reasoning: true },
+      sessionManager: {
+        getSessionId: () => "s-dispose-race",
+        getEntries: () => [],
+        getBranch: () => [],
+      },
+      ui: {
+        setFooter(fn: (typeof factories)[number] | undefined) {
+          if (fn) factories.push(fn);
+        },
+      },
+    };
+    const footerData = {
+      getGitBranch: () => "main",
+      getExtensionStatuses: () => new Map(),
+      getAvailableProviderCount: () => 1,
+      onBranchChange: () => () => {},
+    };
+
+    for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+    let rendersA = 0;
+    let rendersB = 0;
+    const compA = factories[0]!({ requestRender: () => { rendersA += 1; } }, COLOR_THEME, footerData);
+    // Simulate host mounting replacement component B before disposing old component A
+    const compB = factories[0]!({ requestRender: () => { rendersB += 1; } }, COLOR_THEME, footerData);
+    compA.dispose?.();
+
+    for (const fn of handlers.get("message_start") ?? []) fn({ message: { role: "assistant" } }, ctx);
+    for (const cb of routeListeners) cb();
+    expect(rendersA).toBe(0);
+    expect(rendersB).toBe(2);
+
+    // Disposing the active component B stops subsequent renders cleanly
+    compB.dispose?.();
+    for (const cb of routeListeners) cb();
+    expect(rendersB).toBe(2);
+
+    // Extracted helpers keep delta extraction and render key invalidation exact
+    expect(
+      extractDeltaFromAssistantEvent({
+        type: "text_delta",
+        delta: "abc",
+        partial: { role: "assistant", usage: { output: 42 } },
+      }),
+    ).toEqual({ delta: "abc", partialOutput: 42 });
+    const baseKeyInput = {
+      cwd: "/repo",
+      gitBranch: "main",
+      provider: "tea",
+      modelId: "smart",
+      availableProviderCount: 1,
+      usageTotals: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0 },
+      tokenRate: { active: false, tokensPerSec: 12.34, estimated: false, ttftMs: 100 },
+      extensionStatuses: new Map<string, string>(),
+      layout: "compact",
+    };
+    expect(buildFooterRenderKey(baseKeyInput)).not.toBe(
+      buildFooterRenderKey({
+        ...baseKeyInput,
+        virtualRoute: { routeId: "smart", physicalModelId: "gpt-5", pin: "primary" },
+      }),
+    );
   });
 });
