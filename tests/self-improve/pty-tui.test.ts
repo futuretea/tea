@@ -1,0 +1,230 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+
+const PTY_TUI_SCRIPT = resolve(process.cwd(), "scripts/self-improve/pty-tui.mjs");
+const SANDBOX_EVAL_SCRIPT = resolve(process.cwd(), "scripts/self-improve/sandbox-eval.mjs");
+const DIST_TEA_CLI = resolve(process.cwd(), "dist/cli/main.js");
+const tempDirs: string[] = [];
+
+interface PtyFrame {
+  label: string;
+  cols: number;
+  rows: number;
+  bufferType: string;
+  lines: string[];
+  maxRenderedWidth: number;
+  wrappedRows: number[];
+}
+
+interface PtyRunResult {
+  exitCode: number | null;
+  timedOut: boolean;
+  childPgid: number | null;
+  frames: PtyFrame[];
+  oracleProblems: Array<{ code: string; label: string; detail: string }>;
+}
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function runPtySpec(spec: Record<string, unknown>, timeoutMs = 20_000): PtyRunResult {
+  const dir = makeTempDir("tea-pty-spec-");
+  const specPath = join(dir, "spec.json");
+  writeFileSync(specPath, JSON.stringify(spec), "utf8");
+  const res = spawnSync(process.execPath, [PTY_TUI_SCRIPT, "--spec-file", specPath, "--json"], {
+    encoding: "utf8",
+    timeout: timeoutMs,
+  });
+  expect(res.status, `stderr=${res.stderr} stdout=${res.stdout}`).toBe(0);
+  return JSON.parse(res.stdout) as PtyRunResult;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("pty-tui POSIX python3 + xterm/headless driver", () => {
+  it("handles interactive input, synced term.resize + SIGWINCH, and burst buffer flushing cleanly", () => {
+    const dir = makeTempDir("tea-pty-echo-");
+    const stubPath = join(dir, "stub-tty.mjs");
+    writeFileSync(
+      stubPath,
+      [
+        'process.stdin.setRawMode?.(true);',
+        'process.stdin.resume();',
+        'const show = () => process.stdout.write(`\\x1b[2J\\x1b[HREADY ${process.stdout.columns}x${process.stdout.rows}\\r\\n> `);',
+        'show();',
+        'process.on("SIGWINCH", () => process.stdout.write(`\\r\\nRESIZED ${process.stdout.columns}x${process.stdout.rows}\\r\\n`));',
+        'process.stdin.on("data", (buf) => {',
+        '  const s = buf.toString("utf8");',
+        '  if (s.includes("b")) {',
+        '    for (let i = 0; i < 40; i++) process.stdout.write(`BURST-${i}\\r\\n`);',
+        '    process.stdout.write("BURST-END\\r\\n");',
+        '  } else if (s.includes("q")) {',
+        '    process.exit(0);',
+        '  }',
+        '});',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const result = runPtySpec({
+      cmd: process.execPath,
+      args: [stubPath],
+      cwd: dir,
+      cols: 90,
+      rows: 24,
+      timeoutMs: 10_000,
+      steps: [
+        { op: "wait", match: "READY 90x24", timeoutMs: 4000 },
+        { op: "capture", label: "boot" },
+        { op: "resize", cols: 64, rows: 18 },
+        { op: "wait", match: "RESIZED 64x18", timeoutMs: 4000 },
+        { op: "capture", label: "resized" },
+        { op: "input", data: "b" },
+        { op: "wait", match: "BURST-END", timeoutMs: 4000 },
+        { op: "capture", label: "burst" },
+        { op: "input", data: "q" },
+        { op: "waitExit", timeoutMs: 4000 },
+      ],
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.timedOut).toBe(false);
+    expect(result.childPgid).toBeGreaterThan(0);
+    expect(result.oracleProblems).toEqual([]);
+    const resized = result.frames.find((f) => f.label === "resized");
+    expect(resized?.cols).toBe(64);
+    expect(resized?.rows).toBe(18);
+    expect(resized?.lines.join("\n")).toContain("RESIZED 64x18");
+    const burst = result.frames.find((f) => f.label === "burst");
+    expect(burst?.lines.join("\n")).toContain("BURST-END");
+  });
+
+  it("detects wrappedRows overflow after synced resize and stray literal ANSI escape fragments", () => {
+    const dir = makeTempDir("tea-pty-oracle-");
+    const stubPath = join(dir, "stub-bad-tty.mjs");
+    writeFileSync(
+      stubPath,
+      [
+        'process.stdout.write("A".repeat(85) + "\\r\\n");',
+        'process.stdout.write("BAD [?2026h ESCAPE\\r\\nDONE\\r\\n");',
+        "setTimeout(() => process.exit(0), 200);",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const result = runPtySpec({
+      cmd: process.execPath,
+      args: [stubPath],
+      cwd: dir,
+      cols: 60,
+      rows: 20,
+      timeoutMs: 8000,
+      steps: [
+        { op: "wait", match: "DONE", timeoutMs: 4000 },
+        { op: "capture", label: "bad" },
+        { op: "waitExit", timeoutMs: 4000 },
+      ],
+    });
+
+    expect(result.oracleProblems.some((p) => p.code === "wrapped_overflow")).toBe(true);
+    expect(result.oracleProblems.some((p) => p.code === "stray_ansi_escape")).toBe(true);
+  });
+
+  it("terminates entire PTY process group via PGID on timeout even when child and grandchild ignore SIGTERM", () => {
+    const dir = makeTempDir("tea-pty-killpg-");
+    const pidFile = join(dir, "pids.json");
+    const stubPath = join(dir, "stub-hang.mjs");
+    writeFileSync(
+      stubPath,
+      [
+        'import { spawn } from "node:child_process";',
+        'import { writeFileSync } from "node:fs";',
+        'process.on("SIGTERM", () => {});',
+        'const grand = spawn(process.execPath, ["-e", "process.on(\\"SIGTERM\\", () => {}); setInterval(() => {}, 1000);"], { stdio: "ignore" });',
+        `writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ child: process.pid, grand: grand.pid }));`,
+        'process.stdout.write("HANGING\\r\\n");',
+        "setInterval(() => {}, 1000);",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const result = runPtySpec({
+      cmd: process.execPath,
+      args: [stubPath],
+      cwd: dir,
+      cols: 80,
+      rows: 24,
+      timeoutMs: 1400,
+      steps: [
+        { op: "wait", match: "HANGING", timeoutMs: 3000 },
+        { op: "wait", match: "NEVER_APPEARS", timeoutMs: 5000 },
+      ],
+    });
+
+    expect(result.timedOut).toBe(true);
+    expect(existsSync(pidFile)).toBe(true);
+    const pids = JSON.parse(readFileSync(pidFile, "utf8")) as { child: number; grand: number };
+    expect(isPidAlive(pids.child)).toBe(false);
+    expect(isPidAlive(pids.grand)).toBe(false);
+  });
+
+  it("runs offline S-TUI-01 against real built tea CLI under blank HOME with zero credentials", () => {
+    if (!existsSync(DIST_TEA_CLI)) return;
+    const outDir = makeTempDir("tea-tui-offline-out-");
+    const missingAuthHome = join(outDir, "does-not-exist-tea-home");
+    mkdirSync(outDir, { recursive: true });
+
+    const res = spawnSync(
+      process.execPath,
+      [
+        SANDBOX_EVAL_SCRIPT,
+        "--tea-bin",
+        DIST_TEA_CLI,
+        "--scenarios",
+        "S-TUI-01",
+        "--auth-source-home",
+        missingAuthHome,
+        "--output-dir",
+        outDir,
+        "--json",
+      ],
+      { encoding: "utf8", timeout: 25_000 },
+    );
+
+    expect(res.status, `stderr=${res.stderr} stdout=${res.stdout}`).toBe(0);
+    const parsed = JSON.parse(res.stdout) as {
+      ok: boolean;
+      passed: number;
+      confirmedFailed: number;
+      results: Array<{ id: string; status: string; oracleProblems: unknown[]; framesPath?: string }>;
+    };
+    expect(parsed.ok, JSON.stringify(parsed, null, 2)).toBe(true);
+    expect(parsed.passed).toBe(1);
+    expect(parsed.confirmedFailed).toBe(0);
+    const item = parsed.results[0];
+    expect(item?.id).toBe("S-TUI-01");
+    expect(item?.status).toBe("pass");
+    expect(item?.oracleProblems).toEqual([]);
+    expect(item?.framesPath && existsSync(item.framesPath)).toBe(true);
+  });
+});
