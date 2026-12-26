@@ -3,7 +3,6 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolveMountedAgents } from "../../core/agent-cards.js";
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { expandMountPacks } from "../../core/mounts.js";
 import { discoverUnifiedSessionSkills } from "../../core/native-skills.js";
 import { sanitizeCardText } from "../../core/guard/terminal-sanitize.js";
 import {
@@ -11,11 +10,6 @@ import {
   discoverWorkflowCatalog,
   readWorkflowSourceText,
 } from "../../core/workflow/catalog.js";
-import {
-  type WorkflowParamHint,
-  extractRequestParamHintsFromSource,
-  parseRunCompletionTail,
-} from "../../core/workflow/launch-plan.js";
 import {
   buildWorkflowDraftPrompt,
   formatWorkflowCatalogList,
@@ -31,6 +25,11 @@ import { compileTwlFileAsync, withTempTwlFileAsync } from "../../core/workflow/t
 import { type WorkflowObserverController, readSessionWorkflowRunPath } from "./active-run-state.js";
 import { extractSessionWorkflowSummary, formatSessionWorkflowSummary } from "./session-summary.js";
 import {
+  getWorkflowArgumentCompletions,
+  loadWorkflowCatalogOnly,
+  sanitizeWorkflowSingleLine,
+} from "./workflow-completions.js";
+import {
   handleWorkflowAmendSubcommand,
   handleWorkflowAnswerSubcommand,
   handleWorkflowResumeSubcommand,
@@ -39,177 +38,10 @@ import {
 } from "./workflow-run-commands.js";
 import { type WorkflowPanelAction, openWorkflowDashboardOverlay } from "./workflow-panel.js";
 
-const WORKFLOW_SUBCOMMAND_COMPLETIONS: ReadonlyArray<{ value: string; label: string; description: string }> = [
-  { value: "list", label: "list", description: "List discovered workflows ([project] > [user] > [pack] > [builtin])" },
-  { value: "show", label: "show", description: "Inspect workflow contract or raw .twl (--raw)" },
-  { value: "run", label: "run", description: "Initialize & start a workflow run" },
-  { value: "new", label: "new", description: "Dynamically generate, validate & save a .twl workflow" },
-  { value: "save", label: "save", description: "Crystallize current session into a reusable workflow" },
-  { value: "status", label: "status", description: "Show active workflow run status" },
-  { value: "answer", label: "answer", description: "Answer a pending workflow decision" },
-  { value: "amend", label: "amend", description: "Expand authorized write scope with audit note" },
-  { value: "resume", label: "resume", description: "Recover and resume an unfinished workflow run" },
-  { value: "stop", label: "stop", description: "Stop active workflow run cleanly" },
-  { value: "attach", label: "attach", description: "Pin passive observer to an existing run.json" },
-  { value: "detach", label: "detach", description: "Detach passive workflow observer" },
-  { value: "help", label: "help", description: "Show /workflow usage" },
-];
-
-interface WorkflowCompletionCache {
-  cwd: string;
-  atMs: number;
-  entries: DiscoveredWorkflow[];
-  paramHints?: Map<string, readonly WorkflowParamHint[]>;
-}
-
-const COMPLETION_CACHE_TTL_MS = 2_000;
-
-function loadWorkflowCatalogOnly(cwd: string, env: NodeJS.ProcessEnv): DiscoveredWorkflow[] {
-  const teaHome = resolveTeaHome(env);
-  const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
-  const expanded = expandMountPacks(effective.mounts, cwd);
-  return discoverWorkflowCatalog({ cwd, teaHome, packWorkflowDirs: expanded.workflows });
-}
-
-function loadCachedCatalogEntries(
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  cache?: WorkflowCompletionCache,
-): DiscoveredWorkflow[] {
-  const now = Date.now();
-  if (cache && cache.cwd === cwd && now - cache.atMs < COMPLETION_CACHE_TTL_MS) {
-    return cache.entries;
-  }
-  const entries = loadWorkflowCatalogOnly(cwd, env);
-  if (cache) {
-    cache.cwd = cwd;
-    cache.atMs = now;
-    cache.entries = entries;
-    cache.paramHints = new Map();
-  }
-  return entries;
-}
-
-function loadCachedParamHints(
-  entry: DiscoveredWorkflow,
-  cache?: WorkflowCompletionCache,
-): readonly WorkflowParamHint[] {
-  const key = entry.filePath ?? `${entry.source}:${entry.name}`;
-  const cached = cache?.paramHints?.get(key);
-  if (cached) return cached;
-  const sourceText = readWorkflowSourceText(entry);
-  const hints = sourceText ? extractRequestParamHintsFromSource(sourceText) : [];
-  if (cache) {
-    cache.paramHints ??= new Map();
-    cache.paramHints.set(key, hints);
-  }
-  return hints;
-}
-
-function describeParamHint(hint: WorkflowParamHint): string {
-  const requirement = hint.required ? (hint.hasDefault ? "default" : "required") : (hint.hasDefault ? "default" : "optional");
-  return `${sanitizeSingleLine(hint.typeLabel)} · ${requirement}`;
-}
-
-function completeRunParamArgs(
-  prefix: string,
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  cache?: WorkflowCompletionCache,
-): Array<{ value: string; label: string; description: string }> | null {
-  const match = /^\s*run\s+(\S+)\s+([\s\S]*)$/i.exec(prefix);
-  if (!match?.[1]) return null;
-  const wfName = match[1];
-  const rawAfterName = match[2] ?? "";
-  const entry = loadCachedCatalogEntries(cwd, env, cache).find((item) => item.name === wfName);
-  if (!entry) return null;
-
-  const tail = parseRunCompletionTail(rawAfterName);
-  if (tail.inValue) return null;
-
-  const needle = tail.partial.toLowerCase();
-  const hints = loadCachedParamHints(entry, cache);
-  const candidates: Array<{ key: string; description: string }> = [
-    ...hints.map((hint) => ({ key: hint.key, description: describeParamHint(hint) })),
-    { key: "scope", description: "list<path> · optional write scope" },
-  ];
-  const hits = candidates
-    .filter((item) => !tail.usedKeys.has(item.key) && item.key.toLowerCase().startsWith(needle))
-    .map((item) => ({
-      value: `run ${entry.name} ${tail.prefixBeforePartial}${item.key}=`,
-      label: `${sanitizeSingleLine(item.key)}=`,
-      description: item.description,
-    }));
-  return hits.length > 0 ? hits : null;
-}
-
-function completeShowRawFlag(
-  tokens: readonly string[],
-  endsWithSpace: boolean,
-): Array<{ value: string; label: string; description: string }> | null {
-  const rawNeedle = endsWithSpace ? "" : (tokens[2] ?? "").toLowerCase();
-  if (!"--raw".startsWith(rawNeedle)) return null;
-  return [{ value: `${tokens[0]} ${tokens[1]} --raw`, label: "--raw", description: "Show raw .twl source" }];
-}
-
-function isTeaWorkflowEnabledForCompletion(cwd: string | null, env: NodeJS.ProcessEnv): boolean {
-  if (!cwd) return true;
-  const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), cwd, env);
-  return effective.bundledExtensions.teaWorkflow !== false;
-}
-
-function sanitizeSingleLine(text: string): string {
-  return sanitizeCardText(text).replace(/\n+/g, " ");
-}
+export { getWorkflowArgumentCompletions };
 
 function notifySafe(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error"): void {
   ctx.ui.notify(sanitizeCardText(message), level);
-}
-
-function completeWorkflowNameArg(
-  sub: string,
-  nameNeedle: string,
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  cache?: WorkflowCompletionCache,
-): Array<{ value: string; label: string; description: string }> | null {
-  const hits = loadCachedCatalogEntries(cwd, env, cache)
-    .filter((entry) => entry.name.toLowerCase().startsWith(nameNeedle))
-    .map((entry) => ({
-      value: `${sub} ${entry.name}`,
-      label: sanitizeSingleLine(entry.name),
-      description: `[${entry.source}] ${sanitizeSingleLine(entry.description)}`,
-    }));
-  return hits.length > 0 ? hits : null;
-}
-
-function completeSubcommandArg(needle: string): Array<{ value: string; label: string; description: string }> | null {
-  const hits = WORKFLOW_SUBCOMMAND_COMPLETIONS.filter((item) => item.value.startsWith(needle));
-  return hits.length > 0 ? hits : null;
-}
-
-export function getWorkflowArgumentCompletions(
-  prefix: string,
-  cwd: string | null,
-  env: NodeJS.ProcessEnv,
-  cache?: WorkflowCompletionCache,
-): Array<{ value: string; label: string; description: string }> | null {
-  if (!isTeaWorkflowEnabledForCompletion(cwd, env)) return null;
-  const trimmed = prefix.trim();
-  const endsWithSpace = /\s$/.test(prefix);
-  const tokens = trimmed ? trimmed.split(/\s+/) : [];
-  const argSlot = tokens.length + (endsWithSpace ? 1 : 0);
-
-  if (argSlot <= 1) return completeSubcommandArg((tokens[0] ?? "").toLowerCase());
-  const sub = tokens[0]!.toLowerCase();
-  if (sub !== "run" && sub !== "show") return null;
-
-  if (argSlot === 2) {
-    if (!cwd) return null;
-    return completeWorkflowNameArg(sub, (endsWithSpace ? "" : tokens[1] ?? "").toLowerCase(), cwd, env, cache);
-  }
-  if (sub === "run") return cwd ? completeRunParamArgs(prefix, cwd, env, cache) : null;
-  return argSlot === 3 ? completeShowRawFlag(tokens, endsWithSpace) : null;
 }
 
 const WORKFLOW_USAGE = [
@@ -271,27 +103,27 @@ async function handleShowCommand(rawRest: string, ctx: ExtensionContext, env: No
   if (rawMode) {
     const entry = loadWorkflowCatalogOnly(ctx.cwd, env).find((item) => item.name === name);
     if (!entry) {
-      ctx.ui.notify(`Workflow "${name}" not found. Run /wf list to see available workflows.`, "error");
+      notifySafe(ctx, `Workflow "${sanitizeWorkflowSingleLine(name)}" not found. Run /wf list to see available workflows.`, "error");
       return;
     }
     const sourceText = readWorkflowSourceText(entry);
-    ctx.ui.notify(sourceText ? sanitizeCardText(sourceText) : `Unable to read workflow "${entry.name}".`, sourceText ? "info" : "error");
+    notifySafe(ctx, sourceText ? sourceText : `Unable to read workflow "${sanitizeWorkflowSingleLine(entry.name)}".`, sourceText ? "info" : "error");
     return;
   }
   const { mountedSkillNames, mountedAgents, catalog } = loadCatalogContext(ctx.cwd, env);
   const entry = catalog.find((item) => item.name === name);
   if (!entry) {
-    ctx.ui.notify(`Workflow "${name}" not found. Run /wf list to see available workflows.`, "error");
+    notifySafe(ctx, `Workflow "${sanitizeWorkflowSingleLine(name)}" not found. Run /wf list to see available workflows.`, "error");
     return;
   }
   const sourceText = readWorkflowSourceText(entry);
   if (!sourceText) {
-    ctx.ui.notify(`Unable to read workflow "${entry.name}".`, "error");
+    notifySafe(ctx, `Unable to read workflow "${sanitizeWorkflowSingleLine(entry.name)}".`, "error");
     return;
   }
   const compiled = await compileDiscoveredWorkflow(entry, sourceText, ctx.cwd, env);
   if (!compiled.ok) {
-    ctx.ui.notify(`Workflow "${sanitizeSingleLine(entry.name)}" failed compile-def:\n${sanitizeCardText(compiled.error)}`, "error");
+    notifySafe(ctx, `Workflow "${sanitizeWorkflowSingleLine(entry.name)}" failed compile-def:\n${compiled.error}`, "error");
     return;
   }
   ctx.ui.notify(
@@ -369,7 +201,7 @@ function handleAttachCommand(rawTarget: string, ctx: ExtensionContext, observer:
   const targetPath = isAbsolute(cleaned) ? resolve(cleaned) : resolve(ctx.cwd, cleaned);
   const snap = readWorkflowRunSnapshot(targetPath);
   if (!snap) {
-    ctx.ui.notify(`Unable to read valid twl.run.v1 file at: ${targetPath}`, "error");
+    notifySafe(ctx, `Unable to read valid twl.run.v1 file at: ${sanitizeWorkflowSingleLine(targetPath)}`, "error");
     return;
   }
   observer.pinRun(ctx, snap.runPath, false);
@@ -403,10 +235,10 @@ async function renderWorkflowEntryPreview(
   signal?: AbortSignal,
 ): Promise<string> {
   const sourceText = readWorkflowSourceText(entry);
-  if (!sourceText) return `Unable to read workflow "${entry.name}".`;
-  if (mode === "raw") return sourceText;
+  if (!sourceText) return `Unable to read workflow "${sanitizeWorkflowSingleLine(entry.name)}".`;
+  if (mode === "raw") return sanitizeCardText(sourceText);
   const compiled = await compileDiscoveredWorkflow(entry, sourceText, cwd, env, signal);
-  if (!compiled.ok) return `Workflow "${sanitizeSingleLine(entry.name)}" failed compile-def:\n${sanitizeCardText(compiled.error)}`;
+  if (!compiled.ok) return `Workflow "${sanitizeWorkflowSingleLine(entry.name)}" failed compile-def:\n${sanitizeCardText(compiled.error)}`;
   return formatWorkflowPreviewCard({
     name: entry.name,
     ir: compiled.ir,
@@ -438,7 +270,7 @@ async function applyWorkflowPanelAction(
       const runPath = (action as Extract<WorkflowPanelAction, { kind: "attach" }>).runPath;
       const snap = readWorkflowRunSnapshot(runPath);
       if (!snap) {
-        notifySafe(ctx, `Unable to read valid workflow run at: ${sanitizeSingleLine(runPath)}`, "error");
+        notifySafe(ctx, `Unable to read valid workflow run at: ${sanitizeWorkflowSingleLine(runPath)}`, "error");
         return "done";
       }
       observer.pinRun(ctx, snap.runPath, false);
@@ -480,7 +312,7 @@ async function runOverviewFallbackMenu(
   const CREATE_LABEL = "+ Create new workflow (/wf new)";
   const SAVE_LABEL = "+ Crystallize current session (/wf save)";
   const options = [
-    ...catalog.map((e) => `${sanitizeSingleLine(e.name)} [${e.source}] — ${sanitizeSingleLine(e.description)}`),
+    ...catalog.map((e) => `${sanitizeWorkflowSingleLine(e.name)} [${e.source}] — ${sanitizeWorkflowSingleLine(e.description)}`),
     CREATE_LABEL,
     SAVE_LABEL,
   ];
@@ -582,7 +414,7 @@ export async function dispatchWorkflowSlashCommand(
 
   const route = routes[sub];
   if (!route) {
-    ctx.ui.notify(`Unknown /workflow subcommand "${sub}".\n${WORKFLOW_USAGE}`, "warning");
+    notifySafe(ctx, `Unknown /workflow subcommand "${sanitizeWorkflowSingleLine(sub)}".\n${WORKFLOW_USAGE}`, "warning");
     return;
   }
   await route();

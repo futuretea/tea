@@ -15,7 +15,10 @@ import {
   readWorkflowRunSnapshot,
 } from "../../src/core/workflow/run-snapshot.js";
 import type { WorkflowObserverController } from "../../src/extensions/workflow/active-run-state.js";
-import { getWorkflowArgumentCompletions } from "../../src/extensions/workflow/workflow-commands.js";
+import {
+  dispatchWorkflowSlashCommand,
+  getWorkflowArgumentCompletions,
+} from "../../src/extensions/workflow/workflow-commands.js";
 import {
   checkWorkflowMutationGuard,
   handleWorkflowStartToolAction,
@@ -921,5 +924,46 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
     for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, ctx);
     await openPromise2;
     expect(settledActions).toEqual([{ kind: "close" }]);
+  });
+
+  it("sanitizes terminal escape and BiDi sequences in /wf show, /wf attach, and unknown subcommand notifications", async () => {
+    const repo = makeTempDir("tea-wf-san-repo-");
+    const teaHome = makeTempDir("tea-wf-san-home-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const notices: Array<{ msg: string; level: string }> = [];
+    const ctx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      sessionManager: { getBranch: () => [], getEntries: () => [], getSessionId: () => "s-san", getLeafId: () => null },
+      ui: {
+        notify: (msg: string, level: string) => notices.push({ msg, level }),
+      },
+    } as unknown as ExtensionContext;
+    const observer = {
+      isEnabled: () => true,
+      clearUi() {},
+      syncFromBranchBash() {},
+      getTrackedPath: () => null,
+      pinRun: () => null,
+      detachRun() {},
+      refreshRun: () => null,
+    } as unknown as WorkflowObserverController;
+    const pi = {} as unknown as ExtensionAPI;
+
+    await dispatchWorkflowSlashCommand(pi, "show \x1b[31m\u202emissing-wf\x1b[0m", ctx, observer, env);
+    await dispatchWorkflowSlashCommand(pi, "show --raw \x1b]0;title\x07nope", ctx, observer, env);
+    await dispatchWorkflowSlashCommand(pi, "attach /tmp/\x1b[31m\u202efake.json", ctx, observer, env);
+    await dispatchWorkflowSlashCommand(pi, "\x1b[31m\u202ebadcmd", ctx, observer, env);
+
+    expect(notices).toHaveLength(4);
+    for (const notice of notices) {
+      expect(notice.msg).not.toContain("\x1b");
+      expect(notice.msg).not.toContain("\u202e");
+    }
+    expect(notices[0]!.msg).toContain('Workflow "missing-wf" not found');
+    expect(notices[1]!.msg).toContain('Workflow "nope" not found');
+    expect(notices[2]!.msg).toContain("Unable to read valid twl.run.v1 file at:");
+    expect(notices[3]!.msg).toContain('Unknown /workflow subcommand "badcmd"');
   });
 });
