@@ -152,26 +152,11 @@ export class TeaBgTasksPanel {
   }
 }
 
-export function createBgDockOpener(params: {
-  readonly manager: BgProcessManager;
-  readonly getCtx: () => ExtensionContext | null;
-  readonly hasActivePanel: () => boolean;
-  readonly syncStatus: (ctx: ExtensionContext) => void;
-  readonly getEpoch: () => number;
-  readonly setActiveCloser: (close: (() => void) | null) => void;
-}): (taskId?: string) => void {
-  return (taskId?: string) => {
-    const ctx = params.getCtx();
-    if (!ctx || params.hasActivePanel()) return;
-    void openBgTasksPanel({
-      ctx,
-      manager: params.manager,
-      syncStatus: () => params.syncStatus(ctx),
-      initialLogTaskId: taskId,
-      getEpoch: params.getEpoch,
-      setActiveCloser: params.setActiveCloser,
-    });
-  };
+function clearFinishedBgTasks(ctx: ExtensionContext, manager: BgProcessManager): void {
+  const failed = manager.list().filter((task) => task.status === "failed").length;
+  const removed = manager.clearCompleted();
+  const failures = failed ? ` · ${failed} failed` : "";
+  ctx.ui.notify(`Cleared ${removed} finished task${removed === 1 ? "" : "s"}${failures}.`, "info");
 }
 
 export function createBgTasksDockWidget(params: {
@@ -179,7 +164,7 @@ export function createBgTasksDockWidget(params: {
   readonly tui: { requestRender?: () => void };
   readonly theme: FooterThemeAdapter;
   readonly tickMs: number;
-  readonly onOpenTask?: (taskId?: string) => void;
+  readonly onOpenTask: (taskId?: string) => void;
 }): {
   render(width: number): string[];
   invalidate(): void;
@@ -196,7 +181,7 @@ export function createBgTasksDockWidget(params: {
     render: (w: number) => renderActiveBgTasksWidgetLines(runningTasks, w, theme),
     invalidate() {},
     handleMouse: (event: TuiMouseEventLike) => {
-      if (!onOpenTask || !isLeftClick(event) || typeof event.y !== "number") return undefined;
+      if (disposed || !isLeftClick(event) || typeof event.y !== "number") return undefined;
       const visibleCount = Math.min(runningTasks.length, 3);
       const overflowRow = runningTasks.length > 3 ? visibleCount : -1;
       if (event.y >= 0 && event.y < visibleCount) {
@@ -247,12 +232,11 @@ function createDebouncedTaskRefresher(
 export async function openBgTasksPanel(params: {
   ctx: ExtensionContext;
   manager: BgProcessManager;
-  syncStatus: () => void;
   initialLogTaskId?: string;
   getEpoch: () => number;
   setActiveCloser: (close: (() => void) | null) => void;
 }): Promise<void> {
-  const { ctx, manager, syncStatus, initialLogTaskId, getEpoch, setActiveCloser } = params;
+  const { ctx, manager, initialLogTaskId, getEpoch, setActiveCloser } = params;
   const signal = ctx.signal;
   if (signal?.aborted) return;
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") {
@@ -278,9 +262,7 @@ export async function openBgTasksPanel(params: {
         getTaskLogs: (taskId) => manager.getLogs(taskId)?.lines ?? [],
         onLiveAction: (liveAction) => {
           if (liveAction.kind === "stop") manager.stop(liveAction.taskId);
-          else if (liveAction.kind === "clear_completed") manager.clearCompleted();
-          syncStatus();
-          panel.refreshTasks(manager.list());
+          else if (liveAction.kind === "clear_completed") clearFinishedBgTasks(ctx, manager);
         },
         onClose: done,
         initialLogTaskId,
@@ -301,6 +283,10 @@ export async function openBgTasksPanel(params: {
   }
 
   if (!signal?.aborted && getEpoch() === startEpoch && action?.kind === "prefill_run") {
-    ctx.ui.setEditorText("/tasks run ");
+    if (ctx.ui.getEditorText()) {
+      ctx.ui.notify("Draft kept. Finish it before starting a new task with /tasks run <command>.", "info");
+    } else {
+      ctx.ui.setEditorText("/tasks run ");
+    }
   }
 }

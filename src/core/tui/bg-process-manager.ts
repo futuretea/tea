@@ -109,7 +109,7 @@ function redactStreamLogLine(rawLine: string, inPem: boolean): { emitLine: strin
   };
 }
 
-function sanitizeLabel(raw: string, maxChars = 60): string {
+export function formatBgTaskLabel(raw: string, maxChars = 60): string {
   const single = sanitizeBgLogLine(raw).replace(/\s+/g, " ").trim();
   if (!single) return "background task";
   return single.length > maxChars ? `${single.slice(0, maxChars - 3)}...` : single;
@@ -272,7 +272,7 @@ export class BgProcessManager {
     }
     const cwd = resolveBgTargetCwd(params.cwd, params.baseCwd ?? params.cwd);
     const id = `sh-${++this.seq}`;
-    const label = sanitizeLabel(params.label?.trim() || command);
+    const label = formatBgTaskLabel(params.label?.trim() || command);
     const { shell, args } = resolveShellCommand(command);
     const child = spawn(shell, args, {
       cwd,

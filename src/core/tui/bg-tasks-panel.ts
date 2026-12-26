@@ -1,5 +1,5 @@
 import { matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { alignRow, alignRowWithDroppableHint, formatDurationMs as formatSubagentDuration } from "./row-layout.js";
+import { alignRow, formatDurationMs as formatSubagentDuration } from "./row-layout.js";
 import {
   type FooterThemeAdapter,
   type FooterThemeColor,
@@ -16,7 +16,7 @@ import {
   resolveAdaptivePanelViewport,
   resolveListNavigationIndex,
 } from "./action-hint.js";
-import { type BgTaskRecord, type BgTaskStatus, sanitizeBgLogLine } from "./bg-process-manager.js";
+import { type BgTaskRecord, type BgTaskStatus, formatBgTaskLabel, sanitizeBgLogLine } from "./bg-process-manager.js";
 
 const MAX_LIST_ROWS = 8;
 const MAX_LOG_VIEWPORT_ROWS = 14;
@@ -315,10 +315,10 @@ const STATUS_STYLES: Record<BgTaskStatus, { glyph: string; color: FooterThemeCol
   failed: { glyph: "✗", color: "error", label: "failed" },
 };
 
-function formatTaskMeta(task: BgTaskRecord, nowMs: number): string {
+function formatTaskMeta(task: BgTaskRecord, nowMs: number, includePid = true): string {
   const elapsed = formatSubagentDuration(Math.max(0, (task.endedAt ?? nowMs) - task.startedAt));
   if (task.status === "running") {
-    return [task.pid ? `pid ${task.pid}` : undefined, elapsed, `${task.lineCount} lines`].filter(Boolean).join(" · ");
+    return [includePid && task.pid ? `pid ${task.pid}` : undefined, elapsed, `${task.lineCount} lines`].filter(Boolean).join(" · ");
   }
   const cleanSignal = task.signal ? sanitizeBgLogLine(task.signal) : "";
   const exitTag = task.exitCode !== null ? `exit ${task.exitCode}` : cleanSignal || task.status;
@@ -342,11 +342,11 @@ function renderListView(
     options?.onHitMap?.({ taskRowMap });
     lines.push(
       clamp(`  ${theme.fg("muted", "No managed background processes yet.")}`, width),
-      clamp(`  ${theme.fg("dim", "Press r or run /tasks run <command> to start one.")}`, width),
+      clamp(`  ${theme.fg("dim", "Start one with /tasks run <command>.")}`, width),
       "",
       renderFittedActionHints(
         [
-          { key: "r", label: "run", priority: "primary" },
+          { key: "r", label: "new", priority: "primary" },
           { key: "Esc", label: "close", priority: "primary" },
         ],
         width,
@@ -377,7 +377,7 @@ function renderListView(
     const cursor = focused ? theme.bold(theme.fg("accent", "›")) : " ";
     const num = i < 9 ? String(i + 1) : "·";
     const idStyled = theme.bold(theme.fg(focused ? "accent" : "text", sanitizeBgLogLine(task.id)));
-    const right = theme.fg("dim", formatTaskMeta(task, nowMs));
+    const right = theme.fg("dim", formatTaskMeta(task, nowMs, false));
     const statusBadge = `${theme.fg(st.color, st.glyph)} ${theme.fg(st.color, st.label.padEnd(BG_STATUS_BADGE_WIDTH))}`;
     const leftPrefix = ` ${cursor} ${theme.fg(focused ? "accent" : "dim", num)} ${statusBadge} ${idStyled}  `;
     const prefixW = measureVisibleWidth(leftPrefix);
@@ -393,17 +393,35 @@ function renderListView(
   options?.onHitMap?.({ taskRowMap });
 
   const selected = snap.selectedTask;
-  const hasCompleted = snap.tasks.some((t) => t.status !== "running");
+  const finished = snap.tasks.length - runningCount;
   const hints: ActionHintItem[] = [
     { key: "↑↓", label: "move", priority: "optional" },
     { key: "Enter", label: "logs", priority: "primary" },
     ...(selected?.status === "running" ? [{ key: "x", label: "stop", priority: "primary" as const }] : []),
-    { key: "r", label: "run", priority: "secondary" },
-    ...(hasCompleted ? [{ key: "c", label: "clear done", priority: "secondary" as const }] : []),
+    ...(finished ? [{ key: "c", label: `clear finished (${finished})`, priority: "secondary" as const }] : []),
+    { key: "r", label: "new", priority: "secondary" },
     { key: "Esc", label: "close", priority: "primary" },
   ];
   lines.push("", renderFittedActionHints(hints, width, theme), renderPanelBottomRule(width, theme));
   return lines;
+}
+
+function renderLogHeader(
+  task: BgTaskRecord,
+  followTail: boolean,
+  rangeTag: string,
+  nowMs: number,
+  width: number,
+  theme: FooterThemeAdapter,
+): string {
+  const running = task.status === "running";
+  const status = running ? (followTail ? "● LIVE" : "◐ PAUSED") : formatTaskMeta(task, nowMs);
+  const label = task.label === formatBgTaskLabel(task.command) ? "" : ` · ${sanitizeBgLogLine(task.label)}`;
+  const title = `${sanitizeBgLogLine(task.id)}   ${status}${rangeTag}${label}`;
+  const meta = running ? ` · ${formatTaskMeta(task, nowMs)}` : "";
+  const budget = Math.max(0, width - 4);
+  const fitted = measureVisibleWidth(title + meta) <= budget ? title + meta : truncateAnsiToWidth(title, budget);
+  return renderPanelDivider(fitted, width, theme, running && !followTail ? "warning" : "accent");
 }
 
 function renderLogsView(
@@ -436,18 +454,16 @@ function renderLogsView(
     wrapped.length > viewportRows
       ? ` · ${snap.logScroll + 1}-${Math.min(wrapped.length, snap.logScroll + viewportRows)}/${wrapped.length}`
       : "";
-  const liveTag = task.status === "running" && snap.followTail ? " · LIVE" : "";
-  const title = `${sanitizeBgLogLine(task.id)} · ${sanitizeBgLogLine(task.label)} (${formatTaskMeta(task, nowMs)}${rangeTag}${liveTag})`;
-
+  const paused = task.status === "running" && !snap.followTail;
   const lines: string[] = [
-    renderPanelDivider(title, width, theme),
-    clamp(`  ${theme.fg("dim", `$ ${sanitizeBgLogLine(task.command)}`)}`, width),
+    renderLogHeader(task, snap.followTail, rangeTag, nowMs, width, theme),
+    truncateAnsiToWidth(`  ${theme.fg("dim", `$ ${sanitizeBgLogLine(task.command)}`)}`, width),
     "",
     ...visible.map((l) => clamp(`  ${l}`, width)),
   ];
   const hints: ActionHintItem[] = [
     { key: "↑↓/PgUp/PgDn", compactKey: "↑↓", label: "scroll", priority: "optional" },
-    { key: "g/End", label: "top/tail", priority: "optional" },
+    paused ? { key: "End", label: "resume", priority: "primary" } : { key: "g/End", label: "top/tail", priority: "optional" },
     ...(task.status === "running" ? [{ key: "x", label: "stop", priority: "primary" as const }] : []),
     { key: "Esc", label: "back", priority: "primary" },
   ];
@@ -516,14 +532,14 @@ export function renderActiveBgTasksWidgetLines(
   const nowMs = now();
   const visible = runningTasks.slice(0, MAX_ACTIVE_BG_WIDGET_ROWS);
   const overflow = runningTasks.length - visible.length;
+  const prefix = ` ${theme.bold(theme.fg("accent", "▸ /tasks"))}  ${theme.fg("muted", `${runningTasks.length} running`)}   `;
+  const indent = " ".repeat(measureVisibleWidth(prefix));
   const lines = visible.map((task, idx) => {
-    const head = ` ${theme.fg("accent", "●")} ${theme.fg("text", `Task(${sanitizeBgLogLine(task.id)})`)}`;
-    const elapsedPart = ` ${theme.fg("dim", `· ${formatSubagentDuration(Math.max(0, nowMs - task.startedAt))}`)}`;
-    const cleanLabel = sanitizeBgLogLine(task.label);
-    const labelBudget = safeWidth - measureVisibleWidth(head) - measureVisibleWidth(elapsedPart) - 2;
-    const labelPart = cleanLabel && labelBudget >= 6 ? `  ${theme.fg("muted", truncateAnsiToWidth(cleanLabel, labelBudget, "…"))}` : "";
-    const hint = idx === 0 ? theme.fg("dim", "/tasks ") : "";
-    return alignRowWithDroppableHint(`${head}${labelPart}${elapsedPart}`, hint, safeWidth);
+    const id = theme.fg("dim", sanitizeBgLogLine(task.id));
+    const label = theme.fg("text", sanitizeBgLogLine(task.label));
+    const elapsed = formatSubagentDuration(Math.max(0, nowMs - task.startedAt));
+    const left = `${idx === 0 ? prefix : indent}${theme.fg("accent", "●")}  ${id}  ${label}`;
+    return alignRow(left, theme.fg("dim", `${elapsed} `), safeWidth);
   });
   if (overflow > 0) {
     lines.push(truncateAnsiToWidth(` ${theme.fg("dim", `… +${overflow} more background tasks`)}`, safeWidth));

@@ -32,7 +32,6 @@ import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.
 import {
   type BgTasksPanelTui,
   TeaBgTasksPanel,
-  createBgDockOpener,
   createBgTasksDockWidget,
   openBgTasksPanel,
 } from "./bg-tasks-panel-host.js";
@@ -147,21 +146,23 @@ function validateBgStartCommand(
   return { ok: true, cwd: targetCwd, mutated };
 }
 
-const bgDockOpeners = new WeakMap<BgProcessManager, (taskId?: string) => void>();
+type OpenPanel = (taskId?: string) => Promise<void>;
 
-function syncBgStatusBar(ctx: ExtensionContext | null, manager: BgProcessManager): void {
+function syncBgStatusBar(ctx: ExtensionContext | null, manager: BgProcessManager, openPanel?: OpenPanel): void {
   if (!ctx) return;
-  const ui = ctx.ui as {
-    setStatus?: (key: string, text: string | undefined) => void;
-    setWidget?: (key: string, content: ((tui: { requestRender?: () => void }, theme: FooterThemeAdapter) => ReturnType<typeof createBgTasksDockWidget>) | undefined, options?: { placement?: "aboveEditor" | "belowEditor" }) => void;
-  } | undefined;
+  const ui = ctx.ui;
   const runningTasks = manager.list().filter((t) => t.status === "running");
   const running = runningTasks.length;
   const canMountWidget = isInteractiveTuiMode(ctx) && typeof ui?.setWidget === "function";
   ui?.setStatus?.(BG_TASKS_STATUS_KEY, !canMountWidget && running > 0 ? `[bg: ${running} running · /tasks]` : undefined);
-  if (!isInteractiveTuiMode(ctx) || typeof ui?.setWidget !== "function") return;
-  if (running === 0) { ui.setWidget(BG_TASKS_WIDGET_KEY, undefined); return; }
-  ui.setWidget(BG_TASKS_WIDGET_KEY, (tui, theme) => createBgTasksDockWidget({ runningTasks, tui, theme, tickMs: BG_WIDGET_TICK_MS, onOpenTask: bgDockOpeners.get(manager) }), { placement: "belowEditor" });
+  if (!canMountWidget) return;
+  if (!openPanel || running === 0) {
+    ui.setWidget(BG_TASKS_WIDGET_KEY, undefined);
+    return;
+  }
+  ui.setWidget(BG_TASKS_WIDGET_KEY, (tui, theme) => createBgTasksDockWidget({
+    runningTasks, tui, theme, tickMs: BG_WIDGET_TICK_MS, onOpenTask: (id) => { void openPanel(id); },
+  }), { placement: "belowEditor" });
 }
 
 type BgTaskToolParams = {
@@ -194,7 +195,6 @@ function runBgToolStart(
     env,
     ...(params.label ? { label: params.label } : {}),
   });
-  syncBgStatusBar(ctx, manager);
   return {
     content: [
       {
@@ -217,9 +217,8 @@ function runBgToolLogs(id: string, tailRaw: number | undefined, manager: BgProce
   };
 }
 
-function runBgToolStop(id: string, ctx: ExtensionContext, manager: BgProcessManager): BgTaskToolResult {
+function runBgToolStop(id: string, manager: BgProcessManager): BgTaskToolResult {
   const stopped = manager.stop(id);
-  syncBgStatusBar(ctx, manager);
   if (!stopped) {
     const existing = manager.get(id);
     if (!existing) throw new Error(`Unknown background task: ${id}`);
@@ -250,7 +249,7 @@ function executeBgTaskTool(
   const id = params.id?.trim();
   if (!id) throw new Error(`Parameter "id" is required for action="${params.action}".`);
   if (params.action === "logs") return runBgToolLogs(id, params.tail, manager, cursors);
-  return runBgToolStop(id, ctx, manager);
+  return runBgToolStop(id, manager);
 }
 
 function handleTasksRunSubcommand(rest: string, ctx: ExtensionContext, manager: BgProcessManager, env: NodeJS.ProcessEnv): void {
@@ -265,7 +264,6 @@ function handleTasksRunSubcommand(rest: string, ctx: ExtensionContext, manager: 
   }
   try {
     const task = manager.start({ command: rest, cwd: check.cwd, baseCwd: ctx.cwd, env });
-    syncBgStatusBar(ctx, manager);
     ctx.ui.notify(`Started ${task.id} (${task.label}, pid ${task.pid ?? "pending"}). Use /tasks to view logs or stop.`, "info");
   } catch (err) {
     ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
@@ -284,23 +282,14 @@ function handleTasksStopSubcommand(rest: string, ctx: ExtensionContext, manager:
       return;
     }
     manager.stopAll();
-    syncBgStatusBar(ctx, manager);
     ctx.ui.notify(`Stopping ${count} running background task(s)...`, "info");
     return;
   }
   const ok = manager.stop(rest);
-  syncBgStatusBar(ctx, manager);
   ctx.ui.notify(ok ? `Stopping background task ${rest}...` : `Background task ${rest} is not running.`, ok ? "info" : "warning");
 }
 
-async function handleTasksLogsSubcommand(params: {
-  rest: string;
-  ctx: ExtensionContext;
-  manager: BgProcessManager;
-  getEpoch: () => number;
-  setActiveCloser: (close: (() => void) | null) => void;
-}): Promise<void> {
-  const { rest, ctx, manager, getEpoch, setActiveCloser } = params;
+async function handleTasksLogsSubcommand(rest: string, ctx: ExtensionContext, manager: BgProcessManager, openPanel: OpenPanel): Promise<void> {
   if (!rest) {
     ctx.ui.notify("Usage: /tasks logs <id>", "warning");
     return;
@@ -311,15 +300,7 @@ async function handleTasksLogsSubcommand(params: {
     return;
   }
   if (isInteractiveTuiMode(ctx) && typeof ctx.ui?.custom === "function") {
-    await openBgTasksPanel({
-      ctx,
-      manager,
-      syncStatus: () => syncBgStatusBar(ctx, manager),
-      initialLogTaskId: found.task.id,
-      getEpoch,
-      setActiveCloser,
-    });
-    return;
+    return openPanel(found.task.id);
   }
   ctx.ui.notify(`${formatBgTaskSummaryLine(found.task)}\n${found.lines.join("\n") || "(no output captured)"}`, "info");
 }
@@ -329,21 +310,11 @@ async function handleTasksSlashCommand(params: {
   ctx: ExtensionContext;
   manager: BgProcessManager;
   env: NodeJS.ProcessEnv;
-  getEpoch: () => number;
-  setActiveCloser: (close: (() => void) | null) => void;
+  openPanel: OpenPanel;
 }): Promise<void> {
-  const { rawArgs, ctx, manager, env, getEpoch, setActiveCloser } = params;
+  const { rawArgs, ctx, manager, env, openPanel } = params;
   const trimmed = rawArgs.trim();
-  if (!trimmed) {
-    await openBgTasksPanel({
-      ctx,
-      manager,
-      syncStatus: () => syncBgStatusBar(ctx, manager),
-      getEpoch,
-      setActiveCloser,
-    });
-    return;
-  }
+  if (!trimmed) return openPanel();
   const spaceIdx = trimmed.indexOf(" ");
   const sub = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
   const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
@@ -364,7 +335,7 @@ async function handleTasksSlashCommand(params: {
   }
   if (sub === "run") return handleTasksRunSubcommand(rest, ctx, manager, env);
   if (sub === "stop") return handleTasksStopSubcommand(rest, ctx, manager);
-  if (sub === "logs") return handleTasksLogsSubcommand({ rest, ctx, manager, getEpoch, setActiveCloser });
+  if (sub === "logs") return handleTasksLogsSubcommand(rest, ctx, manager, openPanel);
   ctx.ui.notify("Unknown subcommand. Usage: /tasks [run <command> | list | logs <id> | stop <id|all> | clear]", "warning");
 }
 
@@ -377,7 +348,7 @@ function getTasksCommandCompletions(prefix: string, manager: BgProcessManager) {
       { value: "list", label: "list", description: "List running and recent background tasks" },
       { value: "logs ", label: "logs", description: "Inspect live logs for a task id" },
       { value: "stop ", label: "stop", description: "Stop a task id or all running tasks" },
-      { value: "clear", label: "clear", description: "Remove completed tasks from history" },
+      { value: "clear", label: "clear", description: "Clear finished tasks, including failed and stopped tasks" },
     ].filter((item) => item.label.startsWith(parts[0] ?? ""));
     return subcommands.length > 0 ? subcommands : null;
   }
@@ -511,18 +482,28 @@ export function registerBgTasksExtension(
   let closeActivePanel: (() => void) | null = null;
   let sessionEpoch = 0;
   let unsubscribeManager: (() => void) | null = null;
-  bgDockOpeners.set(manager, createBgDockOpener({
-    manager, getCtx: () => activeCtx, hasActivePanel: () => closeActivePanel !== null,
-    syncStatus: (ctx) => syncBgStatusBar(ctx, manager), getEpoch: () => sessionEpoch,
-    setActiveCloser: (close) => { closeActivePanel = close; },
-  }));
+  const syncDock = () => syncBgStatusBar(activeCtx, manager, closeActivePanel ? undefined : openPanel);
+
+  async function openPanel(initialLogTaskId?: string): Promise<void> {
+    if (!activeCtx || closeActivePanel) return;
+    await openBgTasksPanel({
+      ctx: activeCtx,
+      manager,
+      initialLogTaskId,
+      getEpoch: () => sessionEpoch,
+      setActiveCloser(close) {
+        closeActivePanel = close;
+        syncDock();
+      },
+    });
+  }
 
   const activateCtx = (ctx: ExtensionContext) => {
     activeCtx = ctx;
     if (unsubscribeManager) return;
     unsubscribeManager = manager.subscribe((event: BgTaskEvent) => {
       if (event.kind === "output") return;
-      syncBgStatusBar(activeCtx, manager);
+      syncDock();
       notifyBgTaskTransition(activeCtx, event);
     });
   };
@@ -535,7 +516,7 @@ export function registerBgTasksExtension(
     closeActivePanel = null;
     close?.();
     activateCtx(ctx);
-    syncBgStatusBar(ctx, manager);
+    syncDock();
   };
 
   pi.on("session_start", (_event, ctx) => resetUiForBoundary(ctx));
@@ -562,16 +543,7 @@ export function registerBgTasksExtension(
     getArgumentCompletions: (prefix: string) => getTasksCommandCompletions(prefix, manager),
     async handler(args: string, ctx: ExtensionContext) {
       activateCtx(ctx);
-      await handleTasksSlashCommand({
-        rawArgs: args,
-        ctx,
-        manager,
-        env,
-        getEpoch: () => sessionEpoch,
-        setActiveCloser: (close) => {
-          closeActivePanel = close;
-        },
-      });
+      await handleTasksSlashCommand({ rawArgs: args, ctx, manager, env, openPanel });
     },
   };
 

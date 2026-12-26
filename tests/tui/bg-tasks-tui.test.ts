@@ -144,6 +144,7 @@ function createMockCtx(options: {
       notify(text: string, level: string) {
         notifications.push({ text, level });
       },
+      getEditorText: () => editorText,
       setEditorText(text: string) {
         editorText = text;
       },
@@ -247,6 +248,34 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     expect(panel.state.snapshot.followTail).toBe(false);
     expect(panelRenders).toBeGreaterThan(0);
     panel.dispose();
+  });
+
+  it("keeps log following and resume visible ahead of long labels and shows the command only once", () => {
+    const command = `pnpm dev    --filter ${"开发环境".repeat(20)}`;
+    const task = {
+      id: "sh-1", command, label: `${command.replace(/\s+/g, " ").slice(0, 57)}...`, cwd: "/repo",
+      status: "running" as const, pid: 10002, startedAt: 1000, exitCode: null, signal: null, lineCount: 40, droppedLines: 0,
+    };
+    const logs = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`);
+    const state = new BgTasksPanelState([task], task.id);
+    const render = (width: number) => renderBgTasksPanel(state, () => logs, width, ANSI_THEME, () => 3000).map(stripAnsi);
+    for (const width of [120, 100, 80, 60]) {
+      const live = render(width);
+      expect(live[0]).toContain("LIVE");
+      expect(live.join("\n").match(/pnpm dev/g)).toHaveLength(1);
+      expect(live[1]).toContain("$ pnpm dev");
+      state.handleInput("k");
+      const paused = render(width);
+      expect(paused[0]).toContain("PAUSED");
+      expect(paused.at(-2)).toContain("End resume");
+      state.handleInput("\x1b[F");
+      expect(render(width)[0]).toContain("LIVE");
+    }
+    state.updateTasks([{ ...task, label: "Preview server" }]);
+    expect(render(80)[0]).toContain("Preview server");
+    state.updateTasks([{ ...task, status: "failed", exitCode: 1 }]);
+    expect(render(80)[0]).toContain("exit 1");
+    expect(render(80)[0]).not.toMatch(/LIVE|PAUSED/);
   });
 
   it("excludes background_task from subagents and /btw side sessions", () => {
@@ -420,6 +449,63 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
     await waitFor(() => manager.runningCount() === 0);
   });
 
+  it("keeps a non-empty draft when requesting a new background command", async () => {
+    const cwd = makeTempDir("tea-bg-draft-");
+    const { commands } = createExtensionHarness(createTestManager(), { TEA_HOME: cwd });
+    const mock = createMockCtx({
+      cwd,
+      customImpl: (factory) => new Promise((resolve) => {
+        const panel = factory({ requestRender() {} }, ANSI_THEME, {}, resolve) as TeaBgTasksPanel;
+        expect(stripAnsi(panel.render(80).at(-2)!)).toContain("r new");
+        panel.handleInput("r");
+      }),
+    });
+    const draft = "这段草稿还没有发出去\n  second line";
+    mock.ctx.ui.setEditorText(draft);
+    await commands.get("tasks")!.handler("", mock.ctx);
+    expect(mock.getEditorText()).toBe(draft);
+    expect(mock.notifications.at(-1)?.text).toMatch(/draft.*\/tasks run/i);
+  });
+
+  it("counts all finished tasks before clearing and reports failed tasks without stopping active ones", async () => {
+    const cwd = makeTempDir("tea-bg-clear-");
+    const manager = createTestManager();
+    const { commands } = createExtensionHarness(manager, { TEA_HOME: cwd });
+    const node = JSON.stringify(process.execPath);
+    manager.start({ cwd, command: `${node} -e "process.exit(0)"` });
+    manager.start({ cwd, command: `${node} -e "process.exit(1)"` });
+    const stopped = manager.start({ cwd, command: `${node} -e "setInterval(() => {}, 1000)"` });
+    manager.stop(stopped.id);
+    await waitFor(() => manager.runningCount() === 0);
+    const running = manager.start({ cwd, command: `${node} -e "setInterval(() => {}, 1000)"` });
+    const mock = createMockCtx({
+      cwd,
+      customImpl: (factory) => new Promise((resolve) => {
+        const panel = factory({ requestRender() {} }, ANSI_THEME, {}, resolve) as TeaBgTasksPanel;
+        const hints = () => stripAnsi(panel.render(80).at(-2)!);
+        expect(hints()).toContain("c clear finished (3)");
+        expect(stripAnsi(panel.render(60).at(-2)!)).toContain("c clear finished (3)");
+        panel.handleInput("c");
+        expect(hints()).not.toContain("clear");
+        panel.handleInput("q");
+      }),
+    });
+    await commands.get("tasks")!.handler("", mock.ctx);
+    expect(manager.list().map((t) => t.id)).toEqual([running.id]);
+    expect(mock.notifications.at(-1)?.text).toMatch(/Cleared 3 .*1 failed/);
+  });
+
+  it("keeps the RPC clear notification unchanged for failed tasks", async () => {
+    const cwd = makeTempDir("tea-bg-rpc-clear-");
+    const manager = createTestManager();
+    const { commands } = createExtensionHarness(manager, { TEA_HOME: cwd });
+    const mock = createMockCtx({ cwd, mode: "rpc" });
+    manager.start({ cwd, command: `${JSON.stringify(process.execPath)} -e "process.exit(1)"` });
+    await waitFor(() => manager.runningCount() === 0);
+    await commands.get("tasks")!.handler("clear", mock.ctx);
+    expect(mock.notifications.at(-1)?.text).toBe("Cleared 1 completed background task(s).");
+  });
+
   it("enforces protectWorkflowState on target cwd and covers background_task list/logs/stop and /tasks subcommands", async () => {
     const cwd = makeTempDir("tea-bg-subcmds-");
     const wfRunDir = join(cwd, ".tea-workflow", "runs", "r1");
@@ -572,7 +658,7 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
       expect(lines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
       const vt = await renderInVirtualTerminal(lines, { cols, rows: lines.length + 2 });
       expect(vt.wrappedRows).toEqual([]);
-      expect(vt.rows.join("\n")).toContain(`● Task(${id})`);
+      expect(vt.rows.join("\n")).toContain(`▸ /tasks  1 running   ●  ${id}  vite dev`);
       expect(vt.rows.join("\n")).toContain("vite dev");
     }
 
@@ -615,7 +701,7 @@ describe("bg-tasks TUI rendering & extension lifecycle", () => {
       droppedLines: 0,
     };
     const row60 = stripAnsi(renderActiveBgTasksWidgetLines([longTask], 60, ANSI_THEME, () => 53_000)[0] ?? "");
-    expect(row60).toMatch(/^ ● Task\(sh-9\)/);
+    expect(row60).toMatch(/^ ▸ \/tasks  1 running   ●  sh-9  very-long/);
     expect(row60).toContain("52.0s");
     expect(row60).not.toContain("YWJj");
     for (const w of [1, 2, 4, 5, 60]) {
@@ -1136,6 +1222,7 @@ describe("background_task wakeOnExit delivery", () => {
 
     // Dock widget left-click opens the clicked running task's logs, and wake custom-message toggles on click
     const opened: Array<string | undefined> = [];
+    const openDockFrames: string[][] = [];
     const manager = createTestManager();
     const env = { ...process.env, TEA_HOME: makeTempDir("tea-bg-dock-click-") };
     const h = createExtensionHarness(manager, env);
@@ -1149,13 +1236,16 @@ describe("background_task wakeOnExit delivery", () => {
         notify: () => {},
         setStatus: () => {},
         setWidget: (key: string, factory: unknown) => {
-          if (key === BG_TASKS_WIDGET_KEY && typeof factory === "function") {
-            mountedWidget = factory({ requestRender: () => {} }, ANSI_THEME);
-          }
+          if (key !== BG_TASKS_WIDGET_KEY) return;
+          mountedWidget?.dispose?.();
+          mountedWidget = typeof factory === "function" ? factory({ requestRender: () => {} }, ANSI_THEME) : undefined;
         },
         custom: async (factory: Function) => {
           const comp = factory({ requestRender: () => {}, terminal: { rows: 24 } }, ANSI_THEME, {}, () => {}) as TeaBgTasksPanel;
           opened.push(comp.state.snapshot.selectedTask?.id);
+          openDockFrames.push(mountedWidget?.render(80) ?? []);
+          comp.handleInput("\x1b");
+          openDockFrames.push(mountedWidget?.render(80) ?? []);
           comp.forceClose();
           return { kind: "close" };
         },
@@ -1166,6 +1256,8 @@ describe("background_task wakeOnExit delivery", () => {
     expect(mountedWidget).toBeDefined();
     expect(mountedWidget!.handleMouse?.({ type: "click", button: "left", x: 4, y: 0 })).toEqual({ handled: true });
     expect(opened).toEqual([started.id]);
+    expect(openDockFrames).toEqual([[], []]);
+    await waitFor(() => Boolean(mountedWidget?.render(80).join("").includes("sleep-bg")));
     mountedWidget?.dispose?.();
   });
 
