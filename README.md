@@ -208,12 +208,13 @@ Mount Markdown agent cards (`*.md` with frontmatter `name` and `description`) vi
 
 ### 7. Built-In Starter Stack
 
-Out of the box, `tea` bundles and enables five packs at **lowest mount priority** (your own mounted skills or agent cards with the same name always take precedence):
+Out of the box, `tea` bundles and enables six packs at **lowest mount priority** (your own mounted skills or agent cards with the same name always take precedence):
 
 - **`tea-config`** (built-in, Apache-2.0): Ships the `tea-config` configuration assistant skill (with full [Configuration Reference](packs/tea-config/skills/tea-config/references/config-reference.md)) and the `html-view` interactive terminal HTML skill.
 - **`tea-stack`** ([`futuretea/tea-stack`](https://github.com/futuretea/tea-stack), MIT): Lightweight baseline rules, 5 workflow skills (`using-tea-stack`, `write-plan`, `debug`, `review-code`, `feature-ready`), and the `code-reviewer` subagent (`readonly-shell`).
 - **`tea-mcp`** ([`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp), Apache-2.0): Prebuilt cross-platform MCP CLI (`tea mcp`, also on `PATH` inside sessions) + `tea-mcp` skill.
 - **`tea-guard`** ([`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard), Apache-2.0): Prebuilt architecture & entropy gate CLI (`tea guard`, also on `PATH` inside sessions) + default gate preset + `tea-guard` skill.
+- **`tea-memory`** ([`@futuretea/tea-memory`](https://github.com/futuretea/tea-memory), MIT): Prebuilt zero-CGO local semantic memory CLI (`tea memory`, also on `PATH` inside sessions) + `/memory` extension (silent standby until initialized via `tea memory init` or `/memory add <fact>`, in-place per-turn prompt-cache recall pinning, `/memory pause|resume`) + `tea-memory` skill.
 - **`tea-workflow`** ([`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow), Apache-2.0): Prebuilt declarative TWL control-plane CLI (`tea workflow`, also on `PATH` inside sessions) + `/wf` dashboard + `tea-workflow` skill.
 
 For `/skill:tea-guard` workflows, the bundled skill also ships an offline [configuration reference](packs/tea-guard/skills/tea-guard/references/configuration.md), a pure-inspection [reuse review guide](packs/tea-guard/skills/tea-guard/references/reuse-review.md), and optional mutation-testing guides for [Go](packs/tea-guard/skills/tea-guard/references/go-mutation.md) and [TypeScript with Vitest](packs/tea-guard/skills/tea-guard/references/ts-mutation.md). Both mutation runners execute project code; use a trusted installation outside the target and an authorized isolated job. Installing Tea, mounting the skill, and running the default static gates never start these runners or download their dependencies.
@@ -233,6 +234,7 @@ Disable any bundled extension or pack independently in `~/.tea/tea.config.json` 
     "teaStack": false,
     "teaMcp": true,
     "teaGuard": true,
+    "teaMemory": true,
     "teaWorkflow": true
   }
 }
@@ -250,6 +252,7 @@ Disable any bundled extension or pack independently in `~/.tea/tea.config.json` 
 | `tea update [--check] [--force]` | Check npm for a newer stable `@futuretea/tea` release and upgrade via the matching global `npm` or `pnpm` installation |
 | `tea mcp [args...]` | Run bundled [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) CLI (`tea-mcp` is also on `PATH` inside sessions) |
 | `tea guard [args...]` | Run bundled [`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard) CLI (`tea-guard` is also on `PATH` inside sessions) |
+| `tea memory [args...]` | Run bundled [`@futuretea/tea-memory`](https://github.com/futuretea/tea-memory) local semantic memory CLI (`tea-memory` is also on `PATH` inside sessions) |
 | `tea workflow [args...]` | Run bundled [`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow) CLI (`tea-workflow` is also on `PATH` inside sessions) |
 | `tea --help` / `tea <cmd> --help` | Print zero-side-effect help for Tea CLI or owned subcommands |
 | `tea --version` / `tea -v` | Print Tea and Pi runtime versions (e.g. `tea 0.15.1 (pi 1.9.1)`) |
@@ -268,6 +271,7 @@ Disable any bundled extension or pack independently in `~/.tea/tea.config.json` 
 | `/web [status \| on \| off \| auto \| provider <auto\|deepseek\|kimi\|glm>]` | Inspect or toggle native `web_search` / `web_fetch` settings |
 | `/context` | Open a read-only inline breakdown of active context tokens with drill-down inspection |
 | `/ref [query \| <id> [prompt] \| list \| remove <id> \| clear \| help]` | Attach/manage past sessions (or type `#` inline) for on-demand `read_referenced_session` inspection |
+| `/memory [search <q> \| add <text> \| list \| last \| pause \| resume \| status \| sleep [status\|preview\|run] \| doctor]` | Manage local cross-session semantic memory via bundled `@futuretea/tea-memory` (silent standby until initialized) |
 | `/clear` | Start a new session (alias for Pi `/new`) |
 
 #### Planning, Agents & Workflows
@@ -326,6 +330,8 @@ Disable any bundled extension or pack independently in `~/.tea/tea.config.json` 
 | `TEA_PI_BIN` | Override bundled Pi binary with a custom local executable path |
 | `TEA_MCP_BIN` | Override bundled `tea-mcp` binary path |
 | `TEA_GUARD_BIN` | Override bundled `tea-guard` binary path |
+| `TEA_MEMORY_BIN` | Override bundled `tea-memory` binary path |
+| `TEA_MEMORY_HOME` | Override `tea-memory` data directory (default `~/.tea-memory`) |
 | `TEA_WORKFLOW_BIN` | Override bundled `tea-workflow` binary path |
 | `TEA_HTML_VIEW_CHROME_BIN` | Override Chromium/Chrome executable path used by `/html` and `html_view` |
 | `HERDR_BIN_PATH` | Override `herdr` executable path used by `tea doctor --install-herdr` |

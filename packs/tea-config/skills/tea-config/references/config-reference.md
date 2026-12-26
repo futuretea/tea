@@ -14,7 +14,8 @@ Complete reference for `@futuretea/tea` configuration layers, keys, defaults, an
 | Custom models catalog | `<TEA_HOME>/models.json` (provider/model overrides; explicit `/v1/models` sync via `/model sync [provider]`) |
 | Auth credentials | `<TEA_HOME>/auth.json` (`0600`; manage via `tea auth` or `tea init --import-pi-auth`) |
 | Project trust ledger | `<TEA_HOME>/trust.json` (manage via `tea trust list\|approve\|revoke`) |
-| Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_WORKFLOW_BIN`, `TEA_HTML_VIEW_CHROME_BIN`, `HERDR_BIN_PATH` |
+| Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_MEMORY_BIN`, `TEA_WORKFLOW_BIN`, `TEA_HTML_VIEW_CHROME_BIN`, `HERDR_BIN_PATH` |
+| Memory data directory | `TEA_MEMORY_HOME` (default `~/.tea-memory`, shared across agents) |
 | Shell timeout overrides | `BASH_DEFAULT_TIMEOUT_MS` (default `120000` / 120s), `BASH_MAX_TIMEOUT_MS` (default `600000` / 600s) |
 | Offline & registry overrides | `PI_OFFLINE` (skip `/model` catalog network refreshes), `npm_config_registry` (HTTPS registry override for `tea update` / `/autoupdate`) |
 | Disable update checks | `TEA_NO_AUTO_UPDATE` (set to `1`/`true`/`yes` to disable startup update check notifications; also skipped under `CI` and `VITEST`) |
@@ -59,7 +60,7 @@ Layer 4 (`.tea/config.json`) security sanitization:
 ```
 
 - `mounts.packs`: directories with conventional root `AGENTS.md`, `rules/*.md`, `skills/`, `agents/`, `prompts/`, `themes/`, `workflows/*.twl` layout (read-only, non-invasive).
-- `mounts.useUserAgents` (default `true`, Layer 2–3 only): single switch for shared `~/.agents`. By default (`true`), startup sync removes any `"!**/.agents/skills/**"` exclusion from `<TEA_HOME>/settings.json`: if `~/.agents` contains rules (`AGENTS.md` / `rules/*.md`) or agents (`agents/*.md`), Tea mounts `~/.agents` as a pack ahead of bundled packs and disables `tea-stack` (unless Layer 2–3 explicitly set `bundledExtensions.teaStack`, keeping `plan`, `goal`, `teaConfig`, `teaMcp`, `teaGuard`, `teaWorkflow` enabled); if `~/.agents` only contains `skills/`, Tea keeps `tea-stack` active while auto-discovering `~/.agents/skills/*`; if `~/.agents` is absent, Tea falls back silently to `tea-stack`. Set `mounts.useUserAgents: false` to isolate `~/.agents/skills/*` via `"!**/.agents/skills/**"` in `<TEA_HOME>/settings.json` and stay on pure `tea-stack` (explicit `mounts.skills` still works).
+- `mounts.useUserAgents` (default `true`, Layer 2–3 only): single switch for shared `~/.agents`. By default (`true`), startup sync removes any `"!**/.agents/skills/**"` exclusion from `<TEA_HOME>/settings.json`: if `~/.agents` contains rules (`AGENTS.md` / `rules/*.md`) or agents (`agents/*.md`), Tea mounts `~/.agents` as a pack ahead of bundled packs and disables `tea-stack` (unless Layer 2–3 explicitly set `bundledExtensions.teaStack`, keeping `plan`, `goal`, `teaConfig`, `teaMcp`, `teaGuard`, `teaMemory`, `teaWorkflow` enabled); if `~/.agents` only contains `skills/`, Tea keeps `tea-stack` active while auto-discovering `~/.agents/skills/*`; if `~/.agents` is absent, Tea falls back silently to `tea-stack`. Set `mounts.useUserAgents: false` to isolate `~/.agents/skills/*` via `"!**/.agents/skills/**"` in `<TEA_HOME>/settings.json` and stay on pure `tea-stack` (explicit `mounts.skills` still works).
 - `skillTiers` tiers: `"always"` (default, in system prompt + `/skill:<name>`), `"manual"` (hidden from system prompt, invocable via `/skill:<name>`), `"disabled"` (excluded and blocked on `/skill:<name>`).
 - `skillTiers[].match`: any combination of `pathGlob`, `nameGlob`, `nameListFile` (plain-text list supporting `#` comments and `@include <file>`), and `frontmatter`.
 
@@ -97,6 +98,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
     "teaStack": true,
     "teaMcp": true,
     "teaGuard": true,
+    "teaMemory": true,
     "teaWorkflow": true
   }
 }
@@ -108,6 +110,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 - `teaStack`: vendored `tea-stack` rules/skills + `code-reviewer` agent (defaults to `readonly-shell`).
 - `teaMcp`: bundled `tea-mcp` CLI + `tea-mcp` skill.
 - `teaGuard`: bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate.
+- `teaMemory`: bundled `tea-memory` CLI + `tea-memory` skill + `/memory` extension (stays silently in standby until initialized via `tea memory init` or `/memory add <fact>`).
 - `teaWorkflow`: bundled `tea-workflow` CLI + `tea-workflow` skill + `/wf` observer & `run.json`/`.run.lock` guard.
 
 ### `promptSuggestion`

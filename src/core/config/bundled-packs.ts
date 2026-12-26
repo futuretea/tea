@@ -6,13 +6,14 @@ import { markImplicitCapability } from "./subagent-config.js";
 
 export const BUNDLED_TEA_STACK_AGENT = "code-reviewer";
 export const USER_AGENTS_SKILLS_EXCLUDE_PATTERN = "!**/.agents/skills/**";
-export type BundledPackName = "tea-config" | "tea-stack" | "tea-mcp" | "tea-guard" | "tea-workflow";
+export type BundledPackName = "tea-config" | "tea-stack" | "tea-mcp" | "tea-guard" | "tea-memory" | "tea-workflow";
 
 const ALL_BUNDLED_PACK_NAMES: readonly BundledPackName[] = [
   "tea-config",
   "tea-stack",
   "tea-mcp",
   "tea-guard",
+  "tea-memory",
   "tea-workflow",
 ];
 
@@ -102,13 +103,15 @@ export function mergeBundledExtensions(
   if (typeof rec.teaStack === "boolean") target.teaStack = rec.teaStack;
   if (typeof rec.teaMcp === "boolean") target.teaMcp = rec.teaMcp;
   if (typeof rec.teaGuard === "boolean") target.teaGuard = rec.teaGuard;
+  if (typeof rec.teaMemory === "boolean") target.teaMemory = rec.teaMemory;
   if (typeof rec.teaWorkflow === "boolean") target.teaWorkflow = rec.teaWorkflow;
 }
 
 /**
- * Appends enabled bundled packs (tea-stack, tea-mcp, tea-guard) at lowest priority so user-mounted
- * skills and agent cards always take precedence, grants tea-stack's code-reviewer default readonly-shell
- * unless explicitly overridden in Layer 2-3, and disables the default tea-guard gate if teaGuard is off.
+ * Appends enabled bundled packs (tea-config, tea-stack, tea-mcp, tea-guard, tea-memory, tea-workflow)
+ * at lowest priority so user-mounted skills and agent cards always take precedence, grants tea-stack's
+ * code-reviewer default readonly-shell unless explicitly overridden in Layer 2-3, and disables the
+ * default tea-guard gate if teaGuard is off.
  */
 export function applyBundledPacks(
   effective: TeaEffectiveConfig,
@@ -143,6 +146,10 @@ export function applyBundledPacks(
         gate.enabled = false;
       }
     }
+  }
+
+  if (effective.bundledExtensions.teaMemory) {
+    appendPackIfPresent(effective, "tea-memory", warnings);
   }
 
   if (effective.bundledExtensions.teaWorkflow) {

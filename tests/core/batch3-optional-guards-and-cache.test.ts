@@ -507,7 +507,7 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     // 1. Default ON for all 4 bundled packs, and Layer 4 cannot toggle bundledExtensions
     writeFileSync(
       join(repo, ".tea", "config.json"),
-      JSON.stringify({ bundledExtensions: { teaStack: false, teaMcp: false, teaGuard: false, teaWorkflow: false } }),
+      JSON.stringify({ bundledExtensions: { teaStack: false, teaMcp: false, teaGuard: false, teaMemory: false, teaWorkflow: false } }),
       "utf8",
     );
     const defaultCfg = resolveEffectiveConfig(teaHome, repo, env);
@@ -518,6 +518,7 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
       teaStack: true,
       teaMcp: true,
       teaGuard: true,
+      teaMemory: true,
       teaWorkflow: true,
     });
     expect(defaultCfg.effective.mounts.packs).toEqual([
@@ -525,6 +526,7 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
       resolveBundledPackDir("tea-stack"),
       resolveBundledPackDir("tea-mcp"),
       resolveBundledPackDir("tea-guard"),
+      resolveBundledPackDir("tea-memory"),
       resolveBundledPackDir("tea-workflow"),
     ]);
     expect(defaultCfg.effective.subagents.profiles["code-reviewer"]).toEqual({ capability: "readonly-shell" });
@@ -542,6 +544,7 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
       "tea-config",
       "tea-guard",
       "tea-mcp",
+      "tea-memory",
       "tea-workflow",
       "using-tea-stack",
       "write-plan",
@@ -613,7 +616,7 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     // 5. Independent opt-out in Layer 3 disables only chosen bundled packs and default tea-guard gate
     writeFileSync(
       join(teaHome, "tea.local.json"),
-      JSON.stringify({ bundledExtensions: { teaConfig: false, teaStack: false, teaGuard: false, teaWorkflow: false } }),
+      JSON.stringify({ bundledExtensions: { teaConfig: false, teaStack: false, teaGuard: false, teaMemory: false, teaWorkflow: false } }),
       "utf8",
     );
     const partialOffCfg = resolveEffectiveConfig(teaHome, repo, env);
@@ -621,21 +624,25 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     expect(partialOffCfg.effective.gates.find((g) => g.id === "tea-guard")?.enabled).toBe(false);
     expect(partialOffCfg.effective.guardrails.protectWorkflowState).toBe(false);
 
-    // 6. Bundled tea-mcp, tea-guard, and tea-workflow binaries resolve, enrich PATH, and run via CLI
+    // 6. Bundled tea-mcp, tea-guard, tea-memory, and tea-workflow binaries resolve, enrich PATH, and run via CLI
     const mcpBin = resolveBundledToolBinary("tea-mcp", env);
     const guardBin = resolveBundledToolBinary("tea-guard", env);
+    const memoryBin = resolveBundledToolBinary("tea-memory", env);
     const workflowBin = resolveBundledToolBinary("tea-workflow", env);
     expect(mcpBin).toBeDefined();
     expect(guardBin).toBeDefined();
+    expect(memoryBin).toBeDefined();
     expect(workflowBin).toBeDefined();
     const enriched = withBundledToolsPath({ PATH: "/usr/bin" });
     expect(enriched.PATH).toContain("/usr/bin");
     if (mcpBin?.binDir) expect(enriched.PATH).toContain(mcpBin.binDir);
     if (guardBin?.binDir) expect(enriched.PATH).toContain(guardBin.binDir);
+    if (memoryBin?.binDir) expect(enriched.PATH).toContain(memoryBin.binDir);
     if (workflowBin?.binDir) expect(enriched.PATH).toContain(workflowBin.binDir);
 
     expect(await runCli(["mcp", "--version"], { cwd: repo, env })).toBe(0);
     expect(await runCli(["guard", "--version"], { cwd: repo, env })).toBe(0);
+    expect(await runCli(["memory", "version"], { cwd: repo, env })).toBe(0);
     expect(await runCli(["workflow", "--version"], { cwd: repo, env })).toBe(0);
 
     // 7. TEA_GUARD_BIN env override invokes directly in gates/doctor without widening PATH, and missing paths report unavailable
@@ -644,7 +651,7 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     chmodSync(customBin, 0o755);
     writeFileSync(join(repo, "tea-guard.yaml"), "version: 1\n", "utf8");
     const overrideEnv = { ...env, PATH: "/usr/bin:/bin", TEA_GUARD_BIN: customBin };
-    expect(withBundledToolsPath(overrideEnv, { teaMcp: false, teaGuard: true, teaWorkflow: false }).PATH).toBe("/usr/bin:/bin");
+    expect(withBundledToolsPath(overrideEnv, { teaMcp: false, teaGuard: true, teaMemory: false, teaWorkflow: false }).PATH).toBe("/usr/bin:/bin");
     const gateRes = await runSingleGate(
       {
         id: "tea-guard",
@@ -664,8 +671,9 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
     const missingEnv = { ...env, PATH: "/usr/bin:/bin", TEA_GUARD_BIN: join(repo, "does-not-exist-guard") };
     const missingDoc = buildDoctorReport(repo, missingEnv);
     expect(missingDoc.bundledTools.teaGuard.available).toBe(false);
+    expect(missingDoc.bundledTools.teaMemory.available).toBe(true);
     expect(missingDoc.bundledTools.teaWorkflow.available).toBe(true);
-    expect(withBundledToolsPath({ PATH: "/usr/bin" }, { teaMcp: false, teaGuard: false, teaWorkflow: false }).PATH).toBe("/usr/bin");
+    expect(withBundledToolsPath({ PATH: "/usr/bin" }, { teaMcp: false, teaGuard: false, teaMemory: false, teaWorkflow: false }).PATH).toBe("/usr/bin");
 
     // 8. Default (useUserAgents=true): when ~/.agents has only skills/, tea-stack stays active and bundled skills yield
     //    on native name collisions with zero warnings; opting out via mounts.useUserAgents: false isolates ~/.agents/skills/* cleanly.

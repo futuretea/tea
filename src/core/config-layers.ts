@@ -484,7 +484,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
   const effective: TeaEffectiveConfig = {
     teaHome,
     piSettings: {},
-    bundledExtensions: { plan: true, goal: true, teaConfig: true, teaStack: true, teaMcp: true, teaGuard: true, teaWorkflow: true },
+    bundledExtensions: { plan: true, goal: true, teaConfig: true, teaStack: true, teaMcp: true, teaGuard: true, teaMemory: true, teaWorkflow: true },
     display: { tools: "compact", thinking: "collapsed", narration: "auto" },
     promptSuggestion: { enabled: true },
     autoUpdate: { enabled: true },

@@ -64,6 +64,7 @@ export interface BundledExtensionsConfig {
   teaStack: boolean;
   teaMcp: boolean;
   teaGuard: boolean;
+  teaMemory: boolean;
   teaWorkflow: boolean;
 }
 

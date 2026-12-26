@@ -324,13 +324,18 @@ function probePiRuntime(teaHome: string, cwd: string, env: NodeJS.ProcessEnv): D
 }
 
 function probeBundledTools(cwd: string, env: NodeJS.ProcessEnv): DoctorReport["bundledTools"] {
-  const probe = (tool: "tea-mcp" | "tea-guard" | "tea-workflow") => {
+  const probe = (tool: "tea-mcp" | "tea-guard" | "tea-memory" | "tea-workflow") => {
     const resolved = resolveBundledToolBinary(tool, env);
     if (!resolved) return { available: false };
     const available = resolved.source === "bundled-native" ? true : probeBinaryOnPath(resolved.command, cwd, env);
     return { available, source: resolved.source };
   };
-  return { teaMcp: probe("tea-mcp"), teaGuard: probe("tea-guard"), teaWorkflow: probe("tea-workflow") };
+  return {
+    teaMcp: probe("tea-mcp"),
+    teaGuard: probe("tea-guard"),
+    teaMemory: probe("tea-memory"),
+    teaWorkflow: probe("tea-workflow"),
+  };
 }
 
 function buildDoctorMountsReport(

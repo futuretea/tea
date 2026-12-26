@@ -37,6 +37,7 @@ export interface DoctorReport {
   bundledTools: {
     teaMcp: { available: boolean; source?: string };
     teaGuard: { available: boolean; source?: string };
+    teaMemory: { available: boolean; source?: string };
     teaWorkflow: { available: boolean; source?: string };
   };
   config: { sources: string[]; warnings: string[]; errors: string[] };
@@ -158,7 +159,7 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
     `tea doctor (${report.ok ? "OK" : "ISSUES DETECTED"})`,
     `- Node: ${sanitizeTerminalInlineText(report.node.version)} (${report.node.ok ? "ok" : "requires >=22.19.0"})`,
     `- Pi: ${sanitizeTerminalInlineText(report.pi.version ?? "unavailable")} [${report.pi.source}] (${report.pi.ok ? "ok" : "requires >=1.9.0"})`,
-    `- Bundled tools: tea-mcp=${report.bundledTools.teaMcp.available ? `ok [${report.bundledTools.teaMcp.source}]` : "missing"} | tea-guard=${report.bundledTools.teaGuard.available ? `ok [${report.bundledTools.teaGuard.source}]` : "missing"} | tea-workflow=${report.bundledTools.teaWorkflow.available ? `ok [${report.bundledTools.teaWorkflow.source}]` : "missing"}`,
+    `- Bundled tools: tea-mcp=${report.bundledTools.teaMcp.available ? `ok [${report.bundledTools.teaMcp.source}]` : "missing"} | tea-guard=${report.bundledTools.teaGuard.available ? `ok [${report.bundledTools.teaGuard.source}]` : "missing"} | tea-memory=${report.bundledTools.teaMemory.available ? `ok [${report.bundledTools.teaMemory.source}]` : "missing"} | tea-workflow=${report.bundledTools.teaWorkflow.available ? `ok [${report.bundledTools.teaWorkflow.source}]` : "missing"}`,
     `- Profile (TEA_HOME): ${sanitizeTerminalInlineText(report.profile.teaHome)} | settings=${report.profile.settingsExists ? "yes" : "no"} | auth=${report.profile.authConfigured ? "configured" : "missing"}`,
     `- Config sources: ${safeSources.length > 0 ? safeSources.join(", ") : "defaults only"}`,
     formatMountsLine(report.mounts),

@@ -554,6 +554,7 @@ it("blocks Turn-1 /skill:<disabled> in interactive TUI mode before TUI /skill: r
         teaStack: false,
         teaMcp: false,
         teaGuard: false,
+        teaMemory: false,
         teaWorkflow: false,
       },
       mounts: {

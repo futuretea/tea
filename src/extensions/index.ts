@@ -16,6 +16,7 @@ import { registerGuardGateExtension } from "./guard-gate-ext.js";
 import { registerToolCallHealExtension } from "./guard/tool-call-heal-ext.js";
 import { registerStreamResilienceExtension } from "./guard/stream-resilience-ext.js";
 import { registerMountsExtension } from "./mounts-ext.js";
+import { registerMemoryExtension } from "./memory-ext.js";
 import { registerNarrationExtension } from "./narration-ext.js";
 import { registerPlanExtension } from "./plan/index.js";
 import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
@@ -54,6 +55,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerAnnouncedNextStepExtension(pi, env);
   registerTodoExtension(pi, env);
   registerSessionRefExtension(pi, env);
+  registerMemoryExtension(pi, env);
   const foregroundSubagents = new ForegroundSubagentTracker();
   registerWorkflowObserverExtension(pi, env, foregroundSubagents);
   const subagentHandle = registerSubagentExtension(pi, env, foregroundSubagents, markWorkspaceMutated);

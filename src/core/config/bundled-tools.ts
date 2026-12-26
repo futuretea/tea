@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, dirname } from "node:path";
+import { resolveBinaryPath as resolveTeaMemoryBinaryPath } from "@futuretea/tea-memory";
 import type { BundledExtensionsConfig } from "../config-schema.js";
 
 const requireFromHere = createRequire(import.meta.url);
 
-export type BundledToolName = "tea-mcp" | "tea-guard" | "tea-workflow";
+export type BundledToolName = "tea-mcp" | "tea-guard" | "tea-memory" | "tea-workflow";
 
 export interface ResolvedBundledTool {
   readonly tool: BundledToolName;
@@ -18,7 +19,7 @@ export interface ResolvedBundledTool {
 interface BundledToolSpec {
   readonly pkgName: string;
   readonly envVar: string;
-  readonly configKey: keyof Pick<BundledExtensionsConfig, "teaMcp" | "teaGuard" | "teaWorkflow">;
+  readonly configKey: keyof Pick<BundledExtensionsConfig, "teaMcp" | "teaGuard" | "teaMemory" | "teaWorkflow">;
   readonly platforms: Record<string, { pkg: string; bin: string }>;
 }
 
@@ -46,10 +47,11 @@ function buildToolSpec(
 const TOOL_SPECS: Record<BundledToolName, BundledToolSpec> = {
   "tea-mcp": buildToolSpec("tea-mcp", "TEA_MCP_BIN", "teaMcp"),
   "tea-guard": buildToolSpec("tea-guard", "TEA_GUARD_BIN", "teaGuard"),
+  "tea-memory": { pkgName: "@futuretea/tea-memory", envVar: "TEA_MEMORY_BIN", configKey: "teaMemory", platforms: {} },
   "tea-workflow": buildToolSpec("tea-workflow", "TEA_WORKFLOW_BIN", "teaWorkflow"),
 };
 
-const BUNDLED_TOOL_ORDER: readonly BundledToolName[] = ["tea-mcp", "tea-guard", "tea-workflow"];
+const BUNDLED_TOOL_ORDER: readonly BundledToolName[] = ["tea-mcp", "tea-guard", "tea-memory", "tea-workflow"];
 
 export function getBundledToolEnvVar(tool: BundledToolName): string {
   return TOOL_SPECS[tool].envVar;
@@ -98,15 +100,19 @@ export function resolveBundledToolBinary(
     return bundledNativeCache.get(tool) ?? undefined;
   }
 
-  let pkgJsonPath: string;
-  try {
-    pkgJsonPath = requireFromHere.resolve(`${spec.pkgName}/package.json`);
-  } catch {
-    bundledNativeCache.set(tool, null);
-    return undefined;
+  let nativeBin: string | undefined;
+  if (tool === "tea-memory") {
+    nativeBin = resolveTeaMemoryBinaryPath({ env: {} }) ?? undefined;
+  } else {
+    let pkgJsonPath: string;
+    try {
+      pkgJsonPath = requireFromHere.resolve(`${spec.pkgName}/package.json`);
+    } catch {
+      bundledNativeCache.set(tool, null);
+      return undefined;
+    }
+    nativeBin = tryResolveNativeBinary(pkgJsonPath, spec);
   }
-
-  const nativeBin = tryResolveNativeBinary(pkgJsonPath, spec);
   if (!nativeBin) {
     bundledNativeCache.set(tool, null);
     return undefined;
@@ -130,13 +136,13 @@ function findPathEnvKey(env: NodeJS.ProcessEnv): string {
 }
 
 /**
- * Appends bundled tea-mcp and tea-guard native binary directories to PATH as fallbacks (preserving
- * any user-installed binaries earlier on PATH) so Pi sessions, subagents, gates, and doctor
- * can invoke them out of the box without global bin collisions or node_modules/.bin leaks.
+ * Appends bundled tea-mcp, tea-guard, tea-memory, and tea-workflow native binary directories to PATH
+ * as fallbacks (preserving any user-installed binaries earlier on PATH) so Pi sessions, subagents,
+ * gates, and doctor can invoke them out of the box without global bin collisions or node_modules/.bin leaks.
  */
 export function withBundledToolsPath(
   env: NodeJS.ProcessEnv,
-  bundled: Partial<BundledExtensionsConfig> = { teaMcp: true, teaGuard: true, teaWorkflow: true },
+  bundled: Partial<BundledExtensionsConfig> = { teaMcp: true, teaGuard: true, teaMemory: true, teaWorkflow: true },
 ): NodeJS.ProcessEnv {
   const candidateDirs: string[] = [];
   for (const tool of BUNDLED_TOOL_ORDER) {

@@ -47,6 +47,7 @@ describe("bundled tea-guard skill", () => {
     cpSync("scripts", join(tea, "scripts"), { recursive: true });
     writeFiles(join(root, "tea-stack"), ["LICENSE"]);
     writeFiles(join(root, "tea-mcp"), ["LICENSE"]);
+    writeFiles(join(root, "tea-memory"), ["LICENSE"]);
     writeFiles(join(root, "tea-workflow"), ["LICENSE"]);
     writeFiles(guard, [...files, ...extras]);
     const sync = (...args: string[]) =>

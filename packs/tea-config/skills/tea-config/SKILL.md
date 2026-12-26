@@ -39,11 +39,11 @@ For exact key names, valid enums, `piSettings` allowlist, and copy-paste JSON sn
 | Add local skills, rules, agents, or packs without replacing team mounts | `mountsAppend` in `<TEA_HOME>/tea.local.json` | `/reload` (rules/skills/themes/prompts) or next turn (agents/workflows) |
 | Hide or block specific skills (`always` / `manual` / `disabled`) | `mounts.skillTiers` (or `mountsAppend.skillTiers`) in Layer 2/3 | `/reload` |
 | Force pure `tea-stack` and exclude shared `~/.agents` | `mounts.useUserAgents: false` in Layer 2/3 | Restart `tea` |
-| Toggle bundled packs/extensions (`plan`, `goal`, `teaConfig`, `teaStack`, `teaMcp`, `teaGuard`, `teaWorkflow`) | `bundledExtensions` in Layer 2/3 | Restart `tea` (`plan`/`goal` & bundled CLI `PATH`) or `/reload` (pack skills/rules/agents) |
+| Toggle bundled packs/extensions (`plan`, `goal`, `teaConfig`, `teaStack`, `teaMcp`, `teaGuard`, `teaMemory`, `teaWorkflow`) | `bundledExtensions` in Layer 2/3 | Restart `tea` (`plan`/`goal` & bundled CLI `PATH`) or `/reload` (pack skills/rules/agents & `/memory`) |
 | Toggle guardrails (`readonly`, `gitWriteAuth`, `secretDrop`, `protectWorkflowState`, `streamLoopGuard`, `streamInactivityWatchdog`, `toolCallRepair`, `deferredToolAutoActivate`, `cacheControlFallback`, `announcedNextStepNudge`, `redactToolOutput`, `staleWriteCheck`, `runawayGuard`, `toolOutputCapBytes`, `rtkBridge`, `protectedPaths`, `prefixRules`) | `guardrails` in Layer 2/3 (or `protectedPaths` in Layer 4) | Next turn / immediate |
 | Add a repository quality gate | `gates` in `<repo>/.tea/config.json`, then `tea trust approve <repo>` | Next `before_settle` / `pre_commit` / `/gate` |
 | Configure Pi UI/runtime settings (`theme`, `hideThinkingBlock`, `cacheWarming`, `compaction`, etc.) | `piSettings` in Layer 2/3 | Restart `tea` |
-| Override binaries, timeouts, profile directory, or update checks via env | Env vars (`TEA_HOME`, `TEA_CONFIG`, `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_WORKFLOW_BIN`, `TEA_HTML_VIEW_CHROME_BIN`, `HERDR_BIN_PATH`, `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`, `PI_OFFLINE`, `npm_config_registry`, `TEA_NO_AUTO_UPDATE`) | New shell / restart `tea` |
+| Override binaries, timeouts, profile directory, or update checks via env | Env vars (`TEA_HOME`, `TEA_CONFIG`, `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_MEMORY_BIN`, `TEA_MEMORY_HOME`, `TEA_WORKFLOW_BIN`, `TEA_HTML_VIEW_CHROME_BIN`, `HERDR_BIN_PATH`, `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`, `PI_OFFLINE`, `npm_config_registry`, `TEA_NO_AUTO_UPDATE`) | New shell / restart `tea` |
 
 ## Safe Edit Workflow
 

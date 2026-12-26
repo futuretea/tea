@@ -71,6 +71,7 @@ describe("Batch 2 config, CLI, doctor, TUI and network-deny upgrades", () => {
       teaStack: true,
       teaMcp: true,
       teaGuard: true,
+      teaMemory: true,
       teaWorkflow: true,
     });
     expect(resolved.effective.piSettings.markdown).toEqual({ codeBlockIndent: "  ", showUrls: true });

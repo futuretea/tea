@@ -10,6 +10,7 @@ const PACK_SPECS = [
   { name: "tea-stack", flag: "--tea-stack", defaultDir: resolve(REPO_ROOT, "..", "tea-stack"), includeRulesAgents: true },
   { name: "tea-mcp", flag: "--tea-mcp", defaultDir: resolve(REPO_ROOT, "..", "tea-mcp"), includeRulesAgents: false },
   { name: "tea-guard", flag: "--tea-guard", defaultDir: resolve(REPO_ROOT, "..", "tea-guard"), includeRulesAgents: false },
+  { name: "tea-memory", flag: "--tea-memory", defaultDir: resolve(REPO_ROOT, "..", "tea-memory"), includeRulesAgents: false },
   { name: "tea-workflow", flag: "--tea-workflow", defaultDir: resolve(REPO_ROOT, "..", "tea-workflow"), includeRulesAgents: false },
 ];
 
@@ -22,7 +23,7 @@ function parseArgs(argv) {
       check = true;
     } else if (arg === "-h" || arg === "--help") {
       process.stdout.write(
-        "Usage: node scripts/sync-bundled-packs.mjs [--tea-stack <dir>] [--tea-mcp <dir>] [--tea-guard <dir>] [--tea-workflow <dir>] [--check]\n",
+        "Usage: node scripts/sync-bundled-packs.mjs [--tea-stack <dir>] [--tea-mcp <dir>] [--tea-guard <dir>] [--tea-memory <dir>] [--tea-workflow <dir>] [--check]\n",
       );
       process.exit(0);
     } else {

@@ -558,7 +558,7 @@ describe("Batch 1 runtime hardening self-check", () => {
     writeFileSync(
       join(teaHome, "tea.config.json"),
       JSON.stringify({
-        bundledExtensions: { teaConfig: false, teaStack: false, teaMcp: false, teaGuard: false, teaWorkflow: false },
+        bundledExtensions: { teaConfig: false, teaStack: false, teaMcp: false, teaGuard: false, teaMemory: false, teaWorkflow: false },
         mounts: {
           skills: [extSkills],
           skillTiers: [
@@ -626,7 +626,7 @@ describe("Batch 1 runtime hardening self-check", () => {
     writeFileSync(
       join(teaHome, "tea.config.json"),
       JSON.stringify({
-        bundledExtensions: { teaConfig: false, teaStack: false, teaMcp: false, teaGuard: false, teaWorkflow: false },
+        bundledExtensions: { teaConfig: false, teaStack: false, teaMcp: false, teaGuard: false, teaMemory: false, teaWorkflow: false },
         gates: [
           {
             id: dirtyGateId,
@@ -747,7 +747,7 @@ describe("Batch 1 runtime hardening self-check", () => {
     writeFileSync(
       join(teaHome, "tea.config.json"),
       JSON.stringify({
-        bundledExtensions: { teaConfig: false, teaStack: false, teaMcp: false, teaGuard: false, teaWorkflow: false },
+        bundledExtensions: { teaConfig: false, teaStack: false, teaMcp: false, teaGuard: false, teaMemory: false, teaWorkflow: false },
         mounts: {
           skills: [extSkills],
           skillTiers: [
@@ -800,7 +800,7 @@ describe("Batch 1 runtime hardening self-check", () => {
     writeFileSync(
       join(teaHome, "tea.config.json"),
       JSON.stringify({
-        bundledExtensions: { teaConfig: false, teaStack: false, teaMcp: false, teaGuard: false, teaWorkflow: false },
+        bundledExtensions: { teaConfig: false, teaStack: false, teaMcp: false, teaGuard: false, teaMemory: false, teaWorkflow: false },
       }),
       "utf8",
     );
