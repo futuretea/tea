@@ -117,14 +117,14 @@ Configure synchronous runtime guardrails in Layer 2–3 (`protectedPaths` is als
 }
 ```
 
-- **Write & secret guardrails**: `/readonly` strictly blocks `write`/`edit` and applies a cooperative seatbelt on shell writes; `gitWriteAuth` (opt-in, default `false`) requires one-time approval (`/git-allow` or confirmation prompt) before main-session Git writes (subagents, `/btw`, and background tasks unconditionally block `git commit`); `secretDrop` blocks writing high-confidence secrets; `protectedPaths` and `protectWorkflowState` block direct edits to guarded files and TWL workflow run state.
+- **Write & secret guardrails**: `/readonly` strictly blocks `write`/`edit` and applies a cooperative seatbelt on shell writes; under `/readonly`, `/plan`, `/btw-readonly`, and `readonly-shell` subagents, MCP guardrails hard-block `readOnlyHint: false` tools, prompt once (interactive main session, fail-closed elsewhere) for unannotated or `destructiveHint: true` `mcp__*` calls, and apply a fail-closed read-only allowlist to `tea-mcp` / `tea mcp` shell invocations. `gitWriteAuth` (opt-in, default `false`) requires one-time approval (`/git-allow` or confirmation prompt) before main-session Git writes (subagents, `/btw`, and background tasks unconditionally block `git commit`); `secretDrop` blocks writing high-confidence secrets; `protectedPaths` and `protectWorkflowState` block direct edits to guarded files and TWL workflow run state.
 - **Runtime resilience & compaction**: Default-on safeguards protect against degenerate streaming loops (`streamLoopGuard`), stalled streams (`streamInactivityWatchdog`), recoverable tool-call argument mismatches (`toolCallRepair`), inactive deferred tool calls (`deferredToolAutoActivate`), `cache_control` gateway rejections (`cacheControlFallback`), and premature "next step" stops (`announcedNextStepNudge`), alongside `compactionCache` (prompt-cache-friendly compaction, anti-thrash protection, active-work preservation, and redacted transcript archiving). Optional main-session guards (`redactToolOutput` across both `tool_result` text blocks and `structuredContent`, `staleWriteCheck`, `runawayGuard`, `toolOutputCapBytes`, `rtkBridge`) stay off until enabled. See [Configuration Reference](packs/tea-config/skills/tea-config/references/config-reference.md#guardrails) for every key.
 - **External Gate CLI contract (`0` / `1` / `2`)**: Wire any CLI check into `before_settle`, `pre_commit`, or `/gate`:
   - Exit `0`: passed
   - Exit `1`: policy/code violation (blocks; triggers bounded auto-remediation before settle)
   - Exit `2`, other non-zero, or timeout: environment/config error (fail-closed)
   - Missing binary (`ENOENT`): warns only when `onMissing: "warn"`, otherwise blocks
-- **Project Trust (`<TEA_HOME>/trust.json`)**: Repository-declared custom gates require explicit approval via Pi's native `ProjectTrustStore` (honoring projects already trusted in Pi's TUI):
+- **Project Trust (`<TEA_HOME>/trust.json`)**: Repository-declared custom gates and project-local `<cwd>/.pi/mcp.json` servers require explicit approval via Pi's native `ProjectTrustStore` (honoring projects already trusted in Pi's TUI):
 
 ```bash
 tea trust list
@@ -204,6 +204,7 @@ Mount Markdown agent cards (`*.md` with frontmatter `name` and `description`) vi
   - **`/ref` (or type `#` in prompt)**: Attach and inspect past sessions on demand via `read_referenced_session`.
   - **`ask_user`**: Inline single- or multi-choice clarifying questions (1–4 questions with `Other…` input).
   - **`/goal`**: Bundled [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions) (MIT) autonomous loop continuing a single objective until `goal_complete`, `goal_blocked`, `goal_wait`, or budget limits.
+- **Unified MCP (`/mcp` & `tea mcp`)**: Backed by bundled [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) (replacing Pi's built-in `mcp` extension while preserving `codemode` and `tool_search`). Shares `<TEA_HOME>/mcp.json` (plus trusted `<cwd>/.pi/mcp.json`), OS Keychain OAuth 2.1 credentials (zero plaintext `mcp-auth.json`), and persistent detached bridges that survive `/reload` and stay shared across Tea sessions and standalone `tea mcp` / `tea-mcp` CLI calls. Open `/mcp` for an inline manager (OAuth sign-in/out, reconnect, `codemode`/`deferred`/`direct`/`hidden` exposure cycling, enable/disable, project toggle, and live logs), or configure from the CLI via `tea mcp add|remove|list|login|logout`.
 - **Code Copy & Interactive HTML (`/code`, `/html` & `html_view`)**: Copy fenced Markdown code blocks from assistant replies via clickable `[copy]` badges or `/code`; render interactive workspace or agent-generated HTML/CSS/JS UIs inline via headless Chromium + Kitty/iTerm2 graphics (`window.tea.submit()` / `cancel()`).
 
 ### 7. Built-In Starter Stack
@@ -240,6 +241,16 @@ Disable any bundled extension or pack independently in `~/.tea/tea.config.json` 
 }
 ```
 
+### 8. Optional Companion Extensions
+
+Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME>` (`~/.tea`) via `tea install`:
+
+- **`@futuretea/tea-magpie`** ([`futuretea/tea-magpie`](https://github.com/futuretea/tea-magpie), Apache-2.0): Standalone extension for local (`http://127.0.0.1:3425`) or remote (`/login magpie`) [`magpie`](https://github.com/yetone/magpie) gateways. Provides per-model native protocol routing (OpenAI Responses, Anthropic Messages, OpenAI Chat), adaptive thinking maps, exact USD/1M-token pricing from `/v1/models`, Tea virtual-route (`tea/<id>`) awareness, compact quota/balance & routing-group footer telemetry (`/magpie footer`), and explicit atomic `models.json` syncing (`/magpie sync`) compatible with `tea doctor`, `routing.routes`, `subagents`, and `advisor`:
+
+  ```bash
+  tea install npm:@futuretea/tea-magpie
+  ```
+
 ## Command & Shortcut Reference
 
 ### CLI Commands
@@ -269,6 +280,7 @@ Disable any bundled extension or pack independently in `~/.tea/tea.config.json` 
 | `/route [status \| pin <primary\|economy\|auto> \| explain \| help]` | Inspect two-tier route cost/turns, pin the branch tier, or explain recent routing decisions |
 | `/advisor [on \| off \| status \| reset \| ask <question> \| cancel \| help \| <provider/model> [effort]]` | Configure, toggle, manually consult, or cancel the single-shot Model Advisor |
 | `/web [status \| on \| off \| auto \| provider <auto\|deepseek\|kimi\|glm>]` | Inspect or toggle native `web_search` / `web_fetch` settings |
+| `/mcp [status \| reconnect [server] \| login <server> \| logout <server> \| logs <server>]` | Open the inline unified MCP manager (`tea-mcp` bridges, OS Keychain OAuth, exposure modes, logs) or run quick actions |
 | `/context` | Open a read-only inline breakdown of active context tokens with drill-down inspection |
 | `/ref [query \| <id> [prompt] \| list \| remove <id> \| clear \| help]` | Attach/manage past sessions (or type `#` inline) for on-demand `read_referenced_session` inspection |
 | `/memory [search <q> \| add <text> \| list \| last \| pause \| resume \| status \| sleep [status\|preview\|run] \| doctor]` | Manage local cross-session semantic memory via bundled `@futuretea/tea-memory` (silent standby until initialized) |
@@ -329,6 +341,7 @@ Disable any bundled extension or pack independently in `~/.tea/tea.config.json` 
 | `TEA_CONFIG` | Override shared Layer 2 config path (default `<TEA_HOME>/tea.config.json`) |
 | `TEA_PI_BIN` | Override bundled Pi binary with a custom local executable path |
 | `TEA_MCP_BIN` | Override bundled `tea-mcp` binary path |
+| `TEA_MCP_HOME` | Override `tea-mcp` bridge/state directory (default `~/.tea` leaves it unset to share standalone `tea-mcp` sessions & Keychain; custom `TEA_HOME` profiles scope it to `<TEA_HOME>/mcp-state`) |
 | `TEA_GUARD_BIN` | Override bundled `tea-guard` binary path |
 | `TEA_MEMORY_BIN` | Override bundled `tea-memory` binary path |
 | `TEA_MEMORY_HOME` | Override `tea-memory` data directory (default `~/.tea-memory`) |

@@ -117,14 +117,14 @@ Tea 按优先级从低到高合并 4 层配置：
 }
 ```
 
-- **写入与密钥护栏**：`/readonly` 严格拦截 `write`/`edit` 并对 shell 写入启用协作式安全带；`gitWriteAuth`（可选，默认 `false`）要求主会话在执行 Git 写操作前获得一次性确认（`/git-allow` 或弹窗确认；子代理、`/btw` 与后台任务无条件禁止 `git commit`）；`secretDrop` 阻止高置信度密钥落盘；`protectedPaths` 与 `protectWorkflowState` 防止直接篡改受保护文件和 TWL 工作流运行状态。
+- **写入与密钥护栏**：`/readonly` 严格拦截 `write`/`edit` 并对 shell 写入启用协作式安全带；在 `/readonly`、`/plan`、`/btw-readonly` 与 `readonly-shell` 子代理中，MCP 只读护栏会硬拦截 `readOnlyHint: false` 工具，对未标注或 `destructiveHint: true` 的 `mcp__*` 调用在交互式主会话弹一次确认（其余场景 fail-closed），并对 `tea-mcp` / `tea mcp` shell 调用施加 fail-closed 只读白名单。`gitWriteAuth`（可选，默认 `false`）要求主会话在执行 Git 写操作前获得一次性确认（`/git-allow` 或弹窗确认；子代理、`/btw` 与后台任务无条件禁止 `git commit`）；`secretDrop` 阻止高置信度密钥落盘；`protectedPaths` 与 `protectWorkflowState` 防止直接篡改受保护文件和 TWL 工作流运行状态。
 - **稳定性保护与上下文压缩**：默认开启多项运行时保护，包括流式死循环熔断（`streamLoopGuard`）、流式无响应看门狗（`streamInactivityWatchdog`）、工具调用参数自愈（`toolCallRepair`）、延迟工具自动激活（`deferredToolAutoActivate`）、`cache_control` 网关兼容回退（`cacheControlFallback`）、提前停顿续推（`announcedNextStepNudge`），以及 `compactionCache`（缓存友好压缩、防抖动熔断、活跃工作锚定与脱敏对话归档）。可选主会话护栏（`redactToolOutput` 同时脱敏 `tool_result` 文本块与 `structuredContent`、`staleWriteCheck`、`runawayGuard`、`toolOutputCapBytes`、`rtkBridge`）默认关闭，按需开启。完整字段见[配置参考文档](../packs/tea-config/skills/tea-config/references/config-reference.md#guardrails)。
 - **外部 Gate CLI 退出码契约（`0` / `1` / `2`）**：可将任意遵循退出码约定的 CLI 工具接入 `before_settle`、`pre_commit` 或 `/gate`：
   - 退出码 `0`：通过
   - 退出码 `1`：策略或代码违规（阻断并在 settle 前触发有上限的自动修复）
   - 退出码 `2`、其他非零或超时：环境或配置错误（fail-closed 阻断）
   - 可执行文件不存在（`ENOENT`）：仅在 `onMissing: "warn"` 时告警放行，否则阻断
-- **项目信任（`<TEA_HOME>/trust.json`）**：仓库声明的自定义 gate 需先通过 Pi 原生 `ProjectTrustStore` 授权（自动兼容已在 Pi TUI 中信任的项目）：
+- **项目信任（`<TEA_HOME>/trust.json`）**：仓库声明的自定义 gate 以及项目级 `<cwd>/.pi/mcp.json` MCP 服务器需先通过 Pi 原生 `ProjectTrustStore` 授权（自动兼容已在 Pi TUI 中信任的项目）：
 
 ```bash
 tea trust list
@@ -204,6 +204,7 @@ tea trust revoke [path]
   - **`/ref`（或在输入框输入 `#`）**：关联并按需通过 `read_referenced_session` 查阅历史会话。
   - **`ask_user`**：内联单选/多选澄清面板（1–4 个问题，内置 `Other…` 自由输入）。
   - **`/goal`**：内置 [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions)（MIT）自主目标循环，持续推进单个目标直至调用 `goal_complete`、`goal_blocked`、`goal_wait` 或触及预算上限。
+- **统一 MCP 集成（`/mcp` 与 `tea mcp`）**：由内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 驱动（接管 Pi 内置 `mcp` 扩展的同时完整保留 `codemode` 与 `tool_search`）。统一共享 `<TEA_HOME>/mcp.json`（及受信任项目的 `<cwd>/.pi/mcp.json`）、系统钥匙串 OAuth 2.1 凭据（不落明文 `mcp-auth.json`），以及跨 `/reload` 常驻、与终端 `tea mcp` / `tea-mcp` CLI 复用的独立后台桥接。会话内输入 `/mcp` 可打开内联管理面板（OAuth 登录/登出、重连、`codemode`/`deferred`/`direct`/`hidden` 暴露模式切换、启停与日志查看），也可在终端使用 `tea mcp add|remove|list|login|logout` 管理。
 - **代码复制与内联交互 HTML（`/code`、`/html` 与 `html_view`）**：通过可点击 `[copy]` 按钮或 `/code` 一键预览并复制助手回复中的 Markdown 代码块；借助无头 Chromium + Kitty/iTerm2 终端图形协议在终端内直接渲染交互式 HTML/CSS/JS 页面（通过 `window.tea.submit()` / `cancel()` 回传结构化数据）。
 
 ### 7. 开箱即用的内置 Pack 套件
@@ -212,7 +213,7 @@ tea trust revoke [path]
 
 - **`tea-config`**（内置，Apache-2.0）：提供 `tea-config` 配置助手技能（附完整[配置参考文档](../packs/tea-config/skills/tea-config/references/config-reference.md)）与 `html-view` 终端交互 HTML 技能。
 - **`tea-stack`**（[`futuretea/tea-stack`](https://github.com/futuretea/tea-stack)，MIT）：轻量基础规则、5 个研发工作流技能（`using-tea-stack`、`write-plan`、`debug`、`review-code`、`feature-ready`）及默认 `readonly-shell` 的 `code-reviewer` 子代理。
-- **`tea-mcp`**（[`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp)，Apache-2.0）：预构建跨平台 MCP CLI（`tea mcp`，会话内自动进入 `PATH`）与 `tea-mcp` 技能。
+- **`tea-mcp`**（[`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp)，Apache-2.0）：统一 MCP 后端，驱动 Tea 的 `/mcp` 扩展（支持 `codemode` / `tool_search` / `direct` 工具、系统钥匙串 OAuth 共享与常驻独立桥接）、`tea mcp` CLI（`add`/`remove`/`list`/`login`/`logout` 及完整 `tea-mcp` CLI 透传，会话内自动进入 `PATH`）以及按需加载的 `tea-mcp` 技能（`/skill:tea-mcp`）。
 - **`tea-guard`**（[`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard)，Apache-2.0）：预构建架构与熵增门禁 CLI（`tea guard`，会话内自动进入 `PATH`）、默认门禁预设及 `tea-guard` 技能。
 - **`tea-workflow`**（[`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow)，Apache-2.0）：预构建声明式 TWL 工作流控制面 CLI（`tea workflow`，会话内自动进入 `PATH`）、`/wf` 面板与 `tea-workflow` 技能。
 
@@ -238,6 +239,16 @@ tea trust revoke [path]
 }
 ```
 
+### 8. 可选生态扩展
+
+可通过 `tea install` 将可选的 Pi / Tea 生态扩展直接安装到 `<TEA_HOME>`（`~/.tea`，不影响 `~/.pi/agent`）：
+
+- **`@futuretea/tea-magpie`**（[`futuretea/tea-magpie`](https://github.com/futuretea/tea-magpie)，Apache-2.0）：面向本地（`http://127.0.0.1:3425`）或远端（`/login magpie`）[`magpie`](https://github.com/yetone/magpie) 网关的独立扩展。支持按模型自动选择原生协议（OpenAI Responses / Anthropic Messages / OpenAI Chat）、自适应思考档位、解析 `/v1/models` 真实单价、原生联动 Tea 虚拟路由（`tea/<id>`）、紧凑/完整/关闭三档配额余额与路由组底栏（`/magpie footer`），以及默认零写盘、按需原子同步 `models.json`（`/magpie sync`，兼容 `tea doctor`、`routing.routes`、`subagents` 与 `advisor` 且绝不落明文远端密钥）：
+
+  ```bash
+  tea install npm:@futuretea/tea-magpie
+  ```
+
 ## 命令与快捷键参考
 
 ### CLI 命令
@@ -248,7 +259,7 @@ tea trust revoke [path]
 | `tea doctor [--json] [--install-herdr]` | 检查 Node、Pi 运行时、配置、挂载、护栏、门禁、信任、Web 搜索与已配置的子代理/路由/顾问模型（存在阻塞错误时退出码为 `1`）。`--install-herdr`（与 `--json` 互斥）通过 `herdr integration install pi` 将 Herdr 的 Pi 状态集成安装到 `<TEA_HOME>/extensions` |
 | `tea trust <list\|approve [path]\|revoke [path]>` | 管理 `<TEA_HOME>/trust.json` 中的仓库门禁授权（`approve` 写入信任并打印已放行的仓库 gate 命令） |
 | `tea update [--check] [--force]` | 检查 npm 上最新的稳定版 `@futuretea/tea`，并通过对应的全局 `npm` 或 `pnpm` 执行升级 |
-| `tea mcp [args...]` | 运行内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) CLI（会话内 `tea-mcp` 同样在 `PATH` 上） |
+| `tea mcp [args...]` | 管理 `<TEA_HOME>/mcp.json` 与系统钥匙串 OAuth（`add`/`remove`/`list`/`login`/`logout`），或运行内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 桥接/CLI 命令（会话内 `tea-mcp` 同样在 `PATH` 上） |
 | `tea guard [args...]` | 运行内置 [`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard) CLI（会话内 `tea-guard` 同样在 `PATH` 上） |
 | `tea workflow [args...]` | 运行内置 [`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow) CLI（会话内 `tea-workflow` 同样在 `PATH` 上） |
 | `tea --help` / `tea <cmd> --help` | 输出零副作用的 Tea CLI 或子命令帮助信息 |
@@ -266,6 +277,7 @@ tea trust revoke [path]
 | `/route [status \| pin <primary\|economy\|auto> \| explain \| help]` | 查看双层路由消耗与轮次、锁定当前分支档位，或解释近期路由决策 |
 | `/advisor [on \| off \| status \| reset \| ask <question> \| cancel \| help \| <provider/model> [effort]]` | 配置、开关、手动咨询或取消单次模型顾问 |
 | `/web [status \| on \| off \| auto \| provider <auto\|deepseek\|kimi\|glm>]` | 查看或切换原生 `web_search` / `web_fetch` 设置 |
+| `/mcp [status \| reconnect [server] \| login <server> \| logout <server> \| logs <server>]` | 打开内联统一 MCP 管理面板（`tea-mcp` 常驻桥接、钥匙串 OAuth、暴露模式与日志）或执行快捷子命令 |
 | `/context` | 以只读面板查看当前上下文 Token 分布并逐层下钻 |
 | `/ref [query \| <id> [prompt] \| list \| remove <id> \| clear \| help]` | 关联或管理历史会话（也可直接输入 `#`），供 `read_referenced_session` 按需查阅 |
 | `/clear` | 开启新会话（Pi `/new` 别名） |
@@ -325,6 +337,7 @@ tea trust revoke [path]
 | `TEA_CONFIG` | 覆盖 Layer 2 共享配置文件路径（默认 `<TEA_HOME>/tea.config.json`） |
 | `TEA_PI_BIN` | 使用本地自定义可执行文件覆盖内置 Pi |
 | `TEA_MCP_BIN` | 覆盖内置 `tea-mcp` 可执行文件路径 |
+| `TEA_MCP_HOME` | 覆盖 `tea-mcp` 桥接/状态目录（默认 `~/.tea` 时留空以与独立 `tea-mcp` 共享会话和钥匙串；自定义 `TEA_HOME` 配置集默认隔离至 `<TEA_HOME>/mcp-state`） |
 | `TEA_GUARD_BIN` | 覆盖内置 `tea-guard` 可执行文件路径 |
 | `TEA_WORKFLOW_BIN` | 覆盖内置 `tea-workflow` 可执行文件路径 |
 | `TEA_HTML_VIEW_CHROME_BIN` | 覆盖 `/html` 与 `html_view` 使用的 Chromium/Chrome 路径 |

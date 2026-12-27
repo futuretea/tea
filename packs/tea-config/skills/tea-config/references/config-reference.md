@@ -13,8 +13,10 @@ Complete reference for `@futuretea/tea` configuration layers, keys, defaults, an
 | Pi synced settings | `<TEA_HOME>/settings.json` (synced on `tea` launch from Layer 2–3 `piSettings`) |
 | Custom models catalog | `<TEA_HOME>/models.json` (provider/model overrides; explicit `/v1/models` sync via `/model sync [provider]`) |
 | Auth credentials | `<TEA_HOME>/auth.json` (`0600`; manage via `tea auth` or `tea init --import-pi-auth`) |
+| MCP server config | `<TEA_HOME>/mcp.json` and trusted `<cwd>/.pi/mcp.json` (manage via `tea mcp add\|remove\|list\|login\|logout` or `/mcp`; OAuth stored in OS Keychain) |
 | Project trust ledger | `<TEA_HOME>/trust.json` (manage via `tea trust list\|approve\|revoke`) |
 | Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_MEMORY_BIN`, `TEA_WORKFLOW_BIN`, `TEA_HTML_VIEW_CHROME_BIN`, `HERDR_BIN_PATH` |
+| MCP state directory | `TEA_MCP_HOME` (default `~/.tea` leaves unset to share standalone `tea-mcp` bridges & Keychain; custom `TEA_HOME` profiles scope to `<TEA_HOME>/mcp-state`) |
 | Memory data directory | `TEA_MEMORY_HOME` (default `~/.tea-memory`, shared across agents) |
 | Shell timeout overrides | `BASH_DEFAULT_TIMEOUT_MS` (default `120000` / 120s), `BASH_MAX_TIMEOUT_MS` (default `600000` / 600s) |
 | Offline & registry overrides | `PI_OFFLINE` (skip `/model` catalog network refreshes), `npm_config_registry` (HTTPS registry override for `tea update` / `/autoupdate`) |
