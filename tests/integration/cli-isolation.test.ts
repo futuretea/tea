@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { pathToFileURL } from "node:url";
+import { DefaultResourceLoader, type RpcResponse, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildPiChildEnv,
@@ -11,6 +12,7 @@ import {
   resolveBuiltinExtensionEntries,
   shouldInjectBuiltinExtension,
 } from "../../src/cli/pi-runner.js";
+import { isTeaMcpBridgeCapable } from "../../src/core/config/mcp/session-key.js";
 
 const CLI_ENTRY = resolve("dist/cli/main.js");
 const tempDirs: string[] = [];
@@ -40,6 +42,75 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(shouldInjectBuiltinExtension(["update", "--help"])).toBe(false);
     expect(shouldInjectBuiltinExtension(["--agent-dir", "/tmp/x", "update"])).toBe(false);
     expect(shouldInjectBuiltinExtension(["install", "npm:foo"])).toBe(false);
+  });
+
+  it.each([
+    { scenario: "default", owner: resolve("dist/extensions/index.js") },
+    { scenario: "disabled", owner: "builtin:mcp" },
+    { scenario: "missing bridge", owner: "builtin:mcp" },
+    { scenario: "second probe would fail", owner: resolve("dist/extensions/index.js") },
+    { scenario: "relative TEA_CONFIG", owner: "builtin:mcp" },
+    { scenario: "symlinked cwd", owner: "builtin:mcp" },
+    { scenario: "flag-like agent dir", owner: resolve("dist/extensions/index.js") },
+  ])("starts bundled Pi with one /mcp command and no replacement warning ($scenario)", ({ scenario, owner }) => {
+    const home = makeTempDir("tea-cli-mcp-");
+    const teaHome = join(home, ".tea");
+    const env: NodeJS.ProcessEnv = {
+      HOME: home, USERPROFILE: home, TEA_HOME: teaHome, PATH: process.env.PATH, TEA_NO_AUTO_UPDATE: "1",
+    };
+    const rpc = ["--offline", "--no-session", "--mode", "rpc"];
+    let args = [CLI_ENTRY, ...rpc];
+    const disabled = JSON.stringify({ bundledExtensions: { teaMcp: false } });
+    if (scenario === "disabled") {
+      mkdirSync(teaHome);
+      writeFileSync(join(teaHome, "tea.local.json"), disabled);
+    } else if (scenario === "missing bridge") {
+      env.TEA_MCP_BIN = join(home, "missing-tea-mcp");
+    } else if (scenario === "second probe would fail") {
+      env.TEA_MCP_BIN = join(home, "tea-mcp");
+      writeFileSync(env.TEA_MCP_BIN, "#!/bin/sh\nmkdir probed\n", { mode: 0o755 });
+    } else if (scenario === "flag-like agent dir") {
+      args = [CLI_ENTRY, "--agent-dir", "-v", ...rpc];
+    } else if (scenario === "relative TEA_CONFIG" || scenario === "symlinked cwd") {
+      const target = join(home, "target");
+      const physical = join(home, "physical", "repo");
+      if (scenario === "symlinked cwd") {
+        mkdirSync(physical, { recursive: true });
+        symlinkSync(physical, target, "dir");
+        env.TEA_CONFIG = "../profile.json";
+      } else {
+        mkdirSync(target);
+        env.TEA_CONFIG = "profile.json";
+      }
+      writeFileSync(resolve(realpathSync(target), env.TEA_CONFIG), disabled);
+      const script = `import { runCli } from ${JSON.stringify(pathToFileURL(CLI_ENTRY).href)};
+        process.exitCode = await runCli(${JSON.stringify(rpc)}, { cwd: "target" });`;
+      args = ["--input-type=module", "-e", script];
+    }
+    const result = spawnSync(process.execPath, args, {
+      cwd: home,
+      env,
+      input: '{"type":"get_commands"}\n',
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    if (scenario === "second probe would fail") expect(existsSync(join(home, "probed"))).toBe(true);
+    const responses = result.stdout.trim().split("\n").map((line) => JSON.parse(line) as RpcResponse);
+    const mcpPaths = responses.flatMap((r) => r.command === "get_commands" && r.success
+      ? r.data.commands.filter((cmd) => cmd.name === "mcp").map((cmd) => cmd.sourceInfo.path)
+      : []);
+    expect(mcpPaths).toEqual([owner]);
+    expect(result.stderr).not.toContain("builtin:mcp");
+  });
+
+  it("probes a bare MCP executable in the current launch PATH", () => {
+    const home = makeTempDir("tea-cli-mcp-path-");
+    const empty = makeTempDir("tea-cli-empty-");
+    const bin = "test-mcp-probe";
+    writeFileSync(join(home, bin), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    expect(isTeaMcpBridgeCapable({ TEA_MCP_BIN: bin, PATH: home })).toBe(true);
+    expect(isTeaMcpBridgeCapable({ TEA_MCP_BIN: bin, PATH: empty })).toBe(false);
   });
 
   it("suppresses Pi self-update prompt by default only for bundled Pi and honors explicit overrides", () => {

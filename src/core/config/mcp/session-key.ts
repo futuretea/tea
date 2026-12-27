@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import type { BundledExtensionsConfig } from "../../config-schema.js";
 import { resolveBundledToolBinary, withBundledToolsPath } from "../bundled-tools.js";
 import { resolveTeaHome } from "../paths/tea-paths.js";
 import { type NativeMcpServerEntry, expandHomeDir, resolveEffectiveStdioCwd, resolveMcpHeaders, resolveMcpStdioEnv } from "./config.js";
@@ -97,34 +98,38 @@ export function isTeaMcpBinaryAvailable(env: NodeJS.ProcessEnv = process.env): b
   return resolveBundledToolBinary("tea-mcp", env) !== undefined;
 }
 
-const bridgeCapabilityCache = new Map<string, boolean>();
+// Pi's --no-mcp is fixed for the lifetime of the process. Keep both sides on
+// one decision across /reload, without applying it to grandchildren or SDK hosts.
+export function prepareTeaMcpLaunch(bundled: BundledExtensionsConfig, childEnv: NodeJS.ProcessEnv, cwd: string): boolean {
+  const active = shouldUseTeaMcp(bundled, childEnv, cwd);
+  childEnv.TEA_INTERNAL_MCP_OWNER = `${process.pid}:${active ? "tea" : "pi"}`;
+  return active;
+}
 
-/**
- * Probes whether the resolved `tea-mcp` binary supports the unified bridge contract
- * (`session ensure` & `session attach --stdio`). Memoized per binary path + mtime so
- * older bundled `tea-mcp` releases cleanly keep Pi's built-in `/mcp` fallback active.
- */
-export function isTeaMcpBridgeCapable(env: NodeJS.ProcessEnv = process.env): boolean {
+export function launchedTeaMcp(env: NodeJS.ProcessEnv): boolean | undefined {
+  const owner = env.TEA_INTERNAL_MCP_OWNER;
+  if (owner === `${process.ppid}:tea`) return true;
+  if (owner === `${process.ppid}:pi`) return false;
+  return undefined;
+}
+
+export function shouldUseTeaMcp(bundled: BundledExtensionsConfig, env: NodeJS.ProcessEnv, cwd = process.cwd()): boolean {
+  return bundled.teaMcp !== false && isTeaMcpBridgeCapable(env, cwd);
+}
+
+// Probe once per launch, not per host process: runCli callers can change PATH,
+// the working directory, or the binary between sessions.
+export function isTeaMcpBridgeCapable(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): boolean {
   const resolved = resolveBundledToolBinary("tea-mcp", env);
   if (!resolved) return false;
-  let mtime = 0;
-  try {
-    mtime = statSync(resolved.command).mtimeMs;
-  } catch (err) {
-    void err;
-  }
-  const key = `${resolved.command}\0${resolved.prefixArgs.join("\0")}\0${mtime}`;
-  const cached = bridgeCapabilityCache.get(key);
-  if (cached !== undefined) return cached;
   const probe = spawnSync(resolved.command, [...resolved.prefixArgs, "session", "ensure", "--help"], {
     env,
+    cwd,
     shell: false,
     encoding: "utf8",
     timeout: 3_000,
   });
-  const ok = probe.status === 0;
-  bridgeCapabilityCache.set(key, ok);
-  return ok;
+  return probe.status === 0;
 }
 
 export function buildEnsureInputFromEntry(

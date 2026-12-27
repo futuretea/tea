@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
-import { isTeaMcpBridgeCapable } from "../../../core/config/mcp/session-key.js";
+import { launchedTeaMcp, shouldUseTeaMcp } from "../../../core/config/mcp/session-key.js";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { redactHighConfidenceSecrets } from "../../../core/guard/secret-redact.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../../core/guard/terminal-sanitize.js";
@@ -149,19 +149,17 @@ async function waitForToolCallMcpReadiness(
 
 /**
  * Registers Tea's unified `tea-mcp`-backed Pi MCP extension synchronously.
- * Only activates when `bundledExtensions.teaMcp !== false` AND the resolved `tea-mcp`
- * binary supports `session ensure/attach`; registering `/mcp` causes Pi 1.9.1 to omit
- * its `replaceable: true` built-in `mcp` extension while preserving `codemode` and `tool-search`.
+ * Bundled Pi shares its launch decision; other hosts probe the bridge here.
  */
 export function registerTeaMcpExtension(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv = process.env,
 ): { readonly active: boolean; readonly manager?: TeaMcpBridgeManager } {
-  const teaHome = resolveTeaHome(env);
-  const { effective } = resolveEffectiveConfigCached(teaHome, process.cwd(), env);
-  if (effective.bundledExtensions.teaMcp === false || !isTeaMcpBridgeCapable(env)) {
-    return { active: false };
-  }
+  const active = launchedTeaMcp(env) ?? shouldUseTeaMcp(
+    resolveEffectiveConfigCached(resolveTeaHome(env), process.cwd(), env).effective.bundledExtensions,
+    env,
+  );
+  if (!active) return { active: false };
 
   const manager = new TeaMcpBridgeManager(pi, env);
   let activePanelCloser: (() => void) | null = null;

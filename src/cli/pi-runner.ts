@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveEffectiveConfig, syncGlobalPiSettings } from "../core/config-layers.js";
 import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
@@ -12,7 +12,7 @@ import {
   type TeaResumeHintPayload,
 } from "../core/config-schema.js";
 import { withBundledToolsPath } from "../core/config/bundled-tools.js";
-import { resolveTeaMcpChildEnv } from "../core/config/mcp/session-key.js";
+import { prepareTeaMcpLaunch, resolveTeaMcpChildEnv } from "../core/config/mcp/session-key.js";
 import { resolveBundledThemePaths, resolveBundledThemesDir } from "../core/config/bundled-themes.js";
 
 const requireFromHere = createRequire(import.meta.url);
@@ -219,6 +219,48 @@ function resolveBundledThemeArgs(injectExt: boolean, userArgs: readonly string[]
   return resolveBundledThemePaths().length > 0 ? ["--theme", resolveBundledThemesDir()] : [];
 }
 
+async function piExitsBeforeExtensions(userArgs: readonly string[]): Promise<boolean> {
+  if (!userArgs.some((arg) => arg === "--export" || arg === "--version" || arg === "-v")) return false;
+  // Pi strips --agent-dir pairs only before the first --, then parses the full remaining argv.
+  const options = [...userArgs];
+  for (let i = 0; i < options.length && options[i] !== "--";) {
+    if (options[i] === "--agent-dir") options.splice(i, 2);
+    else i++;
+  }
+  const { parseArgs } = await import("@earendil-works/pi-coding-agent");
+  const parsed = parseArgs(options);
+  return Boolean(parsed.export || parsed.version);
+}
+
+async function resolvePiExtensionArgs(
+  source: ResolvedPiExecutable["source"],
+  bundled: BundledExtensionsConfig | undefined,
+  childEnv: NodeJS.ProcessEnv,
+  cwd: string,
+  userArgs: readonly string[],
+): Promise<string[]> {
+  if (!bundled) return [];
+  const args = resolveBuiltinExtensionEntries(bundled).flatMap((entry) => ["-e", entry]);
+  if (source !== "bundled" || await piExitsBeforeExtensions(userArgs)) return args;
+
+  // Use the physical cwd Pi sees after chdir, without changing unrelated settings sync.
+  const config = childEnv.TEA_CONFIG?.trim();
+  let mcpConfig = bundled;
+  if (config && !isAbsolute(config) && cwd !== process.cwd()) {
+    let piCwd: string;
+    try {
+      piCwd = realpathSync.native(cwd);
+    } catch {
+      // Leave the decision to the extension; spawn reports an unusable cwd.
+      return args;
+    }
+    const env = { ...childEnv, TEA_CONFIG: resolve(piCwd, config) };
+    mcpConfig = resolveEffectiveConfig(resolveTeaHome(env), piCwd, env).effective.bundledExtensions;
+  }
+  if (prepareTeaMcpLaunch(mcpConfig, childEnv, cwd)) args.push("--no-mcp");
+  return args;
+}
+
 export async function runPiPassthrough(
   userArgs: readonly string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
@@ -238,12 +280,12 @@ export async function runPiPassthrough(
   const bundled = injectExt
     ? (syncResult.bundledExtensions ?? resolveEffectiveConfig(teaHome, cwd, env).effective.bundledExtensions)
     : undefined;
-  const extArgs = injectExt ? resolveBuiltinExtensionEntries(bundled).flatMap((entry) => ["-e", entry]) : [];
+  const childEnv = buildPiChildEnv(teaHome, piExec.source, env, bundled);
+  const extArgs = await resolvePiExtensionArgs(piExec.source, bundled, childEnv, cwd, userArgs);
   const themeArgs = resolveBundledThemeArgs(injectExt, userArgs);
   const finalArgs = [...piExec.prefixArgs, ...extArgs, ...themeArgs, ...userArgs];
 
   const resumeSlot = createResumeHintSlot(injectExt && Boolean(process.stdout.isTTY));
-  const childEnv = buildPiChildEnv(teaHome, piExec.source, env, bundled);
   if (resumeSlot.file) {
     childEnv[TEA_RESUME_HINT_FILE_ENV] = resumeSlot.file;
   }
