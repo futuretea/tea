@@ -1,16 +1,34 @@
-import type { DisplayConfig, NarrationDisplayMode, ThinkingDisplayMode, ToolDisplayMode } from "../config-schema.js";
+import type {
+  DisplayConfig,
+  EffectsDisplayMode,
+  EffectsPreset,
+  NarrationDisplayMode,
+  ThinkingDisplayMode,
+  ToolDisplayMode,
+} from "../config-schema.js";
 import { updateJsonObjectFileLocked } from "../fs-atomic.js";
 
 export type DisplayConfigTarget = "shared" | "local";
 
 export const TUI_EFFECTS_CHANGED_EVENT = "tea:effects-changed";
+export const TUI_POWER_BURST_EVENT = "tea:power-burst";
+export const DEFAULT_EFFECTS_MODE: EffectsDisplayMode = "subtle";
+export const DEFAULT_EFFECTS_PRESET: EffectsPreset = "jade";
+export const VALID_EFFECTS_PRESETS: readonly EffectsPreset[] = ["jade", "fireworks", "flames", "magic"];
 
 export interface DisplayConfigUpdate {
   readonly tools?: ToolDisplayMode;
   readonly thinking?: ThinkingDisplayMode;
   readonly narration?: NarrationDisplayMode;
   readonly maxToolLines?: number;
-  readonly effects?: boolean;
+  readonly effects?: boolean | EffectsDisplayMode;
+  readonly effectsPreset?: EffectsPreset;
+}
+
+export interface EffectiveEffectsState {
+  readonly mode: EffectsDisplayMode;
+  readonly preset: EffectsPreset;
+  readonly enabled: boolean;
 }
 
 export interface MergeDisplayFlags {
@@ -58,8 +76,26 @@ export function normalizeMaxToolLines(raw: unknown): number | undefined {
   return n > 200 ? 200 : n;
 }
 
-export function normalizeEffectsDisplayMode(raw: unknown): boolean | undefined {
-  return typeof raw === "boolean" ? raw : undefined;
+export function normalizeEffectsConfigValue(raw: unknown): boolean | EffectsDisplayMode | undefined {
+  if (typeof raw === "boolean") return raw;
+  if (raw === "off" || raw === "subtle" || raw === "power") return raw;
+  return undefined;
+}
+
+export function normalizeEffectsDisplayMode(raw: unknown): EffectsDisplayMode | undefined {
+  if (raw === false || raw === "off") return "off";
+  if (raw === true || raw === "subtle" || raw === "on") return "subtle";
+  if (raw === "power") return "power";
+  return undefined;
+}
+
+export function normalizeEffectsPreset(raw: unknown): EffectsPreset | undefined {
+  if (typeof raw !== "string") return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "jade" || lower === "fireworks" || lower === "flames" || lower === "magic") {
+    return lower;
+  }
+  return undefined;
 }
 
 export function isTerminalColorDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -67,11 +103,23 @@ export function isTerminalColorDisabled(env: NodeJS.ProcessEnv = process.env): b
   return env.TERM?.trim().toLowerCase() === "dumb";
 }
 
+export function resolveEffectiveEffectsState(
+  display: Pick<DisplayConfig, "effects" | "effectsPreset"> | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): EffectiveEffectsState {
+  const preset = normalizeEffectsPreset(display?.effectsPreset) ?? DEFAULT_EFFECTS_PRESET;
+  if (isTerminalColorDisabled(env)) {
+    return { mode: "off", preset, enabled: false };
+  }
+  const mode = normalizeEffectsDisplayMode(display?.effects) ?? DEFAULT_EFFECTS_MODE;
+  return { mode, preset, enabled: mode !== "off" };
+}
+
 export function isTuiEffectsAllowed(
-  effectsConfig: boolean | undefined,
+  effectsConfig: boolean | EffectsDisplayMode | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  return (effectsConfig ?? true) && !isTerminalColorDisabled(env);
+  return resolveEffectiveEffectsState({ effects: effectsConfig }, env).enabled;
 }
 
 export function mergeDisplayLayer(
@@ -106,12 +154,14 @@ export function mergeDisplayConfig(target: DisplayConfig, raw: unknown): MergeDi
   const thinking = normalizeThinkingDisplayMode(raw.thinking);
   const narration = normalizeNarrationDisplayMode(raw.narration);
   const maxToolLines = normalizeMaxToolLines(raw.maxToolLines);
-  const effects = normalizeEffectsDisplayMode(raw.effects);
+  const effects = normalizeEffectsConfigValue(raw.effects);
+  const effectsPreset = normalizeEffectsPreset(raw.effectsPreset);
   if (tools) target.tools = tools;
   if (thinking) target.thinking = thinking;
   if (narration) target.narration = narration;
   if (maxToolLines !== undefined) target.maxToolLines = maxToolLines;
   if (effects !== undefined) target.effects = effects;
+  if (effectsPreset !== undefined) target.effectsPreset = effectsPreset;
   return { toolsSet: tools !== undefined, thinkingSet: thinking !== undefined };
 }
 
@@ -122,7 +172,10 @@ function applyDisplayPatch(root: Record<string, unknown>, update: DisplayConfigU
   if (update.narration) existing.narration = update.narration;
   const maxToolLines = normalizeMaxToolLines(update.maxToolLines);
   if (maxToolLines !== undefined) existing.maxToolLines = maxToolLines;
-  if (typeof update.effects === "boolean") existing.effects = update.effects;
+  const effects = normalizeEffectsConfigValue(update.effects);
+  if (effects !== undefined) existing.effects = effects;
+  const effectsPreset = normalizeEffectsPreset(update.effectsPreset);
+  if (effectsPreset !== undefined) existing.effectsPreset = effectsPreset;
   if (Object.keys(existing).length === 0) {
     delete root.display;
   } else {

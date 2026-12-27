@@ -42,7 +42,7 @@ const SLASH_COMMAND_SYNTAX: Readonly<Record<string, string>> = {
   effort: "/effort [<level>|status|help]",
   context: "/context",
   compact: "/compact [instructions]",
-  effects: "/effects [on|off|status]",
+  effects: "/effects [on|off|subtle|power [jade|fireworks|flames|magic]|status]",
 };
 
 function isPlainPrintableText(data: string): boolean {

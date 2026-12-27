@@ -2,9 +2,9 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CombinedAutocompleteProvider } from "@earendil-works/pi-tui";
+import { CombinedAutocompleteProvider, CURSOR_MARKER } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { TUI_EFFECTS_CHANGED_EVENT } from "../../src/core/config/display-config.js";
+import { TUI_EFFECTS_CHANGED_EVENT, TUI_POWER_BURST_EVENT } from "../../src/core/config/display-config.js";
 import {
   TYPING_PULSE_BRIGHT_MS,
   TYPING_PULSE_TOTAL_MS,
@@ -36,6 +36,15 @@ import {
 import { TeaPromptEditor } from "../../src/extensions/prompt-editor-component.js";
 import { registerPromptEditorExtension } from "../../src/extensions/prompt-editor-ext.js";
 import { registerEffectsCommand } from "../../src/extensions/tui/terminal-ux/effects-command.js";
+import {
+  POWER_COMBO_TIMEOUT_MS,
+  POWER_INK_GLOW_DURATION_MS,
+  PowerModeEngine,
+} from "../../src/extensions/tui/terminal-ux/power-mode-engine.js";
+import {
+  applyPowerInkGlowToLine,
+  renderPowerSkyRow,
+} from "../../src/extensions/tui/terminal-ux/power-mode-render.js";
 import { registerTodoExtension } from "../../src/extensions/tui/todo/index.js";
 import { TeaTodoPanel } from "../../src/extensions/tui/todo/todo-panel-host.js";
 import { TODO_WIDGET_KEY } from "../../src/extensions/tui/todo/todo-state.js";
@@ -271,7 +280,7 @@ describe("typing micro-effects (pure state, hairline rendering & TeaPromptEditor
   });
 
   it("exposes /effects syntax hint and live command toggle persistence + event bus", async () => {
-    expect(resolveSlashCommandSyntaxHint("/effects ")).toBe("/effects [on|off|status]");
+    expect(resolveSlashCommandSyntaxHint("/effects ")).toBe("/effects [on|off|subtle|power [jade|fireworks|flames|magic]|status]");
 
     const teaHome = makeTempDir("tea-fx-cmd-home-");
     const cwd = makeTempDir("tea-fx-cmd-cwd-");
@@ -311,16 +320,43 @@ describe("typing micro-effects (pure state, hairline rendering & TeaPromptEditor
 
     await cmd.handler("off", ctx);
     expect(JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8"))).toEqual({ display: { effects: false } });
-    expect(emitted.at(-1)).toEqual({ channel: TUI_EFFECTS_CHANGED_EVENT, payload: { enabled: false } });
+    expect(emitted.at(-1)).toEqual({
+      channel: TUI_EFFECTS_CHANGED_EVENT,
+      payload: { mode: "off", preset: "jade", enabled: false },
+    });
 
     await cmd.handler("", ctx);
     expect(notifications.at(-1)?.msg).toContain("TUI micro-effects: off");
 
     await cmd.handler("on", ctx);
     expect(JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8"))).toEqual({ display: { effects: true } });
-    expect(emitted.at(-1)).toEqual({ channel: TUI_EFFECTS_CHANGED_EVENT, payload: { enabled: true } });
+    expect(emitted.at(-1)).toEqual({
+      channel: TUI_EFFECTS_CHANGED_EVENT,
+      payload: { mode: "subtle", preset: "jade", enabled: true },
+    });
+
+    // Power mode + preset selection
+    await cmd.handler("power flames", ctx);
+    expect(JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8"))).toEqual({
+      display: { effects: "power", effectsPreset: "flames" },
+    });
+    expect(emitted.at(-1)).toEqual({
+      channel: TUI_EFFECTS_CHANGED_EVENT,
+      payload: { mode: "power", preset: "flames", enabled: true },
+    });
+    await cmd.handler("status", ctx);
+    expect(notifications.at(-1)?.msg).toContain("power (preset: flames");
+
+    // Switching back to subtle preserves preset
+    await cmd.handler("subtle", ctx);
+    expect(emitted.at(-1)).toEqual({
+      channel: TUI_EFFECTS_CHANGED_EVENT,
+      payload: { mode: "subtle", preset: "flames", enabled: true },
+    });
 
     // Invalid arg produces warning and does not mutate file
+    await cmd.handler("power unknown", ctx);
+    expect(notifications.at(-1)?.level).toBe("warning");
     await cmd.handler("loud", ctx);
     expect(notifications.at(-1)?.level).toBe("warning");
   });
@@ -518,8 +554,18 @@ describe("typing micro-effects (pure state, hairline rendering & TeaPromptEditor
     const ctx = { cwd, ui: { notify: (msg: string, level = "info") => notes.push({ msg, level }) } } as unknown as ExtensionContext;
 
     registerEffectsCommand(pi, env);
-    expect(registered!.getArgumentCompletions?.("")?.map((c) => c.value)).toEqual(["on", "off", "status"]);
+    expect(registered!.getArgumentCompletions?.("")?.map((c) => c.value)).toEqual(["on", "off", "subtle", "power", "status"]);
     expect(registered!.getArgumentCompletions?.("o")?.map((c) => c.value)).toEqual(["on", "off"]);
+    expect(registered!.getArgumentCompletions?.("power ")?.map((c) => c.value)).toEqual([
+      "power jade",
+      "power fireworks",
+      "power flames",
+      "power magic",
+    ]);
+    expect(registered!.getArgumentCompletions?.("power f")?.map((c) => c.value)).toEqual([
+      "power fireworks",
+      "power flames",
+    ]);
     expect(registered!.getArgumentCompletions?.("on extra")).toBeNull();
 
     await registered!.handler("status", ctx);
@@ -527,7 +573,7 @@ describe("typing micro-effects (pure state, hairline rendering & TeaPromptEditor
 
     await registered!.handler("on", ctx);
     expect(notes.at(-1)?.msg).toContain("muted in this terminal due to NO_COLOR");
-    expect(emitted.at(-1)).toEqual({ enabled: false });
+    expect(emitted.at(-1)).toEqual({ mode: "off", preset: "jade", enabled: false });
 
     // Symlink tea.local.json must fail closed with error notification
     const target = join(teaHome, "real.json");
@@ -984,5 +1030,249 @@ describe("todo completion micro-effects (diff detection, widget, panel & lifecyc
     expect(widgets.has(TODO_WIDGET_KEY)).toBe(true);
     await commands.get("todo")!.handler("show", ctx);
     expect(widgets.has(TODO_WIDGET_KEY)).toBe(false);
+  });
+});
+
+describe("Power Mode Form B (particle sky, combo meter, OKLCH ink glow, mouse offset & todo fireworks)", () => {
+  const TRUECOLOR_THEME = {
+    fg(color: string, text: string): string {
+      const rgb = color === "accent" ? "99;214;182" : color === "warning" ? "244;190;106" : "224;233;235";
+      return `\x1b[38;2;${rgb}m${text}\x1b[0m`;
+    },
+    bold(text: string): string {
+      return `\x1b[1m${text}\x1b[0m`;
+    },
+    getFgAnsi(color: string): string {
+      if (color === "accent") return "\x1b[38;2;99;214;182m";
+      if (color === "text") return "\x1b[38;2;224;233;235m";
+      return "\x1b[38;2;88;106;118m";
+    },
+  };
+
+  it("simulates 2D particles, combo milestones, ink sparks, and staggered todo fireworks in PowerModeEngine", () => {
+    const engine = new PowerModeEngine(42);
+    expect(engine.getNextFrameDelayMs(1000)).toBeNull();
+
+    // 10 keystrokes hit the 10x NICE! milestone and populate particles & ink sparks
+    let t = 1000;
+    for (let i = 0; i < 10; i += 1) {
+      engine.spawnKeystroke({ cursorCol: 8 + i, nowMs: t, insertedGraphemes: 1 });
+      t += 60;
+    }
+    const combo = engine.getComboSnapshot(t);
+    expect(combo?.combo).toBe(10);
+    expect(combo?.milestone).toBe("NICE!");
+    expect(engine.sampleParticles(t).length).toBeGreaterThan(0);
+    expect(engine.getInkSparkAges(t).length).toBeGreaterThan(0);
+    expect(engine.getNextFrameDelayMs(t)).toBe(36);
+
+    // Backspace (insertedGraphemes=0) clears ink sparks
+    engine.spawnKeystroke({ cursorCol: 17, nowMs: t + 20, insertedGraphemes: 0 });
+    expect(engine.getInkSparkAges(t + 20)).toEqual([]);
+
+    // After ink glow + particles expire, combo timer still ticks cleanly then resets to null after timeout
+    const idleComboT = t + 800;
+    expect(engine.getInkSparkAges(idleComboT)).toEqual([]);
+    expect(engine.getNextFrameDelayMs(idleComboT)).toBe(100);
+    expect(engine.getComboSnapshot(t + 20 + POWER_COMBO_TIMEOUT_MS + 10)).toBeNull();
+    expect(engine.getNextFrameDelayMs(t + 20 + POWER_COMBO_TIMEOUT_MS + 10)).toBeNull();
+
+    // Todo complete launches multi-volley fireworks across width
+    const fireT = 20_000;
+    engine.spawnTodoBurst("todo_complete", 80, fireT);
+    expect(engine.getSweepProgress(fireT)).toBe(0);
+    expect(engine.sampleParticles(fireT + 300).length).toBeGreaterThan(0);
+    expect(engine.sampleParticles(fireT + 560).length).toBeGreaterThan(0);
+  });
+
+  it("renders width-bounded sky row, OKLCH ink glow preserving CJK + CURSOR_MARKER, across all presets", () => {
+    const engine = new PowerModeEngine(7);
+    let t = 5000;
+    for (let i = 0; i < 25; i += 1) {
+      engine.spawnKeystroke({ cursorCol: 10 + (i % 15), nowMs: t, insertedGraphemes: 1 });
+      t += 40;
+    }
+    const particles = engine.sampleParticles(t);
+    const combo = engine.getComboSnapshot(t);
+    expect(combo?.milestone).toBe("HOT!");
+
+    for (const preset of ["jade", "fireworks", "flames", "magic"] as const) {
+      for (const width of [20, 40, 60, 100]) {
+        const sky = renderPowerSkyRow({
+          width,
+          particles,
+          combo,
+          preset,
+          theme: TRUECOLOR_THEME,
+          truecolor: true,
+        });
+        expect(measureVisibleWidth(sky)).toBeLessThanOrEqual(width);
+        if (width >= 40) expect(stripAnsi(sky)).toContain("25×");
+      }
+    }
+
+    // Ink glow preserves exact plain text and CURSOR_MARKER on mixed ASCII + CJK text
+    const rawLine = `hello中文效果${CURSOR_MARKER}\x1b[7m \x1b[27m`;
+    const glowed = applyPowerInkGlowToLine({
+      line: rawLine,
+      inkAges: [0.6, 0.3, 0.05],
+      combo: 12,
+      preset: "jade",
+      theme: TRUECOLOR_THEME,
+      truecolor: true,
+      textColor: { kind: "rgb", r: 224, g: 233, b: 235 },
+    });
+    expect(glowed).toContain(CURSOR_MARKER);
+    expect(glowed).toContain("\x1b[38;2;");
+    expect(stripAnsi(glowed)).toBe(stripAnsi(rawLine));
+    expect(POWER_INK_GLOW_DURATION_MS).toBe(300);
+  });
+
+  it("renders Form B 4-row composer with inner sky, adjusts mouse y-coords, and fires Todo burst events live", async () => {
+    vi.useFakeTimers();
+    let nowMs = 30_000;
+    const tui = createStubTui();
+    let effectsState: { mode: "off" | "subtle" | "power"; preset: "jade" | "fireworks" | "flames" | "magic" } = {
+      mode: "power",
+      preset: "fireworks",
+    };
+    const editor = new TeaPromptEditor(
+      tui as unknown as ConstructorParameters<typeof TeaPromptEditor>[0],
+      {
+        borderColor: (s: string) => s,
+        selectList: {
+          selectedPrefix: (s: string) => s,
+          selectedText: (s: string) => s,
+          description: (s: string) => s,
+          scrollInfo: (s: string) => s,
+          noMatch: (s: string) => s,
+        },
+      } as unknown as ConstructorParameters<typeof TeaPromptEditor>[1],
+      {
+        matches: (d: string, a: string) => (a === "tui.input.submit" && d === "\r"),
+        getKeys: (a: string) => (a === "tui.input.submit" ? ["enter"] : []),
+      } as unknown as ConstructorParameters<typeof TeaPromptEditor>[2],
+      () => TRUECOLOR_THEME,
+      undefined,
+      undefined,
+      { now: () => nowMs, getEffectsState: () => effectsState },
+    );
+    editor.focused = true;
+
+    // Idle Form B renders 4 lines: [topBorder, skyRow, promptLine, bottomBorder]
+    const idle = editor.render(60);
+    expect(idle.length).toBe(4);
+    expect(stripAnsi(idle[0]!)).toBe(` ╶${"─".repeat(56)}╴ `);
+    expect(idle[1]).toBe("");
+    expect(stripAnsi(idle[2]!)).toContain(">");
+    expect(stripAnsi(idle[3]!)).toBe(` ╶${"─".repeat(56)}╴ `);
+
+    // Typing spawns particles + combo badge inside skyRow (index 1) and ink glow on promptLine (index 2)
+    for (const ch of "hello") {
+      nowMs += 30;
+      editor.handleInput(ch);
+    }
+    const active = editor.render(60);
+    expect(active.length).toBe(4);
+    expect(stripAnsi(active[1]!)).toContain("5×");
+    expect(measureVisibleWidth(active[1]!)).toBeLessThanOrEqual(60);
+    expect(active[2]).toContain("\x1b[38;2;");
+    expect(stripAnsi(active[2]!)).toContain("hello");
+
+    // Clicking the sky row (y=1) handles left-click focus ONLY; wheel/move/right-click pass through as undefined
+    const skyClick = editor.handleMouse({
+      type: "click", button: "left", x: 10, y: 1, screenX: 10, screenY: 1,
+      width: 60, height: 4, shift: false, alt: false, ctrl: false,
+    });
+    expect(skyClick).toEqual({ handled: true, focus: true });
+    expect(editor.handleMouse({
+      type: "wheel", button: "none", x: 10, y: 1, screenX: 10, screenY: 1, wheelDelta: -3,
+      width: 60, height: 4, shift: false, alt: false, ctrl: false,
+    })).toBeUndefined();
+    expect(editor.handleMouse({
+      type: "move", button: "none", x: 10, y: 1, screenX: 10, screenY: 1,
+      width: 60, height: 4, shift: false, alt: false, ctrl: false,
+    })).toBeUndefined();
+    expect(editor.handleMouse({
+      type: "click", button: "right", x: 10, y: 1, screenX: 10, screenY: 1,
+      width: 60, height: 4, shift: false, alt: false, ctrl: false,
+    })).toBeUndefined();
+    editor.handleMouse({
+      type: "click", button: "left", x: 5, y: 2, screenX: 5, screenY: 2,
+      width: 60, height: 4, shift: false, alt: false, ctrl: false,
+    });
+
+    // Light theme (tea-light white bg, dark text #292f31) uses high-contrast dark-saturated ink glow, never near-white
+    const lightTheme = {
+      appearance: "light",
+      fg(color: string, text: string): string {
+        const rgb = color === "accent" ? "0;110;93" : "41;47;49";
+        return `\x1b[38;2;${rgb}m${text}\x1b[0m`;
+      },
+      bold(text: string): string { return `\x1b[1m${text}\x1b[0m`; },
+      getFgAnsi(color: string): string {
+        if (color === "accent") return "\x1b[38;2;0;110;93m";
+        if (color === "text") return "\x1b[38;2;41;47;49m";
+        return "\x1b[38;2;140;155;162m";
+      },
+    };
+    const lightGlow = applyPowerInkGlowToLine({
+      line: `abc${CURSOR_MARKER}\x1b[7m \x1b[27m`,
+      inkAges: [0.05],
+      combo: 45,
+      preset: "fireworks",
+      theme: lightTheme,
+      truecolor: true,
+      isLight: true,
+      textColor: { kind: "rgb", r: 41, g: 47, b: 49 },
+    });
+    const lightRgb = /\x1b\[38;2;(\d+);(\d+);(\d+)m/.exec(lightGlow);
+    expect(lightRgb).not.toBeNull();
+    // Ensure light-theme hot color is NOT washed-out near-white (average RGB < 200)
+    expect((Number(lightRgb![1]) + Number(lightRgb![2]) + Number(lightRgb![3])) / 3).toBeLessThan(200);
+
+    // Switching back to subtle immediately returns to 3-row compact composer
+    effectsState = { mode: "subtle", preset: "jade" };
+    editor.disposeEffects();
+    expect(editor.render(60).length).toBe(3);
+
+    // Re-enabling power mode and triggering Todo fireworks burst populates sky row
+    effectsState = { mode: "power", preset: "jade" };
+    nowMs += 500;
+    editor.triggerPowerBurst("todo_complete");
+    nowMs += 60;
+    const fireworks = editor.render(60);
+    expect(fireworks.length).toBe(4);
+    expect(stripAnsi(fireworks[1]!).trim().length).toBeGreaterThan(0);
+
+    // Verify Todo extension emits TUI_POWER_BURST_EVENT on completion
+    const teaHome = makeTempDir("tea-power-todo-home-");
+    const cwd = makeTempDir("tea-power-todo-cwd-");
+    const env: NodeJS.ProcessEnv = { ...process.env, TEA_HOME: teaHome, TERM: "xterm-256color" };
+    delete env.NO_COLOR;
+    const bursts: unknown[] = [];
+    const handlers = new Map<string, Array<(e: unknown, c: ExtensionContext) => unknown>>();
+    const entries: Array<{ type: string; customType?: string; data?: unknown }> = [];
+    let todoTool: { execute: (id: string, p: Record<string, unknown>, s: AbortSignal | undefined, u: unknown, c: ExtensionContext) => Promise<unknown> } | null = null;
+    const pi = {
+      on: (ev: string, fn: (e: unknown, c: ExtensionContext) => unknown) => handlers.set(ev, [...(handlers.get(ev) ?? []), fn]),
+      registerTool: (def: typeof todoTool & { name: string }) => { if (def.name === "todo_write") todoTool = def; },
+      registerCommand() {},
+      appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
+      events: {
+        on: () => () => {},
+        emit: (ch: string, payload: unknown) => { if (ch === TUI_POWER_BURST_EVENT) bursts.push(payload); },
+      },
+    } as unknown as ExtensionAPI;
+    const ctx = {
+      cwd, hasUI: true, mode: "tui",
+      sessionManager: { getBranch: () => entries, getEntries: () => entries, buildContextEntries: () => entries },
+      ui: { notify() {}, setWidget() {} },
+    } as unknown as ExtensionContext;
+    registerTodoExtension(pi, env, () => nowMs);
+    for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
+    await todoTool!.execute("c1", { tasks: [{ id: "p1", title: "Ship power mode", status: "in_progress" }] }, undefined, undefined, ctx);
+    await todoTool!.execute("c2", { tasks: [{ id: "p1", title: "Ship power mode", status: "done" }] }, undefined, undefined, ctx);
+    expect(bursts).toEqual([{ kind: "todo_complete", count: 1 }]);
   });
 });

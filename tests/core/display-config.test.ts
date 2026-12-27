@@ -7,6 +7,7 @@ import {
   isTerminalColorDisabled,
   isTuiEffectsAllowed,
   persistDisplayConfig,
+  resolveEffectiveEffectsState,
 } from "../../src/core/config/display-config.js";
 
 const dirs: string[] = [];
@@ -167,6 +168,29 @@ describe("display config layering, Pi sync, sanitization, and atomic persistence
     expect(persisted).toMatchObject({ ok: true });
     expect(JSON.parse(readFileSync(localPath, "utf8"))).toEqual({
       display: { tools: "compact", effects: false },
+    });
+
+    // Power mode & preset layering, resolution, and atomic persistence
+    const powerPersist = await persistDisplayConfig(localPath, "local", {
+      effects: "power",
+      effectsPreset: "fireworks",
+    });
+    expect(powerPersist).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(localPath, "utf8"))).toEqual({
+      display: { tools: "compact", effects: "power", effectsPreset: "fireworks" },
+    });
+    const resolvedPower = resolveEffectiveConfig(teaHome, repo, env).effective.display;
+    expect(resolvedPower.effects).toBe("power");
+    expect(resolvedPower.effectsPreset).toBe("fireworks");
+    expect(resolveEffectiveEffectsState(resolvedPower, { TERM: "xterm-256color" })).toEqual({
+      mode: "power",
+      preset: "fireworks",
+      enabled: true,
+    });
+    expect(resolveEffectiveEffectsState(resolvedPower, { NO_COLOR: "1" })).toEqual({
+      mode: "off",
+      preset: "fireworks",
+      enabled: false,
     });
   });
 });

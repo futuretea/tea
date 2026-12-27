@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
+import { TUI_POWER_BURST_EVENT } from "../../../core/config/display-config.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import type { FooterThemeAdapter } from "../../../core/tui/tui-primitives.js";
 import {
@@ -149,6 +150,16 @@ function executeTodoWrite(
     runtime.activeEffect = completionEffect;
     syncTodoWidget(runtime, ctx, next, onActivate);
     if (completionEffect) scheduleTodoEffectTick(runtime, ctx, onActivate);
+  }
+  if (completionEffect) {
+    try {
+      pi.events?.emit?.(TUI_POWER_BURST_EVENT, {
+        kind: completionEffect.kind === "all_done" ? "todo_complete" : "todo_item",
+        count: completionEffect.completedCount,
+      });
+    } catch (err) {
+      void err;
+    }
   }
 
   return {

@@ -1,14 +1,11 @@
 import { CustomEditor, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, matchesKey } from "@earendil-works/pi-tui";
+import { DEFAULT_EFFECTS_PRESET } from "../core/config/display-config.js";
 import { measureVisibleWidth } from "../core/tui/tui-primitives.js";
 import {
   PasteBurstDetector,
   type TypingEffectSnapshot,
-  TypingEffectTracker,
-  computeComposerCursorBorderColumn,
-  extractCursorMarkerBorderColumn,
   normalizeCapsLockedCtrl,
-  renderAnimatedTopBorderHairline,
   resolveTypingPromptStyle,
 } from "../core/tui/terminal-ux.js";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
@@ -21,6 +18,9 @@ import {
   type PromptSuggestionPrefixMatch,
   formatInlineGhostLine,
 } from "./tui/prompt-suggestion-controller.js";
+import { ComposerEffectsHost, type PromptEffectsState } from "./tui/terminal-ux/composer-effects-host.js";
+
+export type { PromptEffectsState };
 
 const MIN_GUTTER_RENDER_WIDTH = 8;
 const MIN_BORDER_INSET_WIDTH = 6;
@@ -31,6 +31,7 @@ export interface PromptUiTheme {
   fg(color: string, text: string): string;
   bg?(color: string, text: string): string;
   bold(text: string): string;
+  getFgAnsi?(color: string): string;
 }
 
 function formatHairlineEndcaps(text: string, innerWidth: number, callIndex: number): string {
@@ -58,10 +59,9 @@ export class TeaPromptEditor extends CustomEditor {
   private readonly onModelCommand?: (query?: string) => boolean;
   private readonly editorKeybindings: CustomEditorConstructorArgs[2];
   private readonly pasteBurst: PasteBurstDetector;
-  private readonly typingEffects = new TypingEffectTracker();
-  private readonly isEffectsEnabled: () => boolean;
-  private effectTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly effectsHost: ComposerEffectsHost;
   private lastRenderWidth = 0;
+  private lastRenderedPowerSky = false;
   private inBracketedPaste = false;
   private lastEmptyEscAt = 0;
   private lastEmptyTabAt: number | null = null;
@@ -70,6 +70,8 @@ export class TeaPromptEditor extends CustomEditor {
   private lastHiddenTop = 0;
   private lastTopBorderPlain = "";
   private lastTopBorderInset = 0;
+  private lastBottomBorderPlain = "";
+  private lastBottomBorderInset = 0;
   private lastBottomBorder = "";
   private renderChrome: ReturnType<typeof resolveComposerChrome> | null = null;
   private renderTypingEffect: TypingEffectSnapshot | null = null;
@@ -86,6 +88,7 @@ export class TeaPromptEditor extends CustomEditor {
       now?: () => number;
       onModelCommand?: (query?: string) => boolean;
       isEffectsEnabled?: () => boolean;
+      getEffectsState?: () => PromptEffectsState;
     },
   ) {
     super(tui, editorTheme, keybindings, { embedWorkingStatus: false });
@@ -97,7 +100,14 @@ export class TeaPromptEditor extends CustomEditor {
     this.now = options?.now ?? Date.now;
     this.pasteBurst = new PasteBurstDetector(this.now);
     this.onModelCommand = options?.onModelCommand;
-    this.isEffectsEnabled = options?.isEffectsEnabled ?? (() => false);
+    this.effectsHost = new ComposerEffectsHost({
+      getEffectsState: options?.getEffectsState ?? (() => ({
+        mode: options?.isEffectsEnabled?.() ? "subtle" : "off",
+        preset: DEFAULT_EFFECTS_PRESET,
+      })),
+      now: this.now,
+      requestRender: () => this.tui.requestRender(),
+    });
     if (this.onModelCommand) installModelCommandInterceptor(this, this.onModelCommand);
   }
 
@@ -109,54 +119,40 @@ export class TeaPromptEditor extends CustomEditor {
   }
 
   disposeEffects(): void {
-    if (this.effectTimer !== null) {
-      clearTimeout(this.effectTimer);
-      this.effectTimer = null;
-    }
-    this.typingEffects.reset();
+    this.effectsHost.dispose();
+  }
+
+  triggerPowerBurst(kind: "todo_item" | "todo_complete"): void {
+    this.effectsHost.triggerPowerBurst(kind, this.lastRenderWidth);
   }
 
   requestRender(): void {
     this.tui.requestRender();
   }
 
-  private scheduleEffectFrame(): void {
-    if (this.effectTimer !== null) {
-      clearTimeout(this.effectTimer);
-      this.effectTimer = null;
-    }
-    if (!this.isEffectsEnabled()) { this.typingEffects.reset(); return; }
-    const delay = this.typingEffects.getNextFrameDelayMs(this.now());
-    if (delay === null) return;
-    this.effectTimer = setTimeout(() => {
-      this.effectTimer = null;
-      if (!this.isEffectsEnabled()) this.typingEffects.reset();
-      this.tui.requestRender();
-      if (this.isEffectsEnabled()) this.scheduleEffectFrame();
-    }, delay);
-    this.effectTimer.unref?.();
+  private isSubmitInputKey(data: string): boolean {
+    return data === "\r" || matchesKey(data, "enter") || this.matchesEditorAction(data, "tui.input.submit");
   }
 
   private observeTypingEffect(
     data: string, beforeText: string, afterText: string, insidePaste: boolean,
   ): void {
-    if (!this.isEffectsEnabled() || !this.focused || insidePaste) return;
-    const isSubmitKey = data === "\r" || matchesKey(data, "enter") || this.matchesEditorAction(data, "tui.input.submit");
-    if (!this.isShowingAutocomplete() && beforeText.trim().length > 0 && afterText.length === 0 && isSubmitKey) {
-      this.typingEffects.triggerSubmitSweep(this.now());
-      this.scheduleEffectFrame();
+    if (!this.focused || insidePaste) return;
+    if (!this.isShowingAutocomplete() && beforeText.trim().length > 0 && afterText.length === 0 && this.isSubmitInputKey(data)) {
+      this.effectsHost.observeSubmit(this.lastRenderWidth);
       return;
     }
     if (afterText === beforeText || this.pasteBurst.isBurstActive()) return;
     const { line, col } = this.getCursor();
-    const lineBeforeCursor = (this.getLines()[line] ?? "").slice(0, col);
-    const gutterWidth = this.lastRenderWidth > 0 ? this.resolveGutterWidth(this.lastRenderWidth) : 3;
-    this.typingEffects.triggerKeystroke(computeComposerCursorBorderColumn({
-      visualCol: measureVisibleWidth(lineBeforeCursor),
-      renderWidth: this.lastRenderWidth, gutterWidth, paddingX: this.getPaddingX(),
-      minBorderInsetWidth: MIN_BORDER_INSET_WIDTH, lineBeforeCursor,
-    }), this.now());
-    this.scheduleEffectFrame();
+    this.effectsHost.observeKeystroke({
+      beforeText,
+      afterText,
+      lineBeforeCursor: (this.getLines()[line] ?? "").slice(0, col),
+      renderWidth: this.lastRenderWidth,
+      gutterWidth: this.lastRenderWidth > 0 ? this.resolveGutterWidth(this.lastRenderWidth) : 3,
+      paddingX: this.getPaddingX(),
+      minBorderInsetWidth: MIN_BORDER_INSET_WIDTH,
+    });
   }
 
   private resolveCurrentChrome() {
@@ -186,7 +182,7 @@ export class TeaPromptEditor extends CustomEditor {
     width: number,
     color: ReturnType<typeof resolveComposerChrome>["borderColor"],
     renderInner: (innerWidth: number) => string,
-    captureTopBorder = false,
+    captureRole: "top" | "bottom" | null = null,
   ): string {
     const targetWidth = this.outerWidth > 0 ? this.outerWidth : width;
     const inset = targetWidth >= MIN_BORDER_INSET_WIDTH ? 1 : 0;
@@ -196,10 +192,8 @@ export class TeaPromptEditor extends CustomEditor {
     let callIndex = 0;
     this.borderColor = (text: string) => {
       const styledText = inset > 0 ? formatHairlineEndcaps(text, innerWidth, callIndex) : text;
-      if (captureTopBorder && callIndex === 0) {
-        this.lastTopBorderPlain = styledText;
-        this.lastTopBorderInset = inset;
-      }
+      if (callIndex === 0 && captureRole === "top") { this.lastTopBorderPlain = styledText; this.lastTopBorderInset = inset; }
+      if (callIndex === 0 && captureRole === "bottom") { this.lastBottomBorderPlain = styledText; this.lastBottomBorderInset = inset; }
       callIndex += 1;
       return uiTheme ? uiTheme.fg(color, styledText) : prev(styledText);
     };
@@ -211,25 +205,17 @@ export class TeaPromptEditor extends CustomEditor {
     }
   }
 
-  private applyAnimatedTopBorder(lines: string[], bottomIdx: number, gutterWidth: number): void {
-    const effect = this.renderTypingEffect;
-    const uiTheme = this.getUiTheme();
-    if (!effect || !uiTheme || !this.lastTopBorderPlain || lines.length === 0) return;
-    const liveCol = effect.kind === "pulse" ? extractCursorMarkerBorderColumn(lines, bottomIdx, gutterWidth, this.lastTopBorderInset) : undefined;
-    const snapshot: TypingEffectSnapshot = effect.kind === "pulse" && liveCol !== undefined ? { ...effect, cursorCol: liveCol } : effect;
-    const styled = renderAnimatedTopBorderHairline({ plainBorder: this.lastTopBorderPlain, baseColor: this.resolveCurrentChrome().borderColor, snapshot, theme: uiTheme });
-    lines[0] = this.lastTopBorderInset > 0 ? ` ${styled} ` : styled;
-  }
-
   protected override renderTopBorder(width: number, hiddenLineCount: number): string {
     this.lastHiddenTop = hiddenLineCount;
     this.lastTopBorderPlain = "";
     this.lastTopBorderInset = 0;
-    return this.renderInsetBorder(width, this.resolveCurrentChrome().borderColor, (innerWidth) => super.renderTopBorder(innerWidth, hiddenLineCount), true);
+    return this.renderInsetBorder(width, this.resolveCurrentChrome().borderColor, (innerWidth) => super.renderTopBorder(innerWidth, hiddenLineCount), "top");
   }
 
   protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
-    const rendered = this.renderInsetBorder(width, "borderMuted", (innerWidth) => super.renderBottomBorder(innerWidth, hiddenLineCount));
+    this.lastBottomBorderPlain = "";
+    this.lastBottomBorderInset = 0;
+    const rendered = this.renderInsetBorder(width, "borderMuted", (innerWidth) => super.renderBottomBorder(innerWidth, hiddenLineCount), "bottom");
     this.lastBottomBorder = rendered;
     return rendered;
   }
@@ -466,17 +452,30 @@ export class TeaPromptEditor extends CustomEditor {
     return undefined;
   }
 
+  private renderDecoratedLines(
+    lines: string[], bottomIdx: number, width: number, gutterWidth: number, hasGhostOverlay: boolean, nowMs: number,
+  ) {
+    return this.effectsHost.decorateRender({
+      lines, bottomIdx, width, gutterWidth, topBorderPlain: this.lastTopBorderPlain, topBorderInset: this.lastTopBorderInset,
+      bottomBorderPlain: this.lastBottomBorderPlain, bottomBorderInset: this.lastBottomBorderInset,
+      baseBorderColor: this.resolveCurrentChrome().borderColor, hasGhostOverlay, nowMs,
+      theme: this.getUiTheme(), subtleSnapshot: this.renderTypingEffect,
+    });
+  }
+
   override render(width: number): string[] {
     this.lastRenderWidth = width;
+    const nowMs = this.now();
     this.renderChrome = resolveComposerChrome(classifyComposerIntent(typeof this.getText === "function" ? this.getText() : ""));
-    this.renderTypingEffect = this.isEffectsEnabled() && this.focused ? this.typingEffects.getSnapshot(this.now()) : null;
+    this.renderTypingEffect = this.effectsHost.resolvePromptSnapshot(this.focused, nowMs);
     try {
       const gutterWidth = this.resolveGutterWidth(width);
       if (gutterWidth === 0) {
         this.outerWidth = 0;
-        const lines = super.render(width);
-        this.applyAnimatedTopBorder(lines, lines.length - 1, 0);
-        const overlay = this.resolveInlineGhostOverlay(lines.length, width);
+        this.lastRenderedPowerSky = false;
+        const baseLines = super.render(width);
+        const overlay = this.resolveInlineGhostOverlay(baseLines.length, width);
+        const { lines } = this.renderDecoratedLines(baseLines, baseLines.length - 1, width, 0, Boolean(overlay), nowMs);
         if (overlay && lines.length >= 2) {
           lines[1] = formatInlineGhostLine({ ...overlay, innerWidth: width, paddingX: this.getPaddingX(), focused: this.focused, theme: this.getUiTheme() });
         }
@@ -486,20 +485,22 @@ export class TeaPromptEditor extends CustomEditor {
       this.lastHiddenTop = 0;
       this.lastBottomBorder = "";
       const innerWidth = width - gutterWidth;
-      const lines = super.render(innerWidth);
+      const baseLines = super.render(innerWidth);
       this.outerWidth = 0;
-      const bottomIdx = this.isShowingAutocomplete() && this.lastBottomBorder ? lines.lastIndexOf(this.lastBottomBorder) : lines.length - 1;
-      this.applyAnimatedTopBorder(lines, bottomIdx, gutterWidth);
+      const bottomIdx = this.isShowingAutocomplete() && this.lastBottomBorder ? baseLines.lastIndexOf(this.lastBottomBorder) : baseLines.length - 1;
+      const overlay = this.resolveInlineGhostOverlay(baseLines.length, innerWidth);
+      const { lines, skyRow } = this.renderDecoratedLines(baseLines, bottomIdx, width, gutterWidth, Boolean(overlay), nowMs);
+      this.lastRenderedPowerSky = skyRow !== null;
       const promptPrefix = this.buildPromptPrefix(gutterWidth);
       const blankPrefix = " ".repeat(gutterWidth);
-      const overlay = this.resolveInlineGhostOverlay(lines.length, innerWidth);
-      return lines.map((line, idx) => {
+      const mapped = lines.map((line, idx) => {
         if (idx === 0 || idx === bottomIdx) return line;
         if (idx === 1 && this.lastHiddenTop === 0) {
           return `${promptPrefix}${overlay ? formatInlineGhostLine({ ...overlay, innerWidth, paddingX: this.getPaddingX(), focused: this.focused, theme: this.getUiTheme() }) : line}`;
         }
         return `${blankPrefix}${line}`;
       });
+      return skyRow !== null ? [mapped[0]!, skyRow, ...mapped.slice(1)] : mapped;
     } finally {
       this.renderChrome = null;
       this.renderTypingEffect = null;
@@ -508,10 +509,15 @@ export class TeaPromptEditor extends CustomEditor {
 
   override handleMouse(event: MouseEventArg): MouseEventResult {
     const beforeText = this.getText();
-    const gutterWidth = this.resolveGutterWidth(event.width);
+    const hasSky = this.lastRenderedPowerSky && this.effectsHost.hasPowerSkyRow(event.width);
+    if (hasSky && event.y === 1) {
+      return event.type === "click" && event.button === "left" ? { handled: true, focus: true } : undefined;
+    }
+    const adjusted = hasSky && event.y >= 2 ? { ...event, y: event.y - 1 } : event;
+    const gutterWidth = this.resolveGutterWidth(adjusted.width);
     const res = gutterWidth === 0
-      ? super.handleMouse(event)
-      : super.handleMouse({ ...event, x: Math.max(0, event.x - gutterWidth), width: Math.max(1, event.width - gutterWidth) });
+      ? super.handleMouse(adjusted)
+      : super.handleMouse({ ...adjusted, x: Math.max(0, adjusted.x - gutterWidth), width: Math.max(1, adjusted.width - gutterWidth) });
     const afterText = this.getText();
     if (afterText !== beforeText) this.onDraftChange?.(afterText);
     return res;
@@ -527,14 +533,14 @@ interface UiWithEditor {
 export function installPromptEditor(
   ctx: ExtensionContext, hints: ComposerHintController, suggestions: PromptSuggestionController,
   isIdle: () => boolean, onEditorCreated: (editor: TeaPromptEditor) => void, onModelCommand?: (query?: string) => boolean,
-  isEffectsEnabled?: () => boolean,
+  getEffectsState?: () => PromptEffectsState,
 ): boolean {
   if (!isInteractiveTuiMode(ctx)) return false;
   const ui = ctx.ui as unknown as UiWithEditor;
   if (typeof ui.setEditorComponent !== "function") return false;
   if (typeof ui.getEditorComponent === "function" && ui.getEditorComponent() !== undefined) return false;
   ui.setEditorComponent((tui, editorTheme, keybindings) => {
-    const editor = new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text) => { hints.onDraftChange(text); suggestions.onDraftChange(text); }, suggestions, { isIdle, onModelCommand, isEffectsEnabled });
+    const editor = new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text) => { hints.onDraftChange(text); suggestions.onDraftChange(text); }, suggestions, { isIdle, onModelCommand, getEffectsState });
     onEditorCreated(editor);
     return editor;
   });

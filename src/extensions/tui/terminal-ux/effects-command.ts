@@ -1,21 +1,35 @@
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { DisplayConfig, EffectsDisplayMode, EffectsPreset } from "../../../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
 import {
+  DEFAULT_EFFECTS_MODE,
+  DEFAULT_EFFECTS_PRESET,
   TUI_EFFECTS_CHANGED_EVENT,
   isTerminalColorDisabled,
-  isTuiEffectsAllowed,
+  normalizeEffectsDisplayMode,
+  normalizeEffectsPreset,
   persistDisplayConfig,
+  resolveEffectiveEffectsState,
 } from "../../../core/config/display-config.js";
 import { resolveLocalConfigPath, resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 
-const EFFECTS_USAGE = "Usage: /effects [on | off | status]";
+const EFFECTS_USAGE = "Usage: /effects [on | off | subtle | power [jade|fireworks|flames|magic] | status]";
 
 const EFFECTS_COMPLETIONS = [
-  { value: "on", label: "on", description: "Enable subtle TUI typing and todo micro-effects (saved to tea.local.json)" },
+  { value: "on", label: "on", description: "Enable subtle TUI micro-effects (saved to tea.local.json)" },
   { value: "off", label: "off", description: "Disable TUI micro-effects (saved to tea.local.json)" },
-  { value: "status", label: "status", description: "Show current TUI micro-effects setting and environment status" },
+  { value: "subtle", label: "subtle", description: "Compact 3-row composer pulse & todo completion highlights" },
+  { value: "power", label: "power", description: "Power Mode: inner particle sky, OKLCH ink glow & combo meter" },
+  { value: "status", label: "status", description: "Show current TUI micro-effects mode, preset, and terminal status" },
+] as const;
+
+const POWER_PRESET_COMPLETIONS = [
+  { value: "power jade", label: "jade", description: "Native Tea jade sparks escalating to cyan/amber" },
+  { value: "power fireworks", label: "fireworks", description: "Classic multi-hue fireworks burst" },
+  { value: "power flames", label: "flames", description: "White-hot gold, tangerine & ember flames" },
+  { value: "power magic", label: "magic", description: "Cyan-to-violet starlight magic sparks" },
 ] as const;
 
 function describeMuteReason(env: NodeJS.ProcessEnv): string {
@@ -23,91 +37,139 @@ function describeMuteReason(env: NodeJS.ProcessEnv): string {
 }
 
 export function formatEffectsStatusMessage(
-  configured: boolean | undefined,
+  configured: boolean | EffectsDisplayMode | undefined,
   env: NodeJS.ProcessEnv,
+  configuredPreset?: EffectsPreset,
 ): string {
-  const enabledByConfig = configured ?? true;
-  if (!enabledByConfig) {
-    return "TUI micro-effects: off (display.effects = false; run /effects on to enable).";
+  const mode = normalizeEffectsDisplayMode(configured) ?? DEFAULT_EFFECTS_MODE;
+  const preset = normalizeEffectsPreset(configuredPreset) ?? DEFAULT_EFFECTS_PRESET;
+  if (mode === "off") {
+    return "TUI micro-effects: off (display.effects = false; run /effects on or /effects power to enable).";
   }
   if (isTerminalColorDisabled(env)) {
-    return `TUI micro-effects: configured on, muted in this terminal (${describeMuteReason(env)}).`;
+    return `TUI micro-effects: configured ${mode} (preset: ${preset}), muted in this terminal (${describeMuteReason(env)}).`;
   }
-  return "TUI micro-effects: on (subtle typing pulse & todo completion; run /effects off to disable).";
+  if (mode === "power") {
+    return `TUI micro-effects: power (preset: ${preset}; /effects power <jade|fireworks|flames|magic>, /effects subtle, or /effects off).`;
+  }
+  return `TUI micro-effects: on (subtle typing pulse & todo completion; /effects power for Power Mode or /effects off).`;
 }
 
-function emitEffectsChanged(pi: ExtensionAPI, enabled: boolean): void {
+function emitEffectsChanged(
+  pi: ExtensionAPI,
+  payload: { readonly mode: EffectsDisplayMode; readonly preset: EffectsPreset; readonly enabled: boolean },
+): void {
   try {
-    pi.events?.emit?.(TUI_EFFECTS_CHANGED_EVENT, { enabled });
+    pi.events?.emit?.(TUI_EFFECTS_CHANGED_EVENT, payload);
   } catch (err) {
     void err;
   }
 }
 
-async function applyEffectsToggle(
-  pi: ExtensionAPI,
-  env: NodeJS.ProcessEnv,
-  teaHome: string,
-  enabled: boolean,
-  ctx: ExtensionContext,
-): Promise<void> {
-  const saved = await persistDisplayConfig(resolveLocalConfigPath(teaHome), "local", { effects: enabled });
+async function applyEffectsUpdate(params: {
+  readonly pi: ExtensionAPI;
+  readonly env: NodeJS.ProcessEnv;
+  readonly teaHome: string;
+  readonly storedEffects: boolean | EffectsDisplayMode;
+  readonly preset?: EffectsPreset;
+  readonly currentDisplay: Pick<DisplayConfig, "effects" | "effectsPreset">;
+  readonly ctx: ExtensionContext;
+}): Promise<void> {
+  const { pi, env, teaHome, storedEffects, preset, currentDisplay, ctx } = params;
+  const saved = await persistDisplayConfig(resolveLocalConfigPath(teaHome), "local", {
+    effects: storedEffects,
+    ...(preset ? { effectsPreset: preset } : {}),
+  });
   if (!saved.ok) {
     ctx.ui?.notify?.(`Failed to save display.effects: ${sanitizeTerminalInlineText(saved.error)}`, "error");
     return;
   }
-  emitEffectsChanged(pi, isTuiEffectsAllowed(enabled, env));
+  const effective = resolveEffectiveEffectsState(
+    { effects: storedEffects, effectsPreset: preset ?? currentDisplay.effectsPreset },
+    env,
+  );
+  emitEffectsChanged(pi, effective);
   const fileLabel = basename(saved.configPath);
-  if (enabled && isTerminalColorDisabled(env)) {
-    ctx.ui?.notify?.(`Saved display.effects = true to ${fileLabel} (muted in this terminal due to ${describeMuteReason(env)}).`, "info");
+  const targetMode = normalizeEffectsDisplayMode(storedEffects) ?? DEFAULT_EFFECTS_MODE;
+  if (targetMode !== "off" && isTerminalColorDisabled(env)) {
+    ctx.ui?.notify?.(`Saved display.effects = ${JSON.stringify(storedEffects)} to ${fileLabel} (muted in this terminal due to ${describeMuteReason(env)}).`, "info");
+    return;
+  }
+  if (targetMode === "power") {
+    ctx.ui?.notify?.(`TUI Power Mode enabled (preset: ${effective.preset}; saved to ${fileLabel}).`, "info");
     return;
   }
   ctx.ui?.notify?.(
-    enabled
-      ? `TUI micro-effects enabled (saved to ${fileLabel}).`
-      : `TUI micro-effects disabled (saved to ${fileLabel}).`,
+    targetMode === "off"
+      ? `TUI micro-effects disabled (saved to ${fileLabel}).`
+      : `TUI micro-effects enabled (${targetMode}; saved to ${fileLabel}).`,
     "info",
   );
 }
 
-async function handleEffectsCommand(
-  pi: ExtensionAPI,
-  env: NodeJS.ProcessEnv,
-  args: string,
-  ctx: ExtensionContext,
-): Promise<void> {
-  const tokens = args.trim() ? args.trim().split(/\s+/) : [];
+function parseEffectsCommandArgs(tokens: readonly string[]):
+  | { readonly kind: "status" }
+  | { readonly kind: "set"; readonly storedEffects: boolean | EffectsDisplayMode; readonly preset?: EffectsPreset }
+  | { readonly kind: "invalid" } {
   const action = (tokens[0] ?? "").toLowerCase();
-  const teaHome = resolveTeaHome(env);
-
-  if (tokens.length > 1) {
-    ctx.ui?.notify?.(EFFECTS_USAGE, "warning");
-    return;
-  }
   if (!action || action === "status") {
-    const configured = resolveEffectiveConfigCached(teaHome, ctx.cwd || process.cwd(), env).effective.display.effects;
-    ctx.ui?.notify?.(formatEffectsStatusMessage(configured, env), "info");
-    return;
+    return tokens.length <= 1 ? { kind: "status" } : { kind: "invalid" };
   }
-  if (action !== "on" && action !== "off") {
-    ctx.ui?.notify?.(EFFECTS_USAGE, "warning");
-    return;
+  if (action === "power") {
+    if (tokens.length === 1) return { kind: "set", storedEffects: "power" };
+    if (tokens.length === 2) {
+      const preset = normalizeEffectsPreset(tokens[1]);
+      return preset ? { kind: "set", storedEffects: "power", preset } : { kind: "invalid" };
+    }
+    return { kind: "invalid" };
   }
-  await applyEffectsToggle(pi, env, teaHome, action === "on", ctx);
+  if (tokens.length > 1) return { kind: "invalid" };
+  if (action === "on") return { kind: "set", storedEffects: true };
+  if (action === "off") return { kind: "set", storedEffects: false };
+  if (action === "subtle") return { kind: "set", storedEffects: "subtle" };
+  return { kind: "invalid" };
+}
+
+function getEffectsArgumentCompletions(prefix: string) {
+  const trimmedStart = prefix.trimStart().toLowerCase();
+  if (trimmedStart.startsWith("power ")) {
+    const rest = trimmedStart.slice("power ".length);
+    if (rest.includes(" ")) return null;
+    const matched = POWER_PRESET_COMPLETIONS.filter((item) => item.label.startsWith(rest));
+    return matched.length > 0 ? [...matched] : null;
+  }
+  if (prefix.includes(" ")) return null;
+  const matched = EFFECTS_COMPLETIONS.filter((item) => item.value.startsWith(trimmedStart));
+  return matched.length > 0 ? [...matched] : null;
 }
 
 export function registerEffectsCommand(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   if (typeof pi.registerCommand !== "function") return;
   pi.registerCommand("effects", {
-    description: "Toggle subtle TUI typing and todo micro-effects: /effects [on | off | status]",
-    getArgumentCompletions(prefix: string) {
-      if (prefix.includes(" ")) return null;
-      const needle = prefix.trim().toLowerCase();
-      const matched = EFFECTS_COMPLETIONS.filter((item) => item.value.startsWith(needle));
-      return matched.length > 0 ? [...matched] : null;
-    },
+    description: "Toggle TUI micro-effects or Power Mode: /effects [on | off | subtle | power [preset] | status]",
+    getArgumentCompletions: getEffectsArgumentCompletions,
     async handler(args: string, ctx: ExtensionContext) {
-      await handleEffectsCommand(pi, env, args, ctx);
+      const tokens = args.trim() ? args.trim().split(/\s+/) : [];
+      const parsed = parseEffectsCommandArgs(tokens);
+      if (parsed.kind === "invalid") {
+        ctx.ui?.notify?.(EFFECTS_USAGE, "warning");
+        return;
+      }
+      const teaHome = resolveTeaHome(env);
+      const display = resolveEffectiveConfigCached(teaHome, ctx.cwd || process.cwd(), env).effective.display;
+      if (parsed.kind === "status") {
+        ctx.ui?.notify?.(formatEffectsStatusMessage(display.effects, env, display.effectsPreset), "info");
+        return;
+      }
+      await applyEffectsUpdate({
+        pi,
+        env,
+        teaHome,
+        storedEffects: parsed.storedEffects,
+        preset: parsed.preset,
+        currentDisplay: display,
+        ctx,
+      });
     },
   });
 }

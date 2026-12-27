@@ -1,6 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
-import { TUI_EFFECTS_CHANGED_EVENT, isTuiEffectsAllowed } from "../../../core/config/display-config.js";
+import {
+  TUI_EFFECTS_CHANGED_EVENT,
+  normalizeEffectsDisplayMode,
+  resolveEffectiveEffectsState,
+} from "../../../core/config/display-config.js";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import {
   type TuiMouseEventLike,
@@ -54,8 +58,8 @@ export function clearTodoEffect(runtime: TodoWidgetRuntime): void {
 
 export function resolveTodoEffectsEnabled(ctx: ExtensionContext, env: NodeJS.ProcessEnv): boolean {
   if (!isInteractiveTuiMode(ctx)) return false;
-  const configured = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display.effects;
-  return isTuiEffectsAllowed(configured, env);
+  const display = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display;
+  return resolveEffectiveEffectsState(display, env).enabled;
 }
 
 function buildTodoWidgetComponent(params: {
@@ -178,8 +182,10 @@ export function subscribeTodoEffectsBus(
 ): void {
   if (runtime.unsubEffectsBus || typeof pi.events?.on !== "function") return;
   const unsub = pi.events.on(TUI_EFFECTS_CHANGED_EVENT, (payload: unknown) => {
-    const enabled = (payload as { enabled?: unknown } | undefined)?.enabled;
-    if (typeof enabled !== "boolean") return;
+    const rec = payload as { mode?: unknown; enabled?: unknown } | undefined;
+    const mode = normalizeEffectsDisplayMode(rec?.mode ?? rec?.enabled);
+    if (!mode) return;
+    const enabled = mode !== "off";
     runtime.effectsEnabled = enabled;
     if (!enabled) {
       clearTodoEffect(runtime);

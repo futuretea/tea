@@ -1,11 +1,18 @@
 import type { ExtensionAPI, ExtensionContext, MarkdownTransformer } from "@earendil-works/pi-coding-agent";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
-import { TUI_EFFECTS_CHANGED_EVENT, isTuiEffectsAllowed } from "../core/config/display-config.js";
+import {
+  DEFAULT_EFFECTS_PRESET,
+  TUI_EFFECTS_CHANGED_EVENT,
+  TUI_POWER_BURST_EVENT,
+  normalizeEffectsDisplayMode,
+  normalizeEffectsPreset,
+  resolveEffectiveEffectsState,
+} from "../core/config/display-config.js";
 import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import { makeToggleableLinesComponent } from "../core/tui/action-hint.js";
 import { renderUserBannerLines } from "../core/tui/tool-codeblock-render.js";
 import { isValidClockTimestamp, wrapPlainLineToWidth } from "../core/tui/turn-telemetry.js";
-import { type PromptUiTheme, TeaPromptEditor, installPromptEditor } from "./prompt-editor-component.js";
+import { type PromptEffectsState, type PromptUiTheme, TeaPromptEditor, installPromptEditor } from "./prompt-editor-component.js";
 import { TURN_HEADER_ENTRY_TYPE, isInteractiveTuiMode } from "./session/branch-state.js";
 import {
   SKILL_INVOCATION_MESSAGE_TYPE,
@@ -111,39 +118,73 @@ function indexTurnHeaders(session: ExtensionContext["sessionManager"]) {
   return { leaf: session.getLeafId?.(), paired: state.paired, skillBodies: state.skillBodies };
 }
 
+function bindEffectsBus(
+  pi: ExtensionAPI,
+  onEffectsChanged: (payload: unknown) => void,
+  onPowerBurst: (payload: unknown) => void,
+): (() => void)[] {
+  const unsubs: (() => void)[] = [];
+  if (typeof pi.events?.on !== "function") return unsubs;
+  const offChanged = pi.events.on(TUI_EFFECTS_CHANGED_EVENT, onEffectsChanged);
+  if (typeof offChanged === "function") unsubs.push(offChanged);
+  const offBurst = pi.events.on(TUI_POWER_BURST_EVENT, onPowerBurst);
+  if (typeof offBurst === "function") unsubs.push(offBurst);
+  return unsubs;
+}
+
 function createPromptEffectsController(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv,
   getEditor: () => TeaPromptEditor | undefined,
 ) {
-  let enabled = false;
-  let unsub: (() => void) | null = null;
-  const subscribe = () => {
-    if (unsub || typeof pi.events?.on !== "function") return;
-    const off = pi.events.on(TUI_EFFECTS_CHANGED_EVENT, (payload: unknown) => {
-      const next = (payload as { enabled?: unknown } | undefined)?.enabled;
-      if (typeof next !== "boolean") return;
-      enabled = next;
-      if (!next) {
-        getEditor()?.disposeEffects();
-        getEditor()?.requestRender();
-      }
-    });
-    unsub = typeof off === "function" ? off : null;
+  let state: PromptEffectsState = { mode: "off", preset: DEFAULT_EFFECTS_PRESET };
+  let promptActive = false;
+  let unsubs: (() => void)[] = [];
+
+  const handleEffectsChanged = (payload: unknown) => {
+    const rec = payload as { mode?: unknown; preset?: unknown; enabled?: unknown } | undefined;
+    const nextMode = normalizeEffectsDisplayMode(rec?.mode ?? rec?.enabled);
+    if (!nextMode) return;
+    const nextPreset = normalizeEffectsPreset(rec?.preset) ?? state.preset;
+    const modeChanged = nextMode !== state.mode;
+    state = { mode: nextMode, preset: nextPreset };
+    if (nextMode === "off" || modeChanged) getEditor()?.disposeEffects();
+    getEditor()?.requestRender();
   };
+
+  const handlePowerBurst = (payload: unknown) => {
+    if (promptActive) return;
+    const kind = (payload as { kind?: unknown } | undefined)?.kind;
+    if (kind === "todo_item" || kind === "todo_complete") getEditor()?.triggerPowerBurst(kind);
+  };
+
+  const subscribe = () => {
+    if (unsubs.length === 0) unsubs = bindEffectsBus(pi, handleEffectsChanged, handlePowerBurst);
+  };
+
   return {
-    isEnabled: () => enabled,
+    getState: () => state,
+    setPromptActive(active: boolean) {
+      promptActive = active;
+      if (active) getEditor()?.disposeEffects();
+    },
     subscribe,
     onSessionStart(ctx: ExtensionContext) {
+      promptActive = false;
       getEditor()?.disposeEffects();
-      const configured = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display.effects;
-      enabled = isInteractiveTuiMode(ctx) && isTuiEffectsAllowed(configured, env);
+      if (!isInteractiveTuiMode(ctx)) {
+        state = { mode: "off", preset: DEFAULT_EFFECTS_PRESET };
+      } else {
+        const display = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display;
+        const eff = resolveEffectiveEffectsState(display, env);
+        state = { mode: eff.mode, preset: eff.preset };
+      }
       subscribe();
     },
     shutdown() {
-      unsub?.();
-      unsub = null;
-      enabled = false;
+      for (const off of unsubs.splice(0)) off();
+      promptActive = false;
+      state = { mode: "off", preset: DEFAULT_EFFECTS_PRESET };
       getEditor()?.disposeEffects();
     },
   };
@@ -184,7 +225,7 @@ export function registerPromptEditorExtension(
     effects.onSessionStart(ctx);
     attachSkillAutocompleteProvider(pi, ctx);
     const modelHook = onModelCommand ? (query?: string) => (activeCtx ? onModelCommand(activeCtx, query) : false) : undefined;
-    if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; }, modelHook, effects.isEnabled)) hints.mount(ctx);
+    if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; }, modelHook, effects.getState)) hints.mount(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
     activeCtx = ctx; bashStartEntryCount = null; activeEditor?.resetDoubleEscape(); activeEditor?.disposeEffects(); suggestions.onSessionTree(ctx);
@@ -193,9 +234,9 @@ export function registerPromptEditorExtension(
     activeCtx = ctx; bashStartEntryCount = ctx.sessionManager?.getEntries?.().length ?? 0; activeEditor?.resetDoubleEscape();
   });
   pi.on("ui_prompt_start", () => {
-    activeEditor?.resetDoubleEscape(); activeEditor?.disposeEffects(); hints.setPromptActive(true); suggestions.onUiPromptStart();
+    activeEditor?.resetDoubleEscape(); effects.setPromptActive(true); hints.setPromptActive(true); suggestions.onUiPromptStart();
   });
-  pi.on("ui_prompt_end", () => { hints.setPromptActive(false); suggestions.onUiPromptEnd(); });
+  pi.on("ui_prompt_end", () => { effects.setPromptActive(false); hints.setPromptActive(false); suggestions.onUiPromptEnd(); });
   pi.on("input", () => { bashStartEntryCount = null; suggestions.onInput(); return { action: "continue" as const }; });
   pi.on("before_agent_start", (event) => { bashStartEntryCount = null; suggestions.onBeforeAgentStart(event as { messageType?: string; prompt?: string }); });
   pi.on("agent_start", () => { isWorking = true; activeEditor?.resetDoubleEscape(); hints.setWorking(true); suggestions.onAgentStart(); });

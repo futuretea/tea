@@ -75,7 +75,8 @@ Controls default collapse/expand behavior for tool calls and thinking blocks (La
     "thinking": "collapsed",
     "narration": "auto",
     "maxToolLines": 8,
-    "effects": true
+    "effects": "subtle",
+    "effectsPreset": "jade"
   }
 }
 ```
@@ -84,8 +85,9 @@ Controls default collapse/expand behavior for tool calls and thinking blocks (La
 - `thinking`: `"collapsed"` (default; synced to `<TEA_HOME>/settings.json` `hideThinkingBlock: true`) or `"expanded"` (synced to `hideThinkingBlock: false`; expanded thinking renders as a continuous Markdown callout). Even while `"collapsed"`, Tea's working-status bar surfaces live reasoning summary headings as the model thinks.
 - `narration`: `"auto"` (default: injects concise pre-tool progress narration instructions via `sections.tea_narration`—using OpenAI `commentary`/`final` channel guidance for OpenAI Responses/Codex models and all-OpenAI virtual routes, and brief grouped preamble guidance for other models), `"openai"` (injects commentary narration only for OpenAI Responses/Codex models), or `"off"` (disables built-in narration instructions).
 - `maxToolLines` (optional integer clamped to `3..200`, default `8`): visual-line preview cap per tool card output.
-- `effects` (optional boolean, default `true`): enables subtle character-cell TUI micro-effects (composer keystroke pulse, cursor-aligned hairline glow, submit sweep, and todo completion highlights). Automatically muted in non-interactive mode, when `NO_COLOR` is non-empty, or when `TERM=dumb`. Toggle and persist interactively via `/effects [on|off|status]`.
-- Persist interactively from any session via `/tools default <compact|expanded>`, `/tools default thinking <collapsed|expanded>`, `/tools default narration <auto|openai|off>`, or `/effects <on|off>`.
+- `effects` (optional `boolean | "off" | "subtle" | "power"`, default `"subtle"`): `"subtle"` (or `true`) enables zero-extra-line composer pulse & todo completion highlights; `"power"` enables in-composer Power Mode (1-row inner particle sky, combo decay meter, OKLCH ink glow, synced top/bottom hairline ripples, and todo completion fireworks); `"off"` (or `false`) disables micro-effects. Automatically muted in non-interactive mode, when `NO_COLOR` is non-empty, or when `TERM=dumb`.
+- `effectsPreset` (optional `"jade" | "fireworks" | "flames" | "magic"`, default `"jade"`): color palette preset for Power Mode particles, ink glow, and combo meter.
+- Persist interactively from any session via `/tools default <compact|expanded>`, `/tools default thinking <collapsed|expanded>`, `/tools default narration <auto|openai|off>`, or `/effects [on|off|subtle|power [jade|fireworks|flames|magic]|status]`.
 
 ### `bundledExtensions`
 
