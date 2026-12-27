@@ -50,11 +50,11 @@ function formatParallelTaskDetail(item: ParallelTaskProgressItem): string | unde
   return raw ? clipRedactedPreview(raw, 140) : undefined;
 }
 
-export function renderParallelCallLines(
+export function renderParallelCallLinesInternal(
   args: { tasks?: ReadonlyArray<{ id?: string; agent?: string }> } | undefined,
   width: number,
   theme: FooterThemeAdapter,
-  options: { padX?: number; runningFilled?: boolean } = {},
+  options: { padX?: number; runningFilled?: boolean; queued?: boolean } = {},
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
   const pad = " ".repeat(Math.max(0, options.padX ?? 1));
@@ -63,10 +63,21 @@ export function renderParallelCallLines(
   const names = tasks
     .map((t, idx) => sanitizeSubagentDisplayText(t.id || t.agent || "") || `task-${idx + 1}`)
     .join(", ");
-  const dot = formatBulletDot("running", theme, options.runningFilled);
-  const head = `${pad}${dot} ${theme.fg("text", `Running ${tasks.length} ${noun}`)}`;
+  const queued = Boolean(options.queued);
+  const dot = formatBulletDot("running", theme, queued ? false : options.runningFilled);
+  const label = queued ? theme.fg("muted", `Queued ${tasks.length} ${noun}`) : theme.fg("text", `Running ${tasks.length} ${noun}`);
+  const head = `${pad}${dot} ${label}`;
   const budget = safeWidth - measureVisibleWidth(head) - 3;
   return [truncateAnsiToWidth(`${head}${formatParensSegment(names, budget, theme)}`, safeWidth)];
+}
+
+export function renderParallelCallLines(
+  args: { tasks?: ReadonlyArray<{ id?: string; agent?: string }> } | undefined,
+  width: number,
+  theme: FooterThemeAdapter,
+  options: { padX?: number; runningFilled?: boolean } = {},
+): string[] {
+  return renderParallelCallLinesInternal(args, width, theme, options);
 }
 
 function computeParallelLabel(item: ParallelTaskProgressItem): string {

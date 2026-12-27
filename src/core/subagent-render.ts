@@ -27,6 +27,7 @@ import {
   isAbnormalSubagentStatus,
   isRecord,
   renderFallbackBullet,
+  renderSubagentCallLinesInternal,
 } from "./subagent/subagent-render-helpers.js";
 import {
   type PlainRenderComponent,
@@ -71,13 +72,7 @@ export function renderSubagentCallLines(
   theme: FooterThemeAdapter,
   options: { padX?: number; runningFilled?: boolean } = {},
 ): string[] {
-  const safeWidth = Math.max(1, Math.floor(width));
-  const pad = " ".repeat(Math.max(0, options.padX ?? 1));
-  const role = sanitizeSubagentDisplayText(args?.agent ?? "") || "subagent";
-  const resumeId = sanitizeSubagentDisplayText((args?.resume ?? "").trim().replace(/^#/, ""));
-  const head = `${pad}${formatBulletDot("running", theme, options.runningFilled)} ${theme.fg("text", `Running @${role}`)}`;
-  const rawDetail = [resumeId ? `resume #${resumeId}` : undefined, args?.prompt ? clipRedactedPreview(args.prompt, 70) : undefined].filter(Boolean).join(" · ");
-  return [truncateAnsiToWidth(`${head}${formatParensSegment(rawDetail, safeWidth - measureVisibleWidth(head) - 3, theme)}`, safeWidth)];
+  return renderSubagentCallLinesInternal(args, width, theme, options);
 }
 
 function renderStreamingSubagentLines(
