@@ -50,7 +50,7 @@ function countInsertedGraphemes(beforeText: string, afterText: string): number {
 /**
  * Coordinates both `subtle` hairline/prompt effects and Form B `power` mode
  * (particle sky, combo meter, OKLCH ink glow, and Todo fireworks bursts)
- * for `TeaPromptEditor`, owning timer scheduling and disposal.
+ * for `TeaPromptEditor` and `TeaBtwOverlay`, owning timer scheduling and disposal.
  */
 export class ComposerEffectsHost {
   private readonly typingEffects = new TypingEffectTracker();

@@ -5,6 +5,7 @@ import type { SessionModelRuntimeCache } from "../../core/guard/session/usage-br
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { type TuiMouseEventLike, type TuiMouseResultLike, isLeftClick } from "../../core/tui/action-hint.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
+import type { PromptEffectsState } from "../tui/terminal-ux/composer-effects-host.js";
 import type { BtwMainActivityTracker } from "./main-activity.js";
 import { type BtwDrawerSize, type BtwOverlayTheme, type BtwOverlayTui, TeaBtwOverlay } from "./overlay.js";
 import { renderMinimizedBtwDockLines } from "./overlay-format.js";
@@ -28,6 +29,11 @@ export interface BtwDrawerActions {
   readonly onHandoff: (ctx: ExtensionContext, summarize: boolean) => Promise<void>;
 }
 
+export interface BtwEffectsBridge {
+  readonly getState: () => PromptEffectsState;
+  readonly ensureLoaded: (ctx: ExtensionContext) => void;
+}
+
 export interface BtwController {
   readonly pi: ExtensionAPI;
   session: BtwSideSession | null;
@@ -43,6 +49,7 @@ export interface BtwController {
   activeCtx: ExtensionContext | null;
   dockWidgetMounted: boolean;
   dockWidgetRender: (() => void) | null;
+  readonly effects: BtwEffectsBridge;
   readonly suggestions: BtwSuggestionController;
   readonly runtimeCache: SessionModelRuntimeCache;
   readonly mainActivity: BtwMainActivityTracker;
@@ -202,6 +209,7 @@ function createDrawerComponent(
       isBusy: () => isBtwBusy(ctrl),
       getSuggestion: () => ctrl.suggestions.getSuggestion((ctrl.activeCtx ?? ctx).cwd),
       onDismissSuggestion: () => ctrl.suggestions.cancelAndClear(),
+      getEffectsState: () => ctrl.effects.getState(),
     },
     ctrl.session?.mode === mode ? ctrl.session.getExchanges() : undefined,
   );
@@ -260,6 +268,7 @@ export function ensureDrawerOpen(
 ): void {
   ctrl.activeCtx = ctx;
   ctrl.activeMode = mode;
+  ctrl.effects.ensureLoaded(ctx);
   if (ctrl.mounted && ctrl.overlay) {
     ctrl.overlay.setMode(mode);
     return;

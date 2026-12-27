@@ -1,5 +1,5 @@
-import { CURSOR_MARKER } from "@earendil-works/pi-tui";
 import type { BtwExchange, BtwStreamEvent, BtwThreadMode } from "../../core/btw/side-session.js";
+import { DEFAULT_EFFECTS_PRESET } from "../../core/config/display-config.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import {
   type MouseHitBox,
@@ -7,8 +7,9 @@ import {
   type TuiMouseResultLike,
   findMouseHit,
   isLeftClick,
+  resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
-import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
+import { PasteBurstDetector } from "../../core/tui/terminal-ux.js";
 import { formatTurnTimingLines, wrapPlainLineToWidth as wrapPlainLine } from "../../core/tui/turn-telemetry.js";
 import {
   ToolTimelineGroupTracker,
@@ -17,7 +18,7 @@ import {
   formatCompactThinkingLine,
   formatEpochToolLines,
 } from "../tool-timeline-group.js";
-import { formatGhostPlaceholderLine } from "../tui/prompt-suggestion-controller.js";
+import { ComposerEffectsHost, type PromptEffectsState } from "../tui/terminal-ux/composer-effects-host.js";
 import {
   type BtwBlock,
   type BtwHeaderHitValue,
@@ -25,8 +26,10 @@ import {
   type BtwSpecialKey,
   applyBtwDraftEditKey,
   extractInsertableText,
+  frameBtwRow,
   matchSpecialKey,
   needsBtwBlankSeparator,
+  renderBtwComposerRows,
   renderBtwHeaderRow,
   renderMarkdownLines,
   renderUserLines,
@@ -50,6 +53,8 @@ export interface BtwOverlayCallbacks {
   readonly isBusy: () => boolean;
   readonly getSuggestion?: () => string | null;
   readonly onDismissSuggestion?: () => void;
+  readonly getEffectsState?: () => PromptEffectsState;
+  readonly now?: () => number;
 }
 
 export interface BtwOverlayTui {
@@ -67,11 +72,16 @@ export class TeaBtwOverlay {
   private readonly seenToolBlockIds = new Set<string>();
   private readonly blockRenderCache = new Map<BtwBlock, { width: number; key: string; lines: string[] }>();
   private readonly tracker = new ToolTimelineGroupTracker();
+  private readonly now: () => number;
+  private readonly pasteBurst: PasteBurstDetector;
+  private readonly effectsHost: ComposerEffectsHost;
   private draft = "";
   private cursorPos = 0;
   private scrollOffset = 0;
   private followTail = true;
   private viewportHeight = 14;
+  private lastRenderWidth = 0;
+  private inBracketedPaste = false;
   private headerHits: MouseHitBox<BtwHeaderHitValue>[] = [];
   private blinkFilled = false;
   private blinkTimer: ReturnType<typeof setInterval> | null = null;
@@ -89,6 +99,13 @@ export class TeaBtwOverlay {
     this.theme = theme;
     this.mode = mode;
     this.cb = cb;
+    this.now = cb.now ?? Date.now;
+    this.pasteBurst = new PasteBurstDetector(this.now);
+    this.effectsHost = new ComposerEffectsHost({
+      getEffectsState: cb.getEffectsState ?? (() => ({ mode: "off", preset: DEFAULT_EFFECTS_PRESET })),
+      now: this.now,
+      requestRender: () => { if (this.mounted) this.tui.requestRender(); },
+    });
     for (const { user, assistant } of exchanges) {
       this.blocks.push({ kind: "user", text: user }, { kind: "assistant", text: assistant, streaming: false });
     }
@@ -97,8 +114,19 @@ export class TeaBtwOverlay {
   setMode(mode: BtwThreadMode): void { this.mode = mode; if (this.mounted) this.tui.requestRender(); }
   setMounted(mounted: boolean): void {
     this.mounted = mounted;
-    if (!mounted) this.stopBlink();
-    else this.syncBlink();
+    if (!mounted) {
+      this.stopBlink();
+      this.effectsHost.dispose();
+      this.pasteBurst.reset();
+      this.inBracketedPaste = false;
+    } else {
+      this.syncBlink();
+    }
+  }
+  disposeEffects(): void { this.effectsHost.dispose(); }
+  refreshEffects(): void { if (this.mounted) this.tui.requestRender(); }
+  triggerPowerBurst(kind: "todo_item" | "todo_complete"): void {
+    if (this.mounted && this.focused) this.effectsHost.triggerPowerBurst(kind, this.lastRenderWidth);
   }
   refreshSuggestion(): void { if (this.mounted) this.tui.requestRender(); }
   hasDraft(): boolean { return this.draft.trim().length > 0; }
@@ -329,17 +357,37 @@ export class TeaBtwOverlay {
     return text && text.length > 0 ? text : null;
   }
 
-  private submitDraft(): void {
+  private observeDraftKeystroke(beforeDraft: string, insidePaste: boolean): void {
+    if (!this.focused || !this.mounted || insidePaste || this.draft === beforeDraft || this.pasteBurst.isBurstActive()) {
+      return;
+    }
+    const budget = Math.max(1, (this.lastRenderWidth || 80) - 4);
+    const { before } = sliceDraftAroundCursor(this.draft, this.cursorPos, budget);
+    this.effectsHost.observeKeystroke({
+      beforeText: beforeDraft,
+      afterText: this.draft,
+      lineBeforeCursor: before,
+      renderWidth: this.lastRenderWidth,
+      gutterWidth: 3,
+      paddingX: 0,
+      minBorderInsetWidth: 6,
+    });
+  }
+
+  private submitDraft(insidePaste: boolean): void {
     if (this.cb.isBusy()) return;
     const text = this.draft.trim();
     if (!text) return;
     this.draft = "";
     this.cursorPos = 0;
     this.cb.onDismissSuggestion?.();
+    if (this.focused && this.mounted && !insidePaste) {
+      this.effectsHost.observeSubmit(this.lastRenderWidth);
+    }
     this.cb.onSubmit(text);
   }
 
-  private applyEditingKey(key: BtwSpecialKey): boolean {
+  private applyEditingKey(key: BtwSpecialKey, insidePaste: boolean): boolean {
     if (key === "tab" || (key === "right" && this.draft.length === 0)) {
       const suggestion = this.resolveVisibleSuggestion();
       if (!suggestion) return false;
@@ -348,15 +396,17 @@ export class TeaBtwOverlay {
       this.cb.onDismissSuggestion?.();
       return true;
     }
-    if (key === "enter") { this.submitDraft(); return true; }
+    if (key === "enter") { this.submitDraft(insidePaste); return true; }
+    const beforeDraft = this.draft;
     const edited = applyBtwDraftEditKey(this.draft, this.cursorPos, key);
     if (!edited) return false;
     this.draft = edited.draft;
     this.cursorPos = edited.cursorPos;
+    this.observeDraftKeystroke(beforeDraft, insidePaste);
     return true;
   }
 
-  private applySpecialKey(key: BtwSpecialKey): boolean {
+  private applySpecialKey(key: BtwSpecialKey, insidePaste: boolean): boolean {
     if (key === "toggle_focus") { this.cb.onUnfocus(); return false; }
     if (key === "toggle_size") { this.cb.onToggleSize(); return false; }
     if (key === "escape") { this.cb.onAbortOrClose(); return false; }
@@ -364,21 +414,42 @@ export class TeaBtwOverlay {
     if (key === "down") { this.scrollBy(1); return false; }
     if (key === "page_up") { this.scrollBy(-Math.max(1, this.viewportHeight - 1)); return false; }
     if (key === "page_down") { this.scrollBy(Math.max(1, this.viewportHeight - 1)); return false; }
-    return this.applyEditingKey(key);
+    return this.applyEditingKey(key, insidePaste);
   }
 
-  handleInput(data: string): void {
-    const special = matchSpecialKey(data);
-    if (special) {
-      if (this.applySpecialKey(special)) this.tui.requestRender();
-      return;
-    }
-    const text = extractInsertableText(data);
-    if (!text) return;
+  private insertDraftText(text: string, suppressEffects: boolean): void {
+    const beforeDraft = this.draft;
     this.cb.onDismissSuggestion?.();
     this.draft = this.draft.slice(0, this.cursorPos) + text + this.draft.slice(this.cursorPos);
     this.cursorPos += text.length;
+    this.observeDraftKeystroke(beforeDraft, suppressEffects);
     this.tui.requestRender();
+  }
+
+  handleInput(data: string): void {
+    const startsPaste = data.includes("\x1b[200~");
+    const endsPaste = data.includes("\x1b[201~");
+    const insidePaste = this.inBracketedPaste || startsPaste;
+    if (startsPaste && !endsPaste) {
+      this.inBracketedPaste = true;
+      this.pasteBurst.reset();
+    } else if (endsPaste) {
+      this.inBracketedPaste = false;
+      this.pasteBurst.reset();
+    } else if (!insidePaste && this.pasteBurst.observe(data) === "newline") {
+      this.insertDraftText(" ", true);
+      return;
+    }
+    if (!insidePaste) {
+      const special = matchSpecialKey(data);
+      if (special) {
+        if (this.applySpecialKey(special, false)) this.tui.requestRender();
+        return;
+      }
+    }
+    const text = extractInsertableText(data, insidePaste);
+    if (!text) return;
+    this.insertDraftText(text, insidePaste || /[\r\n]/.test(data));
   }
 
   private renderHeader(width: number, scrollTag: string, headerRow: number): string {
@@ -397,33 +468,29 @@ export class TeaBtwOverlay {
     return rendered.line;
   }
 
-  private renderInputRow(innerWidth: number): string {
-    const prefix = ` ${this.theme.fg("dim", ">")} `;
-    const budget = Math.max(1, innerWidth - 4);
-    const suggestion = this.resolveVisibleSuggestion();
-    if (suggestion) {
-      const ghost = formatGhostPlaceholderLine(suggestion, Math.max(1, innerWidth - 3), 0, this.focused, this.theme);
-      return truncateAnsiToWidth(`${prefix}${ghost}`, innerWidth);
-    }
-    if (!this.draft && !this.focused) {
-      const hint = this.cb.isBusy() ? "Working... (Esc to stop)" : "Type a side question...";
-      return truncateAnsiToWidth(`${prefix}${this.theme.fg("dim", hint)}`, innerWidth);
-    }
-    const { before, after } = sliceDraftAroundCursor(this.draft, this.cursorPos, budget);
-    if (!this.focused) return truncateAnsiToWidth(`${prefix}${before}${after}`, innerWidth);
-    const firstAfter = Array.from(after)[0];
-    const highlighted = firstAfter ? `\x1b[7m${firstAfter}\x1b[0m${after.slice(firstAfter.length)}` : "\x1b[7m \x1b[0m";
-    return truncateAnsiToWidth(`${prefix}${before}${CURSOR_MARKER}${highlighted}`, innerWidth);
-  }
-
-  private frameRow(content: string, innerWidth: number): string {
-    const clipped = truncateAnsiToWidth(content, innerWidth);
-    const pad = " ".repeat(Math.max(0, innerWidth - measureVisibleWidth(clipped)));
-    return `${clipped}${pad}`;
+  private renderComposer(outerWidth: number, terminalRows: number | undefined, includeBorders: boolean, nowMs: number) {
+    return renderBtwComposerRows({
+      effectsHost: this.effectsHost,
+      draft: this.draft,
+      cursorPos: this.cursorPos,
+      outerWidth,
+      terminalRows,
+      includeBorders,
+      focused: this.focused,
+      busy: this.cb.isBusy(),
+      suggestion: this.resolveVisibleSuggestion(),
+      nowMs,
+      theme: this.theme,
+    });
   }
 
   invalidate(): void { this.blockRenderCache.clear(); }
-  dispose(): void { this.stopBlink(); }
+  dispose(): void {
+    this.stopBlink();
+    this.effectsHost.dispose();
+    this.pasteBurst.reset();
+    this.inBracketedPaste = false;
+  }
 
   private resolveHeight(expanded: boolean): number {
     const rows = this.tui.terminal?.rows ?? process.stdout.rows ?? 30;
@@ -439,16 +506,20 @@ export class TeaBtwOverlay {
 
   render(width: number): string[] {
     const outerWidth = Math.max(1, Math.floor(width));
+    this.lastRenderWidth = outerWidth;
+    const nowMs = this.now();
+    const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
     const expanded = this.cb.getSizeMode() === "expanded";
-    const frame = (text: string) => this.frameRow(text, outerWidth);
-    const input = frame(this.renderInputRow(outerWidth));
+    const frame = (text: string) => frameBtwRow(text, outerWidth);
     const dialogHeight = this.resolveHeight(expanded);
     if (dialogHeight === 1) {
       this.headerHits = [];
-      return [input];
+      return [this.renderComposer(outerWidth, terminalRows, false, nowMs).input];
     }
     const compactChrome = dialogHeight < 8;
-    this.viewportHeight = dialogHeight - (compactChrome ? 2 : CHROME_ROWS);
+    const composer = this.renderComposer(outerWidth, terminalRows, !compactChrome, nowMs);
+    const chromeRows = compactChrome ? 2 : CHROME_ROWS + (composer.skyRow !== null ? 1 : 0);
+    this.viewportHeight = Math.max(0, dialogHeight - chromeRows);
 
     const allLines = this.renderTranscriptLines(outerWidth);
     const maxScroll = Math.max(0, allLines.length - this.viewportHeight);
@@ -465,13 +536,11 @@ export class TeaBtwOverlay {
     const hiddenBelow = Math.max(0, maxScroll - this.scrollOffset);
     const scrollTag = hiddenAbove || hiddenBelow ? `  ↑${hiddenAbove} ↓${hiddenBelow}` : "";
     const header = frame(this.renderHeader(outerWidth, scrollTag, compactChrome ? 0 : 1));
-    if (compactChrome) return [header, ...visible, input];
+    if (compactChrome) return [header, ...visible, composer.input];
 
     const solidRule = this.theme.fg("borderMuted", "─".repeat(outerWidth));
-    const insetRule =
-      outerWidth >= 6
-        ? ` ${this.theme.fg("borderMuted", `╶${"─".repeat(outerWidth - 4)}╴`)} `
-        : solidRule;
-    return [solidRule, header, ...visible, insetRule, input, insetRule];
+    return composer.skyRow !== null
+      ? [solidRule, header, ...visible, composer.topBorder, composer.skyRow, composer.input, composer.bottomBorder]
+      : [solidRule, header, ...visible, composer.topBorder, composer.input, composer.bottomBorder];
   }
 }

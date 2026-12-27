@@ -35,6 +35,8 @@ import {
 } from "../../src/core/tui/tui-primitives.js";
 import { TeaPromptEditor } from "../../src/extensions/prompt-editor-component.js";
 import { registerPromptEditorExtension } from "../../src/extensions/prompt-editor-ext.js";
+import { registerBtwExtension } from "../../src/extensions/btw/index.js";
+import { TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
 import { registerEffectsCommand } from "../../src/extensions/tui/terminal-ux/effects-command.js";
 import {
   POWER_COMBO_TIMEOUT_MS,
@@ -1314,5 +1316,492 @@ describe("Power Mode Form B (particle sky, combo meter, OKLCH ink glow, mouse of
     await todoTool!.execute("c1", { tasks: [{ id: "p1", title: "Ship power mode", status: "in_progress" }] }, undefined, undefined, ctx);
     await todoTool!.execute("c2", { tasks: [{ id: "p1", title: "Ship power mode", status: "done" }] }, undefined, undefined, ctx);
     expect(bursts).toEqual([{ kind: "todo_complete", count: 1 }]);
+  });
+});
+
+describe("BTW drawer composer effects (Power Mode, subtle mode, short-terminal fallback & lifecycle)", () => {
+  const TRUECOLOR_BTW_THEME = {
+    fg(color: string, text: string): string {
+      const rgb =
+        color === "accent"
+          ? "99;214;182"
+          : color === "warning"
+            ? "244;190;106"
+            : color === "borderMuted"
+              ? "88;106;118"
+              : "224;233;235";
+      return `\x1b[38;2;${rgb}m${text}\x1b[0m`;
+    },
+    bold(text: string): string {
+      return `\x1b[1m${text}\x1b[0m`;
+    },
+    getFgAnsi(color: string): string {
+      if (color === "accent") return "\x1b[38;2;99;214;182m";
+      if (color === "text") return "\x1b[38;2;224;233;235m";
+      return "\x1b[38;2;88;106;118m";
+    },
+  };
+
+  it("renders Form B Power Mode inside TeaBtwOverlay without inflating height, supports short-terminal fallback, paste suppression, and clean disposal", () => {
+    vi.useFakeTimers();
+    let nowMs = 50_000;
+    const tui = createStubTui();
+    let effectsState: { mode: "off" | "subtle" | "power"; preset: "jade" | "fireworks" | "flames" | "magic" } = {
+      mode: "off",
+      preset: "jade",
+    };
+    let unfocusCount = 0;
+    let suggestion: string | null = null;
+    const submitted: string[] = [];
+
+    const overlay = new TeaBtwOverlay(
+      tui,
+      TRUECOLOR_BTW_THEME,
+      "contextual",
+      {
+        onSubmit: (text) => submitted.push(text),
+        onAbortOrClose() {},
+        onUnfocus: () => { unfocusCount += 1; },
+        onToggleSize() {},
+        getSizeMode: () => "compact",
+        getMetaLabel: () => "gpt-5 · medium",
+        isBusy: () => false,
+        getSuggestion: () => suggestion,
+        onDismissSuggestion: () => { suggestion = null; },
+        getEffectsState: () => effectsState,
+        now: () => nowMs,
+      },
+    );
+    overlay.focused = true;
+
+    // Total dialogHeight stays invariant between off and power modes
+    const offLines = overlay.render(80);
+    effectsState = { mode: "power", preset: "fireworks" };
+    const idlePowerLines = overlay.render(80);
+    expect(idlePowerLines.length).toBe(offLines.length);
+    for (const line of idlePowerLines) expect(measureVisibleWidth(line)).toBe(80);
+
+    // Header stays on row 1 and mouse hitbox for Ctrl+\ main remains aligned
+    const headerPlain = stripAnsi(idlePowerLines[1]!);
+    const mainX = headerPlain.indexOf("Ctrl+\\ main");
+    expect(mainX).toBeGreaterThan(0);
+    expect(overlay.handleMouse({ type: "click", button: "left", x: mainX + 1, y: 1 })).toEqual({ handled: true });
+    expect(unfocusCount).toBe(1);
+
+    // Typing spawns particles + combo badge in BTW sky row (index length - 3), OKLCH ink glow on input (length - 2), and border ripples
+    for (const ch of "hel中!") {
+      nowMs += 30;
+      overlay.handleInput(ch);
+    }
+    const activePower = overlay.render(80);
+    expect(activePower.length).toBe(offLines.length);
+    for (const line of activePower) {
+      expect(measureVisibleWidth(line)).toBe(80);
+      expect(line).not.toMatch(/[\r\n]/);
+    }
+    const topBorderIdx = activePower.length - 4;
+    const skyIdx = activePower.length - 3;
+    const inputIdx = activePower.length - 2;
+    const bottomBorderIdx = activePower.length - 1;
+    expect(stripAnsi(activePower[skyIdx]!)).toContain("5×");
+    expect(activePower[inputIdx]).toContain(CURSOR_MARKER);
+    expect(activePower[inputIdx]!.slice(activePower[inputIdx]!.indexOf(">") + 1)).toContain("\x1b[38;2;");
+    expect(stripAnsi(activePower[inputIdx]!)).toContain("hel中!");
+    expect(activePower[topBorderIdx]).not.toBe(idlePowerLines[topBorderIdx]);
+    expect(activePower[bottomBorderIdx]).not.toBe(idlePowerLines[bottomBorderIdx]);
+
+    // Backspace clears ink sparks while updating draft
+    nowMs += 30;
+    overlay.handleInput("\x7f");
+    const afterBs = overlay.render(80);
+    expect(stripAnsi(afterBs[inputIdx]!)).toContain("hel中");
+    expect(stripAnsi(afterBs[inputIdx]!)).not.toContain("hel中!");
+
+    // Bracketed paste (single-chunk and multi-chunk with embedded \r), single-chunk multiline paste,
+    // 8+ char chunk paste + \r, and rapid single-char burst + \r all flatten newlines without premature submit or burst sparks
+    overlay.disposeEffects();
+    nowMs += 500;
+    overlay.handleInput("\x1b[200~pasted\x1b[201~");
+    expect(stripAnsi(overlay.render(80)[skyIdx]!).trim()).toBe("");
+    nowMs += 500;
+    overlay.handleInput("\x1b[200~chunk1");
+    overlay.handleInput("\r");
+    overlay.handleInput("chunk2\x1b[201~");
+    expect(submitted).toEqual([]);
+    expect(stripAnsi(overlay.render(80)[skyIdx]!).trim()).toBe("");
+    nowMs += 500;
+    overlay.handleInput("ml1\nml2");
+    expect(submitted).toEqual([]);
+    expect(stripAnsi(overlay.render(80)[skyIdx]!).trim()).toBe("");
+    nowMs += 500;
+    overlay.handleInput("0123456789");
+    nowMs += 20;
+    overlay.handleInput("\r");
+    expect(submitted).toEqual([]);
+    expect(stripAnsi(overlay.render(80)[skyIdx]!).trim()).toBe("");
+    nowMs += 500;
+    for (const ch of "abcdefghij") {
+      nowMs += 2;
+      overlay.handleInput(ch);
+    }
+    nowMs += 20;
+    overlay.handleInput("\r");
+    expect(submitted).toEqual([]);
+    // Only the 7 chars before the 8-char burst threshold triggered combo; chars 8..10 and burst \r were suppressed
+    expect(stripAnsi(overlay.render(80)[skyIdx]!)).toContain("7×");
+
+    // Normal submit after burst window triggers burst & border sweep across BTW composer
+    nowMs += 500;
+    overlay.handleInput("\r");
+    expect(submitted).toEqual(["hel中pastedchunk1 chunk2ml1 ml20123456789 abcdefghij"]);
+    const submitLines = overlay.render(80);
+    expect(submitLines[topBorderIdx]).not.toBe(idlePowerLines[topBorderIdx]);
+    expect(submitLines[bottomBorderIdx]).not.toBe(idlePowerLines[bottomBorderIdx]);
+
+    // Ghost suggestion skips ink glow even while ink sparks are still hot, and Tab accept does not spawn sparks
+    nowMs += 500;
+    overlay.handleInput("x");
+    overlay.handleInput("\x15"); // clear draft without disposing active effects
+    suggestion = "Check edge cases";
+    const ghostLines = overlay.render(80);
+    expect(stripAnsi(ghostLines[inputIdx]!)).toContain("Check edge cases");
+    const ghostAfterPrompt = ghostLines[inputIdx]!.slice(ghostLines[inputIdx]!.indexOf(">") + 1);
+    expect(ghostAfterPrompt).not.toContain("\x1b[1m");
+    overlay.disposeEffects();
+    nowMs += 500;
+    overlay.handleInput("\t");
+    expect(stripAnsi(overlay.render(80)[skyIdx]!).trim()).toBe("");
+    overlay.handleInput("\x15"); // ctrl+u clear draft
+
+    // Exact 18-row threshold retains sky row; 17-row short terminal omits sky row while keeping ink glow & ripples
+    tui.terminal.rows = 18;
+    overlay.disposeEffects();
+    nowMs += 500;
+    overlay.handleInput("m");
+    nowMs += 30;
+    overlay.handleInput("n");
+    const rows18 = overlay.render(80);
+    expect(stripAnsi(rows18[rows18.length - 3]!)).toContain("2×");
+
+    tui.terminal.rows = 17;
+    overlay.disposeEffects();
+    nowMs += 500;
+    overlay.handleInput("\x15");
+    const shortIdle = overlay.render(80);
+    nowMs += 40;
+    overlay.handleInput("a");
+    nowMs += 40;
+    overlay.handleInput("b");
+    const shortActive = overlay.render(80);
+    expect(shortActive.length).toBe(shortIdle.length);
+    const shortTop = shortActive.length - 3;
+    const shortInput = shortActive.length - 2;
+    const shortBottom = shortActive.length - 1;
+    expect(shortActive[shortTop]).not.toBe(shortIdle[shortTop]);
+    expect(shortActive[shortBottom]).not.toBe(shortIdle[shortBottom]);
+    expect(shortActive[shortInput]!.slice(shortActive[shortInput]!.indexOf(">") + 1)).toContain("\x1b[38;2;");
+    expect(stripAnsi(shortActive[shortInput]!)).toContain("ab");
+
+    // Ultra-short dialogHeight === 1 (rows = 2) and compactChrome (rows = 10) render safely without sky rows
+    tui.terminal.rows = 2;
+    const singleRow = overlay.render(60);
+    expect(singleRow).toHaveLength(1);
+    expect(measureVisibleWidth(singleRow[0]!)).toBe(60);
+    tui.terminal.rows = 10;
+    const compactRows = overlay.render(60);
+    expect(compactRows.length).toBeGreaterThan(2);
+    expect(compactRows.length).toBeLessThan(8);
+    for (const row of compactRows) expect(measureVisibleWidth(row)).toBe(60);
+
+    // Narrow pane (< 12 cols) explicitly omits sky row; wide panes (40..160) maintain exact width
+    tui.terminal.rows = 30;
+    const narrow10 = overlay.render(10);
+    expect(stripAnsi(narrow10[narrow10.length - 3]!)).toBe(` ╶${"─".repeat(6)}╴ `);
+    expect(stripAnsi(narrow10[narrow10.length - 2]!)).toContain(">");
+    expect(stripAnsi(narrow10[narrow10.length - 1]!)).toBe(` ╶${"─".repeat(6)}╴ `);
+    for (const width of [10, 40, 60, 80, 100, 120, 160]) {
+      const rows = overlay.render(width);
+      for (const row of rows) expect(measureVisibleWidth(row)).toBe(width);
+    }
+
+    // Occluded drawer (mounted = true, focused = false) ignores triggerPowerBurst
+    overlay.disposeEffects();
+    overlay.focused = false;
+    const rendersWhileBlurred = tui.renderCount;
+    overlay.triggerPowerBurst("todo_complete");
+    nowMs += 200;
+    vi.advanceTimersByTime(200);
+    expect(tui.renderCount).toBe(rendersWhileBlurred);
+    overlay.focused = true;
+
+    // Minimizing via setMounted(false) stops effect timers with zero subsequent renders
+    overlay.handleInput("c");
+    overlay.setMounted(false);
+    const rendersWhenMinimized = tui.renderCount;
+    nowMs += 1000;
+    vi.advanceTimersByTime(1000);
+    expect(tui.renderCount).toBe(rendersWhenMinimized);
+
+    overlay.dispose();
+  });
+
+  it("supports subtle typing pulse (with ASCII/CJK/scrolled cursor alignment) and submit sweep inside TeaBtwOverlay without a sky row", () => {
+    vi.useFakeTimers();
+    let nowMs = 60_000;
+    const tui = createStubTui();
+    const overlay = new TeaBtwOverlay(
+      tui,
+      TAG_THEME,
+      "contextual",
+      {
+        onSubmit() {},
+        onAbortOrClose() {},
+        onUnfocus() {},
+        onToggleSize() {},
+        getSizeMode: () => "compact",
+        getMetaLabel: () => "gpt-5",
+        isBusy: () => false,
+        getEffectsState: () => ({ mode: "subtle", preset: "jade" }),
+        now: () => nowMs,
+      },
+    );
+    overlay.focused = true;
+
+    const accentAnsi = TAG_THEME.fg("accent", "").replace("\x1b[0m", "");
+    const textAnsi = TAG_THEME.fg("text", "").replace("\x1b[0m", "");
+    const dimAnsi = TAG_THEME.fg("dim", "").replace("\x1b[0m", "");
+
+    const findBoldAccentCol = (row: string): number => {
+      const idx = row.indexOf(`\x1b[1m${accentAnsi}`);
+      return idx < 0 ? -1 : measureVisibleWidth(row.slice(0, idx));
+    };
+
+    const idle = overlay.render(60);
+    const topIdx = idle.length - 3;
+    const inputIdx = idle.length - 2;
+    for (const row of idle) expect(measureVisibleWidth(row)).toBe(60);
+    expect(stripAnsi(idle[topIdx]!)).toBe(` ╶${"─".repeat(56)}╴ `);
+    expect(idle[topIdx]).not.toContain(accentAnsi);
+    expect(idle[inputIdx]).toContain(`\x1b[1m${dimAnsi}>`);
+
+    // ASCII + CJK typing shifts bright hairline center rightward with double-width CJK alignment
+    overlay.handleInput("q");
+    const brightAscii = overlay.render(60);
+    for (const row of brightAscii) expect(measureVisibleWidth(row)).toBe(60);
+    expect(stripAnsi(brightAscii[topIdx]!)).toBe(` ╶${"─".repeat(56)}╴ `);
+    expect(brightAscii[topIdx]).toContain(`\x1b[1m${accentAnsi}`);
+    expect(brightAscii[inputIdx]).toContain(`\x1b[1m${accentAnsi}>`);
+    const asciiCol = findBoldAccentCol(brightAscii[topIdx]!);
+
+    nowMs += 40;
+    overlay.handleInput("中文测试"); // +8 display columns
+    const brightCjk = overlay.render(60);
+    const cjkCol = findBoldAccentCol(brightCjk[topIdx]!);
+    expect(cjkCol - asciiCol).toBe(8);
+
+    // Horizontally scrolled long draft keeps hairline glow near the right edge of the viewport
+    for (let i = 0; i < 65; i += 1) {
+      nowMs += 20;
+      overlay.handleInput("z");
+    }
+    const brightScrolled = overlay.render(60);
+    const scrolledCol = findBoldAccentCol(brightScrolled[topIdx]!);
+    expect(scrolledCol).toBeGreaterThanOrEqual(52);
+    expect(scrolledCol).toBeLessThanOrEqual(58);
+
+    nowMs += TYPING_PULSE_BRIGHT_MS;
+    vi.advanceTimersByTime(TYPING_PULSE_BRIGHT_MS);
+    expect(overlay.render(60)[inputIdx]).toContain(`${textAnsi}>`);
+
+    nowMs += TYPING_PULSE_TOTAL_MS;
+    vi.advanceTimersByTime(TYPING_PULSE_TOTAL_MS);
+    expect(overlay.render(60)[topIdx]).not.toContain(accentAnsi);
+
+    // Submit plays hairline sweep
+    overlay.handleInput("\r");
+    expect(overlay.render(60)[topIdx]).toContain(`\x1b[1m${accentAnsi}`);
+    overlay.dispose();
+  });
+
+  it("wires registerBtwExtension to config defaults, live /effects toggles, Todo fireworks, NO_COLOR/TERM=dumb, /clear, session_tree, /reload & non-TUI", async () => {
+    vi.useFakeTimers();
+    const teaHome = makeTempDir("tea-btw-fx-home-");
+    const cwd = makeTempDir("tea-btw-fx-cwd-");
+    const env: NodeJS.ProcessEnv = { ...process.env, TEA_HOME: teaHome, TERM: "xterm-256color" };
+    delete env.NO_COLOR;
+    const accentAnsi = TAG_THEME.fg("accent", "").replace("\x1b[0m", "");
+
+    const handlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => unknown>>();
+    const shortcuts = new Map<string, { handler: (ctx: ExtensionContext) => void }>();
+    const bus = new Map<string, Set<(payload: unknown) => void>>();
+    let mountedOverlay: TeaBtwOverlay | null = null;
+    const tui = createStubTui();
+
+    const pi = {
+      on: (ev: string, fn: (e: unknown, c: ExtensionContext) => unknown) => {
+        handlers.set(ev, [...(handlers.get(ev) ?? []), fn]);
+      },
+      registerCommand() {},
+      registerShortcut: (key: string, spec: { handler: (ctx: ExtensionContext) => void }) => {
+        shortcuts.set(key, spec);
+      },
+      getThinkingLevel: () => "medium",
+      events: {
+        on(ch: string, fn: (payload: unknown) => void) {
+          const set = bus.get(ch) ?? new Set();
+          set.add(fn);
+          bus.set(ch, set);
+          return () => { set.delete(fn); };
+        },
+        emit(ch: string, payload: unknown) {
+          for (const fn of bus.get(ch) ?? []) fn(payload);
+        },
+      },
+    } as unknown as ExtensionAPI;
+
+    const ctx = {
+      cwd,
+      mode: "tui",
+      hasUI: true,
+      model: { id: "gpt-5" },
+      sessionManager: { getBranch: () => [], getEntries: () => [] },
+      ui: {
+        notify() {},
+        setWidget() {},
+        custom: (factory: (t: unknown, theme: FooterThemeAdapter, kb: unknown, done: () => void) => TeaBtwOverlay) =>
+          new Promise<void>((resolve) => {
+            mountedOverlay = factory(tui, TAG_THEME, {}, () => {
+              mountedOverlay = null;
+              resolve();
+            });
+            mountedOverlay.focused = true;
+          }),
+      },
+    } as unknown as ExtensionContext;
+
+    registerBtwExtension(pi, env);
+    for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
+
+    // Open BTW via Ctrl+\ -> default Power Mode activates on typing
+    shortcuts.get("ctrl+\\")!.handler(ctx);
+    expect(mountedOverlay).not.toBeNull();
+    mountedOverlay!.handleInput("a");
+    mountedOverlay!.handleInput("b");
+    const powerRows = mountedOverlay!.render(60);
+    for (const row of powerRows) expect(measureVisibleWidth(row)).toBe(60);
+    expect(powerRows[powerRows.length - 4]).toContain(accentAnsi);
+    expect(stripAnsi(powerRows[powerRows.length - 3]!)).toContain("2×");
+
+    // Live /effects off cancels effects immediately and removes sky row
+    pi.events.emit(TUI_EFFECTS_CHANGED_EVENT, { mode: "off", preset: "jade", enabled: false });
+    const offRows = mountedOverlay!.render(60);
+    expect(offRows[offRows.length - 3]).not.toContain(accentAnsi);
+    expect(stripAnsi(offRows[offRows.length - 2]!)).toContain("> ab");
+
+    // Live /effects subtle switches to compact 3-row subtle pulse
+    pi.events.emit(TUI_EFFECTS_CHANGED_EVENT, { mode: "subtle", preset: "jade", enabled: true });
+    mountedOverlay!.handleInput("c");
+    const subtleRows = mountedOverlay!.render(60);
+    expect(subtleRows[subtleRows.length - 3]).toContain(`\x1b[1m${accentAnsi}`);
+    expect(stripAnsi(subtleRows[subtleRows.length - 2]!)).toContain("> abc");
+
+    // Live /effects power + Todo fireworks burst populates BTW sky row when mounted & focused
+    pi.events.emit(TUI_EFFECTS_CHANGED_EVENT, { mode: "power", preset: "flames", enabled: true });
+    pi.events.emit(TUI_POWER_BURST_EVENT, { kind: "todo_complete", count: 1 });
+    vi.advanceTimersByTime(60);
+    const burstRows = mountedOverlay!.render(60);
+    expect(stripAnsi(burstRows[burstRows.length - 3]!).trim().length).toBeGreaterThan(0);
+
+    // Minimize via Ctrl+\ -> Todo bursts while minimized do NOT tick overlay
+    shortcuts.get("ctrl+\\")!.handler(ctx);
+    expect(mountedOverlay).toBeNull();
+    const rendersAfterMinimize = tui.renderCount;
+    pi.events.emit(TUI_POWER_BURST_EVENT, { kind: "todo_complete", count: 1 });
+    vi.advanceTimersByTime(200);
+    expect(tui.renderCount).toBe(rendersAfterMinimize);
+
+    // Reopen and submit /clear -> disposes submit burst timer cleanly with zero subsequent renders
+    shortcuts.get("ctrl+\\")!.handler(ctx);
+    expect(mountedOverlay).not.toBeNull();
+    mountedOverlay!.handleInput("\x15");
+    for (const ch of "/clear") mountedOverlay!.handleInput(ch);
+    mountedOverlay!.handleInput("\r");
+    expect(mountedOverlay).toBeNull();
+    const rendersAfterClear = tui.renderCount;
+    vi.advanceTimersByTime(500);
+    expect(tui.renderCount).toBe(rendersAfterClear);
+
+    // session_tree disposes active drawer & timers cleanly
+    shortcuts.get("ctrl+\\")!.handler(ctx);
+    expect(mountedOverlay).not.toBeNull();
+    mountedOverlay!.handleInput("k");
+    for (const fn of handlers.get("session_tree") ?? []) await fn({}, ctx);
+    expect(mountedOverlay).toBeNull();
+    const rendersAfterTree = tui.renderCount;
+    vi.advanceTimersByTime(500);
+    expect(tui.renderCount).toBe(rendersAfterTree);
+
+    // session_shutdown unsubscribes all bus listeners, and a subsequent session_start (/reload) re-subscribes once
+    for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, ctx);
+    expect(bus.get(TUI_EFFECTS_CHANGED_EVENT)?.size ?? 0).toBe(0);
+    expect(bus.get(TUI_POWER_BURST_EVENT)?.size ?? 0).toBe(0);
+
+    for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
+    expect(bus.get(TUI_EFFECTS_CHANGED_EVENT)?.size).toBe(1);
+    expect(bus.get(TUI_POWER_BURST_EVENT)?.size).toBe(1);
+
+    // Non-TUI session_start keeps effects off and never mounts drawer
+    for (const fn of handlers.get("session_start") ?? []) await fn({}, { ...ctx, hasUI: false, mode: "print" } as ExtensionContext);
+    shortcuts.get("ctrl+\\")!.handler({ ...ctx, hasUI: false, mode: "print" } as ExtensionContext);
+    expect(mountedOverlay).toBeNull();
+    for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, ctx);
+
+    // Both NO_COLOR=1 and TERM=dumb mute BTW effects even if TUI_EFFECTS_CHANGED_EVENT fires
+    for (const mutedEnv of [{ ...env, NO_COLOR: "1" }, { ...env, TERM: "dumb" }]) {
+      const mHandlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => unknown>>();
+      const mShortcuts = new Map<string, { handler: (ctx: ExtensionContext) => void }>();
+      const mBus = new Map<string, Set<(payload: unknown) => void>>();
+      let mOverlay: TeaBtwOverlay | null = null;
+      const mPi = {
+        ...pi,
+        on: (ev: string, fn: (e: unknown, c: ExtensionContext) => unknown) => {
+          mHandlers.set(ev, [...(mHandlers.get(ev) ?? []), fn]);
+        },
+        registerShortcut: (key: string, spec: { handler: (ctx: ExtensionContext) => void }) => {
+          mShortcuts.set(key, spec);
+        },
+        events: {
+          on(ch: string, fn: (payload: unknown) => void) {
+            const set = mBus.get(ch) ?? new Set();
+            set.add(fn);
+            mBus.set(ch, set);
+            return () => { set.delete(fn); };
+          },
+          emit(ch: string, payload: unknown) {
+            for (const fn of mBus.get(ch) ?? []) fn(payload);
+          },
+        },
+      } as unknown as ExtensionAPI;
+      const mCtx = {
+        ...ctx,
+        ui: {
+          notify() {},
+          setWidget() {},
+          custom: (factory: (t: unknown, theme: FooterThemeAdapter, kb: unknown, done: () => void) => TeaBtwOverlay) =>
+            new Promise<void>(() => {
+              mOverlay = factory(createStubTui(), TAG_THEME, {}, () => { mOverlay = null; });
+              mOverlay.focused = true;
+            }),
+        },
+      } as unknown as ExtensionContext;
+      registerBtwExtension(mPi, mutedEnv);
+      mShortcuts.get("ctrl+\\")!.handler(mCtx);
+      expect(mOverlay).not.toBeNull();
+      mPi.events.emit(TUI_EFFECTS_CHANGED_EVENT, { mode: "power", preset: "jade", enabled: true });
+      mOverlay!.handleInput("x");
+      const mRows = mOverlay!.render(60);
+      expect(mRows[mRows.length - 3]).not.toContain(accentAnsi);
+      for (const fn of mHandlers.get("session_shutdown") ?? []) await fn({}, mCtx);
+    }
   });
 });

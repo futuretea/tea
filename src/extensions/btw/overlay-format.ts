@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type KeyId, Markdown, type MarkdownTheme, matchesKey, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, type KeyId, Markdown, type MarkdownTheme, matchesKey, stripTerminalSequences } from "@earendil-works/pi-tui";
 import type { BtwThreadMode } from "../../core/btw/side-session.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../core/guard/terminal-sanitize.js";
 import { alignRowWithDroppableHint } from "../../core/tui/row-layout.js";
@@ -9,9 +9,12 @@ import {
   formatActionHintItems,
   renderDockHairline,
 } from "../../core/tui/action-hint.js";
-import { measureVisibleWidth } from "../../core/tui/tui-primitives.js";
+import { resolveTypingPromptStyle } from "../../core/tui/terminal-ux.js";
+import { measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
 import { renderUserBannerLines } from "../../core/tui/tool-codeblock-render.js";
 import type { TeaTurnTimingData } from "../../core/tui/turn-telemetry.js";
+import { formatGhostPlaceholderLine } from "../tui/prompt-suggestion-controller.js";
+import type { ComposerEffectsHost } from "../tui/terminal-ux/composer-effects-host.js";
 
 const BRACKETED_PASTE_START = "\x1b[200~";
 const BRACKETED_PASTE_END = "\x1b[201~";
@@ -23,6 +26,8 @@ export function sanitizeBtwMultilineText(text: string): string {
 export interface BtwOverlayTheme {
   fg(color: string, text: string): string;
   bold(text: string): string;
+  getFgAnsi?(color: string): string;
+  readonly appearance?: string;
 }
 
 export type BtwBlock =
@@ -132,11 +137,13 @@ export function matchSpecialKey(data: string): BtwSpecialKey | null {
   return null;
 }
 
-export function extractInsertableText(data: string): string | null {
+export function extractInsertableText(data: string, insideBracketedPaste = false): string | null {
   let raw = data;
   if (raw.startsWith(BRACKETED_PASTE_START)) {
     raw = raw.slice(BRACKETED_PASTE_START.length);
     if (raw.endsWith(BRACKETED_PASTE_END)) raw = raw.slice(0, -BRACKETED_PASTE_END.length);
+  } else if (insideBracketedPaste) {
+    raw = raw.replaceAll(BRACKETED_PASTE_START, "").replaceAll(BRACKETED_PASTE_END, "");
   } else if (raw.startsWith("\x1b")) {
     return null;
   }
@@ -308,6 +315,90 @@ function buildBtwHeaderHintCandidates(
     [toggleMain, escItem],
     [escItem],
   ];
+}
+
+export function buildBtwInputBody(params: {
+  readonly draft: string;
+  readonly cursorPos: number;
+  readonly outerWidth: number;
+  readonly focused: boolean;
+  readonly busy: boolean;
+  readonly suggestion: string | null;
+  readonly theme: BtwOverlayTheme;
+}): { readonly body: string; readonly hasGhostOverlay: boolean } {
+  const { draft, cursorPos, outerWidth, focused, busy, suggestion, theme } = params;
+  if (suggestion) {
+    return {
+      body: formatGhostPlaceholderLine(suggestion, Math.max(1, outerWidth - 3), 0, focused, theme),
+      hasGhostOverlay: true,
+    };
+  }
+  if (!draft && !focused) {
+    const hint = busy ? "Working... (Esc to stop)" : "Type a side question...";
+    return { body: theme.fg("dim", hint), hasGhostOverlay: true };
+  }
+  const budget = Math.max(1, outerWidth - 4);
+  const { before, after } = sliceDraftAroundCursor(draft, cursorPos, budget);
+  if (!focused) return { body: `${before}${after}`, hasGhostOverlay: false };
+  const firstAfter = Array.from(after)[0];
+  const highlighted = firstAfter ? `\x1b[7m${firstAfter}\x1b[0m${after.slice(firstAfter.length)}` : "\x1b[7m \x1b[0m";
+  return { body: `${before}${CURSOR_MARKER}${highlighted}`, hasGhostOverlay: false };
+}
+
+export function frameBtwRow(content: string, innerWidth: number): string {
+  const clipped = truncateAnsiToWidth(content, innerWidth);
+  const pad = " ".repeat(Math.max(0, innerWidth - measureVisibleWidth(clipped)));
+  return `${clipped}${pad}`;
+}
+
+export function renderBtwComposerRows(params: {
+  readonly effectsHost: ComposerEffectsHost;
+  readonly draft: string;
+  readonly cursorPos: number;
+  readonly outerWidth: number;
+  readonly terminalRows: number | undefined;
+  readonly includeBorders: boolean;
+  readonly focused: boolean;
+  readonly busy: boolean;
+  readonly suggestion: string | null;
+  readonly nowMs: number;
+  readonly theme: BtwOverlayTheme;
+}): { readonly topBorder: string; readonly skyRow: string | null; readonly input: string; readonly bottomBorder: string } {
+  const { effectsHost, outerWidth, terminalRows, includeBorders, focused, nowMs, theme } = params;
+  const promptSnapshot = effectsHost.resolvePromptSnapshot(focused, nowMs);
+  const { body, hasGhostOverlay } = buildBtwInputBody(params);
+  const inset = includeBorders && outerWidth >= 6 ? 1 : 0;
+  const borderPlain = !includeBorders ? "" : inset > 0 ? `╶${"─".repeat(outerWidth - 4)}╴` : "─".repeat(outerWidth);
+  const baseRule = !includeBorders
+    ? ""
+    : inset > 0
+      ? ` ${theme.fg("borderMuted", borderPlain)} `
+      : theme.fg("borderMuted", borderPlain);
+  const decorated = effectsHost.decorateRender({
+    lines: [baseRule, body, baseRule],
+    bottomIdx: 2,
+    width: outerWidth,
+    terminalRows,
+    gutterWidth: 3,
+    topBorderPlain: borderPlain,
+    topBorderInset: inset,
+    bottomBorderPlain: borderPlain,
+    bottomBorderInset: inset,
+    baseBorderColor: "borderMuted",
+    hasGhostOverlay,
+    nowMs,
+    theme,
+    subtleSnapshot: promptSnapshot,
+  });
+  const style = resolveTypingPromptStyle({ baseColor: "dim", focused, snapshot: promptSnapshot });
+  const glyph = theme.fg(style.color, ">");
+  const prefix = ` ${style.bold ? theme.bold(glyph) : glyph} `;
+  return {
+    topBorder: frameBtwRow(decorated.lines[0] ?? baseRule, outerWidth),
+    skyRow: includeBorders && decorated.skyRow !== null ? frameBtwRow(decorated.skyRow, outerWidth) : null,
+    input: frameBtwRow(`${prefix}${decorated.lines[1] ?? body}`, outerWidth),
+    bottomBorder: frameBtwRow(decorated.lines[2] ?? baseRule, outerWidth),
+  };
 }
 
 export function renderBtwHeaderRow(params: {

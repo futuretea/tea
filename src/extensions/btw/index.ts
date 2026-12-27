@@ -2,9 +2,19 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { type BtwSideSession, type BtwThreadMode, createBtwSideSession, formatBtwHandoffThread } from "../../core/btw/side-session.js";
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import {
+  DEFAULT_EFFECTS_PRESET,
+  TUI_EFFECTS_CHANGED_EVENT,
+  TUI_POWER_BURST_EVENT,
+  isTerminalColorDisabled,
+  normalizeEffectsDisplayMode,
+  normalizeEffectsPreset,
+  resolveEffectiveEffectsState,
+} from "../../core/config/display-config.js";
 import { SessionModelRuntimeCache } from "../../core/guard/session/usage-bridge.js";
 import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
 import { isSessionPlanReadonlyActive } from "../plan/plan-state.js";
+import type { PromptEffectsState } from "../tui/terminal-ux/composer-effects-host.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import { BTW_USAGE, parseBtwCommandArgs, registerBtwSlashCommand } from "./commands.js";
 import {
@@ -21,6 +31,7 @@ import {
   attachBtwMainActivityListeners,
   readBtwMainSessionSnapshot,
 } from "./main-activity.js";
+import { type TeaBtwOverlay } from "./overlay.js";
 import { registerBtwToggleShortcuts } from "./overlay-format.js";
 import { BtwSuggestionController, resolveBtwSessionModelAndEffort } from "./suggestion.js";
 
@@ -260,10 +271,99 @@ async function dispatchBtwCommand(
   await handleBtwAskStyleCommand(ctrl, pi, ctx, env, parsed.mode, parsed.rest, parsed.fresh);
 }
 
+function bindBtwEffectsBus(
+  pi: ExtensionAPI,
+  onEffectsChanged: (payload: unknown) => void,
+  onPowerBurst: (payload: unknown) => void,
+): (() => void)[] {
+  const unsubs: (() => void)[] = [];
+  if (typeof pi.events?.on !== "function") return unsubs;
+  const offChanged = pi.events.on(TUI_EFFECTS_CHANGED_EVENT, onEffectsChanged);
+  if (typeof offChanged === "function") unsubs.push(offChanged);
+  const offBurst = pi.events.on(TUI_POWER_BURST_EVENT, onPowerBurst);
+  if (typeof offBurst === "function") unsubs.push(offBurst);
+  return unsubs;
+}
+
+function resolveBtwEffectsFromContext(ctx: ExtensionContext, env: NodeJS.ProcessEnv): PromptEffectsState {
+  if (!isInteractiveTuiMode(ctx)) return { mode: "off", preset: DEFAULT_EFFECTS_PRESET };
+  const display = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display;
+  const eff = resolveEffectiveEffectsState(display, env);
+  return { mode: eff.mode, preset: eff.preset };
+}
+
+function parseBtwEffectsChangedEvent(
+  payload: unknown,
+  current: PromptEffectsState,
+  env: NodeJS.ProcessEnv,
+): PromptEffectsState | null {
+  const rec = payload as { mode?: unknown; preset?: unknown; enabled?: unknown } | undefined;
+  const rawMode = normalizeEffectsDisplayMode(rec?.mode ?? rec?.enabled);
+  if (!rawMode) return null;
+  return {
+    mode: isTerminalColorDisabled(env) ? "off" : rawMode,
+    preset: normalizeEffectsPreset(rec?.preset) ?? current.preset,
+  };
+}
+
+function createBtwEffectsController(
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv,
+  getTarget: () => { readonly overlay: TeaBtwOverlay | null; readonly mounted: boolean },
+) {
+  let state: PromptEffectsState = { mode: "off", preset: DEFAULT_EFFECTS_PRESET };
+  let loaded = false;
+  let unsubs: (() => void)[] = [];
+
+  const handleEffectsChanged = (payload: unknown) => {
+    const next = parseBtwEffectsChangedEvent(payload, state, env);
+    if (!next) return;
+    const modeChanged = next.mode !== state.mode;
+    state = next;
+    loaded = true;
+    const { overlay, mounted } = getTarget();
+    if (next.mode === "off" || modeChanged) overlay?.disposeEffects();
+    if (mounted) overlay?.refreshEffects();
+  };
+
+  const handlePowerBurst = (payload: unknown) => {
+    const { overlay, mounted } = getTarget();
+    const kind = (payload as { kind?: unknown } | undefined)?.kind;
+    if (mounted && (kind === "todo_item" || kind === "todo_complete")) overlay?.triggerPowerBurst(kind);
+  };
+
+  const subscribe = () => {
+    if (unsubs.length === 0) unsubs = bindBtwEffectsBus(pi, handleEffectsChanged, handlePowerBurst);
+  };
+
+  const syncFromContext = (ctx: ExtensionContext) => {
+    state = resolveBtwEffectsFromContext(ctx, env);
+    loaded = true;
+    subscribe();
+  };
+
+  return {
+    getState: (): PromptEffectsState => state,
+    ensureLoaded(ctx: ExtensionContext) {
+      if (!loaded) syncFromContext(ctx);
+    },
+    onSessionStart(ctx: ExtensionContext) {
+      syncFromContext(ctx);
+    },
+    subscribe,
+    shutdown() {
+      for (const off of unsubs.splice(0)) off();
+      loaded = false;
+      state = { mode: "off", preset: DEFAULT_EFFECTS_PRESET };
+    },
+  };
+}
+
 export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
   const suggestions = new BtwSuggestionController(pi, env, () => {
     ctrl.overlay?.refreshSuggestion();
   });
+  const effects = createBtwEffectsController(pi, env, () => ctrl);
   const ctrl: BtwController = {
     pi,
     session: null,
@@ -279,6 +379,7 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
     activeCtx: null,
     dockWidgetMounted: false,
     dockWidgetRender: null,
+    effects,
     suggestions,
     runtimeCache: new SessionModelRuntimeCache(),
     mainActivity: new BtwMainActivityTracker(),
@@ -288,10 +389,12 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
     },
   };
 
+  effects.subscribe();
   pi.on("session_start", (_event, ctx) => {
     disposeAll(ctrl);
     ctrl.mainActivity.reset();
     ctrl.activeCtx = ctx;
+    effects.onSessionStart(ctx);
     ctrl.runtimeCache.warm(resolveTeaHome(env));
   });
   pi.on("session_tree", (_event, ctx) => {
@@ -300,6 +403,7 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
     ctrl.activeCtx = ctx;
   });
   pi.on("session_shutdown", () => {
+    effects.shutdown();
     ctrl.mainActivity.reset();
     disposeAll(ctrl);
   });
