@@ -37,7 +37,7 @@ export interface TeaQuestionInteractionRequest {
   readonly questions: readonly TeaQuestionSpec[];
 }
 
-export type TeaConfirmCategory = "git-write-auth" | "prefix-rule-prompt";
+export type TeaConfirmCategory = "git-write-auth" | "prefix-rule-prompt" | "mcp-readonly-prompt";
 
 export interface TeaConfirmInteractionRequest {
   readonly kind: "confirm";

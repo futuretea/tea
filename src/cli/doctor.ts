@@ -38,6 +38,7 @@ import {
   parseDoctorArgs,
 } from "./doctor-format.js";
 import { hasConfiguredAuthFile } from "./init.js";
+import { inspectDoctorMcp } from "./doctor-mcp.js";
 import { readBundledPiVersion, resolvePiExecutable } from "./pi-runner.js";
 import { installHerdrPiIntegration } from "./herdr-integration.js";
 
@@ -147,6 +148,7 @@ function collectBlockingIssues(args: {
   piOk: boolean;
   trustCorrupt: boolean;
   configErrors: readonly string[];
+  mcpErrors?: readonly string[];
   gates: DoctorReport["gates"];
   subagentModelChecks: readonly DoctorSubagentModelCheck[];
   routingModelChecks: readonly DoctorRoutingModelCheck[];
@@ -158,6 +160,7 @@ function collectBlockingIssues(args: {
   if (!args.piOk) issues.push("Pi runtime (>= 1.9.0) is unavailable.");
   if (args.trustCorrupt) issues.push("Project trust ledger (trust.json) is corrupted.");
   for (const err of args.configErrors) issues.push(`Config error: ${err}`);
+  for (const err of args.mcpErrors ?? []) issues.push(`MCP config error: ${err}`);
   for (const g of args.gates) {
     if (g.enabled && g.onMissing === "block" && !g.binaryFound) {
       issues.push(`Required gate '${g.id}' binary not found (onMissing=block).`);
@@ -389,11 +392,13 @@ function buildDoctorReportInternal(
   const ledgerInfo = listTrustedProjects(teaHome);
   const probeEnv = withBundledToolsPath(env, effective.bundledExtensions);
   const gates = buildGateReports(effective.gates, teaHome, cwd, probeEnv);
+  const mcp = inspectDoctorMcp(teaHome, cwd);
   const blockingIssues = collectBlockingIssues({
     nodeOk,
     piOk: pi.ok,
     trustCorrupt: ledgerInfo.corrupt,
     configErrors,
+    mcpErrors: mcp.errors,
     gates,
     subagentModelChecks: [],
     routingModelChecks: [],
@@ -412,6 +417,7 @@ function buildDoctorReportInternal(
     },
     bundledExtensions: effective.bundledExtensions,
     bundledTools: probeBundledTools(cwd, env),
+    mcp,
     config: { sources, warnings: configWarnings, errors: configErrors },
     mounts: buildDoctorMountsReport(effective, cwd),
     guardrails: {
@@ -461,6 +467,7 @@ export async function buildDoctorReportAsync(cwd: string, env: NodeJS.ProcessEnv
     piOk: report.pi.ok,
     trustCorrupt: report.trustLedger.corrupt,
     configErrors: report.config.errors,
+    mcpErrors: report.mcp.errors,
     gates: report.gates,
     subagentModelChecks,
     routingModelChecks,

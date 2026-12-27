@@ -543,12 +543,12 @@ describe("Batch 3 mounts packs (prompts/themes), CJK tokens, frozen snapshots, a
       "review-code",
       "tea-config",
       "tea-guard",
-      "tea-mcp",
       "tea-memory",
       "tea-workflow",
       "using-tea-stack",
       "write-plan",
     ]);
+    expect(mounts.skills.manual.map((s) => s.name)).toContain("tea-mcp");
 
     // 2. Layer 2 model/effort override without explicit capability preserves readonly-shell
     writeFileSync(

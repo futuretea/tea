@@ -112,7 +112,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 - `goal`: bundled `@narumitw/pi-goal` (`/goal`, config at `<TEA_HOME>/pi-goal.json`).
 - `teaConfig`: bundled `tea-config` and `html-view` skills (lowest mount priority; shadowed by user skills of the same name).
 - `teaStack`: vendored `tea-stack` rules/skills + `code-reviewer` agent (defaults to `readonly-shell`).
-- `teaMcp`: bundled `tea-mcp` CLI + `tea-mcp` skill.
+- `teaMcp`: unified `tea-mcp` integration—backs Tea's `/mcp` Pi extension (replacing Pi's built-in `mcp` extension while preserving `codemode` and `tool_search`), unified `tea mcp` CLI (`add`/`remove`/`list`/`login`/`logout` + `tea-mcp` passthrough) sharing `<TEA_HOME>/mcp.json`, OS Keychain OAuth credentials, and persistent detached bridges, plus the bundled `tea-mcp` CLI skill (defaulted to `manual` tier so it loads on `/skill:tea-mcp`, overridable via `mounts.skillTiers`). Set `teaMcp: false` to disable the unified bridge extension and fall back to Pi's built-in MCP client.
 - `teaGuard`: bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate.
 - `teaMemory`: bundled `tea-memory` CLI + `tea-memory` skill + `/memory` extension (stays silently in standby until initialized via `tea memory init` or `/memory add <fact>`).
 - `teaWorkflow`: bundled `tea-workflow` CLI + `tea-workflow` skill + `/wf` observer & `run.json`/`.run.lock` guard.

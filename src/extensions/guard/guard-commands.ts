@@ -16,6 +16,7 @@ import {
   detectGitWriteSubcommand,
   isShellMutatingCommand,
 } from "../../core/guardrails.js";
+import type { ToolGuardAnnotations } from "../../core/guard/tool-call/mcp-readonly-guard.js";
 import { canonicalizePathBestEffort } from "../../core/protected-paths.js";
 import type { TeaInteractionBridge } from "../session/interaction-bridge.js";
 
@@ -82,11 +83,11 @@ export function buildReadonlyTransitionMessage(
 export function lookupToolAnnotations(
   pi: ExtensionAPI,
   toolName: string,
-): { readOnlyHint?: boolean } | undefined {
+): ToolGuardAnnotations | undefined {
   if (typeof pi.getAllTools !== "function") return undefined;
   try {
     const found = pi.getAllTools().find((t) => t.name === toolName);
-    return found?.annotations;
+    return found?.annotations as ToolGuardAnnotations | undefined;
   } catch {
     return undefined;
   }

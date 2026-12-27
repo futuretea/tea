@@ -4,6 +4,7 @@ import type { BundledExtensionsConfig, SubagentCapability, SubagentEffort } from
 import type { DoctorWebCheck } from "../core/config/web/auth.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import type { SkillBudgetReport } from "../core/mounts.js";
+import type { DoctorMcpReport } from "./doctor-mcp.js";
 
 export interface DoctorSubagentModelCheck {
   role: string;
@@ -40,6 +41,7 @@ export interface DoctorReport {
     teaMemory: { available: boolean; source?: string };
     teaWorkflow: { available: boolean; source?: string };
   };
+  mcp: DoctorMcpReport;
   config: { sources: string[]; warnings: string[]; errors: string[] };
   mounts: {
     packsCount: number;
@@ -136,6 +138,9 @@ function collectDoctorNextSteps(report: DoctorReport): string[] {
   if (!report.webCheck.ok) {
     steps.push("Configure web search credentials (DEEPSEEK_API_KEY / MOONSHOT_API_KEY / ZAI_API_KEY or '/login') or run '/web off'.");
   }
+  if (report.mcp.errors.length > 0) {
+    steps.push("Fix MCP server configuration errors in mcp.json (run 'tea mcp list' or '/mcp').");
+  }
   if (report.trustLedger.corrupt) {
     steps.push(`Inspect or repair corrupted trust store at ${sanitizeTerminalInlineText(join(report.profile.teaHome, "trust.json"))}.`);
   }
@@ -149,6 +154,20 @@ function formatWebDoctorLine(webCheck: DoctorWebCheck): string {
   if (webCheck.status === "disabled") return "- Web Search: disabled (web.enabled=false)";
   if (webCheck.status === "unconfigured") return "- Web Search: inactive (unconfigured)";
   return `- Web Search: ERROR (${sanitizeTerminalInlineText(webCheck.error ?? "misconfigured")})`;
+}
+
+function formatMcpDoctorLine(mcp: DoctorMcpReport): string {
+  if (mcp.errors.length > 0) {
+    return `- MCP (mcp.json): ERROR (${mcp.errors.length} config issue${mcp.errors.length === 1 ? "" : "s"})`;
+  }
+  if (mcp.enabledCount === 0 && mcp.disabledCount === 0) {
+    return "- MCP (mcp.json): unconfigured (use 'tea mcp add' or '/mcp')";
+  }
+  const ex = mcp.exposures;
+  const parts = [`codemode=${ex.codemode}`, `deferred=${ex.deferred}`, `direct=${ex.direct}`];
+  if (ex.hidden > 0) parts.push(`hidden=${ex.hidden}`);
+  const disabledPart = mcp.disabledCount > 0 ? ` | ${mcp.disabledCount} disabled` : "";
+  return `- MCP (mcp.json): ${mcp.enabledCount} enabled (${parts.join(", ")})${disabledPart}`;
 }
 
 function formatDoctorHeaderLines(report: DoctorReport): string[] {
@@ -165,6 +184,7 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
     formatMountsLine(report.mounts),
     `- Guardrails: readonly=${onOff(g.readonly)} | gitWriteAuth=${onOff(g.gitWriteAuth)} | secretDrop=${onOff(g.secretDrop)} | protectedPaths=${g.protectedPathsCount}${g.prefixRulesCount > 0 ? ` | prefixRules=${g.prefixRulesCount}` : ""}`,
     formatWebDoctorLine(report.webCheck),
+    formatMcpDoctorLine(report.mcp),
     `- Trust Ledger: ${report.trustLedger.corrupt ? "CORRUPT (fail-closed)" : `${report.trustLedger.entriesCount} approved entries`}`,
   ];
 }
@@ -199,7 +219,7 @@ export function formatDoctorReportLines(report: DoctorReport): string[] {
   for (const issue of report.blockingIssues) {
     lines.push(`  x blocking: ${sanitizeTerminalInlineText(issue)}`);
   }
-  for (const w of [...report.config.warnings, ...report.mounts.warnings]) {
+  for (const w of [...report.config.warnings, ...report.mounts.warnings, ...report.mcp.warnings]) {
     lines.push(`  ! warning: ${sanitizeTerminalInlineText(w)}`);
   }
   for (const step of collectDoctorNextSteps(report)) {

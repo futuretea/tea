@@ -9,6 +9,7 @@ import {
 import { isWatchdogDeltaEvent } from "../core/guard/stream-loop-guard.js";
 import { RtkCommandBridge } from "../core/guard/stream/rtk-bridge.js";
 import { sanitizeOutboundContextEvent } from "../core/guard/context/message-sanitizer.js";
+import type { ToolGuardAnnotations } from "../core/guard/tool-call/mcp-readonly-guard.js";
 import { sanitizeTerminalMultilineText } from "../core/guard/terminal-sanitize.js";
 import {
   applyDefaultBashTimeout,
@@ -160,7 +161,7 @@ function lookupGuardToolAnnotations(
   toolName: string,
   readonlyActive: boolean,
   planActive: boolean,
-): { readOnlyHint?: boolean } | undefined {
+): ToolGuardAnnotations | undefined {
   if ((!readonlyActive && !planActive) || BUILTIN_GUARDED_TOOLS.has(toolName)) return undefined;
   return lookupToolAnnotations(pi, toolName);
 }

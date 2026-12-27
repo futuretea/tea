@@ -3,7 +3,13 @@ import { type PlanModeGuardState, createTempRedirMatcher, evaluatePlanModeGuard 
 import { redactHighConfidenceSecrets, scanHighConfidenceSecrets } from "./guard/secret-redact.js";
 import { type PrefixRuleMatchInfo, evaluatePrefixRulesGuardDecision } from "./guard/shell/prefix-rules.js";
 import { hasAnsiCNulEscape, isBareGitRepoDir } from "./guard/shell/shell-safety.js";
+import { isMcpCliReadonlyBlockedHead } from "./guard/shell/tea-mcp-guard.js";
 import { hasUnsafeShellChars } from "./guard/terminal-sanitize.js";
+import {
+  type McpReadonlyPromptMeta,
+  type ToolGuardAnnotations,
+  evaluateMcpReadonlyToolPolicy,
+} from "./guard/tool-call/mcp-readonly-guard.js";
 import { evaluateWorkflowStateGuard } from "./guard/workflow-run-guard.js";
 import {
   extractFindExecCommands,
@@ -43,7 +49,7 @@ export interface ToolCallGuardInput {
   input: Record<string, unknown>;
   cwd?: string;
   policyBaseCwd?: string;
-  toolAnnotations?: { readOnlyHint?: boolean };
+  toolAnnotations?: ToolGuardAnnotations;
 }
 
 export type GuardrailDecision =
@@ -53,6 +59,7 @@ export type GuardrailDecision =
       ruleId: string;
       reason: string;
       prefixRuleMatch?: PrefixRuleMatchInfo;
+      mcpReadonlyPrompt?: McpReadonlyPromptMeta;
       gitWriteMatched?: boolean;
       gitCommitMatched?: boolean;
     };
@@ -68,52 +75,17 @@ export interface ShellMutationCheckOptions {
 }
 
 const GIT_WRITE_SUBCOMMANDS = new Set([
-  "commit",
-  "push",
-  "rebase",
-  "filter-repo",
-  "filter-branch",
-  "am",
-  "cherry-pick",
-  "merge",
+  "commit", "push", "rebase", "filter-repo", "filter-branch", "am", "cherry-pick", "merge",
 ]);
 
 const READONLY_DIRECT_MUTATOR_BINS = new Set([
-  "mkdir",
-  "rmdir",
-  "touch",
-  "chmod",
-  "chown",
-  "chgrp",
-  "new-item",
+  "mkdir", "rmdir", "touch", "chmod", "chown", "chgrp", "new-item",
 ]);
 
 const GIT_READONLY_MUTATING_SUBCOMMANDS = new Set([
-  "commit",
-  "push",
-  "pull",
-  "rebase",
-  "reset",
-  "checkout",
-  "switch",
-  "clean",
-  "apply",
-  "am",
-  "cherry-pick",
-  "merge",
-  "revert",
-  "add",
-  "rm",
-  "mv",
-  "restore",
-  "clone",
-  "init",
-  "worktree",
-  "update-ref",
-  "gc",
-  "prune",
-  "notes",
-  "submodule",
+  "commit", "push", "pull", "rebase", "reset", "checkout", "switch", "clean",
+  "apply", "am", "cherry-pick", "merge", "revert", "add", "rm", "mv", "restore",
+  "clone", "init", "worktree", "update-ref", "gc", "prune", "notes", "submodule",
 ]);
 
 const PKG_MANAGER_BINS = new Set(["npm", "pnpm", "yarn", "bun"]);
@@ -443,6 +415,18 @@ function formatReadonlyReason(source: ReadonlySource, subject: string, action: "
   return `[guard-readonly] Blocked ${subject} while read-only mode is enabled. Run /readonly off to allow ${action}.`;
 }
 
+function isReadonlyBlockedShellCommand(
+  cmd: string,
+  cwd: string | undefined,
+  allowRedir: (target: string) => boolean,
+): boolean {
+  return (
+    isBareGitShellCommand(cmd, cwd) ||
+    isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir }) ||
+    hasMatchingShellSegment(cmd, isMcpCliReadonlyBlockedHead, 0, { isAllowedRedirTarget: allowRedir })
+  );
+}
+
 function evaluateReadonlyGuard(
   call: ToolCallGuardInput,
   readonlyActive: boolean,
@@ -460,10 +444,17 @@ function evaluateReadonlyGuard(
   if (isShellTool(call.toolName)) {
     const cmd = readShellCommand(call.input);
     const allowRedir = createTempRedirMatcher([call.cwd, call.policyBaseCwd, teaHome]);
-    if (isBareGitShellCommand(cmd, call.cwd) || isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir })) {
+    if (isReadonlyBlockedShellCommand(cmd, call.cwd, allowRedir)) {
       return { action: "block", ruleId: "guard-readonly", reason: formatReadonlyReason(readonlySource, "mutating shell command", "mutations") };
     }
   }
+  const mcpDecision = evaluateMcpReadonlyToolPolicy({
+    toolName: call.toolName,
+    annotations: call.toolAnnotations,
+    mode: "readonly",
+    readonlySource,
+  });
+  if (mcpDecision) return mcpDecision;
   if (call.toolAnnotations?.readOnlyHint === false) {
     return {
       action: "block",
@@ -549,7 +540,7 @@ function evaluateHardGuardrails(
   return (
     evaluateReadonlyGuard(call, readonlyActive, readonlySource, state.teaHome) ??
     evaluatePlanModeGuard(call, state.planMode, (cmd, allowRedir) =>
-      isBareGitShellCommand(cmd, call.cwd) || isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir }),
+      isReadonlyBlockedShellCommand(cmd, call.cwd, allowRedir),
     ) ??
     evaluateProtectedPathsGuard(call, config.protectedPaths ?? []) ??
     (config.protectWorkflowState !== false ? evaluateWorkflowStateGuard(call, state.activeWorkflowRunPaths ?? []) : null) ??

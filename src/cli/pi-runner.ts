@@ -12,6 +12,7 @@ import {
   type TeaResumeHintPayload,
 } from "../core/config-schema.js";
 import { withBundledToolsPath } from "../core/config/bundled-tools.js";
+import { resolveTeaMcpChildEnv } from "../core/config/mcp/session-key.js";
 import { resolveBundledThemePaths, resolveBundledThemesDir } from "../core/config/bundled-themes.js";
 
 const requireFromHere = createRequire(import.meta.url);
@@ -148,8 +149,9 @@ export function buildPiChildEnv(
   bundled: Partial<BundledExtensionsConfig> = { teaMcp: true, teaGuard: true, teaMemory: true, teaWorkflow: true },
 ): NodeJS.ProcessEnv {
   const baseEnv = withBundledToolsPath(env, bundled);
+  const mcpScoped = bundled.teaMcp === false ? baseEnv : resolveTeaMcpChildEnv(teaHome, baseEnv);
   const childEnv: NodeJS.ProcessEnv = {
-    ...baseEnv,
+    ...mcpScoped,
     PI_CODING_AGENT_DIR: teaHome,
     TEA_HOME: teaHome,
   };

@@ -23,6 +23,7 @@ import {
 } from "./side-session-events.js";
 import type { GuardrailsConfig } from "../config-schema.js";
 import type { PlanModeGuardState } from "../guard/plan-guard.js";
+import type { ToolGuardAnnotations } from "../guard/tool-call/mcp-readonly-guard.js";
 import { sanitizeOutboundContextEvent } from "../guard/context/message-sanitizer.js";
 import {
   READONLY_SUBAGENT_EXCLUDED_TOOLS,
@@ -84,13 +85,19 @@ function evaluateBtwToolBlock(args: {
   mode: BtwThreadMode;
   allowedTools: ReadonlySet<string>;
   policy: BtwGuardPolicy;
+  toolAnnotations?: ToolGuardAnnotations;
 }): string | null {
   if (!args.allowedTools.has(args.toolName)) {
     return `[guard-btw-tool] Tool "${args.toolName}" is not permitted in BTW ${args.mode} mode.`;
   }
   const effectiveReadonly = args.mode === "readonly" || args.policy.readonlyModeEnabled;
   const decision = evaluateToolCallGuardrail(
-    { toolName: args.toolName, input: args.input, cwd: args.cwd },
+    {
+      toolName: args.toolName,
+      input: args.input,
+      cwd: args.cwd,
+      ...(args.toolAnnotations ? { toolAnnotations: args.toolAnnotations } : {}),
+    },
     args.policy.guardrails,
     {
       readonlyModeEnabled: effectiveReadonly,
@@ -147,6 +154,10 @@ function createBtwGuardExtension(options: {
       };
     });
     pi.on("tool_call", (event) => {
+      const toolAnnotations =
+        typeof pi.getAllTools === "function"
+          ? (pi.getAllTools().find((t) => t.name === event.toolName)?.annotations as ToolGuardAnnotations | undefined)
+          : undefined;
       const reason = evaluateBtwToolBlock({
         toolName: event.toolName,
         input: (event.input ?? {}) as Record<string, unknown>,
@@ -155,6 +166,7 @@ function createBtwGuardExtension(options: {
         mode: options.mode,
         allowedTools: options.allowedTools,
         policy: options.getPolicy(),
+        toolAnnotations,
       });
       if (reason) return { block: true, reason };
       applyDefaultBashTimeout(event.toolName, event.input as Record<string, unknown> | undefined);

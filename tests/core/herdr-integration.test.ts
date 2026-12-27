@@ -366,6 +366,7 @@ describe("tea doctor --install-herdr CLI wiring", () => {
       "config",
       "gates",
       "guardrails",
+      "mcp",
       "mounts",
       "node",
       "ok",

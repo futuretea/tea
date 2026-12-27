@@ -25,6 +25,7 @@ import { registerRouterExtension } from "./router/index.js";
 import { registerInteractionBridgeExtension } from "./session/interaction-bridge.js";
 import { registerAnnouncedNextStepExtension } from "./session/announced-next-step-ext.js";
 import { registerCompactionCacheExtension } from "./session/compaction-cache-ext.js";
+import { registerTeaMcpExtension } from "./session/mcp/index.js";
 import { registerSessionRefExtension } from "./session/session-ref-ext.js";
 import { registerAutoUpdateExtension } from "./session/auto-update-ext.js";
 import { getSharedBgProcessManager } from "../core/tui/bg-process-manager.js";
@@ -49,6 +50,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   const { canSuggestAdvisor } = registerAdvisorExtension(pi, env);
   registerToolCallHealExtension(pi, env);
   registerStreamResilienceExtension(pi, env);
+  registerTeaMcpExtension(pi, env);
   const { markWorkspaceMutated } = registerGuardGateExtension(pi, env, { canSuggestAdvisor, interactionBridge });
   registerWebToolsExtension(pi, env);
   registerPlanExtension(pi, env, { interactionBridge });

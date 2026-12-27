@@ -1,0 +1,231 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
+import { isTeaMcpBridgeCapable } from "../../../core/config/mcp/session-key.js";
+import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
+import { redactHighConfidenceSecrets } from "../../../core/guard/secret-redact.js";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../../core/guard/terminal-sanitize.js";
+import { verifyProjectTrust } from "../../../core/trust-ledger.js";
+import { isInteractiveTuiMode } from "../branch-state.js";
+import { TeaMcpBridgeManager } from "./bridge-manager.js";
+import { formatMcpPlainStatus, openTeaMcpPanel } from "./panel-host.js";
+import { createMcpNamespaceName, renderMcpServersPromptSection } from "./tool-adapter.js";
+
+const RESOURCE_TOOL_NAMES = new Set([
+  "list_mcp_resources",
+  "list_mcp_resource_templates",
+  "read_mcp_resource",
+]);
+
+const MCP_SUBCOMMANDS = ["status", "reconnect", "login", "logout", "logs"];
+
+function comparableName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function reachesServer(reach: "all" | readonly string[], serverName: string): boolean {
+  if (reach === "all") return true;
+  const ns = comparableName(createMcpNamespaceName(serverName));
+  return reach.some((word) => comparableName(word).includes(ns));
+}
+
+function safeNotifyError(err: string): string {
+  return sanitizeTerminalInlineText(redactHighConfidenceSecrets(err).text);
+}
+
+async function handleMcpTargetAction(
+  sub: "login" | "logout" | "logs",
+  target: string | undefined,
+  ctx: ExtensionContext,
+  manager: TeaMcpBridgeManager,
+  teaHome: string,
+  registerCloser: (closer: (() => void) | null) => void,
+): Promise<void> {
+  if (!target) {
+    ctx.ui.notify(`Usage: /mcp ${sub} <server>`, "warning");
+    return;
+  }
+  const safeTarget = sanitizeTerminalInlineText(target);
+  if (sub === "logout") {
+    const err = await manager.signOut(target);
+    ctx.ui.notify(
+      err ? `Sign-out failed: ${safeNotifyError(err)}` : `Signed out "${safeTarget}" and closed shared bridge.`,
+      err ? "error" : "info",
+    );
+    return;
+  }
+  if (isInteractiveTuiMode(ctx)) {
+    const mode = sub === "login" ? "oauth" : "logs";
+    await openTeaMcpPanel(manager, ctx, { teaHome, initialMode: mode, initialServer: target, registerCloser });
+    return;
+  }
+  if (sub === "login") {
+    ctx.ui.notify(`Run 'tea mcp login ${safeTarget}' in an interactive terminal to sign in.`, "info");
+    return;
+  }
+  const logs = await manager.readLogs(target, 60);
+  ctx.ui.notify(sanitizeTerminalMultilineText(redactHighConfidenceSecrets(logs).text) || "(no logs)", "info");
+}
+
+async function handleMcpSlashCommand(
+  args: string,
+  ctx: ExtensionContext,
+  manager: TeaMcpBridgeManager,
+  teaHome: string,
+  registerCloser: (closer: (() => void) | null) => void,
+): Promise<void> {
+  const parts = args.trim().split(/\s+/).filter(Boolean);
+  const sub = parts[0]?.toLowerCase();
+  const target = parts[1];
+
+  if (!sub) { await openTeaMcpPanel(manager, ctx, { teaHome, registerCloser }); return; }
+  if (sub === "status" || sub === "list") { ctx.ui.notify(formatMcpPlainStatus(manager, teaHome), "info"); return; }
+  if (sub === "reconnect") {
+    if (target) {
+      const err = await manager.reconnect(target);
+      const safeTarget = sanitizeTerminalInlineText(target);
+      ctx.ui.notify(
+        err ? `Reconnect "${safeTarget}" failed: ${safeNotifyError(err)}` : `Reconnected "${safeTarget}".`,
+        err ? "error" : "info",
+      );
+      return;
+    }
+    const enabled = manager.getServers().filter((s) => s.entry.config.enabled !== false);
+    await Promise.allSettled(enabled.map((s) => manager.reconnect(s.entry.name)));
+    ctx.ui.notify(formatMcpPlainStatus(manager, teaHome), "info");
+    return;
+  }
+  if (sub === "login" || sub === "logout" || sub === "logs") {
+    await handleMcpTargetAction(sub, target, ctx, manager, teaHome, registerCloser);
+    return;
+  }
+  ctx.ui.notify("Usage: /mcp [status|reconnect [server]|login <server>|logout <server>|logs <server>]", "warning");
+}
+
+function getMcpCommandCompletions(prefix: string, manager: TeaMcpBridgeManager): Array<{ value: string; label: string }> {
+  const trimmed = prefix.trimStart();
+  const spaceIdx = trimmed.indexOf(" ");
+  if (spaceIdx === -1) {
+    return MCP_SUBCOMMANDS.filter((c) => c.startsWith(trimmed.toLowerCase())).map((value) => ({ value, label: value }));
+  }
+  const sub = trimmed.slice(0, spaceIdx).toLowerCase();
+  if (!["reconnect", "login", "logout", "logs"].includes(sub)) return [];
+  const argPrefix = trimmed.slice(spaceIdx + 1).trim().toLowerCase();
+  return manager
+    .getServers()
+    .map((s) => s.entry.name)
+    .filter((name) => name.toLowerCase().startsWith(argPrefix))
+    .map((name) => ({ value: `${sub} ${name}`, label: name }));
+}
+
+async function waitForToolCallMcpReadiness(
+  pi: ExtensionAPI,
+  manager: TeaMcpBridgeManager,
+  event: { readonly toolName: string; readonly input?: unknown },
+  signal?: AbortSignal,
+): Promise<void> {
+  const tool =
+    typeof pi.getAllTools === "function"
+      ? pi.getAllTools().find((candidate) => candidate.name === event.toolName)
+      : undefined;
+  const toolInput = (event.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>;
+  const reach = typeof tool?.reachesTools === "function" ? tool.reachesTools(toolInput) : undefined;
+  if (reach !== undefined) {
+    await manager.waitForServersMatching((s) => reachesServer(reach, s.entry.name), 15_000, signal);
+    return;
+  }
+  if (RESOURCE_TOOL_NAMES.has(event.toolName)) {
+    await manager.waitForAllEnabled(15_000, signal);
+    return;
+  }
+  if (event.toolName.startsWith("mcp__")) {
+    const owner = manager.getToolOwnerServer(event.toolName);
+    if (owner) {
+      await manager.waitForServersMatching((s) => s.entry.name === owner, 15_000, signal);
+    } else {
+      await manager.waitForAllEnabled(15_000, signal);
+    }
+  }
+}
+
+/**
+ * Registers Tea's unified `tea-mcp`-backed Pi MCP extension synchronously.
+ * Only activates when `bundledExtensions.teaMcp !== false` AND the resolved `tea-mcp`
+ * binary supports `session ensure/attach`; registering `/mcp` causes Pi 1.9.1 to omit
+ * its `replaceable: true` built-in `mcp` extension while preserving `codemode` and `tool-search`.
+ */
+export function registerTeaMcpExtension(
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv = process.env,
+): { readonly active: boolean; readonly manager?: TeaMcpBridgeManager } {
+  const teaHome = resolveTeaHome(env);
+  const { effective } = resolveEffectiveConfigCached(teaHome, process.cwd(), env);
+  if (effective.bundledExtensions.teaMcp === false || !isTeaMcpBridgeCapable(env)) {
+    return { active: false };
+  }
+
+  const manager = new TeaMcpBridgeManager(pi, env);
+  let activePanelCloser: (() => void) | null = null;
+  const registerCloser = (closer: (() => void) | null) => { activePanelCloser = closer; };
+  const closeActivePanel = () => {
+    const closer = activePanelCloser;
+    activePanelCloser = null;
+    closer?.();
+  };
+
+  pi.registerCommand("mcp", {
+    description: "Manage MCP servers, OS Keychain OAuth login, exposure, and live tea-mcp bridges",
+    getArgumentCompletions: (prefix) => getMcpCommandCompletions(prefix, manager),
+    async handler(args, ctx) {
+      await handleMcpSlashCommand(args, ctx, manager, resolveTeaHome(env), registerCloser);
+    },
+  });
+
+  pi.on("session_start", (_event, ctx) => {
+    closeActivePanel();
+    const trusted = verifyProjectTrust(resolveTeaHome(env), ctx.cwd).status === "trusted";
+    void manager.startSession(ctx, trusted);
+  });
+
+  pi.on("session_tree", () => {
+    closeActivePanel();
+  });
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    const sections = (event as { systemPromptOptions?: { sections?: Record<string, string | undefined> } })
+      .systemPromptOptions?.sections;
+    const listedInCodemode = new Set(
+      sections?.codemode !== undefined && typeof pi.getAllTools === "function"
+        ? pi
+            .getAllTools()
+            .filter((t) => t.exposure === "codemode" || t.exposure === "deferred")
+            .map((t) => t.namespace?.name)
+        : [],
+    );
+    await manager.waitForDirectServers(10_000, ctx.signal);
+    manager.ensureDiscoveryActive(ctx);
+    if (sections) {
+      const rendered = renderMcpServersPromptSection(
+        manager.getServers().filter((s) => !listedInCodemode.has(createMcpNamespaceName(s.entry.name))),
+      );
+      if (rendered) sections.mcp_servers = rendered;
+      else delete sections.mcp_servers;
+    }
+    return undefined;
+  });
+
+  pi.on("tool_call", async (event, ctx) => {
+    await waitForToolCallMcpReadiness(pi, manager, event, ctx.signal);
+    return undefined;
+  });
+
+  pi.on("mcp_servers_change", (_event, ctx) => {
+    manager.syncExtensionRegisteredServers(ctx);
+  });
+
+  pi.on("session_shutdown", async () => {
+    closeActivePanel();
+    await manager.shutdown();
+  });
+
+  return { active: true, manager };
+}

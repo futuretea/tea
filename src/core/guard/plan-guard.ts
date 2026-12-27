@@ -1,5 +1,10 @@
 import { isAbsolute, relative, resolve } from "node:path";
 import { canonicalizePathBestEffort } from "../protected-paths.js";
+import {
+  type McpReadonlyPromptMeta,
+  type ToolGuardAnnotations,
+  evaluateMcpReadonlyToolPolicy,
+} from "./tool-call/mcp-readonly-guard.js";
 
 export interface PlanModeGuardState {
   readonly active: boolean;
@@ -14,10 +19,15 @@ export interface PlanGuardCallInput {
   readonly input: Record<string, unknown>;
   readonly cwd?: string;
   readonly policyBaseCwd?: string;
-  readonly toolAnnotations?: { readonly readOnlyHint?: boolean };
+  readonly toolAnnotations?: ToolGuardAnnotations;
 }
 
-export type PlanGuardDecision = { readonly action: "block"; readonly ruleId: string; readonly reason: string };
+export type PlanGuardDecision = {
+  readonly action: "block";
+  readonly ruleId: string;
+  readonly reason: string;
+  readonly mcpReadonlyPrompt?: McpReadonlyPromptMeta;
+};
 
 const UNSAFE_REDIR_TARGET_RE = /[$`*?[\]{}~\0<>|&;]/;
 const PLAN_EXEMPT_TOOLS = new Set(["ask_user", "plan_submit"]);
@@ -146,6 +156,12 @@ export function evaluatePlanModeGuard(
     }
     return null;
   }
+  const mcpDecision = evaluateMcpReadonlyToolPolicy({
+    toolName: call.toolName,
+    annotations: call.toolAnnotations,
+    mode: "plan",
+  });
+  if (mcpDecision) return mcpDecision;
   if (call.toolAnnotations?.readOnlyHint === false) {
     return {
       action: "block",

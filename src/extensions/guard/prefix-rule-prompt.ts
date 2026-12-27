@@ -13,6 +13,7 @@ import {
   type GuardSlashStateLike,
   resolveGitAuthorizationAndCommit,
 } from "./guard-commands.js";
+import { resolveMcpReadonlyPrompt } from "./mcp-readonly-prompt.js";
 
 export interface PrefixRulePromptResolution {
   readonly approved: boolean;
@@ -156,6 +157,24 @@ export async function resolveToolCallAuthAndPrefixPrompt(args: {
   const { event, decision, prefixRules, state, ctx, interactionBridge } = args;
   const input = (event.input ?? {}) as Record<string, unknown>;
   const cmd = typeof input.command === "string" ? input.command : "";
+
+  if (decision.action === "block" && decision.ruleId === "guard-mcp-readonly-prompt" && decision.mcpReadonlyPrompt) {
+    const prompted = await resolveMcpReadonlyPrompt({
+      toolName: event.toolName,
+      input,
+      reason: decision.reason,
+      meta: decision.mcpReadonlyPrompt,
+      ctx,
+      interactionBridge,
+    });
+    return {
+      ...(prompted.blocked ? { blocked: prompted.blocked } : {}),
+      usedOnceToken: false,
+      confirmedInteractive: prompted.approved,
+      reusedPreservedCommitAuth: false,
+      isGitCommit: false,
+    };
+  }
 
   if (decision.action === "block" && decision.ruleId === "guard-prefix-rule-prompt") {
     return resolveDirectPrefixPromptDecision({ cmd, decision, state, ctx, interactionBridge });

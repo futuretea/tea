@@ -136,6 +136,12 @@ export function applyBundledPacks(
 
   if (effective.bundledExtensions.teaMcp) {
     appendPackIfPresent(effective, "tea-mcp", warnings);
+    // Default bundled tea-mcp CLI skill to manual tier at lowest precedence so user
+    // Layer 2-4 skillTiers rules always win; native MCP tools handle routine usage.
+    effective.mounts.skillTiers = [
+      ...effective.mounts.skillTiers,
+      { match: { nameGlob: "tea-mcp" }, tier: "manual" },
+    ];
   }
 
   if (effective.bundledExtensions.teaGuard) {
