@@ -55,6 +55,24 @@ export function formatParensSegment(raw: string, budget: number, theme: FooterTh
   return ` ${theme.fg("dim", `(${clipped})`)}`;
 }
 
+export function renderSubagentCallLinesInternal(
+  args: { agent?: string; prompt?: string; resume?: string } | undefined,
+  width: number,
+  theme: FooterThemeAdapter,
+  options: { padX?: number; runningFilled?: boolean; queued?: boolean } = {},
+): string[] {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const pad = " ".repeat(Math.max(0, options.padX ?? 1));
+  const role = sanitizeSubagentDisplayText(args?.agent ?? "") || "subagent";
+  const resumeId = sanitizeSubagentDisplayText((args?.resume ?? "").trim().replace(/^#/, ""));
+  const queued = Boolean(options.queued);
+  const dot = formatBulletDot("running", theme, queued ? false : options.runningFilled);
+  const label = queued ? theme.fg("muted", `Queued @${role}`) : theme.fg("text", `Running @${role}`);
+  const head = `${pad}${dot} ${label}`;
+  const rawDetail = [resumeId ? `resume #${resumeId}` : undefined, args?.prompt ? clipRedactedPreview(args.prompt, 70) : undefined].filter(Boolean).join(" · ");
+  return [truncateAnsiToWidth(`${head}${formatParensSegment(rawDetail, safeWidth - measureVisibleWidth(head) - 3, theme)}`, safeWidth)];
+}
+
 export function renderFallbackBullet(result: ToolResultLike, width: number, padX: number, theme: FooterThemeAdapter): string[] {
   const pad = " ".repeat(Math.max(0, padX));
   const fallback = firstTextContent(result) || "(empty result)";

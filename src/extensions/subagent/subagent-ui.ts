@@ -18,12 +18,15 @@ import {
 import {
   type ActiveSubagentWidgetEntry,
   renderActiveSubagentsWidgetLines,
-  renderParallelCallLines,
+  renderParallelCallLinesInternal,
   renderParallelResultLines,
 } from "../../core/subagent/parallel-render.js";
-import type { SubagentRenderOptions, ToolResultLike } from "../../core/subagent/subagent-render-helpers.js";
 import {
-  renderSubagentCallLines,
+  type SubagentRenderOptions,
+  type ToolResultLike,
+  renderSubagentCallLinesInternal,
+} from "../../core/subagent/subagent-render-helpers.js";
+import {
   renderSubagentResultLines,
 } from "../../core/subagent-render.js";
 import {
@@ -381,6 +384,7 @@ interface SubagentRenderContextLike {
   state?: Record<string, unknown>;
   outputPad?: number;
   invalidate?: () => void;
+  executionStarted?: boolean;
 }
 
 export interface SubagentBlinkController {
@@ -441,14 +445,16 @@ export function renderSubagentCallComponent(
 ): PlainRenderComponent {
   const ctx = (context ?? {}) as SubagentRenderContextLike;
   const state = ctx.state;
+  const queued = ctx.executionStarted === false;
   if (blink && !state?.__teaHasSubagentResult) {
-    blink.track(state, true, ctx.invalidate);
+    blink.track(state, !queued, ctx.invalidate);
   }
   return makeLinesComponent((w) => {
     if (state?.__teaHasSubagentResult) return [];
-    return renderSubagentCallLines(args, w, theme as FooterThemeAdapter, {
+    return renderSubagentCallLinesInternal(args, w, theme as FooterThemeAdapter, {
       padX: ctx.outputPad ?? 1,
-      runningFilled: blink?.isFilled() ?? false,
+      runningFilled: queued ? false : (blink?.isFilled() ?? false),
+      queued,
     });
   });
 }
@@ -489,14 +495,16 @@ export function renderParallelCallComponent(
 ): PlainRenderComponent {
   const ctx = (context ?? {}) as SubagentRenderContextLike;
   const state = ctx.state;
+  const queued = ctx.executionStarted === false;
   if (blink && !state?.__teaHasSubagentResult) {
-    blink.track(state, true, ctx.invalidate);
+    blink.track(state, !queued, ctx.invalidate);
   }
   return makeLinesComponent((w) => {
     if (state?.__teaHasSubagentResult) return [];
-    return renderParallelCallLines(args, w, theme as FooterThemeAdapter, {
+    return renderParallelCallLinesInternal(args, w, theme as FooterThemeAdapter, {
       padX: ctx.outputPad ?? 1,
-      runningFilled: blink?.isFilled() ?? false,
+      runningFilled: queued ? false : (blink?.isFilled() ?? false),
+      queued,
     });
   });
 }

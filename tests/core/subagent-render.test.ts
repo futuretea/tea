@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { ToolExecutionComponent, initTheme } from "@earendil-works/pi-coding-agent";
+import { describe, expect, it, vi } from "vitest";
 import {
   MAX_SUBAGENT_STORED_STEPS,
   SubagentActivityLog,
@@ -29,9 +30,13 @@ import {
 import { registerSubagentExtension } from "../../src/extensions/subagent/subagent-ext.js";
 import {
   createSingleActivityUpdater,
+  createSubagentBlinkController,
   formatHistoryEntryDetail,
   handleSubagentSlashCommand,
   normalizeTaskId,
+  renderParallelCallComponent,
+  renderSubagentCallComponent,
+  renderSubagentResultComponent,
   syncActiveSubagentsWidget,
 } from "../../src/extensions/subagent/subagent-ui.js";
 
@@ -983,5 +988,228 @@ describe("subagent activity log and tree card renderer", () => {
         { role: "assistant", content: [{ type: "text", text: "final-a" }, { type: "text", text: "final-b" }] },
       ]),
     ).toBe("final-a\nfinal-b");
+  });
+
+  it("renders unstarted/queued sequential subagent and parallel calls as static Queued without blinking", () => {
+    vi.useFakeTimers();
+    const blink = createSubagentBlinkController();
+    try {
+      const queuedState: Record<string, unknown> = {};
+      const activeState: Record<string, unknown> = {};
+      let queuedInvalidations = 0;
+      let activeInvalidations = 0;
+
+      // 1. Before executionStarted flips true, single subagent renders static muted Queued and does not register in blink
+      const queuedComp = renderSubagentCallComponent(
+        { agent: "code-review", prompt: "Audit terminal reviewer output" },
+        THEME,
+        { state: queuedState, executionStarted: false, outputPad: 1, invalidate: () => { queuedInvalidations += 1; } },
+        blink,
+      );
+      expect(blink.activeCount()).toBe(0);
+      const queuedInitial = queuedComp.render(100);
+      expect(stripAnsi(queuedInitial[0] ?? "")).toContain("○ Queued @code-review (Audit terminal reviewer output)");
+      expect(queuedInitial[0]).toContain("\x1b[2m○\x1b[0m");
+      expect(queuedInitial[0]).toContain("\x1b[37mQueued @code-review\x1b[0m");
+
+      // 2. While a sibling call is actively running and blinking (filled === true), the queued call remains static ○ Queued
+      const activeComp = renderSubagentCallComponent(
+        { agent: "code-review", prompt: "First call" },
+        THEME,
+        { state: activeState, executionStarted: true, outputPad: 1, invalidate: () => { activeInvalidations += 1; } },
+        blink,
+      );
+      expect(blink.activeCount()).toBe(1);
+      vi.advanceTimersByTime(500);
+      expect(blink.isFilled()).toBe(true);
+      expect(activeInvalidations).toBe(1);
+      expect(queuedInvalidations).toBe(0);
+      expect(activeComp.render(100)[0]).toContain("\x1b[33m●\x1b[0m");
+      expect(stripAnsi(activeComp.render(100)[0] ?? "")).toContain("Running @code-review");
+      // Re-rendering the queued call during a filled blink frame must still stay static dim ○ Queued
+      expect(queuedComp.render(100)[0]).toContain("\x1b[2m○\x1b[0m");
+      expect(stripAnsi(queuedComp.render(100)[0] ?? "")).toContain("○ Queued @code-review");
+
+      // 3. Parallel tool call also stays static Queued while executionStarted is false and transitions to Running once started
+      const parallelState: Record<string, unknown> = {};
+      let parallelInvalidations = 0;
+      const queuedParallel = renderParallelCallComponent(
+        { tasks: [{ id: "rev", agent: "code-review" }, { id: "sec", agent: "security" }] },
+        THEME,
+        { state: parallelState, executionStarted: false, outputPad: 1, invalidate: () => { parallelInvalidations += 1; } },
+        blink,
+      );
+      expect(blink.activeCount()).toBe(1);
+      expect(queuedParallel.render(100)[0]).toContain("\x1b[2m○\x1b[0m");
+      expect(stripAnsi(queuedParallel.render(100)[0] ?? "")).toContain("○ Queued 2 agents (rev, sec)");
+
+      const startedParallel = renderParallelCallComponent(
+        { tasks: [{ id: "rev", agent: "code-review" }, { id: "sec", agent: "security" }] },
+        THEME,
+        { state: parallelState, executionStarted: true, outputPad: 1, invalidate: () => { parallelInvalidations += 1; } },
+        blink,
+      );
+      expect(blink.activeCount()).toBe(2);
+      expect(stripAnsi(startedParallel.render(100)[0] ?? "")).toContain("Running 2 agents (rev, sec)");
+      vi.advanceTimersByTime(500);
+      expect(parallelInvalidations).toBe(1);
+      expect(queuedInvalidations).toBe(0);
+
+      // 4. Width bounds across repository target widths (40..160) for queued calls
+      for (const w of [40, 60, 80, 100, 120, 160]) {
+        for (const line of [...queuedComp.render(w), ...queuedParallel.render(w)]) {
+          expect(measureVisibleWidth(line)).toBeLessThanOrEqual(w);
+        }
+      }
+
+      // 5. Transitioning the queued call to started + settled cleans up blink deterministically
+      const startedSecond = renderSubagentCallComponent(
+        { agent: "code-review", prompt: "Audit terminal reviewer output" },
+        THEME,
+        { state: queuedState, executionStarted: true, outputPad: 1, invalidate: () => { queuedInvalidations += 1; } },
+        blink,
+      );
+      expect(blink.activeCount()).toBe(3);
+      expect(stripAnsi(startedSecond.render(100)[0] ?? "")).toContain("Running @code-review");
+      const settledSecond = renderSubagentResultComponent(
+        {
+          content: [{ type: "text", text: "ok" }],
+          details: {
+            status: "completed",
+            summary: "Done",
+            turnsUsed: 1,
+            durationMs: 400,
+            toolsAllowed: ["read"],
+            capability: "readonly",
+            agent: "code-review",
+            loadedSkills: [],
+            mutated: false,
+            toolCalls: 1,
+          } satisfies SubagentResult,
+        },
+        { expanded: false, isPartial: false },
+        THEME,
+        { state: queuedState, outputPad: 1, invalidate: () => { queuedInvalidations += 1; } },
+        blink,
+      );
+      expect(queuedState.__teaHasSubagentResult).toBe(true);
+      expect(startedSecond.render(100)).toEqual([]);
+      expect(stripAnsi(settledSecond.render(100)[0] ?? "")).toContain("Ran @code-review");
+      expect(blink.activeCount()).toBe(2);
+    } finally {
+      blink.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("distinguishes active vs queued sequential subagent ToolExecutionComponents through Pi's lifecycle", () => {
+    vi.useFakeTimers();
+    initTheme(undefined, false);
+    const tools = new Map<string, { renderShell?: "self" | "default"; renderCall?: unknown; renderResult?: unknown }>();
+    const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+    const pi = {
+      on: (event: string, fn: (...args: unknown[]) => unknown) => {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerTool: (def: { name: string; renderShell?: "self" | "default"; renderCall?: unknown; renderResult?: unknown }) => {
+        tools.set(def.name, def);
+      },
+      registerCommand: () => {},
+      registerMessageRenderer: () => {},
+      events: { on: () => () => {} },
+    };
+    registerSubagentExtension(pi as never);
+
+    const subTool = tools.get("subagent");
+    expect(subTool?.renderShell).toBe("self");
+    const uiStub = { requestRender() {} };
+
+    try {
+      const comp1 = new ToolExecutionComponent(
+        "subagent",
+        "tc-1",
+        { agent: "code-review", prompt: "Independent review slice 1" },
+        { outputPad: 1 },
+        subTool as never,
+        uiStub as never,
+        process.cwd(),
+      );
+      const comp2 = new ToolExecutionComponent(
+        "subagent",
+        "tc-2",
+        { agent: "code-review", prompt: "Independent review slice 2" },
+        { outputPad: 1 },
+        subTool as never,
+        uiStub as never,
+        process.cwd(),
+      );
+
+      // After message_end (argsComplete), before sequential execution starts, both show Queued
+      comp1.setArgsComplete();
+      comp2.setArgsComplete();
+      expect(stripAnsi(comp1.render(100).join("\n"))).toContain("○ Queued @code-review (Independent review slice 1)");
+      expect(stripAnsi(comp2.render(100).join("\n"))).toContain("○ Queued @code-review (Independent review slice 2)");
+
+      // Call #1 starts and streams progress; Call #2 stays Queued (not Running) even across blink ticks
+      comp1.markExecutionStarted();
+      comp1.updateResult(
+        {
+          content: [{ type: "text", text: "running" }],
+          details: {
+            kind: "subagent_progress",
+            role: "code-review",
+            capability: "write",
+            model: "prov/fast",
+            effort: "xhigh",
+            turn: 1,
+            startedAt: Date.now() - 5000,
+            toolCalls: 2,
+            usage: { input: 500, output: 100, cacheRead: 0, cacheWrite: 0, cost: 0 },
+            steps: [{ toolName: "read", detail: "src/a.ts", status: "done", durationMs: 12 }],
+            totalSteps: 2,
+          } satisfies SubagentLiveProgress,
+          isError: false,
+        },
+        true,
+      );
+
+      vi.advanceTimersByTime(500);
+      const comp1Text = stripAnsi(comp1.render(100).join("\n"));
+      const comp2Text = stripAnsi(comp2.render(100).join("\n"));
+      expect(comp1Text).toContain("● Running @code-review");
+      expect(comp1Text).toContain("read src/a.ts");
+      expect(comp2Text).toContain("○ Queued @code-review (Independent review slice 2)");
+      expect(comp2Text).not.toContain("Running @code-review");
+      expect(comp2Text).not.toContain("●");
+
+      // Call #1 settles and Call #2 starts sequentially
+      comp1.updateResult(
+        {
+          content: [{ type: "text", text: "summary 1" }],
+          details: {
+            status: "completed",
+            summary: "Looks good",
+            turnsUsed: 1,
+            durationMs: 5200,
+            toolsAllowed: ["read"],
+            capability: "write",
+            agent: "code-review",
+            loadedSkills: [],
+            mutated: false,
+            toolCalls: 2,
+          } satisfies SubagentResult,
+          isError: false,
+        },
+        false,
+      );
+      comp2.markExecutionStarted();
+      expect(stripAnsi(comp1.render(100).join("\n"))).toContain("Ran @code-review");
+      expect(stripAnsi(comp2.render(100).join("\n"))).toContain("Running @code-review (Independent review slice 2)");
+    } finally {
+      for (const fn of handlers.get("agent_end") ?? []) fn({});
+      vi.useRealTimers();
+    }
   });
 });
