@@ -282,6 +282,8 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `/web [status \| on \| off \| auto \| provider <auto\|deepseek\|kimi\|glm>]` | Inspect or toggle native `web_search` / `web_fetch` settings |
 | `/mcp [status \| reconnect [server] \| login <server> \| logout <server> \| logs <server>]` | Open the inline unified MCP manager (`tea-mcp` bridges, OS Keychain OAuth, exposure modes, logs) or run quick actions |
 | `/context` | Open a read-only inline breakdown of active context tokens with drill-down inspection |
+| `/refresh [status \| help]` | Lightweight reload of `AGENTS.md`/rules, nested `AGENTS.md`, skills, and agent cards without restarting extensions, background subagents, or `/btw` (new/removed skills still need `/reload` for `/skill:` autocomplete) |
+| `/reload` | Full Pi reload of extensions, keybindings, settings, `AGENTS.md`/rules (including nested `AGENTS.md`), and skills (with `/skill:` autocomplete & change summary) |
 | `/ref [query \| <id> [prompt] \| list \| remove <id> \| clear \| help]` | Attach/manage past sessions (or type `#` inline) for on-demand `read_referenced_session` inspection |
 | `/memory [search <q> \| add <text> \| list \| last \| pause \| resume \| status \| sleep [status\|preview\|run] \| doctor]` | Manage local cross-session semantic memory via bundled `@futuretea/tea-memory` (silent standby until initialized) |
 | `/clear` | Start a new session (alias for Pi `/new`) |

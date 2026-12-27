@@ -11,11 +11,18 @@
  */
 
 import type { ExtensionAPI, ExtensionContext, ToolResultEvent, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
+import { TEA_CONTEXT_REFRESH_EVENT } from "../../../core/guard/context/context-refresh.js";
 import {
+  type DiscoveredNestedAgentsFile,
   NESTED_AGENTS_DISCLOSED_ENTRY_TYPE,
+  NESTED_AGENTS_UPDATE_MESSAGE_TYPE,
   discoverUndisclosedNestedAgentsFiles,
   extractAccessedPathsFromToolEvent,
+  foldDisclosedNestedAgentsState,
+  formatNestedAgentsRefreshReminder,
   formatNestedAgentsReminder,
+  inspectDisclosedNestedAgentsChanges,
+  snapshotSelfKnownNestedAgentsFiles,
 } from "../../../core/guard/context/nested-agents-md.js";
 import {
   type ActiveBackgroundTaskSummary,
@@ -27,7 +34,11 @@ import {
   buildUserInterruptionNotice,
   resolveDateTimeZoneNotice,
 } from "../../../core/guard/context/session-reminders.js";
-import { foldBranchAfterCompaction, getSessionBranchEntries } from "../branch-state.js";
+import {
+  foldBranchAfterCompaction,
+  getBranchEntriesAfterLatestCompaction,
+  getSessionBranchEntries,
+} from "../branch-state.js";
 
 export interface SessionRemindersDeps {
   readonly getActiveBackgroundTasks?: () => readonly ActiveBackgroundTaskSummary[];
@@ -38,20 +49,12 @@ export interface SessionRemindersDeps {
 interface ReminderRuntime {
   pendingInterruption: boolean;
   pendingPostCompactionBg: boolean;
+  pendingNestedAgentsUpdate: readonly DiscoveredNestedAgentsFile[];
 }
 
-function readDisclosedAgentsPaths(ctx: ExtensionContext): Set<string> {
-  const entries = getSessionBranchEntries(ctx);
-  return foldBranchAfterCompaction(entries, new Set<string>(), (acc, raw) => {
-    if (!raw || typeof raw !== "object") return acc;
-    const entry = raw as { type?: unknown; customType?: unknown; data?: { paths?: unknown } };
-    if (entry.type !== "custom" || entry.customType !== NESTED_AGENTS_DISCLOSED_ENTRY_TYPE) return acc;
-    if (!Array.isArray(entry.data?.paths)) return acc;
-    for (const p of entry.data.paths) {
-      if (typeof p === "string" && p) acc.add(p);
-    }
-    return acc;
-  });
+function readDisclosedAgentsState(ctx: ExtensionContext): Map<string, string | null> {
+  const entries = getBranchEntriesAfterLatestCompaction(getSessionBranchEntries(ctx));
+  return foldDisclosedNestedAgentsState(entries);
 }
 
 function readLastDisclosedDate(ctx: ExtensionContext): DisclosedDateState | undefined {
@@ -84,8 +87,8 @@ function handleToolResultNestedAgents(
   });
   if (accessedPaths.length === 0 && selfKnownAgentsPaths.length === 0) return undefined;
 
-  const disclosed = readDisclosedAgentsPaths(ctx);
-  const newSelfKnown = selfKnownAgentsPaths.filter((p) => !disclosed.has(p));
+  const disclosedState = readDisclosedAgentsState(ctx);
+  const disclosed = new Set(disclosedState.keys());
   const selfKnownSet = new Set(selfKnownAgentsPaths);
 
   const discovered = discoverUndisclosedNestedAgentsFiles({
@@ -95,9 +98,17 @@ function handleToolResultNestedAgents(
     selfKnownCanonicalPaths: selfKnownSet,
   });
 
-  const pathsToRecord = [...newSelfKnown, ...discovered.map((d) => d.canonicalPath)];
-  if (pathsToRecord.length > 0 && typeof pi.appendEntry === "function") {
-    pi.appendEntry(NESTED_AGENTS_DISCLOSED_ENTRY_TYPE, { paths: pathsToRecord });
+  // Record strictly nested self-known files whenever newly seen OR re-read/edited with a new hash.
+  const selfKnownRecords = snapshotSelfKnownNestedAgentsFiles(selfKnownAgentsPaths, ctx.cwd).filter(
+    (rec) => disclosedState.get(rec.path) !== rec.hash,
+  );
+  const discoveredRecords = discovered.map((d) => ({ path: d.canonicalPath, hash: d.hash }));
+  const filesToRecord = [...selfKnownRecords, ...discoveredRecords];
+  if (filesToRecord.length > 0 && typeof pi.appendEntry === "function") {
+    pi.appendEntry(NESTED_AGENTS_DISCLOSED_ENTRY_TYPE, {
+      paths: filesToRecord.map((f) => f.path),
+      files: filesToRecord,
+    });
   }
   if (discovered.length === 0) return undefined;
 
@@ -110,50 +121,107 @@ function handleToolResultNestedAgents(
     : { content: nextContent };
 }
 
+function refreshDisclosedNestedAgents(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext | undefined,
+  runtime: ReminderRuntime,
+): void {
+  if (!ctx?.cwd) return;
+  const disclosedState = readDisclosedAgentsState(ctx);
+  if (disclosedState.size === 0) {
+    runtime.pendingNestedAgentsUpdate = [];
+    return;
+  }
+  const inspected = inspectDisclosedNestedAgentsChanges({ cwd: ctx.cwd, disclosedState });
+  const pathsToClear = [
+    ...inspected.removed.map((item) => item.canonicalPath),
+    ...inspected.deferredResetPaths,
+  ];
+  if (pathsToClear.length > 0 && typeof pi.appendEntry === "function") {
+    pi.appendEntry(NESTED_AGENTS_DISCLOSED_ENTRY_TYPE, { removedPaths: pathsToClear });
+  }
+  runtime.pendingNestedAgentsUpdate = inspected.updated;
+}
+
+function consumePendingNestedAgentsNotice(pi: ExtensionAPI, runtime: ReminderRuntime): string | null {
+  if (runtime.pendingNestedAgentsUpdate.length === 0) return null;
+  const updatedFiles = runtime.pendingNestedAgentsUpdate;
+  runtime.pendingNestedAgentsUpdate = [];
+  const nestedReminder = formatNestedAgentsRefreshReminder(updatedFiles);
+  if (!nestedReminder) return null;
+  if (typeof pi.appendEntry === "function") {
+    pi.appendEntry(NESTED_AGENTS_DISCLOSED_ENTRY_TYPE, {
+      paths: updatedFiles.map((f) => f.canonicalPath),
+      files: updatedFiles.map((f) => ({ path: f.canonicalPath, hash: f.hash })),
+    });
+  }
+  return nestedReminder;
+}
+
+function consumePendingBgNotice(runtime: ReminderRuntime, deps: SessionRemindersDeps): string | null {
+  if (!runtime.pendingPostCompactionBg) return null;
+  runtime.pendingPostCompactionBg = false;
+  return buildPostCompactionActiveBgNotice(deps.getActiveBackgroundTasks?.() ?? []);
+}
+
 function buildBeforeAgentStartReminders(
+  pi: ExtensionAPI,
   runtime: ReminderRuntime,
   ctx: ExtensionContext,
   deps: SessionRemindersDeps,
 ): { customType: string; content: string; display: false; details?: Record<string, unknown> } | undefined {
   const parts: string[] = [];
-  let primaryCustomType = DATE_NOTICE_MESSAGE_TYPE;
+  let primaryCustomType: string | undefined;
   let primaryDetails: Record<string, unknown> | undefined;
+
+  const pushPart = (customType: string, content: string | null | undefined, details?: Record<string, unknown>): void => {
+    if (!content) return;
+    parts.push(content);
+    if (!primaryCustomType) primaryCustomType = customType;
+    if (details && !primaryDetails) primaryDetails = details;
+  };
 
   const dateNotice = resolveDateTimeZoneNotice({
     lastDisclosed: readLastDisclosedDate(ctx),
     now: deps.now?.() ?? new Date(),
     timeZone: deps.timeZone?.(),
   });
-  if (dateNotice) {
-    parts.push(dateNotice.content);
-    primaryCustomType = DATE_NOTICE_MESSAGE_TYPE;
-    primaryDetails = { ...dateNotice.details };
-  }
-
+  pushPart(DATE_NOTICE_MESSAGE_TYPE, dateNotice?.content, dateNotice ? { ...dateNotice.details } : undefined);
+  pushPart(NESTED_AGENTS_UPDATE_MESSAGE_TYPE, consumePendingNestedAgentsNotice(pi, runtime));
   if (runtime.pendingInterruption) {
     runtime.pendingInterruption = false;
-    parts.push(buildUserInterruptionNotice());
-    if (!dateNotice) primaryCustomType = INTERRUPTION_NOTICE_MESSAGE_TYPE;
+    pushPart(INTERRUPTION_NOTICE_MESSAGE_TYPE, buildUserInterruptionNotice());
   }
-
-  if (runtime.pendingPostCompactionBg) {
-    runtime.pendingPostCompactionBg = false;
-    const active = deps.getActiveBackgroundTasks?.() ?? [];
-    const bgNotice = buildPostCompactionActiveBgNotice(active);
-    if (bgNotice) {
-      parts.push(bgNotice);
-      if (!dateNotice && primaryCustomType === DATE_NOTICE_MESSAGE_TYPE) {
-        primaryCustomType = BG_ACTIVE_NOTICE_MESSAGE_TYPE;
-      }
-    }
-  }
+  pushPart(BG_ACTIVE_NOTICE_MESSAGE_TYPE, consumePendingBgNotice(runtime, deps));
 
   if (parts.length === 0) return undefined;
   return {
-    customType: primaryCustomType,
+    customType: primaryCustomType ?? DATE_NOTICE_MESSAGE_TYPE,
     content: parts.join("\n\n"),
     display: false,
     ...(primaryDetails ? { details: primaryDetails } : {}),
+  };
+}
+
+function createRefreshEventSubscriber(
+  pi: ExtensionAPI,
+  getActiveCtx: () => ExtensionContext | undefined,
+  runtime: ReminderRuntime,
+): { ensure: () => void; dispose: () => void } {
+  let unsubscribe: (() => void) | undefined;
+  return {
+    ensure: () => {
+      if (unsubscribe || typeof pi.events?.on !== "function") return;
+      const off = pi.events.on(TEA_CONTEXT_REFRESH_EVENT, (payload) => {
+        const eventCtx = (payload as { ctx?: ExtensionContext } | undefined)?.ctx;
+        refreshDisclosedNestedAgents(pi, eventCtx ?? getActiveCtx(), runtime);
+      });
+      if (typeof off === "function") unsubscribe = off;
+    },
+    dispose: () => {
+      unsubscribe?.();
+      unsubscribe = undefined;
+    },
   };
 }
 
@@ -165,41 +233,45 @@ export function registerSessionRemindersExtension(
   const runtime: ReminderRuntime = {
     pendingInterruption: false,
     pendingPostCompactionBg: false,
+    pendingNestedAgentsUpdate: [],
   };
-
+  let activeCtx: ExtensionContext | undefined;
+  const refreshSub = createRefreshEventSubscriber(pi, () => activeCtx, runtime);
   const reset = (): void => {
     runtime.pendingInterruption = false;
     runtime.pendingPostCompactionBg = false;
+    runtime.pendingNestedAgentsUpdate = [];
   };
 
-  pi.on("session_start", reset);
-  pi.on("session_tree", reset);
-  pi.on("session_shutdown", reset);
-
+  refreshSub.ensure();
+  pi.on("session_start", (event, ctx) => {
+    reset();
+    activeCtx = ctx;
+    refreshSub.ensure();
+    if ((event as { reason?: unknown } | undefined)?.reason === "reload") {
+      refreshDisclosedNestedAgents(pi, ctx, runtime);
+    }
+  });
+  pi.on("session_tree", (_event, ctx) => { reset(); activeCtx = ctx; });
+  pi.on("session_shutdown", () => { reset(); activeCtx = undefined; refreshSub.dispose(); });
   pi.on("session_compact", () => {
     runtime.pendingInterruption = false;
+    runtime.pendingNestedAgentsUpdate = [];
     runtime.pendingPostCompactionBg = (deps.getActiveBackgroundTasks?.().length ?? 0) > 0;
   });
-
   pi.on("turn_end", (event) => {
     const msg = (event as { message?: { role?: unknown; stopReason?: unknown } } | undefined)?.message;
-    if (msg?.role === "assistant" && msg.stopReason === "aborted") {
-      runtime.pendingInterruption = true;
-    }
+    if (msg?.role === "assistant" && msg.stopReason === "aborted") runtime.pendingInterruption = true;
   });
-
   pi.on("agent_settled", (event) => {
-    if ((event as { aborted?: unknown } | undefined)?.aborted === true) {
-      runtime.pendingInterruption = true;
-    }
+    if ((event as { aborted?: unknown } | undefined)?.aborted === true) runtime.pendingInterruption = true;
   });
-
-  pi.on("tool_result", (event, ctx) => handleToolResultNestedAgents(pi, event, ctx));
-
+  pi.on("tool_result", (event, ctx) => { activeCtx = ctx; return handleToolResultNestedAgents(pi, event, ctx); });
   pi.on("before_agent_start", (event, ctx) => {
+    activeCtx = ctx;
     const typed = event as { messageType?: unknown } | undefined;
     if (typed?.messageType && typed.messageType !== "user") return undefined;
-    const message = buildBeforeAgentStartReminders(runtime, ctx, deps);
+    const message = buildBeforeAgentStartReminders(pi, runtime, ctx, deps);
     return message ? { message } : undefined;
   });
 }

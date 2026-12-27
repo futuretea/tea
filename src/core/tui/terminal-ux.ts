@@ -41,6 +41,8 @@ const SLASH_COMMAND_SYNTAX: Readonly<Record<string, string>> = {
   readonly: "/readonly [on|off|status]",
   effort: "/effort [<level>|status|help]",
   context: "/context",
+  refresh: "/refresh [status|help]",
+  reload: "/reload",
   compact: "/compact [instructions]",
   effects: "/effects [on|off|subtle|power [jade|fireworks|flames|magic]|status]",
 };

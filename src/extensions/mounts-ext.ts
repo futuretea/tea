@@ -1,8 +1,10 @@
-import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { homedir } from "node:os";
+import { type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
-import type { SkillTierRule } from "../core/config-schema.js";
+import type { MountsConfig, SkillTierRule } from "../core/config-schema.js";
 import { isBundledPackPath } from "../core/config/bundled-packs.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
+import { resolveEffectiveHomeDir } from "../core/config/user-agents.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import {
   collectNativeAutoSkillNames,
@@ -11,6 +13,18 @@ import {
   normalizePathSafe,
   resolveNativeSkillTierOnDisk,
 } from "../core/native-skills.js";
+import {
+  type MountsRefreshHostState,
+  applyRefreshedOverridesToSystemPrompt,
+  captureBasePromptOptionsIfNeeded,
+  clearRefreshOverrides,
+  consumePendingSkillRefreshMessage,
+  handleMountsSessionCompact,
+  handleMountsSessionShutdown,
+  handleMountsSessionStart,
+  recordManagedSkillOwnership,
+  registerRefreshCommand,
+} from "./session/reminders/context-refresh-host.js";
 import { extractLeadingRawSkillName, extractSkillMentionNames } from "./session/skill-invocation.js";
 import { type ResolvedMounts, evaluateSkillTier, resolveExternalMounts } from "../core/mounts.js";
 
@@ -31,19 +45,7 @@ function resolveLoadedSkillCommandTier(
   return evaluateCandidateSkillFile(normalizePathSafe(path), skillName, tierRules, nameLists).tier;
 }
 
-interface MountsRuntimeState {
-  lastCwd: string;
-  cachedEffective: unknown;
-  cachedMounts: ResolvedMounts | null;
-  cachedRules: SkillTierRule[];
-  cachedUseUserAgents: boolean;
-  cachedMountedByPath: Map<string, "always" | "manual" | "disabled">;
-  cachedCanonicalRuleKeys: string[];
-  cachedDisabledNativeNames: Set<string>;
-  cachedYieldedBundledNames: Set<string>;
-  cachedNativeSkillTiers: Map<string, "always" | "manual" | "disabled">;
-  cachedRealPaths: Map<string, string>;
-}
+type MountsRuntimeState = MountsRefreshHostState;
 
 function normalizePathCached(filePath: string, cache: Map<string, string>): string {
   const hit = cache.get(filePath);
@@ -65,14 +67,27 @@ function refreshMountsState(
   state: MountsRuntimeState,
   cwd: string,
   env: NodeJS.ProcessEnv,
-): { teaHome: string; mounts: ResolvedMounts; tierRules: SkillTierRule[]; useUserAgents: boolean } {
+): {
+  teaHome: string;
+  mounts: ResolvedMounts;
+  mountsConfig: MountsConfig;
+  tierRules: SkillTierRule[];
+  useUserAgents: boolean;
+} {
   const teaHome = resolveTeaHome(env);
+  const homeDir = resolveEffectiveHomeDir(env, homedir());
   const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
-  const mounts = resolveExternalMounts(effective.mounts, cwd);
+  const mounts = resolveExternalMounts(effective.mounts, cwd, homeDir);
   state.cachedDisabledNativeNames = new Set<string>();
   state.cachedNativeSkillTiers = new Map<string, "always" | "manual" | "disabled">();
   state.cachedRealPaths = new Map<string, string>();
-  if (state.lastCwd !== cwd) state.cachedYieldedBundledNames = new Set<string>();
+  if (state.lastCwd !== cwd) {
+    state.cachedYieldedBundledNames = new Set<string>();
+    state.knownManagedSkillPaths.clear();
+    state.knownManagedSkillRoots.clear();
+    clearRefreshOverrides(state);
+  }
+  recordManagedSkillOwnership(state, effective.mounts, mounts, cwd, env);
   state.lastCwd = cwd;
   state.cachedEffective = effective;
   state.cachedMounts = mounts;
@@ -83,6 +98,7 @@ function refreshMountsState(
   return {
     teaHome,
     mounts,
+    mountsConfig: effective.mounts,
     tierRules: effective.mounts.skillTiers,
     useUserAgents: state.cachedUseUserAgents,
   };
@@ -227,8 +243,8 @@ function handleSkillInputGuard(
   return { action: "continue" };
 }
 
-export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
-  const state: MountsRuntimeState = {
+function createInitialMountsState(): MountsRuntimeState {
+  return {
     lastCwd: process.cwd(),
     cachedEffective: null,
     cachedMounts: null,
@@ -240,51 +256,79 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
     cachedYieldedBundledNames: new Set<string>(),
     cachedNativeSkillTiers: new Map<string, "always" | "manual" | "disabled">(),
     cachedRealPaths: new Map<string, string>(),
+    knownManagedSkillPaths: new Set<string>(),
+    knownManagedSkillRoots: new Set<string>(),
+    lastSnapshot: null,
+    baseContextPaths: null,
+    baseSkills: null,
+    refreshedContextFiles: null,
+    refreshedSkills: null,
+    pendingUpdatedSkills: new Map(),
+    initialUseUserAgents: null,
   };
+}
 
-  pi.on("session_start", (_event, ctx) => {
-    const { mounts } = refreshMountsState(state, ctx.cwd, env);
-    if (mounts.budget.exceeded && mounts.budget.warning) {
-      ctx.ui.notify(mounts.budget.warning, "warning");
+function handleResourcesDiscover(
+  state: MountsRuntimeState,
+  event: { readonly reason?: string; readonly cwd: string },
+  env: NodeJS.ProcessEnv,
+) {
+  const teaHome = resolveTeaHome(env);
+  const canReuseStartupSnapshot =
+    event.reason === "startup" &&
+    state.cachedMounts !== null &&
+    state.lastCwd === event.cwd &&
+    resolveEffectiveConfigCached(teaHome, event.cwd, env).effective === state.cachedEffective;
+  const { mounts, useUserAgents } = canReuseStartupSnapshot
+    ? { mounts: state.cachedMounts!, useUserAgents: state.cachedUseUserAgents }
+    : refreshMountsState(state, event.cwd, env);
+  state.cachedYieldedBundledNames = new Set<string>();
+  const nativeNames = collectNativeAutoSkillNames(teaHome, event.cwd, useUserAgents, env);
+  const skillPaths: string[] = [];
+  for (const s of [...mounts.skills.always, ...mounts.skills.manual]) {
+    if (isBundledPackPath(s.filePath) && nativeNames.has(s.name)) {
+      state.cachedYieldedBundledNames.add(s.name);
+      continue;
     }
+    skillPaths.push(s.filePath);
+  }
+  return {
+    skillPaths,
+    ...(mounts.promptPaths.length > 0 ? { promptPaths: mounts.promptPaths } : {}),
+    ...(mounts.themePaths.length > 0 ? { themePaths: mounts.themePaths } : {}),
+  };
+}
+
+export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+  const state = createInitialMountsState();
+
+  pi.on("session_start", (event, ctx) => {
+    handleMountsSessionStart({ pi, state, event, ctx, env, refreshMounts: refreshMountsState });
+  });
+
+  pi.on("session_tree", () => {
+    state.pendingUpdatedSkills.clear();
+  });
+
+  pi.on("session_shutdown", async (event, ctx) => {
+    await handleMountsSessionShutdown(state, event, ctx, env);
   });
 
   pi.on("session_compact", (_event, ctx) => {
-    refreshMountsState(state, ctx.cwd, env);
+    handleMountsSessionCompact({ state, ctx, env, refreshMounts: refreshMountsState });
   });
 
-  pi.on("resources_discover", (event) => {
-    const teaHome = resolveTeaHome(env);
-    const canReuseStartupSnapshot =
-      event.reason === "startup" &&
-      state.cachedMounts !== null &&
-      state.lastCwd === event.cwd &&
-      resolveEffectiveConfigCached(teaHome, event.cwd, env).effective === state.cachedEffective;
-    const { mounts, useUserAgents } = canReuseStartupSnapshot
-      ? { mounts: state.cachedMounts!, useUserAgents: state.cachedUseUserAgents }
-      : refreshMountsState(state, event.cwd, env);
-    state.cachedYieldedBundledNames = new Set<string>();
-    const nativeNames = collectNativeAutoSkillNames(teaHome, event.cwd, useUserAgents, env);
-    const skillPaths: string[] = [];
-    for (const s of [...mounts.skills.always, ...mounts.skills.manual]) {
-      if (isBundledPackPath(s.filePath) && nativeNames.has(s.name)) {
-        state.cachedYieldedBundledNames.add(s.name);
-        continue;
-      }
-      skillPaths.push(s.filePath);
-    }
-    return {
-      skillPaths,
-      ...(mounts.promptPaths.length > 0 ? { promptPaths: mounts.promptPaths } : {}),
-      ...(mounts.themePaths.length > 0 ? { themePaths: mounts.themePaths } : {}),
-    };
-  });
+  pi.on("resources_discover", (event) => handleResourcesDiscover(state, event, env));
 
   pi.on("before_agent_start", (event, ctx) => {
     const { mounts, tierRules } =
       state.cachedMounts && state.lastCwd === ctx.cwd
         ? { mounts: state.cachedMounts, tierRules: state.cachedRules }
         : refreshMountsState(state, ctx.cwd, env);
+    captureBasePromptOptionsIfNeeded(state, event.systemPromptOptions as { contextFiles: Array<{ path: string }>; skills: Skill[] });
+    applyRefreshedOverridesToSystemPrompt(event.systemPromptOptions, state, (filePath) =>
+      normalizePathCached(filePath, state.cachedRealPaths),
+    );
     applyMountsToSystemPrompt(
       event.systemPromptOptions,
       mounts,
@@ -295,7 +339,11 @@ export function registerMountsExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
       state.cachedNativeSkillTiers,
       state.cachedRealPaths,
     );
+    const skillReminder = consumePendingSkillRefreshMessage(state, event);
+    return skillReminder ? { message: skillReminder } : undefined;
   });
 
   pi.on("input", (event, ctx) => handleSkillInputGuard(pi, event.text, ctx, state, env));
+
+  registerRefreshCommand({ pi, state, env, refreshMounts: refreshMountsState });
 }

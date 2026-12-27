@@ -279,6 +279,8 @@ tea trust revoke [path]
 | `/web [status \| on \| off \| auto \| provider <auto\|deepseek\|kimi\|glm>]` | 查看或切换原生 `web_search` / `web_fetch` 设置 |
 | `/mcp [status \| reconnect [server] \| login <server> \| logout <server> \| logs <server>]` | 打开内联统一 MCP 管理面板（`tea-mcp` 常驻桥接、钥匙串 OAuth、暴露模式与日志）或执行快捷子命令 |
 | `/context` | 以只读面板查看当前上下文 Token 分布并逐层下钻 |
+| `/refresh [status \| help]` | 轻量刷新 `AGENTS.md`/规则、子目录 `AGENTS.md`、技能与子代理定义，不中断后台子代理与 `/btw`（新增/删除技能仍需 `/reload` 更新 `/skill:` 补全） |
+| `/reload` | 完整重载扩展、快捷键、设置、`AGENTS.md`/规则（含子目录 `AGENTS.md`）与全部技能（同步刷新 `/skill:` 自动补全并汇报变更摘要） |
 | `/ref [query \| <id> [prompt] \| list \| remove <id> \| clear \| help]` | 关联或管理历史会话（也可直接输入 `#`），供 `read_referenced_session` 按需查阅 |
 | `/clear` | 开启新会话（Pi `/new` 别名） |
 

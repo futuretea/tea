@@ -406,6 +406,7 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(reloadedCommands.has("plan")).toBe(true);
     expect(reloadedCommands.has("goal")).toBe(true);
     expect(reloadedCommands.has("clear")).toBe(true);
+    expect(reloadedCommands.has("refresh")).toBe(true);
     expect(reloadedCommands.has("readonly")).toBe(true);
     expect(reloadedCommands.has("agents")).toBe(true);
     expect(reloadedCommands.has("subagent")).toBe(false);

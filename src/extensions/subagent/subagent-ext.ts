@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { formatAgentCatalogSection } from "../../core/agent-cards.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
+import { TEA_CONTEXT_REFRESH_EVENT } from "../../core/guard/context/context-refresh.js";
 import { cleanupSpilledOutputs } from "../../core/guard/output-truncation.js";
 import type { ActiveSubagentWidgetEntry } from "../../core/subagent/parallel-render.js";
 import { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
@@ -290,7 +291,35 @@ function registerSteerPromotionHook(
   };
 }
 
-function registerSubagentLifecycleHooks(args: {
+function createSubagentContextRefreshSubscriber(args: {
+  pi: ExtensionAPI;
+  getActiveCtx: () => ExtensionContext | null;
+  completionCache: SubagentCompletionCache;
+  resetCachedCatalog: () => void;
+  loadSessionCatalogRuntime: (cwd: string, forceRefresh?: boolean) => ReturnType<typeof loadSubagentRuntimeContext>;
+}): { ensure: () => void; dispose: () => void } {
+  let unsubscribe: (() => void) | undefined;
+  return {
+    ensure: () => {
+      if (unsubscribe || typeof args.pi.events?.on !== "function") return;
+      const off = args.pi.events.on(TEA_CONTEXT_REFRESH_EVENT, (payload) => {
+        args.resetCachedCatalog();
+        const eventCtx = (payload as { ctx?: ExtensionContext } | undefined)?.ctx ?? args.getActiveCtx();
+        const cwd = (payload as { cwd?: string } | undefined)?.cwd ?? eventCtx?.cwd;
+        if (cwd) {
+          refreshCompletionCache(args.completionCache, args.loadSessionCatalogRuntime(cwd, true).mounted.agents, eventCtx?.modelRegistry);
+        }
+      });
+      if (typeof off === "function") unsubscribe = off;
+    },
+    dispose: () => {
+      unsubscribe?.();
+      unsubscribe = undefined;
+    },
+  };
+}
+
+interface SubagentLifecycleArgs {
   pi: ExtensionAPI;
   activeRuns: Map<string, ActiveSubagentWidgetEntry>;
   historyStore: SubagentRunHistoryStore;
@@ -304,11 +333,20 @@ function registerSubagentLifecycleHooks(args: {
   resetCachedCatalog: () => void;
   loadSessionCatalogRuntime: (cwd: string, forceRefresh?: boolean) => ReturnType<typeof loadSubagentRuntimeContext>;
   onDockActivate: (ctx: ExtensionContext, runId?: string) => void;
-}): { consumePreQueuedSteer: (ctx: ExtensionContext) => boolean } {
+}
+
+function registerSubagentLifecycleHooks(args: SubagentLifecycleArgs): { consumePreQueuedSteer: (ctx: ExtensionContext) => boolean } {
   const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime, onDockActivate } = args;
 
   const steerPromotion = registerSteerPromotionHook(pi, foregroundTracker);
+  let activeCtx: ExtensionContext | null = null;
+  const contextRefresh = createSubagentContextRefreshSubscriber({
+    pi, getActiveCtx: () => activeCtx, completionCache, resetCachedCatalog, loadSessionCatalogRuntime,
+  });
+  contextRefresh.ensure();
+
   const resetActiveUiState = (ctx: ExtensionContext, clearHistory: boolean): void => {
+    activeCtx = ctx;
     steerPromotion.clearPendingTimer();
     blink.stop();
     onSessionLifecycleChange();
@@ -327,29 +365,27 @@ function registerSubagentLifecycleHooks(args: {
   };
 
   pi.on("session_start", (_event, ctx) => {
+    contextRefresh.ensure();
     resetActiveUiState(ctx, true);
     attachAgentAutocompleteProvider(ctx, completionCache);
     refreshCompletionCache(completionCache, loadSessionCatalogRuntime(ctx.cwd, true).mounted.agents, ctx.modelRegistry);
   });
-
   pi.on("session_tree", (_event, ctx) => resetActiveUiState(ctx, false));
-
   pi.on("session_compact", () => resetAgentCatalogWindow(catalogWindow));
-
   pi.on("before_agent_start", (event, ctx) => {
+    activeCtx = ctx;
     const updateMessage = injectMountedAgentCatalog(event.systemPromptOptions, ctx, loadSessionCatalogRuntime, completionCache, catalogWindow);
     return updateMessage ? { message: updateMessage } : undefined;
   });
-
   pi.on("turn_start", () => steerPromotion.clearPendingTimer());
-
   pi.on("agent_end", (event) => {
     steerPromotion.clearPendingTimer();
     blink.stop();
     commitAgentCatalogWindow(catalogWindow, event);
   });
-
   pi.on("session_shutdown", (_event, ctx) => {
+    activeCtx = null;
+    contextRefresh.dispose();
     steerPromotion.disposeEventListener();
     blink.stop();
     onSessionLifecycleChange();
