@@ -6,6 +6,7 @@ import { resolveEffectiveConfig, syncGlobalPiSettings } from "../../src/core/con
 import {
   isTerminalColorDisabled,
   isTuiEffectsAllowed,
+  normalizeEffectsDisplayMode,
   persistDisplayConfig,
   resolveEffectiveEffectsState,
 } from "../../src/core/config/display-config.js";
@@ -137,8 +138,19 @@ describe("display config layering, Pi sync, sanitization, and atomic persistence
     const repo = makeDir("tea-display-effects-repo-");
     const env = { ...process.env, TEA_HOME: teaHome };
 
-    // Default omitted -> allowed unless env disables color
+    // Default omitted -> power + jade unless env disables color; true / "on" normalize to "power"
     expect(resolveEffectiveConfig(teaHome, repo, env).effective.display.effects).toBeUndefined();
+    expect(resolveEffectiveEffectsState(undefined, { TERM: "xterm-256color" })).toEqual({
+      mode: "power",
+      preset: "jade",
+      enabled: true,
+    });
+    expect(resolveEffectiveEffectsState({ effects: true }, { TERM: "xterm-256color" })).toEqual({
+      mode: "power",
+      preset: "jade",
+      enabled: true,
+    });
+    expect(normalizeEffectsDisplayMode("on")).toBe("power");
     expect(isTuiEffectsAllowed(undefined, { TERM: "xterm-256color" })).toBe(true);
     expect(isTuiEffectsAllowed(undefined, { NO_COLOR: "1", TERM: "xterm-256color" })).toBe(false);
     expect(isTuiEffectsAllowed(undefined, { NO_COLOR: "", TERM: "xterm-256color" })).toBe(true);

@@ -2456,7 +2456,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
   it("installs TeaPromptEditor with colored > prompt gutter, exact width accounting, and multiline alignment", async () => {
     const teaHome = makeTempDir("tea-sc-editor-home-");
     const repo = makeTempDir("tea-sc-editor-repo-");
-    const harness = createMockExtensionHarness({ ...process.env, TEA_HOME: teaHome });
+    const editorEnv: NodeJS.ProcessEnv = { ...process.env, TEA_HOME: teaHome, TERM: "xterm-256color" };
+    delete editorEnv.NO_COLOR;
+    const harness = createMockExtensionHarness(editorEnv);
 
     let installedFactory: ((tui: unknown, editorTheme: unknown, keybindings: unknown) => TeaPromptEditor) | undefined;
     const styledTheme = {
@@ -2494,53 +2496,68 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const stripTestMarkers = (line: string): string =>
       stripAnsi(line.replace(/\x1b_[^\x07]*\x07/g, "")).replace(/<\/?(?:b|accent|warning|dim|borderMuted)>/g, "");
 
-    // Single-line prompt renders neutral monochrome '>' and hairline inset borders with 1-col left/right margin and exact outer width
+    // Single-line prompt under default Power Mode (>= 18 rows) renders 4 lines:
+    // [topBorder, inner particle sky row, neutral monochrome '>' prompt, bottomBorder]
     editor?.setText("hello world");
     const singleLines = editor?.render(40) ?? [];
-    expect(singleLines).toHaveLength(3);
+    expect(singleLines).toHaveLength(4);
     expect(singleLines[0]).toContain("<borderMuted>");
     expect(stripTestMarkers(singleLines[0] ?? "")).toBe(` ╶${"─".repeat(36)}╴ `);
-    expect(singleLines[1]).toContain("<dim>></dim>");
-    expect(singleLines[1]).not.toContain("<accent>");
-    expect(singleLines[2]).toContain("<borderMuted>");
-    expect(stripTestMarkers(singleLines[2] ?? "")).toBe(` ╶${"─".repeat(36)}╴ `);
-    expect(stripTestMarkers(singleLines[1] ?? "")).toMatch(/^ > hello world/);
-    for (const line of singleLines) {
-      expect(measureVisibleWidth(stripTestMarkers(line))).toBe(40);
-    }
+    expect(singleLines[1]).toBe("");
+    expect(singleLines[2]).toContain("<dim>></dim>");
+    expect(singleLines[2]).not.toContain("<accent>");
+    expect(singleLines[3]).toContain("<borderMuted>");
+    expect(stripTestMarkers(singleLines[3] ?? "")).toBe(` ╶${"─".repeat(36)}╴ `);
+    expect(stripTestMarkers(singleLines[2] ?? "")).toMatch(/^ > hello world/);
+    expect(measureVisibleWidth(stripTestMarkers(singleLines[0] ?? ""))).toBe(40);
+    expect(measureVisibleWidth(stripTestMarkers(singleLines[1] ?? ""))).toBeLessThanOrEqual(40);
+    expect(measureVisibleWidth(stripTestMarkers(singleLines[2] ?? ""))).toBe(40);
+    expect(measureVisibleWidth(stripTestMarkers(singleLines[3] ?? ""))).toBe(40);
 
     // Multiline input aligns continuation lines cleanly under text column
     editor?.setText("line one\nline two");
     const multiLines = editor?.render(40) ?? [];
-    expect(multiLines).toHaveLength(4);
-    expect(stripTestMarkers(multiLines[1] ?? "")).toMatch(/^ > line one/);
-    expect(stripTestMarkers(multiLines[2] ?? "")).toMatch(/^   line two/);
+    expect(multiLines).toHaveLength(5);
+    expect(stripTestMarkers(multiLines[2] ?? "")).toMatch(/^ > line one/);
+    expect(stripTestMarkers(multiLines[3] ?? "")).toMatch(/^   line two/);
 
     // Intent-reactive coloring: !bash uses warning, /cmd and /skill: use accent, normal/empty stays neutral dim
     editor?.setText("!git status");
     const bashLines = editor?.render(40) ?? [];
     expect(bashLines[0]).toContain("<warning>");
-    expect(bashLines[1]).toContain("<warning>></warning>");
+    expect(bashLines[2]).toContain("<warning>></warning>");
     editor?.setText("/skill:debug fix");
     const skillLines = editor?.render(40) ?? [];
     expect(skillLines[0]).toContain("<accent>");
-    expect(skillLines[1]).toContain("<accent>></accent>");
+    expect(skillLines[2]).toContain("<accent>></accent>");
     editor?.setText("/tools status");
     const cmdLines = editor?.render(40) ?? [];
     expect(cmdLines[0]).toContain("<accent>");
-    expect(cmdLines[1]).toContain("<accent>></accent>");
+    expect(cmdLines[2]).toContain("<accent>></accent>");
 
     // Non-zero editorPaddingX shrinks gutter to 2 cols so prompt stays single-spaced
     editor?.setPaddingX(1);
     editor?.setText("padded");
     const paddedLines = editor?.render(40) ?? [];
-    expect(stripTestMarkers(paddedLines[1] ?? "")).toMatch(/^ > padded/);
-    for (const line of paddedLines) {
+    expect(paddedLines).toHaveLength(4);
+    expect(stripTestMarkers(paddedLines[2] ?? "")).toMatch(/^ > padded/);
+    expect(measureVisibleWidth(stripTestMarkers(paddedLines[0] ?? ""))).toBe(40);
+    expect(measureVisibleWidth(stripTestMarkers(paddedLines[2] ?? ""))).toBe(40);
+    expect(measureVisibleWidth(stripTestMarkers(paddedLines[3] ?? ""))).toBe(40);
+
+    // Short terminal pane (< 18 rows) automatically falls back to 3 compact rows with exact outer width
+    editor?.setPaddingX(0);
+    editor?.setText("hello world");
+    fakeTui.terminal.rows = 14;
+    const compactLines = editor?.render(40) ?? [];
+    expect(compactLines).toHaveLength(3);
+    expect(stripTestMarkers(compactLines[1] ?? "")).toMatch(/^ > hello world/);
+    for (const line of compactLines) {
       expect(measureVisibleWidth(stripTestMarkers(line))).toBe(40);
     }
+    fakeTui.terminal.rows = 30;
 
     // Ultra-narrow width falls back cleanly without throwing
-    editor?.setPaddingX(0);
     const narrowLines = editor?.render(6) ?? [];
     expect(narrowLines.length).toBeGreaterThanOrEqual(3);
 

@@ -513,10 +513,18 @@ describe("typing micro-effects (pure state, hairline rendering & TeaPromptEditor
     expect(createdEditor!.render(60)[0]).toContain("<bold><accent>");
     for (const fn of handlers.get("ui_prompt_start") ?? []) await fn({}, ctx);
     expect(createdEditor!.render(60)[0]).not.toContain("<accent>");
-    // Todo burst events while ui_prompt_start is active are ignored
+    // Todo burst events while ui_prompt_start is active are ignored (both border sweep at t+0 and delayed sparks at t+60)
     pi.events.emit(TUI_POWER_BURST_EVENT, { kind: "todo_complete", count: 1 });
+    expect(createdEditor!.render(60)[0]).not.toContain("<accent>");
+    vi.advanceTimersByTime(60);
     expect(createdEditor!.render(60)[1]).toBe("");
     for (const fn of handlers.get("ui_prompt_end") ?? []) await fn({}, ctx);
+
+    // After ui_prompt_end, Todo bursts resume firing particles and border sweep
+    pi.events.emit(TUI_POWER_BURST_EVENT, { kind: "todo_complete", count: 1 });
+    expect(createdEditor!.render(60)[0]).toContain("<accent>");
+    vi.advanceTimersByTime(60);
+    expect(stripAnsi(createdEditor!.render(60)[1]!).trim().length).toBeGreaterThan(0);
 
     createdEditor!.handleInput("z");
     expect(createdEditor!.render(60)[0]).toContain("<bold><accent>");
@@ -1235,11 +1243,32 @@ describe("Power Mode Form B (particle sky, combo meter, OKLCH ink glow, mouse of
     // Ensure light-theme hot color is NOT washed-out near-white (average RGB < 200)
     expect((Number(lightRgb![1]) + Number(lightRgb![2]) + Number(lightRgb![3])) / 3).toBeLessThan(200);
 
-    // Short terminal pane (< 18 rows) automatically omits the sky row and falls back to 3 compact rows while keeping ink glow
-    tui.terminal.rows = 14;
+    // Exact 18-row threshold retains the 4-row particle sky
+    tui.terminal.rows = 18;
+    expect(editor.render(60).length).toBe(4);
+
+    // Pre-render shrink below 18 rows keeps handleMouse aligned with the last rendered 4-row frame
+    tui.terminal.rows = 17;
+    editor.handleMouse({
+      type: "click", button: "left", x: 5, y: 2, screenX: 5, screenY: 2,
+      width: 60, height: 4, shift: false, alt: false, ctrl: false,
+    });
+    expect(editor.getCursor().col).toBe(2);
+
+    // Short terminal pane (< 18 rows) omits the sky row (3 compact rows) while preserving OKLCH ink glow, border ripples, and direct y=1 mouse hit-testing
+    nowMs += 40;
+    editor.handleInput("!");
     const shortLines = editor.render(60);
     expect(shortLines.length).toBe(3);
-    expect(stripAnsi(shortLines[1]!)).toContain("hello");
+    expect(shortLines[0]).not.toBe(idle[0]);
+    expect(shortLines[1]!.slice(shortLines[1]!.indexOf(">") + 1)).toContain("\x1b[38;2;");
+    expect(shortLines[2]).not.toBe(idle[3]);
+    expect(stripAnsi(shortLines[1]!)).toContain("he!llo");
+    editor.handleMouse({
+      type: "click", button: "left", x: 4, y: 1, screenX: 4, screenY: 1,
+      width: 60, height: 3, shift: false, alt: false, ctrl: false,
+    });
+    expect(editor.getCursor().col).toBe(1);
     tui.terminal.rows = 30;
 
     // Switching back to subtle immediately returns to 3-row compact composer

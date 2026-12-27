@@ -507,7 +507,7 @@ export class TeaPromptEditor extends CustomEditor {
 
   override handleMouse(event: MouseEventArg): MouseEventResult {
     const beforeText = this.getText();
-    const hasSky = this.lastRenderedPowerSky && this.effectsHost.hasPowerSkyRow(event.width, this.readTerminalRows());
+    const hasSky = this.lastRenderedPowerSky;
     if (hasSky && event.y === 1) {
       return event.type === "click" && event.button === "left" ? { handled: true, focus: true } : undefined;
     }

@@ -70,11 +70,6 @@ export class ComposerEffectsHost {
     this.requestRender = params.requestRender;
   }
 
-  hasPowerSkyRow(width: number, terminalRows?: number): boolean {
-    if (this.getEffectsState().mode !== "power" || width < MIN_POWER_SKY_WIDTH) return false;
-    return terminalRows === undefined || terminalRows >= MIN_POWER_SKY_ROWS;
-  }
-
   dispose(): void {
     if (this.effectTimer !== null) {
       clearTimeout(this.effectTimer);

@@ -44,7 +44,7 @@ export function formatEffectsStatusMessage(
   const mode = normalizeEffectsDisplayMode(configured) ?? DEFAULT_EFFECTS_MODE;
   const preset = normalizeEffectsPreset(configuredPreset) ?? DEFAULT_EFFECTS_PRESET;
   if (mode === "off") {
-    return "TUI micro-effects: off (display.effects = false; run /effects on or /effects power to enable).";
+    return "TUI micro-effects: off (display.effects = false; run /effects on, /effects subtle, or /effects power to enable).";
   }
   if (isTerminalColorDisabled(env)) {
     return `TUI micro-effects: configured ${mode} (preset: ${preset}), muted in this terminal (${describeMuteReason(env)}).`;
