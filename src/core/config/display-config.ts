@@ -12,7 +12,7 @@ export type DisplayConfigTarget = "shared" | "local";
 
 export const TUI_EFFECTS_CHANGED_EVENT = "tea:effects-changed";
 export const TUI_POWER_BURST_EVENT = "tea:power-burst";
-export const DEFAULT_EFFECTS_MODE: EffectsDisplayMode = "subtle";
+export const DEFAULT_EFFECTS_MODE: EffectsDisplayMode = "power";
 export const DEFAULT_EFFECTS_PRESET: EffectsPreset = "jade";
 export const VALID_EFFECTS_PRESETS: readonly EffectsPreset[] = ["jade", "fireworks", "flames", "magic"];
 
@@ -84,8 +84,8 @@ export function normalizeEffectsConfigValue(raw: unknown): boolean | EffectsDisp
 
 export function normalizeEffectsDisplayMode(raw: unknown): EffectsDisplayMode | undefined {
   if (raw === false || raw === "off") return "off";
-  if (raw === true || raw === "subtle" || raw === "on") return "subtle";
-  if (raw === "power") return "power";
+  if (raw === "subtle") return "subtle";
+  if (raw === true || raw === "on" || raw === "power") return "power";
   return undefined;
 }
 

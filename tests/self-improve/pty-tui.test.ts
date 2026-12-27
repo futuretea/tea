@@ -84,7 +84,7 @@ function composerSteps(draft: string, continuation: string) {
     { op: "capture", label: "command-narrow" },
     { op: "input", data: "\x15!git status" },
     { op: "wait", match: "> !git status" },
-    { op: "capture", label: "shell", cells: [{ x: 1, y: 17 }, { x: 1, y: 16 }] },
+    { op: "capture", label: "shell", cells: [{ x: 1, y: 17 }, { x: 1, y: 15 }] },
     { op: "input", data: "\x15" },
     { op: "wait", notMatch: "!git status" },
     { op: "input", data: "\x04" },
@@ -253,14 +253,16 @@ describe("pty-tui POSIX python3 + xterm/headless driver", () => {
     }));
     expect(wide!.lines.at(-3)).toBe(" > " + draft);
     expect(narrow!.lines.slice(-4, -2)).toEqual([" > " + firstLine, "   " + continuation]);
-    expect(restored!.lines.slice(-4)).toEqual(wide!.lines.slice(-4));
+    // Compare prompt, bottom border, footer, and top border across resize; -4 is the live Power Mode particle sky row.
+    expect(restored!.lines.slice(-3)).toEqual(wide!.lines.slice(-3));
+    expect(restored!.lines.at(-5)).toBe(wide!.lines.at(-5));
     for (const frame of result.frames.slice(0, 3)) expect(frame.cells?.[0]?.inverse, frame.label).toBe(true);
     for (const frame of [command!, smallCommand!]) {
       expect(frame.lines.at(-3)).toBe(" > /model");
-      expect(frame.lines.at(-5)).toMatch(/Command · \/model \[query\] +Enter run · Tab complete$/);
+      expect(frame.lines.at(-6)).toMatch(/Command · \/model \[query\] +Enter run · Tab complete$/);
     }
     expect(shell!.lines.at(-3)).toBe(" > !git status");
-    expect(shell!.lines.at(-5)).toMatch(/Shell +Enter run · !! no context$/);
+    expect(shell!.lines.at(-6)).toMatch(/Shell +Enter run · !! no context$/);
     const palette = JSON.parse(readFileSync(resolve("themes", theme + ".json"), "utf8"));
     const ink = (role: string) => Number.parseInt(palette.vars[palette.colors[role]].slice(1), 16);
     expect(command!.cells?.[0]?.fg).toBe(ink("accent"));

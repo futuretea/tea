@@ -316,7 +316,7 @@ describe("typing micro-effects (pure state, hairline rendering & TeaPromptEditor
     expect(cmd).toBeDefined();
 
     await cmd.handler("status", ctx);
-    expect(notifications.at(-1)?.msg).toContain("TUI micro-effects: on");
+    expect(notifications.at(-1)?.msg).toContain("TUI micro-effects: power (preset: jade");
 
     await cmd.handler("off", ctx);
     expect(JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8"))).toEqual({ display: { effects: false } });
@@ -332,7 +332,7 @@ describe("typing micro-effects (pure state, hairline rendering & TeaPromptEditor
     expect(JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8"))).toEqual({ display: { effects: true } });
     expect(emitted.at(-1)).toEqual({
       channel: TUI_EFFECTS_CHANGED_EVENT,
-      payload: { mode: "subtle", preset: "jade", enabled: true },
+      payload: { mode: "power", preset: "jade", enabled: true },
     });
 
     // Power mode + preset selection
@@ -501,7 +501,7 @@ describe("typing micro-effects (pure state, hairline rendering & TeaPromptEditor
     for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
     expect(createdEditor).toBeDefined();
 
-    // Typing activates pulse; /effects off via bus cancels immediately
+    // Typing activates power mode by default; /effects off via bus cancels immediately
     createdEditor!.handleInput("x");
     expect(createdEditor!.render(60)[0]).toContain("<bold><accent>");
     pi.events.emit(TUI_EFFECTS_CHANGED_EVENT, { enabled: false });
@@ -513,6 +513,10 @@ describe("typing micro-effects (pure state, hairline rendering & TeaPromptEditor
     expect(createdEditor!.render(60)[0]).toContain("<bold><accent>");
     for (const fn of handlers.get("ui_prompt_start") ?? []) await fn({}, ctx);
     expect(createdEditor!.render(60)[0]).not.toContain("<accent>");
+    // Todo burst events while ui_prompt_start is active are ignored
+    pi.events.emit(TUI_POWER_BURST_EVENT, { kind: "todo_complete", count: 1 });
+    expect(createdEditor!.render(60)[1]).toBe("");
+    for (const fn of handlers.get("ui_prompt_end") ?? []) await fn({}, ctx);
 
     createdEditor!.handleInput("z");
     expect(createdEditor!.render(60)[0]).toContain("<bold><accent>");
@@ -1230,6 +1234,13 @@ describe("Power Mode Form B (particle sky, combo meter, OKLCH ink glow, mouse of
     expect(lightRgb).not.toBeNull();
     // Ensure light-theme hot color is NOT washed-out near-white (average RGB < 200)
     expect((Number(lightRgb![1]) + Number(lightRgb![2]) + Number(lightRgb![3])) / 3).toBeLessThan(200);
+
+    // Short terminal pane (< 18 rows) automatically omits the sky row and falls back to 3 compact rows while keeping ink glow
+    tui.terminal.rows = 14;
+    const shortLines = editor.render(60);
+    expect(shortLines.length).toBe(3);
+    expect(stripAnsi(shortLines[1]!)).toContain("hello");
+    tui.terminal.rows = 30;
 
     // Switching back to subtle immediately returns to 3-row compact composer
     effectsState = { mode: "subtle", preset: "jade" };

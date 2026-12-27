@@ -1,6 +1,7 @@
 import { CustomEditor, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, matchesKey } from "@earendil-works/pi-tui";
 import { DEFAULT_EFFECTS_PRESET } from "../core/config/display-config.js";
+import { resolvePositiveTerminalRows } from "../core/tui/action-hint.js";
 import { measureVisibleWidth } from "../core/tui/tui-primitives.js";
 import {
   PasteBurstDetector,
@@ -452,13 +453,16 @@ export class TeaPromptEditor extends CustomEditor {
     return undefined;
   }
 
+  private readTerminalRows(): number | undefined {
+    return resolvePositiveTerminalRows((this.tui as { terminal?: { rows?: number } } | undefined)?.terminal?.rows, process.stdout.rows);
+  }
+
   private renderDecoratedLines(
     lines: string[], bottomIdx: number, width: number, gutterWidth: number, hasGhostOverlay: boolean, nowMs: number,
   ) {
     return this.effectsHost.decorateRender({
-      lines, bottomIdx, width, gutterWidth, topBorderPlain: this.lastTopBorderPlain, topBorderInset: this.lastTopBorderInset,
-      bottomBorderPlain: this.lastBottomBorderPlain, bottomBorderInset: this.lastBottomBorderInset,
-      baseBorderColor: this.resolveCurrentChrome().borderColor, hasGhostOverlay, nowMs,
+      lines, bottomIdx, width, terminalRows: this.readTerminalRows(), gutterWidth, topBorderPlain: this.lastTopBorderPlain, topBorderInset: this.lastTopBorderInset,
+      bottomBorderPlain: this.lastBottomBorderPlain, bottomBorderInset: this.lastBottomBorderInset, baseBorderColor: this.resolveCurrentChrome().borderColor, hasGhostOverlay, nowMs,
       theme: this.getUiTheme(), subtleSnapshot: this.renderTypingEffect,
     });
   }
@@ -471,19 +475,14 @@ export class TeaPromptEditor extends CustomEditor {
     try {
       const gutterWidth = this.resolveGutterWidth(width);
       if (gutterWidth === 0) {
-        this.outerWidth = 0;
-        this.lastRenderedPowerSky = false;
+        this.outerWidth = 0; this.lastRenderedPowerSky = false;
         const baseLines = super.render(width);
         const overlay = this.resolveInlineGhostOverlay(baseLines.length, width);
         const { lines } = this.renderDecoratedLines(baseLines, baseLines.length - 1, width, 0, Boolean(overlay), nowMs);
-        if (overlay && lines.length >= 2) {
-          lines[1] = formatInlineGhostLine({ ...overlay, innerWidth: width, paddingX: this.getPaddingX(), focused: this.focused, theme: this.getUiTheme() });
-        }
+        if (overlay && lines.length >= 2) lines[1] = formatInlineGhostLine({ ...overlay, innerWidth: width, paddingX: this.getPaddingX(), focused: this.focused, theme: this.getUiTheme() });
         return lines;
       }
-      this.outerWidth = width;
-      this.lastHiddenTop = 0;
-      this.lastBottomBorder = "";
+      this.outerWidth = width; this.lastHiddenTop = 0; this.lastBottomBorder = "";
       const innerWidth = width - gutterWidth;
       const baseLines = super.render(innerWidth);
       this.outerWidth = 0;
@@ -502,14 +501,13 @@ export class TeaPromptEditor extends CustomEditor {
       });
       return skyRow !== null ? [mapped[0]!, skyRow, ...mapped.slice(1)] : mapped;
     } finally {
-      this.renderChrome = null;
-      this.renderTypingEffect = null;
+      this.renderChrome = null; this.renderTypingEffect = null;
     }
   }
 
   override handleMouse(event: MouseEventArg): MouseEventResult {
     const beforeText = this.getText();
-    const hasSky = this.lastRenderedPowerSky && this.effectsHost.hasPowerSkyRow(event.width);
+    const hasSky = this.lastRenderedPowerSky && this.effectsHost.hasPowerSkyRow(event.width, this.readTerminalRows());
     if (hasSky && event.y === 1) {
       return event.type === "click" && event.button === "left" ? { handled: true, focus: true } : undefined;
     }

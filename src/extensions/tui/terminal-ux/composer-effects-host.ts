@@ -11,6 +11,7 @@ import { PowerModeEngine } from "./power-mode-engine.js";
 import { type PowerModeTheme, decoratePowerEditorLines } from "./power-mode-render.js";
 
 const MIN_POWER_SKY_WIDTH = 12;
+export const MIN_POWER_SKY_ROWS = 18;
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 export interface PromptEffectsState {
@@ -22,6 +23,7 @@ export interface DecorateComposerRenderParams {
   readonly lines: string[];
   readonly bottomIdx: number;
   readonly width: number;
+  readonly terminalRows?: number;
   readonly gutterWidth: number;
   readonly topBorderPlain: string;
   readonly topBorderInset: number;
@@ -68,8 +70,9 @@ export class ComposerEffectsHost {
     this.requestRender = params.requestRender;
   }
 
-  hasPowerSkyRow(width: number): boolean {
-    return this.getEffectsState().mode === "power" && width >= MIN_POWER_SKY_WIDTH;
+  hasPowerSkyRow(width: number, terminalRows?: number): boolean {
+    if (this.getEffectsState().mode !== "power" || width < MIN_POWER_SKY_WIDTH) return false;
+    return terminalRows === undefined || terminalRows >= MIN_POWER_SKY_ROWS;
   }
 
   dispose(): void {
@@ -160,7 +163,8 @@ export class ComposerEffectsHost {
         nowMs: params.nowMs,
         theme: params.theme,
       });
-      return { lines: res.lines, skyRow: res.skyRow };
+      const includeSky = params.terminalRows === undefined || params.terminalRows >= MIN_POWER_SKY_ROWS;
+      return { lines: res.lines, skyRow: includeSky ? res.skyRow : null };
     }
     if (effects.mode === "subtle" && params.subtleSnapshot && params.theme && params.topBorderPlain && params.lines.length > 0) {
       const liveCol = params.subtleSnapshot.kind === "pulse"

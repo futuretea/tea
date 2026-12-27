@@ -18,7 +18,7 @@ import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitiz
 const EFFECTS_USAGE = "Usage: /effects [on | off | subtle | power [jade|fireworks|flames|magic] | status]";
 
 const EFFECTS_COMPLETIONS = [
-  { value: "on", label: "on", description: "Enable subtle TUI micro-effects (saved to tea.local.json)" },
+  { value: "on", label: "on", description: "Enable default Power Mode TUI effects (saved to tea.local.json)" },
   { value: "off", label: "off", description: "Disable TUI micro-effects (saved to tea.local.json)" },
   { value: "subtle", label: "subtle", description: "Compact 3-row composer pulse & todo completion highlights" },
   { value: "power", label: "power", description: "Power Mode: inner particle sky, OKLCH ink glow & combo meter" },
@@ -52,7 +52,7 @@ export function formatEffectsStatusMessage(
   if (mode === "power") {
     return `TUI micro-effects: power (preset: ${preset}; /effects power <jade|fireworks|flames|magic>, /effects subtle, or /effects off).`;
   }
-  return `TUI micro-effects: on (subtle typing pulse & todo completion; /effects power for Power Mode or /effects off).`;
+  return "TUI micro-effects: subtle (compact 3-row typing pulse & todo completion; /effects power or /effects off).";
 }
 
 function emitEffectsChanged(

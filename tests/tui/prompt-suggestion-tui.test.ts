@@ -822,7 +822,7 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     await vi.advanceTimersByTimeAsync(150);
     editor.handleInput("\t");
     expect(streamSpy).toHaveBeenCalledTimes(1);
-    expect(stripTerminalSequences(editor.render(80)[1] ?? "")).toContain("Suggesting…");
+    expect(stripTerminalSequences(editor.render(80)[2] ?? "")).toContain("Suggesting…");
     editor.handleInput("\t");
     editor.handleInput("\x1b[C");
     expect(editor.getText()).toBe("");
@@ -835,7 +835,7 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
       usage: { input: 40, output: 5, totalTokens: 45, cost: { total: 0.0002 } },
     });
     await flushMicroAndMacroTasks();
-    expect(stripTerminalSequences(editor.render(80)[1] ?? "")).toContain("Run pnpm test");
+    expect(stripTerminalSequences(editor.render(80)[2] ?? "")).toContain("Run pnpm test");
     expect(harness.usageRecords).toHaveLength(1);
     editor.handleInput("\t");
     expect(editor.getText()).toBe("Run pnpm test");
@@ -852,7 +852,7 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     expect(activeSignal?.aborted).toBe(false);
     editor.handleInput("\x1b");
     expect(activeSignal?.aborted).toBe(true);
-    expect(stripTerminalSequences(editor.render(80)[1] ?? "")).not.toContain("Suggesting…");
+    expect(stripTerminalSequences(editor.render(80)[2] ?? "")).not.toContain("Suggesting…");
     expect(onSubmit).not.toHaveBeenCalled();
 
     // 5. Typing while "Suggesting…" is in-flight aborts generation and clears placeholder
@@ -873,20 +873,20 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     harness.emit("agent_settled", { aborted: false }, mock.ctx);
     await flushMicroAndMacroTasks();
     expect(streamSpy).toHaveBeenCalledTimes(4);
-    expect(stripTerminalSequences(editor.render(80)[1] ?? "")).not.toContain("Suggesting…");
+    expect(stripTerminalSequences(editor.render(80)[2] ?? "")).not.toContain("Suggesting…");
     await vi.advanceTimersByTimeAsync(600);
     editor.handleInput("\t");
     await vi.advanceTimersByTimeAsync(100);
     editor.handleInput("\t");
     expect(streamSpy).toHaveBeenCalledTimes(4);
-    expect(stripTerminalSequences(editor.render(80)[1] ?? "")).toContain("Suggesting…");
+    expect(stripTerminalSequences(editor.render(80)[2] ?? "")).toContain("Suggesting…");
     resolveManual({
       role: "assistant",
       stopReason: "stop",
       content: [{ type: "text", text: "NONE" }],
     });
     await flushMicroAndMacroTasks();
-    expect(stripTerminalSequences(editor.render(80)[1] ?? "")).not.toContain("Suggesting…");
+    expect(stripTerminalSequences(editor.render(80)[2] ?? "")).not.toContain("Suggesting…");
     expect(mock.notifications.at(-1)?.message).toContain("No next-step suggestion");
 
     // 7. Manual double-Tab with empty conversation notifies cleanly without calling model
@@ -955,8 +955,8 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
         { cols },
       );
       expect(rendered.wrappedRows).toEqual([]);
-      expect(rendered.rows[1]).toContain("运行 pnpm test");
-      if (cols === 120) expect(rendered.rows[1]).toContain("· 1/3");
+      expect(rendered.rows[2]).toContain("运行 pnpm test");
+      if (cols === 120) expect(rendered.rows[2]).toContain("· 1/3");
     }
 
     // 2. Typing prefix of candidate #2 ("提交") switches live ghost to candidate #2's suffix ("这次改动")
@@ -967,13 +967,13 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
         { cols },
       );
       expect(rendered.wrappedRows).toEqual([]);
-      expect(rendered.rows[1]).toContain("提交这次改动");
+      expect(rendered.rows[2]).toContain("提交这次改动");
     }
     editor.handleInput("\t");
     expect(editor.getText()).toBe("提交这次改动");
 
     // 3. Just-accepted multi-candidate shows "Tab 2 more" and re-pressing Tab cycles #2 -> #3 -> #1 -> #2
-    expect(stripTerminalSequences(editor.render(100)[1] ?? "")).toContain("Tab 2 more");
+    expect(stripTerminalSequences(editor.render(100)[2] ?? "")).toContain("Tab 2 more");
     editor.handleInput("\t");
     expect(editor.getText()).toBe("继续排查边界用例");
     editor.handleInput("\t");
@@ -984,11 +984,11 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     // 4. Editing the accepted draft exits cycling immediately
     editor.handleInput("!");
     expect(editor.getText()).toBe("提交这次改动!");
-    expect(stripTerminalSequences(editor.render(100)[1] ?? "")).not.toContain("Tab 2 more");
+    expect(stripTerminalSequences(editor.render(100)[2] ?? "")).not.toContain("Tab 2 more");
 
     // 5. Clearing back to "" restores ghost; Esc while typing a matching prefix dismisses ghost without erasing typed text
     editor.setText("");
-    expect(stripTerminalSequences(editor.render(100)[1] ?? "")).toContain("运行 pnpm test");
+    expect(stripTerminalSequences(editor.render(100)[2] ?? "")).toContain("运行 pnpm test");
 
     // 6. /reload (new extension instance on same teaHome+cwd+sessionId+anchor) restores cached suggestions at ZERO LLM cost
     const reloadMock = makeMockCtx({ cwd, entries, streamSimple: streamSpy });
@@ -996,7 +996,7 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     reloadHarness.emit("session_start", {}, reloadMock.ctx);
     expect(streamSpy).toHaveBeenCalledTimes(1);
     const reloadedEditor = reloadMock.getEditor()!;
-    expect(stripTerminalSequences(reloadedEditor.render(100)[1] ?? "")).toContain("运行 pnpm test");
+    expect(stripTerminalSequences(reloadedEditor.render(100)[2] ?? "")).toContain("运行 pnpm test");
 
     // 6b. Turning /suggestions off prevents /reload and session_tree from auto-resurrecting cached suggestions
     await reloadHarness.runCommand("suggestions", "off", reloadMock.ctx);
@@ -1004,23 +1004,23 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     const offReloadHarness = createExtensionHarness(env);
     offReloadHarness.emit("session_start", {}, offReloadMock.ctx);
     const offEditor = offReloadMock.getEditor()!;
-    expect(stripTerminalSequences(offEditor.render(100)[1] ?? "")).not.toContain("运行 pnpm test");
+    expect(stripTerminalSequences(offEditor.render(100)[2] ?? "")).not.toContain("运行 pnpm test");
     offReloadHarness.emit("session_tree", {}, offReloadMock.ctx);
-    expect(stripTerminalSequences(offEditor.render(100)[1] ?? "")).not.toContain("运行 pnpm test");
+    expect(stripTerminalSequences(offEditor.render(100)[2] ?? "")).not.toContain("运行 pnpm test");
     await reloadHarness.runCommand("suggestions", "on", reloadMock.ctx);
     reloadHarness.emit("session_tree", {}, reloadMock.ctx);
-    expect(stripTerminalSequences(reloadedEditor.render(100)[1] ?? "")).toContain("运行 pnpm test");
+    expect(stripTerminalSequences(reloadedEditor.render(100)[2] ?? "")).toContain("运行 pnpm test");
 
     // 7. Typing matching prefix then pressing Esc dismisses ghost while keeping typed text AND retires cache
     reloadedEditor.setText("运行");
     reloadedEditor.handleInput("\x1b");
     expect(reloadedEditor.getText()).toBe("运行");
-    expect(stripTerminalSequences(reloadedEditor.render(100)[1] ?? "")).not.toContain("pnpm test");
+    expect(stripTerminalSequences(reloadedEditor.render(100)[2] ?? "")).not.toContain("pnpm test");
 
     // Subsequent session_tree revisit on retired anchor does NOT resurrect dismissed suggestions
     reloadHarness.emit("session_tree", {}, reloadMock.ctx);
     reloadedEditor.setText("");
-    expect(stripTerminalSequences(reloadedEditor.render(100)[1] ?? "")).not.toContain("运行 pnpm test");
+    expect(stripTerminalSequences(reloadedEditor.render(100)[2] ?? "")).not.toContain("运行 pnpm test");
   });
 });
 
