@@ -74,7 +74,8 @@ Controls default collapse/expand behavior for tool calls and thinking blocks (La
     "tools": "compact",
     "thinking": "collapsed",
     "narration": "auto",
-    "maxToolLines": 8
+    "maxToolLines": 8,
+    "effects": true
   }
 }
 ```
@@ -83,7 +84,8 @@ Controls default collapse/expand behavior for tool calls and thinking blocks (La
 - `thinking`: `"collapsed"` (default; synced to `<TEA_HOME>/settings.json` `hideThinkingBlock: true`) or `"expanded"` (synced to `hideThinkingBlock: false`; expanded thinking renders as a continuous Markdown callout). Even while `"collapsed"`, Tea's working-status bar surfaces live reasoning summary headings as the model thinks.
 - `narration`: `"auto"` (default: injects concise pre-tool progress narration instructions via `sections.tea_narration`—using OpenAI `commentary`/`final` channel guidance for OpenAI Responses/Codex models and all-OpenAI virtual routes, and brief grouped preamble guidance for other models), `"openai"` (injects commentary narration only for OpenAI Responses/Codex models), or `"off"` (disables built-in narration instructions).
 - `maxToolLines` (optional integer clamped to `3..200`, default `8`): visual-line preview cap per tool card output.
-- Persist interactively from any session via `/tools default <compact|expanded>`, `/tools default thinking <collapsed|expanded>`, or `/tools default narration <auto|openai|off>`.
+- `effects` (optional boolean, default `true`): enables subtle character-cell TUI micro-effects (composer keystroke pulse, cursor-aligned hairline glow, submit sweep, and todo completion highlights). Automatically muted in non-interactive mode, when `NO_COLOR` is non-empty, or when `TERM=dumb`. Toggle and persist interactively via `/effects [on|off|status]`.
+- Persist interactively from any session via `/tools default <compact|expanded>`, `/tools default thinking <collapsed|expanded>`, `/tools default narration <auto|openai|off>`, or `/effects <on|off>`.
 
 ### `bundledExtensions`
 

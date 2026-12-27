@@ -16,6 +16,7 @@ import {
   normalizeCapsLockedCtrl,
 } from "../../../core/tui/terminal-ux.js";
 import { getSessionBranchEntries, isInteractiveTuiMode } from "../../session/branch-state.js";
+import { registerEffectsCommand } from "./effects-command.js";
 
 const TMUX_CHECK_TIMEOUT_MS = 2_000;
 
@@ -133,6 +134,8 @@ export function registerTerminalUxExtension(
   const queryTmux = deps.queryTmuxOption ?? ((opt: string) => defaultQueryTmuxOption(opt, env));
   const inTmux = Boolean(env.TMUX?.trim());
   const state: TerminalUxState = { activeCtx: null, tmuxChecked: false, unsubTerminalInput: null };
+
+  registerEffectsCommand(pi, env);
 
   pi.on("session_start", (_event, ctx) => {
     cleanupTerminalUxState(state);

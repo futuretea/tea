@@ -5,33 +5,26 @@ import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import type { FooterThemeAdapter } from "../../../core/tui/tui-primitives.js";
 import {
-  type TuiMouseEventLike,
-  isLeftClick,
   makeCachedLinesComponent,
   makeLinesComponent,
 } from "../../../core/tui/action-hint.js";
+import { detectTodoCompletionEffect } from "../../../core/tui/todo/effects.js";
 import {
   type TodoBranchState,
   type TodoTaskInput,
-  analyzeTodoGraph,
   formatTodoPlainText,
   formatTodoToolSummary,
   validateAndNormalizeTodoTasks,
 } from "../../../core/tui/todo/graph.js";
-import {
-  renderTodoActiveWidgetLines,
-  renderTodoWriteResultLines,
-} from "../../../core/tui/todo/panel-render.js";
+import { renderTodoWriteResultLines } from "../../../core/tui/todo/panel-render.js";
 import { isPlanExtensionEnabled, readSessionPlanState } from "../../plan/plan-state.js";
 import { isInteractiveTuiMode } from "../../session/branch-state.js";
 import {
-  type TeaTodoPanel,
   openTodoInlinePanel,
   parseTodoExportArgs,
   runTodoTwlExportFlow,
 } from "./todo-panel-host.js";
 import {
-  TODO_WIDGET_KEY,
   type TodoContextMessageLike,
   buildMidRunTodoResumeMessage,
   buildTodoContextSyncNotice,
@@ -40,6 +33,14 @@ import {
   readSessionTodoState,
   restoreLastContextTodoState,
 } from "./todo-state.js";
+import {
+  type TodoWidgetRuntime,
+  clearTodoEffect,
+  resolveTodoEffectsEnabled,
+  scheduleTodoEffectTick,
+  subscribeTodoEffectsBus,
+  syncTodoWidget,
+} from "./todo-widget-host.js";
 
 const TODO_SUBCOMMANDS = [
   { value: "show", label: "show", description: "Open the interactive todo task graph panel" },
@@ -69,21 +70,6 @@ const TodoWriteParams = Type.Object({
   }),
 });
 
-interface TodoRuntime {
-  sessionEpoch: number;
-  midRunRecoveryPending: boolean;
-  activePanel: TeaTodoPanel | null;
-  openingPanel: boolean;
-}
-
-interface WidgetUiLike {
-  setWidget?: (
-    key: string,
-    content: ((tui: unknown, theme: FooterThemeAdapter) => ReturnType<typeof makeCachedLinesComponent>) | undefined,
-    options?: { placement?: "aboveEditor" | "belowEditor" },
-  ) => void;
-}
-
 function isTeaWorkflowAvailable(cwd: string, env: NodeJS.ProcessEnv): boolean {
   const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), cwd, env);
   return effective.bundledExtensions.teaWorkflow !== false;
@@ -94,46 +80,10 @@ function firstResultText(result: { content: ReadonlyArray<{ type: string; text?:
   return hit?.text ?? "";
 }
 
-function syncTodoWidget(
-  runtime: TodoRuntime,
-  ctx: ExtensionContext,
-  state: TodoBranchState,
-  onActivate?: (targetCtx: ExtensionContext) => void,
-): void {
-  const ui = ctx.ui as WidgetUiLike | undefined;
-  if (!isInteractiveTuiMode(ctx) || typeof ui?.setWidget !== "function") return;
-  const remaining = state.tasks.length > 0 ? analyzeTodoGraph(state.tasks).stats.remaining : 0;
-  if (remaining === 0) {
-    ui.setWidget(TODO_WIDGET_KEY, undefined);
-    return;
-  }
-  ui.setWidget(
-    TODO_WIDGET_KEY,
-    (_tui, theme) => {
-      let lastLineCount = 0;
-      const comp = makeCachedLinesComponent((w) => {
-        const lines = runtime.activePanel ? [] : renderTodoActiveWidgetLines(state, w, theme);
-        lastLineCount = lines.length;
-        return lines;
-      }, () => runtime.activePanel ? "panel" : "bar");
-      return {
-        ...comp,
-        handleMouse: (event: TuiMouseEventLike) => {
-          if (!onActivate || !isLeftClick(event) || typeof event.y !== "number") return undefined;
-          if (event.y < 0 || event.y >= lastLineCount) return undefined;
-          onActivate(ctx);
-          return { handled: true };
-        },
-      };
-    },
-    { placement: "aboveEditor" },
-  );
-}
-
 function clearTodoTasks(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-  runtime: TodoRuntime,
+  runtime: TodoWidgetRuntime,
   onActivate: (targetCtx: ExtensionContext) => void,
 ): void {
   const current = readSessionTodoState(ctx);
@@ -144,8 +94,9 @@ function clearTodoTasks(
   const cleared = createEmptyTodoState(current.revision + 1);
   persistSessionTodoState(pi, cleared);
   runtime.midRunRecoveryPending = false;
+  clearTodoEffect(runtime);
   syncTodoWidget(runtime, ctx, cleared, onActivate);
-  runtime.activePanel?.updateState(cleared);
+  runtime.activePanel?.updateState(cleared, null);
   ctx.ui?.notify?.("Cleared session todo list.", "info");
 }
 
@@ -164,7 +115,7 @@ function executeTodoWrite(
   rawTasks: readonly TodoTaskInput[],
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
-  runtime: TodoRuntime,
+  runtime: TodoWidgetRuntime,
   onActivate: (targetCtx: ExtensionContext) => void,
 ) {
   const validated = validateAndNormalizeTodoTasks(rawTasks);
@@ -185,8 +136,20 @@ function executeTodoWrite(
   };
   persistSessionTodoState(pi, next);
   runtime.midRunRecoveryPending = false;
-  syncTodoWidget(runtime, ctx, next, onActivate);
-  runtime.activePanel?.updateState(next);
+  runtime.activeCtx = ctx;
+  clearTodoEffect(runtime);
+  const completionEffect =
+    runtime.effectsEnabled && isInteractiveTuiMode(ctx)
+      ? detectTodoCompletionEffect(prev, next, runtime.now())
+      : null;
+  if (runtime.activePanel) {
+    syncTodoWidget(runtime, ctx, next, onActivate);
+    runtime.activePanel.updateState(next, completionEffect);
+  } else {
+    runtime.activeEffect = completionEffect;
+    syncTodoWidget(runtime, ctx, next, onActivate);
+    if (completionEffect) scheduleTodoEffectTick(runtime, ctx, onActivate);
+  }
 
   return {
     content: [{ type: "text" as const, text: formatTodoToolSummary(next) }],
@@ -197,7 +160,7 @@ function executeTodoWrite(
 function registerTodoWriteTool(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv,
-  runtime: TodoRuntime,
+  runtime: TodoWidgetRuntime,
   onActivate: (targetCtx: ExtensionContext) => void,
 ): void {
   pi.registerTool({
@@ -235,7 +198,7 @@ async function openTodoPanelAndHandleAction(params: {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
   env: NodeJS.ProcessEnv;
-  runtime: TodoRuntime;
+  runtime: TodoWidgetRuntime;
   onActivate: (targetCtx: ExtensionContext) => void;
 }): Promise<void> {
   const { pi, ctx, env, runtime, onActivate } = params;
@@ -245,6 +208,8 @@ async function openTodoPanelAndHandleAction(params: {
     return;
   }
   if (runtime.openingPanel || runtime.activePanel) return;
+  const openEpoch = runtime.sessionEpoch;
+  clearTodoEffect(runtime);
   runtime.openingPanel = true;
   let action;
   try {
@@ -256,9 +221,13 @@ async function openTodoPanelAndHandleAction(params: {
       getEpoch: () => runtime.sessionEpoch,
       setActivePanel: (panel) => { runtime.activePanel = panel; },
       clearActivePanel: (panel) => { if (runtime.activePanel === panel) runtime.activePanel = null; },
+      now: runtime.now,
     });
   } finally {
     runtime.openingPanel = false;
+    if (runtime.sessionEpoch === openEpoch) {
+      syncTodoWidget(runtime, ctx, readSessionTodoState(ctx), onActivate);
+    }
   }
   if (!action || action.kind === "close") return;
   if (action.kind === "clear") {
@@ -277,24 +246,33 @@ async function openTodoPanelAndHandleAction(params: {
 
 function registerTodoLifecycleHooks(
   pi: ExtensionAPI,
-  runtime: TodoRuntime,
+  env: NodeJS.ProcessEnv,
+  runtime: TodoWidgetRuntime,
   onActivate: (targetCtx: ExtensionContext) => void,
 ): void {
   const resyncFromBranch = (ctx: ExtensionContext, closePanel: boolean) => {
+    runtime.activeCtx = ctx;
     if (closePanel) {
       runtime.sessionEpoch += 1;
       runtime.midRunRecoveryPending = false;
+      clearTodoEffect(runtime);
       const panel = runtime.activePanel;
       runtime.activePanel = null;
       panel?.forceClose();
     }
     const state = readSessionTodoState(ctx);
     syncTodoWidget(runtime, ctx, state, onActivate);
-    runtime.activePanel?.updateState(state);
+    runtime.activePanel?.updateState(state, null);
     return state;
   };
 
-  pi.on("session_start", (_event, ctx) => { resyncFromBranch(ctx, true); });
+  subscribeTodoEffectsBus(pi, runtime, onActivate);
+
+  pi.on("session_start", (_event, ctx) => {
+    runtime.effectsEnabled = resolveTodoEffectsEnabled(ctx, env);
+    subscribeTodoEffectsBus(pi, runtime, onActivate);
+    resyncFromBranch(ctx, true);
+  });
   pi.on("session_tree", (_event, ctx) => { resyncFromBranch(ctx, true); });
   pi.on("session_compact", (_event, ctx) => {
     const state = resyncFromBranch(ctx, false);
@@ -303,8 +281,13 @@ function registerTodoLifecycleHooks(
     runtime.midRunRecoveryPending = needsResume;
   });
   pi.on("session_shutdown", (_event, ctx) => {
+    runtime.unsubEffectsBus?.();
+    runtime.unsubEffectsBus = null;
+    runtime.effectsEnabled = false;
+    runtime.activeCtx = null;
     runtime.sessionEpoch += 1;
     runtime.midRunRecoveryPending = false;
+    clearTodoEffect(runtime);
     const panel = runtime.activePanel;
     runtime.activePanel = null;
     panel?.forceClose();
@@ -331,12 +314,23 @@ function registerTodoLifecycleHooks(
   });
 }
 
-export function registerTodoExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
-  const runtime: TodoRuntime = {
+export function registerTodoExtension(
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv = process.env,
+  now: () => number = Date.now,
+): void {
+  const runtime: TodoWidgetRuntime = {
     sessionEpoch: 0,
     midRunRecoveryPending: false,
     activePanel: null,
     openingPanel: false,
+    activeCtx: null,
+    effectsEnabled: false,
+    activeEffect: null,
+    effectTimer: null,
+    widgetRequestRender: null,
+    unsubEffectsBus: null,
+    now,
   };
 
   const onActivate = (targetCtx: ExtensionContext) => {
@@ -346,7 +340,7 @@ export function registerTodoExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv =
   };
 
   registerTodoWriteTool(pi, env, runtime, onActivate);
-  registerTodoLifecycleHooks(pi, runtime, onActivate);
+  registerTodoLifecycleHooks(pi, env, runtime, onActivate);
 
   pi.registerCommand("todo", {
     description: "Inspect, clear, or export the session todo task graph: /todo [show | clear | export [name] [--scope project|user] [--overwrite]]",

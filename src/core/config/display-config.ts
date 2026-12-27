@@ -3,11 +3,14 @@ import { updateJsonObjectFileLocked } from "../fs-atomic.js";
 
 export type DisplayConfigTarget = "shared" | "local";
 
+export const TUI_EFFECTS_CHANGED_EVENT = "tea:effects-changed";
+
 export interface DisplayConfigUpdate {
   readonly tools?: ToolDisplayMode;
   readonly thinking?: ThinkingDisplayMode;
   readonly narration?: NarrationDisplayMode;
   readonly maxToolLines?: number;
+  readonly effects?: boolean;
 }
 
 export interface MergeDisplayFlags {
@@ -55,6 +58,22 @@ export function normalizeMaxToolLines(raw: unknown): number | undefined {
   return n > 200 ? 200 : n;
 }
 
+export function normalizeEffectsDisplayMode(raw: unknown): boolean | undefined {
+  return typeof raw === "boolean" ? raw : undefined;
+}
+
+export function isTerminalColorDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (typeof env.NO_COLOR === "string" && env.NO_COLOR.length > 0) return true;
+  return env.TERM?.trim().toLowerCase() === "dumb";
+}
+
+export function isTuiEffectsAllowed(
+  effectsConfig: boolean | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return (effectsConfig ?? true) && !isTerminalColorDisabled(env);
+}
+
 export function mergeDisplayLayer(
   display: DisplayConfig,
   rawLayer: Record<string, unknown>,
@@ -87,10 +106,12 @@ export function mergeDisplayConfig(target: DisplayConfig, raw: unknown): MergeDi
   const thinking = normalizeThinkingDisplayMode(raw.thinking);
   const narration = normalizeNarrationDisplayMode(raw.narration);
   const maxToolLines = normalizeMaxToolLines(raw.maxToolLines);
+  const effects = normalizeEffectsDisplayMode(raw.effects);
   if (tools) target.tools = tools;
   if (thinking) target.thinking = thinking;
   if (narration) target.narration = narration;
   if (maxToolLines !== undefined) target.maxToolLines = maxToolLines;
+  if (effects !== undefined) target.effects = effects;
   return { toolsSet: tools !== undefined, thinkingSet: thinking !== undefined };
 }
 
@@ -101,6 +122,7 @@ function applyDisplayPatch(root: Record<string, unknown>, update: DisplayConfigU
   if (update.narration) existing.narration = update.narration;
   const maxToolLines = normalizeMaxToolLines(update.maxToolLines);
   if (maxToolLines !== undefined) existing.maxToolLines = maxToolLines;
+  if (typeof update.effects === "boolean") existing.effects = update.effects;
   if (Object.keys(existing).length === 0) {
     delete root.display;
   } else {

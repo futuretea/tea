@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveEffectiveConfig, syncGlobalPiSettings } from "../../src/core/config-layers.js";
-import { persistDisplayConfig } from "../../src/core/config/display-config.js";
+import {
+  isTerminalColorDisabled,
+  isTuiEffectsAllowed,
+  persistDisplayConfig,
+} from "../../src/core/config/display-config.js";
 
 const dirs: string[] = [];
 function makeDir(prefix: string): string {
@@ -125,5 +129,44 @@ describe("display config layering, Pi sync, sanitization, and atomic persistence
     symlinkSync(targetPath, linkPath);
     const linkRes = await persistDisplayConfig(linkPath, "local", { tools: "compact" });
     expect(linkRes.ok).toBe(false);
+  });
+
+  it("layers, strips on Layer 4, persists display.effects, and gates on NO_COLOR/TERM=dumb", async () => {
+    const teaHome = makeDir("tea-display-effects-home-");
+    const repo = makeDir("tea-display-effects-repo-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+
+    // Default omitted -> allowed unless env disables color
+    expect(resolveEffectiveConfig(teaHome, repo, env).effective.display.effects).toBeUndefined();
+    expect(isTuiEffectsAllowed(undefined, { TERM: "xterm-256color" })).toBe(true);
+    expect(isTuiEffectsAllowed(undefined, { NO_COLOR: "1", TERM: "xterm-256color" })).toBe(false);
+    expect(isTuiEffectsAllowed(undefined, { NO_COLOR: "", TERM: "xterm-256color" })).toBe(true);
+    expect(isTuiEffectsAllowed(undefined, { TERM: "dumb" })).toBe(false);
+    expect(isTuiEffectsAllowed(false, { TERM: "xterm-256color" })).toBe(false);
+    expect(isTerminalColorDisabled({ TERM: "DUMB" })).toBe(true);
+
+    // Layer 2 false -> Layer 3 true override -> invalid non-boolean ignored
+    writeFileSync(join(teaHome, "tea.config.json"), JSON.stringify({ display: { effects: false } }));
+    expect(resolveEffectiveConfig(teaHome, repo, env).effective.display.effects).toBe(false);
+    writeFileSync(join(teaHome, "tea.local.json"), JSON.stringify({ display: { effects: true } }));
+    expect(resolveEffectiveConfig(teaHome, repo, env).effective.display.effects).toBe(true);
+    writeFileSync(join(teaHome, "tea.local.json"), JSON.stringify({ display: { effects: "on" } }));
+    expect(resolveEffectiveConfig(teaHome, repo, env).effective.display.effects).toBe(false);
+
+    // Layer 4 stripped with security warning
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    writeFileSync(join(repo, ".tea", "config.json"), JSON.stringify({ display: { effects: true } }));
+    const l4 = resolveEffectiveConfig(teaHome, repo, env);
+    expect(l4.effective.display.effects).toBe(false);
+    expect(l4.warnings.some((w) => w.includes('disallowed project config top-level key "display"'))).toBe(true);
+
+    // Atomic persistence
+    const localPath = join(teaHome, "tea.local.json");
+    writeFileSync(localPath, JSON.stringify({ display: { tools: "compact" } }));
+    const persisted = await persistDisplayConfig(localPath, "local", { effects: false });
+    expect(persisted).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(localPath, "utf8"))).toEqual({
+      display: { tools: "compact", effects: false },
+    });
   });
 });

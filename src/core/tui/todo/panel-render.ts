@@ -11,6 +11,12 @@ import {
 } from "../action-hint.js";
 import { alignRowWithDroppableHint } from "../row-layout.js";
 import {
+  TODO_PANEL_FLASH_DURATION_MS,
+  type TodoEffectFrame,
+  formatAnimatedTodoBurstGlyph,
+  isTodoRailItemWaveHighlighted,
+} from "./effects.js";
+import {
   type TodoAnalyzedTask,
   type TodoBranchState,
   type TodoDerivedReadiness,
@@ -32,6 +38,7 @@ export interface TodoPanelRenderOptions {
   readonly onWindowStart?: (start: number) => void;
   readonly onHitMap?: (map: TodoPanelHitMap) => void;
   readonly canExportTwl?: boolean;
+  readonly effectFrame?: TodoEffectFrame | null;
 }
 
 export function formatTodoReadinessGlyph(
@@ -50,12 +57,31 @@ function renderTodoCompactRail(
   ordered: readonly TodoAnalyzedTask[],
   theme: FooterThemeAdapter,
   maxItems = MAX_INLINE_RAIL_ITEMS,
+  effectFrame?: TodoEffectFrame | null,
 ): string {
   if (ordered.length === 0) return "";
   const shown = ordered.slice(0, maxItems);
-  const items = shown.map((entry) => {
-    const glyph = formatTodoReadinessGlyph(entry.readiness, theme);
+  const items = shown.map((entry, idx) => {
     const safeId = sanitizeTerminalInlineText(entry.item.id);
+    if (
+      effectFrame
+      && effectFrame.completedIds.has(entry.item.id)
+      && (effectFrame.kind === "item_done" || effectFrame.isBurstBright)
+    ) {
+      const glyph = formatAnimatedTodoBurstGlyph(effectFrame, theme);
+      const label = effectFrame.isBurstBright
+        ? theme.bold(theme.fg("success", safeId))
+        : theme.fg("muted", safeId);
+      return `${glyph} ${label}`;
+    }
+    const wave = effectFrame ? isTodoRailItemWaveHighlighted(entry.readiness, idx, effectFrame) : null;
+    if (wave === "peak") {
+      return `${theme.bold(theme.fg("accent", "✦"))} ${theme.bold(theme.fg("success", safeId))}`;
+    }
+    if (wave === "near") {
+      return `${theme.bold(theme.fg("success", "✓"))} ${theme.fg("success", safeId)}`;
+    }
+    const glyph = formatTodoReadinessGlyph(entry.readiness, theme);
     const label = entry.readiness === "active"
       ? theme.bold(theme.fg("text", safeId))
       : theme.fg(entry.readiness === "done" || entry.readiness === "skipped" ? "muted" : "dim", safeId);
@@ -65,37 +91,88 @@ function renderTodoCompactRail(
   return items.join("   ");
 }
 
+function renderTodoAllDoneWidgetLine(
+  stats: TodoGraphStats,
+  ordered: readonly TodoAnalyzedTask[],
+  safeWidth: number,
+  theme: FooterThemeAdapter,
+  effectFrame: TodoEffectFrame,
+): string[] {
+  const leadGlyph =
+    effectFrame.frameIndex % 4 < 2
+      ? theme.bold(theme.fg("accent", "✦"))
+      : theme.bold(theme.fg("success", "✓"));
+  const prefix = `${leadGlyph} ${theme.bold(theme.fg("success", "/todo"))}`;
+  const progress = theme.bold(theme.fg("success", formatTodoProgress(stats)));
+  const headlineText = stats.skipped > 0 ? "All tasks finished" : "All tasks complete";
+  const headline = effectFrame.frameIndex < 4 ? theme.bold(theme.fg("text", headlineText)) : theme.fg("text", headlineText);
+  const left = ` ${prefix}  ${progress}   ${headline}`;
+  const rail = renderTodoCompactRail(ordered, theme, MAX_INLINE_RAIL_ITEMS, effectFrame);
+  return [alignRowWithDroppableHint(left, rail, safeWidth, 4)];
+}
+
+function formatTodoWidgetSummary(
+  stats: TodoGraphStats,
+  ordered: readonly TodoAnalyzedTask[],
+  theme: FooterThemeAdapter,
+  effectFrame?: TodoEffectFrame | null,
+): string {
+  if (effectFrame?.kind === "item_done") {
+    const doneTitle = sanitizeTerminalInlineText(effectFrame.headlineTitle);
+    const extra = effectFrame.completedCount > 1 ? ` (+${effectFrame.completedCount - 1})` : "";
+    const text = `${doneTitle}${extra}`;
+    const label = effectFrame.isBurstBright ? theme.bold(theme.fg("success", text)) : theme.fg("success", text);
+    return `${formatAnimatedTodoBurstGlyph(effectFrame, theme)}  ${label}`;
+  }
+  const focus = ordered.find((e) => e.readiness === "active") ?? ordered.find((e) => e.readiness === "ready");
+  if (!focus) return theme.fg("muted", `${stats.remaining} remaining`);
+  const title = sanitizeTerminalInlineText(focus.item.title);
+  const label = focus.readiness === "active" ? theme.fg("text", title) : theme.fg("muted", `ready: ${title}`);
+  return `${formatTodoReadinessGlyph(focus.readiness, theme)}  ${label}`;
+}
+
+function formatTodoBlockedSubline(
+  stats: TodoGraphStats,
+  ordered: readonly TodoAnalyzedTask[],
+  safeWidth: number,
+  theme: FooterThemeAdapter,
+): string | null {
+  const firstBlocked = ordered.find((e) => e.readiness === "blocked");
+  if (!firstBlocked) return null;
+  const title = sanitizeTerminalInlineText(firstBlocked.item.title);
+  const note = firstBlocked.item.note ? `: ${sanitizeTerminalInlineText(firstBlocked.item.note)}` : "";
+  const more = stats.blocked > 1 ? ` (+${stats.blocked - 1} more)` : "";
+  const status = theme.fg("warning", `Blocked (${sanitizeTerminalInlineText(firstBlocked.item.id)})`);
+  const blockedLine = `   ${theme.fg("dim", "⎿")} ${status}  ${theme.fg("muted", `${title}${note}${more}`)}`;
+  return truncateAnsiToWidth(blockedLine, safeWidth);
+}
+
 export function renderTodoActiveWidgetLines(
   state: TodoBranchState | null,
   width: number,
   theme: FooterThemeAdapter,
+  effectFrame?: TodoEffectFrame | null,
 ): string[] {
   if (!state || state.tasks.length === 0) return [];
   const { stats, ordered } = analyzeTodoGraph(state.tasks);
-  if (stats.remaining === 0) return [];
-
   const safeWidth = Math.max(1, Math.floor(width));
+  if (stats.remaining === 0) {
+    return effectFrame?.kind === "all_done" && stats.done > 0
+      ? renderTodoAllDoneWidgetLine(stats, ordered, safeWidth, theme, effectFrame)
+      : [];
+  }
+
   const prefix = theme.bold(theme.fg(stats.blocked > 0 ? "warning" : "accent", "▸ /todo"));
-  const progress = theme.fg("muted", `${stats.done}/${stats.total}`);
-  const focus = ordered.find((e) => e.readiness === "active") ?? ordered.find((e) => e.readiness === "ready");
-  let summary = theme.fg("muted", `${stats.remaining} remaining`);
-  if (focus) {
-    const title = sanitizeTerminalInlineText(focus.item.title);
-    const label = focus.readiness === "active" ? theme.fg("text", title) : theme.fg("muted", `ready: ${title}`);
-    summary = `${formatTodoReadinessGlyph(focus.readiness, theme)}  ${label}`;
-  }
+  const progressText = `${stats.done}/${stats.total}`;
+  const progress = effectFrame?.kind === "item_done" && effectFrame.isBurstBright
+    ? theme.bold(theme.fg("success", progressText))
+    : theme.fg("muted", progressText);
+  const summary = formatTodoWidgetSummary(stats, ordered, theme, effectFrame);
   const left = ` ${prefix}  ${progress}   ${summary}`;
-  const rail = renderTodoCompactRail(ordered, theme);
+  const rail = renderTodoCompactRail(ordered, theme, MAX_INLINE_RAIL_ITEMS, effectFrame);
   const lines = [alignRowWithDroppableHint(left, rail, safeWidth, 4)];
-  const firstBlocked = ordered.find((e) => e.readiness === "blocked");
-  if (firstBlocked) {
-    const title = sanitizeTerminalInlineText(firstBlocked.item.title);
-    const note = firstBlocked.item.note ? `: ${sanitizeTerminalInlineText(firstBlocked.item.note)}` : "";
-    const more = stats.blocked > 1 ? ` (+${stats.blocked - 1} more)` : "";
-    const status = theme.fg("warning", `Blocked (${sanitizeTerminalInlineText(firstBlocked.item.id)})`);
-    const blockedLine = `   ${theme.fg("dim", "⎿")} ${status}  ${theme.fg("muted", `${title}${note}${more}`)}`;
-    lines.push(truncateAnsiToWidth(blockedLine, safeWidth));
-  }
+  const blockedLine = formatTodoBlockedSubline(stats, ordered, safeWidth, theme);
+  if (blockedLine) lines.push(blockedLine);
   return lines;
 }
 
@@ -175,14 +252,26 @@ function formatPanelTaskRow(
   selected: boolean,
   width: number,
   theme: FooterThemeAdapter,
+  effectFrame?: TodoEffectFrame | null,
 ): string {
   const cursor = selected ? theme.fg("accent", "›") : " ";
   const indent = entry.depth > 0 ? "  ".repeat(Math.min(entry.depth, 3)) : "";
-  const glyph = formatTodoReadinessGlyph(entry.readiness, theme);
+  const isFlashing = Boolean(
+    effectFrame
+    && effectFrame.elapsedMs < TODO_PANEL_FLASH_DURATION_MS
+    && effectFrame.completedIds.has(entry.item.id),
+  );
+  const glyph = isFlashing && effectFrame
+    ? formatAnimatedTodoBurstGlyph(effectFrame, theme)
+    : formatTodoReadinessGlyph(entry.readiness, theme);
   const id = sanitizeTerminalInlineText(entry.item.id);
   const title = sanitizeTerminalInlineText(entry.item.title);
-  const titleColor = entry.readiness === "done" || entry.readiness === "skipped" ? "muted" : "text";
-  const styledTitle = selected || entry.readiness === "active"
+  const titleColor = isFlashing
+    ? "success"
+    : entry.readiness === "done" || entry.readiness === "skipped"
+      ? "muted"
+      : "text";
+  const styledTitle = isFlashing || selected || entry.readiness === "active"
     ? theme.bold(theme.fg(titleColor, title))
     : theme.fg(titleColor, title);
   const depsText = formatSafeDeps(entry.item.blockedBy);
@@ -276,7 +365,7 @@ export function renderTodoPanel(
     if (win.start > 0) lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `… ${win.start} above`)}`, safeWidth));
     for (let i = win.start; i < win.end; i += 1) {
       hitMap.set(lines.length, i);
-      lines.push(formatPanelTaskRow(ordered[i]!, i === snap.selectedIndex, safeWidth, theme));
+      lines.push(formatPanelTaskRow(ordered[i]!, i === snap.selectedIndex, safeWidth, theme, options?.effectFrame));
     }
     if (win.end < ordered.length) {
       lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `… ${ordered.length - win.end} below`)}`, safeWidth));

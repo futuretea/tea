@@ -1,3 +1,5 @@
+import { CURSOR_MARKER, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+
 /**
  * Pure terminal & prompt-editor micro-UX helpers:
  * 1. `PasteBurstDetector` — suppresses accidental Enter submit during non-bracketed pastes.
@@ -40,6 +42,7 @@ const SLASH_COMMAND_SYNTAX: Readonly<Record<string, string>> = {
   effort: "/effort [<level>|status|help]",
   context: "/context",
   compact: "/compact [instructions]",
+  effects: "/effects [on|off|status]",
 };
 
 function isPlainPrintableText(data: string): boolean {
@@ -70,6 +73,10 @@ export class PasteBurstDetector {
     this.burstCount = 0;
     this.lastCharAt = 0;
     this.burstUntilMs = 0;
+  }
+
+  isBurstActive(): boolean {
+    return this.now() <= this.burstUntilMs;
   }
 
   observe(data: string): "normal" | "newline" {
@@ -182,4 +189,217 @@ export function resolveSlashCommandSyntaxHint(draft: string): string | undefined
   const match = /^\/([a-z][a-z0-9_-]*)(?:\s|$)/iu.exec(trimmed);
   if (!match?.[1]) return undefined;
   return SLASH_COMMAND_SYNTAX[match[1].toLowerCase()];
+}
+
+export const TYPING_PULSE_BRIGHT_MS = 130;
+export const TYPING_PULSE_TOTAL_MS = 260;
+export const TYPING_SWEEP_TOTAL_MS = 200;
+export const TYPING_SWEEP_FRAME_MS = 40;
+const MIN_TYPING_FRAME_DELAY_MS = 16;
+
+export type TypingEffectSnapshot =
+  | { readonly kind: "pulse"; readonly intensity: "bright" | "soft"; readonly cursorCol: number }
+  | { readonly kind: "sweep"; readonly progress: number };
+
+export interface TypingBorderTheme {
+  fg(color: string, text: string): string;
+  bold(text: string): string;
+}
+
+/**
+ * Tracks transient composer micro-effects (keystroke prompt/border pulse and
+ * submit hairline sweep) without holding timers internally.
+ */
+export class TypingEffectTracker {
+  private pulseStartedAtMs = 0;
+  private pulseUntilMs = 0;
+  private pulseCol = 0;
+  private sweepStartedAtMs = 0;
+  private sweepUntilMs = 0;
+
+  triggerKeystroke(cursorCol: number, nowMs: number): void {
+    this.sweepStartedAtMs = 0;
+    this.sweepUntilMs = 0;
+    this.pulseStartedAtMs = nowMs;
+    this.pulseUntilMs = nowMs + TYPING_PULSE_TOTAL_MS;
+    this.pulseCol = Math.max(0, Math.floor(cursorCol));
+  }
+
+  triggerSubmitSweep(nowMs: number): void {
+    this.pulseStartedAtMs = 0;
+    this.pulseUntilMs = 0;
+    this.sweepStartedAtMs = nowMs;
+    this.sweepUntilMs = nowMs + TYPING_SWEEP_TOTAL_MS;
+  }
+
+  reset(): void {
+    this.pulseStartedAtMs = 0;
+    this.pulseUntilMs = 0;
+    this.pulseCol = 0;
+    this.sweepStartedAtMs = 0;
+    this.sweepUntilMs = 0;
+  }
+
+  getSnapshot(nowMs: number): TypingEffectSnapshot | null {
+    if (nowMs < this.sweepUntilMs) {
+      const progress = Math.max(0, Math.min(1, (nowMs - this.sweepStartedAtMs) / TYPING_SWEEP_TOTAL_MS));
+      return { kind: "sweep", progress };
+    }
+    if (nowMs < this.pulseUntilMs) {
+      const intensity = nowMs - this.pulseStartedAtMs < TYPING_PULSE_BRIGHT_MS ? "bright" : "soft";
+      return { kind: "pulse", intensity, cursorCol: this.pulseCol };
+    }
+    return null;
+  }
+
+  getNextFrameDelayMs(nowMs: number): number | null {
+    if (nowMs < this.sweepUntilMs) {
+      return Math.min(TYPING_SWEEP_FRAME_MS, Math.max(MIN_TYPING_FRAME_DELAY_MS, this.sweepUntilMs - nowMs));
+    }
+    if (nowMs < this.pulseUntilMs) {
+      const midMs = this.pulseStartedAtMs + TYPING_PULSE_BRIGHT_MS;
+      if (nowMs < midMs) return Math.max(MIN_TYPING_FRAME_DELAY_MS, midMs - nowMs);
+      return Math.max(MIN_TYPING_FRAME_DELAY_MS, this.pulseUntilMs - nowMs);
+    }
+    return null;
+  }
+}
+
+type HairlineTier = 0 | 1 | 2 | 3;
+
+function resolveHairlineTier(index: number, totalChars: number, snapshot: TypingEffectSnapshot): HairlineTier {
+  if (snapshot.kind === "pulse") {
+    const center = Math.max(1, Math.min(totalChars - 2, snapshot.cursorCol));
+    const dist = Math.abs(index - center);
+    if (snapshot.intensity === "bright") {
+      if (dist <= 1) return 3;
+      if (dist <= 3) return 2;
+      if (dist <= 5) return 1;
+      return 0;
+    }
+    if (dist <= 1) return 2;
+    if (dist <= 3) return 1;
+    return 0;
+  }
+  const span = Math.max(1, totalChars - 3);
+  const head = 1 + Math.round(snapshot.progress * span);
+  const delta = head - index;
+  if (delta >= 0 && delta <= 2) return 3;
+  if (delta >= 3 && delta <= 5) return 2;
+  if (delta >= 6 && delta <= 8) return 1;
+  return 0;
+}
+
+function styleHairlineRun(
+  text: string,
+  tier: HairlineTier,
+  baseColor: "borderMuted" | "warning" | "accent",
+  theme: TypingBorderTheme,
+): string {
+  if (tier === 0) return theme.fg(baseColor, text);
+  if (baseColor === "borderMuted") {
+    if (tier === 3) return theme.bold(theme.fg("accent", text));
+    if (tier === 2) return theme.fg("accent", text);
+    return theme.fg("border", text);
+  }
+  return tier === 3 ? theme.bold(theme.fg(baseColor, text)) : theme.fg(baseColor, text);
+}
+
+export function resolveTypingPromptStyle(params: {
+  readonly baseColor: "dim" | "warning" | "accent";
+  readonly focused: boolean;
+  readonly snapshot: TypingEffectSnapshot | null;
+}): { readonly color: "dim" | "warning" | "accent" | "text"; readonly bold: boolean } {
+  const { baseColor, focused, snapshot } = params;
+  if (baseColor !== "dim" || !snapshot) {
+    return { color: baseColor, bold: focused || baseColor !== "dim" };
+  }
+  if (snapshot.kind === "sweep" || snapshot.intensity === "bright") {
+    return { color: "accent", bold: true };
+  }
+  return { color: "text", bold: false };
+}
+
+export function computeComposerCursorBorderColumn(params: {
+  readonly visualCol: number;
+  readonly renderWidth: number;
+  readonly gutterWidth: number;
+  readonly paddingX: number;
+  readonly minBorderInsetWidth: number;
+  readonly lineBeforeCursor?: string;
+}): number {
+  const { visualCol, renderWidth, gutterWidth, paddingX, minBorderInsetWidth, lineBeforeCursor } = params;
+  const inset = renderWidth >= minBorderInsetWidth || renderWidth === 0 ? 1 : 0;
+  const innerWidth = renderWidth > 0 ? Math.max(1, renderWidth - gutterWidth) : 0;
+  const maxPad = innerWidth > 0 ? Math.max(0, Math.floor((innerWidth - 1) / 2)) : Math.max(0, paddingX);
+  const safePad = Math.min(Math.max(0, paddingX), maxPad);
+  const contentWidth = innerWidth > 0 ? Math.max(1, innerWidth - safePad * 2) : 0;
+  const layoutWidth = contentWidth > 0 ? Math.max(1, contentWidth - (safePad ? 0 : 1)) : 0;
+
+  let lineCol = visualCol;
+  if (layoutWidth > 0) {
+    if (lineBeforeCursor !== undefined && lineBeforeCursor.length > 0) {
+      const wrapped = wrapTextWithAnsi(lineBeforeCursor, layoutWidth);
+      const last = wrapped[wrapped.length - 1] ?? "";
+      lineCol = visibleWidth(last);
+    } else if (visualCol > layoutWidth) {
+      lineCol = ((visualCol - 1) % layoutWidth) + 1;
+    }
+  }
+  return Math.max(1, gutterWidth + safePad + lineCol - inset);
+}
+
+/**
+ * Finds the exact visual border column aligned to `CURSOR_MARKER` in rendered
+ * editor lines so word-wrapped, exact-width, and CJK lines never drift.
+ */
+export function extractCursorMarkerBorderColumn(
+  renderedLines: readonly string[],
+  endExclusive: number,
+  gutterWidth: number,
+  inset: number,
+): number | undefined {
+  const limit = Math.min(renderedLines.length, endExclusive);
+  for (let i = 1; i < limit; i += 1) {
+    const line = renderedLines[i];
+    if (!line) continue;
+    const markerIdx = line.indexOf(CURSOR_MARKER);
+    if (markerIdx >= 0) {
+      const prefixWidth = visibleWidth(line.slice(0, markerIdx));
+      return Math.max(1, gutterWidth + prefixWidth - inset);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Applies a subtle theme-aware glow or sweep onto `─` hairline cells while
+ * preserving exact border characters (`╶`, `─`, `╴`, and `↑ N more` labels)
+ * and semantic colors for `/cmd` (`accent`) and `!bash` (`warning`).
+ */
+export function renderAnimatedTopBorderHairline(params: {
+  readonly plainBorder: string;
+  readonly baseColor: "borderMuted" | "warning" | "accent";
+  readonly snapshot: TypingEffectSnapshot | null;
+  readonly theme: TypingBorderTheme;
+}): string {
+  const { plainBorder, baseColor, snapshot, theme } = params;
+  if (!snapshot) return theme.fg(baseColor, plainBorder);
+  const chars = Array.from(plainBorder);
+  if (chars.length < 6) return theme.fg(baseColor, plainBorder);
+
+  let out = "";
+  let runStart = 0;
+  let runTier: HairlineTier = chars[0] === "─" ? resolveHairlineTier(0, chars.length, snapshot) : 0;
+
+  for (let i = 1; i <= chars.length; i += 1) {
+    const nextTier: HairlineTier =
+      i < chars.length && chars[i] === "─" ? resolveHairlineTier(i, chars.length, snapshot) : 0;
+    if (i === chars.length || nextTier !== runTier) {
+      out += styleHairlineRun(chars.slice(runStart, i).join(""), runTier, baseColor, theme);
+      runStart = i;
+      runTier = nextTier;
+    }
+  }
+  return out;
 }

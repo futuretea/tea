@@ -93,6 +93,7 @@ export interface DisplayConfig {
   thinking: ThinkingDisplayMode;
   narration?: NarrationDisplayMode;
   maxToolLines?: number;
+  effects?: boolean;
 }
 
 export interface ModelGroupConfig {

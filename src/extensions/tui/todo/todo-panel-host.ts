@@ -12,6 +12,12 @@ import {
   resolvePositiveTerminalRows,
 } from "../../../core/tui/action-hint.js";
 import {
+  TODO_PANEL_FLASH_DURATION_MS,
+  type TodoCompletionEffect,
+  evaluateTodoEffectFrame,
+  getTodoEffectNextDelayMs,
+} from "../../../core/tui/todo/effects.js";
+import {
   type TodoBranchState,
   buildTwlFromTodoTasks,
 } from "../../../core/tui/todo/graph.js";
@@ -45,9 +51,12 @@ export class TeaTodoPanel {
   private readonly theme: FooterThemeAdapter;
   private readonly canExportTwl: boolean;
   private readonly onDone: (action: TodoPanelAction) => void;
+  private readonly now: () => number;
   private closed = false;
   private lastHitMap: TodoPanelHitMap | null = null;
   private lastWindowStart: number | undefined = undefined;
+  private activeEffect: TodoCompletionEffect | null = null;
+  private effectTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(params: {
     initialState: TodoBranchState;
@@ -55,18 +64,58 @@ export class TeaTodoPanel {
     theme: FooterThemeAdapter;
     canExportTwl: boolean;
     onDone: (action: TodoPanelAction) => void;
+    now?: () => number;
   }) {
     this.state = new TodoPanelState(params.initialState, { canExportTwl: params.canExportTwl });
     this.tui = params.tui;
     this.theme = params.theme;
     this.canExportTwl = params.canExportTwl;
     this.onDone = params.onDone;
+    this.now = params.now ?? Date.now;
   }
 
-  updateState(next: TodoBranchState): void {
+  updateState(next: TodoBranchState, effect?: TodoCompletionEffect | null): void {
     if (this.closed) return;
     this.state.updateState(next);
+    if (effect) {
+      this.activeEffect = effect;
+      this.scheduleEffectTick();
+    } else if (effect === null) {
+      this.clearEffect(false);
+    }
     this.tui.requestRender();
+  }
+
+  clearEffect(requestRender = true): void {
+    if (this.effectTimer !== null) {
+      clearTimeout(this.effectTimer);
+      this.effectTimer = null;
+    }
+    this.activeEffect = null;
+    if (requestRender && !this.closed) this.tui.requestRender();
+  }
+
+  private scheduleEffectTick(): void {
+    if (this.effectTimer !== null) {
+      clearTimeout(this.effectTimer);
+      this.effectTimer = null;
+    }
+    if (this.closed || !this.activeEffect) return;
+    const delay = getTodoEffectNextDelayMs(this.activeEffect, this.now(), TODO_PANEL_FLASH_DURATION_MS);
+    if (delay === null) {
+      this.activeEffect = null;
+      return;
+    }
+    this.effectTimer = setTimeout(() => {
+      this.effectTimer = null;
+      if (this.closed) return;
+      if (getTodoEffectNextDelayMs(this.activeEffect, this.now(), TODO_PANEL_FLASH_DURATION_MS) === null) {
+        this.activeEffect = null;
+      }
+      this.tui.requestRender();
+      if (this.activeEffect) this.scheduleEffectTick();
+    }, delay);
+    this.effectTimer.unref?.();
   }
 
   handleInput(data: string): void {
@@ -105,6 +154,7 @@ export class TeaTodoPanel {
       terminalRows,
       windowStart: this.lastWindowStart,
       canExportTwl: this.canExportTwl,
+      effectFrame: evaluateTodoEffectFrame(this.activeEffect, this.now()),
       onWindowStart: (start) => { this.lastWindowStart = start; },
       onHitMap: (map) => { this.lastHitMap = map; },
     });
@@ -114,6 +164,10 @@ export class TeaTodoPanel {
     // Stateless per-width rendering; nothing to flush.
   }
 
+  dispose(): void {
+    this.clearEffect(false);
+  }
+
   forceClose(): void {
     this.closeWith({ kind: "close" });
   }
@@ -121,6 +175,7 @@ export class TeaTodoPanel {
   private closeWith(action: TodoPanelAction): void {
     if (this.closed) return;
     this.closed = true;
+    this.clearEffect(false);
     this.onDone(action);
   }
 }
@@ -133,14 +188,15 @@ export async function openTodoInlinePanel(params: {
   getEpoch: () => number;
   setActivePanel: (panel: TeaTodoPanel | null) => void;
   clearActivePanel: (panel: TeaTodoPanel) => void;
+  now?: () => number;
 }): Promise<TodoPanelAction | undefined> {
-  const { ctx, state, canExportTwl, signal, getEpoch, setActivePanel, clearActivePanel } = params;
+  const { ctx, state, canExportTwl, signal, getEpoch, setActivePanel, clearActivePanel, now } = params;
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") return undefined;
   if (signal?.aborted) return undefined;
 
   const startEpoch = getEpoch();
-  let panelRef: TeaTodoPanel | null = null;
-  const onAbort = () => panelRef?.forceClose();
+  const mounted: { panel: TeaTodoPanel | null } = { panel: null };
+  const onAbort = () => mounted.panel?.forceClose();
   signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
@@ -152,8 +208,9 @@ export async function openTodoInlinePanel(params: {
           theme: theme as FooterThemeAdapter,
           canExportTwl,
           onDone: (res) => done(res),
+          now,
         });
-        panelRef = panel;
+        mounted.panel = panel;
         setActivePanel(panel);
         if (signal?.aborted || getEpoch() !== startEpoch) {
           panel.forceClose();
@@ -164,7 +221,10 @@ export async function openTodoInlinePanel(params: {
     return getEpoch() === startEpoch ? action : undefined;
   } finally {
     signal?.removeEventListener("abort", onAbort);
-    if (panelRef) clearActivePanel(panelRef);
+    if (mounted.panel) {
+      mounted.panel.dispose();
+      clearActivePanel(mounted.panel);
+    }
   }
 }
 
