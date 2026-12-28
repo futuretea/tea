@@ -3,7 +3,7 @@ import { lstatSync } from "node:fs";
 import { createConnection } from "node:net";
 import { dirname } from "node:path";
 import { scrubSubprocessEnv } from "../../guard/subprocess-env.js";
-import { resolveTeaLensChildEnv, resolveTeaLensExecutable } from "./env.js";
+import { isLensWorkspaceBinsTrusted, resolveTeaLensChildEnv, resolveTeaLensExecutable } from "./env.js";
 import {
   type LensCheckData,
   type LensDaemonStatusData,
@@ -285,9 +285,14 @@ export class TeaLensClient {
   }
 
   private spawnDaemonDetached(command: string, childEnv: NodeJS.ProcessEnv, cwd: string): void {
+    const daemonEnv: NodeJS.ProcessEnv = {};
+    for (const [k, v] of Object.entries(childEnv)) {
+      if (k.toUpperCase() === "TEA_LENS_ALLOW_WORKSPACE_BINS") continue;
+      daemonEnv[k] = v;
+    }
     const child = spawn(command, ["daemon", "__serve"], {
       cwd,
-      env: childEnv,
+      env: daemonEnv,
       shell: false,
       detached: true,
       stdio: "ignore",
@@ -347,10 +352,14 @@ export class TeaLensClient {
     }
   }
 
+  private allowWorkspaceBins(cwd: string): boolean {
+    return isLensWorkspaceBinsTrusted(this.teaHome, cwd);
+  }
+
   async warm(cwd: string, signal?: AbortSignal): Promise<LensWarmData> {
     return await this.request<LensWarmData>(
       cwd,
-      { method: "warm", workspace: cwd, language: null },
+      { method: "warm", workspace: cwd, language: null, allow_workspace_bins: this.allowWorkspaceBins(cwd) },
       { autostart: true, timeoutMs: 20_000, signal },
     );
   }
@@ -417,6 +426,7 @@ export class TeaLensClient {
         target: params.target,
         context_lines: params.context_lines ?? 12,
         timeout_ms: timeoutMs,
+        allow_workspace_bins: this.allowWorkspaceBins(cwd),
       },
       { autostart: true, timeoutMs: timeoutMs + 5_000, signal },
     );
@@ -436,6 +446,7 @@ export class TeaLensClient {
         target: params.target,
         limit: params.limit ?? 30,
         timeout_ms: timeoutMs,
+        allow_workspace_bins: this.allowWorkspaceBins(cwd),
       },
       { autostart: true, timeoutMs: timeoutMs + 5_000, signal },
     );
@@ -456,16 +467,12 @@ export class TeaLensClient {
     },
     signal?: AbortSignal,
   ): Promise<LensResponseEnvelope<LensCheckData>> {
+    const allowWs = this.allowWorkspaceBins(cwd);
     if (params.workspace_mode) {
       const { command, childEnv } = this.requireBin();
       const waitMs = params.wait_ms ?? 60_000;
-      const args = ["check", "--workspace", "--wait-ms", String(waitMs), "--json"];
-      return (await execFileJson(command, args, {
-        cwd,
-        env: childEnv,
-        timeoutMs: waitMs + 10_000,
-        signal,
-      })) as LensResponseEnvelope<LensCheckData>;
+      const args = [...(allowWs ? ["--allow-workspace-bins"] : []), "check", "--workspace", "--wait-ms", String(waitMs), "--json"];
+      return (await execFileJson(command, args, { cwd, env: childEnv, timeoutMs: waitMs + 10_000, signal })) as LensResponseEnvelope<LensCheckData>;
     }
     const waitMs = params.wait_ms ?? 1_200;
     return await this.request(
@@ -481,6 +488,7 @@ export class TeaLensClient {
         max_items: params.max_items ?? 20,
         session_id: params.session_id ?? null,
         quiet_when_clean: Boolean(params.quiet_when_clean),
+        allow_workspace_bins: allowWs,
       },
       { autostart: params.autostart ?? true, timeoutMs: waitMs + 5_000, signal },
     );
@@ -512,17 +520,13 @@ export class TeaLensClient {
         forbid_globs: [...(params.forbid_globs ?? [])],
         expected_plan_hash: params.expected_plan_hash ?? null,
         timeout_ms: timeoutMs,
+        allow_workspace_bins: this.allowWorkspaceBins(cwd),
       },
       { autostart: true, timeoutMs: timeoutMs + 5_000, signal },
     );
   }
 
-  async resetBaseline(
-    cwd: string,
-    sessionId: string,
-    files: readonly string[] = [],
-    signal?: AbortSignal,
-  ): Promise<void> {
+  async resetBaseline(cwd: string, sessionId: string, files: readonly string[] = [], signal?: AbortSignal): Promise<void> {
     try {
       await this.request(
         cwd,
@@ -537,11 +541,7 @@ export class TeaLensClient {
 
   async doctor(cwd: string, signal?: AbortSignal): Promise<LensResponseEnvelope<Record<string, unknown>>> {
     const { command, childEnv } = this.requireBin();
-    return (await execFileJson(command, ["doctor", "--json"], {
-      cwd,
-      env: childEnv,
-      timeoutMs: 8_000,
-      signal,
-    })) as LensResponseEnvelope<Record<string, unknown>>;
+    const args = [...(this.allowWorkspaceBins(cwd) ? ["--allow-workspace-bins"] : []), "doctor", "--json"];
+    return (await execFileJson(command, args, { cwd, env: childEnv, timeoutMs: 8_000, signal })) as LensResponseEnvelope<Record<string, unknown>>;
   }
 }

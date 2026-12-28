@@ -113,12 +113,14 @@ const TEA_SUBCOMMAND_HANDLERS = new Map<string, SubcommandHandler>([
   ["memory", async (args, cwd, env) => (await import("./bundled-tool.js")).runBundledToolCommand("tea-memory", args, cwd, env)],
   ["workflow", async (args, cwd, env) => (await import("./bundled-tool.js")).runBundledToolCommand("tea-workflow", args, cwd, env)],
   ["lens", async (args, cwd, env) => {
-    const [{ resolveTeaHome }, { resolveTeaLensChildEnv }, { runBundledToolCommand }] = await Promise.all([
+    const [{ resolveTeaHome }, { resolveTeaLensChildEnv, resolveTeaLensCliArgsWithTrust }, { runBundledToolCommand }] = await Promise.all([
       import("../core/config/paths/tea-paths.js"),
       import("../core/config/lens/env.js"),
       import("./bundled-tool.js"),
     ]);
-    return await runBundledToolCommand("tea-lens", args, cwd, resolveTeaLensChildEnv(resolveTeaHome(env), env));
+    const teaHome = resolveTeaHome(env);
+    const forwardedArgs = resolveTeaLensCliArgsWithTrust(args, teaHome, cwd);
+    return await runBundledToolCommand("tea-lens", forwardedArgs, cwd, resolveTeaLensChildEnv(teaHome, env));
   }],
 ]);
 

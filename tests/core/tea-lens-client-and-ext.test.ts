@@ -1,15 +1,21 @@
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildDoctorReport } from "../../src/cli/doctor.js";
+import { formatDoctorReportLines } from "../../src/cli/doctor-format.js";
 import { TeaLensClient } from "../../src/core/config/lens/client.js";
 import {
   detectSupportedLensWorkspace,
+  hasLocalTsWorkspaceLspBin,
+  isLensWorkspaceBinsTrusted,
   isSupportedLensFilePath,
   resolveTeaLensChildEnv,
+  resolveTeaLensCliArgsWithTrust,
 } from "../../src/core/config/lens/env.js";
 import { formatLensFooterBadge, formatLensToolResult, formatPostEditDeltaBlock } from "../../src/core/config/lens/format.js";
+import { approveProjectTrust, revokeProjectTrust } from "../../src/core/trust-ledger.js";
 import { registerGuardGateExtension } from "../../src/extensions/guard-gate-ext.js";
 import { TEA_WORKSPACE_REWOUND_EVENT, registerTeaLensExtension } from "../../src/extensions/session/lens/index.js";
 
@@ -246,6 +252,19 @@ describe("TeaLensClient NDJSON socket & extension lifecycle", () => {
       expect(received).toHaveLength(1);
       expect(received[0]?.method).toBe("check");
       expect(received[0]?.quiet_when_clean).toBe(true);
+      expect(received[0]?.allow_workspace_bins).toBe(false);
+
+      // Approving project trust enables per-request allow_workspace_bins; revoking disables it again.
+      const trustTeaHome = join(tmp, "tea-home");
+      mkdirSync(trustTeaHome, { recursive: true });
+      approveProjectTrust(trustTeaHome, tmp);
+      expect(isLensWorkspaceBinsTrusted(trustTeaHome, tmp)).toBe(true);
+      await client.check(tmp, { files: ["src/app.ts"], delta: true, session_id: "sess-1", autostart: false });
+      expect(received[1]?.allow_workspace_bins).toBe(true);
+      revokeProjectTrust(trustTeaHome, tmp);
+      expect(isLensWorkspaceBinsTrusted(trustTeaHome, tmp)).toBe(false);
+      await client.check(tmp, { files: ["src/app.ts"], delta: true, session_id: "sess-1", autostart: false });
+      expect(received[2]?.allow_workspace_bins).toBe(false);
 
       // Permissive 0666 socket or symlinked socket MUST be refused fail-closed.
       chmodSync(sockPath, 0o666);
@@ -489,5 +508,206 @@ describe("TeaLensClient NDJSON socket & extension lifecycle", () => {
     for (const fn of hooks.get("session_shutdown") ?? []) await fn({}, codeCtx);
     expect(statusMap.get("tea-lens")).toBeUndefined();
     expect(busListeners.get(TEA_WORKSPACE_REWOUND_EVENT)?.size ?? 0).toBe(0);
+  });
+
+  it("shows honest L1 footer cue, /lens doctor install hints, and non-blocking tea doctor LSP guidance when LSP is missing", async () => {
+    expect(formatLensFooterBadge({ phase: "l1", missingLanguages: ["typescript"] })).toBe(
+      "lens: L1 (no ts lsp · /lens doctor)",
+    );
+
+    const teaHome = makeTempDir("tea-lens-l1-home-");
+    const repo = makeTempDir("tea-lens-l1-repo-");
+    writeFileSync(join(repo, "tsconfig.json"), "{}");
+    const localBinDir = join(repo, "node_modules", ".bin");
+    mkdirSync(localBinDir, { recursive: true });
+    writeFileSync(join(localBinDir, process.platform === "win32" ? "tsgo.exe" : "tsgo"), "#!/bin/sh\nexit 0\n");
+    expect(hasLocalTsWorkspaceLspBin(repo)).toBe(true);
+
+    const fakeBin = join(teaHome, "fake-lens-doc.mjs");
+    writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env node
+const allowWs = process.argv.includes("--allow-workspace-bins");
+console.log(JSON.stringify({
+  schema_version: 1,
+  command: "doctor",
+  workspace: process.cwd(),
+  confidence: "exact",
+  elapsed_ms: 2,
+  data: {
+    l1_tree_sitter: "ready (go, typescript/js, rust)",
+    daemon_running: false,
+    state_dir: ${JSON.stringify(join(teaHome, "lens-state"))},
+    backends: [
+      {
+        language: "typescript",
+        detected_in_workspace: true,
+        status: allowWs ? "ready" : "missing_lsp_fallback_l1",
+        resolved_binary: allowWs ? ${JSON.stringify(join(localBinDir, "tsgo"))} : null,
+        install_hint: allowWs ? null : "npm i -g @typescript/native-preview (tsgo)",
+      },
+    ],
+  },
+}));
+`,
+    );
+    chmodSync(fakeBin, 0o755);
+
+    const hooks = new Map<string, Array<(event: any, ctx: any) => any>>();
+    const registeredCommands = new Map<string, any>();
+    const statusMap = new Map<string, string | undefined>();
+    const notifications: string[] = [];
+    const pi: any = {
+      on(event: string, fn: (event: any, ctx: any) => any) {
+        const list = hooks.get(event) ?? [];
+        list.push(fn);
+        hooks.set(event, list);
+      },
+      registerTool() {},
+      registerCommand(name: string, def: any) {
+        registeredCommands.set(name, def);
+      },
+      getActiveTools: () => ["read", "edit"],
+      setActiveTools() {},
+    };
+    const mockClient: any = {
+      async warm(cwd: string) {
+        return { workspace: cwd, started: [], skipped_missing_lsp: ["typescript"] };
+      },
+      async doctor() {
+        return {
+          data: {
+            l1_tree_sitter: "ready",
+            daemon_running: false,
+            state_dir: join(teaHome, "lens-state"),
+            backends: [
+              {
+                language: "typescript",
+                detected_in_workspace: true,
+                status: "missing_lsp_fallback_l1",
+                install_hint: "npm i -g @typescript/native-preview (tsgo)",
+              },
+            ],
+          },
+        };
+      },
+      async status() {
+        return null;
+      },
+    };
+    const env = { ...process.env, TEA_HOME: teaHome, TEA_LENS_BIN: fakeBin };
+    registerTeaLensExtension(pi, env, { clientFactory: () => mockClient });
+
+    const ctx = {
+      cwd: repo,
+      hasUI: true,
+      sessionManager: { getSessionId: () => "sess-l1", getBranch: () => [] },
+      ui: {
+        notify: (m: string) => notifications.push(m),
+        setStatus: (k: string, v: string | undefined) => statusMap.set(k, v),
+      },
+    };
+    for (const fn of hooks.get("session_start") ?? []) await fn({}, ctx);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(statusMap.get("tea-lens")).toBe("lens: L1 (no ts lsp · /lens doctor)");
+
+    await registeredCommands.get("lens")?.handler("doctor", ctx);
+    const doctorNote = notifications.at(-1) ?? "";
+    expect(doctorNote).toContain("install: npm i -g @typescript/native-preview (tsgo)");
+    expect(doctorNote).toContain("tea trust approve");
+
+    // Offline tea doctor surfaces missing LSP + trust tip without failing report.ok, and upgrades to ready once trusted.
+    const untrustedDoc = buildDoctorReport(repo, env);
+    expect(untrustedDoc.ok).toBe(true);
+    const untrustedText = formatDoctorReportLines(untrustedDoc).join("\n");
+    expect(untrustedText).toContain("- Code Intelligence (tea-lens): typescript=L1 only (missing LSP)");
+    expect(untrustedText).toContain("Optional LSP for typescript");
+    expect(untrustedText).toContain("tea trust approve");
+
+    approveProjectTrust(teaHome, repo);
+    const trustedDoc = buildDoctorReport(repo, env);
+    expect(trustedDoc.ok).toBe(true);
+    const trustedText = formatDoctorReportLines(trustedDoc).join("\n");
+    expect(trustedText).toContain("- Code Intelligence (tea-lens): typescript=ready");
+    expect(trustedText).not.toContain("Optional LSP for typescript");
+  });
+
+  it("enforces project trust on effective -C/--root targets in tea lens CLI and strips TEA_LENS_ALLOW_WORKSPACE_BINS on daemon autostart", async () => {
+    const teaHome = makeTempDir("tea-lens-cli-trust-home-");
+    const trustedRepo = makeTempDir("tea-lens-trusted-");
+    const untrustedRepo = makeTempDir("tea-lens-untrusted-");
+    approveProjectTrust(teaHome, trustedRepo);
+
+    // Trusted cwd without -C/--root injects --allow-workspace-bins.
+    expect(resolveTeaLensCliArgsWithTrust(["inspect", "a.ts::foo"], teaHome, trustedRepo)).toEqual([
+      "--allow-workspace-bins",
+      "inspect",
+      "a.ts::foo",
+    ]);
+    // Untrusted target via -C / --root (before or after subcommand, attached or spaced) MUST NOT inject.
+    for (const args of [
+      ["-C", untrustedRepo, "inspect", "a.ts::foo"],
+      [`-C${untrustedRepo}`, "inspect", "a.ts::foo"],
+      ["--root", untrustedRepo, "inspect", "a.ts::foo"],
+      [`--root=${untrustedRepo}`, "inspect", "a.ts::foo"],
+      ["inspect", "-C", untrustedRepo, "a.ts::foo"],
+      ["-C", trustedRepo, "-C", untrustedRepo, "inspect", "a.ts::foo"],
+      ["inspect", "-C"],
+    ]) {
+      expect(resolveTeaLensCliArgsWithTrust(args, teaHome, trustedRepo)).toEqual(args);
+    }
+    // Untrusted cwd targeting trusted repo via -C DOES inject; `-C` after `--` is positional (uses cwd).
+    expect(resolveTeaLensCliArgsWithTrust(["-C", trustedRepo, "doctor"], teaHome, untrustedRepo)[0]).toBe(
+      "--allow-workspace-bins",
+    );
+    expect(resolveTeaLensCliArgsWithTrust(["outline", "--", "-C", untrustedRepo], teaHome, trustedRepo)[0]).toBe(
+      "--allow-workspace-bins",
+    );
+
+    // Daemon autostart from TeaLensClient MUST strip TEA_LENS_ALLOW_WORKSPACE_BINS from daemon env.
+    const tmp = makeTempDir("tea-lens-autostart-env-");
+    chmodSync(tmp, 0o700);
+    const sockPath = join(tmp, "d.sock");
+    const capturePath = join(tmp, "daemon-env.json");
+    const fakeBin = join(tmp, "fake-daemon.mjs");
+    writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env node
+import { createServer } from "node:net";
+import { chmodSync, writeFileSync } from "node:fs";
+if (process.argv[2] === "daemon" && process.argv[3] === "endpoint") {
+  console.log(JSON.stringify({ schema_version: 1, command: "daemon.endpoint", workspace: process.cwd(), confidence: "exact", elapsed_ms: 1, data: { state_dir: ${JSON.stringify(tmp)}, endpoint: ${JSON.stringify(sockPath)} } }));
+  process.exit(0);
+}
+if (process.argv[2] === "daemon" && process.argv[3] === "__serve") {
+  writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ allowWsEnv: process.env.TEA_LENS_ALLOW_WORKSPACE_BINS ?? null }));
+  const srv = createServer((conn) => {
+    let buf = "";
+    conn.on("data", (c) => {
+      buf += c.toString("utf8");
+      const i = buf.indexOf("\\n");
+      if (i === -1) return;
+      const req = JSON.parse(buf.slice(0, i));
+      if (req.method === "ping") {
+        conn.end(JSON.stringify({ ok: true, data: { pong: true } }) + "\\n");
+      } else {
+        conn.end(JSON.stringify({ ok: true, data: { workspace: req.workspace, started: [], skipped_missing_lsp: [] } }) + "\\n");
+        setTimeout(() => { srv.close(); process.exit(0); }, 20);
+      }
+    });
+  });
+  srv.listen(${JSON.stringify(sockPath)}, () => chmodSync(${JSON.stringify(sockPath)}, 0o600));
+}
+`,
+    );
+    chmodSync(fakeBin, 0o755);
+    const client = new TeaLensClient(teaHome, {
+      ...process.env,
+      TEA_LENS_BIN: fakeBin,
+      TEA_LENS_ALLOW_WORKSPACE_BINS: "1",
+    });
+    await client.warm(untrustedRepo);
+    const captured = JSON.parse(readFileSync(capturePath, "utf8")) as { allowWsEnv: string | null };
+    expect(captured.allowWsEnv).toBeNull();
   });
 });

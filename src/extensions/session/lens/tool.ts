@@ -56,6 +56,11 @@ function formatLensError(err: unknown): string {
   return `[lens] ${err instanceof Error ? err.message : String(err)}`;
 }
 
+function resolvePathRelativeToCwd(cwd: string, rawPath: string): string {
+  const candidate = resolve(cwd, rawPath);
+  return existsSync(candidate) ? candidate : rawPath;
+}
+
 function resolveTargetRelativeToCwd(cwd: string, rawTarget: string): string {
   const sepIdx = rawTarget.indexOf("::");
   if (sepIdx <= 0) return rawTarget;
@@ -93,7 +98,7 @@ async function executeLensAction(
   switch (params.action) {
     case "outline": {
       const rawPath = params.path?.trim();
-      const resolvedPath = rawPath ? resolve(cwd, rawPath) : cwd;
+      const resolvedPath = rawPath ? resolvePathRelativeToCwd(cwd, rawPath) : cwd;
       return await client.outline(cwd, { path: resolvedPath, exported: params.exported, max_items: params.limit }, signal);
     }
     case "inspect": {
@@ -110,7 +115,7 @@ async function executeLensAction(
       return await client.check(
         cwd,
         {
-          files: params.files?.map((f) => resolve(cwd, f)),
+          files: params.files?.map((f) => resolvePathRelativeToCwd(cwd, f)),
           delta: params.delta,
           dependents: params.dependents,
           workspace_mode: params.workspace,

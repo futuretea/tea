@@ -1,6 +1,7 @@
 import { accessSync, constants, existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, extname, join, resolve } from "node:path";
+import { delimiter, dirname, extname, join, resolve } from "node:path";
+import { verifyProjectTrust } from "../../trust-ledger.js";
 import { resolveBundledToolBinary, withBundledToolsPath } from "../bundled-tools.js";
 import { resolveTeaHome } from "../paths/tea-paths.js";
 
@@ -133,6 +134,100 @@ function dirHasSupportedSourceFile(dir: string): boolean {
     if (entry.isFile() && isSupportedLensFilePath(entry.name)) {
       return true;
     }
+  }
+  return false;
+}
+
+/**
+ * Returns true strictly when `cwd` is explicitly approved in `<TEA_HOME>/trust.json`.
+ * Used to pass per-request `allow_workspace_bins` to `tea-lens` without ever enabling
+ * untrusted repositories to execute `node_modules/.bin/*` in a shared daemon.
+ */
+export function isLensWorkspaceBinsTrusted(teaHome: string, cwd: string): boolean {
+  if (!teaHome || !cwd) return false;
+  return verifyProjectTrust(teaHome, cwd).status === "trusted";
+}
+
+function parseExplicitRootArg(args: readonly string[]): { readonly valid: boolean; readonly root?: string } {
+  let root: string | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--") break;
+    let value: string | undefined;
+    if (arg === "-C" || arg === "--root") {
+      if (i + 1 >= args.length || args[i + 1] === "--") return { valid: false };
+      value = args[i + 1];
+      i += 1;
+    } else if (arg.startsWith("--root=")) {
+      value = arg.slice("--root=".length);
+    } else if (arg.startsWith("-C") && arg.length > 2) {
+      value = arg.slice(2);
+    } else {
+      continue;
+    }
+    if (!value || !value.trim() || root !== undefined) return { valid: false };
+    root = value.trim();
+  }
+  return { valid: true, root };
+}
+
+function shouldSkipWorkspaceBinsFlag(args: readonly string[]): boolean {
+  if (args.length === 0 || args[0] === "help") return true;
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (
+      arg === "-h" ||
+      arg === "--help" ||
+      arg === "-V" ||
+      arg === "--version" ||
+      arg === "__serve" ||
+      arg === "--allow-workspace-bins" ||
+      arg.startsWith("--allow-workspace-bins=")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Prepends `--allow-workspace-bins` to `tea lens` CLI arguments strictly when the effective
+ * target workspace (honoring `-C` / `--root` before `--`, failing closed on malformed or repeated
+ * root flags) is approved in `<TEA_HOME>/trust.json`.
+ */
+export function resolveTeaLensCliArgsWithTrust(
+  args: readonly string[],
+  teaHome: string,
+  cwd: string,
+): readonly string[] {
+  if (shouldSkipWorkspaceBinsFlag(args)) return args;
+  const parsed = parseExplicitRootArg(args);
+  if (!parsed.valid) return args;
+  const targetDir = parsed.root ? resolve(cwd, parsed.root) : cwd;
+  return isLensWorkspaceBinsTrusted(teaHome, targetDir) ? ["--allow-workspace-bins", ...args] : args;
+}
+
+function dirHasTsLspBin(binDir: string): boolean {
+  const candidates =
+    process.platform === "win32"
+      ? ["tsgo.exe", "tsgo.cmd", "typescript-language-server.cmd", "typescript-language-server.exe"]
+      : ["tsgo", "typescript-language-server"];
+  return candidates.some((name) => existsSync(join(binDir, name)));
+}
+
+/**
+ * Checks whether a project-local TypeScript LSP binary exists in `<dir>/node_modules/.bin`
+ * (bounded to the nearest `.git` workspace root, at most 6 ancestor levels).
+ */
+export function hasLocalTsWorkspaceLspBin(cwd: string): boolean {
+  if (!cwd) return false;
+  let cur = resolve(cwd);
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (dirHasTsLspBin(join(cur, "node_modules", ".bin"))) return true;
+    if (existsSync(join(cur, ".git"))) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
   }
   return false;
 }

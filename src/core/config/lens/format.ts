@@ -185,15 +185,30 @@ export function formatLensToolResult(
 }
 
 export interface LensFooterState {
-  readonly phase: "warming" | "ready" | "paused" | "off";
+  readonly phase: "warming" | "ready" | "l1" | "paused" | "off";
   readonly backend?: string;
   readonly errorCount?: number;
+  readonly missingLanguages?: readonly string[];
+}
+
+function shortLensLangLabel(lang: string): string {
+  const norm = sanitizeTerminalInlineText(lang).trim().toLowerCase();
+  if (norm === "typescript") return "ts";
+  if (norm === "javascript") return "js";
+  return norm;
 }
 
 export function formatLensFooterBadge(state: LensFooterState): string | undefined {
   if (state.phase === "off") return undefined;
   if (state.phase === "paused") return "lens: paused";
   if (state.phase === "warming") return "lens: warming…";
+  if (state.phase === "l1") {
+    const langs = [...new Set((state.missingLanguages ?? []).map(shortLensLangLabel).filter(Boolean))];
+    if (langs.length > 0) {
+      return `lens: L1 (no ${langs.join("/")} lsp · /lens doctor)`;
+    }
+    return "lens: L1 (/lens doctor)";
+  }
   const label = state.backend ? sanitizeTerminalInlineText(state.backend) : "lsp";
   if (typeof state.errorCount === "number" && state.errorCount > 0) {
     return `lens: ${label} (${state.errorCount} err)`;

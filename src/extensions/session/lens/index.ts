@@ -5,6 +5,8 @@ import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.
 import { TeaLensClient, TeaLensError } from "../../../core/config/lens/client.js";
 import {
   detectSupportedLensWorkspace,
+  hasLocalTsWorkspaceLspBin,
+  isLensWorkspaceBinsTrusted,
   isSupportedLensFilePath,
   resolveTeaLensExecutable,
 } from "../../../core/config/lens/env.js";
@@ -31,6 +33,7 @@ interface LensRuntimeState {
   paused: boolean;
   activeCwd: string;
   backendLabel?: string;
+  missingLanguages: string[];
   lastErrorCount: number;
   abortController: AbortController;
   activeCtx: ExtensionContext | null;
@@ -66,6 +69,10 @@ function syncCurrentFooter(state: LensRuntimeState): void {
     return;
   }
   if (!state.backendLabel) {
+    if (state.missingLanguages.length > 0) {
+      syncFooterStatus(state.activeCtx, { phase: "l1", missingLanguages: state.missingLanguages });
+      return;
+    }
     syncFooterStatus(state.activeCtx, { phase: "off" });
     return;
   }
@@ -95,13 +102,20 @@ function formatStatusReport(
   state: LensRuntimeState,
   daemonStatus: Awaited<ReturnType<TeaLensClient["status"]>>,
   env: NodeJS.ProcessEnv,
+  cwd: string,
 ): string {
   const bin = resolveTeaLensExecutable(env);
+  const trusted = isLensWorkspaceBinsTrusted(resolveTeaHome(env), cwd);
   const lines = [
     `tea-lens: ${state.active ? (state.paused ? "active (post-edit paused)" : "active") : "standby"}`,
     `- binary: ${bin ? `${sanitizeTerminalInlineText(bin.command)} [${bin.source}]` : "not found"}`,
     `- session: ${sanitizeTerminalInlineText(state.sessionId)}`,
+    `- workspace bins (node_modules/.bin): ${trusted ? "enabled (trusted repo)" : "disabled (run 'tea trust approve' to allow local TS LSP bins)"}`,
   ];
+  if (state.missingLanguages.length > 0) {
+    const langs = state.missingLanguages.map((l) => sanitizeTerminalInlineText(l)).join(", ");
+    lines.push(`- missing LSP: ${langs} (run '/lens doctor' for install commands)`);
+  }
   if (!daemonStatus) {
     lines.push("- daemon: stopped");
   } else {
@@ -113,17 +127,38 @@ function formatStatusReport(
   return lines.join("\n");
 }
 
-function formatDoctorReport(raw: Record<string, unknown>): string {
+function formatDoctorBackendLines(
+  b: Record<string, unknown>,
+  trusted: boolean,
+  hasLocalTsBin: boolean,
+): string[] {
+  const lang = sanitizeTerminalInlineText(String(b.language ?? ""));
+  const status = sanitizeTerminalInlineText(String(b.status ?? ""));
+  const bin = b.resolved_binary ? ` (${sanitizeTerminalInlineText(String(b.resolved_binary))})` : "";
+  const detected = b.detected_in_workspace === true;
+  const out = [`  * ${lang}: ${status}${bin}${detected ? " [detected]" : ""}`];
+  if (detected && !b.resolved_binary) {
+    if (typeof b.install_hint === "string" && b.install_hint.trim()) {
+      out.push(`      install: ${sanitizeTerminalInlineText(b.install_hint.trim())}`);
+    }
+    if (lang.toLowerCase() === "typescript" && !trusted && hasLocalTsBin) {
+      out.push("      tip: local node_modules/.bin TS LSP found — run 'tea trust approve' then '/lens warm' to use it.");
+    }
+  }
+  return out;
+}
+
+function formatDoctorReport(raw: Record<string, unknown>, teaHome: string, cwd: string): string {
   const backends = Array.isArray(raw.backends) ? (raw.backends as Array<Record<string, unknown>>) : [];
+  const trusted = isLensWorkspaceBinsTrusted(teaHome, cwd);
+  const hasLocalTsBin = hasLocalTsWorkspaceLspBin(cwd);
   const lines = [
     `tea-lens doctor: l1=${sanitizeTerminalInlineText(String(raw.l1_tree_sitter ?? "ok"))} | daemon=${raw.daemon_running ? "running" : "stopped"}`,
     `- state_dir: ${sanitizeTerminalInlineText(String(raw.state_dir ?? ""))}`,
+    `- workspace bins (node_modules/.bin): ${trusted ? "enabled (trusted repo)" : "disabled (untrusted repo)"}`,
   ];
   for (const b of backends) {
-    const lang = sanitizeTerminalInlineText(String(b.language ?? ""));
-    const status = sanitizeTerminalInlineText(String(b.status ?? ""));
-    const bin = b.resolved_binary ? ` (${sanitizeTerminalInlineText(String(b.resolved_binary))})` : "";
-    lines.push(`  * ${lang}: ${status}${bin}${b.detected_in_workspace ? " [detected]" : ""}`);
+    lines.push(...formatDoctorBackendLines(b, trusted, hasLocalTsBin));
   }
   return lines.join("\n");
 }
@@ -151,9 +186,15 @@ async function runLensWarmSubcommand(
     return;
   }
   const started = warmed.started.map((s) => `${s.language}:${s.backend}`);
-  state.backendLabel = warmed.started[0]?.backend ?? state.backendLabel;
+  state.backendLabel = warmed.started[0]?.backend ?? undefined;
+  state.missingLanguages = [...warmed.skipped_missing_lsp];
   syncCurrentFooter(state);
-  const msg = started.length > 0 ? `Warmed tea-lens workers: ${started.join(", ")}` : "No installed LSP backends detected for this workspace.";
+  const msg =
+    started.length > 0
+      ? `Warmed tea-lens workers: ${started.join(", ")}`
+      : state.missingLanguages.length > 0
+        ? `No installed LSP backends for ${state.missingLanguages.join(", ")} (using L1 syntax mode). Run '/lens doctor' for install commands.`
+        : "No installed LSP backends detected for this workspace.";
   safeNotify(state.activeCtx ?? ctx, msg);
 }
 
@@ -176,6 +217,7 @@ async function runLensDaemonSubcommand(
   ctx: ExtensionContext,
   state: LensRuntimeState,
   client: TeaLensClient,
+  teaHome: string,
 ): Promise<void> {
   const epoch = state.sessionEpoch;
   const signal = combineAbortSignals(state.abortController.signal, ctx.signal);
@@ -190,7 +232,7 @@ async function runLensDaemonSubcommand(
     }
     const doc = await client.doctor(ctx.cwd, signal);
     if (isStaleLensCall(state, epoch, signal)) return;
-    safeNotify(state.activeCtx ?? ctx, formatDoctorReport(doc.data));
+    safeNotify(state.activeCtx ?? ctx, formatDoctorReport(doc.data, teaHome, ctx.cwd));
   } catch (err) {
     if (state.sessionEpoch === epoch) syncCurrentFooter(state);
     if (isStaleLensCall(state, epoch, signal)) return;
@@ -229,11 +271,11 @@ async function handleLensSlashCommand(
     const signal = combineAbortSignals(state.abortController.signal, ctx.signal);
     const status = resolveTeaLensExecutable(env) ? await client.status(ctx.cwd, signal) : null;
     if (state.sessionEpoch !== epoch || signal.aborted) return;
-    safeNotify(state.activeCtx ?? ctx, formatStatusReport(state, status, env));
+    safeNotify(state.activeCtx ?? ctx, formatStatusReport(state, status, env, ctx.cwd));
     return;
   }
   if (sub === "warm" || sub === "reload" || sub === "doctor") {
-    await runLensDaemonSubcommand(sub, ctx, state, client);
+    await runLensDaemonSubcommand(sub, ctx, state, client, teaHome);
     return;
   }
   safeNotify(ctx, "Usage: /lens [status | warm | reload | doctor | pause | resume]", "warning");
@@ -252,6 +294,7 @@ function startBackgroundWarmup(
     .then((warmed) => {
       if (state.sessionEpoch !== epoch || signal.aborted) return;
       state.backendLabel = warmed.started[0]?.backend;
+      state.missingLanguages = [...warmed.skipped_missing_lsp];
       syncCurrentFooter(state);
     })
     .catch(() => {
@@ -329,6 +372,7 @@ function resetSessionForStart(
   state.sessionId = resolveSessionId(ctx);
   state.paused = false;
   state.backendLabel = undefined;
+  state.missingLanguages = [];
   state.lastErrorCount = 0;
 
   const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
@@ -348,6 +392,7 @@ function createInitialLensState(): LensRuntimeState {
     active: false,
     paused: false,
     activeCwd: process.cwd(),
+    missingLanguages: [],
     lastErrorCount: 0,
     abortController: new AbortController(),
     activeCtx: null,

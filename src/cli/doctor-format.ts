@@ -4,6 +4,7 @@ import type { BundledExtensionsConfig, SubagentCapability, SubagentEffort } from
 import type { DoctorWebCheck } from "../core/config/web/auth.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import type { SkillBudgetReport } from "../core/mounts.js";
+import type { DoctorLensWorkspaceReport } from "./doctor-lens.js";
 import type { DoctorMcpReport } from "./doctor-mcp.js";
 
 export interface DoctorSubagentModelCheck {
@@ -40,7 +41,7 @@ export interface DoctorReport {
     teaGuard: { available: boolean; source?: string };
     teaMemory: { available: boolean; source?: string };
     teaWorkflow: { available: boolean; source?: string };
-    teaLens: { available: boolean; source?: string };
+    teaLens: { available: boolean; source?: string; workspace?: DoctorLensWorkspaceReport };
   };
   mcp: DoctorMcpReport;
   config: { sources: string[]; warnings: string[]; errors: string[] };
@@ -111,6 +112,21 @@ function formatMountsLine(mounts: DoctorReport["mounts"]): string {
   return `- Mounts: ${packPart}rules=${mounts.rulesCount} | ${skillPart} | agents=${mounts.agents.length} | alwaysChars=${mounts.budget.alwaysChars}/${mounts.budget.maxAlwaysChars} (~${mounts.budget.estimatedTokens} tok)`;
 }
 
+function collectLensDoctorNextSteps(lens: DoctorLensWorkspaceReport | undefined): string[] {
+  if (!lens) return [];
+  const steps: string[] = [];
+  for (const b of lens.backends) {
+    if (b.binary || !b.installHint) continue;
+    const lang = sanitizeTerminalInlineText(b.language);
+    const hint = sanitizeTerminalInlineText(b.installHint);
+    const showLocalTip =
+      b.language.toLowerCase() === "typescript" && !lens.workspaceBinsTrusted && lens.localTsBinAvailable;
+    const localTip = showLocalTip ? " (or run 'tea trust approve' to use local node_modules/.bin)" : "";
+    steps.push(`Optional LSP for ${lang} (tea-lens L3): ${hint}${localTip}.`);
+  }
+  return steps;
+}
+
 function collectDoctorNextSteps(report: DoctorReport): string[] {
   const steps: string[] = [];
   if (!report.profile.settingsExists) {
@@ -145,6 +161,7 @@ function collectDoctorNextSteps(report: DoctorReport): string[] {
   if (report.trustLedger.corrupt) {
     steps.push(`Inspect or repair corrupted trust store at ${sanitizeTerminalInlineText(join(report.profile.teaHome, "trust.json"))}.`);
   }
+  steps.push(...collectLensDoctorNextSteps(report.bundledTools.teaLens.workspace));
   return steps;
 }
 
@@ -186,15 +203,27 @@ function formatBundledToolsLine(tools: DoctorReport["bundledTools"]): string {
   return `- Bundled tools: ${parts.join(" | ")}`;
 }
 
+function formatLensWorkspaceLine(lens: DoctorLensWorkspaceReport | undefined): string | null {
+  if (!lens || lens.backends.length === 0) return null;
+  const parts = lens.backends.map((b) => {
+    const lang = sanitizeTerminalInlineText(b.language);
+    if (b.binary) return `${lang}=ready (${sanitizeTerminalInlineText(b.binary)})`;
+    return `${lang}=L1 only (missing LSP)`;
+  });
+  return `- Code Intelligence (tea-lens): ${parts.join(" | ")}`;
+}
+
 function formatDoctorHeaderLines(report: DoctorReport): string[] {
   const g = report.guardrails;
   const onOff = (flag: boolean) => (flag ? "on" : "off");
   const safeSources = report.config.sources.map((s) => sanitizeTerminalInlineText(s));
+  const lensLine = formatLensWorkspaceLine(report.bundledTools.teaLens.workspace);
   return [
     `tea doctor (${report.ok ? "OK" : "ISSUES DETECTED"})`,
     `- Node: ${sanitizeTerminalInlineText(report.node.version)} (${report.node.ok ? "ok" : "requires >=22.19.0"})`,
     `- Pi: ${sanitizeTerminalInlineText(report.pi.version ?? "unavailable")} [${report.pi.source}] (${report.pi.ok ? "ok" : "requires >=1.9.0"})`,
     formatBundledToolsLine(report.bundledTools),
+    ...(lensLine ? [lensLine] : []),
     `- Profile (TEA_HOME): ${sanitizeTerminalInlineText(report.profile.teaHome)} | settings=${report.profile.settingsExists ? "yes" : "no"} | auth=${report.profile.authConfigured ? "configured" : "missing"}`,
     `- Config sources: ${safeSources.length > 0 ? safeSources.join(", ") : "defaults only"}`,
     formatMountsLine(report.mounts),

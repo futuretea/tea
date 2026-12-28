@@ -39,6 +39,7 @@ import {
   parseDoctorArgs,
 } from "./doctor-format.js";
 import { hasConfiguredAuthFile } from "./init.js";
+import { inspectDoctorLensWorkspace } from "./doctor-lens.js";
 import { inspectDoctorMcp } from "./doctor-mcp.js";
 import { readBundledPiVersion, resolvePiExecutable } from "./pi-runner.js";
 import { installHerdrPiIntegration } from "./herdr-integration.js";
@@ -428,7 +429,11 @@ function buildDoctorReportInternal(
       authConfigured: hasConfiguredAuthFile(join(teaHome, "auth.json")),
     },
     bundledExtensions: effective.bundledExtensions,
-    bundledTools: probeBundledTools(cwd, env),
+    bundledTools: (() => {
+      const tools = probeBundledTools(cwd, env);
+      const workspace = inspectDoctorLensWorkspace(teaHome, cwd, env, effective.bundledExtensions.teaLens !== false);
+      return workspace ? { ...tools, teaLens: { ...tools.teaLens, workspace } } : tools;
+    })(),
     mcp,
     config: { sources, warnings: configWarnings, errors: configErrors },
     mounts: buildDoctorMountsReport(effective, cwd),

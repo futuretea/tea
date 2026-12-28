@@ -209,13 +209,22 @@ tea trust revoke [path]
 
 ### 7. 开箱即用的内置 Pack 套件
 
-`tea` 默认内置并启用 5 个基础 Pack，均处于**最低挂载优先级**（同名技能或 Agent 卡片一律以用户挂载为准）：
+`tea` 默认内置并启用 6 个基础 Pack，均处于**最低挂载优先级**（同名技能或 Agent 卡片一律以用户挂载为准）：
 
 - **`tea-config`**（内置，Apache-2.0）：提供 `tea-config` 配置助手技能（附完整[配置参考文档](../packs/tea-config/skills/tea-config/references/config-reference.md)）与 `html-view` 终端交互 HTML 技能。
 - **`tea-stack`**（[`futuretea/tea-stack`](https://github.com/futuretea/tea-stack)，MIT）：轻量基础规则、5 个研发工作流技能（`using-tea-stack`、`write-plan`、`debug`、`review-code`、`feature-ready`）及默认 `readonly-shell` 的 `code-reviewer` 子代理。
 - **`tea-mcp`**（[`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp)，Apache-2.0）：统一 MCP 后端，驱动 Tea 的 `/mcp` 扩展（支持 `codemode` / `tool_search` / `direct` 工具、系统钥匙串 OAuth 共享与常驻独立桥接）、`tea mcp` CLI（`add`/`remove`/`list`/`login`/`logout` 及完整 `tea-mcp` CLI 透传，会话内自动进入 `PATH`）以及按需加载的 `tea-mcp` 技能（`/skill:tea-mcp`）。
 - **`tea-guard`**（[`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard)，Apache-2.0）：预构建架构与熵增门禁 CLI（`tea guard`，会话内自动进入 `PATH`）、默认门禁预设及 `tea-guard` 技能。
 - **`tea-workflow`**（[`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow)，Apache-2.0）：预构建声明式 TWL 工作流控制面 CLI（`tea workflow`，会话内自动进入 `PATH`）、`/wf` 面板与 `tea-workflow` 技能。
+- **`tea-lens`**（[`@futuretea/tea-lens`](https://github.com/futuretea/tea-lens)，Apache-2.0）：预构建面向 Agent 的符号级代码智能 CLI（`tea lens`，会话内自动进入 `PATH`）及内置 `lens` 工具与 `/lens` 扩展。仅在 Go / TypeScript / JavaScript / Rust 代码仓按需激活（非代码仓零工具 token），开箱提供零依赖 tree-sitter `outline`，装有对应语言服务器后自动升级为常驻热 LSP 驱动的 `inspect`、分组 `impact`、静默 post-edit 增量报错与受护栏保护的原子语义 `rename`：
+
+| 语言 | 自动探测的 LSP（按优先级） | 安装命令 |
+|---|---|---|
+| **Go** | `gopls` | `go install golang.org/x/tools/gopls@latest` |
+| **TypeScript / JS** | `tsgo --lsp` → `typescript-language-server --stdio` | `npm i -g @typescript/native-preview` 或 `npm i -g typescript-language-server typescript` |
+| **Rust** | `rust-analyzer` | `rustup component add rust-analyzer` |
+
+  > 运行 `tea doctor` 或 `/lens doctor` 可查看检测到的语言服务器并直接复制安装命令；未安装 LSP 时 Tea 静默保持 L1 语法模式并在页脚显示 `lens: L1 (...)`。对于在项目 `node_modules/.bin` 中安装了 `tsgo` / `typescript-language-server` 的 TypeScript 仓库，执行 `tea trust approve` 后会自动为该受信任仓库启用本地 bin 探测（不会跨仓库影响未信任项目）。
 
 面向 `/skill:tea-guard` 工作流，内置技能还附带离线[配置参考](../packs/tea-guard/skills/tea-guard/references/configuration.md)、纯静态检查的[复用审查指南](../packs/tea-guard/skills/tea-guard/references/reuse-review.md)，以及可选的 [Go](../packs/tea-guard/skills/tea-guard/references/go-mutation.md) 与 [TypeScript (Vitest)](../packs/tea-guard/skills/tea-guard/references/ts-mutation.md) 变异测试指南。两种变异测试执行器都会运行目标项目代码，请仅在受信任安装与经授权的隔离环境中手动使用；安装 Tea、挂载技能及运行默认静态门禁绝不会触发这些执行器或下载其依赖。
 
@@ -234,7 +243,8 @@ tea trust revoke [path]
     "teaStack": false,
     "teaMcp": true,
     "teaGuard": true,
-    "teaWorkflow": true
+    "teaWorkflow": true,
+    "teaLens": true
   }
 }
 ```
@@ -262,6 +272,7 @@ tea trust revoke [path]
 | `tea mcp [args...]` | 管理 `<TEA_HOME>/mcp.json` 与系统钥匙串 OAuth（`add`/`remove`/`list`/`login`/`logout`），或运行内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 桥接/CLI 命令（会话内 `tea-mcp` 同样在 `PATH` 上） |
 | `tea guard [args...]` | 运行内置 [`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard) CLI（会话内 `tea-guard` 同样在 `PATH` 上） |
 | `tea workflow [args...]` | 运行内置 [`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow) CLI（会话内 `tea-workflow` 同样在 `PATH` 上） |
+| `tea lens [args...]` | 运行内置 [`@futuretea/tea-lens`](https://github.com/futuretea/tea-lens) 符号级代码智能 CLI（会话内 `tea-lens` 同样在 `PATH` 上） |
 | `tea --help` / `tea <cmd> --help` | 输出零副作用的 Tea CLI 或子命令帮助信息 |
 | `tea --version` / `tea -v` | 输出 Tea 与 Pi 运行时版本（例如 `tea 0.15.1 (pi 1.9.1)`） |
 | `tea [pi-args...]` | 原样透传给内置 Pi（例如 `tea auth login <provider>`、`tea -p "..."`） |
@@ -282,6 +293,7 @@ tea trust revoke [path]
 | `/refresh [status \| help]` | 轻量刷新 `AGENTS.md`/规则、子目录 `AGENTS.md`、技能与子代理定义，不中断后台子代理与 `/btw`（新增/删除技能仍需 `/reload` 更新 `/skill:` 补全） |
 | `/reload` | 完整重载扩展、快捷键、设置、`AGENTS.md`/规则（含子目录 `AGENTS.md`）与全部技能（同步刷新 `/skill:` 自动补全并汇报变更摘要） |
 | `/ref [query \| <id> [prompt] \| list \| remove <id> \| clear \| help]` | 关联或管理历史会话（也可直接输入 `#`），供 `read_referenced_session` 按需查阅 |
+| `/lens [status \| warm \| reload \| doctor \| pause \| resume]` | 查看或控制内置 `@futuretea/tea-lens` LSP 守护进程、post-edit 增量诊断与缺失 LSP 安装指引 |
 | `/clear` | 开启新会话（Pi `/new` 别名） |
 
 #### 规划、子代理与工作流
@@ -342,6 +354,8 @@ tea trust revoke [path]
 | `TEA_MCP_HOME` | 覆盖 `tea-mcp` 桥接/状态目录（默认 `~/.tea` 时留空以与独立 `tea-mcp` 共享会话和钥匙串；自定义 `TEA_HOME` 配置集默认隔离至 `<TEA_HOME>/mcp-state`） |
 | `TEA_GUARD_BIN` | 覆盖内置 `tea-guard` 可执行文件路径 |
 | `TEA_WORKFLOW_BIN` | 覆盖内置 `tea-workflow` 可执行文件路径 |
+| `TEA_LENS_BIN` | 覆盖内置 `tea-lens` 可执行文件路径 |
+| `TEA_LENS_HOME` | 覆盖 `tea-lens` 守护进程状态目录（默认 `~/.tea` 时留空以共享常驻进程；自定义 `TEA_HOME` 配置集默认隔离至 `<TEA_HOME>/lens-state`） |
 | `TEA_HTML_VIEW_CHROME_BIN` | 覆盖 `/html` 与 `html_view` 使用的 Chromium/Chrome 路径 |
 | `HERDR_BIN_PATH` | 覆盖 `tea doctor --install-herdr` 使用的 `herdr` 可执行文件路径 |
 | `TEA_NO_AUTO_UPDATE` | 设为 `1`（或 `true`/`yes`）禁用启动更新提醒（`CI` 与 `VITEST` 环境下自动跳过） |
