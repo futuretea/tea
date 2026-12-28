@@ -7,6 +7,7 @@ import {
 } from "../core/config/mcp/config.js";
 
 const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SAFE_PROVIDER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export interface ParsedAddOptions {
   readonly server: string;
@@ -21,6 +22,7 @@ interface AddArgDraft {
   cwd?: string;
   exposure?: NativeMcpExposure;
   profile?: string;
+  provider?: string;
   description?: string;
   insecure: boolean;
   clientId?: string;
@@ -66,23 +68,22 @@ function applyAddOAuthOption(draft: AddArgDraft, arg: string, next: string): boo
   return false;
 }
 
-function applyAddValueOption(draft: AddArgDraft, arg: string, next: string): boolean {
-  if (arg === "--url") { draft.url = next; return true; }
-  if (arg === "--cwd") { draft.cwd = next; return true; }
-  if (arg === "--profile") { draft.profile = next; return true; }
-  if (arg === "--description") { draft.description = next; return true; }
+function applyAddValidatedOption(draft: AddArgDraft, arg: string, next: string): boolean {
+  if (arg === "--provider") {
+    const trimmed = next.trim();
+    if (!SAFE_PROVIDER_NAME_RE.test(trimmed)) {
+      process.stderr.write(`[tea mcp] Invalid --provider "${next}" (expected registered provider name).\n`);
+      return false;
+    }
+    draft.provider = trimmed;
+    return true;
+  }
   if (arg === "--bearer-token-env-var") {
     if (!ENV_VAR_NAME_RE.test(next)) {
       process.stderr.write(`[tea mcp] Invalid --bearer-token-env-var "${next}" (expected env var name like MY_TOKEN).\n`);
       return false;
     }
     draft.headers.Authorization = `Bearer \${${next}}`;
-    return true;
-  }
-  if (arg === "--header" || arg === "--env") {
-    const kv = parseKeyValue(next, arg);
-    if (!kv) return false;
-    (arg === "--header" ? draft.headers : draft.envMap)[kv[0]] = kv[1];
     return true;
   }
   if (arg === "--exposure") {
@@ -92,6 +93,28 @@ function applyAddValueOption(draft: AddArgDraft, arg: string, next: string): boo
       return false;
     }
     draft.exposure = norm;
+    return true;
+  }
+  return false;
+}
+
+const SIMPLE_STRING_OPTIONS: Readonly<Record<string, "url" | "cwd" | "profile" | "description">> = {
+  "--url": "url",
+  "--cwd": "cwd",
+  "--profile": "profile",
+  "--description": "description",
+};
+
+function applyAddValueOption(draft: AddArgDraft, arg: string, next: string): boolean {
+  const simpleField = SIMPLE_STRING_OPTIONS[arg];
+  if (simpleField) { draft[simpleField] = next; return true; }
+  if (arg === "--provider" || arg === "--bearer-token-env-var" || arg === "--exposure") {
+    return applyAddValidatedOption(draft, arg, next);
+  }
+  if (arg === "--header" || arg === "--env") {
+    const kv = parseKeyValue(next, arg);
+    if (!kv) return false;
+    (arg === "--header" ? draft.headers : draft.envMap)[kv[0]] = kv[1];
     return true;
   }
   if (arg.startsWith("--oauth-")) return applyAddOAuthOption(draft, arg, next);
@@ -109,30 +132,35 @@ function buildAddOAuthConfig(draft: AddArgDraft): NativeMcpHttpConfig["oauth"] {
   return Object.keys(oauth).length > 0 ? (oauth as NativeMcpHttpConfig["oauth"]) : undefined;
 }
 
-function buildAddServerConfig(draft: AddArgDraft): ParsedAddOptions | number {
-  if (!draft.server) {
-    process.stderr.write("[tea mcp] Usage: tea mcp add <server> (--url <url> | -- <command> [args...])\n");
-    return 1;
-  }
+function buildAddBaseConfig(draft: AddArgDraft): Record<string, unknown> {
   const base: Record<string, unknown> = {};
   if (draft.exposure && draft.exposure !== "codemode") base.exposure = draft.exposure;
   if (draft.profile) base.profile = draft.profile;
   if (draft.description) base.description = draft.description;
   if (draft.insecure) base.insecure = true;
+  return base;
+}
 
-  if (draft.url) {
-    if (draft.stdioCmd.length > 0) {
-      process.stderr.write("[tea mcp] Cannot combine --url with a stdio command.\n");
-      return 1;
-    }
-    const oauth = buildAddOAuthConfig(draft);
-    const config: NativeMcpHttpConfig = {
-      ...base,
-      url: draft.url,
-      ...(Object.keys(draft.headers).length > 0 ? { headers: draft.headers } : {}),
-      ...(oauth ? { oauth } : {}),
-    };
-    return { server: draft.server, local: draft.local, config };
+function buildHttpServerConfig(draft: AddArgDraft, base: Record<string, unknown>): ParsedAddOptions | number {
+  if (draft.stdioCmd.length > 0) {
+    process.stderr.write("[tea mcp] Cannot combine --url with a stdio command.\n");
+    return 1;
+  }
+  const oauth = buildAddOAuthConfig(draft);
+  const config: NativeMcpHttpConfig = {
+    ...base,
+    url: draft.url!,
+    ...(Object.keys(draft.headers).length > 0 ? { headers: draft.headers } : {}),
+    ...(oauth ? { oauth } : {}),
+    ...(draft.provider ? { credentialProvider: draft.provider } : {}),
+  };
+  return { server: draft.server!, local: draft.local, config };
+}
+
+function buildStdioServerConfig(draft: AddArgDraft, base: Record<string, unknown>): ParsedAddOptions | number {
+  if (draft.provider) {
+    process.stderr.write("[tea mcp] --provider can only be used with HTTP MCP servers (--url).\n");
+    return 1;
   }
   if (draft.stdioCmd.length === 0) {
     process.stderr.write("[tea mcp] Specify either --url <url> or -- <command> [args...].\n");
@@ -145,7 +173,16 @@ function buildAddServerConfig(draft: AddArgDraft): ParsedAddOptions | number {
     ...(Object.keys(draft.envMap).length > 0 ? { env: draft.envMap } : {}),
     ...(draft.cwd ? { cwd: draft.cwd } : {}),
   };
-  return { server: draft.server, local: draft.local, config };
+  return { server: draft.server!, local: draft.local, config };
+}
+
+function buildAddServerConfig(draft: AddArgDraft): ParsedAddOptions | number {
+  if (!draft.server) {
+    process.stderr.write("[tea mcp] Usage: tea mcp add <server> (--url <url> | -- <command> [args...])\n");
+    return 1;
+  }
+  const base = buildAddBaseConfig(draft);
+  return draft.url ? buildHttpServerConfig(draft, base) : buildStdioServerConfig(draft, base);
 }
 
 export function parseAddArgs(args: readonly string[], helpText: string): ParsedAddOptions | number {

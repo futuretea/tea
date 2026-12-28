@@ -31,6 +31,7 @@ export interface ManagedMcpServer {
   error?: string;
   hint?: string;
   authGrant?: string;
+  authProvider?: string;
   authServerUrl?: string;
   authOriginFallback?: boolean;
   tools: McpToolSchemaItem[];

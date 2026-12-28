@@ -225,6 +225,7 @@ export class TeaMcpPanel {
       serverUrl: server.entry.config.url,
       profile: server.entry.config.profile ?? "default",
       insecure: server.entry.config.insecure,
+      defaultProvider: server.entry.config.credentialProvider ?? server.authProvider,
       startOAuth: (callbacks) => this.manager.startOAuthSignIn(server.entry.name, callbacks),
     };
     this.mode = "auth";
@@ -241,6 +242,7 @@ export class TeaMcpPanel {
       baseUrl: registry.baseUrl,
       profile: registry.profile ?? "default",
       insecure: registry.insecure,
+      defaultProvider: registry.credentialProvider ?? undefined,
     });
   }
 

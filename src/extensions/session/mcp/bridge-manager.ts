@@ -307,6 +307,7 @@ export class TeaMcpBridgeManager {
           return;
         }
         server.authGrant = ensured.authGrant ?? undefined;
+        server.authProvider = ensured.authProvider ?? undefined;
         server.authServerUrl = ensured.authServerUrl ?? undefined;
         server.authOriginFallback = ensured.authOriginFallback === true;
         await this.attachManagedClient(server, sessionName, ensured.metadata, signal, isCurrent);

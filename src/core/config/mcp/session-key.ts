@@ -16,6 +16,7 @@ export interface TeaMcpEnsureInput {
   readonly headers?: Readonly<Record<string, string>>;
   readonly env?: Readonly<Record<string, string>>;
   readonly profile?: string;
+  readonly credentialProvider?: string;
   readonly timeoutSecs?: number;
   readonly insecure?: boolean;
   readonly autoOauth?: boolean;
@@ -153,6 +154,7 @@ export function buildEnsureInputFromEntry(
         target: { kind: "http", url: cfg.url },
         headers,
         profile: cfg.profile ?? "default",
+        ...(cfg.credentialProvider ? { credentialProvider: cfg.credentialProvider } : {}),
         timeoutSecs: cfg.timeout ?? 60,
         insecure: cfg.insecure ?? false,
         autoOauth: !cfg.auth && !Object.keys(headers).some((k) => k.toLowerCase() === "authorization"),

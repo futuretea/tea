@@ -435,10 +435,14 @@ export class McpCatalogSubView {
       ];
     }
     if (this.needsAuth) {
-      const regName = sanitizeTerminalInlineText(this.getActiveRegistry()?.name ?? "");
+      const activeReg = this.getActiveRegistry();
+      const regName = sanitizeTerminalInlineText(activeReg?.name ?? "");
+      const methodHint = activeReg?.credentialProvider
+        ? `provider "${sanitizeTerminalInlineText(activeReg.credentialProvider)}", OAuth 2.1, or API Key`
+        : "OAuth 2.1 or API Key";
       return [
         truncateAnsiToWidth(`  ${theme.fg("warning", this.errorText || "Registry requires authentication.")}`, width, "…"),
-        truncateAnsiToWidth(`  ${theme.fg("accent", `Press l to sign in to "${regName}" (OAuth 2.1 or API Key).`)}`, width, "…"),
+        truncateAnsiToWidth(`  ${theme.fg("accent", `Press l to sign in to "${regName}" (${methodHint}).`)}`, width, "…"),
         ...(this.hintText ? [truncateAnsiToWidth(`  ${theme.fg("dim", this.hintText)}`, width, "…")] : []),
       ];
     }

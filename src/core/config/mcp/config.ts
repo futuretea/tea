@@ -40,6 +40,7 @@ export interface NativeMcpHttpConfig extends NativeMcpBaseConfig {
   readonly headers?: Readonly<Record<string, string>>;
   readonly oauth?: NativeMcpOAuthConfig;
   readonly auth?: { readonly provider: string };
+  readonly credentialProvider?: string;
 }
 
 export interface NativeMcpStdioConfig extends NativeMcpBaseConfig {
@@ -71,15 +72,10 @@ export interface LoadedNativeMcpConfig {
 
 const VALID_EXPOSURES = new Set<string>(["codemode", "deferred", "direct", "hidden"]);
 const OVERRIDE_KEYS = new Set(["enabled", "exposure", "toolExposure"]);
+const SAFE_CREDENTIAL_PROVIDER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
-export function resolveGlobalMcpConfigPath(teaHome: string): string {
-  return join(teaHome, "mcp.json");
-}
-
-export function resolveProjectMcpConfigPath(cwd: string): string {
-  return join(cwd, ".pi", "mcp.json");
-}
-
+export function resolveGlobalMcpConfigPath(teaHome: string): string { return join(teaHome, "mcp.json"); }
+export function resolveProjectMcpConfigPath(cwd: string): string { return join(cwd, ".pi", "mcp.json"); }
 export function isRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === "object" && val !== null && !Array.isArray(val);
 }
@@ -163,7 +159,6 @@ function parseStringRecord(
 function optString(raw: Record<string, unknown>, key: string): string | undefined {
   return typeof raw[key] === "string" ? raw[key] : undefined;
 }
-
 function optTrimmedString(raw: Record<string, unknown>, key: string): string | undefined {
   const v = raw[key];
   return typeof v === "string" && v.trim() ? v.trim() : undefined;
@@ -219,7 +214,7 @@ function parseHttpServerConfig(
   scope: "global" | "project",
   label: string,
   errors: string[],
-): NativeMcpHttpConfig {
+): NativeMcpHttpConfig | null {
   const headers = parseStringRecord(raw.headers, label, "headers", errors);
   const oauth = parseOAuthConfig(raw.oauth, label, errors);
   let auth: { provider: string } | undefined;
@@ -228,12 +223,22 @@ function parseHttpServerConfig(
     if (provider) auth = { provider };
     else errors.push(`${label}: auth.provider must be a non-empty string.`);
   }
+  let credentialProvider: string | undefined;
+  if (raw.credentialProvider !== undefined) {
+    const cp = typeof raw.credentialProvider === "string" ? raw.credentialProvider.trim() : "";
+    if (!cp || !SAFE_CREDENTIAL_PROVIDER_RE.test(cp)) {
+      errors.push(`${label}: credentialProvider must be a registered provider name string (inline executable commands are forbidden).`);
+      return null;
+    }
+    credentialProvider = cp;
+  }
   return {
     ...base,
     url: (raw.url as string).trim(),
     ...(headers ? { headers } : {}),
     ...(oauth ? { oauth } : {}),
     ...(auth ? { auth } : {}),
+    ...(credentialProvider ? { credentialProvider } : {}),
   };
 }
 
@@ -286,11 +291,10 @@ function readRawMcpFile(
   filePath: string,
   errors: string[],
 ): { readonly parsed: Record<string, unknown> } | null {
-  const parentDir = dirname(filePath);
   try {
-    const parentStat = lstatSync(parentDir);
+    const parentStat = lstatSync(dirname(filePath));
     if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
-      errors.push(`${filePath}: refusing symlinked or non-directory parent ${parentDir}.`);
+      errors.push(`${filePath}: refusing symlinked or non-directory parent ${dirname(filePath)}.`);
       return null;
     }
   } catch (err) {
@@ -298,7 +302,6 @@ function readRawMcpFile(
     errors.push(`${filePath}: ${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
-
   let st;
   try {
     st = lstatSync(filePath);
@@ -311,7 +314,6 @@ function readRawMcpFile(
     errors.push(`${filePath}: refusing symlink or non-regular file for mcp.json.`);
     return null;
   }
-
   try {
     const raw = readFileSync(filePath, "utf8");
     if (!raw.trim()) return { parsed: {} };

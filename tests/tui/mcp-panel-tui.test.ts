@@ -24,6 +24,7 @@ function writeMockRegistryTeaMcpBin(dir: string, statePath: string): string {
   writeFileSync(
     jsPath,
     `import { readFileSync, writeFileSync } from "node:fs";
+function main() {
 const args = process.argv.slice(2);
 let stdin = "";
 if (args.includes("--token-stdin")) {
@@ -70,6 +71,28 @@ if (args[0] === "registry" && args[1] === "show") {
   }) + "\\n");
   process.exit(0);
 }
+if (args[0] === "auth" && args[1] === "provider" && args[2] === "list") {
+  process.stdout.write(JSON.stringify(state.providers ?? []) + "\\n");
+  process.exit(0);
+}
+if (args[0] === "auth" && args[1] === "login" && args.includes("exec")) {
+  process.stderr.write(JSON.stringify({
+    event: "device_code",
+    verificationUri: "https://obot.example.com/oauth2/start?rd=%2Fauth%2Fdevice-code",
+    userCode: "OBOT-4242",
+    expiresIn: 300,
+  }) + "\\n");
+  setTimeout(() => {
+    const dashIdx = args.indexOf("--");
+    const serverUrl = dashIdx >= 0 ? args[dashIdx + 1] : args[2];
+    state.authed = true;
+    state.lastExecArgs = args;
+    writeFileSync(statePath, JSON.stringify(state), "utf8");
+    process.stdout.write(JSON.stringify({ profile: "default", serverUrl, grant: "exec", provider: "obot" }) + "\\n");
+    process.exit(0);
+  }, 120);
+  return;
+}
 if (args[0] === "auth" && args[1] === "login" && args.includes("bearer")) {
   state.authed = true;
   state.lastBearerArgs = args;
@@ -79,6 +102,8 @@ if (args[0] === "auth" && args[1] === "login" && args.includes("bearer")) {
   process.exit(0);
 }
 process.exit(0);
+}
+main();
 `,
     "utf8",
   );
@@ -380,6 +405,108 @@ describe("TeaMcpPanel dual-mode auth, shared-origin logout confirm, and lazy Reg
         config: {
           url: "https://obot.example.com/mcp-connect/vmcp1jira",
           description: "Issue tracker",
+        },
+        scope: "global",
+      });
+    } finally {
+      panel.dispose();
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("recommends bound Exec Credential Provider for private Registry, renders inline Device-Code view, and keeps installed vMCP independent", async () => {
+    const teaHome = makeTempDir("tea-panel-exec-home-");
+    const binDir = makeTempDir("tea-panel-exec-bin-");
+    const statePath = join(teaHome, "mock-state.json");
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        authed: false,
+        providers: [
+          {
+            name: "obot",
+            command: "/usr/local/bin/tea-mcp-cred-obot",
+            args: [],
+            env: {},
+            config: {},
+            timeoutSecs: 30,
+            loginTimeoutSecs: 300,
+          },
+        ],
+        registries: [
+          {
+            name: "obot",
+            baseUrl: "https://obot.example.com",
+            profile: null,
+            credentialProvider: "obot",
+            insecure: false,
+          },
+        ],
+        servers: [
+          {
+            registry: "obot",
+            name: "io.obot/vmcp1github",
+            title: "GitHub",
+            description: "GitHub vMCP",
+            version: "latest",
+            transport: "streamable-http",
+            connectUrl: "https://obot.example.com/mcp-connect/vmcp1github",
+            suggestedName: "github",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const mockBin = writeMockRegistryTeaMcpBin(binDir, statePath);
+    const installServerFromCatalog = vi.fn(async () => undefined);
+    const manager = {
+      getServers: () => [],
+      getConfigWarnings: () => [],
+      getConfigErrors: () => [],
+      getProjectConfigPath: () => undefined,
+      getEnv: () => ({ ...process.env, TEA_HOME: teaHome, TEA_MCP_BIN: mockBin }),
+      subscribe: () => () => {},
+      installServerFromCatalog,
+      reconnect: vi.fn(),
+      signOut: vi.fn(),
+      signOutOrigin: vi.fn(),
+      startOAuthSignIn: vi.fn(),
+      readLogs: vi.fn(),
+      setEnabled: vi.fn(),
+      setExposure: vi.fn(),
+    } as unknown as TeaMcpBridgeManager;
+
+    const tui = { requestRender: vi.fn(), terminal: { rows: 30 } };
+    const panel = new TeaMcpPanel(manager, tui, PLAIN_THEME, teaHome, vi.fn(), { initialMode: "catalog" });
+
+    try {
+      const authPrompt = await waitForRenderCondition(panel, (t) => t.includes('provider "obot"'));
+      expect(authPrompt).toContain('Press l to sign in to "obot"');
+
+      // Open chooser -> bound provider "obot" is option 1 (recommended)
+      panel.handleInput("l");
+      const chooser = await waitForRenderCondition(panel, (t) => t.includes("External Provider: obot (recommended)"));
+      expect(chooser).toContain("1. External Provider: obot (recommended)");
+      expect(chooser).toContain("2. OAuth 2.1");
+      expect(chooser).toContain("3. Bearer / API Key");
+
+      // Press Enter -> launches Exec Provider inline Device-Code view
+      panel.handleInput("\r");
+      const deviceCodeView = await waitForRenderCondition(panel, (t) => t.includes("OBOT-4242"));
+      expect(deviceCodeView).toContain("One-time code: OBOT-4242");
+      expect(deviceCodeView).toContain("https://obot.example.com/oauth2/start");
+
+      // After login completes, catalog auto-refreshes and shows GitHub vMCP
+      const catalogReady = await waitForRenderCondition(panel, (t) => t.includes("GitHub") && t.includes("[available]"));
+      expect(catalogReady).toContain("GitHub");
+
+      // Installing vMCP must NOT propagate registry's `credentialProvider`
+      panel.handleInput("\r");
+      await waitForRenderCondition(panel, () => installServerFromCatalog.mock.calls.length > 0);
+      expect(installServerFromCatalog).toHaveBeenCalledWith({
+        name: "github",
+        config: {
+          url: "https://obot.example.com/mcp-connect/vmcp1github",
+          description: "GitHub vMCP",
         },
         scope: "global",
       });

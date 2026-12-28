@@ -10,6 +10,7 @@ import { runTeaMcpCommand } from "../../src/cli/mcp-command.js";
 import { resolveBundledToolBinary } from "../../src/core/config/bundled-tools.js";
 import { ensureTeaMcpSession, loginTeaMcpBearer } from "../../src/core/config/mcp/bridge-cli.js";
 import { loadNativeMcpConfig } from "../../src/core/config/mcp/config.js";
+import { startTeaMcpExecLogin } from "../../src/core/config/mcp/provider-cli.js";
 import { searchTeaMcpRegistry } from "../../src/core/config/mcp/registry-cli.js";
 import { buildEnsureInputFromEntry, resolveTeaMcpChildEnv } from "../../src/core/config/mcp/session-key.js";
 import { registerTeaMcpExtension } from "../../src/extensions/session/mcp/index.js";
@@ -60,6 +61,22 @@ function resolveRegistryCapableTeaMcpBin(): { bin: string; needsEnvOverride: boo
   for (const candidate of candidates) {
     const probe = spawnSync(candidate.bin, ["registry", "--help"], { encoding: "utf8", timeout: 5_000 });
     if (probe.status === 0) return candidate;
+  }
+  return undefined;
+}
+
+function resolveObotExecCapableBins(): { teaMcpBin: string; obotPluginBin: string } | undefined {
+  const exeSuffix = process.platform === "win32" ? ".exe" : "";
+  const dirs = [
+    resolve("..", "tea-mcp", "target", "release"),
+    resolve("..", "tea-mcp", "target", "debug"),
+  ];
+  for (const dir of dirs) {
+    const teaMcpBin = join(dir, `tea-mcp${exeSuffix}`);
+    const obotPluginBin = join(dir, `tea-mcp-cred-obot${exeSuffix}`);
+    if (!existsSync(teaMcpBin) || !existsSync(obotPluginBin)) continue;
+    const probe = spawnSync(teaMcpBin, ["auth", "provider", "--help"], { encoding: "utf8", timeout: 5_000 });
+    if (probe.status === 0) return { teaMcpBin, obotPluginBin };
   }
   return undefined;
 }
@@ -510,4 +527,258 @@ describe.skipIf(!registryCapableBin)("cross-repo Obot Registry & same-origin Bea
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     }
   }, 30_000);
+
+  const obotExecBins = resolveObotExecCapableBins();
+
+  it.skipIf(!obotExecBins)(
+    "runs end-to-end private Obot Registry device-code login via tea-mcp-cred-obot with independent vMCP authorization",
+    async () => {
+      interface IssuedKey {
+        canAccessAPI: boolean;
+        mcpServerIds: string[];
+      }
+      const pending = new Map<string, { code: string; scopes: { canAccessAPI?: boolean; mcpServerIds?: string[] }; token?: string }>();
+      const issued = new Map<string, IssuedKey>();
+      let seq = 0;
+      let baseUrl = "";
+
+      const approveDeviceCode = (code: string) => {
+        for (const entry of pending.values()) {
+          if (entry.code === code) {
+            const tok = `ok1-cross-repo-${++seq}-secret`;
+            entry.token = tok;
+            issued.set(tok, {
+              canAccessAPI: Boolean(entry.scopes.canAccessAPI),
+              mcpServerIds: Array.isArray(entry.scopes.mcpServerIds) ? entry.scopes.mcpServerIds : [],
+            });
+            return tok;
+          }
+        }
+        throw new Error(`device code not found: ${code}`);
+      };
+
+      const server = createServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        const bearer = (req.headers.authorization ?? "").startsWith("Bearer ")
+          ? (req.headers.authorization ?? "").slice(7)
+          : "";
+
+        if (req.method === "GET" && url.pathname === "/api/auth-providers") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ items: [{ id: "github", name: "GitHub", namespace: "default", configured: true }] }));
+          return;
+        }
+        if (req.method === "POST" && url.pathname === "/api/token-request") {
+          let body = "";
+          req.on("data", (c) => { body += String(c); });
+          req.on("end", () => {
+            const parsed = JSON.parse(body || "{}") as { scopes?: { canAccessAPI?: boolean; mcpServerIds?: string[] } };
+            const id = `tr-${++seq}`;
+            const code = `TEA-${String(seq).padStart(4, "0")}`;
+            pending.set(id, { code, scopes: parsed.scopes ?? {} });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ id, "token-path": `${baseUrl}/oauth2/start?rd=%2Fauth%2Fdevice-code`, "device-code": code }));
+          });
+          return;
+        }
+        if (req.method === "GET" && url.pathname.startsWith("/api/token-request/")) {
+          const id = url.pathname.slice("/api/token-request/".length);
+          const entry = pending.get(id);
+          if (!entry) { res.writeHead(404); res.end("{}"); return; }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ token: entry.token ?? "", expiresAt: new Date(Date.now() + 3600_000).toISOString() }));
+          return;
+        }
+        if (req.method === "GET" && url.pathname === "/api/me") {
+          if (!issued.has(bearer)) { res.writeHead(401); res.end("unauthorized"); return; }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ email: "tea-e2e@obot.example.com" }));
+          return;
+        }
+        const entryJson = {
+          server: {
+            name: "local.localhost/vmcp1tickets",
+            title: "Obot Tickets",
+            description: "Ticket vMCP",
+            version: "latest",
+            remotes: [{ type: "streamable-http", url: `${baseUrl}/mcp-connect/vmcp1tickets` }],
+          },
+          _meta: { "io.modelcontextprotocol.registry/official": { isLatest: true, status: "active" } },
+        };
+        if (req.method === "GET" && (url.pathname === "/v0.1/servers" || url.pathname === "/v0.1/servers/local.localhost%2Fvmcp1tickets/versions/latest")) {
+          const key = issued.get(bearer);
+          if (!key?.canAccessAPI) { res.writeHead(401); res.end("unauthorized"); return; }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            url.pathname === "/v0.1/servers"
+              ? JSON.stringify({ servers: [entryJson], metadata: { count: 1 } })
+              : JSON.stringify(entryJson),
+          );
+          return;
+        }
+        if (url.pathname === "/mcp-connect/vmcp1tickets") {
+          const key = issued.get(bearer);
+          if (!key?.mcpServerIds.includes("vmcp1tickets")) {
+            res.writeHead(401, { "WWW-Authenticate": 'Bearer realm="vMCP"' });
+            res.end("unauthorized");
+            return;
+          }
+          if (req.method === "DELETE") { res.writeHead(204); res.end(); return; }
+          if (req.method === "GET") { res.writeHead(405); res.end(); return; }
+          if (req.method === "POST") {
+            let raw = "";
+            req.on("data", (c) => { raw += String(c); });
+            req.on("end", () => {
+              const rpc = JSON.parse(raw) as { id?: unknown; method?: string; params?: { arguments?: { id?: string } } };
+              if (rpc.id === undefined) { res.writeHead(202); res.end(); return; }
+              if (rpc.method === "initialize") {
+                res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "obot-exec-sess" });
+                res.end(JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "obot-tickets", version: "1.0.0" } },
+                }));
+                return;
+              }
+              if (rpc.method === "tools/list") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: { tools: [{ name: "lookup_ticket", description: "Look up ticket", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] }, annotations: { readOnlyHint: true } }] },
+                }));
+                return;
+              }
+              if (rpc.method === "tools/call") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: { content: [{ type: "text", text: `ticket:${String(rpc.params?.arguments?.id ?? "")}` }] },
+                }));
+                return;
+              }
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  error: { code: -32601, message: `Method not found: ${rpc.method ?? ""}` },
+                }),
+              );
+            });
+            return;
+          }
+        }
+        res.writeHead(404);
+        res.end("not found");
+      });
+
+      await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
+      baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      const teaHome = makeTempDir("tea-obot-exec-home-");
+      const repo = makeTempDir("tea-obot-exec-repo-");
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        TEA_HOME: teaHome,
+        TEA_MCP_BIN: obotExecBins!.teaMcpBin,
+        TEA_MCP_CREDENTIAL_STORE: "encrypted-file",
+        TEA_MCP_STORE_PASSPHRASE: "tea-obot-exec-e2e-pass",
+      };
+      delete env.CI;
+
+      try {
+        // 1. Register standalone Obot plugin & private Registry via `tea mcp`
+        expect(
+          await runTeaMcpCommand(
+            ["auth", "provider", "add", "obot", "--command", obotExecBins!.obotPluginBin, "--config-json", '{"pollIntervalMs":50}'],
+            repo,
+            env,
+          ),
+        ).toBe(0);
+        expect(await runTeaMcpCommand(["registry", "add", "obot", baseUrl, "--provider", "obot"], repo, env)).toBe(0);
+
+        // 2. Unauthenticated search fails closed with needsAuth
+        const unauth = await searchTeaMcpRegistry({ teaHome, registry: "obot", env });
+        expect(unauth.ok).toBe(false);
+        if (!unauth.ok) expect(unauth.needsAuth).toBe(true);
+
+        // 3. Device-code login for Registry via `startTeaMcpExecLogin`
+        let regDeviceCode = "";
+        const regLogin = startTeaMcpExecLogin({
+          teaHome,
+          serverUrl: `${baseUrl}/v0.1/servers`,
+          provider: "obot",
+          env,
+          onProgress: (evt) => {
+            if (evt.event === "device_code" && !regDeviceCode) {
+              regDeviceCode = evt.userCode;
+              approveDeviceCode(evt.userCode);
+            }
+          },
+        });
+        const regRes = await regLogin.done;
+        expect(regRes.ok).toBe(true);
+        expect(regDeviceCode).toMatch(/^TEA-/);
+
+        // 4. Discover & install vMCP (must NOT inherit `credentialProvider`)
+        const found = await searchTeaMcpRegistry({ teaHome, registry: "obot", env });
+        expect(found.ok).toBe(true);
+        expect(await runTeaMcpCommand(["add", "--from-registry", "obot/local.localhost/vmcp1tickets"], repo, env)).toBe(0);
+        const cfgLoaded = loadNativeMcpConfig({ teaHome, cwd: repo, projectTrusted: false });
+        const installed = cfgLoaded.servers.find((s) => s.name === "obot-tickets");
+        expect(installed && "url" in installed.config ? installed.config.credentialProvider : undefined).toBeUndefined();
+
+        // 5. TeaMcpBridgeManager tries to connect vMCP -> independent auth boundary -> `needs-auth`!
+        const pi = createMockPi();
+        const ext = registerTeaMcpExtension(pi.pi, env);
+        const mockCtx = { cwd: repo, hasUI: false, ui: { notify: () => {} } } as unknown as ExtensionContext;
+        await pi.emit("session_start", {}, mockCtx);
+        await ext.manager!.waitForAllEnabled(15_000);
+        expect(ext.manager!.findServer("obot-tickets")?.state).toBe("needs-auth");
+
+        // 6. Independently sign in vMCP with least-privilege Obot exec scope (`mcpServerIds: ["vmcp1tickets"]`)
+        const vmcpLogin = startTeaMcpExecLogin({
+          teaHome,
+          serverUrl: `${baseUrl}/mcp-connect/vmcp1tickets`,
+          provider: "obot",
+          env,
+          onProgress: (evt) => {
+            if (evt.event === "device_code") approveDeviceCode(evt.userCode);
+          },
+        });
+        expect((await vmcpLogin.done).ok).toBe(true);
+
+        expect(await ext.manager!.reconnect("obot-tickets")).toBeUndefined();
+        const managed = ext.manager!.findServer("obot-tickets");
+        expect(managed?.state).toBe("connected");
+        expect(managed?.authGrant).toBe("exec");
+        expect(managed?.authProvider).toBe("obot");
+
+        // 7. Log out Registry -> Registry becomes needsAuth, while vMCP tool call STILL succeeds!
+        expect(await runTeaMcpCommand(["logout", "obot"], repo, env)).toBe(0);
+        const regAfterLogout = await searchTeaMcpRegistry({ teaHome, registry: "obot", env });
+        expect(regAfterLogout.ok).toBe(false);
+        if (!regAfterLogout.ok) expect(regAfterLogout.needsAuth).toBe(true);
+
+        const tool = pi.tools.get("mcp__obot_tickets__lookup_ticket");
+        const callRes = (await tool!.execute("c2", { id: "TEA-99" }, undefined, undefined, mockCtx as unknown as ExtensionToolContext)) as {
+          content: Array<{ type: string; text?: string }>;
+        };
+        expect(callRes.content[0]?.text).toBe("ticket:TEA-99");
+
+        // 8. Sign out vMCP directly (exact-path exec logout, no false shared-origin prompt)
+        const vmcpSignOut = await ext.manager!.signOut("obot-tickets");
+        expect(vmcpSignOut.ok).toBe(true);
+        expect(ext.manager!.findServer("obot-tickets")?.state).toBe("needs-auth");
+
+        await pi.emit("session_shutdown", {}, mockCtx);
+      } finally {
+        await runTeaMcpCommand(["remove", "obot-tickets"], repo, env);
+        await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+      }
+    },
+    30_000,
+  );
 });

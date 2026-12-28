@@ -43,6 +43,7 @@ const LOGIN_VALUE_FLAGS = new Set([
   "--session",
   "--profile",
   "--grant",
+  "--provider",
   "--scope",
   "--client-id",
   "--client-name",
@@ -68,7 +69,7 @@ const TEA_MCP_HELP = [
   "  tea mcp add --from-registry <alias>/<server> [name] Install an HTTP server from a configured MCP Registry",
   "  tea mcp remove <server> [-l|--local]                Remove a server from mcp.json and close its bridge",
   "  tea mcp list [--json]                               Show configured mcp.json servers & live tea-mcp bridges",
-  "  tea mcp login <server|registry|url> [auth-options]  Sign in via OAuth 2.1 or --token-stdin --grant bearer",
+  "  tea mcp login <server|registry|url> [auth-options]  Sign in (OAuth 2.1, --grant bearer, or --grant exec --provider)",
   "  tea mcp logout <server|registry|url> [--origin]     Remove Keychain credentials & close bridge",
   "",
   "Direct tea-mcp bridge, registry & CLI commands (same Keychain & live sessions):",
@@ -78,8 +79,8 @@ const TEA_MCP_HELP = [
   "  tea mcp tool <list|get|call>",
   "  tea mcp resource <list|templates|read|subscribe|unsubscribe>",
   "  tea mcp prompt <list|get|complete>",
-  "  tea mcp auth <login|list|status|logout>",
-  "  tea mcp clean [--dry-run] [--registries]",
+  "  tea mcp auth <login|list|status|logout|provider>",
+  "  tea mcp clean [--dry-run] [--registries] [--providers]",
   "",
   "Options for add:",
   "  -l, --local                   Write to <cwd>/.pi/mcp.json instead of <TEA_HOME>/mcp.json",
@@ -91,6 +92,7 @@ const TEA_MCP_HELP = [
   "  --cwd <dir>                   Working directory for stdio server",
   "  --exposure <mode>             codemode (default), deferred, direct, or hidden",
   "  --profile <name>              Auth profile name in Keychain (default: default)",
+  "  --provider <name>             Registered external credential provider name",
   "  --description <text>          Short server summary shown to the model",
   "  --insecure                    Allow self-signed TLS certs for this server",
 ].join("\n");
@@ -268,6 +270,32 @@ function hasCliFlag(args: readonly string[], flag: string): boolean {
   return args.some((a) => a === flag || a.startsWith(`${flag}=`));
 }
 
+function appendLoginDefaultsFromTarget(
+  loginArgs: string[],
+  entry: NativeMcpServerEntry | undefined,
+  registry: TeaMcpRegistryRecord | undefined,
+  passthrough: readonly string[],
+): string | undefined {
+  if (entry && "url" in entry.config) {
+    const { profile, oauth, insecure, credentialProvider } = entry.config;
+    for (const [flag, val] of [
+      ["--profile", profile],
+      ["--scope", oauth?.scope],
+      ["--client-id", oauth?.clientId],
+      ["--client-name", oauth?.clientName],
+      ["--callback-port", oauth?.callbackPort ? String(oauth.callbackPort) : undefined],
+    ] as const) {
+      if (val && !hasCliFlag(passthrough, flag)) loginArgs.push(flag, val);
+    }
+    if (insecure && !hasCliFlag(passthrough, "--insecure")) loginArgs.push("--insecure");
+    return credentialProvider;
+  }
+  if (!registry) return undefined;
+  if (registry.profile && !hasCliFlag(passthrough, "--profile")) loginArgs.push("--profile", registry.profile);
+  if (registry.insecure && !hasCliFlag(passthrough, "--insecure")) loginArgs.push("--insecure");
+  return registry.credentialProvider ?? undefined;
+}
+
 function buildLoginCliArgs(
   serverUrl: string,
   entry: NativeMcpServerEntry | undefined,
@@ -275,29 +303,12 @@ function buildLoginCliArgs(
   passthrough: readonly string[],
 ): string[] {
   const loginArgs = ["auth", "login", serverUrl];
-  if (entry && "url" in entry.config) {
-    const cfg = entry.config;
-    const pairs: Array<[string, string | undefined]> = [
-      ["--profile", cfg.profile],
-      ["--scope", cfg.oauth?.scope],
-      ["--client-id", cfg.oauth?.clientId],
-      ["--client-name", cfg.oauth?.clientName],
-      ["--callback-port", cfg.oauth?.callbackPort ? String(cfg.oauth.callbackPort) : undefined],
-    ];
-    for (const [flag, val] of pairs) {
-      if (val && !hasCliFlag(passthrough, flag)) loginArgs.push(flag, val);
-    }
-    if (cfg.insecure && !hasCliFlag(passthrough, "--insecure")) loginArgs.push("--insecure");
-  } else if (registry) {
-    if (registry.profile && !hasCliFlag(passthrough, "--profile")) {
-      loginArgs.push("--profile", registry.profile);
-    }
-    if (registry.insecure && !hasCliFlag(passthrough, "--insecure")) {
-      loginArgs.push("--insecure");
-    }
-  }
-  loginArgs.push(...passthrough);
-  return loginArgs;
+  const explicitGrant = hasCliFlag(passthrough, "--grant") || hasCliFlag(passthrough, "--token-stdin");
+  const explicitProvider = hasCliFlag(passthrough, "--provider");
+  const boundProvider = appendLoginDefaultsFromTarget(loginArgs, entry, registry, passthrough);
+  if (!explicitGrant && explicitProvider) loginArgs.push("--grant", "exec");
+  else if (!explicitGrant && !explicitProvider && boundProvider) loginArgs.push("--grant", "exec", "--provider", boundProvider);
+  return [...loginArgs, ...passthrough];
 }
 
 function parseLoginTarget(args: readonly string[]): {

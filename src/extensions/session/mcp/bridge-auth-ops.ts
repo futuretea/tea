@@ -41,6 +41,7 @@ export function applyServerEnsureFailure(
 
 export function resetManagedServerAuthState(server: ManagedMcpServer): void {
   server.authGrant = undefined;
+  server.authProvider = undefined;
   server.authServerUrl = undefined;
   server.authOriginFallback = undefined;
 }
@@ -221,6 +222,7 @@ export function buildCatalogInstallConfig(
   active: TeaMcpRegistryRecord,
   connectUrl: string,
 ): NativeMcpHttpConfig {
+  // Never propagate active.credentialProvider to discovered vMCPs (independent authorization boundary).
   const sameOrigin = isSameOrigin(connectUrl, active.baseUrl);
   const description = item.description.trim() || item.title.trim() || undefined;
   const inheritProfile = sameOrigin && active.profile && active.profile !== "default" ? active.profile : undefined;
@@ -256,6 +258,9 @@ export function formatToolAnnotationTag(ann: ManagedMcpServer["tools"][number]["
 export function formatServerAuthSummary(server: ManagedMcpServer): string | undefined {
   if (!server.authGrant) return undefined;
   const grant = sanitizeTerminalInlineText(server.authGrant);
+  if (server.authProvider) {
+    return `${grant} (${sanitizeTerminalInlineText(server.authProvider)})`;
+  }
   if (server.authOriginFallback && server.authServerUrl) {
     return `${grant} (shared ${sanitizeTerminalInlineText(server.authServerUrl)})`;
   }

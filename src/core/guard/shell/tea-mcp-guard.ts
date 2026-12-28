@@ -33,6 +33,10 @@ const READONLY_TWO_LEVEL_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string
   config: new Set(["list", "show", "path", "validate"]),
 };
 
+const READONLY_THREE_LEVEL_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "auth:provider": new Set(["list", "ls", "show"]),
+};
+
 const KNOWN_VALUE_PREFIXES = [
   "--session=",
   "--fields=",
@@ -87,6 +91,19 @@ function isKnownGlobalBoolCluster(arg: string): boolean {
   return !arg.startsWith("--") && /^-[v]+$/.test(arg);
 }
 
+function isKnownGlobalValueFlag(arg: string): boolean {
+  return TEA_MCP_GLOBAL_VALUE_FLAGS.has(arg) || (!arg.startsWith("--") && /^-[v]+s$/.test(arg));
+}
+
+function hasResolvedCommandPositionals(positionals: readonly string[]): boolean {
+  if (positionals.length === 1) return READONLY_SINGLE_SUBCOMMANDS.has(positionals[0]!);
+  if (positionals.length === 2) {
+    const threeLevelKey = `${positionals[0]}:${positionals[1]}`;
+    return !Object.hasOwn(READONLY_THREE_LEVEL_SUBCOMMANDS, threeLevelKey);
+  }
+  return positionals.length >= 3;
+}
+
 function extractLeadingPositionals(args: readonly string[]): {
   readonly positionals: string[];
   readonly unknownFlagBeforeCommand: boolean;
@@ -97,23 +114,16 @@ function extractLeadingPositionals(args: readonly string[]): {
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? "";
     if (arg === "--") break;
-    if (HELP_OR_VERSION_FLAGS.has(arg)) {
-      sawHelpOrVersion = true;
-      continue;
-    }
+    if (HELP_OR_VERSION_FLAGS.has(arg)) { sawHelpOrVersion = true; continue; }
     if (isKnownGlobalBoolCluster(arg) || isKnownGlobalOptionWithAttachedValue(arg)) continue;
-    if (TEA_MCP_GLOBAL_VALUE_FLAGS.has(arg) || (!arg.startsWith("--") && /^-[v]+s$/.test(arg))) {
-      i += 1;
-      continue;
-    }
+    if (isKnownGlobalValueFlag(arg)) { i += 1; continue; }
     if (arg.startsWith("-")) {
       // Fail closed on any unrecognized option before subcommand/action resolution so
       // value flags can never shift their argument into a positional command slot.
       return { positionals, unknownFlagBeforeCommand: true, sawHelpOrVersion };
     }
     positionals.push(arg.toLowerCase());
-    if (positionals.length === 1 && READONLY_SINGLE_SUBCOMMANDS.has(positionals[0]!)) break;
-    if (positionals.length >= 2) break;
+    if (hasResolvedCommandPositionals(positionals)) break;
   }
   return { positionals, unknownFlagBeforeCommand: false, sawHelpOrVersion };
 }
@@ -144,5 +154,11 @@ export function isMcpCliReadonlyBlockedHead(head: {
 
   const action = positionals[1];
   if (!action) return !sawHelpOrVersion;
-  return !allowedActions.has(action);
+  if (allowedActions.has(action)) return false;
+
+  const allowedThird = READONLY_THREE_LEVEL_SUBCOMMANDS[`${sub}:${action}`];
+  if (!allowedThird) return true;
+  const subAction = positionals[2];
+  if (!subAction) return !sawHelpOrVersion;
+  return !allowedThird.has(subAction);
 }

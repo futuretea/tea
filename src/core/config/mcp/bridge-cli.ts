@@ -23,6 +23,7 @@ export type TeaMcpEnsureResult =
       readonly protocolVersion?: string;
       readonly profile?: string | null;
       readonly authGrant?: string | null;
+      readonly authProvider?: string | null;
       readonly authServerUrl?: string | null;
       readonly authOriginFallback?: boolean;
       readonly metadata: TeaMcpServerMetadata;
@@ -40,6 +41,8 @@ export interface TeaMcpAuthProfileSummary {
   readonly serverUrl: string;
   readonly issuer?: string | null;
   readonly grant: string;
+  readonly provider?: string | null;
+  readonly account?: string | null;
   readonly scopes?: readonly string[];
   readonly expiresAt?: string | null;
   readonly storeBackend?: string;
@@ -182,6 +185,7 @@ export async function ensureTeaMcpSession(params: {
         protocolVersion?: string;
         profile?: string | null;
         authGrant?: string | null;
+        authProvider?: string | null;
         authServerUrl?: string | null;
         authOriginFallback?: boolean;
         metadata?: TeaMcpServerMetadata;
@@ -193,6 +197,7 @@ export async function ensureTeaMcpSession(params: {
         protocolVersion: parsed.protocolVersion,
         profile: parsed.profile,
         authGrant: parsed.authGrant,
+        authProvider: parsed.authProvider,
         authServerUrl: parsed.authServerUrl,
         authOriginFallback: parsed.authOriginFallback === true,
         metadata: parsed.metadata ?? {},

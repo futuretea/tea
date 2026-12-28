@@ -204,7 +204,7 @@ tea trust revoke [path]
   - **`/ref`（或在输入框输入 `#`）**：关联并按需通过 `read_referenced_session` 查阅历史会话。
   - **`ask_user`**：内联单选/多选澄清面板（1–4 个问题，内置 `Other…` 自由输入）。
   - **`/goal`**：内置 [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions)（MIT）自主目标循环，持续推进单个目标直至调用 `goal_complete`、`goal_blocked`、`goal_wait` 或触及预算上限。
-- **统一 MCP 集成（`/mcp` 与 `tea mcp`）**：由内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 驱动（接管 Pi 内置 `mcp` 扩展的同时完整保留 `codemode` 与 `tool_search`）。统一共享 `<TEA_HOME>/mcp.json`（及受信任项目的 `<cwd>/.pi/mcp.json`）、系统钥匙串 OAuth 2.1 与同源 Bearer API Key 凭据（不落明文 `mcp-auth.json`）、MCP Registry `v0.1` 动态发现（`tea mcp registry` / `tea mcp add --from-registry`），以及跨 `/reload` 常驻、与终端 `tea mcp` / `tea-mcp` CLI 复用的独立后台桥接。会话内输入 `/mcp` 可打开内联管理面板（OAuth 或掩码 Bearer 登录、共享同源安全登出、按需加载 Registry Catalog 浏览与安装、重连、`codemode`/`deferred`/`direct`/`hidden` 暴露模式切换、启停与日志查看），也可在终端使用 `tea mcp add|remove|list|login|logout|registry` 管理。
+- **统一 MCP 集成（`/mcp` 与 `tea mcp`）**：由内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 驱动（接管 Pi 内置 `mcp` 扩展的同时完整保留 `codemode` 与 `tool_search`）。统一共享 `<TEA_HOME>/mcp.json`（及受信任项目的 `<cwd>/.pi/mcp.json`）、系统钥匙串 OAuth 2.1、同源 Bearer API Key 与可扩展外部凭据插件（`tea-mcp.credential/v1`，例如 Obot 设备码登录，不落明文 `mcp-auth.json`）、MCP Registry `v0.1` 动态发现（`tea mcp registry` / `tea mcp add --from-registry`，Registry 与 vMCP 严格独立授权），以及跨 `/reload` 常驻、与终端 `tea mcp` / `tea-mcp` CLI 复用的独立后台桥接。会话内输入 `/mcp` 可打开内联管理面板（外部插件设备码、OAuth 或掩码 Bearer 登录、共享同源安全登出、按需加载 Registry Catalog 浏览与安装、重连、`codemode`/`deferred`/`direct`/`hidden` 暴露模式切换、启停与日志查看），也可在终端使用 `tea mcp add|remove|list|login|logout|registry|auth provider` 管理。
 - **代码复制与内联交互 HTML（`/code`、`/html` 与 `html_view`）**：通过可点击 `[copy]` 按钮或 `/code` 一键预览并复制助手回复中的 Markdown 代码块；借助无头 Chromium + Kitty/iTerm2 终端图形协议在终端内直接渲染交互式 HTML/CSS/JS 页面（通过 `window.tea.submit()` / `cancel()` 回传结构化数据）。
 
 ### 7. 开箱即用的内置 Pack 套件
@@ -272,7 +272,7 @@ tea trust revoke [path]
 | `tea doctor [--json] [--install-herdr]` | 检查 Node、Pi 运行时、配置、挂载、护栏、门禁、信任、Web 搜索与已配置的子代理/路由/顾问模型（存在阻塞错误时退出码为 `1`）。`--install-herdr`（与 `--json` 互斥）通过 `herdr integration install pi` 将 Herdr 的 Pi 状态集成安装到 `<TEA_HOME>/extensions` |
 | `tea trust <list\|approve [path]\|revoke [path]>` | 管理 `<TEA_HOME>/trust.json` 中的仓库门禁授权（`approve` 写入信任并打印已放行的仓库 gate 命令） |
 | `tea update [--check] [--force]` | 检查 npm 上最新的稳定版 `@futuretea/tea`，并通过对应的全局 `npm` 或 `pnpm` 执行升级 |
-| `tea mcp [args...]` | 管理 `<TEA_HOME>/mcp.json`、MCP Registry `v0.1` 注册表与系统钥匙串 OAuth / Bearer 凭据（`add [--from-registry]`/`remove`/`list`/`login [--grant bearer]`/`logout`/`registry`），或运行内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 桥接/CLI 命令（会话内 `tea-mcp` 同样在 `PATH` 上） |
+| `tea mcp [args...]` | 管理 `<TEA_HOME>/mcp.json`、MCP Registry `v0.1` 注册表、外部凭据插件（`auth provider`）与系统钥匙串 OAuth / Bearer / Exec 凭据（`add [--from-registry] [--provider <name>]`/`remove`/`list`/`login [--grant exec --provider <name>]`/`logout`/`registry`），或运行内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 桥接/CLI 命令（会话内 `tea-mcp` 同样在 `PATH` 上） |
 | `tea guard [args...]` | 运行内置 [`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard) CLI（会话内 `tea-guard` 同样在 `PATH` 上） |
 | `tea workflow [args...]` | 运行内置 [`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow) CLI（会话内 `tea-workflow` 同样在 `PATH` 上） |
 | `tea lens [args...]` | 运行内置 [`@futuretea/tea-lens`](https://github.com/futuretea/tea-lens) 符号级代码智能 CLI（会话内 `tea-lens` 同样在 `PATH` 上） |

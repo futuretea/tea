@@ -177,6 +177,7 @@ function resolveInheritedRegistryAuth(
   matchedRegistry: { readonly baseUrl: string; readonly profile?: string | null; readonly insecure: boolean } | undefined,
 ): { readonly profile?: string; readonly insecure: boolean } {
   // Mirror tea-mcp's strict same-origin inheritance rule for registry profile and insecure TLS.
+  // Never propagate `matchedRegistry.credentialProvider` to discovered vMCPs (independent auth boundary).
   const sameOrigin = Boolean(matchedRegistry && isSameOrigin(connectUrl, matchedRegistry.baseUrl));
   const inheritedProfile = sameOrigin ? (matchedRegistry?.profile ?? undefined) : undefined;
   const profile = parsed.noProfile ? undefined : (parsed.profile ?? inheritedProfile);

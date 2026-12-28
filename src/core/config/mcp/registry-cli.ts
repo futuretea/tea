@@ -4,6 +4,7 @@ export interface TeaMcpRegistryRecord {
   readonly name: string;
   readonly baseUrl: string;
   readonly profile?: string | null;
+  readonly credentialProvider?: string | null;
   readonly insecure: boolean;
   readonly createdAt?: string;
   readonly updatedAt?: string;
@@ -281,12 +282,14 @@ export async function addTeaMcpRegistry(params: {
   readonly name: string;
   readonly url: string;
   readonly profile?: string;
+  readonly provider?: string;
   readonly insecure?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
 }): Promise<TeaMcpRegistryAddResult> {
   const args = ["registry", "add", "--json"];
   if (params.profile) args.push("--profile", params.profile);
+  if (params.provider) args.push("--provider", params.provider);
   if (params.insecure) args.push("--insecure");
   args.push("--", params.name, params.url);
   const res = await execTeaMcp({

@@ -4,11 +4,19 @@ import {
   loginTeaMcpBearer,
   startTeaMcpOAuthLogin,
 } from "../../../core/config/mcp/bridge-cli.js";
+import { listTeaMcpCredentialProviders } from "../../../core/config/mcp/provider-cli.js";
 import { buildRegistryOAuthUrl, resolveOriginRoot } from "../../../core/config/mcp/registry-cli.js";
 import { redactHighConfidenceSecrets } from "../../../core/guard/secret-redact.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import { type ActionHintItem, resolveListNavigationIndex } from "../../../core/tui/action-hint.js";
 import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../../core/tui/tui-primitives.js";
+import {
+  type ChooseMethodOption,
+  McpExecAuthController,
+  buildChooseMethods,
+  unwrapTerminalPaste,
+  wrapPlainLine,
+} from "./panel-auth-exec.js";
 
 export type McpAuthTarget =
   | {
@@ -17,6 +25,7 @@ export type McpAuthTarget =
       readonly serverUrl: string;
       readonly profile: string;
       readonly insecure?: boolean;
+      readonly defaultProvider?: string;
       readonly startOAuth: (callbacks: {
         readonly onAuthorizationUrl?: (url: string) => void;
         readonly signal?: AbortSignal;
@@ -28,6 +37,7 @@ export type McpAuthTarget =
       readonly baseUrl: string;
       readonly profile: string;
       readonly insecure?: boolean;
+      readonly defaultProvider?: string;
     };
 
 export interface McpLogoutConfirmTarget {
@@ -36,35 +46,17 @@ export interface McpLogoutConfirmTarget {
   readonly profile: string;
 }
 
-export type McpAuthSubMode = "choose" | "oauth" | "bearer" | "logout-confirm";
-
-const AUTH_METHODS = [
-  { id: "oauth", label: "OAuth 2.1 (Browser / Redirect URL)" },
-  { id: "bearer", label: "Bearer / API Key (Encrypted Keychain)" },
-] as const;
-
-function wrapPlainLine(text: string, width: number, indent = "  "): string[] {
-  const clean = sanitizeTerminalInlineText(text);
-  const avail = Math.max(12, width - indent.length);
-  if (clean.length <= avail) return [`${indent}${clean}`];
-  const out: string[] = [];
-  for (let i = 0; i < clean.length; i += avail) {
-    out.push(`${indent}${clean.slice(i, i + avail)}`);
-  }
-  return out;
-}
-
-function unwrapTerminalPaste(data: string): string {
-  const unbracketed = data.replace(/\x1b\[200~/g, "").replace(/\x1b\[201~/g, "");
-  if (unbracketed.includes("\x1b")) return "";
-  return unbracketed.replace(/[\x00-\x1f\x7f-\x9f]/g, "");
-}
+export type McpAuthSubMode = "choose" | "oauth" | "bearer" | "exec" | "logout-confirm";
 
 export class McpAuthSubView {
   private subMode: McpAuthSubMode = "choose";
   private target?: McpAuthTarget;
   private logoutTarget?: McpLogoutConfirmTarget;
   private methodCursor = 0;
+  private chooseMethods: ChooseMethodOption[] = buildChooseMethods(undefined, []);
+  private providerLoadEpoch = 0;
+  private providerAbort?: AbortController;
+  private readonly execController: McpExecAuthController;
   private oauthUrl = "";
   private oauthStatus = "";
   private oauthRedirectInput = "";
@@ -86,7 +78,15 @@ export class McpAuthSubView {
       readonly onConfirmOriginLogout: (target: McpLogoutConfirmTarget) => void;
       readonly onCancelOriginLogout: () => void;
     },
-  ) {}
+  ) {
+    this.execController = new McpExecAuthController({
+      teaHome: deps.teaHome,
+      env: deps.env,
+      requestRender: deps.requestRender,
+      onDone: (res) => { if (this.target) deps.onAuthDone({ ...res, target: this.target }); },
+      onCancelled: () => { if (this.target) deps.onAuthCancelled(this.target); },
+    });
+  }
 
   getSubMode(): McpAuthSubMode {
     return this.subMode;
@@ -94,6 +94,7 @@ export class McpAuthSubView {
 
   getTitle(): string {
     if (this.subMode === "logout-confirm") return "Confirm Shared Origin Sign-Out";
+    if (this.subMode === "exec") return `MCP External Sign-In · ${this.execController.getProviderName()}`;
     if (this.subMode === "bearer") return "MCP Bearer / API Key Sign-In (Keychain)";
     if (this.subMode === "oauth") return "MCP OAuth 2.1 Sign-In (Keychain)";
     return "MCP Sign-In Method";
@@ -104,8 +105,26 @@ export class McpAuthSubView {
     this.target = target;
     this.logoutTarget = undefined;
     this.methodCursor = 0;
+    this.chooseMethods = buildChooseMethods(target.defaultProvider, []);
     this.subMode = "choose";
+    const epoch = ++this.providerLoadEpoch;
+    const providerAbort = new AbortController();
+    this.providerAbort = providerAbort;
     this.deps.requestRender();
+    void listTeaMcpCredentialProviders({
+      teaHome: this.deps.teaHome,
+      env: this.deps.env,
+      signal: providerAbort.signal,
+    }).then((res) => {
+      if (this.providerAbort === providerAbort) this.providerAbort = undefined;
+      if (this.disposed || this.providerLoadEpoch !== epoch || this.subMode !== "choose" || !res.ok) return;
+      this.chooseMethods = buildChooseMethods(
+        target.defaultProvider,
+        res.providers.map((p) => p.name),
+      );
+      this.methodCursor = Math.min(this.methodCursor, Math.max(0, this.chooseMethods.length - 1));
+      this.deps.requestRender();
+    });
   }
 
   openOAuth(target: McpAuthTarget): void {
@@ -122,6 +141,13 @@ export class McpAuthSubView {
     this.startBearerFlow(target);
   }
 
+  openExec(target: McpAuthTarget, providerName: string): void {
+    this.cancelPending();
+    this.target = target;
+    this.logoutTarget = undefined;
+    this.startExecFlow(target, providerName);
+  }
+
   openLogoutConfirm(target: McpLogoutConfirmTarget): void {
     this.cancelPending();
     this.target = undefined;
@@ -132,10 +158,15 @@ export class McpAuthSubView {
 
   dispose(): void {
     this.disposed = true;
+    this.execController.dispose();
     this.cancelPending();
   }
 
   private cancelPending(): void {
+    this.providerLoadEpoch += 1;
+    this.providerAbort?.abort();
+    this.providerAbort = undefined;
+    this.execController.cancel();
     this.activeAbort?.abort();
     this.activeAbort = undefined;
     this.oauthHandle = undefined;
@@ -250,19 +281,25 @@ export class McpAuthSubView {
     this.deps.requestRender();
   }
 
+  private startExecFlow(target: McpAuthTarget, providerName: string): void {
+    this.subMode = "exec";
+    this.execController.start(
+      { serverUrl: this.getTargetExactUrl(target), profile: target.profile, insecure: target.insecure },
+      providerName,
+    );
+  }
+
+  private launchMethod(target: McpAuthTarget, option: ChooseMethodOption): void {
+    if (option.kind === "oauth") this.startOAuthFlow(target);
+    else if (option.kind === "bearer") this.startBearerFlow(target);
+    else this.startExecFlow(target, option.provider);
+  }
+
   handleInput(data: string): void {
-    if (this.subMode === "logout-confirm") {
-      this.handleLogoutConfirmInput(data);
-      return;
-    }
-    if (this.subMode === "choose") {
-      this.handleChooseInput(data);
-      return;
-    }
-    if (this.subMode === "oauth") {
-      this.handleOAuthInput(data);
-      return;
-    }
+    if (this.subMode === "logout-confirm") { this.handleLogoutConfirmInput(data); return; }
+    if (this.subMode === "choose") { this.handleChooseInput(data); return; }
+    if (this.subMode === "exec") { this.execController.handleInput(data); return; }
+    if (this.subMode === "oauth") { this.handleOAuthInput(data); return; }
     this.handleBearerInput(data);
   }
 
@@ -274,14 +311,17 @@ export class McpAuthSubView {
       this.deps.onAuthCancelled(target);
       return;
     }
-    if (data === "1") { this.startOAuthFlow(target); return; }
-    if (data === "2") { this.startBearerFlow(target); return; }
-    if (matchesKey(data, "enter")) {
-      if (this.methodCursor === 0) this.startOAuthFlow(target);
-      else this.startBearerFlow(target);
+    if (/^[1-9]$/.test(data)) {
+      const picked = this.chooseMethods[Number(data) - 1];
+      if (picked) this.launchMethod(target, picked);
       return;
     }
-    const next = resolveListNavigationIndex(data, this.methodCursor, AUTH_METHODS.length, 2);
+    if (matchesKey(data, "enter")) {
+      const picked = this.chooseMethods[this.methodCursor];
+      if (picked) this.launchMethod(target, picked);
+      return;
+    }
+    const next = resolveListNavigationIndex(data, this.methodCursor, this.chooseMethods.length, this.chooseMethods.length);
     if (next !== undefined) {
       this.methodCursor = next;
       this.deps.requestRender();
@@ -377,10 +417,11 @@ export class McpAuthSubView {
     if (this.subMode === "logout-confirm") {
       return [{ key: "y", label: "sign out shared origin" }, { key: "n/Esc", label: "cancel" }];
     }
+    if (this.subMode === "exec") return this.execController.buildHints();
     if (this.subMode === "choose") {
       return [
         { key: "Enter", label: "select" },
-        { key: "1/2", label: "quick pick" },
+        { key: `1..${this.chooseMethods.length}`, label: "quick pick" },
         { key: "Esc", label: "cancel" },
       ];
     }
@@ -428,8 +469,8 @@ export class McpAuthSubView {
       truncateAnsiToWidth(`  ${theme.fg("muted", `Target: ${sanitizeTerminalInlineText(rawUrl)}`)}`, width, "…"),
       "",
     ];
-    for (let i = 0; i < AUTH_METHODS.length; i += 1) {
-      const m = AUTH_METHODS[i]!;
+    for (let i = 0; i < this.chooseMethods.length; i += 1) {
+      const m = this.chooseMethods[i]!;
       const mark = i === this.methodCursor ? theme.fg("accent", "▸") : " ";
       const text = i === this.methodCursor ? theme.bold(`${i + 1}. ${m.label}`) : `${i + 1}. ${m.label}`;
       lines.push(truncateAnsiToWidth(`  ${mark} ${text}`, width, "…"));
@@ -491,6 +532,7 @@ export class McpAuthSubView {
       "…",
     );
     if (this.subMode === "choose") return this.renderChooseBody(header, target, width, theme);
+    if (this.subMode === "exec") return this.execController.render(header, width, theme);
     if (this.subMode === "oauth") return this.renderOAuthBody(header, width, theme);
     return this.renderBearerBody(header, target, width, theme);
   }
