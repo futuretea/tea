@@ -197,7 +197,7 @@ export function createLensToolDefinition(deps: LensToolDeps): ToolDefinition<any
     name: LENS_TOOL_NAME,
     label: "Lens",
     description:
-      "Symbol-first code intelligence for Go/TypeScript/JavaScript/Rust: fast AST outline, single-shot symbol inspect, grouped impact analysis, incremental delta diagnostics, and safe atomic semantic rename.",
+      "Symbol-first code intelligence for Go/TypeScript/JavaScript/Rust/Python/Java/C/C++: fast AST outline, single-shot symbol inspect, grouped impact analysis, incremental delta diagnostics, and safe atomic semantic rename.",
     promptSnippet: "Symbol-first outline, inspect, impact, delta check, and atomic semantic rename",
     parameters: LensToolParams,
     executionMode: "sequential",

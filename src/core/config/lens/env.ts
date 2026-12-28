@@ -23,6 +23,19 @@ const SUPPORTED_EXTENSIONS = new Set([
   ".mjs",
   ".cjs",
   ".rs",
+  ".py",
+  ".pyi",
+  ".java",
+  ".c",
+  ".h",
+  ".cc",
+  ".cpp",
+  ".cxx",
+  ".hpp",
+  ".hh",
+  ".hxx",
+  ".ipp",
+  ".tpp",
 ]);
 
 const WORKSPACE_MARKERS = [
@@ -31,9 +44,25 @@ const WORKSPACE_MARKERS = [
   "Cargo.toml",
   "tsconfig.json",
   "jsconfig.json",
+  "pyproject.toml",
+  "pyrightconfig.json",
+  "setup.py",
+  "setup.cfg",
+  "requirements.txt",
+  "Pipfile",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "settings.gradle",
+  "settings.gradle.kts",
+  "compile_commands.json",
+  "CMakeLists.txt",
+  "meson.build",
+  ".clangd",
+  "compile_flags.txt",
 ] as const;
 
-const SCAN_SUBDIRS = ["src", "lib", "pkg", "cmd", "app", "packages"] as const;
+const SCAN_SUBDIRS = ["src", "lib", "pkg", "cmd", "app", "packages", "include"] as const;
 const MAX_DIR_ENTRIES_SCAN = 128;
 
 export function isSupportedLensFilePath(filePath: string): boolean {
@@ -232,8 +261,36 @@ export function hasLocalTsWorkspaceLspBin(cwd: string): boolean {
   return false;
 }
 
+function dirHasPythonLspBin(binDir: string): boolean {
+  const candidates =
+    process.platform === "win32"
+      ? ["basedpyright-langserver.exe", "basedpyright-langserver.cmd", "pyright-langserver.cmd", "pyright-langserver.exe"]
+      : ["basedpyright-langserver", "pyright-langserver"];
+  return candidates.some((name) => existsSync(join(binDir, name)));
+}
+
 /**
- * Fast bounded check (< 2ms, zero subprocesses) for whether `cwd` contains a Go/TS/JS/Rust codebase.
+ * Checks whether a project-local Python LSP binary exists in `<dir>/.venv/{bin|Scripts}`
+ * or `<dir>/venv/{bin|Scripts}` (bounded to the nearest `.git` root, at most 6 ancestor levels).
+ */
+export function hasLocalPythonWorkspaceLspBin(cwd: string): boolean {
+  if (!cwd) return false;
+  const sub = process.platform === "win32" ? "Scripts" : "bin";
+  let cur = resolve(cwd);
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (dirHasPythonLspBin(join(cur, ".venv", sub)) || dirHasPythonLspBin(join(cur, "venv", sub))) {
+      return true;
+    }
+    if (existsSync(join(cur, ".git"))) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+/**
+ * Fast bounded check (< 2ms, zero subprocesses) for whether `cwd` contains a Go/TS/JS/Rust/Python/Java/C/C++ codebase.
  * Used once at `session_start` to decide static activation of the native `lens` tool (0 tokens in non-code repos).
  */
 export function detectSupportedLensWorkspace(cwd: string): boolean {

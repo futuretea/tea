@@ -216,15 +216,18 @@ tea trust revoke [path]
 - **`tea-mcp`**（[`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp)，Apache-2.0）：统一 MCP 后端，驱动 Tea 的 `/mcp` 扩展（支持 `codemode` / `tool_search` / `direct` 工具、系统钥匙串 OAuth 共享与常驻独立桥接）、`tea mcp` CLI（`add`/`remove`/`list`/`login`/`logout` 及完整 `tea-mcp` CLI 透传，会话内自动进入 `PATH`）以及按需加载的 `tea-mcp` 技能（`/skill:tea-mcp`）。
 - **`tea-guard`**（[`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard)，Apache-2.0）：预构建架构与熵增门禁 CLI（`tea guard`，会话内自动进入 `PATH`）、默认门禁预设及 `tea-guard` 技能。
 - **`tea-workflow`**（[`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow)，Apache-2.0）：预构建声明式 TWL 工作流控制面 CLI（`tea workflow`，会话内自动进入 `PATH`）、`/wf` 面板与 `tea-workflow` 技能。
-- **`tea-lens`**（[`@futuretea/tea-lens`](https://github.com/futuretea/tea-lens)，Apache-2.0）：预构建面向 Agent 的符号级代码智能 CLI（`tea lens`，会话内自动进入 `PATH`）及内置 `lens` 工具与 `/lens` 扩展。仅在 Go / TypeScript / JavaScript / Rust 代码仓按需激活（非代码仓零工具 token），开箱提供零依赖 tree-sitter `outline`，装有对应语言服务器后自动升级为常驻热 LSP 驱动的 `inspect`、分组 `impact`、静默 post-edit 增量报错与受护栏保护的原子语义 `rename`：
+- **`tea-lens`**（[`@futuretea/tea-lens`](https://github.com/futuretea/tea-lens)，Apache-2.0）：预构建面向 Agent 的符号级代码智能 CLI（`tea lens`，会话内自动进入 `PATH`）及内置 `lens` 工具与 `/lens` 扩展。仅在 Go / TypeScript / JavaScript / Rust / Python / Java / C / C++ 代码仓按需激活（非代码仓零工具 token），开箱提供零依赖 tree-sitter `outline`，装有对应语言服务器后自动升级为常驻热 LSP 驱动的 `inspect`、分组 `impact`、静默 post-edit 增量报错与受护栏保护的原子语义 `rename`：
 
 | 语言 | 自动探测的 LSP（按优先级） | 安装命令 |
 |---|---|---|
 | **Go** | `gopls` | `go install golang.org/x/tools/gopls@latest` |
 | **TypeScript / JS** | `tsgo --lsp` → `typescript-language-server --stdio` | `npm i -g @typescript/native-preview` 或 `npm i -g typescript-language-server typescript` |
 | **Rust** | `rust-analyzer` | `rustup component add rust-analyzer` |
+| **Python** | `basedpyright-langserver --stdio` → `pyright-langserver --stdio` | `uv tool install basedpyright` 或 `pipx install basedpyright` 或 `npm i -g pyright` |
+| **Java** | `jdtls` | `brew install jdtls`（或将 Eclipse jdtls 安装到 `PATH`） |
+| **C / C++** | `clangd` | `brew install llvm`（macOS）或 `apt install clangd` / `winget install LLVM.LLVM` |
 
-  > 运行 `tea doctor` 或 `/lens doctor` 可查看检测到的语言服务器并直接复制安装命令；未安装 LSP 时 Tea 静默保持 L1 语法模式并在页脚显示 `lens: L1 (...)`。对于在项目 `node_modules/.bin` 中安装了 `tsgo` / `typescript-language-server` 的 TypeScript 仓库，执行 `tea trust approve` 后会自动为该受信任仓库启用本地 bin 探测（不会跨仓库影响未信任项目）。
+  > 运行 `tea doctor` 或 `/lens doctor` 可查看检测到的语言服务器并直接复制安装命令；未安装 LSP 时 Tea 静默保持 L1 语法模式并在页脚显示 `lens: L1 (...)`。对于在项目 `node_modules/.bin` 或 `.venv/bin`（`venv/bin`）中安装了本地 LSP 的 TypeScript / Python 仓库，执行 `tea trust approve` 后会自动为该受信任仓库启用本地 bin 探测（不会跨仓库影响未信任项目）。
 
 面向 `/skill:tea-guard` 工作流，内置技能还附带离线[配置参考](../packs/tea-guard/skills/tea-guard/references/configuration.md)、纯静态检查的[复用审查指南](../packs/tea-guard/skills/tea-guard/references/reuse-review.md)，以及可选的 [Go](../packs/tea-guard/skills/tea-guard/references/go-mutation.md) 与 [TypeScript (Vitest)](../packs/tea-guard/skills/tea-guard/references/ts-mutation.md) 变异测试指南。两种变异测试执行器都会运行目标项目代码，请仅在受信任安装与经授权的隔离环境中手动使用；安装 Tea、挂载技能及运行默认静态门禁绝不会触发这些执行器或下载其依赖。
 

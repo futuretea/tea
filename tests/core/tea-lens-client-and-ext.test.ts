@@ -8,6 +8,7 @@ import { formatDoctorReportLines } from "../../src/cli/doctor-format.js";
 import { TeaLensClient } from "../../src/core/config/lens/client.js";
 import {
   detectSupportedLensWorkspace,
+  hasLocalPythonWorkspaceLspBin,
   hasLocalTsWorkspaceLspBin,
   isLensWorkspaceBinsTrusted,
   isSupportedLensFilePath,
@@ -709,5 +710,142 @@ if (process.argv[2] === "daemon" && process.argv[3] === "__serve") {
     await client.warm(untrustedRepo);
     const captured = JSON.parse(readFileSync(capturePath, "utf8")) as { allowWsEnv: string | null };
     expect(captured.allowWsEnv).toBeNull();
+  });
+
+  it("supports Python workspaces, L1 py footer badge, and trusted .venv/bin discovery in /lens doctor and tea doctor", async () => {
+    expect(isSupportedLensFilePath("app/auth.py")).toBe(true);
+    expect(isSupportedLensFilePath("app/auth.pyi")).toBe(true);
+    expect(formatLensFooterBadge({ phase: "l1", missingLanguages: ["python"] })).toBe(
+      "lens: L1 (no py lsp · /lens doctor)",
+    );
+
+    const teaHome = makeTempDir("tea-lens-py-home-");
+    const repo = makeTempDir("tea-lens-py-repo-");
+    writeFileSync(join(repo, "pyproject.toml"), "[project]\nname = 'demo'\n");
+    expect(detectSupportedLensWorkspace(repo)).toBe(true);
+    expect(hasLocalPythonWorkspaceLspBin(repo)).toBe(false);
+
+    const venvSub = process.platform === "win32" ? "Scripts" : "bin";
+    const venvBinDir = join(repo, ".venv", venvSub);
+    mkdirSync(venvBinDir, { recursive: true });
+    const pyBin = join(venvBinDir, process.platform === "win32" ? "basedpyright-langserver.exe" : "basedpyright-langserver");
+    writeFileSync(pyBin, "#!/bin/sh\nexit 0\n");
+    expect(hasLocalPythonWorkspaceLspBin(repo)).toBe(true);
+
+    const fakeBin = join(teaHome, "fake-lens-py-doc.mjs");
+    writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env node
+const allowWs = process.argv.includes("--allow-workspace-bins");
+console.log(JSON.stringify({
+  schema_version: 1,
+  command: "doctor",
+  workspace: process.cwd(),
+  confidence: "exact",
+  elapsed_ms: 2,
+  data: {
+    l1_tree_sitter: "ready (go, typescript/js, rust, python)",
+    daemon_running: false,
+    state_dir: ${JSON.stringify(join(teaHome, "lens-state"))},
+    backends: [
+      {
+        language: "python",
+        detected_in_workspace: true,
+        status: allowWs ? "ready" : "missing_lsp_fallback_l1",
+        resolved_binary: allowWs ? ${JSON.stringify(pyBin)} : null,
+        install_hint: allowWs ? null : "uv tool install basedpyright",
+      },
+    ],
+  },
+}));
+`,
+    );
+    chmodSync(fakeBin, 0o755);
+
+    const env = { ...process.env, TEA_HOME: teaHome, TEA_LENS_BIN: fakeBin };
+    const untrustedDoc = buildDoctorReport(repo, env);
+    expect(untrustedDoc.ok).toBe(true);
+    expect(untrustedDoc.bundledTools.teaLens.workspace?.localPythonBinAvailable).toBe(true);
+    const untrustedText = formatDoctorReportLines(untrustedDoc).join("\n");
+    expect(untrustedText).toContain("- Code Intelligence (tea-lens): python=L1 only (missing LSP)");
+    expect(untrustedText).toContain("Optional LSP for python (tea-lens L3): uv tool install basedpyright (or run 'tea trust approve' to use local .venv/bin).");
+
+    approveProjectTrust(teaHome, repo);
+    const trustedDoc = buildDoctorReport(repo, env);
+    expect(trustedDoc.ok).toBe(true);
+    const trustedText = formatDoctorReportLines(trustedDoc).join("\n");
+    expect(trustedText).toContain("- Code Intelligence (tea-lens): python=ready");
+    expect(trustedText).not.toContain("Optional LSP for python");
+
+    // /lens doctor notifies with Python install hint & .venv/bin tip when untrusted.
+    revokeProjectTrust(teaHome, repo);
+    const registeredCommands = new Map<string, any>();
+    const notifications: string[] = [];
+    const pi: any = {
+      on() {},
+      registerTool() {},
+      registerCommand(name: string, def: any) {
+        registeredCommands.set(name, def);
+      },
+      getActiveTools: () => ["read", "edit"],
+      setActiveTools() {},
+    };
+    const mockClient: any = {
+      async doctor() {
+        return {
+          data: {
+            l1_tree_sitter: "ready (go, typescript/js, rust, python)",
+            daemon_running: false,
+            state_dir: join(teaHome, "lens-state"),
+            backends: [
+              {
+                language: "python",
+                detected_in_workspace: true,
+                status: "missing_lsp_fallback_l1",
+                install_hint: "uv tool install basedpyright",
+              },
+            ],
+          },
+        };
+      },
+      async status() {
+        return null;
+      },
+    };
+    registerTeaLensExtension(pi, env, { clientFactory: () => mockClient });
+    await registeredCommands.get("lens")?.handler("doctor", {
+      cwd: repo,
+      hasUI: true,
+      sessionManager: { getSessionId: () => "sess-py", getBranch: () => [] },
+      ui: { notify: (m: string) => notifications.push(m), setStatus() {} },
+    });
+    const doctorNote = notifications.at(-1) ?? "";
+    expect(doctorNote).toContain("install: uv tool install basedpyright");
+    expect(doctorNote).toContain("local .venv/bin Python LSP found");
+  });
+
+  it("detects Java and C/C++ workspaces, file extensions, and L1 footer labels", () => {
+    for (const file of ["Auth.java", "main.c", "auth.h", "service.cpp", "service.hpp", "core.cc"]) {
+      expect(isSupportedLensFilePath(file)).toBe(true);
+    }
+    expect(formatLensFooterBadge({ phase: "l1", missingLanguages: ["java"] })).toBe(
+      "lens: L1 (no java lsp · /lens doctor)",
+    );
+    expect(formatLensFooterBadge({ phase: "l1", missingLanguages: ["cpp"] })).toBe(
+      "lens: L1 (no c/c++ lsp · /lens doctor)",
+    );
+
+    const javaRepo = makeTempDir("tea-lens-java-repo-");
+    writeFileSync(join(javaRepo, "pom.xml"), "<project></project>");
+    expect(detectSupportedLensWorkspace(javaRepo)).toBe(true);
+
+    const cppRepo = makeTempDir("tea-lens-cpp-repo-");
+    writeFileSync(join(cppRepo, "CMakeLists.txt"), "project(demo)");
+    expect(detectSupportedLensWorkspace(cppRepo)).toBe(true);
+
+    const headerOnlyRepo = makeTempDir("tea-lens-hdr-repo-");
+    mkdirSync(join(headerOnlyRepo, "include"), { recursive: true });
+    writeFileSync(join(headerOnlyRepo, "include", "api.hpp"), "int ping();");
+    expect(detectSupportedLensWorkspace(headerOnlyRepo)).toBe(true);
   });
 });

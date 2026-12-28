@@ -1,11 +1,11 @@
 ---
 name: tea-lens
-description: Symbol-first code intelligence (outline, inspect, impact, delta diagnostics, safe semantic rename) via the `lens` tool or `tea-lens` CLI. Use when exploring unfamiliar Go/TS/JS/Rust code, checking cross-file callers/implementations, verifying edits with incremental diagnostics, or performing cross-file symbol renames.
+description: Symbol-first code intelligence (outline, inspect, impact, delta diagnostics, safe semantic rename) via the `lens` tool or `tea-lens` CLI. Use when exploring unfamiliar Go/TS/JS/Rust/Python/Java/C/C++ code, checking cross-file callers/implementations, verifying edits with incremental diagnostics, or performing cross-file symbol renames.
 ---
 
 # tea-lens: Agent-Native Code Intelligence
 
-Use the native `lens` tool (when active in Go/TypeScript/JavaScript/Rust workspaces) or the `tea-lens` / `tea lens` CLI for symbol-level navigation, blast-radius analysis, incremental diagnostics, and atomic semantic renames.
+Use the native `lens` tool (when active in Go/TypeScript/JavaScript/Rust/Python/Java/C/C++ workspaces) or the `tea-lens` / `tea lens` CLI for symbol-level navigation, blast-radius analysis, incremental diagnostics, and atomic semantic renames.
 
 ## When to Prefer `lens` / `tea-lens` Over `read` / `grep`
 

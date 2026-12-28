@@ -112,6 +112,18 @@ function formatMountsLine(mounts: DoctorReport["mounts"]): string {
   return `- Mounts: ${packPart}rules=${mounts.rulesCount} | ${skillPart} | agents=${mounts.agents.length} | alwaysChars=${mounts.budget.alwaysChars}/${mounts.budget.maxAlwaysChars} (~${mounts.budget.estimatedTokens} tok)`;
 }
 
+function formatLocalBinTrustTip(lens: DoctorLensWorkspaceReport, language: string): string {
+  if (lens.workspaceBinsTrusted) return "";
+  const lower = language.toLowerCase();
+  if (lower === "typescript" && lens.localTsBinAvailable) {
+    return " (or run 'tea trust approve' to use local node_modules/.bin)";
+  }
+  if (lower === "python" && lens.localPythonBinAvailable) {
+    return " (or run 'tea trust approve' to use local .venv/bin)";
+  }
+  return "";
+}
+
 function collectLensDoctorNextSteps(lens: DoctorLensWorkspaceReport | undefined): string[] {
   if (!lens) return [];
   const steps: string[] = [];
@@ -119,9 +131,7 @@ function collectLensDoctorNextSteps(lens: DoctorLensWorkspaceReport | undefined)
     if (b.binary || !b.installHint) continue;
     const lang = sanitizeTerminalInlineText(b.language);
     const hint = sanitizeTerminalInlineText(b.installHint);
-    const showLocalTip =
-      b.language.toLowerCase() === "typescript" && !lens.workspaceBinsTrusted && lens.localTsBinAvailable;
-    const localTip = showLocalTip ? " (or run 'tea trust approve' to use local node_modules/.bin)" : "";
+    const localTip = formatLocalBinTrustTip(lens, b.language);
     steps.push(`Optional LSP for ${lang} (tea-lens L3): ${hint}${localTip}.`);
   }
   return steps;

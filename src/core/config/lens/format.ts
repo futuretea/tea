@@ -195,6 +195,8 @@ function shortLensLangLabel(lang: string): string {
   const norm = sanitizeTerminalInlineText(lang).trim().toLowerCase();
   if (norm === "typescript") return "ts";
   if (norm === "javascript") return "js";
+  if (norm === "python") return "py";
+  if (norm === "cpp") return "c/c++";
   return norm;
 }
 

@@ -5,6 +5,7 @@ import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.
 import { TeaLensClient, TeaLensError } from "../../../core/config/lens/client.js";
 import {
   detectSupportedLensWorkspace,
+  hasLocalPythonWorkspaceLspBin,
   hasLocalTsWorkspaceLspBin,
   isLensWorkspaceBinsTrusted,
   isSupportedLensFilePath,
@@ -110,7 +111,7 @@ function formatStatusReport(
     `tea-lens: ${state.active ? (state.paused ? "active (post-edit paused)" : "active") : "standby"}`,
     `- binary: ${bin ? `${sanitizeTerminalInlineText(bin.command)} [${bin.source}]` : "not found"}`,
     `- session: ${sanitizeTerminalInlineText(state.sessionId)}`,
-    `- workspace bins (node_modules/.bin): ${trusted ? "enabled (trusted repo)" : "disabled (run 'tea trust approve' to allow local TS LSP bins)"}`,
+    `- workspace bins (node_modules/.bin, .venv/bin): ${trusted ? "enabled (trusted repo)" : "disabled (run 'tea trust approve' to allow local workspace LSP bins)"}`,
   ];
   if (state.missingLanguages.length > 0) {
     const langs = state.missingLanguages.map((l) => sanitizeTerminalInlineText(l)).join(", ");
@@ -131,6 +132,7 @@ function formatDoctorBackendLines(
   b: Record<string, unknown>,
   trusted: boolean,
   hasLocalTsBin: boolean,
+  hasLocalPythonBin: boolean,
 ): string[] {
   const lang = sanitizeTerminalInlineText(String(b.language ?? ""));
   const status = sanitizeTerminalInlineText(String(b.status ?? ""));
@@ -141,8 +143,11 @@ function formatDoctorBackendLines(
     if (typeof b.install_hint === "string" && b.install_hint.trim()) {
       out.push(`      install: ${sanitizeTerminalInlineText(b.install_hint.trim())}`);
     }
-    if (lang.toLowerCase() === "typescript" && !trusted && hasLocalTsBin) {
+    const lowerLang = lang.toLowerCase();
+    if (lowerLang === "typescript" && !trusted && hasLocalTsBin) {
       out.push("      tip: local node_modules/.bin TS LSP found — run 'tea trust approve' then '/lens warm' to use it.");
+    } else if (lowerLang === "python" && !trusted && hasLocalPythonBin) {
+      out.push("      tip: local .venv/bin Python LSP found — run 'tea trust approve' then '/lens warm' to use it.");
     }
   }
   return out;
@@ -152,13 +157,14 @@ function formatDoctorReport(raw: Record<string, unknown>, teaHome: string, cwd: 
   const backends = Array.isArray(raw.backends) ? (raw.backends as Array<Record<string, unknown>>) : [];
   const trusted = isLensWorkspaceBinsTrusted(teaHome, cwd);
   const hasLocalTsBin = hasLocalTsWorkspaceLspBin(cwd);
+  const hasLocalPythonBin = hasLocalPythonWorkspaceLspBin(cwd);
   const lines = [
     `tea-lens doctor: l1=${sanitizeTerminalInlineText(String(raw.l1_tree_sitter ?? "ok"))} | daemon=${raw.daemon_running ? "running" : "stopped"}`,
     `- state_dir: ${sanitizeTerminalInlineText(String(raw.state_dir ?? ""))}`,
-    `- workspace bins (node_modules/.bin): ${trusted ? "enabled (trusted repo)" : "disabled (untrusted repo)"}`,
+    `- workspace bins (node_modules/.bin, .venv/bin): ${trusted ? "enabled (trusted repo)" : "disabled (untrusted repo)"}`,
   ];
   for (const b of backends) {
-    lines.push(...formatDoctorBackendLines(b, trusted, hasLocalTsBin));
+    lines.push(...formatDoctorBackendLines(b, trusted, hasLocalTsBin, hasLocalPythonBin));
   }
   return lines.join("\n");
 }

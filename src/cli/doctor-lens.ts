@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import {
   detectSupportedLensWorkspace,
+  hasLocalPythonWorkspaceLspBin,
   hasLocalTsWorkspaceLspBin,
   isLensWorkspaceBinsTrusted,
   resolveTeaLensChildEnv,
@@ -19,6 +20,7 @@ export interface DoctorLensWorkspaceReport {
   readonly detectedLanguages: string[];
   readonly workspaceBinsTrusted: boolean;
   readonly localTsBinAvailable: boolean;
+  readonly localPythonBinAvailable: boolean;
   readonly backends: DoctorLensBackendSummary[];
 }
 
@@ -71,6 +73,7 @@ export function inspectDoctorLensWorkspace(
 
   const workspaceBinsTrusted = isLensWorkspaceBinsTrusted(teaHome, cwd);
   const localTsBinAvailable = hasLocalTsWorkspaceLspBin(cwd);
+  const localPythonBinAvailable = hasLocalPythonWorkspaceLspBin(cwd);
   const args = [...(workspaceBinsTrusted ? ["--allow-workspace-bins"] : []), "doctor", "--json"];
   const probe = spawnSync(resolved.command, args, {
     cwd,
@@ -89,6 +92,7 @@ export function inspectDoctorLensWorkspace(
       detectedLanguages: backends.map((b) => b.language),
       workspaceBinsTrusted,
       localTsBinAvailable,
+      localPythonBinAvailable,
       backends,
     };
   } catch {
