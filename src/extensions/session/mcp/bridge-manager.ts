@@ -1,11 +1,11 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   type NativeMcpExposure,
+  type NativeMcpHttpConfig,
   type NativeMcpServerConfig,
   type NativeMcpServerEntry,
   loadNativeMcpConfig,
   patchMcpServerConfig,
-  resolveMcpConfigValue,
 } from "../../../core/config/mcp/config.js";
 import {
   type TeaMcpOAuthLoginHandle,
@@ -14,7 +14,6 @@ import {
   ensureTeaMcpSession,
   logoutTeaMcpOAuth,
   readTeaMcpSessionLogs,
-  startTeaMcpOAuthLogin,
 } from "../../../core/config/mcp/bridge-cli.js";
 import { buildEnsureInputFromEntry, resolveBridgeSessionName } from "../../../core/config/mcp/session-key.js";
 import {
@@ -24,6 +23,15 @@ import {
 } from "../../../core/config/mcp/stdio-client.js";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { redactHighConfidenceSecrets } from "../../../core/guard/secret-redact.js";
+import {
+  type McpSignOutResult,
+  applyServerEnsureFailure,
+  matchesSharedOriginProfile,
+  persistCatalogServerEntry,
+  resetManagedServerAuthState,
+  signOutManagedServer,
+  startManagedServerOAuth,
+} from "./bridge-auth-ops.js";
 import {
   type ManagedMcpServer,
   type ManagedMcpState,
@@ -35,7 +43,7 @@ import {
   syncManagedResourceTools,
 } from "./tool-adapter.js";
 
-export type { ManagedMcpServer, ManagedMcpState };
+export type { ManagedMcpServer, ManagedMcpState, McpSignOutResult };
 
 export class TeaMcpBridgeManager {
   private readonly pi: ExtensionAPI;
@@ -65,6 +73,8 @@ export class TeaMcpBridgeManager {
   getConfigErrors(): readonly string[] { return this.configErrors; }
   getConfigWarnings(): readonly string[] { return this.configWarnings; }
   getProjectConfigPath(): string | undefined { return this.projectConfig; }
+  getTeaHome(): string { return this.teaHome; }
+  getEnv(): NodeJS.ProcessEnv { return this.env; }
   getAutoEnableCodemode(): boolean { return this.autoEnableCodemode; }
   findServer(name: string): ManagedMcpServer | undefined { return this.servers.find((s) => s.entry.name === name); }
   getToolOwnerServer(toolName: string): string | undefined { return this.registry.toolOwners.get(toolName)?.split("\0", 1)[0]; }
@@ -79,7 +89,7 @@ export class TeaMcpBridgeManager {
     for (const listener of this.listeners) listener();
   }
 
-  startSession(ctx: ExtensionContext, projectTrusted = true): Promise<void> {
+  startSession(ctx: ExtensionContext, projectTrusted = false): Promise<void> {
     const epoch = ++this.startEpoch;
     const prevClients = this.servers.map((s) => s.client).filter((c): c is TeaMcpStdioClient => Boolean(c));
     this.sessionAbort.abort();
@@ -187,28 +197,21 @@ export class TeaMcpBridgeManager {
 
   async waitForDirectServers(timeoutMs = 10_000, signal?: AbortSignal): Promise<void> {
     if (this.startPromise) await this.startPromise;
-    const direct = this.servers.filter((s) => {
-      if (s.entry.config.enabled === false) return false;
-      const exps = new Set([s.entry.config.exposure ?? "codemode", ...Object.values(s.entry.config.toolExposure ?? {})]);
-      return exps.has("direct");
-    });
-    await this.waitForServers(direct, timeoutMs, signal);
+    await this.waitForServers(
+      this.servers.filter((s) => s.entry.config.enabled !== false && new Set([s.entry.config.exposure ?? "codemode", ...Object.values(s.entry.config.toolExposure ?? {})]).has("direct")),
+      timeoutMs,
+      signal,
+    );
   }
 
   async waitForAllEnabled(timeoutMs = 15_000, signal?: AbortSignal): Promise<void> {
     if (this.startPromise) await this.startPromise;
-    const enabled = this.servers.filter((s) => s.entry.config.enabled !== false);
-    await this.waitForServers(enabled, timeoutMs, signal);
+    await this.waitForServers(this.servers.filter((s) => s.entry.config.enabled !== false), timeoutMs, signal);
   }
 
-  async waitForServersMatching(
-    predicate: (server: ManagedMcpServer) => boolean,
-    timeoutMs = 15_000,
-    signal?: AbortSignal,
-  ): Promise<void> {
+  async waitForServersMatching(predicate: (server: ManagedMcpServer) => boolean, timeoutMs = 15_000, signal?: AbortSignal): Promise<void> {
     if (this.startPromise) await this.startPromise;
-    const targets = this.servers.filter((s) => s.entry.config.enabled !== false && predicate(s));
-    await this.waitForServers(targets, timeoutMs, signal);
+    await this.waitForServers(this.servers.filter((s) => s.entry.config.enabled !== false && predicate(s)), timeoutMs, signal);
   }
 
   private async waitForServers(
@@ -261,7 +264,7 @@ export class TeaMcpBridgeManager {
     });
     client.onNotification((method) => {
       if (method === "notifications/tools/list_changed" && isCurrent() && client.isConnected) {
-        void this.refreshToolsForServer(server, client, isCurrent);
+        void this.refreshToolsForServer(server, client, isCurrent).catch(() => {});
       }
     });
     const init = await client.start(signal);
@@ -288,8 +291,8 @@ export class TeaMcpBridgeManager {
       server.state = "connecting";
       server.error = undefined;
       server.hint = undefined;
+      resetManagedServerAuthState(server);
       this.emitChange();
-
       try {
         const provider = "url" in server.entry.config ? server.entry.config.auth?.provider : undefined;
         const providerToken = provider && this.getProviderToken ? await this.getProviderToken(provider) : undefined;
@@ -299,21 +302,18 @@ export class TeaMcpBridgeManager {
         const ensured = await ensureTeaMcpSession({ teaHome: this.teaHome, input, env: this.env, signal });
         if (!isCurrent()) return;
         if (!ensured.ok) {
-          server.state = ensured.needsAuth ? "needs-auth" : "failed";
-          const rawMsg = ensured.unsupportedCommand
-            ? "tea-mcp binary does not support 'session ensure/attach'; upgrade @futuretea/tea-mcp or unset TEA_MCP_BIN."
-            : ensured.message;
-          server.error = redactHighConfidenceSecrets(rawMsg).text;
-          server.hint = ensured.hint ? redactHighConfidenceSecrets(ensured.hint).text : undefined;
+          applyServerEnsureFailure(server, ensured);
           this.emitChange();
           return;
         }
+        server.authGrant = ensured.authGrant ?? undefined;
+        server.authServerUrl = ensured.authServerUrl ?? undefined;
+        server.authOriginFallback = ensured.authOriginFallback === true;
         await this.attachManagedClient(server, sessionName, ensured.metadata, signal, isCurrent);
       } catch (err) {
         if (!isCurrent()) return;
         server.state = "failed";
-        const msg = err instanceof Error ? err.message : String(err);
-        server.error = redactHighConfidenceSecrets(msg).text;
+        server.error = redactHighConfidenceSecrets(err instanceof Error ? err.message : String(err)).text;
         this.emitChange();
       }
     })();
@@ -370,23 +370,12 @@ export class TeaMcpBridgeManager {
     throw new Error(safeErr || `MCP server "${serverName}" is not connected.`);
   }
 
-  private async executeToolCall(
-    serverName: string,
-    toolName: string,
-    args: Record<string, unknown>,
-    signal?: AbortSignal,
-  ): Promise<McpCallToolWireResult> {
-    const client = await this.ensureAttachedClient(serverName, signal);
-    return await client.callTool(toolName, args, { signal });
+  private async executeToolCall(serverName: string, toolName: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpCallToolWireResult> {
+    return await (await this.ensureAttachedClient(serverName, signal)).callTool(toolName, args, { signal });
   }
 
-  private async executeReadResource(
-    serverName: string,
-    uri: string,
-    signal?: AbortSignal,
-  ): Promise<McpReadResourceResult> {
-    const client = await this.ensureAttachedClient(serverName, signal);
-    return await client.readResource(uri, { signal });
+  private async executeReadResource(serverName: string, uri: string, signal?: AbortSignal): Promise<McpReadResourceResult> {
+    return await (await this.ensureAttachedClient(serverName, signal)).readResource(uri, { signal });
   }
 
   async reconnect(serverName: string): Promise<string | undefined> {
@@ -402,57 +391,80 @@ export class TeaMcpBridgeManager {
     serverName: string,
     callbacks: { readonly onAuthorizationUrl?: (url: string) => void; readonly signal?: AbortSignal },
   ): TeaMcpOAuthLoginHandle | { readonly error: string } {
-    const server = this.findServer(serverName);
-    if (!server || !("url" in server.entry.config)) {
-      return { error: `MCP server "${serverName}" does not use OAuth.` };
-    }
-    const cfg = server.entry.config;
-    let clientSecret: string | undefined;
-    if (cfg.oauth?.clientSecret) {
-      try {
-        clientSecret = resolveMcpConfigValue(cfg.oauth.clientSecret, this.env, `MCP server "${serverName}" oauth.clientSecret`);
-      } catch (err) {
-        return { error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    const combinedSignal = callbacks.signal
-      ? AbortSignal.any([this.sessionAbort.signal, callbacks.signal])
-      : this.sessionAbort.signal;
-    return startTeaMcpOAuthLogin({
+    return startManagedServerOAuth({
+      server: this.findServer(serverName),
+      serverName,
       teaHome: this.teaHome,
-      serverUrl: cfg.url,
-      profile: cfg.profile ?? "default",
-      scope: cfg.oauth?.scope,
-      clientId: cfg.oauth?.clientId,
-      clientSecret,
-      clientName: cfg.oauth?.clientName,
-      callbackPort: cfg.oauth?.callbackPort,
-      insecure: cfg.insecure,
       env: this.env,
-      signal: combinedSignal,
-      onAuthorizationUrl: callbacks.onAuthorizationUrl,
+      sessionSignal: this.sessionAbort.signal,
+      ...callbacks,
     });
   }
 
-  async signOut(serverName: string): Promise<string | undefined> {
+  async signOut(serverName: string): Promise<McpSignOutResult> {
     const server = this.findServer(serverName);
-    if (!server || !("url" in server.entry.config)) {
-      return `MCP server "${serverName}" does not use OAuth.`;
+    const res = await signOutManagedServer({ server, serverName, teaHome: this.teaHome, env: this.env });
+    if (!res.ok || !server) return res;
+    await this.disconnectSignedOutServer(server);
+    this.syncResources();
+    this.emitChange();
+    return res;
+  }
+
+  async signOutOrigin(originUrl: string, profile = "default"): Promise<string | undefined> {
+    const res = await logoutTeaMcpOAuth({ teaHome: this.teaHome, serverUrl: originUrl, profile, env: this.env });
+    if (!res.ok) return res.message ?? "Sign-out failed.";
+    for (const server of this.servers) {
+      if (matchesSharedOriginProfile(server, originUrl, profile)) await this.disconnectSignedOutServer(server);
     }
-    const res = await logoutTeaMcpOAuth({
-      teaHome: this.teaHome,
-      serverUrl: server.entry.config.url,
-      profile: server.entry.config.profile ?? "default",
-      env: this.env,
-    });
+    this.syncResources();
+    this.emitChange();
+    return undefined;
+  }
+
+  private async disconnectSignedOutServer(server: ManagedMcpServer): Promise<void> {
+    server.attempt = undefined;
     await server.client?.close();
     server.client = undefined;
     await closeTeaMcpSession({ teaHome: this.teaHome, sessionName: server.sessionName, env: this.env });
+    resetManagedServerAuthState(server);
     server.state = "needs-auth";
-    hideManagedServerTools(this.pi, this.registry, serverName);
-    this.syncResources();
+    hideManagedServerTools(this.pi, this.registry, server.entry.name);
+  }
+
+  async installServerFromCatalog(params: {
+    readonly name: string;
+    readonly config: NativeMcpHttpConfig;
+    readonly scope: "global" | "project";
+  }): Promise<string | undefined> {
+    const persisted = await persistCatalogServerEntry({
+      ...params,
+      teaHome: this.teaHome,
+      projectConfig: this.projectConfig,
+      existingServers: this.servers,
+    });
+    if (!persisted.ok) return persisted.error;
+    const existingIdx = this.servers.findIndex((s) => s.entry.name === params.name);
+    if (existingIdx >= 0) {
+      const prev = this.servers[existingIdx]!;
+      prev.attempt = undefined;
+      await prev.client?.close();
+      prev.client = undefined;
+      hideManagedServerTools(this.pi, this.registry, prev.entry.name);
+    }
+    const created: ManagedMcpServer = {
+      entry: persisted.entry,
+      sessionName: resolveBridgeSessionName(persisted.entry, this.cwd),
+      state: "starting",
+      tools: [],
+      hasResources: false,
+    };
+    if (existingIdx >= 0) this.servers[existingIdx] = created;
+    else this.servers.push(created);
+    ensureDiscoveryToolsActive(this.pi, this.servers, this.autoEnableCodemode);
     this.emitChange();
-    return res.ok ? undefined : res.message;
+    this.connectServerInBackground(created);
+    return undefined;
   }
 
   async setEnabled(serverName: string, enabled: boolean, inProject = false): Promise<string | undefined> {
@@ -512,12 +524,7 @@ export class TeaMcpBridgeManager {
   async readLogs(serverName: string, lines = 40): Promise<string> {
     const server = this.findServer(serverName);
     if (!server) return `MCP server "${serverName}" not found.`;
-    return await readTeaMcpSessionLogs({
-      teaHome: this.teaHome,
-      sessionName: server.sessionName,
-      lines,
-      env: this.env,
-    });
+    return await readTeaMcpSessionLogs({ teaHome: this.teaHome, sessionName: server.sessionName, lines, env: this.env });
   }
 
   async shutdown(): Promise<void> {

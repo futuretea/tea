@@ -204,7 +204,7 @@ tea trust revoke [path]
   - **`/ref`（或在输入框输入 `#`）**：关联并按需通过 `read_referenced_session` 查阅历史会话。
   - **`ask_user`**：内联单选/多选澄清面板（1–4 个问题，内置 `Other…` 自由输入）。
   - **`/goal`**：内置 [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions)（MIT）自主目标循环，持续推进单个目标直至调用 `goal_complete`、`goal_blocked`、`goal_wait` 或触及预算上限。
-- **统一 MCP 集成（`/mcp` 与 `tea mcp`）**：由内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 驱动（接管 Pi 内置 `mcp` 扩展的同时完整保留 `codemode` 与 `tool_search`）。统一共享 `<TEA_HOME>/mcp.json`（及受信任项目的 `<cwd>/.pi/mcp.json`）、系统钥匙串 OAuth 2.1 凭据（不落明文 `mcp-auth.json`），以及跨 `/reload` 常驻、与终端 `tea mcp` / `tea-mcp` CLI 复用的独立后台桥接。会话内输入 `/mcp` 可打开内联管理面板（OAuth 登录/登出、重连、`codemode`/`deferred`/`direct`/`hidden` 暴露模式切换、启停与日志查看），也可在终端使用 `tea mcp add|remove|list|login|logout` 管理。
+- **统一 MCP 集成（`/mcp` 与 `tea mcp`）**：由内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 驱动（接管 Pi 内置 `mcp` 扩展的同时完整保留 `codemode` 与 `tool_search`）。统一共享 `<TEA_HOME>/mcp.json`（及受信任项目的 `<cwd>/.pi/mcp.json`）、系统钥匙串 OAuth 2.1 与同源 Bearer API Key 凭据（不落明文 `mcp-auth.json`）、MCP Registry `v0.1` 动态发现（`tea mcp registry` / `tea mcp add --from-registry`），以及跨 `/reload` 常驻、与终端 `tea mcp` / `tea-mcp` CLI 复用的独立后台桥接。会话内输入 `/mcp` 可打开内联管理面板（OAuth 或掩码 Bearer 登录、共享同源安全登出、按需加载 Registry Catalog 浏览与安装、重连、`codemode`/`deferred`/`direct`/`hidden` 暴露模式切换、启停与日志查看），也可在终端使用 `tea mcp add|remove|list|login|logout|registry` 管理。
 - **代码复制与内联交互 HTML（`/code`、`/html` 与 `html_view`）**：通过可点击 `[copy]` 按钮或 `/code` 一键预览并复制助手回复中的 Markdown 代码块；借助无头 Chromium + Kitty/iTerm2 终端图形协议在终端内直接渲染交互式 HTML/CSS/JS 页面（通过 `window.tea.submit()` / `cancel()` 回传结构化数据）。
 
 ### 7. 开箱即用的内置 Pack 套件
@@ -213,7 +213,7 @@ tea trust revoke [path]
 
 - **`tea-config`**（内置，Apache-2.0）：提供 `tea-config` 配置助手技能（附完整[配置参考文档](../packs/tea-config/skills/tea-config/references/config-reference.md)）与 `html-view` 终端交互 HTML 技能。
 - **`tea-stack`**（[`futuretea/tea-stack`](https://github.com/futuretea/tea-stack)，MIT）：轻量基础规则、5 个研发工作流技能（`using-tea-stack`、`write-plan`、`debug`、`review-code`、`feature-ready`）及默认 `readonly-shell` 的 `code-reviewer` 子代理。
-- **`tea-mcp`**（[`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp)，Apache-2.0）：统一 MCP 后端，驱动 Tea 的 `/mcp` 扩展（支持 `codemode` / `tool_search` / `direct` 工具、系统钥匙串 OAuth 共享与常驻独立桥接）、`tea mcp` CLI（`add`/`remove`/`list`/`login`/`logout` 及完整 `tea-mcp` CLI 透传，会话内自动进入 `PATH`）以及按需加载的 `tea-mcp` 技能（`/skill:tea-mcp`）。
+- **`tea-mcp`**（[`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp)，Apache-2.0）：统一 MCP 后端，驱动 Tea 的 `/mcp` 扩展（支持 `codemode` / `tool_search` / `direct` 工具、系统钥匙串 OAuth 与同源 Bearer 凭据共享、按需 MCP Registry `v0.1` Catalog 与常驻独立桥接）、`tea mcp` CLI（`add`/`remove`/`list`/`login`/`logout`/`registry` 及完整 `tea-mcp` CLI 透传，会话内自动进入 `PATH`）以及按需加载的 `tea-mcp` 技能（`/skill:tea-mcp`）。
 - **`tea-guard`**（[`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard)，Apache-2.0）：预构建架构与熵增门禁 CLI（`tea guard`，会话内自动进入 `PATH`）、默认门禁预设及 `tea-guard` 技能。
 - **`tea-workflow`**（[`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow)，Apache-2.0）：预构建声明式 TWL 工作流控制面 CLI（`tea workflow`，会话内自动进入 `PATH`）、`/wf` 面板与 `tea-workflow` 技能。
 - **`tea-lens`**（[`@futuretea/tea-lens`](https://github.com/futuretea/tea-lens)，Apache-2.0）：预构建面向 Agent 的符号级代码智能 CLI（`tea lens`，会话内自动进入 `PATH`）及内置 `lens` 工具与 `/lens` 扩展。仅在 Go / TypeScript / JavaScript / Rust / Python / Java / C / C++ 代码仓按需激活（非代码仓零工具 token），开箱提供零依赖 tree-sitter `outline`，装有对应语言服务器后自动升级为常驻热 LSP 驱动的 `inspect`、分组 `impact`、静默 post-edit 增量报错与受护栏保护的原子语义 `rename`：
@@ -272,7 +272,7 @@ tea trust revoke [path]
 | `tea doctor [--json] [--install-herdr]` | 检查 Node、Pi 运行时、配置、挂载、护栏、门禁、信任、Web 搜索与已配置的子代理/路由/顾问模型（存在阻塞错误时退出码为 `1`）。`--install-herdr`（与 `--json` 互斥）通过 `herdr integration install pi` 将 Herdr 的 Pi 状态集成安装到 `<TEA_HOME>/extensions` |
 | `tea trust <list\|approve [path]\|revoke [path]>` | 管理 `<TEA_HOME>/trust.json` 中的仓库门禁授权（`approve` 写入信任并打印已放行的仓库 gate 命令） |
 | `tea update [--check] [--force]` | 检查 npm 上最新的稳定版 `@futuretea/tea`，并通过对应的全局 `npm` 或 `pnpm` 执行升级 |
-| `tea mcp [args...]` | 管理 `<TEA_HOME>/mcp.json` 与系统钥匙串 OAuth（`add`/`remove`/`list`/`login`/`logout`），或运行内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 桥接/CLI 命令（会话内 `tea-mcp` 同样在 `PATH` 上） |
+| `tea mcp [args...]` | 管理 `<TEA_HOME>/mcp.json`、MCP Registry `v0.1` 注册表与系统钥匙串 OAuth / Bearer 凭据（`add [--from-registry]`/`remove`/`list`/`login [--grant bearer]`/`logout`/`registry`），或运行内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 桥接/CLI 命令（会话内 `tea-mcp` 同样在 `PATH` 上） |
 | `tea guard [args...]` | 运行内置 [`@futuretea/tea-guard`](https://github.com/futuretea/tea-guard) CLI（会话内 `tea-guard` 同样在 `PATH` 上） |
 | `tea workflow [args...]` | 运行内置 [`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow) CLI（会话内 `tea-workflow` 同样在 `PATH` 上） |
 | `tea lens [args...]` | 运行内置 [`@futuretea/tea-lens`](https://github.com/futuretea/tea-lens) 符号级代码智能 CLI（会话内 `tea-lens` 同样在 `PATH` 上） |
@@ -291,7 +291,7 @@ tea trust revoke [path]
 | `/route [status \| pin <primary\|economy\|auto> \| explain \| help]` | 查看双层路由消耗与轮次、锁定当前分支档位，或解释近期路由决策 |
 | `/advisor [on \| off \| status \| reset \| ask <question> \| cancel \| help \| <provider/model> [effort]]` | 配置、开关、手动咨询或取消单次模型顾问 |
 | `/web [status \| on \| off \| auto \| provider <auto\|deepseek\|kimi\|glm>]` | 查看或切换原生 `web_search` / `web_fetch` 设置 |
-| `/mcp [status \| reconnect [server] \| login <server> \| logout <server> \| logs <server>]` | 打开内联统一 MCP 管理面板（`tea-mcp` 常驻桥接、钥匙串 OAuth、暴露模式与日志）或执行快捷子命令 |
+| `/mcp [status \| catalog [registry] \| reconnect [server] \| login <server> \| logout <server> \| logs <server>]` | 打开内联统一 MCP 管理面板（`tea-mcp` 常驻桥接、OAuth / 掩码 Bearer 认证、Registry Catalog 安装、暴露模式与日志）或执行快捷子命令 |
 | `/context` | 以只读面板查看当前上下文 Token 分布并逐层下钻 |
 | `/refresh [status \| help]` | 轻量刷新 `AGENTS.md`/规则、子目录 `AGENTS.md`、技能与子代理定义，不中断后台子代理与 `/btw`（新增/删除技能仍需 `/reload` 更新 `/skill:` 补全） |
 | `/reload` | 完整重载扩展、快捷键、设置、`AGENTS.md`/规则（含子目录 `AGENTS.md`）与全部技能（同步刷新 `/skill:` 自动补全并汇报变更摘要） |

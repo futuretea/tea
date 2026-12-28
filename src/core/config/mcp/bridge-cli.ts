@@ -22,6 +22,9 @@ export type TeaMcpEnsureResult =
       readonly name: string;
       readonly protocolVersion?: string;
       readonly profile?: string | null;
+      readonly authGrant?: string | null;
+      readonly authServerUrl?: string | null;
+      readonly authOriginFallback?: boolean;
       readonly metadata: TeaMcpServerMetadata;
     }
   | {
@@ -32,6 +35,16 @@ export type TeaMcpEnsureResult =
       readonly hint?: string;
     };
 
+export interface TeaMcpAuthProfileSummary {
+  readonly profile: string;
+  readonly serverUrl: string;
+  readonly issuer?: string | null;
+  readonly grant: string;
+  readonly scopes?: readonly string[];
+  readonly expiresAt?: string | null;
+  readonly storeBackend?: string;
+}
+
 export interface TeaMcpSessionSummary {
   readonly name: string;
   readonly status: string;
@@ -41,13 +54,13 @@ export interface TeaMcpSessionSummary {
   readonly profile?: string | null;
 }
 
-interface ExecResult {
+export interface TeaMcpExecResult {
   readonly code: number;
   readonly stdout: string;
   readonly stderr: string;
 }
 
-function parseStructuredStderrError(stderr: string): {
+export function parseStructuredStderrError(stderr: string): {
   readonly category?: string;
   readonly message: string;
   readonly hint?: string;
@@ -76,7 +89,7 @@ function parseStructuredStderrError(stderr: string): {
   return { message: safeStderr };
 }
 
-async function execTeaMcp(params: {
+export async function execTeaMcp(params: {
   readonly teaHome: string;
   readonly args: readonly string[];
   readonly stdinText?: string;
@@ -84,7 +97,7 @@ async function execTeaMcp(params: {
   readonly extraEnv?: Readonly<Record<string, string>>;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
-}): Promise<ExecResult> {
+}): Promise<TeaMcpExecResult> {
   if (params.signal?.aborted) {
     return { code: 130, stdout: "", stderr: "Aborted." };
   }
@@ -94,7 +107,7 @@ async function execTeaMcp(params: {
     return { code: 127, stdout: "", stderr: "Bundled tea-mcp binary is unavailable." };
   }
   const childEnv = params.extraEnv ? { ...baseEnv, ...params.extraEnv } : baseEnv;
-  return await new Promise<ExecResult>((resolvePromise) => {
+  return await new Promise<TeaMcpExecResult>((resolvePromise) => {
     const child = spawn(resolved.command, [...resolved.prefixArgs, ...params.args], {
       env: childEnv,
       shell: false,
@@ -168,6 +181,9 @@ export async function ensureTeaMcpSession(params: {
         name?: string;
         protocolVersion?: string;
         profile?: string | null;
+        authGrant?: string | null;
+        authServerUrl?: string | null;
+        authOriginFallback?: boolean;
         metadata?: TeaMcpServerMetadata;
       };
       return {
@@ -176,6 +192,9 @@ export async function ensureTeaMcpSession(params: {
         name: parsed.name ?? params.input.name,
         protocolVersion: parsed.protocolVersion,
         profile: parsed.profile,
+        authGrant: parsed.authGrant,
+        authServerUrl: parsed.authServerUrl,
+        authOriginFallback: parsed.authOriginFallback === true,
         metadata: parsed.metadata ?? {},
       };
     } catch (err) {
@@ -348,6 +367,88 @@ export function startTeaMcpOAuthLogin(params: TeaMcpOAuthLoginParams): TeaMcpOAu
   });
 
   return { submitRedirectUrl, done };
+}
+
+export async function loginTeaMcpBearer(params: {
+  readonly teaHome: string;
+  readonly serverUrl: string;
+  readonly token: string;
+  readonly profile?: string;
+  readonly insecure?: boolean;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly signal?: AbortSignal;
+}): Promise<
+  | { readonly ok: true; readonly profile: TeaMcpAuthProfileSummary }
+  | { readonly ok: false; readonly unsupportedCommand?: boolean; readonly message: string; readonly hint?: string }
+> {
+  const args = [
+    "auth",
+    "login",
+    params.serverUrl,
+    "--profile",
+    params.profile || "default",
+    "--token-stdin",
+    "--grant",
+    "bearer",
+    "--json",
+  ];
+  if (params.insecure) args.push("--insecure");
+  const res = await execTeaMcp({
+    teaHome: params.teaHome,
+    args,
+    stdinText: `${params.token}\n`,
+    env: params.env,
+    signal: params.signal,
+    timeoutMs: 15_000,
+  });
+  if (res.code === 0) {
+    try {
+      const profile = JSON.parse(res.stdout.trim()) as TeaMcpAuthProfileSummary;
+      return { ok: true, profile };
+    } catch {
+      return {
+        ok: true,
+        profile: {
+          profile: params.profile || "default",
+          serverUrl: params.serverUrl,
+          grant: "bearer",
+        },
+      };
+    }
+  }
+  const err = parseStructuredStderrError(res.stderr);
+  const unsupportedCommand =
+    (res.code === 1 || res.code === 2) &&
+    /(?:invalid value\s+['`"]?bearer['`"]?|unexpected argument\s+['`"]?--token-stdin['`"]?)/i.test(res.stderr);
+  return {
+    ok: false,
+    ...(unsupportedCommand ? { unsupportedCommand: true } : {}),
+    message: unsupportedCommand
+      ? "tea-mcp binary does not support '--grant bearer'; upgrade @futuretea/tea-mcp or update TEA_MCP_BIN."
+      : err.message,
+    ...(err.hint ? { hint: err.hint } : {}),
+  };
+}
+
+export async function listTeaMcpAuthProfiles(params: {
+  readonly teaHome: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly signal?: AbortSignal;
+}): Promise<TeaMcpAuthProfileSummary[]> {
+  const res = await execTeaMcp({
+    teaHome: params.teaHome,
+    args: ["auth", "list", "--json"],
+    env: params.env,
+    signal: params.signal,
+    timeoutMs: 10_000,
+  });
+  if (res.code !== 0) return [];
+  try {
+    const parsed = JSON.parse(res.stdout.trim()) as unknown;
+    return Array.isArray(parsed) ? (parsed as TeaMcpAuthProfileSummary[]) : [];
+  } catch {
+    return [];
+  }
 }
 
 export async function logoutTeaMcpOAuth(params: {

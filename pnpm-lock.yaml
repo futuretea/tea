@@ -21,8 +21,8 @@ importers:
         specifier: 0.2.2
         version: 0.2.2
       '@futuretea/tea-mcp':
-        specifier: 0.4.1
-        version: 0.4.1
+        specifier: 0.5.0
+        version: 0.5.0
       '@futuretea/tea-memory':
         specifier: 0.2.3
         version: 0.2.3
@@ -257,35 +257,35 @@ packages:
     engines: {node: '>=18'}
     hasBin: true
 
-  '@futuretea/tea-mcp-darwin-arm64@0.4.1':
-    resolution: {integrity: sha512-RxpmZHe1YykZ9AG8Ib57Dq/cT6skvh5mCpyhiCSQA/ZOvGPdGst90fsbjNo1GhDkOK8jN7NTYaYb++0upiRgbA==}
+  '@futuretea/tea-mcp-darwin-arm64@0.5.0':
+    resolution: {integrity: sha512-AmaAxQdMwGjWUEf8Q/YUhwyr4O3NvIs5lcvzuiuHvWKSWaOGQ4wSezQRxh/wgrUjN1BPyTmcagJRO8oMexjtUw==}
     cpu: [arm64]
     os: [darwin]
 
-  '@futuretea/tea-mcp-darwin-x64@0.4.1':
-    resolution: {integrity: sha512-s1xW4SdU0PbH1IMA/lByCH2cRCgqWatnxjaRC2O98FHzACLhjNbm8ssgyJuYKjhfUjHmKoDjNtHatIeNPcSmlQ==}
+  '@futuretea/tea-mcp-darwin-x64@0.5.0':
+    resolution: {integrity: sha512-ldlavrv5fQhmz4Jv8TsZO9zo8gX8oBNODr9vJMu9aVcakIRLUBZRTJR7WoEEsfAbhXZOKUDX/FMUCHlkfQG+DA==}
     cpu: [x64]
     os: [darwin]
 
-  '@futuretea/tea-mcp-linux-arm64-gnu@0.4.1':
-    resolution: {integrity: sha512-DX/Tpjrt2+Zk9D61+PsxOCbKi75QFJV/DDHkUsLMUpW/huSCLI2+2lgiRZYqZ9B9mljaYyRrKkpWktK7OnU1Xg==}
+  '@futuretea/tea-mcp-linux-arm64-gnu@0.5.0':
+    resolution: {integrity: sha512-bQxN860Qz9YEgbBwuXiDc26PPARq6wtvvstR7Fkbtvu6Ax3fzAKDmRp51CrXrUP0NXJs7y9PJ23aiTZJSp4buw==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@futuretea/tea-mcp-linux-x64-gnu@0.4.1':
-    resolution: {integrity: sha512-NACvPLC5Uij6/T6/en9wU1yo6BNevp59GizvJG2/8O6RcszQ7PUjSi4VUgSoGwFDR4/q7jECXfINtCz9RtA6ag==}
+  '@futuretea/tea-mcp-linux-x64-gnu@0.5.0':
+    resolution: {integrity: sha512-82pbEmPy1R64Uo/h/LxlTA/fivKs6yvHIC6PX0I3NoJf3Kh1YtTZaufIgsvZZMNQFWQQthExg6LZcqcTWcAzFA==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@futuretea/tea-mcp-win32-x64-msvc@0.4.1':
-    resolution: {integrity: sha512-Bwb+8hqY8Buy9dNxQE4LD2kcH0xI/znc266qgF+iQNn2IxM+uUAchBI6YILcA4ICC6XAalz1KLdTsN5i5KkkUg==}
+  '@futuretea/tea-mcp-win32-x64-msvc@0.5.0':
+    resolution: {integrity: sha512-uvRnwS94//vXNstxEr1QjRjRa7DQ9lwkYPZy6c7RGNHbsW3F1AlnpWLMAjLgnGWd3tfeO0MeQhFA1L7uMQDjBA==}
     cpu: [x64]
     os: [win32]
 
-  '@futuretea/tea-mcp@0.4.1':
-    resolution: {integrity: sha512-BQYer9AMNaDEGJmY110SOJlNKNXF/kQngPnz1rpVvCbr3lGaxbqYfTJQOJYXknatfNubsTvVgpGfkD+13l4/jA==}
+  '@futuretea/tea-mcp@0.5.0':
+    resolution: {integrity: sha512-77zUJOeqgV2y2a+v7nZcCh2+SaYHb3Z8/aI9uWIadaXt8cwTIPI0x9bpgFZ6LURHcG6/smuiN7XYeMM6/wGZJg==}
     engines: {node: '>=18'}
     hasBin: true
 
@@ -1696,28 +1696,28 @@ snapshots:
       '@futuretea/tea-lens-linux-x64-gnu': 0.2.2
       '@futuretea/tea-lens-win32-x64-msvc': 0.2.2
 
-  '@futuretea/tea-mcp-darwin-arm64@0.4.1':
+  '@futuretea/tea-mcp-darwin-arm64@0.5.0':
     optional: true
 
-  '@futuretea/tea-mcp-darwin-x64@0.4.1':
+  '@futuretea/tea-mcp-darwin-x64@0.5.0':
     optional: true
 
-  '@futuretea/tea-mcp-linux-arm64-gnu@0.4.1':
+  '@futuretea/tea-mcp-linux-arm64-gnu@0.5.0':
     optional: true
 
-  '@futuretea/tea-mcp-linux-x64-gnu@0.4.1':
+  '@futuretea/tea-mcp-linux-x64-gnu@0.5.0':
     optional: true
 
-  '@futuretea/tea-mcp-win32-x64-msvc@0.4.1':
+  '@futuretea/tea-mcp-win32-x64-msvc@0.5.0':
     optional: true
 
-  '@futuretea/tea-mcp@0.4.1':
+  '@futuretea/tea-mcp@0.5.0':
     optionalDependencies:
-      '@futuretea/tea-mcp-darwin-arm64': 0.4.1
-      '@futuretea/tea-mcp-darwin-x64': 0.4.1
-      '@futuretea/tea-mcp-linux-arm64-gnu': 0.4.1
-      '@futuretea/tea-mcp-linux-x64-gnu': 0.4.1
-      '@futuretea/tea-mcp-win32-x64-msvc': 0.4.1
+      '@futuretea/tea-mcp-darwin-arm64': 0.5.0
+      '@futuretea/tea-mcp-darwin-x64': 0.5.0
+      '@futuretea/tea-mcp-linux-arm64-gnu': 0.5.0
+      '@futuretea/tea-mcp-linux-x64-gnu': 0.5.0
+      '@futuretea/tea-mcp-win32-x64-msvc': 0.5.0
 
   '@futuretea/tea-memory-darwin-arm64@0.2.3':
     optional: true

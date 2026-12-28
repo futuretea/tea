@@ -15,16 +15,49 @@ import {
   listTeaMcpSessions,
   logoutTeaMcpOAuth,
 } from "../core/config/mcp/bridge-cli.js";
+import { type TeaMcpRegistryRecord, resolveOriginRoot } from "../core/config/mcp/registry-cli.js";
 import {
   buildEnsureInputFromEntry,
   resolveBridgeSessionName,
   resolveTeaMcpChildEnv,
 } from "../core/config/mcp/session-key.js";
 import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
+import { redactHighConfidenceSecrets } from "../core/guard/secret-redact.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import { verifyProjectTrust } from "../core/trust-ledger.js";
 import { runBundledToolCommand } from "./bundled-tool.js";
 import { parseAddArgs } from "./mcp-add-args.js";
+import {
+  closeLoggedOutBridges,
+  findConfiguredRegistry,
+  findSharedOriginBearerWarning,
+  isRegistryAddArgs,
+  resolveLoginServerUrl,
+  resolveLogoutTargetMeta,
+  runAddFromRegistry,
+  runRegistryLogout,
+} from "./mcp-registry-add.js";
+
+const LOGIN_VALUE_FLAGS = new Set([
+  "-s",
+  "--session",
+  "--profile",
+  "--grant",
+  "--scope",
+  "--client-id",
+  "--client-name",
+  "--client-key",
+  "--client-key-alg",
+  "--client-metadata-url",
+  "--token-endpoint",
+  "--callback-port",
+  "--callback-host",
+  "--timeout",
+  "--max-chars",
+  "--fields",
+  "--color",
+  "--credential-store",
+]);
 
 const TEA_MCP_HELP = [
   "Usage: tea mcp <command> [options]",
@@ -32,34 +65,45 @@ const TEA_MCP_HELP = [
   "Unified MCP management (shared <TEA_HOME>/mcp.json + OS Keychain + persistent tea-mcp bridges):",
   "  tea mcp add <server> [options] --url <url>          Add or update an HTTP MCP server in mcp.json",
   "  tea mcp add <server> [options] -- <cmd> [args...]   Add or update a stdio MCP server in mcp.json",
+  "  tea mcp add --from-registry <alias>/<server> [name] Install an HTTP server from a configured MCP Registry",
   "  tea mcp remove <server> [-l|--local]                Remove a server from mcp.json and close its bridge",
   "  tea mcp list [--json]                               Show configured mcp.json servers & live tea-mcp bridges",
-  "  tea mcp login <server|url> [-l] [oauth-options]     Sign in via OAuth 2.1 into OS Keychain & warm bridge",
-  "  tea mcp logout <server|url> [-l] [--profile <p>]    Remove OAuth credentials from Keychain & close bridge",
+  "  tea mcp login <server|registry|url> [auth-options]  Sign in via OAuth 2.1 or --token-stdin --grant bearer",
+  "  tea mcp logout <server|registry|url> [--origin]     Remove Keychain credentials & close bridge",
   "",
-  "Direct tea-mcp bridge & CLI commands (same Keychain & live sessions):",
+  "Direct tea-mcp bridge, registry & CLI commands (same Keychain & live sessions):",
+  "  tea mcp registry <add|list|remove|search|show>",
   "  tea mcp session <connect|list|show|ping|logs|restart|close>",
   "  tea mcp grep <query> [--json]",
   "  tea mcp tool <list|get|call>",
   "  tea mcp resource <list|templates|read|subscribe|unsubscribe>",
   "  tea mcp prompt <list|get|complete>",
   "  tea mcp auth <login|list|status|logout>",
-  "  tea mcp clean [--dry-run]",
+  "  tea mcp clean [--dry-run] [--registries]",
   "",
   "Options for add:",
   "  -l, --local                   Write to <cwd>/.pi/mcp.json instead of <TEA_HOME>/mcp.json",
   "  --url <url>                   Streamable HTTP server URL",
+  "  --from-registry <alias/name>  Install server from a configured registry (or --registry <src> <name>)",
   "  --header <KEY=VALUE>          HTTP header (repeatable)",
   "  --bearer-token-env-var <VAR>  Set Authorization: Bearer ${VAR}",
   "  --env <KEY=VALUE>             Environment variable for stdio server (repeatable)",
   "  --cwd <dir>                   Working directory for stdio server",
   "  --exposure <mode>             codemode (default), deferred, direct, or hidden",
-  "  --profile <name>              OAuth profile name in Keychain (default: default)",
+  "  --profile <name>              Auth profile name in Keychain (default: default)",
   "  --description <text>          Short server summary shown to the model",
   "  --insecure                    Allow self-signed TLS certs for this server",
 ].join("\n");
 
-async function runAdd(args: readonly string[], teaHome: string, cwd: string): Promise<number> {
+async function runAdd(
+  args: readonly string[],
+  teaHome: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  if (isRegistryAddArgs(args)) {
+    return await runAddFromRegistry(args, teaHome, cwd, env, TEA_MCP_HELP);
+  }
   const parsed = parseAddArgs(args, TEA_MCP_HELP);
   if (typeof parsed === "number") return parsed;
   const targetPath = parsed.local ? resolveProjectMcpConfigPath(cwd) : resolveGlobalMcpConfigPath(teaHome);
@@ -227,6 +271,7 @@ function hasCliFlag(args: readonly string[], flag: string): boolean {
 function buildLoginCliArgs(
   serverUrl: string,
   entry: NativeMcpServerEntry | undefined,
+  registry: TeaMcpRegistryRecord | undefined,
   passthrough: readonly string[],
 ): string[] {
   const loginArgs = ["auth", "login", serverUrl];
@@ -243,6 +288,13 @@ function buildLoginCliArgs(
       if (val && !hasCliFlag(passthrough, flag)) loginArgs.push(flag, val);
     }
     if (cfg.insecure && !hasCliFlag(passthrough, "--insecure")) loginArgs.push("--insecure");
+  } else if (registry) {
+    if (registry.profile && !hasCliFlag(passthrough, "--profile")) {
+      loginArgs.push("--profile", registry.profile);
+    }
+    if (registry.insecure && !hasCliFlag(passthrough, "--insecure")) {
+      loginArgs.push("--insecure");
+    }
   }
   loginArgs.push(...passthrough);
   return loginArgs;
@@ -251,17 +303,28 @@ function buildLoginCliArgs(
 function parseLoginTarget(args: readonly string[]): {
   readonly target?: string;
   readonly local: boolean;
+  readonly origin: boolean;
   readonly passthrough: string[];
 } {
   let target: string | undefined;
   let local = false;
+  let origin = false;
   const passthrough: string[] = [];
-  for (const arg of args) {
-    if (arg === "-l" || arg === "--local") { local = true; continue; }
-    if (!arg.startsWith("-") && !target) { target = arg; continue; }
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (!afterDoubleDash && arg === "--") { afterDoubleDash = true; continue; }
+    if (!afterDoubleDash && (arg === "-l" || arg === "--local")) { local = true; continue; }
+    if (!afterDoubleDash && arg === "--origin") { origin = true; continue; }
+    if (!afterDoubleDash && LOGIN_VALUE_FLAGS.has(arg)) {
+      passthrough.push(arg);
+      if (i + 1 < args.length) passthrough.push(args[++i]!);
+      continue;
+    }
+    if ((afterDoubleDash || !arg.startsWith("-")) && !target) { target = arg; continue; }
     passthrough.push(arg);
   }
-  return { target, local, passthrough };
+  return { target, local, origin, passthrough };
 }
 
 function resolveLoginExtraEnv(
@@ -289,9 +352,9 @@ async function runLogin(
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<number> {
-  const { target, local, passthrough } = parseLoginTarget(args);
+  const { target, local, origin, passthrough } = parseLoginTarget(args);
   if (!target) {
-    process.stderr.write("[tea mcp] Usage: tea mcp login <server|url> [-l] [oauth-options]\n");
+    process.stderr.write("[tea mcp] Usage: tea mcp login <server|registry|url> [-l] [--origin] [auth-options]\n");
     return 1;
   }
   const found = findConfiguredEntry(teaHome, cwd, target, local);
@@ -301,18 +364,19 @@ async function runLogin(
   }
   const entry = found.entry;
   if (entry && !("url" in entry.config)) {
-    process.stderr.write(`[tea mcp] Server "${entry.name}" is a stdio server and does not use OAuth.\n`);
+    process.stderr.write(`[tea mcp] Server "${entry.name}" is a stdio server and does not use HTTP auth.\n`);
     return 1;
   }
+  const registry = !entry && !local ? await findConfiguredRegistry(teaHome, target, env) : undefined;
   const secretEnv = resolveLoginExtraEnv(entry, env);
   if (!secretEnv.ok) {
     process.stderr.write(`[tea mcp] ${secretEnv.error}\n`);
     return 1;
   }
-  const serverUrl = entry && "url" in entry.config ? entry.config.url : target;
+  const serverUrl = resolveLoginServerUrl({ target, origin, entry, registry, passthrough });
   const code = await runInheritedTeaMcp(
     teaHome,
-    buildLoginCliArgs(serverUrl, entry, passthrough),
+    buildLoginCliArgs(serverUrl, entry, registry, passthrough),
     cwd,
     env,
     secretEnv.extraEnv,
@@ -333,18 +397,33 @@ async function runLogin(
 function parseLogoutArgs(args: readonly string[]): {
   readonly target?: string;
   readonly local: boolean;
+  readonly origin: boolean;
   readonly profile?: string;
+  readonly error?: string;
 } {
   let target: string | undefined;
   let local = false;
+  let origin = false;
   let profile: string | undefined;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
     if (arg === "-l" || arg === "--local") { local = true; continue; }
-    if (arg === "--profile") { profile = args[++i]; continue; }
+    if (arg === "--origin") { origin = true; continue; }
+    if (arg === "--profile") {
+      const next = args[++i];
+      if (!next || next.startsWith("-")) return { local, origin, error: "--profile requires a non-empty value." };
+      profile = next;
+      continue;
+    }
+    if (arg.startsWith("--profile=")) {
+      const val = arg.slice("--profile=".length).trim();
+      if (!val) return { local, origin, error: "--profile requires a non-empty value." };
+      profile = val;
+      continue;
+    }
     if (!arg.startsWith("-") && !target) target = arg;
   }
-  return { target, local, profile };
+  return { target, local, origin, profile };
 }
 
 async function runLogout(
@@ -353,36 +432,80 @@ async function runLogout(
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<number> {
-  const { target, local, profile } = parseLogoutArgs(args);
+  const { target, local, origin, profile, error } = parseLogoutArgs(args);
+  if (error) {
+    process.stderr.write(`[tea mcp] ${error}\n`);
+    return 1;
+  }
   if (!target) {
-    process.stderr.write("[tea mcp] Usage: tea mcp logout <server|url> [-l] [--profile <name>]\n");
+    process.stderr.write("[tea mcp] Usage: tea mcp logout <server|registry|url> [-l] [--origin] [--profile <name>]\n");
     return 1;
   }
   const found = findConfiguredEntry(teaHome, cwd, target, local);
   if (!found.ok) {
-    process.stderr.write(`[tea mcp] ${found.error}\n`);
+    process.stderr.write(`[tea mcp] ${sanitizeTerminalInlineText(found.error)}\n`);
     return 1;
   }
   const entry = found.entry;
   if (entry && !("url" in entry.config)) {
-    process.stderr.write(`[tea mcp] Server "${entry.name}" is a stdio server and does not use OAuth.\n`);
+    process.stderr.write(`[tea mcp] Server "${sanitizeTerminalInlineText(entry.name)}" is a stdio server and does not use HTTP auth.\n`);
     return 1;
   }
-  const httpCfg = entry && "url" in entry.config ? entry.config : undefined;
-  const serverUrl = httpCfg ? httpCfg.url : target;
-  const effectiveProfile = profile ?? httpCfg?.profile ?? "default";
-  const res = await logoutTeaMcpOAuth({ teaHome, serverUrl, profile: effectiveProfile, env });
+  if (!entry && !local) {
+    const registry = await findConfiguredRegistry(teaHome, target, env);
+    if (registry) {
+      return await runRegistryLogout(registry, profile ?? registry.profile ?? "default", origin, teaHome, cwd, env);
+    }
+  }
+  return await executeServerLogout({ target, entry, origin, profile, teaHome, cwd, env });
+}
+
+async function executeServerLogout(params: {
+  readonly target: string;
+  readonly entry: NativeMcpServerEntry | undefined;
+  readonly origin: boolean;
+  readonly profile: string | undefined;
+  readonly teaHome: string;
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+}): Promise<number> {
+  const { target, entry, origin, profile, teaHome, cwd, env } = params;
+  const meta = resolveLogoutTargetMeta(target, entry, origin, profile);
+  const res = await logoutTeaMcpOAuth({ teaHome, serverUrl: meta.serverUrl, profile: meta.effectiveProfile, env });
   if (!res.ok) {
-    process.stderr.write(`[tea mcp] Logout failed: ${res.message ?? "unknown error"}\n`);
+    const safeErr = sanitizeTerminalInlineText(redactHighConfidenceSecrets(res.message ?? "unknown error").text);
+    process.stderr.write(`[tea mcp] Logout failed: ${safeErr}\n`);
     return 1;
   }
-  if (entry) {
-    await closeTeaMcpSession({ teaHome, sessionName: resolveBridgeSessionName(entry, cwd), env });
+  if (!res.removed && !meta.isOriginLogout) {
+    const sharedNotice = await findSharedOriginBearerWarning({
+      target,
+      rawUrl: meta.rawUrl,
+      effectiveProfile: meta.effectiveProfile,
+      teaHome,
+      env,
+    });
+    if (sharedNotice) {
+      process.stdout.write(sharedNotice);
+      return 0;
+    }
   }
+  const closedCount = await closeLoggedOutBridges({
+    isOriginLogout: meta.isOriginLogout,
+    originRoot: meta.originRoot,
+    entry,
+    effectiveProfile: meta.effectiveProfile,
+    teaHome,
+    cwd,
+    env,
+  });
+  const safeTarget = sanitizeTerminalInlineText(target);
+  const safeProfile = sanitizeTerminalInlineText(meta.effectiveProfile);
+  const bridgeNote = closedCount > 1 ? ` and closed ${closedCount} shared bridges` : " and closed shared bridge";
   process.stdout.write(
     res.removed
-      ? `Logged out "${target}" (profile "${effectiveProfile}") and closed shared bridge.\n`
-      : `No stored Keychain profile "${effectiveProfile}" for "${target}".\n`,
+      ? `Logged out "${safeTarget}" (profile "${safeProfile}")${bridgeNote}.\n`
+      : `No stored Keychain profile "${safeProfile}" for "${safeTarget}".\n`,
   );
   return 0;
 }
@@ -401,7 +524,7 @@ export async function runTeaMcpCommand(
     process.stdout.write(`${TEA_MCP_HELP}\n`);
     return 0;
   }
-  if (sub === "add") return await runAdd(args.slice(1), teaHome, cwd);
+  if (sub === "add") return await runAdd(args.slice(1), teaHome, cwd, env);
   if (sub === "remove" || sub === "rm") return await runRemove(args.slice(1), teaHome, cwd, env);
   if (sub === "list" || sub === "ls") return await runList(args.slice(1), teaHome, cwd, env);
   if (sub === "login") return await runLogin(args.slice(1), teaHome, cwd, env);

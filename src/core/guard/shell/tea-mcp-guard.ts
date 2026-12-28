@@ -29,6 +29,7 @@ const READONLY_TWO_LEVEL_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string
   resource: new Set(["list", "ls", "templates", "read", "complete"]),
   prompt: new Set(["list", "ls", "get", "complete"]),
   auth: new Set(["list", "ls", "status"]),
+  registry: new Set(["list", "ls", "search", "show"]),
   config: new Set(["list", "show", "path", "validate"]),
 };
 

@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
+import { listTeaMcpRegistries } from "../../../core/config/mcp/registry-cli.js";
 import { launchedTeaMcp, shouldUseTeaMcp } from "../../../core/config/mcp/session-key.js";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { redactHighConfidenceSecrets } from "../../../core/guard/secret-redact.js";
@@ -16,7 +17,7 @@ const RESOURCE_TOOL_NAMES = new Set([
   "read_mcp_resource",
 ]);
 
-const MCP_SUBCOMMANDS = ["status", "reconnect", "login", "logout", "logs"];
+const MCP_SUBCOMMANDS = ["status", "reconnect", "login", "logout", "logs", "catalog"];
 
 function comparableName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -46,15 +47,29 @@ async function handleMcpTargetAction(
   }
   const safeTarget = sanitizeTerminalInlineText(target);
   if (sub === "logout") {
-    const err = await manager.signOut(target);
+    const res = await manager.signOut(target);
+    if (res.sharedOrigin) {
+      const safeOrigin = sanitizeTerminalInlineText(res.sharedOrigin.origin);
+      ctx.ui.notify(
+        `"${safeTarget}" uses a shared origin bearer token (${safeOrigin}). Open /mcp to confirm shared-origin sign-out or run 'tea mcp logout ${safeOrigin}'.`,
+        "warning",
+      );
+      return;
+    }
     ctx.ui.notify(
-      err ? `Sign-out failed: ${safeNotifyError(err)}` : `Signed out "${safeTarget}" and closed shared bridge.`,
-      err ? "error" : "info",
+      res.ok
+        ? `Signed out "${safeTarget}" and closed shared bridge.`
+        : `Sign-out failed: ${safeNotifyError(res.message ?? "unknown error")}`,
+      res.ok ? "info" : "error",
     );
     return;
   }
+  if (!manager.findServer(target)) {
+    ctx.ui.notify(`MCP server "${safeTarget}" not found.`, "warning");
+    return;
+  }
   if (isInteractiveTuiMode(ctx)) {
-    const mode = sub === "login" ? "oauth" : "logs";
+    const mode = sub === "login" ? "auth" : "logs";
     await openTeaMcpPanel(manager, ctx, { teaHome, initialMode: mode, initialServer: target, registerCloser });
     return;
   }
@@ -94,11 +109,31 @@ async function handleMcpSlashCommand(
     ctx.ui.notify(formatMcpPlainStatus(manager, teaHome), "info");
     return;
   }
+  if (sub === "catalog") {
+    if (isInteractiveTuiMode(ctx)) {
+      await openTeaMcpPanel(manager, ctx, { teaHome, initialMode: "catalog", initialRegistry: target, registerCloser });
+      return;
+    }
+    const listed = await listTeaMcpRegistries({ teaHome, env: manager.getEnv(), signal: ctx.signal });
+    if (!listed.ok) {
+      ctx.ui.notify(`Registry catalog unavailable: ${safeNotifyError(listed.message)}`, "error");
+      return;
+    }
+    if (listed.registries.length === 0) {
+      ctx.ui.notify("No MCP registries configured. Run 'tea mcp registry add obot <url>' to add one.", "info");
+      return;
+    }
+    const summary = listed.registries
+      .map((r) => `- ${sanitizeTerminalInlineText(r.name)} -> ${sanitizeTerminalInlineText(r.baseUrl)}`)
+      .join("\n");
+    ctx.ui.notify(`Configured MCP registries:\n${summary}\nUse 'tea mcp registry search' or 'tea mcp add --from-registry <alias>/<server>'.`, "info");
+    return;
+  }
   if (sub === "login" || sub === "logout" || sub === "logs") {
     await handleMcpTargetAction(sub, target, ctx, manager, teaHome, registerCloser);
     return;
   }
-  ctx.ui.notify("Usage: /mcp [status|reconnect [server]|login <server>|logout <server>|logs <server>]", "warning");
+  ctx.ui.notify("Usage: /mcp [status|catalog [registry]|reconnect [server]|login <server>|logout <server>|logs <server>]", "warning");
 }
 
 function getMcpCommandCompletions(prefix: string, manager: TeaMcpBridgeManager): Array<{ value: string; label: string }> {

@@ -13,7 +13,7 @@ Complete reference for `@futuretea/tea` configuration layers, keys, defaults, an
 | Pi synced settings | `<TEA_HOME>/settings.json` (synced on `tea` launch from Layer 2–3 `piSettings`) |
 | Custom models catalog | `<TEA_HOME>/models.json` (provider/model overrides; explicit `/v1/models` sync via `/model sync [provider]`) |
 | Auth credentials | `<TEA_HOME>/auth.json` (`0600`; manage via `tea auth` or `tea init --import-pi-auth`) |
-| MCP server config | `<TEA_HOME>/mcp.json` and trusted `<cwd>/.pi/mcp.json` (manage via `tea mcp add\|remove\|list\|login\|logout` or `/mcp`; OAuth stored in OS Keychain) |
+| MCP server config | `<TEA_HOME>/mcp.json` and trusted `<cwd>/.pi/mcp.json` (manage via `tea mcp add [--from-registry]\|remove\|list\|login [--grant bearer]\|logout\|registry` or `/mcp`; OAuth and same-origin Bearer credentials stored in OS Keychain) |
 | Project trust ledger | `<TEA_HOME>/trust.json` (manage via `tea trust list\|approve\|revoke`) |
 | Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_MEMORY_BIN`, `TEA_WORKFLOW_BIN`, `TEA_LENS_BIN`, `TEA_HTML_VIEW_CHROME_BIN`, `HERDR_BIN_PATH` |
 | MCP state directory | `TEA_MCP_HOME` (default `~/.tea` leaves unset to share standalone `tea-mcp` bridges & Keychain; custom `TEA_HOME` profiles scope to `<TEA_HOME>/mcp-state`) |
@@ -117,7 +117,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 - `goal`: bundled `@narumitw/pi-goal` (`/goal`, config at `<TEA_HOME>/pi-goal.json`).
 - `teaConfig`: bundled `tea-config` and `html-view` skills (lowest mount priority; shadowed by user skills of the same name).
 - `teaStack`: vendored `tea-stack` rules/skills + `code-reviewer` agent (defaults to `readonly-shell`).
-- `teaMcp`: unified `tea-mcp` integration—backs Tea's `/mcp` Pi extension (replacing Pi's built-in `mcp` extension while preserving `codemode` and `tool_search`), unified `tea mcp` CLI (`add`/`remove`/`list`/`login`/`logout` + `tea-mcp` passthrough) sharing `<TEA_HOME>/mcp.json`, OS Keychain OAuth credentials, and persistent detached bridges, plus the bundled `tea-mcp` CLI skill (defaulted to `manual` tier so it loads on `/skill:tea-mcp`, overridable via `mounts.skillTiers`). Set `teaMcp: false` to disable the unified bridge extension and fall back to Pi's built-in MCP client.
+- `teaMcp`: unified `tea-mcp` integration—backs Tea's `/mcp` Pi extension (replacing Pi's built-in `mcp` extension while preserving `codemode` and `tool_search`, with OAuth / masked Bearer login and lazy MCP Registry `v0.1` Catalog browsing), unified `tea mcp` CLI (`add [--from-registry]`/`remove`/`list`/`login [--grant bearer]`/`logout`/`registry` + `tea-mcp` passthrough) sharing `<TEA_HOME>/mcp.json`, OS Keychain credentials, and persistent detached bridges, plus the bundled `tea-mcp` CLI skill (defaulted to `manual` tier so it loads on `/skill:tea-mcp`, overridable via `mounts.skillTiers`). Set `teaMcp: false` to disable the unified bridge extension and fall back to Pi's built-in MCP client.
 - `teaGuard`: bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate.
 - `teaMemory`: bundled `tea-memory` CLI + `tea-memory` skill + `/memory` extension (stays silently in standby until initialized via `tea memory init` or `/memory add <fact>`).
 - `teaWorkflow`: bundled `tea-workflow` CLI + `tea-workflow` skill + `/wf` observer & `run.json`/`.run.lock` guard.
