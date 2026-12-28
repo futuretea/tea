@@ -18,8 +18,8 @@ importers:
         specifier: 0.12.1
         version: 0.12.1
       '@futuretea/tea-lens':
-        specifier: 0.2.1
-        version: 0.2.1
+        specifier: 0.2.2
+        version: 0.2.2
       '@futuretea/tea-mcp':
         specifier: 0.4.1
         version: 0.4.1
@@ -225,35 +225,35 @@ packages:
     engines: {node: '>=18'}
     hasBin: true
 
-  '@futuretea/tea-lens-darwin-arm64@0.2.1':
-    resolution: {integrity: sha512-PInYt/fT9SzFtETmoLdcZIB1iSiLrplZhG+MyxwuLEgFtBnBUw3J1urao7LNd3uKQ+n/Azn5O7MU8+Jqm08RhA==}
+  '@futuretea/tea-lens-darwin-arm64@0.2.2':
+    resolution: {integrity: sha512-srRHUn2yrm2Dd+URi3b9LvnSFJF6Mn3pKDdXfpLBM5z/vW74poowxn6vFGsxcqL2KqFrJSq5ABbG36dDSLAj3Q==}
     cpu: [arm64]
     os: [darwin]
 
-  '@futuretea/tea-lens-darwin-x64@0.2.1':
-    resolution: {integrity: sha512-ciLEJfpGPzLunlyEf5ad3BLQv4gsKBQj/FQs7gn9nJOv4gQpVjOXiIgtfI424DoGDloFUZmS0Pf8+r5VTs9Uqg==}
+  '@futuretea/tea-lens-darwin-x64@0.2.2':
+    resolution: {integrity: sha512-t/QFKiHUYQCap6E8GmajeCPlIUZlN4Tt4CP/fds/M+KkpQHMk3tDwf6pJEiwOO3QUuLw5HSMDCaKDgB+dFAncQ==}
     cpu: [x64]
     os: [darwin]
 
-  '@futuretea/tea-lens-linux-arm64-gnu@0.2.1':
-    resolution: {integrity: sha512-+vqSyR5nk5JbVdasWu0snxHQFkTE/xSAhWe37IKGr92sxkX5ht6/369W/y6dj6V12Bp+U5EwbTGpiUl8nEKttg==}
+  '@futuretea/tea-lens-linux-arm64-gnu@0.2.2':
+    resolution: {integrity: sha512-AFsjNtMpV5UoFIK9jcXYjCY4kgA2Jv8FZxsVS7pHKHff4+I30UcxlTszOulOK6+pXL70YXwR9CK0g83Ghv18RQ==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@futuretea/tea-lens-linux-x64-gnu@0.2.1':
-    resolution: {integrity: sha512-4xtW0eELGZQBh6wqc7sNFLtew2vmlqakkve8XvxaLraQ+bY4/9WNdoHpHeuZjVLRxWNW6li5AuQnlpEK2ABuRQ==}
+  '@futuretea/tea-lens-linux-x64-gnu@0.2.2':
+    resolution: {integrity: sha512-GvoxlW/2TCVaaqJez21VHcmVcjVyexU1amuvIzWEsY0HQJCkdQPIgpntM2j0HE0wg1CaG9IpkThwh2IG+b0olQ==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@futuretea/tea-lens-win32-x64-msvc@0.2.1':
-    resolution: {integrity: sha512-H87EIzm4+0Qv19yBN2d3hTqOF8jZhF2/oWeEus3cM4kP/O1S3530XwRaLnoIDq4xX1hru601a81szcb6PhJtqg==}
+  '@futuretea/tea-lens-win32-x64-msvc@0.2.2':
+    resolution: {integrity: sha512-WhbqdvchkjwjnN5RGjA0yL2olcCTVAgBGX/SIP7UVcFMaq7vcFEst+aB8p0x4JeII0SnbKAWnKQlOvDj7PVYHA==}
     cpu: [x64]
     os: [win32]
 
-  '@futuretea/tea-lens@0.2.1':
-    resolution: {integrity: sha512-+kTv/mdvUZ0AW00w45iMngsV9FEzE/2fl7aOCPKxVF5zRjqxJgDjUvit17tOSkzvHHM9h0CqOBlpJh/+SWU8lA==}
+  '@futuretea/tea-lens@0.2.2':
+    resolution: {integrity: sha512-Sl/HRdub8pL43i4n45kPUouaGPPcFfr76paYhBPsPhzzEEkXdLnRYSQaCYSafHaBK+2qt9bYrBts6zvCcW+ZBg==}
     engines: {node: '>=18'}
     hasBin: true
 
@@ -1673,28 +1673,28 @@ snapshots:
       '@futuretea/tea-guard-linux-x64-gnu': 0.12.1
       '@futuretea/tea-guard-win32-x64-msvc': 0.12.1
 
-  '@futuretea/tea-lens-darwin-arm64@0.2.1':
+  '@futuretea/tea-lens-darwin-arm64@0.2.2':
     optional: true
 
-  '@futuretea/tea-lens-darwin-x64@0.2.1':
+  '@futuretea/tea-lens-darwin-x64@0.2.2':
     optional: true
 
-  '@futuretea/tea-lens-linux-arm64-gnu@0.2.1':
+  '@futuretea/tea-lens-linux-arm64-gnu@0.2.2':
     optional: true
 
-  '@futuretea/tea-lens-linux-x64-gnu@0.2.1':
+  '@futuretea/tea-lens-linux-x64-gnu@0.2.2':
     optional: true
 
-  '@futuretea/tea-lens-win32-x64-msvc@0.2.1':
+  '@futuretea/tea-lens-win32-x64-msvc@0.2.2':
     optional: true
 
-  '@futuretea/tea-lens@0.2.1':
+  '@futuretea/tea-lens@0.2.2':
     optionalDependencies:
-      '@futuretea/tea-lens-darwin-arm64': 0.2.1
-      '@futuretea/tea-lens-darwin-x64': 0.2.1
-      '@futuretea/tea-lens-linux-arm64-gnu': 0.2.1
-      '@futuretea/tea-lens-linux-x64-gnu': 0.2.1
-      '@futuretea/tea-lens-win32-x64-msvc': 0.2.1
+      '@futuretea/tea-lens-darwin-arm64': 0.2.2
+      '@futuretea/tea-lens-darwin-x64': 0.2.2
+      '@futuretea/tea-lens-linux-arm64-gnu': 0.2.2
+      '@futuretea/tea-lens-linux-x64-gnu': 0.2.2
+      '@futuretea/tea-lens-win32-x64-msvc': 0.2.2
 
   '@futuretea/tea-mcp-darwin-arm64@0.4.1':
     optional: true

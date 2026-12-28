@@ -74,7 +74,7 @@
     "@earendil-works/pi-coding-agent": "1.9.1",
     "@earendil-works/pi-tui": "1.9.1",
     "@futuretea/tea-guard": "0.12.1",
-    "@futuretea/tea-lens": "0.2.1",
+    "@futuretea/tea-lens": "0.2.2",
     "@futuretea/tea-mcp": "0.4.1",
     "@futuretea/tea-memory": "0.2.3",
     "@futuretea/tea-workflow": "0.3.2",

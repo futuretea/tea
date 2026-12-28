@@ -109,6 +109,8 @@ function formatImpactOutput(env: LensResponseEnvelope<Record<string, unknown>>):
   pushImpactGroup(lines, "implementations", env.data.implementations);
   pushImpactGroup(lines, "callers", env.data.callers);
   pushImpactGroup(lines, "tests", env.data.tests);
+  pushImpactGroup(lines, "imports", env.data.imports);
+  pushImpactGroup(lines, "references", env.data.references);
   return {
     text: appendWarnings(lines, env.warnings),
     compactLabel: `impact ${symbol} → ${total} hits [${env.confidence} · ${env.elapsed_ms}ms]`,

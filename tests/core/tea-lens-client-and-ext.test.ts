@@ -178,6 +178,45 @@ describe("tea-lens env & workspace detection", () => {
       },
     });
     expect(wsCheckFormatted.text).not.toContain(pemBody);
+
+    const impactFormatted = formatLensToolResult("impact", {
+      schema_version: 1,
+      command: "impact",
+      workspace: "/repo",
+      confidence: "exact",
+      elapsed_ms: 12,
+      backend: "rust-analyzer",
+      data: {
+        symbol: "truncate_human",
+        total_hits: 4,
+        implementations: { total: 0, truncated: false, items: [] },
+        callers: {
+          total: 1,
+          truncated: false,
+          items: [{ file: "src/cmd.rs", line: 84, col: 24, preview: "println!(\"{}\", truncate_human(&text));" }],
+        },
+        tests: {
+          total: 1,
+          truncated: false,
+          items: [{ file: "src/output.rs", line: 152, col: 25, preview: "let t = truncate_human(\"abc\");" }],
+        },
+        imports: {
+          total: 1,
+          truncated: false,
+          items: [{ file: "src/cmd.rs", line: 9, col: 20, preview: "use crate::output::truncate_human;" }],
+        },
+        references: {
+          total: 1,
+          truncated: false,
+          items: [{ file: "src/cmd.rs", line: 90, col: 18, preview: "let f = truncate_human;" }],
+        },
+      },
+    });
+    expect(impactFormatted.text).toContain("callers (1):");
+    expect(impactFormatted.text).toContain("tests (1):");
+    expect(impactFormatted.text).toContain("imports (1):");
+    expect(impactFormatted.text).toContain("references (1):");
+    expect(impactFormatted.text).not.toContain("implementations (");
   });
 });
 
