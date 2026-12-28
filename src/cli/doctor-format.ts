@@ -40,6 +40,7 @@ export interface DoctorReport {
     teaGuard: { available: boolean; source?: string };
     teaMemory: { available: boolean; source?: string };
     teaWorkflow: { available: boolean; source?: string };
+    teaLens: { available: boolean; source?: string };
   };
   mcp: DoctorMcpReport;
   config: { sources: string[]; warnings: string[]; errors: string[] };
@@ -170,6 +171,21 @@ function formatMcpDoctorLine(mcp: DoctorMcpReport): string {
   return `- MCP (mcp.json): ${mcp.enabledCount} enabled (${parts.join(", ")})${disabledPart}`;
 }
 
+function formatBundledToolEntry(name: string, entry: { available: boolean; source?: string }): string {
+  return `${name}=${entry.available ? `ok [${entry.source}]` : "missing"}`;
+}
+
+function formatBundledToolsLine(tools: DoctorReport["bundledTools"]): string {
+  const parts = [
+    formatBundledToolEntry("tea-mcp", tools.teaMcp),
+    formatBundledToolEntry("tea-guard", tools.teaGuard),
+    formatBundledToolEntry("tea-memory", tools.teaMemory),
+    formatBundledToolEntry("tea-workflow", tools.teaWorkflow),
+    formatBundledToolEntry("tea-lens", tools.teaLens),
+  ];
+  return `- Bundled tools: ${parts.join(" | ")}`;
+}
+
 function formatDoctorHeaderLines(report: DoctorReport): string[] {
   const g = report.guardrails;
   const onOff = (flag: boolean) => (flag ? "on" : "off");
@@ -178,7 +194,7 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
     `tea doctor (${report.ok ? "OK" : "ISSUES DETECTED"})`,
     `- Node: ${sanitizeTerminalInlineText(report.node.version)} (${report.node.ok ? "ok" : "requires >=22.19.0"})`,
     `- Pi: ${sanitizeTerminalInlineText(report.pi.version ?? "unavailable")} [${report.pi.source}] (${report.pi.ok ? "ok" : "requires >=1.9.0"})`,
-    `- Bundled tools: tea-mcp=${report.bundledTools.teaMcp.available ? `ok [${report.bundledTools.teaMcp.source}]` : "missing"} | tea-guard=${report.bundledTools.teaGuard.available ? `ok [${report.bundledTools.teaGuard.source}]` : "missing"} | tea-memory=${report.bundledTools.teaMemory.available ? `ok [${report.bundledTools.teaMemory.source}]` : "missing"} | tea-workflow=${report.bundledTools.teaWorkflow.available ? `ok [${report.bundledTools.teaWorkflow.source}]` : "missing"}`,
+    formatBundledToolsLine(report.bundledTools),
     `- Profile (TEA_HOME): ${sanitizeTerminalInlineText(report.profile.teaHome)} | settings=${report.profile.settingsExists ? "yes" : "no"} | auth=${report.profile.authConfigured ? "configured" : "missing"}`,
     `- Config sources: ${safeSources.length > 0 ? safeSources.join(", ") : "defaults only"}`,
     formatMountsLine(report.mounts),

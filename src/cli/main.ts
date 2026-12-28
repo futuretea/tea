@@ -15,6 +15,7 @@ const TEA_MAIN_HELP = [
   "  tea guard [args...]                     Run bundled tea-guard architecture & entropy gate CLI",
   "  tea memory [args...]                    Run bundled tea-memory local semantic memory CLI",
   "  tea workflow [args...]                  Run bundled tea-workflow declarative control-plane CLI",
+  "  tea lens [args...]                      Run bundled tea-lens symbol-first code intelligence CLI",
   "  tea --version, -v                       Show Tea and Pi runtime versions",
   "  tea [pi-args...]                        Launch Pi with Tea extensions (Pi passthrough)",
   "",
@@ -24,6 +25,7 @@ const TEA_MAIN_HELP = [
   "  /btw [ask|new|tangent|inject|summarize|clear]  Guarded side chat (Ctrl+\\ to toggle)",
   "  /ref [query]                            Browse and reference past sessions",
   "  /memory [search|add|list|last|pause|resume|status|sleep|doctor]  Local cross-session semantic memory",
+  "  /lens [status|warm|reload|doctor|pause|resume]  Code intelligence daemon & post-edit delta diagnostics",
   "  /todo                                   Inspect and manage session task checklist",
   "  /novel [<path> | list]                  Read local .txt novels with chapter TOC & saved progress",
   "  /snake                                  Play Snake inside an inline TUI panel",
@@ -59,6 +61,8 @@ const TEA_MAIN_HELP = [
   "  TEA_MEMORY_BIN    Override bundled tea-memory executable path",
   "  TEA_MEMORY_HOME   Override tea-memory data directory (default ~/.tea-memory)",
   "  TEA_WORKFLOW_BIN  Override bundled tea-workflow executable path",
+  "  TEA_LENS_BIN      Override bundled tea-lens executable path",
+  "  TEA_LENS_HOME     Override tea-lens daemon state directory",
   "  TEA_HTML_VIEW_CHROME_BIN Override Chromium/Chrome executable path for /html and html_view",
   "  TEA_NO_AUTO_UPDATE Set to 1 to disable startup update check notifications",
   "",
@@ -108,6 +112,14 @@ const TEA_SUBCOMMAND_HANDLERS = new Map<string, SubcommandHandler>([
   ["guard", async (args, cwd, env) => (await import("./bundled-tool.js")).runBundledToolCommand("tea-guard", args, cwd, env)],
   ["memory", async (args, cwd, env) => (await import("./bundled-tool.js")).runBundledToolCommand("tea-memory", args, cwd, env)],
   ["workflow", async (args, cwd, env) => (await import("./bundled-tool.js")).runBundledToolCommand("tea-workflow", args, cwd, env)],
+  ["lens", async (args, cwd, env) => {
+    const [{ resolveTeaHome }, { resolveTeaLensChildEnv }, { runBundledToolCommand }] = await Promise.all([
+      import("../core/config/paths/tea-paths.js"),
+      import("../core/config/lens/env.js"),
+      import("./bundled-tool.js"),
+    ]);
+    return await runBundledToolCommand("tea-lens", args, cwd, resolveTeaLensChildEnv(resolveTeaHome(env), env));
+  }],
 ]);
 
 export async function runCli(

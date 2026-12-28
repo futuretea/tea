@@ -15,8 +15,9 @@ Complete reference for `@futuretea/tea` configuration layers, keys, defaults, an
 | Auth credentials | `<TEA_HOME>/auth.json` (`0600`; manage via `tea auth` or `tea init --import-pi-auth`) |
 | MCP server config | `<TEA_HOME>/mcp.json` and trusted `<cwd>/.pi/mcp.json` (manage via `tea mcp add\|remove\|list\|login\|logout` or `/mcp`; OAuth stored in OS Keychain) |
 | Project trust ledger | `<TEA_HOME>/trust.json` (manage via `tea trust list\|approve\|revoke`) |
-| Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_MEMORY_BIN`, `TEA_WORKFLOW_BIN`, `TEA_HTML_VIEW_CHROME_BIN`, `HERDR_BIN_PATH` |
+| Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_MEMORY_BIN`, `TEA_WORKFLOW_BIN`, `TEA_LENS_BIN`, `TEA_HTML_VIEW_CHROME_BIN`, `HERDR_BIN_PATH` |
 | MCP state directory | `TEA_MCP_HOME` (default `~/.tea` leaves unset to share standalone `tea-mcp` bridges & Keychain; custom `TEA_HOME` profiles scope to `<TEA_HOME>/mcp-state`) |
+| Lens state directory | `TEA_LENS_HOME` (default `~/.tea` leaves unset to share warm `tea-lens` LSP daemon with standalone CLI; custom `TEA_HOME` profiles scope to `<TEA_HOME>/lens-state`) |
 | Memory data directory | `TEA_MEMORY_HOME` (default `~/.tea-memory`, shared across agents) |
 | Shell timeout overrides | `BASH_DEFAULT_TIMEOUT_MS` (default `120000` / 120s), `BASH_MAX_TIMEOUT_MS` (default `600000` / 600s) |
 | Offline & registry overrides | `PI_OFFLINE` (skip `/model` catalog network refreshes), `npm_config_registry` (HTTPS registry override for `tea update` / `/autoupdate`) |
@@ -105,7 +106,8 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
     "teaMcp": true,
     "teaGuard": true,
     "teaMemory": true,
-    "teaWorkflow": true
+    "teaWorkflow": true,
+    "teaLens": true
   }
 }
 ```
@@ -118,6 +120,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 - `teaGuard`: bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate.
 - `teaMemory`: bundled `tea-memory` CLI + `tea-memory` skill + `/memory` extension (stays silently in standby until initialized via `tea memory init` or `/memory add <fact>`).
 - `teaWorkflow`: bundled `tea-workflow` CLI + `tea-workflow` skill + `/wf` observer & `run.json`/`.run.lock` guard.
+- `teaLens`: bundled `tea-lens` CLI + `tea-lens` skill (`manual` tier by default, overridable via `mounts.skillTiers`) + native `lens` tool (statically activated at `session_start` only in Go/TS/JS/Rust workspaces when binary is available), silent post-`edit`/`write` delta diagnostics, and `/lens` slash command.
 
 ### `promptSuggestion`
 

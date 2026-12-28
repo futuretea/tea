@@ -207,7 +207,7 @@ describe("bundled tea-memory extension self-check", () => {
     expect(
       withBundledToolsPath(
         { PATH: "/usr/bin", TEA_MEMORY_BIN: fakeBin },
-        { teaMcp: false, teaGuard: false, teaMemory: true, teaWorkflow: false },
+        { teaMcp: false, teaGuard: false, teaMemory: true, teaWorkflow: false, teaLens: false },
       ).PATH,
     ).toBe("/usr/bin");
     const validDoc = buildDoctorReport(repo, { ...env, TEA_MEMORY_BIN: fakeBin });

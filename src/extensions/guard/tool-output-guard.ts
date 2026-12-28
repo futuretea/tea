@@ -107,12 +107,21 @@ function redactContentBlocks(
 }
 
 function recordStaleLedgerIfApplicable(
-  event: { toolName: string; input?: unknown; isError?: boolean },
+  event: { toolName: string; input?: unknown; isError?: boolean; details?: unknown },
   guardrails: GuardrailsConfig,
   ctx: ExtensionContext,
   state: OptionalGuardsState,
 ): void {
   if ((guardrails.staleWriteCheck ?? "off") === "off" || event.isError) return;
+  if (event.toolName === "lens") {
+    const mutatedFiles = (event.details as { mutatedFiles?: unknown } | undefined)?.mutatedFiles;
+    if (Array.isArray(mutatedFiles)) {
+      for (const file of mutatedFiles) {
+        if (typeof file === "string" && file.trim()) state.readLedger.recordRead(file, ctx.cwd);
+      }
+    }
+    return;
+  }
   if (event.toolName !== "read" && event.toolName !== "write" && event.toolName !== "edit") return;
   const path = readPathFromInput(event.input);
   if (path) state.readLedger.recordRead(path, ctx.cwd);
@@ -222,6 +231,7 @@ export function applyOptionalPostToolGuards(
     toolName: string;
     input?: unknown;
     isError?: boolean;
+    details?: unknown;
     content?: ReadonlyArray<TextPartLike>;
     structuredContent?: unknown;
     parentToolCallId?: string;

@@ -6,7 +6,7 @@ import type { BundledExtensionsConfig } from "../config-schema.js";
 
 const requireFromHere = createRequire(import.meta.url);
 
-export type BundledToolName = "tea-mcp" | "tea-guard" | "tea-memory" | "tea-workflow";
+export type BundledToolName = "tea-mcp" | "tea-guard" | "tea-memory" | "tea-workflow" | "tea-lens";
 
 export interface ResolvedBundledTool {
   readonly tool: BundledToolName;
@@ -19,7 +19,7 @@ export interface ResolvedBundledTool {
 interface BundledToolSpec {
   readonly pkgName: string;
   readonly envVar: string;
-  readonly configKey: keyof Pick<BundledExtensionsConfig, "teaMcp" | "teaGuard" | "teaMemory" | "teaWorkflow">;
+  readonly configKey: keyof Pick<BundledExtensionsConfig, "teaMcp" | "teaGuard" | "teaMemory" | "teaWorkflow" | "teaLens">;
   readonly platforms: Record<string, { pkg: string; bin: string }>;
 }
 
@@ -49,9 +49,10 @@ const TOOL_SPECS: Record<BundledToolName, BundledToolSpec> = {
   "tea-guard": buildToolSpec("tea-guard", "TEA_GUARD_BIN", "teaGuard"),
   "tea-memory": { pkgName: "@futuretea/tea-memory", envVar: "TEA_MEMORY_BIN", configKey: "teaMemory", platforms: {} },
   "tea-workflow": buildToolSpec("tea-workflow", "TEA_WORKFLOW_BIN", "teaWorkflow"),
+  "tea-lens": buildToolSpec("tea-lens", "TEA_LENS_BIN", "teaLens"),
 };
 
-const BUNDLED_TOOL_ORDER: readonly BundledToolName[] = ["tea-mcp", "tea-guard", "tea-memory", "tea-workflow"];
+const BUNDLED_TOOL_ORDER: readonly BundledToolName[] = ["tea-mcp", "tea-guard", "tea-memory", "tea-workflow", "tea-lens"];
 
 export function getBundledToolEnvVar(tool: BundledToolName): string {
   return TOOL_SPECS[tool].envVar;
@@ -142,7 +143,7 @@ function findPathEnvKey(env: NodeJS.ProcessEnv): string {
  */
 export function withBundledToolsPath(
   env: NodeJS.ProcessEnv,
-  bundled: Partial<BundledExtensionsConfig> = { teaMcp: true, teaGuard: true, teaMemory: true, teaWorkflow: true },
+  bundled: Partial<BundledExtensionsConfig> = { teaMcp: true, teaGuard: true, teaMemory: true, teaWorkflow: true, teaLens: true },
 ): NodeJS.ProcessEnv {
   const candidateDirs: string[] = [];
   for (const tool of BUNDLED_TOOL_ORDER) {

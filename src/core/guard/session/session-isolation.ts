@@ -18,6 +18,7 @@ export const SUBAGENT_ALWAYS_EXCLUDED_TOOLS = [
   "advisor",
   "todo_write",
   "read_referenced_session",
+  "lens",
 ] as const;
 
 export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
@@ -37,6 +38,7 @@ export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
   "advisor",
   "todo_write",
   "read_referenced_session",
+  "lens",
 ] as const;
 
 export function createSubagentIsolationSettings(): SettingsManager {

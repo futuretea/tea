@@ -45,12 +45,13 @@ export function resolveTeaMcpChildEnv(
   teaHome: string,
   env: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  // Only append tea-mcp to PATH without re-enabling opt-out bundled tools (teaGuard/teaMemory/teaWorkflow).
+  // Only append tea-mcp to PATH without re-enabling opt-out bundled tools (teaGuard/teaMemory/teaWorkflow/teaLens).
   const withPath = withBundledToolsPath(env, {
     teaMcp: true,
     teaGuard: false,
     teaMemory: false,
     teaWorkflow: false,
+    teaLens: false,
   });
   if (env.TEA_MCP_HOME?.trim()) return withPath;
   const effectiveHome = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();

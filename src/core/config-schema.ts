@@ -66,6 +66,7 @@ export interface BundledExtensionsConfig {
   teaGuard: boolean;
   teaMemory: boolean;
   teaWorkflow: boolean;
+  teaLens: boolean;
 }
 
 export interface PromptSuggestionConfig {

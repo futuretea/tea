@@ -1,5 +1,6 @@
 import { isAbsolute, relative, resolve } from "node:path";
 import { canonicalizePathBestEffort } from "../protected-paths.js";
+import { isMutatingLensToolCall } from "./shell/tea-lens-guard.js";
 import {
   type McpReadonlyPromptMeta,
   type ToolGuardAnnotations,
@@ -142,6 +143,13 @@ export function evaluatePlanModeGuard(
 
   if (call.toolName === "write" || call.toolName === "edit") {
     return evaluatePlanFileWrite(call, planMode);
+  }
+  if (isMutatingLensToolCall(call.toolName, call.input)) {
+    return {
+      action: "block",
+      ruleId: "guard-plan-readonly",
+      reason: '[guard-plan-readonly] Blocked mutating "lens" rename (--apply) while Plan mode is active. Use dry-run preview (apply=false) instead.',
+    };
   }
   if (call.toolName === "bash" || call.toolName === "powershell") {
     const command = typeof call.input.command === "string" ? call.input.command : "";

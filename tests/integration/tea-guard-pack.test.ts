@@ -49,6 +49,7 @@ describe("bundled tea-guard skill", () => {
     writeFiles(join(root, "tea-mcp"), ["LICENSE"]);
     writeFiles(join(root, "tea-memory"), ["LICENSE"]);
     writeFiles(join(root, "tea-workflow"), ["LICENSE"]);
+    writeFiles(join(root, "tea-lens"), ["LICENSE"]);
     writeFiles(guard, [...files, ...extras]);
     const sync = (...args: string[]) =>
       spawnSync(process.execPath, ["scripts/sync-bundled-packs.mjs", ...args], { cwd: tea, encoding: "utf8" });

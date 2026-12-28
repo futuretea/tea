@@ -17,6 +17,9 @@ importers:
       '@futuretea/tea-guard':
         specifier: 0.12.1
         version: 0.12.1
+      '@futuretea/tea-lens':
+        specifier: 0.1.0
+        version: 0.1.0
       '@futuretea/tea-mcp':
         specifier: 0.4.1
         version: 0.4.1
@@ -219,6 +222,38 @@ packages:
 
   '@futuretea/tea-guard@0.12.1':
     resolution: {integrity: sha512-5gaQEibSj4h0EeeOIGwJ3TjRd/JoMRnDcdTJywYUfWb1Fue+HN6vz4XHz/ptevorLAdRmtmThSAsC8pBCbAfow==}
+    engines: {node: '>=18'}
+    hasBin: true
+
+  '@futuretea/tea-lens-darwin-arm64@0.1.0':
+    resolution: {integrity: sha512-oZ7UIWqh55V2nm9atfkrxHD/pnv5XPfRQ2mHDAovmFEs+HgPrcuyGZE6VuSstoXPpoLttiL4uNWeFlGkCysrRQ==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@futuretea/tea-lens-darwin-x64@0.1.0':
+    resolution: {integrity: sha512-WBR447uMQBviNWn+NnBjs55tXOeXFJGES7UzQPcFXb/qW9E+geGNk3R/VAwoWdVpr2yyyhWpec7s0u7f7mntsg==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@futuretea/tea-lens-linux-arm64-gnu@0.1.0':
+    resolution: {integrity: sha512-OYyi+LDWzzlZppEHJMIU/qbyxAwH6GnX/zy0HJ7np5jB+101NMYDSOVa+fhdKCEyS5hv+Y0J8dqqMvGHjXydQg==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@futuretea/tea-lens-linux-x64-gnu@0.1.0':
+    resolution: {integrity: sha512-halLRBk5FBj6zPW6ybU75hf1w0m3N/wI2mBiKYDqqbQnsK8iJj9kl/RixywTp2276FQSkyPAl7XXathlCJNu6A==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@futuretea/tea-lens-win32-x64-msvc@0.1.0':
+    resolution: {integrity: sha512-lSqYH2zsgGiZOOcq7KcHRyzXC9wgkMeTLkUsMYEHyfs1rcIurRSq/wvfXmN9DEM3Qk09HR5G5/C2CzzKof6JMQ==}
+    cpu: [x64]
+    os: [win32]
+
+  '@futuretea/tea-lens@0.1.0':
+    resolution: {integrity: sha512-etQ2xx1wBQBzQS+rHtU12zJGAkHyBkn7qQrsaqR4s8GEgvCOcOsfxs4DGXrfBNJH4X8Ug32SMEJFAyQI/JfWeQ==}
     engines: {node: '>=18'}
     hasBin: true
 
@@ -1637,6 +1672,29 @@ snapshots:
       '@futuretea/tea-guard-linux-arm64-gnu': 0.12.1
       '@futuretea/tea-guard-linux-x64-gnu': 0.12.1
       '@futuretea/tea-guard-win32-x64-msvc': 0.12.1
+
+  '@futuretea/tea-lens-darwin-arm64@0.1.0':
+    optional: true
+
+  '@futuretea/tea-lens-darwin-x64@0.1.0':
+    optional: true
+
+  '@futuretea/tea-lens-linux-arm64-gnu@0.1.0':
+    optional: true
+
+  '@futuretea/tea-lens-linux-x64-gnu@0.1.0':
+    optional: true
+
+  '@futuretea/tea-lens-win32-x64-msvc@0.1.0':
+    optional: true
+
+  '@futuretea/tea-lens@0.1.0':
+    optionalDependencies:
+      '@futuretea/tea-lens-darwin-arm64': 0.1.0
+      '@futuretea/tea-lens-darwin-x64': 0.1.0
+      '@futuretea/tea-lens-linux-arm64-gnu': 0.1.0
+      '@futuretea/tea-lens-linux-x64-gnu': 0.1.0
+      '@futuretea/tea-lens-win32-x64-msvc': 0.1.0
 
   '@futuretea/tea-mcp-darwin-arm64@0.4.1':
     optional: true

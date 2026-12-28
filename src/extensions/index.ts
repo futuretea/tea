@@ -25,6 +25,7 @@ import { registerRouterExtension } from "./router/index.js";
 import { registerInteractionBridgeExtension } from "./session/interaction-bridge.js";
 import { registerAnnouncedNextStepExtension } from "./session/announced-next-step-ext.js";
 import { registerCompactionCacheExtension } from "./session/compaction-cache-ext.js";
+import { registerTeaLensExtension } from "./session/lens/index.js";
 import { registerTeaMcpExtension } from "./session/mcp/index.js";
 import { registerSessionRefExtension } from "./session/session-ref-ext.js";
 import { registerAutoUpdateExtension } from "./session/auto-update-ext.js";
@@ -58,6 +59,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerTodoExtension(pi, env);
   registerSessionRefExtension(pi, env);
   registerMemoryExtension(pi, env);
+  registerTeaLensExtension(pi, env);
   const foregroundSubagents = new ForegroundSubagentTracker();
   registerWorkflowObserverExtension(pi, env, foregroundSubagents);
   const subagentHandle = registerSubagentExtension(pi, env, foregroundSubagents, markWorkspaceMutated);

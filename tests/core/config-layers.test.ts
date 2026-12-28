@@ -84,7 +84,10 @@ describe("config-layers", () => {
     expect(effective.teaHome).toBe(teaHome);
     expect(effective.mounts.rules).toEqual(["/trusted/rule.md"]);
     expect(effective.mounts.skills).toEqual(["/trusted/skills"]);
-    expect(effective.mounts.skillTiers).toEqual([{ match: { nameGlob: "tea-mcp" }, tier: "manual" }]);
+    expect(effective.mounts.skillTiers).toEqual([
+      { match: { nameGlob: "tea-mcp" }, tier: "manual" },
+      { match: { nameGlob: "tea-lens" }, tier: "manual" },
+    ]);
     expect(effective.guardrails.gitWriteAuth).toBe(true);
     expect(effective.guardrails.secretDrop).toBe(true);
     expect(warnings.some((w) => w.includes("mounts"))).toBe(true);

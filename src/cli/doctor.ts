@@ -10,6 +10,7 @@ import {
   resolveBundledToolCommandOverride,
   withBundledToolsPath,
 } from "../core/config/bundled-tools.js";
+import { resolveTeaLensExecutable } from "../core/config/lens/env.js";
 import {
   type AdvisorConfig,
   collectAdvisorDoctorTargets,
@@ -333,11 +334,22 @@ function probeBundledTools(cwd: string, env: NodeJS.ProcessEnv): DoctorReport["b
     const available = resolved.source === "bundled-native" ? true : probeBinaryOnPath(resolved.command, cwd, env);
     return { available, source: resolved.source };
   };
+  const lensResolved = resolveTeaLensExecutable(env);
+  const teaLens = lensResolved
+    ? {
+        available:
+          lensResolved.source === "bundled-native" || lensResolved.source === "path"
+            ? true
+            : probeBinaryOnPath(lensResolved.command, cwd, env),
+        source: lensResolved.source,
+      }
+    : { available: false };
   return {
     teaMcp: probe("tea-mcp"),
     teaGuard: probe("tea-guard"),
     teaMemory: probe("tea-memory"),
     teaWorkflow: probe("tea-workflow"),
+    teaLens,
   };
 }
 

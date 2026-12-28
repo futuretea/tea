@@ -113,6 +113,12 @@ function resolveResultTimelineLabel(toolName: string, res: CodeBlockResultLike, 
     }
     delete ctx.state.__teaCodemodeLabel;
   }
+  if (toolName === "lens") {
+    const compactLabel = (res.details as { compactLabel?: unknown } | undefined)?.compactLabel;
+    if (typeof compactLabel === "string" && compactLabel.trim()) {
+      return compactLabel.trim();
+    }
+  }
   return ctx.args ? extractToolTargetLabel(toolName, ctx.args) : undefined;
 }
 

@@ -281,6 +281,12 @@ async function executeCodeRestore(params: {
     env: params.env,
   });
   params.pi.appendEntry(REWIND_UNDO_ENTRY_TYPE, restored.preRewindSnapshot);
+  if ((restored.changedFiles > 0 || restored.removedFiles > 0) && typeof params.pi.events?.emit === "function") {
+    params.pi.events.emit("tea:workspace-rewound", {
+      cwd: params.ctx.cwd,
+      repoRoot: params.repoRoot,
+    });
+  }
   const summary =
     restored.changedFiles === 0 && restored.removedFiles === 0
       ? "Workspace already matched the selected checkpoint."

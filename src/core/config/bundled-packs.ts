@@ -6,7 +6,7 @@ import { markImplicitCapability } from "./subagent-config.js";
 
 export const BUNDLED_TEA_STACK_AGENT = "code-reviewer";
 export const USER_AGENTS_SKILLS_EXCLUDE_PATTERN = "!**/.agents/skills/**";
-export type BundledPackName = "tea-config" | "tea-stack" | "tea-mcp" | "tea-guard" | "tea-memory" | "tea-workflow";
+export type BundledPackName = "tea-config" | "tea-stack" | "tea-mcp" | "tea-guard" | "tea-memory" | "tea-workflow" | "tea-lens";
 
 const ALL_BUNDLED_PACK_NAMES: readonly BundledPackName[] = [
   "tea-config",
@@ -15,6 +15,7 @@ const ALL_BUNDLED_PACK_NAMES: readonly BundledPackName[] = [
   "tea-guard",
   "tea-memory",
   "tea-workflow",
+  "tea-lens",
 ];
 
 function canonicalPathSafe(p: string): string {
@@ -105,6 +106,7 @@ export function mergeBundledExtensions(
   if (typeof rec.teaGuard === "boolean") target.teaGuard = rec.teaGuard;
   if (typeof rec.teaMemory === "boolean") target.teaMemory = rec.teaMemory;
   if (typeof rec.teaWorkflow === "boolean") target.teaWorkflow = rec.teaWorkflow;
+  if (typeof rec.teaLens === "boolean") target.teaLens = rec.teaLens;
 }
 
 /**
@@ -162,4 +164,14 @@ export function applyBundledPacks(
     appendPackIfPresent(effective, "tea-workflow", warnings);
   }
   effective.guardrails.protectWorkflowState ??= effective.bundledExtensions.teaWorkflow;
+
+  if (effective.bundledExtensions.teaLens) {
+    appendPackIfPresent(effective, "tea-lens", warnings);
+    // Default bundled tea-lens CLI skill to manual tier at lowest precedence so user
+    // Layer 2-4 skillTiers rules always win; native `lens` tool handles routine usage.
+    effective.mounts.skillTiers = [
+      ...effective.mounts.skillTiers,
+      { match: { nameGlob: "tea-lens" }, tier: "manual" },
+    ];
+  }
 }

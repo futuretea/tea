@@ -3,6 +3,12 @@ import { type PlanModeGuardState, createTempRedirMatcher, evaluatePlanModeGuard 
 import { redactHighConfidenceSecrets, scanHighConfidenceSecrets } from "./guard/secret-redact.js";
 import { type PrefixRuleMatchInfo, evaluatePrefixRulesGuardDecision } from "./guard/shell/prefix-rules.js";
 import { hasAnsiCNulEscape, isBareGitRepoDir } from "./guard/shell/shell-safety.js";
+import {
+  extractLensRenameTargetFile,
+  isLensCliMutatingHead,
+  isLensCliReadonlyBlockedHead,
+  isMutatingLensToolCall,
+} from "./guard/shell/tea-lens-guard.js";
 import { isMcpCliReadonlyBlockedHead } from "./guard/shell/tea-mcp-guard.js";
 import { hasUnsafeShellChars } from "./guard/terminal-sanitize.js";
 import {
@@ -234,6 +240,7 @@ function isGitReadonlyMutating(args: string[]): boolean {
 function isCommandHeadMutating(head: { bin: string; args: string[] }): boolean {
   if (head.bin === "find") return head.args.includes("-delete");
   if (isExplicitFileWriterHead(head) || READONLY_DIRECT_MUTATOR_BINS.has(head.bin)) return true;
+  if (isLensCliMutatingHead(head)) return true;
   if (head.bin === "git") return isGitReadonlyMutating(head.args);
   if (PKG_MANAGER_BINS.has(head.bin)) {
     const sub = head.args.find((a) => !a.startsWith("-"));
@@ -423,7 +430,8 @@ function isReadonlyBlockedShellCommand(
   return (
     isBareGitShellCommand(cmd, cwd) ||
     isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir }) ||
-    hasMatchingShellSegment(cmd, isMcpCliReadonlyBlockedHead, 0, { isAllowedRedirTarget: allowRedir })
+    hasMatchingShellSegment(cmd, isMcpCliReadonlyBlockedHead, 0, { isAllowedRedirTarget: allowRedir }) ||
+    hasMatchingShellSegment(cmd, isLensCliReadonlyBlockedHead, 0, { isAllowedRedirTarget: allowRedir })
   );
 }
 
@@ -434,7 +442,7 @@ function evaluateReadonlyGuard(
   teaHome?: string,
 ): GuardrailDecision | null {
   if (!readonlyActive) return null;
-  if (isFileWriteTool(call.toolName)) {
+  if (isFileWriteTool(call.toolName) || isMutatingLensToolCall(call.toolName, call.input)) {
     return {
       action: "block",
       ruleId: "guard-readonly",
@@ -470,23 +478,33 @@ function evaluateProtectedPathsGuard(
   protectedPaths: NonNullable<GuardrailsConfig["protectedPaths"]>,
 ): GuardrailDecision | null {
   if (protectedPaths.length === 0) return null;
-  if (isFileWriteTool(call.toolName)) {
-    const targetPath = readFileTargetPath(call.input);
+  if (isFileWriteTool(call.toolName) || isMutatingLensToolCall(call.toolName, call.input)) {
+    const targetPath = isMutatingLensToolCall(call.toolName, call.input)
+      ? extractLensRenameTargetFile(call.input)
+      : readFileTargetPath(call.input);
     const hit = targetPath ? findProtectedPathHitForFile(targetPath, protectedPaths, call.cwd, call.policyBaseCwd) : null;
     if (hit) {
       return { action: "block", ruleId: "guard-protected-paths", reason: formatProtectedPathBlockReason(hit) };
     }
   }
   if (isShellTool(call.toolName)) {
-    const hit = findProtectedPathHitInCommand(readShellCommand(call.input), protectedPaths, call.cwd, 0, call.policyBaseCwd);
+    const cmd = readShellCommand(call.input);
+    const hit = findProtectedPathHitInCommand(cmd, protectedPaths, call.cwd, 0, call.policyBaseCwd);
     if (hit) return { action: "block", ruleId: "guard-protected-paths", reason: formatProtectedPathBlockReason(hit) };
+    if (hasMatchingShellSegment(cmd, isLensCliMutatingHead, 0, { isAllowedRedirTarget: () => true })) {
+      return {
+        action: "block",
+        ruleId: "guard-protected-paths",
+        reason: '[guard-protected-paths] Blocked mutating tea-lens shell command while protectedPaths are configured. Use the native "lens" tool instead so protectedPaths are enforced atomically.',
+      };
+    }
   }
   return null;
 }
 
 function isShellSecretWriteCommand(command: string, depth = 0): boolean {
   if (!command) return false;
-  return hasMatchingShellSegment(command, isExplicitFileWriterHead, depth);
+  return hasMatchingShellSegment(command, (head) => isExplicitFileWriterHead(head) || isLensCliMutatingHead(head), depth);
 }
 
 function evaluateSecretDropGuard(

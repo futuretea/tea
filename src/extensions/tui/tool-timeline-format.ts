@@ -135,6 +135,23 @@ const TARGET_LABEL_EXTRACTORS: Readonly<Record<string, (rec: Record<string, unkn
   bash: (rec, name) => extractCommandLabel(rec, name),
   powershell: (rec, name) => extractCommandLabel(rec, name),
   codemode: (rec) => extractCodemodeLabel(rec),
+  lens: (rec) => {
+    const action = typeof rec.action === "string" ? rec.action : "query";
+    if (action === "rename") {
+      const target = typeof rec.target === "string" ? rec.target.trim() : "";
+      const next = typeof rec.new_name === "string" ? rec.new_name.trim() : "";
+      return clipRedactedPreview(normalizeInlineText(`rename ${target}${next ? ` → ${next}` : ""}`), 100);
+    }
+    const subject =
+      typeof rec.target === "string" && rec.target.trim()
+        ? rec.target.trim()
+        : typeof rec.path === "string" && rec.path.trim()
+          ? rec.path.trim()
+          : Array.isArray(rec.files) && rec.files.length > 0
+            ? String(rec.files[0])
+            : "";
+    return clipRedactedPreview(normalizeInlineText(subject ? `${action} ${subject}` : action), 100);
+  },
   read_referenced_session: (rec) => {
     const ref = typeof rec.ref === "string" && rec.ref.trim() ? rec.ref.trim().slice(0, 8) : "session";
     const action = typeof rec.action === "string" ? rec.action : "inspect";

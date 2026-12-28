@@ -100,7 +100,7 @@ export function didToolResultMutateWorkspace(
   env: NodeJS.ProcessEnv,
   planMode?: PlanModeGuardState,
 ): boolean {
-  if (SUBAGENT_MUTATION_TOOLS.has(event.toolName) || event.toolName === "background_task") {
+  if (SUBAGENT_MUTATION_TOOLS.has(event.toolName) || event.toolName === "background_task" || event.toolName === "lens") {
     const details = event.details as { mutated?: unknown } | undefined;
     return details?.mutated === true;
   }

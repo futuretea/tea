@@ -5,6 +5,7 @@ import {
   getBundledToolEnvVar,
   resolveBundledToolBinary,
 } from "../core/config/bundled-tools.js";
+import { resolveTeaLensExecutable } from "../core/config/lens/env.js";
 
 export async function runBundledToolCommand(
   tool: BundledToolName,
@@ -12,7 +13,15 @@ export async function runBundledToolCommand(
   cwd: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<number> {
-  const resolved = resolveBundledToolBinary(tool, env);
+  const bundled = resolveBundledToolBinary(tool, env);
+  const resolved =
+    bundled ??
+    (tool === "tea-lens"
+      ? (() => {
+          const found = resolveTeaLensExecutable(env);
+          return found ? { command: found.command, prefixArgs: [] as string[] } : undefined;
+        })()
+      : undefined);
   if (!resolved) {
     process.stderr.write(`[tea] bundled '${tool}' binary is unavailable. Install '@futuretea/${tool}' or set ${getBundledToolEnvVar(tool)}.\n`);
     return 1;
