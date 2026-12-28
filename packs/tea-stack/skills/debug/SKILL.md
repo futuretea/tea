@@ -12,7 +12,8 @@ Diagnose bugs, unexpected behavior, and failing tests systematically. **Never gu
 ### 1. Lock Down Symptoms and Minimal Reproduction
 - Record the exact input/steps, expected behavior, and actual behavior (including full error messages or stack traces).
 - Check the full affected scope—not just the first failing instance—so you can tell a single-object anomaly from a shared/global state bug.
-- Reproduce the reported failure on the unmodified code with a minimal test or command. Confirm the expected behavior independently. If blocked, report the missing trigger or environment before editing production code.
+- Build a minimal command or test reproducing the failure on unmodified code and confirming expected behavior independently (a slower integration repro still counts if it reliably separates causes).
+- **Bind confidence to evidence**: When local fast repro is unavailable, form low/medium-confidence falsifiable hypotheses from read-only logs, code, and metrics to pick the sharpest experiment—but never claim a confirmed root cause or edit production code for a speculative fix before reproducing the failure or confirming the cause with a controlled experiment; if still blocked, report the missing trigger/environment and current hypotheses with confidence levels instead. Never run destructive experiments against production, live data, or external services.
 
 ### 2. Form Falsifiable Hypotheses
 - Based on observations and code reading, list **2–3 plausible root causes** covering competing branches.
