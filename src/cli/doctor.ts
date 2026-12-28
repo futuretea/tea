@@ -35,6 +35,7 @@ import {
   type DoctorReport,
   type DoctorRoutingModelCheck,
   type DoctorSubagentModelCheck,
+  buildDoctorPromptSuggestionReport,
   formatDoctorReportLines,
   parseDoctorArgs,
 } from "./doctor-format.js";
@@ -436,6 +437,7 @@ function buildDoctorReportInternal(
     })(),
     mcp,
     config: { sources, warnings: configWarnings, errors: configErrors },
+    promptSuggestion: buildDoctorPromptSuggestionReport(effective.promptSuggestion, env),
     mounts: buildDoctorMountsReport(effective, cwd),
     guardrails: {
       readonly: effective.guardrails.readonly,

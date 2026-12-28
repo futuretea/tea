@@ -3,12 +3,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveEffectiveConfig } from "../../src/core/config-layers.js";
-import { persistPromptSuggestionConfig } from "../../src/core/config/prompt-suggestion-config.js";
+import { buildDoctorReport } from "../../src/cli/doctor.js";
+import { formatDoctorReportLines } from "../../src/cli/doctor-format.js";
+import {
+  PROMPT_SUGGESTION_ENV_VAR,
+  persistPromptSuggestionConfig,
+  resolveEffectivePromptSuggestionMode,
+} from "../../src/core/config/prompt-suggestion-config.js";
+import { resolveSamePrefixSuggestionPlan } from "../../src/core/suggestion/same-prefix-suggestion.js";
 import {
   PROMPT_SUGGESTION_BTW_INSTRUCTION,
   PROMPT_SUGGESTION_MAX_CHARS,
   PROMPT_SUGGESTION_MAX_OUTPUT_TOKENS,
   PROMPT_SUGGESTION_SKILL_INSTRUCTION,
+  PROMPT_SUGGESTION_SKILLS_TOP_K,
   type PromptSuggestionEntryLike,
   buildPromptSuggestionStreamOptions,
   buildRecentConversationPromptFromEntries,
@@ -107,6 +115,61 @@ describe("promptSuggestion config layers and atomic persistence", () => {
     symlinkSync(realTarget, linkPath);
     const failedLink = await persistPromptSuggestionConfig(linkPath, "local", { enabled: false });
     expect(failedLink.ok).toBe(false);
+  });
+
+  it("supports three-state on/manual/off config merging, persistence, and TEA_PROMPT_SUGGESTIONS env override", async () => {
+    const teaHome = makeTempDir("tea-suggest-mode-home-");
+    const repo = makeTempDir("tea-suggest-mode-repo-");
+    const localPath = join(teaHome, "tea.local.json");
+
+    // Layer 2 manual -> Layer 3 on/off overrides cleanly
+    writeFileSync(join(teaHome, "tea.config.json"), JSON.stringify({ promptSuggestion: { mode: "manual" } }), "utf8");
+    const l2Manual = resolveEffectiveConfig(teaHome, repo, {});
+    expect(l2Manual.effective.promptSuggestion).toEqual({ enabled: false, mode: "manual" });
+    expect(resolveEffectivePromptSuggestionMode(l2Manual.effective.promptSuggestion, {})).toEqual({
+      mode: "manual",
+      source: "config",
+    });
+
+    // Env override takes highest precedence over config
+    expect(
+      resolveEffectivePromptSuggestionMode(l2Manual.effective.promptSuggestion, { [PROMPT_SUGGESTION_ENV_VAR]: "off" }),
+    ).toEqual({ mode: "off", source: "env", envRaw: "off" });
+    expect(
+      resolveEffectivePromptSuggestionMode({ enabled: false }, { [PROMPT_SUGGESTION_ENV_VAR]: "on" }),
+    ).toEqual({ mode: "on", source: "env", envRaw: "on" });
+    expect(
+      resolveEffectivePromptSuggestionMode({ enabled: true }, { [PROMPT_SUGGESTION_ENV_VAR]: "manual" }),
+    ).toEqual({ mode: "manual", source: "env", envRaw: "manual" });
+
+    // Persist manual -> off -> on atomically
+    await persistPromptSuggestionConfig(localPath, "local", { mode: "manual" });
+    expect(JSON.parse(readFileSync(localPath, "utf8"))).toEqual({
+      promptSuggestion: { enabled: false, mode: "manual" },
+    });
+    await persistPromptSuggestionConfig(localPath, "local", { mode: "off" });
+    expect(JSON.parse(readFileSync(localPath, "utf8"))).toEqual({
+      promptSuggestion: { enabled: false },
+    });
+    const l3Off = resolveEffectiveConfig(teaHome, repo, {});
+    expect(resolveEffectivePromptSuggestionMode(l3Off.effective.promptSuggestion, {})).toEqual({
+      mode: "off",
+      source: "config",
+    });
+    await persistPromptSuggestionConfig(localPath, "local", { mode: "on" });
+    const l3On = resolveEffectiveConfig(teaHome, repo, {});
+    expect(resolveEffectivePromptSuggestionMode(l3On.effective.promptSuggestion, {})).toEqual({
+      mode: "on",
+      source: "config",
+    });
+
+    // tea doctor surfaces promptSuggestion mode and env override
+    const docCfg = buildDoctorReport(repo, { TEA_HOME: teaHome });
+    expect(docCfg.promptSuggestion).toEqual({ mode: "on", source: "config" });
+    expect(formatDoctorReportLines(docCfg).join("\n")).toContain("- Prompt Suggestions: on");
+    const docEnv = buildDoctorReport(repo, { TEA_HOME: teaHome, [PROMPT_SUGGESTION_ENV_VAR]: "manual" });
+    expect(docEnv.promptSuggestion).toEqual({ mode: "manual", source: "env" });
+    expect(formatDoctorReportLines(docEnv).join("\n")).toContain("- Prompt Suggestions: manual via TEA_PROMPT_SUGGESTIONS");
   });
 });
 
@@ -263,24 +326,35 @@ describe("prompt suggestion context builder and validator", () => {
     expect(fallbackSession).toEqual({ ok: true, model: sessionModel, source: "session" });
   });
 
-  it("includes bounded available skills in prompt and enforces /skill: whitelist in validatePromptSuggestion", () => {
-    const entries = [
-      { type: "message", message: { role: "user", content: "I finished editing auth.ts" } },
-      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Edits are complete." }] } },
+  it("includes high-relevance Top-3 skills only, omits unrelated skills, and enforces /skill: whitelist in validatePromptSuggestion", () => {
+    const unrelatedEntries = [
+      { type: "message", message: { role: "user", content: "Fix typo in auth.ts" } },
+      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Fixed typo." }] } },
+    ];
+    const skills = [
+      { name: "review-code", description: "P0/P1/P2 code review" },
+      { name: "review-code", description: "duplicate ignored" },
+      { name: "write-plan", description: "Line one\nLine two\x1b[31m" },
     ];
 
-    const withSkills = buildRecentConversationPromptFromEntries(entries, {
-      availableSkills: [
-        { name: "review-code", description: "P0/P1/P2 code review" },
-        { name: "review-code", description: "duplicate ignored" },
-        { name: "write-plan", description: "Line one\nLine two\x1b[31m" },
-      ],
-    });
+    // Unrelated coding turn MUST NOT inject unrelated skills
+    const withoutSkills = buildRecentConversationPromptFromEntries(unrelatedEntries, { availableSkills: skills });
+    expect(withoutSkills.prompt).not.toContain("<available_skills>");
+    expect(withoutSkills.prompt).not.toContain(PROMPT_SUGGESTION_SKILL_INSTRUCTION);
+
+    // Relevant turn injects matched skills (deduped & sanitized), placed before <conversation> and instruction placed after
+    const relevantEntries = [
+      { type: "message", message: { role: "user", content: "Ready to review the auth changes and prepare a plan" } },
+      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Edits are complete." }] } },
+    ];
+    const withSkills = buildRecentConversationPromptFromEntries(relevantEntries, { availableSkills: skills });
     expect(withSkills.prompt).toContain("<available_skills>");
     expect(withSkills.prompt).toContain("- /skill:review-code: P0/P1/P2 code review");
     expect(withSkills.prompt).toContain("- /skill:write-plan: Line one Line two");
     expect(withSkills.prompt.match(/\/skill:review-code/g)).toHaveLength(1);
     expect(withSkills.prompt).toContain(PROMPT_SUGGESTION_SKILL_INSTRUCTION);
+    expect(withSkills.prompt.indexOf("<available_skills>")).toBeLessThan(withSkills.prompt.indexOf("<conversation>"));
+    expect(withSkills.prompt.indexOf("</conversation>")).toBeLessThan(withSkills.prompt.indexOf(PROMPT_SUGGESTION_SKILL_INSTRUCTION));
 
     const allowed = new Set(["review-code", "write-plan"]);
     expect(
@@ -433,7 +507,7 @@ describe("prompt suggestion context builder and validator", () => {
     expect(builtMain.prompt).not.toContain(secret);
     expect(builtMain.prompt).toContain("/plan");
 
-    // Lexical Top-K skill ranking rescues late-alphabet matching skills out of >40 skills
+    // Lexical Top-3 high-threshold skill ranking rescues matching skills and excludes 0-score filler
     const manySkills = [
       ...Array.from({ length: 45 }, (_, i) => ({
         name: `aaa-unrelated-${String(i).padStart(2, "0")}`,
@@ -445,7 +519,9 @@ describe("prompt suggestion context builder and validator", () => {
     const rankedBlock = rankSkillsForSuggestion(manySkills, "请帮我写实现方案并运行测试验证代码");
     expect(rankedBlock).toContain("/skill:write-plan");
     expect(rankedBlock).toContain("/skill:verify-runtime");
-    expect(rankedBlock.split("\n").filter((l) => l.startsWith("- /skill:")).length).toBeLessThanOrEqual(12);
+    expect(rankedBlock).not.toContain("aaa-unrelated-00");
+    expect(rankedBlock.split("\n").filter((l) => l.startsWith("- /skill:")).length).toBeLessThanOrEqual(PROMPT_SUGGESTION_SKILLS_TOP_K);
+    expect(rankSkillsForSuggestion(manySkills, "hello world good morning")).toBe("");
 
     // BTW mode uses dedicated read-only instruction and omits skills/session_state/task_goal
     const builtBtw = buildRecentConversationPromptFromEntries(entries, {
@@ -717,5 +793,149 @@ describe("prompt suggestion context builder and validator", () => {
         { maxCandidates: 2.9 },
       ),
     ).toEqual({ ok: true, texts: ["Run pnpm test", "Run pnpm build"] });
+  });
+
+  it("rejects generic low-value boilerplate, meta-prompt leaks, multi-sentence walls, polite-prefix duplicates, and bypasses Mode A on high thinkingLevel", () => {
+    for (const lowValue of [
+      "检查一下有没有问题",
+      "看看还有没有其他风险吗",
+      "帮我优化一下代码",
+      "总结一下",
+      "Check for any other issues",
+      "Looks good",
+      "Summarize this",
+      "You could ask: check auth.ts edge cases",
+      "你可以问：auth.ts 的空输入怎么处理",
+      "建议提问：排查同类问题",
+      "先查第一个点。再改第二个点。最后跑第三个点。",
+    ]) {
+      expect(
+        validatePromptSuggestions(
+          { role: "assistant", stopReason: "stop", content: [{ type: "text", text: lowValue }] },
+          "fix auth",
+        ),
+      ).toEqual({ ok: false, abstained: false });
+    }
+
+    // Concrete grounded prompts (including TS/code operators `?:`, `?.`, `??`, `!`, `!==`) pass cleanly
+    for (const valid of [
+      "先别改代码，查下 truncate_human 所有调用方有没有漏掉测试模块",
+      "Check mode?: string and model?: string in config-schema.ts",
+      "Does x?.a ?? y?.b handle undefined?",
+      "Check why !a && !b skips validation and audit a !== b edge cases",
+    ]) {
+      expect(
+        validatePromptSuggestions(
+          { role: "assistant", stopReason: "stop", content: [{ type: "text", text: valid }] },
+          "修一下 impact 分类",
+        ),
+      ).toEqual({ ok: true, texts: [valid] });
+    }
+
+    // Benign multi-line meta-headers strip cleanly while single-line meta-label leaks stay rejected
+    expect(
+      validatePromptSuggestions(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Next prompt:\nCheck auth.ts edge cases" }] },
+        "fix auth",
+      ),
+    ).toEqual({ ok: true, texts: ["Check auth.ts edge cases"] });
+    expect(
+      validatePromptSuggestions(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "建议提问：\n查下 auth.ts 边界" }] },
+        "fix auth",
+      ),
+    ).toEqual({ ok: true, texts: ["查下 auth.ts 边界"] });
+
+    // skillQuery excludes - last_skill: and synthetic <session_state> prose so lastInvokedSkills and state labels never self-trigger skills
+    const lastSkillTurn = buildRecentConversationPromptFromEntries(
+      [
+        { type: "message", message: { role: "user", content: "Check prefix and suffix handling" } },
+        { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Handled." }] } },
+      ],
+      {
+        mode: "main",
+        availableSkills: [
+          { name: "review-code", description: "P0/P1/P2 review" },
+          { name: "write-plan", description: "Plan authoring" },
+          { name: "fix", description: "Quick fix helper" },
+          { name: "auto", description: "Autonomous loop" },
+        ],
+        sessionState: {
+          planPhase: "planning",
+          activeWorkflowRun: true,
+          lastInvokedSkills: ["review-code"],
+        },
+      },
+    );
+    expect(lastSkillTurn.prompt).not.toContain("<available_skills>");
+    expect(lastSkillTurn.skillQuery).not.toContain("last_skill");
+    expect(lastSkillTurn.skillQuery).not.toContain("plan_phase");
+
+    // Word-boundary exact match rejects substring collisions ("fix" in "prefix", "auto" in "automatic", "note" in "denoted")
+    expect(
+      rankSkillsForSuggestion(
+        [
+          { name: "fix", description: "Patch helper" },
+          { name: "auto", description: "Loop runner" },
+          { name: "note", description: "Journal keeper" },
+        ],
+        "automatic prefix denoted by suffix",
+      ),
+    ).toBe("");
+
+    // Polite-prefix duplicate of latest user prompt is rejected
+    expect(
+      validatePromptSuggestions(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "请帮我运行 pnpm test" }] },
+        "运行 pnpm test",
+      ),
+    ).toEqual({ ok: false, abstained: false });
+
+    // Mode A bypasses reasoning models at high/xhigh/max thinkingLevel so suggestions route to fast minimal Mode B
+    const freshSnap = {
+      sessionId: "sess-hi",
+      modelKey: "anthropic/claude-opus-4-6",
+      thinkingLevel: "high",
+      capturedAtMs: Date.now(),
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "fix bug" },
+        { role: "assistant", content: [{ type: "text", text: "fixed" }] },
+      ],
+    };
+    expect(
+      resolveSamePrefixSuggestionPlan({
+        snapshot: freshSnap,
+        modelSource: "session",
+        sessionModel: { provider: "anthropic", id: "claude-opus-4-6", contextWindow: 200_000, reasoning: true },
+        targetModel: { provider: "anthropic", id: "claude-opus-4-6", contextWindow: 200_000, reasoning: true },
+        sessionId: "sess-hi",
+        thinkingLevel: "high",
+      }),
+    ).toEqual({ ok: false, reason: "high_thinking_level" });
+
+    // Fallback badge gracefully degrades on tight widths
+    const theme = { fg: (_c: string, t: string) => t };
+    const wide = formatInlineGhostLine({
+      suffix: "查下边界用例",
+      badge: " · 1/3 · /suggestions off",
+      fallbackBadge: " · 1/3",
+      innerWidth: 60,
+      paddingX: 0,
+      focused: true,
+      theme,
+    });
+    expect(stripTerminalSequences(wide)).toContain("· 1/3 · /suggestions off");
+    const medium = formatInlineGhostLine({
+      suffix: "查下边界用例",
+      badge: " · 1/3 · /suggestions off",
+      fallbackBadge: " · 1/3",
+      innerWidth: 22,
+      paddingX: 0,
+      focused: true,
+      theme,
+    });
+    expect(stripTerminalSequences(medium)).toContain("· 1/3");
+    expect(stripTerminalSequences(medium)).not.toContain("/suggestions off");
   });
 });

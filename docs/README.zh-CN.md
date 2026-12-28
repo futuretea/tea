@@ -165,7 +165,7 @@ tea trust revoke [path]
   在 `/model` 中选择 `tea/<id>` 或通过 `--model tea/<id>` 启动；使用 `/route [status|pin <primary|economy|auto>|explain]` 查看成本估算、固定分支档位或解释路由决策；`tea doctor` 会离线校验全部路由目标。同轮工具续跑锁定 `(model, effort)` 以保住 prompt cache；重试单调升级（`economy -> primary -> fallback[]`）；只读子代理、`/btw ask` 与输入建议确定性解包至 `economy`，读写/Shell 子代理与上下文/独立 `/btw` 解包至 `primary`。
 - **模型顾问（`/advisor`）**：可选的单次、无工具咨询能力（`advisor.model`、`advisor.effort`、可选 `advisor.summaryModel`），支持向更强或跨提供商的物理模型请求第二意见。用 `/advisor on` 允许主 Agent 自主咨询，或随时运行 `/advisor ask <question>` 手动提问（`/advisor cancel` 可取消进行中的请求）；由 `tea doctor` 离线校验。
 - **原生 Web 搜索与抓取（`/web`）**：提供商无关的只读 `web_search` 与 `web_fetch` 工具，直连 DeepSeek、Kimi/Moonshot 开放平台（不含 `kimi-coding`）或 GLM/BigModel/Z.AI 的独立 REST API。默认 `enabled: "auto"`，自动复用现有 Pi 认证或环境变量，未配置时零工具占用；自动透传到 `/readonly`、`/plan`、子代理与 `/btw`，配置错误或运行异常直接显式报错，不做静默降级。
-- **输入幽灵建议与版本检查**：在空输入框中提供下一步幽灵文本建议（`Tab` 或 `→` 采纳，连续按 `Tab` 轮换 1–3 条候选，空输入框双击 `Tab` 可在自动建议关闭时手动触发）。直连物理模型会话复用热前缀并保持当前 `thinkingLevel`，自定义 `promptSuggestion.model`、虚拟路由与独立回落路径使用 `reasoning: "minimal"`（非推理模型省略）；通过 `/suggestions [on|off|status|model <provider/model|reset>]` 管理。默认开启只读启动版本检查（`autoUpdate.enabled`，24 小时节流），有新版本时提醒并通过 `tea update` 显式升级。
+- **输入幽灵建议与版本检查**：在空输入框中提供 1–3 条基于当前上下文的高杠杆下一步提示词策略（`Tab` 或 `→` 采纳，连续按 `Tab` 轮换候选，`on`/`manual` 模式下空输入框双击 `Tab` 可按需触发，连续两次 `Esc` 忽略会在本会话自动暂停打扰）。低/中思考档位的直连物理模型复用热前缀，高思考档位、自定义 `promptSuggestion.model`、虚拟路由与独立回落路径走轻量 `reasoning: "minimal"` 合成（非推理模型省略）并仅注入高相关性 Top-3 Skill；通过 `/suggestions [on|manual|off|status|model <provider/model|reset>]` 或 `TEA_PROMPT_SUGGESTIONS` 管理三态开关（`off` 彻底关闭自动、双击 `Tab` 与 `/btw` 建议）。默认开启只读启动版本检查（`autoUpdate.enabled`，24 小时节流），有新版本时提醒并通过 `tea update` 显式升级。
 
 ### 5. 权限隔离的分角色子代理
 
@@ -328,7 +328,7 @@ tea trust revoke [path]
 | `/code [number \| all]` | 预览并复制助手回复中的 Markdown 代码块 |
 | `/html <file>` | 通过无头 Chromium 与 Kitty/iTerm2 图形协议在终端内交互式打开工作区 HTML 文件 |
 | `/footer [compact\|detailed\|on\|off\|status]` | 切换紧凑/详细页脚与每轮遥测信息（默认 `compact`） |
-| `/suggestions [on\|off\|status\|model <provider/model\|reset>]` | 开关或配置下一步幽灵文本建议 |
+| `/suggestions [on\|manual\|off\|status\|model <provider/model\|reset>]` | 切换下一步幽灵文本建议模式（`on`/`manual`/`off`）或配置模型 |
 | `/autoupdate [on\|off\|status\|check]` | 开关或手动触发只读 `@futuretea/tea` npm 更新检查 |
 | `/snake` | 在内联 TUI 面板中游玩贪吃蛇（最高分保存在 `<TEA_HOME>/snake-state.json`） |
 | `/novel [<path> \| list]` | 在内联 TUI 面板中阅读本地 `.txt` 小说（支持 UTF-8/GB18030、章节目录与 `<TEA_HOME>/novel-state.json` 书架进度） |
@@ -362,6 +362,7 @@ tea trust revoke [path]
 | `TEA_HTML_VIEW_CHROME_BIN` | 覆盖 `/html` 与 `html_view` 使用的 Chromium/Chrome 路径 |
 | `HERDR_BIN_PATH` | 覆盖 `tea doctor --install-herdr` 使用的 `herdr` 可执行文件路径 |
 | `TEA_NO_AUTO_UPDATE` | 设为 `1`（或 `true`/`yes`）禁用启动更新提醒（`CI` 与 `VITEST` 环境下自动跳过） |
+| `TEA_PROMPT_SUGGESTIONS` | 覆盖下一步幽灵文本建议模式（`on`、`manual` 或 `off`） |
 | `BASH_DEFAULT_TIMEOUT_MS` | 未指定超时时的默认 `bash`/`powershell` 工具超时毫秒数（默认 `120000` / 120s） |
 | `BASH_MAX_TIMEOUT_MS` | `bash`/`powershell` 工具超时上限毫秒数（默认 `600000` / 600s） |
 | `PI_OFFLINE` | 跳过 `/model` 与 `/model sync` 的网络目录刷新 |

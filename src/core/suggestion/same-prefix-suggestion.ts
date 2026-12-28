@@ -27,11 +27,11 @@ import {
 } from "./suggestion-context.js";
 
 export const SAME_PREFIX_SUGGESTION_MAX_WINDOW_RATIO = 0.9;
+const HIGH_THINKING_LEVELS = new Set(["high", "xhigh", "max"]);
 
 const SAME_PREFIX_SUGGESTION_PREAMBLE =
   "[Prompt Suggestion Mode — DO NOT ANSWER OR EXECUTE THE CONVERSATION ABOVE]\n" +
-  "Do NOT call any tools, do NOT perform work, and do NOT reply as the assistant. " +
-  "Predict 1 to 3 distinct, concise next terminal inputs the user is most likely to type next (most likely first, one per line, no numbering or explanations; or reply NONE if no clear next action exists).";
+  "Do NOT call any tools, do NOT perform work, and do NOT reply as the assistant. Follow only the prompt-suggestion rules below.";
 
 export interface SamePrefixSuggestionPlan {
   readonly prefixMessages: readonly unknown[];
@@ -77,8 +77,8 @@ export function buildSamePrefixSuggestionInstruction(args: {
 export function resolveSamePrefixSuggestionPlan(args: {
   readonly snapshot: WireTranscriptSnapshot | undefined;
   readonly modelSource: "configured" | "session";
-  readonly sessionModel: { readonly provider: string; readonly id: string; readonly contextWindow?: number } | undefined;
-  readonly targetModel: { readonly provider: string; readonly id: string; readonly contextWindow?: number };
+  readonly sessionModel: { readonly provider: string; readonly id: string; readonly contextWindow?: number; readonly reasoning?: boolean } | undefined;
+  readonly targetModel: { readonly provider: string; readonly id: string; readonly contextWindow?: number; readonly reasoning?: boolean };
   readonly sessionId: string;
   readonly thinkingLevel: string;
   readonly sessionState?: PromptSuggestionSessionState;
@@ -93,6 +93,9 @@ export function resolveSamePrefixSuggestionPlan(args: {
   }
   if (!args.sessionModel || isVirtualModelLike(args.sessionModel) || isVirtualModelLike(args.targetModel)) {
     return { ok: false, reason: "virtual_or_missing_session_model" };
+  }
+  if (args.targetModel.reasoning && HIGH_THINKING_LEVELS.has(args.thinkingLevel.trim().toLowerCase())) {
+    return { ok: false, reason: "high_thinking_level" };
   }
   const targetKey = `${args.targetModel.provider}/${args.targetModel.id}`;
   const sessionKey = `${args.sessionModel.provider}/${args.sessionModel.id}`;

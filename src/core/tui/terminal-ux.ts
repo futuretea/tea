@@ -37,7 +37,7 @@ const SLASH_COMMAND_SYNTAX: Readonly<Record<string, string>> = {
   wf: "/wf [run|list|new|status|stop]",
   gate: '/gate [run|status|bypass --once "<reason>"|bypass clear]',
   code: "/code [number|all]",
-  suggestions: "/suggestions [on|off|status|model <ref|reset>]",
+  suggestions: "/suggestions [on|manual|off|status|model <ref|reset>]",
   readonly: "/readonly [on|off|status]",
   effort: "/effort [<level>|status|help]",
   context: "/context",

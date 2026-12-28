@@ -48,7 +48,7 @@ const TEA_MAIN_HELP = [
   "  /code [number|all]                      Preview and copy Markdown code blocks from assistant replies",
   "  /html <file>                            Open and interact with a workspace HTML file inline in the terminal",
   "  /footer [compact|detailed|on|off|status]  Toggle compact vs detailed footer & turn telemetry",
-  "  /suggestions [on|off|status|model]      Toggle or configure next-message ghost-text suggestions",
+  "  /suggestions [on|manual|off|status|model]  Toggle or configure next-message ghost-text suggestions",
   "  /autoupdate [on|off|status|check]       Toggle or run @futuretea/tea update notifications",
   "  /git-allow, /gate                       Authorize one Git write or run external gates",
   "",
@@ -65,6 +65,7 @@ const TEA_MAIN_HELP = [
   "  TEA_LENS_HOME     Override tea-lens daemon state directory",
   "  TEA_HTML_VIEW_CHROME_BIN Override Chromium/Chrome executable path for /html and html_view",
   "  TEA_NO_AUTO_UPDATE Set to 1 to disable startup update check notifications",
+  "  TEA_PROMPT_SUGGESTIONS Override prompt suggestions mode (on|manual|off)",
   "",
   "Run 'tea <command> --help' for command options, or 'tea auth --help' for Pi auth commands.",
 ].join("\n");

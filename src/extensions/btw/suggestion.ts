@@ -2,6 +2,8 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-w
 import type { BtwExchange, BtwThreadMode } from "../../core/btw/side-session.js";
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import { resolveEffectivePromptSuggestionMode } from "../../core/config/prompt-suggestion-config.js";
+import type { PromptSuggestionSwitchMode } from "../../core/config-schema.js";
 import {
   type RouteDefinitionConfig,
   type RoutingModelRegistryLike,
@@ -113,7 +115,7 @@ export class BtwSuggestionController {
 
   getSuggestion(cwd?: string): string | null {
     if (!this.activeSuggestion) return null;
-    if (cwd && !this.readConfig(cwd).enabled) {
+    if (cwd && this.readConfig(cwd).mode !== "on") {
       this.activeSuggestion = null;
       return null;
     }
@@ -138,12 +140,16 @@ export class BtwSuggestionController {
   }
 
   private readConfig(cwd: string): {
-    enabled: boolean;
+    mode: PromptSuggestionSwitchMode;
     model?: string;
     routingRoutes: readonly RouteDefinitionConfig[];
   } {
     const effective = resolveEffectiveConfigCached(resolveTeaHome(this.env), cwd, this.env).effective;
-    return { ...effective.promptSuggestion, routingRoutes: effective.routing?.routes ?? [] };
+    return {
+      mode: resolveEffectivePromptSuggestionMode(effective.promptSuggestion, this.env).mode,
+      model: effective.promptSuggestion.model,
+      routingRoutes: effective.routing?.routes ?? [],
+    };
   }
 
   scheduleAfterTurn(args: ScheduleBtwSuggestionArgs): void {
@@ -153,7 +159,7 @@ export class BtwSuggestionController {
     if (!ctx.modelRegistry || typeof ctx.modelRegistry.streamSimple !== "function") return;
 
     const cfg = this.readConfig(ctx.cwd);
-    if (!cfg.enabled) return;
+    if (cfg.mode !== "on") return;
 
     const recent = buildRecentConversationPromptFromEntries(exchangesToEntries(exchanges), { mode: "btw" });
     if (!recent.hasContext) return;
@@ -230,7 +236,7 @@ export class BtwSuggestionController {
       );
       const message = await stream.result();
       if (!this.isStillCurrent(controller, gen, isStillValid, ctx, sessionId, leafId)) return;
-      if (!this.readConfig(ctx.cwd).enabled) return;
+      if (this.readConfig(ctx.cwd).mode !== "on") return;
 
       recordSubagentUsage(
         this.pi,

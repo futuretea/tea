@@ -542,6 +542,10 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     const replies = ["/skill:secret-skill run it", "/skill:review-code check auth.ts"];
     const mock = makeMockCtx({
       cwd,
+      entries: [
+        { type: "message", message: { role: "user", content: "Ready to review the auth changes" } },
+        { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Auth edits are complete." }], stopReason: "stop" } },
+      ],
       model: { provider: "openai", id: "gpt-5", reasoning: true },
       streamSimple: (_model, context, options) => {
         const msg = (context as { messages?: Array<{ content?: string }> }).messages?.[0]?.content ?? "";
@@ -757,7 +761,7 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     expect(mock.notifications.at(-1)?.message).not.toContain("missing-layer2-model");
   });
 
-  it("triggers prompt suggestions on idle empty-editor double-Tab (including when /suggestions off), shows Suggesting… placeholder, and respects Esc/typing/timing/non-empty guards", async () => {
+  it("supports three-state /suggestions on|manual|off, TEA_PROMPT_SUGGESTIONS env override, double-Tab manual trigger, and consecutive Esc snooze", async () => {
     vi.useFakeTimers();
     const teaHome = makeTempDir("tea-sug-dtab-home-");
     const cwd = makeTempDir("tea-sug-dtab-cwd-");
@@ -789,17 +793,35 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     const onSubmit = vi.fn();
     editor.onSubmit = onSubmit;
 
-    // 1. Turn off auto suggestions: agent_settled skips auto call, /suggestions status notes Tab×2 manual trigger
+    // 1. /suggestions off completely disables BOTH auto and double-Tab manual trigger
     await harness.runCommand("suggestions", "off", mock.ctx);
     harness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, mock.ctx);
     harness.emit("agent_settled", { aborted: false }, mock.ctx);
     await flushMicroAndMacroTasks();
     expect(streamSpy).not.toHaveBeenCalled();
 
+    editor.handleInput("\t");
+    await vi.advanceTimersByTimeAsync(150);
+    editor.handleInput("\t");
+    expect(streamSpy).not.toHaveBeenCalled();
+    expect(stripTerminalSequences(editor.render(80)[2] ?? "")).not.toContain("Suggesting…");
+
+    // 1b. /suggestions manual disables auto but enables empty-editor double-Tab trigger
+    await harness.runCommand("suggestions", "manual", mock.ctx);
+    expect(JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8"))).toEqual({
+      promptSuggestion: { enabled: false, mode: "manual" },
+    });
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Fix test" }, mock.ctx);
+    harness.emit("agent_settled", { aborted: false }, mock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).not.toHaveBeenCalled();
+
     await harness.runCommand("suggestions", "status", mock.ctx);
+    expect(mock.notifications.at(-1)?.message).toContain("manual");
     expect(mock.notifications.at(-1)?.message).toContain("Tab×2");
 
     // 2. Single Tab or slow Tabs (>= 500ms) or Tab->Esc->Tab do NOT trigger manual suggestion or /rewind
+    await vi.advanceTimersByTimeAsync(600);
     editor.handleInput("\t");
     expect(streamSpy).not.toHaveBeenCalled();
     expect(editor.getText()).toBe("");
@@ -815,7 +837,7 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     editor.handleInput("\x1b");
     expect(onSubmit).not.toHaveBeenCalled();
 
-    // 3. Double Tab within 500ms triggers manual suggestion even while /suggestions off,
+    // 3. Double Tab within 500ms triggers manual suggestion in manual mode,
     //    displays dimmed "Suggesting…" without accepting it on Tab/RightArrow, then accepts real suggestion on Tab
     await vi.advanceTimersByTimeAsync(600);
     editor.handleInput("\t");
@@ -902,10 +924,11 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     expect(streamSpy).toHaveBeenCalledTimes(4);
     expect(emptyMock.notifications.at(-1)?.message).toContain("No conversation context yet");
 
-    // 8. Manual double-Tab fails closed on broken configured model even when auto is off
+    // 8. Manual double-Tab fails closed on broken configured model in manual mode
+    await harness.runCommand("suggestions", "manual", mock.ctx);
     writeFileSync(
       join(teaHome, "tea.config.json"),
-      JSON.stringify({ promptSuggestion: { enabled: false, model: "openai/missing-manual-model" } }),
+      JSON.stringify({ promptSuggestion: { enabled: false, mode: "manual", model: "openai/missing-manual-model" } }),
       "utf8",
     );
     await vi.advanceTimersByTimeAsync(600);
@@ -918,6 +941,93 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     await harness.runCommand("suggestions", "status", mock.ctx);
     expect(mock.notifications.at(-1)?.level).toBe("warning");
     expect(mock.notifications.at(-1)?.message).toContain("promptSuggestion.model");
+
+    // 9. Consecutive Esc dismissals (2x) pause auto suggestions for the session and /suggestions on resumes
+    const snoozeHome = makeTempDir("tea-sug-snooze-home-");
+    const snoozeSpy = vi.fn(() => ({
+      result: async () => ({
+        role: "assistant",
+        stopReason: "stop",
+        content: [{ type: "text", text: "Verify token refresh edge case" }],
+      }),
+    }));
+    const snoozeMock = makeMockCtx({ cwd, streamSimple: snoozeSpy });
+    const snoozeHarness = createExtensionHarness({ TEA_HOME: snoozeHome }, () => snoozeMock.advanceLeafId());
+    snoozeHarness.emit("session_start", {}, snoozeMock.ctx);
+    const snoozeEditor = snoozeMock.getEditor()!;
+
+    // Turn 1: visible suggestion shows first-turn /suggestions off hint on wide terminal -> dismiss #1
+    snoozeHarness.emit("before_agent_start", { messageType: "user", prompt: "Fix auth" }, snoozeMock.ctx);
+    snoozeHarness.emit("agent_settled", { aborted: false }, snoozeMock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(snoozeSpy).toHaveBeenCalledTimes(1);
+    expect(stripTerminalSequences(snoozeEditor.render(120)[2] ?? "")).toContain("/suggestions off");
+    snoozeEditor.handleInput("\x1b");
+
+    // Turn 1b: non-consecutive Esc check — submitting own input without Esc resets the streak
+    snoozeHarness.emit("before_agent_start", { messageType: "user", prompt: "Fix auth mid" }, snoozeMock.ctx);
+    snoozeHarness.emit("agent_settled", { aborted: false }, snoozeMock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(snoozeSpy).toHaveBeenCalledTimes(2);
+    expect(stripTerminalSequences(snoozeEditor.render(120)[2] ?? "")).not.toContain("/suggestions off");
+    snoozeHarness.emit("input", { text: "my own prompt" }, snoozeMock.ctx); // did NOT press Esc -> streak resets to 0
+
+    // Turn 2a: dismiss #1 of new consecutive streak -> NOT paused yet
+    snoozeHarness.emit("before_agent_start", { messageType: "user", prompt: "Fix auth 2a" }, snoozeMock.ctx);
+    snoozeHarness.emit("agent_settled", { aborted: false }, snoozeMock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(snoozeSpy).toHaveBeenCalledTimes(3);
+    snoozeEditor.handleInput("\x1b");
+    expect(snoozeMock.notifications.at(-1)?.message ?? "").not.toContain("paused for this session");
+
+    // Turn 2b: dismiss #2 consecutively -> triggers session snooze toast + surfaced in /suggestions status
+    snoozeHarness.emit("before_agent_start", { messageType: "user", prompt: "Fix auth 2b" }, snoozeMock.ctx);
+    snoozeHarness.emit("agent_settled", { aborted: false }, snoozeMock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(snoozeSpy).toHaveBeenCalledTimes(4);
+    snoozeEditor.handleInput("\x1b");
+    expect(snoozeMock.notifications.at(-1)?.message).toContain("paused for this session");
+    await snoozeHarness.runCommand("suggestions", "status", snoozeMock.ctx);
+    expect(snoozeMock.notifications.at(-1)?.message).toContain("paused for this session");
+
+    // Turn 3: auto suggestion is paused
+    snoozeHarness.emit("before_agent_start", { messageType: "user", prompt: "Fix auth 3" }, snoozeMock.ctx);
+    snoozeHarness.emit("agent_settled", { aborted: false }, snoozeMock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(snoozeSpy).toHaveBeenCalledTimes(4);
+
+    // /suggestions on clears session snooze and resumes auto generation
+    await snoozeHarness.runCommand("suggestions", "on", snoozeMock.ctx);
+    snoozeHarness.emit("before_agent_start", { messageType: "user", prompt: "Fix auth 4" }, snoozeMock.ctx);
+    snoozeHarness.emit("agent_settled", { aborted: false }, snoozeMock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(snoozeSpy).toHaveBeenCalledTimes(5);
+
+    // 10. TEA_PROMPT_SUGGESTIONS=off env override disables both auto and double-Tab regardless of config,
+    //     and TEA_PROMPT_SUGGESTIONS=on suppresses misleading inline "/suggestions off" hint
+    const envOffSpy = vi.fn();
+    const envOffMock = makeMockCtx({ cwd, streamSimple: envOffSpy });
+    const envOffHarness = createExtensionHarness({ TEA_HOME: snoozeHome, TEA_PROMPT_SUGGESTIONS: "off" });
+    envOffHarness.emit("session_start", {}, envOffMock.ctx);
+    const envOffEditor = envOffMock.getEditor()!;
+    envOffHarness.emit("before_agent_start", { messageType: "user", prompt: "Fix auth" }, envOffMock.ctx);
+    envOffHarness.emit("agent_settled", { aborted: false }, envOffMock.ctx);
+    await flushMicroAndMacroTasks();
+    envOffEditor.handleInput("\t");
+    await vi.advanceTimersByTimeAsync(100);
+    envOffEditor.handleInput("\t");
+    expect(envOffSpy).not.toHaveBeenCalled();
+    await envOffHarness.runCommand("suggestions", "status", envOffMock.ctx);
+    expect(envOffMock.notifications.at(-1)?.message).toContain("TEA_PROMPT_SUGGESTIONS=off");
+
+    const envOnHome = makeTempDir("tea-sug-envon-home-");
+    const envOnMock = makeMockCtx({ cwd, streamSimple: snoozeSpy });
+    const envOnHarness = createExtensionHarness({ TEA_HOME: envOnHome, TEA_PROMPT_SUGGESTIONS: "on" });
+    envOnHarness.emit("session_start", {}, envOnMock.ctx);
+    envOnHarness.emit("before_agent_start", { messageType: "user", prompt: "Fix auth" }, envOnMock.ctx);
+    envOnHarness.emit("agent_settled", { aborted: false }, envOnMock.ctx);
+    await flushMicroAndMacroTasks();
+    expect(stripTerminalSequences(envOnMock.getEditor()!.render(120)[2] ?? "")).not.toContain("/suggestions off");
   });
 
   it("supports prefix-preserving inline ghost text, 1..3 multi-candidate Tab cycling, zero-cost /reload & session_tree restore, and Mode A cache-miss bypass", async () => {

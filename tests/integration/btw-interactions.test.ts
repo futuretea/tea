@@ -459,6 +459,15 @@ it("generates BTW next-message ghost suggestion after completed turn, accepts wi
   await Promise.resolve();
   await Promise.resolve();
   expect(streamSimple).toHaveBeenCalledTimes(2);
+
+  // Manual mode also disables BTW auto suggestions
+  writeFileSync(join(dir, "tea.local.json"), JSON.stringify({ promptSuggestion: { enabled: false, mode: "manual" } }), "utf8");
+  ui.input("Check manual mode");
+  ui.input("\r");
+  await vi.waitFor(() => expect(activeSide?.isBusy()).toBe(false));
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(streamSimple).toHaveBeenCalledTimes(2);
 });
 
 it("fails closed when promptSuggestion.model is unresolved and aborts in-flight BTW suggestions on typing", async () => {

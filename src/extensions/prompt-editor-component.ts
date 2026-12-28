@@ -18,6 +18,7 @@ import {
   type PromptSuggestionEditorBridge,
   type PromptSuggestionPrefixMatch,
   formatInlineGhostLine,
+  resolveGhostSuggestionBadges,
 } from "./tui/prompt-suggestion-controller.js";
 import { ComposerEffectsHost, type PromptEffectsState } from "./tui/terminal-ux/composer-effects-host.js";
 
@@ -335,6 +336,7 @@ export class TeaPromptEditor extends CustomEditor {
     if (this.matchesEditorAction(data, "tui.input.tab") || matchesKey(data, "right")) {
       this.lastEmptyEscAt = 0;
       this.lastEmptyTabAt = null;
+      this.suggestionBridge?.markAccepted?.();
       this.setText(match.fullText);
       this.acceptedSuggestionState = match.total > 1 ? { text: match.fullText, index: match.index } : null;
       this.tui.requestRender();
@@ -428,7 +430,7 @@ export class TeaPromptEditor extends CustomEditor {
   private resolveInlineGhostOverlay(
     renderedLineCount: number,
     targetInnerWidth: number,
-  ): { readonly typed: string; readonly suffix: string; readonly badge?: string } | undefined {
+  ): { readonly typed: string; readonly suffix: string; readonly badge?: string; readonly fallbackBadge?: string } | undefined {
     if (this.lastHiddenTop !== 0 || this.isShowingAutocomplete() || renderedLineCount !== 3) return undefined;
     const text = this.getText();
     if (!this.isSingleLineCursorAtEnd(text)) return undefined;
@@ -443,8 +445,8 @@ export class TeaPromptEditor extends CustomEditor {
     }
     const match = this.resolvePrefixSuggestionMatch(text);
     if (match) {
-      const badge = text.length === 0 && match.total > 1 ? ` · ${match.index + 1}/${match.total}` : undefined;
-      return { typed: text, suffix: match.suffix, ...(badge ? { badge } : {}) };
+      const badges = resolveGhostSuggestionBadges(text, match, Boolean(this.suggestionBridge?.shouldShowOffHint?.()));
+      return { typed: text, suffix: match.suffix, ...badges };
     }
     if (text.length === 0) {
       const loading = this.suggestionBridge?.getLoadingPlaceholder?.();

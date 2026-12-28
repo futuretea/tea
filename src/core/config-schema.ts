@@ -69,8 +69,11 @@ export interface BundledExtensionsConfig {
   teaLens: boolean;
 }
 
+export type PromptSuggestionSwitchMode = "on" | "manual" | "off";
+
 export interface PromptSuggestionConfig {
   enabled: boolean;
+  mode?: PromptSuggestionSwitchMode;
   model?: string;
 }
 

@@ -28,10 +28,30 @@ export interface InlineGhostLineOptions {
   readonly typed?: string;
   readonly suffix: string;
   readonly badge?: string;
+  readonly fallbackBadge?: string;
   readonly innerWidth: number;
   readonly paddingX: number;
   readonly focused: boolean;
   readonly theme?: GhostThemeLike;
+}
+
+export interface GhostBadgeSelection {
+  readonly badge?: string;
+  readonly fallbackBadge?: string;
+}
+
+export function resolveGhostSuggestionBadges(
+  typed: string,
+  match: PromptSuggestionPrefixMatch,
+  showOffHint: boolean,
+): GhostBadgeSelection {
+  if (typed.length > 0) return {};
+  const countBadge = match.total > 1 ? ` · ${match.index + 1}/${match.total}` : undefined;
+  if (!showOffHint) return countBadge ? { badge: countBadge } : {};
+  return {
+    badge: `${countBadge ?? ""} · /suggestions off`,
+    ...(countBadge ? { fallbackBadge: countBadge } : {}),
+  };
 }
 
 export function matchPrefixSuggestionInList(
@@ -56,15 +76,19 @@ export function matchPrefixSuggestionInList(
 function fitGhostSuffixAndBadge(
   suffix: string,
   badge: string,
+  fallbackBadge: string,
   available: number,
-): { readonly fittedSuffix: string; readonly badgeWidth: number } {
-  const rawBadgeWidth = badge ? visibleWidth(badge) : 0;
+): { readonly fittedSuffix: string; readonly badgeText: string; readonly badgeWidth: number } {
   const minBodyWidth = suffix ? visibleWidth(suffix) : 1;
-  if (rawBadgeWidth > 0 && minBodyWidth + rawBadgeWidth <= available) {
-    return { fittedSuffix: suffix, badgeWidth: rawBadgeWidth };
+  for (const candidate of [badge, fallbackBadge]) {
+    const w = candidate ? visibleWidth(candidate) : 0;
+    if (w > 0 && minBodyWidth + w <= available) {
+      return { fittedSuffix: suffix, badgeText: candidate, badgeWidth: w };
+    }
   }
   return {
     fittedSuffix: stripAllTerminalEscapes(truncateToWidth(suffix, available, "…")),
+    badgeText: "",
     badgeWidth: 0,
   };
 }
@@ -101,9 +125,10 @@ export function formatInlineGhostLine(options: InlineGhostLineOptions): string {
   }
   const dim = (text: string) => (options.theme && text ? options.theme.fg("dim", text) : text);
   const badge = options.badge ?? "";
-  const { fittedSuffix, badgeWidth } = fitGhostSuffixAndBadge(options.suffix, badge, contentWidth - typedWidth);
+  const fallbackBadge = options.fallbackBadge ?? "";
+  const { fittedSuffix, badgeText, badgeWidth } = fitGhostSuffixAndBadge(options.suffix, badge, fallbackBadge, contentWidth - typedWidth);
   const ghost = renderGhostSegment(fittedSuffix, options.focused, dim);
-  const renderedBadge = badgeWidth > 0 ? dim(badge) : "";
+  const renderedBadge = badgeWidth > 0 ? dim(badgeText) : "";
   const padRight = " ".repeat(Math.max(0, contentWidth - typedWidth - ghost.width - badgeWidth));
   return `${lrPad}${typed}${ghost.body}${renderedBadge}${padRight}${lrPad}`;
 }

@@ -3,8 +3,9 @@ import { redactHighConfidenceSecrets } from "../guard/secret-redact.js";
 
 export type PromptSuggestionMode = "main" | "btw";
 
-export const PROMPT_SUGGESTION_SKILLS_TOP_K = 12;
-export const PROMPT_SUGGESTION_SKILLS_MAX_CHARS = 1_200;
+export const PROMPT_SUGGESTION_SKILLS_TOP_K = 3;
+export const PROMPT_SUGGESTION_SKILLS_MIN_SCORE = 3;
+export const PROMPT_SUGGESTION_SKILLS_MAX_CHARS = 480;
 export const PROMPT_SUGGESTION_SKILL_DESC_MAX_CHARS = 90;
 
 const MAX_EDITED_PATHS = 5;
@@ -18,6 +19,14 @@ const MAX_SESSION_STATE_CHARS = 600;
 const ASCII_TOKEN_RE = /[a-z0-9]{2,}/g;
 const CJK_RUN_RE = /[\u4e00-\u9fff]{2,}/g;
 const READONLY_TOOLS = new Set(["read", "grep", "find", "ls", "web_search", "web_fetch", "read_referenced_session"]);
+const SKILL_QUERY_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "this", "that", "into", "over", "only", "when", "then", "also",
+  "code", "file", "files", "edit", "make", "help", "task", "work", "user", "info", "data", "item", "list",
+  "text", "line", "more", "some", "have", "will", "been", "were", "done", "just", "fix", "bug", "add",
+  "一下", "这个", "那个", "可以", "需要", "应该", "怎么", "什么", "如何", "使用", "进行", "通过", "支持",
+  "提供", "相关", "内容", "代码", "文件", "问题", "处理", "当前", "已经", "完成", "直接", "继续", "我们",
+  "帮我", "一个", "没有", "不要", "修改", "更新",
+]);
 
 export interface PromptSuggestionToolCallPart {
   readonly type: string;
@@ -329,12 +338,24 @@ export function formatSessionStateBlock(
 function tokenizeQuery(text: string): Set<string> {
   const tokens = new Set<string>();
   const lower = text.toLowerCase();
-  for (const match of lower.matchAll(ASCII_TOKEN_RE)) tokens.add(match[0]);
+  for (const match of lower.matchAll(ASCII_TOKEN_RE)) {
+    if (!SKILL_QUERY_STOPWORDS.has(match[0])) tokens.add(match[0]);
+  }
   for (const match of lower.matchAll(CJK_RUN_RE)) {
     const run = match[0];
-    for (let i = 0; i <= run.length - 2; i += 1) tokens.add(run.slice(i, i + 2));
+    for (let i = 0; i <= run.length - 2; i += 1) {
+      const gram = run.slice(i, i + 2);
+      if (!SKILL_QUERY_STOPWORDS.has(gram)) tokens.add(gram);
+    }
   }
   return tokens;
+}
+
+function matchesExactSkillName(queryLower: string, lowerName: string): boolean {
+  if (queryLower.includes(`/skill:${lowerName}`)) return true;
+  if (lowerName.length < 3 || SKILL_QUERY_STOPWORDS.has(lowerName)) return false;
+  const escaped = lowerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "u").test(queryLower);
 }
 
 function scoreSkill(
@@ -345,21 +366,21 @@ function scoreSkill(
 ): number {
   let score = 0;
   const lowerName = skill.name.toLowerCase();
-  if (queryLower.includes(lowerName)) score += 6;
+  if (matchesExactSkillName(queryLower, lowerName)) score += 6;
   for (const seg of lowerName.split(/[-_/:]+/u)) {
-    if (seg.length >= 2 && queryTokens.has(seg)) score += 3;
+    if (seg.length >= 3 && !SKILL_QUERY_STOPWORDS.has(seg) && queryTokens.has(seg)) score += 3;
   }
   if (skill.desc) {
     let descHits = 0;
     for (const token of tokenizeQuery(skill.desc)) {
       if (queryTokens.has(token)) {
         descHits += 1;
-        if (descHits >= 6) break;
+        if (descHits >= 4) break;
       }
     }
     score += descHits;
   }
-  if (lastSkills.has(skill.name)) score -= 2;
+  if (lastSkills.has(skill.name)) score -= 3;
   return score;
 }
 
@@ -388,18 +409,20 @@ export function rankSkillsForSuggestion(
   if (!skills || skills.length === 0) return "";
   const deduped = normalizeAndDedupeSkills(skills);
   if (deduped.length === 0) return "";
+  const trimmedQuery = queryText.trim();
+  if (!trimmedQuery) return "";
 
-  let ordered = deduped;
-  if (deduped.length > PROMPT_SUGGESTION_SKILLS_TOP_K) {
-    const queryLower = queryText.toLowerCase();
-    const queryTokens = tokenizeQuery(queryText);
-    const lastSkills = new Set(options?.lastInvokedSkills ?? []);
-    ordered = [...deduped]
-      .map((item) => ({ item, score: scoreSkill(item, queryLower, queryTokens, lastSkills) }))
-      .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.item.idx - b.item.idx))
-      .slice(0, PROMPT_SUGGESTION_SKILLS_TOP_K)
-      .map((entry) => entry.item);
-  }
+  const queryLower = trimmedQuery.toLowerCase();
+  const queryTokens = tokenizeQuery(trimmedQuery);
+  const lastSkills = new Set(options?.lastInvokedSkills ?? []);
+  const ordered = deduped
+    .map((item) => ({ item, score: scoreSkill(item, queryLower, queryTokens, lastSkills) }))
+    .filter((entry) => entry.score >= PROMPT_SUGGESTION_SKILLS_MIN_SCORE)
+    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.item.idx - b.item.idx))
+    .slice(0, PROMPT_SUGGESTION_SKILLS_TOP_K)
+    .map((entry) => entry.item);
+
+  if (ordered.length === 0) return "";
 
   const lines: string[] = [];
   let totalChars = 0;

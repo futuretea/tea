@@ -1,11 +1,20 @@
-import type { PromptSuggestionConfig } from "../config-schema.js";
+import type { PromptSuggestionConfig, PromptSuggestionSwitchMode } from "../config-schema.js";
 import { updateJsonObjectFileLocked } from "../fs-atomic.js";
 
 export type PromptSuggestionConfigTarget = "shared" | "local";
 
+export const PROMPT_SUGGESTION_ENV_VAR = "TEA_PROMPT_SUGGESTIONS";
+
 export interface PromptSuggestionConfigUpdate {
   readonly enabled?: boolean;
+  readonly mode?: PromptSuggestionSwitchMode;
   readonly model?: string | null;
+}
+
+export interface ResolvedPromptSuggestionMode {
+  readonly mode: PromptSuggestionSwitchMode;
+  readonly source: "env" | "config";
+  readonly envRaw?: string;
 }
 
 export interface PersistPromptSuggestionResult {
@@ -25,10 +34,45 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export function normalizePromptSuggestionSwitchMode(raw: unknown): PromptSuggestionSwitchMode | undefined {
+  if (typeof raw === "boolean") return raw ? "on" : "off";
+  if (typeof raw !== "string") return undefined;
+  const norm = raw.trim().toLowerCase();
+  if (norm === "on" || norm === "auto" || norm === "1" || norm === "true") return "on";
+  if (norm === "manual") return "manual";
+  if (norm === "off" || norm === "0" || norm === "false") return "off";
+  return undefined;
+}
+
+export function resolveEffectivePromptSuggestionMode(
+  config: Pick<PromptSuggestionConfig, "enabled" | "mode">,
+  env?: NodeJS.ProcessEnv,
+): ResolvedPromptSuggestionMode {
+  const rawEnv = env?.[PROMPT_SUGGESTION_ENV_VAR];
+  if (typeof rawEnv === "string" && rawEnv.trim().length > 0) {
+    const envMode = normalizePromptSuggestionSwitchMode(rawEnv);
+    if (envMode) return { mode: envMode, source: "env", envRaw: rawEnv.trim() };
+  }
+  const configMode = normalizePromptSuggestionSwitchMode(config.mode);
+  if (configMode) return { mode: configMode, source: "config" };
+  return { mode: config.enabled ? "on" : "off", source: "config" };
+}
+
 export function mergePromptSuggestionConfig(target: PromptSuggestionConfig, raw: unknown): void {
   if (!isRecord(raw)) return;
-  if (typeof raw.enabled === "boolean") {
+  const rawMode = typeof raw.mode === "string" ? normalizePromptSuggestionSwitchMode(raw.mode) : undefined;
+  if (rawMode === "on") {
+    target.enabled = true;
+    delete target.mode;
+  } else if (rawMode === "manual") {
+    target.enabled = false;
+    target.mode = "manual";
+  } else if (rawMode === "off") {
+    target.enabled = false;
+    delete target.mode;
+  } else if (typeof raw.enabled === "boolean") {
     target.enabled = raw.enabled;
+    delete target.mode;
   }
   if (typeof raw.model === "string") {
     const trimmed = raw.model.trim();
@@ -45,8 +89,18 @@ function applyPromptSuggestionPatch(
   update: PromptSuggestionConfigUpdate,
 ): void {
   const existing = isRecord(root.promptSuggestion) ? { ...root.promptSuggestion } : {};
-  if (typeof update.enabled === "boolean") {
+  if (update.mode === "on") {
+    existing.enabled = true;
+    delete existing.mode;
+  } else if (update.mode === "manual") {
+    existing.enabled = false;
+    existing.mode = "manual";
+  } else if (update.mode === "off") {
+    existing.enabled = false;
+    delete existing.mode;
+  } else if (typeof update.enabled === "boolean") {
     existing.enabled = update.enabled;
+    delete existing.mode;
   }
   if (update.model === null) {
     if (target === "local") existing.model = null;

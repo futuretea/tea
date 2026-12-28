@@ -335,7 +335,8 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
       "/ref",
       "/novel [<path> | list]",
       "/snake",
-      "/suggestions [on|off|status|model]",
+      "/suggestions [on|manual|off|status|model]",
+      "TEA_PROMPT_SUGGESTIONS",
     ]) {
       expect(helpRes.stdout).toContain(cmd);
     }

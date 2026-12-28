@@ -28,6 +28,18 @@ const CODE_FENCE_RE = /(?:^|\n)\s*(?:```|~~~)/u;
 const ASSISTANT_VOICE_PREFIX_RE =
   /^(?:let me\b|i(?:'ll| will| have|'ve| can| am|'m)\b|here(?:'s| is| are)\b|sure[,!:\s]|certainly[,!:\s]|of course[,!:\s]|好的[，, ]*我(?:来|会|已经|可以)|我(?:来帮你|已经|可以帮你|会先|先帮你))/iu;
 
+const META_LABEL_PREFIX_RE =
+  /^(?:you (?:could|can|might|may) (?:ask|type|try|say)\b|try asking\b|suggested (?:prompt|next|follow-?up)\s*[:：]|next (?:prompt|question)\s*[:：]|你(?:可以|不妨)(?:问|输入|试着问|接着问)\s*[:：]?|(?:建议|推荐)(?:输入|提问|提示词|追问)\s*[:：])/iu;
+
+const GENERIC_BOILERPLATE_ZH_RE =
+  /^(?:(?:请|帮我|麻烦)?(?:检查一下|检查下|看看|看下|确认一下|确认下)?(?:还有没有|有没有|还有什么|有什么)?(?:其他|别的|什么)?(?:问题|bug|风险|遗漏|需要注意的|需要改的|建议|优化点)(?:吗|呢)?|(?:请|帮我|麻烦)?(?:优化一下|改进一下|完善一下|重构一下|整理一下|总结一下|概括一下|解释一下|详细讲讲|展开讲讲|再说说|说详细点)(?:代码|内容|上面|这个|结果|方案)?)$/iu;
+
+const GENERIC_BOILERPLATE_EN_RE =
+  /^(?:(?:please\s+)?(?:check(?:\s+for)?\s+(?:any\s+)?(?:other\s+)?issues?|any\s+other\s+(?:issues?|suggestions?|thoughts?)|anything\s+else(?:\s+to\s+check)?|looks?\s+good|summarize\s+(?:this|that|the\s+above)|explain\s+(?:more|in\s+detail)|tell\s+me\s+more|optimize\s+(?:this|the\s+code)|refactor\s+(?:this|the\s+code)|review\s+(?:this|the\s+code)))$/iu;
+
+const POLITE_PREFIX_RE = /^(?:(?:请|帮我|麻烦你?|能帮我|能否)\s*|(?:please|can you|could you|would you)\s+)+/iu;
+const SENTENCE_SPLIT_RE = /(?:[。！？]+|[.!?]+(?=\s|$))/u;
+
 export type PromptSuggestionValidationResult =
   | { readonly ok: true; readonly text: string }
   | { readonly ok: false; readonly abstained: boolean };
@@ -53,6 +65,20 @@ export function readSuggestionTextContent(content: unknown): string {
 
 function normalizeForComparison(text: string): string {
   return text.toLowerCase().replace(/[\p{P}\s]/gu, "");
+}
+
+function normalizePromptCore(text: string): string {
+  return normalizeForComparison(text.trim().replace(POLITE_PREFIX_RE, ""));
+}
+
+function isGenericBoilerplate(text: string): boolean {
+  const trimmed = text.trim().replace(/[？?！!。.]+$/u, "").trim();
+  return Boolean(trimmed) && (GENERIC_BOILERPLATE_ZH_RE.test(trimmed) || GENERIC_BOILERPLATE_EN_RE.test(trimmed));
+}
+
+function hasTooManySentences(text: string): boolean {
+  const sentences = text.split(SENTENCE_SPLIT_RE).map((part) => part.trim()).filter(Boolean);
+  return sentences.length >= 3;
 }
 
 function normalizeMaxCandidates(raw: number | undefined): number {
@@ -135,9 +161,19 @@ function isValidCandidateText(
   options?: { readonly allowedSkillNames?: ReadonlySet<string>; readonly allowedCommands?: ReadonlySet<string> },
 ): boolean {
   if (!text || isAbstention(text)) return false;
-  if (text.length > PROMPT_SUGGESTION_MAX_CHARS) return false;
-  if (isNonActionSuggestion(text) || ASSISTANT_VOICE_PREFIX_RE.test(text)) return false;
-  if (previousNorm && normalizeForComparison(text) === previousNorm) return false;
+  if (text.length > PROMPT_SUGGESTION_MAX_CHARS || hasTooManySentences(text)) return false;
+  if (
+    isNonActionSuggestion(text) ||
+    isGenericBoilerplate(text) ||
+    ASSISTANT_VOICE_PREFIX_RE.test(text) ||
+    META_LABEL_PREFIX_RE.test(text)
+  ) {
+    return false;
+  }
+  const candidateCore = normalizePromptCore(text);
+  if (previousNorm && (normalizeForComparison(text) === previousNorm || (candidateCore && candidateCore === previousNorm))) {
+    return false;
+  }
   if (text.startsWith("/") && !isAllowedSlashSuggestion(text, options)) return false;
   return true;
 }
@@ -157,7 +193,7 @@ export function validatePromptSuggestion(
 
   const text = stripOuterQuotes(sanitizeSuggestionText(rawText));
   if (!text || isAbstention(text)) return { ok: false, abstained: true };
-  const prevNorm = previousUserText ? normalizeForComparison(previousUserText) : "";
+  const prevNorm = previousUserText ? normalizePromptCore(previousUserText) || normalizeForComparison(previousUserText) : "";
   if (!isValidCandidateText(text, prevNorm, options)) return { ok: false, abstained: false };
   return { ok: true, text };
 }
@@ -171,7 +207,7 @@ function collectValidatedCandidates(
     readonly allowedCommands?: ReadonlySet<string>;
   },
 ): string[] {
-  const prevNorm = previousUserText ? normalizeForComparison(previousUserText) : "";
+  const prevNorm = previousUserText ? normalizePromptCore(previousUserText) || normalizeForComparison(previousUserText) : "";
   const seen = new Set<string>();
   const accepted: string[] = [];
   for (const line of rawLines) {

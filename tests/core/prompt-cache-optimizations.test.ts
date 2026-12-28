@@ -72,8 +72,8 @@ describe("prompt-cache optimizations", () => {
 
     const built = buildRecentConversationPromptFromEntries(
       [
-        { type: "message", message: { role: "user", content: "Fix bug" } },
-        { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Fixed." }], stopReason: "stop" } },
+        { type: "message", message: { role: "user", content: "Review code for the auth bug" } },
+        { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Reviewed." }], stopReason: "stop" } },
       ],
       { availableSkills: [{ name: "review-code", description: "Review code" }] },
     );

@@ -2,7 +2,9 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import { resolveEffectivePromptSuggestionMode } from "../../core/config/prompt-suggestion-config.js";
 import { type RouteDefinitionConfig, isVirtualModelLike } from "../../core/config/routing/config.js";
+import type { PromptSuggestionSwitchMode } from "../../core/config-schema.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { recordSubagentUsage } from "../../core/guard/session/usage-bridge.js";
 import {
@@ -32,6 +34,7 @@ import {
   readSuggestionBranchEntries,
   readSuggestionSessionId,
   resolveConversationAnchor,
+  resolveGhostSuggestionBadges,
 } from "../../core/suggestion/suggestion-runtime.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 import type { WireSnapshotReader } from "../session/wire-snapshot-hub.js";
@@ -46,6 +49,7 @@ export {
   formatGhostPlaceholderLine,
   formatInlineGhostLine,
   registerSuggestionsCommand,
+  resolveGhostSuggestionBadges,
   type GhostThemeLike,
   type InlineGhostLineOptions,
   type PromptSuggestionPrefixMatch,
@@ -56,6 +60,8 @@ export interface PromptSuggestionEditorBridge {
   getVisibleSuggestions?(): readonly string[];
   matchPrefixSuggestion?(typed: string): PromptSuggestionPrefixMatch | undefined;
   getLoadingPlaceholder?(): string | undefined;
+  shouldShowOffHint?(): boolean;
+  markAccepted?(): void;
   triggerManual?(): boolean;
   dismiss?(): void;
 }
@@ -97,6 +103,10 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
   private uiPromptActive = false;
   private lastRunWasUserDriven = false;
   private lastModelError: string | undefined = undefined;
+  private consecutiveDismissals = 0;
+  private autoSnoozed = false;
+  private shownAutoTurnCount = 0;
+  private showOffHintEligible = false;
   private disposed = false;
 
   constructor(
@@ -117,45 +127,30 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     this.resultCache = resultCache;
   }
 
-  getVisibleSuggestion(): string | undefined {
-    return this.getVisibleSuggestions()[0];
-  }
+  getVisibleSuggestion(): string | undefined { return this.getVisibleSuggestions()[0]; }
+  getVisibleSuggestions(): readonly string[] { return this.disposed || this.isWorking || this.uiPromptActive ? [] : this.activeSuggestions; }
+  matchPrefixSuggestion(typed: string): PromptSuggestionPrefixMatch | undefined { return matchPrefixSuggestionInList(this.getVisibleSuggestions(), typed); }
+  getLoadingPlaceholder(): string | undefined { return this.disposed || this.isWorking || this.uiPromptActive || !this.manualLoading ? undefined : "Suggesting…"; }
 
-  getVisibleSuggestions(): readonly string[] {
-    if (this.disposed || this.isWorking || this.uiPromptActive) return [];
-    return this.activeSuggestions;
-  }
+  getLastModelError(): string | undefined { return this.lastModelError; }
+  clearLastModelError(): void { this.lastModelError = undefined; }
+  resetDismissBackoff(): void { this.consecutiveDismissals = 0; this.autoSnoozed = false; }
+  isAutoSnoozed(): boolean { return this.autoSnoozed; }
+  markAccepted(): void { this.resetDismissBackoff(); this.showOffHintEligible = false; }
+  shouldShowOffHint(): boolean { return this.showOffHintEligible; }
+  private notify(): void { this.onVisibilityChange(); }
 
-  matchPrefixSuggestion(typed: string): PromptSuggestionPrefixMatch | undefined {
-    return matchPrefixSuggestionInList(this.getVisibleSuggestions(), typed);
-  }
-
-  getLoadingPlaceholder(): string | undefined {
-    if (this.disposed || this.isWorking || this.uiPromptActive || !this.manualLoading) return undefined;
-    return "Suggesting…";
-  }
-
-  getLastModelError(): string | undefined {
-    return this.lastModelError;
-  }
-
-  clearLastModelError(): void {
-    this.lastModelError = undefined;
-  }
-
-  private notify(): void {
-    this.onVisibilityChange();
+  private resetSessionTracking(): void {
+    this.lastRunWasUserDriven = false;
+    this.consecutiveDismissals = 0;
+    this.autoSnoozed = false;
+    this.shownAutoTurnCount = 0;
+    this.showOffHintEligible = false;
   }
 
   private clearTimers(): void {
-    if (this.scheduledTimer !== null) {
-      clearTimeout(this.scheduledTimer);
-      this.scheduledTimer = null;
-    }
-    if (this.timeoutTimer !== null) {
-      clearTimeout(this.timeoutTimer);
-      this.timeoutTimer = null;
-    }
+    if (this.scheduledTimer !== null) { clearTimeout(this.scheduledTimer); this.scheduledTimer = null; }
+    if (this.timeoutTimer !== null) { clearTimeout(this.timeoutTimer); this.timeoutTimer = null; }
   }
 
   private abortPendingGeneration(): void {
@@ -189,13 +184,11 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     this.notify();
   }
 
-  private resolveScopeKey(cwd: string): string {
-    return `${resolveTeaHome(this.env)}\0${cwd}`;
-  }
+  private resolveScopeKey(cwd: string): string { return `${resolveTeaHome(this.env)}\0${cwd}`; }
 
   private tryRestoreCached(ctx: ExtensionContext | undefined): void {
     if (!ctx?.cwd || this.disposed || this.isWorking || this.uiPromptActive || !isInteractiveTuiMode(ctx)) return;
-    if (!isSuggestionCtxIdle(ctx) || !this.isDraftEmpty() || !this.isEnabledForCwd(ctx.cwd).enabled) return;
+    if (!isSuggestionCtxIdle(ctx) || !this.isDraftEmpty() || this.autoSnoozed || this.readSuggestionSettings(ctx.cwd).mode !== "on") return;
     const entries = readSuggestionBranchEntries(ctx);
     const sessionId = readSuggestionSessionId(ctx);
     const anchor = resolveConversationAnchor(entries, ctx.sessionManager?.getLeafId?.());
@@ -217,17 +210,15 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     this.resultCache.retire(this.resolveScopeKey(this.activeCtx.cwd), readSuggestionSessionId(this.activeCtx), anchor);
   }
 
-  onDraftChange(text: string): void {
-    if (text.length > 0) this.abortPendingGeneration();
-  }
+  onDraftChange(text: string): void { if (text.length > 0) this.abortPendingGeneration(); }
 
   onSessionStart(ctx?: ExtensionContext): void {
     this.activeCtx = ctx ?? null;
     this.disposed = false;
     this.isWorking = false;
     this.uiPromptActive = false;
-    this.lastRunWasUserDriven = false;
     this.lastModelError = undefined;
+    this.resetSessionTracking();
     this.modeACacheTracker.reset();
     this.cancelAndClear();
     this.tryRestoreCached(ctx);
@@ -235,7 +226,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
 
   onSessionTree(ctx?: ExtensionContext): void {
     if (ctx) this.activeCtx = ctx;
-    this.lastRunWasUserDriven = false;
+    this.resetSessionTracking();
     this.cancelAndClear();
     this.tryRestoreCached(ctx ?? this.activeCtx ?? undefined);
   }
@@ -245,55 +236,60 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     this.disposed = true;
     this.isWorking = false;
     this.uiPromptActive = false;
-    this.lastRunWasUserDriven = false;
+    this.resetSessionTracking();
     this.modeACacheTracker.reset();
     this.cancelAndClear();
   }
 
-  onUiPromptStart(): void {
-    this.uiPromptActive = true;
-    this.notify();
-  }
-
-  onUiPromptEnd(): void {
-    this.uiPromptActive = false;
-    this.notify();
-  }
+  onUiPromptStart(): void { this.uiPromptActive = true; this.notify(); }
+  onUiPromptEnd(): void { this.uiPromptActive = false; this.notify(); }
 
   onInput(): void {
+    if (this.activeSuggestions.length > 0) this.consecutiveDismissals = 0;
     this.cancelAndClear();
   }
 
   dismiss(): void {
+    const hadVisible = this.activeSuggestions.length > 0;
     this.retireActiveCache();
     this.cancelAndClear();
+    if (!hadVisible) return;
+    this.showOffHintEligible = false;
+    this.consecutiveDismissals += 1;
+    if (this.consecutiveDismissals >= 2 && !this.autoSnoozed && this.activeCtx?.cwd && this.readSuggestionSettings(this.activeCtx.cwd).mode === "on") {
+      this.autoSnoozed = true;
+      this.activeCtx.ui?.notify?.("Auto prompt suggestions paused for this session (Tab×2 triggers manually; run /suggestions manual or /suggestions off to save).", "info");
+    }
   }
 
   onBeforeAgentStart(event: { messageType?: string; prompt?: string }): void {
     const isUser = event.messageType === "user" && typeof event.prompt === "string" && event.prompt.trim().length > 0;
-    if (isUser) this.retireActiveCache();
+    if (isUser) {
+      if (this.activeSuggestions.length > 0) this.consecutiveDismissals = 0;
+      this.retireActiveCache();
+    }
     this.cancelAndClear();
     this.lastRunWasUserDriven = isUser;
   }
 
-  onAgentStart(): void {
-    this.isWorking = true;
-    this.cancelAndClear();
-  }
+  onAgentStart(): void { this.isWorking = true; this.cancelAndClear(); }
+  onAgentEnd(): void { this.isWorking = false; this.notify(); }
 
-  onAgentEnd(): void {
-    this.isWorking = false;
-    this.notify();
-  }
-
-  private isEnabledForCwd(cwd: string): {
-    enabled: boolean;
+  private readSuggestionSettings(cwd: string): {
+    mode: PromptSuggestionSwitchMode;
+    source: "env" | "config";
     model?: string;
     routingRoutes: readonly RouteDefinitionConfig[];
   } {
     const teaHome = resolveTeaHome(this.env);
     const effective = resolveEffectiveConfigCached(teaHome, cwd, this.env).effective;
-    return { ...effective.promptSuggestion, routingRoutes: effective.routing?.routes ?? [] };
+    const resolved = resolveEffectivePromptSuggestionMode(effective.promptSuggestion, this.env);
+    return {
+      mode: resolved.mode,
+      source: resolved.source,
+      model: effective.promptSuggestion.model,
+      routingRoutes: effective.routing?.routes ?? [],
+    };
   }
 
   private isStillCurrent(gen: number, sessionId: string, anchor: string, ctx: ExtensionContext): boolean {
@@ -350,7 +346,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
           sessionState,
           availableSkills,
           allowedCommands,
-          queryText: recent.latestUserText,
+          queryText: recent.skillQuery,
         });
 
     const controller = new AbortController();
@@ -394,7 +390,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     this.scheduledTimer = setTimeout(() => {
       this.scheduledTimer = null;
       if (!this.isStillCurrent(args.gen, args.sessionId, args.anchor, args.ctx)) return;
-      if (!this.isEnabledForCwd(args.ctx.cwd).enabled) return;
+      if (this.autoSnoozed || this.readSuggestionSettings(args.ctx.cwd).mode !== "on") return;
 
       const entries = readSuggestionBranchEntries(args.ctx);
       if (!hasStoppedFinalAssistant(entries)) return;
@@ -411,12 +407,13 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
   triggerManual(ctxOverride?: ExtensionContext): boolean {
     const ctx = ctxOverride ?? this.activeCtx;
     if (!this.canTriggerManual(ctx)) return false;
+    const cfg = this.readSuggestionSettings(ctx.cwd);
+    if (cfg.mode === "off") return false;
+    this.resetDismissBackoff();
     if (this.inFlight) {
       if (!this.manualLoading) { this.manualLoading = true; this.notify(); }
       return true;
     }
-
-    const cfg = this.isEnabledForCwd(ctx.cwd);
     const resolved = resolvePromptSuggestionModel({
       configuredModelRef: cfg.model,
       sessionModel: ctx.model,
@@ -453,9 +450,9 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     this.isWorking = false;
     const wasUserDriven = this.lastRunWasUserDriven;
     this.lastRunWasUserDriven = false;
-    if (!this.canScheduleSettled(event, ctx, wasUserDriven)) { this.notify(); return; }
-    const cfg = this.isEnabledForCwd(ctx.cwd);
-    if (!cfg.enabled) { this.notify(); return; }
+    if (!this.canScheduleSettled(event, ctx, wasUserDriven) || this.autoSnoozed) { this.notify(); return; }
+    const cfg = this.readSuggestionSettings(ctx.cwd);
+    if (cfg.mode !== "on") { this.notify(); return; }
     const entries = readSuggestionBranchEntries(ctx);
     if (!hasStoppedFinalAssistant(entries)) { this.notify(); return; }
 
@@ -545,7 +542,8 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       if (!response) return;
       if (input.controller.signal.aborted || !this.isStillCurrent(input.gen, input.sessionId, input.anchor, input.ctx)) return;
       const wasManual = input.manual || this.manualLoading;
-      if (!wasManual && !this.isEnabledForCwd(input.ctx.cwd).enabled) return;
+      const settings = this.readSuggestionSettings(input.ctx.cwd);
+      if (settings.mode === "off" || (!wasManual && (settings.mode !== "on" || this.autoSnoozed))) return;
 
       this.recordUsages(input.model, response.usages);
       const verdict = validatePromptSuggestions(response.message, input.latestUserText, {
@@ -562,6 +560,12 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       }
       const scopeKey = this.resolveScopeKey(input.ctx.cwd);
       this.manualLoading = false;
+      if (!wasManual) {
+        this.shownAutoTurnCount += 1;
+        this.showOffHintEligible = this.shownAutoTurnCount === 1 && settings.source === "config";
+      } else {
+        this.showOffHintEligible = false;
+      }
       this.activeSuggestions = verdict.texts;
       this.activeCacheCoord = { scopeKey, sessionId: input.sessionId, anchor: input.anchor };
       this.resultCache.set(scopeKey, input.sessionId, input.anchor, verdict.texts);

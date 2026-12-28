@@ -3,7 +3,12 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { resolveLocalConfigPath, resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { persistPromptSuggestionConfig } from "../../core/config/prompt-suggestion-config.js";
+import {
+  PROMPT_SUGGESTION_ENV_VAR,
+  persistPromptSuggestionConfig,
+  resolveEffectivePromptSuggestionMode,
+} from "../../core/config/prompt-suggestion-config.js";
+import type { PromptSuggestionConfig, PromptSuggestionSwitchMode } from "../../core/config-schema.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { loadNameListFile } from "../../core/mounts.js";
 import {
@@ -17,16 +22,19 @@ import { readSessionReadonlyMode } from "../session/branch-state.js";
 import { SKILL_INVOCATION_MESSAGE_TYPE } from "../session/skill-invocation.js";
 import { readSessionWorkflowRunPath } from "../workflow/active-run-state.js";
 
-const SUGGESTIONS_USAGE = "Usage: /suggestions [on | off | status | model <provider/model | reset>]";
+const SUGGESTIONS_USAGE = "Usage: /suggestions [on | manual | off | status | model <provider/model | reset>]";
 const TURN_HEADER_TYPE = "tea-turn-header";
 const GATE_BLOCKED_TYPE = "tea-gate-blocked";
 const SAFE_SUGGESTION_COMMANDS = new Set(["plan", "readonly", "gate", "rewind", "agents", "wf", "tasks"]);
 const MODEL_RESET_KEYWORDS = new Set(["reset", "default", "clear"]);
+const SWITCH_MODE_ACTIONS = new Set<PromptSuggestionSwitchMode>(["on", "manual", "off"]);
 
 export interface SuggestionsCommandControllerLike {
   getLastModelError(): string | undefined;
   clearLastModelError(): void;
   cancelAndClear(): void;
+  resetDismissBackoff?(): void;
+  isAutoSnoozed?(): boolean;
 }
 
 interface RawSessionEntry {
@@ -152,41 +160,63 @@ export function collectSessionStateForSuggestion(
   };
 }
 
+function formatModeLabel(mode: PromptSuggestionSwitchMode): string {
+  if (mode === "on") return "on";
+  if (mode === "manual") return "manual (Tab×2 only)";
+  return "off";
+}
+
 function formatSuggestionStatus(
-  cfg: { enabled: boolean; model?: string },
+  cfg: PromptSuggestionConfig,
+  env: NodeJS.ProcessEnv,
   ctx: ExtensionContext,
-  lastModelError: string | undefined,
+  controller: Pick<SuggestionsCommandControllerLike, "getLastModelError" | "isAutoSnoozed">,
 ): { message: string; level: "info" | "warning" } {
+  const effective = resolveEffectivePromptSuggestionMode(cfg, env);
+  const envNote =
+    effective.source === "env" && effective.envRaw
+      ? ` (overridden by ${PROMPT_SUGGESTION_ENV_VAR}=${sanitizeTerminalInlineText(effective.envRaw)})`
+      : "";
+  const snoozed = effective.mode === "on" && Boolean(controller.isAutoSnoozed?.());
   const modelLabel = cfg.model
     ? cfg.model
     : ctx.model
       ? `current session model (${ctx.model.provider}/${ctx.model.id})`
       : "current session model";
+  const baseMode = snoozed ? "on (paused for this session after repeated Esc)" : formatModeLabel(effective.mode);
+  const modeLabel = `${baseMode}${envNote}`;
+  const lastModelError = controller.getLastModelError();
   if (lastModelError) {
     const safeError = sanitizeTerminalInlineText(redactHighConfidenceSecrets(lastModelError).text);
-    const modeLabel = cfg.enabled ? "on" : "auto off (Tab×2 manual)";
     return {
       level: "warning",
       message: `Next-message suggestions: ${modeLabel} · model: ${modelLabel} · skipped: ${safeError}`,
     };
   }
+  const usageHint =
+    snoozed
+      ? "Tab×2 or /suggestions on resumes auto · /suggestions manual or /suggestions off to save"
+      : effective.mode === "on"
+        ? "Tab/→ accepts · Tab×2 triggers manually · /suggestions manual or /suggestions off"
+        : effective.mode === "manual"
+          ? "double-Tab on empty input triggers on demand · /suggestions on or /suggestions off"
+          : "completely disabled (auto, Tab×2, and /btw) · /suggestions on or /suggestions manual";
   return {
     level: "info",
-    message: cfg.enabled
-      ? `Next-message suggestions: on · model: ${modelLabel} · Tab/→ accepts · Tab×2 triggers manually · /suggestions off to disable auto`
-      : `Next-message suggestions: auto off (Tab×2 still triggers manually) · model: ${modelLabel} · /suggestions on to enable auto`,
+    message: `Next-message suggestions: ${modeLabel} · model: ${modelLabel} · ${usageHint}`,
   };
 }
 
 async function handleSuggestionsModelCommand(
   rest: string,
   localPath: string,
-  cfg: { enabled: boolean; model?: string },
+  cfg: PromptSuggestionConfig,
+  env: NodeJS.ProcessEnv,
   ctx: ExtensionContext,
   controller: SuggestionsCommandControllerLike,
 ): Promise<void> {
   if (!rest) {
-    const status = formatSuggestionStatus(cfg, ctx, controller.getLastModelError());
+    const status = formatSuggestionStatus(cfg, env, ctx, controller);
     ctx.ui.notify(`${status.message} · ${SUGGESTIONS_USAGE}`, status.level);
     return;
   }
@@ -220,13 +250,31 @@ async function handleSuggestionsModelCommand(
   ctx.ui.notify(`Next-message suggestion model set to ${canonicalRef} (saved to ${basename(saved.configPath)}).`, "info");
 }
 
+function formatModeSavedMessage(
+  mode: PromptSuggestionSwitchMode,
+  fileName: string,
+  envOverride: { readonly source: "env" | "config"; readonly envRaw?: string },
+): string {
+  const envSuffix =
+    envOverride.source === "env" && envOverride.envRaw
+      ? ` (note: ${PROMPT_SUGGESTION_ENV_VAR}=${sanitizeTerminalInlineText(envOverride.envRaw)} currently overrides this in this shell)`
+      : "";
+  if (mode === "on") {
+    return `Next-message suggestions set to on (auto + Tab×2 manual; saved to ${fileName})${envSuffix}.`;
+  }
+  if (mode === "manual") {
+    return `Next-message suggestions set to manual (auto off; double-Tab on empty input triggers on demand; saved to ${fileName})${envSuffix}.`;
+  }
+  return `Next-message suggestions turned off (auto, double-Tab, and /btw disabled; saved to ${fileName})${envSuffix}.`;
+}
+
 export function registerSuggestionsCommand(
   pi: ExtensionAPI,
   controller: SuggestionsCommandControllerLike,
   env: NodeJS.ProcessEnv,
 ): void {
   pi.registerCommand("suggestions", {
-    description: "Toggle, configure model, or inspect next-message input suggestions (/suggestions [on|off|status|model])",
+    description: "Toggle, set mode, configure model, or inspect next-message suggestions (/suggestions [on|manual|off|status|model])",
     getArgumentCompletions(prefix: string) {
       const normalized = prefix.trimStart().toLowerCase();
       if (normalized.startsWith("model ")) {
@@ -236,9 +284,10 @@ export function registerSuggestionsCommand(
         return filtered.length > 0 ? filtered : null;
       }
       const matches = [
-        { value: "on", label: "on", description: "Enable next-message suggestions (saved to tea.local.json)" },
-        { value: "off", label: "off", description: "Disable next-message suggestions (saved to tea.local.json)" },
-        { value: "status", label: "status", description: "Show current input suggestion status and model" },
+        { value: "on", label: "on", description: "Enable auto + Tab×2 next-message suggestions (saved to tea.local.json)" },
+        { value: "manual", label: "manual", description: "Disable auto; trigger on demand via empty-editor double-Tab (saved to tea.local.json)" },
+        { value: "off", label: "off", description: "Completely disable auto, double-Tab, and /btw suggestions (saved to tea.local.json)" },
+        { value: "status", label: "status", description: "Show current input suggestion mode and model" },
         { value: "model ", label: "model <provider/model|reset>", description: "Set or reset suggestion model (saved to tea.local.json)" },
       ].filter((item) => item.value.startsWith(normalized));
       return matches.length > 0 ? matches : null;
@@ -251,32 +300,29 @@ export function registerSuggestionsCommand(
       const teaHome = resolveTeaHome(env);
       const cfg = resolveEffectiveConfigCached(teaHome, ctx.cwd, env).effective.promptSuggestion;
       if (!action || action === "status") {
-        const status = formatSuggestionStatus(cfg, ctx, controller.getLastModelError());
+        const status = formatSuggestionStatus(cfg, env, ctx, controller);
         ctx.ui.notify(status.message, status.level);
         return;
       }
       const localPath = resolveLocalConfigPath(teaHome);
       if (action === "model") {
-        await handleSuggestionsModelCommand(rest, localPath, cfg, ctx, controller);
+        await handleSuggestionsModelCommand(rest, localPath, cfg, env, ctx, controller);
         return;
       }
-      if ((action !== "on" && action !== "off") || rest.length > 0) {
+      if (!SWITCH_MODE_ACTIONS.has(action as PromptSuggestionSwitchMode) || rest.length > 0) {
         ctx.ui.notify(SUGGESTIONS_USAGE, "warning");
         return;
       }
-      const enabled = action === "on";
-      const saved = await persistPromptSuggestionConfig(localPath, "local", { enabled });
+      const mode = action as PromptSuggestionSwitchMode;
+      const saved = await persistPromptSuggestionConfig(localPath, "local", { mode });
       if (!saved.ok) {
         ctx.ui.notify(`Failed to save suggestion setting: ${sanitizeTerminalInlineText(saved.error)}`, "error");
         return;
       }
-      if (!enabled) controller.cancelAndClear();
-      ctx.ui.notify(
-        enabled
-          ? `Next-message suggestions enabled (saved to ${basename(saved.configPath)}).`
-          : `Auto next-message suggestions disabled (double-Tab on empty input still triggers manually; saved to ${basename(saved.configPath)}).`,
-        "info",
-      );
+      if (mode !== "on") controller.cancelAndClear();
+      if (mode !== "off") controller.resetDismissBackoff?.();
+      const effectiveAfter = resolveEffectivePromptSuggestionMode({ enabled: mode === "on", ...(mode === "manual" ? { mode } : {}) }, env);
+      ctx.ui.notify(formatModeSavedMessage(mode, basename(saved.configPath), effectiveAfter), "info");
     },
   });
 }

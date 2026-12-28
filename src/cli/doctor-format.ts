@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { formatAgentProfileBadge } from "../core/agent-cards.js";
-import type { BundledExtensionsConfig, SubagentCapability, SubagentEffort } from "../core/config-schema.js";
+import type { BundledExtensionsConfig, PromptSuggestionConfig, PromptSuggestionSwitchMode, SubagentCapability, SubagentEffort } from "../core/config-schema.js";
+import { resolveEffectivePromptSuggestionMode } from "../core/config/prompt-suggestion-config.js";
 import type { DoctorWebCheck } from "../core/config/web/auth.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import type { SkillBudgetReport } from "../core/mounts.js";
@@ -45,6 +46,7 @@ export interface DoctorReport {
   };
   mcp: DoctorMcpReport;
   config: { sources: string[]; warnings: string[]; errors: string[] };
+  promptSuggestion: { mode: PromptSuggestionSwitchMode; source: "env" | "config"; model?: string };
   mounts: {
     packsCount: number;
     rulesCount: number;
@@ -82,6 +84,14 @@ export const DOCTOR_USAGE =
   "  --json            Output machine-readable JSON report\n" +
   "  --install-herdr   Install Herdr's official Pi status integration into <TEA_HOME>/extensions and exit\n" +
   "  -h, --help        Show this help message\n";
+
+export function buildDoctorPromptSuggestionReport(
+  config: PromptSuggestionConfig,
+  env: NodeJS.ProcessEnv,
+): DoctorReport["promptSuggestion"] {
+  const resolved = resolveEffectivePromptSuggestionMode(config, env);
+  return { mode: resolved.mode, source: resolved.source, ...(config.model ? { model: config.model } : {}) };
+}
 
 export function parseDoctorArgs(args: readonly string[]): {
   help: boolean;
@@ -223,6 +233,12 @@ function formatLensWorkspaceLine(lens: DoctorLensWorkspaceReport | undefined): s
   return `- Code Intelligence (tea-lens): ${parts.join(" | ")}`;
 }
 
+function formatPromptSuggestionDoctorLine(ps: DoctorReport["promptSuggestion"]): string {
+  const src = ps.source === "env" ? " via TEA_PROMPT_SUGGESTIONS" : "";
+  const model = ps.model ? ` | model=${sanitizeTerminalInlineText(ps.model)}` : "";
+  return `- Prompt Suggestions: ${ps.mode}${src}${model}`;
+}
+
 function formatDoctorHeaderLines(report: DoctorReport): string[] {
   const g = report.guardrails;
   const onOff = (flag: boolean) => (flag ? "on" : "off");
@@ -236,6 +252,7 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
     ...(lensLine ? [lensLine] : []),
     `- Profile (TEA_HOME): ${sanitizeTerminalInlineText(report.profile.teaHome)} | settings=${report.profile.settingsExists ? "yes" : "no"} | auth=${report.profile.authConfigured ? "configured" : "missing"}`,
     `- Config sources: ${safeSources.length > 0 ? safeSources.join(", ") : "defaults only"}`,
+    formatPromptSuggestionDoctorLine(report.promptSuggestion),
     formatMountsLine(report.mounts),
     `- Guardrails: readonly=${onOff(g.readonly)} | gitWriteAuth=${onOff(g.gitWriteAuth)} | secretDrop=${onOff(g.secretDrop)} | protectedPaths=${g.protectedPathsCount}${g.prefixRulesCount > 0 ? ` | prefixRules=${g.prefixRulesCount}` : ""}`,
     formatWebDoctorLine(report.webCheck),
