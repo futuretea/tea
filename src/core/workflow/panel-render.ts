@@ -3,8 +3,15 @@ import { type ActionHintItem, type MouseHitBox, renderFittedActionHints } from "
 import { sanitizeCardText } from "../guard/terminal-sanitize.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../tui/tui-primitives.js";
 import type { DiscoveredWorkflow, WorkflowSource } from "./catalog.js";
+import {
+  WORKFLOW_PANEL_FLASH_DURATION_MS,
+  type WorkflowEffectFrame,
+  formatAnimatedWorkflowBurstGlyph,
+} from "./effects.js";
 import { formatWorkflowNodeGlyph, renderWorkflowNodeRail } from "./run-render.js";
 import type { WorkflowNodeSnapshot, WorkflowRunSnapshot } from "./run-snapshot.js";
+
+const MAX_NODE_NAME_COL_WIDTH = 18;
 
 export type WorkflowPanelTab = "run" | "catalog";
 
@@ -31,18 +38,57 @@ function statusBadge(snapshot: WorkflowRunSnapshot, theme: FooterThemeAdapter): 
   return theme.bold(theme.fg("accent", "ACTIVE"));
 }
 
-function formatNodeRow(node: WorkflowNodeSnapshot, innerWidth: number, theme: FooterThemeAdapter): string {
-  const { glyph } = formatWorkflowNodeGlyph(node.status, theme);
+function formatNodeStatusLabel(status: string, isFlashing: boolean, theme: FooterThemeAdapter): string {
+  if (status === "waiting_decision") return theme.fg("warning", "waiting decision");
+  if (status === "running") return theme.fg("accent", "running");
+  if (status === "done") return isFlashing ? theme.fg("success", "done") : theme.fg("dim", "done");
+  if (status === "ready") return theme.fg("muted", "ready");
+  return theme.fg("dim", sanitizeSingleLine(status));
+}
+
+function formatNodeRowRightMeta(
+  node: WorkflowNodeSnapshot,
+  leftWidth: number,
+  innerWidth: number,
+  theme: FooterThemeAdapter,
+): string {
+  const visitsPart = node.maxVisits !== undefined ? `${node.visits}/${node.maxVisits}` : `${node.visits}`;
+  const visitsText = `visits ${visitsPart}`;
+  const compactRight = theme.fg("dim", `${visitsText} `);
+  if (!node.lastExecutor) return compactRight;
+  const fullRight = theme.fg("dim", `${visitsText}  @${sanitizeSingleLine(node.lastExecutor)} `);
+  return leftWidth + 3 + measureVisibleWidth(fullRight) <= innerWidth ? fullRight : compactRight;
+}
+
+function formatNodeRow(
+  node: WorkflowNodeSnapshot,
+  innerWidth: number,
+  nameColWidth: number,
+  theme: FooterThemeAdapter,
+  effectFrame?: WorkflowEffectFrame | null,
+): string {
+  const isFlashing = Boolean(
+    effectFrame
+    && effectFrame.elapsedMs < WORKFLOW_PANEL_FLASH_DURATION_MS
+    && effectFrame.completedIds.has(node.nodeId),
+  );
+  const glyph = isFlashing && effectFrame
+    ? formatAnimatedWorkflowBurstGlyph(effectFrame, theme)
+    : formatWorkflowNodeGlyph(node.status, theme).glyph;
   const safeId = sanitizeSingleLine(node.nodeId);
-  const nameText = node.status === "running" ? theme.bold(theme.fg("text", safeId)) : theme.fg("text", safeId);
+  const idPad = " ".repeat(Math.max(0, nameColWidth - measureVisibleWidth(safeId)));
+  const nameColor = isFlashing ? "success" : node.status === "done" ? "muted" : "text";
+  const nameText = isFlashing || node.status === "running" || node.status === "waiting_decision"
+    ? theme.bold(theme.fg(nameColor, safeId))
+    : theme.fg(nameColor, safeId);
   const modeTag = node.executionMode === "delegated"
     ? node.readonly ? "delegated·ro" : "delegated"
     : "coord";
   const skillPart = node.skill ? `:${sanitizeSingleLine(node.skill)}` : "";
-  const visitsPart = node.maxVisits !== undefined ? `${node.visits}/${node.maxVisits}` : `${node.visits}`;
-  const execPart = node.lastExecutor ? `  ${theme.fg("dim", `@${sanitizeSingleLine(node.lastExecutor)}`)}` : "";
-  const left = `  ${glyph} ${nameText}  ${theme.fg("muted", `[${modeTag}${skillPart}]`)}  ${theme.fg("dim", `${sanitizeSingleLine(node.status)} · visits ${visitsPart}`)}${execPart}`;
-  return truncateAnsiToWidth(left, innerWidth);
+  const statusText = formatNodeStatusLabel(node.status, isFlashing, theme);
+  const left = `  ${glyph}  ${nameText}${idPad}  ${theme.fg("muted", `[${modeTag}${skillPart}]`)}  ${statusText}`;
+  const right = formatNodeRowRightMeta(node, measureVisibleWidth(left), innerWidth, theme);
+  return alignRowWithDroppableHint(left, right, innerWidth, 3);
 }
 
 export function renderWorkflowPanelHeader(args: {
@@ -82,6 +128,7 @@ export function renderWorkflowRunTabLines(
   snapshot: WorkflowRunSnapshot | null,
   innerWidth: number,
   theme: FooterThemeAdapter,
+  effectFrame?: WorkflowEffectFrame | null,
 ): string[] {
   if (!snapshot) {
     return [
@@ -89,35 +136,51 @@ export function renderWorkflowRunTabLines(
       truncateAnsiToWidth(`  ${theme.fg("dim", "Press Tab to browse the Catalog and run or create a workflow.")}`, innerWidth),
     ];
   }
-  const sep = theme.fg("dim", " · ");
   const budgetText = snapshot.budget.limit !== undefined
     ? `budget ${snapshot.budget.used}/${snapshot.budget.limit}`
     : `budget ${snapshot.budget.used}`;
-  const lines: string[] = [
-    truncateAnsiToWidth(
-      `  ${theme.bold(theme.fg("text", sanitizeSingleLine(snapshot.workflowId)))} ${theme.fg("dim", `(${sanitizeSingleLine(snapshot.runId)})`)}${sep}${statusBadge(snapshot, theme)}${sep}${theme.fg("dim", `rev ${snapshot.revision}`)}${sep}${theme.fg("muted", budgetText)}`,
-      innerWidth,
-    ),
-  ];
+  const headerLeft = `  ${theme.bold(theme.fg("text", sanitizeSingleLine(snapshot.workflowId)))}  ${theme.fg("dim", sanitizeSingleLine(snapshot.runId))}  ${statusBadge(snapshot, theme)}`;
+  const headerRight = `${theme.fg("dim", `rev ${snapshot.revision}`)}  ${theme.fg("muted", budgetText)} `;
+  const lines: string[] = [alignRowWithDroppableHint(headerLeft, headerRight, innerWidth, 3)];
 
-  const rail = renderWorkflowNodeRail(snapshot.nodes, theme, 8);
+  const panelEffectFrame =
+    effectFrame && effectFrame.elapsedMs < WORKFLOW_PANEL_FLASH_DURATION_MS ? effectFrame : null;
+  const rail = renderWorkflowNodeRail(snapshot.nodes, theme, 8, panelEffectFrame);
   if (rail) lines.push(truncateAnsiToWidth(`  ${rail}`, innerWidth));
 
   lines.push("");
-  lines.push(truncateAnsiToWidth(`  ${theme.fg("dim", `Nodes (${snapshot.nodeStats.done}/${snapshot.nodeStats.total} done)`)}`, innerWidth));
+  const countText = `Nodes (${snapshot.nodeStats.done}/${snapshot.nodeStats.total} done)`;
+  const countHeader = panelEffectFrame?.isBurstBright
+    ? theme.bold(theme.fg("success", countText))
+    : theme.fg("dim", countText);
+  lines.push(truncateAnsiToWidth(`  ${countHeader}`, innerWidth));
+  const nameColWidth = Math.min(
+    MAX_NODE_NAME_COL_WIDTH,
+    Math.max(0, ...snapshot.nodes.map((node) => measureVisibleWidth(sanitizeSingleLine(node.nodeId)))),
+  );
   for (const node of snapshot.nodes) {
-    lines.push(formatNodeRow(node, innerWidth, theme));
+    lines.push(formatNodeRow(node, innerWidth, nameColWidth, theme, panelEffectFrame));
   }
 
   if (snapshot.pendingDecisions.length > 0) {
     lines.push("");
     lines.push(truncateAnsiToWidth(`  ${theme.bold(theme.fg("warning", "Pending Decision"))}`, innerWidth));
     for (const d of snapshot.pendingDecisions) {
-      lines.push(truncateAnsiToWidth(`  ${theme.fg("warning", "◐")} ${theme.fg("text", `${sanitizeSingleLine(d.id)} (${sanitizeSingleLine(d.nodeId)})`)}: ${theme.fg("muted", sanitizeSingleLine(d.promptPreview || "(no prompt)"))}`, innerWidth));
+      lines.push(
+        truncateAnsiToWidth(
+          `  ${theme.fg("warning", "◐")}  ${theme.fg("text", `${sanitizeSingleLine(d.id)} (${sanitizeSingleLine(d.nodeId)})`)}  ${theme.fg("muted", sanitizeSingleLine(d.promptPreview || "(no prompt)"))}`,
+          innerWidth,
+        ),
+      );
     }
   } else if (snapshot.status === "blocked") {
     lines.push("");
-    lines.push(truncateAnsiToWidth(`  ${theme.bold(theme.fg("error", "Blocked"))}: ${theme.fg("text", sanitizeSingleLine(snapshot.blockReason ?? "workflow blocked"))}`, innerWidth));
+    lines.push(
+      truncateAnsiToWidth(
+        `  ${theme.bold(theme.fg("error", "Blocked"))}  ${theme.fg("text", sanitizeSingleLine(snapshot.blockReason ?? "workflow blocked"))}`,
+        innerWidth,
+      ),
+    );
   }
 
   lines.push("");
@@ -150,14 +213,14 @@ function renderCatalogRowLine(
     const safeName = sanitizeSingleLine(row.entry.name);
     const name = selected ? theme.bold(theme.fg("text", safeName)) : theme.fg("text", safeName);
     const desc = theme.fg("dim", ` — ${sanitizeSingleLine(row.entry.description)}`);
-    return truncateAnsiToWidth(` ${cursor} ${name} ${badge}${desc}`, innerWidth);
+    return truncateAnsiToWidth(`  ${cursor} ${name}  ${badge}${desc}`, innerWidth);
   }
   const badgeColor = row.run.status === "blocked" ? "error" : row.run.status === "active" ? "accent" : "warning";
   const badge = theme.fg(badgeColor, `[run:${row.run.status}]`);
   const safeTitle = `${sanitizeSingleLine(row.run.workflowId)}/${sanitizeSingleLine(row.run.runId)}`;
   const title = selected ? theme.bold(theme.fg("text", safeTitle)) : theme.fg("text", safeTitle);
   const prog = theme.fg("dim", ` (${row.run.nodeStats.done}/${row.run.nodeStats.total} done · attach)`);
-  return truncateAnsiToWidth(` ${cursor} ${title} ${badge}${prog}`, innerWidth);
+  return truncateAnsiToWidth(`  ${cursor} ${title}  ${badge}${prog}`, innerWidth);
 }
 
 export function renderWorkflowCatalogSection(args: {

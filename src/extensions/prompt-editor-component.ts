@@ -1,6 +1,6 @@
 import { CustomEditor, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, matchesKey } from "@earendil-works/pi-tui";
-import { DEFAULT_EFFECTS_PRESET } from "../core/config/display-config.js";
+import { DEFAULT_EFFECTS_PRESET, type PowerBurstKind } from "../core/config/display-config.js";
 import { resolvePositiveTerminalRows } from "../core/tui/action-hint.js";
 import { measureVisibleWidth } from "../core/tui/tui-primitives.js";
 import {
@@ -124,7 +124,7 @@ export class TeaPromptEditor extends CustomEditor {
     this.effectsHost.dispose();
   }
 
-  triggerPowerBurst(kind: "todo_item" | "todo_complete"): void {
+  triggerPowerBurst(kind: PowerBurstKind): void {
     this.effectsHost.triggerPowerBurst(kind, this.lastRenderWidth);
   }
 

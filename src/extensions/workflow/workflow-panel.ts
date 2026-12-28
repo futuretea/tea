@@ -26,23 +26,17 @@ import { formatWorkflowStatusReport } from "../../core/workflow/run-render.js";
 import type { WorkflowRunSnapshot } from "../../core/workflow/run-snapshot.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
 import {
+  type WorkflowPanelAction,
+  WorkflowPanelFlashController,
   assembleWorkflowPanelFrame,
   clampWorkflowPanelRow,
+  resolveCatalogShortcutAction,
+  resolveRunTabAction,
   resolveWorkflowDialogLayout,
   workflowLiveStateFingerprint,
 } from "./workflow-panel-layout.js";
 
-export type WorkflowPanelAction =
-  | { readonly kind: "close" }
-  | { readonly kind: "run"; readonly name: string }
-  | { readonly kind: "new" }
-  | { readonly kind: "save" }
-  | { readonly kind: "attach"; readonly runPath: string }
-  | { readonly kind: "answer" }
-  | { readonly kind: "amend" }
-  | { readonly kind: "resume"; readonly runPath?: string }
-  | { readonly kind: "stop" }
-  | { readonly kind: "detach" };
+export type { WorkflowPanelAction };
 
 export interface WorkflowPanelTui {
   requestRender(): void;
@@ -60,7 +54,10 @@ export interface WorkflowPanelInput {
   };
   readonly initialTab?: WorkflowPanelTab;
   readonly signal?: AbortSignal;
-  readonly registerCloser?: (closer: (() => void) | null) => void;
+  readonly registerCloser?: (closer: (() => void) | null, expected?: () => void) => void;
+  readonly registerClearEffect?: (clearEffect: (() => void) | null, expected?: () => void) => void;
+  readonly isEffectsEnabled?: () => boolean;
+  readonly now?: () => number;
 }
 
 const WORKFLOW_LIVE_REFRESH_MS = 1500;
@@ -75,23 +72,6 @@ interface UiWithCustomPanel {
       done: (result: T) => void,
     ) => WorkflowDashboardOverlay,
   ) => Promise<T>;
-}
-
-function resolveRunTabAction(data: string, run: WorkflowRunSnapshot): WorkflowPanelAction | null {
-  const isEnter = matchesKey(data, "enter");
-  if ((data === "a" || isEnter) && run.pendingDecisions.length > 0) return { kind: "answer" };
-  if (data === "r" && run.status === "active") return { kind: "resume", runPath: run.runPath };
-  if (data === "m" && run.status === "active") return { kind: "amend" };
-  if (data === "x" && (run.status === "active" || run.status === "blocked")) return { kind: "stop" };
-  if (data === "d") return { kind: "detach" };
-  return null;
-}
-
-function resolveCatalogShortcutAction(data: string, row: WorkflowCatalogRow | undefined): WorkflowPanelAction | null {
-  if (data === "n") return { kind: "new" };
-  if (data === "s") return { kind: "save" };
-  if (!matchesKey(data, "enter") || !row) return null;
-  return row.kind === "workflow" ? { kind: "run", name: row.entry.name } : { kind: "attach", runPath: row.run.runPath };
 }
 
 export class WorkflowDashboardOverlay {
@@ -126,7 +106,8 @@ export class WorkflowDashboardOverlay {
   private catalogEndRow = 3;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private lastLiveFingerprint = "";
-  private runLinesCache: { run: WorkflowRunSnapshot | null; width: number; theme: FooterThemeAdapter; lines: string[] } | null = null;
+  private readonly flash: WorkflowPanelFlashController;
+  private runLinesCache: { run: WorkflowRunSnapshot | null; width: number; theme: FooterThemeAdapter; fxKey: string; lines: string[] } | null = null;
   private previewLinesCache: { text: string; lines: string[] } | null = null;
 
   constructor(
@@ -135,6 +116,9 @@ export class WorkflowDashboardOverlay {
     private readonly input: WorkflowPanelInput,
     private readonly done: (action: WorkflowPanelAction) => void,
   ) {
+    this.flash = new WorkflowPanelFlashController(input.now ?? Date.now, () => {
+      if (!this.closed) this.tui.requestRender();
+    });
     this.activeRun = input.activeRun;
     this.tab =
       input.initialTab ??
@@ -173,8 +157,10 @@ export class WorkflowDashboardOverlay {
     if (fp === this.lastLiveFingerprint) return;
     this.lastLiveFingerprint = fp;
     this.runLinesCache = null;
+    const prevActiveRun = this.activeRun;
     const prevKey = this.selectedRowKey();
     this.activeRun = next.activeRun;
+    this.flash.observeTransition(prevActiveRun, next.activeRun, this.input.isEffectsEnabled?.() ?? false);
     this.rows = buildWorkflowCatalogRows(this.input.catalog, next.discoveredRuns, this.activeRun?.runPath ?? null);
     if (prevKey) {
       const idx = this.rows.findIndex((r) => this.rowKey(r) === prevKey);
@@ -222,10 +208,16 @@ export class WorkflowDashboardOverlay {
     this.done(action);
   }
 
+  clearEffect(requestRender = true): void {
+    this.runLinesCache = null;
+    this.flash.clear(requestRender);
+  }
+
   dispose(): void {
     if (this.closed) return;
     this.closed = true;
     this.stopLiveRefresh();
+    this.flash.dispose();
     this.previewGen += 1;
     this.cancelPreviewLoad();
     if (this.input.signal && this.parentAbortListener) {
@@ -417,12 +409,13 @@ export class WorkflowDashboardOverlay {
   }
 
   private getRunTabLines(innerWidth: number): string[] {
+    const fxKey = this.flash.getCacheKey();
     const hit = this.runLinesCache;
-    if (hit && hit.run === this.activeRun && hit.width === innerWidth && hit.theme === this.theme) {
+    if (hit && hit.run === this.activeRun && hit.width === innerWidth && hit.theme === this.theme && hit.fxKey === fxKey) {
       return hit.lines;
     }
-    const lines = renderWorkflowRunTabLines(this.activeRun, innerWidth, this.theme);
-    this.runLinesCache = { run: this.activeRun, width: innerWidth, theme: this.theme, lines };
+    const lines = renderWorkflowRunTabLines(this.activeRun, innerWidth, this.theme, this.flash.getFrame());
+    this.runLinesCache = { run: this.activeRun, width: innerWidth, theme: this.theme, fxKey, lines };
     return lines;
   }
 
@@ -530,16 +523,22 @@ export async function openWorkflowDashboardOverlay(
   if (typeof ui.custom !== "function") return null;
   const mergedInput: WorkflowPanelInput = { ...input, signal: mergedSignal };
   let overlayRef: WorkflowDashboardOverlay | null = null;
+  let registeredCloser: (() => void) | null = null;
+  let registeredClearEffect: (() => void) | null = null;
   try {
     const result = await ui.custom<WorkflowPanelAction | undefined>((tui, theme, _kb, done) => {
       const overlay = new WorkflowDashboardOverlay(tui, theme, mergedInput, done);
       overlayRef = overlay;
-      input.registerCloser?.(() => overlay.forceClose());
+      registeredCloser = () => overlay.forceClose();
+      registeredClearEffect = () => overlay.clearEffect();
+      input.registerCloser?.(registeredCloser);
+      input.registerClearEffect?.(registeredClearEffect);
       return overlay;
     });
     return result ?? { kind: "close" };
   } finally {
-    input.registerCloser?.(null);
+    if (registeredClearEffect) input.registerClearEffect?.(null, registeredClearEffect);
+    if (registeredCloser) input.registerCloser?.(null, registeredCloser);
     (overlayRef as WorkflowDashboardOverlay | null)?.dispose();
     overlayRef = null;
   }

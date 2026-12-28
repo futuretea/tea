@@ -1,3 +1,5 @@
+import type { PowerBurstKind } from "../../../core/config/display-config.js";
+
 export const POWER_FRAME_INTERVAL_MS = 36;
 export const POWER_COMBO_IDLE_TICK_MS = 100;
 export const POWER_COMBO_TIMEOUT_MS = 2500;
@@ -196,10 +198,10 @@ export class PowerModeEngine {
     }
   }
 
-  spawnTodoBurst(kind: "todo_item" | "todo_complete", width: number, nowMs: number): void {
+  spawnTodoBurst(kind: PowerBurstKind, width: number, nowMs: number): void {
     this.prune(nowMs);
     const safeW = Math.max(20, width);
-    if (kind === "todo_item") {
+    if (kind === "todo_item" || kind === "workflow_node") {
       const center = Math.floor(safeW * 0.45);
       for (let i = 0; i < 6; i += 1) {
         this.pushParticle({

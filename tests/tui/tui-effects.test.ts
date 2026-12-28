@@ -522,9 +522,20 @@ describe("typing micro-effects (pure state, hairline rendering & TeaPromptEditor
     expect(createdEditor!.render(60)[1]).toBe("");
     for (const fn of handlers.get("ui_prompt_end") ?? []) await fn({}, ctx);
 
-    // After ui_prompt_end, Todo bursts resume firing particles and border sweep
+    // After ui_prompt_end, Todo and Workflow bursts resume firing particles and border sweep
     pi.events.emit(TUI_POWER_BURST_EVENT, { kind: "todo_complete", count: 1 });
     expect(createdEditor!.render(60)[0]).toContain("<accent>");
+    vi.advanceTimersByTime(60);
+    expect(stripAnsi(createdEditor!.render(60)[1]!).trim().length).toBeGreaterThan(0);
+
+    createdEditor!.disposeEffects();
+    pi.events.emit(TUI_POWER_BURST_EVENT, { kind: "workflow_complete", count: 1 });
+    expect(createdEditor!.render(60)[0]).toContain("<accent>");
+    vi.advanceTimersByTime(60);
+    expect(stripAnsi(createdEditor!.render(60)[1]!).trim().length).toBeGreaterThan(0);
+
+    createdEditor!.disposeEffects();
+    pi.events.emit(TUI_POWER_BURST_EVENT, { kind: "workflow_node", count: 1 });
     vi.advanceTimersByTime(60);
     expect(stripAnsi(createdEditor!.render(60)[1]!).trim().length).toBeGreaterThan(0);
 
@@ -1091,12 +1102,22 @@ describe("Power Mode Form B (particle sky, combo meter, OKLCH ink glow, mouse of
     expect(engine.getComboSnapshot(t + 20 + POWER_COMBO_TIMEOUT_MS + 10)).toBeNull();
     expect(engine.getNextFrameDelayMs(t + 20 + POWER_COMBO_TIMEOUT_MS + 10)).toBeNull();
 
-    // Todo complete launches multi-volley fireworks across width
+    // Todo and Workflow completions launch fireworks across width
     const fireT = 20_000;
     engine.spawnTodoBurst("todo_complete", 80, fireT);
     expect(engine.getSweepProgress(fireT)).toBe(0);
     expect(engine.sampleParticles(fireT + 300).length).toBeGreaterThan(0);
     expect(engine.sampleParticles(fireT + 560).length).toBeGreaterThan(0);
+
+    engine.reset();
+    engine.spawnTodoBurst("workflow_node", 80, fireT);
+    expect(engine.getSweepProgress(fireT)).toBeNull();
+    expect(engine.sampleParticles(fireT + 80).length).toBeGreaterThan(0);
+
+    engine.reset();
+    engine.spawnTodoBurst("workflow_complete", 80, fireT);
+    expect(engine.getSweepProgress(fireT)).toBe(0);
+    expect(engine.sampleParticles(fireT + 300).length).toBeGreaterThan(0);
   });
 
   it("renders width-bounded sky row, OKLCH ink glow preserving CJK + CURSOR_MARKER, across all presets", () => {
@@ -1705,12 +1726,18 @@ describe("BTW drawer composer effects (Power Mode, subtle mode, short-terminal f
     expect(subtleRows[subtleRows.length - 3]).toContain(`\x1b[1m${accentAnsi}`);
     expect(stripAnsi(subtleRows[subtleRows.length - 2]!)).toContain("> abc");
 
-    // Live /effects power + Todo fireworks burst populates BTW sky row when mounted & focused
+    // Live /effects power + Todo & Workflow fireworks bursts populate BTW sky row when mounted & focused
     pi.events.emit(TUI_EFFECTS_CHANGED_EVENT, { mode: "power", preset: "flames", enabled: true });
     pi.events.emit(TUI_POWER_BURST_EVENT, { kind: "todo_complete", count: 1 });
     vi.advanceTimersByTime(60);
     const burstRows = mountedOverlay!.render(60);
     expect(stripAnsi(burstRows[burstRows.length - 3]!).trim().length).toBeGreaterThan(0);
+
+    mountedOverlay!.disposeEffects();
+    pi.events.emit(TUI_POWER_BURST_EVENT, { kind: "workflow_complete", count: 1 });
+    vi.advanceTimersByTime(60);
+    const wfBurstRows = mountedOverlay!.render(60);
+    expect(stripAnsi(wfBurstRows[wfBurstRows.length - 3]!).trim().length).toBeGreaterThan(0);
 
     // Minimize via Ctrl+\ -> Todo bursts while minimized do NOT tick overlay
     shortcuts.get("ctrl+\\")!.handler(ctx);

@@ -1,5 +1,5 @@
 import type { BtwExchange, BtwStreamEvent, BtwThreadMode } from "../../core/btw/side-session.js";
-import { DEFAULT_EFFECTS_PRESET } from "../../core/config/display-config.js";
+import { DEFAULT_EFFECTS_PRESET, type PowerBurstKind } from "../../core/config/display-config.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import {
   type MouseHitBox,
@@ -125,7 +125,7 @@ export class TeaBtwOverlay {
   }
   disposeEffects(): void { this.effectsHost.dispose(); }
   refreshEffects(): void { if (this.mounted) this.tui.requestRender(); }
-  triggerPowerBurst(kind: "todo_item" | "todo_complete"): void {
+  triggerPowerBurst(kind: PowerBurstKind): void {
     if (this.mounted && this.focused) this.effectsHost.triggerPowerBurst(kind, this.lastRenderWidth);
   }
   refreshSuggestion(): void { if (this.mounted) this.tui.requestRender(); }

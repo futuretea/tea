@@ -6,6 +6,7 @@ import {
   DEFAULT_EFFECTS_PRESET,
   TUI_EFFECTS_CHANGED_EVENT,
   TUI_POWER_BURST_EVENT,
+  isPowerBurstKind,
   isTerminalColorDisabled,
   normalizeEffectsDisplayMode,
   normalizeEffectsPreset,
@@ -329,7 +330,7 @@ function createBtwEffectsController(
   const handlePowerBurst = (payload: unknown) => {
     const { overlay, mounted } = getTarget();
     const kind = (payload as { kind?: unknown } | undefined)?.kind;
-    if (mounted && (kind === "todo_item" || kind === "todo_complete")) overlay?.triggerPowerBurst(kind);
+    if (mounted && isPowerBurstKind(kind)) overlay?.triggerPowerBurst(kind);
   };
 
   const subscribe = () => {

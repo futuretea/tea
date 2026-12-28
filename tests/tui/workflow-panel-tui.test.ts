@@ -109,8 +109,14 @@ describe("Workflow TUI panel, live node rail widget, and slash completions", () 
 
     const wide = renderWorkflowActiveWidgetLines(snap, 140, plainTheme);
     expect(wide).toHaveLength(1);
-    expect(wide[0]).toContain("✓write → ●review → ·gate");
+    expect(wide[0]).toContain("▸ /wf  review-cycle  1/3   ●  review (@tea-subagent:code-reviewer:openai/gpt-5)");
+    expect(wide[0]).toContain("✓ write  →  ● review  →  · gate");
     expect(wide[0]).toContain("/wf");
+
+    const regular = renderWorkflowActiveWidgetLines(snap, 80, plainTheme);
+    expect(regular).toHaveLength(1);
+    expect(measureVisibleWidth(regular[0]!)).toBeLessThanOrEqual(80);
+    expect(regular[0]).toContain("▸ /wf  review-cycle  1/3   ●  review");
 
     const narrow = renderWorkflowActiveWidgetLines(snap, 48, plainTheme);
     expect(narrow).toHaveLength(1);

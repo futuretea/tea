@@ -45,7 +45,8 @@ function createHarness(): MockHarness {
   const widgets = new Map<string, unknown>();
 
   const teaHome = makeTempDir("tea-wf-ext-home-");
-  const env = { ...process.env, TEA_HOME: teaHome };
+  const env: NodeJS.ProcessEnv = { ...process.env, TEA_HOME: teaHome, TERM: "xterm-256color" };
+  delete env.NO_COLOR;
 
   const harness: MockHarness = {
     teaHome,
@@ -184,7 +185,7 @@ describe("workflow observer extension self-check", () => {
     );
     await harness.emit("session_start", {}, ctx);
     expect(harness.widgets.has("tea-workflow-active")).toBe(true);
-    expect(renderWorkflowWidgetText(harness)).toContain("sample-flow (0/1)");
+    expect(renderWorkflowWidgetText(harness)).toContain("sample-flow  0/1");
     expect(harness.statuses.get("tea-workflow")).toBeUndefined();
 
     // Repeated /reload does not append duplicate pin entries
@@ -205,15 +206,17 @@ describe("workflow observer extension self-check", () => {
     );
     expect(blockResults.some((r) => Boolean(r && typeof r === "object" && (r as { block?: boolean }).block))).toBe(true);
 
-    // Transition to completed notifies once and clears widget/status
+    // Transition to completed notifies once, plays completion celebration widget, and clears on reload without replaying
     writeRun(runPath, "sample-flow", "completed", 2);
     await harness.emit("agent_settled", { aborted: false }, ctx);
     expect(harness.statuses.get("tea-workflow")).toBeUndefined();
-    expect(harness.widgets.has("tea-workflow-active")).toBe(false);
+    expect(harness.widgets.has("tea-workflow-active")).toBe(true);
+    expect(renderWorkflowWidgetText(harness)).toContain("Workflow complete");
     expect(harness.notifications.filter((n) => n.text.includes('Workflow "sample-flow"'))).toHaveLength(1);
 
-    // Reloading onto completed run does NOT duplicate completion notice
+    // Reloading onto completed run clears widget and does NOT duplicate completion notice or replay celebration
     await harness.emit("session_start", {}, ctx);
+    expect(harness.widgets.has("tea-workflow-active")).toBe(false);
     expect(harness.notifications.filter((n) => n.text.includes('Workflow "sample-flow"'))).toHaveLength(1);
 
     // Explicit /workflow detach stays detached across before_agent_start (zero prompt clobbering)
@@ -262,7 +265,7 @@ describe("workflow observer extension self-check", () => {
 
     // Auto-discovers flow-a on startup, and explicit /workflow attach persists the pin entry
     await harness.emit("session_start", {}, ctx);
-    expect(renderWorkflowWidgetText(harness)).toContain("flow-a (0/1)");
+    expect(renderWorkflowWidgetText(harness)).toContain("flow-a  0/1");
     expect(harness.statuses.get("tea-workflow")).toBeUndefined();
     await wfCmd.handler(`attach "${runA}"`, ctx);
     const branchA = [...harness.entries];
@@ -273,7 +276,7 @@ describe("workflow observer extension self-check", () => {
     // Switch session_tree to branch B pinned to flow-b
     harness.entries = [{ type: "custom", customType: "tea-workflow-active-run", data: { runPath: runB } }];
     await harness.emit("session_tree", {}, ctx);
-    expect(renderWorkflowWidgetText(harness)).toContain("flow-b (0/1)");
+    expect(renderWorkflowWidgetText(harness)).toContain("flow-b  0/1");
     expect(harness.statuses.get("tea-workflow")).toBeUndefined();
 
     // Switch session_tree to branch C explicitly detached

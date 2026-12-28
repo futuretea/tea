@@ -4,6 +4,7 @@ import {
   DEFAULT_EFFECTS_PRESET,
   TUI_EFFECTS_CHANGED_EVENT,
   TUI_POWER_BURST_EVENT,
+  isPowerBurstKind,
   normalizeEffectsDisplayMode,
   normalizeEffectsPreset,
   resolveEffectiveEffectsState,
@@ -155,7 +156,7 @@ function createPromptEffectsController(
   const handlePowerBurst = (payload: unknown) => {
     if (promptActive) return;
     const kind = (payload as { kind?: unknown } | undefined)?.kind;
-    if (kind === "todo_item" || kind === "todo_complete") getEditor()?.triggerPowerBurst(kind);
+    if (isPowerBurstKind(kind)) getEditor()?.triggerPowerBurst(kind);
   };
 
   const subscribe = () => {

@@ -1,4 +1,5 @@
 import type { EffectsDisplayMode, EffectsPreset } from "../../../core/config-schema.js";
+import type { PowerBurstKind } from "../../../core/config/display-config.js";
 import {
   type TypingEffectSnapshot,
   TypingEffectTracker,
@@ -79,7 +80,7 @@ export class ComposerEffectsHost {
     this.powerMode.reset();
   }
 
-  triggerPowerBurst(kind: "todo_item" | "todo_complete", renderWidth: number): void {
+  triggerPowerBurst(kind: PowerBurstKind, renderWidth: number): void {
     if (this.getEffectsState().mode !== "power") return;
     this.powerMode.spawnTodoBurst(kind, renderWidth || 80, this.now());
     this.requestRender();

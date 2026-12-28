@@ -12,6 +12,16 @@ export type DisplayConfigTarget = "shared" | "local";
 
 export const TUI_EFFECTS_CHANGED_EVENT = "tea:effects-changed";
 export const TUI_POWER_BURST_EVENT = "tea:power-burst";
+export type PowerBurstKind = "todo_item" | "todo_complete" | "workflow_node" | "workflow_complete";
+
+export function isPowerBurstKind(raw: unknown): raw is PowerBurstKind {
+  return (
+    raw === "todo_item"
+    || raw === "todo_complete"
+    || raw === "workflow_node"
+    || raw === "workflow_complete"
+  );
+}
 export const DEFAULT_EFFECTS_MODE: EffectsDisplayMode = "power";
 export const DEFAULT_EFFECTS_PRESET: EffectsPreset = "jade";
 export const VALID_EFFECTS_PRESETS: readonly EffectsPreset[] = ["jade", "fireworks", "flames", "magic"];

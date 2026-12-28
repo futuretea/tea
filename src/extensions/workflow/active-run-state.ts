@@ -13,7 +13,10 @@ export interface WorkflowObserverController {
   isEnabled(cwd: string): boolean;
   clearUi(ctx: ExtensionContext): void;
   getSessionEpoch?(): number;
-  registerActivePanelCloser?(closer: (() => void) | null): void;
+  registerActivePanelCloser?(closer: (() => void) | null, expected?: () => void): void;
+  registerActivePanelClearEffect?(clearEffect: (() => void) | null, expected?: () => void): void;
+  isEffectsEnabled?(): boolean;
+  now?(): number;
 }
 
 export interface SessionWorkflowRunState {

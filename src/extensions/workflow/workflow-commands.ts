@@ -356,7 +356,10 @@ async function handleDefaultOverviewCommand(
       loadPreview: (entry, mode, signal) =>
         renderWorkflowEntryPreview(entry, mode, skillSet, mountedAgents, ctx.cwd, env, signal),
       signal: ctx.signal,
-      registerCloser: (closer) => observer.registerActivePanelCloser?.(closer),
+      registerCloser: (closer, expected) => observer.registerActivePanelCloser?.(closer, expected),
+      registerClearEffect: (clearEffect, expected) => observer.registerActivePanelClearEffect?.(clearEffect, expected),
+      isEffectsEnabled: () => observer.isEffectsEnabled?.() ?? false,
+      now: observer.now ? () => observer.now!() : undefined,
     });
     if (panelAction === null || isStaleEpoch()) break;
     openedOverlay = true;
