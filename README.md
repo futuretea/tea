@@ -339,6 +339,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `/dive [on\|off\|status]` | Show a seven-row dolphin scene (34×22 minimum) without switching themes. Wider panes show a sunrise in light themes (50+ columns) or a crescent moon in dark themes (40+ columns). `/ride` and `/dive` replace each other for this session. Both follow typing and recent model output speed, not completion percentage. `/effects off` hides either scene. |
 | `/snake` | Play Snake inside an inline TUI panel (best score saved to `<TEA_HOME>/snake-state.json`) |
 | `/novel [<path> \| list]` | Read local `.txt` novels inline (UTF-8/GB18030, chapter TOC, bookshelf in `<TEA_HOME>/novel-state.json`) |
+| `/fm [play \| pause \| resume \| stop \| next \| prev \| vol <0-100> \| mute \| search <q> \| add <url> [name] \| fav \| list \| status]` | Listen to internet FM radio in the background with curated coding/focus presets, Radio Browser directory search, custom URLs, live ICY track titles, below-editor status strip, and state saved to `<TEA_HOME>/fm-state.json` (zero-dependency native audio on macOS/Windows; probes `mpv`/`ffplay`/`cvlc`/`gst-play-1.0`/`mpg123` on Linux) |
 
 ### Keyboard Shortcuts
 
@@ -369,6 +370,8 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `TEA_LENS_BIN` | Override bundled `tea-lens` binary path |
 | `TEA_LENS_HOME` | Override `tea-lens` daemon state directory (default `~/.tea` leaves it unset to share one warm daemon; custom `TEA_HOME` scopes it to `<TEA_HOME>/lens-state`) |
 | `TEA_HTML_VIEW_CHROME_BIN` | Override Chromium/Chrome executable path used by `/html` and `html_view` |
+| `TEA_FM_PLAYER` | Override `/fm` audio backend (`avfoundation`, `powershell`, `mpv`, `ffplay`, `cvlc`, `gst-play`, `mpg123`; fails closed if unavailable) |
+| `TEA_FM_PLAYER_BIN` | Override `/fm` audio player executable path |
 | `HERDR_BIN_PATH` | Override `herdr` executable path used by `tea doctor --install-herdr` |
 | `TEA_NO_AUTO_UPDATE` | Set to `1` (`true`/`yes`) to disable startup update check notifications (also skipped under `CI` and `VITEST`) |
 | `TEA_PROMPT_SUGGESTIONS` | Override next-message ghost-text suggestion mode (`on`, `manual`, or `off`) |

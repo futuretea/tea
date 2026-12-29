@@ -33,6 +33,7 @@ const SLASH_COMMAND_SYNTAX: Readonly<Record<string, string>> = {
   todo: "/todo [export [name]|clear]",
   rewind: "/rewind",
   novel: "/novel [<path>|list]",
+  fm: "/fm [play|pause|stop|next|prev|vol <0-100>|search <q>|add <url>|status]",
   ref: "/ref [query|<id> [prompt]|list|remove <id>|clear|help]",
   wf: "/wf [run|list|new|status|stop]",
   gate: '/gate [run|status|bypass --once "<reason>"|bypass clear]',

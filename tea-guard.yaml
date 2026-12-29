@@ -32,6 +32,11 @@ structure:
   max_files_per_dir: 15
   max_subdirs_per_dir: 8
   max_depth: 4
+  overrides:
+    - path: "src/core/tui"
+      max_subdirs: 9
+    - path: "src/extensions/tui"
+      max_subdirs: 9
 
 primitives:
   - name: fs-atomic-lock

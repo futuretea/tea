@@ -3,6 +3,7 @@ import { registerAskUserExtension } from "./tui/ask-user-ext.js";
 import { registerBgTasksExtension } from "./tui/bg-tasks-ext.js";
 import { registerCodeBlockCopyExtension } from "./tui/code-copy/index.js";
 import { registerContextViewerExtension } from "./tui/context/index.js";
+import { registerFmExtension } from "./tui/fm/index.js";
 import { registerHtmlViewExtension } from "./tui/html-view/index.js";
 import { registerNovelExtension } from "./tui/novel/index.js";
 import { registerRewindExtension } from "./tui/rewind-ext.js";
@@ -95,6 +96,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerContextViewerExtension(pi);
   registerSnakeExtension(pi, env);
   registerNovelExtension(pi, env);
+  registerFmExtension(pi, env);
   registerWorkingStatusExtension(pi);
 }
 

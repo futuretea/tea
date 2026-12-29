@@ -335,6 +335,7 @@ tea trust revoke [path]
 | `/dive [on\|off\|status]` | 显示七行海豚与潮汐（至少 34 列 × 22 行），不改当前配色。浅色主题从 50 列起显示晨日，深色主题从 40 列起显示弯月。与 `/ride` 互相切换，只在本次会话生效。两种动画都随打字和近期模型输出速度变化，不代表完成进度。`/effects off` 隐藏动画。 |
 | `/snake` | 在内联 TUI 面板中游玩贪吃蛇（最高分保存在 `<TEA_HOME>/snake-state.json`） |
 | `/novel [<path> \| list]` | 在内联 TUI 面板中阅读本地 `.txt` 小说（支持 UTF-8/GB18030、章节目录与 `<TEA_HOME>/novel-state.json` 书架进度） |
+| `/fm [play \| pause \| resume \| stop \| next \| prev \| vol <0-100> \| mute \| search <q> \| add <url> [name] \| fav \| list \| status]` | 后台收听网络 FM 电台，内置适合写代码/专注的精选电台、Radio Browser 在线搜索、自定义流地址与收藏、ICY 实时曲名、底部播放条与 `<TEA_HOME>/fm-state.json` 持久化（macOS/Windows 支持零外部依赖原生播放，Linux 自动探测 `mpv`/`ffplay`/`cvlc`/`gst-play-1.0`/`mpg123`） |
 
 ### 快捷键速查
 
@@ -363,6 +364,8 @@ tea trust revoke [path]
 | `TEA_LENS_BIN` | 覆盖内置 `tea-lens` 可执行文件路径 |
 | `TEA_LENS_HOME` | 覆盖 `tea-lens` 守护进程状态目录（默认 `~/.tea` 时留空以共享常驻进程；自定义 `TEA_HOME` 配置集默认隔离至 `<TEA_HOME>/lens-state`） |
 | `TEA_HTML_VIEW_CHROME_BIN` | 覆盖 `/html` 与 `html_view` 使用的 Chromium/Chrome 路径 |
+| `TEA_FM_PLAYER` | 覆盖 `/fm` 音频播放后端（`avfoundation`/`powershell`/`mpv`/`ffplay`/`cvlc`/`gst-play`/`mpg123`，不可用时显式报错） |
+| `TEA_FM_PLAYER_BIN` | 覆盖 `/fm` 音频播放器可执行文件路径 |
 | `HERDR_BIN_PATH` | 覆盖 `tea doctor --install-herdr` 使用的 `herdr` 可执行文件路径 |
 | `TEA_NO_AUTO_UPDATE` | 设为 `1`（或 `true`/`yes`）禁用启动更新提醒（`CI` 与 `VITEST` 环境下自动跳过） |
 | `TEA_PROMPT_SUGGESTIONS` | 覆盖下一步幽灵文本建议模式（`on`、`manual` 或 `off`） |
