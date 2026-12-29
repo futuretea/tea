@@ -610,9 +610,9 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     }
   });
 
-  it("ships valid bundled tea-dark, tea-light, and tea-terminal themes and seeds tea-light/tea-dark default without clobbering user settings", async () => {
+  it("ships valid bundled tea-dark, tea-ember, tea-light, and tea-terminal themes and seeds tea-light/tea-dark default without clobbering user settings", async () => {
     const paths = resolveBundledThemePaths();
-    expect(paths).toHaveLength(3);
+    expect(paths).toHaveLength(4);
 
     const dir = mkdtempSync(join(tmpdir(), "tea-themes-test-"));
     tempDirs.push(dir);
@@ -631,7 +631,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     await loader.reload();
     const loadedThemes = loader.getThemes();
     expect(loadedThemes.diagnostics).toEqual([]);
-    expect(loadedThemes.themes.map((t) => t.name).sort()).toEqual(["tea-dark", "tea-light", "tea-terminal"]);
+    expect(loadedThemes.themes.map((t) => t.name).sort()).toEqual(["tea-dark", "tea-ember", "tea-light", "tea-terminal"]);
 
     for (const { name, colors } of loadedThemes.themes) {
       if (name === "tea-terminal") continue;

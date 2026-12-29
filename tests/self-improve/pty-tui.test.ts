@@ -226,6 +226,57 @@ describe("pty-tui POSIX python3 + xterm/headless driver", () => {
     expect(isPidAlive(pids.grand)).toBe(false);
   });
 
+  it("switches /ride in the real TUI without changing the saved automatic pair", () => {
+    const home = makeTempDir("tea-ride-pty-");
+    const teaHome = join(home, ".tea");
+    mkdirSync(teaHome);
+    writeFileSync(join(teaHome, "settings.json"), JSON.stringify({ autocompleteMaxVisible: 15 }));
+    const command = (text: string) => [
+      { op: "input", data: "\x1b[200~" + text + "\x1b[201~" },
+      { op: "wait", match: "> " + text },
+      { op: "input", data: "\r" },
+    ];
+    const capture = (label: string) => ({ op: "capture", label, cells: [{ x: 1, y: 25 }] });
+    const result = runPtySpec({
+      cmd: process.execPath, cwd: home, cols: 100, rows: 28,
+      args: [DIST_TEA_CLI, "--offline", "--no-session", "--no-mcp", "--no-approve", "--use-theme", "tea-dark"],
+      env: {
+        HOME: home, USERPROFILE: home, TEA_HOME: teaHome, PATH: process.env.PATH,
+        TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "en_US.UTF-8", TEA_NO_AUTO_UPDATE: "1", PI_SKIP_VERSION_CHECK: "1",
+      },
+      steps: [
+        { op: "wait", match: "╶", timeoutMs: 8000 }, capture("normal"),
+        ...command("/readonly on"), { op: "wait", match: "[READONLY]" },
+        ...command("/ride"), { op: "wait", match: "IDLE" }, capture("riding"),
+        ...command("/settings"), { op: "wait", match: "Type to search" }, capture("settings"),
+        { op: "input", data: "\x1b" }, { op: "wait", match: "IDLE" }, capture("editor"),
+        { op: "resize", cols: 80, rows: 24 }, { op: "wait", match: "╶" + "─".repeat(76) + "╴" },
+        { op: "input", data: "/" }, { op: "wait", match: "(1/" },
+        { op: "input", data: "\x1b[A" }, { op: "wait", regex: true, match: "\\((\\d+)/\\1\\)" }, capture("menu"),
+        { op: "input", data: "\x1b" }, { op: "wait", match: "IDLE" }, { op: "input", data: "\x15" },
+        { op: "resize", cols: 60, rows: 18 }, { op: "wait", match: "╶" + "─".repeat(56) + "╴" }, capture("small"),
+        { op: "resize", cols: 100, rows: 28 }, { op: "wait", match: "IDLE" }, capture("wide"),
+        ...command("/ride off"), { op: "wait", match: "Ride: off." }, capture("restored"),
+        { op: "input", data: "\x04" }, { op: "waitExit", timeoutMs: 4000 },
+      ],
+    }, 25_000);
+    expect(result.oracleProblems).toEqual([]);
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).toBe(0);
+    const [normal, riding, settings, editor, menu, small, wide, restored] = result.frames;
+    expect(result.frames.map(f => f.lines.filter(l => /[\u2801-\u28ff]/u.test(l)).length)).toEqual([0, 7, 0, 7, 0, 0, 7, 0]);
+    expect(menu!.lines.at(-1)).toContain("[READONLY]");
+    expect(menu!.lines.at(-3)).toMatch(/→ \S+/u);
+    expect(settings!.lines.join("\n")).toContain("escape/ctrl+c to cancel");
+    expect(editor!.cells).toEqual(riding!.cells);
+    expect(riding!.lines.at(-3)?.trim()).toBe(">");
+    expect(small!.lines.at(-3)?.trim()).toBe(">");
+    expect(riding!.cells?.[0]?.fg).toBe(0x999497);
+    expect(wide!.cells).toEqual(riding!.cells);
+    expect(restored!.cells).toEqual(normal!.cells);
+    expect(JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")).theme).toBe("tea-light/tea-dark");
+  });
+
   it.each(["tea-dark", "tea-light"])("preserves the offline composer across 120 → 60 → 120 columns (%s)", (theme) => {
     const home = makeTempDir("tea-composer-");
     const cwd = join(home, "tea");

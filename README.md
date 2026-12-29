@@ -334,6 +334,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `/footer [compact\|detailed\|on\|off\|status]` | Switch compact vs detailed TUI footer and per-turn telemetry (default: `compact`) |
 | `/suggestions [on\|manual\|off\|status\|model <provider/model\|reset>]` | Switch next-message ghost-text suggestion mode (`on`/`manual`/`off`) or configure model |
 | `/autoupdate [on\|off\|status\|check]` | Toggle or run read-only `@futuretea/tea` npm update check notifications |
+| `/ride [on\|off\|status]` | Toggle a temporary `tea-ember` palette and a seven-row motorcycle track (34×22 minimum, best on a dark terminal). `/effects off` hides the track. Use `/ride on` to reapply Ember after a theme preview. Exit restores the previous palette without saving settings; a project override can mask a new Ember selection. Reselect automatic light/dark in `/settings` or restart to resume following the terminal. |
 | `/snake` | Play Snake inside an inline TUI panel (best score saved to `<TEA_HOME>/snake-state.json`) |
 | `/novel [<path> \| list]` | Read local `.txt` novels inline (UTF-8/GB18030, chapter TOC, bookshelf in `<TEA_HOME>/novel-state.json`) |
 

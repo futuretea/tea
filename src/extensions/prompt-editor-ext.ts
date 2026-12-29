@@ -28,6 +28,7 @@ import {
   resolveSkillExpandHint,
 } from "./session/skill-invocation.js";
 import { ComposerHintController } from "./tui/composer-hints.js";
+import { registerRide } from "./tui/terminal-ux/ride.js";
 import { renderAssistantMarkdown } from "./tui/markdown/assistant.js";
 import { PromptSuggestionController, registerSuggestionsCommand } from "./tui/prompt-suggestion-controller.js";
 import type { TranscriptViewportController } from "./tui/terminal-ux/viewport-scroll.js";
@@ -150,6 +151,7 @@ function createPromptEffectsController(
   let state: PromptEffectsState = { mode: "off", preset: DEFAULT_EFFECTS_PRESET };
   let promptActive = false;
   let unsubs: (() => void)[] = [];
+  const ride = registerRide(pi, () => state, getEditor);
 
   const handleEffectsChanged = (payload: unknown) => {
     const rec = payload as { mode?: unknown; preset?: unknown; enabled?: unknown } | undefined;
@@ -158,6 +160,7 @@ function createPromptEffectsController(
     const nextPreset = normalizeEffectsPreset(rec?.preset) ?? state.preset;
     const modeChanged = nextMode !== state.mode;
     state = { mode: nextMode, preset: nextPreset };
+    ride.motion?.effectsChanged();
     if (nextMode === "off" || modeChanged) getEditor()?.disposeEffects();
     getEditor()?.requestRender();
   };
@@ -173,7 +176,7 @@ function createPromptEffectsController(
   };
 
   return {
-    getState: () => state,
+    getState: ride.composerState,
     setPromptActive(active: boolean) {
       promptActive = active;
       if (active) getEditor()?.disposeEffects();

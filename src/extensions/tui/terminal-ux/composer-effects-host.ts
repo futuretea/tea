@@ -18,6 +18,7 @@ const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "graphem
 export interface PromptEffectsState {
   readonly mode: EffectsDisplayMode;
   readonly preset: EffectsPreset;
+  readonly onRideInput?: (submit: boolean) => void;
 }
 
 export interface DecorateComposerRenderParams {
@@ -88,8 +89,9 @@ export class ComposerEffectsHost {
   }
 
   observeSubmit(renderWidth: number): void {
-    const mode = this.getEffectsState().mode;
+    const { mode, onRideInput } = this.getEffectsState();
     if (mode === "off") return;
+    onRideInput?.(true);
     const nowMs = this.now();
     if (mode === "power") this.powerMode.spawnSubmitBurst(renderWidth || 80, nowMs);
     else this.typingEffects.triggerSubmitSweep(nowMs);
@@ -105,8 +107,9 @@ export class ComposerEffectsHost {
     readonly paddingX: number;
     readonly minBorderInsetWidth: number;
   }): void {
-    const mode = this.getEffectsState().mode;
+    const { mode, onRideInput } = this.getEffectsState();
     if (mode === "off") return;
+    onRideInput?.(false);
     const borderCol = computeComposerCursorBorderColumn({
       visualCol: measureVisibleWidth(params.lineBeforeCursor),
       renderWidth: params.renderWidth,

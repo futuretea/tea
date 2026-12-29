@@ -15,7 +15,7 @@ import {
   formatTurnTimingLines,
   parseTurnTimingData,
 } from "../core/tui/turn-telemetry.js";
-import { TurnTelemetryTracker, hasAssistantDeltaContent } from "../core/tui/turn-telemetry-tracker.js";
+import { TurnTelemetryTracker, hasAssistantDeltaContent, resolveVisibleWorkingLabels } from "../core/tui/turn-telemetry-tracker.js";
 import { isInteractiveTuiMode, readSessionDetailedTelemetryMode } from "./session/branch-state.js";
 
 export {
@@ -190,20 +190,6 @@ export function formatWorkingStatusMessage(snapshot: WorkingStatusSnapshot): str
   }
   const verb = STARTING_VERBS[Math.floor(elapsedSec / 4) % STARTING_VERBS.length] ?? "Brewing";
   return `${verb}${elapsedSuffix}${stopCue}`;
-}
-
-function resolveVisibleWorkingLabels(
-  activeTools: ReadonlyMap<string, { readonly label: string; readonly parentId?: string }>,
-): string[] {
-  const parentsWithActiveChild = new Set<string>();
-  for (const entry of activeTools.values()) {
-    if (entry.parentId) parentsWithActiveChild.add(entry.parentId);
-  }
-  const labels: string[] = [];
-  for (const [id, entry] of activeTools.entries()) {
-    if (!parentsWithActiveChild.has(id)) labels.push(entry.label);
-  }
-  return labels;
 }
 
 function applyWorkingMessage(state: WorkingControllerState, ctx: ExtensionContext | null, now: () => number): void {

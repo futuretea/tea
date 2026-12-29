@@ -16,6 +16,21 @@ export function hasAssistantDeltaContent(assistantMessageEvent: unknown): boolea
   return typeof ev.delta === "string" && ev.delta.length > 0;
 }
 
+// A nested call replaces its parent placeholder until the last child returns.
+export function resolveVisibleWorkingLabels(
+  activeTools: ReadonlyMap<string, { readonly label: string; readonly parentId?: string }>,
+): string[] {
+  const parentsWithActiveChild = new Set<string>();
+  for (const entry of activeTools.values()) {
+    if (entry.parentId) parentsWithActiveChild.add(entry.parentId);
+  }
+  const labels: string[] = [];
+  for (const [id, entry] of activeTools.entries()) {
+    if (!parentsWithActiveChild.has(id)) labels.push(entry.label);
+  }
+  return labels;
+}
+
 export class TurnTelemetryTracker {
   private turnStartedAt: number | null = null;
   private firstMessageStartAt: number | null = null;
