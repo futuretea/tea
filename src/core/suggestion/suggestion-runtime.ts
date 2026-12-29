@@ -381,9 +381,12 @@ export interface DualModeSuggestionRequestArgs {
 }
 
 /**
- * Executes Mode A (same-prefix warm KV cache) when eligible and transparently
- * falls back to Mode B (standalone compact synthesis) on non-abort failure or
- * unusable output, recording all incurred usages and Mode A cache-miss telemetry.
+ * Executes Mode A (same-prefix warm KV cache) when eligible and falls back
+ * transparently to Mode B (standalone compact synthesis) only on non-abort
+ * transport errors or retryable protocol/mode-confusion replies, stopping
+ * immediately without retry on valid suggestions, abstentions, or content-
+ * filtered no-value replies while recording all incurred usages and Mode A
+ * cache-miss telemetry.
  */
 export async function executeDualModeSuggestionRequest(
   args: DualModeSuggestionRequestArgs,
@@ -402,7 +405,7 @@ export async function executeDualModeSuggestionRequest(
       }
       if (signal.aborted || msg.stopReason === "aborted") return null;
       const verdict = validatePromptSuggestions(msg, latestUserText, { allowedSkillNames, allowedCommands });
-      if (verdict.ok || verdict.abstained) return { message: msg, usages };
+      if (verdict.ok || !verdict.retryable) return { message: msg, usages };
     } catch (err) {
       if (signal.aborted) return null;
       void err;

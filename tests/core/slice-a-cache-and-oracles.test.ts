@@ -291,6 +291,148 @@ describe("Slice A: WireSnapshotHub + Same-Prefix Prompt Suggestions", () => {
     expect(controller.getVisibleSuggestion()).toBeUndefined();
   });
 
+  it("accepts contextual short replies in Mode A directly and never retries Mode B on non-retryable filtered/no-value replies", async () => {
+    const cwd = makeTempDir("tea-slice-a-noretry-");
+    const env = { ...process.env, TEA_HOME: makeTempDir("tea-slice-a-noretry-home-") };
+    const { pi, emit, usageRecords } = createFakeExtensionPi();
+    const hub = registerWireSnapshotHub(pi);
+    const model = { provider: "openai", id: "gpt-4o", contextWindow: 128_000, reasoning: false };
+
+    const baseMessages = [
+      { role: "system", content: "System", timestamp: 0 },
+      { role: "user", content: "Check build status", timestamp: 100 },
+    ];
+    const assistantMsg = {
+      role: "assistant",
+      content: [{ type: "text", text: "Step 1 done; ready for step 2." }],
+      stopReason: "stop",
+      timestamp: 200,
+    };
+
+    const modeAReplies = [
+      "继续",
+      "好的",
+      "总结一下",
+      "谢谢", // pure closing filler -> silent, NO Mode B retry
+      "/commit", // disallowed slash command -> silent, NO Mode B retry
+      "Check build status", // duplicate of latest user prompt -> silent, NO Mode B retry
+    ];
+    let modeACalls = 0;
+    let modeBCalls = 0;
+
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      model,
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+      sessionManager: {
+        getSessionId: () => "sess-noretry",
+        getLeafId: () => "leaf-nr",
+        buildContextEntries: () => [
+          { type: "message", id: "m1", message: baseMessages[1] },
+          { type: "message", id: "m2", message: assistantMsg },
+        ],
+      },
+      modelRegistry: {
+        getAll: () => [model],
+        hasConfiguredAuth: () => true,
+        streamSimple: (_m: unknown, _context: unknown, options: Record<string, unknown>) => {
+          if (options.cacheRetention === "none") {
+            modeBCalls += 1;
+            return {
+              result: async () => ({
+                role: "assistant",
+                content: [{ type: "text", text: "Should never trigger Mode B" }],
+                stopReason: "stop",
+                usage: { input: 20, output: 4, totalTokens: 24 },
+              }),
+            };
+          }
+          modeACalls += 1;
+          const text = modeAReplies.shift() ?? "NONE";
+          return {
+            result: async () => ({
+              role: "assistant",
+              content: [{ type: "text", text }],
+              stopReason: "stop",
+              usage: { input: 40, output: 3, cacheRead: 35, totalTokens: 78 },
+            }),
+          };
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    emit("context_with_system", { messages: baseMessages }, ctx);
+    emit("turn_end", { message: assistantMsg, toolResults: [] }, ctx);
+
+    const controller = new PromptSuggestionController(pi, env, () => {}, () => true, () => true, hub);
+    const observed: Array<string | undefined> = [];
+    for (let i = 0; i < 6; i += 1) {
+      controller.onBeforeAgentStart({ messageType: "user", prompt: `Turn ${i}` });
+      controller.onAgentSettled({ aborted: false }, ctx);
+      await new Promise((r) => setTimeout(r, 35));
+      observed.push(controller.getVisibleSuggestion());
+    }
+
+    expect(observed).toEqual(["继续", "好的", "总结一下", undefined, undefined, undefined]);
+    expect(modeACalls).toBe(6);
+    expect(modeBCalls).toBe(0);
+    expect(usageRecords).toHaveLength(6);
+
+    // Multi-line assistant-voice mode confusion (ack/closing + assistant prose) STILL falls back to Mode B cleanly
+    const confusedReplies = ["好的！\n我来帮你检查 auth.ts。", "Got it.\nLet me check src/auth.ts right away."];
+    let confusedModeA = 0;
+    let confusedModeB = 0;
+    const confusedCtx = {
+      ...ctx,
+      cwd: makeTempDir("tea-slice-a-confused-"),
+      modelRegistry: {
+        getAll: () => [model],
+        hasConfiguredAuth: () => true,
+        streamSimple: (_m: unknown, _context: unknown, options: Record<string, unknown>) => {
+          if (options.cacheRetention === "none") {
+            confusedModeB += 1;
+            return {
+              result: async () => ({
+                role: "assistant",
+                content: [{ type: "text", text: "跑一下单测" }],
+                stopReason: "stop",
+                usage: { input: 20, output: 4, totalTokens: 24 },
+              }),
+            };
+          }
+          confusedModeA += 1;
+          return {
+            result: async () => ({
+              role: "assistant",
+              content: [{ type: "text", text: confusedReplies.shift() ?? "NONE" }],
+              stopReason: "stop",
+              usage: { input: 40, output: 10, cacheRead: 35, totalTokens: 85 },
+            }),
+          };
+        },
+      },
+    } as unknown as ExtensionContext;
+    const confusedController = new PromptSuggestionController(
+      pi,
+      { ...process.env, TEA_HOME: makeTempDir("tea-slice-a-confused-home-") },
+      () => {},
+      () => true,
+      () => true,
+      hub,
+    );
+    for (let i = 0; i < 2; i += 1) {
+      confusedController.onBeforeAgentStart({ messageType: "user", prompt: `Confused ${i}` });
+      confusedController.onAgentSettled({ aborted: false }, confusedCtx);
+      await new Promise((r) => setTimeout(r, 35));
+      expect(confusedController.getVisibleSuggestion()).toBe("跑一下单测");
+    }
+    expect(confusedModeA).toBe(2);
+    expect(confusedModeB).toBe(2);
+  });
+
   it("bypasses Mode A directly to Mode B after 2 consecutive large uncached (cacheRead === 0) responses", async () => {
     const cwd = makeTempDir("tea-slice-a-bypass-");
     const env = { ...process.env, TEA_HOME: makeTempDir("tea-slice-a-bypass-home-") };

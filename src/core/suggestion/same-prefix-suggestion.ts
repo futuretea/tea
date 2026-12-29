@@ -18,6 +18,7 @@ import {
   PROMPT_SUGGESTION_INSTRUCTION,
   PROMPT_SUGGESTION_MAX_OUTPUT_TOKENS,
   PROMPT_SUGGESTION_SKILL_INSTRUCTION,
+  buildCommandInstruction,
 } from "./prompt-suggestion.js";
 import {
   type PromptSuggestionSessionState,
@@ -61,16 +62,11 @@ export function buildSamePrefixSuggestionInstruction(args: {
   });
   if (skillsBlock) sections.push(skillsBlock);
 
-  if (args.allowedCommands && args.allowedCommands.size > 0) {
-    const cmds = [...args.allowedCommands].sort().map((c) => `/${c}`).join(", ");
-    sections.push(`<allowed_commands>${cmds}</allowed_commands>`);
-  }
-
-  sections.push(
-    skillsBlock
-      ? `${PROMPT_SUGGESTION_INSTRUCTION} ${PROMPT_SUGGESTION_SKILL_INSTRUCTION}`
-      : PROMPT_SUGGESTION_INSTRUCTION,
-  );
+  const commandInstruction = buildCommandInstruction(args.allowedCommands);
+  const instructionLines = [PROMPT_SUGGESTION_INSTRUCTION];
+  if (skillsBlock) instructionLines.push(PROMPT_SUGGESTION_SKILL_INSTRUCTION);
+  if (commandInstruction) instructionLines.push(commandInstruction);
+  sections.push(instructionLines.join("\n"));
   return sections.join("\n\n");
 }
 

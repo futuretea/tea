@@ -239,14 +239,26 @@ describe("prompt suggestion context builder and validator", () => {
     for (const text of ["", "(empty)", "无", "暂无", "none", "没有建议", "（无）"]) {
       expect(
         validatePromptSuggestion({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] }, "hi"),
-      ).toEqual({ ok: false, abstained: true });
+      ).toEqual({ ok: false, abstained: true, retryable: false });
     }
 
-    // Fillers, multiline, over-length, duplicates, tool calls
-    for (const text of ["谢谢", "好的", "继续", "thanks!", "OK", "line 1\nline 2", "x".repeat(PROMPT_SUGGESTION_MAX_CHARS + 1)]) {
+    // Pure closing fillers are rejected without retry; contextually meaningful short replies pass
+    for (const text of ["谢谢", "收到", "不用了", "先这样", "好的，谢谢", "好的，先这样", "thanks!", "ok thanks", "got it", "bye"]) {
       expect(
         validatePromptSuggestion({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] }, "hi"),
-      ).toEqual({ ok: false, abstained: false });
+      ).toEqual({ ok: false, abstained: false, retryable: false });
+    }
+    for (const text of ["继续", "好的", "总结一下", "OK", "continue", "Sure, go ahead"]) {
+      expect(
+        validatePromptSuggestion({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] }, "hi"),
+      ).toEqual({ ok: true, text });
+    }
+
+    // Format / protocol violations stay retryable
+    for (const text of ["line 1\nline 2", "x".repeat(PROMPT_SUGGESTION_MAX_CHARS + 1)]) {
+      expect(
+        validatePromptSuggestion({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] }, "hi"),
+      ).toEqual({ ok: false, abstained: false, retryable: true });
     }
 
     // Duplicate of latest user request
@@ -255,7 +267,7 @@ describe("prompt suggestion context builder and validator", () => {
         { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Run pnpm test!" }] },
         "run pnpm test",
       ),
-    ).toEqual({ ok: false, abstained: false });
+    ).toEqual({ ok: false, abstained: false, retryable: false });
 
     // ANSI/control/implicit BiDi sanitization and outer quote stripping
     expect(sanitizeSuggestionText("\x1b[31mRun\x1b[0m tests\u202e\u061c\u200e\u200f now\x07")).toBe("Run tests now");
@@ -276,7 +288,7 @@ describe("prompt suggestion context builder and validator", () => {
         { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '"none"' }] },
         "hi",
       ),
-    ).toEqual({ ok: false, abstained: true });
+    ).toEqual({ ok: false, abstained: true, retryable: false });
     // Separate quoted/backticked spans must NOT be stripped
     expect(
       validatePromptSuggestion(
@@ -393,7 +405,7 @@ describe("prompt suggestion context builder and validator", () => {
           "hi",
           opts,
         ),
-      ).toEqual({ ok: false, abstained: false });
+      ).toEqual({ ok: false, abstained: false, retryable: false });
     }
   });
 
@@ -613,33 +625,59 @@ describe("prompt suggestion context builder and validator", () => {
     );
     expect(parsed).toEqual({ ok: true, texts: ["Run pnpm test", "Commit the fix", "/plan approve"] });
 
-    // First-line abstention aborts ALL candidates cleanly
+    // First-line abstention aborts ALL candidates cleanly without retry
     expect(
       validatePromptSuggestions(
         { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "NO_PREDICTION\nRun pnpm test" }] },
         "hi",
       ),
-    ).toEqual({ ok: false, abstained: true });
+    ).toEqual({ ok: false, abstained: true, retryable: false });
 
-    // Rejects fenced code blocks, assistant-voice prose, and runaway multi-line replies so Mode A falls back cleanly to Mode B
+    // Rejects fenced code blocks, assistant-voice prose, and runaway multi-line replies as retryable so Mode A falls back cleanly to Mode B
     expect(
       validatePromptSuggestions(
         { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "```ts\nconst x = 1;\n```" }] },
         "fix auth",
       ),
-    ).toEqual({ ok: false, abstained: false });
+    ).toEqual({ ok: false, abstained: false, retryable: true });
     expect(
       validatePromptSuggestions(
         { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Sure, here is the fix:\nLet me update src/auth.ts" }] },
         "fix auth",
       ),
-    ).toEqual({ ok: false, abstained: false });
+    ).toEqual({ ok: false, abstained: false, retryable: true });
     expect(
       validatePromptSuggestions(
         { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "I've reviewed the diff and looks solid" }] },
         "fix auth",
       ),
-    ).toEqual({ ok: false, abstained: false });
+    ).toEqual({ ok: false, abstained: false, retryable: true });
+    expect(
+      validatePromptSuggestions(
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "好的，我来帮你修复这个问题" }] },
+        "fix auth",
+      ),
+    ).toEqual({ ok: false, abstained: false, retryable: true });
+    for (const assistantConfused of [
+      "Sure. I'll check src/auth.ts",
+      "Sure. Let me fix that",
+      "好的！我来帮你修复这个问题",
+      "好的。我来帮你检查",
+      "Sure!\nI'll check src/auth.ts and fix the edge case.",
+      "OK!\nLet me check src/auth.ts.",
+      "好的！\n我来帮你检查 auth.ts。",
+      "Got it.\nLet me check src/auth.ts right away.",
+      "明白了。\n我来帮你排查 auth.ts 的边界问题。",
+      `收到。\n${"x".repeat(130)}`,
+      `好的！\n${"x".repeat(130)}`,
+    ]) {
+      expect(
+        validatePromptSuggestions(
+          { role: "assistant", stopReason: "stop", content: [{ type: "text", text: assistantConfused }] },
+          "fix auth",
+        ),
+      ).toEqual({ ok: false, abstained: false, retryable: true });
+    }
     expect(
       validatePromptSuggestions(
         {
@@ -649,7 +687,7 @@ describe("prompt suggestion context builder and validator", () => {
         },
         "fix auth",
       ),
-    ).toEqual({ ok: false, abstained: false });
+    ).toEqual({ ok: false, abstained: false, retryable: true });
     expect(
       validatePromptSuggestions(
         {
@@ -664,7 +702,7 @@ describe("prompt suggestion context builder and validator", () => {
         },
         "fix auth",
       ),
-    ).toEqual({ ok: false, abstained: false });
+    ).toEqual({ ok: false, abstained: false, retryable: true });
 
     // formatInlineGhostLine: never leaks raw "[0m" SGR fragments or overflows width at available === 1 or typedWidth >= contentWidth
     const theme = { fg: (_c: string, t: string) => `\x1b[2m${t}\x1b[0m` };
@@ -733,7 +771,7 @@ describe("prompt suggestion context builder and validator", () => {
   });
 
   it("hardens preamble sanitization, asymmetric quotes, and non-finite maxCandidates in validatePromptSuggestions", () => {
-    // ANSI/BiDi/bold-wrapped assistant-voice colon preambles are rejected rather than stripped
+    // ANSI/BiDi/bold-wrapped assistant-voice colon preambles are rejected as retryable rather than stripped
     expect(
       validatePromptSuggestions(
         {
@@ -743,7 +781,7 @@ describe("prompt suggestion context builder and validator", () => {
         },
         "fix auth",
       ),
-    ).toEqual({ ok: false, abstained: false });
+    ).toEqual({ ok: false, abstained: false, retryable: true });
     expect(
       validatePromptSuggestions(
         {
@@ -753,7 +791,7 @@ describe("prompt suggestion context builder and validator", () => {
         },
         "fix auth",
       ),
-    ).toEqual({ ok: false, abstained: false });
+    ).toEqual({ ok: false, abstained: false, retryable: true });
 
     // Neutral bold/ANSI-styled colon preamble is cleanly stripped
     expect(
@@ -785,7 +823,7 @@ describe("prompt suggestion context builder and validator", () => {
         "fix auth",
         { maxCandidates: Number.POSITIVE_INFINITY },
       ),
-    ).toEqual({ ok: false, abstained: false });
+    ).toEqual({ ok: false, abstained: false, retryable: true });
     expect(
       validatePromptSuggestions(
         { role: "assistant", stopReason: "stop", content: [{ type: "text", text: fourValid }] },
@@ -795,26 +833,64 @@ describe("prompt suggestion context builder and validator", () => {
     ).toEqual({ ok: true, texts: ["Run pnpm test", "Run pnpm build"] });
   });
 
-  it("rejects generic low-value boilerplate, meta-prompt leaks, multi-sentence walls, polite-prefix duplicates, and bypasses Mode A on high thinkingLevel", () => {
-    for (const lowValue of [
+  it("allows contextually meaningful short replies, rejects pure closing chatter/meta-leaks/multi-sentence walls/duplicates without Mode B retry, and bypasses Mode A on high thinkingLevel", () => {
+    // Contextually meaningful natural short replies now pass cleanly (no false validator rejection or Mode A -> B retry)
+    for (const naturalShort of [
+      "继续",
+      "好的",
+      "好",
+      "总结一下",
+      "详细讲讲",
       "检查一下有没有问题",
       "看看还有没有其他风险吗",
       "帮我优化一下代码",
-      "总结一下",
-      "Check for any other issues",
+      "Continue",
+      "OK",
       "Looks good",
       "Summarize this",
+      "Check for any other issues",
+      "Sure, go ahead",
+      "好的，按方案 A 改",
+    ]) {
+      expect(
+        validatePromptSuggestions(
+          { role: "assistant", stopReason: "stop", content: [{ type: "text", text: naturalShort }] },
+          "fix auth",
+        ),
+      ).toEqual({ ok: true, texts: [naturalShort] });
+    }
+
+    // Pure closing chatter, meta-prompt leaks, multi-sentence walls, and disallowed slash commands reject WITHOUT Mode B retry
+    for (const nonRetryable of [
+      "谢谢",
+      "多谢",
+      "再见",
+      "收到",
+      "明白了",
+      "不用了",
+      "先这样",
+      "好的，谢谢",
+      "谢谢，好的",
+      "好的，先这样",
+      "先这样，好的",
+      "ok thanks",
+      "thanks, ok",
+      "ok got it",
+      "got it, ok",
       "You could ask: check auth.ts edge cases",
       "你可以问：auth.ts 的空输入怎么处理",
       "建议提问：排查同类问题",
       "先查第一个点。再改第二个点。最后跑第三个点。",
+      "/commit",
+      "/skill:disabled-skill",
     ]) {
       expect(
         validatePromptSuggestions(
-          { role: "assistant", stopReason: "stop", content: [{ type: "text", text: lowValue }] },
+          { role: "assistant", stopReason: "stop", content: [{ type: "text", text: nonRetryable }] },
           "fix auth",
+          { allowedSkillNames: new Set(["review-code"]), allowedCommands: new Set(["plan"]) },
         ),
-      ).toEqual({ ok: false, abstained: false });
+      ).toEqual({ ok: false, abstained: false, retryable: false });
     }
 
     // Concrete grounded prompts (including TS/code operators `?:`, `?.`, `??`, `!`, `!==`) pass cleanly
@@ -883,19 +959,19 @@ describe("prompt suggestion context builder and validator", () => {
       ),
     ).toBe("");
 
-    // Polite-prefix duplicate of latest user prompt is rejected
+    // Polite-prefix duplicate of latest user prompt is rejected without Mode B retry
     expect(
       validatePromptSuggestions(
         { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "请帮我运行 pnpm test" }] },
         "运行 pnpm test",
       ),
-    ).toEqual({ ok: false, abstained: false });
+    ).toEqual({ ok: false, abstained: false, retryable: false });
 
-    // Mode A bypasses reasoning models at high/xhigh/max thinkingLevel so suggestions route to fast minimal Mode B
+    // Mode A instruction sanitizes allowedCommands consistently with Mode B
     const freshSnap = {
-      sessionId: "sess-hi",
-      modelKey: "anthropic/claude-opus-4-6",
-      thinkingLevel: "high",
+      sessionId: "sess-low",
+      modelKey: "anthropic/claude-sonnet-4-5",
+      thinkingLevel: "low",
       capturedAtMs: Date.now(),
       messages: [
         { role: "system", content: "sys" },
@@ -903,9 +979,32 @@ describe("prompt suggestion context builder and validator", () => {
         { role: "assistant", content: [{ type: "text", text: "fixed" }] },
       ],
     };
+    const lowPlan = resolveSamePrefixSuggestionPlan({
+      snapshot: freshSnap,
+      modelSource: "session",
+      sessionModel: { provider: "anthropic", id: "claude-sonnet-4-5", contextWindow: 200_000, reasoning: true },
+      targetModel: { provider: "anthropic", id: "claude-sonnet-4-5", contextWindow: 200_000, reasoning: true },
+      sessionId: "sess-low",
+      thinkingLevel: "low",
+      allowedCommands: new Set(["plan", "bad cmd", "readonly"]),
+    });
+    expect(lowPlan.ok).toBe(true);
+    if (lowPlan.ok) {
+      expect(lowPlan.plan.instructionText).toContain("ONLY one of: /plan, /readonly (never invent other /commands).");
+      expect(lowPlan.plan.instructionText).not.toContain("bad cmd");
+      expect(lowPlan.plan.instructionText).not.toContain("badcmd");
+    }
+
+    // Mode A bypasses reasoning models at high/xhigh/max thinkingLevel so suggestions route to fast minimal Mode B
+    const highSnap = {
+      ...freshSnap,
+      sessionId: "sess-hi",
+      modelKey: "anthropic/claude-opus-4-6",
+      thinkingLevel: "high",
+    };
     expect(
       resolveSamePrefixSuggestionPlan({
-        snapshot: freshSnap,
+        snapshot: highSnap,
         modelSource: "session",
         sessionModel: { provider: "anthropic", id: "claude-opus-4-6", contextWindow: 200_000, reasoning: true },
         targetModel: { provider: "anthropic", id: "claude-opus-4-6", contextWindow: 200_000, reasoning: true },
