@@ -2,6 +2,10 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.22.1] - 2026-12-29
+
+- Expose capability-scoped `tea-lens` code intelligence across subagent entrypoints (`subagent`, `parallel_readonly_subagents`, `resume`, `/agents`, and delegated `workflow_step`), with silent post-edit/write delta diagnostics for `write` subagents, mutation-blocked read-only access for non-write subagents, zero overhead in non-code workspaces, and `/btw` excluded.
+
 ## [0.22.0] - 2026-12-29
 
 - Add cross-platform `/fm` background internet radio with curated coding/focus presets, Radio Browser directory search, custom URLs, live ICY track titles, and a below-editor status strip.
