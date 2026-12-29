@@ -2,9 +2,11 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
-## [Unreleased]
+## [0.22.0] - 2026-12-29
 
+- Add cross-platform `/fm` background internet radio with curated coding/focus presets, Radio Browser directory search, custom URLs, live ICY track titles, and a below-editor status strip.
 - Add `/dive` with light and dark dolphin scenes. Both `/ride` and `/dive` respond to typing and model output speed.
+- Refine prompt suggestion strategy around goal-focused replies, relax bans on meaningful short confirmations, and skip redundant retries after explicit abstentions or safety-filtered responses.
 - Align `tea-light` Markdown coloring and border contrast with `tea-dark`, and add `tea-ember-light` so `/ride` matches light terminals automatically.
 - Upgrade bundled Pi runtime to `1.12.0`, preserving clickable `file://` links, live `markdown.showLinkUrls`, MCP codemode pending namespaces, and clean `ModelRuntime` disposal.
 - Suppress upstream Pi startup changelogs and display Tea's own upgrade notes and `/changelog` viewer instead.
