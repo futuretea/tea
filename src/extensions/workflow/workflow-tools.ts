@@ -9,6 +9,7 @@ import {
   resolveVerifiedWorkflowRepoRoot,
   runTwlCommandAsync,
 } from "../../core/workflow/twl-cli.js";
+import type { TeaLensRuntimeHandle } from "../session/lens/index.js";
 import type { ForegroundSubagentTracker } from "../subagent/foreground-tracker.js";
 import { type WorkflowObserverController, readSessionWorkflowRunPath } from "./active-run-state.js";
 import {
@@ -160,6 +161,7 @@ async function executeWorkflowStepTool(
   overrides?: { streamFn?: SubagentRequest["streamFn"]; modelRuntime?: ModelRuntime },
   foregroundTracker?: ForegroundSubagentTracker,
   delegatedStatuses?: Map<string, string>,
+  lensHandle?: TeaLensRuntimeHandle,
 ) {
   if (!observer.isEnabled(ctx.cwd)) {
     return workflowTextResult("[workflow_step] Bundled tea-workflow is disabled.", { mutated: false }, true);
@@ -195,7 +197,7 @@ async function executeWorkflowStepTool(
     });
   }
   if (params.action === "dispatch_delegated") {
-    return await handleDispatchDelegated(pi, params, runPath, snap, repoRoot, ctx, env, runtimeCache, observer, signal, overrides, foregroundTracker, delegatedStatuses);
+    return await handleDispatchDelegated(pi, params, runPath, snap, repoRoot, ctx, env, runtimeCache, observer, signal, overrides, foregroundTracker, delegatedStatuses, lensHandle);
   }
   if (params.action === "complete") {
     return await handleCompleteAction(params, runPath, snap, repoRoot, ctx, env, observer, signal, delegatedStatuses);
@@ -218,6 +220,7 @@ export function registerWorkflowTools(
   env: NodeJS.ProcessEnv = process.env,
   overrides?: { streamFn?: SubagentRequest["streamFn"]; modelRuntime?: ModelRuntime },
   foregroundTracker?: ForegroundSubagentTracker,
+  lensHandle?: TeaLensRuntimeHandle,
 ): { clearRuntimeCache: () => void } {
   const runtimeCache = new SessionModelRuntimeCache();
   const delegatedStatuses = new Map<string, string>();
@@ -248,7 +251,7 @@ export function registerWorkflowTools(
     exposure: "model-only",
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      return await executeWorkflowStepTool(pi, params, ctx, env, runtimeCache, observer, signal, overrides, foregroundTracker, delegatedStatuses);
+      return await executeWorkflowStepTool(pi, params, ctx, env, runtimeCache, observer, signal, overrides, foregroundTracker, delegatedStatuses, lensHandle);
     },
   });
 

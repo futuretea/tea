@@ -226,12 +226,12 @@ function resolveBtwToolLists(mode: BtwThreadMode): { tools: string[]; excludeToo
   if (mode === "readonly") {
     return {
       tools: [...READONLY_SUBAGENT_TOOLS],
-      excludeTools: [...READONLY_SUBAGENT_EXCLUDED_TOOLS],
+      excludeTools: [...READONLY_SUBAGENT_EXCLUDED_TOOLS, "lens"],
     };
   }
   return {
     tools: [...WRITE_SUBAGENT_TOOLS],
-    excludeTools: [...SUBAGENT_ALWAYS_EXCLUDED_TOOLS],
+    excludeTools: [...SUBAGENT_ALWAYS_EXCLUDED_TOOLS, "lens"],
   };
 }
 

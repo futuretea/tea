@@ -144,6 +144,22 @@ export function extractSanitizedStreamTail(
   return { preview, streamLines };
 }
 
+function summarizeLensToolInput(input: Record<string, unknown>): string {
+  const action = asNonEmptyString(input.action) ?? "query";
+  if (action === "rename") {
+    const target = asNonEmptyString(input.target) ?? "";
+    const next = asNonEmptyString(input.new_name) ?? "";
+    return clipRedactedPreview(`rename ${target}${next ? ` -> ${next}` : ""}`.trim());
+  }
+  const firstFile = Array.isArray(input.files) ? asNonEmptyString(input.files[0]) : undefined;
+  const subject =
+    asNonEmptyString(input.target) ??
+    asNonEmptyString(input.path) ??
+    firstFile ??
+    (action === "check" && input.workspace === true ? "--workspace" : undefined);
+  return clipRedactedPreview(subject ? `${action} ${subject}` : action);
+}
+
 export function summarizeSubagentToolInput(toolName: string, rawInput: unknown): string | undefined {
   if (typeof rawInput !== "object" || rawInput === null) return undefined;
   const input = rawInput as Record<string, unknown>;
@@ -157,6 +173,7 @@ export function summarizeSubagentToolInput(toolName: string, rawInput: unknown):
     const pathPart = asNonEmptyString(input.path);
     return clipRedactedPreview(pathPart ? `/${pattern}/ ${pathPart}` : `/${pattern}/`);
   }
+  if (toolName === "lens") return summarizeLensToolInput(input);
   const target =
     asNonEmptyString(input.path) ??
     asNonEmptyString(input.pattern) ??

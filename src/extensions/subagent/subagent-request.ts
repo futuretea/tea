@@ -10,6 +10,7 @@ import {
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import type { SubagentCapability, TeaEffectiveConfig } from "../../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import { TeaLensClient } from "../../core/config/lens/client.js";
 import { isVirtualModelLike } from "../../core/config/routing/config.js";
 import type { WebModelLike, WebModelRegistryLike } from "../../core/config/web/auth.js";
 import { createActiveWebToolsForChildSession } from "../../core/config/web/tools.js";
@@ -28,6 +29,8 @@ import { type ResolvedMounts } from "../../core/mounts.js";
 import { type UnifiedSessionSkills, discoverUnifiedSessionSkills } from "../../core/native-skills.js";
 import type { PlanModeGuardState } from "../../core/guard/plan-guard.js";
 import { readSessionPlanState } from "../plan/plan-state.js";
+import type { TeaLensRuntimeHandle } from "../session/lens/index.js";
+import { buildSubagentLensAttachment } from "../session/lens/tool.js";
 import {
   type SubagentSessionOverrides,
   readSessionSubagentOverrides,
@@ -130,6 +133,8 @@ export interface PrecomputedSubagentContext {
   activeWorkflowRunPaths: readonly string[];
   getExternalMounts: () => ResolvedMounts;
   getUnifiedSkills: () => UnifiedSessionSkills;
+  getLensClient: () => TeaLensClient;
+  isLensPaused: () => boolean;
 }
 
 export function precomputeSubagentContext(
@@ -137,6 +142,7 @@ export function precomputeSubagentContext(
   effective: TeaEffectiveConfig,
   teaHome: string,
   env: NodeJS.ProcessEnv = process.env,
+  lensHandle?: TeaLensRuntimeHandle,
 ): PrecomputedSubagentContext {
   const overrides = readSessionSubagentOverrides(ctx);
   const planPhase = effective.bundledExtensions.plan !== false ? readSessionPlanState(ctx).phase : "idle";
@@ -146,6 +152,7 @@ export function precomputeSubagentContext(
       : undefined;
   const activeWorkflowRunPaths = readSessionActiveWorkflowRunPaths(ctx);
   let cachedUnified: UnifiedSessionSkills | undefined;
+  let cachedLensClient: TeaLensClient | undefined;
   const getUnifiedSkills = (): UnifiedSessionSkills => {
     if (!cachedUnified) {
       cachedUnified = discoverUnifiedSessionSkills({
@@ -163,6 +170,8 @@ export function precomputeSubagentContext(
     activeWorkflowRunPaths,
     getExternalMounts: () => getUnifiedSkills().mounts,
     getUnifiedSkills,
+    getLensClient: () => lensHandle?.getClient() ?? (cachedLensClient ??= new TeaLensClient(teaHome, env)),
+    isLensPaused: () => lensHandle?.isPaused() ?? false,
   };
 }
 
@@ -199,6 +208,7 @@ function resolveTaskSkillsForSubagent(args: {
 export interface PrepareSubagentRequestArgs {
   task: SingleTaskInput;
   mode: CapabilityClampMode;
+  capabilityCeiling?: SubagentCapability;
   teaHome: string;
   effective: TeaEffectiveConfig;
   configErrors?: readonly string[];
@@ -208,6 +218,40 @@ export interface PrepareSubagentRequestArgs {
   ctx: ExtensionContext;
   env?: NodeJS.ProcessEnv;
   precomputed?: PrecomputedSubagentContext;
+  lensHandle?: TeaLensRuntimeHandle;
+}
+
+function resolveSubagentCustomTools(
+  args: PrepareSubagentRequestArgs,
+  capability: SubagentCapability,
+  env: NodeJS.ProcessEnv,
+  pre: PrecomputedSubagentContext,
+): Pick<SubagentRequest, "extraReadonlyTools" | "extraTools" | "onPostEditToolResult"> {
+  const webTools = createActiveWebToolsForChildSession({
+    config: args.effective.web,
+    configErrors: args.configErrors,
+    registry: args.ctx.modelRegistry as WebModelRegistryLike | undefined,
+    activeModel: args.ctx.model as WebModelLike | undefined,
+    env,
+  });
+  const lens = buildSubagentLensAttachment({
+    teaHome: args.teaHome,
+    cwd: args.ctx.cwd,
+    capability,
+    effective: args.effective,
+    readonlyModeEnabled: args.mode === "readonly-ceiling" || args.readonlyModeEnabled,
+    planMode: pre.planMode,
+    parentCtx: args.ctx,
+    env,
+    getClient: pre.getLensClient,
+    isPaused: pre.isLensPaused,
+  });
+  const extraReadonlyTools = lens.readonlyLensTool ? [...webTools, lens.readonlyLensTool] : webTools;
+  return {
+    ...(extraReadonlyTools.length > 0 ? { extraReadonlyTools } : {}),
+    ...(lens.extraTools?.length ? { extraTools: lens.extraTools } : {}),
+    ...(lens.onPostEditToolResult ? { onPostEditToolResult: lens.onPostEditToolResult } : {}),
+  };
 }
 
 export function prepareSubagentRequest(
@@ -225,8 +269,9 @@ export function prepareSubagentRequest(
   }
 
   const env = args.env ?? process.env;
-  const pre = args.precomputed ?? precomputeSubagentContext(args.ctx, args.effective, args.teaHome, env);
-  const capability = resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability);
+  const pre = args.precomputed ?? precomputeSubagentContext(args.ctx, args.effective, args.teaHome, env, args.lensHandle);
+  const baseCapability = resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability);
+  const capability = clampCapabilityCeiling(baseCapability, args.capabilityCeiling);
   const resolvedModel = resolveEffectiveSubagentModel({
     card,
     configDefaultModel: args.effective.subagents.defaultModel,
@@ -237,7 +282,6 @@ export function prepareSubagentRequest(
   });
   if (!resolvedModel.ok) return { ok: false, error: resolvedModel.error };
 
-  const preloadedMounts = pre.getExternalMounts();
   const { granted, skipped, catalogSkills } = resolveTaskSkillsForSubagent({
     cardDefaultSkills: card?.defaultSkills,
     taskSkills: args.task.skills,
@@ -245,7 +289,7 @@ export function prepareSubagentRequest(
     cwd: args.ctx.cwd,
     teaHome: args.teaHome,
     env,
-    unifiedSkills: { ...pre.getUnifiedSkills(), mounts: preloadedMounts },
+    unifiedSkills: { ...pre.getUnifiedSkills(), mounts: pre.getExternalMounts() },
   });
   const parentThinkingLevel =
     resolvedModel.thinkingLevel ?? (isVirtualModelLike(args.ctx.model) ? undefined : args.ctx.thinkingLevel);
@@ -255,14 +299,7 @@ export function prepareSubagentRequest(
     overrides: pre.overrides,
     parentThinkingLevel,
   });
-
-  const extraReadonlyTools = createActiveWebToolsForChildSession({
-    config: args.effective.web,
-    configErrors: args.configErrors,
-    registry: args.ctx.modelRegistry as WebModelRegistryLike | undefined,
-    activeModel: args.ctx.model as WebModelLike | undefined,
-    env,
-  });
+  const customToolFields = resolveSubagentCustomTools(args, capability, env, pre);
 
   return {
     ok: true,
@@ -276,7 +313,7 @@ export function prepareSubagentRequest(
       rolePrompt: card?.body,
       grantedSkills: granted,
       ...(catalogSkills.length > 0 ? { catalogSkills } : {}),
-      ...(extraReadonlyTools.length > 0 ? { extraReadonlyTools } : {}),
+      ...customToolFields,
       guardrails: args.effective.guardrails,
       readonlyModeEnabled: args.mode === "readonly-ceiling" || args.readonlyModeEnabled,
       planMode: pre.planMode,
@@ -296,12 +333,13 @@ export function buildParallelTaskSpecs(
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
+  lensHandle?: TeaLensRuntimeHandle,
 ): { ok: true; specs: ParallelSubagentTaskSpec[] } | { ok: false; errorText: string } {
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return { ok: false, errorText: "[parallel_readonly_subagents] At least 1 task is required." };
   }
   const { teaHome, effective, configErrors, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
-  const precomputed = precomputeSubagentContext(ctx, effective, teaHome, env);
+  const precomputed = precomputeSubagentContext(ctx, effective, teaHome, env, lensHandle);
   const usedIds = new Set<string>();
   const specs: ParallelSubagentTaskSpec[] = [];
   for (let i = 0; i < tasks.length; i += 1) {

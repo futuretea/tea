@@ -7,6 +7,7 @@ import { type SubagentRequest, type SubagentResult, formatSubagentPartialBody, r
 import { type WorkflowRunSnapshot, readWorkflowRunSnapshot } from "../../core/workflow/run-snapshot.js";
 import { runTwlCommandAsync } from "../../core/workflow/twl-cli.js";
 import { isEffectiveSessionReadonly } from "../plan/plan-state.js";
+import type { TeaLensRuntimeHandle } from "../session/lens/index.js";
 import { type ForegroundSubagentTracker, trackSingleSubagentActivity } from "../subagent/foreground-tracker.js";
 import { loadSubagentRuntimeContext, prepareSubagentRequest } from "../subagent/subagent-request.js";
 import type { WorkflowObserverController } from "./active-run-state.js";
@@ -151,6 +152,7 @@ async function prepareAndBindDelegatedAttempt(
   env: NodeJS.ProcessEnv,
   observer: WorkflowObserverController,
   signal?: AbortSignal,
+  lensHandle?: TeaLensRuntimeHandle,
 ): Promise<BoundDelegatedAttempt> {
   // Validate delegated mode and prepare subagent request BEFORE mutating run.json via begin.
   const targetRes = resolveDelegatedTargetBeforeBegin(snap, params.nodeId);
@@ -170,6 +172,7 @@ async function prepareAndBindDelegatedAttempt(
     signal,
     ctx,
     env,
+    lensHandle,
   });
   if (!prepared.ok) return { ok: false, error: prepared.error };
 
@@ -261,6 +264,7 @@ export async function handleDispatchDelegated(
   overrides?: { streamFn?: SubagentRequest["streamFn"]; modelRuntime?: ModelRuntime },
   foregroundTracker?: ForegroundSubagentTracker,
   delegatedStatuses?: Map<string, string>,
+  lensHandle?: TeaLensRuntimeHandle,
 ) {
   if (!params.prompt?.trim()) {
     return workflowTextResult("[workflow_step] dispatch_delegated requires a non-empty prompt.", { mutated: false }, true);
@@ -269,7 +273,7 @@ export async function handleDispatchDelegated(
   const effectiveSignal = scope?.signal ?? signal;
   let bound: BoundDelegatedAttempt;
   try {
-    bound = await prepareAndBindDelegatedAttempt({ ...params, prompt: params.prompt }, runPath, snap, repoRoot, ctx, env, observer, effectiveSignal);
+    bound = await prepareAndBindDelegatedAttempt({ ...params, prompt: params.prompt }, runPath, snap, repoRoot, ctx, env, observer, effectiveSignal, lensHandle);
   } catch (err) {
     scope?.dispose();
     throw err;

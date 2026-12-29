@@ -134,6 +134,11 @@ export function isMutatingLensToolCall(toolName: string, input: Record<string, u
   return toolName === "lens" && input?.action === "rename" && input?.apply === true;
 }
 
+/** Returns true when a native `lens` tool call requests native project compilers (`check` with `workspace: true`). */
+export function isWorkspaceCompilerLensToolCall(toolName: string, input: Record<string, unknown> | undefined): boolean {
+  return toolName === "lens" && input?.action === "check" && input?.workspace === true;
+}
+
 /** Extracts the file path portion of a `lens` rename target (`file[:line]::Symbol`) if present. */
 export function extractLensRenameTargetFile(input: Record<string, unknown> | undefined): string {
   const raw = typeof input?.target === "string" ? input.target.trim() : "";

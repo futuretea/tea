@@ -7,6 +7,7 @@ import { cleanupSpilledOutputs } from "../../core/guard/output-truncation.js";
 import type { ActiveSubagentWidgetEntry } from "../../core/subagent/parallel-render.js";
 import { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
 import { SessionModelRuntimeCache } from "../../core/guard/session/usage-bridge.js";
+import type { TeaLensRuntimeHandle } from "../session/lens/index.js";
 import { attachAgentAutocompleteProvider } from "./agent-autocomplete.js";
 import { BackgroundSubagentManager, registerBackgroundSubagentRenderer } from "./background-manager.js";
 import { ForegroundSubagentTracker } from "./foreground-tracker.js";
@@ -118,7 +119,7 @@ function injectMountedAgentCatalog(
 function registerParallelReadonlySubagentsTool(
   pi: ExtensionAPI, env: NodeJS.ProcessEnv,
   foregroundTracker: ForegroundSubagentTracker, historyStore: SubagentRunHistoryStore,
-  blink: SubagentBlinkController, runtimeCache: SessionModelRuntimeCache,
+  blink: SubagentBlinkController, runtimeCache: SessionModelRuntimeCache, lensHandle?: TeaLensRuntimeHandle,
 ): void {
   pi.registerTool({
     name: "parallel_readonly_subagents",
@@ -136,7 +137,7 @@ function registerParallelReadonlySubagentsTool(
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const outcome = await executeParallelReadonlySubagents({
         tasks: params.tasks, maxConcurrency: params.maxConcurrency,
-        foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache,
+        foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache, lensHandle,
       });
       return { content: [{ type: "text", text: outcome.text }], details: outcome.result, ...(outcome.isError ? { isError: true } : {}) };
     },
@@ -150,6 +151,7 @@ function registerSingleSubagentTool(
   consumePreQueuedSteer: (ctx: ExtensionContext) => boolean,
   getQueuedTurnToolCalls: () => readonly QueuedAssistantToolCall[],
   loadRuntime: (cwd: string) => ReturnType<typeof loadSubagentRuntimeContext>,
+  lensHandle?: TeaLensRuntimeHandle,
 ): void {
   pi.registerTool({
     name: "subagent",
@@ -170,7 +172,7 @@ function registerSingleSubagentTool(
     execute: (toolCallId, params, signal, onUpdate, ctx) =>
       executeSubagentToolCall({
         toolCallId, params, signal, onUpdate, ctx, env, pi,
-        foregroundTracker, historyStore, runtimeCache, bgManager, consumePreQueuedSteer,
+        foregroundTracker, historyStore, runtimeCache, bgManager, lensHandle, consumePreQueuedSteer,
         shouldAutoBackground: (id, task, cwd) =>
           hasQueuedReadonlySubagentAfter({
             toolCallId: id, currentResume: task.resume, queuedToolCalls: getQueuedTurnToolCalls(),
@@ -416,9 +418,9 @@ function registerAgentsSlashCommand(args: {
   setActiveCloser: (close: (() => void) | null) => void;
   loadRuntime: (cwd: string) => ReturnType<typeof loadSubagentRuntimeContext>;
   loadLiveRuns: () => Pick<ReturnType<typeof buildSubagentDashboardData>, "running" | "history" | "completedIdMap">;
-  onWorkspaceMutated?: () => void;
+  onWorkspaceMutated?: () => void; lensHandle?: TeaLensRuntimeHandle;
 }): void {
-  const { pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager, getEpoch, setActiveCloser, loadRuntime, loadLiveRuns, onWorkspaceMutated } = args;
+  const { pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager, getEpoch, setActiveCloser, loadRuntime, loadLiveRuns, onWorkspaceMutated, lensHandle } = args;
   pi.registerCommand("agents", {
     description:
       "Open agents dashboard, switch model/effort, or run/bg/resume/steer/stop: /agents [dashboard | bg [@<agent>] <prompt> | model ... | effort ... | @<agent> <prompt> | resume <id> <prompt> | steer <run-id> <message> | stop <run-id> | history [id] | list]",
@@ -449,7 +451,7 @@ function registerAgentsSlashCommand(args: {
         stopBackground: (runId) => bgManager.stop(runId) || foregroundTracker.stop(runId),
         steerRunning: createUnifiedSubagentSteerer(bgManager, foregroundTracker),
         launchBackground: (task) => {
-          const resolved = resolveConfiguredSubagentInput({ task, mode: "configured", toolLabel: "subagent", historyStore, signal: ctx.signal, ctx, env });
+          const resolved = resolveConfiguredSubagentInput({ task, mode: "configured", toolLabel: "subagent", historyStore, signal: ctx.signal, ctx, env, lensHandle });
           return resolved.ok ? bgManager.launch({ ...resolved, ctx, pi, env, historyStore, runtimeCache }) : resolved;
         },
         publishResultCard: (text, result) => publishManualResultCard(pi, text, result),
@@ -458,7 +460,7 @@ function registerAgentsSlashCommand(args: {
         runTask: (task) =>
           executeConfiguredSubagent({
             task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`,
-            dockRuns: activeRuns, foregroundTracker, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache,
+            dockRuns: activeRuns, foregroundTracker, historyStore, signal: ctx.signal, ctx, env, pi, runtimeCache, lensHandle,
             stoppable: true, onWorkspaceMutated, onResumed: (runId) => bgManager.markConsumedByRunId(runId),
           }),
       });
@@ -471,6 +473,7 @@ export function registerSubagentExtension(
   env: NodeJS.ProcessEnv = process.env,
   foregroundTracker: ForegroundSubagentTracker = new ForegroundSubagentTracker(),
   onWorkspaceMutated?: () => void,
+  lensHandle?: TeaLensRuntimeHandle,
 ): { readonly listRunningBackgroundSubagents: () => Array<{ readonly id: string; readonly label: string }> } {
   const activeRuns = new Map<string, ActiveSubagentWidgetEntry>();
   const historyStore = new SubagentRunHistoryStore();
@@ -526,13 +529,13 @@ export function registerSubagentExtension(
 
   const { consumePreQueuedSteer, getQueuedTurnToolCalls } = registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime, onDockActivate });
   registerBackgroundSubagentRenderer(pi);
-  registerSingleSubagentTool(pi, env, foregroundTracker, historyStore, blink, runtimeCache, bgManager, consumePreQueuedSteer, getQueuedTurnToolCalls, loadRuntime);
-  registerParallelReadonlySubagentsTool(pi, env, foregroundTracker, historyStore, blink, runtimeCache);
+  registerSingleSubagentTool(pi, env, foregroundTracker, historyStore, blink, runtimeCache, bgManager, consumePreQueuedSteer, getQueuedTurnToolCalls, loadRuntime, lensHandle);
+  registerParallelReadonlySubagentsTool(pi, env, foregroundTracker, historyStore, blink, runtimeCache, lensHandle);
   registerAgentsSlashCommand({
     pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager,
     getEpoch: () => sessionEpoch,
     setActiveCloser: (close) => { closeActiveDashboard = close; },
-    loadRuntime, loadLiveRuns, onWorkspaceMutated,
+    loadRuntime, loadLiveRuns, onWorkspaceMutated, lensHandle,
   });
 
   return {

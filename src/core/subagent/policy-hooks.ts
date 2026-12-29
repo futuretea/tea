@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type {
   AgentSession,
   ExtensionAPI,
@@ -81,8 +82,18 @@ export interface SubagentRequest {
   thinkingLevel?: SubagentEffort;
   effortPolicy?: SubagentEffortPolicy;
   modelRuntime?: ModelRuntime;
-  /** Optional extra read-only tools (such as web_search/web_fetch) injected when active in parent. */
+  /** Optional extra read-only tools (such as web_search/web_fetch/read-only lens) injected when active in parent. */
   extraReadonlyTools?: ReadonlyArray<ToolDefinition<any, any, any>>;
+  /** Optional capability-scoped extra tools (such as write-capable lens) injected when active in parent. */
+  extraTools?: ReadonlyArray<ToolDefinition<any, any, any>>;
+  /** Optional async post-edit diagnostics hook (e.g. silent tea-lens delta check for write subagents). */
+  onPostEditToolResult?: (args: {
+    readonly toolName: "edit" | "write";
+    readonly input: unknown;
+    readonly cwd: string;
+    readonly sessionId: string;
+    readonly signal?: AbortSignal;
+  }) => Promise<string | null>;
   /** Optional deterministic stream function override for offline tests. */
   streamFn?: (...args: any[]) => unknown;
   onSessionCreated?: (info: SubagentSessionInspection) => void;
@@ -294,17 +305,35 @@ function registerSubagentMessageHooks(
   });
 }
 
+function combineChildAbortSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([a, b]);
+  return a.aborted ? a : b;
+}
+
+function resolveChildSessionId(ctx: unknown, fallback: string): string {
+  const sm = (ctx as { sessionManager?: { getSessionId?: () => string | undefined } } | undefined)?.sessionManager;
+  const raw = typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
+  return raw && raw.trim() ? raw.trim() : fallback;
+}
+
 function applySubagentToolResultPostProcessing(
   event: { toolName: string; input?: unknown; isError?: boolean; content: unknown; structuredContent?: unknown; parentToolCallId?: unknown },
   loopHooks: ReturnType<typeof createSubagentLoopHooks>,
   budgetNotice: ReturnType<typeof createSubagentBudgetNoticeHook>,
   turnsUsed: number,
+  postEditNotice?: string | null,
 ) {
-  const loopVerdict = loopHooks.onToolResult(event);
+  const extraParts: Array<{ type: "text"; text: string }> = [];
+  if (postEditNotice) extraParts.push({ type: "text", text: postEditNotice });
+  const baseWithPostEdit =
+    extraParts.length > 0 ? [...(Array.isArray(event.content) ? event.content : []), ...extraParts] : event.content;
+  const loopVerdict = loopHooks.onToolResult({ ...event, content: baseWithPostEdit });
   if (loopVerdict.aborted) return undefined;
   const baseContent = loopVerdict.nudgeText
-    ? [...(Array.isArray(event.content) ? event.content : []), { type: "text" as const, text: loopVerdict.nudgeText }]
-    : event.content;
+    ? [...(Array.isArray(baseWithPostEdit) ? baseWithPostEdit : []), { type: "text" as const, text: loopVerdict.nudgeText }]
+    : baseWithPostEdit;
   const budgeted = budgetNotice.maybeAppendNotice(baseContent, turnsUsed);
   const structured = event.structuredContent;
   if (budgeted) {
@@ -312,10 +341,36 @@ function applySubagentToolResultPostProcessing(
       ? ({ ...budgeted, structuredContent: structured } as ReturnType<typeof budgetNotice.maybeAppendNotice>)
       : budgeted;
   }
-  if (!loopVerdict.nudgeText) return undefined;
+  if (!loopVerdict.nudgeText && extraParts.length === 0) return undefined;
   return structured !== undefined
     ? ({ content: baseContent, structuredContent: structured } as ReturnType<typeof budgetNotice.maybeAppendNotice>)
     : ({ content: baseContent } as ReturnType<typeof budgetNotice.maybeAppendNotice>);
+}
+
+function runSubagentToolResultPostHooks(
+  event: { toolName: string; input?: unknown; isError?: boolean; content: unknown; structuredContent?: unknown; parentToolCallId?: unknown },
+  ctx: { signal?: AbortSignal; sessionManager?: { getSessionId?: () => string | undefined } } | undefined,
+  request: SubagentRequest,
+  capability: SubagentCapability,
+  fallbackSessionId: string,
+  loopHooks: ReturnType<typeof createSubagentLoopHooks>,
+  budgetNotice: ReturnType<typeof createSubagentBudgetNoticeHook>,
+  turnsUsed: number,
+) {
+  const isError = Boolean(event.isError);
+  const postEditHook = capability === "write" ? request.onPostEditToolResult : undefined;
+  const signal = combineChildAbortSignals(request.signal, ctx?.signal);
+  if (isError || (event.toolName !== "edit" && event.toolName !== "write") || !postEditHook || signal?.aborted) {
+    return applySubagentToolResultPostProcessing(event, loopHooks, budgetNotice, turnsUsed);
+  }
+  const sessionId = resolveChildSessionId(ctx, fallbackSessionId);
+  const toolName = event.toolName;
+  return Promise.resolve()
+    .then(() => postEditHook({ toolName, input: event.input, cwd: request.cwd, sessionId, signal }))
+    .catch(() => null)
+    .then((postEditNotice) =>
+      applySubagentToolResultPostProcessing(event, loopHooks, budgetNotice, turnsUsed, postEditNotice),
+    );
 }
 
 export function createSubagentPolicyExtension(
@@ -328,6 +383,7 @@ export function createSubagentPolicyExtension(
   triggerAbort: () => void,
 ): (pi: ExtensionAPI) => void {
   const blockedToolCallIds = new Set<string>();
+  const fallbackSessionId = request.resumeSessionId ?? `tea-sub-${randomUUID().slice(0, 12)}`;
   const currentTurn = () => (maxTurns !== undefined ? Math.min(maxTurns, tracker.turnsUsed + 1) : tracker.turnsUsed + 1);
   const budgetNotice = createSubagentBudgetNoticeHook(maxTurns);
   const onMessageUpdate = createThrottledPreviewEmitter(request, currentTurn, maxTurns, tracker);
@@ -352,15 +408,15 @@ export function createSubagentPolicyExtension(
       return undefined;
     });
 
-    pi.on("tool_result", (event) => {
+    pi.on("tool_result", (event, ctx) => {
       if (blockedToolCallIds.delete(event.toolCallId)) {
         return budgetNotice.maybeAppendNotice(event.content, tracker.turnsUsed);
       }
       const isError = Boolean(event.isError);
-      recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, request.cwd, request.agentDir, tracker);
+      recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, request.cwd, request.agentDir, tracker, event.details);
       tracker.activityLog.recordToolResult(event.toolName, isError, event.toolCallId);
       emitActivitySafe(request, { kind: "tool_result", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, isError });
-      return applySubagentToolResultPostProcessing(event, loopHooks, budgetNotice, tracker.turnsUsed);
+      return runSubagentToolResultPostHooks(event, ctx, request, capability, fallbackSessionId, loopHooks, budgetNotice, tracker.turnsUsed);
     });
 
     registerSubagentMessageHooks(pi, request, tracker, maxTurns, currentTurn, loopHooks, onMessageUpdate);

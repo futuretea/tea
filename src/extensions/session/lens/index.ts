@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolResultEvent, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
 import { TeaLensClient, TeaLensError } from "../../../core/config/lens/client.js";
@@ -11,11 +10,8 @@ import {
   isSupportedLensFilePath,
   resolveTeaLensExecutable,
 } from "../../../core/config/lens/env.js";
-import {
-  type LensFooterState,
-  formatLensFooterBadge,
-  formatPostEditDeltaBlock,
-} from "../../../core/config/lens/format.js";
+import { type LensFooterState, formatLensFooterBadge } from "../../../core/config/lens/format.js";
+import { extractEditedFilePath, runLensPostEditDiagnostics } from "../../../core/config/lens/tools.js";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { redactHighConfidenceSecrets } from "../../../core/guard/secret-redact.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../../core/guard/terminal-sanitize.js";
@@ -23,9 +19,12 @@ import { LENS_TOOL_NAME, createLensToolDefinition } from "./tool.js";
 
 export const TEA_WORKSPACE_REWOUND_EVENT = "tea:workspace-rewound";
 const LENS_STATUS_KEY = "tea-lens";
-const POST_EDIT_WAIT_MS = 800;
-const POST_EDIT_MAX_ITEMS = 10;
 const LENS_SUBCOMMANDS = ["status", "warm", "reload", "doctor", "pause", "resume"] as const;
+
+export interface TeaLensRuntimeHandle {
+  readonly getClient: () => TeaLensClient;
+  readonly isPaused: () => boolean;
+}
 
 interface LensRuntimeState {
   sessionEpoch: number;
@@ -90,13 +89,6 @@ function resolveSessionId(ctx: ExtensionContext): string {
   const sm = ctx.sessionManager as { getSessionId?: () => string | undefined } | undefined;
   const raw = typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
   return raw && raw.trim() ? raw.trim() : `tea-${randomUUID().slice(0, 12)}`;
-}
-
-function extractEditedFilePath(input: unknown): string {
-  if (!input || typeof input !== "object") return "";
-  const rec = input as Record<string, unknown>;
-  if (typeof rec.path === "string") return rec.path.trim();
-  return typeof rec.file_path === "string" ? rec.file_path.trim() : "";
 }
 
 function formatStatusReport(
@@ -318,35 +310,26 @@ async function runPostEditDiagnostics(
 ): Promise<ToolResultEventResult | undefined> {
   const epoch = state.sessionEpoch;
   const signal = combineAbortSignals(state.abortController.signal, ctx.signal);
-  try {
-    const res = await client.check(
-      ctx.cwd,
-      {
-        files: [resolve(ctx.cwd, filePath)],
-        delta: true,
-        quiet_when_clean: true,
-        wait_ms: POST_EDIT_WAIT_MS,
-        max_items: POST_EDIT_MAX_ITEMS,
-        session_id: state.sessionId,
-        autostart: false,
-      },
-      signal,
-    );
-    if (state.sessionEpoch !== epoch || signal.aborted) return undefined;
-    state.lastErrorCount = res.data.error_count;
-    if (res.backend) state.backendLabel = res.backend;
-    syncCurrentFooter(state);
-    const block = formatPostEditDeltaBlock(res);
-    if (!block) return undefined;
-    const existing = Array.isArray(event.content) ? event.content : [];
-    const structured = (event as { structuredContent?: unknown }).structuredContent;
-    return {
-      content: [...existing, { type: "text", text: block }],
-      ...(structured !== undefined ? { structuredContent: structured } : {}),
-    } as ToolResultEventResult;
-  } catch {
-    return undefined;
-  }
+  const block = await runLensPostEditDiagnostics({
+    client,
+    cwd: ctx.cwd,
+    sessionId: state.sessionId,
+    filePath,
+    signal,
+    onDiagnosticsObserved: (errorCount, backend) => {
+      if (state.sessionEpoch !== epoch || signal.aborted) return;
+      state.lastErrorCount = errorCount;
+      if (backend) state.backendLabel = backend;
+      syncCurrentFooter(state);
+    },
+  });
+  if (state.sessionEpoch !== epoch || signal.aborted || !block) return undefined;
+  const existing = Array.isArray(event.content) ? event.content : [];
+  const structured = (event as { structuredContent?: unknown }).structuredContent;
+  return {
+    content: [...existing, { type: "text", text: block }],
+    ...(structured !== undefined ? { structuredContent: structured } : {}),
+  } as ToolResultEventResult;
 }
 
 function handlePostEditDiagnostics(
@@ -427,7 +410,7 @@ export function registerTeaLensExtension(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv = process.env,
   options?: { readonly clientFactory?: (teaHome: string, env: NodeJS.ProcessEnv) => TeaLensClient },
-): void {
+): TeaLensRuntimeHandle {
   const createClient = options?.clientFactory ?? ((home, procEnv) => new TeaLensClient(home, procEnv));
   let client = createClient(resolveTeaHome(env), env);
   const state = createInitialLensState();
@@ -479,6 +462,7 @@ export function registerTeaLensExtension(
     state.abortController.abort();
     state.sessionEpoch += 1;
     state.active = false;
+    state.paused = false;
     state.activeCtx = null;
     unsubRewind?.();
     unsubRewind = null;
@@ -486,4 +470,8 @@ export function registerTeaLensExtension(
   });
   pi.on("tool_result", (event, ctx) => handlePostEditDiagnostics(event, ctx, state, client));
   registerLensCommand(pi, state, () => client, env);
+  return {
+    getClient: () => client,
+    isPaused: () => state.paused,
+  };
 }

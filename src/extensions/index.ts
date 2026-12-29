@@ -61,10 +61,10 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerTodoExtension(pi, env);
   registerSessionRefExtension(pi, env);
   registerMemoryExtension(pi, env);
-  registerTeaLensExtension(pi, env);
+  const lensHandle = registerTeaLensExtension(pi, env);
   const foregroundSubagents = new ForegroundSubagentTracker();
-  registerWorkflowObserverExtension(pi, env, foregroundSubagents);
-  const subagentHandle = registerSubagentExtension(pi, env, foregroundSubagents, markWorkspaceMutated);
+  registerWorkflowObserverExtension(pi, env, foregroundSubagents, undefined, lensHandle);
+  const subagentHandle = registerSubagentExtension(pi, env, foregroundSubagents, markWorkspaceMutated, lensHandle);
   registerSessionRemindersExtension(pi, env, {
     getActiveBackgroundTasks: () => [
       ...getSharedBgProcessManager()

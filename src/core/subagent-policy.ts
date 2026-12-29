@@ -94,17 +94,42 @@ function createSeededSessionManager(
   return sessionManager;
 }
 
+function isExcludedCustomToolName(name: string, excludedSet: ReadonlySet<string>): boolean {
+  if (excludedSet.has(name)) return true;
+  return excludedSet.has("mcp__*") && name.startsWith("mcp__");
+}
+
+function collectCustomTools(
+  request: SubagentRequest,
+  capability: SubagentCapability,
+  excludedTools: readonly string[],
+) {
+  const combined =
+    capability === "write"
+      ? [...(request.extraReadonlyTools ?? []), ...(request.extraTools ?? [])]
+      : [...(request.extraReadonlyTools ?? [])];
+  if (combined.length === 0) return combined;
+  const excludedSet = new Set<string>(excludedTools);
+  const seen = new Set<string>();
+  return combined.filter((t) => {
+    if (isExcludedCustomToolName(t.name, excludedSet) || seen.has(t.name)) return false;
+    seen.add(t.name);
+    return true;
+  });
+}
+
 async function initializeSubagentSession(args: {
   request: SubagentRequest;
   capability: SubagentCapability;
   tools: readonly string[];
   excludedTools: readonly string[];
+  customTools: ReadonlyArray<NonNullable<SubagentRequest["extraReadonlyTools"]>[number]>;
   policyExtension: (pi: ExtensionAPI) => void;
   tracker: SubagentRunTracker;
   maxTurns: number | undefined;
   requestedModelRef: string | undefined;
 }): Promise<{ session: AgentSession; seededMessageCount: number }> {
-  const { request, capability, tools, excludedTools, policyExtension, tracker, maxTurns, requestedModelRef } = args;
+  const { request, capability, tools, excludedTools, customTools, policyExtension, tracker, maxTurns, requestedModelRef } = args;
   const settingsManager = createSubagentIsolationSettings();
   const appendSections = buildAppendSections(request, capability, tools);
   const catalogSkills = request.catalogSkills;
@@ -136,7 +161,7 @@ async function initializeSubagentSession(args: {
     thinkingLevel: request.thinkingLevel as CreateSessionOpts["thinkingLevel"],
     tools: [...tools],
     excludeTools: [...excludedTools],
-    ...(request.extraReadonlyTools?.length ? { customTools: [...request.extraReadonlyTools] } : {}),
+    ...(customTools.length > 0 ? { customTools: [...customTools] } : {}),
     resourceLoader: loader,
     sessionManager,
     settingsManager,
@@ -164,9 +189,10 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
   const start = Date.now();
   const capability: SubagentCapability = request.capability ?? "readonly";
   const resolvedBase = resolveSubagentTools(capability);
-  const extraToolNames = (request.extraReadonlyTools ?? []).map((t) => t.name);
-  const tools = extraToolNames.length > 0 ? [...resolvedBase.tools, ...extraToolNames] : resolvedBase.tools;
   const excludedTools = resolvedBase.excludedTools;
+  const customTools = collectCustomTools(request, capability, excludedTools);
+  const extraToolNames = customTools.map((t) => t.name).filter((name) => !resolvedBase.tools.includes(name));
+  const tools = extraToolNames.length > 0 ? [...resolvedBase.tools, ...extraToolNames] : resolvedBase.tools;
   const budget = resolveSubagentBudget({ maxTurns: request.maxTurns, timeoutMs: request.timeoutMs });
   const loadedSkills = (request.grantedSkills ?? []).map((s) => ({ name: s.name, filePath: s.filePath }));
   const requestedModelRef = formatModelRef(request.model);
@@ -191,7 +217,7 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
   // Register parent abort listener BEFORE async init so cancellations during reload/createAgentSession are never lost.
   request.signal?.addEventListener("abort", onParentAbort, { once: true });
   try {
-    const initialized = await initializeSubagentSession({ request, capability, tools, excludedTools, policyExtension, tracker, maxTurns: budget.maxTurns, requestedModelRef });
+    const initialized = await initializeSubagentSession({ request, capability, tools, excludedTools, customTools, policyExtension, tracker, maxTurns: budget.maxTurns, requestedModelRef });
     session = initialized.session;
     seededMessageCount = initialized.seededMessageCount;
     if (request.signal?.aborted || tracker.abortedByParent) {

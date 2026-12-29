@@ -12,6 +12,7 @@ import { type SubagentRequest, type SubagentResult, runSubagent } from "../../co
 import type { ActiveSubagentWidgetEntry } from "../../core/subagent/parallel-render.js";
 import type { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
 import { type SessionModelRuntimeCache, recordSubagentUsage } from "../../core/guard/session/usage-bridge.js";
+import type { TeaLensRuntimeHandle } from "../session/lens/index.js";
 import {
   BG_SUBAGENT_RESULT_MESSAGE_TYPE,
   type BackgroundSubagentManager,
@@ -29,7 +30,6 @@ import {
   prepareSubagentRequest,
 } from "./subagent-request.js";
 import {
-  clampCapabilityCeiling,
   createInitialSubagentProgress,
   createSingleActivityUpdater,
   formatSubagentOutput,
@@ -46,6 +46,7 @@ export function resolveConfiguredSubagentInput(args: {
   signal?: AbortSignal;
   ctx: ExtensionContext;
   env: NodeJS.ProcessEnv;
+  lensHandle?: TeaLensRuntimeHandle;
 }):
   | {
       ok: true;
@@ -76,6 +77,7 @@ export function resolveConfiguredSubagentInput(args: {
   const prepared = prepareSubagentRequest({
     task: effectiveTask,
     mode: args.mode,
+    capabilityCeiling: resumeCeiling,
     teaHome,
     effective,
     configErrors,
@@ -84,13 +86,13 @@ export function resolveConfiguredSubagentInput(args: {
     signal: args.signal,
     ctx: args.ctx,
     env: args.env,
+    lensHandle: args.lensHandle,
   });
   if (!prepared.ok) return { ok: false, errorText: `[${args.toolLabel}] ${prepared.error}` };
 
-  const capability = clampCapabilityCeiling(prepared.request.capability ?? "readonly", resumeCeiling);
   return {
     ok: true,
-    request: { ...prepared.request, capability },
+    request: prepared.request,
     skipped: prepared.skipped,
     resumedId,
     resumeMessages,
@@ -324,7 +326,7 @@ export async function executeConfiguredSubagent(args: {
   historyStore: SubagentRunHistoryStore; signal?: AbortSignal;
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
   ctx: ExtensionContext; env: NodeJS.ProcessEnv; pi: ExtensionAPI; runtimeCache: SessionModelRuntimeCache;
-  bgManager?: BackgroundSubagentManager; runSubagentImpl?: typeof runSubagent;
+  lensHandle?: TeaLensRuntimeHandle; bgManager?: BackgroundSubagentManager; runSubagentImpl?: typeof runSubagent;
   stoppable?: boolean; onWorkspaceMutated?: () => void; onResumed?: (runId: string) => void;
   consumePreQueuedSteer?: (ctx: ExtensionContext) => boolean;
   preResolved?: ResolvedSubagentInput;
@@ -401,9 +403,10 @@ export async function executeParallelReadonlySubagents(args: {
   historyStore: SubagentRunHistoryStore; signal?: AbortSignal;
   onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
   ctx: ExtensionContext; env: NodeJS.ProcessEnv; pi: ExtensionAPI; runtimeCache: SessionModelRuntimeCache;
+  lensHandle?: TeaLensRuntimeHandle;
 }): Promise<{ text: string; result?: ParallelReadonlySubagentsResult; isError?: boolean }> {
   const scope = args.foregroundTracker.createScopedSignal(args.signal);
-  const built = buildParallelTaskSpecs(args.tasks, args.ctx, args.env, scope.signal);
+  const built = buildParallelTaskSpecs(args.tasks, args.ctx, args.env, scope.signal, args.lensHandle);
   if (!built.ok) { scope.dispose(); return { text: built.errorText, isError: true }; }
   const sharedRuntime = built.specs[0]
     ? await args.runtimeCache.get(built.specs[0].request.agentDir).catch(() => undefined)
@@ -480,6 +483,7 @@ export async function executeSubagentToolCall(args: {
   historyStore: SubagentRunHistoryStore;
   runtimeCache: SessionModelRuntimeCache;
   bgManager: BackgroundSubagentManager;
+  lensHandle?: TeaLensRuntimeHandle;
   consumePreQueuedSteer: (ctx: ExtensionContext) => boolean;
   shouldAutoBackground?: (toolCallId: string, params: SingleTaskInput, cwd: string) => boolean;
   runSubagentImpl?: typeof runSubagent;
@@ -487,7 +491,7 @@ export async function executeSubagentToolCall(args: {
   let preResolved: ResolvedSubagentInput | undefined;
   if (args.params.background === true) {
     const resolved = resolveConfiguredSubagentInput({
-      task: args.params, mode: "configured", toolLabel: "subagent", historyStore: args.historyStore, signal: args.signal, ctx: args.ctx, env: args.env,
+      task: args.params, mode: "configured", toolLabel: "subagent", historyStore: args.historyStore, signal: args.signal, ctx: args.ctx, env: args.env, lensHandle: args.lensHandle,
     });
     if (!resolved.ok) return { content: [{ type: "text", text: resolved.errorText }], details: undefined, isError: true };
     return buildBackgroundLaunchToolResult(resolved, args);
@@ -495,7 +499,7 @@ export async function executeSubagentToolCall(args: {
 
   if (!args.signal?.aborted && args.shouldAutoBackground?.(args.toolCallId, args.params, args.ctx.cwd)) {
     const resolved = resolveConfiguredSubagentInput({
-      task: args.params, mode: "configured", toolLabel: "subagent", historyStore: args.historyStore, signal: args.signal, ctx: args.ctx, env: args.env,
+      task: args.params, mode: "configured", toolLabel: "subagent", historyStore: args.historyStore, signal: args.signal, ctx: args.ctx, env: args.env, lensHandle: args.lensHandle,
     });
     if (!resolved.ok) return { content: [{ type: "text", text: resolved.errorText }], details: undefined, isError: true };
     if (isReadonlySubagentCapability(resolved.request.capability)) {
@@ -508,7 +512,7 @@ export async function executeSubagentToolCall(args: {
     task: args.params, mode: "configured", toolLabel: "subagent", runKey: `sub:${args.toolCallId}`,
     foregroundTracker: args.foregroundTracker, historyStore: args.historyStore, signal: args.signal,
     onUpdate: args.onUpdate, ctx: args.ctx, env: args.env, pi: args.pi, runtimeCache: args.runtimeCache,
-    bgManager: args.bgManager, runSubagentImpl: args.runSubagentImpl,
+    lensHandle: args.lensHandle, bgManager: args.bgManager, runSubagentImpl: args.runSubagentImpl,
     onResumed: (runId) => args.bgManager.markConsumedByRunId(runId),
     consumePreQueuedSteer: args.consumePreQueuedSteer,
     preResolved,

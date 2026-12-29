@@ -1,6 +1,7 @@
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import type { GuardrailsConfig, SubagentCapability } from "../config-schema.js";
 import { type PlanModeGuardState, createTempRedirMatcher } from "../guard/plan-guard.js";
+import { isMutatingLensToolCall, isWorkspaceCompilerLensToolCall } from "../guard/shell/tea-lens-guard.js";
 import {
   READONLY_SUBAGENT_EXCLUDED_TOOLS,
   READONLY_SUBAGENT_TOOLS,
@@ -410,9 +411,15 @@ export function evaluateSubagentToolBlock(
   if (!allowedToolSet.has(toolName)) {
     return `Subagent policy (${capability}) blocked disallowed tool '${toolName}'.`;
   }
+  const input = (rawInput ?? {}) as Record<string, unknown>;
+  if (capability !== "write" && isMutatingLensToolCall(toolName, input)) {
+    return `[guard-readonly] Blocked mutating "lens" rename (apply=true) in a ${capability} subagent. Only write-capable subagents may apply semantic renames.`;
+  }
+  if (capability === "readonly" && isWorkspaceCompilerLensToolCall(toolName, input)) {
+    return '[guard-readonly] Blocked "lens" workspace compiler check (workspace=true) in a readonly subagent without shell access.';
+  }
   if (capability === "readonly") return null;
 
-  const input = (rawInput ?? {}) as Record<string, unknown>;
   const policy = resolveEffectiveSubagentPolicy(request, capability, effectiveGuardrails);
   const decision = evaluateToolCallGuardrail(
     { toolName, input, cwd: request.cwd },
@@ -445,7 +452,12 @@ export function recordSubagentMutation(
   cwd: string,
   agentDir: string,
   tracker: { mutated: boolean },
+  details?: unknown,
 ): void {
+  if (toolName === "lens") {
+    if ((details as { mutated?: unknown } | undefined)?.mutated === true) tracker.mutated = true;
+    return;
+  }
   if (toolName === "write" || toolName === "edit") {
     if (!isError) tracker.mutated = true;
     return;

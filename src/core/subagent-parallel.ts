@@ -205,6 +205,8 @@ async function executeParallelTaskItem(args: {
       ...args.task.request,
       capability: args.capability,
       readonlyModeEnabled: true,
+      extraTools: undefined,
+      onPostEditToolResult: undefined,
       signal: args.signal ?? args.task.request.signal,
       onActivity: (event: SubagentActivityEvent) => {
         if (

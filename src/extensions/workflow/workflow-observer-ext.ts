@@ -29,6 +29,7 @@ import {
   subscribeWorkflowEffectsBus,
   syncWorkflowUi,
 } from "./workflow-widget-host.js";
+import type { TeaLensRuntimeHandle } from "../session/lens/index.js";
 import type { ForegroundSubagentTracker } from "../subagent/foreground-tracker.js";
 
 interface WorkflowObserverState extends WorkflowWidgetRuntime {
@@ -394,6 +395,7 @@ export function registerWorkflowObserverExtension(
   env: NodeJS.ProcessEnv = process.env,
   foregroundTracker?: ForegroundSubagentTracker,
   now: () => number = Date.now,
+  lensHandle?: TeaLensRuntimeHandle,
 ): void {
   const state: WorkflowObserverState = {
     trackedPath: null,
@@ -425,7 +427,7 @@ export function registerWorkflowObserverExtension(
       void err;
     });
   };
-  const tools = registerWorkflowTools(pi, controller, env, undefined, foregroundTracker);
+  const tools = registerWorkflowTools(pi, controller, env, undefined, foregroundTracker, lensHandle);
   registerWorkflowObserverHooks({
     pi,
     state,
