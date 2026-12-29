@@ -24,7 +24,7 @@ export interface TokenRateSnapshot {
 }
 
 const MIN_ELAPSED_MS = 100;
-const CHARS_PER_TOKEN_ESTIMATE = 4;
+export const CHARS_PER_TOKEN_ESTIMATE = 4;
 
 export class TokenRateTracker {
   private readonly now: () => number;

@@ -138,6 +138,7 @@ export class TeaPromptEditor extends CustomEditor {
     if (afterText === beforeText || this.pasteBurst.isBurstActive()) return;
     const { line, col } = this.getCursor();
     this.effectsHost.observeKeystroke({
+      input: data,
       beforeText,
       afterText,
       lineBeforeCursor: (this.getLines()[line] ?? "").slice(0, col),

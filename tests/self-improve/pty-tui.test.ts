@@ -280,6 +280,39 @@ describe("pty-tui POSIX python3 + xterm/headless driver", () => {
     expect(JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")).theme).toBe("tea-light/tea-dark");
   });
 
+  it.each(["tea-light", "tea-dark"])("switches /dive and /ride in place and keeps the composer usable (%s)", theme => {
+    const home = makeTempDir("tea-dive-pty-");
+    const command = (text: string) => [
+      { op: "input", data: "\x1b[200~" + text + "\x1b[201~" },
+      { op: "wait", match: "> " + text },
+      { op: "input", data: "\r" },
+    ];
+    const result = runPtySpec({
+      cmd: process.execPath, cwd: home, cols: 100, rows: 28,
+      args: [DIST_TEA_CLI, "--offline", "--no-session", "--no-mcp", "--no-approve", "--use-theme", theme],
+      env: {
+        HOME: home, USERPROFILE: home, TEA_HOME: join(home, ".tea"), PATH: process.env.PATH,
+        TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "en_US.UTF-8", TEA_NO_AUTO_UPDATE: "1", PI_SKIP_VERSION_CHECK: "1",
+      },
+      steps: [
+        { op: "wait", match: "╶", timeoutMs: 8000 },
+        ...command("/ride"), { op: "wait", match: "IDLE" },
+        ...command("/dive"), { op: "wait", match: "Dive: on", notMatch: "IDLE" },
+        { op: "capture", label: "sea", cells: [{ x: 1, y: 25 }] },
+        { op: "input", data: "a" }, { op: "wait", match: "> a" }, { op: "capture", label: "typing" },
+        { op: "input", data: "\x15" }, ...command("/dive off"), { op: "wait", match: "Dive: off." },
+        { op: "capture", label: "off" }, { op: "input", data: "\x04" }, { op: "waitExit", timeoutMs: 4000 },
+      ],
+    }, 25_000);
+    expect(result.oracleProblems).toEqual([]);
+    expect(result.exitCode).toBe(0);
+    const [sea, typing, off] = result.frames;
+    expect(sea!.cells![0]!.fg).toBe(theme === "tea-light" ? 0x5e6667 : 0x96a4ae);
+    expect(sea!.lines.join("\n")).toContain(theme === "tea-light" ? "⣿⣿⣿⣿" : "⢠⣾");
+    expect(typing!.lines.at(-3)?.trimEnd()).toBe(" > a");
+    expect(off!.lines.join("\n")).not.toMatch(/[\u2801-\u28ff]/u);
+  });
+
   it.each(["tea-dark", "tea-light"])("preserves the offline composer across 120 → 60 → 120 columns (%s)", (theme) => {
     const home = makeTempDir("tea-composer-");
     const cwd = join(home, "tea");

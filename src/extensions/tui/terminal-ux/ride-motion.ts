@@ -1,14 +1,13 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { MessageUpdateEvent, Theme } from "@earendil-works/pi-coding-agent";
 import { resolveVisibleWorkingLabels } from "../../../core/tui/turn-telemetry-tracker.js";
-import { renderRideTrack, type RideFrame } from "./ride-render.js";
+import { DiveMotion } from "./dive-motion.js";
+import { renderDive } from "./dive-render.js";
+import { renderRideTrack } from "./ride-render.js";
+import { ScenePace } from "./scene-pace.js";
 
-// Position is staging, not a progress estimate. Only the road loops on long turns.
-const SPEED = {
-  IDLE: 0, INPUT: 0.21, START: 0.85, THINK: 0.42, READ: 0.68, RUN: 0.8,
-  EDIT: 0.87, FORK: 1, REPLY: 0.62, HOLD: 0, STOP: 0, DONE: 0,
-};
-type Phase = keyof typeof SPEED;
-const FRAME_MS = 50;
+// The road and the sea share a single activity clock, never a progress estimate.
+const CRUISE = { IDLE: 0, START: 0.78, READ: 0.48, RUN: 0.56, EDIT: 0.6, FORK: 0.68, HOLD: 0, STOP: 0, DONE: 0 };
+type Phase = keyof typeof CRUISE | "INPUT" | "THINK" | "REPLY";
 const MIN_ROWS = 22;
 
 function toolPhase(name: string): Phase {
@@ -34,6 +33,9 @@ function addTelemetry(lines: string[], theme: Theme, phase: Phase, speed: number
 
 export class RideMotion {
   private phase: Phase = "IDLE";
+  private readonly pace = new ScenePace();
+  private sea?: DiveMotion;
+  private speed = 0;
   private readonly tools = new Map<string, { label: string; parentId?: string }>();
   private working = false;
   private prompt = false;
@@ -44,6 +46,11 @@ export class RideMotion {
   private timer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly requestRender: () => void) {}
+
+  setScene(scene: "ride" | "dive"): void {
+    this.sea = scene === "dive" ? new DiveMotion() : undefined;
+    this.effectsChanged();
+  }
 
   stopClock(): void {
     clearTimeout(this.timer);
@@ -59,11 +66,15 @@ export class RideMotion {
   reset(phase: "IDLE" | "DONE" | "STOP" = "IDLE"): void {
     this.stopClock();
     this.tools.clear();
+    this.pace.reset();
+    this.speed = 0;
+    this.sea?.rest();
     this.working = false;
     this.impulseUntil = 0;
     if (phase === "IDLE") {
       this.prompt = false;
       this.distance = this.position = 0;
+      if (this.sea) this.sea = new DiveMotion();
     }
     if (phase === "DONE") this.position = 1;
     this.phase = phase;
@@ -77,24 +88,34 @@ export class RideMotion {
     this.requestRender();
   }
 
-  typing(submit: boolean): void {
+  typing(event: "type" | "erase" | "submit"): void {
     if (this.working || this.prompt) return;
-    this.impulseUntil = Date.now() + (submit ? 320 : 240);
+    const submit = event === "submit";
+    if (submit) this.sea?.rest();
+    if (event === "type") this.pace.keystroke();
+    this.impulseUntil = Date.now() + (submit ? 320 : 380);
     this.setPhase(submit ? "START" : "INPUT");
   }
 
-  start(): void {
+  start(midStream = false): void {
     this.working = true;
+    this.pace.reset(midStream);
+    this.sea?.rest();
     this.position = 0.18;
     this.tools.clear();
     this.impulseUntil = Date.now() + 320;
     this.setPhase("START");
   }
 
-  stream(type: string): void {
+  resetStream(): void {
+    this.pace.resetStream();
+  }
+
+  stream(event: MessageUpdateEvent["assistantMessageEvent"]): void {
     if (!this.working || this.tools.size) return;
-    if (type === "thinking_delta") this.setPhase("THINK");
-    if (type === "text_delta") this.setPhase("REPLY");
+    this.pace.stream(event);
+    if (event.type === "thinking_delta" || event.type === "toolcall_delta") this.setPhase("THINK");
+    if (event.type === "text_delta") this.setPhase("REPLY");
   }
 
   tool(id: string, name?: string, parentId?: string): void {
@@ -110,28 +131,32 @@ export class RideMotion {
     this.effectsChanged();
   }
 
-  private advance(now: number, phase: Phase): RideFrame {
-    const dt = this.lastTick ? Math.min(100, Math.max(0, now - this.lastTick)) / 1000 : 0;
-    const speed = SPEED[phase];
+  private advance(now: number, phase: Phase, outputRate: number): number {
+    const dt = this.lastTick ? Math.min(120, Math.max(0, now - this.lastTick)) / 1000 : 0;
+    const target = phase === "INPUT" ? this.pace.inputSpeed(now)
+      : phase === "THINK" || phase === "REPLY" ? 0.18 + 0.67 * Math.min(1, outputRate / 100) : CRUISE[phase];
+    if (!target) {
+      this.stopClock();
+      this.speed = 0;
+      return 0;
+    }
     this.lastTick = now;
-    this.distance += dt * speed * 91;
-    if (speed) {
-      const target = this.working ? 0.32 + speed * 0.43 : 0.15;
-      this.position += (target - this.position) * Math.min(1, dt * 1.8);
-      if (!this.timer) {
-        this.timer = setTimeout(() => {
-          this.timer = undefined;
-          this.requestRender();
-        }, FRAME_MS);
-        this.timer.unref?.();
-      }
-    } else this.stopClock();
-    return { position: this.position, speed, distance: this.distance, holding: phase === "HOLD" };
+    // Time-based easing keeps a burst of updates from accelerating the scene in one frame.
+    this.speed = this.speed ? this.speed + (target - this.speed) * (1 - Math.exp(-dt * 4)) : target;
+    if (!this.timer) {
+      this.timer = setTimeout(() => {
+        this.timer = undefined;
+        this.requestRender();
+      }, this.sea ? 70 : 50);
+      this.timer.unref?.();
+    }
+    return dt;
   }
 
   private currentPhase(now: number): Phase {
     if ((this.phase === "START" || this.phase === "INPUT") && now >= this.impulseUntil) {
       this.phase = this.working ? "THINK" : "IDLE";
+      if (!this.working) this.sea?.rest();
     }
     return this.phase;
   }
@@ -143,8 +168,18 @@ export class RideMotion {
     }
     const now = Date.now();
     const phase = this.currentPhase(now);
-    const frame = this.advance(now, phase);
+    const outputRate = phase === "THINK" || phase === "REPLY" ? this.pace.outputRate(now) : 0;
+    const dt = this.advance(now, phase, outputRate);
+    const speed = this.speed;
+    if (this.sea) {
+      const frame = this.sea.advance(dt, speed, outputRate);
+      return renderDive(width - 2, theme, frame).map(line => ` ${line}`);
+    }
+    this.distance += dt * speed * 91;
+    const target = this.working ? 0.32 + speed * 0.43 : 0.15;
+    this.position += (target - this.position) * dt * 1.8;
+    const frame = { position: this.position, speed, distance: this.distance, holding: phase === "HOLD" };
     const lines = renderRideTrack(width - (width >= 60 ? 10 : 2), theme, frame);
-    return width >= 60 ? addTelemetry(lines, theme, phase, frame.speed) : lines.map(line => ` ${line}`);
+    return width >= 60 ? addTelemetry(lines, theme, phase, speed) : lines.map(line => ` ${line}`);
   }
 }

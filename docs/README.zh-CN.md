@@ -332,6 +332,7 @@ tea trust revoke [path]
 | `/autoupdate [on\|off\|status\|check]` | 开关或手动触发只读 `@futuretea/tea` npm 更新检查 |
 | `/changelog [version]` | 在可滚动内联面板中查看 `@futuretea/tea` 更新日志（已自动屏蔽上游 Pi 启动 changelog） |
 | `/ride [on\|off\|status]` | 按当前明暗主题临时切换 Ember 配色（深色用 `tea-ember`、浅色用 `tea-ember-light`）和七行摩托赛道（至少 34 列 × 22 行）。`/effects off` 隐藏赛道。预览主题后可用 `/ride on` 重新套用 Ember 配色。退出时恢复原色，不写设置；有项目主题覆盖时，即使手动选了同名 Ember，退出也可能显示原色。自动明暗跟随需在 `/settings` 重新选择或重启恢复。 |
+| `/dive [on\|off\|status]` | 显示七行海豚与潮汐（至少 34 列 × 22 行），不改当前配色。浅色主题从 50 列起显示晨日，深色主题从 40 列起显示弯月。与 `/ride` 互相切换，只在本次会话生效。两种动画都随打字和近期模型输出速度变化，不代表完成进度。`/effects off` 隐藏动画。 |
 | `/snake` | 在内联 TUI 面板中游玩贪吃蛇（最高分保存在 `<TEA_HOME>/snake-state.json`） |
 | `/novel [<path> \| list]` | 在内联 TUI 面板中阅读本地 `.txt` 小说（支持 UTF-8/GB18030、章节目录与 `<TEA_HOME>/novel-state.json` 书架进度） |
 

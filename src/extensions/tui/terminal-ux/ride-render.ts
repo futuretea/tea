@@ -1,4 +1,5 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
+import { BrailleGrid, type Cell, renderRow } from "./braille-grid.js";
 
 export interface RideFrame {
   readonly distance: number;
@@ -7,49 +8,12 @@ export interface RideFrame {
   readonly holding: boolean;
 }
 
-// Seven rows of 2×4 Braille cells. A brighter ink wins when dots share a cell.
 const INK = [undefined, "borderMuted", "border", "accent", "syntaxKeyword", "syntaxFunction", "mdCode", "warning"] as const;
-const HEIGHT = 28;
 const BIKE_LEN = 47;
 const AXLES = [9, 37];
 const RADIUS = 7.15;
-const DOTS = [1, 8, 2, 16, 4, 32, 64, 128];
 
-type Cell = [glyph: string, ink: number, background?: "borderMuted" | "toolPendingBg"];
-
-class Road {
-  readonly dots: Uint8Array;
-  readonly width: number;
-
-  constructor(columns: number) {
-    this.width = columns * 2;
-    this.dots = new Uint8Array(this.width * HEIGHT);
-  }
-
-  point(x: number, y: number, ink: number): void {
-    if (x >= 0 && x < this.width) this.dots[y * this.width + x] = ink;
-  }
-
-  line(x: number, y: number, endX: number, endY: number, ink: number): void {
-    const steps = Math.max(1, Math.ceil(Math.hypot(endX - x, endY - y)));
-    for (let i = 0; i <= steps; i++) {
-      this.point(Math.round(x + (endX - x) * i / steps), Math.round(y + (endY - y) * i / steps), ink);
-    }
-  }
-
-  cell(x: number, y: number): Cell {
-    const start = y * 4 * this.width + 2 * x;
-    let bits = 0, ink = 0;
-    for (let i = 0; i < 8; i++) {
-      const dot = this.dots[start + (i >> 1) * this.width + (i & 1)]!;
-      if (dot) bits |= DOTS[i]!;
-      ink = Math.max(ink, dot);
-    }
-    return [bits ? String.fromCharCode(0x2800 + bits) : " ", ink];
-  }
-}
-
-function drawRoad(road: Road, rear: number, { distance, speed }: RideFrame): void {
+function drawRoad(road: BrailleGrid, rear: number, { distance, speed }: RideFrame): void {
   const shift = Math.floor(distance * 1.14);
   for (let x = 0; x < road.width; x++) {
     const dash = (x + shift) % 26;
@@ -72,7 +36,7 @@ function drawRoad(road: Road, rear: number, { distance, speed }: RideFrame): voi
   }
 }
 
-function wheel(road: Road, cx: number, heat: number, frame: RideFrame): void {
+function wheel(road: BrailleGrid, cx: number, heat: number, frame: RideFrame): void {
   const spin = frame.distance / RADIUS;
   for (let y = -8; y <= 8; y++) {
     for (let x = -9; x <= 9; x++) {
@@ -87,7 +51,7 @@ function wheel(road: Road, cx: number, heat: number, frame: RideFrame): void {
   }
 }
 
-function bike(road: Road, rear: number, frame: RideFrame): void {
+function bike(road: BrailleGrid, rear: number, frame: RideFrame): void {
   const heat = frame.holding ? 7 : frame.speed ? 3 : 2;
   function path(ink: number, ...xy: number[]): void {
     for (let i = 2; i < xy.length; i += 2) {
@@ -138,34 +102,16 @@ function lightWall(row: number, i: number, length: number, frame: RideFrame): Ce
   return [d < 0.48 ? "▔" : "⠉", frame.holding ? 2 : d < 0.37 ? 3 : d < 0.64 ? 2 : 1];
 }
 
-function renderRow(theme: Theme, columns: number, cell: (x: number) => Cell): string {
-  let line = "", run = "", ink = 0, bg: Cell[2];
-  function flush(): void {
-    const fg = INK[ink];
-    line += fg ? theme.style(run, { fg, bg: bg && theme.colors[bg] }) : run;
-    run = "";
-  }
-  for (let x = 0; x < columns; x++) {
-    const [glyph, nextInk, nextBg] = cell(x);
-    if (ink !== nextInk || bg !== nextBg) flush();
-    ink = nextInk;
-    bg = nextBg;
-    run += glyph;
-  }
-  flush();
-  return line;
-}
-
 export function renderRideTrack(columns: number, theme: Theme, frame: RideFrame): string[] {
   if (columns < 32) return [];
-  const road = new Road(columns);
+  const road = new BrailleGrid(columns);
   const rear = Math.round(3 + (road.width - BIKE_LEN - 7) * (0.13 + 0.81 * frame.position));
   drawRoad(road, rear, frame);
   bike(road, rear, frame);
   const end = Math.ceil(rear / 2);
   const trail = frame.holding ? 4 : frame.speed ? Math.max(2, Math.round(columns * (0.022 + 0.54 * frame.speed))) : 0;
   const length = Math.min(end - 1, trail);
-  return Array.from({ length: HEIGHT / 4 }, (_, y) => renderRow(theme, columns, (x) => {
+  return Array.from({ length: road.rows }, (_, y) => renderRow(theme, columns, INK, (x) => {
     const i = end - 1 - x;
     return y >= 3 && y <= 5 && i >= 0 && i < length ? lightWall(y, i, length, frame) : road.cell(x, y);
   }));

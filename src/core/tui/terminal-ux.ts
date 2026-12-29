@@ -11,7 +11,7 @@ import { CURSOR_MARKER, visibleWidth, wrapTextWithAnsi } from "@earendil-works/p
  */
 
 const PASTE_BURST_CHAR_THRESHOLD = 8;
-const PASTE_BURST_CHAR_INTERVAL_MS = 8;
+export const PASTE_BURST_CHAR_INTERVAL_MS = 8;
 const PASTE_BURST_HOLD_MS = 120;
 
 const KITTY_SHIFT_BIT = 1;
@@ -46,6 +46,7 @@ const SLASH_COMMAND_SYNTAX: Readonly<Record<string, string>> = {
   compact: "/compact [instructions]",
   changelog: "/changelog [version]",
   ride: "/ride [on|off|status]",
+  dive: "/dive [on|off|status]",
   effects: "/effects [on|off|subtle|power [jade|fireworks|flames|magic]|status]",
 };
 

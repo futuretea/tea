@@ -1,3 +1,4 @@
+import { decodePrintableKey } from "@earendil-works/pi-tui";
 import type { EffectsDisplayMode, EffectsPreset } from "../../../core/config-schema.js";
 import type { PowerBurstKind } from "../../../core/config/display-config.js";
 import {
@@ -18,7 +19,7 @@ const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "graphem
 export interface PromptEffectsState {
   readonly mode: EffectsDisplayMode;
   readonly preset: EffectsPreset;
-  readonly onRideInput?: (submit: boolean) => void;
+  readonly onSceneInput?: (event: "type" | "erase" | "submit") => void;
 }
 
 export interface DecorateComposerRenderParams {
@@ -89,9 +90,9 @@ export class ComposerEffectsHost {
   }
 
   observeSubmit(renderWidth: number): void {
-    const { mode, onRideInput } = this.getEffectsState();
+    const { mode, onSceneInput } = this.getEffectsState();
     if (mode === "off") return;
-    onRideInput?.(true);
+    onSceneInput?.("submit");
     const nowMs = this.now();
     if (mode === "power") this.powerMode.spawnSubmitBurst(renderWidth || 80, nowMs);
     else this.typingEffects.triggerSubmitSweep(nowMs);
@@ -99,6 +100,7 @@ export class ComposerEffectsHost {
   }
 
   observeKeystroke(params: {
+    readonly input?: string;
     readonly beforeText: string;
     readonly afterText: string;
     readonly lineBeforeCursor: string;
@@ -107,9 +109,13 @@ export class ComposerEffectsHost {
     readonly paddingX: number;
     readonly minBorderInsetWidth: number;
   }): void {
-    const { mode, onRideInput } = this.getEffectsState();
+    const { mode, onSceneInput } = this.getEffectsState();
     if (mode === "off") return;
-    onRideInput?.(false);
+    if (onSceneInput && params.input) {
+      const key = decodePrintableKey(params.input) ?? params.input;
+      if (params.afterText.length < params.beforeText.length) onSceneInput("erase");
+      else if (/^[^\x00-\x1f\x7f]$/u.test(key)) onSceneInput("type");
+    }
     const borderCol = computeComposerCursorBorderColumn({
       visualCol: measureVisibleWidth(params.lineBeforeCursor),
       renderWidth: params.renderWidth,

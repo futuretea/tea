@@ -10,6 +10,7 @@ import { resolveBundledThemePaths } from "../../src/core/config/bundled-themes.j
 import { TUI_EFFECTS_CHANGED_EVENT } from "../../src/core/config/display-config.js";
 import { resolveSlashCommandSyntaxHint } from "../../src/core/tui/terminal-ux.js";
 import { registerPromptEditorExtension, type TeaPromptEditor } from "../../src/extensions/prompt-editor-ext.js";
+import { renderDive } from "../../src/extensions/tui/terminal-ux/dive-render.js";
 import { renderRideTrack } from "../../src/extensions/tui/terminal-ux/ride-render.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
 
@@ -103,6 +104,8 @@ function harness(env: NodeJS.ProcessEnv = {}, mode = "tui", initialTheme = "tea-
   return {
     ride, ui, editor: editor!, emit, tui, lines, bus, widgets, settings, activity,
     command: (arg = "") => ride.handler(arg, ctx),
+    dive: (arg = "") => commands.get("dive")!.handler(arg, ctx),
+    speedBar: () => widgets.get("tea-ride")!.render(100)[3]!.split("  ").at(-1)!.trimStart(),
     phase: () => lines()[2]?.trimEnd().split(/\s+/).at(-1),
     effects: (mode: string) => bus.get(TUI_EFFECTS_CHANGED_EVENT)!({ mode }),
   };
@@ -366,4 +369,231 @@ it.each([{ NO_COLOR: "1" }, { TERM: "dumb" }])("honors terminal muting (%o)", as
   expect(h.lines()).toEqual([]);
   expect(vi.getTimerCount()).toBe(0);
   expect(h.ui.notify).toHaveBeenCalledWith(expect.stringContaining("muted"), "info");
+});
+
+it("switches between one live sea and the road, leaving a later manual theme selection intact", async () => {
+  const h = harness();
+  expect(resolveSlashCommandSyntaxHint("/dive ")).toBe("/dive [on|off|status]");
+  await h.dive("status");
+  await h.dive("unknown");
+  expect([...h.widgets.keys()]).toEqual(["tea-composer-hint"]);
+  await h.dive();
+  const day = h.lines();
+  expect(day).toHaveLength(7);
+  expect(h.ui.setTheme).not.toHaveBeenCalled();
+  expect(h.editor.render(100)).toHaveLength(3);
+  const widget = h.widgets.get("tea-ride");
+  await h.command("off");
+  expect(h.lines()).toEqual(day);
+  h.emit("agent_start");
+  h.emit("tool_execution_start", { toolCallId: "one", toolName: "read" });
+  await h.command();
+  expect(h.phase()).toBe("READ");
+  expect(h.ui.theme.name).toBe("tea-ember-light");
+  await h.dive("on");
+  expect(h.ui.theme.name).toBe("tea-light");
+  expect(h.widgets.get("tea-ride")).toBe(widget);
+  expect([...h.widgets.keys()]).toEqual(["tea-composer-hint", "tea-ride"]);
+  expect(h.lines().join("")).not.toContain("▰");
+  h.ui.setTheme(themes.get("tea-dark")!);
+  expect(h.lines().slice(0, 3)).not.toEqual(day.slice(0, 3));
+  await h.dive();
+  expect(h.ui.theme.name).toBe("tea-dark");
+  expect([...h.widgets.keys()]).toEqual(["tea-composer-hint"]);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("does not lose Dive when the Ember palette cannot be loaded", async () => {
+  const h = harness();
+  await h.dive();
+  const scene = h.lines();
+  h.ui.getTheme = () => undefined;
+  await h.command("on");
+  expect(h.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("tea-ember-light"), "warning");
+  expect(h.lines()).toEqual(scene);
+  await h.dive("off");
+  expect([...h.widgets.keys()]).toEqual(["tea-composer-hint"]);
+});
+
+it.each(["tea-light", "tea-dark"])("renders seven unwrapped rows across the dolphin arc (%s)", async initial => {
+  const theme = themes.get(initial)!;
+  for (const cols of [34, 40, 60, 80, 100, 120, 160]) {
+    for (const jump of [0.25, 0.5, 0.75, 1.1]) {
+      const lines = renderDive(cols - 2, theme, { tide: 1, height: 12, jump }).map(line => ` ${line}`);
+      expect(lines.map(visibleWidth)).toEqual(Array(7).fill(cols - 1));
+      const tty = await renderInVirtualTerminal(lines, { cols });
+      expect(tty.wrappedRows).toEqual([]);
+      expect(tty.rows).toEqual(lines.map(stripTerminalSequences));
+      if (jump === 0.5) expect(tty.rows[1]).toMatch(/⣿⣿⣷?⣶{4}/u);
+    }
+  }
+});
+
+it.each(["tea-light", "tea-dark"])("stops Dive for prompts, muted effects and shutdown (%s)", async initial => {
+  const h = harness({}, "tui", initial);
+  await h.dive();
+  expect(vi.getTimerCount()).toBe(0);
+  h.emit("agent_start");
+  expect(h.lines(33)).toEqual([]);
+  h.tui.terminal.rows = 21;
+  expect(h.lines()).toEqual([]);
+  h.tui.terminal.rows = 22;
+  expect(h.lines()).toHaveLength(7);
+  h.emit("ui_prompt_start");
+  expect(h.lines()).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+  h.emit("ui_prompt_end");
+  expect(h.lines()).toHaveLength(7);
+  h.effects("off");
+  expect(h.lines()).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+  h.effects("subtle");
+  expect(h.lines()).toHaveLength(7);
+  h.emit("session_shutdown", { reason: "reload" });
+  expect(h.widgets.size).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("responds to typing cadence, not bracketed paste or bulk insertion", async () => {
+  const h = harness();
+  await h.command();
+  h.editor.handleInput("\x1b[200~pasted text\x1b[201~");
+  h.editor.handleInput("abc");
+  expect(h.phase()).toBe("IDLE");
+  h.editor.handleInput("字");
+  expect(h.phase()).toBe("INPUT");
+  const trail = () => h.lines()[4]!.match(/[░▒▓█]/gu)?.length ?? 0;
+  const first = trail();
+  for (let i = 0; i < 10; i++) {
+    vi.advanceTimersByTime(90);
+    h.editor.handleInput("a");
+    h.lines();
+  }
+  expect(trail()).toBeGreaterThan(first);
+  vi.advanceTimersByTime(500);
+  expect(h.phase()).toBe("IDLE");
+  expect(trail()).toBe(0);
+});
+
+it("eases the ride up and down with live output rather than a fixed reply speed", async () => {
+  const h = harness();
+  await h.command();
+  h.emit("agent_start");
+  const send = (delta: string) => h.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta } });
+  const trail = () => h.lines()[4]!.match(/[░▒▓█]/gu)?.length ?? 0;
+  send("a");
+  const slow = trail();
+  send("x".repeat(800));
+  expect(trail()).toBe(slow);
+  for (let i = 0; i < 20; i++) {
+    vi.advanceTimersByTime(50);
+    send("x".repeat(20));
+    h.lines();
+  }
+  const fast = trail();
+  expect(fast).toBeGreaterThan(slow);
+  for (let i = 0; i < 50; i++) {
+    vi.advanceTimersByTime(100);
+    h.lines();
+  }
+  expect(h.phase()).toBe("REPLY");
+  expect(trail()).toBeLessThan(fast);
+  h.emit("agent_settled", { aborted: false });
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("does not replay cumulative tokens or carry a fast stream into the next message", async () => {
+  const h = harness();
+  await h.command();
+  h.emit("agent_start");
+  const tick = (output: number, delta = "") => {
+    vi.advanceTimersByTime(100);
+    h.emit("message_update", { assistantMessageEvent: {
+      type: "text_delta", delta, partial: { role: "assistant", usage: { output } },
+    } });
+    return h.lines()[4]!.match(/[░▒▓█]/gu)?.length ?? 0;
+  };
+  const fast = tick(150);
+  for (let i = 0; i < 40; i++) tick(150);
+  expect(tick(150)).toBeLessThan(fast);
+  for (let i = 1; i <= 20; i++) tick(150 + i * 12);
+  const before = tick(390);
+  h.emit("message_end", { message: { role: "assistant", stopReason: "toolUse" } });
+  h.emit("message_start", { message: { role: "assistant" } });
+  for (let i = 0; i < 10; i++) tick(0);
+  expect(tick(0)).toBeLessThan(before);
+  for (let i = 1; i <= 20; i++) tick(i * 12);
+  expect(tick(240)).toBeGreaterThan(before / 2);
+  h.emit("session_tree");
+  h.emit("agent_start");
+  const initial = tick(1);
+  for (let i = 0; i < 7; i++) tick(1, "x".repeat(60));
+  expect(tick(1)).toBeGreaterThan(initial);
+  h.emit("agent_settled", { aborted: false });
+});
+
+it("counts shared usage once across starts, thinking and text, even when joining mid-message", async () => {
+  const h = harness();
+  await h.command();
+  const sample = (type: string, output: number, delta = "") => h.emit("message_update", {
+    assistantMessageEvent: { type, delta, partial: { role: "assistant", usage: { output } } },
+  });
+  for (const events of [["text_delta"], ["text_start", "text_delta"], ["thinking_delta", "text_delta"]]) {
+    h.emit("agent_start");
+    for (const type of events) sample(type, 80, type === "text_start" ? "" : "x".repeat(160));
+    expect(h.speedBar()).toContain(h.ui.theme.fg("accent", "▰▰▰▰"));
+    h.emit("agent_settled", { aborted: false });
+  }
+  await h.command("off");
+  h.activity.signal = new AbortController().signal;
+  await h.command("on");
+  sample("text_delta", 501, "a");
+  expect(h.speedBar()).toContain(h.ui.theme.fg("accent", "▰▰"));
+  await h.command("off");
+});
+
+it("does not accelerate through the prefix of an unbracketed paste split by the terminal", async () => {
+  const h = harness();
+  await h.command();
+  for (const ch of "abcdefgh") {
+    vi.advanceTimersByTime(4);
+    h.editor.handleInput(ch);
+  }
+  const burst = h.speedBar();
+  expect(h.editor.getText()).toBe("abcdefgh");
+  h.emit("session_tree");
+  vi.advanceTimersByTime(500);
+  h.editor.handleInput("a");
+  expect(burst).toBe(h.speedBar());
+  await h.command("off");
+});
+
+it("keeps the sea calm before output, then leaps more often at sustained high throughput", async () => {
+  const h = harness();
+  await h.dive();
+  const sky = () => h.lines().slice(0, 3).map(line => line.slice(12, 70)).join("").trim();
+  function jumps(tokens: number) {
+    h.emit("agent_start");
+    h.emit("message_start", { message: { role: "assistant" } });
+    let count = 0, airborne = false;
+    for (let i = 1; i <= 300; i++) {
+      if (tokens) h.emit("message_update", { assistantMessageEvent: {
+        type: "thinking_delta", delta: "", partial: { role: "assistant", usage: { output: tokens * i } },
+      } });
+      vi.advanceTimersByTime(100);
+      const visible = !!sky();
+      if (visible && !airborne) count++;
+      airborne = visible;
+    }
+    h.emit("agent_settled", { aborted: false });
+    expect(sky()).toBe("");
+    expect(vi.getTimerCount()).toBe(0);
+    return count;
+  }
+  expect(jumps(0)).toBe(0);
+  const slow = jumps(1);
+  expect(slow).toBeGreaterThan(0);
+  const fast = jumps(12);
+  expect(fast).toBeGreaterThan(slow);
+  expect(fast).toBeLessThanOrEqual(4);
 });

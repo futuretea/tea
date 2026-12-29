@@ -4,6 +4,7 @@ All notable changes to `@futuretea/tea` are documented in this file.
 
 ## [Unreleased]
 
+- Add `/dive` with light and dark dolphin scenes. Both `/ride` and `/dive` respond to typing and model output speed.
 - Align `tea-light` Markdown coloring and border contrast with `tea-dark`, and add `tea-ember-light` so `/ride` matches light terminals automatically.
 - Upgrade bundled Pi runtime to `1.12.0`, preserving clickable `file://` links, live `markdown.showLinkUrls`, MCP codemode pending namespaces, and clean `ModelRuntime` disposal.
 - Suppress upstream Pi startup changelogs and display Tea's own upgrade notes and `/changelog` viewer instead.

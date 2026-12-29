@@ -336,6 +336,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `/autoupdate [on\|off\|status\|check]` | Toggle or run read-only `@futuretea/tea` npm update check notifications |
 | `/changelog [version]` | View `@futuretea/tea` release notes in a scrollable inline panel (upstream Pi startup changelogs are suppressed automatically) |
 | `/ride [on\|off\|status]` | Toggle a temporary Ember palette (`tea-ember` for dark themes, `tea-ember-light` for light themes) and a seven-row motorcycle track (34×22 minimum). `/effects off` hides the track. Use `/ride on` to reapply Ember after a theme preview. Exit restores the previous palette without saving settings; a project override can mask a new Ember selection. Reselect automatic light/dark in `/settings` or restart to resume following the terminal. |
+| `/dive [on\|off\|status]` | Show a seven-row dolphin scene (34×22 minimum) without switching themes. Wider panes show a sunrise in light themes (50+ columns) or a crescent moon in dark themes (40+ columns). `/ride` and `/dive` replace each other for this session. Both follow typing and recent model output speed, not completion percentage. `/effects off` hides either scene. |
 | `/snake` | Play Snake inside an inline TUI panel (best score saved to `<TEA_HOME>/snake-state.json`) |
 | `/novel [<path> \| list]` | Read local `.txt` novels inline (UTF-8/GB18030, chapter TOC, bookshelf in `<TEA_HOME>/novel-state.json`) |
 
