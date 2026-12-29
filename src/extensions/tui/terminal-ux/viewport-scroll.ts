@@ -24,8 +24,6 @@ const DEFAULT_DOCK_RESERVE_ROWS = 7;
 const DEFAULT_TERMINAL_ROWS = 24;
 const DEFAULT_COLUMNS = 80;
 const MAX_CACHED_REPLY_ENTRIES = 64;
-const MIN_LONG_REPLY_ROWS = 14;
-const LONG_REPLY_VIEWPORT_RATIO = 0.85;
 const REPLY_BAR_GAP_ROWS = 2;
 
 export interface TranscriptScrollTuiLike {
@@ -58,8 +56,8 @@ function resolvePositiveColumns(...candidates: ReadonlyArray<number | undefined>
 }
 
 export function resolveLongReplyThresholdRows(viewportRows: number): number {
-  const safeRows = Math.max(6, Math.floor(viewportRows));
-  return Math.max(MIN_LONG_REPLY_ROWS, Math.floor(safeRows * LONG_REPLY_VIEWPORT_RATIO));
+  const safeRows = Number.isFinite(viewportRows) ? Math.max(6, Math.floor(viewportRows)) : 6;
+  return safeRows + 1;
 }
 
 export function measureAssistantReplyRows(text: string, contentWidth: number, codeBlockIndent?: string): number {

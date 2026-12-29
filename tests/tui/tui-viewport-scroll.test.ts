@@ -74,7 +74,9 @@ describe("TranscriptViewportController and fullscreen scroll navigation", () => 
     });
     expect(viewport.isFullscreenScrollable()).toBe(true);
     expect(viewport.getViewportRows()).toBe(28);
-    expect(resolveLongReplyThresholdRows(28)).toBe(23);
+    expect(resolveLongReplyThresholdRows(28)).toBe(29);
+    expect(resolveLongReplyThresholdRows(6)).toBe(7);
+    expect(resolveLongReplyThresholdRows(Number.NaN)).toBe(7);
 
     // Shift+Up / Shift+Down scroll half-page
     expect(handleViewportScrollKey("\x1b[1;2A", viewport)).toBe(true);
@@ -140,6 +142,48 @@ describe("TranscriptViewportController and fullscreen scroll navigation", () => 
     expect(viewport.isFullscreenScrollable()).toBe(false);
     expect(viewport.getReplyRows("m1", 78)).toBeUndefined();
     expect(viewport.getLatestReply()).toBeUndefined();
+  });
+
+  it("triggers longReply strictly when reply rows exceed the live viewport height across tall and short panes", () => {
+    const scrollDeltas: number[] = [];
+    let rows = 50;
+    const viewport = new TranscriptViewportController();
+    viewport.attachTui({
+      mode: "fullscreen",
+      terminal: { get rows() { return rows; }, columns: 80 },
+      isFollowingOutput: true,
+      scrollBy: (d) => scrollDeltas.push(d),
+      scrollToBottom: () => {},
+    });
+
+    const makeParagraphLines = (count: number) =>
+      Array.from({ length: count }, (_, i) => `- item ${i + 1}`).join("\n");
+
+    // Tall terminal (rows=50 -> viewportRows=43): 43 lines fits, 44 lines overflows and shows [↑ Top]
+    expect(viewport.getViewportRows()).toBe(43);
+    const tallFit = evaluateLongAssistantReply({
+      viewport, text: makeParagraphLines(43), hasToolCalls: false, messageId: "tall-43", hasCodeBlocks: false,
+    });
+    expect(tallFit).toEqual({ longReply: false });
+    const tallOverflow = evaluateLongAssistantReply({
+      viewport, text: makeParagraphLines(44), hasToolCalls: false, messageId: "tall-44", hasCodeBlocks: false,
+    });
+    expect(tallOverflow).toEqual({ longReply: true, replyLines: 44 });
+    // Even at the lowest possible bar position inside a 4-row minimal dock (barScreenY = viewportRows + 2), click still scrolls
+    expect(viewport.scrollToReplyTop({ replyRows: 44, barScreenY: 45 })).toBe(true);
+    expect(scrollDeltas).toEqual([-1]);
+
+    // Short split pane (rows=18 -> viewportRows=11): 11 lines fits, 12 lines overflows (not blocked by a 14-row floor)
+    rows = 18;
+    expect(viewport.getViewportRows()).toBe(11);
+    const shortFit = evaluateLongAssistantReply({
+      viewport, text: makeParagraphLines(11), hasToolCalls: false, messageId: "short-11", hasCodeBlocks: false,
+    });
+    expect(shortFit).toEqual({ longReply: false });
+    const shortOverflow = evaluateLongAssistantReply({
+      viewport, text: makeParagraphLines(12), hasToolCalls: false, messageId: "short-12", hasCodeBlocks: false,
+    });
+    expect(shortOverflow).toEqual({ longReply: true, replyLines: 12 });
   });
 
   it("clears latestReply/session across agent_start, user_bash, and session_compact in registerPromptEditorExtension", () => {
