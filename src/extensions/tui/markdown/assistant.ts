@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { getMarkdownTheme, type Theme, type ThemeColor } from "@earendil-works/pi-coding-agent";
+import { getMarkdownTheme, highlightCode, type Theme, type ThemeColor } from "@earendil-works/pi-coding-agent";
 import { Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
 import { sanitizeTerminalMultilineText } from "../../../core/guard/terminal-sanitize.js";
 import { measureVisibleWidth, stripAnsi } from "../../../core/tui/tui-primitives.js";
@@ -90,8 +90,50 @@ function headingRoles(theme: Theme) {
   return { mark, paint, noteCode: () => { hasTitle = true; } };
 }
 
-function assistantTheme(theme: Theme, options: AssistantMarkdownOptions) {
+export function isPiTheme(theme: unknown): theme is Theme {
+  if (!theme || typeof theme !== "object") return false;
+  const rec = theme as Record<string, unknown>;
+  return (
+    typeof rec.fg === "function" &&
+    typeof rec.bold === "function" &&
+    typeof rec.italic === "function" &&
+    typeof rec.underline === "function" &&
+    typeof rec.strikethrough === "function" &&
+    typeof rec.getFgAnsi === "function"
+  );
+}
+
+function buildBaseMarkdownTheme(theme: Theme): MarkdownTheme {
   const base = getMarkdownTheme();
+  return {
+    ...base,
+    heading: (text) => theme.fg("mdHeading", text),
+    link: (text) => theme.fg("mdLink", text),
+    linkUrl: (text) => theme.fg("mdLinkUrl", text),
+    code: (text) => theme.fg("mdCode", text),
+    codeBlock: (text) => theme.fg("mdCodeBlock", text),
+    codeBlockBorder: (text) => theme.fg("mdCodeBlockBorder", text),
+    quote: (text) => theme.fg("mdQuote", text),
+    quoteBorder: (text) => theme.fg("mdQuoteBorder", text),
+    hr: (text) => theme.fg("mdHr", text),
+    listBullet: (text) => theme.fg("mdListBullet", text),
+    bold: (text) => theme.bold(text),
+    italic: (text) => theme.italic(text),
+    underline: (text) => theme.underline(text),
+    strikethrough: (text) => theme.strikethrough(text),
+    highlightCode: (code, lang) => {
+      if (!lang) return code.split("\n").map((line) => theme.fg("mdCodeBlock", line));
+      try {
+        return highlightCode(code, lang);
+      } catch {
+        return code.split("\n").map((line) => theme.fg("mdCodeBlock", line));
+      }
+    },
+  };
+}
+
+function assistantTheme(theme: Theme, options: AssistantMarkdownOptions) {
+  const base = buildBaseMarkdownTheme(theme);
   const { mark, paint, noteCode } = headingRoles(theme);
   const link = theme.getFgAnsi("mdLink");
   const plainBold = base.bold("x") === "x";
@@ -202,6 +244,43 @@ function asCodeSpan(line: string): string {
   return `${delimiter}\x1b[0m${line}\x1b[0m${delimiter}`;
 }
 
+function normalizeMarkdownOptions(
+  optionsOrIndent?: string | AssistantMarkdownOptions,
+): AssistantMarkdownOptions {
+  return typeof optionsOrIndent === "string" ? { codeBlockIndent: optionsOrIndent } : (optionsOrIndent ?? {});
+}
+
+function renderStyledRows(
+  markdown: string,
+  width: number,
+  theme: Theme,
+  options: AssistantMarkdownOptions,
+): string[] | undefined {
+  const { markdownTheme, paint } = assistantTheme(theme, options);
+  const rows = new Markdown(markdown, 0, 0, markdownTheme).render(width);
+  if (rows.length === 1 && rows[0] === "") return undefined;
+  const table = tablePainter(theme, paint, rows);
+  return rows.map((row, i) => paint(table(row, i)));
+}
+
+export function renderThemedMarkdownLines(
+  source: string,
+  width: number,
+  theme: Theme,
+  optionsOrIndent?: string | AssistantMarkdownOptions,
+): string[] {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const markdown = sanitizeTerminalMultilineText(source);
+  if (!markdown.trim()) return [];
+  const styled = renderStyledRows(markdown, safeWidth, theme, normalizeMarkdownOptions(optionsOrIndent));
+  if (!styled) return [];
+  const lines = styled.map((row) => row.replace(/ +$/, ""));
+  while (lines.length > 0 && stripAnsi(lines[lines.length - 1] ?? "").trim() === "") {
+    lines.pop();
+  }
+  return lines;
+}
+
 export function renderAssistantMarkdown(
   source: string,
   width: number,
@@ -210,12 +289,7 @@ export function renderAssistantMarkdown(
 ): string {
   // Already-styled input (notably Pi's Mermaid diagrams) belongs to its original renderer.
   if (!source.trim() || source.includes("\x1b")) return source;
-  const options: AssistantMarkdownOptions =
-    typeof optionsOrIndent === "string" ? { codeBlockIndent: optionsOrIndent } : (optionsOrIndent ?? {});
   const markdown = sanitizeTerminalMultilineText(source);
-  const { markdownTheme, paint } = assistantTheme(theme, options);
-  const rows = new Markdown(markdown, 0, 0, markdownTheme).render(width);
-  if (rows.length === 1 && rows[0] === "") return markdown;
-  const table = tablePainter(theme, paint, rows);
-  return rows.map((row, i) => asCodeSpan(paint(table(row, i)))).join("  \n");
+  const styled = renderStyledRows(markdown, width, theme, normalizeMarkdownOptions(optionsOrIndent));
+  return styled ? styled.map(asCodeSpan).join("  \n") : markdown;
 }

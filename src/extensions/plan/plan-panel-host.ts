@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { exportPlanArtifactAtomic } from "../../core/config/plan-store.js";
@@ -15,6 +15,7 @@ import {
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
 import {
+  type PlanBodyMarkdownRenderer,
   type PlanPanelAction,
   type PlanPanelHitMap,
   type PlanPanelInput,
@@ -23,10 +24,19 @@ import {
 } from "../../core/tui/plan-panel.js";
 import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
+import {
+  type AssistantMarkdownOptions,
+  isPiTheme,
+  renderThemedMarkdownLines,
+} from "../tui/markdown/assistant.js";
 
 export interface PlanPanelTui {
   requestRender(): void;
   readonly terminal?: { readonly rows?: number };
+}
+
+export interface TeaPlanReviewPanelOptions {
+  readonly getMarkdownOptions?: () => AssistantMarkdownOptions;
 }
 
 export class TeaPlanReviewPanel {
@@ -36,19 +46,25 @@ export class TeaPlanReviewPanel {
   private readonly tui: PlanPanelTui;
   private readonly theme: FooterThemeAdapter;
   private readonly onDone: (action: PlanPanelAction) => void;
+  private readonly renderBodyLines?: PlanBodyMarkdownRenderer;
   private lastHitMap: PlanPanelHitMap | null = null;
   private closed = false;
 
   constructor(
     input: PlanPanelInput,
     tui: PlanPanelTui,
-    theme: FooterThemeAdapter,
+    theme: FooterThemeAdapter | Theme,
     onDone: (action: PlanPanelAction) => void,
+    options?: TeaPlanReviewPanelOptions,
   ) {
     this.state = new PlanReviewPanelState(input);
     this.tui = tui;
     this.theme = theme;
     this.onDone = onDone;
+    if (isPiTheme(theme)) {
+      this.renderBodyLines = (content, bodyWidth) =>
+        renderThemedMarkdownLines(content, bodyWidth, theme, options?.getMarkdownOptions?.());
+    }
   }
 
   handleInput(data: string): void {
@@ -92,6 +108,7 @@ export class TeaPlanReviewPanel {
     return renderPlanReviewPanel(this.state, width, this.theme, {
       terminalRows,
       onHitMap: (map) => { this.lastHitMap = map; },
+      ...(this.renderBodyLines ? { renderBodyLines: this.renderBodyLines } : {}),
     });
   }
 
@@ -111,6 +128,7 @@ export class TeaPlanReviewPanel {
 }
 
 export async function openPlanReviewPanel(params: {
+  pi?: ExtensionAPI;
   ctx: ExtensionContext;
   input: PlanPanelInput;
   signal?: AbortSignal;
@@ -118,9 +136,18 @@ export async function openPlanReviewPanel(params: {
   setActiveCloser: (closer: (() => void) | null) => void;
   clearActiveCloser?: (closer: () => void) => void;
 }): Promise<PlanPanelAction | undefined> {
-  const { ctx, input, signal, getEpoch, setActiveCloser, clearActiveCloser } = params;
+  const { pi, ctx, input, signal, getEpoch, setActiveCloser, clearActiveCloser } = params;
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") return undefined;
   if (signal?.aborted) return undefined;
+
+  const getMarkdownOptions = (): AssistantMarkdownOptions => {
+    const md = pi?.getSettings?.()?.markdown;
+    return {
+      cwd: ctx.cwd,
+      ...(md?.codeBlockIndent !== undefined ? { codeBlockIndent: md.codeBlockIndent } : {}),
+      ...(md?.showLinkUrls !== undefined ? { showLinkUrls: md.showLinkUrls } : {}),
+    };
+  };
 
   const startEpoch = getEpoch();
   let panelRef: TeaPlanReviewPanel | null = null;
@@ -131,7 +158,13 @@ export async function openPlanReviewPanel(params: {
   try {
     const action = await ctx.ui.custom<PlanPanelAction>(
       (tui, theme, _kb, done) => {
-        const panel = new TeaPlanReviewPanel(input, tui, theme as FooterThemeAdapter, done);
+        const panel = new TeaPlanReviewPanel(
+          input,
+          tui,
+          theme as FooterThemeAdapter | Theme,
+          done,
+          { getMarkdownOptions },
+        );
         panelRef = panel;
         myCloser = () => panel.forceClose();
         setActiveCloser(myCloser);

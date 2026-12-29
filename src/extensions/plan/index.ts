@@ -271,6 +271,7 @@ async function presentPlanPanel(params: {
   const title = mode === "review" ? "Plan Review" : state.phase === "executing" ? "Approved Plan" : "Plan Draft";
   const runTui = (raceSignal: AbortSignal | undefined) =>
     openPlanReviewPanel({
+      pi,
       ctx,
       input: { title, planPath: loaded.path, content: loaded.content, mode, revision: state.revision || undefined, summary: state.summary, ...(state.options ? { options: state.options } : {}) },
       signal: raceSignal,

@@ -1,13 +1,23 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type {
-  BeforeAgentStartEvent,
-  ExtensionAPI,
-  ExtensionContext,
-  ToolCallEvent,
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  type BeforeAgentStartEvent,
+  createAgentSession,
+  DefaultResourceLoader,
+  type ExtensionAPI,
+  type ExtensionContext,
+  initTheme,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  type ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { getCapabilities, setCapabilities } from "@earendil-works/pi-tui";
+import xterm from "@xterm/headless";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { resolveBundledThemesDir } from "../../src/core/config/bundled-themes.js";
 import {
   PlanReviewPanelState,
   renderPlanReviewPanel,
@@ -20,7 +30,7 @@ import {
   stripAnsi,
 } from "../../src/core/tui-footer.js";
 import { registerTeaBuiltinExtensions } from "../../src/extensions/index.js";
-import { TeaPlanReviewPanel } from "../../src/extensions/plan/plan-panel-host.js";
+import { openPlanReviewPanel, TeaPlanReviewPanel } from "../../src/extensions/plan/plan-panel-host.js";
 import {
   PLAN_NOTICE_MESSAGE_TYPE,
   PLAN_STATE_ENTRY_TYPE,
@@ -300,7 +310,7 @@ describe("Plan review inline panel state & rendering", () => {
       else delete (process.stdout as { rows?: number }).rows;
     }
 
-    // Short plan stays compact and omits resize/scroll hints
+    // Short plan stays compact and omits resize/scroll hints (H1 adds 1 Markdown spacing row before list)
     const shortState = new PlanReviewPanelState({
       title: "Plan Review",
       planPath: "/tmp/tea/plans/p-short/plan.md",
@@ -309,8 +319,258 @@ describe("Plan review inline panel state & rendering", () => {
       revision: 1,
     });
     const shortLines = renderPlanReviewPanel(shortState, 80, ANSI_THEME, { terminalRows: 56 });
-    expect(shortLines.length).toBe(9);
+    expect(shortLines.length).toBe(10);
     expect(shortLines.map(stripAnsi).join("\n")).not.toContain("Shift+Tab");
+  });
+
+  it("renders rich Markdown (headings, emphasis, inline code, syntax-highlighted code blocks, GFM tables, quotes, lists, file:// links, and sanitization) across themes and widths", async () => {
+    const cwd = makeTempDir("tea-plan-md-cwd-");
+    const targetFile = join(cwd, "src", "plan-target.ts");
+    mkdirSync(dirname(targetFile), { recursive: true });
+    writeFileSync(targetFile, "export const ok = true;\n", "utf8");
+    const expectedFileUrl = pathToFileURL(targetFile).href;
+    const expectedOsc8Open = `\x1b]8;;${expectedFileUrl}\x1b\\`;
+
+    const markdownPlan = [
+      "# Main Heading",
+      "",
+      "## Architecture",
+      "",
+      "### Details",
+      "",
+      "Intro with **BoldToken**, *ItalicToken*, and `inlineCode()`.",
+      "",
+      "See [target](src/plan-target.ts:1), [missing](src/missing.ts), and [docs](https://example.org).",
+      "",
+      "> Quoted **Callout** note",
+      "",
+      "| Module | Owner |",
+      "| --- | --- |",
+      "| `plan-panel` | **Core** |",
+      "",
+      "```ts",
+      "const count = 42;",
+      "```",
+      "",
+      "- First item",
+      "- [x] Completed task",
+      "",
+      "---",
+      "",
+      "Untrusted \x1b]52;c;YWJj\x07\x1b[31mred\x1b[0m\u202espoof",
+    ].join("\n");
+
+    // 1. Standalone FooterThemeAdapter path still renders real Markdown (tables, bold, code spans, quotes)
+    const fallbackState = new PlanReviewPanelState({
+      title: "Plan Review",
+      planPath: "/tmp/tea/plans/p-md-fallback/plan.md",
+      content: markdownPlan,
+      mode: "review",
+      revision: 1,
+    });
+    for (const cols of [40, 60, 80, 100, 120, 160]) {
+      const lines = renderPlanReviewPanel(fallbackState, cols, ANSI_THEME, { terminalRows: 60 });
+      expect(lines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+      const vt = await renderInVirtualTerminal(lines, { cols, rows: lines.length + 2 });
+      expect(vt.wrappedRows).toEqual([]);
+      const rawJoined = lines.join("\n");
+      const plain = lines.map(stripAnsi).join("\n");
+      expect(rawJoined).not.toContain("\x1b]52");
+      expect(rawJoined).not.toContain("YWJj");
+      expect(rawJoined).not.toContain("\x1b[31m");
+      expect(plain).toContain("Main Heading");
+      expect(plain).not.toContain("# Main Heading");
+      expect(plain).toContain("BoldToken");
+      expect(plain).not.toContain("**BoldToken**");
+      expect(plain).toContain("inlineCode()");
+      expect(plain).not.toContain("`inlineCode()`");
+      expect(plain).toContain("│ Quoted");
+      if (cols >= 60) {
+        expect(plain).toContain("┌─");
+        expect(plain).toContain("└─");
+      }
+      expect(plain).not.toContain("YWJj");
+      expect(plain).not.toContain("\u202e");
+    }
+
+    // 1b. Custom renderBodyLines hooks still receive pre-sanitized content at PlanReviewPanelState boundary
+    let receivedByCustomRenderer = "";
+    renderPlanReviewPanel(fallbackState, 80, ANSI_THEME, {
+      terminalRows: 60,
+      renderBodyLines: (content) => {
+        receivedByCustomRenderer = content;
+        return [content.split("\n")[0] ?? ""];
+      },
+    });
+    expect(receivedByCustomRenderer).not.toContain("\x1b]52");
+    expect(receivedByCustomRenderer).not.toContain("\x1b[31m");
+    expect(receivedByCustomRenderer).not.toContain("\u202e");
+
+    // 2. Real Pi Theme path inside TeaPlanReviewPanel renders full Tea palette, syntax highlighting,
+    //    clickable file:// links, and live markdown.showLinkUrls / codeBlockIndent settings
+    const prevCaps = getCapabilities();
+    let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+    let modelRuntime: Awaited<ReturnType<typeof ModelRuntime.create>> | undefined;
+    try {
+      setCapabilities({ trueColor: true, images: null, hyperlinks: true });
+      vi.stubEnv("PI_CODING_AGENT_DIR", dirname(resolveBundledThemesDir()));
+      const sessionDir = makeTempDir("tea-plan-md-session-");
+      const settingsManager = SettingsManager.inMemory({ markdown: { codeBlockIndent: "    " } });
+      const resourceLoader = new DefaultResourceLoader({
+        cwd: sessionDir, agentDir: sessionDir, settingsManager, noExtensions: true, noSkills: true,
+        noThemes: true, noPromptTemplates: true, noContextFiles: true,
+      });
+      await resourceLoader.reload();
+      modelRuntime = await ModelRuntime.create({ authPath: join(sessionDir, "auth.json"), modelsPath: null, refreshOnCreate: false });
+      ({ session } = await createAgentSession({
+        cwd: sessionDir, agentDir: sessionDir, sessionManager: SessionManager.inMemory(sessionDir), settingsManager,
+        resourceLoader, modelRuntime, model: modelRuntime.getModels()[0]!, noTools: "all",
+      }));
+
+      let showLinkUrls = false;
+      const codeBlockIndent = "    ";
+      const readColors = async (lines: readonly string[], width: number) => {
+        const term = new xterm.Terminal({ cols: width + 1, rows: lines.length, allowProposedApi: true });
+        try {
+          await new Promise<void>((done) => term.write(lines.join("\x1b[0m\r\n"), done));
+          const cells = lines.flatMap((_, y) => {
+            const row = term.buffer.active.getLine(y)!;
+            return Array.from({ length: width }, (_, x) => row.getCell(x)!).filter((c) => c.getChars().trim());
+          });
+          const text = cells.map((c) => c.getChars()).join("");
+          return (word: string, color: number | null, span = word.length) => {
+            const idx = text.indexOf(word);
+            expect(idx, word).toBeGreaterThanOrEqual(0);
+            for (const c of cells.slice(idx, idx + span)) {
+              expect(c.isFgDefault() ? null : c.getFgColor(), word).toBe(color);
+            }
+          };
+        } finally {
+          term.dispose();
+        }
+      };
+
+      const palettes = [
+        { name: "tea-dark", h1: 0x63d6b6, h2: 0x86cbdc, h3: 0x8ebffc, strong: 0xc6a8f4, code: 0xf4be6a, header: 0xa5cf83, border: 0x586a76, kw: 0xc6a8f4, num: 0xf39d70 },
+        { name: "tea-light", h1: 0x006e5d, h2: 0x176678, h3: 0x295e9f, strong: 0x754ba1, code: 0x895400, header: 0x406c1c, border: 0x7d939d, kw: 0x754ba1, num: 0xa34417 },
+      ] as const;
+
+      // Single panel instance follows live theme switches and settings updates after invalidate()
+      initTheme(palettes[0].name);
+      const piTheme = session.extensionRunner.createContext().ui.theme;
+      const panel = new TeaPlanReviewPanel(
+        {
+          title: "Plan Review",
+          planPath: "/tmp/tea/plans/p-md-rich/plan.md",
+          content: markdownPlan,
+          mode: "review",
+          revision: 3,
+        },
+        { requestRender() {}, terminal: { rows: 60 } },
+        piTheme,
+        () => {},
+        { getMarkdownOptions: () => ({ cwd, codeBlockIndent, showLinkUrls }) },
+      );
+
+      for (const p of palettes) {
+        initTheme(p.name);
+        expect(piTheme.name).toBe(p.name);
+        panel.invalidate();
+
+        const rendered = panel.render(100);
+        expect(rendered.every((l) => measureVisibleWidth(l) <= 100)).toBe(true);
+        const vt = await renderInVirtualTerminal(rendered, { cols: 100, rows: rendered.length + 2 });
+        expect(vt.wrappedRows).toEqual([]);
+
+        const joined = rendered.join("\n");
+        const plain = rendered.map(stripAnsi).join("\n");
+        expect(joined).toContain(expectedOsc8Open);
+        expect(joined).not.toContain("\x1b]8;;src/missing.ts");
+        expect(joined).not.toContain("\x1b]52");
+        expect(joined).not.toContain("YWJj");
+        expect(joined).not.toContain("\x1b[31m");
+        expect(plain).toContain("missing (src/missing.ts)");
+        expect(plain).not.toContain("(src/plan-target.ts:1)");
+        expect(plain).toContain(`${codeBlockIndent}const count = 42;`);
+        expect(plain).not.toContain("\u202e");
+
+        const check = await readColors(rendered, 100);
+        check("MainHeading", p.h1);
+        check("Architecture", p.h2);
+        check("###Details", p.h3);
+        check("BoldToken", p.strong);
+        check("inlineCode()", p.code);
+        check("Module", p.header);
+        check("Owner", p.header);
+        check("┌", p.border);
+        check("const", p.kw);
+        check("42", p.num);
+
+        // Toggling showLinkUrls + invalidate() picks up live settings on next render
+        showLinkUrls = true;
+        panel.invalidate();
+        const plainWithUrls = panel.render(100).map(stripAnsi).join("\n");
+        expect(plainWithUrls).toContain("(src/plan-target.ts:1)");
+        expect(plainWithUrls).toContain("(https://example.org)");
+        showLinkUrls = false;
+      }
+
+      // 3. openPlanReviewPanel wires pi.getSettings().markdown and ctx.cwd into TeaPlanReviewPanel
+      //    and handles comment-only / empty plans cleanly
+      initTheme("tea-dark");
+      const darkTheme = session.extensionRunner.createContext().ui.theme;
+      let capturedOpenLines: string[] = [];
+      const openResult = await openPlanReviewPanel({
+        pi: { getSettings: () => ({ markdown: { codeBlockIndent: "    ", showLinkUrls: true } }) } as unknown as ExtensionAPI,
+        ctx: {
+          cwd,
+          hasUI: true,
+          mode: "tui",
+          ui: {
+            async custom(factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: unknown) => void) => TeaPlanReviewPanel) {
+              return await new Promise((resolve) => {
+                const p = factory({ requestRender() {}, terminal: { rows: 60 } }, darkTheme, {}, resolve);
+                capturedOpenLines = p.render(100);
+                p.handleInput("q");
+              });
+            },
+          },
+        } as unknown as ExtensionContext,
+        input: {
+          title: "Plan Review",
+          planPath: "/tmp/tea/plans/p-open/plan.md",
+          content: markdownPlan,
+          mode: "review",
+          revision: 4,
+        },
+        getEpoch: () => 0,
+        setActiveCloser: () => {},
+      });
+      expect(openResult).toEqual({ kind: "close" });
+      expect(capturedOpenLines.join("\n")).toContain(expectedOsc8Open);
+      const openPlain = capturedOpenLines.map(stripAnsi).join("\n");
+      expect(openPlain).toContain("(src/plan-target.ts:1)");
+      expect(openPlain).toContain("    const count = 42;");
+
+      const emptyPanel = new TeaPlanReviewPanel(
+        {
+          title: "Plan Draft",
+          planPath: "/tmp/tea/plans/p-empty/plan.md",
+          content: "<!-- comment only -->\n\n",
+          mode: "view",
+        },
+        { requestRender() {}, terminal: { rows: 30 } },
+        darkTheme,
+        () => {},
+      );
+      expect(emptyPanel.render(80).map(stripAnsi).join("\n")).toContain("(empty plan)");
+    } finally {
+      session?.dispose();
+      modelRuntime?.dispose();
+      setCapabilities(prevCaps);
+      vi.unstubAllEnvs();
+      initTheme();
+    }
   });
 });
 

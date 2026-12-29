@@ -1,4 +1,5 @@
-import { matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { highlightCode } from "@earendil-works/pi-coding-agent";
+import { Markdown, type MarkdownTheme, matchesKey } from "@earendil-works/pi-tui";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
 import {
   type ActionHintItem,
@@ -8,7 +9,7 @@ import {
   renderPanelDivider,
   resolvePositiveTerminalRows,
 } from "./action-hint.js";
-import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "./tui-primitives.js";
+import { type FooterThemeAdapter, measureVisibleWidth, stripAnsi, truncateAnsiToWidth } from "./tui-primitives.js";
 
 export type PlanPanelMode = "review" | "view";
 export type PlanPanelSizeMode = "expanded" | "compact";
@@ -25,9 +26,16 @@ export interface PlanPanelHitMap {
   readonly optionHits?: readonly MouseHitBox<number>[];
 }
 
+export type PlanBodyMarkdownRenderer = (
+  content: string,
+  width: number,
+  theme: FooterThemeAdapter,
+) => readonly string[];
+
 export interface PlanPanelRenderOptions {
   readonly terminalRows?: number;
   readonly onHitMap?: (map: PlanPanelHitMap) => void;
+  readonly renderBodyLines?: PlanBodyMarkdownRenderer;
 }
 
 export type PlanPanelAction =
@@ -53,10 +61,6 @@ function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
 }
 
-function sanitizeDisplayLine(raw: string): string {
-  return sanitizeTerminalMultilineText(raw, { tabReplacement: "  " });
-}
-
 function sanitizeInlineText(raw: string): string {
   return sanitizeTerminalInlineText(raw);
 }
@@ -64,6 +68,7 @@ function sanitizeInlineText(raw: string): string {
 interface PlanWrapCache {
   readonly width: number;
   readonly theme: FooterThemeAdapter;
+  readonly renderer: PlanBodyMarkdownRenderer | undefined;
   readonly lines: string[];
 }
 
@@ -80,12 +85,25 @@ export class PlanReviewPanelState {
     this.input = input;
   }
 
-  getWrappedLines(bodyWidth: number, theme: FooterThemeAdapter): string[] {
-    if (this.wrapCache && this.wrapCache.width === bodyWidth && this.wrapCache.theme === theme) {
+  getWrappedLines(
+    bodyWidth: number,
+    theme: FooterThemeAdapter,
+    renderBodyLines?: PlanBodyMarkdownRenderer,
+  ): string[] {
+    if (
+      this.wrapCache &&
+      this.wrapCache.width === bodyWidth &&
+      this.wrapCache.theme === theme &&
+      this.wrapCache.renderer === renderBodyLines
+    ) {
       return this.wrapCache.lines;
     }
-    const lines = buildWrappedPlanLines(this.input.content, bodyWidth, theme);
-    this.wrapCache = { width: bodyWidth, theme, lines };
+    const sanitized = sanitizeTerminalMultilineText(this.input.content);
+    const raw = renderBodyLines
+      ? renderBodyLines(sanitized, bodyWidth, theme)
+      : buildWrappedPlanLines(sanitized, bodyWidth, theme);
+    const lines = finalizePlanBodyLines(raw, bodyWidth, theme);
+    this.wrapCache = { width: bodyWidth, theme, renderer: renderBodyLines, lines };
     return lines;
   }
 
@@ -186,34 +204,54 @@ export class PlanReviewPanelState {
   }
 }
 
-function styleMarkdownLine(line: string, inFence: boolean, theme: FooterThemeAdapter): string {
-  if (inFence) return theme.fg("muted", line);
-  if (/^#{1,6}\s+/.test(line)) return theme.bold(theme.fg("accent", line));
-  if (/^\s*[-*+]\s+/.test(line) || /^\s*\d+\.\s+/.test(line)) return theme.fg("text", line);
-  if (/^\s*>/.test(line)) return theme.fg("muted", line);
-  return theme.fg("text", line);
+function buildPlanMarkdownTheme(theme: FooterThemeAdapter): MarkdownTheme {
+  return {
+    heading: (t) => theme.bold(theme.fg("accent", t)),
+    link: (t) => theme.fg("accent", t),
+    linkUrl: (t) => theme.fg("dim", t),
+    code: (t) => theme.fg("accent", t),
+    codeBlock: (t) => theme.fg("muted", t),
+    codeBlockBorder: (t) => theme.fg("borderMuted", t),
+    quote: (t) => theme.fg("muted", t),
+    quoteBorder: (t) => theme.fg("borderMuted", t),
+    hr: (t) => theme.fg("borderMuted", t),
+    listBullet: (t) => theme.fg("accent", t),
+    bold: (t) => theme.bold(t),
+    italic: (t) => t,
+    strikethrough: (t) => theme.fg("dim", t),
+    underline: (t) => t,
+    highlightCode: (code, lang) => {
+      const plain = () => code.split("\n").map((line) => theme.fg("muted", line));
+      if (!lang) return plain();
+      try {
+        const highlighted = highlightCode(code, lang);
+        return Array.isArray(highlighted) && highlighted.length > 0 ? highlighted : plain();
+      } catch {
+        return plain();
+      }
+    },
+  };
 }
 
-function buildWrappedPlanLines(content: string, bodyWidth: number, theme: FooterThemeAdapter): string[] {
-  const out: string[] = [];
-  let inFence = false;
-  for (const rawLine of content.split(/\r?\n/)) {
-    const clean = sanitizeDisplayLine(rawLine);
-    if (/^\s*```/.test(clean)) {
-      inFence = !inFence;
-      out.push(clamp(theme.fg("dim", clean), bodyWidth));
-      continue;
-    }
-    if (!clean.trim()) {
-      out.push("");
-      continue;
-    }
-    const styled = styleMarkdownLine(clean, inFence, theme);
-    for (const wrapped of wrapTextWithAnsi(styled, bodyWidth)) {
-      out.push(clamp(wrapped, bodyWidth));
-    }
+function finalizePlanBodyLines(
+  rawLines: readonly string[],
+  bodyWidth: number,
+  theme: FooterThemeAdapter,
+): string[] {
+  const out = rawLines.map((row) => clamp(row.replace(/ +$/, ""), bodyWidth));
+  while (out.length > 0 && stripAnsi(out[out.length - 1] ?? "").trim() === "") {
+    out.pop();
   }
   return out.length > 0 ? out : [theme.fg("dim", "(empty plan)")];
+}
+
+function buildWrappedPlanLines(sanitizedContent: string, bodyWidth: number, theme: FooterThemeAdapter): string[] {
+  if (!sanitizedContent.trim()) return [];
+  const md = new Markdown(sanitizedContent, 0, 0, buildPlanMarkdownTheme(theme), {
+    color: (t) => theme.fg("text", t),
+  });
+  const rows = md.render(Math.max(1, bodyWidth));
+  return rows.length === 1 && rows[0] === "" ? [] : [...rows];
 }
 
 interface PlanViewportLayout {
@@ -411,8 +449,8 @@ export function renderPlanReviewPanel(
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth === 0) return [];
 
-  const bodyWidth = Math.max(12, safeWidth - 4);
-  const allLines = state.getWrappedLines(bodyWidth, theme);
+  const bodyWidth = Math.max(1, safeWidth - 4);
+  const allLines = state.getWrappedLines(bodyWidth, theme, options?.renderBodyLines);
   const hasOptions = state.hasApproachOptions;
   const optionRowsCount = hasOptions ? (state.input.options?.length ?? 0) + 2 : 0;
   const fullChromeRows = (state.input.summary ? 7 : 6) + optionRowsCount;
