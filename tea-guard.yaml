@@ -34,9 +34,9 @@ structure:
   max_depth: 4
   overrides:
     - path: "src/core/tui"
-      max_subdirs: 9
+      max_subdirs: 10
     - path: "src/extensions/tui"
-      max_subdirs: 9
+      max_subdirs: 10
 
 primitives:
   - name: fs-atomic-lock
@@ -363,6 +363,11 @@ graph:
         - "WebGlmConfig"
         - "WebConfig"
         - "AdvisorConfig"
+        - "VoicePolishStyle"
+        - "VoiceSttPreset"
+        - "VoiceShortcutsConfig"
+        - "VoiceSttConfig"
+        - "VoiceConfig"
         - "ProtectedPathRule"
         - "PrefixRuleDecision"
         - "PrefixPatternToken"

@@ -278,6 +278,52 @@ Controls native `web_search` and `web_fetch` tools backed by standalone REST API
 - `kimi.mode` (default `"basic"`): `"basic"` (`/v1/tools/search`) or `"pro"` (`/v1/tools/search_pro`).
 - `glm.searchEngine` (optional): defaults to `"search-prime"` on `api.z.ai` and `"search_std"` on `open.bigmodel.cn`.
 
+### `voice`
+
+Controls context-aware semantic draft polishing (`/polish`) and terminal voice dictation (`/voice`; Layers 2–3 only, stripped in Layer 4 `.tea/config.json`):
+
+```json
+{
+  "voice": {
+    "enabled": true,
+    "polishModel": "openai/gpt-4o-mini",
+    "polishStyle": "light",
+    "autoPolish": true,
+    "maxRecordSeconds": 120,
+    "pauseFmOnRecord": true,
+    "dictionary": ["tea-guard", "oxlint", "TeaPromptEditor"],
+    "shortcuts": {
+      "record": ["ctrl+;", "f4", "alt+m"],
+      "polish": ["ctrl+.", "f3", "alt+l"],
+      "toggleRaw": ["ctrl+,", "f2", "alt+r"]
+    },
+    "stt": {
+      "preset": "groq",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "apiKeyEnv": "GROQ_API_KEY",
+      "model": "whisper-large-v3-turbo",
+      "language": "zh",
+      "timeoutMs": 30000
+    }
+  }
+}
+```
+
+- `enabled` (default `true`): enables `/polish`, `/voice`, and default voice shortcuts.
+- `polishModel` (optional): explicit physical `<provider/model>` used for semantic draft polishing (fails closed if invalid or unauthenticated). When omitted, uses the active session model (unwrapping Tea virtual routes to their `economy` tier).
+- `polishStyle` (default `"light"`): `"light"` (fidelity cleanup: remove fillers, resolve self-corrections, fix technical homophones using recent files, `/skill:` names, and `dictionary`) or `"struct"` (concise structured bullets for long requirements; also auto-selected for long drafts during `/plan`).
+- `autoPolish` (default `true`): automatically runs semantic polish after voice transcription (raw transcript fills the editor first, then upgrades smoothly unless you start editing).
+- `maxRecordSeconds` (default `120`, clamped `5..300`): maximum in-memory recording duration (16kHz mono PCM, never written to disk).
+- `pauseFmOnRecord` (default `true`): automatically pauses active `/fm` radio during recording and resumes afterward.
+- `dictionary` (default `[]`, up to 100 sanitized terms): custom technical terms fed to both STT hotword biasing (`prompt`) and semantic polish grounding.
+- `shortcuts` (optional): customize or disable (`[]`) load-time shortcuts for `record`, `polish`, and `toggleRaw` (changes take effect after `/reload` or restart).
+- `stt`: OpenAI-compatible `/v1/audio/transcriptions` settings:
+  - `preset` (optional): `"openai"` (`gpt-4o-mini-transcribe`), `"groq"` (`whisper-large-v3-turbo`), `"siliconflow"` (`FunAudioLLM/SenseVoiceSmall`), or `"local"` (`http://127.0.0.1:8080/v1`). When omitted, auto-detects from configured `groq` -> `openai` -> `siliconflow` credentials.
+  - `baseUrl` (optional): custom endpoint URL (non-loopback hosts must use `https://`, no embedded credentials).
+  - `apiKeyEnv` (optional): environment variable name holding the Bearer token (never a literal API key).
+  - `model` / `language` (optional): override STT model ID or ISO language hint (`"auto"` clears).
+  - `timeoutMs` (default `30000`, clamped `3000..60000`): per-request STT HTTP timeout.
+
 ### `guardrails`
 
 ```json

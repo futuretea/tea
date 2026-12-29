@@ -15,6 +15,7 @@ const SCRUBBED_EXACT_ENV_KEYS = new Set([
   "ZAI_CODING_CN_API_KEY",
   "MISTRAL_API_KEY",
   "GROQ_API_KEY",
+  "SILICONFLOW_API_KEY",
   "XAI_API_KEY",
   "COHERE_API_KEY",
   "AWS_SECRET_ACCESS_KEY",
@@ -32,11 +33,18 @@ const SCRUBBED_EXACT_ENV_KEYS = new Set([
  * Scrubs sensitive parent-process provider/telemetry/IAM credentials before spawning
  * external gate child processes while preserving developer tool tokens (e.g. GH_TOKEN, NPM_TOKEN).
  */
-export function scrubSubprocessEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function scrubSubprocessEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  extraScrubKeys?: readonly (string | undefined)[],
+): NodeJS.ProcessEnv {
+  const extraSet = extraScrubKeys?.length
+    ? new Set(extraScrubKeys.filter((k): k is string => Boolean(k?.trim())).map((k) => k.trim().toUpperCase()))
+    : null;
   const cleaned: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;
-    if (SCRUBBED_EXACT_ENV_KEYS.has(key.toUpperCase())) continue;
+    const upper = key.toUpperCase();
+    if (SCRUBBED_EXACT_ENV_KEYS.has(upper) || extraSet?.has(upper)) continue;
     cleaned[key] = value;
   }
   return cleaned;

@@ -506,6 +506,11 @@ export class FmRadioService {
   }
 }
 
+export function peekSharedFmRadioService(): FmRadioService | undefined {
+  const g = globalThis as Record<symbol, unknown>;
+  return g[SHARED_SERVICE_SYMBOL] as FmRadioService | undefined;
+}
+
 export function getSharedFmRadioService(teaHome: string, env: NodeJS.ProcessEnv = process.env): FmRadioService {
   const g = globalThis as Record<symbol, unknown>;
   let service = g[SHARED_SERVICE_SYMBOL] as FmRadioService | undefined;

@@ -19,6 +19,7 @@ import { createEmptyRoutingConfig, mergeRoutingConfig } from "./config/routing/c
 import { createDefaultWebConfig, mergeWebConfig } from "./config/web/config.js";
 import { mergeSubagents } from "./config/subagent-config.js";
 import { mergePrefixRulesConfig } from "./guard/shell/prefix-rules.js";
+import { createDefaultVoiceConfig, mergeVoiceConfig } from "./tui/voice/config.js";
 
 export * from "./config-schema.js";
 export { resolveLocalConfigPath, resolveSharedConfigPath, resolveTeaHome };
@@ -360,6 +361,7 @@ function mergeGlobalLayer(
   mergeRoutingConfig(effective.routing, raw.routing, layer, warnings, errors);
   mergeWebConfig(effective.web, raw.web, layer, warnings, errors);
   mergeAdvisorConfig(effective.advisor, raw.advisor, layer, warnings, errors);
+  mergeVoiceConfig(effective.voice, raw.voice, layer, warnings, errors);
   mergeMounts(effective.mounts, raw.mounts);
   mergeMountsAppend(effective.mounts, raw.mountsAppend);
   mergeSubagents(effective.subagents, raw.subagents, warnings, explicitCapabilityProfiles);
@@ -493,6 +495,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     routing: createEmptyRoutingConfig(),
     web: createDefaultWebConfig(),
     advisor: createDefaultAdvisorConfig(),
+    voice: createDefaultVoiceConfig(),
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET }, useUserAgents: true },
     guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, streamLoopGuard: true, announcedNextStepNudge: true, toolCallRepair: true, deferredToolAutoActivate: true, toolOutputCapBytes: 0, streamInactivityWatchdog: true, cacheControlFallback: true, rtkBridge: false, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [], prefixRules: [] },
     subagents: { defaultCapability: "readonly", profiles: {} },
@@ -513,13 +516,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     mergeGlobalLayer(effective, localRaw, "local", warnings, errors, explicitCapabilityProfiles, thinkingSyncState, teaStackState, useUserAgentsState);
   }
 
-  applyUserAgentsMount(
-    effective,
-    Boolean(teaStackState.explicit),
-    Boolean(useUserAgentsState.explicit),
-    warnings,
-    env,
-  );
+  applyUserAgentsMount(effective, Boolean(teaStackState.explicit), Boolean(useUserAgentsState.explicit), warnings, env);
   applyBundledPacks(effective, explicitCapabilityProfiles, warnings);
   return { effective, sources, warnings, errors, explicitThinkingHide: thinkingSyncState.explicitHide };
 }

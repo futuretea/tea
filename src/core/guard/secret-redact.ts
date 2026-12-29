@@ -15,6 +15,7 @@ const SECRET_RULES: ReadonlyArray<CompiledSecretRule> = [
     regex: /\bsk-(?:ant-[A-Za-z0-9_-]{20,}|proj-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{32,})\b/,
     redactGlobalRegex: /\bsk-(?:ant-[A-Za-z0-9_-]{20,}|proj-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{32,})\b/g,
   },
+  { id: "secret/groq-api-key", regex: /\bgsk_[A-Za-z0-9]{20,}\b/, redactGlobalRegex: /\bgsk_[A-Za-z0-9]{20,}\b/g },
   { id: "secret/slack-token", regex: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/, redactGlobalRegex: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g },
 ];
 

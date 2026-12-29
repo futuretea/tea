@@ -336,6 +336,8 @@ tea trust revoke [path]
 | `/snake` | 在内联 TUI 面板中游玩贪吃蛇（最高分保存在 `<TEA_HOME>/snake-state.json`） |
 | `/novel [<path> \| list]` | 在内联 TUI 面板中阅读本地 `.txt` 小说（支持 UTF-8/GB18030、章节目录与 `<TEA_HOME>/novel-state.json` 书架进度） |
 | `/fm [play \| pause \| resume \| stop \| next \| prev \| vol <0-100> \| mute \| search <q> \| add <url> [name] \| fav \| list \| status]` | 后台收听网络 FM 电台，内置适合写代码/专注的精选电台、Radio Browser 在线搜索、自定义流地址与收藏、ICY 实时曲名、底部播放条与 `<TEA_HOME>/fm-state.json` 持久化（macOS/Windows 支持零外部依赖原生播放，Linux 自动探测 `mpv`/`ffplay`/`cvlc`/`gst-play-1.0`/`mpg123`） |
+| `/polish [light \| struct \| raw \| status \| model <provider/model \| reset>] [text]` | 结合当前工作区文件、可用 `/skill:`、`/plan` 状态、近期对话与自定义词典对输入框草稿（或内联文本）做语义整理；支持原文/整理稿一键无损切换且绝不自动发送 |
+| `/voice [start \| stop \| cancel \| status \| preset \| model \| url \| key-env \| lang \| style \| auto-polish \| dict]` | 终端内 Tap 切换录音（纯内存 PCM→WAV 零落盘、实时波形条、录音时自动暂停 `/fm`、支持 OpenAI 兼容 `/v1/audio/transcriptions` 预设与 `style`/`auto-polish` 配置），停录后原文先上屏并自动语义整理 |
 
 ### 快捷键速查
 
@@ -349,6 +351,9 @@ tea trust revoke [path]
 | `Tab` / `→` | 采纳幽灵建议（再次按 `Tab` 轮换候选；空输入框双击 `Tab` 按需请求建议） |
 | 双击 `Esc` | 输入框为空时打开 `/rewind`（若有可见幽灵建议，首次 `Esc` 先关闭建议） |
 | `#` / `/skill:` | 输入框内联补全历史会话引用（`#ref:...`）与已挂载技能 |
+| `Ctrl+;`（`F4` / `Alt+M`） | 开关 `/voice` 录音（录音中按 `Enter`/`Space` 停录并整理、`r` 仅留原文、`Esc` 取消；可在 `voice.shortcuts` 自定义） |
+| `Ctrl+.`（`F3` / `Alt+L`） | 对当前输入框草稿执行上下文语义整理（`/polish`） |
+| `Ctrl+,`（`F2` / `Alt+R`） | 在语义整理稿与原文之间一键无损切换（`/polish raw`） |
 
 ### 环境变量
 
@@ -366,6 +371,9 @@ tea trust revoke [path]
 | `TEA_HTML_VIEW_CHROME_BIN` | 覆盖 `/html` 与 `html_view` 使用的 Chromium/Chrome 路径 |
 | `TEA_FM_PLAYER` | 覆盖 `/fm` 音频播放后端（`avfoundation`/`powershell`/`mpv`/`ffplay`/`cvlc`/`gst-play`/`mpg123`，不可用时显式报错） |
 | `TEA_FM_PLAYER_BIN` | 覆盖 `/fm` 音频播放器可执行文件路径 |
+| `TEA_VOICE_RECORDER` | 覆盖 `/voice` 录音后端（`sox`/`ffmpeg`/`pw-record`/`arecord`，不可用时显式报错） |
+| `TEA_VOICE_RECORDER_BIN` | 覆盖 `/voice` 录音可执行文件路径 |
+| `TEA_VOICE_INPUT_DEVICE` | 覆盖 `/voice` 麦克风输入设备名称 |
 | `HERDR_BIN_PATH` | 覆盖 `tea doctor --install-herdr` 使用的 `herdr` 可执行文件路径 |
 | `TEA_NO_AUTO_UPDATE` | 设为 `1`（或 `true`/`yes`）禁用启动更新提醒（`CI` 与 `VITEST` 环境下自动跳过） |
 | `TEA_PROMPT_SUGGESTIONS` | 覆盖下一步幽灵文本建议模式（`on`、`manual` 或 `off`） |

@@ -34,6 +34,8 @@ const SLASH_COMMAND_SYNTAX: Readonly<Record<string, string>> = {
   rewind: "/rewind",
   novel: "/novel [<path>|list]",
   fm: "/fm [play|pause|stop|next|prev|vol <0-100>|search <q>|add <url>|status]",
+  polish: "/polish [light|struct|raw|status|model <provider/model|reset>] [text]",
+  voice: "/voice [start|stop|cancel|status|preset|model|url|key-env|lang|style|auto-polish|dict]",
   ref: "/ref [query|<id> [prompt]|list|remove <id>|clear|help]",
   wf: "/wf [run|list|new|status|stop]",
   gate: '/gate [run|status|bypass --once "<reason>"|bypass clear]',

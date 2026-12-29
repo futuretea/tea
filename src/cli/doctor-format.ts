@@ -3,6 +3,7 @@ import { formatAgentProfileBadge } from "../core/agent-cards.js";
 import type { BundledExtensionsConfig, PromptSuggestionConfig, PromptSuggestionSwitchMode, SubagentCapability, SubagentEffort } from "../core/config-schema.js";
 import { resolveEffectivePromptSuggestionMode } from "../core/config/prompt-suggestion-config.js";
 import type { DoctorWebCheck } from "../core/config/web/auth.js";
+import type { DoctorVoiceCheck } from "../core/tui/voice/stt-auth.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import type { SkillBudgetReport } from "../core/mounts.js";
 import type { DoctorLensWorkspaceReport } from "./doctor-lens.js";
@@ -74,6 +75,7 @@ export interface DoctorReport {
   routingModelChecks: DoctorRoutingModelCheck[];
   advisorModelChecks: DoctorAdvisorModelCheck[];
   webCheck: DoctorWebCheck;
+  voiceCheck: DoctorVoiceCheck;
   trustLedger: { entriesCount: number; corrupt: boolean };
 }
 
@@ -147,6 +149,26 @@ function collectLensDoctorNextSteps(lens: DoctorLensWorkspaceReport | undefined)
   return steps;
 }
 
+function collectModelAndServiceNextSteps(report: DoctorReport): string[] {
+  const steps: string[] = [];
+  if (report.subagentModelChecks.some((c) => !c.ok)) {
+    steps.push("Update failing subagent model refs via '/agents model' or tea.config.json (subagents.defaultModel / profiles).");
+  }
+  if (report.routingModelChecks.some((c) => !c.ok)) {
+    steps.push("Fix failing smart-routing model refs in tea.config.json (routing.routes) or authenticate their providers via '/login'.");
+  }
+  if (report.advisorModelChecks.some((c) => !c.ok)) {
+    steps.push("Fix failing advisor model config via '/advisor' or tea.config.json (advisor.model / summaryModel).");
+  }
+  if (!report.webCheck.ok) {
+    steps.push("Configure web search credentials (DEEPSEEK_API_KEY / MOONSHOT_API_KEY / ZAI_API_KEY or '/login') or run '/web off'.");
+  }
+  if (!report.voiceCheck.ok) {
+    steps.push("Fix voice configuration via '/voice status' / '/polish model reset' or set STT credentials in env / '/login'.");
+  }
+  return steps;
+}
+
 function collectDoctorNextSteps(report: DoctorReport): string[] {
   const steps: string[] = [];
   if (!report.profile.settingsExists) {
@@ -163,18 +185,7 @@ function collectDoctorNextSteps(report: DoctorReport): string[] {
     const names = missingBlockGates.map((g) => sanitizeTerminalInlineText(g.id)).join(", ");
     steps.push(`Install missing blocking gate binary (gates: ${names}) or adjust gate onMissing/enabled in tea.config.json.`);
   }
-  if (report.subagentModelChecks.some((c) => !c.ok)) {
-    steps.push("Update failing subagent model refs via '/agents model' or tea.config.json (subagents.defaultModel / profiles).");
-  }
-  if (report.routingModelChecks.some((c) => !c.ok)) {
-    steps.push("Fix failing smart-routing model refs in tea.config.json (routing.routes) or authenticate their providers via '/login'.");
-  }
-  if (report.advisorModelChecks.some((c) => !c.ok)) {
-    steps.push("Fix failing advisor model config via '/advisor' or tea.config.json (advisor.model / summaryModel).");
-  }
-  if (!report.webCheck.ok) {
-    steps.push("Configure web search credentials (DEEPSEEK_API_KEY / MOONSHOT_API_KEY / ZAI_API_KEY or '/login') or run '/web off'.");
-  }
+  steps.push(...collectModelAndServiceNextSteps(report));
   if (report.mcp.errors.length > 0) {
     steps.push("Fix MCP server configuration errors in mcp.json (run 'tea mcp list' or '/mcp').");
   }
@@ -192,6 +203,20 @@ function formatWebDoctorLine(webCheck: DoctorWebCheck): string {
   if (webCheck.status === "disabled") return "- Web Search: disabled (web.enabled=false)";
   if (webCheck.status === "unconfigured") return "- Web Search: inactive (unconfigured)";
   return `- Web Search: ERROR (${sanitizeTerminalInlineText(webCheck.error ?? "misconfigured")})`;
+}
+
+function formatVoiceDoctorLine(voiceCheck: DoctorVoiceCheck): string {
+  const rec = voiceCheck.recorderAvailable
+    ? `recorder=${sanitizeTerminalInlineText(voiceCheck.recorderLabel ?? "ok")}`
+    : `recorder=missing (${sanitizeTerminalInlineText(voiceCheck.recorderHint ?? "install sox/ffmpeg")})`;
+  const polish = voiceCheck.polishModel ? `, polishModel=${sanitizeTerminalInlineText(voiceCheck.polishModel)}` : "";
+  if (voiceCheck.status === "active") {
+    const presetPart = voiceCheck.preset ? `${sanitizeTerminalInlineText(voiceCheck.preset)}:` : "";
+    return `- Voice: active (stt=${presetPart}${sanitizeTerminalInlineText(voiceCheck.model ?? "")}, source=${sanitizeTerminalInlineText(voiceCheck.source ?? "")}${polish}, ${rec})`;
+  }
+  if (voiceCheck.status === "disabled") return "- Voice: disabled (voice.enabled=false)";
+  if (voiceCheck.status === "unconfigured") return `- Voice: polish-ready, STT unconfigured (${rec}${polish})`;
+  return `- Voice: ERROR (${sanitizeTerminalInlineText(voiceCheck.error ?? "misconfigured")})`;
 }
 
 function formatMcpDoctorLine(mcp: DoctorMcpReport): string {
@@ -256,6 +281,7 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
     formatMountsLine(report.mounts),
     `- Guardrails: readonly=${onOff(g.readonly)} | gitWriteAuth=${onOff(g.gitWriteAuth)} | secretDrop=${onOff(g.secretDrop)} | protectedPaths=${g.protectedPathsCount}${g.prefixRulesCount > 0 ? ` | prefixRules=${g.prefixRulesCount}` : ""}`,
     formatWebDoctorLine(report.webCheck),
+    formatVoiceDoctorLine(report.voiceCheck),
     formatMcpDoctorLine(report.mcp),
     `- Trust Ledger: ${report.trustLedger.corrupt ? "CORRUPT (fail-closed)" : `${report.trustLedger.entriesCount} approved entries`}`,
   ];

@@ -171,6 +171,36 @@ export interface AdvisorConfig {
   maxCallsPerTurn: number;
 }
 
+export type VoicePolishStyle = "light" | "struct";
+export type VoiceSttPreset = "openai" | "groq" | "siliconflow" | "local";
+
+export interface VoiceShortcutsConfig {
+  record?: string[];
+  polish?: string[];
+  toggleRaw?: string[];
+}
+
+export interface VoiceSttConfig {
+  preset?: VoiceSttPreset;
+  baseUrl?: string;
+  apiKeyEnv?: string;
+  model?: string;
+  language?: string;
+  timeoutMs: number;
+}
+
+export interface VoiceConfig {
+  enabled: boolean;
+  polishModel?: string;
+  polishStyle: VoicePolishStyle;
+  autoPolish: boolean;
+  maxRecordSeconds: number;
+  pauseFmOnRecord: boolean;
+  dictionary: string[];
+  shortcuts?: VoiceShortcutsConfig;
+  stt: VoiceSttConfig;
+}
+
 export interface ProtectedPathRule {
   glob: string;
   reason?: string;
@@ -247,6 +277,7 @@ export interface TeaEffectiveConfig {
   routing: RoutingConfig;
   web: WebConfig;
   advisor: AdvisorConfig;
+  voice: VoiceConfig;
   mounts: MountsConfig;
   guardrails: GuardrailsConfig;
   subagents: SubagentsConfig;

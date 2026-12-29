@@ -340,6 +340,8 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `/snake` | Play Snake inside an inline TUI panel (best score saved to `<TEA_HOME>/snake-state.json`) |
 | `/novel [<path> \| list]` | Read local `.txt` novels inline (UTF-8/GB18030, chapter TOC, bookshelf in `<TEA_HOME>/novel-state.json`) |
 | `/fm [play \| pause \| resume \| stop \| next \| prev \| vol <0-100> \| mute \| search <q> \| add <url> [name] \| fav \| list \| status]` | Listen to internet FM radio in the background with curated coding/focus presets, Radio Browser directory search, custom URLs, live ICY track titles, below-editor status strip, and state saved to `<TEA_HOME>/fm-state.json` (zero-dependency native audio on macOS/Windows; probes `mpv`/`ffplay`/`cvlc`/`gst-play-1.0`/`mpg123` on Linux) |
+| `/polish [light \| struct \| raw \| status \| model <provider/model \| reset>] [text]` | Semantically polish the current editor draft (or inline text) using workspace filenames, `/skill:` catalog, `/plan` phase, recent turn context, and custom dictionary; toggle losslessly between polished and raw text without auto-sending |
+| `/voice [start \| stop \| cancel \| status \| preset \| model \| url \| key-env \| lang \| style \| auto-polish \| dict]` | Tap-to-record in-memory voice dictation with live `aboveEditor` waveform, `/fm` auto-pause, OpenAI-compatible STT (`/v1/audio/transcriptions`), raw-first editor fill, and automatic semantic polish |
 
 ### Keyboard Shortcuts
 
@@ -353,6 +355,9 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `Tab` / `→` | Accept ghost-text suggestion (`Tab` again cycles candidates; double-`Tab` on empty prompt requests suggestions on demand) |
 | Double-`Esc` | Open `/rewind` when the prompt editor is empty (single `Esc` dismisses a visible ghost suggestion first) |
 | `#` / `/skill:` | Inline autocomplete for past session references (`#ref:...`) and mounted skills |
+| `Ctrl+;` (`F4` / `Alt+M`) | Toggle `/voice` recording (`Enter`/`Space` stops & polishes, `r` keeps raw, `Esc` cancels; customizable via `voice.shortcuts`) |
+| `Ctrl+.` (`F3` / `Alt+L`) | Semantically polish the current editor draft (`/polish`) |
+| `Ctrl+,` (`F2` / `Alt+R`) | Toggle between polished draft and raw transcript (`/polish raw`) |
 
 ### Environment Variables
 
@@ -372,6 +377,9 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `TEA_HTML_VIEW_CHROME_BIN` | Override Chromium/Chrome executable path used by `/html` and `html_view` |
 | `TEA_FM_PLAYER` | Override `/fm` audio backend (`avfoundation`, `powershell`, `mpv`, `ffplay`, `cvlc`, `gst-play`, `mpg123`; fails closed if unavailable) |
 | `TEA_FM_PLAYER_BIN` | Override `/fm` audio player executable path |
+| `TEA_VOICE_RECORDER` | Override `/voice` audio recorder backend (`sox`, `ffmpeg`, `pw-record`, `arecord`; fails closed if unavailable) |
+| `TEA_VOICE_RECORDER_BIN` | Override `/voice` audio recorder executable path |
+| `TEA_VOICE_INPUT_DEVICE` | Override `/voice` microphone input device name |
 | `HERDR_BIN_PATH` | Override `herdr` executable path used by `tea doctor --install-herdr` |
 | `TEA_NO_AUTO_UPDATE` | Set to `1` (`true`/`yes`) to disable startup update check notifications (also skipped under `CI` and `VITEST`) |
 | `TEA_PROMPT_SUGGESTIONS` | Override next-message ghost-text suggestion mode (`on`, `manual`, or `off`) |

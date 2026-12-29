@@ -376,6 +376,7 @@ describe("tea doctor --install-herdr CLI wiring", () => {
       "routingModelChecks",
       "subagentModelChecks",
       "trustLedger",
+      "voiceCheck",
       "webCheck",
     ].sort());
   }, 20_000);
