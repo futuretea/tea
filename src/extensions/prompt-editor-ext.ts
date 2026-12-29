@@ -28,6 +28,7 @@ import {
   resolveSkillExpandHint,
 } from "./session/skill-invocation.js";
 import { ComposerHintController } from "./tui/composer-hints.js";
+import { renderAssistantMarkdown } from "./tui/markdown/assistant.js";
 import { PromptSuggestionController, registerSuggestionsCommand } from "./tui/prompt-suggestion-controller.js";
 import type { WireSnapshotReader } from "./session/wire-snapshot-hub.js";
 
@@ -377,17 +378,31 @@ export function registerTurnHeaders(pi: ExtensionAPI, transformThinking: Markdow
   const isPaired = registerHeaderHistory(pi, () => runtime.pending, runtime.liveSkillBodies);
   registerSkillInvocationRenderer(pi, formatTurnHeaderLines);
 
+  // Pi's theme proxy follows theme changes. Read the effective settings once per
+  // session, not on every render of every historical message.
+  let assistant: { theme: ExtensionContext["ui"]["theme"]; codeBlockIndent?: string } | undefined;
+  pi.on("session_start", (_event, ctx) => {
+    assistant = isInteractiveTuiMode(ctx) && ctx.ui.theme
+      ? { theme: ctx.ui.theme, codeBlockIndent: pi.getSettings().markdown?.codeBlockIndent }
+      : undefined;
+  });
+
   // Pi snapshots the transformer for each live user component, before Markdown is rendered.
   function bindMarkdown(hideLive: (markdown: string) => boolean = () => false) {
     pi.registerMarkdownTransformer?.((markdown, context) => {
-      if (context.messageType !== "user") return transformThinking(markdown, context);
+      if (context.messageType === "assistant") {
+        if (context.isStreaming || !assistant) return markdown;
+        return renderAssistantMarkdown(markdown, context.availableWidth, assistant.theme, assistant.codeBlockIndent);
+      }
+      if (context.messageType === "assistant-thinking") return transformThinking(markdown, context);
       const paired = context.messageId ? isPaired(context.messageId) : hideLive(markdown);
       return paired ? "" : markdown;
-    }, { messageTypes: ["user", "assistant-thinking"] });
+    }, { messageTypes: ["user", "assistant", "assistant-thinking"] });
   }
 
   bindMarkdown();
   pi.on("session_shutdown", () => {
+    assistant = undefined;
     runtime.pending = undefined;
     runtime.pendingSkill = undefined;
     bindMarkdown();

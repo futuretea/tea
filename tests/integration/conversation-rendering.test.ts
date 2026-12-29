@@ -121,6 +121,14 @@ it.each([false, true])("keeps prompts and queued messages visible on redraw and 
   expect(rebuild().map((render) => render(40))).toEqual([prompt]);
 });
 
+it.each(["rpc", "json", "print"] as const)("does not pre-render assistant Markdown in %s mode even with a UI", async (mode) => {
+  const { session } = await setup();
+  await session.bindExtensions({ mode, uiContext: session.extensionRunner.createContext().ui });
+  const [transform] = session.extensionRunner.getMarkdownTransformers();
+  const text = "## Reply\n\n**Result**";
+  expect(transform!(text, { messageType: "assistant", isStreaming: false, availableWidth: 40 })).toBe(text);
+});
+
 const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text };
 
 it("hides abandoned turn headers when editing an earlier user message in the tree", async () => {

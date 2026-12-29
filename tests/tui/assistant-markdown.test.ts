@@ -1,0 +1,242 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  type AgentSession,
+  AssistantMessageComponent,
+  createAgentSession,
+  DefaultResourceLoader,
+  getMarkdownTheme,
+  initTheme,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  type Theme,
+} from "@earendil-works/pi-coding-agent";
+import { getCapabilities, getOsc8LinkAtColumn, Markdown, setCapabilities, stripTerminalSequences } from "@earendil-works/pi-tui";
+import xterm from "@xterm/headless";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { resolveBundledThemesDir } from "../../src/core/config/bundled-themes.js";
+import { registerCompactToolsExtension } from "../../src/extensions/compact-tools-ext.js";
+import { renderAssistantMarkdown } from "../../src/extensions/tui/markdown/assistant.js";
+
+const original = getCapabilities();
+const codeBlockIndent = "    ";
+let session: AgentSession;
+
+beforeAll(async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tea-assistant-"));
+  const settingsManager = SettingsManager.inMemory({ markdown: { codeBlockIndent } });
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: dir, agentDir: dir, settingsManager, noExtensions: true, noSkills: true,
+    noThemes: true, noPromptTemplates: true, noContextFiles: true,
+    extensionFactories: [(pi) => registerCompactToolsExtension(pi)],
+  });
+  await resourceLoader.reload();
+  const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
+  ({ session } = await createAgentSession({
+    cwd: dir, agentDir: dir, sessionManager: SessionManager.inMemory(dir), settingsManager,
+    resourceLoader, modelRuntime, model: modelRuntime.getModels()[0]!, noTools: "all",
+  }));
+  await session.bindExtensions({ mode: "tui", uiContext: session.extensionRunner.createContext().ui });
+  return () => {
+    session.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  };
+});
+
+beforeEach(() => {
+  setCapabilities({ trueColor: true, images: null, hyperlinks: true });
+  vi.stubEnv("PI_CODING_AGENT_DIR", dirname(resolveBundledThemesDir()));
+});
+
+afterEach(() => vi.unstubAllEnvs());
+afterAll(() => {
+  setCapabilities(original);
+  initTheme();
+});
+
+function select(name: string) {
+  initTheme(name);
+  const theme = session.extensionRunner.createContext().ui.theme;
+  expect(theme.name).toBe(name);
+  return theme;
+}
+
+function component(source: string, theme: Theme, codeBlockIndent?: string) {
+  const base = { ...getMarkdownTheme(), codeBlockIndent };
+  return new Markdown(source, 1, 0, base, undefined, {
+    transform: (text, width) => renderAssistantMarkdown(text, width, theme, codeBlockIndent),
+  });
+}
+
+// Compare effective terminal colors, not the presence of a possibly overridden ANSI sequence.
+async function colors(lines: readonly string[], width: number) {
+  const term = new xterm.Terminal({ cols: width + 1, rows: lines.length, allowProposedApi: true });
+  try {
+    await new Promise<void>((done) => term.write(lines.join("\x1b[0m\r\n"), done));
+    const cells = lines.flatMap((_, y) => {
+      const row = term.buffer.active.getLine(y)!;
+      return Array.from({ length: width }, (_, x) => row.getCell(x)!).filter((c) => c.getChars().trim());
+    });
+    const text = cells.map((c) => c.getChars()).join("");
+    return (word: string, color: number | null) => {
+      const index = text.indexOf(word);
+      expect(index, word).toBeGreaterThanOrEqual(0);
+      for (const c of cells.slice(index, index + word.length)) {
+        expect(c.isFgDefault() ? null : c.getFgColor(), word).toBe(color);
+      }
+    };
+  } finally {
+    term.dispose();
+  }
+}
+
+it("keeps partial replies native and colors only the settled assistant display across reload", async () => {
+  select("tea-dark");
+  const { sessionManager, model } = session;
+  if (!model) throw new Error("Missing offline fixture model");
+  const text = "## Reply\n\n**Result** with inline code\n\n~~~ts\nconst n = 3;\n~~~";
+  const message = {
+    role: "assistant" as const, api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+    usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    content: [{ type: "text" as const, text }], stopReason: "stop" as const,
+  };
+  const base = { ...getMarkdownTheme(), codeBlockIndent };
+  const native = new AssistantMessageComponent(undefined, false, base);
+  const transforms = session.extensionRunner.getMarkdownTransformers();
+  expect(transforms).toHaveLength(1);
+  const live = new AssistantMessageComponent(undefined, false, base, undefined, 1, transforms);
+  for (const partial of ["## Rep", "## Reply\n\n**Res", text]) {
+    const update = { ...message, content: [{ type: "text" as const, text: partial }] };
+    live.updateContent(update, true);
+    native.updateContent(update, true);
+    expect(live.render(40)).toEqual(native.render(40));
+  }
+  native.updateContent(message, false);
+  live.updateContent(message, false);
+  const id = sessionManager.appendMessage(message);
+  for (const width of [40, 80, 28, 40]) {
+    const colored = live.render(width);
+    expect(colored).not.toEqual(native.render(width));
+    expect(colored.map(stripTerminalSequences)).toEqual(native.render(width).map(stripTerminalSequences));
+  }
+  const settled = live.render(40);
+  const check = await colors(settled, 40);
+  check("Result", 0xc6a8f4);
+  expect(transforms[0]!("**Note**", { messageType: "assistant-thinking", isStreaming: false, availableWidth: 40 })).toContain("> **▾ Thought**");
+  await session.reload();
+  const restored = new AssistantMessageComponent(message, false, base, undefined, 1, session.extensionRunner.getMarkdownTransformers(), id);
+  expect(restored.render(40)).toEqual(settled);
+  expect(sessionManager.buildSessionContext().messages).toEqual([message]);
+  expect(message.content[0]!.text).toBe(text);
+});
+
+it.each([true, false])("preserves every Pi row, including blank rows, literal fences and links (OSC 8: %s)", (hyperlinks) => {
+  setCapabilities({ ...getCapabilities(), hyperlinks });
+  const theme = select("tea-dark");
+  const cases = [
+    "## 标题\n**段落**之后：\n- 第一项\n- 第二项\n\n**段落**\n### 小节\n正文。  \n下一行",
+    "> ### 标题 `id` 接续\n>\n> | 很长的表头 | 说明 |\n> |---|---|\n> | **包含 `a│b` 的粗体** | A│B |\n\n尾段",
+    "- ## 小节\n\n  | 标题 | 配置 |\n  |---|---|\n  | **结论** | `value` |\n\n- 组合 é 👩‍💻 ✅",
+    "正文**句子。**后文，`**原样**` 与 ``a`b``\n\n```ts\nconst s = '```';\n\n// ### **literal**\n```",
+    "标题\n===\n\n[说明][ref] 及 $x^2$\n\n[ref]: https://example.org/path\n\n<!-- invisible -->",
+    "**Result: thisIsALongIdentifier**", "- **Result: thisIsALongIdentifier**", "> **Result: thisIsALongIdentifier**",
+    "| Head | V |\n| - | - |\n| **Result: thisIsALongIdentifier** | a |",
+    "\n\n", "<!-- empty -->", ">", "```\n┌───┐\n│ A │\n└───┘\n```",
+  ];
+  for (const source of cases) {
+    const native = new Markdown(source, 1, 0, { ...getMarkdownTheme(), codeBlockIndent });
+    const colored = component(source, theme, codeBlockIndent);
+    for (const width of [120, 160, 100, 80, 60, 40, 18, 17, 11, 9, 8, 80]) {
+      const rows = colored.render(width);
+      expect(rows.map(stripTerminalSequences), `${width}: ${source}`).toEqual(native.render(width).map(stripTerminalSequences));
+    }
+  }
+  const [link] = component("[link](https://example.org)", theme).render(80);
+  expect(getOsc8LinkAtColumn(link!, 1)).toBe(hyperlinks ? "https://example.org" : undefined);
+});
+
+it("colors six levels, nested emphasis and grid columns without recoloring literal glyphs or code", async () => {
+  const theme = select("tea-dark");
+  const source = [
+    "# One", "## Two", "### Three", "#### Four", "##### Five", "###### Six",
+    "plain **bold `id` tail** normal", "> **before [link](https://example.org) after** quote",
+    "> | Key | Value |\n> |---|---|\n> | A│B | **strong** `a│b` body |",
+    "```\n┌────┐\n│fake│\n└────┘\n```", "End",
+  ].join("\n\n");
+  const check = await colors(component(source, theme).render(80), 80);
+  check("One", 0x63d6b6);
+  check("Two", 0x86cbdc);
+  check("###Three", 0x8ebffc);
+  check("####Four", 0xa5cf83);
+  check("#####Five", 0xf39d70);
+  check("######Six", 0x96a4ae);
+  for (const word of ["bold", "tail", "before", "after", "strong"]) check(word, 0xc6a8f4);
+  for (const word of ["plain", "normal", "End"]) check(word, null);
+  check("quote", 0xb2bec8);
+  check("link", 0x8ebffc);
+  check("id", 0xf4be6a);
+  check("a│b", 0xf4be6a);
+  check("A│B", 0xe0e9eb);
+  check("body", 0xe0e9eb);
+  check("Key", 0xa5cf83);
+  check("Value", 0xa5cf83);
+  for (const border of ["┌", "┬", "┼", "┘"]) check(border, 0x586a76);
+  check("│fake│", 0xcfdae2);
+});
+
+it("preserves nested link colors and literal Markdown-like text", async () => {
+  const theme = select("tea-dark");
+  const source = [
+    "[before **bold** after](https://example.org)",
+    "**start `inner code` and [two words](https://example.org) end**",
+    "`┌───┐`  \n**Next**",
+    "# ### `id`",
+    "## #### `x`",
+    "## `id`### `n` tail",
+    "`┌─────┐`  \n│ **Bar** │",
+  ].join("\n\n");
+  const check = await colors(component(source, theme).render(50), 50);
+  check("before", 0x8ebffc);
+  check("bold", 0xc6a8f4);
+  check("after", 0x8ebffc);
+  check("innercode", 0xf4be6a);
+  check("twowords", 0x8ebffc);
+  check("end", 0xc6a8f4);
+  check("┌───┐", 0xf4be6a);
+  check("###", 0x63d6b6);
+  check("####", 0x86cbdc);
+  check("tail", 0x86cbdc);
+  check("┌─────┐", 0xf4be6a);
+  check("Bar", 0xc6a8f4);
+});
+
+it("retains header and body colors on wrapped rows of a quoted table", async () => {
+  const theme = select("tea-dark");
+  const text = "> | **LongHeaderThatMustWrap** | V |\n> | --- | --- |\n> | `code` and this long wrapped text | v |";
+  const check = await colors(component(text, theme).render(22), 22);
+  for (const word of ["LongHeader", "ThatMustWr", "ap"]) check(word, 0xa5cf83);
+  for (const word of ["and", "thislong", "wrapped", "text"]) check(word, 0xe0e9eb);
+  check("code", 0xf4be6a);
+});
+
+it("keeps wrapped heading levels across style changes and follows the selected palette", async () => {
+  const source = "#### the quick brown fox `id` tail of the text\n\n> ### LongHeadingWithManyWords\n\n## Next";
+  for (const [name, h2, h3, h4] of [["tea-dark", 0x86cbdc, 0x8ebffc, 0xa5cf83], ["tea-light", 0x176678, 0x295e9f, 0x406c1c], ["tea-terminal", 6, 4, 2]] as const) {
+    const check = await colors(component(source, select(name)).render(20), 20);
+    check("####thequickbrownfox", h4);
+    check("tailofthetext", h4);
+    check("LongHeadingWithM", h3);
+    check("anyWords", h3);
+    check("Next", h2);
+  }
+});
+
+it("leaves upstream ANSI diagrams to Pi and prevents input controls from becoming display roles", () => {
+  const theme = select("tea-dark");
+  const diagram = "`" + theme.fg("border", "┌──┐") + "`  \n`" + theme.fg("text", "│OK│") + "`";
+  expect(renderAssistantMarkdown(diagram, 80, theme)).toBe(diagram);
+  const [line] = component("**start**\u0001\u009b\u202eend", theme).render(40);
+  expect(stripTerminalSequences(line!).trim()).toBe("startend");
+});

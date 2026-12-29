@@ -152,6 +152,9 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
     sendUserMessage(content: unknown, options?: unknown) {
       sentUserMessages.push({ content, options });
     },
+    getSettings() {
+      return {};
+    },
     getThinkingLevel() {
       return thinkingLevel;
     },
@@ -2636,6 +2639,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     await loader.reload();
     const registration = loader.getExtensions().extensions[0]?.markdownTransformer;
     expect(registration?.messageTypes?.has("user")).toBe(true);
+    expect(registration?.messageTypes?.has("assistant")).toBe(true);
     expect(registration?.messageTypes?.has("assistant-thinking")).toBe(true);
   });
 
