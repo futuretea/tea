@@ -330,6 +330,7 @@ tea trust revoke [path]
 | `/footer [compact\|detailed\|on\|off\|status]` | 切换紧凑/详细页脚与每轮遥测信息（默认 `compact`） |
 | `/suggestions [on\|manual\|off\|status\|model <provider/model\|reset>]` | 切换下一步幽灵文本建议模式（`on`/`manual`/`off`）或配置模型 |
 | `/autoupdate [on\|off\|status\|check]` | 开关或手动触发只读 `@futuretea/tea` npm 更新检查 |
+| `/changelog [version]` | 在可滚动内联面板中查看 `@futuretea/tea` 更新日志（已自动屏蔽上游 Pi 启动 changelog） |
 | `/ride [on\|off\|status]` | 按当前明暗主题临时切换 Ember 配色（深色用 `tea-ember`、浅色用 `tea-ember-light`）和七行摩托赛道（至少 34 列 × 22 行）。`/effects off` 隐藏赛道。预览主题后可用 `/ride on` 重新套用 Ember 配色。退出时恢复原色，不写设置；有项目主题覆盖时，即使手动选了同名 Ember，退出也可能显示原色。自动明暗跟随需在 `/settings` 重新选择或重启恢复。 |
 | `/snake` | 在内联 TUI 面板中游玩贪吃蛇（最高分保存在 `<TEA_HOME>/snake-state.json`） |
 | `/novel [<path> \| list]` | 在内联 TUI 面板中阅读本地 `.txt` 小说（支持 UTF-8/GB18030、章节目录与 `<TEA_HOME>/novel-state.json` 书架进度） |

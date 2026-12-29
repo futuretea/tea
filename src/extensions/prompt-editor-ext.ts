@@ -209,6 +209,7 @@ export function registerPromptEditorExtension(
   onModelCommand?: (ctx: ExtensionContext, query?: string) => boolean,
   wireSnapshotReader?: WireSnapshotReader,
   viewport?: TranscriptViewportController,
+  onChangelogCommand?: (ctx: ExtensionContext, query?: string) => boolean,
 ): void {
   const hints = new ComposerHintController();
   let activeEditor: TeaPromptEditor | undefined;
@@ -239,7 +240,10 @@ export function registerPromptEditorExtension(
     effects.onSessionStart(ctx);
     attachSkillAutocompleteProvider(pi, ctx);
     const modelHook = onModelCommand ? (query?: string) => (activeCtx ? onModelCommand(activeCtx, query) : false) : undefined;
-    if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; }, modelHook, effects.getState, viewport)) hints.mount(ctx);
+    const changelogHook = onChangelogCommand
+      ? (query?: string) => (activeCtx ? onChangelogCommand(activeCtx, query) : false)
+      : undefined;
+    if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; }, modelHook, effects.getState, viewport, changelogHook)) hints.mount(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
     activeCtx = ctx; bashStartEntryCount = null; viewport?.clearSession(); activeEditor?.resetDoubleEscape(); activeEditor?.disposeEffects(); suggestions.onSessionTree(ctx);

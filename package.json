@@ -56,6 +56,7 @@
     "packs/tea-guard/skills/tea-guard/scripts/go-mutation.py",
     "packs/tea-guard/skills/tea-guard/scripts/ts-mutation.cjs",
     "themes",
+    "CHANGELOG.md",
     "README.md",
     "LICENSE"
   ],

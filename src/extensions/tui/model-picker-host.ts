@@ -457,6 +457,7 @@ export async function openGroupedModelPicker(params: {
 }
 
 const MODEL_SLASH_CMD_RE = /^\/model(?:\s+([\s\S]*))?$/;
+const CHANGELOG_SLASH_CMD_RE = /^\/changelog(?:\s+([\s\S]*))?$/;
 
 export function parseModelSlashCommand(text: string): { matched: true; query?: string } | { matched: false } {
   const match = MODEL_SLASH_CMD_RE.exec(text.trim());
@@ -465,9 +466,17 @@ export function parseModelSlashCommand(text: string): { matched: true; query?: s
   return query ? { matched: true, query } : { matched: true };
 }
 
+export function parseChangelogSlashCommand(text: string): { matched: true; query?: string } | { matched: false } {
+  const match = CHANGELOG_SLASH_CMD_RE.exec(text.trim());
+  if (!match) return { matched: false };
+  const query = match[1]?.trim();
+  return query ? { matched: true, query } : { matched: true };
+}
+
 export function installModelCommandInterceptor(
   editor: { onSubmit?: (text: string) => void },
-  onModelCommand: (query?: string) => boolean,
+  onModelCommand?: (query?: string) => boolean,
+  onChangelogCommand?: (query?: string) => boolean,
 ): void {
   let upstream = editor.onSubmit;
   Object.defineProperty(editor, "onSubmit", {
@@ -476,8 +485,14 @@ export function installModelCommandInterceptor(
     get() {
       if (!upstream) return undefined;
       return (text: string) => {
-        const parsed = parseModelSlashCommand(text);
-        if (parsed.matched && onModelCommand(parsed.query)) return;
+        if (onModelCommand) {
+          const parsedModel = parseModelSlashCommand(text);
+          if (parsedModel.matched && onModelCommand(parsedModel.query)) return;
+        }
+        if (onChangelogCommand) {
+          const parsedChangelog = parseChangelogSlashCommand(text);
+          if (parsedChangelog.matched && onChangelogCommand(parsedChangelog.query)) return;
+        }
         upstream?.(text);
       };
     },

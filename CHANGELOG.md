@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to `@futuretea/tea` are documented in this file.
+
+## [Unreleased]
+
+- Align `tea-light` Markdown coloring and border contrast with `tea-dark`, and add `tea-ember-light` so `/ride` matches light terminals automatically.
+- Upgrade bundled Pi runtime to `1.12.0`, preserving clickable `file://` links, live `markdown.showLinkUrls`, MCP codemode pending namespaces, and clean `ModelRuntime` disposal.
+- Suppress upstream Pi startup changelogs and display Tea's own upgrade notes and `/changelog` viewer instead.
+
+## [0.21.1] - 2026-12-29
+
+- Add session-only `/ride` mode with a seven-row live activity track and Ember palette.
+- Add one-click full-reply copy button to the assistant reply action bar.
+- Show the `[↑ Top]` jump-to-top chip only when a reply exceeds viewport height.
+
+## [0.21.0] - 2026-12-28
+
+- Add long-reply jump-to-top chip, OSC 133 turn anchors, and fullscreen viewport scroll shortcuts (`Shift+Up`/`Shift+Down`/`Shift+Home`/`Shift+End`).
+- Auto-background earlier same-turn read-only subagent calls.
+- Keep `html_view` interactive frames responsive during scrolling and terminal resize.
+
+## [0.20.0] - 2026-12-28
+
+- Color settled assistant Markdown headings, emphasis, code, quotes, bullets, and tables while keeping streaming native.
+- Integrate external MCP credential provider plugins, device-code TUI auth flow, and `tea-mcp@0.6.1`.
+- Upgrade bundled `@futuretea/tea-memory` to `0.2.4`.
+
+## [0.19.0] - 2026-12-28
+
+- Integrate MCP Registry v0.1 discovery (`--from-registry`), same-origin Bearer auth, and `tea-mcp@0.5.0`.
+
+## [0.18.0] - 2026-12-28
+
+- Integrate bundled `@futuretea/tea-lens` code intelligence (8 languages: Go, TypeScript, JavaScript, Rust, Python, Java, C, C++) with zero-spawn Unix socket IPC, LSP discoverability hints, and impact analysis.
+- Add three-state prompt suggestion switch (`on`/`manual`/`off`) and first-principles prompt strategy.
+- Align workflow status spacing and add completion micro-effects.
+
+## [0.17.1] - 2026-12-27
+
+- Add `/refresh` command and enhanced `/reload` for live `AGENTS.md` and skills refresh.
+- Enable Power Mode and subtle composer effects inside the `/btw` drawer.
+- Prevent duplicate `/mcp` registration when launching bundled Pi.
+
+## [0.17.0] - 2026-12-27
+
+- Unify MCP configuration (`mcp.json`), `tea mcp` CLI, Pi `/mcp` panel, and read-only guardrails over `tea-mcp@0.4.1`.
+
+## [0.16.1] - 2026-12-26
+
+- Enable in-composer Power Mode effects by default with a 3-row fallback on short terminals and aligned mouse hit-testing.
+
+## [0.16.0] - 2026-12-26
+
+- Add in-composer Power Mode effects (particle sky, OKLCH ink glow, presets) and subtle typing/todo completion micro-effects.
+- Improve theme contrast with jade accents and keep key details visible across narrow panes.

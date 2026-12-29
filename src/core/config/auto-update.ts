@@ -24,6 +24,7 @@ export interface AutoUpdateStateRecord {
   latestVersion?: string;
   lastErrorAt?: number;
   lastError?: string;
+  lastChangelogVersion?: string;
 }
 
 export type UpdateCheckOutcome =
@@ -252,6 +253,7 @@ function parseAutoUpdateStateRecord(parsed: Record<string, unknown>): AutoUpdate
     ...(typeof parsed.latestVersion === "string" ? { latestVersion: parsed.latestVersion } : {}),
     ...(isValidEpochMs(parsed.lastErrorAt) ? { lastErrorAt: parsed.lastErrorAt } : {}),
     ...(typeof parsed.lastError === "string" ? { lastError: parsed.lastError } : {}),
+    ...(typeof parsed.lastChangelogVersion === "string" ? { lastChangelogVersion: parsed.lastChangelogVersion } : {}),
   };
 }
 
@@ -392,8 +394,12 @@ async function runCheckForTeaUpdate(options: {
 
   await withLockedAutoUpdateState(
     teaHome,
-    () => ({
-      next: { lastCheckedAt: now, latestVersion },
+    (cur) => ({
+      next: {
+        lastCheckedAt: now,
+        latestVersion,
+        ...(cur.lastChangelogVersion ? { lastChangelogVersion: cur.lastChangelogVersion } : {}),
+      },
       result: undefined,
     }),
     () => undefined,

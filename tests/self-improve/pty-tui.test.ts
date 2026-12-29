@@ -323,6 +323,58 @@ describe("pty-tui POSIX python3 + xterm/headless driver", () => {
     expect(shell!.cells?.map((cell) => cell.fg)).toEqual([ink("warning"), ink("warning")]);
   });
 
+  it("suppresses Pi startup changelog, shows Tea upgrade notes once, and opens Tea /changelog panel in the real TUI", () => {
+    const home = makeTempDir("tea-changelog-pty-");
+    const teaHome = join(home, ".tea");
+    mkdirSync(teaHome);
+    // Simulate upgrading from an older Tea + older Pi release
+    writeFileSync(join(teaHome, "settings.json"), JSON.stringify({ lastChangelogVersion: "0.1.0" }), "utf8");
+    writeFileSync(join(teaHome, "update-state.json"), JSON.stringify({ lastChangelogVersion: "0.20.0" }), "utf8");
+
+    const result = runPtySpec({
+      cmd: process.execPath,
+      cwd: home,
+      cols: 100,
+      rows: 40,
+      args: [DIST_TEA_CLI, "--offline", "--no-session", "--no-mcp", "--no-approve", "--use-theme", "tea-light"],
+      env: {
+        HOME: home, USERPROFILE: home, TEA_HOME: teaHome, PATH: process.env.PATH,
+        TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "en_US.UTF-8", TEA_NO_AUTO_UPDATE: "1", PI_SKIP_VERSION_CHECK: "1",
+      },
+      steps: [
+        { op: "wait", match: "What's New in Tea", timeoutMs: 8000 },
+        { op: "capture", label: "startup" },
+        { op: "input", data: "\x1b[200~/changelog\x1b[201~" },
+        { op: "wait", match: "> /changelog" },
+        { op: "input", data: "\r" },
+        { op: "wait", match: "Tea Changelog" },
+        { op: "capture", label: "panel" },
+        { op: "input", data: "\x1b" },
+        { op: "wait", notMatch: "Tea Changelog" },
+        { op: "input", data: "\x04" },
+        { op: "waitExit", timeoutMs: 4000 },
+      ],
+    }, 25_000);
+
+    expect(result.oracleProblems).toEqual([]);
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).toBe(0);
+
+    const currentVersion = (JSON.parse(readFileSync(resolve("package.json"), "utf8")) as { version: string }).version;
+
+    const startupText = result.frames.find((f) => f.label === "startup")?.lines.join("\n") ?? "";
+    expect(startupText).toContain(`What's New in Tea (v0.20.0 → v${currentVersion})`);
+    expect(startupText).not.toContain("Updated to v1.");
+    expect(startupText).not.toMatch(/^\s*What's New\s*$/m);
+
+    const panelText = result.frames.find((f) => f.label === "panel")?.lines.join("\n") ?? "";
+    expect(panelText).toContain("Tea Changelog");
+    expect(panelText).toMatch(/v\d+\.\d+\.\d+/);
+
+    expect(JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")).lastChangelogVersion).toBe("999999.0.0");
+    expect(JSON.parse(readFileSync(join(teaHome, "update-state.json"), "utf8")).lastChangelogVersion).toBe(currentVersion);
+  });
+
   it("runs offline S-TUI-01 against real built tea CLI under blank HOME with zero credentials", () => {
     if (!existsSync(DIST_TEA_CLI)) return;
     const outDir = makeTempDir("tea-tui-offline-out-");

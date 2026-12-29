@@ -44,6 +44,7 @@ const SLASH_COMMAND_SYNTAX: Readonly<Record<string, string>> = {
   refresh: "/refresh [status|help]",
   reload: "/reload",
   compact: "/compact [instructions]",
+  changelog: "/changelog [version]",
   ride: "/ride [on|off|status]",
   effects: "/effects [on|off|subtle|power [jade|fireworks|flames|magic]|status]",
 };

@@ -8,6 +8,7 @@ const GUARD_TARBALL_FILES = TEA_GUARD_PACK_FILES.map((path) => `packs/tea-guard/
 
 const REQUIRED_TARBALL_FILES = [
   "dist/cli/main.js",
+  "CHANGELOG.md",
   "README.md",
   "LICENSE",
   "packs/tea-config/skills/tea-config/SKILL.md",
@@ -32,6 +33,7 @@ const REQUIRED_TARBALL_FILES = [
 
 const ALLOWED_TARBALL_PATTERNS = [
   /^package\.json$/,
+  /^CHANGELOG\.md$/,
   /^README\.md$/,
   /^LICENSE$/,
   /^dist\/.+/,

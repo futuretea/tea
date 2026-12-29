@@ -8,6 +8,13 @@ import { syncThinkingSetting } from "./display-config.js";
 
 const NON_EXECUTABLE_PI_KEY_SET = new Set<string>(NON_EXECUTABLE_PI_KEYS);
 
+/**
+ * Sentinel semver written to `<TEA_HOME>/settings.json` so upstream Pi's built-in
+ * startup changelog (`getNewEntries` semver comparison) never displays under Tea.
+ * Tea renders its own changelog instead.
+ */
+export const SUPPRESSED_PI_CHANGELOG_VERSION = "999999.0.0";
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -31,6 +38,10 @@ function applyPiSettingsMutation(
   }
 
   if (syncDefaultTeaTheme(current, Object.hasOwn(effective.piSettings, "theme"))) syncedKeys.push("theme");
+  if (current.lastChangelogVersion !== SUPPRESSED_PI_CHANGELOG_VERSION) {
+    current.lastChangelogVersion = SUPPRESSED_PI_CHANGELOG_VERSION;
+    syncedKeys.push("lastChangelogVersion");
+  }
   syncThinkingSetting(current, explicitThinkingHide, syncedKeys);
   if (current.defaultTools === undefined && !Object.hasOwn(effective.piSettings, "defaultTools")) {
     current.defaultTools = ["+codemode"];
