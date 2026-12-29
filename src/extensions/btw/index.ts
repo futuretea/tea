@@ -121,14 +121,17 @@ function createSideSessionPromise(
     }
     ctrl.session = created;
     if (ctrl.pendingSession?.gen === gen) ctrl.pendingSession = null;
+    if (ctrl.mounted) ctrl.overlay?.setMode(ctrl.activeMode);
+    syncMinimizedDockWidget(ctrl);
     return created;
   }, (err) => {
     if (ctrl.pendingSession?.gen === gen) ctrl.pendingSession = null;
+    if (ctrl.sessionGen !== gen) throw new BtwSessionSupersededError();
     throw err;
   });
 }
 
-async function ensureSideSession(
+function ensureSideSession(
   ctrl: BtwController,
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -137,7 +140,7 @@ async function ensureSideSession(
   forceFresh: boolean,
 ): Promise<BtwSideSession> {
   ctrl.activeCtx = ctx;
-  if (!forceFresh && ctrl.session && ctrl.session.mode === mode) return ctrl.session;
+  if (!forceFresh && ctrl.session && ctrl.session.mode === mode) return Promise.resolve(ctrl.session);
   if (!forceFresh && ctrl.pendingSession && ctrl.pendingSession.mode === mode) return ctrl.pendingSession.promise;
 
   const replacing = forceFresh || ctrl.session !== null || ctrl.pendingSession !== null;
@@ -150,6 +153,7 @@ async function ensureSideSession(
   ctrl.session = null;
   ctrl.activeMode = mode;
   ctrl.overlay?.setMode(mode);
+  if (forceFresh) ctrl.overlay?.clearDraft();
   if (replacing) ctrl.overlay?.clearTranscript();
 
   const promise = createSideSessionPromise(ctrl, pi, ctx, env, mode, gen);
@@ -168,20 +172,95 @@ function submitQuestionInBackground(
 ): void {
   ctrl.suggestions.cancelAndClear();
   const pending = ensureSideSession(ctrl, pi, ctx, env, mode, forceFresh);
+  const gen = ctrl.sessionGen;
   ctrl.pendingQuestion = pending;
+  let startedAsk = false;
   void pending.then((side) => {
     if (ctrl.pendingQuestion !== pending) return;
     ctrl.pendingQuestion = null;
+    startedAsk = true;
     return side.ask(question);
   }).catch((err) => {
-    if (ctrl.pendingQuestion === pending) ctrl.pendingQuestion = null;
-    if (err instanceof BtwSessionSupersededError) return;
+    const ownedPending = ctrl.pendingQuestion === pending;
+    if (ownedPending) ctrl.pendingQuestion = null;
+    if (!ownedPending && !startedAsk) return;
+    if (err instanceof BtwSessionSupersededError || ctrl.sessionGen !== gen) return;
     const msg = formatBtwErrorMessage(err);
     if (ctrl.overlay) ctrl.overlay.pushStreamEvent({ kind: "error", text: msg });
-    else ctx.ui.notify(msg, "error");
+    else (ctrl.activeCtx ?? ctx).ui.notify(msg, "error");
   }).finally(() => {
     syncMinimizedDockWidget(ctrl);
   });
+}
+
+function startFreshSideSessionInBackground(
+  ctrl: BtwController,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  mode: BtwThreadMode,
+  notifyOnSuccess: boolean,
+): void {
+  const pending = ensureSideSession(ctrl, pi, ctx, env, mode, true);
+  const gen = ctrl.sessionGen;
+  void pending.then(() => {
+    if (!notifyOnSuccess || ctrl.sessionGen !== gen) return;
+    (ctrl.activeCtx ?? ctx).ui.notify("Started a new BTW session.", "info");
+  }, (err) => {
+    if (err instanceof BtwSessionSupersededError || ctrl.sessionGen !== gen) return;
+    if (ctrl.pendingQuestion === pending) return;
+    const msg = formatBtwErrorMessage(err);
+    if (ctrl.overlay) ctrl.overlay.pushStreamEvent({ kind: "error", text: msg });
+    else (ctrl.activeCtx ?? ctx).ui.notify(msg, "error");
+  }).finally(() => {
+    syncMinimizedDockWidget(ctrl);
+  });
+}
+
+function resetBtwInTui(
+  ctrl: BtwController,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  mode: BtwThreadMode,
+  question: string,
+): void {
+  if (ctx.signal?.aborted) return;
+  if (question) {
+    submitQuestionInBackground(ctrl, pi, ctx, env, mode, question, true);
+  } else {
+    startFreshSideSessionInBackground(ctrl, pi, ctx, env, mode, true);
+  }
+  ensureDrawerOpen(ctrl, pi, ctx, mode);
+}
+
+async function handleBtwResetCommand(
+  ctrl: BtwController,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  rawArgs: string,
+): Promise<void> {
+  const mode = ctrl.activeMode;
+  const question = rawArgs.trim();
+  if (!isInteractiveTuiMode(ctx)) {
+    if (!question) {
+      ctrl.sessionGen += 1;
+      ctrl.pendingSession = null;
+      ctrl.pendingQuestion = null;
+      ctrl.suggestions.cancelAndClear();
+      ctrl.session?.dispose();
+      ctrl.session = null;
+      ctrl.activeMode = mode;
+      ctx.ui.notify("Started a new BTW session.", "info");
+      return;
+    }
+    const side = await ensureSideSession(ctrl, pi, ctx, env, mode, true);
+    const answer = await side.ask(question);
+    ctx.ui.notify(answer || "(no answer)", "info");
+    return;
+  }
+  resetBtwInTui(ctrl, pi, ctx, env, mode, question);
 }
 
 function needsSessionModeReset(ctrl: BtwController, mode: BtwThreadMode, forceFresh: boolean): boolean {
@@ -210,19 +289,17 @@ async function handleBtwAskStyleCommand(
     ctx.ui.notify(answer || "(no answer)", "info");
     return;
   }
+  if (ctx.signal?.aborted) return;
   if (!forceFresh && isBtwBusy(ctrl) && (question || mode !== ctrl.activeMode)) {
     ctx.ui.notify("BTW is busy. Wait for the current turn to finish or press Esc in BTW, then retry.", "warning");
     return;
   }
-  ensureDrawerOpen(ctrl, pi, ctx, mode);
   if (question) {
     submitQuestionInBackground(ctrl, pi, ctx, env, mode, question, forceFresh);
   } else if (needsSessionModeReset(ctrl, mode, forceFresh)) {
-    void ensureSideSession(ctrl, pi, ctx, env, mode, forceFresh).catch((err) => {
-      if (err instanceof BtwSessionSupersededError) return;
-      ctx.ui.notify(formatBtwErrorMessage(err), "error");
-    });
+    startFreshSideSessionInBackground(ctrl, pi, ctx, env, mode, false);
   }
+  ensureDrawerOpen(ctrl, pi, ctx, mode);
 }
 
 async function handleBtwHandoff(ctrl: BtwController, pi: ExtensionAPI, ctx: ExtensionContext, summarize: boolean): Promise<void> {
@@ -267,7 +344,8 @@ async function dispatchBtwCommand(
 ): Promise<void> {
   const parsed = parseBtwCommandArgs(rawArgs);
   if (parsed.kind === "help") { ctx.ui.notify(BTW_USAGE, "info"); return; }
-  if (parsed.kind === "clear") { disposeAll(ctrl); ctx.ui.notify("Cleared BTW side conversation.", "info"); return; }
+  if (parsed.kind === "exit") { disposeAll(ctrl); ctx.ui.notify("Closed BTW side session.", "info"); return; }
+  if (parsed.kind === "reset") { await handleBtwResetCommand(ctrl, pi, ctx, env, parsed.rest); return; }
   if (parsed.kind === "handoff") { await handleBtwHandoff(ctrl, pi, ctx, parsed.summarize); return; }
   await handleBtwAskStyleCommand(ctrl, pi, ctx, env, parsed.mode, parsed.rest, parsed.fresh);
 }
@@ -371,6 +449,7 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
     pendingSession: null,
     pendingQuestion: null,
     sessionGen: 0,
+    drawerMountGen: 0,
     overlay: null,
     mounted: false,
     closeDone: null,
@@ -386,6 +465,7 @@ export function registerBtwExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
     mainActivity: new BtwMainActivityTracker(),
     actions: {
       onSubmitQuestion: (liveCtx, mode, text) => submitQuestionInBackground(ctrl, pi, liveCtx, env, mode, text, false),
+      onResetSession: (liveCtx, question) => resetBtwInTui(ctrl, pi, liveCtx, env, ctrl.activeMode, question),
       onHandoff: (liveCtx, summarize) => handleBtwHandoff(ctrl, pi, liveCtx, summarize),
     },
   };

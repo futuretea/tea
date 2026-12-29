@@ -2661,7 +2661,7 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
     expect(registration?.messageTypes?.has("assistant-thinking")).toBe(true);
   });
 
-  it.each(["ask", "new", "tangent"])("keeps /btw %s mounted inline across height toggles and clear resets", async (sub) => {
+  it.each(["ask", "new", "tangent"])("keeps /btw %s mounted inline across height toggles, clear resets, and exit closes", async (sub) => {
     const harness = createMockExtensionHarness({ TEA_HOME: makeTempDir("tea-sc-overlay-") });
     const ctx = harness.makeCtx(makeTempDir("tea-sc-repo-"), { hasUI: true });
     const views: TeaBtwOverlay[] = [];
@@ -2689,12 +2689,15 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
       view.handleInput("\x1b/");
       expect.soft(visible).toBe(false);
       await harness.runCommand("btw", "clear", ctx);
+      expect(visible).toBe(true);
+      expect(views.at(-1)?.render(76).join("\n")).not.toContain("draft");
+      await harness.runCommand("btw", "exit", ctx);
       expect(visible).toBe(false);
       await harness.runCommand("btw", "ask", ctx);
       expect(visible).toBe(true);
       expect(views.at(-1)?.render(76).join("\n")).not.toContain("draft");
     } finally {
-      await harness.runCommand("btw", "clear", ctx);
+      await harness.runCommand("btw", "exit", ctx);
     }
   });
 
@@ -2727,7 +2730,7 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
       expect(header()).toContain("two · high");
     } finally {
       create.mockRestore();
-      await harness.runCommand("btw", "clear", ctx);
+      await harness.runCommand("btw", "exit", ctx);
     }
   });
 
@@ -2924,9 +2927,11 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
     await harness.emit("agent_end", { type: "agent_end" }, harness.makeCtx(repo));
     expect(invalidated).toBe(0);
 
-    // /btw clear notifies cleanly
+    // /btw clear and /btw exit notify cleanly
     await harness.runCommand("btw", "clear", harness.makeCtx(repo));
-    expect(harness.notifications.at(-1)?.message).toContain("Cleared BTW");
+    expect(harness.notifications.at(-1)?.message).toContain("Started a new BTW session");
+    await harness.runCommand("btw", "exit", harness.makeCtx(repo));
+    expect(harness.notifications.at(-1)?.message).toContain("Closed BTW side session");
   });
 
   it("auto-resumes blocked pre_commit commits on /gate bypass or passing /gate run and preserves exact-command confirm auth safely", async () => {

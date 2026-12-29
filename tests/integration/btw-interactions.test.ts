@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 import * as btw from "../../src/core/btw/side-session.js";
+import { resolveSlashCommandSyntaxHint } from "../../src/core/tui/terminal-ux.js";
+import { BTW_USAGE } from "../../src/extensions/btw/commands.js";
 import { registerBtwExtension } from "../../src/extensions/btw/index.js";
 import { extractInsertableText } from "../../src/extensions/btw/overlay-format.js";
 import { type BtwOverlayTheme, TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
@@ -74,7 +76,10 @@ function setupUi(dir: string, extra?: {
   getSessionId?: () => string;
 }) {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
-  const commands = new Map<string, { handler(args: string, ctx: ExtensionContext): Promise<void> }>();
+  const commands = new Map<string, {
+    handler(args: string, ctx: ExtensionContext): Promise<void>;
+    getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string; description?: string }> | null;
+  }>();
   const shortcuts = new Map<string, { handler(ctx: ExtensionContext): void }>();
   const send = vi.fn();
   const notify = vi.fn();
@@ -143,6 +148,7 @@ function setupUi(dir: string, extra?: {
     },
     customCalls: () => customCalls,
     command: (name: string, question = "") => commands.get(name)!.handler(question, ctx),
+    completions: (name: string, prefix = "") => commands.get(name)?.getArgumentCompletions?.(prefix) ?? null,
     input: (key: string) => view.handleInput(key),
     screen: () => stripAnsi(view.render(76).join("\n")),
     lines: () => view.render(76).map(stripAnsi),
@@ -239,10 +245,20 @@ it("reopens completed exchanges without replaying turns or reviving a cleared th
   await ui.command("btw", "new second question");
   await vi.waitFor(() => expect(ui.screen()).toContain("new reply"));
   expect(ui.screen()).not.toContain("old reply");
-  // In-drawer /clear command clears without sending a prompt to the model
+  // In-drawer /clear starts a fresh BTW session while keeping the drawer open (without sending to the model)
+  const prevSide = ui.side();
   ui.input("/clear");
   ui.input("\r");
+  expect(ui.visible()).toBe(true);
+  expect(ui.screen()).toContain("Enter sends a side question");
+  expect(ui.screen()).not.toContain("new reply");
+  await vi.waitFor(() => expect(ui.side()).not.toBe(prevSide));
+  expect(ui.stream).toHaveBeenCalledTimes(2);
+  // In-drawer /exit closes the drawer and disposes the session
+  ui.input("/exit");
+  ui.input("\r");
   expect(ui.visible()).toBe(false);
+  expect(ui.dockBar()).toBeUndefined();
   await ui.command("btw");
   expect(ui.screen()).toContain("Enter sends a side question");
   expect(ui.screen()).not.toContain("new reply");
@@ -1099,7 +1115,10 @@ it("forwards parent sessionId with receiver-bound getSessionId() for seeded /btw
   }
 
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
-  const commands = new Map<string, { handler(args: string, ctx: ExtensionContext): Promise<void> }>();
+  const commands = new Map<string, {
+    handler(args: string, ctx: ExtensionContext): Promise<void>;
+    getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string; description?: string }> | null;
+  }>();
   const pi = {
     on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
       const list = handlers.get(event) ?? [];
@@ -1136,4 +1155,258 @@ it("forwards parent sessionId with receiver-bound getSessionId() for seeded /btw
     cacheRetention: "short",
   });
   createdSide?.dispose();
+});
+
+it("treats /clear and /new as fresh BTW session aliases preserving mode and closes only on /exit", async () => {
+  const ui = await setup(
+    { text: "ro reply 1" },
+    { text: "ro reply 2" },
+    { text: "ro reply 3" },
+    { text: "exit question reply" },
+  );
+
+  // Start in read-only mode (/btw ask)
+  await ui.command("btw", "ask first readonly question");
+  await vi.waitFor(() => expect(ui.screen()).toContain("ro reply 1"));
+  const side1 = ui.side();
+  expect(side1.mode).toBe("readonly");
+  expect(ui.screen()).toContain("BTW · read-only");
+
+  // In-drawer /clear starts a new readonly session and keeps the drawer open
+  ui.notify.mockClear();
+  ui.input("/clear");
+  ui.input("\r");
+  expect(ui.visible()).toBe(true);
+  expect(ui.screen()).toContain("BTW · read-only");
+  expect(ui.screen()).toContain("Here: /clear (/new) · /exit");
+  expect(ui.screen()).not.toContain("ro reply 1");
+  await vi.waitFor(() => expect(ui.side()).not.toBe(side1));
+  const side2 = ui.side();
+  expect(side2.mode).toBe("readonly");
+  await vi.waitFor(() => expect(ui.notify).toHaveBeenCalledWith("Started a new BTW session.", "info"));
+  expect(ui.stream).toHaveBeenCalledTimes(1);
+
+  // In-drawer /new <question> is an alias for /clear and asks in a fresh session preserving mode
+  ui.input("\x1b[200~/new follow up check\x1b[201~");
+  ui.input("\r");
+  await vi.waitFor(() => expect(ui.screen()).toContain("ro reply 2"));
+  const side3 = ui.side();
+  expect(side3).not.toBe(side2);
+  expect(side3.mode).toBe("readonly");
+  expect(side3.getExchanges()).toEqual([{ user: "follow up check", assistant: "ro reply 2" }]);
+  expect(ui.stream).toHaveBeenCalledTimes(2);
+
+  // In-drawer /clear <question> also starts a fresh session preserving mode
+  ui.input("\x1b[200~/clear check again\x1b[201~");
+  ui.input("\r");
+  await vi.waitFor(() => expect(ui.screen()).toContain("ro reply 3"));
+  const side3b = ui.side();
+  expect(side3b).not.toBe(side3);
+  expect(side3b.mode).toBe("readonly");
+  expect(side3b.getExchanges()).toEqual([{ user: "check again", assistant: "ro reply 3" }]);
+  expect(ui.stream).toHaveBeenCalledTimes(3);
+
+  // Bare in-drawer /new resets to a fresh session without closing the drawer
+  ui.notify.mockClear();
+  ui.input("/new");
+  ui.input("\r");
+  expect(ui.visible()).toBe(true);
+  expect(ui.screen()).toContain("BTW · read-only");
+  expect(ui.screen()).not.toContain("ro reply 3");
+  await vi.waitFor(() => expect(ui.side()).not.toBe(side3b));
+  const side4 = ui.side();
+  expect(side4.mode).toBe("readonly");
+  expect(side4.getExchanges()).toEqual([]);
+  await vi.waitFor(() => expect(ui.notify).toHaveBeenCalledWith("Started a new BTW session.", "info"));
+
+  // Minimize with a draft -> dock bar advertises /btw exit; main /btw clear reopens fresh and drops old draft
+  ui.input("stale draft");
+  ui.input("\x1c");
+  expect(ui.visible()).toBe(false);
+  expect(ui.dockBar()?.text).toContain("/btw exit");
+  await ui.command("btw", "clear");
+  expect(ui.visible()).toBe(true);
+  expect(ui.screen()).toContain("BTW · read-only");
+  expect(ui.screen()).not.toContain("stale draft");
+  await vi.waitFor(() => expect(ui.side()).not.toBe(side4));
+  const side5 = ui.side();
+  expect(side5.mode).toBe("readonly");
+
+  // In-drawer /exit closes drawer, removes dock, disposes session, and resets mode back to default contextual
+  ui.notify.mockClear();
+  ui.input("/exit");
+  ui.input("\r");
+  expect(ui.visible()).toBe(false);
+  expect(ui.dockBar()).toBeUndefined();
+  expect(ui.notify).toHaveBeenCalledWith("Closed BTW side session.", "info");
+
+  // Reopening via toggle starts in default contextual mode
+  ui.toggle();
+  expect(ui.visible()).toBe(true);
+  expect(ui.screen()).not.toContain("BTW · read-only");
+  ui.input("\x1c");
+  expect(ui.dockBar()).toBeDefined();
+
+  // Main-session /btw exit closes minimized dock cleanly
+  ui.notify.mockClear();
+  await ui.command("btw", "exit");
+  expect(ui.visible()).toBe(false);
+  expect(ui.dockBar()).toBeUndefined();
+  expect(ui.notify).toHaveBeenCalledWith("Closed BTW side session.", "info");
+
+  // Natural-language "/btw exit <words>" still submits as a question instead of closing
+  await ui.command("btw", "exit code of bash?");
+  await vi.waitFor(() => expect(ui.screen()).toContain("exit question reply"));
+  expect(ui.visible()).toBe(true);
+
+  // Non-TUI /btw clear, /btw new, and /btw exit reset/close cleanly without requiring an inline question
+  const printDir = mkdtempSync(join(tmpdir(), "tea-btw-print-cmd-"));
+  cleanup.push(() => rmSync(printDir, { recursive: true, force: true }));
+  const printUi = setupUi(printDir, { mode: "print" });
+  await printUi.command("btw", "clear");
+  expect(printUi.notify).toHaveBeenLastCalledWith("Started a new BTW session.", "info");
+  await printUi.command("btw", "new");
+  expect(printUi.notify).toHaveBeenLastCalledWith("Started a new BTW session.", "info");
+  await printUi.command("btw", "exit");
+  expect(printUi.notify).toHaveBeenLastCalledWith("Closed BTW side session.", "info");
+});
+
+it("keeps /btw completions, usage, syntax hint, tangent mode, and prefixed drawer commands aligned", async () => {
+  const metaDir = mkdtempSync(join(tmpdir(), "tea-btw-meta-"));
+  cleanup.push(() => rmSync(metaDir, { recursive: true, force: true }));
+  const metaUi = setupUi(metaDir);
+  const allSubs = (metaUi.completions("btw", "") ?? []).map((item) => item.value);
+  expect(allSubs).toEqual(expect.arrayContaining(["ask", "clear", "new", "tangent", "inject", "summarize", "exit", "help"]));
+  expect(BTW_USAGE).toContain("clear [question]");
+  expect(BTW_USAGE).toContain("new [question]");
+  expect(BTW_USAGE).toContain("exit");
+  expect(resolveSlashCommandSyntaxHint("/btw ")).toBe("/btw [question|ask|clear|new|tangent|inject|summarize|exit]");
+
+  // Tangent mode preserved across prefixed in-drawer /btw clear and /btw new; closed by /btw exit
+  const tangentUi = await setup({ text: "tangent 1" }, { text: "tangent 2" });
+  await tangentUi.command("btw", "tangent explore idea");
+  await vi.waitFor(() => expect(tangentUi.screen()).toContain("tangent 1"));
+  const tSide1 = tangentUi.side();
+  expect(tSide1.mode).toBe("tangent");
+  tangentUi.input("\x1b[200~/btw clear\x1b[201~");
+  tangentUi.input("\r");
+  expect(tangentUi.visible()).toBe(true);
+  expect(tangentUi.screen()).toContain("BTW · tangent");
+  await vi.waitFor(() => expect(tangentUi.side()).not.toBe(tSide1));
+  expect(tangentUi.side().mode).toBe("tangent");
+  tangentUi.input("\x1b[200~/btw new next idea\x1b[201~");
+  tangentUi.input("\r");
+  await vi.waitFor(() => expect(tangentUi.screen()).toContain("tangent 2"));
+  expect(tangentUi.side().mode).toBe("tangent");
+  tangentUi.input("\x1b[200~/btw exit\x1b[201~");
+  tangentUi.input("\r");
+  expect(tangentUi.visible()).toBe(false);
+  expect(tangentUi.dockBar()).toBeUndefined();
+});
+
+it("interrupts busy BTW turns cleanly on /btw clear, /btw new, and /btw exit", async () => {
+  const gate1 = Promise.withResolvers<void>();
+  const gate2 = Promise.withResolvers<void>();
+  const busyUi = await setup(
+    { text: "slow 1", wait: gate1.promise },
+    { text: "fresh after clear" },
+    { text: "slow 2", wait: gate2.promise },
+  );
+  try {
+    await busyUi.command("btw", "slow first");
+    await vi.waitFor(() => expect(busyUi.stream).toHaveBeenCalledTimes(1));
+    busyUi.input("\x1c");
+    expect(busyUi.dockBar()?.text).toContain("working...");
+    await busyUi.command("btw", "clear fresh after clear q");
+    await vi.waitFor(() => expect(busyUi.screen()).toContain("fresh after clear"));
+    expect(busyUi.screen()).not.toContain("slow 1");
+
+    await busyUi.command("btw", "new slow second");
+    await vi.waitFor(() => expect(busyUi.stream).toHaveBeenCalledTimes(3));
+    busyUi.input("\x1c");
+    await busyUi.command("btw", "exit");
+    expect(busyUi.visible()).toBe(false);
+    expect(busyUi.dockBar()).toBeUndefined();
+  } finally {
+    gate1.resolve();
+    gate2.resolve();
+  }
+});
+
+it("preserves non-TUI mode across /btw clear and isolates superseded or shared init rejections", async () => {
+  // 1. Non-TUI preserves readonly mode across /btw ask -> /btw clear -> /btw new <q2>, and resets on /btw exit
+  const printModes: btw.BtwThreadMode[] = [];
+  vi.spyOn(btw, "createBtwSideSession").mockImplementation(async (options) => {
+    printModes.push(options.mode);
+    return {
+      mode: options.mode,
+      modelId: "gpt-5",
+      thinkingLevel: "off",
+      async ask(q: string) { return `${options.mode}:${q}`; },
+      async abort() {},
+      async summarize() { return ""; },
+      getExchanges: () => [],
+      getActiveToolNames: () => [],
+      isBusy: () => false,
+      dispose() {},
+    };
+  });
+  const printDir = mkdtempSync(join(tmpdir(), "tea-btw-print-mode-"));
+  cleanup.push(() => rmSync(printDir, { recursive: true, force: true }));
+  const printUi = setupUi(printDir, { mode: "print" });
+  await printUi.command("btw", "ask q1");
+  await printUi.command("btw", "clear");
+  await printUi.command("btw", "new q2");
+  await printUi.command("btw", "exit");
+  await printUi.command("btw", "new q3");
+  expect(printModes).toEqual(["readonly", "readonly", "contextual"]);
+
+  // 2. Superseded async init rejection never leaks stale errors into new overlay or stale ctx;
+  //    shared pending-session rejection emits only a single error block.
+  const firstFail = Promise.withResolvers<btw.BtwSideSession>();
+  const secondOk = Promise.withResolvers<btw.BtwSideSession>();
+  const thirdFail = Promise.withResolvers<btw.BtwSideSession>();
+  const fourthFail = Promise.withResolvers<btw.BtwSideSession>();
+  const initQueue = [firstFail.promise, secondOk.promise, thirdFail.promise, fourthFail.promise];
+  vi.restoreAllMocks();
+  vi.spyOn(btw, "createBtwSideSession").mockImplementation(() => initQueue.shift()!);
+
+  const raceDir = mkdtempSync(join(tmpdir(), "tea-btw-race-"));
+  cleanup.push(() => rmSync(raceDir, { recursive: true, force: true }));
+  const raceUi = setupUi(raceDir);
+  // 2a: /btw clear superseded by /btw new -> first rejection must NOT appear in new overlay
+  await raceUi.command("btw", "clear");
+  await raceUi.command("btw", "new");
+  firstFail.reject(new Error("stale init failure"));
+  secondOk.resolve({
+    mode: "contextual",
+    modelId: "gpt-5",
+    thinkingLevel: "off",
+    async ask() { return "ok"; },
+    async abort() {},
+    async summarize() { return ""; },
+    getExchanges: () => [],
+    getActiveToolNames: () => [],
+    isBusy: () => false,
+    dispose() {},
+  });
+  await vi.waitFor(() => expect(raceUi.notify).toHaveBeenCalledWith("Started a new BTW session.", "info"));
+  expect(raceUi.screen()).not.toContain("stale init failure");
+
+  // 2b: /btw clear superseded by /btw exit -> rejection must NOT notify on stale ctx
+  raceUi.notify.mockClear();
+  await raceUi.command("btw", "clear");
+  await raceUi.command("btw", "exit");
+  thirdFail.reject(new Error("post-exit failure"));
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(raceUi.notify).not.toHaveBeenCalledWith(expect.stringContaining("post-exit failure"), "error");
+
+  // 2c: submitting a question while bare /clear init is in-flight reports a single error block on rejection
+  await raceUi.command("btw", "clear");
+  raceUi.input("hello");
+  raceUi.input("\r");
+  fourthFail.reject(new Error("shared init failure"));
+  await vi.waitFor(() => expect(raceUi.screen()).toContain("shared init failure"));
+  expect(raceUi.screen().match(/shared init failure/g)).toHaveLength(1);
 });

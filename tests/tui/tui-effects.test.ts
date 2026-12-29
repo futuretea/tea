@@ -1747,16 +1747,16 @@ describe("BTW drawer composer effects (Power Mode, subtle mode, short-terminal f
     vi.advanceTimersByTime(200);
     expect(tui.renderCount).toBe(rendersAfterMinimize);
 
-    // Reopen and submit /clear -> disposes submit burst timer cleanly with zero subsequent renders
+    // Reopen and submit /exit -> disposes submit burst timer cleanly with zero subsequent renders
     shortcuts.get("ctrl+\\")!.handler(ctx);
     expect(mountedOverlay).not.toBeNull();
     mountedOverlay!.handleInput("\x15");
-    for (const ch of "/clear") mountedOverlay!.handleInput(ch);
+    for (const ch of "/exit") mountedOverlay!.handleInput(ch);
     mountedOverlay!.handleInput("\r");
     expect(mountedOverlay).toBeNull();
-    const rendersAfterClear = tui.renderCount;
+    const rendersAfterExit = tui.renderCount;
     vi.advanceTimersByTime(500);
-    expect(tui.renderCount).toBe(rendersAfterClear);
+    expect(tui.renderCount).toBe(rendersAfterExit);
 
     // session_tree disposes active drawer & timers cleanly
     shortcuts.get("ctrl+\\")!.handler(ctx);

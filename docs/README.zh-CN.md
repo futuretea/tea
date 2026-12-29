@@ -194,7 +194,7 @@ tea trust revoke [path]
 ### 6. 终端交互工作流
 
 - **计划模式（`/plan`）**：只读调研仓库并在 `<TEA_HOME>/plans/` 下起草私有方案；批准前严格阻止项目写入、可写子代理、后台写入、`/btw` 写入与 `/rewind` 文件回退。方案提交后弹出内联审阅面板，支持批准执行（`y`/`Enter`）、退回修改（`r`）或导出到仓库（`e`）。
-- **受保护侧边对话（`/btw`，按 `Ctrl+\` 开关）**：底部停靠式分屏控制台，将主对话流向上推移而非遮挡最新输出。推荐使用 `/btw ask`（默认带主会话上下文且严格只读），也可用 `/btw [question]` / `new` / `tangent` 在 Tea 护栏保护下发起完整或无上下文侧边对话，并通过 `/inject` 或 `/summarize` 把结论回传主会话。
+- **受保护侧边对话（`/btw`，按 `Ctrl+\` 开关）**：底部停靠式分屏控制台，将主对话流向上推移而非遮挡最新输出。推荐使用 `/btw ask`（默认带主会话上下文且严格只读），也可用 `/btw [question]` / `tangent` 在 Tea 护栏保护下发起完整或无上下文侧边对话；在窗口内用 `/clear`（别名 `/new`）新建 BTW 会话、`/exit` 关闭会话，并通过 `/inject` 或 `/summarize` 把结论回传主会话。
 - **工作区与对话回退（`/rewind` 或空输入框双击 `Esc`）**：通过 `<TEA_HOME>/rewind/` 下的独立裸影子 Git 仓库记录每轮前快照，绝不改动仓库自身的 `.git/index`、`HEAD`、分支或 stash。支持同时回退代码与对话、仅回退对话、仅回退代码或从检查点摘要继续（自动排除 `.gitignore`、`protectedPaths`、submodule 与 `.tea-workflow/runs/**`；在 `/readonly` 或 `/plan` 规划/审阅期间禁止恢复文件）。
 - **受管后台进程（`/tasks` / `/bg` 与 `background_task`）**：启动独立进程组（`sh-N`），提供实时脱敏日志追踪、可选 `wakeOnExit: true` 退出回调通知、护栏检查、无条件 `git commit` 拦截，并在退出 Tea 时自动清理进程组。
 - **工作流、任务图与上下文工具**：
@@ -309,7 +309,7 @@ tea trust revoke [path]
 | `/workflow`（`/wf`）`[list\|show\|new\|save\|run\|status\|answer\|amend\|stop\|resume\|attach\|detach]` | 内联 TWL 工作流控制台、编写与受控执行 |
 | `/todo [show \| clear \| export [name] [--scope project\|user] [--overwrite]]` | 查看、清空分支局部任务 DAG，或导出为 `.twl` 工作流 |
 | `/tasks`（`/bg`）`[run <cmd>\|list\|logs <id>\|stop <id\|all>\|clear]` | 查看实时日志并管理受管后台进程（`sh-N`） |
-| `/btw [question \| ask \| new \| tangent \| inject \| summarize \| clear]` | 底部停靠式受保护侧边对话（`Ctrl+\` 开关；抽屉内可直接使用 `/inject`、`/summarize`、`/clear`） |
+| `/btw [question \| ask \| clear \| new \| tangent \| inject \| summarize \| exit]` | 底部停靠式受保护侧边对话（`Ctrl+\` 开关；抽屉内可直接使用 `/clear`、`/new`、`/exit`、`/inject`、`/summarize`） |
 | `/rewind` | 通过影子 Git 检查点回退对话和/或工作区文件（空输入框双击 `Esc` 同样可触发） |
 
 #### 护栏与质量门禁

@@ -12,6 +12,7 @@ import { renderMinimizedBtwDockLines } from "./overlay-format.js";
 import type { BtwSuggestionController } from "./suggestion.js";
 
 const BTW_DOCK_WIDGET_KEY = "tea-btw-dock";
+const DRAWER_RESET_COMMAND_RE = /^\/(?:btw\s+)?(?:clear|new)(?:\s+([\s\S]*))?$/i;
 
 export function formatBtwErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
@@ -26,6 +27,7 @@ export interface PendingSessionEntry {
 
 export interface BtwDrawerActions {
   readonly onSubmitQuestion: (ctx: ExtensionContext, mode: BtwThreadMode, text: string) => void;
+  readonly onResetSession: (ctx: ExtensionContext, question: string) => void;
   readonly onHandoff: (ctx: ExtensionContext, summarize: boolean) => Promise<void>;
 }
 
@@ -40,6 +42,7 @@ export interface BtwController {
   pendingSession: PendingSessionEntry | null;
   pendingQuestion: Promise<BtwSideSession> | null;
   sessionGen: number;
+  drawerMountGen: number;
   overlay: TeaBtwOverlay | null;
   mounted: boolean;
   closeDone: (() => void) | null;
@@ -125,6 +128,7 @@ export function syncMinimizedDockWidget(ctrl: BtwController): void {
 export function closeDrawer(ctrl: BtwController, keepOverlayInstance = false): void {
   const done = ctrl.closeDone;
   const overlay = ctrl.overlay;
+  ctrl.drawerMountGen += 1;
   ctrl.closeDone = null;
   ctrl.mounted = false;
   ctrl.openingDrawer = false;
@@ -132,6 +136,9 @@ export function closeDrawer(ctrl: BtwController, keepOverlayInstance = false): v
     ctrl.suggestions.cancelAndClear();
     ctrl.overlay = null;
     overlay?.dispose();
+    if (ctrl.session === null && ctrl.pendingSession === null) {
+      ctrl.activeMode = "contextual";
+    }
   } else {
     overlay?.setMounted(false);
   }
@@ -148,15 +155,22 @@ export function disposeAll(ctrl: BtwController): void {
   clearMinimizedDockWidget(ctrl);
   ctrl.session?.dispose();
   ctrl.session = null;
+  ctrl.activeMode = "contextual";
   ctrl.activeCtx = null;
   ctrl.runtimeCache.clear();
 }
 
 function tryHandleDrawerCommand(text: string, ctrl: BtwController, ctx: ExtensionContext): boolean {
-  const normalized = text.trim().toLowerCase();
-  if (normalized === "/clear" || normalized === "/btw clear") {
+  const trimmed = text.trim();
+  const normalized = trimmed.toLowerCase();
+  if (normalized === "/exit" || normalized === "/btw exit") {
     disposeAll(ctrl);
-    ctx.ui.notify("Cleared BTW side conversation.", "info");
+    ctx.ui.notify("Closed BTW side session.", "info");
+    return true;
+  }
+  const resetMatch = DRAWER_RESET_COMMAND_RE.exec(trimmed);
+  if (resetMatch) {
+    ctrl.actions.onResetSession(ctx, resetMatch[1]?.trim() ?? "");
     return true;
   }
   if (normalized === "/inject" || normalized === "/btw inject") {
@@ -219,33 +233,33 @@ function mountDrawerCustomUi(
   ctrl: BtwController,
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-  mode: BtwThreadMode,
   existingOverlay: TeaBtwOverlay | null,
 ): void {
   if (ctx.signal?.aborted || !isInteractiveTuiMode(ctx) || typeof ctx.ui.custom !== "function") return;
-  const mountGen = ctrl.sessionGen;
+  const mountGen = ctrl.drawerMountGen;
   ctrl.openingDrawer = true;
   clearMinimizedDockWidget(ctrl);
   let ownCloseDone: (() => void) | null = null;
 
   void ctx.ui
     .custom<void>((tui, theme, _keybindings, done) => {
-      if (ctrl.sessionGen !== mountGen || ctx.signal?.aborted) {
+      if (ctrl.drawerMountGen !== mountGen || ctx.signal?.aborted) {
         ctrl.openingDrawer = false;
         done(undefined);
         return { render: () => [], invalidate() {} };
       }
+      const liveMode = ctrl.activeMode;
       ownCloseDone = () => done(undefined);
       ctrl.closeDone = ownCloseDone;
       ctrl.openingDrawer = false;
       ctrl.mounted = true;
       if (existingOverlay) {
         existingOverlay.setMounted(true);
-        existingOverlay.setMode(mode);
+        existingOverlay.setMode(liveMode);
         ctrl.overlay = existingOverlay;
         return existingOverlay;
       }
-      const overlay = createDrawerComponent(ctrl, pi, ctx, mode, tui, theme);
+      const overlay = createDrawerComponent(ctrl, pi, ctx, liveMode, tui, theme);
       ctrl.overlay = overlay;
       return overlay;
     })
@@ -256,7 +270,7 @@ function mountDrawerCustomUi(
         ctrl.mounted = false;
       }
       syncMinimizedDockWidget(ctrl);
-      ctx.ui.notify(formatBtwErrorMessage(err), "error");
+      if (ctrl.drawerMountGen === mountGen) (ctrl.activeCtx ?? ctx).ui.notify(formatBtwErrorMessage(err), "error");
     });
 }
 
@@ -274,5 +288,5 @@ export function ensureDrawerOpen(
     return;
   }
   if (ctrl.openingDrawer) return;
-  mountDrawerCustomUi(ctrl, pi, ctx, mode, ctrl.overlay);
+  mountDrawerCustomUi(ctrl, pi, ctx, ctrl.overlay);
 }

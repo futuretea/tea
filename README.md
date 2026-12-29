@@ -194,7 +194,7 @@ Mount Markdown agent cards (`*.md` with frontmatter `name` and `description`) vi
 ### 6. Interactive Terminal Workflows
 
 - **Plan Mode (`/plan`)**: Research the repository read-only while authoring a private plan under `<TEA_HOME>/plans/`. Project edits, mutating subagents, background writes, `/btw` writes, and `/rewind` file restores stay blocked until approval; when ready, an inline review panel lets you approve (`y`/`Enter`), request revisions (`r`), or export (`e`).
-- **Guarded Side Conversations (`/btw`, toggle with `Ctrl+\`)**: Docked bottom split console pushing the main transcript upward. Use `/btw ask` (recommended default) for context-aware read-only questions, `/btw [question]` / `new` / `tangent` for full or contextless side threads under Tea's guardrails, and `/inject` or `/summarize` to hand conclusions back to the main session.
+- **Guarded Side Conversations (`/btw`, toggle with `Ctrl+\`)**: Docked bottom split console pushing the main transcript upward. Use `/btw ask` (recommended default) for context-aware read-only questions, `/btw [question]` / `tangent` for full or contextless side threads under Tea's guardrails, `/clear` (`/new`) to start a fresh BTW session without leaving the drawer, `/exit` to close the session, and `/inject` or `/summarize` to hand conclusions back to the main session.
 - **Workspace & Conversation Rewind (`/rewind` or double-`Esc` when empty)**: Captures pre-turn snapshots in an isolated bare shadow Git repo under `<TEA_HOME>/rewind/` without touching `.git/index`, `HEAD`, branches, or stash. Restore code+chat, chat only, code only, or summarize from any checkpoint (excludes `.gitignore`, `protectedPaths`, submodules, and `.tea-workflow/runs/**`; blocked during `/readonly` or active `/plan`).
 - **Managed Background Processes (`/tasks` / `/bg` & `background_task`)**: Launch detached shell jobs (`sh-N`) with live auto-tailing redacted logs, optional `wakeOnExit: true` completion follow-ups, guardrail enforcement, unconditional `git commit` blocking, and automatic cleanup on exit.
 - **Workflows, Task Graph & Context Tools**:
@@ -313,7 +313,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `/workflow` (`/wf`) `[list\|show\|new\|save\|run\|status\|answer\|amend\|stop\|resume\|attach\|detach]` | Inline TWL workflow dashboard, authoring, and controlled execution |
 | `/todo [show \| clear \| export [name] [--scope project\|user] [--overwrite]]` | Inspect, clear, or export the branch-local session todo DAG to a `.twl` workflow |
 | `/tasks` (`/bg`) `[run <cmd>\|list\|logs <id>\|stop <id\|all>\|clear]` | Inspect live logs and manage detached background shell processes (`sh-N`) |
-| `/btw [question \| ask \| new \| tangent \| inject \| summarize \| clear]` | Guarded side conversation in a docked bottom console (`Ctrl+\` toggles; `/inject`/`/summarize`/`/clear` also work inside) |
+| `/btw [question \| ask \| clear \| new \| tangent \| inject \| summarize \| exit]` | Guarded side conversation in a docked bottom console (`Ctrl+\` toggles; `/clear`, `/new`, `/exit`, `/inject`, `/summarize` also work inside) |
 | `/rewind` | Rewind conversation and/or workspace files via shadow Git checkpoints (also double-`Esc` when empty) |
 
 #### Guardrails & Quality Gates

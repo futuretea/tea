@@ -26,7 +26,7 @@ export const DEFAULT_IDLE_CACHE_MIN_TOKENS = 20_000;
 const SLASH_COMMAND_SYNTAX: Readonly<Record<string, string>> = {
   model: "/model [query]",
   plan: "/plan [start|show|approve|revise|export|status|exit|<prompt>]",
-  btw: "/btw [question|ask|new|tangent|inject|summarize|clear]",
+  btw: "/btw [question|ask|clear|new|tangent|inject|summarize|exit]",
   agents: "/agents [bg|steer|resume|stop|model|effort|history]",
   tasks: "/tasks [run <cmd>|list|logs <id>|stop <id|all>|clear]",
   bg: "/bg [run <cmd>|list|logs <id>|stop <id|all>|clear]",

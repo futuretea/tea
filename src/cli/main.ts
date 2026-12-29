@@ -22,7 +22,7 @@ const TEA_MAIN_HELP = [
   "In-session slash commands (core):",
   "  /clear                                  Start a new session (alias for /new)",
   "  /rewind  (or double-Esc when empty)     Rewind conversation and/or workspace checkpoint",
-  "  /btw [ask|new|tangent|inject|summarize|clear]  Guarded side chat (Ctrl+\\ to toggle)",
+  "  /btw [ask|clear|new|tangent|inject|summarize|exit]  Guarded side chat (Ctrl+\\ to toggle)",
   "  /ref [query]                            Browse and reference past sessions",
   "  /memory [search|add|list|last|pause|resume|status|sleep|doctor]  Local cross-session semantic memory",
   "  /lens [status|warm|reload|doctor|pause|resume]  Code intelligence daemon & post-edit delta diagnostics",

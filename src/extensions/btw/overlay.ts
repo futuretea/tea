@@ -131,6 +131,7 @@ export class TeaBtwOverlay {
   refreshSuggestion(): void { if (this.mounted) this.tui.requestRender(); }
   hasDraft(): boolean { return this.draft.trim().length > 0; }
   isDraftEmpty(): boolean { return this.draft.length === 0; }
+  clearDraft(): void { this.draft = ""; this.cursorPos = 0; if (this.mounted) this.tui.requestRender(); }
 
   clearTranscript(): void {
     this.blocks.length = 0;
@@ -140,7 +141,7 @@ export class TeaBtwOverlay {
     this.stopBlink();
     this.scrollOffset = 0;
     this.followTail = true;
-    this.tui.requestRender();
+    if (this.mounted) this.tui.requestRender();
   }
 
   private stopBlink(): void {
@@ -266,7 +267,8 @@ export class TeaBtwOverlay {
   private renderEmptyHintLines(innerWidth: number): string[] {
     return [
       "Enter sends a side question · Ctrl+\\ main · Shift+Tab size",
-      "Here: /inject · /summarize · /clear  ·  Main: /btw inject|summarize|clear",
+      "Here: /clear (/new) · /exit · /inject · /summarize",
+      "Main: /btw clear|new|exit|inject|summarize",
     ].flatMap((text) => wrapPlainLine(text, innerWidth - 2).map((part) => ` ${this.theme.fg("dim", part)}`));
   }
 

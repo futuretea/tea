@@ -317,7 +317,7 @@ describe("S5 BTW runtime & shared session primitives characterization", () => {
     await commands.get("btw")!.handler("", printCtx);
     expect(notify).toHaveBeenCalledWith(expect.stringContaining("Pass a question inline"), "warning");
 
-    // Interactive TUI: open drawer -> toggle shortcut minimizes to dock -> click dock re-opens -> /btw clear removes dock
+    // Interactive TUI: open drawer -> toggle shortcut minimizes to dock -> click dock re-opens -> /btw clear keeps drawer open -> /btw exit removes dock
     let customOpenCount = 0;
     let activeDone: (() => void) | null = null;
     const tuiCtx = {
@@ -357,6 +357,7 @@ describe("S5 BTW runtime & shared session primitives characterization", () => {
     expect(widgets.get("tea-btw-dock")?.placement).toBe("belowEditor");
     const dockLines = widgets.get("tea-btw-dock")!.comp.render(80);
     expect(stripAnsi(dockLines[0] ?? "")).toContain("BTW");
+    expect(stripAnsi(dockLines[0] ?? "")).toContain("/btw exit");
 
     // Left click on row 0 re-opens drawer and clears dock
     expect(widgets.get("tea-btw-dock")!.comp.handleMouse?.({ type: "click", button: "left", x: 2, y: 0 })).toEqual({
@@ -365,7 +366,14 @@ describe("S5 BTW runtime & shared session primitives characterization", () => {
     expect(customOpenCount).toBe(2);
     expect(widgets.has("tea-btw-dock")).toBe(false);
 
+    // /btw clear starts a new session while keeping the drawer open
     await commands.get("btw")!.handler("clear", tuiCtx);
+    expect(widgets.has("tea-btw-dock")).toBe(false);
+
+    // Minimize again and /btw exit removes dock and closes session
+    toggle(tuiCtx);
+    expect(widgets.has("tea-btw-dock")).toBe(true);
+    await commands.get("btw")!.handler("exit", tuiCtx);
     expect(widgets.has("tea-btw-dock")).toBe(false);
   });
 });

@@ -107,7 +107,7 @@ export function renderMinimizedBtwDockLines(
         ? "draft"
         : "paused";
   const left = ` ${theme.fg("accent", "▸")} ${theme.bold(theme.fg("accent", modeLabel))}  ${theme.fg("dim", status)}`;
-  const hint = theme.fg("dim", "Ctrl+\\ open · /btw clear ");
+  const hint = theme.fg("dim", "Ctrl+\\ open · /btw exit ");
   return [alignRowWithDroppableHint(left, hint, safeWidth), renderDockHairline(safeWidth, theme)];
 }
 
