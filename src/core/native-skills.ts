@@ -128,7 +128,7 @@ export function resolveNativeAutoSkillRoots(
   fallbackHome = homedir(),
 ): string[] {
   const roots = [join(teaHome, "skills")];
-  // Match Pi 1.9.1: project-local .pi/skills and .agents/skills only auto-discover when trusted.
+  // Match Pi 1.12.0: project-local .pi/skills and .agents/skills only auto-discover when trusted.
   if (verifyProjectTrust(teaHome, cwd).status === "trusted") {
     roots.push(join(cwd, ".pi", "skills"), join(cwd, ".agents", "skills"));
   }

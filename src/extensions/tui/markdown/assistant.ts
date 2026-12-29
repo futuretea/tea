@@ -1,7 +1,37 @@
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { getMarkdownTheme, type Theme, type ThemeColor } from "@earendil-works/pi-coding-agent";
 import { Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
 import { sanitizeTerminalMultilineText } from "../../../core/guard/terminal-sanitize.js";
 import { measureVisibleWidth, stripAnsi } from "../../../core/tui/tui-primitives.js";
+
+export interface AssistantMarkdownOptions {
+  readonly codeBlockIndent?: string;
+  readonly cwd?: string;
+  readonly resolveLink?: (href: string) => string | undefined;
+  readonly showLinkUrls?: boolean;
+}
+
+/**
+ * Maps a Markdown link href to an openable terminal URL, resolving existing relative or
+ * tilde-prefixed file paths against `cwd` (stripping `:line[:col]` / `#L...` suffixes),
+ * matching Pi 1.11.0+ interactive Markdown link behavior without importing Pi internals.
+ */
+export function resolveAssistantLinkUrl(href: string, cwd: string): string | undefined {
+  if (/^(https?|mailto|file):/i.test(href)) return href;
+  const filePath = href.replace(/(:\d+(:\d+)?|#L\d+(-L?\d+)?)$/, "");
+  if (!filePath) return undefined;
+  const expanded =
+    filePath === "~"
+      ? homedir()
+      : filePath.startsWith("~/") || (process.platform === "win32" && filePath.startsWith("~\\"))
+        ? join(homedir(), filePath.slice(2))
+        : filePath;
+  const absolutePath = isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
+  return existsSync(absolutePath) ? pathToFileURL(absolutePath).href : undefined;
+}
 
 // Pi carries foreground SGRs across wraps, sometimes merging them with font attributes.
 // Zero-padded indices distinguish these local roles from real theme colors, even when
@@ -60,15 +90,19 @@ function headingRoles(theme: Theme) {
   return { mark, paint, noteCode: () => { hasTitle = true; } };
 }
 
-function assistantTheme(theme: Theme, codeBlockIndent?: string) {
+function assistantTheme(theme: Theme, options: AssistantMarkdownOptions) {
   const base = getMarkdownTheme();
   const { mark, paint, noteCode } = headingRoles(theme);
   const link = theme.getFgAnsi("mdLink");
   const plainBold = base.bold("x") === "x";
+  const resolveLink =
+    options.resolveLink ?? (options.cwd ? (href: string) => resolveAssistantLinkUrl(href, options.cwd!) : undefined);
   let h1 = false;
   const markdownTheme: MarkdownTheme = {
     ...base,
-    codeBlockIndent,
+    codeBlockIndent: options.codeBlockIndent,
+    ...(resolveLink ? { resolveLink } : {}),
+    ...(options.showLinkUrls !== undefined ? { showLinkUrls: options.showLinkUrls } : {}),
     // The enclosing quote keeps a native foreground active even on spaces.
     quote: (text) => QUOTE + (plainBold ? text.replace(/\x1b\[39m( +)\x1b\[38;5;001m/g, QUOTE + "$1" + STRONG) : text) + FG_END,
     code: (text) => {
@@ -168,11 +202,18 @@ function asCodeSpan(line: string): string {
   return `${delimiter}\x1b[0m${line}\x1b[0m${delimiter}`;
 }
 
-export function renderAssistantMarkdown(source: string, width: number, theme: Theme, codeBlockIndent?: string): string {
+export function renderAssistantMarkdown(
+  source: string,
+  width: number,
+  theme: Theme,
+  optionsOrIndent?: string | AssistantMarkdownOptions,
+): string {
   // Already-styled input (notably Pi's Mermaid diagrams) belongs to its original renderer.
   if (!source.trim() || source.includes("\x1b")) return source;
+  const options: AssistantMarkdownOptions =
+    typeof optionsOrIndent === "string" ? { codeBlockIndent: optionsOrIndent } : (optionsOrIndent ?? {});
   const markdown = sanitizeTerminalMultilineText(source);
-  const { markdownTheme, paint } = assistantTheme(theme, codeBlockIndent);
+  const { markdownTheme, paint } = assistantTheme(theme, options);
   const rows = new Markdown(markdown, 0, 0, markdownTheme).render(width);
   if (rows.length === 1 && rows[0] === "") return markdown;
   const table = tablePainter(theme, paint, rows);

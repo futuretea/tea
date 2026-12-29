@@ -202,7 +202,7 @@ export function isFinalReportTurn(turnsUsed: number, maxTurns: number | undefine
 }
 
 /**
- * Pi 1.9.1's `bedrock-converse-stream` omits `toolConfig` when `toolChoice === "none"`,
+ * Pi 1.12.0's `bedrock-converse-stream` omits `toolConfig` when `toolChoice === "none"`,
  * which AWS Bedrock rejects with HTTP 400 when prior `toolUse`/`toolResult` blocks exist.
  */
 export function supportsFinalTurnToolChoiceNone(modelArg: unknown): boolean {

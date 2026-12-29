@@ -330,7 +330,7 @@ export async function createBtwSideSession(options: CreateBtwSideSessionOptions)
     parentCacheSessionId,
   );
 
-  return buildBtwSessionHandle(created.session, options.mode, run, options.onEvent, options.onUsage);
+  return buildBtwSessionHandle(created.session, options.mode, run, options.onEvent, options.onUsage, !options.modelRuntime);
 }
 
 export function formatBtwHandoffThread(exchanges: ReadonlyArray<BtwExchange>): string {

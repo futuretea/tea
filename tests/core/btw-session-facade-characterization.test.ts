@@ -18,6 +18,8 @@ import {
   toPiUsageRecord,
 } from "../../src/core/subagent/usage-bridge.js";
 import { applyBtwStreamOptions, formatBtwHandoffThread } from "../../src/core/btw/side-session.js";
+import { buildBtwSessionHandle } from "../../src/core/btw/side-session-events.js";
+import { TurnTelemetryTracker } from "../../src/core/tui/turn-telemetry-tracker.js";
 import { registerBtwExtension } from "../../src/extensions/btw/index.js";
 import { TeaBtwOverlay } from "../../src/extensions/btw/overlay.js";
 import { stripAnsi } from "../../src/core/tui/tui-primitives.js";
@@ -140,12 +142,15 @@ describe("S5 BTW runtime & shared session primitives characterization", () => {
       ),
     ).not.toThrow();
 
-    // Runtime cache deduplicates in-flight, invalidates on file change, and honors clear()
+    // Runtime cache deduplicates in-flight, invalidates on file change, and disposes on clear()
     const agentDir = makeTempDir("tea-s5-runtime-cache-");
     let createCalls = 0;
+    const disposeFns: ReturnType<typeof vi.fn>[] = [];
     const cache = new SessionModelRuntimeCache(async () => {
       createCalls += 1;
-      return { id: `rt-${createCalls}` } as unknown as ModelRuntime;
+      const dispose = vi.fn(async () => undefined);
+      disposeFns.push(dispose);
+      return { id: `rt-${createCalls}`, dispose } as unknown as ModelRuntime;
     });
     expect(cache.peek(agentDir)).toBeUndefined();
     const [r1, r2] = await Promise.all([cache.get(agentDir), cache.get(agentDir)]);
@@ -158,9 +163,44 @@ describe("S5 BTW runtime & shared session primitives characterization", () => {
     const r3 = await cache.get(agentDir);
     expect(r3).not.toBe(r1);
     expect(createCalls).toBe(2);
+    // Fingerprint eviction must not abort concurrent in-flight consumers of r1,
+    // but clear() must still dispose retired runtimes so none leak on shutdown.
+    expect(disposeFns[0]).not.toHaveBeenCalled();
 
     cache.clear();
     expect(cache.peek(agentDir)).toBeUndefined();
+    expect(disposeFns[0]).toHaveBeenCalledTimes(1);
+    expect(disposeFns[1]).toHaveBeenCalledTimes(1);
+
+    // Session-owned ModelRuntime disposal for BTW handles
+    const makeFakeSession = () => ({
+      model: undefined,
+      thinkingLevel: "off",
+      subscribe: () => () => {},
+      getActiveToolNames: () => [],
+      dispose: vi.fn(),
+      modelRuntime: { dispose: vi.fn(async () => undefined) },
+    });
+    const makeRun = () => ({
+      busy: false,
+      disposed: false,
+      suppressEvents: false,
+      syncMainOnTurn: false,
+      currentAnswer: "",
+      outcome: "completed" as const,
+      telemetry: new TurnTelemetryTracker(),
+    });
+    const ownedSession = makeFakeSession();
+    const ownedHandle = buildBtwSessionHandle(ownedSession as never, "readonly", makeRun(), undefined, undefined, true);
+    ownedHandle.dispose();
+    expect(ownedSession.dispose).toHaveBeenCalledTimes(1);
+    expect(ownedSession.modelRuntime.dispose).toHaveBeenCalledTimes(1);
+
+    const sharedSession = makeFakeSession();
+    const sharedHandle = buildBtwSessionHandle(sharedSession as never, "readonly", makeRun(), undefined, undefined, false);
+    sharedHandle.dispose();
+    expect(sharedSession.dispose).toHaveBeenCalledTimes(1);
+    expect(sharedSession.modelRuntime.dispose).not.toHaveBeenCalled();
   });
 
   it("locks applyBtwStreamOptions and formatBtwHandoffThread behavior", () => {

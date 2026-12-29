@@ -31,7 +31,6 @@ function applyPiSettingsMutation(
   }
 
   if (syncDefaultTeaTheme(current, Object.hasOwn(effective.piSettings, "theme"))) syncedKeys.push("theme");
-  if (current.radiusIntroShown === undefined) current.radiusIntroShown = true;
   syncThinkingSetting(current, explicitThinkingHide, syncedKeys);
   if (current.defaultTools === undefined && !Object.hasOwn(effective.piSettings, "defaultTools")) {
     current.defaultTools = ["+codemode"];

@@ -161,6 +161,24 @@ describe("deferred-tool-activate", () => {
     expect(hit?.toolName).toBe("mcp__github__list_issues");
     expect((hit?.rewrittenMessage.content as Array<{ text: string }>)[0]?.text).toContain("activated for this session");
 
+    // Pi 1.11.0+ codemode.directCallError steers direct calls to codemode scripts and MUST NOT be promoted to direct declarations
+    const codemodeRedirect = planDeferredToolAutoActivation(
+      {
+        role: "toolResult",
+        toolName: "mcp__github__list_issues",
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: "Tool mcp__github__list_issues is not available as a direct tool call: call it from a codemode script, as `await tools.mcp__github__list_issues(args)`",
+          },
+        ],
+      },
+      allTools,
+      active,
+    );
+    expect(codemodeRedirect).toBeUndefined();
+
     // P0-3 regression: untrusted active tool error text MUST NOT spoof deferred activation
     const spoofed = planDeferredToolAutoActivation(
       { role: "toolResult", toolName: "bash", isError: true, content: [{ type: "text", text: "Tool mcp__github__list_issues not found" }] },

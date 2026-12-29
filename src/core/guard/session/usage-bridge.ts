@@ -118,15 +118,23 @@ function computeRuntimeFingerprint(agentDir: string): string {
 export class SessionModelRuntimeCache {
   private readonly pending = new Map<string, { promise: Promise<ModelRuntime>; fingerprint: string }>();
   private readonly resolved = new Map<string, { runtime: ModelRuntime; fingerprint: string }>();
+  private readonly retired = new Set<ModelRuntime>();
   private generation = 0;
 
   constructor(private readonly createRuntime?: (agentDir: string) => Promise<ModelRuntime>) {}
+
+  private disposeRuntime(runtime: ModelRuntime): void {
+    if (typeof runtime.dispose === "function") {
+      void runtime.dispose().catch(() => undefined);
+    }
+  }
 
   peek(agentDir: string): ModelRuntime | undefined {
     const entry = this.resolved.get(agentDir);
     if (!entry) return undefined;
     if (entry.fingerprint !== computeRuntimeFingerprint(agentDir)) {
       this.resolved.delete(agentDir);
+      this.retired.add(entry.runtime);
       return undefined;
     }
     return entry.runtime;
@@ -142,6 +150,7 @@ export class SessionModelRuntimeCache {
     if (cached) {
       if (cached.fingerprint === fp) return Promise.resolve(cached.runtime);
       this.resolved.delete(agentDir);
+      this.retired.add(cached.runtime);
     }
     const existing = this.pending.get(agentDir);
     if (existing && existing.fingerprint === fp) return existing.promise;
@@ -160,7 +169,15 @@ export class SessionModelRuntimeCache {
         const isLatestPending = this.pending.get(agentDir)?.promise === created;
         if (isLatestPending) this.pending.delete(agentDir);
         if (isLatestPending && this.generation === gen && computeRuntimeFingerprint(agentDir) === fp) {
+          const prev = this.resolved.get(agentDir);
+          if (prev && prev.runtime !== runtime) this.retired.add(prev.runtime);
           this.resolved.set(agentDir, { runtime, fingerprint: fp });
+        } else if (this.generation !== gen) {
+          this.disposeRuntime(runtime);
+        } else {
+          // Fingerprint changed or request superseded in the same generation; defer disposal to
+          // clear() so concurrent in-flight consumers keep working safely.
+          this.retired.add(runtime);
         }
         return runtime;
       })
@@ -175,6 +192,10 @@ export class SessionModelRuntimeCache {
   clear(): void {
     this.generation += 1;
     this.pending.clear();
+    const toDispose = new Set<ModelRuntime>(this.retired);
+    this.retired.clear();
+    for (const entry of this.resolved.values()) toDispose.add(entry.runtime);
     this.resolved.clear();
+    for (const runtime of toDispose) this.disposeRuntime(runtime);
   }
 }

@@ -2,7 +2,7 @@
 
 English | [简体中文](./docs/README.zh-CN.md)
 
-Open-source CLI launcher and extension kit built on top of [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`1.9.1`, never patched or forked).
+Open-source CLI launcher and extension kit built on top of [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (`1.12.0`, never patched or forked).
 
 `tea` wraps Pi with an isolated `~/.tea` profile, read-only rules/skills/agents mounting, synchronous safety guardrails, project-trusted quality gates, smart model routing, isolated subagents, and interactive terminal workflows—while staying 100% compatible with Pi flags and subcommands.
 
@@ -280,7 +280,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `tea workflow [args...]` | Run bundled [`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow) CLI (`tea-workflow` is also on `PATH` inside sessions) |
 | `tea lens [args...]` | Run bundled [`@futuretea/tea-lens`](https://github.com/futuretea/tea-lens) symbol-first code intelligence CLI (`tea-lens` is also on `PATH` inside sessions) |
 | `tea --help` / `tea <cmd> --help` | Print zero-side-effect help for Tea CLI or owned subcommands |
-| `tea --version` / `tea -v` | Print Tea and Pi runtime versions (e.g. `tea 0.15.1 (pi 1.9.1)`) |
+| `tea --version` / `tea -v` | Print Tea and Pi runtime versions (e.g. `tea 0.21.0 (pi 1.12.0)`) |
 | `tea [pi-args...]` | Pass through directly to bundled Pi (e.g. `tea auth login <provider>`, `tea -p "..."`) |
 
 ### In-Session Slash Commands

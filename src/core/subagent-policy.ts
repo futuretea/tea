@@ -221,6 +221,12 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
     detachLiveController?.();
     if (timer) clearTimeout(timer);
     request.signal?.removeEventListener("abort", onParentAbort);
-    if (session) { session.dispose(); request.onDispose?.(); }
+    if (session) {
+      session.dispose();
+      if (!request.modelRuntime && typeof session.modelRuntime?.dispose === "function") {
+        void session.modelRuntime.dispose().catch(() => undefined);
+      }
+      request.onDispose?.();
+    }
   }
 }

@@ -165,7 +165,9 @@ async function waitForToolCallMcpReadiness(
   const toolInput = (event.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>;
   const reach = typeof tool?.reachesTools === "function" ? tool.reachesTools(toolInput) : undefined;
   if (reach !== undefined) {
-    await manager.waitForServersMatching((s) => reachesServer(reach, s.entry.name), 15_000, signal);
+    if (reach === "all" || reach.length > 0) {
+      await manager.waitForServersMatching((s) => reachesServer(reach, s.entry.name), 15_000, signal);
+    }
     return;
   }
   if (RESOURCE_TOOL_NAMES.has(event.toolName)) {
@@ -180,6 +182,48 @@ async function waitForToolCallMcpReadiness(
       await manager.waitForAllEnabled(15_000, signal);
     }
   }
+}
+
+function collectCodemodeListedNamespaces(
+  pi: ExtensionAPI,
+  sections: Record<string, string | undefined> | undefined,
+): Set<string> {
+  if (sections?.codemode === undefined) return new Set();
+  const names = new Set<string>();
+  if (typeof pi.getAllTools === "function") {
+    for (const tool of pi.getAllTools()) {
+      if ((tool.exposure === "codemode" || tool.exposure === "deferred") && tool.namespace?.name) {
+        names.add(tool.namespace.name);
+      }
+    }
+  }
+  if (typeof pi.getPendingNamespaces === "function") {
+    for (const { namespace } of pi.getPendingNamespaces()) {
+      names.add(namespace.name);
+    }
+  }
+  return names;
+}
+
+async function prepareMcpBeforeAgentStart(
+  pi: ExtensionAPI,
+  manager: TeaMcpBridgeManager,
+  event: unknown,
+  ctx: ExtensionContext,
+): Promise<undefined> {
+  const sections = (event as { systemPromptOptions?: { sections?: Record<string, string | undefined> } })
+    .systemPromptOptions?.sections;
+  const listedInCodemode = collectCodemodeListedNamespaces(pi, sections);
+  await manager.waitForDirectServers(10_000, ctx.signal);
+  manager.ensureDiscoveryActive(ctx);
+  if (sections) {
+    const rendered = renderMcpServersPromptSection(
+      manager.getServers().filter((s) => !listedInCodemode.has(createMcpNamespaceName(s.entry.name))),
+    );
+    if (rendered) sections.mcp_servers = rendered;
+    else delete sections.mcp_servers;
+  }
+  return undefined;
 }
 
 /**
@@ -223,28 +267,7 @@ export function registerTeaMcpExtension(
     closeActivePanel();
   });
 
-  pi.on("before_agent_start", async (event, ctx) => {
-    const sections = (event as { systemPromptOptions?: { sections?: Record<string, string | undefined> } })
-      .systemPromptOptions?.sections;
-    const listedInCodemode = new Set(
-      sections?.codemode !== undefined && typeof pi.getAllTools === "function"
-        ? pi
-            .getAllTools()
-            .filter((t) => t.exposure === "codemode" || t.exposure === "deferred")
-            .map((t) => t.namespace?.name)
-        : [],
-    );
-    await manager.waitForDirectServers(10_000, ctx.signal);
-    manager.ensureDiscoveryActive(ctx);
-    if (sections) {
-      const rendered = renderMcpServersPromptSection(
-        manager.getServers().filter((s) => !listedInCodemode.has(createMcpNamespaceName(s.entry.name))),
-      );
-      if (rendered) sections.mcp_servers = rendered;
-      else delete sections.mcp_servers;
-    }
-    return undefined;
-  });
+  pi.on("before_agent_start", (event, ctx) => prepareMcpBeforeAgentStart(pi, manager, event, ctx));
 
   pi.on("tool_call", async (event, ctx) => {
     await waitForToolCallMcpReadiness(pi, manager, event, ctx.signal);

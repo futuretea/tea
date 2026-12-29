@@ -287,7 +287,7 @@ describe("config-layers", () => {
     const saved = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8"));
     expect(saved.theme).toBe("solarized");
     expect(saved.quietStartup).toBe(true);
-    expect(saved.radiusIntroShown).toBe(true);
+    expect(saved.radiusIntroShown).toBeUndefined();
     expect(saved.hideThinkingBlock).toBe(true);
     expect(saved.defaultTools).toEqual(["+codemode"]);
     expect(saved.defaultProvider).toBe("anthropic");
@@ -297,14 +297,13 @@ describe("config-layers", () => {
     expect(saved.defaultProjectTrust).toBeUndefined();
     expect(readFileSync(join(teaHome, "auth.json"), "utf8")).toBe(JSON.stringify({ sentinel: true }));
 
-    // Explicit user preference for radiusIntroShown, hideThinkingBlock, and defaultTools is preserved
+    // Explicit user preference for hideThinkingBlock and defaultTools is preserved
     writeFileSync(
       join(teaHome, "settings.json"),
-      JSON.stringify({ ...saved, radiusIntroShown: false, hideThinkingBlock: false, defaultTools: ["-codemode"] }),
+      JSON.stringify({ ...saved, hideThinkingBlock: false, defaultTools: ["-codemode"] }),
     );
     await syncGlobalPiSettings(teaHome, {});
     const afterExplicit = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8"));
-    expect(afterExplicit.radiusIntroShown).toBe(false);
     expect(afterExplicit.hideThinkingBlock).toBe(false);
     expect(afterExplicit.defaultTools).toEqual(["-codemode"]);
 
@@ -809,7 +808,8 @@ describe("config-layers", () => {
     expect(okSync.warnings).toEqual([]);
     const okParsed = JSON.parse(readFileSync(join(okHome, "settings.json"), "utf8"));
     expect(okParsed.defaultModel).toBe("gpt-5");
-    expect(okParsed.radiusIntroShown).toBe(true);
+    expect(okParsed.hideThinkingBlock).toBe(true);
+    expect(okParsed.defaultTools).toEqual(["+codemode"]);
   });
 
   it("defaults mounts.useUserAgents=true to prefer ~/.agents when rules/agents exist, falls back cleanly otherwise, supports opt-out false, and rejects Layer 4 tampering", async () => {

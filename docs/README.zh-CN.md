@@ -2,7 +2,7 @@
 
 [English](../README.md) | 简体中文
 
-基于 [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)（`1.9.1`，不修改、不 fork 上游内核）构建的开源 CLI 启动器与扩展套件。
+基于 [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)（`1.12.0`，不修改、不 fork 上游内核）构建的开源 CLI 启动器与扩展套件。
 
 `tea` 为 Pi 提供独立的 `~/.tea` 配置环境、只读外部规则/技能/Agent 挂载、同步运行时护栏、基于项目信任的质量门禁、双层智能模型路由、隔离式子代理以及丰富的终端交互工作流，同时 100% 兼容原生 Pi 参数与子命令。
 
@@ -277,7 +277,7 @@ tea trust revoke [path]
 | `tea workflow [args...]` | 运行内置 [`@futuretea/tea-workflow`](https://github.com/futuretea/tea-workflow) CLI（会话内 `tea-workflow` 同样在 `PATH` 上） |
 | `tea lens [args...]` | 运行内置 [`@futuretea/tea-lens`](https://github.com/futuretea/tea-lens) 符号级代码智能 CLI（会话内 `tea-lens` 同样在 `PATH` 上） |
 | `tea --help` / `tea <cmd> --help` | 输出零副作用的 Tea CLI 或子命令帮助信息 |
-| `tea --version` / `tea -v` | 输出 Tea 与 Pi 运行时版本（例如 `tea 0.15.1 (pi 1.9.1)`） |
+| `tea --version` / `tea -v` | 输出 Tea 与 Pi 运行时版本（例如 `tea 0.21.0 (pi 1.12.0)`） |
 | `tea [pi-args...]` | 原样透传给内置 Pi（例如 `tea auth login <provider>`、`tea -p "..."`） |
 
 ### 会话内斜杠命令

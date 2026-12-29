@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   type AgentSession,
   AssistantMessageComponent,
@@ -18,7 +19,7 @@ import xterm from "@xterm/headless";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { resolveBundledThemesDir } from "../../src/core/config/bundled-themes.js";
 import { registerCompactToolsExtension } from "../../src/extensions/compact-tools-ext.js";
-import { renderAssistantMarkdown } from "../../src/extensions/tui/markdown/assistant.js";
+import { renderAssistantMarkdown, resolveAssistantLinkUrl } from "../../src/extensions/tui/markdown/assistant.js";
 
 const original = getCapabilities();
 const codeBlockIndent = "    ";
@@ -239,4 +240,64 @@ it("leaves upstream ANSI diagrams to Pi and prevents input controls from becomin
   expect(renderAssistantMarkdown(diagram, 80, theme)).toBe(diagram);
   const [line] = component("**start**\u0001\u009b\u202eend", theme).render(40);
   expect(stripTerminalSequences(line!).trim()).toBe("startend");
+});
+
+it("preserves Pi 1.12.0 clickable file:// links, unresolvable link fallbacks, and live markdown.showLinkUrls", () => {
+  const prevCapabilities = getCapabilities();
+  setCapabilities({ ...prevCapabilities, hyperlinks: true });
+  try {
+    const theme = select("tea-dark");
+    const cwd = session.sessionManager.getCwd();
+    const sampleFile = join(cwd, "notes.ts");
+    writeFileSync(sampleFile, "export const n = 1;\n", "utf8");
+    const expectedFileUrl = pathToFileURL(sampleFile).href;
+    const expectedOsc8Open = `\x1b]8;;${expectedFileUrl}\x1b\\`;
+
+    expect(resolveAssistantLinkUrl("notes.ts", cwd)).toBe(expectedFileUrl);
+    expect(resolveAssistantLinkUrl("notes.ts:12:4", cwd)).toBe(expectedFileUrl);
+    expect(resolveAssistantLinkUrl("notes.ts#L1-L5", cwd)).toBe(expectedFileUrl);
+    expect(resolveAssistantLinkUrl("missing.ts", cwd)).toBeUndefined();
+    expect(resolveAssistantLinkUrl("https://example.org", cwd)).toBe("https://example.org");
+
+    const source = "See [notes](notes.ts:1), [missing](missing.ts), and [site](https://example.org).";
+    const resolveLink = (href: string) => resolveAssistantLinkUrl(href, cwd);
+
+    // Default showLinkUrls=false: existing file link stays clickable file:// OSC 8; missing file falls back to plain text + target
+    const nativeDefault = new Markdown(source, 1, 0, { ...getMarkdownTheme(), codeBlockIndent, resolveLink, showLinkUrls: false });
+    const settledDefault = new Markdown(source, 1, 0, { ...getMarkdownTheme(), codeBlockIndent, resolveLink, showLinkUrls: false }, undefined, {
+      transform: (text, width) => renderAssistantMarkdown(text, width, theme, { codeBlockIndent, cwd, showLinkUrls: false }),
+    });
+    const rowsDefault = settledDefault.render(100);
+    expect(rowsDefault.map(stripTerminalSequences)).toEqual(nativeDefault.render(100).map(stripTerminalSequences));
+    expect(rowsDefault[0]).toContain(expectedOsc8Open);
+    expect(rowsDefault[0]).not.toContain("\x1b]8;;missing.ts");
+    expect(stripTerminalSequences(rowsDefault[0]!)).toContain("missing (missing.ts)");
+    expect(rowsDefault[0]).not.toContain("(notes.ts:1)");
+    expect(rowsDefault[0]).not.toContain("(https://example.org)");
+
+    // showLinkUrls=true: prints link targets alongside clickable links and matches live session transformer settings
+    const nativeShowUrls = new Markdown(source, 1, 0, { ...getMarkdownTheme(), codeBlockIndent, resolveLink, showLinkUrls: true });
+    const settledShowUrls = new Markdown(source, 1, 0, { ...getMarkdownTheme(), codeBlockIndent, resolveLink, showLinkUrls: true }, undefined, {
+      transform: (text, width) => renderAssistantMarkdown(text, width, theme, { codeBlockIndent, cwd, showLinkUrls: true }),
+    });
+    const rowsShowUrls = settledShowUrls.render(120);
+    expect(rowsShowUrls.map(stripTerminalSequences)).toEqual(nativeShowUrls.render(120).map(stripTerminalSequences));
+    expect(rowsShowUrls[0]).toContain(expectedOsc8Open);
+    expect(rowsShowUrls[0]).toContain("(notes.ts:1)");
+    expect(rowsShowUrls[0]).toContain("(https://example.org)");
+
+    // Live settings toggle on session.settingsManager flows directly into registered transformer without session restart
+    session.settingsManager.setShowLinkUrls(true);
+    try {
+      const [transform] = session.extensionRunner.getMarkdownTransformers();
+      const transformed = transform!(source, { messageType: "assistant", isStreaming: false, availableWidth: 120 });
+      expect(transformed).toContain(expectedOsc8Open);
+      expect(transformed).toContain("(notes.ts:1)");
+      expect(transformed).toContain("(https://example.org)");
+    } finally {
+      session.settingsManager.setShowLinkUrls(false);
+    }
+  } finally {
+    setCapabilities(prevCapabilities);
+  }
 });

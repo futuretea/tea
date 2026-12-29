@@ -1,8 +1,14 @@
 /**
  * Implicit deferred-tool auto-activation on `message_end` (`toolResult`).
  * When a model directly invokes a registered-but-inactive `deferred` or `codemode`
- * tool, activates it monotonically for subsequent turns and rewrites the error so
- * the model retries immediately instead of abandoning or improvising.
+ * tool and Pi responds with `"Tool <name> not found"` (e.g. when `codemode` is inactive),
+ * activates it monotonically for subsequent turns and rewrites the error so the model
+ * retries immediately instead of abandoning or improvising.
+ *
+ * When `codemode` is active in Pi 1.11.0+, Pi's `codemode.directCallError` replies with
+ * `"Tool <name> is not available as a direct tool call: call it from a codemode script..."`
+ * instead of `"Tool <name> not found"`; this guard intentionally leaves those script-only
+ * redirects untouched so codemode tools are not promoted into direct declarations.
  *
  * Security boundary: strictly restricted to `exposure === "deferred" || exposure === "codemode"`.
  * Never activates `hidden` tools or `direct` `defaultActive: false` tools such as

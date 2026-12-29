@@ -1,6 +1,6 @@
 /**
  * Pure planner & corrective-retry message builder for dual-mode same-prefix
- * KV-cache-preserving compaction via Pi 1.9.1's `context_with_system` hook.
+ * KV-cache-preserving compaction via Pi 1.12.0's `context_with_system` hook.
  */
 
 import { type WireTranscriptSnapshot } from "../../guard/session/wire-snapshot.js";

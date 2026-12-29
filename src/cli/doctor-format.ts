@@ -247,7 +247,7 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
   return [
     `tea doctor (${report.ok ? "OK" : "ISSUES DETECTED"})`,
     `- Node: ${sanitizeTerminalInlineText(report.node.version)} (${report.node.ok ? "ok" : "requires >=22.19.0"})`,
-    `- Pi: ${sanitizeTerminalInlineText(report.pi.version ?? "unavailable")} [${report.pi.source}] (${report.pi.ok ? "ok" : "requires >=1.9.0"})`,
+    `- Pi: ${sanitizeTerminalInlineText(report.pi.version ?? "unavailable")} [${report.pi.source}] (${report.pi.ok ? "ok" : "requires >=1.12.0"})`,
     formatBundledToolsLine(report.bundledTools),
     ...(lensLine ? [lensLine] : []),
     `- Profile (TEA_HOME): ${sanitizeTerminalInlineText(report.profile.teaHome)} | settings=${report.profile.settingsExists ? "yes" : "no"} | auth=${report.profile.authConfigured ? "configured" : "missing"}`,

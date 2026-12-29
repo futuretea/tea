@@ -30,7 +30,7 @@ afterEach(() => {
   }
 });
 
-describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () => {
+describe("tea CLI isolation, Pi 1.12.0 passthrough, init, doctor, and trust", () => {
   it("correctly decides when to inject -e vs passthrough Pi built-in management subcommands (Seam #1)", () => {
     expect(shouldInjectBuiltinExtension([])).toBe(true);
     expect(shouldInjectBuiltinExtension(["--version"])).toBe(true);
@@ -129,7 +129,7 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(externalOverride.PI_SKIP_VERSION_CHECK).toBeUndefined();
   });
 
-  it("isolates TEA_HOME from ~/.pi/agent, prints Tea and Pi versions on --version/-v, and passes through auth --help to Pi 1.9.1 (S1, I2)", () => {
+  it("isolates TEA_HOME from ~/.pi/agent, prints Tea and Pi versions on --version/-v, and passes through auth --help to Pi 1.12.0 (S1, I2)", () => {
     const fakeHome = makeTempDir("tea-cli-home-");
     const teaHome = join(fakeHome, "isolated-tea-profile");
     const legacyPiDir = join(fakeHome, ".pi", "agent");
@@ -141,12 +141,12 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
 
     const verRes = spawnSync(process.execPath, [CLI_ENTRY, "--version"], { env, encoding: "utf8", timeout: 15_000 });
     expect(verRes.status).toBe(0);
-    expect(verRes.stdout.trim()).toBe(`tea ${teaVersion} (pi 1.9.1)`);
+    expect(verRes.stdout.trim()).toBe(`tea ${teaVersion} (pi 1.12.0)`);
     expect(existsSync(teaHome)).toBe(false);
 
     const shortVerRes = spawnSync(process.execPath, [CLI_ENTRY, "-v"], { env, encoding: "utf8", timeout: 15_000 });
     expect(shortVerRes.status).toBe(0);
-    expect(shortVerRes.stdout.trim()).toBe(`tea ${teaVersion} (pi 1.9.1)`);
+    expect(shortVerRes.stdout.trim()).toBe(`tea ${teaVersion} (pi 1.12.0)`);
 
     const customPiBin = join(fakeHome, "fake-pi.mjs");
     writeFileSync(customPiBin, "#!/usr/bin/env node\nconsole.log('9.9.9-custom');\n", "utf8");
@@ -208,10 +208,24 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
       profile: { teaHome: string; authConfigured: boolean };
     };
     expect(report.ok).toBe(true);
-    expect(report.pi.version).toMatch(/1\.9\.1/);
+    expect(report.pi.version).toMatch(/1\.12\.0/);
     expect(report.profile.teaHome).toBe(teaHome);
     expect(report.profile.authConfigured).toBe(false);
     expect(existsSync(join(teaHome, "auth.json"))).toBe(false);
+
+    const legacyPiBin = join(fakeHome, "legacy-pi.mjs");
+    writeFileSync(legacyPiBin, "#!/usr/bin/env node\nconsole.log('1.9.1');\n", "utf8");
+    chmodSync(legacyPiBin, 0o755);
+    const legacyDoctorRes = spawnSync(process.execPath, [CLI_ENTRY, "doctor", "--json"], {
+      env: { ...env, TEA_PI_BIN: legacyPiBin },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(legacyDoctorRes.status).toBe(1);
+    const legacyReport = JSON.parse(legacyDoctorRes.stdout) as { ok: boolean; pi: { version: string; ok: boolean } };
+    expect(legacyReport.ok).toBe(false);
+    expect(legacyReport.pi.ok).toBe(false);
+    expect(legacyReport.pi.version).toBe("1.9.1");
   });
 
   it("refuses silent auth import on non-interactive tea init and copies with 0600 on --import-pi-auth (S2, I2)", () => {
@@ -350,7 +364,7 @@ describe("tea CLI isolation, Pi 1.9.1 passthrough, init, doctor, and trust", () 
     expect(extraArgRes.stderr).toContain("Usage: tea trust");
   });
 
-  it("loads Tea built-in (including native /plan & /btw) and @narumitw/pi-goal extensions cleanly together in Pi 1.9.1 without errors", async () => {
+  it("loads Tea built-in (including native /plan & /btw) and @narumitw/pi-goal extensions cleanly together in Pi 1.12.0 without errors", async () => {
     const goalEntry = resolveBundledGoalExtensionEntry();
     expect(goalEntry).toBeDefined();
     expect(goalEntry).toMatch(/@narumitw\/pi-goal\/dist\/index\.ts$/);

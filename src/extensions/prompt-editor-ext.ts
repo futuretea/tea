@@ -399,12 +399,12 @@ export function registerTurnHeaders(
     markPromptZoneStart(formatTurnHeaderLines(text, width, t, startedAt, opts)),
   );
 
-  // Pi's theme proxy follows theme changes. Read the effective settings once per
-  // session, not on every render of every historical message.
-  let assistant: { theme: ExtensionContext["ui"]["theme"]; codeBlockIndent?: string } | undefined;
+  // Pi's theme proxy follows theme changes; read live Markdown settings so `/settings`
+  // updates (e.g. `markdown.showLinkUrls`) take effect without restarting the session.
+  let assistant: { theme: ExtensionContext["ui"]["theme"]; cwd: string } | undefined;
   pi.on("session_start", (_event, ctx) => {
     assistant = isInteractiveTuiMode(ctx) && ctx.ui.theme
-      ? { theme: ctx.ui.theme, codeBlockIndent: pi.getSettings().markdown?.codeBlockIndent }
+      ? { theme: ctx.ui.theme, cwd: ctx.cwd }
       : undefined;
   });
 
@@ -412,9 +412,13 @@ export function registerTurnHeaders(
   function bindMarkdown(hideLive: (markdown: string) => boolean = () => false) {
     pi.registerMarkdownTransformer?.((markdown, context) => {
       if (context.messageType === "assistant") {
-        return context.isStreaming || !assistant
-          ? markdown
-          : renderAssistantMarkdown(markdown, context.availableWidth, assistant.theme, assistant.codeBlockIndent);
+        if (context.isStreaming || !assistant) return markdown;
+        const md = pi.getSettings?.().markdown;
+        return renderAssistantMarkdown(markdown, context.availableWidth, assistant.theme, {
+          codeBlockIndent: md?.codeBlockIndent,
+          cwd: assistant.cwd,
+          showLinkUrls: md?.showLinkUrls,
+        });
       }
       if (context.messageType === "assistant-thinking") return transformThinking(markdown, context);
       const paired = context.messageId ? isPaired(context.messageId) : hideLive(markdown);

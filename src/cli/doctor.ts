@@ -160,7 +160,7 @@ function collectBlockingIssues(args: {
 }): string[] {
   const issues: string[] = [];
   if (!args.nodeOk) issues.push("Node.js version must be >= 22.19.0.");
-  if (!args.piOk) issues.push("Pi runtime (>= 1.9.0) is unavailable.");
+  if (!args.piOk) issues.push("Pi runtime (>= 1.12.0) is unavailable.");
   if (args.trustCorrupt) issues.push("Project trust ledger (trust.json) is corrupted.");
   for (const err of args.configErrors) issues.push(`Config error: ${err}`);
   for (const err of args.mcpErrors ?? []) issues.push(`MCP config error: ${err}`);
@@ -282,13 +282,17 @@ async function checkConfiguredModels(
       allowModelNetwork: false,
       signal: AbortSignal.timeout(5_000),
     });
-    const registry = new ModelRegistry(runtime);
-    return {
-      subagentModelChecks: evaluateSubagentModelChecks(subagentTargets, registry),
-      routingModelChecks: evaluateRoutingModelChecks(routingTargets, registry),
-      advisorModelChecks: evaluateAdvisorModelChecks(advisorTargets, registry),
-      webCheck: evaluateWebDoctorCheck(web, configErrors, registry, env),
-    };
+    try {
+      const registry = new ModelRegistry(runtime);
+      return {
+        subagentModelChecks: evaluateSubagentModelChecks(subagentTargets, registry),
+        routingModelChecks: evaluateRoutingModelChecks(routingTargets, registry),
+        advisorModelChecks: evaluateAdvisorModelChecks(advisorTargets, registry),
+        webCheck: evaluateWebDoctorCheck(web, configErrors, registry, env),
+      };
+    } finally {
+      await runtime.dispose();
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return {
@@ -309,7 +313,7 @@ function probePiRuntime(teaHome: string, cwd: string, env: NodeJS.ProcessEnv): D
         source: piExec.source,
         path: piExec.displayPath,
         version: bundledVersion,
-        ok: isVersionAtLeast(bundledVersion, [1, 9, 0]),
+        ok: isVersionAtLeast(bundledVersion, [1, 12, 0]),
       };
     }
   }
@@ -325,7 +329,7 @@ function probePiRuntime(teaHome: string, cwd: string, env: NodeJS.ProcessEnv): D
     source: piExec.source,
     path: piExec.displayPath,
     version,
-    ok: version !== null && isVersionAtLeast(version, [1, 9, 0]),
+    ok: version !== null && isVersionAtLeast(version, [1, 12, 0]),
   };
 }
 

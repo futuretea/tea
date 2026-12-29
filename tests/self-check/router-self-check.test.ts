@@ -223,7 +223,7 @@ async function createOfflineRouterSession(args: {
   };
 }
 
-describe("offline Pi 1.9.1 smart router extension self-check", () => {
+describe("offline Pi 1.12.0 smart router extension self-check", () => {
   it("registers zero virtual models when routing.routes is unconfigured", async () => {
     const teaHome = makeTempDir("tea-rt-empty-home-");
     const cwd = makeTempDir("tea-rt-empty-cwd-");

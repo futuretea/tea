@@ -1,10 +1,17 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionToolContext,
+  PendingNamespace,
+  ToolDefinition,
+  ToolNamespace,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { runTeaMcpCommand } from "../../src/cli/mcp-command.js";
 import { resolveBundledToolBinary } from "../../src/core/config/bundled-tools.js";
@@ -14,6 +21,11 @@ import { startTeaMcpExecLogin } from "../../src/core/config/mcp/provider-cli.js"
 import { searchTeaMcpRegistry } from "../../src/core/config/mcp/registry-cli.js";
 import { buildEnsureInputFromEntry, resolveTeaMcpChildEnv } from "../../src/core/config/mcp/session-key.js";
 import { registerTeaMcpExtension } from "../../src/extensions/session/mcp/index.js";
+import {
+  type ManagedMcpServer,
+  createMcpToolRegistryState,
+  registerManagedPendingNamespace,
+} from "../../src/extensions/session/mcp/tool-adapter.js";
 
 const tempDirs: string[] = [];
 const spillFiles: string[] = [];
@@ -154,8 +166,11 @@ function createMockPi() {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
   const tools = new Map<string, ToolDefinition<any, any>>();
   const activeTools = new Set<string>(["read", "bash"]);
-  // Simulate Pi built-in codemode tool with reachesTools: true
-  tools.set("codemode", { name: "codemode", reachesTools: true } as unknown as ToolDefinition<any, any>);
+  const pendingNamespaces = new Map<string, PendingNamespace>();
+  const registeredPendingNames: string[] = [];
+  // Simulate Pi 1.12.0 built-in codemode (reachesTools: () => []) and tool_search (reachesTools: () => "all")
+  tools.set("codemode", { name: "codemode", reachesTools: () => [] } as unknown as ToolDefinition<any, any>);
+  tools.set("tool_search", { name: "tool_search", reachesTools: () => "all" } as unknown as ToolDefinition<any, any>);
 
   const pi = {
     registerCommand(name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
@@ -168,6 +183,18 @@ function createMockPi() {
     },
     registerTool(def: ToolDefinition<any, any>) {
       tools.set(def.name, def);
+    },
+    registerPendingNamespace(namespace: ToolNamespace, ready: Promise<void>) {
+      registeredPendingNames.push(namespace.name);
+      const entry: PendingNamespace = { namespace, ready: ready.then(() => undefined) };
+      pendingNamespaces.set(namespace.name, entry);
+      const end = () => {
+        if (pendingNamespaces.get(namespace.name) === entry) pendingNamespaces.delete(namespace.name);
+      };
+      entry.ready.then(end, end);
+    },
+    getPendingNamespaces() {
+      return [...pendingNamespaces.values()];
     },
     getAllTools() {
       return [...tools.values()];
@@ -187,7 +214,7 @@ function createMockPi() {
     }
   }
 
-  return { pi, commands, tools, activeTools, emit };
+  return { pi, commands, tools, activeTools, pendingNamespaces, registeredPendingNames, emit };
 }
 
 afterEach(() => {
@@ -199,6 +226,208 @@ afterEach(() => {
     const dir = tempDirs.pop();
     if (dir) rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("Pi 1.12.0 codemode pending namespace registration", () => {
+  it("declares pending namespaces for connecting indirect servers and rejects with failure or sign-in reason", async () => {
+    const mock = createMockPi();
+    const state = createMcpToolRegistryState();
+
+    // 1. Connecting codemode server registers a pending namespace and resolves once connected
+    let finishConnect!: () => void;
+    const okAttempt = new Promise<void>((resolvePromise) => { finishConnect = resolvePromise; });
+    const okServer: ManagedMcpServer = {
+      entry: { name: "docs", config: { command: "echo", exposure: "codemode" }, source: "mcp.json", scope: "global" },
+      sessionName: "s-docs",
+      state: "connecting",
+      tools: [],
+      hasResources: false,
+    };
+    registerManagedPendingNamespace(mock.pi, state, okServer, okAttempt);
+    expect(mock.pi.getPendingNamespaces().map((p) => p.namespace.name)).toEqual(["mcp__docs"]);
+    const okReady = mock.pi.getPendingNamespaces()[0]!.ready;
+    okServer.state = "connected";
+    finishConnect();
+    await expect(okReady).resolves.toBeUndefined();
+    expect(mock.pi.getPendingNamespaces()).toEqual([]);
+
+    // 2. Failed or needs-auth connection rejects pending namespace with actionable guidance
+    let finishAuth!: () => void;
+    const authAttempt = new Promise<void>((resolvePromise) => { finishAuth = resolvePromise; });
+    const authServer: ManagedMcpServer = {
+      entry: { name: "linear", config: { url: "https://mcp.linear.app", exposure: "codemode" }, source: "mcp.json", scope: "global" },
+      sessionName: "s-linear",
+      state: "connecting",
+      tools: [],
+      hasResources: false,
+    };
+    registerManagedPendingNamespace(mock.pi, state, authServer, authAttempt);
+    const authReady = mock.pi.getPendingNamespaces()[0]!.ready;
+    authServer.state = "needs-auth";
+    finishAuth();
+    await expect(authReady).rejects.toThrow("/mcp login linear");
+
+    let finishFail!: () => void;
+    const failAttempt = new Promise<void>((resolvePromise) => { finishFail = resolvePromise; });
+    const failServer: ManagedMcpServer = {
+      entry: { name: "broken", config: { command: "false", exposure: "deferred" }, source: "mcp.json", scope: "global" },
+      sessionName: "s-broken",
+      state: "connecting",
+      tools: [],
+      hasResources: false,
+    };
+    registerManagedPendingNamespace(mock.pi, state, failServer, failAttempt);
+    const failReady = mock.pi.getPendingNamespaces()[0]!.ready;
+    failServer.state = "failed";
+    failServer.error = "connection refused\nstack line 2";
+    finishFail();
+    await expect(failReady).rejects.toThrow("connection refused");
+
+    // 3. Empty/ANSI server.error sanitizes and falls back to "unknown error"; superseded attempts chain to reconnect
+    let finishSanitized!: () => void;
+    const sanitizedAttempt = new Promise<void>((resolvePromise) => { finishSanitized = resolvePromise; });
+    const sanitizedServer: ManagedMcpServer = {
+      entry: { name: "ansi", config: { command: "false", exposure: "codemode" }, source: "mcp.json", scope: "global" },
+      sessionName: "s-ansi",
+      state: "connecting",
+      tools: [],
+      hasResources: false,
+    };
+    registerManagedPendingNamespace(mock.pi, state, sanitizedServer, sanitizedAttempt);
+    const sanitizedReady = mock.pi.getPendingNamespaces()[0]!.ready;
+    sanitizedServer.state = "failed";
+    sanitizedServer.error = "\x1b[31mboom\x1b[0m";
+    finishSanitized();
+    await expect(sanitizedReady).rejects.toThrow(/^boom$/);
+
+    let finishEmpty!: () => void;
+    const emptyAttempt = new Promise<void>((resolvePromise) => { finishEmpty = resolvePromise; });
+    const emptyServer: ManagedMcpServer = {
+      entry: { name: "emptyerr", config: { command: "false", exposure: "codemode" }, source: "mcp.json", scope: "global" },
+      sessionName: "s-emptyerr",
+      state: "connecting",
+      tools: [],
+      hasResources: false,
+    };
+    registerManagedPendingNamespace(mock.pi, state, emptyServer, emptyAttempt);
+    const emptyReady = mock.pi.getPendingNamespaces()[0]!.ready;
+    emptyServer.state = "failed";
+    emptyServer.error = "";
+    finishEmpty();
+    await expect(emptyReady).rejects.toThrow("unknown error");
+
+    let finishFirst!: () => void;
+    let finishSecond!: () => void;
+    const firstAttempt = new Promise<void>((resolvePromise) => { finishFirst = resolvePromise; });
+    const secondAttempt = new Promise<void>((resolvePromise) => { finishSecond = resolvePromise; });
+    const token1 = Symbol("a1");
+    const token2 = Symbol("a2");
+    const reconnServer: ManagedMcpServer = {
+      entry: { name: "reconn", config: { command: "echo", exposure: "codemode" }, source: "mcp.json", scope: "global" },
+      sessionName: "s-reconn",
+      state: "connecting",
+      tools: [],
+      hasResources: false,
+      attempt: token1,
+      ready: firstAttempt,
+    };
+    registerManagedPendingNamespace(mock.pi, state, reconnServer, firstAttempt, token1);
+    const firstPending = mock.pi.getPendingNamespaces()[0]!.ready;
+    reconnServer.attempt = token2;
+    reconnServer.ready = secondAttempt;
+    registerManagedPendingNamespace(mock.pi, state, reconnServer, secondAttempt, token2);
+    let firstSettled = false;
+    void firstPending.then(() => { firstSettled = true; }, () => { firstSettled = true; });
+    finishFirst();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(firstSettled).toBe(false);
+    reconnServer.state = "connected";
+    finishSecond();
+    await expect(firstPending).resolves.toBeUndefined();
+
+    // 4. Direct-only servers do not register as pending namespaces
+    const directServer: ManagedMcpServer = {
+      entry: { name: "direct-only", config: { command: "echo", exposure: "direct" }, source: "mcp.json", scope: "global" },
+      sessionName: "s-direct",
+      state: "connecting",
+      tools: [],
+      hasResources: false,
+    };
+    registerManagedPendingNamespace(mock.pi, state, directServer, Promise.resolve());
+    expect(mock.registeredPendingNames).not.toContain("mcp__direct_only");
+  });
+
+  it("deduplicates pending namespaces in before_agent_start, skips codemode wait, and aborts pending connect on disable", async () => {
+    const teaHome = makeTempDir("tea-pending-abort-home-");
+    const repo = makeTempDir("tea-pending-abort-repo-");
+    const slowBin = join(teaHome, "slow-tea-mcp.mjs");
+    writeFileSync(
+      slowBin,
+      `#!/usr/bin/env node
+if (process.argv.includes("--help") || process.argv.includes("--version")) {
+  console.log("tea-mcp 0.2.0");
+  process.exit(0);
+}
+// Hang session ensure until killed by per-attempt AbortSignal.
+setInterval(() => {}, 60_000);
+`,
+      "utf8",
+    );
+    chmodSync(slowBin, 0o755);
+    writeFileSync(
+      join(teaHome, "mcp.json"),
+      JSON.stringify({ mcpServers: { slow: { command: "echo", exposure: "codemode" } } }, null, 2),
+      "utf8",
+    );
+
+    const env: NodeJS.ProcessEnv = { ...process.env, TEA_HOME: teaHome, TEA_MCP_BIN: slowBin };
+    const mock = createMockPi();
+    const { active, manager } = registerTeaMcpExtension(mock.pi, env);
+    expect(active).toBe(true);
+    expect(manager).toBeDefined();
+    try {
+      const ctx = { cwd: repo, hasUI: false } as unknown as ExtensionContext;
+      await mock.emit("session_start", {}, ctx);
+      // Wait for startSession to spawn the background connect attempt
+      await new Promise((r) => setTimeout(r, 80));
+      const pending = mock.pi.getPendingNamespaces();
+      expect(pending.map((p) => p.namespace.name)).toEqual(["mcp__slow"]);
+      const pendingReady = pending[0]!.ready;
+
+      // before_agent_start excludes still-connecting pending namespaces from sections.mcp_servers when codemode is present
+      const sections: Record<string, string | undefined> = { codemode: "enabled" };
+      await mock.emit("before_agent_start", { systemPromptOptions: { sections } }, ctx);
+      expect(sections.mcp_servers).toBeUndefined();
+
+      // codemode tool_call (reachesTools: () => []) does NOT block on slow connecting server
+      const codemodeStart = Date.now();
+      await mock.emit("tool_call", { toolName: "codemode", input: { code: "return 1;" } }, ctx);
+      expect(Date.now() - codemodeStart).toBeLessThan(1_000);
+
+      // tool_search tool_call (reachesTools: () => "all") DOES wait until cancelled by AbortSignal
+      const toolSearchAbort = new AbortController();
+      let toolSearchDone = false;
+      const toolSearchPromise = mock
+        .emit("tool_call", { toolName: "tool_search", input: { query: "slow" } }, { ...ctx, signal: toolSearchAbort.signal })
+        .then(() => { toolSearchDone = true; });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(toolSearchDone).toBe(false);
+      toolSearchAbort.abort();
+      await toolSearchPromise;
+      expect(toolSearchDone).toBe(true);
+
+      // Disabling a connecting server immediately aborts its in-flight ensure and rejects/removes the pending namespace
+      const disableStart = Date.now();
+      const err = await manager!.setEnabled("slow", false);
+      expect(err).toBeUndefined();
+      await expect(pendingReady).rejects.toThrow("server is disabled");
+      expect(Date.now() - disableStart).toBeLessThan(3_000);
+      expect(mock.pi.getPendingNamespaces()).toEqual([]);
+    } finally {
+      await manager!.shutdown();
+    }
+  });
 });
 
 const capableBin = resolveCapableTeaMcpBin();
@@ -240,7 +469,10 @@ describe.skipIf(!capableBin)("cross-repo unified MCP bridge E2E (tea <-> tea-mcp
       const mockToolCtx = mockCtx as unknown as ExtensionToolContext;
 
       await firstPi.emit("session_start", {}, mockCtx);
+      // Connecting codemode server registers a pending namespace before connection settles
+      expect(firstPi.registeredPendingNames).toContain("mcp__demo");
       await firstExt.manager!.waitForAllEnabled(15_000);
+      expect(firstPi.pi.getPendingNamespaces()).toEqual([]);
 
       // Verify prompt section, codemode auto-activation, and tool metadata
       const promptEvent = { systemPromptOptions: { sections: {} as Record<string, string> } };
@@ -250,7 +482,7 @@ describe.skipIf(!capableBin)("cross-repo unified MCP bridge E2E (tea <-> tea-mcp
 
       const echoTool = firstPi.tools.get("mcp__demo__echo");
       expect(echoTool).toBeDefined();
-      // Pi 1.9.1 maps codemode -> deferred so createCodemodeSection lists only the namespace
+      // Pi 1.12.0 maps codemode -> deferred so createCodemodeSection lists only the namespace
       expect(echoTool?.exposure).toBe("deferred");
       expect((echoTool?.namespace as { name?: string })?.name).toBe("mcp__demo");
       expect((echoTool?.annotations as { readOnlyHint?: boolean })?.readOnlyHint).toBe(true);

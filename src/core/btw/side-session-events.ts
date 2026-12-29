@@ -243,6 +243,7 @@ export function buildBtwSessionHandle(
   run: BtwRunState,
   onEvent?: (event: BtwStreamEvent) => void,
   onUsage?: (record: UsageRecord) => void,
+  ownsModelRuntime = false,
 ): BtwSideSession {
   const exchanges: BtwExchange[] = [];
   const unsub = subscribeBtwSessionEvents(session, run, mode, onEvent, onUsage);
@@ -284,6 +285,9 @@ export function buildBtwSessionHandle(
       run.disposed = true;
       unsub();
       session.dispose();
+      if (ownsModelRuntime && typeof session.modelRuntime?.dispose === "function") {
+        void session.modelRuntime.dispose().catch(() => undefined);
+      }
     },
   };
 }

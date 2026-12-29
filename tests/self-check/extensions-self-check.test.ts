@@ -255,7 +255,7 @@ function createMockExtensionHarness(env: NodeJS.ProcessEnv): MockHarness {
   };
 }
 
-describe("offline Pi 1.9.0 extensions self-check suite", () => {
+describe("offline Pi 1.12.0 extensions self-check suite", () => {
   it("registers builtin commands/tools and handles zero-mount & 3-tier mounted skills idempotently across /reload (S3, Seam #2)", async () => {
     const teaHome = makeTempDir("tea-sc-mounts-home-");
     const repo = makeTempDir("tea-sc-mounts-repo-");
