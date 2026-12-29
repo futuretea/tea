@@ -23,6 +23,7 @@ export interface CodeBlockCopyEntryData {
   readonly messageId?: string;
   readonly longReply?: boolean;
   readonly replyLines?: number;
+  readonly copyReply?: boolean;
 }
 
 const MAX_LANG_LEN = 16;
@@ -147,9 +148,10 @@ function parseNonEmptyTrimmed(raw: unknown): string | undefined {
 export function buildCodeBlockCopyEntryData(
   blocks: readonly ExtractedCodeBlock[],
   messageId?: string,
-  options?: { readonly longReply?: boolean; readonly replyLines?: number },
+  options?: { readonly longReply?: boolean; readonly replyLines?: number; readonly copyReply?: boolean },
 ): CodeBlockCopyEntryData {
   const longReply = options?.longReply === true;
+  const copyReply = options?.copyReply === true;
   const replyLines = parsePositiveInt(options?.replyLines);
   return {
     count: blocks.length,
@@ -158,6 +160,7 @@ export function buildCodeBlockCopyEntryData(
     ...(messageId ? { messageId } : {}),
     ...(longReply ? { longReply: true } : {}),
     ...(longReply && replyLines !== undefined ? { replyLines } : {}),
+    ...(copyReply ? { copyReply: true } : {}),
   };
 }
 
@@ -178,10 +181,12 @@ export function parseCodeBlockCopyEntryData(raw: unknown): CodeBlockCopyEntryDat
     messageId?: unknown;
     longReply?: unknown;
     replyLines?: unknown;
+    copyReply?: unknown;
   };
   const longReply = rec.longReply === true;
+  const copyReply = rec.copyReply === true;
   if (typeof rec.count !== "number" || !Number.isInteger(rec.count) || rec.count < 0) return undefined;
-  if (rec.count === 0 && !longReply) return undefined;
+  if (rec.count === 0 && !longReply && !copyReply) return undefined;
   const messageId = parseNonEmptyTrimmed(rec.messageId);
   const replyLines = parsePositiveInt(rec.replyLines);
   return {
@@ -191,6 +196,7 @@ export function parseCodeBlockCopyEntryData(raw: unknown): CodeBlockCopyEntryDat
     ...(messageId ? { messageId } : {}),
     ...(longReply ? { longReply: true } : {}),
     ...(longReply && replyLines !== undefined ? { replyLines } : {}),
+    ...(copyReply ? { copyReply: true } : {}),
   };
 }
 

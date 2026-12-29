@@ -19,6 +19,7 @@ const DEFAULT_PREVIEW_LINES = 8;
 
 export type CodeBlockBarHit =
   | { readonly kind: "top" }
+  | { readonly kind: "reply" }
   | { readonly kind: "copy"; readonly index: number }
   | { readonly kind: "more" };
 
@@ -35,6 +36,11 @@ export function isSameCodeBlockBarHit(a: CodeBlockBarHit | undefined, b: CodeBlo
 
 function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
+}
+
+function formatReplyCopyButtonPlain(hasCodeBlocks: boolean, copied: boolean): string {
+  if (copied) return hasCodeBlocks ? "[copied reply ✓]" : "[copied ✓]";
+  return hasCodeBlocks ? "[copy reply]" : "[copy]";
 }
 
 function formatBlockButtonPlain(
@@ -152,9 +158,47 @@ function appendCopyBlockChips(args: {
   }
 }
 
+interface BarRenderCursor {
+  cursorX: number;
+  hasChip: boolean;
+}
+
+function appendLeadingBarChip(
+  state: BarRenderCursor,
+  args: {
+    readonly rawPlain: string;
+    readonly copied: boolean;
+    readonly hit: CodeBlockBarHit;
+    readonly hoveredHit?: CodeBlockBarHit;
+    readonly safeWidth: number;
+    readonly theme: FooterThemeAdapter;
+    readonly parts: string[];
+    readonly hits: MouseHitBox<CodeBlockBarHit>[];
+  },
+): void {
+  if (state.hasChip && state.cursorX + 6 > args.safeWidth) return;
+  if (state.hasChip) {
+    args.parts.push("  ");
+    state.cursorX += 2;
+  }
+  state.cursorX = appendBarChip({
+    rawPlain: args.rawPlain,
+    maxBudget: Math.max(1, args.safeWidth - state.cursorX),
+    cursorX: state.cursorX,
+    safeWidth: args.safeWidth,
+    copied: args.copied,
+    hovered: isSameCodeBlockBarHit(args.hoveredHit, args.hit),
+    hit: args.hit,
+    theme: args.theme,
+    parts: args.parts,
+    hits: args.hits,
+  });
+  state.hasChip = true;
+}
+
 /**
  * Renders a quiet, single-line clickable action bar placed underneath an assistant reply
- * (jump-to-top chip for long replies and/or copy chips for fenced code blocks).
+ * (jump-to-top chip for long replies, full-reply copy chip, and/or copy chips for fenced code blocks).
  */
 export function renderCodeBlockCopyBar(params: {
   readonly blocks: ReadonlyArray<{ readonly lang: string; readonly lineCount: number }>;
@@ -163,35 +207,43 @@ export function renderCodeBlockCopyBar(params: {
   readonly hoveredHit?: CodeBlockBarHit;
   readonly copiedIndex?: number;
   readonly showScrollTop?: boolean;
+  readonly showCopyReply?: boolean;
+  readonly copiedReply?: boolean;
   readonly theme: FooterThemeAdapter;
 }): CodeBlockCopyBarRenderResult {
   const safeWidth = Math.max(0, Math.floor(params.width));
   const showTop = params.showScrollTop === true;
-  if (safeWidth === 0 || (!showTop && params.blocks.length === 0)) return { lines: [], hits: [] };
+  const showCopyReply = params.showCopyReply === true;
+  if (safeWidth === 0 || (!showTop && !showCopyReply && params.blocks.length === 0)) return { lines: [], hits: [] };
 
   const rawPad = Math.max(0, Math.floor(params.outputPad ?? 1));
   const padLen = safeWidth > rawPad ? rawPad : 0;
   const parts: string[] = [" ".repeat(padLen)];
   const hits: MouseHitBox<CodeBlockBarHit>[] = [];
-  let cursorX = padLen;
+  const state: BarRenderCursor = { cursorX: padLen, hasChip: false };
 
   if (showTop) {
-    const topHit: CodeBlockBarHit = { kind: "top" };
-    cursorX = appendBarChip({
-      rawPlain: "[↑ Top]",
-      maxBudget: Math.max(1, safeWidth - cursorX),
-      cursorX, safeWidth, copied: false, hovered: isSameCodeBlockBarHit(params.hoveredHit, topHit), hit: topHit, theme: params.theme, parts, hits,
+    appendLeadingBarChip(state, {
+      rawPlain: "[↑ Top]", copied: false, hit: { kind: "top" },
+      hoveredHit: params.hoveredHit, safeWidth, theme: params.theme, parts, hits,
     });
   }
 
-  const copyStartX = showTop ? cursorX + 2 : cursorX;
-  if (params.blocks.length > 0 && (!showTop || copyStartX + 4 <= safeWidth)) {
-    if (showTop) {
+  if (showCopyReply) {
+    appendLeadingBarChip(state, {
+      rawPlain: formatReplyCopyButtonPlain(params.blocks.length > 0, params.copiedReply === true),
+      copied: params.copiedReply === true, hit: { kind: "reply" },
+      hoveredHit: params.hoveredHit, safeWidth, theme: params.theme, parts, hits,
+    });
+  }
+
+  if (params.blocks.length > 0 && (!state.hasChip || state.cursorX + 6 <= safeWidth)) {
+    if (state.hasChip) {
       parts.push("  ");
-      cursorX += 2;
+      state.cursorX += 2;
     }
     appendCopyBlockChips({
-      blocks: params.blocks, safeWidth, cursorX, hoveredHit: params.hoveredHit, copiedIndex: params.copiedIndex, theme: params.theme, parts, hits,
+      blocks: params.blocks, safeWidth, cursorX: state.cursorX, hoveredHit: params.hoveredHit, copiedIndex: params.copiedIndex, theme: params.theme, parts, hits,
     });
   }
 

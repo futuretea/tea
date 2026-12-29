@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerAskUserExtension } from "./tui/ask-user-ext.js";
 import { registerBgTasksExtension } from "./tui/bg-tasks-ext.js";
-import { registerCodeBlockCopyExtension } from "./tui/codeblock-copy-ext.js";
+import { registerCodeBlockCopyExtension } from "./tui/code-copy/index.js";
 import { registerContextViewerExtension } from "./tui/context/index.js";
 import { registerHtmlViewExtension } from "./tui/html-view/index.js";
 import { registerNovelExtension } from "./tui/novel/index.js";

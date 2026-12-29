@@ -18,7 +18,7 @@ import { type FooterThemeAdapter, measureVisibleWidth, stripAnsi } from "../../s
 import {
   TeaCodeBlockPickerPanel,
   registerCodeBlockCopyExtension,
-} from "../../src/extensions/tui/codeblock-copy-ext.js";
+} from "../../src/extensions/tui/code-copy/index.js";
 import { TranscriptViewportController } from "../../src/extensions/tui/terminal-ux/viewport-scroll.js";
 
 const THEME: FooterThemeAdapter = {
@@ -297,12 +297,14 @@ describe("Assistant Markdown code block extraction, copy bar, and /code picker",
           { index: 1, lang: "bash", code: "echo hi", lineCount: 1, previewLine: "echo hi" },
         ],
         "a1",
+        { copyReply: true },
       ),
     );
-    // Entry data stores lightweight metadata only, never raw code strings
+    // Entry data stores lightweight metadata only, never raw reply or code strings
     expect(JSON.stringify(appended[0]?.data)).not.toContain("const x = 42;");
+    expect(JSON.stringify(appended[0]?.data)).not.toContain("One:");
 
-    // Simulate reload: fresh plain-cloned entry.data (not in liveEntryBlocks WeakMap) resolves lazily via messageId
+    // Simulate reload: fresh plain-cloned entry.data (not in liveEntryBlocks/liveEntryText WeakMaps) resolves lazily via messageId
     const reloadedData = JSON.parse(JSON.stringify(appended[0]?.data));
     branchEntries.push({ id: "c1", type: "custom", customType: CODEBLOCK_COPY_ENTRY_TYPE, data: reloadedData });
     const renderer = entryRenderers.get(CODEBLOCK_COPY_ENTRY_TYPE)!;
@@ -311,20 +313,34 @@ describe("Assistant Markdown code block extraction, copy bar, and /code picker",
       handleMouse(e: unknown): unknown;
     };
     const barLines = barComp.render(80).map(stripAnsi);
+    expect(barLines[0]).toContain("[copy reply]");
     const btn2X = barLines[0]!.indexOf("[copy #2 bash");
     expect(btn2X).toBeGreaterThan(0);
 
-    // Hover highlights button, click copies block #2 and switches label to [copied #2 ✓]
-    expect(barComp.handleMouse({ type: "move", button: "none", x: btn2X + 2, y: 0 })).toEqual({ handled: true, render: true });
-    expect(barComp.handleMouse({ type: "click", button: "left", x: btn2X + 2, y: 0 })).toEqual({ handled: true, render: true });
+    // Clicking [copy reply] copies full visible reply lazily after reload and flashes [copied reply ✓]
+    const replyX = barLines[0]!.indexOf("[copy reply]") + 2;
+    expect(barComp.handleMouse({ type: "click", button: "left", x: replyX, y: 0 })).toEqual({ handled: true, render: true });
     await Promise.resolve();
-    expect(copied).toEqual(["echo hi"]);
-    expect(stripAnsi(barComp.render(80)[0]!)).toContain("[copied #2 ✓]");
+    expect(copied.at(-1)).toBe("One:\n```ts\nconst x = 42;\n```\nTwo:\n```bash\necho hi\n```");
+    const afterReplyLine = stripAnsi(barComp.render(80)[0]!);
+    expect(afterReplyLine).toContain("[copied reply ✓]");
+
+    // Hover highlights button, click copies block #2 and switches label to [copied #2 ✓]
+    const liveBtn2X = afterReplyLine.indexOf("[copy #2 bash");
+    expect(liveBtn2X).toBeGreaterThan(0);
+    expect(barComp.handleMouse({ type: "move", button: "none", x: liveBtn2X + 2, y: 0 })).toEqual({ handled: true, render: true });
+    expect(barComp.handleMouse({ type: "click", button: "left", x: liveBtn2X + 2, y: 0 })).toEqual({ handled: true, render: true });
+    await Promise.resolve();
+    expect(copied.at(-1)).toBe("echo hi");
+    const afterBlock2Line = stripAnsi(barComp.render(80)[0]!);
+    expect(afterBlock2Line).toContain("[copied #2 ✓]");
+    expect(afterBlock2Line).not.toContain("[copied reply ✓]");
 
     // Synchronous copyFn throw is caught cleanly, clears [copied] state, triggers re-render, and notifies error
     shouldThrowSync = true;
     const prevRenders = statusRenders;
-    expect(barComp.handleMouse({ type: "click", button: "left", x: btn2X + 2, y: 0 })).toEqual({ handled: true, render: true });
+    const copiedBtn2X = afterBlock2Line.indexOf("[copied #2 ✓]");
+    expect(barComp.handleMouse({ type: "click", button: "left", x: copiedBtn2X + 2, y: 0 })).toEqual({ handled: true, render: true });
     await new Promise((r) => setTimeout(r, 10));
     expect(stripAnsi(barComp.render(80)[0]!)).not.toContain("[copied");
     expect(statusRenders).toBeGreaterThan(prevRenders);
@@ -360,33 +376,46 @@ describe("Assistant Markdown code block extraction, copy bar, and /code picker",
     expect(topOnly.hits).toHaveLength(1);
     expect(topOnly.hits[0]?.value).toEqual({ kind: "top" });
 
+    const topAndReply = renderCodeBlockCopyBar({ blocks: [], width: 80, showScrollTop: true, showCopyReply: true, theme: THEME });
+    expect(stripAnsi(topAndReply.lines[0]!)).toBe(" [↑ Top]  [copy]");
+    expect(topAndReply.hits.map((h) => h.value)).toEqual([{ kind: "top" }, { kind: "reply" }]);
+
+    const replyOnly = renderCodeBlockCopyBar({ blocks: [], width: 80, showCopyReply: true, copiedReply: true, theme: THEME });
+    expect(stripAnsi(replyOnly.lines[0]!)).toBe(" [copied ✓]");
+
     const combined = renderCodeBlockCopyBar({
       blocks: [{ lang: "ts", lineCount: 12 }, { lang: "sh", lineCount: 3 }],
       width: 80,
       showScrollTop: true,
+      showCopyReply: true,
       theme: THEME,
     });
-    expect(stripAnsi(combined.lines[0]!)).toBe(" [↑ Top]  [copy #1 ts · 12L]  [copy #2 sh · 3L]");
+    expect(stripAnsi(combined.lines[0]!)).toBe(" [↑ Top]  [copy reply]  [copy #1 ts · 12L]  [copy #2 sh · 3L]");
     expect(combined.hits.map((h) => h.value)).toEqual([
       { kind: "top" },
+      { kind: "reply" },
       { kind: "copy", index: 0 },
       { kind: "copy", index: 1 },
     ]);
 
-    for (const w of [1, 10, 20, 38, 40, 80, 120]) {
+    for (const w of [1, 10, 20, 38, 40, 60, 80, 120]) {
       const res = renderCodeBlockCopyBar({
         blocks: [{ lang: "typescript", lineCount: 12 }, { lang: "bash", lineCount: 3 }],
         width: w,
         showScrollTop: true,
+        showCopyReply: true,
         theme: THEME,
       });
       expect(res.lines.every((l) => measureVisibleWidth(l) <= w)).toBe(true);
     }
 
-    // 2. Entry schema allows count === 0 only when longReply === true
+    // 2. Entry schema allows count === 0 when longReply or copyReply is true
     expect(parseCodeBlockCopyEntryData({ count: 0, langs: [], lineCounts: [] })).toBeUndefined();
     expect(parseCodeBlockCopyEntryData({ count: 0, langs: [], lineCounts: [], longReply: true, replyLines: 60 })).toEqual({
       count: 0, langs: [], lineCounts: [], longReply: true, replyLines: 60,
+    });
+    expect(parseCodeBlockCopyEntryData({ count: 0, langs: [], lineCounts: [], copyReply: true })).toEqual({
+      count: 0, langs: [], lineCounts: [], copyReply: true,
     });
 
     // 3. End-to-end turn_end appends long-reply bar without code blocks, ignores tool-call turns, and scrolls on [↑ Top] click
@@ -450,7 +479,7 @@ describe("Assistant Markdown code block extraction, copy bar, and /code picker",
       handleMouse(e: unknown): unknown;
     };
     const barLines = barComp.render(80).map(stripAnsi);
-    expect(barLines[0]).toBe(" [↑ Top]");
+    expect(barLines[0]).toBe(" [↑ Top]  [copy]");
     const topX = barLines[0]!.indexOf("[↑ Top]") + 2;
     expect(barComp.handleMouse({ type: "click", button: "left", x: topX, y: 0, screenY: 22 })).toEqual({ handled: true, render: true });
     expect(scrollDeltas).toHaveLength(1);
@@ -482,9 +511,15 @@ describe("Assistant Markdown code block extraction, copy bar, and /code picker",
     multiBar.handleMouse({ type: "click", button: "left", x: multiLine.indexOf("[↑ Top]") + 2, y: 0, screenY: 22 });
     expect(scrollDeltas[0]!).toBe(22 - ((multiParsed.replyLines ?? 0) + 2));
 
-    // In non-fullscreen regular mode (no scrollBy), long-reply-only entry renders nothing (undefined)
+    // In non-fullscreen regular mode (no scrollBy), legacy long-reply-only entry (without copyReply) renders nothing (undefined),
+    // while entries with copyReply still render [copy] cleanly.
+    const legacyLongOnlyData = { count: 0, langs: [], lineCounts: [], longReply: true, replyLines: parsed.replyLines, messageId: "a-long" };
     viewport.attachTui({ mode: "regular", terminal: { rows: 30, columns: 80 } });
-    expect(renderer({ id: "c-long", data: appended[0]?.data }, { expanded: false, outputPad: 1 }, THEME)).toBeUndefined();
+    expect(renderer({ id: "c-long-legacy", data: legacyLongOnlyData }, { expanded: false, outputPad: 1 }, THEME)).toBeUndefined();
+    const regCopyBar = renderer({ id: "c-long", data: appended[0]?.data }, { expanded: false, outputPad: 1 }, THEME) as {
+      render(w: number): string[];
+    };
+    expect(regCopyBar.render(80).map(stripAnsi)).toEqual([" [copy]"]);
 
     // Simulate Pi's CustomEntryComponent (hasContent() -> mount in chatContainer -> invalidate() -> rebuild())
     // during renderBeforeBind (/reload or /resume) for BOTH fullscreen and regular modes.
@@ -503,7 +538,7 @@ describe("Assistant Markdown code block extraction, copy bar, and /code picker",
 
     // Fullscreen reload/resume: mounted before attach, empty until attached, then shows [↑ Top] after invalidate()
     viewport.detach();
-    const fsHost = makeCustomEntryHarness({ id: "c-long", data: appended[0]?.data });
+    const fsHost = makeCustomEntryHarness({ id: "c-long-legacy", data: legacyLongOnlyData });
     expect(fsHost.hasContent()).toBe(true);
     expect(fsHost.render(80)).toEqual([""]);
     let fsInvalidated = 0;
@@ -522,9 +557,9 @@ describe("Assistant Markdown code block extraction, copy bar, and /code picker",
     expect(fsHost.hasContent()).toBe(true);
     expect(fsHost.render(80).map(stripAnsi)).toEqual(["", " [↑ Top]"]);
 
-    // Regular-mode reload/resume: mounted before attach, then cleared to 0 rows (no stray Spacer) after invalidate()
+    // Regular-mode reload/resume: legacy longReply-only entry clears to 0 rows (no stray Spacer) after invalidate()
     viewport.detach();
-    const regHost = makeCustomEntryHarness({ id: "c-long", data: appended[0]?.data });
+    const regHost = makeCustomEntryHarness({ id: "c-long-legacy", data: legacyLongOnlyData });
     expect(regHost.hasContent()).toBe(true);
     let regInvalidated = 0;
     viewport.attachTui({
@@ -564,6 +599,94 @@ describe("Assistant Markdown code block extraction, copy bar, and /code picker",
     const pad0Bar = pad0Renderers.get(CODEBLOCK_COPY_ENTRY_TYPE)!({ id: "c-pad0", data: pad0Appended[0]?.data }, { expanded: false }, THEME) as {
       render(w: number): string[];
     };
-    expect(stripAnsi(pad0Bar.render(80)[0]!)).toBe("[↑ Top]");
+    expect(stripAnsi(pad0Bar.render(80)[0]!)).toBe("[↑ Top]  [copy]");
+  });
+
+  it("adds one-click [copy] for short final replies in fullscreen & regular TUI, excludes thinking, and handles missing text or copy errors", async () => {
+    const handlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => unknown>>();
+    const entryRenderers = new Map<string, Function>();
+    const appended: Array<{ type: string; data: unknown }> = [];
+    const copied: string[] = [];
+    const notices: Array<{ msg: string; level?: string }> = [];
+    let shouldFail = false;
+
+    const pi = {
+      on(ev: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(ev) ?? [];
+        list.push(fn);
+        handlers.set(ev, list);
+      },
+      registerCommand() {},
+      registerEntryRenderer(type: string, fn: Function) { entryRenderers.set(type, fn); },
+      appendEntry(type: string, data: unknown) { appended.push({ type, data }); },
+    } as unknown as ExtensionAPI;
+
+    const viewport = new TranscriptViewportController();
+    viewport.attachTui({ mode: "fullscreen", terminal: { rows: 35, columns: 80 }, isFollowingOutput: true, scrollBy: () => {}, scrollToBottom: () => {} });
+    registerCodeBlockCopyExtension(pi, (text) => {
+      if (shouldFail) throw new Error("clipboard denied");
+      copied.push(text);
+    }, viewport);
+
+    const shortMsg = {
+      id: "a-short",
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "private reasoning" },
+          { type: "text", text: "Short final reply without code." },
+        ],
+      },
+    };
+    const branchEntries: unknown[] = [shortMsg];
+    const ctx = {
+      mode: "tui",
+      hasUI: true,
+      sessionManager: { getBranch: () => branchEntries, getEntries: () => branchEntries },
+      ui: { notify: (msg: string, level?: string) => notices.push({ msg, level }), setStatus: () => {} },
+    } as unknown as ExtensionContext;
+
+    for (const fn of handlers.get("turn_end") ?? []) await fn({ message: shortMsg.message, messageEntryId: "a-short" }, ctx);
+    expect(appended).toHaveLength(1);
+    expect(parseCodeBlockCopyEntryData(appended[0]?.data)).toEqual({
+      count: 0, langs: [], lineCounts: [], messageId: "a-short", copyReply: true,
+    });
+    expect(JSON.stringify(appended[0]?.data)).not.toContain("Short final reply");
+    // Latest reply scroll tracking knows an action bar is mounted even on short non-code replies
+    expect(viewport.getLatestReply()?.hasBar).toBe(true);
+
+    const renderer = entryRenderers.get(CODEBLOCK_COPY_ENTRY_TYPE)!;
+    const reloadedData = JSON.parse(JSON.stringify(appended[0]?.data));
+    const barComp = renderer({ id: "c-short", data: reloadedData }, { expanded: false, outputPad: 1 }, THEME) as {
+      render(w: number): string[];
+      handleMouse(e: unknown): unknown;
+    };
+    expect(barComp.render(80).map(stripAnsi)).toEqual([" [copy]"]);
+
+    // Click copies visible text only (never thinking) and flashes [copied ✓]
+    expect(barComp.handleMouse({ type: "click", button: "left", x: 3, y: 0 })).toEqual({ handled: true, render: true });
+    await Promise.resolve();
+    expect(copied).toEqual(["Short final reply without code."]);
+    expect(barComp.render(80).map(stripAnsi)).toEqual([" [copied ✓]"]);
+
+    // Copy failure rolls back flash and notifies error
+    shouldFail = true;
+    expect(barComp.handleMouse({ type: "click", button: "left", x: 3, y: 0 })).toEqual({ handled: true, render: true });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(barComp.render(80).map(stripAnsi)).toEqual([" [copy]"]);
+    expect(notices.some((n) => n.level === "error" && n.msg.includes("clipboard denied"))).toBe(true);
+    shouldFail = false;
+
+    // Missing owning reply on pruned branch warns cleanly without calling copyFn or flashing
+    branchEntries.length = 0;
+    const prunedBar = renderer({ id: "c-pruned", data: JSON.parse(JSON.stringify(appended[0]?.data)) }, { expanded: false, outputPad: 1 }, THEME) as {
+      render(w: number): string[];
+      handleMouse(e: unknown): unknown;
+    };
+    expect(prunedBar.render(80).map(stripAnsi)).toEqual([" [copy]"]);
+    expect(prunedBar.handleMouse({ type: "click", button: "left", x: 3, y: 0 })).toEqual({ handled: true, render: false });
+    expect(prunedBar.render(80).map(stripAnsi)).toEqual([" [copy]"]);
+    expect(notices.some((n) => n.level === "warning" && n.msg.includes("no longer available"))).toBe(true);
   });
 });

@@ -274,10 +274,11 @@ export function evaluateLongAssistantReply(params: {
   readonly hasToolCalls: boolean;
   readonly messageId: string | undefined;
   readonly hasCodeBlocks: boolean;
+  readonly hasActionBar?: boolean;
   readonly outputPad?: number;
   readonly codeBlockIndent?: string;
 }): { readonly longReply: boolean; readonly replyLines?: number } {
-  const { viewport, text, hasToolCalls, messageId, hasCodeBlocks, outputPad, codeBlockIndent } = params;
+  const { viewport, text, hasToolCalls, messageId, hasCodeBlocks, hasActionBar, outputPad, codeBlockIndent } = params;
   if (!viewport) return { longReply: false };
   if (!viewport.isFullscreenScrollable() || hasToolCalls || !text.trim()) {
     viewport.clearLatestReply();
@@ -296,7 +297,7 @@ export function evaluateLongAssistantReply(params: {
     messageId,
     width: contentWidth,
     rowCount: replyLines,
-    hasBar: hasCodeBlocks || longReply,
+    hasBar: hasActionBar ?? (hasCodeBlocks || longReply),
     outputPad: pad,
     codeBlockIndent,
     resolveText: () => text,
