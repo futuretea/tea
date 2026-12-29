@@ -18,6 +18,7 @@ const DEFAULT_PICKER_LIST_ROWS = 6;
 const DEFAULT_PREVIEW_LINES = 8;
 
 export type CodeBlockBarHit =
+  | { readonly kind: "top" }
   | { readonly kind: "copy"; readonly index: number }
   | { readonly kind: "more" };
 
@@ -106,51 +107,36 @@ function appendBarChip(args: {
   return args.cursorX + w;
 }
 
-/**
- * Renders a quiet, single-line clickable copy bar placed underneath an assistant reply
- * that contains Markdown fenced code blocks.
- */
-export function renderCodeBlockCopyBar(params: {
+function appendCopyBlockChips(args: {
   readonly blocks: ReadonlyArray<{ readonly lang: string; readonly lineCount: number }>;
-  readonly width: number;
-  readonly outputPad?: number;
+  readonly safeWidth: number;
+  readonly cursorX: number;
   readonly hoveredHit?: CodeBlockBarHit;
   readonly copiedIndex?: number;
   readonly theme: FooterThemeAdapter;
-}): CodeBlockCopyBarRenderResult {
-  const safeWidth = Math.max(0, Math.floor(params.width));
-  if (safeWidth === 0 || params.blocks.length === 0) return { lines: [], hits: [] };
-
-  const padLen = Math.max(0, Math.floor(params.outputPad ?? 1));
-  const total = params.blocks.length;
-  const shown = countVisibleCopyButtons(params.blocks, safeWidth, padLen, params.copiedIndex);
+  readonly parts: string[];
+  readonly hits: MouseHitBox<CodeBlockBarHit>[];
+}): void {
+  const { blocks, safeWidth, hoveredHit, copiedIndex, theme, parts, hits } = args;
+  let cursorX = args.cursorX;
+  const total = blocks.length;
+  const shown = countVisibleCopyButtons(blocks, safeWidth, cursorX, copiedIndex);
   const hidden = total - shown;
   const morePlain = hidden > 0 ? `[+${hidden} more…]` : "";
   const reservedMoreW = hidden > 0 ? 2 + measureVisibleWidth(morePlain) : 0;
-
-  const parts: string[] = [" ".repeat(padLen)];
-  const hits: MouseHitBox<CodeBlockBarHit>[] = [];
-  let cursorX = padLen;
 
   for (let i = 0; i < shown; i += 1) {
     if (i > 0) {
       parts.push("  ");
       cursorX += 2;
     }
-    const copied = params.copiedIndex === i;
+    const copied = copiedIndex === i;
     const hit: CodeBlockBarHit = { kind: "copy", index: i };
     const reserveTail = i === shown - 1 ? reservedMoreW : 0;
     cursorX = appendBarChip({
-      rawPlain: formatBlockButtonPlain(params.blocks[i]!, i, total, copied),
+      rawPlain: formatBlockButtonPlain(blocks[i]!, i, total, copied),
       maxBudget: Math.max(1, safeWidth - cursorX - reserveTail),
-      cursorX,
-      safeWidth,
-      copied,
-      hovered: isSameCodeBlockBarHit(params.hoveredHit, hit),
-      hit,
-      theme: params.theme,
-      parts,
-      hits,
+      cursorX, safeWidth, copied, hovered: isSameCodeBlockBarHit(hoveredHit, hit), hit, theme, parts, hits,
     });
   }
 
@@ -161,14 +147,51 @@ export function renderCodeBlockCopyBar(params: {
     appendBarChip({
       rawPlain: morePlain,
       maxBudget: Math.max(1, safeWidth - cursorX),
-      cursorX,
-      safeWidth,
-      copied: false,
-      hovered: isSameCodeBlockBarHit(params.hoveredHit, hit),
-      hit,
-      theme: params.theme,
-      parts,
-      hits,
+      cursorX, safeWidth, copied: false, hovered: isSameCodeBlockBarHit(hoveredHit, hit), hit, theme, parts, hits,
+    });
+  }
+}
+
+/**
+ * Renders a quiet, single-line clickable action bar placed underneath an assistant reply
+ * (jump-to-top chip for long replies and/or copy chips for fenced code blocks).
+ */
+export function renderCodeBlockCopyBar(params: {
+  readonly blocks: ReadonlyArray<{ readonly lang: string; readonly lineCount: number }>;
+  readonly width: number;
+  readonly outputPad?: number;
+  readonly hoveredHit?: CodeBlockBarHit;
+  readonly copiedIndex?: number;
+  readonly showScrollTop?: boolean;
+  readonly theme: FooterThemeAdapter;
+}): CodeBlockCopyBarRenderResult {
+  const safeWidth = Math.max(0, Math.floor(params.width));
+  const showTop = params.showScrollTop === true;
+  if (safeWidth === 0 || (!showTop && params.blocks.length === 0)) return { lines: [], hits: [] };
+
+  const rawPad = Math.max(0, Math.floor(params.outputPad ?? 1));
+  const padLen = safeWidth > rawPad ? rawPad : 0;
+  const parts: string[] = [" ".repeat(padLen)];
+  const hits: MouseHitBox<CodeBlockBarHit>[] = [];
+  let cursorX = padLen;
+
+  if (showTop) {
+    const topHit: CodeBlockBarHit = { kind: "top" };
+    cursorX = appendBarChip({
+      rawPlain: "[↑ Top]",
+      maxBudget: Math.max(1, safeWidth - cursorX),
+      cursorX, safeWidth, copied: false, hovered: isSameCodeBlockBarHit(params.hoveredHit, topHit), hit: topHit, theme: params.theme, parts, hits,
+    });
+  }
+
+  const copyStartX = showTop ? cursorX + 2 : cursorX;
+  if (params.blocks.length > 0 && (!showTop || copyStartX + 4 <= safeWidth)) {
+    if (showTop) {
+      parts.push("  ");
+      cursorX += 2;
+    }
+    appendCopyBlockChips({
+      blocks: params.blocks, safeWidth, cursorX, hoveredHit: params.hoveredHit, copiedIndex: params.copiedIndex, theme: params.theme, parts, hits,
     });
   }
 

@@ -2607,6 +2607,7 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const headerComp = headerRenderer?.({ customType: "tea-turn-header", data: headerEntry?.data }, { expanded: false }, headerTheme);
     const headerLines = headerComp?.render(40) ?? [];
     expect(headerLines).toHaveLength(3);
+    expect(headerLines[0]).toBe("\x1b]133;A\x07");
     expect(stripAnsi(headerLines[0] ?? "")).toBe("");
     expect(stripAnsi(headerLines[1] ?? "").trimEnd()).toBe(" ┃ 一起push");
     expect(stripAnsi(headerLines[2] ?? "").trimEnd()).toBe(" ┃ 第二行");

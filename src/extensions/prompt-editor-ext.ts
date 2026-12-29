@@ -30,7 +30,15 @@ import {
 import { ComposerHintController } from "./tui/composer-hints.js";
 import { renderAssistantMarkdown } from "./tui/markdown/assistant.js";
 import { PromptSuggestionController, registerSuggestionsCommand } from "./tui/prompt-suggestion-controller.js";
+import type { TranscriptViewportController } from "./tui/terminal-ux/viewport-scroll.js";
 import type { WireSnapshotReader } from "./session/wire-snapshot-hub.js";
+
+const OSC133_PROMPT_START = "\x1b]133;A\x07";
+
+function markPromptZoneStart(lines: string[]): string[] {
+  if (lines.length === 0) return lines;
+  return [OSC133_PROMPT_START + lines[0], ...lines.slice(1)];
+}
 
 export { TURN_HEADER_ENTRY_TYPE, TeaPromptEditor, wrapPlainLineToWidth };
 
@@ -197,6 +205,7 @@ export function registerPromptEditorExtension(
   env: NodeJS.ProcessEnv = process.env,
   onModelCommand?: (ctx: ExtensionContext, query?: string) => boolean,
   wireSnapshotReader?: WireSnapshotReader,
+  viewport?: TranscriptViewportController,
 ): void {
   const hints = new ComposerHintController();
   let activeEditor: TeaPromptEditor | undefined;
@@ -223,17 +232,18 @@ export function registerPromptEditorExtension(
   registerSuggestionsCommand(pi, suggestions, env);
   effects.subscribe();
   pi.on("session_start", (_event, ctx) => {
-    activeCtx = ctx; isWorking = false; bashStartEntryCount = null; suggestions.onSessionStart(ctx);
+    activeCtx = ctx; isWorking = false; bashStartEntryCount = null; viewport?.clearSession(); suggestions.onSessionStart(ctx);
     effects.onSessionStart(ctx);
     attachSkillAutocompleteProvider(pi, ctx);
     const modelHook = onModelCommand ? (query?: string) => (activeCtx ? onModelCommand(activeCtx, query) : false) : undefined;
-    if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; }, modelHook, effects.getState)) hints.mount(ctx);
+    if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; }, modelHook, effects.getState, viewport)) hints.mount(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
-    activeCtx = ctx; bashStartEntryCount = null; activeEditor?.resetDoubleEscape(); activeEditor?.disposeEffects(); suggestions.onSessionTree(ctx);
+    activeCtx = ctx; bashStartEntryCount = null; viewport?.clearSession(); activeEditor?.resetDoubleEscape(); activeEditor?.disposeEffects(); suggestions.onSessionTree(ctx);
   });
+  pi.on("session_compact", () => { viewport?.clearSession(); });
   pi.on("user_bash", (_event, ctx) => {
-    activeCtx = ctx; bashStartEntryCount = ctx.sessionManager?.getEntries?.().length ?? 0; activeEditor?.resetDoubleEscape();
+    activeCtx = ctx; bashStartEntryCount = ctx.sessionManager?.getEntries?.().length ?? 0; viewport?.clearLatestReply(); activeEditor?.resetDoubleEscape();
   });
   pi.on("ui_prompt_start", () => {
     activeEditor?.resetDoubleEscape(); effects.setPromptActive(true); hints.setPromptActive(true); suggestions.onUiPromptStart();
@@ -241,11 +251,12 @@ export function registerPromptEditorExtension(
   pi.on("ui_prompt_end", () => { effects.setPromptActive(false); hints.setPromptActive(false); suggestions.onUiPromptEnd(); });
   pi.on("input", () => { bashStartEntryCount = null; suggestions.onInput(); return { action: "continue" as const }; });
   pi.on("before_agent_start", (event) => { bashStartEntryCount = null; suggestions.onBeforeAgentStart(event as { messageType?: string; prompt?: string }); });
-  pi.on("agent_start", () => { isWorking = true; activeEditor?.resetDoubleEscape(); hints.setWorking(true); suggestions.onAgentStart(); });
+  pi.on("agent_start", () => { isWorking = true; viewport?.clearLatestReply(); activeEditor?.resetDoubleEscape(); hints.setWorking(true); suggestions.onAgentStart(); });
   pi.on("agent_end", () => { isWorking = false; hints.setWorking(false); suggestions.onAgentEnd(); });
   pi.on("agent_settled", (event, ctx) => { activeCtx = ctx; suggestions.onAgentSettled(event, ctx); });
   pi.on("session_shutdown", (_event, ctx) => {
     effects.shutdown();
+    viewport?.detach();
     activeCtx = undefined; isWorking = false; bashStartEntryCount = null; activeEditor = undefined;
     suggestions.onSessionShutdown(); hints.dispose(ctx);
   });
@@ -262,9 +273,11 @@ function renderTurnHeaderEntry(
   theme: PromptUiTheme,
   options: { expanded: boolean; body?: string; expandHint?: string; outputPad?: number },
 ): string[] {
-  const headerLines = formatTurnHeaderLines(parsed.displayText ?? parsed.text, width, theme, parsed.startedAt, {
-    ...(options.outputPad !== undefined ? { outputPad: options.outputPad } : {}),
-  });
+  const headerLines = markPromptZoneStart(
+    formatTurnHeaderLines(parsed.displayText ?? parsed.text, width, theme, parsed.startedAt, {
+      ...(options.outputPad !== undefined ? { outputPad: options.outputPad } : {}),
+    }),
+  );
   const names = parsed.skillNames?.length ? parsed.skillNames : parsed.skillName ? [parsed.skillName] : [];
   return names.length === 0 ? headerLines : [...headerLines, "", ...formatSkillBulletLines(names, width, theme, options)];
 }
@@ -369,14 +382,19 @@ function handleTurnBeforeAgentStart(
   };
 }
 
-export function registerTurnHeaders(pi: ExtensionAPI, transformThinking: MarkdownTransformer): void {
+export function registerTurnHeaders(
+  pi: ExtensionAPI,
+  transformThinking: MarkdownTransformer,
+): void {
   const runtime: TurnHeaderRuntime = {
     pending: undefined,
     pendingSkill: undefined,
     liveSkillBodies: new WeakMap<TeaTurnHeaderData, string>(),
   };
   const isPaired = registerHeaderHistory(pi, () => runtime.pending, runtime.liveSkillBodies);
-  registerSkillInvocationRenderer(pi, formatTurnHeaderLines);
+  registerSkillInvocationRenderer(pi, (text, width, t, startedAt, opts) =>
+    markPromptZoneStart(formatTurnHeaderLines(text, width, t, startedAt, opts)),
+  );
 
   // Pi's theme proxy follows theme changes. Read the effective settings once per
   // session, not on every render of every historical message.
@@ -391,8 +409,9 @@ export function registerTurnHeaders(pi: ExtensionAPI, transformThinking: Markdow
   function bindMarkdown(hideLive: (markdown: string) => boolean = () => false) {
     pi.registerMarkdownTransformer?.((markdown, context) => {
       if (context.messageType === "assistant") {
-        if (context.isStreaming || !assistant) return markdown;
-        return renderAssistantMarkdown(markdown, context.availableWidth, assistant.theme, assistant.codeBlockIndent);
+        return context.isStreaming || !assistant
+          ? markdown
+          : renderAssistantMarkdown(markdown, context.availableWidth, assistant.theme, assistant.codeBlockIndent);
       }
       if (context.messageType === "assistant-thinking") return transformThinking(markdown, context);
       const paired = context.messageId ? isPaired(context.messageId) : hideLive(markdown);

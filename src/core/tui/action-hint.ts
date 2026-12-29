@@ -75,6 +75,8 @@ export interface TuiMouseEventLike {
   readonly button?: string;
   readonly x?: number;
   readonly y?: number;
+  readonly screenX?: number;
+  readonly screenY?: number;
   readonly wheelDelta?: number;
 }
 

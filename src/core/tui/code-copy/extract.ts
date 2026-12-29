@@ -21,6 +21,8 @@ export interface CodeBlockCopyEntryData {
   readonly langs: readonly string[];
   readonly lineCounts: readonly number[];
   readonly messageId?: string;
+  readonly longReply?: boolean;
+  readonly replyLines?: number;
 }
 
 const MAX_LANG_LEN = 16;
@@ -129,30 +131,67 @@ export function extractAssistantMessageText(content: unknown): string {
   return parts.join("\n\n");
 }
 
+export function hasAssistantToolCalls(content: unknown): boolean {
+  if (!Array.isArray(content)) return false;
+  return content.some((part) => typeof part === "object" && part !== null && (part as { type?: unknown }).type === "toolCall");
+}
+
+function parsePositiveInt(raw: unknown): number | undefined {
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : undefined;
+}
+
+function parseNonEmptyTrimmed(raw: unknown): string | undefined {
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+}
+
 export function buildCodeBlockCopyEntryData(
   blocks: readonly ExtractedCodeBlock[],
   messageId?: string,
+  options?: { readonly longReply?: boolean; readonly replyLines?: number },
 ): CodeBlockCopyEntryData {
+  const longReply = options?.longReply === true;
+  const replyLines = parsePositiveInt(options?.replyLines);
   return {
     count: blocks.length,
     langs: blocks.map((b) => b.lang),
     lineCounts: blocks.map((b) => b.lineCount),
     ...(messageId ? { messageId } : {}),
+    ...(longReply ? { longReply: true } : {}),
+    ...(longReply && replyLines !== undefined ? { replyLines } : {}),
   };
+}
+
+function parseLangList(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.map((item) => (typeof item === "string" ? normalizeLangTag(item) : "")) : [];
+}
+
+function parseLineCounts(raw: unknown): number[] {
+  return Array.isArray(raw) ? raw.map((item) => parsePositiveInt(item) ?? 1) : [];
 }
 
 export function parseCodeBlockCopyEntryData(raw: unknown): CodeBlockCopyEntryData | undefined {
   if (!raw || typeof raw !== "object") return undefined;
-  const rec = raw as { count?: unknown; langs?: unknown; lineCounts?: unknown; messageId?: unknown };
-  if (typeof rec.count !== "number" || !Number.isInteger(rec.count) || rec.count <= 0) return undefined;
-  const langs = Array.isArray(rec.langs)
-    ? rec.langs.map((item) => (typeof item === "string" ? normalizeLangTag(item) : ""))
-    : [];
-  const lineCounts = Array.isArray(rec.lineCounts)
-    ? rec.lineCounts.map((item) => (typeof item === "number" && Number.isFinite(item) && item > 0 ? Math.floor(item) : 1))
-    : [];
-  const messageId = typeof rec.messageId === "string" && rec.messageId.trim() ? rec.messageId.trim() : undefined;
-  return { count: rec.count, langs, lineCounts, ...(messageId ? { messageId } : {}) };
+  const rec = raw as {
+    count?: unknown;
+    langs?: unknown;
+    lineCounts?: unknown;
+    messageId?: unknown;
+    longReply?: unknown;
+    replyLines?: unknown;
+  };
+  const longReply = rec.longReply === true;
+  if (typeof rec.count !== "number" || !Number.isInteger(rec.count) || rec.count < 0) return undefined;
+  if (rec.count === 0 && !longReply) return undefined;
+  const messageId = parseNonEmptyTrimmed(rec.messageId);
+  const replyLines = parsePositiveInt(rec.replyLines);
+  return {
+    count: rec.count,
+    langs: parseLangList(rec.langs),
+    lineCounts: parseLineCounts(rec.lineCounts),
+    ...(messageId ? { messageId } : {}),
+    ...(longReply ? { longReply: true } : {}),
+    ...(longReply && replyLines !== undefined ? { replyLines } : {}),
+  };
 }
 
 interface BranchEntryLike {
@@ -172,6 +211,45 @@ function readTimestamp(raw: unknown): number | undefined {
 }
 
 /**
+ * Resolves the owning assistant message text for a `tea-codeblock-copy` entry—preferring
+ * exact `messageId` lookup, falling back to walking backwards from `entryId`.
+ */
+export function extractAssistantTextForCopyEntry(
+  branchEntries: ReadonlyArray<unknown>,
+  entryId: string | undefined,
+  messageId?: string,
+): string {
+  if (branchEntries.length === 0) return "";
+  if (messageId) {
+    for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
+      const item = branchEntries[i] as BranchEntryLike | undefined;
+      if (item?.id === messageId && item.type === "message" && item.message?.role === "assistant") {
+        return extractAssistantMessageText(item.message.content);
+      }
+    }
+  }
+  if (!entryId) return "";
+  let entryIdx = -1;
+  for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
+    const item = branchEntries[i] as BranchEntryLike | undefined;
+    if (item?.id === entryId) {
+      entryIdx = i;
+      break;
+    }
+  }
+  if (entryIdx <= 0) return "";
+  for (let i = entryIdx - 1; i >= 0; i -= 1) {
+    const item = branchEntries[i] as BranchEntryLike | undefined;
+    if (item?.type !== "message") continue;
+    if (item.message?.role === "assistant") {
+      return extractAssistantMessageText(item.message.content);
+    }
+    if (item.message?.role === "user") break;
+  }
+  return "";
+}
+
+/**
  * Resolves the owning assistant message for a `tea-codeblock-copy` entry—preferring
  * exact `messageId` lookup, falling back to walking backwards from `entryId`—and
  * extracts its fenced code blocks.
@@ -181,34 +259,8 @@ export function extractBlocksForCopyEntry(
   entryId: string | undefined,
   messageId?: string,
 ): ExtractedCodeBlock[] {
-  if (branchEntries.length === 0) return [];
-  if (messageId) {
-    for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
-      const item = branchEntries[i] as BranchEntryLike | undefined;
-      if (item?.id === messageId && item.type === "message" && item.message?.role === "assistant") {
-        return extractFencedCodeBlocks(extractAssistantMessageText(item.message.content));
-      }
-    }
-  }
-  if (!entryId) return [];
-  let entryIdx = -1;
-  for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
-    const item = branchEntries[i] as BranchEntryLike | undefined;
-    if (item?.id === entryId) {
-      entryIdx = i;
-      break;
-    }
-  }
-  if (entryIdx <= 0) return [];
-  for (let i = entryIdx - 1; i >= 0; i -= 1) {
-    const item = branchEntries[i] as BranchEntryLike | undefined;
-    if (item?.type !== "message") continue;
-    if (item.message?.role === "assistant") {
-      return extractFencedCodeBlocks(extractAssistantMessageText(item.message.content));
-    }
-    if (item.message?.role === "user") break;
-  }
-  return [];
+  const text = extractAssistantTextForCopyEntry(branchEntries, entryId, messageId);
+  return text ? extractFencedCodeBlocks(text) : [];
 }
 
 /**

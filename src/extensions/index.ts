@@ -34,6 +34,7 @@ import { registerSessionRemindersExtension } from "./session/reminders/index.js"
 import { registerWireSnapshotHub } from "./session/wire-snapshot-hub.js";
 import { registerStartupHeaderExtension } from "./startup-header-ext.js";
 import { registerTerminalUxExtension } from "./tui/terminal-ux/index.js";
+import { TranscriptViewportController } from "./tui/terminal-ux/viewport-scroll.js";
 import { registerSubagentExtension } from "./subagent/subagent-ext.js";
 import { ForegroundSubagentTracker } from "./subagent/foreground-tracker.js";
 import { registerTuiFooterExtension } from "./tui-footer-ext.js";
@@ -83,13 +84,14 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerBtwExtension(pi, env);
   registerClearExtension(pi);
   const onMainModelCommand = registerEffortExtension(pi, env);
+  const transcriptViewport = new TranscriptViewportController();
   registerCompactToolsExtension(pi, env);
-  registerPromptEditorExtension(pi, env, onMainModelCommand, wireSnapshotReader);
+  registerPromptEditorExtension(pi, env, onMainModelCommand, wireSnapshotReader, transcriptViewport);
   registerStartupHeaderExtension(pi, env);
   registerTerminalUxExtension(pi, env);
   registerAutoUpdateExtension(pi, env);
   registerTuiFooterExtension(pi, env);
-  registerCodeBlockCopyExtension(pi);
+  registerCodeBlockCopyExtension(pi, undefined, transcriptViewport);
   registerContextViewerExtension(pi);
   registerSnakeExtension(pi, env);
   registerNovelExtension(pi, env);

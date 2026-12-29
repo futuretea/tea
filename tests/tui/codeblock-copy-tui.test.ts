@@ -19,6 +19,7 @@ import {
   TeaCodeBlockPickerPanel,
   registerCodeBlockCopyExtension,
 } from "../../src/extensions/tui/codeblock-copy-ext.js";
+import { TranscriptViewportController } from "../../src/extensions/tui/terminal-ux/viewport-scroll.js";
 
 const THEME: FooterThemeAdapter = {
   fg: (color, text) => `\x1b[${color === "success" ? "32" : color === "accent" ? "36" : color === "dim" ? "2" : "37"}m${text}\x1b[0m`,
@@ -349,5 +350,220 @@ describe("Assistant Markdown code block extraction, copy bar, and /code picker",
     // session_compact and session_shutdown clean up cleanly
     for (const fn of handlers.get("session_compact") ?? []) await fn({}, ctx);
     for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, ctx);
+  });
+
+  it("renders [↑ Top] chip for long replies (standalone or alongside [copy ...]), scrolls accurately on click, and hides in non-fullscreen mode", async () => {
+    // 1. Bar rendering with showScrollTop alone, combined with code blocks, and across narrow widths
+    const topOnly = renderCodeBlockCopyBar({ blocks: [], width: 80, showScrollTop: true, theme: THEME });
+    expect(topOnly.lines).toHaveLength(1);
+    expect(stripAnsi(topOnly.lines[0]!)).toBe(" [↑ Top]");
+    expect(topOnly.hits).toHaveLength(1);
+    expect(topOnly.hits[0]?.value).toEqual({ kind: "top" });
+
+    const combined = renderCodeBlockCopyBar({
+      blocks: [{ lang: "ts", lineCount: 12 }, { lang: "sh", lineCount: 3 }],
+      width: 80,
+      showScrollTop: true,
+      theme: THEME,
+    });
+    expect(stripAnsi(combined.lines[0]!)).toBe(" [↑ Top]  [copy #1 ts · 12L]  [copy #2 sh · 3L]");
+    expect(combined.hits.map((h) => h.value)).toEqual([
+      { kind: "top" },
+      { kind: "copy", index: 0 },
+      { kind: "copy", index: 1 },
+    ]);
+
+    for (const w of [1, 10, 20, 38, 40, 80, 120]) {
+      const res = renderCodeBlockCopyBar({
+        blocks: [{ lang: "typescript", lineCount: 12 }, { lang: "bash", lineCount: 3 }],
+        width: w,
+        showScrollTop: true,
+        theme: THEME,
+      });
+      expect(res.lines.every((l) => measureVisibleWidth(l) <= w)).toBe(true);
+    }
+
+    // 2. Entry schema allows count === 0 only when longReply === true
+    expect(parseCodeBlockCopyEntryData({ count: 0, langs: [], lineCounts: [] })).toBeUndefined();
+    expect(parseCodeBlockCopyEntryData({ count: 0, langs: [], lineCounts: [], longReply: true, replyLines: 60 })).toEqual({
+      count: 0, langs: [], lineCounts: [], longReply: true, replyLines: 60,
+    });
+
+    // 3. End-to-end turn_end appends long-reply bar without code blocks, ignores tool-call turns, and scrolls on [↑ Top] click
+    const handlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => unknown>>();
+    const entryRenderers = new Map<string, Function>();
+    const appended: Array<{ type: string; data: unknown }> = [];
+    const scrollDeltas: number[] = [];
+
+    const pi = {
+      on(ev: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(ev) ?? [];
+        list.push(fn);
+        handlers.set(ev, list);
+      },
+      registerCommand() {},
+      registerEntryRenderer(type: string, fn: Function) { entryRenderers.set(type, fn); },
+      appendEntry(type: string, data: unknown) { appended.push({ type, data }); },
+    } as unknown as ExtensionAPI;
+
+    const viewport = new TranscriptViewportController();
+    viewport.attachTui({
+      mode: "fullscreen",
+      terminal: { rows: 30, columns: 80 },
+      isFollowingOutput: true,
+      scrollBy: (delta) => scrollDeltas.push(delta),
+      scrollToBottom: () => {},
+    });
+    registerCodeBlockCopyExtension(pi, () => {}, viewport);
+
+    const longText = Array.from({ length: 50 }, (_, i) => `Line ${i + 1} of long explanation`).join("\n\n");
+    const longMsg = { id: "a-long", type: "message", message: { role: "assistant", content: [{ type: "text", text: longText }] } };
+    const toolTurnMsg = {
+      id: "a-tool",
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: longText }, { type: "toolCall", id: "tc1", name: "read", arguments: {} }] },
+    };
+    const branchEntries: unknown[] = [longMsg];
+    const ctx = {
+      mode: "tui",
+      hasUI: true,
+      sessionManager: { getBranch: () => branchEntries, getEntries: () => branchEntries },
+      ui: { notify: () => {}, setStatus: () => {} },
+    } as unknown as ExtensionContext;
+
+    // Assistant turn with toolCall must NOT append a long-reply-only bar (tools sit between text and turn_end)
+    for (const fn of handlers.get("turn_end") ?? []) await fn({ message: toolTurnMsg.message, messageEntryId: "a-tool" }, ctx);
+    expect(appended).toHaveLength(0);
+
+    // Final long prose reply (no code blocks) appends longReply entry
+    for (const fn of handlers.get("turn_end") ?? []) await fn({ message: longMsg.message, messageEntryId: "a-long" }, ctx);
+    expect(appended).toHaveLength(1);
+    const parsed = parseCodeBlockCopyEntryData(appended[0]?.data)!;
+    expect(parsed.count).toBe(0);
+    expect(parsed.longReply).toBe(true);
+    expect(parsed.replyLines).toBeGreaterThanOrEqual(50);
+
+    // Clicking [↑ Top] computes exact upward scrollBy delta using screenY and measured reply rows
+    const renderer = entryRenderers.get(CODEBLOCK_COPY_ENTRY_TYPE)!;
+    const barComp = renderer({ id: "c-long", data: appended[0]?.data }, { expanded: false, outputPad: 1 }, THEME) as {
+      render(w: number): string[];
+      handleMouse(e: unknown): unknown;
+    };
+    const barLines = barComp.render(80).map(stripAnsi);
+    expect(barLines[0]).toBe(" [↑ Top]");
+    const topX = barLines[0]!.indexOf("[↑ Top]") + 2;
+    expect(barComp.handleMouse({ type: "click", button: "left", x: topX, y: 0, screenY: 22 })).toEqual({ handled: true, render: true });
+    expect(scrollDeltas).toHaveLength(1);
+    expect(scrollDeltas[0]!).toBe(22 - ((parsed.replyLines ?? 0) + 2));
+
+    // Multi-text-part assistant reply preserves full combined height (not overwritten by short trailing text block)
+    const multiPartMsg = {
+      id: "a-multi",
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: longText },
+          { type: "text", text: "Done." },
+        ],
+      },
+    };
+    branchEntries.push(multiPartMsg);
+    for (const fn of handlers.get("turn_end") ?? []) await fn({ message: multiPartMsg.message, messageEntryId: "a-multi" }, ctx);
+    const multiParsed = parseCodeBlockCopyEntryData(appended[1]?.data)!;
+    expect(multiParsed.longReply).toBe(true);
+    expect(multiParsed.replyLines).toBeGreaterThan(parsed.replyLines!);
+    scrollDeltas.length = 0;
+    const multiBar = renderer({ id: "c-multi", data: appended[1]?.data }, { expanded: false, outputPad: 1 }, THEME) as {
+      render(w: number): string[];
+      handleMouse(e: unknown): unknown;
+    };
+    const multiLine = stripAnsi(multiBar.render(80)[0]!);
+    multiBar.handleMouse({ type: "click", button: "left", x: multiLine.indexOf("[↑ Top]") + 2, y: 0, screenY: 22 });
+    expect(scrollDeltas[0]!).toBe(22 - ((multiParsed.replyLines ?? 0) + 2));
+
+    // In non-fullscreen regular mode (no scrollBy), long-reply-only entry renders nothing (undefined)
+    viewport.attachTui({ mode: "regular", terminal: { rows: 30, columns: 80 } });
+    expect(renderer({ id: "c-long", data: appended[0]?.data }, { expanded: false, outputPad: 1 }, THEME)).toBeUndefined();
+
+    // Simulate Pi's CustomEntryComponent (hasContent() -> mount in chatContainer -> invalidate() -> rebuild())
+    // during renderBeforeBind (/reload or /resume) for BOTH fullscreen and regular modes.
+    const makeCustomEntryHarness = (entry: { id: string; data: unknown }) => {
+      let child: { render(w: number): string[] } | undefined;
+      const rebuild = () => {
+        child = renderer(entry, { expanded: false }, THEME) as { render(w: number): string[] } | undefined;
+      };
+      rebuild();
+      return {
+        hasContent: () => child !== undefined,
+        invalidate: () => rebuild(),
+        render: (w: number) => (child ? ["", ...child.render(w)] : []),
+      };
+    };
+
+    // Fullscreen reload/resume: mounted before attach, empty until attached, then shows [↑ Top] after invalidate()
+    viewport.detach();
+    const fsHost = makeCustomEntryHarness({ id: "c-long", data: appended[0]?.data });
+    expect(fsHost.hasContent()).toBe(true);
+    expect(fsHost.render(80)).toEqual([""]);
+    let fsInvalidated = 0;
+    let fsRendered = 0;
+    viewport.attachTui({
+      mode: "fullscreen",
+      terminal: { rows: 30, columns: 80 },
+      scrollBy: () => {},
+      scrollToBottom: () => {},
+      invalidate: () => { fsInvalidated += 1; fsHost.invalidate(); },
+      requestRender: () => { fsRendered += 1; },
+    });
+    await Promise.resolve();
+    expect(fsInvalidated).toBe(1);
+    expect(fsRendered).toBe(1);
+    expect(fsHost.hasContent()).toBe(true);
+    expect(fsHost.render(80).map(stripAnsi)).toEqual(["", " [↑ Top]"]);
+
+    // Regular-mode reload/resume: mounted before attach, then cleared to 0 rows (no stray Spacer) after invalidate()
+    viewport.detach();
+    const regHost = makeCustomEntryHarness({ id: "c-long", data: appended[0]?.data });
+    expect(regHost.hasContent()).toBe(true);
+    let regInvalidated = 0;
+    viewport.attachTui({
+      mode: "regular",
+      terminal: { rows: 30, columns: 80 },
+      invalidate: () => { regInvalidated += 1; regHost.invalidate(); },
+      requestRender: () => {},
+    });
+    await Promise.resolve();
+    expect(regInvalidated).toBe(1);
+    expect(regHost.hasContent()).toBe(false);
+    expect(regHost.render(80)).toEqual([]);
+
+    // outputPad: 0 from pi.getSettings() applies consistently to both evaluation and bar rendering
+    const pad0Renderers = new Map<string, Function>();
+    const pad0Handlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => unknown>>();
+    const pad0Appended: Array<{ type: string; data: unknown }> = [];
+    const pad0Viewport = new TranscriptViewportController();
+    pad0Viewport.attachTui({ mode: "fullscreen", terminal: { rows: 30, columns: 80 }, scrollBy: () => {}, scrollToBottom: () => {} });
+    registerCodeBlockCopyExtension(
+      {
+        on: (ev: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) => {
+          const list = pad0Handlers.get(ev) ?? [];
+          list.push(fn);
+          pad0Handlers.set(ev, list);
+        },
+        registerCommand: () => {},
+        registerEntryRenderer: (type: string, fn: Function) => { pad0Renderers.set(type, fn); },
+        appendEntry: (type: string, data: unknown) => { pad0Appended.push({ type, data }); },
+        getSettings: () => ({ outputPad: 0, markdown: {} }),
+      } as unknown as ExtensionAPI,
+      () => {},
+      pad0Viewport,
+    );
+    for (const fn of pad0Handlers.get("turn_end") ?? []) await fn({ message: longMsg.message, messageEntryId: "a-long" }, ctx);
+    expect(pad0Viewport.getLatestReply()?.width).toBe(80);
+    const pad0Bar = pad0Renderers.get(CODEBLOCK_COPY_ENTRY_TYPE)!({ id: "c-pad0", data: pad0Appended[0]?.data }, { expanded: false }, THEME) as {
+      render(w: number): string[];
+    };
+    expect(stripAnsi(pad0Bar.render(80)[0]!)).toBe("[↑ Top]");
   });
 });

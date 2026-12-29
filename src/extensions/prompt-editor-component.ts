@@ -21,6 +21,7 @@ import {
   resolveGhostSuggestionBadges,
 } from "./tui/prompt-suggestion-controller.js";
 import { ComposerEffectsHost, type PromptEffectsState } from "./tui/terminal-ux/composer-effects-host.js";
+import { type TranscriptScrollTuiLike, type TranscriptViewportController, handleViewportScrollKey } from "./tui/terminal-ux/viewport-scroll.js";
 
 export type { PromptEffectsState };
 
@@ -59,6 +60,7 @@ export class TeaPromptEditor extends CustomEditor {
   private readonly isIdleForRewind: () => boolean;
   private readonly now: () => number;
   private readonly onModelCommand?: (query?: string) => boolean;
+  private readonly viewport?: TranscriptViewportController;
   private readonly editorKeybindings: CustomEditorConstructorArgs[2];
   private readonly pasteBurst: PasteBurstDetector;
   private readonly effectsHost: ComposerEffectsHost;
@@ -86,11 +88,8 @@ export class TeaPromptEditor extends CustomEditor {
     onDraftChange?: (text: string) => void,
     suggestionBridge?: PromptSuggestionEditorBridge,
     options?: {
-      isIdle?: () => boolean;
-      now?: () => number;
-      onModelCommand?: (query?: string) => boolean;
-      isEffectsEnabled?: () => boolean;
-      getEffectsState?: () => PromptEffectsState;
+      isIdle?: () => boolean; now?: () => number; onModelCommand?: (query?: string) => boolean;
+      isEffectsEnabled?: () => boolean; getEffectsState?: () => PromptEffectsState; viewport?: TranscriptViewportController;
     },
   ) {
     super(tui, editorTheme, keybindings, { embedWorkingStatus: false });
@@ -102,6 +101,8 @@ export class TeaPromptEditor extends CustomEditor {
     this.now = options?.now ?? Date.now;
     this.pasteBurst = new PasteBurstDetector(this.now);
     this.onModelCommand = options?.onModelCommand;
+    this.viewport = options?.viewport;
+    this.viewport?.attachTui(tui as unknown as TranscriptScrollTuiLike);
     this.effectsHost = new ComposerEffectsHost({
       getEffectsState: options?.getEffectsState ?? (() => ({
         mode: options?.isEffectsEnabled?.() ? "subtle" : "off",
@@ -113,24 +114,10 @@ export class TeaPromptEditor extends CustomEditor {
     if (this.onModelCommand) installModelCommandInterceptor(this, this.onModelCommand);
   }
 
-  resetDoubleEscape(): void {
-    this.lastEmptyEscAt = 0;
-    this.lastEmptyTabAt = null;
-    this.acceptedSuggestionState = null;
-    this.pasteBurst.reset();
-  }
-
-  disposeEffects(): void {
-    this.effectsHost.dispose();
-  }
-
-  triggerPowerBurst(kind: PowerBurstKind): void {
-    this.effectsHost.triggerPowerBurst(kind, this.lastRenderWidth);
-  }
-
-  requestRender(): void {
-    this.tui.requestRender();
-  }
+  resetDoubleEscape(): void { this.lastEmptyEscAt = 0; this.lastEmptyTabAt = null; this.acceptedSuggestionState = null; this.pasteBurst.reset(); }
+  disposeEffects(): void { this.effectsHost.dispose(); }
+  triggerPowerBurst(kind: PowerBurstKind): void { this.effectsHost.triggerPowerBurst(kind, this.lastRenderWidth); }
+  requestRender(): void { this.tui.requestRender(); }
 
   private isSubmitInputKey(data: string): boolean {
     return data === "\r" || matchesKey(data, "enter") || this.matchesEditorAction(data, "tui.input.submit");
@@ -239,6 +226,12 @@ export class TeaPromptEditor extends CustomEditor {
     return getKeybindings().matches(data, action);
   }
 
+  private tryHandleViewportScrollKey(data: string, insidePaste: boolean): boolean {
+    if (insidePaste || this.isShowingAutocomplete() || !handleViewportScrollKey(data, this.viewport)) return false;
+    this.lastEmptyEscAt = 0;
+    this.lastEmptyTabAt = null;
+    return true;
+  }
   private tryHandleDoubleEscapeRewind(data: string, insidePaste: boolean): boolean {
     if (
       insidePaste ||
@@ -405,6 +398,7 @@ export class TeaPromptEditor extends CustomEditor {
       this.tui.requestRender();
       return;
     }
+    if (this.tryHandleViewportScrollKey(data, insidePaste)) return;
     if (!insidePaste && this.onModelCommand && this.matchesEditorAction(data, "app.model.select")) {
       if (this.onModelCommand()) return;
     }
@@ -533,14 +527,13 @@ interface UiWithEditor {
 export function installPromptEditor(
   ctx: ExtensionContext, hints: ComposerHintController, suggestions: PromptSuggestionController,
   isIdle: () => boolean, onEditorCreated: (editor: TeaPromptEditor) => void, onModelCommand?: (query?: string) => boolean,
-  getEffectsState?: () => PromptEffectsState,
+  getEffectsState?: () => PromptEffectsState, viewport?: TranscriptViewportController,
 ): boolean {
   if (!isInteractiveTuiMode(ctx)) return false;
   const ui = ctx.ui as unknown as UiWithEditor;
-  if (typeof ui.setEditorComponent !== "function") return false;
-  if (typeof ui.getEditorComponent === "function" && ui.getEditorComponent() !== undefined) return false;
+  if (typeof ui.setEditorComponent !== "function" || (typeof ui.getEditorComponent === "function" && ui.getEditorComponent() !== undefined)) return false;
   ui.setEditorComponent((tui, editorTheme, keybindings) => {
-    const editor = new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text) => { hints.onDraftChange(text); suggestions.onDraftChange(text); }, suggestions, { isIdle, onModelCommand, getEffectsState });
+    const editor = new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text) => { hints.onDraftChange(text); suggestions.onDraftChange(text); }, suggestions, { isIdle, onModelCommand, getEffectsState, viewport });
     onEditorCreated(editor);
     return editor;
   });

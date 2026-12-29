@@ -14,8 +14,10 @@ import {
   buildCodeBlockCopyEntryData,
   collectSessionCodeBlocks,
   extractAssistantMessageText,
+  extractAssistantTextForCopyEntry,
   extractBlocksForCopyEntry,
   extractFencedCodeBlocks,
+  hasAssistantToolCalls,
   parseCodeBlockCopyEntryData,
 } from "../../core/tui/code-copy/extract.js";
 import {
@@ -29,6 +31,11 @@ import {
 } from "../../core/tui/code-copy/panel.js";
 import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { getSessionBranchEntries, isInteractiveTuiMode } from "../session/branch-state.js";
+import {
+  type TranscriptViewportController,
+  createReplyScrollTopHandler,
+  evaluateLongAssistantReply,
+} from "./terminal-ux/viewport-scroll.js";
 
 const COPY_FLASH_MS = 2000;
 
@@ -138,8 +145,9 @@ export class TeaCodeBlockPickerPanel {
   }
 }
 
-function readOptionalOutputPad(options: unknown): number | undefined {
-  const raw = (options as { outputPad?: unknown } | undefined)?.outputPad;
+function readOptionalOutputPad(options: unknown, pi?: ExtensionAPI): number | undefined {
+  const optPad = (options as { outputPad?: unknown } | undefined)?.outputPad;
+  const raw = typeof optPad === "number" ? optPad : (pi?.getSettings?.() as { outputPad?: unknown } | undefined)?.outputPad;
   return typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : undefined;
 }
 
@@ -235,6 +243,8 @@ interface CopyBarComponentParams {
   readonly onRequestRender: () => void;
   readonly onOpenMore: (blocks: readonly ExtractedCodeBlock[]) => void;
   readonly onCopyError: (err: unknown) => void;
+  readonly showScrollTop?: () => boolean;
+  readonly onScrollTop?: (barWidth: number, screenY: number | undefined) => void;
 }
 
 class TeaCodeBlockCopyBarComponent {
@@ -271,8 +281,9 @@ class TeaCodeBlockCopyBarComponent {
 
   render(width: number): string[] {
     const displayMeta = this.params.displayMeta;
-    const hoverKey = this.hoveredHit ? (this.hoveredHit.kind === "copy" ? `c:${this.hoveredHit.index}` : "m") : "";
-    const key = `${displayMeta.length}:${hoverKey}:${this.copiedIndex ?? ""}:${this.params.outputPad ?? 1}`;
+    const showTop = Boolean(this.params.showScrollTop?.());
+    const hoverKey = this.hoveredHit ? (this.hoveredHit.kind === "copy" ? `c:${this.hoveredHit.index}` : this.hoveredHit.kind) : "";
+    const key = `${showTop ? 1 : 0}:${displayMeta.length}:${hoverKey}:${this.copiedIndex ?? ""}:${this.params.outputPad ?? 1}`;
     if (this.cachedLines !== null && this.cachedWidth === width && this.cachedKey === key) return this.cachedLines;
     const rendered = renderCodeBlockCopyBar({
       blocks: displayMeta,
@@ -280,6 +291,7 @@ class TeaCodeBlockCopyBarComponent {
       outputPad: this.params.outputPad,
       hoveredHit: this.hoveredHit,
       copiedIndex: this.copiedIndex,
+      showScrollTop: showTop,
       theme: this.params.theme,
     });
     this.cachedWidth = width;
@@ -308,6 +320,12 @@ class TeaCodeBlockCopyBarComponent {
     if (!isLeftClick(event)) return undefined;
     const hit = findMouseHit(this.lastHits, event.x, event.y);
     if (!hit) return undefined;
+    if (hit.kind === "top") {
+      this.hoveredHit = undefined;
+      this.cachedLines = null;
+      this.params.onScrollTop?.(this.cachedWidth, event.screenY);
+      return { handled: true, render: true };
+    }
     const blocks = this.params.resolveBlocks();
     if (hit.kind === "more") {
       this.hoveredHit = undefined;
@@ -430,70 +448,65 @@ function openMoreFromCopyBar(
   });
 }
 
-function registerCopyBarEntryRenderer(
-  pi: ExtensionAPI,
-  runtime: CopyExtensionRuntime,
-  copyFn: CodeCopyFn,
-): void {
-  if (typeof pi.registerEntryRenderer !== "function") return;
-  pi.registerEntryRenderer(CODEBLOCK_COPY_ENTRY_TYPE, (entry, options, theme) => {
-    const parsed = parseCodeBlockCopyEntryData(entry.data);
-    if (!parsed) return undefined;
-    const displayMeta = Array.from({ length: parsed.count }, (_, i) => ({
-      lang: parsed.langs[i] ?? "",
-      lineCount: parsed.lineCounts[i] ?? 1,
-    }));
-    return new TeaCodeBlockCopyBarComponent({
-      resolveBlocks: createEntryBlockResolver(runtime, entry, parsed.messageId),
-      displayMeta,
-      outputPad: readOptionalOutputPad(options),
-      theme,
-      copyFn,
-      timers: runtime.timers,
-      onRequestRender: () => requestPassiveRender(runtime),
-      onOpenMore: (blocks) => openMoreFromCopyBar(runtime, blocks, copyFn),
-      onCopyError: (err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        runtime.activeCtx?.ui?.notify?.(`Copy failed: ${msg}`, "error");
-      },
-    });
+function buildCopyBarComponent(
+  pi: ExtensionAPI, runtime: CopyExtensionRuntime, copyFn: CodeCopyFn, viewport: TranscriptViewportController | undefined,
+  entry: { readonly id?: string; readonly data?: unknown }, options: unknown, theme: FooterThemeAdapter,
+): TeaCodeBlockCopyBarComponent | undefined {
+  const parsed = parseCodeBlockCopyEntryData(entry.data);
+  if (!parsed) return undefined;
+  const canMountScrollTop = Boolean(parsed.longReply && viewport?.shouldMountLongReplyBar());
+  if (parsed.count === 0 && !canMountScrollTop) return undefined;
+  const outputPad = readOptionalOutputPad(options, pi);
+  const displayMeta = Array.from({ length: parsed.count }, (_, i) => ({ lang: parsed.langs[i] ?? "", lineCount: parsed.lineCounts[i] ?? 1 }));
+  const codeBlockIndent = pi.getSettings?.().markdown?.codeBlockIndent;
+  const onScrollTop = viewport
+    ? createReplyScrollTopHandler({
+        viewport, messageId: parsed.messageId, outputPad, fallbackRows: parsed.replyLines, codeBlockIndent,
+        resolveReplyText: () => (runtime.activeCtx ? extractAssistantTextForCopyEntry(getSessionBranchEntries(runtime.activeCtx), entry.id, parsed.messageId) : ""),
+      })
+    : undefined;
+  return new TeaCodeBlockCopyBarComponent({
+    resolveBlocks: createEntryBlockResolver(runtime, entry, parsed.messageId),
+    displayMeta, outputPad, theme, copyFn, timers: runtime.timers,
+    onRequestRender: () => requestPassiveRender(runtime),
+    onOpenMore: (blocks) => openMoreFromCopyBar(runtime, blocks, copyFn),
+    showScrollTop: () => Boolean(parsed.longReply && viewport?.isFullscreenScrollable()),
+    onScrollTop,
+    onCopyError: (err) => runtime.activeCtx?.ui?.notify?.(`Copy failed: ${err instanceof Error ? err.message : String(err)}`, "error"),
   });
 }
 
-function registerCodeSlashCommand(
-  pi: ExtensionAPI,
-  runtime: CopyExtensionRuntime,
-  copyFn: CodeCopyFn,
+function registerCopyBarEntryRenderer(
+  pi: ExtensionAPI, runtime: CopyExtensionRuntime, copyFn: CodeCopyFn, viewport?: TranscriptViewportController,
 ): void {
+  if (typeof pi.registerEntryRenderer !== "function") return;
+  pi.registerEntryRenderer(CODEBLOCK_COPY_ENTRY_TYPE, (entry, options, theme) =>
+    buildCopyBarComponent(pi, runtime, copyFn, viewport, entry, options, theme),
+  );
+}
+
+function registerCodeSlashCommand(pi: ExtensionAPI, runtime: CopyExtensionRuntime, copyFn: CodeCopyFn): void {
   if (typeof pi.registerCommand !== "function") return;
+  const items = [
+    { value: "1", label: "1", description: "Copy first code block from latest reply" },
+    { value: "all", label: "all", description: "Copy all code blocks from latest reply" },
+  ];
   pi.registerCommand("code", {
     description: "Preview and copy fenced code blocks from assistant replies: /code [number | all]",
     getArgumentCompletions: (prefix) => {
-      const items = [
-        { value: "1", label: "1", description: "Copy first code block from latest reply" },
-        { value: "all", label: "all", description: "Copy all code blocks from latest reply" },
-      ];
       const q = prefix.trim().toLowerCase();
       return q ? items.filter((item) => item.value.startsWith(q)) : items;
     },
-    handler: async (args, ctx) => {
-      runtime.activeCtx = ctx;
-      await handleCodeSlashCommand(args, ctx, runtime, copyFn);
-    },
+    handler: async (args, ctx) => { runtime.activeCtx = ctx; await handleCodeSlashCommand(args, ctx, runtime, copyFn); },
   });
 }
 
 export function registerCodeBlockCopyExtension(
-  pi: ExtensionAPI,
-  copyFn: CodeCopyFn = copyToClipboard,
+  pi: ExtensionAPI, copyFn: CodeCopyFn = copyToClipboard, viewport?: TranscriptViewportController,
 ): void {
   const runtime: CopyExtensionRuntime = {
-    activeCtx: null,
-    activePanelCloser: null,
-    liveEntryBlocks: new WeakMap<object, readonly ExtractedCodeBlock[]>(),
-    timers: new Set<ReturnType<typeof setTimeout>>(),
+    activeCtx: null, activePanelCloser: null, liveEntryBlocks: new WeakMap(), timers: new Set(),
   };
-
   const resetUi = (ctx: ExtensionContext | null) => {
     runtime.activePanelCloser?.();
     runtime.activePanelCloser = null;
@@ -501,28 +514,27 @@ export function registerCodeBlockCopyExtension(
     runtime.timers.clear();
     runtime.activeCtx = ctx;
   };
-
-  registerCopyBarEntryRenderer(pi, runtime, copyFn);
+  registerCopyBarEntryRenderer(pi, runtime, copyFn, viewport);
   registerCodeSlashCommand(pi, runtime, copyFn);
-
   pi.on("session_start", (_event, ctx) => resetUi(ctx));
   pi.on("session_tree", (_event, ctx) => resetUi(ctx));
   pi.on("session_compact", (_event, ctx) => resetUi(ctx));
   pi.on("session_shutdown", () => resetUi(null));
-
   pi.on("turn_end", (event, ctx) => {
     runtime.activeCtx = ctx;
     if (!isInteractiveTuiMode(ctx)) return;
-    const ev = event as {
-      message?: { role?: unknown; content?: unknown };
-      messageEntryId?: unknown;
-    } | undefined;
+    const ev = event as { message?: { role?: unknown; content?: unknown }; messageEntryId?: unknown } | undefined;
     if (ev?.message?.role !== "assistant") return;
-    const blocks = extractFencedCodeBlocks(extractAssistantMessageText(ev.message.content));
-    if (blocks.length === 0) return;
+    const text = extractAssistantMessageText(ev.message.content);
+    const blocks = extractFencedCodeBlocks(text);
     const messageId = typeof ev.messageEntryId === "string" && ev.messageEntryId.trim() ? ev.messageEntryId.trim() : undefined;
-    const entryData = buildCodeBlockCopyEntryData(blocks, messageId);
-    runtime.liveEntryBlocks.set(entryData, blocks);
+    const replyInfo = evaluateLongAssistantReply({
+      viewport, text, hasToolCalls: hasAssistantToolCalls(ev.message.content), messageId,
+      hasCodeBlocks: blocks.length > 0, outputPad: readOptionalOutputPad(undefined, pi), codeBlockIndent: pi.getSettings?.().markdown?.codeBlockIndent,
+    });
+    if (blocks.length === 0 && !replyInfo.longReply) return;
+    const entryData = buildCodeBlockCopyEntryData(blocks, messageId, replyInfo);
+    if (blocks.length > 0) runtime.liveEntryBlocks.set(entryData, blocks);
     pi.appendEntry(CODEBLOCK_COPY_ENTRY_TYPE, entryData);
   });
 }
