@@ -20,7 +20,7 @@ import {
 } from "../../src/core/guard/plan-guard.js";
 import { extractRedirectionTargets } from "../../src/core/guard/shell-lexer.js";
 import { evaluateToolCallGuardrail, isShellMutatingCommand } from "../../src/core/guardrails.js";
-import { buildPlanTransitionNotice } from "../../src/extensions/plan/plan-state.js";
+import { buildPlanTransitionNotice, normalizePlanSubmitOptions } from "../../src/extensions/plan/plan-state.js";
 
 const tempDirs: string[] = [];
 
@@ -338,5 +338,35 @@ describe("Managed Plan artifact store & atomic export", () => {
 
     expect(ASK_USER_TOOL_DESCRIPTION).toContain("Outside Plan mode");
     expect(ASK_USER_TOOL_DESCRIPTION).toContain("Never use ask_user for shell or git permission escalations");
+  });
+
+  it("redacts high-confidence secrets and multi-line PEMs BEFORE flattening or slicing plan_submit options", () => {
+    const syntheticGhToken = ["ghp_123456789012345678", "9012345678901234567890"].join("");
+    const syntheticTruncatedPem = [
+      ["-----BEGIN ", "RSA PRIVATE KEY-----"].join(""),
+      "MIIEpAIBAAKCAQEA1234567890abcdef",
+      "MIIEpAIBAAKCAQEAabcdef1234567890",
+    ].join("\n");
+
+    const options = normalizePlanSubmitOptions([
+      {
+        label: `Option A ${"x".repeat(65)} ${syntheticGhToken}`,
+        description: `Desc:\n${"y".repeat(145)}\n${syntheticTruncatedPem}`,
+      },
+      {
+        label: "Option B",
+        description: `Key:\n${syntheticTruncatedPem}`,
+      },
+    ]);
+
+    expect(options).toBeDefined();
+    expect(options).toHaveLength(2);
+    expect(options![0]!.label.length).toBeLessThanOrEqual(80);
+    expect(options![0]!.label).toBe(options![0]!.label.trim());
+    expect(options![0]!.label).not.toContain("ghp_12345");
+    expect(options![0]!.description!.length).toBeLessThanOrEqual(160);
+    expect(options![0]!.description).not.toContain("BEGIN RSA PRIVATE KEY");
+    expect(options![0]!.description).not.toContain("MIIEpAIBAAKCAQEA");
+    expect(options![1]!.description).toBe("Key: [REDACTED:secret/pem-private-key]");
   });
 });

@@ -8,6 +8,7 @@ import {
   resolveManagedPlanFilePath,
 } from "../../core/config/plan-store.js";
 import type { PlanModeGuardState } from "../../core/guard/plan-guard.js";
+import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { findLatestBranchCustomEntryData, getSessionBranchEntries, readSessionReadonlyMode } from "../session/branch-state.js";
 
@@ -47,6 +48,11 @@ function readNonNegInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
 }
 
+function redactAndSanitizeInline(value: string, maxChars: number): string {
+  // Redact BEFORE flattening newlines or slicing (REVIEW.md Pitfall #10).
+  return sanitizeTerminalInlineText(redactHighConfidenceSecrets(value).text).slice(0, maxChars).trim();
+}
+
 export function normalizePlanSubmitOptions(raw: unknown): PlanApproachOption[] | undefined {
   if (!Array.isArray(raw) || raw.length < 2) return undefined;
   const out: PlanApproachOption[] = [];
@@ -54,12 +60,12 @@ export function normalizePlanSubmitOptions(raw: unknown): PlanApproachOption[] |
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const rec = item as { label?: unknown; description?: unknown };
-    const label = typeof rec.label === "string" ? sanitizeTerminalInlineText(rec.label).slice(0, 80) : "";
+    const label = typeof rec.label === "string" ? redactAndSanitizeInline(rec.label, 80) : "";
     if (!label) continue;
     const key = label.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    const desc = typeof rec.description === "string" ? sanitizeTerminalInlineText(rec.description).slice(0, 160) : "";
+    const desc = typeof rec.description === "string" ? redactAndSanitizeInline(rec.description, 160) : "";
     out.push(desc ? { label, description: desc } : { label });
     if (out.length >= MAX_PLAN_APPROACH_OPTIONS) break;
   }
@@ -68,7 +74,8 @@ export function normalizePlanSubmitOptions(raw: unknown): PlanApproachOption[] |
 
 function readOptionalTrimmed(value: unknown, sanitizeMax?: number): string | undefined {
   if (typeof value !== "string" || !value.trim()) return undefined;
-  return sanitizeMax !== undefined ? sanitizeTerminalInlineText(value).slice(0, sanitizeMax) : value.trim();
+  if (sanitizeMax === undefined) return value.trim();
+  return redactAndSanitizeInline(value, sanitizeMax) || undefined;
 }
 
 export function readSessionPlanState(ctx: ExtensionContext): PlanBranchState {

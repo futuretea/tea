@@ -944,4 +944,178 @@ describe("hc-bridge extension", () => {
 
     await h.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx2);
   });
+
+  it("escalates reconnect backoff on accept-then-immediate-close and resets only after a stable connection", async () => {
+    const dir = makeShortTempDir();
+    const sockPath = join(dir, "flap.sock");
+    const connectTimes: number[] = [];
+    const activeSockets = new Set<Socket>();
+    let shouldDropImmediately = true;
+
+    const flapServer = createServer((socket) => {
+      connectTimes.push(Date.now());
+      activeSockets.add(socket);
+      socket.on("close", () => activeSockets.delete(socket));
+      socket.on("error", () => {});
+      if (shouldDropImmediately) {
+        socket.destroy();
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      flapServer.once("error", reject);
+      flapServer.listen(sockPath, () => {
+        flapServer.off("error", reject);
+        resolve();
+      });
+    });
+    cleanupFns.push(async () => {
+      for (const sock of [...activeSockets]) sock.destroy();
+      await new Promise<void>((resolve) => flapServer.close(() => resolve()));
+    });
+
+    const h = createMockPiHarness();
+    registerHcBridgeExtension(
+      h.pi,
+      { TEA_HC_BRIDGE_SOCK: sockPath },
+      { reconnectMinMs: 25, reconnectMaxMs: 120 },
+    );
+    const { ctx } = h.makeCtx({ hasUI: false, mode: "print", sessionId: "flap-sess" });
+    await h.fire("session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    // Wait for 4 accept-then-immediate-close attempts: delays escalate 25 -> 50 -> 100ms
+    // instead of spinning at 25ms on every attempt.
+    const deadline = Date.now() + 2_000;
+    while (connectTimes.length < 4 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(connectTimes.length).toBeGreaterThanOrEqual(4);
+    const gap1 = connectTimes[1]! - connectTimes[0]!;
+    const gap3 = connectTimes[3]! - connectTimes[2]!;
+    expect(gap3).toBeGreaterThan(gap1 + 25);
+
+    // Now allow a connection to stay open past the stability window (min(2000, reconnectMaxMs=120ms)).
+    shouldDropImmediately = false;
+    const beforeStableCount = connectTimes.length;
+    const stableDeadline = Date.now() + 2_000;
+    while (connectTimes.length === beforeStableCount && Date.now() < stableDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 160));
+    expect(connectTimes.length).toBe(beforeStableCount + 1);
+
+    // Dropping the stable connection should reconnect rapidly (backoff reset to 25ms, well below 120ms).
+    const dropAt = Date.now();
+    for (const sock of [...activeSockets]) sock.destroy();
+    const resetDeadline = Date.now() + 1_000;
+    while (connectTimes.length < beforeStableCount + 2 && Date.now() < resetDeadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const reconnectDelay = connectTimes[beforeStableCount + 1]! - dropAt;
+    expect(reconnectDelay).toBeLessThan(95);
+
+    await h.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+  });
+
+  it("flushes interaction_closed on session_start and recovers cleanly across repeated /reload and mid-stream daemon restarts", async () => {
+    const dir = makeShortTempDir();
+    const sockPath = join(dir, "stress.sock");
+    let server = await startMockBridgeServer(sockPath);
+
+    const h = createMockPiHarness();
+    registerInteractionBridgeExtension(h.pi);
+    registerHcBridgeExtension(
+      h.pi,
+      { TEA_HC_BRIDGE_SOCK: sockPath },
+      { reconnectMinMs: 20, reconnectMaxMs: 60, streamThrottleMs: 25 },
+    );
+    const { ctx } = h.makeCtx({ hasUI: false, mode: "print", sessionId: "stress-0" });
+    await h.fire("session_start", { type: "session_start", reason: "startup" }, ctx);
+    await server.waitForMessage((m) => m.type === "hello");
+
+    // 1. Defensive session_start flush: emit an orphaned claimed interaction and trigger session_start directly.
+    h.bus.emit(TEA_INTERACTION_REQUEST_EVENT, {
+      request: {
+        kind: "confirm",
+        requestId: "orphan-req-1",
+        category: "git-write-auth",
+        title: "Orphan",
+        message: "Should close on session_start",
+      },
+      claim: () => true,
+    });
+    await server.waitForMessage(
+      (m) => m.type === "interaction_open" && (m.request as { requestId?: string }).requestId === "orphan-req-1",
+    );
+    const { ctx: nextCtx } = h.makeCtx({ hasUI: false, mode: "print", sessionId: "stress-1" });
+    await h.fire("session_start", { type: "session_start", reason: "new" }, nextCtx);
+    await server.waitForMessage(
+      (m) => m.type === "interaction_closed" && m.requestId === "orphan-req-1" && m.reason === "session_reset",
+    );
+
+    // 2. Daemon restart mid-streaming: pending throttled stream deltas clear safely and post-reconnect turns stream normally.
+    const msg1 = { role: "assistant", responseId: "resp-mid-1", timestamp: 2001 };
+    await h.fire("agent_start", { type: "agent_start" }, nextCtx);
+    await h.fire("message_start", { type: "message_start", message: msg1 }, nextCtx);
+    await h.fire(
+      "message_update",
+      {
+        type: "message_update",
+        message: msg1,
+        assistantMessageEvent: {
+          type: "text_delta",
+          contentIndex: 0,
+          delta: "before drop",
+          partial: { ...msg1, content: [{ type: "text", text: "before drop" }] },
+        },
+      },
+      nextCtx,
+    );
+    await server.close();
+    await new Promise((r) => setTimeout(r, 40));
+
+    server = await startMockBridgeServer(sockPath);
+    const reconnectHello = await server.waitForMessage((m) => m.type === "hello");
+    expect(reconnectHello.status).toBe("running");
+
+    const msg2 = { role: "assistant", responseId: "resp-after-2", timestamp: 2002 };
+    await h.fire("message_start", { type: "message_start", message: msg2 }, nextCtx);
+    await h.fire(
+      "message_update",
+      {
+        type: "message_update",
+        message: msg2,
+        assistantMessageEvent: {
+          type: "text_end",
+          contentIndex: 0,
+          content: "recovered output",
+          partial: { ...msg2, content: [{ type: "text", text: "recovered output" }] },
+        },
+      },
+      nextCtx,
+    );
+    const recoveredBlock = await server.waitForMessage(
+      (m) => m.type === "message_block_update" && m.messageId === "resp-after-2" && m.done === true,
+    );
+    expect(recoveredBlock.text).toBe("recovered output");
+    await h.fire("agent_settled", { type: "agent_settled", aborted: false }, nextCtx);
+
+    // 3. Repeated /reload cycles leave exactly 1 listener per bus channel and fresh session_id each time.
+    for (let i = 1; i <= 5; i += 1) {
+      await h.fire("session_shutdown", { type: "session_shutdown", reason: "reload" }, nextCtx);
+      expect(h.bus.listenerCount(TEA_INTERACTION_REQUEST_EVENT)).toBe(0);
+      expect(h.bus.listenerCount(TEA_INTERACTION_CANCEL_EVENT)).toBe(0);
+      expect(h.bus.listenerCount(TEA_TURN_SETTLED_EVENT)).toBe(0);
+      server.received.length = 0;
+
+      const { ctx: reloadedCtx } = h.makeCtx({ hasUI: false, mode: "print", sessionId: `reload-${i}` });
+      await h.fire("session_start", { type: "session_start", reason: "reload" }, reloadedCtx);
+      const reloadHello = await server.waitForMessage((m) => m.type === "hello" && m.sessionId === `reload-${i}`);
+      expect(reloadHello.sessionId).toBe(`reload-${i}`);
+      expect(h.bus.listenerCount(TEA_INTERACTION_REQUEST_EVENT)).toBe(1);
+      expect(h.bus.listenerCount(TEA_INTERACTION_CANCEL_EVENT)).toBe(1);
+      expect(h.bus.listenerCount(TEA_TURN_SETTLED_EVENT)).toBe(1);
+    }
+
+    await h.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, nextCtx);
+  });
 });

@@ -7,6 +7,7 @@ import {
 
 const DEFAULT_RECONNECT_MIN_MS = 200;
 const DEFAULT_RECONNECT_MAX_MS = 10_000;
+const DEFAULT_STABLE_CONN_MS = 2_000;
 const DEFAULT_MAX_QUEUE_SIZE = 256;
 
 interface QueuedFrame {
@@ -37,6 +38,7 @@ export class HcBridgeTransport {
   private connected = false;
   private socket: Socket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private stabilityTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffMs: number;
 
   private waitingDrain = false;
@@ -72,6 +74,7 @@ export class HcBridgeTransport {
   stop(): void {
     this.running = false;
     this.clearReconnectTimer();
+    this.clearStabilityTimer();
     const active = this.socket;
     this.socket = null;
     this.connected = false;
@@ -141,6 +144,25 @@ export class HcBridgeTransport {
     this.reconnectTimer = null;
   }
 
+  private clearStabilityTimer(): void {
+    if (!this.stabilityTimer) return;
+    clearTimeout(this.stabilityTimer);
+    this.stabilityTimer = null;
+  }
+
+  private armStabilityTimer(socket: Socket): void {
+    this.clearStabilityTimer();
+    const stableMs = Math.min(DEFAULT_STABLE_CONN_MS, this.reconnectMaxMs);
+    const timer = setTimeout(() => {
+      this.stabilityTimer = null;
+      if (socket === this.socket && this.connected && this.running) {
+        this.backoffMs = this.reconnectMinMs;
+      }
+    }, stableMs);
+    timer.unref?.();
+    this.stabilityTimer = timer;
+  }
+
   private resetReadBuffer(): void {
     this.readChunks = [];
     this.readBytes = 0;
@@ -186,7 +208,6 @@ export class HcBridgeTransport {
       socket.destroy();
       return;
     }
-    this.backoffMs = this.reconnectMinMs;
     this.outboundQueue.length = 0;
     this.waitingDrain = false;
     this.resetReadBuffer();
@@ -204,6 +225,7 @@ export class HcBridgeTransport {
       }
       if (!socket.write(helloLine)) this.waitingDrain = true;
       this.connected = true;
+      this.armStabilityTimer(socket);
     } catch {
       socket.destroy();
     }
@@ -211,6 +233,7 @@ export class HcBridgeTransport {
 
   private handleSocketGone(socket: Socket): void {
     if (socket !== this.socket) return;
+    this.clearStabilityTimer();
     const wasConnected = this.connected;
     this.socket = null;
     this.connected = false;

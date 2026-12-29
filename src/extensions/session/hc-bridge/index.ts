@@ -166,12 +166,22 @@ function handleTransportDisconnect(rt: HcBridgeRuntime): void {
   }
 }
 
+function clearPendingOnSessionStart(rt: HcBridgeRuntime): void {
+  if (rt.claimedPending.size === 0) return;
+  if (rt.transport.isConnected()) {
+    for (const requestId of rt.claimedPending.keys()) {
+      rt.transport.send({ type: "interaction_closed", requestId, reason: "session_reset" });
+    }
+  }
+  rt.claimedPending.clear();
+}
+
 function bindSessionHooks(rt: HcBridgeRuntime): void {
   const { pi } = rt;
   pi.on("session_start", (_event, ctx) => {
     rt.lastCtx = ctx;
     rt.isAgentRunning = false;
-    rt.claimedPending.clear();
+    clearPendingOnSessionStart(rt);
     rt.streamTracker.resetSession();
     if (!rt.explicitSocket && !isInteractiveTuiMode(ctx)) {
       unsubscribeBus(rt);
