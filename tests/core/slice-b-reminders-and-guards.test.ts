@@ -43,6 +43,26 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
+async function waitForBgCondition(
+  mgr: BgProcessManager,
+  predicate: () => boolean,
+  timeoutMs = 5000,
+): Promise<void> {
+  if (predicate()) return;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      unsub();
+      reject(new Error(`Timed out after ${timeoutMs}ms waiting for background process condition.`));
+    }, timeoutMs);
+    const unsub = mgr.subscribe(() => {
+      if (!predicate()) return;
+      clearTimeout(timer);
+      unsub();
+      resolve();
+    });
+  });
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -353,22 +373,31 @@ describe("Slice B: Progressive Output-Aware Repeat-Breaker, Incremental Bg Logs,
 
   it("tracks incremental background log cursors, ring-buffer eviction, session_compact cursor reset, subagent hints, and todo tips", async () => {
     const mgr = new BgProcessManager();
+    const gateDir = makeTempDir("tea-bg-cursor-");
+    const gateFile = join(gateDir, "release-line-3");
+    const cursorScript =
+      "const fs = require('node:fs'); console.log('line-1'); console.log('line-2'); " +
+      "const t = setInterval(() => { if (fs.existsSync(process.env.TEA_TEST_GATE)) { clearInterval(t); console.log('line-3'); } }, 10); " +
+      "setTimeout(() => { clearInterval(t); process.exit(1); }, 10000).unref();";
     const rec = mgr.start({
-      command: "node -e \"console.log('line-1'); console.log('line-2'); setTimeout(() => console.log('line-3'), 80)\"",
+      command: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(cursorScript)}`,
       cwd: process.cwd(),
+      env: { ...process.env, TEA_TEST_GATE: gateFile },
       label: "cursor-test",
     });
     try {
-      await new Promise((r) => setTimeout(r, 40));
+      await waitForBgCondition(mgr, () => (mgr.getLogs(rec.id)?.lines.includes("line-2") ?? false));
       const first = mgr.getIncrementalLogs(rec.id, undefined, 80);
       expect(first?.usedCursor).toBe(false);
       expect(first?.newLines).toContain("line-1");
+      expect(first?.newLines).toContain("line-2");
 
-      // Immediate second poll before line-3 emits "(no new output since last check)"
+      // Immediate second poll before releasing gate emits "(no new output since last check)"
       const second = mgr.getIncrementalLogs(rec.id, first?.nextCursor, 80);
       expect(formatIncrementalBgLogsBody(second!)).toBe("(no new output since last check)");
 
-      await new Promise((r) => setTimeout(r, 120));
+      writeFileSync(gateFile, "go");
+      await waitForBgCondition(mgr, () => mgr.get(rec.id)?.status === "exited");
       const third = mgr.getIncrementalLogs(rec.id, second?.nextCursor, 80);
       expect(third?.newLines).toContain("line-3");
       const formatted = formatIncrementalBgLogsBody(third!);
@@ -377,11 +406,11 @@ describe("Slice B: Progressive Output-Aware Repeat-Breaker, Incremental Bg Logs,
 
       // Ring-buffer eviction (> 500 lines) surfaces omittedLines in incremental body:
       const flood = mgr.start({
-        command: "node -e \"for (let i = 1; i <= 540; i++) console.log('row-' + i)\"",
+        command: `${JSON.stringify(process.execPath)} -e "for (let i = 1; i <= 540; i++) console.log('row-' + i)"`,
         cwd: process.cwd(),
         label: "evict-test",
       });
-      await new Promise((r) => setTimeout(r, 120));
+      await waitForBgCondition(mgr, () => mgr.get(flood.id)?.status === "exited");
       const evicted = mgr.getIncrementalLogs(flood.id, 1, 80);
       expect(evicted?.omittedLines).toBeGreaterThan(0);
       expect(formatIncrementalBgLogsBody(evicted!)).toContain("earlier unread line(s) omitted");
@@ -411,7 +440,7 @@ describe("Slice B: Progressive Output-Aware Repeat-Breaker, Incremental Bg Logs,
       const r3 = await bgTool!.execute("c3", { action: "logs", id: rec.id }, undefined, undefined, extCtx);
       expect(r3.details?.usedCursor).toBe(false);
     } finally {
-      mgr.stopAll();
+      mgr.forceKillAllSync();
     }
 
     const abortedBody = formatSubagentPartialBody("aborted", "partial text", undefined);
