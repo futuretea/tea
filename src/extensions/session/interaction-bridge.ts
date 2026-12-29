@@ -10,6 +10,7 @@ import {
   type TeaInteractionRaceResult,
   type TeaInteractionRequest,
   type TeaInteractionRequestEnvelope,
+  type TeaPlanApproachOption,
   type TeaPlanReviewExternalResponse,
   type TeaQuestionExternalResponse,
   type TeaQuestionSpec,
@@ -35,6 +36,7 @@ export {
   type TeaInteractionRaceResult,
   type TeaInteractionRequest,
   type TeaInteractionRequestEnvelope,
+  type TeaPlanApproachOption,
   type TeaPlanReviewExternalResponse,
   type TeaPlanReviewInteractionRequest,
   type TeaQuestionAnswerResponse,
@@ -71,6 +73,7 @@ export interface TeaInteractionBridge {
     readonly title: string;
     readonly summary?: string;
     readonly content: string;
+    readonly options?: readonly TeaPlanApproachOption[];
     readonly origin?: TeaTurnOrigin;
     readonly signal?: AbortSignal;
     readonly canUseTui: boolean;
@@ -414,19 +417,16 @@ export function registerInteractionBridgeExtension(
 
     requestPlanReview(params) {
       const origin = params.origin ?? rt.turnOrigin.getActiveOrigin();
-      return runInteractionRace(rt, {
-        request: buildPlanReviewInteractionRequest({
-          planId: params.planId,
-          revision: params.revision,
-          title: params.title,
-          ...(params.summary ? { summary: params.summary } : {}),
-          content: params.content,
-          ...(origin ? { origin } : {}),
-        }),
-        signal: params.signal,
-        canUseTui: params.canUseTui,
-        runTui: params.runTui,
+      const request = buildPlanReviewInteractionRequest({
+        planId: params.planId,
+        revision: params.revision,
+        title: params.title,
+        ...(params.summary ? { summary: params.summary } : {}),
+        content: params.content,
+        ...(params.options ? { options: params.options } : {}),
+        ...(origin ? { origin } : {}),
       });
+      return runInteractionRace(rt, { request, signal: params.signal, canUseTui: params.canUseTui, runTui: params.runTui });
     },
 
     dispose() {

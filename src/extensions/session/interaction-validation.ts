@@ -49,6 +49,11 @@ export interface TeaConfirmInteractionRequest {
   readonly command?: string;
 }
 
+export interface TeaPlanApproachOption {
+  readonly label: string;
+  readonly description?: string;
+}
+
 export interface TeaPlanReviewInteractionRequest {
   readonly kind: "plan_review";
   readonly requestId: string;
@@ -58,6 +63,7 @@ export interface TeaPlanReviewInteractionRequest {
   readonly title: string;
   readonly summary?: string;
   readonly content: string;
+  readonly options?: readonly TeaPlanApproachOption[];
 }
 
 export type TeaInteractionRequest =
@@ -96,7 +102,7 @@ export type TeaConfirmExternalResponse =
   | { readonly kind: "denied" };
 
 export type TeaPlanReviewExternalResponse =
-  | { readonly kind: "approve" }
+  | { readonly kind: "approve"; readonly selectedOptionLabel?: string }
   | { readonly kind: "revise"; readonly feedback: string }
   | { readonly kind: "close" };
 
@@ -169,15 +175,28 @@ export function buildConfirmInteractionRequest(params: {
   };
 }
 
+function sanitizePlanApproachOption(opt: TeaPlanApproachOption): TeaPlanApproachOption {
+  const safeDescription = opt.description ? sanitizeInlineSecret(opt.description) : undefined;
+  return {
+    label: sanitizeInlineSecret(opt.label),
+    ...(safeDescription ? { description: safeDescription } : {}),
+  };
+}
+
 export function buildPlanReviewInteractionRequest(params: {
   readonly planId: string;
   readonly revision: number;
   readonly title: string;
   readonly summary?: string;
   readonly content: string;
+  readonly options?: readonly TeaPlanApproachOption[];
   readonly origin?: TeaTurnOrigin;
 }): TeaPlanReviewInteractionRequest {
   const safeSummary = params.summary ? sanitizeInlineSecret(params.summary) : undefined;
+  const safeOptions =
+    params.options && params.options.length > 0
+      ? params.options.map(sanitizePlanApproachOption)
+      : undefined;
   return {
     kind: "plan_review",
     requestId: randomUUID(),
@@ -187,6 +206,7 @@ export function buildPlanReviewInteractionRequest(params: {
     title: sanitizeInlineSecret(params.title),
     ...(safeSummary ? { summary: safeSummary } : {}),
     content: redactHighConfidenceSecrets(params.content).text,
+    ...(safeOptions ? { options: safeOptions } : {}),
   };
 }
 
@@ -262,9 +282,32 @@ export function validateQuestionAnswers(
   return ordered;
 }
 
-function validatePlanReviewResponse(raw: Record<string, unknown>): ValidatedExternalResponse | null {
-  if (raw.kind === "approve" || raw.kind === "close") {
-    return { kind: "response", value: { kind: raw.kind } satisfies TeaPlanReviewExternalResponse };
+function validatePlanReviewResponse(
+  request: TeaPlanReviewInteractionRequest,
+  raw: Record<string, unknown>,
+): ValidatedExternalResponse | null {
+  if (raw.kind === "close") {
+    return { kind: "response", value: { kind: "close" } satisfies TeaPlanReviewExternalResponse };
+  }
+  if (raw.kind === "approve") {
+    if (raw.selectedOptionLabel === undefined) {
+      return { kind: "response", value: { kind: "approve" } satisfies TeaPlanReviewExternalResponse };
+    }
+    if (
+      typeof raw.selectedOptionLabel !== "string" ||
+      !raw.selectedOptionLabel.trim() ||
+      !request.options ||
+      !request.options.some((opt) => opt.label === raw.selectedOptionLabel)
+    ) {
+      return null;
+    }
+    return {
+      kind: "response",
+      value: {
+        kind: "approve",
+        selectedOptionLabel: raw.selectedOptionLabel,
+      } satisfies TeaPlanReviewExternalResponse,
+    };
   }
   if (raw.kind !== "revise" || typeof raw.feedback !== "string") return null;
   const feedback = sanitizeTerminalMultilineText(raw.feedback, { tabReplacement: " " }).trim();
@@ -297,7 +340,7 @@ export function validateExternalResponse(
     return null;
   }
   if (request.kind === "plan_review") {
-    return validatePlanReviewResponse(raw);
+    return validatePlanReviewResponse(request, raw);
   }
   return validateQuestionResponse(request.questions, raw);
 }

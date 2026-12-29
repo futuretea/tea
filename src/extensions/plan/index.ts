@@ -194,6 +194,7 @@ async function presentReviewViaBridge(params: {
       title,
       ...(state.summary ? { summary: state.summary } : {}),
       content: `${loaded.content}${formatPlanOptionsMarkdown(state.options)}`,
+      ...(state.options ? { options: state.options } : {}),
       ...(origin ? { origin } : {}),
       signal: reviewController.signal,
       canUseTui,
@@ -214,8 +215,11 @@ async function presentReviewViaBridge(params: {
     if (current.phase !== "reviewing" || current.planId !== state.planId || current.revision !== state.revision) {
       return "handled";
     }
-    if (raced.response.kind === "approve") approveSubmittedPlan(pi, ctx, env, current, runtime, origin);
-    else if (raced.response.kind === "revise") applyPlanRevision(pi, ctx, runtime, raced.response.feedback, origin);
+    if (raced.response.kind === "approve") {
+      approveSubmittedPlan(pi, ctx, env, current, runtime, origin, raced.response.selectedOptionLabel);
+    } else if (raced.response.kind === "revise") {
+      applyPlanRevision(pi, ctx, runtime, raced.response.feedback, origin);
+    }
     return "handled";
   }
   return raced.value;

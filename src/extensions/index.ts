@@ -23,6 +23,7 @@ import { registerPlanExtension } from "./plan/index.js";
 import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
 import { registerAdvisorExtension } from "./router/advisor/index.js";
 import { registerRouterExtension } from "./router/index.js";
+import { registerHcBridgeExtension } from "./session/hc-bridge/index.js";
 import { registerInteractionBridgeExtension } from "./session/interaction-bridge.js";
 import { registerAnnouncedNextStepExtension } from "./session/announced-next-step-ext.js";
 import { registerCompactionCacheExtension } from "./session/compaction-cache-ext.js";
@@ -49,6 +50,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   const wireSnapshotReader = registerWireSnapshotHub(pi);
   registerCompactionCacheExtension(pi, env, wireSnapshotReader);
   const interactionBridge = registerInteractionBridgeExtension(pi);
+  registerHcBridgeExtension(pi, env);
   registerRouterExtension(pi, env);
   const { canSuggestAdvisor } = registerAdvisorExtension(pi, env);
   registerToolCallHealExtension(pi, env);

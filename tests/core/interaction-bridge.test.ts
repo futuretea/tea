@@ -25,6 +25,7 @@ import { registerAskUserExtension } from "../../src/extensions/tui/ask-user-ext.
 
 const tempDirs: string[] = [];
 const SYNTHETIC_GH_TOKEN = ["ghp_", "1234567890123456789012345678901234567890"].join("");
+const SYNTHETIC_AWS_KEY = ["AKIA", "1234567890ABCDEF"].join("");
 const SYNTHETIC_TRUNCATED_PEM = [
   ["-----BEGIN ", "RSA PRIVATE KEY-----"].join(""),
   "MIIEpAIBAAKCAQEA1234567890abcdef",
@@ -844,5 +845,201 @@ describe("interaction bridge — plan_submit review checkpoint", () => {
     expect(res).toEqual({ source: "aborted" });
     expect(cancels).toHaveLength(1);
     expect(cancels[0]?.reason).toBe("session_reset");
+  });
+
+  it("supports multi-approach plan_review options with selectedOptionLabel, legacy fallback, secret redaction, and fail-closed validation", async () => {
+    const teaHome = makeTempDir("tea-plan-opts-home-");
+    const cwd = makeTempDir("tea-plan-opts-cwd-");
+    const env: NodeJS.ProcessEnv = { ...process.env, TEA_HOME: teaHome };
+    const h = createMockPiHarness();
+    const bridge = registerInteractionBridgeExtension(h.pi);
+    registerPlanExtension(h.pi, env, { interactionBridge: bridge });
+
+    const planId = "plan-opts-1";
+    const planDir = join(teaHome, "plans", planId);
+    mkdirSync(planDir, { recursive: true });
+    writeFileSync(join(planDir, "plan.md"), "# Multi-approach plan\nChoose A or B.\n", "utf8");
+    h.entries.push({
+      type: "custom",
+      customType: "tea-plan-state",
+      data: { phase: "planning", planId, revision: 0 },
+    });
+
+    const ctx = h.makeCtx({ cwd, hasUI: false });
+    const submitTool = h.tools.get("plan_submit")!;
+
+    // 1. Submit plan with two options (including secrets to verify redaction on emitted options).
+    await submitTool.execute(
+      "ps-opts-1",
+      {
+        summary: "Choose implementation approach",
+        options: [
+          { label: "Option A", description: `Fast path ${SYNTHETIC_GH_TOKEN}` },
+          { label: "Option B", description: `Safe path ${SYNTHETIC_AWS_KEY}` },
+        ],
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    const seenOptions: Array<readonly { readonly label: string; readonly description?: string }[] | undefined> = [];
+    let responseQueue: Array<Record<string, unknown>> = [
+      // Malformed / forged / case-mismatched responses MUST be rejected fail-closed before valid Option B succeeds!
+      { kind: "approve", selectedOptionLabel: "Option C" },
+      { kind: "approve", selectedOptionLabel: "option b" },
+      { kind: "approve", selectedOptionLabel: "" },
+      { kind: "approve", selectedOptionLabel: 42 },
+      { kind: "approve", selectedOptionLabel: "Option B" },
+    ];
+
+    const unsub = h.bus.on(TEA_INTERACTION_REQUEST_EVENT, (raw) => {
+      const envReq = raw as TeaInteractionRequestEnvelope;
+      if (envReq.request.kind !== "plan_review") return;
+      seenOptions.push(
+        (envReq.request as { options?: readonly { readonly label: string; readonly description?: string }[] }).options,
+      );
+      envReq.claim("hc-bridge");
+      const payloads = [...responseQueue];
+      queueMicrotask(() => {
+        for (const payload of payloads) {
+          h.bus.emit(TEA_INTERACTION_RESPOND_EVENT, {
+            requestId: envReq.request.requestId,
+            ...payload,
+          });
+        }
+      });
+    });
+
+    await h.fire("agent_settled", { type: "agent_settled", aborted: false }, ctx);
+
+    // Emitted plan_review request carries sanitized/redacted options.
+    expect(seenOptions[0]).toEqual([
+      { label: "Option A", description: "Fast path [REDACTED:secret/github-token]" },
+      { label: "Option B", description: "Safe path [REDACTED:secret/aws-access-key]" },
+    ]);
+    // Valid Option B was selected after invalid candidates were fail-closed ignored.
+    const stateAfterOptB = [...h.entries]
+      .reverse()
+      .find((e) => e.customType === "tea-plan-state")?.data as { phase?: string; selectedOption?: string };
+    expect(stateAfterOptB?.phase).toBe("executing");
+    expect(stateAfterOptB?.selectedOption).toBe("Option B");
+    expect(String(h.sentUserMessages.at(-1)?.content)).toContain("Selected approach: Option B.");
+
+    // 2. Legacy IM bridge backward compatibility: omitting selectedOptionLabel defaults to Option A.
+    h.entries.push({
+      type: "custom",
+      customType: "tea-plan-state",
+      data: { phase: "planning", planId, revision: 1 },
+    });
+    await submitTool.execute(
+      "ps-opts-2",
+      {
+        summary: "Legacy approval test",
+        options: [
+          { label: "Option A", description: "Default" },
+          { label: "Option B", description: "Alternative" },
+        ],
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    responseQueue = [{ kind: "approve" }];
+    await h.fire("agent_settled", { type: "agent_settled", aborted: false }, ctx);
+
+    const stateAfterLegacy = [...h.entries]
+      .reverse()
+      .find((e) => e.customType === "tea-plan-state")?.data as { phase?: string; selectedOption?: string };
+    expect(stateAfterLegacy?.phase).toBe("executing");
+    expect(stateAfterLegacy?.selectedOption).toBe("Option A");
+
+    // 3. Plan WITHOUT options rejects any selectedOptionLabel fail-closed, then accepts plain approve.
+    h.entries.push({
+      type: "custom",
+      customType: "tea-plan-state",
+      data: { phase: "planning", planId, revision: 2 },
+    });
+    await submitTool.execute("ps-no-opts", { summary: "Single-track plan" }, undefined, undefined, ctx);
+    responseQueue = [
+      { kind: "approve", selectedOptionLabel: "Option A" },
+      { kind: "approve" },
+    ];
+    await h.fire("agent_settled", { type: "agent_settled", aborted: false }, ctx);
+    expect(seenOptions[2]).toBeUndefined();
+
+    const stateNoOpts = [...h.entries]
+      .reverse()
+      .find((e) => e.customType === "tea-plan-state")?.data as { phase?: string; selectedOption?: string };
+    expect(stateNoOpts?.phase).toBe("executing");
+    expect(stateNoOpts?.selectedOption).toBeUndefined();
+    unsub();
+  });
+
+  it("does not interrupt an active TUI plan review when external sends an invalid selectedOptionLabel", async () => {
+    const h = createMockPiHarness();
+    const bridge = registerInteractionBridgeExtension(h.pi);
+
+    let capturedReqId = "";
+    let capturedOptions: readonly { readonly label: string; readonly description?: string }[] | undefined;
+    const unsub = h.bus.on(TEA_INTERACTION_REQUEST_EVENT, (raw) => {
+      const envReq = raw as TeaInteractionRequestEnvelope;
+      if (envReq.request.kind !== "plan_review") return;
+      capturedReqId = envReq.request.requestId;
+      capturedOptions = envReq.request.options;
+      envReq.claim("hc-bridge");
+    });
+
+    let tuiSignalAborted = false;
+    const finishTuiRef: { current: ((val: string) => void) | null } = { current: null };
+    const racePromise = bridge.requestPlanReview({
+      planId: "plan-tui-guard",
+      revision: 1,
+      title: "Plan Review",
+      content: "# Plan",
+      options: [
+        { label: "Option A", description: `Key:\n${SYNTHETIC_TRUNCATED_PEM}` },
+        { label: "Option B" },
+      ],
+      canUseTui: true,
+      runTui: (signal) =>
+        new Promise<string>((resolve) => {
+          finishTuiRef.current = (val) => resolve(val);
+          signal.addEventListener(
+            "abort",
+            () => {
+              tuiSignalAborted = true;
+              resolve("aborted");
+            },
+            { once: true },
+          );
+        }),
+    });
+
+    expect(capturedReqId).not.toBe("");
+    // buildPlanReviewInteractionRequest redacts truncated multi-line PEM BEFORE inline flattening.
+    expect(capturedOptions).toEqual([
+      { label: "Option A", description: "Key: [REDACTED:secret/pem-private-key]" },
+      { label: "Option B" },
+    ]);
+    // Forged / mismatched selectedOptionLabel MUST be ignored fail-closed without aborting TUI.
+    h.bus.emit(TEA_INTERACTION_RESPOND_EVENT, {
+      requestId: capturedReqId,
+      kind: "approve",
+      selectedOptionLabel: "Forged Option",
+    });
+    h.bus.emit(TEA_INTERACTION_RESPOND_EVENT, {
+      requestId: capturedReqId,
+      kind: "approve",
+      selectedOptionLabel: "option a",
+    });
+    await Promise.resolve();
+    expect(tuiSignalAborted).toBe(false);
+
+    // Local TUI still finishes cleanly.
+    finishTuiRef.current?.("tui-approved");
+    const result = await racePromise;
+    expect(result).toEqual({ source: "tui", value: "tui-approved" });
+    unsub();
   });
 });
