@@ -4,7 +4,8 @@ import { isInteractiveTuiMode } from "../../session/branch-state.js";
 import type { PromptEffectsState } from "./composer-effects-host.js";
 import { RideMotion } from "./ride-motion.js";
 
-const THEME = "tea-ember";
+const DARK_THEME = "tea-ember";
+const LIGHT_THEME = "tea-ember-light";
 const WIDGET = "tea-ride";
 const ACTIONS = [
   { value: "on", label: "on", description: "Temporarily switch to Ember and show the ride track" },
@@ -15,25 +16,34 @@ const ACTIONS = [
 type UI = ExtensionContext["ui"];
 type GetComposer = () => { focused: boolean; isShowingAutocomplete(): boolean; disposeEffects(): void } | undefined;
 
+function resolveRideThemeName(theme: Pick<Theme, "appearance">): string {
+  return theme.appearance === "light" ? LIGHT_THEME : DARK_THEME;
+}
+
+function isRideThemeName(name: string | undefined): boolean {
+  return name === DARK_THEME || name === LIGHT_THEME;
+}
+
 // The live ui.theme is a forwarding proxy. Keep a concrete Theme, never that
 // proxy or a string: setTheme(name) would persist to the user's settings.
-function enter(ui: UI): Theme | undefined {
+function enter(ui: UI): { previous: Theme; rideTheme: string } | undefined {
   const name = ui.theme.name;
+  const rideTheme = resolveRideThemeName(ui.theme);
   const previous = name && ui.getTheme(name);
-  const ember = ui.getTheme(THEME);
+  const ember = ui.getTheme(rideTheme);
   if (!previous || !ember) {
-    ui.notify(!ember ? "Ride needs the bundled tea-ember theme." : "Ride cannot restore this unnamed or unavailable theme.", "warning");
+    ui.notify(!ember ? `Ride needs the bundled ${rideTheme} theme.` : "Ride cannot restore this unnamed or unavailable theme.", "warning");
     return;
   }
-  if (name !== THEME && !ui.setTheme(ember).success) {
-    ui.notify("Ride could not switch to tea-ember.", "error");
+  if (name !== rideTheme && !ui.setTheme(ember).success) {
+    ui.notify(`Ride could not switch to ${rideTheme}.`, "error");
     return;
   }
-  return previous;
+  return { previous, rideTheme };
 }
 
 class RideController {
-  private active?: { previous: Theme; setting?: string; motion: RideMotion };
+  private active?: { previous: Theme; rideTheme: string; setting?: string; motion: RideMotion };
 
   constructor(
     private readonly pi: ExtensionAPI,
@@ -52,29 +62,30 @@ class RideController {
     return { mode: "subtle", preset: state.preset, onRideInput: submit => motion.typing(submit) };
   };
 
-  private start(ctx: ExtensionContext): void {
+  private start(ctx: ExtensionContext): boolean {
     const ui = ctx.ui;
-    if (this.active && ui.theme.name === THEME) return;
+    if (this.active && ui.theme.name === this.active.rideTheme) return true;
     const editor = this.getComposer();
     if (!editor) {
       ui.notify("Ride requires the Tea prompt editor.", "warning");
-      return;
+      return false;
     }
     // isIdle() is also false during manual compaction, which never emits agent_settled.
     const working = ctx.signal !== undefined;
     const setting = this.pi.getSettings().theme;
-    const previous = enter(ui);
-    if (!previous) return;
+    const entered = enter(ui);
+    if (!entered) return false;
     if (this.active) {
       // Reapply after Pi previews or selects another palette, without restarting the ride.
-      this.active.previous = previous;
+      this.active.previous = entered.previous;
+      this.active.rideTheme = entered.rideTheme;
       this.active.setting = setting;
-      return;
+      return true;
     }
     editor.disposeEffects();
     ui.setWidget(WIDGET, (tui, theme) => {
       const motion = new RideMotion(() => tui.requestRender());
-      this.active = { previous, setting, motion };
+      this.active = { previous: entered.previous, rideTheme: entered.rideTheme, setting, motion };
       if (working) motion.start();
       return {
         render: width => {
@@ -87,17 +98,18 @@ class RideController {
         dispose() { motion.stopClock(); },
       };
     }, { placement: "aboveEditor" });
+    return Boolean(this.active);
   }
 
   stop(ui: UI): void {
     if (!this.active) return;
-    const { previous, setting, motion } = this.active;
+    const { previous, rideTheme, setting, motion } = this.active;
     motion.stopClock();
     this.active = undefined;
     ui.setWidget(WIDGET, undefined);
     this.getComposer()?.disposeEffects();
     // A later /settings selection may itself be Ember (or a pair containing it).
-    if (ui.theme.name !== THEME || previous.name === THEME || this.pi.getSettings().theme !== setting) return;
+    if (ui.theme.name !== rideTheme || previous.name === rideTheme || this.pi.getSettings().theme !== setting) return;
     if (!ui.setTheme(previous).success) {
       ui.notify("Could not restore the previous theme. Choose it in /settings.", "error");
     }
@@ -107,8 +119,7 @@ class RideController {
     if (!isInteractiveTuiMode(ctx)) return;
     const action = args.trim().toLowerCase() || (this.active ? "off" : "on");
     if (action === "on") {
-      this.start(ctx);
-      if (!this.active) return;
+      if (!this.start(ctx)) return;
     } else if (action === "off") this.stop(ctx.ui);
     else if (action !== "status") {
       ctx.ui.notify("Usage: /ride [on|off|status]", "warning");
@@ -116,7 +127,9 @@ class RideController {
     }
     const muted = this.getEffects().mode === "off";
     const detail = muted ? "track muted; check /effects status" : "7 rows; needs 34×22";
-    const hint = ctx.ui.theme.name === THEME ? "/ride off to exit." : "/ride on to reapply Ember.";
+    const hint = this.active && isRideThemeName(ctx.ui.theme.name)
+      ? "/ride off to exit."
+      : "/ride on to reapply Ember.";
     ctx.ui.notify(this.active ? `Ride: on (${detail}). ${hint}` : "Ride: off.", "info");
   }
 }

@@ -226,7 +226,10 @@ describe("pty-tui POSIX python3 + xterm/headless driver", () => {
     expect(isPidAlive(pids.grand)).toBe(false);
   });
 
-  it("switches /ride in the real TUI without changing the saved automatic pair", () => {
+  it.each([
+    { baseTheme: "tea-dark", emberDimFg: 0x999497 },
+    { baseTheme: "tea-light", emberDimFg: 0x746061 },
+  ])("switches /ride in the real TUI without changing the saved automatic pair ($baseTheme)", ({ baseTheme, emberDimFg }) => {
     const home = makeTempDir("tea-ride-pty-");
     const teaHome = join(home, ".tea");
     mkdirSync(teaHome);
@@ -239,7 +242,7 @@ describe("pty-tui POSIX python3 + xterm/headless driver", () => {
     const capture = (label: string) => ({ op: "capture", label, cells: [{ x: 1, y: 25 }] });
     const result = runPtySpec({
       cmd: process.execPath, cwd: home, cols: 100, rows: 28,
-      args: [DIST_TEA_CLI, "--offline", "--no-session", "--no-mcp", "--no-approve", "--use-theme", "tea-dark"],
+      args: [DIST_TEA_CLI, "--offline", "--no-session", "--no-mcp", "--no-approve", "--use-theme", baseTheme],
       env: {
         HOME: home, USERPROFILE: home, TEA_HOME: teaHome, PATH: process.env.PATH,
         TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "en_US.UTF-8", TEA_NO_AUTO_UPDATE: "1", PI_SKIP_VERSION_CHECK: "1",
@@ -271,7 +274,7 @@ describe("pty-tui POSIX python3 + xterm/headless driver", () => {
     expect(editor!.cells).toEqual(riding!.cells);
     expect(riding!.lines.at(-3)?.trim()).toBe(">");
     expect(small!.lines.at(-3)?.trim()).toBe(">");
-    expect(riding!.cells?.[0]?.fg).toBe(0x999497);
+    expect(riding!.cells?.[0]?.fg).toBe(emberDimFg);
     expect(wide!.cells).toEqual(riding!.cells);
     expect(restored!.cells).toEqual(normal!.cells);
     expect(JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")).theme).toBe("tea-light/tea-dark");

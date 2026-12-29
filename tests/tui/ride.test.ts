@@ -28,8 +28,8 @@ beforeAll(async () => {
 });
 afterEach(() => vi.useRealTimers());
 
-it("draws seven real terminal rows with a layered wake, moving wheels and a stationary brake frame", async () => {
-  const theme = themes.get("tea-ember")!;
+it.each(["tea-ember", "tea-ember-light"])("draws seven real terminal rows with a layered wake, moving wheels and a stationary brake frame (%s)", async (themeName) => {
+  const theme = themes.get(themeName)!;
   const base = { position: 0.6, speed: 1, distance: 160, holding: false };
   for (const columns of [32, 40, 60, 80, 100, 120, 160]) {
     const lines = renderRideTrack(columns, theme, base);
@@ -54,7 +54,7 @@ type Handler = (event: unknown, ctx: ExtensionCommandContext) => unknown;
 type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
 type Widget = { render(width: number): string[]; dispose?(): void };
 
-function harness(env: NodeJS.ProcessEnv = {}, mode = "tui") {
+function harness(env: NodeJS.ProcessEnv = {}, mode = "tui", initialTheme = "tea-light") {
   vi.useFakeTimers();
   const commands = new Map<string, Command>();
   const hooks = new Map<string, Handler[]>();
@@ -70,7 +70,7 @@ function harness(env: NodeJS.ProcessEnv = {}, mode = "tui") {
   const tui = { terminal: { columns: 100, rows: 36 }, requestRender: vi.fn() };
   const widgets = new Map<string, Widget>();
   let editor: TeaPromptEditor | undefined;
-  let selected = themes.get("tea-light")!;
+  let selected = themes.get(initialTheme)!;
   const ui = {
     get theme() { return selected; },
     getTheme(name: string) { return themes.get(name); },
@@ -108,8 +108,11 @@ function harness(env: NodeJS.ProcessEnv = {}, mode = "tui") {
   };
 }
 
-it("offers a session-only toggle and restores the concrete palette and composer without overriding a later selection", async () => {
-  const h = harness();
+it.each([
+  { initial: "tea-light", expectedEmber: "tea-ember-light", other: "tea-dark" },
+  { initial: "tea-dark", expectedEmber: "tea-ember", other: "tea-light" },
+])("offers a session-only toggle matching appearance ($initial -> $expectedEmber) and restores without overriding later choices", async ({ initial, expectedEmber, other }) => {
+  const h = harness({}, "tui", initial);
   expect(resolveSlashCommandSyntaxHint("/ride ")).toBe("/ride [on|off|status]");
   expect((await h.ride.getArgumentCompletions!("o"))?.map(i => i.value)).toEqual(["on", "off"]);
   await h.command("status");
@@ -118,7 +121,8 @@ it("offers a session-only toggle and restores the concrete palette and composer 
   expect(h.editor.render(100)).toHaveLength(4);
   await h.command();
   await h.command("on");
-  expect(h.ui.theme).toBe(themes.get("tea-ember"));
+  expect(h.ui.theme).toBe(themes.get(expectedEmber));
+  expect(h.ui.theme.appearance).toBe(themes.get(initial)!.appearance);
   expect(h.ui.setTheme).toHaveBeenCalledTimes(1);
   expect(h.phase()).toBe("IDLE");
   expect(h.editor.render(100)).toHaveLength(3);
@@ -129,13 +133,13 @@ it("offers a session-only toggle and restores the concrete palette and composer 
   vi.advanceTimersByTime(500);
   expect(h.phase()).toBe("IDLE");
   await h.command();
-  expect(h.ui.theme).toBe(themes.get("tea-light"));
+  expect(h.ui.theme).toBe(themes.get(initial));
   expect(h.widgets.has("tea-ride")).toBe(false);
   expect(h.editor.render(100)).toHaveLength(4);
   await h.command("on");
-  h.ui.setTheme(themes.get("tea-dark")!);
+  h.ui.setTheme(themes.get(other)!);
   await h.command("off");
-  expect(h.ui.theme).toBe(themes.get("tea-dark"));
+  expect(h.ui.theme).toBe(themes.get(other));
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -204,30 +208,57 @@ it("counts simultaneous leaves, not a codemode parent and its single child, as p
 });
 
 it("does not overwrite a new explicit Ember choice when leaving the temporary palette", async () => {
-  const h = harness();
-  await h.command("on");
-  h.settings.theme = "tea-ember";
-  await h.command("off");
-  expect(h.ui.theme.name).toBe("tea-ember");
-  expect(h.ui.setTheme).toHaveBeenCalledTimes(1);
-  expect(h.lines()).toEqual([]);
+  for (const [initial, ember] of [["tea-light", "tea-ember-light"], ["tea-dark", "tea-ember"]] as const) {
+    const h = harness({}, "tui", initial);
+    await h.command("on");
+    h.settings.theme = ember;
+    await h.command("off");
+    expect(h.ui.theme.name).toBe(ember);
+    expect(h.ui.setTheme).toHaveBeenCalledTimes(1);
+    expect(h.lines()).toEqual([]);
+  }
 });
 
-it("reapplies Ember after a theme preview without replacing the running widget", async () => {
-  const h = harness();
+it("reapplies the appearance-matched Ember palette after a theme preview without replacing the running widget", async () => {
+  const h = harness({}, "tui", "tea-light");
   await h.command();
+  expect(h.ui.theme.name).toBe("tea-ember-light");
   h.emit("agent_start");
   h.emit("tool_execution_start", { toolCallId: "r", toolName: "read" });
   const track = h.widgets.get("tea-ride");
   h.ui.setTheme(themes.get("tea-dark")!);
   await h.command("status");
   expect(h.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("/ride on"), "info");
+  // Failed reapply keeps the warning as the final toast instead of echoing a status info toast.
+  h.ui.getTheme = name => name === "tea-ember" ? undefined : themes.get(name);
+  await h.command("on");
+  expect(h.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("tea-ember"), "warning");
+  h.ui.getTheme = name => themes.get(name);
   await h.command("on");
   expect(h.ui.theme.name).toBe("tea-ember");
   expect(h.widgets.get("tea-ride")).toBe(track);
   expect(h.phase()).toBe("READ");
   await h.command("off");
   expect(h.ui.theme.name).toBe("tea-dark");
+});
+
+it("keeps an already-selected Ember theme untouched across /ride on/off and recognizes manual opposite-Ember switches", async () => {
+  for (const ember of ["tea-ember-light", "tea-ember"] as const) {
+    const h = harness({}, "tui", ember);
+    await h.command("on");
+    expect(h.ui.theme.name).toBe(ember);
+    expect(h.ui.setTheme).not.toHaveBeenCalled();
+    await h.command("off");
+    expect(h.ui.theme.name).toBe(ember);
+    expect(h.ui.setTheme).not.toHaveBeenCalled();
+  }
+  const h = harness({}, "tui", "tea-light");
+  await h.command("on");
+  h.ui.setTheme(themes.get("tea-ember")!);
+  await h.command("status");
+  expect(h.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("/ride off to exit."), "info");
+  await h.command("off");
+  expect(h.ui.theme.name).toBe("tea-ember");
 });
 
 it("only adopts a running agent, never a manual compaction, on mid-operation activation", async () => {
@@ -287,7 +318,7 @@ it("suspends frames in small panes, on live effects changes, branch navigation, 
   h.effects("off");
   expect(vi.getTimerCount()).toBe(0);
   expect(h.lines()).toEqual([]);
-  expect(h.ui.theme.name).toBe("tea-ember");
+  expect(h.ui.theme.name).toBe("tea-ember-light");
   h.effects("power");
   expect(h.lines()).toHaveLength(7);
   h.emit("session_tree");
@@ -314,8 +345,12 @@ it("does not mount outside TUI or overwrite a palette when a required theme is u
     expect(h.ui.setTheme).not.toHaveBeenCalled();
     expect(h.widgets.size).toBe(0);
   }
-  for (const missing of ["tea-light", "tea-ember"]) {
-    const h = harness();
+  for (const [initial, missing] of [
+    ["tea-light", "tea-light"],
+    ["tea-light", "tea-ember-light"],
+    ["tea-dark", "tea-ember"],
+  ] as const) {
+    const h = harness({}, "tui", initial);
     h.ui.getTheme = name => name === missing ? undefined : themes.get(name);
     await h.command();
     expect(h.ui.setTheme).not.toHaveBeenCalled();

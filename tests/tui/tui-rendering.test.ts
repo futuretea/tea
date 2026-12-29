@@ -610,9 +610,9 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     }
   });
 
-  it("ships valid bundled tea-dark, tea-ember, tea-light, and tea-terminal themes and seeds tea-light/tea-dark default without clobbering user settings", async () => {
+  it("ships valid bundled tea-dark, tea-ember, tea-ember-light, tea-light, and tea-terminal themes and seeds tea-light/tea-dark default without clobbering user settings", async () => {
     const paths = resolveBundledThemePaths();
-    expect(paths).toHaveLength(4);
+    expect(paths).toHaveLength(5);
 
     const dir = mkdtempSync(join(tmpdir(), "tea-themes-test-"));
     tempDirs.push(dir);
@@ -631,13 +631,27 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
     await loader.reload();
     const loadedThemes = loader.getThemes();
     expect(loadedThemes.diagnostics).toEqual([]);
-    expect(loadedThemes.themes.map((t) => t.name).sort()).toEqual(["tea-dark", "tea-ember", "tea-light", "tea-terminal"]);
+    expect(loadedThemes.themes.map((t) => t.name).sort()).toEqual([
+      "tea-dark",
+      "tea-ember",
+      "tea-ember-light",
+      "tea-light",
+      "tea-terminal",
+    ]);
 
     for (const { name, colors } of loadedThemes.themes) {
       if (name === "tea-terminal") continue;
-      const ink = (role: "text" | "accent" | "muted" | "dim") => foregroundAnsi(colors[role], "256color");
-      expect(ink("text")).not.toBe(ink("accent"));
-      expect(ink("muted")).not.toBe(ink("dim"));
+      const ink = (role: "text" | "accent" | "muted" | "dim" | "mdHeading" | "mdLink" | "mdCode" | "mdCodeBlockBorder" | "mdQuoteBorder" | "mdListBullet") =>
+        foregroundAnsi(colors[role], "256color");
+      expect(ink("text"), name).not.toBe(ink("accent"));
+      expect(ink("muted"), name).not.toBe(ink("dim"));
+      if (name === "tea-light" || name === "tea-dark") {
+        expect(ink("mdHeading"), name).toBe(ink("accent"));
+        expect(ink("mdQuoteBorder"), name).toBe(ink("accent"));
+        expect(ink("mdCode"), name).not.toBe(ink("mdLink"));
+        expect(ink("mdCodeBlockBorder"), name).toBe(ink("dim"));
+        expect(ink("mdListBullet"), name).not.toBe(ink("dim"));
+      }
     }
 
     // Fresh TEA_HOME gets tea-light/tea-dark default
