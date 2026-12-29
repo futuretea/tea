@@ -15,6 +15,8 @@ export type FooterThemeColor =
 export interface FooterThemeAdapter {
   fg(color: FooterThemeColor, text: string): string;
   bold(text: string): string;
+  getFgAnsi?(color: FooterThemeColor): string;
+  readonly appearance?: string;
 }
 
 export function stripAnsi(text: string): string {

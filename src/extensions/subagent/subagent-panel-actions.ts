@@ -210,6 +210,7 @@ async function selectSubagentSettingInPlace(params: {
     canClear: agentRow?.effortPolicy !== "inherit_parent",
     clearLabel: CLEAR_OVERRIDE_LABEL,
     signal,
+    env,
   });
   if (!isCurrent() || signal.aborted || picked.kind === "cancel") return;
   if (picked.kind === "unsupported") {

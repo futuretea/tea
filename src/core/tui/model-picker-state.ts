@@ -1,11 +1,29 @@
 import { matchesKey } from "@earendil-works/pi-tui";
-import type { ModelGroupConfig } from "../config-schema.js";
+import { type ModelGroupConfig, type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../config-schema.js";
 import { type GroupableModelItem, groupModels } from "../config/model-groups.js";
 import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
 
 export interface PickerModelItem extends GroupableModelItem {
   readonly ref: string;
   readonly raw?: unknown;
+}
+
+export interface ModelPickerEffortConfig {
+  readonly initialEffort?: SubagentEffort;
+  readonly optional?: boolean;
+  readonly resolveEfforts: (item: PickerModelItem) => readonly SubagentEffort[];
+  readonly fixedReason?: (item: PickerModelItem) => string | undefined;
+}
+
+export interface ModelPickerEffortSnapshot {
+  readonly available: readonly SubagentEffort[];
+  readonly selected?: SubagentEffort;
+  readonly adjustable: boolean;
+  readonly optional: boolean;
+  readonly untouched: boolean;
+  readonly fixedLabel?: string;
+  readonly pulseStartedAtMs?: number;
+  readonly pulseDirection?: -1 | 1;
 }
 
 export interface ModelPickerTab {
@@ -20,7 +38,12 @@ export type ModelPickerRow =
   | { readonly kind: "model"; readonly groupName: string; readonly item: PickerModelItem };
 
 export type ModelPickerAction =
-  | { readonly kind: "select"; readonly item: PickerModelItem }
+  | {
+      readonly kind: "select";
+      readonly item: PickerModelItem;
+      readonly effort?: SubagentEffort;
+      readonly effortHandled?: boolean;
+    }
   | { readonly kind: "clear" }
   | { readonly kind: "cancel" };
 
@@ -37,6 +60,40 @@ export interface ModelPickerSnapshot {
   readonly defaultModelRef?: string;
   readonly statusMessage?: string;
   readonly canRefresh?: boolean;
+  readonly effort?: ModelPickerEffortSnapshot;
+}
+
+const EFFORT_RANK: Readonly<Record<SubagentEffort, number>> = {
+  off: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+};
+
+export function normalizeEffortList(levels: readonly SubagentEffort[]): SubagentEffort[] {
+  const seen = new Set<SubagentEffort>();
+  for (const level of levels) {
+    if ((VALID_SUBAGENT_EFFORTS as readonly string[]).includes(level)) seen.add(level);
+  }
+  return [...seen].sort((a, b) => EFFORT_RANK[a] - EFFORT_RANK[b]);
+}
+
+export function clampEffortToAvailable(
+  desired: SubagentEffort | undefined,
+  available: readonly SubagentEffort[],
+): SubagentEffort | undefined {
+  if (available.length === 0) return undefined;
+  if (desired && available.includes(desired)) return desired;
+  if (!desired) return available.includes("medium") ? "medium" : available[0];
+  const targetRank = EFFORT_RANK[desired];
+  let bestLower: SubagentEffort | undefined;
+  for (const level of available) {
+    if (EFFORT_RANK[level] <= targetRank) bestLower = level;
+  }
+  return bestLower ?? available[0];
 }
 
 function isSelectableRow(row: ModelPickerRow | undefined): boolean {
@@ -122,6 +179,11 @@ export class GroupedModelPickerState {
   private readonly allowClear: boolean;
   private readonly clearLabel: string;
   private readonly canRefresh: boolean;
+  private readonly effortConfig?: ModelPickerEffortConfig;
+  private desiredEffort?: SubagentEffort;
+  private effortTouched = false;
+  private pulseStartedAtMs?: number;
+  private pulseDirection?: -1 | 1;
   private statusMessage?: string;
   private query: string;
   private rows: ModelPickerRow[] = [];
@@ -139,6 +201,7 @@ export class GroupedModelPickerState {
     clearLabel?: string;
     initialQuery?: string;
     canRefresh?: boolean;
+    effort?: ModelPickerEffortConfig;
   }) {
     this.title = params.title;
     this.allModels = params.models;
@@ -148,6 +211,8 @@ export class GroupedModelPickerState {
     this.allowClear = Boolean(params.allowClear);
     this.clearLabel = params.clearLabel ?? "(clear override — inherit default)";
     this.canRefresh = Boolean(params.canRefresh);
+    this.effortConfig = params.effort;
+    this.desiredEffort = params.effort?.initialEffort;
     this.query = params.initialQuery?.trim() ?? "";
     this.indexedGroups = buildIndexedModelGroups(this.allModels, this.customGroups);
     this.rebuildView(this.currentModelRef, undefined, false);
@@ -271,7 +336,73 @@ export class GroupedModelPickerState {
     this.selectedRowIndex = idx;
   }
 
+  private resolveCurrentEffort(): ModelPickerEffortSnapshot | undefined {
+    const cfg = this.effortConfig;
+    if (!cfg) return undefined;
+    const optional = Boolean(cfg.optional);
+    const untouched = optional && !this.effortTouched;
+    const row = this.rows[this.selectedRowIndex];
+    if (!row || row.kind === "group") {
+      return { available: [], adjustable: false, optional, untouched, fixedLabel: "select a model" };
+    }
+    if (row.kind === "clear") {
+      return { available: [], adjustable: false, optional, untouched, fixedLabel: "inherit default" };
+    }
+    const available = normalizeEffortList(cfg.resolveEfforts(row.item));
+    const fixedReason = cfg.fixedReason?.(row.item);
+    if (fixedReason || available.length <= 1) {
+      const fallback = available[0] ? `${available[0]} (fixed)` : "fixed";
+      return { available, selected: available[0], adjustable: false, optional, untouched, fixedLabel: fixedReason ?? fallback };
+    }
+    return {
+      available,
+      selected: clampEffortToAvailable(this.desiredEffort, available),
+      adjustable: true,
+      optional,
+      untouched,
+      ...(this.pulseStartedAtMs !== undefined ? { pulseStartedAtMs: this.pulseStartedAtMs } : {}),
+      ...(this.pulseDirection !== undefined ? { pulseDirection: this.pulseDirection } : {}),
+    };
+  }
+
+  stepEffort(delta: -1 | 1, nowMs = Date.now()): boolean {
+    const eff = this.resolveCurrentEffort();
+    if (!eff || !eff.adjustable || !eff.selected) return false;
+    const idx = eff.available.indexOf(eff.selected);
+    const nextIdx = Math.max(0, Math.min(eff.available.length - 1, idx + delta));
+    const nextLevel = eff.available[nextIdx]!;
+    if (nextIdx === idx && !eff.untouched) return false;
+    this.desiredEffort = nextLevel;
+    this.effortTouched = true;
+    this.pulseStartedAtMs = nowMs;
+    this.pulseDirection = delta;
+    return true;
+  }
+
+  setEffort(level: SubagentEffort, nowMs = Date.now()): boolean {
+    const eff = this.resolveCurrentEffort();
+    if (!eff || !eff.adjustable || !eff.available.includes(level)) return false;
+    if (eff.selected === level && !eff.untouched) return false;
+    const prevIdx = eff.selected ? eff.available.indexOf(eff.selected) : 0;
+    const nextIdx = eff.available.indexOf(level);
+    this.desiredEffort = level;
+    this.effortTouched = true;
+    this.pulseStartedAtMs = nowMs;
+    this.pulseDirection = nextIdx >= prevIdx ? 1 : -1;
+    return true;
+  }
+
+  private buildSelectAction(item: PickerModelItem): ModelPickerAction {
+    if (!this.effortConfig) return { kind: "select", item };
+    const eff = this.resolveCurrentEffort();
+    if (!eff || !eff.adjustable || !eff.selected || eff.untouched) {
+      return { kind: "select", item, effortHandled: true };
+    }
+    return { kind: "select", item, effort: eff.selected, effortHandled: true };
+  }
+
   get snapshot(): ModelPickerSnapshot {
+    const effort = this.resolveCurrentEffort();
     return {
       title: this.title,
       query: this.query,
@@ -285,6 +416,7 @@ export class GroupedModelPickerState {
       defaultModelRef: this.defaultModelRef,
       ...(this.statusMessage ? { statusMessage: this.statusMessage } : {}),
       ...(this.canRefresh ? { canRefresh: true } : {}),
+      ...(effort ? { effort } : {}),
     };
   }
 
@@ -319,7 +451,7 @@ export class GroupedModelPickerState {
     const row = this.rows[rowIndex];
     if (!row || row.kind === "group") return null;
     this.selectedRowIndex = rowIndex;
-    return row.kind === "clear" ? { kind: "clear" } : { kind: "select", item: row.item };
+    return row.kind === "clear" ? { kind: "clear" } : this.buildSelectAction(row.item);
   }
 
   scrollByDelta(delta: number): void {
@@ -339,15 +471,25 @@ export class GroupedModelPickerState {
     this.selectedRowIndex = idx;
   }
 
-  private handleNavigationKey(data: string): boolean {
+  private handleNavigationKey(data: string, nowMs: number): boolean {
     if (matchesKey(data, "up")) { this.moveSelection(-1); return true; }
     if (matchesKey(data, "down")) { this.moveSelection(1); return true; }
     if (matchesKey(data, "pageUp")) { this.movePage(-1); return true; }
     if (matchesKey(data, "pageDown")) { this.movePage(1); return true; }
     if (matchesKey(data, "home")) { this.jumpBoundary(false); return true; }
     if (matchesKey(data, "end")) { this.jumpBoundary(true); return true; }
-    if (matchesKey(data, "tab") || matchesKey(data, "right")) { this.stepGroup(1); return true; }
-    if (matchesKey(data, "shift+tab") || matchesKey(data, "left")) { this.stepGroup(-1); return true; }
+    if (matchesKey(data, "tab")) { this.stepGroup(1); return true; }
+    if (matchesKey(data, "shift+tab")) { this.stepGroup(-1); return true; }
+    if (matchesKey(data, "right")) {
+      if (this.effortConfig) this.stepEffort(1, nowMs);
+      else this.stepGroup(1);
+      return true;
+    }
+    if (matchesKey(data, "left")) {
+      if (this.effortConfig) this.stepEffort(-1, nowMs);
+      else this.stepGroup(-1);
+      return true;
+    }
     return false;
   }
 
@@ -382,14 +524,14 @@ export class GroupedModelPickerState {
     return false;
   }
 
-  handleInput(data: string): ModelPickerAction | null {
+  handleInput(data: string, nowMs = Date.now()): ModelPickerAction | null {
     if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) return { kind: "cancel" };
     if (matchesKey(data, "enter")) {
       const row = this.rows[this.selectedRowIndex];
       if (!row || row.kind === "group") return null;
-      return row.kind === "clear" ? { kind: "clear" } : { kind: "select", item: row.item };
+      return row.kind === "clear" ? { kind: "clear" } : this.buildSelectAction(row.item);
     }
-    if (this.handleNavigationKey(data)) return null;
+    if (this.handleNavigationKey(data, nowMs)) return null;
     this.handleQueryEditKey(data);
     return null;
   }

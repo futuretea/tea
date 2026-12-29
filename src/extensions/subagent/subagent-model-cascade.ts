@@ -18,6 +18,7 @@ import {
 } from "../../core/subagent/config-store.js";
 import type { PickerModelItem } from "../../core/tui/model-picker-state.js";
 import { resolveAvailableMainEfforts } from "../effort-ext.js";
+import { openEffortPicker } from "../tui/effort-picker-host.js";
 import {
   createModelRegistryRefresher,
   listAuthenticatedPickerModels,
@@ -89,23 +90,26 @@ export async function pickSubagentEffortOnly(params: {
   canClear: boolean;
   clearLabel: string;
   signal?: AbortSignal;
+  env?: NodeJS.ProcessEnv;
   routingRoutes?: readonly RouteDefinitionConfig[];
   capability?: SubagentCapability;
 }): Promise<{ kind: "cancel" | "unsupported" | "clear" } | { kind: "select"; effort: SubagentEffort }> {
-  const { ctx, targetLabel, currentModelRef, currentEffort, canClear, clearLabel, signal, routingRoutes, capability } = params;
-  const ui = ctx.ui as SelectUiLike | undefined;
-  if (typeof ui?.select !== "function") return { kind: "cancel" };
+  const { ctx, targetLabel, currentModelRef, currentEffort, canClear, clearLabel, signal, env, routingRoutes, capability } = params;
   const available = resolveTargetSubagentEfforts(ctx, currentModelRef, { routingRoutes, capability });
   if (available.length <= 1 && !canClear) return { kind: "unsupported" };
-  const normCurrent = currentEffort?.trim().toLowerCase();
-  const options = available.map((lvl) => (normCurrent && lvl === normCurrent ? `${lvl} (current)` : lvl));
-  const chosen = await ui.select(`Select effort for ${targetLabel}`, [clearLabel, ...options], { signal });
-  if (!chosen || signal?.aborted) return { kind: "cancel" };
-  if (chosen === clearLabel) return { kind: "clear" };
-  const parsed = chosen.split(" ")[0] ?? chosen;
-  return (VALID_SUBAGENT_EFFORTS as readonly string[]).includes(parsed)
-    ? { kind: "select", effort: parsed as SubagentEffort }
-    : { kind: "cancel" };
+  const picked = await openEffortPicker({
+    ctx,
+    title: `Select effort for ${targetLabel}`,
+    available,
+    currentEffort,
+    allowClear: canClear,
+    clearLabel,
+    signal,
+    env,
+  });
+  if (picked.kind === "cancel" || signal?.aborted) return { kind: "cancel" };
+  if (picked.kind === "clear") return { kind: "clear" };
+  return { kind: "select", effort: picked.effort };
 }
 
 export function loadModelGroupsSafe(cwd: string | undefined, env: NodeJS.ProcessEnv): readonly ModelGroupConfig[] {
@@ -115,6 +119,41 @@ export function loadModelGroupsSafe(cwd: string | undefined, env: NodeJS.Process
   } catch {
     return [];
   }
+}
+
+function parseKnownEffort(raw: string | undefined): SubagentEffort | undefined {
+  const normalized = raw?.trim().toLowerCase();
+  return normalized && (VALID_SUBAGENT_EFFORTS as readonly string[]).includes(normalized)
+    ? (normalized as SubagentEffort)
+    : undefined;
+}
+
+async function promptFallbackSubagentEffort(params: {
+  ui: SelectUiLike | undefined;
+  targetLabel: string;
+  item: PickerModelItem;
+  currentEffort?: string;
+  signal?: AbortSignal;
+}): Promise<SubagentModelCascadeResult> {
+  const { ui, targetLabel, item, currentEffort, signal } = params;
+  const availableEfforts = resolveSubagentModelEfforts(item.raw);
+  if (availableEfforts.length <= 1 || typeof ui?.select !== "function") {
+    return { kind: "select", modelRef: item.ref };
+  }
+  const normalizedCurrent = currentEffort?.trim().toLowerCase();
+  const effortOptions = availableEfforts.map((level) =>
+    normalizedCurrent && level === normalizedCurrent ? `${level} (current)` : level,
+  );
+  const choice = await ui.select(
+    `Select effort for ${targetLabel} (${item.ref})`,
+    [KEEP_CURRENT_EFFORT_LABEL, ...effortOptions],
+    { signal },
+  );
+  if (signal?.aborted) return { kind: "cancel" };
+  // Pressing Esc on effort keeps the chosen model for the current session only (matching main /model).
+  if (!choice) return { kind: "select", modelRef: item.ref, skipSavePrompt: true };
+  const effort = choice === KEEP_CURRENT_EFFORT_LABEL ? undefined : parseKnownEffort(choice.split(" ")[0]);
+  return { kind: "select", modelRef: item.ref, ...(effort ? { effort } : {}) };
 }
 
 export async function pickSubagentModelWithEffortCascade(params: {
@@ -133,43 +172,28 @@ export async function pickSubagentModelWithEffortCascade(params: {
   if (models.length === 0) return { kind: "no_models" };
 
   const picked = await openGroupedModelPicker({
-    ctx,
-    title,
-    models,
-    customGroups,
-    currentModelRef,
-    allowClear: true,
-    clearLabel,
-    signal,
+    ctx, title, models, customGroups, currentModelRef,
+    allowClear: true, clearLabel, signal,
     onRefresh: createModelRegistryRefresher(ctx.modelRegistry, env, { excludeVirtual: true }),
+    effort: {
+      initialEffort: parseKnownEffort(currentEffort),
+      optional: true,
+      resolveEfforts: (item) => resolveSubagentModelEfforts(item.raw),
+    },
+    env,
   });
   if (picked.kind === "cancel" || signal?.aborted) return { kind: "cancel" };
   if (picked.kind === "clear") return { kind: "clear" };
-
-  const availableEfforts = resolveSubagentModelEfforts(picked.item.raw);
-  const ui = ctx.ui as SelectUiLike | undefined;
-  let effort: SubagentEffort | undefined;
-  if (availableEfforts.length > 1 && typeof ui?.select === "function") {
-    const normalizedCurrent = currentEffort?.trim().toLowerCase();
-    const effortOptions = availableEfforts.map((level) =>
-      normalizedCurrent && level === normalizedCurrent ? `${level} (current)` : level,
-    );
-    const choice = await ui.select(
-      `Select effort for ${targetLabel} (${picked.item.ref})`,
-      [KEEP_CURRENT_EFFORT_LABEL, ...effortOptions],
-      { signal },
-    );
-    if (signal?.aborted) return { kind: "cancel" };
-    // Pressing Esc on effort keeps the chosen model for the current session only (matching main /model).
-    if (!choice) return { kind: "select", modelRef: picked.item.ref, skipSavePrompt: true };
-    if (choice !== KEEP_CURRENT_EFFORT_LABEL) {
-      const normalized = choice.split(" ")[0] ?? "";
-      if ((VALID_SUBAGENT_EFFORTS as readonly string[]).includes(normalized)) {
-        effort = normalized as SubagentEffort;
-      }
-    }
+  if (picked.effortHandled) {
+    return { kind: "select", modelRef: picked.item.ref, ...(picked.effort ? { effort: picked.effort } : {}) };
   }
-  return { kind: "select", modelRef: picked.item.ref, ...(effort ? { effort } : {}) };
+  return await promptFallbackSubagentEffort({
+    ui: ctx.ui as SelectUiLike | undefined,
+    targetLabel,
+    item: picked.item,
+    currentEffort,
+    signal,
+  });
 }
 
 export function buildSubagentConfigPatch(

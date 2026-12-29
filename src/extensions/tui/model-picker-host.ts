@@ -1,7 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
-import type { ModelGroupConfig } from "../../core/config-schema.js";
+import type { EffectsDisplayMode, ModelGroupConfig } from "../../core/config-schema.js";
 import { groupModels } from "../../core/config/model-groups.js";
 import { isVirtualModelLike } from "../../core/config/routing/config.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
@@ -14,6 +14,7 @@ import {
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
 import {
+  type EffortSliderHit,
   type ModelPickerHitMap,
   type ModelPickerTabHit,
   renderGroupedModelPicker,
@@ -21,10 +22,16 @@ import {
 import {
   GroupedModelPickerState,
   type ModelPickerAction,
+  type ModelPickerEffortConfig,
   type PickerModelItem,
 } from "../../core/tui/model-picker-state.js";
 import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
+import {
+  EffortAnimationScheduler,
+  isSameEffortSliderHit,
+  resolvePickerEffectsMode,
+} from "./effort-picker-host.js";
 
 const PICKER_REFRESH_TIMEOUT_MS = 15_000;
 
@@ -71,6 +78,9 @@ class TeaGroupedModelPickerComponent {
   private readonly theme: FooterThemeAdapter;
   private readonly done: (action: ModelPickerAction) => void;
   private readonly onRefresh?: ModelPickerRefresher;
+  private readonly effectsMode: EffectsDisplayMode;
+  private readonly now: () => number;
+  private readonly animation: EffortAnimationScheduler;
   private refreshAbort: AbortController | null = null;
   private refreshGen = 0;
   private closed = false;
@@ -80,6 +90,7 @@ class TeaGroupedModelPickerComponent {
   private lastHitMap: ModelPickerHitMap | null = null;
   private lastWindowStart: number | undefined = undefined;
   private hoveredTab: ModelPickerTabHit | undefined = undefined;
+  private hoveredEffort: EffortSliderHit | undefined = undefined;
 
   constructor(
     state: GroupedModelPickerState,
@@ -87,12 +98,21 @@ class TeaGroupedModelPickerComponent {
     theme: FooterThemeAdapter,
     done: (action: ModelPickerAction) => void,
     onRefresh?: ModelPickerRefresher,
+    effectsMode: EffectsDisplayMode = "power",
+    now: () => number = Date.now,
   ) {
     this.state = state;
     this.tui = tui;
     this.theme = theme;
     this.done = done;
     this.onRefresh = onRefresh;
+    this.effectsMode = effectsMode;
+    this.now = now;
+    this.animation = new EffortAnimationScheduler(
+      () => this.state.snapshot.effort, this.effectsMode, this.now,
+      () => { if (!this.closed) { this.invalidate(); this.tui.requestRender(); } },
+    );
+    this.animation.sync();
     if (onRefresh) void this.triggerRefresh(false);
   }
 
@@ -115,6 +135,7 @@ class TeaGroupedModelPickerComponent {
   private renderRefreshUpdate(gen: number): void {
     if (this.closed || gen !== this.refreshGen) return;
     this.invalidate();
+    this.animation.sync();
     this.tui.requestRender();
   }
 
@@ -145,6 +166,7 @@ class TeaGroupedModelPickerComponent {
   forceCancel(): void {
     if (this.closed) return;
     this.closed = true;
+    this.animation.dispose();
     this.cancelRefresh();
     this.done({ kind: "cancel" });
   }
@@ -152,6 +174,7 @@ class TeaGroupedModelPickerComponent {
   handleInput(data: string): void {
     if (this.closed) return;
     this.hoveredTab = undefined;
+    this.hoveredEffort = undefined;
     if (this.onRefresh && matchesKey(data, "ctrl+r")) {
       void this.triggerRefresh(true);
       return;
@@ -159,7 +182,7 @@ class TeaGroupedModelPickerComponent {
     const prevSnap = this.state.snapshot;
     const prevGroupName = prevSnap.groups[prevSnap.activeGroupIndex]?.name;
     const prevQuery = prevSnap.query;
-    const action = this.state.handleInput(data);
+    const action = this.state.handleInput(data, this.now());
     const nextSnap = this.state.snapshot;
     const nextGroupName = nextSnap.groups[nextSnap.activeGroupIndex]?.name;
     if (nextSnap.query !== prevQuery || nextGroupName !== prevGroupName) {
@@ -168,10 +191,12 @@ class TeaGroupedModelPickerComponent {
     this.invalidate();
     if (action) {
       this.closed = true;
+      this.animation.dispose();
       this.cancelRefresh();
       this.done(action);
       return;
     }
+    this.animation.sync();
     this.tui.requestRender();
   }
 
@@ -183,61 +208,71 @@ class TeaGroupedModelPickerComponent {
 
   private handleHoverMouse(x: number | undefined, y: number | undefined): TuiMouseResultLike | undefined {
     const tabHit = findMouseHit(this.lastHitMap?.tabHits ?? [], x, y);
+    const effortHit = tabHit === undefined ? findMouseHit(this.lastHitMap?.effortHits ?? [], x, y) : undefined;
     let changed = false;
     if (!this.sameTabHit(this.hoveredTab, tabHit)) {
       this.hoveredTab = tabHit;
       changed = true;
     }
-    const rowIndex = tabHit === undefined && typeof y === "number" ? this.lastHitMap?.rowMap.get(y) : undefined;
+    if (!isSameEffortSliderHit(this.hoveredEffort, effortHit)) {
+      this.hoveredEffort = effortHit;
+      changed = true;
+    }
+    const rowIndex =
+      tabHit === undefined && effortHit === undefined && typeof y === "number" ? this.lastHitMap?.rowMap.get(y) : undefined;
     if (rowIndex !== undefined && this.state.hoverRow(rowIndex)) {
       changed = true;
     }
     if (changed) {
       this.invalidate();
+      this.animation.sync();
       this.tui.requestRender();
       return { handled: true, render: true };
     }
-    return tabHit !== undefined || rowIndex !== undefined ? { handled: true, render: false } : undefined;
+    return tabHit !== undefined || effortHit !== undefined || rowIndex !== undefined ? { handled: true, render: false } : undefined;
+  }
+
+  private handleLeftClick(x: number | undefined, y: number | undefined): TuiMouseResultLike | undefined {
+    const tabHit = findMouseHit(this.lastHitMap?.tabHits ?? [], x, y);
+    if (tabHit) {
+      this.hoveredTab = undefined;
+      const switched = tabHit.kind === "group"
+        ? this.state.selectGroup(tabHit.index)
+        : this.state.stepGroup(tabHit.kind === "prev" ? -1 : 1);
+      if (switched) { this.lastWindowStart = undefined; this.invalidate(); this.animation.sync(); this.tui.requestRender(); }
+      return { handled: true };
+    }
+    const effortHit = findMouseHit(this.lastHitMap?.effortHits ?? [], x, y);
+    if (effortHit) {
+      const changed = effortHit.kind === "level"
+        ? this.state.setEffort(effortHit.level, this.now())
+        : this.state.stepEffort(effortHit.kind === "prev" ? -1 : 1, this.now());
+      if (changed) { this.invalidate(); this.animation.sync(); this.tui.requestRender(); }
+      return { handled: true };
+    }
+    const rowIndex = typeof y === "number" ? this.lastHitMap?.rowMap.get(y) : undefined;
+    const action = rowIndex !== undefined ? this.state.activateRow(rowIndex) : null;
+    if (!action) return undefined;
+    this.closed = true;
+    this.animation.dispose();
+    this.cancelRefresh();
+    this.done(action);
+    return { handled: true };
   }
 
   handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
     if (this.closed) return undefined;
     if (event.type === "wheel" && event.wheelDelta) {
       this.hoveredTab = undefined;
+      this.hoveredEffort = undefined;
       this.state.scrollByDelta(event.wheelDelta);
       this.invalidate();
+      this.animation.sync();
       this.tui.requestRender();
       return { handled: true };
     }
     if (isPointerHoverOrPress(event)) return this.handleHoverMouse(event.x, event.y);
-    if (!isLeftClick(event)) return undefined;
-    const tabHit = findMouseHit(this.lastHitMap?.tabHits ?? [], event.x, event.y);
-    if (tabHit) {
-      this.hoveredTab = undefined;
-      const switched =
-        tabHit.kind === "group"
-          ? this.state.selectGroup(tabHit.index)
-          : this.state.stepGroup(tabHit.kind === "prev" ? -1 : 1);
-      if (switched) {
-        this.lastWindowStart = undefined;
-        this.invalidate();
-        this.tui.requestRender();
-      }
-      return { handled: true };
-    }
-    if (typeof event.y === "number") {
-      const rowIndex = this.lastHitMap?.rowMap.get(event.y);
-      if (rowIndex !== undefined) {
-        const action = this.state.activateRow(rowIndex);
-        if (action) {
-          this.closed = true;
-          this.cancelRefresh();
-          this.done(action);
-          return { handled: true };
-        }
-      }
-    }
-    return undefined;
+    return isLeftClick(event) ? this.handleLeftClick(event.x, event.y) : undefined;
   }
 
   render(width: number): string[] {
@@ -251,6 +286,9 @@ class TeaGroupedModelPickerComponent {
     this.cachedLines = renderGroupedModelPicker(this.state, safeWidth, this.theme, {
       terminalRows,
       hoveredTab: this.hoveredTab,
+      hoveredEffort: this.hoveredEffort,
+      effectsMode: this.effectsMode,
+      nowMs: this.now(),
       windowStart: this.lastWindowStart,
       onWindowStart: (start) => { this.lastWindowStart = start; },
       onHitMap: (map) => { this.lastHitMap = map; },
@@ -264,6 +302,7 @@ class TeaGroupedModelPickerComponent {
 
   dispose(): void {
     this.closed = true;
+    this.animation.dispose();
     this.cancelRefresh();
   }
 }
@@ -405,6 +444,10 @@ export async function openGroupedModelPicker(params: {
   signal?: AbortSignal;
   preferSelectFallback?: boolean;
   onRefresh?: ModelPickerRefresher;
+  effort?: ModelPickerEffortConfig;
+  effectsMode?: EffectsDisplayMode;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
 }): Promise<ModelPickerAction> {
   const { ctx, title, models, customGroups = [], signal, onRefresh } = params;
   if (signal?.aborted || !ctx.hasUI) return { kind: "cancel" };
@@ -413,10 +456,7 @@ export async function openGroupedModelPicker(params: {
 
   if (!isInteractiveTuiMode(ctx) || params.preferSelectFallback || typeof ui.custom !== "function") {
     return await openFallbackSelectPicker({
-      ui,
-      title,
-      models,
-      customGroups,
+      ui, title, models, customGroups,
       currentModelRef: params.currentModelRef,
       defaultModelRef: params.defaultModelRef,
       allowClear: params.allowClear,
@@ -425,23 +465,24 @@ export async function openGroupedModelPicker(params: {
     });
   }
 
+  const effectsMode = params.effectsMode ?? resolvePickerEffectsMode(ctx.cwd, params.env);
+  const now = params.now ?? Date.now;
   let compRef: TeaGroupedModelPickerComponent | null = null;
   const onAbort = () => compRef?.forceCancel();
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const result = await ui.custom<ModelPickerAction>((tui, theme, _kb, done) => {
       const state = new GroupedModelPickerState({
-        title,
-        models,
-        customGroups,
+        title, models, customGroups,
         currentModelRef: params.currentModelRef,
         defaultModelRef: params.defaultModelRef,
         allowClear: params.allowClear,
         clearLabel: params.clearLabel,
         initialQuery: params.initialQuery,
         canRefresh: Boolean(onRefresh),
+        effort: params.effort,
       });
-      const comp = new TeaGroupedModelPickerComponent(state, tui, theme, done, onRefresh);
+      const comp = new TeaGroupedModelPickerComponent(state, tui, theme, done, onRefresh, effectsMode, now);
       compRef = comp;
       if (signal?.aborted) comp.forceCancel();
       return comp;

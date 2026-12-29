@@ -51,11 +51,8 @@ export interface SubagentRuntimeSnapshot {
 }
 
 export interface SubagentOverrideCommandContext {
-  pi: ExtensionAPI;
-  rawArgs: string;
-  ctx: ExtensionContext;
-  env: NodeJS.ProcessEnv;
-  loadRuntime: () => SubagentRuntimeSnapshot;
+  pi: ExtensionAPI; rawArgs: string; ctx: ExtensionContext; env: NodeJS.ProcessEnv;
+  loadRuntime: () => SubagentRuntimeSnapshot; signal?: AbortSignal; isStale?: () => boolean;
 }
 
 interface UiWithSelect {
@@ -348,14 +345,13 @@ async function applyOverrideChange(args: {
 }
 
 async function choosePersistenceTarget(
-  ctx: ExtensionContext,
-  env: NodeJS.ProcessEnv,
-  presetTarget: SubagentConfigTarget | undefined,
+  ctx: ExtensionContext, env: NodeJS.ProcessEnv,
+  presetTarget: SubagentConfigTarget | undefined, signal?: AbortSignal,
 ): Promise<{ cancelled: true } | { cancelled: false; saveTarget?: SubagentConfigTarget }> {
   if (presetTarget) return { cancelled: false, saveTarget: presetTarget };
   const ui = ctx.ui as UiWithSelect;
   if (!ctx.hasUI || typeof ui.select !== "function") return { cancelled: false, saveTarget: undefined };
-  return promptSubagentSaveTarget(ui, env, ctx.signal);
+  return promptSubagentSaveTarget(ui, env, signal ?? ctx.signal);
 }
 
 async function applyInteractiveModelAndEffort(args: {
@@ -408,6 +404,10 @@ async function applyInteractiveModelAndEffort(args: {
   );
 }
 
+function isOverrideAborted(cmd: SubagentOverrideCommandContext, signal: AbortSignal | undefined): boolean {
+  return Boolean(cmd.isStale?.() || signal?.aborted);
+}
+
 async function runInteractiveModelPicker(args: {
   cmd: SubagentOverrideCommandContext;
   role?: string;
@@ -423,35 +423,21 @@ async function runInteractiveModelPicker(args: {
   const currentModelRef = currentHead.includes("/") ? currentHead : undefined;
   const currentEffortDesc = describeEffectiveValue("effort", role, runtime, overrides, cmd.ctx);
   const currentEffort = currentEffortDesc.split(" ")[0] ?? undefined;
+  const signal = cmd.signal ?? cmd.ctx.signal;
   const picked = await pickSubagentModelWithEffortCascade({
-    ctx: cmd.ctx,
-    title,
-    targetLabel: role ? `@${role}` : "default subagents",
-    customGroups: runtime.effective.models.groups,
-    currentModelRef,
-    currentEffort,
-    clearLabel,
-    signal: cmd.ctx.signal,
-    env: cmd.env,
+    ctx: cmd.ctx, title, targetLabel: role ? `@${role}` : "default subagents",
+    customGroups: runtime.effective.models.groups, currentModelRef, currentEffort, clearLabel, signal, env: cmd.env,
   });
-  if (picked.kind === "no_models") {
-    cmd.ctx.ui.notify("No authenticated models available in model registry.", "warning");
-    return;
-  }
-  if (picked.kind === "cancel") return;
-  const targetChoice =
-    picked.kind === "select" && picked.skipSavePrompt
-      ? { cancelled: false as const, saveTarget: presetSaveTarget }
-      : await choosePersistenceTarget(cmd.ctx, cmd.env, presetSaveTarget);
-  if (targetChoice.cancelled) return;
+  if (isOverrideAborted(cmd, signal) || picked.kind === "cancel") return;
+  if (picked.kind === "no_models") { cmd.ctx.ui.notify("No authenticated models available in model registry.", "warning"); return; }
+  const targetChoice = picked.kind === "select" && picked.skipSavePrompt
+    ? { cancelled: false as const, saveTarget: presetSaveTarget }
+    : await choosePersistenceTarget(cmd.ctx, cmd.env, presetSaveTarget, signal);
+  if (targetChoice.cancelled || isOverrideAborted(cmd, signal)) return;
   await applyInteractiveModelAndEffort({
-    cmd,
-    role,
-    modelValue: picked.kind === "clear" ? null : picked.modelRef,
+    cmd, role, modelValue: picked.kind === "clear" ? null : picked.modelRef,
     effortValue: picked.kind === "select" ? picked.effort : undefined,
-    saveTarget: targetChoice.saveTarget,
-    runtime,
-    overrides,
+    saveTarget: targetChoice.saveTarget, runtime, overrides,
   });
 }
 
@@ -472,19 +458,20 @@ async function runInteractiveEffortPicker(args: InteractiveEffortArgs): Promise<
   const modelHead = describeEffectiveValue("model", role, runtime, overrides, cmd.ctx).split(" ")[0] ?? "";
   const card = role ? runtime.mounted.byName.get(role) : undefined;
   const targetLabel = role ? `@${role}` : "default subagents";
+  const signal = cmd.signal ?? cmd.ctx.signal;
   const picked = await pickSubagentEffortOnly({
     ctx: cmd.ctx, targetLabel,
     currentModelRef: modelHead.includes("/") ? modelHead : undefined,
     currentEffort: current.split(" ")[0] ?? undefined,
     canClear: hasConfiguredEffortOverride(role, runtime, overrides),
-    clearLabel, signal: cmd.ctx.signal,
+    clearLabel, signal, env: cmd.env,
     routingRoutes: runtime.effective.routing?.routes,
     capability: card?.capability ?? runtime.effective.subagents.defaultCapability,
   });
+  if (isOverrideAborted(cmd, signal) || picked.kind === "cancel") return;
   if (picked.kind === "unsupported") { cmd.ctx.ui.notify(`Selected model for ${targetLabel} does not support configurable reasoning effort.`, "info"); return; }
-  if (picked.kind === "cancel") return;
-  const targetChoice = await choosePersistenceTarget(cmd.ctx, cmd.env, presetSaveTarget);
-  if (targetChoice.cancelled) return;
+  const targetChoice = await choosePersistenceTarget(cmd.ctx, cmd.env, presetSaveTarget, signal);
+  if (targetChoice.cancelled || isOverrideAborted(cmd, signal)) return;
   await applyOverrideChange({
     cmd, kind: "effort", scope: role ? "role" : "default", role,
     value: picked.kind === "select" ? picked.effort : null, saveTarget: targetChoice.saveTarget, runtime, overrides,
@@ -575,15 +562,24 @@ async function handleOverrideCommand(cmd: SubagentOverrideCommandContext, kind: 
 export { getSubagentEffortCompletions, getSubagentModelCompletions };
 
 export async function executeSubagentOverrideCommand(args: {
-  kind: OverrideKind;
-  rawArgs: string;
-  pi: ExtensionAPI;
-  ctx: ExtensionContext;
-  env: NodeJS.ProcessEnv;
-  completionCache: SubagentCompletionCache;
-  loadRuntime: (cwd: string) => SubagentRuntimeSnapshot;
+  kind: OverrideKind; rawArgs: string; pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv;
+  completionCache: SubagentCompletionCache; loadRuntime: (cwd: string) => SubagentRuntimeSnapshot;
+  getEpoch?: () => number; setOverrideCancel?: (cancel: (() => void) | null, expected?: () => void) => void;
 }): Promise<void> {
-  const { kind, rawArgs, pi, ctx, env, completionCache, loadRuntime } = args;
-  await handleOverrideCommand({ pi, rawArgs, ctx, env, loadRuntime: () => loadRuntime(ctx.cwd) }, kind);
-  refreshCompletionCache(completionCache, loadRuntime(ctx.cwd).mounted.agents, ctx.modelRegistry);
+  const { kind, rawArgs, pi, ctx, env, completionCache, loadRuntime, getEpoch, setOverrideCancel } = args;
+  const ac = new AbortController();
+  const onCtxAbort = () => ac.abort();
+  if (ctx.signal?.aborted) ac.abort();
+  else ctx.signal?.addEventListener("abort", onCtxAbort, { once: true });
+  const startEpoch = getEpoch?.();
+  const cancel = () => ac.abort();
+  setOverrideCancel?.(cancel);
+  const isStale = () => ac.signal.aborted || (getEpoch !== undefined && getEpoch() !== startEpoch);
+  try {
+    await handleOverrideCommand({ pi, rawArgs, ctx, env, loadRuntime: () => loadRuntime(ctx.cwd), signal: ac.signal, isStale }, kind);
+    if (!isStale()) refreshCompletionCache(completionCache, loadRuntime(ctx.cwd).mounted.agents, ctx.modelRegistry);
+  } finally {
+    ctx.signal?.removeEventListener("abort", onCtxAbort);
+    setOverrideCancel?.(null, cancel);
+  }
 }

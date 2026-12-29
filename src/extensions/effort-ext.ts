@@ -12,6 +12,7 @@ import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-sche
 import { redactHighConfidenceSecrets } from "../core/guard/secret-redact.js";
 import type { PickerModelItem } from "../core/tui/model-picker-state.js";
 import { isInteractiveTuiMode, readSelectedModel } from "./session/branch-state.js";
+import { openEffortPicker } from "./tui/effort-picker-host.js";
 import {
   createModelRegistryRefresher,
   listAuthenticatedPickerModels,
@@ -29,6 +30,7 @@ interface EffortAwareModel {
 }
 
 interface SelectUiLike {
+  custom?: unknown;
   select?: (title: string, options: string[], opts?: { signal?: AbortSignal }) => Promise<string | undefined>;
   notify?: (message: string, level?: "info" | "warning" | "error") => void;
 }
@@ -115,16 +117,23 @@ async function pickMainEffortInteractively(
     return;
   }
   const ui = ctx.ui as SelectUiLike | undefined;
-  if (!isInteractiveTuiMode(ctx) || typeof ui?.select !== "function") {
+  const canOpenPicker = typeof ui?.custom === "function" || typeof ui?.select === "function";
+  if (!isInteractiveTuiMode(ctx) || !canOpenPicker) {
     safeNotify(ctx, `Main session effort: ${current} (available: ${available.join(", ")})`, "info");
     return;
   }
-  const options = available.map((level) => (level === current ? `${level} (current)` : level));
-  const picked = await ui.select(`Main session effort (current: ${current})`, options, { signal });
-  if (!picked || signal.aborted) return;
-  const chosen = picked.split(" ")[0] ?? "";
-  if (isKnownEffort(chosen)) {
-    await applyMainEffort(pi, ctx, chosen, env, signal);
+  const modelRef = resolveCurrentModelRef(ctx);
+  const title = modelRef ? `Main Session Effort (${modelRef})` : `Main session effort (current: ${current})`;
+  const picked = await openEffortPicker({
+    ctx,
+    title,
+    available,
+    currentEffort: current,
+    signal,
+    env,
+  });
+  if (picked.kind === "select" && !signal.aborted) {
+    await applyMainEffort(pi, ctx, picked.effort, env, signal);
   }
 }
 
@@ -318,6 +327,67 @@ async function promptSaveMainModelAndEffort(params: {
   }
 }
 
+function resolvePickerEffortsForItem(item: PickerModelItem): SubagentEffort[] {
+  return isVirtualModelLike(item.raw)
+    ? ["off"]
+    : resolveAvailableMainEfforts(item.raw as EffortAwareModel | undefined);
+}
+
+async function applyPickedMainEffort(params: {
+  pi: ExtensionAPI;
+  ctx: ExtensionContext;
+  item: PickerModelItem;
+  pickedEffort?: SubagentEffort;
+  effortHandled?: boolean;
+  available: readonly SubagentEffort[];
+  signal: AbortSignal;
+}): Promise<{ cancelled: boolean; applied: string }> {
+  const { pi, ctx, item, pickedEffort, effortHandled, available, signal } = params;
+  if (!effortHandled) {
+    return await cascadeMainEffortSelection(pi, ctx, item, available, signal);
+  }
+  if (available.length > 1 && pickedEffort && available.includes(pickedEffort)) {
+    pi.setThinkingLevel(pickedEffort);
+  }
+  return { cancelled: false, applied: pi.getThinkingLevel() };
+}
+
+function resolveInitialMainPickerEffort(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  teaHome: string,
+): SubagentEffort | undefined {
+  const selected = readSelectedModel(ctx);
+  const activeSupportsEffort =
+    selected !== undefined
+    && !isVirtualModelLike(selected)
+    && resolveAvailableMainEfforts(selected as EffortAwareModel).length > 1;
+  if (activeSupportsEffort) {
+    const current = pi.getThinkingLevel();
+    return isKnownEffort(current) ? current : undefined;
+  }
+  const persisted = readPersistedPiDefaults(teaHome).defaultThinkingLevel;
+  return persisted && isKnownEffort(persisted) ? persisted : undefined;
+}
+
+function resolvePersistedDefaultModelRef(teaHome: string): string | undefined {
+  const disk = readPersistedPiDefaults(teaHome);
+  return disk.defaultProvider && disk.defaultModel ? `${disk.defaultProvider}/${disk.defaultModel}` : undefined;
+}
+
+async function switchMainModelSuppressed(
+  pi: ExtensionAPI,
+  rawModel: unknown,
+  suppressModelSelectRef: { count: number },
+): Promise<boolean> {
+  suppressModelSelectRef.count += 1;
+  try {
+    return await pi.setModel(rawModel as Parameters<ExtensionAPI["setModel"]>[0]);
+  } finally {
+    suppressModelSelectRef.count = Math.max(0, suppressModelSelectRef.count - 1);
+  }
+}
+
 async function openMainModelAndEffortFlow(params: {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
@@ -329,14 +399,8 @@ async function openMainModelAndEffortFlow(params: {
   const { pi, ctx, env, initialQuery, signal, suppressModelSelectRef } = params;
   if (!isInteractiveTuiMode(ctx)) return;
   const sub = parseModelSubcommand(initialQuery);
-  if (sub.kind === "refresh") {
-    await runModelRefreshFlow({ ctx, env, signal });
-    return;
-  }
-  if (sub.kind === "sync") {
-    await runModelSyncFlow({ ctx, env, providerArg: sub.provider, signal });
-    return;
-  }
+  if (sub.kind === "refresh") { await runModelRefreshFlow({ ctx, env, signal }); return; }
+  if (sub.kind === "sync") { await runModelSyncFlow({ ctx, env, providerArg: sub.provider, signal }); return; }
 
   const registry = ctx.modelRegistry;
   const models = listAuthenticatedPickerModels(registry);
@@ -347,47 +411,38 @@ async function openMainModelAndEffortFlow(params: {
   }
 
   const teaHome = resolveTeaHome(env);
-  const disk = readPersistedPiDefaults(teaHome);
-  const defaultModelRef = disk.defaultProvider && disk.defaultModel ? `${disk.defaultProvider}/${disk.defaultModel}` : undefined;
   const picked = await openGroupedModelPicker({
-    ctx,
-    title: "Select Model",
-    models,
+    ctx, title: "Select Model", models,
     customGroups: loadCustomModelGroupsSafe(teaHome, ctx.cwd, env),
     currentModelRef: resolveCurrentModelRef(ctx),
-    defaultModelRef,
-    initialQuery: sub.query,
-    signal,
+    defaultModelRef: resolvePersistedDefaultModelRef(teaHome),
+    initialQuery: sub.query, signal,
     onRefresh: createModelRegistryRefresher(registry, env),
+    effort: {
+      initialEffort: resolveInitialMainPickerEffort(pi, ctx, teaHome),
+      resolveEfforts: resolvePickerEffortsForItem,
+      fixedReason: (item) => (isVirtualModelLike(item.raw) ? "managed by route" : undefined),
+    },
+    env,
   });
   if (picked.kind !== "select" || signal.aborted) return;
 
-  let switched = false;
-  suppressModelSelectRef.count += 1;
-  try {
-    switched = await pi.setModel(picked.item.raw as Parameters<ExtensionAPI["setModel"]>[0]);
-  } finally {
-    suppressModelSelectRef.count = Math.max(0, suppressModelSelectRef.count - 1);
-  }
-  if (!switched) {
+  if (!(await switchMainModelSuppressed(pi, picked.item.raw, suppressModelSelectRef))) {
     safeNotify(ctx, `Failed to switch model to ${picked.item.ref} (check provider auth).`, "warning");
     return;
   }
 
-  const available = resolveAvailableMainEfforts(picked.item.raw as EffortAwareModel | undefined);
+  const available = resolvePickerEffortsForItem(picked.item);
   const supportsEffort = available.length > 1;
-  const effortStep = await cascadeMainEffortSelection(pi, ctx, picked.item, available, signal);
+  const effortStep = await applyPickedMainEffort({
+    pi, ctx, item: picked.item, pickedEffort: picked.effort, effortHandled: picked.effortHandled, available, signal,
+  });
   if (effortStep.cancelled || signal.aborted) {
     safeNotify(ctx, `Model: ${picked.item.ref}${supportsEffort ? ` · effort: ${effortStep.applied}` : ""}`, "info");
     return;
   }
   await promptSaveMainModelAndEffort({
-    ctx,
-    teaHome,
-    item: picked.item,
-    appliedEffort: effortStep.applied,
-    supportsEffort,
-    signal,
+    ctx, teaHome, item: picked.item, appliedEffort: effortStep.applied, supportsEffort, signal,
   });
 }
 

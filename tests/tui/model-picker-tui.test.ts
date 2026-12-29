@@ -2,10 +2,16 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveEffectiveConfig } from "../../src/core/config-layers.js";
 import { groupModels, matchesModelGroupPattern } from "../../src/core/config/model-groups.js";
-import { renderGroupedModelPicker } from "../../src/core/tui/model-picker-render.js";
+import {
+  EFFORT_PULSE_DURATION_MS,
+  EFFORT_SHIMMER_FRAME_MS,
+  getEffortAnimationNextDelayMs,
+  renderEffortSliderLine,
+  renderGroupedModelPicker,
+} from "../../src/core/tui/model-picker-render.js";
 import { GroupedModelPickerState, type PickerModelItem } from "../../src/core/tui/model-picker-state.js";
 import {
   type FooterThemeAdapter,
@@ -15,6 +21,12 @@ import {
 } from "../../src/core/tui-footer.js";
 import { registerEffortExtension } from "../../src/extensions/effort-ext.js";
 import { TeaPromptEditor } from "../../src/extensions/prompt-editor-ext.js";
+import {
+  EffortPickerState,
+  openEffortPicker,
+  renderEffortPickerPanel,
+  resolvePickerEffectsMode,
+} from "../../src/extensions/tui/effort-picker-host.js";
 import {
   createModelRegistryRefresher,
   installModelCommandInterceptor,
@@ -364,16 +376,15 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
       },
     } as unknown as ExtensionContext;
 
-    // 1) Trigger main model flow (e.g. via TeaPromptEditor Ctrl+L): filter "sonnet" -> pick anthropic/claude-sonnet-4 -> cascade effort "high" -> Save ONCE
-    customKeysToSend = [..."sonnet", "\r"];
-    selectAnswers.push("high", "Save to settings.json (default)");
+    // 1) Trigger main model flow (e.g. via TeaPromptEditor Ctrl+L): filter "sonnet" -> → adjusts effort medium -> high inline -> Enter -> Save ONCE
+    customKeysToSend = [..."sonnet", "\x1b[C", "\r"];
+    selectAnswers.push("Save to settings.json (default)");
     expect(triggerModelCmd(ctx)).toBe(true);
     await waitFor(() => notices.length > 0 && existsSync(join(teaHome, "settings.json")));
     expect((activeModel as { id: string }).id).toBe("claude-sonnet-4");
     expect(thinkingLevel).toBe("high");
-    // Only 2 selects: effort + single save prompt (NO duplicate model_select prompt!)
+    // Only 1 select: the single save prompt (effort was chosen inline inside the model picker; NO duplicate model_select prompt!)
     expect(selectPrompts.map((p) => p.title)).toEqual([
-      "Select effort for anthropic/claude-sonnet-4",
       "Save anthropic/claude-sonnet-4 (effort: high) to settings.json?",
     ]);
     expect(JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8"))).toEqual({
@@ -1337,5 +1348,444 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     expect(listAuthenticatedPickerModels(registry, { excludeVirtual: true }).map((m) => m.ref)).toEqual([
       "openai/gpt-5",
     ]);
+  });
+
+  it("integrates an inline effort slider into the model picker with ←→ adjustment, Tab grouping, per-model clamping, and optional mode", () => {
+    const richModels: PickerModelItem[] = [
+      {
+        provider: "anthropic",
+        id: "claude-opus-4-7",
+        ref: "anthropic/claude-opus-4-7",
+        reasoning: true,
+        raw: { reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: "max" } },
+      },
+      {
+        provider: "anthropic",
+        id: "claude-sonnet-4",
+        ref: "anthropic/claude-sonnet-4",
+        reasoning: true,
+        raw: { reasoning: true },
+      },
+      {
+        provider: "openai",
+        id: "gpt-4o-mini",
+        ref: "openai/gpt-4o-mini",
+        reasoning: false,
+        raw: { reasoning: false },
+      },
+      {
+        provider: "tea",
+        id: "auto",
+        ref: "tea/auto",
+        reasoning: false,
+        raw: { provider: "tea", id: "auto", api: "pi-virtual", reasoning: false },
+      },
+    ];
+    const resolveEfforts = (item: PickerModelItem) => {
+      const raw = item.raw as { api?: string; reasoning?: boolean; thinkingLevelMap?: Record<string, string> } | undefined;
+      if (raw?.api === "pi-virtual" || !raw?.reasoning) return ["off"] as const;
+      return raw.thinkingLevelMap?.max
+        ? (["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const)
+        : (["off", "minimal", "low", "medium", "high"] as const);
+    };
+
+    const state = new GroupedModelPickerState({
+      title: "Select Model",
+      models: richModels,
+      customGroups: [{ name: "All", models: ["*"] }],
+      currentModelRef: "anthropic/claude-opus-4-7",
+      effort: {
+        initialEffort: "high",
+        resolveEfforts,
+        fixedReason: (item) => ((item.raw as { api?: string } | undefined)?.api === "pi-virtual" ? "managed by route" : undefined),
+      },
+    });
+
+    // Starts on Opus with initial effort = high
+    expect(state.snapshot.effort?.selected).toBe("high");
+    expect(state.snapshot.effort?.adjustable).toBe(true);
+
+    // → advances high -> xhigh -> max (clamping at max)
+    state.handleInput("\x1b[C", 1000);
+    expect(state.snapshot.effort?.selected).toBe("xhigh");
+    expect(state.snapshot.effort?.pulseStartedAtMs).toBe(1000);
+    expect(state.snapshot.effort?.pulseDirection).toBe(1);
+    state.handleInput("\x1b[C", 1100);
+    expect(state.snapshot.effort?.selected).toBe("max");
+    state.handleInput("\x1b[C", 1200); // stays clamped at max
+    expect(state.snapshot.effort?.selected).toBe("max");
+
+    // Moving ↓ to Sonnet clamps display to high without losing preferred "max"
+    state.handleInput("\x1b[B");
+    expect(state.snapshot.effort?.selected).toBe("high");
+    // Moving ↓ to gpt-4o-mini shows non-adjustable fixed off
+    state.handleInput("\x1b[B");
+    expect(state.snapshot.effort?.adjustable).toBe(false);
+    expect(state.snapshot.effort?.fixedLabel).toContain("off");
+    // Moving ↓ to tea/auto shows managed by route
+    state.handleInput("\x1b[B");
+    expect(state.snapshot.effort?.adjustable).toBe(false);
+    expect(state.snapshot.effort?.fixedLabel).toBe("managed by route");
+    // Moving back up to Opus restores preferred "max"!
+    state.handleInput("\x1b[H");
+    expect(state.snapshot.effort?.selected).toBe("max");
+    expect(state.handleInput("\r")).toEqual({
+      kind: "select",
+      item: richModels[0],
+      effort: "max",
+      effortHandled: true,
+    });
+
+    // Optional subagent mode: untouched keeps current (effort omitted), touching via ←/→ records explicit override
+    const optState = new GroupedModelPickerState({
+      title: "Select Subagent Model",
+      models: richModels,
+      effort: { initialEffort: "medium", optional: true, resolveEfforts },
+    });
+    expect(optState.snapshot.effort?.untouched).toBe(true);
+    expect(optState.handleInput("\r")).toEqual({ kind: "select", item: richModels[0], effortHandled: true });
+    optState.handleInput("\x1b[C", 2000);
+    expect(optState.snapshot.effort?.untouched).toBe(false);
+    expect(optState.snapshot.effort?.selected).toBe("high");
+    expect(optState.handleInput("\r")).toEqual({
+      kind: "select",
+      item: richModels[0],
+      effort: "high",
+      effortHandled: true,
+    });
+  });
+
+  it("renders Claude Code rainbow shimmer, pulse decay, light/dark truecolor, 16-color fallback, and /effects off & NO_COLOR muting", async () => {
+    const DARK_TC_THEME: FooterThemeAdapter = {
+      appearance: "dark",
+      fg: (c, text) => `\x1b[38;2;${c === "accent" ? "99;214;182" : "224;233;235"}m${text}\x1b[0m`,
+      bold: (text) => `\x1b[1m${text}\x1b[0m`,
+      getFgAnsi: (c) => `\x1b[38;2;${c === "accent" ? "99;214;182" : "224;233;235"}m`,
+    };
+    const LIGHT_TC_THEME: FooterThemeAdapter = {
+      appearance: "light",
+      fg: (c, text) => `\x1b[38;2;${c === "accent" ? "0;122;100" : "41;47;49"}m${text}\x1b[0m`,
+      bold: (text) => `\x1b[1m${text}\x1b[0m`,
+      getFgAnsi: (c) => `\x1b[38;2;${c === "accent" ? "0;122;100" : "41;47;49"}m`,
+    };
+    const fullAvailable = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+    // 1) Truecolor dark & light rainbow shimmer animates across frames on high/xhigh/max
+    for (const level of ["high", "xhigh", "max"] as const) {
+      const snap = { available: fullAvailable, selected: level, adjustable: true, optional: false, untouched: false };
+      expect(getEffortAnimationNextDelayMs(snap, "power", 1000)).toBe(EFFORT_SHIMMER_FRAME_MS);
+      const darkT0 = renderEffortSliderLine({ effort: snap, width: 80, row: 6, theme: DARK_TC_THEME, effectsMode: "power", nowMs: 0 }).line;
+      const darkT1 = renderEffortSliderLine({ effort: snap, width: 80, row: 6, theme: DARK_TC_THEME, effectsMode: "power", nowMs: 240 }).line;
+      const lightT0 = renderEffortSliderLine({ effort: snap, width: 80, row: 6, theme: LIGHT_TC_THEME, effectsMode: "power", nowMs: 0 }).line;
+      expect(darkT0).toContain("\x1b[38;2;");
+      expect(lightT0).toContain("\x1b[38;2;");
+      expect(darkT0).not.toBe(darkT1);
+      expect(darkT0).not.toBe(lightT0);
+      expect(stripAnsi(darkT0)).toContain(level);
+      // 16-color fallback also animates across frames without raw truecolor codes
+      const ansiT0 = renderEffortSliderLine({ effort: snap, width: 80, row: 6, theme: ANSI_THEME, effectsMode: "power", nowMs: 0 }).line;
+      const ansiT1 = renderEffortSliderLine({ effort: snap, width: 80, row: 6, theme: ANSI_THEME, effectsMode: "power", nowMs: 300 }).line;
+      expect(ansiT0).not.toContain("\x1b[38;2;");
+      expect(ansiT0).not.toBe(ansiT1);
+    }
+
+    // 2) Low/medium tiers animate ONLY during the 320ms step pulse, then return null (zero idle timers)
+    const pulseSnap = {
+      available: fullAvailable,
+      selected: "medium" as const,
+      adjustable: true,
+      optional: false,
+      untouched: false,
+      pulseStartedAtMs: 1000,
+      pulseDirection: 1 as const,
+    };
+    expect(getEffortAnimationNextDelayMs(pulseSnap, "power", 1050)).toBe(EFFORT_SHIMMER_FRAME_MS);
+    expect(getEffortAnimationNextDelayMs(pulseSnap, "power", 1000 + EFFORT_PULSE_DURATION_MS)).toBeNull();
+    const pulsed = renderEffortSliderLine({ effort: pulseSnap, width: 80, row: 6, theme: DARK_TC_THEME, effectsMode: "power", nowMs: 1020 }).line;
+    const settled = renderEffortSliderLine({ effort: pulseSnap, width: 80, row: 6, theme: DARK_TC_THEME, effectsMode: "power", nowMs: 1500 }).line;
+    expect(pulsed).not.toBe(settled);
+
+    // 3) /effects off, NO_COLOR, and TERM=dumb disable all timers and emit static semantic styling only
+    const maxSnap = { available: fullAvailable, selected: "max" as const, adjustable: true, optional: false, untouched: false };
+    expect(getEffortAnimationNextDelayMs(maxSnap, "off", 0)).toBeNull();
+    const muted0 = renderEffortSliderLine({ effort: maxSnap, width: 80, row: 6, theme: ANSI_THEME, effectsMode: "off", nowMs: 0 }).line;
+    const muted1 = renderEffortSliderLine({ effort: maxSnap, width: 80, row: 6, theme: ANSI_THEME, effectsMode: "off", nowMs: 600 }).line;
+    expect(muted0).toBe(muted1);
+    expect(muted0).not.toContain("\x1b[38;2;");
+    expect(stripAnsi(muted0)).toContain("✦ max");
+
+    const cfgHome = makeTempDir("tea-eff-mute-");
+    writeFileSync(join(cfgHome, "tea.local.json"), JSON.stringify({ display: { effects: "off" } }), "utf8");
+    expect(resolvePickerEffectsMode(cfgHome, { TEA_HOME: cfgHome })).toBe("off");
+    expect(resolvePickerEffectsMode(cfgHome, { TEA_HOME: cfgHome, NO_COLOR: "1" })).toBe("off");
+    expect(resolvePickerEffectsMode(cfgHome, { TEA_HOME: cfgHome, TERM: "dumb" })).toBe("off");
+
+    // 4) Width-safe zero-wrap virtual terminal rendering at 40/60/80/100/120/160 cols & short terminal height
+    const pickerState = new GroupedModelPickerState({
+      title: "Select Model",
+      models: SAMPLE_MODELS,
+      customGroups: [{ name: "Favorites", models: ["anthropic/claude-sonnet-4", "openai/gpt-5"] }],
+      currentModelRef: "anthropic/claude-sonnet-4",
+      effort: { initialEffort: "max", resolveEfforts: () => fullAvailable },
+    });
+    const standaloneState = new EffortPickerState({
+      title: "Main Session Effort (anthropic/claude-opus-4-7)",
+      available: fullAvailable,
+      currentEffort: "max",
+      allowClear: true,
+    });
+    for (const cols of [40, 60, 80, 100, 120, 160]) {
+      const modelLines = renderGroupedModelPicker(pickerState, cols, DARK_TC_THEME, {
+        terminalRows: cols === 60 ? 14 : 30,
+        effectsMode: "power",
+        nowMs: 180,
+      });
+      expect(modelLines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+      const vtModel = await renderInVirtualTerminal(modelLines, { cols, rows: modelLines.length + 2 });
+      expect(vtModel.wrappedRows).toEqual([]);
+      expect(vtModel.rows.join("\n")).toContain("Effort");
+      expect(vtModel.rows.join("\n")).toContain("max");
+
+      const effortLines = renderEffortPickerPanel(standaloneState, cols, DARK_TC_THEME, { effectsMode: "power", nowMs: 180 });
+      expect(effortLines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+      const vtEffort = await renderInVirtualTerminal(effortLines, { cols, rows: effortLines.length + 2 });
+      expect(vtEffort.wrappedRows).toEqual([]);
+      expect(vtEffort.rows.join("\n")).toContain("max");
+    }
+  });
+
+  it("handles mouse clicks on effort slider stops/arrows, drives shimmer animation frames, and disposes timers cleanly", async () => {
+    vi.useFakeTimers();
+    try {
+      let fakeNow = 0;
+      const now = () => fakeNow;
+      let renderRequests = 0;
+      let capturedResult: unknown = null;
+
+      // 1) Grouped model picker: clicking › and bar stops adjusts effort, shimmer ticks fire, and closing stops all timers
+      const ctx = {
+        mode: "tui",
+        hasUI: true,
+        ui: {
+          custom: async <T,>(factory: (tui: { requestRender(): void }, theme: FooterThemeAdapter, kb: unknown, done: (v: T) => void) => {
+            render(width: number): string[];
+            handleInput(data: string): void;
+            handleMouse(event: unknown): unknown;
+            dispose?: () => void;
+          }) =>
+            await new Promise<T>((resolve) => {
+              const comp = factory({ requestRender: () => { renderRequests += 1; } }, ANSI_THEME, {}, resolve);
+              const initial = comp.render(80).map(stripAnsi);
+              const effortRow = initial.findIndex((l) => l.trimStart().startsWith("Effort"));
+              expect(effortRow).toBeGreaterThan(0);
+              const nextCol = initial[effortRow]!.indexOf("›");
+              expect(nextCol).toBeGreaterThan(0);
+
+              // Initially at "medium" (no pulse) -> zero timers queued
+              expect(vi.getTimerCount()).toBe(0);
+              // Click › to step medium -> high (enters shimmer tier!)
+              expect(comp.handleMouse({ type: "click", button: "left", x: nextCol, y: effortRow })).toEqual({ handled: true });
+              expect(stripAnsi(comp.render(80)[effortRow] ?? "")).toContain("● high");
+              expect(vi.getTimerCount()).toBe(1);
+
+              // Advance shimmer timer -> triggers re-render
+              const beforeTicks = renderRequests;
+              fakeNow += EFFORT_SHIMMER_FRAME_MS;
+              vi.advanceTimersByTime(EFFORT_SHIMMER_FRAME_MS);
+              expect(renderRequests).toBeGreaterThan(beforeTicks);
+
+              // Click directly on the "off" stop (first slot after "‹ ") -> steps to off, pulse runs then stops
+              const prevCol = initial[effortRow]!.indexOf("‹");
+              expect(comp.handleMouse({ type: "click", button: "left", x: prevCol + 2, y: effortRow })).toEqual({ handled: true });
+              expect(stripAnsi(comp.render(80)[effortRow] ?? "")).toContain("· off");
+              // Step back up to high via › then confirm with Enter
+              comp.handleInput("\x1b[C"); // minimal
+              comp.handleInput("\x1b[C"); // low
+              comp.handleInput("\x1b[C"); // medium
+              comp.handleInput("\x1b[C"); // high
+              comp.handleInput("\r");
+            }),
+        },
+      } as unknown as ExtensionContext;
+
+      capturedResult = await openGroupedModelPicker({
+        ctx,
+        title: "Select Model",
+        models: SAMPLE_MODELS,
+        currentModelRef: "anthropic/claude-sonnet-4",
+        effectsMode: "power",
+        now,
+        effort: {
+          initialEffort: "medium",
+          resolveEfforts: () => ["off", "minimal", "low", "medium", "high"],
+        },
+      });
+      expect(capturedResult).toMatchObject({
+        kind: "select",
+        item: { ref: "anthropic/claude-sonnet-4" },
+        effort: "high",
+        effortHandled: true,
+      });
+      // Timer MUST be cleaned up after close!
+      expect(vi.getTimerCount()).toBe(0);
+
+      // 2) Standalone openEffortPicker supports keyboard, wheel, click, clear, AbortSignal, and RPC fallback
+      const ac = new AbortController();
+      const abortPromise = openEffortPicker({
+        ctx: {
+          mode: "tui",
+          hasUI: true,
+          ui: {
+            custom: async <T,>(factory: (tui: { requestRender(): void }, theme: FooterThemeAdapter, kb: unknown, done: (v: T) => void) => {
+              render(width: number): string[];
+              handleInput(data: string): void;
+              dispose?: () => void;
+            }) =>
+              await new Promise<T>((resolve) => {
+                const comp = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
+                comp.render(80);
+                expect(vi.getTimerCount()).toBe(1); // started on "max" -> shimmer active
+                ac.abort();
+              }),
+          },
+        } as unknown as ExtensionContext,
+        title: "Main Session Effort",
+        available: ["low", "medium", "high", "max"],
+        currentEffort: "max",
+        signal: ac.signal,
+        effectsMode: "power",
+        now,
+      });
+      expect(await abortPromise).toEqual({ kind: "cancel" });
+      expect(vi.getTimerCount()).toBe(0);
+
+      // RPC fallback uses ui.select
+      const rpcEffort = await openEffortPicker({
+        ctx: {
+          mode: "rpc",
+          hasUI: true,
+          ui: { select: async () => "high" },
+        } as unknown as ExtensionContext,
+        title: "Main Session Effort",
+        available: ["low", "medium", "high"],
+        currentEffort: "medium",
+      });
+      expect(rpcEffort).toEqual({ kind: "select", effort: "high" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("avoids forcing clamped 'off' when switching from non-reasoning/virtual models, aborts /agents effort on session_tree, and renders fixed-effort clear UX at 40 cols", async () => {
+    // 1) Switching from non-reasoning model (clamped thinkingLevel="off") to reasoning model restores persisted/default effort instead of forcing "off"
+    const teaHome = makeTempDir("tea-off-clamp-home-");
+    const repo = makeTempDir("tea-off-clamp-repo-");
+    writeFileSync(join(teaHome, "settings.json"), JSON.stringify({ defaultThinkingLevel: "high" }), "utf8");
+    let activeModel: unknown = SAMPLE_MODELS[1]!.raw; // gpt-4o-mini (reasoning: false)
+    let thinkingLevel = "off"; // Pi clamps non-reasoning model to "off"
+    const notices: string[] = [];
+    const pi = {
+      on() {},
+      registerCommand() {},
+      async setModel(m: unknown) { activeModel = m; return true; },
+      getThinkingLevel: () => thinkingLevel,
+      setThinkingLevel: (lvl: string) => { thinkingLevel = lvl; },
+      getSettings: () => ({}),
+    } as unknown as ExtensionAPI;
+    const triggerModelCmd = registerEffortExtension(pi, { ...process.env, TEA_HOME: teaHome });
+    let nextKeys: string[] = [..."sonnet", "\r"];
+    const ctx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      get model() { return activeModel; },
+      modelRegistry: { getAll: () => SAMPLE_MODELS.map((m) => m.raw), hasConfiguredAuth: () => true },
+      ui: {
+        notify: (m: string) => notices.push(m),
+        select: async () => "Current session only",
+        custom: async <T,>(factory: (tui: { requestRender(): void }, theme: FooterThemeAdapter, kb: unknown, done: (v: T) => void) => { handleInput(d: string): void }) =>
+          await new Promise<T>((resolve) => {
+            const comp = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
+            for (const key of nextKeys) comp.handleInput(key);
+          }),
+      },
+    } as unknown as ExtensionContext;
+    expect(triggerModelCmd(ctx)).toBe(true);
+    await waitFor(() => notices.length === 1);
+    expect((activeModel as { id: string }).id).toBe("claude-sonnet-4");
+    expect(thinkingLevel).toBe("high");
+
+    // Intentional "off" on a reasoning model IS preserved when switching to another reasoning model
+    thinkingLevel = "off";
+    nextKeys = ["\r"];
+    expect(triggerModelCmd(ctx, "gpt-5")).toBe(true);
+    await waitFor(() => notices.length === 2);
+    expect((activeModel as { id: string }).id).toBe("gpt-5");
+    expect(thinkingLevel).toBe("off");
+
+    // 2) Standalone /agents effort inline picker aborts cleanly on session_tree without mutating branch overrides
+    const agHome = makeTempDir("tea-ag-tree-home-");
+    const agRepo = makeTempDir("tea-ag-tree-repo-");
+    const agHandlers = new Map<string, Array<(e: unknown, c: ExtensionContext) => unknown>>();
+    const agCommands = new Map<string, { handler: (args: string, c: ExtensionContext) => Promise<void> }>();
+    const agEntries: Array<{ customType: string; data: unknown }> = [];
+    const agPi = {
+      on(ev: string, fn: (e: unknown, c: ExtensionContext) => unknown) {
+        const list = agHandlers.get(ev) ?? [];
+        list.push(fn);
+        agHandlers.set(ev, list);
+      },
+      registerCommand(name: string, spec: { handler: (args: string, c: ExtensionContext) => Promise<void> }) {
+        agCommands.set(name, spec);
+      },
+      registerTool() {},
+      registerShortcut() {},
+      registerMessageRenderer() {},
+      appendEntry(customType: string, data?: unknown) { agEntries.push({ customType, data }); },
+      getThinkingLevel: () => "medium",
+    } as unknown as ExtensionAPI;
+    registerTeaBuiltinExtensions(agPi, { ...process.env, TEA_HOME: agHome, TEA_NO_AUTO_UPDATE: "1" });
+    let capturedEffortComp: { handleInput(d: string): void } | null = null;
+    let customResolved: unknown = null;
+    const agCtx = {
+      cwd: agRepo,
+      hasUI: true,
+      mode: "tui",
+      model: SAMPLE_MODELS[0]!.raw,
+      modelRegistry: { getAll: () => SAMPLE_MODELS.map((m) => m.raw), hasConfiguredAuth: () => true },
+      sessionManager: { getEntries: () => [...agEntries], getBranch: () => [...agEntries] },
+      ui: {
+        notify() {}, setStatus() {}, setWidget() {}, setFooter() {},
+        select: async () => "Current session only",
+        custom: async <T,>(factory: (tui: { requestRender(): void }, theme: FooterThemeAdapter, kb: unknown, done: (v: T) => void) => { handleInput(d: string): void }) =>
+          await new Promise<T>((resolve) => {
+            capturedEffortComp = factory({ requestRender() {} }, ANSI_THEME, {}, (v) => {
+              customResolved = v;
+              resolve(v);
+            });
+          }),
+      },
+    } as unknown as ExtensionContext;
+    const effortCmdPromise = agCommands.get("agents")!.handler("effort", agCtx);
+    await waitFor(() => capturedEffortComp !== null);
+    for (const fn of agHandlers.get("session_tree") ?? []) await fn({}, agCtx);
+    await effortCmdPromise;
+    expect(customResolved).toEqual({ kind: "cancel" });
+    expect(agEntries).toHaveLength(0);
+
+    // 3) Fixed single-level effort picker with allowClear renders "off (fixed)", skips redundant strip, and keeps "c clear" visible at 40 cols
+    const fixedState = new EffortPickerState({
+      title: "Select effort for @helper",
+      available: ["off"],
+      currentEffort: "off",
+      allowClear: true,
+    });
+    const fixedLines = renderEffortPickerPanel(fixedState, 40, ANSI_THEME, { effectsMode: "power", nowMs: 0 });
+    expect(fixedLines.every((l) => measureVisibleWidth(l) <= 40)).toBe(true);
+    const fixedPlain = fixedLines.map(stripAnsi).join("\n");
+    expect(fixedPlain).toContain("off (fixed)");
+    expect(fixedPlain).not.toContain("[off]");
+    expect(fixedPlain).not.toContain("←→ adjust");
+    expect(fixedPlain).toContain("c clear");
   });
 });

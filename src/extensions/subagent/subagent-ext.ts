@@ -416,11 +416,12 @@ function registerAgentsSlashCommand(args: {
   completionCache: SubagentCompletionCache; runtimeCache: SessionModelRuntimeCache;
   bgManager: BackgroundSubagentManager; getEpoch: () => number;
   setActiveCloser: (close: (() => void) | null) => void;
+  setOverrideCancel: (cancel: (() => void) | null, expected?: () => void) => void;
   loadRuntime: (cwd: string) => ReturnType<typeof loadSubagentRuntimeContext>;
   loadLiveRuns: () => Pick<ReturnType<typeof buildSubagentDashboardData>, "running" | "history" | "completedIdMap">;
   onWorkspaceMutated?: () => void; lensHandle?: TeaLensRuntimeHandle;
 }): void {
-  const { pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager, getEpoch, setActiveCloser, loadRuntime, loadLiveRuns, onWorkspaceMutated, lensHandle } = args;
+  const { pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager, getEpoch, setActiveCloser, setOverrideCancel, loadRuntime, loadLiveRuns, onWorkspaceMutated, lensHandle } = args;
   pi.registerCommand("agents", {
     description:
       "Open agents dashboard, switch model/effort, or run/bg/resume/steer/stop: /agents [dashboard | bg [@<agent>] <prompt> | model ... | effort ... | @<agent> <prompt> | resume <id> <prompt> | steer <run-id> <message> | stop <run-id> | history [id] | list]",
@@ -456,7 +457,7 @@ function registerAgentsSlashCommand(args: {
         },
         publishResultCard: (text, result) => publishManualResultCard(pi, text, result),
         onOverrideCommand: (kind, overrideArgs) =>
-          executeSubagentOverrideCommand({ kind, rawArgs: overrideArgs, pi, ctx, env, completionCache, loadRuntime }),
+          executeSubagentOverrideCommand({ kind, rawArgs: overrideArgs, pi, ctx, env, completionCache, loadRuntime, getEpoch, setOverrideCancel }),
         runTask: (task) =>
           executeConfiguredSubagent({
             task, mode: "configured", toolLabel: "subagent", runKey: `cmd-${Date.now()}`,
@@ -483,11 +484,15 @@ export function registerSubagentExtension(
   const bgManager = new BackgroundSubagentManager(activeRuns, { pi, ...(onWorkspaceMutated ? { onWorkspaceMutated } : {}) });
   let sessionEpoch = 0;
   let closeActiveDashboard: (() => void) | null = null;
+  let cancelActiveOverride: (() => void) | null = null;
+  const setOverrideCancel = (cancel: (() => void) | null, expected?: () => void) => {
+    if (cancel) { cancelActiveOverride?.(); cancelActiveOverride = cancel; }
+    else if (!expected || cancelActiveOverride === expected) cancelActiveOverride = null;
+  };
   const onSessionLifecycleChange = () => {
     sessionEpoch += 1;
-    const close = closeActiveDashboard;
-    closeActiveDashboard = null;
-    close?.();
+    const close = closeActiveDashboard; closeActiveDashboard = null; close?.();
+    const cancel = cancelActiveOverride; cancelActiveOverride = null; cancel?.();
   };
   let cachedCatalog: { cwd: string; runtime: ReturnType<typeof loadSubagentRuntimeContext> } | null = null;
   const catalogWindow: AgentCatalogWindowState = { committedCatalog: null, pendingCatalog: null, lastAnnouncedCatalog: null };
@@ -533,16 +538,12 @@ export function registerSubagentExtension(
   registerParallelReadonlySubagentsTool(pi, env, foregroundTracker, historyStore, blink, runtimeCache, lensHandle);
   registerAgentsSlashCommand({
     pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager,
-    getEpoch: () => sessionEpoch,
-    setActiveCloser: (close) => { closeActiveDashboard = close; },
-    loadRuntime, loadLiveRuns, onWorkspaceMutated, lensHandle,
+    getEpoch: () => sessionEpoch, setActiveCloser: (close) => { closeActiveDashboard = close; },
+    setOverrideCancel, loadRuntime, loadLiveRuns, onWorkspaceMutated, lensHandle,
   });
 
   return {
     listRunningBackgroundSubagents: () =>
-      bgManager.listRunning().map((run) => ({
-        id: run.id,
-        label: run.role ? `@${run.role}: ${run.prompt}` : run.prompt,
-      })),
+      bgManager.listRunning().map((run) => ({ id: run.id, label: run.role ? `@${run.role}: ${run.prompt}` : run.prompt })),
   };
 }

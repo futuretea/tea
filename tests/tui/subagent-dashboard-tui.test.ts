@@ -338,6 +338,7 @@ describe("Subagent dashboard TUI rendering and interaction", () => {
     let epoch = 1;
     let staleEditorText = "";
     let staleAppends = 0;
+    let staleCustomCalls = 0;
     let stopCalls: string[] = [];
     const origStop = bgManager.stop.bind(bgManager);
     bgManager.stop = (id: string) => {
@@ -358,10 +359,19 @@ describe("Subagent dashboard TUI rendering and interaction", () => {
           return "high";
         },
         custom: async (factory: (...args: unknown[]) => unknown) => {
+          staleCustomCalls += 1;
+          if (staleCustomCalls > 1) {
+            epoch += 1; // session switches while nested inline effort picker is in-flight
+            return await new Promise((resolve) => {
+              const picker = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as { handleInput(data: string): void };
+              picker.handleInput("\x1b[C");
+              picker.handleInput("\r");
+            });
+          }
           return await new Promise((resolve) => {
             const panel = factory({ requestRender: () => {} }, ANSI_THEME, {}, resolve) as TeaSubagentDashboard;
             panel.handleInput("2"); // Agents tab
-            panel.handleInput("e"); // in-place effort select (increments epoch)
+            panel.handleInput("e"); // in-place effort picker (increments epoch)
             queueMicrotask(() => {
               panel.handleInput("1"); // back to Runs tab
               panel.handleInput("\x1b[B"); // select #1
@@ -959,9 +969,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     } as unknown as ExtensionAPI;
     const selectHistory: Array<{ title: string; options: string[] }> = [];
     const selectAnswers = [
-      "low",
       "Current session only",
-      "high",
       "Save to tea.local.json (local override)",
     ];
     let closedCount = 0;
@@ -1012,11 +1020,20 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
               panel.handleInput("m"); // triggers grouped model picker + cascaded effort + save-where
             });
           }
-          // Nested custom call: grouped model picker -> filter "sonnet" -> select anthropic/claude-sonnet-4
+          // Nested custom call 2: grouped model picker -> filter "sonnet" -> adjust inline effort -> select anthropic/claude-sonnet-4
+          if (customCallCount === 2) {
+            return await new Promise<T>((resolve) => {
+              const picker = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
+              for (const ch of "sonnet") picker.handleInput(ch);
+              picker.handleInput("\x1b[D"); // step effort inline -> low
+              picker.handleInput("\r"); // select anthropic/claude-sonnet-4 + low
+            });
+          }
+          // Nested custom call 3: standalone inline effort slider -> select "high" (key "5") -> Enter
           return await new Promise<T>((resolve) => {
-            const picker = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
-            for (const ch of "sonnet") picker.handleInput(ch);
-            picker.handleInput("\r"); // select anthropic/claude-sonnet-4
+            const effortPicker = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
+            effortPicker.handleInput("5"); // off(1), minimal(2), low(3), medium(4), high(5)
+            effortPicker.handleInput("\r");
           });
         },
       },
@@ -1029,11 +1046,9 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
       bgManager: new BackgroundSubagentManager(new Map()),
       loadData: () => makeDashboardFixture(),
     });
-    expect(customCallCount).toBe(2);
+    expect(customCallCount).toBe(3);
     expect(selectHistory.map((s) => s.title)).toEqual([
-      "Select effort for @code-reviewer (anthropic/claude-sonnet-4)",
       "Where should this change apply?",
-      "Select effort for @code-reviewer",
       "Where should this change apply?",
     ]);
     expect(appended.some((e) => e.customType === "tea-subagent-overrides")).toBe(true);
@@ -1133,9 +1148,10 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     });
     expect(notices.some((n) => n.text.includes("[subagent] fallback text"))).toBe(true);
 
-    // 5) Force-closing dashboard aborts in-flight nested ctx.ui.select signal cleanly
+    // 5) Force-closing dashboard aborts in-flight nested inline effort picker & ctx.ui.select signal cleanly
     let capturedSignal: AbortSignal | undefined;
     let activeCloser: (() => void) | null = null;
+    let abortCustomCalls = 0;
     const abortCtx = {
       hasUI: true,
       mode: "tui",
@@ -1156,10 +1172,17 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
           });
         },
         async custom<T>(factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => TeaSubagentDashboard): Promise<T> {
+          abortCustomCalls += 1;
+          if (abortCustomCalls > 1) {
+            return await new Promise<T>((resolve) => {
+              const ep = factory({ requestRender() {} }, ANSI_THEME, {}, resolve);
+              ep.handleInput("\r"); // confirm effort -> proceeds to in-flight save-target ui.select
+            });
+          }
           return await new Promise<T>((resolve) => {
             const panel = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => resolve(val));
             panel.handleInput("2"); // Agents tab
-            panel.handleInput("e"); // start in-flight effort select
+            panel.handleInput("e"); // start in-flight effort picker -> save-target select
           });
         },
       },
@@ -1175,6 +1198,44 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
       },
     });
     expect(capturedSignal?.aborted).toBe(true);
+
+    // 5b) Force-closing dashboard while nested inline effort picker itself is open cancels it immediately
+    let effortModalResult: unknown = null;
+    let modalAbortCalls = 0;
+    let activeCloser2: (() => void) | null = null;
+    const abortPickerCtx = {
+      ...abortCtx,
+      ui: {
+        ...abortCtx.ui,
+        async custom<T>(factory: (tui: { requestRender(): void }, theme: unknown, kb: unknown, done: (v: T) => void) => TeaSubagentDashboard): Promise<T> {
+          modalAbortCalls += 1;
+          if (modalAbortCalls > 1) {
+            return await new Promise<T>((resolve) => {
+              factory({ requestRender() {} }, ANSI_THEME, {}, (val) => {
+                effortModalResult = val;
+                resolve(val);
+              });
+              queueMicrotask(() => activeCloser2?.());
+            });
+          }
+          return await new Promise<T>((resolve) => {
+            const panel = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => resolve(val));
+            panel.handleInput("2");
+            panel.handleInput("e");
+          });
+        },
+      },
+    } as unknown as ExtensionContext;
+    await openSubagentDashboard({
+      pi,
+      ctx: abortPickerCtx,
+      bgManager: new BackgroundSubagentManager(new Map()),
+      loadData: () => makeDashboardFixture(),
+      setActiveCloser: (closer) => {
+        activeCloser2 = closer;
+      },
+    });
+    expect(effortModalResult).toEqual({ kind: "cancel" });
 
     // 6) Unknown initialRunId in interactive TUI notifies warning instead of silently opening list tab
     const missingNotices: Array<{ text: string; level: string }> = [];
