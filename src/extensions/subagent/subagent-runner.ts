@@ -24,6 +24,7 @@ import {
   type CapabilityClampMode,
   type SingleTaskInput,
   buildParallelTaskSpecs,
+  isReadonlySubagentCapability,
   loadSubagentRuntimeContext,
   prepareSubagentRequest,
 } from "./subagent-request.js";
@@ -314,6 +315,8 @@ function maybePromotePreQueuedSteer(
   }
 }
 
+export type ResolvedSubagentInput = Extract<ReturnType<typeof resolveConfiguredSubagentInput>, { ok: true }>;
+
 export async function executeConfiguredSubagent(args: {
   task: SingleTaskInput; mode: CapabilityClampMode; toolLabel: string; runKey: string;
   dockRuns?: Map<string, ActiveSubagentWidgetEntry>;
@@ -324,9 +327,12 @@ export async function executeConfiguredSubagent(args: {
   bgManager?: BackgroundSubagentManager; runSubagentImpl?: typeof runSubagent;
   stoppable?: boolean; onWorkspaceMutated?: () => void; onResumed?: (runId: string) => void;
   consumePreQueuedSteer?: (ctx: ExtensionContext) => boolean;
+  preResolved?: ResolvedSubagentInput;
 }): Promise<{ text: string; result?: SubagentResult; promoted?: PromotedForegroundInfo; isError?: boolean; stale?: boolean }> {
   const scope = args.foregroundTracker.createScopedSignal(args.signal);
-  const resolved = resolveConfiguredSubagentInput({ ...args, signal: scope.signal });
+  const resolved = args.preResolved
+    ? { ...args.preResolved, request: { ...args.preResolved.request, signal: scope.signal } }
+    : resolveConfiguredSubagentInput({ ...args, signal: scope.signal });
   if (!resolved.ok) { scope.dispose(); return { text: resolved.errorText, isError: true }; }
 
   const { request, skipped, resumedId, resumeMessages, resumeSessionId } = resolved;
@@ -436,6 +442,84 @@ export async function executeParallelReadonlySubagents(args: {
     scope.dispose();
     tracked.finishAll(savedRunIds);
   }
+}
+
+function buildBackgroundLaunchToolResult(
+  resolved: ResolvedSubagentInput,
+  args: {
+    ctx: ExtensionContext;
+    pi: ExtensionAPI;
+    env: NodeJS.ProcessEnv;
+    historyStore: SubagentRunHistoryStore;
+    runtimeCache: SessionModelRuntimeCache;
+    bgManager: BackgroundSubagentManager;
+    autoBackgrounded?: boolean;
+  },
+): { content: Array<{ type: "text"; text: string }>; details: unknown; isError?: boolean } {
+  if (resolved.resumedId) args.bgManager.markConsumedByRunId(resolved.resumedId);
+  const launched = args.bgManager.launch({ ...resolved, ctx: args.ctx, pi: args.pi, env: args.env, historyStore: args.historyStore, runtimeCache: args.runtimeCache });
+  if (!launched.ok) return { content: [{ type: "text", text: launched.errorText }], details: undefined, isError: true };
+  const text = args.autoBackgrounded
+    ? `[subagent] Auto-moved @${launched.role} [${launched.capability}] to background run ${launched.bgId} so subsequent queued read-only subagent call(s) in this turn can run concurrently. Results will arrive automatically when complete.`
+    : `[subagent] Started background run ${launched.bgId} (@${launched.role} [${launched.capability}]). Continue working; results will arrive automatically when complete.`;
+  return {
+    content: [{ type: "text", text }],
+    details: { status: "running_background", ...(args.autoBackgrounded ? { autoBackgrounded: true } : {}), ...launched },
+  };
+}
+
+export async function executeSubagentToolCall(args: {
+  toolCallId: string;
+  params: SingleTaskInput;
+  signal?: AbortSignal;
+  onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void;
+  ctx: ExtensionContext;
+  env: NodeJS.ProcessEnv;
+  pi: ExtensionAPI;
+  foregroundTracker: ForegroundSubagentTracker;
+  historyStore: SubagentRunHistoryStore;
+  runtimeCache: SessionModelRuntimeCache;
+  bgManager: BackgroundSubagentManager;
+  consumePreQueuedSteer: (ctx: ExtensionContext) => boolean;
+  shouldAutoBackground?: (toolCallId: string, params: SingleTaskInput, cwd: string) => boolean;
+  runSubagentImpl?: typeof runSubagent;
+}): Promise<{ content: Array<{ type: "text"; text: string }>; details: unknown; isError?: boolean }> {
+  let preResolved: ResolvedSubagentInput | undefined;
+  if (args.params.background === true) {
+    const resolved = resolveConfiguredSubagentInput({
+      task: args.params, mode: "configured", toolLabel: "subagent", historyStore: args.historyStore, signal: args.signal, ctx: args.ctx, env: args.env,
+    });
+    if (!resolved.ok) return { content: [{ type: "text", text: resolved.errorText }], details: undefined, isError: true };
+    return buildBackgroundLaunchToolResult(resolved, args);
+  }
+
+  if (!args.signal?.aborted && args.shouldAutoBackground?.(args.toolCallId, args.params, args.ctx.cwd)) {
+    const resolved = resolveConfiguredSubagentInput({
+      task: args.params, mode: "configured", toolLabel: "subagent", historyStore: args.historyStore, signal: args.signal, ctx: args.ctx, env: args.env,
+    });
+    if (!resolved.ok) return { content: [{ type: "text", text: resolved.errorText }], details: undefined, isError: true };
+    if (isReadonlySubagentCapability(resolved.request.capability)) {
+      return buildBackgroundLaunchToolResult(resolved, { ...args, autoBackgrounded: true });
+    }
+    preResolved = resolved;
+  }
+
+  const outcome = await executeConfiguredSubagent({
+    task: args.params, mode: "configured", toolLabel: "subagent", runKey: `sub:${args.toolCallId}`,
+    foregroundTracker: args.foregroundTracker, historyStore: args.historyStore, signal: args.signal,
+    onUpdate: args.onUpdate, ctx: args.ctx, env: args.env, pi: args.pi, runtimeCache: args.runtimeCache,
+    bgManager: args.bgManager, runSubagentImpl: args.runSubagentImpl,
+    onResumed: (runId) => args.bgManager.markConsumedByRunId(runId),
+    consumePreQueuedSteer: args.consumePreQueuedSteer,
+    preResolved,
+  });
+  if (outcome.promoted) {
+    return {
+      content: [{ type: "text", text: outcome.text }],
+      details: { status: "running_background", ok: true, promotedFromForeground: true, ...outcome.promoted },
+    };
+  }
+  return { content: [{ type: "text", text: outcome.text }], details: outcome.result, ...(outcome.isError ? { isError: true } : {}) };
 }
 
 export function publishManualResultCard(pi: ExtensionAPI, text: string, result: SubagentResult): boolean {

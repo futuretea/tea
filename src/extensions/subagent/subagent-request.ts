@@ -1,4 +1,4 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
   type ResolvedAgentCards,
@@ -23,6 +23,7 @@ import {
   HARD_MAX_SUBAGENT_TIMEOUT_MS,
   type SubagentRequest,
 } from "../../core/subagent-policy.js";
+import type { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
 import { type ResolvedMounts } from "../../core/mounts.js";
 import { type UnifiedSessionSkills, discoverUnifiedSessionSkills } from "../../core/native-skills.js";
 import type { PlanModeGuardState } from "../../core/guard/plan-guard.js";
@@ -34,7 +35,7 @@ import {
   resolveEffectiveSubagentModel,
 } from "./subagent-overrides.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
-import { clampOptionalCeiling, normalizeTaskId } from "./subagent-ui.js";
+import { clampCapabilityCeiling, clampOptionalCeiling, normalizeTaskId, resolveResumeTarget } from "./subagent-ui.js";
 
 const CommonTaskBudgetFields = {
   skills: Type.Optional(
@@ -344,4 +345,155 @@ export function loadSubagentRuntimeContext(cwd: string, env: NodeJS.ProcessEnv):
     effective.mounts.packs,
   );
   return { teaHome, effective, configErrors: errors, mounted };
+}
+
+export interface QueuedAssistantToolCall {
+  readonly id: string;
+  readonly name: string;
+  readonly arguments?: Record<string, unknown>;
+}
+
+const PURE_READONLY_INTERVENING_TOOLS = new Set([
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "web_search",
+  "web_fetch",
+  "read_referenced_session",
+]);
+
+export function isReadonlySubagentCapability(
+  capability: SubagentCapability | undefined,
+): capability is "readonly" | "readonly-shell" {
+  return capability === "readonly" || capability === "readonly-shell";
+}
+
+function normalizeResumeId(raw: unknown): string {
+  return typeof raw === "string" ? raw.trim().replace(/^#/, "").toLowerCase() : "";
+}
+
+function readOptionalStringArg(record: Record<string, unknown> | undefined, key: string): string | null {
+  const raw = record?.[key];
+  if (raw === undefined) return "";
+  return typeof raw === "string" ? raw.trim() : null;
+}
+
+const NON_EXECUTABLE_STOP_REASONS = new Set<unknown>(["error", "aborted", "length"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseQueuedToolCall(block: unknown): QueuedAssistantToolCall | null {
+  if (!isPlainRecord(block) || block.type !== "toolCall") return null;
+  if (typeof block.id !== "string" || typeof block.name !== "string") return null;
+  const args = isPlainRecord(block.arguments) ? block.arguments : undefined;
+  return { id: block.id, name: block.name, ...(args ? { arguments: args } : {}) };
+}
+
+export function extractAssistantToolCalls(message: unknown): QueuedAssistantToolCall[] {
+  if (!isPlainRecord(message) || message.role !== "assistant" || !Array.isArray(message.content)) return [];
+  if (NON_EXECUTABLE_STOP_REASONS.has(message.stopReason)) return [];
+
+  const calls: QueuedAssistantToolCall[] = [];
+  for (const block of message.content) {
+    const parsed = parseQueuedToolCall(block);
+    if (parsed) calls.push(parsed);
+  }
+  return calls.length >= 2 ? calls : [];
+}
+
+export function registerQueuedTurnBatchTracker(pi: ExtensionAPI): {
+  clear: () => void;
+  getToolCalls: () => readonly QueuedAssistantToolCall[];
+} {
+  let queuedToolCalls: QueuedAssistantToolCall[] = [];
+  const clear = (): void => { queuedToolCalls = []; };
+  pi.on("turn_start", clear);
+  pi.on("message_end", (event) => {
+    const msg = (event as { message?: { role?: unknown } } | undefined)?.message;
+    if (msg?.role === "assistant") queuedToolCalls = extractAssistantToolCalls(msg);
+  });
+  pi.on("turn_end", clear);
+  pi.on("agent_end", clear);
+  return { clear, getToolCalls: () => queuedToolCalls };
+}
+
+function resolveQueuedSubagentCapability(args: {
+  callArgs: Record<string, unknown> | undefined;
+  currentResumeId: string;
+  cwd: string;
+  historyStore: SubagentRunHistoryStore;
+  runtime: ReturnType<typeof loadSubagentRuntimeContext>;
+}): SubagentCapability | undefined {
+  const prompt = typeof args.callArgs?.prompt === "string" ? args.callArgs.prompt.trim() : "";
+  if (!prompt) return undefined;
+
+  const requestedAgent = readOptionalStringArg(args.callArgs, "agent");
+  const rawResume = readOptionalStringArg(args.callArgs, "resume");
+  if (requestedAgent === null || rawResume === null) return undefined;
+  let effectiveAgent = requestedAgent || undefined;
+  let resumeCeiling: SubagentCapability | undefined;
+
+  if (rawResume) {
+    const normalizedNextResume = normalizeResumeId(rawResume);
+    if (args.currentResumeId && normalizedNextResume === args.currentResumeId) return undefined;
+    const resolved = resolveResumeTarget(rawResume, effectiveAgent, args.cwd, args.historyStore);
+    if (!resolved.ok) return undefined;
+    effectiveAgent = effectiveAgent || resolved.entry.agent;
+    resumeCeiling = resolved.entry.capability;
+  }
+
+  const card = effectiveAgent ? args.runtime.mounted.byName.get(effectiveAgent) : undefined;
+  if (effectiveAgent && !card) return undefined;
+  const base = resolveEffectiveCapability("configured", card?.capability, args.runtime.effective.subagents.defaultCapability);
+  return clampCapabilityCeiling(base, resumeCeiling);
+}
+
+export function hasQueuedReadonlySubagentAfter(args: {
+  toolCallId: string;
+  currentResume?: string;
+  queuedToolCalls: readonly QueuedAssistantToolCall[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  historyStore: SubagentRunHistoryStore;
+  loadRuntime?: (cwd: string) => ReturnType<typeof loadSubagentRuntimeContext>;
+}): boolean {
+  const idx = args.queuedToolCalls.findIndex((tc) => tc.id === args.toolCallId);
+  if (idx < 0 || idx >= args.queuedToolCalls.length - 1) return false;
+
+  const currentResumeId = normalizeResumeId(args.currentResume);
+  let runtime: ReturnType<typeof loadSubagentRuntimeContext> | undefined;
+  const getRuntime = () => (runtime ??= (args.loadRuntime ?? ((cwd) => loadSubagentRuntimeContext(cwd, args.env)))(args.cwd));
+
+  let foundReadonlySubagent = false;
+  for (let i = idx + 1; i < args.queuedToolCalls.length; i += 1) {
+    const next = args.queuedToolCalls[i];
+    if (!next) continue;
+    if (next.name === "parallel_readonly_subagents") {
+      if (Array.isArray(next.arguments?.tasks) && next.arguments.tasks.length > 0) {
+        foundReadonlySubagent = true;
+        continue;
+      }
+      return false;
+    }
+    if (next.name === "subagent") {
+      const cap = resolveQueuedSubagentCapability({
+        callArgs: next.arguments,
+        currentResumeId,
+        cwd: args.cwd,
+        historyStore: args.historyStore,
+        runtime: getRuntime(),
+      });
+      if (isReadonlySubagentCapability(cap)) {
+        foundReadonlySubagent = true;
+        continue;
+      }
+      return false;
+    }
+    if (PURE_READONLY_INTERVENING_TOOLS.has(next.name)) continue;
+    return false;
+  }
+  return foundReadonlySubagent;
 }

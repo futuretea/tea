@@ -491,7 +491,8 @@ export function formatAgentCatalogSection(
   if (sessionDefaults?.defaultEffort) defaultParts.push(`effort=${sessionDefaults.defaultEffort}`);
   const defaultSuffix = defaultParts.length > 0 ? ` [default for unconfigured roles: ${defaultParts.join(", ")}]` : "";
   const lines = [
-    `[tea-agents] Available subagent roles via \`subagent\` or \`parallel_readonly_subagents\` (pass \`agent: "<name>"\` and optional \`skills: ["<skill>"]\`)${defaultSuffix}:`,
+    `[tea-agents] Available subagent roles (pass \`agent: "<name>"\` and optional \`skills: ["<skill>"]\`)${defaultSuffix}:`,
+    "Execution: `shell`/`write` subagents run strictly sequentially (never parallel or background); for concurrent read-only work prefer `parallel_readonly_subagents` (caps `shell`/`write` at `readonly-shell`) or `subagent` with `background: true` (multiple same-turn readonly/readonly-shell `subagent` calls also auto-background earlier siblings).",
     ...agents.map((a) => `- ${a.name} [${formatAgentProfileBadge(a)}]${a.description ? `: ${a.description}` : ""}`),
   ];
   return lines.join("\n");

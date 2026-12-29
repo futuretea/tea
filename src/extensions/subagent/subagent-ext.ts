@@ -24,12 +24,16 @@ import {
 import { buildSubagentDashboardData, openSubagentDashboard } from "./subagent-panel.js";
 import {
   ParallelReadonlySubagentsParams,
+  type QueuedAssistantToolCall,
   SubagentParams,
+  hasQueuedReadonlySubagentAfter,
   loadSubagentRuntimeContext,
+  registerQueuedTurnBatchTracker,
 } from "./subagent-request.js";
 import {
   executeConfiguredSubagent,
   executeParallelReadonlySubagents,
+  executeSubagentToolCall,
   publishManualResultCard,
   resolveConfiguredSubagentInput,
 } from "./subagent-runner.js";
@@ -120,8 +124,9 @@ function registerParallelReadonlySubagentsTool(
     name: "parallel_readonly_subagents",
     label: "Parallel Read-Only Subagents",
     description:
-      "Runs isolated, non-nested read-only Pi subagents concurrently (default concurrency 6), with live progress updates and deterministic ordered results. Roles with Bash (readonly-shell, shell, write) run as readonly-shell with read-only command guards; readonly has no Bash.",
-    promptSnippet: "Run multiple isolated read-only subagents concurrently (e.g., parallel code/security/structure review or research).",
+      "Runs multiple isolated, non-nested read-only Pi subagents concurrently in a single batch (default concurrency 6), with live progress updates and deterministic ordered results in one turn. Preferred over multiple subagent calls for parallel research/review. Roles with Bash (readonly-shell, shell, write) run as readonly-shell with read-only command guards; readonly has no Bash.",
+    promptSnippet:
+      "Run multiple isolated read-only subagents concurrently in one batch (preferred for parallel research/review; caps shell/write at readonly-shell).",
     parameters: ParallelReadonlySubagentsParams,
     annotations: { readOnlyHint: true },
     exposure: "model-only", executionMode: "parallel",
@@ -143,44 +148,35 @@ function registerSingleSubagentTool(
   foregroundTracker: ForegroundSubagentTracker, historyStore: SubagentRunHistoryStore,
   blink: SubagentBlinkController, runtimeCache: SessionModelRuntimeCache, bgManager: BackgroundSubagentManager,
   consumePreQueuedSteer: (ctx: ExtensionContext) => boolean,
+  getQueuedTurnToolCalls: () => readonly QueuedAssistantToolCall[],
+  loadRuntime: (cwd: string) => ReturnType<typeof loadSubagentRuntimeContext>,
 ): void {
   pi.registerTool({
     name: "subagent",
     label: "Subagent",
     description:
-      "Runs an isolated, non-nested Pi subagent with an optional mounted agent role (from mounts.agents or mounts.packs), configured capability policy (fail-closed readonly by default; guardrails enforced for readonly-shell/shell/write), optional on-demand skill grants, optional same-session resume via prior run ID, and optional background: true non-blocking execution (readonly/readonly-shell only).",
-    promptSnippet: "Run or resume an isolated subagent (foreground or background: true for read-only research/review).",
+      "Runs an isolated, non-nested Pi subagent with an optional mounted agent role (from mounts.agents or mounts.packs), configured capability policy (fail-closed readonly by default; guardrails enforced for readonly-shell/shell/write), optional on-demand skill grants, optional same-session resume via prior run ID, and optional background: true non-blocking execution (readonly/readonly-shell only). Execution is sequential; when multiple readonly/readonly-shell subagent calls are emitted in the same turn, earlier ones auto-promote to background so they run concurrently while the last runs foreground (shell/write roles remain strictly sequential). For a deterministic single-turn read-only batch, prefer parallel_readonly_subagents.",
+    promptSnippet:
+      "Run or resume one isolated subagent (same-turn readonly/readonly-shell calls auto-background earlier siblings; shell/write runs strictly sequentially).",
+    promptGuidelines: [
+      "Shell/write subagents always execute strictly sequentially (never in parallel or background); do not emit multiple shell/write subagent calls expecting parallel execution.",
+      "For concurrent read-only research or review with deterministic single-turn results, prefer parallel_readonly_subagents (or use subagent with background: true; multiple same-turn readonly/readonly-shell subagent calls auto-promote earlier ones to background).",
+    ],
     parameters: SubagentParams,
     exposure: "model-only", executionMode: "sequential",
     renderShell: "self",
     renderCall: (args, theme, context) => renderSubagentCallComponent(args, theme, context, blink),
     renderResult: (result, options, theme, context) => renderSubagentResultComponent(result, options, theme, context, blink),
-    async execute(toolCallId, params, signal, onUpdate, ctx) {
-      if (params.background === true) {
-        const resolved = resolveConfiguredSubagentInput({ task: params, mode: "configured", toolLabel: "subagent", historyStore, signal, ctx, env });
-        if (!resolved.ok) return { content: [{ type: "text", text: resolved.errorText }], details: undefined, isError: true };
-        if (resolved.resumedId) bgManager.markConsumedByRunId(resolved.resumedId);
-        const launched = bgManager.launch({ ...resolved, ctx, pi, env, historyStore, runtimeCache });
-        if (!launched.ok) return { content: [{ type: "text", text: launched.errorText }], details: undefined, isError: true };
-        return {
-          content: [{ type: "text", text: `[subagent] Started background run ${launched.bgId} (@${launched.role} [${launched.capability}]). Continue working; results will arrive automatically when complete.` }],
-          details: { status: "running_background", ...launched },
-        };
-      }
-      const outcome = await executeConfiguredSubagent({
-        task: params, mode: "configured", toolLabel: "subagent", runKey: `sub:${toolCallId}`,
-        foregroundTracker, historyStore, signal, onUpdate, ctx, env, pi, runtimeCache, bgManager,
-        onResumed: (runId) => bgManager.markConsumedByRunId(runId),
-        consumePreQueuedSteer,
-      });
-      if (outcome.promoted) {
-        return {
-          content: [{ type: "text", text: outcome.text }],
-          details: { status: "running_background", ok: true, promotedFromForeground: true, ...outcome.promoted },
-        };
-      }
-      return { content: [{ type: "text", text: outcome.text }], details: outcome.result, ...(outcome.isError ? { isError: true } : {}) };
-    },
+    execute: (toolCallId, params, signal, onUpdate, ctx) =>
+      executeSubagentToolCall({
+        toolCallId, params, signal, onUpdate, ctx, env, pi,
+        foregroundTracker, historyStore, runtimeCache, bgManager, consumePreQueuedSteer,
+        shouldAutoBackground: (id, task, cwd) =>
+          hasQueuedReadonlySubagentAfter({
+            toolCallId: id, currentResume: task.resume, queuedToolCalls: getQueuedTurnToolCalls(),
+            cwd, env, historyStore, loadRuntime,
+          }),
+      }),
   });
 }
 
@@ -335,10 +331,14 @@ interface SubagentLifecycleArgs {
   onDockActivate: (ctx: ExtensionContext, runId?: string) => void;
 }
 
-function registerSubagentLifecycleHooks(args: SubagentLifecycleArgs): { consumePreQueuedSteer: (ctx: ExtensionContext) => boolean } {
+function registerSubagentLifecycleHooks(args: SubagentLifecycleArgs): {
+  consumePreQueuedSteer: (ctx: ExtensionContext) => boolean;
+  getQueuedTurnToolCalls: () => readonly QueuedAssistantToolCall[];
+} {
   const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime, onDockActivate } = args;
 
   const steerPromotion = registerSteerPromotionHook(pi, foregroundTracker);
+  const queuedTurnBatch = registerQueuedTurnBatchTracker(pi);
   let activeCtx: ExtensionContext | null = null;
   const contextRefresh = createSubagentContextRefreshSubscriber({
     pi, getActiveCtx: () => activeCtx, completionCache, resetCachedCatalog, loadSessionCatalogRuntime,
@@ -347,6 +347,7 @@ function registerSubagentLifecycleHooks(args: SubagentLifecycleArgs): { consumeP
 
   const resetActiveUiState = (ctx: ExtensionContext, clearHistory: boolean): void => {
     activeCtx = ctx;
+    queuedTurnBatch.clear();
     steerPromotion.clearPendingTimer();
     blink.stop();
     onSessionLifecycleChange();
@@ -385,6 +386,7 @@ function registerSubagentLifecycleHooks(args: SubagentLifecycleArgs): { consumeP
   });
   pi.on("session_shutdown", (_event, ctx) => {
     activeCtx = null;
+    queuedTurnBatch.clear();
     contextRefresh.dispose();
     steerPromotion.disposeEventListener();
     blink.stop();
@@ -403,7 +405,7 @@ function registerSubagentLifecycleHooks(args: SubagentLifecycleArgs): { consumeP
     syncSubagentOverridesStatus(ctx, createEmptySessionOverrides());
   });
 
-  return { consumePreQueuedSteer: steerPromotion.consumePreQueuedSteer };
+  return { consumePreQueuedSteer: steerPromotion.consumePreQueuedSteer, getQueuedTurnToolCalls: queuedTurnBatch.getToolCalls };
 }
 
 function registerAgentsSlashCommand(args: {
@@ -522,9 +524,9 @@ export function registerSubagentExtension(
     });
   };
 
-  const { consumePreQueuedSteer } = registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime, onDockActivate });
+  const { consumePreQueuedSteer, getQueuedTurnToolCalls } = registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime, onDockActivate });
   registerBackgroundSubagentRenderer(pi);
-  registerSingleSubagentTool(pi, env, foregroundTracker, historyStore, blink, runtimeCache, bgManager, consumePreQueuedSteer);
+  registerSingleSubagentTool(pi, env, foregroundTracker, historyStore, blink, runtimeCache, bgManager, consumePreQueuedSteer, getQueuedTurnToolCalls, loadRuntime);
   registerParallelReadonlySubagentsTool(pi, env, foregroundTracker, historyStore, blink, runtimeCache);
   registerAgentsSlashCommand({
     pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager,

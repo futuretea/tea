@@ -821,6 +821,9 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     );
     expect(beforeResults.every((r) => !(r as { systemPrompt?: string } | undefined)?.systemPrompt)).toBe(true);
     expect(agentSections.tea_agents).toContain("[tea-agents]");
+    expect(agentSections.tea_agents).toContain("`shell`/`write` subagents run strictly sequentially");
+    expect(agentSections.tea_agents).toContain("auto-background earlier siblings");
+    expect(agentSections.tea_agents).toContain("parallel_readonly_subagents");
     expect(agentSections.tea_agents).toContain("research [write]");
     expect(agentSections.tea_agents).toContain("coding [write]");
 
@@ -1077,9 +1080,16 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     const ctx = harness.makeCtx(repo);
 
     // 1. Execution modes & annotations are correctly declared on subagent tools
-    const subTool = harness.tools.get("subagent") as { executionMode?: string };
+    const subTool = harness.tools.get("subagent") as {
+      executionMode?: string;
+      description?: string;
+      promptSnippet?: string;
+      promptGuidelines?: string[];
+    };
     const parTool = harness.tools.get("parallel_readonly_subagents") as {
       executionMode?: string;
+      description?: string;
+      promptSnippet?: string;
       annotations?: { readOnlyHint?: boolean };
       execute: (
         id: string,
@@ -1095,8 +1105,15 @@ describe("offline Pi 1.9.0 extensions self-check suite", () => {
     };
 
     expect(subTool.executionMode).toBe("sequential");
+    expect(subTool.description).toContain("auto-promote to background");
+    expect(subTool.description).toContain("shell/write roles remain strictly sequential");
+    expect(subTool.promptSnippet).toContain("auto-background earlier siblings");
+    expect(subTool.promptGuidelines?.join("\n")).toContain("Shell/write subagents always execute strictly sequentially");
+    expect(subTool.promptGuidelines?.join("\n")).toContain("parallel_readonly_subagents");
     expect(harness.tools.has("readonly_subagent")).toBe(false);
     expect(parTool.executionMode).toBe("parallel");
+    expect(parTool.description).toContain("Preferred over multiple subagent calls");
+    expect(parTool.promptSnippet).toContain("caps shell/write at readonly-shell");
     expect(parTool.annotations?.readOnlyHint).toBe(true);
 
     // 2. Preflight fails closed on unknown agent or unresolved configured model without spawning any session

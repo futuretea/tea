@@ -557,6 +557,56 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     expect(typeof okBg.details?.bgId).toBe("string");
     await h.emit("session_shutdown", { type: "session_shutdown" }, ctx);
 
+    // Same-turn message_end with multiple readonly subagents auto-backgrounds the earlier call via extension hook
+    await h.emit("session_start", { type: "session_start" }, ctx);
+    await h.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [
+            { type: "toolCall", id: "auto-1", name: "subagent", arguments: { agent: "reader", prompt: "inspect 1" } },
+            { type: "toolCall", id: "auto-2", name: "subagent", arguments: { agent: "reader", prompt: "inspect 2" } },
+          ],
+        },
+      },
+      ctx,
+    );
+    const autoBg = (await subagentTool.execute(
+      "auto-1",
+      { agent: "reader", prompt: "inspect 1" },
+      undefined,
+      undefined,
+      ctx,
+    )) as { isError?: boolean; details?: { status?: string; autoBackgrounded?: boolean; role?: string; capability?: string } };
+    expect(autoBg.isError).toBeUndefined();
+    expect(autoBg.details).toMatchObject({
+      status: "running_background",
+      autoBackgrounded: true,
+      role: "reader",
+      capability: "readonly",
+    });
+    await h.emit("turn_end", { type: "turn_end" }, ctx);
+    // After turn_end clears the batch, invoking auto-1 must enter foreground (calling onUpdate) rather than auto-backgrounding
+    const afterTurnAbort = new AbortController();
+    let sawForegroundProgress = false;
+    const afterTurnRes = (await subagentTool.execute(
+      "auto-1",
+      { agent: "reader", prompt: "inspect after turn_end" },
+      afterTurnAbort.signal,
+      () => {
+        sawForegroundProgress = true;
+        afterTurnAbort.abort();
+      },
+      ctx,
+    )) as { details?: { status?: string; autoBackgrounded?: boolean } };
+    expect(sawForegroundProgress).toBe(true);
+    expect(afterTurnRes.details?.autoBackgrounded).toBeUndefined();
+    expect(afterTurnRes.details?.status).not.toBe("running_background");
+    await h.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+
     // persistRunHistory preserves sessionId in historyStore while stripping both sessionId and messages from public details
     const store = new SubagentRunHistoryStore();
     const publicRes = persistRunHistory(
