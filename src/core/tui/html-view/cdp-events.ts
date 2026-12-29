@@ -33,6 +33,7 @@ export interface HtmlCdpEventHost {
   getCurrentSize(): HtmlPagePixelSize;
   onScreencastFrame(frame: HtmlCdpFrameSnapshot, ackId?: number): void;
   ackScreencastFrame(ackId: number | null | undefined): void;
+  onMainFrameNavigated(): void;
   onDocumentReady(): void;
 }
 
@@ -83,6 +84,9 @@ export class HtmlCdpEventRouter {
         return;
       case "Page.screencastFrame":
         this.handleScreencastFrame(event.params);
+        return;
+      case "Page.frameNavigated":
+        this.handleFrameNavigated(event.params);
         return;
       case "Page.domContentEventFired":
       case "Page.loadEventFired":
@@ -144,6 +148,13 @@ export class HtmlCdpEventRouter {
     void cdp
       .send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, sessionId)
       .catch(() => {});
+  }
+
+  private handleFrameNavigated(params: Record<string, unknown>): void {
+    const frame = params.frame as { id?: string; url?: string } | undefined;
+    if (frame?.id === this.host.getMainFrameId() && frame.url?.startsWith(this.host.allowedMainFramePrefix)) {
+      this.host.onMainFrameNavigated();
+    }
   }
 
   private handleScreencastFrame(params: Record<string, unknown>): void {

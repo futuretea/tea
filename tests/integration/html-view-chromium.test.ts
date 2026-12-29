@@ -1,9 +1,10 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { detectSystemChromium } from "../../src/core/tui/html-view/browser-detect.js";
 import { createHtmlBrowserSession } from "../../src/core/tui/html-view/browser-session.js";
+import { connectCdpWebSocket } from "../../src/core/tui/html-view/cdp-client.js";
 import { mapTerminalKeyToCdpEvents } from "../../src/core/tui/html-view/input-mapper.js";
 
 const detected = detectSystemChromium();
@@ -27,6 +28,68 @@ function isPidAlive(pid: number): boolean {
 }
 
 describeWithChromium("html_view real headless Chromium integration", () => {
+  it("streams wheel-driven page updates and adapts to a taller viewport without another keypress", async () => {
+    if (!detected.ok) return;
+    const viewport = { widthPx: 640, heightPx: 320, deviceScaleFactor: 2 };
+    let latest = "";
+    let height = 0;
+    let lastStreamFrame = "";
+    let scrollY = 0;
+    const session = await createHtmlBrowserSession({
+      executablePath: detected.executablePath,
+      source: {
+        kind: "inline",
+        html: "<!doctype html><style>body{margin:0;background:linear-gradient(#113355,#ddeeff);height:250vh}</style>",
+      },
+      cwd: process.cwd(),
+      initialViewport: viewport,
+      deps: {
+        connectCdp: async (url) => {
+          const cdp = await connectCdpWebSocket(url);
+          cdp.onEvent(({ method, params }) => {
+            if (method !== "Page.screencastFrame") return;
+            lastStreamFrame = String(params.data);
+            scrollY = (params.metadata as { scrollOffsetY: number }).scrollOffsetY;
+          });
+          return cdp;
+        },
+      },
+      callbacks: {
+        onFrame: (frame) => {
+          latest = frame.pngBase64;
+          height = frame.heightPx;
+        },
+        onBridgeSubmit: vi.fn(),
+        onBridgeCancel: vi.fn(),
+        onFatalError: vi.fn(),
+      },
+    });
+    try {
+      // A screenshot alone can mask a broken screencast, even at the right dimensions.
+      await vi.waitFor(() => {
+        expect(height).toBe(640);
+        expect(latest === lastStreamFrame).toBe(true);
+      }, { timeout: 5000 });
+      expect(scrollY).toBe(0);
+      const initial = latest;
+      session.enqueueWheel!({
+        method: "Input.dispatchMouseEvent",
+        params: { type: "mouseWheel", x: 80, y: 40, deltaX: 0, deltaY: 60 },
+      });
+      await vi.waitFor(() => {
+        expect(scrollY).toBeGreaterThan(0);
+        expect(latest === lastStreamFrame && latest !== initial).toBe(true);
+      }, { timeout: 5000 });
+      await session.resize({ ...viewport, heightPx: 480 });
+      await vi.waitFor(() => {
+        expect(height).toBe(960);
+        expect(latest === lastStreamFrame).toBe(true);
+      }, { timeout: 5000 });
+    } finally {
+      await session.close();
+    }
+  }, 25_000);
+
   it(
     "renders PNG frames, blocks iframe forgery & JSON.stringify tamper, accepts mouse/CJK input, submits, and kills Chrome + deletes profile",
     async () => {

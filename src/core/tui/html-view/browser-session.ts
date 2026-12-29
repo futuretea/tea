@@ -111,7 +111,8 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
   private sessionId = "";
   private mainTargetId = "";
   private mainFrameId = "";
-  private screencastCount = 0;
+  private screencast: "waiting" | "requested" | "live" | "resizing" | "failed" = "waiting";
+  private screenshot: "idle" | "pending" | "queued" = "idle";
   private lastFrameDeliveredAt = 0;
   private lastDeliveredBase64 = "";
   private pendingFrame: HtmlFrameSnapshot | null = null;
@@ -140,17 +141,21 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
       getMainFrameId: () => this.mainFrameId,
       getCurrentSize: () => this.currentSize,
       onScreencastFrame: (frame, ackId) => {
-        this.screencastCount += 1;
+        if (this.screencast === "resizing") return this.ackScreencastFrame(ackId);
+        this.screencast = "live";
+        this.cancelFallbackTimer();
         this.deliverFrame(frame, ackId);
       },
       ackScreencastFrame: (ackId) => this.ackScreencastFrame(ackId),
-      onDocumentReady: () => {
-        if (this.screencastCount === 0) this.captureFallbackScreenshot();
+      onMainFrameNavigated: () => {
+        // Page.navigate can resolve before Chrome has attached the new active renderer.
+        if (this.screencast === "waiting" || this.screencast === "failed") this.startScreencast();
       },
+      onDocumentReady: () => this.scheduleFallbackScreenshot(),
     });
     this.inputCoalescer = new HtmlInputCoalescer((cmd) => {
-      if (this.closing || !this.cdp || !this.sessionId) return;
-      void this.cdp.send(cmd.method, cmd.params, this.sessionId).catch(() => {});
+      // Pointer events have already been coalesced. Do not replay a backlog after a slow CDP reply.
+      void this.sendInput([cmd]);
     });
   }
 
@@ -206,9 +211,27 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
 
   async resize(size: HtmlPagePixelSize): Promise<void> {
     if (this.closing || !this.cdp || !this.sessionId) return;
-    this.currentSize = clampHtmlViewportSize(size);
-    await this.applyViewportAndScreencast();
-    if (this.screencastCount === 0) this.captureFallbackScreenshot();
+    const cdp = this.cdp;
+    const next = clampHtmlViewportSize(size);
+    await this.applyViewport(cdp, next);
+    if (this.closing) return;
+    this.currentSize = next;
+    this.clearPendingFrame(true);
+    this.lastDeliveredBase64 = "";
+    this.cancelFallbackTimer();
+    // Chrome rejects a second start while the old bitmap size limits are active.
+    if (this.screencast === "waiting") {
+      this.scheduleFallbackScreenshot();
+    } else if (this.screencast === "failed") {
+      this.startScreencast();
+    } else {
+      this.screencast = "resizing";
+      try {
+        await cdp.send("Page.stopScreencast", {}, this.sessionId);
+      } finally {
+        if (next === this.currentSize && !this.closing) this.startScreencast();
+      }
+    }
   }
 
   enqueueMouseMove(command: CdpDispatchCommand): void {
@@ -232,14 +255,15 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
     }
     this.inputCoalescer.clearPendingMove();
     const batch = [...commands];
-    this.dispatchQueue = this.dispatchQueue.then(async () => {
-      if (this.closing || !this.cdp || !this.sessionId) return;
-      const cdp = this.cdp;
-      const sid = this.sessionId;
-      await Promise.all(batch.map((cmd) => cdp.send(cmd.method, cmd.params, sid).catch(() => {})));
-      if (this.screencastCount === 0) this.captureFallbackScreenshot();
-    });
+    this.dispatchQueue = this.dispatchQueue.then(() => this.sendInput(batch));
     return this.dispatchQueue;
+  }
+
+  private async sendInput(batch: readonly CdpDispatchCommand[]): Promise<void> {
+    const cdp = this.cdp;
+    if (this.closing || !cdp || !this.sessionId) return;
+    await Promise.all(batch.map((cmd) => cdp.send(cmd.method, cmd.params, this.sessionId).catch(() => {})));
+    this.captureFallbackScreenshot();
   }
 
   async reload(): Promise<void> {
@@ -321,8 +345,6 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
     ]);
     this.mainFrameId = frameTree.frameTree?.frame?.id ?? "";
 
-    const { widthPx, heightPx } = this.currentSize;
-    const dpr = this.currentSize.deviceScaleFactor ?? 1;
     await Promise.all([
       cdp.send("Runtime.enable", {}, this.sessionId),
       cdp.send("Page.setInterceptFileChooserDialog", { enabled: true }, this.sessionId).catch(() => {}),
@@ -337,11 +359,7 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
         { patterns: [{ resourceType: "Document", requestStage: "Request" }] },
         this.sessionId,
       ),
-      cdp.send(
-        "Emulation.setDeviceMetricsOverride",
-        { width: widthPx, height: heightPx, deviceScaleFactor: dpr, mobile: false },
-        this.sessionId,
-      ),
+      this.applyViewport(cdp, this.currentSize),
     ]);
     if (signal?.aborted || this.closing) {
       throw new Error("HTML view session aborted during startup.");
@@ -350,38 +368,47 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
     await cdp.send("Page.navigate", { url: this.assetServer.entryUrl }, this.sessionId);
     if (signal?.aborted || this.closing) return;
 
-    await this.startScreencast(cdp, this.currentSize);
-    if (signal?.aborted || this.closing) return;
-
-    this.fallbackTimer = setTimeout(() => {
-      this.fallbackTimer = null;
-      if (this.screencastCount === 0) this.captureFallbackScreenshot();
-    }, INITIAL_FALLBACK_SCREENSHOT_MS);
-    this.fallbackTimer.unref?.();
+    this.scheduleFallbackScreenshot();
   }
 
-  private startScreencast(cdp: CdpTransport, size: HtmlPagePixelSize): Promise<unknown> {
+  private applyViewport(cdp: CdpTransport, size: HtmlPagePixelSize): Promise<unknown> {
+    return cdp.send(
+      "Emulation.setDeviceMetricsOverride",
+      { width: size.widthPx, height: size.heightPx, deviceScaleFactor: size.deviceScaleFactor ?? 1, mobile: false },
+      this.sessionId,
+    );
+  }
+
+  private startScreencast(): void {
+    if (this.closing || !this.cdp) return;
+    this.screencast = "requested";
+    this.scheduleFallbackScreenshot();
+    const size = this.currentSize;
     const dpr = size.deviceScaleFactor ?? 1;
     const params: Record<string, unknown> = {
       format: this.imageFormat,
       everyNthFrame: 1,
+      // Let Chromium keep the latest paint while our terminal frame throttle holds the ACK.
+      maxFramesInFlight: 1,
+      sendLastFrame: true,
       maxWidth: Math.round(size.widthPx * dpr),
       maxHeight: Math.round(size.heightPx * dpr),
       ...(this.imageFormat === "jpeg" ? { quality: 82 } : {}),
     };
-    return cdp.send("Page.startScreencast", params, this.sessionId).catch(() => {});
+    void this.cdp.send("Page.startScreencast", params, this.sessionId).catch(() => {
+      if (this.closing || size !== this.currentSize || this.screencast !== "requested") return;
+      this.screencast = "failed";
+      this.captureFallbackScreenshot();
+    });
   }
 
-  private async applyViewportAndScreencast(): Promise<void> {
-    if (this.closing || !this.cdp || !this.sessionId) return;
-    const { widthPx, heightPx } = this.currentSize;
-    const dpr = this.currentSize.deviceScaleFactor ?? 1;
-    await this.cdp.send(
-      "Emulation.setDeviceMetricsOverride",
-      { width: widthPx, height: heightPx, deviceScaleFactor: dpr, mobile: false },
-      this.sessionId,
-    );
-    await this.startScreencast(this.cdp, this.currentSize);
+  private scheduleFallbackScreenshot(): void {
+    if (this.closing || this.screencast === "live" || this.fallbackTimer) return;
+    this.fallbackTimer = setTimeout(() => {
+      this.fallbackTimer = null;
+      this.captureFallbackScreenshot();
+    }, INITIAL_FALLBACK_SCREENSHOT_MS);
+    this.fallbackTimer.unref?.();
   }
 
   private clearPendingFrame(ackPending: boolean): void {
@@ -397,6 +424,10 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
   private cleanupTimers(): void {
     this.inputCoalescer.dispose();
     this.clearPendingFrame(false);
+    this.cancelFallbackTimer();
+  }
+
+  private cancelFallbackTimer(): void {
     if (this.fallbackTimer) {
       clearTimeout(this.fallbackTimer);
       this.fallbackTimer = null;
@@ -442,18 +473,35 @@ class HtmlBrowserSessionController implements HtmlBrowserSession {
   }
 
   private captureFallbackScreenshot(): void {
-    if (this.closing || !this.cdp || !this.sessionId) return;
-    const params: Record<string, unknown> = {
+    if (this.closing || !this.cdp || !this.sessionId || this.screencast === "live" || this.screencast === "resizing") return;
+    this.cancelFallbackTimer();
+    // Keep one capture in flight and one trailing refresh for any intervening inputs.
+    if (this.screenshot !== "idle") {
+      this.screenshot = "queued";
+      return;
+    }
+    this.screenshot = "pending";
+    void this.readScreenshot(this.cdp, this.currentSize).finally(() => {
+      const refresh = this.screenshot === "queued";
+      this.screenshot = "idle";
+      if (refresh) this.captureFallbackScreenshot();
+    });
+  }
+
+  private async readScreenshot(cdp: CdpTransport, size: HtmlPagePixelSize): Promise<void> {
+    const params = {
       format: this.imageFormat,
       ...(this.imageFormat === "jpeg" ? { quality: 82 } : {}),
     };
-    void this.cdp
-      .send<{ data?: string }>("Page.captureScreenshot", params, this.sessionId)
-      .then((res) => {
-        if (this.closing || typeof res.data !== "string" || !res.data) return;
-        this.deliverFrame(buildHtmlFrameSnapshot(res.data, this.imageFormat, this.currentSize));
-      })
-      .catch(() => {});
+    const isCurrent = () => !this.closing && size === this.currentSize && this.screencast !== "live";
+    try {
+      const { data } = await cdp.send<{ data?: string }>("Page.captureScreenshot", params, this.sessionId);
+      if (isCurrent() && typeof data === "string" && data) {
+        this.deliverFrame(buildHtmlFrameSnapshot(data, this.imageFormat, size));
+      }
+    } catch {
+      if (isCurrent()) this.callbacks.onStatus?.("Could not capture HTML frame.");
+    }
   }
 }
 

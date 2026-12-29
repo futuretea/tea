@@ -210,7 +210,8 @@ export function buildHtmlFrameSnapshot(
   readonly cssHeightPx: number;
 } {
   const dpr = viewport.deviceScaleFactor ?? 1;
-  const decoded = imageFormat === "png" ? getPngDimensions(base64Data) : getJpegDimensions(base64Data);
+  // PNG's IHDR dimensions end at byte 24. Avoid decoding the entire CDP bitmap just to read them.
+  const decoded = imageFormat === "png" ? getPngDimensions(base64Data.slice(0, 32)) : getJpegDimensions(base64Data);
   const widthPx =
     decoded?.widthPx ??
     (typeof meta?.deviceWidth === "number" && meta.deviceWidth > 0
