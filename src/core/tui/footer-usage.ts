@@ -1,14 +1,12 @@
 import { type VirtualRouteFooterInfo, isTeaVirtualRouteModel } from "../config/routing/config.js";
 import { type RouteBranchEntryLike, readLatestRouteBranchState } from "../config/routing/engine.js";
+import {
+  type FooterUsageTotals,
+  accumulateSessionUsageEntries,
+  extractSessionUsageTotals,
+} from "./footer/usage-accumulator.js";
 
-export interface FooterUsageTotals {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  cost: number;
-  latestCacheHitRate?: number;
-}
+export { type FooterUsageTotals, accumulateSessionUsageEntries, extractSessionUsageTotals };
 
 export interface FooterContextUsage {
   tokens: number | null;
@@ -146,59 +144,6 @@ export class TokenRateTracker {
   }
 }
 
-function addUsageRecord(totals: FooterUsageTotals, usage: unknown): void {
-  if (!usage || typeof usage !== "object") return;
-  const u = usage as {
-    input?: unknown;
-    output?: unknown;
-    cacheRead?: unknown;
-    cacheWrite?: unknown;
-    cost?: { total?: unknown } | unknown;
-  };
-  if (typeof u.input === "number") totals.input += u.input;
-  if (typeof u.output === "number") totals.output += u.output;
-  if (typeof u.cacheRead === "number") totals.cacheRead += u.cacheRead;
-  if (typeof u.cacheWrite === "number") totals.cacheWrite += u.cacheWrite;
-  const costObj = u.cost as { total?: unknown } | undefined;
-  if (typeof costObj?.total === "number") totals.cost += costObj.total;
-}
-
-function computeCacheHitRate(usage: unknown): number | undefined {
-  if (!usage || typeof usage !== "object") return undefined;
-  const u = usage as { input?: unknown; cacheRead?: unknown; cacheWrite?: unknown };
-  const input = typeof u.input === "number" ? u.input : 0;
-  const cacheRead = typeof u.cacheRead === "number" ? u.cacheRead : 0;
-  const cacheWrite = typeof u.cacheWrite === "number" ? u.cacheWrite : 0;
-  const denom = input + cacheRead + cacheWrite;
-  return denom > 0 ? (cacheRead / denom) * 100 : undefined;
-}
-
-export function accumulateSessionUsageEntries(
-  totals: FooterUsageTotals,
-  entries: ReadonlyArray<unknown>,
-  startIndex = 0,
-): FooterUsageTotals {
-  for (let i = Math.max(0, startIndex); i < entries.length; i += 1) {
-    const raw = entries[i];
-    if (!raw || typeof raw !== "object") continue;
-    const entry = raw as { type?: unknown; usage?: unknown; message?: { role?: unknown; usage?: unknown } };
-    if (entry.type === "usage" || entry.type === "branch_summary" || entry.type === "compaction") {
-      addUsageRecord(totals, entry.usage);
-    } else if (entry.type === "message" && entry.message?.role === "assistant") {
-      addUsageRecord(totals, entry.message.usage);
-      const hitRate = computeCacheHitRate(entry.message.usage);
-      if (hitRate !== undefined) totals.latestCacheHitRate = hitRate;
-    } else if (entry.type === "message" && entry.message?.role === "toolResult") {
-      addUsageRecord(totals, entry.message.usage);
-    }
-  }
-  return totals;
-}
-
-export function extractSessionUsageTotals(entries: ReadonlyArray<unknown>): FooterUsageTotals {
-  return accumulateSessionUsageEntries({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }, entries, 0);
-}
-
 export interface FooterSessionManagerProbe {
   getSessionId(): string;
   getEntries(): ReadonlyArray<unknown>;
@@ -249,6 +194,8 @@ export interface FooterRenderKeyInput {
   readonly tokenRate: TokenRateSnapshot;
   readonly extensionStatuses: ReadonlyMap<string, string>;
   readonly layout?: string;
+  readonly effectsKey?: string;
+  readonly hoveredTarget?: string | null;
 }
 
 export function resolveVirtualRouteFooterInfo(
@@ -358,7 +305,10 @@ export function readCachedUsageTotals(
   const lastEntry = entries.length > 0 ? entries[entries.length - 1] : undefined;
   if (prev && isExactEntriesCacheHit(prev, sm, sessionId, leafId, entries.length, lastEntry)) return prev;
   if (prev && canIncrementUsageCache(prev, sm, sessionId, entries)) {
-    const nextTotals: FooterUsageTotals = { ...prev.totals };
+    const nextTotals: FooterUsageTotals = {
+      ...prev.totals,
+      ...(prev.totals._cacheReportingModels ? { _cacheReportingModels: new Set(prev.totals._cacheReportingModels) } : {}),
+    };
     accumulateSessionUsageEntries(nextTotals, entries, prev.entryCount);
     return { sm, sessionId, leafId, smCount, entryCount: entries.length, lastEntry, totals: nextTotals };
   }
@@ -444,6 +394,14 @@ export function buildFooterRenderKey(input: FooterRenderKeyInput): string {
     u.cacheWrite,
     u.cost,
     u.latestCacheHitRate,
+    u.mainPromptTokens,
+    u.mainCacheRead,
+    u.mainCacheWrite,
+    u.mainCacheHitRate,
+    u.mainRequestCount,
+    u.latestStepCold,
+    u.latestStepAvoidableMiss,
+    u.latestPrefixDrift,
     c?.tokens,
     c?.contextWindow,
     c?.percent,
@@ -452,6 +410,8 @@ export function buildFooterRenderKey(input: FooterRenderKeyInput): string {
     r.estimated,
     r.ttftMs,
     input.layout,
+    input.effectsKey,
+    input.hoveredTarget,
     serializeExtensionStatuses(input.extensionStatuses),
   ]);
 }

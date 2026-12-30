@@ -1233,7 +1233,7 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
     expect(streamingLines[0]).toContain("main");
     expect(streamingLines[0]).toContain("test-model");
     expect(streamingLines[0]).toMatch(/\d+(?:\.\d+)?\s+tok\/s/);
-    expect(streamingLines[0]).toContain("40% ctx");
+    expect(streamingLines[0]).toContain("40%");
     expect(streamingLines[0]).toContain("[READONLY]");
 
     await harness.emit(
@@ -2179,12 +2179,31 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
     expect(detailedLines[0]).toMatch(/^ ╌ \d{2}:\d{2}:\d{2} · /);
     expect(detailedLines[0]).toContain("TTFT");
     expect(detailedLines[0]).toContain("1 tool");
-    expect(detailedLines[1]).toContain("in 600");
+    expect(detailedLines[1]).toContain("in 3.3k");
     expect(detailedLines[1]).toContain("out 180 (think 50)");
     expect(detailedLines[1]).toContain("cache R 2.4k / W 300 (73%)");
     expect(detailedLines[1]).toContain("$0.0080");
     // Switching back to /footer compact reverts the existing timing component back to 1-line minimal
     await harness.runCommand("footer", "compact", ctxUi);
+    const revertedMinimal = timingComponent?.render(96) ?? [];
+    expect(revertedMinimal).toHaveLength(1);
+    expect(revertedMinimal[0]).toContain("73% cached");
+    // Left-clicking the minimal turn timing line toggles it open to full 2-line telemetry
+    const clickRes = (timingComponent as { handleMouse?: (ev: unknown) => { handled?: boolean; render?: boolean } | undefined })?.handleMouse?.({
+      type: "click",
+      button: "left",
+      x: 4,
+      y: 0,
+    });
+    expect(clickRes?.handled).toBe(true);
+    expect(timingComponent?.render(96)).toHaveLength(2);
+    // Clicking again collapses back to 1 line
+    (timingComponent as { handleMouse?: (ev: unknown) => unknown })?.handleMouse?.({
+      type: "click",
+      button: "left",
+      x: 4,
+      y: 0,
+    });
     expect(timingComponent?.render(96)).toHaveLength(1);
     // Expanded entry renders full 2-line telemetry even in compact mode
     const renderedComponent = renderer?.(timingEntries[0], { expanded: true }, plainTheme);

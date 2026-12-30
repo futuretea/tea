@@ -78,6 +78,7 @@ Controls default collapse/expand behavior for tool calls and thinking blocks (La
     "tools": "compact",
     "thinking": "collapsed",
     "narration": "auto",
+    "footer": "compact",
     "maxToolLines": 8,
     "effects": "power",
     "effectsPreset": "jade"
@@ -88,10 +89,11 @@ Controls default collapse/expand behavior for tool calls and thinking blocks (La
 - `tools`: `"compact"` (default grouped single-line bullet timeline; `Ctrl+O` previews compact 8-line tech-blog code-block cards) or `"expanded"` (alias `"verbose"`: render code-block cards by default with a `maxToolLines`-visual-line preview, expanding up to `Math.max(40, maxToolLines * 5)` visual lines (`40` by default) on `Ctrl+O`/click; `[copy]` and `/tools copy` always copy 100% untruncated content).
 - `thinking`: `"collapsed"` (default; synced to `<TEA_HOME>/settings.json` `hideThinkingBlock: true`) or `"expanded"` (synced to `hideThinkingBlock: false`; expanded thinking renders as a continuous Markdown callout). Even while `"collapsed"`, Tea's working-status bar surfaces live reasoning summary headings as the model thinks.
 - `narration`: `"auto"` (default: injects concise pre-tool progress narration instructions via `sections.tea_narration`—using OpenAI `commentary`/`final` channel guidance for OpenAI Responses/Codex models and all-OpenAI virtual routes, and brief grouped preamble guidance for other models), `"openai"` (injects commentary narration only for OpenAI Responses/Codex models), or `"off"` (disables built-in narration instructions).
+- `footer` (optional `"compact" | "detailed"`, default `"compact"`): default Tea TUI footer & per-turn telemetry layout (`"compact"` renders a single-line status bar with clickable context gauge and cache/token pill; `"detailed"` renders two-line session totals, cache hit rate, cost, TTFT, and full context bar).
 - `maxToolLines` (optional integer clamped to `3..200`, default `8`): visual-line preview cap per tool card output.
 - `effects` (optional `boolean | "off" | "subtle" | "power"`, default `"power"`): `"power"` (or `true`) enables in-composer Power Mode (1-row inner particle sky automatically hidden on short panes `< 18` rows, combo decay meter, OKLCH ink glow, synced top/bottom hairline ripples, and todo completion fireworks); `"subtle"` keeps a compact 3-row composer with subtle hairline pulse & todo completion highlights; `"off"` (or `false`) disables micro-effects. Automatically muted in non-interactive mode, when `NO_COLOR` is non-empty, or when `TERM=dumb`.
 - `effectsPreset` (optional `"jade" | "fireworks" | "flames" | "magic"`, default `"jade"`): color palette preset for Power Mode particles, ink glow, and combo meter.
-- Persist interactively from any session via `/tools default <compact|expanded>`, `/tools default thinking <collapsed|expanded>`, `/tools default narration <auto|openai|off>`, or `/effects [on|off|subtle|power [jade|fireworks|flames|magic]|status]`.
+- Persist interactively from any session via `/tools default <compact|expanded>`, `/tools default thinking <collapsed|expanded>`, `/tools default narration <auto|openai|off>`, `/footer <compact|detailed>`, or `/effects [on|off|subtle|power [jade|fireworks|flames|magic]|status]`.
 
 ### `bundledExtensions`
 

@@ -91,6 +91,7 @@ export interface CompactionCacheConfig {
 export type ToolDisplayMode = "compact" | "expanded";
 export type ThinkingDisplayMode = "collapsed" | "expanded";
 export type NarrationDisplayMode = "auto" | "openai" | "off";
+export type FooterDisplayMode = "compact" | "detailed";
 export type EffectsDisplayMode = "off" | "subtle" | "power";
 export type EffectsPreset = "jade" | "fireworks" | "flames" | "magic";
 
@@ -98,6 +99,7 @@ export interface DisplayConfig {
   tools: ToolDisplayMode;
   thinking: ThinkingDisplayMode;
   narration?: NarrationDisplayMode;
+  footer?: FooterDisplayMode;
   maxToolLines?: number;
   effects?: boolean | EffectsDisplayMode;
   effectsPreset?: EffectsPreset;

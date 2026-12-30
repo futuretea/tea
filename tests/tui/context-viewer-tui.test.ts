@@ -1,7 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
+import { TUI_OPEN_CONTEXT_PANEL_EVENT } from "../../src/core/config/display-config.js";
 import { renderContextViewerPanel } from "../../src/core/tui/context/panel-render.js";
-import { ContextViewerPanelState } from "../../src/core/tui/context/panel-state.js";
+import { type ContextViewerHitMap, ContextViewerPanelState } from "../../src/core/tui/context/panel-state.js";
 import { buildContextViewerSnapshot } from "../../src/core/tui/context/snapshot.js";
 import {
   type FooterThemeAdapter,
@@ -268,5 +269,225 @@ describe("/context inline TUI panel", () => {
     } as unknown as ExtensionContext;
     await cmd!.handler("", abortedCtx);
     expect(mountCount).toBe(0);
+  });
+
+  it("renders dual tabs (Context Breakdown + Usage & Cache), bar color legend, sparkline, expandable sources, and footer event toggling", async () => {
+    const entries = [
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          timestamp: 1_700_000_000_000,
+          usage: { input: 500, cacheRead: 0, cacheWrite: 19_500, output: 400, cost: { input: 0.001, cacheRead: 0, cacheWrite: 0.07, output: 0.006, total: 0.077 } },
+        },
+      },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          timestamp: 1_700_000_060_000,
+          usage: { input: 1_000, cacheRead: 20_000, cacheWrite: 1_000, output: 500, cost: { input: 0.003, cacheRead: 0.006, cacheWrite: 0.00375, output: 0.0075, total: 0.02025 } },
+        },
+      },
+      {
+        type: "usage",
+        kind: "subagent",
+        provider: "anthropic",
+        model: "claude-haiku-4-5",
+        note: "@explorer r1",
+        usage: { input: 3_000, cacheRead: 0, cacheWrite: 0, output: 400, cost: { total: 0.004 } },
+      },
+    ];
+    const snapshot = buildContextViewerSnapshot({
+      modelLabel: "anthropic/claude-sonnet-4-6",
+      usage: { tokens: 150_000, contextWindow: 200_000, percent: 75 },
+      activeToolNames: ["read", "bash"],
+      sessionMessages: [
+        { role: "user", content: "Investigate cache hit rate" },
+        { role: "assistant", content: [{ type: "text", text: "Checking now." }] },
+      ],
+      sessionEntries: entries,
+    });
+    const state = new ContextViewerPanelState(snapshot);
+    const hitMapRef: { current: ContextViewerHitMap | null } = { current: null };
+
+    // Tab 1: Context tab shows clickable tabs, bar legend, and >=70% /compact hint
+    const ctxLines = renderContextViewerPanel(state, 96, ANSI_THEME, {
+      terminalRows: 24,
+      onHitMap: (m) => { hitMapRef.current = m; },
+    });
+    const ctxPlain = ctxLines.map(stripAnsi).join("\n");
+    expect(ctxPlain).toContain("● Context Breakdown");
+    expect(ctxPlain).toContain("Usage & Cache");
+    expect(ctxPlain).toContain("/compact");
+    expect(ctxPlain).toMatch(/[█▓▒░] \w+ \d+%/);
+    expect(ctxLines.every((l) => measureVisibleWidth(l) <= 96)).toBe(true);
+
+    // Hovering Usage tab highlights without switching; clicking switches to Usage & Cache tab
+    const usageTabHit = hitMapRef.current?.tabHits?.find((t) => t.value === "usage");
+    expect(usageTabHit).toBeDefined();
+    state.handleMouse({ type: "move", x: usageTabHit!.startX + 1, y: 0 }, hitMapRef.current);
+    expect(state.snapshot.tab).toBe("context");
+    expect(state.snapshot.hoveredTab).toBe("usage");
+
+    state.handleMouse({ type: "click", button: "left", x: usageTabHit!.startX + 1, y: 0 }, hitMapRef.current);
+    expect(state.snapshot.tab).toBe("usage");
+
+    for (const width of [40, 60, 80, 100, 120]) {
+      const usageLines = renderContextViewerPanel(state, width, ANSI_THEME, {
+        terminalRows: 24,
+        onHitMap: (m) => { hitMapRef.current = m; },
+      });
+      expect(usageLines.every((l) => measureVisibleWidth(l) <= width)).toBe(true);
+      if (width >= 80) {
+        const plainUsage = usageLines.map(stripAnsi).join("\n");
+        expect(plainUsage).toContain("Session ");
+        expect(plainUsage).toContain("Main cached 20k");
+        expect(plainUsage).toContain("steady ");
+        expect(plainUsage).toContain("Cache trend");
+        expect(plainUsage).toContain("Main");
+        expect(plainUsage).toContain("Side");
+        expect(plainUsage).toContain("Subagents");
+      }
+    }
+
+    // Expand sidecar source row via click
+    const sideRow = [...(hitMapRef.current?.rowMap.entries() ?? [])].find(([, idx]) => idx === 1)?.[0];
+    expect(sideRow).toBeDefined();
+    state.handleMouse({ type: "click", button: "left", x: 4, y: sideRow }, hitMapRef.current);
+    const expandedPlain = renderContextViewerPanel(state, 96, ANSI_THEME, { terminalRows: 24 }).map(stripAnsi).join("\n");
+    expect(expandedPlain).toContain("@explorer r1");
+
+    // Tab key toggles back to Context tab
+    state.handleInput("\t");
+    expect(state.snapshot.tab).toBe("context");
+
+    // Extension event bus: footer clicks open, switch tabs live, toggle closed, and respect active modals
+    const handlers = new Map<string, Array<(ev: unknown, ctx: ExtensionContext) => unknown>>();
+    const busListeners = new Map<string, Array<(payload: unknown) => void>>();
+    const pi = {
+      on: (name: string, fn: (ev: unknown, ctx: ExtensionContext) => unknown) => {
+        const list = handlers.get(name) ?? [];
+        list.push(fn);
+        handlers.set(name, list);
+      },
+      registerCommand: () => {},
+      getActiveTools: () => ["read"],
+      getAllTools: () => [],
+      events: {
+        on: (name: string, fn: (payload: unknown) => void) => {
+          const list = busListeners.get(name) ?? [];
+          list.push(fn);
+          busListeners.set(name, list);
+          return () => {};
+        },
+        emit: (name: string, payload: unknown) => {
+          for (const fn of busListeners.get(name) ?? []) fn(payload);
+        },
+      },
+    } as unknown as ExtensionAPI;
+
+    registerContextViewerExtension(pi);
+
+    const panelRef: { current: TeaContextViewerPanel | null } = { current: null };
+    let openCount = 0;
+    let closedCount = 0;
+    const tuiCtx = {
+      mode: "tui",
+      hasUI: true,
+      model: { provider: "anthropic", id: "claude-sonnet-4-6" },
+      getSystemPrompt: () => "Prompt",
+      getContextUsage: () => ({ tokens: 20_000, contextWindow: 200_000, percent: 10 }),
+      sessionManager: {
+        buildSessionProjection: () => ({ messages: [] }),
+        getEntries: () => entries,
+      },
+      ui: {
+        notify: () => {},
+        custom: (factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: unknown) => void) => TeaContextViewerPanel) => {
+          openCount += 1;
+          return new Promise<void>((resolve) => {
+            panelRef.current = factory({ requestRender: () => {}, terminal: { rows: 24 } }, ANSI_THEME, {}, () => {
+              closedCount += 1;
+              panelRef.current = null;
+              resolve();
+            });
+          });
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    // Blocked while an unrelated modal prompt is active
+    for (const fn of handlers.get("ui_prompt_start") ?? []) fn({}, tuiCtx);
+    pi.events.emit(TUI_OPEN_CONTEXT_PANEL_EVENT, { tab: "usage", ctx: tuiCtx });
+    expect(openCount).toBe(0);
+    for (const fn of handlers.get("ui_prompt_end") ?? []) fn({}, tuiCtx);
+
+    // Click usage pill -> opens directly on Usage tab
+    pi.events.emit(TUI_OPEN_CONTEXT_PANEL_EVENT, { tab: "usage", ctx: tuiCtx });
+    expect(openCount).toBe(1);
+    expect(panelRef.current?.activeTab).toBe("usage");
+
+    // Click ctx pill while open -> switches live to Context tab without remounting
+    pi.events.emit(TUI_OPEN_CONTEXT_PANEL_EVENT, { tab: "context", ctx: tuiCtx });
+    expect(openCount).toBe(1);
+    expect(panelRef.current?.activeTab).toBe("context");
+
+    // Buried panel (focused -> blurred by a stacked blocking prompt) ignores footer clicks safely
+    panelRef.current!.focused = true;
+    panelRef.current!.focused = false;
+    pi.events.emit(TUI_OPEN_CONTEXT_PANEL_EVENT, { tab: "context", ctx: tuiCtx });
+    expect(closedCount).toBe(0);
+    expect(panelRef.current).not.toBeNull();
+
+    // Regaining focus restores normal click-to-toggle close
+    panelRef.current!.focused = true;
+    pi.events.emit(TUI_OPEN_CONTEXT_PANEL_EVENT, { tab: "context", ctx: tuiCtx });
+    expect(closedCount).toBe(1);
+    expect(panelRef.current).toBeNull();
+  });
+
+  it("hides sparkline on non-caching sessions and keeps selected lower source visible when an upper source expands many details", () => {
+    const noCacheSnap = buildContextViewerSnapshot({
+      modelLabel: "local/llama",
+      sessionEntries: [
+        { type: "message", message: { role: "assistant", provider: "local", model: "llama", usage: { input: 4_000, cacheRead: 0, cacheWrite: 0, output: 300 } } },
+        { type: "message", message: { role: "assistant", provider: "local", model: "llama", usage: { input: 6_000, cacheRead: 0, cacheWrite: 0, output: 400 } } },
+      ],
+    });
+    const noCachePlain = renderContextViewerPanel(new ContextViewerPanelState(noCacheSnap, "usage"), 90, ANSI_THEME, { terminalRows: 20 })
+      .map(stripAnsi)
+      .join("\n");
+    expect(noCachePlain).toContain("no cache activity reported");
+    expect(noCachePlain).not.toContain("Cache trend");
+
+    // Many sidecar details inside sources[1] must never hide sources[2] when navigating down, and total lines stay bounded
+    const manyEntries = [
+      { type: "message", message: { role: "assistant", provider: "anthropic", model: "claude", usage: { input: 2_000, cacheRead: 18_000, cacheWrite: 0, output: 500 } } },
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        type: "usage",
+        kind: "subagent",
+        provider: "anthropic",
+        model: "haiku",
+        note: `@worker-${idx}`,
+        usage: { input: 1_000, cacheRead: 0, cacheWrite: 0, output: 100 },
+      })),
+      { type: "usage", kind: "advisor", provider: "anthropic", model: "opus", usage: { input: 500, cacheRead: 0, cacheWrite: 0, output: 200 } },
+    ];
+    const snap = buildContextViewerSnapshot({ modelLabel: "anthropic/claude", sessionEntries: manyEntries });
+    const state = new ContextViewerPanelState(snap, "usage");
+    // Move to Subagents (index 1) and expand all 10 worker details
+    state.handleInput("j");
+    state.handleInput("\r");
+    // Move down to Advisor (index 2)
+    state.handleInput("j");
+    const lines = renderContextViewerPanel(state, 96, ANSI_THEME, { terminalRows: 18 }).map(stripAnsi);
+    expect(lines.length).toBeLessThanOrEqual(16);
+    expect(lines.join("\n")).toContain("› ▸ Side Advisor (1)");
+    expect(lines.join("\n")).toContain("… 10 above");
   });
 });

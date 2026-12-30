@@ -1,27 +1,41 @@
 import { matchesKey } from "@earendil-works/pi-tui";
+import type { ContextPanelTab } from "../../config/display-config.js";
 import {
+  type MouseHitBox,
   type TuiMouseEventLike,
   type TuiMouseResultLike,
+  findMouseHit,
   isLeftClick,
   isPointerHoverOrPress,
   resolveListNavigationIndex,
 } from "../action-hint.js";
 import type { ContextViewerCategory, ContextViewerItem, ContextViewerSnapshot } from "./snapshot.js";
 
+export type ContextViewerTab = ContextPanelTab;
 export type ContextViewerView = "overview" | "category" | "detail";
 export type ContextSortMode = "tokens" | "order";
 export type ContextViewerAction = { readonly kind: "close" };
 
 export interface ContextViewerHitMap {
   readonly rowMap: ReadonlyMap<number, number>;
+  readonly tabHits?: readonly MouseHitBox<ContextViewerTab>[];
+}
+
+export interface ContextViewerRenderOptions {
+  readonly terminalRows?: number;
+  readonly onHitMap?: (map: ContextViewerHitMap) => void;
 }
 
 export interface ContextViewerStateSnapshot {
+  readonly tab: ContextViewerTab;
+  readonly hoveredTab: ContextViewerTab | null;
   readonly view: ContextViewerView;
   readonly sortMode: ContextSortMode;
   readonly categoryIndex: number;
   readonly itemIndex: number;
   readonly detailScroll: number;
+  readonly usageSourceIndex: number;
+  readonly expandedSourceIds: ReadonlySet<string>;
   readonly selectedCategory: ContextViewerCategory | undefined;
   readonly sortedItems: readonly ContextViewerItem[];
   readonly selectedItem: ContextViewerItem | undefined;
@@ -30,20 +44,26 @@ export interface ContextViewerStateSnapshot {
 
 export class ContextViewerPanelState {
   private readonly data: ContextViewerSnapshot;
+  private tab: ContextViewerTab;
+  private hoveredTab: ContextViewerTab | null = null;
   private view: ContextViewerView = "overview";
   private sortMode: ContextSortMode = "tokens";
   private categoryIndex = 0;
   private itemIndex = 0;
+  private usageSourceIndex = 0;
+  private readonly expandedSourceIds = new Set<string>();
   private overviewWindowStart: number | undefined = undefined;
   private itemWindowStart: number | undefined = undefined;
+  private usageWindowStart: number | undefined = undefined;
   private listViewportRows = 10;
   private detailScroll = 0;
   private detailMaxScroll = 0;
   private detailViewportRows = 14;
   private detailCache: { itemId: string; bodyWidth: number; theme: unknown; lines: string[] } | null = null;
 
-  constructor(data: ContextViewerSnapshot) {
+  constructor(data: ContextViewerSnapshot, initialTab: ContextViewerTab = "context") {
     this.data = data;
+    this.tab = initialTab;
   }
 
   getOverviewWindowStart(): number | undefined {
@@ -60,6 +80,14 @@ export class ContextViewerPanelState {
 
   setItemWindowStart(start: number): void {
     this.itemWindowStart = start;
+  }
+
+  getUsageWindowStart(): number | undefined {
+    return this.usageWindowStart;
+  }
+
+  setUsageWindowStart(start: number): void {
+    this.usageWindowStart = start;
   }
 
   setListViewportRows(rows: number): void {
@@ -91,6 +119,30 @@ export class ContextViewerPanelState {
     this.detailCache = null;
   }
 
+  setTab(next: ContextViewerTab): boolean {
+    if (this.tab === next && (next !== "context" || this.view === "overview")) return false;
+    this.tab = next;
+    this.hoveredTab = null;
+    if (next === "context") this.view = "overview";
+    return true;
+  }
+
+  toggleTab(): boolean {
+    return this.setTab(this.tab === "context" ? "usage" : "context");
+  }
+
+  toggleUsageSourceAt(index: number): boolean {
+    const sources = this.data.sessionUsage?.sources ?? [];
+    const src = sources[index];
+    if (!src) return false;
+    this.usageSourceIndex = index;
+    const hasExpandableDetails = src.details.length > 1 || (src.details.length === 1 && src.details[0]!.label !== src.label);
+    if (!hasExpandableDetails) return false;
+    if (this.expandedSourceIds.has(src.id)) this.expandedSourceIds.delete(src.id);
+    else this.expandedSourceIds.add(src.id);
+    return true;
+  }
+
   private getSortedItems(category: ContextViewerCategory | undefined): readonly ContextViewerItem[] {
     if (!category) return [];
     if (this.sortMode === "order") return category.items;
@@ -102,11 +154,15 @@ export class ContextViewerPanelState {
     const sortedItems = this.getSortedItems(selectedCategory);
     const selectedItem = sortedItems[this.itemIndex];
     return {
+      tab: this.tab,
+      hoveredTab: this.hoveredTab,
       view: this.view,
       sortMode: this.sortMode,
       categoryIndex: this.categoryIndex,
       itemIndex: this.itemIndex,
       detailScroll: this.detailScroll,
+      usageSourceIndex: this.usageSourceIndex,
+      expandedSourceIds: this.expandedSourceIds,
       selectedCategory,
       sortedItems,
       selectedItem,
@@ -137,6 +193,14 @@ export class ContextViewerPanelState {
   scrollByDelta(delta: number): boolean {
     if (delta === 0) return false;
     const step = delta > 0 ? 1 : -1;
+    if (this.tab === "usage") {
+      const total = this.data.sessionUsage?.sources.length ?? 0;
+      if (total === 0) return false;
+      const next = Math.max(0, Math.min(total - 1, this.usageSourceIndex + step));
+      if (next === this.usageSourceIndex) return false;
+      this.usageSourceIndex = next;
+      return true;
+    }
     if (this.view === "detail") {
       const next = Math.max(0, Math.min(this.detailMaxScroll, this.detailScroll + delta));
       if (next === this.detailScroll) return false;
@@ -160,6 +224,12 @@ export class ContextViewerPanelState {
   }
 
   private hoverRowAt(idx: number): boolean {
+    if (this.tab === "usage") {
+      const total = this.data.sessionUsage?.sources.length ?? 0;
+      if (idx === this.usageSourceIndex || idx < 0 || idx >= total) return false;
+      this.usageSourceIndex = idx;
+      return true;
+    }
     if (this.view === "overview") {
       if (idx === this.categoryIndex || idx < 0 || idx >= this.data.categories.length) return false;
       this.categoryIndex = idx;
@@ -171,6 +241,47 @@ export class ContextViewerPanelState {
     return true;
   }
 
+  private handleMouseHover(
+    tabHit: ContextViewerTab | undefined,
+    rowY: number,
+    hitMap: ContextViewerHitMap,
+  ): { readonly result?: TuiMouseResultLike; readonly render?: boolean } {
+    if (tabHit !== undefined) {
+      const changed = this.hoveredTab !== tabHit;
+      this.hoveredTab = tabHit;
+      return { result: { handled: true, render: changed }, render: changed };
+    }
+    const clearedTab = this.hoveredTab !== null;
+    this.hoveredTab = null;
+    const idx = this.tab === "context" && this.view === "detail" ? undefined : hitMap.rowMap.get(rowY);
+    if (idx === undefined) {
+      return clearedTab ? { result: { handled: true, render: true }, render: true } : {};
+    }
+    const moved = this.hoverRowAt(idx);
+    const needsRender = moved || clearedTab;
+    return { result: { handled: true, render: needsRender }, render: needsRender };
+  }
+
+  private handleMouseClick(
+    tabHit: ContextViewerTab | undefined,
+    rowY: number,
+    hitMap: ContextViewerHitMap,
+  ): { readonly result?: TuiMouseResultLike; readonly render?: boolean } {
+    if (tabHit !== undefined) {
+      return { result: { handled: true }, render: this.setTab(tabHit) };
+    }
+    if (this.tab === "context" && this.view === "detail") return {};
+    const idx = hitMap.rowMap.get(rowY);
+    if (idx === undefined) return {};
+    if (this.tab === "usage") {
+      const prevIdx = this.usageSourceIndex;
+      const toggled = this.toggleUsageSourceAt(idx);
+      return { result: { handled: true }, render: toggled || idx !== prevIdx };
+    }
+    const opened = this.view === "overview" ? this.openCategoryAt(idx) : this.openItemAt(idx);
+    return { result: { handled: true, render: opened }, render: opened };
+  }
+
   handleMouse(
     event: TuiMouseEventLike,
     hitMap: ContextViewerHitMap | null,
@@ -178,29 +289,45 @@ export class ContextViewerPanelState {
     if (event.type === "wheel" && event.wheelDelta) {
       return { result: { handled: true }, render: this.scrollByDelta(event.wheelDelta) };
     }
-    if (this.view === "detail" || !hitMap || typeof event.y !== "number") return {};
-    const idx = hitMap.rowMap.get(event.y);
-    if (idx === undefined) return {};
-    if (isPointerHoverOrPress(event)) {
-      const moved = this.hoverRowAt(idx);
-      return moved ? { result: { handled: true, render: true }, render: true } : { result: { handled: true, render: false } };
-    }
-    if (isLeftClick(event)) {
-      const opened = this.view === "overview" ? this.openCategoryAt(idx) : this.openItemAt(idx);
-      return opened ? { result: { handled: true }, render: true } : { result: { handled: true, render: false } };
-    }
+    if (!hitMap || typeof event.y !== "number") return {};
+    const tabHit = hitMap.tabHits ? findMouseHit(hitMap.tabHits, event.x, event.y) : undefined;
+    if (isPointerHoverOrPress(event)) return this.handleMouseHover(tabHit, event.y, hitMap);
+    if (isLeftClick(event)) return this.handleMouseClick(tabHit, event.y, hitMap);
     return {};
   }
 
   handleInput(data: string): ContextViewerAction | null {
     if (matchesKey(data, "ctrl+c") || data === "q") return { kind: "close" };
+    if (this.tab === "usage") return this.handleUsageInput(data);
     if (this.view === "detail") return this.handleDetailInput(data);
     if (this.view === "category") return this.handleCategoryInput(data);
     return this.handleOverviewInput(data);
   }
 
+  private handleUsageInput(data: string): ContextViewerAction | null {
+    if (matchesKey(data, "escape")) return { kind: "close" };
+    if (matchesKey(data, "tab") || matchesKey(data, "shift+tab") || matchesKey(data, "left") || matchesKey(data, "right")) {
+      this.toggleTab();
+      return null;
+    }
+    const sources = this.data.sessionUsage?.sources ?? [];
+    const nav = resolveListNavigationIndex(data, this.usageSourceIndex, sources.length, Math.max(1, this.listViewportRows - 1));
+    if (nav !== undefined) {
+      this.usageSourceIndex = nav;
+      return null;
+    }
+    if (matchesKey(data, "enter") || data === " ") {
+      this.toggleUsageSourceAt(this.usageSourceIndex);
+    }
+    return null;
+  }
+
   private handleOverviewInput(data: string): ContextViewerAction | null {
     if (matchesKey(data, "escape")) return { kind: "close" };
+    if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
+      this.toggleTab();
+      return null;
+    }
     const total = this.data.categories.length;
     const nav = resolveListNavigationIndex(data, this.categoryIndex, total, Math.max(1, this.listViewportRows - 1));
     if (nav !== undefined) {

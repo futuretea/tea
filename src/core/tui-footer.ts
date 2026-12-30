@@ -1,8 +1,19 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { hyperlink } from "@earendil-works/pi-tui";
+import type { FooterDisplayMode } from "./config-schema.js";
 import { type VirtualRouteFooterInfo, formatFooterPinBadge, formatVirtualRouteFooterModel } from "./config/routing/config.js";
 import { sanitizeTerminalInlineText } from "./guard/terminal-sanitize.js";
+import type { FooterHitBox, FooterHoverTarget, FooterRenderEffects } from "./tui/footer/effects.js";
+import {
+  CONTEXT_WARNING_PERCENT,
+  formatCompactContextSegments,
+  formatCompactUsageSegment,
+  formatContextBar,
+  formatLiveRateOnly,
+  formatStatsLeft,
+  formatTokenRate,
+} from "./tui/footer/segments.js";
 import {
   type FooterContextUsage,
   type FooterUsageTotals,
@@ -12,6 +23,7 @@ import {
   accumulateSessionUsageEntries,
   extractSessionUsageTotals,
 } from "./tui/footer-usage.js";
+import { alignRow } from "./tui/row-layout.js";
 import {
   type FooterThemeAdapter,
   type FooterThemeColor,
@@ -20,13 +32,14 @@ import {
   stripAnsi,
   truncateAnsiToWidth,
 } from "./tui/tui-primitives.js";
-import { alignRow } from "./tui/row-layout.js";
-import { formatTurnDuration } from "./tui/turn-telemetry.js";
 
 // Public compatibility facade re-exports for src/index.ts.
 // Internal non-footer modules must import shared TUI primitives from src/core/tui/tui-primitives.ts.
 export {
   type FooterContextUsage,
+  type FooterHitBox,
+  type FooterHoverTarget,
+  type FooterRenderEffects,
   type FooterThemeAdapter,
   type FooterThemeColor,
   type FooterUsageTotals,
@@ -40,7 +53,7 @@ export {
   truncateAnsiToWidth,
 };
 
-export type FooterLayoutMode = "compact" | "detailed";
+export type FooterLayoutMode = FooterDisplayMode;
 
 export interface TeaFooterRenderInput {
   width: number;
@@ -60,6 +73,7 @@ export interface TeaFooterRenderInput {
   extensionStatuses: ReadonlyMap<string, string>;
   layout?: FooterLayoutMode;
   enableHyperlinks?: boolean;
+  effects?: FooterRenderEffects;
 }
 
 const PRIORITY_STATUS_ORDER = new Map<string, number>([["tea-readonly", 0], ["tea-git-allow", 1], ["tea-gate-bypass", 2]]);
@@ -94,108 +108,10 @@ function sanitizeStatusText(text: string, allowSgr = false): string {
   let last = 0;
   for (const match of text.matchAll(SGR_TOKEN_RE)) {
     const idx = match.index ?? 0;
-    out += cleanFooterFragment(text.slice(last, idx));
-    out += match[0];
+    out += cleanFooterFragment(text.slice(last, idx)) + match[0];
     last = idx + match[0].length;
   }
-  out += cleanFooterFragment(text.slice(last));
-  return out.replace(/ +/g, " ").trim();
-}
-
-const CONTEXT_WARNING_PERCENT = 70;
-const CONTEXT_BAR_PARTIALS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"] as const;
-const CONTEXT_BAR_FULL = "█";
-const CONTEXT_BAR_EMPTY = "░";
-
-function formatContextPercent(clamped: number): string {
-  if (clamped > 0 && clamped < 9.95) {
-    return `${clamped.toFixed(1)}%`;
-  }
-  return `${Math.round(clamped).toString().padStart(3, " ")}%`;
-}
-
-function buildFractionalBar(clamped: number, barWidth: number, color: FooterThemeColor, theme: FooterThemeAdapter): string {
-  const totalEighths = barWidth * 8;
-  let filledEighths = Math.min(totalEighths, Math.max(0, Math.round((clamped / 100) * totalEighths)));
-  if (clamped > 0 && filledEighths === 0) filledEighths = 1;
-  const fullCells = Math.floor(filledEighths / 8);
-  const partialIdx = filledEighths % 8;
-  const emptyCells = Math.max(0, barWidth - fullCells - (partialIdx > 0 ? 1 : 0));
-  const filledSegment = `${CONTEXT_BAR_FULL.repeat(fullCells)}${CONTEXT_BAR_PARTIALS[partialIdx] ?? ""}`;
-  return `${filledSegment ? theme.fg(color, filledSegment) : ""}${emptyCells > 0 ? theme.fg("dim", CONTEXT_BAR_EMPTY.repeat(emptyCells)) : ""}`;
-}
-
-function formatContextBar(contextUsage: FooterContextUsage | undefined, theme: FooterThemeAdapter, barWidth: number, compact = false): string {
-  const ctxWindow = contextUsage?.contextWindow ?? 0;
-  const percent = contextUsage?.percent;
-  const tokens = contextUsage?.tokens;
-  const windowLabel = ctxWindow > 0 ? formatCompactTokens(ctxWindow) : "?";
-
-  if (percent === null || percent === undefined || !Number.isFinite(percent)) {
-    const emptyBar = theme.fg("dim", CONTEXT_BAR_EMPTY.repeat(barWidth));
-    return `${theme.fg("dim", "ctx")} ${emptyBar} ${theme.fg("dim", compact ? "  ?" : `  ?/${windowLabel}`)}`;
-  }
-
-  const clamped = Math.max(0, Math.min(100, percent));
-  const color: FooterThemeColor = clamped >= 90 ? "error" : clamped >= CONTEXT_WARNING_PERCENT ? "warning" : "success";
-  const labelColor: FooterThemeColor = clamped >= 90 ? "error" : clamped >= CONTEXT_WARNING_PERCENT ? "warning" : "muted";
-  const bar = buildFractionalBar(clamped, barWidth, color, theme);
-  const pctStr = formatContextPercent(clamped);
-  if (compact) return `${theme.fg("dim", "ctx")} ${bar} ${theme.fg(labelColor, pctStr)}`;
-  const detail =
-    typeof tokens === "number" && ctxWindow > 0
-      ? `${pctStr} (${formatCompactTokens(tokens)}/${windowLabel})`
-      : `${pctStr}/${windowLabel}`;
-
-  return `${theme.fg("dim", "ctx")} ${bar} ${theme.fg(labelColor, detail)}`;
-}
-
-function formatTokenRate(rate: TokenRateSnapshot, theme: FooterThemeAdapter): string {
-  if (rate.tokensPerSec === null || !Number.isFinite(rate.tokensPerSec)) {
-    return rate.active ? theme.fg("accent", "  ... tok/s") : theme.fg("dim", "   -- tok/s");
-  }
-  const numeric = rate.tokensPerSec >= 99.95 ? Math.round(rate.tokensPerSec).toString() : rate.tokensPerSec.toFixed(1);
-  const value = `${rate.estimated ? "~" : ""}${numeric}`.padStart(5, " ");
-  const label = `${value} tok/s`;
-  if (rate.active) {
-    return theme.bold(theme.fg("accent", label));
-  }
-  return theme.fg("muted", label);
-}
-
-function collectStatsParts(usage: FooterUsageTotals, ttftMs: number | null): string[] {
-  const parts: string[] = [];
-  if (usage.input > 0) parts.push(`↑${formatCompactTokens(usage.input)}`);
-  if (usage.output > 0) parts.push(`↓${formatCompactTokens(usage.output)}`);
-  if (usage.cacheRead > 0) parts.push(`R${formatCompactTokens(usage.cacheRead)}`);
-  if (usage.cacheWrite > 0) parts.push(`W${formatCompactTokens(usage.cacheWrite)}`);
-  if ((usage.cacheRead > 0 || usage.cacheWrite > 0) && usage.latestCacheHitRate !== undefined) {
-    parts.push(`CH${Math.round(usage.latestCacheHitRate)}%`);
-  }
-  if (usage.cost > 0) parts.push(`$${usage.cost.toFixed(3)}`);
-  if (ttftMs !== null && Number.isFinite(ttftMs) && ttftMs >= 0) {
-    parts.push(`TTFT ${formatTurnDuration(ttftMs)}`);
-  }
-  return parts;
-}
-
-function formatStatsLeft(
-  usage: FooterUsageTotals,
-  ttftMs: number | null,
-  theme: FooterThemeAdapter,
-  maxWidth: number,
-): string {
-  const parts = collectStatsParts(usage, ttftMs);
-
-  const kept: string[] = [];
-  let used = 0;
-  for (const part of parts) {
-    const nextWidth = used === 0 ? part.length : used + 1 + part.length;
-    if (nextWidth > maxWidth) break;
-    kept.push(part);
-    used = nextWidth;
-  }
-  return kept.length > 0 ? theme.fg("dim", kept.join(" ")) : "";
+  return (out + cleanFooterFragment(text.slice(last))).replace(/ +/g, " ").trim();
 }
 
 function formatModelRight(input: TeaFooterRenderInput, theme: FooterThemeAdapter, modelOnly = false): string {
@@ -209,38 +125,23 @@ function formatModelRight(input: TeaFooterRenderInput, theme: FooterThemeAdapter
 
   if (!input.modelSupportsReasoning) return modelPart;
   const level = sanitizeFooterPlainText(input.thinkingLevel || "") || "off";
-  const levelColor: FooterThemeColor =
-    ["high", "xhigh", "max"].includes(level)
-      ? "warning"
-      : level === "off"
-        ? "dim"
-        : "muted";
+  const levelColor: FooterThemeColor = ["high", "xhigh", "max"].includes(level) ? "warning" : level === "off" ? "dim" : "muted";
   return `${modelPart}${theme.fg("dim", " · ")}${theme.fg(levelColor, level)}`;
 }
 
 function stylePathSegments(rawPath: string, theme: FooterThemeAdapter): string {
   const slashIdx = Math.max(rawPath.lastIndexOf("/"), rawPath.lastIndexOf("\\"));
-  if (slashIdx < 0 || slashIdx === rawPath.length - 1) {
-    return theme.fg("text", rawPath);
-  }
-  const prefix = rawPath.slice(0, slashIdx + 1);
-  const leaf = rawPath.slice(slashIdx + 1);
-  return `${theme.fg("dim", prefix)}${theme.fg("text", leaf)}`;
+  if (slashIdx < 0 || slashIdx === rawPath.length - 1) return theme.fg("text", rawPath);
+  return `${theme.fg("dim", rawPath.slice(0, slashIdx + 1))}${theme.fg("text", rawPath.slice(slashIdx + 1))}`;
 }
 
 function truncatePathPreservingLeaf(rawPath: string, maxWidth: number): string {
   if (measureVisibleWidth(rawPath) <= maxWidth) return rawPath;
   const slashIdx = Math.max(rawPath.lastIndexOf("/"), rawPath.lastIndexOf("\\"));
-  if (slashIdx < 0 || slashIdx === rawPath.length - 1) {
-    return truncateAnsiToWidth(rawPath, maxWidth);
-  }
+  if (slashIdx < 0 || slashIdx === rawPath.length - 1) return truncateAnsiToWidth(rawPath, maxWidth);
   const leaf = rawPath.slice(slashIdx + 1);
-  const homePrefix = rawPath.startsWith(`~${sep}`) ? `~${sep}…${sep}` : `…${sep}`;
-  const candidate = `${homePrefix}${leaf}`;
-  if (measureVisibleWidth(candidate) <= maxWidth) {
-    return candidate;
-  }
-  return truncateAnsiToWidth(leaf, maxWidth);
+  const candidate = `${rawPath.startsWith(`~${sep}`) ? `~${sep}…${sep}` : `…${sep}`}${leaf}`;
+  return measureVisibleWidth(candidate) <= maxWidth ? candidate : truncateAnsiToWidth(leaf, maxWidth);
 }
 
 function maybeHyperlinkCwd(styledCwd: string, cwd: string, enableHyperlinks?: boolean): string {
@@ -261,15 +162,13 @@ function buildRow1Left(input: TeaFooterRenderInput, maxLeftWidth: number, theme:
   const sessionPart = sessionName ? ` ${theme.fg("dim", sessionName)}` : "";
   const cwdRaw = sanitizeFooterPlainText(formatFooterCwd(input.cwd, input.homeDir));
   const fullStyledCwd = maybeHyperlinkCwd(stylePathSegments(cwdRaw, theme), input.cwd, input.enableHyperlinks);
-
   const full = `${fullStyledCwd}${branchPart}${sessionPart}`;
   if (measureVisibleWidth(full) <= maxLeftWidth) return full;
 
   const cwdBudget = maxLeftWidth - measureVisibleWidth(branchPart);
   if (cwdBudget >= 6) {
     const clippedCwd = truncatePathPreservingLeaf(cwdRaw, cwdBudget);
-    const styledClipped = maybeHyperlinkCwd(stylePathSegments(clippedCwd, theme), input.cwd, input.enableHyperlinks);
-    return `${styledClipped}${branchPart}`;
+    return `${maybeHyperlinkCwd(stylePathSegments(clippedCwd, theme), input.cwd, input.enableHyperlinks)}${branchPart}`;
   }
   return truncateAnsiToWidth(`${fullStyledCwd}${branchPart}`, maxLeftWidth);
 }
@@ -287,22 +186,6 @@ function formatPriorityStatuses(extensionStatuses: ReadonlyMap<string, string>, 
     .join("  ");
 }
 
-function formatMinimalContextSegment(contextUsage: FooterContextUsage | undefined, theme: FooterThemeAdapter): string {
-  const percent = contextUsage?.percent;
-  if (percent === null || percent === undefined || !Number.isFinite(percent)) return "";
-  const clamped = Math.max(0, Math.min(100, percent));
-  const pct = formatContextPercent(clamped).trim();
-  if (clamped >= 90) return theme.bold(theme.fg("error", `${pct} ctx`));
-  if (clamped >= CONTEXT_WARNING_PERCENT) return theme.fg("warning", `${pct} ctx`);
-  return `${theme.fg("muted", pct)} ${theme.fg("dim", "ctx")}`;
-}
-
-function formatLiveRateOnly(rate: TokenRateSnapshot, theme: FooterThemeAdapter): string {
-  if (!rate.active || rate.tokensPerSec === null || !Number.isFinite(rate.tokensPerSec)) return "";
-  const numeric = rate.tokensPerSec >= 99.95 ? Math.round(rate.tokensPerSec).toString() : rate.tokensPerSec.toFixed(1);
-  return theme.fg("accent", `${rate.estimated ? "~" : ""}${numeric} tok/s`);
-}
-
 function extractWorkspaceLeaf(cwd: string, homeDir?: string): string {
   const formatted = formatFooterCwd(cwd, homeDir);
   if (formatted === "~" || formatted === "/" || formatted === "\\") return formatted;
@@ -315,13 +198,11 @@ function fitRouteLabel(route: VirtualRouteFooterInfo, budget: number, theme: Foo
   const pin = formatFooterPinBadge(route.pin, theme);
   const label = formatVirtualRouteFooterModel({ ...route, pin: "auto" }, theme);
   const available = budget - measureVisibleWidth(pin);
-  if (available <= 0) return truncateAnsiToWidth(label, budget);
-  return truncateAnsiToWidth(label, available) + pin;
+  return available <= 0 ? truncateAnsiToWidth(label, budget) : truncateAnsiToWidth(label, available) + pin;
 }
 
 function fitModelLabel(input: TeaFooterRenderInput, label: string, budget: number, theme: FooterThemeAdapter): string {
   if (measureVisibleWidth(label) <= budget) return label;
-  // Only the unselected state can shorten to a command; real model IDs are opaque.
   const id = input.modelId;
   if (!input.provider && (id === NO_MODEL_HINTS.login || id === NO_MODEL_HINTS.select)) {
     const command = id.slice(id.indexOf("/"));
@@ -330,24 +211,116 @@ function fitModelLabel(input: TeaFooterRenderInput, label: string, budget: numbe
   return truncateAnsiToWidth(label, budget);
 }
 
-function fitCompactModel(input: TeaFooterRenderInput, budget: number, divider: string, theme: FooterThemeAdapter): string {
-  const model = formatModelRight(input, theme);
-  const context = formatMinimalContextSegment(input.contextUsage, theme);
-  const suffix = context ? divider + context : "";
-  const modelBudget = budget - measureVisibleWidth(suffix);
-  if (measureVisibleWidth(model) <= modelBudget) return model + suffix;
+interface CompactBaseRight {
+  readonly modelText: string;
+  readonly ctxText: string;
+  readonly text: string;
+}
 
-  // Keep a warning intact before spending columns on provider and effort labels.
-  if (context && (input.contextUsage?.percent ?? 0) >= CONTEXT_WARNING_PERCENT) {
-    if (budget < measureVisibleWidth(context)) return "";
-    const shortModel = input.virtualRoute ? model : formatModelRight(input, theme, true);
-    if (modelBudget < Math.min(8, measureVisibleWidth(shortModel))) return context;
-    const fitted = input.virtualRoute
-      ? fitRouteLabel({ ...input.virtualRoute, thinkingLevel: undefined }, modelBudget, theme)
-      : fitModelLabel(input, shortModel, modelBudget, theme);
-    return fitted + suffix;
+interface CompactRightCandidate {
+  readonly text: string;
+  readonly usageText: string;
+  readonly ctxText: string;
+}
+
+function joinParts(parts: readonly string[], divider: string): string {
+  return parts.filter(Boolean).join(divider);
+}
+
+function fitWarningCompactRight(
+  input: TeaFooterRenderInput,
+  model: string,
+  ctx: { readonly full: string; readonly tight: string },
+  budget: number,
+  divider: string,
+  theme: FooterThemeAdapter,
+): CompactBaseRight {
+  const shortModel = input.virtualRoute ? model : formatModelRight(input, theme, true);
+  const minShortW = Math.min(8, measureVisibleWidth(shortModel));
+  for (const ctxVariant of [ctx.full, ctx.tight]) {
+    if (!ctxVariant || budget < measureVisibleWidth(ctxVariant)) continue;
+    const suffix = divider + ctxVariant;
+    const modelBudget = budget - measureVisibleWidth(suffix);
+    if (modelBudget >= minShortW) {
+      const fitted = input.virtualRoute
+        ? fitRouteLabel({ ...input.virtualRoute, thinkingLevel: undefined }, modelBudget, theme)
+        : fitModelLabel(input, shortModel, modelBudget, theme);
+      if (fitted) return { modelText: fitted, ctxText: ctxVariant, text: fitted + suffix };
+    }
   }
-  return input.virtualRoute ? fitRouteLabel(input.virtualRoute, budget, theme) : fitModelLabel(input, model, budget, theme);
+  if (ctx.tight && measureVisibleWidth(ctx.tight) <= budget) {
+    return { modelText: "", ctxText: ctx.tight, text: ctx.tight };
+  }
+  return { modelText: "", ctxText: "", text: "" };
+}
+
+function fitCompactBaseRight(
+  input: TeaFooterRenderInput,
+  budget: number,
+  divider: string,
+  theme: FooterThemeAdapter,
+): CompactBaseRight {
+  const model = formatModelRight(input, theme);
+  const ctx = formatCompactContextSegments(input.contextUsage, theme, input.effects);
+  const variants = ctx.full ? [ctx.full, ctx.tight] : [""];
+
+  for (const ctxVariant of variants) {
+    const suffix = ctxVariant ? divider + ctxVariant : "";
+    if (measureVisibleWidth(model) <= budget - measureVisibleWidth(suffix)) {
+      return { modelText: model, ctxText: ctxVariant, text: model + suffix };
+    }
+  }
+  if (ctx.tight && (input.contextUsage?.percent ?? 0) >= CONTEXT_WARNING_PERCENT) {
+    return fitWarningCompactRight(input, model, ctx, budget, divider, theme);
+  }
+  const fittedModel = input.virtualRoute ? fitRouteLabel(input.virtualRoute, budget, theme) : fitModelLabel(input, model, budget, theme);
+  return { modelText: fittedModel, ctxText: "", text: fittedModel };
+}
+
+function buildCompactRightCandidates(
+  baseRight: CompactBaseRight,
+  rate: string,
+  usage: { readonly full: string; readonly short: string },
+  divider: string,
+): CompactRightCandidate[] {
+  const usageVariants = usage.full
+    ? (usage.short && usage.short !== usage.full ? [usage.full, usage.short] : [usage.full])
+    : [];
+  const candidates: CompactRightCandidate[] = [];
+  if (rate) {
+    for (const u of usageVariants) {
+      candidates.push({ text: joinParts([rate, baseRight.modelText, u, baseRight.ctxText], divider), usageText: u, ctxText: baseRight.ctxText });
+    }
+    candidates.push({ text: joinParts([rate, baseRight.modelText, baseRight.ctxText], divider), usageText: "", ctxText: baseRight.ctxText });
+  }
+  for (const u of usageVariants) {
+    candidates.push({ text: joinParts([baseRight.modelText, u, baseRight.ctxText], divider), usageText: u, ctxText: baseRight.ctxText });
+  }
+  return candidates;
+}
+
+function computeCompactHitBoxes(
+  chosen: CompactRightCandidate,
+  leftW: number,
+  padX: number,
+  innerWidth: number,
+): FooterHitBox[] {
+  const chosenW = measureVisibleWidth(chosen.text);
+  const rightRendered = chosenW > 0 && (leftW === 0 || leftW + 2 + chosenW <= innerWidth || chosenW + 2 < innerWidth);
+  if (!rightRendered) return [];
+
+  const boxes: FooterHitBox[] = [];
+  let cursor = padX + innerWidth;
+  const ctxW = measureVisibleWidth(chosen.ctxText);
+  if (ctxW > 0) {
+    boxes.push({ row: 0, startX: cursor - ctxW, endX: cursor, value: "ctx" });
+    cursor -= ctxW + 3;
+  }
+  const usageW = measureVisibleWidth(chosen.usageText);
+  if (usageW > 0) {
+    boxes.push({ row: 0, startX: cursor - usageW, endX: cursor, value: "usage" });
+  }
+  return boxes;
 }
 
 function renderCompactFooterRow(input: TeaFooterRenderInput, width: number, theme: FooterThemeAdapter): string {
@@ -357,10 +330,9 @@ function renderCompactFooterRow(input: TeaFooterRenderInput, width: number, them
   const status = formatPriorityStatuses(input.extensionStatuses, theme);
   const leaf = sanitizeFooterPlainText(extractWorkspaceLeaf(input.cwd, input.homeDir));
   const reserve = status ? measureVisibleWidth(status) : Math.min(8, measureVisibleWidth(leaf));
-  const right = fitCompactModel(input, innerWidth - reserve - 2, divider, theme);
-  const leftBudget = right ? innerWidth - measureVisibleWidth(right) - 2 : innerWidth;
-  const clippedLeaf = truncateAnsiToWidth(leaf, leftBudget);
-  const workspace = maybeHyperlinkCwd(theme.bold(theme.fg("text", clippedLeaf)), input.cwd, input.enableHyperlinks);
+  const baseRight = fitCompactBaseRight(input, innerWidth - reserve - 2, divider, theme);
+  const leftBudget = baseRight.text ? innerWidth - measureVisibleWidth(baseRight.text) - 2 : innerWidth;
+  const workspace = maybeHyperlinkCwd(theme.bold(theme.fg("text", truncateAnsiToWidth(leaf, leftBudget))), input.cwd, input.enableHyperlinks);
   const branch = sanitizeFooterPlainText(input.gitBranch ?? "");
   const branchPart = branch ? divider + theme.fg("muted", branch) : "";
   const statusPart = status ? divider + status : "";
@@ -368,48 +340,54 @@ function renderCompactFooterRow(input: TeaFooterRenderInput, width: number, them
     .find((part) => part && measureVisibleWidth(part) <= leftBudget)
     ?? truncateAnsiToWidth(status, leftBudget);
 
-  // A transient rate should not make the workspace or branch jump in and out.
-  const rate = formatLiveRateOnly(input.tokenRate, theme);
-  const withRate = rate && right ? rate + divider + right : right;
-  const fits = measureVisibleWidth(left) + 2 + measureVisibleWidth(withRate) <= innerWidth;
-  const aligned = alignRow(left, fits ? withRate : right, innerWidth);
+  const leftW = measureVisibleWidth(left);
+  const candidates = buildCompactRightCandidates(
+    baseRight,
+    formatLiveRateOnly(input.tokenRate, theme),
+    formatCompactUsageSegment(input.usageTotals, input.tokenRate.active, theme, input.effects),
+    divider,
+  );
+  const chosen =
+    candidates.find((c) => c.text && leftW + 2 + measureVisibleWidth(c.text) <= innerWidth)
+    ?? { text: baseRight.text, usageText: "", ctxText: baseRight.ctxText };
+
+  input.effects?.onHitBoxes?.(computeCompactHitBoxes(chosen, leftW, padX, innerWidth));
+  const aligned = alignRow(left, chosen.text, innerWidth);
   return padX > 0 ? ` ${aligned} ` : aligned;
 }
 
 export function renderTeaFooterLines(input: TeaFooterRenderInput, theme: FooterThemeAdapter): string[] {
   const width = Math.max(1, Math.floor(input.width));
-  if (input.layout !== "detailed") {
-    return [renderCompactFooterRow(input, width, theme)];
-  }
-  const sepPipe = theme.fg("dim", "  ");
+  if (input.layout !== "detailed") return [renderCompactFooterRow(input, width, theme)];
 
-  // Row 1: workspace (dimmed prefix, crisp leaf) + git branch (left) | model + thinking level (right)
-  // Note: Pi's editor already renders its own bottom border directly above the footer, so no extra divider line is added here.
+  const sepPipe = theme.fg("dim", "  ");
   const row1Right = formatModelRight(input, theme);
   const row1LeftBudget = width - measureVisibleWidth(row1Right) - 2;
-  const row1Left = row1LeftBudget > 0 ? buildRow1Left(input, row1LeftBudget, theme) : "";
-  const row1 = alignRow(row1Left, row1Right, width);
+  const row1 = alignRow(row1LeftBudget > 0 ? buildRow1Left(input, row1LeftBudget, theme) : "", row1Right, width);
 
-  // Row 2: cumulative tokens (left) | tabular live tok/s + context window bar (right)
   const barWidth = width >= 96 ? 8 : width >= 68 ? 6 : 4;
   const speedPart = formatTokenRate(input.tokenRate, theme);
-  let ctxPart = formatContextBar(input.contextUsage, theme, barWidth);
+  let ctxPart = formatContextBar(input.contextUsage, theme, barWidth, false, input.effects);
   const speedWidth = measureVisibleWidth(speedPart) + 2;
   if (speedWidth + measureVisibleWidth(ctxPart) > width) {
-    ctxPart = formatContextBar(input.contextUsage, theme, barWidth, true);
+    ctxPart = formatContextBar(input.contextUsage, theme, barWidth, true, input.effects);
   }
   const row2Right = speedWidth + measureVisibleWidth(ctxPart) <= width ? `${speedPart}${sepPipe}${ctxPart}` : ctxPart;
   const row2LeftBudget = Math.max(0, width - measureVisibleWidth(row2Right) - 2);
-  const row2Left = formatStatsLeft(input.usageTotals, input.tokenRate.ttftMs, theme, row2LeftBudget);
+  const row2Left = formatStatsLeft(input.usageTotals, input.tokenRate.ttftMs, theme, row2LeftBudget, input.effects);
   const row2 = alignRow(row2Left, row2Right, width);
 
-  const lines = [row1, row2];
-
-  // Optional Row 3: extension statuses ([READONLY], [GIT-ALLOW once], [GATE-BYPASS ...], plan-mode, etc.)
-  const statusText = formatPriorityStatuses(input.extensionStatuses, theme);
-  if (statusText) {
-    lines.push(truncateAnsiToWidth(statusText, width));
+  const hitBoxes: FooterHitBox[] = [];
+  const leftW = measureVisibleWidth(row2Left);
+  if (leftW > 0) hitBoxes.push({ row: 1, startX: 0, endX: leftW, value: "usage" });
+  const ctxW = measureVisibleWidth(ctxPart);
+  if (ctxW > 0 && measureVisibleWidth(row2Right) <= width) {
+    hitBoxes.push({ row: 1, startX: Math.max(0, width - ctxW), endX: width, value: "ctx" });
   }
+  input.effects?.onHitBoxes?.(hitBoxes);
 
+  const lines = [row1, row2];
+  const statusText = formatPriorityStatuses(input.extensionStatuses, theme);
+  if (statusText) lines.push(truncateAnsiToWidth(statusText, width));
   return lines;
 }

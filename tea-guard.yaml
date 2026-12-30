@@ -347,6 +347,7 @@ graph:
         - "ToolDisplayMode"
         - "ThinkingDisplayMode"
         - "NarrationDisplayMode"
+        - "FooterDisplayMode"
         - "DisplayConfig"
         - "ModelGroupConfig"
         - "ModelsConfig"

@@ -9,6 +9,7 @@ import {
   type ContextViewerAction,
   type ContextViewerHitMap,
   ContextViewerPanelState,
+  type ContextViewerTab,
 } from "../../../core/tui/context/panel-state.js";
 import type { ContextViewerSnapshot } from "../../../core/tui/context/snapshot.js";
 import type { FooterThemeAdapter } from "../../../core/tui/tui-primitives.js";
@@ -20,7 +21,8 @@ export interface ContextViewerPanelTui {
 }
 
 export class TeaContextViewerPanel {
-  focused = false;
+  private _focused = false;
+  private hasBeenFocused = false;
   readonly capturesViewportInput = true;
   readonly state: ContextViewerPanelState;
   private readonly tui: ContextViewerPanelTui;
@@ -29,16 +31,41 @@ export class TeaContextViewerPanel {
   private closed = false;
   private lastHitMap: ContextViewerHitMap | null = null;
 
+  get focused(): boolean {
+    return this._focused;
+  }
+
+  set focused(value: boolean) {
+    this._focused = value;
+    if (value) this.hasBeenFocused = true;
+  }
+
+  get isBuried(): boolean {
+    return this.hasBeenFocused && !this._focused;
+  }
+
   constructor(params: {
     snapshot: ContextViewerSnapshot;
+    initialTab?: ContextViewerTab;
     tui: ContextViewerPanelTui;
     theme: FooterThemeAdapter;
     onDone: (action: ContextViewerAction) => void;
   }) {
-    this.state = new ContextViewerPanelState(params.snapshot);
+    this.state = new ContextViewerPanelState(params.snapshot, params.initialTab);
     this.tui = params.tui;
     this.theme = params.theme;
     this.onDone = params.onDone;
+  }
+
+  get activeTab(): ContextViewerTab {
+    return this.state.snapshot.tab;
+  }
+
+  switchTab(tab: ContextViewerTab): void {
+    if (this.closed) return;
+    if (this.state.setTab(tab)) {
+      this.tui.requestRender();
+    }
   }
 
   handleInput(data: string): void {
@@ -84,12 +111,14 @@ export class TeaContextViewerPanel {
 export async function openContextViewerPanel(params: {
   ctx: ExtensionContext;
   snapshot: ContextViewerSnapshot;
+  initialTab?: ContextViewerTab;
   signal?: AbortSignal;
   getEpoch: () => number;
+  setActivePanel?: (panel: TeaContextViewerPanel | null) => void;
   setActiveCloser: (close: (() => void) | null) => void;
   clearActiveCloser?: (close: () => void) => void;
 }): Promise<void> {
-  const { ctx, snapshot, signal, getEpoch, setActiveCloser, clearActiveCloser } = params;
+  const { ctx, snapshot, initialTab, signal, getEpoch, setActivePanel, setActiveCloser, clearActiveCloser } = params;
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") return;
   if (signal?.aborted) return;
 
@@ -103,12 +132,14 @@ export async function openContextViewerPanel(params: {
     await ctx.ui.custom<ContextViewerAction>((tui, theme, _kb, done) => {
       const panel = new TeaContextViewerPanel({
         snapshot,
+        initialTab,
         tui: tui as ContextViewerPanelTui,
         theme: theme as FooterThemeAdapter,
         onDone: (res) => done(res),
       });
       panelRef = panel;
       ownCloser = () => panel.forceClose();
+      setActivePanel?.(panel);
       setActiveCloser(ownCloser);
       if (signal?.aborted || getEpoch() !== startEpoch) {
         panel.forceClose();
@@ -117,6 +148,7 @@ export async function openContextViewerPanel(params: {
     });
   } finally {
     signal?.removeEventListener("abort", onAbort);
+    setActivePanel?.(null);
     if (ownCloser && clearActiveCloser) clearActiveCloser(ownCloser);
     else if (ownCloser) setActiveCloser(null);
     panelRef = null;

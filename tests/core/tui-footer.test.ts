@@ -179,7 +179,7 @@ describe("tui-footer core", () => {
     expect(idleLines).toHaveLength(1);
     const plainIdle = stripAnsi(idleLines[0]!);
     expect(plainIdle.startsWith(" tea │ main")).toBe(true);
-    expect(plainIdle.endsWith("claude-sonnet-4-5 · high │ 42% ctx ")).toBe(true);
+    expect(plainIdle.endsWith("claude-sonnet-4-5 · high │ ◈ 78% · 61k │ █▊░░ 42% ")).toBe(true);
     expect(plainIdle).not.toContain("tok/s");
     expect(plainIdle).not.toContain("$0.042");
     expect(measureVisibleWidth(idleLines[0]!)).toBe(96);
@@ -221,13 +221,13 @@ describe("tui-footer core", () => {
       const plain = stripAnsi(line!);
       expect(visibleWidth(line!)).toBeLessThanOrEqual(width);
       expect(plain).toContain("[READONLY]");
-      expect(plain).toMatch(/93% ctx $/);
+      expect(plain).toMatch(/93% $/);
       if (width >= 40) expect(plain).toContain("claude-");
       if (width >= 80) expect(plain).toContain("tea │ main │ [READONLY]");
       if (width === 96) expect(plain).toContain("72.9 tok/s");
     }
     const [short] = renderTeaFooterLines({ ...input, width: 30, provider: "openai", modelId: "gpt-5" }, COLOR_THEME);
-    expect(stripAnsi(short!)).toMatch(/\[READONLY\] +gpt-5 │ 93% ctx $/);
+    expect(stripAnsi(short!)).toMatch(/\[READONLY\] +gpt-5 │ [█▏▎▍▌▋▊▉░ ]*93% $/);
   });
 
   it("renders color-coded context bar, live tok/s, model/thinking, and extension statuses without ever exceeding width", () => {
@@ -624,8 +624,9 @@ describe("tui-footer virtual route rendering", () => {
       const [line] = renderTeaFooterLines(input, COLOR_THEME);
       const plain = stripAnsi(line!);
       expect(visibleWidth(line!)).toBeLessThanOrEqual(width);
-      expect(plain).toContain(pin === "primary" ? "[pin:pri] │ 93% ctx" : "[pin:eco] │ 93% ctx");
-      expect(plain).toContain(width >= 52 ? "auto → claude-sonnet-4-6" : "auto → claud…");
+      expect(plain).toContain(pin === "primary" ? "[pin:pri]" : "[pin:eco]");
+      expect(plain).toMatch(/│ [█▏▎▍▌▋▊▉░ ]*93% $/);
+      expect(plain).toContain(width >= 52 ? "auto → claude-sonnet-4-6" : "auto → clau");
       if (width === 80) expect(plain).toContain(" · high");
     }
   });

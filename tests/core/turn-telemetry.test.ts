@@ -160,8 +160,8 @@ describe("turn-telemetry core", () => {
     const widePlain1 = stripAnsi(wide[1]!);
     expect(widePlain0).toBe(" ╌ 17:42:20 · 17.9s · TTFT 1.2s · 6 steps · 5 tools");
     expect(widePlain0.indexOf("17:42:20")).toBe(3);
-    expect(widePlain1).toBe("   in 1.2k · out 840 (think 320) · cache R 18k / W 2.1k (85%) · 48.2 tok/s · $0.024");
-    expect(widePlain1.indexOf("in 1.2k")).toBe(3);
+    expect(widePlain1).toBe("   in 22k · out 840 (think 320) · cache R 18k / W 2.1k (85%) · 48.2 tok/s · $0.024");
+    expect(widePlain1.indexOf("in 22k")).toBe(3);
     expect(measureVisibleWidth(wide[0]!)).toBeLessThanOrEqual(100);
     expect(measureVisibleWidth(wide[1]!)).toBeLessThanOrEqual(100);
 
@@ -262,5 +262,46 @@ describe("turn-telemetry core", () => {
     expect(wrappedBig.length).toBeGreaterThan(200);
     expect(wrappedBig.every((line) => line.length <= 80)).toBe(true);
     expect(wrappedBig.join(" ")).toBe(bigAscii);
+  });
+
+  it("includes concise token/cache summary and prefixDrift warning in minimal mode without misreporting non-caching providers", () => {
+    const cachedTurn: TeaTurnTimingData = {
+      durationMs: 4200,
+      steps: 3,
+      toolCalls: 2,
+      outcome: "completed",
+      usage: { input: 2_000, output: 1_000, cacheRead: 45_000, cacheWrite: 0, cost: 0.03 },
+    };
+    const [cachedLine] = formatTurnTimingLines(cachedTurn, 100, ANSI_THEME, { minimal: true });
+    const plainCached = stripAnsi(cachedLine!);
+    expect(plainCached).toContain("4.2s · 3 steps · 2 tools · 48k tok · 96% cached");
+    expect(measureVisibleWidth(cachedLine!)).toBeLessThanOrEqual(100);
+
+    const coldDriftTurn: TeaTurnTimingData = {
+      durationMs: 3100,
+      steps: 1,
+      toolCalls: 0,
+      outcome: "completed",
+      prefixDrift: "tools",
+      usage: { input: 500, output: 300, cacheRead: 0, cacheWrite: 15_000 },
+    };
+    const [coldLine] = formatTurnTimingLines(coldDriftTurn, 100, ANSI_THEME, { minimal: true });
+    const plainCold = stripAnsi(coldLine!);
+    expect(plainCold).toContain("16k tok");
+    expect(plainCold).toContain("cold");
+    expect(plainCold).toContain("prefix changed (tools)");
+
+    const noCacheTurn: TeaTurnTimingData = {
+      durationMs: 1800,
+      steps: 1,
+      toolCalls: 0,
+      outcome: "completed",
+      usage: { input: 4_000, output: 500, cacheRead: 0, cacheWrite: 0 },
+    };
+    const [noCacheLine] = formatTurnTimingLines(noCacheTurn, 80, ANSI_THEME, { minimal: true });
+    const plainNoCache = stripAnsi(noCacheLine!);
+    expect(plainNoCache).toContain("4.5k tok");
+    expect(plainNoCache).not.toContain("cached");
+    expect(plainNoCache).not.toContain("0%");
   });
 });

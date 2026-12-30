@@ -107,9 +107,11 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       expect(rendered.rows.length).toBe(lines.length);
       const joined = rendered.rows.join("\n");
       expect(joined).toContain("feat/batch3-xterm");
-      expect(joined).toContain("↑2.0k");
-      expect(joined).toContain("↓400");
-      if (cols === 120) expect(joined).toContain("$0.020");
+      expect(joined).toContain("in 3.2k (37% cached)");
+      if (cols === 120) {
+        expect(joined).toContain("out 400");
+        expect(joined).toContain("$0.020");
+      }
       expect(joined).toContain("[READONLY]");
     }
   });
@@ -760,10 +762,10 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       expect(rendered.rows[1]?.indexOf("Fix Linux libc")).toBe(3);
       expect(rendered.rows[1]).not.toContain("You");
       expect(rendered.rows[2]?.indexOf("17:42:20")).toBe(3);
-      expect(rendered.rows[3]?.indexOf("in 1.2k")).toBe(3);
+      expect(rendered.rows[3]?.indexOf("in 22k")).toBe(3);
       expect(joined).toContain("17.9s");
       expect(joined).toContain("TTFT 1.2s");
-      expect(joined).toContain("in 1.2k");
+      expect(joined).toContain("in 22k");
       expect(joined).toContain("85%");
       if (cols === 120) {
         expect(joined).toContain("out 840 (think 320)");

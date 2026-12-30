@@ -274,6 +274,9 @@ function formatOutcomeLead(
 
 function formatCacheFullSegment(usage: TurnUsageBreakdown, theme: TurnTelemetryTheme): string | undefined {
   if (usage.cacheRead <= 0 && usage.cacheWrite <= 0) return undefined;
+  if (usage.cacheRead <= 0 && usage.cacheWrite > 0) {
+    return `${theme.fg("dim", "cache W ")}${theme.fg("muted", formatCompactTokens(usage.cacheWrite))}${theme.fg("dim", " (cold)")}`;
+  }
   const rate = computeTurnCacheHitRate(usage);
   const pct = rate !== undefined ? ` (${Math.round(rate)}%)` : "";
   const parts: string[] = [];
@@ -284,9 +287,16 @@ function formatCacheFullSegment(usage: TurnUsageBreakdown, theme: TurnTelemetryT
 
 function formatCacheShortSegment(usage: TurnUsageBreakdown, theme: TurnTelemetryTheme): string | undefined {
   if (usage.cacheRead <= 0 && usage.cacheWrite <= 0) return undefined;
+  if (usage.cacheRead <= 0 && usage.cacheWrite > 0) {
+    return theme.fg("dim", "cache cold");
+  }
   const rate = computeTurnCacheHitRate(usage);
   if (rate === undefined) return undefined;
   return `${theme.fg("dim", "cache ")}${theme.fg("muted", `${Math.round(rate)}%`)}`;
+}
+
+function totalPromptTokens(usage: TurnUsageBreakdown): number {
+  return usage.input + usage.cacheRead + usage.cacheWrite;
 }
 
 function buildDetailLine(data: TeaTurnTimingData, width: number, theme: TurnTelemetryTheme, padX = 1): string | undefined {
@@ -307,7 +317,7 @@ function buildDetailLine(data: TeaTurnTimingData, width: number, theme: TurnTele
     return joinFittedSegments(indent, bare, sep, maxWidth);
   }
 
-  const inSeg = `${theme.fg("dim", "in ")}${theme.fg("muted", formatCompactTokens(usage.input))}`;
+  const inSeg = `${theme.fg("dim", "in ")}${theme.fg("muted", formatCompactTokens(totalPromptTokens(usage)))}`;
   const outBase = `${theme.fg("dim", "out ")}${theme.fg("muted", formatCompactTokens(usage.output))}`;
   const outWithThink =
     usage.reasoning !== undefined && usage.reasoning > 0
@@ -342,7 +352,7 @@ function buildCompactSingleLine(data: TeaTurnTimingData, width: number, theme: T
     segments.push(`${theme.fg("dim", "TTFT ")}${theme.fg("muted", formatTurnDuration(data.ttftMs))}`);
   }
   if (data.usage) {
-    segments.push(`${theme.fg("dim", "in ")}${theme.fg("muted", formatCompactTokens(data.usage.input))}`);
+    segments.push(`${theme.fg("dim", "in ")}${theme.fg("muted", formatCompactTokens(totalPromptTokens(data.usage)))}`);
     segments.push(`${theme.fg("dim", "out ")}${theme.fg("muted", formatCompactTokens(data.usage.output))}`);
     const cacheShort = formatCacheShortSegment(data.usage, theme);
     if (cacheShort) segments.push(cacheShort);
@@ -370,6 +380,24 @@ function buildMinimalSingleLine(data: TeaTurnTimingData, width: number, theme: T
   const segments: string[] = [];
   if (data.steps > 1) segments.push(theme.fg("dim", `${data.steps} steps`));
   if (data.toolCalls > 0) segments.push(theme.fg("dim", `${data.toolCalls} ${data.toolCalls === 1 ? "tool" : "tools"}`));
+  if (data.usage) {
+    const prompt = totalPromptTokens(data.usage);
+    const totalTok = prompt + data.usage.output;
+    if (totalTok > 0) {
+      segments.push(theme.fg("dim", `${formatCompactTokens(totalTok)} tok`));
+    }
+    if (data.usage.cacheRead > 0 || data.usage.cacheWrite > 0) {
+      if (data.usage.cacheRead <= 0) {
+        segments.push(theme.fg("dim", "cold"));
+      } else {
+        const pct = Math.round((data.usage.cacheRead / Math.max(1, prompt)) * 100);
+        segments.push(theme.fg(data.prefixDrift ? "warning" : "muted", `${pct}% cached`));
+      }
+    }
+  }
+  if (data.prefixDrift) {
+    segments.push(theme.fg("warning", `prefix changed (${data.prefixDrift})`));
+  }
   return joinFittedSegments(lead, segments, sep, safeWidth);
 }
 

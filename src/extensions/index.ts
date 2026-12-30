@@ -103,7 +103,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerFmExtension(pi, env);
   registerPomoExtension(pi, env);
   registerVoiceExtension(pi, env, { getComposer: promptEditor.getComposer });
-  registerWorkingStatusExtension(pi);
+  registerWorkingStatusExtension(pi, undefined, env);
 }
 
 export default function teaBuiltinExtension(pi: ExtensionAPI): void {

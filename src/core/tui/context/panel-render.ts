@@ -17,18 +17,17 @@ import {
 import type {
   ContextViewerHitMap,
   ContextViewerPanelState,
+  ContextViewerRenderOptions,
 } from "./panel-state.js";
 import type { ContextViewerCategory, ContextViewerItem, ContextViewerSnapshot } from "./snapshot.js";
+import { renderContextTabDivider, renderUsageTabView } from "./usage-render.js";
+
+export type { ContextViewerRenderOptions };
 
 const DEFAULT_LIST_ROWS = 10;
 const DEFAULT_DETAIL_ROWS = 14;
 const BAR_CHARS = ["█", "▓", "▒", "░"] as const;
 const BAR_COLORS = ["accent", "success", "warning", "muted"] as const;
-
-export interface ContextViewerRenderOptions {
-  readonly terminalRows?: number;
-  readonly onHitMap?: (map: ContextViewerHitMap) => void;
-}
 
 function clamp(line: string, width: number): string {
   return measureVisibleWidth(line) <= width ? line : truncateAnsiToWidth(line, width, "");
@@ -59,6 +58,40 @@ function renderUsageBar(snapshot: ContextViewerSnapshot, percent: number, barWid
   return `[${bar}]`;
 }
 
+const SHORT_CATEGORY_LABELS: Readonly<Record<string, string>> = {
+  system_prompt: "System",
+  instruction_files: "Rules",
+  skills: "Skills",
+  tools: "Tools",
+  messages: "Msgs",
+  thinking: "Think",
+  tool_io: "Tool I/O",
+  summaries: "Summary",
+};
+
+function renderBarLegend(snapshot: ContextViewerSnapshot, width: number, theme: FooterThemeAdapter): string {
+  const nonEmpty = snapshot.categories.filter((c) => c.estimatedTokens > 0);
+  if (nonEmpty.length === 0) return "";
+  const totalEst = Math.max(1, snapshot.estimatedTotalTokens);
+  const maxWidth = Math.max(1, width - 2);
+  const parts: string[] = [];
+  let usedW = 0;
+
+  for (let i = 0; i < nonEmpty.length && parts.length < 4; i += 1) {
+    const cat = nonEmpty[i]!;
+    const pct = Math.round((cat.estimatedTokens / totalEst) * 100);
+    const shortName = SHORT_CATEGORY_LABELS[cat.id] ?? cat.label;
+    const glyph = theme.fg(BAR_COLORS[i % BAR_COLORS.length]!, BAR_CHARS[i % BAR_CHARS.length]!);
+    const seg = `${glyph} ${theme.fg("dim", `${shortName} ${pct}%`)}`;
+    const segW = measureVisibleWidth(seg);
+    const nextW = usedW === 0 ? segW : usedW + 2 + segW;
+    if (nextW > maxWidth) break;
+    parts.push(seg);
+    usedW = nextW;
+  }
+  return parts.length > 0 ? `  ${parts.join("  ")}` : "";
+}
+
 function renderOverviewHeader(snapshot: ContextViewerSnapshot, width: number, theme: FooterThemeAdapter): string[] {
   const { usage, activeToolCount, inactiveToolCount } = snapshot;
   const estimated = usage?.tokens == null;
@@ -70,10 +103,14 @@ function renderOverviewHeader(snapshot: ContextViewerSnapshot, width: number, th
     const percent = usage.percent ?? (used / usage.contextWindow) * 100;
     const remaining = Math.max(0, usage.contextWindow - used);
     const label = `${usedLabel} / ${formatCompactTokens(usage.contextWindow)} tok (${percent.toFixed(1)}%${estimated ? " est" : ""})`;
-    const right = theme.fg("accent", `${prefix}${formatCompactTokens(remaining)} remaining`);
+    const remColor = percent >= 90 ? "error" : percent >= 70 ? "warning" : "accent";
+    const compactTip = percent >= 70 && width >= 72 ? " · /compact" : "";
+    const right = theme.fg(remColor, `${prefix}${formatCompactTokens(remaining)} remaining${compactTip}`);
     lines.push(alignRowWithDroppableHint(`  ${theme.bold(theme.fg("text", label))}`, right, width));
-    const bar = renderUsageBar(snapshot, percent, Math.min(44, width - 8), theme);
+    const bar = renderUsageBar(snapshot, percent, Math.min(48, width - 8), theme);
     if (bar) lines.push(`  ${bar}`);
+    const legend = renderBarLegend(snapshot, width, theme);
+    if (legend) lines.push(legend);
   } else {
     const label = `${usedLabel} tok${estimated ? " (est)" : ""}`;
     lines.push(clamp(`  ${theme.bold(theme.fg("text", label))}${theme.fg("muted", " · Capacity unknown")}`, width));
@@ -134,7 +171,8 @@ function renderOverviewView(
   const win = computeBoundedListWindow(categories.length, snap.categoryIndex, maxListRows, state.getOverviewWindowStart());
   state.setOverviewWindowStart(win.start);
 
-  const lines = [renderPanelDivider("Context Breakdown", width, theme), headerLines[0]!];
+  const tabBar = renderContextTabDivider("context", snap.hoveredTab, width, theme);
+  const lines = [tabBar.line, headerLines[0]!];
   if (!compact) lines.push(...headerLines.slice(1), "");
   const rowMap = new Map<number, number>();
   const reportedTokens = snap.data.usage?.tokens ?? null;
@@ -144,7 +182,7 @@ function renderOverviewView(
     lines.push(renderOverviewRow(categories[i]!, i === snap.categoryIndex, snap.data.estimatedTotalTokens, reportedTokens, width, theme));
   }
   if (maxListRows >= 3 && win.end < categories.length) lines.push(clamp(`  ${theme.fg("dim", `… ${categories.length - win.end} below`)}`, width));
-  options?.onHitMap?.({ rowMap });
+  options?.onHitMap?.({ rowMap, tabHits: tabBar.tabHits });
 
   const legend =
     reportedTokens !== null
@@ -154,6 +192,7 @@ function renderOverviewView(
 
   const canOpen = (snap.selectedCategory?.items.length ?? 0) > 0;
   const hints: ActionHintItem[] = [
+    { key: "Tab", label: "usage", priority: "secondary" },
     { key: "↑↓", label: "move", priority: "optional" },
     ...(canOpen ? [{ key: "Enter", label: "inspect", priority: "primary" as const }] : []),
     { key: "Esc", label: "close", priority: "primary" },
@@ -291,6 +330,9 @@ export function renderContextViewerPanel(
 ): string[] {
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth === 0) return [];
+  if (state.snapshot.tab === "usage") {
+    return renderUsageTabView(state, safeWidth, theme, options);
+  }
   const view = state.snapshot.view;
   if (view === "detail") return renderDetailView(state, safeWidth, theme, options);
   if (view === "category") return renderCategoryView(state, safeWidth, theme, options);

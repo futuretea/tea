@@ -9,8 +9,9 @@ import {
   makeContextViewerItem,
   safeJsonStringify,
 } from "./snapshot-messages.js";
+import { type SessionUsageAnalytics, analyzeSessionUsage } from "./usage-analytics.js";
 
-export type { ContextViewerItem };
+export type { ContextViewerItem, SessionUsageAnalytics };
 
 export type ContextCategoryId =
   | "system_prompt"
@@ -42,6 +43,7 @@ export interface ContextViewerSnapshot {
   readonly activeToolCount: number;
   readonly inactiveToolCount: number;
   readonly categories: readonly ContextViewerCategory[];
+  readonly sessionUsage?: SessionUsageAnalytics;
 }
 
 export interface ContextSnapshotInput {
@@ -52,6 +54,8 @@ export interface ContextSnapshotInput {
   readonly activeToolNames?: readonly string[];
   readonly allTools?: readonly ToolInfo[];
   readonly sessionMessages?: readonly unknown[];
+  readonly sessionEntries?: ReadonlyArray<unknown>;
+  readonly sessionUsage?: SessionUsageAnalytics;
 }
 
 const PROJECT_INSTR_RE = /<project_instructions\s+path="([^"]*)">\n?([\s\S]*?)\n?<\/project_instructions>/g;
@@ -284,6 +288,7 @@ export function buildContextViewerSnapshot(input: ContextSnapshotInput): Context
 
   const estimatedTotalTokens = categories.reduce((acc, cat) => acc + cat.estimatedTokens, 0);
   const modelLabel = sanitizeTerminalInlineText(input.modelLabel ?? "") || "(no model)";
+  const sessionUsage = input.sessionUsage ?? (input.sessionEntries ? analyzeSessionUsage(input.sessionEntries) : undefined);
   return {
     modelLabel,
     ...(input.usage ? { usage: input.usage } : {}),
@@ -291,6 +296,7 @@ export function buildContextViewerSnapshot(input: ContextSnapshotInput): Context
     activeToolCount: tools.activeCount,
     inactiveToolCount: tools.inactiveCount,
     categories,
+    ...(sessionUsage ? { sessionUsage } : {}),
   };
 }
 
@@ -308,10 +314,22 @@ export function formatContextSnapshotPlainText(snapshot: ContextViewerSnapshot):
     snapshot.inactiveToolCount > 0
       ? `Active tools: ${snapshot.activeToolCount} (${snapshot.inactiveToolCount} inactive/deferred)`
       : `Active tools: ${snapshot.activeToolCount}`;
-  return [
+  const lines = [
     `[context] ${snapshot.modelLabel} · ${usageLine}`,
     toolNote,
     ...rows,
-    "Note: category & item tokens are local CJK-aware estimates.",
-  ].join("\n");
+  ];
+  const su = snapshot.sessionUsage;
+  if (su && su.totals.totalTokens > 0) {
+    const hitPart =
+      su.cumulativeCacheHitRate !== undefined
+        ? ` · cache ${su.cumulativeCacheHitRate.toFixed(1)}%${su.steadyCacheHitRate !== undefined ? ` (steady ${su.steadyCacheHitRate.toFixed(1)}%)` : ""}`
+        : "";
+    const costPart = su.totals.cost > 0 ? ` · $${su.totals.cost.toFixed(3)}` : "";
+    lines.push(
+      `Session usage: ${su.totals.totalTokens.toLocaleString("en-US")} tok (prompt ${su.totals.promptTokens.toLocaleString("en-US")}, out ${su.totals.output.toLocaleString("en-US")}${hitPart}${costPart})`,
+    );
+  }
+  lines.push("Note: category & item tokens are local CJK-aware estimates.");
+  return lines.join("\n");
 }

@@ -2,6 +2,7 @@ import type {
   DisplayConfig,
   EffectsDisplayMode,
   EffectsPreset,
+  FooterDisplayMode,
   NarrationDisplayMode,
   ThinkingDisplayMode,
   ToolDisplayMode,
@@ -12,6 +13,8 @@ export type DisplayConfigTarget = "shared" | "local";
 
 export const TUI_EFFECTS_CHANGED_EVENT = "tea:effects-changed";
 export const TUI_POWER_BURST_EVENT = "tea:power-burst";
+export const TUI_OPEN_CONTEXT_PANEL_EVENT = "tea:open-context-panel";
+export type ContextPanelTab = "context" | "usage";
 export type PowerBurstKind =
   | "todo_item"
   | "todo_complete"
@@ -36,6 +39,7 @@ export interface DisplayConfigUpdate {
   readonly tools?: ToolDisplayMode;
   readonly thinking?: ThinkingDisplayMode;
   readonly narration?: NarrationDisplayMode;
+  readonly footer?: FooterDisplayMode;
   readonly maxToolLines?: number;
   readonly effects?: boolean | EffectsDisplayMode;
   readonly effectsPreset?: EffectsPreset;
@@ -82,6 +86,12 @@ export function normalizeThinkingDisplayMode(raw: unknown): ThinkingDisplayMode 
 
 export function normalizeNarrationDisplayMode(raw: unknown): NarrationDisplayMode | undefined {
   if (raw === "auto" || raw === "openai" || raw === "off") return raw;
+  return undefined;
+}
+
+export function normalizeFooterDisplayMode(raw: unknown): FooterDisplayMode | undefined {
+  if (raw === "compact" || raw === "default") return "compact";
+  if (raw === "detailed") return "detailed";
   return undefined;
 }
 
@@ -169,12 +179,14 @@ export function mergeDisplayConfig(target: DisplayConfig, raw: unknown): MergeDi
   const tools = normalizeToolDisplayMode(raw.tools);
   const thinking = normalizeThinkingDisplayMode(raw.thinking);
   const narration = normalizeNarrationDisplayMode(raw.narration);
+  const footer = normalizeFooterDisplayMode(raw.footer);
   const maxToolLines = normalizeMaxToolLines(raw.maxToolLines);
   const effects = normalizeEffectsConfigValue(raw.effects);
   const effectsPreset = normalizeEffectsPreset(raw.effectsPreset);
   if (tools) target.tools = tools;
   if (thinking) target.thinking = thinking;
   if (narration) target.narration = narration;
+  if (footer) target.footer = footer;
   if (maxToolLines !== undefined) target.maxToolLines = maxToolLines;
   if (effects !== undefined) target.effects = effects;
   if (effectsPreset !== undefined) target.effectsPreset = effectsPreset;
@@ -186,6 +198,7 @@ function applyDisplayPatch(root: Record<string, unknown>, update: DisplayConfigU
   if (update.tools) existing.tools = update.tools;
   if (update.thinking) existing.thinking = update.thinking;
   if (update.narration) existing.narration = update.narration;
+  if (update.footer) existing.footer = update.footer;
   const maxToolLines = normalizeMaxToolLines(update.maxToolLines);
   if (maxToolLines !== undefined) existing.maxToolLines = maxToolLines;
   const effects = normalizeEffectsConfigValue(update.effects);

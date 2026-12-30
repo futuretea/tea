@@ -1,9 +1,12 @@
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
+import { normalizeFooterDisplayMode } from "../core/config/display-config.js";
+import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import { clipRedactedPreview } from "../core/guard/redacted-preview.js";
 import { LiveReasoningHeadingTracker } from "../core/guard/stream/reasoning-heading.js";
-import { makeCachedLinesComponent } from "../core/tui/action-hint.js";
+import { makeToggleableLinesComponent } from "../core/tui/action-hint.js";
 import { PrefixStabilityMonitor } from "../core/tui/prefix-fingerprint.js";
 import {
   type TeaTurnTimingData,
@@ -16,7 +19,7 @@ import {
   parseTurnTimingData,
 } from "../core/tui/turn-telemetry.js";
 import { TurnTelemetryTracker, hasAssistantDeltaContent, resolveVisibleWorkingLabels } from "../core/tui/turn-telemetry-tracker.js";
-import { isInteractiveTuiMode, readSessionDetailedTelemetryMode } from "./session/branch-state.js";
+import { findLatestBranchCustomEntryData, isInteractiveTuiMode } from "./session/branch-state.js";
 
 export {
   type TeaTurnTimingData,
@@ -267,7 +270,22 @@ function probeDetailedModeCacheKey(
   return { sm, sessionId, leafId: sm.getLeafId(), entryCount };
 }
 
-function createCachedDetailedModeReader(getCtx: () => ExtensionContext | null): {
+function resolveEffectiveDetailedTelemetryMode(ctx: ExtensionContext, env: NodeJS.ProcessEnv): boolean {
+  const branch = findLatestBranchCustomEntryData<{ layout?: unknown }>(ctx, ["tea-footer-mode"]);
+  const branchLayout = normalizeFooterDisplayMode(branch?.layout);
+  if (branchLayout) return branchLayout === "detailed";
+  try {
+    const display = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display;
+    return normalizeFooterDisplayMode(display.footer) === "detailed";
+  } catch {
+    return false;
+  }
+}
+
+function createCachedDetailedModeReader(
+  getCtx: () => ExtensionContext | null,
+  env: NodeJS.ProcessEnv,
+): {
   read: () => boolean;
   clear: () => void;
 } {
@@ -278,7 +296,7 @@ function createCachedDetailedModeReader(getCtx: () => ExtensionContext | null): 
       const activeCtx = getCtx();
       if (!activeCtx?.sessionManager) return false;
       const key = probeDetailedModeCacheKey(activeCtx.sessionManager as SessionManagerCacheProbe);
-      if (!key) return readSessionDetailedTelemetryMode(activeCtx);
+      if (!key) return resolveEffectiveDetailedTelemetryMode(activeCtx, env);
       if (
         cache &&
         cache.sm === key.sm &&
@@ -288,29 +306,38 @@ function createCachedDetailedModeReader(getCtx: () => ExtensionContext | null): 
       ) {
         return cache.detailed;
       }
-      const detailed = readSessionDetailedTelemetryMode(activeCtx);
+      const detailed = resolveEffectiveDetailedTelemetryMode(activeCtx, env);
       cache = { ...key, detailed };
       return detailed;
     },
   };
 }
 
-function registerTurnTimingRenderer(pi: ExtensionAPI, getCtx: () => ExtensionContext | null): () => void {
-  const detailedMode = createCachedDetailedModeReader(getCtx);
+function registerTurnTimingRenderer(
+  pi: ExtensionAPI,
+  getCtx: () => ExtensionContext | null,
+  env: NodeJS.ProcessEnv,
+): () => void {
+  const detailedMode = createCachedDetailedModeReader(getCtx, env);
   if (typeof pi.registerEntryRenderer !== "function") return detailedMode.clear;
   pi.registerEntryRenderer<TeaTurnTimingData>(TURN_TIMING_ENTRY_TYPE, (entry, options, theme) => {
     const parsed = parseTurnTimingData(entry.data);
     if (!parsed) return undefined;
-    const isDetailed = () => Boolean(options?.expanded) || detailedMode.read();
+    const isGlobalDetailed = () => Boolean(options?.expanded) || detailedMode.read();
     const rawPad = (options as { outputPad?: unknown } | undefined)?.outputPad;
     const outputPad = typeof rawPad === "number" && Number.isFinite(rawPad) ? Math.max(0, Math.floor(rawPad)) : undefined;
-    return makeCachedLinesComponent(
-      (width: number) =>
-        formatTurnTimingLines(parsed, width, theme, {
-          minimal: !isDetailed(),
+    return makeToggleableLinesComponent(
+      false,
+      (width: number, toggled: boolean) => {
+        const showDetailed = toggled !== isGlobalDetailed();
+        return formatTurnTimingLines(parsed, width, theme, {
+          minimal: !showDetailed,
           ...(outputPad !== undefined ? { outputPad } : {}),
-        }),
-      () => (isDetailed() ? 1 : 0),
+        });
+      },
+      {
+        getCacheKey: (toggled) => (toggled !== isGlobalDetailed() ? 1 : 0),
+      },
     );
   });
   return detailedMode.clear;
@@ -412,7 +439,11 @@ function bindWorkingToolAndEndHooks(
   });
 }
 
-export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => number = () => Date.now()): void {
+export function registerWorkingStatusExtension(
+  pi: ExtensionAPI,
+  now: () => number = () => Date.now(),
+  env: NodeJS.ProcessEnv = process.env,
+): void {
   const state: WorkingControllerState = {
     phase: "idle",
     telemetry: new TurnTelemetryTracker(),
@@ -424,7 +455,7 @@ export function registerWorkingStatusExtension(pi: ExtensionAPI, now: () => numb
     lastRendered: undefined,
   };
 
-  const clearDetailedModeCache = registerTurnTimingRenderer(pi, () => state.activeCtx);
+  const clearDetailedModeCache = registerTurnTimingRenderer(pi, () => state.activeCtx, env);
   pi.on("session_start", (_event, ctx) => { clearDetailedModeCache(); resetSessionWorkingState(state, ctx, now); state.activeCtx = ctx; });
   pi.on("session_tree", (_event, ctx) => { clearDetailedModeCache(); state.prefixMonitor.reset(); state.activeCtx = ctx; });
   pi.on("session_compact", () => state.prefixMonitor.reset());
