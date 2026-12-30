@@ -25,6 +25,17 @@ import {
   snapshotSelfKnownNestedAgentsFiles,
 } from "../../../core/guard/context/nested-agents-md.js";
 import {
+  type DiscoveredRepoContract,
+  REPO_CONTRACTS_DISCLOSED_ENTRY_TYPE,
+  REPO_CONTRACTS_UPDATE_MESSAGE_TYPE,
+  discoverUndisclosedRepoContracts,
+  foldDisclosedRepoContractsState,
+  formatRepoContractsRefreshReminder,
+  formatRepoContractsReminder,
+  inspectDisclosedRepoContractsChanges,
+  snapshotSelfKnownRepoContracts,
+} from "../../../core/guard/context/repo-contracts.js";
+import {
   type ActiveBackgroundTaskSummary,
   BG_ACTIVE_NOTICE_MESSAGE_TYPE,
   DATE_NOTICE_MESSAGE_TYPE,
@@ -50,11 +61,17 @@ interface ReminderRuntime {
   pendingInterruption: boolean;
   pendingPostCompactionBg: boolean;
   pendingNestedAgentsUpdate: readonly DiscoveredNestedAgentsFile[];
+  pendingRepoContractsUpdate: readonly DiscoveredRepoContract[];
 }
 
 function readDisclosedAgentsState(ctx: ExtensionContext): Map<string, string | null> {
   const entries = getBranchEntriesAfterLatestCompaction(getSessionBranchEntries(ctx));
   return foldDisclosedNestedAgentsState(entries);
+}
+
+function readDisclosedRepoContractsState(ctx: ExtensionContext) {
+  const entries = getBranchEntriesAfterLatestCompaction(getSessionBranchEntries(ctx));
+  return foldDisclosedRepoContractsState(entries);
 }
 
 function readLastDisclosedDate(ctx: ExtensionContext): DisclosedDateState | undefined {
@@ -80,41 +97,61 @@ function handleToolResultNestedAgents(
   ctx: ExtensionContext,
 ): ToolResultEventResult | undefined {
   if (event.isError || !ctx.cwd) return undefined;
-  const { accessedPaths, selfKnownAgentsPaths } = extractAccessedPathsFromToolEvent({
-    toolName: event.toolName,
-    input: event.input,
-    cwd: ctx.cwd,
-  });
-  if (accessedPaths.length === 0 && selfKnownAgentsPaths.length === 0) return undefined;
+  const { accessedPaths, selfKnownAgentsPaths, selfKnownContractPaths, bareRootListing } =
+    extractAccessedPathsFromToolEvent({ toolName: event.toolName, input: event.input, cwd: ctx.cwd });
+  if (accessedPaths.length === 0 && selfKnownAgentsPaths.length === 0 && selfKnownContractPaths.length === 0) {
+    return undefined;
+  }
 
   const disclosedState = readDisclosedAgentsState(ctx);
-  const disclosed = new Set(disclosedState.keys());
-  const selfKnownSet = new Set(selfKnownAgentsPaths);
-
-  const discovered = discoverUndisclosedNestedAgentsFiles({
+  const discoveredAgents = discoverUndisclosedNestedAgentsFiles({
     accessedPaths,
     cwd: ctx.cwd,
-    disclosedCanonicalPaths: disclosed,
-    selfKnownCanonicalPaths: selfKnownSet,
+    disclosedCanonicalPaths: new Set(disclosedState.keys()),
+    selfKnownCanonicalPaths: new Set(selfKnownAgentsPaths),
   });
-
-  // Record strictly nested self-known files whenever newly seen OR re-read/edited with a new hash.
-  const selfKnownRecords = snapshotSelfKnownNestedAgentsFiles(selfKnownAgentsPaths, ctx.cwd).filter(
+  const selfKnownAgentRecords = snapshotSelfKnownNestedAgentsFiles(selfKnownAgentsPaths, ctx.cwd).filter(
     (rec) => disclosedState.get(rec.path) !== rec.hash,
   );
-  const discoveredRecords = discovered.map((d) => ({ path: d.canonicalPath, hash: d.hash }));
-  const filesToRecord = [...selfKnownRecords, ...discoveredRecords];
-  if (filesToRecord.length > 0 && typeof pi.appendEntry === "function") {
+  const agentFilesToRecord = [
+    ...selfKnownAgentRecords,
+    ...discoveredAgents.map((d) => ({ path: d.canonicalPath, hash: d.hash })),
+  ];
+  if (agentFilesToRecord.length > 0 && typeof pi.appendEntry === "function") {
     pi.appendEntry(NESTED_AGENTS_DISCLOSED_ENTRY_TYPE, {
-      paths: filesToRecord.map((f) => f.path),
-      files: filesToRecord,
+      paths: agentFilesToRecord.map((f) => f.path),
+      files: agentFilesToRecord,
     });
   }
-  if (discovered.length === 0) return undefined;
 
-  const reminderText = formatNestedAgentsReminder(discovered);
+  const disclosedContracts = readDisclosedRepoContractsState(ctx);
+  const discoveredContracts = bareRootListing
+    ? []
+    : discoverUndisclosedRepoContracts({
+        accessedPaths,
+        cwd: ctx.cwd,
+        disclosedCanonicalPaths: new Set(disclosedContracts.keys()),
+        selfKnownCanonicalPaths: new Set(selfKnownContractPaths),
+      });
+  const selfKnownContractRecords = snapshotSelfKnownRepoContracts(selfKnownContractPaths, ctx.cwd).filter(
+    (rec) => disclosedContracts.get(rec.path)?.hash !== rec.hash,
+  );
+  const contractFilesToRecord = [
+    ...selfKnownContractRecords,
+    ...discoveredContracts.map((d) => ({ path: d.canonicalPath, hash: d.hash, kind: d.kind })),
+  ];
+  if (contractFilesToRecord.length > 0 && typeof pi.appendEntry === "function") {
+    pi.appendEntry(REPO_CONTRACTS_DISCLOSED_ENTRY_TYPE, { files: contractFilesToRecord });
+  }
+
+  const reminders = [
+    formatNestedAgentsReminder(discoveredAgents),
+    formatRepoContractsReminder(discoveredContracts),
+  ].filter(Boolean);
+  if (reminders.length === 0) return undefined;
+
   const existing = Array.isArray(event.content) ? [...event.content] : [];
-  const nextContent = [...existing, { type: "text" as const, text: reminderText }];
+  const nextContent = [...existing, { type: "text" as const, text: reminders.join("\n\n") }];
   const structured = (event as { structuredContent?: unknown }).structuredContent;
   return structured !== undefined
     ? ({ content: nextContent, structuredContent: structured } as ToolResultEventResult)
@@ -130,17 +167,32 @@ function refreshDisclosedNestedAgents(
   const disclosedState = readDisclosedAgentsState(ctx);
   if (disclosedState.size === 0) {
     runtime.pendingNestedAgentsUpdate = [];
-    return;
+  } else {
+    const inspected = inspectDisclosedNestedAgentsChanges({ cwd: ctx.cwd, disclosedState });
+    const pathsToClear = [
+      ...inspected.removed.map((item) => item.canonicalPath),
+      ...inspected.deferredResetPaths,
+    ];
+    if (pathsToClear.length > 0 && typeof pi.appendEntry === "function") {
+      pi.appendEntry(NESTED_AGENTS_DISCLOSED_ENTRY_TYPE, { removedPaths: pathsToClear });
+    }
+    runtime.pendingNestedAgentsUpdate = inspected.updated;
   }
-  const inspected = inspectDisclosedNestedAgentsChanges({ cwd: ctx.cwd, disclosedState });
-  const pathsToClear = [
-    ...inspected.removed.map((item) => item.canonicalPath),
-    ...inspected.deferredResetPaths,
-  ];
-  if (pathsToClear.length > 0 && typeof pi.appendEntry === "function") {
-    pi.appendEntry(NESTED_AGENTS_DISCLOSED_ENTRY_TYPE, { removedPaths: pathsToClear });
+
+  const disclosedContracts = readDisclosedRepoContractsState(ctx);
+  if (disclosedContracts.size === 0) {
+    runtime.pendingRepoContractsUpdate = [];
+  } else {
+    const inspected = inspectDisclosedRepoContractsChanges({ cwd: ctx.cwd, disclosedState: disclosedContracts });
+    const pathsToClear = [
+      ...inspected.removed.map((item) => item.canonicalPath),
+      ...inspected.deferredResetPaths,
+    ];
+    if (pathsToClear.length > 0 && typeof pi.appendEntry === "function") {
+      pi.appendEntry(REPO_CONTRACTS_DISCLOSED_ENTRY_TYPE, { removedPaths: pathsToClear });
+    }
+    runtime.pendingRepoContractsUpdate = inspected.updated;
   }
-  runtime.pendingNestedAgentsUpdate = inspected.updated;
 }
 
 function consumePendingNestedAgentsNotice(pi: ExtensionAPI, runtime: ReminderRuntime): string | null {
@@ -156,6 +208,20 @@ function consumePendingNestedAgentsNotice(pi: ExtensionAPI, runtime: ReminderRun
     });
   }
   return nestedReminder;
+}
+
+function consumePendingRepoContractsNotice(pi: ExtensionAPI, runtime: ReminderRuntime): string | null {
+  if (runtime.pendingRepoContractsUpdate.length === 0) return null;
+  const updatedContracts = runtime.pendingRepoContractsUpdate;
+  runtime.pendingRepoContractsUpdate = [];
+  const contractsReminder = formatRepoContractsRefreshReminder(updatedContracts);
+  if (!contractsReminder) return null;
+  if (typeof pi.appendEntry === "function") {
+    pi.appendEntry(REPO_CONTRACTS_DISCLOSED_ENTRY_TYPE, {
+      files: updatedContracts.map((f) => ({ path: f.canonicalPath, hash: f.hash, kind: f.kind })),
+    });
+  }
+  return contractsReminder;
 }
 
 function consumePendingBgNotice(runtime: ReminderRuntime, deps: SessionRemindersDeps): string | null {
@@ -188,6 +254,7 @@ function buildBeforeAgentStartReminders(
   });
   pushPart(DATE_NOTICE_MESSAGE_TYPE, dateNotice?.content, dateNotice ? { ...dateNotice.details } : undefined);
   pushPart(NESTED_AGENTS_UPDATE_MESSAGE_TYPE, consumePendingNestedAgentsNotice(pi, runtime));
+  pushPart(REPO_CONTRACTS_UPDATE_MESSAGE_TYPE, consumePendingRepoContractsNotice(pi, runtime));
   if (runtime.pendingInterruption) {
     runtime.pendingInterruption = false;
     pushPart(INTERRUPTION_NOTICE_MESSAGE_TYPE, buildUserInterruptionNotice());
@@ -234,6 +301,7 @@ export function registerSessionRemindersExtension(
     pendingInterruption: false,
     pendingPostCompactionBg: false,
     pendingNestedAgentsUpdate: [],
+    pendingRepoContractsUpdate: [],
   };
   let activeCtx: ExtensionContext | undefined;
   const refreshSub = createRefreshEventSubscriber(pi, () => activeCtx, runtime);
@@ -241,6 +309,7 @@ export function registerSessionRemindersExtension(
     runtime.pendingInterruption = false;
     runtime.pendingPostCompactionBg = false;
     runtime.pendingNestedAgentsUpdate = [];
+    runtime.pendingRepoContractsUpdate = [];
   };
 
   refreshSub.ensure();
@@ -257,6 +326,7 @@ export function registerSessionRemindersExtension(
   pi.on("session_compact", () => {
     runtime.pendingInterruption = false;
     runtime.pendingNestedAgentsUpdate = [];
+    runtime.pendingRepoContractsUpdate = [];
     runtime.pendingPostCompactionBg = (deps.getActiveBackgroundTasks?.().length ?? 0) > 0;
   });
   pi.on("turn_end", (event) => {

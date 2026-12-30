@@ -36,10 +36,8 @@ import {
   findInvokedUpdatedSkills,
   formatContextRefreshNotification,
 } from "../../../core/guard/context/context-refresh-report.js";
-import {
-  foldDisclosedNestedAgentsState,
-  inspectDisclosedNestedAgentsChanges,
-} from "../../../core/guard/context/nested-agents-md.js";
+import { foldDisclosedNestedAgentsState, inspectDisclosedNestedAgentsChanges } from "../../../core/guard/context/nested-agents-md.js";
+import { foldDisclosedRepoContractsState, inspectDisclosedRepoContractsChanges, mergeNestedAndContractRefreshChanges } from "../../../core/guard/context/repo-contracts.js";
 import { type ResolvedMounts, resolveExternalMounts } from "../../../core/mounts.js";
 import {
   collectNativeAutoSkillNames,
@@ -50,7 +48,7 @@ import { getBranchEntriesAfterLatestCompaction, getSessionBranchEntries } from "
 
 export const REFRESH_COMMAND_USAGE = [
   "Usage: /refresh [status | help]",
-  "  /refresh         Reload AGENTS.md/rules, nested AGENTS.md, skills, and agent cards without restarting extensions, subagents, or /btw.",
+  "  /refresh         Reload AGENTS.md/rules, nested AGENTS.md, REVIEW.md/CONTRACT.md, skills, and agent cards without restarting extensions, subagents, or /btw.",
   "  /refresh status  Inspect disk changes since the last load/refresh without applying them.",
   "  Note: newly added or removed skills still require /reload to update /skill: slash autocomplete.",
 ].join("\n");
@@ -107,9 +105,12 @@ function readPostCompactionEntries(ctx: ExtensionContext): ReadonlyArray<unknown
 
 function inspectNestedChangesForCtx(ctx: ExtensionContext) {
   if (!ctx.cwd) return undefined;
-  const disclosedState = foldDisclosedNestedAgentsState(readPostCompactionEntries(ctx));
-  if (disclosedState.size === 0) return undefined;
-  return inspectDisclosedNestedAgentsChanges({ cwd: ctx.cwd, disclosedState });
+  const postEntries = readPostCompactionEntries(ctx);
+  const disclosedAgents = foldDisclosedNestedAgentsState(postEntries);
+  const disclosedContracts = foldDisclosedRepoContractsState(postEntries);
+  const nested = disclosedAgents.size > 0 ? inspectDisclosedNestedAgentsChanges({ cwd: ctx.cwd, disclosedState: disclosedAgents }) : undefined;
+  const contracts = disclosedContracts.size > 0 ? inspectDisclosedRepoContractsChanges({ cwd: ctx.cwd, disclosedState: disclosedContracts }) : undefined;
+  return mergeNestedAndContractRefreshChanges(nested, contracts);
 }
 
 export function recordManagedSkillOwnership(

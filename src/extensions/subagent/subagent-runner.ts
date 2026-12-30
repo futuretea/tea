@@ -62,6 +62,8 @@ export function resolveConfiguredSubagentInput(args: {
   let resumeSessionId: string | undefined;
   let resumedId: string | undefined;
   let resumeCeiling: SubagentCapability | undefined;
+  let resumeGlobalRules: SubagentRequest["globalRules"];
+  let resumeDisclosedContextPaths: readonly string[] | undefined;
 
   if (args.task.resume?.trim()) {
     const resolved = resolveResumeTarget(args.task.resume, args.task.agent, args.ctx.cwd, args.historyStore);
@@ -70,6 +72,8 @@ export function resolveConfiguredSubagentInput(args: {
     resumeMessages = resolved.entry.messages;
     resumeSessionId = resolved.entry.sessionId;
     resumeCeiling = resolved.entry.capability;
+    resumeGlobalRules = resolved.entry.globalRules ?? [];
+    resumeDisclosedContextPaths = resolved.entry.disclosedContextPaths;
     effectiveTask = { ...args.task, agent: args.task.agent?.trim() || resolved.entry.agent };
   }
 
@@ -87,6 +91,8 @@ export function resolveConfiguredSubagentInput(args: {
     ctx: args.ctx,
     env: args.env,
     lensHandle: args.lensHandle,
+    ...(resumeGlobalRules !== undefined ? { overrideGlobalRules: resumeGlobalRules } : {}),
+    ...(resumeDisclosedContextPaths ? { initialDisclosedContextPaths: resumeDisclosedContextPaths } : {}),
   });
   if (!prepared.ok) return { ok: false, errorText: `[${args.toolLabel}] ${prepared.error}` };
 
@@ -172,6 +178,11 @@ function createForegroundPromotionBridge(params: {
   };
 }
 
+function stripInternalSubagentResult(result: SubagentResult): SubagentResult {
+  const { messages: _m, sessionId: _s, globalRules: _g, disclosedContextPaths: _d, ...safe } = result;
+  return safe;
+}
+
 function finalizeForegroundSubagentOutcome(params: {
   rawResult: SubagentResult;
   isCurrent: boolean;
@@ -185,7 +196,7 @@ function finalizeForegroundSubagentOutcome(params: {
   pi: ExtensionAPI;
 }): { text: string; result: SubagentResult; completedRunId?: string; isError?: boolean; stale?: boolean } {
   if (!params.isCurrent) {
-    const { messages: _m, sessionId: _s, ...staleResult } = params.rawResult;
+    const staleResult = stripInternalSubagentResult(params.rawResult);
     return { text: formatSubagentOutput(params.toolLabel, staleResult, params.skipped), result: staleResult, stale: true };
   }
   const publicResult = persistRunHistory(params.historyStore, params.rawResult, { prompt: params.prompt, cwd: params.cwd, resumedId: params.resumedId });
@@ -427,8 +438,7 @@ export async function executeParallelReadonlySubagents(args: {
     });
     const publicResults = rawResult.results.map((item, idx) => {
       if (!scope.isCurrent()) {
-        const { messages: _m, sessionId: _s, ...staleItem } = item.result;
-        return { ...item, result: staleItem };
+        return { ...item, result: stripInternalSubagentResult(item.result) };
       }
       const saved = persistRunHistory(args.historyStore, item.result, { prompt: specs[idx]?.request.prompt ?? "", cwd: args.ctx.cwd });
       recordSubagentUsage(args.pi, saved, "subagent");
@@ -528,7 +538,7 @@ export async function executeSubagentToolCall(args: {
 
 export function publishManualResultCard(pi: ExtensionAPI, text: string, result: SubagentResult): boolean {
   if (typeof pi.sendMessage !== "function") return false;
-  const { messages: _messages, sessionId: _sessionId, ...safeDetails } = result;
+  const safeDetails = stripInternalSubagentResult(result);
   try {
     pi.sendMessage({ customType: BG_SUBAGENT_RESULT_MESSAGE_TYPE, content: text, display: true, details: safeDetails }, { triggerTurn: false });
     return true;

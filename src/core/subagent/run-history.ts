@@ -1,4 +1,5 @@
 import type { SubagentCapability } from "../config-schema.js";
+import type { SubagentGlobalRule } from "./subagent-context.js";
 import {
   MAX_SUBAGENT_STORED_STEPS,
   type SubagentStepRecord,
@@ -29,6 +30,8 @@ export interface SubagentRunHistoryEntry {
   resumedCount: number;
   completedAt: number;
   sessionId?: string;
+  globalRules?: SubagentGlobalRule[];
+  disclosedContextPaths?: string[];
   messages: unknown[];
 }
 
@@ -372,6 +375,8 @@ export class SubagentRunHistoryStore {
       resumedCount: 0,
       usage: { ...input.usage },
       steps: input.steps.map((s) => ({ ...s })),
+      ...(input.globalRules ? { globalRules: input.globalRules.map((r) => ({ ...r })) } : {}),
+      ...(input.disclosedContextPaths ? { disclosedContextPaths: [...input.disclosedContextPaths] } : {}),
       messages: [...input.messages],
     };
     this.entries.push(entry);
@@ -408,8 +413,14 @@ export class SubagentRunHistoryStore {
     if (patch.sessionId) {
       existing.sessionId = patch.sessionId;
     }
+    if (patch.globalRules && !existing.globalRules) {
+      existing.globalRules = patch.globalRules.map((r) => ({ ...r }));
+    }
     if (patch.messages.length > 0) {
       existing.messages = [...patch.messages];
+      if (patch.disclosedContextPaths !== undefined) {
+        existing.disclosedContextPaths = [...patch.disclosedContextPaths];
+      }
     }
     this.entries.splice(idx, 1);
     this.entries.push(existing);
@@ -427,6 +438,8 @@ export class SubagentRunHistoryStore {
       ...e,
       usage: { ...e.usage },
       steps: e.steps.map((s) => ({ ...s })),
+      ...(e.globalRules ? { globalRules: e.globalRules.map((r) => ({ ...r })) } : {}),
+      ...(e.disclosedContextPaths ? { disclosedContextPaths: [...e.disclosedContextPaths] } : {}),
       messages: [...e.messages],
     }));
   }

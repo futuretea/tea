@@ -29,6 +29,11 @@ import {
 import { extractPartialAssistantText, resolveSubagentSegmentOutcome } from "./run-history.js";
 import { registerSubagentCompactionGuard } from "./subagent-compaction.js";
 import {
+  type SubagentGlobalRule,
+  createSubagentLazyContextHook,
+  formatSubagentGlobalRulesSection,
+} from "./subagent-context.js";
+import {
   type SubagentLiveController,
   type SubagentLivePolicy,
   clearCommittedPartialText,
@@ -100,6 +105,10 @@ export interface SubagentRequest {
   onLiveController?: (controller: SubagentLiveController | null) => void;
   onActivity?: (event: SubagentActivityEvent) => void;
   onDispose?: () => void;
+  /** Trusted Layer 2-3 user global rules injected first in appendSections for cross-subagent prompt-cache reuse. */
+  globalRules?: ReadonlyArray<SubagentGlobalRule>;
+  /** Canonical paths of workspace AGENTS/REVIEW/CONTRACT files already disclosed in prior resumed segments. */
+  initialDisclosedContextPaths?: readonly string[];
   /** Prior conversation messages seeded into a fresh in-memory session for same-session resume. */
   resumeMessages?: ReadonlyArray<unknown>;
   /** Prior subagent sessionId reused on resume to preserve provider prompt-cache routing affinity. */
@@ -127,6 +136,9 @@ export interface SubagentResult {
   steps?: SubagentStepRecord[];
   runId?: string;
   resumedFrom?: string;
+  /** Internal in-memory resume snapshots (stripped from persisted tool details alongside messages/sessionId). */
+  globalRules?: ReadonlyArray<SubagentGlobalRule>;
+  disclosedContextPaths?: string[];
   messages?: ReadonlyArray<unknown>;
   error?: string;
 }
@@ -143,6 +155,7 @@ export interface SubagentRunTracker {
   loopTripError?: string;
   lastPartialAssistantText?: string;
   lastAssistantStopReason?: string;
+  getDisclosedContextPaths?: (survivingMessages?: ReadonlyArray<unknown>) => string[];
   activityLog: SubagentActivityLog;
 }
 
@@ -187,6 +200,8 @@ export function buildAppendSections(
   tools: readonly string[],
 ): string[] {
   const sections: string[] = [];
+  const globalRulesSection = formatSubagentGlobalRulesSection(request.globalRules);
+  if (globalRulesSection) sections.push(globalRulesSection);
   const header = buildRuntimePolicyHeader(request, capability, tools);
   if (header) sections.push(header);
   const roleBody = request.rolePrompt?.trim();
@@ -324,8 +339,10 @@ function applySubagentToolResultPostProcessing(
   budgetNotice: ReturnType<typeof createSubagentBudgetNoticeHook>,
   turnsUsed: number,
   postEditNotice?: string | null,
+  lazyContextNotice?: string | null,
 ) {
   const extraParts: Array<{ type: "text"; text: string }> = [];
+  if (lazyContextNotice) extraParts.push({ type: "text", text: lazyContextNotice });
   if (postEditNotice) extraParts.push({ type: "text", text: postEditNotice });
   const baseWithPostEdit =
     extraParts.length > 0 ? [...(Array.isArray(event.content) ? event.content : []), ...extraParts] : event.content;
@@ -356,12 +373,13 @@ function runSubagentToolResultPostHooks(
   loopHooks: ReturnType<typeof createSubagentLoopHooks>,
   budgetNotice: ReturnType<typeof createSubagentBudgetNoticeHook>,
   turnsUsed: number,
+  lazyContextNotice: string | null,
 ) {
   const isError = Boolean(event.isError);
   const postEditHook = capability === "write" ? request.onPostEditToolResult : undefined;
   const signal = combineChildAbortSignals(request.signal, ctx?.signal);
   if (isError || (event.toolName !== "edit" && event.toolName !== "write") || !postEditHook || signal?.aborted) {
-    return applySubagentToolResultPostProcessing(event, loopHooks, budgetNotice, turnsUsed);
+    return applySubagentToolResultPostProcessing(event, loopHooks, budgetNotice, turnsUsed, undefined, lazyContextNotice);
   }
   const sessionId = resolveChildSessionId(ctx, fallbackSessionId);
   const toolName = event.toolName;
@@ -369,7 +387,7 @@ function runSubagentToolResultPostHooks(
     .then(() => postEditHook({ toolName, input: event.input, cwd: request.cwd, sessionId, signal }))
     .catch(() => null)
     .then((postEditNotice) =>
-      applySubagentToolResultPostProcessing(event, loopHooks, budgetNotice, turnsUsed, postEditNotice),
+      applySubagentToolResultPostProcessing(event, loopHooks, budgetNotice, turnsUsed, postEditNotice, lazyContextNotice),
     );
 }
 
@@ -388,10 +406,13 @@ export function createSubagentPolicyExtension(
   const budgetNotice = createSubagentBudgetNoticeHook(maxTurns);
   const onMessageUpdate = createThrottledPreviewEmitter(request, currentTurn, maxTurns, tracker);
   const loopHooks = createSubagentLoopHooks(request, effectiveGuardrails, tracker, triggerAbort);
+  const lazyContext = createSubagentLazyContextHook(request.cwd, request.initialDisclosedContextPaths);
+  tracker.getDisclosedContextPaths = (survivingMessages) => lazyContext.getDisclosedPaths(survivingMessages);
 
   return (pi: ExtensionAPI) => {
     pi.on("context", (event) => sanitizeOutboundContextEvent(event));
     registerSubagentCompactionGuard(pi, request.model);
+    pi.on("session_compact", () => lazyContext.reset());
 
     pi.on("tool_call", (event) => {
       const reason = evaluateSubagentToolBlock(event.toolName, event.input, request, capability, allowedToolSet, effectiveGuardrails);
@@ -416,7 +437,10 @@ export function createSubagentPolicyExtension(
       recordSubagentMutation(event.toolName, event.input as Record<string, unknown> | undefined, isError, request.cwd, request.agentDir, tracker, event.details);
       tracker.activityLog.recordToolResult(event.toolName, isError, event.toolCallId);
       emitActivitySafe(request, { kind: "tool_result", turn: currentTurn(), maxTurns, toolCallId: event.toolCallId, toolName: event.toolName, isError });
-      return runSubagentToolResultPostHooks(event, ctx, request, capability, fallbackSessionId, loopHooks, budgetNotice, tracker.turnsUsed);
+      const lazyContextNotice = lazyContext.onToolResult(event.toolName, event.input, isError, event.toolCallId);
+      return runSubagentToolResultPostHooks(
+        event, ctx, request, capability, fallbackSessionId, loopHooks, budgetNotice, tracker.turnsUsed, lazyContextNotice,
+      );
     });
 
     registerSubagentMessageHooks(pi, request, tracker, maxTurns, currentTurn, loopHooks, onMessageUpdate);
@@ -452,6 +476,21 @@ export function resolveRunStatus(tracker: SubagentRunTracker, fallback: "complet
   if (tracker.timedOut) return "timeout";
   if (tracker.abortedByParent) return "aborted";
   return fallback;
+}
+
+function buildResumeSnapshotFields(
+  request: SubagentRequest,
+  session: AgentSession | undefined,
+  tracker: SubagentRunTracker | undefined,
+  survivingMessages: ReadonlyArray<unknown> | undefined,
+): Pick<SubagentResult, "sessionId" | "globalRules" | "disclosedContextPaths"> {
+  const disclosedContextPaths =
+    survivingMessages && survivingMessages.length > 0 ? (tracker?.getDisclosedContextPaths?.(survivingMessages) ?? []) : undefined;
+  return {
+    ...(session ? { sessionId: session.sessionManager.getSessionId() } : {}),
+    ...(request.globalRules?.length ? { globalRules: request.globalRules } : {}),
+    ...(disclosedContextPaths !== undefined ? { disclosedContextPaths } : {}),
+  };
 }
 
 export function buildSubagentResult(args: {
@@ -494,7 +533,7 @@ export function buildSubagentResult(args: {
     toolCalls: tracker?.activityLog.getTotalSteps() ?? 0,
     usage: tracker?.activityLog.getUsage() ?? createEmptySubagentUsage(),
     steps: tracker?.activityLog.getSteps() ?? [],
-    ...(session ? { sessionId: session.sessionManager.getSessionId() } : {}),
+    ...buildResumeSnapshotFields(request, session, tracker, outcome.messages),
     ...(outcome.messages !== undefined ? { messages: outcome.messages } : {}),
     ...(outcome.error !== undefined ? { error: outcome.error } : {}),
   };

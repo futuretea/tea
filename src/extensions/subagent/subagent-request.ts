@@ -25,6 +25,7 @@ import {
   type SubagentRequest,
 } from "../../core/subagent-policy.js";
 import type { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
+import { type SubagentGlobalRule, resolveSubagentGlobalRules } from "../../core/subagent/subagent-context.js";
 import { type ResolvedMounts } from "../../core/mounts.js";
 import { type UnifiedSessionSkills, discoverUnifiedSessionSkills } from "../../core/native-skills.js";
 import type { PlanModeGuardState } from "../../core/guard/plan-guard.js";
@@ -133,6 +134,7 @@ export interface PrecomputedSubagentContext {
   activeWorkflowRunPaths: readonly string[];
   getExternalMounts: () => ResolvedMounts;
   getUnifiedSkills: () => UnifiedSessionSkills;
+  getGlobalRules?: (externalMounts?: ResolvedMounts) => ReadonlyArray<SubagentGlobalRule>;
   getLensClient: () => TeaLensClient;
   isLensPaused: () => boolean;
 }
@@ -152,6 +154,7 @@ export function precomputeSubagentContext(
       : undefined;
   const activeWorkflowRunPaths = readSessionActiveWorkflowRunPaths(ctx);
   let cachedUnified: UnifiedSessionSkills | undefined;
+  let cachedGlobalRules: ReadonlyArray<SubagentGlobalRule> | undefined;
   let cachedLensClient: TeaLensClient | undefined;
   const getUnifiedSkills = (): UnifiedSessionSkills => {
     if (!cachedUnified) {
@@ -170,6 +173,8 @@ export function precomputeSubagentContext(
     activeWorkflowRunPaths,
     getExternalMounts: () => getUnifiedSkills().mounts,
     getUnifiedSkills,
+    getGlobalRules: (mounts) =>
+      (cachedGlobalRules ??= resolveSubagentGlobalRules((mounts ?? getUnifiedSkills().mounts).rules, teaHome, ctx.cwd)),
     getLensClient: () => lensHandle?.getClient() ?? (cachedLensClient ??= new TeaLensClient(teaHome, env)),
     isLensPaused: () => lensHandle?.isPaused() ?? false,
   };
@@ -219,6 +224,8 @@ export interface PrepareSubagentRequestArgs {
   env?: NodeJS.ProcessEnv;
   precomputed?: PrecomputedSubagentContext;
   lensHandle?: TeaLensRuntimeHandle;
+  overrideGlobalRules?: ReadonlyArray<SubagentGlobalRule>;
+  initialDisclosedContextPaths?: readonly string[];
 }
 
 function resolveSubagentCustomTools(
@@ -254,6 +261,22 @@ function resolveSubagentCustomTools(
   };
 }
 
+function resolveGlobalAndDisclosedFields(
+  args: PrepareSubagentRequestArgs,
+  pre: PrecomputedSubagentContext,
+  externalMounts: ResolvedMounts | undefined,
+): Pick<SubagentRequest, "globalRules" | "initialDisclosedContextPaths"> {
+  const globalRules =
+    args.overrideGlobalRules ??
+    (pre.getGlobalRules
+      ? pre.getGlobalRules(externalMounts)
+      : resolveSubagentGlobalRules(externalMounts?.rules ?? [], args.teaHome, args.ctx.cwd));
+  return {
+    ...(globalRules.length > 0 ? { globalRules } : {}),
+    ...(args.initialDisclosedContextPaths?.length ? { initialDisclosedContextPaths: args.initialDisclosedContextPaths } : {}),
+  };
+}
+
 export function prepareSubagentRequest(
   args: PrepareSubagentRequestArgs,
 ): { ok: true; request: SubagentRequest; skipped: Array<{ name: string; reason: string }> } | { ok: false; error: string } {
@@ -273,31 +296,20 @@ export function prepareSubagentRequest(
   const baseCapability = resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability);
   const capability = clampCapabilityCeiling(baseCapability, args.capabilityCeiling);
   const resolvedModel = resolveEffectiveSubagentModel({
-    card,
-    configDefaultModel: args.effective.subagents.defaultModel,
-    overrides: pre.overrides,
-    ctx: args.ctx,
-    capability,
-    routingRoutes: args.effective.routing?.routes,
+    card, configDefaultModel: args.effective.subagents.defaultModel, overrides: pre.overrides,
+    ctx: args.ctx, capability, routingRoutes: args.effective.routing?.routes,
   });
   if (!resolvedModel.ok) return { ok: false, error: resolvedModel.error };
 
+  const externalMounts = pre.getExternalMounts();
   const { granted, skipped, catalogSkills } = resolveTaskSkillsForSubagent({
-    cardDefaultSkills: card?.defaultSkills,
-    taskSkills: args.task.skills,
-    effective: args.effective,
-    cwd: args.ctx.cwd,
-    teaHome: args.teaHome,
-    env,
-    unifiedSkills: { ...pre.getUnifiedSkills(), mounts: pre.getExternalMounts() },
+    cardDefaultSkills: card?.defaultSkills, taskSkills: args.task.skills, effective: args.effective,
+    cwd: args.ctx.cwd, teaHome: args.teaHome, env, unifiedSkills: { ...pre.getUnifiedSkills(), mounts: externalMounts },
   });
   const parentThinkingLevel =
     resolvedModel.thinkingLevel ?? (isVirtualModelLike(args.ctx.model) ? undefined : args.ctx.thinkingLevel);
   const { thinkingLevel, effortPolicy } = resolveEffectiveSubagentEffort({
-    card,
-    configDefaultEffort: args.effective.subagents.defaultEffort,
-    overrides: pre.overrides,
-    parentThinkingLevel,
+    card, configDefaultEffort: args.effective.subagents.defaultEffort, overrides: pre.overrides, parentThinkingLevel,
   });
   const customToolFields = resolveSubagentCustomTools(args, capability, env, pre);
 
@@ -305,12 +317,9 @@ export function prepareSubagentRequest(
     ok: true,
     skipped,
     request: {
-      prompt: args.task.prompt,
-      cwd: args.ctx.cwd,
-      agentDir: args.teaHome,
-      capability,
-      agentName: card?.name,
-      rolePrompt: card?.body,
+      prompt: args.task.prompt, cwd: args.ctx.cwd, agentDir: args.teaHome, capability,
+      agentName: card?.name, rolePrompt: card?.body,
+      ...resolveGlobalAndDisclosedFields(args, pre, externalMounts),
       grantedSkills: granted,
       ...(catalogSkills.length > 0 ? { catalogSkills } : {}),
       ...customToolFields,
@@ -320,10 +329,7 @@ export function prepareSubagentRequest(
       activeWorkflowRunPaths: pre.activeWorkflowRunPaths,
       maxTurns: clampOptionalCeiling(args.task.maxTurns, card?.maxTurns),
       timeoutMs: clampOptionalCeiling(args.task.timeoutMs, card?.timeoutMs),
-      signal: args.signal,
-      model: resolvedModel.model,
-      thinkingLevel,
-      effortPolicy,
+      signal: args.signal, model: resolvedModel.model, thinkingLevel, effortPolicy,
     },
   };
 }

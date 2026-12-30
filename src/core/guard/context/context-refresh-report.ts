@@ -11,7 +11,11 @@ import type {
   ContextRefreshSnapshot,
   SkillFingerprint,
 } from "./context-refresh.js";
-import type { NestedAgentsRefreshInspection } from "./nested-agents-md.js";
+
+export interface RelativePathRefreshChanges {
+  readonly updated: ReadonlyArray<{ readonly relativePath: string }>;
+  readonly removed: ReadonlyArray<{ readonly relativePath: string }>;
+}
 
 const MAX_SUMMARY_ITEMS = 4;
 
@@ -31,7 +35,7 @@ export interface ContextRefreshDiff {
 function diffContextFiles(
   before: ReadonlyMap<string, ContextFileFingerprint> | undefined,
   after: ReadonlyMap<string, ContextFileFingerprint>,
-  nestedChanges?: NestedAgentsRefreshInspection,
+  nestedChanges?: RelativePathRefreshChanges,
 ): DiffBucket {
   const added: string[] = [];
   const updated: string[] = [];
@@ -120,7 +124,7 @@ function diffSkills(
 export function diffContextRefreshSnapshots(
   before: ContextRefreshSnapshot | null | undefined,
   after: ContextRefreshSnapshot,
-  nestedChanges?: NestedAgentsRefreshInspection,
+  nestedChanges?: RelativePathRefreshChanges,
 ): ContextRefreshDiff {
   const contextFiles = diffContextFiles(before?.contextFiles, after.contextFiles, nestedChanges);
   const { bucket: skills, updatedRecords } = diffSkills(before?.skills, after.skills);

@@ -364,10 +364,18 @@ export function persistRunHistory(
     mutated: result.mutated,
     completedAt: Date.now(),
     ...(result.sessionId ? { sessionId: result.sessionId } : {}),
+    ...(result.globalRules ? { globalRules: result.globalRules.map((r) => ({ ...r })) } : {}),
+    ...(result.disclosedContextPaths !== undefined ? { disclosedContextPaths: [...result.disclosedContextPaths] } : {}),
     messages: [...(result.messages ?? [])],
   };
 
-  const { messages: _omitted, sessionId: _omittedSessionId, ...publicResult } = result;
+  const {
+    messages: _omitted,
+    sessionId: _omittedSessionId,
+    globalRules: _omittedGlobalRules,
+    disclosedContextPaths: _omittedDisclosed,
+    ...publicResult
+  } = result;
   if (meta.resumedId) {
     const updated = historyStore.updateResumed(meta.resumedId, recordPayload);
     return {
