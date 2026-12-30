@@ -337,6 +337,7 @@ tea trust revoke [path]
 | `/snake` | 在内联 TUI 面板中游玩贪吃蛇（最高分保存在 `<TEA_HOME>/snake-state.json`） |
 | `/novel [<path> \| list]` | 在内联 TUI 面板中阅读本地 `.txt` 小说（支持 UTF-8/GB18030、章节目录与 `<TEA_HOME>/novel-state.json` 书架进度） |
 | `/fm [play \| pause \| resume \| stop \| next \| prev \| vol <0-100> \| mute \| search <q> \| add <url> [name] \| fav \| list \| status]` | 后台收听网络 FM 电台，内置适合写代码/专注的精选电台、Radio Browser 在线搜索、自定义流地址与收藏、ICY 实时曲名、底部播放条与 `<TEA_HOME>/fm-state.json` 持久化（macOS/Windows 支持零外部依赖原生播放，Linux 自动探测 `mpv`/`ffplay`/`cvlc`/`gst-play-1.0`/`mpg123`） |
+| `/pomo`（`/pomodoro`）`[start [min] [label] \| break [short\|long] [min] \| next \| pause \| resume \| skip \| reset \| stop \| label \| preset \| config \| bell \| stats \| status]` | 后台番茄时钟，支持输入框下方实时倒计时条、内联 Timer/Presets/Stats 交互面板、阶段完成等待确认、可开关终端提示音与专注完成 Power Mode 烟花特效，配置与每日统计原子持久化至 `<TEA_HOME>/pomo-state.json` |
 | `/polish [light \| struct \| raw \| status \| model [provider/model \| reset]] [text]` | 结合当前工作区文件、可用 `/skill:`、`/plan` 状态、近期对话与自定义词典对输入框草稿（或内联文本）做语义整理；支持 `/polish model` 交互选模型、润色中按 `s` 跳过、原文/整理稿一键无损切换且绝不自动发送 |
 | `/voice [setup \| start \| stop \| cancel \| status \| preset \| hold \| model \| url \| key-env \| lang \| style \| auto-polish \| dict]` | 支持全终端长按空格 Push-to-Talk 与 Tap 录音（纯内存 PCM→WAV 零落盘、2 行 OKLCH 频谱与流光转写特效、交互式 `/voice setup` 面板含凭据状态与一键试麦/测识别、接入 DeepSeek ASR `/v1/tools/asr` 与 `groq`/`openai`/`siliconflow`/`local`、识别失败按 `r` 一键重试、录音自动暂停 `/fm`），停录后原文先上屏并自动语义整理 |
 

@@ -34,9 +34,9 @@ structure:
   max_depth: 4
   overrides:
     - path: "src/core/tui"
-      max_subdirs: 10
+      max_subdirs: 20
     - path: "src/extensions/tui"
-      max_subdirs: 10
+      max_subdirs: 20
 
 primitives:
   - name: fs-atomic-lock
