@@ -2,6 +2,14 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.23.0] - 2026-12-29
+
+- Add context-aware `/polish` prompt polishing and native terminal `/voice` dictation with in-memory WAV recording, live waveform bar, `/fm` auto-pause/resume, OpenAI-compatible STT presets, and `tea doctor` checks.
+- Add an inline effort slider with shimmer effects to the `/model` picker and effort selector.
+- Render themed Markdown (syntax-highlighted code blocks, tables, and clickable `file://` links) in `/plan` review and view panels.
+- Support `/clear` and `/new` to start a fresh `/btw` session and `/exit` to close the drawer.
+- Add a dormant-by-default `hc-bridge` local Unix socket extension with optional `plan_review` approach options, hardened reconnect backoff, and secret redaction.
+
 ## [0.22.1] - 2026-12-29
 
 - Expose capability-scoped `tea-lens` code intelligence across subagent entrypoints (`subagent`, `parallel_readonly_subagents`, `resume`, `/agents`, and delegated `workflow_step`), with silent post-edit/write delta diagnostics for `write` subagents, mutation-blocked read-only access for non-write subagents, zero overhead in non-code workspaces, and `/btw` excluded.
