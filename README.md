@@ -205,7 +205,7 @@ Mount Markdown agent cards (`*.md` with frontmatter `name` and `description`) vi
   - **`ask_user`**: Inline single- or multi-choice clarifying questions (1–4 questions with `Other…` input).
   - **`/goal`**: Bundled [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions) (MIT) autonomous loop continuing a single objective until `goal_complete`, `goal_blocked`, `goal_wait`, or budget limits.
 - **Unified MCP (`/mcp` & `tea mcp`)**: Backed by bundled [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) (replacing Pi's built-in `mcp` extension while preserving `codemode` and `tool_search`). Shares `<TEA_HOME>/mcp.json` (plus trusted `<cwd>/.pi/mcp.json`), OS Keychain OAuth 2.1, same-origin Bearer API keys, and pluggable External Credential Providers (`tea-mcp.credential/v1`, e.g. Obot device-code login; zero plaintext `mcp-auth.json`), MCP Registry `v0.1` discovery (`tea mcp registry` / `tea mcp add --from-registry`) with strictly independent Registry vs vMCP authorization, and persistent detached bridges that survive `/reload` and stay shared across Tea sessions and standalone `tea mcp` / `tea-mcp` CLI calls. Open `/mcp` for an inline manager (External Provider device-code, OAuth, or masked Bearer sign-in, shared-origin-safe sign-out, lazy Registry Catalog browsing & install, reconnect, `codemode`/`deferred`/`direct`/`hidden` exposure cycling, enable/disable, project toggle, and live logs), or configure from the CLI via `tea mcp add|remove|list|login|logout|registry|auth provider`.
-- **Code Copy & Interactive HTML (`/code`, `/html` & `html_view`)**: Copy fenced Markdown code blocks from assistant replies via clickable `[copy]` badges or `/code`; render interactive workspace or agent-generated HTML/CSS/JS UIs inline via headless Chromium + Kitty/iTerm2 graphics (`window.tea.submit()` / `cancel()`).
+- **Code & Image Copy and Interactive HTML (`/code`, `/image`, `/html` & `html_view`)**: Copy fenced Markdown code blocks or images (from tool results, Markdown image refs, `data:image/...` URLs, or local paths) from assistant replies via clickable `[copy]` / `[copy img]` badges, `/code`, or `/image`; render interactive workspace or agent-generated HTML/CSS/JS UIs inline via headless Chromium + Kitty/iTerm2 graphics (`window.tea.submit()` / `cancel()`).
 
 ### 7. Built-In Starter Stack
 
@@ -330,6 +330,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 |---|---|
 | `/tools [compact\|expanded\|default <compact\|expanded>\|default thinking <collapsed\|expanded>\|copy [cmd\|output\|both]\|status]` | Toggle compact bullet timeline vs code-block cards, copy full command/output, or persist defaults (`verbose` aliases `expanded`) |
 | `/code [number \| all]` | Preview and copy Markdown fenced code blocks from assistant replies |
+| `/image [number \| latest]` | Browse and copy images from assistant replies and tool results to the system clipboard |
 | `/html <file>` | Open and interact with a workspace HTML file inline via headless Chromium + Kitty/iTerm2 graphics |
 | `/footer [compact\|detailed\|on\|off\|status]` | Switch compact vs detailed TUI footer and per-turn telemetry (default: `compact`) |
 | `/suggestions [on\|manual\|off\|status\|model <provider/model\|reset>]` | Switch next-message ghost-text suggestion mode (`on`/`manual`/`off`) or configure model |

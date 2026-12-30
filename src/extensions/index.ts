@@ -95,7 +95,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerTerminalUxExtension(pi, env);
   registerAutoUpdateExtension(pi, env);
   registerTuiFooterExtension(pi, env);
-  registerCodeBlockCopyExtension(pi, undefined, transcriptViewport);
+  registerCodeBlockCopyExtension(pi, undefined, transcriptViewport, undefined, env);
   registerContextViewerExtension(pi);
   registerSnakeExtension(pi, env);
   registerNovelExtension(pi, env);

@@ -205,7 +205,7 @@ tea trust revoke [path]
   - **`ask_user`**：内联单选/多选澄清面板（1–4 个问题，内置 `Other…` 自由输入）。
   - **`/goal`**：内置 [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions)（MIT）自主目标循环，持续推进单个目标直至调用 `goal_complete`、`goal_blocked`、`goal_wait` 或触及预算上限。
 - **统一 MCP 集成（`/mcp` 与 `tea mcp`）**：由内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 驱动（接管 Pi 内置 `mcp` 扩展的同时完整保留 `codemode` 与 `tool_search`）。统一共享 `<TEA_HOME>/mcp.json`（及受信任项目的 `<cwd>/.pi/mcp.json`）、系统钥匙串 OAuth 2.1、同源 Bearer API Key 与可扩展外部凭据插件（`tea-mcp.credential/v1`，例如 Obot 设备码登录，不落明文 `mcp-auth.json`）、MCP Registry `v0.1` 动态发现（`tea mcp registry` / `tea mcp add --from-registry`，Registry 与 vMCP 严格独立授权），以及跨 `/reload` 常驻、与终端 `tea mcp` / `tea-mcp` CLI 复用的独立后台桥接。会话内输入 `/mcp` 可打开内联管理面板（外部插件设备码、OAuth 或掩码 Bearer 登录、共享同源安全登出、按需加载 Registry Catalog 浏览与安装、重连、`codemode`/`deferred`/`direct`/`hidden` 暴露模式切换、启停与日志查看），也可在终端使用 `tea mcp add|remove|list|login|logout|registry|auth provider` 管理。
-- **代码复制与内联交互 HTML（`/code`、`/html` 与 `html_view`）**：通过可点击 `[copy]` 按钮或 `/code` 一键预览并复制助手回复中的 Markdown 代码块；借助无头 Chromium + Kitty/iTerm2 终端图形协议在终端内直接渲染交互式 HTML/CSS/JS 页面（通过 `window.tea.submit()` / `cancel()` 回传结构化数据）。
+- **代码/图片复制与内联交互 HTML（`/code`、`/image`、`/html` 与 `html_view`）**：通过可点击 `[copy]` / `[copy img]` 按钮、`/code` 或 `/image` 一键预览并复制助手回复中的 Markdown 代码块及图片（支持工具结果内联图片、Markdown 图片、`data:image/...` 与本地图片路径写入系统剪贴板）；借助无头 Chromium + Kitty/iTerm2 终端图形协议在终端内直接渲染交互式 HTML/CSS/JS 页面（通过 `window.tea.submit()` / `cancel()` 回传结构化数据）。
 
 ### 7. 开箱即用的内置 Pack 套件
 
@@ -326,6 +326,7 @@ tea trust revoke [path]
 |---|---|
 | `/tools [compact\|expanded\|default <compact\|expanded>\|default thinking <collapsed\|expanded>\|copy [cmd\|output\|both]\|status]` | 切换紧凑时间线与代码块卡片、复制完整命令/输出，或持久化默认展示模式（`verbose` 等价于 `expanded`） |
 | `/code [number \| all]` | 预览并复制助手回复中的 Markdown 代码块 |
+| `/image [number \| latest]` | 浏览并将助手回复与工具结果中的图片复制到系统剪贴板 |
 | `/html <file>` | 通过无头 Chromium 与 Kitty/iTerm2 图形协议在终端内交互式打开工作区 HTML 文件 |
 | `/footer [compact\|detailed\|on\|off\|status]` | 切换紧凑/详细页脚与每轮遥测信息（默认 `compact`） |
 | `/suggestions [on\|manual\|off\|status\|model <provider/model\|reset>]` | 切换下一步幽灵文本建议模式（`on`/`manual`/`off`）或配置模型 |

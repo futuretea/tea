@@ -75,6 +75,10 @@ export function writeFileExclusive(filePath: string, content: string, mode = 0o6
   writeFileSync(filePath, content, { encoding: "utf8", flag: "wx", mode });
 }
 
+export function writeBinaryFileExclusive(filePath: string, content: Uint8Array, mode = 0o600): void {
+  writeFileSync(filePath, content, { flag: "wx", mode });
+}
+
 export function atomicWriteTextFile(
   filePath: string,
   content: string,

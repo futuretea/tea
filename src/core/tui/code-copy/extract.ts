@@ -1,4 +1,5 @@
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
+import { type ImageBarMeta, normalizeSupportedImageMime, sanitizeImageLabel } from "./image-io.js";
 
 export const CODEBLOCK_COPY_ENTRY_TYPE = "tea-codeblock-copy";
 
@@ -20,6 +21,9 @@ export interface CodeBlockCopyEntryData {
   readonly count: number;
   readonly langs: readonly string[];
   readonly lineCounts: readonly number[];
+  readonly imageCount?: number;
+  readonly imageLabels?: readonly string[];
+  readonly imageMimes?: readonly string[];
   readonly messageId?: string;
   readonly longReply?: boolean;
   readonly replyLines?: number;
@@ -148,15 +152,28 @@ function parseNonEmptyTrimmed(raw: unknown): string | undefined {
 export function buildCodeBlockCopyEntryData(
   blocks: readonly ExtractedCodeBlock[],
   messageId?: string,
-  options?: { readonly longReply?: boolean; readonly replyLines?: number; readonly copyReply?: boolean },
+  options?: {
+    readonly longReply?: boolean;
+    readonly replyLines?: number;
+    readonly copyReply?: boolean;
+    readonly images?: readonly ImageBarMeta[];
+  },
 ): CodeBlockCopyEntryData {
   const longReply = options?.longReply === true;
   const copyReply = options?.copyReply === true;
   const replyLines = parsePositiveInt(options?.replyLines);
+  const images = options?.images ?? [];
   return {
     count: blocks.length,
     langs: blocks.map((b) => b.lang),
     lineCounts: blocks.map((b) => b.lineCount),
+    ...(images.length > 0
+      ? {
+          imageCount: images.length,
+          imageLabels: images.map((img) => sanitizeImageLabel(img.label)),
+          imageMimes: images.map((img) => normalizeSupportedImageMime(img.mimeType) ?? "image/png"),
+        }
+      : {}),
     ...(messageId ? { messageId } : {}),
     ...(longReply ? { longReply: true } : {}),
     ...(longReply && replyLines !== undefined ? { replyLines } : {}),
@@ -172,31 +189,66 @@ function parseLineCounts(raw: unknown): number[] {
   return Array.isArray(raw) ? raw.map((item) => parsePositiveInt(item) ?? 1) : [];
 }
 
+function parseImageLabels(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.map((item) => (typeof item === "string" ? sanitizeImageLabel(item) : "img")) : [];
+}
+
+function parseImageMimes(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.map((item) => normalizeSupportedImageMime(item) ?? "image/png") : [];
+}
+
+function parseImageMetaFields(rec: { imageCount?: unknown; imageLabels?: unknown; imageMimes?: unknown }): {
+  readonly imageCount?: number;
+  readonly imageLabels?: readonly string[];
+  readonly imageMimes?: readonly string[];
+} {
+  const imageCount =
+    typeof rec.imageCount === "number" && Number.isInteger(rec.imageCount) && rec.imageCount > 0 ? rec.imageCount : 0;
+  if (imageCount === 0) return {};
+  return {
+    imageCount,
+    imageLabels: parseImageLabels(rec.imageLabels),
+    imageMimes: parseImageMimes(rec.imageMimes),
+  };
+}
+
+function parseReplyMetaFields(rec: { messageId?: unknown; longReply?: unknown; replyLines?: unknown; copyReply?: unknown }) {
+  const longReply = rec.longReply === true;
+  const copyReply = rec.copyReply === true;
+  const messageId = parseNonEmptyTrimmed(rec.messageId);
+  const replyLines = longReply ? parsePositiveInt(rec.replyLines) : undefined;
+  return {
+    ...(messageId ? { messageId } : {}),
+    ...(longReply ? { longReply: true } : {}),
+    ...(replyLines !== undefined ? { replyLines } : {}),
+    ...(copyReply ? { copyReply: true } : {}),
+  };
+}
+
 export function parseCodeBlockCopyEntryData(raw: unknown): CodeBlockCopyEntryData | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const rec = raw as {
     count?: unknown;
     langs?: unknown;
     lineCounts?: unknown;
+    imageCount?: unknown;
+    imageLabels?: unknown;
+    imageMimes?: unknown;
     messageId?: unknown;
     longReply?: unknown;
     replyLines?: unknown;
     copyReply?: unknown;
   };
-  const longReply = rec.longReply === true;
-  const copyReply = rec.copyReply === true;
   if (typeof rec.count !== "number" || !Number.isInteger(rec.count) || rec.count < 0) return undefined;
-  if (rec.count === 0 && !longReply && !copyReply) return undefined;
-  const messageId = parseNonEmptyTrimmed(rec.messageId);
-  const replyLines = parsePositiveInt(rec.replyLines);
+  const imageFields = parseImageMetaFields(rec);
+  const replyFields = parseReplyMetaFields(rec);
+  if (rec.count === 0 && !imageFields.imageCount && !replyFields.longReply && !replyFields.copyReply) return undefined;
   return {
     count: rec.count,
     langs: parseLangList(rec.langs),
     lineCounts: parseLineCounts(rec.lineCounts),
-    ...(messageId ? { messageId } : {}),
-    ...(longReply ? { longReply: true } : {}),
-    ...(longReply && replyLines !== undefined ? { replyLines } : {}),
-    ...(copyReply ? { copyReply: true } : {}),
+    ...imageFields,
+    ...replyFields,
   };
 }
 

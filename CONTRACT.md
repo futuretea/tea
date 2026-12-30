@@ -69,7 +69,7 @@ System-level primitives (#1, #6, #8, #17) are specified directly below; domain-h
 
 ### 1. Atomic FS & Lock
 
-- **Entry**: `src/core/fs-atomic.ts` (public root exports via `src/index.ts`: `createIfMissingAtomicWx`, `atomicWriteJsonFile`, `copyFileAtomicWithMode`, `acquireFileLockWithBackoff`; internal primitives: `validateRegularFileNoSymlink`, `atomicWriteTextFile`, `writeFileExclusive`, `updateJsonObjectFileLocked`).
+- **Entry**: `src/core/fs-atomic.ts` (public root exports via `src/index.ts`: `createIfMissingAtomicWx`, `atomicWriteJsonFile`, `copyFileAtomicWithMode`, `acquireFileLockWithBackoff`; internal primitives: `validateRegularFileNoSymlink`, `atomicWriteTextFile`, `writeFileExclusive`, `writeBinaryFileExclusive`, `updateJsonObjectFileLocked`).
 - **Invariants**:
   - Exclusive create (`wx`), temp+`chmodSync`+rename atomic text/JSON writes, mode-enforced file copies (`0600`), backoff-retried file locks, symlink/TOCTOU refusal (`symlinkPolicy: "refuse"` default; `"pre-resolved"` for `subagent/config-store.ts` dotfiles symlinks), and corrupt/non-object JSON preservation for shared state (`settings.json`, `tea.local.json`, `tea.config.json`, `models.json`, `update-state.json`).
   - `src/index.ts` re-exports only the 4 original public functions explicitly so internal write helpers do not expand the external package API.
