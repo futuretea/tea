@@ -2,6 +2,13 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.24.0] - 2026-12-29
+
+- Add KV-cache-safe lazy hierarchical disclosure for workspace `REVIEW.md` (inline) and `CONTRACT.md` (compact outline pointers), and inject user global rules plus deduplicated lazy workspace context into isolated subagents across same-session `resume`.
+- Add background `/pomo` (`/pomodoro`) Pomodoro timer with an inline Timer/Presets/Stats panel, below-editor countdown dock, completion alerts/Power Mode bursts, and atomic `<TEA_HOME>/pomo-state.json` persistence.
+- Support copying raster images from assistant replies and tool results to the OS clipboard via reply action bar `[copy img]` chips and the `/image` command and inline picker panel.
+- Upgrade `/voice` dictation and `/polish` with a DeepSeek ASR preset, Hold-Space push-to-talk with retryable audio stash and skip-polish controls, an interactive 3-tab `/voice` setup panel, a grouped `/polish model` picker, and a 2-row OKLCH acoustic spectrum bar.
+
 ## [0.23.0] - 2026-12-29
 
 - Add context-aware `/polish` prompt polishing and native terminal `/voice` dictation with in-memory WAV recording, live waveform bar, `/fm` auto-pause/resume, OpenAI-compatible STT presets, and `tea doctor` checks.
