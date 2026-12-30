@@ -15,12 +15,19 @@ import type {
 import { afterEach, describe, expect, it } from "vitest";
 import { runTeaMcpCommand } from "../../src/cli/mcp-command.js";
 import { resolveBundledToolBinary } from "../../src/core/config/bundled-tools.js";
-import { ensureTeaMcpSession, loginTeaMcpBearer } from "../../src/core/config/mcp/bridge-cli.js";
+import {
+  ensureTeaMcpSession,
+  loginTeaMcpBearer,
+  queryTeaMcpAuthProfiles,
+  queryTeaMcpSessions,
+} from "../../src/core/config/mcp/bridge-cli.js";
 import { loadNativeMcpConfig } from "../../src/core/config/mcp/config.js";
 import { startTeaMcpExecLogin } from "../../src/core/config/mcp/provider-cli.js";
 import { searchTeaMcpRegistry } from "../../src/core/config/mcp/registry-cli.js";
 import { buildEnsureInputFromEntry, resolveTeaMcpChildEnv } from "../../src/core/config/mcp/session-key.js";
+import type { FooterThemeAdapter } from "../../src/core/tui/tui-primitives.js";
 import { registerTeaMcpExtension } from "../../src/extensions/session/mcp/index.js";
+import { TeaMcpPanel } from "../../src/extensions/session/mcp/panel-host.js";
 import {
   type ManagedMcpServer,
   createMcpToolRegistryState,
@@ -91,6 +98,61 @@ function resolveObotExecCapableBins(): { teaMcpBin: string; obotPluginBin: strin
     if (probe.status === 0) return { teaMcpBin, obotPluginBin };
   }
   return undefined;
+}
+
+function resolveLifecycleTeaMcpBin(): { readonly bin: string; readonly supportsBoolishNoPrompt: boolean } | undefined {
+  const exeSuffix = process.platform === "win32" ? ".exe" : "";
+  const explicit = process.env.TEA_MCP_BIN?.trim();
+  const candidates: string[] = explicit
+    ? [explicit]
+    : [
+        resolve("..", "tea-mcp", "target", "debug", `tea-mcp${exeSuffix}`),
+        resolve("..", "tea-mcp", "target", "release", `tea-mcp${exeSuffix}`),
+      ];
+  if (!explicit) {
+    const bundled = resolveBundledToolBinary("tea-mcp", process.env);
+    if (bundled && bundled.prefixArgs.length === 0) candidates.push(bundled.command);
+  }
+
+  const probeHome = mkdtempSync(join(tmpdir(), "tea-mcp-probe-"));
+  try {
+    let fallback: { readonly bin: string; readonly supportsBoolishNoPrompt: boolean } | undefined;
+    for (const bin of candidates) {
+      if (!existsSync(bin)) continue;
+      // Probe a real subcommand (not --version, which short-circuits before parsing env flags in clap).
+      const boolishProbe = spawnSync(bin, ["session", "list", "--json"], {
+        env: { ...process.env, TEA_MCP_HOME: probeHome, TEA_MCP_NO_PROMPT: "1" },
+        encoding: "utf8",
+        timeout: 5_000,
+      });
+      if (boolishProbe.status === 0) {
+        return { bin, supportsBoolishNoPrompt: true };
+      }
+      if (!fallback) {
+        const regProbe = spawnSync(bin, ["registry", "--help"], { encoding: "utf8", timeout: 5_000 });
+        if (regProbe.status === 0) {
+          fallback = { bin, supportsBoolishNoPrompt: false };
+        }
+      }
+    }
+    return fallback;
+  } finally {
+    rmSync(probeHome, { recursive: true, force: true });
+  }
+}
+
+async function waitForPanelText(
+  panel: TeaMcpPanel,
+  predicate: (rendered: string) => boolean,
+  timeoutMs = 15_000,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const text = panel.render(110).join("\n");
+    if (predicate(text)) return text;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  return panel.render(110).join("\n");
 }
 
 function writeMockStdioMcpServer(dir: string): string {
@@ -1012,5 +1074,318 @@ describe.skipIf(!registryCapableBin)("cross-repo Obot Registry & same-origin Bea
       }
     },
     30_000,
+  );
+
+  const lifecycleTarget = resolveLifecycleTeaMcpBin();
+
+  it.skipIf(!lifecycleTarget || process.platform === "win32")(
+    "completes full closed-loop lifecycle across tea & tea-mcp without manual CLI, restart, or /reload: Catalog install -> guided auth -> 9 tools -> external CLI sync -> disable/enable/logout/uninstall + TEA_MCP_NO_PROMPT",
+    async () => {
+      const registryToken = "ok1-reg-only-token-isolated";
+      const vmcpToken = "ok1-siem-vmcp-only-token";
+      let baseUrl = "";
+      const siemTools = Array.from({ length: 9 }, (_, i) => ({
+        name: `siem_query_${i + 1}`,
+        description: `Read-only SIEM query ${i + 1}`,
+        inputSchema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+        annotations: { readOnlyHint: true },
+      }));
+
+      const server = createServer((req, res) => {
+        const urlPath = (req.url ?? "").split("?")[0] ?? "";
+        const auth = req.headers.authorization ?? "";
+        const entryJson = {
+          server: {
+            name: "local.localhost/vmcp1siem",
+            title: "SIEM",
+            description: "Security log analytics vMCP",
+            version: "latest",
+            remotes: [{ type: "streamable-http", url: `${baseUrl}/mcp-connect/vmcp1siem` }],
+          },
+        };
+        if (req.method === "GET" && (urlPath === "/v0.1/servers" || urlPath.startsWith("/v0.1/servers/"))) {
+          if (auth !== `Bearer ${registryToken}`) {
+            res.writeHead(401, { "Content-Type": "text/plain" });
+            res.end("registry unauthorized");
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(urlPath === "/v0.1/servers" ? JSON.stringify({ servers: [entryJson] }) : JSON.stringify(entryJson));
+          return;
+        }
+        if (urlPath === "/mcp-connect/vmcp1siem") {
+          // Strict least-privilege isolation: registry token MUST NOT unlock standalone vMCP!
+          if (auth !== `Bearer ${vmcpToken}`) {
+            res.writeHead(401, { "WWW-Authenticate": 'Bearer realm="SIEM-vMCP"' });
+            res.end("vmcp unauthorized");
+            return;
+          }
+          if (req.method === "GET") { res.writeHead(405, { Allow: "POST, DELETE" }); res.end(); return; }
+          if (req.method === "DELETE") { res.writeHead(204); res.end(); return; }
+          if (req.method === "POST") {
+            let body = "";
+            req.on("data", (c) => { body += String(c); });
+            req.on("end", () => {
+              const rpc = JSON.parse(body || "{}") as {
+                id?: unknown;
+                method?: string;
+                params?: { name?: string; arguments?: { q?: string } };
+              };
+              if (rpc.id === undefined) { res.writeHead(202); res.end(); return; }
+              if (rpc.method === "initialize") {
+                res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "siem-e2e-sess" });
+                res.end(JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: {
+                    protocolVersion: "2025-11-25",
+                    capabilities: { tools: {} },
+                    serverInfo: { name: "mock-siem-vmcp", version: "1.0.0" },
+                  },
+                }));
+                return;
+              }
+              if (rpc.method === "tools/list") {
+                res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "siem-e2e-sess" });
+                res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { tools: siemTools } }));
+                return;
+              }
+              if (rpc.method === "tools/call") {
+                res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "siem-e2e-sess" });
+                res.end(JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: { content: [{ type: "text", text: `${rpc.params?.name ?? ""}:${rpc.params?.arguments?.q ?? ""}` }] },
+                }));
+                return;
+              }
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "unknown method" } }));
+            });
+            return;
+          }
+        }
+        res.writeHead(404);
+        res.end("not found");
+      });
+
+      await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
+      baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      const teaHome = makeTempDir("tea-closed-loop-home-");
+      const repo = makeTempDir("tea-closed-loop-repo-");
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        TEA_HOME: teaHome,
+        TEA_MCP_BIN: lifecycleTarget!.bin,
+        TEA_MCP_CREDENTIAL_STORE: "encrypted-file",
+        TEA_MCP_STORE_PASSPHRASE: "tea-closed-loop-e2e-pass",
+        TEA_MCP_NO_PROMPT: lifecycleTarget!.supportsBoolishNoPrompt ? "1" : "true",
+      };
+      delete env.CI;
+
+      const plainTheme: FooterThemeAdapter = { fg: (_c, text) => text, bold: (text) => text };
+      const pi = createMockPi();
+      const ext = registerTeaMcpExtension(pi.pi, env);
+      expect(ext.active).toBe(true);
+      const manager = ext.manager!;
+      const notifications: string[] = [];
+      const mockCtx = {
+        cwd: repo,
+        hasUI: false,
+        ui: { notify: (msg: string) => { notifications.push(msg); } },
+      } as unknown as ExtensionContext;
+      const mockToolCtx = mockCtx as unknown as ExtensionToolContext;
+
+      try {
+        // 1. Register Obot Registry and store Registry-only credential at exact registry endpoint
+        expect(await runTeaMcpCommand(["registry", "add", "obot", baseUrl], repo, env)).toBe(0);
+        const regLogin = await loginTeaMcpBearer({
+          teaHome,
+          serverUrl: `${baseUrl}/v0.1/servers`,
+          token: registryToken,
+          env,
+        });
+        expect(regLogin.ok).toBe(true);
+
+        // Start Tea session (zero servers configured initially)
+        await pi.emit("session_start", {}, mockCtx);
+
+        // 2. Open /mcp Catalog TUI -> install SIEM vMCP -> auto-connect hits 401 -> guided Auth opens -> exact-URL Bearer login -> 9 tools register IMMEDIATELY!
+        const tui = { requestRender: () => {}, terminal: { rows: 30 } };
+        const panel = new TeaMcpPanel(manager, tui, plainTheme, teaHome, () => {}, { initialMode: "catalog" });
+        try {
+          await waitForPanelText(panel, (t) => t.includes("SIEM") && t.includes("[available]"));
+          panel.handleInput("\r");
+
+          // Guided auth opens automatically because Registry token does NOT unlock standalone vMCP!
+          const guided = await waitForPanelText(panel, (t) => t.includes("Sign in: siem") && t.includes("sign-in required"));
+          expect(guided).toContain("MCP Sign-In Method");
+          expect(manager.findServer("siem")?.state).toBe("needs-auth");
+
+          // Choose Bearer (2), press Tab to toggle to Exact URL only (not shared origin!), enter vMCP token and press Enter
+          panel.handleInput("2");
+          panel.handleInput("\t");
+          const exactView = panel.render(110).join("\n");
+          expect(exactView).toContain("[ ] Exact URL only");
+          panel.handleInput(vmcpToken);
+          panel.handleInput("\r");
+
+          const afterSignIn = await waitForPanelText(panel, (t) =>
+            t.includes("Signed in and connected") && t.includes("9 tools ready"),
+          );
+          expect(afterSignIn).toContain("siem [connected]");
+        } finally {
+          panel.dispose();
+        }
+
+        // Verify ALL 9 tools are immediately registered & callable in Pi WITHOUT restart or /reload!
+        const registeredSiemTools = [...pi.tools.values()].filter(
+          (t) => t.name.startsWith("mcp__siem__") && t.exposure !== "hidden",
+        );
+        expect(registeredSiemTools).toHaveLength(9);
+
+        const sections1: Record<string, string | undefined> = {};
+        await pi.emit("before_agent_start", { systemPromptOptions: { sections: sections1 } }, mockCtx);
+        expect(sections1.mcp_servers).toContain("mcp__siem (codemode)");
+        expect(pi.activeTools.has("codemode")).toBe(true);
+
+        const call1 = (await pi.tools.get("mcp__siem__siem_query_1")!.execute(
+          "c1",
+          { q: "alert-1" },
+          undefined,
+          undefined,
+          mockToolCtx,
+        )) as { content: Array<{ type: string; text?: string }> };
+        expect(call1.content[0]?.text).toBe("siem_query_1:alert-1");
+
+        // 3. Verify TEA_MCP_NO_PROMPT works cleanly through full `tea mcp list --json` -> real `tea-mcp` binary (real connected status!)
+        const listOut = spawnSync(
+          lifecycleTarget!.bin,
+          ["session", "list", "--json"],
+          { env: resolveTeaMcpChildEnv(teaHome, env), encoding: "utf8", timeout: 10_000 },
+        );
+        expect(listOut.status).toBe(0);
+        expect(listOut.stdout).toContain('"live"');
+        let cliListStdout = "";
+        const origWrite = process.stdout.write.bind(process.stdout);
+        process.stdout.write = ((chunk: unknown) => { cliListStdout += String(chunk); return true; }) as typeof process.stdout.write;
+        let cliListCode = -1;
+        try {
+          cliListCode = await runTeaMcpCommand(["list", "--json"], repo, env);
+        } finally {
+          process.stdout.write = origWrite;
+        }
+        expect(cliListCode).toBe(0);
+        const cliListPayload = JSON.parse(cliListStdout) as {
+          servers: Array<{ name: string; status: string; bridgeStatus: string; authStatus: string }>;
+          errors: string[];
+        };
+        expect(cliListPayload.errors).toEqual([]);
+        expect(cliListPayload.servers.find((s) => s.name === "siem")).toMatchObject({
+          status: "connected",
+          bridgeStatus: "live",
+          authStatus: "authorized",
+        });
+
+        // 4. Simulate Feedback #4: Running Agent is stuck in `needs-auth` (0 tools), then user logs in & connects via CLI externally
+        const signedOut = await manager.signOut("siem");
+        expect(signedOut.ok).toBe(true);
+        expect(manager.findServer("siem")?.state).toBe("needs-auth");
+        expect([...pi.tools.values()].filter((t) => t.name.startsWith("mcp__siem__") && t.exposure !== "hidden")).toHaveLength(0);
+
+        // External CLI logs in and ensures live bridge (simulating separate terminal CLI)
+        const cliReLogin = await loginTeaMcpBearer({
+          teaHome,
+          serverUrl: `${baseUrl}/mcp-connect/vmcp1siem`,
+          token: vmcpToken,
+          env,
+        });
+        expect(cliReLogin.ok).toBe(true);
+        const loadedCfg = loadNativeMcpConfig({ teaHome, cwd: repo, projectTrusted: false });
+        const siemEntry = loadedCfg.servers.find((s) => s.name === "siem")!;
+        const ensuredExternal = await ensureTeaMcpSession({
+          teaHome,
+          input: buildEnsureInputFromEntry(siemEntry, repo, env).input,
+          env,
+        });
+        expect(ensuredExternal.ok).toBe(true);
+
+        // Running Agent starts next turn (codemode already generated its prompt before reconciliation -> sections.codemode has no mcp__siem yet!)
+        const sectionsReconciled: Record<string, string | undefined> = { codemode: "namespaces: (none)" };
+        await pi.emit("before_agent_start", { systemPromptOptions: { sections: sectionsReconciled } }, mockCtx);
+        // Zero manual /mcp reconnect, zero restart, zero /reload -> all 9 tools are automatically back & announced on THIS turn!
+        expect(manager.findServer("siem")?.state).toBe("connected");
+        expect([...pi.tools.values()].filter((t) => t.name.startsWith("mcp__siem__") && t.exposure !== "hidden")).toHaveLength(9);
+        expect(sectionsReconciled.mcp_servers).toContain("mcp__siem (codemode)");
+
+        const call2 = (await pi.tools.get("mcp__siem__siem_query_9")!.execute(
+          "c2",
+          { q: "after-cli-sync" },
+          undefined,
+          undefined,
+          mockToolCtx,
+        )) as { content: Array<{ type: string; text?: string }> };
+        expect(call2.content[0]?.text).toBe("siem_query_9:after-cli-sync");
+
+        // 5. Full slash lifecycle: /mcp disable -> /mcp enable -> /mcp logout -> re-auth -> /mcp TUI uninstall (x -> y)
+        const mcpCmd = pi.commands.get("mcp")!;
+        await mcpCmd.handler("disable siem", mockCtx);
+        expect(manager.findServer("siem")?.state).toBe("disabled");
+        expect([...pi.tools.values()].filter((t) => t.name.startsWith("mcp__siem__") && t.exposure !== "hidden")).toHaveLength(0);
+
+        await mcpCmd.handler("enable siem", mockCtx);
+        expect(manager.findServer("siem")?.state).toBe("connected");
+        expect([...pi.tools.values()].filter((t) => t.name.startsWith("mcp__siem__") && t.exposure !== "hidden")).toHaveLength(9);
+
+        await mcpCmd.handler("logout siem", mockCtx);
+        expect(manager.findServer("siem")?.state).toBe("needs-auth");
+        // mcp.json still retains the server entry on logout!
+        expect(loadNativeMcpConfig({ teaHome, cwd: repo, projectTrusted: false }).servers.some((s) => s.name === "siem")).toBe(true);
+
+        // Re-login & reconnect before testing TUI uninstall
+        expect((await loginTeaMcpBearer({ teaHome, serverUrl: `${baseUrl}/mcp-connect/vmcp1siem`, token: vmcpToken, env })).ok).toBe(true);
+        expect(await manager.reconnect("siem")).toBeUndefined();
+        expect(manager.findServer("siem")?.state).toBe("connected");
+
+        // Uninstall via /mcp TUI (`x` -> `y`): removes mcp.json, stops bridge, hides all 9 tools, KEEPS Keychain credentials!
+        const panel2 = new TeaMcpPanel(manager, tui, plainTheme, teaHome, () => {}, { initialMode: "list" });
+        try {
+          panel2.handleInput("x");
+          await waitForPanelText(panel2, (t) => t.includes("Confirm Uninstall MCP Server"));
+          panel2.handleInput("y");
+          await waitForPanelText(panel2, (t) => t.includes('Uninstalled "siem" (Keychain credentials kept)'));
+        } finally {
+          panel2.dispose();
+        }
+
+        expect(manager.findServer("siem")).toBeUndefined();
+        expect(loadNativeMcpConfig({ teaHome, cwd: repo, projectTrusted: false }).servers.some((s) => s.name === "siem")).toBe(false);
+        expect([...pi.tools.values()].filter((t) => t.name.startsWith("mcp__siem__") && t.exposure !== "hidden")).toHaveLength(0);
+
+        // Bridge is closed AND Keychain credentials are preserved (distinct from logout!)
+        const sessAfterUninstall = await queryTeaMcpSessions({ teaHome, env });
+        expect(sessAfterUninstall.ok).toBe(true);
+        if (sessAfterUninstall.ok) {
+          expect(sessAfterUninstall.sessions.some((s) => s.name === "siem" && s.status === "live")).toBe(false);
+        }
+        const profilesAfterUninstall = await queryTeaMcpAuthProfiles({ teaHome, env });
+        expect(profilesAfterUninstall.ok).toBe(true);
+        if (profilesAfterUninstall.ok) {
+          expect(profilesAfterUninstall.profiles.some((p) => p.serverUrl === `${baseUrl}/mcp-connect/vmcp1siem`)).toBe(true);
+        }
+
+        // Agent prompt no longer advertises removed server without restart or /reload
+        const sectionsAfterUninstall: Record<string, string | undefined> = {};
+        await pi.emit("before_agent_start", { systemPromptOptions: { sections: sectionsAfterUninstall } }, mockCtx);
+        expect(sectionsAfterUninstall.mcp_servers).toBeUndefined();
+
+        await pi.emit("session_shutdown", {}, mockCtx);
+      } finally {
+        await runTeaMcpCommand(["remove", "siem"], repo, env).catch(() => undefined);
+        await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+      }
+    },
+    45_000,
   );
 });

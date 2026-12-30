@@ -1,8 +1,8 @@
 import {
-  closeTeaMcpSession,
-  listTeaMcpAuthProfiles,
-  listTeaMcpSessions,
+  closeTeaMcpSessionDetailed,
   logoutTeaMcpOAuth,
+  queryTeaMcpAuthProfiles,
+  queryTeaMcpSessions,
 } from "../core/config/mcp/bridge-cli.js";
 import {
   type NativeMcpExposure,
@@ -220,10 +220,7 @@ async function persistRegistryAddResult(params: {
 }): Promise<number> {
   const targetPath = params.local ? resolveProjectMcpConfigPath(params.cwd) : resolveGlobalMcpConfigPath(params.teaHome);
   const saved = await upsertMcpServerConfig(targetPath, params.alias, params.config);
-  if (!saved.ok) {
-    process.stderr.write(`[tea mcp] Failed to update ${targetPath}: ${saved.error}\n`);
-    return 1;
-  }
+  if (!saved.ok) { process.stderr.write(`[tea mcp] Failed to update ${targetPath}: ${saved.error}\n`); return 1; }
   const verb = saved.replaced ? "Updated" : "Added";
   process.stdout.write(
     `${verb} MCP server "${safeCliText(params.alias)}" from registry "${safeCliText(params.registryLabel)}" in ${safeCliText(targetPath)} (${safeCliText(params.config.url)}, exposure: ${params.config.exposure ?? "codemode"}).\n`,
@@ -253,9 +250,7 @@ function validateShownConnectableUrl(
   }
   const urlCheck = validateDiscoveredRemoteUrl(info.connectUrl, registryBaseUrl);
   if (!urlCheck.ok) {
-    process.stderr.write(
-      `[tea mcp] Blocked remote URL for "${safeCliText(info.name)}": ${safeCliText(urlCheck.reason)}.\n`,
-    );
+    process.stderr.write(`[tea mcp] Blocked remote URL for "${safeCliText(info.name)}": ${safeCliText(urlCheck.reason)}.\n`);
     return { ok: false, exitCode: 4 };
   }
   return { ok: true, connectUrl: info.connectUrl };
@@ -277,13 +272,8 @@ export async function runAddFromRegistry(
   const matchedRegistry = regList.ok ? regList.registries.find((r) => r.name === target.registry) : undefined;
   const registryBaseUrl = matchedRegistry?.baseUrl ?? (target.registry.includes("://") ? target.registry : undefined);
   const shown = await showTeaMcpRegistryServer({
-    teaHome,
-    server: target.server,
-    registry: target.registry,
-    profile: parsed.profile,
-    noProfile: parsed.noProfile,
-    insecure: parsed.insecure,
-    env,
+    teaHome, server: target.server, registry: target.registry,
+    profile: parsed.profile, noProfile: parsed.noProfile, insecure: parsed.insecure, env,
   });
   if (!shown.ok) {
     process.stderr.write(`[tea mcp] ${safeCliText(shown.message)}\n`);
@@ -295,21 +285,12 @@ export async function runAddFromRegistry(
   if (!validated.ok) return validated.exitCode;
 
   const config = buildRegistryHttpConfig({
-    connectUrl: validated.connectUrl,
-    description: info.description,
-    title: info.title,
-    parsed,
-    matchedRegistry,
+    connectUrl: validated.connectUrl, description: info.description, title: info.title, parsed, matchedRegistry,
   });
   return await persistRegistryAddResult({
     alias: target.aliasOverride?.trim() || info.suggestedName || "mcp",
-    config,
-    local: parsed.local,
-    registryLabel: info.registry,
-    configurationRequired: info.configurationRequired,
-    configurationMessage: info.configurationMessage,
-    teaHome,
-    cwd,
+    config, local: parsed.local, registryLabel: info.registry,
+    configurationRequired: info.configurationRequired, configurationMessage: info.configurationMessage, teaHome, cwd,
   });
 }
 
@@ -352,6 +333,28 @@ export function resolveLoginServerUrl(params: {
   return origin ? (resolveOriginRoot(target) ?? target) : target;
 }
 
+async function collectLiveOriginSessionNames(params: {
+  readonly originUrl: string;
+  readonly effectiveProfile: string;
+  readonly teaHome: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly sessionsToClose: Set<string>;
+}): Promise<void> {
+  const sessionsRes = await queryTeaMcpSessions({ teaHome: params.teaHome, env: params.env });
+  if (!sessionsRes.ok) {
+    process.stderr.write(
+      `[tea mcp] Warning: failed to list live sessions during logout: ${safeCliText(sessionsRes.message)}\n`,
+    );
+    return;
+  }
+  for (const sess of sessionsRes.sessions) {
+    const sessProfile = sess.profile ?? "default";
+    if (sess.target && sessProfile === params.effectiveProfile && isSameOrigin(sess.target, params.originUrl)) {
+      params.sessionsToClose.add(sess.name);
+    }
+  }
+}
+
 export async function closeOriginMatchingBridges(params: {
   readonly originUrl: string;
   readonly effectiveProfile: string;
@@ -370,16 +373,16 @@ export async function closeOriginMatchingBridges(params: {
       sessionsToClose.add(resolveBridgeSessionName(entry, cwd));
     }
   }
-  const liveSessions = await listTeaMcpSessions({ teaHome, env });
-  for (const sess of liveSessions) {
-    const sessProfile = sess.profile ?? "default";
-    if (sess.target && sessProfile === effectiveProfile && isSameOrigin(sess.target, originUrl)) {
-      sessionsToClose.add(sess.name);
-    }
-  }
+  await collectLiveOriginSessionNames({ originUrl, effectiveProfile, teaHome, env, sessionsToClose });
   let closed = 0;
   for (const sessionName of sessionsToClose) {
-    if (await closeTeaMcpSession({ teaHome, sessionName, env })) closed += 1;
+    const closeRes = await closeTeaMcpSessionDetailed({ teaHome, sessionName, env });
+    if (closeRes.ok && closeRes.closed) closed += 1;
+    else if (!closeRes.ok) {
+      process.stderr.write(
+        `[tea mcp] Warning: failed to close bridge "${safeCliText(sessionName)}": ${safeCliText(closeRes.message)}\n`,
+      );
+    }
   }
   return closed;
 }
@@ -452,11 +455,18 @@ export async function runRegistryLogout(
   const oauthUrl = buildRegistryOAuthUrl(registry.baseUrl);
   const originUrl = resolveOriginRoot(registry.baseUrl) ?? registry.baseUrl;
   if (originOnly) return await executeRegistryOriginLogout({ originUrl, effectiveProfile, teaHome, cwd, env });
-  const profiles = await listTeaMcpAuthProfiles({ teaHome, env });
-  if (profiles.some((p) => p.profile === effectiveProfile && p.serverUrl === oauthUrl)) {
+  const profilesRes = await queryTeaMcpAuthProfiles({ teaHome, env });
+  if (!profilesRes.ok) {
+    process.stderr.write(`[tea mcp] Failed to inspect auth profiles: ${safeCliText(profilesRes.message)}\n`);
+    return 1;
+  }
+  const oauthComparable = normalizeComparableUrl(oauthUrl);
+  const originComparable = normalizeComparableUrl(originUrl);
+  const profiles = profilesRes.profiles;
+  if (profiles.some((p) => p.profile === effectiveProfile && normalizeComparableUrl(p.serverUrl) === oauthComparable)) {
     return await logoutSingleRegistryUrl({ registryName: registry.name, serverUrl: oauthUrl, effectiveProfile, teaHome, env });
   }
-  if (!profiles.some((p) => p.grant === "bearer" && p.profile === effectiveProfile && p.serverUrl === originUrl)) {
+  if (!profiles.some((p) => p.grant === "bearer" && p.profile === effectiveProfile && normalizeComparableUrl(p.serverUrl) === originComparable)) {
     process.stdout.write(`No stored Keychain profile "${safeCliText(effectiveProfile)}" for registry "${safeCliText(registry.name)}".\n`);
     return 0;
   }
@@ -499,8 +509,12 @@ export async function closeLoggedOutBridges(params: {
     return await closeOriginMatchingBridges({ originUrl: params.originRoot, effectiveProfile: params.effectiveProfile, teaHome: params.teaHome, cwd: params.cwd, env: params.env });
   }
   if (!params.entry) return 0;
-  const closed = await closeTeaMcpSession({ teaHome: params.teaHome, sessionName: resolveBridgeSessionName(params.entry, params.cwd), env: params.env });
-  return closed ? 1 : 0;
+  const closeRes = await closeTeaMcpSessionDetailed({ teaHome: params.teaHome, sessionName: resolveBridgeSessionName(params.entry, params.cwd), env: params.env });
+  if (!closeRes.ok) {
+    process.stderr.write(`[tea mcp] Warning: failed to close bridge: ${safeCliText(closeRes.message)}\n`);
+    return 0;
+  }
+  return closeRes.closed ? 1 : 0;
 }
 
 export async function findSharedOriginBearerWarning(params: {
@@ -509,17 +523,22 @@ export async function findSharedOriginBearerWarning(params: {
   readonly effectiveProfile: string;
   readonly teaHome: string;
   readonly env: NodeJS.ProcessEnv;
-}): Promise<string | undefined> {
+}): Promise<{ readonly notice?: string; readonly error?: string }> {
   const originRoot = resolveOriginRoot(params.rawUrl);
-  if (!originRoot || originRoot === params.rawUrl) return undefined;
-  const profiles = await listTeaMcpAuthProfiles({ teaHome: params.teaHome, env: params.env });
-  const sharedBearer = profiles.find(
-    (p) => p.grant === "bearer" && p.profile === params.effectiveProfile && p.serverUrl === originRoot,
+  if (!originRoot || normalizeComparableUrl(originRoot) === normalizeComparableUrl(params.rawUrl)) return {};
+  const profilesRes = await queryTeaMcpAuthProfiles({ teaHome: params.teaHome, env: params.env });
+  if (!profilesRes.ok) {
+    return { error: `Failed to inspect auth profiles for shared origin check: ${profilesRes.message}` };
+  }
+  const originComparable = normalizeComparableUrl(originRoot);
+  const sharedBearer = profilesRes.profiles.find(
+    (p) => p.grant === "bearer" && p.profile === params.effectiveProfile && normalizeComparableUrl(p.serverUrl) === originComparable,
   );
-  if (!sharedBearer) return undefined;
+  if (!sharedBearer) return {};
   const profileArg = params.effectiveProfile === "default" ? "" : ` --profile ${safeCliText(params.effectiveProfile)}`;
-  return (
-    `No per-server credential for "${safeCliText(params.target)}" (profile "${safeCliText(params.effectiveProfile)}"); it uses a shared origin bearer token for ${safeCliText(originRoot)}.\n` +
-    `To sign out all servers on that origin, run: tea mcp logout ${safeCliText(originRoot)}${profileArg}\n`
-  );
+  return {
+    notice:
+      `No per-server credential for "${safeCliText(params.target)}" (profile "${safeCliText(params.effectiveProfile)}"); it uses a shared origin bearer token for ${safeCliText(originRoot)}.\n` +
+      `To sign out all servers on that origin, run: tea mcp logout ${safeCliText(originRoot)}${profileArg}\n`,
+  };
 }

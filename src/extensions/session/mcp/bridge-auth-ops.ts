@@ -3,8 +3,8 @@ import { join } from "node:path";
 import {
   type TeaMcpEnsureResult,
   type TeaMcpOAuthLoginHandle,
-  listTeaMcpAuthProfiles,
   logoutTeaMcpOAuth,
+  queryTeaMcpAuthProfiles,
   startTeaMcpOAuthLogin,
 } from "../../../core/config/mcp/bridge-cli.js";
 import {
@@ -19,9 +19,11 @@ import {
   type TeaMcpRegistrySearchItem,
   deriveRegistryAliasFromUrl,
   isSameOrigin,
+  normalizeComparableUrl,
   resolveOriginRoot,
   validateDiscoveredRemoteUrl,
 } from "../../../core/config/mcp/registry-cli.js";
+import { isAuthTimestampExpired } from "../../../core/config/mcp/status.js";
 import { redactHighConfidenceSecrets } from "../../../core/guard/secret-redact.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../../core/tui/tui-primitives.js";
@@ -44,16 +46,18 @@ export function resetManagedServerAuthState(server: ManagedMcpServer): void {
   server.authProvider = undefined;
   server.authServerUrl = undefined;
   server.authOriginFallback = undefined;
+  server.authExpiresAt = undefined;
 }
 
 export function renderMcpListNotices(params: {
   readonly teaHome: string;
   readonly warnings: readonly string[];
   readonly errors: readonly string[];
+  readonly probeErrors?: readonly string[];
   readonly width: number;
   readonly theme: FooterThemeAdapter;
 }): string[] {
-  const { teaHome, warnings, errors, width, theme } = params;
+  const { teaHome, warnings, errors, probeErrors = [], width, theme } = params;
   const notices: string[] = [];
   if (existsSync(join(teaHome, "mcp-auth.json"))) {
     notices.push(
@@ -69,6 +73,9 @@ export function renderMcpListNotices(params: {
   }
   for (const err of errors.slice(0, 2)) {
     notices.push(truncateAnsiToWidth(`  ${theme.fg("error", `Config error: ${sanitizeTerminalInlineText(err)}`)}`, width, "…"));
+  }
+  for (const err of probeErrors.slice(0, 2)) {
+    notices.push(truncateAnsiToWidth(`  ${theme.fg("error", `Status error: ${sanitizeTerminalInlineText(err)}`)}`, width, "…"));
   }
   return notices;
 }
@@ -144,10 +151,14 @@ export async function signOutManagedServer(params: {
   }
   if (!res.removed) {
     const originRoot = resolveOriginRoot(cfg.url);
-    if (originRoot && originRoot !== cfg.url) {
-      const profiles = await listTeaMcpAuthProfiles({ teaHome, env });
-      const shared = profiles.find(
-        (p) => p.grant === "bearer" && p.profile === profile && p.serverUrl === originRoot,
+    if (originRoot && normalizeComparableUrl(originRoot) !== normalizeComparableUrl(cfg.url)) {
+      const profilesRes = await queryTeaMcpAuthProfiles({ teaHome, env });
+      if (!profilesRes.ok) {
+        return { ok: false, message: `Failed to inspect auth profiles: ${profilesRes.message}` };
+      }
+      const originComparable = normalizeComparableUrl(originRoot);
+      const shared = profilesRes.profiles.find(
+        (p) => p.grant === "bearer" && p.profile === profile && normalizeComparableUrl(p.serverUrl) === originComparable,
       );
       if (shared) {
         return { ok: false, sharedOrigin: { origin: originRoot, profile } };
@@ -258,22 +269,62 @@ export function formatToolAnnotationTag(ann: ManagedMcpServer["tools"][number]["
 export function formatServerAuthSummary(server: ManagedMcpServer): string | undefined {
   if (!server.authGrant) return undefined;
   const grant = sanitizeTerminalInlineText(server.authGrant);
+  const expSuffix = server.authExpiresAt
+    ? isAuthTimestampExpired(server.authExpiresAt)
+      ? " [expired]"
+      : ` [exp ${sanitizeTerminalInlineText(server.authExpiresAt)}]`
+    : "";
   if (server.authProvider) {
-    return `${grant} (${sanitizeTerminalInlineText(server.authProvider)})`;
+    return `${grant} (${sanitizeTerminalInlineText(server.authProvider)})${expSuffix}`;
   }
   if (server.authOriginFallback && server.authServerUrl) {
-    return `${grant} (shared ${sanitizeTerminalInlineText(server.authServerUrl)})`;
+    return `${grant} (shared ${sanitizeTerminalInlineText(server.authServerUrl)})${expSuffix}`;
   }
-  return grant;
+  return `${grant}${expSuffix}`;
+}
+
+export function formatShortServerError(raw: string | undefined, maxChars = 72): string {
+  // Always redact full multi-line error text BEFORE splitting/slicing so multi-line secrets (e.g. PEM keys) never leak.
+  const redacted = redactHighConfidenceSecrets(raw ?? "").text;
+  const first = sanitizeTerminalInlineText(redacted.split(/\r?\n/, 1)[0] ?? "").trim();
+  if (!first) return "connection failed";
+  return first.length > maxChars ? `${first.slice(0, maxChars - 1)}…` : first;
+}
+
+export function formatListServerMeta(server: ManagedMcpServer): string {
+  const exp = server.entry.config.exposure ?? "codemode";
+  if (server.state === "connected") return `(${exp}, ${server.tools.length} tools)`;
+  if (server.state === "needs-auth") return `(${exp}, sign-in required — press l)`;
+  if (server.state === "failed") return `(${exp}, ${formatShortServerError(server.error, 48)})`;
+  if (server.state === "disconnected") return `(${exp}, disconnected — press r)`;
+  if (server.state === "disabled") return `(${exp}, disabled — press d)`;
+  return `(${exp}, connecting…)`;
+}
+
+export function formatCatalogItemBadge(
+  item: TeaMcpRegistrySearchItem,
+  registryBaseUrl: string,
+  installedByUrl: ReadonlyMap<string, ManagedMcpServer>,
+  theme: FooterThemeAdapter,
+): string {
+  const remote = inspectCatalogItemRemote(item, registryBaseUrl);
+  if (!remote.connectable) {
+    return remote.blocked ? theme.fg("error", "[blocked]") : theme.fg("dim", "[unsupported]");
+  }
+  const installed = installedByUrl.get(normalizeComparableUrl(remote.url));
+  if (!installed) return theme.fg("accent", "[available]");
+  const stateBadge = theme.fg(formatStateTone(installed.state), `[${installed.state}]`);
+  return `${theme.fg("success", "[installed]")} ${stateBadge}`;
 }
 
 export function formatMcpPlainStatusFromSnapshot(params: {
   readonly servers: readonly ManagedMcpServer[];
   readonly warnings: readonly string[];
   readonly errors: readonly string[];
+  readonly probeErrors?: readonly string[];
   readonly teaHome: string;
 }): string {
-  const { servers, warnings, errors, teaHome } = params;
+  const { servers, warnings, errors, probeErrors = [], teaHome } = params;
   const lines: string[] = [];
   if (servers.length === 0) {
     lines.push("No MCP servers configured. Add one with: tea mcp add <name> --url <url> (or /mcp catalog)");
@@ -282,9 +333,11 @@ export function formatMcpPlainStatusFromSnapshot(params: {
     for (const s of servers) {
       const exp = s.entry.config.exposure ?? "codemode";
       const toolsInfo = s.state === "connected" ? `, ${s.tools.length} tools` : "";
+      const authSummary = formatServerAuthSummary(s);
+      const authInfo = authSummary ? `, auth: ${authSummary}` : "";
       const errInfo = s.error ? ` — ${sanitizeTerminalInlineText(redactHighConfidenceSecrets(s.error).text)}` : "";
       lines.push(
-        `- ${sanitizeTerminalInlineText(s.entry.name)} [${s.state}] (${exp}${toolsInfo}) ${sanitizeTerminalInlineText(formatServerTarget(s))}${errInfo}`,
+        `- ${sanitizeTerminalInlineText(s.entry.name)} [${s.state}] (${exp}${toolsInfo}${authInfo}) ${sanitizeTerminalInlineText(formatServerTarget(s))}${errInfo}`,
       );
     }
   }
@@ -293,5 +346,6 @@ export function formatMcpPlainStatusFromSnapshot(params: {
   }
   for (const warn of warnings) lines.push(`warning: ${sanitizeTerminalInlineText(warn)}`);
   for (const err of errors) lines.push(`error: ${sanitizeTerminalInlineText(err)}`);
+  for (const err of probeErrors) lines.push(`status error: ${sanitizeTerminalInlineText(err)}`);
   return lines.join("\n");
 }

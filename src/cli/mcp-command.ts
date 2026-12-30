@@ -3,22 +3,18 @@ import { resolveBundledToolBinary } from "../core/config/bundled-tools.js";
 import {
   type NativeMcpServerEntry,
   loadNativeMcpConfig,
-  removeMcpServerConfig,
   resolveGlobalMcpConfigPath,
   resolveMcpConfigValue,
   resolveProjectMcpConfigPath,
   upsertMcpServerConfig,
 } from "../core/config/mcp/config.js";
 import {
-  closeTeaMcpSession,
   ensureTeaMcpSession,
-  listTeaMcpSessions,
   logoutTeaMcpOAuth,
 } from "../core/config/mcp/bridge-cli.js";
-import { type TeaMcpRegistryRecord, resolveOriginRoot } from "../core/config/mcp/registry-cli.js";
+import type { TeaMcpRegistryRecord } from "../core/config/mcp/registry-cli.js";
 import {
   buildEnsureInputFromEntry,
-  resolveBridgeSessionName,
   resolveTeaMcpChildEnv,
 } from "../core/config/mcp/session-key.js";
 import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
@@ -27,6 +23,12 @@ import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import { verifyProjectTrust } from "../core/trust-ledger.js";
 import { runBundledToolCommand } from "./bundled-tool.js";
 import { parseAddArgs } from "./mcp-add-args.js";
+import {
+  runMcpList,
+  runMcpReconnect,
+  runMcpRemove,
+  runMcpToggleEnabled,
+} from "./mcp-lifecycle.js";
 import {
   closeLoggedOutBridges,
   findConfiguredRegistry,
@@ -67,10 +69,12 @@ const TEA_MCP_HELP = [
   "  tea mcp add <server> [options] --url <url>          Add or update an HTTP MCP server in mcp.json",
   "  tea mcp add <server> [options] -- <cmd> [args...]   Add or update a stdio MCP server in mcp.json",
   "  tea mcp add --from-registry <alias>/<server> [name] Install an HTTP server from a configured MCP Registry",
-  "  tea mcp remove <server> [-l|--local]                Remove a server from mcp.json and close its bridge",
-  "  tea mcp list [--json]                               Show configured mcp.json servers & live tea-mcp bridges",
+  "  tea mcp remove|uninstall <server> [-l|--local]      Uninstall a server from mcp.json & stop bridge (keeps credentials)",
+  "  tea mcp enable|disable <server> [-l|--local]        Enable or disable a server in mcp.json (project override with -l)",
+  "  tea mcp reconnect [server] [-l|--local]             Ensure/reconnect one or all enabled MCP server bridges",
+  "  tea mcp list [--json]                               Show unified config, auth & bridge status for MCP servers",
   "  tea mcp login <server|registry|url> [auth-options]  Sign in (OAuth 2.1, --grant bearer, or --grant exec --provider)",
-  "  tea mcp logout <server|registry|url> [--origin]     Remove Keychain credentials & close bridge",
+  "  tea mcp logout <server|registry|url> [--origin]     Revoke Keychain credentials & close bridge (keeps mcp.json entry)",
   "",
   "Direct tea-mcp bridge, registry & CLI commands (same Keychain & live sessions):",
   "  tea mcp registry <add|list|remove|search|show>",
@@ -118,107 +122,6 @@ async function runAdd(
     `${res.replaced ? "Updated" : "Added"} MCP server "${parsed.server}" in ${targetPath} (exposure: ${parsed.config.exposure ?? "codemode"}).\n`,
   );
   return 0;
-}
-
-async function runRemove(
-  args: readonly string[],
-  teaHome: string,
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-): Promise<number> {
-  let local = false;
-  let server: string | undefined;
-  for (const arg of args) {
-    if (arg === "-l" || arg === "--local") local = true;
-    else if (!arg.startsWith("-") && !server) server = arg;
-  }
-  if (!server) {
-    process.stderr.write("[tea mcp] Usage: tea mcp remove <server> [-l|--local]\n");
-    return 1;
-  }
-  const targetPath = local ? resolveProjectMcpConfigPath(cwd) : resolveGlobalMcpConfigPath(teaHome);
-  const loaded = loadNativeMcpConfig({ teaHome, cwd, projectTrusted: local });
-  const targetScope = local ? "project" : "global";
-  const existing = loaded.servers.find((s) => s.name === server && s.scope === targetScope);
-  const res = await removeMcpServerConfig(targetPath, server);
-  if (!res.ok) {
-    process.stderr.write(`[tea mcp] Failed to remove "${server}": ${res.error}\n`);
-    return 1;
-  }
-  if (!res.removed) {
-    process.stderr.write(`[tea mcp] Server "${server}" not found in ${targetPath}.\n`);
-    return 1;
-  }
-  if (existing) {
-    await closeTeaMcpSession({ teaHome, sessionName: resolveBridgeSessionName(existing, cwd), env });
-  }
-  process.stdout.write(`Removed MCP server "${server}" from ${targetPath}.\n`);
-  return 0;
-}
-
-function printPlainList(
-  configured: ReadonlyArray<{ name: string; scope: string; enabled: boolean; exposure: string; target: string; bridgeStatus: string }>,
-  adhocSessions: ReadonlyArray<{ name: string; status: string; target?: string }>,
-  errors: readonly string[],
-): void {
-  if (configured.length === 0 && adhocSessions.length === 0 && errors.length === 0) {
-    process.stdout.write("No MCP servers configured. Add one with: tea mcp add <name> --url <url>\n");
-    return;
-  }
-  for (const s of configured) {
-    const state = !s.enabled ? "disabled" : s.bridgeStatus;
-    process.stdout.write(
-      `${sanitizeTerminalInlineText(s.name)} [${state}] (${s.exposure}, ${s.scope}) ${sanitizeTerminalInlineText(s.target)}\n`,
-    );
-  }
-  for (const s of adhocSessions) {
-    process.stdout.write(
-      `${sanitizeTerminalInlineText(s.name)} [${sanitizeTerminalInlineText(s.status)}] (ad-hoc session) ${sanitizeTerminalInlineText(s.target ?? "")}\n`,
-    );
-  }
-  for (const err of errors) {
-    process.stderr.write(`error: ${sanitizeTerminalInlineText(err)}\n`);
-  }
-}
-
-async function runList(
-  args: readonly string[],
-  teaHome: string,
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-): Promise<number> {
-  const jsonMode = args.includes("--json");
-  const projectTrusted = verifyProjectTrust(teaHome, cwd).status === "trusted";
-  const loaded = loadNativeMcpConfig({ teaHome, cwd, projectTrusted });
-  const liveSessions = await listTeaMcpSessions({ teaHome, env });
-  const liveByName = new Map(liveSessions.map((s) => [s.name, s]));
-  const matchedSessions = new Set<string>();
-
-  const configured = loaded.servers.map((entry) => {
-    const sessionName = resolveBridgeSessionName(entry, cwd);
-    const live = liveByName.get(sessionName);
-    if (live) matchedSessions.add(sessionName);
-    return {
-      name: entry.name,
-      scope: entry.override ? "global+project" : entry.scope,
-      enabled: entry.config.enabled !== false,
-      exposure: entry.config.exposure ?? "codemode",
-      target: "url" in entry.config ? entry.config.url : [entry.config.command, ...(entry.config.args ?? [])].join(" "),
-      sessionName,
-      bridgeStatus: live?.status ?? "stopped",
-      protocolVersion: live?.protocolVersion ?? null,
-    };
-  });
-  const adhocSessions = liveSessions.filter((s) => !matchedSessions.has(s.name));
-
-  if (jsonMode) {
-    process.stdout.write(
-      `${JSON.stringify({ sources: loaded.sources, servers: configured, adhocSessions, warnings: loaded.warnings, errors: loaded.errors }, null, 2)}\n`,
-    );
-    return loaded.errors.length > 0 ? 1 : 0;
-  }
-  printPlainList(configured, adhocSessions, loaded.errors);
-  return loaded.errors.length > 0 ? 1 : 0;
 }
 
 function findConfiguredEntry(
@@ -357,6 +260,41 @@ function resolveLoginExtraEnv(
   }
 }
 
+async function ensureBridgeAfterLogin(params: {
+  readonly entry: NativeMcpServerEntry;
+  readonly passthrough: readonly string[];
+  readonly teaHome: string;
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+}): Promise<number> {
+  const { entry, passthrough, teaHome, cwd, env } = params;
+  const safeName = sanitizeTerminalInlineText(entry.name);
+  let ensured;
+  try {
+    const { input } = buildEnsureInputFromEntry(entry, cwd, env);
+    ensured = await ensureTeaMcpSession({ teaHome, env, input: { ...input, autoOauth: true } });
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    const safeErr = sanitizeTerminalInlineText(redactHighConfidenceSecrets(raw).text);
+    process.stderr.write(`[tea mcp] Signed in "${safeName}", but connecting bridge failed: ${safeErr}\n`);
+    return 1;
+  }
+  if (!ensured.ok) {
+    const safeMsg = sanitizeTerminalInlineText(redactHighConfidenceSecrets(ensured.message).text);
+    const safeHint = ensured.hint
+      ? ` (${sanitizeTerminalInlineText(redactHighConfidenceSecrets(ensured.hint).text)})`
+      : "";
+    process.stderr.write(
+      `[tea mcp] Signed in "${safeName}", but connecting bridge failed: ${safeMsg}${safeHint}\n`,
+    );
+    return ensured.needsAuth ? 4 : 1;
+  }
+  if (!hasCliFlag(passthrough, "--json")) {
+    process.stdout.write(`Connected bridge "${safeName}" (${ensured.status}).\n`);
+  }
+  return 0;
+}
+
 async function runLogin(
   args: readonly string[],
   teaHome: string,
@@ -393,14 +331,8 @@ async function runLogin(
     secretEnv.extraEnv,
   );
   if (code !== 0) return code;
-
   if (entry && "url" in entry.config && entry.config.enabled !== false) {
-    try {
-      const { input } = buildEnsureInputFromEntry(entry, cwd, env);
-      await ensureTeaMcpSession({ teaHome, env, input: { ...input, autoOauth: true } });
-    } catch (err) {
-      void err;
-    }
+    return await ensureBridgeAfterLogin({ entry, passthrough, teaHome, cwd, env });
   }
   return 0;
 }
@@ -489,15 +421,20 @@ async function executeServerLogout(params: {
     return 1;
   }
   if (!res.removed && !meta.isOriginLogout) {
-    const sharedNotice = await findSharedOriginBearerWarning({
+    const sharedCheck = await findSharedOriginBearerWarning({
       target,
       rawUrl: meta.rawUrl,
       effectiveProfile: meta.effectiveProfile,
       teaHome,
       env,
     });
-    if (sharedNotice) {
-      process.stdout.write(sharedNotice);
+    if (sharedCheck.error) {
+      const safeErr = sanitizeTerminalInlineText(redactHighConfidenceSecrets(sharedCheck.error).text);
+      process.stderr.write(`[tea mcp] ${safeErr}\n`);
+      return 1;
+    }
+    if (sharedCheck.notice) {
+      process.stdout.write(sharedCheck.notice);
       return 0;
     }
   }
@@ -521,6 +458,27 @@ async function executeServerLogout(params: {
   return 0;
 }
 
+type TeaMcpSubHandler = (
+  rest: readonly string[],
+  teaHome: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+) => Promise<number>;
+
+const TEA_MCP_SUBCOMMAND_HANDLERS: Readonly<Record<string, TeaMcpSubHandler>> = {
+  add: runAdd,
+  remove: runMcpRemove,
+  rm: runMcpRemove,
+  uninstall: runMcpRemove,
+  enable: (rest, teaHome, cwd, env) => runMcpToggleEnabled(true, rest, teaHome, cwd, env),
+  disable: (rest, teaHome, cwd, env) => runMcpToggleEnabled(false, rest, teaHome, cwd, env),
+  reconnect: runMcpReconnect,
+  list: runMcpList,
+  ls: runMcpList,
+  login: runLogin,
+  logout: runLogout,
+};
+
 export async function runTeaMcpCommand(
   args: readonly string[],
   cwd: string = process.cwd(),
@@ -535,11 +493,10 @@ export async function runTeaMcpCommand(
     process.stdout.write(`${TEA_MCP_HELP}\n`);
     return 0;
   }
-  if (sub === "add") return await runAdd(args.slice(1), teaHome, cwd, env);
-  if (sub === "remove" || sub === "rm") return await runRemove(args.slice(1), teaHome, cwd, env);
-  if (sub === "list" || sub === "ls") return await runList(args.slice(1), teaHome, cwd, env);
-  if (sub === "login") return await runLogin(args.slice(1), teaHome, cwd, env);
-  if (sub === "logout") return await runLogout(args.slice(1), teaHome, cwd, env);
+  const handler = Object.hasOwn(TEA_MCP_SUBCOMMAND_HANDLERS, sub)
+    ? TEA_MCP_SUBCOMMAND_HANDLERS[sub]
+    : undefined;
+  if (handler) return await handler(args.slice(1), teaHome, cwd, env);
 
   // Forward session, grep, tool, resource, prompt, auth, clean, --version, etc. directly to tea-mcp
   const childEnv = resolveTeaMcpChildEnv(teaHome, env);

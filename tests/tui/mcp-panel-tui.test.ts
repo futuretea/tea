@@ -514,4 +514,186 @@ describe("TeaMcpPanel dual-mode auth, shared-origin logout confirm, and lazy Reg
       panel.dispose();
     }
   });
+
+  it.skipIf(process.platform === "win32")("guides auth automatically when a catalog-installed vMCP settles into needs-auth, connects with tools, and supports uninstall distinct from logout", async () => {
+    const teaHome = makeTempDir("tea-panel-guide-home-");
+    const binDir = makeTempDir("tea-panel-guide-bin-");
+    const statePath = join(binDir, "state.json");
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        authed: true,
+        registries: [{ name: "obot", baseUrl: "https://obot.example.com", profile: null, insecure: false }],
+        servers: [
+          {
+            registry: "obot",
+            name: "io.obot/vmcp1siem",
+            title: "SIEM",
+            description: "Security events vMCP",
+            version: "latest",
+            transport: "streamable-http",
+            connectUrl: "https://obot.example.com/mcp-connect/vmcp1siem",
+            suggestedName: "siem",
+          },
+          {
+            registry: "obot",
+            name: "io.obot/vmcp1broken",
+            title: "Broken Server",
+            description: "Fails to connect",
+            version: "latest",
+            transport: "streamable-http",
+            connectUrl: "https://obot.example.com/mcp-connect/vmcp1broken",
+            suggestedName: "broken",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const mockBin = writeMockRegistryTeaMcpBin(binDir, statePath);
+
+    const servers: ManagedMcpServer[] = [
+      {
+        entry: { name: "ext-srv", config: { command: "echo" }, source: "ext.ts", scope: "extension" },
+        sessionName: "ext-srv",
+        state: "connected",
+        tools: [],
+        hasResources: false,
+      },
+    ];
+    const listeners = new Set<() => void>();
+    const emit = () => { for (const fn of listeners) fn(); };
+
+    const installServerFromCatalog = vi.fn(async (params: { name: string; config: { url: string }; scope: "global" | "project" }) => {
+      const created: ManagedMcpServer = {
+        entry: { name: params.name, config: params.config, source: join(teaHome, "mcp.json"), scope: params.scope },
+        sessionName: params.name,
+        state: "connecting",
+        tools: [],
+        hasResources: false,
+      };
+      created.ready = new Promise<void>((resolveReady) => {
+        setTimeout(() => {
+          if (params.name === "siem") {
+            created.state = "needs-auth";
+            created.error = "HTTP 401 unauthorized";
+          } else {
+            created.state = "failed";
+            created.error = "upstream connection refused";
+          }
+          emit();
+          resolveReady();
+        }, 30);
+      });
+      servers.push(created);
+      emit();
+      return undefined;
+    });
+
+    const reconnect = vi.fn(async (name: string) => {
+      const srv = servers.find((s) => s.entry.name === name);
+      if (!srv) return "not found";
+      srv.state = "connected";
+      srv.error = undefined;
+      srv.tools = Array.from({ length: 9 }, (_, i) => ({
+        name: `siem_query_${i + 1}`,
+        description: `Query ${i + 1}`,
+        inputSchema: { type: "object", properties: {} },
+      }));
+      emit();
+      return undefined;
+    });
+
+    const uninstallServer = vi.fn(async (name: string) => {
+      const idx = servers.findIndex((s) => s.entry.name === name);
+      if (idx < 0) return { ok: false as const, error: "not found" };
+      const removed = servers[idx]!;
+      servers.splice(idx, 1);
+      emit();
+      return {
+        ok: true as const,
+        removedPath: removed.entry.source,
+        bridgeClosed: true,
+        isHttp: "url" in removed.entry.config,
+      };
+    });
+
+    const manager = {
+      getServers: () => servers,
+      getConfigWarnings: () => [],
+      getConfigErrors: () => [],
+      getProbeErrors: () => [],
+      getProjectConfigPath: () => undefined,
+      getEnv: () => ({ ...process.env, TEA_HOME: teaHome, TEA_MCP_BIN: mockBin }),
+      subscribe: (fn: () => void) => { listeners.add(fn); return () => listeners.delete(fn); },
+      installServerFromCatalog,
+      reconnect,
+      uninstallServer,
+      signOut: vi.fn(),
+      signOutOrigin: vi.fn(),
+      startOAuthSignIn: vi.fn(),
+      readLogs: vi.fn(),
+      setEnabled: vi.fn(),
+      setExposure: vi.fn(),
+    } as unknown as TeaMcpBridgeManager;
+
+    const tui = { requestRender: vi.fn(), terminal: { rows: 30 } };
+    const panel = new TeaMcpPanel(manager, tui, PLAIN_THEME, teaHome, vi.fn(), { initialMode: "catalog" });
+
+    try {
+      await waitForRenderCondition(panel, (t) => t.includes("SIEM") && t.includes("[available]"));
+
+      // 1. Install SIEM -> settles into needs-auth -> automatically opens guided Sign-In chooser!
+      panel.handleInput("\r");
+      const guidedAuth = await waitForRenderCondition(panel, (t) =>
+        t.includes("Sign in: siem") && t.includes("sign-in required"),
+      );
+      expect(guidedAuth).toContain("MCP Sign-In Method");
+
+      // Choose Bearer (2), submit token -> reconnects -> Detail view shows [connected] + 9 tools!
+      panel.handleInput("2");
+      panel.handleInput("ok1-siem-vmcp-token");
+      panel.handleInput("\r");
+      const connectedDetail = await waitForRenderCondition(panel, (t) =>
+        t.includes("Signed in and connected") && t.includes("9 tools ready"),
+      );
+      expect(connectedDetail).toContain("siem [connected]");
+      expect(connectedDetail).toContain("Tools (9):");
+
+      // 2. Back to List -> Catalog -> install Broken Server -> settles into failed -> shows failure in Detail view
+      panel.handleInput("b");
+      panel.handleInput("c");
+      const catalogWithSiEm = await waitForRenderCondition(panel, (t) => t.includes("[installed] [connected]"));
+      expect(catalogWithSiEm).toContain("[installed] [connected]");
+      panel.handleInput("j");
+      panel.handleInput("\r");
+      const failedDetail = await waitForRenderCondition(panel, (t) =>
+        t.includes("connection failed: upstream connection refused"),
+      );
+      expect(failedDetail).toContain("broken [failed]");
+
+      // 3. Uninstall broken via `x` -> cancel (`n`) does NOT uninstall -> confirm (`y`) uninstalls and states Keychain kept
+      panel.handleInput("x");
+      const confirmText = await waitForRenderCondition(panel, (t) => t.includes("Confirm Uninstall MCP Server"));
+      expect(confirmText).toContain("OS Keychain credentials are kept");
+      panel.handleInput("n");
+      expect(uninstallServer).not.toHaveBeenCalled();
+
+      panel.handleInput("x");
+      await waitForRenderCondition(panel, (t) => t.includes("Confirm Uninstall MCP Server"));
+      panel.handleInput("y");
+      const afterUninstall = await waitForRenderCondition(panel, (t) =>
+        t.includes('Uninstalled "broken" (Keychain credentials kept)'),
+      );
+      expect(afterUninstall).not.toContain("broken [failed]");
+      expect(uninstallServer).toHaveBeenCalledWith("broken");
+
+      // 4. Attempting `x` on an extension-registered server refuses cleanly
+      panel.handleInput("g");
+      panel.handleInput("x");
+      const refusedExt = panel.render(100).join("\n");
+      expect(refusedExt).toContain("extension-registered and cannot be uninstalled");
+    } finally {
+      panel.dispose();
+    }
+  });
 });

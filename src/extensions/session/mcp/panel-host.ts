@@ -3,13 +3,9 @@ import { matchesKey } from "@earendil-works/pi-tui";
 import type { NativeMcpExposure } from "../../../core/config/mcp/config.js";
 import { type TeaMcpRegistryRecord, normalizeComparableUrl } from "../../../core/config/mcp/registry-cli.js";
 import { redactHighConfidenceSecrets } from "../../../core/guard/secret-redact.js";
-import {
-  sanitizeTerminalInlineText,
-  sanitizeTerminalMultilineText,
-} from "../../../core/guard/terminal-sanitize.js";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../../core/guard/terminal-sanitize.js";
 import {
   type ActionHintItem,
-  computeBoundedListWindow,
   renderFittedActionHints,
   renderPanelBottomRule,
   renderPanelDivider,
@@ -19,17 +15,17 @@ import {
 } from "../../../core/tui/action-hint.js";
 import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../branch-state.js";
-import {
-  formatMcpPlainStatusFromSnapshot,
-  formatServerAuthSummary,
-  formatServerTarget,
-  formatStateTone,
-  formatToolAnnotationTag,
-  renderMcpListNotices,
-} from "./bridge-auth-ops.js";
+import { formatMcpPlainStatusFromSnapshot, formatShortServerError } from "./bridge-auth-ops.js";
 import type { ManagedMcpServer, TeaMcpBridgeManager } from "./bridge-manager.js";
 import { type McpAuthTarget, McpAuthSubView } from "./panel-auth.js";
 import { McpCatalogSubView } from "./panel-catalog.js";
+import { McpConfirmSubView, type McpUninstallConfirmTarget } from "./panel-confirm.js";
+import {
+  buildMcpMainHints,
+  renderMcpPanelDetailBody,
+  renderMcpPanelListBody,
+  renderMcpPanelLogsBody,
+} from "./panel-render.js";
 
 const EXPOSURE_CYCLE: readonly NativeMcpExposure[] = ["codemode", "deferred", "direct", "hidden"];
 
@@ -38,7 +34,7 @@ export interface PanelTuiLike {
   readonly terminal?: { readonly rows?: number };
 }
 
-export type PanelMode = "list" | "detail" | "auth" | "oauth" | "catalog" | "logs";
+export type PanelMode = "list" | "detail" | "auth" | "oauth" | "confirm" | "catalog" | "logs";
 
 export interface OpenTeaMcpPanelOptions {
   readonly initialMode?: PanelMode;
@@ -52,6 +48,7 @@ export function formatMcpPlainStatus(manager: TeaMcpBridgeManager, teaHome: stri
     servers: manager.getServers(),
     warnings: manager.getConfigWarnings(),
     errors: manager.getConfigErrors(),
+    probeErrors: manager.getProbeErrors?.() ?? [],
     teaHome,
   });
 }
@@ -60,7 +57,7 @@ export class TeaMcpPanel {
   focused = false;
   readonly capturesViewportInput = true;
   private mode: Exclude<PanelMode, "oauth"> = "list";
-  private returnModeAfterAuth: "list" | "detail" | "catalog" = "detail";
+  private returnMode: "list" | "detail" | "catalog" = "detail";
   private selectedIndex = 0;
   private detailCursor = 0;
   private logLines: string[] = [];
@@ -68,8 +65,10 @@ export class TeaMcpPanel {
   private lastBodyBudget = 8;
   private logsRequestEpoch = 0;
   private signOutRequestEpoch = 0;
+  private installWatchEpoch = 0;
   private statusBanner = "";
   private readonly authView: McpAuthSubView;
+  private readonly confirmView: McpConfirmSubView;
   private readonly catalogView: McpCatalogSubView;
   private readonly unsubscribe: () => void;
   private closed = false;
@@ -90,6 +89,7 @@ export class TeaMcpPanel {
       else initialServerFound = false;
     }
     this.authView = this.createAuthView();
+    this.confirmView = this.createConfirmView();
     this.catalogView = this.createCatalogView();
     this.unsubscribe = this.manager.subscribe(() => { if (!this.closed) this.tui.requestRender(); });
     this.applyInitialMode(options, servers.length, initialServerFound);
@@ -102,25 +102,26 @@ export class TeaMcpPanel {
       requestRender: () => { if (!this.closed) this.tui.requestRender(); },
       onAuthDone: (res) => { this.handleAuthCompleted(res); },
       onAuthCancelled: () => {
-        this.mode = this.returnModeAfterAuth;
+        this.mode = this.returnMode;
         this.setBanner("Sign-in cancelled.");
       },
+    });
+  }
+
+  private createConfirmView(): McpConfirmSubView {
+    return new McpConfirmSubView({
+      requestRender: () => { if (!this.closed) this.tui.requestRender(); },
       onConfirmOriginLogout: (target) => {
-        this.mode = this.returnModeAfterAuth;
+        this.mode = this.returnMode;
         void this.manager.signOutOrigin(target.origin, target.profile).then((err) => {
           if (!this.closed) {
-            this.setBanner(
-              err
-                ? `Origin sign-out failed: ${err}`
-                : `Signed out shared origin ${target.origin} (profile "${target.profile}").`,
-            );
+            this.setBanner(err ? `Origin sign-out failed: ${err}` : `Signed out shared origin ${target.origin} (profile "${target.profile}").`);
           }
         });
       },
-      onCancelOriginLogout: () => {
-        this.mode = this.returnModeAfterAuth;
-        this.setBanner("Kept shared origin credential unchanged.");
-      },
+      onCancelOriginLogout: () => { this.mode = this.returnMode; this.setBanner("Kept shared origin credential unchanged."); },
+      onConfirmUninstall: (target) => { this.executeUninstall(target); },
+      onCancelUninstall: () => { this.mode = this.returnMode; this.setBanner("Uninstall cancelled."); },
     });
   }
 
@@ -129,17 +130,20 @@ export class TeaMcpPanel {
       teaHome: this.teaHome,
       env: this.manager.getEnv(),
       canInstallProject: () => Boolean(this.manager.getProjectConfigPath()),
-      getInstalledUrls: () =>
-        new Set(
-          this.manager
-            .getServers()
-            .filter((s) => "url" in s.entry.config)
-            .map((s) => normalizeComparableUrl((s.entry.config as { url: string }).url)),
-        ),
+      getInstalledServersByUrl: () => {
+        const map = new Map<string, ManagedMcpServer>();
+        for (const s of this.manager.getServers()) {
+          if ("url" in s.entry.config) map.set(normalizeComparableUrl(s.entry.config.url), s);
+        }
+        return map;
+      },
       requestRender: () => { if (!this.closed) this.tui.requestRender(); },
       setBanner: (msg) => { this.setBanner(msg); },
       onRequestRegistryAuth: (reg) => { this.beginAuthForRegistry(reg); },
       onInstallServer: async (params) => await this.manager.installServerFromCatalog(params),
+      onServerInstalled: (name) => { this.watchInstalledServer(name); },
+      onManageInstalledServer: (srv) => { this.manageInstalledFromCatalog(srv); },
+      onRequestUninstallServer: (srv) => { this.beginUninstallServer(srv, "catalog"); },
       onBack: () => { this.mode = "list"; this.tui.requestRender(); },
       onClose: () => { this.close(); },
     });
@@ -169,6 +173,14 @@ export class TeaMcpPanel {
     return servers[this.selectedIndex];
   }
 
+  private selectServerByName(name: string): ManagedMcpServer | undefined {
+    const servers = this.manager.getServers();
+    const idx = servers.findIndex((s) => s.entry.name === name);
+    if (idx < 0) return undefined;
+    this.selectedIndex = idx;
+    return servers[idx];
+  }
+
   private setBanner(text: string): void {
     this.statusBanner = sanitizeTerminalInlineText(redactHighConfidenceSecrets(text).text);
     this.tui.requestRender();
@@ -177,7 +189,9 @@ export class TeaMcpPanel {
   dispose(): void {
     if (this.closed) return;
     this.closed = true;
+    this.installWatchEpoch += 1;
     this.authView.dispose();
+    this.confirmView.clear();
     this.catalogView.dispose();
     this.unsubscribe();
   }
@@ -188,37 +202,54 @@ export class TeaMcpPanel {
     this.onDone();
   }
 
-  private handleAuthCompleted(res: { readonly ok: boolean; readonly target: McpAuthTarget; readonly message?: string }): void {
-    if (this.closed) return;
-    this.mode = this.returnModeAfterAuth;
-    if (!res.ok) {
-      this.setBanner(res.message ? `Sign-in failed: ${res.message}` : "Sign-in cancelled.");
-      return;
-    }
-    if (res.target.kind === "registry") {
-      this.setBanner(`Signed in to registry "${res.target.label}". Refreshing catalog…`);
-      this.catalogView.refreshAfterAuth();
-      return;
-    }
-    this.setBanner(`Signed in "${res.target.label}" (Keychain). Reconnecting bridge…`);
-    void this.manager.reconnect(res.target.label).then((err) => {
-      if (!this.closed) {
-        this.setBanner(err ? `Signed in, reconnect failed: ${err}` : `Signed in and connected "${res.target.label}".`);
+  private canAutoNavigate(): boolean {
+    return this.mode !== "auth" && this.mode !== "confirm" && this.mode !== "logs" && !(this.mode === "catalog" && this.catalogView.isTyping());
+  }
+
+  private watchInstalledServer(name: string): void {
+    const epoch = ++this.installWatchEpoch;
+    const srv = this.manager.getServers().find((s) => s.entry.name === name);
+    if (!srv?.ready) return;
+    void srv.ready.then(() => {
+      if (this.closed || this.installWatchEpoch !== epoch) return;
+      const cur = this.manager.getServers().find((s) => s.entry.name === name);
+      if (!cur || cur.removed) return;
+      if (cur.state === "connected") { this.setBanner(`Installed & connected "${name}" (${cur.tools.length} tools ready).`); return; }
+      if (cur.state === "needs-auth" && "url" in cur.entry.config) {
+        if (this.canAutoNavigate()) {
+          this.selectServerByName(name);
+          this.openAuthForServer(cur, "choose", "detail");
+          this.setBanner(`Installed "${name}" — sign-in required. Choose an auth method:`);
+        } else {
+          this.setBanner(`Installed "${name}" — sign-in required (select it and press l).`);
+        }
+        return;
+      }
+      if (cur.state === "failed") {
+        if (this.canAutoNavigate()) { this.selectServerByName(name); this.mode = "detail"; this.detailCursor = 0; }
+        this.setBanner(`Installed "${name}", connection failed: ${formatShortServerError(cur.error, 80)} (press v for logs, r to retry).`);
       }
     });
   }
 
-  private beginAuthForSelected(initial: "choose" | "oauth"): void {
-    const server = this.getSelectedServer();
-    if (!server) {
-      this.setBanner("No MCP server selected.");
+  private manageInstalledFromCatalog(server: ManagedMcpServer): void {
+    this.selectServerByName(server.entry.name);
+    if (server.state === "needs-auth" && "url" in server.entry.config) {
+      this.openAuthForServer(server, "choose", "detail");
+      this.setBanner(`"${server.entry.name}" requires sign-in. Choose an auth method:`);
       return;
     }
+    this.mode = "detail";
+    this.detailCursor = 0;
+    this.tui.requestRender();
+  }
+
+  private openAuthForServer(server: ManagedMcpServer, initial: "choose" | "oauth", returnTo: "list" | "detail" | "catalog"): void {
     if (!("url" in server.entry.config)) {
       this.setBanner(`"${server.entry.name}" is a stdio server and does not use HTTP auth.`);
       return;
     }
-    this.returnModeAfterAuth = this.mode === "list" ? "list" : "detail";
+    this.returnMode = returnTo;
     const target: McpAuthTarget = {
       kind: "server",
       label: server.entry.name,
@@ -233,8 +264,36 @@ export class TeaMcpPanel {
     else this.authView.openChooser(target);
   }
 
+  private handleAuthCompleted(res: { readonly ok: boolean; readonly target: McpAuthTarget; readonly message?: string }): void {
+    if (this.closed) return;
+    this.mode = this.returnMode;
+    if (!res.ok) {
+      this.setBanner(res.message ? `Sign-in failed: ${res.message}` : "Sign-in cancelled.");
+      return;
+    }
+    if (res.target.kind === "registry") {
+      this.setBanner(`Signed in to registry "${res.target.label}". Refreshing catalog…`);
+      this.catalogView.refreshAfterAuth();
+      return;
+    }
+    this.setBanner(`Signed in "${res.target.label}" (Keychain). Reconnecting bridge…`);
+    void this.manager.reconnect(res.target.label).then((err) => {
+      if (this.closed) return;
+      if (err) { this.setBanner(`Signed in, reconnect failed: ${err}`); return; }
+      const srv = this.manager.getServers().find((s) => s.entry.name === res.target.label);
+      const toolsNote = srv && srv.state === "connected" ? ` (${srv.tools.length} tools ready)` : "";
+      this.setBanner(`Signed in and connected "${res.target.label}"${toolsNote}.`);
+    });
+  }
+
+  private beginAuthForSelected(initial: "choose" | "oauth"): void {
+    const server = this.getSelectedServer();
+    if (!server) { this.setBanner("No MCP server selected."); return; }
+    this.openAuthForServer(server, initial, this.mode === "list" ? "list" : "detail");
+  }
+
   private beginAuthForRegistry(registry: TeaMcpRegistryRecord): void {
-    this.returnModeAfterAuth = "catalog";
+    this.returnMode = "catalog";
     this.mode = "auth";
     this.authView.openChooser({
       kind: "registry",
@@ -243,6 +302,37 @@ export class TeaMcpPanel {
       profile: registry.profile ?? "default",
       insecure: registry.insecure,
       defaultProvider: registry.credentialProvider ?? undefined,
+    });
+  }
+
+  private beginUninstallServer(server: ManagedMcpServer, returnTo: "list" | "detail" | "catalog"): void {
+    if (server.entry.scope === "extension") {
+      this.setBanner(`"${server.entry.name}" is extension-registered and cannot be uninstalled; press d to disable.`);
+      return;
+    }
+    this.returnMode = returnTo;
+    this.mode = "confirm";
+    const httpCfg = "url" in server.entry.config ? server.entry.config : undefined;
+    this.confirmView.openUninstallConfirm({
+      serverName: server.entry.name,
+      configPath: server.entry.source,
+      isHttp: Boolean(httpCfg),
+      ...(httpCfg ? { serverUrl: httpCfg.url, ...(httpCfg.profile ? { profile: httpCfg.profile } : {}) } : {}),
+      scope: server.entry.scope,
+    });
+  }
+
+  private executeUninstall(target: McpUninstallConfirmTarget): void {
+    this.mode = this.returnMode === "detail" ? "list" : this.returnMode;
+    this.setBanner(`Uninstalling "${target.serverName}"…`);
+    void this.manager.uninstallServer(target.serverName).then((res) => {
+      if (this.closed) return;
+      if (!res.ok) { this.setBanner(`Uninstall failed: ${res.error}`); return; }
+      const remaining = this.manager.getServers().length;
+      this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, Math.max(0, remaining - 1)));
+      const credNote = res.isHttp ? " (Keychain credentials kept)" : "";
+      const warnNote = res.bridgeWarning ? ` [bridge warning: ${res.bridgeWarning}]` : "";
+      this.setBanner(`Uninstalled "${target.serverName}"${credNote}.${warnNote}`);
     });
   }
 
@@ -285,6 +375,16 @@ export class TeaMcpPanel {
     });
   }
 
+  private handleReconnectSelected(server: ManagedMcpServer): void {
+    this.setBanner(`Reconnecting "${server.entry.name}"…`);
+    void this.manager.reconnect(server.entry.name).then((err) => {
+      if (this.closed) return;
+      const cur = this.manager.getServers().find((s) => s.entry.name === server.entry.name);
+      const toolsNote = !err && cur ? ` (${cur.tools.length} tools ready)` : "";
+      this.setBanner(err ? `Reconnect failed: ${err}` : `Connected "${server.entry.name}"${toolsNote}.`);
+    });
+  }
+
   private handleSignOutSelected(): void {
     const server = this.getSelectedServer();
     if (!server) return;
@@ -293,9 +393,9 @@ export class TeaMcpPanel {
       if (this.closed || this.signOutRequestEpoch !== epoch) return;
       if (res.sharedOrigin) {
         if (this.mode !== "list" && this.mode !== "detail") return;
-        this.returnModeAfterAuth = this.mode;
-        this.mode = "auth";
-        this.authView.openLogoutConfirm({ serverName: server.entry.name, ...res.sharedOrigin });
+        this.returnMode = this.mode;
+        this.mode = "confirm";
+        this.confirmView.openLogoutConfirm({ serverName: server.entry.name, ...res.sharedOrigin });
         return;
       }
       this.setBanner(res.ok ? `Signed out "${server.entry.name}" (Keychain cleared).` : `Sign-out failed: ${res.message ?? "unknown error"}`);
@@ -305,22 +405,21 @@ export class TeaMcpPanel {
   private handleCommonServerAction(data: string): boolean {
     const server = this.getSelectedServer();
     if (!server) return false;
-    if (data === "r") {
-      this.setBanner(`Reconnecting "${server.entry.name}"…`);
-      void this.manager.reconnect(server.entry.name).then((err) => {
-        if (!this.closed) this.setBanner(err ? `Reconnect failed: ${err}` : `Connected "${server.entry.name}".`);
-      });
-      return true;
-    }
-    if (data === "l") { this.beginAuthForSelected("choose"); return true; }
-    if (data === "o") { this.handleSignOutSelected(); return true; }
-    if (data === "e") { this.cycleExposure(); return true; }
-    if (data === "d") { this.toggleEnabled(false); return true; }
+    const actions: Record<string, () => void> = {
+      r: () => this.handleReconnectSelected(server),
+      l: () => this.beginAuthForSelected("choose"),
+      o: () => this.handleSignOutSelected(),
+      e: () => this.cycleExposure(),
+      d: () => this.toggleEnabled(false),
+      x: () => this.beginUninstallServer(server, this.mode === "list" ? "list" : "detail"),
+      v: () => { void this.openLogsForSelected(); },
+    };
+    const action = actions[data];
+    if (action) { action(); return true; }
     if (data === "p" && this.manager.getProjectConfigPath() && server.entry.scope === "global") {
       this.toggleEnabled(true);
       return true;
     }
-    if (data === "v") { void this.openLogsForSelected(); return true; }
     return false;
   }
 
@@ -352,6 +451,7 @@ export class TeaMcpPanel {
   }
 
   handleInput(data: string): void {
+    if (this.mode === "confirm") { this.confirmView.handleInput(data); return; }
     if (this.mode === "auth") { this.authView.handleInput(data); return; }
     if (this.mode === "catalog") { this.catalogView.handleInput(data); return; }
     if (this.mode === "logs") { this.handleLogsInput(data); return; }
@@ -359,137 +459,53 @@ export class TeaMcpPanel {
     this.handleListInput(data);
   }
 
-  private renderListBody(width: number, bodyBudget: number): string[] {
-    const servers = this.manager.getServers();
-    const notices = renderMcpListNotices({
-      teaHome: this.teaHome,
-      warnings: this.manager.getConfigWarnings(),
-      errors: this.manager.getConfigErrors(),
-      width,
-      theme: this.theme,
-    });
-    const listBudget = Math.max(3, bodyBudget - notices.length);
-    const lines: string[] = [];
-    if (servers.length === 0) {
-      lines.push(truncateAnsiToWidth(`  ${this.theme.fg("muted", "No MCP servers configured in mcp.json.")}`, width, "…"));
-      lines.push(truncateAnsiToWidth(`  ${this.theme.fg("dim", "Press c to browse/add an MCP Registry (e.g. Obot), or run: tea mcp add <name> --url <url>")}`, width, "…"));
-    } else {
-      const win = computeBoundedListWindow(servers.length, this.selectedIndex, listBudget);
-      if (win.start > 0) lines.push(truncateAnsiToWidth(`  ${this.theme.fg("dim", `… ${win.start} above`)}`, width, "…"));
-      for (let i = win.start; i < win.end; i += 1) {
-        const s = servers[i]!;
-        const marker = i === this.selectedIndex ? this.theme.fg("accent", "▸") : " ";
-        const name = i === this.selectedIndex ? this.theme.bold(sanitizeTerminalInlineText(s.entry.name)) : sanitizeTerminalInlineText(s.entry.name);
-        const badge = this.theme.fg(formatStateTone(s.state), `[${s.state}]`);
-        const meta = this.theme.fg("muted", `(${s.entry.config.exposure ?? "codemode"}, ${s.tools.length} tools)`);
-        lines.push(truncateAnsiToWidth(` ${marker} ${name} ${badge} ${meta}`, width, "…"));
-      }
-      if (win.end < servers.length) {
-        lines.push(truncateAnsiToWidth(`  ${this.theme.fg("dim", `… ${servers.length - win.end} below`)}`, width, "…"));
-      }
-    }
-    return [...lines, ...notices];
-  }
-
-  private renderDetailBody(width: number, bodyBudget: number): string[] {
-    const server = this.getSelectedServer();
-    if (!server) return [`  ${this.theme.fg("muted", "No server selected.")}`];
-    const authLabel = formatServerAuthSummary(server);
-    const lines: string[] = [
-      truncateAnsiToWidth(`  ${this.theme.bold(sanitizeTerminalInlineText(server.entry.name))} ${this.theme.fg(formatStateTone(server.state), `[${server.state}]`)}`, width, "…"),
-      truncateAnsiToWidth(`  ${this.theme.fg("muted", `Target: ${sanitizeTerminalInlineText(formatServerTarget(server))}`)}`, width, "…"),
-      truncateAnsiToWidth(
-        `  ${this.theme.fg("muted", `Session: ${server.sessionName} · Exposure: ${server.entry.config.exposure ?? "codemode"} · Scope: ${server.entry.override ? "global+project" : server.entry.scope}`)}`,
-        width,
-        "…",
-      ),
-    ];
-    if (authLabel) {
-      lines.push(truncateAnsiToWidth(`  ${this.theme.fg("muted", `Auth: ${authLabel}`)}`, width, "…"));
-    }
-    if (server.error) {
-      lines.push(truncateAnsiToWidth(`  ${this.theme.fg("error", `Error: ${sanitizeTerminalInlineText(redactHighConfidenceSecrets(server.error).text)}`)}`, width, "…"));
-    }
-    if (server.hint) {
-      lines.push(truncateAnsiToWidth(`  ${this.theme.fg("dim", `Hint: ${sanitizeTerminalInlineText(redactHighConfidenceSecrets(server.hint).text)}`)}`, width, "…"));
-    }
-    if (server.tools.length === 0) {
-      lines.push(`  ${this.theme.fg("dim", "Tools: none loaded")}`);
-      return lines;
-    }
-    lines.push(`  ${this.theme.fg("accent", `Tools (${server.tools.length}):`)}`);
-    const toolBudget = Math.max(2, bodyBudget - lines.length);
-    const win = computeBoundedListWindow(server.tools.length, this.detailCursor, toolBudget);
-    for (let i = win.start; i < win.end; i += 1) {
-      const tool = server.tools[i]!;
-      const mark = i === this.detailCursor ? this.theme.fg("accent", "▸") : " ";
-      const tag = formatToolAnnotationTag(tool.annotations);
-      const desc = tool.description ? ` — ${sanitizeTerminalInlineText(tool.description)}` : "";
-      lines.push(truncateAnsiToWidth(`  ${mark} ${sanitizeTerminalInlineText(tool.name)}${this.theme.fg("dim", tag)}${this.theme.fg("muted", desc)}`, width, "…"));
-    }
-    return lines;
-  }
-
-  private renderLogsBody(width: number, bodyBudget: number): string[] {
-    const start = Math.max(0, Math.min(this.logScroll, Math.max(0, this.logLines.length - 1)));
-    const slice = this.logLines.slice(start, start + Math.max(3, bodyBudget));
-    return slice.map((l) => truncateAnsiToWidth(`  ${this.theme.fg("muted", l)}`, width, "…"));
-  }
-
   private buildHints(): ActionHintItem[] {
+    if (this.mode === "confirm") return this.confirmView.buildHints();
     if (this.mode === "auth") return this.authView.buildHints();
     if (this.mode === "catalog") return this.catalogView.buildHints();
     if (this.mode === "logs") {
       return [{ key: "↑↓", label: "scroll" }, { key: "r", label: "refresh" }, { key: "Esc", label: "back" }];
     }
-    const server = this.getSelectedServer();
-    const isHttp = server && "url" in server.entry.config;
-    const canProjectToggle = Boolean(server && this.manager.getProjectConfigPath() && server.entry.scope === "global");
-    return [
-      ...(this.mode === "list"
-        ? [{ key: "Enter", label: "details" }, { key: "c", label: "catalog" }]
-        : [{ key: "Esc", label: "back" }]),
-      ...(isHttp ? [{ key: "l", label: "sign in" }, { key: "o", label: "sign out", priority: "secondary" as const }] : []),
-      { key: "r", label: "reconnect" },
-      { key: "e", label: "exposure", priority: "secondary" as const },
-      { key: "d", label: "toggle", priority: "secondary" as const },
-      ...(canProjectToggle ? [{ key: "p", label: "project toggle", priority: "optional" as const }] : []),
-      { key: "v", label: "logs", priority: "optional" as const },
-      { key: "q", label: "close" },
-    ];
+    return buildMcpMainHints({
+      mode: this.mode,
+      server: this.getSelectedServer(),
+      hasProjectConfig: Boolean(this.manager.getProjectConfigPath()),
+    });
+  }
+
+  private renderActiveBody(safeWidth: number, bodyBudget: number): string[] {
+    if (this.mode === "confirm") return this.confirmView.render(safeWidth, this.theme);
+    if (this.mode === "auth") return this.authView.render(safeWidth, this.theme);
+    if (this.mode === "catalog") return this.catalogView.render(safeWidth, bodyBudget, this.theme);
+    if (this.mode === "logs") {
+      return renderMcpPanelLogsBody({ logLines: this.logLines, logScroll: this.logScroll, width: safeWidth, bodyBudget, theme: this.theme });
+    }
+    if (this.mode === "detail") {
+      return renderMcpPanelDetailBody({ server: this.getSelectedServer(), detailCursor: this.detailCursor, width: safeWidth, bodyBudget, theme: this.theme });
+    }
+    return renderMcpPanelListBody({
+      servers: this.manager.getServers(), selectedIndex: this.selectedIndex, teaHome: this.teaHome,
+      warnings: this.manager.getConfigWarnings(), errors: this.manager.getConfigErrors(),
+      probeErrors: this.manager.getProbeErrors?.() ?? [], width: safeWidth, bodyBudget, theme: this.theme,
+    });
+  }
+
+  private renderTitle(): string {
+    if (this.mode === "logs") return `MCP Logs · ${sanitizeTerminalInlineText(this.getSelectedServer()?.entry.name ?? "")}`;
+    if (this.mode === "confirm") return this.confirmView.getTitle();
+    if (this.mode === "auth") return this.authView.getTitle();
+    if (this.mode === "catalog") return this.catalogView.getTitle();
+    return "MCP Servers (tea-mcp)";
   }
 
   render(width: number): string[] {
     const safeWidth = Math.max(20, Math.floor(width));
     const rows = resolvePositiveTerminalRows(this.tui.terminal?.rows);
-    const bodyBudget = resolveAdaptivePanelViewport({
-      terminalRows: rows,
-      chromeRows: 5,
-      ratio: 0.55,
-      minRows: 6,
-      maxRows: 18,
-      defaultRows: 12,
+    this.lastBodyBudget = resolveAdaptivePanelViewport({
+      terminalRows: rows, chromeRows: 5, ratio: 0.55, minRows: 6, maxRows: 18, defaultRows: 12,
     });
-    this.lastBodyBudget = bodyBudget;
-    const title = sanitizeTerminalInlineText(
-      this.mode === "logs"
-        ? `MCP Logs · ${sanitizeTerminalInlineText(this.getSelectedServer()?.entry.name ?? "")}`
-        : this.mode === "auth"
-          ? this.authView.getTitle()
-          : this.mode === "catalog"
-            ? this.catalogView.getTitle()
-            : "MCP Servers (tea-mcp)",
-    );
-    const body = this.mode === "auth"
-      ? this.authView.render(safeWidth, this.theme)
-      : this.mode === "catalog"
-        ? this.catalogView.render(safeWidth, bodyBudget, this.theme)
-        : this.mode === "logs"
-          ? this.renderLogsBody(safeWidth, bodyBudget)
-          : this.mode === "detail"
-            ? this.renderDetailBody(safeWidth, bodyBudget)
-            : this.renderListBody(safeWidth, bodyBudget);
-    const lines = [renderPanelDivider(title, safeWidth, this.theme), ...body];
+    const title = sanitizeTerminalInlineText(this.renderTitle());
+    const lines = [renderPanelDivider(title, safeWidth, this.theme), ...this.renderActiveBody(safeWidth, this.lastBodyBudget)];
     if (this.statusBanner) lines.push(truncateAnsiToWidth(`  ${this.theme.fg("accent", this.statusBanner)}`, safeWidth, "…"));
     lines.push(renderFittedActionHints(this.buildHints(), safeWidth, this.theme), renderPanelBottomRule(safeWidth, this.theme));
     return lines;
@@ -509,21 +525,14 @@ export async function openTeaMcpPanel(
     return;
   }
   const handle: { panel: TeaMcpPanel | null; done: (() => void) | null; aborted: boolean } = { panel: null, done: null, aborted: false };
-  const closeNow = () => {
-    handle.aborted = true;
-    handle.panel?.dispose();
-    handle.done?.();
-  };
+  const closeNow = () => { handle.aborted = true; handle.panel?.dispose(); handle.done?.(); };
   ctx.signal?.addEventListener("abort", closeNow, { once: true });
   options.registerCloser?.(closeNow);
   try {
     await ctx.ui.custom<void>((tui, theme, _kb, done) => {
       handle.done = () => done(undefined);
       handle.panel = new TeaMcpPanel(
-        manager,
-        tui as unknown as PanelTuiLike,
-        theme as unknown as FooterThemeAdapter,
-        options.teaHome,
+        manager, tui as unknown as PanelTuiLike, theme as unknown as FooterThemeAdapter, options.teaHome,
         () => done(undefined),
         { initialMode: options.initialMode, initialServer: options.initialServer, initialRegistry: options.initialRegistry },
       );

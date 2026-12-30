@@ -12,6 +12,7 @@ import type {
   TeaMcpStdioClient,
 } from "../../../core/config/mcp/stdio-client.js";
 import { truncateHeadTail } from "../../../core/guard/output-truncation.js";
+import { redactHighConfidenceSecrets } from "../../../core/guard/secret-redact.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 
 export type ManagedMcpState =
@@ -33,6 +34,7 @@ export interface ManagedMcpServer {
   authProvider?: string;
   authServerUrl?: string;
   authOriginFallback?: boolean;
+  authExpiresAt?: string;
   tools: McpToolSchemaItem[];
   instructions?: string;
   hasResources: boolean;
@@ -40,6 +42,7 @@ export interface ManagedMcpServer {
   ready?: Promise<void>;
   attempt?: symbol;
   attemptAbort?: AbortController;
+  removed?: boolean;
 }
 
 const MAX_MODEL_TEXT_BYTES = 20_480;
@@ -218,6 +221,19 @@ function summarizeServerDescription(entry: NativeMcpServerEntry, instructions?: 
   return oneLine.length > MAX_SERVER_DESC_CHARS ? `${oneLine.slice(0, MAX_SERVER_DESC_CHARS - 1)}…` : oneLine;
 }
 
+function formatPromptServerReach(srv: ManagedMcpServer, reach: "codemode" | "tool_search"): string {
+  const safeName = sanitizeTerminalInlineText(srv.entry.name);
+  if (srv.state === "needs-auth") return `${reach}, needs sign-in: /mcp login ${safeName}`;
+  if (srv.state === "failed") {
+    const redacted = redactHighConfidenceSecrets(srv.error ?? "").text;
+    const first = sanitizeTerminalInlineText(redacted.split(/\r?\n/, 1)[0] ?? "").trim();
+    const shortErr = first.length > 80 ? `${first.slice(0, 79)}…` : first;
+    return shortErr ? `${reach}, failed: ${shortErr}` : `${reach}, failed`;
+  }
+  if (srv.state === "disconnected") return `${reach}, disconnected: /mcp reconnect ${safeName}`;
+  return reach;
+}
+
 export function renderMcpServersPromptSection(servers: readonly ManagedMcpServer[]): string | undefined {
   const listed = servers
     .filter((s) => {
@@ -241,7 +257,7 @@ export function renderMcpServersPromptSection(servers: readonly ManagedMcpServer
   let usedChars = intro.length;
   for (let i = 0; i < listed.length; i += 1) {
     const srv = listed[i]!;
-    const head = `- ${createMcpNamespaceName(srv.entry.name)} (${reaches[i]})`;
+    const head = `- ${createMcpNamespaceName(srv.entry.name)} (${formatPromptServerReach(srv, reaches[i]!)})`;
     const summary = summarizeServerDescription(srv.entry, srv.instructions);
     const line = summary ? `${head}: ${summary}` : head;
     if (usedChars + 1 + line.length > MAX_SERVERS_SECTION_CHARS - 80) {
@@ -348,9 +364,11 @@ export function buildManagedServerNamespace(server: ManagedMcpServer): {
 }
 
 function formatPendingNamespaceError(server: ManagedMcpServer): string | undefined {
+  if (server.removed) return "server was uninstalled";
   if (server.state === "connected") return undefined;
   if (server.state === "failed") {
-    const firstLine = sanitizeTerminalInlineText((server.error ?? "").split(/\r?\n/, 1)[0] ?? "").trim();
+    const redacted = redactHighConfidenceSecrets(server.error ?? "").text;
+    const firstLine = sanitizeTerminalInlineText(redacted.split(/\r?\n/, 1)[0] ?? "").trim();
     return firstLine || "unknown error";
   }
   if (server.state === "needs-auth") {

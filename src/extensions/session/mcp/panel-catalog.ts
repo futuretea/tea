@@ -19,17 +19,14 @@ import {
 import { type FooterThemeAdapter, truncateAnsiToWidth } from "../../../core/tui/tui-primitives.js";
 import {
   buildCatalogInstallConfig,
+  formatCatalogItemBadge,
   inspectCatalogItemRemote,
   parseAddRegistryInput,
 } from "./bridge-auth-ops.js";
+import { unwrapTerminalPaste } from "./panel-auth-exec.js";
+import type { ManagedMcpServer } from "./tool-adapter.js";
 
 type CatalogSubMode = "browse" | "filter" | "add-registry";
-
-function unwrapTerminalPaste(data: string): string {
-  const unbracketed = data.replace(/\x1b\[200~/g, "").replace(/\x1b\[201~/g, "");
-  if (unbracketed.includes("\x1b")) return "";
-  return unbracketed.replace(/[\x00-\x1f\x7f-\x9f]/g, "");
-}
 
 export class McpCatalogSubView {
   private subMode: CatalogSubMode = "browse";
@@ -54,7 +51,7 @@ export class McpCatalogSubView {
       readonly teaHome: string;
       readonly env: NodeJS.ProcessEnv;
       readonly canInstallProject: () => boolean;
-      readonly getInstalledUrls: () => ReadonlySet<string>;
+      readonly getInstalledServersByUrl: () => ReadonlyMap<string, ManagedMcpServer>;
       readonly requestRender: () => void;
       readonly setBanner: (msg: string) => void;
       readonly onRequestRegistryAuth: (registry: TeaMcpRegistryRecord) => void;
@@ -63,10 +60,17 @@ export class McpCatalogSubView {
         readonly config: NativeMcpHttpConfig;
         readonly scope: "global" | "project";
       }) => Promise<string | undefined>;
+      readonly onServerInstalled?: (name: string, scope: "global" | "project") => void;
+      readonly onManageInstalledServer?: (server: ManagedMcpServer) => void;
+      readonly onRequestUninstallServer?: (server: ManagedMcpServer) => void;
       readonly onBack: () => void;
       readonly onClose: () => void;
     },
   ) {}
+
+  isTyping(): boolean {
+    return this.subMode !== "browse";
+  }
 
   getTitle(): string {
     if (this.subMode === "add-registry") return "Add MCP Registry";
@@ -79,6 +83,15 @@ export class McpCatalogSubView {
     if (this.registries.length === 0) return undefined;
     this.activeRegistryIdx = Math.max(0, Math.min(this.activeRegistryIdx, this.registries.length - 1));
     return this.registries[this.activeRegistryIdx];
+  }
+
+  private getSelectedInstalledServer(): ManagedMcpServer | undefined {
+    const item = this.items[this.selectedIdx];
+    const active = this.getActiveRegistry();
+    if (!item || !active) return undefined;
+    const remote = inspectCatalogItemRemote(item, active.baseUrl);
+    if (!remote.connectable) return undefined;
+    return this.deps.getInstalledServersByUrl().get(normalizeComparableUrl(remote.url));
   }
 
   open(initialRegistry?: string): void {
@@ -192,9 +205,7 @@ export class McpCatalogSubView {
 
     this.items = options.append ? [...this.items, ...res.servers] : res.servers;
     this.nextCursor = res.nextCursor ?? null;
-    if (this.selectedIdx >= this.items.length) {
-      this.selectedIdx = Math.max(0, this.items.length - 1);
-    }
+    if (this.selectedIdx >= this.items.length) this.selectedIdx = Math.max(0, this.items.length - 1);
     this.deps.requestRender();
   }
 
@@ -241,9 +252,7 @@ export class McpCatalogSubView {
       env: this.deps.env,
       signal,
     });
-    if (!shown.ok) {
-      return { ok: false, message: `Verify "${item.title || item.name}" failed: ${shown.message}` };
-    }
+    if (!shown.ok) return { ok: false, message: `Verify "${item.title || item.name}" failed: ${shown.message}` };
     const remote = inspectCatalogItemRemote(shown.server, active.baseUrl);
     if (!remote.connectable) {
       return { ok: false, message: `"${item.title || item.name}" blocked after DNS/remote check (${remote.reason}).` };
@@ -275,7 +284,12 @@ export class McpCatalogSubView {
     const err = await this.deps.onInstallServer({ name, config, scope });
     if (this.disposed) return;
     const targetLabel = scope === "project" ? ".pi/mcp.json" : "mcp.json";
-    this.deps.setBanner(err ? `Install failed: ${err}` : `Installed "${name}" into ${targetLabel} and connecting…`);
+    if (err) {
+      this.deps.setBanner(`Install failed: ${err}`);
+    } else {
+      this.deps.setBanner(`Installed "${name}" into ${targetLabel} and connecting…`);
+      this.deps.onServerInstalled?.(name, scope);
+    }
     this.deps.requestRender();
   }
 
@@ -294,12 +308,7 @@ export class McpCatalogSubView {
   }
 
   private tryHandleBrowseCommand(data: string): boolean {
-    if (data === "a") {
-      this.subMode = "add-registry";
-      this.inputDraft = "";
-      this.deps.requestRender();
-      return true;
-    }
+    if (data === "a") { this.subMode = "add-registry"; this.inputDraft = ""; this.deps.requestRender(); return true; }
     if (data === "/" && this.registries.length > 0) {
       this.subMode = "filter";
       this.inputDraft = this.filterQuery;
@@ -311,14 +320,29 @@ export class McpCatalogSubView {
       if (active) this.deps.onRequestRegistryAuth(active);
       return true;
     }
-    if (data === "r") {
-      void this.loadRegistriesAndSearch(this.getActiveRegistry()?.name);
+    if (data === "r") { void this.loadRegistriesAndSearch(this.getActiveRegistry()?.name); return true; }
+    if (data === "n" && this.nextCursor && !this.loading) { void this.searchActiveRegistry({ append: true }); return true; }
+    if (data === "x") {
+      const installed = this.getSelectedInstalledServer();
+      if (installed) this.deps.onRequestUninstallServer?.(installed);
+      return Boolean(installed);
+    }
+    return false;
+  }
+
+  private tryHandleSelectionAction(data: string): boolean {
+    if (this.items.length === 0) return false;
+    if (matchesKey(data, "enter")) {
+      const installed = this.getSelectedInstalledServer();
+      if (installed && this.deps.onManageInstalledServer) {
+        this.deps.onManageInstalledServer(installed);
+        return true;
+      }
+      void this.installSelected("global");
       return true;
     }
-    if (data === "n" && this.nextCursor && !this.loading) {
-      void this.searchActiveRegistry({ append: true });
-      return true;
-    }
+    if (data === "i") { void this.installSelected("global"); return true; }
+    if (data === "P" && this.deps.canInstallProject()) { void this.installSelected("project"); return true; }
     return false;
   }
 
@@ -326,20 +350,9 @@ export class McpCatalogSubView {
     if (this.subMode !== "browse") { this.handleTextInput(data); return; }
     if (matchesKey(data, "ctrl+c") || data === "q") { this.deps.onClose(); return; }
     if (matchesKey(data, "escape") || data === "b") { this.deps.onBack(); return; }
-    if (this.tryHandleBrowseCommand(data) || this.trySwitchRegistryTab(data)) return;
-    if ((matchesKey(data, "enter") || data === "i") && this.items.length > 0) {
-      void this.installSelected("global");
-      return;
-    }
-    if (data === "P" && this.deps.canInstallProject() && this.items.length > 0) {
-      void this.installSelected("project");
-      return;
-    }
+    if (this.tryHandleBrowseCommand(data) || this.trySwitchRegistryTab(data) || this.tryHandleSelectionAction(data)) return;
     const next = resolveListNavigationIndex(data, this.selectedIdx, this.items.length, Math.max(1, this.lastListBudget));
-    if (next !== undefined) {
-      this.selectedIdx = next;
-      this.deps.requestRender();
-    }
+    if (next !== undefined) { this.selectedIdx = next; this.deps.requestRender(); }
   }
 
   private handleTextInput(data: string): void {
@@ -372,18 +385,10 @@ export class McpCatalogSubView {
   }
 
   buildHints(): ActionHintItem[] {
-    if (this.subMode === "filter") {
-      return [{ key: "Enter", label: "search" }, { key: "Esc", label: "cancel" }];
-    }
-    if (this.subMode === "add-registry") {
-      return [{ key: "Enter", label: "save registry" }, { key: "Esc", label: "cancel" }];
-    }
+    if (this.subMode === "filter") return [{ key: "Enter", label: "search" }, { key: "Esc", label: "cancel" }];
+    if (this.subMode === "add-registry") return [{ key: "Enter", label: "save registry" }, { key: "Esc", label: "cancel" }];
     if (this.registries.length === 0) {
-      return [
-        { key: "a", label: "add registry" },
-        { key: "Esc", label: "back" },
-        { key: "q", label: "close" },
-      ];
+      return [{ key: "a", label: "add registry" }, { key: "Esc", label: "back" }, { key: "q", label: "close" }];
     }
     if (this.needsAuth) {
       return [
@@ -393,13 +398,23 @@ export class McpCatalogSubView {
         { key: "Esc", label: "back" },
       ];
     }
+    const installed = this.getSelectedInstalledServer();
+    const enterHint: ActionHintItem[] =
+      this.items.length === 0
+        ? []
+        : installed
+          ? [
+              { key: "Enter", label: installed.state === "needs-auth" ? "sign in" : "manage" },
+              { key: "x", label: "uninstall" },
+            ]
+          : [
+              { key: "Enter", label: "install" },
+              ...(this.deps.canInstallProject() ? [{ key: "P", label: "install project", priority: "secondary" as const }] : []),
+            ];
     return [
-      ...(this.items.length > 0 ? [{ key: "Enter", label: "install" }] : []),
-      ...(this.items.length > 0 && this.deps.canInstallProject()
-        ? [{ key: "P", label: "install project", priority: "secondary" as const }]
-        : []),
+      ...enterHint,
       { key: "/", label: "filter" },
-      { key: "l", label: "sign in", priority: "secondary" as const },
+      { key: "l", label: "registry auth", priority: "secondary" as const },
       { key: "a", label: "add registry", priority: "optional" as const },
       ...(this.registries.length > 1 ? [{ key: "Tab", label: "registry", priority: "secondary" as const }] : []),
       ...(this.nextCursor ? [{ key: "n", label: "next page", priority: "secondary" as const }] : []),
@@ -419,9 +434,7 @@ export class McpCatalogSubView {
   }
 
   private renderEmptyOrErrorState(width: number, theme: FooterThemeAdapter): string[] | null {
-    if (this.loading) {
-      return [truncateAnsiToWidth(`  ${theme.fg("warning", "Loading registry catalog…")}`, width, "…")];
-    }
+    if (this.loading) return [truncateAnsiToWidth(`  ${theme.fg("warning", "Loading registry catalog…")}`, width, "…")];
     if (this.registries.length === 0) {
       if (this.errorText) {
         return [
@@ -458,25 +471,10 @@ export class McpCatalogSubView {
     return null;
   }
 
-  private formatCatalogItemBadge(
-    item: TeaMcpRegistrySearchItem,
-    registryBaseUrl: string,
-    installedUrls: ReadonlySet<string>,
-    theme: FooterThemeAdapter,
-  ): string {
-    const remote = inspectCatalogItemRemote(item, registryBaseUrl);
-    if (!remote.connectable) {
-      return remote.blocked ? theme.fg("error", "[blocked]") : theme.fg("dim", "[unsupported]");
-    }
-    return installedUrls.has(normalizeComparableUrl(remote.url))
-      ? theme.fg("success", "[installed]")
-      : theme.fg("accent", "[available]");
-  }
-
   private renderServerRows(width: number, listBudget: number, theme: FooterThemeAdapter): string[] {
     const active = this.getActiveRegistry();
     const regBase = active?.baseUrl ?? "";
-    const installedUrls = this.deps.getInstalledUrls();
+    const installedByUrl = this.deps.getInstalledServersByUrl();
     const rowBudget = Math.max(2, listBudget - 1);
     this.lastListBudget = rowBudget;
     const win = computeBoundedListWindow(this.items.length, this.selectedIdx, rowBudget);
@@ -487,7 +485,7 @@ export class McpCatalogSubView {
       const mark = i === this.selectedIdx ? theme.fg("accent", "▸") : " ";
       const title = sanitizeTerminalInlineText(item.title || item.name);
       const styledTitle = i === this.selectedIdx ? theme.bold(title) : title;
-      const badge = this.formatCatalogItemBadge(item, regBase, installedUrls, theme);
+      const badge = formatCatalogItemBadge(item, regBase, installedByUrl, theme);
       const desc = item.description ? ` — ${sanitizeTerminalInlineText(item.description)}` : "";
       rows.push(truncateAnsiToWidth(` ${mark} ${styledTitle} ${badge}${theme.fg("muted", desc)}`, width, "…"));
     }

@@ -40,18 +40,11 @@ export type McpAuthTarget =
       readonly defaultProvider?: string;
     };
 
-export interface McpLogoutConfirmTarget {
-  readonly serverName: string;
-  readonly origin: string;
-  readonly profile: string;
-}
-
-export type McpAuthSubMode = "choose" | "oauth" | "bearer" | "exec" | "logout-confirm";
+export type McpAuthSubMode = "choose" | "oauth" | "bearer" | "exec";
 
 export class McpAuthSubView {
   private subMode: McpAuthSubMode = "choose";
   private target?: McpAuthTarget;
-  private logoutTarget?: McpLogoutConfirmTarget;
   private methodCursor = 0;
   private chooseMethods: ChooseMethodOption[] = buildChooseMethods(undefined, []);
   private providerLoadEpoch = 0;
@@ -75,8 +68,6 @@ export class McpAuthSubView {
       readonly requestRender: () => void;
       readonly onAuthDone: (result: { readonly ok: boolean; readonly target: McpAuthTarget; readonly message?: string }) => void;
       readonly onAuthCancelled: (target: McpAuthTarget) => void;
-      readonly onConfirmOriginLogout: (target: McpLogoutConfirmTarget) => void;
-      readonly onCancelOriginLogout: () => void;
     },
   ) {
     this.execController = new McpExecAuthController({
@@ -93,7 +84,6 @@ export class McpAuthSubView {
   }
 
   getTitle(): string {
-    if (this.subMode === "logout-confirm") return "Confirm Shared Origin Sign-Out";
     if (this.subMode === "exec") return `MCP External Sign-In · ${this.execController.getProviderName()}`;
     if (this.subMode === "bearer") return "MCP Bearer / API Key Sign-In (Keychain)";
     if (this.subMode === "oauth") return "MCP OAuth 2.1 Sign-In (Keychain)";
@@ -103,7 +93,6 @@ export class McpAuthSubView {
   openChooser(target: McpAuthTarget): void {
     this.cancelPending();
     this.target = target;
-    this.logoutTarget = undefined;
     this.methodCursor = 0;
     this.chooseMethods = buildChooseMethods(target.defaultProvider, []);
     this.subMode = "choose";
@@ -130,30 +119,19 @@ export class McpAuthSubView {
   openOAuth(target: McpAuthTarget): void {
     this.cancelPending();
     this.target = target;
-    this.logoutTarget = undefined;
     this.startOAuthFlow(target);
   }
 
   openBearer(target: McpAuthTarget): void {
     this.cancelPending();
     this.target = target;
-    this.logoutTarget = undefined;
     this.startBearerFlow(target);
   }
 
   openExec(target: McpAuthTarget, providerName: string): void {
     this.cancelPending();
     this.target = target;
-    this.logoutTarget = undefined;
     this.startExecFlow(target, providerName);
-  }
-
-  openLogoutConfirm(target: McpLogoutConfirmTarget): void {
-    this.cancelPending();
-    this.target = undefined;
-    this.logoutTarget = target;
-    this.subMode = "logout-confirm";
-    this.deps.requestRender();
   }
 
   dispose(): void {
@@ -296,7 +274,6 @@ export class McpAuthSubView {
   }
 
   handleInput(data: string): void {
-    if (this.subMode === "logout-confirm") { this.handleLogoutConfirmInput(data); return; }
     if (this.subMode === "choose") { this.handleChooseInput(data); return; }
     if (this.subMode === "exec") { this.execController.handleInput(data); return; }
     if (this.subMode === "oauth") { this.handleOAuthInput(data); return; }
@@ -399,24 +376,7 @@ export class McpAuthSubView {
     }
   }
 
-  private handleLogoutConfirmInput(data: string): void {
-    const target = this.logoutTarget;
-    if (!target) return;
-    if (data === "y" || data === "Y") {
-      this.logoutTarget = undefined;
-      this.deps.onConfirmOriginLogout(target);
-      return;
-    }
-    if (data === "n" || data === "N" || matchesKey(data, "escape") || matchesKey(data, "enter") || matchesKey(data, "ctrl+c")) {
-      this.logoutTarget = undefined;
-      this.deps.onCancelOriginLogout();
-    }
-  }
-
   buildHints(): ActionHintItem[] {
-    if (this.subMode === "logout-confirm") {
-      return [{ key: "y", label: "sign out shared origin" }, { key: "n/Esc", label: "cancel" }];
-    }
     if (this.subMode === "exec") return this.execController.buildHints();
     if (this.subMode === "choose") {
       return [
@@ -437,28 +397,6 @@ export class McpAuthSubView {
       ...(canToggle ? [{ key: "Tab", label: "toggle origin scope" }] : []),
       { key: "Ctrl+U", label: "clear", priority: "secondary" as const },
       { key: "Esc", label: "cancel" },
-    ];
-  }
-
-  private renderLogoutConfirm(width: number, theme: FooterThemeAdapter): string[] {
-    if (!this.logoutTarget) return [];
-    const { serverName, origin, profile } = this.logoutTarget;
-    return [
-      truncateAnsiToWidth(
-        `  ${theme.bold(`"${sanitizeTerminalInlineText(serverName)}" uses a shared origin bearer token.`)}`,
-        width,
-        "…",
-      ),
-      truncateAnsiToWidth(
-        `  ${theme.fg("muted", `Origin: ${sanitizeTerminalInlineText(origin)} (profile "${sanitizeTerminalInlineText(profile)}")`)}`,
-        width,
-        "…",
-      ),
-      truncateAnsiToWidth(
-        `  ${theme.fg("warning", "Signing out this origin will disconnect all servers sharing it on this host.")}`,
-        width,
-        "…",
-      ),
     ];
   }
 
@@ -523,7 +461,6 @@ export class McpAuthSubView {
   }
 
   render(width: number, theme: FooterThemeAdapter): string[] {
-    if (this.subMode === "logout-confirm") return this.renderLogoutConfirm(width, theme);
     const target = this.target;
     if (!target) return [];
     const header = truncateAnsiToWidth(

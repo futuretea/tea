@@ -17,7 +17,29 @@ const RESOURCE_TOOL_NAMES = new Set([
   "read_mcp_resource",
 ]);
 
-const MCP_SUBCOMMANDS = ["status", "reconnect", "login", "logout", "logs", "catalog"];
+const MCP_SUBCOMMANDS = [
+  "status",
+  "reconnect",
+  "enable",
+  "disable",
+  "remove",
+  "uninstall",
+  "login",
+  "logout",
+  "logs",
+  "catalog",
+];
+
+const SERVER_TARGET_SUBCOMMANDS = new Set([
+  "reconnect",
+  "enable",
+  "disable",
+  "remove",
+  "uninstall",
+  "login",
+  "logout",
+  "logs",
+]);
 
 function comparableName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -33,6 +55,70 @@ function safeNotifyError(err: string): string {
   return sanitizeTerminalInlineText(redactHighConfidenceSecrets(err).text);
 }
 
+async function handleMcpToggleAction(
+  enabled: boolean,
+  target: string | undefined,
+  ctx: ExtensionContext,
+  manager: TeaMcpBridgeManager,
+): Promise<void> {
+  if (!target) {
+    ctx.ui.notify(`Usage: /mcp ${enabled ? "enable" : "disable"} <server>`, "warning");
+    return;
+  }
+  await manager.reconcileExternalState(ctx, { waitTimeoutMs: 1_000 });
+  const safeTarget = sanitizeTerminalInlineText(target);
+  const err = await manager.setEnabled(target, enabled);
+  if (err) {
+    ctx.ui.notify(`${enabled ? "Enable" : "Disable"} "${safeTarget}" failed: ${safeNotifyError(err)}`, "error");
+    return;
+  }
+  if (!enabled) {
+    ctx.ui.notify(`Disabled "${safeTarget}" (tools hidden).`, "info");
+    return;
+  }
+  const srv = manager.findServer(target);
+  if (srv?.ready) await srv.ready;
+  if (srv?.state === "connected") {
+    ctx.ui.notify(`Enabled and connected "${safeTarget}" (${srv.tools.length} tools ready).`, "info");
+  } else if (srv?.state === "needs-auth") {
+    ctx.ui.notify(`Enabled "${safeTarget}", sign-in required — run /mcp login ${safeTarget}.`, "warning");
+  } else {
+    ctx.ui.notify(
+      `Enabled "${safeTarget}", but connection failed: ${safeNotifyError(srv?.error ?? srv?.state ?? "unknown")}`,
+      "error",
+    );
+  }
+}
+
+async function handleMcpUninstallAction(
+  target: string | undefined,
+  ctx: ExtensionContext,
+  manager: TeaMcpBridgeManager,
+): Promise<void> {
+  if (!target) {
+    ctx.ui.notify("Usage: /mcp uninstall <server>", "warning");
+    return;
+  }
+  await manager.reconcileExternalState(ctx, { waitTimeoutMs: 1_000 });
+  const safeTarget = sanitizeTerminalInlineText(target);
+  const res = await manager.uninstallServer(target);
+  if (!res.ok) {
+    ctx.ui.notify(`Uninstall "${safeTarget}" failed: ${safeNotifyError(res.error)}`, "error");
+    return;
+  }
+  const profileFlag = res.profile && res.profile !== "default" ? ` --profile ${sanitizeTerminalInlineText(res.profile)}` : "";
+  const credNote = res.isHttp
+    ? res.serverUrl
+      ? `; Keychain credentials kept (run 'tea mcp logout ${sanitizeTerminalInlineText(res.serverUrl)}${profileFlag}' to revoke)`
+      : "; Keychain credentials kept (run 'tea mcp logout <url>' to revoke)"
+    : "";
+  const warnNote = res.bridgeWarning ? ` [bridge close warning: ${safeNotifyError(res.bridgeWarning)}]` : "";
+  ctx.ui.notify(
+    `Uninstalled "${safeTarget}" from ${sanitizeTerminalInlineText(res.removedPath)} (tools hidden${credNote}).${warnNote}`,
+    res.bridgeWarning ? "warning" : "info",
+  );
+}
+
 async function handleMcpTargetAction(
   sub: "login" | "logout" | "logs",
   target: string | undefined,
@@ -45,6 +131,7 @@ async function handleMcpTargetAction(
     ctx.ui.notify(`Usage: /mcp ${sub} <server>`, "warning");
     return;
   }
+  await manager.reconcileExternalState(ctx, { waitTimeoutMs: 1_000 });
   const safeTarget = sanitizeTerminalInlineText(target);
   if (sub === "logout") {
     const res = await manager.signOut(target);
@@ -81,6 +168,57 @@ async function handleMcpTargetAction(
   ctx.ui.notify(sanitizeTerminalMultilineText(redactHighConfidenceSecrets(logs).text) || "(no logs)", "info");
 }
 
+async function handleMcpReconnectCommand(
+  target: string | undefined,
+  ctx: ExtensionContext,
+  manager: TeaMcpBridgeManager,
+  teaHome: string,
+): Promise<void> {
+  await manager.reconcileExternalState(ctx, { waitTimeoutMs: 1_000 });
+  if (target) {
+    const err = await manager.reconnect(target);
+    const safeTarget = sanitizeTerminalInlineText(target);
+    const srv = manager.findServer(target);
+    if (!err && srv) {
+      ctx.ui.notify(`Reconnected "${safeTarget}" (${srv.tools.length} tools ready).`, "info");
+    } else if (srv?.state === "needs-auth") {
+      ctx.ui.notify(`"${safeTarget}" requires sign-in — run /mcp login ${safeTarget}.`, "warning");
+    } else {
+      ctx.ui.notify(`Reconnect "${safeTarget}" failed: ${safeNotifyError(err ?? "unknown error")}`, "error");
+    }
+    return;
+  }
+  const enabled = manager.getServers().filter((s) => s.entry.config.enabled !== false);
+  await Promise.allSettled(enabled.map((s) => manager.reconnect(s.entry.name)));
+  ctx.ui.notify(formatMcpPlainStatus(manager, teaHome), "info");
+}
+
+async function handleMcpCatalogCommand(
+  target: string | undefined,
+  ctx: ExtensionContext,
+  manager: TeaMcpBridgeManager,
+  teaHome: string,
+  registerCloser: (closer: (() => void) | null) => void,
+): Promise<void> {
+  if (isInteractiveTuiMode(ctx)) {
+    await openTeaMcpPanel(manager, ctx, { teaHome, initialMode: "catalog", initialRegistry: target, registerCloser });
+    return;
+  }
+  const listed = await listTeaMcpRegistries({ teaHome, env: manager.getEnv(), signal: ctx.signal });
+  if (!listed.ok) {
+    ctx.ui.notify(`Registry catalog unavailable: ${safeNotifyError(listed.message)}`, "error");
+    return;
+  }
+  if (listed.registries.length === 0) {
+    ctx.ui.notify("No MCP registries configured. Run 'tea mcp registry add obot <url>' to add one.", "info");
+    return;
+  }
+  const summary = listed.registries
+    .map((r) => `- ${sanitizeTerminalInlineText(r.name)} -> ${sanitizeTerminalInlineText(r.baseUrl)}`)
+    .join("\n");
+  ctx.ui.notify(`Configured MCP registries:\n${summary}\nUse 'tea mcp registry search' or 'tea mcp add --from-registry <alias>/<server>'.`, "info");
+}
+
 async function handleMcpSlashCommand(
   args: string,
   ctx: ExtensionContext,
@@ -92,48 +230,28 @@ async function handleMcpSlashCommand(
   const sub = parts[0]?.toLowerCase();
   const target = parts[1];
 
-  if (!sub) { await openTeaMcpPanel(manager, ctx, { teaHome, registerCloser }); return; }
-  if (sub === "status" || sub === "list") { ctx.ui.notify(formatMcpPlainStatus(manager, teaHome), "info"); return; }
-  if (sub === "reconnect") {
-    if (target) {
-      const err = await manager.reconnect(target);
-      const safeTarget = sanitizeTerminalInlineText(target);
-      ctx.ui.notify(
-        err ? `Reconnect "${safeTarget}" failed: ${safeNotifyError(err)}` : `Reconnected "${safeTarget}".`,
-        err ? "error" : "info",
-      );
-      return;
-    }
-    const enabled = manager.getServers().filter((s) => s.entry.config.enabled !== false);
-    await Promise.allSettled(enabled.map((s) => manager.reconnect(s.entry.name)));
+  if (!sub) {
+    await manager.reconcileExternalState(ctx, { forceProbe: true, waitTimeoutMs: 2_000 });
+    await openTeaMcpPanel(manager, ctx, { teaHome, registerCloser });
+    return;
+  }
+  if (sub === "status" || sub === "list") {
+    await manager.reconcileExternalState(ctx, { forceProbe: true, waitTimeoutMs: 2_000 });
     ctx.ui.notify(formatMcpPlainStatus(manager, teaHome), "info");
     return;
   }
-  if (sub === "catalog") {
-    if (isInteractiveTuiMode(ctx)) {
-      await openTeaMcpPanel(manager, ctx, { teaHome, initialMode: "catalog", initialRegistry: target, registerCloser });
-      return;
-    }
-    const listed = await listTeaMcpRegistries({ teaHome, env: manager.getEnv(), signal: ctx.signal });
-    if (!listed.ok) {
-      ctx.ui.notify(`Registry catalog unavailable: ${safeNotifyError(listed.message)}`, "error");
-      return;
-    }
-    if (listed.registries.length === 0) {
-      ctx.ui.notify("No MCP registries configured. Run 'tea mcp registry add obot <url>' to add one.", "info");
-      return;
-    }
-    const summary = listed.registries
-      .map((r) => `- ${sanitizeTerminalInlineText(r.name)} -> ${sanitizeTerminalInlineText(r.baseUrl)}`)
-      .join("\n");
-    ctx.ui.notify(`Configured MCP registries:\n${summary}\nUse 'tea mcp registry search' or 'tea mcp add --from-registry <alias>/<server>'.`, "info");
-    return;
-  }
+  if (sub === "reconnect") { await handleMcpReconnectCommand(target, ctx, manager, teaHome); return; }
+  if (sub === "enable" || sub === "disable") { await handleMcpToggleAction(sub === "enable", target, ctx, manager); return; }
+  if (sub === "remove" || sub === "uninstall") { await handleMcpUninstallAction(target, ctx, manager); return; }
+  if (sub === "catalog") { await handleMcpCatalogCommand(target, ctx, manager, teaHome, registerCloser); return; }
   if (sub === "login" || sub === "logout" || sub === "logs") {
     await handleMcpTargetAction(sub, target, ctx, manager, teaHome, registerCloser);
     return;
   }
-  ctx.ui.notify("Usage: /mcp [status|catalog [registry]|reconnect [server]|login <server>|logout <server>|logs <server>]", "warning");
+  ctx.ui.notify(
+    "Usage: /mcp [status|catalog [registry]|reconnect [server]|enable <server>|disable <server>|uninstall <server>|login <server>|logout <server>|logs <server>]",
+    "warning",
+  );
 }
 
 function getMcpCommandCompletions(prefix: string, manager: TeaMcpBridgeManager): Array<{ value: string; label: string }> {
@@ -143,7 +261,7 @@ function getMcpCommandCompletions(prefix: string, manager: TeaMcpBridgeManager):
     return MCP_SUBCOMMANDS.filter((c) => c.startsWith(trimmed.toLowerCase())).map((value) => ({ value, label: value }));
   }
   const sub = trimmed.slice(0, spaceIdx).toLowerCase();
-  if (!["reconnect", "login", "logout", "logs"].includes(sub)) return [];
+  if (!SERVER_TARGET_SUBCOMMANDS.has(sub)) return [];
   const argPrefix = trimmed.slice(spaceIdx + 1).trim().toLowerCase();
   return manager
     .getServers()
@@ -176,11 +294,8 @@ async function waitForToolCallMcpReadiness(
   }
   if (event.toolName.startsWith("mcp__")) {
     const owner = manager.getToolOwnerServer(event.toolName);
-    if (owner) {
-      await manager.waitForServersMatching((s) => s.entry.name === owner, 15_000, signal);
-    } else {
-      await manager.waitForAllEnabled(15_000, signal);
-    }
+    if (owner) await manager.waitForServersMatching((s) => s.entry.name === owner, 15_000, signal);
+    else await manager.waitForAllEnabled(15_000, signal);
   }
 }
 
@@ -198,9 +313,7 @@ function collectCodemodeListedNamespaces(
     }
   }
   if (typeof pi.getPendingNamespaces === "function") {
-    for (const { namespace } of pi.getPendingNamespaces()) {
-      names.add(namespace.name);
-    }
+    for (const { namespace } of pi.getPendingNamespaces()) names.add(namespace.name);
   }
   return names;
 }
@@ -213,7 +326,9 @@ async function prepareMcpBeforeAgentStart(
 ): Promise<undefined> {
   const sections = (event as { systemPromptOptions?: { sections?: Record<string, string | undefined> } })
     .systemPromptOptions?.sections;
+  // Capture codemode's snapshot BEFORE reconciling so any newly connected server is announced in sections.mcp_servers on this turn.
   const listedInCodemode = collectCodemodeListedNamespaces(pi, sections);
+  await manager.reconcileExternalState(ctx, { waitTimeoutMs: 8_000 });
   await manager.waitForDirectServers(10_000, ctx.signal);
   manager.ensureDiscoveryActive(ctx);
   if (sections) {
@@ -242,6 +357,7 @@ export function registerTeaMcpExtension(
 
   const manager = new TeaMcpBridgeManager(pi, env);
   let activePanelCloser: (() => void) | null = null;
+  let activeSessionCtx: ExtensionContext | null = null;
   const registerCloser = (closer: (() => void) | null) => { activePanelCloser = closer; };
   const closeActivePanel = () => {
     const closer = activePanelCloser;
@@ -249,8 +365,13 @@ export function registerTeaMcpExtension(
     closer?.();
   };
 
+  manager.setAttentionHandler((message, level) => {
+    if (activePanelCloser !== null || !activeSessionCtx) return;
+    activeSessionCtx.ui?.notify?.(safeNotifyError(message), level);
+  });
+
   pi.registerCommand("mcp", {
-    description: "Manage MCP servers, OS Keychain OAuth login, exposure, and live tea-mcp bridges",
+    description: "Manage MCP servers, OS Keychain OAuth login, exposure, lifecycle, and live tea-mcp bridges",
     getArgumentCompletions: (prefix) => getMcpCommandCompletions(prefix, manager),
     async handler(args, ctx) {
       await handleMcpSlashCommand(args, ctx, manager, resolveTeaHome(env), registerCloser);
@@ -259,6 +380,7 @@ export function registerTeaMcpExtension(
 
   pi.on("session_start", (_event, ctx) => {
     closeActivePanel();
+    activeSessionCtx = ctx;
     const trusted = verifyProjectTrust(resolveTeaHome(env), ctx.cwd).status === "trusted";
     void manager.startSession(ctx, trusted);
   });
@@ -268,6 +390,12 @@ export function registerTeaMcpExtension(
   });
 
   pi.on("before_agent_start", (event, ctx) => prepareMcpBeforeAgentStart(pi, manager, event, ctx));
+
+  pi.on("turn_start", async (event, ctx) => {
+    // Turn 0 is already reconciled in before_agent_start; avoid spawning duplicate probe subprocesses.
+    if ((event as { turnIndex?: number }).turnIndex === 0) return;
+    await manager.reconcileExternalState(ctx, { waitTimeoutMs: 8_000 });
+  });
 
   pi.on("tool_call", async (event, ctx) => {
     await waitForToolCallMcpReadiness(pi, manager, event, ctx.signal);
@@ -279,6 +407,7 @@ export function registerTeaMcpExtension(
   });
 
   pi.on("session_shutdown", async () => {
+    activeSessionCtx = null;
     closeActivePanel();
     await manager.shutdown();
   });
