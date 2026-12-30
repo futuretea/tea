@@ -2,13 +2,26 @@ import type { SubagentModelDescriptor } from "../../agent-cards.js";
 import type { VoiceConfig, VoiceSttPreset } from "../../config-schema.js";
 import { isOfflineEnv } from "../fm/radio-browser.js";
 import type { BinaryLookupFn } from "../fm/player-backends.js";
-import {
-  extractVoiceConfigErrors,
-  isLoopbackHostname,
-  normalizeVoiceSttBaseUrl,
-} from "./config.js";
+import { extractVoiceConfigErrors } from "./config.js";
 import { resolveVoicePolishModel } from "./polish-model.js";
 import { detectVoiceRecorderBackend } from "./recorder.js";
+import {
+  AUTO_VOICE_STT_PRESET_ORDER,
+  VOICE_STT_PRESETS,
+  VOICE_STT_PRESET_ORDER,
+  type VoiceSttPresetMeta,
+  type VoiceSttProtocol,
+  deriveVoiceTranscriptionEndpoint,
+  mapPiProviderToVoicePreset,
+} from "./stt-presets.js";
+
+export {
+  VOICE_STT_PRESETS,
+  VOICE_STT_PRESET_ORDER,
+  deriveVoiceTranscriptionEndpoint,
+  type VoiceSttPresetMeta,
+  type VoiceSttProtocol,
+};
 
 export interface VoiceSttModelLike extends SubagentModelDescriptor {
   readonly baseUrl?: string;
@@ -32,57 +45,13 @@ export interface VoiceModelRegistryLike {
   getApiKeyForProvider?(provider: string): Promise<string | undefined>;
 }
 
-export interface VoiceSttPresetMeta {
-  readonly id: VoiceSttPreset;
-  readonly defaultBaseUrl: string;
-  readonly defaultModel: string;
-  readonly piProviders: readonly string[];
-  readonly envVar?: string;
-  readonly requiresApiKey: boolean;
-}
-
-export const VOICE_STT_PRESETS: Readonly<Record<VoiceSttPreset, VoiceSttPresetMeta>> = {
-  openai: {
-    id: "openai",
-    defaultBaseUrl: "https://api.openai.com/v1",
-    defaultModel: "gpt-4o-mini-transcribe",
-    piProviders: ["openai"],
-    envVar: "OPENAI_API_KEY",
-    requiresApiKey: true,
-  },
-  groq: {
-    id: "groq",
-    defaultBaseUrl: "https://api.groq.com/openai/v1",
-    defaultModel: "whisper-large-v3-turbo",
-    piProviders: ["groq"],
-    envVar: "GROQ_API_KEY",
-    requiresApiKey: true,
-  },
-  siliconflow: {
-    id: "siliconflow",
-    defaultBaseUrl: "https://api.siliconflow.cn/v1",
-    defaultModel: "FunAudioLLM/SenseVoiceSmall",
-    piProviders: ["siliconflow"],
-    envVar: "SILICONFLOW_API_KEY",
-    requiresApiKey: true,
-  },
-  local: {
-    id: "local",
-    defaultBaseUrl: "http://127.0.0.1:8080/v1",
-    defaultModel: "whisper-1",
-    piProviders: [],
-    requiresApiKey: false,
-  },
-};
-
-const AUTO_PRESET_ORDER: readonly VoiceSttPreset[] = ["groq", "openai", "siliconflow"];
-
 export type VoiceSttAvailabilityResult =
   | { readonly status: "disabled" }
   | { readonly status: "unconfigured" }
   | {
       readonly status: "active";
       readonly preset?: VoiceSttPreset;
+      readonly protocol: VoiceSttProtocol;
       readonly piProviderId?: string;
       readonly envVar?: string;
       readonly source: string;
@@ -90,6 +59,8 @@ export type VoiceSttAvailabilityResult =
       readonly endpointUrl: string;
       readonly model: string;
       readonly requiresApiKey: boolean;
+      readonly maxRecordSeconds?: number;
+      readonly maxFileBytes?: number;
     }
   | { readonly status: "error"; readonly error: string; readonly fromConfigError?: boolean };
 
@@ -97,12 +68,23 @@ export type VoiceSttResolvedCredentials =
   | {
       readonly ok: true;
       readonly preset?: VoiceSttPreset;
+      readonly protocol: VoiceSttProtocol;
       readonly source: string;
       readonly endpointUrl: string;
       readonly model: string;
       readonly apiKey?: string;
+      readonly maxRecordSeconds?: number;
+      readonly maxFileBytes?: number;
     }
   | { readonly ok: false; readonly error: string };
+
+export interface VoiceSttPresetInspection {
+  readonly meta: VoiceSttPresetMeta;
+  readonly ready: boolean;
+  readonly source?: string;
+  readonly reason?: string;
+  readonly offlineBlocked?: boolean;
+}
 
 export interface DoctorVoiceCheck {
   readonly status: "disabled" | "unconfigured" | "active" | "error";
@@ -119,21 +101,6 @@ export interface DoctorVoiceCheck {
   readonly recorderHint?: string;
   readonly fromConfigError?: boolean;
   readonly error?: string;
-}
-
-export function deriveVoiceTranscriptionEndpoint(
-  rawBaseUrl: string,
-): { ok: true; baseUrl: string; endpointUrl: string; isLoopback: boolean } | { ok: false; error: string } {
-  const norm = normalizeVoiceSttBaseUrl(rawBaseUrl);
-  if (!norm.ok) return norm;
-  const parsed = new URL(norm.url);
-  const cleanPath = parsed.pathname.replace(/\/+$/, "");
-  const isLoopback = isLoopbackHostname(parsed.hostname);
-  if (cleanPath.endsWith("/audio/transcriptions")) {
-    return { ok: true, baseUrl: norm.url, endpointUrl: norm.url, isLoopback };
-  }
-  const base = `${parsed.origin}${cleanPath}`;
-  return { ok: true, baseUrl: base, endpointUrl: `${base}/audio/transcriptions`, isLoopback };
 }
 
 function isRegistryAuthActiveInEnv(status: VoiceAuthStatusLike, fallbackEnvVar: string | undefined, env: NodeJS.ProcessEnv): boolean {
@@ -193,15 +160,18 @@ function findRegistryMatchForPreset(
 
 function buildActiveAvailability(args: {
   readonly preset?: VoiceSttPreset;
+  readonly protocol: VoiceSttProtocol;
   readonly piProviderId?: string;
   readonly envVar?: string;
   readonly source: string;
   readonly rawBaseUrl: string;
   readonly model: string;
   readonly requiresApiKey: boolean;
+  readonly maxRecordSeconds?: number;
+  readonly maxFileBytes?: number;
   readonly env: NodeJS.ProcessEnv;
 }): VoiceSttAvailabilityResult {
-  const derived = deriveVoiceTranscriptionEndpoint(args.rawBaseUrl);
+  const derived = deriveVoiceTranscriptionEndpoint(args.rawBaseUrl, args.protocol);
   if (!derived.ok) return { status: "error", error: derived.error };
   if (isOfflineEnv(args.env) && !derived.isLoopback) {
     return {
@@ -212,6 +182,7 @@ function buildActiveAvailability(args: {
   return {
     status: "active",
     ...(args.preset ? { preset: args.preset } : {}),
+    protocol: args.protocol,
     ...(args.piProviderId ? { piProviderId: args.piProviderId } : {}),
     ...(args.envVar ? { envVar: args.envVar } : {}),
     source: args.source,
@@ -219,6 +190,49 @@ function buildActiveAvailability(args: {
     endpointUrl: derived.endpointUrl,
     model: args.model,
     requiresApiKey: args.requiresApiKey,
+    ...(args.maxRecordSeconds !== undefined ? { maxRecordSeconds: args.maxRecordSeconds } : {}),
+    ...(args.maxFileBytes !== undefined ? { maxFileBytes: args.maxFileBytes } : {}),
+  };
+}
+
+function resolveExplicitPresetLimits(meta: VoiceSttPresetMeta): {
+  readonly maxRecordSeconds?: number;
+  readonly maxFileBytes?: number;
+} {
+  return {
+    ...(meta.maxRecordSeconds !== undefined ? { maxRecordSeconds: meta.maxRecordSeconds } : {}),
+    ...(meta.maxFileBytes !== undefined ? { maxFileBytes: meta.maxFileBytes } : {}),
+  };
+}
+
+function resolveExplicitPresetAuth(
+  preset: VoiceSttPreset,
+  meta: VoiceSttPresetMeta,
+  config: VoiceConfig,
+  model: string,
+  registry: VoiceModelRegistryLike | undefined,
+  env: NodeJS.ProcessEnv,
+): VoiceSttAvailabilityResult {
+  const limits = resolveExplicitPresetLimits(meta);
+  const regMatch = findRegistryMatchForPreset(meta, registry, env);
+  if (regMatch) {
+    return buildActiveAvailability({
+      preset, protocol: meta.protocol, piProviderId: regMatch.piProviderId, envVar: regMatch.envVar,
+      source: regMatch.source, rawBaseUrl: config.stt.baseUrl ?? regMatch.providerBaseUrl ?? meta.defaultBaseUrl,
+      model, requiresApiKey: true, ...limits, env,
+    });
+  }
+  if (meta.envVar && env[meta.envVar]?.trim()) {
+    const regBaseUrl = findPresetRegistryBaseUrl(meta, registry);
+    return buildActiveAvailability({
+      preset, protocol: meta.protocol, envVar: meta.envVar, source: `env:${meta.envVar}`,
+      rawBaseUrl: config.stt.baseUrl ?? regBaseUrl ?? meta.defaultBaseUrl,
+      model, requiresApiKey: true, ...limits, env,
+    });
+  }
+  return {
+    status: "error",
+    error: `Voice STT preset "${preset}" has no configured credentials. Set ${meta.envVar ?? "voice.stt.apiKeyEnv"} or authenticate "${preset}" via /login.`,
   };
 }
 
@@ -230,7 +244,8 @@ function resolveExplicitPreset(
 ): VoiceSttAvailabilityResult {
   const meta = VOICE_STT_PRESETS[preset];
   const rawBaseUrl = config.stt.baseUrl ?? meta.defaultBaseUrl;
-  const model = config.stt.model ?? meta.defaultModel;
+  const model = meta.supportsCustomModel ? (config.stt.model ?? meta.defaultModel) : meta.defaultModel;
+  const limits = resolveExplicitPresetLimits(meta);
 
   if (config.stt.apiKeyEnv) {
     if (!env[config.stt.apiKeyEnv]?.trim()) {
@@ -240,56 +255,16 @@ function resolveExplicitPreset(
       };
     }
     return buildActiveAvailability({
-      preset,
-      envVar: config.stt.apiKeyEnv,
-      source: `env:${config.stt.apiKeyEnv}`,
-      rawBaseUrl,
-      model,
-      requiresApiKey: true,
-      env,
+      preset, protocol: meta.protocol, envVar: config.stt.apiKeyEnv, source: `env:${config.stt.apiKeyEnv}`,
+      rawBaseUrl, model, requiresApiKey: true, ...limits, env,
     });
   }
-
   if (!meta.requiresApiKey) {
     return buildActiveAvailability({
-      preset,
-      source: "local",
-      rawBaseUrl,
-      model,
-      requiresApiKey: false,
-      env,
+      preset, protocol: meta.protocol, source: "local", rawBaseUrl, model, requiresApiKey: false, ...limits, env,
     });
   }
-
-  const regMatch = findRegistryMatchForPreset(meta, registry, env);
-  if (regMatch) {
-    return buildActiveAvailability({
-      preset,
-      piProviderId: regMatch.piProviderId,
-      envVar: regMatch.envVar,
-      source: regMatch.source,
-      rawBaseUrl: config.stt.baseUrl ?? regMatch.providerBaseUrl ?? meta.defaultBaseUrl,
-      model,
-      requiresApiKey: true,
-      env,
-    });
-  }
-  if (meta.envVar && env[meta.envVar]?.trim()) {
-    const regBaseUrl = findPresetRegistryBaseUrl(meta, registry);
-    return buildActiveAvailability({
-      preset,
-      envVar: meta.envVar,
-      source: `env:${meta.envVar}`,
-      rawBaseUrl: config.stt.baseUrl ?? regBaseUrl ?? meta.defaultBaseUrl,
-      model,
-      requiresApiKey: true,
-      env,
-    });
-  }
-  return {
-    status: "error",
-    error: `Voice STT preset "${preset}" has no configured credentials. Set ${meta.envVar ?? "voice.stt.apiKeyEnv"} or authenticate "${preset}" via /login.`,
-  };
+  return resolveExplicitPresetAuth(preset, meta, config, model, registry, env);
 }
 
 function resolveCustomBaseUrlAvailability(
@@ -297,7 +272,7 @@ function resolveCustomBaseUrlAvailability(
   env: NodeJS.ProcessEnv,
 ): VoiceSttAvailabilityResult {
   const rawBaseUrl = config.stt.baseUrl!;
-  const derived = deriveVoiceTranscriptionEndpoint(rawBaseUrl);
+  const derived = deriveVoiceTranscriptionEndpoint(rawBaseUrl, "openai-compatible");
   if (!derived.ok) return { status: "error", error: derived.error };
   const model = config.stt.model ?? "whisper-1";
   if (config.stt.apiKeyEnv) {
@@ -308,26 +283,18 @@ function resolveCustomBaseUrlAvailability(
       };
     }
     return buildActiveAvailability({
-      envVar: config.stt.apiKeyEnv,
-      source: `env:${config.stt.apiKeyEnv}`,
-      rawBaseUrl,
-      model,
-      requiresApiKey: true,
-      env,
+      protocol: "openai-compatible", envVar: config.stt.apiKeyEnv, source: `env:${config.stt.apiKeyEnv}`,
+      rawBaseUrl, model, requiresApiKey: true, env,
     });
   }
   if (derived.isLoopback) {
     return buildActiveAvailability({
-      source: "local",
-      rawBaseUrl,
-      model,
-      requiresApiKey: false,
-      env,
+      protocol: "openai-compatible", source: "local", rawBaseUrl, model, requiresApiKey: false, env,
     });
   }
   return {
     status: "error",
-    error: "Custom remote voice.stt.baseUrl requires voice.stt.apiKeyEnv (or choose a preset: openai, groq, siliconflow, local).",
+    error: "Custom remote voice.stt.baseUrl requires voice.stt.apiKeyEnv (or choose a preset: deepseek, groq, openai, siliconflow, local).",
   };
 }
 
@@ -335,20 +302,26 @@ function resolveAutoDetectedPreset(
   config: VoiceConfig,
   registry: VoiceModelRegistryLike | undefined,
   env: NodeJS.ProcessEnv,
+  activeModel?: { readonly provider?: string },
 ): VoiceSttAvailabilityResult {
-  for (const preset of AUTO_PRESET_ORDER) {
+  const affinity = mapPiProviderToVoicePreset(activeModel?.provider);
+  const order = affinity
+    ? [affinity, ...AUTO_VOICE_STT_PRESET_ORDER.filter((p) => p !== affinity)]
+    : AUTO_VOICE_STT_PRESET_ORDER;
+
+  for (const preset of order) {
     const meta = VOICE_STT_PRESETS[preset];
+    const model = meta.supportsCustomModel ? (config.stt.model ?? meta.defaultModel) : meta.defaultModel;
+    const limits = {
+      ...(meta.maxRecordSeconds !== undefined ? { maxRecordSeconds: meta.maxRecordSeconds } : {}),
+      ...(meta.maxFileBytes !== undefined ? { maxFileBytes: meta.maxFileBytes } : {}),
+    };
     const regMatch = findRegistryMatchForPreset(meta, registry, env);
     if (regMatch) {
       const candidate = buildActiveAvailability({
-        preset,
-        piProviderId: regMatch.piProviderId,
-        envVar: regMatch.envVar,
-        source: regMatch.source,
-        rawBaseUrl: regMatch.providerBaseUrl ?? meta.defaultBaseUrl,
-        model: config.stt.model ?? meta.defaultModel,
-        requiresApiKey: true,
-        env,
+        preset, protocol: meta.protocol, piProviderId: regMatch.piProviderId, envVar: regMatch.envVar,
+        source: regMatch.source, rawBaseUrl: regMatch.providerBaseUrl ?? meta.defaultBaseUrl,
+        model, requiresApiKey: true, ...limits, env,
       });
       if (candidate.status === "active") return candidate;
       continue;
@@ -356,13 +329,8 @@ function resolveAutoDetectedPreset(
     if (meta.envVar && env[meta.envVar]?.trim()) {
       const regBaseUrl = findPresetRegistryBaseUrl(meta, registry);
       const candidate = buildActiveAvailability({
-        preset,
-        envVar: meta.envVar,
-        source: `env:${meta.envVar}`,
-        rawBaseUrl: regBaseUrl ?? meta.defaultBaseUrl,
-        model: config.stt.model ?? meta.defaultModel,
-        requiresApiKey: true,
-        env,
+        preset, protocol: meta.protocol, envVar: meta.envVar, source: `env:${meta.envVar}`,
+        rawBaseUrl: regBaseUrl ?? meta.defaultBaseUrl, model, requiresApiKey: true, ...limits, env,
       });
       if (candidate.status === "active") return candidate;
     }
@@ -374,9 +342,10 @@ export function resolveVoiceSttAvailability(args: {
   readonly config: VoiceConfig;
   readonly configErrors?: readonly string[];
   readonly registry?: VoiceModelRegistryLike;
+  readonly activeModel?: { readonly provider?: string };
   readonly env?: NodeJS.ProcessEnv;
 }): VoiceSttAvailabilityResult {
-  const { config, registry } = args;
+  const { config, registry, activeModel } = args;
   const env = args.env ?? process.env;
   if (!config.enabled) return { status: "disabled" };
 
@@ -392,7 +361,46 @@ export function resolveVoiceSttAvailability(args: {
       error: "voice.stt.apiKeyEnv requires an explicit voice.stt.preset or voice.stt.baseUrl.",
     };
   }
-  return resolveAutoDetectedPreset(config, registry, env);
+  return resolveAutoDetectedPreset(config, registry, env, activeModel);
+}
+
+export function inspectVoiceSttPresets(args: {
+  readonly config: VoiceConfig;
+  readonly registry?: VoiceModelRegistryLike;
+  readonly env?: NodeJS.ProcessEnv;
+}): VoiceSttPresetInspection[] {
+  const env = args.env ?? process.env;
+  return VOICE_STT_PRESET_ORDER.map((preset) => {
+    const meta = VOICE_STT_PRESETS[preset];
+    const probeCfg: VoiceConfig = {
+      ...args.config,
+      enabled: true,
+      stt: {
+        timeoutMs: args.config.stt.timeoutMs,
+        preset,
+        ...(args.config.stt.preset === preset && args.config.stt.baseUrl ? { baseUrl: args.config.stt.baseUrl } : {}),
+        ...(args.config.stt.preset === preset && args.config.stt.apiKeyEnv ? { apiKeyEnv: args.config.stt.apiKeyEnv } : {}),
+        ...(args.config.stt.preset === preset && args.config.stt.model ? { model: args.config.stt.model } : {}),
+      },
+    };
+    const res = resolveExplicitPreset(preset, probeCfg, args.registry, env);
+    if (res.status === "active") {
+      return { meta, ready: true, source: res.source };
+    }
+    const err = res.status === "error" ? res.error : "Unconfigured";
+    const offlineBlocked = err.includes("PI_OFFLINE");
+    const isMissingDefaultAuth = err.includes("has no configured credentials");
+    return {
+      meta,
+      ready: false,
+      offlineBlocked,
+      reason: offlineBlocked
+        ? "blocked by PI_OFFLINE"
+        : isMissingDefaultAuth && meta.envVar
+          ? `set ${meta.envVar} or /login`
+          : err,
+    };
+  });
 }
 
 async function resolveRegistryKey(
@@ -434,7 +442,7 @@ async function resolveActiveApiKey(
     const regAuth = await resolveRegistryKey(avail.piProviderId, registry);
     if (regAuth) {
       if (regAuth.baseUrl && !config.stt.baseUrl) {
-        const derived = deriveVoiceTranscriptionEndpoint(regAuth.baseUrl);
+        const derived = deriveVoiceTranscriptionEndpoint(regAuth.baseUrl, avail.protocol);
         if (!derived.ok) return { ok: false, error: derived.error };
         if (isOfflineEnv(env) && !derived.isLoopback) {
           return {
@@ -458,6 +466,7 @@ export async function resolveVoiceSttCredentials(args: {
   readonly config: VoiceConfig;
   readonly configErrors?: readonly string[];
   readonly registry?: VoiceModelRegistryLike;
+  readonly activeModel?: { readonly provider?: string };
   readonly env?: NodeJS.ProcessEnv;
 }): Promise<VoiceSttResolvedCredentials> {
   const env = args.env ?? process.env;
@@ -467,13 +476,16 @@ export async function resolveVoiceSttCredentials(args: {
       avail.status === "disabled"
         ? "Voice input is disabled in configuration (voice.enabled=false)."
         : avail.status === "unconfigured"
-          ? "No STT credentials configured. Run /voice preset <openai|groq|siliconflow|local> or set OPENAI_API_KEY / GROQ_API_KEY / SILICONFLOW_API_KEY."
+          ? "No STT credentials configured. Run /voice setup (or set DEEPSEEK_API_KEY / GROQ_API_KEY / OPENAI_API_KEY / SILICONFLOW_API_KEY)."
           : avail.error;
     return { ok: false, error: message };
   }
   const base = {
     ...(avail.preset ? { preset: avail.preset } : {}),
+    protocol: avail.protocol,
     model: avail.model,
+    ...(avail.maxRecordSeconds !== undefined ? { maxRecordSeconds: avail.maxRecordSeconds } : {}),
+    ...(avail.maxFileBytes !== undefined ? { maxFileBytes: avail.maxFileBytes } : {}),
   };
   if (!avail.requiresApiKey) return { ok: true, ...base, endpointUrl: avail.endpointUrl, source: avail.source };
   const resolved = await resolveActiveApiKey(avail, args.config, args.registry, env);

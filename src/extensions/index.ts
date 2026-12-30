@@ -91,7 +91,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   const onChangelogCommand = registerStartupHeaderExtension(pi, env);
   const transcriptViewport = new TranscriptViewportController();
   registerCompactToolsExtension(pi, env);
-  registerPromptEditorExtension(pi, env, onMainModelCommand, wireSnapshotReader, transcriptViewport, onChangelogCommand);
+  const promptEditor = registerPromptEditorExtension(pi, env, onMainModelCommand, wireSnapshotReader, transcriptViewport, onChangelogCommand);
   registerTerminalUxExtension(pi, env);
   registerAutoUpdateExtension(pi, env);
   registerTuiFooterExtension(pi, env);
@@ -100,7 +100,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerSnakeExtension(pi, env);
   registerNovelExtension(pi, env);
   registerFmExtension(pi, env);
-  registerVoiceExtension(pi, env);
+  registerVoiceExtension(pi, env, { getComposer: promptEditor.getComposer });
   registerWorkingStatusExtension(pi);
 }
 

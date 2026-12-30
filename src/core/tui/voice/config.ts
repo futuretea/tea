@@ -33,7 +33,7 @@ export const DEFAULT_VOICE_SHORTCUTS: Readonly<{
 };
 
 const VALID_POLISH_STYLES = new Set<VoicePolishStyle>(["light", "struct"]);
-const VALID_STT_PRESETS = new Set<VoiceSttPreset>(["openai", "groq", "siliconflow", "local"]);
+const VALID_STT_PRESETS = new Set<VoiceSttPreset>(["deepseek", "openai", "groq", "siliconflow", "local"]);
 const SAFE_UPPER_ENV_VAR_RE = /^[A-Z_][A-Z0-9_]{1,63}$/;
 const SAFE_MODEL_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
 const SAFE_LANG_CODE_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/;
@@ -59,6 +59,7 @@ export interface VoiceConfigPatch {
   readonly polishModel?: string | null;
   readonly polishStyle?: VoicePolishStyle;
   readonly autoPolish?: boolean;
+  readonly holdToTalk?: boolean;
   readonly maxRecordSeconds?: number;
   readonly pauseFmOnRecord?: boolean;
   readonly dictionary?: readonly string[] | null;
@@ -89,6 +90,7 @@ export function createDefaultVoiceConfig(): VoiceConfig {
     enabled: true,
     polishStyle: "light",
     autoPolish: true,
+    holdToTalk: true,
     maxRecordSeconds: DEFAULT_VOICE_MAX_RECORD_SECONDS,
     pauseFmOnRecord: true,
     dictionary: [],
@@ -275,7 +277,7 @@ function mergeVoiceSttPresetAndUrl(
     delete stt.preset;
   } else if (rawStt.preset !== undefined) {
     if (isValidVoiceSttPreset(rawStt.preset)) stt.preset = rawStt.preset;
-    else pushVoiceError(warnings, errors, `Invalid voice.stt.preset in ${layer} layer (expected openai, groq, siliconflow, or local).`);
+    else pushVoiceError(warnings, errors, `Invalid voice.stt.preset in ${layer} layer (expected deepseek, openai, groq, siliconflow, or local).`);
   }
   if (rawStt.baseUrl === null || rawStt.baseUrl === "") {
     delete stt.baseUrl;
@@ -337,7 +339,7 @@ function mergeVoiceSttConfig(
 
 function mergeVoiceBoolFlag(
   target: VoiceConfig,
-  key: "enabled" | "autoPolish" | "pauseFmOnRecord",
+  key: "enabled" | "autoPolish" | "holdToTalk" | "pauseFmOnRecord",
   raw: unknown,
   layer: "shared" | "local",
   warnings: string[],
@@ -395,6 +397,7 @@ export function mergeVoiceConfig(
   }
   mergeVoiceBoolFlag(target, "enabled", raw.enabled, layer, warnings, errors);
   mergeVoiceBoolFlag(target, "autoPolish", raw.autoPolish, layer, warnings, errors);
+  mergeVoiceBoolFlag(target, "holdToTalk", raw.holdToTalk, layer, warnings, errors);
   mergeVoiceBoolFlag(target, "pauseFmOnRecord", raw.pauseFmOnRecord, layer, warnings, errors);
   mergeVoicePolishFields(target, raw, layer, warnings, errors);
   const maxSec = mergeClampedPositiveInt({
@@ -469,6 +472,7 @@ function applyVoicePatch(root: Record<string, unknown>, patch: VoiceConfigPatch)
   applyPatchField(existing, "polishModel", patch.polishModel);
   applyPatchField(existing, "polishStyle", patch.polishStyle);
   applyPatchField(existing, "autoPolish", patch.autoPolish);
+  applyPatchField(existing, "holdToTalk", patch.holdToTalk);
   applyPatchField(existing, "pauseFmOnRecord", patch.pauseFmOnRecord);
   if (patch.maxRecordSeconds !== undefined) {
     existing.maxRecordSeconds = Math.max(

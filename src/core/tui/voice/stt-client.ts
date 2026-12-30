@@ -1,9 +1,11 @@
 import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../guard/terminal-sanitize.js";
+import { DEEPSEEK_ASR_MAX_BYTES, type VoiceSttProtocol } from "./stt-presets.js";
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 8 * 1024;
 const MAX_ERROR_SNIPPET_CHARS = 240;
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 export type VoiceFetchImpl = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -11,6 +13,8 @@ export interface VoiceSttRequest {
   readonly wavBuffer: Buffer;
   readonly endpointUrl: string;
   readonly model: string;
+  readonly protocol?: VoiceSttProtocol;
+  readonly maxFileBytes?: number;
   readonly apiKey?: string;
   readonly language?: string;
   readonly prompt?: string;
@@ -21,7 +25,13 @@ export interface VoiceSttRequest {
 
 export type VoiceSttOutcome =
   | { readonly ok: true; readonly text: string }
-  | { readonly ok: false; readonly error: string; readonly aborted?: boolean; readonly statusCode?: number };
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly aborted?: boolean;
+      readonly statusCode?: number;
+      readonly retryable?: boolean;
+    };
 
 function redactAndSanitizeError(raw: string, apiKey?: string): string {
   let cleaned = raw;
@@ -102,6 +112,10 @@ function buildSttFormData(req: VoiceSttRequest): FormData {
   const audioCopy = new Uint8Array(req.wavBuffer.byteLength);
   audioCopy.set(req.wavBuffer);
   form.append("file", new Blob([audioCopy], { type: "audio/wav" }), "voice.wav");
+  if (req.protocol === "deepseek-asr") {
+    // DeepSeek POST /v1/tools/asr accepts only multipart `file` (auto-detects 20+ languages).
+    return form;
+  }
   form.append("model", req.model);
   form.append("response_format", "json");
   if (req.language) form.append("language", req.language);
@@ -109,23 +123,61 @@ function buildSttFormData(req: VoiceSttRequest): FormData {
   return form;
 }
 
-async function formatHttpErrorOutcome(res: Response, apiKey?: string): Promise<VoiceSttOutcome> {
+function formatStatusHint(status: number, protocol: VoiceSttProtocol): string {
+  if (status === 413) return protocol === "deepseek-asr" ? " (audio exceeds 8 MiB limit)" : " (audio payload too large)";
+  if (status === 429) return " (rate/concurrency limit — retry shortly)";
+  if (status === 503) return " (service busy — retry shortly)";
+  if (status === 504) return " (recognition timed out — retry)";
+  return "";
+}
+
+async function formatHttpErrorOutcome(
+  res: Response,
+  protocol: VoiceSttProtocol,
+  apiKey?: string,
+): Promise<VoiceSttOutcome> {
   const errBody = await readBoundedText(res, MAX_ERROR_BODY_BYTES, false).catch(() => ({
     ok: true as const,
     text: "",
   }));
   const snippet = errBody.ok && errBody.text ? `: ${redactAndSanitizeError(errBody.text, apiKey)}` : "";
+  const hint = formatStatusHint(res.status, protocol);
   return {
     ok: false,
     statusCode: res.status,
-    error: `STT request failed (HTTP ${res.status})${snippet}`,
+    retryable: RETRYABLE_HTTP_STATUSES.has(res.status),
+    error: `STT request failed (HTTP ${res.status})${hint}${snippet}`,
   };
 }
 
+function validateSttPayloadSize(req: VoiceSttRequest, protocol: VoiceSttProtocol): VoiceSttOutcome | null {
+  const maxBytes = req.maxFileBytes ?? (protocol === "deepseek-asr" ? DEEPSEEK_ASR_MAX_BYTES : undefined);
+  if (maxBytes === undefined || req.wavBuffer.byteLength <= maxBytes) return null;
+  const mib = (maxBytes / (1024 * 1024)).toFixed(0);
+  const label = protocol === "deepseek-asr" ? "DeepSeek ASR (max 120s)" : "STT provider";
+  return { ok: false, retryable: false, error: `Recorded audio exceeds ${mib} MiB limit for ${label}.` };
+}
+
+function classifySttCatchError(
+  err: unknown,
+  req: VoiceSttRequest,
+  timeoutSignal: AbortSignal,
+): VoiceSttOutcome {
+  if (req.signal?.aborted) return { ok: false, error: "Transcription cancelled.", aborted: true, retryable: false };
+  if (timeoutSignal.aborted) {
+    return { ok: false, retryable: true, error: `STT request timed out after ${Math.round(req.timeoutMs / 1000)}s.` };
+  }
+  const raw = err instanceof Error ? err.message : String(err);
+  return { ok: false, retryable: true, error: `STT network error: ${redactAndSanitizeError(raw, req.apiKey)}` };
+}
+
 export async function transcribeWavAudio(req: VoiceSttRequest): Promise<VoiceSttOutcome> {
-  if (req.signal?.aborted) return { ok: false, error: "Transcription cancelled.", aborted: true };
+  if (req.signal?.aborted) return { ok: false, error: "Transcription cancelled.", aborted: true, retryable: false };
+  const protocol: VoiceSttProtocol = req.protocol ?? "openai-compatible";
+  const sizeError = validateSttPayloadSize(req, protocol);
+  if (sizeError) return sizeError;
   const fetchImpl = req.fetchImpl ?? globalThis.fetch;
-  if (typeof fetchImpl !== "function") return { ok: false, error: "Global fetch API is unavailable." };
+  if (typeof fetchImpl !== "function") return { ok: false, error: "Global fetch API is unavailable.", retryable: false };
 
   const headers: Record<string, string> = {};
   if (req.apiKey?.trim()) headers.Authorization = `Bearer ${req.apiKey.trim()}`;
@@ -142,17 +194,12 @@ export async function transcribeWavAudio(req: VoiceSttRequest): Promise<VoiceStt
       redirect: "error",
       signal: combinedSignal,
     });
-    if (!res.ok) return await formatHttpErrorOutcome(res, req.apiKey);
+    if (!res.ok) return await formatHttpErrorOutcome(res, protocol, req.apiKey);
     body = await readBoundedText(res, MAX_RESPONSE_BYTES, true);
   } catch (err) {
-    if (req.signal?.aborted) return { ok: false, error: "Transcription cancelled.", aborted: true };
-    if (timeoutSignal.aborted) {
-      return { ok: false, error: `STT request timed out after ${Math.round(req.timeoutMs / 1000)}s.` };
-    }
-    const raw = err instanceof Error ? err.message : String(err);
-    return { ok: false, error: `STT network error: ${redactAndSanitizeError(raw, req.apiKey)}` };
+    return classifySttCatchError(err, req, timeoutSignal);
   }
 
-  if (!body.ok) return { ok: false, error: body.error };
+  if (!body.ok) return { ok: false, retryable: false, error: body.error };
   return parseTranscriptionBody(body.text, res.headers.get("content-type")?.toLowerCase() ?? "");
 }

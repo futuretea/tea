@@ -20,12 +20,13 @@ import {
   type VoiceModelRegistryLike,
   resolveVoiceSttAvailability,
 } from "../../../core/tui/voice/stt-auth.js";
-import { readSelectedModel } from "../../session/branch-state.js";
+import { isInteractiveTuiMode, readSelectedModel } from "../../session/branch-state.js";
 import type { VoiceController } from "./controller.js";
+import { pickVoicePolishModelInteractively } from "./panel-host.js";
 
-const POLISH_USAGE = "Usage: /polish [light | struct | raw | status | model <provider/model | reset>] [text]";
+const POLISH_USAGE = "Usage: /polish [light | struct | raw | status | model [provider/model | reset]] [text]";
 const VOICE_USAGE =
-  "Usage: /voice [start | stop | cancel | status | preset <openai|groq|siliconflow|local|reset> | model <id|reset> | url <baseUrl|reset> | key-env <ENV|reset> | lang <code|auto> | style <light|struct> | auto-polish <on|off> | dict [add <term>|rm <term>|list|clear]]";
+  "Usage: /voice [setup | start | stop | cancel | status | preset <deepseek|groq|openai|siliconflow|local|reset> | hold <on|off> | model <id|reset> | url <baseUrl|reset> | key-env <ENV|reset> | lang <code|auto> | style <light|struct> | auto-polish <on|off> | dict [add <term>|rm <term>|list|clear]]";
 const RESET_WORDS = new Set(["reset", "default", "clear"]);
 const SAFE_MODEL_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
 const SAFE_LANG_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/;
@@ -54,35 +55,44 @@ async function saveAndNotify(
 function formatVoiceStatusLine(ctx: ExtensionContext, env: NodeJS.ProcessEnv): { message: string; level: "info" | "warning" } {
   const resolved = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env);
   const cfg = resolved.effective.voice;
+  const selectedModel = readSelectedModel(ctx);
   const stt = resolveVoiceSttAvailability({
     config: cfg,
     configErrors: resolved.errors,
     registry: ctx.modelRegistry as unknown as VoiceModelRegistryLike | undefined,
+    activeModel: selectedModel,
     env,
   });
   const rec = detectVoiceRecorderBackend(env);
   const sc = resolveEffectiveVoiceShortcuts(cfg);
-  const selectedModel = readSelectedModel(ctx);
   const polishModel = cfg.polishModel
     ? cfg.polishModel
     : selectedModel
       ? `session (${selectedModel.provider}/${selectedModel.id})`
       : "session model";
   const sttLabel = stt.status === "active"
-    ? `${stt.preset ?? "custom"}:${stt.model} (${stt.source})`
+    ? `${stt.preset ?? "custom"}:${sanitizeTerminalInlineText(stt.model)} (${sanitizeTerminalInlineText(stt.source)})`
     : stt.status === "error"
       ? `error: ${sanitizeTerminalInlineText(stt.error)}`
       : stt.status;
-  const recLabel = rec.ok ? rec.backend.label : `missing (${rec.installHint})`;
-  const keys = `rec=${sc.record[0] ?? "off"} polish=${sc.polish[0] ?? "off"} raw=${sc.toggleRaw[0] ?? "off"}`;
+  const recLabel = rec.ok ? sanitizeTerminalInlineText(rec.backend.label) : `missing (${sanitizeTerminalInlineText(rec.installHint)})`;
+  const keys = `holdSpace=${cfg.holdToTalk ? "on" : "off"} rec=${sc.record[0] ?? "off"} polish=${sc.polish[0] ?? "off"} raw=${sc.toggleRaw[0] ?? "off"}`;
   return {
     level: stt.status === "error" ? "warning" : "info",
-    message: `Voice: ${cfg.enabled ? "on" : "off"} · style=${cfg.polishStyle} · autoPolish=${cfg.autoPolish ? "on" : "off"} · polishModel=${sanitizeTerminalInlineText(polishModel)} · STT=${sttLabel} · recorder=${recLabel} · dict=${cfg.dictionary.length} · keys(${keys})`,
+    message: `Voice: ${cfg.enabled ? "on" : "off"} · style=${cfg.polishStyle} · autoPolish=${cfg.autoPolish ? "on" : "off"} · polishModel=${sanitizeTerminalInlineText(polishModel)} · STT=${sttLabel} · recorder=${recLabel} · dict=${cfg.dictionary.length} · ${keys}`,
   };
 }
 
 async function handlePolishModelSubcommand(rest: string, ctx: ExtensionContext, env: NodeJS.ProcessEnv): Promise<void> {
-  if (!rest) { ctx.ui.notify(POLISH_USAGE, "info"); return; }
+  if (!rest) {
+    if (isInteractiveTuiMode(ctx)) {
+      const res = await pickVoicePolishModelInteractively(ctx, env);
+      if (res.message) ctx.ui.notify(sanitizeTerminalInlineText(res.message), res.changed ? "info" : "warning");
+      return;
+    }
+    ctx.ui.notify(POLISH_USAGE, "info");
+    return;
+  }
   if (RESET_WORDS.has(rest.toLowerCase())) {
     await saveAndNotify(ctx, env, { polishModel: null }, (f) => `Semantic polish model reset to session model (saved to ${f}).`);
     return;
@@ -93,7 +103,7 @@ async function handlePolishModelSubcommand(rest: string, ctx: ExtensionContext, 
     return;
   }
   const canonical = `${resolved.model.provider}/${resolved.model.id}`;
-  await saveAndNotify(ctx, env, { polishModel: canonical }, (f) => `Semantic polish model set to ${canonical} (saved to ${f}).`);
+  await saveAndNotify(ctx, env, { polishModel: canonical }, (f) => `Semantic polish model set to ${sanitizeTerminalInlineText(canonical)} (saved to ${f}).`);
 }
 
 async function handleVoiceDictAdd(current: readonly string[], arg: string, ctx: ExtensionContext, env: NodeJS.ProcessEnv): Promise<void> {
@@ -119,7 +129,9 @@ async function handleVoiceDictSubcommand(rest: string, ctx: ExtensionContext, en
   const { head: sub, rest: arg } = splitHeadRest(rest);
   if (!sub || sub === "list") {
     ctx.ui.notify(
-      current.length > 0 ? `Voice dictionary (${current.length}): ${current.join(", ")}` : "Voice dictionary is empty. Add terms with /voice dict add <term>.",
+      current.length > 0
+        ? `Voice dictionary (${current.length}): ${sanitizeTerminalInlineText(current.join(", "))}`
+        : "Voice dictionary is empty. Add terms with /voice dict add <term>.",
       "info",
     );
     return;
@@ -134,17 +146,23 @@ async function handleVoiceDictSubcommand(rest: string, ctx: ExtensionContext, en
 }
 
 async function handleVoicePresetCmd(rest: string, ctx: ExtensionContext, env: NodeJS.ProcessEnv): Promise<void> {
-  if (!rest) { ctx.ui.notify("Usage: /voice preset <openai | groq | siliconflow | local | reset>", "warning"); return; }
+  if (!rest) { ctx.ui.notify("Usage: /voice preset <deepseek | groq | openai | siliconflow | local | reset>", "warning"); return; }
   const low = rest.toLowerCase();
   if (RESET_WORDS.has(low)) {
     await saveAndNotify(ctx, env, { stt: { preset: null } }, (f) => `Voice STT preset reset to auto-detect (saved to ${f}).`);
     return;
   }
   if (!isValidVoiceSttPreset(low)) {
-    ctx.ui.notify("Unsupported STT preset. Use openai, groq, siliconflow, local, or reset.", "warning");
+    ctx.ui.notify("Unsupported STT preset. Use deepseek, groq, openai, siliconflow, local, or reset.", "warning");
     return;
   }
   await saveAndNotify(ctx, env, { stt: { preset: low } }, (f) => `Voice STT preset set to ${low} (saved to ${f}).`);
+}
+
+async function handleVoiceHoldCmd(rest: string, ctx: ExtensionContext, env: NodeJS.ProcessEnv): Promise<void> {
+  const low = rest.toLowerCase();
+  if (low !== "on" && low !== "off") { ctx.ui.notify("Usage: /voice hold <on | off>", "warning"); return; }
+  await saveAndNotify(ctx, env, { holdToTalk: low === "on" }, (f) => `Hold-Space Push-to-Talk set to ${low} (saved to ${f}).`);
 }
 
 async function handleVoiceModelCmd(rest: string, ctx: ExtensionContext, env: NodeJS.ProcessEnv): Promise<void> {
@@ -175,7 +193,7 @@ async function handleVoiceKeyEnvCmd(rest: string, ctx: ExtensionContext, env: No
     return;
   }
   if (!isValidVoiceApiKeyEnvName(rest)) {
-    ctx.ui.notify("voice.stt.apiKeyEnv must be an uppercase environment variable name (e.g. GROQ_API_KEY), never a literal key.", "error");
+    ctx.ui.notify("voice.stt.apiKeyEnv must be an uppercase environment variable name (e.g. DEEPSEEK_API_KEY), never a literal key.", "error");
     return;
   }
   await saveAndNotify(ctx, env, { stt: { apiKeyEnv: rest } }, (f) => `Voice STT apiKeyEnv set to ${rest} (saved to ${f}).`);
@@ -212,6 +230,7 @@ type VoiceConfigHandler = (rest: string, ctx: ExtensionContext, env: NodeJS.Proc
 const VOICE_CONFIG_HANDLERS: Readonly<Record<string, VoiceConfigHandler>> = {
   preset: handleVoicePresetCmd,
   provider: handleVoicePresetCmd,
+  hold: handleVoiceHoldCmd,
   model: handleVoiceModelCmd,
   url: handleVoiceUrlCmd,
   "key-env": handleVoiceKeyEnvCmd,
@@ -228,28 +247,38 @@ function getPolishCompletions(prefix: string) {
     { value: "struct", label: "struct", description: "Structured bullet cleanup for long requirements" },
     { value: "raw", label: "raw", description: "Toggle between polished draft and raw transcript" },
     { value: "status", label: "status", description: "Show voice/polish model, STT, and shortcut status" },
-    { value: "model ", label: "model <provider/model|reset>", description: "Set or reset dedicated polish model" },
+    { value: "model", label: "model [provider/model|reset]", description: "Pick or set dedicated polish model" },
   ].filter((item) => item.value.startsWith(norm));
   return items.length > 0 ? items : null;
 }
 
 function getVoiceCompletions(prefix: string) {
   const norm = prefix.trimStart().toLowerCase();
-  if (norm.startsWith("preset ")) {
-    const sub = norm.slice("preset ".length).trim();
-    const presets = ["openai", "groq", "siliconflow", "local", "reset"]
-      .map((p) => ({ value: `preset ${p}`, label: `preset ${p}`, description: `Use ${p} STT preset` }))
-      .filter((item) => item.value.startsWith(`preset ${sub}`));
+  if (norm.startsWith("preset ") || norm.startsWith("provider ")) {
+    const head = norm.startsWith("provider ") ? "provider" : "preset";
+    const sub = norm.slice(head.length + 1).trim();
+    const presets = ["deepseek", "groq", "openai", "siliconflow", "local", "reset"]
+      .map((p) => ({ value: `${head} ${p}`, label: `${head} ${p}`, description: `Use ${p} STT preset` }))
+      .filter((item) => item.value.startsWith(`${head} ${sub}`));
     return presets.length > 0 ? presets : null;
   }
+  if (norm.startsWith("hold ")) {
+    const sub = norm.slice("hold ".length).trim();
+    const opts = ["on", "off"]
+      .map((v) => ({ value: `hold ${v}`, label: `hold ${v}`, description: `${v === "on" ? "Enable" : "Disable"} Hold-Space Push-to-Talk` }))
+      .filter((item) => item.value.startsWith(`hold ${sub}`));
+    return opts.length > 0 ? opts : null;
+  }
   const items = [
+    { value: "setup", label: "setup", description: "Open interactive Voice setup, provider & live mic/STT test panel" },
     { value: "start", label: "start", description: "Start voice recording" },
     { value: "stop", label: "stop", description: "Stop recording, transcribe, and polish" },
     { value: "cancel", label: "cancel", description: "Cancel active recording or polish" },
     { value: "status", label: "status", description: "Show voice STT, recorder, polish model, and shortcuts" },
-    { value: "preset ", label: "preset <openai|groq|siliconflow|local|reset>", description: "Select STT provider preset" },
+    { value: "preset ", label: "preset <deepseek|groq|openai|siliconflow|local|reset>", description: "Select STT provider preset" },
+    { value: "hold ", label: "hold <on|off>", description: "Toggle Hold-Space Push-to-Talk" },
     { value: "model ", label: "model <id|reset>", description: "Override STT model ID" },
-    { value: "url ", label: "url <baseUrl|reset>", description: "Set custom OpenAI-compatible STT baseUrl" },
+    { value: "url ", label: "url <baseUrl|reset>", description: "Set custom STT baseUrl" },
     { value: "key-env ", label: "key-env <ENV|reset>", description: "Set STT API key environment variable name" },
     { value: "lang ", label: "lang <zh|en|auto>", description: "Set STT language hint" },
     { value: "style ", label: "style <light|struct>", description: "Set default semantic polish style" },
@@ -287,13 +316,22 @@ function registerPolishCommand(pi: ExtensionAPI, controller: VoiceController, en
   });
 }
 
-function registerVoiceCommand(pi: ExtensionAPI, controller: VoiceController, env: NodeJS.ProcessEnv): void {
+function registerVoiceCommand(
+  pi: ExtensionAPI,
+  controller: VoiceController,
+  env: NodeJS.ProcessEnv,
+  openSetup: (ctx: ExtensionContext) => Promise<void>,
+): void {
   pi.registerCommand("voice", {
-    description: "Record voice input into editor with semantic polish (/voice [start|stop|cancel|status|preset|model|url|key-env|lang|dict])",
+    description: "Voice dictation & setup (/voice [setup|start|stop|cancel|status|preset|hold|lang|dict])",
     getArgumentCompletions: getVoiceCompletions,
     async handler(args: string, ctx: ExtensionContext) {
       const { head, rest } = splitHeadRest(args);
       if (!head) { await controller.toggleRecording(ctx); return; }
+      if (head === "setup" || head === "config" || head === "settings") {
+        await openSetup(ctx);
+        return;
+      }
       if (head === "start") { controller.startRecording(ctx); return; }
       if (head === "stop") { await controller.stopRecording(ctx, rest.toLowerCase() === "raw" ? "raw" : "polish"); return; }
       if (head === "cancel") {
@@ -309,7 +347,12 @@ function registerVoiceCommand(pi: ExtensionAPI, controller: VoiceController, env
   });
 }
 
-export function registerVoiceCommands(pi: ExtensionAPI, controller: VoiceController, env: NodeJS.ProcessEnv): void {
+export function registerVoiceCommands(
+  pi: ExtensionAPI,
+  controller: VoiceController,
+  env: NodeJS.ProcessEnv,
+  openSetup: (ctx: ExtensionContext) => Promise<void>,
+): void {
   registerPolishCommand(pi, controller, env);
-  registerVoiceCommand(pi, controller, env);
+  registerVoiceCommand(pi, controller, env, openSetup);
 }

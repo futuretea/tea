@@ -5,15 +5,20 @@ export const VOICE_BYTES_PER_SAMPLE = VOICE_BITS_PER_SAMPLE / 8;
 export const VOICE_BYTES_PER_SECOND = VOICE_SAMPLE_RATE * VOICE_CHANNELS * VOICE_BYTES_PER_SAMPLE;
 export const MIN_VALID_SPEECH_MS = 300;
 export const SILENCE_PEAK_RMS_THRESHOLD = 0.002;
+export const LIVE_SILENCE_WARNING_MS = 2_500;
 
-const WAVE_HISTORY_LIMIT = 16;
-const METER_WINDOW_BYTES = Math.floor(VOICE_BYTES_PER_SECOND / 10); // 100ms window
+const WAVE_HISTORY_LIMIT = 48;
+const METER_WINDOW_BYTES = Math.floor(VOICE_BYTES_PER_SECOND / 25); // 40ms window (~25 Hz)
+const METER_NOISE_FLOOR = 0.0025;
 
 export interface PcmCaptureStats {
   readonly durationMs: number;
   readonly totalBytes: number;
   readonly peakRms: number;
+  readonly currentLevel: number;
   readonly levels: readonly number[];
+  readonly hasAudioData: boolean;
+  readonly hasSpeechSignal: boolean;
   readonly isSilent: boolean;
   readonly truncated: boolean;
 }
@@ -32,6 +37,17 @@ export function computePcm16Rms(pcm: Buffer): number {
 export function scaleRmsToMeterLevel(rms: number): number {
   if (!Number.isFinite(rms) || rms <= 0) return 0;
   return Math.max(0, Math.min(1, Math.pow(rms * 6, 0.7)));
+}
+
+/**
+ * Perceptual speech envelope combining RMS body with peak transients
+ * (inspired by alma's `RMS*0.7 + peak*0.3` metering) plus a subtle noise gate.
+ */
+export function scaleEnvelopeToMeterLevel(rms: number, peak: number): number {
+  if (!Number.isFinite(rms) || !Number.isFinite(peak)) return 0;
+  const energy = Math.max(0, rms) * 0.7 + Math.max(0, peak) * 0.3;
+  if (energy < METER_NOISE_FLOOR) return 0;
+  return Math.max(0, Math.min(1, Math.pow((energy - METER_NOISE_FLOOR) * 5.6, 0.72)));
 }
 
 export function encodePcm16MonoToWavBuffer(rawPcm: Buffer): Buffer {
@@ -59,10 +75,12 @@ export class PcmCaptureBuffer {
   private chunks: Buffer[] = [];
   private totalBytes = 0;
   private peakRms = 0;
+  private currentLevel = 0;
   private levels: number[] = [];
   private truncated = false;
   private carryByte: number | null = null;
   private windowSumSq = 0;
+  private windowPeak = 0;
   private windowSamples = 0;
 
   constructor(maxSeconds: number) {
@@ -112,6 +130,8 @@ export class PcmCaptureBuffer {
   }
 
   private accumulateSample(normalized: number): void {
+    const abs = Math.abs(normalized);
+    if (abs > this.windowPeak) this.windowPeak = abs;
     this.windowSumSq += normalized * normalized;
     this.windowSamples += 1;
   }
@@ -120,11 +140,14 @@ export class PcmCaptureBuffer {
     if (this.windowSamples <= 0) return;
     const rms = Math.sqrt(this.windowSumSq / this.windowSamples);
     if (rms > this.peakRms) this.peakRms = rms;
-    this.levels.push(scaleRmsToMeterLevel(rms));
+    const level = scaleEnvelopeToMeterLevel(rms, this.windowPeak);
+    this.currentLevel = level;
+    this.levels.push(level);
     if (this.levels.length > WAVE_HISTORY_LIMIT) {
       this.levels.splice(0, this.levels.length - WAVE_HISTORY_LIMIT);
     }
     this.windowSumSq = 0;
+    this.windowPeak = 0;
     this.windowSamples = 0;
   }
 
@@ -132,12 +155,19 @@ export class PcmCaptureBuffer {
     const windowRms = this.windowSamples > 0 ? Math.sqrt(this.windowSumSq / this.windowSamples) : 0;
     const peakRms = Math.max(this.peakRms, windowRms);
     const durationMs = Math.round((this.totalBytes / VOICE_BYTES_PER_SECOND) * 1000);
+    const hasSpeechSignal = peakRms >= SILENCE_PEAK_RMS_THRESHOLD;
+    const liveLevel = this.windowSamples > 0
+      ? Math.max(this.currentLevel * 0.85, scaleEnvelopeToMeterLevel(windowRms, this.windowPeak))
+      : this.currentLevel;
     return {
       durationMs,
       totalBytes: this.totalBytes,
       peakRms,
+      currentLevel: liveLevel,
       levels: [...this.levels],
-      isSilent: durationMs < MIN_VALID_SPEECH_MS || peakRms < SILENCE_PEAK_RMS_THRESHOLD,
+      hasAudioData: this.totalBytes > 0,
+      hasSpeechSignal,
+      isSilent: durationMs < MIN_VALID_SPEECH_MS || !hasSpeechSignal,
       truncated: this.truncated,
     };
   }
@@ -153,10 +183,12 @@ export class PcmCaptureBuffer {
     this.chunks = [];
     this.totalBytes = 0;
     this.peakRms = 0;
+    this.currentLevel = 0;
     this.levels = [];
     this.truncated = false;
     this.carryByte = null;
     this.windowSumSq = 0;
+    this.windowPeak = 0;
     this.windowSamples = 0;
   }
 }

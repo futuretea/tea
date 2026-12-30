@@ -164,7 +164,7 @@ function collectModelAndServiceNextSteps(report: DoctorReport): string[] {
     steps.push("Configure web search credentials (DEEPSEEK_API_KEY / MOONSHOT_API_KEY / ZAI_API_KEY or '/login') or run '/web off'.");
   }
   if (!report.voiceCheck.ok) {
-    steps.push("Fix voice configuration via '/voice status' / '/polish model reset' or set STT credentials in env / '/login'.");
+    steps.push("Fix voice configuration via '/voice setup' / '/polish model reset' or set STT credentials in env / '/login'.");
   }
   return steps;
 }

@@ -210,7 +210,7 @@ export function registerPromptEditorExtension(
   wireSnapshotReader?: WireSnapshotReader,
   viewport?: TranscriptViewportController,
   onChangelogCommand?: (ctx: ExtensionContext, query?: string) => boolean,
-): void {
+): { readonly getComposer: () => TeaPromptEditor | undefined } {
   const hints = new ComposerHintController();
   let activeEditor: TeaPromptEditor | undefined;
   let activeCtx: ExtensionContext | undefined;
@@ -267,6 +267,9 @@ export function registerPromptEditorExtension(
     activeCtx = undefined; isWorking = false; bashStartEntryCount = null; activeEditor = undefined;
     suggestions.onSessionShutdown(); hints.dispose(ctx);
   });
+  return {
+    getComposer: () => activeEditor,
+  };
 }
 
 function readOptionalOutputPad(options: unknown): number | undefined {

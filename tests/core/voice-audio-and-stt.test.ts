@@ -27,6 +27,7 @@ import {
   type VoiceModelRegistryLike,
   deriveVoiceTranscriptionEndpoint,
   evaluateVoiceDoctorCheck,
+  inspectVoiceSttPresets,
   resolveVoiceSttAvailability,
   resolveVoiceSttCredentials,
 } from "../../src/core/tui/voice/stt-auth.js";
@@ -471,5 +472,182 @@ describe("OpenAI-compatible STT auth, PI_OFFLINE & loopback HTTP client", () => 
     expect(activeCheck.ok).toBe(true);
     expect(activeCheck.recorderAvailable).toBe(true);
     expect(activeCheck.recorderLabel).toBe("SoX (rec)");
+  });
+});
+
+describe("DeepSeek ASR protocol, active-model affinity & preset inspection", () => {
+  it("derives DeepSeek /v1/tools/asr endpoints, honors active-model affinity, and inspects all presets", async () => {
+    const d1 = deriveVoiceTranscriptionEndpoint("https://api.deepseek.com", "deepseek-asr");
+    expect(d1.ok).toBe(true);
+    if (d1.ok) expect(d1.endpointUrl).toBe("https://api.deepseek.com/v1/tools/asr");
+
+    const d2 = deriveVoiceTranscriptionEndpoint("https://api.deepseek.com/v1/", "deepseek-asr");
+    expect(d2.ok).toBe(true);
+    if (d2.ok) expect(d2.endpointUrl).toBe("https://api.deepseek.com/v1/tools/asr");
+
+    const d3 = deriveVoiceTranscriptionEndpoint("https://proxy.example.com/v1/tools/asr", "deepseek-asr");
+    expect(d3.ok).toBe(true);
+    if (d3.ok) expect(d3.endpointUrl).toBe("https://proxy.example.com/v1/tools/asr");
+
+    const cfg = createDefaultVoiceConfig();
+    const reg = new FakeSttRegistry({
+      deepseek: { apiKey: "sk-deepseek-test-123456", baseUrl: "https://api.deepseek.com/v1" },
+      openai: { apiKey: "sk-openai-test-123456" },
+    });
+
+    // Without activeModel, DeepSeek leads auto-detection order.
+    const defaultAuto = resolveVoiceSttAvailability({ config: cfg, registry: reg, env: {} });
+    expect(defaultAuto.status).toBe("active");
+    if (defaultAuto.status === "active") {
+      expect(defaultAuto.preset).toBe("deepseek");
+      expect(defaultAuto.protocol).toBe("deepseek-asr");
+      expect(defaultAuto.endpointUrl).toBe("https://api.deepseek.com/v1/tools/asr");
+      expect(defaultAuto.maxRecordSeconds).toBe(120);
+    }
+
+    // With active OpenAI session model, affinity prefers OpenAI.
+    const affinityAuto = resolveVoiceSttAvailability({
+      config: cfg,
+      registry: reg,
+      activeModel: { provider: "openai" },
+      env: {},
+    });
+    expect(affinityAuto.status).toBe("active");
+    if (affinityAuto.status === "active") expect(affinityAuto.preset).toBe("openai");
+
+    // Inspect all 5 presets (offline mode keeps local ready and blocks remote presets).
+    const inspected = inspectVoiceSttPresets({ config: cfg, registry: reg, env: {} });
+    expect(inspected.map((p) => p.meta.id)).toEqual(["deepseek", "groq", "openai", "siliconflow", "local"]);
+    expect(inspected.find((p) => p.meta.id === "deepseek")?.ready).toBe(true);
+    expect(inspected.find((p) => p.meta.id === "groq")?.ready).toBe(false);
+
+    const offlineInspected = inspectVoiceSttPresets({ config: cfg, registry: reg, env: { PI_OFFLINE: "1" } });
+    expect(offlineInspected.find((p) => p.meta.id === "deepseek")?.offlineBlocked).toBe(true);
+    expect(offlineInspected.find((p) => p.meta.id === "local")?.ready).toBe(true);
+  });
+
+  it("sends single-file multipart to DeepSeek ASR without model/language/prompt and enforces 8 MiB & retryable errors", async () => {
+    let seenPath = "";
+    let seenBody = "";
+    let mode: "ok" | "busy" | "bad" = "ok";
+
+    const server = createServer((req, res) => {
+      seenPath = req.url ?? "";
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        seenBody = Buffer.concat(chunks).toString("latin1");
+        if (mode === "busy") {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "busy" }));
+          return;
+        }
+        if (mode === "bad") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "bad audio" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ request_id: "req-1", text: "上海今天天气怎么样？", duration_ms: 3200 }));
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const endpointUrl = `http://127.0.0.1:${port}/v1/tools/asr`;
+    const wavBuffer = encodePcm16MonoToWavBuffer(makeSinePcm(350));
+
+    try {
+      const okRes = await transcribeWavAudio({
+        wavBuffer,
+        endpointUrl,
+        model: "deepseek-asr",
+        protocol: "deepseek-asr",
+        apiKey: "sk-ds-secret-999999",
+        language: "zh",
+        prompt: "should-not-be-sent",
+        timeoutMs: 5_000,
+      });
+      expect(okRes.ok).toBe(true);
+      if (okRes.ok) expect(okRes.text).toBe("上海今天天气怎么样？");
+      expect(seenPath).toBe("/v1/tools/asr");
+      expect(seenBody).toContain('name="file"');
+      expect(seenBody).not.toContain('name="model"');
+      expect(seenBody).not.toContain('name="language"');
+      expect(seenBody).not.toContain('name="prompt"');
+
+      mode = "busy";
+      const busyRes = await transcribeWavAudio({
+        wavBuffer, endpointUrl, model: "deepseek-asr", protocol: "deepseek-asr", apiKey: "sk-ds-secret-999999", timeoutMs: 5_000,
+      });
+      expect(busyRes.ok).toBe(false);
+      if (!busyRes.ok) {
+        expect(busyRes.statusCode).toBe(503);
+        expect(busyRes.retryable).toBe(true);
+      }
+
+      mode = "bad";
+      const badRes = await transcribeWavAudio({
+        wavBuffer, endpointUrl, model: "deepseek-asr", protocol: "deepseek-asr", timeoutMs: 5_000,
+      });
+      expect(badRes.ok).toBe(false);
+      if (!badRes.ok) expect(badRes.retryable).toBe(false);
+
+      // Client-side > 8 MiB guard rejects before network call.
+      const hugeRes = await transcribeWavAudio({
+        wavBuffer: Buffer.alloc(8 * 1024 * 1024 + 16),
+        endpointUrl,
+        model: "deepseek-asr",
+        protocol: "deepseek-asr",
+        timeoutMs: 5_000,
+      });
+      expect(hugeRes.ok).toBe(false);
+      if (!hugeRes.ok) {
+        expect(hugeRes.retryable).toBe(false);
+        expect(hugeRes.error).toContain("8 MiB");
+      }
+
+      // Secret straddling the 240-char truncation boundary must be redacted BEFORE truncation (REVIEW.md #10).
+      const straddlingToken = ["sk", "proj", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("-");
+      const straddlingRes = await transcribeWavAudio({
+        wavBuffer,
+        endpointUrl,
+        model: "deepseek-asr",
+        protocol: "deepseek-asr",
+        timeoutMs: 5_000,
+        fetchImpl: async () =>
+          new Response(`${"x".repeat(230)} ${straddlingToken} tail`, {
+            status: 401,
+            headers: { "Content-Type": "text/plain" },
+          }),
+      });
+      expect(straddlingRes.ok).toBe(false);
+      if (!straddlingRes.ok) {
+        expect(straddlingRes.error).not.toContain(["sk", "proj", ""].join("-"));
+        expect(straddlingRes.error).not.toContain("AbCdEfGh");
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("surfaces real apiKeyEnv / baseUrl errors in inspectVoiceSttPresets instead of masking them", () => {
+    const cfg = createDefaultVoiceConfig();
+    const customEnvRes = inspectVoiceSttPresets({
+      config: { ...cfg, stt: { preset: "deepseek", apiKeyEnv: "MY_CUSTOM_DS_KEY", timeoutMs: 30_000 } },
+      env: {},
+    });
+    const dsEnv = customEnvRes.find((p) => p.meta.id === "deepseek");
+    expect(dsEnv?.ready).toBe(false);
+    expect(dsEnv?.reason).toContain("MY_CUSTOM_DS_KEY");
+
+    const badUrlRes = inspectVoiceSttPresets({
+      config: { ...cfg, stt: { preset: "deepseek", baseUrl: "http://remote.example.com", timeoutMs: 30_000 } },
+      env: { DEEPSEEK_API_KEY: "sk-ds-123456" },
+    });
+    const dsUrl = badUrlRes.find((p) => p.meta.id === "deepseek");
+    expect(dsUrl?.ready).toBe(false);
+    expect(dsUrl?.reason).toMatch(/https/i);
   });
 });

@@ -172,7 +172,7 @@ export interface AdvisorConfig {
 }
 
 export type VoicePolishStyle = "light" | "struct";
-export type VoiceSttPreset = "openai" | "groq" | "siliconflow" | "local";
+export type VoiceSttPreset = "deepseek" | "openai" | "groq" | "siliconflow" | "local";
 
 export interface VoiceShortcutsConfig {
   record?: string[];
@@ -194,6 +194,7 @@ export interface VoiceConfig {
   polishModel?: string;
   polishStyle: VoicePolishStyle;
   autoPolish: boolean;
+  holdToTalk: boolean;
   maxRecordSeconds: number;
   pauseFmOnRecord: boolean;
   dictionary: string[];

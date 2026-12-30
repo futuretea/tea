@@ -1,8 +1,15 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
+import type { EffectsDisplayMode, EffectsPreset } from "../../../core/config-schema.js";
+import { DEFAULT_EFFECTS_MODE, DEFAULT_EFFECTS_PRESET } from "../../../core/config/display-config.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
-import { type ActionHintTheme, makeLinesComponent } from "../../../core/tui/action-hint.js";
-import { type VoiceBarState, renderVoiceBarLines } from "../../../core/tui/voice/bar-render.js";
+import { makeLinesComponent, resolvePositiveTerminalRows } from "../../../core/tui/action-hint.js";
+import {
+  type VoiceBarState,
+  type VoiceBarTheme,
+  getVoiceBarNextDelayMs,
+  renderVoiceBarLines,
+} from "../../../core/tui/voice/bar-render.js";
 import { isInteractiveTuiMode } from "../../session/branch-state.js";
 
 export const VOICE_WIDGET_KEY = "tea-voice-bar";
@@ -16,7 +23,10 @@ export interface WidgetUiLike {
   onTerminalInput?: (handler: (data: string) => { consume?: boolean; data?: string } | undefined) => () => void;
   setWidget?: (
     key: string,
-    content: ((tui: { requestRender?: () => void }, theme: ActionHintTheme) => ReturnType<typeof makeLinesComponent> & { dispose?: () => void }) | undefined,
+    content: ((
+      tui: { requestRender?: () => void; readonly terminal?: { readonly rows?: number } },
+      theme: VoiceBarTheme,
+    ) => ReturnType<typeof makeLinesComponent> & { dispose?: () => void }) | undefined,
     options?: { placement?: "aboveEditor" | "belowEditor" },
   ) => void;
 }
@@ -60,13 +70,33 @@ export function isStopPolishKey(data: string, recordShortcuts: readonly string[]
 }
 
 export class VoiceBarHost {
+  private readonly now: () => number;
   private state: VoiceBarState = { kind: "idle" };
+  private effectsMode: EffectsDisplayMode = DEFAULT_EFFECTS_MODE;
+  private effectsPreset: EffectsPreset = DEFAULT_EFFECTS_PRESET;
   private mounted = false;
   private requestRender: (() => void) | null = null;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  private animTimer: ReturnType<typeof setTimeout> | null = null;
+  private onAnimTick: (() => VoiceBarState | null) | null = null;
+
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
 
   getState(): VoiceBarState {
     return this.state;
+  }
+
+  setEffects(next: { readonly mode: EffectsDisplayMode; readonly preset: EffectsPreset }): void {
+    this.effectsMode = next.mode;
+    this.effectsPreset = next.preset;
+    this.syncAnimationTimer();
+    this.requestRender?.();
+  }
+
+  setTickHook(hook: (() => VoiceBarState | null) | null): void {
+    this.onAnimTick = hook;
   }
 
   clearNoticeTimer(): void {
@@ -76,13 +106,48 @@ export class VoiceBarHost {
     }
   }
 
+  clearAnimationTimer(): void {
+    if (this.animTimer !== null) {
+      clearTimeout(this.animTimer);
+      this.animTimer = null;
+    }
+  }
+
+  clearAllTimers(): void {
+    this.clearNoticeTimer();
+    this.clearAnimationTimer();
+  }
+
+  private syncAnimationTimer(): void {
+    this.clearAnimationTimer();
+    if (!this.mounted) return;
+    const delay = getVoiceBarNextDelayMs(this.state, this.effectsMode, this.now());
+    if (delay === null) return;
+    this.animTimer = setTimeout(() => {
+      this.animTimer = null;
+      if (!this.mounted) return;
+      const next = this.onAnimTick?.();
+      if (next) this.state = next;
+      this.requestRender?.();
+      this.syncAnimationTimer();
+    }, delay);
+    this.animTimer.unref?.();
+  }
+
   setState(ctx: ExtensionContext | null, next: VoiceBarState): void {
     this.state = next;
     if (next.kind !== "notice") this.clearNoticeTimer();
-    if (!ctx || !isInteractiveTuiMode(ctx)) return;
+    if (!ctx || !isInteractiveTuiMode(ctx)) {
+      this.clearAnimationTimer();
+      return;
+    }
     const ui = ctx.ui as WidgetUiLike | undefined;
-    if (typeof ui?.setWidget !== "function") return;
+    if (typeof ui?.setWidget !== "function") {
+      this.clearAnimationTimer();
+      return;
+    }
     if (next.kind === "idle") {
+      this.clearAnimationTimer();
       if (this.mounted) {
         this.mounted = false;
         this.requestRender = null;
@@ -97,13 +162,21 @@ export class VoiceBarHost {
         (tui, theme) => {
           const req = () => { tui?.requestRender?.(); };
           this.requestRender = req;
-          const comp = makeLinesComponent((w) => renderVoiceBarLines(this.state, w, theme));
+          const comp = makeLinesComponent((w) =>
+            renderVoiceBarLines(this.state, w, theme, {
+              effectsMode: this.effectsMode,
+              effectsPreset: this.effectsPreset,
+              nowMs: this.now(),
+              terminalRows: resolvePositiveTerminalRows(tui?.terminal?.rows, process.stdout.rows),
+            }),
+          );
           return {
             ...comp,
             dispose: () => {
               if (this.requestRender === req) {
                 this.requestRender = null;
                 this.mounted = false;
+                this.clearAnimationTimer();
               }
             },
           };
@@ -111,6 +184,7 @@ export class VoiceBarHost {
         { placement: "aboveEditor" },
       );
     }
+    this.syncAnimationTimer();
     this.requestRender?.();
   }
 

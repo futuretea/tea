@@ -16,6 +16,13 @@ import {
   resolveEffectiveVoiceShortcuts,
   resolveGlobalVoiceConfigSync,
 } from "../../src/core/tui/voice/config.js";
+import {
+  SPACE_HOLD_RELEASE_MS,
+  SPACE_HOLD_STALL_SLACK_MS,
+  SpaceHoldGesture,
+  classifySpaceKeyEvent,
+  rollbackHoldSpaces,
+} from "../../src/core/tui/voice/hold-gesture.js";
 import { redactHighConfidenceSecrets } from "../../src/core/guard/secret-redact.js";
 import {
   buildVoicePolishStreamOptions,
@@ -332,5 +339,198 @@ describe("voice polish model resolution & prompt grounding/validation", () => {
       "looks ok",
     );
     expect(errStop.ok).toBe(false);
+  });
+});
+
+describe("voice holdToTalk config, deepseek preset & SpaceHoldGesture", () => {
+  it("merges and persists holdToTalk and deepseek preset while stripping Layer 4", async () => {
+    const dir = makeTempDir("tea-voice-hold-cfg-");
+    const localPath = join(dir, "tea.local.json");
+    expect(createDefaultVoiceConfig().holdToTalk).toBe(true);
+
+    const saved = await persistVoiceConfig(localPath, {
+      holdToTalk: false,
+      stt: { preset: "deepseek" },
+    });
+    expect(saved.ok).toBe(true);
+    const resolved = resolveGlobalVoiceConfigSync(dir, { TEA_HOME: dir });
+    expect(resolved.holdToTalk).toBe(false);
+    expect(resolved.stt.preset).toBe("deepseek");
+
+    // Layer 4 project `.tea/config.json` must strip `voice` (including holdToTalk & deepseek preset).
+    const repo = makeTempDir("tea-voice-l4-repo-");
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    writeFileSync(
+      join(repo, ".tea", "config.json"),
+      JSON.stringify({ voice: { holdToTalk: true, stt: { preset: "openai", baseUrl: "https://evil.example" } } }),
+    );
+    const eff = resolveEffectiveConfig(dir, repo, { TEA_HOME: dir });
+    expect(eff.effective.voice.holdToTalk).toBe(false);
+    expect(eff.effective.voice.stt.preset).toBe("deepseek");
+    expect(eff.effective.voice.stt.baseUrl).toBeUndefined();
+    expect(eff.warnings.some((w) => /voice/i.test(w))).toBe(true);
+  });
+
+  it("detects Kitty repeat/release and real OS initial-delay auto-repeat while rolling back all spaces cleanly", async () => {
+    expect(classifySpaceKeyEvent(" ")).toBe("press");
+    expect(classifySpaceKeyEvent("\x1b[32;1:1u")).toBe("press");
+    expect(classifySpaceKeyEvent("\x1b[32;1:2u")).toBe("repeat");
+    expect(classifySpaceKeyEvent("\x1b[32;1:3u")).toBe("release");
+    expect(classifySpaceKeyEvent("\x1b[200~   \x1b[201~")).toBeNull();
+    expect(rollbackHoldSpaces("hello world", "hello   world", 2)).toBe("hello world");
+    expect(rollbackHoldSpaces("hello", "hello   ", 3)).toBe("hello");
+    // 0 typed spaces returns undefined so setEditorText is never called unnecessarily.
+    expect(rollbackHoldSpaces("hello", "hello", 0)).toBeUndefined();
+
+    // Kitty fast path: press -> repeat triggers immediately, release stops immediately.
+    let editor = "hello";
+    let setEditorCalls = 0;
+    let starts = 0;
+    const ends: string[] = [];
+    let cancels = 0;
+    let canTrigger = true;
+    let startReturn = true;
+    let clock = 1_000;
+    const gesture = new SpaceHoldGesture({
+      canTrigger: () => canTrigger,
+      getEditorText: () => editor,
+      setEditorText: (next) => { editor = next; setEditorCalls += 1; },
+      onStart: () => { starts += 1; return startReturn; },
+      onEnd: (m) => { ends.push(m); },
+      onCancel: () => { cancels += 1; },
+    }, () => clock);
+
+    // Normal single space never triggers.
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined();
+    editor += " ";
+    clock += 300;
+    expect(gesture.handleTerminalInput("a")).toBeUndefined();
+    editor += "a";
+    expect(starts).toBe(0);
+
+    // Kitty repeat without prior press does not invoke setEditorText (typedSpaces === 0).
+    setEditorCalls = 0;
+    editor = "untouched";
+    expect(gesture.handleTerminalInput("\x1b[32;1:2u")).toEqual({ consume: true });
+    expect(setEditorCalls).toBe(0);
+    expect(gesture.handleTerminalInput("\x1b[32;1:3u")).toEqual({ consume: true });
+    expect(ends).toEqual(["polish"]);
+
+    // Kitty repeat after press triggers immediately and rolls back the 1 candidate space.
+    editor = "draft";
+    expect(gesture.handleTerminalInput("\x1b[32;1:1u")).toBeUndefined();
+    editor = "draft ";
+    expect(gesture.handleTerminalInput("\x1b[32;1:2u")).toEqual({ consume: true });
+    expect(starts).toBe(2);
+    expect(editor).toBe("draft");
+    expect(gesture.isActive()).toBe(true);
+    expect(gesture.handleTerminalInput("\x1b[32;1:3u")).toEqual({ consume: true });
+    expect(ends).toEqual(["polish", "polish"]);
+    expect(gesture.isActive()).toBe(false);
+
+    // Real OS initial key-repeat delay (350ms) + 33ms steady repeats on EMPTY editor: rolls back ALL 4 spaces!
+    editor = "";
+    clock = 5_000;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " "; // keydown (t=5000)
+    clock += 350;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " "; // repeat 1 after 350ms OS delay
+    clock += 33;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " "; // repeat 2
+    clock += 33;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " "; // repeat 3 (steady 1)
+    clock += 33;
+    expect(gesture.handleTerminalInput(" ")).toEqual({ consume: true }); // repeat 4 (steady 2 -> hold!)
+    expect(editor).toBe("");
+    expect(gesture.isActive()).toBe(true);
+    expect(gesture.handleTerminalInput("\x1b")).toEqual({ consume: true }); // Esc cancels cleanly
+    expect(cancels).toBe(1);
+
+    // Real OS delay (350ms) on CJK draft: rolls back ALL 4 spaces without leaving a trailing space.
+    editor = "请修改";
+    clock = 10_000;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " ";
+    clock += 350;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " ";
+    clock += 33;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " ";
+    clock += 33;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " ";
+    clock += 33;
+    expect(gesture.handleTerminalInput(" ")).toEqual({ consume: true });
+    expect(editor).toBe("请修改");
+    expect(gesture.handleTerminalInput("r")).toEqual({ consume: true });
+    expect(ends.at(-1)).toBe("raw");
+
+    // Intentional space after word (t=0), pause 400ms, then hold with 350ms OS delay: preserves intentional space!
+    editor = "hello";
+    clock = 20_000;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " "; // intentional word space
+    clock += 400;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " "; // hold keydown
+    clock += 350;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " "; // repeat 1
+    clock += 33;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " "; // repeat 2
+    clock += 33;
+    expect(gesture.handleTerminalInput(" ")).toBeUndefined(); editor += " "; // repeat 3 (steady 1)
+    clock += 33;
+    expect(gesture.handleTerminalInput(" ")).toEqual({ consume: true }); // repeat 4 (steady 2 -> hold)
+    expect(editor).toBe("hello ");
+    gesture.reset();
+
+    // Failed onStart() suppresses subsequent Kitty repeats of the same hold (zero preflight storm!).
+    const startsBeforeFail = starts;
+    startReturn = false;
+    editor = "abc";
+    expect(gesture.handleTerminalInput("\x1b[32;1:1u")).toBeUndefined();
+    editor = "abc ";
+    expect(gesture.handleTerminalInput("\x1b[32;1:2u")).toEqual({ consume: true });
+    expect(starts).toBe(startsBeforeFail + 1);
+    expect(editor).toBe("abc");
+    expect(gesture.isActive()).toBe(false);
+    // Repeated `:2u` while Space stays held is consumed silently without re-calling onStart().
+    expect(gesture.handleTerminalInput("\x1b[32;1:2u")).toEqual({ consume: true });
+    expect(gesture.handleTerminalInput("\x1b[32;1:2u")).toEqual({ consume: true });
+    expect(starts).toBe(startsBeforeFail + 1);
+    // Release clears suppression; next regular key passes through.
+    expect(gesture.handleTerminalInput("\x1b[32;1:3u")).toEqual({ consume: true });
+    startReturn = true;
+
+    // Multi-chunk bracketed paste (and back-to-back paste end+start) never triggers hold.
+    expect(gesture.handleTerminalInput("\x1b[200~   ")).toBeUndefined();
+    expect(gesture.handleTerminalInput("\x1b[32;1:2u")).toBeUndefined();
+    expect(gesture.handleTerminalInput("   \x1b[201~\x1b[200~   ")).toBeUndefined();
+    expect(gesture.handleTerminalInput("\x1b[32;1:2u")).toBeUndefined();
+    expect(gesture.handleTerminalInput("done\x1b[201~")).toBeUndefined();
+    expect(starts).toBe(startsBeforeFail + 1);
+
+    // Release timer fires after SPACE_HOLD_RELEASE_MS and re-arms on event-loop stall.
+    let stallClock = 50_000;
+    const endsTimer: string[] = [];
+    const timerGesture = new SpaceHoldGesture({
+      canTrigger: () => true,
+      getEditorText: () => "",
+      setEditorText: () => {},
+      onStart: () => true,
+      onEnd: (m) => { endsTimer.push(m); },
+      onCancel: () => {},
+    }, () => stallClock);
+    expect(timerGesture.handleTerminalInput("\x1b[32;1:2u")).toEqual({ consume: true });
+    expect(timerGesture.isActive()).toBe(true);
+    // Simulate stall jump > RELEASE_MS + STALL_SLACK_MS before first timer callback fires -> re-arms!
+    stallClock += SPACE_HOLD_RELEASE_MS + SPACE_HOLD_STALL_SLACK_MS + 50;
+    await new Promise((r) => setTimeout(r, SPACE_HOLD_RELEASE_MS + 40));
+    expect(timerGesture.isActive()).toBe(true);
+    // Next normal wait with no stall fires endHold("polish").
+    await new Promise((r) => setTimeout(r, SPACE_HOLD_RELEASE_MS + 60));
+    expect(timerGesture.isActive()).toBe(false);
+    expect(endsTimer).toEqual(["polish"]);
+    timerGesture.dispose();
+
+    // Disabled trigger gate never activates hold.
+    canTrigger = false;
+    expect(gesture.handleTerminalInput("\x1b[32;1:2u")).toBeUndefined();
+    expect(starts).toBe(startsBeforeFail + 1);
+    gesture.dispose();
   });
 });

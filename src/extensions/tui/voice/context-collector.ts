@@ -84,17 +84,20 @@ export async function collectVoicePolishContext(args: {
   readonly env: NodeJS.ProcessEnv;
   readonly rawText: string;
   readonly explicitStyle?: VoicePolishStyle;
+  readonly prefetchedWorkspacePaths?: readonly string[];
   readonly collectGitPaths?: (cwd: string, env: NodeJS.ProcessEnv) => Promise<string[]>;
 }): Promise<CollectedVoicePolishContext> {
-  const { pi, ctx, env, rawText, explicitStyle } = args;
+  const { pi, ctx, env, rawText, explicitStyle, prefetchedWorkspacePaths } = args;
   const voiceCfg = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env).effective.voice;
   const entries = readSuggestionBranchEntries(ctx);
   const availableSkills = collectAvailableSkillsForSuggestion(pi, ctx.cwd, env);
   const sessionState = collectSessionStateForSuggestion(ctx, entries, env);
-  const workspacePaths = await (args.collectGitPaths ?? ((c, e) => collectWorkspaceHintPaths(c, e, [voiceCfg.stt.apiKeyEnv])))(
-    ctx.cwd,
-    env,
-  );
+  const workspacePaths = prefetchedWorkspacePaths
+    ? [...prefetchedWorkspacePaths]
+    : await (args.collectGitPaths ?? ((c, e) => collectWorkspaceHintPaths(c, e, [voiceCfg.stt.apiKeyEnv])))(
+        ctx.cwd,
+        env,
+      );
   const style = resolveAutoPolishStyle(voiceCfg.polishStyle, rawText, sessionState.planPhase, explicitStyle);
   return {
     style,
@@ -110,16 +113,19 @@ export async function collectVoicePolishContext(args: {
 export async function collectVoiceSttHotwordPrompt(args: {
   readonly ctx: ExtensionContext;
   readonly env: NodeJS.ProcessEnv;
+  readonly prefetchedWorkspacePaths?: readonly string[];
   readonly collectGitPaths?: (cwd: string, env: NodeJS.ProcessEnv) => Promise<string[]>;
 }): Promise<string | undefined> {
-  const { ctx, env } = args;
+  const { ctx, env, prefetchedWorkspacePaths } = args;
   const voiceCfg = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd, env).effective.voice;
   const entries = readSuggestionBranchEntries(ctx);
   const footprint = extractLastTurnActionFootprint(entries);
-  const gitPaths = await (args.collectGitPaths ?? ((c, e) => collectWorkspaceHintPaths(c, e, [voiceCfg.stt.apiKeyEnv])))(
-    ctx.cwd,
-    env,
-  );
+  const gitPaths = prefetchedWorkspacePaths
+    ? [...prefetchedWorkspacePaths]
+    : await (args.collectGitPaths ?? ((c, e) => collectWorkspaceHintPaths(c, e, [voiceCfg.stt.apiKeyEnv])))(
+        ctx.cwd,
+        env,
+      );
   return buildSttHotwordPrompt({
     dictionary: voiceCfg.dictionary,
     workspacePaths: [...(footprint?.editedPaths ?? []), ...gitPaths],

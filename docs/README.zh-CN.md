@@ -336,8 +336,8 @@ tea trust revoke [path]
 | `/snake` | 在内联 TUI 面板中游玩贪吃蛇（最高分保存在 `<TEA_HOME>/snake-state.json`） |
 | `/novel [<path> \| list]` | 在内联 TUI 面板中阅读本地 `.txt` 小说（支持 UTF-8/GB18030、章节目录与 `<TEA_HOME>/novel-state.json` 书架进度） |
 | `/fm [play \| pause \| resume \| stop \| next \| prev \| vol <0-100> \| mute \| search <q> \| add <url> [name] \| fav \| list \| status]` | 后台收听网络 FM 电台，内置适合写代码/专注的精选电台、Radio Browser 在线搜索、自定义流地址与收藏、ICY 实时曲名、底部播放条与 `<TEA_HOME>/fm-state.json` 持久化（macOS/Windows 支持零外部依赖原生播放，Linux 自动探测 `mpv`/`ffplay`/`cvlc`/`gst-play-1.0`/`mpg123`） |
-| `/polish [light \| struct \| raw \| status \| model <provider/model \| reset>] [text]` | 结合当前工作区文件、可用 `/skill:`、`/plan` 状态、近期对话与自定义词典对输入框草稿（或内联文本）做语义整理；支持原文/整理稿一键无损切换且绝不自动发送 |
-| `/voice [start \| stop \| cancel \| status \| preset \| model \| url \| key-env \| lang \| style \| auto-polish \| dict]` | 终端内 Tap 切换录音（纯内存 PCM→WAV 零落盘、实时波形条、录音时自动暂停 `/fm`、支持 OpenAI 兼容 `/v1/audio/transcriptions` 预设与 `style`/`auto-polish` 配置），停录后原文先上屏并自动语义整理 |
+| `/polish [light \| struct \| raw \| status \| model [provider/model \| reset]] [text]` | 结合当前工作区文件、可用 `/skill:`、`/plan` 状态、近期对话与自定义词典对输入框草稿（或内联文本）做语义整理；支持 `/polish model` 交互选模型、润色中按 `s` 跳过、原文/整理稿一键无损切换且绝不自动发送 |
+| `/voice [setup \| start \| stop \| cancel \| status \| preset \| hold \| model \| url \| key-env \| lang \| style \| auto-polish \| dict]` | 支持全终端长按空格 Push-to-Talk 与 Tap 录音（纯内存 PCM→WAV 零落盘、2 行 OKLCH 频谱与流光转写特效、交互式 `/voice setup` 面板含凭据状态与一键试麦/测识别、接入 DeepSeek ASR `/v1/tools/asr` 与 `groq`/`openai`/`siliconflow`/`local`、识别失败按 `r` 一键重试、录音自动暂停 `/fm`），停录后原文先上屏并自动语义整理 |
 
 ### 快捷键速查
 
@@ -351,7 +351,7 @@ tea trust revoke [path]
 | `Tab` / `→` | 采纳幽灵建议（再次按 `Tab` 轮换候选；空输入框双击 `Tab` 按需请求建议） |
 | 双击 `Esc` | 输入框为空时打开 `/rewind`（若有可见幽灵建议，首次 `Esc` 先关闭建议） |
 | `#` / `/skill:` | 输入框内联补全历史会话引用（`#ref:...`）与已挂载技能 |
-| `Ctrl+;`（`F4` / `Alt+M`） | 开关 `/voice` 录音（录音中按 `Enter`/`Space` 停录并整理、`r` 仅留原文、`Esc` 取消；可在 `voice.shortcuts` 自定义） |
+| 长按 `Space` / `Ctrl+;`（`F4` / `Alt+M`） | 长按 `Space` 对讲录音、松手即转写（`/voice hold` 可开关），或按 `Ctrl+;` 切换录音（`Enter`/`Space` 停录并整理、`r` 仅留原文、`Esc` 取消；润色中 `s` 跳过、识别失败 `r` 重试） |
 | `Ctrl+.`（`F3` / `Alt+L`） | 对当前输入框草稿执行上下文语义整理（`/polish`） |
 | `Ctrl+,`（`F2` / `Alt+R`） | 在语义整理稿与原文之间一键无损切换（`/polish raw`） |
 

@@ -340,8 +340,8 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `/snake` | Play Snake inside an inline TUI panel (best score saved to `<TEA_HOME>/snake-state.json`) |
 | `/novel [<path> \| list]` | Read local `.txt` novels inline (UTF-8/GB18030, chapter TOC, bookshelf in `<TEA_HOME>/novel-state.json`) |
 | `/fm [play \| pause \| resume \| stop \| next \| prev \| vol <0-100> \| mute \| search <q> \| add <url> [name] \| fav \| list \| status]` | Listen to internet FM radio in the background with curated coding/focus presets, Radio Browser directory search, custom URLs, live ICY track titles, below-editor status strip, and state saved to `<TEA_HOME>/fm-state.json` (zero-dependency native audio on macOS/Windows; probes `mpv`/`ffplay`/`cvlc`/`gst-play-1.0`/`mpg123` on Linux) |
-| `/polish [light \| struct \| raw \| status \| model <provider/model \| reset>] [text]` | Semantically polish the current editor draft (or inline text) using workspace filenames, `/skill:` catalog, `/plan` phase, recent turn context, and custom dictionary; toggle losslessly between polished and raw text without auto-sending |
-| `/voice [start \| stop \| cancel \| status \| preset \| model \| url \| key-env \| lang \| style \| auto-polish \| dict]` | Tap-to-record in-memory voice dictation with live `aboveEditor` waveform, `/fm` auto-pause, OpenAI-compatible STT (`/v1/audio/transcriptions`), raw-first editor fill, and automatic semantic polish |
+| `/polish [light \| struct \| raw \| status \| model [provider/model \| reset]] [text]` | Semantically polish the current editor draft (or inline text) using workspace filenames, `/skill:` catalog, `/plan` phase, recent turn context, and custom dictionary; pick polish model interactively via `/polish model`, press `s` to skip in-flight polish, and toggle losslessly between polished and raw text without auto-sending |
+| `/voice [setup \| start \| stop \| cancel \| status \| preset \| hold \| model \| url \| key-env \| lang \| style \| auto-polish \| dict]` | Hold-Space Push-to-Talk & tap-to-record in-memory voice dictation with 2-row OKLCH acoustic spectrum & shimmer effects, interactive `/voice setup` panel (provider badges, polish model picker, live mic/STT test), DeepSeek ASR (`/v1/tools/asr`) + OpenAI-compatible STT (`groq`/`openai`/`siliconflow`/`local`), 1-key `r` retry on STT failure, `/fm` auto-pause, and automatic semantic polish |
 
 ### Keyboard Shortcuts
 
@@ -355,7 +355,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `Tab` / `→` | Accept ghost-text suggestion (`Tab` again cycles candidates; double-`Tab` on empty prompt requests suggestions on demand) |
 | Double-`Esc` | Open `/rewind` when the prompt editor is empty (single `Esc` dismisses a visible ghost suggestion first) |
 | `#` / `/skill:` | Inline autocomplete for past session references (`#ref:...`) and mounted skills |
-| `Ctrl+;` (`F4` / `Alt+M`) | Toggle `/voice` recording (`Enter`/`Space` stops & polishes, `r` keeps raw, `Esc` cancels; customizable via `voice.shortcuts`) |
+| Hold `Space` / `Ctrl+;` (`F4` / `Alt+M`) | Hold `Space` for Push-to-Talk (release to transcribe; toggle via `/voice hold`), or tap `/voice` / `Ctrl+;` (`Enter`/`Space` stops & polishes, `r` keeps raw, `Esc` cancels; `s` skips in-flight polish, `r` retries failed STT) |
 | `Ctrl+.` (`F3` / `Alt+L`) | Semantically polish the current editor draft (`/polish`) |
 | `Ctrl+,` (`F2` / `Alt+R`) | Toggle between polished draft and raw transcript (`/polish raw`) |
 
