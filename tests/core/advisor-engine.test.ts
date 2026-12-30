@@ -205,15 +205,15 @@ describe("runAdvisorConsultation engine", () => {
 
     const invalidSummary = await runAdvisorConsultation({
       modelRef: "anthropic/claude-opus-4-6",
-      summaryModelRef: "google/gemini-pro",
+      teamFastModelRef: "google/gemini-pro",
       maxContextChars: 4_500,
       entries,
-      request: { question: "Should fail closed on explicit summaryModel" },
+      request: { question: "Should fail closed on explicit team.fast summary model" },
       sessionModel: mini,
       registry: failClosedRegistry,
     });
     expect(invalidSummary.ok).toBe(false);
-    if (!invalidSummary.ok) expect(invalidSummary.error).toContain("Advisor summaryModel");
+    if (!invalidSummary.ok) expect(invalidSummary.error).toContain("Team fast (advisor summary)");
     expect(failClosedRegistry.calls).toHaveLength(0);
   });
 
@@ -259,7 +259,7 @@ describe("runAdvisorConsultation engine", () => {
     }));
     const eagerFail = await runAdvisorConsultation({
       modelRef: "anthropic/claude-opus-4-6",
-      summaryModelRef: "google/gemini-pro",
+      teamFastModelRef: "google/gemini-pro",
       maxContextChars: 48_000,
       entries: makeLongEntries(1), // no overflow
       request: { question: "Short session" },
@@ -267,7 +267,7 @@ describe("runAdvisorConsultation engine", () => {
       registry: failClosedRegistry,
     });
     expect(eagerFail.ok).toBe(false);
-    if (!eagerFail.ok) expect(eagerFail.error).toContain("Advisor summaryModel");
+    if (!eagerFail.ok) expect(eagerFail.error).toContain("Team fast (advisor summary)");
     expect(failClosedRegistry.calls).toHaveLength(0);
 
     const cache = new AdvisorSummaryCache();

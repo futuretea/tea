@@ -6,6 +6,8 @@ import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js"
 import {
   type RouteDefinitionConfig,
   type RoutingModelRegistryLike,
+  VIRTUAL_ROUTE_PROVIDER,
+  isTeaVirtualRouteModel,
   isVirtualModelLike,
   resolveRouteConsumerTierForSubagent,
   unwrapVirtualRouteTarget,
@@ -164,26 +166,39 @@ export async function pickSubagentModelWithEffortCascade(params: {
   currentModelRef?: string;
   currentEffort?: string;
   clearLabel: string;
+  allowTeaVirtualRoutes?: boolean;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
 }): Promise<SubagentModelCascadeResult> {
-  const { ctx, title, targetLabel, customGroups, currentModelRef, currentEffort, clearLabel, signal, env } = params;
-  const models: PickerModelItem[] = listAuthenticatedPickerModels(ctx.modelRegistry, { excludeVirtual: true });
+  const { ctx, title, targetLabel, customGroups, currentModelRef, currentEffort, clearLabel, allowTeaVirtualRoutes, signal, env } = params;
+  const listOpts = allowTeaVirtualRoutes
+    ? { excludeVirtual: true, allowTeaVirtualRoutes: true }
+    : { excludeVirtual: true };
+  const models: PickerModelItem[] = listAuthenticatedPickerModels(ctx.modelRegistry, listOpts);
   if (models.length === 0) return { kind: "no_models" };
 
+  const hasRoutes = Boolean(allowTeaVirtualRoutes && models.some((m) => isTeaVirtualRouteModel(m.raw)));
+  const effectiveGroups: readonly ModelGroupConfig[] = hasRoutes
+    ? [{ name: "Smart Routes", models: [`${VIRTUAL_ROUTE_PROVIDER}/*`] }, ...customGroups]
+    : customGroups;
+
   const picked = await openGroupedModelPicker({
-    ctx, title, models, customGroups, currentModelRef,
+    ctx, title, models, customGroups: effectiveGroups, currentModelRef,
     allowClear: true, clearLabel, signal,
-    onRefresh: createModelRegistryRefresher(ctx.modelRegistry, env, { excludeVirtual: true }),
+    onRefresh: createModelRegistryRefresher(ctx.modelRegistry, env, listOpts),
     effort: {
       initialEffort: parseKnownEffort(currentEffort),
       optional: true,
-      resolveEfforts: (item) => resolveSubagentModelEfforts(item.raw),
+      resolveEfforts: (item) => (isVirtualModelLike(item.raw) ? ["off"] : resolveSubagentModelEfforts(item.raw)),
+      fixedReason: (item) => (isVirtualModelLike(item.raw) ? "managed by route" : undefined),
     },
     env,
   });
   if (picked.kind === "cancel" || signal?.aborted) return { kind: "cancel" };
   if (picked.kind === "clear") return { kind: "clear" };
+  if (isVirtualModelLike(picked.item.raw)) {
+    return { kind: "select", modelRef: picked.item.ref };
+  }
   if (picked.effortHandled) {
     return { kind: "select", modelRef: picked.item.ref, ...(picked.effort ? { effort: picked.effort } : {}) };
   }
@@ -198,21 +213,20 @@ export async function pickSubagentModelWithEffortCascade(params: {
 
 export function buildSubagentConfigPatch(
   kind: "model" | "effort",
-  role: string | undefined,
+  role: string,
   value: string | null,
 ): SubagentConfigUpdate {
   if (kind === "model") {
-    return role ? { kind: "model", scope: "role", role, value } : { kind: "model", scope: "default", value };
+    return { kind: "model", scope: "role", role, value };
   }
-  const effort = value as SubagentEffort | null;
-  return role ? { kind: "effort", scope: "role", role, value: effort } : { kind: "effort", scope: "default", value: effort };
+  return { kind: "effort", scope: "role", role, value: value as SubagentEffort | null };
 }
 
 export async function persistSubagentModelAndEffort(params: {
   teaHome: string;
   env: NodeJS.ProcessEnv;
   target: SubagentConfigTarget;
-  role: string | undefined;
+  role: string;
   modelValue: string | null;
   effortValue?: SubagentEffort;
 }): Promise<{ ok: true; configPath: string } | { ok: false; error: string; modelSaved?: boolean }> {

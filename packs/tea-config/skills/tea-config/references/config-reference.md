@@ -34,7 +34,7 @@ Merge priority (lowest → highest):
 
 Layer 4 (`.tea/config.json`) security sanitization:
 - **Allowed top-level keys**: `gates`, `protectedPaths` ONLY.
-- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `compactionCache`, `models`, `routing`, `advisor`, `web`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
+- **Stripped with warning**: `piSettings`, `mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `compactionCache`, `models`, `team`, `routing`, `advisor`, `web`, `voice`, `guardrails`, `subagents`, `trust`, `teaHome`, and any unknown key.
 - **Strictly monotonic**: Layer 4 cannot disable or weaken gates or `protectedPaths` defined in Layers 1–3.
 - **Trust gate**: Any new, command-modified, or auto-trigger-widened (`before_settle` / `pre_commit`) gate in Layer 4 is marked `requiresTrust: true` and blocked until the repo path is approved in `<TEA_HOME>/trust.json` via `tea trust approve [path]`.
 
@@ -142,7 +142,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
   - `"manual"` (`enabled: false, mode: "manual"`): disables auto and `/btw` suggestions while allowing empty-editor double-`Tab` on-demand triggers.
   - `"off"` (`enabled: false`): completely disables auto, `/reload` restore, double-`Tab` triggers, and `/btw` suggestions.
   Direct physical sessions at low/medium thinking reuse the warm session prefix; high-thinking reasoning sessions (`high`/`xhigh`/`max`), overrides, virtual routes, and standalone fallbacks use compact `reasoning: "minimal"` synthesis (omitted for non-reasoning models) with high-relevance Top-3 skill gating. Manage in-session with `/suggestions [on|manual|off|status|model <provider/model|reset>]` (persists to Layer 3 `tea.local.json`).
-- `model` (optional): `"<provider>/<modelId>"` or `"<modelId>"`. Fails closed if unresolved or unauthenticated (never silently falls back to the main model). Set `""` or `null` in Layer 3 to clear a Layer 2 override (omit to use the active session model when no Layer 2 override is set).
+- `model` (optional): `"<provider>/<modelId>"` or `"<modelId>"`. Fails closed if unresolved or unauthenticated (never silently falls back to the main model). Set `""` or `null` in Layer 3 to clear a Layer 2 override. When omitted (or cleared), inherits `team.fast` if configured, otherwise uses the active session model.
 
 ### `autoUpdate`
 
@@ -192,29 +192,60 @@ Controls compaction-boundary prompt-cache and anti-amnesia optimizations (Layers
 
 - `groups` (Layer 2–3 only): optional custom pinned model groups shown ahead of automatic Provider groups in `/model`, `Ctrl+L`, `/agents model`, `/agents` dashboard (`m`), and `/advisor`. Supports exact refs (`provider/id`), model IDs, and `*` glob patterns.
 
+### `team`
+
+Role-based model assignment for the entire Tea team (Layers 2–3 only; stripped in Layer 4 `.tea/config.json`). Every role accepts a string shorthand (`"<provider>/<modelId>"` or `"tea/<routeId>"`), an object `{ "model": "...", "effort"?: "..." }`, or `null` in Layer 3 (`tea.local.json`) to clear a Layer 2 override back to inheritance. Manage interactively via `/team` (3-tab panel: `Team` / `Routes` / `Advanced`, live editing, inline `←`/`→` effort stepping, single-key `s` save-scope toggle between `tea.local.json` and `tea.config.json`, and visual Smart Route builder) or CLI subcommands `/team [status | set <role> <provider/model|tea/route> [effort] [--save=shared|local] | clear <role> [--save=shared|local] | help]`.
+
+```json
+{
+  "team": {
+    "leader": { "model": "tea/leader-ha", "effort": "high" },
+    "worker": { "model": "tea/worker-auto" },
+    "advisor": { "model": "anthropic/claude-opus-4-6", "effort": "high" },
+    "reviewer": { "model": "openai/gpt-5.4", "effort": "high" },
+    "planReviewer": null,
+    "securityReviewer": { "model": "anthropic/claude-opus-4-6", "effort": "high" },
+    "fast": "anthropic/claude-haiku-4-5",
+    "planHandoff": "compact"
+  }
+}
+```
+
+- **7 semantic roles & inheritance DAG**:
+  - `leader`: Main session orchestrator & planner. Bidirectionally synced with `<TEA_HOME>/settings.json` (`defaultProvider`/`defaultModel`/`defaultThinkingLevel`) on startup sync and when saved via `/model` or `/team`.
+  - `worker` (inherits `leader`): Coding & fix execution for the built-in `@worker` subagent and `/plan approve` main-session handoff.
+  - `advisor` (inherits `leader`): Tool-free second-opinion consultant used by the `advisor` tool and `/advisor ask`. Enforces `noEconomy: true` on `tea/<id>` routes. Auto-activates in the main session ONLY when the active execution `(model, effectiveEffort)` differs from Advisor's primary `(model, effectiveEffort)`.
+  - `reviewer` (inherits `leader`): General work/code review for `@code-reviewer` and custom subagents declaring `role: "reviewer"`. Enforces `noEconomy: true` on `tea/<id>` routes.
+  - `planReviewer` (inherits `reviewer` → `leader`): Proposal/plan review for `@plan-reviewer` and `role: "planReviewer"` subagents. Enforces `noEconomy: true`.
+  - `securityReviewer` (inherits `reviewer` → `leader`): Security audit for `@security-reviewer` and `role: "securityReviewer"` subagents. Enforces `noEconomy: true`.
+  - `fast` (independent, does **not** inherit `leader`): Utility fast model automatically inherited by `promptSuggestion.model`, `voice.polishModel`, and Advisor context summarization whenever their explicit overrides are omitted.
+- `planHandoff` (optional `"compact" | "keep"`, default `"compact"`): controls `/plan approve` context handling when switching the main session to a distinct `team.worker` model. `"compact"` starts Worker with a clean post-approval context window (0 LLM calls, preserving full transcript in JSONL via a `tea-plan-handoff` marker) while `"keep"` carries the full planning transcript. Override per approval via `Y` in the review panel or `/plan approve --keep` / `--compact`. `/plan exit` or starting a new `/plan` restores `leader`.
+- **Validation**: Every configured role target must resolve to an authenticated physical model or a valid `tea/<routeId>` (validated offline by `tea doctor`).
+
 ### `routing`
 
-Opt-in native two-tier smart model routing exposing virtual models `tea/<id>` (Layers 2–3 only, merged by `route.id`; stripped in Layer 4 `.tea/config.json`; registers zero virtual models when unconfigured):
+Opt-in native smart model routing exposing named virtual models `tea/<id>` (Layers 2–3 only, merged by `route.id`; stripped in Layer 4 `.tea/config.json`; registers zero virtual models when unconfigured). Supports **two-tier cost/complexity routing** (`economy` + `primary`) and **pure HA failover** (`primary` + `fallback[]` with `economy` omitted), and can be assigned independently per `team` role (`team.leader`, `team.worker`, `team.advisor`, `team.reviewer`, etc.):
 
 ```json
 {
   "routing": {
     "routes": [
       {
-        "id": "auto",
-        "name": "Auto (Haiku / Sonnet)",
+        "id": "leader-ha",
+        "name": "Leader HA (Opus -> GPT-5.4)",
+        "primary": { "model": "anthropic/claude-opus-4-6", "effort": "high" },
+        "fallback": ["openai/gpt-5.4"]
+      },
+      {
+        "id": "worker-auto",
+        "name": "Worker (Haiku / Sonnet)",
         "economy": { "model": "anthropic/claude-haiku-4-5", "effort": "off" },
         "primary": { "model": "anthropic/claude-sonnet-4-6", "effort": "high" },
         "fallback": ["openai/gpt-5"],
+        "stickyPrimaryTokens": 20000,
         "classifier": { "model": "anthropic/claude-haiku-4-5", "timeoutMs": 3000 },
         "primarySkills": ["review-code"],
         "primaryPatterns": ["migration", "security"]
-      },
-      {
-        "id": "auto-effort",
-        "name": "Sonnet Dual Effort",
-        "economy": { "model": "anthropic/claude-sonnet-4-6", "effort": "low" },
-        "primary": { "model": "anthropic/claude-sonnet-4-6", "effort": "high" }
       }
     ]
   }
@@ -222,38 +253,34 @@ Opt-in native two-tier smart model routing exposing virtual models `tea/<id>` (L
 ```
 
 - `routes[].id` (required): lowercase route identifier matching `/^[a-z0-9][a-z0-9._-]*$/` and must not contain `..`; registered as virtual model `tea/<id>`.
-- `routes[].name` (optional): display label shown in `/model` and `/route status`.
-- `routes[].economy` / `routes[].primary` (required): `{ model: "<provider>/<modelId>" | "<modelId>", effort?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" }`. Same-model dual-effort routes are supported.
-- `routes[].fallback` (optional): ordered list of physical fallback models escalated monotonically on retry (`economy -> primary -> fallback[]`).
+- `routes[].name` (optional): display label shown in `/model`, `/team`, and `/route status`.
+- `routes[].primary` (required) and `routes[].economy` (optional): `{ model: "<provider>/<modelId>" | "<modelId>", effort?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" }`. Omitting `economy` creates a pure HA failover route that always routes to `primary` and escalates through `fallback[]` on retry. Same-model dual-effort routes are also supported.
+- `routes[].fallback` (optional): ordered list of physical fallback models escalated monotonically on retry (`economy -> primary -> fallback[]`, or `primary -> fallback[]` when `economy` is omitted).
+- `routes[].stickyPrimaryTokens` (optional integer, default `20000`, `0` disables): on two-tier routes, once estimated warm session context exceeds this threshold (or while a `/workflow` run is active), the route stays sticky on `primary` to preserve KV prompt-cache hits instead of thrashing back to `economy`.
 - `routes[].classifier` (optional): `{ model, timeoutMs? }` (`timeoutMs` defaults to `3000`, clamped to `500..15000` with a warning). Receives only secret-redacted text from the last 2 turns and falls back to local quality-conservative heuristics on timeout/error.
 - `routes[].primarySkills` / `routes[].primaryPatterns` (optional): skill names or case-insensitive literal substring hints that force routing to `primary`.
-- Fail-closed validation & unwrapping: every `economy`, `primary`, `fallback[]`, and `classifier` target must resolve to an authenticated non-virtual physical model (validated offline by `tea doctor`). Read-only subagents, `/btw ask`, and prompt suggestions unwrap inherited virtual routes to `economy`; `shell`/`write` subagents and contextual/tangent `/btw` unwrap to `primary`.
-- Manage in-session via `/route [status | pin <primary|economy|auto> | explain | help]` (or select `tea/<id>` in `/model` / `--model tea/<id>`).
+- Fail-closed validation, role `noEconomy`, & subagent execution: every `primary`, optional `economy`, `fallback[]`, and `classifier` target must resolve to an authenticated non-virtual physical model (validated offline by `tea doctor`). Review roles (`reviewer`, `planReviewer`, `securityReviewer`) and `advisor` enforce `noEconomy: true` (always routing `primary -> fallback[]`). Explicit `tea/<id>` targets assigned to subagents execute natively inside child sessions (preserving failover and stickiness); inherited main-session virtual routes still unwrap deterministically (`economy ?? primary` for read-only subagents, `/btw ask`, and suggestions; `primary` for `shell`/`write` subagents and contextual/tangent `/btw`).
+- Manage in-session via `/team` (`Routes` tab visual builder) or `/route [status | pin <primary|economy|auto> | explain | help]` (or select `tea/<id>` in `/model` / `--model tea/<id>`).
 
 ### `advisor`
 
-Opt-in native Model Advisor (Layers 2–3 only; stripped in Layer 4 `.tea/config.json`) allowing the executing model—or the user via `/advisor ask <question>`—to consult a stronger or cross-provider physical model in a single tool-free turn with budgeted context packing and hybrid summarization:
+Native Model Advisor runtime knobs (Layers 2–3 only; stripped in Layer 4 `.tea/config.json`) allowing the executing model—or the user via `/advisor ask <question>`—to consult `team.advisor` in a single tool-free turn with budgeted context packing and hybrid summarization:
 
 ```json
 {
   "advisor": {
-    "enabled": false,
-    "model": "anthropic/claude-opus-4-6",
-    "effort": "high",
-    "summaryModel": "openai/gpt-5-mini",
+    "enabled": true,
     "maxContextChars": 48000,
     "maxCallsPerTurn": 2
   }
 }
 ```
 
-- `enabled` (default `false`): enables autonomous `advisor` tool consultations by the main agent (manual `/advisor ask <question>` works whenever a valid `advisor.model` is configured).
-- `model` (optional, required when `enabled: true`): physical `"<provider>/<modelId>"` (or unambiguous `"<modelId>"`); fails closed if unresolved, unauthenticated, or `pi-virtual`. Validated offline by `tea doctor`.
-- `effort` (optional): `"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"` passed to reasoning advisor models.
-- `summaryModel` (optional): explicit physical model for summarizing overflowing earlier turns (fails closed if configured and invalid). When omitted, auto-selects the active virtual route's `economy` model or the current physical session model, safely falling back to a deterministic action digest on runtime timeout/error.
+- **Model & summary configuration moved to `team` (0.x breaking change)**: configure the Advisor model/effort via `team.advisor` (supports physical `"<provider>/<modelId>"` or `"tea/<routeId>"` with `noEconomy: true`) and the optional summary model via `team.fast`. Legacy keys `advisor.model`, `advisor.effort`, and `advisor.summaryModel` are rejected with blocking `config.errors` and fail `tea doctor`.
+- `enabled` (default `true`): enables autonomous `advisor` tool consultations with an automatic self-consult gate—the `advisor` tool activates in the main session **only** when the active execution `(model, effectiveEffort)` differs from `team.advisor`'s primary `(model, effectiveEffort)` (entering standby automatically when Leader == Advisor, and auto-activating when switching to Worker or another model). Also double-checks at runtime to skip self-consultation on fallback collisions, and stays statically excluded from subagents and `/btw`. Set `advisor.enabled: false` to disable autonomous calls while keeping `/advisor ask <question>` available.
 - `maxContextChars` (default `48000`, clamped `4000..200000`): outbound context budget (further clamped to the advisor model's context window). High-confidence secrets are redacted before any truncation.
 - `maxCallsPerTurn` (default `2`, clamped `1..5`): maximum autonomous `advisor` tool calls per user turn.
-- Manage in-session via `/advisor [on | off | status | reset | ask <question> | cancel | help | <provider/model> [effort]]`.
+- Manage in-session via `/team` or `/advisor [on | off | status | reset | ask <question> | cancel | help | <provider/model|tea/route> [effort]]`.
 
 ### `web`
 
@@ -313,7 +340,7 @@ Controls context-aware semantic draft polishing (`/polish`) and terminal voice d
 ```
 
 - `enabled` (default `true`): enables `/polish`, `/voice`, `/voice setup`, Hold-Space Push-to-Talk, and default voice shortcuts.
-- `polishModel` (optional): explicit physical `<provider/model>` used for semantic draft polishing (fails closed if invalid or unauthenticated; pick interactively via `/polish model` or `/voice setup`). When omitted, uses the active session model (unwrapping Tea virtual routes to their `economy` tier).
+- `polishModel` (optional): explicit physical `<provider/model>` used for semantic draft polishing (fails closed if invalid or unauthenticated; pick interactively via `/polish model` or `/voice setup`). When omitted, inherits `team.fast` if configured, otherwise uses the active session model (unwrapping Tea virtual routes to `economy ?? primary`).
 - `polishStyle` (default `"light"`): `"light"` (fidelity cleanup: remove fillers, resolve self-corrections, fix technical homophones using recent files, `/skill:` names, and `dictionary`) or `"struct"` (concise structured bullets for long requirements; also auto-selected for long drafts during `/plan`).
 - `autoPolish` (default `true`): automatically runs semantic polish after voice transcription (raw transcript fills the editor first, then upgrades smoothly unless you start editing or press `s` to skip polish).
 - `holdToTalk` (default `true`): enables universal Hold-Space Push-to-Talk across terminals (press and hold Space to dictate, release to transcribe; toggle via `/voice hold on|off` or `/voice setup`).
@@ -427,30 +454,36 @@ Controls the built-in zero-prompt-footprint translation extension (`/tr`, `/tran
 {
   "subagents": {
     "defaultCapability": "readonly",
-    "defaultModel": "provider/model-id",
-    "defaultEffort": "medium",
     "profiles": {
       "code-reviewer": {
         "capability": "readonly-shell",
-        "model": "provider/model-id",
-        "effort": "high",
+        "role": "reviewer",
         "maxTurns": 8,
         "timeoutMs": 120000,
         "skills": ["review-code"]
+      },
+      "custom-auditor": {
+        "capability": "readonly-shell",
+        "role": "securityReviewer",
+        "model": "provider/model-id",
+        "effort": "high"
       }
     }
   }
 }
 ```
 
+- **Default model/effort moved to `team` (0.x breaking change)**: legacy keys `subagents.defaultModel`, `subagents.defaultEffort`, and `subagents.defaultThinkingLevel` are removed and produce blocking `config.errors` (and fail `tea doctor`). Configure shared role defaults via `team.worker`, `team.reviewer`, `team.planReviewer`, `team.securityReviewer`, or `team.fast` (using `/team`).
+- **Built-in team subagents**: Tea provides four built-in team agent roles out of the box (lowest priority; shadowed by any user-mounted card of the same name): `worker` (`write`, role `worker`), `code-reviewer` (`readonly-shell`, role `reviewer`), `plan-reviewer` (`readonly`, role `planReviewer`), and `security-reviewer` (`readonly-shell`, role `securityReviewer`).
+- `profiles.<name>.role` (optional): bind any custom subagent profile to a `team` role (`"worker" | "reviewer" | "planReviewer" | "securityReviewer"`). Agent cards may also declare `role:` in YAML frontmatter (overridden by explicit `profiles.<name>.role`).
 - `capability` values: `"readonly"`, `"readonly-shell"`, `"shell"`, `"write"`.
-- Unified capability precedence across all mounted named agent cards (`tea-stack`, `mounts.agents`, `mounts.packs`, and `~/.agents/agents`): explicit `subagents.profiles.<name>.capability` > card frontmatter `capability` (`tools:` is ignored) > source default (`"write"` for Layer 2–3 user-mounted named cards, `"readonly-shell"` for bundled `tea-stack` `code-reviewer`, and `subagents.defaultCapability` defaulting to `"readonly"` for anonymous `subagent` calls without an agent card). Profile entries that only override `model`/`effort`/`skills` preserve lower-priority capability defaults. `background: true` continues to require `"readonly"` or `"readonly-shell"`.
+- Unified capability precedence across all mounted named agent cards (`tea-stack`, `mounts.agents`, `mounts.packs`, and `~/.agents/agents`): explicit `subagents.profiles.<name>.capability` > card frontmatter `capability` (`tools:` is ignored) > source default (`"write"` for Layer 2–3 user-mounted named cards and built-in `worker`, `"readonly-shell"` for built-in reviewers / `tea-stack` `code-reviewer`, and `subagents.defaultCapability` defaulting to `"readonly"` for anonymous `subagent` calls without an agent card). Profile entries that only override `model`/`effort`/`role`/`skills` preserve lower-priority capability defaults. `background: true` continues to require `"readonly"` or `"readonly-shell"`.
 - `parallel_readonly_subagents` and delegated workflow nodes with `readonly = true` cap `"shell"`/`"write"` at `"readonly-shell"` (guarded Bash, no `edit` or `write`). Use `"readonly"` to disable Bash.
 - Subagent skill visibility: every subagent inherits the session's `always`-tier `<available_skills>` index (covering mounted/bundled packs, `<TEA_HOME>/skills`, trusted `<cwd>/.pi/skills` & `.agents/skills`, and `~/.agents/skills` unless `mounts.useUserAgents` is `false`, respecting `skillTiers` and project trust) and reads `SKILL.md` on demand; explicit `skills: [...]` / `profiles.*.skills` continue to preload full skill bodies (up to 5 skills / 64 KB) from the same unified sources.
 - `effort` values: `"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`.
 - Profile names: keys under `subagents.profiles` must match `/^[A-Za-z0-9][A-Za-z0-9._-]*$/` and must not contain `..`.
-- Precedence: session `@<role>` override (`/agents model`, `/agents effort`) > profile config > session default > `subagents.defaultModel`/`defaultEffort` > parent session.
-- Clearing Layer 2 values: unlike `promptSuggestion.model`, passing `""` in Layer 3 does **not** clear a Layer 2 `defaultModel`/`model` or `defaultEffort`/`effort` (empty strings are ignored). Edit Layer 2 directly or run `/agents model clear --save` (default), `/agents model @<role> clear --save` (single role), or `/agents model clear --all --save` (all); `/agents effort` supports the same flags.
+- Model & effort precedence: session `@<role>` override (`/agents model`, `/agents effort`) > `subagents.profiles.<name>.{model,effort}` > bound `team.<role>` slot (inheriting up the `team` DAG) > session default override (`/agents model <model>`) > parent session. Explicit `tea/<id>` targets execute natively inside the child session (with `noEconomy: true` for review roles).
+- Clearing Layer 2 profile values: passing `""` in Layer 3 does **not** clear a Layer 2 profile `model` or `effort` (empty strings are ignored). Edit Layer 2 directly or run `/agents model @<role> clear --save` or `/agents model clear --all --save` (and `/team clear <role>` for `team.*` roles).
 - Budgets: unlimited turns by default (optional positive integer `maxTurns` per profile or call; profile ceilings are non-bypassable); default `timeoutMs` is `86400000` (24h, minimum `50`, hard cap `604800000` / 7d).
 
 ### `gates`

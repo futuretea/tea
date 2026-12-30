@@ -5,6 +5,7 @@ import {
   type SubagentsConfig,
   VALID_SUBAGENT_EFFORTS,
 } from "../config-schema.js";
+import { normalizeTeamSubagentRole } from "./routing/team-roles.js";
 
 const VALID_SUBAGENT_CAPABILITIES = new Set<SubagentCapability>(["readonly", "readonly-shell", "shell", "write"]);
 const VALID_SUBAGENT_EFFORT_SET = new Set<SubagentEffort>(VALID_SUBAGENT_EFFORTS);
@@ -41,6 +42,15 @@ function applySubagentProfileFields(
   warnings: string[],
 ): boolean {
   let hasValid = false;
+  if (entry.role !== undefined) {
+    const normalizedRole = normalizeTeamSubagentRole(entry.role);
+    if (normalizedRole) {
+      profile.role = normalizedRole;
+      hasValid = true;
+    } else {
+      warnings.push(`Ignoring invalid role "${String(entry.role)}" on subagents.profiles.${name}`);
+    }
+  }
   const model = typeof entry.model === "string" ? entry.model.trim() : "";
   if (model) { profile.model = model; hasValid = true; }
   const effort = parseSubagentEffort(entry.effort ?? entry.thinkingLevel, `subagents.profiles.${name}`, warnings);
@@ -110,14 +120,6 @@ export function mergeSubagents(
   if (!isRecord(raw)) return;
   if (typeof raw.defaultCapability === "string" && VALID_SUBAGENT_CAPABILITIES.has(raw.defaultCapability as SubagentCapability)) {
     target.defaultCapability = raw.defaultCapability as SubagentCapability;
-  }
-  if (typeof raw.defaultModel === "string") {
-    const trimmed = raw.defaultModel.trim();
-    if (trimmed) target.defaultModel = trimmed;
-  }
-  const defaultEffort = parseSubagentEffort(raw.defaultEffort ?? raw.defaultThinkingLevel, "subagents.defaultEffort", warnings);
-  if (defaultEffort) {
-    target.defaultEffort = defaultEffort;
   }
   if (!isRecord(raw.profiles)) return;
   for (const [name, entry] of Object.entries(raw.profiles)) {

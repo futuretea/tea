@@ -26,6 +26,7 @@ import { registerPlanExtension } from "./plan/index.js";
 import { registerPromptEditorExtension } from "./prompt-editor-ext.js";
 import { registerAdvisorExtension } from "./router/advisor/index.js";
 import { registerRouterExtension } from "./router/index.js";
+import { registerTeamExtension } from "./router/team/index.js";
 import { registerHcBridgeExtension } from "./session/hc-bridge/index.js";
 import { registerInteractionBridgeExtension } from "./session/interaction-bridge.js";
 import { registerAnnouncedNextStepExtension } from "./session/announced-next-step-ext.js";
@@ -56,6 +57,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerHcBridgeExtension(pi, env);
   registerRouterExtension(pi, env);
   const { canSuggestAdvisor } = registerAdvisorExtension(pi, env);
+  registerTeamExtension(pi, env);
   registerToolCallHealExtension(pi, env);
   registerStreamResilienceExtension(pi, env);
   registerTeaMcpExtension(pi, env);

@@ -103,7 +103,7 @@ async function commitDashboardOverrideSelection(params: {
 }): Promise<void> {
   const { pi, ctx, env, kind, role, value, saveTarget, panel, loadData, isCurrent } = params;
   const targetLabel = role ? `@${role}` : "default";
-  if (saveTarget) {
+  if (saveTarget && role) {
     const saved = await persistSubagentConfigUpdate(resolveTeaHome(env), buildSubagentConfigPatch(kind, role, value), env, saveTarget);
     if (!isCurrent()) return;
     if (!saved.ok) {
@@ -130,7 +130,7 @@ async function commitDashboardModelAndEffort(params: {
   const { pi, ctx, env, role, modelValue, effortValue, saveTarget, panel, loadData, isCurrent } = params;
   const targetLabel = role ? `@${role}` : "default";
   const effortSuffix = effortValue ? ` · effort: ${effortValue}` : "";
-  if (saveTarget) {
+  if (saveTarget && role) {
     const saved = await persistSubagentModelAndEffort({
       teaHome: resolveTeaHome(env), env, target: saveTarget, role, modelValue, effortValue,
     });
@@ -171,13 +171,14 @@ async function selectSubagentModelInPlace(params: {
   const currentEffort = agentRow?.effortLabel.split(" ")[0];
   const picked = await pickSubagentModelWithEffortCascade({
     ctx, title: `Select model for ${target}`, targetLabel: target,
-    customGroups: loadModelGroupsSafe(ctx.cwd, env), currentModelRef, currentEffort, clearLabel: CLEAR_OVERRIDE_LABEL, signal, env,
+    customGroups: loadModelGroupsSafe(ctx.cwd, env), currentModelRef, currentEffort, clearLabel: CLEAR_OVERRIDE_LABEL,
+    allowTeaVirtualRoutes: true, signal, env,
   });
   if (!isCurrent() || signal.aborted) return;
   if (picked.kind === "no_models") { panel.closeWithAction({ kind: "prefill_model", role }); return; }
   if (picked.kind === "cancel") return;
   const persistence =
-    picked.kind === "select" && picked.skipSavePrompt
+    !role || (picked.kind === "select" && picked.skipSavePrompt)
       ? { cancelled: false as const, saveTarget: undefined }
       : await promptSubagentSaveTarget(ctx.ui as SelectUiLike, env, signal);
   if (persistence.cancelled || signal.aborted || !isCurrent()) return;
@@ -217,7 +218,9 @@ async function selectSubagentSettingInPlace(params: {
     ctx.ui?.notify?.(`Model for ${target} does not support adjustable effort.`, "info");
     return;
   }
-  const persistence = await promptSubagentSaveTarget(ctx.ui as SelectUiLike, env, signal);
+  const persistence = role
+    ? await promptSubagentSaveTarget(ctx.ui as SelectUiLike, env, signal)
+    : { cancelled: false as const, saveTarget: undefined };
   if (persistence.cancelled || signal.aborted || !isCurrent()) return;
   await commitDashboardOverrideSelection({
     pi, ctx, env, kind: "effort", role,

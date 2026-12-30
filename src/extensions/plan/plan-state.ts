@@ -2,6 +2,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import {
+  type SubagentEffort,
+  type TeamPlanHandoffMode,
+  VALID_SUBAGENT_EFFORTS,
+} from "../../core/config-schema.js";
+import {
   isValidPlanId,
   readManagedPlanFile,
   resolveManagedPlanDir,
@@ -27,6 +32,12 @@ export interface PlanApproachOption {
   readonly description?: string;
 }
 
+export interface PlanPreviousMainModel {
+  readonly provider: string;
+  readonly id: string;
+  readonly thinkingLevel?: SubagentEffort;
+}
+
 export interface PlanBranchState {
   readonly phase: PlanPhase;
   readonly planId?: string;
@@ -35,9 +46,13 @@ export interface PlanBranchState {
   readonly approvedRevision?: number;
   readonly options?: readonly PlanApproachOption[];
   readonly selectedOption?: string;
+  readonly handoffMode?: TeamPlanHandoffMode;
+  readonly switchedToWorker?: boolean;
+  readonly previousMainModel?: PlanPreviousMainModel;
 }
 
 const VALID_PHASES = new Set<PlanPhase>(["idle", "planning", "reviewing", "executing"]);
+const VALID_EFFORTS = new Set<string>(VALID_SUBAGENT_EFFORTS);
 
 export function isPlanExtensionEnabled(cwd: string, env: NodeJS.ProcessEnv): boolean {
   const { effective } = resolveEffectiveConfigCached(resolveTeaHome(env), cwd, env);
@@ -78,6 +93,43 @@ function readOptionalTrimmed(value: unknown, sanitizeMax?: number): string | und
   return redactAndSanitizeInline(value, sanitizeMax) || undefined;
 }
 
+function parsePreviousMainModel(raw: unknown): PlanPreviousMainModel | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as { provider?: unknown; id?: unknown; thinkingLevel?: unknown };
+  const provider = typeof rec.provider === "string" ? rec.provider.trim() : "";
+  const id = typeof rec.id === "string" ? rec.id.trim() : "";
+  if (!provider || !id) return undefined;
+  const level = typeof rec.thinkingLevel === "string" && VALID_EFFORTS.has(rec.thinkingLevel.trim().toLowerCase())
+    ? (rec.thinkingLevel.trim().toLowerCase() as SubagentEffort)
+    : undefined;
+  return { provider, id, ...(level ? { thinkingLevel: level } : {}) };
+}
+
+function parseOptionalPlanFields(raw: Record<string, unknown>): Omit<PlanBranchState, "phase" | "planId" | "revision"> {
+  const out: {
+    summary?: string;
+    approvedRevision?: number;
+    options?: PlanBranchState["options"];
+    selectedOption?: string;
+    handoffMode?: TeamPlanHandoffMode;
+    switchedToWorker?: boolean;
+    previousMainModel?: PlanBranchState["previousMainModel"];
+  } = {};
+  const summary = readOptionalTrimmed(raw.summary);
+  if (summary) out.summary = summary;
+  const approvedRevision = readNonNegInt(raw.approvedRevision);
+  if (approvedRevision !== undefined) out.approvedRevision = approvedRevision;
+  const options = normalizePlanSubmitOptions(raw.options);
+  if (options) out.options = options;
+  const selectedOption = readOptionalTrimmed(raw.selectedOption, 80);
+  if (selectedOption) out.selectedOption = selectedOption;
+  if (raw.handoffMode === "compact" || raw.handoffMode === "keep") out.handoffMode = raw.handoffMode;
+  if (raw.switchedToWorker === true) out.switchedToWorker = true;
+  const previousMainModel = parsePreviousMainModel(raw.previousMainModel);
+  if (previousMainModel) out.previousMainModel = previousMainModel;
+  return out;
+}
+
 export function readSessionPlanState(ctx: ExtensionContext): PlanBranchState {
   const raw = findLatestBranchCustomEntryData<Record<string, unknown>>(ctx, [PLAN_STATE_ENTRY_TYPE]);
   if (!raw || typeof raw !== "object") return { phase: "idle", revision: 0 };
@@ -86,18 +138,11 @@ export function readSessionPlanState(ctx: ExtensionContext): PlanBranchState {
     : "idle";
   const planId = typeof raw.planId === "string" && isValidPlanId(raw.planId) ? raw.planId : undefined;
   if (phase !== "idle" && !planId) return { phase: "idle", revision: 0 };
-  const summary = readOptionalTrimmed(raw.summary);
-  const approvedRevision = readNonNegInt(raw.approvedRevision);
-  const options = normalizePlanSubmitOptions(raw.options);
-  const selectedOption = readOptionalTrimmed(raw.selectedOption, 80);
   return {
     phase,
     ...(planId ? { planId } : {}),
     revision: readNonNegInt(raw.revision) ?? 0,
-    ...(summary ? { summary } : {}),
-    ...(approvedRevision !== undefined ? { approvedRevision } : {}),
-    ...(options ? { options } : {}),
-    ...(selectedOption ? { selectedOption } : {}),
+    ...parseOptionalPlanFields(raw),
   };
 }
 

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -27,9 +28,23 @@ import {
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { isPlanExtensionEnabled, readSessionPlanState } from "../plan/plan-state.js";
+import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
 import { ROUTE_STATE_CHANGED_EVENT, registerRouterCommands } from "./commands.js";
 
 export { ROUTE_STATE_CHANGED_EVENT };
+
+export const SUBAGENT_VIRTUAL_ROUTE_PROVIDER = "tea-subagent" as const;
+export const SUBAGENT_NO_ECONOMY_ROUTE_PROVIDER = "tea-subagent-noeco" as const;
+
+export interface ChildVirtualRouteAttachment {
+  readonly virtualModelTarget: { readonly provider: string; readonly id: string; readonly displayRef: string };
+  readonly extensionFactory: (pi: ExtensionAPI) => void;
+}
+
+export type ChildVirtualRouteFactory = (args: {
+  readonly route: RouteDefinitionConfig;
+  readonly noEconomy: boolean;
+}) => ChildVirtualRouteAttachment;
 
 type PhysicalModel = ModelRoute<TeaRouteBranchState>["model"];
 
@@ -92,7 +107,7 @@ function validateAllRouteTargets(
   registry: ExtensionContext["modelRegistry"],
 ): { classifierModel?: PhysicalModel } {
   const checks: Array<{ model: string; label: string }> = [
-    { model: route.economy.model, label: `Route "${route.id}" economy` },
+    ...(route.economy ? [{ model: route.economy.model, label: `Route "${route.id}" economy` }] : []),
     { model: route.primary.model, label: `Route "${route.id}" primary` },
     ...route.fallback.map((model, i) => ({ model, label: `Route "${route.id}" fallback[${i}]` })),
   ];
@@ -186,11 +201,33 @@ function extractRequestRefs(request: ModelRouteRequest<TeaRouteBranchState>) {
   return { previous, failed };
 }
 
+function readEstimatedContextTokensSafe(ctx: ExtensionContext): number | undefined {
+  try {
+    const usage = ctx.getContextUsage?.() as { tokens?: unknown } | undefined;
+    return typeof usage?.tokens === "number" && Number.isFinite(usage.tokens) && usage.tokens >= 0
+      ? usage.tokens
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readWorkflowActiveSafe(ctx: ExtensionContext): boolean {
+  try {
+    return readSessionActiveWorkflowRunPaths(ctx).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function collectRouteContextInputs(
   route: RouteDefinitionConfig,
   request: ModelRouteRequest<TeaRouteBranchState>,
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
+  providerName: string,
+  virtualModelId: string,
+  childSession: boolean,
 ) {
   const isUserReason = request.reason === "user";
   const hasRequestState = isTeaRouteBranchState(request.state);
@@ -201,14 +238,29 @@ function collectRouteContextInputs(
     isUserReason,
     branchEntries,
     requestMessages,
-    planPhase: isUserReason ? readPlanPhaseSafe(ctx, env) : "idle",
+    planPhase: isUserReason && !childSession ? readPlanPhaseSafe(ctx, env) : "idle",
+    workflowActive: isUserReason && !childSession ? readWorkflowActiveSafe(ctx) : false,
+    estimatedContextTokens: isUserReason && !childSession ? readEstimatedContextTokensSafe(ctx) : undefined,
     invokedSkills: isUserReason
       ? extractInvokedSkillsFromBranch(branchEntries, extractLatestUserFallbackText(requestMessages))
       : undefined,
     branchState: hasRequestState
       ? request.state
-      : readLatestRouteBranchState(branchEntries, VIRTUAL_ROUTE_PROVIDER, route.id),
+      : readLatestRouteBranchState(branchEntries, providerName, virtualModelId),
   };
+}
+
+function maybeCreateClassifierCaller(params: {
+  route: RouteDefinitionConfig;
+  isUserReason: boolean;
+  noEconomy: boolean;
+  classifierModel: PhysicalModel | undefined;
+  signal: AbortSignal | undefined;
+  registry: ExtensionContext["modelRegistry"];
+}) {
+  const { route, isUserReason, noEconomy, classifierModel, signal, registry } = params;
+  if (!isUserReason || noEconomy || !route.economy || !route.classifier || !classifierModel) return undefined;
+  return createClassifierCaller(classifierModel, route.classifier.timeoutMs, signal, registry);
 }
 
 async function executeRouteRequest(
@@ -216,39 +268,45 @@ async function executeRouteRequest(
   request: ModelRouteRequest<TeaRouteBranchState>,
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
+  options?: {
+    readonly providerName?: string;
+    readonly virtualModelId?: string;
+    readonly noEconomy?: boolean;
+    readonly childSession?: boolean;
+  },
 ): Promise<ModelRoute<TeaRouteBranchState>> {
   throwIfRouteAborted(request.signal);
+  const providerName = options?.providerName ?? VIRTUAL_ROUTE_PROVIDER;
+  const virtualModelId = options?.virtualModelId ?? route.id;
+  const noEconomy = Boolean(options?.noEconomy);
   const { classifierModel } = validateAllRouteTargets(route, ctx.modelRegistry);
-  const { isUserReason, branchEntries, requestMessages, planPhase, invokedSkills, branchState } =
-    collectRouteContextInputs(route, request, ctx, env);
+  const inputs = collectRouteContextInputs(
+    route,
+    request,
+    ctx,
+    env,
+    providerName,
+    virtualModelId,
+    Boolean(options?.childSession),
+  );
   const { previous, failed } = extractRequestRefs(request);
-  const callClassifier =
-    isUserReason && route.classifier && classifierModel
-      ? createClassifierCaller(classifierModel, route.classifier.timeoutMs, request.signal, ctx.modelRegistry)
-      : undefined;
+  const callClassifier = maybeCreateClassifierCaller({
+    route, isUserReason: inputs.isUserReason, noEconomy, classifierModel, signal: request.signal, registry: ctx.modelRegistry,
+  });
 
   const decision = await evaluateRouteDecision({
-    route,
-    reason: request.reason,
-    branchEntries,
-    messages: requestMessages,
-    ...(previous ? { previous } : {}),
-    ...(failed ? { failed } : {}),
-    ...(branchState ? { branchState } : {}),
-    planPhase,
-    ...(invokedSkills ? { invokedSkills } : {}),
-    ...(callClassifier ? { callClassifier } : {}),
-    ...(request.signal ? { signal: request.signal } : {}),
+    route, reason: request.reason, branchEntries: inputs.branchEntries, messages: inputs.requestMessages,
+    ...(previous ? { previous } : {}), ...(failed ? { failed } : {}),
+    ...(inputs.branchState ? { branchState: inputs.branchState } : {}),
+    planPhase: inputs.planPhase, workflowActive: inputs.workflowActive,
+    ...(inputs.estimatedContextTokens !== undefined ? { estimatedContextTokens: inputs.estimatedContextTokens } : {}),
+    noEconomy, ...(inputs.invokedSkills ? { invokedSkills: inputs.invokedSkills } : {}),
+    ...(callClassifier ? { callClassifier } : {}), ...(request.signal ? { signal: request.signal } : {}),
   });
   throwIfRouteAborted(request.signal);
 
-  const resolvedTarget = resolvePhysicalRouteModel(
-    decision.modelRef,
-    ctx.modelRegistry,
-    `Route "${route.id}" ${decision.tier}`,
-  );
+  const resolvedTarget = resolvePhysicalRouteModel(decision.modelRef, ctx.modelRegistry, `Route "${route.id}" ${decision.tier}`);
   if (!resolvedTarget.ok) throw new Error(resolvedTarget.error);
-
   return {
     model: resolvedTarget.model as PhysicalModel,
     thinkingLevel: decision.thinkingLevel,
@@ -256,18 +314,52 @@ async function executeRouteRequest(
   };
 }
 
-function registerRouteVirtualModel(pi: ExtensionAPI, route: RouteDefinitionConfig, env: NodeJS.ProcessEnv): void {
+function registerRouteVirtualModel(
+  pi: ExtensionAPI,
+  route: RouteDefinitionConfig,
+  env: NodeJS.ProcessEnv,
+  options?: {
+    readonly providerName?: string;
+    readonly virtualModelId?: string;
+    readonly noEconomy?: boolean;
+    readonly childSession?: boolean;
+  },
+): void {
   if (typeof pi.registerVirtualModel !== "function") return;
+  const provider = options?.providerName ?? VIRTUAL_ROUTE_PROVIDER;
+  const id = options?.virtualModelId ?? route.id;
   pi.registerVirtualModel<TeaRouteBranchState>({
-    provider: VIRTUAL_ROUTE_PROVIDER,
-    id: route.id,
+    provider,
+    id,
     name: route.name,
     thinkingLevels: ["off"],
-    route: (request, ctx) => executeRouteRequest(route, request, ctx, env),
+    route: (request, ctx) => executeRouteRequest(route, request, ctx, env, options),
   });
 }
 
-function reconcileRegisteredRoutes(pi: ExtensionAPI, ctx: ExtensionContext, env: NodeJS.ProcessEnv): void {
+export function createChildVirtualRouteFactory(env: NodeJS.ProcessEnv = process.env): ChildVirtualRouteFactory {
+  return ({ route, noEconomy }) => {
+    const providerName = noEconomy ? SUBAGENT_NO_ECONOMY_ROUTE_PROVIDER : SUBAGENT_VIRTUAL_ROUTE_PROVIDER;
+    const virtualModelId = `${route.id}--${randomUUID().slice(0, 8)}`;
+    return {
+      virtualModelTarget: {
+        provider: providerName,
+        id: virtualModelId,
+        displayRef: `${VIRTUAL_ROUTE_PROVIDER}/${route.id}`,
+      },
+      extensionFactory: (childPi: ExtensionAPI) => {
+        registerRouteVirtualModel(childPi, route, env, {
+          providerName,
+          virtualModelId,
+          noEconomy,
+          childSession: true,
+        });
+      },
+    };
+  };
+}
+
+export function reconcileRegisteredRoutes(pi: ExtensionAPI, ctx: ExtensionContext, env: NodeJS.ProcessEnv): void {
   const latest = resolveGlobalRoutingConfig(resolveTeaHome(env), env);
   const nextIds = new Set(latest.routing.routes.map((r) => r.id));
   const currentModels = typeof ctx.modelRegistry?.getAll === "function" ? ctx.modelRegistry.getAll() : [];

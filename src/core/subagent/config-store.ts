@@ -6,10 +6,8 @@ import { updateJsonObjectFileLocked } from "../fs-atomic.js";
 export type SubagentConfigTarget = "shared" | "local";
 
 export type SubagentConfigUpdate =
-  | { kind: "model"; scope: "default"; value: string | null }
   | { kind: "model"; scope: "role"; role: string; value: string | null }
   | { kind: "model"; scope: "all"; value: null }
-  | { kind: "effort"; scope: "default"; value: SubagentEffort | null }
   | { kind: "effort"; scope: "role"; role: string; value: SubagentEffort | null }
   | { kind: "effort"; scope: "all"; value: null };
 
@@ -60,10 +58,7 @@ function validateAndNormalizeUpdate(
     if (!trimmed) return { ok: false, error: "Subagent model value must be a non-empty string." };
     return {
       ok: true,
-      normalized:
-        update.scope === "role"
-          ? { kind: "model", scope: "role", role: update.role.trim(), value: trimmed }
-          : { kind: "model", scope: "default", value: trimmed },
+      normalized: { kind: "model", scope: "role", role: update.role.trim(), value: trimmed },
     };
   }
 
@@ -76,10 +71,7 @@ function validateAndNormalizeUpdate(
   }
   return {
     ok: true,
-    normalized:
-      update.scope === "role"
-        ? { kind: "effort", scope: "role", role: update.role.trim(), value: effort as SubagentEffort }
-        : { kind: "effort", scope: "default", value: effort as SubagentEffort },
+    normalized: { kind: "effort", scope: "role", role: update.role.trim(), value: effort as SubagentEffort },
   };
 }
 
@@ -187,26 +179,7 @@ function pruneEmptySubagentsContainers(root: Record<string, unknown>, subagents:
 function applySubagentConfigUpdate(root: Record<string, unknown>, update: SubagentConfigUpdate): void {
   const subagents = ensureSubagentsObject(root);
 
-  if (update.scope === "default") {
-    if (update.kind === "model") {
-      if (update.value) subagents.defaultModel = update.value;
-      else delete subagents.defaultModel;
-    } else {
-      delete subagents.defaultThinkingLevel;
-      if (update.value) subagents.defaultEffort = update.value;
-      else delete subagents.defaultEffort;
-    }
-    pruneEmptySubagentsContainers(root, subagents);
-    return;
-  }
-
   if (update.scope === "all") {
-    if (update.kind === "model") {
-      delete subagents.defaultModel;
-    } else {
-      delete subagents.defaultEffort;
-      delete subagents.defaultThinkingLevel;
-    }
     if (isRecord(subagents.profiles)) {
       const profiles = ensureSafeProfilesMap(subagents);
       for (const role of Object.keys(profiles)) {

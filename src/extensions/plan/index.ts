@@ -10,17 +10,22 @@ import {
 import { makeCachedLinesComponent } from "../../core/tui/action-hint.js";
 import { renderPlanSubmitCallLines, renderPlanSubmitResultLines } from "../../core/tui/plan-panel.js";
 import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
-import { isInteractiveTuiMode } from "../session/branch-state.js";
 import type { TeaInteractionBridge } from "../session/interaction-bridge.js";
 import type { TeaTurnOrigin } from "../session/turn-origin.js";
-import { openPlanReviewPanel, promptPlanRevisionFeedback, runPlanExportFlow } from "./plan-panel-host.js";
+import type { TeamPlanHandoffMode } from "../../core/config-schema.js";
+import {
+  applyPlanWorkerSwitchForApproval,
+  emitPlanCompactHandoffMarker,
+  parsePlanApproveArgs,
+  restorePlanLeaderModelIfNeeded,
+  sliceMessagesForPlanCompactHandoff,
+} from "./plan-handoff.js";
+import { presentPlanPanelHost, promptPlanRevisionFeedback, runPlanExportFlow } from "./plan-panel-host.js";
 import {
   type PlanBranchState,
   buildPlanApprovalPrompt,
   buildPlanTransitionNotice,
   countPlanningAssistantTurnsSinceLastNotice,
-  formatPlanNonTuiReviewText,
-  formatPlanOptionsMarkdown,
   isPlanExtensionEnabled,
   normalizePlanSubmitOptions,
   persistSessionPlanState,
@@ -83,13 +88,15 @@ function firstResultText(result: { content: ReadonlyArray<{ type: string; text?:
   return hit?.text ?? "";
 }
 
-function enterPlanningPhase(
+async function enterPlanningPhase(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
   runtime: PlanRuntime,
   prompt?: string,
-): { ok: true; state: PlanBranchState; planPath: string } | { ok: false; error: string } {
+): Promise<{ ok: true; state: PlanBranchState; planPath: string } | { ok: false; error: string }> {
+  const prevState = readSessionPlanState(ctx);
+  await restorePlanLeaderModelIfNeeded(pi, ctx, prevState);
   const teaHome = resolveTeaHome(env);
   const planId = createPlanId();
   const prepared = ensureManagedPlanDir(teaHome, planId);
@@ -108,7 +115,23 @@ function enterPlanningPhase(
   return { ok: true, state: next, planPath: prepared.planPath };
 }
 
-function approveSubmittedPlan(
+function buildApprovedPlanBranchState(
+  state: PlanBranchState & { readonly planId: string },
+  resolvedOption: string | undefined,
+  sw: Extract<Awaited<ReturnType<typeof applyPlanWorkerSwitchForApproval>>, { readonly ok: true }>,
+): PlanBranchState {
+  return {
+    phase: "executing", planId: state.planId, revision: state.revision,
+    ...(state.summary ? { summary: state.summary } : {}),
+    approvedRevision: state.revision,
+    ...(resolvedOption ? { selectedOption: resolvedOption } : {}),
+    ...(sw.effectiveHandoff ? { handoffMode: sw.effectiveHandoff } : {}),
+    ...(sw.switchedToWorker ? { switchedToWorker: true } : {}),
+    ...(sw.switchedToWorker && sw.previousMainModel ? { previousMainModel: sw.previousMainModel } : {}),
+  };
+}
+
+async function approveSubmittedPlan(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
@@ -116,28 +139,26 @@ function approveSubmittedPlan(
   runtime?: PlanRuntime,
   origin?: TeaTurnOrigin,
   selectedOption?: string,
-): boolean {
+  requestedHandoffMode?: TeamPlanHandoffMode,
+): Promise<boolean> {
   if (state.phase !== "reviewing" || !state.planId) {
     ctx.ui?.notify?.("No submitted plan is awaiting approval (call plan_submit first).", "warning");
     return false;
   }
-  const teaHome = resolveTeaHome(env);
-  const loaded = readManagedPlanFile(teaHome, state.planId);
-  if (!loaded.ok) {
-    ctx.ui?.notify?.(`Cannot approve plan: ${loaded.error}`, "warning");
-    return false;
-  }
+  const loaded = readManagedPlanFile(resolveTeaHome(env), state.planId);
+  if (!loaded.ok) { ctx.ui?.notify?.(`Cannot approve plan: ${loaded.error}`, "warning"); return false; }
+  const sw = await applyPlanWorkerSwitchForApproval({ pi, ctx, env, state, requestedHandoffMode });
+  if (!sw.ok) { ctx.ui?.notify?.(`Cannot approve plan: ${sw.error}`, "error"); return false; }
   if (runtime) cancelActiveReview(runtime);
+
   const resolvedOption = selectedOption?.trim() || state.options?.[0]?.label;
-  const next: PlanBranchState = {
-    phase: "executing", planId: state.planId, revision: state.revision,
-    ...(state.summary ? { summary: state.summary } : {}),
-    approvedRevision: state.revision,
-    ...(resolvedOption ? { selectedOption: resolvedOption } : {}),
-  };
+  const next = buildApprovedPlanBranchState({ ...state, planId: state.planId }, resolvedOption, sw);
   persistSessionPlanState(pi, next);
   syncPlanUiStatus(ctx, next, true);
-  ctx.ui?.notify?.(resolvedOption ? `Plan rev ${state.revision} approved (${resolvedOption}). Starting implementation.` : `Plan rev ${state.revision} approved. Starting implementation.`, "info");
+  const handoffTag = sw.effectiveHandoff === "compact" ? " [compact handoff]" : "";
+  const optTag = resolvedOption ? ` (${resolvedOption})` : "";
+  ctx.ui?.notify?.(`Plan rev ${state.revision} approved${optTag}${sw.switchedLabel}${handoffTag}. Starting implementation.`, "info");
+  if (sw.effectiveHandoff === "compact") emitPlanCompactHandoffMarker(pi, state.planId, state.revision);
   if (typeof pi.sendUserMessage === "function") {
     const prompt = buildPlanApprovalPrompt(resolvedOption);
     if (origin) runtime?.interactionBridge?.enqueueOrigin(origin, prompt);
@@ -166,87 +187,6 @@ function applyPlanRevision(
   }
 }
 
-async function presentReviewViaBridge(params: {
-  pi: ExtensionAPI;
-  ctx: ExtensionContext;
-  env: NodeJS.ProcessEnv;
-  runtime: PlanRuntime;
-  state: PlanBranchState & { readonly planId: string };
-  loaded: { readonly path: string; readonly content: string };
-  title: string;
-  canUseTui: boolean;
-  origin?: TeaTurnOrigin;
-  runTui: (raceSignal: AbortSignal | undefined) => ReturnType<typeof openPlanReviewPanel>;
-}): Promise<Awaited<ReturnType<typeof openPlanReviewPanel>> | "handled"> {
-  const { pi, ctx, env, runtime, state, loaded, title, canUseTui, origin, runTui } = params;
-  const startEpoch = runtime.sessionEpoch;
-  const reviewController = new AbortController();
-  const forwardParentAbort = () => reviewController.abort();
-  ctx.signal?.addEventListener("abort", forwardParentAbort, { once: true });
-  if (ctx.signal?.aborted) reviewController.abort();
-  runtime.activeReviewAbort = reviewController;
-
-  let raced;
-  try {
-    raced = await runtime.interactionBridge!.requestPlanReview({
-      planId: state.planId,
-      revision: state.revision,
-      title,
-      ...(state.summary ? { summary: state.summary } : {}),
-      content: `${loaded.content}${formatPlanOptionsMarkdown(state.options)}`,
-      ...(state.options ? { options: state.options } : {}),
-      ...(origin ? { origin } : {}),
-      signal: reviewController.signal,
-      canUseTui,
-      runTui,
-    });
-  } finally {
-    ctx.signal?.removeEventListener("abort", forwardParentAbort);
-    if (runtime.activeReviewAbort === reviewController) runtime.activeReviewAbort = null;
-  }
-
-  if (runtime.sessionEpoch !== startEpoch || raced.source === "aborted") return "handled";
-  if (raced.source === "unclaimed") {
-    ctx.ui?.notify?.(formatPlanNonTuiReviewText(loaded.content, state.options, true), "info");
-    return "handled";
-  }
-  if (raced.source === "external") {
-    const current = readSessionPlanState(ctx);
-    if (current.phase !== "reviewing" || current.planId !== state.planId || current.revision !== state.revision) {
-      return "handled";
-    }
-    if (raced.response.kind === "approve") {
-      approveSubmittedPlan(pi, ctx, env, current, runtime, origin, raced.response.selectedOptionLabel);
-    } else if (raced.response.kind === "revise") {
-      applyPlanRevision(pi, ctx, runtime, raced.response.feedback, origin);
-    }
-    return "handled";
-  }
-  return raced.value;
-}
-
-async function applyPlanPanelAction(params: {
-  pi: ExtensionAPI;
-  ctx: ExtensionContext;
-  env: NodeJS.ProcessEnv;
-  runtime: PlanRuntime;
-  planId: string;
-  action: Awaited<ReturnType<typeof openPlanReviewPanel>>;
-}): Promise<void> {
-  const { pi, ctx, env, runtime, planId, action } = params;
-  if (!action || action.kind === "close") return;
-  if (action.kind === "approve") {
-    approveSubmittedPlan(pi, ctx, env, readSessionPlanState(ctx), runtime, undefined, action.selectedOptionLabel);
-    return;
-  }
-  if (action.kind === "export") {
-    await runPlanExportFlow({ ctx, env, planId, signal: ctx.signal, getEpoch: () => runtime.sessionEpoch });
-    return;
-  }
-  const feedback = await promptPlanRevisionFeedback({ ctx, signal: ctx.signal, getEpoch: () => runtime.sessionEpoch });
-  applyPlanRevision(pi, ctx, runtime, feedback);
-}
-
 async function presentPlanPanel(params: {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
@@ -257,44 +197,29 @@ async function presentPlanPanel(params: {
   origin?: TeaTurnOrigin;
 }): Promise<void> {
   const { pi, ctx, env, runtime, state, mode, origin } = params;
-  if (!state.planId) {
-    ctx.ui?.notify?.("No plan artifact exists in this session yet.", "info");
-    return;
-  }
-  const loaded = readManagedPlanFile(resolveTeaHome(env), state.planId);
-  if (!loaded.ok) {
-    ctx.ui?.notify?.(loaded.error, "warning");
-    return;
-  }
-
-  const canUseTui = isInteractiveTuiMode(ctx) && typeof ctx.ui?.custom === "function";
-  const title = mode === "review" ? "Plan Review" : state.phase === "executing" ? "Approved Plan" : "Plan Draft";
-  const runTui = (raceSignal: AbortSignal | undefined) =>
-    openPlanReviewPanel({
-      pi,
-      ctx,
-      input: { title, planPath: loaded.path, content: loaded.content, mode, revision: state.revision || undefined, summary: state.summary, ...(state.options ? { options: state.options } : {}) },
-      signal: raceSignal,
+  await presentPlanPanelHost({
+    pi,
+    ctx,
+    env,
+    state,
+    mode,
+    origin,
+    callbacks: {
       getEpoch: () => runtime.sessionEpoch,
       setActiveCloser: (closer) => { runtime.activeCloser = closer; },
       clearActiveCloser: (closer) => { if (runtime.activeCloser === closer) runtime.activeCloser = null; },
-    });
-
-  let action: Awaited<ReturnType<typeof openPlanReviewPanel>>;
-  if (mode === "review" && runtime.interactionBridge) {
-    const bridged = await presentReviewViaBridge({
-      pi, ctx, env, runtime, state: { ...state, planId: state.planId }, loaded, title, canUseTui, origin, runTui,
-    });
-    if (bridged === "handled") return;
-    action = bridged;
-  } else if (!canUseTui) {
-    ctx.ui?.notify?.(formatPlanNonTuiReviewText(loaded.content, state.options, mode === "review"), "info");
-    return;
-  } else {
-    action = await runTui(ctx.signal);
-  }
-
-  await applyPlanPanelAction({ pi, ctx, env, runtime, planId: state.planId, action });
+      setActiveReviewAbort: (ac, expected) => {
+        if (!expected || runtime.activeReviewAbort === expected) runtime.activeReviewAbort = ac;
+      },
+      ...(runtime.interactionBridge ? { interactionBridge: runtime.interactionBridge } : {}),
+      onApprove: async (option, handoffMode, bridgeOrigin) => {
+        await approveSubmittedPlan(pi, ctx, env, readSessionPlanState(ctx), runtime, bridgeOrigin, option, handoffMode);
+      },
+      onRevise: (feedback, bridgeOrigin) => {
+        applyPlanRevision(pi, ctx, runtime, feedback, bridgeOrigin);
+      },
+    },
+  });
 }
 
 function reportPlanStatus(ctx: ExtensionContext, env: NodeJS.ProcessEnv, state: PlanBranchState): void {
@@ -324,27 +249,28 @@ async function handleReviseSubcommand(params: {
   applyPlanRevision(pi, ctx, runtime, feedback);
 }
 
-function exitPlanMode(pi: ExtensionAPI, ctx: ExtensionContext, runtime: PlanRuntime, state: PlanBranchState): void {
+async function exitPlanMode(pi: ExtensionAPI, ctx: ExtensionContext, runtime: PlanRuntime, state: PlanBranchState): Promise<void> {
   cancelActiveReview(runtime);
+  const restored = await restorePlanLeaderModelIfNeeded(pi, ctx, state);
   const idle: PlanBranchState = { phase: "idle", revision: state.revision };
   persistSessionPlanState(pi, idle);
   syncPlanUiStatus(ctx, idle, true);
-  ctx.ui?.notify?.("Exited Plan mode.", "info");
+  ctx.ui?.notify?.(restored ? `Exited Plan mode. Restored Leader model: ${restored}.` : "Exited Plan mode.", "info");
 }
 
-function startOrReportPlan(
+async function startOrReportPlan(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
   runtime: PlanRuntime,
   state: PlanBranchState,
-): void {
+): Promise<void> {
   if (state.phase === "planning" && state.planId) {
     const path = resolveManagedPlanFilePath(resolveTeaHome(env), state.planId);
     ctx.ui?.notify?.(`Plan mode is already active. Draft path: ${path}`, "info");
     return;
   }
-  const started = enterPlanningPhase(pi, ctx, env, runtime);
+  const started = await enterPlanningPhase(pi, ctx, env, runtime);
   ctx.ui?.notify?.(started.ok ? `Plan mode enabled (read-only repo). Draft: ${started.planPath}` : started.error, started.ok ? "info" : "warning");
 }
 
@@ -352,7 +278,7 @@ async function handleBarePlanCommand(params: {
   pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv; runtime: PlanRuntime; state: PlanBranchState;
 }): Promise<void> {
   const { pi, ctx, env, runtime, state } = params;
-  if (state.phase === "idle") { startOrReportPlan(pi, ctx, env, runtime, state); return; }
+  if (state.phase === "idle") { await startOrReportPlan(pi, ctx, env, runtime, state); return; }
   if (state.phase === "reviewing") { await presentPlanPanel({ pi, ctx, env, runtime, state, mode: "review" }); return; }
   if (state.planId && readManagedPlanFile(resolveTeaHome(env), state.planId).ok) {
     await presentPlanPanel({ pi, ctx, env, runtime, state, mode: "view" });
@@ -376,22 +302,23 @@ async function runZeroArgPlanSubcommand(params: {
   head: string; pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv; runtime: PlanRuntime; state: PlanBranchState;
 }): Promise<void> {
   const { head, pi, ctx, env, runtime, state } = params;
-  if (head === "exit" || head === "off") { exitPlanMode(pi, ctx, runtime, state); return; }
+  if (head === "exit" || head === "off") { await exitPlanMode(pi, ctx, runtime, state); return; }
   if (head === "show") { await presentPlanPanel({ pi, ctx, env, runtime, state, mode: state.phase === "reviewing" ? "review" : "view" }); return; }
   reportPlanStatus(ctx, env, state);
 }
 
-function handleApproveSubcommand(params: {
+async function handleApproveSubcommand(params: {
   pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv; runtime: PlanRuntime; state: PlanBranchState; optionArg: string;
-}): void {
+}): Promise<void> {
   const { pi, ctx, env, runtime, state, optionArg } = params;
+  const parsed = parsePlanApproveArgs(optionArg);
   if (state.phase !== "reviewing" || !state.planId) {
-    approveSubmittedPlan(pi, ctx, env, state, runtime);
+    await approveSubmittedPlan(pi, ctx, env, state, runtime, undefined, undefined, parsed.handoffMode);
     return;
   }
-  const resolved = resolvePlanApproveOptionArg(optionArg, state.options);
+  const resolved = resolvePlanApproveOptionArg(parsed.optionText, state.options);
   if (!resolved.ok) { ctx.ui?.notify?.(resolved.error, "warning"); return; }
-  approveSubmittedPlan(pi, ctx, env, state, runtime, undefined, resolved.selectedOption);
+  await approveSubmittedPlan(pi, ctx, env, state, runtime, undefined, resolved.selectedOption, parsed.handoffMode);
 }
 
 async function handlePlanSlashCommand(params: {
@@ -413,21 +340,21 @@ async function handlePlanSlashCommand(params: {
     ctx.ui?.notify?.(PLAN_USAGE, "info");
     return;
   }
-  if (head === "approve") { handleApproveSubcommand({ pi, ctx, env, runtime, state, optionArg: tail }); return; }
+  if (head === "approve") { await handleApproveSubcommand({ pi, ctx, env, runtime, state, optionArg: tail }); return; }
   if (ZERO_ARG_PLAN_SUBCOMMANDS.has(head)) {
     if (rest.length > 0) { ctx.ui?.notify?.(`Usage: /plan ${head}`, "warning"); return; }
     await runZeroArgPlanSubcommand({ head, pi, ctx, env, runtime, state });
     return;
   }
   if (head === "start") {
-    if (!tail) { startOrReportPlan(pi, ctx, env, runtime, state); return; }
-    const started = enterPlanningPhase(pi, ctx, env, runtime, tail);
+    if (!tail) { await startOrReportPlan(pi, ctx, env, runtime, state); return; }
+    const started = await enterPlanningPhase(pi, ctx, env, runtime, tail);
     if (!started.ok) ctx.ui?.notify?.(started.error, "warning");
     return;
   }
   if (head === "revise") { await handleReviseSubcommand({ pi, ctx, runtime, state, inlineFeedback: tail }); return; }
   if (head === "export") { await handleExportSubcommand({ ctx, env, runtime, state, destArg: tail || undefined }); return; }
-  const started = enterPlanningPhase(pi, ctx, env, runtime, trimmed);
+  const started = await enterPlanningPhase(pi, ctx, env, runtime, trimmed);
   if (!started.ok) ctx.ui?.notify?.(started.error, "warning");
 }
 
@@ -550,6 +477,11 @@ function registerPlanLifecycleHooks(pi: ExtensionAPI, env: NodeJS.ProcessEnv, ru
     syncPlanUiStatus(ctx, { phase: "idle", revision: 0 }, false);
   });
   pi.on("before_agent_start", (event, ctx) => handlePlanBeforeAgentStart(pi, env, runtime, event, ctx));
+  pi.on("context", (event, ctx) => {
+    if (!isPlanExtensionEnabled(ctx.cwd, env)) return undefined;
+    const sliced = sliceMessagesForPlanCompactHandoff(event.messages, readSessionPlanState(ctx));
+    return sliced ? { messages: sliced } : undefined;
+  });
   pi.on("agent_settled", (event, ctx) => handlePlanAgentSettled(pi, env, runtime, event, ctx));
 }
 

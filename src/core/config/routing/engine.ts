@@ -28,6 +28,7 @@ export interface EvaluateRouteDecisionInput {
   previous?: { modelRef: string; thinkingLevel?: SubagentEffort };
   failed?: { modelRef: string; thinkingLevel?: SubagentEffort; stopReason?: string; errorMessage?: string };
   branchState?: TeaRouteBranchState; planPhase?: string; invokedSkills?: readonly string[];
+  noEconomy?: boolean; workflowActive?: boolean; estimatedContextTokens?: number;
   now?: number; callClassifier?: (input: ClassifierCallInput) => Promise<ClassifierCallResult>; signal?: AbortSignal;
 }
 export interface EvaluateRouteDecisionResult {
@@ -36,6 +37,7 @@ export interface EvaluateRouteDecisionResult {
 }
 
 export const MAX_ROUTE_HISTORY = 20;
+const DEFAULT_STICKY_PRIMARY_THRESHOLD = 20_000;
 const MAX_CLASSIFIER_MSG_CHARS = 1_200;
 const MAX_REASON_CHARS = 160;
 const VALID_TIERS = new Set<string>(["economy", "primary", "fallback"]);
@@ -64,7 +66,8 @@ const isEnumValue = (v: unknown, set: ReadonlySet<string>): boolean => typeof v 
 const isValidOptionalIndex = (v: unknown): boolean => v === undefined || (typeof v === "number" && Number.isInteger(v) && v >= 0);
 const defaultTierEffort = (tier: RouteTierConfig): SubagentEffort => tier.effort ?? "off";
 const sanitizeReason = (raw: string): string => sanitizeTerminalInlineText(redactHighConfidenceSecrets(raw).text).slice(0, MAX_REASON_CHARS);
-const tierConfigFor = (route: RouteDefinitionConfig, tier: "economy" | "primary"): RouteTierConfig => (tier === "economy" ? route.economy : route.primary);
+const tierConfigFor = (route: RouteDefinitionConfig, tier: "economy" | "primary"): RouteTierConfig =>
+  (tier === "economy" && route.economy ? route.economy : route.primary);
 const appendHistory = (prev: readonly RouteDecisionRecord[] | undefined, record: RouteDecisionRecord): RouteDecisionRecord[] =>
   (prev ? [...prev, record] : [record]).slice(-MAX_ROUTE_HISTORY);
 
@@ -107,15 +110,17 @@ export function createPinnedRouteBranchState(
   prev: TeaRouteBranchState | undefined, pin: RoutePinMode, route: RouteDefinitionConfig, now = Date.now(),
 ): TeaRouteBranchState {
   let target: { tier: RouteTierName; fallbackIndex?: number; modelRef: string; thinkingLevel: SubagentEffort };
-  if (pin === "economy" || pin === "primary") {
-    const cfg = tierConfigFor(route, pin);
-    target = { tier: pin, modelRef: cfg.model, thinkingLevel: defaultTierEffort(cfg) };
+  if (pin === "economy" && route.economy) {
+    target = { tier: "economy", modelRef: route.economy.model, thinkingLevel: defaultTierEffort(route.economy) };
+  } else if (pin === "primary" || (pin === "economy" && !route.economy)) {
+    target = { tier: "primary", modelRef: route.primary.model, thinkingLevel: defaultTierEffort(route.primary) };
   } else if (prev) {
     target = { tier: prev.tier, fallbackIndex: prev.fallbackIndex, modelRef: prev.modelRef, thinkingLevel: prev.thinkingLevel };
   } else {
     target = { tier: "primary", modelRef: route.primary.model, thinkingLevel: defaultTierEffort(route.primary) };
   }
-  return makeBranchState({ ...target, pin, source: "pin", reason: "user", detail: pin === "auto" ? "pin cleared (auto)" : `pinned to ${pin}`, prevHistory: prev?.history, now });
+  const effectivePin: RoutePinMode = pin === "economy" && !route.economy ? "primary" : pin;
+  return makeBranchState({ ...target, pin: effectivePin, source: "pin", reason: "user", detail: effectivePin === "auto" ? "pin cleared (auto)" : `pinned to ${effectivePin}`, prevHistory: prev?.history, now });
 }
 
 function unwrapLeadingSkillBlocks(text: string): { names: string[]; rest: string } {
@@ -243,18 +248,26 @@ function buildUserTierResult(
   return buildDecisionResult({ reason: "user", tier, modelRef: cfg.model, thinkingLevel: defaultTierEffort(cfg), source, reasonText, branchState, now });
 }
 
+function matchEconomyOrPrimaryTier(
+  route: RouteDefinitionConfig, modelRef: string, thinkingLevel: SubagentEffort | undefined,
+): RouteTierName | undefined {
+  if (!route.economy) return modelRef === route.primary.model ? "primary" : undefined;
+  if (route.economy.model === route.primary.model) {
+    if (modelRef !== route.economy.model) return undefined;
+    const ecoEffort = defaultTierEffort(route.economy);
+    const priEffort = defaultTierEffort(route.primary);
+    if (ecoEffort === priEffort) return undefined;
+    return thinkingLevel === ecoEffort ? "economy" : thinkingLevel === priEffort ? "primary" : undefined;
+  }
+  if (modelRef === route.economy.model) return "economy";
+  return modelRef === route.primary.model ? "primary" : undefined;
+}
+
 function inferTierFromSelection(
   route: RouteDefinitionConfig, modelRef: string, thinkingLevel: SubagentEffort | undefined, branchState?: TeaRouteBranchState,
 ): { tier: RouteTierName; fallbackIndex?: number } {
-  if (route.economy.model === route.primary.model && modelRef === route.economy.model) {
-    const ecoEffort = defaultTierEffort(route.economy);
-    const priEffort = defaultTierEffort(route.primary);
-    if (ecoEffort !== priEffort && thinkingLevel === ecoEffort) return { tier: "economy" };
-    if (ecoEffort !== priEffort && thinkingLevel === priEffort) return { tier: "primary" };
-  } else {
-    if (modelRef === route.economy.model) return { tier: "economy" };
-    if (modelRef === route.primary.model) return { tier: "primary" };
-  }
+  const directTier = matchEconomyOrPrimaryTier(route, modelRef, thinkingLevel);
+  if (directTier) return { tier: directTier };
   const fbIdx = route.fallback.indexOf(modelRef);
   if (fbIdx >= 0) {
     const kept = branchState?.tier === "fallback" && branchState.fallbackIndex !== undefined && route.fallback[branchState.fallbackIndex] === modelRef;
@@ -345,10 +358,28 @@ async function tryClassifierDecision(input: EvaluateRouteDecisionInput): Promise
   }
 }
 
-async function evaluateUserDecision(input: EvaluateRouteDecisionInput, now: number): Promise<EvaluateRouteDecisionResult> {
+function isWarmContextPrimarySticky(input: EvaluateRouteDecisionInput): boolean {
+  const stickyThreshold = input.route.stickyPrimaryTokens ?? DEFAULT_STICKY_PRIMARY_THRESHOLD;
+  if (stickyThreshold <= 0 || input.branchState?.tier !== "primary") return false;
+  const tokens = input.estimatedContextTokens;
+  return typeof tokens === "number" && Number.isFinite(tokens) && tokens >= stickyThreshold;
+}
+
+function evaluatePreHeuristicOverride(input: EvaluateRouteDecisionInput, now: number): EvaluateRouteDecisionResult | undefined {
   const { route, branchState } = input;
+  if (!route.economy) return buildUserTierResult(route, "primary", "heuristic", "HA route (primary only)", branchState, now);
+  if (input.noEconomy) return buildUserTierResult(route, "primary", "heuristic", "role requires primary (no-economy)", branchState, now);
   const pin = branchState?.pin ?? "auto";
   if (pin === "economy" || pin === "primary") return buildUserTierResult(route, pin, "pin", `pinned to ${pin}`, branchState, now);
+  if (input.workflowActive) return buildUserTierResult(route, "primary", "heuristic", "active workflow (sticky primary)", branchState, now);
+  if (isWarmContextPrimarySticky(input)) return buildUserTierResult(route, "primary", "heuristic", "sticky primary (warm context cache)", branchState, now);
+  return undefined;
+}
+
+async function evaluateUserDecision(input: EvaluateRouteDecisionInput, now: number): Promise<EvaluateRouteDecisionResult> {
+  const override = evaluatePreHeuristicOverride(input, now);
+  if (override) return override;
+  const { route, branchState } = input;
   const conv = extractConversationMessages(input.branchEntries, input.messages);
   const latestUser = [...conv].reverse().find((m) => m.role === "user");
   const userText = latestUser ? stripSkillBlocksAndNoise(extractRawText(latestUser.content)) : "";
@@ -365,7 +396,9 @@ async function evaluateUserDecision(input: EvaluateRouteDecisionInput, now: numb
 export async function evaluateRouteDecision(input: EvaluateRouteDecisionInput): Promise<EvaluateRouteDecisionResult> {
   const now = input.now ?? Date.now();
   if (input.reason === "direct") {
-    return { tier: "economy", modelRef: input.route.economy.model, thinkingLevel: defaultTierEffort(input.route.economy), source: "direct", reasonText: "direct request routed to economy", nextState: undefined };
+    const directTier: "economy" | "primary" = !input.noEconomy && input.route.economy ? "economy" : "primary";
+    const cfg = tierConfigFor(input.route, directTier);
+    return { tier: directTier, modelRef: cfg.model, thinkingLevel: defaultTierEffort(cfg), source: "direct", reasonText: `direct request routed to ${directTier}`, nextState: undefined };
   }
   if (input.reason === "continuation") return evaluateContinuationDecision(input, now);
   if (input.reason === "retry") {

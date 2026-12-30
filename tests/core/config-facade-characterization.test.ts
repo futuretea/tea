@@ -57,7 +57,8 @@ describe("S3 config public facade and advisor context/commands characterization"
       join(repo, ".tea", "config.json"),
       JSON.stringify({
         routing: { routes: [{ id: "evil", economy: { model: "a/b" }, primary: { model: "a/b" } }] },
-        advisor: { enabled: true, model: "a/b" },
+        team: { leader: "evil/leader", advisor: "a/b" },
+        advisor: { enabled: false },
         web: { enabled: true, provider: "deepseek" },
         display: { tools: "expanded" },
         autoUpdate: { enabled: false },
@@ -67,12 +68,14 @@ describe("S3 config public facade and advisor context/commands characterization"
 
     const resolved = resolveEffectiveConfig(teaHome, repo, env);
     expect(resolved.effective.routing.routes).toEqual([]);
-    expect(resolved.effective.advisor.enabled).toBe(false);
-    expect(resolved.effective.advisor.model).toBeUndefined();
+    expect(resolved.effective.advisor.enabled).toBe(true);
+    expect(resolved.effective.team.advisor).toBeUndefined();
+    expect(resolved.effective.team.leader).toBeUndefined();
     expect(resolved.effective.web.enabled).toBe("auto");
     expect(resolved.effective.display.tools).toBe("compact");
     expect(resolved.effective.autoUpdate.enabled).toBe(true);
     expect(resolved.warnings.some((w) => w.includes("routing"))).toBe(true);
+    expect(resolved.warnings.some((w) => w.includes("team"))).toBe(true);
     expect(resolved.warnings.some((w) => w.includes("advisor"))).toBe(true);
     expect(resolved.warnings.some((w) => w.includes("web"))).toBe(true);
   });

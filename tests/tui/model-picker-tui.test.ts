@@ -472,18 +472,18 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
       },
     } as unknown as ExtensionContext;
 
-    await commands.get("agents")!.handler("model", ctx);
+    await commands.get("agents")!.handler("model @worker", ctx);
     expect(selectPrompts).toEqual([
-      "Select default subagent model (openai/gpt-5 (inherit parent))",
-      "Select effort for default subagents (anthropic/claude-sonnet-4)",
+      "Select model for @worker (openai/gpt-5 (inherit parent))",
+      "Select effort for @worker (anthropic/claude-sonnet-4)",
       "Where should this change apply?",
     ]);
     const saved = JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8")) as {
-      subagents?: { defaultModel?: string; defaultEffort?: string };
+      subagents?: { profiles?: Record<string, { model?: string; effort?: string }> };
     };
-    expect(saved.subagents).toEqual({
-      defaultModel: "anthropic/claude-sonnet-4",
-      defaultEffort: "high",
+    expect(saved.subagents?.profiles?.worker).toEqual({
+      model: "anthropic/claude-sonnet-4",
+      effort: "high",
     });
 
     // RPC mode (mode: "rpc", hasUI: true, ui.select present without ui.custom) falls back cleanly to grouped ui.select
@@ -500,7 +500,7 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
         },
       },
     } as unknown as ExtensionContext;
-    await commands.get("agents")!.handler("model", rpcCtx);
+    await commands.get("agents")!.handler("model @worker", rpcCtx);
     expect(rpcPrompts).toHaveLength(3);
 
     // Unified Esc semantics: pressing Esc on effort step keeps selected model for current session (does not discard)

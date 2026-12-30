@@ -20,7 +20,7 @@ function areAllRouteTiersOpenAiResponses(
 ): boolean {
   const route = routes.find((r) => r.id === routeId);
   if (!route || !ctx.modelRegistry) return false;
-  const modelRefs = [route.economy.model, route.primary.model, ...route.fallback];
+  const modelRefs = [...(route.economy ? [route.economy.model] : []), route.primary.model, ...route.fallback];
   return modelRefs.every((ref) => {
     const resolved = resolvePhysicalRouteModel(ref, ctx.modelRegistry);
     return resolved.ok && isOpenAiResponsesApi(resolved.model.api);

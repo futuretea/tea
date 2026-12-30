@@ -1,12 +1,32 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
-import { type RouteDefinitionConfig, type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../../../core/config-schema.js";
+import {
+  type RouteDefinitionConfig,
+  type SubagentEffort,
+  type TeamSlotConfig,
+  VALID_SUBAGENT_EFFORTS,
+} from "../../../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
+import { readPersistedPiDefaults } from "../../../core/config/default-model-store.js";
 import type { AdvisorContextEntryLike, AdvisorSessionStateSnapshot } from "../../../core/config/advisor/context.js";
 import {
   type AdvisorConsultationSuccess,
   AdvisorSummaryCache,
 } from "../../../core/config/advisor/engine.js";
+import { resolveAdvisorTarget } from "../../../core/config/advisor/config.js";
+import {
+  VIRTUAL_ROUTE_PROVIDER,
+  isTeaVirtualRouteModel,
+  type RoutingModelDescriptor,
+} from "../../../core/config/routing/config.js";
+import { type RouteBranchEntryLike, readLatestRouteBranchState } from "../../../core/config/routing/engine.js";
+import {
+  type ModelPrimarySignature,
+  areModelTargetsEquivalent,
+  resolveEffectivePrimarySignature,
+  resolveInheritedTeamSlot,
+  resolveSessionPrimarySignature,
+} from "../../../core/config/routing/team-resolver.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import { toPiUsageRecord } from "../../../core/guard/session/usage-bridge.js";
 import { isPlanExtensionEnabled, readSessionPlanState } from "../../plan/plan-state.js";
@@ -30,14 +50,18 @@ export interface AdvisorBranchOverride {
   readonly reset?: boolean;
 }
 
+export type AdvisorStandbyReason = "same-as-current" | "disabled" | "unset" | "unresolved";
+
 export interface EffectiveAdvisorState {
   readonly enabled: boolean;
+  readonly active: boolean;
+  readonly standbyReason?: AdvisorStandbyReason;
   readonly model?: string;
   readonly effort?: SubagentEffort;
-  readonly summaryModel?: string;
+  readonly teamFastModelRef?: string;
   readonly maxContextChars: number;
   readonly maxCallsPerTurn: number;
-  readonly source: "session-override" | "config";
+  readonly source: "session-override" | "team" | "inherited-leader";
   readonly routingRoutes: readonly RouteDefinitionConfig[];
 }
 
@@ -110,6 +134,125 @@ export function updateSessionAdvisorOverride(
   persistSessionAdvisorOverride(pi, merged);
 }
 
+function readNormalizedEffort(raw: unknown): SubagentEffort | undefined {
+  if (typeof raw !== "string") return undefined;
+  const lowered = raw.trim().toLowerCase();
+  return VALID_EFFORT_SET.has(lowered as SubagentEffort) ? (lowered as SubagentEffort) : undefined;
+}
+
+function resolveLeaderFallbackForAdvisor(
+  teaHome: string,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+): TeamSlotConfig | undefined {
+  try {
+    if (ctx.cwd && isPlanExtensionEnabled(ctx.cwd, env)) {
+      const planState = readSessionPlanState(ctx);
+      if (planState.switchedToWorker && planState.previousMainModel) {
+        const pm = planState.previousMainModel;
+        return {
+          model: `${pm.provider}/${pm.id}`,
+          ...(pm.thinkingLevel ? { effort: pm.thinkingLevel } : {}),
+        };
+      }
+    }
+  } catch (err) {
+    void err;
+  }
+
+  const persisted = readPersistedPiDefaults(teaHome);
+  if (persisted.defaultProvider && persisted.defaultModel) {
+    const effort = readNormalizedEffort(persisted.defaultThinkingLevel);
+    return {
+      model: `${persisted.defaultProvider}/${persisted.defaultModel}`,
+      ...(effort ? { effort } : {}),
+    };
+  }
+
+  const active = ctx.model as { provider?: unknown; id?: unknown } | undefined;
+  if (typeof active?.provider === "string" && typeof active?.id === "string" && active.provider && active.id) {
+    const effort = readNormalizedEffort((ctx as { thinkingLevel?: unknown }).thinkingLevel);
+    return {
+      model: `${active.provider}/${active.id}`,
+      ...(effort ? { effort } : {}),
+    };
+  }
+  return undefined;
+}
+
+export function resolveCurrentExecutionPhysicalSignature(
+  ctx: ExtensionContext,
+  routes: readonly RouteDefinitionConfig[],
+): ModelPrimarySignature | undefined {
+  const sessionModel = ctx.model as RoutingModelDescriptor | undefined;
+  const sessionThinking = readNormalizedEffort((ctx as { thinkingLevel?: unknown }).thinkingLevel);
+  if (!sessionModel) return undefined;
+
+  if (isTeaVirtualRouteModel(sessionModel)) {
+    const sm = ctx.sessionManager as { getBranch?: () => ReadonlyArray<unknown>; getEntries?: () => ReadonlyArray<unknown> } | undefined;
+    const entries = (typeof sm?.getBranch === "function" ? sm.getBranch() : sm?.getEntries?.() ?? []) as readonly RouteBranchEntryLike[];
+    const routeState = readLatestRouteBranchState(entries, VIRTUAL_ROUTE_PROVIDER, sessionModel.id);
+    if (routeState?.modelRef) {
+      return {
+        modelRef: routeState.modelRef,
+        ...(routeState.thinkingLevel ? { effort: routeState.thinkingLevel } : {}),
+      };
+    }
+    return resolveSessionPrimarySignature({
+      sessionModel,
+      sessionThinkingLevel: sessionThinking,
+      routes,
+      registry: ctx.modelRegistry,
+    });
+  }
+
+  return resolveSessionPrimarySignature({
+    sessionModel,
+    sessionThinkingLevel: sessionThinking,
+    routes,
+    registry: ctx.modelRegistry,
+  });
+}
+
+function evaluateAdvisorActivation(args: {
+  ctx: ExtensionContext;
+  enabled: boolean;
+  model: string | undefined;
+  effort: SubagentEffort | undefined;
+  routes: readonly RouteDefinitionConfig[];
+}): { readonly active: boolean; readonly standbyReason?: AdvisorStandbyReason } {
+  const { ctx, enabled, model, effort, routes } = args;
+  if (!enabled) return { active: false, standbyReason: "disabled" };
+  if (!model) return { active: false, standbyReason: "unset" };
+  const resolvedTarget = ctx.modelRegistry
+    ? resolveAdvisorTarget({ modelRef: model, effort, routes, registry: ctx.modelRegistry, label: "Advisor" })
+    : undefined;
+  if (resolvedTarget && !resolvedTarget.ok) return { active: false, standbyReason: "unresolved" };
+
+  const sessionThinking = readNormalizedEffort((ctx as { thinkingLevel?: unknown }).thinkingLevel);
+  const currentPrimarySig = resolveSessionPrimarySignature({
+    sessionModel: ctx.model as RoutingModelDescriptor | undefined,
+    sessionThinkingLevel: sessionThinking,
+    routes,
+    registry: ctx.modelRegistry,
+  });
+  const advisorPrimarySig: ModelPrimarySignature = resolvedTarget?.ok
+    ? resolveEffectivePrimarySignature(resolvedTarget)
+    : { modelRef: model, ...(effort ? { effort } : {}) };
+  const sameAsCurrent = areModelTargetsEquivalent(currentPrimarySig, advisorPrimarySig);
+  return sameAsCurrent ? { active: false, standbyReason: "same-as-current" } : { active: true };
+}
+
+function resolveAdvisorSource(
+  override: AdvisorBranchOverride | undefined,
+  inheritedSource: string,
+): EffectiveAdvisorState["source"] {
+  if (override && ("model" in override || "effort" in override || override.enabled !== undefined)) {
+    return "session-override";
+  }
+  return inheritedSource === "explicit" ? "team" : "inherited-leader";
+}
+
 export function resolveEffectiveAdvisorState(
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
@@ -118,26 +261,27 @@ export function resolveEffectiveAdvisorState(
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd || process.cwd(), env);
   const base = effective.advisor;
   const override = readSessionAdvisorOverride(ctx);
+  const routes = effective.routing.routes;
+  const leaderFallback = resolveLeaderFallbackForAdvisor(teaHome, ctx, env);
+  const inherited = resolveInheritedTeamSlot({ team: effective.team, role: "advisor", leaderFallback });
 
   const enabled = override?.enabled !== undefined ? override.enabled : base.enabled;
-  const model =
-    override && "model" in override
-      ? (override.model ?? undefined)
-      : base.model;
-  const effort =
-    override && "effort" in override
-      ? (override.effort ?? undefined)
-      : base.effort;
+  const model = override && "model" in override ? (override.model ?? undefined) : inherited.slot?.model;
+  const effort = override && "effort" in override ? (override.effort ?? undefined) : inherited.slot?.effort;
+  const teamFastModelRef = effective.team.fast?.model;
+  const activation = evaluateAdvisorActivation({ ctx, enabled, model, effort, routes });
 
   return {
     enabled,
+    active: activation.active,
+    ...(activation.standbyReason ? { standbyReason: activation.standbyReason } : {}),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
-    ...(base.summaryModel ? { summaryModel: base.summaryModel } : {}),
+    ...(teamFastModelRef ? { teamFastModelRef } : {}),
     maxContextChars: base.maxContextChars,
     maxCallsPerTurn: base.maxCallsPerTurn,
-    source: override ? "session-override" : "config",
-    routingRoutes: effective.routing.routes,
+    source: resolveAdvisorSource(override, inherited.source),
+    routingRoutes: routes,
   };
 }
 
@@ -153,7 +297,7 @@ export function syncAdvisorUiStatus(
     ui.setStatus(ADVISOR_STATUS_KEY, `[advisor: ${sanitizeTerminalInlineText(busyPhase)}]`);
     return;
   }
-  if (!state.enabled || !state.model) {
+  if (!state.active || !state.model) {
     ui.setStatus(ADVISOR_STATUS_KEY, undefined);
     return;
   }
@@ -195,14 +339,13 @@ export function buildAdvisorTransitionNotice(
     details: { key: string; enabled: boolean; model?: string };
   };
 } {
-  const active = Boolean(state.enabled && state.model);
-  if (!active) {
+  if (!state.active || !state.model) {
     if (!lastAnnouncedKey || lastAnnouncedKey === "off") return { nextKey: lastAnnouncedKey };
     return {
       nextKey: "off",
       message: {
         customType: ADVISOR_NOTICE_MESSAGE_TYPE,
-        content: "[tea-advisor] Model Advisor is now OFF. Do not call the advisor tool until re-enabled.",
+        content: "[tea-advisor] Model Advisor is now standby/OFF. Do not call the advisor tool until active again.",
         display: false,
         details: { key: "off", enabled: false },
       },

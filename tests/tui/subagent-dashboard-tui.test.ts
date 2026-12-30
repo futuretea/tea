@@ -1182,6 +1182,7 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
           return await new Promise<T>((resolve) => {
             const panel = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => resolve(val));
             panel.handleInput("2"); // Agents tab
+            panel.handleInput("j"); // @code-reviewer (role-scoped effort prompts save-target select)
             panel.handleInput("e"); // start in-flight effort picker -> save-target select
           });
         },

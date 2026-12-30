@@ -1,0 +1,368 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import { VIRTUAL_MODEL_API, VIRTUAL_ROUTE_PROVIDER } from "../../src/core/config/routing/config.js";
+import { renderTeamPanel } from "../../src/core/tui/team/panel-render.js";
+import { type TeamPanelHitMap, type TeamPanelSnapshot, TeamPanelState } from "../../src/core/tui/team/panel-state.js";
+import { type FooterThemeAdapter, measureVisibleWidth } from "../../src/core/tui/tui-primitives.js";
+import { registerTeamExtension } from "../../src/extensions/router/team/index.js";
+import { buildTeamPanelSnapshot, openTeamPanel } from "../../src/extensions/router/team/panel-host.js";
+import { renderInVirtualTerminal } from "./virtual-terminal.js";
+
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.();
+});
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const ANSI_THEME: FooterThemeAdapter = {
+  fg(color, text) {
+    const code = color === "accent" ? "36" : color === "success" ? "32" : color === "error" ? "31" : color === "warning" ? "33" : "37";
+    return `\x1b[${code}m${text}\x1b[0m`;
+  },
+  bold(text) {
+    return `\x1b[1m${text}\x1b[0m`;
+  },
+};
+
+function makeSampleSnapshot(): TeamPanelSnapshot {
+  return {
+    rows: [
+      {
+        role: "leader", label: "Leader", shortLabel: "Leader", section: "execution",
+        description: "Main session orchestrator.", modelRef: "tea/leader-ha", resolvedPrimaryRef: "anthropic/claude-opus-4-6",
+        effort: "high", availableEfforts: [], isRoute: true, sourceLabel: "shared", isExplicit: true, isInherited: false,
+      },
+      {
+        role: "worker", label: "Worker", shortLabel: "Worker", section: "execution",
+        description: "Coding & fixes.", modelRef: "anthropic/claude-sonnet-4-6", effort: "medium",
+        availableEfforts: ["off", "low", "medium", "high"], isRoute: false, sourceLabel: "local", isExplicit: true, isInherited: false,
+      },
+      {
+        role: "advisor", label: "Advisor", shortLabel: "Advisor", section: "execution",
+        description: "Tool-free second opinion.", modelRef: "tea/leader-ha", resolvedPrimaryRef: "anthropic/claude-opus-4-6",
+        effort: "high", availableEfforts: [], isRoute: true, sourceLabel: "← Leader", isExplicit: false, isInherited: true, statusTag: "[standby]",
+      },
+      {
+        role: "reviewer", label: "Work Review", shortLabel: "Work Rev", section: "review",
+        description: "Code review.", modelRef: "openai/gpt-5.4", effort: "high",
+        availableEfforts: ["low", "medium", "high"], isRoute: false, sourceLabel: "shared", isExplicit: true, isInherited: false,
+      },
+      {
+        role: "planReviewer", label: "Plan Review", shortLabel: "Plan Rev", section: "review",
+        description: "Plan review.", modelRef: "openai/gpt-5.4", effort: "high",
+        availableEfforts: ["low", "medium", "high"], isRoute: false, sourceLabel: "← Work Review", isExplicit: false, isInherited: true,
+      },
+      {
+        role: "securityReviewer", label: "Security Review", shortLabel: "Sec Rev", section: "review",
+        description: "Security review.", modelRef: "openai/gpt-5.4", effort: "high",
+        availableEfforts: ["low", "medium", "high"], isRoute: false, sourceLabel: "← Work Review", isExplicit: false, isInherited: true,
+      },
+      {
+        role: "fast", label: "Fast Utility", shortLabel: "Fast", section: "utility",
+        description: "Lightweight utility.", modelRef: "openai/gpt-5-mini",
+        availableEfforts: ["off"], isRoute: false, sourceLabel: "shared", isExplicit: true, isInherited: false,
+      },
+    ],
+    routes: [
+      {
+        route: {
+          id: "leader-ha", name: "Leader HA",
+          primary: { model: "anthropic/claude-opus-4-6", effort: "high" },
+          fallback: ["openai/gpt-5.4"],
+          primarySkills: [], primaryPatterns: [],
+        },
+        usedByRoles: ["Leader", "Advisor"],
+      },
+    ],
+    advisorEnabled: true,
+    advisorActive: false,
+    advisorStandbyReason: "same-as-current",
+    advisorMaxCalls: 2,
+    advisorMaxContext: 48_000,
+    planHandoff: "compact",
+    fastModelRef: "openai/gpt-5-mini",
+    customCardsSummary: [],
+    leaderSummary: "tea/leader-ha",
+    saveTarget: "local",
+    saveTargetLabel: "tea.local.json",
+    hasAnyExplicitSubRole: true,
+  };
+}
+
+describe("/team TUI panel rendering, responsive layout, and keyboard/mouse state", () => {
+  it("renders all 3 tabs and Route Editor with zero wrapped rows across 120/100/80/60/40 cols", async () => {
+    const state = new TeamPanelState(makeSampleSnapshot());
+    for (const tab of ["team", "routes", "advanced"] as const) {
+      state.tab = tab;
+      for (const cols of [120, 100, 80, 60, 40]) {
+        const lines = renderTeamPanel(state, cols, ANSI_THEME, { terminalRows: 24 });
+        expect(lines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+        const vt = await renderInVirtualTerminal(lines, { cols, rows: lines.length + 2 });
+        expect(vt.wrappedRows).toEqual([]);
+      }
+    }
+
+    state.tab = "routes";
+    state.openRouteEditor(state.snapshot.routes[0]!.route, ["Leader"]);
+    for (const cols of [120, 80, 60, 40]) {
+      const lines = renderTeamPanel(state, cols, ANSI_THEME, { terminalRows: 24 });
+      expect(lines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+      const vt = await renderInVirtualTerminal(lines, { cols, rows: lines.length + 2 });
+      expect(vt.wrappedRows).toEqual([]);
+    }
+  });
+
+  it("handles keyboard actions, inline effort on routes vs physical, mouse tab/row/save-target clicks, and Route Editor validation", () => {
+    const state = new TeamPanelState(makeSampleSnapshot());
+    let hitMap: TeamPanelHitMap | null = null;
+    renderTeamPanel(state, 100, ANSI_THEME, { onHitMap: (m) => { hitMap = m; } });
+    expect(hitMap).not.toBeNull();
+
+    // Leader is a smart route -> pressing right arrow displays helpful info banner instead of emitting step_role_effort
+    expect(state.handleInput("\x1b[C")).toBeNull();
+    expect(state.banner?.text).toContain("managed per tier by this smart route");
+
+    // Down to Worker (physical model) -> right arrow emits step_role_effort
+    state.handleInput("j");
+    expect(state.handleInput("\x1b[C")).toEqual({ kind: "step_role_effort", role: "worker", delta: 1 });
+    expect(state.handleInput("\r")).toEqual({ kind: "pick_role_model", role: "worker" });
+
+    // Down to Advisor -> Space emits toggle_advisor
+    state.handleInput("j");
+    expect(state.handleInput(" ")).toEqual({ kind: "toggle_advisor" });
+
+    // 's' toggles save target
+    expect(state.handleInput("s")).toEqual({ kind: "toggle_save_target" });
+
+    // Mouse click on Routes tab switches tab cleanly
+    const routesTabHit = hitMap!.tabHits.find((t) => t.value === "routes")!;
+    const clickRes = state.handleMouse({ type: "click", button: "left", x: routesTabHit.startX, y: routesTabHit.row }, hitMap);
+    expect(clickRes.render).toBe(true);
+    expect(state.tab).toBe("routes");
+
+    // Mouse click on Save target pill emits toggle_save_target
+    const saveClick = state.handleMouse(
+      { type: "click", button: "left", x: hitMap!.saveTargetHit!.startX, y: hitMap!.saveTargetHit!.row },
+      hitMap,
+    );
+    expect(saveClick.action).toEqual({ kind: "toggle_save_target" });
+
+    // Open new route editor and validate empty ID/primary fail cleanly
+    state.handleInput("n");
+    expect(state.routeEditor).not.toBeNull();
+    expect(state.handleInput("\x13")).toBeNull(); // Ctrl+S -> error because ID is empty
+    expect(state.routeEditor?.error).toContain("Route ID");
+
+    // Type ID "review-ha" + assign primary + Ctrl+S emits route_save with economy omitted (HA route)
+    state.handleInput("\r"); // enter text edit for ID
+    for (const ch of "review-ha") state.handleInput(ch);
+    state.handleInput("\r"); // confirm ID
+    state.routeEditor!.draft.primaryModel = "openai/gpt-5.4";
+    const saved = state.handleInput("\x13");
+    expect(saved).toMatchObject({
+      kind: "route_save",
+      route: { id: "review-ha", primary: { model: "openai/gpt-5.4" } },
+    });
+    if (saved?.kind === "route_save") expect(saved.route.economy).toBeUndefined();
+  });
+});
+
+describe("/team extension live host, persistence, CLI subcommands, and lifecycle guards", () => {
+  it("supports /team set, status, clear, completions, live route registration, and pre-aborted / session_tree cleanup", async () => {
+    const teaHome = makeTempDir("tea-team-ext-home-");
+    const repo = makeTempDir("tea-team-ext-repo-");
+    const notifications: Array<{ text: string; level: string }> = [];
+    const registeredVirtuals = new Map<string, { provider: string; id: string }>();
+    const handlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => void>>();
+    const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void>; getArgumentCompletions?: (p: string) => unknown }>();
+
+    const physicalModels = [
+      { provider: "anthropic", id: "claude-opus-4-6", reasoning: true },
+      { provider: "anthropic", id: "claude-sonnet-4-6", reasoning: true },
+      { provider: "openai", id: "gpt-5.4", reasoning: true },
+    ];
+    let currentModel: Record<string, unknown> = physicalModels[0]!;
+    let currentThinking = "high";
+
+    const pi = {
+      events: { emit() {} },
+      on(event: string, fn: (e: unknown, ctx: ExtensionContext) => void) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerCommand(name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void>; getArgumentCompletions?: (p: string) => unknown }) {
+        commands.set(name, def);
+      },
+      registerVirtualModel(def: { provider: string; id: string }) {
+        registeredVirtuals.set(`${def.provider}/${def.id}`, def);
+      },
+      unregisterVirtualModel(provider: string, id: string) {
+        registeredVirtuals.delete(`${provider}/${id}`);
+      },
+      async setModel(m: Record<string, unknown>) { currentModel = m; return true; },
+      setThinkingLevel(l: string) { currentThinking = l; },
+    } as unknown as ExtensionAPI;
+
+    const env = { ...process.env, HOME: teaHome, TEA_HOME: teaHome };
+    registerTeamExtension(pi, env);
+    expect(commands.has("team")).toBe(true);
+    const cmd = commands.get("team")!;
+    expect(cmd.getArgumentCompletions?.("se")).toBeTruthy();
+    expect(cmd.getArgumentCompletions?.("set plan")).toBeTruthy();
+
+    const makeCtx = (extra?: Partial<ExtensionContext>) =>
+      ({
+        cwd: repo,
+        hasUI: true,
+        mode: "tui",
+        get model() { return currentModel; },
+        get thinkingLevel() { return currentThinking; },
+        modelRegistry: {
+          getAll: () => [
+            ...physicalModels,
+            ...[...registeredVirtuals.values()].map((v) => ({ ...v, api: VIRTUAL_MODEL_API, reasoning: false })),
+          ],
+          find: (p: string, id: string) =>
+            [...physicalModels, ...[...registeredVirtuals.values()].map((v) => ({ ...v, api: VIRTUAL_MODEL_API }))]
+              .find((m) => m.provider === p && m.id === id),
+          hasConfiguredAuth: () => true,
+        },
+        sessionManager: { getBranch: () => [], getEntries: () => [] },
+        ui: {
+          notify(text: string, level = "info") { notifications.push({ text, level }); },
+          setStatus() {},
+        },
+        ...extra,
+      }) as unknown as ExtensionContext;
+
+    const ctx = makeCtx();
+    await cmd.handler("set worker anthropic/claude-sonnet-4-6 medium --save=local", ctx);
+    const localJson = JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8")) as { team?: Record<string, unknown> };
+    expect(localJson.team?.worker).toEqual({ model: "anthropic/claude-sonnet-4-6", effort: "medium" });
+
+    // Setting leader syncs settings.json AND live model
+    writeFileSync(join(teaHome, "settings.json"), JSON.stringify({}), "utf8");
+    await cmd.handler("set leader openai/gpt-5.4 high --save=shared", ctx);
+    expect((currentModel as { id: string }).id).toBe("gpt-5.4");
+    const settings = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as Record<string, unknown>;
+    expect(settings.defaultProvider).toBe("openai");
+    expect(settings.defaultModel).toBe("gpt-5.4");
+
+    // Status reflects updated team
+    notifications.length = 0;
+    await cmd.handler("status", ctx);
+    expect(notifications.at(-1)?.text).toContain("openai/gpt-5.4");
+    expect(notifications.at(-1)?.text).toContain("anthropic/claude-sonnet-4-6");
+
+    // Snapshot builds cleanly with route usage
+    const snap = buildTeamPanelSnapshot({ ctx, env, saveTarget: "local" });
+    expect(snap.rows).toHaveLength(7);
+    expect(snap.rows.find((r) => r.role === "worker")?.sourceLabel).toBe("local");
+
+    // Pre-aborted signal MUST NOT mount ui.custom
+    let customMounted = false;
+    const ac = new AbortController();
+    ac.abort();
+    await openTeamPanel({
+      pi,
+      ctx: makeCtx({
+        ui: {
+          notify() {},
+          setStatus() {},
+          async custom() { customMounted = true; return undefined; },
+        } as unknown as ExtensionContext["ui"],
+      }),
+      env,
+      getEpoch: () => 0,
+      setActiveCloser: () => {},
+      clearActiveCloser: () => {},
+      signal: ac.signal,
+    });
+    expect(customMounted).toBe(false);
+
+    // Mounted panel exposes capturesViewportInput=true and closes cleanly on session_tree
+    let capturedViewport = false;
+    let closeResolved = false;
+    const interactiveCtx = makeCtx({
+      ui: {
+        notify() {},
+        setStatus() {},
+        async custom<T>(factory: (tui: { requestRender(): void }, theme: FooterThemeAdapter, kb: unknown, done: (v: T) => void) => { capturesViewportInput?: boolean; render(w: number): string[] }) {
+          return await new Promise<T>((resolve) => {
+            const comp = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => { closeResolved = true; resolve(val); });
+            capturedViewport = comp.capturesViewportInput === true;
+            expect(comp.render(100).length).toBeGreaterThan(8);
+            queueMicrotask(() => {
+              for (const fn of handlers.get("session_tree") ?? []) fn({}, interactiveCtx);
+            });
+          });
+        },
+      } as unknown as ExtensionContext["ui"],
+    });
+    await cmd.handler("", interactiveCtx);
+    expect(capturedViewport).toBe(true);
+    expect(closeResolved).toBe(true);
+
+    // Clear worker override
+    await cmd.handler("clear worker --save=local", ctx);
+    const localAfterClear = JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8")) as { team?: Record<string, unknown> };
+    expect(localAfterClear.team?.worker).toBeNull();
+  });
+
+  it("clamps body height adaptively on short terminals (12-14 rows), keeps cursor visible with accurate hitMap, and sanitizes route fallbacks", () => {
+    const base = makeSampleSnapshot();
+    const manyRoutes = Array.from({ length: 12 }, (_, idx) => ({
+      route: {
+        id: `route-${idx + 1}`,
+        name: `Route ${idx + 1}`,
+        primary: { model: "anthropic/claude-opus-4-6", effort: "high" as const },
+        fallback: [`openai/gpt-5.4\x1b[31m-evil-${idx + 1}\x07`],
+        primarySkills: [],
+        primaryPatterns: [],
+      },
+      usedByRoles: idx === 0 ? ["Leader"] : [],
+    }));
+    const state = new TeamPanelState({ ...base, routes: manyRoutes });
+
+    // Team tab on a 14-row terminal must fit within terminalRows and show overflow indicator
+    const hitMapRef: { current: TeamPanelHitMap | null } = { current: null };
+    const teamShort = renderTeamPanel(state, 90, ANSI_THEME, { terminalRows: 14, onHitMap: (m) => { hitMapRef.current = m; } });
+    expect(teamShort.length).toBeLessThanOrEqual(14);
+    expect(teamShort.join("\n")).toContain("more below");
+    expect(teamShort.join("\n")).toContain("›");
+
+    // Navigate down to last role ("Fast") and verify cursor stays visible and hitMap matches visible row
+    for (let i = 0; i < 6; i += 1) state.handleInput("j");
+    const teamBottom = renderTeamPanel(state, 90, ANSI_THEME, { terminalRows: 14, onHitMap: (m) => { hitMapRef.current = m; } });
+    expect(teamBottom.length).toBeLessThanOrEqual(14);
+    expect(teamBottom.join("\n")).toContain("Fast");
+    expect(teamBottom.join("\n")).toContain("more above");
+    const mappedValues = [...(hitMapRef.current?.rowMap.values() ?? [])];
+    expect(mappedValues).toContain(6);
+
+    // Routes tab with 12 routes on a 12-row terminal clamps height and strips raw ANSI/BEL from fallback strings
+    state.handleInput("\t");
+    const routesShort = renderTeamPanel(state, 100, ANSI_THEME, { terminalRows: 12 });
+    expect(routesShort.length).toBeLessThanOrEqual(12);
+    const routesJoined = routesShort.join("\n");
+    expect(routesJoined).toContain("more below");
+    expect(routesJoined).not.toContain("\x07");
+    expect(routesJoined).not.toContain("\x1b[31m-evil-1");
+
+    // Route Editor subview on a 12-row terminal also clamps height cleanly
+    state.openRouteEditor(manyRoutes[0]!.route, ["Leader"]);
+    const editorShort = renderTeamPanel(state, 100, ANSI_THEME, { terminalRows: 12 });
+    expect(editorShort.length).toBeLessThanOrEqual(12);
+    expect(editorShort.join("\n")).toContain("›");
+  });
+});

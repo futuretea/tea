@@ -4,6 +4,8 @@ import { type DiscoveredAgentCard, type ResolvedAgentCards, formatModelRef, reso
 import { resolveSharedConfigPath } from "../../core/config/paths/tea-paths.js";
 import { type SubagentEffort, type TeaEffectiveConfig, VALID_SUBAGENT_EFFORTS } from "../../core/config-schema.js";
 import { isVirtualModelLike } from "../../core/config/routing/config.js";
+import { resolveInheritedTeamSlot } from "../../core/config/routing/team-resolver.js";
+import { inferTeamSubagentRole } from "../../core/config/routing/team-roles.js";
 import {
   type SubagentConfigTarget,
   type SubagentConfigUpdate,
@@ -61,8 +63,7 @@ interface UiWithSelect {
 
 function parseSaveFlag(token: string): SubagentConfigTarget | null {
   if (token === "--save" || token === "--save=shared" || token === "--save=global") return "shared";
-  if (token === "--save=local" || token === "--save-local") return "local";
-  return null;
+  return token === "--save=local" || token === "--save-local" ? "local" : null;
 }
 
 function extractCommandFlags(
@@ -72,20 +73,11 @@ function extractCommandFlags(
   let saveTarget: SubagentConfigTarget | undefined;
   let all = false;
   const positional: string[] = [];
-
   for (const token of tokens) {
-    if (token === "--all") {
-      all = true;
-      continue;
-    }
+    if (token === "--all") { all = true; continue; }
     const parsedSave = parseSaveFlag(token);
-    if (parsedSave) {
-      saveTarget = parsedSave;
-      continue;
-    }
-    if (token.startsWith("--")) {
-      return { ok: false, error: `Unknown flag "${token}". ${usage}` };
-    }
+    if (parsedSave) { saveTarget = parsedSave; continue; }
+    if (token.startsWith("--")) return { ok: false, error: `Unknown flag "${token}". ${usage}` };
     positional.push(token);
   }
   return { ok: true, positional, all, saveTarget };
@@ -149,7 +141,7 @@ function validateRoleForAction(
 
 function describeInheritedParentValue(
   kind: OverrideKind,
-  card: Pick<DiscoveredAgentCard, "name" | "model" | "capability"> | undefined,
+  card: Pick<DiscoveredAgentCard, "name" | "model" | "capability" | "teamRole"> | undefined,
   runtime: SubagentRuntimeSnapshot,
   overrides: SubagentSessionOverrides,
   ctx: ExtensionContext,
@@ -160,7 +152,7 @@ function describeInheritedParentValue(
   }
   const resolved = resolveEffectiveSubagentModel({
     card,
-    configDefaultModel: runtime.effective.subagents.defaultModel,
+    team: runtime.effective.team,
     overrides,
     ctx,
     capability: card?.capability ?? runtime.effective.subagents.defaultCapability,
@@ -179,18 +171,24 @@ function describeEffectiveValue(
   overrides: SubagentSessionOverrides,
   ctx: ExtensionContext,
 ): string {
-  const cfgDefault = kind === "model" ? runtime.effective.subagents.defaultModel : runtime.effective.subagents.defaultEffort;
   const sessionDefault = kind === "model" ? overrides.defaultModel : overrides.defaultEffort;
   const card = role ? runtime.mounted.byName.get(role) : undefined;
+  const inferredTeamRole = card
+    ? inferTeamSubagentRole({ cardRole: card.teamRole, cardName: card.name, capability: card.capability })
+    : undefined;
+  const teamSlot = inferredTeamRole
+    ? resolveInheritedTeamSlot({ team: runtime.effective.team, role: inferredTeamRole })
+    : undefined;
 
   if (role) {
     const roleSession = Object.hasOwn(overrides.profiles, role) ? overrides.profiles[role]?.[kind] : undefined;
     if (roleSession) return `${roleSession} (session @${role} override)`;
     const roleConfig = kind === "model" ? card?.model : card?.effort;
     if (roleConfig) return `${roleConfig} (profile config)`;
+    const teamVal = kind === "model" ? teamSlot?.slot?.model : teamSlot?.slot?.effort;
+    if (teamVal) return `${teamVal} (team.${teamSlot?.inheritedFrom ?? inferredTeamRole})`;
   }
   if (sessionDefault) return `${sessionDefault} (${role ? "session default" : "session override"})`;
-  if (cfgDefault) return `${cfgDefault} (config default)`;
   return describeInheritedParentValue(kind, card, runtime, overrides, ctx);
 }
 
@@ -214,26 +212,23 @@ function formatStatusReport(
 
 function buildConfigUpdate(
   kind: OverrideKind,
-  scope: "default" | "role" | "all",
+  scope: "role" | "all",
   role: string | undefined,
   value: string | null,
 ): SubagentConfigUpdate {
   if (scope === "all") return { kind, scope: "all", value: null };
-  if (kind === "model") {
-    return scope === "role" ? { kind: "model", scope: "role", role: role!, value } : { kind: "model", scope: "default", value };
-  }
-  const effort = value as SubagentEffort | null;
-  return scope === "role" ? { kind: "effort", scope: "role", role: role!, value: effort } : { kind: "effort", scope: "default", value: effort };
+  if (kind === "model") return { kind: "model", scope: "role", role: role!, value };
+  return { kind: "effort", scope: "role", role: role!, value: value as SubagentEffort | null };
 }
 
 function setDefaultField(next: SubagentSessionOverrides, kind: OverrideKind, value: string | null): void {
   if (kind === "model") {
-    if (value) next.defaultModel = value;
-    else delete next.defaultModel;
-    return;
+    if (value) next.defaultModel = value; else delete next.defaultModel;
+  } else if (value) {
+    next.defaultEffort = value as SubagentEffort;
+  } else {
+    delete next.defaultEffort;
   }
-  if (value) next.defaultEffort = value as SubagentEffort;
-  else delete next.defaultEffort;
 }
 
 function setRoleField(next: SubagentSessionOverrides, role: string, kind: OverrideKind, value: string | null): void {
@@ -246,8 +241,7 @@ function setRoleField(next: SubagentSessionOverrides, role: string, kind: Overri
     return;
   }
   const entry = existing ?? {};
-  if (kind === "model") entry.model = value;
-  else entry.effort = value as SubagentEffort;
+  if (kind === "model") entry.model = value; else entry.effort = value as SubagentEffort;
   next.profiles[role] = entry;
 }
 
@@ -258,18 +252,10 @@ function updateSessionOverridesInPlace(
   role: string | undefined,
   value: string | null,
 ): void {
-  if (scope === "default") {
-    setDefaultField(next, kind, value);
-    return;
-  }
-  if (scope === "role") {
-    setRoleField(next, role!, kind, value);
-    return;
-  }
+  if (scope === "default") { setDefaultField(next, kind, value); return; }
+  if (scope === "role") { setRoleField(next, role!, kind, value); return; }
   setDefaultField(next, kind, null);
-  for (const key of Object.keys(next.profiles)) {
-    setRoleField(next, key, kind, null);
-  }
+  for (const key of Object.keys(next.profiles)) setRoleField(next, key, kind, null);
 }
 
 function readConfiguredValue(
@@ -278,9 +264,7 @@ function readConfiguredValue(
   role: string | undefined,
   reloaded: SubagentRuntimeSnapshot,
 ): string | undefined {
-  if (scope === "default") {
-    return kind === "model" ? reloaded.effective.subagents.defaultModel : reloaded.effective.subagents.defaultEffort;
-  }
+  if (scope === "default") return undefined;
   const profile = Object.hasOwn(reloaded.effective.subagents.profiles, role!)
     ? reloaded.effective.subagents.profiles[role!]
     : undefined;
@@ -325,6 +309,10 @@ async function applyOverrideChange(args: {
   const label = scope === "all" ? "all subagent" : scope === "role" ? `@${role}` : "default subagent";
 
   if (saveTarget) {
+    if (scope === "default") {
+      cmd.ctx.ui.notify("Persistent default subagent models are now configured via /team (team.leader / team.worker / team.reviewer). Pass @<role> to save a per-card override.", "warning");
+      return;
+    }
     const saved = await persistSubagentConfigUpdate(runtime.teaHome, buildConfigUpdate(kind, scope, role, value), cmd.env, saveTarget);
     if (!saved.ok) {
       cmd.ctx.ui.notify(saved.error, "warning");
@@ -372,6 +360,10 @@ async function applyInteractiveModelAndEffort(args: {
   const label = role ? `@${role}` : "default subagent";
   const next = cloneSessionOverrides(overrides);
   if (saveTarget) {
+    if (!role) {
+      cmd.ctx.ui.notify("Persistent team role models are configured via /team. Pass @<role> to save a per-card override.", "warning");
+      return;
+    }
     const saved = await persistSubagentModelAndEffort({
       teaHome: runtime.teaHome,
       env: cmd.env,
@@ -408,6 +400,20 @@ function isOverrideAborted(cmd: SubagentOverrideCommandContext, signal: AbortSig
   return Boolean(cmd.isStale?.() || signal?.aborted);
 }
 
+async function resolveModelPickerSaveChoice(args: {
+  cmd: SubagentOverrideCommandContext;
+  role?: string;
+  presetSaveTarget?: SubagentConfigTarget;
+  skipSavePrompt?: boolean;
+  signal?: AbortSignal;
+}): Promise<{ cancelled: true } | { cancelled: false; saveTarget?: SubagentConfigTarget }> {
+  const { cmd, role, presetSaveTarget, skipSavePrompt, signal } = args;
+  if (!role || skipSavePrompt) {
+    return { cancelled: false, saveTarget: role ? presetSaveTarget : undefined };
+  }
+  return await choosePersistenceTarget(cmd.ctx, cmd.env, presetSaveTarget, signal);
+}
+
 async function runInteractiveModelPicker(args: {
   cmd: SubagentOverrideCommandContext;
   role?: string;
@@ -418,21 +424,20 @@ async function runInteractiveModelPicker(args: {
   clearLabel: string;
 }): Promise<void> {
   const { cmd, role, presetSaveTarget, runtime, overrides, title, clearLabel } = args;
-  const currentDesc = describeEffectiveValue("model", role, runtime, overrides, cmd.ctx);
-  const currentHead = currentDesc.split(" ")[0] ?? "";
-  const currentModelRef = currentHead.includes("/") ? currentHead : undefined;
-  const currentEffortDesc = describeEffectiveValue("effort", role, runtime, overrides, cmd.ctx);
-  const currentEffort = currentEffortDesc.split(" ")[0] ?? undefined;
+  const currentHead = describeEffectiveValue("model", role, runtime, overrides, cmd.ctx).split(" ")[0] ?? "";
+  const currentEffort = describeEffectiveValue("effort", role, runtime, overrides, cmd.ctx).split(" ")[0];
   const signal = cmd.signal ?? cmd.ctx.signal;
   const picked = await pickSubagentModelWithEffortCascade({
     ctx: cmd.ctx, title, targetLabel: role ? `@${role}` : "default subagents",
-    customGroups: runtime.effective.models.groups, currentModelRef, currentEffort, clearLabel, signal, env: cmd.env,
+    customGroups: runtime.effective.models.groups,
+    currentModelRef: currentHead.includes("/") ? currentHead : undefined,
+    currentEffort, clearLabel, allowTeaVirtualRoutes: true, signal, env: cmd.env,
   });
   if (isOverrideAborted(cmd, signal) || picked.kind === "cancel") return;
   if (picked.kind === "no_models") { cmd.ctx.ui.notify("No authenticated models available in model registry.", "warning"); return; }
-  const targetChoice = picked.kind === "select" && picked.skipSavePrompt
-    ? { cancelled: false as const, saveTarget: presetSaveTarget }
-    : await choosePersistenceTarget(cmd.ctx, cmd.env, presetSaveTarget, signal);
+  const targetChoice = await resolveModelPickerSaveChoice({
+    cmd, role, presetSaveTarget, skipSavePrompt: picked.kind === "select" && picked.skipSavePrompt, signal,
+  });
   if (targetChoice.cancelled || isOverrideAborted(cmd, signal)) return;
   await applyInteractiveModelAndEffort({
     cmd, role, modelValue: picked.kind === "clear" ? null : picked.modelRef,
@@ -447,7 +452,7 @@ interface InteractiveEffortArgs {
 }
 
 function hasConfiguredEffortOverride(role: string | undefined, runtime: SubagentRuntimeSnapshot, overrides: SubagentSessionOverrides): boolean {
-  if (!role) return Boolean(overrides.defaultEffort ?? runtime.effective.subagents.defaultEffort);
+  if (!role) return Boolean(overrides.defaultEffort);
   const roleSession = Object.hasOwn(overrides.profiles, role) ? overrides.profiles[role]?.effort : undefined;
   const roleCfg = Object.hasOwn(runtime.effective.subagents.profiles, role) ? runtime.effective.subagents.profiles[role]?.effort : undefined;
   return Boolean(roleSession ?? runtime.mounted.byName.get(role)?.effort ?? roleCfg);
@@ -499,9 +504,10 @@ function validateAndCanonicalizeValue(
   kind: OverrideKind,
   rawValue: string,
   ctx: ExtensionContext,
+  runtime: SubagentRuntimeSnapshot,
 ): { ok: true; value: string } | { ok: false; error: string } {
   if (kind === "model") {
-    const resolved = resolveSubagentModel(rawValue, ctx.modelRegistry);
+    const resolved = resolveSubagentModel(rawValue, ctx.modelRegistry, runtime.effective.routing?.routes);
     return resolved.ok ? { ok: true, value: `${resolved.model.provider}/${resolved.model.id}` } : { ok: false, error: resolved.error };
   }
   const effort = normalizeEffortInput(rawValue);
@@ -513,25 +519,15 @@ function validateAndCanonicalizeValue(
 
 async function handleOverrideCommand(cmd: SubagentOverrideCommandContext, kind: OverrideKind): Promise<void> {
   const parsed = parseOverrideCommandArgs(cmd.rawArgs, kind);
-  if (!parsed.ok) {
-    cmd.ctx.ui.notify(parsed.error, "warning");
-    return;
-  }
+  if (!parsed.ok) { cmd.ctx.ui.notify(parsed.error, "warning"); return; }
 
   const runtime = cmd.loadRuntime();
   const overrides = readSessionSubagentOverrides(cmd.ctx);
   if (parsed.role) {
     const roleErr = validateRoleForAction(parsed.role, parsed.action === "clear", runtime, overrides);
-    if (roleErr) {
-      cmd.ctx.ui.notify(roleErr, "warning");
-      return;
-    }
+    if (roleErr) { cmd.ctx.ui.notify(roleErr, "warning"); return; }
   }
-
-  if (parsed.action === "status") {
-    cmd.ctx.ui.notify(formatStatusReport(kind, parsed.role, runtime, overrides, cmd.ctx), "info");
-    return;
-  }
+  if (parsed.action === "status") { cmd.ctx.ui.notify(formatStatusReport(kind, parsed.role, runtime, overrides, cmd.ctx), "info"); return; }
   if (parsed.action === "interactive") {
     await runInteractivePicker({ cmd, kind, role: parsed.role, presetSaveTarget: parsed.saveTarget, runtime, overrides });
     return;
@@ -541,21 +537,11 @@ async function handleOverrideCommand(cmd: SubagentOverrideCommandContext, kind: 
     await applyOverrideChange({ cmd, kind, scope, role: parsed.role, value: null, saveTarget: parsed.saveTarget, runtime, overrides });
     return;
   }
-
-  const validated = validateAndCanonicalizeValue(kind, parsed.value, cmd.ctx);
-  if (!validated.ok) {
-    cmd.ctx.ui.notify(validated.error, "warning");
-    return;
-  }
+  const validated = validateAndCanonicalizeValue(kind, parsed.value, cmd.ctx, runtime);
+  if (!validated.ok) { cmd.ctx.ui.notify(validated.error, "warning"); return; }
   await applyOverrideChange({
-    cmd,
-    kind,
-    scope: parsed.role ? "role" : "default",
-    role: parsed.role,
-    value: validated.value,
-    saveTarget: parsed.saveTarget,
-    runtime,
-    overrides,
+    cmd, kind, scope: parsed.role ? "role" : "default", role: parsed.role,
+    value: validated.value, saveTarget: parsed.saveTarget, runtime, overrides,
   });
 }
 

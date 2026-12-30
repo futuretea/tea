@@ -23,12 +23,14 @@ export interface AdvisorCardDetails {
 
 export interface AdvisorStatusSnapshot {
   readonly enabled: boolean;
+  readonly active?: boolean;
+  readonly standbyReason?: "same-as-current" | "disabled" | "unset" | "unresolved";
   readonly modelRef?: string;
   readonly effort?: SubagentEffort;
-  readonly summaryModelRef?: string;
+  readonly teamFastModelRef?: string;
   readonly maxContextChars: number;
   readonly maxCallsPerTurn: number;
-  readonly source: "session-override" | "config";
+  readonly source: "session-override" | "team" | "inherited-leader";
   readonly sessionCalls: number;
   readonly manualCalls: number;
   readonly totalInputTokens: number;
@@ -192,11 +194,20 @@ export function renderAdvisorResultLines(
 }
 
 export function formatAdvisorStatusText(snapshot: AdvisorStatusSnapshot): string {
+  const statusLabel = !snapshot.enabled
+    ? "disabled"
+    : snapshot.standbyReason === "same-as-current"
+      ? "standby (current model matches advisor)"
+      : snapshot.standbyReason === "unresolved"
+        ? "unavailable (unresolved model/auth)"
+        : snapshot.standbyReason === "unset"
+          ? "standby (no model)"
+          : "active";
   const lines = [
-    `Advisor: ${snapshot.enabled ? "enabled" : "disabled"} (${snapshot.source})`,
+    `Advisor: ${statusLabel} (${snapshot.source})`,
     `  model: ${snapshot.modelRef ? sanitizeTerminalInlineText(snapshot.modelRef) : "(not configured)"}`,
     `  effort: ${snapshot.effort ?? "(model default)"}`,
-    `  summaryModel: ${snapshot.summaryModelRef ? sanitizeTerminalInlineText(snapshot.summaryModelRef) : "(auto: route economy / session model)"}`,
+    `  summaryModel: ${snapshot.teamFastModelRef ? `${sanitizeTerminalInlineText(snapshot.teamFastModelRef)} (team.fast)` : "(auto: route economy / session model)"}`,
     `  budget: maxContextChars=${snapshot.maxContextChars}, maxCallsPerTurn=${snapshot.maxCallsPerTurn}`,
     `  session usage: ${snapshot.sessionCalls} auto + ${snapshot.manualCalls} manual calls` +
       (snapshot.totalInputTokens > 0 || snapshot.totalOutputTokens > 0

@@ -2,7 +2,7 @@ import {
   type AdvisorConfig,
   type RouteDefinitionConfig,
   type SubagentEffort,
-  VALID_SUBAGENT_EFFORTS,
+  type TeamConfig,
 } from "../../config-schema.js";
 import { updateJsonObjectFileLocked } from "../../fs-atomic.js";
 import {
@@ -12,6 +12,7 @@ import {
   resolvePhysicalRouteModel,
   unwrapVirtualRouteTarget,
 } from "../routing/config.js";
+import { type ResolvedTeamTarget, resolveTeamTargetModel } from "../routing/team-resolver.js";
 
 export type { AdvisorConfig };
 
@@ -28,15 +29,10 @@ export const DEFAULT_ADVISOR_MAX_OUTPUT_TOKENS = 1_600;
 export const DEFAULT_SUMMARY_TIMEOUT_MS = 15_000;
 export const DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS = 900;
 
-const VALID_EFFORT_SET = new Set<SubagentEffort>(VALID_SUBAGENT_EFFORTS);
-
 export type AdvisorConfigTarget = "shared" | "local";
 
 export interface AdvisorConfigUpdate {
   readonly enabled?: boolean;
-  readonly model?: string | null;
-  readonly effort?: SubagentEffort | null;
-  readonly summaryModel?: string | null;
   readonly maxContextChars?: number;
   readonly maxCallsPerTurn?: number;
 }
@@ -54,18 +50,13 @@ export interface PersistAdvisorConfigError {
   readonly error: string;
 }
 
-export interface AdvisorDoctorTarget {
-  readonly role: "model" | "summaryModel";
-  readonly model: string;
-}
-
 export interface AdvisorModelDescriptor extends RoutingModelDescriptor {
   readonly contextWindow?: number;
   readonly maxTokens?: number;
 }
 
 export type AdvisorSummaryModelResolution<TModel extends AdvisorModelDescriptor> =
-  | { readonly ok: true; readonly model: TModel; readonly source: "configured" | "route-economy" | "session" }
+  | { readonly ok: true; readonly model: TModel; readonly source: "team-fast" | "route-economy" | "session" }
   | { readonly ok: false; readonly configured: boolean; readonly error: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -74,30 +65,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function createDefaultAdvisorConfig(): AdvisorConfig {
   return {
-    enabled: false,
+    enabled: true,
     maxContextChars: DEFAULT_ADVISOR_MAX_CONTEXT_CHARS,
     maxCallsPerTurn: DEFAULT_ADVISOR_MAX_CALLS_PER_TURN,
   };
-}
-
-function mergeNullableStringField(
-  raw: unknown,
-  fieldPath: string,
-  layer: "shared" | "local",
-  errors: string[],
-  apply: (value: string | undefined) => void,
-): void {
-  if (raw === undefined) return;
-  if (raw === null) {
-    apply(undefined);
-    return;
-  }
-  if (typeof raw !== "string") {
-    errors.push(`Invalid ${fieldPath} in ${layer} layer: expected a string or null.`);
-    return;
-  }
-  const trimmed = raw.trim();
-  apply(trimmed || undefined);
 }
 
 function mergeClampedIntegerField(args: {
@@ -148,26 +119,6 @@ export function mergeAdvisorConfig(
     }
   }
 
-  mergeNullableStringField(raw.model, "advisor.model", layer, errors, (v) => {
-    if (v === undefined) delete target.model;
-    else target.model = v;
-  });
-
-  mergeNullableStringField(raw.summaryModel, "advisor.summaryModel", layer, errors, (v) => {
-    if (v === undefined) delete target.summaryModel;
-    else target.summaryModel = v;
-  });
-
-  if (raw.effort !== undefined) {
-    if (raw.effort === null) {
-      delete target.effort;
-    } else if (typeof raw.effort === "string" && VALID_EFFORT_SET.has(raw.effort as SubagentEffort)) {
-      target.effort = raw.effort as SubagentEffort;
-    } else {
-      errors.push(`Invalid advisor.effort "${String(raw.effort)}" in ${layer} layer.`);
-    }
-  }
-
   mergeClampedIntegerField({
     raw: raw.maxContextChars,
     fieldPath: "advisor.maxContextChars",
@@ -203,17 +154,43 @@ export function resolveAdvisorModel<TModel extends AdvisorModelDescriptor>(
   return resolvePhysicalRouteModel(modelRef, registry, label);
 }
 
+export function resolveAdvisorTarget<TModel extends AdvisorModelDescriptor>(args: {
+  readonly modelRef: string;
+  readonly effort?: SubagentEffort;
+  readonly routes?: readonly RouteDefinitionConfig[];
+  readonly registry: RoutingModelRegistryLike<TModel> | undefined;
+  readonly label?: string;
+}): ResolvedTeamTarget<TModel> {
+  return resolveTeamTargetModel({
+    modelRef: args.modelRef,
+    effort: args.effort,
+    role: "advisor",
+    routes: args.routes ?? [],
+    registry: args.registry,
+    allowVirtualTeaRoute: true,
+    label: args.label ?? "Advisor",
+  });
+}
+
 export function resolveAdvisorSummaryModel<TModel extends AdvisorModelDescriptor>(args: {
-  readonly configuredSummaryModel?: string;
+  readonly teamFastModelRef?: string;
   readonly sessionModel?: TModel;
   readonly routes?: readonly RouteDefinitionConfig[];
   readonly registry: RoutingModelRegistryLike<TModel> | undefined;
 }): AdvisorSummaryModelResolution<TModel> {
-  const configuredRef = args.configuredSummaryModel?.trim();
-  if (configuredRef) {
-    const resolved = resolveAdvisorModel(configuredRef, args.registry, "Advisor summaryModel");
+  const fastRef = args.teamFastModelRef?.trim();
+  if (fastRef) {
+    const resolved = resolveTeamTargetModel({
+      modelRef: fastRef,
+      role: "fast",
+      routes: args.routes ?? [],
+      registry: args.registry,
+      allowVirtualTeaRoute: true,
+      label: "Team fast (advisor summary)",
+    });
     if (!resolved.ok) return { ok: false, configured: true, error: resolved.error };
-    return { ok: true, model: resolved.model, source: "configured" };
+    const model = resolved.kind === "route" ? (resolved.economyModel ?? resolved.primaryModel) : resolved.model;
+    return { ok: true, model, source: "team-fast" };
   }
 
   if (!args.sessionModel) {
@@ -241,51 +218,16 @@ export function resolveAdvisorSummaryModel<TModel extends AdvisorModelDescriptor
   return { ok: true, model: args.sessionModel, source: "session" };
 }
 
-export function collectAdvisorDoctorTargets(advisor: AdvisorConfig): AdvisorDoctorTarget[] {
-  const targets: AdvisorDoctorTarget[] = [];
-  if (advisor.enabled) {
-    targets.push({ role: "model", model: advisor.model?.trim() ?? "" });
-  } else if (advisor.model?.trim()) {
-    targets.push({ role: "model", model: advisor.model.trim() });
-  }
-  if (advisor.summaryModel?.trim()) {
-    targets.push({ role: "summaryModel", model: advisor.summaryModel.trim() });
-  }
-  return targets;
-}
-
-function applyNullableFieldPatch(
-  existing: Record<string, unknown>,
-  key: string,
-  value: string | null | undefined,
-  target: AdvisorConfigTarget,
-): void {
-  if (value === undefined) return;
-  if (value === null) {
-    if (target === "local") existing[key] = null;
-    else delete existing[key];
-    return;
-  }
-  const trimmed = value.trim();
-  if (trimmed) {
-    existing[key] = trimmed;
-  } else if (target === "local") {
-    existing[key] = null;
-  } else {
-    delete existing[key];
-  }
+export function hasConfiguredAdvisorOrFastTeamModel(team: TeamConfig): boolean {
+  return Boolean(team.advisor?.model || team.fast?.model);
 }
 
 function applyAdvisorPatch(
   root: Record<string, unknown>,
-  target: AdvisorConfigTarget,
   update: AdvisorConfigUpdate,
 ): void {
   const existing = isRecord(root.advisor) ? { ...root.advisor } : {};
   if (typeof update.enabled === "boolean") existing.enabled = update.enabled;
-  applyNullableFieldPatch(existing, "model", update.model, target);
-  applyNullableFieldPatch(existing, "effort", update.effort, target);
-  applyNullableFieldPatch(existing, "summaryModel", update.summaryModel, target);
   if (typeof update.maxContextChars === "number" && Number.isFinite(update.maxContextChars)) {
     existing.maxContextChars = Math.max(
       MIN_ADVISOR_MAX_CONTEXT_CHARS,
@@ -315,7 +257,7 @@ export async function persistAdvisorConfig(
     filePath: configPath,
     mutate: (current) => {
       const next: Record<string, unknown> = { ...current };
-      applyAdvisorPatch(next, target, update);
+      applyAdvisorPatch(next, update);
       return { next, result: undefined };
     },
   });

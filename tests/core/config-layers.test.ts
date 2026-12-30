@@ -537,8 +537,9 @@ describe("config-layers", () => {
       join(teaHome, "tea.config.json"),
       JSON.stringify({
         subagents: {
-          defaultModel: "prov/shared-default",
-          defaultEffort: "medium",
+          profiles: {
+            review: { capability: "readonly-shell", model: "prov/shared-review", effort: "medium" },
+          },
         },
       }),
       "utf8",
@@ -547,7 +548,9 @@ describe("config-layers", () => {
       join(teaHome, "tea.local.json"),
       JSON.stringify({
         subagents: {
-          defaultEffort: "high",
+          profiles: {
+            review: { effort: "high" },
+          },
         },
       }),
       "utf8",
@@ -557,16 +560,17 @@ describe("config-layers", () => {
       join(repo, ".tea", "config.json"),
       JSON.stringify({
         subagents: {
-          defaultModel: "evil/model",
-          defaultEffort: "off",
+          profiles: {
+            review: { model: "evil/model", effort: "off" },
+          },
         },
       }),
       "utf8",
     );
 
     const { effective, warnings } = resolveEffectiveConfig(teaHome, repo, {});
-    expect(effective.subagents.defaultModel).toBe("prov/shared-default");
-    expect(effective.subagents.defaultEffort).toBe("high");
+    expect(effective.subagents.profiles.review?.model).toBe("prov/shared-review");
+    expect(effective.subagents.profiles.review?.effort).toBe("high");
     expect(warnings.some((w) => w.includes("Security strip") && w.includes('"subagents"'))).toBe(true);
   });
 
@@ -610,7 +614,7 @@ describe("config-layers", () => {
 
     const r3 = await persistSubagentConfigUpdate(
       teaHome,
-      { kind: "model", scope: "default", value: "prov/local-default" },
+      { kind: "model", scope: "role", role: "worker", value: "prov/local-worker" },
       env,
       "local",
     );
@@ -624,21 +628,21 @@ describe("config-layers", () => {
     });
 
     const localJson = JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8")) as Record<string, unknown>;
-    expect(localJson.subagents).toEqual({ defaultModel: "prov/local-default" });
+    expect(localJson.subagents).toEqual({ profiles: { worker: { model: "prov/local-worker" } } });
 
     // Refuses to overwrite malformed JSON
     const brokenHome = makeTempDir("tea-sub-persist-broken-");
     writeFileSync(join(brokenHome, "tea.config.json"), "{ invalid json", "utf8");
     const brokenRes = await persistSubagentConfigUpdate(
       brokenHome,
-      { kind: "model", scope: "default", value: "prov/safe" },
+      { kind: "model", scope: "role", role: "review", value: "prov/safe" },
       {},
       "shared",
     );
     expect(brokenRes.ok).toBe(false);
     expect(readFileSync(join(brokenHome, "tea.config.json"), "utf8")).toBe("{ invalid json");
 
-    // scope: "all" clears defaultModel + all profile models while keeping capabilities and effort intact
+    // scope: "all" clears all profile models while keeping capabilities and effort intact
     const clearAllRes = await persistSubagentConfigUpdate(
       teaHome,
       { kind: "model", scope: "all", value: null },
@@ -647,9 +651,8 @@ describe("config-layers", () => {
     );
     expect(clearAllRes.ok).toBe(true);
     const afterClearAll = JSON.parse(readFileSync(customShared, "utf8")) as {
-      subagents?: { defaultModel?: string; profiles?: Record<string, Record<string, unknown>> };
+      subagents?: { profiles?: Record<string, Record<string, unknown>> };
     };
-    expect(afterClearAll.subagents?.defaultModel).toBeUndefined();
     expect(afterClearAll.subagents?.profiles?.review).toEqual({ capability: "readonly-shell" });
     expect(afterClearAll.subagents?.profiles?.verify).toEqual({ capability: "shell", effort: "high" });
   });
@@ -664,7 +667,7 @@ describe("config-layers", () => {
 
     const saved = await persistSubagentConfigUpdate(
       teaHome,
-      { kind: "model", scope: "default", value: "prov/dotfile-model" },
+      { kind: "model", scope: "role", role: "review", value: "prov/dotfile-model" },
       {},
       "shared",
     );
@@ -672,7 +675,7 @@ describe("config-layers", () => {
     expect(lstatSync(symlinkPath).isSymbolicLink()).toBe(true);
     expect(JSON.parse(readFileSync(targetFile, "utf8"))).toEqual({
       guardrails: { secretDrop: true },
-      subagents: { defaultModel: "prov/dotfile-model" },
+      subagents: { profiles: { review: { model: "prov/dotfile-model" } } },
     });
 
     // Clearing a non-existent local file is a no-op and does not create an empty tea.local.json
@@ -702,7 +705,7 @@ describe("config-layers", () => {
     expect(badTraversal.ok).toBe(false);
     const badBlank = await persistSubagentConfigUpdate(
       teaHome,
-      { kind: "model", scope: "default", value: "   " },
+      { kind: "model", scope: "role", role: "review", value: "   " },
       {},
       "shared",
     );
@@ -713,7 +716,7 @@ describe("config-layers", () => {
     symlinkSync(join(danglingHome, "missing.json"), join(danglingHome, "tea.config.json"));
     const danglingRes = await persistSubagentConfigUpdate(
       danglingHome,
-      { kind: "model", scope: "default", value: "prov/a" },
+      { kind: "model", scope: "role", role: "review", value: "prov/a" },
       {},
       "shared",
     );
@@ -725,7 +728,7 @@ describe("config-layers", () => {
     mkdirSync(join(dirHome, "tea.config.json"));
     const dirRes = await persistSubagentConfigUpdate(
       dirHome,
-      { kind: "model", scope: "default", value: "prov/a" },
+      { kind: "model", scope: "role", role: "review", value: "prov/a" },
       {},
       "shared",
     );
@@ -738,7 +741,7 @@ describe("config-layers", () => {
     try {
       const roRes = await persistSubagentConfigUpdate(
         roHome,
-        { kind: "model", scope: "default", value: "prov/a" },
+        { kind: "model", scope: "role", role: "review", value: "prov/a" },
         {},
         "local",
       );

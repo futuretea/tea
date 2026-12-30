@@ -1,6 +1,6 @@
 ---
 name: tea-config
-description: Inspect, diagnose, and safely modify @futuretea/tea configuration across its 4 layers (tea.config.json, tea.local.json, .tea/config.json, settings.json), mounts, display, guardrails, gates, subagents, routing, advisor, web, compactionCache, bundled packs, prompt suggestions, and project trust. Use when the user asks to configure, toggle, tune, or troubleshoot Tea settings.
+description: Inspect, diagnose, and safely modify @futuretea/tea configuration across its 4 layers (tea.config.json, tea.local.json, .tea/config.json, settings.json), mounts, display, guardrails, gates, team, subagents, routing, advisor, web, voice, compactionCache, bundled packs, prompt suggestions, and project trust. Use when the user asks to configure, toggle, tune, or troubleshoot Tea settings.
 ---
 
 # Tea Configuration Assistant
@@ -11,9 +11,9 @@ For exact key names, valid enums, `piSettings` allowlist, and copy-paste JSON sn
 
 ## Core Rules
 
-1. **Prefer built-in commands before hand-editing JSON**: If a dedicated Tea command exists (`/model` / `Ctrl+L`, `/effort`, `/route`, `/advisor`, `/web`, `/agents`, `/agents model --save`, `/agents effort --save`, `/autoupdate on|off`, `/suggestions on|manual|off|model`, `/readonly`, `/footer`, `/tools default <compact|expanded>`, `/tools default thinking <collapsed|expanded>`, `/tools default narration <auto|openai|off>`, `/effects on|off|subtle|power|status`, `tea trust approve|revoke`, `tea init`), use or recommend it first—those paths validate inputs and (when persisting) write atomically with file locks.
+1. **Prefer built-in commands before hand-editing JSON**: If a dedicated Tea command exists (`/team`, `/model` / `Ctrl+L`, `/effort`, `/route`, `/advisor`, `/web`, `/agents`, `/agents model --save`, `/agents effort --save`, `/autoupdate on|off`, `/suggestions on|manual|off|model`, `/readonly`, `/footer`, `/tools default <compact|expanded>`, `/tools default thinking <collapsed|expanded>`, `/tools default narration <auto|openai|off>`, `/effects on|off|subtle|power|status`, `tea trust approve|revoke`, `tea init`), use or recommend it first—those paths validate inputs and (when persisting) write atomically with file locks.
 2. **Edit the right layer**:
-   - **Layer 2 (`<TEA_HOME>/tea.config.json` or `$TEA_CONFIG`)**: shared/team baseline (`mounts`, `display`, `bundledExtensions`, `promptSuggestion`, `autoUpdate`, `compactionCache`, `models`, `routing`, `advisor`, `web`, `guardrails`, `subagents`, `gates`, `piSettings`).
+   - **Layer 2 (`<TEA_HOME>/tea.config.json` or `$TEA_CONFIG`)**: shared/team baseline (`mounts`, `display`, `bundledExtensions`, `promptSuggestion`, `autoUpdate`, `compactionCache`, `models`, `team`, `routing`, `advisor`, `web`, `voice`, `guardrails`, `subagents`, `gates`, `piSettings`).
    - **Layer 3 (`<TEA_HOME>/tea.local.json`)**: personal/machine-local overrides; prefer `mountsAppend` here so local additions do not wipe Layer 2 `mounts`.
    - **Layer 4 (`<repo>/.tea/config.json`)**: repository-scoped `gates` and `protectedPaths` ONLY. All other top-level keys are stripped with a warning, and Layer 4 can never weaken higher-trust rules.
 3. **Do not hand-edit Tea-managed keys in `<TEA_HOME>/settings.json`**: Put non-executable Pi settings (`theme`, `hideThinkingBlock`, `cacheWarming`, etc.) under `piSettings` in Layer 2 or 3, and control shared `~/.agents` mounting/isolation via `mounts.useUserAgents`, so Tea's startup sync remains the single source of truth. For main-session default model and effort, prefer `/model` (`Ctrl+L`) and `/effort` (which persist to `<TEA_HOME>/settings.json` atomically); only set `piSettings.defaultThinkingLevel` in Layer 2/3 when you intentionally want startup sync to enforce a fixed default on every launch (which overwrites `/effort` saves).
@@ -25,11 +25,12 @@ For exact key names, valid enums, `piSettings` allowlist, and copy-paste JSON sn
 
 | User Goal | Preferred Path / Target | Takes Effect |
 |---|---|---|
-| Switch main-session default model or effort | `/model` (`Ctrl+L`) or `/effort` (choose save to `<TEA_HOME>/settings.json`) | Immediate (and future sessions) |
+| Configure team role models (`leader`, `worker`, `advisor`, `reviewer`, `planReviewer`, `securityReviewer`, `fast`) or `/plan` handoff | `/team` (3-tab panel) or `/team set <role> <model\|tea/route> [effort]` or `team` in Layer 2/3 | Immediate (`/team` / `/team set`) |
+| Switch main-session default model or effort | `/model` (`Ctrl+L`), `/team` (`Leader`), or `/effort` (syncs `<TEA_HOME>/settings.json` & `team.leader`) | Immediate (and future sessions) |
 | Refresh remote catalogs or sync new provider `/v1/models` | `Ctrl+R` in `/model`, `/model refresh`, or `/model sync [provider]` (writes `<TEA_HOME>/models.json`) | Immediate |
-| Change subagent model or effort (and save) | `/agents` dashboard (`m`/`e`) or `/agents model` / `/agents effort` (interactive picker, or `--save` Layer 2 / `--save=local` Layer 3) | Next subagent call |
-| Configure smart two-tier model routing (`tea/<id>`) | `routing.routes` in Layer 2/3, then `/model` (`tea/<id>`) and `/route [status\|pin\|explain]` | `/reload` (route changes) / immediate (`/route pin`) |
-| Configure or toggle single-shot Model Advisor | `/advisor [on\|off\|status\|reset\|ask\|cancel\|<model> [effort]]` or `advisor` in Layer 2/3 | Immediate |
+| Change per-agent subagent model or effort (and save) | `/team` (for role defaults) or `/agents` dashboard (`m`/`e`) / `/agents model @<role>` / `/agents effort @<role>` | Next subagent call |
+| Configure smart model routing (`tea/<id>`, 2-tier or pure HA) | `/team` (`Routes` tab visual builder) or `routing.routes` in Layer 2/3, then `/model` / `/team` (`tea/<id>`) and `/route [status\|pin\|explain]` | Immediate (`/team` Routes tab, `/route pin`) / `/reload` (manual JSON edit) |
+| Configure or toggle single-shot Model Advisor | `/team` (`Advisor`), `/advisor [on\|off\|status\|reset\|ask\|cancel\|<model\|tea/route> [effort]]`, or `team.advisor` + `advisor` in Layer 2/3 | Immediate |
 | Configure or toggle native `web_search` / `web_fetch` | `/web [status\|on\|off\|auto\|provider <auto\|deepseek\|kimi\|glm>]` or `web` in Layer 2/3 | Immediate (`/web`) / `/reload` (JSON edit) |
 | Change default tool card, thinking, narration, or micro-effects display mode | `/tools default <compact\|expanded>`, `/tools default thinking <collapsed\|expanded>`, `/tools default narration <auto\|openai\|off>`, `/effects [on\|off\|subtle\|power [jade\|fireworks\|flames\|magic]\|status]`, or `display` (`tools`, `thinking`, `narration`, `maxToolLines`, `effects`, `effectsPreset`) in Layer 2/3 | Immediate (`/tools default <compact\|expanded>`, `/effects`) / next turn (`/tools default narration`) / `/reload` or next session (`/tools default thinking`, `display.tools`/`maxToolLines`/`effects`/`effectsPreset` JSON; `Ctrl+T` toggles thinking now) / Restart `tea` (`display.thinking` JSON) |
 | Toggle ghost-text input suggestions (`on`/`manual`/`off`) or set fast model | `/suggestions [on\|manual\|off\|status\|model <provider/model\|reset>]`, `promptSuggestion` in Layer 2/3, or `TEA_PROMPT_SUGGESTIONS` | Immediate / next turn |
@@ -63,7 +64,7 @@ For exact key names, valid enums, `piSettings` allowlist, and copy-paste JSON sn
 
 | Anti-Pattern | What to Do Instead |
 |---|---|
-| Putting `mounts`, `mountsAppend`, `display`, `subagents`, `promptSuggestion`, `autoUpdate`, `compactionCache`, `models`, `routing`, `advisor`, `web`, `bundledExtensions`, `guardrails`, or `piSettings` into `.tea/config.json` | Put them in Layer 2 (`tea.config.json`) or Layer 3 (`tea.local.json`); Layer 4 accepts only `gates` and `protectedPaths` |
+| Putting `mounts`, `mountsAppend`, `display`, `team`, `subagents`, `promptSuggestion`, `autoUpdate`, `compactionCache`, `models`, `routing`, `advisor`, `web`, `voice`, `bundledExtensions`, `guardrails`, or `piSettings` into `.tea/config.json` | Put them in Layer 2 (`tea.config.json`) or Layer 3 (`tea.local.json`); Layer 4 accepts only `gates` and `protectedPaths` |
 | Setting `mounts.skills` in `tea.local.json` when intending to add onto Layer 2 mounts | Use `mountsAppend.skills` in `tea.local.json` so Layer 2 mounts are preserved |
 | Putting `extensions`, `packages`, or `shellPath` inside `piSettings` | Only non-executable allowlisted keys in `NON_EXECUTABLE_PI_KEYS` are synced; executable Pi keys are intentionally ignored |
 | Hand-editing `<TEA_HOME>/settings.json` for `theme` or `skills` isolation | Configure `piSettings.theme` or `mounts.useUserAgents` in Layer 2/3 so startup sync does not diverge |

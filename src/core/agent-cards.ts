@@ -2,9 +2,19 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { type Skill, parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import type { MountsConfig, SubagentCapability, SubagentEffort, SubagentsConfig } from "./config-schema.js";
+import type {
+  MountsConfig,
+  RouteDefinitionConfig,
+  SubagentCapability,
+  SubagentEffort,
+  SubagentsConfig,
+  TeamSubagentRole,
+} from "./config-schema.js";
 import { isBundledPackPath } from "./config/bundled-packs.js";
 import { isVirtualModelLike } from "./config/routing/config.js";
+import { parseTeaRouteIdFromRef } from "./config/routing/team-config.js";
+import { resolveTeamTargetModel } from "./config/routing/team-resolver.js";
+import { BUILTIN_TEAM_AGENT_CARDS, normalizeTeamSubagentRole } from "./config/routing/team-roles.js";
 import { type ResolvedMounts, evaluateSkillTier, expandMountPacks } from "./mounts.js";
 import { type UnifiedSessionSkills, discoverUnifiedSessionSkills } from "./native-skills.js";
 
@@ -25,6 +35,8 @@ export interface DiscoveredAgentCard {
   body: string;
   frontmatter: Record<string, unknown>;
   capability: SubagentCapability;
+  teamRole?: TeamSubagentRole;
+  builtin?: boolean;
   model?: string;
   effort?: SubagentEffort;
   maxTurns?: number;
@@ -106,6 +118,7 @@ export function resolveAgentCapability(
   options?: ResolveAgentCapabilityOptions,
 ): {
   capability: SubagentCapability;
+  role?: TeamSubagentRole;
   model?: string;
   effort?: SubagentEffort;
   maxTurns?: number;
@@ -123,6 +136,7 @@ export function resolveAgentCapability(
   }
   return {
     capability,
+    ...(profile.role ? { role: profile.role } : {}),
     model: profile.model,
     effort: profile.effort,
     maxTurns: profile.maxTurns,
@@ -147,6 +161,19 @@ function parseCardFrontmatterCapability(
   return undefined;
 }
 
+function parseCardFrontmatterRole(
+  fm: Record<string, unknown>,
+  filePath: string,
+  warnings: string[],
+): ReturnType<typeof normalizeTeamSubagentRole> {
+  if (fm.role === undefined) return undefined;
+  const frontmatterRole = normalizeTeamSubagentRole(fm.role);
+  if (!frontmatterRole) {
+    warnings.push(`Ignoring invalid frontmatter role "${String(fm.role)}" in agent card: ${filePath}`);
+  }
+  return frontmatterRole;
+}
+
 function loadAgentCardFile(
   filePath: string,
   subagents: SubagentsConfig,
@@ -161,27 +188,27 @@ function loadAgentCardFile(
   }
   const parsed = parseFrontmatter<Record<string, unknown>>(raw);
   const fm = parsed.frontmatter ?? {};
-  const rawName = typeof fm.name === "string" && fm.name.trim().length > 0
-    ? fm.name.trim()
-    : basename(filePath, ".md");
+  const rawName = typeof fm.name === "string" && fm.name.trim() ? fm.name.trim() : basename(filePath, ".md");
   if (!isSafeIdentifier(rawName)) {
     warnings.push(`Skipping agent card with invalid name "${rawName}": ${filePath}`);
     return null;
   }
-  const description = typeof fm.description === "string" ? fm.description.trim() : "";
   const cardCapability = parseCardFrontmatterCapability(fm, filePath, warnings);
+  const frontmatterRole = parseCardFrontmatterRole(fm, filePath, warnings);
   const profile = Object.hasOwn(subagents.profiles, rawName) ? subagents.profiles[rawName] : undefined;
   const fallbackCapability: SubagentCapability = isBundledPackPath(filePath)
     ? (profile?.capability ?? subagents.defaultCapability ?? "readonly")
     : "write";
   const policy = resolveAgentCapability(rawName, subagents, { cardCapability, fallbackCapability });
+  const teamRole = policy.role ?? frontmatterRole;
   return {
     name: rawName,
-    description,
+    description: typeof fm.description === "string" ? fm.description.trim() : "",
     filePath,
     body: parsed.body.trim(),
     frontmatter: fm,
     capability: policy.capability,
+    ...(teamRole ? { teamRole } : {}),
     model: policy.model,
     effort: policy.effort,
     maxTurns: policy.maxTurns,
@@ -198,12 +225,45 @@ function canonicalizeAgentFile(filePath: string): string {
   }
 }
 
+function appendBuiltinTeamAgentCards(
+  agents: DiscoveredAgentCard[],
+  byName: Map<string, DiscoveredAgentCard>,
+  subagents: SubagentsConfig,
+): void {
+  // Synthesize built-in standard team roles at lowest precedence when not already shadowed by name or role.
+  const claimedRoles = new Set<TeamSubagentRole>(
+    agents.map((a) => a.teamRole).filter((r): r is TeamSubagentRole => Boolean(r)),
+  );
+  for (const spec of BUILTIN_TEAM_AGENT_CARDS) {
+    if (byName.has(spec.name) || claimedRoles.has(spec.teamRole)) continue;
+    const policy = resolveAgentCapability(spec.name, subagents, { fallbackCapability: spec.capability });
+    const card: DiscoveredAgentCard = {
+      name: spec.name,
+      description: spec.description,
+      filePath: `<builtin:${spec.name}>`,
+      body: spec.body,
+      frontmatter: { name: spec.name, role: spec.teamRole, capability: spec.capability },
+      capability: policy.capability,
+      teamRole: policy.role ?? spec.teamRole,
+      builtin: true,
+      model: policy.model,
+      effort: policy.effort,
+      maxTurns: policy.maxTurns,
+      timeoutMs: policy.timeoutMs,
+      ...(policy.defaultSkills ? { defaultSkills: policy.defaultSkills } : {}),
+    };
+    agents.push(card);
+    byName.set(card.name, card);
+  }
+}
+
 export function resolveMountedAgents(
   agentPaths: readonly string[] | undefined,
   subagents: SubagentsConfig,
   cwd: string,
   homeDir = homedir(),
   packPaths?: readonly string[],
+  options?: { readonly includeBuiltinTeamRoles?: boolean },
 ): ResolvedAgentCards {
   const agents: DiscoveredAgentCard[] = [];
   const byName = new Map<string, DiscoveredAgentCard>();
@@ -241,6 +301,10 @@ export function resolveMountedAgents(
       agents.push(card);
       byName.set(card.name, card);
     }
+  }
+
+  if (options?.includeBuiltinTeamRoles) {
+    appendBuiltinTeamAgentCards(agents, byName, subagents);
   }
 
   return { agents, byName, warnings };
@@ -443,6 +507,7 @@ function matchSubagentModelCandidate<TModel extends SubagentModelDescriptor>(
 export function resolveSubagentModel<TModel extends SubagentModelDescriptor>(
   modelRef: string,
   registry: { getAll(): ReadonlyArray<TModel>; hasConfiguredAuth(model: TModel): boolean } | undefined,
+  routes?: readonly RouteDefinitionConfig[],
 ): SubagentModelResolveResult<TModel> {
   const trimmed = modelRef.trim();
   if (!trimmed) {
@@ -450,6 +515,23 @@ export function resolveSubagentModel<TModel extends SubagentModelDescriptor>(
   }
   if (!registry) {
     return { ok: false, error: `Cannot resolve configured subagent model "${trimmed}": model registry is unavailable.` };
+  }
+
+  if (routes && parseTeaRouteIdFromRef(trimmed)) {
+    const resolvedRoute = resolveTeamTargetModel({
+      modelRef: trimmed,
+      routes,
+      registry,
+      allowVirtualTeaRoute: true,
+      label: "Configured subagent",
+    });
+    if (!resolvedRoute.ok) return resolvedRoute;
+    if (resolvedRoute.kind !== "route") return { ok: true, model: resolvedRoute.model };
+    const hit = registry.getAll().find(
+      (m) => m.provider.toLowerCase() === "tea" && m.id.toLowerCase() === resolvedRoute.route.id.toLowerCase(),
+    );
+    if (hit) return { ok: true, model: hit };
+    return { ok: true, model: resolvedRoute.primaryModel };
   }
 
   const match = matchSubagentModelCandidate(trimmed, registry);
@@ -469,8 +551,9 @@ export function resolveSubagentModel<TModel extends SubagentModelDescriptor>(
   return { ok: true, model: match.model };
 }
 
-export function formatAgentProfileBadge(agent: Pick<DiscoveredAgentCard, "capability" | "model" | "effort">): string {
+export function formatAgentProfileBadge(agent: Pick<DiscoveredAgentCard, "capability" | "teamRole" | "model" | "effort">): string {
   const parts: string[] = [agent.capability];
+  if (agent.teamRole) parts.push(`role=${agent.teamRole}`);
   if (agent.model) parts.push(`model=${agent.model}`);
   if (agent.effort) parts.push(`effort=${agent.effort}`);
   return parts.join(", ");

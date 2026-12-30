@@ -209,7 +209,7 @@ describe("routing config parsing and layer merging", () => {
     expect(routing?.routes).toHaveLength(1);
     expect(routing?.routes[0]?.id).toBe("auto");
     expect(routing?.routes[0]?.name).toBe("Trusted Auto");
-    expect(routing?.routes[0]?.economy.model).toBe("openai/gpt-4.1-mini");
+    expect(routing?.routes[0]?.economy?.model).toBe("openai/gpt-4.1-mini");
     expect(routing?.routes[0]?.primary.model).toBe("openai/gpt-4.1");
   });
 });

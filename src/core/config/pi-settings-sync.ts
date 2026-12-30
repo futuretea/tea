@@ -5,6 +5,7 @@ import { updateJsonObjectFileLocked, validateRegularFileNoSymlink } from "../fs-
 import { syncUserAgentsSkillsIsolation } from "./bundled-packs.js";
 import { syncDefaultTeaTheme } from "./bundled-themes.js";
 import { syncThinkingSetting } from "./display-config.js";
+import { parseTeaRouteIdFromRef } from "./routing/team-config.js";
 
 const NON_EXECUTABLE_PI_KEY_SET = new Set<string>(NON_EXECUTABLE_PI_KEYS);
 
@@ -22,6 +23,53 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function mergeSettingValue(existing: unknown, incoming: unknown): unknown {
   if (isRecord(existing) && isRecord(incoming)) return { ...existing, ...incoming };
   return incoming;
+}
+
+function ensureEnabledModelIncluded(
+  current: Record<string, unknown>,
+  provider: string,
+  modelId: string,
+  syncedKeys: string[],
+): void {
+  const enabled = current.enabledModels;
+  if (!Array.isArray(enabled) || enabled.length === 0) return;
+  const ref = `${provider}/${modelId}`;
+  const lower = ref.toLowerCase();
+  if (enabled.some((entry) => typeof entry === "string" && entry.toLowerCase() === lower)) return;
+  current.enabledModels = [...enabled, ref];
+  syncedKeys.push("enabledModels");
+}
+
+function setSettingIfChanged(
+  current: Record<string, unknown>,
+  key: string,
+  value: unknown,
+  syncedKeys: string[],
+): void {
+  if (current[key] === value) return;
+  current[key] = value;
+  syncedKeys.push(key);
+}
+
+function syncTeamLeaderModel(
+  current: Record<string, unknown>,
+  effective: TeaEffectiveConfig,
+  syncedKeys: string[],
+): void {
+  const leader = effective.team.leader;
+  if (!leader?.model) return;
+  const slashIdx = leader.model.indexOf("/");
+  if (slashIdx <= 0 || slashIdx >= leader.model.length - 1) return;
+  const teaRouteId = parseTeaRouteIdFromRef(leader.model);
+  const provider = teaRouteId ? "tea" : leader.model.slice(0, slashIdx).trim();
+  const modelId = teaRouteId ?? leader.model.slice(slashIdx + 1).trim();
+  if (!provider || !modelId) return;
+  setSettingIfChanged(current, "defaultProvider", provider, syncedKeys);
+  setSettingIfChanged(current, "defaultModel", modelId, syncedKeys);
+  ensureEnabledModelIncluded(current, provider, modelId, syncedKeys);
+  if (leader.effort && !teaRouteId && !Object.hasOwn(effective.piSettings, "defaultThinkingLevel")) {
+    setSettingIfChanged(current, "defaultThinkingLevel", leader.effort, syncedKeys);
+  }
 }
 
 function applyPiSettingsMutation(
@@ -43,6 +91,7 @@ function applyPiSettingsMutation(
     syncedKeys.push("lastChangelogVersion");
   }
   syncThinkingSetting(current, explicitThinkingHide, syncedKeys);
+  syncTeamLeaderModel(current, effective, syncedKeys);
   if (current.defaultTools === undefined && !Object.hasOwn(effective.piSettings, "defaultTools")) {
     current.defaultTools = ["+codemode"];
   }

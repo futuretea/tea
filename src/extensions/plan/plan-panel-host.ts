@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { exportPlanArtifactAtomic } from "../../core/config/plan-store.js";
+import { exportPlanArtifactAtomic, readManagedPlanFile } from "../../core/config/plan-store.js";
 import { findProtectedPathHitForFile, formatProtectedPathBlockReason } from "../../core/protected-paths.js";
 import { evaluateWorkflowStateGuard } from "../../core/guard/workflow-run-guard.js";
 import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.js";
@@ -24,6 +24,10 @@ import {
 } from "../../core/tui/plan-panel.js";
 import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode, readSessionReadonlyMode } from "../session/branch-state.js";
+import type { TeaInteractionBridge } from "../session/interaction-bridge.js";
+import type { TeaTurnOrigin } from "../session/turn-origin.js";
+import { resolvePlanReviewPanelWorkerPreview } from "./plan-handoff.js";
+import { type PlanBranchState, formatPlanNonTuiReviewText, formatPlanOptionsMarkdown, readSessionPlanState } from "./plan-state.js";
 import {
   type AssistantMarkdownOptions,
   isPiTheme,
@@ -256,4 +260,138 @@ export async function promptPlanRevisionFeedback(params: {
   if (getEpoch() !== startEpoch || signal?.aborted) return undefined;
   const trimmed = feedback?.trim();
   return trimmed ? trimmed : undefined;
+}
+
+export interface PlanPanelPresentationCallbacks {
+  readonly getEpoch: () => number;
+  readonly setActiveCloser: (closer: (() => void) | null) => void;
+  readonly clearActiveCloser: (closer: () => void) => void;
+  readonly setActiveReviewAbort: (ac: AbortController | null, expected?: AbortController) => void;
+  readonly interactionBridge?: TeaInteractionBridge;
+  readonly onApprove: (option?: string, handoffMode?: "compact" | "keep", origin?: TeaTurnOrigin) => Promise<void>;
+  readonly onRevise: (feedback: string | undefined, origin?: TeaTurnOrigin) => void;
+}
+
+async function presentReviewViaBridge(params: {
+  ctx: ExtensionContext;
+  callbacks: PlanPanelPresentationCallbacks;
+  state: PlanBranchState & { readonly planId: string };
+  loaded: { readonly path: string; readonly content: string };
+  title: string;
+  canUseTui: boolean;
+  origin?: TeaTurnOrigin;
+  runTui: (raceSignal: AbortSignal | undefined) => ReturnType<typeof openPlanReviewPanel>;
+}): Promise<PlanPanelAction | undefined | "handled"> {
+  const { ctx, callbacks, state, loaded, title, canUseTui, origin, runTui } = params;
+  const startEpoch = callbacks.getEpoch();
+  const reviewController = new AbortController();
+  const forwardParentAbort = () => reviewController.abort();
+  ctx.signal?.addEventListener("abort", forwardParentAbort, { once: true });
+  if (ctx.signal?.aborted) reviewController.abort();
+  callbacks.setActiveReviewAbort(reviewController);
+
+  let raced;
+  try {
+    raced = await callbacks.interactionBridge!.requestPlanReview({
+      planId: state.planId,
+      revision: state.revision,
+      title,
+      ...(state.summary ? { summary: state.summary } : {}),
+      content: `${loaded.content}${formatPlanOptionsMarkdown(state.options)}`,
+      ...(state.options ? { options: state.options } : {}),
+      ...(origin ? { origin } : {}),
+      signal: reviewController.signal,
+      canUseTui,
+      runTui,
+    });
+  } finally {
+    ctx.signal?.removeEventListener("abort", forwardParentAbort);
+    callbacks.setActiveReviewAbort(null, reviewController);
+  }
+
+  if (callbacks.getEpoch() !== startEpoch || raced.source === "aborted") return "handled";
+  if (raced.source === "unclaimed") {
+    ctx.ui?.notify?.(formatPlanNonTuiReviewText(loaded.content, state.options, true), "info");
+    return "handled";
+  }
+  if (raced.source === "external") {
+    const current = readSessionPlanState(ctx);
+    if (current.phase !== "reviewing" || current.planId !== state.planId || current.revision !== state.revision) {
+      return "handled";
+    }
+    if (raced.response.kind === "approve") {
+      await callbacks.onApprove(raced.response.selectedOptionLabel, undefined, origin);
+    } else if (raced.response.kind === "revise") {
+      callbacks.onRevise(raced.response.feedback, origin);
+    }
+    return "handled";
+  }
+  return raced.value;
+}
+
+async function dispatchPlanPanelAction(params: {
+  ctx: ExtensionContext;
+  env: NodeJS.ProcessEnv;
+  planId: string;
+  callbacks: PlanPanelPresentationCallbacks;
+  action: PlanPanelAction | undefined;
+}): Promise<void> {
+  const { ctx, env, planId, callbacks, action } = params;
+  if (!action || action.kind === "close") return;
+  if (action.kind === "approve") {
+    await callbacks.onApprove(action.selectedOptionLabel, action.handoffMode);
+    return;
+  }
+  if (action.kind === "export") {
+    await runPlanExportFlow({ ctx, env, planId, signal: ctx.signal, getEpoch: callbacks.getEpoch });
+    return;
+  }
+  const feedback = await promptPlanRevisionFeedback({ ctx, signal: ctx.signal, getEpoch: callbacks.getEpoch });
+  callbacks.onRevise(feedback);
+}
+
+export async function presentPlanPanelHost(params: {
+  pi: ExtensionAPI;
+  ctx: ExtensionContext;
+  env: NodeJS.ProcessEnv;
+  callbacks: PlanPanelPresentationCallbacks;
+  state: PlanBranchState;
+  mode: "review" | "view";
+  origin?: TeaTurnOrigin;
+}): Promise<void> {
+  const { pi, ctx, env, callbacks, state, mode, origin } = params;
+  if (!state.planId) { ctx.ui?.notify?.("No plan artifact exists in this session yet.", "info"); return; }
+  const loaded = readManagedPlanFile(resolveTeaHome(env), state.planId);
+  if (!loaded.ok) { ctx.ui?.notify?.(loaded.error, "warning"); return; }
+
+  const canUseTui = isInteractiveTuiMode(ctx) && typeof ctx.ui?.custom === "function";
+  const title = mode === "review" ? "Plan Review" : state.phase === "executing" ? "Approved Plan" : "Plan Draft";
+  const preview = mode === "review" ? resolvePlanReviewPanelWorkerPreview(ctx, env) : {};
+  const runTui = (raceSignal: AbortSignal | undefined) =>
+    openPlanReviewPanel({
+      pi, ctx,
+      input: {
+        title, planPath: loaded.path, content: loaded.content, mode,
+        revision: state.revision || undefined, summary: state.summary,
+        ...(state.options ? { options: state.options } : {}),
+        ...preview,
+      },
+      signal: raceSignal, getEpoch: callbacks.getEpoch,
+      setActiveCloser: callbacks.setActiveCloser, clearActiveCloser: callbacks.clearActiveCloser,
+    });
+
+  let action: PlanPanelAction | undefined;
+  if (mode === "review" && callbacks.interactionBridge) {
+    const bridged = await presentReviewViaBridge({
+      ctx, callbacks, state: { ...state, planId: state.planId }, loaded, title, canUseTui, origin, runTui,
+    });
+    if (bridged === "handled") return;
+    action = bridged;
+  } else if (!canUseTui) {
+    ctx.ui?.notify?.(formatPlanNonTuiReviewText(loaded.content, state.options, mode === "review"), "info");
+    return;
+  } else {
+    action = await runTui(ctx.signal);
+  }
+  await dispatchPlanPanelAction({ ctx, env, planId: state.planId, callbacks, action });
 }

@@ -11,7 +11,7 @@ Open-source CLI launcher and extension kit built on top of [`@earendil-works/pi-
 - **Isolated by default**: Uses `~/.tea` without reading or mutating `~/.pi/agent`, with 4-layer config merging and strict repo-layer sanitization.
 - **Zero-copy customization**: Mount external rules, skills, agent cards, and packs read-only—or automatically reuse your existing `~/.agents`.
 - **Safety guardrails & repo gates**: Built-in `/readonly`, opt-in `/git-allow`, secret blocking, protected paths, and external CLI gates (`0`/`1`/`2`) backed by project trust.
-- **Smart models, advisor & web**: Grouped `/model` picker with `/v1/models` sync, two-tier smart routing (`tea/<id>`), single-shot `/advisor`, and native `web_search`/`web_fetch`.
+- **Team roles, smart routes, advisor & web**: Role-based `/team` control panel (`Leader`, `Worker`, `Advisor`, `Work Review`, `Plan Review`, `Security Review`, `Fast`), multi-strategy smart routing (`tea/<id>` supporting both 2-tier auto routing and pure HA failover), auto-gated `/advisor`, grouped `/model` picker with `/v1/models` sync, and native `web_search`/`web_fetch`.
 - **Subagents & structured workflows**: Role-capable isolated subagents with live `/agents` control, parallel read-only fan-out, `/plan`, `/wf` (TWL), and `/goal`.
 - **Rich terminal workflows**: Docked `/btw` side chat (`Ctrl+\`), shadow-Git `/rewind`, background `/tasks`, `/todo`, `/context`, `#` cross-session `/ref`, `/code`, and inline `/html`.
 
@@ -65,7 +65,7 @@ Tea merges configuration in ascending priority:
 4. **Repository layer**: `<repo>/.tea/config.json` (evaluated strictly in-memory per `(teaHome, cwd)` and never synced into `<TEA_HOME>/settings.json`).
 
 **Repository-layer safety (Layer 4):**
-- Accepts **only** top-level `gates` and `protectedPaths`. All other keys (`mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `compactionCache`, `models`, `routing`, `advisor`, `web`, `guardrails`, `subagents`, `piSettings`, `trust`, `teaHome`, and unknown keys) are stripped with a warning.
+- Accepts **only** top-level `gates` and `protectedPaths`. All other keys (`mounts`, `mountsAppend`, `bundledExtensions`, `display`, `promptSuggestion`, `autoUpdate`, `compactionCache`, `models`, `team`, `routing`, `advisor`, `web`, `voice`, `guardrails`, `subagents`, `piSettings`, `trust`, `teaHome`, and unknown keys) are stripped with a warning.
 - Strictly monotonic: `.tea/config.json` cannot disable or weaken higher-trust rules, cannot re-enable a disabled higher-trust gate, and cannot override `timeoutMs` on a higher-trust gate (stripped with a warning).
 - Any new repo gate, command change, or newly added automatic trigger (`before_settle` or `pre_commit`) requires explicit project trust (`tea trust approve`) before execution.
 
@@ -132,55 +132,68 @@ tea trust approve [path]
 tea trust revoke [path]
 ```
 
-### 4. Models, Smart Routing, Advisor & Web Tools
+### 4. Team Roles, Smart Routing, Advisor & Web Tools
 
-- **Grouped Model Picker & Provider Sync**: Pin custom `models.groups` ahead of Provider groups in `/model` (`Ctrl+L`), `/agents`, and `/advisor`. Opening `/model` refreshes remote catalogs in the background (`Ctrl+R` or `/model refresh` force-refreshes); `/model sync [provider]` discovers new models from an authenticated provider's `/v1/models` endpoint and atomically merges confirmed additions into `<TEA_HOME>/models.json`.
-- **Smart Model Routing (`routing.routes`)**: Configure opt-in two-tier virtual models (`tea/<id>`) in Layer 2–3 supporting both cross-model (`economy` / `primary` / `fallback` / optional `classifier`) and same-model dual-effort routing:
+- **Role-Based Team Models (`/team`)**: Configure every phase and specialist role from one place (interactively via the 3-tab `/team` panel—`Team`, `Routes`, `Advanced`—or via `team` in Layer 2–3 config). Assign either a physical model (`provider/model` + effort) or a named Smart Route (`tea/<id>`) to each of 7 roles with automatic inheritance:
+  - **`leader`** (main session orchestrator & planner, synced with `<TEA_HOME>/settings.json`)
+  - **`worker`** (inherits `leader`; powers `@worker` subagents and `/plan approve` execution handoff)
+  - **`advisor`** (inherits `leader`; tool-free consultant with `noEconomy: true`)
+  - **`reviewer`** (inherits `leader`; powers `@code-reviewer` with `noEconomy: true`)
+  - **`planReviewer`** / **`securityReviewer`** (inherit `reviewer` → `leader`; power `@plan-reviewer` / `@security-reviewer` with `noEconomy: true`)
+  - **`fast`** (independent utility model inherited by `promptSuggestion.model`, `voice.polishModel`, and Advisor context summarization unless explicitly overridden)
+- **Grouped Model Picker & Provider Sync**: Pin custom `models.groups` ahead of Provider groups in `/model` (`Ctrl+L`), `/team`, `/agents`, and `/advisor`. Opening `/model` refreshes remote catalogs in the background (`Ctrl+R` or `/model refresh` force-refreshes); `/model sync [provider]` discovers new models from an authenticated provider's `/v1/models` endpoint and atomically merges confirmed additions into `<TEA_HOME>/models.json`.
+- **Multi-Strategy Smart Routing (`routing.routes`)**: Define any number of named virtual models (`tea/<id>`) in Layer 2–3 (or visually in `/team` → `Routes` tab), supporting both **pure HA failover** (`primary` + `fallback[]` with `economy` omitted) and **two-tier cost/complexity routing** (`economy` + `primary` + `fallback[]` + warm-context `stickyPrimaryTokens` & workflow stickiness):
 
 ```json
 {
   "routing": {
     "routes": [
       {
-        "id": "auto",
-        "name": "Auto (Haiku / Sonnet)",
+        "id": "leader-ha",
+        "name": "Leader HA (Opus -> GPT-5.4)",
+        "primary": { "model": "anthropic/claude-opus-4-6", "effort": "high" },
+        "fallback": ["openai/gpt-5.4"]
+      },
+      {
+        "id": "worker-auto",
+        "name": "Worker (Haiku / Sonnet)",
         "economy": { "model": "anthropic/claude-haiku-4-5", "effort": "off" },
         "primary": { "model": "anthropic/claude-sonnet-4-6", "effort": "high" },
         "fallback": ["openai/gpt-5"],
+        "stickyPrimaryTokens": 20000,
         "classifier": { "model": "anthropic/claude-haiku-4-5", "timeoutMs": 3000 },
         "primarySkills": ["review-code"],
         "primaryPatterns": ["migration", "security"]
-      },
-      {
-        "id": "auto-effort",
-        "name": "Sonnet Dual Effort",
-        "economy": { "model": "anthropic/claude-sonnet-4-6", "effort": "low" },
-        "primary": { "model": "anthropic/claude-sonnet-4-6", "effort": "high" }
       }
     ]
+  },
+  "team": {
+    "leader": "tea/leader-ha",
+    "worker": "tea/worker-auto",
+    "advisor": "anthropic/claude-opus-4-6",
+    "reviewer": { "model": "openai/gpt-5.4", "effort": "high" },
+    "fast": "anthropic/claude-haiku-4-5"
   }
 }
 ```
 
-  Pick `tea/<id>` in `/model` or pass `--model tea/<id>`, inspect or override per branch with `/route [status|pin <primary|economy|auto>|explain]`, and validate all route targets offline via `tea doctor`. Same-turn continuations lock `(model, effort)` for prompt-cache stability; retries escalate monotonically (`economy -> primary -> fallback[]`); read-only subagents, `/btw ask`, and suggestions unwrap deterministically to `economy` while write/shell subagents and contextual/tangent `/btw` unwrap to `primary`.
-- **Model Advisor (`/advisor`)**: Opt-in single-shot, tool-free consultation with a stronger or cross-provider physical model (`advisor.model`, `advisor.effort`, optional `advisor.summaryModel`). Enable autonomous consultations via `/advisor on` or ask on demand anytime via `/advisor ask <question>` (cancel in-flight calls with `/advisor cancel`). Validated offline by `tea doctor`.
+  Pick `tea/<id>` in `/model`, `/team`, or `--model tea/<id>`, inspect or override per branch with `/route [status|pin <primary|economy|auto>|explain]`, and validate all route and team targets offline via `tea doctor`. Same-turn continuations lock `(model, effort)` and warm contexts stay sticky on `primary` for prompt-cache stability; retries escalate monotonically (`economy -> primary -> fallback[]`); review roles and Advisor enforce `noEconomy: true`; explicit `tea/<id>` targets run natively inside subagents while inherited virtual routes unwrap deterministically (`economy ?? primary` for read-only subagents, `/btw ask`, and suggestions; `primary` for write/shell subagents and contextual/tangent `/btw`).
+- **Auto-Gated Model Advisor (`/advisor`)**: Single-shot, tool-free consultation with `team.advisor` (physical model or `tea/<id>` route with `noEconomy: true`). Defaults to `advisor.enabled: true` and auto-activates in the main session **only** when the active execution model/effort differs from `team.advisor` (standing by automatically when Leader == Advisor, and waking up automatically on Worker or another model); ask manually anytime via `/advisor ask <question>` (cancel with `/advisor cancel`). Validated offline by `tea doctor`.
 - **Native Web Search & Fetch (`/web`)**: Provider-neutral read-only `web_search` and `web_fetch` tools backed by standalone REST APIs from DeepSeek, Kimi/Moonshot Open Platform (excluding `kimi-coding`), and GLM/BigModel/Z.AI. Defaults to `enabled: "auto"`—reusing existing Pi auth or env keys with zero tool footprint when unconfigured, propagating cleanly into `/readonly`, `/plan`, subagents, and `/btw`, and failing loud on misconfiguration or runtime errors.
-- **Prompt Suggestions & Update Checks**: Empty-editor ghost-text suggestions offering 1–3 high-leverage next prompt strategies grounded in the current turn (`Tab` or `→` accepts, repeated `Tab` cycles candidates, double-`Tab` on an empty prompt triggers on demand in `on`/`manual` modes, and 2 consecutive `Esc` dismissals pause auto suggestions for the session). Direct physical sessions at low/medium thinking reuse the warm prompt prefix, while high-thinking reasoning sessions, custom `promptSuggestion.model` overrides, virtual routes, and standalone fallbacks use compact `reasoning: "minimal"` synthesis (omitted for non-reasoning models) with high-relevance Top-3 skill gating; configure three-state `on | manual | off` (where `off` completely disables auto, double-`Tab`, and `/btw` suggestions) via `/suggestions [on|manual|off|status|model <provider/model|reset>]` or `TEA_PROMPT_SUGGESTIONS`. Read-only startup update checks (`autoUpdate.enabled`, default `true`, 24h throttle) notify you when a newer release is available; run `tea update` to upgrade.
+- **Prompt Suggestions & Update Checks**: Empty-editor ghost-text suggestions offering 1–3 high-leverage next prompt strategies grounded in the current turn (`Tab` or `→` accepts, repeated `Tab` cycles candidates, double-`Tab` on an empty prompt triggers on demand in `on`/`manual` modes, and 2 consecutive `Esc` dismissals pause auto suggestions for the session). Inherits `team.fast` automatically when `promptSuggestion.model` is omitted (explicit overrides preserved); direct physical sessions at low/medium thinking reuse the warm prompt prefix, while high-thinking reasoning sessions, custom overrides, virtual routes, and standalone fallbacks use compact `reasoning: "minimal"` synthesis (omitted for non-reasoning models) with high-relevance Top-3 skill gating; configure three-state `on | manual | off` via `/suggestions [on|manual|off|status|model <provider/model|reset>]` or `TEA_PROMPT_SUGGESTIONS`. Read-only startup update checks (`autoUpdate.enabled`, default `true`, 24h throttle) notify you when a newer release is available; run `tea update` to upgrade.
 
 ### 5. Isolated Role-Capable Subagents
 
-Mount Markdown agent cards (`*.md` with frontmatter `name` and `description`) via `mounts.agents` and assign per-role policies in Layer 2–3:
+Use Tea's built-in team subagents (`@worker`, `@code-reviewer`, `@plan-reviewer`, `@security-reviewer`) out of the box—or mount custom Markdown agent cards (`*.md` with frontmatter `name`, `description`, optional `capability`, and optional `role`) via `mounts.agents` and assign per-role policies in Layer 2–3:
 
 ```json
 {
   "subagents": {
     "defaultCapability": "readonly",
-    "defaultModel": "provider/default-subagent-model",
-    "defaultEffort": "medium",
     "profiles": {
-      "review": { "capability": "readonly-shell", "model": "provider/model-id", "effort": "high", "skills": ["review-checklist"] },
-      "verify": { "capability": "shell" },
-      "coding": { "capability": "write" }
+      "review": { "capability": "readonly-shell", "role": "reviewer", "skills": ["review-checklist"] },
+      "verify": { "capability": "shell", "role": "worker" },
+      "coding": { "capability": "write", "model": "provider/model-id", "effort": "high" }
     }
   }
 }
@@ -193,7 +206,7 @@ Mount Markdown agent cards (`*.md` with frontmatter `name` and `description`) vi
 
 ### 6. Interactive Terminal Workflows
 
-- **Plan Mode (`/plan`)**: Research the repository read-only while authoring a private plan under `<TEA_HOME>/plans/`. Project edits, mutating subagents, background writes, `/btw` writes, and `/rewind` file restores stay blocked until approval; when ready, an inline review panel lets you approve (`y`/`Enter`), request revisions (`r`), or export (`e`).
+- **Plan Mode (`/plan`)**: Research the repository read-only while authoring a private plan under `<TEA_HOME>/plans/`. Project edits, mutating subagents, background writes, `/btw` writes, and `/rewind` file restores stay blocked until approval; when ready, an inline review panel lets you approve (`y`/`Enter`, switching to `team.worker` with compact handoff by default—0 LLM calls, preserving full JSONL history—or press `Y` / pass `--keep` to retain the full planning transcript), request revisions (`r`), or export (`e`). `/plan exit` or starting a new `/plan` restores `team.leader`.
 - **Guarded Side Conversations (`/btw`, toggle with `Ctrl+\`)**: Docked bottom split console pushing the main transcript upward. Use `/btw ask` (recommended default) for context-aware read-only questions, `/btw [question]` / `tangent` for full or contextless side threads under Tea's guardrails, `/clear` (`/new`) to start a fresh BTW session without leaving the drawer, `/exit` to close the session, and `/inject` or `/summarize` to hand conclusions back to the main session.
 - **Workspace & Conversation Rewind (`/rewind` or double-`Esc` when empty)**: Captures pre-turn snapshots in an isolated bare shadow Git repo under `<TEA_HOME>/rewind/` without touching `.git/index`, `HEAD`, branches, or stash. Restore code+chat, chat only, code only, or summarize from any checkpoint (excludes `.gitignore`, `protectedPaths`, submodules, and `.tea-workflow/runs/**`; blocked during `/readonly` or active `/plan`).
 - **Managed Background Processes (`/tasks` / `/bg` & `background_task`)**: Launch detached shell jobs (`sh-N`) with live auto-tailing redacted logs, optional `wakeOnExit: true` completion follow-ups, guardrail enforcement, unconditional `git commit` blocking, and automatic cleanup on exit.
@@ -271,7 +284,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | Command | Purpose |
 |---|---|
 | `tea init [--import-pi-auth]` | Initialize isolated `<TEA_HOME>` (`~/.tea`) without silently reading `~/.pi/agent` |
-| `tea doctor [--json] [--install-herdr]` | Verify Node, Pi runtime, profile, config sources, mounts, guardrails, gates, trust, web search, and configured subagent/routing/advisor models (exits `1` on blocking errors). `--install-herdr` (incompatible with `--json`) installs Herdr's Pi status integration into `<TEA_HOME>/extensions` via `herdr integration install pi` |
+| `tea doctor [--json] [--install-herdr]` | Verify Node, Pi runtime, profile, config sources, mounts, guardrails, gates, trust, web search, and configured team/routing/subagent/advisor models (exits `1` on blocking errors, including removed legacy keys). `--install-herdr` (incompatible with `--json`) installs Herdr's Pi status integration into `<TEA_HOME>/extensions` via `herdr integration install pi` |
 | `tea trust <list\|approve [path]\|revoke [path]>` | Manage `<TEA_HOME>/trust.json` approvals for repo gates (`approve` records trust and prints authorized repo gate commands) |
 | `tea update [--check] [--force]` | Check npm for a newer stable `@futuretea/tea` release and upgrade via the matching global `npm` or `pnpm` installation |
 | `tea mcp [args...]` | Manage `<TEA_HOME>/mcp.json`, MCP Registry `v0.1` sources, External Credential Providers (`auth provider`), and OS Keychain OAuth / Bearer / Exec credentials (`add [--from-registry] [--provider <name>]`/`remove`/`list`/`login [--grant exec --provider <name>]`/`logout`/`registry`), or run bundled [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) bridge/CLI commands |
@@ -289,10 +302,11 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 
 | Command | Purpose |
 |---|---|
+| `/team [status \| set <role> <model\|tea/route> [effort] [--save=shared\|local] \| clear <role> \| help]` | Open the 3-tab `/team` model & route control panel (`Team` / `Routes` / `Advanced`) or manage role assignments (`leader`, `worker`, `advisor`, `reviewer`, `plan-reviewer`, `security-reviewer`, `fast`) |
 | `/model [query \| refresh \| sync [provider]]` | Open grouped model picker (`Ctrl+L`), refresh remote catalogs, or sync `/v1/models` into `<TEA_HOME>/models.json` |
 | `/effort [<level> \| status]` | Switch main-session reasoning effort (on virtual routes prints a `/route pin` hint) |
-| `/route [status \| pin <primary\|economy\|auto> \| explain \| help]` | Inspect two-tier route cost/turns, pin the branch tier, or explain recent routing decisions |
-| `/advisor [on \| off \| status \| reset \| ask <question> \| cancel \| help \| <provider/model> [effort]]` | Configure, toggle, manually consult, or cancel the single-shot Model Advisor |
+| `/route [status \| pin <primary\|economy\|auto> \| explain \| help]` | Inspect route cost/turns, pin the branch tier, or explain recent routing decisions |
+| `/advisor [on \| off \| status \| reset \| ask <question> \| cancel \| help \| <provider/model\|tea/route> [effort]]` | Toggle, inspect, manually consult, or configure `team.advisor` (auto-gated when active model matches Advisor) |
 | `/web [status \| on \| off \| auto \| provider <auto\|deepseek\|kimi\|glm>]` | Inspect or toggle native `web_search` / `web_fetch` settings |
 | `/mcp [status \| catalog [registry] \| reconnect [server] \| login <server> \| logout <server> \| logs <server>]` | Open the inline unified MCP manager (`tea-mcp` bridges, OAuth / masked Bearer auth, Registry Catalog install, exposure modes, logs) or run quick actions |
 | `/context` | Open a read-only inline breakdown of active context tokens with drill-down inspection |
@@ -307,7 +321,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 
 | Command | Purpose |
 |---|---|
-| `/plan [start [<prompt>] \| <prompt> \| show \| approve [1..N] \| revise [feedback] \| export [path] \| status \| exit \| off \| help]` | Built-in read-only Plan Mode with private `<TEA_HOME>/plans/` artifact and inline review panel |
+| `/plan [start [<prompt>] \| <prompt> \| show \| approve [--compact\|--keep] [1..N] \| revise [feedback] \| export [path] \| status \| exit \| off \| help]` | Built-in read-only Plan Mode with `<TEA_HOME>/plans/` artifact, inline review panel, and automatic Leader ↔ Worker handoff |
 | `/goal [[--tokens <budget>] <objective> \| edit [--tokens <budget>] <objective> \| status \| pause \| resume \| clear \| stop]` | Bundled autonomous single-objective goal loop (`@narumitw/pi-goal`) |
 | `/agents [dashboard \| [@<agent>] <prompt> \| bg [@<agent>] <prompt> \| model ... \| effort ... \| resume <id> <prompt> \| steer <id> <msg> \| stop <id> \| history [id] \| list \| help]` | Open live subagent dashboard, configure overrides, or launch/resume/steer/stop subagents |
 | `/workflow` (`/wf`) `[list\|show\|new\|save\|run\|status\|answer\|amend\|stop\|resume\|attach\|detach]` | Inline TWL workflow dashboard, authoring, and controlled execution |
@@ -408,7 +422,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 
 - **Config, model, or web errors at startup**: Run `tea doctor` (or `tea doctor --json`). It exits `1` on corrupt JSON, missing `onMissing: "block"` gate binaries, misconfigured explicit `web` settings, or unresolved/unauthenticated subagent, routing, or advisor models.
 - **Repository gate blocked as untrusted**: Run `tea trust approve` in the repository root and confirm with `tea trust list`.
-- **`Security strip` warning from `.tea/config.json`**: Move non-gate settings (`mounts`, `subagents`, `routing`, `advisor`, `web`, `guardrails`, `compactionCache`, `display`, `piSettings`) to `~/.tea/tea.config.json` or `~/.tea/tea.local.json`.
+- **`Security strip` warning from `.tea/config.json`**: Move non-gate settings (`mounts`, `subagents`, `team`, `routing`, `advisor`, `web`, `voice`, `guardrails`, `compactionCache`, `display`, `piSettings`) to `~/.tea/tea.config.json` or `~/.tea/tea.local.json`.
 - **Prefer bundled `tea-stack` over `~/.agents`**: Set `"mounts": { "useUserAgents": false }` in `~/.tea/tea.config.json` and restart `tea`.
 
 ## Development & Verification

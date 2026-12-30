@@ -171,6 +171,7 @@ export function preflightVoicePolish(args: {
   }
   const modelRes = resolveVoicePolishModel({
     configuredModelRef: voiceCfg.polishModel,
+    teamFastModelRef: resolvedCfg.effective.team.fast?.model,
     sessionModel: readSelectedModel(ctx),
     registry: ctx.modelRegistry,
     routingRoutes: resolvedCfg.effective.routing?.routes ?? [],

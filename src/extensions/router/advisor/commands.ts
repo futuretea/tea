@@ -1,12 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveLocalConfigPath, resolveSharedConfigPath, resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../../../core/config-schema.js";
-import {
-  persistAdvisorConfig,
-  resolveAdvisorModel,
-} from "../../../core/config/advisor/config.js";
-import type { AdvisorModelRegistryLike } from "../../../core/config/advisor/engine.js";
+import { persistAdvisorConfig, resolveAdvisorTarget } from "../../../core/config/advisor/config.js";
 import { formatAdvisorStatusText } from "../../../core/config/advisor/render.js";
+import { parseTeaRouteIdFromRef } from "../../../core/config/routing/team-config.js";
+import { persistTeamRoleUpdate } from "../../../core/config/routing/team-store.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import { isInteractiveTuiMode } from "../../session/branch-state.js";
 import {
@@ -27,7 +25,7 @@ import {
 export { registerAdvisorManualRenderer };
 
 const ADVISOR_USAGE =
-  "Usage: /advisor [on | off | status | reset | ask <question> | cancel | help | <provider/model> [effort]]";
+  "Usage: /advisor [on | off | status | reset | ask <question> | cancel | help | <provider/model|tea/route> [effort]]";
 
 const ADVISOR_SUBCOMMANDS = [
   { value: "on", label: "on", description: "Enable autonomous Model Advisor on this branch" },
@@ -35,7 +33,7 @@ const ADVISOR_SUBCOMMANDS = [
   { value: "status", label: "status", description: "Show Advisor configuration and session usage" },
   { value: "ask ", label: "ask <question>", description: "Manually consult the Advisor model once" },
   { value: "cancel", label: "cancel", description: "Cancel an in-flight /advisor ask consultation" },
-  { value: "reset", label: "reset", description: "Reset branch overrides back to tea.config.json/tea.local.json" },
+  { value: "reset", label: "reset", description: "Reset branch overrides back to team config" },
   { value: "help", label: "help", description: "Show /advisor usage" },
 ] as const;
 
@@ -44,9 +42,11 @@ const VALID_EFFORT_SET = new Set<string>(VALID_SUBAGENT_EFFORTS);
 function buildStatusSnapshot(state: EffectiveAdvisorState, runtime: AdvisorSessionRuntime) {
   return {
     enabled: state.enabled,
+    active: state.active,
+    standbyReason: state.standbyReason,
     modelRef: state.model,
     effort: state.effort,
-    summaryModelRef: state.summaryModel,
+    teamFastModelRef: state.teamFastModelRef,
     maxContextChars: state.maxContextChars,
     maxCallsPerTurn: state.maxCallsPerTurn,
     source: state.source,
@@ -58,23 +58,16 @@ function buildStatusSnapshot(state: EffectiveAdvisorState, runtime: AdvisorSessi
   };
 }
 
-function maybeWarnSameAsMainModel(
-  ctx: ExtensionContext,
-  advisorModelRef: string,
-  advisorEffort: SubagentEffort | undefined,
-): void {
-  const main = ctx.model as { provider?: unknown; id?: unknown } | undefined;
-  if (typeof main?.provider !== "string" || typeof main?.id !== "string") return;
-  const mainRef = `${main.provider}/${main.id}`;
-  if (mainRef.toLowerCase() !== advisorModelRef.toLowerCase()) return;
-  const sessionThinking = (ctx as { thinkingLevel?: unknown }).thinkingLevel;
-  if (!advisorEffort || (typeof sessionThinking === "string" && sessionThinking.toLowerCase() === advisorEffort.toLowerCase())) {
+function maybeNotifyStandbyStatus(ctx: ExtensionContext, state: EffectiveAdvisorState, fallbackMsg: string): void {
+  if (state.standbyReason === "same-as-current" && state.model) {
     safeNotifyAdvisor(
       ctx,
-      `Note: advisor model (${advisorModelRef}) matches your current main model and effort. Consider pairing a stronger or different-provider model (or higher effort).`,
-      "warning",
+      `${fallbackMsg} (standby while current model matches ${sanitizeTerminalInlineText(state.model)}; auto-activates on Worker or another model).`,
+      "info",
     );
+    return;
   }
+  safeNotifyAdvisor(ctx, fallbackMsg, "info");
 }
 
 export function getAdvisorArgumentCompletions(prefix: string) {
@@ -84,17 +77,17 @@ export function getAdvisorArgumentCompletions(prefix: string) {
   return matched.length > 0 ? matched.map((c) => ({ ...c })) : null;
 }
 
-async function maybePersistInteractiveUpdate(args: {
+async function maybePersistAdvisorToggle(args: {
   ctx: ExtensionContext;
   env: NodeJS.ProcessEnv;
   runtime: AdvisorSessionRuntime;
   epoch: number;
   signal: AbortSignal;
-  update: { enabled: boolean; model?: string; effort?: SubagentEffort | null };
+  enabled: boolean;
   sessionSummary: string;
   savedPrefix: string;
 }): Promise<void> {
-  const { ctx, env, runtime, epoch, signal, update, sessionSummary, savedPrefix } = args;
+  const { ctx, env, runtime, epoch, signal, enabled, sessionSummary, savedPrefix } = args;
   const saveChoice = await promptSubagentSaveTarget(ctx.ui, env, signal);
   if (runtime.sessionEpoch !== epoch || signal.aborted) return;
   if (saveChoice.cancelled || !saveChoice.saveTarget) {
@@ -104,7 +97,7 @@ async function maybePersistInteractiveUpdate(args: {
   const teaHome = resolveTeaHome(env);
   const targetPath =
     saveChoice.saveTarget === "shared" ? resolveSharedConfigPath(teaHome, env) : resolveLocalConfigPath(teaHome);
-  const saved = await persistAdvisorConfig(targetPath, saveChoice.saveTarget, update);
+  const saved = await persistAdvisorConfig(targetPath, saveChoice.saveTarget, { enabled });
   if (runtime.sessionEpoch !== epoch || signal.aborted) return;
   if (!saved.ok) {
     safeNotifyAdvisor(ctx, `${sessionSummary} Failed to save: ${saved.error}`, "warning");
@@ -113,13 +106,58 @@ async function maybePersistInteractiveUpdate(args: {
   safeNotifyAdvisor(ctx, `${savedPrefix} and saved to ${saved.configPath}.`, "info");
 }
 
-function resolveModelSupportsReasoning(ctx: ExtensionContext, modelRef: string): boolean {
-  const resolved = resolveAdvisorModel(
+async function maybePersistAdvisorModel(args: {
+  ctx: ExtensionContext;
+  env: NodeJS.ProcessEnv;
+  runtime: AdvisorSessionRuntime;
+  epoch: number;
+  signal: AbortSignal;
+  model: string;
+  effort?: SubagentEffort;
+  sessionSummary: string;
+  savedPrefix: string;
+}): Promise<void> {
+  const { ctx, env, runtime, epoch, signal, model, effort, sessionSummary, savedPrefix } = args;
+  const saveChoice = await promptSubagentSaveTarget(ctx.ui, env, signal);
+  if (runtime.sessionEpoch !== epoch || signal.aborted) return;
+  if (saveChoice.cancelled || !saveChoice.saveTarget) {
+    maybeNotifyStandbyStatus(ctx, resolveEffectiveAdvisorState(ctx, env), sessionSummary);
+    return;
+  }
+  const teaHome = resolveTeaHome(env);
+  const targetPath =
+    saveChoice.saveTarget === "shared" ? resolveSharedConfigPath(teaHome, env) : resolveLocalConfigPath(teaHome);
+  const savedTeam = await persistTeamRoleUpdate(targetPath, saveChoice.saveTarget, "advisor", {
+    model,
+    ...(effort ? { effort } : {}),
+  });
+  if (runtime.sessionEpoch !== epoch || signal.aborted) return;
+  if (!savedTeam.ok) {
+    safeNotifyAdvisor(ctx, `${sessionSummary} Failed to save: ${savedTeam.error}`, "warning");
+    return;
+  }
+  const savedToggle = await persistAdvisorConfig(targetPath, saveChoice.saveTarget, { enabled: true });
+  if (runtime.sessionEpoch !== epoch || signal.aborted) return;
+  if (!savedToggle.ok) {
+    safeNotifyAdvisor(ctx, `${savedPrefix} to team.advisor, but failed to save advisor.enabled: ${savedToggle.error}`, "warning");
+    return;
+  }
+  maybeNotifyStandbyStatus(ctx, resolveEffectiveAdvisorState(ctx, env), `${savedPrefix} and saved to ${savedTeam.configPath}`);
+}
+
+function resolveModelSupportsReasoning(
+  ctx: ExtensionContext,
+  modelRef: string,
+  state: EffectiveAdvisorState,
+): boolean {
+  if (parseTeaRouteIdFromRef(modelRef)) return false;
+  const resolved = resolveAdvisorTarget({
     modelRef,
-    ctx.modelRegistry,
-    "Advisor",
-  );
-  if (!resolved.ok) return true;
+    routes: state.routingRoutes,
+    registry: ctx.modelRegistry,
+    label: "Advisor",
+  });
+  if (!resolved.ok || resolved.kind === "route") return false;
   return resolveSubagentModelEfforts(resolved.model).length > 1;
 }
 
@@ -136,7 +174,7 @@ async function applyInteractivePickerSelection(args: {
   skipSavePrompt?: boolean;
 }): Promise<void> {
   const { pi, ctx, env, runtime, epoch, signal, state, modelRef, pickedEffort, skipSavePrompt } = args;
-  const supportsReasoning = resolveModelSupportsReasoning(ctx, modelRef);
+  const supportsReasoning = resolveModelSupportsReasoning(ctx, modelRef, state);
   const effort: SubagentEffort | null | undefined = supportsReasoning ? (pickedEffort ?? state.effort) : null;
   const displayEffort = typeof effort === "string" ? effort : undefined;
   const label = `${modelRef}${displayEffort ? ` (${displayEffort})` : ""}`;
@@ -145,21 +183,22 @@ async function applyInteractivePickerSelection(args: {
     model: modelRef,
     ...(effort !== undefined ? { effort } : {}),
   });
-  syncAdvisorUiStatus(ctx, resolveEffectiveAdvisorState(ctx, env));
-  maybeWarnSameAsMainModel(ctx, modelRef, displayEffort);
+  const nextState = resolveEffectiveAdvisorState(ctx, env);
+  syncAdvisorUiStatus(ctx, nextState);
 
   if (skipSavePrompt) {
-    safeNotifyAdvisor(ctx, `Advisor enabled for this branch: ${label}.`, "info");
+    maybeNotifyStandbyStatus(ctx, nextState, `Advisor set for this branch: ${label}`);
     return;
   }
-  await maybePersistInteractiveUpdate({
+  await maybePersistAdvisorModel({
     ctx,
     env,
     runtime,
     epoch,
     signal,
-    update: { enabled: true, model: modelRef, ...(effort !== undefined ? { effort } : {}) },
-    sessionSummary: `Advisor enabled for this branch: ${label}.`,
+    model: modelRef,
+    effort: displayEffort,
+    sessionSummary: `Advisor set for this branch: ${label}`,
     savedPrefix: `Advisor set to ${label}`,
   });
 }
@@ -183,32 +222,33 @@ async function handleInteractiveAdvisorPicker(
   try {
     const picked = await pickSubagentModelWithEffortCascade({
       ctx,
-      title: "Select Advisor Model",
+      title: "Select Advisor Model (or Smart Route)",
       targetLabel: "advisor",
       customGroups: loadModelGroupsSafe(ctx.cwd, env),
       currentModelRef: state.model,
       currentEffort: state.effort,
       clearLabel: "(disable advisor)",
+      allowTeaVirtualRoutes: true,
       signal: pickerController.signal,
       env,
     });
     if (runtime.sessionEpoch !== epoch || pickerController.signal.aborted) return;
     if (picked.kind === "cancel") return;
     if (picked.kind === "no_models") {
-      safeNotifyAdvisor(ctx, "No authenticated physical models found in model registry.", "warning");
+      safeNotifyAdvisor(ctx, "No authenticated models found in model registry.", "warning");
       return;
     }
 
     if (picked.kind === "clear") {
       updateSessionAdvisorOverride(pi, ctx, { enabled: false });
       syncAdvisorUiStatus(ctx, resolveEffectiveAdvisorState(ctx, env));
-      await maybePersistInteractiveUpdate({
+      await maybePersistAdvisorToggle({
         ctx,
         env,
         runtime,
         epoch,
         signal: pickerController.signal,
-        update: { enabled: false },
+        enabled: false,
         sessionSummary: "Advisor disabled for this branch.",
         savedPrefix: "Advisor disabled",
       });
@@ -232,6 +272,39 @@ async function handleInteractiveAdvisorPicker(
   }
 }
 
+function validateAdvisorEffortArg(args: {
+  ctx: ExtensionContext;
+  canonicalRef: string;
+  isRoute: boolean;
+  supportedEfforts: readonly SubagentEffort[];
+  effortArg: string | undefined;
+  fallbackEffort: SubagentEffort | undefined;
+}): { ok: true; effortPatch: SubagentEffort | null | undefined; nextEffort: SubagentEffort | undefined } | { ok: false } {
+  const { ctx, canonicalRef, isRoute, supportedEfforts, effortArg, fallbackEffort } = args;
+  const supportsReasoning = !isRoute && supportedEfforts.length > 1;
+  if (effortArg && !supportsReasoning) {
+    safeNotifyAdvisor(
+      ctx,
+      isRoute
+        ? `Smart route ${sanitizeTerminalInlineText(canonicalRef)} manages its own tier effort; ignoring "${effortArg}".`
+        : `Model ${sanitizeTerminalInlineText(canonicalRef)} does not support reasoning effort; ignoring "${effortArg}".`,
+      "warning",
+    );
+  } else if (effortArg && !supportedEfforts.includes(effortArg as SubagentEffort)) {
+    safeNotifyAdvisor(
+      ctx,
+      `Effort "${effortArg}" is not supported by ${sanitizeTerminalInlineText(canonicalRef)} (supported: ${supportedEfforts.join(", ")}).`,
+      "warning",
+    );
+    return { ok: false };
+  }
+  return {
+    ok: true,
+    effortPatch: supportsReasoning ? (effortArg as SubagentEffort | undefined) : null,
+    nextEffort: supportsReasoning ? ((effortArg as SubagentEffort | undefined) ?? fallbackEffort) : undefined,
+  };
+}
+
 async function handleAdvisorModelArg(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -240,55 +313,36 @@ async function handleAdvisorModelArg(
 ): Promise<void> {
   const modelArg = rawParts[0] ?? "";
   const effortArg = rawParts[1]?.toLowerCase();
-  if (rawParts.length > 2) {
-    safeNotifyAdvisor(ctx, ADVISOR_USAGE, "warning");
-    return;
-  }
+  if (rawParts.length > 2) { safeNotifyAdvisor(ctx, ADVISOR_USAGE, "warning"); return; }
   if (effortArg && !VALID_EFFORT_SET.has(effortArg)) {
     safeNotifyAdvisor(ctx, `Invalid effort "${effortArg}". Valid values: ${VALID_SUBAGENT_EFFORTS.join(", ")}.`, "warning");
     return;
   }
-  const resolved = resolveAdvisorModel(
-    modelArg,
-    ctx.modelRegistry,
-    "Advisor",
-  );
-  if (!resolved.ok) {
-    safeNotifyAdvisor(ctx, `[advisor] ${resolved.error}`, "error");
-    return;
-  }
-
-  const canonicalRef = `${resolved.model.provider}/${resolved.model.id}`;
   const state = resolveEffectiveAdvisorState(ctx, env);
-  const supportedEfforts = resolveSubagentModelEfforts(resolved.model);
-  const supportsReasoning = supportedEfforts.length > 1;
-  if (effortArg && !supportsReasoning) {
-    safeNotifyAdvisor(ctx, `Model ${sanitizeTerminalInlineText(canonicalRef)} does not support reasoning effort; ignoring "${effortArg}".`, "warning");
-  } else if (effortArg && !supportedEfforts.includes(effortArg as SubagentEffort)) {
-    safeNotifyAdvisor(
-      ctx,
-      `Effort "${effortArg}" is not supported by ${sanitizeTerminalInlineText(canonicalRef)} (supported: ${supportedEfforts.join(", ")}).`,
-      "warning",
-    );
-    return;
-  }
-  const effortPatch: SubagentEffort | null | undefined = supportsReasoning
-    ? (effortArg as SubagentEffort | undefined)
-    : null;
-  const nextEffort = supportsReasoning
-    ? ((effortArg as SubagentEffort | undefined) ?? state.effort)
-    : undefined;
+  const resolved = resolveAdvisorTarget({
+    modelRef: modelArg, routes: state.routingRoutes, registry: ctx.modelRegistry, label: "Advisor",
+  });
+  if (!resolved.ok) { safeNotifyAdvisor(ctx, `[advisor] ${resolved.error}`, "error"); return; }
+
+  const isRoute = resolved.kind === "route";
+  const canonicalRef = isRoute ? resolved.routeRef : resolved.modelRef;
+  const supportedEfforts = isRoute ? ["off" as SubagentEffort] : resolveSubagentModelEfforts(resolved.model);
+  const checked = validateAdvisorEffortArg({
+    ctx, canonicalRef, isRoute, supportedEfforts, effortArg, fallbackEffort: state.effort,
+  });
+  if (!checked.ok) return;
+
   updateSessionAdvisorOverride(pi, ctx, {
     enabled: true,
     model: canonicalRef,
-    ...(effortPatch !== undefined ? { effort: effortPatch } : {}),
+    ...(checked.effortPatch !== undefined ? { effort: checked.effortPatch } : {}),
   });
-  syncAdvisorUiStatus(ctx, resolveEffectiveAdvisorState(ctx, env));
-  maybeWarnSameAsMainModel(ctx, canonicalRef, nextEffort);
-  safeNotifyAdvisor(
+  const nextState = resolveEffectiveAdvisorState(ctx, env);
+  syncAdvisorUiStatus(ctx, nextState);
+  maybeNotifyStandbyStatus(
     ctx,
-    `Advisor enabled on this branch: ${sanitizeTerminalInlineText(canonicalRef)}${nextEffort ? ` (${nextEffort})` : ""}. Run /advisor to save persistently.`,
-    "info",
+    nextState,
+    `Advisor set on this branch: ${sanitizeTerminalInlineText(canonicalRef)}${checked.nextEffort ? ` (${checked.nextEffort})` : ""}. Use /team to save persistently`,
   );
 }
 
@@ -331,7 +385,12 @@ function handleNoArgAdvisorSubcommand(
   updateSessionAdvisorOverride(pi, ctx, { reset: true });
   const next = resolveEffectiveAdvisorState(ctx, env);
   syncAdvisorUiStatus(ctx, next);
-  safeNotifyAdvisor(ctx, `Advisor reset to config defaults (${next.enabled ? `enabled: ${next.model ?? "unset"}` : "disabled"}).`, "info");
+  const desc = !next.enabled
+    ? "disabled"
+    : next.active
+      ? `active: ${next.model ?? "unset"}`
+      : `standby (${next.standbyReason ?? "inactive"}: ${next.model ?? "unset"})`;
+  safeNotifyAdvisor(ctx, `Advisor reset to team config (${desc}).`, "info");
   return true;
 }
 
@@ -343,7 +402,7 @@ export function registerAdvisorCommands(
   registerAdvisorManualRenderer(pi);
 
   pi.registerCommand("advisor", {
-    description: "Configure or consult Model Advisor: /advisor [on | off | status | reset | ask <question> | cancel | help | <provider/model> [effort]]",
+    description: "Configure or consult Model Advisor: /advisor [on | off | status | reset | ask <question> | cancel | help | <provider/model|tea/route> [effort]]",
     getArgumentCompletions: getAdvisorArgumentCompletions,
     async handler(args, ctx) {
       const trimmed = args.trim();
@@ -367,18 +426,21 @@ export function registerAdvisorCommands(
           await handleInteractiveAdvisorPicker(pi, ctx, env, runtime);
           return;
         }
-        const resolved = resolveAdvisorModel(
-          current.model,
-          ctx.modelRegistry,
-          "Advisor",
-        );
+        const resolved = resolveAdvisorTarget({
+          modelRef: current.model,
+          routes: current.routingRoutes,
+          registry: ctx.modelRegistry,
+          label: "Advisor",
+        });
         if (!resolved.ok) {
           safeNotifyAdvisor(ctx, `[advisor] ${resolved.error}`, "error");
           return;
         }
         updateSessionAdvisorOverride(pi, ctx, { enabled: true });
-        syncAdvisorUiStatus(ctx, resolveEffectiveAdvisorState(ctx, env));
-        safeNotifyAdvisor(ctx, `Advisor enabled on this branch: ${resolved.model.provider}/${resolved.model.id}.`, "info");
+        const nextState = resolveEffectiveAdvisorState(ctx, env);
+        syncAdvisorUiStatus(ctx, nextState);
+        const ref = resolved.kind === "route" ? resolved.routeRef : resolved.modelRef;
+        maybeNotifyStandbyStatus(ctx, nextState, `Advisor enabled on this branch: ${ref}`);
         return;
       }
 

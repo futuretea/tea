@@ -75,6 +75,7 @@ function loadCatalogContext(cwd: string, env: NodeJS.ProcessEnv) {
     cwd,
     undefined,
     effective.mounts.packs,
+    { includeBuiltinTeamRoles: true },
   ).agents;
   const catalog = discoverWorkflowCatalog({ cwd, teaHome, packWorkflowDirs: unified.mounts.workflowDirs });
   return { teaHome, effective, mountedSkillNames, mountedAgents, catalog };

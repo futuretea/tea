@@ -2,6 +2,12 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [Unreleased]
+
+- Add unified `team` role models (`leader`, `worker`, `advisor`, `reviewer`, `planReviewer`, `securityReviewer`, `fast`, `planHandoff`), built-in team subagents, `team.fast` inheritance (`promptSuggestion`/`voice`/advisor summary), and a 3-tab `/team` panel (`Team`/`Routes`/`Advanced`) with a visual Smart Route builder.
+- Upgrade `routing.routes` to support pure HA failover (optional `economy`), warm-context/workflow `primary` stickiness, review/advisor `noEconomy`, and native subagent `tea/<id>` execution; enable auto-gated `advisor.enabled: true` and `/plan approve` Leader↔Worker compact handoff (`--compact`/`--keep`).
+- **Breaking (0.x)**: Removed `advisor.{model,effort,summaryModel}` and `subagents.{defaultModel,defaultEffort,defaultThinkingLevel}` (now blocking `tea doctor` errors) — migrate to `team.advisor`, `team.fast`, and `team.worker`/`team.reviewer`.
+
 ## [0.24.0] - 2026-12-29
 
 - Add KV-cache-safe lazy hierarchical disclosure for workspace `REVIEW.md` (inline) and `CONTRACT.md` (compact outline pointers), and inject user global rules plus deduplicated lazy workspace context into isolated subagents across same-session `resume`.

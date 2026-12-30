@@ -84,6 +84,10 @@ export interface SubagentRequest {
   softTimeoutRatio?: number;
   signal?: AbortSignal;
   model?: unknown;
+  /** Optional policy-scoped virtual route target registered via extraExtensionFactories inside the child session. */
+  virtualModelTarget?: { readonly provider: string; readonly id: string; readonly displayRef?: string };
+  /** Optional extra child-session extension factories (e.g. Tea smart-route registration from router/index.ts). */
+  extraExtensionFactories?: ReadonlyArray<(pi: ExtensionAPI) => void>;
   thinkingLevel?: SubagentEffort;
   effortPolicy?: SubagentEffortPolicy;
   modelRuntime?: ModelRuntime;
@@ -493,6 +497,26 @@ function buildResumeSnapshotFields(
   };
 }
 
+function resolveReportedSubagentModel(
+  request: SubagentRequest,
+  session: AgentSession | undefined,
+  seededMessageCount: number,
+  requestedModelRef: string | undefined,
+): string | undefined {
+  if (!request.virtualModelTarget) {
+    return formatModelRef(session?.model) ?? requestedModelRef;
+  }
+  const msgs = session?.messages ?? [];
+  for (let i = msgs.length - 1; i >= seededMessageCount; i -= 1) {
+    const msg = msgs[i] as { role?: unknown; provider?: unknown; model?: unknown } | undefined;
+    if (msg?.role !== "assistant") continue;
+    const provider = typeof msg.provider === "string" ? msg.provider.trim() : "";
+    const model = typeof msg.model === "string" ? msg.model.trim() : "";
+    if (provider && model) return `${provider}/${model}`;
+  }
+  return request.virtualModelTarget.displayRef ?? requestedModelRef;
+}
+
 export function buildSubagentResult(args: {
   status: SubagentRunStatus;
   start: number;
@@ -524,7 +548,7 @@ export function buildSubagentResult(args: {
     toolsAllowed: tools,
     capability,
     agent: request.agentName,
-    model: formatModelRef(session?.model) ?? requestedModelRef,
+    model: resolveReportedSubagentModel(request, session, seededMessageCount, requestedModelRef),
     effort: session?.thinkingLevel ?? request.thinkingLevel,
     effortPolicy: request.effortPolicy,
     loadedSkills,

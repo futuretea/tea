@@ -3,7 +3,7 @@ import { matchesKey } from "@earendil-works/pi-tui";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import type { EffectsDisplayMode, ModelGroupConfig } from "../../core/config-schema.js";
 import { groupModels } from "../../core/config/model-groups.js";
-import { isVirtualModelLike } from "../../core/config/routing/config.js";
+import { isTeaVirtualRouteModel, isVirtualModelLike } from "../../core/config/routing/config.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import {
   type TuiMouseEventLike,
@@ -310,7 +310,7 @@ class TeaGroupedModelPickerComponent {
 export function createModelRegistryRefresher(
   registry: unknown,
   env: NodeJS.ProcessEnv = process.env,
-  options?: { readonly excludeVirtual?: boolean },
+  options?: { readonly excludeVirtual?: boolean; readonly allowTeaVirtualRoutes?: boolean },
 ): ModelPickerRefresher | undefined {
   const reg = registry as {
     refresh?: (opts?: { force?: boolean; signal?: AbortSignal }) => Promise<{ aborted?: boolean; errors?: ReadonlyMap<string, unknown> } | undefined>;
@@ -340,13 +340,24 @@ interface PickerModelRegistryLike {
   hasConfiguredAuth?: (model: unknown) => boolean;
 }
 
+function isVirtualModelAllowedInPicker(
+  raw: unknown,
+  excludeVirtual: boolean,
+  allowTeaVirtualRoutes: boolean,
+): boolean {
+  if (!isVirtualModelLike(raw)) return true;
+  if (allowTeaVirtualRoutes) return isTeaVirtualRouteModel(raw);
+  return !excludeVirtual;
+}
+
 function toAuthenticatedPickerModelItem(
   raw: { provider?: unknown; id?: unknown; name?: unknown; reasoning?: unknown } | undefined,
   reg: PickerModelRegistryLike,
   excludeVirtual: boolean,
+  allowTeaVirtualRoutes: boolean,
 ): PickerModelItem | null {
   if (!raw || typeof raw.provider !== "string" || typeof raw.id !== "string") return null;
-  if (excludeVirtual && isVirtualModelLike(raw)) return null;
+  if (!isVirtualModelAllowedInPicker(raw, excludeVirtual, allowTeaVirtualRoutes)) return null;
   const provider = raw.provider.trim();
   const id = raw.id.trim();
   if (!provider || !id) return null;
@@ -363,15 +374,16 @@ function toAuthenticatedPickerModelItem(
 
 export function listAuthenticatedPickerModels(
   registry: unknown,
-  options?: { readonly excludeVirtual?: boolean },
+  options?: { readonly excludeVirtual?: boolean; readonly allowTeaVirtualRoutes?: boolean },
 ): PickerModelItem[] {
   const reg = registry as PickerModelRegistryLike | undefined;
   if (!reg || typeof reg.getAll !== "function") return [];
   const excludeVirtual = Boolean(options?.excludeVirtual);
+  const allowTeaVirtualRoutes = Boolean(options?.allowTeaVirtualRoutes);
   const seen = new Set<string>();
   const out: PickerModelItem[] = [];
   for (const raw of reg.getAll()) {
-    const item = toAuthenticatedPickerModelItem(raw, reg, excludeVirtual);
+    const item = toAuthenticatedPickerModelItem(raw, reg, excludeVirtual, allowTeaVirtualRoutes);
     if (!item) continue;
     const key = item.ref.toLowerCase();
     if (seen.has(key)) continue;

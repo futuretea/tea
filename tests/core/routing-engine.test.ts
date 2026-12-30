@@ -24,7 +24,9 @@ import {
 
 const CONTROL_CHAR_EXCEPT_NEWLINE_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
-function makeCrossModelRoute(overrides: Partial<RouteDefinitionConfig> = {}): RouteDefinitionConfig {
+type TwoTierRoute = RouteDefinitionConfig & { economy: NonNullable<RouteDefinitionConfig["economy"]> };
+
+function makeCrossModelRoute(overrides: Partial<RouteDefinitionConfig> = {}): TwoTierRoute {
   return {
     id: "auto",
     name: "Auto Router",
@@ -34,10 +36,10 @@ function makeCrossModelRoute(overrides: Partial<RouteDefinitionConfig> = {}): Ro
     primarySkills: ["review-code", "review-security"],
     primaryPatterns: ["schema migration", "c++"],
     ...overrides,
-  };
+  } as TwoTierRoute;
 }
 
-function makeDualEffortRoute(overrides: Partial<RouteDefinitionConfig> = {}): RouteDefinitionConfig {
+function makeDualEffortRoute(overrides: Partial<RouteDefinitionConfig> = {}): TwoTierRoute {
   return {
     id: "auto-effort",
     name: "Dual Effort Router",
@@ -47,7 +49,7 @@ function makeDualEffortRoute(overrides: Partial<RouteDefinitionConfig> = {}): Ro
     primarySkills: ["review-code"],
     primaryPatterns: [],
     ...overrides,
-  };
+  } as TwoTierRoute;
 }
 
 function makeBranchState(overrides: Partial<TeaRouteBranchState> = {}): TeaRouteBranchState {

@@ -160,7 +160,7 @@ export async function handleManualAdvisorAsk(
     const result = await runAdvisorConsultation({
       modelRef: state.model,
       effort: state.effort,
-      summaryModelRef: state.summaryModel,
+      teamFastModelRef: state.teamFastModelRef,
       maxContextChars: state.maxContextChars,
       entries: readAdvisorContextEntries(ctx),
       request: { question: trimmed, manual: true },

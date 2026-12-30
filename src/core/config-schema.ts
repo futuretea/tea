@@ -3,13 +3,55 @@ export type SkillTier = "always" | "manual" | "disabled";
 export type GateTrigger = "before_settle" | "pre_commit" | "manual";
 export type SubagentCapability = "readonly" | "readonly-shell" | "shell" | "write";
 export type SubagentEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type TeamRoleKey =
+  | "leader"
+  | "worker"
+  | "advisor"
+  | "reviewer"
+  | "planReviewer"
+  | "securityReviewer"
+  | "fast";
+export type TeamSubagentRole = "worker" | "reviewer" | "planReviewer" | "securityReviewer";
+export type TeamPlanHandoffMode = "compact" | "keep";
 
 export const VALID_SUBAGENT_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const TEAM_ROLE_KEYS = [
+  "leader",
+  "worker",
+  "advisor",
+  "reviewer",
+  "planReviewer",
+  "securityReviewer",
+  "fast",
+] as const;
+export const TEAM_SUBAGENT_ROLES = [
+  "worker",
+  "reviewer",
+  "planReviewer",
+  "securityReviewer",
+] as const;
+
+export interface TeamSlotConfig {
+  model: string;
+  effort?: SubagentEffort;
+}
+
+export interface TeamConfig {
+  leader?: TeamSlotConfig;
+  worker?: TeamSlotConfig;
+  advisor?: TeamSlotConfig;
+  reviewer?: TeamSlotConfig;
+  planReviewer?: TeamSlotConfig;
+  securityReviewer?: TeamSlotConfig;
+  fast?: TeamSlotConfig;
+  planHandoff?: TeamPlanHandoffMode;
+}
 
 export interface SubagentProfileConfig {
   capability: SubagentCapability;
   /** Non-enumerable marker set to false when capability was backfilled rather than explicitly configured. */
   capabilityExplicit?: boolean;
+  role?: TeamSubagentRole;
   model?: string;
   effort?: SubagentEffort;
   maxTurns?: number;
@@ -19,8 +61,6 @@ export interface SubagentProfileConfig {
 
 export interface SubagentsConfig {
   defaultCapability: SubagentCapability;
-  defaultModel?: string;
-  defaultEffort?: SubagentEffort;
   profiles: Record<string, SubagentProfileConfig>;
 }
 
@@ -131,10 +171,11 @@ export interface RouteClassifierConfig {
 export interface RouteDefinitionConfig {
   id: string;
   name: string;
-  economy: RouteTierConfig;
+  economy?: RouteTierConfig;
   primary: RouteTierConfig;
   fallback: string[];
   classifier?: RouteClassifierConfig;
+  stickyPrimaryTokens?: number;
   primarySkills: string[];
   primaryPatterns: string[];
 }
@@ -166,9 +207,6 @@ export interface WebConfig {
 
 export interface AdvisorConfig {
   enabled: boolean;
-  model?: string;
-  effort?: SubagentEffort;
-  summaryModel?: string;
   maxContextChars: number;
   maxCallsPerTurn: number;
 }
@@ -294,6 +332,7 @@ export interface TeaEffectiveConfig {
   autoUpdate: AutoUpdateConfig;
   compactionCache: CompactionCacheConfig;
   models: ModelsConfig;
+  team: TeamConfig;
   routing: RoutingConfig;
   web: WebConfig;
   advisor: AdvisorConfig;

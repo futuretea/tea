@@ -149,10 +149,6 @@ type EffectiveSubagentModelArgs = Parameters<typeof resolveEffectiveSubagentMode
   readonly routingRoutes?: readonly RouteDefinitionConfig[];
 };
 
-type EffectiveSubagentModelResult =
-  | { ok: true; model: unknown; thinkingLevel?: SubagentEffort }
-  | { ok: false; error: string };
-
 const resolvePromptSuggestionModelWithRoutes = (args: PromptSuggestionResolveArgs) =>
   resolvePromptSuggestionModel<TestModel>(args);
 
@@ -162,7 +158,7 @@ const createModelRegistryRefresherWithOptions = createModelRegistryRefresher as 
 
 const resolveEffectiveSubagentModelWithRouting = (
   args: EffectiveSubagentModelArgs,
-): EffectiveSubagentModelResult => resolveEffectiveSubagentModel(args) as EffectiveSubagentModelResult;
+) => resolveEffectiveSubagentModel(args);
 
 describe("subagent capability to route consumer tier mapping", () => {
   it("maps readonly capabilities to economy and mutating capabilities to primary", () => {
@@ -429,12 +425,20 @@ describe("model picker and completion filtering for virtual routes", () => {
     expect(refreshedRefs).toEqual(["anthropic/claude-sonnet-4-6", "openai/gpt-4.1-mini"]);
   });
 
-  it("excludes virtual routes from listAuthenticatedModelRefs for subagent command completions", () => {
-    const registry = makeRegistry(models);
+  it("includes Tea smart routes while excluding third-party virtual models in listAuthenticatedModelRefs", () => {
+    const foreignVirtual: TestModel = {
+      provider: "thirdparty",
+      id: "router",
+      name: "Third-Party Virtual Router",
+      api: VIRTUAL_MODEL_API,
+      authed: true,
+    };
+    const registry = makeRegistry([...models, foreignVirtual]);
 
     const completionRefs = listAuthenticatedModelRefs(registry);
-    expect(completionRefs).not.toContain("tea/auto");
-    expect(completionRefs).toEqual(["anthropic/claude-sonnet-4-6", "openai/gpt-4.1-mini"]);
+    expect(completionRefs).toContain("tea/auto");
+    expect(completionRefs).not.toContain("thirdparty/router");
+    expect(completionRefs).toEqual(["anthropic/claude-sonnet-4-6", "openai/gpt-4.1-mini", "tea/auto"]);
   });
 });
 
@@ -520,14 +524,15 @@ describe("effective subagent model resolution with virtual session models", () =
     });
     expect(fromRoleCard).toMatchObject({ ok: true, model: EXPLICIT_PHYSICAL_MODEL });
 
-    const fromConfigDefault = resolveEffectiveSubagentModelWithRouting({
-      configDefaultModel: "anthropic/claude-haiku-4-5",
+    const fromTeamWorker = resolveEffectiveSubagentModelWithRouting({
+      card: { name: "worker", teamRole: "worker" },
+      team: { worker: { model: "anthropic/claude-haiku-4-5" } },
       overrides: createEmptySessionOverrides(),
       ctx,
       capability: "write",
       routingRoutes: [AUTO_ROUTE],
     });
-    expect(fromConfigDefault).toMatchObject({ ok: true, model: EXPLICIT_PHYSICAL_MODEL });
+    expect(fromTeamWorker).toMatchObject({ ok: true, model: EXPLICIT_PHYSICAL_MODEL });
 
     const virtualDefaultOverride = resolveEffectiveSubagentModelWithRouting({
       overrides: { defaultModel: "tea/auto", profiles: {} },
@@ -535,45 +540,35 @@ describe("effective subagent model resolution with virtual session models", () =
       capability: "readonly",
       routingRoutes: [AUTO_ROUTE],
     });
-    expect(virtualDefaultOverride.ok).toBe(false);
-    if (!virtualDefaultOverride.ok) {
-      expect(virtualDefaultOverride.error).toMatch(/virtual|physical/i);
+    expect(virtualDefaultOverride.ok).toBe(true);
+    if (virtualDefaultOverride.ok) {
+      expect(virtualDefaultOverride.routeBinding?.route.id).toBe("auto");
     }
 
     const virtualRoleCard = resolveEffectiveSubagentModelWithRouting({
-      card: { name: "reviewer", model: "tea/auto" },
+      card: { name: "code-reviewer", model: "tea/auto" },
       overrides: createEmptySessionOverrides(),
       ctx,
       capability: "readonly",
       routingRoutes: [AUTO_ROUTE],
     });
-    expect(virtualRoleCard.ok).toBe(false);
-    if (!virtualRoleCard.ok) {
-      expect(virtualRoleCard.error).toMatch(/virtual|physical/i);
+    expect(virtualRoleCard.ok).toBe(true);
+    if (virtualRoleCard.ok) {
+      expect(virtualRoleCard.routeBinding?.route.id).toBe("auto");
+      expect(virtualRoleCard.routeBinding?.noEconomy).toBe(true);
     }
 
-    const virtualRoleOverride = resolveEffectiveSubagentModelWithRouting({
-      card: { name: "reviewer" },
-      overrides: { profiles: { reviewer: { model: "tea/auto" } } },
-      ctx,
-      capability: "readonly",
-      routingRoutes: [AUTO_ROUTE],
-    });
-    expect(virtualRoleOverride.ok).toBe(false);
-    if (!virtualRoleOverride.ok) {
-      expect(virtualRoleOverride.error).toMatch(/virtual|physical/i);
-    }
-
-    const virtualConfigDefault = resolveEffectiveSubagentModelWithRouting({
-      configDefaultModel: "tea/auto",
+    const virtualUnknownRoute = resolveEffectiveSubagentModelWithRouting({
+      card: { name: "worker", teamRole: "worker" },
+      team: { worker: { model: "tea/unknown-route" } },
       overrides: createEmptySessionOverrides(),
       ctx,
       capability: "write",
       routingRoutes: [AUTO_ROUTE],
     });
-    expect(virtualConfigDefault.ok).toBe(false);
-    if (!virtualConfigDefault.ok) {
-      expect(virtualConfigDefault.error).toMatch(/virtual|physical/i);
+    expect(virtualUnknownRoute.ok).toBe(false);
+    if (!virtualUnknownRoute.ok) {
+      expect(virtualUnknownRoute.error).toMatch(/unknown smart route/i);
     }
   });
 });

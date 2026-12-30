@@ -182,10 +182,11 @@ function setupAgentsFixture() {
     join(teaHome, "tea.config.json"),
     JSON.stringify({
       mounts: { agents: [agentsDir] },
+      team: {
+        worker: { model: "prov/cfg-default", effort: "low" },
+      },
       subagents: {
         defaultCapability: "readonly",
-        defaultModel: "prov/cfg-default",
-        defaultEffort: "low",
         profiles: {
           review: { capability: "readonly-shell", model: "prov/review-cfg", effort: "high" },
           helper: { capability: "readonly" },
@@ -233,11 +234,16 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     expect(h.commands.has("subagent-model")).toBe(false);
     expect(h.commands.has("subagent-effort")).toBe(false);
 
-    // Baseline: config default applies to unconfigured roles; profile config applies to @review
+    // Baseline: team.worker applies to built-in @worker; profile config applies to @review; non-role @helper inherits parent
+    const baseWorker = await runPreAbortedSubagent(h.tools, { agent: "worker", prompt: "code" }, ctx);
+    expect(baseWorker.details?.model).toBe("prov/cfg-default");
+    expect(baseWorker.details?.effort).toBe("low");
+    expect(baseWorker.details?.effortPolicy).toBe("config_default");
+
     const baseHelper = await runPreAbortedSubagent(h.tools, { agent: "helper", prompt: "read" }, ctx);
-    expect(baseHelper.details?.model).toBe("prov/cfg-default");
-    expect(baseHelper.details?.effort).toBe("low");
-    expect(baseHelper.details?.effortPolicy).toBe("config_default");
+    expect(baseHelper.details?.model).toBe("parent/parent-main");
+    expect(baseHelper.details?.effort).toBe("minimal");
+    expect(baseHelper.details?.effortPolicy).toBe("inherit_parent");
 
     const baseReview = await runPreAbortedSubagent(h.tools, { agent: "review", prompt: "audit" }, ctx);
     expect(baseReview.details?.model).toBe("prov/review-cfg");
@@ -293,7 +299,7 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     // `clear` clears default slot only; @review override remains intact; effort remains intact
     await h.runCmd("agents", "model clear", ctx);
     const afterDefaultClearHelper = await runPreAbortedSubagent(h.tools, { agent: "helper", prompt: "read" }, ctx);
-    expect(afterDefaultClearHelper.details?.model).toBe("prov/cfg-default");
+    expect(afterDefaultClearHelper.details?.model).toBe("parent/parent-main");
     expect(afterDefaultClearHelper.details?.effort).toBe("medium");
     const afterDefaultClearReview = await runPreAbortedSubagent(h.tools, { agent: "review", prompt: "audit" }, ctx);
     expect(afterDefaultClearReview.details?.model).toBe("prov/review-session");
@@ -304,9 +310,8 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     expect(afterAllModelClear.details?.model).toBe("prov/review-cfg");
     expect(afterAllModelClear.details?.effort).toBe("xhigh");
 
-    // Clearing config defaults too causes an anonymous default subagent (no `agent`) to inherit parent model & thinkingLevel
-    await h.runCmd("agents", "model clear --save", ctx);
-    await h.runCmd("agents", "effort clear --all --save", ctx);
+    // Clearing session effort overrides causes an anonymous default subagent (no `agent`) to inherit parent model & thinkingLevel
+    await h.runCmd("agents", "effort clear --all", ctx);
     const inheritedAnon = await runPreAbortedSubagent(h.tools, { prompt: "anonymous task" }, ctx);
     expect(inheritedAnon.details?.model).toBe("parent/parent-main");
     expect(inheritedAnon.details?.effort).toBe("minimal");
@@ -403,13 +408,13 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     await h.runCmd("agents", "model @review", ctx);
     expect(h.statuses.get("tea-subagent-overrides")).toBe("[subagent: @review=review-session]");
 
-    // Interactive picker: select effort -> choose "Save to tea.local.json (local override)"
+    // Interactive picker: select effort for @helper -> choose "Save to tea.local.json (local override)"
     h.selectQueue.push("max", "Save to tea.local.json (local override)");
-    await h.runCmd("agents", "effort", ctx);
+    await h.runCmd("agents", "effort @helper", ctx);
     const localCfg = JSON.parse(readFileSync(join(teaHome, "tea.local.json"), "utf8")) as {
-      subagents?: { defaultEffort?: string };
+      subagents?: { profiles?: Record<string, { effort?: string }> };
     };
-    expect(localCfg.subagents?.defaultEffort).toBe("max");
+    expect(localCfg.subagents?.profiles?.helper?.effort).toBe("max");
 
     // before_agent_start injects updated [tea-agents] catalog idempotently
     const sections: Record<string, string> = {};
@@ -423,7 +428,7 @@ describe("session & persistent /agents model and /agents effort commands", () =>
       } as unknown as BeforeAgentStartEvent,
       ctx,
     );
-    expect(sections.tea_agents).toContain("effort=max");
+    expect(sections.tea_agents).toContain("helper [readonly, effort=max]");
     expect(sections.tea_agents).toContain("review [readonly-shell, model=prov/review-session, effort=high]");
 
     // Simulate reload: session_start restores status badge from persisted session entries
@@ -770,14 +775,14 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     expect(dash.agents.find((a) => a.name === "reader")).toMatchObject({ modelLabel: "prov/eco", effortLabel: "low" });
     expect(dash.agents.find((a) => a.name === "writer")).toMatchObject({ modelLabel: "prov/pri", effortLabel: "high" });
 
-    // 5. Completions and interactive picker exclude tea/auto; explicit /agents model tea/auto fails closed
+    // 5. Completions include tea/auto (Tea smart routes are supported for subagents); explicit /agents model tea/auto succeeds while unknown routes fail closed
     const comps = h.commands.get("agents")!.getArgumentCompletions!("model ") ?? [];
-    expect(comps.some((c) => c.value.includes("tea/auto"))).toBe(false);
+    expect(comps.some((c) => c.value === "model tea/auto")).toBe(true);
     expect(comps.some((c) => c.value === "model prov/eco")).toBe(true);
 
-    await h.runCmd("agents", "model tea/auto", ctx);
+    await h.runCmd("agents", "model tea/nonexistent-route", ctx);
     expect(h.notifications.at(-1)?.level).toBe("warning");
-    expect(h.notifications.at(-1)?.message).toMatch(/virtual|physical/i);
+    expect(h.notifications.at(-1)?.message).toMatch(/unknown smart route/i);
 
     h.selectPrompts.length = 0;
     h.selectQueue.push(undefined);

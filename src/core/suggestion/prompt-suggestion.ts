@@ -6,6 +6,7 @@ import {
   isVirtualModelLike,
   unwrapVirtualRouteTarget,
 } from "../config/routing/config.js";
+import { resolveTeamTargetModel } from "../config/routing/team-resolver.js";
 import {
   type PromptSuggestionContextEntryLike,
   type PromptSuggestionContextMessageLike,
@@ -315,6 +316,7 @@ export function buildRecentConversationPromptFromEntries(
 
 export function resolvePromptSuggestionModel<TModel extends SubagentModelDescriptor>(args: {
   readonly configuredModelRef?: string;
+  readonly teamFastModelRef?: string;
   readonly sessionModel?: TModel;
   readonly registry: { getAll(): ReadonlyArray<TModel>; hasConfiguredAuth(model: TModel): boolean } | undefined;
   readonly routingRoutes?: readonly RouteDefinitionConfig[];
@@ -330,6 +332,22 @@ export function resolvePromptSuggestionModel<TModel extends SubagentModelDescrip
       };
     }
     return { ok: true, model: resolved.model, source: "configured" };
+  }
+  const fastRef = args.teamFastModelRef?.trim();
+  if (fastRef) {
+    const resolvedFast = resolveTeamTargetModel({
+      modelRef: fastRef,
+      role: "fast",
+      routes: args.routingRoutes ?? [],
+      registry: args.registry as RoutingModelRegistryLike<TModel> | undefined,
+      allowVirtualTeaRoute: true,
+      label: "Team fast (promptSuggestion)",
+    });
+    if (!resolvedFast.ok) {
+      return { ok: false, configured: true, error: resolvedFast.error };
+    }
+    const model = resolvedFast.kind === "route" ? (resolvedFast.economyModel ?? resolvedFast.primaryModel) : resolvedFast.model;
+    return { ok: true, model, source: "configured" };
   }
   if (!args.sessionModel) {
     return { ok: false, configured: false, error: "No active session model available for prompt suggestions." };

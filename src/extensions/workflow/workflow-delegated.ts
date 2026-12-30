@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { formatModelRef } from "../../core/agent-cards.js";
+import { type DiscoveredAgentCard, formatModelRef } from "../../core/agent-cards.js";
+import { inferTeamSubagentRole } from "../../core/config/routing/team-roles.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { type SessionModelRuntimeCache, recordSubagentUsage } from "../../core/guard/session/usage-bridge.js";
 import { type SubagentRequest, type SubagentResult, formatSubagentPartialBody, runSubagent } from "../../core/subagent-policy.js";
@@ -56,15 +56,30 @@ export async function ensureActiveAttemptForNode(
   return { ok: true, snap: refreshed, attemptId: begun.attemptId, nodeId: begun.nodeId };
 }
 
-function chooseDelegatedAgent(
-  requestedAgent: string | undefined,
-  nodeSkill: string | undefined,
-  byName: ReadonlyMap<string, unknown>,
-): string | undefined {
-  const explicit = requestedAgent?.trim();
+function chooseDelegatedAgent(args: {
+  readonly requestedAgent: string | undefined;
+  readonly nodeSkill: string | undefined;
+  readonly skills: readonly string[];
+  readonly readonly: boolean;
+  readonly agents: readonly DiscoveredAgentCard[];
+  readonly byName: ReadonlyMap<string, DiscoveredAgentCard>;
+}): string | undefined {
+  const explicit = args.requestedAgent?.trim();
   if (explicit) return explicit;
-  if (nodeSkill && byName.has(nodeSkill)) return nodeSkill;
-  return byName.has("code-reviewer") ? "code-reviewer" : undefined;
+  if (args.nodeSkill && args.byName.has(args.nodeSkill)) return args.nodeSkill;
+
+  const inferredRole = inferTeamSubagentRole({
+    skills: args.skills,
+    workflowReadonly: args.readonly,
+  });
+  if (inferredRole) {
+    const matchedByRole = args.agents.find((card) => card.teamRole === inferredRole);
+    if (matchedByRole) return matchedByRole.name;
+  }
+
+  if (args.readonly && args.byName.has("code-reviewer")) return "code-reviewer";
+  if (!args.readonly && args.byName.has("worker")) return "worker";
+  return undefined;
 }
 
 function buildDelegatedExecutionIdentity(
@@ -80,7 +95,6 @@ function buildDelegatedExecutionIdentity(
       mode: "delegated",
       ...(providerPart ? { provider: providerPart } : {}),
       model: modelRef,
-      invocation_ref: `subagent:${randomUUID().slice(0, 8)}`,
       source: "tea-subagent",
     },
   };
@@ -159,11 +173,19 @@ async function prepareAndBindDelegatedAttempt(
   if (!targetRes.ok) return targetRes;
 
   const { teaHome, effective, configErrors, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
-  const chosenAgent = chooseDelegatedAgent(params.agent, targetRes.target.skill, mounted.byName);
   const grantedSkills = [...new Set([...(targetRes.target.skill ? [targetRes.target.skill] : []), ...(params.skills ?? [])])];
+  const chosenAgent = chooseDelegatedAgent({
+    requestedAgent: params.agent,
+    nodeSkill: targetRes.target.skill,
+    skills: grantedSkills,
+    readonly: targetRes.target.readonly,
+    agents: mounted.agents,
+    byName: mounted.byName,
+  });
   const prepared = prepareSubagentRequest({
     task: { agent: chosenAgent, prompt: params.prompt, skills: grantedSkills },
     mode: targetRes.target.readonly ? "readonly-ceiling" : "configured",
+    workflowReadonly: targetRes.target.readonly,
     teaHome,
     effective,
     configErrors,
@@ -184,7 +206,11 @@ async function prepareAndBindDelegatedAttempt(
     return { ok: false, error: `Attempt "${ensured.attemptId}" cannot be bound for delegated execution.` };
   }
 
-  const modelRef = formatModelRef(prepared.request.model) ?? formatModelRef(ctx.model) ?? "session";
+  const modelRef =
+    prepared.request.virtualModelTarget?.displayRef ??
+    formatModelRef(prepared.request.model) ??
+    formatModelRef(ctx.model) ??
+    "session";
   const identity = buildDelegatedExecutionIdentity(prepared.request.agentName, modelRef);
   // Bind BEFORE executing subagent so distinct_from/revision errors fail fast without wasting turns.
   const bindRes = await runTwlCommandAsync(

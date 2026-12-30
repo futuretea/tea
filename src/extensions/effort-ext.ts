@@ -4,7 +4,6 @@ import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import { TUI_OPEN_EFFORT_PICKER_EVENT, TUI_OPEN_MODEL_PICKER_EVENT } from "../core/config/display-config.js";
 import {
-  persistDefaultPiModel,
   persistDefaultPiThinkingLevel,
   readPersistedPiDefaults,
 } from "../core/config/default-model-store.js";
@@ -12,6 +11,12 @@ import { isVirtualModelLike } from "../core/config/routing/config.js";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../core/config-schema.js";
 import { redactHighConfidenceSecrets } from "../core/guard/secret-redact.js";
 import type { PickerModelItem } from "../core/tui/model-picker-state.js";
+import {
+  persistMainModelAndEffort,
+  persistSelectedDefaultModelWithLeaderSync,
+  syncDeclaredTeamLeaderEffortIfPresent,
+} from "./router/team/leader-sync.js";
+import { PROGRAMMATIC_MODEL_SWITCH_EVENT } from "./plan/plan-handoff.js";
 import { isInteractiveTuiMode, readSelectedModel } from "./session/branch-state.js";
 import { openEffortPicker } from "./tui/effort-picker-host.js";
 import {
@@ -95,7 +100,12 @@ async function applyMainEffort(
     if (save) {
       const res = await persistDefaultPiThinkingLevel(resolveTeaHome(env), applied);
       if (res.ok) {
-        safeNotify(ctx, `Main session effort: ${detail} (saved to ${res.settingsPath})`, "info");
+        const syncErr = await syncDeclaredTeamLeaderEffortIfPresent(resolveTeaHome(env), env, applied);
+        if (syncErr) {
+          safeNotify(ctx, `Main session effort: ${detail} (saved to ${res.settingsPath}, but failed to sync team.leader: ${syncErr})`, "warning");
+        } else {
+          safeNotify(ctx, `Main session effort: ${detail} (saved to ${res.settingsPath})`, "info");
+        }
       } else {
         safeNotify(ctx, `Main session effort: ${detail} (failed to save: ${res.error})`, "warning");
       }
@@ -228,7 +238,6 @@ async function handleModelSelectPrompt(params: {
   if (!provider || !id) return;
 
   const selectedKey = `${provider}/${id}`;
-  // Skip prompt if Pi's Ctrl+S just updated in-memory defaults synchronously, or if disk already holds this default.
   if (inMemoryChanged && currentInMemoryKey === selectedKey) return;
   const disk = readPersistedPiDefaults(resolveTeaHome(env));
   if (disk.defaultProvider === provider && disk.defaultModel === id) return;
@@ -236,12 +245,8 @@ async function handleModelSelectPrompt(params: {
   await withPromptSignal(async (signal) => {
     const save = await promptSaveToPiSettings(ctx, `Save ${selectedKey} to config as default model?`, signal);
     if (!save || signal.aborted) return;
-    const result = await persistDefaultPiModel(resolveTeaHome(env), provider, id);
-    if (result.ok) {
-      safeNotify(ctx, `Saved default model: ${result.provider}/${result.modelId} (${result.settingsPath})`, "info");
-    } else {
-      safeNotify(ctx, `Failed to save default model: ${result.error}`, "warning");
-    }
+    const saved = await persistSelectedDefaultModelWithLeaderSync(env, provider, id);
+    safeNotify(ctx, saved.message, saved.level);
   });
 }
 
@@ -265,23 +270,6 @@ async function cascadeMainEffortSelection(
   return { cancelled: false, applied: pi.getThinkingLevel() };
 }
 
-async function persistMainModelAndEffort(
-  teaHome: string,
-  item: PickerModelItem,
-  appliedEffort: string,
-  saveEffort: boolean,
-): Promise<{ ok: true; settingsPath: string } | { ok: false; error: string }> {
-  const modelRes = await persistDefaultPiModel(teaHome, item.provider, item.id);
-  if (!modelRes.ok) return { ok: false, error: modelRes.error };
-  if (saveEffort && isKnownEffort(appliedEffort)) {
-    const effortRes = await persistDefaultPiThinkingLevel(teaHome, appliedEffort);
-    if (!effortRes.ok) {
-      return { ok: false, error: `Saved model, but failed to save effort: ${effortRes.error}` };
-    }
-  }
-  return { ok: true, settingsPath: modelRes.settingsPath };
-}
-
 function loadCustomModelGroupsSafe(teaHome: string, cwd: string | undefined, env: NodeJS.ProcessEnv) {
   try {
     return resolveEffectiveConfigCached(teaHome, cwd ?? process.cwd(), env).effective.models.groups;
@@ -298,12 +286,13 @@ function resolveCurrentModelRef(ctx: ExtensionContext): string | undefined {
 async function promptSaveMainModelAndEffort(params: {
   ctx: ExtensionContext;
   teaHome: string;
+  env: NodeJS.ProcessEnv;
   item: PickerModelItem;
   appliedEffort: string;
   supportsEffort: boolean;
   signal: AbortSignal;
 }): Promise<void> {
-  const { ctx, teaHome, item, appliedEffort, supportsEffort, signal } = params;
+  const { ctx, teaHome, env, item, appliedEffort, supportsEffort, signal } = params;
   const suffix = supportsEffort ? ` · effort: ${appliedEffort}` : "";
   const disk = readPersistedPiDefaults(teaHome);
   const modelDiffers = disk.defaultProvider !== item.provider || disk.defaultModel !== item.id;
@@ -320,7 +309,7 @@ async function promptSaveMainModelAndEffort(params: {
     safeNotify(ctx, `Model: ${item.ref}${suffix}`, "info");
     return;
   }
-  const saved = await persistMainModelAndEffort(teaHome, item, appliedEffort, supportsEffort);
+  const saved = await persistMainModelAndEffort(teaHome, env, item, appliedEffort, supportsEffort, isKnownEffort);
   if (saved.ok) {
     safeNotify(ctx, `Model: ${item.ref}${suffix} (saved to ${saved.settingsPath})`, "info");
   } else {
@@ -443,7 +432,7 @@ async function openMainModelAndEffortFlow(params: {
     return;
   }
   await promptSaveMainModelAndEffort({
-    ctx, teaHome, item: picked.item, appliedEffort: effortStep.applied, supportsEffort, signal,
+    ctx, teaHome, env, item: picked.item, appliedEffort: effortStep.applied, supportsEffort, signal,
   });
 }
 
@@ -480,12 +469,27 @@ function bindEffortPickerEvents(
   return () => { u1?.(); u2?.(); };
 }
 
+function bindProgrammaticSwitchListener(
+  pi: ExtensionAPI,
+  suppressModelSelectRef: { count: number },
+): (() => void) | undefined {
+  const events = pi.events as { on?: (name: string, fn: (payload: unknown) => void) => (() => void) | void } | undefined;
+  const maybeUnsub = events?.on?.(PROGRAMMATIC_MODEL_SWITCH_EVENT, (payload: unknown) => {
+    const active = Boolean((payload as { active?: unknown } | undefined)?.active);
+    suppressModelSelectRef.count = active
+      ? suppressModelSelectRef.count + 1
+      : Math.max(0, suppressModelSelectRef.count - 1);
+  });
+  return typeof maybeUnsub === "function" ? maybeUnsub : undefined;
+}
+
 export function registerEffortExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): MainModelCommandHandler {
   let completionEfforts: SubagentEffort[] = [...VALID_SUBAGENT_EFFORTS];
   let activePromptAbort: AbortController | null = null;
   let ownPromptDepth = 0;
   let otherPromptDepth = 0;
   let unsubFooterPickers: (() => void) | null = null;
+  let unsubProgrammaticSwitch: (() => void) | undefined;
   const suppressModelSelectRef = { count: 0 };
   const lastInMemoryDefault: { initialized: boolean; key: string | undefined } = { initialized: false, key: undefined };
 
@@ -507,27 +511,33 @@ export function registerEffortExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
     ).catch((err) => { safeNotify(ctx, `Model selection failed: ${err instanceof Error ? err.message : String(err)}`, "warning"); });
     return true;
   };
-  const ensureFooterPickersBound = () => {
-    if (unsubFooterPickers) return;
-    unsubFooterPickers = bindEffortPickerEvents(pi, () => ownPromptDepth === 0 && otherPromptDepth === 0, (ctx) => { triggerMainModelFlow(ctx); }, (ctx) => {
-      if (!isInteractiveTuiMode(ctx)) return;
-      void withPromptSignal((signal) => handleEffortCommand(pi, "", ctx, env, signal)).catch((err) => {
-        safeNotify(ctx, `Effort selection failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
+  const ensureListenersBound = () => {
+    if (!unsubFooterPickers) {
+      unsubFooterPickers = bindEffortPickerEvents(pi, () => ownPromptDepth === 0 && otherPromptDepth === 0, (ctx) => { triggerMainModelFlow(ctx); }, (ctx) => {
+        if (!isInteractiveTuiMode(ctx)) return;
+        void withPromptSignal((signal) => handleEffortCommand(pi, "", ctx, env, signal)).catch((err) => {
+          safeNotify(ctx, `Effort selection failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
+        });
       });
-    });
+    }
+    if (!unsubProgrammaticSwitch) unsubProgrammaticSwitch = bindProgrammaticSwitchListener(pi, suppressModelSelectRef);
   };
-  ensureFooterPickersBound();
+  ensureListenersBound();
 
   pi.on("ui_prompt_start", () => { if (ownPromptDepth === 0) otherPromptDepth += 1; });
   pi.on("ui_prompt_end", () => { if (otherPromptDepth > 0) otherPromptDepth -= 1; });
   pi.on("session_start", (_event, ctx) => {
-    otherPromptDepth = 0; cancelActivePrompt(); ensureFooterPickersBound();
+    otherPromptDepth = 0; cancelActivePrompt(); ensureListenersBound();
     lastInMemoryDefault.initialized = true;
     lastInMemoryDefault.key = readInMemoryDefaultModelKey(pi);
     completionEfforts = resolveAvailableMainEfforts(ctx.model as EffortAwareModel | undefined);
   });
   pi.on("session_tree", () => { otherPromptDepth = 0; cancelActivePrompt(); });
-  pi.on("session_shutdown", () => { otherPromptDepth = 0; cancelActivePrompt(); unsubFooterPickers?.(); unsubFooterPickers = null; });
+  pi.on("session_shutdown", () => {
+    otherPromptDepth = 0; cancelActivePrompt();
+    unsubFooterPickers?.(); unsubFooterPickers = null;
+    unsubProgrammaticSwitch?.(); unsubProgrammaticSwitch = undefined;
+  });
   pi.on("model_select", async (event, ctx) => {
     completionEfforts = resolveAvailableMainEfforts(event.model as EffortAwareModel | undefined);
     if (suppressModelSelectRef.count > 0) return;

@@ -148,6 +148,7 @@ function buildConfirmCard(
     ctx.cwd,
     undefined,
     gate.effective.mounts.packs,
+    { includeBuiltinTeamRoles: true },
   ).agents;
   return formatWorkflowLaunchConfirmCard({
     name: gate.entry.name,

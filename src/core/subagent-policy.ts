@@ -99,6 +99,38 @@ function isExcludedCustomToolName(name: string, excludedSet: ReadonlySet<string>
   return excludedSet.has("mcp__*") && name.startsWith("mcp__");
 }
 
+function unregisterChildVirtualRoute(
+  session: AgentSession | undefined,
+  target: SubagentRequest["virtualModelTarget"],
+): void {
+  if (!session || !target) return;
+  const runtime = session.modelRuntime as { unregisterVirtualModel?: (providerId: string, id: string) => void } | undefined;
+  if (typeof runtime?.unregisterVirtualModel === "function") {
+    runtime.unregisterVirtualModel(target.provider, target.id);
+  }
+}
+
+async function activateSubagentVirtualModel(
+  session: AgentSession,
+  target: NonNullable<SubagentRequest["virtualModelTarget"]>,
+): Promise<void> {
+  const virtualModel = session.modelRuntime.getModel(target.provider, target.id);
+  if (!virtualModel) {
+    unregisterChildVirtualRoute(session, target);
+    session.dispose();
+    throw new Error(
+      `Failed to initialize virtual route "${target.displayRef ?? `${target.provider}/${target.id}`}" inside subagent session.`,
+    );
+  }
+  try {
+    await session.setModel(virtualModel);
+  } catch (err) {
+    unregisterChildVirtualRoute(session, target);
+    session.dispose();
+    throw err;
+  }
+}
+
 function collectCustomTools(
   request: SubagentRequest,
   capability: SubagentCapability,
@@ -147,7 +179,7 @@ async function initializeSubagentSession(args: {
     noContextFiles: true,
     appendSystemPrompt: [],
     appendSystemPromptOverride: () => appendSections,
-    extensionFactories: [policyExtension],
+    extensionFactories: [policyExtension, ...(request.extraExtensionFactories ?? [])],
   });
   await loader.reload();
 
@@ -167,6 +199,9 @@ async function initializeSubagentSession(args: {
     settingsManager,
   });
   const { session } = created;
+  if (request.virtualModelTarget) {
+    await activateSubagentVirtualModel(session, request.virtualModelTarget);
+  }
   const seededMessageCount = session.messages.length;
   session.agent.streamFunction = wrapSubagentAbortAwareStreamFn(
     request.streamFn ?? session.agent.streamFunction,
@@ -179,7 +214,7 @@ async function initializeSubagentSession(args: {
     loadedSkills: loader.getSkills().skills.length,
     loadedContextFiles: loader.getAgentsFiles().agentsFiles.length,
     appendSystemPromptCount: loader.getAppendSystemPrompt().length,
-    model: formatModelRef(session.model) ?? requestedModelRef,
+    model: request.virtualModelTarget?.displayRef ?? formatModelRef(session.model) ?? requestedModelRef,
     thinkingLevel: session.thinkingLevel,
   });
   return { session, seededMessageCount };
@@ -195,7 +230,7 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
   const tools = extraToolNames.length > 0 ? [...resolvedBase.tools, ...extraToolNames] : resolvedBase.tools;
   const budget = resolveSubagentBudget({ maxTurns: request.maxTurns, timeoutMs: request.timeoutMs });
   const loadedSkills = (request.grantedSkills ?? []).map((s) => ({ name: s.name, filePath: s.filePath }));
-  const requestedModelRef = formatModelRef(request.model);
+  const requestedModelRef = request.virtualModelTarget?.displayRef ?? formatModelRef(request.model);
 
   if (request.signal?.aborted) {
     return buildSubagentResult({ status: "aborted", start, tools, capability, request, loadedSkills, requestedModelRef });
@@ -248,6 +283,7 @@ export async function runSubagent(request: SubagentRequest): Promise<SubagentRes
     if (timer) clearTimeout(timer);
     request.signal?.removeEventListener("abort", onParentAbort);
     if (session) {
+      unregisterChildVirtualRoute(session, request.virtualModelTarget);
       session.dispose();
       if (!request.modelRuntime && typeof session.modelRuntime?.dispose === "function") {
         void session.modelRuntime.dispose().catch(() => undefined);

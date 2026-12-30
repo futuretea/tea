@@ -16,6 +16,7 @@ import { syncPiSettingsFile } from "./config/pi-settings-sync.js";
 import { mergePromptSuggestionConfig } from "./config/prompt-suggestion-config.js";
 import { createDefaultAdvisorConfig, mergeAdvisorConfig } from "./config/advisor/config.js";
 import { createEmptyRoutingConfig, mergeRoutingConfig } from "./config/routing/config.js";
+import { createDefaultTeamConfig, detectLegacyTeamConfigErrors, mergeTeamConfig } from "./config/routing/team-config.js";
 import { createDefaultWebConfig, mergeWebConfig } from "./config/web/config.js";
 import { mergeSubagents } from "./config/subagent-config.js";
 import { mergePrefixRulesConfig } from "./guard/shell/prefix-rules.js";
@@ -359,6 +360,8 @@ function mergeGlobalLayer(
   mergeAutoUpdateConfig(effective.autoUpdate, raw.autoUpdate);
   mergeCompactionCacheConfig(effective.compactionCache, raw.compactionCache, warnings, layer);
   mergeModelsConfig(effective.models, raw.models);
+  mergeTeamConfig(effective.team, raw.team, layer, warnings, errors);
+  detectLegacyTeamConfigErrors(raw, layer, errors);
   mergeRoutingConfig(effective.routing, raw.routing, layer, warnings, errors);
   mergeWebConfig(effective.web, raw.web, layer, warnings, errors);
   mergeAdvisorConfig(effective.advisor, raw.advisor, layer, warnings, errors);
@@ -494,6 +497,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     autoUpdate: { enabled: true },
     compactionCache: createDefaultCompactionCacheConfig(),
     models: { groups: [] },
+    team: createDefaultTeamConfig(),
     routing: createEmptyRoutingConfig(),
     web: createDefaultWebConfig(),
     advisor: createDefaultAdvisorConfig(),

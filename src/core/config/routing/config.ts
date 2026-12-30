@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import {
   type RouteClassifierConfig, type RouteConsumerTier, type RouteDefinitionConfig,
   type RoutePinMode, type RouteTierConfig, type RouteTierName, type RoutingConfig,
-  type SubagentCapability, type SubagentEffort, VALID_SUBAGENT_EFFORTS,
+  type SubagentCapability, type SubagentEffort, type TeamSubagentRole, VALID_SUBAGENT_EFFORTS,
 } from "../../config-schema.js";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 
@@ -17,6 +17,8 @@ export const VIRTUAL_ROUTE_PROVIDER = "tea" as const;
 export const DEFAULT_CLASSIFIER_TIMEOUT_MS = 3_000;
 export const MIN_CLASSIFIER_TIMEOUT_MS = 500;
 export const MAX_CLASSIFIER_TIMEOUT_MS = 15_000;
+export const MIN_STICKY_PRIMARY_TOKENS = 4_000;
+export const MAX_STICKY_PRIMARY_TOKENS = 200_000;
 export const SAFE_ROUTE_ID_RE = /^[a-z0-9][a-z0-9._-]*$/;
 
 const VALID_EFFORT_SET = new Set<SubagentEffort>(VALID_SUBAGENT_EFFORTS);
@@ -135,16 +137,49 @@ function parseRouteId(entry: Record<string, unknown>, index: number, layerName: 
   return id;
 }
 
+function parseStickyPrimaryTokens(
+  raw: unknown,
+  routeId: string,
+  layerName: string,
+  warnings: string[],
+  errors: string[],
+): { ok: true; value?: number } | { ok: false } {
+  if (raw === undefined || raw === null) return { ok: true };
+  const fieldPath = `routing.routes["${routeId}"].stickyPrimaryTokens`;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+    errors.push(`Invalid ${fieldPath} "${String(raw)}" in ${layerName} layer: expected 0 (off) or a positive number.`);
+    return { ok: false };
+  }
+  const rounded = Math.round(raw);
+  if (rounded === 0) return { ok: true, value: 0 };
+  if (rounded < MIN_STICKY_PRIMARY_TOKENS) {
+    warnings.push(`Clamped ${fieldPath} (${raw}) to ${MIN_STICKY_PRIMARY_TOKENS} in ${layerName} layer.`);
+    return { ok: true, value: MIN_STICKY_PRIMARY_TOKENS };
+  }
+  if (rounded > MAX_STICKY_PRIMARY_TOKENS) {
+    warnings.push(`Clamped ${fieldPath} (${raw}) to ${MAX_STICKY_PRIMARY_TOKENS} in ${layerName} layer.`);
+    return { ok: true, value: MAX_STICKY_PRIMARY_TOKENS };
+  }
+  return { ok: true, value: rounded };
+}
+
 function parseRouteOptionals(
   entry: Record<string, unknown>, id: string, layerName: string, warnings: string[], errors: string[],
-): Pick<RouteDefinitionConfig, "fallback" | "primarySkills" | "primaryPatterns" | "classifier"> | null {
+): Pick<RouteDefinitionConfig, "fallback" | "primarySkills" | "primaryPatterns" | "classifier" | "stickyPrimaryTokens"> | null {
   const prefix = `routing.routes["${id}"]`;
   const fallback = parseOptionalStringArray(entry.fallback, `${prefix}.fallback`, layerName, errors);
   const primarySkills = parseOptionalStringArray(entry.primarySkills, `${prefix}.primarySkills`, layerName, errors);
   const primaryPatterns = parseOptionalStringArray(entry.primaryPatterns, `${prefix}.primaryPatterns`, layerName, errors);
   const classifier = parseRouteClassifier(entry.classifier, id, layerName, warnings, errors);
-  if (!fallback || !primarySkills || !primaryPatterns || !classifier.ok) return null;
-  return { fallback, primarySkills, primaryPatterns, ...(classifier.value ? { classifier: classifier.value } : {}) };
+  const sticky = parseStickyPrimaryTokens(entry.stickyPrimaryTokens, id, layerName, warnings, errors);
+  if (!fallback || !primarySkills || !primaryPatterns || !classifier.ok || !sticky.ok) return null;
+  return {
+    fallback,
+    primarySkills,
+    primaryPatterns,
+    ...(classifier.value ? { classifier: classifier.value } : {}),
+    ...(sticky.value !== undefined ? { stickyPrimaryTokens: sticky.value } : {}),
+  };
 }
 
 function parseRouteDefinition(
@@ -158,11 +193,12 @@ function parseRouteDefinition(
   if (!id) return null;
   const name = typeof entry.name === "string" && entry.name.trim().length > 0 ? entry.name.trim() : id;
   const prefix = `routing.routes["${id}"]`;
-  const economy = parseRouteTier(entry.economy, `${prefix}.economy`, layerName, errors);
+  const hasEconomy = entry.economy !== undefined && entry.economy !== null;
+  const economy = hasEconomy ? parseRouteTier(entry.economy, `${prefix}.economy`, layerName, errors) : undefined;
   const primary = parseRouteTier(entry.primary, `${prefix}.primary`, layerName, errors);
   const optionals = parseRouteOptionals(entry, id, layerName, warnings, errors);
-  if (!economy || !primary || !optionals) return null;
-  return { id, name, economy, primary, ...optionals };
+  if ((hasEconomy && !economy) || !primary || !optionals) return null;
+  return { id, name, ...(economy ? { economy } : {}), primary, ...optionals };
 }
 
 export function mergeRoutingConfig(
@@ -222,7 +258,9 @@ export function resolveGlobalRoutingConfig(
 export function collectRoutingDoctorTargets(routing: RoutingConfig): RoutingDoctorTarget[] {
   const targets: RoutingDoctorTarget[] = [];
   for (const route of routing.routes) {
-    targets.push({ routeId: route.id, role: "economy", model: route.economy.model });
+    if (route.economy) {
+      targets.push({ routeId: route.id, role: "economy", model: route.economy.model });
+    }
     targets.push({ routeId: route.id, role: "primary", model: route.primary.model });
     for (let i = 0; i < route.fallback.length; i += 1) {
       targets.push({ routeId: route.id, role: `fallback[${i}]`, model: route.fallback[i]! });
@@ -298,7 +336,11 @@ export function resolvePhysicalRouteModel<TModel extends RoutingModelDescriptor>
   return { ok: true, model: match.model };
 }
 
-export function resolveRouteConsumerTierForSubagent(capability: SubagentCapability): RouteConsumerTier {
+export function resolveRouteConsumerTierForSubagent(
+  capability: SubagentCapability,
+  teamRole?: TeamSubagentRole,
+): RouteConsumerTier {
+  if (teamRole) return "primary";
   return capability === "readonly" || capability === "readonly-shell" ? "economy" : "primary";
 }
 
@@ -319,15 +361,16 @@ export function unwrapVirtualRouteTarget<TModel extends RoutingModelDescriptor>(
   const routeId = (args.sessionModel as { id: string }).id.trim();
   const route = args.routes.find((r) => r.id === routeId);
   if (!route) return { ok: false, error: `Virtual route "${VIRTUAL_ROUTE_PROVIDER}/${routeId}" is not configured in routing.routes.` };
-  const tierConfig = args.consumerTier === "economy" ? route.economy : route.primary;
-  const resolved = resolvePhysicalRouteModel(tierConfig.model, args.registry, `Route "${route.id}" ${args.consumerTier}`);
+  const effectiveTier: RouteConsumerTier = args.consumerTier === "economy" && route.economy ? "economy" : "primary";
+  const tierConfig = effectiveTier === "economy" ? route.economy! : route.primary;
+  const resolved = resolvePhysicalRouteModel(tierConfig.model, args.registry, `Route "${route.id}" ${effectiveTier}`);
   if (!resolved.ok) return resolved;
   return {
     ok: true,
     model: resolved.model,
     ...(tierConfig.effort !== undefined ? { thinkingLevel: tierConfig.effort } : {}),
     routeId: route.id,
-    tier: args.consumerTier,
+    tier: effectiveTier,
   };
 }
 

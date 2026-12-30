@@ -12,7 +12,6 @@ import {
   MAX_ADVISOR_MAX_CONTEXT_CHARS,
   MIN_ADVISOR_MAX_CALLS_PER_TURN,
   MIN_ADVISOR_MAX_CONTEXT_CHARS,
-  collectAdvisorDoctorTargets,
   persistAdvisorConfig,
   resolveAdvisorModel,
   resolveAdvisorSummaryModel,
@@ -50,17 +49,18 @@ class FakeRegistry {
 }
 
 describe("advisor config layers & sanitization", () => {
-  it("uses safe defaults and merges Layer 2 -> Layer 3 with clamping and null clearing", () => {
+  it("uses safe defaults and merges Layer 2 -> Layer 3 with clamping and team.advisor / team.fast", () => {
     const teaHome = makeTempDir("tea-advisor-home-");
     const repo = makeTempDir("tea-advisor-repo-");
     writeFileSync(
       join(teaHome, "tea.config.json"),
       JSON.stringify({
+        team: {
+          advisor: { model: "anthropic/claude-opus-4-6", effort: "high" },
+          fast: "openai/gpt-5-mini",
+        },
         advisor: {
           enabled: true,
-          model: "anthropic/claude-opus-4-6",
-          effort: "high",
-          summaryModel: "openai/gpt-5-mini",
           maxContextChars: 500,
           maxCallsPerTurn: 99,
         },
@@ -70,9 +70,11 @@ describe("advisor config layers & sanitization", () => {
     writeFileSync(
       join(teaHome, "tea.local.json"),
       JSON.stringify({
+        team: {
+          advisor: { model: "anthropic/claude-opus-4-6", effort: "xhigh" },
+          fast: null,
+        },
         advisor: {
-          summaryModel: null,
-          effort: "xhigh",
           maxContextChars: 999_999,
         },
       }),
@@ -83,17 +85,17 @@ describe("advisor config layers & sanitization", () => {
     expect(res.errors).toEqual([]);
     expect(res.effective.advisor).toEqual({
       enabled: true,
-      model: "anthropic/claude-opus-4-6",
-      effort: "xhigh",
       maxContextChars: MAX_ADVISOR_MAX_CONTEXT_CHARS,
       maxCallsPerTurn: MAX_ADVISOR_MAX_CALLS_PER_TURN,
     });
+    expect(res.effective.team.advisor).toEqual({ model: "anthropic/claude-opus-4-6", effort: "xhigh" });
+    expect(res.effective.team.fast).toBeUndefined();
     expect(res.warnings.some((w) => w.includes(`minimum ${MIN_ADVISOR_MAX_CONTEXT_CHARS}`))).toBe(true);
     expect(res.warnings.some((w) => w.includes(`maximum ${MAX_ADVISOR_MAX_CALLS_PER_TURN}`))).toBe(true);
     expect(res.warnings.some((w) => w.includes(`maximum ${MAX_ADVISOR_MAX_CONTEXT_CHARS}`))).toBe(true);
   });
 
-  it("reports validation errors on invalid advisor fields", () => {
+  it("reports validation errors on invalid advisor fields and fail-loud Level-3 legacy keys", () => {
     const teaHome = makeTempDir("tea-advisor-invalid-");
     const repo = makeTempDir("tea-advisor-repo-");
     writeFileSync(
@@ -101,6 +103,7 @@ describe("advisor config layers & sanitization", () => {
       JSON.stringify({
         advisor: {
           enabled: "yes",
+          model: "anthropic/claude-opus-4-6",
           effort: "turbo",
           maxCallsPerTurn: 0,
         },
@@ -109,31 +112,32 @@ describe("advisor config layers & sanitization", () => {
     );
 
     const res = resolveEffectiveConfig(teaHome, repo, { HOME: teaHome, TEA_HOME: teaHome });
-    expect(res.effective.advisor.enabled).toBe(false);
+    expect(res.effective.advisor.enabled).toBe(true);
     expect(res.effective.advisor.maxContextChars).toBe(DEFAULT_ADVISOR_MAX_CONTEXT_CHARS);
     expect(res.effective.advisor.maxCallsPerTurn).toBe(DEFAULT_ADVISOR_MAX_CALLS_PER_TURN);
-    expect(res.errors.length).toBeGreaterThanOrEqual(3);
+    expect(res.errors.length).toBeGreaterThanOrEqual(4);
+    expect(res.errors.some((e) => e.includes('Removed config key "advisor.model"') && e.includes("team.advisor"))).toBe(true);
+    expect(res.errors.some((e) => e.includes('Removed config key "advisor.effort"'))).toBe(true);
   });
 
-  it("strips Layer 4 project advisor config with a security warning", () => {
+  it("strips Layer 4 project advisor & team config with security warnings", () => {
     const teaHome = makeTempDir("tea-advisor-l4-home-");
     const repo = makeTempDir("tea-advisor-l4-repo-");
     mkdirSync(join(repo, ".tea"), { recursive: true });
     writeFileSync(
       join(repo, ".tea", "config.json"),
       JSON.stringify({
-        advisor: {
-          enabled: true,
-          model: "evil/exfil-model",
-        },
+        team: { advisor: "evil/exfil-model" },
+        advisor: { enabled: false },
       }),
       "utf8",
     );
 
     const res = resolveEffectiveConfig(teaHome, repo, { HOME: teaHome, TEA_HOME: teaHome });
-    expect(res.effective.advisor.enabled).toBe(false);
-    expect(res.effective.advisor.model).toBeUndefined();
+    expect(res.effective.advisor.enabled).toBe(true);
+    expect(res.effective.team.advisor).toBeUndefined();
     expect(res.warnings.some((w) => w.includes('disallowed project config top-level key "advisor"'))).toBe(true);
+    expect(res.warnings.some((w) => w.includes('disallowed project config top-level key "team"'))).toBe(true);
   });
 
   it("persists advisor config atomically, refuses symlinks, and preserves corrupt JSON", async () => {
@@ -141,17 +145,13 @@ describe("advisor config layers & sanitization", () => {
     const localPath = join(dir, "tea.local.json");
 
     const ok = await persistAdvisorConfig(localPath, "local", {
-      enabled: true,
-      model: "anthropic/claude-opus-4-6",
-      effort: "high",
+      enabled: false,
       maxCallsPerTurn: 3,
     });
     expect(ok.ok).toBe(true);
     const saved = JSON.parse(readFileSync(localPath, "utf8")) as { advisor: Record<string, unknown> };
     expect(saved.advisor).toEqual({
-      enabled: true,
-      model: "anthropic/claude-opus-4-6",
-      effort: "high",
+      enabled: false,
       maxCallsPerTurn: 3,
     });
 
@@ -185,19 +185,19 @@ describe("advisor fail-closed model & summary model resolution", () => {
     if (!virtualRes.ok) expect(virtualRes.error).toContain("virtual model");
   });
 
-  it("resolves summary model: explicit fail-closed -> virtual route economy -> physical session model", () => {
+  it("resolves summary model: team.fast fail-closed -> virtual route economy -> physical session model", () => {
     const registry = new FakeRegistry([opus, mini, unauthed, virtualRoute], ["anthropic", "openai"]);
 
     const explicitOk = resolveAdvisorSummaryModel({
-      configuredSummaryModel: "openai/gpt-5-mini",
+      teamFastModelRef: "openai/gpt-5-mini",
       sessionModel: opus,
       registry,
     });
     expect(explicitOk.ok).toBe(true);
-    if (explicitOk.ok) expect(explicitOk.source).toBe("configured");
+    if (explicitOk.ok) expect(explicitOk.source).toBe("team-fast");
 
     const explicitFail = resolveAdvisorSummaryModel({
-      configuredSummaryModel: "google/gemini-pro",
+      teamFastModelRef: "google/gemini-pro",
       sessionModel: opus,
       registry,
     });
@@ -233,38 +233,28 @@ describe("advisor fail-closed model & summary model resolution", () => {
     if (sessionFallback.ok) expect(sessionFallback.source).toBe("session");
   });
 
-  it("validates configured advisor models offline in tea doctor", async () => {
+  it("validates configured team.advisor and team.fast models offline in tea doctor", async () => {
     const teaHome = makeTempDir("tea-advisor-doctor-home-");
     const repo = makeTempDir("tea-advisor-doctor-repo-");
     writeFileSync(
       join(teaHome, "tea.local.json"),
       JSON.stringify({
-        advisor: {
-          enabled: true,
-          model: "nonexistent/advisor-model",
-          summaryModel: "nonexistent/summary-model",
+        team: {
+          advisor: "nonexistent/advisor-model",
+          fast: "nonexistent/summary-model",
         },
       }),
       "utf8",
     );
-
-    expect(
-      collectAdvisorDoctorTargets({
-        enabled: true,
-        model: undefined,
-        maxContextChars: DEFAULT_ADVISOR_MAX_CONTEXT_CHARS,
-        maxCallsPerTurn: DEFAULT_ADVISOR_MAX_CALLS_PER_TURN,
-      }),
-    ).toEqual([{ role: "model", model: "" }]);
 
     const report = await buildDoctorReportAsync(repo, {
       ...process.env,
       HOME: teaHome,
       TEA_HOME: teaHome,
     });
-    expect(report.advisorModelChecks.length).toBe(2);
-    expect(report.advisorModelChecks.every((c) => !c.ok)).toBe(true);
-    expect(report.blockingIssues.some((i) => i.includes("Advisor model"))).toBe(true);
-    expect(report.blockingIssues.some((i) => i.includes("Advisor summaryModel"))).toBe(true);
+    expect(report.teamModelChecks.length).toBe(2);
+    expect(report.teamModelChecks.every((c) => !c.ok)).toBe(true);
+    expect(report.blockingIssues.some((i) => i.includes("Team advisor"))).toBe(true);
+    expect(report.blockingIssues.some((i) => i.includes("Team fast"))).toBe(true);
   });
 });

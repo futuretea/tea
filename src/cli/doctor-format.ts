@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { formatAgentProfileBadge } from "../core/agent-cards.js";
 import type { BundledExtensionsConfig, PromptSuggestionConfig, PromptSuggestionSwitchMode, SubagentCapability, SubagentEffort } from "../core/config-schema.js";
 import { resolveEffectivePromptSuggestionMode } from "../core/config/prompt-suggestion-config.js";
+import type { DoctorTeamModelCheck } from "../core/config/routing/team-resolver.js";
 import type { DoctorWebCheck } from "../core/config/web/auth.js";
 import type { DoctorTranslateCheck } from "../core/tui/translate/model.js";
 import type { DoctorVoiceCheck } from "../core/tui/voice/stt-auth.js";
@@ -25,12 +26,7 @@ export interface DoctorRoutingModelCheck {
   error?: string;
 }
 
-export interface DoctorAdvisorModelCheck {
-  role: "model" | "summaryModel";
-  model: string;
-  ok: boolean;
-  error?: string;
-}
+export type { DoctorTeamModelCheck };
 
 export interface DoctorReport {
   ok: boolean;
@@ -74,7 +70,7 @@ export interface DoctorReport {
   }>;
   subagentModelChecks: DoctorSubagentModelCheck[];
   routingModelChecks: DoctorRoutingModelCheck[];
-  advisorModelChecks: DoctorAdvisorModelCheck[];
+  teamModelChecks: DoctorTeamModelCheck[];
   webCheck: DoctorWebCheck;
   voiceCheck: DoctorVoiceCheck;
   translateCheck: DoctorTranslateCheck;
@@ -153,14 +149,14 @@ function collectLensDoctorNextSteps(lens: DoctorLensWorkspaceReport | undefined)
 
 function collectModelAndServiceNextSteps(report: DoctorReport): string[] {
   const steps: string[] = [];
+  if (report.teamModelChecks.some((c) => !c.ok)) {
+    steps.push("Fix failing team model refs via '/team' or tea.config.json (team.*).");
+  }
   if (report.subagentModelChecks.some((c) => !c.ok)) {
-    steps.push("Update failing subagent model refs via '/agents model' or tea.config.json (subagents.defaultModel / profiles).");
+    steps.push("Update failing subagent profile model refs via '/agents model @<role>' or tea.config.json (subagents.profiles).");
   }
   if (report.routingModelChecks.some((c) => !c.ok)) {
-    steps.push("Fix failing smart-routing model refs in tea.config.json (routing.routes) or authenticate their providers via '/login'.");
-  }
-  if (report.advisorModelChecks.some((c) => !c.ok)) {
-    steps.push("Fix failing advisor model config via '/advisor' or tea.config.json (advisor.model / summaryModel).");
+    steps.push("Fix failing smart-routing model refs via '/team' (Routes tab) or tea.config.json (routing.routes), or run '/login'.");
   }
   if (!report.webCheck.ok) {
     steps.push("Configure web search credentials (DEEPSEEK_API_KEY / MOONSHOT_API_KEY / ZAI_API_KEY or '/login') or run '/web off'.");
@@ -305,14 +301,14 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
 
 function formatDoctorModelCheckLines(report: DoctorReport): string[] {
   const lines: string[] = [];
+  for (const check of report.teamModelChecks) {
+    lines.push(`  * team ${sanitizeTerminalInlineText(check.role)}: ${sanitizeTerminalInlineText(check.model)} (${check.ok ? "ok" : `error: ${sanitizeTerminalInlineText(check.error ?? "unresolved")}`})`);
+  }
   for (const check of report.subagentModelChecks) {
     lines.push(`  * subagent model ${sanitizeTerminalInlineText(check.role)}: ${sanitizeTerminalInlineText(check.model)} (${check.ok ? "ok" : `error: ${sanitizeTerminalInlineText(check.error ?? "unresolved")}`})`);
   }
   for (const check of report.routingModelChecks) {
     lines.push(`  * routing model ${sanitizeTerminalInlineText(check.routeId)}.${sanitizeTerminalInlineText(check.role)}: ${sanitizeTerminalInlineText(check.model)} (${check.ok ? "ok" : `error: ${sanitizeTerminalInlineText(check.error ?? "unresolved")}`})`);
-  }
-  for (const check of report.advisorModelChecks) {
-    lines.push(`  * advisor ${check.role}: ${sanitizeTerminalInlineText(check.model || "(unset)")} (${check.ok ? "ok" : `error: ${sanitizeTerminalInlineText(check.error ?? "unresolved")}`})`);
   }
   return lines;
 }

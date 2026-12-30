@@ -92,8 +92,8 @@ function injectMountedAgentCatalog(
   const effectiveAgents = applyOverridesToMountedAgents(mounted.agents, overrides);
   const liveCatalog =
     formatAgentCatalogSection(effectiveAgents, {
-      defaultModel: overrides.defaultModel ?? effective.subagents.defaultModel,
-      defaultEffort: overrides.defaultEffort ?? effective.subagents.defaultEffort,
+      defaultModel: overrides.defaultModel,
+      defaultEffort: overrides.defaultEffort,
     }) ?? "";
 
   if (catalogWindow.committedCatalog === null) {

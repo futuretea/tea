@@ -5,14 +5,23 @@ import {
   type SubagentModelRegistryLike,
   resolveSubagentModel,
 } from "../../core/agent-cards.js";
-import { type SubagentCapability, type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../../core/config-schema.js";
+import {
+  type SubagentCapability,
+  type SubagentEffort,
+  type TeamConfig,
+  type TeamSubagentRole,
+  VALID_SUBAGENT_EFFORTS,
+} from "../../core/config-schema.js";
 import {
   type RouteDefinitionConfig,
   type RoutingModelRegistryLike,
+  isTeaVirtualRouteModel,
   isVirtualModelLike,
   resolveRouteConsumerTierForSubagent,
   unwrapVirtualRouteTarget,
 } from "../../core/config/routing/config.js";
+import { resolveInheritedTeamSlot, resolveTeamTargetModel } from "../../core/config/routing/team-resolver.js";
+import { inferTeamSubagentRole, isReviewTeamRole } from "../../core/config/routing/team-roles.js";
 import type { SubagentEffortPolicy } from "../../core/subagent-policy.js";
 import { findLatestBranchCustomEntryData, readSessionReadonlyMode } from "../session/branch-state.js";
 
@@ -168,44 +177,103 @@ export function persistSessionSubagentOverrides(
   syncSubagentOverridesStatus(ctx, clean);
 }
 
+export interface ResolvedSubagentModelSelection {
+  readonly ok: true;
+  readonly model: unknown;
+  readonly thinkingLevel?: SubagentEffort;
+  readonly routeBinding?: { readonly route: RouteDefinitionConfig; readonly noEconomy: boolean };
+  readonly inferredTeamRole?: TeamSubagentRole;
+}
+
+function resolveInheritedParentSubagentModel(args: {
+  ctx: ExtensionContext;
+  routes: readonly RouteDefinitionConfig[];
+  capability: SubagentCapability;
+  inferredRole?: TeamSubagentRole;
+}): ResolvedSubagentModelSelection | { ok: false; error: string } {
+  const { ctx, routes, capability, inferredRole } = args;
+  if (!isVirtualModelLike(ctx.model)) {
+    return { ok: true, model: ctx.model, ...(inferredRole ? { inferredTeamRole: inferredRole } : {}) };
+  }
+  const consumerTier = resolveRouteConsumerTierForSubagent(capability, inferredRole);
+  const unwrapped = unwrapVirtualRouteTarget({
+    sessionModel: ctx.model,
+    routes,
+    consumerTier,
+    registry: ctx.modelRegistry as RoutingModelRegistryLike | undefined,
+  });
+  if (!unwrapped.ok) return { ok: false, error: unwrapped.error };
+  return {
+    ok: true,
+    model: unwrapped.model,
+    ...(unwrapped.thinkingLevel !== undefined ? { thinkingLevel: unwrapped.thinkingLevel } : {}),
+    ...(inferredRole ? { inferredTeamRole: inferredRole } : {}),
+  };
+}
+
+function resolveSubagentTargetRef(args: {
+  card?: Pick<DiscoveredAgentCard, "name" | "model" | "teamRole">;
+  team?: TeamConfig;
+  inferredRole?: TeamSubagentRole;
+  overrides: SubagentSessionOverrides;
+}): string | undefined {
+  const roleOverride = args.card && Object.hasOwn(args.overrides.profiles, args.card.name)
+    ? args.overrides.profiles[args.card.name]?.model : undefined;
+  if (roleOverride) return roleOverride;
+  if (args.card?.model) return args.card.model;
+  if (args.inferredRole && args.team) {
+    const teamModel = resolveInheritedTeamSlot({ team: args.team, role: args.inferredRole }).slot?.model;
+    if (teamModel) return teamModel;
+  }
+  return args.overrides.defaultModel;
+}
+
 export function resolveEffectiveSubagentModel(args: {
-  card?: Pick<DiscoveredAgentCard, "name" | "model">;
-  configDefaultModel?: string;
+  card?: Pick<DiscoveredAgentCard, "name" | "model" | "teamRole">;
+  team?: TeamConfig;
+  skills?: readonly string[];
+  workflowReadonly?: boolean;
   overrides: SubagentSessionOverrides;
   ctx: ExtensionContext;
   capability?: SubagentCapability;
   routingRoutes?: readonly RouteDefinitionConfig[];
-}): { ok: true; model: unknown; thinkingLevel?: SubagentEffort } | { ok: false; error: string } {
-  const roleOverride = args.card && Object.hasOwn(args.overrides.profiles, args.card.name)
-    ? args.overrides.profiles[args.card.name]?.model
-    : undefined;
-  const targetRef = roleOverride ?? args.card?.model ?? args.overrides.defaultModel ?? args.configDefaultModel;
+}): ResolvedSubagentModelSelection | { ok: false; error: string } {
+  const routes = args.routingRoutes ?? [];
+  const inferredRole = inferTeamSubagentRole({
+    cardRole: args.card?.teamRole, cardName: args.card?.name, skills: args.skills,
+    capability: args.capability, workflowReadonly: args.workflowReadonly,
+  });
+  const targetRef = resolveSubagentTargetRef({ card: args.card, team: args.team, inferredRole, overrides: args.overrides });
   if (!targetRef) {
-    if (isVirtualModelLike(args.ctx.model)) {
-      const consumerTier = resolveRouteConsumerTierForSubagent(args.capability ?? "readonly");
-      const unwrapped = unwrapVirtualRouteTarget({
-        sessionModel: args.ctx.model,
-        routes: args.routingRoutes ?? [],
-        consumerTier,
-        registry: args.ctx.modelRegistry as RoutingModelRegistryLike | undefined,
-      });
-      if (!unwrapped.ok) return { ok: false, error: unwrapped.error };
-      return {
-        ok: true,
-        model: unwrapped.model,
-        ...(unwrapped.thinkingLevel !== undefined ? { thinkingLevel: unwrapped.thinkingLevel } : {}),
-      };
-    }
-    return { ok: true, model: args.ctx.model };
+    return resolveInheritedParentSubagentModel({
+      ctx: args.ctx, routes, capability: args.capability ?? "readonly", inferredRole,
+    });
   }
-  const resolved = resolveSubagentModel(targetRef, args.ctx.modelRegistry);
-  if (!resolved.ok) return { ok: false, error: resolved.error };
-  return { ok: true, model: resolved.model };
+
+  const resolvedTarget = resolveTeamTargetModel({
+    modelRef: targetRef, role: inferredRole, routes,
+    registry: args.ctx.modelRegistry as RoutingModelRegistryLike | undefined,
+    allowVirtualTeaRoute: true,
+    label: args.card ? `Subagent @${args.card.name}` : "Subagent",
+  });
+  if (!resolvedTarget.ok) return { ok: false, error: resolvedTarget.error };
+  const roleField = inferredRole ? { inferredTeamRole: inferredRole } : {};
+  if (resolvedTarget.kind === "route") {
+    const noEconomy = isReviewTeamRole(inferredRole) || resolvedTarget.noEconomy;
+    return {
+      ok: true, model: resolvedTarget.primaryModel,
+      ...(resolvedTarget.primaryEffort !== undefined ? { thinkingLevel: resolvedTarget.primaryEffort } : {}),
+      routeBinding: { route: resolvedTarget.route, noEconomy },
+      ...roleField,
+    };
+  }
+  return { ok: true, model: resolvedTarget.model, ...roleField };
 }
 
 export function resolveEffectiveSubagentEffort(args: {
-  card?: Pick<DiscoveredAgentCard, "name" | "effort">;
-  configDefaultEffort?: SubagentEffort;
+  card?: Pick<DiscoveredAgentCard, "name" | "effort" | "teamRole">;
+  team?: TeamConfig;
+  inferredTeamRole?: TeamSubagentRole;
   overrides: SubagentSessionOverrides;
   parentThinkingLevel: unknown;
 }): { thinkingLevel?: SubagentEffort; effortPolicy: SubagentEffortPolicy } {
@@ -214,8 +282,12 @@ export function resolveEffectiveSubagentEffort(args: {
     : undefined;
   if (roleOverride) return { thinkingLevel: roleOverride, effortPolicy: "session_override" };
   if (args.card?.effort) return { thinkingLevel: args.card.effort, effortPolicy: "profile_override" };
+  const teamRole = args.inferredTeamRole ?? args.card?.teamRole;
+  const teamSlot = teamRole && args.team
+    ? resolveInheritedTeamSlot({ team: args.team, role: teamRole }).slot
+    : undefined;
+  if (teamSlot?.effort) return { thinkingLevel: teamSlot.effort, effortPolicy: "config_default" };
   if (args.overrides.defaultEffort) return { thinkingLevel: args.overrides.defaultEffort, effortPolicy: "session_override" };
-  if (args.configDefaultEffort) return { thinkingLevel: args.configDefaultEffort, effortPolicy: "config_default" };
   const inherited = normalizeEffortInput(args.parentThinkingLevel);
   if (inherited) return { thinkingLevel: inherited, effortPolicy: "inherit_parent" };
   return { thinkingLevel: undefined, effortPolicy: "default" };
@@ -241,8 +313,8 @@ export function listAuthenticatedModelRefs(registry: SubagentModelRegistryLike |
   const seen = new Set<string>();
   const refs: string[] = [];
   for (const model of registry.getAll() as ReadonlyArray<SubagentModelDescriptor>) {
-    if (isVirtualModelLike(model)) continue;
-    if (!registry.hasConfiguredAuth(model)) continue;
+    if (isVirtualModelLike(model) && !isTeaVirtualRouteModel(model)) continue;
+    if (!isTeaVirtualRouteModel(model) && !registry.hasConfiguredAuth(model)) continue;
     const ref = `${model.provider}/${model.id}`;
     if (seen.has(ref)) continue;
     seen.add(ref);

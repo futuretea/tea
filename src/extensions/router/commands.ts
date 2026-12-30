@@ -112,6 +112,7 @@ function handleRoutePin(
   }
   const pinMode: RoutePinMode = mode;
   const nextState = createPinnedRouteBranchState(branchState, pinMode, route);
+  const effectivePin: RoutePinMode = nextState.pin ?? "auto";
   pi.appendEntry(VIRTUAL_MODEL_STATE_ENTRY, {
     provider: VIRTUAL_ROUTE_PROVIDER,
     modelId: route.id,
@@ -119,13 +120,13 @@ function handleRoutePin(
   });
   (pi.events as { emit?: (event: string, data?: unknown) => void } | undefined)?.emit?.(ROUTE_STATE_CHANGED_EVENT, {
     routeId: route.id,
-    pin: pinMode,
+    pin: effectivePin,
   });
   const label = `${VIRTUAL_ROUTE_PROVIDER}/${sanitizeTerminalInlineText(route.id)}`;
   const msg =
-    pinMode === "auto"
+    effectivePin === "auto"
       ? `Route ${label}: pin cleared (auto routing resumed).`
-      : `Route ${label}: pinned to ${pinMode} (${nextState.modelRef} · ${nextState.thinkingLevel}).`;
+      : `Route ${label}: pinned to ${effectivePin} (${nextState.modelRef} · ${nextState.thinkingLevel}).`;
   safeNotify(ctx, msg, "info");
 }
 

@@ -62,6 +62,7 @@ export async function handleWorkflowDraftValidate(
     ctx.cwd,
     undefined,
     effective.mounts.packs,
+    { includeBuiltinTeamRoles: true },
   ).agents;
   const scope = params.scope ?? "project";
   const savePath = resolveWorkflowSavePath({ name: params.name, scope, cwd: ctx.cwd, teaHome });

@@ -21,6 +21,7 @@ import {
   createAdvisorSessionRuntime,
   readAdvisorContextEntries,
   recordAdvisorUsageAndStats,
+  resolveCurrentExecutionPhysicalSignature,
   resolveEffectiveAdvisorState,
   restoreLastAnnouncedAdvisorKey,
   syncAdvisorUiStatus,
@@ -77,13 +78,19 @@ function validateAdvisorToolCall(
   if (!state.enabled) {
     return {
       ok: false,
-      response: makeToolError("Model Advisor is currently disabled. Continue without calling advisor (or ask the user to enable it with /advisor)."),
+      response: makeToolError("Model Advisor is currently disabled. Continue without calling advisor (or ask the user to enable it with /advisor on or /team)."),
     };
   }
   if (!state.model) {
     return {
       ok: false,
-      response: makeToolError("Model Advisor is enabled but no advisor.model is configured. Configure a physical model via /advisor."),
+      response: makeToolError("Model Advisor has no target model resolved. Configure one via /team or /advisor."),
+    };
+  }
+  if (state.standbyReason === "same-as-current") {
+    return {
+      ok: false,
+      response: makeToolError("Model Advisor is in standby because the active model matches the advisor model. Continue directly without calling advisor."),
     };
   }
   if (runtime.callsThisTurn >= state.maxCallsPerTurn) {
@@ -137,10 +144,11 @@ async function executeAdvisorTool(args: {
   };
   emitProgress("consulting", modelRef);
 
+  const avoidModelSignature = resolveCurrentExecutionPhysicalSignature(args.ctx, state.routingRoutes);
   const result = await runAdvisorConsultation({
     modelRef,
     effort: state.effort,
-    summaryModelRef: state.summaryModel,
+    teamFastModelRef: state.teamFastModelRef,
     maxContextChars: state.maxContextChars,
     entries: readAdvisorContextEntries(args.ctx),
     request: {
@@ -151,6 +159,7 @@ async function executeAdvisorTool(args: {
     sessionState: collectAdvisorSessionState(args.ctx, args.env),
     sessionModel: args.ctx.model as AdvisorModelDescriptor | undefined,
     routingRoutes: state.routingRoutes,
+    avoidModelSignature,
     registry: args.ctx.modelRegistry,
     summaryCache: args.runtime.summaryCache,
     signal: args.signal,
@@ -264,6 +273,12 @@ function registerAdvisorLifecycleHooks(
 
   pi.on("session_start", (_event, ctx) => resetSession(ctx, true));
   pi.on("session_tree", (_event, ctx) => resetSession(ctx, false));
+  pi.on("model_select", (_event, ctx) => {
+    syncAdvisorUiStatus(ctx, resolveEffectiveAdvisorState(ctx, env));
+  });
+  pi.on("thinking_level_select", (_event, ctx) => {
+    syncAdvisorUiStatus(ctx, resolveEffectiveAdvisorState(ctx, env));
+  });
   pi.on("session_compact", (_event, ctx) => {
     runtime.summaryCache.clear();
     runtime.lastAnnouncedKey = restoreLastAnnouncedAdvisorKey(ctx);
@@ -300,7 +315,7 @@ export function registerAdvisorExtension(
     canSuggestAdvisor: (ctx: ExtensionContext) => {
       try {
         const state = resolveEffectiveAdvisorState(ctx, env);
-        return Boolean(state.enabled && state.model && runtime.callsThisTurn < state.maxCallsPerTurn);
+        return Boolean(state.active && state.model && runtime.callsThisTurn < state.maxCallsPerTurn);
       } catch {
         return false;
       }

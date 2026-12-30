@@ -30,6 +30,7 @@ import { type ResolvedMounts } from "../../core/mounts.js";
 import { type UnifiedSessionSkills, discoverUnifiedSessionSkills } from "../../core/native-skills.js";
 import type { PlanModeGuardState } from "../../core/guard/plan-guard.js";
 import { readSessionPlanState } from "../plan/plan-state.js";
+import { createChildVirtualRouteFactory } from "../router/index.js";
 import type { TeaLensRuntimeHandle } from "../session/lens/index.js";
 import { buildSubagentLensAttachment } from "../session/lens/tool.js";
 import {
@@ -214,6 +215,7 @@ export interface PrepareSubagentRequestArgs {
   task: SingleTaskInput;
   mode: CapabilityClampMode;
   capabilityCeiling?: SubagentCapability;
+  workflowReadonly?: boolean;
   teaHome: string;
   effective: TeaEffectiveConfig;
   configErrors?: readonly string[];
@@ -277,41 +279,54 @@ function resolveGlobalAndDisclosedFields(
   };
 }
 
-export function prepareSubagentRequest(
+function resolveSubagentCardForRequest(
   args: PrepareSubagentRequestArgs,
-): { ok: true; request: SubagentRequest; skipped: Array<{ name: string; reason: string }> } | { ok: false; error: string } {
-  if (!args.task.prompt || !args.task.prompt.trim()) {
-    return { ok: false, error: "Subagent prompt must be a non-empty string." };
-  }
-
+): { ok: true; card: PrepareSubagentRequestArgs["mounted"]["agents"][number] | undefined } | { ok: false; error: string } {
   const requestedAgent = args.task.agent?.trim();
   const card = requestedAgent ? args.mounted.byName.get(requestedAgent) : undefined;
   if (requestedAgent && !card) {
     const available = args.mounted.agents.map((a) => `${a.name} [${formatAgentProfileBadge(a)}]`).join(", ") || "none";
     return { ok: false, error: `Unknown agent "${requestedAgent}". Mounted agents: ${available}.` };
   }
+  return { ok: true, card };
+}
+
+export function prepareSubagentRequest(
+  args: PrepareSubagentRequestArgs,
+): { ok: true; request: SubagentRequest; skipped: Array<{ name: string; reason: string }> } | { ok: false; error: string } {
+  if (!args.task.prompt?.trim()) return { ok: false, error: "Subagent prompt must be a non-empty string." };
+  const cardRes = resolveSubagentCardForRequest(args);
+  if (!cardRes.ok) return cardRes;
+  const card = cardRes.card;
 
   const env = args.env ?? process.env;
   const pre = args.precomputed ?? precomputeSubagentContext(args.ctx, args.effective, args.teaHome, env, args.lensHandle);
-  const baseCapability = resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability);
-  const capability = clampCapabilityCeiling(baseCapability, args.capabilityCeiling);
+  const capability = clampCapabilityCeiling(
+    resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability),
+    args.capabilityCeiling,
+  );
   const resolvedModel = resolveEffectiveSubagentModel({
-    card, configDefaultModel: args.effective.subagents.defaultModel, overrides: pre.overrides,
-    ctx: args.ctx, capability, routingRoutes: args.effective.routing?.routes,
+    card, team: args.effective.team,
+    skills: [...(card?.defaultSkills ?? []), ...(args.task.skills ?? [])],
+    workflowReadonly: args.workflowReadonly, overrides: pre.overrides, ctx: args.ctx,
+    capability, routingRoutes: args.effective.routing?.routes,
   });
   if (!resolvedModel.ok) return { ok: false, error: resolvedModel.error };
 
+  const routeAttachment = resolvedModel.routeBinding ? createChildVirtualRouteFactory(env)(resolvedModel.routeBinding) : undefined;
   const externalMounts = pre.getExternalMounts();
   const { granted, skipped, catalogSkills } = resolveTaskSkillsForSubagent({
     cardDefaultSkills: card?.defaultSkills, taskSkills: args.task.skills, effective: args.effective,
     cwd: args.ctx.cwd, teaHome: args.teaHome, env, unifiedSkills: { ...pre.getUnifiedSkills(), mounts: externalMounts },
   });
-  const parentThinkingLevel =
-    resolvedModel.thinkingLevel ?? (isVirtualModelLike(args.ctx.model) ? undefined : args.ctx.thinkingLevel);
+  const parentThinkingLevel = resolvedModel.thinkingLevel ?? (isVirtualModelLike(args.ctx.model) ? undefined : args.ctx.thinkingLevel);
   const { thinkingLevel, effortPolicy } = resolveEffectiveSubagentEffort({
-    card, configDefaultEffort: args.effective.subagents.defaultEffort, overrides: pre.overrides, parentThinkingLevel,
+    card, team: args.effective.team, inferredTeamRole: resolvedModel.inferredTeamRole, overrides: pre.overrides, parentThinkingLevel,
   });
   const customToolFields = resolveSubagentCustomTools(args, capability, env, pre);
+  const routeFields = routeAttachment
+    ? { virtualModelTarget: routeAttachment.virtualModelTarget, extraExtensionFactories: [routeAttachment.extensionFactory] }
+    : {};
 
   return {
     ok: true,
@@ -329,7 +344,11 @@ export function prepareSubagentRequest(
       activeWorkflowRunPaths: pre.activeWorkflowRunPaths,
       maxTurns: clampOptionalCeiling(args.task.maxTurns, card?.maxTurns),
       timeoutMs: clampOptionalCeiling(args.task.timeoutMs, card?.timeoutMs),
-      signal: args.signal, model: resolvedModel.model, thinkingLevel, effortPolicy,
+      signal: args.signal,
+      model: resolvedModel.model,
+      ...routeFields,
+      thinkingLevel,
+      effortPolicy,
     },
   };
 }
@@ -387,6 +406,7 @@ export function loadSubagentRuntimeContext(cwd: string, env: NodeJS.ProcessEnv):
     cwd,
     undefined,
     effective.mounts.packs,
+    { includeBuiltinTeamRoles: true },
   );
   return { teaHome, effective, configErrors: errors, mounted };
 }

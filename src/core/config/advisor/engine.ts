@@ -4,13 +4,17 @@ import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import type { UsageRecordInput } from "../../guard/session/usage-bridge.js";
 import type { RoutingModelRegistryLike } from "../routing/config.js";
 import {
+  type ModelPrimarySignature,
+  areModelTargetsEquivalent,
+} from "../routing/team-resolver.js";
+import {
   type AdvisorModelDescriptor,
   DEFAULT_ADVISOR_MAX_OUTPUT_TOKENS,
   DEFAULT_ADVISOR_TIMEOUT_MS,
   DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS,
   DEFAULT_SUMMARY_TIMEOUT_MS,
-  resolveAdvisorModel,
   resolveAdvisorSummaryModel,
+  resolveAdvisorTarget,
 } from "./config.js";
 import {
   type AdvisorContextEntryLike,
@@ -104,13 +108,14 @@ export class AdvisorSummaryCache {
 export interface RunAdvisorConsultationArgs<TModel extends AdvisorModelDescriptor = AdvisorModelDescriptor> {
   readonly modelRef: string;
   readonly effort?: SubagentEffort;
-  readonly summaryModelRef?: string;
+  readonly teamFastModelRef?: string;
   readonly maxContextChars: number;
   readonly entries: readonly AdvisorContextEntryLike[];
   readonly request: AdvisorRequestInput;
   readonly sessionState?: AdvisorSessionStateSnapshot;
   readonly sessionModel?: TModel;
   readonly routingRoutes?: readonly RouteDefinitionConfig[];
+  readonly avoidModelSignature?: ModelPrimarySignature;
   readonly registry: AdvisorModelRegistryLike<TModel> | undefined;
   readonly summaryCache?: AdvisorSummaryCache;
   readonly signal?: AbortSignal;
@@ -282,7 +287,7 @@ async function runSummaryModelCall<TModel extends AdvisorModelDescriptor>(args: 
 
 async function resolveEarlierSummary<TModel extends AdvisorModelDescriptor>(args: {
   readonly summaryRequest: NonNullable<ReturnType<typeof packAdvisorContext>["summaryRequest"]>;
-  readonly configuredSummaryModel?: string;
+  readonly teamFastModelRef?: string;
   readonly sessionModel?: TModel;
   readonly routingRoutes?: readonly RouteDefinitionConfig[];
   readonly registry: AdvisorModelRegistryLike<TModel>;
@@ -292,7 +297,7 @@ async function resolveEarlierSummary<TModel extends AdvisorModelDescriptor>(args
   readonly onPhase?: (phase: "summarizing" | "consulting", modelRef: string) => void;
 }): Promise<EarlierSummaryOutcome> {
   const resolved = resolveAdvisorSummaryModel({
-    configuredSummaryModel: args.configuredSummaryModel,
+    teamFastModelRef: args.teamFastModelRef,
     sessionModel: args.sessionModel,
     routes: args.routingRoutes,
     registry: args.registry,
@@ -413,6 +418,110 @@ function buildAdvisorSuccessResult(args: {
   };
 }
 
+interface AdvisorCandidate<TModel extends AdvisorModelDescriptor> {
+  readonly model: TModel;
+  readonly modelRef: string;
+  readonly effort?: SubagentEffort;
+}
+
+function buildAdvisorCandidateChain<TModel extends AdvisorModelDescriptor>(
+  resolved: Extract<ReturnType<typeof resolveAdvisorTarget<TModel>>, { ok: true }>,
+  requestedEffort: SubagentEffort | undefined,
+): AdvisorCandidate<TModel>[] {
+  if (resolved.kind === "physical") {
+    return [{ model: resolved.model, modelRef: resolved.modelRef, effort: requestedEffort }];
+  }
+  const chain: AdvisorCandidate<TModel>[] = [
+    { model: resolved.primaryModel, modelRef: resolved.primaryModelRef, effort: resolved.primaryEffort },
+  ];
+  for (const fb of resolved.fallbackModels) {
+    chain.push({
+      model: fb,
+      modelRef: `${fb.provider}/${fb.id}`,
+      effort: resolved.primaryEffort,
+    });
+  }
+  return chain;
+}
+
+function isCandidateSameAsAvoided<TModel extends AdvisorModelDescriptor>(
+  candidate: AdvisorCandidate<TModel>,
+  avoid: ModelPrimarySignature | undefined,
+): boolean {
+  if (!avoid) return false;
+  const sig: ModelPrimarySignature = {
+    modelRef: candidate.modelRef,
+    ...(candidate.model.reasoning === false ? { effort: "off" } : candidate.effort ? { effort: candidate.effort } : {}),
+  };
+  return areModelTargetsEquivalent(sig, avoid);
+}
+
+function resolveAdvisorCandidateChain<TModel extends AdvisorModelDescriptor>(
+  args: RunAdvisorConsultationArgs<TModel>,
+  startedAt: number,
+):
+  | { readonly ok: true; readonly candidates: readonly AdvisorCandidate<TModel>[] }
+  | { readonly ok: false; readonly failure: AdvisorConsultationFailure } {
+  const resolvedAdvisor = resolveAdvisorTarget({
+    modelRef: args.modelRef, effort: args.effort, routes: args.routingRoutes, registry: args.registry, label: "Advisor",
+  });
+  if (!resolvedAdvisor.ok) return { ok: false, failure: { ok: false, error: resolvedAdvisor.error, durationMs: Date.now() - startedAt } };
+  if (args.teamFastModelRef?.trim()) {
+    const resolvedFast = resolveAdvisorSummaryModel({
+      teamFastModelRef: args.teamFastModelRef, routes: args.routingRoutes, registry: args.registry,
+    });
+    if (!resolvedFast.ok && resolvedFast.configured) {
+      return { ok: false, failure: { ok: false, error: resolvedFast.error, durationMs: Date.now() - startedAt } };
+    }
+  }
+  const allCandidates = buildAdvisorCandidateChain(resolvedAdvisor, args.effort);
+  const candidates = args.avoidModelSignature
+    ? allCandidates.filter((c) => !isCandidateSameAsAvoided(c, args.avoidModelSignature))
+    : allCandidates;
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      failure: {
+        ok: false,
+        error: "Advisor consultation skipped: active execution model matches the advisor model.",
+        modelRef: allCandidates[0]?.modelRef,
+        durationMs: Date.now() - startedAt,
+      },
+    };
+  }
+  return { ok: true, candidates };
+}
+
+async function runAdvisorCandidateChain<TModel extends AdvisorModelDescriptor>(params: {
+  readonly candidates: readonly AdvisorCandidate<TModel>[];
+  readonly systemPrompt: string;
+  readonly userPrompt: string;
+  readonly packed: ReturnType<typeof packAdvisorContext>;
+  readonly summary: Extract<EarlierSummaryOutcome, { readonly ok: true }>;
+  readonly args: RunAdvisorConsultationArgs<TModel>;
+  readonly startedAt: number;
+}): Promise<AdvisorConsultationResult> {
+  const { candidates, systemPrompt, userPrompt, packed, summary, args, startedAt } = params;
+  let lastFailure: AdvisorConsultationFailure | undefined;
+  for (const candidate of candidates) {
+    args.onPhase?.("consulting", candidate.modelRef);
+    const mainOut = await executeMainAdvisorStream({
+      advisorModel: candidate.model, advisorModelRef: candidate.modelRef, effort: candidate.effort,
+      systemPrompt, userPrompt, registry: args.registry!, signal: args.signal,
+      timeoutMs: args.advisorTimeoutMs ?? DEFAULT_ADVISOR_TIMEOUT_MS, startedAt,
+    });
+    if (mainOut.ok) {
+      return buildAdvisorSuccessResult({
+        advice: mainOut.advice, advisorModel: candidate.model, advisorModelRef: candidate.modelRef,
+        effort: candidate.effort, startedAt, usage: mainOut.usage, packed, summary,
+      });
+    }
+    lastFailure = mainOut;
+    if (mainOut.aborted || args.signal?.aborted) return mainOut;
+  }
+  return lastFailure ?? { ok: false, error: "Advisor request failed.", durationMs: Date.now() - startedAt };
+}
+
 export async function runAdvisorConsultation<TModel extends AdvisorModelDescriptor = AdvisorModelDescriptor>(
   args: RunAdvisorConsultationArgs<TModel>,
 ): Promise<AdvisorConsultationResult> {
@@ -422,68 +531,32 @@ export async function runAdvisorConsultation<TModel extends AdvisorModelDescript
   if (!question) return { ok: false, error: "Advisor question must not be empty.", durationMs: 0 };
   if (!args.registry) return { ok: false, error: "Cannot consult advisor: model registry is unavailable.", durationMs: 0 };
 
-  const resolvedAdvisor = resolveAdvisorModel(args.modelRef, args.registry, "Advisor");
-  if (!resolvedAdvisor.ok) return { ok: false, error: resolvedAdvisor.error, durationMs: Date.now() - startedAt };
-  if (args.summaryModelRef?.trim()) {
-    const resolvedExplicitSummary = resolveAdvisorModel(args.summaryModelRef, args.registry, "Advisor summaryModel");
-    if (!resolvedExplicitSummary.ok) {
-      return { ok: false, error: resolvedExplicitSummary.error, durationMs: Date.now() - startedAt };
-    }
-  }
-
-  const advisorModel = resolvedAdvisor.model;
-  const advisorModelRef = `${advisorModel.provider}/${advisorModel.id}`;
+  const chainRes = resolveAdvisorCandidateChain(args, startedAt);
+  if (!chainRes.ok) return chainRes.failure;
+  const primaryCandidate = chainRes.candidates[0]!;
   const packed = packAdvisorContext({
-    entries: args.entries,
-    request: { ...args.request, question },
-    sessionState: args.sessionState,
-    maxContextChars: args.maxContextChars,
-    advisorContextWindow: advisorModel.contextWindow,
+    entries: args.entries, request: { ...args.request, question }, sessionState: args.sessionState,
+    maxContextChars: args.maxContextChars, advisorContextWindow: primaryCandidate.model.contextWindow,
   });
 
   const summary: EarlierSummaryOutcome = packed.summaryRequest
     ? await resolveEarlierSummary({
-        summaryRequest: packed.summaryRequest,
-        configuredSummaryModel: args.summaryModelRef,
-        sessionModel: args.sessionModel,
-        routingRoutes: args.routingRoutes,
-        registry: args.registry,
-        summaryCache: args.summaryCache,
-        signal: args.signal,
-        summaryTimeoutMs: args.summaryTimeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS,
-        onPhase: args.onPhase,
+        summaryRequest: packed.summaryRequest, teamFastModelRef: args.teamFastModelRef, sessionModel: args.sessionModel,
+        routingRoutes: args.routingRoutes, registry: args.registry, summaryCache: args.summaryCache,
+        signal: args.signal, summaryTimeoutMs: args.summaryTimeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS, onPhase: args.onPhase,
       })
     : { ok: true, mode: packed.earlierTurnCount > 0 ? "deterministic" : "none" };
-
   if (!summary.ok) {
-    return { ok: false, error: summary.error, aborted: summary.aborted, modelRef: advisorModelRef, durationMs: Date.now() - startedAt };
+    return { ok: false, error: summary.error, aborted: summary.aborted, modelRef: primaryCandidate.modelRef, durationMs: Date.now() - startedAt };
   }
   if (args.signal?.aborted) {
-    return { ok: false, error: "Advisor consultation aborted.", aborted: true, modelRef: advisorModelRef, durationMs: Date.now() - startedAt };
+    return { ok: false, error: "Advisor consultation aborted.", aborted: true, modelRef: primaryCandidate.modelRef, durationMs: Date.now() - startedAt };
   }
 
-  args.onPhase?.("consulting", advisorModelRef);
-  const mainOut = await executeMainAdvisorStream({
-    advisorModel,
-    advisorModelRef,
-    effort: args.effort,
+  return await runAdvisorCandidateChain({
+    candidates: chainRes.candidates,
     systemPrompt: buildAdvisorSystemPrompt(args.request.situation, args.request.manual),
     userPrompt: buildAdvisorUserPrompt(packed, summary.summaryText),
-    registry: args.registry,
-    signal: args.signal,
-    timeoutMs: args.advisorTimeoutMs ?? DEFAULT_ADVISOR_TIMEOUT_MS,
-    startedAt,
-  });
-  if (!mainOut.ok) return mainOut;
-
-  return buildAdvisorSuccessResult({
-    advice: mainOut.advice,
-    advisorModel,
-    advisorModelRef,
-    effort: args.effort,
-    startedAt,
-    usage: mainOut.usage,
-    packed,
-    summary,
+    packed, summary, args, startedAt,
   });
 }

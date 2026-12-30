@@ -142,12 +142,14 @@ export class BtwSuggestionController {
   private readConfig(cwd: string): {
     mode: PromptSuggestionSwitchMode;
     model?: string;
+    teamFastModel?: string;
     routingRoutes: readonly RouteDefinitionConfig[];
   } {
     const effective = resolveEffectiveConfigCached(resolveTeaHome(this.env), cwd, this.env).effective;
     return {
       mode: resolveEffectivePromptSuggestionMode(effective.promptSuggestion, this.env).mode,
       model: effective.promptSuggestion.model,
+      teamFastModel: effective.team.fast?.model,
       routingRoutes: effective.routing?.routes ?? [],
     };
   }
@@ -166,6 +168,7 @@ export class BtwSuggestionController {
 
     const resolved = resolvePromptSuggestionModel({
       configuredModelRef: cfg.model,
+      teamFastModelRef: cfg.teamFastModel,
       sessionModel: args.sessionModel ?? ctx.model,
       registry: ctx.modelRegistry,
       routingRoutes: cfg.routingRoutes,

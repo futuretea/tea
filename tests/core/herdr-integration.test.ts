@@ -359,7 +359,6 @@ describe("tea doctor --install-herdr CLI wiring", () => {
     }
     const report = JSON.parse(ioJson.out()) as Record<string, unknown>;
     expect(Object.keys(report).sort()).toEqual([
-      "advisorModelChecks",
       "blockingIssues",
       "bundledExtensions",
       "bundledTools",
@@ -375,6 +374,7 @@ describe("tea doctor --install-herdr CLI wiring", () => {
       "promptSuggestion",
       "routingModelChecks",
       "subagentModelChecks",
+      "teamModelChecks",
       "translateCheck",
       "trustLedger",
       "voiceCheck",

@@ -152,7 +152,8 @@ describe("advisor extension self-check", () => {
     writeFileSync(
       join(teaHome, "tea.local.json"),
       JSON.stringify({
-        advisor: { enabled: true, model: "anthropic/claude-opus-4-6", effort: "high", maxCallsPerTurn: 1 },
+        team: { advisor: { model: "anthropic/claude-opus-4-6", effort: "high" } },
+        advisor: { enabled: true, maxCallsPerTurn: 1 },
         guardrails: { runawayGuard: { enabled: true, threshold: 2 } },
       }),
       "utf8",
@@ -230,7 +231,8 @@ describe("advisor extension self-check", () => {
     writeFileSync(
       join(teaHome, "tea.local.json"),
       JSON.stringify({
-        advisor: { enabled: false, model: "anthropic/claude-opus-4-6", maxCallsPerTurn: 1 },
+        team: { advisor: "anthropic/claude-opus-4-6" },
+        advisor: { enabled: false, maxCallsPerTurn: 1 },
       }),
       "utf8",
     );
@@ -252,11 +254,11 @@ describe("advisor extension self-check", () => {
     await cmd.handler("on", h.ctx);
     expect(h.entries.some((e) => e.customType === ADVISOR_OVERRIDE_ENTRY_TYPE)).toBe(true);
     await cmd.handler("status", h.ctx);
-    expect(h.notifications.some((n) => n.text.includes("Advisor: enabled"))).toBe(true);
+    expect(h.notifications.some((n) => n.text.includes("Advisor: active"))).toBe(true);
     await cmd.handler("off", h.ctx);
     expect(h.statuses.get("tea-advisor")).toBeUndefined();
     await cmd.handler("reset", h.ctx);
-    expect(h.notifications.some((n) => n.text.includes("Advisor reset to config defaults"))).toBe(true);
+    expect(h.notifications.some((n) => n.text.includes("Advisor reset to team config"))).toBe(true);
   });
 
   it("sanitizes terminal escapes and avoids duplicate call+result headers in rendered cards", () => {
@@ -425,7 +427,8 @@ describe("advisor extension self-check", () => {
     writeFileSync(
       join(teaHome, "tea.config.json"),
       JSON.stringify({
-        advisor: { enabled: true, model: "anthropic/claude-opus-4-6", effort: "high", maxCallsPerTurn: 1 },
+        team: { advisor: { model: "anthropic/claude-opus-4-6", effort: "high" } },
+        advisor: { enabled: true, maxCallsPerTurn: 1 },
       }),
     );
 
@@ -605,7 +608,7 @@ describe("advisor extension self-check", () => {
       .find((r) => (r as { message?: { customType?: string } } | undefined)?.message?.customType === ADVISOR_NOTICE_MESSAGE_TYPE) as
       | { message?: { content?: string } }
       | undefined;
-    expect(offStart?.message?.content).toContain("now OFF");
+    expect(offStart?.message?.content).toContain("standby/OFF");
 
     // 7) advisor tool error paths: disabled, aborted, empty question, engine error
     const disabledRes = await advisorTool.execute("t-dis", { question: "Disabled?" }, undefined, undefined, h.ctx);

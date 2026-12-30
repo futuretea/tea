@@ -279,6 +279,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     mode: PromptSuggestionSwitchMode;
     source: "env" | "config";
     model?: string;
+    teamFastModel?: string;
     routingRoutes: readonly RouteDefinitionConfig[];
   } {
     const teaHome = resolveTeaHome(this.env);
@@ -288,6 +289,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       mode: resolved.mode,
       source: resolved.source,
       model: effective.promptSuggestion.model,
+      teamFastModel: effective.team.fast?.model,
       routingRoutes: effective.routing?.routes ?? [],
     };
   }
@@ -416,6 +418,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     }
     const resolved = resolvePromptSuggestionModel({
       configuredModelRef: cfg.model,
+      teamFastModelRef: cfg.teamFastModel,
       sessionModel: ctx.model,
       registry: ctx.modelRegistry,
       routingRoutes: cfg.routingRoutes,
@@ -458,6 +461,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
 
     const resolved = resolvePromptSuggestionModel({
       configuredModelRef: cfg.model,
+      teamFastModelRef: cfg.teamFastModel,
       sessionModel: ctx.model,
       registry: ctx.modelRegistry,
       routingRoutes: cfg.routingRoutes,

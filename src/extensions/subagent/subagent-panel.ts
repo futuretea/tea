@@ -167,7 +167,7 @@ export class TeaSubagentDashboard {
 
 function resolveDashboardAgentRow(
   shared: {
-    configDefaultModel?: string; configDefaultEffort?: SubagentEffort;
+    team: TeaEffectiveConfig["team"];
     overrides: ReturnType<typeof readSessionSubagentOverrides>; ctx: ExtensionContext;
     routingRoutes: TeaEffectiveConfig["routing"]["routes"] | undefined;
     parentModelLabel: string; parentThinking: unknown;
@@ -178,17 +178,23 @@ function resolveDashboardAgentRow(
   },
 ): DashboardAgentItem {
   const m = resolveEffectiveSubagentModel({
-    card: row.card, configDefaultModel: shared.configDefaultModel, overrides: shared.overrides,
+    card: row.card, team: shared.team, overrides: shared.overrides,
     ctx: shared.ctx, capability: row.capability, routingRoutes: shared.routingRoutes,
   });
   const e = resolveEffectiveSubagentEffort({
-    card: row.card, configDefaultEffort: shared.configDefaultEffort, overrides: shared.overrides,
+    card: row.card, team: shared.team, inferredTeamRole: m.ok ? m.inferredTeamRole : undefined, overrides: shared.overrides,
     parentThinkingLevel: (m.ok ? m.thinkingLevel : undefined) ?? shared.parentThinking,
   });
+  const modelLabel = !m.ok
+    ? row.unresolvedLabel
+    : m.routeBinding
+      ? `tea/${m.routeBinding.route.id}`
+      : formatModelRef(m.model) ?? shared.parentModelLabel;
   return {
     name: row.name, isDefault: row.isDefault, capability: row.capability, description: row.description,
-    modelLabel: m.ok ? formatModelRef(m.model) ?? shared.parentModelLabel : row.unresolvedLabel,
-    effortLabel: e.thinkingLevel ?? "default", effortPolicy: e.effortPolicy,
+    modelLabel,
+    effortLabel: m.ok && m.routeBinding ? "route" : (e.thinkingLevel ?? "default"),
+    effortPolicy: e.effortPolicy,
   };
 }
 
@@ -199,8 +205,7 @@ export function buildSubagentDashboardData(params: {
 }): SubagentDashboardData {
   const overrides = readSessionSubagentOverrides(params.ctx);
   const shared = {
-    configDefaultModel: params.effective.subagents.defaultModel,
-    configDefaultEffort: params.effective.subagents.defaultEffort,
+    team: params.effective.team,
     overrides, ctx: params.ctx, routingRoutes: params.effective.routing?.routes,
     parentModelLabel: formatModelRef(params.ctx.model) ?? "(parent)",
     parentThinking: isVirtualModelLike(params.ctx.model) ? undefined : (params.ctx as { thinkingLevel?: unknown }).thinkingLevel,

@@ -11,7 +11,7 @@
 - **默认环境隔离**：使用 `~/.tea` 目录，不静默读取或修改 `~/.pi/agent`；支持 4 层配置合并与严格的仓库层安全裁剪。
 - **零拷贝外部挂载**：以只读方式挂载外部规则、技能、Agent 卡片与整套 Pack，也可自动复用已有的 `~/.agents`。
 - **安全护栏与仓库门禁**：内置 `/readonly`、可选 `/git-allow`、高置信度密钥写入拦截、受保护路径（`protectedPaths`），以及受项目信任保护的外部 CLI 门禁（`0`/`1`/`2`）。
-- **智能路由、模型顾问与联网检索**：分组 `/model` 选择器与 `/v1/models` 同步、双层智能路由（`tea/<id>`）、单次咨询 `/advisor`，以及原生 `web_search` / `web_fetch`。
+- **团队角色、智能路由、模型顾问与联网检索**：一站式 `/team` 角色与路由面板（`Leader` / `Worker` / `Advisor` / `Work Review` / `Plan Review` / `Security Review` / `Fast`）、多策略智能路由（`tea/<id>` 同时支持双层分流与纯主备高可用）、自动门控 `/advisor`、分组 `/model` 选择器与 `/v1/models` 同步，以及原生 `web_search` / `web_fetch`。
 - **子代理与结构化工作流**：分角色权限隔离的子代理与实时 `/agents` 面板、只读并行扇出、`/plan`、`/wf`（TWL）与 `/goal`。
 - **高效终端交互体验**：底部停靠式 `/btw` 侧边对话（`Ctrl+\`）、影子 Git `/rewind` 回退、后台进程 `/tasks`、`/todo`、`/context`、`#` 跨会话引用 `/ref`、`/code` 与内联 `/html`。
 
@@ -65,7 +65,7 @@ Tea 按优先级从低到高合并 4 层配置：
 4. **仓库项目层**：`<repo>/.tea/config.json`（仅按 `(teaHome, cwd)` 在内存中求值，永不写回 `<TEA_HOME>/settings.json`）。
 
 **仓库层（Layer 4）安全边界：**
-- **仅接受**顶层键 `gates` 与 `protectedPaths`。其余所有键（`mounts`、`mountsAppend`、`bundledExtensions`、`display`、`promptSuggestion`、`autoUpdate`、`compactionCache`、`models`、`routing`、`advisor`、`web`、`guardrails`、`subagents`、`piSettings`、`trust`、`teaHome` 及未知键）均会被剥离并输出安全告警。
+- **仅接受**顶层键 `gates` 与 `protectedPaths`。其余所有键（`mounts`、`mountsAppend`、`bundledExtensions`、`display`、`promptSuggestion`、`autoUpdate`、`compactionCache`、`models`、`team`、`routing`、`advisor`、`web`、`voice`、`guardrails`、`subagents`、`piSettings`、`trust`、`teaHome` 及未知键）均会被剥离并输出安全告警。
 - **严格单调不降级**：`.tea/config.json` 不能禁用或削弱更高层规则，不能重新启用更高层已禁用的 gate，也不能覆盖更高层 gate 的 `timeoutMs`（直接剥离并告警）。
 - **项目信任门禁**：任何新增的仓库 gate、修改了 `command` 的 gate，或新增了自动触发器（`before_settle` / `pre_commit`）的 gate，都必须先经 `tea trust approve` 显式授权才会执行。
 
@@ -132,55 +132,68 @@ tea trust approve [path]
 tea trust revoke [path]
 ```
 
-### 4. 模型选择、智能路由、模型顾问与 Web 搜索
+### 4. 团队角色配置、多策略智能路由、模型顾问与 Web 搜索
 
-- **分组模型选择器与 `/v1/models` 同步**：通过 `models.groups` 在 `/model`（`Ctrl+L`）、`/agents` 与 `/advisor` 中将常用模型分组置顶。打开 `/model` 会后台刷新远端目录（`Ctrl+R` 或 `/model refresh` 强制刷新）；`/model sync [provider]` 可从已认证提供商的 `/v1/models` 拉取新模型并在确认后原子合并到 `<TEA_HOME>/models.json`。
-- **双层智能模型路由（`routing.routes`）**：在 Layer 2–3 按需配置虚拟模型 `tea/<id>`，同时支持跨模型分层（`economy` / `primary` / `fallback` / 可选 `classifier`）与同模型双档推理强度路由：
+- **团队角色统一配置（`/team`）**：通过 3 标签页交互面板 `/team`（`Team` / `Routes` / `Advanced`，支持原地实时编辑、行内 `←`/`→` 调推理强度、单键 `s` 切换保存至 `tea.local.json` 或 `tea.config.json` 与零 JSON 可视化路由构建）或在 Layer 2–3 的 `team` 中为 7 个语义角色分配物理模型或智能路由策略（`tea/<id>`），未配置项按角色 DAG 自动继承：
+  - **`leader`**：主会话规划与统筹模型（与 `<TEA_HOME>/settings.json` 双向同步）
+  - **`worker`**（继承 `leader`）：编码与修复模型，驱动内置 `@worker` 子代理与 `/plan approve` 阶段切换
+  - **`advisor`**（继承 `leader`）：无工具顾问模型（强制 `noEconomy: true`）
+  - **`reviewer`**（继承 `leader`）：代码/工作审查模型，驱动 `@code-reviewer`（强制 `noEconomy: true`）
+  - **`planReviewer` / `securityReviewer`**（继承 `reviewer` → `leader`）：方案审查与安全审计模型，驱动 `@plan-reviewer` / `@security-reviewer`（强制 `noEconomy: true`）
+  - **`fast`**（独立工具槽，不继承 `leader`）：轻量快模型，自动作为 `promptSuggestion.model`、`voice.polishModel` 与 Advisor 摘要模型的默认来源（仍保留单字段高级覆盖）
+- **分组模型选择器与 `/v1/models` 同步**：通过 `models.groups` 在 `/model`（`Ctrl+L`）、`/team`、`/agents` 与 `/advisor` 中将常用模型分组置顶。打开 `/model` 会后台刷新远端目录（`Ctrl+R` 或 `/model refresh` 强制刷新）；`/model sync [provider]` 可从已认证提供商的 `/v1/models` 拉取新模型并在确认后原子合并到 `<TEA_HOME>/models.json`。
+- **多策略智能模型路由（`routing.routes`）**：在 Layer 2–3（或 `/team` → `Routes` 标签页）定义任意多个命名虚拟模型 `tea/<id>`，同时支持**纯主备高可用**（省略 `economy`，仅 `primary + fallback[]`）与**双层成本/难度分流**（`economy + primary + fallback[]` + 热上下文 `stickyPrimaryTokens` 与工作流粘滞），并可按角色自由组合：
 
 ```json
 {
   "routing": {
     "routes": [
       {
-        "id": "auto",
-        "name": "Auto (Haiku / Sonnet)",
+        "id": "leader-ha",
+        "name": "Leader HA (Opus -> GPT-5.4)",
+        "primary": { "model": "anthropic/claude-opus-4-6", "effort": "high" },
+        "fallback": ["openai/gpt-5.4"]
+      },
+      {
+        "id": "worker-auto",
+        "name": "Worker (Haiku / Sonnet)",
         "economy": { "model": "anthropic/claude-haiku-4-5", "effort": "off" },
         "primary": { "model": "anthropic/claude-sonnet-4-6", "effort": "high" },
         "fallback": ["openai/gpt-5"],
+        "stickyPrimaryTokens": 20000,
         "classifier": { "model": "anthropic/claude-haiku-4-5", "timeoutMs": 3000 },
         "primarySkills": ["review-code"],
         "primaryPatterns": ["migration", "security"]
-      },
-      {
-        "id": "auto-effort",
-        "name": "Sonnet Dual Effort",
-        "economy": { "model": "anthropic/claude-sonnet-4-6", "effort": "low" },
-        "primary": { "model": "anthropic/claude-sonnet-4-6", "effort": "high" }
       }
     ]
+  },
+  "team": {
+    "leader": "tea/leader-ha",
+    "worker": "tea/worker-auto",
+    "advisor": "anthropic/claude-opus-4-6",
+    "reviewer": { "model": "openai/gpt-5.4", "effort": "high" },
+    "fast": "anthropic/claude-haiku-4-5"
   }
 }
 ```
 
-  在 `/model` 中选择 `tea/<id>` 或通过 `--model tea/<id>` 启动；使用 `/route [status|pin <primary|economy|auto>|explain]` 查看成本估算、固定分支档位或解释路由决策；`tea doctor` 会离线校验全部路由目标。同轮工具续跑锁定 `(model, effort)` 以保住 prompt cache；重试单调升级（`economy -> primary -> fallback[]`）；只读子代理、`/btw ask` 与输入建议确定性解包至 `economy`，读写/Shell 子代理与上下文/独立 `/btw` 解包至 `primary`。
-- **模型顾问（`/advisor`）**：可选的单次、无工具咨询能力（`advisor.model`、`advisor.effort`、可选 `advisor.summaryModel`），支持向更强或跨提供商的物理模型请求第二意见。用 `/advisor on` 允许主 Agent 自主咨询，或随时运行 `/advisor ask <question>` 手动提问（`/advisor cancel` 可取消进行中的请求）；由 `tea doctor` 离线校验。
+  在 `/model`、`/team` 中选择 `tea/<id>` 或通过 `--model tea/<id>` 启动；使用 `/route [status|pin <primary|economy|auto>|explain]` 查看成本估算、固定分支档位或解释路由决策；`tea doctor` 会离线校验全部团队与路由目标。同轮工具续跑锁定 `(model, effort)` 且热上下文自动粘滞在 `primary` 以保住 KV prompt cache；重试单调升级（`economy -> primary -> fallback[]`）；审查与顾问角色强制 `noEconomy: true`；显式配置给子代理的 `tea/<id>` 策略在子会话内原生执行，继承自主会话的虚拟路由继续确定性解包（只读子代理、`/btw ask` 与输入建议用 `economy ?? primary`，读写/Shell 子代理与上下文/独立 `/btw` 用 `primary`）。
+- **自动门控模型顾问（`/advisor`）**：基于 `team.advisor`（支持物理模型或强制 `noEconomy: true` 的 `tea/<id>` 路由）的单次、无工具咨询能力。默认开启 `advisor.enabled: true` 并内置防自问门控——仅当主会话当前执行模型/推理强度与 `team.advisor` 不同时才激活 `advisor` 工具（Leader 与 Advisor 相同则自动待机，切到 Worker 或其他模型时自动生效）；随时可运行 `/advisor ask <question>` 手动提问（`/advisor cancel` 取消）。由 `tea doctor` 离线校验。
 - **原生 Web 搜索与抓取（`/web`）**：提供商无关的只读 `web_search` 与 `web_fetch` 工具，直连 DeepSeek、Kimi/Moonshot 开放平台（不含 `kimi-coding`）或 GLM/BigModel/Z.AI 的独立 REST API。默认 `enabled: "auto"`，自动复用现有 Pi 认证或环境变量，未配置时零工具占用；自动透传到 `/readonly`、`/plan`、子代理与 `/btw`，配置错误或运行异常直接显式报错，不做静默降级。
-- **输入幽灵建议与版本检查**：在空输入框中提供 1–3 条基于当前上下文的高杠杆下一步提示词策略（`Tab` 或 `→` 采纳，连续按 `Tab` 轮换候选，`on`/`manual` 模式下空输入框双击 `Tab` 可按需触发，连续两次 `Esc` 忽略会在本会话自动暂停打扰）。低/中思考档位的直连物理模型复用热前缀，高思考档位、自定义 `promptSuggestion.model`、虚拟路由与独立回落路径走轻量 `reasoning: "minimal"` 合成（非推理模型省略）并仅注入高相关性 Top-3 Skill；通过 `/suggestions [on|manual|off|status|model <provider/model|reset>]` 或 `TEA_PROMPT_SUGGESTIONS` 管理三态开关（`off` 彻底关闭自动、双击 `Tab` 与 `/btw` 建议）。默认开启只读启动版本检查（`autoUpdate.enabled`，24 小时节流），有新版本时提醒并通过 `tea update` 显式升级。
+- **输入幽灵建议与版本检查**：在空输入框中提供 1–3 条基于当前上下文的高杠杆下一步提示词策略（`Tab` 或 `→` 采纳，连续按 `Tab` 轮换候选，`on`/`manual` 模式下空输入框双击 `Tab` 可按需触发，连续两次 `Esc` 忽略会在本会话自动暂停打扰）。未显式设置 `promptSuggestion.model` 时默认继承 `team.fast`（保留单字段高级覆盖）；低/中思考档位的直连物理模型复用热前缀，高思考档位、自定义覆盖、虚拟路由与独立回落路径走轻量 `reasoning: "minimal"` 合成（非推理模型省略）并仅注入高相关性 Top-3 Skill；通过 `/suggestions [on|manual|off|status|model <provider/model|reset>]` 或 `TEA_PROMPT_SUGGESTIONS` 管理三态开关。默认开启只读启动版本检查（`autoUpdate.enabled`，24 小时节流），有新版本时提醒并通过 `tea update` 显式升级。
 
 ### 5. 权限隔离的分角色子代理
 
-通过 `mounts.agents` 挂载 Markdown 格式的 Agent 卡片（frontmatter 包含 `name` 与 `description`），并在 Layer 2–3 中按角色配置权限与模型：
+开箱即用内置团队角色子代理（`@worker`、`@code-reviewer`、`@plan-reviewer`、`@security-reviewer`），也可通过 `mounts.agents` 挂载自定义 Markdown Agent 卡片（frontmatter 支持 `name`、`description`、可选 `capability` 与 `role`），并在 Layer 2–3 中按角色绑定权限与模型：
 
 ```json
 {
   "subagents": {
     "defaultCapability": "readonly",
-    "defaultModel": "provider/default-subagent-model",
-    "defaultEffort": "medium",
     "profiles": {
-      "review": { "capability": "readonly-shell", "model": "provider/model-id", "effort": "high", "skills": ["review-checklist"] },
-      "verify": { "capability": "shell" },
-      "coding": { "capability": "write" }
+      "review": { "capability": "readonly-shell", "role": "reviewer", "skills": ["review-checklist"] },
+      "verify": { "capability": "shell", "role": "worker" },
+      "coding": { "capability": "write", "model": "provider/model-id", "effort": "high" }
     }
   }
 }
@@ -193,7 +206,7 @@ tea trust revoke [path]
 
 ### 6. 终端交互工作流
 
-- **计划模式（`/plan`）**：只读调研仓库并在 `<TEA_HOME>/plans/` 下起草私有方案；批准前严格阻止项目写入、可写子代理、后台写入、`/btw` 写入与 `/rewind` 文件回退。方案提交后弹出内联审阅面板，支持批准执行（`y`/`Enter`）、退回修改（`r`）或导出到仓库（`e`）。
+- **计划模式（`/plan`）**：只读调研仓库并在 `<TEA_HOME>/plans/` 下起草私有方案；批准前严格阻止项目写入、可写子代理、后台写入、`/btw` 写入与 `/rewind` 文件回退。方案提交后弹出内联审阅面板，支持批准执行（`y`/`Enter`，若配置了独立 `team.worker` 则自动切换到 Worker 模型并默认以零 LLM 调用的精简交接启动以保住 KV 缓存且完整保留 JSONL 历史；按 `Y` 或 `/plan approve --keep` 可保留完整规划上下文）、退回修改（`r`）或导出到仓库（`e`）。`/plan exit` 或重新 `/plan` 时自动恢复 `team.leader`。
 - **受保护侧边对话（`/btw`，按 `Ctrl+\` 开关）**：底部停靠式分屏控制台，将主对话流向上推移而非遮挡最新输出。推荐使用 `/btw ask`（默认带主会话上下文且严格只读），也可用 `/btw [question]` / `tangent` 在 Tea 护栏保护下发起完整或无上下文侧边对话；在窗口内用 `/clear`（别名 `/new`）新建 BTW 会话、`/exit` 关闭会话，并通过 `/inject` 或 `/summarize` 把结论回传主会话。
 - **工作区与对话回退（`/rewind` 或空输入框双击 `Esc`）**：通过 `<TEA_HOME>/rewind/` 下的独立裸影子 Git 仓库记录每轮前快照，绝不改动仓库自身的 `.git/index`、`HEAD`、分支或 stash。支持同时回退代码与对话、仅回退对话、仅回退代码或从检查点摘要继续（自动排除 `.gitignore`、`protectedPaths`、submodule 与 `.tea-workflow/runs/**`；在 `/readonly` 或 `/plan` 规划/审阅期间禁止恢复文件）。
 - **受管后台进程（`/tasks` / `/bg` 与 `background_task`）**：启动独立进程组（`sh-N`），提供实时脱敏日志追踪、可选 `wakeOnExit: true` 退出回调通知、护栏检查、无条件 `git commit` 拦截，并在退出 Tea 时自动清理进程组。
@@ -269,7 +282,7 @@ tea trust revoke [path]
 | 命令 | 说明 |
 |---|---|
 | `tea init [--import-pi-auth]` | 初始化独立 `<TEA_HOME>`（`~/.tea`），不静默读取 `~/.pi/agent` |
-| `tea doctor [--json] [--install-herdr]` | 检查 Node、Pi 运行时、配置、挂载、护栏、门禁、信任、Web 搜索与已配置的子代理/路由/顾问模型（存在阻塞错误时退出码为 `1`）。`--install-herdr`（与 `--json` 互斥）通过 `herdr integration install pi` 将 Herdr 的 Pi 状态集成安装到 `<TEA_HOME>/extensions` |
+| `tea doctor [--json] [--install-herdr]` | 检查 Node、Pi 运行时、配置、挂载、护栏、门禁、信任、Web 搜索与已配置的团队/路由/子代理/顾问模型（存在阻塞错误或已移除旧键时退出码为 `1`）。`--install-herdr`（与 `--json` 互斥）通过 `herdr integration install pi` 将 Herdr 的 Pi 状态集成安装到 `<TEA_HOME>/extensions` |
 | `tea trust <list\|approve [path]\|revoke [path]>` | 管理 `<TEA_HOME>/trust.json` 中的仓库门禁授权（`approve` 写入信任并打印已放行的仓库 gate 命令） |
 | `tea update [--check] [--force]` | 检查 npm 上最新的稳定版 `@futuretea/tea`，并通过对应的全局 `npm` 或 `pnpm` 执行升级 |
 | `tea mcp [args...]` | 管理 `<TEA_HOME>/mcp.json`、MCP Registry `v0.1` 注册表、外部凭据插件（`auth provider`）与系统钥匙串 OAuth / Bearer / Exec 凭据（`add [--from-registry] [--provider <name>]`/`remove`/`list`/`login [--grant exec --provider <name>]`/`logout`/`registry`），或运行内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 桥接/CLI 命令（会话内 `tea-mcp` 同样在 `PATH` 上） |
@@ -286,10 +299,11 @@ tea trust revoke [path]
 
 | 命令 | 说明 |
 |---|---|
+| `/team [status \| set <role> <model\|tea/route> [effort] [--save=shared\|local] \| clear <role> \| help]` | 打开 3 标签页 `/team` 角色与路由面板（`Team` / `Routes` / `Advanced`），或管理 `leader`/`worker`/`advisor`/`reviewer`/`plan-reviewer`/`security-reviewer`/`fast` 模型分配 |
 | `/model [query \| refresh \| sync [provider]]` | 打开分组模型选择器（`Ctrl+L`）、刷新远端目录，或同步 `/v1/models` 至 `<TEA_HOME>/models.json` |
 | `/effort [<level> \| status]` | 切换主会话推理强度（当前为虚拟路由时提示使用 `/route pin`） |
-| `/route [status \| pin <primary\|economy\|auto> \| explain \| help]` | 查看双层路由消耗与轮次、锁定当前分支档位，或解释近期路由决策 |
-| `/advisor [on \| off \| status \| reset \| ask <question> \| cancel \| help \| <provider/model> [effort]]` | 配置、开关、手动咨询或取消单次模型顾问 |
+| `/route [status \| pin <primary\|economy\|auto> \| explain \| help]` | 查看智能路由消耗与轮次、锁定当前分支档位，或解释近期路由决策 |
+| `/advisor [on \| off \| status \| reset \| ask <question> \| cancel \| help \| <provider/model\|tea/route> [effort]]` | 配置、开关、手动咨询或取消 `team.advisor`（当前模型与顾问相同时自动待机） |
 | `/web [status \| on \| off \| auto \| provider <auto\|deepseek\|kimi\|glm>]` | 查看或切换原生 `web_search` / `web_fetch` 设置 |
 | `/mcp [status \| catalog [registry] \| reconnect [server] \| login <server> \| logout <server> \| logs <server>]` | 打开内联统一 MCP 管理面板（`tea-mcp` 常驻桥接、OAuth / 掩码 Bearer 认证、Registry Catalog 安装、暴露模式与日志）或执行快捷子命令 |
 | `/context` | 以只读面板查看当前上下文 Token 分布并逐层下钻 |
@@ -303,7 +317,7 @@ tea trust revoke [path]
 
 | 命令 | 说明 |
 |---|---|
-| `/plan [start [<prompt>] \| <prompt> \| show \| approve [1..N] \| revise [feedback] \| export [path] \| status \| exit \| off \| help]` | 内置只读计划模式，管理 `<TEA_HOME>/plans/` 草案并弹出内联审阅面板 |
+| `/plan [start [<prompt>] \| <prompt> \| show \| approve [--compact\|--keep] [1..N] \| revise [feedback] \| export [path] \| status \| exit \| off \| help]` | 内置只读计划模式，管理 `<TEA_HOME>/plans/` 草案、内联审阅面板与 Leader ↔ Worker 自动切换交接 |
 | `/goal [[--tokens <budget>] <objective> \| edit [--tokens <budget>] <objective> \| status \| pause \| resume \| clear \| stop]` | 内置单目标自主推进循环（`@narumitw/pi-goal`） |
 | `/agents [dashboard \| [@<agent>] <prompt> \| bg [@<agent>] <prompt> \| model ... \| effort ... \| resume <id> <prompt> \| steer <id> <msg> \| stop <id> \| history [id] \| list \| help]` | 打开实时子代理面板、管理模型/强度覆盖，或启动/续跑/引导/停止子代理 |
 | `/workflow`（`/wf`）`[list\|show\|new\|save\|run\|status\|answer\|amend\|stop\|resume\|attach\|detach]` | 内联 TWL 工作流控制台、编写与受控执行 |
@@ -402,7 +416,7 @@ tea trust revoke [path]
 
 - **启动时出现配置、模型或 Web 搜索报错**：运行 `tea doctor`（或 `tea doctor --json`）。遇到损坏 JSON、缺失 `onMissing: "block"` 门禁程序、显式 `web` 配置有误，或子代理/路由/顾问模型无法解析或未认证时均以退出码 `1` 报错。
 - **仓库门禁因未信任被阻塞**：在仓库根目录执行 `tea trust approve`，并用 `tea trust list` 确认。
-- **`.tea/config.json` 触发 `Security strip` 警告**：将非门禁配置（`mounts`、`subagents`、`routing`、`advisor`、`web`、`guardrails`、`compactionCache`、`display`、`piSettings`）移至 `~/.tea/tea.config.json` 或 `~/.tea/tea.local.json`。
+- **`.tea/config.json` 触发 `Security strip` 警告**：将非门禁配置（`mounts`、`subagents`、`team`、`routing`、`advisor`、`web`、`voice`、`guardrails`、`compactionCache`、`display`、`piSettings`）移至 `~/.tea/tea.config.json` 或 `~/.tea/tea.local.json`。
 - **希望忽略 `~/.agents` 并使用纯内置 `tea-stack`**：在 `~/.tea/tea.config.json` 中设置 `"mounts": { "useUserAgents": false }` 并重启 `tea`。
 
 ## 本地开发与离线验证
