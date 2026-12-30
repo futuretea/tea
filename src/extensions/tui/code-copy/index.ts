@@ -46,6 +46,11 @@ import {
 export type { CodeCopyFn, ImageCopyFn };
 export { TeaCodeBlockPickerPanel, TeaImagePickerPanel };
 
+export interface ReplyTranslateHook {
+  readonly isEnabled: (ctx: ExtensionContext | null) => boolean;
+  readonly onTranslate: (ctx: ExtensionContext, args: { readonly text: string; readonly messageId?: string }) => Promise<void> | void;
+}
+
 interface PassiveRenderUiLike {
   setStatus?: (key: string, text: string | undefined) => void;
 }
@@ -176,6 +181,22 @@ function buildBarDisplayMeta(parsed: NonNullable<ReturnType<typeof parseCodeBloc
   return { displayMeta, imageMeta };
 }
 
+function buildReplyTranslateOptions(
+  runtime: CopyExtensionRuntime,
+  canCopyReply: boolean,
+  messageId: string | undefined,
+  translateReply: ReplyTranslateHook | undefined,
+) {
+  if (!canCopyReply || !translateReply) return {};
+  return {
+    showTranslateReply: () => translateReply.isEnabled(runtime.activeCtx),
+    onTranslateReply: (text: string) => {
+      if (!runtime.activeCtx) return;
+      void Promise.resolve(translateReply.onTranslate(runtime.activeCtx, { text, messageId })).catch(() => {});
+    },
+  };
+}
+
 function buildCopyBarComponent(
   pi: ExtensionAPI,
   runtime: CopyExtensionRuntime,
@@ -183,6 +204,7 @@ function buildCopyBarComponent(
   copyImageFn: ImageCopyFn,
   env: NodeJS.ProcessEnv,
   viewport: TranscriptViewportController | undefined,
+  translateReply: ReplyTranslateHook | undefined,
   entry: { readonly id?: string; readonly data?: unknown },
   options: unknown,
   theme: FooterThemeAdapter,
@@ -213,6 +235,7 @@ function buildCopyBarComponent(
     onOpenMoreImages: (images) => openMoreImagesFromCopyBar(runtime, images, copyImageFn, env),
     showScrollTop: () => Boolean(parsed.longReply && viewport?.isFullscreenScrollable()),
     showCopyReply: canCopyReply,
+    ...buildReplyTranslateOptions(runtime, canCopyReply, parsed.messageId, translateReply),
     onScrollTop,
     onMissingReply: () => runtime.activeCtx?.ui?.notify?.("Reply text is no longer available on this branch.", "warning"),
     onMissingImage: () => runtime.activeCtx?.ui?.notify?.("Image is no longer available on this branch.", "warning"),
@@ -355,6 +378,7 @@ export function registerCodeBlockCopyExtension(
   viewport?: TranscriptViewportController,
   copyImageFn: ImageCopyFn = copyImageToClipboard,
   env: NodeJS.ProcessEnv = process.env,
+  translateReply?: ReplyTranslateHook,
 ): void {
   const runtime: CopyExtensionRuntime = {
     activeCtx: null,
@@ -373,7 +397,7 @@ export function registerCodeBlockCopyExtension(
   };
   if (typeof pi.registerEntryRenderer === "function") {
     pi.registerEntryRenderer(CODEBLOCK_COPY_ENTRY_TYPE, (entry, options, theme) =>
-      buildCopyBarComponent(pi, runtime, copyFn, copyImageFn, env, viewport, entry, options, theme),
+      buildCopyBarComponent(pi, runtime, copyFn, copyImageFn, env, viewport, translateReply, entry, options, theme),
     );
   }
   registerCodeAndImageCommands(pi, runtime, copyFn, copyImageFn, env);

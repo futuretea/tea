@@ -19,6 +19,7 @@ import { createEmptyRoutingConfig, mergeRoutingConfig } from "./config/routing/c
 import { createDefaultWebConfig, mergeWebConfig } from "./config/web/config.js";
 import { mergeSubagents } from "./config/subagent-config.js";
 import { mergePrefixRulesConfig } from "./guard/shell/prefix-rules.js";
+import { createDefaultTranslateConfig, mergeTranslateConfig } from "./tui/translate/config.js";
 import { createDefaultVoiceConfig, mergeVoiceConfig } from "./tui/voice/config.js";
 
 export * from "./config-schema.js";
@@ -362,6 +363,7 @@ function mergeGlobalLayer(
   mergeWebConfig(effective.web, raw.web, layer, warnings, errors);
   mergeAdvisorConfig(effective.advisor, raw.advisor, layer, warnings, errors);
   mergeVoiceConfig(effective.voice, raw.voice, layer, warnings, errors);
+  mergeTranslateConfig(effective.translate, raw.translate, layer, warnings, errors);
   mergeMounts(effective.mounts, raw.mounts);
   mergeMountsAppend(effective.mounts, raw.mountsAppend);
   mergeSubagents(effective.subagents, raw.subagents, warnings, explicitCapabilityProfiles);
@@ -496,6 +498,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     web: createDefaultWebConfig(),
     advisor: createDefaultAdvisorConfig(),
     voice: createDefaultVoiceConfig(),
+    translate: createDefaultTranslateConfig(),
     mounts: { rules: [], skills: [], agents: [], packs: [], skillTiers: [], skillBudget: { ...DEFAULT_SKILL_BUDGET }, useUserAgents: true },
     guardrails: { readonly: false, gitWriteAuth: false, secretDrop: true, streamLoopGuard: true, announcedNextStepNudge: true, toolCallRepair: true, deferredToolAutoActivate: true, toolOutputCapBytes: 0, streamInactivityWatchdog: true, cacheControlFallback: true, rtkBridge: false, redactToolOutput: false, staleWriteCheck: "off", runawayGuard: { enabled: false, threshold: 3 }, protectedPaths: [], prefixRules: [] },
     subagents: { defaultCapability: "readonly", profiles: {} },

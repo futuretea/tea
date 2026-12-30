@@ -328,6 +328,34 @@ Controls context-aware semantic draft polishing (`/polish`) and terminal voice d
   - `model` / `language` (optional): override STT model ID or ISO language hint (`"auto"` clears; DeepSeek ASR always auto-detects language and manages its model automatically).
   - `timeoutMs` (default `30000`, clamped `3000..60000`): per-request STT HTTP timeout.
 
+### `translate`
+
+Controls the built-in zero-prompt-footprint translation extension (`/tr`, `/translate`, draft translation shortcuts, and `[tr]` assistant reply action-bar chip; Layers 2–3 only, stripped in Layer 4 `.tea/config.json`):
+
+```json
+{
+  "translate": {
+    "enabled": true,
+    "model": "anthropic/claude-haiku-4-5",
+    "primaryLang": "zh",
+    "secondaryLang": "en",
+    "style": "technical",
+    "glossary": ["Tea", "guardrail => 护栏"],
+    "shortcuts": {
+      "translate": ["ctrl+'", "f6", "alt+t"],
+      "toggleRaw": ["f7", "alt+shift+t"]
+    }
+  }
+}
+```
+
+- `enabled` (default `true`): enables `/tr`, `/translate`, draft translation shortcuts, and the `[tr]` chip on assistant replies.
+- `model` (optional): explicit physical `<provider/model>` used for translation (fails closed if invalid or unauthenticated, validated offline by `tea doctor`; pick interactively via `/tr model`). When omitted, inherits the active session model (unwrapping Tea virtual routes to their `economy` tier).
+- `primaryLang` / `secondaryLang` (default `"zh"` / `"en"`): default bidirectional language pair for automatic detection (strips fenced/inline code blocks, URLs, and paths before script detection; configure via `/tr lang <primary> [secondary]`).
+- `style` (default `"technical"`): `"technical"` (idiomatic engineering prose preserving code, flags, and identifiers), `"natural"` (fluent prose), or `"literal"` (close sentence structure).
+- `glossary` (default `[]`, up to 100 sanitized entries): custom terms kept verbatim (`"Term"`) or mapped (`"Source => Target"`), managed via `/tr glossary`.
+- `shortcuts` (optional): customize or disable (`[]`) load-time shortcuts for `translate` and `toggleRaw` (changes take effect after `/reload` or restart).
+
 ### `guardrails`
 
 ```json

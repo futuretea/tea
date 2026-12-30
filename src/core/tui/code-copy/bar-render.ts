@@ -9,6 +9,7 @@ const MAX_CHIP_IMAGE_LABEL = 16;
 export type CodeBlockBarHit =
   | { readonly kind: "top" }
   | { readonly kind: "reply" }
+  | { readonly kind: "translate" }
   | { readonly kind: "image"; readonly index: number }
   | { readonly kind: "more_images" }
   | { readonly kind: "copy"; readonly index: number }
@@ -340,13 +341,15 @@ export function renderCodeBlockCopyBar(params: {
   readonly showScrollTop?: boolean;
   readonly showCopyReply?: boolean;
   readonly copiedReply?: boolean;
+  readonly showTranslateReply?: boolean;
   readonly theme: FooterThemeAdapter;
 }): CodeBlockCopyBarRenderResult {
   const safeWidth = Math.max(0, Math.floor(params.width));
   const showTop = params.showScrollTop === true;
   const showCopyReply = params.showCopyReply === true;
+  const showTranslateReply = params.showTranslateReply === true;
   const images = params.images ?? [];
-  const hasAnyChip = showTop || showCopyReply || images.length > 0 || params.blocks.length > 0;
+  const hasAnyChip = showTop || showCopyReply || showTranslateReply || images.length > 0 || params.blocks.length > 0;
   if (safeWidth === 0 || !hasAnyChip) return { lines: [], hits: [] };
 
   const rawPad = Math.max(0, Math.floor(params.outputPad ?? 1));
@@ -367,6 +370,13 @@ export function renderCodeBlockCopyBar(params: {
     appendLeadingBarChip(state, {
       rawPlain: formatReplyCopyButtonPlain(hasOtherTargets, params.copiedReply === true),
       copied: params.copiedReply === true, hit: { kind: "reply" },
+      hoveredHit: params.hoveredHit, safeWidth, theme: params.theme, parts, hits,
+    });
+  }
+
+  if (showTranslateReply) {
+    appendLeadingBarChip(state, {
+      rawPlain: "[tr]", copied: false, hit: { kind: "translate" },
       hoveredHit: params.hoveredHit, safeWidth, theme: params.theme, parts, hits,
     });
   }

@@ -340,6 +340,7 @@ tea trust revoke [path]
 | `/pomo`（`/pomodoro`）`[start [min] [label] \| break [short\|long] [min] \| next \| pause \| resume \| skip \| reset \| stop \| label \| preset \| config \| bell \| stats \| status]` | 后台番茄时钟，支持输入框下方实时倒计时条、内联 Timer/Presets/Stats 交互面板、阶段完成等待确认、可开关终端提示音与专注完成 Power Mode 烟花特效，配置与每日统计原子持久化至 `<TEA_HOME>/pomo-state.json` |
 | `/polish [light \| struct \| raw \| status \| model [provider/model \| reset]] [text]` | 结合当前工作区文件、可用 `/skill:`、`/plan` 状态、近期对话与自定义词典对输入框草稿（或内联文本）做语义整理；支持 `/polish model` 交互选模型、润色中按 `s` 跳过、原文/整理稿一键无损切换且绝不自动发送 |
 | `/voice [setup \| start \| stop \| cancel \| status \| preset \| hold \| model \| url \| key-env \| lang \| style \| auto-polish \| dict]` | 支持全终端长按空格 Push-to-Talk 与 Tap 录音（纯内存 PCM→WAV 零落盘、2 行 OKLCH 频谱与流光转写特效、交互式 `/voice setup` 面板含凭据状态与一键试麦/测识别、接入 DeepSeek ASR `/v1/tools/asr` 与 `groq`/`openai`/`siliconflow`/`local`、识别失败按 `r` 一键重试、录音自动暂停 `/fm`），停录后原文先上屏并自动语义整理 |
+| `/tr`（`/translate`）`[<lang> <text> \| --to <lang> <text> \| draft \| raw \| reply [n] \| model \| lang \| style \| glossary \| history \| status]` | 内置零上下文占用的流式翻译扩展：随时打开内联查译面板（剥离代码块后自动中英互译、Markdown 高亮、`v` 原文对照、`y` 复制、`i` 填入输入框、纯内存历史）、原位翻译输入框草稿（绝不自动发送、支持 `F7` / `/tr raw` 无损切回原文），以及点击助手回复下方 `[tr]` 按钮或执行 `/tr reply` 一键翻译回复并保留代码块 |
 
 ### 快捷键速查
 
@@ -356,6 +357,8 @@ tea trust revoke [path]
 | 长按 `Space` / `Ctrl+;`（`F4` / `Alt+M`） | 长按 `Space` 对讲录音、松手即转写（`/voice hold` 可开关），或按 `Ctrl+;` 切换录音（`Enter`/`Space` 停录并整理、`r` 仅留原文、`Esc` 取消；润色中 `s` 跳过、识别失败 `r` 重试） |
 | `Ctrl+.`（`F3` / `Alt+L`） | 对当前输入框草稿执行上下文语义整理（`/polish`） |
 | `Ctrl+,`（`F2` / `Alt+R`） | 在语义整理稿与原文之间一键无损切换（`/polish raw`） |
+| `Ctrl+'`（`F6` / `Alt+T`） | 原位翻译当前输入框草稿（输入框为空时直接打开 `/tr` 翻译面板） |
+| `F7`（`Alt+Shift+T`） | 在译文草稿与原文草稿之间一键无损切换（`/tr raw`） |
 
 ### 环境变量
 

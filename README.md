@@ -344,6 +344,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `/pomo` (`/pomodoro`) `[start [min] [label] \| break [short\|long] [min] \| next \| pause \| resume \| skip \| reset \| stop \| label \| preset \| config \| bell \| stats \| status]` | Run a background Pomodoro timer with a live below-editor countdown strip, inline Timer/Presets/Stats panel, optional terminal bell & Power Mode focus fireworks, and atomic persistence in `<TEA_HOME>/pomo-state.json` |
 | `/polish [light \| struct \| raw \| status \| model [provider/model \| reset]] [text]` | Semantically polish the current editor draft (or inline text) using workspace filenames, `/skill:` catalog, `/plan` phase, recent turn context, and custom dictionary; pick polish model interactively via `/polish model`, press `s` to skip in-flight polish, and toggle losslessly between polished and raw text without auto-sending |
 | `/voice [setup \| start \| stop \| cancel \| status \| preset \| hold \| model \| url \| key-env \| lang \| style \| auto-polish \| dict]` | Hold-Space Push-to-Talk & tap-to-record in-memory voice dictation with 2-row OKLCH acoustic spectrum & shimmer effects, interactive `/voice setup` panel (provider badges, polish model picker, live mic/STT test), DeepSeek ASR (`/v1/tools/asr`) + OpenAI-compatible STT (`groq`/`openai`/`siliconflow`/`local`), 1-key `r` retry on STT failure, `/fm` auto-pause, and automatic semantic polish |
+| `/tr` (`/translate`) `[<lang> <text> \| --to <lang> <text> \| draft \| raw \| reply [n] \| model \| lang \| style \| glossary \| history \| status]` | Built-in zero-prompt-footprint inline streaming translator: open a quick lookup panel (code-aware `zh ↔ en` auto-detection, themed Markdown, `v` comparison view, `y` copy, `i` insert, in-memory history), translate editor drafts in place without auto-sending (lossless `F7` / `/tr raw` toggle), or click `[tr]` under any assistant reply (or run `/tr reply`) while preserving code blocks |
 
 ### Keyboard Shortcuts
 
@@ -360,6 +361,8 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | Hold `Space` / `Ctrl+;` (`F4` / `Alt+M`) | Hold `Space` for Push-to-Talk (release to transcribe; toggle via `/voice hold`), or tap `/voice` / `Ctrl+;` (`Enter`/`Space` stops & polishes, `r` keeps raw, `Esc` cancels; `s` skips in-flight polish, `r` retries failed STT) |
 | `Ctrl+.` (`F3` / `Alt+L`) | Semantically polish the current editor draft (`/polish`) |
 | `Ctrl+,` (`F2` / `Alt+R`) | Toggle between polished draft and raw transcript (`/polish raw`) |
+| `Ctrl+'` (`F6` / `Alt+T`) | Translate the current editor draft in place (or open `/tr` panel when editor is empty) |
+| `F7` (`Alt+Shift+T`) | Toggle losslessly between translated draft and original draft (`/tr raw`) |
 
 ### Environment Variables
 

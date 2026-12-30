@@ -25,7 +25,8 @@ import {
   type DoctorWebCheck,
   evaluateWebDoctorCheck,
 } from "../core/config/web/auth.js";
-import type { SubagentsConfig, VoiceConfig, WebConfig } from "../core/config-schema.js";
+import type { SubagentsConfig, TranslateConfig, VoiceConfig, WebConfig } from "../core/config-schema.js";
+import { type DoctorTranslateCheck, evaluateTranslateDoctorCheck } from "../core/tui/translate/model.js";
 import { type DoctorVoiceCheck, evaluateVoiceDoctorCheck } from "../core/tui/voice/stt-auth.js";
 import { resolveGateExecutionCwd, verifyGateTrust } from "../core/gate-engine.js";
 import { resolveExternalMounts } from "../core/mounts.js";
@@ -125,13 +126,20 @@ function buildGateReports(
   });
 }
 
-function collectVoiceAndWebBlockingIssues(webCheck?: DoctorWebCheck, voiceCheck?: DoctorVoiceCheck): string[] {
+function collectVoiceAndWebBlockingIssues(
+  webCheck?: DoctorWebCheck,
+  voiceCheck?: DoctorVoiceCheck,
+  translateCheck?: DoctorTranslateCheck,
+): string[] {
   const issues: string[] = [];
   if (webCheck && !webCheck.ok && !webCheck.fromConfigError) {
     issues.push(`Web search: ${webCheck.error ?? "misconfigured"}`);
   }
   if (voiceCheck && !voiceCheck.ok && !voiceCheck.fromConfigError) {
     issues.push(`Voice: ${voiceCheck.error ?? "misconfigured"}`);
+  }
+  if (translateCheck && !translateCheck.ok && !translateCheck.fromConfigError) {
+    issues.push(`Translate: ${translateCheck.error ?? "misconfigured"}`);
   }
   return issues;
 }
@@ -142,6 +150,7 @@ function collectModelAndWebBlockingIssues(args: {
   advisorModelChecks: readonly DoctorAdvisorModelCheck[];
   webCheck?: DoctorWebCheck;
   voiceCheck?: DoctorVoiceCheck;
+  translateCheck?: DoctorTranslateCheck;
 }): string[] {
   const issues: string[] = [];
   for (const check of args.subagentModelChecks) {
@@ -153,7 +162,7 @@ function collectModelAndWebBlockingIssues(args: {
   for (const check of args.advisorModelChecks) {
     if (!check.ok) issues.push(`Advisor ${check.role} (${check.model || "(unset)"}): ${check.error ?? "unresolved"}`);
   }
-  return [...issues, ...collectVoiceAndWebBlockingIssues(args.webCheck, args.voiceCheck)];
+  return [...issues, ...collectVoiceAndWebBlockingIssues(args.webCheck, args.voiceCheck, args.translateCheck)];
 }
 
 function collectBlockingIssues(args: {
@@ -168,6 +177,7 @@ function collectBlockingIssues(args: {
   advisorModelChecks: readonly DoctorAdvisorModelCheck[];
   webCheck?: DoctorWebCheck;
   voiceCheck?: DoctorVoiceCheck;
+  translateCheck?: DoctorTranslateCheck;
 }): string[] {
   const issues: string[] = [];
   if (!args.nodeOk) issues.push("Node.js version must be >= 22.19.0.");
@@ -252,11 +262,43 @@ function needsDoctorModelRegistry(args: {
   targetCounts: number;
   webEnabled: WebConfig["enabled"];
   voice: VoiceConfig;
+  translate: TranslateConfig;
   hasAuthOrModels: boolean;
 }): boolean {
   if (args.targetCounts > 0) return true;
   if (args.voice.enabled && Boolean(args.voice.polishModel)) return true;
+  if (args.translate.enabled && Boolean(args.translate.model)) return true;
   return args.hasAuthOrModels && (args.webEnabled !== false || args.voice.enabled);
+}
+
+function buildModelRegistryFailureResult(args: {
+  readonly message: string;
+  readonly subagentTargets: readonly { role: string; model: string }[];
+  readonly routingTargets: readonly { routeId: string; role: string; model: string }[];
+  readonly advisorTargets: readonly { role: "model" | "summaryModel"; model: string }[];
+  readonly web: WebConfig;
+  readonly voice: VoiceConfig;
+  readonly translate: TranslateConfig;
+  readonly configErrors: readonly string[];
+  readonly env: NodeJS.ProcessEnv;
+}) {
+  const { message, subagentTargets, routingTargets, advisorTargets, web, voice, translate, configErrors, env } = args;
+  const baseVoice = evaluateVoiceDoctorCheck({ config: voice, configErrors, env });
+  const voiceCheck = voice.enabled && voice.polishModel && baseVoice.ok
+    ? { ...baseVoice, status: "error" as const, ok: false, polishModel: voice.polishModel, polishModelOk: false, polishModelError: message, error: message }
+    : baseVoice;
+  const baseTranslate = evaluateTranslateDoctorCheck({ config: translate, configErrors });
+  const translateCheck = translate.enabled && translate.model && baseTranslate.ok
+    ? { ...baseTranslate, status: "error" as const, ok: false, model: translate.model, modelOk: false, modelError: message, error: message }
+    : baseTranslate;
+  return {
+    subagentModelChecks: subagentTargets.map((t) => ({ role: t.role, model: t.model, ok: false, error: message })),
+    routingModelChecks: routingTargets.map((t) => ({ routeId: t.routeId, role: t.role, model: t.model, ok: false, error: message })),
+    advisorModelChecks: advisorTargets.map((t) => ({ role: t.role, model: t.model, ok: false, error: message })),
+    webCheck: evaluateWebDoctorCheck(web, configErrors, undefined, env),
+    voiceCheck,
+    translateCheck,
+  };
 }
 
 async function checkConfiguredModels(
@@ -266,6 +308,7 @@ async function checkConfiguredModels(
   advisor: AdvisorConfig,
   web: WebConfig,
   voice: VoiceConfig,
+  translate: TranslateConfig,
   configErrors: readonly string[],
   env: NodeJS.ProcessEnv,
 ): Promise<{
@@ -274,6 +317,7 @@ async function checkConfiguredModels(
   advisorModelChecks: DoctorAdvisorModelCheck[];
   webCheck: DoctorWebCheck;
   voiceCheck: DoctorVoiceCheck;
+  translateCheck: DoctorTranslateCheck;
 }> {
   const subagentTargets = collectConfiguredSubagentModels(subagents);
   const routingTargets = collectRoutingDoctorTargets(routing);
@@ -288,6 +332,7 @@ async function checkConfiguredModels(
     targetCounts: subagentTargets.length + routingTargets.length + advisorTargets.length,
     webEnabled: web.enabled,
     voice,
+    translate,
     hasAuthOrModels: hasAuthFile || hasModelsFile,
   });
   if (!needsRegistry) {
@@ -295,6 +340,7 @@ async function checkConfiguredModels(
       subagentModelChecks: [], routingModelChecks: [], advisorModelChecks: [],
       webCheck: evaluateWebDoctorCheck(web, configErrors, undefined, env),
       voiceCheck: evaluateVoiceDoctorCheck({ config: voice, configErrors, env }),
+      translateCheck: evaluateTranslateDoctorCheck({ config: translate, configErrors }),
     };
   }
   try {
@@ -313,23 +359,16 @@ async function checkConfiguredModels(
         advisorModelChecks: evaluateAdvisorModelChecks(advisorTargets, registry),
         webCheck: evaluateWebDoctorCheck(web, configErrors, registry, env),
         voiceCheck: evaluateVoiceDoctorCheck({ config: voice, configErrors, registry, env }),
+        translateCheck: evaluateTranslateDoctorCheck({ config: translate, configErrors, registry }),
       };
     } finally {
       await runtime.dispose();
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const baseVoice = evaluateVoiceDoctorCheck({ config: voice, configErrors, env });
-    const voiceCheck = voice.enabled && voice.polishModel && baseVoice.ok
-      ? { ...baseVoice, status: "error" as const, ok: false, polishModel: voice.polishModel, polishModelOk: false, polishModelError: message, error: message }
-      : baseVoice;
-    return {
-      subagentModelChecks: subagentTargets.map((t) => ({ role: t.role, model: t.model, ok: false, error: message })),
-      routingModelChecks: routingTargets.map((t) => ({ routeId: t.routeId, role: t.role, model: t.model, ok: false, error: message })),
-      advisorModelChecks: advisorTargets.map((t) => ({ role: t.role, model: t.model, ok: false, error: message })),
-      webCheck: evaluateWebDoctorCheck(web, configErrors, undefined, env),
-      voiceCheck,
-    };
+    return buildModelRegistryFailureResult({
+      message: err instanceof Error ? err.message : String(err),
+      subagentTargets, routingTargets, advisorTargets, web, voice, translate, configErrors, env,
+    });
   }
 }
 
@@ -431,6 +470,7 @@ function buildDoctorReportInternal(
   advisor: AdvisorConfig;
   web: WebConfig;
   voice: VoiceConfig;
+  translate: TranslateConfig;
 } {
   const teaHome = resolveTeaHome(env);
   const nodeVersion = process.versions.node;
@@ -486,9 +526,10 @@ function buildDoctorReportInternal(
     advisorModelChecks: [],
     webCheck: evaluateWebDoctorCheck(effective.web, configErrors, undefined, env),
     voiceCheck: evaluateVoiceDoctorCheck({ config: effective.voice, configErrors, env }),
+    translateCheck: evaluateTranslateDoctorCheck({ config: effective.translate, configErrors }),
     trustLedger: { entriesCount: ledgerInfo.entries.filter((e) => e.decision).length, corrupt: ledgerInfo.corrupt },
   };
-  return { report, teaHome, subagents: effective.subagents, routing: effective.routing, advisor: effective.advisor, web: effective.web, voice: effective.voice };
+  return { report, teaHome, subagents: effective.subagents, routing: effective.routing, advisor: effective.advisor, web: effective.web, voice: effective.voice, translate: effective.translate };
 }
 
 export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.env): DoctorReport {
@@ -496,16 +537,16 @@ export function buildDoctorReport(cwd: string, env: NodeJS.ProcessEnv = process.
 }
 
 export async function buildDoctorReportAsync(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<DoctorReport> {
-  const { report, teaHome, subagents, routing, advisor, web, voice } = buildDoctorReportInternal(cwd, env);
-  const { subagentModelChecks, routingModelChecks, advisorModelChecks, webCheck, voiceCheck } = await checkConfiguredModels(
-    teaHome, subagents, routing, advisor, web, voice, report.config.errors, env,
+  const { report, teaHome, subagents, routing, advisor, web, voice, translate } = buildDoctorReportInternal(cwd, env);
+  const { subagentModelChecks, routingModelChecks, advisorModelChecks, webCheck, voiceCheck, translateCheck } = await checkConfiguredModels(
+    teaHome, subagents, routing, advisor, web, voice, translate, report.config.errors, env,
   );
   const blockingIssues = collectBlockingIssues({
     nodeOk: report.node.ok, piOk: report.pi.ok, trustCorrupt: report.trustLedger.corrupt,
     configErrors: report.config.errors, mcpErrors: report.mcp.errors, gates: report.gates,
-    subagentModelChecks, routingModelChecks, advisorModelChecks, webCheck, voiceCheck,
+    subagentModelChecks, routingModelChecks, advisorModelChecks, webCheck, voiceCheck, translateCheck,
   });
-  return { ...report, subagentModelChecks, routingModelChecks, advisorModelChecks, webCheck, voiceCheck, blockingIssues, ok: blockingIssues.length === 0 };
+  return { ...report, subagentModelChecks, routingModelChecks, advisorModelChecks, webCheck, voiceCheck, translateCheck, blockingIssues, ok: blockingIssues.length === 0 };
 }
 
 export async function runDoctorCommand(

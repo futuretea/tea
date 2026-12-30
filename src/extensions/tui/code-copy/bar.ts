@@ -44,6 +44,8 @@ export interface CopyBarComponentParams {
   readonly onMissingImage?: () => void;
   readonly showScrollTop?: () => boolean;
   readonly showCopyReply?: boolean;
+  readonly showTranslateReply?: () => boolean;
+  readonly onTranslateReply?: (text: string) => void;
   readonly onScrollTop?: (barWidth: number, screenY: number | undefined) => void;
 }
 
@@ -143,9 +145,11 @@ export class TeaCodeBlockCopyBarComponent {
     const imageMeta = this.params.imageMeta ?? [];
     const showTop = Boolean(this.params.showScrollTop?.());
     const showReply = this.params.showCopyReply === true;
+    const showTranslate = Boolean(this.params.showTranslateReply?.());
     const key = [
       showTop ? 1 : 0,
       showReply ? 1 : 0,
+      showTranslate ? 1 : 0,
       imageMeta.length,
       displayMeta.length,
       encodeBarHitKey(this.hoveredHit),
@@ -164,6 +168,7 @@ export class TeaCodeBlockCopyBarComponent {
       showScrollTop: showTop,
       showCopyReply: showReply,
       copiedReply: this.copiedTarget?.kind === "reply",
+      showTranslateReply: showTranslate,
       theme: this.params.theme,
     });
     this.cachedWidth = width;
@@ -224,6 +229,17 @@ export class TeaCodeBlockCopyBarComponent {
         return { handled: true, render: false };
       }
       this.startAsyncCopy({ kind: "reply" }, () => this.params.copyFn(text), this.params.onCopyError);
+      return { handled: true, render: true };
+    }
+    if (hit.kind === "translate") {
+      const text = this.params.resolveReplyText?.() ?? "";
+      if (!text) {
+        this.params.onMissingReply?.();
+        return { handled: true, render: false };
+      }
+      this.hoveredHit = undefined;
+      this.cachedLines = null;
+      this.params.onTranslateReply?.(text);
       return { handled: true, render: true };
     }
     if (hit.kind === "more_images") {

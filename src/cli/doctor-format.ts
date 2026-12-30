@@ -3,6 +3,7 @@ import { formatAgentProfileBadge } from "../core/agent-cards.js";
 import type { BundledExtensionsConfig, PromptSuggestionConfig, PromptSuggestionSwitchMode, SubagentCapability, SubagentEffort } from "../core/config-schema.js";
 import { resolveEffectivePromptSuggestionMode } from "../core/config/prompt-suggestion-config.js";
 import type { DoctorWebCheck } from "../core/config/web/auth.js";
+import type { DoctorTranslateCheck } from "../core/tui/translate/model.js";
 import type { DoctorVoiceCheck } from "../core/tui/voice/stt-auth.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import type { SkillBudgetReport } from "../core/mounts.js";
@@ -76,6 +77,7 @@ export interface DoctorReport {
   advisorModelChecks: DoctorAdvisorModelCheck[];
   webCheck: DoctorWebCheck;
   voiceCheck: DoctorVoiceCheck;
+  translateCheck: DoctorTranslateCheck;
   trustLedger: { entriesCount: number; corrupt: boolean };
 }
 
@@ -166,6 +168,9 @@ function collectModelAndServiceNextSteps(report: DoctorReport): string[] {
   if (!report.voiceCheck.ok) {
     steps.push("Fix voice configuration via '/voice setup' / '/polish model reset' or set STT credentials in env / '/login'.");
   }
+  if (!report.translateCheck.ok) {
+    steps.push("Fix translate configuration via '/tr model reset' or update translate.* in tea.config.json / tea.local.json.");
+  }
   return steps;
 }
 
@@ -217,6 +222,16 @@ function formatVoiceDoctorLine(voiceCheck: DoctorVoiceCheck): string {
   if (voiceCheck.status === "disabled") return "- Voice: disabled (voice.enabled=false)";
   if (voiceCheck.status === "unconfigured") return `- Voice: polish-ready, STT unconfigured (${rec}${polish})`;
   return `- Voice: ERROR (${sanitizeTerminalInlineText(voiceCheck.error ?? "misconfigured")})`;
+}
+
+function formatTranslateDoctorLine(translateCheck: DoctorTranslateCheck): string {
+  const pair = `${sanitizeTerminalInlineText(translateCheck.primaryLang)}↔${sanitizeTerminalInlineText(translateCheck.secondaryLang)}`;
+  const model = translateCheck.model ? `, model=${sanitizeTerminalInlineText(translateCheck.model)}` : ", model=session";
+  if (translateCheck.status === "disabled") return "- Translate: disabled (translate.enabled=false)";
+  if (translateCheck.status === "active") {
+    return `- Translate: active (${pair}, style=${sanitizeTerminalInlineText(translateCheck.style)}${model})`;
+  }
+  return `- Translate: ERROR (${sanitizeTerminalInlineText(translateCheck.error ?? "misconfigured")})`;
 }
 
 function formatMcpDoctorLine(mcp: DoctorMcpReport): string {
@@ -282,6 +297,7 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
     `- Guardrails: readonly=${onOff(g.readonly)} | gitWriteAuth=${onOff(g.gitWriteAuth)} | secretDrop=${onOff(g.secretDrop)} | protectedPaths=${g.protectedPathsCount}${g.prefixRulesCount > 0 ? ` | prefixRules=${g.prefixRulesCount}` : ""}`,
     formatWebDoctorLine(report.webCheck),
     formatVoiceDoctorLine(report.voiceCheck),
+    formatTranslateDoctorLine(report.translateCheck),
     formatMcpDoctorLine(report.mcp),
     `- Trust Ledger: ${report.trustLedger.corrupt ? "CORRUPT (fail-closed)" : `${report.trustLedger.entriesCount} approved entries`}`,
   ];

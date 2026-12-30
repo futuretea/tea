@@ -204,6 +204,23 @@ export interface VoiceConfig {
   stt: VoiceSttConfig;
 }
 
+export type TranslateStyle = "technical" | "natural" | "literal";
+
+export interface TranslateShortcutsConfig {
+  translate?: string[];
+  toggleRaw?: string[];
+}
+
+export interface TranslateConfig {
+  enabled: boolean;
+  model?: string;
+  primaryLang: string;
+  secondaryLang: string;
+  style: TranslateStyle;
+  glossary: string[];
+  shortcuts?: TranslateShortcutsConfig;
+}
+
 export interface ProtectedPathRule {
   glob: string;
   reason?: string;
@@ -281,6 +298,7 @@ export interface TeaEffectiveConfig {
   web: WebConfig;
   advisor: AdvisorConfig;
   voice: VoiceConfig;
+  translate: TranslateConfig;
   mounts: MountsConfig;
   guardrails: GuardrailsConfig;
   subagents: SubagentsConfig;

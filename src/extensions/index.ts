@@ -5,6 +5,7 @@ import { registerCodeBlockCopyExtension } from "./tui/code-copy/index.js";
 import { registerContextViewerExtension } from "./tui/context/index.js";
 import { registerFmExtension } from "./tui/fm/index.js";
 import { registerPomoExtension } from "./tui/pomo/index.js";
+import { registerTranslateExtension } from "./tui/translate/index.js";
 import { registerVoiceExtension } from "./tui/voice/index.js";
 import { registerHtmlViewExtension } from "./tui/html-view/index.js";
 import { registerNovelExtension } from "./tui/novel/index.js";
@@ -96,7 +97,11 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerTerminalUxExtension(pi, env);
   registerAutoUpdateExtension(pi, env);
   registerTuiFooterExtension(pi, env);
-  registerCodeBlockCopyExtension(pi, undefined, transcriptViewport, undefined, env);
+  const translateHandle = registerTranslateExtension(pi, env, { getComposer: promptEditor.getComposer });
+  registerCodeBlockCopyExtension(pi, undefined, transcriptViewport, undefined, env, {
+    isEnabled: (ctx) => translateHandle.isEnabled(ctx),
+    onTranslate: (ctx, args) => translateHandle.translateReplyText(ctx, args),
+  });
   registerContextViewerExtension(pi);
   registerSnakeExtension(pi, env);
   registerNovelExtension(pi, env);

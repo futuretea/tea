@@ -38,6 +38,8 @@ const SLASH_COMMAND_SYNTAX: Readonly<Record<string, string>> = {
   pomodoro: "/pomodoro [start|break|next|pause|resume|skip|reset|stop|label|preset|config|bell|stats|status]",
   polish: "/polish [light|struct|raw|status|model [provider/model|reset]] [text]",
   voice: "/voice [setup|start|stop|cancel|status|preset|hold|model|url|key-env|lang|style|auto-polish|dict]",
+  tr: "/tr [<lang> <text>|draft|raw|reply [n]|model|lang|style|glossary|history|status]",
+  translate: "/translate [<lang> <text>|draft|raw|reply [n]|model|lang|style|glossary|history|status]",
   ref: "/ref [query|<id> [prompt]|list|remove <id>|clear|help]",
   wf: "/wf [run|list|new|status|stop]",
   gate: '/gate [run|status|bypass --once "<reason>"|bypass clear]',
