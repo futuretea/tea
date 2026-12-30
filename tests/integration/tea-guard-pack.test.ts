@@ -9,7 +9,9 @@ import { resolveExternalMounts } from "../../src/core/mounts.js";
 const files = [
   "LICENSE",
   "skills/tea-guard/SKILL.md",
+  "skills/tea-guard/references/agent-hooks.md",
   "skills/tea-guard/references/configuration.md",
+  "skills/tea-guard/references/entropy-remediation.md",
   "skills/tea-guard/references/go-mutation.md",
   "skills/tea-guard/references/reuse-review.md",
   "skills/tea-guard/references/ts-mutation.md",
@@ -96,7 +98,12 @@ describe("bundled tea-guard skill", () => {
     expect(mounts.skills.always.map((skill) => skill.name)).toEqual(["tea-guard"]);
     const skill = mounts.skills.always[0]!;
     const body = readFileSync(skill.filePath, "utf8");
-    for (const reference of ["references/configuration.md", "references/reuse-review.md"]) {
+    for (const reference of [
+      "references/agent-hooks.md",
+      "references/configuration.md",
+      "references/entropy-remediation.md",
+      "references/reuse-review.md",
+    ]) {
       expect(body).toContain(reference);
       expect(readFileSync(join(skill.baseDir, reference), "utf8").trim()).not.toBe("");
     }

@@ -14,13 +14,13 @@ Complete offline schema reference for `tea-guard.yaml` (`version: 1`). Every sec
 | `extends` | list | `[]` | Repo-confined parent configs (`"path"` or `{ path, sha256 }`). |
 | `extends_defaults` | bool | `true` | Inherit default `size` (`600/80/15/+30/+10`), diff `graph/no-cycles`, default `pattern.presets`. |
 | `disable` | list[string] | `[]` | Exact rule IDs, preset names, `no-cycles`, or `size`. |
-| `exclude` | list[glob] | `[]` | Global excludes (in addition to `.gitignore`). |
+| `exclude` | list[glob] | `[]` | Global excludes (in addition to `.gitignore` and `.gitattributes` `linguist-generated`/`linguist-vendored`). |
 | `locked` | object | `{}` | Monotonic tamper-resistant locks for inherited configs. |
 | `baseline` | object | `{}` | External fingerprint-keyed YAML baseline for legacy debt. |
 | `governance` | object | `{}` | Anti-fake-green gates (`on_empty_rule`, `on_stale_ignore`, `on_stale_override`, `fixtures_dir`). |
 | `primitives` | list | `[]` | Single-entry safe primitive locks. |
 | `graph` | object | `{}` | Cross-language static import graph rules. |
-| `structure` | object | `{}` | Directory caps/tombstones and monorepo `workspace_deps`. |
+| `structure` | object | `{}` | Directory caps/tombstones, `frozen_paths`, monorepo `workspace_deps`, and offline `package_hardening`. |
 | `docs` | object | `{}` | Broken path/link, local-path leak, CJK bold, and symbol `coverage` checks. |
 | `co_change` | list | `[]` | Diff-mode cross-file synchronization contracts. |
 | `sync` | object | `{}` | Deterministic content `mirrors` and structured `key_parity` gates. |
@@ -28,6 +28,7 @@ Complete offline schema reference for `tea-guard.yaml` (`version: 1`). Every sec
 | `sql` | object | `{}` | Pure-static SQL DDL & migration replay gate. |
 | `class` | object | `{}` | Pure-Rust JVM `.class` bytecode architecture gate. |
 | `size` | object | enabled (`600/80/15`) | Diff-aware file/function size, complexity, and asset byte ratchets. |
+| `clones` | object | disabled (`enabled: false`) | Opt-in cross-language AST structural clone gate (`clones/duplicate-structure`). |
 | `pattern` | object | default presets | Built-in presets and custom regex / Tree-sitter query rules. |
 | `radar` | object | see [Radar](#radar) | Read-only `tea-guard report` tuning thresholds. |
 | `languages` | object | auto-detected | Per-language import/module resolver overrides. |
@@ -54,7 +55,7 @@ Complete offline schema reference for `tea-guard.yaml` (`version: 1`). Every sec
 - `no_relative_parent[]`: `{ paths: ["**/*"], exclude, severity, why, hint }`
 - `layer_stacks[]`: `{ name, scope: "<glob>", exclude, allow_same_layer: true, layers: [{ name, paths, can_import, allow_same_layer }] }` (`scope` is a single string; omitting `can_import` allows same or lower layers in list order)
 - `isolate[]`: `{ name, pattern, exclude, allow_shared, why }` (use `src/features/*/**`, not `src/features/*`)
-- `no_cycles[]`: `{ name: "no-cycles", paths: ["**/*"], exclude, granularity: file|dir }`
+- `no_cycles[]`: `{ name: "no-cycles", paths: ["**/*"], exclude, granularity: file|dir, ignore_type_only: false }`
 - `forbid_imports[]`: `{ name, from: ["**/*"], except_from, to, symbols, ignore_type_only: false, transitive: false, severity, why, hint }`
 - `no_unreachable[]`: `{ name, scope: ["<glob>"], exclude, entrypoints, ignore_test_importers: true, severity, why, hint }` (`scope` is a required non-empty list)
 
@@ -90,7 +91,7 @@ primitives:
 
 ### `structure`
 
-Fields: `paths`, `exclude`, `forbid_dir_names`, `forbid_paths`, `frozen_paths: [{ name, paths, exclude, allow_delete: true, severity, why, hint }]` (diff-mode read-only freeze gate `structure/frozen-path/<name>`), `max_files_per_dir`, `max_subdirs_per_dir`, `max_depth`, `overrides: [{ path, max_files, max_subdirs }]`, and `workspace_deps: { enabled: false, check_version_drift: true, require_catalog: true, exclude_workspaces, allowlist, severity }` (JS/TS pnpm/package.json workspaces and Cargo workspaces).
+Fields: `paths`, `exclude`, `forbid_dir_names`, `forbid_paths`, `frozen_paths: [{ name, paths, exclude, allow_delete: true, severity, why, hint }]` (diff-mode read-only freeze gate `structure/frozen-path/<name>`), `max_files_per_dir`, `max_subdirs_per_dir`, `max_depth`, `overrides: [{ path, max_files, max_subdirs }]`, `workspace_deps: { enabled: false, check_version_drift: true, require_catalog: true, exclude_workspaces, allowlist, severity }` (JS/TS pnpm/package.json workspaces and Cargo workspaces), and `package_hardening: { enabled: false, pnpm_min_release_age_minutes: 10080, require_pnpm_block_exotic_subdeps: true, require_pnpm_trust_policy: true, forbid_exotic_deps: true, allowlist, severity }` (offline pnpm hardening & unpinned/exotic JS/Cargo dep checks).
 
 ### `docs`
 
@@ -148,6 +149,10 @@ List of `{ id, when, exclude, when_matching, require, require_all: false, severi
 - `overrides[]`: `{ paths, warn_file_lines, max_file_lines, warn_func_lines, max_func_lines, warn_cyclomatic, max_cyclomatic, legacy_growth_limit, legacy_func_growth_limit }`.
 - `asset_budgets[]`: `{ name, paths, exclude, max_bytes, warn_bytes, severity, why, hint }`.
 
+### `clones`
+
+- Fields: `enabled: false`, `paths: ["**/*"]`, `exclude: []`, `exclude_tests: true`, `min_nodes: 30` (`>= 1`), `min_lines: 6` (`>= 1`), `min_occurrences: 2` (`>= 2`), `diff_new_only: true`, `severity: error`, `why`, `hint`. Emits `clones/duplicate-structure` (monotonically protected by `locked`); automatically skips static data tables, import blocks, and auto-generated codegen files (`*.pb.go`, `*_pb2.py`, `zz_generated.*`, standard generated preamble headers) and subsumes nested overlaps per site.
+
 ### `pattern`
 
 - `presets`: default (`extends_defaults: true`): `no-bare-to-throw`, `no-empty-catch`, `no-only-tests`; opt-in: `no-bare-todo`.
@@ -158,7 +163,7 @@ List of `{ id, when, exclude, when_matching, require, require_all: false, severi
 ### `radar`
 
 All fields optional (for read-only `tea-guard report`):
-`window_days: 14`, `max_commits: 200`, `ignore_commit_patterns: []` (regexes filtering noisy subjects like release bumps before capping `max_commits`; scans up to `max(max_commits * 10, 2000)` commits within `window_days` and warns if capped), `dir_depth: 2`, `fix_streak_threshold: 3`, `top_hotspots: 10`, `orphan_exclude: []`, `top_orphans: 20`, `cross_domain_fix_threshold: 3` (`>= 2`), `top_cross_domain_fixes: 10`, `co_change_min_commits: 3` (`>= 2`), `co_change_min_confidence_pct: 70` (`1..=100`), `top_hidden_co_changes: 10` (surfaces unconfigured co-change pairs not covered by `co_change`, `sync.mirrors`, or `sync.key_parity`), `bypass_min_wrapper_callers: 3` (`>= 3`), `bypass_ignore: []`, `top_bypasses: 10`, `top_dirs: 10` (also caps `REVERT_HOTSPOT` entries), `top_todos: 10`.
+`window_days: 14`, `max_commits: 200`, `ignore_commit_patterns: []` (regexes filtering noisy subjects like release bumps before capping `max_commits`; scans up to `max(max_commits * 10, 2000)` commits within `window_days` and warns if capped), `dir_depth: 2`, `fix_streak_threshold: 3`, `top_hotspots: 10`, `orphan_exclude: []`, `top_orphans: 20`, `cross_domain_fix_threshold: 3` (`>= 2`), `top_cross_domain_fixes: 10`, `co_change_min_commits: 3` (`>= 2`), `co_change_min_confidence_pct: 70` (`1..=100`), `top_hidden_co_changes: 10` (surfaces unconfigured co-change pairs not covered by `co_change`, `sync.mirrors`, or `sync.key_parity`), `bypass_min_wrapper_callers: 3` (`>= 3`), `bypass_ignore: []`, `top_bypasses: 10`, `top_dirs: 10` (also caps `REVERT_HOTSPOT` entries), `top_todos: 10`, `top_clones: 10` (`0` disables clone extraction in `report`), `clone_min_nodes: 30`, `clone_min_lines: 6`.
 
 ### `languages`
 
@@ -184,7 +189,7 @@ languages:
 
 List of `{ id, argv: ["cmd", "arg"], cwd: ".", protocol: exit-code|json, timeout_ms: 30000 }` (`timeout_ms` in `1..=300000`; `cwd` must stay inside repo root).
 - Fail-closed: never run `tea-guard trust` or `--trust-plugins` without explicit user approval.
-- Env passed to plugins: `TEA_GUARD_REPO_ROOT`, `TEA_GUARD_MODE` (`diff`|`all`), `TEA_GUARD_DIFF_BASE`, `TEA_GUARD_CHANGED_FILES_FILE`.
+- Env passed to plugins: `TEA_GUARD_REPO_ROOT`, `TEA_GUARD_MODE` (`diff`|`staged`|`all`), `TEA_GUARD_DIFF_BASE`, `TEA_GUARD_CHANGED_FILES_FILE`.
 - `json` protocol expects exit `0`/`1` and stdout JSON array of `{ file, message, line?, severity?, rule_id?, why?, hint? }`.
 
 ---
@@ -197,4 +202,4 @@ List of `{ id, argv: ["cmd", "arg"], cwd: ".", protocol: exit-code|json, timeout
 expect(() => run()).toThrow(); // tea-guard:ignore pattern/no-bare-to-throw -- intentional (same line)
 ```
 
-Missing `rule_id` or `-- <reason>` emits unsuppressible `meta/invalid-ignore`. Never suppress security, governance, or strict-bytecode integrity rules.
+Missing `rule_id` or `-- <reason>` emits unsuppressible `meta/invalid-ignore`. Stacked standalone `tea-guard:ignore` comments directly above a code line all bind to that line, and near-miss ignores attach a hint (unless the rule is locked under `locked.forbid_inline_ignore`). Never suppress security, governance, or strict-bytecode integrity rules.

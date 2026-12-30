@@ -242,7 +242,7 @@ tea trust revoke [path]
 
   > 运行 `tea doctor` 或 `/lens doctor` 可查看检测到的语言服务器并直接复制安装命令；未安装 LSP 时 Tea 静默保持 L1 语法模式并在页脚显示 `lens: L1 (...)`。对于在项目 `node_modules/.bin` 或 `.venv/bin`（`venv/bin`）中安装了本地 LSP 的 TypeScript / Python 仓库，执行 `tea trust approve` 后会自动为该受信任仓库启用本地 bin 探测（不会跨仓库影响未信任项目）。
 
-面向 `/skill:tea-guard` 工作流，内置技能还附带离线[配置参考](../packs/tea-guard/skills/tea-guard/references/configuration.md)、纯静态检查的[复用审查指南](../packs/tea-guard/skills/tea-guard/references/reuse-review.md)，以及可选的 [Go](../packs/tea-guard/skills/tea-guard/references/go-mutation.md) 与 [TypeScript (Vitest)](../packs/tea-guard/skills/tea-guard/references/ts-mutation.md) 变异测试指南。两种变异测试执行器都会运行目标项目代码，请仅在受信任安装与经授权的隔离环境中手动使用；安装 Tea、挂载技能及运行默认静态门禁绝不会触发这些执行器或下载其依赖。
+面向 `/skill:tea-guard` 工作流，内置技能还附带离线[配置参考](../packs/tea-guard/skills/tea-guard/references/configuration.md)、纯静态检查的[复用审查指南](../packs/tea-guard/skills/tea-guard/references/reuse-review.md)、[熵增治理工作流](../packs/tea-guard/skills/tea-guard/references/entropy-remediation.md)、[Agent 与预提交 Hook 配方](../packs/tea-guard/skills/tea-guard/references/agent-hooks.md)，以及可选的 [Go](../packs/tea-guard/skills/tea-guard/references/go-mutation.md) 与 [TypeScript (Vitest)](../packs/tea-guard/skills/tea-guard/references/ts-mutation.md) 变异测试指南。两种变异测试执行器都会运行目标项目代码，请仅在受信任安装与经授权的隔离环境中手动使用；安装 Tea、挂载技能及运行默认静态门禁绝不会触发这些执行器或下载其依赖。
 
 所有内置扩展与 Pack 均可在 `~/.tea/tea.config.json` 或 `~/.tea/tea.local.json` 中单独开关：
 

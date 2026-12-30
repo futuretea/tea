@@ -49,7 +49,9 @@
     "packs/tea-lens",
     "packs/tea-guard/LICENSE",
     "packs/tea-guard/skills/tea-guard/SKILL.md",
+    "packs/tea-guard/skills/tea-guard/references/agent-hooks.md",
     "packs/tea-guard/skills/tea-guard/references/configuration.md",
+    "packs/tea-guard/skills/tea-guard/references/entropy-remediation.md",
     "packs/tea-guard/skills/tea-guard/references/go-mutation.md",
     "packs/tea-guard/skills/tea-guard/references/reuse-review.md",
     "packs/tea-guard/skills/tea-guard/references/ts-mutation.md",
@@ -74,7 +76,7 @@
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.12.0",
     "@earendil-works/pi-tui": "1.12.0",
-    "@futuretea/tea-guard": "0.12.1",
+    "@futuretea/tea-guard": "0.13.0",
     "@futuretea/tea-lens": "0.2.2",
     "@futuretea/tea-mcp": "0.6.2",
     "@futuretea/tea-memory": "0.2.4",
