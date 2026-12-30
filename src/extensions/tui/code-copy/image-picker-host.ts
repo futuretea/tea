@@ -2,6 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ProtectedPathRule } from "../../../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
+import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,
@@ -212,7 +213,7 @@ export async function copyExtractedImageWithNotice(
     ui?.notify?.(`Copied image ${image.label} (${fmt}, ${formatImageSizeShort(res.bytesLen)}) to clipboard.`, "info");
     return true;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = sanitizeTerminalInlineText(err instanceof Error ? err.message : String(err)) || "Unknown error.";
     ui?.notify?.(`Copy image failed: ${msg}`, "error");
     return false;
   }

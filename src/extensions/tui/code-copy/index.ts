@@ -1,4 +1,5 @@
 import { type ExtensionAPI, type ExtensionContext, copyToClipboard } from "@earendil-works/pi-coding-agent";
+import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import { type ImageCopyFn, copyImageToClipboard } from "../../../core/tui/code-copy/clipboard-image.js";
 import {
   CODEBLOCK_COPY_ENTRY_TYPE,
@@ -215,8 +216,8 @@ function buildCopyBarComponent(
     onScrollTop,
     onMissingReply: () => runtime.activeCtx?.ui?.notify?.("Reply text is no longer available on this branch.", "warning"),
     onMissingImage: () => runtime.activeCtx?.ui?.notify?.("Image is no longer available on this branch.", "warning"),
-    onCopyError: (err) => runtime.activeCtx?.ui?.notify?.(`Copy failed: ${err instanceof Error ? err.message : String(err)}`, "error"),
-    onImageCopyError: (err) => runtime.activeCtx?.ui?.notify?.(`Copy image failed: ${err instanceof Error ? err.message : String(err)}`, "error"),
+    onCopyError: (err) => runtime.activeCtx?.ui?.notify?.(`Copy failed: ${sanitizeTerminalInlineText(err instanceof Error ? err.message : String(err)) || "Unknown error."}`, "error"),
+    onImageCopyError: (err) => runtime.activeCtx?.ui?.notify?.(`Copy image failed: ${sanitizeTerminalInlineText(err instanceof Error ? err.message : String(err)) || "Unknown error."}`, "error"),
   });
 }
 

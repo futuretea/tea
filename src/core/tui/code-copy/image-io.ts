@@ -190,6 +190,7 @@ function openReadOnlyRegularFile(
   canonicalPath: string,
   maxBytes: number,
 ): { readonly ok: true; readonly fd: number; readonly size: number } | { readonly ok: false; readonly error: string } {
+  const safePath = sanitizeTerminalInlineText(canonicalPath);
   const flags =
     constants.O_RDONLY |
     (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0) |
@@ -201,18 +202,18 @@ function openReadOnlyRegularFile(
     const code = (err as NodeJS.ErrnoException | null)?.code;
     return {
       ok: false,
-      error: code === "ENOENT" ? `Image file is no longer available: ${canonicalPath}` : `Unable to open image file: ${canonicalPath}`,
+      error: code === "ENOENT" ? `Image file is no longer available: ${safePath}` : `Unable to open image file: ${safePath}`,
     };
   }
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) {
       safeCloseFd(fd);
-      return { ok: false, error: `Refusing non-regular image file: ${canonicalPath}` };
+      return { ok: false, error: `Refusing non-regular image file: ${safePath}` };
     }
     if (stat.size <= 0) {
       safeCloseFd(fd);
-      return { ok: false, error: `Image file is empty: ${canonicalPath}` };
+      return { ok: false, error: `Image file is empty: ${safePath}` };
     }
     if (stat.size > maxBytes) {
       safeCloseFd(fd);
@@ -221,7 +222,7 @@ function openReadOnlyRegularFile(
     return { ok: true, fd, size: stat.size };
   } catch {
     safeCloseFd(fd);
-    return { ok: false, error: `Unable to inspect image file: ${canonicalPath}` };
+    return { ok: false, error: `Unable to inspect image file: ${safePath}` };
   }
 }
 
@@ -334,10 +335,11 @@ function loadLocalFileImagePayload(
       return { ok: false, error: `Image file exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit or is empty.` };
     }
     const detected = detectImageMimeFromBytes(bytes);
-    if (!detected) return { ok: false, error: `File is not a supported raster image: ${basename(resolvedPath)}` };
+    if (!detected) return { ok: false, error: `File is not a supported raster image: ${sanitizeTerminalInlineText(basename(resolvedPath))}` };
     return { ok: true, bytes, mimeType: detected };
   } catch (err) {
-    return { ok: false, error: `Failed to read image file: ${err instanceof Error ? err.message : String(err)}` };
+    const msg = sanitizeTerminalInlineText(err instanceof Error ? err.message : String(err)) || "Unknown read error.";
+    return { ok: false, error: `Failed to read image file: ${msg}` };
   } finally {
     safeCloseFd(opened.fd);
   }

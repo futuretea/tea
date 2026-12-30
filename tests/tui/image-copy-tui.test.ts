@@ -868,4 +868,120 @@ describe("Reply image extraction, security guards, clipboard writer, bar chips, 
     expect(copied).toHaveLength(1);
     expect(copied[0]!.mimeType).toBe("image/gif");
   });
+
+  it("sanitizes terminal control and BiDi sequences from image copy error notifications", async () => {
+    const root = makeTempDir();
+    const teaHome = makeTempDir("tea-home-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const evilName = "shot\x1b]52;c;evil\x07\u202e\x1b[31m.png";
+    const evilPath = join(root, evilName);
+    writeFileSync(evilPath, TINY_PNG_BYTES);
+
+    // Core loader sanitizes untrusted local paths in failure messages (ENOENT + invalid raster bytes)
+    rmSync(evilPath);
+    const missingLoaded = loadExtractedImagePayload(
+      {
+        index: 1,
+        label: "shot.png",
+        origin: "path",
+        mimeType: "image/png",
+        source: { kind: "file", rawRef: evilName, resolvedPath: evilPath, canonicalPath: evilPath },
+      },
+      { cwd: root },
+    );
+    expect(missingLoaded.ok).toBe(false);
+    if (!missingLoaded.ok) {
+      expect(missingLoaded.error).toContain("Image file is no longer available:");
+      expect(missingLoaded.error).not.toMatch(/[\x00-\x1f\x7f\u202a-\u202e]/);
+      expect(missingLoaded.error).toContain("shot");
+    }
+
+    writeFileSync(evilPath, "not-an-image");
+    const invalidLoaded = loadExtractedImagePayload(
+      {
+        index: 1,
+        label: "shot.png",
+        origin: "path",
+        mimeType: "image/png",
+        source: { kind: "file", rawRef: evilName, resolvedPath: evilPath, canonicalPath: evilPath },
+      },
+      { cwd: root },
+    );
+    expect(invalidLoaded.ok).toBe(false);
+    if (!invalidLoaded.ok) {
+      expect(invalidLoaded.error).toContain("File is not a supported raster image:");
+      expect(invalidLoaded.error).not.toMatch(/[\x00-\x1f\x7f\u202a-\u202e]/);
+      expect(invalidLoaded.error).toContain("shot");
+    }
+
+    // Both /image command and reply action bar sanitize clipboard/load failure errors
+    const cleanFile = join(root, "diagram.png");
+    writeFileSync(cleanFile, TINY_PNG_BYTES);
+    const handlers = new Map<string, Array<(e: unknown, ctx: ExtensionContext) => unknown>>();
+    const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+    const entryRenderers = new Map<string, Function>();
+    const appended: Array<{ type: string; data: unknown }> = [];
+    const notices: Array<{ msg: string; level?: string }> = [];
+
+    const pi = {
+      on(ev: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+        const list = handlers.get(ev) ?? [];
+        list.push(fn);
+        handlers.set(ev, list);
+      },
+      registerCommand(name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+        commands.set(name, def);
+      },
+      registerEntryRenderer(type: string, fn: Function) { entryRenderers.set(type, fn); },
+      appendEntry(type: string, data: unknown) { appended.push({ type, data }); },
+    } as unknown as ExtensionAPI;
+
+    registerCodeBlockCopyExtension(
+      pi,
+      () => {},
+      undefined,
+      async () => {
+        throw new Error("xclip failed:\n\x1b]52;c;ZGF0YQ==\x07\x1b[31mboom\u202e");
+      },
+      env,
+    );
+
+    const branchEntries: unknown[] = [
+      { id: "u1", type: "message", message: { role: "user", content: "show" } },
+      {
+        id: "a1",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: "![Diagram](diagram.png)" }] },
+      },
+    ];
+    const ctx = {
+      mode: "tui",
+      hasUI: true,
+      cwd: root,
+      sessionManager: { getBranch: () => branchEntries, getEntries: () => branchEntries },
+      ui: { notify: (msg: string, level?: string) => notices.push({ msg, level }), setStatus: () => {} },
+    } as unknown as ExtensionContext;
+
+    for (const fn of handlers.get("turn_end") ?? []) {
+      await fn({ message: (branchEntries[1] as { message: unknown }).message, messageEntryId: "a1" }, ctx);
+    }
+
+    await commands.get("image")!.handler("latest", ctx);
+    const bar = entryRenderers.get(CODEBLOCK_COPY_ENTRY_TYPE)!(
+      { id: "c1", data: appended[0]!.data },
+      { expanded: false, outputPad: 1 },
+      THEME,
+    ) as { render(w: number): string[]; handleMouse(e: unknown): unknown };
+    const line = stripAnsi(bar.render(90)[0]!);
+    bar.handleMouse({ type: "click", button: "left", x: line.indexOf("[copy img") + 2, y: 0 });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const errorNotices = notices.filter((n) => n.level === "error");
+    expect(errorNotices).toHaveLength(2);
+    for (const notice of errorNotices) {
+      expect(notice.msg).toContain("Copy image failed:");
+      expect(notice.msg).toContain("boom");
+      expect(notice.msg).not.toMatch(/[\x00-\x1f\x7f\u202a-\u202e]/);
+    }
+  });
 });
