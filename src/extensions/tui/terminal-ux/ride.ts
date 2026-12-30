@@ -7,9 +7,10 @@ import { RideMotion } from "./ride-motion.js";
 const DARK_THEME = "tea-ember";
 const LIGHT_THEME = "tea-ember-light";
 const WIDGET = "tea-ride";
-type Scene = "ride" | "dive";
+type Scene = "ride" | "dive" | "pulse";
+type EmberScene = "ride" | "pulse";
 type RidePalette = { previous: Theme; rideTheme: string; setting?: string };
-const LABEL = { ride: "Ride", dive: "Dive" };
+const LABEL: Record<Scene, string> = { ride: "Ride", dive: "Dive", pulse: "Pulse" };
 
 type UI = ExtensionContext["ui"];
 type GetComposer = () => { focused: boolean; isShowingAutocomplete(): boolean; disposeEffects(): void } | undefined;
@@ -24,17 +25,21 @@ function isRideThemeName(name: string | undefined): boolean {
 
 // The live ui.theme is a forwarding proxy. Keep a concrete Theme, never that
 // proxy or a string: setTheme(name) would persist to the user's settings.
-function enter(ui: UI): { previous: Theme; rideTheme: string } | undefined {
+function isEmberScene(scene: Scene): scene is EmberScene {
+  return scene === "ride" || scene === "pulse";
+}
+
+function enter(ui: UI, scene: EmberScene): { previous: Theme; rideTheme: string } | undefined {
   const name = ui.theme.name;
   const rideTheme = resolveRideThemeName(ui.theme);
   const previous = name && ui.getTheme(name);
   const ember = ui.getTheme(rideTheme);
   if (!previous || !ember) {
-    ui.notify(!ember ? `Ride needs the bundled ${rideTheme} theme.` : "Ride cannot restore this unnamed or unavailable theme.", "warning");
+    ui.notify(!ember ? `${LABEL[scene]} needs the bundled ${rideTheme} theme.` : `${LABEL[scene]} cannot restore this unnamed or unavailable theme.`, "warning");
     return;
   }
   if (name !== rideTheme && !ui.setTheme(ember).success) {
-    ui.notify(`Ride could not switch to ${rideTheme}.`, "error");
+    ui.notify(`${LABEL[scene]} could not switch to ${rideTheme}.`, "error");
     return;
   }
   return { previous, rideTheme };
@@ -49,7 +54,7 @@ function restore(ui: UI, palette: RidePalette, currentSetting: string | undefine
   return false;
 }
 
-type SceneState = { scene: "ride"; palette: RidePalette } | { scene: "dive" };
+type SceneState = { scene: EmberScene; palette: RidePalette } | { scene: "dive" };
 
 class RideController {
   private active?: SceneState & { motion: RideMotion };
@@ -58,6 +63,7 @@ class RideController {
     private readonly pi: ExtensionAPI,
     private readonly getEffects: () => PromptEffectsState,
     private readonly getComposer: GetComposer,
+    private readonly onSceneStop?: () => void,
   ) {}
 
   get motion(): RideMotion | undefined {
@@ -71,40 +77,39 @@ class RideController {
     return { mode: "subtle", preset: state.preset, onSceneInput: event => motion.typing(event) };
   };
 
-  private start(scene: Scene, ctx: ExtensionContext): boolean {
-    const { ui } = ctx;
+  private resolveEmberPalette(scene: EmberScene, ui: UI): RidePalette | undefined {
     const active = this.active;
-    if (active?.scene === scene && (active.scene === "dive" || ui.theme.name === active.palette.rideTheme)) return true;
-    const editor = this.getComposer();
-    if (!editor) {
-      ui.notify(`${LABEL[scene]} requires the Tea prompt editor.`, "warning");
-      return false;
+    if (active && active.scene !== "dive" && ui.theme.name === active.palette.rideTheme) {
+      return active.palette;
     }
-    let state: SceneState;
-    if (scene === "ride") {
-      const setting = this.pi.getSettings().theme;
-      const entered = enter(ui);
-      if (!entered) return false;
-      state = { scene, palette: { ...entered, setting } };
-    } else {
-      if (active?.scene === "ride" && !restore(ui, active.palette, this.pi.getSettings().theme)) return false;
-      state = { scene };
-    }
-    if (active) {
-      this.active = { ...state, motion: active.motion };
-      if (scene !== active.scene) {
+    const setting = this.pi.getSettings().theme;
+    const entered = enter(ui, scene);
+    return entered ? { ...entered, setting } : undefined;
+  }
+
+  private mountSceneWidget(
+    scene: Scene,
+    state: SceneState,
+    ctx: ExtensionContext,
+    editor: NonNullable<ReturnType<GetComposer>>,
+  ): boolean {
+    const current = this.active;
+    if (current) {
+      this.active = { ...state, motion: current.motion };
+      if (scene !== current.scene) {
         editor.disposeEffects();
-        active.motion.setScene(scene);
+        current.motion.setScene(scene);
       }
       return true;
     }
     // isIdle() is also false during manual compaction, which never emits agent_settled.
     const working = ctx.signal !== undefined;
+    const { ui } = ctx;
     editor.disposeEffects();
     ui.setWidget(WIDGET, (tui) => {
       const motion = new RideMotion(() => tui.requestRender());
       this.active = { ...state, motion };
-      if (scene === "dive") motion.setScene(scene);
+      if (scene !== "ride") motion.setScene(scene);
       if (working) motion.start(true);
       return {
         render: width => {
@@ -120,14 +125,36 @@ class RideController {
     return Boolean(this.active);
   }
 
-  stop(ui: UI): void {
+  private start(scene: Scene, ctx: ExtensionContext): boolean {
+    const { ui } = ctx;
+    const active = this.active;
+    if (active?.scene === scene && (active.scene === "dive" || ui.theme.name === active.palette.rideTheme)) return true;
+    const editor = this.getComposer();
+    if (!editor) {
+      ui.notify(`${LABEL[scene]} requires the Tea prompt editor.`, "warning");
+      return false;
+    }
+    let state: SceneState;
+    if (isEmberScene(scene)) {
+      const palette = this.resolveEmberPalette(scene, ui);
+      if (!palette) return false;
+      state = { scene, palette };
+    } else {
+      if (active && active.scene !== "dive" && !restore(ui, active.palette, this.pi.getSettings().theme)) return false;
+      state = { scene };
+    }
+    return this.mountSceneWidget(scene, state, ctx, editor);
+  }
+
+  stop(ui: UI, shuttingDown = false): void {
     const active = this.active;
     if (!active) return;
     active.motion.stopClock();
     this.active = undefined;
     ui.setWidget(WIDGET, undefined);
     this.getComposer()?.disposeEffects();
-    if (active.scene === "ride") restore(ui, active.palette, this.pi.getSettings().theme);
+    if (active.scene !== "dive") restore(ui, active.palette, this.pi.getSettings().theme);
+    if (!shuttingDown) this.onSceneStop?.();
   }
 
   command(scene: Scene, args: string, ctx: ExtensionContext): void {
@@ -147,17 +174,28 @@ class RideController {
       return;
     }
     const detail = this.getEffects().mode === "off" ? "muted; check /effects status" : "7 rows; needs 34×22";
-    const hint = scene === "ride" && !isRideThemeName(ctx.ui.theme.name)
-      ? "/ride on to reapply Ember."
+    const hint = isEmberScene(scene) && !isRideThemeName(ctx.ui.theme.name)
+      ? `/${scene} on to reapply Ember.`
       : `/${scene} off to exit.`;
     ctx.ui.notify(`${LABEL[scene]}: on (${detail}). ${hint}`, "info");
   }
 }
 
-export function registerRide(pi: ExtensionAPI, getEffects: () => PromptEffectsState, getComposer: GetComposer) {
-  const ride = new RideController(pi, getEffects, getComposer);
-  for (const scene of ["ride", "dive"] as const) {
-    const title = scene === "ride" ? "motorcycle track and Ember palette" : "dolphin and tide in the current theme";
+const SCENE_TITLE: Record<Scene, string> = {
+  ride: "motorcycle track and Ember palette",
+  dive: "dolphin and tide in the current theme",
+  pulse: "vital-sign ECG pulse trace and Ember palette",
+};
+
+export function registerRide(
+  pi: ExtensionAPI,
+  getEffects: () => PromptEffectsState,
+  getComposer: GetComposer,
+  onSceneStop?: () => void,
+) {
+  const ride = new RideController(pi, getEffects, getComposer, onSceneStop);
+  for (const scene of ["ride", "dive", "pulse"] as const) {
+    const title = SCENE_TITLE[scene];
     const actions = [
       { value: "on", label: "on", description: `Show the ${title}` },
       { value: "off", label: "off", description: `Exit ${LABEL[scene]}` },
@@ -193,5 +231,5 @@ function bindRideEvents(pi: ExtensionAPI, ride: RideController): void {
   pi.on("ui_prompt_start", () => { ride.motion?.setPrompt(true); });
   pi.on("ui_prompt_end", () => { ride.motion?.setPrompt(false); });
   pi.on("agent_settled", event => { ride.motion?.reset(event.aborted || failed ? "STOP" : "DONE"); });
-  pi.on("session_shutdown", (_event, ctx) => { if (ride.motion) ride.stop(ctx.ui); });
+  pi.on("session_shutdown", (_event, ctx) => { if (ride.motion) ride.stop(ctx.ui, true); });
 }

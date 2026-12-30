@@ -2,6 +2,7 @@ import type { MessageUpdateEvent, Theme } from "@earendil-works/pi-coding-agent"
 import { resolveVisibleWorkingLabels } from "../../../core/tui/turn-telemetry-tracker.js";
 import { DiveMotion } from "./dive-motion.js";
 import { renderDive } from "./dive-render.js";
+import { renderPulseTrack } from "./pulse-render.js";
 import { renderRideTrack } from "./ride-render.js";
 import { ScenePace } from "./scene-pace.js";
 
@@ -31,9 +32,12 @@ function addTelemetry(lines: string[], theme: Theme, phase: Phase, speed: number
   });
 }
 
+export type MotionScene = "ride" | "dive" | "pulse";
+
 export class RideMotion {
   private phase: Phase = "IDLE";
   private readonly pace = new ScenePace();
+  private scene: MotionScene = "ride";
   private sea?: DiveMotion;
   private speed = 0;
   private readonly tools = new Map<string, { label: string; parentId?: string }>();
@@ -41,13 +45,15 @@ export class RideMotion {
   private prompt = false;
   private distance = 0;
   private position = 0;
+  private pulsePhase = 0;
   private lastTick = 0;
   private impulseUntil = 0;
   private timer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly requestRender: () => void) {}
 
-  setScene(scene: "ride" | "dive"): void {
+  setScene(scene: MotionScene): void {
+    this.scene = scene;
     this.sea = scene === "dive" ? new DiveMotion() : undefined;
     this.effectsChanged();
   }
@@ -74,6 +80,7 @@ export class RideMotion {
     if (phase === "IDLE") {
       this.prompt = false;
       this.distance = this.position = 0;
+      this.pulsePhase = 0;
       if (this.sea) this.sea = new DiveMotion();
     }
     if (phase === "DONE") this.position = 1;
@@ -147,7 +154,7 @@ export class RideMotion {
       this.timer = setTimeout(() => {
         this.timer = undefined;
         this.requestRender();
-      }, this.sea ? 70 : 50);
+      }, this.scene === "ride" ? 50 : this.scene === "pulse" ? 65 : 70);
       this.timer.unref?.();
     }
     return dt;
@@ -161,6 +168,18 @@ export class RideMotion {
     return this.phase;
   }
 
+  private renderPulseScene(width: number, theme: Theme, phase: Phase, dt: number, speed: number): string[] {
+    const bpm = 52 + speed * 76 + (phase === "FORK" ? 18 : 0);
+    this.pulsePhase += (dt * bpm) / 60;
+    const lines = renderPulseTrack(width - (width >= 60 ? 10 : 2), theme, {
+      phase: this.pulsePhase,
+      speed,
+      holding: phase === "HOLD",
+      forking: phase === "FORK",
+    });
+    return width >= 60 ? addTelemetry(lines, theme, phase, speed) : lines.map(line => ` ${line}`);
+  }
+
   render(width: number, rows: number | undefined, theme: Theme, enabled: boolean): string[] {
     if (!enabled || this.prompt || width < 34 || (rows !== undefined && rows < MIN_ROWS)) {
       this.stopClock();
@@ -172,14 +191,15 @@ export class RideMotion {
     const dt = this.advance(now, phase, outputRate);
     const speed = this.speed;
     if (this.sea) {
-      const frame = this.sea.advance(dt, speed, outputRate);
-      return renderDive(width - 2, theme, frame).map(line => ` ${line}`);
+      return renderDive(width - 2, theme, this.sea.advance(dt, speed, outputRate)).map(line => ` ${line}`);
     }
+    if (this.scene === "pulse") return this.renderPulseScene(width, theme, phase, dt, speed);
     this.distance += dt * speed * 91;
     const target = this.working ? 0.32 + speed * 0.43 : 0.15;
     this.position += (target - this.position) * dt * 1.8;
-    const frame = { position: this.position, speed, distance: this.distance, holding: phase === "HOLD" };
-    const lines = renderRideTrack(width - (width >= 60 ? 10 : 2), theme, frame);
+    const lines = renderRideTrack(width - (width >= 60 ? 10 : 2), theme, {
+      position: this.position, speed, distance: this.distance, holding: phase === "HOLD",
+    });
     return width >= 60 ? addTelemetry(lines, theme, phase, speed) : lines.map(line => ` ${line}`);
   }
 }

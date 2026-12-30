@@ -10,11 +10,15 @@ import {
   TYPING_PULSE_TOTAL_MS,
   TYPING_SWEEP_TOTAL_MS,
   TypingEffectTracker,
+  WORKING_GLINT_PERIOD_MS,
   computeComposerCursorBorderColumn,
+  evaluateWorkingGlintProgress,
+  getNextWorkingGlintDelayMs,
   renderAnimatedTopBorderHairline,
   resolveSlashCommandSyntaxHint,
   resolveTypingPromptStyle,
 } from "../../src/core/tui/terminal-ux.js";
+import { STATIC_FOOTER_EFFECT_FRAME, renderStyledFractionalBar } from "../../src/core/tui/footer/effects.js";
 import {
   TODO_ALL_DONE_EFFECT_DURATION_MS,
   TODO_ITEM_EFFECT_DURATION_MS,
@@ -114,6 +118,7 @@ function createStubTui() {
 function createEditorFixture(options?: {
   now?: () => number;
   isEffectsEnabled?: () => boolean;
+  getEffectsState?: () => { readonly mode: "off" | "subtle" | "power"; readonly preset: "jade" | "fireworks" | "flames" | "magic" };
 }) {
   const tui = createStubTui();
   const editorTheme = {
@@ -147,6 +152,7 @@ function createEditorFixture(options?: {
     {
       now: options?.now,
       isEffectsEnabled: options?.isEffectsEnabled ?? (() => true),
+      ...(options?.getEffectsState ? { getEffectsState: options.getEffectsState } : {}),
     },
   );
   editor.focused = true;
@@ -1830,5 +1836,139 @@ describe("BTW drawer composer effects (Power Mode, subtle mode, short-terminal f
       expect(mRows[mRows.length - 3]).not.toContain(accentAnsi);
       for (const fn of mHandlers.get("session_shutdown") ?? []) await fn({}, mCtx);
     }
+  });
+
+  it("renders a cyclic working-state hairline glint in subtle/power modes without disturbing prompt or /cmd/!bash colors", () => {
+    vi.useFakeTimers();
+    let nowMs = 10_000;
+    const startMs = nowMs;
+
+    // Quiet lead-in -> active sweep -> quiet rest
+    expect(evaluateWorkingGlintProgress(startMs, startMs)).toBeNull();
+    expect(getNextWorkingGlintDelayMs(startMs, startMs)).toBeGreaterThan(200);
+    const mid = evaluateWorkingGlintProgress(startMs + Math.round(WORKING_GLINT_PERIOD_MS * 0.42), startMs);
+    expect(mid).not.toBeNull();
+    expect(mid!).toBeGreaterThan(0.2);
+    expect(mid!).toBeLessThan(0.8);
+    expect(evaluateWorkingGlintProgress(startMs + Math.round(WORKING_GLINT_PERIOD_MS * 0.85), startMs)).toBeNull();
+
+    // Glint does not alter prompt glyph and yields to !bash / /cmd semantic border colors
+    expect(resolveTypingPromptStyle({ baseColor: "dim", focused: true, snapshot: { kind: "glint", progress: 0.5 } }))
+      .toEqual({ color: "dim", bold: true });
+    const plain = `╶${"─".repeat(38)}╴`;
+    const glintBorder = renderAnimatedTopBorderHairline({
+      plainBorder: plain,
+      baseColor: "borderMuted",
+      snapshot: { kind: "glint", progress: 0.5 },
+      theme: INSPECT_THEME,
+    });
+    expect(glintBorder).toContain("<bold><accent>");
+    const bashBorder = renderAnimatedTopBorderHairline({
+      plainBorder: plain,
+      baseColor: "warning",
+      snapshot: { kind: "glint", progress: 0.5 },
+      theme: INSPECT_THEME,
+    });
+    expect(bashBorder).toBe(`<warning>${plain}</warning>`);
+
+    // End-to-end composer wiring: setWorking(true) animates top hairline and stops cleanly on setWorking(false)
+    let effectsMode: "off" | "subtle" | "power" = "subtle";
+    const { editor, tui } = createEditorFixture({
+      now: () => nowMs,
+      getEffectsState: () => ({ mode: effectsMode, preset: "jade" }),
+    });
+    editor.setWorking(true);
+    nowMs += Math.round(WORKING_GLINT_PERIOD_MS * 0.45);
+    vi.advanceTimersByTime(Math.round(WORKING_GLINT_PERIOD_MS * 0.45));
+    const workingSubtle = editor.render(60);
+    expect(workingSubtle[0]).toContain("<accent>");
+    expect(workingSubtle[1]).toContain("<bold><dim>></dim></bold>");
+
+    // Also animates in power mode when idle (no typing burst)
+    effectsMode = "power";
+    editor.setWorking(false);
+    nowMs += 50;
+    editor.setWorking(true);
+    nowMs += Math.round(WORKING_GLINT_PERIOD_MS * 0.45);
+    const workingPower = editor.render(60);
+    expect(workingPower[0]).toContain("<accent>");
+
+    // Stopping working state clears timers
+    editor.setWorking(false);
+    const countAfterStop = tui.renderCount;
+    vi.advanceTimersByTime(WORKING_GLINT_PERIOD_MS);
+    expect(tui.renderCount).toBe(countAfterStop);
+    editor.disposeEffects();
+  });
+
+  it("renders a TrueColor OKLCH liquid meniscus highlight on the Footer context gauge and degrades cleanly when off or 16-color", () => {
+    const tcTheme = (appearance: "dark" | "light"): FooterThemeAdapter => ({
+      appearance,
+      fg(color, text) {
+        const rgb: Record<FooterThemeColor, string> = {
+          accent: "255;59;48",
+          border: "185;48;39",
+          borderAccent: "255;59;48",
+          borderMuted: "120;37;33",
+          success: "87;211;155",
+          error: "255;125;136",
+          warning: "242;184;75",
+          muted: "180;180;180",
+          dim: "130;130;130",
+          text: appearance === "light" ? "30;30;30" : "235;235;235",
+        };
+        return `\x1b[38;2;${rgb[color] ?? "235;235;235"}m${text}\x1b[0m`;
+      },
+      bold: (text) => `\x1b[1m${text}\x1b[0m`,
+    });
+
+    for (const appearance of ["dark", "light"] as const) {
+      const theme = tcTheme(appearance);
+      const restBar = renderStyledFractionalBar({
+        percent: 56,
+        barWidth: 4,
+        baseColor: "success",
+        theme,
+        hovered: false,
+        effectsMode: "power",
+        frame: STATIC_FOOTER_EFFECT_FRAME,
+      });
+      const waveBar = renderStyledFractionalBar({
+        percent: 56,
+        barWidth: 4,
+        baseColor: "success",
+        theme,
+        hovered: false,
+        effectsMode: "power",
+        frame: { ...STATIC_FOOTER_EFFECT_FRAME, streamPhase: 1 },
+      });
+      const offBar = renderStyledFractionalBar({
+        percent: 56,
+        barWidth: 4,
+        baseColor: "success",
+        theme,
+        hovered: false,
+        effectsMode: "off",
+        frame: STATIC_FOOTER_EFFECT_FRAME,
+      });
+      expect(measureVisibleWidth(restBar)).toBe(4);
+      expect(measureVisibleWidth(waveBar)).toBe(4);
+      expect(stripAnsi(restBar)).toBe(stripAnsi(offBar));
+      expect(restBar).not.toBe(offBar);
+      expect(waveBar).not.toBe(restBar);
+    }
+
+    // 16-color theme keeps exact base fg behavior
+    const ansiBar = renderStyledFractionalBar({
+      percent: 56,
+      barWidth: 4,
+      baseColor: "success",
+      theme: TAG_THEME,
+      hovered: false,
+      effectsMode: "power",
+      frame: STATIC_FOOTER_EFFECT_FRAME,
+    });
+    expect(ansiBar).not.toContain("\x1b[38;2;");
+    expect(measureVisibleWidth(ansiBar)).toBe(4);
   });
 });

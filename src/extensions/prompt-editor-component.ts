@@ -110,6 +110,7 @@ export class TeaPromptEditor extends CustomEditor {
         mode: options?.isEffectsEnabled?.() ? "subtle" : "off",
         preset: DEFAULT_EFFECTS_PRESET,
       })),
+      isFocused: () => this.focused,
       now: this.now,
       requestRender: () => this.tui.requestRender(),
     });
@@ -120,6 +121,7 @@ export class TeaPromptEditor extends CustomEditor {
 
   resetDoubleEscape(): void { this.lastEmptyEscAt = 0; this.lastEmptyTabAt = null; this.acceptedSuggestionState = null; this.pasteBurst.reset(); }
   disposeEffects(): void { this.effectsHost.dispose(); }
+  setWorking(active: boolean): void { this.effectsHost.setWorking(active); }
   triggerPowerBurst(kind: PowerBurstKind): void { this.effectsHost.triggerPowerBurst(kind, this.lastRenderWidth); }
   requestRender(): void { this.tui.requestRender(); }
 

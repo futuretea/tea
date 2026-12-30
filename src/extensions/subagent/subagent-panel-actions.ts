@@ -51,6 +51,7 @@ export interface SubagentDashboardPanelHandle {
   };
   refreshData(next: SubagentDashboardData): void;
   closeWithAction(action: SubagentDashboardAction): void;
+  setModalPaused?(paused: boolean): void;
 }
 
 function updateSessionOverrideField(
@@ -270,11 +271,13 @@ export function applyDashboardAction(
 function runDashboardModal(
   selectAbortRef: { current: AbortController | null },
   state: { modalOpen: boolean },
+  panel: SubagentDashboardPanelHandle,
   work: (signal: AbortSignal) => Promise<void>,
   onError: (err: unknown) => void,
 ): void {
   if (state.modalOpen) return;
   state.modalOpen = true;
+  panel.setModalPaused?.(true);
   const ac = new AbortController();
   selectAbortRef.current = ac;
   void work(ac.signal)
@@ -284,6 +287,7 @@ function runDashboardModal(
     .finally(() => {
       if (selectAbortRef.current === ac) selectAbortRef.current = null;
       state.modalOpen = false;
+      panel.setModalPaused?.(false);
     });
 }
 
@@ -311,6 +315,7 @@ export function createDashboardLiveActionHandler(params: {
       runDashboardModal(
         selectAbortRef,
         modalState,
+        panel,
         (signal) => promptAndSteerSubagentInPlace({ ctx, runId: liveAction.runId, role: liveAction.role, steerRunning, signal, isCurrent }),
         (err) => {
           if (isCurrent()) {
@@ -333,6 +338,7 @@ export function createDashboardLiveActionHandler(params: {
     runDashboardModal(
       selectAbortRef,
       modalState,
+      panel,
       (signal) => selectSubagentSettingInPlace({ pi, ctx, env, kind: selectKind, role, panel, loadData, signal, isCurrent }),
       (err) => {
         if (isCurrent()) ctx.ui?.notify?.(`Failed to select subagent ${selectKind}: ${err instanceof Error ? err.message : String(err)}`, "warning");

@@ -11,6 +11,7 @@ import { TUI_EFFECTS_CHANGED_EVENT } from "../../src/core/config/display-config.
 import { resolveSlashCommandSyntaxHint } from "../../src/core/tui/terminal-ux.js";
 import { registerPromptEditorExtension, type TeaPromptEditor } from "../../src/extensions/prompt-editor-ext.js";
 import { renderDive } from "../../src/extensions/tui/terminal-ux/dive-render.js";
+import { renderPulseTrack } from "../../src/extensions/tui/terminal-ux/pulse-render.js";
 import { renderRideTrack } from "../../src/extensions/tui/terminal-ux/ride-render.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
 
@@ -82,6 +83,7 @@ function harness(env: NodeJS.ProcessEnv = {}, mode = "tui", initialTheme = "tea-
       if (factory) widgets.set(name, factory(tui, selected));
       else widgets.delete(name);
     },
+    custom: vi.fn(),
     setEditorComponent(factory: (...args: unknown[]) => TeaPromptEditor) {
       editor = factory(tui, { borderColor: (s: string) => s }, getKeybindings());
       editor.focused = true;
@@ -105,6 +107,7 @@ function harness(env: NodeJS.ProcessEnv = {}, mode = "tui", initialTheme = "tea-
     ride, ui, editor: editor!, emit, tui, lines, bus, widgets, settings, activity,
     command: (arg = "") => ride.handler(arg, ctx),
     dive: (arg = "") => commands.get("dive")!.handler(arg, ctx),
+    pulse: (arg = "") => commands.get("pulse")!.handler(arg, ctx),
     speedBar: () => widgets.get("tea-ride")!.render(100)[3]!.split("  ").at(-1)!.trimStart(),
     phase: () => lines()[2]?.trimEnd().split(/\s+/).at(-1),
     effects: (mode: string) => bus.get(TUI_EFFECTS_CHANGED_EVENT)!({ mode }),
@@ -330,6 +333,10 @@ it("suspends frames in small panes, on live effects changes, branch navigation, 
   h.emit("agent_start");
   expect(h.lines()).toHaveLength(7);
   await h.command("off");
+  expect(h.widgets.has("tea-ride")).toBe(false);
+  // Exiting /ride mid-turn hands off cleanly to the composer working glint until settlement
+  expect(vi.getTimerCount()).toBe(1);
+  h.emit("agent_settled", { aborted: false });
   expect(vi.getTimerCount()).toBe(0);
   await h.command();
   h.emit("agent_start");
@@ -400,6 +407,9 @@ it("switches between one live sea and the road, leaving a later manual theme sel
   await h.dive();
   expect(h.ui.theme.name).toBe("tea-dark");
   expect([...h.widgets.keys()]).toEqual(["tea-composer-hint"]);
+  // Exiting /dive mid-turn resumes composer working glint until the turn settles
+  expect(vi.getTimerCount()).toBe(1);
+  h.emit("agent_settled", { aborted: false });
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -596,4 +606,119 @@ it("keeps the sea calm before output, then leaps more often at sustained high th
   const fast = jumps(12);
   expect(fast).toBeGreaterThan(slow);
   expect(fast).toBeLessThanOrEqual(4);
+});
+
+it.each(["tea-ember", "tea-ember-light"])("draws the seven-row /pulse 1px ECG oscilloscope with clean negative space and no wrapping (%s)", async (themeName) => {
+  const theme = themes.get(themeName)!;
+  const base = { phase: 1.45, speed: 0.85, holding: false, forking: false };
+  for (const columns of [32, 40, 60, 80, 100, 120, 160]) {
+    const lines = renderPulseTrack(columns, theme, base);
+    expect(lines.map(visibleWidth)).toEqual(Array(7).fill(columns));
+    const tty = await renderInVirtualTerminal(lines, { cols: columns });
+    expect(tty.wrappedRows).toEqual([]);
+    const plain = tty.rows.join("");
+    expect(plain).toMatch(/[\u2801-\u28ff]/u);
+    // Preserve >65% clean negative space on standard widths so heart + 1px ECG stay crisp
+    if (columns >= 60) {
+      const spaces = (plain.match(/ /g) ?? []).length;
+      expect(spaces / plain.length).toBeGreaterThan(0.65);
+    }
+    const next = renderPulseTrack(columns, theme, { ...base, phase: 1.85 });
+    expect(next.join("\n")).not.toBe(lines.join("\n"));
+  }
+  expect(renderPulseTrack(31, theme, base)).toEqual([]);
+
+  // Resting idle frame renders cleanly without wrapping; holding shifts to amber; forking adds twin echo & ticks
+  const idle = renderPulseTrack(80, theme, { phase: 0, speed: 0, holding: false, forking: false });
+  const hold = renderPulseTrack(80, theme, { phase: 0, speed: 0, holding: true, forking: false });
+  const fork = renderPulseTrack(80, theme, { ...base, forking: true });
+  expect(idle.map(stripTerminalSequences).join("")).toMatch(/[\u2801-\u28ff]/u);
+  expect(hold.join("\n")).not.toBe(idle.join("\n"));
+  expect(fork.join("\n")).not.toBe(renderPulseTrack(80, theme, base).join("\n"));
+  expect(stripTerminalSequences(fork[6]!)).toMatch(/[\u2801-\u28ff]/u);
+});
+
+it.each([
+  { initial: "tea-dark", expectedEmber: "tea-ember" },
+  { initial: "tea-light", expectedEmber: "tea-ember-light" },
+])("toggles /pulse synchronously without popup reveals, preserves original palette across /ride <-> /pulse, and leaves zero idle timers ($initial)", async ({ initial, expectedEmber }) => {
+  expect(resolveSlashCommandSyntaxHint("/pulse ")).toBe("/pulse [on|off|status]");
+  const h = harness({}, "tui", initial);
+
+  await h.pulse();
+  expect(h.ui.custom).not.toHaveBeenCalled();
+  expect(h.ui.theme.name).toBe(expectedEmber);
+  expect(h.widgets.has("tea-ride")).toBe(true);
+  expect(h.lines(100)).toHaveLength(7);
+  expect(h.phase()).toBe("IDLE");
+  expect(vi.getTimerCount()).toBe(0);
+
+  // Activity drives ECG sweep animation and settles back to zero timers
+  h.emit("agent_start");
+  h.emit("tool_execution_start", { toolCallId: "t1", toolName: "parallel_readonly_subagents" });
+  expect(h.phase()).toBe("FORK");
+  const forkA = h.lines(100).join("\n");
+  vi.advanceTimersByTime(140);
+  const forkB = h.lines(100).join("\n");
+  expect(forkB).not.toBe(forkA);
+
+  h.emit("tool_execution_end", { toolCallId: "t1" });
+  h.emit("tool_execution_start", { toolCallId: "q1", toolName: "ask_user" });
+  expect(h.phase()).toBe("HOLD");
+  expect(vi.getTimerCount()).toBe(0);
+
+  h.emit("agent_settled", { aborted: false });
+  expect(h.phase()).toBe("DONE");
+  expect(vi.getTimerCount()).toBe(0);
+
+  // Switching directly between Pulse -> Ride -> Pulse -> off preserves and restores original theme
+  await h.command("on");
+  expect(h.ui.theme.name).toBe(expectedEmber);
+  await h.pulse("on");
+  expect(h.ui.theme.name).toBe(expectedEmber);
+  await h.pulse("off");
+  expect(h.ui.theme.name).toBe(initial);
+  expect(h.widgets.has("tea-ride")).toBe(false);
+
+  // /effects off keeps /pulse muted with zero timers and restores theme on session_shutdown
+  h.effects("off");
+  await h.pulse("on");
+  expect(h.ui.theme.name).toBe(expectedEmber);
+  expect(h.lines(100)).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+  h.emit("session_tree");
+  expect(vi.getTimerCount()).toBe(0);
+  h.emit("session_shutdown");
+  expect(h.ui.theme.name).toBe(initial);
+  expect(h.widgets.has("tea-ride")).toBe(false);
+});
+
+it("restores working-state top-border glint after exiting a scene mid-turn and pauses glint when editor loses focus", async () => {
+  const h = harness({}, "tui", "tea-dark");
+  h.activity.signal = new AbortController().signal;
+  h.emit("agent_start");
+  expect(vi.getTimerCount()).toBe(1);
+
+  // Mounting /pulse mid-turn suppresses working glint and drives only the scene timer
+  await h.pulse("on");
+  expect(h.lines()).toHaveLength(7);
+  expect(vi.getTimerCount()).toBe(1);
+
+  // Exiting /pulse mid-turn restores the composer working-state glint timer
+  await h.pulse("off");
+  expect(h.widgets.has("tea-ride")).toBe(false);
+  expect(vi.getTimerCount()).toBe(1);
+
+  // Losing focus (e.g. native /tree selector without ui_prompt_start) suspends glint timers
+  h.editor.focused = false;
+  vi.advanceTimersByTime(3000);
+  expect(vi.getTimerCount()).toBe(0);
+
+  // Regaining focus and rendering resumes working glint cleanly until agent_settled
+  h.editor.focused = true;
+  h.editor.render(100);
+  expect(vi.getTimerCount()).toBe(1);
+
+  h.emit("agent_settled", { aborted: false });
+  expect(vi.getTimerCount()).toBe(0);
 });

@@ -187,6 +187,10 @@ export class SubagentDashboardState {
     else if (this.agentIndex >= this.data.agents.length) this.agentIndex = this.data.agents.length - 1;
   }
 
+  getListViewportRows(): number {
+    return this.listViewportRows;
+  }
+
   setListViewportRows(viewportRows: number): void {
     if (Number.isFinite(viewportRows) && viewportRows > 0) this.listViewportRows = Math.floor(viewportRows);
   }

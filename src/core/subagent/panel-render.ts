@@ -1,10 +1,16 @@
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import type { EffectsDisplayMode } from "../config-schema.js";
 import {
   clipRedactedPreview,
   clipRedactedTailPreview,
   sanitizeRedactedMultilineText,
 } from "../guard/redacted-preview.js";
 import { sanitizeSubagentDisplayText, sumSubagentUsageTokens } from "./activity-log.js";
+import {
+  FLOW_RAIL_COLS,
+  FLOW_RAIL_MIN_PANEL_WIDTH,
+  renderSubagentFlowRail,
+} from "./flow-rail.js";
 import {
   type ActionHintItem,
   type MouseHitBox,
@@ -46,6 +52,7 @@ export interface SubagentDashboardHitMap {
 
 export interface SubagentDashboardRenderOptions {
   readonly terminalRows?: number;
+  readonly effectsMode?: EffectsDisplayMode;
   readonly onHitMap?: (map: SubagentDashboardHitMap) => void;
 }
 
@@ -150,6 +157,7 @@ function renderRunsTab(
   terminalRows?: number,
   baseRow = 3,
   runRowMap?: Map<number, number>,
+  effectsMode: EffectsDisplayMode = "power",
 ): string[] {
   const snap = state.snapshot;
   const rows = snap.runRows;
@@ -170,13 +178,35 @@ function renderRunsTab(
   state.setListViewportRows(maxListRows);
   const win = computeBoundedListWindow(rows.length, snap.runIndex, maxListRows, state.getRunWindowStart());
   state.setRunWindowStart(win.start);
+  const visibleRows = rows.slice(win.start, win.end);
+  const showRail = width >= FLOW_RAIL_MIN_PANEL_WIDTH && visibleRows.length > 0;
+  const railLines = showRail
+    ? renderSubagentFlowRail({
+        rows: visibleRows,
+        focusedIndex: snap.runIndex - win.start,
+        nowMs,
+        theme,
+        effectsMode,
+        cols: FLOW_RAIL_COLS,
+      })
+    : [];
+  const railPrefixWidth = showRail ? FLOW_RAIL_COLS + 1 : 0;
+  const rowWidth = showRail ? Math.max(1, width - railPrefixWidth) : width;
+  const overflowIndent = showRail ? " ".repeat(railPrefixWidth + 2) : "  ";
+
   const out: string[] = [];
-  if (win.start > 0) out.push(clamp(`  ${theme.fg("dim", `… ${win.start} above`)}`, width));
+  if (win.start > 0) out.push(clamp(`${overflowIndent}${theme.fg("dim", `… ${win.start} above`)}`, width));
   for (let i = win.start; i < win.end; i += 1) {
     runRowMap?.set(baseRow + out.length, i);
-    out.push(renderRunRow(rows[i]!, i === snap.runIndex, width, theme, nowMs));
+    const renderedRow = renderRunRow(rows[i]!, i === snap.runIndex, rowWidth, theme, nowMs);
+    if (showRail) {
+      const rail = railLines[i - win.start] ?? " ".repeat(FLOW_RAIL_COLS);
+      out.push(clamp(` ${rail}${renderedRow}`, width));
+    } else {
+      out.push(renderedRow);
+    }
   }
-  if (win.end < rows.length) out.push(clamp(`  ${theme.fg("dim", `… ${rows.length - win.end} below`)}`, width));
+  if (win.end < rows.length) out.push(clamp(`${overflowIndent}${theme.fg("dim", `… ${rows.length - win.end} below`)}`, width));
   return out;
 }
 
@@ -486,7 +516,7 @@ export function renderSubagentDashboard(
   const agentRowMap = new Map<number, number>();
   const body =
     snap.tab === "runs"
-      ? renderRunsTab(state, safeWidth, theme, nowMs, options?.terminalRows, 3, runRowMap)
+      ? renderRunsTab(state, safeWidth, theme, nowMs, options?.terminalRows, 3, runRowMap, options?.effectsMode ?? "power")
       : snap.tab === "agents"
         ? renderAgentsTab(state, safeWidth, theme, options?.terminalRows, 3, agentRowMap)
         : renderSettingsTab(state, safeWidth, theme);

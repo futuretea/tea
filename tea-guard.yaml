@@ -191,6 +191,7 @@ graph:
         - "src/core/subagent/parallel-render.ts"
         - "src/core/subagent/panel-render.ts"
         - "src/core/subagent/panel-state.ts"
+        - "src/core/subagent/flow-rail.ts"
         - "src/core/subagent/subagent-render-helpers.ts"
       why: "Subagent rendering and activity modules are subagent-internal; shared TUI line components, row layout, and redacted preview helpers live in src/core/tui/ and src/core/guard/redacted-preview.ts."
       hint: "Import makeLinesComponent/makeCachedLinesComponent from src/core/tui/action-hint.ts, alignRowWithDroppableHint from src/core/tui/row-layout.ts, or clipRedactedPreview from src/core/guard/redacted-preview.ts."

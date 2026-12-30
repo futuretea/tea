@@ -2,7 +2,15 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  FLOW_RAIL_COLS,
+  FLOW_RAIL_IDLE_WARN_MS,
+  FLOW_RAIL_MIN_PANEL_WIDTH,
+  FLOW_RAIL_SURGE_DURATION_MS,
+  hasActiveFlowRailAnimation,
+  renderSubagentFlowRail,
+} from "../../src/core/subagent/flow-rail.js";
 import { runSubagent } from "../../src/core/subagent-policy.js";
 import {
   type SubagentLiveProgress,
@@ -1970,5 +1978,236 @@ describe("BackgroundSubagentManager capability gate and lifecycle", () => {
     await emit("turn_end", { outcome: "completed" });
     await emit("agent_settled", { aborted: false });
     expect(sent).toHaveLength(2);
+  });
+
+  it("renders a 1:1 box-drawing light-flow tree rail alongside wide Runs lists, collapses on narrow panes, and gates animation ticks on effectsMode", async () => {
+    const now = 100_000;
+    const base = makeDashboardFixture();
+    const runningActive = { ...base.running[0]!, id: "bg-1", startedAt: now - 8_000, lastActivityAt: now - 1_000 };
+    const runningIdle = { ...base.running[0]!, id: "bg-2", role: "explorer", startedAt: now - 45_000, lastActivityAt: now - FLOW_RAIL_IDLE_WARN_MS - 5_000 };
+    const doneRecent = { ...base.history[0]!, id: "10", status: "completed" as const, completedAt: now - 400 };
+    const errored = { ...base.history[0]!, id: "11", status: "error" as const, completedAt: now - 30_000 };
+    const state = new SubagentDashboardState({
+      ...base,
+      running: [runningActive, runningIdle],
+      history: [doneRecent, errored],
+    });
+
+    // TrueColor theme adapter exercises OKLCH palette adaptation for both dark and light appearances
+    const makeTruecolorTheme = (appearance: "dark" | "light"): FooterThemeAdapter => ({
+      appearance,
+      fg(color, text) {
+        const map: Record<FooterThemeColor, string> = {
+          accent: "255;59;48",
+          border: "185;48;39",
+          borderAccent: "255;59;48",
+          borderMuted: "120;37;33",
+          success: "164;198;172",
+          error: "255;125;136",
+          warning: "255;192;116",
+          muted: "191;180;179",
+          dim: "153;148;151",
+          text: appearance === "light" ? "34;30;30" : "232;230;229",
+        };
+        return `\x1b[38;2;${map[color] ?? "232;230;229"}m${text}\x1b[0m`;
+      },
+      bold: (text) => `\x1b[1m${text}\x1b[0m`,
+    });
+
+    // Narrow width (< 84) omits the flow rail; ultra-narrow (< 20) never overflows; wide widths (>= 84) render crisp box-drawing tree with zero wrapped rows
+    const narrow = renderSubagentDashboard(state, FLOW_RAIL_MIN_PANEL_WIDTH - 4, ANSI_THEME, () => now);
+    expect(narrow.map(stripAnsi).join("\n")).not.toContain("◈━┳");
+    const ultraNarrow = renderSubagentDashboard(state, 16, ANSI_THEME, () => now);
+    expect(ultraNarrow.every((l) => measureVisibleWidth(l) <= 16)).toBe(true);
+
+    for (const appearance of ["dark", "light"] as const) {
+      const theme = makeTruecolorTheme(appearance);
+      for (const cols of [FLOW_RAIL_MIN_PANEL_WIDTH, 100, 128]) {
+        const lines = renderSubagentDashboard(state, cols, theme, () => now, { effectsMode: "power" });
+        expect(lines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+        const vt = await renderInVirtualTerminal(lines, { cols, rows: lines.length + 2 });
+        expect(vt.wrappedRows).toEqual([]);
+        const plain = vt.rows.join("\n");
+        expect(plain).not.toMatch(/[\u2801-\u28ff]/u);
+        expect(plain).toContain("◈━┳");
+        expect(plain).toContain("═◈═");
+        expect(plain).toContain("╰ · · · · ×");
+        expect(plain).toContain("#bg-1");
+        expect(plain).toContain("#bg-2");
+        expect(plain).toContain("#10");
+        expect(plain).toContain("#11");
+      }
+    }
+
+    // Active running rows advance between timestamps when enabled, and stay completely static when effectsMode === "off"
+    const rows = state.snapshot.runRows;
+    const darkTheme = makeTruecolorTheme("dark");
+    const frameA = renderSubagentFlowRail({ rows, focusedIndex: 0, nowMs: now, theme: darkTheme, effectsMode: "power" });
+    const frameB = renderSubagentFlowRail({ rows, focusedIndex: 0, nowMs: now + 320, theme: darkTheme, effectsMode: "power" });
+    expect(frameA).toHaveLength(rows.length);
+    expect(frameA.every((l) => measureVisibleWidth(l) === FLOW_RAIL_COLS)).toBe(true);
+    expect(frameA.join("\n")).not.toBe(frameB.join("\n"));
+
+    // Single-row layout omits vertical splitter and maintains exact column width
+    const singleFrame = renderSubagentFlowRail({ rows: [rows[0]!], focusedIndex: 0, nowMs: now, theme: darkTheme, effectsMode: "power" });
+    expect(singleFrame).toHaveLength(1);
+    expect(measureVisibleWidth(singleFrame[0]!)).toBe(FLOW_RAIL_COLS);
+    expect(stripAnsi(singleFrame[0]!)).toMatch(/^◈[━●]+▸ $/u);
+
+    const offA = renderSubagentFlowRail({ rows, focusedIndex: 0, nowMs: now, theme: darkTheme, effectsMode: "off" });
+    const offB = renderSubagentFlowRail({ rows, focusedIndex: 0, nowMs: now + 320, theme: darkTheme, effectsMode: "off" });
+    expect(offA).toEqual(offB);
+    expect(hasActiveFlowRailAnimation(rows, now, "power")).toBe(true);
+    expect(hasActiveFlowRailAnimation(rows, now, "off")).toBe(false);
+    expect(hasActiveFlowRailAnimation([rows[2]!], now, "power")).toBe(true);
+    expect(hasActiveFlowRailAnimation([rows[2]!], now + FLOW_RAIL_SURGE_DURATION_MS + 50, "power")).toBe(false);
+
+    // Dashboard ticker uses 80ms while animating wide active Runs, drops to 1000ms on < 84 cols or effectsMode="off", and clears on dispose
+    vi.useFakeTimers();
+    try {
+      let renderCount = 0;
+      const dash = new TeaSubagentDashboard(
+        state.snapshot.data,
+        { requestRender: () => { renderCount += 1; }, terminal: { rows: 32, columns: 100 } },
+        darkTheme,
+        () => {},
+        undefined,
+        undefined,
+        "power",
+      );
+      vi.advanceTimersByTime(400);
+      expect(renderCount).toBeGreaterThanOrEqual(4);
+
+      // Narrow render (< 84 cols) drops back to 1000ms elapsed ticker even with effectsMode="power"
+      dash.render(76);
+      renderCount = 0;
+      vi.advanceTimersByTime(400);
+      expect(renderCount).toBe(0);
+      vi.advanceTimersByTime(700);
+      expect(renderCount).toBe(1);
+
+      // Widening restores 80ms ticker; effectsMode="off" drops back to 1000ms
+      dash.render(100);
+      renderCount = 0;
+      vi.advanceTimersByTime(320);
+      expect(renderCount).toBeGreaterThanOrEqual(3);
+
+      dash.setEffectsMode("off");
+      renderCount = 0;
+      vi.advanceTimersByTime(400);
+      expect(renderCount).toBe(0);
+      vi.advanceTimersByTime(700);
+      expect(renderCount).toBe(1);
+
+      // Modal pause suspends background ticks completely and resumes cleanly on unpause
+      dash.setEffectsMode("power");
+      dash.setModalPaused(true);
+      renderCount = 0;
+      vi.advanceTimersByTime(1500);
+      expect(renderCount).toBe(0);
+      dash.setModalPaused(false);
+      renderCount = 0;
+      vi.advanceTimersByTime(320);
+      expect(renderCount).toBeGreaterThanOrEqual(3);
+
+      dash.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Scrolled Runs window (active runs scrolled off-screen) drops 80ms flow tick to 1000ms while preserving rail alignment
+      const scrolledData: SubagentDashboardData = {
+        ...base,
+        running: [runningActive],
+        history: Array.from({ length: 12 }, (_, idx) => ({
+          ...base.history[0]!,
+          id: `h-${idx + 1}`,
+          status: idx % 3 === 0 ? ("error" as const) : ("completed" as const),
+          completedAt: now - 60_000 - idx * 1000,
+        })),
+      };
+      let scrolledRenders = 0;
+      const scrolledDash = new TeaSubagentDashboard(
+        scrolledData,
+        { requestRender: () => { scrolledRenders += 1; }, terminal: { rows: 16, columns: 100 } },
+        darkTheme,
+        () => {},
+        undefined,
+        undefined,
+        "power",
+      );
+      scrolledDash.render(100);
+      // Scroll cursor down to the bottom history row so running row #bg-1 is above win.start
+      scrolledDash.handleInput("G");
+      const scrolledLines = scrolledDash.render(100);
+      expect(scrolledLines.every((l) => measureVisibleWidth(l) <= 100)).toBe(true);
+      expect(scrolledLines.map(stripAnsi).join("\n")).toContain("above");
+      scrolledRenders = 0;
+      vi.advanceTimersByTime(400);
+      expect(scrolledRenders).toBe(0);
+      vi.advanceTimersByTime(700);
+      expect(scrolledRenders).toBe(1);
+      scrolledDash.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // openSubagentDashboard honors NO_COLOR (stays muted even on live effects bus events) and applies bus updates when unmuted
+    const busHandlers = new Map<string, (payload: unknown) => void>();
+    const fakePi = {
+      events: {
+        on(name: string, fn: (payload: unknown) => void) {
+          busHandlers.set(name, fn);
+          return () => { busHandlers.delete(name); };
+        },
+      },
+    } as unknown as ExtensionAPI;
+    const bgManager = new BackgroundSubagentManager(new Map());
+    const makeDashCtx = (onPanel: (panel: TeaSubagentDashboard, done: (a: { kind: "close" }) => void) => void) =>
+      ({
+        cwd: process.cwd(),
+        hasUI: true,
+        mode: "tui",
+        sessionManager: { getBranch: () => [], getEntries: () => [] },
+        ui: {
+          notify: () => {},
+          setStatus: () => {},
+          setEditorText: () => {},
+          custom: async (factory: (...args: unknown[]) => unknown) =>
+            await new Promise((resolve) => {
+              const panel = factory({ requestRender: () => {}, terminal: { rows: 32, columns: 100 } }, darkTheme, {}, resolve) as TeaSubagentDashboard;
+              onPanel(panel, resolve as (a: { kind: "close" }) => void);
+            }),
+        },
+      }) as unknown as ExtensionContext;
+
+    // With NO_COLOR=1, dashboard never subscribes to effects bus and stays static
+    await openSubagentDashboard({
+      pi: fakePi,
+      ctx: makeDashCtx((panel, done) => {
+        expect(busHandlers.size).toBe(0);
+        const a = panel.render(100);
+        expect(a.map(stripAnsi).join("\n")).toContain("◈━┳");
+        done({ kind: "close" });
+      }),
+      bgManager,
+      env: { NO_COLOR: "1", TERM: "xterm-256color" },
+      loadData: () => state.snapshot.data,
+    });
+
+    // Without NO_COLOR, dashboard subscribes to effects bus and cleans up subscription on close
+    await openSubagentDashboard({
+      pi: fakePi,
+      ctx: makeDashCtx((_panel, done) => {
+        expect(busHandlers.size).toBe(1);
+        const handler = [...busHandlers.values()][0]!;
+        handler({ mode: "off" });
+        handler({ mode: "power" });
+        done({ kind: "close" });
+      }),
+      bgManager,
+      env: { TERM: "xterm-256color" },
+      loadData: () => state.snapshot.data,
+    });
+    expect(busHandlers.size).toBe(0);
   });
 });

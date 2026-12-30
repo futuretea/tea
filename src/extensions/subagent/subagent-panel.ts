@@ -1,7 +1,17 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type ResolvedAgentCards, formatModelRef } from "../../core/agent-cards.js";
-import type { SubagentEffort, TeaEffectiveConfig } from "../../core/config-schema.js";
+import type { EffectsDisplayMode, SubagentEffort, TeaEffectiveConfig } from "../../core/config-schema.js";
+import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
+import {
+  DEFAULT_EFFECTS_MODE,
+  TUI_EFFECTS_CHANGED_EVENT,
+  isTerminalColorDisabled,
+  normalizeEffectsDisplayMode,
+  resolveEffectiveEffectsState,
+} from "../../core/config/display-config.js";
+import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { isVirtualModelLike } from "../../core/config/routing/config.js";
+import { FLOW_RAIL_MIN_PANEL_WIDTH, hasActiveFlowRailAnimation } from "../../core/subagent/flow-rail.js";
 import type { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
 import { type SubagentDashboardHitMap, renderSubagentDashboard } from "../../core/subagent/panel-render.js";
 import {
@@ -14,6 +24,7 @@ import { DEFAULT_SUBAGENT_MAX_TURNS, DEFAULT_SUBAGENT_TIMEOUT_MS } from "../../c
 import {
   type TuiMouseEventLike,
   type TuiMouseResultLike,
+  computeBoundedListWindow,
   resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
@@ -28,10 +39,11 @@ import {
 import { applyDashboardAction, createDashboardLiveActionHandler } from "./subagent-panel-actions.js";
 
 const LIVE_TICK_MS = 1000;
+const FLOW_ANIM_TICK_MS = 80;
 
 export interface SubagentDashboardTui {
   requestRender(): void;
-  readonly terminal?: { readonly rows?: number };
+  readonly terminal?: { readonly rows?: number; readonly columns?: number };
 }
 
 export class TeaSubagentDashboard {
@@ -45,6 +57,10 @@ export class TeaSubagentDashboard {
   private closed = false;
   private lastHitMap: SubagentDashboardHitMap | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private tickIntervalMs = 0;
+  private lastRenderWidth = 0;
+  private modalPaused = false;
+  private effectsMode: EffectsDisplayMode;
 
   constructor(
     data: SubagentDashboardData,
@@ -53,13 +69,29 @@ export class TeaSubagentDashboard {
     onAction: (action: SubagentDashboardAction) => void,
     initialRunId?: string,
     onLiveAction?: (action: SubagentDashboardAction) => void,
+    effectsMode: EffectsDisplayMode = DEFAULT_EFFECTS_MODE,
   ) {
     this.state = new SubagentDashboardState(data, initialRunId);
     this.tui = tui;
     this.theme = theme;
     this.onAction = onAction;
     this.onLiveAction = onLiveAction;
+    this.effectsMode = effectsMode;
     this.syncTicker();
+  }
+
+  setEffectsMode(mode: EffectsDisplayMode): void {
+    if (this.closed || this.effectsMode === mode) return;
+    this.effectsMode = mode;
+    this.syncTicker();
+    this.tui.requestRender();
+  }
+
+  setModalPaused(paused: boolean): void {
+    if (this.closed || this.modalPaused === paused) return;
+    this.modalPaused = paused;
+    this.syncTicker();
+    if (!paused) this.tui.requestRender();
   }
 
   refreshData(next: SubagentDashboardData): void {
@@ -94,15 +126,20 @@ export class TeaSubagentDashboard {
       this.closeWith(action);
       return;
     }
+    this.syncTicker();
     this.tui.requestRender();
   }
 
   render(width: number): string[] {
+    this.lastRenderWidth = width;
     const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
-    return renderSubagentDashboard(this.state, width, this.theme, undefined, {
+    const lines = renderSubagentDashboard(this.state, width, this.theme, undefined, {
       terminalRows,
+      effectsMode: this.effectsMode,
       onHitMap: (map) => { this.lastHitMap = map; },
     });
+    this.syncTicker();
+    return lines;
   }
 
   handleMouse(event: TuiMouseEventLike): TuiMouseResultLike | undefined {
@@ -118,7 +155,10 @@ export class TeaSubagentDashboard {
       this.closeWith(outcome.action);
       return outcome.result;
     }
-    if (outcome.render) this.tui.requestRender();
+    if (outcome.render) {
+      this.syncTicker();
+      this.tui.requestRender();
+    }
     return outcome.result;
   }
 
@@ -131,6 +171,7 @@ export class TeaSubagentDashboard {
     if (this.tickTimer !== null) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
+      this.tickIntervalMs = 0;
     }
   }
 
@@ -142,17 +183,41 @@ export class TeaSubagentDashboard {
     this.closeWith(action);
   }
 
+  private resolveDesiredTickMs(nowMs = Date.now()): number {
+    if (this.modalPaused) return 0;
+    const snap = this.state.snapshot;
+    const knownWidth = this.lastRenderWidth > 0 ? this.lastRenderWidth : this.tui.terminal?.columns;
+    const wideEnough = knownWidth === undefined || knownWidth >= FLOW_RAIL_MIN_PANEL_WIDTH;
+    const win = computeBoundedListWindow(
+      snap.runRows.length,
+      snap.runIndex,
+      this.state.getListViewportRows(),
+      this.state.getRunWindowStart(),
+    );
+    const visibleRows = snap.runRows.slice(win.start, win.end);
+    const animateFlow =
+      wideEnough &&
+      snap.view === "list" &&
+      snap.tab === "runs" &&
+      hasActiveFlowRailAnimation(visibleRows, nowMs, this.effectsMode);
+    if (animateFlow) return FLOW_ANIM_TICK_MS;
+    return snap.data.running.length > 0 ? LIVE_TICK_MS : 0;
+  }
+
   private syncTicker(): void {
-    const hasRunning = this.state.snapshot.data.running.length > 0;
-    if (!hasRunning && this.tickTimer !== null) {
+    const desired = this.closed ? 0 : this.resolveDesiredTickMs();
+    if (desired === this.tickIntervalMs) return;
+    if (this.tickTimer !== null) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
-      return;
     }
-    if (hasRunning && this.tickTimer === null) {
+    this.tickIntervalMs = desired;
+    if (desired > 0) {
       this.tickTimer = setInterval(() => {
-        if (!this.closed) this.tui.requestRender();
-      }, LIVE_TICK_MS);
+        if (this.closed) return;
+        this.syncTicker();
+        this.tui.requestRender();
+      }, desired);
       this.tickTimer.unref?.();
     }
   }
@@ -244,6 +309,31 @@ export function buildSubagentDashboardData(params: {
   };
 }
 
+function subscribeDashboardEffects(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  onMode: (mode: EffectsDisplayMode) => void,
+): { readonly initialMode: EffectsDisplayMode; readonly unsubscribe: () => void } {
+  const displayCfg = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display;
+  const muted = isTerminalColorDisabled(env);
+  const initialMode = muted ? "off" : resolveEffectiveEffectsState(displayCfg, env).mode;
+  let offEffects: (() => void) | undefined;
+  if (!muted && typeof pi.events?.on === "function") {
+    offEffects = pi.events.on(TUI_EFFECTS_CHANGED_EVENT, (payload: unknown) => {
+      const rec = payload as { mode?: unknown; enabled?: unknown } | undefined;
+      const next = normalizeEffectsDisplayMode(rec?.mode ?? rec?.enabled);
+      if (next) onMode(next);
+    });
+  }
+  return { initialMode, unsubscribe: () => { offEffects?.(); } };
+}
+
+function hasInitialDashboardRun(data: SubagentDashboardData, initialRunId: string): boolean {
+  const normalizedId = initialRunId.trim().replace(/^#/, "");
+  return data.running.some((r) => r.id === normalizedId) || data.history.some((h) => h.id === normalizedId);
+}
+
 export async function openSubagentDashboard(params: {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
@@ -263,10 +353,9 @@ export async function openSubagentDashboard(params: {
   }
 
   const initialData = loadData();
-  if (initialRunId) {
-    const normalizedId = initialRunId.trim().replace(/^#/, "");
-    const found = initialData.running.some((r) => r.id === normalizedId) || initialData.history.some((h) => h.id === normalizedId);
-    if (!found) { ctx.ui?.notify?.(`No subagent run found with id "${initialRunId}".`, "warning"); return; }
+  if (initialRunId && !hasInitialDashboardRun(initialData, initialRunId)) {
+    ctx.ui?.notify?.(`No subagent run found with id "${initialRunId}".`, "warning");
+    return;
   }
 
   const startEpoch = getEpoch ? getEpoch() : 0;
@@ -279,11 +368,16 @@ export async function openSubagentDashboard(params: {
   };
   bgManager.setOnChange(onRunsChange);
   foregroundTracker?.setOnChange(onRunsChange);
+  const effectsSub = subscribeDashboardEffects(pi, ctx, env, (next) => {
+    if (isCurrent()) panelRef?.setEffectsMode(next);
+  });
   let action: SubagentDashboardAction | undefined;
   try {
     action = await ctx.ui.custom<SubagentDashboardAction>((tui, theme, _kb, done) => {
       let liveHandler: ((liveAction: SubagentDashboardAction) => void) | undefined;
-      const panel = new TeaSubagentDashboard(initialData, tui, theme as FooterThemeAdapter, done, initialRunId, (a) => liveHandler?.(a));
+      const panel = new TeaSubagentDashboard(
+        initialData, tui, theme as FooterThemeAdapter, done, initialRunId, (a) => liveHandler?.(a), effectsSub.initialMode,
+      );
       liveHandler = createDashboardLiveActionHandler({ pi, ctx, env, bgManager, foregroundTracker, panel, loadData, isCurrent, selectAbortRef });
       panelRef = panel;
       setActiveCloser?.(() => { selectAbortRef.current?.abort(); panel.forceClose(); });
@@ -291,6 +385,7 @@ export async function openSubagentDashboard(params: {
     });
   } finally {
     closed = true;
+    effectsSub.unsubscribe();
     selectAbortRef.current?.abort();
     selectAbortRef.current = null;
     setActiveCloser?.(null);

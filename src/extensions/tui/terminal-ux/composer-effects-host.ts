@@ -5,7 +5,9 @@ import {
   type TypingEffectSnapshot,
   TypingEffectTracker,
   computeComposerCursorBorderColumn,
+  evaluateWorkingGlintProgress,
   extractCursorMarkerBorderColumn,
+  getNextWorkingGlintDelayMs,
   renderAnimatedTopBorderHairline,
 } from "../../../core/tui/terminal-ux.js";
 import { measureVisibleWidth } from "../../../core/tui/tui-primitives.js";
@@ -59,16 +61,21 @@ export class ComposerEffectsHost {
   private readonly typingEffects = new TypingEffectTracker();
   private readonly powerMode = new PowerModeEngine();
   private readonly getEffectsState: () => PromptEffectsState;
+  private readonly isFocused: () => boolean;
   private readonly now: () => number;
   private readonly requestRender: () => void;
   private effectTimer: ReturnType<typeof setTimeout> | null = null;
+  private working = false;
+  private workingStartedAtMs = 0;
 
   constructor(params: {
     readonly getEffectsState: () => PromptEffectsState;
+    readonly isFocused?: () => boolean;
     readonly now: () => number;
     readonly requestRender: () => void;
   }) {
     this.getEffectsState = params.getEffectsState;
+    this.isFocused = params.isFocused ?? (() => true);
     this.now = params.now;
     this.requestRender = params.requestRender;
   }
@@ -78,8 +85,32 @@ export class ComposerEffectsHost {
       clearTimeout(this.effectTimer);
       this.effectTimer = null;
     }
+    this.working = false;
     this.typingEffects.reset();
     this.powerMode.reset();
+  }
+
+  private isWorkingGlintActive(): boolean {
+    const effects = this.getEffectsState();
+    return this.working && this.isFocused() && effects.mode !== "off" && effects.onSceneInput === undefined;
+  }
+
+  setWorking(active: boolean): void {
+    if (active === this.working) {
+      if (this.isWorkingGlintActive() && this.effectTimer === null) this.scheduleFrame();
+      return;
+    }
+    this.working = active;
+    if (active) {
+      this.workingStartedAtMs = this.now();
+      if (this.isWorkingGlintActive()) {
+        this.requestRender();
+        this.scheduleFrame();
+      }
+      return;
+    }
+    this.requestRender();
+    this.scheduleFrame();
   }
 
   triggerPowerBurst(kind: PowerBurstKind, renderWidth: number): void {
@@ -149,47 +180,54 @@ export class ComposerEffectsHost {
     return { kind: "pulse", intensity: impact.progress < 0.5 ? "bright" : "soft", cursorCol: impact.cursorCol };
   }
 
+  private decorateSubtleTopBorder(
+    params: DecorateComposerRenderParams,
+    activeSnapshot: TypingEffectSnapshot | null,
+  ): { readonly lines: string[]; readonly skyRow: null } {
+    if (!activeSnapshot || !params.theme || !params.topBorderPlain || params.lines.length === 0) {
+      return { lines: params.lines, skyRow: null };
+    }
+    const liveCol = activeSnapshot.kind === "pulse"
+      ? extractCursorMarkerBorderColumn(params.lines, params.bottomIdx, params.gutterWidth, params.topBorderInset)
+      : undefined;
+    const snapshot: TypingEffectSnapshot =
+      activeSnapshot.kind === "pulse" && liveCol !== undefined
+        ? { ...activeSnapshot, cursorCol: liveCol }
+        : activeSnapshot;
+    const styled = renderAnimatedTopBorderHairline({
+      plainBorder: params.topBorderPlain,
+      baseColor: params.baseBorderColor,
+      snapshot,
+      theme: params.theme,
+    });
+    const out = [...params.lines];
+    out[0] = params.topBorderInset > 0 ? ` ${styled} ` : styled;
+    return { lines: out, skyRow: null };
+  }
+
   decorateRender(params: DecorateComposerRenderParams): { readonly lines: string[]; readonly skyRow: string | null } {
     const effects = this.getEffectsState();
+    const glintActive = this.isWorkingGlintActive();
+    if (glintActive && this.effectTimer === null) this.scheduleFrame();
+    const workingGlint = glintActive
+      ? evaluateWorkingGlintProgress(params.nowMs, this.workingStartedAtMs)
+      : null;
     if (effects.mode === "power" && params.gutterWidth > 0 && params.width >= MIN_POWER_SKY_WIDTH) {
       const res = decoratePowerEditorLines({
-        lines: params.lines,
-        bottomIdx: params.bottomIdx,
-        width: params.width,
-        gutterWidth: params.gutterWidth,
-        topBorderPlain: params.topBorderPlain,
-        topBorderInset: params.topBorderInset,
-        bottomBorderPlain: params.bottomBorderPlain,
-        bottomBorderInset: params.bottomBorderInset,
-        baseBorderColor: params.baseBorderColor,
-        hasGhostOverlay: params.hasGhostOverlay,
-        engine: this.powerMode,
-        preset: effects.preset,
-        nowMs: params.nowMs,
-        theme: params.theme,
+        lines: params.lines, bottomIdx: params.bottomIdx, width: params.width, gutterWidth: params.gutterWidth,
+        topBorderPlain: params.topBorderPlain, topBorderInset: params.topBorderInset,
+        bottomBorderPlain: params.bottomBorderPlain, bottomBorderInset: params.bottomBorderInset,
+        baseBorderColor: params.baseBorderColor, hasGhostOverlay: params.hasGhostOverlay,
+        workingGlintProgress: workingGlint, engine: this.powerMode, preset: effects.preset,
+        nowMs: params.nowMs, theme: params.theme,
       });
       const includeSky = params.terminalRows === undefined || params.terminalRows >= MIN_POWER_SKY_ROWS;
       return { lines: res.lines, skyRow: includeSky ? res.skyRow : null };
     }
-    if (effects.mode === "subtle" && params.subtleSnapshot && params.theme && params.topBorderPlain && params.lines.length > 0) {
-      const liveCol = params.subtleSnapshot.kind === "pulse"
-        ? extractCursorMarkerBorderColumn(params.lines, params.bottomIdx, params.gutterWidth, params.topBorderInset)
-        : undefined;
-      const snapshot: TypingEffectSnapshot =
-        params.subtleSnapshot.kind === "pulse" && liveCol !== undefined
-          ? { ...params.subtleSnapshot, cursorCol: liveCol }
-          : params.subtleSnapshot;
-      const styled = renderAnimatedTopBorderHairline({
-        plainBorder: params.topBorderPlain,
-        baseColor: params.baseBorderColor,
-        snapshot,
-        theme: params.theme,
-      });
-      const out = [...params.lines];
-      out[0] = params.topBorderInset > 0 ? ` ${styled} ` : styled;
-      return { lines: out, skyRow: null };
-    }
-    return { lines: params.lines, skyRow: null };
+    if (effects.mode === "off") return { lines: params.lines, skyRow: null };
+    const activeSnapshot: TypingEffectSnapshot | null =
+      params.subtleSnapshot ?? (workingGlint !== null ? { kind: "glint", progress: workingGlint } : null);
+    return this.decorateSubtleTopBorder(params, activeSnapshot);
   }
 
   private scheduleFrame(): void {
@@ -204,7 +242,12 @@ export class ComposerEffectsHost {
       return;
     }
     const nowMs = this.now();
-    const delay = mode === "power" ? this.powerMode.getNextFrameDelayMs(nowMs) : this.typingEffects.getNextFrameDelayMs(nowMs);
+    const baseDelay = mode === "power" ? this.powerMode.getNextFrameDelayMs(nowMs) : this.typingEffects.getNextFrameDelayMs(nowMs);
+    const glintDelay = this.isWorkingGlintActive() ? getNextWorkingGlintDelayMs(nowMs, this.workingStartedAtMs) : null;
+    const delay =
+      baseDelay !== null && glintDelay !== null
+        ? Math.min(baseDelay, glintDelay)
+        : (baseDelay ?? glintDelay);
     if (delay === null) return;
     this.effectTimer = setTimeout(() => {
       this.effectTimer = null;

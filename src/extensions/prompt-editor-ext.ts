@@ -143,6 +143,20 @@ function bindEffectsBus(
   return unsubs;
 }
 
+function resolveSessionEffectsState(ctx: ExtensionContext, env: NodeJS.ProcessEnv): PromptEffectsState {
+  if (!isInteractiveTuiMode(ctx)) return { mode: "off", preset: DEFAULT_EFFECTS_PRESET };
+  const display = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display;
+  const eff = resolveEffectiveEffectsState(display, env);
+  return { mode: eff.mode, preset: eff.preset };
+}
+
+function parseEffectsChangedPayload(payload: unknown, current: PromptEffectsState): PromptEffectsState | null {
+  const rec = payload as { mode?: unknown; preset?: unknown; enabled?: unknown } | undefined;
+  const nextMode = normalizeEffectsDisplayMode(rec?.mode ?? rec?.enabled);
+  if (!nextMode) return null;
+  return { mode: nextMode, preset: normalizeEffectsPreset(rec?.preset) ?? current.preset };
+}
+
 function createPromptEffectsController(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv,
@@ -150,24 +164,26 @@ function createPromptEffectsController(
 ) {
   let state: PromptEffectsState = { mode: "off", preset: DEFAULT_EFFECTS_PRESET };
   let promptActive = false;
+  let working = false;
   let unsubs: (() => void)[] = [];
-  const ride = registerRide(pi, () => state, getEditor);
+  const syncWorkingGlint = () => {
+    if (state.mode !== "off" && working && !promptActive) getEditor()?.setWorking(true);
+  };
+  const ride = registerRide(pi, () => state, getEditor, syncWorkingGlint);
 
   const handleEffectsChanged = (payload: unknown) => {
-    const rec = payload as { mode?: unknown; preset?: unknown; enabled?: unknown } | undefined;
-    const nextMode = normalizeEffectsDisplayMode(rec?.mode ?? rec?.enabled);
-    if (!nextMode) return;
-    const nextPreset = normalizeEffectsPreset(rec?.preset) ?? state.preset;
-    const modeChanged = nextMode !== state.mode;
-    state = { mode: nextMode, preset: nextPreset };
+    const next = parseEffectsChangedPayload(payload, state);
+    if (!next) return;
+    const modeChanged = next.mode !== state.mode;
+    state = next;
     ride.motion?.effectsChanged();
-    if (nextMode === "off" || modeChanged) getEditor()?.disposeEffects();
+    if (next.mode === "off" || modeChanged) getEditor()?.disposeEffects();
+    syncWorkingGlint();
     getEditor()?.requestRender();
   };
 
   const handlePowerBurst = (payload: unknown) => {
-    if (promptActive) return;
-    const kind = (payload as { kind?: unknown } | undefined)?.kind;
+    const kind = promptActive ? undefined : (payload as { kind?: unknown } | undefined)?.kind;
     if (isPowerBurstKind(kind)) getEditor()?.triggerPowerBurst(kind);
   };
 
@@ -177,26 +193,27 @@ function createPromptEffectsController(
 
   return {
     getState: ride.composerState,
+    setWorking(active: boolean) {
+      working = active;
+      getEditor()?.setWorking(active && !promptActive);
+    },
     setPromptActive(active: boolean) {
       promptActive = active;
       if (active) getEditor()?.disposeEffects();
+      else syncWorkingGlint();
     },
     subscribe,
     onSessionStart(ctx: ExtensionContext) {
       promptActive = false;
+      working = false;
       getEditor()?.disposeEffects();
-      if (!isInteractiveTuiMode(ctx)) {
-        state = { mode: "off", preset: DEFAULT_EFFECTS_PRESET };
-      } else {
-        const display = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display;
-        const eff = resolveEffectiveEffectsState(display, env);
-        state = { mode: eff.mode, preset: eff.preset };
-      }
+      state = resolveSessionEffectsState(ctx, env);
       subscribe();
     },
     shutdown() {
       for (const off of unsubs.splice(0)) off();
       promptActive = false;
+      working = false;
       state = { mode: "off", preset: DEFAULT_EFFECTS_PRESET };
       getEditor()?.disposeEffects();
     },
@@ -246,7 +263,7 @@ export function registerPromptEditorExtension(
     if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; }, modelHook, effects.getState, viewport, changelogHook)) hints.mount(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
-    activeCtx = ctx; bashStartEntryCount = null; viewport?.clearSession(); activeEditor?.resetDoubleEscape(); activeEditor?.disposeEffects(); suggestions.onSessionTree(ctx);
+    activeCtx = ctx; isWorking = false; effects.setWorking(false); bashStartEntryCount = null; viewport?.clearSession(); activeEditor?.resetDoubleEscape(); activeEditor?.disposeEffects(); suggestions.onSessionTree(ctx);
   });
   pi.on("session_compact", () => { viewport?.clearSession(); });
   pi.on("user_bash", (_event, ctx) => {
@@ -258,9 +275,9 @@ export function registerPromptEditorExtension(
   pi.on("ui_prompt_end", () => { effects.setPromptActive(false); hints.setPromptActive(false); suggestions.onUiPromptEnd(); });
   pi.on("input", () => { bashStartEntryCount = null; suggestions.onInput(); return { action: "continue" as const }; });
   pi.on("before_agent_start", (event) => { bashStartEntryCount = null; suggestions.onBeforeAgentStart(event as { messageType?: string; prompt?: string }); });
-  pi.on("agent_start", () => { isWorking = true; viewport?.clearLatestReply(); activeEditor?.resetDoubleEscape(); hints.setWorking(true); suggestions.onAgentStart(); });
-  pi.on("agent_end", () => { isWorking = false; hints.setWorking(false); suggestions.onAgentEnd(); });
-  pi.on("agent_settled", (event, ctx) => { activeCtx = ctx; suggestions.onAgentSettled(event, ctx); });
+  pi.on("agent_start", () => { isWorking = true; effects.setWorking(true); viewport?.clearLatestReply(); activeEditor?.resetDoubleEscape(); hints.setWorking(true); suggestions.onAgentStart(); });
+  pi.on("agent_end", () => { isWorking = false; effects.setWorking(false); hints.setWorking(false); suggestions.onAgentEnd(); });
+  pi.on("agent_settled", (event, ctx) => { activeCtx = ctx; isWorking = false; effects.setWorking(false); suggestions.onAgentSettled(event, ctx); });
   pi.on("session_shutdown", (_event, ctx) => {
     effects.shutdown();
     viewport?.detach();

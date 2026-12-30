@@ -55,6 +55,7 @@ const SLASH_COMMAND_SYNTAX: Readonly<Record<string, string>> = {
   changelog: "/changelog [version]",
   ride: "/ride [on|off|status]",
   dive: "/dive [on|off|status]",
+  pulse: "/pulse [on|off|status]",
   effects: "/effects [on|off|subtle|power [jade|fireworks|flames|magic]|status]",
 };
 
@@ -208,11 +209,42 @@ export const TYPING_PULSE_BRIGHT_MS = 130;
 export const TYPING_PULSE_TOTAL_MS = 260;
 export const TYPING_SWEEP_TOTAL_MS = 200;
 export const TYPING_SWEEP_FRAME_MS = 40;
+export const WORKING_GLINT_PERIOD_MS = 2600;
+export const WORKING_GLINT_FRAME_MS = 85;
+const WORKING_GLINT_START_RATIO = 0.14;
+const WORKING_GLINT_END_RATIO = 0.72;
 const MIN_TYPING_FRAME_DELAY_MS = 16;
 
 export type TypingEffectSnapshot =
   | { readonly kind: "pulse"; readonly intensity: "bright" | "soft"; readonly cursorCol: number }
-  | { readonly kind: "sweep"; readonly progress: number };
+  | { readonly kind: "sweep"; readonly progress: number }
+  | { readonly kind: "glint"; readonly progress: number };
+
+/**
+ * Evaluates the cyclic workspace-activity hairline glint in `[0, 1]` while active,
+ * or `null` during the quiet rest portion of each 2.6s breathing cycle.
+ */
+export function evaluateWorkingGlintProgress(nowMs: number, startedAtMs: number): number | null {
+  const elapsed = Math.max(0, nowMs - startedAtMs);
+  const phase = (elapsed % WORKING_GLINT_PERIOD_MS) / WORKING_GLINT_PERIOD_MS;
+  if (phase < WORKING_GLINT_START_RATIO || phase > WORKING_GLINT_END_RATIO) return null;
+  const raw = (phase - WORKING_GLINT_START_RATIO) / (WORKING_GLINT_END_RATIO - WORKING_GLINT_START_RATIO);
+  return raw * raw * (3 - 2 * raw);
+}
+
+/**
+ * Returns the next frame delay for the working hairline glint, sleeping across
+ * the quiet portion of the cycle so idle frames do zero work.
+ */
+export function getNextWorkingGlintDelayMs(nowMs: number, startedAtMs: number): number {
+  const elapsed = Math.max(0, nowMs - startedAtMs);
+  const into = elapsed % WORKING_GLINT_PERIOD_MS;
+  const startMs = Math.round(WORKING_GLINT_PERIOD_MS * WORKING_GLINT_START_RATIO);
+  const endMs = Math.round(WORKING_GLINT_PERIOD_MS * WORKING_GLINT_END_RATIO);
+  if (into < startMs) return Math.max(MIN_TYPING_FRAME_DELAY_MS, startMs - into);
+  if (into > endMs) return Math.max(MIN_TYPING_FRAME_DELAY_MS, WORKING_GLINT_PERIOD_MS - into + startMs);
+  return Math.min(WORKING_GLINT_FRAME_MS, Math.max(MIN_TYPING_FRAME_DELAY_MS, endMs - into + 1));
+}
 
 export interface TypingBorderTheme {
   fg(color: string, text: string): string;
@@ -280,27 +312,36 @@ export class TypingEffectTracker {
 
 type HairlineTier = 0 | 1 | 2 | 3;
 
-function resolveHairlineTier(index: number, totalChars: number, snapshot: TypingEffectSnapshot): HairlineTier {
-  if (snapshot.kind === "pulse") {
-    const center = Math.max(1, Math.min(totalChars - 2, snapshot.cursorCol));
-    const dist = Math.abs(index - center);
-    if (snapshot.intensity === "bright") {
-      if (dist <= 1) return 3;
-      if (dist <= 3) return 2;
-      if (dist <= 5) return 1;
-      return 0;
-    }
-    if (dist <= 1) return 2;
-    if (dist <= 3) return 1;
-    return 0;
+function resolvePulseHairlineTier(
+  index: number,
+  totalChars: number,
+  snapshot: Extract<TypingEffectSnapshot, { kind: "pulse" }>,
+): HairlineTier {
+  const center = Math.max(1, Math.min(totalChars - 2, snapshot.cursorCol));
+  const dist = Math.abs(index - center);
+  if (snapshot.intensity === "bright") {
+    return dist <= 1 ? 3 : dist <= 3 ? 2 : dist <= 5 ? 1 : 0;
   }
+  return dist <= 1 ? 2 : dist <= 3 ? 1 : 0;
+}
+
+function resolveGlintHairlineTier(index: number, totalChars: number, progress: number): HairlineTier {
   const span = Math.max(1, totalChars - 3);
-  const head = 1 + Math.round(snapshot.progress * span);
-  const delta = head - index;
-  if (delta >= 0 && delta <= 2) return 3;
-  if (delta >= 3 && delta <= 5) return 2;
-  if (delta >= 6 && delta <= 8) return 1;
-  return 0;
+  const dist = Math.abs(index - (1 + progress * span));
+  return dist <= 1.2 ? 3 : dist <= 3.2 ? 2 : dist <= 5.5 ? 1 : 0;
+}
+
+function resolveSweepHairlineTier(index: number, totalChars: number, progress: number): HairlineTier {
+  const span = Math.max(1, totalChars - 3);
+  const delta = 1 + Math.round(progress * span) - index;
+  if (delta < 0) return 0;
+  return delta <= 2 ? 3 : delta <= 5 ? 2 : delta <= 8 ? 1 : 0;
+}
+
+function resolveHairlineTier(index: number, totalChars: number, snapshot: TypingEffectSnapshot): HairlineTier {
+  if (snapshot.kind === "pulse") return resolvePulseHairlineTier(index, totalChars, snapshot);
+  if (snapshot.kind === "glint") return resolveGlintHairlineTier(index, totalChars, snapshot.progress);
+  return resolveSweepHairlineTier(index, totalChars, snapshot.progress);
 }
 
 function styleHairlineRun(
@@ -324,7 +365,7 @@ export function resolveTypingPromptStyle(params: {
   readonly snapshot: TypingEffectSnapshot | null;
 }): { readonly color: "dim" | "warning" | "accent" | "text"; readonly bold: boolean } {
   const { baseColor, focused, snapshot } = params;
-  if (baseColor !== "dim" || !snapshot) {
+  if (baseColor !== "dim" || !snapshot || snapshot.kind === "glint") {
     return { color: baseColor, bold: focused || baseColor !== "dim" };
   }
   if (snapshot.kind === "sweep" || snapshot.intensity === "bright") {
@@ -398,6 +439,7 @@ export function renderAnimatedTopBorderHairline(params: {
 }): string {
   const { plainBorder, baseColor, snapshot, theme } = params;
   if (!snapshot) return theme.fg(baseColor, plainBorder);
+  if (snapshot.kind === "glint" && baseColor !== "borderMuted") return theme.fg(baseColor, plainBorder);
   const chars = Array.from(plainBorder);
   if (chars.length < 6) return theme.fg(baseColor, plainBorder);
 

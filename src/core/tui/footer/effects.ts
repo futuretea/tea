@@ -123,6 +123,9 @@ export interface FooterColorMode {
   readonly pal: Palette;
 }
 
+const DARK_MENISCUS_GLINT = rgbColor(255, 255, 255);
+const LIGHT_MENISCUS_GLINT = rgbColor(20, 20, 20);
+
 export function detectFooterColorMode(theme: FooterThemeAdapter): FooterColorMode {
   const accent = parseRgbFromAnsi(theme.getFgAnsi?.("accent") ?? theme.fg("accent", "x"));
   if (!accent) {
@@ -352,6 +355,44 @@ export function renderOklchSweep(text: string, progress: number, base: Color, gl
   return out;
 }
 
+function renderLiquidMeniscus(
+  segment: string,
+  base: Color,
+  isLight: boolean,
+  hovered: boolean,
+  frame: FooterEffectFrame,
+): string {
+  const glint = isLight ? LIGHT_MENISCUS_GLINT : DARK_MENISCUS_GLINT;
+  const growBoost = frame.ctxAnimKind === "grow" ? (1 - frame.ctxProgress) * 0.28 : 0;
+  const waveBoost = frame.streamPhase === 1 ? 0.16 : 0;
+  const edgeMix = Math.min(0.72, 0.3 + growBoost + waveBoost + (hovered ? 0.12 : 0));
+  const chars = Array.from(segment);
+  if (chars.length === 1) {
+    const fg = mixColors(base, glint, edgeMix, "oklch");
+    return styleText(chars[0]!, { fg, bold: hovered || growBoost > 0.12 || waveBoost > 0 }, "truecolor");
+  }
+  const body = chars.slice(0, -1).join("");
+  const edge = chars[chars.length - 1]!;
+  const bodyColor = hovered ? mixColors(base, glint, 0.14, "oklch") : base;
+  const edgeColor = mixColors(base, glint, edgeMix, "oklch");
+  return (
+    styleText(body, { fg: bodyColor, bold: hovered }, "truecolor") +
+    styleText(edge, { fg: edgeColor, bold: hovered || growBoost > 0.12 || waveBoost > 0 }, "truecolor")
+  );
+}
+
+function tryStyleLiquidMeniscus(
+  segment: string,
+  color: FooterThemeColor,
+  theme: FooterThemeAdapter,
+  isLight: boolean,
+  hovered: boolean,
+  frame: FooterEffectFrame,
+): string | null {
+  const baseRgb = parseRgbFromAnsi(theme.getFgAnsi?.(color) ?? theme.fg(color, "x"));
+  return baseRgb ? renderLiquidMeniscus(segment, baseRgb, isLight, hovered, frame) : null;
+}
+
 function styleFilledBarSegment(params: {
   readonly segment: string;
   readonly baseColor: FooterThemeColor;
@@ -362,7 +403,7 @@ function styleFilledBarSegment(params: {
 }): string {
   const { segment, baseColor, theme, hovered, effectsMode, frame } = params;
   if (!segment) return "";
-  const { truecolor, pal } = detectFooterColorMode(theme);
+  const { truecolor, isLight, pal } = detectFooterColorMode(theme);
   if (effectsMode === "power" && truecolor && frame.ctxAnimKind === "compact") {
     return renderOklchSweep(segment, frame.ctxProgress, pal.compactBase, pal.compactGlint, hovered);
   }
@@ -371,6 +412,10 @@ function styleFilledBarSegment(params: {
     return 1 - frame.ctxProgress > 0.35 || hovered ? theme.bold(styled) : styled;
   }
   const color = hovered && baseColor === "success" ? "accent" : baseColor;
+  if (effectsMode !== "off" && truecolor) {
+    const meniscus = tryStyleLiquidMeniscus(segment, color, theme, isLight, hovered, frame);
+    if (meniscus !== null) return meniscus;
+  }
   const styled = theme.fg(color, segment);
   return hovered ? theme.bold(styled) : styled;
 }

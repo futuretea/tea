@@ -265,17 +265,27 @@ function resolveImpactTier(index: number, total: number, impact: PowerImpactSnap
   return dist <= 4 && impact.progress < 0.65 ? 1 : 0;
 }
 
+function resolveGlintTier(index: number, total: number, progress: number): 0 | 1 | 2 | 3 {
+  const center = 1 + progress * Math.max(1, total - 3);
+  const dist = Math.abs(index - center);
+  if (dist <= 1.2) return 3;
+  if (dist <= 3.5) return 2;
+  return dist <= 6.2 ? 1 : 0;
+}
+
 function resolveBorderCellColor(params: {
   readonly index: number;
   readonly total: number;
   readonly impact: PowerImpactSnapshot | null;
   readonly sweepProgress: number | null;
+  readonly workingGlintProgress: number | null;
   readonly sparkCols: ReadonlySet<number>;
 }): 0 | 1 | 2 | 3 {
   if (params.sparkCols.has(params.index)) return 3;
   const sweep = params.sweepProgress !== null ? resolveSweepTier(params.index, params.total, params.sweepProgress) : 0;
   if (sweep > 0) return sweep;
-  return params.impact !== null ? resolveImpactTier(params.index, params.total, params.impact) : 0;
+  if (params.impact !== null) return resolveImpactTier(params.index, params.total, params.impact);
+  return params.workingGlintProgress !== null ? resolveGlintTier(params.index, params.total, params.workingGlintProgress) : 0;
 }
 
 function collectBorderSparkCols(
@@ -319,12 +329,22 @@ function stylePowerBorderRun(
   return styleText(text, { fg: mixColors(active, pal.cool, 0.55, "oklch") }, "truecolor");
 }
 
+function hasActivePowerBorderOverlay(
+  impact: PowerImpactSnapshot | null,
+  sweepProgress: number | null,
+  workingGlintProgress: number | null,
+  sparkCount: number,
+): boolean {
+  return impact !== null || sweepProgress !== null || workingGlintProgress !== null || sparkCount > 0;
+}
+
 export function renderPowerBorderHairline(params: {
   readonly plainBorder: string;
   readonly inset: number;
   readonly baseColor: "borderMuted" | "warning" | "accent";
   readonly impact: PowerImpactSnapshot | null;
   readonly sweepProgress: number | null;
+  readonly workingGlintProgress?: number | null;
   readonly particles: readonly PowerParticleSample[];
   readonly surface: "top" | "bottom";
   readonly combo: number;
@@ -334,17 +354,18 @@ export function renderPowerBorderHairline(params: {
   readonly isLight?: boolean;
 }): string {
   const { plainBorder, inset, baseColor, impact, sweepProgress, particles, surface, combo, preset, theme, truecolor } = params;
+  const workingGlintProgress = surface === "top" && baseColor === "borderMuted" ? (params.workingGlintProgress ?? null) : null;
   const isLight = Boolean(params.isLight);
   const chars = Array.from(plainBorder);
   const sparkCols = collectBorderSparkCols(particles, surface, inset, chars.length);
-  if ((!impact && sweepProgress === null && sparkCols.size === 0) || chars.length < 6) {
+  if (chars.length < 6 || !hasActivePowerBorderOverlay(impact, sweepProgress, workingGlintProgress, sparkCols.size)) {
     const plain = theme.fg(baseColor, plainBorder);
     return inset > 0 ? ` ${plain} ` : plain;
   }
 
   const tierAt = (i: number): 0 | 1 | 2 | 3 =>
     i < chars.length && chars[i] === "─"
-      ? resolveBorderCellColor({ index: i, total: chars.length, impact, sweepProgress, sparkCols })
+      ? resolveBorderCellColor({ index: i, total: chars.length, impact, sweepProgress, workingGlintProgress, sparkCols })
       : 0;
   let out = "";
   let runStart = 0;
@@ -411,6 +432,7 @@ export interface DecoratePowerEditorLinesParams {
   readonly bottomBorderInset: number;
   readonly baseBorderColor: "borderMuted" | "warning" | "accent";
   readonly hasGhostOverlay: boolean;
+  readonly workingGlintProgress?: number | null;
   readonly engine: PowerModeEngine;
   readonly preset: EffectsPreset;
   readonly nowMs: number;
@@ -469,7 +491,7 @@ export function decoratePowerEditorLines(params: DecoratePowerEditorLinesParams)
   if (params.topBorderPlain) {
     out[0] = renderPowerBorderHairline({
       plainBorder: params.topBorderPlain, inset: params.topBorderInset, baseColor: params.baseBorderColor,
-      impact, sweepProgress, particles, surface: "top", combo, preset, theme, truecolor, isLight,
+      impact, sweepProgress, workingGlintProgress: params.workingGlintProgress ?? null, particles, surface: "top", combo, preset, theme, truecolor, isLight,
     });
   }
   if (params.bottomBorderPlain && bottomIdx > 0 && bottomIdx < out.length) {
