@@ -1,11 +1,9 @@
-import type { FooterContextUsage, FooterUsageTotals, TokenRateSnapshot } from "../footer-usage.js";
+import type { FooterUsageTotals, FooterContextUsage, TokenRateSnapshot } from "../footer-usage.js";
 import {
   type FooterThemeAdapter,
   type FooterThemeColor,
   formatCompactTokens,
-  measureVisibleWidth,
 } from "../tui-primitives.js";
-import { formatTurnDuration } from "../turn-telemetry.js";
 import {
   type FooterHoverTarget,
   type FooterRenderEffects,
@@ -16,9 +14,8 @@ import {
 
 export const CONTEXT_WARNING_PERCENT = 70;
 const COMPACT_CTX_BAR_WIDTH = 4;
-const CONTEXT_BAR_EMPTY = "░";
 
-interface ResolvedFooterUsageView {
+export interface ResolvedFooterUsageView {
   readonly promptTokens: number;
   readonly totalTokens: number;
   readonly outputTokens: number;
@@ -27,7 +24,7 @@ interface ResolvedFooterUsageView {
   readonly isMiss: boolean;
 }
 
-function resolveFooterUsageView(usage: FooterUsageTotals): ResolvedFooterUsageView {
+export function resolveFooterUsageView(usage: FooterUsageTotals): ResolvedFooterUsageView {
   const promptTokens = Math.max(0, usage.input) + Math.max(0, usage.cacheRead) + Math.max(0, usage.cacheWrite);
   const outputTokens = Math.max(0, usage.output);
   const totalTokens = promptTokens + outputTokens;
@@ -70,47 +67,6 @@ function resolveContextColors(clamped: number, hovered: boolean): {
   return { barColor: "success", labelColor: hovered ? "accent" : "muted" };
 }
 
-export function formatContextBar(
-  contextUsage: FooterContextUsage | undefined,
-  theme: FooterThemeAdapter,
-  barWidth: number,
-  compact = false,
-  effects?: FooterRenderEffects,
-): string {
-  const ctxWindow = contextUsage?.contextWindow ?? 0;
-  const percent = contextUsage?.percent;
-  const tokens = contextUsage?.tokens;
-  const windowLabel = ctxWindow > 0 ? formatCompactTokens(ctxWindow) : "?";
-  const fx = resolveEffects(effects);
-  const hovered = fx.hoveredTarget === "ctx";
-
-  if (percent === null || percent === undefined || !Number.isFinite(percent)) {
-    const emptyBar = theme.fg(hovered ? "muted" : "dim", CONTEXT_BAR_EMPTY.repeat(barWidth));
-    const unknownText = compact ? "  ?" : `  ?/${windowLabel}`;
-    return `${emptyBar} ${theme.fg(hovered ? "accent" : "dim", unknownText)}`;
-  }
-
-  const clamped = Math.max(0, Math.min(100, percent));
-  const { barColor, labelColor } = resolveContextColors(clamped, hovered);
-  const bar = renderStyledFractionalBar({
-    percent: clamped,
-    barWidth,
-    baseColor: barColor,
-    theme,
-    hovered,
-    effectsMode: fx.effectsMode,
-    frame: fx.frame,
-  });
-  const pctStr = formatContextPercent(clamped);
-  const detail = compact
-    ? pctStr
-    : typeof tokens === "number" && ctxWindow > 0
-      ? `${pctStr} (${formatCompactTokens(tokens)}/${windowLabel})`
-      : `${pctStr}/${windowLabel}`;
-  const styledDetail = theme.fg(labelColor, detail);
-  return `${bar} ${hovered ? theme.bold(styledDetail) : styledDetail}`;
-}
-
 export function formatCompactContextSegments(
   contextUsage: FooterContextUsage | undefined,
   theme: FooterThemeAdapter,
@@ -134,16 +90,6 @@ export function formatCompactContextSegments(
     frame: fx.frame,
   });
   return { full: `${bar} ${styledPct}`, tight: styledPct };
-}
-
-export function formatTokenRate(rate: TokenRateSnapshot, theme: FooterThemeAdapter): string {
-  if (rate.tokensPerSec === null || !Number.isFinite(rate.tokensPerSec)) {
-    return rate.active ? theme.fg("accent", "  ... tok/s") : theme.fg("dim", "   -- tok/s");
-  }
-  const numeric = rate.tokensPerSec >= 99.95 ? Math.round(rate.tokensPerSec).toString() : rate.tokensPerSec.toFixed(1);
-  const value = `${rate.estimated ? "~" : ""}${numeric}`.padStart(5, " ");
-  const label = `${value} tok/s`;
-  return rate.active ? theme.bold(theme.fg("accent", label)) : theme.fg("muted", label);
 }
 
 export function formatLiveRateOnly(rate: TokenRateSnapshot, theme: FooterThemeAdapter): string {
@@ -200,64 +146,4 @@ export function formatCompactUsageSegment(
 
   const full = hovered ? theme.bold(theme.fg("accent", `${tokStr} tok`)) : theme.fg("muted", `${tokStr} tok`);
   return { full, short: tokPart };
-}
-
-function formatDetailedInputPart(
-  view: ResolvedFooterUsageView,
-  theme: FooterThemeAdapter,
-  hovered: boolean,
-  effectsMode: "off" | "subtle" | "power",
-  frame: typeof STATIC_FOOTER_EFFECT_FRAME,
-  stylePlain: (text: string) => string,
-): string {
-  const inText = stylePlain(`in ${formatCompactTokens(view.promptTokens)}`);
-  if (view.hitRate !== undefined) {
-    const cacheColor: FooterThemeColor = view.isMiss ? "warning" : view.hitRate >= 70 ? "success" : "muted";
-    const styledCache = renderAnimatedCacheText({
-      icon: frame.cacheSparkGlyph ?? (view.isMiss ? "△" : ""),
-      label: `${Math.round(view.hitRate)}% cached`,
-      color: cacheColor,
-      theme,
-      hovered,
-      effectsMode,
-      frame,
-    });
-    return `${inText} ${theme.fg("dim", "(")}${styledCache}${theme.fg("dim", ")")}`;
-  }
-  return view.isCold ? `${inText} ${theme.fg("dim", "(cold)")}` : inText;
-}
-
-export function formatStatsLeft(
-  usage: FooterUsageTotals,
-  ttftMs: number | null,
-  theme: FooterThemeAdapter,
-  maxWidth: number,
-  effects?: FooterRenderEffects,
-): string {
-  const view = resolveFooterUsageView(usage);
-  const fx = resolveEffects(effects);
-  const hovered = fx.hoveredTarget === "usage";
-  const stylePlain = (text: string) => (hovered ? theme.bold(theme.fg("accent", text)) : theme.fg("dim", text));
-  const parts: string[] = [];
-
-  if (view.promptTokens > 0) {
-    parts.push(formatDetailedInputPart(view, theme, hovered, fx.effectsMode, fx.frame, stylePlain));
-  }
-  if (view.outputTokens > 0) parts.push(stylePlain(`out ${formatCompactTokens(view.outputTokens)}`));
-  if (usage.cost > 0) parts.push(stylePlain(`$${usage.cost.toFixed(3)}`));
-  if (ttftMs !== null && Number.isFinite(ttftMs) && ttftMs >= 0) {
-    parts.push(stylePlain(`TTFT ${formatTurnDuration(ttftMs)}`));
-  }
-
-  const sep = theme.fg("dim", " · ");
-  const kept: string[] = [];
-  let used = 0;
-  for (const part of parts) {
-    const partW = measureVisibleWidth(part);
-    const nextWidth = used === 0 ? partW : used + 3 + partW;
-    if (nextWidth > maxWidth) break;
-    kept.push(part);
-    used = nextWidth;
-  }
-  return kept.join(sep);
 }

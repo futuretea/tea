@@ -1,10 +1,10 @@
 import { type Color, colorToOklch, mixColors, rgbColor, styleText } from "@earendil-works/pi-tui";
-import type { EffectsDisplayMode } from "../../config-schema.js";
+import type { EffectsDisplayMode, EffectsPreset } from "../../config-schema.js";
 import type { MouseHitBox } from "../action-hint.js";
 import type { PrefixDriftKind } from "../prefix-fingerprint.js";
 import type { FooterThemeAdapter, FooterThemeColor } from "../tui-primitives.js";
 
-export type FooterHoverTarget = "ctx" | "usage";
+export type FooterHoverTarget = "ctx" | "usage" | "model" | "effort";
 export type FooterHitBox = MouseHitBox<FooterHoverTarget>;
 export type FooterCtxAnimKind = "grow" | "compact" | "threshold";
 export type FooterCacheAnimKind = "hit" | "miss";
@@ -14,7 +14,10 @@ const CTX_COMPACT_DURATION_MS = 500;
 const CTX_THRESHOLD_DURATION_MS = 480;
 const CACHE_HIT_DURATION_MS = 480;
 const CACHE_MISS_DURATION_MS = 600;
+const EFFORT_FLASH_DURATION_MS = 420;
 const FOOTER_EFFECT_FRAME_MS = 72;
+const LIVE_PHASE_POWER_MS = 140;
+const LIVE_PHASE_SUBTLE_MS = 240;
 const MIN_FRAME_DELAY_MS = 16;
 const STREAM_BREATH_MS = 360;
 
@@ -75,12 +78,15 @@ export interface FooterEffectFrame {
   readonly cacheAnimKind?: FooterCacheAnimKind;
   readonly cacheProgress: number;
   readonly cacheSparkGlyph?: "✧" | "✦" | "◈" | "△";
+  readonly effortAnimProgress?: number;
+  readonly liveTick?: number;
   readonly streamPhase: 0 | 1;
   readonly active: boolean;
 }
 
 export interface FooterRenderEffects {
   readonly effectsMode: EffectsDisplayMode;
+  readonly effectsPreset?: EffectsPreset;
   readonly hoveredTarget: FooterHoverTarget | null;
   readonly frame: FooterEffectFrame;
   readonly onHitBoxes?: (boxes: readonly FooterHitBox[]) => void;
@@ -111,14 +117,21 @@ function parseRgbFromAnsi(ansi: string): Color | null {
   return rgbColor(Number(match[1]), Number(match[2]), Number(match[3]));
 }
 
-function detectColorMode(theme: FooterThemeAdapter): { readonly truecolor: boolean; readonly pal: Palette } {
+export interface FooterColorMode {
+  readonly truecolor: boolean;
+  readonly isLight: boolean;
+  readonly pal: Palette;
+}
+
+export function detectFooterColorMode(theme: FooterThemeAdapter): FooterColorMode {
   const accent = parseRgbFromAnsi(theme.getFgAnsi?.("accent") ?? theme.fg("accent", "x"));
   if (!accent) {
-    return { truecolor: false, pal: theme.appearance === "light" ? LIGHT_PALETTE : DARK_PALETTE };
+    const isLight = theme.appearance === "light";
+    return { truecolor: false, isLight, pal: isLight ? LIGHT_PALETTE : DARK_PALETTE };
   }
   const textColor = parseRgbFromAnsi(theme.getFgAnsi?.("text") ?? theme.fg("text", "x")) ?? accent;
   const isLight = theme.appearance === "light" || (theme.appearance !== "dark" && colorToOklch(textColor).l < 0.55);
-  return { truecolor: true, pal: isLight ? LIGHT_PALETTE : DARK_PALETTE };
+  return { truecolor: true, isLight, pal: isLight ? LIGHT_PALETTE : DARK_PALETTE };
 }
 
 function buildCtxAnimation(prevPct: number, nextPct: number, nowMs: number): CtxAnimation {
@@ -179,6 +192,18 @@ function evaluateCacheAnim(anim: CacheAnimation | null, nowMs: number): {
   return { keep: anim, kind: anim.kind, progress: elapsed / anim.durationMs, glyph, active: true };
 }
 
+function evaluateEffortAnim(startedAtMs: number | null, nowMs: number): {
+  readonly keep: number | null;
+  readonly progress: number | undefined;
+  readonly active: boolean;
+} {
+  if (startedAtMs === null) return { keep: null, progress: undefined, active: false };
+  const elapsed = nowMs - startedAtMs;
+  if (elapsed < 0) return { keep: startedAtMs, progress: undefined, active: false };
+  if (elapsed >= EFFORT_FLASH_DURATION_MS) return { keep: null, progress: undefined, active: false };
+  return { keep: startedAtMs, progress: elapsed / EFFORT_FLASH_DURATION_MS, active: true };
+}
+
 export class FooterEffectsTracker {
   private readonly now: () => number;
   private seeded = false;
@@ -187,6 +212,7 @@ export class FooterEffectsTracker {
   private lastPrefixDrift: PrefixDriftKind | undefined = undefined;
   private ctxAnim: CtxAnimation | null = null;
   private cacheAnim: CacheAnimation | null = null;
+  private effortAnimStartedAtMs: number | null = null;
 
   constructor(now: () => number = Date.now) {
     this.now = now;
@@ -199,11 +225,19 @@ export class FooterEffectsTracker {
     this.lastPrefixDrift = undefined;
     this.ctxAnim = null;
     this.cacheAnim = null;
+    this.effortAnimStartedAtMs = null;
   }
 
   clearAnimations(): void {
     this.ctxAnim = null;
     this.cacheAnim = null;
+    this.effortAnimStartedAtMs = null;
+  }
+
+  observeEffortChange(effectsMode: EffectsDisplayMode, nowMs?: number): boolean {
+    if (effectsMode === "off") return false;
+    this.effortAnimStartedAtMs = nowMs ?? this.now();
+    return true;
   }
 
   observe(input: FooterEffectObserveInput): boolean {
@@ -252,7 +286,11 @@ export class FooterEffectsTracker {
     this.ctxAnim = ctxState.keep;
     const cacheState = evaluateCacheAnim(this.cacheAnim, t);
     this.cacheAnim = cacheState.keep;
+    const effortState = evaluateEffortAnim(this.effortAnimStartedAtMs, t);
+    this.effortAnimStartedAtMs = effortState.keep;
     const streamPhase: 0 | 1 = streamingActive ? (Math.floor(t / STREAM_BREATH_MS) % 2 === 0 ? 0 : 1) : 0;
+    const tickPeriod = effectsMode === "power" ? LIVE_PHASE_POWER_MS : LIVE_PHASE_SUBTLE_MS;
+    const liveTick = streamingActive ? Math.floor(t / tickPeriod) : undefined;
 
     return {
       ctxDisplayPercent: ctxState.displayPercent,
@@ -261,12 +299,14 @@ export class FooterEffectsTracker {
       ...(cacheState.kind ? { cacheAnimKind: cacheState.kind } : {}),
       cacheProgress: cacheState.progress,
       ...(cacheState.glyph ? { cacheSparkGlyph: cacheState.glyph } : {}),
+      ...(effortState.progress !== undefined ? { effortAnimProgress: effortState.progress } : {}),
+      ...(liveTick !== undefined ? { liveTick } : {}),
       streamPhase,
-      active: ctxState.active || cacheState.active,
+      active: ctxState.active || cacheState.active || effortState.active,
     };
   }
 
-  getNextDelayMs(effectsMode: EffectsDisplayMode, nowMs?: number): number | null {
+  getNextDelayMs(effectsMode: EffectsDisplayMode, nowMs?: number, livePhaseActive = false): number | null {
     if (effectsMode === "off") return null;
     const t = nowMs ?? this.now();
     let remaining = Infinity;
@@ -275,11 +315,18 @@ export class FooterEffectsTracker {
       const left = anim.startedAtMs + anim.durationMs - t;
       if (left > 0) remaining = Math.min(remaining, left);
     }
-    if (!Number.isFinite(remaining)) {
-      this.clearAnimations();
-      return null;
+    if (this.effortAnimStartedAtMs !== null) {
+      const left = this.effortAnimStartedAtMs + EFFORT_FLASH_DURATION_MS - t;
+      if (left > 0) remaining = Math.min(remaining, left);
     }
-    return Math.min(FOOTER_EFFECT_FRAME_MS, Math.max(MIN_FRAME_DELAY_MS, remaining));
+    if (Number.isFinite(remaining)) {
+      return Math.min(FOOTER_EFFECT_FRAME_MS, Math.max(MIN_FRAME_DELAY_MS, remaining));
+    }
+    this.clearAnimations();
+    if (livePhaseActive) {
+      return effectsMode === "power" ? LIVE_PHASE_POWER_MS : LIVE_PHASE_SUBTLE_MS;
+    }
+    return null;
   }
 
   formatCacheKey(effectsMode: EffectsDisplayMode, streamingActive: boolean, nowMs?: number): string {
@@ -287,11 +334,13 @@ export class FooterEffectsTracker {
     const f = this.evaluate(effectsMode, streamingActive, nowMs);
     const ctxStep = f.ctxAnimKind ? `${f.ctxAnimKind}:${Math.floor(f.ctxProgress * 6)}` : "";
     const cacheStep = f.cacheAnimKind ? `${f.cacheAnimKind}:${Math.floor(f.cacheProgress * 6)}` : "";
-    return `${effectsMode}|${ctxStep}|${cacheStep}|${streamingActive ? f.streamPhase : ""}`;
+    const effortStep = f.effortAnimProgress !== undefined ? `ef:${Math.floor(f.effortAnimProgress * 5)}` : "";
+    const liveStep = streamingActive ? `${f.streamPhase}:${(f.liveTick ?? 0) % 24}` : "";
+    return `${effectsMode}|${ctxStep}|${cacheStep}|${effortStep}|${liveStep}`;
   }
 }
 
-function renderOklchSweep(text: string, progress: number, base: Color, glint: Color, hovered: boolean): string {
+export function renderOklchSweep(text: string, progress: number, base: Color, glint: Color, hovered: boolean): string {
   const sweepPos = progress * (text.length + 2);
   let out = "";
   for (let i = 0; i < text.length; i += 1) {
@@ -313,7 +362,7 @@ function styleFilledBarSegment(params: {
 }): string {
   const { segment, baseColor, theme, hovered, effectsMode, frame } = params;
   if (!segment) return "";
-  const { truecolor, pal } = detectColorMode(theme);
+  const { truecolor, pal } = detectFooterColorMode(theme);
   if (effectsMode === "power" && truecolor && frame.ctxAnimKind === "compact") {
     return renderOklchSweep(segment, frame.ctxProgress, pal.compactBase, pal.compactGlint, hovered);
   }
@@ -379,7 +428,7 @@ export function renderAnimatedCacheText(params: {
 }): string {
   const { icon, label, color, theme, hovered, effectsMode, frame } = params;
   const full = icon ? `${icon} ${label}` : label;
-  const { truecolor, pal } = detectColorMode(theme);
+  const { truecolor, pal } = detectFooterColorMode(theme);
 
   if (effectsMode === "power" && truecolor && frame.cacheAnimKind === "hit") {
     return renderOklchSweep(full, frame.cacheProgress, pal.hitBase, pal.hitGlint, hovered);

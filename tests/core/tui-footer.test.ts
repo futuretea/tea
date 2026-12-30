@@ -130,12 +130,14 @@ describe("tui-footer core", () => {
         extensionStatuses: new Map([["status", COLOR_THEME.fg("accent", status)]]),
         layout: "detailed",
       }, COLOR_THEME);
+      const statusRow = lines[lines.length - 1]!;
       expect(stripAnsi(lines[0]!)).toContain(sessionName);
       expect(visibleWidth(lines[0]!)).toBe(width);
-      expect(visibleWidth(lines[2]!)).toBeLessThanOrEqual(width);
+      expect(visibleWidth(statusRow)).toBeLessThanOrEqual(width);
       const graphemes = Array.from(new Intl.Segmenter().segment(status), ({ segment }) => segment);
-      const count = Math.floor((width - 1) / visibleWidth(graphemes[0]!));
-      expect(stripAnsi(lines[2]!)).toBe(`${graphemes.slice(0, count).join("")}…`);
+      const innerWidth = width - 2;
+      const count = Math.floor((innerWidth - 1) / visibleWidth(graphemes[0]!));
+      expect(stripAnsi(statusRow)).toBe(` ${graphemes.slice(0, count).join("")}… `);
     }
   });
 
@@ -153,9 +155,11 @@ describe("tui-footer core", () => {
       extensionStatuses: new Map([["plan-mode", "PLAN mode: verify the changes with a long title"], ["tea-readonly", "[READONLY]"]]),
       layout: "detailed",
     }, COLOR_THEME);
-    expect.soft(stripAnsi(lines[1]!)).toContain("95%");
-    expect.soft(stripAnsi(lines[1]!)).not.toContain("…");
-    expect.soft(stripAnsi(lines[2]!)).toContain("[READONLY]");
+    const ctxRow = stripAnsi(lines[width >= 72 ? 2 : 1]!);
+    const statusRow = stripAnsi(lines[lines.length - 1]!);
+    expect.soft(ctxRow).toContain("95%");
+    expect.soft(ctxRow).not.toContain("…");
+    expect.soft(statusRow).toContain("[READONLY]");
     for (const line of lines) expect(measureVisibleWidth(line)).toBeLessThanOrEqual(width);
   });
 
@@ -230,7 +234,7 @@ describe("tui-footer core", () => {
     expect(stripAnsi(short!)).toMatch(/\[READONLY\] +gpt-5 │ [█▏▎▍▌▋▊▉░ ]*93% $/);
   });
 
-  it("renders color-coded context bar, live tok/s, model/thinking, and extension statuses without ever exceeding width", () => {
+  it("renders 3-row Telemetry Deck with color-coded context bar, live tok/s, model/effort, cache health, and extension statuses without ever exceeding width", () => {
     const statuses = new Map<string, string>([
       ["tea-readonly", "[READONLY]"],
       ["tea-git-allow", "[GIT-ALLOW once]"],
@@ -249,7 +253,10 @@ describe("tui-footer core", () => {
         modelSupportsReasoning: true,
         thinkingLevel: "high",
         availableProviderCount: 2,
-        usageTotals: { input: 12400, output: 3100, cacheRead: 45000, cacheWrite: 0, cost: 0.042, latestCacheHitRate: 88 },
+        usageTotals: {
+          input: 12400, output: 3100, cacheRead: 45000, cacheWrite: 0, cost: 0.042,
+          latestCacheHitRate: 88, mainRequestCount: 4, mainCacheHitRate: 78,
+        },
         contextUsage: { tokens: 84600, contextWindow: 200000, percent: 42.3 },
         tokenRate: { active: true, tokensPerSec: 84.2, estimated: false, ttftMs: 420 },
         extensionStatuses: statuses,
@@ -258,25 +265,50 @@ describe("tui-footer core", () => {
       COLOR_THEME,
     );
 
-    expect(normalLines).toHaveLength(3);
-    expect(stripAnsi(normalLines[0] ?? "")).toContain("~/project");
-    expect(stripAnsi(normalLines[0] ?? "")).toContain("(main)");
+    // 3-row Telemetry Deck + overflow row for the 4 combined badges
+    expect(normalLines).toHaveLength(4);
+    expect(stripAnsi(normalLines[0] ?? "")).toContain("~/project │ main");
     expect(stripAnsi(normalLines[0] ?? "")).toContain("claude-sonnet-4");
-    expect(normalLines[0]).toContain("\x1b[33mhigh\x1b[0m");
+    expect(normalLines[0]).toContain("\x1b[33m● high\x1b[0m");
+    expect(stripAnsi(normalLines[1] ?? "")).toContain("STREAM");
     expect(stripAnsi(normalLines[1] ?? "")).toContain("84.2 tok/s");
     expect(stripAnsi(normalLines[1] ?? "")).toContain("TTFT 420ms");
-    expect(normalLines[1]).toContain("\x1b[32m███▍\x1b[0m\x1b[2m░░░░\x1b[0m");
-    expect(stripAnsi(normalLines[1] ?? "")).toContain(" 42% (85k/200k)");
-    expect(stripAnsi(normalLines[2] ?? "")).toContain("PLAN");
-    expect(normalLines[2]).toContain("\x1b[33m[READONLY]\x1b[0m");
-    expect(normalLines[2]).toContain("\x1b[33m[GIT-ALLOW once]\x1b[0m");
-    expect(normalLines[2]).toContain("\x1b[33m[GATE-BYPASS once:pre_commit]\x1b[0m");
+    expect(stripAnsi(normalLines[1] ?? "")).toContain("in 57k · out 3.1k │ $0.042");
+    expect(stripAnsi(normalLines[2] ?? "")).toContain("Cache 78%");
+    expect(normalLines[2]).toContain("\x1b[32m█████▏\x1b[0m\x1b[2m░░░░░░\x1b[0m");
+    expect(stripAnsi(normalLines[2] ?? "")).toContain(" 42% · 85k/200k");
+    expect(stripAnsi(normalLines[3] ?? "")).toContain("PLAN");
+    expect(normalLines[3]).toContain("\x1b[33m[READONLY]\x1b[0m");
+    expect(normalLines[3]).toContain("\x1b[33m[GIT-ALLOW once]\x1b[0m");
+    expect(normalLines[3]).toContain("\x1b[33m[GATE-BYPASS once:pre_commit]\x1b[0m");
     // Anti-slop: no em dash, no decorative diamond, no ambiguous-width lightning emoji
     for (const line of normalLines) {
       expect(stripAnsi(line)).not.toMatch(/[—◆⚡]/);
     }
 
-    // Warning (>=70%) and error (>=90%) context thresholds + post-compaction unknown (?)
+    // Single concise badge fits inline on Row 1 keeping the deck strictly 3 rows
+    const inlineBadgeLines = renderTeaFooterLines(
+      {
+        width: 120,
+        cwd: "/Users/dev/project",
+        homeDir: "/Users/dev",
+        gitBranch: "main",
+        provider: "anthropic",
+        modelId: "claude-sonnet-4",
+        modelSupportsReasoning: true,
+        thinkingLevel: "high",
+        usageTotals: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, cost: 0.01 },
+        contextUsage: { tokens: 20000, contextWindow: 200000, percent: 10 },
+        tokenRate: { active: false, tokensPerSec: null, estimated: false, ttftMs: null },
+        extensionStatuses: new Map([["tea-readonly", "[READONLY]"]]),
+        layout: "detailed",
+      },
+      COLOR_THEME,
+    );
+    expect(inlineBadgeLines).toHaveLength(3);
+    expect(stripAnsi(inlineBadgeLines[0]!)).toContain("~/project │ main │ [READONLY]");
+
+    // Warning (>=70%) and error (>=90%) context thresholds + /compact cue + post-compaction unknown (?)
     const warnLines = renderTeaFooterLines(
       {
         width: 100,
@@ -290,8 +322,10 @@ describe("tui-footer core", () => {
       },
       COLOR_THEME,
     );
-    expect(warnLines[1]).toContain("\x1b[33m██████\x1b[0m\x1b[2m░░\x1b[0m");
+    expect(warnLines).toHaveLength(3);
     expect(stripAnsi(warnLines[1] ?? "")).toContain("-- tok/s");
+    expect(warnLines[2]).toContain("\x1b[33m███████▌\x1b[0m\x1b[2m░░\x1b[0m");
+    expect(stripAnsi(warnLines[2] ?? "")).toContain("/compact");
 
     const errLines = renderTeaFooterLines(
       {
@@ -306,13 +340,13 @@ describe("tui-footer core", () => {
       },
       COLOR_THEME,
     );
-    expect(errLines[1]).toContain("\x1b[31m███████▋\x1b[0m");
+    expect(errLines[2]).toContain("\x1b[31m█████████▌\x1b[0m");
     expect(stripAnsi(errLines[1] ?? "")).toContain("~125 tok/s");
 
     // Low usage on 1M context window (1.4%) shows fractional progress and 1 decimal place instead of empty bar
     const lowCtxLines = renderTeaFooterLines(
       {
-        width: 110,
+        width: 120,
         cwd: "/repo",
         gitBranch: null,
         usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
@@ -323,8 +357,8 @@ describe("tui-footer core", () => {
       },
       COLOR_THEME,
     );
-    expect(lowCtxLines[1]).toContain("\x1b[32m▏\x1b[0m\x1b[2m░░░░░░░\x1b[0m");
-    expect(stripAnsi(lowCtxLines[1] ?? "")).toContain("1.4% (14k/1.0M)");
+    expect(lowCtxLines[2]).toContain("\x1b[32m▏\x1b[0m\x1b[2m░░░░░░░░░░░\x1b[0m");
+    expect(stripAnsi(lowCtxLines[2] ?? "")).toContain("1.4% · 14k/1.0M (986k free)");
 
     // Path truncation preserves the leaf repo directory name rather than keeping only boring prefix
     const deepPathLines = renderTeaFooterLines(
@@ -345,7 +379,7 @@ describe("tui-footer core", () => {
       COLOR_THEME,
     );
     expect(stripAnsi(deepPathLines[0] ?? "")).toContain("my-target-repo");
-    expect(stripAnsi(deepPathLines[0] ?? "")).toContain("(main)");
+    expect(stripAnsi(deepPathLines[0] ?? "")).toContain("│ main");
     expect(measureVisibleWidth(deepPathLines[0] ?? "")).toBeLessThanOrEqual(72);
 
     // Tabular stability: Turn-0 empty stats vs populated stats, and 1/2/3-digit tok/s keep tok/s pinned to the exact same column
@@ -380,24 +414,24 @@ describe("tui-footer core", () => {
       )[1] ?? "",
     );
     expect(rateA.indexOf("tok/s")).toBe(rateB.indexOf("tok/s"));
-    expect(rateA.indexOf("tok/s")).toBeGreaterThan(50);
+    expect(rateA.indexOf("tok/s")).toBeGreaterThan(15);
 
-    // Narrow 60-col drops trailing stat segments cleanly without mid-token truncation
-    const narrowRow2 = stripAnsi(
-      renderTeaFooterLines(
-        {
-          width: 60,
-          cwd: "/repo",
-          gitBranch: null,
-          usageTotals: { input: 98000, output: 24000, cacheRead: 310000, cacheWrite: 0, cost: 0.41, latestCacheHitRate: 76 },
-          contextUsage: { tokens: 188000, contextWindow: 200000, percent: 94 },
-          tokenRate: { active: true, tokensPerSec: 125.4, estimated: true, ttftMs: 410 },
-          extensionStatuses: new Map(),
-          layout: "detailed",
-        },
-        COLOR_THEME,
-      )[1] ?? "",
+    // Narrow 60-col auto-folds to 2 rows and drops trailing stat segments cleanly without mid-token truncation
+    const narrowLines = renderTeaFooterLines(
+      {
+        width: 60,
+        cwd: "/repo",
+        gitBranch: null,
+        usageTotals: { input: 98000, output: 24000, cacheRead: 310000, cacheWrite: 0, cost: 0.41, latestCacheHitRate: 76 },
+        contextUsage: { tokens: 188000, contextWindow: 200000, percent: 94 },
+        tokenRate: { active: true, tokensPerSec: 125.4, estimated: true, ttftMs: 410 },
+        extensionStatuses: new Map(),
+        layout: "detailed",
+      },
+      COLOR_THEME,
     );
+    expect(narrowLines).toHaveLength(2);
+    const narrowRow2 = stripAnsi(narrowLines[1] ?? "");
     expect(narrowRow2).not.toContain("…");
     expect(measureVisibleWidth(narrowRow2)).toBeLessThanOrEqual(60);
 
@@ -414,7 +448,7 @@ describe("tui-footer core", () => {
       },
       COLOR_THEME,
     );
-    expect(stripAnsi(unknownCtxLines[1] ?? "")).toContain("?/200k");
+    expect(stripAnsi(unknownCtxLines[2] ?? "")).toContain("?/200k");
 
     // Width invariance across narrow and CJK inputs (never exceed width!)
     for (const w of [32, 48, 72, 120]) {

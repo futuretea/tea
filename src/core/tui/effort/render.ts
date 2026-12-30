@@ -13,6 +13,7 @@ import {
 import {
   AFTERBURNER_DARK,
   AFTERBURNER_LIGHT,
+  EFFORT_TIER_GLYPHS,
   FALLBACK_RAINBOW,
   GLIMMER_DARK,
   GLIMMER_LIGHT,
@@ -30,9 +31,7 @@ import {
   styleStaticEffortChar,
 } from "./palette.js";
 
-export const EFFORT_TIER_GLYPHS: Readonly<Record<SubagentEffort, string>> = {
-  off: "·", minimal: "◌", low: "○", medium: "◐", high: "●", xhigh: "◉", max: "✦",
-};
+export { EFFORT_TIER_GLYPHS };
 
 export const EFFORT_TIER_DESCRIPTIONS: Readonly<Record<SubagentEffort, string>> = {
   off: "reasoning off", minimal: "minimal thinking", low: "fast & concise", medium: "balanced",

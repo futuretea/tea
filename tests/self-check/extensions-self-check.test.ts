@@ -1246,7 +1246,7 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
     expect(settledCompact).toHaveLength(1);
     expect(settledCompact[0]).not.toContain("tok/s");
 
-    // Switching to /footer detailed reveals 2-line telemetry + settled tok/s + status row
+    // Switching to /footer detailed reveals 3-row Telemetry Deck + settled tok/s + inline status badge
     await harness.runCommand("footer", "detailed", ctx);
     const detailedFactory = harness.footerFactories[harness.footerFactories.length - 1]!;
     const detailedComp = detailedFactory(
@@ -1260,13 +1260,14 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
       },
     );
     const settledLines = detailedComp.render(100);
-    expect(settledLines[0]).toContain("(main)");
+    expect(settledLines).toHaveLength(3);
+    expect(settledLines[0]).toContain("│ main");
+    expect(settledLines[0]).toContain("[READONLY]");
     expect(settledLines[1]).toMatch(/\d+(?:\.\d+)?\s+tok\/s/);
     expect(settledLines[1]).not.toContain("-- tok/s");
     expect(settledLines[1]).not.toContain("... tok/s");
     expect(settledLines[1]).not.toContain("~");
-    expect(settledLines[1]).toContain("40% (80k/200k)");
-    expect(settledLines[2]).toContain("[READONLY]");
+    expect(settledLines[2]).toContain("40% · 80k/200k");
     detailedComp.dispose?.();
 
     // /footer off persists across simulated /reload (session_start entry replay)
@@ -1364,7 +1365,7 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
     ctxPercent = 75;
     const afterCtx = cacheComp.render(80);
     expect(afterCtx).not.toBe(afterStatus);
-    expect(afterCtx[1]).toContain("75%");
+    expect(afterCtx[2]).toContain("75%");
     cacheComp.invalidate();
     expect(cacheComp.render(80)).not.toBe(afterCtx);
     const callsBeforeSessionSwitch = getEntriesCalls;

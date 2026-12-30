@@ -82,7 +82,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       },
     ]);
 
-    for (const cols of [60, 120]) {
+    for (const cols of [60, 80, 120, 160]) {
       const lines = renderTeaFooterLines(
         {
           width: cols,
@@ -107,10 +107,16 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       expect(rendered.rows.length).toBe(lines.length);
       const joined = rendered.rows.join("\n");
       expect(joined).toContain("feat/batch3-xterm");
-      expect(joined).toContain("in 3.2k (37% cached)");
-      if (cols === 120) {
-        expect(joined).toContain("out 400");
+      expect(joined).toContain("in 3.2k");
+      expect(joined).toContain("37%");
+      expect(joined).toContain("out 400");
+      if (cols >= 80) {
         expect(joined).toContain("$0.020");
+        expect(joined).toContain("Cache 37%");
+      }
+      if (cols >= 120) {
+        expect(joined).toContain("155k free");
+        expect(joined).toContain("side 17%");
       }
       expect(joined).toContain("[READONLY]");
     }
@@ -855,7 +861,7 @@ describe("@xterm/headless virtual terminal rendering verification", () => {
       ANSI_THEME,
       { getGitBranch: () => null, getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} },
     );
-    expect(detailedRender.render(100)).toHaveLength(2);
+    expect(detailedRender.render(100)).toHaveLength(3);
 
     // Switch branch to enabled: false -> setFooter(undefined)
     footerBranch = [{ type: "custom", customType: "tea-footer-mode", data: { enabled: false, layout: "compact" } }];

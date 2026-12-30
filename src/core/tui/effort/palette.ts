@@ -44,6 +44,10 @@ export const RPM_RAMP_LIGHT: readonly Color[] = [
   parseColor("#7f1d1d"),
 ];
 
+export const EFFORT_TIER_GLYPHS: Readonly<Record<SubagentEffort, string>> = {
+  off: "·", minimal: "◌", low: "○", medium: "◐", high: "●", xhigh: "◉", max: "✦",
+};
+
 export const TIER_DARK: Readonly<Record<SubagentEffort, Color>> = {
   off: parseColor("#6b7280"),
   minimal: parseColor("#8fa1ab"),

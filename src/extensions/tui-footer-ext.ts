@@ -1,48 +1,30 @@
-import { existsSync, rmSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getCapabilities } from "@earendil-works/pi-tui";
-import { type EffectsDisplayMode, TEA_RESUME_HINT_FILE_ENV, type TeaResumeHintPayload } from "../core/config-schema.js";
+import type { EffectsDisplayMode, EffectsPreset } from "../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
 import {
-  type ContextPanelTab,
-  TUI_EFFECTS_CHANGED_EVENT,
-  TUI_OPEN_CONTEXT_PANEL_EVENT,
-  isTerminalColorDisabled,
-  normalizeEffectsDisplayMode,
-  normalizeFooterDisplayMode,
-  persistDisplayConfig,
-  resolveEffectiveEffectsState,
+  type ContextPanelTab, DEFAULT_EFFECTS_PRESET, TUI_EFFECTS_CHANGED_EVENT,
+  TUI_OPEN_CONTEXT_PANEL_EVENT, TUI_OPEN_EFFORT_PICKER_EVENT, TUI_OPEN_MODEL_PICKER_EVENT,
+  isTerminalColorDisabled, normalizeEffectsDisplayMode, normalizeEffectsPreset,
+  normalizeFooterDisplayMode, persistDisplayConfig, resolveEffectiveEffectsState,
 } from "../core/config/display-config.js";
 import { resolveLocalConfigPath, resolveTeaHome } from "../core/config/paths/tea-paths.js";
-import { atomicWriteTextFile } from "../core/fs-atomic.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import {
-  type FooterHitBox,
-  type FooterHoverTarget,
-  type FooterLayoutMode,
-  type FooterThemeAdapter,
-  TokenRateTracker,
-  renderTeaFooterLines,
+  DETAILED_DECK_MIN_ROWS, type FooterHitBox, type FooterHoverTarget, type FooterLayoutMode,
+  type FooterThemeAdapter, TokenRateTracker, renderTeaFooterLines,
 } from "../core/tui-footer.js";
 import {
-  type TuiMouseEventLike,
-  type TuiMouseResultLike,
-  findMouseHit,
-  isLeftClick,
-  isPointerHoverOrPress,
+  type TuiMouseEventLike, type TuiMouseResultLike, findMouseHit,
+  isLeftClick, isPointerHoverOrPress, resolvePositiveTerminalRows,
 } from "../core/tui/action-hint.js";
 import { FooterEffectsTracker } from "../core/tui/footer/effects.js";
+import { type ResumeHintSessionManagerLike, writeSessionResumeHint } from "../core/tui/footer/resume-hint.js";
 import {
-  type CachedFooterContextSnapshot,
-  type CachedFooterUsage,
-  type FooterSessionManagerProbe,
-  NO_MODEL_HINTS,
-  buildFooterRenderKey,
-  extractDeltaFromAssistantEvent,
-  readAssistantOutputTokens,
-  readCachedContextSnapshot,
-  readCachedUsageTotals,
+  type CachedFooterContextSnapshot, type CachedFooterUsage, type FooterSessionManagerProbe,
+  NO_MODEL_HINTS, buildFooterRenderKey, extractDeltaFromAssistantEvent, extractPhaseFromAssistantEvent,
+  readAssistantOutputTokens, readCachedContextSnapshot, readCachedUsageTotals,
 } from "../core/tui/footer-usage.js";
 import { findLatestBranchCustomEntryData, isInteractiveTuiMode, readSelectedModel } from "./session/branch-state.js";
 
@@ -51,7 +33,7 @@ const FOOTER_MODE_ENTRY_TYPE = "tea-footer-mode";
 
 const FOOTER_COMPLETIONS = [
   { value: "compact", label: "compact", description: "Clean single-line status bar (saved to tea.local.json)" },
-  { value: "detailed", label: "detailed", description: "Two-line telemetry bar with tokens, cache, and cost (saved)" },
+  { value: "detailed", label: "detailed", description: "3-row Telemetry Deck with live waveform, cache health & context (saved)" },
   { value: "on", label: "on", description: "Enable Tea custom footer" },
   { value: "off", label: "off", description: "Restore Pi built-in footer" },
   { value: "status", label: "status", description: "Show current footer state" },
@@ -64,6 +46,11 @@ interface FooterDataView {
   onBranchChange(cb: () => void): () => void;
 }
 
+interface FooterTuiHandle {
+  requestRender(): void;
+  readonly terminal?: { readonly rows?: number };
+}
+
 interface FooterComponentInstance {
   render(width: number): string[];
   invalidate(): void;
@@ -73,7 +60,7 @@ interface FooterComponentInstance {
 
 interface UiWithFooter {
   setFooter?: (
-    factory: ((tui: { requestRender(): void }, theme: FooterThemeAdapter, footerData: FooterDataView) => FooterComponentInstance) | undefined,
+    factory: ((tui: FooterTuiHandle, theme: FooterThemeAdapter, footerData: FooterDataView) => FooterComponentInstance) | undefined,
   ) => void;
 }
 
@@ -84,6 +71,7 @@ interface FooterControllerState {
   enabled: boolean;
   layout: FooterLayoutMode;
   effectsMode: EffectsDisplayMode;
+  effectsPreset: EffectsPreset;
   hoveredTarget: FooterHoverTarget | null;
   lastHitBoxes: readonly FooterHitBox[];
   activeCtx: ExtensionContext | null;
@@ -98,28 +86,30 @@ interface FooterControllerState {
 
 function resolveConfiguredFooterLayout(ctx: ExtensionContext, env: NodeJS.ProcessEnv): FooterLayoutMode {
   try {
-    const display = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display;
-    return normalizeFooterDisplayMode(display.footer) ?? "compact";
-  } catch {
-    return "compact";
-  }
+    return normalizeFooterDisplayMode(resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display.footer) ?? "compact";
+  } catch { return "compact"; }
 }
 
-function resolveFooterEffectsMode(ctx: ExtensionContext, env: NodeJS.ProcessEnv): EffectsDisplayMode {
-  if (!isInteractiveTuiMode(ctx)) return "off";
+function resolveFooterEffectsConfig(
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+): { readonly mode: EffectsDisplayMode; readonly preset: EffectsPreset } {
+  if (!isInteractiveTuiMode(ctx)) return { mode: "off", preset: DEFAULT_EFFECTS_PRESET };
   try {
-    const display = resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display;
-    return resolveEffectiveEffectsState(display, env).mode;
-  } catch {
-    return "off";
-  }
+    const { mode, preset } = resolveEffectiveEffectsState(
+      resolveEffectiveConfigCached(resolveTeaHome(env), ctx.cwd || process.cwd(), env).effective.display,
+      env,
+    );
+    return { mode, preset };
+  } catch { return { mode: "off", preset: DEFAULT_EFFECTS_PRESET }; }
 }
 
 function restoreFooterSettings(ctx: ExtensionContext, env: NodeJS.ProcessEnv): { enabled: boolean; layout: FooterLayoutMode } {
   const data = findLatestBranchCustomEntryData<{ enabled?: unknown; layout?: unknown }>(ctx, [FOOTER_MODE_ENTRY_TYPE]);
-  const enabled = typeof data?.enabled === "boolean" ? data.enabled : true;
-  const layout = normalizeFooterDisplayMode(data?.layout) ?? resolveConfiguredFooterLayout(ctx, env);
-  return { enabled, layout };
+  return {
+    enabled: typeof data?.enabled === "boolean" ? data.enabled : true,
+    layout: normalizeFooterDisplayMode(data?.layout) ?? resolveConfiguredFooterLayout(ctx, env),
+  };
 }
 
 function supportsTerminalHyperlinks(): boolean {
@@ -127,42 +117,31 @@ function supportsTerminalHyperlinks(): boolean {
 }
 
 function clearRenderThrottle(state: FooterControllerState): void {
-  if (state.throttleTimer === null) return;
-  clearTimeout(state.throttleTimer);
-  state.throttleTimer = null;
+  if (state.throttleTimer !== null) { clearTimeout(state.throttleTimer); state.throttleTimer = null; }
 }
 
 function clearEffectTimer(state: FooterControllerState): void {
-  if (state.effectTimer === null) return;
-  clearTimeout(state.effectTimer);
-  state.effectTimer = null;
+  if (state.effectTimer !== null) { clearTimeout(state.effectTimer); state.effectTimer = null; }
 }
 
 function scheduleFooterRender(state: FooterControllerState, immediate = false): void {
   if (!state.requestRender) return;
-  if (immediate) {
-    clearRenderThrottle(state);
-    state.requestRender();
-    return;
-  }
+  if (immediate) { clearRenderThrottle(state); state.requestRender(); return; }
   if (state.throttleTimer !== null) return;
-  state.throttleTimer = setTimeout(() => {
-    state.throttleTimer = null;
-    state.requestRender?.();
-  }, STREAM_RENDER_THROTTLE_MS);
+  state.throttleTimer = setTimeout(() => { state.throttleTimer = null; state.requestRender?.(); }, STREAM_RENDER_THROTTLE_MS);
   state.throttleTimer.unref?.();
+}
+
+function isFooterLiveActive(state: FooterControllerState): boolean {
+  return state.layout === "detailed" && state.rateTracker.getLiveTelemetry().phase !== "idle";
 }
 
 function scheduleEffectTick(state: FooterControllerState): void {
   clearEffectTimer(state);
   if (!state.requestRender || state.effectsMode === "off") return;
-  const delayMs = state.effectsTracker.getNextDelayMs(state.effectsMode);
+  const delayMs = state.effectsTracker.getNextDelayMs(state.effectsMode, undefined, isFooterLiveActive(state));
   if (delayMs === null) return;
-  state.effectTimer = setTimeout(() => {
-    state.effectTimer = null;
-    state.requestRender?.();
-    scheduleEffectTick(state);
-  }, delayMs);
+  state.effectTimer = setTimeout(() => { state.effectTimer = null; state.requestRender?.(); scheduleEffectTick(state); }, delayMs);
   state.effectTimer.unref?.();
 }
 
@@ -190,9 +169,12 @@ function observeFooterEffects(state: FooterControllerState, ctx: ExtensionContex
   syncEffectsFromUsage(state, contextUsage?.percent ?? null);
 }
 
-function emitOpenContextPanel(pi: ExtensionAPI, target: FooterHoverTarget, ctx: ExtensionContext): void {
-  const tab: ContextPanelTab = target === "ctx" ? "context" : "usage";
-  try { pi.events?.emit?.(TUI_OPEN_CONTEXT_PANEL_EVENT, { tab, ctx }); } catch (err) { void err; }
+function dispatchFooterClick(pi: ExtensionAPI, target: FooterHoverTarget, ctx: ExtensionContext): void {
+  try {
+    if (target === "model") pi.events?.emit?.(TUI_OPEN_MODEL_PICKER_EVENT, { ctx });
+    else if (target === "effort") pi.events?.emit?.(TUI_OPEN_EFFORT_PICKER_EVENT, { ctx });
+    else pi.events?.emit?.(TUI_OPEN_CONTEXT_PANEL_EVENT, { tab: (target === "ctx" ? "context" : "usage") as ContextPanelTab, ctx });
+  } catch (err) { void err; }
 }
 
 function resolveFooterModelLabel(ctx: ExtensionContext, model: ExtensionContext["model"]): string {
@@ -225,7 +207,7 @@ function handleFooterMouseEvent(
       invalidateCache();
       tui.requestRender();
     }
-    emitOpenContextPanel(pi, hit, state.activeCtx ?? initialCtx);
+    dispatchFooterClick(pi, hit, state.activeCtx ?? initialCtx);
     return { handled: true };
   }
   return undefined;
@@ -236,21 +218,25 @@ function buildFooterRenderInput(params: {
   readonly state: FooterControllerState;
   readonly ctx: ExtensionContext;
   readonly width: number;
+  readonly terminalRows: number | undefined;
   readonly homeDir: string | undefined;
   readonly enableHyperlinks: boolean;
   readonly footerData: FooterDataView;
 }) {
-  const { pi, state, ctx, width, homeDir, enableHyperlinks, footerData } = params;
+  const { pi, state, ctx, width, terminalRows, homeDir, enableHyperlinks, footerData } = params;
   const sm = ctx.sessionManager as FooterSessionManagerProbe & { getSessionName?: () => string | undefined };
   state.cachedUsage = readCachedUsageTotals(sm, state.cachedUsage);
   const model = readSelectedModel(ctx);
   state.cachedContext = readCachedContextSnapshot(model, sm, state.cachedUsage, state.cachedContext);
   const contextUsage = typeof ctx.getContextUsage === "function" ? ctx.getContextUsage() : undefined;
   const tokenRate = state.rateTracker.getSnapshot();
+  const liveTelemetry = state.rateTracker.getLiveTelemetry();
+  const liveActive = tokenRate.active || liveTelemetry.phase !== "idle";
   syncEffectsFromUsage(state, contextUsage?.percent ?? null);
 
   return {
     width,
+    terminalRows,
     cwd: ctx.cwd,
     homeDir,
     gitBranch: footerData.getGitBranch(),
@@ -264,15 +250,19 @@ function buildFooterRenderInput(params: {
     usageTotals: state.cachedUsage.totals,
     contextUsage,
     tokenRate,
+    liveTelemetry,
     extensionStatuses: footerData.getExtensionStatuses(),
     layout: state.layout,
+    shortViewport: terminalRows !== undefined && terminalRows < DETAILED_DECK_MIN_ROWS,
     enableHyperlinks,
-    effectsKey: state.effectsTracker.formatCacheKey(state.effectsMode, tokenRate.active),
+    effectsKey: state.effectsTracker.formatCacheKey(state.effectsMode, liveActive),
+    effectsPreset: state.effectsPreset,
     hoveredTarget: state.hoveredTarget,
     effects: {
       effectsMode: state.effectsMode,
+      effectsPreset: state.effectsPreset,
       hoveredTarget: state.hoveredTarget,
-      frame: state.effectsTracker.evaluate(state.effectsMode, tokenRate.active),
+      frame: state.effectsTracker.evaluate(state.effectsMode, liveActive),
       onHitBoxes: (boxes: readonly FooterHitBox[]) => { state.lastHitBoxes = boxes; },
     },
   };
@@ -282,7 +272,7 @@ function buildFooterComponent(
   pi: ExtensionAPI,
   state: FooterControllerState,
   initialCtx: ExtensionContext,
-  tui: { requestRender(): void },
+  tui: FooterTuiHandle,
   theme: FooterThemeAdapter,
   footerData: FooterDataView,
 ): FooterComponentInstance {
@@ -313,7 +303,10 @@ function buildFooterComponent(
     },
     handleMouse: (event) => handleFooterMouseEvent(pi, state, initialCtx, tui, () => { cachedLines = null; }, event),
     render(width: number): string[] {
-      const input = buildFooterRenderInput({ pi, state, ctx: state.activeCtx ?? initialCtx, width, homeDir, enableHyperlinks, footerData });
+      const terminalRows = resolvePositiveTerminalRows(tui.terminal?.rows);
+      const input = buildFooterRenderInput({
+        pi, state, ctx: state.activeCtx ?? initialCtx, width, terminalRows, homeDir, enableHyperlinks, footerData,
+      });
       const key = buildFooterRenderKey(input);
       if (cachedLines !== null && cachedWidth === width && cachedKey === key) return cachedLines;
       cachedWidth = width;
@@ -378,49 +371,24 @@ async function handleFooterCommand(pi: ExtensionAPI, state: FooterControllerStat
   ctx.ui.notify(state.enabled ? `Tea custom TUI footer enabled (${state.layout}).` : "Restored Pi built-in footer.", "info");
 }
 
-function writeSessionResumeHint(ctx: ExtensionContext, env: NodeJS.ProcessEnv): boolean {
-  const hintPath = env[TEA_RESUME_HINT_FILE_ENV]?.trim();
-  if (!hintPath) return false;
-  try {
-    const sm = ctx.sessionManager as {
-      getSessionFile?: () => string | undefined;
-      getSessionId?: () => string;
-      getSessionDir?: () => string;
-      getCustomSessionDir?: () => string | undefined;
-    };
-    const sessionFile = typeof sm.getSessionFile === "function" ? sm.getSessionFile() : undefined;
-    if (!sessionFile || !existsSync(sessionFile)) {
-      rmSync(hintPath, { force: true });
-      return false;
-    }
-    const sessionDir = typeof sm.getSessionDir === "function" ? sm.getSessionDir() : undefined;
-    const sessionId = typeof sm.getSessionId === "function" ? sm.getSessionId() : undefined;
-    const inSessionDir = Boolean(sessionDir && sessionId && resolve(dirname(sessionFile)) === resolve(sessionDir));
-    const customSessionDir = typeof sm.getCustomSessionDir === "function" ? sm.getCustomSessionDir() : undefined;
-    const payload: TeaResumeHintPayload = {
-      sessionTarget: inSessionDir && sessionId ? sessionId : sessionFile,
-      ...(customSessionDir ? { customSessionDir } : {}),
-    };
-    atomicWriteTextFile(hintPath, JSON.stringify(payload), { mode: 0o600 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function wireFooterStreamEvents(pi: ExtensionAPI, state: FooterControllerState): void {
   pi.on("message_start", (event, ctx) => {
     state.activeCtx = ctx;
     if ((event.message as { role?: unknown } | undefined)?.role === "assistant") {
       state.rateTracker.onStreamStart();
+      scheduleEffectTick(state);
       scheduleFooterRender(state, true);
     }
   });
   pi.on("message_update", (event, ctx) => {
     state.activeCtx = ctx;
+    const phaseHint = extractPhaseFromAssistantEvent(event.assistantMessageEvent);
+    if (phaseHint) state.rateTracker.onStreamPhase(phaseHint);
     const { delta, partialOutput } = extractDeltaFromAssistantEvent(event.assistantMessageEvent);
     if (delta.length > 0 || (partialOutput !== undefined && partialOutput > 0)) {
-      state.rateTracker.onStreamDelta(delta, partialOutput);
+      state.rateTracker.onStreamDelta(delta, partialOutput, phaseHint);
+      scheduleFooterRender(state, false);
+    } else if (phaseHint) {
       scheduleFooterRender(state, false);
     }
   });
@@ -429,31 +397,36 @@ function wireFooterStreamEvents(pi: ExtensionAPI, state: FooterControllerState):
     if ((event.message as { role?: unknown } | undefined)?.role === "assistant") {
       state.rateTracker.onStreamEnd(readAssistantOutputTokens(event.message));
       observeFooterEffects(state, ctx);
+      scheduleEffectTick(state);
       scheduleFooterRender(state, true);
     }
   });
+  pi.on("tool_execution_start", (_ev, ctx) => { state.activeCtx = ctx; state.rateTracker.onToolStart(); scheduleEffectTick(state); scheduleFooterRender(state, true); });
+  pi.on("tool_execution_end", (_ev, ctx) => { state.activeCtx = ctx; state.rateTracker.onToolEnd(); scheduleEffectTick(state); scheduleFooterRender(state, true); });
   pi.on("turn_end", (_ev, ctx) => { state.activeCtx = ctx; observeFooterEffects(state, ctx); scheduleFooterRender(state, true); });
-  pi.on("agent_end", (_ev, ctx) => { state.activeCtx = ctx; state.rateTracker.onStreamEnd(); observeFooterEffects(state, ctx); scheduleFooterRender(state, true); });
+  pi.on("agent_end", (_ev, ctx) => { state.activeCtx = ctx; state.rateTracker.onAgentEnd(); observeFooterEffects(state, ctx); scheduleEffectTick(state); scheduleFooterRender(state, true); });
   pi.on("session_compact", (_ev, ctx) => { state.activeCtx = ctx; observeFooterEffects(state, ctx); scheduleFooterRender(state, true); });
-  pi.on("thinking_level_select", (_ev, ctx) => { state.activeCtx = ctx; scheduleFooterRender(state, true); });
+  pi.on("thinking_level_select", (_ev, ctx) => { state.activeCtx = ctx; if (state.layout === "detailed" && state.effectsTracker.observeEffortChange(state.effectsMode)) scheduleEffectTick(state); scheduleFooterRender(state, true); });
   pi.on("model_select", (_ev, ctx) => { state.activeCtx = ctx; state.cachedContext = null; scheduleFooterRender(state, true); });
-  pi.on("ui_prompt_start", () => {
-    if (state.hoveredTarget === null) return;
-    state.hoveredTarget = null;
-    scheduleFooterRender(state, true);
-  });
+  pi.on("ui_prompt_start", () => { if (state.hoveredTarget !== null) { state.hoveredTarget = null; scheduleFooterRender(state, true); } });
 }
 
 function handleEffectsBusPayload(state: FooterControllerState, payload: unknown): void {
   if (!payload || typeof payload !== "object") return;
-  const rec = payload as { mode?: unknown; enabled?: unknown };
+  const rec = payload as { mode?: unknown; enabled?: unknown; preset?: unknown };
   const parsed = normalizeEffectsDisplayMode(rec.mode) ?? (typeof rec.enabled === "boolean" ? (rec.enabled ? "power" : "off") : undefined);
-  if (!parsed) return;
-  const allowed = !isTerminalColorDisabled(state.env) && (!state.activeCtx || isInteractiveTuiMode(state.activeCtx));
-  state.effectsMode = allowed ? parsed : "off";
+  const parsedPreset = normalizeEffectsPreset(rec.preset);
+  if (!parsed && !parsedPreset) return;
+  if (parsedPreset) state.effectsPreset = parsedPreset;
+  if (parsed) {
+    const allowed = !isTerminalColorDisabled(state.env) && (!state.activeCtx || isInteractiveTuiMode(state.activeCtx));
+    state.effectsMode = allowed ? parsed : "off";
+  }
   if (state.effectsMode === "off") {
     clearEffectTimer(state);
     state.effectsTracker.clearAnimations();
+  } else {
+    scheduleEffectTick(state);
   }
   scheduleFooterRender(state, true);
 }
@@ -476,7 +449,9 @@ function subscribeFooterBuses(pi: ExtensionAPI, state: FooterControllerState): v
 }
 
 function resetFooterRuntime(state: FooterControllerState): void {
+  clearRenderThrottle(state);
   clearEffectTimer(state);
+  state.rateTracker.reset();
   state.effectsTracker.reset();
   state.hoveredTarget = null;
   state.cachedUsage = null;
@@ -486,11 +461,12 @@ function resetFooterRuntime(state: FooterControllerState): void {
 function wireFooterLifecycleHooks(pi: ExtensionAPI, state: FooterControllerState, env: NodeJS.ProcessEnv): void {
   pi.on("session_start", (_event, ctx) => {
     const restored = restoreFooterSettings(ctx, env);
+    const fx = resolveFooterEffectsConfig(ctx, env);
     state.enabled = restored.enabled;
     state.layout = restored.layout;
-    state.effectsMode = resolveFooterEffectsMode(ctx, env);
+    state.effectsMode = fx.mode;
+    state.effectsPreset = fx.preset;
     state.lastHitBoxes = [];
-    state.rateTracker.reset();
     resetFooterRuntime(state);
     subscribeFooterBuses(pi, state);
     applyFooterInstall(pi, state, ctx);
@@ -499,7 +475,9 @@ function wireFooterLifecycleHooks(pi: ExtensionAPI, state: FooterControllerState
   pi.on("session_tree", (_event, ctx) => {
     state.activeCtx = ctx;
     const restored = restoreFooterSettings(ctx, env);
-    state.effectsMode = resolveFooterEffectsMode(ctx, env);
+    const fx = resolveFooterEffectsConfig(ctx, env);
+    state.effectsMode = fx.mode;
+    state.effectsPreset = fx.preset;
     resetFooterRuntime(state);
     if (restored.enabled !== state.enabled || restored.layout !== state.layout) {
       state.enabled = restored.enabled;
@@ -511,12 +489,11 @@ function wireFooterLifecycleHooks(pi: ExtensionAPI, state: FooterControllerState
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
-    writeSessionResumeHint(ctx, env);
+    writeSessionResumeHint(ctx.sessionManager as ResumeHintSessionManagerLike | undefined, env);
     state.unsubRouteState?.();
     state.unsubRouteState = null;
     state.unsubEffectsBus?.();
     state.unsubEffectsBus = null;
-    clearRenderThrottle(state);
     resetFooterRuntime(state);
     state.lastHitBoxes = [];
     state.requestRender = null;
@@ -532,6 +509,7 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
     enabled: true,
     layout: "compact",
     effectsMode: "off",
+    effectsPreset: DEFAULT_EFFECTS_PRESET,
     hoveredTarget: null,
     lastHitBoxes: [],
     activeCtx: null,

@@ -233,8 +233,11 @@ describe("session usage & cache health analytics", () => {
       },
       ANSI_THEME,
     );
-    expect(stripAnsi(anthDetailed[1]!)).toContain("in 20k (cold)");
-    expect(stripAnsi(anthDetailed[1]!)).not.toContain("0% cached");
+    expect(anthDetailed).toHaveLength(3);
+    expect(stripAnsi(anthDetailed[1]!)).toContain("in 20k · out 400");
+    expect(stripAnsi(anthDetailed[2]!)).toContain("◌ Cache cold");
+    expect(stripAnsi(anthDetailed[2]!)).toContain("W 20k");
+    expect(stripAnsi(anthDetailed.join("\n"))).not.toContain("0%");
 
     const nonCachingTurn1 = [
       {

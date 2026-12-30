@@ -4,18 +4,23 @@ import { hyperlink } from "@earendil-works/pi-tui";
 import type { FooterDisplayMode } from "./config-schema.js";
 import { type VirtualRouteFooterInfo, formatFooterPinBadge, formatVirtualRouteFooterModel } from "./config/routing/config.js";
 import { sanitizeTerminalInlineText } from "./guard/terminal-sanitize.js";
+import {
+  DETAILED_DECK_MIN_ROWS,
+  DETAILED_DECK_MIN_WIDTH,
+  renderDetailedFooterLines,
+} from "./tui/footer/detailed-render.js";
 import type { FooterHitBox, FooterHoverTarget, FooterRenderEffects } from "./tui/footer/effects.js";
 import {
   CONTEXT_WARNING_PERCENT,
   formatCompactContextSegments,
   formatCompactUsageSegment,
-  formatContextBar,
   formatLiveRateOnly,
-  formatStatsLeft,
-  formatTokenRate,
 } from "./tui/footer/segments.js";
 import {
+  type FooterCacheStepSample,
   type FooterContextUsage,
+  type FooterLiveTelemetry,
+  type FooterStreamPhase,
   type FooterUsageTotals,
   type TokenRateSnapshot,
   NO_MODEL_HINTS,
@@ -36,10 +41,15 @@ import {
 // Public compatibility facade re-exports for src/index.ts.
 // Internal non-footer modules must import shared TUI primitives from src/core/tui/tui-primitives.ts.
 export {
+  DETAILED_DECK_MIN_ROWS,
+  DETAILED_DECK_MIN_WIDTH,
+  type FooterCacheStepSample,
   type FooterContextUsage,
   type FooterHitBox,
   type FooterHoverTarget,
+  type FooterLiveTelemetry,
   type FooterRenderEffects,
+  type FooterStreamPhase,
   type FooterThemeAdapter,
   type FooterThemeColor,
   type FooterUsageTotals,
@@ -57,6 +67,7 @@ export type FooterLayoutMode = FooterDisplayMode;
 
 export interface TeaFooterRenderInput {
   width: number;
+  terminalRows?: number;
   cwd: string;
   homeDir?: string;
   gitBranch: string | null;
@@ -70,6 +81,7 @@ export interface TeaFooterRenderInput {
   usageTotals: FooterUsageTotals;
   contextUsage?: FooterContextUsage;
   tokenRate: TokenRateSnapshot;
+  liveTelemetry?: FooterLiveTelemetry;
   extensionStatuses: ReadonlyMap<string, string>;
   layout?: FooterLayoutMode;
   enableHyperlinks?: boolean;
@@ -153,24 +165,6 @@ function maybeHyperlinkCwd(styledCwd: string, cwd: string, enableHyperlinks?: bo
   } catch {
     return styledCwd;
   }
-}
-
-function buildRow1Left(input: TeaFooterRenderInput, maxLeftWidth: number, theme: FooterThemeAdapter): string {
-  const branch = input.gitBranch ? sanitizeFooterPlainText(input.gitBranch) : "";
-  const sessionName = input.sessionName ? sanitizeFooterPlainText(input.sessionName) : "";
-  const branchPart = branch ? ` ${theme.fg("accent", `(${branch})`)}` : "";
-  const sessionPart = sessionName ? ` ${theme.fg("dim", sessionName)}` : "";
-  const cwdRaw = sanitizeFooterPlainText(formatFooterCwd(input.cwd, input.homeDir));
-  const fullStyledCwd = maybeHyperlinkCwd(stylePathSegments(cwdRaw, theme), input.cwd, input.enableHyperlinks);
-  const full = `${fullStyledCwd}${branchPart}${sessionPart}`;
-  if (measureVisibleWidth(full) <= maxLeftWidth) return full;
-
-  const cwdBudget = maxLeftWidth - measureVisibleWidth(branchPart);
-  if (cwdBudget >= 6) {
-    const clippedCwd = truncatePathPreservingLeaf(cwdRaw, cwdBudget);
-    return `${maybeHyperlinkCwd(stylePathSegments(clippedCwd, theme), input.cwd, input.enableHyperlinks)}${branchPart}`;
-  }
-  return truncateAnsiToWidth(`${fullStyledCwd}${branchPart}`, maxLeftWidth);
 }
 
 function formatPriorityStatuses(extensionStatuses: ReadonlyMap<string, string>, theme: FooterThemeAdapter): string {
@@ -360,34 +354,14 @@ export function renderTeaFooterLines(input: TeaFooterRenderInput, theme: FooterT
   const width = Math.max(1, Math.floor(input.width));
   if (input.layout !== "detailed") return [renderCompactFooterRow(input, width, theme)];
 
-  const sepPipe = theme.fg("dim", "  ");
-  const row1Right = formatModelRight(input, theme);
-  const row1LeftBudget = width - measureVisibleWidth(row1Right) - 2;
-  const row1 = alignRow(row1LeftBudget > 0 ? buildRow1Left(input, row1LeftBudget, theme) : "", row1Right, width);
-
-  const barWidth = width >= 96 ? 8 : width >= 68 ? 6 : 4;
-  const speedPart = formatTokenRate(input.tokenRate, theme);
-  let ctxPart = formatContextBar(input.contextUsage, theme, barWidth, false, input.effects);
-  const speedWidth = measureVisibleWidth(speedPart) + 2;
-  if (speedWidth + measureVisibleWidth(ctxPart) > width) {
-    ctxPart = formatContextBar(input.contextUsage, theme, barWidth, true, input.effects);
-  }
-  const row2Right = speedWidth + measureVisibleWidth(ctxPart) <= width ? `${speedPart}${sepPipe}${ctxPart}` : ctxPart;
-  const row2LeftBudget = Math.max(0, width - measureVisibleWidth(row2Right) - 2);
-  const row2Left = formatStatsLeft(input.usageTotals, input.tokenRate.ttftMs, theme, row2LeftBudget, input.effects);
-  const row2 = alignRow(row2Left, row2Right, width);
-
-  const hitBoxes: FooterHitBox[] = [];
-  const leftW = measureVisibleWidth(row2Left);
-  if (leftW > 0) hitBoxes.push({ row: 1, startX: 0, endX: leftW, value: "usage" });
-  const ctxW = measureVisibleWidth(ctxPart);
-  if (ctxW > 0 && measureVisibleWidth(row2Right) <= width) {
-    hitBoxes.push({ row: 1, startX: Math.max(0, width - ctxW), endX: width, value: "ctx" });
-  }
-  input.effects?.onHitBoxes?.(hitBoxes);
-
-  const lines = [row1, row2];
-  const statusText = formatPriorityStatuses(input.extensionStatuses, theme);
-  if (statusText) lines.push(truncateAnsiToWidth(statusText, width));
-  return lines;
+  return renderDetailedFooterLines(input, theme, {
+    formatFooterCwd,
+    sanitizePlainText: sanitizeFooterPlainText,
+    stylePathSegments,
+    truncatePathPreservingLeaf,
+    maybeHyperlinkCwd,
+    formatPriorityStatuses,
+    fitRouteLabel,
+    fitModelLabel: (label, budget, t) => fitModelLabel(input, label, budget, t),
+  });
 }

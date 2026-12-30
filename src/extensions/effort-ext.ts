@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
+import { TUI_OPEN_EFFORT_PICKER_EVENT, TUI_OPEN_MODEL_PICKER_EVENT } from "../core/config/display-config.js";
 import {
   persistDefaultPiModel,
   persistDefaultPiThinkingLevel,
@@ -460,23 +461,42 @@ function buildEffortCompletions(prefix: string, efforts: readonly SubagentEffort
 
 export type MainModelCommandHandler = (ctx: ExtensionContext, initialQuery?: string) => boolean;
 
+function bindEffortPickerEvents(
+  pi: ExtensionAPI,
+  canOpen: () => boolean,
+  onOpenModel: (ctx: ExtensionContext) => void,
+  onOpenEffort: (ctx: ExtensionContext) => void,
+): () => void {
+  if (typeof pi.events?.on !== "function") return () => {};
+  const listen = (channel: string, handler: (ctx: ExtensionContext) => void) => {
+    const unsub = pi.events.on(channel, (payload: unknown) => {
+      const ctx = (payload as { ctx?: ExtensionContext } | null)?.ctx;
+      if (ctx && canOpen()) handler(ctx);
+    });
+    return typeof unsub === "function" ? unsub : null;
+  };
+  const u1 = listen(TUI_OPEN_MODEL_PICKER_EVENT, onOpenModel);
+  const u2 = listen(TUI_OPEN_EFFORT_PICKER_EVENT, onOpenEffort);
+  return () => { u1?.(); u2?.(); };
+}
+
 export function registerEffortExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): MainModelCommandHandler {
   let completionEfforts: SubagentEffort[] = [...VALID_SUBAGENT_EFFORTS];
   let activePromptAbort: AbortController | null = null;
+  let ownPromptDepth = 0;
+  let otherPromptDepth = 0;
+  let unsubFooterPickers: (() => void) | null = null;
   const suppressModelSelectRef = { count: 0 };
   const lastInMemoryDefault: { initialized: boolean; key: string | undefined } = { initialized: false, key: undefined };
 
-  const cancelActivePrompt = () => {
-    activePromptAbort?.abort();
-    activePromptAbort = null;
-  };
+  const cancelActivePrompt = () => { activePromptAbort?.abort(); activePromptAbort = null; };
   const withPromptSignal = async (fn: (signal: AbortSignal) => Promise<void>): Promise<void> => {
     cancelActivePrompt();
     const ac = new AbortController();
     activePromptAbort = ac;
-    try {
-      await fn(ac.signal);
-    } finally {
+    ownPromptDepth += 1;
+    try { await fn(ac.signal); } finally {
+      ownPromptDepth = Math.max(0, ownPromptDepth - 1);
       if (activePromptAbort === ac) activePromptAbort = null;
     }
   };
@@ -484,20 +504,30 @@ export function registerEffortExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv
     if (!isInteractiveTuiMode(ctx)) return false;
     void withPromptSignal((signal) =>
       openMainModelAndEffortFlow({ pi, ctx, env, initialQuery, signal, suppressModelSelectRef }),
-    ).catch((err) => {
-      safeNotify(ctx, `Model selection failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
-    });
+    ).catch((err) => { safeNotify(ctx, `Model selection failed: ${err instanceof Error ? err.message : String(err)}`, "warning"); });
     return true;
   };
+  const ensureFooterPickersBound = () => {
+    if (unsubFooterPickers) return;
+    unsubFooterPickers = bindEffortPickerEvents(pi, () => ownPromptDepth === 0 && otherPromptDepth === 0, (ctx) => { triggerMainModelFlow(ctx); }, (ctx) => {
+      if (!isInteractiveTuiMode(ctx)) return;
+      void withPromptSignal((signal) => handleEffortCommand(pi, "", ctx, env, signal)).catch((err) => {
+        safeNotify(ctx, `Effort selection failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
+      });
+    });
+  };
+  ensureFooterPickersBound();
 
+  pi.on("ui_prompt_start", () => { if (ownPromptDepth === 0) otherPromptDepth += 1; });
+  pi.on("ui_prompt_end", () => { if (otherPromptDepth > 0) otherPromptDepth -= 1; });
   pi.on("session_start", (_event, ctx) => {
-    cancelActivePrompt();
+    otherPromptDepth = 0; cancelActivePrompt(); ensureFooterPickersBound();
     lastInMemoryDefault.initialized = true;
     lastInMemoryDefault.key = readInMemoryDefaultModelKey(pi);
     completionEfforts = resolveAvailableMainEfforts(ctx.model as EffortAwareModel | undefined);
   });
-  pi.on("session_tree", () => cancelActivePrompt());
-  pi.on("session_shutdown", () => cancelActivePrompt());
+  pi.on("session_tree", () => { otherPromptDepth = 0; cancelActivePrompt(); });
+  pi.on("session_shutdown", () => { otherPromptDepth = 0; cancelActivePrompt(); unsubFooterPickers?.(); unsubFooterPickers = null; });
   pi.on("model_select", async (event, ctx) => {
     completionEfforts = resolveAvailableMainEfforts(event.model as EffortAwareModel | undefined);
     if (suppressModelSelectRef.count > 0) return;

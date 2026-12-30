@@ -1,147 +1,38 @@
+import type { EffectsPreset } from "../config-schema.js";
 import { type VirtualRouteFooterInfo, isTeaVirtualRouteModel } from "../config/routing/config.js";
 import { type RouteBranchEntryLike, readLatestRouteBranchState } from "../config/routing/engine.js";
 import {
+  CHARS_PER_TOKEN_ESTIMATE,
+  type FooterLiveTelemetry,
+  type FooterStreamPhase,
+  type TokenRateSnapshot,
+  TokenRateTracker,
+  extractPhaseFromAssistantEvent,
+} from "./footer/rate-tracker.js";
+import {
+  type FooterCacheStepSample,
   type FooterUsageTotals,
   accumulateSessionUsageEntries,
   extractSessionUsageTotals,
 } from "./footer/usage-accumulator.js";
 
-export { type FooterUsageTotals, accumulateSessionUsageEntries, extractSessionUsageTotals };
+export {
+  CHARS_PER_TOKEN_ESTIMATE,
+  type FooterCacheStepSample,
+  type FooterLiveTelemetry,
+  type FooterStreamPhase,
+  type FooterUsageTotals,
+  type TokenRateSnapshot,
+  TokenRateTracker,
+  accumulateSessionUsageEntries,
+  extractPhaseFromAssistantEvent,
+  extractSessionUsageTotals,
+};
 
 export interface FooterContextUsage {
   tokens: number | null;
   contextWindow: number;
   percent: number | null;
-}
-
-export interface TokenRateSnapshot {
-  active: boolean;
-  tokensPerSec: number | null;
-  estimated: boolean;
-  ttftMs: number | null;
-}
-
-const MIN_ELAPSED_MS = 100;
-export const CHARS_PER_TOKEN_ESTIMATE = 4;
-
-export class TokenRateTracker {
-  private readonly now: () => number;
-  private isStreaming = false;
-  private requestStartMs: number | null = null;
-  private firstTokenMs: number | null = null;
-  private streamingChars = 0;
-  private streamingUsageOutput = 0;
-  private lastRate: number | null = null;
-  private lastEstimated = false;
-  private lastTtftMs: number | null = null;
-
-  constructor(now: () => number = () => Date.now()) {
-    this.now = now;
-  }
-
-  onStreamStart(): void {
-    this.isStreaming = true;
-    this.requestStartMs = this.now();
-    this.firstTokenMs = null;
-    this.streamingChars = 0;
-    this.streamingUsageOutput = 0;
-  }
-
-  onStreamDelta(deltaText: string, partialOutputTokens?: number): void {
-    const t = this.now();
-    if (!this.isStreaming) {
-      this.isStreaming = true;
-      this.requestStartMs = t;
-    }
-    const hasOutput = deltaText.length > 0 || (typeof partialOutputTokens === "number" && partialOutputTokens > 0);
-    if (hasOutput && this.firstTokenMs === null) {
-      this.firstTokenMs = t;
-      this.lastTtftMs = this.requestStartMs !== null ? Math.max(0, t - this.requestStartMs) : null;
-    }
-    if (deltaText.length > 0) {
-      this.streamingChars += deltaText.length;
-    }
-    if (typeof partialOutputTokens === "number" && Number.isFinite(partialOutputTokens) && partialOutputTokens > this.streamingUsageOutput) {
-      this.streamingUsageOutput = partialOutputTokens;
-    }
-  }
-
-  onStreamEnd(finalOutputTokens?: number): void {
-    if (!this.isStreaming && this.requestStartMs === null) return;
-    const t = this.now();
-    const startMs = this.firstTokenMs ?? this.requestStartMs ?? t;
-    const elapsedSec = Math.max(MIN_ELAPSED_MS, t - startMs) / 1000;
-
-    if (typeof finalOutputTokens === "number" && Number.isFinite(finalOutputTokens) && finalOutputTokens > 0) {
-      this.lastRate = finalOutputTokens / elapsedSec;
-      this.lastEstimated = false;
-    } else if (this.streamingUsageOutput > 0) {
-      this.lastRate = this.streamingUsageOutput / elapsedSec;
-      this.lastEstimated = false;
-    } else if (this.streamingChars > 0) {
-      this.lastRate = this.streamingChars / CHARS_PER_TOKEN_ESTIMATE / elapsedSec;
-      this.lastEstimated = true;
-    }
-
-    this.isStreaming = false;
-    this.requestStartMs = null;
-    this.firstTokenMs = null;
-    this.streamingChars = 0;
-    this.streamingUsageOutput = 0;
-  }
-
-  reset(): void {
-    this.isStreaming = false;
-    this.requestStartMs = null;
-    this.firstTokenMs = null;
-    this.streamingChars = 0;
-    this.streamingUsageOutput = 0;
-    this.lastRate = null;
-    this.lastEstimated = false;
-    this.lastTtftMs = null;
-  }
-
-  getSnapshot(): TokenRateSnapshot {
-    if (!this.isStreaming) {
-      return {
-        active: false,
-        tokensPerSec: this.lastRate,
-        estimated: this.lastEstimated,
-        ttftMs: this.lastTtftMs,
-      };
-    }
-    if (this.firstTokenMs === null) {
-      return {
-        active: true,
-        tokensPerSec: null,
-        estimated: false,
-        ttftMs: this.lastTtftMs,
-      };
-    }
-    const elapsedSec = Math.max(MIN_ELAPSED_MS, this.now() - this.firstTokenMs) / 1000;
-    if (this.streamingUsageOutput > 0) {
-      return {
-        active: true,
-        tokensPerSec: this.streamingUsageOutput / elapsedSec,
-        estimated: false,
-        ttftMs: this.lastTtftMs,
-      };
-    }
-    if (this.streamingChars > 0) {
-      return {
-        active: true,
-        tokensPerSec: this.streamingChars / CHARS_PER_TOKEN_ESTIMATE / elapsedSec,
-        estimated: true,
-        ttftMs: this.lastTtftMs,
-      };
-    }
-    return {
-      active: true,
-      tokensPerSec: null,
-      estimated: false,
-      ttftMs: this.lastTtftMs,
-    };
-  }
 }
 
 export interface FooterSessionManagerProbe {
@@ -195,7 +86,10 @@ export interface FooterRenderKeyInput {
   readonly extensionStatuses: ReadonlyMap<string, string>;
   readonly layout?: string;
   readonly effectsKey?: string;
+  readonly effectsPreset?: EffectsPreset;
   readonly hoveredTarget?: string | null;
+  readonly liveTelemetry?: FooterLiveTelemetry;
+  readonly shortViewport?: boolean;
 }
 
 export function resolveVirtualRouteFooterInfo(
@@ -307,7 +201,10 @@ export function readCachedUsageTotals(
   if (prev && canIncrementUsageCache(prev, sm, sessionId, entries)) {
     const nextTotals: FooterUsageTotals = {
       ...prev.totals,
+      ...(prev.totals.recentCacheSteps ? { recentCacheSteps: [...prev.totals.recentCacheSteps] } : {}),
       ...(prev.totals._cacheReportingModels ? { _cacheReportingModels: new Set(prev.totals._cacheReportingModels) } : {}),
+      ...(prev.totals._knownInputRateByModel ? { _knownInputRateByModel: new Map(prev.totals._knownInputRateByModel) } : {}),
+      ...(prev.totals._knownCacheReadRateByModel ? { _knownCacheReadRateByModel: new Map(prev.totals._knownCacheReadRateByModel) } : {}),
     };
     accumulateSessionUsageEntries(nextTotals, entries, prev.entryCount);
     return { sm, sessionId, leafId, smCount, entryCount: entries.length, lastEntry, totals: nextTotals };
@@ -368,11 +265,24 @@ function serializeExtensionStatuses(statuses: ReadonlyMap<string, string>): stri
   return out;
 }
 
+function serializeRecentCacheSteps(steps: readonly FooterCacheStepSample[] | undefined): string {
+  if (!steps || steps.length === 0) return "";
+  return steps
+    .map((s) => `${s.cold ? "c" : ""}${s.avoidableMiss ? "m" : ""}${s.hitRate !== undefined ? Math.round(s.hitRate) : "-"}`)
+    .join(",");
+}
+
+function serializeRateSamples(samples: readonly number[] | undefined): string {
+  if (!samples || samples.length === 0) return "";
+  return samples.map((v) => Math.round(v)).join(",");
+}
+
 export function buildFooterRenderKey(input: FooterRenderKeyInput): string {
   const u = input.usageTotals;
   const c = input.contextUsage;
   const r = input.tokenRate;
   const vr = input.virtualRoute;
+  const lt = input.liveTelemetry;
   const rateRounded = r.tokensPerSec !== null ? Math.round(r.tokensPerSec * 10) : null;
   return JSON.stringify([
     input.cwd,
@@ -399,6 +309,12 @@ export function buildFooterRenderKey(input: FooterRenderKeyInput): string {
     u.mainCacheWrite,
     u.mainCacheHitRate,
     u.mainRequestCount,
+    u.sidecarTokens,
+    u.sidecarCost,
+    u.sidecarRequestCount,
+    u.cacheSavedUsd !== undefined ? Math.round(u.cacheSavedUsd * 1000) : undefined,
+    u.latestMissTokens,
+    serializeRecentCacheSteps(u.recentCacheSteps),
     u.latestStepCold,
     u.latestStepAvoidableMiss,
     u.latestPrefixDrift,
@@ -409,8 +325,13 @@ export function buildFooterRenderKey(input: FooterRenderKeyInput): string {
     rateRounded,
     r.estimated,
     r.ttftMs,
+    lt?.phase,
+    lt?.activeTools,
+    serializeRateSamples(lt?.rateSamples),
     input.layout,
+    input.shortViewport,
     input.effectsKey,
+    input.effectsPreset,
     input.hoveredTarget,
     serializeExtensionStatuses(input.extensionStatuses),
   ]);
