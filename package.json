@@ -76,7 +76,7 @@
     "@earendil-works/pi-tui": "1.12.0",
     "@futuretea/tea-guard": "0.12.1",
     "@futuretea/tea-lens": "0.2.2",
-    "@futuretea/tea-mcp": "0.6.1",
+    "@futuretea/tea-mcp": "0.6.2",
     "@futuretea/tea-memory": "0.2.4",
     "@futuretea/tea-workflow": "0.3.2",
     "@narumitw/pi-goal": "0.55.13",
