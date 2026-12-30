@@ -6,10 +6,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveEffectiveConfig } from "../../src/core/config-layers.js";
 import { groupModels, matchesModelGroupPattern } from "../../src/core/config/model-groups.js";
 import {
+  EFFORT_LAUNCH_FRAME_MS,
+  EFFORT_MAX_BLIP_MS,
+  EFFORT_MAX_LAUNCH_MS,
   EFFORT_PULSE_DURATION_MS,
   EFFORT_SHIMMER_FRAME_MS,
+  evaluateEffortKinematics,
   getEffortAnimationNextDelayMs,
+  renderEffortPanelBottomRule,
+  renderEffortPanelDivider,
   renderEffortSliderLine,
+  renderEffortTelemetryStage,
   renderGroupedModelPicker,
 } from "../../src/core/tui/model-picker-render.js";
 import { GroupedModelPickerState, type PickerModelItem } from "../../src/core/tui/model-picker-state.js";
@@ -1787,5 +1794,293 @@ describe("Grouped model picker, custom groups, and cascading effort selection", 
     expect(fixedPlain).not.toContain("[off]");
     expect(fixedPlain).not.toContain("←→ adjust");
     expect(fixedPlain).toContain("c clear");
+  });
+
+  it("drives progressive acceleration, shift-kick flash, visual roar, micro-shake, illuminated chrome, and 2-row /effort telemetry on max launch", async () => {
+    const DARK_TC_THEME: FooterThemeAdapter = {
+      appearance: "dark",
+      fg: (c, text) => `\x1b[38;2;${c === "accent" ? "99;214;182" : "224;233;235"}m${text}\x1b[0m`,
+      bold: (text) => `\x1b[1m${text}\x1b[0m`,
+      getFgAnsi: (c) => `\x1b[38;2;${c === "accent" ? "99;214;182" : "224;233;235"}m`,
+    };
+    const LIGHT_TC_THEME: FooterThemeAdapter = {
+      appearance: "light",
+      fg: (c, text) => `\x1b[38;2;${c === "accent" ? "0;122;100" : "41;47;49"}m${text}\x1b[0m`,
+      bold: (text) => `\x1b[1m${text}\x1b[0m`,
+      getFgAnsi: (c) => `\x1b[38;2;${c === "accent" ? "0;122;100" : "41;47;49"}m`,
+    };
+    const fullAvailable = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+    // 1) Kinematic curve: spool -> sequential shift kick -> redline flash -> afterburner -> sustained overdrive
+    const standalone = new EffortPickerState({
+      title: "Main Session Effort (anthropic/claude-opus-4-7)",
+      available: fullAvailable,
+      currentEffort: "medium",
+    });
+    const calmHeight = renderEffortPickerPanel(standalone, 80, DARK_TC_THEME, { effectsMode: "power", nowMs: 1000 }).length;
+    expect(standalone.selectLevel("max", 2000)).toBe(true);
+    expect(standalone.effortSnapshot.pulseKind).toBe("launch");
+    expect(standalone.effortSnapshot.pulseFrom).toBe("medium");
+
+    const kStart = evaluateEffortKinematics(standalone.effortSnapshot, "power", 2000);
+    const kMidSpool = evaluateEffortKinematics(standalone.effortSnapshot, "power", 2200);
+    const kShift = evaluateEffortKinematics(standalone.effortSnapshot, "power", 2340);
+    const kRedline = evaluateEffortKinematics(standalone.effortSnapshot, "power", 2660);
+    const kOverdrive = evaluateEffortKinematics(standalone.effortSnapshot, "power", 2000 + EFFORT_MAX_LAUNCH_MS + 100);
+    expect(kStart.phase).toBe("spool");
+    expect(kMidSpool.rpm).toBeGreaterThan(kStart.rpm);
+    expect(kShift.phase).toBe("shift_kick");
+    expect(kShift.flash).toBeGreaterThan(0.5);
+    expect(kRedline.phase).toBe("redline_flash");
+    expect(kRedline.rpm).toBeGreaterThanOrEqual(0.99);
+    expect(kRedline.roar).toBeGreaterThanOrEqual(0.95);
+    expect(kRedline.thrust).toBeGreaterThanOrEqual(0.95);
+    expect(kRedline.gForce).toBeGreaterThanOrEqual(2.0);
+    expect(kRedline.shiftLights).toBe(5);
+    expect(kOverdrive.phase).toBe("overdrive");
+    expect(kOverdrive.shakeOffsetX).toBe(0);
+
+    // 30fps launch cadence during active max launch, returning to 60ms steady shimmer after launch finishes
+    expect(getEffortAnimationNextDelayMs(standalone.effortSnapshot, "power", 2660)).toBe(EFFORT_LAUNCH_FRAME_MS);
+    expect(getEffortAnimationNextDelayMs(standalone.effortSnapshot, "power", 2000 + EFFORT_MAX_LAUNCH_MS)).toBe(EFFORT_SHIMMER_FRAME_MS);
+    // Subtle mode keeps 60ms cadence and zero horizontal micro-shake across the entire launch
+    const subtleShakes = Array.from({ length: 12 }, (_, i) =>
+      evaluateEffortKinematics(standalone.effortSnapshot, "subtle", 2300 + i * 50).shakeOffsetX,
+    );
+    expect(subtleShakes.every((x) => x === 0)).toBe(true);
+    // Power mode actually produces bounded ±1 horizontal micro-shake during peak launch
+    const powerShakes = Array.from({ length: 12 }, (_, i) =>
+      evaluateEffortKinematics(standalone.effortSnapshot, "power", 2340 + i * EFFORT_LAUNCH_FRAME_MS).shakeOffsetX,
+    );
+    expect(powerShakes.some((x) => x === 1)).toBe(true);
+    expect(powerShakes.some((x) => x === -1)).toBe(true);
+    expect(powerShakes.every((x) => x >= -1 && x <= 1)).toBe(true);
+
+    // 2) Tapping → or clicking max while already on max triggers a ~480ms redline rev-blip
+    expect(standalone.step(1, 5000)).toBe(true);
+    expect(standalone.selectedEffort).toBe("max");
+    expect(standalone.effortSnapshot.pulseKind).toBe("blip");
+    expect(standalone.selectLevel("max", 5050)).toBe(true);
+    expect(standalone.effortSnapshot.pulseKind).toBe("blip");
+    expect(standalone.effortSnapshot.pulseStartedAtMs).toBe(5050);
+    expect(getEffortAnimationNextDelayMs(standalone.effortSnapshot, "power", 5100)).toBe(EFFORT_LAUNCH_FRAME_MS);
+    expect(getEffortAnimationNextDelayMs(standalone.effortSnapshot, "power", 5050 + EFFORT_MAX_BLIP_MS)).toBe(EFFORT_SHIMMER_FRAME_MS);
+
+    // Rigid micro-shake keeps slider right-side telemetry invariant (no flicker) across shakeX ∈ {-1, 0, +1} at tight width 58
+    const rigState = new EffortPickerState({ title: "Effort", available: fullAvailable, currentEffort: "xhigh" });
+    rigState.step(1, 2000);
+    const rigTimes = Array.from({ length: 10 }, (_, i) => 2620 + i * EFFORT_LAUNCH_FRAME_MS);
+    const rigSamples = rigTimes.map((t) => ({
+      kin: evaluateEffortKinematics(rigState.effortSnapshot, "power", t),
+      plain: stripAnsi(renderEffortSliderLine({ effort: rigState.effortSnapshot, width: 58, row: 2, theme: DARK_TC_THEME, effectsMode: "power", nowMs: t }).line),
+    }));
+    expect(rigSamples.every((s) => s.kin.phase === "redline_flash" || s.kin.phase === "afterburner")).toBe(true);
+    const redlineSamples = rigSamples.filter((s) => s.kin.phase === "redline_flash");
+    expect(redlineSamples.some((s) => s.kin.shakeOffsetX === 1)).toBe(true);
+    expect(redlineSamples.some((s) => s.kin.shakeOffsetX === -1)).toBe(true);
+    expect(new Set(redlineSamples.map((s) => s.plain.includes("RPM"))).size).toBe(1);
+
+    // 3) Standalone /effort keeps fixed height across off..max (no layout jump), omits 2-row stage on off / narrow / short rows
+    const launchLines = renderEffortPickerPanel(standalone, 80, DARK_TC_THEME, { effectsMode: "power", nowMs: 5180 });
+    expect(launchLines.length).toBe(calmHeight);
+    expect(launchLines.join("\n")).toContain("\x1b[48;2;"); // truecolor radiant bg glow during peak flash
+    const lightLaunch = renderEffortPickerPanel(standalone, 80, LIGHT_TC_THEME, { effectsMode: "power", nowMs: 5180 });
+    expect(lightLaunch.join("\n")).toContain("\x1b[48;2;");
+    expect(lightLaunch.join("\n")).not.toBe(launchLines.join("\n"));
+    const ansiLaunch = renderEffortPickerPanel(standalone, 80, ANSI_THEME, { effectsMode: "power", nowMs: 5180 });
+    expect(ansiLaunch.join("\n")).not.toContain("\x1b[38;2;");
+    expect(ansiLaunch.join("\n")).not.toContain("\x1b[48;2;");
+    expect(renderEffortTelemetryStage({ effort: standalone.effortSnapshot, width: 47, theme: DARK_TC_THEME, effectsMode: "power", nowMs: 5180 })).toEqual([]);
+    expect(renderEffortTelemetryStage({ effort: standalone.effortSnapshot, width: 80, theme: DARK_TC_THEME, effectsMode: "off", nowMs: 5180 })).toEqual([]);
+    expect(renderEffortTelemetryStage({ effort: standalone.effortSnapshot, width: 80, theme: DARK_TC_THEME, effectsMode: "power", nowMs: 5180, terminalRows: 10 })).toEqual([]);
+
+    // 4) /model picker keeps zero extra rows on max launch while illuminating top/bottom chrome & slider, and clears pulse on row switch
+    const modelState = new GroupedModelPickerState({
+      title: "Select Model",
+      models: SAMPLE_MODELS,
+      currentModelRef: "anthropic/claude-sonnet-4",
+      effort: { initialEffort: "xhigh", resolveEfforts: () => fullAvailable },
+    });
+    const calmModelLines = renderGroupedModelPicker(modelState, 80, DARK_TC_THEME, { effectsMode: "power", nowMs: 1000 });
+    expect(modelState.stepEffort(1, 2000)).toBe(true);
+    expect(modelState.snapshot.effort?.pulseKind).toBe("launch");
+    const peakModelLines = renderGroupedModelPicker(modelState, 80, DARK_TC_THEME, { effectsMode: "power", nowMs: 2660 });
+    expect(peakModelLines.length).toBe(calmModelLines.length);
+    expect(peakModelLines[0]).toContain("\x1b[48;2;"); // illuminated top divider
+    expect(peakModelLines.at(-1)).toContain("\x1b[48;2;"); // illuminated bottom rule
+    expect(stripAnsi(peakModelLines.join("\n"))).toContain("REDLINE");
+    // Tapping → or clicking max again rev-blips; moving ↓ to another model clears stale pulse
+    expect(modelState.stepEffort(1, 4000)).toBe(true);
+    expect(modelState.snapshot.effort?.pulseKind).toBe("blip");
+    expect(modelState.setEffort("max", 4100)).toBe(true);
+    expect(modelState.snapshot.effort?.pulseKind).toBe("blip");
+    expect(modelState.snapshot.effort?.pulseStartedAtMs).toBe(4100);
+    modelState.handleInput("\x1b[B");
+    expect(modelState.snapshot.effort?.pulseStartedAtMs).toBeUndefined();
+
+    // 5) Zero-wrap virtual terminal rendering during peak shake across 40/48/60/80/100/120/160 cols
+    const shakeModelState = new GroupedModelPickerState({
+      title: "Select Model",
+      models: SAMPLE_MODELS,
+      currentModelRef: "anthropic/claude-sonnet-4",
+      effort: { initialEffort: "xhigh", resolveEfforts: () => fullAvailable },
+    });
+    shakeModelState.stepEffort(1, 2000);
+    const shakeEffortState = new EffortPickerState({
+      title: "Main Session Effort (anthropic/claude-opus-4-7)",
+      available: fullAvailable,
+      currentEffort: "xhigh",
+    });
+    shakeEffortState.step(1, 2000);
+    for (const cols of [40, 48, 60, 80, 100, 120, 160]) {
+      for (const sampleMs of [2340, 2520, 2660]) {
+        const mLines = renderGroupedModelPicker(shakeModelState, cols, DARK_TC_THEME, { effectsMode: "power", nowMs: sampleMs });
+        expect(mLines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+        const vtM = await renderInVirtualTerminal(mLines, { cols, rows: mLines.length + 2 });
+        expect(vtM.wrappedRows).toEqual([]);
+
+        const eLines = renderEffortPickerPanel(shakeEffortState, cols, DARK_TC_THEME, { effectsMode: "power", nowMs: sampleMs });
+        expect(eLines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+        const vtE = await renderInVirtualTerminal(eLines, { cols, rows: eLines.length + 2 });
+        expect(vtE.wrappedRows).toEqual([]);
+      }
+    }
+
+    // Illuminated chrome helper fallback returns static rules when effectsMode === "off"
+    const mutedDiv = renderEffortPanelDivider({ title: "Effort", width: 60, theme: ANSI_THEME, effort: shakeEffortState.effortSnapshot, effectsMode: "off", nowMs: 2660 });
+    const mutedBot = renderEffortPanelBottomRule({ width: 60, theme: ANSI_THEME, effort: shakeEffortState.effortSnapshot, effectsMode: "off", nowMs: 2660 });
+    expect(stripAnsi(mutedDiv)).not.toContain("✦");
+    expect(stripAnsi(mutedBot)).not.toContain("✦");
+  });
+
+  it("reschedules EffortAnimationScheduler to 30fps on max launch and aligns slider click hitboxes during micro-shake", async () => {
+    vi.useFakeTimers();
+    try {
+      let fakeNow = 0;
+      const now = () => fakeNow;
+      let renders = 0;
+      let chosen: unknown = null;
+      const ctx = {
+        mode: "tui",
+        hasUI: true,
+        ui: {
+          custom: async <T,>(factory: (tui: { requestRender(): void; terminal?: { rows?: number } }, theme: FooterThemeAdapter, kb: unknown, done: (v: T) => void) => {
+            render(width: number): string[];
+            handleInput(data: string): void;
+            handleMouse(event: unknown): unknown;
+          }) =>
+            await new Promise<T>((resolve) => {
+              const comp = factory({ requestRender: () => { renders += 1; }, terminal: { rows: 24 } }, ANSI_THEME, {}, resolve);
+              // Start on xhigh -> 60ms steady timer queued
+              comp.render(80);
+              expect(vi.getTimerCount()).toBe(1);
+              // Upshift to max -> reschedules immediately to 33ms (EFFORT_LAUNCH_FRAME_MS)
+              comp.handleInput("\x1b[C");
+              const before = renders;
+              fakeNow += EFFORT_LAUNCH_FRAME_MS;
+              vi.advanceTimersByTime(EFFORT_LAUNCH_FRAME_MS);
+              expect(renders).toBeGreaterThan(before);
+
+              // Jump to peak shake frame (660ms), render to refresh hitboxes, and verify ‹ click steps down cleanly
+              fakeNow = 660;
+              const peakPlain = comp.render(80).map(stripAnsi);
+              const sliderRow = peakPlain.findIndex((l) => l.trimStart().startsWith("Effort"));
+              const prevCol = peakPlain[sliderRow]!.indexOf("‹");
+              expect(prevCol).toBeGreaterThan(0);
+              expect(comp.handleMouse({ type: "click", button: "left", x: prevCol, y: sliderRow })).toEqual({ handled: true });
+              expect(stripAnsi(comp.render(80)[sliderRow] ?? "")).toContain("◉ xhigh");
+              comp.handleInput("\r");
+            }),
+        },
+      } as unknown as ExtensionContext;
+
+      chosen = await openEffortPicker({
+        ctx,
+        title: "Main Session Effort",
+        available: ["low", "medium", "high", "xhigh", "max"],
+        currentEffort: "xhigh",
+        effectsMode: "power",
+        now,
+      });
+      expect(chosen).toEqual({ kind: "select", effort: "xhigh" });
+      expect(vi.getTimerCount()).toBe(0);
+
+      // 2) Vertical resize cache invalidation on TeaEffortPickerComponent (terminal.rows 24 -> 10 hides 2-row stage and shifts strip hitboxes)
+      const terminal = { rows: 24 };
+      let tallRows = 0;
+      let shortRows = 0;
+      const resizedPick = await openEffortPicker({
+        ctx: {
+          mode: "tui",
+          hasUI: true,
+          ui: {
+            custom: async <T,>(factory: (tui: { requestRender(): void; terminal?: { rows?: number } }, theme: FooterThemeAdapter, kb: unknown, done: (v: T) => void) => {
+              render(width: number): string[];
+              handleInput(data: string): void;
+              handleMouse(event: unknown): unknown;
+            }) =>
+              await new Promise<T>((resolve) => {
+                const comp = factory({ requestRender: () => {}, terminal }, ANSI_THEME, {}, resolve);
+                tallRows = comp.render(80).length;
+                terminal.rows = 10;
+                const shortPlain = comp.render(80).map(stripAnsi);
+                shortRows = shortPlain.length;
+                const stripRow = shortPlain.findIndex((l) => l.includes("low · "));
+                const lowCol = shortPlain[stripRow]!.indexOf("low");
+                expect(comp.handleMouse({ type: "click", button: "left", x: lowCol, y: stripRow })).toEqual({ handled: true });
+                comp.handleInput("\r");
+              }),
+          },
+        } as unknown as ExtensionContext,
+        title: "Main Session Effort",
+        available: ["low", "medium", "high", "xhigh", "max"],
+        currentEffort: "high",
+        effectsMode: "power",
+        now,
+      });
+      expect(tallRows - shortRows).toBe(2);
+      expect(resizedPick).toEqual({ kind: "select", effort: "low" });
+      expect(vi.getTimerCount()).toBe(0);
+
+      // 3) Grouped model picker slider click alignment during peak max micro-shake
+      fakeNow = 0;
+      const shakenModelPick = await openGroupedModelPicker({
+        ctx: {
+          mode: "tui",
+          hasUI: true,
+          ui: {
+            custom: async <T,>(factory: (tui: { requestRender(): void; terminal?: { rows?: number } }, theme: FooterThemeAdapter, kb: unknown, done: (v: T) => void) => {
+              render(width: number): string[];
+              handleInput(data: string): void;
+              handleMouse(event: unknown): unknown;
+            }) =>
+              await new Promise<T>((resolve) => {
+                const comp = factory({ requestRender: () => {}, terminal: { rows: 24 } }, ANSI_THEME, {}, resolve);
+                comp.render(80);
+                comp.handleInput("\x1b[C"); // xhigh -> max launch at t=0
+                fakeNow = 660;
+                const peak = comp.render(80).map(stripAnsi);
+                const effortRow = peak.findIndex((l) => l.trimStart().startsWith("Effort"));
+                const prevCol = peak[effortRow]!.indexOf("‹");
+                expect(comp.handleMouse({ type: "click", button: "left", x: prevCol, y: effortRow })).toEqual({ handled: true });
+                comp.handleInput("\r");
+              }),
+          },
+        } as unknown as ExtensionContext,
+        title: "Select Model",
+        models: SAMPLE_MODELS,
+        currentModelRef: "anthropic/claude-sonnet-4",
+        effectsMode: "power",
+        now,
+        effort: {
+          initialEffort: "xhigh",
+          resolveEfforts: () => ["low", "medium", "high", "xhigh", "max"],
+        },
+      });
+      expect(shakenModelPick).toMatchObject({ kind: "select", effort: "xhigh", effortHandled: true });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

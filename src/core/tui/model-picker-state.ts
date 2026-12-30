@@ -1,7 +1,22 @@
 import { matchesKey } from "@earendil-works/pi-tui";
-import { type ModelGroupConfig, type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../config-schema.js";
+import { type ModelGroupConfig, type SubagentEffort } from "../config-schema.js";
 import { type GroupableModelItem, groupModels } from "../config/model-groups.js";
 import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
+import {
+  type EffortPulseKind,
+  type ModelPickerEffortSnapshot,
+  clampEffortToAvailable,
+  classifyEffortPulse,
+  normalizeEffortList,
+} from "./effort/picker-state.js";
+
+export {
+  type EffortPulseKind,
+  type ModelPickerEffortSnapshot,
+  clampEffortToAvailable,
+  classifyEffortPulse,
+  normalizeEffortList,
+};
 
 export interface PickerModelItem extends GroupableModelItem {
   readonly ref: string;
@@ -13,17 +28,6 @@ export interface ModelPickerEffortConfig {
   readonly optional?: boolean;
   readonly resolveEfforts: (item: PickerModelItem) => readonly SubagentEffort[];
   readonly fixedReason?: (item: PickerModelItem) => string | undefined;
-}
-
-export interface ModelPickerEffortSnapshot {
-  readonly available: readonly SubagentEffort[];
-  readonly selected?: SubagentEffort;
-  readonly adjustable: boolean;
-  readonly optional: boolean;
-  readonly untouched: boolean;
-  readonly fixedLabel?: string;
-  readonly pulseStartedAtMs?: number;
-  readonly pulseDirection?: -1 | 1;
 }
 
 export interface ModelPickerTab {
@@ -61,39 +65,6 @@ export interface ModelPickerSnapshot {
   readonly statusMessage?: string;
   readonly canRefresh?: boolean;
   readonly effort?: ModelPickerEffortSnapshot;
-}
-
-const EFFORT_RANK: Readonly<Record<SubagentEffort, number>> = {
-  off: 0,
-  minimal: 1,
-  low: 2,
-  medium: 3,
-  high: 4,
-  xhigh: 5,
-  max: 6,
-};
-
-export function normalizeEffortList(levels: readonly SubagentEffort[]): SubagentEffort[] {
-  const seen = new Set<SubagentEffort>();
-  for (const level of levels) {
-    if ((VALID_SUBAGENT_EFFORTS as readonly string[]).includes(level)) seen.add(level);
-  }
-  return [...seen].sort((a, b) => EFFORT_RANK[a] - EFFORT_RANK[b]);
-}
-
-export function clampEffortToAvailable(
-  desired: SubagentEffort | undefined,
-  available: readonly SubagentEffort[],
-): SubagentEffort | undefined {
-  if (available.length === 0) return undefined;
-  if (desired && available.includes(desired)) return desired;
-  if (!desired) return available.includes("medium") ? "medium" : available[0];
-  const targetRank = EFFORT_RANK[desired];
-  let bestLower: SubagentEffort | undefined;
-  for (const level of available) {
-    if (EFFORT_RANK[level] <= targetRank) bestLower = level;
-  }
-  return bestLower ?? available[0];
 }
 
 function isSelectableRow(row: ModelPickerRow | undefined): boolean {
@@ -184,6 +155,8 @@ export class GroupedModelPickerState {
   private effortTouched = false;
   private pulseStartedAtMs?: number;
   private pulseDirection?: -1 | 1;
+  private pulseFrom?: SubagentEffort;
+  private pulseKind?: EffortPulseKind;
   private statusMessage?: string;
   private query: string;
   private rows: ModelPickerRow[] = [];
@@ -240,7 +213,15 @@ export class GroupedModelPickerState {
     return this.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   }
 
+  private clearEffortPulse(): void {
+    this.pulseStartedAtMs = undefined;
+    this.pulseDirection = undefined;
+    this.pulseFrom = undefined;
+    this.pulseKind = undefined;
+  }
+
   private rebuildView(preferRef?: string, preferGroupName?: string, preferClear = false): void {
+    const prevRef = this.selectedModelRef();
     const tokens = this.queryTokens();
     const filteredGroups: IndexedModelGroup[] = [];
     let matching = 0;
@@ -257,6 +238,7 @@ export class GroupedModelPickerState {
     this.matchingModels = matching;
     this.activeGroupIndex = resolvePreferredGroupIndex(filteredGroups, preferRef, preferGroupName);
     this.rebuildActiveRows(tokens, preferRef, preferClear);
+    if (this.selectedModelRef() !== prevRef) this.clearEffortPulse();
   }
 
   private rebuildActiveRows(tokens: readonly string[], preferRef?: string, preferClear = false): void {
@@ -292,6 +274,7 @@ export class GroupedModelPickerState {
   selectGroup(index: number): boolean {
     if (index < 0 || index >= this.visibleGroups.length || index === this.activeGroupIndex) return false;
     this.activeGroupIndex = index;
+    this.clearEffortPulse();
     this.rebuildActiveRows(this.queryTokens(), this.currentModelRef, false);
     return true;
   }
@@ -310,6 +293,7 @@ export class GroupedModelPickerState {
     for (let step = 0; step < total; step += 1) {
       idx = (idx + delta + total) % total;
       if (isSelectableRow(this.rows[idx])) {
+        if (idx !== this.selectedRowIndex) this.clearEffortPulse();
         this.selectedRowIndex = idx;
         return;
       }
@@ -333,6 +317,7 @@ export class GroupedModelPickerState {
       idx = next;
       remaining -= 1;
     }
+    if (idx !== this.selectedRowIndex) this.clearEffortPulse();
     this.selectedRowIndex = idx;
   }
 
@@ -362,7 +347,16 @@ export class GroupedModelPickerState {
       untouched,
       ...(this.pulseStartedAtMs !== undefined ? { pulseStartedAtMs: this.pulseStartedAtMs } : {}),
       ...(this.pulseDirection !== undefined ? { pulseDirection: this.pulseDirection } : {}),
+      ...(this.pulseFrom !== undefined ? { pulseFrom: this.pulseFrom } : {}),
+      ...(this.pulseKind !== undefined ? { pulseKind: this.pulseKind } : {}),
     };
+  }
+
+  private recordEffortPulse(nowMs: number, dir: -1 | 1, from: SubagentEffort | undefined, kind: EffortPulseKind): void {
+    this.pulseStartedAtMs = nowMs;
+    this.pulseDirection = dir;
+    this.pulseFrom = from;
+    this.pulseKind = kind;
   }
 
   stepEffort(delta: -1 | 1, nowMs = Date.now()): boolean {
@@ -371,24 +365,34 @@ export class GroupedModelPickerState {
     const idx = eff.available.indexOf(eff.selected);
     const nextIdx = Math.max(0, Math.min(eff.available.length - 1, idx + delta));
     const nextLevel = eff.available[nextIdx]!;
-    if (nextIdx === idx && !eff.untouched) return false;
+    if (nextIdx === idx && !eff.untouched) {
+      if (delta === 1 && eff.selected === "max") {
+        this.recordEffortPulse(nowMs, 1, "max", "blip");
+        return true;
+      }
+      return false;
+    }
     this.desiredEffort = nextLevel;
     this.effortTouched = true;
-    this.pulseStartedAtMs = nowMs;
-    this.pulseDirection = delta;
+    this.recordEffortPulse(nowMs, delta, eff.selected, classifyEffortPulse(eff.selected, nextLevel, delta));
     return true;
   }
 
   setEffort(level: SubagentEffort, nowMs = Date.now()): boolean {
     const eff = this.resolveCurrentEffort();
     if (!eff || !eff.adjustable || !eff.available.includes(level)) return false;
-    if (eff.selected === level && !eff.untouched) return false;
+    if (eff.selected === level && !eff.untouched) {
+      if (level === "max") {
+        this.recordEffortPulse(nowMs, 1, "max", "blip");
+        return true;
+      }
+      return false;
+    }
     const prevIdx = eff.selected ? eff.available.indexOf(eff.selected) : 0;
-    const nextIdx = eff.available.indexOf(level);
+    const dir: -1 | 1 = eff.available.indexOf(level) >= prevIdx ? 1 : -1;
     this.desiredEffort = level;
     this.effortTouched = true;
-    this.pulseStartedAtMs = nowMs;
-    this.pulseDirection = nextIdx >= prevIdx ? 1 : -1;
+    this.recordEffortPulse(nowMs, dir, eff.selected, classifyEffortPulse(eff.selected, level, dir));
     return true;
   }
 
@@ -429,11 +433,15 @@ export class GroupedModelPickerState {
     if (this.rows.length === 0) return;
     if (!toEnd) {
       const first = this.rows.findIndex(isSelectableRow);
-      if (first >= 0) this.selectedRowIndex = first;
+      if (first >= 0) {
+        if (first !== this.selectedRowIndex) this.clearEffortPulse();
+        this.selectedRowIndex = first;
+      }
       return;
     }
     for (let i = this.rows.length - 1; i >= 0; i -= 1) {
       if (isSelectableRow(this.rows[i])) {
+        if (i !== this.selectedRowIndex) this.clearEffortPulse();
         this.selectedRowIndex = i;
         return;
       }
@@ -443,6 +451,7 @@ export class GroupedModelPickerState {
   hoverRow(rowIndex: number): boolean {
     const row = this.rows[rowIndex];
     if (!isSelectableRow(row) || this.selectedRowIndex === rowIndex) return false;
+    this.clearEffortPulse();
     this.selectedRowIndex = rowIndex;
     return true;
   }
@@ -468,6 +477,7 @@ export class GroupedModelPickerState {
       idx = next;
       remaining -= 1;
     }
+    if (idx !== this.selectedRowIndex) this.clearEffortPulse();
     this.selectedRowIndex = idx;
   }
 

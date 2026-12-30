@@ -1,5 +1,4 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey } from "@earendil-works/pi-tui";
 import { type EffectsDisplayMode, type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { DEFAULT_EFFECTS_MODE, isTerminalColorDisabled, resolveEffectiveEffectsState } from "../../core/config/display-config.js";
@@ -14,21 +13,25 @@ import {
   isLeftClick,
   isPointerHoverOrPress,
   renderFittedActionHints,
-  renderPanelBottomRule,
-  renderPanelDivider,
+  resolvePositiveTerminalRows,
 } from "../../core/tui/action-hint.js";
+import {
+  type EffortPickerAction,
+  EffortPickerState,
+  type ModelPickerEffortSnapshot,
+} from "../../core/tui/effort/picker-state.js";
 import {
   type EffortSliderHit,
   getEffortAnimationNextDelayMs,
+  renderEffortPanelBottomRule,
+  renderEffortPanelDivider,
   renderEffortSliderLine,
+  renderEffortTelemetryStage,
 } from "../../core/tui/model-picker-render.js";
-import {
-  type ModelPickerEffortSnapshot,
-  clampEffortToAvailable,
-  normalizeEffortList,
-} from "../../core/tui/model-picker-state.js";
 import { type FooterThemeAdapter, measureVisibleWidth, truncateAnsiToWidth } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
+
+export { type EffortPickerAction, EffortPickerState };
 
 const COMPACT_EFFORT_LABELS: Readonly<Record<SubagentEffort, string>> = {
   off: "off",
@@ -65,6 +68,7 @@ export function resolvePickerEffectsMode(
  */
 export class EffortAnimationScheduler {
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private scheduledDelayMs: number | null = null;
   private disposed = false;
 
   constructor(
@@ -81,9 +85,17 @@ export class EffortAnimationScheduler {
       this.stop();
       return;
     }
-    if (this.timer !== null) return;
+    if (this.timer !== null) {
+      if (this.scheduledDelayMs !== null && delay < this.scheduledDelayMs) {
+        this.stop();
+      } else {
+        return;
+      }
+    }
+    this.scheduledDelayMs = delay;
     const handle = setTimeout(() => {
       this.timer = null;
+      this.scheduledDelayMs = null;
       if (this.disposed) return;
       this.onTick();
       this.sync();
@@ -97,6 +109,7 @@ export class EffortAnimationScheduler {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.scheduledDelayMs = null;
   }
 
   dispose(): void {
@@ -105,110 +118,10 @@ export class EffortAnimationScheduler {
   }
 }
 
-export type EffortPickerAction =
-  | { readonly kind: "select"; readonly effort: SubagentEffort }
-  | { readonly kind: "clear" }
-  | { readonly kind: "cancel" };
-
-export class EffortPickerState {
-  readonly title: string;
-  readonly available: readonly SubagentEffort[];
-  readonly currentEffort?: SubagentEffort;
-  readonly allowClear: boolean;
-  readonly clearLabel: string;
-  private selected: SubagentEffort;
-  private pulseStartedAtMs?: number;
-  private pulseDirection?: -1 | 1;
-
-  constructor(params: {
-    readonly title: string;
-    readonly available: readonly SubagentEffort[];
-    readonly currentEffort?: SubagentEffort;
-    readonly allowClear?: boolean;
-    readonly clearLabel?: string;
-  }) {
-    this.title = params.title;
-    const normalized = normalizeEffortList(params.available);
-    this.available = normalized.length > 0 ? normalized : [...VALID_SUBAGENT_EFFORTS];
-    this.currentEffort = params.currentEffort;
-    this.allowClear = Boolean(params.allowClear);
-    this.clearLabel = params.clearLabel ?? "(clear override — inherit default)";
-    this.selected = clampEffortToAvailable(params.currentEffort, this.available) ?? this.available[0]!;
-  }
-
-  get selectedEffort(): SubagentEffort {
-    return this.selected;
-  }
-
-  get effortSnapshot(): ModelPickerEffortSnapshot {
-    const adjustable = this.available.length > 1;
-    return {
-      available: this.available,
-      selected: this.selected,
-      adjustable,
-      optional: false,
-      untouched: false,
-      ...(!adjustable ? { fixedLabel: `${this.selected} (fixed)` } : {}),
-      ...(this.pulseStartedAtMs !== undefined ? { pulseStartedAtMs: this.pulseStartedAtMs } : {}),
-      ...(this.pulseDirection !== undefined ? { pulseDirection: this.pulseDirection } : {}),
-    };
-  }
-
-  step(delta: -1 | 1, nowMs = Date.now()): boolean {
-    const idx = this.available.indexOf(this.selected);
-    const nextIdx = Math.max(0, Math.min(this.available.length - 1, idx + delta));
-    if (nextIdx === idx) return false;
-    this.selected = this.available[nextIdx]!;
-    this.pulseStartedAtMs = nowMs;
-    this.pulseDirection = delta;
-    return true;
-  }
-
-  selectLevel(level: SubagentEffort, nowMs = Date.now()): boolean {
-    const nextIdx = this.available.indexOf(level);
-    if (nextIdx < 0 || level === this.selected) return false;
-    const prevIdx = this.available.indexOf(this.selected);
-    this.selected = level;
-    this.pulseStartedAtMs = nowMs;
-    this.pulseDirection = nextIdx >= prevIdx ? 1 : -1;
-    return true;
-  }
-
-  private handleNavigationKey(data: string, nowMs: number): void {
-    if (matchesKey(data, "left") || matchesKey(data, "up") || data === "h" || data === "k") {
-      this.step(-1, nowMs);
-      return;
-    }
-    if (matchesKey(data, "right") || matchesKey(data, "down") || data === "l" || data === "j") {
-      this.step(1, nowMs);
-      return;
-    }
-    if (matchesKey(data, "home") || data === "g") {
-      this.selectLevel(this.available[0]!, nowMs);
-      return;
-    }
-    if (matchesKey(data, "end") || data === "G") {
-      this.selectLevel(this.available[this.available.length - 1]!, nowMs);
-      return;
-    }
-    if (/^[1-9]$/.test(data)) {
-      const target = this.available[Number(data) - 1];
-      if (target) this.selectLevel(target, nowMs);
-    }
-  }
-
-  handleInput(data: string, nowMs = Date.now()): EffortPickerAction | null {
-    if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c") || data === "q") return { kind: "cancel" };
-    if (matchesKey(data, "enter")) return { kind: "select", effort: this.selected };
-    if (this.allowClear && (data === "c" || data === "C")) return { kind: "clear" };
-    this.handleNavigationKey(data, nowMs);
-    return null;
-  }
-}
-
 interface EffortPanelRenderOptions {
   readonly effectsMode?: EffectsDisplayMode;
   readonly nowMs?: number;
+  readonly terminalRows?: number;
   readonly hoveredHit?: EffortSliderHit;
   readonly onHits?: (hits: readonly MouseHitBox<EffortSliderHit>[]) => void;
 }
@@ -262,18 +175,37 @@ export function renderEffortPickerPanel(
 ): string[] {
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth === 0) return [];
-  const lines: string[] = [renderPanelDivider(sanitizeTerminalInlineText(state.title), safeWidth, theme), ""];
+  const effort = state.effortSnapshot;
+  const topDivider = renderEffortPanelDivider({
+    title: sanitizeTerminalInlineText(state.title),
+    width: safeWidth,
+    theme,
+    effort,
+    effectsMode: options?.effectsMode,
+    nowMs: options?.nowMs,
+  });
+  const lines: string[] = [topDivider, ""];
+  const telemetryLines = renderEffortTelemetryStage({
+    effort,
+    width: safeWidth,
+    theme,
+    effectsMode: options?.effectsMode,
+    nowMs: options?.nowMs,
+    terminalRows: options?.terminalRows,
+  });
   const slider = renderEffortSliderLine({
-    effort: state.effortSnapshot,
+    effort,
     width: safeWidth,
     row: lines.length,
     theme,
     effectsMode: options?.effectsMode,
     nowMs: options?.nowMs,
     hoveredHit: options?.hoveredHit,
+    hasTelemetryStage: telemetryLines.length > 0,
   });
   lines.push(slider.line);
   const hits: MouseHitBox<EffortSliderHit>[] = [...slider.hits];
+  if (telemetryLines.length > 0) lines.push(...telemetryLines);
   const strip = renderEffortScaleStrip({
     state,
     width: safeWidth,
@@ -295,12 +227,20 @@ export function renderEffortPickerPanel(
     { key: "Enter", label: "apply", priority: "primary" },
     { key: "Esc", label: "cancel", priority: "primary" },
   ];
-  lines.push("", renderFittedActionHints(hintItems, safeWidth, theme), renderPanelBottomRule(safeWidth, theme));
+  const bottomRule = renderEffortPanelBottomRule({
+    width: safeWidth,
+    theme,
+    effort,
+    effectsMode: options?.effectsMode,
+    nowMs: options?.nowMs,
+  });
+  lines.push("", renderFittedActionHints(hintItems, safeWidth, theme), bottomRule);
   return lines;
 }
 
 interface EffortPickerTuiLike {
   requestRender(): void;
+  readonly terminal?: { readonly rows?: number };
 }
 
 interface EffortPickerUiLike {
@@ -334,6 +274,7 @@ class TeaEffortPickerComponent {
   private readonly animation: EffortAnimationScheduler;
   private closed = false;
   private cachedWidth = -1;
+  private cachedRows: number | undefined = undefined;
   private cachedLines: string[] | null = null;
   private lastHits: readonly MouseHitBox<EffortSliderHit>[] = [];
   private hoveredHit: EffortSliderHit | undefined = undefined;
@@ -425,11 +366,14 @@ class TeaEffortPickerComponent {
 
   render(width: number): string[] {
     const safeWidth = Math.max(1, Math.floor(width));
-    if (this.cachedLines && this.cachedWidth === safeWidth) return this.cachedLines;
+    const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows, process.stdout.rows);
+    if (this.cachedLines && this.cachedWidth === safeWidth && this.cachedRows === terminalRows) return this.cachedLines;
     this.cachedWidth = safeWidth;
+    this.cachedRows = terminalRows;
     this.cachedLines = renderEffortPickerPanel(this.state, safeWidth, this.theme, {
       effectsMode: this.effectsMode,
       nowMs: this.now(),
+      terminalRows,
       hoveredHit: this.hoveredHit,
       onHits: (hits) => { this.lastHits = hits; },
     });
