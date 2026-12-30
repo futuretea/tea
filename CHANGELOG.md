@@ -2,11 +2,15 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
-## [Unreleased]
+## [0.25.0] - 2026-12-30
 
 - Add unified `team` role models (`leader`, `worker`, `advisor`, `reviewer`, `planReviewer`, `securityReviewer`, `fast`, `planHandoff`), built-in team subagents, `team.fast` inheritance (`promptSuggestion`/`voice`/advisor summary), and a 3-tab `/team` panel (`Team`/`Routes`/`Advanced`) with a visual Smart Route builder.
 - Upgrade `routing.routes` to support pure HA failover (optional `economy`), warm-context/workflow `primary` stickiness, review/advisor `noEconomy`, and native subagent `tea/<id>` execution; enable auto-gated `advisor.enabled: true` and `/plan approve` Leader↔Worker compact handoff (`--compact`/`--keep`).
 - **Breaking (0.x)**: Removed `advisor.{model,effort,summaryModel}` and `subagents.{defaultModel,defaultEffort,defaultThinkingLevel}` (now blocking `tea doctor` errors) — migrate to `team.advisor`, `team.fast`, and `team.worker`/`team.reviewer`.
+- Add built-in `/tr` inline streaming translation extension with configurable language pair, style, glossary, and shortcuts.
+- Unify MCP lifecycle management (`enable`/`disable`/`reconnect`/`uninstall`), guided `/mcp` Catalog sign-in, explicit bridge/auth error reporting, and event-driven external state reconciliation without restart or `/reload`.
+- Redesign the TUI footer and observability suite with a clickable usage/cache footer, dual-tab `/context` panel (Context Breakdown + Usage & Cache), 3-row `/footer detailed` Telemetry Deck with preset OKLCH effects, racing redline `/effort` kinetics, `/pulse` ECG activity scene, and `/agents` light-flow rail.
+- Upgrade bundled `@futuretea/tea-mcp` to `0.6.2` and `@futuretea/tea-guard` (with synced `agent-hooks.md` and `entropy-remediation.md` skill references) to `0.13.0`.
 
 ## [0.24.0] - 2026-12-29
 
