@@ -15,6 +15,7 @@ import {
   TUI_OPEN_CONTEXT_PANEL_EVENT,
 } from "../../../core/config/display-config.js";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
+import { adjustContextUsageForShake } from "../../../core/guard/shake/context-usage.js";
 import { applyShakeDeltasToMessages, readActiveShakeDeltas } from "../../../core/guard/shake/project.js";
 import {
   type ContextViewerShakeSnapshot,
@@ -107,17 +108,20 @@ function findLastAnsweredAssistantIndex(branchEntries: readonly unknown[]): numb
   return -1;
 }
 
-function hasPostAssistantContextMutation(branchEntries: readonly unknown[]): boolean {
+function hasPostAssistantWatermark(branchEntries: readonly unknown[]): boolean {
   const lastAssistantIdx = findLastAnsweredAssistantIndex(branchEntries);
   for (let i = lastAssistantIdx + 1; i < branchEntries.length; i += 1) {
     const entry = branchEntries[i];
-    if (entry && typeof entry === "object" && (entry as { type?: unknown; customType?: unknown }).type === "custom" && (entry as { customType?: unknown }).customType === COMPACTION_CACHE_WATERMARK_ENTRY_TYPE) {
+    if (
+      entry &&
+      typeof entry === "object" &&
+      (entry as { type?: unknown; customType?: unknown }).type === "custom" &&
+      (entry as { customType?: unknown }).customType === COMPACTION_CACHE_WATERMARK_ENTRY_TYPE
+    ) {
       return true;
     }
   }
-  const beforeIds = readActiveShakeDeltas(branchEntries.slice(0, lastAssistantIdx + 1)).map((d) => d.deltaId);
-  const nowIds = readActiveShakeDeltas(branchEntries).map((d) => d.deltaId);
-  return beforeIds.length !== nowIds.length || beforeIds.some((id, idx) => id !== nowIds[idx]);
+  return false;
 }
 
 function readSessionEntries(ctx: ExtensionContext): readonly unknown[] {
@@ -170,9 +174,9 @@ function captureContextSnapshot(
 
   const branchEntries = getSessionBranchEntries(ctx);
   const effectiveUsage =
-    usage && hasPostAssistantContextMutation(branchEntries)
+    usage && hasPostAssistantWatermark(branchEntries)
       ? { tokens: null, contextWindow: usage.contextWindow, percent: null }
-      : usage;
+      : adjustContextUsageForShake(usage, branchEntries);
 
   return buildContextViewerSnapshot({
     modelLabel: resolveModelLabel(ctx),

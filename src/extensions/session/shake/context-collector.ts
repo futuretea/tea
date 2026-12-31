@@ -12,6 +12,7 @@ import {
 } from "../../../core/config/compaction/tool-output-clearing.js";
 import { isVirtualModelLike } from "../../../core/config/routing/config.js";
 import { type RouteBranchEntryLike, readLatestRouteBranchState } from "../../../core/config/routing/engine.js";
+import { adjustContextUsageForShake } from "../../../core/guard/shake/context-usage.js";
 import { applyShakeDeltasToMessages, readActiveShakeDeltas } from "../../../core/guard/shake/project.js";
 import { normalizeTargetPath } from "../../../core/guard/shake/scan.js";
 import type {
@@ -226,11 +227,15 @@ function scanBranchCacheTelemetry(branchEntries: readonly unknown[]): BranchCach
   return { lastTurnAtMs, lastProvider, lastModelId, sawAnyAssistant, sawAnyCacheActivity, sawCompactionAfterLastAssistant };
 }
 
-function isContextNearThreshold(ctx: ExtensionContext, forced?: boolean): boolean {
+function isContextNearThreshold(
+  ctx: ExtensionContext,
+  branchEntries: readonly unknown[],
+  forced?: boolean,
+): boolean {
   if (forced) return true;
   if (typeof ctx.getContextUsage !== "function") return false;
   try {
-    const usage = ctx.getContextUsage();
+    const usage = adjustContextUsageForShake(ctx.getContextUsage(), branchEntries);
     return Boolean(usage && typeof usage.percent === "number" && usage.percent >= 75);
   } catch (err) {
     void err;
@@ -276,6 +281,6 @@ export function collectShakeCacheContext(
     modelChanged,
     justCompacted: t.sawCompactionAfterLastAssistant,
     hasCacheActivity: t.sawAnyAssistant ? (t.sawAnyCacheActivity ? true : undefined) : false,
-    nearThreshold: isContextNearThreshold(ctx, options.nearThreshold),
+    nearThreshold: isContextNearThreshold(ctx, branchEntries, options.nearThreshold),
   };
 }

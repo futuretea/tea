@@ -10,6 +10,7 @@ import {
   normalizeFooterDisplayMode, persistDisplayConfig, resolveEffectiveEffectsState,
 } from "../core/config/display-config.js";
 import { resolveLocalConfigPath, resolveTeaHome } from "../core/config/paths/tea-paths.js";
+import { TEA_SHAKE_CHANGED_EVENT } from "../core/guard/shake/types.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
 import {
   DETAILED_DECK_MIN_ROWS, type FooterHitBox, type FooterHoverTarget, type FooterLayoutMode,
@@ -24,7 +25,7 @@ import { type ResumeHintSessionManagerLike, writeSessionResumeHint } from "../co
 import {
   type CachedFooterContextSnapshot, type CachedFooterUsage, type FooterSessionManagerProbe,
   NO_MODEL_HINTS, buildFooterRenderKey, extractDeltaFromAssistantEvent, extractPhaseFromAssistantEvent,
-  readAssistantOutputTokens, readCachedContextSnapshot, readCachedUsageTotals,
+  readAssistantOutputTokens, readCachedContextSnapshot, readCachedUsageTotals, resolveAdjustedFooterContextUsage,
 } from "../core/tui/footer-usage.js";
 import { findLatestBranchCustomEntryData, isInteractiveTuiMode, readSelectedModel } from "./session/branch-state.js";
 
@@ -78,8 +79,8 @@ interface FooterControllerState {
   requestRender: (() => void) | null;
   throttleTimer: ReturnType<typeof setTimeout> | null;
   effectTimer: ReturnType<typeof setTimeout> | null;
-  unsubRouteState: (() => void) | null;
-  unsubEffectsBus: (() => void) | null;
+  busesSubscribed: boolean;
+  readonly busUnsubs: Array<() => void>;
   cachedUsage: CachedFooterUsage | null;
   cachedContext: CachedFooterContextSnapshot | null;
 }
@@ -163,9 +164,12 @@ function observeFooterEffects(state: FooterControllerState, ctx: ExtensionContex
   if (!isInteractiveTuiMode(ctx) || state.effectsMode === "off") return;
   const sm = ctx.sessionManager as Partial<FooterSessionManagerProbe> | undefined;
   if (typeof sm?.getSessionId === "function" && typeof sm?.getEntries === "function") {
-    state.cachedUsage = readCachedUsageTotals(sm as FooterSessionManagerProbe, state.cachedUsage);
+    const probe = sm as FooterSessionManagerProbe;
+    state.cachedUsage = readCachedUsageTotals(probe, state.cachedUsage);
+    state.cachedContext = readCachedContextSnapshot(readSelectedModel(ctx), probe, state.cachedUsage, state.cachedContext);
   }
-  const contextUsage = typeof ctx.getContextUsage === "function" ? ctx.getContextUsage() : undefined;
+  const rawUsage = typeof ctx.getContextUsage === "function" ? ctx.getContextUsage() : undefined;
+  const contextUsage = resolveAdjustedFooterContextUsage(rawUsage, state.cachedContext);
   syncEffectsFromUsage(state, contextUsage?.percent ?? null);
 }
 
@@ -228,7 +232,8 @@ function buildFooterRenderInput(params: {
   state.cachedUsage = readCachedUsageTotals(sm, state.cachedUsage);
   const model = readSelectedModel(ctx);
   state.cachedContext = readCachedContextSnapshot(model, sm, state.cachedUsage, state.cachedContext);
-  const contextUsage = typeof ctx.getContextUsage === "function" ? ctx.getContextUsage() : undefined;
+  const rawUsage = typeof ctx.getContextUsage === "function" ? ctx.getContextUsage() : undefined;
+  const contextUsage = resolveAdjustedFooterContextUsage(rawUsage, state.cachedContext);
   const tokenRate = state.rateTracker.getSnapshot();
   const liveTelemetry = state.rateTracker.getLiveTelemetry();
   const liveActive = tokenRate.active || liveTelemetry.phase !== "idle";
@@ -431,21 +436,26 @@ function handleEffectsBusPayload(state: FooterControllerState, payload: unknown)
   scheduleFooterRender(state, true);
 }
 
+function handleShakeBusPayload(state: FooterControllerState, payload: unknown): void {
+  if (!payload || typeof payload !== "object") return;
+  const kind = (payload as { kind?: unknown }).kind;
+  if (kind !== "apply" && kind !== "undo") return;
+  state.cachedContext = null;
+  if (!state.activeCtx) return;
+  observeFooterEffects(state, state.activeCtx);
+  scheduleFooterRender(state, true);
+}
+
 function subscribeFooterBuses(pi: ExtensionAPI, state: FooterControllerState): void {
-  if (typeof pi.events?.on !== "function") return;
-  if (!state.unsubRouteState) {
-    const unsub = pi.events.on("tea:route-state-changed", () => {
-      state.cachedContext = null;
-      if (state.activeCtx) scheduleFooterRender(state, true);
-    });
-    state.unsubRouteState = typeof unsub === "function" ? unsub : null;
-  }
-  if (!state.unsubEffectsBus) {
-    const unsub = pi.events.on(TUI_EFFECTS_CHANGED_EVENT, (payload: unknown) => {
-      handleEffectsBusPayload(state, payload);
-    });
-    state.unsubEffectsBus = typeof unsub === "function" ? unsub : null;
-  }
+  if (state.busesSubscribed || typeof pi.events?.on !== "function") return;
+  state.busesSubscribed = true;
+  const register = (event: string, listener: (payload: unknown) => void) => {
+    const unsub = pi.events.on(event, listener);
+    if (typeof unsub === "function") state.busUnsubs.push(unsub);
+  };
+  register("tea:route-state-changed", () => { state.cachedContext = null; if (state.activeCtx) scheduleFooterRender(state, true); });
+  register(TUI_EFFECTS_CHANGED_EVENT, (payload) => handleEffectsBusPayload(state, payload));
+  register(TEA_SHAKE_CHANGED_EVENT, (payload) => handleShakeBusPayload(state, payload));
 }
 
 function resetFooterRuntime(state: FooterControllerState): void {
@@ -490,10 +500,9 @@ function wireFooterLifecycleHooks(pi: ExtensionAPI, state: FooterControllerState
 
   pi.on("session_shutdown", (_event, ctx) => {
     writeSessionResumeHint(ctx.sessionManager as ResumeHintSessionManagerLike | undefined, env);
-    state.unsubRouteState?.();
-    state.unsubRouteState = null;
-    state.unsubEffectsBus?.();
-    state.unsubEffectsBus = null;
+    for (const unsub of state.busUnsubs) unsub();
+    state.busUnsubs.length = 0;
+    state.busesSubscribed = false;
     resetFooterRuntime(state);
     state.lastHitBoxes = [];
     state.requestRender = null;
@@ -516,8 +525,8 @@ export function registerTuiFooterExtension(pi: ExtensionAPI, env: NodeJS.Process
     requestRender: null,
     throttleTimer: null,
     effectTimer: null,
-    unsubRouteState: null,
-    unsubEffectsBus: null,
+    busesSubscribed: false,
+    busUnsubs: [],
     cachedUsage: null,
     cachedContext: null,
   };

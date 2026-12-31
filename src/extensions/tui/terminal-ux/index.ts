@@ -9,6 +9,7 @@
 
 import { execFile } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { adjustContextUsageForShake } from "../../../core/guard/shake/context-usage.js";
 import { scrubSubprocessEnv } from "../../../core/guard/subprocess-env.js";
 import {
   evaluateIdleCacheHint,
@@ -64,9 +65,10 @@ function findLatestAssistantTimestampMs(entries: readonly unknown[]): number | u
   return undefined;
 }
 
-function readResumedContextTokens(ctx: ExtensionContext): number | undefined {
+function readResumedContextTokens(ctx: ExtensionContext, branchEntries: readonly unknown[]): number | undefined {
   try {
-    const usage = typeof ctx.getContextUsage === "function" ? ctx.getContextUsage() : undefined;
+    const raw = typeof ctx.getContextUsage === "function" ? ctx.getContextUsage() : undefined;
+    const usage = adjustContextUsageForShake(raw, branchEntries);
     if (usage && typeof usage.tokens === "number" && Number.isFinite(usage.tokens)) {
       return usage.tokens;
     }
@@ -120,7 +122,7 @@ function runStartupDiagnostics(params: {
   const hint = evaluateIdleCacheHint({
     lastAssistantAtMs: findLatestAssistantTimestampMs(entries),
     nowMs: now(),
-    contextTokens: readResumedContextTokens(ctx),
+    contextTokens: readResumedContextTokens(ctx, entries),
   });
   if (hint) ctx.ui?.notify?.(hint, "info");
 }

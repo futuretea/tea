@@ -25,6 +25,7 @@ import {
   isTeaRouteBranchState,
   readLatestRouteBranchState,
 } from "../../core/config/routing/engine.js";
+import { adjustContextUsageForShake } from "../../core/guard/shake/context-usage.js";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { isPlanExtensionEnabled, readSessionPlanState } from "../plan/plan-state.js";
@@ -201,11 +202,18 @@ function extractRequestRefs(request: ModelRouteRequest<TeaRouteBranchState>) {
   return { previous, failed };
 }
 
-function readEstimatedContextTokensSafe(ctx: ExtensionContext): number | undefined {
+function readEstimatedContextTokensSafe(
+  ctx: ExtensionContext,
+  branchEntries: readonly unknown[],
+): number | undefined {
   try {
-    const usage = ctx.getContextUsage?.() as { tokens?: unknown } | undefined;
-    return typeof usage?.tokens === "number" && Number.isFinite(usage.tokens) && usage.tokens >= 0
-      ? usage.tokens
+    const raw = ctx.getContextUsage?.() as { tokens?: unknown; contextWindow?: unknown; percent?: unknown } | undefined;
+    if (!raw || typeof raw.tokens !== "number" || !Number.isFinite(raw.tokens) || raw.tokens < 0) return undefined;
+    const contextWindow = typeof raw.contextWindow === "number" && Number.isFinite(raw.contextWindow) ? raw.contextWindow : 0;
+    const percent = typeof raw.percent === "number" && Number.isFinite(raw.percent) ? raw.percent : null;
+    const adjusted = adjustContextUsageForShake({ tokens: raw.tokens, contextWindow, percent }, branchEntries);
+    return typeof adjusted?.tokens === "number" && Number.isFinite(adjusted.tokens) && adjusted.tokens >= 0
+      ? adjusted.tokens
       : undefined;
   } catch {
     return undefined;
@@ -240,7 +248,7 @@ function collectRouteContextInputs(
     requestMessages,
     planPhase: isUserReason && !childSession ? readPlanPhaseSafe(ctx, env) : "idle",
     workflowActive: isUserReason && !childSession ? readWorkflowActiveSafe(ctx) : false,
-    estimatedContextTokens: isUserReason && !childSession ? readEstimatedContextTokensSafe(ctx) : undefined,
+    estimatedContextTokens: isUserReason && !childSession ? readEstimatedContextTokensSafe(ctx, branchEntries) : undefined,
     invokedSkills: isUserReason
       ? extractInvokedSkillsFromBranch(branchEntries, extractLatestUserFallbackText(requestMessages))
       : undefined,

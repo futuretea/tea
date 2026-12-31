@@ -1,11 +1,12 @@
 import { type ExtensionAPI, type ExtensionContext, VIRTUAL_MODEL_STATE_ENTRY } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   type VirtualRouteFooterInfo,
   VIRTUAL_MODEL_API,
   formatVirtualRouteFooterModel,
 } from "../../src/core/config/routing/config.js";
+import { TEA_SHAKE_CHANGED_EVENT, TEA_SHAKE_DELTA_ENTRY_TYPE } from "../../src/core/guard/shake/types.js";
 import { registerTuiFooterExtension } from "../../src/extensions/tui-footer-ext.js";
 import {
   buildFooterRenderKey,
@@ -1146,5 +1147,278 @@ describe("tui-footer virtual route rendering", () => {
         virtualRoute: { routeId: "smart", physicalModelId: "gpt-5", pin: "primary" },
       }),
     );
+  });
+
+  it("updates compact and detailed footer context window immediately on TEA_SHAKE_CHANGED_EVENT, restores on undo, and unsubscribes on shutdown", () => {
+    const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => void>>();
+    const bus = new Map<string, Set<(payload: unknown) => void>>();
+    const pi = {
+      on(event: string, fn: (e: unknown, ctx: ExtensionContext) => void) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      registerCommand() {},
+      appendEntry() {},
+      getThinkingLevel: () => "off",
+      events: {
+        on(channel: string, fn: (payload: unknown) => void) {
+          const set = bus.get(channel) ?? new Set();
+          set.add(fn);
+          bus.set(channel, set);
+          return () => set.delete(fn);
+        },
+        emit(channel: string, payload: unknown) {
+          for (const fn of bus.get(channel) ?? []) fn(payload);
+        },
+      },
+    } as unknown as ExtensionAPI;
+
+    registerTuiFooterExtension(pi, { NO_COLOR: "1" });
+
+    let footerFactory: ((
+      tui: { requestRender(): void; terminal?: { rows?: number } },
+      theme: FooterThemeAdapter,
+      data: { getGitBranch(): string | null; getExtensionStatuses(): Map<string, string>; getAvailableProviderCount(): number; onBranchChange(): () => void },
+    ) => { render(w: number): string[]; dispose?(): void }) | undefined;
+
+    const branch: Array<Record<string, unknown>> = [
+      { type: "message", id: "u1", message: { role: "user", content: "inspect" } },
+      {
+        type: "message",
+        id: "a1",
+        message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }], usage: { input: 2_000, cacheRead: 157_500, output: 500 } },
+      },
+    ];
+    let rawContextUsage = { tokens: 160_000, contextWindow: 200_000, percent: 80 };
+
+    const ctx = {
+      cwd: "/Users/dev/futuretea/tea",
+      hasUI: true,
+      mode: "tui",
+      model: { provider: "anthropic", id: "claude-sonnet-4-6", reasoning: false },
+      sessionManager: {
+        getSessionId: () => "s-shake-footer",
+        getLeafId: () => branch.at(-1)?.id as string,
+        getEntryCount: () => branch.length,
+        getBranch: () => branch,
+        getEntries: () => branch,
+      },
+      getContextUsage: () => rawContextUsage,
+      ui: {
+        setFooter(factory: typeof footerFactory) { footerFactory = factory; },
+        notify() {},
+      },
+    } as unknown as ExtensionContext;
+
+    for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+    let renderRequests = 0;
+    const footerData = {
+      getGitBranch: () => "main",
+      getExtensionStatuses: () => new Map<string, string>(),
+      getAvailableProviderCount: () => 1,
+      onBranchChange: () => () => {},
+    };
+    const comp = footerFactory!(
+      { requestRender: () => { renderRequests += 1; }, terminal: { rows: 30 } },
+      COLOR_THEME,
+      footerData,
+    );
+
+    // Pre-shake compact footer shows 80%
+    expect(stripAnsi(comp.render(110)[0] ?? "")).toContain("80%");
+
+    // Apply /shake freeing 60k tokens -> immediate requestRender and drop to 50%
+    branch.push({
+      type: "custom",
+      id: "sh-1",
+      customType: TEA_SHAKE_DELTA_ENTRY_TYPE,
+      data: {
+        kind: "apply",
+        deltaId: "d1",
+        at: 1000,
+        mode: "auto",
+        reason: "manual",
+        ops: [{ kind: "thinking", fingerprint: "fp1" }],
+        tokensBefore: 120_000,
+        tokensAfter: 60_000,
+        tokensFreed: 60_000,
+      },
+    });
+    const beforeApply = renderRequests;
+    pi.events.emit(TEA_SHAKE_CHANGED_EVENT, { kind: "apply", deltaId: "d1", reason: "manual", tokensFreed: 60_000 });
+    expect(renderRequests).toBe(beforeApply + 1);
+    const compactAfterShake = stripAnsi(comp.render(110)[0] ?? "");
+    expect(compactAfterShake).toContain("50%");
+    expect(compactAfterShake).not.toContain("80%");
+
+    // Detailed footer also reflects 50% · 100k/200k (no stale 80% /compact warning)
+    branch.push({ type: "custom", id: "fm-1", customType: "tea-footer-mode", data: { enabled: true, layout: "detailed" } });
+    for (const fn of handlers.get("session_tree") ?? []) fn({}, ctx);
+    const detailedComp = footerFactory!(
+      { requestRender: () => { renderRequests += 1; }, terminal: { rows: 30 } },
+      COLOR_THEME,
+      footerData,
+    );
+    const detailedAfterShake = detailedComp.render(120).map(stripAnsi).join("\n");
+    expect(detailedAfterShake).toContain("50%");
+    expect(detailedAfterShake).toContain("100k/200k");
+    expect(detailedAfterShake).not.toContain("/compact");
+
+    // Undo /shake restores 80% · 160k/200k · /compact immediately
+    branch.push({
+      type: "custom",
+      id: "sh-undo-1",
+      customType: TEA_SHAKE_DELTA_ENTRY_TYPE,
+      data: { kind: "undo", at: 2000, targetDeltaId: "d1" },
+    });
+    const beforeUndo = renderRequests;
+    pi.events.emit(TEA_SHAKE_CHANGED_EVENT, { kind: "undo", targetDeltaId: "d1" });
+    expect(renderRequests).toBe(beforeUndo + 1);
+    const detailedAfterUndo = detailedComp.render(120).map(stripAnsi).join("\n");
+    expect(detailedAfterUndo).toContain("80%");
+    expect(detailedAfterUndo).toContain("160k/200k");
+    expect(detailedAfterUndo).toContain("/compact");
+
+    // Re-apply shake then receive fresh post-shake assistant usage -> exact provider reading without double subtraction
+    branch.push({
+      type: "custom",
+      id: "sh-2",
+      customType: TEA_SHAKE_DELTA_ENTRY_TYPE,
+      data: {
+        kind: "apply",
+        deltaId: "d2",
+        at: 3000,
+        mode: "auto",
+        reason: "manual",
+        ops: [{ kind: "thinking", fingerprint: "fp2" }],
+        tokensBefore: 120_000,
+        tokensAfter: 60_000,
+        tokensFreed: 60_000,
+      },
+    });
+    branch.push({
+      type: "message",
+      id: "a2",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "fresh" }], usage: { input: 2_000, cacheRead: 102_000, output: 400 } },
+    });
+    rawContextUsage = { tokens: 104_400, contextWindow: 200_000, percent: 52.2 };
+    const detailedAfterReply = detailedComp.render(120).map(stripAnsi).join("\n");
+    expect(detailedAfterReply).toContain("52%");
+    expect(detailedAfterReply).toContain("104k/200k");
+
+    // session_shutdown unsubscribes TEA_SHAKE_CHANGED_EVENT cleanly (/reload hygiene)
+    expect(bus.get(TEA_SHAKE_CHANGED_EVENT)?.size).toBe(1);
+    for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
+    expect(bus.get(TEA_SHAKE_CHANGED_EVENT)?.size).toBe(0);
+    comp.dispose?.();
+    detailedComp.dispose?.();
+  });
+
+  it("triggers and cleans up FooterEffectsTracker animation ticks on TEA_SHAKE_CHANGED_EVENT when effects are enabled", () => {
+    vi.useFakeTimers();
+    try {
+      const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => void>>();
+      const bus = new Map<string, Set<(payload: unknown) => void>>();
+      const pi = {
+        on(event: string, fn: (e: unknown, ctx: ExtensionContext) => void) {
+          const list = handlers.get(event) ?? [];
+          list.push(fn);
+          handlers.set(event, list);
+        },
+        registerCommand() {},
+        appendEntry() {},
+        getThinkingLevel: () => "off",
+        events: {
+          on(channel: string, fn: (payload: unknown) => void) {
+            const set = bus.get(channel) ?? new Set();
+            set.add(fn);
+            bus.set(channel, set);
+            return () => set.delete(fn);
+          },
+          emit(channel: string, payload: unknown) {
+            for (const fn of bus.get(channel) ?? []) fn(payload);
+          },
+        },
+      } as unknown as ExtensionAPI;
+
+      registerTuiFooterExtension(pi, {});
+      let footerFactory: ((
+        tui: { requestRender(): void; terminal?: { rows?: number } },
+        theme: FooterThemeAdapter,
+        data: { getGitBranch(): string | null; getExtensionStatuses(): Map<string, string>; getAvailableProviderCount(): number; onBranchChange(): () => void },
+      ) => { render(w: number): string[]; dispose?(): void }) | undefined;
+
+      const branch: Array<Record<string, unknown>> = [
+        {
+          type: "message",
+          id: "a1",
+          message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }], usage: { input: 2_000, cacheRead: 158_000, output: 0 } },
+        },
+      ];
+      const ctx = {
+        cwd: "/Users/dev/futuretea/tea",
+        hasUI: true,
+        mode: "tui",
+        model: { provider: "anthropic", id: "claude-sonnet-4-6", reasoning: false },
+        sessionManager: {
+          getSessionId: () => "s-shake-fx",
+          getLeafId: () => branch.at(-1)?.id as string,
+          getEntryCount: () => branch.length,
+          getBranch: () => branch,
+          getEntries: () => branch,
+        },
+        getContextUsage: () => ({ tokens: 160_000, contextWindow: 200_000, percent: 80 }),
+        ui: {
+          setFooter(factory: typeof footerFactory) { footerFactory = factory; },
+          notify() {},
+        },
+      } as unknown as ExtensionContext;
+
+      for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+      let renderRequests = 0;
+      const comp = footerFactory!(
+        { requestRender: () => { renderRequests += 1; }, terminal: { rows: 30 } },
+        COLOR_THEME,
+        { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} },
+      );
+
+      // Seed effects tracker at 80%
+      comp.render(100);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Shake drops context from 80% to 50% -> triggers compact sweep animation frames that stop once finished
+      branch.push({
+        type: "custom",
+        id: "sh-fx-1",
+        customType: TEA_SHAKE_DELTA_ENTRY_TYPE,
+        data: {
+          kind: "apply",
+          deltaId: "d-fx",
+          at: Date.now(),
+          mode: "auto",
+          reason: "manual",
+          ops: [{ kind: "thinking", fingerprint: "fp-fx" }],
+          tokensBefore: 120_000,
+          tokensAfter: 60_000,
+          tokensFreed: 60_000,
+        },
+      });
+      const before = renderRequests;
+      pi.events.emit(TEA_SHAKE_CHANGED_EVENT, { kind: "apply", deltaId: "d-fx", reason: "manual", tokensFreed: 60_000 });
+      expect(renderRequests).toBe(before + 1);
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+      vi.advanceTimersByTime(600);
+      expect(renderRequests).toBeGreaterThan(before + 1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(stripAnsi(comp.render(100)[0] ?? "")).toContain("50%");
+
+      for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
+      expect(vi.getTimerCount()).toBe(0);
+      comp.dispose?.();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

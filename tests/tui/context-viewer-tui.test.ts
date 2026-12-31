@@ -597,9 +597,12 @@ describe("/context inline TUI panel", () => {
     expect(renderCalls).toBeGreaterThan(beforeRender);
     expect(panel!.state.snapshot.data.shake?.activeDeltaCount).toBe(1);
     expect(panel!.state.snapshot.shakeStatusMessage).toContain("Shaken");
-    // Context Breakdown immediately reflects post-shake local estimate (does not stay inflated at stale pre-shake 20k)
+    // Context Breakdown immediately reflects anchored post-shake usage and reduced local estimate
+    const freed = panel!.state.snapshot.data.shake?.cumulativeFreedTokens ?? 0;
+    expect(freed).toBeGreaterThan(0);
     expect(panel!.state.snapshot.data.estimatedTotalTokens).toBeLessThan(tokensBeforeShake);
-    expect(panel!.state.snapshot.data.usage?.tokens).toBeNull();
+    expect(panel!.state.snapshot.data.usage?.tokens).toBe(20_000 - freed);
+    expect(panel!.state.snapshot.data.usage?.percent).toBeCloseTo(((20_000 - freed) / 200_000) * 100, 5);
     // Short pane (terminalRows: 8) still shows the status feedback
     expect(panel!.render(60).map(stripAnsi).join("\n")).toContain("Shaken");
 
@@ -609,6 +612,7 @@ describe("/context inline TUI panel", () => {
     expect(panel!.state.snapshot.shakeStatusMessage).toContain("Undid shake");
     expect(panel!.state.snapshot.data.estimatedTotalTokens).toBe(tokensBeforeShake);
     expect(panel!.state.snapshot.data.usage?.tokens).toBe(20_000);
+    expect(panel!.state.snapshot.data.usage?.percent).toBe(10);
 
     panel!.handleInput("\x1b");
     await openPromise;

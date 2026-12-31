@@ -2,6 +2,10 @@ import type { EffectsPreset } from "../config-schema.js";
 import { type VirtualRouteFooterInfo, isTeaVirtualRouteModel } from "../config/routing/config.js";
 import { type RouteBranchEntryLike, readLatestRouteBranchState } from "../config/routing/engine.js";
 import {
+  applyShakeTokenAdjustment,
+  computePostAnchorShakeNetFreedTokens,
+} from "../guard/shake/context-usage.js";
+import {
   CHARS_PER_TOKEN_ESTIMATE,
   type FooterLiveTelemetry,
   type FooterStreamPhase,
@@ -63,6 +67,7 @@ export interface CachedFooterContextSnapshot {
   provider: string | undefined;
   modelId: string | undefined;
   virtualRoute: VirtualRouteFooterInfo | undefined;
+  shakeNetFreedTokens: number;
 }
 
 export const NO_MODEL_HINTS = {
@@ -92,14 +97,13 @@ export interface FooterRenderKeyInput {
   readonly shortViewport?: boolean;
 }
 
-export function resolveVirtualRouteFooterInfo(
+function resolveVirtualRouteFooterInfoFromBranch(
   model: unknown,
-  sessionManager: FooterSessionManagerProbe | undefined,
+  branchEntries: readonly unknown[],
 ): VirtualRouteFooterInfo | undefined {
   if (!isTeaVirtualRouteModel(model)) return undefined;
   const typedModel = model as { provider: string; id: string };
   const routeId = typedModel.id.trim();
-  const branchEntries = typeof sessionManager?.getBranch === "function" ? sessionManager.getBranch() : [];
   const branchState = readLatestRouteBranchState(
     branchEntries as readonly RouteBranchEntryLike[],
     typedModel.provider,
@@ -117,6 +121,15 @@ export function resolveVirtualRouteFooterInfo(
     thinkingLevel: branchState.thinkingLevel,
     pin: branchState.pin,
   };
+}
+
+export function resolveVirtualRouteFooterInfo(
+  model: unknown,
+  sessionManager: FooterSessionManagerProbe | undefined,
+): VirtualRouteFooterInfo | undefined {
+  if (!isTeaVirtualRouteModel(model)) return undefined;
+  const branchEntries = typeof sessionManager?.getBranch === "function" ? sessionManager.getBranch() : [];
+  return resolveVirtualRouteFooterInfoFromBranch(model, branchEntries);
 }
 
 export function readAssistantOutputTokens(message: unknown): number | undefined {
@@ -245,6 +258,7 @@ export function readCachedContextSnapshot(
   prev: CachedFooterContextSnapshot | null,
 ): CachedFooterContextSnapshot {
   if (prev && isContextCacheHit(prev, usage, model?.provider, model?.id)) return prev;
+  const branchEntries = typeof sm?.getBranch === "function" ? sm.getBranch() : [];
   return {
     sm: usage.sm,
     sessionId: usage.sessionId,
@@ -254,8 +268,16 @@ export function readCachedContextSnapshot(
     lastEntry: usage.lastEntry,
     provider: model?.provider,
     modelId: model?.id,
-    virtualRoute: resolveVirtualRouteFooterInfo(model, sm),
+    virtualRoute: resolveVirtualRouteFooterInfoFromBranch(model, branchEntries),
+    shakeNetFreedTokens: computePostAnchorShakeNetFreedTokens(branchEntries),
   };
+}
+
+export function resolveAdjustedFooterContextUsage(
+  rawUsage: FooterContextUsage | undefined,
+  cachedContext: CachedFooterContextSnapshot | null,
+): FooterContextUsage | undefined {
+  return applyShakeTokenAdjustment(rawUsage, cachedContext?.shakeNetFreedTokens ?? 0);
 }
 
 function serializeExtensionStatuses(statuses: ReadonlyMap<string, string>): string {

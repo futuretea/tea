@@ -4,6 +4,11 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VIRTUAL_MODEL_STATE_ENTRY } from "@earendil-works/pi-coding-agent";
+import {
+  adjustContextUsageForShake,
+  applyShakeTokenAdjustment,
+  computePostAnchorShakeNetFreedTokens,
+} from "../../src/core/guard/shake/context-usage.js";
 import { readActiveShakeDeltas } from "../../src/core/guard/shake/project.js";
 import { TEA_SHAKE_DELTA_ENTRY_TYPE } from "../../src/core/guard/shake/types.js";
 import { registerCompactionCacheExtension } from "../../src/extensions/session/compaction-cache-ext.js";
@@ -368,5 +373,103 @@ describe("3-tier automatic shake pipeline & /shake command", () => {
     await shakeCmd.handler("undo", ctx);
     expect(readActiveShakeDeltas(branchEntries)).toHaveLength(0);
     expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("Undid shake"), "info");
+  });
+
+  it("adjusts Pi's anchored context usage for post-assistant shakes/undos and resets once fresh provider usage arrives", () => {
+    const mkApply = (deltaId: string, tokensFreed: number) => ({
+      type: "custom",
+      customType: TEA_SHAKE_DELTA_ENTRY_TYPE,
+      data: {
+        kind: "apply",
+        deltaId,
+        at: 1000,
+        mode: "auto",
+        reason: "manual",
+        ops: [{ kind: "thinking", fingerprint: `fp-${deltaId}` }],
+        tokensBefore: 100_000,
+        tokensAfter: Math.max(0, 100_000 - tokensFreed),
+        tokensFreed,
+      },
+    });
+    const mkUndo = (targetDeltaId: string) => ({
+      type: "custom",
+      customType: TEA_SHAKE_DELTA_ENTRY_TYPE,
+      data: { kind: "undo", at: 2000, targetDeltaId },
+    });
+    const mkAssistant = (usage: Record<string, unknown>, stopReason = "stop") => ({
+      type: "message",
+      message: { role: "assistant", stopReason, content: [{ type: "text", text: "ok" }], usage },
+    });
+
+    const baseUsage = { tokens: 160_000, contextWindow: 200_000, percent: 80 };
+    const branch: unknown[] = [
+      { type: "message", message: { role: "user", content: "hi" } },
+      mkAssistant({ input: 2_000, cacheRead: 157_500, output: 500 }),
+    ];
+
+    // No shake -> untouched reference
+    expect(adjustContextUsageForShake(baseUsage, branch)).toBe(baseUsage);
+
+    // Chained shakes accumulate deductions against the pre-shake provider anchor
+    branch.push(mkApply("d1", 40_000));
+    expect(adjustContextUsageForShake(baseUsage, branch)).toEqual({
+      tokens: 120_000,
+      contextWindow: 200_000,
+      percent: 60,
+    });
+    branch.push(mkApply("d2", 20_000));
+    expect(adjustContextUsageForShake(baseUsage, branch)).toEqual({
+      tokens: 100_000,
+      contextWindow: 200_000,
+      percent: 50,
+    });
+
+    // Aborted / error / zero-usage assistant turns do NOT replace the usage anchor
+    branch.push(mkAssistant({ input: 5_000, output: 10 }, "aborted"));
+    branch.push(mkAssistant({ input: 5_000, output: 10 }, "error"));
+    branch.push(mkAssistant({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }));
+    expect(computePostAnchorShakeNetFreedTokens(branch)).toBe(60_000);
+
+    // Undo d2 restores 20k immediately
+    branch.push(mkUndo("d2"));
+    expect(adjustContextUsageForShake(baseUsage, branch)).toEqual({
+      tokens: 120_000,
+      contextWindow: 200_000,
+      percent: 60,
+    });
+
+    // Fresh answered assistant turn with positive usage resets net credit to 0 (exact provider usage)
+    branch.push(mkAssistant({ input: 1_000, cacheRead: 121_000, output: 400 }));
+    const freshUsage = { tokens: 122_400, contextWindow: 200_000, percent: 61.2 };
+    expect(computePostAnchorShakeNetFreedTokens(branch)).toBe(0);
+    expect(adjustContextUsageForShake(freshUsage, branch)).toBe(freshUsage);
+
+    // Undoing d1 AFTER the post-shake assistant reply adds the restored 40k back
+    branch.push(mkUndo("d1"));
+    expect(computePostAnchorShakeNetFreedTokens(branch)).toBe(-40_000);
+    expect(adjustContextUsageForShake(freshUsage, branch)).toEqual({
+      tokens: 162_400,
+      contextWindow: 200_000,
+      percent: 81.2,
+    });
+
+    // context_edit invalidates earlier assistant usage -> Pi estimates all unshaken messages, so active shakes apply
+    const afterEditBranch = [
+      mkAssistant({ input: 80_000, output: 200 }),
+      mkApply("d3", 15_000),
+      mkAssistant({ input: 65_000, output: 200 }),
+      { type: "context_edit", targetId: "x", replacement: null },
+    ];
+    expect(computePostAnchorShakeNetFreedTokens(afterEditBranch)).toBe(15_000);
+
+    // Post-compaction null usage stays null, pre-compaction shakes do not bleed across compaction, and tokens floor at 0
+    const postCompactNull = { tokens: null, contextWindow: 200_000, percent: null };
+    expect(adjustContextUsageForShake(postCompactNull, [mkApply("d-old", 30_000), { type: "compaction" }])).toBe(postCompactNull);
+    expect(computePostAnchorShakeNetFreedTokens([mkApply("d-old", 30_000), { type: "compaction" }, mkUndo("d-old")])).toBe(0);
+    expect(applyShakeTokenAdjustment({ tokens: 10_000, contextWindow: 200_000, percent: 5 }, 25_000)).toEqual({
+      tokens: 0,
+      contextWindow: 200_000,
+      percent: 0,
+    });
   });
 });
