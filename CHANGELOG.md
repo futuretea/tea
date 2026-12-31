@@ -2,6 +2,11 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.28.0] - 2026-12-31
+
+- Support pre-configured multi-team profiles (`team.profiles` and `team.default`, backward compatible with flat `team.*`) with per-session switching via `tea --team <id>`, `TEA_TEAM=<id>`, `/team use <id>`, and the 4-tab `/team` panel (`Team`, `Profiles`, `Routes`, `Advanced`), persisted per session branch across `tea -r`/`tea -c` without mutating global `settings.json`, with a footer `tea-team` badge and full integration across `/plan` handoff/restore, subagents, advisor, prompt/`/btw` suggestions, `/voice` polish, and `tea doctor`.
+- Animate the startup Tea wordmark once on fresh fullscreen TUI sessions using the active effects preset without shifting workspace details or release notes, keeping regular mode static to preserve terminal scrollback.
+
 ## [0.27.0] - 2026-12-30
 
 - Migrate `html_view` and `/html` from headless Chromium CDP + Kitty/iTerm2 frame streaming to a native OS WebView window backed by bundled `@futuretea/tea-html@0.1.0`, preserving confined loopback asset serving, fail-closed `TEA_HTML_BIN` resolution, `tea doctor` checks, and a compact waiting panel; refine `html_view` selection guidance so proactive popups are reserved for interactive user decisions while advice and explanations stay in the terminal.
