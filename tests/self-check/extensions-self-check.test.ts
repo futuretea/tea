@@ -825,7 +825,7 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
     expect(agentSections.tea_agents).toContain("auto-background earlier siblings");
     expect(agentSections.tea_agents).toContain("parallel_readonly_subagents");
     expect(agentSections.tea_agents).toContain("research [write]");
-    expect(agentSections.tea_agents).toContain("coding [write]");
+    expect(agentSections.tea_agents).toContain("coding [write, role=worker]");
 
     // 2. Unknown agent name fails explicitly with available list, and /agents @coding without prompt warns cleanly
     const subagentTool = harness.tools.get("subagent") as {
@@ -834,7 +834,7 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
     const unknownRes = await subagentTool.execute("u1", { agent: "nonexistent", prompt: "test" }, undefined, undefined, ctx);
     expect(unknownRes.isError).toBe(true);
     expect(unknownRes.content[0]?.text).toContain('Unknown agent "nonexistent"');
-    expect(unknownRes.content[0]?.text).toContain("coding [write]");
+    expect(unknownRes.content[0]?.text).toContain("coding [write, role=worker]");
 
     const prevNotifies = harness.notifications.length;
     await harness.runCommand("agents", "@coding", ctx);
@@ -902,7 +902,7 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
       } as unknown as BeforeAgentStartEvent,
       baseCtx,
     );
-    expect(sections.tea_agents).toContain("code-review [write, model=prov/review-strong, effort=xhigh]");
+    expect(sections.tea_agents).toContain("code-review [write, role=reviewer, model=prov/review-strong, effort=xhigh]");
 
     const subagentTool = harness.tools.get("subagent") as {
       execute: (
@@ -1039,7 +1039,7 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
       ctx,
     );
     expect(contextFiles.some((f) => f.content.includes("# Pack Baseline Rules"))).toBe(true);
-    expect(sections.tea_agents).toContain("code-reviewer [readonly-shell]");
+    expect(sections.tea_agents).toContain("code-reviewer [readonly-shell, role=reviewer]");
   });
 
   it("enforces executionMode, preflight fail-closed, capability clamping, progress updates, and settle-gate propagation for parallel_readonly_subagents", async () => {

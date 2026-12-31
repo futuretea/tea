@@ -477,6 +477,43 @@ describe("team inheritance DAG, multi-route resolution, Advisor auto-gate, and f
     expect(withBuiltins.byName.get("plan-reviewer")?.builtin).toBe(true);
     expect(withBuiltins.byName.get("security-reviewer")?.builtin).toBe(true);
 
+    // Canonical card names (coding / code-review) without explicit role: frontmatter still resolve
+    // teamRole and shadow built-in worker / code-reviewer cards without duplicating them.
+    const canonicalDir = join(repo, "canonical-agents");
+    mkdirSync(canonicalDir, { recursive: true });
+    writeFileSync(join(canonicalDir, "coding.md"), "---\nname: coding\ndescription: Canonical coder\n---\nCode.\n", "utf8");
+    writeFileSync(join(canonicalDir, "code-review.md"), "---\nname: code-review\ndescription: Canonical reviewer\n---\nReview.\n", "utf8");
+    writeFileSync(join(canonicalDir, "research.md"), "---\nname: research\ndescription: Researcher\n---\nResearch.\n", "utf8");
+
+    const canonicalMounted = resolveMountedAgents(
+      [canonicalDir],
+      { defaultCapability: "readonly", profiles: {} },
+      repo,
+      undefined,
+      undefined,
+      { includeBuiltinTeamRoles: true },
+    );
+    expect(canonicalMounted.byName.get("coding")?.teamRole).toBe("worker");
+    expect(canonicalMounted.byName.get("code-review")?.teamRole).toBe("reviewer");
+    expect(canonicalMounted.byName.get("research")?.teamRole).toBeUndefined();
+    expect(canonicalMounted.byName.get("worker")).toBeUndefined();
+    expect(canonicalMounted.byName.get("code-reviewer")).toBeUndefined();
+    expect(canonicalMounted.byName.get("plan-reviewer")?.builtin).toBe(true);
+    expect(canonicalMounted.byName.get("security-reviewer")?.builtin).toBe(true);
+
+    // Explicit profile role still overrides canonical card name inference.
+    const overriddenCanonical = resolveMountedAgents(
+      [canonicalDir],
+      { defaultCapability: "readonly", profiles: { "code-review": { capability: "readonly-shell", role: "securityReviewer" } } },
+      repo,
+      undefined,
+      undefined,
+      { includeBuiltinTeamRoles: true },
+    );
+    expect(overriddenCanonical.byName.get("code-review")?.teamRole).toBe("securityReviewer");
+    expect(overriddenCanonical.byName.get("security-reviewer")).toBeUndefined();
+    expect(overriddenCanonical.byName.get("code-reviewer")?.builtin).toBe(true);
+
     expect(extractSkillFrontmatterRole({ role: "security-reviewer" })).toBe("securityReviewer");
     expect(extractSkillFrontmatterRole({ role: "plan-reviewer" })).toBe("planReviewer");
     expect(extractSkillFrontmatterRole({ role: "reviewer" })).toBe("reviewer");

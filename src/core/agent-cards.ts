@@ -17,6 +17,7 @@ import { resolveTeamTargetModel } from "./config/routing/team-resolver.js";
 import {
   BUILTIN_TEAM_AGENT_CARDS,
   extractSkillFrontmatterRole,
+  inferTeamSubagentRole,
   normalizeTeamSubagentRole,
 } from "./config/routing/team-roles.js";
 import { type ResolvedMounts, evaluateSkillTier, expandMountPacks } from "./mounts.js";
@@ -205,7 +206,7 @@ function loadAgentCardFile(
     ? (profile?.capability ?? subagents.defaultCapability ?? "readonly")
     : "write";
   const policy = resolveAgentCapability(rawName, subagents, { cardCapability, fallbackCapability });
-  const teamRole = policy.role ?? frontmatterRole;
+  const teamRole = inferTeamSubagentRole({ cardRole: policy.role ?? frontmatterRole, cardName: rawName });
   return {
     name: rawName,
     description: typeof fm.description === "string" ? fm.description.trim() : "",
