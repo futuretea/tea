@@ -8,10 +8,13 @@ export const MAX_CANCEL_REASON_CHARS = 500;
 export const MAX_TITLE_CHARS = 120;
 
 export const HTML_VIEW_PROMPT_SNIPPET =
-  "Render and interactively operate a full HTML/CSS/JS UI in a fast native OS WebView window (via tea-html) and receive structured submissions via window.tea.submit(data).";
+  "Interactive HTML for user decisions: open for visual choices, batch decisions or live parameter tradeoffs; offer graph exploration or configuration forms first; explain in text.";
 
 export const HTML_VIEW_TOOL_DESCRIPTION = [
   "Render a full HTML/CSS/JS page in a lightweight native OS WebView popup window and wait for user interaction.",
+  "Honor explicit requests to open or avoid a window. Otherwise, do the analysis first and default to text for advice and explanations.",
+  "Open proactively only when the user needs to choose and interaction helps with visual comparisons, batch decisions or live parameter tradeoffs.",
+  "For complex relationship graphs or multi-field configuration forms, offer first and wait for consent. Use `ask_user` for simple choices.",
   "Provide either `html` (self-contained HTML string, <= 512 KiB) or `file` (workspace HTML file path), not both.",
   "The page receives a frozen `window.tea` bridge before page scripts run:",
   "- `window.tea.submit(data)` submits a JSON-serializable payload (<= 64 KiB) and closes the window.",

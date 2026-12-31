@@ -1,20 +1,21 @@
 ---
 name: html-view
-description: Build and launch crisp, compact interactive HTML/CSS/JS UIs in a fast native OS WebView window via the `html_view` tool (and `/html <file>`) when visual comparison, batch triage, interactive diagrams, charts, or multi-field structured input beats plain text or `ask_user`. Use when comparing visual/UI options, triaging many findings, exploring data/charts/DAGs interactively, or collecting structured multi-field decisions.
+description: "html_view: UI choices, batch decisions, live tuning; offer graphs/forms first."
 ---
 
 # Interactive HTML (`html_view`)
 
-Use `html_view` when **2D visuals + client-side interactivity + structured return data** save turns over plain text or `ask_user`. Every page renders natively at 60/120 Hz inside a lightweight OS WebView window (`tea-html`) and returns structured JSON via `window.tea.submit(data)`.
+## When to open a window
 
-## When to Use vs. Skip
+Honor explicit requests to open a view or stay in the terminal. Otherwise, do the analysis first. Choose by what the user needs to do, not by what you could visualize. Open proactively only if a real choice remains for the user and interaction makes that choice easier than text or `ask_user`.
 
-| Need | Best Surface | Why |
+| User need | Default action | Example |
 |---|---|---|
-| 1–4 short single/multi-choice questions | `ask_user` | Zero window focus switch, native terminal keyboard focus |
-| Long prose, code diffs, logs | Terminal Markdown / `/code` | Keeps transcript scannable inline |
-| Side-by-side visual/UI previews, batch triage tables, clickable DAG/architecture graphs, live parameter/chart explorers, multi-field forms | `html_view` | Native GPU rendering, real text selection/IME + immediate structured JSON return |
-| Long-lived web apps or DevTools debugging | External browser | `html_view` is ephemeral and single-turn |
+| Choose a visual design, decide many items individually, or weigh live parameter tradeoffs | **Open directly** with your recommendation and the remaining choices | Compare rendered layouts, adjust a proposed shortlist, or vary concurrency to see measured costs and latency |
+| Explore complex relationships or configure multiple fields | **Offer first**: explain the benefit in one sentence and wait for agreement before opening | Trace dependencies in a clickable graph or preview linked settings in a form |
+| Get advice, a quick comparison, an explanation, or an answer you can determine | **Answer in text** | “Which approach do you recommend?” needs a recommendation, not a picker. A long review is not a batch decision by itself. |
+
+Use `ask_user` for 1–4 simple questions, terminal Markdown or `/code` for prose, diffs and logs, and an external browser for long-lived apps or DevTools. Closing a view without submitting is not a choice; do not reopen it unless asked.
 
 If `html_view` fails with `details.status` of `helper_unavailable`, `gui_unavailable`, or `ui_unavailable` (missing `tea-html`, headless/SSH session without desktop GUI, or non-interactive mode), do **not** retry it—fall back immediately to `ask_user` or concise plain text (and share the saved `.html` path if you wrote one).
 

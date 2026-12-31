@@ -152,6 +152,19 @@ describe("html_view waiting panel rendering and transcript summaries", () => {
   });
 });
 
+describe("html_view model guidance", () => {
+  it("distinguishes proactive decisions, opt-in exploration, and text answers before skill loading", () => {
+    const { pi, tools } = makeFakePi();
+    registerHtmlViewExtension(pi, {});
+    const tool = tools.get(HTML_VIEW_TOOL_NAME);
+    expect(tool?.promptSnippet).toMatch(/user decisions/i);
+    expect(tool?.description).toContain("Honor explicit requests to open or avoid a window");
+    expect(tool?.description).toMatch(/open proactively only when the user needs to choose[^.]*visual comparisons, batch decisions or live parameter tradeoffs/i);
+    expect(tool?.description).toMatch(/relationship graphs or multi-field configuration forms, offer first and wait for consent/i);
+    expect(tool?.description).toContain("default to text for advice and explanations");
+  });
+});
+
 describe("registerHtmlViewExtension native lifecycle and guardrails", () => {
   it("fails fast with helper_unavailable or gui_unavailable without opening UI", async () => {
     const { pi, tools } = makeFakePi();
