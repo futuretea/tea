@@ -2,7 +2,6 @@ import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SubagentEffort, TeamRoleKey } from "../../../core/config-schema.js";
 import { clearEffectiveConfigCache, resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
-import { persistDefaultPiModel, persistDefaultPiThinkingLevel } from "../../../core/config/default-model-store.js";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import {
   MAX_ADVISOR_MAX_CALLS_PER_TURN,
@@ -53,6 +52,7 @@ import {
   formatTeamSaveTargetLabel,
   resolveTeamConfigFilePath,
 } from "./panel-snapshot.js";
+import { handleTeamProfileAction, syncDefaultTeamLeaderSettings } from "./profile-actions.js";
 import { handleDeleteRouteAction, handleRouteEditorAction } from "./route-editor-host.js";
 
 export { buildTeamPanelSnapshot };
@@ -139,23 +139,6 @@ class TeaTeamPanel {
   }
 }
 
-async function persistLeaderSettingsSnapshot(
-  teaHome: string,
-  provider: string,
-  id: string,
-  effort: SubagentEffort | undefined,
-  isRoute: boolean,
-): Promise<string | undefined> {
-  const warnings: string[] = [];
-  const modelRes = await persistDefaultPiModel(teaHome, provider, id);
-  if (!modelRes.ok) warnings.push(`settings.json model sync failed: ${modelRes.error}`);
-  if (effort && !isRoute) {
-    const effRes = await persistDefaultPiThinkingLevel(teaHome, effort);
-    if (!effRes.ok) warnings.push(`settings.json effort sync failed: ${effRes.error}`);
-  }
-  return warnings.length > 0 ? warnings.join("; ") : undefined;
-}
-
 function isPlanSwitchedToWorker(ctx: ExtensionContext, env: NodeJS.ProcessEnv): boolean {
   try {
     return Boolean(ctx.cwd && isPlanExtensionEnabled(ctx.cwd, env) && readSessionPlanState(ctx).switchedToWorker);
@@ -170,14 +153,17 @@ async function syncLeaderRuntimeAndSettings(args: {
   readonly env: NodeJS.ProcessEnv;
   readonly modelRef: string;
   readonly effort?: SubagentEffort;
+  readonly syncGlobalSettings: boolean;
 }): Promise<{ readonly suffix: string; readonly warning?: string }> {
-  const { pi, ctx, env, modelRef, effort } = args;
+  const { pi, ctx, env, modelRef, effort, syncGlobalSettings } = args;
   const slashIdx = modelRef.indexOf("/");
   if (slashIdx <= 0 || slashIdx >= modelRef.length - 1) return { suffix: "" };
   const provider = modelRef.slice(0, slashIdx).trim();
   const id = modelRef.slice(slashIdx + 1).trim();
   const isRoute = Boolean(parseTeaRouteIdFromRef(modelRef));
-  const warning = await persistLeaderSettingsSnapshot(resolveTeaHome(env), provider, id, effort, isRoute);
+  const warning = syncGlobalSettings
+    ? await syncDefaultTeamLeaderSettings(resolveTeaHome(env), { model: modelRef, ...(effort ? { effort } : {}) })
+    : undefined;
   if (isPlanSwitchedToWorker(ctx, env)) {
     return { suffix: " (saved; will apply after /plan exit)", ...(warning ? { warning } : {}) };
   }
@@ -190,11 +176,11 @@ async function syncLeaderRuntimeAndSettings(args: {
 
 async function clearPickedRoleModel(args: {
   pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv;
-  role: TeamRoleKey; saveTarget: TeamConfigTarget; targetPath: string;
+  role: TeamRoleKey; profileId?: string; saveTarget: TeamConfigTarget; targetPath: string;
   isCurrent: () => boolean; refreshPanel: (banner?: TeamPanelBanner) => void;
 }): Promise<void> {
-  const { pi, ctx, env, role, saveTarget, targetPath, isCurrent, refreshPanel } = args;
-  const res = await persistTeamRoleUpdate(targetPath, saveTarget, role, null);
+  const { pi, ctx, env, role, profileId, saveTarget, targetPath, isCurrent, refreshPanel } = args;
+  const res = await persistTeamRoleUpdate(targetPath, saveTarget, role, null, profileId);
   if (!isCurrent()) return;
   if (!res.ok) { refreshPanel({ level: "error", text: res.error }); return; }
   if (role === "advisor" && readSessionAdvisorOverride(ctx)) updateSessionAdvisorOverride(pi, ctx, { reset: true });
@@ -215,24 +201,24 @@ function resolvePickedEffortForModel(
 
 async function commitRoleModelPick(args: {
   pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv;
-  role: TeamRoleKey; saveTarget: TeamConfigTarget; targetPath: string;
+  role: TeamRoleKey; profileId?: string; syncGlobalSettings: boolean; saveTarget: TeamConfigTarget; targetPath: string;
   picked: Exclude<Awaited<ReturnType<typeof openGroupedModelPicker>>, { readonly kind: "cancel" }>;
   priorEffort?: SubagentEffort; isCurrent: () => boolean; refreshPanel: (banner?: TeamPanelBanner) => void;
 }): Promise<void> {
-  const { pi, ctx, env, role, saveTarget, targetPath, picked, priorEffort, isCurrent, refreshPanel } = args;
+  const { pi, ctx, env, role, profileId, syncGlobalSettings, saveTarget, targetPath, picked, priorEffort, isCurrent, refreshPanel } = args;
   if (picked.kind === "clear") {
-    await clearPickedRoleModel({ pi, ctx, env, role, saveTarget, targetPath, isCurrent, refreshPanel });
+    await clearPickedRoleModel({ pi, ctx, env, role, profileId, saveTarget, targetPath, isCurrent, refreshPanel });
     return;
   }
   const effort = resolvePickedEffortForModel(picked, priorEffort);
-  const saved = await persistTeamRoleUpdate(targetPath, saveTarget, role, { model: picked.item.ref, ...(effort ? { effort } : {}) });
+  const saved = await persistTeamRoleUpdate(targetPath, saveTarget, role, { model: picked.item.ref, ...(effort ? { effort } : {}) }, profileId);
   if (!isCurrent()) return;
   if (!saved.ok) { refreshPanel({ level: "error", text: saved.error }); return; }
 
   let extraNote = "";
   let syncWarning: string | undefined;
   if (role === "leader") {
-    const sync = await syncLeaderRuntimeAndSettings({ pi, ctx, env, modelRef: picked.item.ref, effort });
+    const sync = await syncLeaderRuntimeAndSettings({ pi, ctx, env, modelRef: picked.item.ref, effort, syncGlobalSettings });
     extraNote = sync.suffix;
     syncWarning = sync.warning;
   } else if (role === "advisor" && readSessionAdvisorOverride(ctx)) {
@@ -280,7 +266,10 @@ async function handlePickRoleModel(args: {
   });
   if (!isCurrent() || signal.aborted || picked.kind === "cancel") return;
   await commitRoleModelPick({
-    pi, ctx, env, role, saveTarget, targetPath: resolveTeamConfigFilePath(teaHome, env, saveTarget),
+    pi, ctx, env, role,
+    profileId: state.snapshot.activeTeamProfileId,
+    syncGlobalSettings: state.snapshot.activeTeamIsDefault,
+    saveTarget, targetPath: resolveTeamConfigFilePath(teaHome, env, saveTarget),
     picked, priorEffort: row?.effort, isCurrent, refreshPanel,
   });
 }
@@ -307,13 +296,17 @@ async function handleStepRoleEffort(args: {
 
   const teaHome = resolveTeaHome(env);
   const targetPath = resolveTeamConfigFilePath(teaHome, env, saveTarget);
-  const saved = await persistTeamRoleUpdate(targetPath, saveTarget, role, { model: row.modelRef, effort: nextEffort });
+  const saved = await persistTeamRoleUpdate(
+    targetPath, saveTarget, role, { model: row.modelRef, effort: nextEffort }, state.snapshot.activeTeamProfileId,
+  );
   if (!isCurrent()) return;
   if (!saved.ok) { refreshPanel({ level: "error", text: saved.error }); return; }
 
   let syncWarning: string | undefined;
   if (role === "leader") {
-    syncWarning = (await syncLeaderRuntimeAndSettings({ pi, ctx, env, modelRef: row.modelRef, effort: nextEffort })).warning;
+    syncWarning = (await syncLeaderRuntimeAndSettings({
+      pi, ctx, env, modelRef: row.modelRef, effort: nextEffort, syncGlobalSettings: state.snapshot.activeTeamIsDefault,
+    })).warning;
   } else if (role === "advisor" && readSessionAdvisorOverride(ctx)) {
     updateSessionAdvisorOverride(pi, ctx, { reset: true });
   }
@@ -398,7 +391,7 @@ async function handleAdvancedOrToggleAction(args: {
   const targetPath = resolveTeamConfigFilePath(resolveTeaHome(env), env, saveTarget);
 
   if (action.kind === "clear_role") {
-    const res = await persistTeamRoleUpdate(targetPath, saveTarget, action.role, null);
+    const res = await persistTeamRoleUpdate(targetPath, saveTarget, action.role, null, state.snapshot.activeTeamProfileId);
     if (!isCurrent()) return;
     if (!res.ok) { refreshPanel({ level: "error", text: res.error }); return; }
     if (action.role === "advisor" && readSessionAdvisorOverride(ctx)) updateSessionAdvisorOverride(pi, ctx, { reset: true });
@@ -413,7 +406,7 @@ async function handleAdvancedOrToggleAction(args: {
   }
   if (action.kind === "toggle_plan_handoff") {
     const nextMode = state.snapshot.planHandoff === "compact" ? "keep" : "compact";
-    const res = await persistTeamPlanHandoffDefault(targetPath, saveTarget, nextMode);
+    const res = await persistTeamPlanHandoffDefault(targetPath, saveTarget, nextMode, state.snapshot.activeTeamProfileId);
     if (!isCurrent()) return;
     if (!res.ok) { refreshPanel({ level: "error", text: res.error }); return; }
     clearEffectiveConfigCache();
@@ -432,8 +425,20 @@ async function executeTeamPanelAsyncAction(args: {
   pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv; saveTarget: TeamConfigTarget;
   state: TeamPanelState; action: TeamPanelAction; signal: AbortSignal;
   isCurrent: () => boolean; refreshPanel: (banner?: TeamPanelBanner) => void;
+  onProfilesChanged?: () => void;
 }): Promise<void> {
-  const { pi, ctx, env, saveTarget, state, action, signal, isCurrent, refreshPanel } = args;
+  const { pi, ctx, env, saveTarget, state, action, signal, isCurrent, refreshPanel, onProfilesChanged } = args;
+  if (
+    action.kind === "use_profile" ||
+    action.kind === "reset_session_team" ||
+    action.kind === "set_default_profile" ||
+    action.kind === "delete_profile" ||
+    action.kind === "profile_save" ||
+    action.kind === "profile_cancel"
+  ) {
+    await handleTeamProfileAction({ pi, ctx, env, saveTarget, state, isCurrent, refreshPanel, onProfilesChanged }, action);
+    return;
+  }
   if (action.kind === "route_pick_model" || action.kind === "route_step_effort" || action.kind === "route_save" || action.kind === "route_cancel") {
     await handleRouteEditorAction({ pi, ctx, env, saveTarget, state, signal, isCurrent, refreshPanel }, action);
     return;
@@ -461,6 +466,7 @@ function createTeamPanelDispatcher(args: {
   modalAbortRef: { current: AbortController | null };
   isCurrent: () => boolean;
   refreshPanel: (banner?: TeamPanelBanner) => void;
+  onProfilesChanged?: () => void;
 }): (action: TeamPanelAction) => void {
   let busy = false;
   return (action) => {
@@ -477,6 +483,7 @@ function createTeamPanelDispatcher(args: {
     void executeTeamPanelAsyncAction({
       pi: args.pi, ctx: args.ctx, env: args.env, saveTarget: args.getSaveTarget(),
       state: panel.state, action, signal: ac.signal, isCurrent: args.isCurrent, refreshPanel: args.refreshPanel,
+      onProfilesChanged: args.onProfilesChanged,
     })
       .catch((err) => {
         if (!ac.signal.aborted && args.isCurrent()) {
@@ -497,9 +504,10 @@ export async function openTeamPanel(params: {
   readonly getEpoch: () => number;
   readonly setActiveCloser: (closer: (() => void) | null) => void;
   readonly clearActiveCloser: (closer: () => void) => void;
+  readonly onProfilesChanged?: () => void;
   readonly signal?: AbortSignal;
 }): Promise<void> {
-  const { pi, ctx, env, getEpoch, setActiveCloser, clearActiveCloser, signal } = params;
+  const { pi, ctx, env, getEpoch, setActiveCloser, clearActiveCloser, onProfilesChanged, signal } = params;
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function" || signal?.aborted) return;
 
   const startEpoch = getEpoch();
@@ -515,7 +523,7 @@ export async function openTeamPanel(params: {
   const dispatchAction = createTeamPanelDispatcher({
     pi, ctx, env, getPanel: () => panelRef, getSaveTarget: () => saveTarget,
     toggleSaveTarget: () => { saveTarget = saveTarget === "local" ? "shared" : "local"; return saveTarget; },
-    modalAbortRef, isCurrent, refreshPanel,
+    modalAbortRef, isCurrent, refreshPanel, onProfilesChanged,
   });
 
   const onAbort = () => { modalAbortRef.current?.abort(); panelRef?.forceClose(); };

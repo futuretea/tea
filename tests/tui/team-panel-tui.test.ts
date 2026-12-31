@@ -35,6 +35,37 @@ const ANSI_THEME: FooterThemeAdapter = {
 
 function makeSampleSnapshot(): TeamPanelSnapshot {
   return {
+    activeTeamKey: "claude",
+    activeTeamProfileId: "claude",
+    activeTeamName: "Claude",
+    activeTeamScope: "session",
+    activeTeamIsDefault: true,
+    defaultTeamKey: "claude",
+    profiles: [
+      {
+        key: "claude",
+        profileId: "claude",
+        displayName: "Claude",
+        isBase: false,
+        isActive: true,
+        isDefault: true,
+        leaderRef: "tea/leader-ha",
+        workerRef: "anthropic/claude-sonnet-4-6",
+        roleSummary: "Leader tea/leader-ha · Worker anthropic/claude-sonnet-4-6·medium",
+        sourceLabel: "shared",
+      },
+      {
+        key: "codex",
+        profileId: "codex",
+        displayName: "Codex",
+        isBase: false,
+        isActive: false,
+        isDefault: false,
+        leaderRef: "openai/gpt-5.4",
+        roleSummary: "Leader openai/gpt-5.4·high",
+        sourceLabel: "local",
+      },
+    ],
     rows: [
       {
         role: "leader", label: "Leader", shortLabel: "Leader", section: "execution",
@@ -99,9 +130,9 @@ function makeSampleSnapshot(): TeamPanelSnapshot {
 }
 
 describe("/team TUI panel rendering, responsive layout, and keyboard/mouse state", () => {
-  it("renders all 3 tabs and Route Editor with zero wrapped rows across 120/100/80/60/40 cols", async () => {
+  it("renders all 4 tabs, Route Editor, and Profile Editor with zero wrapped rows across 120/100/80/60/40 cols", async () => {
     const state = new TeamPanelState(makeSampleSnapshot());
-    for (const tab of ["team", "routes", "advanced"] as const) {
+    for (const tab of ["team", "profiles", "routes", "advanced"] as const) {
       state.tab = tab;
       for (const cols of [120, 100, 80, 60, 40]) {
         const lines = renderTeamPanel(state, cols, ANSI_THEME, { terminalRows: 24 });
@@ -111,6 +142,16 @@ describe("/team TUI panel rendering, responsive layout, and keyboard/mouse state
       }
     }
 
+    state.tab = "profiles";
+    state.openProfileEditor("claude");
+    for (const cols of [120, 80, 60, 40]) {
+      const lines = renderTeamPanel(state, cols, ANSI_THEME, { terminalRows: 24 });
+      expect(lines.every((l) => measureVisibleWidth(l) <= cols)).toBe(true);
+      const vt = await renderInVirtualTerminal(lines, { cols, rows: lines.length + 2 });
+      expect(vt.wrappedRows).toEqual([]);
+    }
+    state.closeProfileEditor();
+
     state.tab = "routes";
     state.openRouteEditor(state.snapshot.routes[0]!.route, ["Leader"]);
     for (const cols of [120, 80, 60, 40]) {
@@ -119,6 +160,52 @@ describe("/team TUI panel rendering, responsive layout, and keyboard/mouse state
       const vt = await renderInVirtualTerminal(lines, { cols, rows: lines.length + 2 });
       expect(vt.wrappedRows).toEqual([]);
     }
+  });
+
+  it("handles Profiles tab switching, duplicate, set-default, delete, reset, and Profile Editor validation", () => {
+    const state = new TeamPanelState(makeSampleSnapshot());
+    // Pressing 't' in Team tab jumps directly to Profiles tab
+    expect(state.handleInput("t")).toBeNull();
+    expect(state.tab).toBe("profiles");
+
+    // Move to "codex" row -> Enter emits use_profile, D emits set_default_profile, x emits delete_profile
+    state.handleInput("j");
+    expect(state.handleInput("\r")).toEqual({ kind: "use_profile", teamId: "codex" });
+    expect(state.handleInput("D")).toEqual({ kind: "set_default_profile", profileId: "codex" });
+    expect(state.handleInput("x")).toEqual({ kind: "delete_profile", profileId: "codex" });
+    expect(state.handleInput("r")).toEqual({ kind: "reset_session_team" });
+
+    // Press 'd' to duplicate "codex" -> opens Profile Editor pre-populated with copyFrom="codex"
+    expect(state.handleInput("d")).toBeNull();
+    expect(state.profileEditor).not.toBeNull();
+    expect(state.profileEditor?.selectedCopyOption.key).toBe("codex");
+
+    // Empty ID fails cleanly
+    expect(state.handleInput("\x13")).toBeNull();
+    expect(state.profileEditor?.error).toContain("Profile ID");
+
+    // Duplicate ID "claude" fails cleanly
+    state.handleInput("\r");
+    for (const ch of "claude") state.handleInput(ch);
+    state.handleInput("\r");
+    expect(state.handleInput("\x13")).toBeNull();
+    expect(state.profileEditor?.error).toContain("already exists");
+
+    // Valid new ID "budget" + CJK display name emits profile_save
+    state.handleInput("\r");
+    for (let i = 0; i < 6; i += 1) state.handleInput("\x7f");
+    for (const ch of "budget") state.handleInput(ch);
+    state.handleInput("\r");
+    state.handleInput("j"); // Name field
+    state.handleInput("\r");
+    state.handleInput("省钱版");
+    state.handleInput("\r");
+    expect(state.handleInput("\x13")).toEqual({
+      kind: "profile_save",
+      id: "budget",
+      name: "省钱版",
+      copyFrom: "codex",
+    });
   });
 
   it("handles keyboard actions, inline effort on routes vs physical, mouse tab/row/save-target clicks, and Route Editor validation", () => {
@@ -351,7 +438,9 @@ describe("/team extension live host, persistence, CLI subcommands, and lifecycle
     expect(mappedValues).toContain(6);
 
     // Routes tab with 12 routes on a 12-row terminal clamps height and strips raw ANSI/BEL from fallback strings
-    state.handleInput("\t");
+    state.handleInput("\t"); // Team -> Profiles
+    state.handleInput("\t"); // Profiles -> Routes
+    expect(state.tab).toBe("routes");
     const routesShort = renderTeamPanel(state, 100, ANSI_THEME, { terminalRows: 12 });
     expect(routesShort.length).toBeLessThanOrEqual(12);
     const routesJoined = routesShort.join("\n");

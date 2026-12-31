@@ -307,7 +307,8 @@ function formatDoctorHeaderLines(report: DoctorReport): string[] {
 function formatDoctorModelCheckLines(report: DoctorReport): string[] {
   const lines: string[] = [];
   for (const check of report.teamModelChecks) {
-    lines.push(`  * team ${sanitizeTerminalInlineText(check.role)}: ${sanitizeTerminalInlineText(check.model)} (${check.ok ? "ok" : `error: ${sanitizeTerminalInlineText(check.error ?? "unresolved")}`})`);
+    const label = check.profileId ? `${check.profileId}.${check.role}` : check.role;
+    lines.push(`  * team ${sanitizeTerminalInlineText(label)}: ${sanitizeTerminalInlineText(check.model)} (${check.ok ? "ok" : `error: ${sanitizeTerminalInlineText(check.error ?? "unresolved")}`})`);
   }
   for (const check of report.subagentModelChecks) {
     lines.push(`  * subagent model ${sanitizeTerminalInlineText(check.role)}: ${sanitizeTerminalInlineText(check.model)} (${check.ok ? "ok" : `error: ${sanitizeTerminalInlineText(check.error ?? "unresolved")}`})`);

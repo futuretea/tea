@@ -219,7 +219,9 @@ export function resolveAdvisorSummaryModel<TModel extends AdvisorModelDescriptor
 }
 
 export function hasConfiguredAdvisorOrFastTeamModel(team: TeamConfig): boolean {
-  return Boolean(team.advisor?.model || team.fast?.model);
+  if (team.advisor?.model || team.fast?.model) return true;
+  if (!team.profiles) return false;
+  return Object.values(team.profiles).some((p) => Boolean(p.advisor?.model || p.fast?.model));
 }
 
 function applyAdvisorPatch(

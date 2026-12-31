@@ -446,7 +446,7 @@ function registerAgentsSlashCommand(args: {
             pi, ctx, bgManager, foregroundTracker, initialRunId, env, getEpoch, setActiveCloser, loadLiveRuns,
             loadData: () => {
               const { effective, mounted } = loadRuntime(ctx.cwd);
-              return buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker });
+              return buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker, env });
             },
           }),
         stopBackground: (runId) => bgManager.stop(runId) || foregroundTracker.stop(runId),
@@ -518,7 +518,7 @@ export function registerSubagentExtension(
     if (closeActiveDashboard) return;
     const loadData = () => {
       const { effective, mounted } = loadRuntime(ctx.cwd);
-      return buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker });
+      return buildSubagentDashboardData({ ctx, effective, mounted, historyStore, bgManager, foregroundTracker, env });
     };
     const initialData = loadData();
     const validRunId = runId && (initialData.running.some((r) => r.id === runId) || initialData.history.some((h) => h.id === runId))

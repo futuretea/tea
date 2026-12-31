@@ -5,6 +5,7 @@ import type {
   TeamPlanHandoffMode,
   TeamRoleKey,
 } from "../../config-schema.js";
+import type { ActiveTeamScope } from "../../config/routing/team-config.js";
 import type { TeamConfigTarget } from "../../config/routing/team-store.js";
 import {
   type MouseHitBox,
@@ -15,12 +16,18 @@ import {
   isPointerHoverOrPress,
   resolveListNavigationIndex,
 } from "../action-hint.js";
+import {
+  type ProfileEditorAction,
+  ProfileEditorState,
+  createProfileEditorDraft,
+} from "./profile-editor-state.js";
 import { type RouteEditorAction, RouteEditorState, createRouteEditorDraft } from "./route-editor-state.js";
 
-export type TeamPanelTab = "team" | "routes" | "advanced";
+export type TeamPanelTab = "team" | "profiles" | "routes" | "advanced";
 
 export const TEAM_PANEL_TABS: readonly { readonly id: TeamPanelTab; readonly label: string }[] = [
   { id: "team", label: "Team" },
+  { id: "profiles", label: "Profiles" },
   { id: "routes", label: "Routes" },
   { id: "advanced", label: "Advanced" },
 ] as const;
@@ -43,6 +50,20 @@ export interface TeamRoleDisplayRow {
   readonly isInherited: boolean;
   readonly healthError?: string;
   readonly statusTag?: string;
+}
+
+export interface TeamProfileDisplayRow {
+  readonly key: string;
+  readonly profileId?: string;
+  readonly displayName: string;
+  readonly isBase: boolean;
+  readonly isActive: boolean;
+  readonly isDefault: boolean;
+  readonly leaderRef?: string;
+  readonly workerRef?: string;
+  readonly roleSummary: string;
+  readonly sourceLabel: string;
+  readonly healthError?: string;
 }
 
 export interface TeamRouteDisplayRow {
@@ -76,6 +97,13 @@ export interface TeamPanelBanner {
 }
 
 export interface TeamPanelSnapshot {
+  readonly activeTeamKey: string;
+  readonly activeTeamProfileId?: string;
+  readonly activeTeamName: string;
+  readonly activeTeamScope: ActiveTeamScope;
+  readonly activeTeamIsDefault: boolean;
+  readonly defaultTeamKey: string;
+  readonly profiles: readonly TeamProfileDisplayRow[];
   readonly rows: readonly TeamRoleDisplayRow[];
   readonly routes: readonly TeamRouteDisplayRow[];
   readonly advisorEnabled: boolean;
@@ -98,6 +126,10 @@ export type TeamPanelAction =
   | { readonly kind: "pick_role_model"; readonly role: TeamRoleKey }
   | { readonly kind: "step_role_effort"; readonly role: TeamRoleKey; readonly delta: -1 | 1 }
   | { readonly kind: "clear_role"; readonly role: TeamRoleKey }
+  | { readonly kind: "use_profile"; readonly teamId: string }
+  | { readonly kind: "reset_session_team" }
+  | { readonly kind: "set_default_profile"; readonly profileId: string | null }
+  | { readonly kind: "delete_profile"; readonly profileId: string }
   | { readonly kind: "toggle_advisor" }
   | { readonly kind: "toggle_save_target" }
   | { readonly kind: "delete_route"; readonly routeId: string }
@@ -107,7 +139,8 @@ export type TeamPanelAction =
   | { readonly kind: "pick_utility_model"; readonly utility: "promptSuggestion" | "voicePolish" }
   | { readonly kind: "clear_utility_model"; readonly utility: "promptSuggestion" | "voicePolish" }
   | { readonly kind: "close" }
-  | RouteEditorAction;
+  | RouteEditorAction
+  | ProfileEditorAction;
 
 export interface TeamPanelHitMap {
   readonly tabHits: readonly MouseHitBox<TeamPanelTab>[];
@@ -119,14 +152,18 @@ export class TeamPanelState {
   snapshot: TeamPanelSnapshot;
   tab: TeamPanelTab = "team";
   teamIndex = 0;
+  profilesIndex = 0;
   routesIndex = 0;
   advancedIndex = 0;
   hoveredTab?: TeamPanelTab;
   routeEditor: RouteEditorState | null = null;
+  profileEditor: ProfileEditorState | null = null;
   banner?: TeamPanelBanner;
 
   constructor(initial: TeamPanelSnapshot) {
     this.snapshot = initial;
+    const activeIdx = initial.profiles.findIndex((p) => p.isActive);
+    if (activeIdx >= 0) this.profilesIndex = activeIdx;
   }
 
   updateSnapshot(next: TeamPanelSnapshot, banner?: TeamPanelBanner): void {
@@ -148,12 +185,30 @@ export class TeamPanelState {
     this.routeEditor = null;
   }
 
+  openProfileEditor(initialCopyFromKey?: string): void {
+    const existingProfileIds = this.snapshot.profiles
+      .map((p) => p.profileId)
+      .filter((id): id is string => Boolean(id));
+    const copyCandidates = this.snapshot.profiles.map((p) => ({
+      key: p.key,
+      label: p.displayName !== p.key ? `${p.key} (${p.displayName})` : p.key,
+    }));
+    this.profileEditor = new ProfileEditorState(
+      createProfileEditorDraft({ existingProfileIds, copyCandidates, initialCopyFromKey }),
+    );
+    this.banner = undefined;
+  }
+
+  closeProfileEditor(): void {
+    this.profileEditor = null;
+  }
+
   private clampIndices(): void {
-    if (this.snapshot.rows.length > 0) {
-      this.teamIndex = Math.max(0, Math.min(this.snapshot.rows.length - 1, this.teamIndex));
-    } else {
-      this.teamIndex = 0;
-    }
+    this.teamIndex = this.snapshot.rows.length > 0
+      ? Math.max(0, Math.min(this.snapshot.rows.length - 1, this.teamIndex))
+      : 0;
+    const profileListLen = this.snapshot.profiles.length + 1;
+    this.profilesIndex = Math.max(0, Math.min(profileListLen - 1, this.profilesIndex));
     const routeListLen = this.snapshot.routes.length + 1;
     this.routesIndex = Math.max(0, Math.min(routeListLen - 1, this.routesIndex));
     this.advancedIndex = Math.max(0, Math.min(TEAM_ADVANCED_ROWS.length - 1, this.advancedIndex));
@@ -167,6 +222,11 @@ export class TeamPanelState {
   }
 
   private handleTeamTabInput(data: string): TeamPanelAction | null {
+    if (data === "t") {
+      this.tab = "profiles";
+      this.banner = undefined;
+      return null;
+    }
     const nav = resolveListNavigationIndex(data, this.teamIndex, this.snapshot.rows.length, 5);
     if (nav !== undefined) { this.teamIndex = nav; this.banner = undefined; return null; }
     const row = this.snapshot.rows[this.teamIndex];
@@ -191,20 +251,43 @@ export class TeamPanelState {
     return null;
   }
 
+  private handleProfileItemAction(data: string, item: TeamProfileDisplayRow): TeamPanelAction | null {
+    if (matchesKey(data, "enter") || data === " ") return { kind: "use_profile", teamId: item.key };
+    if (data === "d") { this.openProfileEditor(item.key); return null; }
+    if (data === "D") return { kind: "set_default_profile", profileId: item.profileId ?? null };
+    if (data === "x" || matchesKey(data, "backspace")) {
+      if (!item.profileId) {
+        this.banner = { level: "info", text: "Implicit base team cannot be deleted; clear its roles in Team tab instead." };
+        return null;
+      }
+      return { kind: "delete_profile", profileId: item.profileId };
+    }
+    return null;
+  }
+
+  private handleProfilesTabInput(data: string): TeamPanelAction | null {
+    const total = this.snapshot.profiles.length + 1;
+    const nav = resolveListNavigationIndex(data, this.profilesIndex, total, 5);
+    if (nav !== undefined) { this.profilesIndex = nav; this.banner = undefined; return null; }
+    if (data === "n") { this.openProfileEditor(); return null; }
+    if (data === "r") return { kind: "reset_session_team" };
+
+    const item = this.snapshot.profiles[this.profilesIndex];
+    if (!item) {
+      if (matchesKey(data, "enter") || data === " ") this.openProfileEditor();
+      return null;
+    }
+    return this.handleProfileItemAction(data, item);
+  }
+
   private handleRoutesTabInput(data: string): TeamPanelAction | null {
     const total = this.snapshot.routes.length + 1;
     const nav = resolveListNavigationIndex(data, this.routesIndex, total, 5);
     if (nav !== undefined) { this.routesIndex = nav; this.banner = undefined; return null; }
-    if (data === "n") {
-      this.openRouteEditor(undefined, []);
-      return null;
-    }
+    if (data === "n") { this.openRouteEditor(undefined, []); return null; }
     const isNewRow = this.routesIndex === this.snapshot.routes.length;
     if (matchesKey(data, "enter") || data === " ") {
-      if (isNewRow) {
-        this.openRouteEditor(undefined, []);
-        return null;
-      }
+      if (isNewRow) { this.openRouteEditor(undefined, []); return null; }
       const item = this.snapshot.routes[this.routesIndex];
       if (item) this.openRouteEditor(item.route, item.usedByRoles);
       return null;
@@ -253,11 +336,13 @@ export class TeamPanelState {
 
   handleInput(data: string): TeamPanelAction | null {
     if (this.routeEditor) return this.routeEditor.handleInput(data);
+    if (this.profileEditor) return this.profileEditor.handleInput(data);
     if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c") || data === "q") return { kind: "close" };
     if (matchesKey(data, "tab")) { this.stepTab(1); return null; }
     if (matchesKey(data, "shift+tab")) { this.stepTab(-1); return null; }
     if (data === "s") return { kind: "toggle_save_target" };
     if (this.tab === "team") return this.handleTeamTabInput(data);
+    if (this.tab === "profiles") return this.handleProfilesTabInput(data);
     if (this.tab === "routes") return this.handleRoutesTabInput(data);
     return this.handleAdvancedTabInput(data);
   }
@@ -266,6 +351,11 @@ export class TeamPanelState {
     if (this.tab === "team") {
       if (this.teamIndex === rowIdx) return false;
       this.teamIndex = rowIdx;
+      return true;
+    }
+    if (this.tab === "profiles") {
+      if (this.profilesIndex === rowIdx) return false;
+      this.profilesIndex = rowIdx;
       return true;
     }
     if (this.tab === "routes") {
@@ -315,7 +405,7 @@ export class TeamPanelState {
     event: TuiMouseEventLike,
     hitMap: TeamPanelHitMap | null,
   ): { readonly render: boolean; readonly action?: TeamPanelAction; readonly result?: TuiMouseResultLike } {
-    if (!hitMap || this.routeEditor) return { render: false };
+    if (!hitMap || this.routeEditor || this.profileEditor) return { render: false };
     if (event.type === "wheel" && event.wheelDelta) {
       this.handleInput(event.wheelDelta > 0 ? "j" : "k");
       return { render: true, result: { handled: true } };

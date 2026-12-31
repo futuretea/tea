@@ -154,7 +154,10 @@ function collectModelAndWebBlockingIssues(args: {
 }): string[] {
   const issues: string[] = [];
   for (const check of args.teamModelChecks) {
-    if (!check.ok) issues.push(`Team ${check.role} (${check.model}): ${check.error ?? "unresolved"}`);
+    if (!check.ok) {
+      const target = check.profileId ? `${check.profileId}.${check.role}` : check.role;
+      issues.push(`Team ${target} (${check.model}): ${check.error ?? "unresolved"}`);
+    }
   }
   for (const check of args.subagentModelChecks) {
     if (!check.ok) issues.push(`Subagent model '${check.role}' (${check.model}): ${check.error ?? "unresolved"}`);
@@ -279,6 +282,7 @@ function buildModelRegistryFailureResult(args: {
     subagentModelChecks: subagentTargets.map((t) => ({ role: t.role, model: t.model, ok: false, error: message })),
     routingModelChecks: routingTargets.map((t) => ({ routeId: t.routeId, role: t.role, model: t.model, ok: false, error: message })),
     teamModelChecks: teamTargets.map((t) => ({
+      ...(t.profileId ? { profileId: t.profileId } : {}),
       role: t.role,
       model: t.slot.model,
       kind: (t.slot.model.startsWith("tea/") ? "route" : "physical") as "route" | "physical",

@@ -134,7 +134,7 @@ tea trust revoke [path]
 
 ### 4. 团队角色配置、多策略智能路由、模型顾问与 Web 搜索
 
-- **团队角色统一配置（`/team`）**：通过 3 标签页交互面板 `/team`（`Team` / `Routes` / `Advanced`，支持原地实时编辑、行内 `←`/`→` 调推理强度、单键 `s` 切换保存至 `tea.local.json` 或 `tea.config.json` 与零 JSON 可视化路由构建）或在 Layer 2–3 的 `team` 中为 7 个语义角色分配物理模型或智能路由策略（`tea/<id>`），未配置项按角色 DAG 自动继承：
+- **多团队角色统一配置（`/team`）**：支持在 Layer 2–3 的 `team.profiles` 下预先配置多套相互隔离的团队方案（可配合 `team.default` 指定新会话默认团队，完全兼容原有扁平 `team.*` 配置），并通过 `tea --team <id>`、`TEA_TEAM=<id>`、`/team use <id>` 或 4 标签页交互面板 `/team`（`Team` / `Profiles` / `Routes` / `Advanced`，支持原地实时编辑、团队切换/新建/复制/删除/设默认、行内 `←`/`→` 调推理强度、单键 `s` 切换保存至 `tea.local.json` 或 `tea.config.json` 与零 JSON 可视化路由构建）在不同会话间灵活切换（按会话分支持久化，不修改全局 `settings.json`，`tea -r`/`tea -c` 恢复会话自动保持原团队）。每个团队内部为 7 个语义角色分配物理模型或智能路由策略（`tea/<id>`），未配置项仅在本团队内部按角色 DAG 自动继承：
   - **`leader`**：主会话规划与统筹模型（与 `<TEA_HOME>/settings.json` 双向同步）
   - **`worker`**（继承 `leader`）：编码与修复模型，驱动内置 `@worker` 子代理与 `/plan approve` 阶段切换
   - **`advisor`**（继承 `leader`）：无工具顾问模型（强制 `noEconomy: true`）
@@ -306,7 +306,7 @@ tea trust revoke [path]
 
 | 命令 | 说明 |
 |---|---|
-| `/team [status \| set <role> <model\|tea/route> [effort] [--save=shared\|local] \| clear <role> \| help]` | 打开 3 标签页 `/team` 角色与路由面板（`Team` / `Routes` / `Advanced`），或管理 `leader`/`worker`/`advisor`/`reviewer`/`plan-reviewer`/`security-reviewer`/`fast` 模型分配 |
+| `/team [use <id> \| list \| status \| default <id\|clear> \| create <id> \| delete <id> \| reset \| set <role> <model\|tea/route> [effort] [--team <id>] [--save=shared\|local] \| clear <role> \| help]` | 打开 4 标签页 `/team` 团队与路由面板（`Team` / `Profiles` / `Routes` / `Advanced`），按会话切换或管理预配置的多套团队，或调整各角色模型分配 |
 | `/model [query \| refresh \| sync [provider]]` | 打开分组模型选择器（`Ctrl+L`）、刷新远端目录，或同步 `/v1/models` 至 `<TEA_HOME>/models.json` |
 | `/effort [<level> \| status]` | 切换主会话推理强度（当前为虚拟路由时提示使用 `/route pin`） |
 | `/route [status \| pin <primary\|economy\|auto> \| explain \| help]` | 查看智能路由消耗与轮次、锁定当前分支档位，或解释近期路由决策 |

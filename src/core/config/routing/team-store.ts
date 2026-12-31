@@ -1,12 +1,14 @@
 import { lstatSync, realpathSync, statSync } from "node:fs";
-import type {
-  RouteDefinitionConfig,
-  TeamPlanHandoffMode,
-  TeamRoleKey,
-  TeamSlotConfig,
+import {
+  type RouteDefinitionConfig,
+  TEAM_ROLE_KEYS,
+  type TeamPlanHandoffMode,
+  type TeamProfileConfig,
+  type TeamRoleKey,
+  type TeamSlotConfig,
 } from "../../config-schema.js";
 import { updateJsonObjectFileLocked } from "../../fs-atomic.js";
-import { parseTeaRouteIdFromRef } from "./team-config.js";
+import { normalizeTeamProfileId, parseTeaRouteIdFromRef } from "./team-config.js";
 
 export type TeamConfigTarget = "shared" | "local";
 
@@ -57,21 +59,57 @@ function serializeTeamSlot(slot: TeamSlotConfig): string | TeamSlotConfig {
   return { model, effort: slot.effort };
 }
 
-function applyTeamRolePatch(
+function serializeTeamProfile(profile: TeamProfileConfig): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (profile.name?.trim()) out.name = profile.name.trim();
+  for (const role of TEAM_ROLE_KEYS) {
+    const slot = profile[role];
+    if (slot?.model) out[role] = serializeTeamSlot(slot);
+  }
+  if (profile.planHandoff) out.planHandoff = profile.planHandoff;
+  return out;
+}
+
+function findMatchingProfileKey(profiles: Record<string, unknown>, normalizedId: string): string {
+  for (const key of Object.keys(profiles)) {
+    if (key.trim().toLowerCase() === normalizedId) return key;
+  }
+  return normalizedId;
+}
+
+function applyTeamSlotFieldPatch(
   root: Record<string, unknown>,
   target: TeamConfigTarget,
-  role: TeamRoleKey,
-  value: TeamSlotConfig | null,
+  field: TeamRoleKey | "planHandoff",
+  serialized: unknown,
+  profileId?: string,
 ): void {
-  const existing = isRecord(root.team) ? { ...root.team } : {};
-  if (value === null) {
-    if (target === "local") existing[role] = null;
-    else delete existing[role];
-  } else {
-    existing[role] = serializeTeamSlot(value);
+  const team = isRecord(root.team) ? { ...root.team } : {};
+  if (!profileId) {
+    if (serialized === null) {
+      if (target === "local") team[field] = null;
+      else delete team[field];
+    } else {
+      team[field] = serialized;
+    }
+    if (Object.keys(team).length === 0) delete root.team;
+    else root.team = team;
+    return;
   }
-  if (Object.keys(existing).length === 0) delete root.team;
-  else root.team = existing;
+
+  const profiles = isRecord(team.profiles) ? { ...team.profiles } : {};
+  const existingKey = findMatchingProfileKey(profiles, profileId);
+  const profileObj = isRecord(profiles[existingKey]) ? { ...profiles[existingKey] } : {};
+  if (serialized === null) {
+    if (target === "local") profileObj[field] = null;
+    else delete profileObj[field];
+  } else {
+    profileObj[field] = serialized;
+  }
+  if (existingKey !== profileId) delete profiles[existingKey];
+  profiles[profileId] = profileObj;
+  team.profiles = profiles;
+  root.team = team;
 }
 
 export async function persistTeamRoleUpdate(
@@ -79,18 +117,24 @@ export async function persistTeamRoleUpdate(
   target: TeamConfigTarget,
   role: TeamRoleKey,
   value: TeamSlotConfig | null,
+  profileId?: string,
 ): Promise<PersistTeamResult> {
+  const normalizedId = profileId !== undefined ? normalizeTeamProfileId(profileId) : undefined;
+  if (profileId !== undefined && !normalizedId) {
+    return { ok: false, target, configPath, error: `Invalid team profile ID "${profileId}".` };
+  }
   const resolved = resolveWritablePath(configPath, target === "shared");
   if (!resolved.ok) return { ok: false, target, configPath, error: resolved.error };
   if (!resolved.exists && value === null && target === "shared") {
     return { ok: true, target, configPath };
   }
+  const serialized = value === null ? null : serializeTeamSlot(value);
   const res = await updateJsonObjectFileLocked({
     filePath: resolved.writablePath,
     symlinkPolicy: target === "shared" ? "pre-resolved" : "refuse",
     mutate: (current) => {
       const next: Record<string, unknown> = { ...current };
-      applyTeamRolePatch(next, target, role, value);
+      applyTeamSlotFieldPatch(next, target, role, serialized, normalizedId);
       return { next, result: undefined };
     },
   });
@@ -102,7 +146,12 @@ export async function persistTeamPlanHandoffDefault(
   configPath: string,
   target: TeamConfigTarget,
   mode: TeamPlanHandoffMode | null,
+  profileId?: string,
 ): Promise<PersistTeamResult> {
+  const normalizedId = profileId !== undefined ? normalizeTeamProfileId(profileId) : undefined;
+  if (profileId !== undefined && !normalizedId) {
+    return { ok: false, target, configPath, error: `Invalid team profile ID "${profileId}".` };
+  }
   const resolved = resolveWritablePath(configPath, target === "shared");
   if (!resolved.ok) return { ok: false, target, configPath, error: resolved.error };
   const res = await updateJsonObjectFileLocked({
@@ -110,15 +159,119 @@ export async function persistTeamPlanHandoffDefault(
     symlinkPolicy: target === "shared" ? "pre-resolved" : "refuse",
     mutate: (current) => {
       const next: Record<string, unknown> = { ...current };
-      const existing = isRecord(next.team) ? { ...next.team } : {};
-      if (mode === null) {
-        if (target === "local") existing.planHandoff = null;
-        else delete existing.planHandoff;
+      applyTeamSlotFieldPatch(next, target, "planHandoff", mode, normalizedId);
+      return { next, result: undefined };
+    },
+  });
+  if (!res.ok) return { ok: false, target, configPath, error: res.error };
+  return { ok: true, target, configPath };
+}
+
+export async function persistTeamDefaultProfile(
+  configPath: string,
+  target: TeamConfigTarget,
+  profileId: string | null,
+): Promise<PersistTeamResult> {
+  const normalizedId = profileId === null ? null : normalizeTeamProfileId(profileId);
+  if (profileId !== null && !normalizedId) {
+    return { ok: false, target, configPath, error: `Invalid team profile ID "${profileId}".` };
+  }
+  const resolved = resolveWritablePath(configPath, target === "shared");
+  if (!resolved.ok) return { ok: false, target, configPath, error: resolved.error };
+  if (!resolved.exists && normalizedId === null && target === "shared") {
+    return { ok: true, target, configPath };
+  }
+  const res = await updateJsonObjectFileLocked({
+    filePath: resolved.writablePath,
+    symlinkPolicy: target === "shared" ? "pre-resolved" : "refuse",
+    mutate: (current) => {
+      const next: Record<string, unknown> = { ...current };
+      const team = isRecord(next.team) ? { ...next.team } : {};
+      if (normalizedId === null) {
+        if (target === "local") team.default = null;
+        else delete team.default;
       } else {
-        existing.planHandoff = mode;
+        team.default = normalizedId;
       }
-      if (Object.keys(existing).length === 0) delete next.team;
-      else next.team = existing;
+      if (Object.keys(team).length === 0) delete next.team;
+      else next.team = team;
+      return { next, result: undefined };
+    },
+  });
+  if (!res.ok) return { ok: false, target, configPath, error: res.error };
+  return { ok: true, target, configPath };
+}
+
+export async function persistTeamProfileUpsert(
+  configPath: string,
+  target: TeamConfigTarget,
+  profileId: string,
+  profile: TeamProfileConfig,
+): Promise<PersistTeamResult> {
+  const normalizedId = normalizeTeamProfileId(profileId);
+  if (!normalizedId) {
+    return { ok: false, target, configPath, error: `Invalid team profile ID "${profileId}".` };
+  }
+  const resolved = resolveWritablePath(configPath, target === "shared");
+  if (!resolved.ok) return { ok: false, target, configPath, error: resolved.error };
+  const serialized = serializeTeamProfile(profile);
+  const res = await updateJsonObjectFileLocked({
+    filePath: resolved.writablePath,
+    symlinkPolicy: target === "shared" ? "pre-resolved" : "refuse",
+    mutate: (current) => {
+      const next: Record<string, unknown> = { ...current };
+      const team = isRecord(next.team) ? { ...next.team } : {};
+      const profiles = isRecord(team.profiles) ? { ...team.profiles } : {};
+      const existingKey = findMatchingProfileKey(profiles, normalizedId);
+      if (existingKey !== normalizedId) delete profiles[existingKey];
+      profiles[normalizedId] = serialized;
+      team.profiles = profiles;
+      next.team = team;
+      return { next, result: undefined };
+    },
+  });
+  if (!res.ok) return { ok: false, target, configPath, error: res.error };
+  return { ok: true, target, configPath };
+}
+
+export async function deleteTeamProfile(
+  configPath: string,
+  target: TeamConfigTarget,
+  profileId: string,
+): Promise<PersistTeamResult> {
+  const normalizedId = normalizeTeamProfileId(profileId);
+  if (!normalizedId) {
+    return { ok: false, target, configPath, error: `Invalid team profile ID "${profileId}".` };
+  }
+  const resolved = resolveWritablePath(configPath, target === "shared");
+  if (!resolved.ok) return { ok: false, target, configPath, error: resolved.error };
+  if (!resolved.exists) return { ok: true, target, configPath };
+  const res = await updateJsonObjectFileLocked({
+    filePath: resolved.writablePath,
+    symlinkPolicy: target === "shared" ? "pre-resolved" : "refuse",
+    mutate: (current) => {
+      const next: Record<string, unknown> = { ...current };
+      if (!isRecord(next.team)) return { result: undefined };
+      const team = { ...next.team };
+      let changed = false;
+      if (isRecord(team.profiles)) {
+        const profiles = { ...team.profiles };
+        for (const key of Object.keys(profiles)) {
+          if (key.trim().toLowerCase() === normalizedId) {
+            delete profiles[key];
+            changed = true;
+          }
+        }
+        if (Object.keys(profiles).length === 0) delete team.profiles;
+        else team.profiles = profiles;
+      }
+      if (typeof team.default === "string" && team.default.trim().toLowerCase() === normalizedId) {
+        delete team.default;
+        changed = true;
+      }
+      if (!changed) return { result: undefined };
+      if (Object.keys(team).length === 0) delete next.team;
+      else next.team = team;
       return { next, result: undefined };
     },
   });

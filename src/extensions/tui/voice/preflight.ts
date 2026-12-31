@@ -16,6 +16,7 @@ import {
   resolveVoiceSttAvailability,
 } from "../../../core/tui/voice/stt-auth.js";
 import { isInteractiveTuiMode, readSelectedModel } from "../../session/branch-state.js";
+import { resolveSessionTeam } from "../../router/team/session-state.js";
 import { type WidgetUiLike, formatPrimaryToggleKeyLabel } from "./bar-host.js";
 
 export interface FromVoicePolishPayload {
@@ -147,6 +148,7 @@ export function preflightVoicePolish(args: {
   readonly resolvedCfg: ConfigResolveResult;
   readonly options?: PolishDraftOptions;
   readonly priorToggleRaw?: string;
+  readonly env?: NodeJS.ProcessEnv;
 }): PolishPreflightResult {
   const { ctx, uiPromptActive, resolvedCfg, options, priorToggleRaw } = args;
   if (!isInteractiveTuiMode(ctx)) {
@@ -169,9 +171,10 @@ export function preflightVoicePolish(args: {
     }
     return { ok: false, notice: { level: "info", message: unsupported } };
   }
+  const activeTeamSlots = resolveSessionTeam(ctx, resolvedCfg.effective.team, args.env).slots;
   const modelRes = resolveVoicePolishModel({
     configuredModelRef: voiceCfg.polishModel,
-    teamFastModelRef: resolvedCfg.effective.team.fast?.model,
+    teamFastModelRef: activeTeamSlots.fast?.model,
     sessionModel: readSelectedModel(ctx),
     registry: ctx.modelRegistry,
     routingRoutes: resolvedCfg.effective.routing?.routes ?? [],

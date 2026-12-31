@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveLocalConfigPath, resolveSharedConfigPath, resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
+import { clearEffectiveConfigCache, resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../../../core/config-schema.js";
 import { persistAdvisorConfig, resolveAdvisorTarget } from "../../../core/config/advisor/config.js";
 import { formatAdvisorStatusText } from "../../../core/config/advisor/render.js";
@@ -21,6 +22,7 @@ import {
   syncAdvisorUiStatus,
   updateSessionAdvisorOverride,
 } from "./state.js";
+import { resolveSessionTeam } from "../team/session-state.js";
 
 export { registerAdvisorManualRenderer };
 
@@ -125,12 +127,24 @@ async function maybePersistAdvisorModel(args: {
     return;
   }
   const teaHome = resolveTeaHome(env);
+  const activeTeam = resolveSessionTeam(
+    ctx,
+    resolveEffectiveConfigCached(teaHome, ctx.cwd || process.cwd(), env).effective.team,
+    env,
+  );
   const targetPath =
     saveChoice.saveTarget === "shared" ? resolveSharedConfigPath(teaHome, env) : resolveLocalConfigPath(teaHome);
-  const savedTeam = await persistTeamRoleUpdate(targetPath, saveChoice.saveTarget, "advisor", {
-    model,
-    ...(effort ? { effort } : {}),
-  });
+  const savedTeam = await persistTeamRoleUpdate(
+    targetPath,
+    saveChoice.saveTarget,
+    "advisor",
+    {
+      model,
+      ...(effort ? { effort } : {}),
+    },
+    activeTeam.profileId,
+  );
+  clearEffectiveConfigCache();
   if (runtime.sessionEpoch !== epoch || signal.aborted) return;
   if (!savedTeam.ok) {
     safeNotifyAdvisor(ctx, `${sessionSummary} Failed to save: ${savedTeam.error}`, "warning");

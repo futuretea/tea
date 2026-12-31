@@ -134,7 +134,7 @@ tea trust revoke [path]
 
 ### 4. Team Roles, Smart Routing, Advisor & Web Tools
 
-- **Role-Based Team Models (`/team`)**: Configure every phase and specialist role from one place (interactively via the 3-tab `/team` panel—`Team`, `Routes`, `Advanced`—or via `team` in Layer 2–3 config). Assign either a physical model (`provider/model` + effort) or a named Smart Route (`tea/<id>`) to each of 7 roles with automatic inheritance:
+- **Role-Based Multi-Team Models (`/team`)**: Pre-configure multiple self-contained team profiles under `team.profiles` (with optional `team.default`, backward compatible with flat `team.*`) and switch per session via `tea --team <id>`, `TEA_TEAM=<id>`, `/team use <id>`, or the 4-tab `/team` panel (`Team`, `Profiles`, `Routes`, `Advanced`)—persisted per session branch across `tea -r`/`tea -c` without mutating global `settings.json`. Assign either a physical model (`provider/model` + effort) or a named Smart Route (`tea/<id>`) to each of 7 roles with automatic internal inheritance:
   - **`leader`** (main session orchestrator & planner, synced with `<TEA_HOME>/settings.json`)
   - **`worker`** (inherits `leader`; powers `@worker` subagents and `/plan approve` execution handoff)
   - **`advisor`** (inherits `leader`; tool-free consultant with `noEconomy: true`)
@@ -309,7 +309,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 
 | Command | Purpose |
 |---|---|
-| `/team [status \| set <role> <model\|tea/route> [effort] [--save=shared\|local] \| clear <role> \| help]` | Open the 3-tab `/team` model & route control panel (`Team` / `Routes` / `Advanced`) or manage role assignments (`leader`, `worker`, `advisor`, `reviewer`, `plan-reviewer`, `security-reviewer`, `fast`) |
+| `/team [use <id> \| list \| status \| default <id\|clear> \| create <id> \| delete <id> \| reset \| set <role> <model\|tea/route> [effort] [--team <id>] [--save=shared\|local] \| clear <role> \| help]` | Open the 4-tab `/team` control panel (`Team` / `Profiles` / `Routes` / `Advanced`), switch or manage pre-configured team profiles per session, or assign role models |
 | `/model [query \| refresh \| sync [provider]]` | Open grouped model picker (`Ctrl+L`), refresh remote catalogs, or sync `/v1/models` into `<TEA_HOME>/models.json` |
 | `/effort [<level> \| status]` | Switch main-session reasoning effort (on virtual routes prints a `/route pin` hint) |
 | `/route [status \| pin <primary\|economy\|auto> \| explain \| help]` | Inspect route cost/turns, pin the branch tier, or explain recent routing decisions |

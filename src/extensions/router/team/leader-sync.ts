@@ -7,6 +7,7 @@ import { resolveLocalConfigPath, resolveSharedConfigPath, resolveTeaHome } from 
 import {
   inspectTeamRoleLayerSources,
   parseTeaRouteIdFromRef,
+  resolveDefaultTeamProfile,
   resolveGlobalTeamConfig,
 } from "../../../core/config/routing/team-config.js";
 import { persistTeamRoleUpdate } from "../../../core/config/routing/team-store.js";
@@ -19,11 +20,18 @@ export async function syncDeclaredTeamLeaderIfPresent(
   modelRef: string,
   effort?: SubagentEffort,
 ): Promise<string | undefined> {
-  const sources = inspectTeamRoleLayerSources(teaHome, env);
+  const defaultTeam = resolveDefaultTeamProfile(resolveGlobalTeamConfig(teaHome, env).team);
+  const sources = inspectTeamRoleLayerSources(teaHome, env, defaultTeam.profileId);
   if (!sources.shared.leader && !sources.local.leader) return undefined;
   const target = sources.local.leader ? "local" : "shared";
   const path = target === "local" ? resolveLocalConfigPath(teaHome) : resolveSharedConfigPath(teaHome, env);
-  const res = await persistTeamRoleUpdate(path, target, "leader", { model: modelRef, ...(effort ? { effort } : {}) });
+  const res = await persistTeamRoleUpdate(
+    path,
+    target,
+    "leader",
+    { model: modelRef, ...(effort ? { effort } : {}) },
+    defaultTeam.profileId,
+  );
   if (!res.ok) return res.error;
   clearEffectiveConfigCache();
   return undefined;
@@ -34,9 +42,10 @@ export async function syncDeclaredTeamLeaderEffortIfPresent(
   env: NodeJS.ProcessEnv,
   effort: SubagentEffort,
 ): Promise<string | undefined> {
-  const sources = inspectTeamRoleLayerSources(teaHome, env);
+  const defaultTeam = resolveDefaultTeamProfile(resolveGlobalTeamConfig(teaHome, env).team);
+  const sources = inspectTeamRoleLayerSources(teaHome, env, defaultTeam.profileId);
   if (!sources.local.leader && !sources.shared.leader) return undefined;
-  const leaderSlot = resolveGlobalTeamConfig(teaHome, env).team.leader;
+  const leaderSlot = defaultTeam.slots.leader;
   if (!leaderSlot?.model || parseTeaRouteIdFromRef(leaderSlot.model)) return undefined;
   return syncDeclaredTeamLeaderIfPresent(teaHome, env, leaderSlot.model, effort);
 }

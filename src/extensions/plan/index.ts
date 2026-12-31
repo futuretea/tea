@@ -96,7 +96,7 @@ async function enterPlanningPhase(
   prompt?: string,
 ): Promise<{ ok: true; state: PlanBranchState; planPath: string } | { ok: false; error: string }> {
   const prevState = readSessionPlanState(ctx);
-  await restorePlanLeaderModelIfNeeded(pi, ctx, prevState);
+  await restorePlanLeaderModelIfNeeded(pi, ctx, prevState, env);
   const teaHome = resolveTeaHome(env);
   const planId = createPlanId();
   const prepared = ensureManagedPlanDir(teaHome, planId);
@@ -249,9 +249,15 @@ async function handleReviseSubcommand(params: {
   applyPlanRevision(pi, ctx, runtime, feedback);
 }
 
-async function exitPlanMode(pi: ExtensionAPI, ctx: ExtensionContext, runtime: PlanRuntime, state: PlanBranchState): Promise<void> {
+async function exitPlanMode(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  runtime: PlanRuntime,
+  state: PlanBranchState,
+): Promise<void> {
   cancelActiveReview(runtime);
-  const restored = await restorePlanLeaderModelIfNeeded(pi, ctx, state);
+  const restored = await restorePlanLeaderModelIfNeeded(pi, ctx, state, env);
   const idle: PlanBranchState = { phase: "idle", revision: state.revision };
   persistSessionPlanState(pi, idle);
   syncPlanUiStatus(ctx, idle, true);
@@ -302,7 +308,7 @@ async function runZeroArgPlanSubcommand(params: {
   head: string; pi: ExtensionAPI; ctx: ExtensionContext; env: NodeJS.ProcessEnv; runtime: PlanRuntime; state: PlanBranchState;
 }): Promise<void> {
   const { head, pi, ctx, env, runtime, state } = params;
-  if (head === "exit" || head === "off") { await exitPlanMode(pi, ctx, runtime, state); return; }
+  if (head === "exit" || head === "off") { await exitPlanMode(pi, ctx, env, runtime, state); return; }
   if (head === "show") { await presentPlanPanel({ pi, ctx, env, runtime, state, mode: state.phase === "reviewing" ? "review" : "view" }); return; }
   reportPlanStatus(ctx, env, state);
 }

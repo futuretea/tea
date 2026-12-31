@@ -5,6 +5,7 @@ import {
   type TeamConfig,
   type TeamRoleKey,
   type TeamSlotConfig,
+  type TeamSlotsConfig,
 } from "../../config-schema.js";
 import {
   type RoutingModelDescriptor,
@@ -55,6 +56,7 @@ export type ResolvedTeamTarget<TModel extends RoutingModelDescriptor = RoutingMo
   | { readonly ok: false; readonly error: string };
 
 export interface DoctorTeamModelCheck {
+  readonly profileId?: string;
   readonly role: TeamRoleKey;
   readonly model: string;
   readonly kind: "physical" | "route";
@@ -73,7 +75,7 @@ const ROLE_INHERITANCE_CHAIN: Readonly<Record<TeamRoleKey, readonly TeamRoleKey[
 };
 
 export function resolveInheritedTeamSlot(args: {
-  readonly team: TeamConfig;
+  readonly team: TeamSlotsConfig;
   readonly role: TeamRoleKey;
   readonly leaderFallback?: TeamSlotConfig;
 }): InheritedTeamSlotResolution {
@@ -239,11 +241,27 @@ export function areModelTargetsEquivalent(
   return ea === eb;
 }
 
-export function collectTeamDoctorTargets(team: TeamConfig): Array<{ role: TeamRoleKey; slot: TeamSlotConfig }> {
-  const out: Array<{ role: TeamRoleKey; slot: TeamSlotConfig }> = [];
+export interface TeamDoctorTarget {
+  readonly profileId?: string;
+  readonly role: TeamRoleKey;
+  readonly slot: TeamSlotConfig;
+}
+
+export function collectTeamDoctorTargets(team: TeamConfig): TeamDoctorTarget[] {
+  const out: TeamDoctorTarget[] = [];
   for (const role of TEAM_ROLE_KEYS) {
     const slot = team[role];
     if (slot?.model) out.push({ role, slot });
+  }
+  if (team.profiles) {
+    for (const profileId of Object.keys(team.profiles).sort()) {
+      const profile = team.profiles[profileId];
+      if (!profile) continue;
+      for (const role of TEAM_ROLE_KEYS) {
+        const slot = profile[role];
+        if (slot?.model) out.push({ profileId, role, slot });
+      }
+    }
   }
   return out;
 }
@@ -254,8 +272,9 @@ export function evaluateTeamDoctorChecks<TModel extends RoutingModelDescriptor>(
   registry: RoutingModelRegistryLike<TModel>,
 ): DoctorTeamModelCheck[] {
   const targets = collectTeamDoctorTargets(team);
-  return targets.map(({ role, slot }) => {
+  return targets.map(({ profileId, role, slot }) => {
     const isRoute = Boolean(parseTeaRouteIdFromRef(slot.model));
+    const label = profileId ? `Team "${profileId}" "${role}"` : `Team "${role}"`;
     const resolved = resolveTeamTargetModel({
       modelRef: slot.model,
       effort: slot.effort,
@@ -263,10 +282,14 @@ export function evaluateTeamDoctorChecks<TModel extends RoutingModelDescriptor>(
       routes,
       registry,
       allowVirtualTeaRoute: true,
-      label: `Team "${role}"`,
+      label,
     });
-    return resolved.ok
-      ? { role, model: slot.model, kind: isRoute ? "route" : "physical", ok: true }
-      : { role, model: slot.model, kind: isRoute ? "route" : "physical", ok: false, error: resolved.error };
+    const base = {
+      ...(profileId ? { profileId } : {}),
+      role,
+      model: slot.model,
+      kind: (isRoute ? "route" : "physical") as "route" | "physical",
+    };
+    return resolved.ok ? { ...base, ok: true } : { ...base, ok: false, error: resolved.error };
   });
 }

@@ -5,7 +5,7 @@ import { updateJsonObjectFileLocked, validateRegularFileNoSymlink } from "../fs-
 import { syncUserAgentsSkillsIsolation } from "./bundled-packs.js";
 import { syncDefaultTeaTheme } from "./bundled-themes.js";
 import { syncThinkingSetting } from "./display-config.js";
-import { parseTeaRouteIdFromRef } from "./routing/team-config.js";
+import { parseTeaRouteIdFromRef, resolveDefaultTeamProfile } from "./routing/team-config.js";
 
 const NON_EXECUTABLE_PI_KEY_SET = new Set<string>(NON_EXECUTABLE_PI_KEYS);
 
@@ -56,7 +56,7 @@ function syncTeamLeaderModel(
   effective: TeaEffectiveConfig,
   syncedKeys: string[],
 ): void {
-  const leader = effective.team.leader;
+  const leader = resolveDefaultTeamProfile(effective.team).slots.leader;
   if (!leader?.model) return;
   const slashIdx = leader.model.indexOf("/");
   if (slashIdx <= 0 || slashIdx >= leader.model.length - 1) return;

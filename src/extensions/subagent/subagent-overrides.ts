@@ -8,7 +8,7 @@ import {
 import {
   type SubagentCapability,
   type SubagentEffort,
-  type TeamConfig,
+  type TeamSlotsConfig,
   type TeamSubagentRole,
   VALID_SUBAGENT_EFFORTS,
 } from "../../core/config-schema.js";
@@ -213,7 +213,7 @@ function resolveInheritedParentSubagentModel(args: {
 
 function resolveSubagentTargetRef(args: {
   card?: Pick<DiscoveredAgentCard, "name" | "model" | "teamRole">;
-  team?: TeamConfig;
+  team?: TeamSlotsConfig;
   inferredRole?: TeamSubagentRole;
   overrides: SubagentSessionOverrides;
 }): string | undefined {
@@ -230,7 +230,7 @@ function resolveSubagentTargetRef(args: {
 
 export function resolveEffectiveSubagentModel(args: {
   card?: Pick<DiscoveredAgentCard, "name" | "model" | "teamRole">;
-  team?: TeamConfig;
+  team?: TeamSlotsConfig;
   skillRoles?: readonly TeamSubagentRole[];
   workflowReadonly?: boolean;
   overrides: SubagentSessionOverrides;
@@ -272,7 +272,7 @@ export function resolveEffectiveSubagentModel(args: {
 
 export function resolveEffectiveSubagentEffort(args: {
   card?: Pick<DiscoveredAgentCard, "name" | "effort" | "teamRole">;
-  team?: TeamConfig;
+  team?: TeamSlotsConfig;
   inferredTeamRole?: TeamSubagentRole;
   overrides: SubagentSessionOverrides;
   parentThinkingLevel: unknown;

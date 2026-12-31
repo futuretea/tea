@@ -505,7 +505,7 @@ export class VoiceController {
   async polishDraft(ctx: ExtensionContext, options?: PolishDraftOptions, prefetchedPaths?: readonly string[]): Promise<boolean> {
     this.activeCtx = ctx;
     const preflight = preflightVoicePolish({
-      ctx, uiPromptActive: this.uiPromptActive, resolvedCfg: this.readEffective(ctx), options, priorToggleRaw: this.toggleState?.raw,
+      ctx, uiPromptActive: this.uiPromptActive, resolvedCfg: this.readEffective(ctx), options, priorToggleRaw: this.toggleState?.raw, env: this.env,
     });
     if (!preflight.ok) {
       if (preflight.fallbackRawFull && preflight.voiceCfg) this.showRawPreview(ctx, preflight.voiceCfg, preflight.fallbackRawFull);

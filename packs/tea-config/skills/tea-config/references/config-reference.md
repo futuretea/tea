@@ -8,6 +8,7 @@ Complete reference for `@futuretea/tea` configuration layers, keys, defaults, an
 |---|---|
 | `TEA_HOME` | Profile directory (default `~/.tea`, injected as `PI_CODING_AGENT_DIR`) |
 | `TEA_CONFIG` | Shared Layer 2 config path (default `<TEA_HOME>/tea.config.json`) |
+| `TEA_TEAM` | Default pre-configured team profile ID for new sessions (overridden by `tea --team <id>` and branch-persisted `/team use`) |
 | Layer 3 local config | `<TEA_HOME>/tea.local.json` |
 | Layer 4 project config | `<repo>/.tea/config.json` (evaluated in-memory per `(teaHome, cwd)`) |
 | Pi synced settings | `<TEA_HOME>/settings.json` (synced on `tea` launch from Layer 2–3 `piSettings`) |
@@ -196,25 +197,43 @@ Controls compaction-boundary prompt-cache and anti-amnesia optimizations (Layers
 
 ### `team`
 
-Role-based model assignment for the entire Tea team (Layers 2–3 only; stripped in Layer 4 `.tea/config.json`). Every role accepts a string shorthand (`"<provider>/<modelId>"` or `"tea/<routeId>"`), an object `{ "model": "...", "effort"?: "..." }`, or `null` in Layer 3 (`tea.local.json`) to clear a Layer 2 override back to inheritance. Manage interactively via `/team` (3-tab panel: `Team` / `Routes` / `Advanced`, live editing, inline `←`/`→` effort stepping, single-key `s` save-scope toggle between `tea.local.json` and `tea.config.json`, and visual Smart Route builder) or CLI subcommands `/team [status | set <role> <provider/model|tea/route> [effort] [--save=shared|local] | clear <role> [--save=shared|local] | help]`.
+Role-based model assignment with support for multiple pre-configured, self-contained team profiles (Layers 2–3 only; stripped in Layer 4 `.tea/config.json`). Every role accepts a string shorthand (`"<provider>/<modelId>"` or `"tea/<routeId>"`), an object `{ "model": "...", "effort"?: "..." }`, or `null` in Layer 3 (`tea.local.json`) to clear a Layer 2 override back to inheritance. Manage interactively via `/team` (4-tab panel: `Team` / `Profiles` / `Routes` / `Advanced`, live editing, inline `←`/`→` effort stepping, single-key `s` save-scope toggle between `tea.local.json` and `tea.config.json`, team switcher/creator, and visual Smart Route builder), launch with `tea --team <id>` or `TEA_TEAM=<id>`, or run `/team [use <id> | list | status | default <id|clear> | create <id> [--from <src>] [--name <label>] | delete <id> | reset | set <role> <provider/model|tea/route> [effort] [--team <id>] [--save=shared|local] | clear <role> [--team <id>] [--save=shared|local] | help]`.
 
 ```json
 {
   "team": {
-    "leader": { "model": "tea/leader-ha", "effort": "high" },
-    "worker": { "model": "tea/worker-auto" },
-    "advisor": { "model": "anthropic/claude-opus-4-6", "effort": "high" },
-    "reviewer": { "model": "openai/gpt-5.4", "effort": "high" },
-    "planReviewer": null,
-    "securityReviewer": { "model": "anthropic/claude-opus-4-6", "effort": "high" },
-    "fast": "anthropic/claude-haiku-4-5",
-    "planHandoff": "compact"
+    "default": "claude",
+    "profiles": {
+      "claude": {
+        "name": "Claude Full-Stack",
+        "leader": { "model": "tea/leader-ha", "effort": "high" },
+        "worker": { "model": "tea/worker-auto" },
+        "advisor": { "model": "anthropic/claude-opus-4-6", "effort": "high" },
+        "reviewer": { "model": "openai/gpt-5.4", "effort": "high" },
+        "planReviewer": null,
+        "securityReviewer": { "model": "anthropic/claude-opus-4-6", "effort": "high" },
+        "fast": "anthropic/claude-haiku-4-5",
+        "planHandoff": "compact"
+      },
+      "codex": {
+        "name": "OpenAI / Codex",
+        "leader": { "model": "openai/gpt-5.4", "effort": "high" },
+        "worker": { "model": "openai/gpt-5.4-codex", "effort": "medium" },
+        "advisor": { "model": "anthropic/claude-opus-4-6", "effort": "high" },
+        "fast": "openai/gpt-5-mini"
+      }
+    }
   }
 }
 ```
 
-- **7 semantic roles & inheritance DAG**:
-  - `leader`: Main session orchestrator & planner. Bidirectionally synced with `<TEA_HOME>/settings.json` (`defaultProvider`/`defaultModel`/`defaultThinkingLevel`) on startup sync and when saved via `/model` or `/team`.
+- **Multiple pre-configured teams (`team.default` & `team.profiles.<id>`)**:
+  - Top-level `team.{leader, worker, ...}` remains 100% backward compatible as the implicit `"default"` base team when `team.default` is unset.
+  - Each profile under `team.profiles.<id>` (safe ID `[a-z0-9][a-z0-9._-]*`) is **self-contained**: unset roles inherit strictly within that team's own role DAG and never leak from top-level `team.*` or other teams. Layer 3 merges profile-by-profile onto Layer 2 (`null` deletes a profile or clears a role).
+  - `team.default` sets the default named profile for new sessions (validated offline by `tea doctor`; its `leader` syncs with `<TEA_HOME>/settings.json`).
+  - **Session isolation & flexible switching**: Start sessions with `tea --team <id>` or `TEA_TEAM=<id>`, or switch mid-session via `/team use <id>` or `/team` → `Profiles`. Selection persists per branch (`tea-team-selection`, restored on `tea -r`/`tea -c`/`/tree`/`/fork`), switches only the active session's main model to the team's `leader` without modifying global `<TEA_HOME>/settings.json`, shows a `team: <id>` badge in the footer, and applies across subagents, `/plan`, `/advisor`, prompt suggestions, `/btw`, and `/polish`.
+- **7 semantic roles & inheritance DAG (per team)**:
+  - `leader`: Main session orchestrator & planner. The global default team's `leader` is bidirectionally synced with `<TEA_HOME>/settings.json` (`defaultProvider`/`defaultModel`/`defaultThinkingLevel`).
   - `worker` (inherits `leader`): Coding & fix execution for the built-in `@worker` subagent and `/plan approve` main-session handoff.
   - `advisor` (inherits `leader`): Tool-free second-opinion consultant used by the `advisor` tool and `/advisor ask`. Enforces `noEconomy: true` on `tea/<id>` routes. Auto-activates in the main session ONLY when the active execution `(model, effectiveEffort)` differs from Advisor's primary `(model, effectiveEffort)`.
   - `reviewer` (inherits `leader`): General work/code review for `@code-reviewer`, custom subagents declaring `role: "reviewer"`, and granted skills declaring `role: reviewer` in `SKILL.md` frontmatter. Enforces `noEconomy: true` on `tea/<id>` routes.
@@ -222,7 +241,7 @@ Role-based model assignment for the entire Tea team (Layers 2–3 only; stripped
   - `securityReviewer` (inherits `reviewer` → `leader`): Security audit for `@security-reviewer`, `role: "securityReviewer"` subagents, and granted skills declaring `role: security-reviewer` in `SKILL.md` frontmatter. Enforces `noEconomy: true`.
   - `fast` (independent, does **not** inherit `leader`): Utility fast model automatically inherited by `promptSuggestion.model`, `voice.polishModel`, and Advisor context summarization whenever their explicit overrides are omitted.
 - `planHandoff` (optional `"compact" | "keep"`, default `"compact"`): controls `/plan approve` context handling when switching the main session to a distinct `team.worker` model. `"compact"` starts Worker with a clean post-approval context window (0 LLM calls, preserving full transcript in JSONL via a `tea-plan-handoff` marker) while `"keep"` carries the full planning transcript. Override per approval via `Y` in the review panel or `/plan approve --keep` / `--compact`. `/plan exit` or starting a new `/plan` restores `leader`.
-- **Validation**: Every configured role target must resolve to an authenticated physical model or a valid `tea/<routeId>` (validated offline by `tea doctor`).
+- **Validation**: Every configured role target across top-level `team` and all `team.profiles.*` (plus `team.default`) must resolve to an authenticated physical model or a valid `tea/<routeId>` (validated offline by `tea doctor`).
 
 ### `routing`
 

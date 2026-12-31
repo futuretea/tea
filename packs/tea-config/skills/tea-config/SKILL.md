@@ -25,7 +25,7 @@ For exact key names, valid enums, `piSettings` allowlist, and copy-paste JSON sn
 
 | User Goal | Preferred Path / Target | Takes Effect |
 |---|---|---|
-| Configure team role models (`leader`, `worker`, `advisor`, `reviewer`, `planReviewer`, `securityReviewer`, `fast`) or `/plan` handoff | `/team` (3-tab panel) or `/team set <role> <model\|tea/route> [effort]` or `team` in Layer 2/3 | Immediate (`/team` / `/team set`) |
+| Configure or switch pre-configured team profiles (`team.default` + `team.profiles`), role models (`leader`, `worker`, `advisor`, `reviewer`, `planReviewer`, `securityReviewer`, `fast`), or `/plan` handoff | `/team` (4-tab panel: `Team` / `Profiles` / `Routes` / `Advanced`), `/team use <id>`, `tea --team <id>`, `TEA_TEAM=<id>`, or `team` in Layer 2/3 | Immediate (`/team` / `/team use` / `/team set`) |
 | Switch main-session default model or effort | `/model` (`Ctrl+L`), `/team` (`Leader`), or `/effort` (syncs `<TEA_HOME>/settings.json` & `team.leader`) | Immediate (and future sessions) |
 | Refresh remote catalogs or sync new provider `/v1/models` | `Ctrl+R` in `/model`, `/model refresh`, or `/model sync [provider]` (writes `<TEA_HOME>/models.json`) | Immediate |
 | Change per-agent subagent model or effort (and save) | `/team` (for role defaults) or `/agents` dashboard (`m`/`e`) / `/agents model @<role>` / `/agents effort @<role>` | Next subagent call |
@@ -45,7 +45,7 @@ For exact key names, valid enums, `piSettings` allowlist, and copy-paste JSON sn
 | Toggle guardrails (`readonly`, `gitWriteAuth`, `secretDrop`, `protectWorkflowState`, `streamLoopGuard`, `streamInactivityWatchdog`, `toolCallRepair`, `deferredToolAutoActivate`, `cacheControlFallback`, `announcedNextStepNudge`, `redactToolOutput`, `staleWriteCheck`, `runawayGuard`, `toolOutputCapBytes`, `rtkBridge`, `protectedPaths`, `prefixRules`) | `guardrails` in Layer 2/3 (or `protectedPaths` in Layer 4) | Next turn / immediate |
 | Add a repository quality gate | `gates` in `<repo>/.tea/config.json`, then `tea trust approve <repo>` | Next `before_settle` / `pre_commit` / `/gate` |
 | Configure Pi UI/runtime settings (`theme`, `hideThinkingBlock`, `cacheWarming`, `compaction`, etc.) | `piSettings` in Layer 2/3 | Restart `tea` |
-| Override binaries, timeouts, profile directory, suggestions, or update checks via env | Env vars (`TEA_HOME`, `TEA_CONFIG`, `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_MCP_HOME`, `TEA_GUARD_BIN`, `TEA_MEMORY_BIN`, `TEA_MEMORY_HOME`, `TEA_WORKFLOW_BIN`, `TEA_LENS_BIN`, `TEA_LENS_HOME`, `TEA_HTML_BIN`, `HERDR_BIN_PATH`, `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`, `PI_OFFLINE`, `npm_config_registry`, `TEA_NO_AUTO_UPDATE`, `TEA_PROMPT_SUGGESTIONS`) | New shell / restart `tea` |
+| Override binaries, timeouts, profile directory, default team, suggestions, or update checks via env | Env vars (`TEA_HOME`, `TEA_CONFIG`, `TEA_TEAM`, `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_MCP_HOME`, `TEA_GUARD_BIN`, `TEA_MEMORY_BIN`, `TEA_MEMORY_HOME`, `TEA_WORKFLOW_BIN`, `TEA_LENS_BIN`, `TEA_LENS_HOME`, `TEA_HTML_BIN`, `HERDR_BIN_PATH`, `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`, `PI_OFFLINE`, `npm_config_registry`, `TEA_NO_AUTO_UPDATE`, `TEA_PROMPT_SUGGESTIONS`) | New shell / restart `tea` |
 
 ## Safe Edit Workflow
 

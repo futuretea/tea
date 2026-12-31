@@ -20,7 +20,15 @@ import {
   type TeamRoleDisplayRow,
   type TeamRowSection,
 } from "./panel-state.js";
-import { ROUTE_EDITOR_FIELDS, type RouteEditorFieldId, type RouteEditorState } from "./route-editor-state.js";
+import {
+  type TeamBodyEntriesResult,
+  type TeamBodyEntry,
+  buildProfileEditorEntries,
+  buildProfilesTabEntries,
+  renderProfileEditorExplainer,
+  renderProfilesTabExplainer,
+} from "./panel-render-profiles.js";
+import { buildRouteEditorEntries, buildRoutesTabEntries } from "./panel-render-routes.js";
 
 export interface TeamPanelRenderOptions {
   readonly terminalRows?: number;
@@ -51,11 +59,21 @@ function shortModelName(ref: string | undefined): string {
   return idx >= 0 && idx < safe.length - 1 ? safe.slice(idx + 1) : safe;
 }
 
+function formatActiveTeamScopeTag(scope: TeamPanelState["snapshot"]["activeTeamScope"], isDefault: boolean): string {
+  if (scope === "session") return "session";
+  if (scope === "cli") return "--team";
+  if (scope === "env") return "TEA_TEAM";
+  return isDefault ? "default" : "base";
+}
+
 function renderStatusHeaderLine(state: TeamPanelState, width: number, theme: FooterThemeAdapter): string {
   const s = state.snapshot;
   const hasError = s.rows.some((r) => Boolean(r.healthError)) || s.routes.some((r) => Boolean(r.healthError));
   const leadIcon = hasError ? theme.fg("error", "!") : theme.fg("success", "●");
-  const leadPart = `${leadIcon} ${theme.fg("text", `Leader: ${sanitizeTerminalInlineText(s.leaderSummary)}`)}`;
+  const safeTeamKey = sanitizeTerminalInlineText(s.activeTeamKey);
+  const scopeTag = formatActiveTeamScopeTag(s.activeTeamScope, s.activeTeamIsDefault);
+  const teamPart = `${leadIcon} ${theme.fg("accent", safeTeamKey)} ${theme.fg("dim", `(${scopeTag})`)}`;
+  const leadPart = theme.fg("text", `Leader: ${sanitizeTerminalInlineText(s.leaderSummary)}`);
   const advPart = !s.advisorEnabled
     ? theme.fg("dim", "Advisor: off")
     : s.advisorActive
@@ -63,8 +81,9 @@ function renderStatusHeaderLine(state: TeamPanelState, width: number, theme: Foo
       : s.advisorStandbyReason === "same-as-current"
         ? theme.fg("muted", "Advisor: standby (same as current)")
         : theme.fg("warning", `Advisor: ${s.advisorStandbyReason ?? "standby"}`);
-  if (width < 72) return clamp(`  ${leadPart}`, width);
-  return clamp(`  ${leadPart}   ${theme.fg("dim", "│")}   ${advPart}`, width);
+  if (width < 60) return clamp(`  ${teamPart}`, width);
+  if (width < 92) return clamp(`  ${teamPart}  ${theme.fg("dim", "│")}  ${leadPart}`, width);
+  return clamp(`  ${teamPart}  ${theme.fg("dim", "│")}  ${leadPart}  ${theme.fg("dim", "│")}  ${advPart}`, width);
 }
 
 function renderTabsBar(
@@ -85,7 +104,11 @@ function renderTabsBar(
     const tab = TEAM_PANEL_TABS[i]!;
     const active = state.tab === tab.id;
     const hovered = state.hoveredTab === tab.id;
-    const suffix = tab.id === "routes" ? ` (${state.snapshot.routes.length})` : "";
+    const suffix = tab.id === "routes"
+      ? ` (${state.snapshot.routes.length})`
+      : tab.id === "profiles"
+        ? ` (${state.snapshot.profiles.length})`
+        : "";
     const plain = active ? `[${tab.label}${suffix}]` : `${tab.label}${suffix}`;
     const w = measureVisibleWidth(plain);
     const styled = active
@@ -100,7 +123,7 @@ function renderTabsBar(
   const left = `  ${parts.join("")}`;
   const savePlain = `Save: ${sanitizeTerminalInlineText(state.snapshot.saveTargetLabel)} [s]`;
   const right = `${theme.fg("dim", "Save: ")}${theme.fg("accent", sanitizeTerminalInlineText(state.snapshot.saveTargetLabel))} ${theme.fg("dim", "[s]")} `;
-  if (width >= 66) {
+  if (width >= 76) {
     const rightW = measureVisibleWidth(savePlain) + 1;
     const startX = Math.max(x + 2, width - rightW);
     return {
@@ -151,15 +174,8 @@ function renderTeamRoleRow(
   return clamp(alignRow(left, right, width), width);
 }
 
-interface BodyEntry {
-  readonly line: string;
-  readonly interactiveRowIndex?: number;
-}
-
-interface BodyEntriesResult {
-  readonly entries: readonly BodyEntry[];
-  readonly focusedLineIndex: number;
-}
+type BodyEntry = TeamBodyEntry;
+type BodyEntriesResult = TeamBodyEntriesResult;
 
 function buildTeamTabEntries(state: TeamPanelState, width: number, theme: FooterThemeAdapter): BodyEntriesResult {
   const entries: BodyEntry[] = [];
@@ -179,115 +195,6 @@ function buildTeamTabEntries(state: TeamPanelState, width: number, theme: Footer
   if (!state.snapshot.hasAnyExplicitSubRole && width >= 64) {
     entries.push({ line: "" });
     entries.push({ line: clamp(`  ${theme.fg("dim", "Tip: All roles inherit Leader. Press Enter on Worker or Work Review to specialize.")}`, width) });
-  }
-  return { entries, focusedLineIndex };
-}
-
-function renderSingleRouteRow(
-  item: TeamPanelState["snapshot"]["routes"][number],
-  focused: boolean,
-  width: number,
-  theme: FooterThemeAdapter,
-): string {
-  const cursor = focused ? theme.bold(theme.fg("accent", "›")) : " ";
-  const dot = item.healthError ? theme.fg("error", "✗") : theme.fg("success", "●");
-  const idLabel = `tea/${sanitizeTerminalInlineText(item.route.id)}`.padEnd(18);
-  const idStyled = focused ? theme.bold(theme.fg("accent", idLabel)) : theme.fg("text", idLabel);
-  const pri = `${shortModelName(item.route.primary.model)}${item.route.primary.effort ? `·${item.route.primary.effort}` : ""}`;
-  const eco = item.route.economy ? `eco:${shortModelName(item.route.economy.model)}` : "HA failover";
-  const fb = item.route.fallback.length > 0 ? `  ${theme.fg("dim", `fb:+${item.route.fallback.length}`)}` : "";
-  const detail = width >= 80
-    ? `${theme.fg("text", pri)}  ${theme.fg("dim", eco)}${fb}`
-    : theme.fg("muted", pri);
-  const left = ` ${cursor} ${dot} ${idStyled} ${detail}`;
-  const usedRight = item.usedByRoles.length > 0 && width >= 96
-    ? `${theme.fg("dim", `used by: ${item.usedByRoles.map((r) => sanitizeTerminalInlineText(r)).join(", ")}`)} `
-    : "";
-  return usedRight ? clamp(alignRow(left, usedRight, width), width) : clamp(left, width);
-}
-
-function buildRoutesTabEntries(state: TeamPanelState, width: number, theme: FooterThemeAdapter): BodyEntriesResult {
-  const entries: BodyEntry[] = [];
-  let focusedLineIndex = 0;
-  if (state.snapshot.routes.length === 0) {
-    entries.push({ line: clamp(`  ${theme.fg("muted", "No smart routes configured yet.")}`, width) });
-    entries.push({ line: clamp(`  ${theme.fg("dim", "Create a route for HA failover (primary + fallback) or 2-tier cost routing.")}`, width) });
-    entries.push({ line: "" });
-  }
-  for (let i = 0; i < state.snapshot.routes.length; i += 1) {
-    if (i === state.routesIndex) focusedLineIndex = entries.length;
-    entries.push({ line: renderSingleRouteRow(state.snapshot.routes[i]!, i === state.routesIndex, width, theme), interactiveRowIndex: i });
-  }
-  const newFocused = state.routesIndex === state.snapshot.routes.length;
-  if (newFocused) focusedLineIndex = entries.length;
-  const newCursor = newFocused ? theme.bold(theme.fg("accent", "›")) : " ";
-  const newLabel = newFocused ? theme.bold(theme.fg("accent", "+ New smart route…")) : theme.fg("accent", "+ New smart route…");
-  const newDesc = width >= 72 ? theme.fg("dim", "  Create HA failover or 2-tier cost strategy") : "";
-  entries.push({ line: clamp(` ${newCursor} ${newLabel}${newDesc}`, width), interactiveRowIndex: state.snapshot.routes.length });
-  return { entries, focusedLineIndex };
-}
-
-function formatStickyTokensLabel(tokens: number | undefined): string {
-  if (tokens === 0) return "off (always allow economy)";
-  if (tokens === undefined) return "20k tokens (default cache guard)";
-  return `${Math.round(tokens / 1000)}k tokens`;
-}
-
-function formatRouteTextField(editor: RouteEditorState, field: "id" | "name", theme: FooterThemeAdapter): { label: string; value: string } {
-  const d = editor.draft;
-  if (field === "id") {
-    if (editor.editingTextField === "id") return { label: "Route ID", value: theme.fg("accent", `${editor.textBuffer}▏`) };
-    return {
-      label: "Route ID",
-      value: d.id ? theme.fg("text", `tea/${sanitizeTerminalInlineText(d.id)}${d.isNew ? "" : " (locked)"}`) : theme.fg("warning", "(press Enter to type ID, e.g. leader-auto)"),
-    };
-  }
-  if (editor.editingTextField === "name") return { label: "Display Name", value: theme.fg("accent", `${editor.textBuffer}▏`) };
-  return {
-    label: "Display Name",
-    value: d.name ? theme.fg("text", sanitizeTerminalInlineText(d.name)) : theme.fg("dim", "(optional display label)"),
-  };
-}
-
-function formatRouteModelValue(model: string | undefined, effort: string | undefined, placeholder: string, theme: FooterThemeAdapter, warn = false): string {
-  if (!model) return theme.fg(warn ? "warning" : "dim", placeholder);
-  return `${theme.fg("text", sanitizeTerminalInlineText(model))}${effort ? theme.fg("warning", ` · ${effort}`) : ""}`;
-}
-
-function formatRouteEditorField(editor: RouteEditorState, field: RouteEditorFieldId, theme: FooterThemeAdapter): { label: string; value: string } {
-  if (field === "id" || field === "name") return formatRouteTextField(editor, field, theme);
-  const d = editor.draft;
-  if (field === "primary") return { label: "Primary Model", value: formatRouteModelValue(d.primaryModel, d.primaryEffort, "(required — press Enter to pick physical model)", theme, true) };
-  if (field === "economy") return { label: "Economy Tier", value: formatRouteModelValue(d.economyModel, d.economyEffort, "(none — pure HA failover, 100% cache-stable)", theme) };
-  if (field === "fallback") {
-    return { label: "Fallback Chain", value: d.fallback.length > 0 ? theme.fg("text", d.fallback.map((f) => shortModelName(f)).join(" → ")) : theme.fg("dim", "(none — Enter to add failover model)") };
-  }
-  if (field === "classifier") return { label: "Classifier", value: formatRouteModelValue(d.classifierModel, undefined, "(local heuristics — Enter to pick classifier)", theme) };
-  if (field === "sticky") return { label: "Cache Sticky", value: theme.fg("accent", formatStickyTokensLabel(d.stickyPrimaryTokens)) };
-  return { label: "Save Route", value: theme.bold(theme.fg("success", "[ Press Enter or Ctrl+S to save ]")) };
-}
-
-function buildRouteEditorEntries(editor: RouteEditorState, width: number, theme: FooterThemeAdapter): BodyEntriesResult {
-  const title = editor.draft.isNew
-    ? "New Smart Route"
-    : `Edit Smart Route: tea/${sanitizeTerminalInlineText(editor.draft.id)}`;
-  const entries: BodyEntry[] = [
-    { line: clamp(`  ${theme.bold(theme.fg("accent", title))}`, width) },
-    { line: "" },
-  ];
-  let focusedLineIndex = 0;
-  for (let i = 0; i < ROUTE_EDITOR_FIELDS.length; i += 1) {
-    const field = ROUTE_EDITOR_FIELDS[i]!;
-    const focused = i === editor.fieldIndex;
-    if (focused) focusedLineIndex = entries.length;
-    const cursor = focused ? theme.bold(theme.fg("accent", "›")) : " ";
-    const { label, value } = formatRouteEditorField(editor, field, theme);
-    const labelStyled = focused ? theme.bold(theme.fg("accent", label.padEnd(16))) : theme.fg("muted", label.padEnd(16));
-    entries.push({ line: clamp(` ${cursor} ${labelStyled} ${value}`, width) });
-  }
-  if (editor.draft.usedByRoles.length > 0) {
-    entries.push({ line: "" });
-    entries.push({ line: clamp(`  ${theme.fg("dim", `Used by: ${editor.draft.usedByRoles.map((r) => sanitizeTerminalInlineText(r)).join(", ")}`)}`, width) });
   }
   return { entries, focusedLineIndex };
 }
@@ -401,6 +308,7 @@ function renderActiveTabExplainer(state: TeamPanelState, width: number, theme: F
     if (row.healthError) return clamp(`  ${theme.fg("error", `✗ ${sanitizeTerminalInlineText(row.healthError)}`)}`, width);
     return clamp(`  ${theme.fg("muted", `▸ ${row.label}: ${sanitizeTerminalInlineText(row.description)}`)}`, width);
   }
+  if (state.tab === "profiles") return renderProfilesTabExplainer(state, width, theme);
   if (state.tab === "routes") {
     const item = state.snapshot.routes[state.routesIndex];
     if (!item) return clamp(`  ${theme.fg("muted", "▸ Create a reusable smart route strategy (HA failover or 2-tier economy/primary).")}`, width);
@@ -418,6 +326,7 @@ function renderContextualExplainer(state: TeamPanelState, width: number, theme: 
   if (state.routeEditor?.error) {
     return clamp(`  ${theme.fg("error", `! ${sanitizeTerminalInlineText(state.routeEditor.error)}`)}`, width);
   }
+  if (state.profileEditor) return renderProfileEditorExplainer(state.profileEditor, width, theme);
   if (state.banner) {
     const prefix = state.banner.level === "info" ? "✓" : "!";
     const color = state.banner.level === "info" ? "success" : state.banner.level;
@@ -442,6 +351,14 @@ function buildActionHints(state: TeamPanelState): ActionHintItem[] {
       { key: "Esc", label: "back", priority: "primary" },
     ];
   }
+  if (state.profileEditor) {
+    return [
+      { key: "Enter", label: "edit/create", priority: "primary" },
+      { key: "←/→", label: "copy from", priority: "secondary" },
+      { key: "Ctrl+S", label: "create", priority: "primary" },
+      { key: "Esc", label: "back", priority: "primary" },
+    ];
+  }
   if (state.tab === "team") {
     const row = state.snapshot.rows[state.teamIndex];
     return [
@@ -449,7 +366,20 @@ function buildActionHints(state: TeamPanelState): ActionHintItem[] {
       ...(row?.role === "advisor" ? [{ key: "Space", label: "on/off", priority: "primary" as const }] : []),
       { key: "←/→", label: "effort", priority: "secondary" },
       { key: "c", label: "inherit", priority: "secondary" },
+      { key: "t", label: "switch team", priority: "secondary" },
       { key: "s", label: "save scope", priority: "optional" },
+      { key: "Tab", label: "tab", priority: "secondary" },
+      { key: "Esc", label: "close", priority: "primary" },
+    ];
+  }
+  if (state.tab === "profiles") {
+    return [
+      { key: "Enter", label: "use in session", compactKey: "Enter", priority: "primary" },
+      { key: "n", label: "new", priority: "secondary" },
+      { key: "d", label: "duplicate", priority: "optional" },
+      { key: "D", label: "set default", priority: "secondary" },
+      { key: "x", label: "delete", priority: "optional" },
+      { key: "r", label: "reset", priority: "optional" },
       { key: "Tab", label: "tab", priority: "secondary" },
       { key: "Esc", label: "close", priority: "primary" },
     ];
@@ -504,11 +434,15 @@ export function renderTeamPanel(
 
   const body = state.routeEditor
     ? buildRouteEditorEntries(state.routeEditor, safeWidth, theme)
-    : state.tab === "team"
-      ? buildTeamTabEntries(state, safeWidth, theme)
-      : state.tab === "routes"
-        ? buildRoutesTabEntries(state, safeWidth, theme)
-        : buildAdvancedTabEntries(state, safeWidth, theme);
+    : state.profileEditor
+      ? buildProfileEditorEntries(state.profileEditor, safeWidth, theme)
+      : state.tab === "team"
+        ? buildTeamTabEntries(state, safeWidth, theme)
+        : state.tab === "profiles"
+          ? buildProfilesTabEntries(state, safeWidth, theme)
+          : state.tab === "routes"
+            ? buildRoutesTabEntries(state, safeWidth, theme)
+            : buildAdvancedTabEntries(state, safeWidth, theme);
   lines.push(...sliceScrollableBodyLines({ body, bodyBudget, width: safeWidth, theme, baseRow: lines.length, rowMap }));
 
   if (!compactChrome) lines.push("");

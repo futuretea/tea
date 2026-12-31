@@ -35,6 +35,7 @@ import {
   isInteractiveTuiMode,
   readSessionReadonlyMode,
 } from "../../session/branch-state.js";
+import { resolveSessionTeam } from "../team/session-state.js";
 
 export const ADVISOR_OVERRIDE_ENTRY_TYPE = "tea-advisor-override";
 export const ADVISOR_NOTICE_MESSAGE_TYPE = "tea-advisor-notice";
@@ -262,13 +263,14 @@ export function resolveEffectiveAdvisorState(
   const base = effective.advisor;
   const override = readSessionAdvisorOverride(ctx);
   const routes = effective.routing.routes;
+  const activeTeam = resolveSessionTeam(ctx, effective.team, env);
   const leaderFallback = resolveLeaderFallbackForAdvisor(teaHome, ctx, env);
-  const inherited = resolveInheritedTeamSlot({ team: effective.team, role: "advisor", leaderFallback });
+  const inherited = resolveInheritedTeamSlot({ team: activeTeam.slots, role: "advisor", leaderFallback });
 
   const enabled = override?.enabled !== undefined ? override.enabled : base.enabled;
   const model = override && "model" in override ? (override.model ?? undefined) : inherited.slot?.model;
   const effort = override && "effort" in override ? (override.effort ?? undefined) : inherited.slot?.effort;
-  const teamFastModelRef = effective.team.fast?.model;
+  const teamFastModelRef = activeTeam.slots.fast?.model;
   const activation = evaluateAdvisorActivation({ ctx, enabled, model, effort, routes });
 
   return {

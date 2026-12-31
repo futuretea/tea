@@ -29,6 +29,7 @@ import {
 } from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
+import { resolveSessionTeam } from "../router/team/session-state.js";
 import type { BackgroundSubagentManager } from "./background-manager.js";
 import type { ForegroundSubagentTracker } from "./foreground-tracker.js";
 import {
@@ -267,10 +268,11 @@ export function buildSubagentDashboardData(params: {
   ctx: ExtensionContext; effective: TeaEffectiveConfig; mounted: ResolvedAgentCards;
   historyStore: SubagentRunHistoryStore; bgManager: BackgroundSubagentManager;
   foregroundTracker?: ForegroundSubagentTracker;
+  env?: NodeJS.ProcessEnv;
 }): SubagentDashboardData {
   const overrides = readSessionSubagentOverrides(params.ctx);
   const shared = {
-    team: params.effective.team,
+    team: resolveSessionTeam(params.ctx, params.effective.team, params.env).slots,
     overrides, ctx: params.ctx, routingRoutes: params.effective.routing?.routes,
     parentModelLabel: formatModelRef(params.ctx.model) ?? "(parent)",
     parentThinking: isVirtualModelLike(params.ctx.model) ? undefined : (params.ctx as { thinkingLevel?: unknown }).thinkingLevel,

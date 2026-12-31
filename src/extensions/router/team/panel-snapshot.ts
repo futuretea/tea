@@ -6,14 +6,19 @@ import {
   TEAM_ROLE_KEYS,
   type TeamRoleKey,
   type TeamSlotConfig,
+  type TeamSlotsConfig,
 } from "../../../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
 import { readPersistedPiDefaults } from "../../../core/config/default-model-store.js";
 import { resolveLocalConfigPath, resolveSharedConfigPath, resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { VIRTUAL_ROUTE_PROVIDER } from "../../../core/config/routing/config.js";
 import {
+  type ConfiguredTeamEntry,
+  inspectTeamProfileLayerSources,
   inspectTeamRoleLayerSources,
+  listConfiguredTeamProfiles,
   parseTeaRouteIdFromRef,
+  resolveDefaultTeamProfile,
 } from "../../../core/config/routing/team-config.js";
 import {
   resolveInheritedTeamSlot,
@@ -22,12 +27,14 @@ import {
 import type { TeamConfigTarget } from "../../../core/config/routing/team-store.js";
 import type {
   TeamPanelSnapshot,
+  TeamProfileDisplayRow,
   TeamRoleDisplayRow,
   TeamRouteDisplayRow,
   TeamRowSection,
 } from "../../../core/tui/team/panel-state.js";
 import { resolveSubagentModelEfforts } from "../../subagent/subagent-model-cascade.js";
 import { resolveEffectiveAdvisorState } from "../advisor/state.js";
+import { resolveSessionTeam } from "./session-state.js";
 
 export const TEAM_ROLE_SHORT_LABELS: Readonly<Record<TeamRoleKey, string>> = {
   leader: "Leader",
@@ -49,7 +56,7 @@ const ROLE_META: Readonly<Record<TeamRoleKey, {
     label: "Leader",
     shortLabel: "Leader",
     section: "execution",
-    description: "Main session orchestrator, planning, and complex reasoning (synced with settings.json).",
+    description: "Main session orchestrator, planning, and complex reasoning.",
   },
   worker: {
     label: "Worker",
@@ -164,25 +171,20 @@ function resolveRoleHealthAndEfforts(
 
 function buildRoleDisplayRow(args: {
   role: TeamRoleKey;
-  effective: ReturnType<typeof resolveEffectiveConfigCached>["effective"];
+  teamSlots: TeamSlotsConfig;
+  routes: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["routing"]["routes"];
   layerSources: ReturnType<typeof inspectTeamRoleLayerSources>;
   leaderFallback: TeamSlotConfig | undefined;
   advisorState: ReturnType<typeof resolveEffectiveAdvisorState>;
   registry: ExtensionContext["modelRegistry"];
-  routeUsage: Map<string, string[]>;
 }): TeamRoleDisplayRow {
-  const { role, effective, layerSources, leaderFallback, advisorState, registry, routeUsage } = args;
+  const { role, teamSlots, routes, layerSources, leaderFallback, advisorState, registry } = args;
   const meta = ROLE_META[role];
-  const inherited = resolveInheritedTeamSlot({ team: effective.team, role, leaderFallback });
+  const inherited = resolveInheritedTeamSlot({ team: teamSlots, role, leaderFallback });
   const modelRef = inherited.slot?.model;
   const routeId = modelRef ? parseTeaRouteIdFromRef(modelRef) : undefined;
-  if (routeId) {
-    const list = routeUsage.get(routeId) ?? [];
-    list.push(TEAM_ROLE_SHORT_LABELS[role]);
-    routeUsage.set(routeId, list);
-  }
   const resolved = modelRef
-    ? resolveTeamTargetModel({ modelRef, effort: inherited.slot?.effort, role, routes: effective.routing.routes, registry, allowVirtualTeaRoute: true })
+    ? resolveTeamTargetModel({ modelRef, effort: inherited.slot?.effort, role, routes, registry, allowVirtualTeaRoute: true })
     : undefined;
   const details = resolveRoleHealthAndEfforts(resolved, inherited.slot?.effort);
   const statusTag = formatAdvisorStatusTag(role, advisorState);
@@ -199,6 +201,84 @@ function buildRoleDisplayRow(args: {
   };
 }
 
+function collectCrossTeamRouteUsage(configuredTeams: readonly ConfiguredTeamEntry[]): Map<string, string[]> {
+  const usage = new Map<string, string[]>();
+  const multiTeam = configuredTeams.length > 1;
+  for (const team of configuredTeams) {
+    for (const role of TEAM_ROLE_KEYS) {
+      const ref = team.slots[role]?.model;
+      const routeId = ref ? parseTeaRouteIdFromRef(ref) : undefined;
+      if (!routeId) continue;
+      const list = usage.get(routeId) ?? [];
+      const label = multiTeam ? `${team.key}:${TEAM_ROLE_SHORT_LABELS[role]}` : TEAM_ROLE_SHORT_LABELS[role];
+      if (!list.includes(label)) list.push(label);
+      usage.set(routeId, list);
+    }
+  }
+  return usage;
+}
+
+function resolveProfileSourceLabel(
+  entry: ConfiguredTeamEntry,
+  profileLayers: ReturnType<typeof inspectTeamProfileLayerSources>,
+): string {
+  if (entry.isBase) return "base";
+  const inLocal = Boolean(profileLayers.local[entry.key]);
+  const inShared = Boolean(profileLayers.shared[entry.key]);
+  if (inLocal && inShared) return "shared+local";
+  return inLocal ? "local" : "shared";
+}
+
+function summarizeProfileRoles(
+  entry: ConfiguredTeamEntry,
+  routes: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["routing"]["routes"],
+  registry: ExtensionContext["modelRegistry"],
+): { readonly roleSummary: string; readonly healthError?: string } {
+  const summaryParts: string[] = [];
+  let healthError: string | undefined;
+  for (const role of TEAM_ROLE_KEYS) {
+    const slot = entry.slots[role];
+    if (!slot?.model) continue;
+    summaryParts.push(`${TEAM_ROLE_SHORT_LABELS[role]} ${slot.model}${slot.effort ? `·${slot.effort}` : ""}`);
+    if (!healthError) {
+      const resolved = resolveTeamTargetModel({
+        modelRef: slot.model, effort: slot.effort, role, routes, registry,
+        allowVirtualTeaRoute: true, label: `Team "${entry.key}" "${role}"`,
+      });
+      if (!resolved.ok) healthError = resolved.error;
+    }
+  }
+  return {
+    roleSummary: summaryParts.length > 0 ? summaryParts.join(" · ") : "all roles inherit settings.json",
+    ...(healthError ? { healthError } : {}),
+  };
+}
+
+function buildProfileDisplayRow(args: {
+  readonly entry: ConfiguredTeamEntry;
+  readonly activeKey: string;
+  readonly activeIsBase: boolean;
+  readonly profileLayers: ReturnType<typeof inspectTeamProfileLayerSources>;
+  readonly routes: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["routing"]["routes"];
+  readonly registry: ExtensionContext["modelRegistry"];
+}): TeamProfileDisplayRow {
+  const { entry, activeKey, activeIsBase, profileLayers, routes, registry } = args;
+  const { roleSummary, healthError } = summarizeProfileRoles(entry, routes, registry);
+  return {
+    key: entry.key,
+    ...(entry.profileId ? { profileId: entry.profileId } : {}),
+    displayName: entry.displayName,
+    isBase: entry.isBase,
+    isActive: entry.key === activeKey && entry.isBase === activeIsBase,
+    isDefault: entry.isDefault,
+    ...(entry.slots.leader?.model ? { leaderRef: entry.slots.leader.model } : {}),
+    ...(entry.slots.worker?.model ? { workerRef: entry.slots.worker.model } : {}),
+    roleSummary,
+    sourceLabel: resolveProfileSourceLabel(entry, profileLayers),
+    ...(healthError ? { healthError } : {}),
+  };
+}
+
 export function buildTeamPanelSnapshot(params: {
   readonly ctx: ExtensionContext;
   readonly env: NodeJS.ProcessEnv;
@@ -208,13 +288,26 @@ export function buildTeamPanelSnapshot(params: {
   const teaHome = resolveTeaHome(env);
   const cwd = ctx.cwd || process.cwd();
   const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
-  const layerSources = inspectTeamRoleLayerSources(teaHome, env);
+  const activeTeam = resolveSessionTeam(ctx, effective.team, env);
+  const defaultTeam = resolveDefaultTeamProfile(effective.team);
+  const configuredTeams = listConfiguredTeamProfiles(effective.team);
+  const layerSources = inspectTeamRoleLayerSources(teaHome, env, activeTeam.profileId);
+  const profileLayers = inspectTeamProfileLayerSources(teaHome, env);
   const leaderFallback = resolveLeaderFallbackSlot(teaHome, ctx);
   const advisorState = resolveEffectiveAdvisorState(ctx, env);
-  const routeUsage = new Map<string, string[]>();
+  const routeUsage = collectCrossTeamRouteUsage(configuredTeams);
 
   const rows = TEAM_ROLE_KEYS.map((role) =>
-    buildRoleDisplayRow({ role, effective, layerSources, leaderFallback, advisorState, registry: ctx.modelRegistry, routeUsage }),
+    buildRoleDisplayRow({
+      role, teamSlots: activeTeam.slots, routes: effective.routing.routes,
+      layerSources, leaderFallback, advisorState, registry: ctx.modelRegistry,
+    }),
+  );
+  const profiles: TeamProfileDisplayRow[] = configuredTeams.map((entry) =>
+    buildProfileDisplayRow({
+      entry, activeKey: activeTeam.key, activeIsBase: activeTeam.isBase,
+      profileLayers, routes: effective.routing.routes, registry: ctx.modelRegistry,
+    }),
   );
   const routeRows: TeamRouteDisplayRow[] = effective.routing.routes.map((route) => {
     const resolved = resolveTeamTargetModel({
@@ -232,14 +325,22 @@ export function buildTeamPanelSnapshot(params: {
     : "(unset)";
 
   return {
-    rows, routes: routeRows,
+    activeTeamKey: activeTeam.key,
+    ...(activeTeam.profileId ? { activeTeamProfileId: activeTeam.profileId } : {}),
+    activeTeamName: activeTeam.displayName,
+    activeTeamScope: activeTeam.scope,
+    activeTeamIsDefault: activeTeam.isDefault,
+    defaultTeamKey: defaultTeam.key,
+    profiles,
+    rows,
+    routes: routeRows,
     advisorEnabled: advisorState.enabled, advisorActive: advisorState.active,
     ...(advisorState.standbyReason ? { advisorStandbyReason: advisorState.standbyReason } : {}),
     advisorMaxCalls: effective.advisor.maxCallsPerTurn, advisorMaxContext: effective.advisor.maxContextChars,
-    planHandoff: effective.team.planHandoff ?? "compact",
+    planHandoff: activeTeam.slots.planHandoff ?? "compact",
     ...(effective.promptSuggestion.model ? { promptSuggestionModel: effective.promptSuggestion.model } : {}),
     ...(effective.voice.polishModel ? { voicePolishModel: effective.voice.polishModel } : {}),
-    ...(effective.team.fast?.model ? { fastModelRef: effective.team.fast.model } : {}),
+    ...(activeTeam.slots.fast?.model ? { fastModelRef: activeTeam.slots.fast.model } : {}),
     customCardsSummary, leaderSummary, saveTarget,
     saveTargetLabel: formatTeamSaveTargetLabel(teaHome, env, saveTarget),
     hasAnyExplicitSubRole: rows.some((r) => r.role !== "leader" && r.isExplicit),

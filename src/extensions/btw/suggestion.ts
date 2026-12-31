@@ -23,6 +23,8 @@ import {
   validatePromptSuggestion,
 } from "../../core/suggestion/prompt-suggestion.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
+import { resolveSessionTeam } from "../router/team/session-state.js";
+import { resolveDefaultTeamProfile } from "../../core/config/routing/team-config.js";
 
 export function resolveBtwSessionModelAndEffort(args: {
   ctx: ExtensionContext;
@@ -139,17 +141,20 @@ export class BtwSuggestionController {
     }
   }
 
-  private readConfig(cwd: string): {
+  private readConfig(cwd: string, ctx?: ExtensionContext): {
     mode: PromptSuggestionSwitchMode;
     model?: string;
     teamFastModel?: string;
     routingRoutes: readonly RouteDefinitionConfig[];
   } {
     const effective = resolveEffectiveConfigCached(resolveTeaHome(this.env), cwd, this.env).effective;
+    const activeSlots = ctx
+      ? resolveSessionTeam(ctx, effective.team, this.env).slots
+      : resolveDefaultTeamProfile(effective.team).slots;
     return {
       mode: resolveEffectivePromptSuggestionMode(effective.promptSuggestion, this.env).mode,
       model: effective.promptSuggestion.model,
-      teamFastModel: effective.team.fast?.model,
+      teamFastModel: activeSlots.fast?.model,
       routingRoutes: effective.routing?.routes ?? [],
     };
   }
@@ -160,7 +165,7 @@ export class BtwSuggestionController {
     if (!isInteractiveTuiMode(ctx) || exchanges.length === 0 || !isStillValid()) return;
     if (!ctx.modelRegistry || typeof ctx.modelRegistry.streamSimple !== "function") return;
 
-    const cfg = this.readConfig(ctx.cwd);
+    const cfg = this.readConfig(ctx.cwd, ctx);
     if (cfg.mode !== "on") return;
 
     const recent = buildRecentConversationPromptFromEntries(exchangesToEntries(exchanges), { mode: "btw" });

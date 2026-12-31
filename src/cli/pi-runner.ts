@@ -15,6 +15,12 @@ import { withBundledToolsPath } from "../core/config/bundled-tools.js";
 import { resolveTeaLensChildEnv } from "../core/config/lens/env.js";
 import { prepareTeaMcpLaunch, resolveTeaMcpChildEnv } from "../core/config/mcp/session-key.js";
 import { resolveBundledThemePaths, resolveBundledThemesDir } from "../core/config/bundled-themes.js";
+import {
+  listConfiguredTeamProfiles,
+  parseTeaRouteIdFromRef,
+  resolveActiveTeamProfile,
+} from "../core/config/routing/team-config.js";
+import type { TeamConfig } from "../core/config-schema.js";
 
 const requireFromHere = createRequire(import.meta.url);
 let cachedBundledPiPackageDir: string | undefined;
@@ -77,17 +83,174 @@ export function extractLeadingSubcommand(userArgs: readonly string[]): string | 
   while (i < userArgs.length) {
     const arg = userArgs[i];
     if (!arg) break;
-    if (arg === "--agent-dir") {
+    if (arg === "--agent-dir" || arg === "--team") {
       i += 2;
       continue;
     }
-    if (arg.startsWith("--agent-dir=")) {
+    if (arg.startsWith("--agent-dir=") || arg.startsWith("--team=")) {
       i += 1;
       continue;
     }
     return arg;
   }
   return undefined;
+}
+
+export interface ParsedTeaTeamStartupFlags {
+  readonly ok: true;
+  readonly cliTeam?: string;
+  readonly envTeam?: string;
+  readonly hasExplicitModel: boolean;
+  readonly hasExplicitThinking: boolean;
+  readonly hasSessionTarget: boolean;
+  readonly hasHelpFlag: boolean;
+}
+
+const MODEL_VALUE_FLAGS = new Set(["--model", "--provider", "--models"]);
+const MODEL_PREFIXES = ["--model=", "--provider=", "--models="];
+const SESSION_BOOL_FLAGS = new Set(["-c", "--continue", "-r", "--resume"]);
+const SESSION_VALUE_FLAGS = new Set(["--session", "--session-id", "--fork"]);
+const SESSION_PREFIXES = ["--session=", "--session-id=", "--fork="];
+const PI_OTHER_VALUE_FLAGS = new Set([
+  "--append-system-prompt",
+  "--system-prompt",
+  "--name",
+  "-n",
+  "--mode",
+  "--api-key",
+  "--session-dir",
+  "--agent-dir",
+  "--tools",
+  "-t",
+  "--exclude-tools",
+  "-xt",
+  "--extension",
+  "-e",
+  "--skill",
+  "--prompt-template",
+  "--theme",
+  "--use-theme",
+  "--tui-mode",
+  "--export",
+]);
+
+function hasAnyPrefix(arg: string, prefixes: readonly string[]): boolean {
+  return prefixes.some((p) => arg.startsWith(p));
+}
+
+function readNextFlagValue(
+  userArgs: readonly string[],
+  index: number,
+  flagName: string,
+): { readonly ok: true; readonly value: string } | { readonly ok: false; readonly error: string } {
+  const next = userArgs[index + 1];
+  if (!next || next.startsWith("-")) {
+    return { ok: false, error: `${flagName} requires a team profile name (e.g. tea --team codex).` };
+  }
+  return { ok: true, value: next.trim() };
+}
+
+interface StartupFlagScanState {
+  cliTeam?: string;
+  hasExplicitModel: boolean;
+  hasExplicitThinking: boolean;
+  hasSessionTarget: boolean;
+  hasHelpFlag: boolean;
+}
+
+function classifyNonTeamStartupFlag(arg: string, state: StartupFlagScanState): number {
+  if (arg === "--help" || arg === "-h") { state.hasHelpFlag = true; return 0; }
+  if (MODEL_VALUE_FLAGS.has(arg)) { state.hasExplicitModel = true; return 1; }
+  if (hasAnyPrefix(arg, MODEL_PREFIXES)) { state.hasExplicitModel = true; return 0; }
+  if (arg === "--thinking") { state.hasExplicitThinking = true; return 1; }
+  if (arg.startsWith("--thinking=")) { state.hasExplicitThinking = true; return 0; }
+  if (SESSION_BOOL_FLAGS.has(arg)) { state.hasSessionTarget = true; return 0; }
+  if (SESSION_VALUE_FLAGS.has(arg)) { state.hasSessionTarget = true; return 1; }
+  if (hasAnyPrefix(arg, SESSION_PREFIXES)) { state.hasSessionTarget = true; return 0; }
+  return PI_OTHER_VALUE_FLAGS.has(arg) ? 1 : 0;
+}
+
+export function parseTeaTeamStartupFlags(
+  userArgs: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): ParsedTeaTeamStartupFlags | { readonly ok: false; readonly error: string } {
+  const state: StartupFlagScanState = {
+    hasExplicitModel: false,
+    hasExplicitThinking: false,
+    hasSessionTarget: false,
+    hasHelpFlag: false,
+  };
+
+  for (let i = 0; i < userArgs.length; i += 1) {
+    const arg = userArgs[i]!;
+    if (arg === "--") break;
+    if (arg === "--team") {
+      const val = readNextFlagValue(userArgs, i, "--team");
+      if (!val.ok) return val;
+      state.cliTeam = val.value;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--team=")) {
+      const value = arg.slice("--team=".length).trim();
+      if (!value) return { ok: false, error: "--team requires a non-empty team profile name (e.g. tea --team=codex)." };
+      state.cliTeam = value;
+      continue;
+    }
+    i += classifyNonTeamStartupFlag(arg, state);
+  }
+
+  const envTeam = env.TEA_TEAM?.trim() || undefined;
+  return { ok: true, ...state, envTeam };
+}
+
+function buildTeamLeaderLaunchArgs(
+  resolved: ReturnType<typeof resolveActiveTeamProfile>,
+  parsed: ParsedTeaTeamStartupFlags,
+): { readonly extraPiArgs: string[]; readonly extraEnv: Record<string, string> } {
+  const extraPiArgs: string[] = [];
+  const extraEnv: Record<string, string> = {};
+  if (parsed.hasSessionTarget && !parsed.cliTeam) {
+    extraEnv.TEA_TEAM_RESUMED_SESSION = "1";
+  }
+  if (parsed.hasExplicitModel) {
+    extraEnv.TEA_TEAM_MODEL_EXPLICIT = "1";
+    return { extraPiArgs, extraEnv };
+  }
+  const leader = resolved.slots.leader;
+  if (!parsed.hasSessionTarget && leader?.model) {
+    extraPiArgs.push("--model", leader.model);
+    if (leader.effort && !parseTeaRouteIdFromRef(leader.model) && !parsed.hasExplicitThinking) {
+      extraPiArgs.push("--thinking", leader.effort);
+    }
+  }
+  return { extraPiArgs, extraEnv };
+}
+
+export function resolveTeaTeamLaunchArgs(args: {
+  readonly userArgs: readonly string[];
+  readonly teamConfig: TeamConfig;
+  readonly env: NodeJS.ProcessEnv;
+}):
+  | { readonly ok: true; readonly extraPiArgs: string[]; readonly extraEnv: Record<string, string> }
+  | { readonly ok: false; readonly error: string } {
+  const parsed = parseTeaTeamStartupFlags(args.userArgs, args.env);
+  if (!parsed.ok) return parsed;
+  if (parsed.hasHelpFlag) return { ok: true, extraPiArgs: [], extraEnv: {} };
+  const requested = parsed.cliTeam ?? parsed.envTeam;
+  if (!requested) return { ok: true, extraPiArgs: [], extraEnv: {} };
+
+  const scope = parsed.cliTeam ? "cli" : "env";
+  const resolved = resolveActiveTeamProfile(args.teamConfig, { teamId: requested, scope });
+  if (resolved.missingRequestedId) {
+    const available = listConfiguredTeamProfiles(args.teamConfig).map((t) => t.key).join(", ") || "none";
+    const sourceLabel = parsed.cliTeam ? `--team "${requested}"` : `TEA_TEAM="${requested}"`;
+    return {
+      ok: false,
+      error: `Unknown team ${sourceLabel}. Configured teams: ${available} (configure team.profiles in tea.config.json or via /team).`,
+    };
+  }
+  return { ok: true, ...buildTeamLeaderLaunchArgs(resolved, parsed) };
 }
 
 export function shouldInjectBuiltinExtension(userArgs: readonly string[]): boolean {
@@ -263,6 +426,37 @@ async function resolvePiExtensionArgs(
   return args;
 }
 
+async function prepareLaunchSetup(params: {
+  readonly teaHome: string;
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly userArgs: readonly string[];
+  readonly piSource: ResolvedPiExecutable["source"];
+  readonly syncBundled?: BundledExtensionsConfig;
+}): Promise<
+  | { readonly ok: true; readonly injectExt: boolean; readonly childEnv: NodeJS.ProcessEnv; readonly finalArgs: string[] }
+  | { readonly ok: false; readonly error: string }
+> {
+  const { teaHome, cwd, env, userArgs, piSource, syncBundled } = params;
+  const injectExt = shouldInjectBuiltinExtension(userArgs);
+  const effectiveForLaunch = injectExt ? resolveEffectiveConfig(teaHome, cwd, env).effective : undefined;
+  const bundled = injectExt ? (syncBundled ?? effectiveForLaunch?.bundledExtensions) : undefined;
+  const skipTeamValidation = !injectExt || await piExitsBeforeExtensions(userArgs);
+  const teamLaunch = !skipTeamValidation && effectiveForLaunch
+    ? resolveTeaTeamLaunchArgs({ userArgs, teamConfig: effectiveForLaunch.team, env })
+    : { ok: true as const, extraPiArgs: [], extraEnv: {} };
+  if (!teamLaunch.ok) return teamLaunch;
+
+  const childEnv = {
+    ...buildPiChildEnv(teaHome, piSource, env, bundled),
+    ...teamLaunch.extraEnv,
+  };
+  const extArgs = await resolvePiExtensionArgs(piSource, bundled, childEnv, cwd, userArgs);
+  const themeArgs = resolveBundledThemeArgs(injectExt, userArgs);
+  const finalArgs = [...extArgs, ...themeArgs, ...teamLaunch.extraPiArgs, ...userArgs];
+  return { ok: true, injectExt, childEnv, finalArgs };
+}
+
 export async function runPiPassthrough(
   userArgs: readonly string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
@@ -278,14 +472,16 @@ export async function runPiPassthrough(
   }
 
   const piExec = resolvePiExecutable(env);
-  const injectExt = shouldInjectBuiltinExtension(userArgs);
-  const bundled = injectExt
-    ? (syncResult.bundledExtensions ?? resolveEffectiveConfig(teaHome, cwd, env).effective.bundledExtensions)
-    : undefined;
-  const childEnv = buildPiChildEnv(teaHome, piExec.source, env, bundled);
-  const extArgs = await resolvePiExtensionArgs(piExec.source, bundled, childEnv, cwd, userArgs);
-  const themeArgs = resolveBundledThemeArgs(injectExt, userArgs);
-  const finalArgs = [...piExec.prefixArgs, ...extArgs, ...themeArgs, ...userArgs];
+  const launch = await prepareLaunchSetup({
+    teaHome, cwd, env, userArgs, piSource: piExec.source, syncBundled: syncResult.bundledExtensions,
+  });
+  if (!launch.ok) {
+    process.stderr.write(`[tea] error: ${launch.error}\n`);
+    return 1;
+  }
+
+  const { injectExt, childEnv } = launch;
+  const finalArgs = [...piExec.prefixArgs, ...launch.finalArgs];
 
   const resumeSlot = createResumeHintSlot(injectExt && Boolean(process.stdout.isTTY));
   if (resumeSlot.file) {

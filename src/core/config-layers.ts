@@ -16,7 +16,12 @@ import { syncPiSettingsFile } from "./config/pi-settings-sync.js";
 import { mergePromptSuggestionConfig } from "./config/prompt-suggestion-config.js";
 import { createDefaultAdvisorConfig, mergeAdvisorConfig } from "./config/advisor/config.js";
 import { createEmptyRoutingConfig, mergeRoutingConfig } from "./config/routing/config.js";
-import { createDefaultTeamConfig, detectLegacyTeamConfigErrors, mergeTeamConfig } from "./config/routing/team-config.js";
+import {
+  createDefaultTeamConfig,
+  detectLegacyTeamConfigErrors,
+  mergeTeamConfig,
+  validateMergedTeamConfig,
+} from "./config/routing/team-config.js";
 import { createDefaultWebConfig, mergeWebConfig } from "./config/web/config.js";
 import { mergeSubagents } from "./config/subagent-config.js";
 import { mergePrefixRulesConfig } from "./guard/shell/prefix-rules.js";
@@ -523,6 +528,7 @@ function buildGlobalEffective(teaHome: string, env: NodeJS.ProcessEnv): ConfigRe
     mergeGlobalLayer(effective, localRaw, "local", warnings, errors, explicitCapabilityProfiles, thinkingSyncState, teaStackState, useUserAgentsState);
   }
 
+  validateMergedTeamConfig(effective.team, errors);
   applyUserAgentsMount(effective, Boolean(teaStackState.explicit), Boolean(useUserAgentsState.explicit), warnings, env);
   applyBundledPacks(effective, explicitCapabilityProfiles, warnings);
   return { effective, sources, warnings, errors, explicitThinkingHide: thinkingSyncState.explicitHide };

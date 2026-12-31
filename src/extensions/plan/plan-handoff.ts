@@ -14,6 +14,7 @@ import {
   resolveSessionPrimarySignature,
   resolveTeamTargetModel,
 } from "../../core/config/routing/team-resolver.js";
+import { resolveSessionTeam } from "../router/team/session-state.js";
 import type { PlanBranchState, PlanPreviousMainModel } from "./plan-state.js";
 
 export const PLAN_HANDOFF_MESSAGE_TYPE = "tea-plan-handoff";
@@ -56,8 +57,9 @@ export function resolvePlanWorkerSwitchTarget(
 ): PlanWorkerSwitchResolution {
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd || process.cwd(), env);
-  const defaultHandoffMode: TeamPlanHandoffMode = effective.team.planHandoff ?? "compact";
-  const workerSlot = resolveInheritedTeamSlot({ team: effective.team, role: "worker" });
+  const activeTeam = resolveSessionTeam(ctx, effective.team, env);
+  const defaultHandoffMode: TeamPlanHandoffMode = activeTeam.slots.planHandoff ?? "compact";
+  const workerSlot = resolveInheritedTeamSlot({ team: activeTeam.slots, role: "worker" });
   if (workerSlot.source !== "explicit" || !workerSlot.slot?.model) {
     return { kind: "same", defaultHandoffMode };
   }
@@ -152,12 +154,53 @@ export async function switchMainSessionModelProgrammatically(
   }
 }
 
+function resolveActiveTeamLeaderRestoreTarget(
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+): { readonly model: unknown; readonly label: string; readonly effort?: SubagentEffort } | undefined {
+  try {
+    const teaHome = resolveTeaHome(env);
+    const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd || process.cwd(), env);
+    const activeTeam = resolveSessionTeam(ctx, effective.team, env);
+    const leader = activeTeam.slots.leader;
+    if (!leader?.model) return undefined;
+    const resolved = resolveTeamTargetModel({
+      modelRef: leader.model,
+      effort: leader.effort,
+      role: "leader",
+      routes: effective.routing.routes,
+      registry: ctx.modelRegistry,
+      allowVirtualTeaRoute: true,
+      label: `Team "${activeTeam.key}" leader`,
+    });
+    if (!resolved.ok) return undefined;
+    if (resolved.kind === "route") {
+      const virtualModel = findModelInRegistry(ctx.modelRegistry, "tea", resolved.route.id);
+      return virtualModel ? { model: virtualModel, label: resolved.routeRef } : undefined;
+    }
+    return {
+      model: resolved.model,
+      label: `${resolved.modelRef}${resolved.effort ? ` (${resolved.effort})` : ""}`,
+      ...(resolved.effort ? { effort: resolved.effort } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export async function restorePlanLeaderModelIfNeeded(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   state: PlanBranchState,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<string | undefined> {
-  if (!state.switchedToWorker || !state.previousMainModel) return undefined;
+  if (!state.switchedToWorker) return undefined;
+  const activeLeader = resolveActiveTeamLeaderRestoreTarget(ctx, env);
+  if (activeLeader) {
+    const ok = await switchMainSessionModelProgrammatically(pi, activeLeader.model, activeLeader.effort);
+    if (ok) return activeLeader.label;
+  }
+  if (!state.previousMainModel) return undefined;
   const prev = state.previousMainModel;
   const model = findModelInRegistry(ctx.modelRegistry, prev.provider, prev.id);
   if (!model) return undefined;

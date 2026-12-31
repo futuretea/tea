@@ -58,8 +58,8 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   const interactionBridge = registerInteractionBridgeExtension(pi);
   registerHcBridgeExtension(pi, env);
   registerRouterExtension(pi, env);
-  const { canSuggestAdvisor } = registerAdvisorExtension(pi, env);
   registerTeamExtension(pi, env);
+  const { canSuggestAdvisor } = registerAdvisorExtension(pi, env);
   registerToolCallHealExtension(pi, env);
   registerStreamResilienceExtension(pi, env);
   registerTeaMcpExtension(pi, env);

@@ -36,7 +36,7 @@ export interface TeamSlotConfig {
   effort?: SubagentEffort;
 }
 
-export interface TeamConfig {
+export interface TeamSlotsConfig {
   leader?: TeamSlotConfig;
   worker?: TeamSlotConfig;
   advisor?: TeamSlotConfig;
@@ -45,6 +45,17 @@ export interface TeamConfig {
   securityReviewer?: TeamSlotConfig;
   fast?: TeamSlotConfig;
   planHandoff?: TeamPlanHandoffMode;
+}
+
+export interface TeamProfileConfig extends TeamSlotsConfig {
+  name?: string;
+}
+
+export interface TeamConfig extends TeamSlotsConfig {
+  /** Default named profile ID from `profiles` for new sessions. */
+  default?: string;
+  /** Pre-configured named team profiles keyed by safe profile ID. */
+  profiles?: Record<string, TeamProfileConfig>;
 }
 
 export interface SubagentProfileConfig {

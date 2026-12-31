@@ -37,6 +37,8 @@ import {
   resolveGhostSuggestionBadges,
 } from "../../core/suggestion/suggestion-runtime.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
+import { resolveSessionTeam } from "../router/team/session-state.js";
+import { resolveDefaultTeamProfile } from "../../core/config/routing/team-config.js";
 import type { WireSnapshotReader } from "../session/wire-snapshot-hub.js";
 import {
   collectAllowedSuggestionCommands,
@@ -275,7 +277,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
   onAgentStart(): void { this.isWorking = true; this.cancelAndClear(); }
   onAgentEnd(): void { this.isWorking = false; this.notify(); }
 
-  private readSuggestionSettings(cwd: string): {
+  private readSuggestionSettings(cwd: string, ctx?: ExtensionContext): {
     mode: PromptSuggestionSwitchMode;
     source: "env" | "config";
     model?: string;
@@ -285,11 +287,15 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     const teaHome = resolveTeaHome(this.env);
     const effective = resolveEffectiveConfigCached(teaHome, cwd, this.env).effective;
     const resolved = resolveEffectivePromptSuggestionMode(effective.promptSuggestion, this.env);
+    const targetCtx = ctx ?? this.activeCtx;
+    const activeSlots = targetCtx
+      ? resolveSessionTeam(targetCtx, effective.team, this.env).slots
+      : resolveDefaultTeamProfile(effective.team).slots;
     return {
       mode: resolved.mode,
       source: resolved.source,
       model: effective.promptSuggestion.model,
-      teamFastModel: effective.team.fast?.model,
+      teamFastModel: activeSlots.fast?.model,
       routingRoutes: effective.routing?.routes ?? [],
     };
   }
@@ -409,7 +415,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
   triggerManual(ctxOverride?: ExtensionContext): boolean {
     const ctx = ctxOverride ?? this.activeCtx;
     if (!this.canTriggerManual(ctx)) return false;
-    const cfg = this.readSuggestionSettings(ctx.cwd);
+    const cfg = this.readSuggestionSettings(ctx.cwd, ctx);
     if (cfg.mode === "off") return false;
     this.resetDismissBackoff();
     if (this.inFlight) {
@@ -454,7 +460,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
     const wasUserDriven = this.lastRunWasUserDriven;
     this.lastRunWasUserDriven = false;
     if (!this.canScheduleSettled(event, ctx, wasUserDriven) || this.autoSnoozed) { this.notify(); return; }
-    const cfg = this.readSuggestionSettings(ctx.cwd);
+    const cfg = this.readSuggestionSettings(ctx.cwd, ctx);
     if (cfg.mode !== "on") { this.notify(); return; }
     const entries = readSuggestionBranchEntries(ctx);
     if (!hasStoppedFinalAssistant(entries)) { this.notify(); return; }

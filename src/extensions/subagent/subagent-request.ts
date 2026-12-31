@@ -31,6 +31,7 @@ import { type UnifiedSessionSkills, discoverUnifiedSessionSkills } from "../../c
 import type { PlanModeGuardState } from "../../core/guard/plan-guard.js";
 import { readSessionPlanState } from "../plan/plan-state.js";
 import { createChildVirtualRouteFactory } from "../router/index.js";
+import { resolveSessionTeam } from "../router/team/session-state.js";
 import type { TeaLensRuntimeHandle } from "../session/lens/index.js";
 import { buildSubagentLensAttachment } from "../session/lens/tool.js";
 import {
@@ -313,8 +314,9 @@ export function prepareSubagentRequest(
   const skillRoles = granted
     .map((g) => g.teamRole)
     .filter((role): role is NonNullable<typeof role> => role !== undefined);
+  const activeTeamSlots = resolveSessionTeam(args.ctx, args.effective.team, env).slots;
   const resolvedModel = resolveEffectiveSubagentModel({
-    card, team: args.effective.team,
+    card, team: activeTeamSlots,
     skillRoles,
     workflowReadonly: args.workflowReadonly, overrides: pre.overrides, ctx: args.ctx,
     capability, routingRoutes: args.effective.routing?.routes,
@@ -324,7 +326,7 @@ export function prepareSubagentRequest(
   const routeAttachment = resolvedModel.routeBinding ? createChildVirtualRouteFactory(env)(resolvedModel.routeBinding) : undefined;
   const parentThinkingLevel = resolvedModel.thinkingLevel ?? (isVirtualModelLike(args.ctx.model) ? undefined : args.ctx.thinkingLevel);
   const { thinkingLevel, effortPolicy } = resolveEffectiveSubagentEffort({
-    card, team: args.effective.team, inferredTeamRole: resolvedModel.inferredTeamRole, overrides: pre.overrides, parentThinkingLevel,
+    card, team: activeTeamSlots, inferredTeamRole: resolvedModel.inferredTeamRole, overrides: pre.overrides, parentThinkingLevel,
   });
   const customToolFields = resolveSubagentCustomTools(args, capability, env, pre);
   const routeFields = routeAttachment
