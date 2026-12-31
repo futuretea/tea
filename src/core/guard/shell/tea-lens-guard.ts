@@ -1,7 +1,7 @@
 const TEA_GLOBAL_VALUE_FLAGS = new Set(["--agent-dir"]);
 const TEA_LENS_GLOBAL_VALUE_FLAGS = new Set(["-C", "--root", "--format"]);
 const TEA_LENS_GLOBAL_VALUE_PREFIXES = ["--root=", "--format="];
-const TEA_LENS_GLOBAL_BOOL_FLAGS = new Set(["--json"]);
+const TEA_LENS_GLOBAL_BOOL_FLAGS = new Set(["--json", "--allow-workspace-bins"]);
 const HELP_OR_VERSION_FLAGS = new Set(["-h", "--help", "-V", "--version"]);
 
 const READONLY_TOP_SUBCOMMANDS = new Set(["help", "outline", "inspect", "impact", "doctor"]);

@@ -131,6 +131,9 @@ function formatLocalBinTrustTip(lens: DoctorLensWorkspaceReport, language: strin
   if (lower === "python" && lens.localPythonBinAvailable) {
     return " (or run 'tea trust approve' to use local .venv/bin)";
   }
+  if (lower === "php" && lens.localPhpBinAvailable) {
+    return " (or run 'tea trust approve' to use local vendor/bin)";
+  }
   return "";
 }
 

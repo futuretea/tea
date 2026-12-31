@@ -26,16 +26,30 @@ const SUPPORTED_EXTENSIONS = new Set([
   ".py",
   ".pyi",
   ".java",
+  ".kt",
+  ".kts",
+  ".scala",
+  ".sc",
+  ".swift",
+  ".php",
+  ".phtml",
+  ".rb",
+  ".rake",
+  ".cs",
   ".c",
   ".h",
   ".cc",
   ".cpp",
   ".cxx",
+  ".c++",
   ".hpp",
   ".hh",
   ".hxx",
+  ".h++",
   ".ipp",
   ".tpp",
+  ".inl",
+  ".lua",
 ]);
 
 const WORKSPACE_MARKERS = [
@@ -55,14 +69,34 @@ const WORKSPACE_MARKERS = [
   "build.gradle.kts",
   "settings.gradle",
   "settings.gradle.kts",
+  "build.sbt",
+  "build.sc",
+  "Package.swift",
+  "composer.json",
+  "phpstan.neon",
+  "phpstan.neon.dist",
+  "psalm.xml",
+  "Gemfile",
+  "Rakefile",
+  ".ruby-version",
+  "Directory.Build.props",
+  "global.json",
   "compile_commands.json",
   "CMakeLists.txt",
   "meson.build",
   ".clangd",
   "compile_flags.txt",
+  ".luarc.json",
+  ".luarc.jsonc",
+  ".luacheckrc",
+  "stylua.toml",
+  ".busted",
 ] as const;
 
-const SCAN_SUBDIRS = ["src", "lib", "pkg", "cmd", "app", "packages", "include"] as const;
+const WORKSPACE_MARKER_FILE_EXTENSIONS = new Set([".csproj", ".sln", ".slnx", ".gemspec", ".rockspec"]);
+const WORKSPACE_MARKER_DIR_EXTENSIONS = new Set([".xcodeproj", ".xcworkspace"]);
+
+const SCAN_SUBDIRS = ["src", "lib", "pkg", "cmd", "app", "packages", "include", "Sources", "lua"] as const;
 const MAX_DIR_ENTRIES_SCAN = 128;
 
 export function isSupportedLensFilePath(filePath: string): boolean {
@@ -149,7 +183,7 @@ export function resolveTeaLensExecutable(
   return onPath ? { command: onPath, source: "path" } : undefined;
 }
 
-function dirHasSupportedSourceFile(dir: string): boolean {
+function dirHasSupportedSourceFile(dir: string, includeRootMarkers = false): boolean {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
@@ -160,7 +194,11 @@ function dirHasSupportedSourceFile(dir: string): boolean {
   for (let i = 0; i < limit; i += 1) {
     const entry = entries[i]!;
     if (entry.name.startsWith(".")) continue;
-    if (entry.isFile() && isSupportedLensFilePath(entry.name)) {
+    const ext = extname(entry.name).toLowerCase();
+    if (entry.isFile() && (SUPPORTED_EXTENSIONS.has(ext) || (includeRootMarkers && WORKSPACE_MARKER_FILE_EXTENSIONS.has(ext)))) {
+      return true;
+    }
+    if (includeRootMarkers && entry.isDirectory() && WORKSPACE_MARKER_DIR_EXTENSIONS.has(ext)) {
       return true;
     }
   }
@@ -236,6 +274,19 @@ export function resolveTeaLensCliArgsWithTrust(
   return isLensWorkspaceBinsTrusted(teaHome, targetDir) ? ["--allow-workspace-bins", ...args] : args;
 }
 
+function walkWorkspaceUpToGit(cwd: string, predicate: (dir: string) => boolean): boolean {
+  if (!cwd) return false;
+  let cur = resolve(cwd);
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (predicate(cur)) return true;
+    if (existsSync(join(cur, ".git"))) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
 function dirHasTsLspBin(binDir: string): boolean {
   const candidates =
     process.platform === "win32"
@@ -249,16 +300,7 @@ function dirHasTsLspBin(binDir: string): boolean {
  * (bounded to the nearest `.git` workspace root, at most 6 ancestor levels).
  */
 export function hasLocalTsWorkspaceLspBin(cwd: string): boolean {
-  if (!cwd) return false;
-  let cur = resolve(cwd);
-  for (let depth = 0; depth < 6; depth += 1) {
-    if (dirHasTsLspBin(join(cur, "node_modules", ".bin"))) return true;
-    if (existsSync(join(cur, ".git"))) break;
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
-  return false;
+  return walkWorkspaceUpToGit(cwd, (dir) => dirHasTsLspBin(join(dir, "node_modules", ".bin")));
 }
 
 function dirHasPythonLspBin(binDir: string): boolean {
@@ -274,23 +316,32 @@ function dirHasPythonLspBin(binDir: string): boolean {
  * or `<dir>/venv/{bin|Scripts}` (bounded to the nearest `.git` root, at most 6 ancestor levels).
  */
 export function hasLocalPythonWorkspaceLspBin(cwd: string): boolean {
-  if (!cwd) return false;
   const sub = process.platform === "win32" ? "Scripts" : "bin";
-  let cur = resolve(cwd);
-  for (let depth = 0; depth < 6; depth += 1) {
-    if (dirHasPythonLspBin(join(cur, ".venv", sub)) || dirHasPythonLspBin(join(cur, "venv", sub))) {
-      return true;
-    }
-    if (existsSync(join(cur, ".git"))) break;
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
-  return false;
+  return walkWorkspaceUpToGit(
+    cwd,
+    (dir) => dirHasPythonLspBin(join(dir, ".venv", sub)) || dirHasPythonLspBin(join(dir, "venv", sub)),
+  );
+}
+
+function dirHasPhpLspBin(binDir: string): boolean {
+  const candidates =
+    process.platform === "win32"
+      ? ["intelephense.cmd", "intelephense.exe", "phpactor.bat", "phpactor.cmd", "phpactor.exe", "phpactor"]
+      : ["intelephense", "phpactor"];
+  return candidates.some((name) => existsSync(join(binDir, name)));
 }
 
 /**
- * Fast bounded check (< 2ms, zero subprocesses) for whether `cwd` contains a Go/TS/JS/Rust/Python/Java/C/C++ codebase.
+ * Checks whether a project-local PHP LSP binary exists in `<dir>/vendor/bin`
+ * (bounded to the nearest `.git` workspace root, at most 6 ancestor levels).
+ */
+export function hasLocalPhpWorkspaceLspBin(cwd: string): boolean {
+  return walkWorkspaceUpToGit(cwd, (dir) => dirHasPhpLspBin(join(dir, "vendor", "bin")));
+}
+
+/**
+ * Fast bounded check (< 2ms, zero subprocesses) for whether `cwd` contains a supported
+ * Go/TS/JS/Rust/Python/Java/Kotlin/Scala/Swift/PHP/Ruby/C#/C/C++/Lua codebase.
  * Used once at `session_start` to decide static activation of the native `lens` tool (0 tokens in non-code repos).
  */
 export function detectSupportedLensWorkspace(cwd: string): boolean {
@@ -298,7 +349,7 @@ export function detectSupportedLensWorkspace(cwd: string): boolean {
   for (const marker of WORKSPACE_MARKERS) {
     if (existsSync(join(cwd, marker))) return true;
   }
-  if (dirHasSupportedSourceFile(cwd)) return true;
+  if (dirHasSupportedSourceFile(cwd, true)) return true;
   for (const sub of SCAN_SUBDIRS) {
     if (dirHasSupportedSourceFile(join(cwd, sub))) return true;
   }

@@ -198,6 +198,7 @@ function shortLensLangLabel(lang: string): string {
   if (norm === "typescript") return "ts";
   if (norm === "javascript") return "js";
   if (norm === "python") return "py";
+  if (norm === "csharp") return "c#";
   if (norm === "cpp") return "c/c++";
   return norm;
 }

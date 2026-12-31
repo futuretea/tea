@@ -8,6 +8,7 @@ import { formatDoctorReportLines } from "../../src/cli/doctor-format.js";
 import { TeaLensClient } from "../../src/core/config/lens/client.js";
 import {
   detectSupportedLensWorkspace,
+  hasLocalPhpWorkspaceLspBin,
   hasLocalPythonWorkspaceLspBin,
   hasLocalTsWorkspaceLspBin,
   isLensWorkspaceBinsTrusted,
@@ -886,5 +887,155 @@ console.log(JSON.stringify({
     mkdirSync(join(headerOnlyRepo, "include"), { recursive: true });
     writeFileSync(join(headerOnlyRepo, "include", "api.hpp"), "int ping();");
     expect(detectSupportedLensWorkspace(headerOnlyRepo)).toBe(true);
+  });
+
+  it("detects Kotlin, Scala, Swift, PHP, Ruby, C#, and Lua workspaces, extensions, and PHP vendor/bin trust tips", async () => {
+    for (const file of [
+      "App.kt",
+      "build.gradle.kts",
+      "Main.scala",
+      "script.sc",
+      "App.swift",
+      "index.php",
+      "view.phtml",
+      "app.rb",
+      "tasks.rake",
+      "Program.cs",
+      "init.lua",
+      "core.c++",
+      "core.h++",
+      "inline.inl",
+    ]) {
+      expect(isSupportedLensFilePath(file)).toBe(true);
+    }
+
+    expect(formatLensFooterBadge({ phase: "l1", missingLanguages: ["csharp"] })).toBe(
+      "lens: L1 (no c# lsp · /lens doctor)",
+    );
+    expect(formatLensFooterBadge({ phase: "l1", missingLanguages: ["kotlin", "lua"] })).toBe(
+      "lens: L1 (no kotlin/lua lsp · /lens doctor)",
+    );
+
+    for (const marker of ["Package.swift", "composer.json", "Gemfile", "build.sbt", ".luarc.json", "App.csproj", "App.sln", "App.slnx", "demo.gemspec", "demo-1.0-1.rockspec"]) {
+      const repo = makeTempDir("tea-lens-marker-");
+      writeFileSync(join(repo, marker), "");
+      expect(detectSupportedLensWorkspace(repo), marker).toBe(true);
+    }
+
+    for (const dirMarker of ["Demo.xcodeproj", "Demo.xcworkspace"]) {
+      const repo = makeTempDir("tea-lens-dir-marker-");
+      mkdirSync(join(repo, dirMarker), { recursive: true });
+      expect(detectSupportedLensWorkspace(repo), dirMarker).toBe(true);
+    }
+
+    const swiftSourcesRepo = makeTempDir("tea-lens-swift-src-");
+    mkdirSync(join(swiftSourcesRepo, "Sources"), { recursive: true });
+    writeFileSync(join(swiftSourcesRepo, "Sources", "App.swift"), "struct App {}");
+    expect(detectSupportedLensWorkspace(swiftSourcesRepo)).toBe(true);
+
+    const luaSubdirRepo = makeTempDir("tea-lens-lua-dir-");
+    mkdirSync(join(luaSubdirRepo, "lua"), { recursive: true });
+    writeFileSync(join(luaSubdirRepo, "lua", "init.lua"), "return {}");
+    expect(detectSupportedLensWorkspace(luaSubdirRepo)).toBe(true);
+
+    const teaHome = makeTempDir("tea-lens-php-home-");
+    const phpRepo = makeTempDir("tea-lens-php-repo-");
+    writeFileSync(join(phpRepo, "composer.json"), "{}");
+    expect(hasLocalPhpWorkspaceLspBin(phpRepo)).toBe(false);
+
+    const vendorBinDir = join(phpRepo, "vendor", "bin");
+    mkdirSync(vendorBinDir, { recursive: true });
+    const phpactorBin = join(vendorBinDir, process.platform === "win32" ? "phpactor.exe" : "phpactor");
+    writeFileSync(phpactorBin, "#!/bin/sh\nexit 0\n");
+    expect(hasLocalPhpWorkspaceLspBin(phpRepo)).toBe(true);
+
+    const fakeBin = join(teaHome, "fake-lens-php-doc.mjs");
+    writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env node
+const allowWs = process.argv.includes("--allow-workspace-bins");
+console.log(JSON.stringify({
+  schema_version: 1,
+  command: "doctor",
+  workspace: process.cwd(),
+  confidence: "exact",
+  elapsed_ms: 2,
+  data: {
+    l1_tree_sitter: "ready",
+    daemon_running: false,
+    state_dir: ${JSON.stringify(join(teaHome, "lens-state"))},
+    backends: [
+      {
+        language: "php",
+        detected_in_workspace: true,
+        status: allowWs ? "ready" : "missing_lsp_fallback_l1",
+        resolved_binary: allowWs ? ${JSON.stringify(phpactorBin)} : null,
+        install_hint: allowWs ? null : "composer global require phpactor/phpactor",
+      },
+    ],
+  },
+}));
+`,
+    );
+    chmodSync(fakeBin, 0o755);
+
+    const env = { ...process.env, TEA_HOME: teaHome, TEA_LENS_BIN: fakeBin };
+    const untrustedDoc = buildDoctorReport(phpRepo, env);
+    expect(untrustedDoc.ok).toBe(true);
+    expect(untrustedDoc.bundledTools.teaLens.workspace?.localPhpBinAvailable).toBe(true);
+    const untrustedText = formatDoctorReportLines(untrustedDoc).join("\n");
+    expect(untrustedText).toContain("Optional LSP for php (tea-lens L3): composer global require phpactor/phpactor (or run 'tea trust approve' to use local vendor/bin).");
+
+    approveProjectTrust(teaHome, phpRepo);
+    const trustedDoc = buildDoctorReport(phpRepo, env);
+    expect(trustedDoc.ok).toBe(true);
+    const trustedText = formatDoctorReportLines(trustedDoc).join("\n");
+    expect(trustedText).toContain("- Code Intelligence (tea-lens): php=ready");
+    expect(trustedText).not.toContain("Optional LSP for php");
+    revokeProjectTrust(teaHome, phpRepo);
+
+    const registeredCommands = new Map<string, any>();
+    const notifications: string[] = [];
+    const pi: any = {
+      on() {},
+      registerTool() {},
+      registerCommand(name: string, def: any) {
+        registeredCommands.set(name, def);
+      },
+      getActiveTools: () => ["read", "edit"],
+      setActiveTools() {},
+    };
+    const mockClient: any = {
+      async doctor() {
+        return {
+          data: {
+            l1_tree_sitter: "ready",
+            daemon_running: false,
+            state_dir: join(teaHome, "lens-state"),
+            backends: [
+              {
+                language: "php",
+                detected_in_workspace: true,
+                status: "missing_lsp_fallback_l1",
+                install_hint: "composer global require phpactor/phpactor",
+              },
+            ],
+          },
+        };
+      },
+      async status() {
+        return null;
+      },
+    };
+    registerTeaLensExtension(pi, env, { clientFactory: () => mockClient });
+    await registeredCommands.get("lens")?.handler("doctor", {
+      cwd: phpRepo,
+      hasUI: true,
+      sessionManager: { getSessionId: () => "sess-php", getBranch: () => [] },
+      ui: { notify: (m: string) => notifications.push(m), setStatus() {} },
+    });
+    const doctorNote = notifications.at(-1) ?? "";
+    expect(doctorNote).toContain("workspace bins (node_modules/.bin, .venv/bin, vendor/bin)");
+    expect(doctorNote).toContain("local vendor/bin PHP LSP found");
   });
 });

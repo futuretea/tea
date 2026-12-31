@@ -123,7 +123,7 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
 - `teaGuard`: bundled `tea-guard` CLI + `tea-guard` skill + default `tea-guard` gate.
 - `teaMemory`: bundled `tea-memory` CLI + `tea-memory` skill + `/memory` extension (stays silently in standby until initialized via `tea memory init` or `/memory add <fact>`).
 - `teaWorkflow`: bundled `tea-workflow` CLI + `tea-workflow` skill + `/wf` observer & `run.json`/`.run.lock` guard.
-- `teaLens`: bundled `tea-lens` CLI + `tea-lens` skill (`manual` tier by default, overridable via `mounts.skillTiers`) + native `lens` tool (statically activated at `session_start` only in Go/TS/JS/Rust/Python/Java/C/C++ workspaces when binary is available), silent post-`edit`/`write` delta diagnostics, and `/lens` slash command.
+- `teaLens`: bundled `tea-lens` CLI + `tea-lens` skill (`manual` tier by default, overridable via `mounts.skillTiers`) + native `lens` tool (statically activated at `session_start` only in Go/TS/JS/Rust/Python/Java/Kotlin/Scala/Swift/PHP/Ruby/C#/C/C++/Lua workspaces when binary is available), silent post-`edit`/`write` delta diagnostics, and `/lens` slash command.
 
 ### `promptSuggestion`
 

@@ -1,5 +1,20 @@
 export type LensConfidence = "exact" | "partial" | "warming" | "textual";
-export type LensLanguage = "go" | "typescript" | "javascript" | "rust" | "python" | "java" | "c" | "cpp";
+export type LensLanguage =
+  | "go"
+  | "typescript"
+  | "javascript"
+  | "rust"
+  | "python"
+  | "java"
+  | "kotlin"
+  | "scala"
+  | "swift"
+  | "php"
+  | "ruby"
+  | "csharp"
+  | "c"
+  | "cpp"
+  | "lua";
 
 export interface LensResponseEnvelope<T> {
   readonly schema_version: number;

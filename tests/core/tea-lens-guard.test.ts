@@ -31,6 +31,8 @@ describe("tea-lens-guard shell & tool guardrails", () => {
       "tea lens outline src/",
       "tea --agent-dir /tmp/a lens rename src/app.ts::oldFn newFn",
       "tea-lens --root /tmp/ws --format json check src/app.ts --delta",
+      "tea-lens --allow-workspace-bins doctor",
+      "tea lens --allow-workspace-bins outline src/",
       "tea-lens rename --help",
     ];
 
@@ -48,6 +50,7 @@ describe("tea-lens-guard shell & tool guardrails", () => {
   it("blocks mutating or state-changing tea-lens CLI commands and marks rename --apply as mutating", () => {
     const mutatingCommands = [
       "tea-lens rename src/app.ts::oldFn newFn --apply",
+      "tea-lens --allow-workspace-bins rename src/app.ts::oldFn newFn --apply",
       "tea lens rename src/app.ts::oldFn newFn --apply --force",
       "tea-lens --unknown-flag outline src/",
     ];
@@ -63,6 +66,7 @@ describe("tea-lens-guard shell & tool guardrails", () => {
 
     const readonlyOnlyBlocked = [
       "tea-lens daemon stop",
+      "tea-lens --allow-workspace-bins daemon stop",
       "tea-lens daemon reload --all",
       "tea-lens daemon warm",
       "tea-lens check --reset-baseline --session s1",

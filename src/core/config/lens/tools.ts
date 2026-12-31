@@ -82,7 +82,7 @@ const LensCommonReadFields = {
 
 const LensWorkspaceField = {
   workspace: Type.Optional(
-    Type.Boolean({ description: "For check: run native project compilers (go build / tsc / cargo check)." }),
+    Type.Boolean({ description: "For check: run native project compilers/typecheckers (go build, tsc, cargo check, dotnet build, swift build, etc.)." }),
   ),
 };
 
@@ -291,7 +291,7 @@ function resolveLensToolPresentation(mode: LensToolMode) {
     return {
       parameters: LensToolParams,
       description:
-        "Symbol-first code intelligence for Go/TypeScript/JavaScript/Rust/Python/Java/C/C++: fast AST outline, single-shot symbol inspect, grouped impact analysis, incremental delta diagnostics, and safe atomic semantic rename.",
+        "Symbol-first code intelligence for Go/TypeScript/JavaScript/Rust/Python/Java/Kotlin/Scala/Swift/PHP/Ruby/C#/C/C++/Lua: fast AST outline, single-shot symbol inspect, grouped impact analysis, incremental delta diagnostics, and safe atomic semantic rename.",
       promptSnippet: "Symbol-first outline, inspect, impact, delta check, and atomic semantic rename",
       executionMode: "sequential" as const,
       annotations: undefined,
@@ -301,7 +301,7 @@ function resolveLensToolPresentation(mode: LensToolMode) {
     return {
       parameters: LensReadonlyShellParams,
       description:
-        "Read-only symbol-first code intelligence for Go/TypeScript/JavaScript/Rust/Python/Java/C/C++: fast AST outline, single-shot symbol inspect, grouped impact analysis, incremental/workspace diagnostics, and dry-run rename preview (never writes files).",
+        "Read-only symbol-first code intelligence for Go/TypeScript/JavaScript/Rust/Python/Java/Kotlin/Scala/Swift/PHP/Ruby/C#/C/C++/Lua: fast AST outline, single-shot symbol inspect, grouped impact analysis, incremental/workspace diagnostics, and dry-run rename preview (never writes files).",
       promptSnippet: "Read-only symbol-first outline, inspect, impact, check, and dry-run rename preview",
       executionMode: "parallel" as const,
       annotations: { readOnlyHint: true } as const,
@@ -310,7 +310,7 @@ function resolveLensToolPresentation(mode: LensToolMode) {
   return {
     parameters: LensReadonlyParams,
     description:
-      "Read-only symbol-first code intelligence for Go/TypeScript/JavaScript/Rust/Python/Java/C/C++: fast AST outline, single-shot symbol inspect, grouped impact analysis, file-level LSP/L1 diagnostics, and dry-run rename preview (never writes files or runs compilers).",
+      "Read-only symbol-first code intelligence for Go/TypeScript/JavaScript/Rust/Python/Java/Kotlin/Scala/Swift/PHP/Ruby/C#/C/C++/Lua: fast AST outline, single-shot symbol inspect, grouped impact analysis, file-level LSP/L1 diagnostics, and dry-run rename preview (never writes files or runs compilers).",
     promptSnippet: "Read-only symbol-first outline, inspect, impact, file check, and dry-run rename preview",
     executionMode: "parallel" as const,
     annotations: { readOnlyHint: true } as const,
