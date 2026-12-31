@@ -2,6 +2,13 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.26.0] - 2026-12-30
+
+- Add zero-LLM surgical context reduction via `/shake [preview|auto|dead|tools|thinking|images|undo|status|help]`, featuring dead-weight detection (`superseded-read`, `resolved-error`, `redundant-listing`), tool-semantic structural compaction (`read`/`lens`, `bash`, `grep`/`find`/`ls`), working-set and active-turn protections, warm/cold Prompt Cache break-even analysis, redacted `0600` recovery archives under `<TEA_HOME>/compaction-archive/`, branch-scoped lossless `/shake undo`, and `/btw` prefix alignment.
+- Add cache-aware 3-tier automatic reduction (`compactionCache.autoShake`, default `true`): keeps warm prompt caches untouched on normal turns, auto-shakes large cold-prefix resumes (idle ≥ 5m, model switch, or post-compaction), and intercepts automatic `threshold` compactions when mechanical shaking clears headroom (never blocking `/compact` or `overflow` recovery).
+- Upgrade `/context` to a 3-tab inline panel (`Context Breakdown · Shake · Usage & Cache`, `/context shake`) with interactive region selection (`Space`/click, `d` dead-only, `a` auto), live in-place apply (`Enter`) and undo (`u`), and immediate post-shake token refresh.
+- Replace hardcoded external skill lists in `/team` subagent role inference with data-driven `SKILL.md` frontmatter `role:` metadata (`worker`, `reviewer`, `plan-reviewer`, `security-reviewer`).
+
 ## [0.25.0] - 2026-12-30
 
 - Add unified `team` role models (`leader`, `worker`, `advisor`, `reviewer`, `planReviewer`, `securityReviewer`, `fast`, `planHandoff`), built-in team subagents, `team.fast` inheritance (`promptSuggestion`/`voice`/advisor summary), and a 3-tab `/team` panel (`Team`/`Routes`/`Advanced`) with a visual Smart Route builder.
