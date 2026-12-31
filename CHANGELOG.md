@@ -2,6 +2,13 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.27.0] - 2026-12-30
+
+- Migrate `html_view` and `/html` from headless Chromium CDP + Kitty/iTerm2 frame streaming to a native OS WebView window backed by bundled `@futuretea/tea-html@0.1.0`, preserving confined loopback asset serving, fail-closed `TEA_HTML_BIN` resolution, `tea doctor` checks, and a compact waiting panel; refine `html_view` selection guidance so proactive popups are reserved for interactive user decisions while advice and explanations stay in the terminal.
+- Upgrade bundled `@futuretea/tea-lens` to `0.3.0` with 15-language code intelligence support (adding Kotlin, Scala, Swift, PHP, Ruby, C#, and Lua), expanded workspace markers and trust hints, and read-only guard recognition for `--allow-workspace-bins`.
+- Remove `before_settle` from the built-in default `tea-guard` gate triggers (now `pre_commit` and `manual` by default; Layer 2–3 configs can opt back into `before_settle` directly and Layer 4 configs via project trust).
+- Refresh TUI footer and context-window usage immediately after `/shake`.
+
 ## [0.26.1] - 2026-12-30
 
 - Infer `teamRole` during agent card discovery (`subagents.profiles.<name>.role` > card `role:` frontmatter > canonical card name via `inferTeamSubagentRole`) so canonical mounted cards such as `coding` and `code-review` automatically shadow built-in `worker` / `code-reviewer` cards and display `role=...` badges without duplicating catalog entries or requiring explicit `role:` frontmatter.
