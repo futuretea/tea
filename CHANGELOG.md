@@ -2,6 +2,10 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.26.1] - 2026-12-30
+
+- Infer `teamRole` during agent card discovery (`subagents.profiles.<name>.role` > card `role:` frontmatter > canonical card name via `inferTeamSubagentRole`) so canonical mounted cards such as `coding` and `code-review` automatically shadow built-in `worker` / `code-reviewer` cards and display `role=...` badges without duplicating catalog entries or requiring explicit `role:` frontmatter.
+
 ## [0.26.0] - 2026-12-30
 
 - Add zero-LLM surgical context reduction via `/shake [preview|auto|dead|tools|thinking|images|undo|status|help]`, featuring dead-weight detection (`superseded-read`, `resolved-error`, `redundant-listing`), tool-semantic structural compaction (`read`/`lens`, `bash`, `grep`/`find`/`ls`), working-set and active-turn protections, warm/cold Prompt Cache break-even analysis, redacted `0600` recovery archives under `<TEA_HOME>/compaction-archive/`, branch-scoped lossless `/shake undo`, and `/btw` prefix alignment.
