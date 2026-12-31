@@ -231,7 +231,7 @@ function resolveSubagentTargetRef(args: {
 export function resolveEffectiveSubagentModel(args: {
   card?: Pick<DiscoveredAgentCard, "name" | "model" | "teamRole">;
   team?: TeamConfig;
-  skills?: readonly string[];
+  skillRoles?: readonly TeamSubagentRole[];
   workflowReadonly?: boolean;
   overrides: SubagentSessionOverrides;
   ctx: ExtensionContext;
@@ -240,7 +240,7 @@ export function resolveEffectiveSubagentModel(args: {
 }): ResolvedSubagentModelSelection | { ok: false; error: string } {
   const routes = args.routingRoutes ?? [];
   const inferredRole = inferTeamSubagentRole({
-    cardRole: args.card?.teamRole, cardName: args.card?.name, skills: args.skills,
+    cardRole: args.card?.teamRole, cardName: args.card?.name, skillRoles: args.skillRoles,
     capability: args.capability, workflowReadonly: args.workflowReadonly,
   });
   const targetRef = resolveSubagentTargetRef({ card: args.card, team: args.team, inferredRole, overrides: args.overrides });

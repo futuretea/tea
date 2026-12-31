@@ -1,5 +1,6 @@
 ---
 name: feature-ready
+role: reviewer
 description: Use when preparing a branch for PR, QA, or release. Independent readiness check covering diff hygiene, gates, risk surfaces, and PR summary.
 ---
 

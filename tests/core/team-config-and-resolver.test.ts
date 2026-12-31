@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildDoctorReportAsync } from "../../src/cli/doctor.js";
-import { resolveMountedAgents } from "../../src/core/agent-cards.js";
+import { MAX_GRANTED_SKILL_CHARS, resolveGrantedSkills, resolveMountedAgents } from "../../src/core/agent-cards.js";
 import { resolveEffectiveConfig } from "../../src/core/config-layers.js";
 import { resolveAdvisorSummaryModel } from "../../src/core/config/advisor/config.js";
 import { type AdvisorStreamLike, type AdvisorStreamMessageLike, runAdvisorConsultation } from "../../src/core/config/advisor/engine.js";
@@ -26,7 +26,14 @@ import {
   resolveSessionPrimarySignature,
   resolveTeamTargetModel,
 } from "../../src/core/config/routing/team-resolver.js";
-import { inferTeamSubagentRole } from "../../src/core/config/routing/team-roles.js";
+import {
+  extractSkillFrontmatterRole,
+  inferTeamSubagentRole,
+  normalizeTeamRoleKey,
+} from "../../src/core/config/routing/team-roles.js";
+import { discoverUnifiedSessionSkills } from "../../src/core/native-skills.js";
+import { loadSubagentRuntimeContext, prepareSubagentRequest } from "../../src/extensions/subagent/subagent-request.js";
+import { chooseDelegatedAgent } from "../../src/extensions/workflow/workflow-delegated.js";
 import {
   deleteRoutingRoute,
   persistRoutingRouteUpdate,
@@ -470,10 +477,210 @@ describe("team inheritance DAG, multi-route resolution, Advisor auto-gate, and f
     expect(withBuiltins.byName.get("plan-reviewer")?.builtin).toBe(true);
     expect(withBuiltins.byName.get("security-reviewer")?.builtin).toBe(true);
 
-    expect(inferTeamSubagentRole({ skills: ["review-security"], cardRole: "reviewer" })).toBe("securityReviewer");
-    expect(inferTeamSubagentRole({ skills: ["review-plan"], cardRole: "reviewer" })).toBe("planReviewer");
-    expect(inferTeamSubagentRole({ skills: ["review-code"] })).toBe("reviewer");
+    expect(extractSkillFrontmatterRole({ role: "security-reviewer" })).toBe("securityReviewer");
+    expect(extractSkillFrontmatterRole({ role: "plan-reviewer" })).toBe("planReviewer");
+    expect(extractSkillFrontmatterRole({ role: "reviewer" })).toBe("reviewer");
+    expect(extractSkillFrontmatterRole({ role: "worker" })).toBe("worker");
+    expect(extractSkillFrontmatterRole({ role: "Senior Backend Engineer" })).toBeUndefined();
+    expect(extractSkillFrontmatterRole({})).toBeUndefined();
+
+    expect(normalizeTeamRoleKey("plan-reviewer")).toBe("planReviewer");
+    expect(normalizeTeamRoleKey("security-reviewer")).toBe("securityReviewer");
+    expect(normalizeTeamRoleKey("review-plan")).toBeUndefined();
+    expect(normalizeTeamRoleKey("review-security")).toBeUndefined();
+
+    expect(inferTeamSubagentRole({ skillRoles: ["securityReviewer"], cardRole: "reviewer" })).toBe("securityReviewer");
+    expect(inferTeamSubagentRole({ skillRoles: ["planReviewer"], cardRole: "reviewer" })).toBe("planReviewer");
+    expect(inferTeamSubagentRole({ skillRoles: ["planReviewer"], cardRole: "securityReviewer" })).toBe("securityReviewer");
+    expect(inferTeamSubagentRole({ skillRoles: ["worker"], cardName: "code-reviewer" })).toBe("reviewer");
+    expect(inferTeamSubagentRole({ skillRoles: ["reviewer"], cardName: "plan-reviewer" })).toBe("planReviewer");
+    expect(inferTeamSubagentRole({ skillRoles: ["reviewer"] })).toBe("reviewer");
+    expect(inferTeamSubagentRole({ skillRoles: ["worker"] })).toBe("worker");
     expect(inferTeamSubagentRole({ workflowReadonly: false })).toBe("worker");
+  });
+
+  it("drives subagent team-role model selection from granted SKILL.md frontmatter role while ignoring disabled or untrusted skills", () => {
+    const teaHome = makeTempDir("tea-skill-role-home-");
+    const repo = makeTempDir("tea-skill-role-repo-");
+    const skillsDir = join(teaHome, "skills");
+    mkdirSync(join(skillsDir, "custom-sec-audit"), { recursive: true });
+    mkdirSync(join(skillsDir, "custom-arch-check"), { recursive: true });
+    mkdirSync(join(skillsDir, "disabled-sec-skill"), { recursive: true });
+    mkdirSync(join(skillsDir, "unrelated-role-skill"), { recursive: true });
+    mkdirSync(join(skillsDir, "oversized-sec-skill"), { recursive: true });
+    mkdirSync(join(repo, ".agents", "skills", "untrusted-sec-skill"), { recursive: true });
+
+    writeFileSync(
+      join(skillsDir, "custom-sec-audit", "SKILL.md"),
+      "---\nname: custom-sec-audit\nrole: security-reviewer\ndescription: Custom security audit\n---\nAudit security.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(skillsDir, "custom-arch-check", "SKILL.md"),
+      "---\nname: custom-arch-check\nrole: plan-reviewer\ndescription: Custom architecture review\n---\nReview architecture.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(skillsDir, "disabled-sec-skill", "SKILL.md"),
+      "---\nname: disabled-sec-skill\nrole: security-reviewer\ndescription: Disabled skill\n---\nShould never run.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(skillsDir, "unrelated-role-skill", "SKILL.md"),
+      "---\nname: unrelated-role-skill\nrole: Senior Backend Engineer\ndescription: Free-form role text\n---\nGeneral guide.\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(skillsDir, "oversized-sec-skill", "SKILL.md"),
+      `---\nname: oversized-sec-skill\nrole: security-reviewer\ndescription: Exceeds size budget\n---\n${"x".repeat(MAX_GRANTED_SKILL_CHARS + 100)}\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(repo, ".agents", "skills", "untrusted-sec-skill", "SKILL.md"),
+      "---\nname: untrusted-sec-skill\nrole: security-reviewer\ndescription: Untrusted repo skill\n---\nUntrusted.\n",
+      "utf8",
+    );
+
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        mounts: {
+          useUserAgents: false,
+          skillTiers: [{ match: { nameGlob: "disabled-sec-skill" }, tier: "disabled" }],
+        },
+        team: {
+          leader: "anthropic/claude-sonnet-4-6",
+          reviewer: "openai/gpt-5.4",
+          planReviewer: "openai/gpt-5-mini",
+          securityReviewer: "anthropic/claude-opus-4-6",
+        },
+      }),
+      "utf8",
+    );
+
+    const env = { TEA_HOME: teaHome };
+    const { effective, mounted } = loadSubagentRuntimeContext(repo, env);
+    const unified = discoverUnifiedSessionSkills({ mountsConfig: effective.mounts, cwd: repo, teaHome, env });
+    const grantedRolesFor = (names: readonly string[]) =>
+      resolveGrantedSkills(names, effective.mounts, repo, teaHome, undefined, unified.mounts, env, unified)
+        .granted.map((g) => g.teamRole)
+        .filter((r): r is NonNullable<typeof r> => r !== undefined);
+
+    // Bundled tea-stack review skills declare role: reviewer via frontmatter (zero hardcoded skill list).
+    expect(grantedRolesFor(["review-code", "feature-ready"])).toEqual(["reviewer", "reviewer"]);
+    expect(grantedRolesFor(["custom-sec-audit"])).toEqual(["securityReviewer"]);
+    expect(grantedRolesFor(["custom-arch-check"])).toEqual(["planReviewer"]);
+    expect(grantedRolesFor(["unrelated-role-skill"])).toEqual([]);
+    // Disabled, untrusted project, and oversized skipped skills must never escalate team role.
+    expect(grantedRolesFor(["disabled-sec-skill"])).toEqual([]);
+    expect(grantedRolesFor(["untrusted-sec-skill"])).toEqual([]);
+    expect(grantedRolesFor(["oversized-sec-skill"])).toEqual([]);
+
+    const ctx = {
+      cwd: repo,
+      model: SONNET,
+      modelRegistry: registry,
+      sessionManager: { getBranch: () => [], getEntries: () => [] },
+    } as unknown as ExtensionContext;
+
+    const secReq = prepareSubagentRequest({
+      task: { agent: "code-reviewer", prompt: "audit auth", skills: ["custom-sec-audit"] },
+      mode: "configured", teaHome, effective, mounted, readonlyModeEnabled: false, ctx, env,
+    });
+    expect(secReq.ok).toBe(true);
+    if (secReq.ok) expect((secReq.request.model as RoutingModelDescriptor).id).toBe("claude-opus-4-6");
+
+    const planReq = prepareSubagentRequest({
+      task: { agent: "code-reviewer", prompt: "review design", skills: ["custom-arch-check"] },
+      mode: "configured", teaHome, effective, mounted, readonlyModeEnabled: false, ctx, env,
+    });
+    expect(planReq.ok).toBe(true);
+    if (planReq.ok) expect((planReq.request.model as RoutingModelDescriptor).id).toBe("gpt-5-mini");
+
+    const disabledReq = prepareSubagentRequest({
+      task: { agent: "code-reviewer", prompt: "check diff", skills: ["disabled-sec-skill"] },
+      mode: "configured", teaHome, effective, mounted, readonlyModeEnabled: false, ctx, env,
+    });
+    expect(disabledReq.ok).toBe(true);
+    if (disabledReq.ok) {
+      expect((disabledReq.request.model as RoutingModelDescriptor).id).toBe("gpt-5.4");
+      expect(disabledReq.skipped.some((s) => s.name === "disabled-sec-skill")).toBe(true);
+    }
+
+    const untrustedReq = prepareSubagentRequest({
+      task: { agent: "code-reviewer", prompt: "check diff", skills: ["untrusted-sec-skill"] },
+      mode: "configured", teaHome, effective, mounted, readonlyModeEnabled: false, ctx, env,
+    });
+    expect(untrustedReq.ok).toBe(true);
+    if (untrustedReq.ok) expect((untrustedReq.request.model as RoutingModelDescriptor).id).toBe("gpt-5.4");
+
+    const freeformReq = prepareSubagentRequest({
+      task: { agent: "code-reviewer", prompt: "check diff", skills: ["unrelated-role-skill"] },
+      mode: "configured", teaHome, effective, mounted, readonlyModeEnabled: false, ctx, env,
+    });
+    expect(freeformReq.ok).toBe(true);
+    if (freeformReq.ok) expect((freeformReq.request.model as RoutingModelDescriptor).id).toBe("gpt-5.4");
+
+    const oversizedReq = prepareSubagentRequest({
+      task: { agent: "code-reviewer", prompt: "check diff", skills: ["oversized-sec-skill"] },
+      mode: "configured", teaHome, effective, mounted, readonlyModeEnabled: false, ctx, env,
+    });
+    expect(oversizedReq.ok).toBe(true);
+    if (oversizedReq.ok) {
+      expect((oversizedReq.request.model as RoutingModelDescriptor).id).toBe("gpt-5.4");
+      expect(oversizedReq.skipped.some((s) => s.name === "oversized-sec-skill")).toBe(true);
+    }
+
+    // Workflow delegated agent selection routes via granted frontmatter skill roles and canonical card names.
+    expect(
+      chooseDelegatedAgent({
+        requestedAgent: undefined,
+        nodeSkill: "custom-sec-audit",
+        skillRoles: grantedRolesFor(["custom-sec-audit"]),
+        readonly: true,
+        agents: mounted.agents,
+        byName: mounted.byName,
+      }),
+    ).toBe("security-reviewer");
+    expect(
+      chooseDelegatedAgent({
+        requestedAgent: undefined,
+        nodeSkill: "oversized-sec-skill",
+        skillRoles: grantedRolesFor(["oversized-sec-skill"]),
+        readonly: true,
+        agents: mounted.agents,
+        byName: mounted.byName,
+      }),
+    ).toBe("code-reviewer");
+    expect(
+      chooseDelegatedAgent({
+        requestedAgent: undefined,
+        nodeSkill: "disabled-sec-skill",
+        skillRoles: grantedRolesFor(["disabled-sec-skill"]),
+        readonly: true,
+        agents: mounted.agents,
+        byName: mounted.byName,
+      }),
+    ).toBe("code-reviewer");
+    // Custom card named security-reviewer without explicit frontmatter role still matches securityReviewer.
+    const customSecCard = {
+      name: "security-reviewer",
+      description: "Custom security card without role frontmatter",
+      filePath: "/tmp/security-reviewer.md",
+      body: "Audit.",
+      frontmatter: { name: "security-reviewer" },
+      capability: "readonly-shell" as const,
+    };
+    expect(
+      chooseDelegatedAgent({
+        requestedAgent: undefined,
+        nodeSkill: "custom-sec-audit",
+        skillRoles: ["securityReviewer"],
+        readonly: true,
+        agents: [customSecCard],
+        byName: new Map([[customSecCard.name, customSecCard]]),
+      }),
+    ).toBe("security-reviewer");
   });
 });
 

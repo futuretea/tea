@@ -305,20 +305,23 @@ export function prepareSubagentRequest(
     resolveEffectiveCapability(args.mode, card?.capability, args.effective.subagents.defaultCapability),
     args.capabilityCeiling,
   );
+  const externalMounts = pre.getExternalMounts();
+  const { granted, skipped, catalogSkills } = resolveTaskSkillsForSubagent({
+    cardDefaultSkills: card?.defaultSkills, taskSkills: args.task.skills, effective: args.effective,
+    cwd: args.ctx.cwd, teaHome: args.teaHome, env, unifiedSkills: { ...pre.getUnifiedSkills(), mounts: externalMounts },
+  });
+  const skillRoles = granted
+    .map((g) => g.teamRole)
+    .filter((role): role is NonNullable<typeof role> => role !== undefined);
   const resolvedModel = resolveEffectiveSubagentModel({
     card, team: args.effective.team,
-    skills: [...(card?.defaultSkills ?? []), ...(args.task.skills ?? [])],
+    skillRoles,
     workflowReadonly: args.workflowReadonly, overrides: pre.overrides, ctx: args.ctx,
     capability, routingRoutes: args.effective.routing?.routes,
   });
   if (!resolvedModel.ok) return { ok: false, error: resolvedModel.error };
 
   const routeAttachment = resolvedModel.routeBinding ? createChildVirtualRouteFactory(env)(resolvedModel.routeBinding) : undefined;
-  const externalMounts = pre.getExternalMounts();
-  const { granted, skipped, catalogSkills } = resolveTaskSkillsForSubagent({
-    cardDefaultSkills: card?.defaultSkills, taskSkills: args.task.skills, effective: args.effective,
-    cwd: args.ctx.cwd, teaHome: args.teaHome, env, unifiedSkills: { ...pre.getUnifiedSkills(), mounts: externalMounts },
-  });
   const parentThinkingLevel = resolvedModel.thinkingLevel ?? (isVirtualModelLike(args.ctx.model) ? undefined : args.ctx.thinkingLevel);
   const { thinkingLevel, effortPolicy } = resolveEffectiveSubagentEffort({
     card, team: args.effective.team, inferredTeamRole: resolvedModel.inferredTeamRole, overrides: pre.overrides, parentThinkingLevel,

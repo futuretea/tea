@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { type DiscoveredAgentCard, formatModelRef } from "../../core/agent-cards.js";
+import { type DiscoveredAgentCard, formatModelRef, resolveGrantedSkills } from "../../core/agent-cards.js";
+import type { TeamSubagentRole } from "../../core/config-schema.js";
 import { inferTeamSubagentRole } from "../../core/config/routing/team-roles.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { type SessionModelRuntimeCache, recordSubagentUsage } from "../../core/guard/session/usage-bridge.js";
@@ -9,7 +10,7 @@ import { runTwlCommandAsync } from "../../core/workflow/twl-cli.js";
 import { isEffectiveSessionReadonly } from "../plan/plan-state.js";
 import type { TeaLensRuntimeHandle } from "../session/lens/index.js";
 import { type ForegroundSubagentTracker, trackSingleSubagentActivity } from "../subagent/foreground-tracker.js";
-import { loadSubagentRuntimeContext, prepareSubagentRequest } from "../subagent/subagent-request.js";
+import { loadSubagentRuntimeContext, precomputeSubagentContext, prepareSubagentRequest } from "../subagent/subagent-request.js";
 import type { WorkflowObserverController } from "./active-run-state.js";
 
 export function workflowTextResult(text: string, details: Record<string, unknown> = {}, isError = false) {
@@ -56,10 +57,10 @@ export async function ensureActiveAttemptForNode(
   return { ok: true, snap: refreshed, attemptId: begun.attemptId, nodeId: begun.nodeId };
 }
 
-function chooseDelegatedAgent(args: {
+export function chooseDelegatedAgent(args: {
   readonly requestedAgent: string | undefined;
   readonly nodeSkill: string | undefined;
-  readonly skills: readonly string[];
+  readonly skillRoles: readonly TeamSubagentRole[];
   readonly readonly: boolean;
   readonly agents: readonly DiscoveredAgentCard[];
   readonly byName: ReadonlyMap<string, DiscoveredAgentCard>;
@@ -69,11 +70,13 @@ function chooseDelegatedAgent(args: {
   if (args.nodeSkill && args.byName.has(args.nodeSkill)) return args.nodeSkill;
 
   const inferredRole = inferTeamSubagentRole({
-    skills: args.skills,
+    skillRoles: args.skillRoles,
     workflowReadonly: args.readonly,
   });
   if (inferredRole) {
-    const matchedByRole = args.agents.find((card) => card.teamRole === inferredRole);
+    const matchedByRole = args.agents.find(
+      (card) => inferTeamSubagentRole({ cardRole: card.teamRole, cardName: card.name }) === inferredRole,
+    );
     if (matchedByRole) return matchedByRole.name;
   }
 
@@ -157,6 +160,37 @@ function resolveDelegatedTargetBeforeBegin(
   return { ok: true, target: { nodeId: ready.nodeId, skill: ready.skill, readonly: ready.readonly } };
 }
 
+function prepareDelegatedSubagentRequest(
+  params: { agent?: string; prompt: string; skills?: string[] },
+  target: DelegatedTargetSpec,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+  lensHandle?: TeaLensRuntimeHandle,
+) {
+  const { teaHome, effective, configErrors, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
+  const precomputed = precomputeSubagentContext(ctx, effective, teaHome, env, lensHandle);
+  const grantedSkills = [...new Set([...(target.skill ? [target.skill] : []), ...(params.skills ?? [])])];
+  const unifiedSkills = precomputed.getUnifiedSkills();
+  const { granted } = resolveGrantedSkills(
+    grantedSkills, effective.mounts, ctx.cwd, teaHome, undefined, unifiedSkills.mounts, env, unifiedSkills,
+  );
+  const skillRoles = granted.map((g) => g.teamRole).filter((role): role is TeamSubagentRole => role !== undefined);
+  const chosenAgent = chooseDelegatedAgent({
+    requestedAgent: params.agent, nodeSkill: target.skill, skillRoles,
+    readonly: target.readonly, agents: mounted.agents, byName: mounted.byName,
+  });
+  const prepared = prepareSubagentRequest({
+    task: { agent: chosenAgent, prompt: params.prompt, skills: grantedSkills },
+    mode: target.readonly ? "readonly-ceiling" : "configured",
+    workflowReadonly: target.readonly,
+    teaHome, effective, configErrors, mounted,
+    readonlyModeEnabled: target.readonly ? true : isEffectiveSessionReadonly(ctx, env),
+    signal, ctx, env, precomputed, lensHandle,
+  });
+  return { teaHome, prepared };
+}
+
 async function prepareAndBindDelegatedAttempt(
   params: { nodeId?: string; agent?: string; prompt: string; skills?: string[] },
   runPath: string,
@@ -172,30 +206,7 @@ async function prepareAndBindDelegatedAttempt(
   const targetRes = resolveDelegatedTargetBeforeBegin(snap, params.nodeId);
   if (!targetRes.ok) return targetRes;
 
-  const { teaHome, effective, configErrors, mounted } = loadSubagentRuntimeContext(ctx.cwd, env);
-  const grantedSkills = [...new Set([...(targetRes.target.skill ? [targetRes.target.skill] : []), ...(params.skills ?? [])])];
-  const chosenAgent = chooseDelegatedAgent({
-    requestedAgent: params.agent,
-    nodeSkill: targetRes.target.skill,
-    skills: grantedSkills,
-    readonly: targetRes.target.readonly,
-    agents: mounted.agents,
-    byName: mounted.byName,
-  });
-  const prepared = prepareSubagentRequest({
-    task: { agent: chosenAgent, prompt: params.prompt, skills: grantedSkills },
-    mode: targetRes.target.readonly ? "readonly-ceiling" : "configured",
-    workflowReadonly: targetRes.target.readonly,
-    teaHome,
-    effective,
-    configErrors,
-    mounted,
-    readonlyModeEnabled: targetRes.target.readonly ? true : isEffectiveSessionReadonly(ctx, env),
-    signal,
-    ctx,
-    env,
-    lensHandle,
-  });
+  const { teaHome, prepared } = prepareDelegatedSubagentRequest(params, targetRes.target, ctx, env, signal, lensHandle);
   if (!prepared.ok) return { ok: false, error: prepared.error };
 
   const ensured = await ensureActiveAttemptForNode(runPath, snap, targetRes.target.nodeId, repoRoot, env, signal);

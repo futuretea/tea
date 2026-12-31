@@ -43,18 +43,12 @@ const TEAM_ROLE_ALIASES: Readonly<Record<string, TeamRoleKey>> = {
   "code-reviewer": "reviewer",
   planreviewer: "planReviewer",
   "plan-reviewer": "planReviewer",
-  "review-plan": "planReviewer",
   securityreviewer: "securityReviewer",
   "security-reviewer": "securityReviewer",
-  "review-security": "securityReviewer",
   security: "securityReviewer",
   fast: "fast",
   utility: "fast",
 };
-
-const SECURITY_REVIEW_SKILLS = new Set(["review-security", "prelaunch-pentest", "secret-leak-audit"]);
-const PLAN_REVIEW_SKILLS = new Set(["review-plan", "review-proposal", "review-system-design"]);
-const WORK_REVIEW_SKILLS = new Set(["review-code", "review-test", "feature-ready", "review-web", "review-ux", "review-doc"]);
 
 const CARD_NAME_TO_ROLE: Readonly<Record<string, TeamSubagentRole>> = {
   worker: "worker",
@@ -143,31 +137,37 @@ export function isReviewTeamRole(role: TeamRoleKey | undefined): boolean {
   return role === "reviewer" || role === "planReviewer" || role === "securityReviewer";
 }
 
+export function extractSkillFrontmatterRole(
+  frontmatter: Record<string, unknown> | undefined,
+): TeamSubagentRole | undefined {
+  if (!frontmatter || frontmatter.role === undefined) return undefined;
+  return normalizeTeamSubagentRole(frontmatter.role);
+}
+
 export function inferTeamSubagentRole(args: {
   readonly cardRole?: TeamSubagentRole;
   readonly cardName?: string;
-  readonly skills?: readonly string[];
+  readonly skillRoles?: readonly TeamSubagentRole[];
   readonly capability?: SubagentCapability;
   readonly workflowReadonly?: boolean;
 }): TeamSubagentRole | undefined {
-  // Priority 1: Explicit security/plan review skill overrides generic reviewer cards.
-  const loweredSkills = (args.skills ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean);
-  if (loweredSkills.some((s) => SECURITY_REVIEW_SKILLS.has(s))) return "securityReviewer";
-  if (loweredSkills.some((s) => PLAN_REVIEW_SKILLS.has(s))) return "planReviewer";
+  const skillRoles = args.skillRoles ?? [];
+  const canonicalCardRole = args.cardName ? CARD_NAME_TO_ROLE[args.cardName.trim().toLowerCase()] : undefined;
+  const effectiveCardRole = args.cardRole ?? canonicalCardRole;
 
-  // Priority 2: Explicit card/profile role binding.
-  if (args.cardRole) return args.cardRole;
+  // Priority 1: Skill-declared specialized review role upgrades generic/lower-tier cards
+  // without downgrading an explicit securityReviewer card to planReviewer.
+  if (skillRoles.includes("securityReviewer")) return "securityReviewer";
+  if (skillRoles.includes("planReviewer") && effectiveCardRole !== "securityReviewer") return "planReviewer";
 
-  // Priority 3: Work/code review skills.
-  if (loweredSkills.some((s) => WORK_REVIEW_SKILLS.has(s))) return "reviewer";
+  // Priority 2: Explicit card/profile role binding, then canonical card name match.
+  if (effectiveCardRole) return effectiveCardRole;
 
-  // Priority 4: Canonical card name match.
-  if (args.cardName) {
-    const mapped = CARD_NAME_TO_ROLE[args.cardName.trim().toLowerCase()];
-    if (mapped) return mapped;
-  }
+  // Priority 3: General skill-declared role for anonymous or untyped subagents.
+  if (skillRoles.includes("reviewer")) return "reviewer";
+  if (skillRoles.includes("worker")) return "worker";
 
-  // Priority 5: Delegated non-readonly workflow coding nodes.
+  // Priority 4: Delegated non-readonly workflow coding nodes.
   if (args.workflowReadonly === false) return "worker";
   return undefined;
 }

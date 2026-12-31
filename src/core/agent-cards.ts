@@ -14,7 +14,11 @@ import { isBundledPackPath } from "./config/bundled-packs.js";
 import { isVirtualModelLike } from "./config/routing/config.js";
 import { parseTeaRouteIdFromRef } from "./config/routing/team-config.js";
 import { resolveTeamTargetModel } from "./config/routing/team-resolver.js";
-import { BUILTIN_TEAM_AGENT_CARDS, normalizeTeamSubagentRole } from "./config/routing/team-roles.js";
+import {
+  BUILTIN_TEAM_AGENT_CARDS,
+  extractSkillFrontmatterRole,
+  normalizeTeamSubagentRole,
+} from "./config/routing/team-roles.js";
 import { type ResolvedMounts, evaluateSkillTier, expandMountPacks } from "./mounts.js";
 import { type UnifiedSessionSkills, discoverUnifiedSessionSkills } from "./native-skills.js";
 
@@ -54,6 +58,7 @@ export interface GrantedSkillContent {
   name: string;
   filePath: string;
   content: string;
+  teamRole?: TeamSubagentRole;
 }
 
 export interface ResolveGrantedSkillsResult {
@@ -377,7 +382,8 @@ export function resolveGrantedSkills(
       continue;
     }
     totalChars += loaded.content.length;
-    granted.push({ name: found.name, filePath: found.filePath, content: loaded.content });
+    const teamRole = extractSkillFrontmatterRole(found.frontmatter);
+    granted.push({ name: found.name, filePath: found.filePath, content: loaded.content, ...(teamRole ? { teamRole } : {}) });
   }
 
   return { granted, skipped };

@@ -1,5 +1,6 @@
 ---
 name: review-code
+role: reviewer
 description: Use when reviewing a diff, PR, or critical change. Independent P0/P1/P2 review.
 ---
 
