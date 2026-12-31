@@ -14,7 +14,6 @@ import {
   COMPACTION_RESUME_HINT_MESSAGE_TYPE,
   buildPostCompactionResumeHint,
 } from "../../core/config/compaction/constraints.js";
-import type { WireTranscriptSnapshot } from "../../core/config/compaction/same-prefix.js";
 import {
   type CompactionThrashState,
   createIdleCompactionThrashState,
@@ -34,16 +33,26 @@ import { isVirtualModelLike } from "../../core/config/routing/config.js";
 import { type RouteBranchEntryLike, readLatestRouteBranchState } from "../../core/config/routing/engine.js";
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import type { CompactionCacheConfig, TeaEffectiveConfig } from "../../core/config-schema.js";
+import { TEA_SHAKE_CHANGED_EVENT } from "../../core/guard/shake/types.js";
 import { getSessionBranchEntries } from "./branch-state.js";
 import { type CompactionBeforeEventLike, runAnchoredCompaction } from "./compaction-anchored.js";
-import type { WireSnapshotReader } from "./wire-snapshot-hub.js";
+import {
+  type BranchShakeCacheState,
+  createBranchShakeCacheState,
+  invalidateBranchShakeCache,
+  maybeRunColdResumeAutoShake,
+  maybeRunThresholdTier1Shake,
+  projectBranchShakeMessages,
+  resetBranchShakeCache,
+} from "./shake/auto-tier.js";
+import { type WireSnapshotReader, registerWireSnapshotHub } from "./wire-snapshot-hub.js";
 
 interface CompactionCacheRuntime {
   activeWatermark?: string;
+  readonly shakeCache: BranchShakeCacheState;
   thrashState: CompactionThrashState;
   pendingResumeHint?: string;
-  lastWireSnapshot?: WireTranscriptSnapshot;
-  readonly externalWireSnapshotReader?: WireSnapshotReader;
+  wireSnapshotReader?: WireSnapshotReader;
 }
 
 interface EffectivePhysicalModel {
@@ -216,69 +225,6 @@ function formatCompactTokenCount(tokens: number): string {
   return tokens >= 1_000 ? `${Math.round(tokens / 1_000)}k` : String(tokens);
 }
 
-function resolveWireSessionId(ctx: ExtensionContext): string {
-  const id = typeof ctx.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : "";
-  return typeof id === "string" && id.trim() ? id.trim() : "unknown";
-}
-
-function captureWireTranscriptSnapshot(
-  runtime: CompactionCacheRuntime,
-  pi: ExtensionAPI,
-  event: unknown,
-  ctx: ExtensionContext,
-): void {
-  const active = ctx.model;
-  if (!active || isVirtualModelLike(active)) {
-    runtime.lastWireSnapshot = undefined;
-    return;
-  }
-  const messages = (event as { messages?: readonly unknown[] } | undefined)?.messages;
-  if (!Array.isArray(messages) || messages.length === 0) {
-    runtime.lastWireSnapshot = undefined;
-    return;
-  }
-  const first = messages[0] as { role?: unknown } | undefined;
-  if (!first || first.role !== "system") {
-    runtime.lastWireSnapshot = undefined;
-    return;
-  }
-
-  const thinkingLevel = typeof pi.getThinkingLevel === "function" ? String(pi.getThinkingLevel() ?? "off") : "off";
-  runtime.lastWireSnapshot = {
-    sessionId: resolveWireSessionId(ctx),
-    modelKey: `${active.provider}/${active.id}`,
-    thinkingLevel,
-    capturedAtMs: Date.now(),
-    messages: messages.slice(),
-  };
-}
-
-function attachTurnEndToWireSnapshot(
-  runtime: CompactionCacheRuntime,
-  event: unknown,
-  ctx: ExtensionContext,
-): void {
-  const snap = runtime.lastWireSnapshot;
-  const active = ctx.model;
-  if (!snap || !active || isVirtualModelLike(active)) return;
-  if (snap.sessionId !== resolveWireSessionId(ctx) || snap.modelKey !== `${active.provider}/${active.id}`) {
-    return;
-  }
-  const typed = event as {
-    message?: { role?: unknown; stopReason?: unknown };
-    toolResults?: readonly unknown[];
-  } | undefined;
-  const msg = typed?.message;
-  if (!msg || msg.role !== "assistant" || msg.stopReason === "aborted" || msg.stopReason === "error") {
-    return;
-  }
-  const tail: unknown[] = [msg];
-  if (Array.isArray(typed?.toolResults) && typed.toolResults.length > 0) {
-    tail.push(...typed.toolResults);
-  }
-  snap.turnEndMessages = tail;
-}
-
 function handleTurnEnd(
   runtime: CompactionCacheRuntime,
   pi: ExtensionAPI,
@@ -286,7 +232,6 @@ function handleTurnEnd(
   event: unknown,
   ctx: ExtensionContext,
 ): void {
-  attachTurnEndToWireSnapshot(runtime, event, ctx);
   const msg = (event as { message?: { role?: unknown; stopReason?: unknown; usage?: unknown; provider?: unknown; model?: unknown } } | undefined)?.message;
   if (msg?.role === "assistant") {
     // One-shot post-compaction resume hint expires as soon as any assistant turn responds.
@@ -306,6 +251,36 @@ function handleTurnEnd(
   });
 }
 
+function tryTier1ThresholdShake(
+  runtime: CompactionCacheRuntime,
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv,
+  ctx: ExtensionContext,
+  physical: EffectivePhysicalModel,
+  typed: CompactionBeforeEventLike | undefined,
+  branchEntries: readonly unknown[],
+  autoShakeEnabled: boolean,
+): boolean {
+  if (!autoShakeEnabled || typed?.reason !== "threshold") return false;
+  const settings = resolvePiCompactionSettings(pi, physical);
+  const outcome = maybeRunThresholdTier1Shake({
+    pi,
+    ctx,
+    env,
+    enabled: autoShakeEnabled,
+    reason: typed.reason,
+    tokensBefore: typed.preparation?.tokensBefore ?? 0,
+    contextWindow: physical.contextWindow,
+    reserveTokens: settings.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens,
+    branchEntries,
+  });
+  if (outcome.action === "applied") {
+    invalidateBranchShakeCache(runtime.shakeCache);
+    return true;
+  }
+  return outcome.action === "deferred";
+}
+
 async function handleBeforeCompact(
   runtime: CompactionCacheRuntime,
   pi: ExtensionAPI,
@@ -320,9 +295,9 @@ async function handleBeforeCompact(
   const effective = readEffectiveConfig(ctx, env);
   const cfg = effective.compactionCache;
   const branchEntries = Array.isArray(typed?.branchEntries) ? typed.branchEntries : getSessionBranchEntries(ctx);
+  const physical = resolveEffectivePhysicalModel(ctx, branchEntries);
 
   if (cfg.antiThrash && typed?.reason) {
-    const physical = resolveEffectivePhysicalModel(ctx, branchEntries);
     const decision = evaluateThresholdCompactionGate(runtime.thrashState, {
       reason: typed.reason,
       tokensBefore: typed.preparation?.tokensBefore ?? 0,
@@ -342,11 +317,12 @@ async function handleBeforeCompact(
     }
   }
 
+  if (tryTier1ThresholdShake(runtime, pi, env, ctx, physical, typed, branchEntries, cfg.autoShake)) {
+    return { cancel: true };
+  }
+
   if ((!cfg.preserveActiveWork && !cfg.archiveTranscript) || !typed) return undefined;
-  const wireSnapshot = runtime.externalWireSnapshotReader
-    ? runtime.externalWireSnapshotReader.getSnapshot()
-    : runtime.lastWireSnapshot;
-  return runAnchoredCompaction(pi, ctx, env, effective, typed, branchEntries, wireSnapshot);
+  return runAnchoredCompaction(pi, ctx, env, effective, typed, branchEntries, runtime.wireSnapshotReader?.getSnapshot());
 }
 
 function updateWatermarkAfterCompact(
@@ -388,7 +364,6 @@ function handleSessionCompact(
   event: unknown,
   ctx: ExtensionContext,
 ): void {
-  runtime.lastWireSnapshot = undefined;
   const cfg = readCompactionCacheConfig(ctx, env);
   const branchEntries = getSessionBranchEntries(ctx);
   const physical = resolveEffectivePhysicalModel(ctx, branchEntries);
@@ -419,11 +394,70 @@ function shouldAttachResumeHint(messages: readonly unknown[]): boolean {
   return true;
 }
 
+function handleBeforeAgentStart(
+  runtime: CompactionCacheRuntime,
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv,
+  ctx: ExtensionContext,
+): undefined {
+  const cfg = readCompactionCacheConfig(ctx, env);
+  if (!cfg.autoShake) return undefined;
+  const physical = resolveEffectivePhysicalModel(ctx, getSessionBranchEntries(ctx));
+  const shaken = maybeRunColdResumeAutoShake({
+    pi,
+    ctx,
+    env,
+    enabled: cfg.autoShake,
+    contextWindow: physical.contextWindow,
+  });
+  if (shaken?.applied) {
+    invalidateBranchShakeCache(runtime.shakeCache);
+  }
+  return undefined;
+}
+
+function handleContextProjection(
+  runtime: CompactionCacheRuntime,
+  env: NodeJS.ProcessEnv,
+  messages: readonly unknown[],
+  ctx: ExtensionContext,
+): { messages: unknown[] } | undefined {
+  const cfg = readCompactionCacheConfig(ctx, env);
+  let nextMessages: unknown[] = messages as unknown[];
+  let changed = false;
+
+  if (runtime.activeWatermark && cfg.toolOutputClearing) {
+    const cleared = applyMonotonicToolOutputClearing(nextMessages, runtime.activeWatermark);
+    if (cleared.clearedCount > 0) {
+      nextMessages = cleared.messages;
+      changed = true;
+    }
+  }
+
+  const shaken = projectBranchShakeMessages(runtime.shakeCache, ctx, nextMessages);
+  if (shaken.appliedCount > 0) {
+    nextMessages = shaken.messages;
+    changed = true;
+  }
+
+  if (runtime.pendingResumeHint && cfg.preserveActiveWork && shouldAttachResumeHint(nextMessages)) {
+    nextMessages = [
+      ...nextMessages,
+      {
+        role: "custom",
+        customType: COMPACTION_RESUME_HINT_MESSAGE_TYPE,
+        content: runtime.pendingResumeHint,
+        display: false,
+        timestamp: Date.now(),
+      },
+    ];
+    changed = true;
+  }
+  return changed ? { messages: nextMessages } : undefined;
+}
+
 /**
- * Compaction cache & anti-amnesia optimizations layered over Pi's native compaction lifecycle:
- * 1. Monotonic watermark clearing of older kept tool outputs on compaction boundaries.
- * 2. Convergence circuit breaker + hysteresis re-arm for repeated threshold auto-compactions.
- * 3. Deterministic `<identifiers>`, `## Constraints`, `## Active Work`, progressive retry, and one-shot resume hint.
+ * Compaction cache, Tier 1 shake & anti-amnesia optimizations layered over Pi's compaction lifecycle.
  */
 export function registerCompactionCacheExtension(
   pi: ExtensionAPI,
@@ -432,68 +466,55 @@ export function registerCompactionCacheExtension(
 ): void {
   const runtime: CompactionCacheRuntime = {
     activeWatermark: undefined,
+    shakeCache: createBranchShakeCacheState(),
     thrashState: createIdleCompactionThrashState(),
     pendingResumeHint: undefined,
-    externalWireSnapshotReader: wireSnapshotReader,
+    wireSnapshotReader,
   };
+  let unsubShake: (() => void) | null = null;
+
+  const subscribeShake = (): void => {
+    if (unsubShake || typeof pi.events?.on !== "function") return;
+    const unsub = pi.events.on(TEA_SHAKE_CHANGED_EVENT, () => {
+      invalidateBranchShakeCache(runtime.shakeCache);
+    });
+    unsubShake = typeof unsub === "function" ? unsub : null;
+  };
+  subscribeShake();
 
   const resyncFromBranch = (ctx: ExtensionContext): void => {
     runtime.activeWatermark = readLatestCompactionWatermark(getSessionBranchEntries(ctx));
+    invalidateBranchShakeCache(runtime.shakeCache);
     runtime.thrashState = createIdleCompactionThrashState();
     runtime.pendingResumeHint = undefined;
-    runtime.lastWireSnapshot = undefined;
   };
 
-  pi.on("session_start", (_event, ctx) => resyncFromBranch(ctx));
+  pi.on("session_start", (_event, ctx) => {
+    resyncFromBranch(ctx);
+    subscribeShake();
+  });
   pi.on("session_tree", (_event, ctx) => resyncFromBranch(ctx));
-  if (!wireSnapshotReader) {
-    pi.on("model_select", () => {
-      runtime.lastWireSnapshot = undefined;
-    });
-    pi.on("thinking_level_select", () => {
-      runtime.lastWireSnapshot = undefined;
-    });
-    pi.on("context_with_system", (event, ctx) => {
-      captureWireTranscriptSnapshot(runtime, pi, event, ctx);
-      return undefined;
-    });
-  }
+  pi.on("before_agent_start", (_event, ctx) => handleBeforeAgentStart(runtime, pi, env, ctx));
   pi.on("session_shutdown", () => {
     runtime.activeWatermark = undefined;
+    resetBranchShakeCache(runtime.shakeCache);
     runtime.thrashState = createIdleCompactionThrashState();
     runtime.pendingResumeHint = undefined;
-    runtime.lastWireSnapshot = undefined;
+    unsubShake?.();
+    unsubShake = null;
   });
   pi.on("turn_end", (event, ctx) => handleTurnEnd(runtime, pi, env, event, ctx));
   pi.on("session_before_compact", (event, ctx) => handleBeforeCompact(runtime, pi, env, event, ctx));
-  pi.on("session_compact", (event, ctx) => handleSessionCompact(runtime, pi, env, event, ctx));
-  pi.on("context", (event, ctx) => {
-    const cfg = readCompactionCacheConfig(ctx, env);
-    let nextMessages: unknown[] = event.messages;
-    let changed = false;
-
-    if (runtime.activeWatermark && cfg.toolOutputClearing) {
-      const cleared = applyMonotonicToolOutputClearing(nextMessages, runtime.activeWatermark);
-      if (cleared.clearedCount > 0) {
-        nextMessages = cleared.messages;
-        changed = true;
-      }
-    }
-
-    if (runtime.pendingResumeHint && cfg.preserveActiveWork && shouldAttachResumeHint(nextMessages)) {
-      nextMessages = [
-        ...nextMessages,
-        {
-          role: "custom",
-          customType: COMPACTION_RESUME_HINT_MESSAGE_TYPE,
-          content: runtime.pendingResumeHint,
-          display: false,
-          timestamp: Date.now(),
-        },
-      ];
-      changed = true;
-    }
-
-    return changed ? { messages: nextMessages as typeof event.messages } : undefined;
+  pi.on("session_compact", (event, ctx) => {
+    handleSessionCompact(runtime, pi, env, event, ctx);
+    invalidateBranchShakeCache(runtime.shakeCache);
   });
+  pi.on("context", (event, ctx) => {
+    const projected = handleContextProjection(runtime, env, event.messages, ctx);
+    return projected ? { messages: projected.messages as typeof event.messages } : undefined;
+  });
+  // Register fallback hub AFTER compaction-cache hooks so standalone harnesses keep index [0] on compaction handlers.
+  if (!runtime.wireSnapshotReader) {
+    runtime.wireSnapshotReader = registerWireSnapshotHub(pi);
+  }
 }

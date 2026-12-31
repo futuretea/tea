@@ -20,6 +20,7 @@ import type {
   ContextViewerRenderOptions,
 } from "./panel-state.js";
 import type { ContextViewerCategory, ContextViewerItem, ContextViewerSnapshot } from "./snapshot.js";
+import { renderShakeTabView } from "./shake-render.js";
 import { renderContextTabDivider, renderUsageTabView } from "./usage-render.js";
 
 export type { ContextViewerRenderOptions };
@@ -192,7 +193,7 @@ function renderOverviewView(
 
   const canOpen = (snap.selectedCategory?.items.length ?? 0) > 0;
   const hints: ActionHintItem[] = [
-    { key: "Tab", label: "usage", priority: "secondary" },
+    { key: "Tab", label: "shake", priority: "secondary" },
     { key: "↑↓", label: "move", priority: "optional" },
     ...(canOpen ? [{ key: "Enter", label: "inspect", priority: "primary" as const }] : []),
     { key: "Esc", label: "close", priority: "primary" },
@@ -330,6 +331,9 @@ export function renderContextViewerPanel(
 ): string[] {
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth === 0) return [];
+  if (state.snapshot.tab === "shake") {
+    return renderShakeTabView(state, safeWidth, theme, options);
+  }
   if (state.snapshot.tab === "usage") {
     return renderUsageTabView(state, safeWidth, theme, options);
   }

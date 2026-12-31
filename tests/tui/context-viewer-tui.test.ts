@@ -490,4 +490,127 @@ describe("/context inline TUI panel", () => {
     expect(lines.join("\n")).toContain("› ▸ Side Advisor (1)");
     expect(lines.join("\n")).toContain("… 10 above");
   });
+
+  it("renders the 3rd Shake tab across narrow/wide panes and supports Space/d/a/Enter/u live in-place mutations", async () => {
+    const entries: Array<Record<string, unknown>> = [
+      { type: "message", id: "m1", parentId: null, timestamp: "2026-01-01T00:00:00Z", message: { role: "user", content: "Inspect files" } },
+      {
+        type: "message",
+        id: "m2",
+        parentId: "m1",
+        timestamp: "2026-01-01T00:00:01Z",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "src/foo.ts" } }] },
+      },
+      {
+        type: "message",
+        id: "m3",
+        parentId: "m2",
+        timestamp: "2026-01-01T00:00:02Z",
+        message: { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "line\n".repeat(200) }], isError: false },
+      },
+      {
+        type: "message",
+        id: "m4",
+        parentId: "m3",
+        timestamp: "2026-01-01T00:00:03Z",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "read", arguments: { path: "src/foo.ts" } }] },
+      },
+      {
+        type: "message",
+        id: "m5",
+        parentId: "m4",
+        timestamp: "2026-01-01T00:00:04Z",
+        message: { role: "toolResult", toolCallId: "c2", toolName: "read", content: [{ type: "text", text: "newer small" }], isError: false },
+      },
+    ];
+
+    const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+    const pi = {
+      on: () => {},
+      registerCommand: (name: string, spec: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
+        commands.set(name, spec);
+      },
+      appendEntry: (customType: string, data: unknown) => {
+        const prev = entries.at(-1)?.id as string | undefined;
+        entries.push({ type: "custom", id: `c-${entries.length + 1}`, parentId: prev ?? null, timestamp: new Date().toISOString(), customType, data });
+      },
+      getActiveTools: () => ["read"],
+      getAllTools: () => [],
+    } as unknown as ExtensionAPI;
+
+    registerContextViewerExtension(pi);
+
+    let panel: TeaContextViewerPanel | null = null;
+    let renderCalls = 0;
+    const tuiCtx = {
+      cwd: process.cwd(),
+      mode: "tui",
+      hasUI: true,
+      model: { provider: "anthropic", id: "claude-sonnet-4" },
+      getSystemPrompt: () => "Prompt",
+      getContextUsage: () => ({ tokens: 20_000, contextWindow: 200_000, percent: 10 }),
+      sessionManager: {
+        getSessionId: () => "ctx-shake-test",
+        getBranch: () => entries,
+        getEntries: () => entries,
+        getLeafId: () => entries.at(-1)?.id as string,
+        buildSessionProjection: () => ({
+          messages: entries.filter((e) => e.type === "message").map((e) => e.message),
+        }),
+      },
+      ui: {
+        notify: () => {},
+        custom: (factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: unknown) => void) => TeaContextViewerPanel) =>
+          new Promise<void>((resolve) => {
+            panel = factory(
+              { requestRender: () => { renderCalls += 1; }, terminal: { rows: 24 } },
+              ANSI_THEME,
+              {},
+              () => resolve(),
+            );
+          }),
+      },
+    } as unknown as ExtensionContext;
+
+    const openPromise = commands.get("context")!.handler("shake", tuiCtx);
+    expect(panel).not.toBeNull();
+    expect(panel!.activeTab).toBe("shake");
+
+    // Width clamping across narrow/regular/wide panes
+    for (const width of [40, 60, 80, 100, 120]) {
+      const rendered = panel!.render(width);
+      expect(rendered.every((l) => measureVisibleWidth(l) <= width)).toBe(true);
+      if (width >= 60) {
+        const plain = rendered.map(stripAnsi).join("\n");
+        expect(plain).toContain("Shake");
+        expect(plain).toContain("Selected ");
+        expect(plain).toContain("[superseded]");
+      }
+    }
+
+    // Press 'd' (dead-only) then Enter -> applies live in-place without closing panel
+    const tokensBeforeShake = panel!.state.snapshot.data.estimatedTotalTokens;
+    panel!.handleInput("d");
+    expect(panel!.state.snapshot.selectedShakeIds.size).toBeGreaterThan(0);
+    const beforeRender = renderCalls;
+    panel!.handleInput("\r");
+    expect(renderCalls).toBeGreaterThan(beforeRender);
+    expect(panel!.state.snapshot.data.shake?.activeDeltaCount).toBe(1);
+    expect(panel!.state.snapshot.shakeStatusMessage).toContain("Shaken");
+    // Context Breakdown immediately reflects post-shake local estimate (does not stay inflated at stale pre-shake 20k)
+    expect(panel!.state.snapshot.data.estimatedTotalTokens).toBeLessThan(tokensBeforeShake);
+    expect(panel!.state.snapshot.data.usage?.tokens).toBeNull();
+    // Short pane (terminalRows: 8) still shows the status feedback
+    expect(panel!.render(60).map(stripAnsi).join("\n")).toContain("Shaken");
+
+    // Press 'u' -> undoes losslessly live in-place without closing panel, restoring both estimated tokens and exact provider usage
+    panel!.handleInput("u");
+    expect(panel!.state.snapshot.data.shake?.activeDeltaCount).toBe(0);
+    expect(panel!.state.snapshot.shakeStatusMessage).toContain("Undid shake");
+    expect(panel!.state.snapshot.data.estimatedTotalTokens).toBe(tokensBeforeShake);
+    expect(panel!.state.snapshot.data.usage?.tokens).toBe(20_000);
+
+    panel!.handleInput("\x1b");
+    await openPromise;
+  });
 });

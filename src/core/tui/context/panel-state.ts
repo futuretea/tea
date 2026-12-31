@@ -14,7 +14,12 @@ import type { ContextViewerCategory, ContextViewerItem, ContextViewerSnapshot } 
 export type ContextViewerTab = ContextPanelTab;
 export type ContextViewerView = "overview" | "category" | "detail";
 export type ContextSortMode = "tokens" | "order";
-export type ContextViewerAction = { readonly kind: "close" };
+export type ContextViewerAction =
+  | { readonly kind: "close" }
+  | { readonly kind: "apply-shake"; readonly selectedIds: ReadonlySet<string> }
+  | { readonly kind: "undo-shake" };
+
+const TAB_ORDER: readonly ContextViewerTab[] = ["context", "shake", "usage"];
 
 export interface ContextViewerHitMap {
   readonly rowMap: ReadonlyMap<number, number>;
@@ -36,14 +41,25 @@ export interface ContextViewerStateSnapshot {
   readonly detailScroll: number;
   readonly usageSourceIndex: number;
   readonly expandedSourceIds: ReadonlySet<string>;
+  readonly shakeIndex: number;
+  readonly selectedShakeIds: ReadonlySet<string>;
+  readonly shakeStatusMessage: string | null;
   readonly selectedCategory: ContextViewerCategory | undefined;
   readonly sortedItems: readonly ContextViewerItem[];
   readonly selectedItem: ContextViewerItem | undefined;
   readonly data: ContextViewerSnapshot;
 }
 
+function buildDefaultShakeSelection(data: ContextViewerSnapshot): Set<string> {
+  const ids = new Set<string>();
+  for (const item of data.shake?.plan.items ?? []) {
+    ids.add(item.region.id);
+  }
+  return ids;
+}
+
 export class ContextViewerPanelState {
-  private readonly data: ContextViewerSnapshot;
+  private data: ContextViewerSnapshot;
   private tab: ContextViewerTab;
   private hoveredTab: ContextViewerTab | null = null;
   private view: ContextViewerView = "overview";
@@ -51,10 +67,14 @@ export class ContextViewerPanelState {
   private categoryIndex = 0;
   private itemIndex = 0;
   private usageSourceIndex = 0;
+  private shakeIndex = 0;
   private readonly expandedSourceIds = new Set<string>();
+  private selectedShakeIds: Set<string>;
+  private shakeStatusMessage: string | null = null;
   private overviewWindowStart: number | undefined = undefined;
   private itemWindowStart: number | undefined = undefined;
   private usageWindowStart: number | undefined = undefined;
+  private shakeWindowStart: number | undefined = undefined;
   private listViewportRows = 10;
   private detailScroll = 0;
   private detailMaxScroll = 0;
@@ -64,31 +84,32 @@ export class ContextViewerPanelState {
   constructor(data: ContextViewerSnapshot, initialTab: ContextViewerTab = "context") {
     this.data = data;
     this.tab = initialTab;
+    this.selectedShakeIds = buildDefaultShakeSelection(data);
   }
 
-  getOverviewWindowStart(): number | undefined {
-    return this.overviewWindowStart;
+  replaceData(nextData: ContextViewerSnapshot, statusMessage?: string | null): void {
+    this.data = nextData;
+    this.detailCache = null;
+    this.selectedShakeIds = buildDefaultShakeSelection(nextData);
+    this.shakeStatusMessage = statusMessage ?? null;
+    this.categoryIndex = Math.max(0, Math.min(this.categoryIndex, Math.max(0, nextData.categories.length - 1)));
+    const items = this.getSortedItems(nextData.categories[this.categoryIndex]);
+    this.itemIndex = Math.max(0, Math.min(this.itemIndex, Math.max(0, items.length - 1)));
+    const sources = nextData.sessionUsage?.sources ?? [];
+    this.usageSourceIndex = Math.max(0, Math.min(this.usageSourceIndex, Math.max(0, sources.length - 1)));
+    const candidates = nextData.shake?.plan.candidates ?? [];
+    this.shakeIndex = Math.max(0, Math.min(this.shakeIndex, Math.max(0, candidates.length - 1)));
+    this.shakeWindowStart = undefined;
   }
 
-  setOverviewWindowStart(start: number): void {
-    this.overviewWindowStart = start;
-  }
-
-  getItemWindowStart(): number | undefined {
-    return this.itemWindowStart;
-  }
-
-  setItemWindowStart(start: number): void {
-    this.itemWindowStart = start;
-  }
-
-  getUsageWindowStart(): number | undefined {
-    return this.usageWindowStart;
-  }
-
-  setUsageWindowStart(start: number): void {
-    this.usageWindowStart = start;
-  }
+  getOverviewWindowStart(): number | undefined { return this.overviewWindowStart; }
+  setOverviewWindowStart(start: number): void { this.overviewWindowStart = start; }
+  getItemWindowStart(): number | undefined { return this.itemWindowStart; }
+  setItemWindowStart(start: number): void { this.itemWindowStart = start; }
+  getUsageWindowStart(): number | undefined { return this.usageWindowStart; }
+  setUsageWindowStart(start: number): void { this.usageWindowStart = start; }
+  getShakeWindowStart(): number | undefined { return this.shakeWindowStart; }
+  setShakeWindowStart(start: number): void { this.shakeWindowStart = start; }
 
   setListViewportRows(rows: number): void {
     if (Number.isFinite(rows) && rows > 0) this.listViewportRows = Math.floor(rows);
@@ -107,9 +128,7 @@ export class ContextViewerPanelState {
     build: () => string[],
   ): string[] {
     const hit = this.detailCache;
-    if (hit && hit.itemId === item.id && hit.bodyWidth === bodyWidth && hit.theme === theme) {
-      return hit.lines;
-    }
+    if (hit && hit.itemId === item.id && hit.bodyWidth === bodyWidth && hit.theme === theme) return hit.lines;
     const lines = build();
     this.detailCache = { itemId: item.id, bodyWidth, theme, lines };
     return lines;
@@ -127,8 +146,57 @@ export class ContextViewerPanelState {
     return true;
   }
 
+  cycleTab(dir: 1 | -1 = 1): boolean {
+    const idx = TAB_ORDER.indexOf(this.tab);
+    const nextIdx = (idx + dir + TAB_ORDER.length) % TAB_ORDER.length;
+    return this.setTab(TAB_ORDER[nextIdx]!);
+  }
+
   toggleTab(): boolean {
-    return this.setTab(this.tab === "context" ? "usage" : "context");
+    return this.cycleTab(1);
+  }
+
+  toggleShakeSelectionAt(index: number): boolean {
+    const candidates = this.data.shake?.plan.candidates ?? [];
+    const target = candidates[index];
+    if (!target) return false;
+    this.shakeIndex = index;
+    this.shakeStatusMessage = null;
+    if (this.selectedShakeIds.has(target.id)) {
+      this.selectedShakeIds.delete(target.id);
+    } else {
+      this.selectedShakeIds.add(target.id);
+      // Keep overlapping toolResult:<id> and toolExchange:<id> mutually exclusive to prevent double counting.
+      if (target.toolCallId) {
+        const sibling =
+          target.kind === "toolExchange"
+            ? `toolResult:${target.toolCallId}`
+            : target.kind === "toolResult"
+              ? `toolExchange:${target.toolCallId}`
+              : undefined;
+        if (sibling) this.selectedShakeIds.delete(sibling);
+      }
+    }
+    return true;
+  }
+
+  selectDeadWeightOnly(): boolean {
+    const candidates = this.data.shake?.plan.candidates ?? [];
+    this.selectedShakeIds = new Set(
+      candidates.filter((c) => Boolean(c.deadWeightReason) && c.kind === "toolResult").map((c) => c.id),
+    );
+    this.shakeStatusMessage = null;
+    return true;
+  }
+
+  toggleAutoShakeSelection(): boolean {
+    const recommended = buildDefaultShakeSelection(this.data);
+    const sameAsRecommended =
+      recommended.size === this.selectedShakeIds.size &&
+      [...recommended].every((id) => this.selectedShakeIds.has(id));
+    this.selectedShakeIds = sameAsRecommended ? new Set() : recommended;
+    this.shakeStatusMessage = null;
+    return true;
   }
 
   toggleUsageSourceAt(index: number): boolean {
@@ -163,6 +231,9 @@ export class ContextViewerPanelState {
       detailScroll: this.detailScroll,
       usageSourceIndex: this.usageSourceIndex,
       expandedSourceIds: this.expandedSourceIds,
+      shakeIndex: this.shakeIndex,
+      selectedShakeIds: this.selectedShakeIds,
+      shakeStatusMessage: this.shakeStatusMessage,
       selectedCategory,
       sortedItems,
       selectedItem,
@@ -190,17 +261,31 @@ export class ContextViewerPanelState {
     return true;
   }
 
+  private clampIndexStep(current: number, total: number, step: number): number | undefined {
+    if (total === 0) return undefined;
+    const next = Math.max(0, Math.min(total - 1, current + step));
+    return next === current ? undefined : next;
+  }
+
   scrollByDelta(delta: number): boolean {
     if (delta === 0) return false;
     const step = delta > 0 ? 1 : -1;
+    if (this.tab === "shake") {
+      const next = this.clampIndexStep(this.shakeIndex, this.data.shake?.plan.candidates.length ?? 0, step);
+      if (next === undefined) return false;
+      this.shakeIndex = next;
+      return true;
+    }
     if (this.tab === "usage") {
-      const total = this.data.sessionUsage?.sources.length ?? 0;
-      if (total === 0) return false;
-      const next = Math.max(0, Math.min(total - 1, this.usageSourceIndex + step));
-      if (next === this.usageSourceIndex) return false;
+      const next = this.clampIndexStep(this.usageSourceIndex, this.data.sessionUsage?.sources.length ?? 0, step);
+      if (next === undefined) return false;
       this.usageSourceIndex = next;
       return true;
     }
+    return this.scrollContextTab(delta, step);
+  }
+
+  private scrollContextTab(delta: number, step: number): boolean {
     if (this.view === "detail") {
       const next = Math.max(0, Math.min(this.detailMaxScroll, this.detailScroll + delta));
       if (next === this.detailScroll) return false;
@@ -208,35 +293,40 @@ export class ContextViewerPanelState {
       return true;
     }
     if (this.view === "overview") {
-      const total = this.data.categories.length;
-      if (total === 0) return false;
-      const next = Math.max(0, Math.min(total - 1, this.categoryIndex + step));
-      if (next === this.categoryIndex) return false;
+      const next = this.clampIndexStep(this.categoryIndex, this.data.categories.length, step);
+      if (next === undefined) return false;
       this.categoryIndex = next;
       return true;
     }
-    const total = this.getSortedItems(this.data.categories[this.categoryIndex]).length;
-    if (total === 0) return false;
-    const next = Math.max(0, Math.min(total - 1, this.itemIndex + step));
-    if (next === this.itemIndex) return false;
+    const items = this.getSortedItems(this.data.categories[this.categoryIndex]);
+    const next = this.clampIndexStep(this.itemIndex, items.length, step);
+    if (next === undefined) return false;
     this.itemIndex = next;
     return true;
   }
 
+  private isValidMove(idx: number, current: number, total: number): boolean {
+    return idx !== current && idx >= 0 && idx < total;
+  }
+
   private hoverRowAt(idx: number): boolean {
+    if (this.tab === "shake") {
+      if (!this.isValidMove(idx, this.shakeIndex, this.data.shake?.plan.candidates.length ?? 0)) return false;
+      this.shakeIndex = idx;
+      return true;
+    }
     if (this.tab === "usage") {
-      const total = this.data.sessionUsage?.sources.length ?? 0;
-      if (idx === this.usageSourceIndex || idx < 0 || idx >= total) return false;
+      if (!this.isValidMove(idx, this.usageSourceIndex, this.data.sessionUsage?.sources.length ?? 0)) return false;
       this.usageSourceIndex = idx;
       return true;
     }
     if (this.view === "overview") {
-      if (idx === this.categoryIndex || idx < 0 || idx >= this.data.categories.length) return false;
+      if (!this.isValidMove(idx, this.categoryIndex, this.data.categories.length)) return false;
       this.categoryIndex = idx;
       return true;
     }
     const total = this.getSortedItems(this.data.categories[this.categoryIndex]).length;
-    if (idx === this.itemIndex || idx < 0 || idx >= total) return false;
+    if (!this.isValidMove(idx, this.itemIndex, total)) return false;
     this.itemIndex = idx;
     return true;
   }
@@ -273,13 +363,16 @@ export class ContextViewerPanelState {
     if (this.tab === "context" && this.view === "detail") return {};
     const idx = hitMap.rowMap.get(rowY);
     if (idx === undefined) return {};
+    if (this.tab === "shake") {
+      return { result: { handled: true }, render: this.toggleShakeSelectionAt(idx) };
+    }
     if (this.tab === "usage") {
       const prevIdx = this.usageSourceIndex;
       const toggled = this.toggleUsageSourceAt(idx);
       return { result: { handled: true }, render: toggled || idx !== prevIdx };
     }
     const opened = this.view === "overview" ? this.openCategoryAt(idx) : this.openItemAt(idx);
-    return { result: { handled: true, render: opened }, render: opened };
+    return { result: { handled: true }, render: opened };
   }
 
   handleMouse(
@@ -298,16 +391,60 @@ export class ContextViewerPanelState {
 
   handleInput(data: string): ContextViewerAction | null {
     if (matchesKey(data, "ctrl+c") || data === "q") return { kind: "close" };
+    if (this.tab === "shake") return this.handleShakeInput(data);
     if (this.tab === "usage") return this.handleUsageInput(data);
     if (this.view === "detail") return this.handleDetailInput(data);
     if (this.view === "category") return this.handleCategoryInput(data);
     return this.handleOverviewInput(data);
   }
 
+  private handleShakeActionKey(data: string): ContextViewerAction | null {
+    if (data === " ") {
+      this.toggleShakeSelectionAt(this.shakeIndex);
+      return null;
+    }
+    if (data === "d") {
+      this.selectDeadWeightOnly();
+      return null;
+    }
+    if (data === "a") {
+      this.toggleAutoShakeSelection();
+      return null;
+    }
+    if (data === "u" && (this.data.shake?.activeDeltaCount ?? 0) > 0) return { kind: "undo-shake" };
+    if (matchesKey(data, "enter") && this.selectedShakeIds.size > 0) {
+      return { kind: "apply-shake", selectedIds: new Set(this.selectedShakeIds) };
+    }
+    return null;
+  }
+
+  private handleShakeInput(data: string): ContextViewerAction | null {
+    if (matchesKey(data, "escape")) return { kind: "close" };
+    if (matchesKey(data, "tab") || matchesKey(data, "right")) {
+      this.cycleTab(1);
+      return null;
+    }
+    if (matchesKey(data, "shift+tab") || matchesKey(data, "left")) {
+      this.cycleTab(-1);
+      return null;
+    }
+    const candidates = this.data.shake?.plan.candidates ?? [];
+    const nav = resolveListNavigationIndex(data, this.shakeIndex, candidates.length, Math.max(1, this.listViewportRows - 1));
+    if (nav !== undefined) {
+      this.shakeIndex = nav;
+      return null;
+    }
+    return this.handleShakeActionKey(data);
+  }
+
   private handleUsageInput(data: string): ContextViewerAction | null {
     if (matchesKey(data, "escape")) return { kind: "close" };
-    if (matchesKey(data, "tab") || matchesKey(data, "shift+tab") || matchesKey(data, "left") || matchesKey(data, "right")) {
-      this.toggleTab();
+    if (matchesKey(data, "tab") || matchesKey(data, "right")) {
+      this.cycleTab(1);
+      return null;
+    }
+    if (matchesKey(data, "shift+tab") || matchesKey(data, "left")) {
+      this.cycleTab(-1);
       return null;
     }
     const sources = this.data.sessionUsage?.sources ?? [];
@@ -324,8 +461,12 @@ export class ContextViewerPanelState {
 
   private handleOverviewInput(data: string): ContextViewerAction | null {
     if (matchesKey(data, "escape")) return { kind: "close" };
-    if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
-      this.toggleTab();
+    if (matchesKey(data, "tab")) {
+      this.cycleTab(1);
+      return null;
+    }
+    if (matchesKey(data, "shift+tab")) {
+      this.cycleTab(-1);
       return null;
     }
     const total = this.data.categories.length;

@@ -167,7 +167,8 @@ Controls compaction-boundary prompt-cache and anti-amnesia optimizations (Layers
     "toolOutputClearing": true,
     "antiThrash": true,
     "preserveActiveWork": true,
-    "archiveTranscript": true
+    "archiveTranscript": true,
+    "autoShake": true
   }
 }
 ```
@@ -175,7 +176,8 @@ Controls compaction-boundary prompt-cache and anti-amnesia optimizations (Layers
 - `toolOutputClearing` (default `true`): on `session_compact` boundaries only (never mid-window), persists a monotonic `tea-compaction-cache-watermark` entry that replaces older kept text-only `toolResult` blocks (`>= 600` chars) with deterministic one-line placeholders when doing so saves `>= 8,000` estimated tokens while keeping the newest 3 tool outputs and up to `min(40k, 25% * contextWindow)` tokens verbatim.
 - `antiThrash` (default `true`): pauses repeated `threshold` auto-compactions when post-compaction usage fails to drop below trigger (`verify -> suspended`), re-arming after net growth (`min(50k, 10% * contextWindow)`, capped at 95% window), model tokenizer-family switch, or genuine convergence. Never blocks manual `/compact` or real `"overflow"` recovery.
 - `preserveActiveWork` (default `true`): replaces cumulative compaction with a bounded rolling state-snapshot (reusing the warm KV-cache prefix on direct physical models when eligible) and zero extra LLM calls; appends a secret-redacted `<identifiers>` checklist (`<= 50` handles / `3,500` chars) to compaction focus instructions, prepends a bounded `## Active Work` anchor built from branch-local `/plan`, `/todo`, `/workflow`, a read-only `Workspace git` snapshot (`<= 20` dirty lines), the earliest user request (`<= 300` chars), standing `Constraints` (`<= 12` lines / `1,500` chars), and missing-handle `Hard facts (verbatim)` (`<= 12` lines / `1,500` chars), and attaches Head-Tail verbatim `<preserved_user_messages>` (up to `2,500` tokens).
-- `archiveTranscript` (default `true`): after a compaction succeeds, writes a secret-redacted, greppable Markdown archive (`0600`, `256 MiB` bounded store with oldest-first pruning) under `<TEA_HOME>/compaction-archive/<sessionId>/` and appends a bounded `<compaction_archives>` pointer block (`<= 3` newest files, chaining earlier archives in headers) to the summary so exact error traces, commands, and quotes stay searchable on demand.
+- `archiveTranscript` (default `true`): after a compaction or `/shake` succeeds, writes a secret-redacted, greppable Markdown archive (`0600`, `256 MiB` bounded store with oldest-first pruning) under `<TEA_HOME>/compaction-archive/<sessionId>/` so exact error traces, commands, and shaken regions stay recoverable via `read`.
+- `autoShake` (default `true`): enables cache-aware 3-tier automatic zero-LLM surgical context shaking alongside manual `/shake [preview|auto|dead|tools|thinking|images|undo|status|help]` and the interactive `/context shake` panel. Leaves warm prompt caches untouched on normal turns; automatically shakes on cold-prefix resumes (idle `>= 5m` TTL, model switch, or post-compaction when context is large and savings clear `>= 20%` and `>= 8k` tok) and ahead of automatic `threshold` compaction (skipping LLM compaction if mechanical shaking brings projected tokens safely under 90% of threshold; never blocks `/compact` or `overflow` recovery). All shakes are branch-scoped non-destructive deltas reversible via `/shake undo`.
 
 ### `models`
 

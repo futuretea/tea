@@ -11,6 +11,7 @@ import {
   type WireTranscriptSnapshot,
   hasLeadingSystemMessage,
 } from "../../core/guard/session/wire-snapshot.js";
+import { TEA_SHAKE_CHANGED_EVENT } from "../../core/guard/shake/types.js";
 
 export interface WireSnapshotReader {
   getSnapshot(): WireTranscriptSnapshot | undefined;
@@ -74,17 +75,33 @@ function attachTurnEndTail(
  */
 export function registerWireSnapshotHub(pi: ExtensionAPI): WireSnapshotReader {
   let latestSnapshot: WireTranscriptSnapshot | undefined;
+  let unsubShake: (() => void) | null = null;
 
   const clear = (): void => {
     latestSnapshot = undefined;
   };
 
-  pi.on("session_start", clear);
+  const subscribeShake = (): void => {
+    if (unsubShake || typeof pi.events?.on !== "function") return;
+    const unsub = pi.events.on(TEA_SHAKE_CHANGED_EVENT, clear);
+    unsubShake = typeof unsub === "function" ? unsub : null;
+  };
+
+  subscribeShake();
+
+  pi.on("session_start", () => {
+    clear();
+    subscribeShake();
+  });
   pi.on("session_tree", clear);
   pi.on("session_compact", clear);
   pi.on("model_select", clear);
   pi.on("thinking_level_select", clear);
-  pi.on("session_shutdown", clear);
+  pi.on("session_shutdown", () => {
+    clear();
+    unsubShake?.();
+    unsubShake = null;
+  });
 
   pi.on("context_with_system", (event, ctx) => {
     latestSnapshot = captureSnapshot(pi, event, ctx);

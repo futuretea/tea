@@ -289,21 +289,22 @@ describe("compactionCache config layers & Layer 4 sanitization", () => {
       antiThrash: true,
       preserveActiveWork: true,
       archiveTranscript: true,
+      autoShake: true,
     });
 
     writeFileSync(
       join(teaHome, "tea.config.json"),
-      JSON.stringify({ compactionCache: { toolOutputClearing: false, antiThrash: "bad", preserveActiveWork: "nope", archiveTranscript: "bad" } }),
+      JSON.stringify({ compactionCache: { toolOutputClearing: false, antiThrash: "bad", preserveActiveWork: "nope", archiveTranscript: "bad", autoShake: "bad" } }),
       "utf8",
     );
     writeFileSync(
       join(teaHome, "tea.local.json"),
-      JSON.stringify({ compactionCache: { antiThrash: false, preserveActiveWork: false, archiveTranscript: false } }),
+      JSON.stringify({ compactionCache: { antiThrash: false, preserveActiveWork: false, archiveTranscript: false, autoShake: false } }),
       "utf8",
     );
     writeFileSync(
       join(repo, ".tea", "config.json"),
-      JSON.stringify({ compactionCache: { toolOutputClearing: true, antiThrash: true, preserveActiveWork: true, archiveTranscript: true } }),
+      JSON.stringify({ compactionCache: { toolOutputClearing: true, antiThrash: true, preserveActiveWork: true, archiveTranscript: true, autoShake: true } }),
       "utf8",
     );
 
@@ -313,10 +314,12 @@ describe("compactionCache config layers & Layer 4 sanitization", () => {
       antiThrash: false,
       preserveActiveWork: false,
       archiveTranscript: false,
+      autoShake: false,
     });
     expect(resolved.warnings.some((w) => w.includes("compactionCache.antiThrash"))).toBe(true);
     expect(resolved.warnings.some((w) => w.includes("compactionCache.preserveActiveWork"))).toBe(true);
     expect(resolved.warnings.some((w) => w.includes("compactionCache.archiveTranscript"))).toBe(true);
+    expect(resolved.warnings.some((w) => w.includes("compactionCache.autoShake"))).toBe(true);
     expect(resolved.warnings.some((w) => w.includes('disallowed project config top-level key "compactionCache"'))).toBe(true);
   });
 });
@@ -454,7 +457,7 @@ describe("registerCompactionCacheExtension lifecycle", () => {
     const repo = makeTempDir("tea-compact-off-repo-");
     writeFileSync(
       join(teaHome, "tea.config.json"),
-      JSON.stringify({ compactionCache: { toolOutputClearing: false, antiThrash: false, preserveActiveWork: false, archiveTranscript: false } }),
+      JSON.stringify({ compactionCache: { toolOutputClearing: false, antiThrash: false, preserveActiveWork: false, archiveTranscript: false, autoShake: false } }),
       "utf8",
     );
     const { emit, branchEntries } = createHarness(teaHome, repo);

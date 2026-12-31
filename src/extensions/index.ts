@@ -31,6 +31,7 @@ import { registerHcBridgeExtension } from "./session/hc-bridge/index.js";
 import { registerInteractionBridgeExtension } from "./session/interaction-bridge.js";
 import { registerAnnouncedNextStepExtension } from "./session/announced-next-step-ext.js";
 import { registerCompactionCacheExtension } from "./session/compaction-cache-ext.js";
+import { registerShakeExtension } from "./session/shake/index.js";
 import { registerTeaLensExtension } from "./session/lens/index.js";
 import { registerTeaMcpExtension } from "./session/mcp/index.js";
 import { registerSessionRefExtension } from "./session/session-ref-ext.js";
@@ -53,6 +54,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
   registerNarrationExtension(pi, env);
   const wireSnapshotReader = registerWireSnapshotHub(pi);
   registerCompactionCacheExtension(pi, env, wireSnapshotReader);
+  registerShakeExtension(pi, env);
   const interactionBridge = registerInteractionBridgeExtension(pi);
   registerHcBridgeExtension(pi, env);
   registerRouterExtension(pi, env);
@@ -104,7 +106,7 @@ export function registerTeaBuiltinExtensions(pi: ExtensionAPI, env: NodeJS.Proce
     isEnabled: (ctx) => translateHandle.isEnabled(ctx),
     onTranslate: (ctx, args) => translateHandle.translateReplyText(ctx, args),
   });
-  registerContextViewerExtension(pi);
+  registerContextViewerExtension(pi, env);
   registerSnakeExtension(pi, env);
   registerNovelExtension(pi, env);
   registerFmExtension(pi, env);

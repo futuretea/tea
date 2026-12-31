@@ -64,30 +64,36 @@ export function renderContextTabDivider(
   theme: FooterThemeAdapter,
 ): { readonly line: string; readonly tabHits: readonly MouseHitBox<ContextViewerTab>[] } {
   const safeWidth = Math.max(1, Math.floor(width));
-  const compactLabels = safeWidth < 50;
-  const t1 = renderTabPill("context", compactLabels ? "Context" : "Context Breakdown", activeTab, hoveredTab, theme);
-  const t2 = renderTabPill("usage", compactLabels ? "Usage" : "Usage & Cache", activeTab, hoveredTab, theme);
+  const compactLabels = safeWidth < 60;
+  const tabs: ReadonlyArray<{ readonly id: ContextViewerTab; readonly label: string }> = [
+    { id: "context", label: compactLabels ? "Context" : "Context Breakdown" },
+    { id: "shake", label: "Shake" },
+    { id: "usage", label: compactLabels ? "Usage" : "Usage & Cache" },
+  ];
+  const pills = tabs.map((t) => ({ id: t.id, ...renderTabPill(t.id, t.label, activeTab, hoveredTab, theme) }));
 
   const lead = ` ${theme.fg("borderMuted", "╌")} `;
   const sep = theme.fg("dim", "  ·  ");
-  const t1Start = 3;
-  const t1End = t1Start + t1.w;
-  const t2Start = t1End + 5;
-  const t2End = t2Start + t2.w;
+  const sepW = 5;
+  let cursor = 3;
+  const hits: MouseHitBox<ContextViewerTab>[] = [];
+  for (let i = 0; i < pills.length; i += 1) {
+    if (i > 0) cursor += sepW;
+    const startX = cursor;
+    cursor += pills[i]!.w;
+    hits.push({ row: 0, startX, endX: cursor, value: pills[i]!.id });
+  }
 
-  if (t2End <= safeWidth) {
-    const tailLen = Math.max(0, safeWidth - t2End - 1);
+  if (cursor <= safeWidth) {
+    const tailLen = Math.max(0, safeWidth - cursor - 1);
     const tail = tailLen > 0 ? ` ${theme.fg("borderMuted", "─".repeat(tailLen))}` : "";
     return {
-      line: `${lead}${t1.styled}${sep}${t2.styled}${tail}`,
-      tabHits: [
-        { row: 0, startX: t1Start, endX: t1End, value: "context" },
-        { row: 0, startX: t2Start, endX: t2End, value: "usage" },
-      ],
+      line: `${lead}${pills.map((p) => p.styled).join(sep)}${tail}`,
+      tabHits: hits,
     };
   }
 
-  const single = activeTab === "context" ? t1 : t2;
+  const single = pills.find((p) => p.id === activeTab) ?? pills[0]!;
   const tailLen = Math.max(0, safeWidth - 3 - single.w - 1);
   const tail = tailLen > 0 ? ` ${theme.fg("borderMuted", "─".repeat(tailLen))}` : "";
   return {

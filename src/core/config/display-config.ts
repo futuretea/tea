@@ -16,7 +16,7 @@ export const TUI_POWER_BURST_EVENT = "tea:power-burst";
 export const TUI_OPEN_CONTEXT_PANEL_EVENT = "tea:open-context-panel";
 export const TUI_OPEN_MODEL_PICKER_EVENT = "tea:open-model-picker";
 export const TUI_OPEN_EFFORT_PICKER_EVENT = "tea:open-effort-picker";
-export type ContextPanelTab = "context" | "usage";
+export type ContextPanelTab = "context" | "shake" | "usage";
 export type PowerBurstKind =
   | "todo_item"
   | "todo_complete"

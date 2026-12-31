@@ -126,6 +126,7 @@ export interface CompactionCacheConfig {
   antiThrash: boolean;
   preserveActiveWork: boolean;
   archiveTranscript: boolean;
+  autoShake: boolean;
 }
 
 export type ToolDisplayMode = "compact" | "expanded";

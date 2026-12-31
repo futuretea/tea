@@ -3,6 +3,7 @@ import type {
   ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
+import type { ShakeCacheImpact, ShakePlan } from "../../guard/shake/types.js";
 import {
   type ContextViewerItem,
   extractConversationCategories,
@@ -36,6 +37,14 @@ export interface ContextSnapshotUsage {
   readonly percent: number | null;
 }
 
+export interface ContextViewerShakeSnapshot {
+  readonly plan: ShakePlan;
+  readonly cacheImpact: ShakeCacheImpact;
+  readonly activeDeltaCount: number;
+  readonly cumulativeFreedTokens: number;
+  readonly latestDeltaId?: string;
+}
+
 export interface ContextViewerSnapshot {
   readonly modelLabel: string;
   readonly usage?: ContextSnapshotUsage;
@@ -44,6 +53,7 @@ export interface ContextViewerSnapshot {
   readonly inactiveToolCount: number;
   readonly categories: readonly ContextViewerCategory[];
   readonly sessionUsage?: SessionUsageAnalytics;
+  readonly shake?: ContextViewerShakeSnapshot;
 }
 
 export interface ContextSnapshotInput {
@@ -56,6 +66,7 @@ export interface ContextSnapshotInput {
   readonly sessionMessages?: readonly unknown[];
   readonly sessionEntries?: ReadonlyArray<unknown>;
   readonly sessionUsage?: SessionUsageAnalytics;
+  readonly shake?: ContextViewerShakeSnapshot;
 }
 
 const PROJECT_INSTR_RE = /<project_instructions\s+path="([^"]*)">\n?([\s\S]*?)\n?<\/project_instructions>/g;
@@ -297,6 +308,7 @@ export function buildContextViewerSnapshot(input: ContextSnapshotInput): Context
     inactiveToolCount: tools.inactiveCount,
     categories,
     ...(sessionUsage ? { sessionUsage } : {}),
+    ...(input.shake ? { shake: input.shake } : {}),
   };
 }
 

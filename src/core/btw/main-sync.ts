@@ -7,6 +7,10 @@ import {
   applyMonotonicToolOutputClearing,
   readLatestCompactionWatermarkForBranch,
 } from "../config/compaction/tool-output-clearing.js";
+import {
+  applyShakeDeltasToMessages,
+  readActiveShakeDeltasForBranch,
+} from "../guard/shake/project.js";
 import { truncateHeadTail } from "../guard/output-truncation.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../guard/secret-redact.js";
@@ -421,7 +425,12 @@ export class BtwMainSyncTracker {
       this.toolOutputClearing && snapshot
         ? readLatestCompactionWatermarkForBranch(snapshot.entries, snapshot.leafId)
         : undefined;
-    for (const msg of applyMonotonicToolOutputClearing(rawMessages, watermark).messages) {
+    const cleared = applyMonotonicToolOutputClearing(rawMessages, watermark).messages;
+    const activeShakeDeltas = snapshot
+      ? readActiveShakeDeltasForBranch(snapshot.entries, snapshot.leafId)
+      : [];
+    const projectedSeed = applyShakeDeltasToMessages(cleared, activeShakeDeltas).messages;
+    for (const msg of projectedSeed) {
       sm.appendMessage(msg as Parameters<SessionManager["appendMessage"]>[0]);
     }
 

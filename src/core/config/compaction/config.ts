@@ -10,6 +10,7 @@ export function createDefaultCompactionCacheConfig(): CompactionCacheConfig {
     antiThrash: true,
     preserveActiveWork: true,
     archiveTranscript: true,
+    autoShake: true,
   };
 }
 
@@ -44,4 +45,5 @@ export function mergeCompactionCacheConfig(
   mergeBooleanField(raw, "antiThrash", target, warnings, layerName);
   mergeBooleanField(raw, "preserveActiveWork", target, warnings, layerName);
   mergeBooleanField(raw, "archiveTranscript", target, warnings, layerName);
+  mergeBooleanField(raw, "autoShake", target, warnings, layerName);
 }

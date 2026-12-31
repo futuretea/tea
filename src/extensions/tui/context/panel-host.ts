@@ -20,6 +20,11 @@ export interface ContextViewerPanelTui {
   readonly terminal?: { readonly rows?: number };
 }
 
+export interface ContextViewerShakeMutationOutcome {
+  readonly snapshot: ContextViewerSnapshot;
+  readonly message: string;
+}
+
 export class TeaContextViewerPanel {
   private _focused = false;
   private hasBeenFocused = false;
@@ -28,6 +33,8 @@ export class TeaContextViewerPanel {
   private readonly tui: ContextViewerPanelTui;
   private readonly theme: FooterThemeAdapter;
   private readonly onDone: (action: ContextViewerAction) => void;
+  private readonly onApplyShake?: (selectedIds: ReadonlySet<string>) => ContextViewerShakeMutationOutcome | null;
+  private readonly onUndoShake?: () => ContextViewerShakeMutationOutcome | null;
   private closed = false;
   private lastHitMap: ContextViewerHitMap | null = null;
 
@@ -50,11 +57,15 @@ export class TeaContextViewerPanel {
     tui: ContextViewerPanelTui;
     theme: FooterThemeAdapter;
     onDone: (action: ContextViewerAction) => void;
+    onApplyShake?: (selectedIds: ReadonlySet<string>) => ContextViewerShakeMutationOutcome | null;
+    onUndoShake?: () => ContextViewerShakeMutationOutcome | null;
   }) {
     this.state = new ContextViewerPanelState(params.snapshot, params.initialTab);
     this.tui = params.tui;
     this.theme = params.theme;
     this.onDone = params.onDone;
+    this.onApplyShake = params.onApplyShake;
+    this.onUndoShake = params.onUndoShake;
   }
 
   get activeTab(): ContextViewerTab {
@@ -71,6 +82,18 @@ export class TeaContextViewerPanel {
   handleInput(data: string): void {
     if (this.closed) return;
     const action = this.state.handleInput(data);
+    if (action?.kind === "apply-shake") {
+      const outcome = this.onApplyShake?.(action.selectedIds);
+      if (outcome) this.state.replaceData(outcome.snapshot, outcome.message);
+      this.tui.requestRender();
+      return;
+    }
+    if (action?.kind === "undo-shake") {
+      const outcome = this.onUndoShake?.();
+      if (outcome) this.state.replaceData(outcome.snapshot, outcome.message);
+      this.tui.requestRender();
+      return;
+    }
     if (action) {
       this.closeWith(action);
       return;
@@ -117,8 +140,21 @@ export async function openContextViewerPanel(params: {
   setActivePanel?: (panel: TeaContextViewerPanel | null) => void;
   setActiveCloser: (close: (() => void) | null) => void;
   clearActiveCloser?: (close: () => void) => void;
+  onApplyShake?: (selectedIds: ReadonlySet<string>) => ContextViewerShakeMutationOutcome | null;
+  onUndoShake?: () => ContextViewerShakeMutationOutcome | null;
 }): Promise<void> {
-  const { ctx, snapshot, initialTab, signal, getEpoch, setActivePanel, setActiveCloser, clearActiveCloser } = params;
+  const {
+    ctx,
+    snapshot,
+    initialTab,
+    signal,
+    getEpoch,
+    setActivePanel,
+    setActiveCloser,
+    clearActiveCloser,
+    onApplyShake,
+    onUndoShake,
+  } = params;
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") return;
   if (signal?.aborted) return;
 
@@ -136,6 +172,8 @@ export async function openContextViewerPanel(params: {
         tui: tui as ContextViewerPanelTui,
         theme: theme as FooterThemeAdapter,
         onDone: (res) => done(res),
+        onApplyShake,
+        onUndoShake,
       });
       panelRef = panel;
       ownCloser = () => panel.forceClose();
