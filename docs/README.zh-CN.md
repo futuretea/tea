@@ -59,7 +59,7 @@ tea
 
 Tea 按优先级从低到高合并 4 层配置：
 
-1. **内置默认层**：包含默认 `tea-guard` 门禁预设（`onMissing: "warn"`，当仓库没有 `tea-guard.yaml` 或 `.tea-guard.yaml` 时自动跳过）。
+1. **内置默认层**：包含默认 `tea-guard` 门禁预设（默认在 `pre_commit` 与 `/gate` 触发，`onMissing: "warn"`，当仓库没有 `tea-guard.yaml` 或 `.tea-guard.yaml` 时自动跳过）。
 2. **团队/共享层**：`<TEA_HOME>/tea.config.json`（或环境变量 `TEA_CONFIG` 指定路径）。
 3. **本机个人层**：`<TEA_HOME>/tea.local.json`。
 4. **仓库项目层**：`<repo>/.tea/config.json`（仅按 `(teaHome, cwd)` 在内存中求值，永不写回 `<TEA_HOME>/settings.json`）。

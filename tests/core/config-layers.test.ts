@@ -930,4 +930,48 @@ describe("config-layers", () => {
     const isolatedSettings = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as { skills?: string[] };
     expect(isolatedSettings.skills).toEqual(["!**/.agents/skills/**"]);
   });
+
+  it("defaults built-in tea-guard gate to pre_commit+manual, allows Layer 2-3 opt-in to before_settle, and requires project trust when Layer 4 adds before_settle", async () => {
+    const teaHome = makeTempDir("tea-home-guard-default-triggers-");
+    const repo = makeTempDir("tea-repo-guard-default-triggers-");
+
+    // 1. Default built-in tea-guard gate excludes before_settle
+    const base = resolveEffectiveConfig(teaHome, repo, {});
+    const defaultGuard = base.effective.gates.find((g) => g.id === "tea-guard");
+    expect(defaultGuard).toMatchObject({
+      id: "tea-guard",
+      command: ["tea-guard", "check", "--format", "agent"],
+      triggers: ["pre_commit", "manual"],
+      enabled: true,
+      onMissing: "warn",
+      sourceLayer: "default",
+      requiresTrust: false,
+    });
+
+    // 2. Layer 4 opting tea-guard into before_settle widens auto-triggers and requires project trust
+    mkdirSync(join(repo, ".tea"), { recursive: true });
+    writeFileSync(
+      join(repo, ".tea", "config.json"),
+      JSON.stringify({ gates: [{ id: "tea-guard", triggers: ["before_settle"] }] }),
+      "utf8",
+    );
+    const layer4Widened = resolveEffectiveConfig(teaHome, repo, {});
+    const l4Guard = layer4Widened.effective.gates.find((g) => g.id === "tea-guard");
+    expect(l4Guard?.triggers).toEqual(expect.arrayContaining(["pre_commit", "manual", "before_settle"]));
+    expect(l4Guard?.requiresTrust).toBe(true);
+    const blocked = await runSingleGate(l4Guard!, { teaHome, cwd: repo, trigger: "before_settle", env: {} });
+    expect(blocked.status).toBe("untrusted_block");
+
+    // 3. Layer 2 opt-in adds before_settle without requiring project trust
+    rmSync(join(repo, ".tea", "config.json"));
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({ gates: [{ id: "tea-guard", triggers: ["before_settle", "pre_commit", "manual"] }] }),
+      "utf8",
+    );
+    const layer2OptIn = resolveEffectiveConfig(teaHome, repo, {});
+    const l2Guard = layer2OptIn.effective.gates.find((g) => g.id === "tea-guard");
+    expect(l2Guard?.triggers).toEqual(["before_settle", "pre_commit", "manual"]);
+    expect(l2Guard?.requiresTrust).toBe(false);
+  });
 });

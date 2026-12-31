@@ -59,7 +59,7 @@ For the complete key-by-key schema, defaults, clamping ranges, and `piSettings` 
 
 Tea merges configuration in ascending priority:
 
-1. **Built-in defaults** (includes the default `tea-guard` gate with `onMissing: "warn"`, skipped automatically in repos without `tea-guard.yaml` or `.tea-guard.yaml`).
+1. **Built-in defaults** (includes the default `tea-guard` gate on `pre_commit` and `/gate` with `onMissing: "warn"`, skipped automatically in repos without `tea-guard.yaml` or `.tea-guard.yaml`).
 2. **Shared/team layer**: `<TEA_HOME>/tea.config.json` (or `TEA_CONFIG`).
 3. **User local layer**: `<TEA_HOME>/tea.local.json`.
 4. **Repository layer**: `<repo>/.tea/config.json` (evaluated strictly in-memory per `(teaHome, cwd)` and never synced into `<TEA_HOME>/settings.json`).

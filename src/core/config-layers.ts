@@ -33,7 +33,7 @@ const VALID_TRIGGERS = new Set<GateTrigger>(["before_settle", "pre_commit", "man
 const DEFAULT_TEA_GUARD_GATE: GateConfig = {
   id: "tea-guard",
   command: ["tea-guard", "check", "--format", "agent"],
-  triggers: ["before_settle", "pre_commit", "manual"],
+  triggers: ["pre_commit", "manual"],
   timeoutMs: 60_000,
   enabled: true,
   onMissing: "warn",
