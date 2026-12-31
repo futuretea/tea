@@ -87,7 +87,7 @@ function resolveThemeAppearance(theme: PowerModeTheme): {
   return { truecolor: true, isLight: inferredLight, textColor };
 }
 
-function getPresetPalette(preset: EffectsPreset, isLight: boolean): PresetPalette {
+export function getPresetPalette(preset: EffectsPreset, isLight: boolean): PresetPalette {
   return isLight ? LIGHT_PRESET_PALETTES[preset] : DARK_PRESET_PALETTES[preset];
 }
 

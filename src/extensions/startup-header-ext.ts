@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { TUI } from "@earendil-works/pi-tui";
 import { isInteractiveTuiMode } from "./session/branch-state.js";
 import { resolveMountedAgents } from "../core/agent-cards.js";
 import { sanitizeTerminalInlineText } from "../core/guard/terminal-sanitize.js";
@@ -19,6 +20,7 @@ import {
   renderTeaStartupChangelogLines,
 } from "../core/config/changelog/render.js";
 import { resolveEffectiveConfigCached } from "../core/config/config-cache.js";
+import { type EffectiveEffectsState, resolveEffectiveEffectsState } from "../core/config/display-config.js";
 import { resolveTeaHome } from "../core/config/paths/tea-paths.js";
 import {
   type TuiMouseEventLike,
@@ -26,12 +28,8 @@ import {
   makeCachedLinesComponent,
   resolvePositiveTerminalRows,
 } from "../core/tui/action-hint.js";
-import { type FooterThemeAdapter, type FooterThemeColor, truncateAnsiToWidth } from "../core/tui/tui-primitives.js";
-
-const LETTER_TOP = ["▀█▀", "█▀▀", "▄▀█"] as const;
-const LETTER_BOT = [" █ ", "██▄", "█▀█"] as const;
-const STATIC_WORDMARK_FRAME = 5;
-const WORDMARK_MIN_WIDTH = 52;
+import { type FooterThemeAdapter, truncateAnsiToWidth } from "../core/tui/tui-primitives.js";
+import { WORDMARK_END, WORDMARK_MIN_WIDTH, WordmarkIntro, renderStartupWordmark } from "./tui/terminal-ux/startup-wordmark.js";
 
 export interface StartupHeaderSnapshot {
   readonly version: string;
@@ -40,6 +38,7 @@ export interface StartupHeaderSnapshot {
   readonly agentCount: number;
   readonly enabledGateCount: number;
   readonly frameIndex: number;
+  readonly effects?: EffectiveEffectsState;
 }
 
 export type TeaChangelogCommandHandler = (ctx: ExtensionContext, query?: string) => boolean;
@@ -49,15 +48,7 @@ interface HeaderTuiLike {
   readonly terminal?: { readonly rows?: number };
 }
 
-interface UiWithHeaderAndCustom {
-  setHeader?: (
-    factory:
-      | ((
-          tui: HeaderTuiLike,
-          theme: FooterThemeAdapter,
-        ) => { render(width: number): string[]; invalidate(): void; dispose?(): void })
-      | undefined,
-  ) => void;
+interface ChangelogUi {
   custom?: <T>(
     factory: (
       tui: HeaderTuiLike,
@@ -118,28 +109,6 @@ function formatWorkspaceSummary(snapshot: StartupHeaderSnapshot, theme: FooterTh
   return parts.join("  ");
 }
 
-function styleWordmarkLetter(glyph: string, letterIdx: number, frameIndex: number, theme: FooterThemeAdapter): string {
-  if (frameIndex >= STATIC_WORDMARK_FRAME) {
-    return theme.bold(theme.fg("accent", glyph));
-  }
-  const activeIdx = frameIndex - 1;
-  let color: FooterThemeColor = "dim";
-  let bold = false;
-  if (letterIdx === activeIdx) {
-    color = "accent";
-    bold = true;
-  } else if (letterIdx < activeIdx) {
-    color = "text";
-  }
-  const colored = theme.fg(color, glyph);
-  return bold ? theme.bold(colored) : colored;
-}
-
-function renderWordmarkRow(glyphs: readonly [string, string, string], frameIndex: number, theme: FooterThemeAdapter): string {
-  const styled = glyphs.map((glyph, idx) => styleWordmarkLetter(glyph, idx, frameIndex, theme)).join(" ");
-  return ` ${styled}   `;
-}
-
 export function renderTeaStartupHeaderLines(
   snapshot: StartupHeaderSnapshot,
   width: number,
@@ -150,17 +119,14 @@ export function renderTeaStartupHeaderLines(
   const versionTag = theme.fg("dim", `v${safeVersion}`);
   const workspaceLine = formatWorkspaceSummary(snapshot, theme);
 
-  if (safeWidth < WORDMARK_MIN_WIDTH) {
-    const compactBrand = `${theme.bold(theme.fg("accent", "tea"))} ${versionTag}`;
-    return [truncateAnsiToWidth(` ${compactBrand}  ${workspaceLine}`, safeWidth)];
+  const compact = safeWidth < WORDMARK_MIN_WIDTH;
+  const [top, bottom] = renderStartupWordmark(theme, compact, snapshot.frameIndex, snapshot.effects);
+  if (compact) {
+    return [truncateAnsiToWidth(` ${top} ${versionTag}  ${workspaceLine}`, safeWidth)];
   }
-
-  const topWordmark = renderWordmarkRow(LETTER_TOP, snapshot.frameIndex, theme);
-  const botWordmark = renderWordmarkRow(LETTER_BOT, snapshot.frameIndex, theme);
-
   return [
-    truncateAnsiToWidth(`${topWordmark}${versionTag}`, safeWidth),
-    truncateAnsiToWidth(`${botWordmark}${workspaceLine}`, safeWidth),
+    truncateAnsiToWidth(` ${top} ${versionTag}`, safeWidth),
+    truncateAnsiToWidth(` ${bottom} ${workspaceLine}`, safeWidth),
   ];
 }
 
@@ -229,9 +195,11 @@ function collectStartupSnapshot(cwd: string, env: NodeJS.ProcessEnv): Omit<Start
   const homeDir = env.HOME || env.USERPROFILE || homedir();
   let agentCount = 0;
   let enabledGateCount = 0;
+  let effects: EffectiveEffectsState | undefined;
   try {
     const teaHome = resolveTeaHome(env);
     const { effective } = resolveEffectiveConfigCached(teaHome, cwd, env);
+    effects = resolveEffectiveEffectsState(effective.display, env);
     enabledGateCount = effective.gates.filter((g) => g.enabled).length;
     agentCount = resolveMountedAgents(
       effective.mounts.agents ?? [],
@@ -250,6 +218,7 @@ function collectStartupSnapshot(cwd: string, env: NodeJS.ProcessEnv): Omit<Start
     homeDir,
     agentCount,
     enabledGateCount,
+    effects,
   };
 }
 
@@ -272,7 +241,7 @@ async function openTeaChangelogPanel(
   signal: AbortSignal,
 ): Promise<void> {
   if (signal.aborted) return;
-  const ui = ctx.ui as UiWithHeaderAndCustom | undefined;
+  const ui = ctx.ui as ChangelogUi | undefined;
   if (!ui) return;
   const entries = filterTeaChangelogEntries(readBundledTeaChangelog(), query);
   if (!isInteractiveTuiMode(ctx) || typeof ui.custom !== "function") {
@@ -295,68 +264,79 @@ async function openTeaChangelogPanel(
   }
 }
 
+type StartupNotes = PendingTeaChangelog & { readonly collapsed: boolean };
+
+function canAnimateStartup(ctx: ExtensionContext, freshStart: boolean, effects?: EffectiveEffectsState): boolean {
+  // A CLI resume also reports "startup". An empty branch can have a whole conversation on a sibling.
+  return freshStart && !!effects?.enabled && !ctx.sessionManager?.getEntries?.().some(entry => entry.type === "message");
+}
+
+function createHeaderComponent(
+  tui: TUI, theme: FooterThemeAdapter, base: Omit<StartupHeaderSnapshot, "frameIndex">,
+  intro: WordmarkIntro | undefined, getNotes: () => StartupNotes | undefined,
+) {
+  const rows = () => resolvePositiveTerminalRows(tui.terminal?.rows, process.stdout.rows);
+  // A changing logo must not reformat the release notes on every frame.
+  const notes = makeCachedLinesComponent(width => {
+    const pending = getNotes();
+    return pending ? renderTeaStartupChangelogLines({ ...pending, width, terminalRows: rows(), theme }) : [];
+  }, () => rows() ?? 0);
+  // Pi's regular renderer clears scrollback if a changed header is above the viewport.
+  const frame = () => tui.mode === "fullscreen" && intro ? intro.frameIndex : WORDMARK_END;
+  const repaint = () => tui.requestRender();
+  return makeCachedLinesComponent(
+    width => {
+      if (tui.mode !== "fullscreen") intro?.finish();
+      else intro?.start(width < WORDMARK_MIN_WIDTH || base.effects?.mode === "subtle", repaint);
+      const lines = renderTeaStartupHeaderLines({ ...base, frameIndex: frame() }, width, theme);
+      return getNotes() ? [...lines, ...notes.render(width)] : lines;
+    },
+    () => getNotes() ? `${frame()}:${rows()}` : frame(),
+    () => notes.invalidate(),
+  );
+}
+
 function installStartupHeader(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
   isCurrentEpoch: () => boolean,
-): void {
-  if (!isInteractiveTuiMode(ctx)) return;
-  const ui = ctx.ui as UiWithHeaderAndCustom;
-  if (typeof ui.setHeader !== "function") return;
-  const baseSnapshot = collectStartupSnapshot(ctx.cwd, env);
-  const staticSnapshot: StartupHeaderSnapshot = { ...baseSnapshot, frameIndex: STATIC_WORDMARK_FRAME };
-  let whatsNew: (PendingTeaChangelog & { readonly collapsed: boolean }) | null = null;
+  freshStart: boolean,
+): WordmarkIntro | undefined {
+  if (!isInteractiveTuiMode(ctx) || typeof ctx.ui.setHeader !== "function") return;
+  const base = collectStartupSnapshot(ctx.cwd, env);
+  const hasHistory = hasSessionMessages(ctx);
+  const intro = !hasHistory && canAnimateStartup(ctx, freshStart, base.effects) ? new WordmarkIntro(pi) : undefined;
+  let whatsNew: StartupNotes | undefined;
   let disposed = false;
-  let activeTui: HeaderTuiLike | null = null;
-  let invalidateHeader: (() => void) | null = null;
+  let refreshHeader: (() => void) | undefined;
 
-  ui.setHeader((tui, theme) => {
-    activeTui = tui;
-    const comp = makeCachedLinesComponent(
-      (width: number) => {
-        const headerLines = renderTeaStartupHeaderLines(staticSnapshot, width, theme);
-        if (!whatsNew) return headerLines;
-        const terminalRows = resolvePositiveTerminalRows(tui.terminal?.rows, process.stdout.rows);
-        return [
-          ...headerLines,
-          ...renderTeaStartupChangelogLines({
-            previousVersion: whatsNew.previousVersion,
-            currentVersion: whatsNew.currentVersion,
-            entries: whatsNew.entries,
-            width,
-            terminalRows,
-            collapsed: whatsNew.collapsed,
-            theme,
-          }),
-        ];
-      },
-      () => {
-        const rows = resolvePositiveTerminalRows(tui.terminal?.rows, process.stdout.rows);
-        return whatsNew ? `${whatsNew.previousVersion}->${whatsNew.currentVersion}:${whatsNew.collapsed ? 1 : 0}:${rows ?? 0}` : "none";
-      },
-    );
-    invalidateHeader = () => comp.invalidate();
+  ctx.ui.setHeader((tui, theme) => {
+    const comp = createHeaderComponent(tui, theme, base, intro, () => whatsNew);
+    refreshHeader = () => {
+      comp.invalidate();
+      tui.requestRender();
+    };
     return {
       ...comp,
       dispose() {
         disposed = true;
-        activeTui = null;
-        invalidateHeader = null;
+        intro?.finish();
+        refreshHeader = undefined;
       },
     };
   });
 
-  if (hasSessionMessages(ctx)) return;
+  if (hasHistory) return;
   const teaHome = resolveTeaHome(env);
   void consumePendingTeaChangelog({ teaHome })
     .then((pending) => {
       if (!pending || disposed || !isCurrentEpoch()) return;
       whatsNew = { ...pending, collapsed: readCollapseChangelogSetting(pi) };
-      invalidateHeader?.();
-      activeTui?.requestRender();
+      refreshHeader?.();
     })
     .catch(() => undefined);
+  return intro;
 }
 
 export function registerStartupHeaderExtension(
@@ -364,6 +344,7 @@ export function registerStartupHeaderExtension(
   env: NodeJS.ProcessEnv = process.env,
 ): TeaChangelogCommandHandler {
   let sessionEpoch = 0;
+  let intro: WordmarkIntro | undefined;
   let activePanelAbort: AbortController | null = null;
 
   const cancelActivePanel = () => {
@@ -371,15 +352,20 @@ export function registerStartupHeaderExtension(
     activePanelAbort = null;
   };
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", ({ reason = "startup" }, ctx) => {
     sessionEpoch += 1;
     const epoch = sessionEpoch;
     cancelActivePanel();
-    installStartupHeader(pi, ctx, env, () => sessionEpoch === epoch);
+    intro?.finish();
+    intro = installStartupHeader(pi, ctx, env, () => sessionEpoch === epoch, reason === "startup" || reason === "new");
   });
-  pi.on("session_tree", () => cancelActivePanel());
+  pi.on("session_tree", () => {
+    intro?.finish(true);
+    cancelActivePanel();
+  });
   pi.on("session_shutdown", () => {
     sessionEpoch += 1;
+    intro?.finish();
     cancelActivePanel();
   });
 
@@ -391,7 +377,7 @@ export function registerStartupHeaderExtension(
     void openTeaChangelogPanel(ctx, query, ac.signal)
       .catch((err) => {
         const msg = sanitizeTerminalInlineText(err instanceof Error ? err.message : String(err));
-        (ctx.ui as UiWithHeaderAndCustom | undefined)?.notify?.(`Failed to open changelog: ${msg}`, "warning");
+        (ctx.ui as ChangelogUi | undefined)?.notify?.(`Failed to open changelog: ${msg}`, "warning");
       })
       .finally(() => {
         if (activePanelAbort === ac) activePanelAbort = null;

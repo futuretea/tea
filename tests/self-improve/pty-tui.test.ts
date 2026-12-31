@@ -56,6 +56,14 @@ function runPtySpec(spec: Record<string, unknown>, timeoutMs = 20_000): PtyRunRe
   return JSON.parse(res.stdout) as PtyRunResult;
 }
 
+// Both the startup wordmark and the seven-row scenes use Braille. Start scene checks
+// after the one-shot transition, even if startup notices scrolled the logo out of view.
+const sceneStartupSteps = [
+  { op: "wait", match: "╶", timeoutMs: 8000 },
+  { op: "sleep", ms: 1200 },
+  { op: "wait", regex: true, notMatch: "[\u2801-\u28ff]" },
+];
+
 function composerSteps(draft: string, continuation: string) {
   const wideCursor = { x: 3 + visibleWidth(draft), y: 25 };
   const narrowCursor = { x: 3 + visibleWidth(continuation), y: 17 };
@@ -248,7 +256,7 @@ describe("pty-tui POSIX python3 + xterm/headless driver", () => {
         TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "en_US.UTF-8", TEA_NO_AUTO_UPDATE: "1", PI_SKIP_VERSION_CHECK: "1",
       },
       steps: [
-        { op: "wait", match: "╶", timeoutMs: 8000 }, capture("normal"),
+        ...sceneStartupSteps, capture("normal"),
         ...command("/readonly on"), { op: "wait", match: "[READONLY]" },
         ...command("/ride"), { op: "wait", match: "IDLE" }, capture("riding"),
         ...command("/settings"), { op: "wait", match: "Type to search" }, capture("settings"),
@@ -295,7 +303,7 @@ describe("pty-tui POSIX python3 + xterm/headless driver", () => {
         TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "en_US.UTF-8", TEA_NO_AUTO_UPDATE: "1", PI_SKIP_VERSION_CHECK: "1",
       },
       steps: [
-        { op: "wait", match: "╶", timeoutMs: 8000 },
+        ...sceneStartupSteps,
         ...command("/ride"), { op: "wait", match: "IDLE" },
         ...command("/dive"), { op: "wait", match: "Dive: on", notMatch: "IDLE" },
         { op: "capture", label: "sea", cells: [{ x: 1, y: 25 }] },
