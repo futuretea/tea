@@ -41,6 +41,7 @@ export interface DoctorReport {
     teaMemory: { available: boolean; source?: string };
     teaWorkflow: { available: boolean; source?: string };
     teaLens: { available: boolean; source?: string; workspace?: DoctorLensWorkspaceReport };
+    teaHtml: { available: boolean; source?: string };
   };
   mcp: DoctorMcpReport;
   config: { sources: string[]; warnings: string[]; errors: string[] };
@@ -258,6 +259,7 @@ function formatBundledToolsLine(tools: DoctorReport["bundledTools"]): string {
     formatBundledToolEntry("tea-memory", tools.teaMemory),
     formatBundledToolEntry("tea-workflow", tools.teaWorkflow),
     formatBundledToolEntry("tea-lens", tools.teaLens),
+    formatBundledToolEntry("tea-html", tools.teaHtml),
   ];
   return `- Bundled tools: ${parts.join(" | ")}`;
 }

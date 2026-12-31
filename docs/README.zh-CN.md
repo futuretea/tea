@@ -218,7 +218,7 @@ tea trust revoke [path]
   - **`ask_user`**：内联单选/多选澄清面板（1–4 个问题，内置 `Other…` 自由输入）。
   - **`/goal`**：内置 [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions)（MIT）自主目标循环，持续推进单个目标直至调用 `goal_complete`、`goal_blocked`、`goal_wait` 或触及预算上限。
 - **统一 MCP 集成（`/mcp` 与 `tea mcp`）**：由内置 [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) 驱动（接管 Pi 内置 `mcp` 扩展的同时完整保留 `codemode` 与 `tool_search`）。统一共享 `<TEA_HOME>/mcp.json`（及受信任项目的 `<cwd>/.pi/mcp.json`）、系统钥匙串 OAuth 2.1、同源 Bearer API Key 与可扩展外部凭据插件（`tea-mcp.credential/v1`，例如 Obot 设备码登录，不落明文 `mcp-auth.json`）、MCP Registry `v0.1` 动态发现（`tea mcp registry` / `tea mcp add --from-registry`，Registry 与 vMCP 严格独立授权），以及跨 `/reload` 常驻、与终端 `tea mcp` / `tea-mcp` CLI 复用的独立后台桥接。会话内输入 `/mcp` 可打开内联管理面板（外部插件设备码、OAuth 或掩码 Bearer 登录、共享同源安全登出、按需加载 Registry Catalog 浏览与安装、重连、`codemode`/`deferred`/`direct`/`hidden` 暴露模式切换、启停与日志查看），也可在终端使用 `tea mcp add|remove|list|login|logout|registry|auth provider` 管理。
-- **代码/图片复制与内联交互 HTML（`/code`、`/image`、`/html` 与 `html_view`）**：通过可点击 `[copy]` / `[copy img]` 按钮、`/code` 或 `/image` 一键预览并复制助手回复中的 Markdown 代码块及图片（支持工具结果内联图片、Markdown 图片、`data:image/...` 与本地图片路径写入系统剪贴板）；借助无头 Chromium + Kitty/iTerm2 终端图形协议在终端内直接渲染交互式 HTML/CSS/JS 页面（通过 `window.tea.submit()` / `cancel()` 回传结构化数据）。
+- **代码/图片复制与原生交互 HTML（`/code`、`/image`、`/html` 与 `html_view`）**：通过可点击 `[copy]` / `[copy img]` 按钮、`/code` 或 `/image` 一键预览并复制助手回复中的 Markdown 代码块及图片（支持工具结果内联图片、Markdown 图片、`data:image/...` 与本地图片路径写入系统剪贴板）；借助轻量原生系统 WebView 助手 `tea-html`（`WKWebView` / `WebView2` / `WebKit2GTK`）以原生浮窗渲染交互式 HTML/CSS/JS 页面（通过 `window.tea.submit()` / `cancel()` 回传结构化数据）。
 
 ### 7. 开箱即用的内置 Pack 套件
 
@@ -348,7 +348,7 @@ tea trust revoke [path]
 | `/tools [compact\|expanded\|default <compact\|expanded>\|default thinking <collapsed\|expanded>\|copy [cmd\|output\|both]\|status]` | 切换紧凑时间线与代码块卡片、复制完整命令/输出，或持久化默认展示模式（`verbose` 等价于 `expanded`） |
 | `/code [number \| all]` | 预览并复制助手回复中的 Markdown 代码块 |
 | `/image [number \| latest]` | 浏览并将助手回复与工具结果中的图片复制到系统剪贴板 |
-| `/html <file>` | 通过无头 Chromium 与 Kitty/iTerm2 图形协议在终端内交互式打开工作区 HTML 文件 |
+| `/html <file>` | 通过 `tea-html` 在轻量级原生 OS WebView 窗口中交互式打开工作区 HTML 文件 |
 | `/footer [compact\|detailed\|on\|off\|status]` | 切换紧凑/详细页脚与每轮遥测信息（默认 `compact`） |
 | `/suggestions [on\|manual\|off\|status\|model <provider/model\|reset>]` | 切换下一步幽灵文本建议模式（`on`/`manual`/`off`）或配置模型 |
 | `/autoupdate [on\|off\|status\|check]` | 开关或手动触发只读 `@futuretea/tea` npm 更新检查 |
@@ -369,7 +369,7 @@ tea trust revoke [path]
 |---|---|
 | `Ctrl+L` | 打开分组 `/model` 选择器（面板内按 `Ctrl+R` 强制刷新目录） |
 | `Ctrl+\` | 开关底部 `/btw` 控制台（兼容别名：``Ctrl+` ``、`Alt+/`） |
-| `Shift+Tab` | 切换 `/btw`、`/plan`、`/html` 面板的紧凑/高视图高度 |
+| `Shift+Tab` | 切换 `/btw`、`/plan` 面板的紧凑/高视图高度 |
 | `Ctrl+O` | 展开/折叠工具卡片与可折叠提示卡片 |
 | `Ctrl+T` | 全局展开/折叠思考块 |
 | `Tab` / `→` | 采纳幽灵建议（再次按 `Tab` 轮换候选；空输入框双击 `Tab` 按需请求建议） |
@@ -394,7 +394,7 @@ tea trust revoke [path]
 | `TEA_WORKFLOW_BIN` | 覆盖内置 `tea-workflow` 可执行文件路径 |
 | `TEA_LENS_BIN` | 覆盖内置 `tea-lens` 可执行文件路径 |
 | `TEA_LENS_HOME` | 覆盖 `tea-lens` 守护进程状态目录（默认 `~/.tea` 时留空以共享常驻进程；自定义 `TEA_HOME` 配置集默认隔离至 `<TEA_HOME>/lens-state`） |
-| `TEA_HTML_VIEW_CHROME_BIN` | 覆盖 `/html` 与 `html_view` 使用的 Chromium/Chrome 路径 |
+| `TEA_HTML_BIN` | 覆盖 `/html` 与 `html_view` 使用的 `tea-html` 原生 WebView 可执行文件路径 |
 | `TEA_FM_PLAYER` | 覆盖 `/fm` 音频播放后端（`avfoundation`/`powershell`/`mpv`/`ffplay`/`cvlc`/`gst-play`/`mpg123`，不可用时显式报错） |
 | `TEA_FM_PLAYER_BIN` | 覆盖 `/fm` 音频播放器可执行文件路径 |
 | `TEA_VOICE_RECORDER` | 覆盖 `/voice` 录音后端（`sox`/`ffmpeg`/`pw-record`/`arecord`，不可用时显式报错） |

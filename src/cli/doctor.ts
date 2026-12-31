@@ -11,6 +11,7 @@ import {
   withBundledToolsPath,
 } from "../core/config/bundled-tools.js";
 import { resolveTeaLensExecutable } from "../core/config/lens/env.js";
+import { resolveTeaHtmlExecutable } from "../core/tui/html-view/binary.js";
 import {
   collectRoutingDoctorTargets,
   resolvePhysicalRouteModel,
@@ -407,12 +408,17 @@ function probeBundledTools(cwd: string, env: NodeJS.ProcessEnv): DoctorReport["b
         source: lensResolved.source,
       }
     : { available: false };
+  const htmlResolved = resolveTeaHtmlExecutable({ env });
+  const teaHtml = htmlResolved.ok
+    ? { available: true, source: htmlResolved.source }
+    : { available: false };
   return {
     teaMcp: probe("tea-mcp"),
     teaGuard: probe("tea-guard"),
     teaMemory: probe("tea-memory"),
     teaWorkflow: probe("tea-workflow"),
     teaLens,
+    teaHtml,
   };
 }
 

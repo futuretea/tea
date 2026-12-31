@@ -1,21 +1,24 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getCapabilities, type CellDimensions, type TerminalCapabilities } from "@earendil-works/pi-tui";
 import { resolve } from "node:path";
 import type { ProtectedPathRule } from "../../../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
-import { detectSystemChromium, type BrowserDetectResult } from "../../../core/tui/html-view/browser-detect.js";
-import type { createHtmlBrowserSession } from "../../../core/tui/html-view/browser-session.js";
-import type { HtmlPanelRenderDeps } from "../../../core/tui/html-view/panel-render.js";
+import {
+  type TeaHtmlDetectResult,
+  type TeaHtmlDoctorReport,
+  probeTeaHtmlDoctor,
+  resolveTeaHtmlExecutable,
+} from "../../../core/tui/html-view/binary.js";
+import type { TeaHtmlNativeDaemon } from "../../../core/tui/html-view/native-daemon.js";
+import type { createHtmlNativeSession } from "../../../core/tui/html-view/native-session.js";
 import type { HtmlViewPanelOutcome, NormalizedHtmlViewRequest } from "../../../core/tui/html-view/schema.js";
 import { isInteractiveTuiMode } from "../../session/branch-state.js";
 
 export interface HtmlViewHostDeps {
-  readonly getCapabilities?: () => TerminalCapabilities;
-  readonly getCellDimensions?: () => CellDimensions;
-  readonly detectBrowser?: (env: NodeJS.ProcessEnv) => BrowserDetectResult;
-  readonly createSession?: typeof createHtmlBrowserSession;
-  readonly renderDeps?: HtmlPanelRenderDeps;
+  readonly detectHelper?: (env: NodeJS.ProcessEnv) => TeaHtmlDetectResult;
+  readonly probeDoctor?: (executablePath: string, env: NodeJS.ProcessEnv) => TeaHtmlDoctorReport;
+  readonly createDaemon?: (executablePath: string, env: NodeJS.ProcessEnv) => TeaHtmlNativeDaemon;
+  readonly createSession?: typeof createHtmlNativeSession;
 }
 
 export type HtmlPanelCloseFn = (outcome: HtmlViewPanelOutcome, options?: { readonly sync?: boolean }) => void;
@@ -32,12 +35,13 @@ export function emitHtmlViewBlocked(
   }
 }
 
-function buildGraphicsUnsupportedMessage(
+function buildGuiUnavailableMessage(
   request: NormalizedHtmlViewRequest,
   cwd: string,
+  reason: string | undefined,
 ): { readonly message: string; readonly filePath?: string } {
-  const base =
-    "Terminal inline graphics are not supported in this terminal (requires a Kitty or iTerm2 graphics-capable terminal such as Ghostty, Kitty, WezTerm, Warp, Herdr, or iTerm2).";
+  const detail = reason ? ` (${reason})` : "";
+  const base = `Native HTML WebView window requires a local desktop GUI session${detail}.`;
   if (request.source.kind === "file") {
     const absPath = resolve(cwd, request.source.filePath);
     return {
@@ -89,21 +93,21 @@ export function preflightHtmlViewOpen(
   if (!isInteractiveTuiMode(ctx) || typeof ctx.ui?.custom !== "function") {
     return { ok: false, outcome: { kind: "ui_unavailable" } };
   }
-  const caps = deps.getCapabilities ? deps.getCapabilities() : getCapabilities();
-  if (!caps.images) {
-    const info = buildGraphicsUnsupportedMessage(request, ctx.cwd);
+  const helper = deps.detectHelper ? deps.detectHelper(env) : resolveTeaHtmlExecutable({ env });
+  if (!helper.ok) {
+    return { ok: false, outcome: { kind: "helper_unavailable", message: helper.message } };
+  }
+  const doctor = deps.probeDoctor ? deps.probeDoctor(helper.executablePath, env) : probeTeaHtmlDoctor(helper.executablePath, env);
+  if (!doctor.ready) {
+    const info = buildGuiUnavailableMessage(request, ctx.cwd, doctor.reason);
     return {
       ok: false,
       outcome: {
-        kind: "graphics_unsupported",
+        kind: "gui_unavailable",
         message: info.message,
         ...(info.filePath ? { filePath: info.filePath } : {}),
       },
     };
-  }
-  const browser = deps.detectBrowser ? deps.detectBrowser(env) : detectSystemChromium({ env });
-  if (!browser.ok) {
-    return { ok: false, outcome: { kind: "browser_unavailable", message: browser.message } };
   }
   const protectedConfig = resolveProtectedPathsForCwd(ctx.cwd, env);
   if (!protectedConfig.ok && request.source.kind === "file") {
@@ -111,7 +115,7 @@ export function preflightHtmlViewOpen(
   }
   return {
     ok: true,
-    executablePath: browser.executablePath,
+    executablePath: helper.executablePath,
     protectedPaths: protectedConfig.ok ? protectedConfig.rules : [],
   };
 }

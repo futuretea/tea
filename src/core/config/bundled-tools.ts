@@ -129,6 +129,44 @@ export function resolveBundledToolBinary(
   return resolved;
 }
 
+const optionalNativeCache = new Map<string, string | null>();
+
+/**
+ * Resolves a prebuilt platform binary from an optional `@futuretea/<tool>` package
+ * (using the standard 5-platform `optionalDependencies` layout) without requiring
+ * it to be registered in `BundledExtensionsConfig`.
+ */
+export function resolveOptionalNativeToolBinary(tool: string): string | undefined {
+  if (optionalNativeCache.has(tool)) {
+    return optionalNativeCache.get(tool) ?? undefined;
+  }
+  const pkgName = `@futuretea/${tool}`;
+  const unixBin = `bin/${tool}`;
+  const platforms: Record<string, { pkg: string; bin: string }> = {
+    "darwin:arm64": { pkg: `${pkgName}-darwin-arm64`, bin: unixBin },
+    "darwin:x64": { pkg: `${pkgName}-darwin-x64`, bin: unixBin },
+    "linux:x64": { pkg: `${pkgName}-linux-x64-gnu`, bin: unixBin },
+    "linux:arm64": { pkg: `${pkgName}-linux-arm64-gnu`, bin: unixBin },
+    "win32:x64": { pkg: `${pkgName}-win32-x64-msvc`, bin: `${unixBin}.exe` },
+  };
+  const target = platforms[`${process.platform}:${process.arch}`];
+  if (!target) {
+    optionalNativeCache.set(tool, null);
+    return undefined;
+  }
+  let resolved: string | undefined;
+  try {
+    const pkgJsonPath = requireFromHere.resolve(`${pkgName}/package.json`);
+    const reqFromPkg = createRequire(pkgJsonPath);
+    const candidate = reqFromPkg.resolve(`${target.pkg}/${target.bin}`);
+    if (existsSync(candidate)) resolved = candidate;
+  } catch {
+    resolved = undefined;
+  }
+  optionalNativeCache.set(tool, resolved ?? null);
+  return resolved;
+}
+
 function findPathEnvKey(env: NodeJS.ProcessEnv): string {
   for (const key of Object.keys(env)) {
     if (key.toUpperCase() === "PATH") return key;

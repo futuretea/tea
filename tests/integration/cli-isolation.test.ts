@@ -182,7 +182,7 @@ describe("tea CLI isolation, Pi 1.12.0 passthrough, init, doctor, and trust", ()
     });
     expect(mainHelpRes.status).toBe(0);
     expect(mainHelpRes.stdout).toContain("/html <file>");
-    expect(mainHelpRes.stdout).toContain("TEA_HTML_VIEW_CHROME_BIN");
+    expect(mainHelpRes.stdout).toContain("TEA_HTML_BIN");
 
     // Prototype property names (e.g. hasOwnProperty) must pass through to Pi, never crash CLI dispatch
     const protoEchoPi = join(fakeHome, "proto-echo-pi.mjs");

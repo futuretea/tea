@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import { makeCachedLinesComponent } from "../../../core/tui/action-hint.js";
+import { TeaHtmlNativeDaemon } from "../../../core/tui/html-view/native-daemon.js";
 import {
   renderHtmlViewCallLines,
   renderHtmlViewResultLines,
@@ -79,8 +80,8 @@ function notifyCommandOutcome(ctx: ExtensionContext, outcome: HtmlViewPanelOutco
       ctx.ui.notify(`HTML submitted: ${compact}`, "info");
       return;
     }
-    case "graphics_unsupported":
-    case "browser_unavailable":
+    case "helper_unavailable":
+    case "gui_unavailable":
       ctx.ui.notify(sanitizeTerminalInlineText(outcome.message), "warning");
       return;
     case "error":
@@ -100,6 +101,7 @@ interface HtmlViewPanelLifecycle {
   tryAcquire(): number | null;
   setActiveClose(token: number, close: HtmlPanelCloseFn): void;
   release(token: number): void;
+  getDaemon(executablePath: string, env: NodeJS.ProcessEnv): TeaHtmlNativeDaemon;
 }
 
 function registerHtmlViewTool(
@@ -145,7 +147,7 @@ function registerHtmlViewTool(
       if (token === null) {
         const formatted = formatHtmlViewModelResult(normalized.request, {
           kind: "error",
-          message: "Another HTML view panel is already open.",
+          message: "Another HTML view window is already open.",
         });
         return { content: [{ type: "text", text: formatted.text }], details: formatted.details };
       }
@@ -159,6 +161,7 @@ function registerHtmlViewTool(
           ctx,
           signal,
           env,
+          (execPath, childEnv) => lifecycle.getDaemon(execPath, childEnv),
           (close) => lifecycle.setActiveClose(token, close),
           () => lifecycle.release(token),
           deps,
@@ -182,7 +185,7 @@ function registerHtmlSlashCommand(
   lifecycle: HtmlViewPanelLifecycle,
 ): void {
   pi.registerCommand("html", {
-    description: "Open and interact with a workspace HTML file inline inside the terminal",
+    description: "Open and interact with a workspace HTML file in a native WebView window",
     handler: async (args, ctx) => {
       if (ctx.signal?.aborted) return;
       const fileArg = stripOuterQuotes(args);
@@ -197,7 +200,7 @@ function registerHtmlSlashCommand(
       }
       const token = lifecycle.tryAcquire();
       if (token === null) {
-        ctx.ui?.notify?.("Another HTML view panel is already open.", "warning");
+        ctx.ui?.notify?.("Another HTML view window is already open.", "warning");
         return;
       }
       const startEpoch = lifecycle.getEpoch();
@@ -209,6 +212,7 @@ function registerHtmlSlashCommand(
           ctx,
           ctx.signal,
           env,
+          (execPath, childEnv) => lifecycle.getDaemon(execPath, childEnv),
           (close) => lifecycle.setActiveClose(token, close),
           () => lifecycle.release(token),
           deps,
@@ -233,6 +237,18 @@ export function registerHtmlViewExtension(
   let activeToken: number | null = null;
   let nextToken = 0;
   let sessionEpoch = 0;
+  let sharedDaemon: { readonly executablePath: string; readonly daemon: TeaHtmlNativeDaemon } | null = null;
+
+  const disposeSharedDaemon = (sync: boolean) => {
+    const existing = sharedDaemon;
+    sharedDaemon = null;
+    if (!existing) return;
+    if (sync) {
+      existing.daemon.disposeSync();
+    } else {
+      void existing.daemon.dispose().catch(() => {});
+    }
+  };
 
   const abortRunningPanel = (sync: boolean) => {
     sessionEpoch += 1;
@@ -244,7 +260,10 @@ export function registerHtmlViewExtension(
 
   pi.on("session_start", () => abortRunningPanel(false));
   pi.on("session_tree", () => abortRunningPanel(false));
-  pi.on("session_shutdown", () => abortRunningPanel(true));
+  pi.on("session_shutdown", () => {
+    abortRunningPanel(true);
+    disposeSharedDaemon(true);
+  });
 
   const lifecycle: HtmlViewPanelLifecycle = {
     getEpoch: () => sessionEpoch,
@@ -262,6 +281,17 @@ export function registerHtmlViewExtension(
       if (activeToken !== token) return;
       activeToken = null;
       closeRunningPanel = null;
+    },
+    getDaemon: (executablePath, childEnv) => {
+      if (sharedDaemon && sharedDaemon.executablePath === executablePath) {
+        return sharedDaemon.daemon;
+      }
+      disposeSharedDaemon(false);
+      const daemon = deps.createDaemon
+        ? deps.createDaemon(executablePath, childEnv)
+        : new TeaHtmlNativeDaemon({ executablePath, env: childEnv });
+      sharedDaemon = { executablePath, daemon };
+      return daemon;
     },
   };
 

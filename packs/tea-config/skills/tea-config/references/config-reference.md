@@ -15,7 +15,7 @@ Complete reference for `@futuretea/tea` configuration layers, keys, defaults, an
 | Auth credentials | `<TEA_HOME>/auth.json` (`0600`; manage via `tea auth` or `tea init --import-pi-auth`) |
 | MCP server config | `<TEA_HOME>/mcp.json` and trusted `<cwd>/.pi/mcp.json` (manage via `tea mcp add [--from-registry]\|remove\|list\|login [--grant bearer]\|logout\|registry` or `/mcp`; OAuth and same-origin Bearer credentials stored in OS Keychain) |
 | Project trust ledger | `<TEA_HOME>/trust.json` (manage via `tea trust list\|approve\|revoke`) |
-| Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_MEMORY_BIN`, `TEA_WORKFLOW_BIN`, `TEA_LENS_BIN`, `TEA_HTML_VIEW_CHROME_BIN`, `HERDR_BIN_PATH` |
+| Binary overrides | `TEA_PI_BIN`, `TEA_MCP_BIN`, `TEA_GUARD_BIN`, `TEA_MEMORY_BIN`, `TEA_WORKFLOW_BIN`, `TEA_LENS_BIN`, `TEA_HTML_BIN`, `HERDR_BIN_PATH` |
 | MCP state directory | `TEA_MCP_HOME` (default `~/.tea` leaves unset to share standalone `tea-mcp` bridges & Keychain; custom `TEA_HOME` profiles scope to `<TEA_HOME>/mcp-state`) |
 | Lens state directory | `TEA_LENS_HOME` (default `~/.tea` leaves unset to share warm `tea-lens` LSP daemon with standalone CLI; custom `TEA_HOME` profiles scope to `<TEA_HOME>/lens-state`) |
 | Memory data directory | `TEA_MEMORY_HOME` (default `~/.tea-memory`, shared across agents) |

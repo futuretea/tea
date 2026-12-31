@@ -1,9 +1,10 @@
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ChildProcess } from "node:child_process";
+import { PassThrough } from "node:stream";
+import type { ChildProcess, spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   READONLY_SUBAGENT_EXCLUDED_TOOLS,
@@ -11,27 +12,13 @@ import {
 } from "../../src/core/subagent/subagent-isolation.js";
 import { startHtmlAssetServer } from "../../src/core/tui/html-view/asset-server.js";
 import {
-  HTML_VIEW_CHROME_BIN_ENV,
-  detectSystemChromium,
-} from "../../src/core/tui/html-view/browser-detect.js";
-import {
-  buildTeaBridgeBootstrapScript,
-  createHtmlBrowserSession,
-} from "../../src/core/tui/html-view/browser-session.js";
-import { HtmlInputCoalescer, parseBridgePayload } from "../../src/core/tui/html-view/bridge.js";
-import {
-  buildChromiumArgs,
-  createChromiumDisposers,
-  type CdpEventEnvelope,
-  type CdpTransport,
-  type LaunchedChromium,
-} from "../../src/core/tui/html-view/cdp-client.js";
-import {
-  mapCellToCssPoint,
-  mapMouseEventToCdp,
-  mapTerminalKeyToCdpEvents,
-  resolveReservedPanelAction,
-} from "../../src/core/tui/html-view/input-mapper.js";
+  HTML_VIEW_BIN_ENV,
+  clearTeaHtmlDoctorCache,
+  probeTeaHtmlDoctor,
+  resolveTeaHtmlExecutable,
+} from "../../src/core/tui/html-view/binary.js";
+import { TeaHtmlNativeDaemon } from "../../src/core/tui/html-view/native-daemon.js";
+import { createHtmlNativeSession } from "../../src/core/tui/html-view/native-session.js";
 import {
   MAX_INLINE_HTML_BYTES,
   MAX_SUBMIT_PAYLOAD_BYTES,
@@ -49,11 +36,80 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  clearTeaHtmlDoctorCache();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+interface FakeChildHandle {
+  readonly proc: ChildProcess;
+  readonly stdinLines: string[];
+  readonly kills: string[];
+  readonly stdin: PassThrough;
+  readonly stdout: PassThrough;
+  emitStdout(obj: unknown): void;
+  emitStdoutChunk(chunk: Buffer): void;
+  emitStderr(text: string): void;
+  emitExit(code: number | null, signal?: NodeJS.Signals | null): void;
+}
+
+function createFakeDaemonProcess(): FakeChildHandle {
+  const ee = new EventEmitter();
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const stdinLines: string[] = [];
+  const kills: string[] = [];
+  let buf = "";
+
+  stdin.on("data", (chunk: Buffer) => {
+    buf += chunk.toString("utf8");
+    let nl = buf.indexOf("\n");
+    while (nl >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (line) stdinLines.push(line);
+      nl = buf.indexOf("\n");
+    }
+  });
+
+  const proc = Object.assign(ee, {
+    stdin,
+    stdout,
+    stderr,
+    pid: 4242,
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    kill(sig?: NodeJS.Signals) {
+      kills.push(String(sig ?? "SIGTERM"));
+      return true;
+    },
+  }) as unknown as ChildProcess;
+
+  return {
+    proc,
+    stdinLines,
+    kills,
+    stdin,
+    stdout,
+    emitStdout(obj: unknown) {
+      stdout.write(`${JSON.stringify(obj)}\n`);
+    },
+    emitStdoutChunk(chunk: Buffer) {
+      stdout.write(chunk);
+    },
+    emitStderr(text: string) {
+      stderr.write(text);
+    },
+    emitExit(code: number | null, signal: NodeJS.Signals | null = null) {
+      (proc as unknown as { exitCode: number | null; signalCode: NodeJS.Signals | null }).exitCode = code;
+      (proc as unknown as { signalCode: NodeJS.Signals | null }).signalCode = signal;
+      ee.emit("exit", code, signal);
+    },
+  };
+}
 
 describe("html_view schema normalization and payload bounds", () => {
   it("enforces mutually exclusive html vs file and sanitizes titles", () => {
@@ -100,6 +156,12 @@ describe("html_view schema normalization and payload bounds", () => {
     const cancelled = formatHtmlViewModelResult(req, { kind: "cancelled", reason: "done" });
     expect(cancelled.text).toContain("without submitting");
     expect(cancelled.details.reason).toBe("done");
+
+    const guiMissing = formatHtmlViewModelResult(req, { kind: "gui_unavailable", message: "No display" });
+    expect(guiMissing.details.status).toBe("gui_unavailable");
+
+    const helperMissing = formatHtmlViewModelResult(req, { kind: "helper_unavailable", message: "Install tea-html" });
+    expect(helperMissing.details.status).toBe("helper_unavailable");
   });
 
   it("excludes html_view from all subagent and /btw isolation tool lists", () => {
@@ -108,106 +170,113 @@ describe("html_view schema normalization and payload bounds", () => {
   });
 });
 
-describe("detectSystemChromium and Chromium launch flags", () => {
-  it("fails closed when TEA_HTML_VIEW_CHROME_BIN points to a missing binary", () => {
-    const res = detectSystemChromium({
-      env: { [HTML_VIEW_CHROME_BIN_ENV]: "/nonexistent/chrome" },
+describe("resolveTeaHtmlExecutable", () => {
+  it("fails closed when TEA_HTML_BIN points to a missing binary", () => {
+    const res = resolveTeaHtmlExecutable({
+      env: { [HTML_VIEW_BIN_ENV]: "/nonexistent/tea-html" },
       platform: "darwin",
       isExecutableFile: () => false,
+      resolveBundled: () => "/bundled/tea-html",
     });
     expect(res.ok).toBe(false);
     if (!res.ok) {
-      expect(res.message).toContain(HTML_VIEW_CHROME_BIN_ENV);
+      expect(res.message).toContain(HTML_VIEW_BIN_ENV);
     }
   });
 
-  it("uses TEA_HTML_VIEW_CHROME_BIN when valid and detects OS standard binaries otherwise", () => {
-    const override = detectSystemChromium({
-      env: { [HTML_VIEW_CHROME_BIN_ENV]: "/custom/bin/chromium" },
-      platform: "linux",
-      isExecutableFile: (p) => p === "/custom/bin/chromium",
+  it("resolves env override, bundled native binary, or PATH fallback in order", () => {
+    const fromEnv = resolveTeaHtmlExecutable({
+      env: { [HTML_VIEW_BIN_ENV]: "/custom/tea-html" },
+      platform: "darwin",
+      isExecutableFile: (p) => p === "/custom/tea-html",
+      resolveBundled: () => "/bundled/tea-html",
     });
-    expect(override).toEqual({
+    expect(fromEnv).toEqual({ ok: true, executablePath: "/custom/tea-html", source: "env" });
+
+    const fromBundled = resolveTeaHtmlExecutable({
+      env: {},
+      platform: "darwin",
+      isExecutableFile: (p) => p === "/bundled/tea-html",
+      resolveBundled: () => "/bundled/tea-html",
+    });
+    expect(fromBundled).toEqual({ ok: true, executablePath: "/bundled/tea-html", source: "bundled-native" });
+
+    const fromPath = resolveTeaHtmlExecutable({
+      env: { PATH: "/usr/local/bin:/opt/bin" },
+      platform: "darwin",
+      isExecutableFile: (p) => p === "/opt/bin/tea-html",
+      resolveBundled: () => undefined,
+    });
+    expect(fromPath).toEqual({ ok: true, executablePath: "/opt/bin/tea-html", source: "path" });
+
+    const missing = resolveTeaHtmlExecutable({
+      env: { PATH: "/usr/local/bin" },
+      platform: "darwin",
+      isExecutableFile: () => false,
+      resolveBundled: () => undefined,
+    });
+    expect(missing.ok).toBe(false);
+  });
+
+  it("ignores extensionless POSIX shims on win32 and resolves native .exe directly or via global npm package", () => {
+    const posixOnly = resolveTeaHtmlExecutable({
+      env: { PATH: "C:\\npm" },
+      platform: "win32",
+      isExecutableFile: (p) => p === join("C:\\npm", "tea-html"),
+      resolveBundled: () => undefined,
+    });
+    expect(posixOnly.ok).toBe(false);
+
+    const directExe = resolveTeaHtmlExecutable({
+      env: { PATH: "C:\\tools;C:\\npm" },
+      platform: "win32",
+      isExecutableFile: (p) => p === join("C:\\tools", "tea-html.exe"),
+      resolveBundled: () => undefined,
+    });
+    expect(directExe).toEqual({
       ok: true,
-      executablePath: "/custom/bin/chromium",
-      browserName: "Custom Chromium",
+      executablePath: join("C:\\tools", "tea-html.exe"),
+      source: "path",
     });
 
-    const linuxDetected = detectSystemChromium({
-      env: { PATH: "/usr/local/bin:/usr/bin" },
-      platform: "linux",
-      isExecutableFile: (p) => p === "/usr/bin/chromium",
+    const npmNative = join(
+      "C:\\npm",
+      "node_modules",
+      "@futuretea",
+      "tea-html-win32-x64-msvc",
+      "bin",
+      "tea-html.exe",
+    );
+    const fromGlobalNpm = resolveTeaHtmlExecutable({
+      env: { PATH: "C:\\npm" },
+      platform: "win32",
+      isExecutableFile: (p) => p === join("C:\\npm", "tea-html") || p === npmNative,
+      resolveBundled: () => undefined,
     });
-    expect(linuxDetected).toEqual({
+    expect(fromGlobalNpm).toEqual({
       ok: true,
-      executablePath: "/usr/bin/chromium",
-      browserName: "Chromium",
+      executablePath: npmNative,
+      source: "path",
     });
   });
 
-  it("keeps Chromium OS sandbox and popup blocker enabled while passing mock keychain on darwin", () => {
-    const macArgs = buildChromiumArgs("/tmp/profile", "darwin");
-    expect(macArgs).not.toContain("--no-sandbox");
-    expect(macArgs).not.toContain("--disable-popup-blocking");
-    expect(macArgs).toContain("--use-mock-keychain");
-    expect(macArgs).toContain("--password-store=basic");
+  it("redacts high-confidence secrets and caps length on probeTeaHtmlDoctor failure stderr", () => {
+    if (process.platform === "win32") return;
+    const dir = makeTempDir("tea-html-doctor-fail-");
+    const fakeBin = join(dir, "tea-html");
+    const secret = ["ghp", "_1234567890abcdef1234567890abcdef1234"].join("");
+    writeFileSync(
+      fakeBin,
+      `#!/bin/sh\necho "fatal token=${secret} ${"z".repeat(700)}" >&2\nexit 1\n`,
+      "utf8",
+    );
+    chmodSync(fakeBin, 0o755);
 
-    const linuxArgs = buildChromiumArgs("/tmp/profile", "linux");
-    expect(linuxArgs).not.toContain("--use-mock-keychain");
-    expect(linuxArgs).not.toContain("--no-sandbox");
-  });
-
-  it("still kills child and deletes userDataDir via disposeSync while async dispose is pending", async () => {
-    const profileDir = makeTempDir("tea-html-disp-");
-    const fakeChild = new EventEmitter() as unknown as ChildProcess;
-    const signals: string[] = [];
-    (fakeChild as unknown as { kill: (sig: string) => boolean }).kill = (sig: string) => {
-      signals.push(sig);
-      return true;
-    };
-
-    const listenersBefore = process.listenerCount("exit");
-    const { dispose, disposeSync } = createChromiumDisposers(fakeChild, profileDir);
-    expect(process.listenerCount("exit")).toBe(listenersBefore + 1);
-
-    // Start async dispose (which sends SIGTERM and waits for grace period)
-    const asyncDispose = dispose();
-    expect(signals).toEqual(["SIGTERM"]);
-    // Simulate process exit happening mid-dispose: disposeSync must still SIGKILL & clean up
-    disposeSync();
-    expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
-    expect(existsSync(profileDir)).toBe(false);
-    expect(process.listenerCount("exit")).toBe(listenersBefore);
-
-    fakeChild.emit("exit", 0, "SIGKILL");
-    await asyncDispose;
-
-    // Escalation from SIGTERM to SIGKILL must wait for child 'exit' before resolving & deleting userDataDir
-    const profileDir2 = makeTempDir("tea-html-reap-");
-    const signals2: string[] = [];
-    const fakeChild2 = Object.assign(new EventEmitter(), {
-      pid: undefined,
-      kill(sig?: NodeJS.Signals) {
-        signals2.push(String(sig ?? "SIGTERM"));
-        if (sig === "SIGKILL") {
-          setTimeout(() => fakeChild2.emit("exit", null, "SIGKILL"), 40);
-        }
-        return true;
-      },
-    }) as unknown as ChildProcess;
-
-    let resolvedBeforeExit = false;
-    let exitedYet = false;
-    fakeChild2.once("exit", () => {
-      exitedYet = true;
-    });
-    const { dispose: dispose2 } = createChromiumDisposers(fakeChild2, profileDir2, { graceMs: 25, reapMs: 500 });
-    await dispose2().then(() => {
-      if (!exitedYet) resolvedBeforeExit = true;
-    });
-    expect(signals2).toEqual(["SIGTERM", "SIGKILL"]);
-    expect(resolvedBeforeExit).toBe(false);
-    expect(existsSync(profileDir2)).toBe(false);
+    const report = probeTeaHtmlDoctor(fakeBin, {});
+    expect(report.ready).toBe(false);
+    expect(report.reason).toBeDefined();
+    expect(report.reason).not.toContain(secret);
+    expect(report.reason!.length).toBeLessThanOrEqual(540);
   });
 });
 
@@ -225,7 +294,6 @@ describe("startHtmlAssetServer security confinement", () => {
       expect(okRes.headers.get("x-content-type-options")).toBe("nosniff");
       expect(await okRes.text()).toContain("hello-inline");
 
-      // DNS-rebinding Host header mismatch must return 403.
       const parsed = new URL(server.entryUrl);
       const rebindStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
         const req = http.request(
@@ -307,431 +375,178 @@ describe("startHtmlAssetServer security confinement", () => {
   });
 });
 
-describe("input-mapper cell coordinate and key translation", () => {
-  it("reserves Esc, Ctrl+C, Shift+Tab, and Ctrl+R for terminal control", () => {
-    expect(resolveReservedPanelAction("\x1b")).toBe("cancel");
-    expect(resolveReservedPanelAction("\x03")).toBe("cancel");
-    expect(resolveReservedPanelAction("\x1b[Z")).toBe("toggle_height");
-    expect(resolveReservedPanelAction("\x12")).toBe("reload");
-    expect(resolveReservedPanelAction("a")).toBeUndefined();
-    expect(resolveReservedPanelAction("\r")).toBeUndefined();
+describe("TeaHtmlNativeDaemon and createHtmlNativeSession", () => {
+  it("handshakes ready, routes opened/status/submit/cancel, enforces 64 KiB cap, and respawns after idle crash", async () => {
+    const spawned: FakeChildHandle[] = [];
+    const spawnProcess = vi.fn(() => {
+      const handle = createFakeDaemonProcess();
+      spawned.push(handle);
+      queueMicrotask(() => handle.emitStdout({ type: "ready", version: "0.1.0", pid: 100 + spawned.length }));
+      return handle.proc;
+    }) as unknown as typeof spawn;
+
+    const daemon = new TeaHtmlNativeDaemon({
+      executablePath: "/fake/tea-html",
+      deps: { spawnProcess },
+    });
+
+    try {
+      const events: string[] = [];
+      await daemon.openWindow(
+        {
+          id: "w1",
+          url: "http://127.0.0.1:41000/abc/index.html",
+          prefix: "http://127.0.0.1:41000/abc/",
+          nonce: "n1",
+          title: "First",
+        },
+        {
+          onOpened: () => events.push("opened"),
+          onStatus: (msg) => events.push(`status:${msg}`),
+          onSubmit: (_d, json) => events.push(`submit:${json}`),
+          onCancel: (r) => events.push(`cancel:${r ?? ""}`),
+          onClosed: () => events.push("closed"),
+          onFatalError: (m) => events.push(`error:${m}`),
+        },
+      );
+
+      expect(spawned).toHaveLength(1);
+      const first = spawned[0]!;
+      first.emitStdout({ type: "opened", id: "w1" });
+      first.emitStdout({ type: "status", id: "w1", message: "Blocked popup\x1b[31m" });
+      // Multi-byte UTF-8 JSONL payload split mid-character across stdout chunks decodes cleanly
+      const utf8Payload = Buffer.from(
+        `${JSON.stringify({ type: "submit", id: "w1", data: { picked: "终端🚀窗口" } })}\n`,
+        "utf8",
+      );
+      const splitAt = utf8Payload.indexOf(Buffer.from("终端", "utf8")) + 1;
+      first.emitStdoutChunk(utf8Payload.subarray(0, splitAt));
+      first.emitStdoutChunk(utf8Payload.subarray(splitAt));
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(events).toContain("opened");
+      expect(events).toContain("status:Blocked popup");
+      expect(events).toContain('submit:{"picked":"终端🚀窗口"}');
+
+      // Post-submit Node validation failure settles as fatal error (Rust already closed the popup)
+      const oversizeEvents: string[] = [];
+      await daemon.openWindow(
+        {
+          id: "w1b",
+          url: "http://127.0.0.1:41000/abc/index.html",
+          prefix: "http://127.0.0.1:41000/abc/",
+          nonce: "n1b",
+          title: "Oversize",
+        },
+        {
+          onSubmit: () => oversizeEvents.push("submit"),
+          onCancel: () => oversizeEvents.push("cancel"),
+          onClosed: () => oversizeEvents.push("closed"),
+          onFatalError: (m) => oversizeEvents.push(`error:${m}`),
+        },
+      );
+      first.emitStdout({ type: "submit", id: "w1b", data: "x".repeat(MAX_SUBMIT_PAYLOAD_BYTES + 10) });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(oversizeEvents.some((e) => e.startsWith("error:") && e.includes("exceeds"))).toBe(true);
+
+      // Idle daemon crashes -> next open transparently respawns
+      first.emitExit(1, null);
+      const events2: string[] = [];
+      await daemon.openWindow(
+        {
+          id: "w2",
+          url: "http://127.0.0.1:41000/def/index.html",
+          prefix: "http://127.0.0.1:41000/def/",
+          nonce: "n2",
+          title: "Second",
+        },
+        {
+          onSubmit: () => events2.push("submit"),
+          onCancel: (r) => events2.push(`cancel:${r ?? ""}`),
+          onClosed: () => events2.push("closed"),
+          onFatalError: (m) => events2.push(`error:${m}`),
+        },
+      );
+      expect(spawned).toHaveLength(2);
+      spawned[1]!.emitStdout({ type: "cancel", id: "w2", reason: "escape" });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(events2).toEqual(["cancel:escape"]);
+    } finally {
+      const last = spawned[spawned.length - 1];
+      const disposeP = daemon.dispose();
+      last?.emitExit(0, null);
+      await disposeP;
+    }
   });
 
-  it("maps viewport cells, clamped captured drags, and skips synthetic click duplicates", () => {
-    const rect = { originX: 2, originY: 2, cols: 80, rows: 20 };
-    const page = { widthPx: 800, heightPx: 400 };
-
-    expect(mapCellToCssPoint(1, 2, rect, page)).toBeUndefined();
-    expect(mapCellToCssPoint(0, 0, rect, page, true)).toEqual({ cssX: 5, cssY: 10 });
-    expect(mapCellToCssPoint(999, 999, rect, page, true)).toEqual({ cssX: 795, cssY: 390 });
-
-    const press = mapMouseEventToCdp({ type: "press", button: "left", x: 10, y: 6 }, rect, page);
-    expect(press?.method).toBe("Input.dispatchMouseEvent");
-    expect(press?.params.type).toBe("mousePressed");
-
-    const releaseOutside = mapMouseEventToCdp(
-      { type: "release", button: "left", x: 0, y: 0 },
-      rect,
-      page,
-      { clampToViewport: true },
-    );
-    expect(releaseOutside?.params.type).toBe("mouseReleased");
-    expect(releaseOutside?.params.x).toBe(5);
-
-    const syntheticClick = mapMouseEventToCdp({ type: "click", button: "left", x: 10, y: 6 }, rect, page);
-    expect(syntheticClick).toBeNull();
-
-    const wheel = mapMouseEventToCdp({ type: "wheel", x: 10, y: 6, wheelDelta: 3 }, rect, page);
-    expect(wheel?.params.type).toBe("mouseWheel");
-    expect(wheel?.params.deltaY).toBe(180);
-  });
-
-  it("maps special keys, Kitty CSI-u printable keys, and UTF-8/CJK text to CDP commands", () => {
-    const enter = mapTerminalKeyToCdpEvents("\r");
-    expect(enter).toHaveLength(2);
-    expect(enter[0]?.params.key).toBe("Enter");
-
-    // Kitty keyboard protocol CSI-u printable keys ('a' = 97, 'A' shifted = 97:65;2)
-    expect(mapTerminalKeyToCdpEvents("\x1b[97u")).toEqual([{ method: "Input.insertText", params: { text: "a" } }]);
-    expect(mapTerminalKeyToCdpEvents("\x1b[97:65;2u")).toEqual([
-      { method: "Input.insertText", params: { text: "A" } },
-    ]);
-
-    const cjk = mapTerminalKeyToCdpEvents("你好世界");
-    expect(cjk).toEqual([{ method: "Input.insertText", params: { text: "你好世界" } }]);
-
-    const unknownEsc = mapTerminalKeyToCdpEvents("\x1b[999~");
-    expect(unknownEsc).toEqual([]);
-  });
-
-  it("debounces passive hover sweeps, throttles active drags, cancels on click, and sums wheel deltas", async () => {
-    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
-    const coalescer = new HtmlInputCoalescer((cmd) => sent.push(cmd), { moveMs: 25, dragMs: 15, wheelMs: 15 });
-
-    // Continuous passive hover moves within moveMs window should NOT fire until pointer settles.
-    coalescer.enqueueMove({ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 10, y: 10 } });
-    await new Promise((r) => setTimeout(r, 12));
-    coalescer.enqueueMove({ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 50, y: 60 } });
-    await new Promise((r) => setTimeout(r, 12));
-    expect(sent).toEqual([]);
-    coalescer.enqueueMove({ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 99, y: 88 } });
-    coalescer.enqueueWheel({ method: "Input.dispatchMouseEvent", params: { type: "mouseWheel", x: 20, y: 20, deltaY: 60 } });
-    coalescer.enqueueWheel({ method: "Input.dispatchMouseEvent", params: { type: "mouseWheel", x: 20, y: 20, deltaY: 120 } });
-
-    await new Promise((r) => setTimeout(r, 40));
-    expect(sent).toEqual([
-      { method: "Input.dispatchMouseEvent", params: { type: "mouseWheel", x: 20, y: 20, deltaY: 180 } },
-      { method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 99, y: 88 } },
-    ]);
-
-    // Active drag throttles to latest position on fixed cadence without resetting.
-    sent.length = 0;
-    coalescer.enqueueDrag({ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 10, y: 10, buttons: 1 } });
-    coalescer.enqueueDrag({ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 42, y: 10, buttons: 1 } });
-    await new Promise((r) => setTimeout(r, 25));
-    expect(sent).toEqual([
-      { method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 42, y: 10, buttons: 1 } },
-    ]);
-
-    // Clearing pending move on click drops stale hover completely.
-    sent.length = 0;
-    coalescer.enqueueMove({ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 123, y: 45 } });
-    coalescer.clearPendingMove();
-    await new Promise((r) => setTimeout(r, 35));
-    expect(sent).toEqual([]);
-    coalescer.dispose();
-  });
-});
-
-describe("createHtmlBrowserSession with mocked CDP transport", () => {
-  it("isolates subframes, captures JSON.stringify, serializes dispatches, and cleans up", async () => {
+  it("closes asset server on session close, settlement, or open error", async () => {
     const cwd = makeTempDir("tea-html-sess-");
-    const sent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
-    const eventHandlers = new Set<(ev: CdpEventEnvelope) => void>();
-    const closeHandlers = new Set<(reason: string) => void>();
-
-    const mockCdp: CdpTransport = {
-      async send<T = Record<string, unknown>>(
-        method: string,
-        params?: Record<string, unknown>,
-        sessionId?: string,
-      ): Promise<T> {
-        sent.push({ method, params, sessionId });
-        if (method === "Target.createTarget") return { targetId: "t-1" } as T;
-        if (method === "Target.attachToTarget") return { sessionId: "s-1" } as T;
-        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "f-main" } } } as T;
-        if (method === "Page.captureScreenshot") return { data: "iVBORw0KGgo=" } as T;
-        return {} as T;
-      },
-      onEvent(listener) {
-        eventHandlers.add(listener);
-        return () => eventHandlers.delete(listener);
-      },
-      onClose(listener) {
-        closeHandlers.add(listener);
-        return () => closeHandlers.delete(listener);
-      },
-      async close() {},
+    let capturedUrl = "";
+    const fakeDaemon = {
+      openWindow: vi.fn(async (params: { url: string }) => {
+        capturedUrl = params.url;
+      }),
+      reloadWindow: vi.fn(),
+      closeWindow: vi.fn(),
     };
 
-    const disposeSpy = vi.fn(async () => {});
-    const mockChromium: LaunchedChromium = {
-      wsEndpoint: "ws://127.0.0.1:9222/devtools/browser/test",
-      pid: 99999,
-      userDataDir: "/tmp/mock-profile",
-      dispose: disposeSpy,
-      disposeSync: vi.fn(),
-    };
-
-    const emit = (ev: CdpEventEnvelope) => {
-      for (const h of eventHandlers) h(ev);
-    };
-
-    const submissions: Array<{ data: unknown; json: string }> = [];
-    const statuses: string[] = [];
-
-    const session = await createHtmlBrowserSession({
-      executablePath: "/mock/chrome",
-      source: { kind: "inline", html: "<html><body>hi</body></html>" },
+    const session = await createHtmlNativeSession({
+      daemon: fakeDaemon,
+      source: { kind: "inline", html: "<h1>Hi</h1>" },
+      title: "Test",
       cwd,
-      initialViewport: { widthPx: 720, heightPx: 360 },
       callbacks: {
-        onFrame: () => {},
-        onBridgeSubmit: (data, json) => submissions.push({ data, json }),
+        onBridgeSubmit: vi.fn(),
         onBridgeCancel: vi.fn(),
-        onStatus: (m) => statuses.push(m),
         onFatalError: vi.fn(),
       },
-      deps: {
-        launchChromium: async () => mockChromium,
-        connectCdp: async () => mockCdp,
-      },
     });
 
-    const addScriptCall = sent.find((c) => c.method === "Page.addScriptToEvaluateOnNewDocument");
-    const scriptSource = String(addScriptCall?.params?.source ?? "");
-    const nonceMatch = /const nonce = "([0-9a-f]+)"/.exec(scriptSource);
-    const bridgeNonce = nonceMatch![1]!;
-    expect(buildTeaBridgeBootstrapScript(bridgeNonce)).toContain("const safeStringify = JSON.stringify");
-    expect(buildTeaBridgeBootstrapScript(bridgeNonce)).toContain("globalThis.window === globalThis.top");
+    const liveRes = await fetch(capturedUrl);
+    expect(liveRes.status).toBe(200);
 
-    // Register main-frame context (id=10) and subframe context (id=20).
-    emit({
-      method: "Runtime.executionContextCreated",
-      params: { context: { id: 10, auxData: { isDefault: true, frameId: "f-main" } } },
-      sessionId: "s-1",
-    });
-    emit({
-      method: "Runtime.executionContextCreated",
-      params: { context: { id: 20, auxData: { isDefault: true, frameId: "f-iframe" } } },
-      sessionId: "s-1",
-    });
-
-    // Subframe executionContextId=20 is REJECTED even if it guesses the nonce!
-    emit({
-      method: "Runtime.bindingCalled",
-      params: {
-        name: "__teaBridgeInternal",
-        executionContextId: 20,
-        payload: JSON.stringify({ nonce: bridgeNonce, action: "submit", data: { forged: true } }),
-      },
-      sessionId: "s-1",
-    });
-    expect(submissions).toHaveLength(0);
-
-    // Main-frame executionContextId=10 with valid bridgeNonce succeeds once; 2nd call ignored.
-    emit({
-      method: "Runtime.bindingCalled",
-      params: {
-        name: "__teaBridgeInternal",
-        executionContextId: 10,
-        payload: JSON.stringify({ nonce: bridgeNonce, action: "submit", data: { ok: 1 } }),
-      },
-      sessionId: "s-1",
-    });
-    emit({
-      method: "Runtime.bindingCalled",
-      params: {
-        name: "__teaBridgeInternal",
-        executionContextId: 10,
-        payload: JSON.stringify({ nonce: bridgeNonce, action: "submit", data: { ok: 2 } }),
-      },
-      sessionId: "s-1",
-    });
-    expect(submissions).toEqual([{ data: { ok: 1 }, json: '{"ok":1}' }]);
-
-    // Dialog auto-dismiss and main-frame navigation confinement still work.
-    emit({ method: "Page.javascriptDialogOpening", params: { type: "alert" }, sessionId: "s-1" });
-    expect(sent.some((c) => c.method === "Page.handleJavaScriptDialog" && c.params?.accept === false)).toBe(true);
-
-    emit({
-      method: "Fetch.requestPaused",
-      params: { requestId: "r-evil", frameId: "f-main", request: { url: "file:///etc/passwd" } },
-      sessionId: "s-1",
-    });
-    expect(sent.some((c) => c.method === "Fetch.failRequest" && c.params?.requestId === "r-evil")).toBe(true);
-    expect(statuses.some((s) => s.includes("Blocked navigation"))).toBe(true);
+    await session.reload();
+    expect(fakeDaemon.reloadWindow).toHaveBeenCalledTimes(1);
 
     await session.close();
-    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(fakeDaemon.closeWindow).toHaveBeenCalledTimes(1);
+    await expect(fetch(capturedUrl)).rejects.toThrow(Error);
   });
 
-  it("ignores non-object JSON bridge payloads without throwing and aborts cleanly during CDP connect", async () => {
-    expect(parseBridgePayload("null", "nonce-1")).toEqual({ kind: "ignore" });
-    expect(parseBridgePayload("[]", "nonce-1")).toEqual({ kind: "ignore" });
-    expect(parseBridgePayload("123", "nonce-1")).toEqual({ kind: "ignore" });
+  it("destroys child stdio streams and kills subprocess when aborted during startup", async () => {
+    const spawned: FakeChildHandle[] = [];
+    const spawnProcess = vi.fn(() => {
+      const handle = createFakeDaemonProcess();
+      spawned.push(handle);
+      return handle.proc;
+    }) as unknown as typeof spawn;
 
-    const cwd = makeTempDir("tea-html-abort-");
+    const daemon = new TeaHtmlNativeDaemon({
+      executablePath: "/fake/tea-html",
+      deps: { spawnProcess },
+    });
     const ac = new AbortController();
-    const disposeSpy = vi.fn(async () => {});
-    const cdpCloseSpy = vi.fn(async () => {});
-    const mockChromium: LaunchedChromium = {
-      wsEndpoint: "ws://127.0.0.1:9222/devtools/browser/test",
-      pid: 99998,
-      userDataDir: "/tmp/mock-profile-2",
-      dispose: disposeSpy,
-      disposeSync: vi.fn(),
-    };
-    const mockCdp: CdpTransport = {
-      send: vi.fn(async () => ({}) as never),
-      onEvent: () => () => {},
-      onClose: () => () => {},
-      close: cdpCloseSpy,
-    };
-
-    await expect(
-      createHtmlBrowserSession({
-        executablePath: "/mock/chrome",
-        source: { kind: "inline", html: "<p>abort</p>" },
-        cwd,
-        initialViewport: { widthPx: 720, heightPx: 360 },
-        signal: ac.signal,
-        callbacks: {
-          onFrame: () => {},
-          onBridgeSubmit: vi.fn(),
-          onBridgeCancel: vi.fn(),
-          onStatus: vi.fn(),
-          onFatalError: vi.fn(),
-        },
-        deps: {
-          launchChromium: async () => mockChromium,
-          connectCdp: async () => {
-            ac.abort();
-            return mockCdp;
-          },
-        },
-      }),
-    ).rejects.toThrow("aborted during startup");
-    expect(disposeSpy).toHaveBeenCalledTimes(1);
-    expect(cdpCloseSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("fails fast on pre-aborted or asset-server-aborted signal without launching Chromium, and closes popup targets", async () => {
-    const cwd = makeTempDir("tea-html-preabort-");
-    const preAborted = new AbortController();
-    preAborted.abort();
-    const startServerSpy = vi.fn();
-    const launchSpy = vi.fn();
-
-    await expect(
-      createHtmlBrowserSession({
-        executablePath: "/mock/chrome",
-        source: { kind: "inline", html: "<p>pre-abort</p>" },
-        cwd,
-        initialViewport: { widthPx: 720, heightPx: 360 },
-        signal: preAborted.signal,
-        callbacks: {
-          onFrame: () => {},
-          onBridgeSubmit: vi.fn(),
-          onBridgeCancel: vi.fn(),
-          onStatus: vi.fn(),
-          onFatalError: vi.fn(),
-        },
-        deps: {
-          startAssetServer: startServerSpy,
-          launchChromium: launchSpy,
-        },
-      }),
-    ).rejects.toThrow("aborted before startup");
-    expect(startServerSpy).not.toHaveBeenCalled();
-    expect(launchSpy).not.toHaveBeenCalled();
-
-    // Abort arriving while startAssetServer is resolving closes the server and skips Chromium launch
-    const midAbort = new AbortController();
-    const serverCloseSpy = vi.fn(async () => {});
-    await expect(
-      createHtmlBrowserSession({
-        executablePath: "/mock/chrome",
-        source: { kind: "inline", html: "<p>mid-abort</p>" },
-        cwd,
-        initialViewport: { widthPx: 720, heightPx: 360 },
-        signal: midAbort.signal,
-        callbacks: {
-          onFrame: () => {},
-          onBridgeSubmit: vi.fn(),
-          onBridgeCancel: vi.fn(),
-          onStatus: vi.fn(),
-          onFatalError: vi.fn(),
-        },
-        deps: {
-          startAssetServer: async () => {
-            midAbort.abort();
-            return {
-              origin: "http://127.0.0.1:41234",
-              nonce: "abc123",
-              entryUrl: "http://127.0.0.1:41234/abc123/index.html",
-              close: serverCloseSpy,
-            };
-          },
-          launchChromium: launchSpy,
-        },
-      }),
-    ).rejects.toThrow("aborted during startup");
-    expect(serverCloseSpy).toHaveBeenCalledTimes(1);
-    expect(launchSpy).not.toHaveBeenCalled();
-
-    // Popup page targets are closed, subframe file:// is blocked while https:// continues, and destroyed contexts lose bridge trust
-    const sent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
-    const eventHandlers = new Set<(ev: CdpEventEnvelope) => void>();
-    const mockCdp: CdpTransport = {
-      async send<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<T> {
-        sent.push({ method, params, sessionId });
-        if (method === "Target.createTarget") return { targetId: "t-main" } as T;
-        if (method === "Target.attachToTarget") return { sessionId: "s-main" } as T;
-        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "f-main" } } } as T;
-        return {} as T;
+    const openPromise = daemon.openWindow(
+      {
+        id: "w-abort",
+        url: "http://127.0.0.1:41000/a/index.html",
+        prefix: "http://127.0.0.1:41000/a/",
+        nonce: "n-abort",
+        title: "Abort",
       },
-      onEvent(listener) {
-        eventHandlers.add(listener);
-        return () => eventHandlers.delete(listener);
-      },
-      onClose: () => () => {},
-      async close() {},
-    };
-    const mockChromium: LaunchedChromium = {
-      wsEndpoint: "ws://127.0.0.1:9222/devtools/browser/test",
-      pid: 99997,
-      userDataDir: "/tmp/mock-profile-3",
-      dispose: vi.fn(async () => {}),
-      disposeSync: vi.fn(),
-    };
-    const submissions: unknown[] = [];
-    const session = await createHtmlBrowserSession({
-      executablePath: "/mock/chrome",
-      source: { kind: "inline", html: "<p>events</p>" },
-      cwd,
-      initialViewport: { widthPx: 720, heightPx: 360 },
-      callbacks: {
-        onFrame: () => {},
-        onBridgeSubmit: (data) => submissions.push(data),
-        onBridgeCancel: vi.fn(),
-        onStatus: vi.fn(),
+      {
+        onSubmit: vi.fn(),
+        onCancel: vi.fn(),
+        onClosed: vi.fn(),
         onFatalError: vi.fn(),
       },
-      deps: {
-        launchChromium: async () => mockChromium,
-        connectCdp: async () => mockCdp,
-      },
-    });
-    const emit = (ev: CdpEventEnvelope) => {
-      for (const h of eventHandlers) h(ev);
-    };
-    const addScriptCall = sent.find((c) => c.method === "Page.addScriptToEvaluateOnNewDocument");
-    const bridgeNonce = /const nonce = "([0-9a-f]+)"/.exec(String(addScriptCall?.params?.source ?? ""))![1]!;
-
-    emit({ method: "Target.targetCreated", params: { targetInfo: { type: "page", targetId: "t-popup" } } });
-    expect(sent.some((c) => c.method === "Target.closeTarget" && c.params?.targetId === "t-popup")).toBe(true);
-
-    emit({
-      method: "Fetch.requestPaused",
-      params: { requestId: "r-sub-ok", frameId: "f-child", request: { url: "https://example.com/embed" } },
-      sessionId: "s-main",
-    });
-    emit({
-      method: "Fetch.requestPaused",
-      params: { requestId: "r-sub-bad", frameId: "f-child", request: { url: "file:///etc/hosts" } },
-      sessionId: "s-main",
-    });
-    expect(sent.some((c) => c.method === "Fetch.continueRequest" && c.params?.requestId === "r-sub-ok")).toBe(true);
-    expect(sent.some((c) => c.method === "Fetch.failRequest" && c.params?.requestId === "r-sub-bad")).toBe(true);
-
-    emit({
-      method: "Runtime.executionContextCreated",
-      params: { context: { id: 42, auxData: { isDefault: true, frameId: "f-main" } } },
-      sessionId: "s-main",
-    });
-    emit({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 42 }, sessionId: "s-main" });
-    emit({
-      method: "Runtime.bindingCalled",
-      params: {
-        name: "__teaBridgeInternal",
-        executionContextId: 42,
-        payload: JSON.stringify({ nonce: bridgeNonce, action: "submit", data: { stale: true } }),
-      },
-      sessionId: "s-main",
-    });
-    expect(submissions).toEqual([]);
-
-    await session.close();
+      ac.signal,
+    );
+    ac.abort();
+    await expect(openPromise).rejects.toThrow(/aborted during daemon startup/i);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.stdin.destroyed).toBe(true);
+    expect(spawned[0]!.kills).toContain("SIGKILL");
+    await daemon.dispose();
   });
 });

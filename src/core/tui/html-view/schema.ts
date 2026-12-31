@@ -8,23 +8,23 @@ export const MAX_CANCEL_REASON_CHARS = 500;
 export const MAX_TITLE_CHARS = 120;
 
 export const HTML_VIEW_PROMPT_SNIPPET =
-  "Render and interactively operate a full HTML/CSS/JS UI inline inside the terminal (Kitty/iTerm2 graphics) and receive structured submissions via window.tea.submit(data).";
+  "Render and interactively operate a full HTML/CSS/JS UI in a fast native OS WebView window (via tea-html) and receive structured submissions via window.tea.submit(data).";
 
 export const HTML_VIEW_TOOL_DESCRIPTION = [
-  "Render a full HTML/CSS/JS page inline inside the user's terminal and wait for user interaction.",
+  "Render a full HTML/CSS/JS page in a lightweight native OS WebView popup window and wait for user interaction.",
   "Provide either `html` (self-contained HTML string, <= 512 KiB) or `file` (workspace HTML file path), not both.",
   "The page receives a frozen `window.tea` bridge before page scripts run:",
-  "- `window.tea.submit(data)` submits a JSON-serializable payload (<= 64 KiB) and closes the panel.",
-  "- `window.tea.cancel(reason?)` cancels and closes the panel.",
+  "- `window.tea.submit(data)` submits a JSON-serializable payload (<= 64 KiB) and closes the window.",
+  "- `window.tea.cancel(reason?)` cancels and closes the window.",
   "Ordinary HTML forms without `window.tea.submit(...)` remain interactive inside the page.",
-  "The user can always close the panel immediately with Esc or Ctrl+C.",
-  "Requires a graphics-capable terminal (Kitty/Ghostty/WezTerm/Warp/Herdr/iTerm2) and a locally installed Chromium-based browser.",
+  "The user can always close the window immediately with Esc, Cmd+W / close button, or Esc/Ctrl+C in the terminal.",
+  "Requires the tea-html native WebView helper and a local desktop GUI session.",
 ].join(" ");
 
 export const HtmlViewParameters = Type.Object({
   title: Type.Optional(
     Type.String({
-      description: "Short plain-text title displayed in the terminal panel header.",
+      description: "Short plain-text title displayed in the window and terminal panel header.",
     }),
   ),
   html: Type.Optional(
@@ -55,8 +55,8 @@ export type HtmlViewPanelOutcome =
   | { readonly kind: "cancelled"; readonly reason?: string }
   | { readonly kind: "aborted" }
   | { readonly kind: "ui_unavailable" }
-  | { readonly kind: "graphics_unsupported"; readonly message: string; readonly filePath?: string }
-  | { readonly kind: "browser_unavailable"; readonly message: string }
+  | { readonly kind: "helper_unavailable"; readonly message: string }
+  | { readonly kind: "gui_unavailable"; readonly message: string; readonly filePath?: string }
   | { readonly kind: "error"; readonly message: string };
 
 export type HtmlViewStatus = HtmlViewPanelOutcome["kind"];
@@ -196,21 +196,21 @@ export function formatHtmlViewModelResult(
         text: "Interactive html_view UI is unavailable in this session mode (non-interactive or headless).",
         details: { ...base, status: "ui_unavailable" },
       };
-    case "graphics_unsupported":
+    case "helper_unavailable":
       return {
         text: sanitizeTerminalMultilineText(outcome.message),
         details: {
           ...base,
-          status: "graphics_unsupported",
+          status: "helper_unavailable",
           message: sanitizeTerminalInlineText(outcome.message),
         },
       };
-    case "browser_unavailable":
+    case "gui_unavailable":
       return {
         text: sanitizeTerminalMultilineText(outcome.message),
         details: {
           ...base,
-          status: "browser_unavailable",
+          status: "gui_unavailable",
           message: sanitizeTerminalInlineText(outcome.message),
         },
       };

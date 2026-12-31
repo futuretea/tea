@@ -218,7 +218,7 @@ Use Tea's built-in team subagents (`@worker`, `@code-reviewer`, `@plan-reviewer`
   - **`ask_user`**: Inline single- or multi-choice clarifying questions (1–4 questions with `Other…` input).
   - **`/goal`**: Bundled [`@narumitw/pi-goal`](https://github.com/narumiruna/pi-extensions) (MIT) autonomous loop continuing a single objective until `goal_complete`, `goal_blocked`, `goal_wait`, or budget limits.
 - **Unified MCP (`/mcp` & `tea mcp`)**: Backed by bundled [`@futuretea/tea-mcp`](https://github.com/futuretea/tea-mcp) (replacing Pi's built-in `mcp` extension while preserving `codemode` and `tool_search`). Shares `<TEA_HOME>/mcp.json` (plus trusted `<cwd>/.pi/mcp.json`), OS Keychain OAuth 2.1, same-origin Bearer API keys, and pluggable External Credential Providers (`tea-mcp.credential/v1`, e.g. Obot device-code login; zero plaintext `mcp-auth.json`), MCP Registry `v0.1` discovery (`tea mcp registry` / `tea mcp add --from-registry`) with strictly independent Registry vs vMCP authorization, and persistent detached bridges that survive `/reload` and stay shared across Tea sessions and standalone `tea mcp` / `tea-mcp` CLI calls. Open `/mcp` for an inline manager (External Provider device-code, OAuth, or masked Bearer sign-in, shared-origin-safe sign-out, lazy Registry Catalog browsing & install, reconnect, `codemode`/`deferred`/`direct`/`hidden` exposure cycling, enable/disable, project toggle, and live logs), or configure from the CLI via `tea mcp add|remove|list|login|logout|registry|auth provider`.
-- **Code & Image Copy and Interactive HTML (`/code`, `/image`, `/html` & `html_view`)**: Copy fenced Markdown code blocks or images (from tool results, Markdown image refs, `data:image/...` URLs, or local paths) from assistant replies via clickable `[copy]` / `[copy img]` badges, `/code`, or `/image`; render interactive workspace or agent-generated HTML/CSS/JS UIs inline via headless Chromium + Kitty/iTerm2 graphics (`window.tea.submit()` / `cancel()`).
+- **Code & Image Copy and Interactive HTML (`/code`, `/image`, `/html` & `html_view`)**: Copy fenced Markdown code blocks or images (from tool results, Markdown image refs, `data:image/...` URLs, or local paths) from assistant replies via clickable `[copy]` / `[copy img]` badges, `/code`, or `/image`; render interactive workspace or agent-generated HTML/CSS/JS UIs in a fast native OS WebView window powered by `tea-html` (`window.tea.submit()` / `cancel()`).
 
 ### 7. Built-In Starter Stack
 
@@ -352,7 +352,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `/tools [compact\|expanded\|default <compact\|expanded>\|default thinking <collapsed\|expanded>\|copy [cmd\|output\|both]\|status]` | Toggle compact bullet timeline vs code-block cards, copy full command/output, or persist defaults (`verbose` aliases `expanded`) |
 | `/code [number \| all]` | Preview and copy Markdown fenced code blocks from assistant replies |
 | `/image [number \| latest]` | Browse and copy images from assistant replies and tool results to the system clipboard |
-| `/html <file>` | Open and interact with a workspace HTML file inline via headless Chromium + Kitty/iTerm2 graphics |
+| `/html <file>` | Open and interact with a workspace HTML file in a fast native OS WebView window via `tea-html` |
 | `/footer [compact\|detailed\|on\|off\|status]` | Switch compact vs detailed TUI footer and per-turn telemetry (default: `compact`) |
 | `/suggestions [on\|manual\|off\|status\|model <provider/model\|reset>]` | Switch next-message ghost-text suggestion mode (`on`/`manual`/`off`) or configure model |
 | `/autoupdate [on\|off\|status\|check]` | Toggle or run read-only `@futuretea/tea` npm update check notifications |
@@ -373,7 +373,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 |---|---|
 | `Ctrl+L` | Open grouped `/model` picker (`Ctrl+R` inside picker force-refreshes catalogs) |
 | `Ctrl+\` | Toggle docked `/btw` console (compatibility aliases: ``Ctrl+` ``, `Alt+/`) |
-| `Shift+Tab` | Toggle compact/tall height inside `/btw`, `/plan`, and `/html` panels |
+| `Shift+Tab` | Toggle compact/tall height inside `/btw` and `/plan` panels |
 | `Ctrl+O` | Expand/collapse tool cards and collapsible notices |
 | `Ctrl+T` | Expand/collapse thinking blocks globally |
 | `Tab` / `→` | Accept ghost-text suggestion (`Tab` again cycles candidates; double-`Tab` on empty prompt requests suggestions on demand) |
@@ -400,7 +400,7 @@ Install optional third-party or ecosystem Pi extensions directly into `<TEA_HOME
 | `TEA_WORKFLOW_BIN` | Override bundled `tea-workflow` binary path |
 | `TEA_LENS_BIN` | Override bundled `tea-lens` binary path |
 | `TEA_LENS_HOME` | Override `tea-lens` daemon state directory (default `~/.tea` leaves it unset to share one warm daemon; custom `TEA_HOME` scopes it to `<TEA_HOME>/lens-state`) |
-| `TEA_HTML_VIEW_CHROME_BIN` | Override Chromium/Chrome executable path used by `/html` and `html_view` |
+| `TEA_HTML_BIN` | Override `tea-html` native WebView executable path used by `/html` and `html_view` |
 | `TEA_FM_PLAYER` | Override `/fm` audio backend (`avfoundation`, `powershell`, `mpv`, `ffplay`, `cvlc`, `gst-play`, `mpg123`; fails closed if unavailable) |
 | `TEA_FM_PLAYER_BIN` | Override `/fm` audio player executable path |
 | `TEA_VOICE_RECORDER` | Override `/voice` audio recorder backend (`sox`, `ffmpeg`, `pw-record`, `arecord`; fails closed if unavailable) |

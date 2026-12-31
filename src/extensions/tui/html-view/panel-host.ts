@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { allocateImageId, getCellDimensions, type TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { matchesKey, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import type { ProtectedPathRule } from "../../../core/config-schema.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import {
@@ -7,25 +7,13 @@ import {
   type TuiMouseEventLike,
   findMouseHit,
   isLeftClick,
-  resolvePositiveTerminalRows,
 } from "../../../core/tui/action-hint.js";
+import type { TeaHtmlNativeDaemon } from "../../../core/tui/html-view/native-daemon.js";
 import {
-  createHtmlBrowserSession,
-  type HtmlBrowserSession,
-  type HtmlFrameSnapshot,
-} from "../../../core/tui/html-view/browser-session.js";
-import {
-  type HtmlPagePixelSize,
-  mapMouseEventToCdp,
-  mapTerminalKeyToCdpEvents,
-  resolveReservedPanelAction,
-} from "../../../core/tui/html-view/input-mapper.js";
-import {
-  type HtmlPanelRenderDeps,
-  type HtmlViewportLayout,
-  computeHtmlViewportLayout,
-  renderHtmlViewPanel,
-} from "../../../core/tui/html-view/panel-render.js";
+  createHtmlNativeSession,
+  type HtmlNativeSession,
+} from "../../../core/tui/html-view/native-session.js";
+import { renderHtmlViewPanel } from "../../../core/tui/html-view/panel-render.js";
 import type { HtmlViewPanelOutcome, NormalizedHtmlViewRequest } from "../../../core/tui/html-view/schema.js";
 import type { FooterThemeAdapter } from "../../../core/tui/tui-primitives.js";
 import {
@@ -37,16 +25,6 @@ import {
 
 export type { HtmlPanelCloseFn, HtmlViewHostDeps };
 
-const RESIZE_DEBOUNCE_MS = 60;
-
-function viewportNeedsResize(a: HtmlPagePixelSize, b: HtmlPagePixelSize): boolean {
-  return (
-    Math.abs(a.widthPx - b.widthPx) >= 8 ||
-    Math.abs(a.heightPx - b.heightPx) >= 8 ||
-    (a.deviceScaleFactor ?? 1) !== (b.deviceScaleFactor ?? 1)
-  );
-}
-
 export interface HtmlViewPanelTui {
   requestRender(): void;
   readonly terminal?: {
@@ -57,12 +35,9 @@ export interface HtmlViewPanelTui {
 
 interface CachedPanelRender {
   readonly width: number;
-  readonly terminalRows: number | undefined;
-  readonly tallMode: boolean;
-  readonly frame: HtmlFrameSnapshot | null;
+  readonly opened: boolean;
   readonly statusMessage: string | undefined;
   readonly lines: string[];
-  readonly layout: HtmlViewportLayout;
   readonly footerHits: readonly MouseHitBox<string>[];
 }
 
@@ -74,29 +49,21 @@ export class TeaHtmlViewPanel {
   private readonly tui: HtmlViewPanelTui;
   private readonly theme: FooterThemeAdapter;
   private readonly onDone: (outcome: HtmlViewPanelOutcome) => void;
-  private readonly renderDeps: HtmlPanelRenderDeps;
-  private readonly imageId = allocateImageId();
   private readonly launchAbort = new AbortController();
 
-  private tallMode = false;
-  private frame: HtmlFrameSnapshot | null = null;
-  private statusMessage: string | undefined = "Starting local Chromium session…";
-  private lastLayout: HtmlViewportLayout;
-  private lastRequestedPageSize: HtmlPagePixelSize;
+  private opened = false;
+  private statusMessage: string | undefined;
   private lastFooterHits: readonly MouseHitBox<string>[] = [];
   private cachedRender: CachedPanelRender | null = null;
-  private pointerCaptured = false;
-  private session: HtmlBrowserSession | null = null;
-  private resizeTimer: ReturnType<typeof setTimeout> | null = null;
+  private session: HtmlNativeSession | null = null;
   private closed = false;
   private readonly onProcessExit: () => void;
 
   constructor(
     request: NormalizedHtmlViewRequest,
-    executablePath: string,
+    daemon: TeaHtmlNativeDaemon,
     cwd: string,
     protectedPaths: readonly ProtectedPathRule[],
-    env: NodeJS.ProcessEnv,
     tui: HtmlViewPanelTui,
     theme: FooterThemeAdapter,
     onDone: (outcome: HtmlViewPanelOutcome) => void,
@@ -106,46 +73,33 @@ export class TeaHtmlViewPanel {
     this.tui = tui;
     this.theme = theme;
     this.onDone = onDone;
-    this.renderDeps = deps.renderDeps ?? {};
-
-    const initialCols = tui.terminal?.columns ?? 100;
-    const initialRows = resolvePositiveTerminalRows(tui.terminal?.rows);
-    const cellDims = deps.getCellDimensions?.() ?? getCellDimensions();
-    this.lastLayout = computeHtmlViewportLayout(initialCols, initialRows, this.tallMode, cellDims);
-    this.lastRequestedPageSize = this.lastLayout.targetPageSize;
 
     this.onProcessExit = () => {
       this.launchAbort.abort();
       this.session?.disposeSync();
     };
     process.once("exit", this.onProcessExit);
-    this.startBrowserSession(executablePath, cwd, protectedPaths, env, deps);
+    this.startNativeSession(daemon, cwd, protectedPaths, deps);
   }
 
-  private startBrowserSession(
-    executablePath: string,
+  private startNativeSession(
+    daemon: TeaHtmlNativeDaemon,
     cwd: string,
     protectedPaths: readonly ProtectedPathRule[],
-    env: NodeJS.ProcessEnv,
     deps: HtmlViewHostDeps,
   ): void {
-    const createSessionFn = deps.createSession ?? createHtmlBrowserSession;
+    const createSessionFn = deps.createSession ?? createHtmlNativeSession;
     void createSessionFn({
-      executablePath,
+      daemon,
       source: this.request.source,
+      title: this.request.title,
       cwd,
       protectedPaths,
-      initialViewport: this.lastLayout.targetPageSize,
-      imageFormat: "png",
-      env,
       signal: this.launchAbort.signal,
       callbacks: {
-        onFrame: (nextFrame) => {
+        onOpened: () => {
           if (this.closed) return;
-          this.frame = nextFrame;
-          if (this.statusMessage === "Starting local Chromium session…") {
-            this.statusMessage = undefined;
-          }
+          this.opened = true;
           this.cachedRender = null;
           this.tui.requestRender();
         },
@@ -173,9 +127,6 @@ export class TeaHtmlViewPanel {
           return;
         }
         this.session = session;
-        if (viewportNeedsResize(this.lastRequestedPageSize, session.pageSize)) {
-          void session.resize(this.lastRequestedPageSize).catch(() => {});
-        }
       },
       (err) => {
         process.removeListener("exit", this.onProcessExit);
@@ -188,98 +139,43 @@ export class TeaHtmlViewPanel {
 
   handleInput(data: string): void {
     if (this.closed) return;
-    const reserved = resolveReservedPanelAction(data);
-    if (reserved === "cancel") {
+    if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
       this.closeWith({ kind: "cancelled" });
       return;
     }
-    if (reserved === "toggle_height") {
-      this.toggleHeight();
-      return;
-    }
-    if (reserved === "reload") {
+    if (matchesKey(data, "ctrl+r")) {
       this.triggerReload();
-      return;
-    }
-    const commands = mapTerminalKeyToCdpEvents(data);
-    if (commands.length > 0 && this.session) {
-      this.clearTransientWarningStatus();
-      void this.session.dispatch(commands).catch(() => {});
     }
   }
 
   handleMouse(event: TuiMouseEventLike): TuiMouseEventResult | undefined {
     if (this.closed) return undefined;
     const footerHit = findMouseHit(this.lastFooterHits, event.x, event.y);
-    if (footerHit !== undefined) {
-      if (event.type === "press" && event.button === "left") {
-        return { handled: true, render: false };
+    if (footerHit === undefined) return undefined;
+    if (event.type === "press" && event.button === "left") {
+      return { handled: true, render: false };
+    }
+    if (isLeftClick(event)) {
+      if (footerHit === "Esc") {
+        this.closeWith({ kind: "cancelled" });
+        return { handled: true };
       }
-      if (isLeftClick(event)) {
-        return this.activateFooterHit(footerHit);
+      if (footerHit === "Ctrl+R" || footerHit === "C-r") {
+        this.triggerReload();
+        return { handled: true };
       }
     }
-
-    const clamp = this.pointerCaptured && (event.type === "drag" || event.type === "release");
-    const mapped = mapMouseEventToCdp(
-      event as TuiMouseEventLike & { shift?: boolean; alt?: boolean; ctrl?: boolean },
-      this.lastLayout.rect,
-      this.lastLayout.targetPageSize,
-      { clampToViewport: clamp },
-    );
-    if (event.type === "release") this.pointerCaptured = false;
-    if (mapped === undefined) return undefined;
-    if (mapped === null) return { handled: true, render: false };
-
-    if (event.type === "press") {
-      this.pointerCaptured = true;
-      this.clearTransientWarningStatus();
-    }
-    this.forwardViewportMouse(event.type, mapped);
-    return {
-      handled: true,
-      render: false,
-      ...(event.type === "press" ? { focus: true, capture: true } : {}),
-    };
-  }
-
-  private forwardViewportMouse(type: string | undefined, mapped: { readonly method: string; readonly params: Record<string, unknown> }): void {
-    const session = this.session;
-    if (!session) return;
-    if (type === "drag" && session.enqueueDrag) {
-      session.enqueueDrag(mapped);
-      return;
-    }
-    if (type === "move" && session.enqueueMouseMove) {
-      session.enqueueMouseMove(mapped);
-      return;
-    }
-    if (type === "wheel" && session.enqueueWheel) {
-      session.enqueueWheel(mapped);
-      return;
-    }
-    void session.dispatch([mapped]).catch(() => {});
+    return undefined;
   }
 
   render(width: number): string[] {
-    const terminalRows = resolvePositiveTerminalRows(this.tui.terminal?.rows);
-    const cellDims = this.renderDeps.cellDimensions ?? getCellDimensions();
-    const desired = computeHtmlViewportLayout(width, terminalRows, this.tallMode, cellDims);
-    if (!this.closed && viewportNeedsResize(desired.targetPageSize, this.lastRequestedPageSize)) {
-      this.lastRequestedPageSize = desired.targetPageSize;
-      this.scheduleResize(desired.targetPageSize);
-    }
-
     const cached = this.cachedRender;
     if (
       cached &&
       cached.width === width &&
-      cached.terminalRows === terminalRows &&
-      cached.tallMode === this.tallMode &&
-      cached.frame === this.frame &&
+      cached.opened === this.opened &&
       cached.statusMessage === this.statusMessage
     ) {
-      this.lastLayout = cached.layout;
       this.lastFooterHits = cached.footerHits;
       return cached.lines;
     }
@@ -287,26 +183,18 @@ export class TeaHtmlViewPanel {
     const rendered = renderHtmlViewPanel(
       {
         title: this.request.title,
-        tallMode: this.tallMode,
-        frame: this.frame,
+        opened: this.opened,
         ...(this.statusMessage ? { statusMessage: this.statusMessage } : {}),
-        imageId: this.imageId,
-        ...(terminalRows !== undefined ? { terminalRows } : {}),
       },
       width,
       this.theme,
-      this.renderDeps,
     );
-    this.lastLayout = rendered.layout;
     this.lastFooterHits = rendered.footerHits;
     this.cachedRender = {
       width,
-      terminalRows,
-      tallMode: this.tallMode,
-      frame: this.frame,
+      opened: this.opened,
       statusMessage: this.statusMessage,
       lines: rendered.lines,
-      layout: rendered.layout,
       footerHits: rendered.footerHits,
     };
     return rendered.lines;
@@ -318,46 +206,6 @@ export class TeaHtmlViewPanel {
 
   forceClose(outcome: HtmlViewPanelOutcome, options?: { readonly sync?: boolean }): void {
     this.closeWith(outcome, options?.sync === true);
-  }
-
-  private activateFooterHit(hitKey: string): TuiMouseEventResult {
-    if (hitKey === "Esc") {
-      this.closeWith({ kind: "cancelled" });
-      return { handled: true };
-    }
-    if (hitKey === "Shift+Tab" || hitKey === "S-Tab") {
-      this.toggleHeight();
-      return { handled: true, render: true };
-    }
-    if (hitKey === "Ctrl+R" || hitKey === "C-r") {
-      this.triggerReload();
-      return { handled: true };
-    }
-    return { handled: true, render: false };
-  }
-
-  private toggleHeight(): void {
-    this.tallMode = !this.tallMode;
-    this.cachedRender = null;
-    const cols = this.tui.terminal?.columns ?? this.lastLayout.rect.cols + 4;
-    const rows = resolvePositiveTerminalRows(this.tui.terminal?.rows);
-    const cellDims = this.renderDeps.cellDimensions ?? getCellDimensions();
-    const next = computeHtmlViewportLayout(cols, rows, this.tallMode, cellDims);
-    this.lastRequestedPageSize = next.targetPageSize;
-    this.scheduleResize(next.targetPageSize);
-    this.tui.requestRender();
-  }
-
-  private clearTransientWarningStatus(): void {
-    if (
-      this.statusMessage &&
-      this.statusMessage !== "Starting local Chromium session…" &&
-      this.statusMessage !== "Reloading…"
-    ) {
-      this.statusMessage = undefined;
-      this.cachedRender = null;
-      this.tui.requestRender();
-    }
   }
 
   private triggerReload(): void {
@@ -383,16 +231,6 @@ export class TeaHtmlViewPanel {
     );
   }
 
-  private scheduleResize(size: HtmlPagePixelSize): void {
-    if (this.closed) return;
-    if (this.resizeTimer) clearTimeout(this.resizeTimer);
-    this.resizeTimer = setTimeout(() => {
-      this.resizeTimer = null;
-      if (this.closed || !this.session) return;
-      void this.session.resize(size).catch(() => {});
-    }, RESIZE_DEBOUNCE_MS);
-  }
-
   private closeActiveSession(sync: boolean): void {
     const active = this.session;
     this.session = null;
@@ -413,12 +251,7 @@ export class TeaHtmlViewPanel {
       return;
     }
     this.closed = true;
-    this.pointerCaptured = false;
     this.launchAbort.abort();
-    if (this.resizeTimer) {
-      clearTimeout(this.resizeTimer);
-      this.resizeTimer = null;
-    }
     if (this.session) {
       this.closeActiveSession(sync);
     } else {
@@ -434,6 +267,7 @@ export async function openHtmlViewInlinePanel(
   ctx: ExtensionContext,
   signal: AbortSignal | undefined,
   env: NodeJS.ProcessEnv,
+  getDaemon: (executablePath: string, env: NodeJS.ProcessEnv) => TeaHtmlNativeDaemon,
   onPanelOpen: (close: HtmlPanelCloseFn) => void,
   onPanelClose: () => void,
   deps: HtmlViewHostDeps = {},
@@ -443,6 +277,7 @@ export async function openHtmlViewInlinePanel(
   const preflight = preflightHtmlViewOpen(request, ctx, signal, env, deps);
   if (!preflight.ok) return preflight.outcome;
 
+  const daemon = getDaemon(preflight.executablePath, env);
   const activeCloseRef: { fn: HtmlPanelCloseFn | null } = { fn: null };
   let opened = false;
   const onAbort = () => {
@@ -459,10 +294,9 @@ export async function openHtmlViewInlinePanel(
         }
         const panel = new TeaHtmlViewPanel(
           request,
-          preflight.executablePath,
+          daemon,
           ctx.cwd,
           preflight.protectedPaths,
-          env,
           tui as HtmlViewPanelTui,
           theme as FooterThemeAdapter,
           (res) => {

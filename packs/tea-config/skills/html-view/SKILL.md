@@ -1,22 +1,22 @@
 ---
 name: html-view
-description: Build and launch crisp, compact interactive in-terminal HTML/CSS/JS UIs via the `html_view` tool (and `/html <file>`) when visual comparison, batch triage, interactive diagrams, charts, or multi-field structured input beats plain text or `ask_user`. Use when comparing visual/UI options, triaging many findings, exploring data/charts/DAGs interactively, or collecting structured multi-field decisions.
+description: Build and launch crisp, compact interactive HTML/CSS/JS UIs in a fast native OS WebView window via the `html_view` tool (and `/html <file>`) when visual comparison, batch triage, interactive diagrams, charts, or multi-field structured input beats plain text or `ask_user`. Use when comparing visual/UI options, triaging many findings, exploring data/charts/DAGs interactively, or collecting structured multi-field decisions.
 ---
 
-# Terminal Interactive HTML (`html_view`)
+# Interactive HTML (`html_view`)
 
-Use `html_view` when **2D visuals + client-side interactivity + structured return data** save turns over plain text or `ask_user`. Every page renders live inside the terminal via headless Chromium + Kitty/iTerm2 graphics and returns structured JSON via `window.tea.submit(data)`.
+Use `html_view` when **2D visuals + client-side interactivity + structured return data** save turns over plain text or `ask_user`. Every page renders natively at 60/120 Hz inside a lightweight OS WebView window (`tea-html`) and returns structured JSON via `window.tea.submit(data)`.
 
 ## When to Use vs. Skip
 
 | Need | Best Surface | Why |
 |---|---|---|
-| 1–4 short single/multi-choice questions | `ask_user` | Zero cold start, native keyboard focus |
-| Long prose, code diffs, logs to copy | Terminal Markdown / `/code` | Rendered graphics cannot be text-selected |
-| Side-by-side visual/UI previews, batch triage tables, clickable DAG/architecture graphs, live parameter/chart explorers, multi-field forms | `html_view` | High visual density + immediate structured JSON return |
+| 1–4 short single/multi-choice questions | `ask_user` | Zero window focus switch, native terminal keyboard focus |
+| Long prose, code diffs, logs | Terminal Markdown / `/code` | Keeps transcript scannable inline |
+| Side-by-side visual/UI previews, batch triage tables, clickable DAG/architecture graphs, live parameter/chart explorers, multi-field forms | `html_view` | Native GPU rendering, real text selection/IME + immediate structured JSON return |
 | Long-lived web apps or DevTools debugging | External browser | `html_view` is ephemeral and single-turn |
 
-If `html_view` fails with `details.status` of `graphics_unsupported`, `browser_unavailable`, or `ui_unavailable` (or an error indicating missing terminal graphics, Chromium, or interactive TUI mode), do **not** retry it—fall back immediately to `ask_user` or concise plain text (and share the saved `.html` path if you wrote one).
+If `html_view` fails with `details.status` of `helper_unavailable`, `gui_unavailable`, or `ui_unavailable` (missing `tea-html`, headless/SSH session without desktop GUI, or non-interactive mode), do **not** retry it—fall back immediately to `ask_user` or concise plain text (and share the saved `.html` path if you wrote one).
 
 ## Runtime Contract
 
@@ -29,14 +29,14 @@ If `html_view` fails with `details.status` of `graphics_unsupported`, `browser_u
      - `window.tea.cancel(reason?)` cancels and closes the panel.
    - Always keep an explicit primary action button (plus Cancel) pinned in a sticky bottom bar calling `window.tea.submit(...)` / `window.tea.cancel(...)`. Return minimal, clean JSON (IDs, choices, edited values)—never dump raw HTML back.
    - Ordinary `<form>` controls work normally for client-side state; they only submit to the Agent when JS calls `window.tea.submit(...)`.
-3. **Terminal viewport & hit targets (~640–1050 × 280–520px, including split panes)**:
+3. **Viewport & layout (~960 × 640px default, resizable)**:
    - Use an app-shell layout (`html, body { margin: 0; height: 100vh; overflow: hidden; display: flex; flex-direction: column; }`) with a compact top bar, scrollable main region (`flex: 1; min-height: 0; overflow: auto;`), and a sticky footer so actions never scroll out of sight.
-   - Design fluidly so layouts never clip or wrap awkwardly in narrow/short split panes: use `min-width: 0` on flex/grid children, `minmax(0, 1fr)` columns, `white-space: nowrap; flex-shrink: 0;` on badges/numeric cells/action buttons, and `overflow: auto` on side panes rather than clipping with `overflow: hidden`.
-   - Size interactive targets generously (**button/row/checkbox height `>= 28px`**, obvious hover and selected states) because terminal mouse clicks snap to character cells (~9×18px).
+   - Design fluidly so layouts adapt smoothly when resized: use `min-width: 0` on flex/grid children, `minmax(0, 1fr)` columns, `white-space: nowrap; flex-shrink: 0;` on badges/numeric cells/action buttons, and `overflow: auto` on side panes rather than clipping with `overflow: hidden`.
+   - Keep interactive targets comfortable (**button/row/checkbox height `>= 28px`**, clear hover and selected states).
 4. **Stay fast & avoid blocked browser features**:
    - Inline CSS, SVG, and vanilla JS paint in milliseconds offline. Do **not** import external font CDNs (e.g. Google Fonts); use local system sans/mono font stacks. Only load external JS libraries (Chart.js, Mermaid, D3) when clean inline SVG/Canvas cannot express the visualization.
-   - **Never** use `alert()`, `confirm()`, or `prompt()` (auto-dismissed in headless mode).
-   - **Never** bind `Esc`, `Ctrl+C`, `Shift+Tab`, or `Ctrl+R` for in-page actions (intercepted by the terminal host to close, resize, or reload).
+   - **Never** use `alert()`, `confirm()`, or `prompt()`.
+   - **Never** bind `Esc` or `Cmd/Ctrl+R` for conflicting in-page actions (reserved by the host to close or reload; `Cmd/Ctrl+C` copies selected text natively).
    - **Never** rely on `window.open()`, file downloads, `<input type="file">`, or top-level `<a href="https://...">` navigation (blocked by host confinement).
 
 ## Choose a Visual Mode First
@@ -68,7 +68,7 @@ Do **not** force every task into a generic dark-modal-with-three-cards template.
   - **No** emoji as UI icons and **no** ASCII box-art inside HTML—draw crisp inline SVG icons/diagrams with consistent `1.5px` stroke instead.
   - **No** `border-left` colored accent strips on cards/rows, **no** decorative status dots before every item, **no** filler KPI summary cards, and **no** nested card-inside-card soup. When showing `>= 3` homogeneous items, prefer a table, list, or master-detail rail over equal-sized cards.
   - **No** fake placeholder names/metrics (`Acme`, `John Doe`, `99.99%`) or hollow filler copy (`Seamless`, `Overview`, `Next-Gen`, em-dash flourish).
-  - **No** entrance, fade-in, or pulse animations—terminal graphics encode frame bitmaps, so motion should be limited to instant hover/selected state changes.
+  - **No** distracting entrance, fade-in, or pulse animations—keep interactions snappy and limited to subtle hover/selected state feedback.
 - **Controls & microcopy**:
   - Use segmented toggles, tabs, or radio pills for mutually exclusive modes/filters—not a row of identical bordered buttons.
   - Label the primary button with a concrete verb and live state (e.g. `Apply 4 fixes`, `Choose Variant B`, `Save 3 rules`) rather than a generic `Submit`, and handle zero-selection or empty states cleanly.
@@ -111,7 +111,7 @@ Treat this purely as the viewport + bridge wiring; customize tokens and layout t
   }
   .actions { display: flex; gap: 8px; }
   button {
-    min-height: 30px; /* >= 28px hit target for character-cell mouse clicks */
+    min-height: 30px; /* >= 28px comfortable hit target */
     padding: 0 12px; border-radius: 5px; border: 1px solid var(--border);
     background: var(--surface-2); color: var(--text); cursor: pointer; font: 500 13px/1 var(--sans);
   }
@@ -146,4 +146,4 @@ Before calling `html_view`, verify:
 1. Core content and the decision are visible within the first ~450px without scrolling past chrome.
 2. Zero AI slop: no emoji icons, no neon/AI purple, no `border-left` accent strips, no nested card soup, no fake data.
 3. Click targets `>= 28px`, high contrast, `tabular-nums` on numbers, sticky footer with a live action label + Cancel.
-4. No blocked APIs (`alert`, `window.open`, hijacked `Esc`/`Ctrl+C`) and minimal clean JSON passed to `window.tea.submit()`.
+4. No blocked APIs (`alert`, `window.open`, hijacked `Esc`/`Cmd/Ctrl+R`) and minimal clean JSON passed to `window.tea.submit()`.
