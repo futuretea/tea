@@ -549,4 +549,48 @@ describe("TeaHtmlNativeDaemon and createHtmlNativeSession", () => {
     expect(spawned[0]!.kills).toContain("SIGKILL");
     await daemon.dispose();
   });
+
+  it("ignores asynchronous stdin EPIPE errors without crashing the parent process", async () => {
+    const spawned: FakeChildHandle[] = [];
+    const spawnProcess = vi.fn(() => {
+      const handle = createFakeDaemonProcess();
+      spawned.push(handle);
+      queueMicrotask(() => handle.emitStdout({ type: "ready", version: "0.1.0", pid: 4242 }));
+      return handle.proc;
+    }) as unknown as typeof spawn;
+
+    const daemon = new TeaHtmlNativeDaemon({
+      executablePath: "/fake/tea-html",
+      deps: { spawnProcess },
+    });
+
+    const fatalErrors: string[] = [];
+    await daemon.openWindow(
+      {
+        id: "w-epipe",
+        url: "http://127.0.0.1:41000/e/index.html",
+        prefix: "http://127.0.0.1:41000/e/",
+        nonce: "n-epipe",
+        title: "EPIPE",
+      },
+      {
+        onSubmit: vi.fn(),
+        onCancel: vi.fn(),
+        onClosed: vi.fn(),
+        onFatalError: (msg) => fatalErrors.push(msg),
+      },
+    );
+
+    const handle = spawned[0]!;
+    const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    expect(() => handle.stdin.emit("error", epipe)).not.toThrow();
+    daemon.closeWindow("w-epipe");
+    expect(() => handle.stdin.emit("error", epipe)).not.toThrow();
+
+    const disposeP = daemon.dispose();
+    expect(() => handle.stdin.emit("error", epipe)).not.toThrow();
+    handle.emitExit(1, null);
+    await disposeP;
+    expect(fatalErrors).toEqual([]);
+  });
 });

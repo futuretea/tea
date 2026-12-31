@@ -194,6 +194,8 @@ export class TeaHtmlNativeDaemon {
       env: scrubSubprocessEnv(this.env),
       stdio: ["pipe", "pipe", "pipe"],
     });
+    // Ignore async EPIPE errors when the helper exits before stdin writes flush.
+    proc.stdin?.on("error", () => {});
     this.child = proc;
 
     this.readyPromise = new Promise<void>((resolveReady, rejectReady) => {
