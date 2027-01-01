@@ -153,7 +153,7 @@ export function formatSubagentArtifactLine(
   checkAvailable: (filePath: string) => boolean = isSubagentArtifactAvailable,
 ): string {
   if (checkAvailable(ref.path)) {
-    return `[${ref.kind}] ${sanitizeTerminalInlineText(ref.path)}`;
+    return `[${ref.kind}] ${sanitizeTerminalInlineText(ref.path, { collapseWhitespace: false })}`;
   }
   const safeLabel = ref.label ? sanitizeTerminalInlineText(ref.label) : "output file";
   return `[${ref.kind}] (${safeLabel} expired — temporary file cleaned up; summary retained)`;

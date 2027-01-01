@@ -141,7 +141,6 @@ function collectModelReadbackMismatches(
   const after = captureSessionModelSnapshot(pi, ctx);
   if (!isSameModelIdentity(after.model, expected.model)) {
     unrecovered.push(`model (expected ${formatModelObjectRef(expected.model)}, actual ${formatModelObjectRef(after.model)})`);
-    return;
   }
   if (!isThinkingLevelMatching(expected, after)) {
     unrecovered.push(`thinkingLevel (expected ${expected.thinkingLevel ?? "(none)"}, actual ${after.thinkingLevel ?? "(none)"})`);

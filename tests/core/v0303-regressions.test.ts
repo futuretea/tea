@@ -11,6 +11,7 @@ import {
   SubagentRunHistoryStore,
   extractSubagentArtifactRefs,
   formatDuplicateDispatchMessage,
+  formatSubagentArtifactLine,
   rewriteExpiredSpillPathsInText,
 } from "../../src/core/subagent/run-history.js";
 import type { FooterThemeAdapter } from "../../src/core/tui/tui-primitives.js";
@@ -422,6 +423,80 @@ describe("P1: Team switch state-based rollback & readback on post-side-effect th
     }
     expect(hReadback.events.some((e) => e.name === TEAM_SESSION_CHANGED_EVENT)).toBe(false);
   });
+
+  it("reports both model and thinkingLevel expected/actual mismatches when double-fault rollback leaves both unrecovered", async () => {
+    const { repo, sessionDir, env } = setupTeamEnv();
+
+    // Double fault: forward switch mutates model (OPUS -> GPT5) and thinkingLevel (medium -> high),
+    // then team entry persistence throws AND rollback fails to restore either model or thinkingLevel.
+    let setModelCalls = 0;
+    const hBoth = createRealSessionManagerHarness({
+      cwd: repo,
+      sessionDir,
+      models: [OPUS, GPT5],
+      initialModel: OPUS,
+      initialEffort: "medium",
+      customSetModel: async (m, st) => {
+        setModelCalls += 1;
+        if (setModelCalls === 1) {
+          st.model = m as MockModel;
+          return true;
+        }
+        // Rollback setModel fails, leaving both model (GPT5) and thinkingLevel (high) unrecovered.
+        throw new Error("EROFS: rollback setModel failed");
+      },
+      onEntryAppended: (entry) => {
+        if (entry.customType === TEAM_SESSION_ENTRY_TYPE) {
+          throw new Error("entry_appended subscriber crash after model+effort switch");
+        }
+      },
+    });
+    hBoth.sm.appendCustomEntry(TEAM_SESSION_ENTRY_TYPE, { teamId: "alpha" });
+
+    const resBoth = await switchSessionToTeamProfile({ pi: hBoth.pi, ctx: hBoth.ctx, env, teamId: "beta" });
+    expect(resBoth.ok).toBe(false);
+    if (!resBoth.ok) {
+      expect(resBoth.error).toMatch(/rollback incomplete/i);
+      expect(resBoth.error).toContain("model (expected anthropic/claude-opus-4-5, actual openai/gpt-5.4)");
+      expect(resBoth.error).toContain("thinkingLevel (expected medium, actual high)");
+      expect(resBoth.error).not.toMatch(/reverted to previous team/i);
+    }
+    expect(hBoth.events.some((e) => e.name === TEAM_SESSION_CHANGED_EVENT)).toBe(false);
+
+    // Control case: when only model fails to roll back while thinkingLevel matches expected,
+    // only model mismatch is reported (no spurious thinkingLevel mismatch).
+    let setModelCallsOnlyModel = 0;
+    const hModelOnly = createRealSessionManagerHarness({
+      cwd: repo,
+      sessionDir: makeTempDir("tea-v0303-p1-sess4-"),
+      models: [OPUS, GPT5],
+      initialModel: OPUS,
+      initialEffort: "high",
+      customSetModel: async (m, st) => {
+        setModelCallsOnlyModel += 1;
+        if (setModelCallsOnlyModel === 1) {
+          st.model = m as MockModel;
+          return true;
+        }
+        throw new Error("EROFS: rollback setModel failed");
+      },
+      onEntryAppended: (entry) => {
+        if (entry.customType === TEAM_SESSION_ENTRY_TYPE) {
+          throw new Error("entry_appended subscriber crash");
+        }
+      },
+    });
+    hModelOnly.sm.appendCustomEntry(TEAM_SESSION_ENTRY_TYPE, { teamId: "alpha" });
+
+    const resModelOnly = await switchSessionToTeamProfile({ pi: hModelOnly.pi, ctx: hModelOnly.ctx, env, teamId: "beta" });
+    expect(resModelOnly.ok).toBe(false);
+    if (!resModelOnly.ok) {
+      expect(resModelOnly.error).toMatch(/rollback incomplete/i);
+      expect(resModelOnly.error).toContain("model (expected anthropic/claude-opus-4-5, actual openai/gpt-5.4)");
+      expect(resModelOnly.error).not.toContain("thinkingLevel (expected");
+    }
+    expect(hModelOnly.events.some((e) => e.name === TEAM_SESSION_CHANGED_EVENT)).toBe(false);
+  });
 });
 
 describe("P2: Subagent spill path recognition (consecutive spaces, parentheses, known artifacts) and TUI detail cache refresh", () => {
@@ -617,5 +692,80 @@ describe("P2: Subagent spill path recognition (consecutive spaces, parentheses, 
     expect(detailAfterReenter).toContain("[expired temporary output file]");
     expect(detailAfterReenter).toContain("spilled output expired");
     expect(detailAfterReenter).toContain("摘要正文保留。");
+  });
+
+  it("preserves consecutive spaces verbatim in CLI and TUI [spill] artifact lines so rendered paths remain accessible while still stripping control characters", () => {
+    const teaHome = makeTempDir("tea-v0303-p2-verbatim-home-");
+    const tmpBase = makeTempDir("tea-v0303-p2-verbatim-");
+    const spillDir = join(tmpBase, "temp  files", "tea-subagent-verbatim1");
+    mkdirSync(spillDir, { recursive: true });
+    const spillPath = join(spillDir, "output.log");
+    writeFileSync(spillPath, "verbatim path content", "utf8");
+
+    // 1. Direct formatter preserves consecutive spaces verbatim and still strips ANSI/control chars
+    expect(formatSubagentArtifactLine({ kind: "spill", path: spillPath, label: "spilled output" })).toBe(
+      `[spill] ${spillPath}`,
+    );
+    expect(
+      formatSubagentArtifactLine(
+        { kind: "spill", path: "/tmp/temp  \x1b[31mfiles\u0007/output.log", label: "spilled output" },
+        () => true,
+      ),
+    ).toBe("[spill] /tmp/temp  files/output.log");
+
+    // 2. CLI & TUI (both live and after persisted reload) render verbatim accessible path on [spill] line
+    const persistence = new SubagentPersistenceStore(teaHome);
+    const store = new SubagentRunHistoryStore({ persistence });
+    const entry = store.record(
+      {
+        role: "research",
+        capability: "readonly",
+        cwd: tmpBase,
+        prompt: "verify verbatim spill line",
+        status: "completed",
+        summary: "Summary without embedded path.",
+        turnsUsed: 1,
+        durationMs: 18,
+        toolCalls: 1,
+        usage: { input: 5, output: 10, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        steps: [],
+        mutated: false,
+        completedAt: Date.now(),
+        messages: [],
+      },
+      { artifacts: [{ kind: "spill", path: spillPath, label: "spilled output" }] },
+    );
+
+    const reloaded = new SubagentRunHistoryStore({ persistence: new SubagentPersistenceStore(teaHome) });
+    const reloadedEntry = reloaded.getWithPersisted(entry.id)!;
+
+    // CLI detail [spill] line
+    const cliDetail = formatHistoryEntryDetail(reloadedEntry);
+    const cliSpillLine = cliDetail.split("\n").find((line) => line.includes("[spill] "));
+    expect(cliSpillLine).toBeDefined();
+    const cliRenderedPath = cliSpillLine!.split("[spill] ")[1]!;
+    expect(cliRenderedPath).toBe(spillPath);
+    expect(cliRenderedPath).toContain("temp  files");
+    expect(existsSync(cliRenderedPath)).toBe(true);
+
+    // TUI detail [spill] line (wide enough to stay single-line across macOS/Linux TMPDIR lengths)
+    const dashState = new SubagentDashboardState({
+      running: [],
+      history: reloaded.listWithPersisted(tmpBase),
+      agents: [],
+      settings: { defaultModelLabel: "m", defaultEffortLabel: "e", defaultTimeoutSec: 60, sessionOverrideCount: 0 },
+    });
+    expect(dashState.openRunDetailAt(0)).toBe(true);
+    const renderWidth = Math.max(240, spillPath.length + 32);
+    const tuiLines = renderSubagentDashboard(dashState, renderWidth, PLAIN_THEME, () => Date.now(), {
+      terminalRows: 60,
+    }).map(stripAnsi);
+    const tuiSpillLine = tuiLines.find((line) => line.includes("[spill] "));
+    expect(tuiSpillLine).toBeDefined();
+    const tuiRenderedPath = tuiSpillLine!.split("[spill] ")[1]!.trimEnd();
+    expect(tuiRenderedPath).toBe(spillPath);
+    expect(tuiRenderedPath).toBe(cliRenderedPath);
+    expect(tuiRenderedPath).toContain("temp  files");
+    expect(existsSync(tuiRenderedPath)).toBe(true);
   });
 });
