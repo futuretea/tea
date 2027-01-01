@@ -2,6 +2,13 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.29.0] - 2026-12-31
+
+- Add tiered mid-typing inline completion in `TeaPromptEditor` (`promptSuggestion.inline`: `auto` | `local` | `off`, default `auto`, controlled via `/suggestions inline`), combining 0ms local history/path/identifier completion with debounced fast-model AI suffix continuation beneath post-turn suggestions (`Tab`/`Right` to accept, `Esc` to dismiss), and preserve prompt suggestion context across compaction and compacted-session resume.
+- Add `batch_edit` with in-memory multi-file match preflight and pre-write canonical path and content-hash re-verification while preserving guardrails, stale-write checks, `/rewind`, accessed-paths disclosure, and `tea-lens` diagnostics.
+- Harden subagent lifecycle and parallel execution with atomic persisted run recovery under `<TEA_HOME>/subagent-runs/` (read-only cross-process recovery by default, explicit opt-in for mutating recovery), a 128-entry / 2h TTL resumable run store separated from capped UI recents, and grouped parallel prompt-cache warmup with leader failover and 429 AIMD recovery.
+- Improve routing resilience, `tea-lens` diagnostics, cost accounting, and `/shake`: add failure classification and bounded `Retry-After` model cooldowns surfaced in `/route status`, asynchronous delayed `tea-lens` post-edit diagnostic follow-ups with deduplication and stale-result discard, unified main/subagent/auxiliary cost splits across `/route status`, `/context`, and the TUI footer, and single-scan `/shake` execution with pre-write budget verification.
+
 ## [0.28.0] - 2026-12-31
 
 - Support pre-configured multi-team profiles (`team.profiles` and `team.default`, backward compatible with flat `team.*`) with per-session switching via `tea --team <id>`, `TEA_TEAM=<id>`, `/team use <id>`, and the 4-tab `/team` panel (`Team`, `Profiles`, `Routes`, `Advanced`), persisted per session branch across `tea -r`/`tea -c` without mutating global `settings.json`, with a footer `tea-team` badge and full integration across `/plan` handoff/restore, subagents, advisor, prompt/`/btw` suggestions, `/voice` polish, and `tea doctor`.
