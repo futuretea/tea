@@ -133,7 +133,7 @@ export function resolveActiveToolName(
     const direct = normMap.get(norm);
     if (direct && direct.length === 1) return direct[0];
 
-    const aliasTargets = TOOL_NAME_ALIASES[norm];
+    const aliasTargets = Object.hasOwn(TOOL_NAME_ALIASES, norm) ? TOOL_NAME_ALIASES[norm] : undefined;
     if (aliasTargets) {
       const matching = aliasTargets.filter((t) => activeToolNames.has(t));
       if (matching.length === 1) return matching[0];
@@ -236,7 +236,7 @@ function healBashTimeoutUnits(
   let changed = false;
   let convertedFromMsKey = false;
   for (const msKey of ["timeout_ms", "timeoutMs"] as const) {
-    if (!(msKey in next)) continue;
+    if (!Object.hasOwn(next, msKey)) continue;
     const parsed = parsePositiveNumberLike(next[msKey]);
     if (next.timeout === undefined && Number.isFinite(parsed) && parsed > 0) {
       next.timeout = Math.max(1, Math.ceil(parsed / 1000));
@@ -267,9 +267,9 @@ function resolveTargetPropertyKey(
   const norm = normalizeIdentifier(rawKey);
   const direct = normPropMap.get(norm);
   if (direct && direct.length === 1) return direct[0];
-  const aliases = ARG_KEY_ALIASES[norm];
+  const aliases = Object.hasOwn(ARG_KEY_ALIASES, norm) ? ARG_KEY_ALIASES[norm] : undefined;
   if (!aliases) return undefined;
-  const matches = aliases.filter((target) => target in props);
+  const matches = aliases.filter((target) => Object.hasOwn(props, target));
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -292,9 +292,9 @@ function renameAliasedKeys(
 ): boolean {
   let changed = false;
   for (const key of Object.keys(next)) {
-    if (!isSafeKey(key) || key in props) continue;
+    if (!isSafeKey(key) || Object.hasOwn(props, key)) continue;
     const target = resolveTargetPropertyKey(key, props, normPropMap);
-    if (target && isSafeKey(target) && !(target in next)) {
+    if (target && isSafeKey(target) && !Object.hasOwn(next, target)) {
       next[target] = next[key];
       delete next[key];
       changed = true;
@@ -310,7 +310,7 @@ function coercePropertyValues(
 ): boolean {
   let changed = false;
   for (const key of Object.keys(next)) {
-    if (!isSafeKey(key) || !(key in props)) continue;
+    if (!isSafeKey(key) || !Object.hasOwn(props, key)) continue;
     const propSchema = props[key];
     if (!propSchema) continue;
     const val = next[key];

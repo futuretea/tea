@@ -120,13 +120,7 @@ export function isProviderKeepaliveEvent(data: unknown): boolean {
   if (!data || typeof data !== "object") return false;
   const rec = data as Record<string, unknown>;
   const type = typeof rec.type === "string" ? rec.type.toLowerCase() : "";
-  return (
-    type === "ping" ||
-    type === "keepalive" ||
-    type === "keep_alive" ||
-    type === "response.in_progress" ||
-    type === "response.queued"
-  );
+  return type === "ping" || type === "keepalive" || type === "keep_alive";
 }
 
 export interface StreamWatchdogArmOptions {

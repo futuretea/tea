@@ -348,4 +348,43 @@ describe("structured-redact and tool-output-guard structuredContent preservation
     expect((capped.structuredContent as { truncated: boolean; complete: boolean }).truncated).toBe(true);
     expect((capped.structuredContent as { truncated: boolean; complete: boolean }).complete).toBe(false);
   });
+
+  it("ignores Object.prototype keys (constructor, __proto__, toString) during tool name and argument healing without crashing or mutating args", () => {
+    const readSchema = {
+      type: "object",
+      properties: { path: { type: "string" } },
+      required: ["path"],
+    };
+    const activeTools = [{ name: "read", parameters: readSchema }];
+
+    // Tool names normalizing to Object.prototype keys must return undefined without throwing
+    for (const badName of ["constructor", "tools.constructor", "CONSTRUCTOR", "toString", "__proto__"]) {
+      expect(resolveActiveToolName(badName, new Set(["read"]))).toBeUndefined();
+      expect(
+        healAssistantToolCallsMessage(
+          {
+            role: "assistant",
+            stopReason: "toolUse",
+            content: [{ type: "toolCall", id: "p1", name: badName, arguments: { path: "a.ts" } }],
+          },
+          activeTools,
+        ),
+      ).toBeUndefined();
+    }
+
+    // Argument keys normalizing to prototype keys must never crash or mutate unrelated properties
+    expect(
+      healAssistantToolCallsMessage(
+        {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [{ type: "toolCall", id: "p2", name: "read", arguments: { path: "a.ts", CONSTRUCTOR: "x", con_structor: "y" } }],
+        },
+        activeTools,
+      ),
+    ).toBeUndefined();
+
+    const toStringNull = healToolArguments("read", { path: "a.ts", toString: null }, readSchema);
+    expect(toStringNull).toEqual({ changed: false, args: { path: "a.ts", toString: null } });
+  });
 });

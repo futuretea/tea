@@ -1,6 +1,6 @@
 import { VIRTUAL_MODEL_STATE_ENTRY } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -55,18 +55,49 @@ describe("inactivity-watchdog", () => {
     watchdog.dispose();
   });
 
-  it("fires keepalive_dead_socket sooner once keepalives have been observed and then stop", () => {
+  it("fires keepalive_dead_socket sooner once periodic keepalives stop, without treating OpenAI Responses one-shot lifecycle events as keepalives", () => {
     const onTimeout = vi.fn();
     const watchdog = new StreamInactivityWatchdog();
     watchdog.arm({ idleMs: 30_000, keepaliveDeadMs: 5_000, onTimeout });
-    expect(isProviderKeepaliveEvent({ type: "response.in_progress" })).toBe(true);
 
+    // One-shot OpenAI Responses lifecycle events MUST NOT arm keepalive_dead_socket
+    expect(isProviderKeepaliveEvent({ type: "response.in_progress" })).toBe(false);
+    expect(isProviderKeepaliveEvent({ type: "response.queued" })).toBe(false);
+    expect(isProviderKeepaliveEvent({ type: "ping" })).toBe(true);
+    expect(isProviderKeepaliveEvent({ type: "keepalive" })).toBe(true);
+    expect(isProviderKeepaliveEvent({ type: "keep_alive" })).toBe(true);
+    expect(isProviderKeepaliveEvent(": ping")).toBe(true);
+
+    watchdog.onProviderStreamEvent({ type: "response.queued" });
+    watchdog.onProviderStreamEvent({ type: "response.in_progress" });
+    vi.advanceTimersByTime(10_000);
+    expect(onTimeout).not.toHaveBeenCalled();
+
+    // Genuine periodic keepalive arms keepalive_dead_socket and fires after keepaliveDeadMs silence
     watchdog.onProviderStreamEvent({ type: "ping" });
     vi.advanceTimersByTime(4_999);
     expect(onTimeout).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     expect(onTimeout).toHaveBeenCalledTimes(1);
     expect(onTimeout.mock.calls[0]?.[0]?.tier).toBe("keepalive_dead_socket");
+    watchdog.dispose();
+  });
+
+  it("preserves full 480s reasoning idleMs after OpenAI Responses response.in_progress / response.queued", () => {
+    const onTimeout = vi.fn();
+    const watchdog = new StreamInactivityWatchdog();
+    watchdog.arm({ idleMs: 480_000, keepaliveDeadMs: 60_000, onTimeout });
+
+    watchdog.onProviderStreamEvent({ type: "response.created" });
+    watchdog.onProviderStreamEvent({ type: "response.queued" });
+    watchdog.onProviderStreamEvent({ type: "response.in_progress" });
+
+    vi.advanceTimersByTime(479_999);
+    expect(onTimeout).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    expect(onTimeout).toHaveBeenCalledTimes(1);
+    expect(onTimeout.mock.calls[0]?.[0]?.tier).toBe("delta_idle");
     watchdog.dispose();
   });
 
@@ -289,5 +320,183 @@ describe("rtk-bridge", () => {
     expect(await missingBridge.maybeRewrite("git diff")).toBeUndefined();
     expect(await missingBridge.maybeRewrite("git status")).toBeUndefined();
     expect(missingRunner).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("registerStreamResilienceExtension watchdog & message_end lifecycle", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function setupStreamResilienceHarness(teaHome: string) {
+    const handlers = new Map<string, Array<(e: unknown, c: unknown) => unknown>>();
+    const pi = {
+      on: (event: string, fn: (e: unknown, c: unknown) => unknown) => {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+    };
+    registerStreamResilienceExtension(pi as never, { TEA_HOME: teaHome });
+    const emit = (event: string, payload: unknown, ctx: unknown) => {
+      let last: unknown;
+      for (const fn of handlers.get(event) ?? []) last = fn(payload, ctx);
+      return last;
+    };
+    return { emit };
+  }
+
+  it("arms standard vs reasoning idleMs (including virtual route lookup), resets on delta, pauses on tool/UI, and aborts on timeout", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "tea-stream-ext-wd-"));
+    try {
+      const { emit } = setupStreamResilienceHarness(tmp);
+      const notify = vi.fn();
+      const abort = vi.fn();
+      const stdCtx = {
+        cwd: tmp,
+        hasUI: true,
+        model: { provider: "openai", baseUrl: "https://api.openai.com/v1", id: "gpt-4o-mini", reasoning: false },
+        ui: { notify },
+        abort,
+      };
+
+      // 1. Non-reasoning model: turn_start arms 120s idleMs, message_update resets timer, tool & UI prompts pause timer
+      emit("turn_start", {}, stdCtx);
+      vi.advanceTimersByTime(100_000);
+      emit("message_update", { assistantMessageEvent: { type: "text_delta" } }, stdCtx);
+      vi.advanceTimersByTime(100_000);
+      expect(abort).not.toHaveBeenCalled();
+
+      // Pause during long tool execution + UI prompt
+      emit("tool_execution_start", {}, stdCtx);
+      vi.advanceTimersByTime(200_000);
+      expect(abort).not.toHaveBeenCalled();
+      emit("tool_execution_end", {}, stdCtx);
+
+      emit("ui_prompt_start", {}, stdCtx);
+      vi.advanceTimersByTime(200_000);
+      expect(abort).not.toHaveBeenCalled();
+      emit("ui_prompt_end", {}, stdCtx);
+
+      // Idle 120s after resume trips watchdog -> notify + ctx.abort()
+      vi.advanceTimersByTime(119_999);
+      expect(abort).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(abort).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining("Stream watchdog aborted stalled request"), "warning");
+
+      // 2. Virtual route resolving to reasoning physical model uses 480s reasoningIdleMs and disarms on message_end
+      abort.mockClear();
+      notify.mockClear();
+      const physReasoning = { provider: "anthropic", baseUrl: "https://api.anthropic.com", id: "claude-opus-4-6", reasoning: true };
+      const virtualCtx = {
+        cwd: tmp,
+        hasUI: true,
+        model: { provider: "tea", api: "pi-virtual", id: "smart", reasoning: false },
+        modelRegistry: {
+          find: (p: string, id: string) => (p === "anthropic" && id === "claude-opus-4-6" ? physReasoning : undefined),
+          getAll: () => [physReasoning],
+        },
+        sessionManager: {
+          getBranch: () => [
+            {
+              type: "custom",
+              customType: VIRTUAL_MODEL_STATE_ENTRY,
+              data: {
+                provider: "tea",
+                modelId: "smart",
+                state: {
+                  tier: "primary",
+                  modelRef: "anthropic/claude-opus-4-6",
+                  thinkingLevel: "high",
+                  pin: "auto",
+                  lastReason: "complex",
+                  lastSource: "heuristic",
+                  history: [],
+                },
+              },
+            },
+          ],
+        },
+        ui: { notify },
+        abort,
+      };
+      emit("message_start", { message: { role: "assistant" } }, virtualCtx);
+      vi.advanceTimersByTime(479_000);
+      expect(abort).not.toHaveBeenCalled();
+      // message_end disarms cleanly before 480s
+      emit("message_end", { message: { role: "assistant", stopReason: "stop" } }, virtualCtx);
+      vi.advanceTimersByTime(60_000);
+      expect(abort).not.toHaveBeenCalled();
+
+      // 3. agent_settled disarms an armed watchdog cleanly
+      emit("turn_start", {}, stdCtx);
+      emit("agent_settled", {}, stdCtx);
+      vi.advanceTimersByTime(200_000);
+      expect(abort).not.toHaveBeenCalled();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("records HTTP 4xx cache_control rejection in message_end, honors disabled watchdog config, and clears tracker on session_shutdown", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "tea-stream-ext-4xx-"));
+    try {
+      writeFileSync(
+        join(tmp, "tea.config.json"),
+        JSON.stringify({ guardrails: { streamInactivityWatchdog: false } }),
+        "utf8",
+      );
+      const { emit } = setupStreamResilienceHarness(tmp);
+      const abort = vi.fn();
+      const ctx = {
+        cwd: tmp,
+        hasUI: false,
+        model: { provider: "compat", baseUrl: "https://gw.test/v1", id: "gpt-compat", reasoning: false },
+        ui: { notify: vi.fn() },
+        abort,
+      };
+
+      // Disabled watchdog config never arms or aborts
+      emit("turn_start", {}, ctx);
+      vi.advanceTimersByTime(600_000);
+      expect(abort).not.toHaveBeenCalled();
+
+      // Non-SSE HTTP 4xx cache_control rejection arrives via message_end -> before_provider_request strips cache_control
+      emit(
+        "message_end",
+        {
+          message: {
+            role: "assistant",
+            provider: "compat",
+            model: "gpt-compat",
+            stopReason: "error",
+            errorMessage: "400 Bad Request: unknown field cache_control in messages[0]",
+          },
+        },
+        ctx,
+      );
+      const stripped = emit(
+        "before_provider_request",
+        { payload: { model: "gpt-compat", cache_control: { type: "ephemeral" } } },
+        ctx,
+      ) as Record<string, unknown> | undefined;
+      expect(stripped).toBeDefined();
+      expect("cache_control" in stripped!).toBe(false);
+
+      // session_shutdown clears tracker so subsequent request is no longer stripped
+      emit("session_shutdown", {}, ctx);
+      const afterShutdown = emit(
+        "before_provider_request",
+        { payload: { model: "gpt-compat", cache_control: { type: "ephemeral" } } },
+        ctx,
+      );
+      expect(afterShutdown).toBeUndefined();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
