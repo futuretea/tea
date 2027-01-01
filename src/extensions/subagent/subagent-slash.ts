@@ -46,6 +46,7 @@ export interface SubagentLiveCompletionSources {
   readonly listRunning?: () => ReadonlyArray<{ readonly id: string; readonly role: string }>;
   readonly listSteerable?: () => ReadonlyArray<{ readonly id: string; readonly role: string }>;
   readonly listHistory?: () => ReadonlyArray<SubagentRunHistoryEntry>;
+  readonly listResumable?: () => ReadonlyArray<SubagentRunHistoryEntry>;
 }
 
 function buildIdCompletions(
@@ -90,9 +91,9 @@ function completeSubcommandId(
   if (steerMatch) return completeRunningIdList("steer", steerMatch[1] ?? "", sources?.listSteerable ?? sources?.listRunning);
   const resumeMatch = /^resume\s+([\s\S]*)$/i.exec(prefix);
   if (resumeMatch) {
-    if (!sources?.listHistory) return null;
-    const items = sources
-      .listHistory()
+    const listResumable = sources?.listResumable ?? sources?.listHistory;
+    if (!listResumable) return null;
+    const items = listResumable()
       .filter((e) => e.messages.length > 0)
       .map((e) => ({ value: e.id, label: `#${e.id}`, description: `@${e.role} · ${clipRedactedPreview(e.summary || e.prompt, 44)}` }));
     return buildIdCompletions("resume", resumeMatch[1] ?? "", items);

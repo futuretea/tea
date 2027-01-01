@@ -1,5 +1,5 @@
 import { evaluateShakeCacheImpact } from "./cache-impact.js";
-import { scanShakeRegions } from "./scan.js";
+import { type ScanBranchResult, scanShakeRegions } from "./scan.js";
 import {
   SHAKE_IMAGE_PLACEHOLDER,
   compactToolOutputSemantic,
@@ -9,6 +9,7 @@ import {
   formatShakeElidePlaceholder,
 } from "./text-compact.js";
 import {
+  COLLAPSED_CALL_STUB_TOKENS,
   COLLAPSED_EXCHANGE_STUB_TOKENS,
   type ShakeActionLevel,
   type ShakeMode,
@@ -171,19 +172,23 @@ class ShakePlannerState {
     const trKey = `toolResult:${region.toolCallId}`;
     const prevTr = this.decisions.get(trKey);
     const prevSaved = prevTr?.savedTokens ?? 0;
-    const totalSaved = Math.max(0, region.tokens - COLLAPSED_EXCHANGE_STUB_TOKENS);
+    const note = formatCollapsedExchangeNote(region.toolName ?? "tool", region.tokens, 1, this.archivePath);
+    const replacementTokens = Math.max(
+      COLLAPSED_EXCHANGE_STUB_TOKENS,
+      COLLAPSED_CALL_STUB_TOKENS + estimateTextTokens(note),
+    );
+    const totalSaved = Math.max(0, region.tokens - replacementTokens);
     if (totalSaved <= prevSaved) return false;
     if (prevTr) {
       this.currentTokens += prevTr.savedTokens;
       this.decisions.delete(trKey);
     }
     this.collapsedToolCallIds.add(region.toolCallId);
-    const note = formatCollapsedExchangeNote(region.toolName ?? "tool", region.tokens, 1, this.archivePath);
     this.decisions.set(region.id, {
       region,
       level: "collapse",
       replacement: note,
-      replacementTokens: COLLAPSED_EXCHANGE_STUB_TOKENS,
+      replacementTokens,
       savedTokens: totalSaved,
       score,
       stage,
@@ -446,16 +451,16 @@ function buildPlanSummary(
   };
 }
 
-export function planProgressiveShake(
-  messages: readonly unknown[],
+/** Plans a progressive shake directly from a precomputed branch scan to avoid redundant scans. */
+export function planProgressiveShakeFromScan(
+  scan: ScanBranchResult,
   config: ShakePresetConfig,
   options: PlanShakeOptions = {},
 ): ShakePlan {
   const mode = options.mode ?? "auto";
-  const scan = scanShakeRegions(messages, config, options.workingSet);
   const scoredAll = scan.regions
     .filter((r) => isRegionAllowedByMode(r, mode))
-    .map((r) => ({ ...r, score: scoreShakeRegion(r, messages.length, options.externalScores) }));
+    .map((r) => ({ ...r, score: scoreShakeRegion(r, scan.messageTokens.length, options.externalScores) }));
 
   const planner = new ShakePlannerState(scan.totalTokens, config.compactStage !== false, options.archivePath);
 
@@ -486,4 +491,13 @@ export function planProgressiveShake(
     return buildPlanSummary(mode, scan.totalTokens, 0, [], scoredAll, scan.protectedCount);
   }
   return rawPlan;
+}
+
+export function planProgressiveShake(
+  messages: readonly unknown[],
+  config: ShakePresetConfig,
+  options: PlanShakeOptions = {},
+): ShakePlan {
+  const scan = scanShakeRegions(messages, config, options.workingSet);
+  return planProgressiveShakeFromScan(scan, config, options);
 }

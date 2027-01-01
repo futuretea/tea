@@ -157,6 +157,16 @@ function renderCacheWasteLine(usage: SessionUsageAnalytics, width: number, theme
   return clamp(`  ${theme.fg("warning", text)}`, width);
 }
 
+function renderCostBreakdownLine(usage: SessionUsageAnalytics, width: number, theme: FooterThemeAdapter): string | undefined {
+  if (usage.totals.cost <= 0 || (usage.subagentRequests === 0 && usage.auxiliaryRequests === 0)) return undefined;
+  const parts = [
+    `${theme.fg("dim", "Main ")}${theme.fg("text", formatUsd(usage.mainTotals.cost))}`,
+    `${theme.fg("dim", "Subagents ")}${theme.fg("muted", formatUsd(usage.subagentTotals.cost))}`,
+    `${theme.fg("dim", "Auxiliary ")}${theme.fg("muted", formatUsd(usage.auxiliaryTotals.cost))}`,
+  ];
+  return clamp(`  ${theme.fg("dim", "Cost split ")}${parts.join(theme.fg("dim", " · "))}`, width);
+}
+
 function renderUsageHeaderLines(usage: SessionUsageAnalytics | undefined, width: number, theme: FooterThemeAdapter): string[] {
   if (!usage || usage.totals.totalTokens <= 0) {
     return [clamp(`  ${theme.fg("muted", "No model usage recorded in this session yet.")}`, width)];
@@ -165,7 +175,10 @@ function renderUsageHeaderLines(usage: SessionUsageAnalytics | undefined, width:
   const costTag = totals.cost > 0 ? ` · ${formatUsd(totals.cost)}` : "";
   const leftSummary = `  ${theme.bold(theme.fg("text", `Session ${formatCompactTokens(totals.totalTokens)} tok${costTag}`))}`;
   const rightSplit = theme.fg("muted", `prompt ${formatCompactTokens(totals.promptTokens)} · out ${formatCompactTokens(totals.output)}`);
-  const lines = [alignRowWithDroppableHint(leftSummary, rightSplit, width), renderCacheSplitLine(usage, width, theme)];
+  const lines = [alignRowWithDroppableHint(leftSummary, rightSplit, width)];
+  const costSplitLine = renderCostBreakdownLine(usage, width, theme);
+  if (costSplitLine) lines.push(costSplitLine);
+  lines.push(renderCacheSplitLine(usage, width, theme));
 
   const wasteLine = renderCacheWasteLine(usage, width, theme);
   if (wasteLine) lines.push(wasteLine);

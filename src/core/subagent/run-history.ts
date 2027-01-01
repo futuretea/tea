@@ -1,39 +1,16 @@
-import type { SubagentCapability } from "../config-schema.js";
-import type { SubagentGlobalRule } from "./subagent-context.js";
 import {
-  MAX_SUBAGENT_STORED_STEPS,
   type SubagentStepRecord,
-  type SubagentUsageTotals,
-  mergeSubagentUsages,
   sanitizeSubagentDisplayText,
 } from "./activity-log.js";
-
-export const MAX_SUBAGENT_HISTORY_ENTRIES = 12;
-
-export interface SubagentRunHistoryEntry {
-  id: string;
-  role: string;
-  agent?: string;
-  capability: SubagentCapability;
-  cwd: string;
-  model?: string;
-  effort?: string;
-  prompt: string;
-  status: string;
-  summary: string;
-  turnsUsed: number;
-  durationMs: number;
-  toolCalls: number;
-  usage: SubagentUsageTotals;
-  steps: SubagentStepRecord[];
-  mutated: boolean;
-  resumedCount: number;
-  completedAt: number;
-  sessionId?: string;
-  globalRules?: SubagentGlobalRule[];
-  disclosedContextPaths?: string[];
-  messages: unknown[];
-}
+export {
+  DEFAULT_MAX_RESUMABLE_SUBAGENT_ENTRIES,
+  DEFAULT_RESUMABLE_SUBAGENT_TTL_MS,
+  MAX_SUBAGENT_HISTORY_ENTRIES,
+  type RecordSubagentRunOptions,
+  type SubagentRunHistoryEntry,
+  SubagentRunHistoryStore,
+  type SubagentRunHistoryStoreOptions,
+} from "./run-history-store.js";
 
 export function extractPartialAssistantText(message: unknown): string {
   if (typeof message !== "object" || message === null) return "";
@@ -350,102 +327,4 @@ export function extractResumableMessages(rawMessages: ReadonlyArray<unknown>): u
   }
   if (!valid.some((msg) => (msg as { role?: unknown }).role !== "system")) return [];
   return valid;
-}
-
-function normalizeHistorySlug(role: string): string {
-  const cleaned = role.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
-  return cleaned || "subagent";
-}
-
-export class SubagentRunHistoryStore {
-  private readonly maxEntries: number;
-  private readonly entries: SubagentRunHistoryEntry[] = [];
-  private sequence = 0;
-
-  constructor(maxEntries: number = MAX_SUBAGENT_HISTORY_ENTRIES) {
-    this.maxEntries = maxEntries;
-  }
-
-  record(input: Omit<SubagentRunHistoryEntry, "id" | "resumedCount">): SubagentRunHistoryEntry {
-    this.sequence += 1;
-    const id = `${normalizeHistorySlug(input.role)}-${this.sequence}`;
-    const entry: SubagentRunHistoryEntry = {
-      ...input,
-      id,
-      resumedCount: 0,
-      usage: { ...input.usage },
-      steps: input.steps.map((s) => ({ ...s })),
-      ...(input.globalRules ? { globalRules: input.globalRules.map((r) => ({ ...r })) } : {}),
-      ...(input.disclosedContextPaths ? { disclosedContextPaths: [...input.disclosedContextPaths] } : {}),
-      messages: [...input.messages],
-    };
-    this.entries.push(entry);
-    if (this.entries.length > this.maxEntries) {
-      this.entries.shift();
-    }
-    return entry;
-  }
-
-  updateResumed(
-    id: string,
-    patch: Omit<SubagentRunHistoryEntry, "id" | "role" | "agent" | "cwd" | "resumedCount">,
-  ): SubagentRunHistoryEntry | undefined {
-    const normalized = id.trim().replace(/^#/, "").toLowerCase();
-    if (!normalized) return undefined;
-    const idx = this.entries.findIndex((e) => e.id.toLowerCase() === normalized);
-    if (idx < 0) return undefined;
-    const existing = this.entries[idx];
-    if (!existing) return undefined;
-    existing.capability = patch.capability;
-    existing.model = patch.model ?? existing.model;
-    existing.effort = patch.effort ?? existing.effort;
-    existing.prompt = patch.prompt;
-    existing.status = patch.status;
-    existing.summary = patch.summary;
-    existing.turnsUsed += patch.turnsUsed;
-    existing.durationMs += patch.durationMs;
-    existing.toolCalls += patch.toolCalls;
-    existing.usage = mergeSubagentUsages([existing.usage, patch.usage]);
-    existing.steps = [...existing.steps, ...patch.steps].slice(-MAX_SUBAGENT_STORED_STEPS);
-    existing.mutated = existing.mutated || patch.mutated;
-    existing.resumedCount += 1;
-    existing.completedAt = patch.completedAt;
-    if (patch.sessionId) {
-      existing.sessionId = patch.sessionId;
-    }
-    if (patch.globalRules && !existing.globalRules) {
-      existing.globalRules = patch.globalRules.map((r) => ({ ...r }));
-    }
-    if (patch.messages.length > 0) {
-      existing.messages = [...patch.messages];
-      if (patch.disclosedContextPaths !== undefined) {
-        existing.disclosedContextPaths = [...patch.disclosedContextPaths];
-      }
-    }
-    this.entries.splice(idx, 1);
-    this.entries.push(existing);
-    return existing;
-  }
-
-  get(rawId: string): SubagentRunHistoryEntry | undefined {
-    const normalized = rawId.trim().replace(/^#/, "").toLowerCase();
-    if (!normalized) return undefined;
-    return this.entries.find((e) => e.id.toLowerCase() === normalized);
-  }
-
-  list(): SubagentRunHistoryEntry[] {
-    return [...this.entries].reverse().map((e) => ({
-      ...e,
-      usage: { ...e.usage },
-      steps: e.steps.map((s) => ({ ...s })),
-      ...(e.globalRules ? { globalRules: e.globalRules.map((r) => ({ ...r })) } : {}),
-      ...(e.disclosedContextPaths ? { disclosedContextPaths: [...e.disclosedContextPaths] } : {}),
-      messages: [...e.messages],
-    }));
-  }
-
-  clear(): void {
-    this.entries.length = 0;
-    this.sequence = 0;
-  }
 }

@@ -337,9 +337,13 @@ export function formatContextSnapshotPlainText(snapshot: ContextViewerSnapshot):
       su.cumulativeCacheHitRate !== undefined
         ? ` · cache ${su.cumulativeCacheHitRate.toFixed(1)}%${su.steadyCacheHitRate !== undefined ? ` (steady ${su.steadyCacheHitRate.toFixed(1)}%)` : ""}`
         : "";
-    const costPart = su.totals.cost > 0 ? ` · $${su.totals.cost.toFixed(3)}` : "";
+    const costPart = su.totals.cost > 0 ? ` · $${su.totals.cost.toFixed(4)}` : "";
+    const splitPart =
+      su.totals.cost > 0 && (su.subagentRequests > 0 || su.auxiliaryRequests > 0)
+        ? ` [main $${su.mainTotals.cost.toFixed(4)}, subagents $${su.subagentTotals.cost.toFixed(4)}, auxiliary $${su.auxiliaryTotals.cost.toFixed(4)}]`
+        : "";
     lines.push(
-      `Session usage: ${su.totals.totalTokens.toLocaleString("en-US")} tok (prompt ${su.totals.promptTokens.toLocaleString("en-US")}, out ${su.totals.output.toLocaleString("en-US")}${hitPart}${costPart})`,
+      `Session usage: ${su.totals.totalTokens.toLocaleString("en-US")} tok (prompt ${su.totals.promptTokens.toLocaleString("en-US")}, out ${su.totals.output.toLocaleString("en-US")}${hitPart}${costPart})${splitPart}`,
     );
   }
   lines.push("Note: category & item tokens are local CJK-aware estimates.");

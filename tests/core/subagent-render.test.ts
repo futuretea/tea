@@ -486,7 +486,7 @@ describe("subagent activity log and tree card renderer", () => {
     expect(trimmedUnanswered).toHaveLength(2);
     expect((trimmedUnanswered[1] as { role: string }).role).toBe("assistant");
 
-    const store = new SubagentRunHistoryStore(2);
+    const store = new SubagentRunHistoryStore({ maxRecentEntries: 2, maxResumableEntries: 2 });
     const e1 = store.record({
       role: "code-review",
       agent: "code-review",
@@ -504,8 +504,8 @@ describe("subagent activity log and tree card renderer", () => {
       completedAt: 1000,
       messages: cleaned,
     });
-    expect(e1.id).toBe("code-review-1");
-    expect(store.get("#CODE-REVIEW-1")?.id).toBe("code-review-1");
+    expect(e1.id).toMatch(/^code-review-1-[0-9a-f]{6}$/);
+    expect(store.get(`#${e1.id.toUpperCase()}`)?.id).toBe(e1.id);
 
     store.updateResumed(e1.id, {
       capability: "readonly",

@@ -1063,6 +1063,9 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     expect(workspaceMutatedCount).toBe(1);
 
     // 4) Mutating `/agents resume` run in current sessionEpoch also propagates to onWorkspaceMutated
+    const resumeCompletions = agentsCmd.getArgumentCompletions?.("resume ") ?? [];
+    const writerResumeToken = resumeCompletions.find((c) => c.value.startsWith("resume writer-"))?.value.slice("resume ".length);
+    expect(writerResumeToken).toMatch(/^writer-3-[0-9a-f]{6}$/);
     spy.mockImplementationOnce(async (req) => ({
       status: "completed",
       summary: "Resumed edit.",
@@ -1074,7 +1077,7 @@ describe("session & persistent /agents model and /agents effort commands", () =>
       loadedSkills: [],
       mutated: true,
     }));
-    await agentsCmd.handler("resume #writer-3 apply follow-up", ctx1);
+    await agentsCmd.handler(`resume #${writerResumeToken} apply follow-up`, ctx1);
     expect(workspaceMutatedCount).toBe(2);
 
     // 5) Stale manual /agents run completing after session_start does NOT mark new session mutated

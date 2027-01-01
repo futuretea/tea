@@ -8,7 +8,9 @@ import {
   DEFAULT_PARALLEL_MAX_RATE_LIMIT_RETRIES,
   ParallelRateLimitController,
   ParallelTaskQueue,
+  type ParallelWarmupClaim,
   ParallelWarmupGate,
+  computeParallelCacheGroupKey,
   hasSharedParallelCacheGroup,
   isRateLimitErrorMessage,
 } from "./subagent/parallel-scheduler.js";
@@ -229,8 +231,6 @@ async function executeParallelTaskItem(args: {
       status: "error",
       error: err instanceof Error ? err.message : String(err),
     };
-  } finally {
-    args.onWarmupActivity?.();
   }
 
   return { id: args.task.id, result, skippedSkills: args.task.skippedSkills ?? [] };
@@ -239,6 +239,7 @@ async function executeParallelTaskItem(args: {
 interface ParallelWorkerContext {
   readonly input: ParallelReadonlySubagentsRequest;
   readonly clampedCapabilities: readonly ParallelReadonlyCapability[];
+  readonly groupKeys: ReadonlyArray<string | undefined>;
   readonly liveItems: readonly ParallelTaskProgressItem[];
   readonly orderedOutcomes: Array<ParallelSubagentTaskOutcome | undefined>;
   readonly executeSubagent: (req: SubagentRequest) => Promise<SubagentResult>;
@@ -304,43 +305,116 @@ function settleParallelSlotOutcome(
   wctx.queue.completeOne();
 }
 
-async function processScheduledTaskSlot(wctx: ParallelWorkerContext, idx: number): Promise<void> {
-  const task = wctx.input.tasks[idx];
-  const liveItem = wctx.liveItems[idx];
-  if (!task || !liveItem) {
-    wctx.queue.completeOne();
-    return;
-  }
-  const acquired = !wctx.input.signal?.aborted && (await wctx.rateLimiter.acquire(wctx.input.signal));
-  if (!acquired) {
-    recordAbortedSlot(wctx, idx);
-    wctx.emitProgress();
-    wctx.queue.completeOne();
-    return;
-  }
+async function processScheduledTaskSlot(
+  wctx: ParallelWorkerContext,
+  idx: number,
+  claim: ParallelWarmupClaim,
+): Promise<void> {
+  let leaderSettled = false;
+  const settleLeader = (warmed: boolean): void => {
+    if (leaderSettled || claim.kind !== "lead") return;
+    leaderSettled = true;
+    wctx.warmupGate.settleLeader(claim.groupKey, claim.token, warmed);
+  };
   try {
-    const outcome = await executeParallelTaskItem({
-      task,
-      capability: wctx.clampedCapabilities[idx] ?? "readonly",
-      liveItem,
-      signal: wctx.input.signal,
-      executeSubagent: wctx.executeSubagent,
-      emitProgress: wctx.emitProgress,
-      ...(idx === 0 ? { onWarmupActivity: () => wctx.warmupGate.markWarmed() } : {}),
-    });
-    settleParallelSlotOutcome(wctx, idx, liveItem, outcome);
+    const task = wctx.input.tasks[idx];
+    const liveItem = wctx.liveItems[idx];
+    if (!task || !liveItem) {
+      settleLeader(false);
+      wctx.queue.completeOne();
+      return;
+    }
+    await wctx.warmupGate.waitForStagger(claim, wctx.input.signal, wctx.queue.donePromise);
+    const acquired = !wctx.input.signal?.aborted && (await wctx.rateLimiter.acquire(wctx.input.signal));
+    if (!acquired) {
+      settleLeader(false);
+      recordAbortedSlot(wctx, idx);
+      wctx.emitProgress();
+      wctx.queue.completeOne();
+      return;
+    }
+    try {
+      if (claim.kind === "lead") wctx.warmupGate.startLeaderTimer(claim.groupKey, claim.token);
+      const outcome = await executeParallelTaskItem({
+        task,
+        capability: wctx.clampedCapabilities[idx] ?? "readonly",
+        liveItem,
+        signal: wctx.input.signal,
+        executeSubagent: wctx.executeSubagent,
+        emitProgress: wctx.emitProgress,
+        ...(claim.kind === "lead" ? { onWarmupActivity: () => settleLeader(true) } : {}),
+      });
+      settleParallelSlotOutcome(wctx, idx, liveItem, outcome);
+      if (claim.kind === "lead") settleLeader(outcome.result.status === "completed");
+    } finally {
+      wctx.rateLimiter.release();
+    }
   } finally {
-    wctx.rateLimiter.release();
+    settleLeader(false);
   }
 }
 
-async function runScheduledParallelWorker(wctx: ParallelWorkerContext, workerIndex: number): Promise<void> {
-  await wctx.warmupGate.waitForWorkerTurn(workerIndex, wctx.input.signal, wctx.queue.donePromise);
+async function runScheduledParallelWorker(wctx: ParallelWorkerContext): Promise<void> {
   for (;;) {
-    const idx = await wctx.queue.next(wctx.input.signal);
-    if (idx === undefined) break;
-    await processScheduledTaskSlot(wctx, idx);
+    const picked = await wctx.queue.next(wctx.input.signal, (idx) =>
+      wctx.warmupGate.tryClaim(wctx.groupKeys[idx], (wctx.retryCounts[idx] ?? 0) > 0),
+    );
+    if (!picked) break;
+    await processScheduledTaskSlot(wctx, picked.idx, picked.claim);
   }
+}
+
+function createParallelWorkerContext(
+  input: ParallelReadonlySubagentsRequest,
+  maxConcurrency: number,
+  start: number,
+): ParallelWorkerContext {
+  const clampedCapabilities = input.tasks.map((t) => clampParallelReadonlyCapability(t.request.capability));
+  const groupKeys = input.tasks.map((t, idx) =>
+    computeParallelCacheGroupKey(t.request, clampedCapabilities[idx] ?? "readonly"),
+  );
+  const liveItems: ParallelTaskProgressItem[] = input.tasks.map((task, idx) => ({
+    id: task.id,
+    agent: task.request.agentName,
+    capability: clampedCapabilities[idx] ?? "readonly",
+    model: formatModelRef(task.request.model),
+    effort: task.request.thinkingLevel,
+    state: "queued",
+  }));
+  const emitProgress = () => {
+    if (!input.onProgress) return;
+    try {
+      input.onProgress(buildProgressSnapshot(liveItems, start));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[tea] parallel subagent progress observer error: ${msg}\n`);
+    }
+  };
+  const queue = new ParallelTaskQueue(input.tasks.length);
+  const warmupGate = new ParallelWarmupGate({
+    enabled: maxConcurrency >= 2 && hasSharedParallelCacheGroup(groupKeys),
+    groupKeys,
+    maxConcurrency,
+    warmupTimeoutMs: input.warmupTimeoutMs,
+    staggerMs: input.staggerMs,
+    onStateChange: () => queue.wake(),
+  });
+  return {
+    input,
+    clampedCapabilities,
+    groupKeys,
+    liveItems,
+    orderedOutcomes: new Array(input.tasks.length),
+    executeSubagent: input.runner ?? runSubagent,
+    emitProgress,
+    warmupGate,
+    rateLimiter: new ParallelRateLimitController({ maxConcurrency, retryBaseDelayMs: input.retryBaseDelayMs }),
+    queue,
+    retryCounts: new Array<number>(input.tasks.length).fill(0),
+    accumulatedUsage: new Array<SubagentUsageTotals | undefined>(input.tasks.length).fill(undefined),
+    accumulatedMutated: new Array<boolean>(input.tasks.length).fill(false),
+    maxRateLimitRetries: Math.max(0, Math.floor(input.maxRateLimitRetries ?? DEFAULT_PARALLEL_MAX_RATE_LIMIT_RETRIES)),
+  };
 }
 
 export async function runParallelReadonlySubagents(
@@ -352,59 +426,19 @@ export async function runParallelReadonlySubagents(
   }
 
   const maxConcurrency = resolveParallelConcurrency(input.maxConcurrency);
-  const clampedCapabilities = input.tasks.map((t) => clampParallelReadonlyCapability(t.request.capability));
-  const liveItems: ParallelTaskProgressItem[] = input.tasks.map((task, idx) => ({
-    id: task.id,
-    agent: task.request.agentName,
-    capability: clampedCapabilities[idx] ?? "readonly",
-    model: formatModelRef(task.request.model),
-    effort: task.request.thinkingLevel,
-    state: "queued",
-  }));
-  const orderedOutcomes: Array<ParallelSubagentTaskOutcome | undefined> = new Array(input.tasks.length);
-  const emitProgress = () => {
-    if (!input.onProgress) return;
-    try {
-      input.onProgress(buildProgressSnapshot(liveItems, start));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`[tea] parallel subagent progress observer error: ${msg}\n`);
-    }
-  };
-  emitProgress();
-
-  const warmupEnabled =
-    maxConcurrency >= 2 &&
-    hasSharedParallelCacheGroup(liveItems.map((item) => ({ modelKey: item.model, capability: item.capability })));
-  const wctx: ParallelWorkerContext = {
-    input,
-    clampedCapabilities,
-    liveItems,
-    orderedOutcomes,
-    executeSubagent: input.runner ?? runSubagent,
-    emitProgress,
-    warmupGate: new ParallelWarmupGate({
-      enabled: warmupEnabled,
-      warmupTimeoutMs: input.warmupTimeoutMs,
-      staggerMs: input.staggerMs,
-    }),
-    rateLimiter: new ParallelRateLimitController({
-      maxConcurrency,
-      retryBaseDelayMs: input.retryBaseDelayMs,
-    }),
-    queue: new ParallelTaskQueue(input.tasks.length),
-    retryCounts: new Array<number>(input.tasks.length).fill(0),
-    accumulatedUsage: new Array<SubagentUsageTotals | undefined>(input.tasks.length).fill(undefined),
-    accumulatedMutated: new Array<boolean>(input.tasks.length).fill(false),
-    maxRateLimitRetries: Math.max(0, Math.floor(input.maxRateLimitRetries ?? DEFAULT_PARALLEL_MAX_RATE_LIMIT_RETRIES)),
-  };
+  const wctx = createParallelWorkerContext(input, maxConcurrency, start);
+  wctx.emitProgress();
 
   const workerCount = Math.min(maxConcurrency, input.tasks.length);
-  await Promise.all(Array.from({ length: workerCount }, (_, idx) => runScheduledParallelWorker(wctx, idx)));
+  try {
+    await Promise.all(Array.from({ length: workerCount }, () => runScheduledParallelWorker(wctx)));
+  } finally {
+    wctx.warmupGate.dispose();
+  }
   for (const idx of wctx.queue.drainRemaining()) recordAbortedSlot(wctx, idx);
-  emitProgress();
+  wctx.emitProgress();
 
-  const results = orderedOutcomes.filter((item): item is ParallelSubagentTaskOutcome => item !== undefined);
+  const results = wctx.orderedOutcomes.filter((item): item is ParallelSubagentTaskOutcome => item !== undefined);
   const completed = results.filter((item) => item.result.status === "completed").length;
 
   return {

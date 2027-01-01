@@ -80,6 +80,9 @@ export function resolveResumeTarget(
 ): { ok: true; entry: SubagentRunHistoryEntry } | { ok: false; error: string } {
   const entry = historyStore.get(rawResumeId);
   if (!entry) {
+    if (historyStore.wasExpired(rawResumeId)) {
+      return { ok: false, error: `Subagent run "${rawResumeId}" has expired and is no longer resumable.` };
+    }
     const recent = historyStore.list().map((e) => e.id).join(", ") || "none";
     return { ok: false, error: `Unknown subagent run "${rawResumeId}". Recent session runs: ${recent}.` };
   }
@@ -88,13 +91,11 @@ export function resolveResumeTarget(
   }
   const normalizedRequested = requestedAgent?.trim();
   if (normalizedRequested && normalizedRequested !== (entry.agent ?? "")) {
-    return {
-      ok: false,
-      error: `Cannot resume run "${entry.id}" (agent=${entry.agent ?? "default"}) with different agent "${normalizedRequested}".`,
-    };
+    return { ok: false, error: `Cannot resume run "${entry.id}" (agent=${entry.agent ?? "default"}) with different agent "${normalizedRequested}".` };
   }
   if (entry.messages.length === 0) {
-    return { ok: false, error: `Run "${entry.id}" has no resumable conversation history.` };
+    const expired = historyStore.wasExpired(entry.id);
+    return { ok: false, error: expired ? `Run "${entry.id}" has expired and is no longer resumable.` : `Run "${entry.id}" has no resumable conversation history.` };
   }
   return { ok: true, entry };
 }
@@ -342,7 +343,7 @@ export function normalizeTaskId(rawId: string | undefined, agent: string | undef
 export function persistRunHistory(
   historyStore: SubagentRunHistoryStore,
   result: SubagentResult,
-  meta: { prompt: string; cwd: string; resumedId?: string },
+  meta: { prompt: string; cwd: string; resumedId?: string; batchId?: string },
 ): SubagentResult {
   const role = result.agent ?? "subagent";
   const recordPayload = {
@@ -384,7 +385,10 @@ export function persistRunHistory(
       resumedFrom: meta.resumedId,
     };
   }
-  const saved = historyStore.record({ ...recordPayload, role, agent: result.agent, cwd: meta.cwd });
+  const saved = historyStore.record(
+    { ...recordPayload, role, agent: result.agent, cwd: meta.cwd },
+    meta.batchId ? { batchId: meta.batchId } : undefined,
+  );
   return { ...publicResult, runId: saved.id };
 }
 

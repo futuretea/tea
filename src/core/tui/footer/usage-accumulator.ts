@@ -1,5 +1,12 @@
-import { CACHE_MISS_NOISE_FLOOR_TOKENS } from "../context/usage-analytics.js";
-import type { PrefixDriftKind } from "../prefix-fingerprint.js";
+import { CACHE_MISS_NOISE_FLOOR_TOKENS } from "../../guard/session/usage-analytics.js";
+import {
+  type ParsedSessionUsage,
+  type PrefixDriftKind,
+  type SessionUsageSidecarBucket,
+  classifyUsageSidecarKind,
+  formatSessionModelKey,
+  parseSessionUsage,
+} from "../../guard/session/usage-parsing.js";
 
 const MAX_FOOTER_CACHE_STEPS = 10;
 
@@ -26,10 +33,16 @@ export interface FooterUsageTotals {
   mainCacheHitRate?: number;
   /** Number of valid main-conversation assistant steps counted. */
   mainRequestCount?: number;
+  /** Cumulative cost billed to main-conversation assistant steps. */
+  mainCost?: number;
   /** Cumulative tokens billed to sidecar activities (subagents, advisor, compaction, btw, tool results). */
   sidecarTokens?: number;
-  /** Cumulative cost billed to sidecar activities. */
+  /** Cumulative cost billed to sidecar activities (subagents + auxiliary). */
   sidecarCost?: number;
+  /** Cumulative cost billed to subagent runs (`kind === "subagent"`). */
+  subagentCost?: number;
+  /** Cumulative cost billed to non-subagent auxiliary calls. */
+  auxiliaryCost?: number;
   /** Number of sidecar usage records counted. */
   sidecarRequestCount?: number;
   /** Conservative real USD saved by prompt cache reads, computed only from reported provider rates. */
@@ -52,52 +65,35 @@ export interface FooterUsageTotals {
   _knownCacheReadRateByModel?: Map<string, number>;
 }
 
-function numPositive(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
-}
-
-function numOrZero(value: unknown): number {
-  return typeof value === "number" ? value : 0;
-}
-
 function recordSidecarTotals(
   totals: FooterUsageTotals,
-  input: number,
-  output: number,
-  cacheRead: number,
-  cacheWrite: number,
-  costTotal: number,
+  parsed: ParsedSessionUsage,
+  bucket: SessionUsageSidecarBucket,
 ): void {
-  const posTokens = numPositive(input) + numPositive(output) + numPositive(cacheRead) + numPositive(cacheWrite);
-  const posCost = numPositive(costTotal);
-  if (posTokens <= 0 && posCost <= 0) return;
+  const posTokens = parsed.input + parsed.output + parsed.cacheRead + parsed.cacheWrite;
+  if (posTokens <= 0 && parsed.costTotal <= 0) return;
   totals.sidecarTokens = (totals.sidecarTokens ?? 0) + posTokens;
-  totals.sidecarCost = (totals.sidecarCost ?? 0) + posCost;
+  totals.sidecarCost = (totals.sidecarCost ?? 0) + parsed.costTotal;
+  if (bucket === "subagent") totals.subagentCost = (totals.subagentCost ?? 0) + parsed.costTotal;
+  else totals.auxiliaryCost = (totals.auxiliaryCost ?? 0) + parsed.costTotal;
   totals.sidecarRequestCount = (totals.sidecarRequestCount ?? 0) + 1;
 }
 
-function addUsageRecord(totals: FooterUsageTotals, usage: unknown, isSidecar = false): void {
-  if (!usage || typeof usage !== "object") return;
-  const u = usage as {
-    input?: unknown;
-    output?: unknown;
-    cacheRead?: unknown;
-    cacheWrite?: unknown;
-    cost?: { total?: unknown } | unknown;
-  };
-  const input = numOrZero(u.input);
-  const output = numOrZero(u.output);
-  const cacheRead = numOrZero(u.cacheRead);
-  const cacheWrite = numOrZero(u.cacheWrite);
-  const costObj = u.cost as { total?: unknown } | undefined;
-  const costTotal = numOrZero(costObj?.total);
-
-  totals.input += input;
-  totals.output += output;
-  totals.cacheRead += cacheRead;
-  totals.cacheWrite += cacheWrite;
-  totals.cost += costTotal;
-  if (isSidecar) recordSidecarTotals(totals, input, output, cacheRead, cacheWrite, costTotal);
+function addUsageRecord(
+  totals: FooterUsageTotals,
+  usage: unknown,
+  sidecarBucket?: SessionUsageSidecarBucket,
+): ParsedSessionUsage | null {
+  const parsed = parseSessionUsage(usage);
+  if (!parsed) return null;
+  totals.input += parsed.input;
+  totals.output += parsed.output;
+  totals.cacheRead += parsed.cacheRead;
+  totals.cacheWrite += parsed.cacheWrite;
+  totals.cost += parsed.costTotal;
+  if (sidecarBucket) recordSidecarTotals(totals, parsed, sidecarBucket);
+  else totals.mainCost = (totals.mainCost ?? 0) + parsed.costTotal;
+  return parsed;
 }
 
 interface ParsedPromptCostSplit {
@@ -109,29 +105,20 @@ interface ParsedPromptCostSplit {
   readonly costCacheRead: number;
 }
 
-function readPromptSplit(usage: Record<string, unknown>): ParsedPromptCostSplit {
-  const input = numPositive(usage.input);
-  const cacheRead = numPositive(usage.cacheRead);
-  const cacheWrite = numPositive(usage.cacheWrite);
-  const costObj = usage.cost && typeof usage.cost === "object" ? (usage.cost as Record<string, unknown>) : undefined;
+function toPromptSplit(parsed: ParsedSessionUsage): ParsedPromptCostSplit {
   return {
-    input,
-    promptTokens: input + cacheRead + cacheWrite,
-    cacheRead,
-    cacheWrite,
-    costInput: numPositive(costObj?.input),
-    costCacheRead: numPositive(costObj?.cacheRead),
+    input: parsed.input,
+    promptTokens: parsed.input + parsed.cacheRead + parsed.cacheWrite,
+    cacheRead: parsed.cacheRead,
+    cacheWrite: parsed.cacheWrite,
+    costInput: parsed.costInput,
+    costCacheRead: parsed.costCacheRead,
   };
 }
 
 function readMessageModelKey(rec: Record<string, unknown>): string {
-  const provider = typeof rec.provider === "string" ? rec.provider.trim() : "";
-  const model =
-    (typeof rec.responseModel === "string" && rec.responseModel.trim())
-    || (typeof rec.model === "string" && rec.model.trim())
-    || "";
-  if (provider && model) return `${provider}/${model}`;
-  return model || provider || "default";
+  const key = formatSessionModelKey(rec.provider, rec.model, rec.responseModel);
+  return key === "unknown" ? "default" : key;
 }
 
 function computeAvoidableMissTokens(
@@ -227,18 +214,20 @@ function applyMainCacheStep(
   totals._prevMainModelKey = modelKey;
 }
 
-function updateMainCacheTotals(totals: FooterUsageTotals, message: Record<string, unknown>): void {
-  if (message.stopReason === "error" || message.stopReason === "aborted") return;
-  const usage = message.usage as Record<string, unknown> | undefined;
-  if (!usage || typeof usage !== "object") return;
-  const split = readPromptSplit(usage);
+function updateMainCacheTotals(
+  totals: FooterUsageTotals,
+  message: Record<string, unknown>,
+  parsed: ParsedSessionUsage | null,
+): void {
+  if (message.stopReason === "error" || message.stopReason === "aborted" || !parsed) return;
+  const split = toPromptSplit(parsed);
   if (split.promptTokens > 0) applyMainCacheStep(totals, readMessageModelKey(message), split);
 }
 
 function applyUsageEntry(totals: FooterUsageTotals, entry: Record<string, unknown>): void {
-  addUsageRecord(totals, entry.usage, true);
-  if (entry.kind !== "cache_warm" || !entry.usage || typeof entry.usage !== "object") return;
-  const { promptTokens } = readPromptSplit(entry.usage as Record<string, unknown>);
+  const parsed = addUsageRecord(totals, entry.usage, classifyUsageSidecarKind(entry.kind));
+  if (entry.kind !== "cache_warm" || !parsed) return;
+  const { promptTokens } = toPromptSplit(parsed);
   if (promptTokens <= 0) return;
   const modelKey = readMessageModelKey(entry);
   const models = totals._cacheReportingModels ?? (totals._cacheReportingModels = new Set<string>());
@@ -259,10 +248,10 @@ function applyMessageEntry(totals: FooterUsageTotals, message: unknown): void {
   if (!message || typeof message !== "object") return;
   const rec = message as Record<string, unknown>;
   if (rec.role === "assistant") {
-    addUsageRecord(totals, rec.usage, false);
-    updateMainCacheTotals(totals, rec);
+    const parsed = addUsageRecord(totals, rec.usage);
+    updateMainCacheTotals(totals, rec, parsed);
   } else if (rec.role === "toolResult") {
-    addUsageRecord(totals, rec.usage, true);
+    addUsageRecord(totals, rec.usage, "auxiliary");
   }
 }
 
@@ -276,7 +265,7 @@ export function accumulateSessionUsageEntries(
     if (!raw || typeof raw !== "object") continue;
     const entry = raw as Record<string, unknown>;
     if (entry.type === "branch_summary" || entry.type === "compaction") {
-      addUsageRecord(totals, entry.usage, true);
+      addUsageRecord(totals, entry.usage, "auxiliary");
       totals._prevMainPromptTokens = undefined;
     } else if (entry.type === "usage") {
       applyUsageEntry(totals, entry);

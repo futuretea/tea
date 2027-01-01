@@ -1,20 +1,26 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { classifyShakePrefixWarmth } from "../../../core/guard/shake/cache-impact.js";
 import {
   applyShakeDeltasToMessages,
   parseShakeDeltaEntry,
   readActiveShakeDeltas,
 } from "../../../core/guard/shake/project.js";
+import { scanShakeRegions } from "../../../core/guard/shake/scan.js";
 import {
   DEFAULT_AUTO_SHAKE_CONFIG,
   DEFAULT_SHAKE_TARGET_RATIO,
   IDLE_COLD_SHAKE_MIN_CONTEXT_TOKENS,
   IDLE_COLD_SHAKE_MIN_SAVINGS_RATIO,
   type ShakeApplyDeltaData,
+  type ShakePlan,
 } from "../../../core/guard/shake/types.js";
 import { getSessionBranchEntries } from "../branch-state.js";
+import { collectShakeCacheContext } from "./context-collector.js";
 import {
   type SessionShakeApplyResult,
-  executeSessionShake,
+  buildSessionShakePreviewFromScan,
+  collectSessionShakeSnapshot,
+  commitSessionShakePreview,
   previewSessionShake,
 } from "./executor.js";
 
@@ -110,13 +116,25 @@ export function maybeRunColdResumeAutoShake(args: {
   readonly nowMs?: number;
 }): SessionShakeApplyResult | undefined {
   if (!args.enabled) return undefined;
+  const branchEntries = getSessionBranchEntries(args.ctx);
+  if (branchEntries.length === 0) return undefined;
+
+  // Low-cost warmth pre-check before projecting messages or scanning regions (0 scans on warm cache).
+  const cacheContext = collectShakeCacheContext(args.ctx, branchEntries, { nowMs: args.nowMs });
+  if (classifyShakePrefixWarmth(cacheContext).prefixWarm) return undefined;
+
+  const snapshot = collectSessionShakeSnapshot(args.ctx, args.env, {
+    branchEntries,
+    cacheContext,
+    nowMs: args.nowMs,
+  });
   const preview = previewSessionShake(args.ctx, args.env, {
     mode: "auto",
     reason: "cold-resume",
     config: DEFAULT_AUTO_SHAKE_CONFIG,
     nowMs: args.nowMs,
+    snapshot,
   });
-  if (preview.cacheImpact.prefixWarm) return undefined;
   if (preview.plan.items.length === 0 || preview.plan.tokensFreed < DEFAULT_AUTO_SHAKE_CONFIG.minSavings) {
     return undefined;
   }
@@ -127,14 +145,18 @@ export function maybeRunColdResumeAutoShake(args: {
       : IDLE_COLD_SHAKE_MIN_CONTEXT_TOKENS;
   if (preview.plan.tokensBefore < minContext) return undefined;
 
-  const savingsRatio = preview.plan.tokensFreed / Math.max(1, preview.plan.tokensBefore);
-  if (savingsRatio < IDLE_COLD_SHAKE_MIN_SAVINGS_RATIO) return undefined;
+  const meetsColdBudget = (plan: ShakePlan): boolean =>
+    plan.items.length > 0 &&
+    plan.tokensFreed >= DEFAULT_AUTO_SHAKE_CONFIG.minSavings &&
+    plan.tokensFreed / Math.max(1, plan.tokensBefore) >= IDLE_COLD_SHAKE_MIN_SAVINGS_RATIO;
+  if (!meetsColdBudget(preview.plan)) return undefined;
 
-  const applied = executeSessionShake(args.pi, args.ctx, args.env, {
-    mode: "auto",
+  const applied = commitSessionShakePreview(args.pi, args.ctx, args.env, preview, {
     reason: "cold-resume",
-    config: DEFAULT_AUTO_SHAKE_CONFIG,
     nowMs: args.nowMs,
+    teaHome: snapshot.teaHome,
+    archiveTranscript: snapshot.archiveTranscript,
+    validateFinalPlan: meetsColdBudget,
   });
   if (!applied.applied) return undefined;
 
@@ -172,46 +194,41 @@ export function maybeRunThresholdTier1Shake(args: {
   const safeCeiling = Math.floor(thresholdTokens * TIER1_SAFE_CEILING_RATIO);
   const desiredAfter = Math.floor(thresholdTokens * DEFAULT_SHAKE_TARGET_RATIO);
 
-  // Measure local scan first so targetTokens accounts for any gap between provider usage and local estimate.
-  const baseline = previewSessionShake(args.ctx, args.env, {
-    mode: "auto",
-    reason: "threshold-tier1",
-    config: DEFAULT_AUTO_SHAKE_CONFIG,
+  // Collect one snapshot and run one budgeted-capable scan so baseline measurement,
+  // budgeted planning, and post-archive budget validation all reuse the exact same snapshot.
+  const snapshot = collectSessionShakeSnapshot(args.ctx, args.env, {
     branchEntries: args.branchEntries,
     nowMs: args.nowMs,
     nearThreshold: true,
   });
-  const effectiveBefore = Math.max(baseline.plan.tokensBefore, args.tokensBefore);
+  const scan = scanShakeRegions(
+    snapshot.effectiveMessages,
+    { ...DEFAULT_AUTO_SHAKE_CONFIG, targetTokens: 0 },
+    snapshot.workingSet,
+  );
+  const effectiveBefore = Math.max(scan.totalTokens, args.tokensBefore);
   const requiredReduction = Math.max(0, effectiveBefore - desiredAfter);
   if (requiredReduction < DEFAULT_AUTO_SHAKE_CONFIG.minSavings) return { action: "fallthrough" };
-  const localTarget = Math.max(0, baseline.plan.tokensBefore - requiredReduction);
+  const localTarget = Math.max(0, scan.totalTokens - requiredReduction);
 
   const budgetedConfig = { ...DEFAULT_AUTO_SHAKE_CONFIG, targetTokens: localTarget };
-  const preview = previewSessionShake(args.ctx, args.env, {
-    mode: "auto",
-    reason: "threshold-tier1",
-    config: budgetedConfig,
-    branchEntries: args.branchEntries,
-    nowMs: args.nowMs,
-    nearThreshold: true,
-  });
-  if (preview.plan.items.length === 0 || preview.plan.tokensFreed < DEFAULT_AUTO_SHAKE_CONFIG.minSavings) {
-    return { action: "fallthrough" };
-  }
+  const preview = buildSessionShakePreviewFromScan(snapshot, scan, budgetedConfig, { mode: "auto" });
 
-  const projectedRealAfter = Math.max(0, effectiveBefore - preview.plan.tokensFreed);
-  if (projectedRealAfter > safeCeiling) {
+  const meetsThresholdBudget = (plan: ShakePlan): boolean =>
+    plan.items.length > 0 &&
+    plan.tokensFreed >= DEFAULT_AUTO_SHAKE_CONFIG.minSavings &&
+    Math.max(0, effectiveBefore - plan.tokensFreed) <= safeCeiling;
+  if (!meetsThresholdBudget(preview.plan)) {
     // Mechanical shake alone cannot bring context safely under threshold; fall through to Tier 2 LLM compaction.
     return { action: "fallthrough" };
   }
 
-  const applied = executeSessionShake(args.pi, args.ctx, args.env, {
-    mode: "auto",
+  const applied = commitSessionShakePreview(args.pi, args.ctx, args.env, preview, {
     reason: "threshold-tier1",
-    config: budgetedConfig,
-    branchEntries: args.branchEntries,
     nowMs: args.nowMs,
-    nearThreshold: true,
+    teaHome: snapshot.teaHome,
+    archiveTranscript: snapshot.archiveTranscript,
+    validateFinalPlan: meetsThresholdBudget,
   });
   if (!applied.applied) return { action: "fallthrough" };
 

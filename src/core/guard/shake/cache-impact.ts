@@ -9,11 +9,14 @@ import {
 const CACHE_WRITE_MULTIPLIER = 1.25;
 const CACHE_READ_MULTIPLIER = 0.1;
 
-function classifyPrefixWarmth(cacheCtx: ShakeCacheContext): {
+export interface ShakePrefixWarmth {
   readonly prefixWarm: boolean;
   readonly warmReason: string;
   readonly idleMs?: number;
-} {
+}
+
+/** Classifies whether the current prompt-cache prefix is warm without scanning messages. */
+export function classifyShakePrefixWarmth(cacheCtx: ShakeCacheContext): ShakePrefixWarmth {
   const nowMs = cacheCtx.nowMs ?? Date.now();
   const warmTtlMs = cacheCtx.warmTtlMs ?? DEFAULT_WARM_CACHE_TTL_MS;
   const idleMs = cacheCtx.lastTurnAtMs !== undefined ? Math.max(0, nowMs - cacheCtx.lastTurnAtMs) : undefined;
@@ -52,7 +55,7 @@ export function evaluateShakeCacheImpact(
     };
   }
 
-  const warmth = classifyPrefixWarmth(cacheCtx);
+  const warmth = classifyShakePrefixWarmth(cacheCtx);
   let invalidatedPrefixTokens = 0;
   for (let i = plan.earliestAffectedMsgIndex; i < messages.length; i += 1) {
     invalidatedPrefixTokens += estimateMessageTokens(messages[i]);

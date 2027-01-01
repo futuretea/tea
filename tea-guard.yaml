@@ -188,6 +188,7 @@ graph:
         - "src/core/subagent-activity.ts"
         - "src/core/subagent/activity-log.ts"
         - "src/core/subagent/run-history.ts"
+        - "src/core/subagent/run-history-store.ts"
         - "src/core/subagent/parallel-render.ts"
         - "src/core/subagent/panel-render.ts"
         - "src/core/subagent/panel-state.ts"

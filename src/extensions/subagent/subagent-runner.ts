@@ -436,11 +436,10 @@ export async function executeParallelReadonlySubagents(args: {
         args.onUpdate?.({ content: [{ type: "text", text: formatParallelSubagentProgress(progress) }], details: progress });
       },
     });
+    const batchId = scope.isCurrent() ? args.historyStore.beginBatch() : undefined;
     const publicResults = rawResult.results.map((item, idx) => {
-      if (!scope.isCurrent()) {
-        return { ...item, result: stripInternalSubagentResult(item.result) };
-      }
-      const saved = persistRunHistory(args.historyStore, item.result, { prompt: specs[idx]?.request.prompt ?? "", cwd: args.ctx.cwd });
+      if (!scope.isCurrent()) return { ...item, result: stripInternalSubagentResult(item.result) };
+      const saved = persistRunHistory(args.historyStore, item.result, { prompt: specs[idx]?.request.prompt ?? "", cwd: args.ctx.cwd, ...(batchId ? { batchId } : {}) });
       recordSubagentUsage(args.pi, saved, "subagent");
       return { ...item, result: saved };
     });

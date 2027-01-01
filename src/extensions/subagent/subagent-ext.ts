@@ -433,6 +433,7 @@ function registerAgentsSlashCommand(args: {
           ...foregroundTracker.listRunning().filter((r) => r.steerable),
         ],
         listHistory: () => historyStore.list(),
+        listResumable: () => historyStore.listResumable(),
       }),
     async handler(rawArgs, ctx) {
       await handleSubagentSlashCommand({

@@ -1410,14 +1410,15 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
     const res = await subTool.execute("r1", { prompt: "quick check" }, preAborted.signal, undefined, ctx);
     expect(harness.widgets.has("tea-subagents")).toBe(false);
     const resObj = res as { details?: { runId?: string; messages?: unknown } };
-    expect(resObj.details?.runId).toMatch(/^subagent-1$/);
+    expect(resObj.details?.runId).toMatch(/^subagent-1-[0-9a-f]{6}$/);
+    const firstRunId = resObj.details!.runId!;
     // Raw child messages MUST be stripped from persisted tool details
     expect(resObj.details?.messages).toBeUndefined();
 
     const renderedCard = subTool.renderResult?.(res, { expanded: false, isPartial: false }, plainTheme).render(90) ?? [];
     expect(renderedCard[0]).toContain("● Ran @subagent");
     expect(renderedCard[0]).toContain("aborted");
-    expect(renderedCard.join("\n")).toContain("#subagent-1");
+    expect(renderedCard.join("\n")).toContain(`#${firstRunId}`);
 
     // parallel_readonly_subagents records child runIds and strips raw messages from details
     const parRes = await parTool.execute(
@@ -1430,14 +1431,14 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
     const parDetails = (parRes as { details?: { results?: Array<{ result: { runId?: string; messages?: unknown } }> } }).details;
     expect(parDetails?.results).toHaveLength(2);
     for (const item of parDetails?.results ?? []) {
-      expect(item.result.runId).toMatch(/^subagent-\d+$/);
+      expect(item.result.runId).toMatch(/^subagent-\d+-[0-9a-f]{6}$/);
       expect(item.result.messages).toBeUndefined();
     }
 
     // /agents history inspects session runs, and resume enforces same-cwd, same-role, non-empty, and non-escalating capability
     const prevNotifies = harness.notifications.length;
     await harness.runCommand("agents", "history", ctx);
-    expect(harness.notifications.slice(prevNotifies).some((n) => n.message.includes("subagent-1"))).toBe(true);
+    expect(harness.notifications.slice(prevNotifies).some((n) => n.message.includes(firstRunId))).toBe(true);
 
     const store = new SubagentRunHistoryStore();
     const saved = store.record({
@@ -1503,7 +1504,7 @@ describe("offline Pi 1.12.0 extensions self-check suite", () => {
     expect(unknownResume.isError).toBe(true);
     expect(unknownResume.content[0]?.text).toContain("Unknown subagent run");
 
-    const emptyResume = (await subTool.execute("r-empty", { resume: "subagent-1", prompt: "continue" }, undefined, undefined, ctx)) as {
+    const emptyResume = (await subTool.execute("r-empty", { resume: firstRunId, prompt: "continue" }, undefined, undefined, ctx)) as {
       isError?: boolean;
       content: Array<{ text: string }>;
     };

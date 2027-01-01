@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import type { PrefixDriftKind } from "../guard/session/usage-parsing.js";
 
-export type PrefixDriftKind = "system" | "tools" | "system+tools";
+export type { PrefixDriftKind };
 
 export interface PrefixFingerprint {
   readonly systemHash: string;

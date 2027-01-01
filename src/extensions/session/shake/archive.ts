@@ -21,6 +21,34 @@ export interface ShakeRecoveryArchiveResult {
   readonly truncated: boolean;
 }
 
+export interface PlannedShakeArchiveTarget {
+  readonly path: string;
+  readonly fileName: string;
+  readonly createdAt: Date;
+}
+
+const SAFE_ARCHIVE_FILENAME_RE = /^shake-[A-Za-z0-9_-]+\.md$/;
+
+/**
+ * Computes a deterministic candidate recovery archive target without touching the filesystem,
+ * allowing callers to verify post-archive token budgets before writing any file.
+ */
+export function planShakeRecoveryArchiveTarget(
+  teaHome: string,
+  sessionId: string,
+  createdAt: Date = new Date(),
+): PlannedShakeArchiveTarget {
+  const root = compactionArchiveRoot(teaHome);
+  const sessionDir = join(root, sanitizeArchiveSessionId(sessionId));
+  const stamp = createdAt.toISOString().replace(/[:.]/g, "-");
+  const fileName = `shake-${stamp}-${randomUUID().slice(0, 8)}.md`;
+  return {
+    path: join(sessionDir, fileName),
+    fileName,
+    createdAt,
+  };
+}
+
 function buildSafeFence(text: string): string {
   let longest = 2;
   for (const m of text.matchAll(/`+/g)) {
@@ -138,6 +166,8 @@ export function writeShakeRecoveryArchive(opts: {
   readonly sessionId: string;
   readonly plan: ShakePlan;
   readonly maxStoreBytes?: number;
+  readonly fileName?: string;
+  readonly createdAt?: Date;
 }): ShakeRecoveryArchiveResult | null {
   if (!planNeedsRecoveryArchive(opts.plan)) return null;
   try {
@@ -146,11 +176,14 @@ export function writeShakeRecoveryArchive(opts: {
     if (!ensureNoSymlinkDir(opts.teaHome) || !ensureNoSymlinkDir(root) || !ensureNoSymlinkDir(sessionDir)) {
       return null;
     }
-    const createdAt = new Date();
+    const createdAt = opts.createdAt ?? new Date();
     const rendered = renderShakeRecoveryArchive(opts.plan, opts.sessionId, createdAt);
     if (rendered.regionCount === 0) return null;
-    const stamp = createdAt.toISOString().replace(/[:.]/g, "-");
-    const filePath = join(sessionDir, `shake-${stamp}-${randomUUID().slice(0, 8)}.md`);
+    const fileName =
+      opts.fileName && SAFE_ARCHIVE_FILENAME_RE.test(opts.fileName)
+        ? opts.fileName
+        : planShakeRecoveryArchiveTarget(opts.teaHome, opts.sessionId, createdAt).fileName;
+    const filePath = join(sessionDir, fileName);
     writeFileExclusive(filePath, rendered.text, 0o600);
     scheduleArchivePrune(root, opts.maxStoreBytes ?? MAX_ARCHIVE_STORE_BYTES);
     return {

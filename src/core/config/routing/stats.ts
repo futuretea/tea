@@ -1,6 +1,13 @@
+import { VIRTUAL_MODEL_STATE_ENTRY } from "@earendil-works/pi-coding-agent";
 import type { SubagentEffort } from "../../config-schema.js";
+import {
+  type SessionUsageAnalytics,
+  analyzeSessionUsage,
+  formatSessionModelKey,
+  parseSessionUsage,
+} from "../../guard/session/usage-analytics.js";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
-import type { RouteDefinitionConfig, RoutePinMode, RouteTierName } from "./config.js";
+import { type RouteDefinitionConfig, type RoutePinMode, type RouteTierName, VIRTUAL_ROUTE_PROVIDER } from "./config.js";
 import type { RouteBranchEntryLike, TeaRouteBranchState } from "./engine.js";
 
 export interface RouteModelUsageBreakdown {
@@ -16,11 +23,24 @@ export interface RouteModelUsageBreakdown {
 export interface RouteSessionStats {
   routeId: string;
   totalTurns: number;
+  /** Unified session total cost across main, subagents, and auxiliary calls (matches /context and footer). */
   totalCost: number;
+  mainCost: number;
+  subagentCost: number;
+  auxiliaryCost: number;
+  sidecarCost: number;
+  subagentRequests: number;
+  auxiliaryRequests: number;
+  /** Main-session turns attributable to this route and included in savings estimation. */
+  attributableTurns: number;
+  attributableCost: number;
+  unattributedMainTurns: number;
+  usage: SessionUsageAnalytics;
   byModel: RouteModelUsageBreakdown[];
   estimatedPrimaryOnlyCost: number | null;
   estimatedSavings: number | null;
   savingsStatus: "estimated" | "unknown";
+  savingsUnavailableReason?: "missing_primary_pricing" | "no_attributable_turns";
   pin: RoutePinMode;
   currentTier?: RouteTierName;
   currentModelRef?: string;
@@ -34,54 +54,78 @@ interface ModelCostRates {
   cacheWrite?: number;
 }
 
+type ActiveRouteSelection = "unknown" | "this_route" | "other_model";
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function nonNegFinite(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
 function isValidRate(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-function resolveAssistantModelRef(msg: Record<string, unknown>): string {
-  const provider = typeof msg.provider === "string" ? msg.provider.trim() : "";
-  const model = typeof msg.model === "string" ? msg.model.trim() : "";
-  if (provider && model) return `${provider}/${model}`;
-  return model || provider || "unknown";
+function buildRouteTargetModelSet(route: RouteDefinitionConfig): Set<string> {
+  const targets = new Set<string>([route.primary.model]);
+  if (route.economy?.model) targets.add(route.economy.model);
+  for (const fb of route.fallback) targets.add(fb);
+  return targets;
 }
 
-function extractUsageNumbers(msg: Record<string, unknown>): {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  cost: number;
-} {
-  const usage = isRecord(msg.usage) ? msg.usage : undefined;
-  const costObj = usage && isRecord(usage.cost) ? usage.cost : undefined;
-  return {
-    input: nonNegFinite(usage?.input),
-    output: nonNegFinite(usage?.output),
-    cacheRead: nonNegFinite(usage?.cacheRead),
-    cacheWrite: nonNegFinite(usage?.cacheWrite),
-    cost: nonNegFinite(costObj?.total),
-  };
+function classifyProviderModelSelection(
+  raw: Record<string, unknown>,
+  routeId: string,
+): ActiveRouteSelection | undefined {
+  const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
+  const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : "";
+  if (!provider && !modelId) return undefined;
+  return provider === VIRTUAL_ROUTE_PROVIDER && modelId === routeId ? "this_route" : "other_model";
+}
+
+function classifySelectionTransition(
+  entry: Record<string, unknown>,
+  routeId: string,
+): ActiveRouteSelection | undefined {
+  if (entry.type === "model_change") return classifyProviderModelSelection(entry, routeId);
+  if (entry.type === "custom" && entry.customType === VIRTUAL_MODEL_STATE_ENTRY && isRecord(entry.data)) {
+    return classifyProviderModelSelection(entry.data, routeId);
+  }
+  return undefined;
 }
 
 function computePrimarySavings(
-  totals: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number },
+  totals: { turns: number; input: number; output: number; cacheRead: number; cacheWrite: number; cost: number },
   primaryCost: ModelCostRates | undefined,
-): { estimatedPrimaryOnlyCost: number | null; estimatedSavings: number | null; savingsStatus: "estimated" | "unknown" } {
+): {
+  estimatedPrimaryOnlyCost: number | null;
+  estimatedSavings: number | null;
+  savingsStatus: "estimated" | "unknown";
+  savingsUnavailableReason?: "missing_primary_pricing" | "no_attributable_turns";
+} {
+  if (totals.turns <= 0) {
+    return {
+      estimatedPrimaryOnlyCost: null,
+      estimatedSavings: null,
+      savingsStatus: "unknown",
+      savingsUnavailableReason: "no_attributable_turns",
+    };
+  }
   if (!primaryCost || !isValidRate(primaryCost.input) || !isValidRate(primaryCost.output)) {
-    return { estimatedPrimaryOnlyCost: null, estimatedSavings: null, savingsStatus: "unknown" };
+    return {
+      estimatedPrimaryOnlyCost: null,
+      estimatedSavings: null,
+      savingsStatus: "unknown",
+      savingsUnavailableReason: "missing_primary_pricing",
+    };
   }
   const cacheReadRate = primaryCost.cacheRead === undefined ? 0 : primaryCost.cacheRead;
   const cacheWriteRate = primaryCost.cacheWrite === undefined ? 0 : primaryCost.cacheWrite;
   if (!isValidRate(cacheReadRate) || !isValidRate(cacheWriteRate)) {
-    return { estimatedPrimaryOnlyCost: null, estimatedSavings: null, savingsStatus: "unknown" };
+    return {
+      estimatedPrimaryOnlyCost: null,
+      estimatedSavings: null,
+      savingsStatus: "unknown",
+      savingsUnavailableReason: "missing_primary_pricing",
+    };
   }
   const estimatedPrimaryOnlyCost =
     (totals.input * primaryCost.input +
@@ -96,53 +140,116 @@ function computePrimarySavings(
   };
 }
 
+function recordByModel(
+  byModelMap: Map<string, RouteModelUsageBreakdown>,
+  modelRef: string,
+  parsed: { input: number; output: number; cacheRead: number; cacheWrite: number; costTotal: number },
+): void {
+  const existing = byModelMap.get(modelRef);
+  if (existing) {
+    existing.turns += 1;
+    existing.inputTokens += parsed.input;
+    existing.outputTokens += parsed.output;
+    existing.cacheReadTokens += parsed.cacheRead;
+    existing.cacheWriteTokens += parsed.cacheWrite;
+    existing.cost += parsed.costTotal;
+    return;
+  }
+  byModelMap.set(modelRef, {
+    modelRef,
+    turns: 1,
+    inputTokens: parsed.input,
+    outputTokens: parsed.output,
+    cacheReadTokens: parsed.cacheRead,
+    cacheWriteTokens: parsed.cacheWrite,
+    cost: parsed.costTotal,
+  });
+}
+
+function resolveActiveRouteSelection(
+  rawEntry: Record<string, unknown>,
+  routeId: string,
+  selectionById: Map<string, ActiveRouteSelection>,
+  sequentialSelection: ActiveRouteSelection,
+): ActiveRouteSelection {
+  const hasExplicitRootParent = "parentId" in rawEntry && rawEntry.parentId === null;
+  const parentId = typeof rawEntry.parentId === "string" ? rawEntry.parentId : undefined;
+  const inherited: ActiveRouteSelection = hasExplicitRootParent
+    ? "unknown"
+    : (parentId ? selectionById.get(parentId) : undefined) ?? sequentialSelection;
+  const activeSelection: ActiveRouteSelection = classifySelectionTransition(rawEntry, routeId) ?? inherited;
+  if (typeof rawEntry.id === "string" && rawEntry.id) selectionById.set(rawEntry.id, activeSelection);
+  return activeSelection;
+}
+
+function collectRoutedMainBreakdown(
+  entries: readonly RouteBranchEntryLike[],
+  route: RouteDefinitionConfig,
+) {
+  const routeTargets = buildRouteTargetModelSet(route);
+  const byModelMap = new Map<string, RouteModelUsageBreakdown>();
+  const selectionById = new Map<string, ActiveRouteSelection>();
+  let sequentialSelection: ActiveRouteSelection = "unknown";
+  let mainTurns = 0;
+  let unattributedMainTurns = 0;
+  const attributable = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+
+  for (const rawEntry of entries) {
+    if (!isRecord(rawEntry)) continue;
+    sequentialSelection = resolveActiveRouteSelection(rawEntry, route.id, selectionById, sequentialSelection);
+    if (rawEntry.type !== "message" || !isRecord(rawEntry.message) || rawEntry.message.role !== "assistant") continue;
+
+    const msg = rawEntry.message;
+    const parsed = parseSessionUsage(msg.usage);
+    const configuredRef = formatSessionModelKey(msg.provider, msg.model);
+    const responseRef = formatSessionModelKey(msg.provider, msg.model, msg.responseModel);
+    mainTurns += 1;
+    recordByModel(byModelMap, configuredRef, parsed ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costTotal: 0 });
+
+    const matchesRouteTarget = routeTargets.has(configuredRef) || routeTargets.has(responseRef);
+    if (parsed?.hasReportedCost && sequentialSelection !== "other_model" && matchesRouteTarget) {
+      attributable.turns += 1;
+      attributable.input += parsed.input;
+      attributable.output += parsed.output;
+      attributable.cacheRead += parsed.cacheRead;
+      attributable.cacheWrite += parsed.cacheWrite;
+      attributable.cost += parsed.costTotal;
+    } else {
+      unattributedMainTurns += 1;
+    }
+  }
+
+  return { mainTurns, unattributedMainTurns, attributable, byModel: [...byModelMap.values()] };
+}
+
 export function computeRouteSessionStats(args: {
   entries: readonly RouteBranchEntryLike[];
   route: RouteDefinitionConfig;
   branchState?: TeaRouteBranchState;
   getModelCost?: (modelRef: string) => ModelCostRates | undefined;
 }): RouteSessionStats {
-  const byModelMap = new Map<string, RouteModelUsageBreakdown>();
-  const totals = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+  const usage = analyzeSessionUsage(args.entries);
+  const { mainTurns, unattributedMainTurns, attributable, byModel } = collectRoutedMainBreakdown(
+    args.entries,
+    args.route,
+  );
+  const savings = computePrimarySavings(attributable, args.getModelCost?.(args.route.primary.model));
 
-  for (const entry of args.entries) {
-    if (entry.type !== "message" || !isRecord(entry.message) || entry.message.role !== "assistant") continue;
-    const modelRef = resolveAssistantModelRef(entry.message);
-    const usage = extractUsageNumbers(entry.message);
-    totals.turns += 1;
-    totals.input += usage.input;
-    totals.output += usage.output;
-    totals.cacheRead += usage.cacheRead;
-    totals.cacheWrite += usage.cacheWrite;
-    totals.cost += usage.cost;
-
-    const existing = byModelMap.get(modelRef);
-    if (existing) {
-      existing.turns += 1;
-      existing.inputTokens += usage.input;
-      existing.outputTokens += usage.output;
-      existing.cacheReadTokens += usage.cacheRead;
-      existing.cacheWriteTokens += usage.cacheWrite;
-      existing.cost += usage.cost;
-    } else {
-      byModelMap.set(modelRef, {
-        modelRef,
-        turns: 1,
-        inputTokens: usage.input,
-        outputTokens: usage.output,
-        cacheReadTokens: usage.cacheRead,
-        cacheWriteTokens: usage.cacheWrite,
-        cost: usage.cost,
-      });
-    }
-  }
-
-  const savings = computePrimarySavings(totals, args.getModelCost?.(args.route.primary.model));
   return {
     routeId: args.route.id,
-    totalTurns: totals.turns,
-    totalCost: totals.cost,
-    byModel: [...byModelMap.values()],
+    totalTurns: mainTurns,
+    totalCost: usage.totals.cost,
+    mainCost: usage.mainTotals.cost,
+    subagentCost: usage.subagentTotals.cost,
+    auxiliaryCost: usage.auxiliaryTotals.cost,
+    sidecarCost: usage.sidecarTotals.cost,
+    subagentRequests: usage.subagentRequests,
+    auxiliaryRequests: usage.auxiliaryRequests,
+    attributableTurns: attributable.turns,
+    attributableCost: attributable.cost,
+    unattributedMainTurns,
+    usage,
+    byModel,
     ...savings,
     pin: args.branchState?.pin ?? "auto",
     ...(args.branchState?.tier !== undefined ? { currentTier: args.branchState.tier } : {}),
@@ -165,13 +272,15 @@ export function formatRouteStatusText(stats: RouteSessionStats, route: RouteDefi
   const lines = [
     `Route: tea/${safeId} (${safeName}) | pin: ${stats.pin}`,
     `Active: ${safeTier} -> ${safeModel}${safeEffort}`,
-    `Session: ${stats.totalTurns} turn(s) | actual cost: ${formatUsd(stats.totalCost)}`,
+    `Session: ${stats.totalTurns} turn(s) | total cost: ${formatUsd(stats.totalCost)} (main: ${formatUsd(stats.mainCost)}, subagents: ${formatUsd(stats.subagentCost)}, auxiliary: ${formatUsd(stats.auxiliaryCost)})`,
   ];
 
   if (stats.savingsStatus === "estimated" && stats.estimatedPrimaryOnlyCost !== null && stats.estimatedSavings !== null) {
     lines.push(
-      `Estimated primary-only: ${formatUsd(stats.estimatedPrimaryOnlyCost)} | savings: ${formatUsd(stats.estimatedSavings)}`,
+      `Estimated primary-only: ${formatUsd(stats.estimatedPrimaryOnlyCost)} | savings: ${formatUsd(stats.estimatedSavings)} (${stats.attributableTurns} attributable turn(s))`,
     );
+  } else if (stats.savingsUnavailableReason === "no_attributable_turns") {
+    lines.push("Estimated savings: unknown (no attributable route turns)");
   } else {
     lines.push("Estimated savings: unknown (primary model pricing unavailable)");
   }

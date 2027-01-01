@@ -603,14 +603,21 @@ describe("Slice A: Parallel Warmup Gate + AIMD 429 Adaptive Backoff", () => {
       mutated: false,
     });
 
+    const sharedModel = {
+      provider: "anthropic",
+      id: "claude-sonnet-4",
+      api: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com",
+    };
+
     const promise = runParallelReadonlySubagents({
       maxConcurrency: 3,
       warmupTimeoutMs: 5_000,
       staggerMs: 5,
       tasks: [
-        { id: "t1", request: { prompt: "p1", cwd: "/tmp", agentDir: "/tmp" } },
-        { id: "t2", request: { prompt: "p2", cwd: "/tmp", agentDir: "/tmp" } },
-        { id: "t3", request: { prompt: "p3", cwd: "/tmp", agentDir: "/tmp" } },
+        { id: "t1", request: { prompt: "p1", cwd: "/tmp", agentDir: "/tmp", model: sharedModel } },
+        { id: "t2", request: { prompt: "p2", cwd: "/tmp", agentDir: "/tmp", model: sharedModel } },
+        { id: "t3", request: { prompt: "p3", cwd: "/tmp", agentDir: "/tmp", model: sharedModel } },
       ],
       runner: async (req) => {
         launchOrder.push(req.prompt);
