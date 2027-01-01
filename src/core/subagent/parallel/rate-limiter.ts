@@ -105,6 +105,7 @@ export class ParallelRateLimitController {
   private readonly onStateChange?: () => void;
   private activeWorkers = 0;
   private readonly scopes = new Map<string, ScopeRateLimitState>();
+  private readonly blockedCooldownScopes = new Set<string>();
   private readonly waiters: Array<{ readonly scopeKey: string; readonly wake: () => void }> = [];
 
   constructor(options: {
@@ -149,25 +150,35 @@ export class ParallelRateLimitController {
     return Math.max(0, until - this.now());
   }
 
-  getNextCooldownDelayMs(scopeKeys: Iterable<string>): number | undefined {
-    const nowMs = this.now();
+  getNextCooldownDelayMs(scopeKeys: Iterable<string>, nowMs: number = this.now()): number | undefined {
     let minDelay: number | undefined;
+    let sawJustExpired = false;
     for (const key of scopeKeys) {
       const remaining = (this.scopes.get(key)?.cooldownUntilMs ?? 0) - nowMs;
-      if (remaining > 0 && (minDelay === undefined || remaining < minDelay)) minDelay = remaining;
+      if (remaining > 0) {
+        if (minDelay === undefined || remaining < minDelay) minDelay = remaining;
+      } else if (this.blockedCooldownScopes.has(key)) {
+        this.blockedCooldownScopes.delete(key);
+        sawJustExpired = true;
+      }
     }
-    return minDelay;
+    return sawJustExpired ? 0 : minDelay;
   }
 
-  canAcquireNow(scopeKey: string = DEFAULT_RATE_LIMIT_SCOPE): boolean {
+  canAcquireNow(scopeKey: string = DEFAULT_RATE_LIMIT_SCOPE, nowMs: number = this.now()): boolean {
     if (this.activeWorkers >= this.maxConcurrency) return false;
     const scope = this.scopes.get(scopeKey);
     if (!scope) return true;
-    return scope.cooldownUntilMs <= this.now() && scope.activeWorkers < scope.effectiveConcurrency;
+    if (scope.cooldownUntilMs > nowMs) {
+      this.blockedCooldownScopes.add(scopeKey);
+      return false;
+    }
+    this.blockedCooldownScopes.delete(scopeKey);
+    return scope.activeWorkers < scope.effectiveConcurrency;
   }
 
-  tryAcquire(scopeKey: string = DEFAULT_RATE_LIMIT_SCOPE): boolean {
-    if (!this.canAcquireNow(scopeKey)) return false;
+  tryAcquire(scopeKey: string = DEFAULT_RATE_LIMIT_SCOPE, nowMs: number = this.now()): boolean {
+    if (!this.canAcquireNow(scopeKey, nowMs)) return false;
     const scope = this.getOrCreateScope(scopeKey);
     this.activeWorkers += 1;
     scope.activeWorkers += 1;

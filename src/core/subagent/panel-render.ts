@@ -6,7 +6,7 @@ import {
   sanitizeRedactedMultilineText,
 } from "../guard/redacted-preview.js";
 import { sanitizeSubagentDisplayText, sumSubagentUsageTokens } from "./activity-log.js";
-import { formatSubagentArtifactLine, rewriteExpiredSpillPathsInText } from "./run-history.js";
+import { formatSubagentArtifactLine, formatSubagentSummaryPreview, rewriteExpiredSpillPathsInText } from "./run-history.js";
 import {
   FLOW_RAIL_COLS,
   FLOW_RAIL_MIN_PANEL_WIDTH,
@@ -145,7 +145,7 @@ function renderRunRow(row: SubagentDashboardRunRow, focused: boolean, width: num
     formatRelativeAge(h.completedAt, nowMs),
   ].filter(Boolean);
   const head = ` ${cursor} ${formatStatusInline(h.status, theme, STATUS_BADGE_WIDTH)} ${theme.bold(theme.fg(focused ? "accent" : "text", `#${h.id}`))} ${theme.fg("muted", `@${h.role}`)}`;
-  const preview = clipRedactedPreview(h.summary || h.prompt, 44);
+  const preview = formatSubagentSummaryPreview(h.summary || h.prompt, 44);
   const left = `${head}  ${theme.fg(focused ? "text" : "muted", preview)}`;
   return clamp(alignRow(left, theme.fg("dim", rightParts.join(" · ")), width), width);
 }
@@ -321,7 +321,7 @@ function buildPinnedDetailHeader(
   theme: FooterThemeAdapter,
   nowMs: number,
 ): string[] {
-  const promptText = clipRedactedPreview(row.item.prompt, Math.max(20, width - 12)) || "(empty)";
+  const promptText = formatSubagentSummaryPreview(row.item.prompt, Math.max(20, width - 12)) || "(empty)";
   if (row.kind === "running") {
     const r = row.item;
     const elapsed = formatSubagentDuration(Math.max(0, nowMs - r.startedAt));

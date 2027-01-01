@@ -10,6 +10,7 @@ import {
   type SubagentRunHistoryStore,
   formatSubagentArtifactLine,
   formatSubagentPartialBody,
+  formatSubagentSummaryPreview,
   rewriteExpiredSpillPathsInText,
 } from "../../core/subagent/run-history.js";
 import type { SubagentResult } from "../../core/subagent-policy.js";
@@ -98,7 +99,7 @@ function completeSubcommandId(
     if (!listResumable) return null;
     const items = listResumable()
       .filter((e) => e.messages.length > 0)
-      .map((e) => ({ value: e.id, label: `#${e.id}`, description: `@${e.role} · ${clipRedactedPreview(e.summary || e.prompt, 44)}` }));
+      .map((e) => ({ value: e.id, label: `#${e.id}`, description: `@${e.role} · ${formatSubagentSummaryPreview(e.summary || e.prompt, 44)}` }));
     return buildIdCompletions("resume", resumeMatch[1] ?? "", items);
   }
   const historyMatch = /^history\s+([\s\S]*)$/i.exec(prefix);
@@ -107,7 +108,7 @@ function completeSubcommandId(
     const items = sources.listHistory().map((e) => ({
       value: e.id,
       label: `#${e.id}`,
-      description: `@${e.role} · ${clipRedactedPreview(e.summary || e.prompt, 44)}`,
+      description: `@${e.role} · ${formatSubagentSummaryPreview(e.summary || e.prompt, 44)}`,
     }));
     return buildIdCompletions("history", historyMatch[1] ?? "", items);
   }
@@ -142,7 +143,11 @@ export function getSubagentArgumentCompletions(
   return candidates.length > 0 ? candidates : null;
 }
 
-export function formatHistorySummaryLine(entry: SubagentRunHistoryEntry, nowMs: number = Date.now()): string {
+export function formatHistorySummaryLine(
+  entry: SubagentRunHistoryEntry,
+  nowMs: number = Date.now(),
+  options?: { readonly checkArtifactAvailable?: (filePath: string) => boolean },
+): string {
   const statusLabel = formatSubagentStatusMeta(entry.status).label;
   const tok = sumSubagentUsageTokens(entry.usage);
   const badges = [
@@ -155,7 +160,7 @@ export function formatHistorySummaryLine(entry: SubagentRunHistoryEntry, nowMs: 
     formatSubagentDuration(entry.durationMs),
     formatRelativeAge(entry.completedAt, nowMs),
   ].filter(Boolean);
-  const preview = clipRedactedPreview(entry.summary || entry.prompt, 64);
+  const preview = formatSubagentSummaryPreview(entry.summary || entry.prompt, 64, options?.checkArtifactAvailable);
   const badgePart = badges.length > 0 ? ` ${badges.join(" ")}` : "";
   return `#${entry.id} [${entry.capability}]  ${statusLabel}${badgePart}  ${metrics.join(" ")}  ·  ${preview}`;
 }

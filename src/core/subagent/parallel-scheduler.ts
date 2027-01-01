@@ -325,13 +325,15 @@ export class ParallelWarmupGate {
 export class ParallelTaskQueue {
   private readonly pending: number[];
   private unfinished: number;
+  private readonly now?: () => number;
   private readonly waiters: Array<() => void> = [];
   private resolveDone: (() => void) | null = null;
   readonly donePromise: Promise<void>;
 
-  constructor(count: number) {
+  constructor(count: number, now?: () => number) {
     this.pending = Array.from({ length: count }, (_, idx) => idx);
     this.unfinished = count;
+    this.now = now;
     this.donePromise = new Promise<void>((resolve) => {
       if (count <= 0) resolve();
       else this.resolveDone = resolve;
@@ -367,50 +369,73 @@ export class ParallelTaskQueue {
     return rest;
   }
 
+  private resolveWakeDelayMs(
+    scanNowMs: number | undefined,
+    getNextWakeDelayMs?: (pendingIndices: readonly number[], nowMs?: number) => number | undefined,
+  ): number | undefined {
+    const raw = getNextWakeDelayMs?.(this.pending, scanNowMs);
+    if (raw === undefined || raw <= 0 || scanNowMs === undefined || !this.now) return raw;
+    const remainingNow = scanNowMs + raw - this.now();
+    return remainingNow <= 0 ? 0 : Math.min(raw, remainingNow);
+  }
+
+  private waitForWakeOrTimer(signal: AbortSignal | undefined, wakeDelayMs: number | undefined): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onWake = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        const pos = this.waiters.indexOf(onWake);
+        if (pos >= 0) this.waiters.splice(pos, 1);
+        cleanup();
+        resolve();
+      };
+      this.waiters.push(onWake);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (wakeDelayMs !== undefined && wakeDelayMs > 0) {
+        timer = setTimeout(() => {
+          const pos = this.waiters.indexOf(onWake);
+          if (pos >= 0) this.waiters.splice(pos, 1);
+          onWake();
+        }, wakeDelayMs);
+        timer.unref?.();
+      }
+    });
+  }
+
   async next<TClaim>(
     signal: AbortSignal | undefined,
-    tryClaim: (idx: number) => TClaim | undefined,
-    getNextWakeDelayMs?: (pendingIndices: readonly number[]) => number | undefined,
+    tryClaim: (idx: number, nowMs?: number) => TClaim | undefined,
+    getNextWakeDelayMs?: (pendingIndices: readonly number[], nowMs?: number) => number | undefined,
   ): Promise<{ readonly idx: number; readonly claim: TClaim } | undefined> {
+    let immediateRescans = 0;
     while (this.unfinished > 0) {
       if (signal?.aborted) return undefined;
+      const scanNowMs = this.now?.();
       for (let i = 0; i < this.pending.length; i += 1) {
         const idx = this.pending[i]!;
-        const claim = tryClaim(idx);
+        const claim = tryClaim(idx, scanNowMs);
         if (claim !== undefined) {
           this.pending.splice(i, 1);
           return { idx, claim };
         }
       }
-      const wakeDelayMs = getNextWakeDelayMs?.(this.pending);
-      if (wakeDelayMs !== undefined && wakeDelayMs <= 0) continue;
-      await new Promise<void>((resolve) => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const cleanup = () => {
-          if (timer !== undefined) clearTimeout(timer);
-          signal?.removeEventListener("abort", onAbort);
-        };
-        const onWake = () => {
-          cleanup();
-          resolve();
-        };
-        const onAbort = () => {
-          const pos = this.waiters.indexOf(onWake);
-          if (pos >= 0) this.waiters.splice(pos, 1);
-          cleanup();
-          resolve();
-        };
-        this.waiters.push(onWake);
-        signal?.addEventListener("abort", onAbort, { once: true });
-        if (wakeDelayMs !== undefined && wakeDelayMs > 0) {
-          timer = setTimeout(() => {
-            const pos = this.waiters.indexOf(onWake);
-            if (pos >= 0) this.waiters.splice(pos, 1);
-            onWake();
-          }, wakeDelayMs);
-          timer.unref?.();
+      let wakeDelayMs = this.resolveWakeDelayMs(scanNowMs, getNextWakeDelayMs);
+      if (wakeDelayMs !== undefined && wakeDelayMs <= 0) {
+        if (immediateRescans === 0) {
+          immediateRescans += 1;
+          continue;
         }
-      });
+        wakeDelayMs = 1;
+      }
+      immediateRescans = 0;
+      await this.waitForWakeOrTimer(signal, wakeDelayMs);
     }
     return undefined;
   }

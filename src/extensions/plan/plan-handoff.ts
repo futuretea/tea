@@ -143,14 +143,18 @@ export async function switchMainSessionModelProgrammatically(
   pi: ExtensionAPI,
   model: unknown,
   effort?: SubagentEffort,
+  onModelApplied?: () => void,
 ): Promise<boolean> {
   if (typeof pi.setModel !== "function") return false;
   const events = pi.events as { emit?: (name: string, payload?: unknown) => void } | undefined;
   events?.emit?.(PROGRAMMATIC_MODEL_SWITCH_EVENT, { active: true });
   try {
     const ok = await pi.setModel(model as Parameters<ExtensionAPI["setModel"]>[0]);
-    if (ok && effort && !isVirtualModelLike(model) && typeof pi.setThinkingLevel === "function") {
-      pi.setThinkingLevel(effort);
+    if (ok) {
+      onModelApplied?.();
+      if (effort && !isVirtualModelLike(model) && typeof pi.setThinkingLevel === "function") {
+        pi.setThinkingLevel(effort);
+      }
     }
     return ok;
   } finally {
@@ -238,6 +242,12 @@ export async function restorePlanLeaderModel(
   if (target.kind === "error") return { kind: "error", error: target.error };
   if (target.kind === "target") {
     return trySwitchRestoredLeader(pi, target.model, target.isRoute ? undefined : target.effort, target.modelRef, target.label);
+  }
+  if (deferredSwitch) {
+    return {
+      kind: "error",
+      error: `Deferred Leader model for team "${activeTeam.key}" is no longer available (no team leader or settings.json default model configured).`,
+    };
   }
   if (!state.previousMainModel) return { kind: "noop" };
   return restorePreviousMainModelTarget({ pi, ctx, prev: state.previousMainModel, routes: effective.routing.routes });

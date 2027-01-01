@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import type { SubagentCapability } from "../../config-schema.js";
 import { truncateHeadTail } from "../../guard/output-truncation.js";
+import { clipRedactedPreview } from "../../guard/redacted-preview.js";
 import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 import type { SubagentUsageTotals } from "../activity-log.js";
@@ -11,9 +12,11 @@ export const DEFAULT_PERSISTED_SUBAGENT_TTL_MS = 24 * 60 * 60 * 1_000;
 export const MAX_PERSISTED_SUBAGENT_SUMMARY_CHARS = 16_000;
 export const MAX_PERSISTED_SUBAGENT_PROMPT_CHARS = 8_000;
 export const MAX_SUBAGENT_ARTIFACTS = 16;
-const SPILL_PATH_RE = /(?:^|[\s"'`<>()[\]])(\/[^\s"'`<>()[\]]*tea-subagent-[A-Za-z0-9._-]+(?:\/output\.log|\.txt))(?=$|[\s"'`<>()[\].,;:])/g;
-const SPILL_SAVED_PHRASE_RE =
-  /(full output saved to\s+)(\/[^\s"'`<>()[\]]*tea-subagent-[A-Za-z0-9._-]+(?:\/output\.log|\.txt))(?=$|[\s"'`<>()[\].,;:])/gi;
+const SPILL_ANCHOR_RE = /tea-subagent-[A-Za-z0-9._-]{1,64}(?:\/output\.log|\.txt)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])/g;
+const SPILL_PREFIX_STOP_RE = /[\r\n\t"'`<>()[\]{},;:=|?!：，。、；！？（）【】《》“”‘’]/;
+const SPILL_CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
+const SPILL_SAVED_PHRASE_PREFIX_RE = /full output saved to\s+$/i;
+const MAX_SPILL_PATH_PREFIX_SCAN_CHARS = 1_024;
 
 export interface SubagentArtifactRef {
   readonly kind: "spill" | "file" | "output";
@@ -156,21 +159,130 @@ export function formatSubagentArtifactLine(
   return `[${ref.kind}] (${safeLabel} expired — temporary file cleaned up; summary retained)`;
 }
 
+interface SpillPathSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly path: string;
+}
+
+type SpillSlashKind = "skip_url" | "root_stop" | "root_continue" | "inner";
+
+function isPrecededBySlashSegment(text: string, slashIdx: number, minIndex: number): boolean {
+  for (let j = slashIdx - 1; j >= minIndex; j -= 1) {
+    const c = text[j]!;
+    if (c === "/") return true;
+    if (SPILL_PREFIX_STOP_RE.test(c)) return false;
+    if (/\s/.test(c)) {
+      if (j > minIndex && SPILL_CJK_CHAR_RE.test(text[j - 1]!)) continue;
+      return false;
+    }
+  }
+  return false;
+}
+
+function classifySpillSlash(
+  text: string,
+  i: number,
+  slashBeforeAnchor: number,
+  minIndex: number,
+): SpillSlashKind {
+  if (i > 1 && text[i - 1] === "/") {
+    if (text[i - 2] === ":") return "skip_url";
+    if (text[i - 2] === "/") return "root_stop";
+  }
+  const prev = i > 0 ? text[i - 1]! : "";
+  if (
+    i < slashBeforeAnchor &&
+    prev &&
+    SPILL_CJK_CHAR_RE.test(prev) &&
+    /[A-Za-z0-9]/.test(text[i + 1] ?? "") &&
+    !isPrecededBySlashSegment(text, i, minIndex)
+  ) {
+    return "root_stop";
+  }
+  return i === 0 || !/[A-Za-z0-9._/-]/.test(prev) ? "root_continue" : "inner";
+}
+
+function isSpillPrefixBoundary(text: string, i: number): boolean {
+  const ch = text[i]!;
+  if (SPILL_PREFIX_STOP_RE.test(ch)) return true;
+  if (/\s/.test(ch)) return text[i + 1] === "/" || /\s/.test(text[i + 1] ?? "");
+  return ch === "." && /\s/.test(text[i + 1] ?? "");
+}
+
+function findSpillPathStart(text: string, slashBeforeAnchor: number, minIndex: number): number {
+  const scanFloor = Math.max(minIndex, slashBeforeAnchor - MAX_SPILL_PATH_PREFIX_SCAN_CHARS);
+  let bestRootSlash = -1;
+  for (let i = slashBeforeAnchor; i >= scanFloor; i -= 1) {
+    if (text[i] === "/") {
+      const kind = classifySpillSlash(text, i, slashBeforeAnchor, scanFloor);
+      if (kind === "skip_url") return -1;
+      if (kind === "root_stop") return i;
+      if (kind === "root_continue") bestRootSlash = i;
+      continue;
+    }
+    if (isSpillPrefixBoundary(text, i)) break;
+  }
+  return bestRootSlash;
+}
+
+function findSpillPathSpans(text: string): SpillPathSpan[] {
+  if (!text || !text.includes("tea-subagent-")) return [];
+  const spans: SpillPathSpan[] = [];
+  SPILL_ANCHOR_RE.lastIndex = 0;
+  for (const match of text.matchAll(SPILL_ANCHOR_RE)) {
+    const anchorStart = match.index ?? -1;
+    if (anchorStart <= 0 || text[anchorStart - 1] !== "/") continue;
+    const minIndex = spans.length > 0 ? spans[spans.length - 1]!.end : 0;
+    const start = findSpillPathStart(text, anchorStart - 1, minIndex);
+    if (start < 0) continue;
+    const end = anchorStart + match[0].length;
+    if (start < minIndex) continue;
+    spans.push({ start, end, path: text.slice(start, end) });
+  }
+  return spans;
+}
+
 export function rewriteExpiredSpillPathsInText(
   text: string,
   checkAvailable: (filePath: string) => boolean = isSubagentArtifactAvailable,
 ): string {
-  if (!text || !text.includes("tea-subagent-")) return text;
-  SPILL_SAVED_PHRASE_RE.lastIndex = 0;
-  const afterPhrase = text.replace(SPILL_SAVED_PHRASE_RE, (full, _prefix: string, filePath: string) =>
-    checkAvailable(filePath) ? full : "full output expired (temporary file cleaned up)",
-  );
-  SPILL_PATH_RE.lastIndex = 0;
-  return afterPhrase.replace(SPILL_PATH_RE, (full, filePath: string) => {
-    if (checkAvailable(filePath)) return full;
-    const leading = full.slice(0, full.length - filePath.length);
-    return `${leading}[expired temporary output file]`;
-  });
+  const spans = findSpillPathSpans(text);
+  if (spans.length === 0) return text;
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    if (checkAvailable(span.path)) {
+      out += text.slice(cursor, span.end);
+      cursor = span.end;
+      continue;
+    }
+    const before = text.slice(cursor, span.start);
+    const phrase = SPILL_SAVED_PHRASE_PREFIX_RE.exec(before);
+    if (phrase) {
+      out += before.slice(0, before.length - phrase[0].length);
+      out += "full output expired (temporary file cleaned up)";
+    } else {
+      out += before;
+      out += "[expired temporary output file]";
+    }
+    cursor = span.end;
+  }
+  out += text.slice(cursor);
+  return out;
+}
+
+/**
+ * Validates and rewrites expired temporary spill paths BEFORE redacting and clipping
+ * a summary/prompt preview so CLI lists, tab completions, and TUI previews never leak
+ * dead spill paths (even partial prefixes split across the clip boundary).
+ */
+export function formatSubagentSummaryPreview(
+  text: string,
+  maxChars: number,
+  checkAvailable: (filePath: string) => boolean = isSubagentArtifactAvailable,
+): string {
+  return clipRedactedPreview(rewriteExpiredSpillPathsInText(text, checkAvailable), maxChars);
 }
 
 export function extractSubagentArtifactRefs(
@@ -185,9 +297,8 @@ export function extractSubagentArtifactRefs(
     seen.add(cleanPath);
     out.push({ kind: ref.kind, path: cleanPath, ...(ref.label ? { label: redactPersistedText(ref.label) } : {}) });
   }
-  SPILL_PATH_RE.lastIndex = 0;
-  for (const match of summary.matchAll(SPILL_PATH_RE)) {
-    const path = match[1]?.trim();
+  for (const span of findSpillPathSpans(summary)) {
+    const path = span.path.trim();
     if (!path || seen.has(path)) continue;
     seen.add(path);
     out.push({ kind: "spill", path, label: "spilled output" });

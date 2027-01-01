@@ -16,16 +16,25 @@ import {
   type resolveTeamTargetModel,
 } from "../../../core/config/routing/team-resolver.js";
 import { switchMainSessionModelProgrammatically } from "../../plan/plan-handoff.js";
-import { isPlanExtensionEnabled, persistSessionPlanState, readSessionPlanState } from "../../plan/plan-state.js";
 import {
+  type PlanBranchState,
+  isPlanExtensionEnabled,
+  persistSessionPlanState,
+  readSessionPlanState,
+} from "../../plan/plan-state.js";
+import {
+  type AdvisorBranchOverride,
+  persistSessionAdvisorOverride,
   readSessionAdvisorOverride,
   resolveEffectiveAdvisorState,
   syncAdvisorUiStatus,
-  updateSessionAdvisorOverride,
 } from "../advisor/state.js";
 import {
   TEAM_SESSION_CHANGED_EVENT,
+  type TeamSessionSelectionEntry,
   persistSessionTeamSelection,
+  readSessionTeamSelection,
+  resolveSessionTeam,
   resolveTeamLeaderSwitchTarget,
   syncTeamUiStatus,
 } from "./session-state.js";
@@ -36,6 +45,55 @@ function readNormalizedEffort(raw: unknown): SubagentEffort | undefined {
   if (typeof raw !== "string") return undefined;
   const lowered = raw.trim().toLowerCase();
   return VALID_EFFORT_SET.has(lowered) ? (lowered as SubagentEffort) : undefined;
+}
+
+interface SessionModelSnapshot {
+  readonly model: unknown;
+  readonly thinkingLevel?: SubagentEffort;
+}
+
+function captureSessionModelSnapshot(pi: ExtensionAPI, ctx: ExtensionContext): SessionModelSnapshot {
+  const thinkingLevel = readNormalizedEffort(
+    (ctx as { thinkingLevel?: unknown }).thinkingLevel ??
+      (typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined),
+  );
+  return { model: ctx.model, ...(thinkingLevel ? { thinkingLevel } : {}) };
+}
+
+function formatModelObjectRef(model: unknown): string {
+  const m = model as { provider?: unknown; id?: unknown } | undefined;
+  return typeof m?.provider === "string" && typeof m?.id === "string" && m.provider && m.id
+    ? `${m.provider}/${m.id}`
+    : "(none)";
+}
+
+async function rollbackModelSwitch(
+  pi: ExtensionAPI,
+  prev: SessionModelSnapshot,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  if (!prev.model) return { ok: false, reason: "no prior model snapshot to restore" };
+  const prevEffort = !isVirtualModelLike(prev.model) ? prev.thinkingLevel : undefined;
+  try {
+    const ok = await switchMainSessionModelProgrammatically(pi, prev.model, prevEffort);
+    return ok ? { ok: true } : { ok: false, reason: "setModel returned false while restoring prior model" };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function calibrateSessionTeamUi(
+  ctx: ExtensionContext,
+  teamConfig: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["team"],
+  env: NodeJS.ProcessEnv,
+): { readonly actualTeam: ResolvedActiveTeam; readonly calibrationError?: string } {
+  const actualTeam = resolveSessionTeam(ctx, teamConfig, env);
+  try {
+    syncTeamUiStatus(ctx, actualTeam, teamConfig);
+    syncAdvisorUiStatus(ctx, resolveEffectiveAdvisorState(ctx, env));
+    return { actualTeam };
+  } catch (err) {
+    return { actualTeam, calibrationError: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 function readActivePlanWorkerState(ctx: ExtensionContext, env: NodeJS.ProcessEnv) {
@@ -72,10 +130,7 @@ function isSessionAlreadyOnTarget(args: {
     );
   }
   if (isVirtualModelLike(ctx.model)) return false;
-  const currentEffort = readNormalizedEffort(
-    (ctx as { thinkingLevel?: unknown }).thinkingLevel ??
-      (typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined),
-  );
+  const currentEffort = captureSessionModelSnapshot(pi, ctx).thinkingLevel;
   const currentSig = resolveSessionPrimarySignature({
     sessionModel: ctx.model, sessionThinkingLevel: currentEffort, routes, registry: ctx.modelRegistry,
   });
@@ -107,13 +162,26 @@ export async function applyTeamLeaderToCurrentSession(args: {
   if (target.kind === "none") return { ok: true };
   if (isSessionAlreadyOnTarget({ pi, ctx, routes, resolved: target.resolved })) return { ok: true };
 
+  const prevSnapshot = captureSessionModelSnapshot(pi, ctx);
+  let modelMutated = false;
   let ok: boolean;
   try {
-    ok = await switchMainSessionModelProgrammatically(pi, target.model, target.isRoute ? undefined : target.effort);
+    ok = await switchMainSessionModelProgrammatically(
+      pi,
+      target.model,
+      target.isRoute ? undefined : target.effort,
+      () => { modelMutated = true; },
+    );
   } catch (err) {
+    const baseError = `Failed to switch main session model to ${target.modelRef}: ${err instanceof Error ? err.message : String(err)}`;
+    if (!modelMutated) return { ok: false, error: baseError };
+    const rb = await rollbackModelSwitch(pi, prevSnapshot);
+    calibrateSessionTeamUi(ctx, effective.team, env);
     return {
       ok: false,
-      error: `Failed to switch main session model to ${target.modelRef}: ${err instanceof Error ? err.message : String(err)}`,
+      error: rb.ok
+        ? `${baseError} (reverted to prior model).`
+        : `${baseError}; rollback failed: ${rb.reason} (active model: ${formatModelObjectRef(ctx.model)}).`,
     };
   }
   if (!ok) {
@@ -137,13 +205,14 @@ export type SwitchSessionTeamResult =
     }
   | { readonly ok: false; readonly error: string };
 
-function clearSessionAdvisorModelOverride(pi: ExtensionAPI, ctx: ExtensionContext): void {
+function clearSessionAdvisorModelOverride(pi: ExtensionAPI, ctx: ExtensionContext): boolean {
   const advisorOverride = readSessionAdvisorOverride(ctx);
-  if (!advisorOverride || (!("model" in advisorOverride) && !("effort" in advisorOverride))) return;
-  updateSessionAdvisorOverride(pi, ctx, { reset: true });
-  if (advisorOverride.enabled !== undefined) {
-    updateSessionAdvisorOverride(pi, ctx, { enabled: advisorOverride.enabled });
-  }
+  if (!advisorOverride || (!("model" in advisorOverride) && !("effort" in advisorOverride))) return false;
+  persistSessionAdvisorOverride(
+    pi,
+    advisorOverride.enabled !== undefined ? { enabled: advisorOverride.enabled } : { reset: true },
+  );
+  return true;
 }
 
 function resolveTargetTeamForSwitch(
@@ -157,7 +226,71 @@ function resolveTargetTeamForSwitch(
   return { ok: false, error: `Unknown team "${teamId}". Configured teams: ${available}.` };
 }
 
-function commitSessionTeamSwitch(args: {
+interface CommittedSwitchFlags {
+  teamEntry: boolean;
+  planEntry: boolean;
+  advisorEntry: boolean;
+}
+
+function tryRollbackStep(label: string, fn: () => void, failures: string[]): void {
+  try {
+    fn();
+  } catch (err) {
+    failures.push(`${label} rollback failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function resolveRestoreTeamId(
+  prevSelection: TeamSessionSelectionEntry | undefined,
+  prevActiveTeam: ResolvedActiveTeam,
+): string | null {
+  if (prevSelection !== undefined) return prevSelection.teamId;
+  return prevActiveTeam.scope === "default" ? null : prevActiveTeam.key;
+}
+
+async function rollbackFailedCommit(args: {
+  readonly pi: ExtensionAPI;
+  readonly ctx: ExtensionContext;
+  readonly env: NodeJS.ProcessEnv;
+  readonly teamConfig: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["team"];
+  readonly activeTeam: ResolvedActiveTeam;
+  readonly prevActiveTeam: ResolvedActiveTeam;
+  readonly prevTeamSelection: TeamSessionSelectionEntry | undefined;
+  readonly prevModelSnapshot: SessionModelSnapshot;
+  readonly prevPlanWorker: PlanBranchState | undefined;
+  readonly prevAdvisorOverride: AdvisorBranchOverride | undefined;
+  readonly modelSwitched: boolean;
+  readonly committed: CommittedSwitchFlags;
+  readonly err: unknown;
+}): Promise<string> {
+  const failures: string[] = [];
+  if (args.modelSwitched) {
+    const rb = await rollbackModelSwitch(args.pi, args.prevModelSnapshot);
+    if (!rb.ok) failures.push(`model rollback failed: ${rb.reason}`);
+  }
+  if (args.committed.teamEntry) {
+    const restoreId = resolveRestoreTeamId(args.prevTeamSelection, args.prevActiveTeam);
+    tryRollbackStep("team selection", () => persistSessionTeamSelection(args.pi, restoreId), failures);
+  }
+  if (args.committed.planEntry && args.prevPlanWorker) {
+    const prevPlan = args.prevPlanWorker;
+    tryRollbackStep("plan state", () => persistSessionPlanState(args.pi, prevPlan), failures);
+  }
+  if (args.committed.advisorEntry) {
+    const prevAdvisor = args.prevAdvisorOverride ?? { reset: true };
+    tryRollbackStep("advisor override", () => persistSessionAdvisorOverride(args.pi, prevAdvisor), failures);
+  }
+  const { actualTeam, calibrationError } = calibrateSessionTeamUi(args.ctx, args.teamConfig, args.env);
+  if (calibrationError) failures.push(`UI calibration failed: ${calibrationError}`);
+  const cause = args.err instanceof Error ? args.err.message : String(args.err);
+  const base = `Failed to commit team switch to "${args.activeTeam.key}": ${cause}`;
+  if (failures.length === 0) {
+    return `${base} (reverted to previous team "${actualTeam.key}").`;
+  }
+  return `${base}; rollback incomplete (${failures.join("; ")}; active team: "${actualTeam.key}", model: ${formatModelObjectRef(args.ctx.model)}).`;
+}
+
+function commitSwitchEntriesAndUi(args: {
   readonly pi: ExtensionAPI;
   readonly ctx: ExtensionContext;
   readonly env: NodeJS.ProcessEnv;
@@ -166,26 +299,28 @@ function commitSessionTeamSwitch(args: {
   readonly teamConfig: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["team"];
   readonly persistEntry: boolean;
   readonly skipModelSwitch: boolean;
+  readonly markDeferredPlanSwitch: boolean;
+  readonly prevPlanWorker: PlanBranchState | undefined;
+  readonly committed: CommittedSwitchFlags;
 }): void {
-  const { pi, ctx, env, teamId, activeTeam, teamConfig, persistEntry, skipModelSwitch } = args;
-  if (persistEntry) {
-    persistSessionTeamSelection(pi, teamId === null ? null : activeTeam.key);
+  if (args.persistEntry) {
+    persistSessionTeamSelection(args.pi, args.teamId === null ? null : args.activeTeam.key);
+    args.committed.teamEntry = true;
   }
-  if (!skipModelSwitch) {
-    const activePlanWorker = readActivePlanWorkerState(ctx, env);
-    if (activePlanWorker && !activePlanWorker.deferredLeaderSwitch) {
-      persistSessionPlanState(pi, { ...activePlanWorker, deferredLeaderSwitch: true });
+  if (!args.skipModelSwitch && args.prevPlanWorker) {
+    const hadDeferred = Boolean(args.prevPlanWorker.deferredLeaderSwitch);
+    if (args.markDeferredPlanSwitch !== hadDeferred) {
+      const { deferredLeaderSwitch: _prevDeferred, ...basePlanState } = args.prevPlanWorker;
+      persistSessionPlanState(
+        args.pi,
+        args.markDeferredPlanSwitch ? { ...basePlanState, deferredLeaderSwitch: true } : basePlanState,
+      );
+      args.committed.planEntry = true;
     }
   }
-  clearSessionAdvisorModelOverride(pi, ctx);
-  syncTeamUiStatus(ctx, activeTeam, teamConfig);
-  syncAdvisorUiStatus(ctx, resolveEffectiveAdvisorState(ctx, env));
-  const events = pi.events as { emit?: (name: string, payload?: unknown) => void } | undefined;
-  events?.emit?.(TEAM_SESSION_CHANGED_EVENT, {
-    teamId: activeTeam.profileId ?? null,
-    key: activeTeam.key,
-    scope: activeTeam.scope,
-  });
+  if (clearSessionAdvisorModelOverride(args.pi, args.ctx)) args.committed.advisorEntry = true;
+  syncTeamUiStatus(args.ctx, args.activeTeam, args.teamConfig);
+  syncAdvisorUiStatus(args.ctx, resolveEffectiveAdvisorState(args.ctx, args.env));
 }
 
 export async function switchSessionToTeamProfile(args: {
@@ -205,13 +340,40 @@ export async function switchSessionToTeamProfile(args: {
   if (!teamRes.ok) return teamRes;
   const { activeTeam } = teamRes;
 
+  const prevModelSnapshot = captureSessionModelSnapshot(pi, ctx);
+  const prevTeamSelection = readSessionTeamSelection(ctx);
+  const prevActiveTeam = resolveSessionTeam(ctx, effective.team, env);
+  const prevPlanWorker = readActivePlanWorkerState(ctx, env);
+  const prevAdvisorOverride = readSessionAdvisorOverride(ctx);
+
   // Validate target and complete model switch BEFORE mutating team state, advisor override, UI, or events.
   const leaderOutcome: SessionLeaderSwitchOutcome = skipModelSwitch
     ? { ok: true }
     : await applyTeamLeaderToCurrentSession({ pi, ctx, env, activeTeam, fallbackToSettingsDefault: true });
   if (!leaderOutcome.ok) return { ok: false, error: leaderOutcome.error };
 
-  commitSessionTeamSwitch({ pi, ctx, env, teamId, activeTeam, teamConfig: effective.team, persistEntry, skipModelSwitch });
+  const committed: CommittedSwitchFlags = { teamEntry: false, planEntry: false, advisorEntry: false };
+  try {
+    commitSwitchEntriesAndUi({
+      pi, ctx, env, teamId, activeTeam, teamConfig: effective.team, persistEntry, skipModelSwitch,
+      markDeferredPlanSwitch: Boolean(leaderOutcome.deferredForPlanWorker),
+      prevPlanWorker, committed,
+    });
+  } catch (err) {
+    const error = await rollbackFailedCommit({
+      pi, ctx, env, teamConfig: effective.team, activeTeam, prevActiveTeam, prevTeamSelection,
+      prevModelSnapshot, prevPlanWorker, prevAdvisorOverride,
+      modelSwitched: Boolean(leaderOutcome.switchedModelRef), committed, err,
+    });
+    return { ok: false, error };
+  }
+
+  const events = pi.events as { emit?: (name: string, payload?: unknown) => void } | undefined;
+  events?.emit?.(TEAM_SESSION_CHANGED_EVENT, {
+    teamId: activeTeam.profileId ?? null,
+    key: activeTeam.key,
+    scope: activeTeam.scope,
+  });
   return {
     ok: true,
     activeTeam,

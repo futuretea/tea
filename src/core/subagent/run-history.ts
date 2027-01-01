@@ -32,6 +32,7 @@ export {
   extractSubagentArtifactRefs,
   formatDuplicateDispatchMessage,
   formatSubagentArtifactLine,
+  formatSubagentSummaryPreview,
   isReadonlyPersistedCapability,
   isSubagentArtifactAvailable,
   rewriteExpiredSpillPathsInText,

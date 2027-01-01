@@ -286,14 +286,10 @@ function settleParallelSlotOutcome(
   wctx.accumulatedUsage[idx] = mergedUsage;
   wctx.accumulatedMutated[idx] = mergedMutated;
 
-  const canRetry429 =
-    !wctx.input.signal?.aborted &&
-    outcome.result.status === "error" &&
-    isRateLimitErrorMessage(outcome.result.error) &&
-    (wctx.retryCounts[idx] ?? 0) < wctx.maxRateLimitRetries;
-  if (canRetry429) {
+  const isRateLimited = outcome.result.status === "error" && isRateLimitErrorMessage(outcome.result.error);
+  if (isRateLimited) wctx.rateLimiter.recordRateLimit(outcome.result.error, scopeKey);
+  if (!wctx.input.signal?.aborted && isRateLimited && (wctx.retryCounts[idx] ?? 0) < wctx.maxRateLimitRetries) {
     wctx.retryCounts[idx] = (wctx.retryCounts[idx] ?? 0) + 1;
-    wctx.rateLimiter.recordRateLimit(outcome.result.error, scopeKey);
     liveItem.state = "queued";
     liveItem.lastActivity = "rate limited — retrying…";
     wctx.emitProgress();
@@ -362,23 +358,25 @@ async function runScheduledParallelWorker(wctx: ParallelWorkerContext): Promise<
   for (;;) {
     const picked = await wctx.queue.next(
       wctx.input.signal,
-      (idx) => {
+      (idx, scanNowMs) => {
+        const nowMs = scanNowMs ?? wctx.now();
         const scopeKey = wctx.scopeKeys[idx] ?? DEFAULT_RATE_LIMIT_SCOPE;
-        if (!wctx.rateLimiter.canAcquireNow(scopeKey)) return undefined;
+        if (!wctx.rateLimiter.canAcquireNow(scopeKey, nowMs)) return undefined;
         const claim = wctx.warmupGate.tryClaim(
           wctx.groupKeys[idx],
           (wctx.retryCounts[idx] ?? 0) > 0 || Boolean(wctx.staggerCompleted[idx]),
         );
         if (!claim) return undefined;
-        const needsStagger = claim.kind === "follow" && claim.staggerUntilMs !== undefined && claim.staggerUntilMs > wctx.now();
+        const needsStagger = claim.kind === "follow" && claim.staggerUntilMs !== undefined && claim.staggerUntilMs > nowMs;
         if (needsStagger) return { claim, preAcquired: false };
-        if (!wctx.rateLimiter.tryAcquire(scopeKey)) {
+        if (!wctx.rateLimiter.tryAcquire(scopeKey, nowMs)) {
           if (claim.kind === "lead") wctx.warmupGate.settleLeader(claim.groupKey, claim.token, false);
           return undefined;
         }
         return { claim, preAcquired: true };
       },
-      (pending) => wctx.rateLimiter.getNextCooldownDelayMs(pending.map((idx) => wctx.scopeKeys[idx] ?? DEFAULT_RATE_LIMIT_SCOPE)),
+      (pending, scanNowMs) =>
+        wctx.rateLimiter.getNextCooldownDelayMs(pending.map((idx) => wctx.scopeKeys[idx] ?? DEFAULT_RATE_LIMIT_SCOPE), scanNowMs),
     );
     if (!picked) break;
     await processScheduledTaskSlot(wctx, picked.idx, picked.claim.claim, picked.claim.preAcquired);
@@ -413,7 +411,7 @@ function createParallelWorkerContext(
       process.stderr.write(`[tea] parallel subagent progress observer error: ${msg}\n`);
     }
   };
-  const queue = new ParallelTaskQueue(input.tasks.length);
+  const queue = new ParallelTaskQueue(input.tasks.length, now);
   const warmupGate = new ParallelWarmupGate({
     enabled: maxConcurrency >= 2 && hasSharedParallelCacheGroup(groupKeys),
     groupKeys,
