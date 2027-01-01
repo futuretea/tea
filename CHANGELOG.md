@@ -2,6 +2,13 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.30.0] - 2027-01-01
+
+- Harden routing and team profile scheduling: canonicalize bare and mixed-case provider/model references across route validation, health cooldowns, retry escalation, `/route status`, and cost stats; guard dynamic team role alias lookups with `Object.hasOwn`; fall back cleanly to `settings.json` default models when switching to default or leaderless team profiles without mutating global settings; and skip global `team.leader` back-sync when cleared via a local tombstone.
+- Harden subagent persistence, spill handling, and stream guardrails: preserve single spill output paths across foreground, parallel, and background subagents without double-spilling; reject prototype keys (`__proto__`, `constructor`, `prototype`) in persisted subagent run lookups; exclude one-shot OpenAI Responses `response.in_progress` and `response.queued` events from keepalive dead-socket detection so long reasoning streams retain their full idle budget; and use own-property / null-prototype lookups in tool-call argument repair.
+- Fix Mode A prompt-cache alignment and surgical `/shake` projection: convert captured `AgentMessage[]` wire snapshots via Pi's `convertToLlm` before `streamSimple` in `PromptSuggestionController` so `custom` reminders (including Turn-1 `tea-date-notice`), `compactionSummary`, `branchSummary`, and included `bashExecution` entries stay KV-cache aligned with the main session; defer thinking/pairing stripping to the end of `/shake` message projection so same-delta `toolExchange` + `block`/`prose` splices address unshifted block indices while preserving inline `toolResult` images unless explicitly shaken.
+- Strengthen secret hygiene and footer telemetry parity: redact multi-line high-confidence secrets before newline flattening and truncation in model-catalog sync errors and prompt-suggestion footprints/shell calls so truncated PEM private keys never leak body lines, and align incremental TUI footer `latestPrefixDrift` filtering with full-scan session usage analytics.
+
 ## [0.29.0] - 2026-12-31
 
 - Add tiered mid-typing inline completion in `TeaPromptEditor` (`promptSuggestion.inline`: `auto` | `local` | `off`, default `auto`, controlled via `/suggestions inline`), combining 0ms local history/path/identifier completion with debounced fast-model AI suffix continuation beneath post-turn suggestions (`Tab`/`Right` to accept, `Esc` to dismiss), and preserve prompt suggestion context across compaction and compacted-session resume.
