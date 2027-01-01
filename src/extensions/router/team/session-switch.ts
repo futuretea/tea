@@ -209,7 +209,7 @@ export async function switchSessionToTeamProfile(args: {
         ctx,
         env,
         activeTeam,
-        fallbackToSettingsDefault: teamId === null,
+        fallbackToSettingsDefault: true,
       });
 
   syncTeamUiStatus(ctx, activeTeam, effective.team);

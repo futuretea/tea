@@ -257,32 +257,57 @@ function buildUserTierResult(
   return buildDecisionResult({ reason: "user", tier, modelRef: cfg.model, thinkingLevel: defaultTierEffort(cfg), source, reasonText, branchState, now });
 }
 
+function sameModelRefIgnoreCase(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+function modelRefMatchesConfigured(configuredRef: string, runtimeRef: string, allowBareSuffix: boolean): boolean {
+  const cfg = configuredRef.trim().toLowerCase();
+  const rt = runtimeRef.trim().toLowerCase();
+  if (!cfg || !rt) return false;
+  if (cfg === rt) return true;
+  if (!allowBareSuffix) return false;
+  const rtSlash = rt.indexOf("/");
+  if (!cfg.includes("/") && rtSlash > 0 && rtSlash < rt.length - 1) return rt.slice(rtSlash + 1) === cfg;
+  const cfgSlash = cfg.indexOf("/");
+  if (!rt.includes("/") && cfgSlash > 0 && cfgSlash < cfg.length - 1) return cfg.slice(cfgSlash + 1) === rt;
+  return false;
+}
+
 function matchEconomyOrPrimaryTier(
-  route: RouteDefinitionConfig, modelRef: string, thinkingLevel: SubagentEffort | undefined,
+  route: RouteDefinitionConfig, modelRef: string, thinkingLevel: SubagentEffort | undefined, allowBareSuffix: boolean,
 ): RouteTierName | undefined {
-  if (!route.economy) return modelRef === route.primary.model ? "primary" : undefined;
-  if (route.economy.model === route.primary.model) {
-    if (modelRef !== route.economy.model) return undefined;
+  const matchesPrimary = modelRefMatchesConfigured(route.primary.model, modelRef, allowBareSuffix);
+  if (!route.economy) return matchesPrimary ? "primary" : undefined;
+  const matchesEconomy = modelRefMatchesConfigured(route.economy.model, modelRef, allowBareSuffix);
+  if (sameModelRefIgnoreCase(route.economy.model, route.primary.model) || (matchesEconomy && matchesPrimary)) {
+    if (!matchesEconomy && !matchesPrimary) return undefined;
     const ecoEffort = defaultTierEffort(route.economy);
     const priEffort = defaultTierEffort(route.primary);
     if (ecoEffort === priEffort) return undefined;
     return thinkingLevel === ecoEffort ? "economy" : thinkingLevel === priEffort ? "primary" : undefined;
   }
-  if (modelRef === route.economy.model) return "economy";
-  return modelRef === route.primary.model ? "primary" : undefined;
+  if (matchesEconomy) return "economy";
+  return matchesPrimary ? "primary" : undefined;
+}
+
+function matchTierPass(
+  route: RouteDefinitionConfig, modelRef: string, thinkingLevel: SubagentEffort | undefined,
+  branchState: TeaRouteBranchState | undefined, allowBareSuffix: boolean,
+): { tier: RouteTierName; fallbackIndex?: number } | undefined {
+  const directTier = matchEconomyOrPrimaryTier(route, modelRef, thinkingLevel, allowBareSuffix);
+  if (directTier) return { tier: directTier };
+  const fbIdx = route.fallback.findIndex((fb) => modelRefMatchesConfigured(fb, modelRef, allowBareSuffix));
+  if (fbIdx < 0) return undefined;
+  const keptFb = branchState?.tier === "fallback" && branchState.fallbackIndex !== undefined ? route.fallback[branchState.fallbackIndex] : undefined;
+  const kept = keptFb !== undefined && modelRefMatchesConfigured(keptFb, modelRef, allowBareSuffix);
+  return { tier: "fallback", fallbackIndex: kept ? branchState!.fallbackIndex : fbIdx };
 }
 
 function inferTierFromSelection(
   route: RouteDefinitionConfig, modelRef: string, thinkingLevel: SubagentEffort | undefined, branchState?: TeaRouteBranchState,
 ): { tier: RouteTierName; fallbackIndex?: number } {
-  const directTier = matchEconomyOrPrimaryTier(route, modelRef, thinkingLevel);
-  if (directTier) return { tier: directTier };
-  const fbIdx = route.fallback.indexOf(modelRef);
-  if (fbIdx >= 0) {
-    const kept = branchState?.tier === "fallback" && branchState.fallbackIndex !== undefined && route.fallback[branchState.fallbackIndex] === modelRef;
-    return { tier: "fallback", fallbackIndex: kept ? branchState.fallbackIndex : fbIdx };
-  }
-  return { tier: branchState?.tier ?? "primary", fallbackIndex: branchState?.fallbackIndex };
+  return matchTierPass(route, modelRef, thinkingLevel, branchState, false) ?? matchTierPass(route, modelRef, thinkingLevel, branchState, true) ?? { tier: branchState?.tier ?? "primary", fallbackIndex: branchState?.fallbackIndex };
 }
 
 function applyCooldownRedirect(
@@ -305,7 +330,12 @@ function applyCooldownRedirect(
       healthTracker,
       now,
     )?.target;
-  if (!picked || (picked.tier === decision.tier && picked.modelRef === decision.modelRef && picked.fallbackIndex === decision.fallbackIndex)) {
+  if (
+    !picked ||
+    (picked.tier === decision.tier &&
+      sameModelRefIgnoreCase(picked.modelRef, decision.modelRef) &&
+      picked.fallbackIndex === decision.fallbackIndex)
+  ) {
     return decision;
   }
 

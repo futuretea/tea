@@ -104,23 +104,40 @@ function readPlanPhaseSafe(ctx: ExtensionContext, env: NodeJS.ProcessEnv): strin
   }
 }
 
+function canonicalRefOf(model: { readonly provider: string; readonly id: string }): string {
+  return `${model.provider}/${model.id}`;
+}
+
 function validateAllRouteTargets(
   route: RouteDefinitionConfig,
   registry: ExtensionContext["modelRegistry"],
-): { classifierModel?: PhysicalModel } {
-  const checks: Array<{ model: string; label: string }> = [
-    ...(route.economy ? [{ model: route.economy.model, label: `Route "${route.id}" economy` }] : []),
-    { model: route.primary.model, label: `Route "${route.id}" primary` },
-    ...route.fallback.map((model, i) => ({ model, label: `Route "${route.id}" fallback[${i}]` })),
-  ];
-  for (const check of checks) {
-    const res = resolvePhysicalRouteModel(check.model, registry, check.label);
-    if (!res.ok) throw new Error(res.error);
+): { canonicalRoute: RouteDefinitionConfig; classifierModel?: PhysicalModel } {
+  const primaryRes = resolvePhysicalRouteModel(route.primary.model, registry, `Route "${route.id}" primary`);
+  if (!primaryRes.ok) throw new Error(primaryRes.error);
+
+  let economy = route.economy;
+  if (route.economy) {
+    const ecoRes = resolvePhysicalRouteModel(route.economy.model, registry, `Route "${route.id}" economy`);
+    if (!ecoRes.ok) throw new Error(ecoRes.error);
+    economy = { ...route.economy, model: canonicalRefOf(ecoRes.model) };
   }
-  if (!route.classifier) return {};
+
+  const fallback = route.fallback.map((model, i) => {
+    const fbRes = resolvePhysicalRouteModel(model, registry, `Route "${route.id}" fallback[${i}]`);
+    if (!fbRes.ok) throw new Error(fbRes.error);
+    return canonicalRefOf(fbRes.model);
+  });
+
+  const canonicalRoute: RouteDefinitionConfig = {
+    ...route,
+    ...(economy ? { economy } : {}),
+    primary: { ...route.primary, model: canonicalRefOf(primaryRes.model) },
+    fallback,
+  };
+  if (!route.classifier) return { canonicalRoute };
   const clsRes = resolvePhysicalRouteModel(route.classifier.model, registry, `Route "${route.id}" classifier`);
   if (!clsRes.ok) throw new Error(clsRes.error);
-  return { classifierModel: clsRes.model as PhysicalModel };
+  return { canonicalRoute, classifierModel: clsRes.model as PhysicalModel };
 }
 
 function waitForStreamResult(
@@ -289,9 +306,9 @@ async function executeRouteRequest(
   const providerName = options?.providerName ?? VIRTUAL_ROUTE_PROVIDER;
   const virtualModelId = options?.virtualModelId ?? route.id;
   const noEconomy = Boolean(options?.noEconomy);
-  const { classifierModel } = validateAllRouteTargets(route, ctx.modelRegistry);
+  const { canonicalRoute, classifierModel } = validateAllRouteTargets(route, ctx.modelRegistry);
   const inputs = collectRouteContextInputs(
-    route,
+    canonicalRoute,
     request,
     ctx,
     env,
@@ -301,11 +318,11 @@ async function executeRouteRequest(
   );
   const { previous, failed } = extractRequestRefs(request);
   const callClassifier = maybeCreateClassifierCaller({
-    route, isUserReason: inputs.isUserReason, noEconomy, classifierModel, signal: request.signal, registry: ctx.modelRegistry,
+    route: canonicalRoute, isUserReason: inputs.isUserReason, noEconomy, classifierModel, signal: request.signal, registry: ctx.modelRegistry,
   });
 
   const decision = await evaluateRouteDecision({
-    route, reason: request.reason, branchEntries: inputs.branchEntries, messages: inputs.requestMessages,
+    route: canonicalRoute, reason: request.reason, branchEntries: inputs.branchEntries, messages: inputs.requestMessages,
     ...(previous ? { previous } : {}), ...(failed ? { failed } : {}),
     ...(inputs.branchState ? { branchState: inputs.branchState } : {}),
     planPhase: inputs.planPhase, workflowActive: inputs.workflowActive,

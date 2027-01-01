@@ -395,6 +395,23 @@ describe("Multi-team profiles: config merge, isolation, store, doctor, CLI & ses
     };
     expect(updatedRaw.team.profiles.claude.leader).toEqual({ model: "anthropic/claude-sonnet-4-6", effort: "medium" });
     expect(updatedRaw.team.profiles.codex.leader).toEqual({ model: "openai/gpt-5.4", effort: "medium" });
+
+    // When tea.local.json explicitly clears default profile leader (leader: null), back-sync MUST NOT overwrite shared tea.config.json
+    const localPath = join(teaHome, "tea.local.json");
+    writeFileSync(
+      localPath,
+      JSON.stringify({ team: { profiles: { claude: { leader: null } } } }),
+      "utf8",
+    );
+    clearEffectiveConfigCache();
+    const sharedBeforeNullSync = readFileSync(sharedPath, "utf8");
+    const localNullErr = await syncDeclaredTeamLeaderIfPresent(teaHome, env, "openai/gpt-5-mini", "low");
+    expect(localNullErr).toBeUndefined();
+    expect(readFileSync(sharedPath, "utf8")).toBe(sharedBeforeNullSync);
+    const localAfterNullSync = JSON.parse(readFileSync(localPath, "utf8")) as {
+      team: { profiles: { claude: { leader: unknown } } };
+    };
+    expect(localAfterNullSync.team.profiles.claude.leader).toBeNull();
   });
 
   it("persists profile CRUD and role updates atomically via team-store.ts", async () => {
@@ -815,7 +832,76 @@ describe("Multi-team profiles: config merge, isolation, store, doctor, CLI & ses
     expect(restored).toBe("openai/gpt-5.4 (medium)");
     expect((planHarness.ctx.model as RoutingModelDescriptor).id).toBe("gpt-5.4");
 
-    // 8. Deleting a nonexistent profile fails closed, and deleting default profile re-syncs settings.json
+    // 8. Switching to "default" or any leaderless profile falls back to settings.json default model without mutating settings.json
+    writeFileSync(
+      join(teaHome, "settings.json"),
+      JSON.stringify({ defaultProvider: "anthropic", defaultModel: "claude-opus-4-6", defaultThinkingLevel: "high" }),
+    );
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        team: {
+          profiles: {
+            codex: {
+              leader: { model: "openai/gpt-5.4", effort: "medium" },
+              worker: { model: "openai/gpt-5.4-codex", effort: "low" },
+            },
+            light: {
+              worker: { model: "openai/gpt-5-mini" },
+            },
+          },
+        },
+      }),
+    );
+    clearEffectiveConfigCache();
+
+    const leaderlessHarness = createFakeSessionHarness({ cwd: repo, initialModel: GPT5, initialEffort: "medium" });
+    registerTeamExtension(leaderlessHarness.pi, env);
+    const leaderlessCmd = leaderlessHarness.commands.get("team")!;
+    await leaderlessCmd.handler("use codex", leaderlessHarness.ctx);
+    expect((leaderlessHarness.ctx.model as RoutingModelDescriptor).id).toBe("gpt-5.4");
+
+    // `/team use default` must switch back to settings.json default model (anthropic/claude-opus-4-6 high)
+    await leaderlessCmd.handler("use default", leaderlessHarness.ctx);
+    expect((leaderlessHarness.ctx.model as RoutingModelDescriptor).id).toBe("claude-opus-4-6");
+    expect(leaderlessHarness.pi.getThinkingLevel()).toBe("high");
+
+    // Switch back to codex, then to leaderless named profile "light" -> also falls back to settings.json default model
+    await leaderlessCmd.handler("use codex", leaderlessHarness.ctx);
+    expect((leaderlessHarness.ctx.model as RoutingModelDescriptor).id).toBe("gpt-5.4");
+    await leaderlessCmd.handler("use light", leaderlessHarness.ctx);
+    expect((leaderlessHarness.ctx.model as RoutingModelDescriptor).id).toBe("claude-opus-4-6");
+    expect(leaderlessHarness.pi.getThinkingLevel()).toBe("high");
+
+    // Global settings.json remained untouched
+    const settingsPreserved = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as Record<string, unknown>;
+    expect(settingsPreserved.defaultProvider).toBe("anthropic");
+    expect(settingsPreserved.defaultModel).toBe("claude-opus-4-6");
+    expect(settingsPreserved.defaultThinkingLevel).toBe("high");
+
+    // Restore fixture config for step 9
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        team: {
+          leader: { model: "anthropic/claude-opus-4-6", effort: "high" },
+          default: "claude",
+          profiles: {
+            claude: {
+              leader: { model: "anthropic/claude-opus-4-6", effort: "high" },
+              worker: { model: "anthropic/claude-sonnet-4-6", effort: "medium" },
+            },
+            codex: {
+              leader: { model: "openai/gpt-5.4", effort: "medium" },
+              worker: { model: "openai/gpt-5.4-codex", effort: "low" },
+            },
+          },
+        },
+      }),
+    );
+    clearEffectiveConfigCache();
+
+    // 9. Deleting a nonexistent profile fails closed, and deleting default profile re-syncs settings.json
     writeFileSync(
       join(teaHome, "settings.json"),
       JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.4", defaultThinkingLevel: "medium" }),

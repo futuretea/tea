@@ -21,6 +21,7 @@ export async function syncDeclaredTeamLeaderIfPresent(
   effort?: SubagentEffort,
 ): Promise<string | undefined> {
   const defaultTeam = resolveDefaultTeamProfile(resolveGlobalTeamConfig(teaHome, env).team);
+  if (!defaultTeam.slots.leader?.model) return undefined;
   const sources = inspectTeamRoleLayerSources(teaHome, env, defaultTeam.profileId);
   if (!sources.shared.leader && !sources.local.leader) return undefined;
   const target = sources.local.leader ? "local" : "shared";
@@ -43,10 +44,10 @@ export async function syncDeclaredTeamLeaderEffortIfPresent(
   effort: SubagentEffort,
 ): Promise<string | undefined> {
   const defaultTeam = resolveDefaultTeamProfile(resolveGlobalTeamConfig(teaHome, env).team);
-  const sources = inspectTeamRoleLayerSources(teaHome, env, defaultTeam.profileId);
-  if (!sources.local.leader && !sources.shared.leader) return undefined;
   const leaderSlot = defaultTeam.slots.leader;
   if (!leaderSlot?.model || parseTeaRouteIdFromRef(leaderSlot.model)) return undefined;
+  const sources = inspectTeamRoleLayerSources(teaHome, env, defaultTeam.profileId);
+  if (!sources.local.leader && !sources.shared.leader) return undefined;
   return syncDeclaredTeamLeaderIfPresent(teaHome, env, leaderSlot.model, effort);
 }
 

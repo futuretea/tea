@@ -21,6 +21,11 @@ import {
   formatRouteExplainText,
   formatRouteStatusText,
 } from "../../src/core/config/routing/stats.js";
+import { RouteModelHealthTracker } from "../../src/core/config/routing/health.js";
+import { registerRouterExtension } from "../../src/extensions/router/index.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const CONTROL_CHAR_EXCEPT_NEWLINE_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
@@ -1183,5 +1188,144 @@ describe("routing session stats and explain formatting", () => {
       }),
     ).rejects.toMatchObject({ name: "AbortError" });
     expect(callClassifier).toHaveBeenCalledTimes(1);
+  });
+
+  it("canonicalizes bare model IDs and mixed-case provider/id refs across cooldown redirects, retry escalation, and /route status", async () => {
+    const bareRoute: RouteDefinitionConfig = {
+      id: "bare-ha",
+      name: "Bare HA Route",
+      economy: { model: "gpt-4.1-mini", effort: "low" },
+      primary: { model: "Claude-Sonnet-4-6", effort: "high" },
+      fallback: ["gpt-5", "Google/Gemini-2.5-Pro"],
+      primarySkills: [],
+      primaryPatterns: [],
+    };
+    const tracker = new RouteModelHealthTracker();
+    const t0 = 100_000;
+
+    // Runtime events always emit canonical provider/id
+    tracker.recordFailure("anthropic/claude-sonnet-4-6", { stopReason: "error", errorMessage: "429 rate_limit_error" }, t0);
+    tracker.recordFailure("openai/gpt-5", { stopReason: "error", errorMessage: "503 overloaded" }, t0);
+
+    // 1. User request targeting cooling bare primary must redirect to healthy fallback[1]
+    const redirected = await evaluateRouteDecision({
+      route: bareRoute,
+      reason: "user",
+      messages: [makeUserMessage("Refactor the config parser module")],
+      healthTracker: tracker,
+      now: t0 + 1_000,
+    });
+    expect(redirected.tier).toBe("fallback");
+    expect(redirected.fallbackIndex).toBe(1);
+    expect(redirected.modelRef).toBe("Google/Gemini-2.5-Pro");
+
+    // 2. Retry after fallback[0] (canonical openai/gpt-5) must advance to fallback[1], NOT loop on fallback[0]
+    const retried = await evaluateRouteDecision({
+      route: bareRoute,
+      reason: "retry",
+      failed: { modelRef: "openai/gpt-5", thinkingLevel: "high", stopReason: "error", errorMessage: "503 overloaded" },
+      healthTracker: tracker,
+      now: t0 + 2_000,
+    });
+    expect(retried.tier).toBe("fallback");
+    expect(retried.fallbackIndex).toBe(1);
+    expect(retried.modelRef).toBe("Google/Gemini-2.5-Pro");
+
+    // 3. Case-mismatched recordSuccess clears cooldown
+    tracker.recordFailure("google/gemini-2.5-pro", { stopReason: "error", errorMessage: "503 overloaded" }, t0 + 2_500);
+    expect(tracker.isCooling("Google/Gemini-2.5-Pro", t0 + 2_600)).toBe(true);
+    tracker.recordSuccess("Google/Gemini-2.5-Pro");
+    expect(tracker.isCooling("google/gemini-2.5-pro", t0 + 2_600)).toBe(false);
+
+    // 4. Stats attribution and Cooling: status line match canonical session messages against bare/mixed-case route targets
+    const stats = computeRouteSessionStats({
+      entries: [
+        makeAssistantUsageEntry({ provider: "openai", model: "gpt-4.1-mini", input: 10_000, output: 2_000, costTotal: 0.01 }),
+        makeAssistantUsageEntry({ provider: "anthropic", model: "claude-sonnet-4-6", input: 10_000, output: 2_000, costTotal: 0.06 }),
+      ],
+      route: bareRoute,
+      getModelCost: () => ({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }),
+    });
+    expect(stats.attributableTurns).toBe(2);
+    expect(stats.savingsStatus).toBe("estimated");
+    const statusText = formatRouteStatusText(stats, bareRoute, tracker.listCooling(t0 + 2_600));
+    expect(statusText).toContain("Cooling:");
+    expect(statusText).toContain("anthropic/claude-sonnet-4-6");
+
+    // 5. End-to-end router extension canonicalizes route targets via registry during route() and /route status
+    const teaHome = mkdtempSync(join(tmpdir(), "tea-rt-canon-"));
+    try {
+      writeFileSync(
+        join(teaHome, "tea.config.json"),
+        JSON.stringify({ routing: { routes: [bareRoute] } }),
+        "utf8",
+      );
+      const env = { ...process.env, TEA_HOME: teaHome };
+      const registeredRoutes = new Map<string, { route: (req: unknown, ctx: unknown) => Promise<unknown> }>();
+      const handlers = new Map<string, Array<(e: unknown, ctx: unknown) => unknown>>();
+      let routeCmdHandler: ((args: string, ctx: unknown) => Promise<void>) | undefined;
+      const notifications: string[] = [];
+      const models = [
+        { provider: "openai", id: "gpt-4.1-mini", api: "openai-responses", reasoning: false, cost: { input: 0.5, output: 1.5, cacheRead: 0, cacheWrite: 0 } },
+        { provider: "anthropic", id: "claude-sonnet-4-6", api: "anthropic-messages", reasoning: true, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } },
+        { provider: "openai", id: "gpt-5", api: "openai-responses", reasoning: true, cost: { input: 5, output: 15, cacheRead: 0, cacheWrite: 0 } },
+        { provider: "google", id: "gemini-2.5-pro", api: "google-gemini", reasoning: true, cost: { input: 2, output: 10, cacheRead: 0, cacheWrite: 0 } },
+      ];
+      const pi = {
+        registerVirtualModel(def: { id: string; route: (req: unknown, ctx: unknown) => Promise<unknown> }) {
+          registeredRoutes.set(def.id, def);
+        },
+        unregisterVirtualModel() {},
+        registerCommand(_name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+          routeCmdHandler = def.handler;
+        },
+        on(event: string, fn: (e: unknown, ctx: unknown) => unknown) {
+          const list = handlers.get(event) ?? [];
+          list.push(fn);
+          handlers.set(event, list);
+        },
+        appendEntry() {},
+        events: { emit() {} },
+      };
+      registerRouterExtension(pi as never, env);
+      const virtualModel = { provider: "tea", id: "bare-ha", api: "pi-virtual", reasoning: false };
+      const ctx = {
+        cwd: teaHome,
+        model: virtualModel,
+        modelRegistry: {
+          getAll: () => models,
+          hasConfiguredAuth: () => true,
+        },
+        sessionManager: {
+          getBranch: () => [
+            makeAssistantUsageEntry({ provider: "openai", model: "gpt-4.1-mini", input: 10_000, output: 2_000, costTotal: 0.01 }),
+          ],
+          getEntries: () => [
+            makeAssistantUsageEntry({ provider: "openai", model: "gpt-4.1-mini", input: 10_000, output: 2_000, costTotal: 0.01 }),
+          ],
+        },
+        ui: { notify: (msg: string) => notifications.push(msg) },
+      };
+      // Simulate unretried 429 on canonical primary anthropic/claude-sonnet-4-6
+      for (const fn of handlers.get("message_end") ?? []) {
+        fn({ message: { role: "assistant", provider: "anthropic", model: "claude-sonnet-4-6", stopReason: "error", errorMessage: "429 rate_limit_error" } }, ctx);
+      }
+      for (const fn of handlers.get("agent_settled") ?? []) fn({}, ctx);
+
+      const routed = (await registeredRoutes.get("bare-ha")!.route(
+        { reason: "user", messages: [makeUserMessage("Refactor the router module")] },
+        ctx,
+      )) as { model: { provider: string; id: string }; state?: { modelRef?: string; tier?: string } };
+      expect(`${routed.model.provider}/${routed.model.id}`).toBe("openai/gpt-5");
+      expect(routed.state?.tier).toBe("fallback");
+      expect(routed.state?.modelRef).toBe("openai/gpt-5");
+
+      await routeCmdHandler!("status", ctx);
+      const lastNotice = notifications.at(-1) ?? "";
+      expect(lastNotice).toContain("Cooling: anthropic/claude-sonnet-4-6");
+      expect(lastNotice).toContain("1 attributable turn(s)");
+    } finally {
+      rmSync(teaHome, { recursive: true, force: true });
+    }
   });
 });

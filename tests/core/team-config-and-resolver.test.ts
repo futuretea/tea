@@ -30,6 +30,7 @@ import {
   extractSkillFrontmatterRole,
   inferTeamSubagentRole,
   normalizeTeamRoleKey,
+  normalizeTeamSubagentRole,
 } from "../../src/core/config/routing/team-roles.js";
 import { discoverUnifiedSessionSkills } from "../../src/core/native-skills.js";
 import { loadSubagentRuntimeContext, prepareSubagentRequest } from "../../src/extensions/subagent/subagent-request.js";
@@ -280,6 +281,14 @@ describe("team inheritance DAG, multi-route resolution, Advisor auto-gate, and f
     expect(resolveInheritedTeamSlot({ team, role: "planReviewer" })).toMatchObject({ source: "inherited", inheritedFrom: "reviewer", slot: team.reviewer });
     expect(resolveInheritedTeamSlot({ team, role: "securityReviewer" })).toMatchObject({ source: "inherited", inheritedFrom: "reviewer", slot: team.reviewer });
     expect(resolveInheritedTeamSlot({ team, role: "fast" })).toEqual({ role: "fast", source: "unset" });
+
+    // Prototype keys must never resolve as team roles or card role mappings
+    for (const protoKey of ["constructor", "__proto__", "prototype", "toString", "valueOf"]) {
+      expect(normalizeTeamRoleKey(protoKey)).toBeUndefined();
+      expect(normalizeTeamSubagentRole(protoKey)).toBeUndefined();
+      expect(inferTeamSubagentRole({ cardName: protoKey })).toBeUndefined();
+      expect(extractSkillFrontmatterRole({ role: protoKey })).toBeUndefined();
+    }
   });
 
   it("enforces noEconomy for advisor/review roles, validates doctor checks, and supports HA economy-omitted routes", async () => {

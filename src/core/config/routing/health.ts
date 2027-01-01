@@ -191,6 +191,7 @@ export function assessStatelessRouteFailure(
 }
 
 interface InternalModelHealthRecord {
+  canonicalRef: string;
   kind: RouteFailureKind;
   consecutiveFailures: number;
   transientCount: number;
@@ -198,6 +199,10 @@ interface InternalModelHealthRecord {
   cooldownUntilMs?: number;
   retryAfterRespected: boolean;
   lastError?: string;
+}
+
+function normalizeHealthModelKey(modelRef: string): string {
+  return modelRef.trim().toLowerCase();
 }
 
 export interface RouteModelHealthTrackerOptions {
@@ -222,13 +227,26 @@ export class RouteModelHealthTracker {
     this.transientWindowMs = Math.max(1_000, options.transientWindowMs ?? TRANSIENT_NETWORK_WINDOW_MS);
   }
 
-  private pruneExpiredRecord(modelRef: string, nowMs: number): InternalModelHealthRecord | undefined {
-    const rec = this.records.get(modelRef);
+  private resolveLookupKey(modelRef: string): string {
+    const key = normalizeHealthModelKey(modelRef);
+    if (!key || this.records.has(key) || key.includes("/")) return key;
+    const suffix = `/${key}`;
+    let matchedKey: string | undefined;
+    for (const existingKey of this.records.keys()) {
+      if (!existingKey.endsWith(suffix)) continue;
+      if (matchedKey !== undefined) return key; // Ambiguous across multiple tracked providers
+      matchedKey = existingKey;
+    }
+    return matchedKey ?? key;
+  }
+
+  private pruneExpiredRecord(modelKey: string, nowMs: number): InternalModelHealthRecord | undefined {
+    const rec = this.records.get(modelKey);
     if (!rec) return undefined;
     const coolingActive = rec.cooldownUntilMs !== undefined && rec.cooldownUntilMs > nowMs;
     const transientActive = rec.transientCount > 0 && nowMs - rec.lastTransientAtMs < this.transientWindowMs;
     if (!coolingActive && !transientActive) {
-      this.records.delete(modelRef);
+      this.records.delete(modelKey);
       return undefined;
     }
     if (!coolingActive) rec.cooldownUntilMs = undefined;
@@ -236,9 +254,9 @@ export class RouteModelHealthTracker {
     return rec;
   }
 
-  private saveRecord(modelRef: string, rec: InternalModelHealthRecord): void {
-    this.records.delete(modelRef);
-    this.records.set(modelRef, rec);
+  private saveRecord(modelKey: string, rec: InternalModelHealthRecord): void {
+    this.records.delete(modelKey);
+    this.records.set(modelKey, rec);
     if (this.records.size > MAX_TRACKED_MODELS) {
       const oldest = this.records.keys().next().value;
       if (oldest !== undefined) this.records.delete(oldest);
@@ -246,7 +264,8 @@ export class RouteModelHealthTracker {
   }
 
   private recordTransientFailure(
-    modelRef: string,
+    modelKey: string,
+    canonicalRef: string,
     prev: InternalModelHealthRecord | undefined,
     lastError: string | undefined,
     nowMs: number,
@@ -254,7 +273,8 @@ export class RouteModelHealthTracker {
     const withinWindow = prev !== undefined && nowMs - prev.lastTransientAtMs < this.transientWindowMs;
     const transientCount = withinWindow ? prev.transientCount + 1 : 1;
     if (transientCount <= this.transientSameModelRetries) {
-      this.saveRecord(modelRef, {
+      this.saveRecord(modelKey, {
+        canonicalRef,
         kind: "transient_network",
         consecutiveFailures: prev?.consecutiveFailures ?? 0,
         transientCount,
@@ -277,7 +297,8 @@ export class RouteModelHealthTracker {
       this.maxCooldownMs,
     );
     const cooldownUntilMs = nowMs + cooldownMs;
-    this.saveRecord(modelRef, {
+    this.saveRecord(modelKey, {
+      canonicalRef,
       kind: "transient_network",
       consecutiveFailures,
       transientCount,
@@ -306,10 +327,13 @@ export class RouteModelHealthTracker {
       };
     }
 
-    const prev = this.pruneExpiredRecord(modelRef, nowMs);
+    const canonicalRef = modelRef.trim();
+    const modelKey = this.resolveLookupKey(canonicalRef);
+    const prev = this.pruneExpiredRecord(modelKey, nowMs);
+    const effectiveCanonical = prev?.canonicalRef ?? canonicalRef;
     const lastError = sanitizeErrorPreview(failed?.errorMessage);
     if (kind === "transient_network") {
-      return this.recordTransientFailure(modelRef, prev, lastError, nowMs);
+      return this.recordTransientFailure(modelKey, effectiveCanonical, prev, lastError, nowMs);
     }
 
     if (kind === "unknown") {
@@ -328,7 +352,8 @@ export class RouteModelHealthTracker {
     const cooldownUntilMs = cooldownMs > 0 ? nowMs + cooldownMs : undefined;
 
     if (cooldownUntilMs !== undefined) {
-      this.saveRecord(modelRef, {
+      this.saveRecord(modelKey, {
+        canonicalRef: effectiveCanonical,
         kind,
         consecutiveFailures,
         transientCount: 0,
@@ -338,7 +363,7 @@ export class RouteModelHealthTracker {
         ...(lastError ? { lastError } : {}),
       });
     } else {
-      this.records.delete(modelRef);
+      this.records.delete(modelKey);
     }
 
     const suffix = retryAfterMs !== undefined ? `Retry-After ${Math.ceil(cooldownMs / 1_000)}s` : `${Math.ceil(cooldownMs / 1_000)}s cooldown`;
@@ -353,17 +378,26 @@ export class RouteModelHealthTracker {
   }
 
   recordSuccess(modelRef: string): void {
-    this.records.delete(modelRef);
+    const key = normalizeHealthModelKey(modelRef);
+    if (!key) return;
+    this.records.delete(key);
+    const resolvedKey = this.resolveLookupKey(modelRef);
+    if (resolvedKey !== key) this.records.delete(resolvedKey);
+    const slashIdx = key.indexOf("/");
+    if (slashIdx > 0 && slashIdx < key.length - 1) {
+      this.records.delete(key.slice(slashIdx + 1));
+    }
   }
 
   getStatus(modelRef: string, nowMs = Date.now()): RouteModelHealthSnapshot {
-    const rec = this.pruneExpiredRecord(modelRef, nowMs);
+    const key = this.resolveLookupKey(modelRef);
+    const rec = this.pruneExpiredRecord(key, nowMs);
     if (!rec) {
       return { modelRef, status: "healthy", consecutiveFailures: 0, remainingCooldownMs: 0 };
     }
     if (rec.cooldownUntilMs !== undefined && rec.cooldownUntilMs > nowMs) {
       return {
-        modelRef,
+        modelRef: rec.canonicalRef,
         status: "cooling",
         kind: rec.kind,
         consecutiveFailures: rec.consecutiveFailures,
@@ -374,7 +408,7 @@ export class RouteModelHealthTracker {
       };
     }
     return {
-      modelRef,
+      modelRef: rec.canonicalRef,
       status: "degraded",
       kind: rec.kind,
       consecutiveFailures: rec.consecutiveFailures,

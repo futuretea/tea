@@ -66,10 +66,21 @@ function isValidRate(value: unknown): value is number {
 }
 
 function buildRouteTargetModelSet(route: RouteDefinitionConfig): Set<string> {
-  const targets = new Set<string>([route.primary.model]);
-  if (route.economy?.model) targets.add(route.economy.model);
-  for (const fb of route.fallback) targets.add(fb);
+  const targets = new Set<string>([route.primary.model.trim().toLowerCase()]);
+  if (route.economy?.model) targets.add(route.economy.model.trim().toLowerCase());
+  for (const fb of route.fallback) targets.add(fb.trim().toLowerCase());
   return targets;
+}
+
+function matchesRouteTargetSet(targets: ReadonlySet<string>, modelRef: string): boolean {
+  const lower = modelRef.trim().toLowerCase();
+  if (!lower) return false;
+  if (targets.has(lower)) return true;
+  const slashIdx = lower.indexOf("/");
+  if (slashIdx > 0 && slashIdx < lower.length - 1) {
+    return targets.has(lower.slice(slashIdx + 1));
+  }
+  return false;
 }
 
 function classifyProviderModelSelection(
@@ -207,7 +218,8 @@ function collectRoutedMainBreakdown(
     mainTurns += 1;
     recordByModel(byModelMap, configuredRef, parsed ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costTotal: 0 });
 
-    const matchesRouteTarget = routeTargets.has(configuredRef) || routeTargets.has(responseRef);
+    const matchesRouteTarget =
+      matchesRouteTargetSet(routeTargets, configuredRef) || matchesRouteTargetSet(routeTargets, responseRef);
     if (parsed?.hasReportedCost && sequentialSelection !== "other_model" && matchesRouteTarget) {
       attributable.turns += 1;
       attributable.input += parsed.input;
@@ -269,7 +281,7 @@ function formatCoolingModelsLine(
 ): string | undefined {
   if (!coolingModels?.length) return undefined;
   const routeTargets = buildRouteTargetModelSet(route);
-  const relevant = coolingModels.filter((c) => c.status === "cooling" && routeTargets.has(c.modelRef));
+  const relevant = coolingModels.filter((c) => c.status === "cooling" && matchesRouteTargetSet(routeTargets, c.modelRef));
   if (relevant.length === 0) return undefined;
   const summary = relevant
     .map((c) => `${sanitizeTerminalInlineText(c.modelRef)} (${c.kind ?? "failure"}, ${Math.max(1, Math.ceil(c.remainingCooldownMs / 1_000))}s left)`)

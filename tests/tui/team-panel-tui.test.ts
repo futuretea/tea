@@ -3,17 +3,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
+import { clearEffectiveConfigCache } from "../../src/core/config/config-cache.js";
 import { VIRTUAL_MODEL_API, VIRTUAL_ROUTE_PROVIDER } from "../../src/core/config/routing/config.js";
 import { renderTeamPanel } from "../../src/core/tui/team/panel-render.js";
-import { type TeamPanelHitMap, type TeamPanelSnapshot, TeamPanelState } from "../../src/core/tui/team/panel-state.js";
+import { type TeamPanelBanner, type TeamPanelHitMap, type TeamPanelSnapshot, TeamPanelState } from "../../src/core/tui/team/panel-state.js";
 import { type FooterThemeAdapter, measureVisibleWidth } from "../../src/core/tui/tui-primitives.js";
 import { registerTeamExtension } from "../../src/extensions/router/team/index.js";
 import { buildTeamPanelSnapshot, openTeamPanel } from "../../src/extensions/router/team/panel-host.js";
+import { handleTeamProfileAction } from "../../src/extensions/router/team/profile-actions.js";
+import { handleDeleteRouteAction, handleRouteEditorAction } from "../../src/extensions/router/team/route-editor-host.js";
 import { renderInVirtualTerminal } from "./virtual-terminal.js";
 
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
+  clearEffectiveConfigCache();
   while (cleanups.length > 0) cleanups.pop()?.();
 });
 
@@ -453,5 +457,224 @@ describe("/team extension live host, persistence, CLI subcommands, and lifecycle
     const editorShort = renderTeamPanel(state, 100, ANSI_THEME, { terminalRows: 12 });
     expect(editorShort.length).toBeLessThanOrEqual(12);
     expect(editorShort.join("\n")).toContain("›");
+  });
+
+  it("executes live route-editor-host and profile-actions mutations: save, reconcile, in-use refusal, cross-layer warnings, default cleanup, and stale guards", async () => {
+    const teaHome = makeTempDir("tea-panel-hosts-home-");
+    const repo = makeTempDir("tea-panel-hosts-repo-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+
+    writeFileSync(
+      join(teaHome, "settings.json"),
+      JSON.stringify({ defaultProvider: "anthropic", defaultModel: "claude-opus-4-6", defaultThinkingLevel: "high" }),
+      "utf8",
+    );
+    writeFileSync(
+      join(teaHome, "tea.config.json"),
+      JSON.stringify({
+        routing: {
+          routes: [
+            {
+              id: "shared-ha",
+              name: "Shared HA",
+              primary: { model: "anthropic/claude-opus-4-6", effort: "high" },
+              fallback: ["openai/gpt-5.4"],
+            },
+          ],
+        },
+        team: {
+          default: "claude",
+          profiles: {
+            claude: {
+              name: "Claude",
+              leader: { model: "anthropic/claude-opus-4-6", effort: "high" },
+              worker: { model: "tea/shared-ha" },
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const physicalModels = [
+      { provider: "anthropic", id: "claude-opus-4-6", name: "Opus", reasoning: true, api: "anthropic-messages" },
+      { provider: "openai", id: "gpt-5.4", name: "GPT-5.4", reasoning: true, api: "openai-responses" },
+      { provider: "anthropic", id: "claude-haiku-4-5", name: "Haiku", reasoning: false, api: "anthropic-messages" },
+    ];
+    const registeredVirtuals = new Map<string, { provider: string; id: string; name?: string; api: string; reasoning: boolean }>();
+    registeredVirtuals.set("shared-ha", { provider: VIRTUAL_ROUTE_PROVIDER, id: "shared-ha", name: "Shared HA", api: VIRTUAL_MODEL_API, reasoning: false });
+    let currentModel: { provider: string; id: string; api?: string; reasoning?: boolean } = physicalModels[0]!;
+    let currentEffort = "high";
+    const entries: Array<{ type: string; customType: string; data: unknown }> = [];
+    const banners: Array<TeamPanelBanner | undefined> = [];
+    const statuses = new Map<string, string | undefined>();
+
+    const pi = {
+      registerVirtualModel(def: { provider: string; id: string; name?: string }) {
+        registeredVirtuals.set(def.id, { ...def, api: VIRTUAL_MODEL_API, reasoning: false });
+      },
+      unregisterVirtualModel(_provider: string, id: string) {
+        registeredVirtuals.delete(id);
+      },
+      appendEntry(customType: string, data: unknown) {
+        entries.push({ type: "custom", customType, data });
+      },
+      async setModel(m: { provider: string; id: string; api?: string; reasoning?: boolean }) {
+        currentModel = m;
+        return true;
+      },
+      setThinkingLevel(level: string) {
+        currentEffort = level;
+      },
+      getThinkingLevel: () => currentEffort,
+      events: { emit() {}, on: () => () => {} },
+    } as unknown as ExtensionAPI;
+
+    const allModels = () => [...physicalModels, ...registeredVirtuals.values()];
+    const ctx = {
+      cwd: repo,
+      hasUI: true,
+      mode: "tui",
+      get model() {
+        return currentModel;
+      },
+      get thinkingLevel() {
+        return currentEffort;
+      },
+      modelRegistry: {
+        getAll: allModels,
+        find: (p: string, id: string) => allModels().find((m) => m.provider === p && m.id === id),
+        hasConfiguredAuth: () => true,
+      },
+      sessionManager: { getBranch: () => entries, getEntries: () => entries },
+      ui: {
+        notify() {},
+        setStatus: (k: string, v: string | undefined) => statuses.set(k, v),
+        // Used by openGroupedModelPicker during route_pick_model: select Haiku (non-reasoning) immediately
+        async custom<T>(factory: (tui: { requestRender(): void }, theme: FooterThemeAdapter, kb: unknown, done: (v: T) => void) => { handleInput(k: string): void; render(w: number): string[] }) {
+          return await new Promise<T>((resolve) => {
+            const comp = factory({ requestRender() {} }, ANSI_THEME, {}, (val) => resolve(val));
+            comp.handleInput("h");
+            comp.handleInput("a");
+            comp.handleInput("i");
+            comp.handleInput("k");
+            comp.handleInput("u");
+            comp.handleInput("\r");
+          });
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const state = new TeamPanelState(buildTeamPanelSnapshot({ ctx, env, saveTarget: "local" }));
+    let isCurrentFlag = true;
+    const makeRouteHost = (saveTarget: "local" | "shared") => ({
+      pi,
+      ctx,
+      env,
+      saveTarget,
+      state,
+      signal: new AbortController().signal,
+      isCurrent: () => isCurrentFlag,
+      refreshPanel: (banner?: TeamPanelBanner) => {
+        banners.push(banner);
+        state.updateSnapshot(buildTeamPanelSnapshot({ ctx, env, saveTarget }), banner);
+      },
+    });
+
+    // 1. route_pick_model clears incompatible effort when switching primary to non-reasoning model, then route_step_effort reports unsupported
+    state.openRouteEditor(
+      { id: "fast-ha", name: "Fast HA", primary: { model: "anthropic/claude-opus-4-6", effort: "high" }, fallback: [], primarySkills: [], primaryPatterns: [] },
+      [],
+    );
+    await handleRouteEditorAction(makeRouteHost("local"), { kind: "route_pick_model", field: "primary" });
+    expect(state.routeEditor?.draft.primaryModel).toBe("anthropic/claude-haiku-4-5");
+    expect(state.routeEditor?.draft.primaryEffort).toBeUndefined();
+    await handleRouteEditorAction(makeRouteHost("local"), { kind: "route_step_effort", field: "primary", delta: 1 });
+    expect(state.routeEditor?.error).toContain("does not support configurable effort");
+
+    // 2. route_save persists new route to tea.local.json and reconciles registered virtual models live
+    await handleRouteEditorAction(makeRouteHost("local"), {
+      kind: "route_save",
+      route: {
+        id: "fast-ha",
+        name: "Fast HA",
+        primary: { model: "openai/gpt-5.4", effort: "medium" },
+        fallback: ["anthropic/claude-haiku-4-5"],
+        primarySkills: [],
+        primaryPatterns: [],
+      },
+    });
+    expect(state.routeEditor).toBeNull();
+    expect(registeredVirtuals.has("fast-ha")).toBe(true);
+    expect(banners.at(-1)?.level).toBe("info");
+
+    // 3. handleDeleteRouteAction refuses deletion while route is referenced by a team role
+    await handleDeleteRouteAction(makeRouteHost("shared"), "shared-ha");
+    expect(banners.at(-1)?.level).toBe("warning");
+    expect(banners.at(-1)?.text).toContain("Cannot delete tea/shared-ha");
+    expect(registeredVirtuals.has("shared-ha")).toBe(true);
+
+    // 4. handleDeleteRouteAction warns on cross-layer shadowing when deleting a shared route from local scope
+    await handleDeleteRouteAction(makeRouteHost("local"), "fast-ha");
+    expect(banners.at(-1)?.level).toBe("info");
+    expect(registeredVirtuals.has("fast-ha")).toBe(false);
+    // Add an unused shared route and try deleting from local scope -> cross-layer warning
+    await handleRouteEditorAction(makeRouteHost("shared"), {
+      kind: "route_save",
+      route: { id: "shared-unused", name: "Unused Shared", primary: { model: "openai/gpt-5.4" }, fallback: [], primarySkills: [], primaryPatterns: [] },
+    });
+    await handleDeleteRouteAction(makeRouteHost("local"), "shared-unused");
+    expect(banners.at(-1)?.level).toBe("warning");
+    expect(banners.at(-1)?.text).toContain("tea.config.json");
+    expect(registeredVirtuals.has("shared-unused")).toBe(true);
+
+    // 5. handleTeamProfileAction: profile_save copies slots, activates new profile, and switches to Team tab
+    let profileChangedCount = 0;
+    const makeProfileHost = (saveTarget: "local" | "shared") => ({
+      pi,
+      ctx,
+      env,
+      saveTarget,
+      state,
+      isCurrent: () => isCurrentFlag,
+      refreshPanel: (banner?: TeamPanelBanner) => {
+        banners.push(banner);
+        state.updateSnapshot(buildTeamPanelSnapshot({ ctx, env, saveTarget }), banner);
+      },
+      onProfilesChanged: () => {
+        profileChangedCount += 1;
+      },
+    });
+    state.tab = "profiles";
+    await handleTeamProfileAction(makeProfileHost("local"), {
+      kind: "profile_save",
+      id: "codex-copy",
+      name: "Codex Copy",
+      copyFrom: "claude",
+    });
+    expect(state.tab).toBe("team");
+    expect(state.snapshot.activeTeamKey).toBe("codex-copy");
+    expect(profileChangedCount).toBe(1);
+
+    // 6. set_default_profile updates team.default and syncs settings.json; delete_profile warns on cross-layer shared profile
+    await handleTeamProfileAction(makeProfileHost("local"), { kind: "set_default_profile", profileId: "codex-copy" });
+    expect(banners.at(-1)?.level).toBe("info");
+    await handleTeamProfileAction(makeProfileHost("local"), { kind: "delete_profile", profileId: "claude" });
+    expect(banners.at(-1)?.level).toBe("warning");
+    expect(banners.at(-1)?.text).toContain("tea.config.json");
+
+    // 7. Deleting active default local profile clears dangling team.default, re-syncs settings.json, and resets active session
+    await handleTeamProfileAction(makeProfileHost("local"), { kind: "delete_profile", profileId: "codex-copy" });
+    expect(banners.at(-1)?.level).toBe("info");
+    expect(state.snapshot.activeTeamKey).toBe("claude");
+    const settingsAfterDelete = JSON.parse(readFileSync(join(teaHome, "settings.json"), "utf8")) as Record<string, unknown>;
+    expect(settingsAfterDelete.defaultProvider).toBe("anthropic");
+    expect(settingsAfterDelete.defaultModel).toBe("claude-opus-4-6");
+
+    // 8. Stale isCurrent() === false suppresses post-await panel refresh cleanly
+    const bannersBeforeStale = banners.length;
+    isCurrentFlag = false;
+    await handleTeamProfileAction(makeProfileHost("local"), { kind: "use_profile", teamId: "claude" });
+    expect(banners.length).toBe(bannersBeforeStale);
   });
 });

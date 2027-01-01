@@ -99,6 +99,23 @@ function resolveActiveRoute(
   return { route, routes: routing.routes };
 }
 
+function canonicalizeRouteRefBestEffort(modelRef: string, registry: ExtensionContext["modelRegistry"]): string {
+  const res = resolvePhysicalRouteModel(modelRef, registry);
+  return res.ok ? `${res.model.provider}/${res.model.id}` : modelRef;
+}
+
+function canonicalizeRouteForRegistry(
+  route: RouteDefinitionConfig,
+  registry: ExtensionContext["modelRegistry"],
+): RouteDefinitionConfig {
+  return {
+    ...route,
+    ...(route.economy ? { economy: { ...route.economy, model: canonicalizeRouteRefBestEffort(route.economy.model, registry) } } : {}),
+    primary: { ...route.primary, model: canonicalizeRouteRefBestEffort(route.primary.model, registry) },
+    fallback: route.fallback.map((fb) => canonicalizeRouteRefBestEffort(fb, registry)),
+  };
+}
+
 function handleRoutePin(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -111,8 +128,9 @@ function handleRoutePin(
     safeNotify(ctx, "Usage: /route pin <primary|economy|auto>", "warning");
     return;
   }
+  const canonicalRoute = canonicalizeRouteForRegistry(route, ctx.modelRegistry);
   const pinMode: RoutePinMode = mode;
-  const nextState = createPinnedRouteBranchState(branchState, pinMode, route);
+  const nextState = createPinnedRouteBranchState(branchState, pinMode, canonicalRoute);
   const effectivePin: RoutePinMode = nextState.pin ?? "auto";
   pi.appendEntry(VIRTUAL_MODEL_STATE_ENTRY, {
     provider: VIRTUAL_ROUTE_PROVIDER,
@@ -137,15 +155,16 @@ function handleRouteStatus(
   branchState: TeaRouteBranchState | undefined,
   healthTracker?: RouteModelHealthTracker,
 ): void {
+  const canonicalRoute = canonicalizeRouteForRegistry(route, ctx.modelRegistry);
   const entries = readSessionEntries(ctx);
   const getModelCost = (modelRef: string): ModelCostLike | undefined => {
     const res = resolvePhysicalRouteModel(modelRef, ctx.modelRegistry);
     if (!res.ok) return undefined;
     return (res.model as { cost?: ModelCostLike }).cost;
   };
-  const stats = computeRouteSessionStats({ entries, route, branchState, getModelCost });
+  const stats = computeRouteSessionStats({ entries, route: canonicalRoute, branchState, getModelCost });
   const coolingModels = healthTracker ? healthTracker.listCooling() : undefined;
-  safeNotify(ctx, formatRouteStatusText(stats, route, coolingModels), "info");
+  safeNotify(ctx, formatRouteStatusText(stats, canonicalRoute, coolingModels), "info");
 }
 
 function handleRouteCommand(

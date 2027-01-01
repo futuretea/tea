@@ -124,13 +124,13 @@ export const BUILTIN_TEAM_AGENT_CARDS: readonly BuiltinTeamAgentSpec[] = [
 export function normalizeTeamSubagentRole(raw: unknown): TeamSubagentRole | undefined {
   if (typeof raw !== "string") return undefined;
   const key = raw.trim().toLowerCase().replace(/\s+/g, "-");
-  return SUBAGENT_ROLE_ALIASES[key];
+  return Object.hasOwn(SUBAGENT_ROLE_ALIASES, key) ? SUBAGENT_ROLE_ALIASES[key] : undefined;
 }
 
 export function normalizeTeamRoleKey(raw: unknown): TeamRoleKey | undefined {
   if (typeof raw !== "string") return undefined;
   const key = raw.trim().toLowerCase().replace(/\s+/g, "-");
-  return TEAM_ROLE_ALIASES[key];
+  return Object.hasOwn(TEAM_ROLE_ALIASES, key) ? TEAM_ROLE_ALIASES[key] : undefined;
 }
 
 export function isReviewTeamRole(role: TeamRoleKey | undefined): boolean {
@@ -152,7 +152,9 @@ export function inferTeamSubagentRole(args: {
   readonly workflowReadonly?: boolean;
 }): TeamSubagentRole | undefined {
   const skillRoles = args.skillRoles ?? [];
-  const canonicalCardRole = args.cardName ? CARD_NAME_TO_ROLE[args.cardName.trim().toLowerCase()] : undefined;
+  const cardKey = args.cardName?.trim().toLowerCase();
+  const canonicalCardRole =
+    cardKey && Object.hasOwn(CARD_NAME_TO_ROLE, cardKey) ? CARD_NAME_TO_ROLE[cardKey] : undefined;
   const effectiveCardRole = args.cardRole ?? canonicalCardRole;
 
   // Priority 1: Skill-declared specialized review role upgrades generic/lower-tier cards
