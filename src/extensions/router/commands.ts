@@ -14,6 +14,7 @@ import {
   createPinnedRouteBranchState,
   readLatestRouteBranchState,
 } from "../../core/config/routing/engine.js";
+import type { RouteModelHealthTracker } from "../../core/config/routing/health.js";
 import {
   computeRouteSessionStats,
   formatRouteExplainText,
@@ -134,6 +135,7 @@ function handleRouteStatus(
   ctx: ExtensionContext,
   route: RouteDefinitionConfig,
   branchState: TeaRouteBranchState | undefined,
+  healthTracker?: RouteModelHealthTracker,
 ): void {
   const entries = readSessionEntries(ctx);
   const getModelCost = (modelRef: string): ModelCostLike | undefined => {
@@ -142,7 +144,8 @@ function handleRouteStatus(
     return (res.model as { cost?: ModelCostLike }).cost;
   };
   const stats = computeRouteSessionStats({ entries, route, branchState, getModelCost });
-  safeNotify(ctx, formatRouteStatusText(stats, route), "info");
+  const coolingModels = healthTracker ? healthTracker.listCooling() : undefined;
+  safeNotify(ctx, formatRouteStatusText(stats, route, coolingModels), "info");
 }
 
 function handleRouteCommand(
@@ -150,6 +153,7 @@ function handleRouteCommand(
   args: string,
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
+  healthTracker?: RouteModelHealthTracker,
 ): void {
   const tokens = args.trim().split(/\s+/).filter(Boolean);
   const sub = (tokens[0] ?? "status").toLowerCase();
@@ -172,7 +176,7 @@ function handleRouteCommand(
       safeNotify(ctx, ROUTE_USAGE, "warning");
       return;
     }
-    handleRouteStatus(ctx, route, branchState);
+    handleRouteStatus(ctx, route, branchState, healthTracker);
     return;
   }
 
@@ -193,12 +197,16 @@ function handleRouteCommand(
   safeNotify(ctx, `Unknown /route subcommand "${sanitizeTerminalInlineText(tokens[0] ?? "")}". ${ROUTE_USAGE}`, "warning");
 }
 
-export function registerRouterCommands(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+export function registerRouterCommands(
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv = process.env,
+  healthTracker?: RouteModelHealthTracker,
+): void {
   pi.registerCommand("route", {
     description: "Inspect or control smart model routing: /route [status | pin <primary|economy|auto> | explain | help]",
     getArgumentCompletions: getRouteArgumentCompletions,
     async handler(args, ctx) {
-      handleRouteCommand(pi, args, ctx, env);
+      handleRouteCommand(pi, args, ctx, env, healthTracker);
     },
   });
 }

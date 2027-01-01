@@ -6,6 +6,7 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
 import { parseCommandHead, splitShellSegments } from "../shell-parser.js";
+import { BATCH_EDIT_TOOL_NAME, extractBatchEditFilePaths } from "../tool-call/batch-edit.js";
 
 export const NESTED_AGENTS_FILENAMES = ["AGENTS.md", "CLAUDE.md"] as const;
 export const REVIEW_CONTRACT_FILENAME = "REVIEW.md";
@@ -305,6 +306,19 @@ export function extractAccessedPathsFromToolEvent(args: {
 
   if (FILE_ACCESS_TOOLS.has(args.toolName)) {
     return extractFileToolAccessPaths(args.toolName, rec, args.cwd);
+  }
+  if (args.toolName === BATCH_EDIT_TOOL_NAME) {
+    const accessedPaths: string[] = [];
+    const selfKnownAgentsPaths: string[] = [];
+    const selfKnownContractPaths: string[] = [];
+    for (const rawPath of extractBatchEditFilePaths(rec)) {
+      const trimmed = rawPath.trim();
+      if (!trimmed) continue;
+      const abs = isAbsolute(trimmed) ? resolve(trimmed) : resolve(args.cwd, trimmed);
+      accessedPaths.push(abs);
+      recordSelfKnownPath(abs, selfKnownAgentsPaths, selfKnownContractPaths);
+    }
+    return { accessedPaths, selfKnownAgentsPaths, selfKnownContractPaths, bareRootListing: false };
   }
   if (args.toolName === "lens") {
     return {

@@ -16,6 +16,7 @@ import {
   type ToolGuardAnnotations,
   evaluateMcpReadonlyToolPolicy,
 } from "./guard/tool-call/mcp-readonly-guard.js";
+import { BATCH_EDIT_TOOL_NAME, evaluateBatchEditItems } from "./guard/tool-call/batch-edit.js";
 import { evaluateWorkflowStateGuard } from "./guard/workflow-run-guard.js";
 import {
   extractFindExecCommands,
@@ -443,11 +444,7 @@ function evaluateReadonlyGuard(
 ): GuardrailDecision | null {
   if (!readonlyActive) return null;
   if (isFileWriteTool(call.toolName) || isMutatingLensToolCall(call.toolName, call.input)) {
-    return {
-      action: "block",
-      ruleId: "guard-readonly",
-      reason: formatReadonlyReason(readonlySource, `"${call.toolName}"`, "edits"),
-    };
+    return { action: "block", ruleId: "guard-readonly", reason: formatReadonlyReason(readonlySource, `"${call.toolName}"`, "edits") };
   }
   if (isShellTool(call.toolName)) {
     const cmd = readShellCommand(call.input);
@@ -456,19 +453,10 @@ function evaluateReadonlyGuard(
       return { action: "block", ruleId: "guard-readonly", reason: formatReadonlyReason(readonlySource, "mutating shell command", "mutations") };
     }
   }
-  const mcpDecision = evaluateMcpReadonlyToolPolicy({
-    toolName: call.toolName,
-    annotations: call.toolAnnotations,
-    mode: "readonly",
-    readonlySource,
-  });
+  const mcpDecision = evaluateMcpReadonlyToolPolicy({ toolName: call.toolName, annotations: call.toolAnnotations, mode: "readonly", readonlySource });
   if (mcpDecision) return mcpDecision;
   if (call.toolAnnotations?.readOnlyHint === false) {
-    return {
-      action: "block",
-      ruleId: "guard-readonly",
-      reason: formatReadonlyReason(readonlySource, `mutating tool "${call.toolName}"`, "mutations"),
-    };
+    return { action: "block", ruleId: "guard-readonly", reason: formatReadonlyReason(readonlySource, `mutating tool "${call.toolName}"`, "mutations") };
   }
   return null;
 }
@@ -555,6 +543,19 @@ function evaluateHardGuardrails(
 ): GuardrailDecision | null {
   const readonlyActive = state.readonlyModeEnabled || config.readonly;
   const readonlySource: ReadonlySource = state.readonlySource ?? (config.readonly ? "config" : "session");
+  if (call.toolName === BATCH_EDIT_TOOL_NAME) {
+    if (readonlyActive) {
+      return { action: "block", ruleId: "guard-readonly", reason: formatReadonlyReason(readonlySource, `"${call.toolName}"`, "edits") };
+    }
+    return evaluateBatchEditItems<GuardrailDecision>(
+      call.input,
+      () =>
+        state.planMode?.active
+          ? { action: "block", ruleId: "guard-plan-readonly", reason: `[guard-plan-readonly] Blocked "${call.toolName}" with malformed or empty files[] while Plan mode is active.` }
+          : null,
+      (item) => evaluateHardGuardrails({ ...call, toolName: "edit", input: item }, config, state),
+    );
+  }
   return (
     evaluateReadonlyGuard(call, readonlyActive, readonlySource, state.teaHome) ??
     evaluatePlanModeGuard(call, state.planMode, (cmd, allowRedir) =>

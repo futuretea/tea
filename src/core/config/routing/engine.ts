@@ -3,6 +3,14 @@ import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../../config-schema
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../../guard/secret-redact.js";
 import type { RouteDefinitionConfig, RoutePinMode, RouteTierConfig, RouteTierName } from "./config.js";
+import {
+  type RouteFailureAssessment,
+  type RouteModelHealthTracker,
+  assessStatelessRouteFailure,
+  buildOrderedCandidatesAfter,
+  formatRouteTierLabel,
+  selectHealthAwareCandidate,
+} from "./health.js";
 
 export type RouteDecisionSource = "heuristic" | "classifier" | "pin" | "retry" | "direct" | "continuation";
 export interface RouteDecisionRecord {
@@ -29,7 +37,8 @@ export interface EvaluateRouteDecisionInput {
   failed?: { modelRef: string; thinkingLevel?: SubagentEffort; stopReason?: string; errorMessage?: string };
   branchState?: TeaRouteBranchState; planPhase?: string; invokedSkills?: readonly string[];
   noEconomy?: boolean; workflowActive?: boolean; estimatedContextTokens?: number;
-  now?: number; callClassifier?: (input: ClassifierCallInput) => Promise<ClassifierCallResult>; signal?: AbortSignal;
+  now?: number; healthTracker?: RouteModelHealthTracker;
+  callClassifier?: (input: ClassifierCallInput) => Promise<ClassifierCallResult>; signal?: AbortSignal;
 }
 export interface EvaluateRouteDecisionResult {
   tier: RouteTierName; fallbackIndex?: number; modelRef: string; thinkingLevel: SubagentEffort;
@@ -276,29 +285,122 @@ function inferTierFromSelection(
   return { tier: branchState?.tier ?? "primary", fallbackIndex: branchState?.fallbackIndex };
 }
 
-function pickRetryTarget(
-  route: RouteDefinitionConfig, failedTier: RouteTierName, failedFbIdx: number | undefined,
-): { tier: RouteTierName; fallbackIndex?: number; modelRef: string; reasonText: string } {
-  if (failedTier === "economy") return { tier: "primary", modelRef: route.primary.model, reasonText: "retry escalated from economy to primary" };
-  if (failedTier === "primary") {
-    return route.fallback.length > 0
-      ? { tier: "fallback", fallbackIndex: 0, modelRef: route.fallback[0]!, reasonText: "retry escalated from primary to fallback[0]" }
-      : { tier: "primary", modelRef: route.primary.model, reasonText: "retry holding primary (no fallback configured)" };
+function applyCooldownRedirect(
+  decision: EvaluateRouteDecisionResult,
+  route: RouteDefinitionConfig,
+  healthTracker: RouteModelHealthTracker | undefined,
+  branchState: TeaRouteBranchState | undefined,
+  now: number,
+): EvaluateRouteDecisionResult {
+  if (!healthTracker) return decision;
+  const status = healthTracker.getStatus(decision.modelRef, now);
+  if (status.status !== "cooling") return decision;
+
+  const alternatives = buildOrderedCandidatesAfter(route, decision.tier, decision.fallbackIndex);
+  const healthyAlt = alternatives.find((c) => !healthTracker.isCooling(c.modelRef, now));
+  const picked =
+    healthyAlt ??
+    selectHealthAwareCandidate(
+      [{ tier: decision.tier, fallbackIndex: decision.fallbackIndex, modelRef: decision.modelRef, thinkingLevel: decision.thinkingLevel }, ...alternatives],
+      healthTracker,
+      now,
+    )?.target;
+  if (!picked || (picked.tier === decision.tier && picked.modelRef === decision.modelRef && picked.fallbackIndex === decision.fallbackIndex)) {
+    return decision;
   }
-  const idx = failedFbIdx ?? 0;
-  if (idx + 1 < route.fallback.length) return { tier: "fallback", fallbackIndex: idx + 1, modelRef: route.fallback[idx + 1]!, reasonText: `retry escalated from fallback[${idx}] to fallback[${idx + 1}]` };
-  if (route.fallback.length > 0) {
-    const holdIdx = Math.min(idx, route.fallback.length - 1);
+
+  const remainingSec = Math.max(1, Math.ceil(status.remainingCooldownMs / 1_000));
+  const kindLabel = status.kind ?? "failure";
+  const reasonText = `${formatRouteTierLabel(decision.tier, decision.fallbackIndex)} cooling (${kindLabel}, ${remainingSec}s left) -> ${formatRouteTierLabel(picked.tier, picked.fallbackIndex)}`;
+  return buildDecisionResult({
+    reason: "user",
+    tier: picked.tier,
+    ...(picked.fallbackIndex !== undefined ? { fallbackIndex: picked.fallbackIndex } : {}),
+    modelRef: picked.modelRef,
+    thinkingLevel: picked.thinkingLevel,
+    source: decision.source,
+    reasonText,
+    branchState,
+    now,
+  });
+}
+
+function pickRetryTarget(
+  route: RouteDefinitionConfig,
+  failedTier: RouteTierName,
+  failedFbIdx: number | undefined,
+  healthTracker: RouteModelHealthTracker | undefined,
+  assessment: RouteFailureAssessment,
+  now: number,
+): { tier: RouteTierName; fallbackIndex?: number; modelRef: string; reasonText: string } {
+  const candidates = buildOrderedCandidatesAfter(route, failedTier, failedFbIdx);
+  const picked = selectHealthAwareCandidate(candidates, healthTracker, now);
+  if (picked) {
+    const fromLabel = formatRouteTierLabel(failedTier, failedFbIdx);
+    const toLabel = formatRouteTierLabel(picked.target.tier, picked.target.fallbackIndex);
+    const detail = assessment.kind !== "unknown" ? ` (${assessment.reason})` : "";
+    return {
+      tier: picked.target.tier,
+      ...(picked.target.fallbackIndex !== undefined ? { fallbackIndex: picked.target.fallbackIndex } : {}),
+      modelRef: picked.target.modelRef,
+      reasonText: `retry escalated from ${fromLabel} to ${toLabel}${detail}`,
+    };
+  }
+  if (route.fallback.length > 0 && failedTier === "fallback") {
+    const holdIdx = Math.min(failedFbIdx ?? 0, route.fallback.length - 1);
     return { tier: "fallback", fallbackIndex: holdIdx, modelRef: route.fallback[holdIdx]!, reasonText: `retry holding fallback[${holdIdx}] (last fallback)` };
   }
-  return { tier: "primary", modelRef: route.primary.model, reasonText: "retry holding primary" };
+  const suffix = route.fallback.length === 0 && failedTier === "primary" ? " (no fallback configured)" : "";
+  return { tier: "primary", modelRef: route.primary.model, reasonText: `retry holding primary${suffix}` };
+}
+
+function evaluateRetryDecision(input: EvaluateRouteDecisionInput, now: number): EvaluateRouteDecisionResult {
+  const { route, branchState, failed, healthTracker } = input;
+  const failedState = failed
+    ? inferTierFromSelection(route, failed.modelRef, failed.thinkingLevel, branchState)
+    : { tier: branchState?.tier ?? "primary", fallbackIndex: branchState?.fallbackIndex };
+  const failedModelRef =
+    failed?.modelRef ??
+    branchState?.modelRef ??
+    (failedState.tier === "economy" && route.economy ? route.economy.model : route.primary.model);
+  const failedThinkingLevel =
+    failed?.thinkingLevel ??
+    branchState?.thinkingLevel ??
+    (failedState.tier === "economy" && route.economy ? defaultTierEffort(route.economy) : defaultTierEffort(route.primary));
+
+  const assessment = healthTracker
+    ? healthTracker.recordFailure(failedModelRef, failed, now)
+    : assessStatelessRouteFailure(failed, now);
+  if (assessment.action === "stay") {
+    return buildDecisionResult({
+      reason: "retry",
+      tier: failedState.tier,
+      ...(failedState.fallbackIndex !== undefined ? { fallbackIndex: failedState.fallbackIndex } : {}),
+      modelRef: failedModelRef,
+      thinkingLevel: failedThinkingLevel,
+      source: "retry",
+      reasonText: `retry staying on ${formatRouteTierLabel(failedState.tier, failedState.fallbackIndex)}: ${assessment.reason}`,
+      branchState,
+      now,
+    });
+  }
+  const target = pickRetryTarget(route, failedState.tier, failedState.fallbackIndex, healthTracker, assessment, now);
+  return buildDecisionResult({
+    reason: "retry",
+    ...target,
+    thinkingLevel: defaultTierEffort(route.primary),
+    source: "retry",
+    branchState,
+    now,
+  });
 }
 
 function evaluateContinuationDecision(input: EvaluateRouteDecisionInput, now: number): EvaluateRouteDecisionResult {
-  const { route, branchState, previous } = input;
+  const { route, branchState, previous, healthTracker } = input;
   if (!previous) {
     return buildDecisionResult({ reason: "continuation", tier: "primary", modelRef: route.primary.model, thinkingLevel: defaultTierEffort(route.primary), source: "continuation", reasonText: "continuation missing previous response; defaulting to primary", branchState, now });
   }
+  healthTracker?.recordSuccess(previous.modelRef);
   const thinkingLevel = previous.thinkingLevel ?? branchState?.thinkingLevel ?? defaultTierEffort(route.primary);
   const inferred = inferTierFromSelection(route, previous.modelRef, thinkingLevel, branchState);
   return { tier: inferred.tier, ...(inferred.fallbackIndex !== undefined ? { fallbackIndex: inferred.fallbackIndex } : {}), modelRef: previous.modelRef, thinkingLevel, source: "continuation", reasonText: "continuation locked to active turn", nextState: branchState };
@@ -398,15 +500,17 @@ export async function evaluateRouteDecision(input: EvaluateRouteDecisionInput): 
   if (input.reason === "direct") {
     const directTier: "economy" | "primary" = !input.noEconomy && input.route.economy ? "economy" : "primary";
     const cfg = tierConfigFor(input.route, directTier);
-    return { tier: directTier, modelRef: cfg.model, thinkingLevel: defaultTierEffort(cfg), source: "direct", reasonText: `direct request routed to ${directTier}`, nextState: undefined };
+    return {
+      tier: directTier,
+      modelRef: cfg.model,
+      thinkingLevel: defaultTierEffort(cfg),
+      source: "direct",
+      reasonText: `direct request routed to ${directTier}`,
+      nextState: undefined,
+    };
   }
   if (input.reason === "continuation") return evaluateContinuationDecision(input, now);
-  if (input.reason === "retry") {
-    const failedState = input.failed
-      ? inferTierFromSelection(input.route, input.failed.modelRef, input.failed.thinkingLevel, input.branchState)
-      : { tier: input.branchState?.tier ?? "primary", fallbackIndex: input.branchState?.fallbackIndex };
-    const target = pickRetryTarget(input.route, failedState.tier, failedState.fallbackIndex);
-    return buildDecisionResult({ reason: "retry", ...target, thinkingLevel: defaultTierEffort(input.route.primary), source: "retry", branchState: input.branchState, now });
-  }
-  return evaluateUserDecision(input, now);
+  if (input.reason === "retry") return evaluateRetryDecision(input, now);
+  const userDecision = await evaluateUserDecision(input, now);
+  return applyCooldownRedirect(userDecision, input.route, input.healthTracker, input.branchState, now);
 }

@@ -2,11 +2,8 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SubagentCapability } from "../../core/config-schema.js";
-import {
-  createEmptySubagentUsage,
-  sanitizeSubagentDisplayText,
-} from "../../core/subagent/activity-log.js";
-import type { SubagentRunHistoryEntry, SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
+import { createEmptySubagentUsage, sanitizeSubagentDisplayText } from "../../core/subagent/activity-log.js";
+import type { SubagentArtifactRef, SubagentRunHistoryEntry, SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
 import {
   DEFAULT_SUBAGENT_MAX_TURNS,
   type SubagentActivityEvent,
@@ -21,14 +18,8 @@ import {
   renderParallelCallLinesInternal,
   renderParallelResultLines,
 } from "../../core/subagent/parallel-render.js";
-import {
-  type SubagentRenderOptions,
-  type ToolResultLike,
-  renderSubagentCallLinesInternal,
-} from "../../core/subagent/subagent-render-helpers.js";
-import {
-  renderSubagentResultLines,
-} from "../../core/subagent-render.js";
+import { type SubagentRenderOptions, type ToolResultLike, renderSubagentCallLinesInternal } from "../../core/subagent/subagent-render-helpers.js";
+import { renderSubagentResultLines } from "../../core/subagent-render.js";
 import {
   type PlainRenderComponent,
   type TuiMouseEventLike,
@@ -38,19 +29,9 @@ import {
 } from "../../core/tui/action-hint.js";
 import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
 import { isInteractiveTuiMode } from "../session/branch-state.js";
-import {
-  formatHistoryEntryDetail,
-  formatHistorySummaryLine,
-  formatSubagentOutput,
-  handleSubagentSlashCommand,
-} from "./subagent-slash.js";
+import { formatHistoryEntryDetail, formatHistorySummaryLine, formatSubagentOutput, handleSubagentSlashCommand } from "./subagent-slash.js";
 
-export {
-  formatHistoryEntryDetail,
-  formatHistorySummaryLine,
-  formatSubagentOutput,
-  handleSubagentSlashCommand,
-};
+export { formatHistoryEntryDetail, formatHistorySummaryLine, formatSubagentOutput, handleSubagentSlashCommand };
 
 const ACTIVE_WIDGET_KEY = "tea-subagents";
 const ACTIVE_STATUS_KEY = "tea-subagents-active";
@@ -72,17 +53,32 @@ function canonicalizeCwd(cwd: string): string {
   }
 }
 
+export function readParentSessionId(ctx: ExtensionContext): string | undefined {
+  const sm = ctx.sessionManager as { getSessionId?: () => string | undefined } | undefined;
+  const raw = typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+}
+
+function tryRecoverPersistedTarget(
+  rawId: string, requestedAgent: string | undefined, cwd: string,
+  historyStore: SubagentRunHistoryStore, allowWriteRecovery: boolean | undefined,
+): { ok: true; entry: SubagentRunHistoryEntry; recoveredFromDisk: true } | { ok: false; error: string } | null {
+  const recovered = historyStore.recoverPersisted(rawId, { cwd, requestedAgent, allowWriteRecovery });
+  if (recovered.ok) return { ok: true, entry: recovered.entry, recoveredFromDisk: true };
+  return recovered.code === "not_found" ? null : { ok: false, error: recovered.error };
+}
+
 export function resolveResumeTarget(
-  rawResumeId: string,
-  requestedAgent: string | undefined,
-  cwd: string,
-  historyStore: SubagentRunHistoryStore,
-): { ok: true; entry: SubagentRunHistoryEntry } | { ok: false; error: string } {
+  rawResumeId: string, requestedAgent: string | undefined, cwd: string,
+  historyStore: SubagentRunHistoryStore, options?: { readonly allowWriteRecovery?: boolean },
+): { ok: true; entry: SubagentRunHistoryEntry; recoveredFromDisk?: boolean } | { ok: false; error: string } {
   const entry = historyStore.get(rawResumeId);
   if (!entry) {
     if (historyStore.wasExpired(rawResumeId)) {
       return { ok: false, error: `Subagent run "${rawResumeId}" has expired and is no longer resumable.` };
     }
+    const persisted = tryRecoverPersistedTarget(rawResumeId, requestedAgent, cwd, historyStore, options?.allowWriteRecovery);
+    if (persisted) return persisted;
     const recent = historyStore.list().map((e) => e.id).join(", ") || "none";
     return { ok: false, error: `Unknown subagent run "${rawResumeId}". Recent session runs: ${recent}.` };
   }
@@ -94,8 +90,12 @@ export function resolveResumeTarget(
     return { ok: false, error: `Cannot resume run "${entry.id}" (agent=${entry.agent ?? "default"}) with different agent "${normalizedRequested}".` };
   }
   if (entry.messages.length === 0) {
-    const expired = historyStore.wasExpired(entry.id);
-    return { ok: false, error: expired ? `Run "${entry.id}" has expired and is no longer resumable.` : `Run "${entry.id}" has no resumable conversation history.` };
+    if (historyStore.wasExpired(entry.id)) {
+      return { ok: false, error: `Run "${entry.id}" has expired and is no longer resumable.` };
+    }
+    const persisted = tryRecoverPersistedTarget(entry.id, requestedAgent, cwd, historyStore, options?.allowWriteRecovery);
+    if (persisted && (persisted.ok || !persisted.error.includes("no recoverable checkpoint"))) return persisted;
+    return { ok: false, error: `Run "${entry.id}" has no resumable conversation history.` };
   }
   return { ok: true, entry };
 }
@@ -340,54 +340,52 @@ export function normalizeTaskId(rawId: string | undefined, agent: string | undef
   return unique;
 }
 
+function formatRunHistorySummary(result: SubagentResult): string {
+  if (!result.error) return result.summary;
+  return result.summary ? `${result.summary}\n\nError: ${result.error}` : `Error: ${result.error}`;
+}
+
+function buildPersistenceMeta(meta: {
+  batchId?: string; parentSessionId?: string; parentRunId?: string;
+  parentToolCallId?: string; artifacts?: readonly SubagentArtifactRef[];
+}) {
+  return {
+    ...(meta.batchId ? { batchId: meta.batchId } : {}),
+    ...(meta.parentSessionId ? { parentSessionId: meta.parentSessionId } : {}),
+    ...(meta.parentRunId ? { parentRunId: meta.parentRunId } : {}),
+    ...(meta.parentToolCallId ? { parentToolCallId: meta.parentToolCallId } : {}),
+    ...(meta.artifacts?.length ? { artifacts: meta.artifacts } : {}),
+  };
+}
+
 export function persistRunHistory(
   historyStore: SubagentRunHistoryStore,
   result: SubagentResult,
-  meta: { prompt: string; cwd: string; resumedId?: string; batchId?: string },
+  meta: {
+    prompt: string; cwd: string; resumedId?: string; batchId?: string; runId?: string;
+    parentSessionId?: string; parentRunId?: string; parentToolCallId?: string; artifacts?: readonly SubagentArtifactRef[];
+  },
 ): SubagentResult {
   const role = result.agent ?? "subagent";
   const recordPayload = {
-    capability: result.capability,
-    model: result.model,
-    effort: result.effort,
-    prompt: meta.prompt,
-    status: result.status,
-    summary: result.error
-      ? result.summary
-        ? `${result.summary}\n\nError: ${result.error}`
-        : `Error: ${result.error}`
-      : result.summary,
-    turnsUsed: result.turnsUsed,
-    durationMs: result.durationMs,
-    toolCalls: result.toolCalls ?? result.steps?.length ?? 0,
-    usage: result.usage ?? createEmptySubagentUsage(),
-    steps: result.steps ?? [],
-    mutated: result.mutated,
-    completedAt: Date.now(),
+    capability: result.capability, model: result.model, effort: result.effort, prompt: meta.prompt,
+    status: result.status, summary: formatRunHistorySummary(result), turnsUsed: result.turnsUsed,
+    durationMs: result.durationMs, toolCalls: result.toolCalls ?? result.steps?.length ?? 0,
+    usage: result.usage ?? createEmptySubagentUsage(), steps: result.steps ?? [], mutated: result.mutated,
+    completedAt: Date.now(), messages: [...(result.messages ?? [])],
     ...(result.sessionId ? { sessionId: result.sessionId } : {}),
     ...(result.globalRules ? { globalRules: result.globalRules.map((r) => ({ ...r })) } : {}),
     ...(result.disclosedContextPaths !== undefined ? { disclosedContextPaths: [...result.disclosedContextPaths] } : {}),
-    messages: [...(result.messages ?? [])],
   };
-
-  const {
-    messages: _omitted,
-    sessionId: _omittedSessionId,
-    globalRules: _omittedGlobalRules,
-    disclosedContextPaths: _omittedDisclosed,
-    ...publicResult
-  } = result;
+  const persistenceMeta = buildPersistenceMeta(meta);
+  const { messages: _omitted, sessionId: _omittedSessionId, globalRules: _omittedGlobalRules, disclosedContextPaths: _omittedDisclosed, ...publicResult } = result;
   if (meta.resumedId) {
-    const updated = historyStore.updateResumed(meta.resumedId, recordPayload);
-    return {
-      ...publicResult,
-      ...(updated ? { runId: updated.id } : {}),
-      resumedFrom: meta.resumedId,
-    };
+    const updated = historyStore.updateResumed(meta.resumedId, recordPayload, persistenceMeta);
+    return { ...publicResult, ...(updated ? { runId: updated.id } : {}), resumedFrom: meta.resumedId };
   }
   const saved = historyStore.record(
     { ...recordPayload, role, agent: result.agent, cwd: meta.cwd },
-    meta.batchId ? { batchId: meta.batchId } : undefined,
+    { ...persistenceMeta, ...(meta.runId ? { runId: meta.runId } : {}) },
   );
   return { ...publicResult, runId: saved.id };
 }

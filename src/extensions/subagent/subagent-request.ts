@@ -44,23 +44,9 @@ import { readSessionActiveWorkflowRunPaths } from "../workflow/active-run-state.
 import { clampCapabilityCeiling, clampOptionalCeiling, normalizeTaskId, resolveResumeTarget } from "./subagent-ui.js";
 
 const CommonTaskBudgetFields = {
-  skills: Type.Optional(
-    Type.Array(Type.String(), {
-      description: "Optional skill names to grant on demand (respects skillTiers; disabled skills are rejected).",
-    }),
-  ),
-  maxTurns: Type.Optional(
-    Type.Number({
-      minimum: 1,
-      description: "Optional maximum turns (unlimited by default; positive integer caps turns for this run).",
-    }),
-  ),
-  timeoutMs: Type.Optional(
-    Type.Number({
-      minimum: 50,
-      description: `Hard timeout in milliseconds (default ${DEFAULT_SUBAGENT_TIMEOUT_MS} / 24h, hard cap ${HARD_MAX_SUBAGENT_TIMEOUT_MS}).`,
-    }),
-  ),
+  skills: Type.Optional(Type.Array(Type.String(), { description: "Optional skill names to grant on demand (respects skillTiers; disabled skills are rejected)." })),
+  maxTurns: Type.Optional(Type.Number({ minimum: 1, description: "Optional maximum turns (unlimited by default; positive integer caps turns for this run)." })),
+  timeoutMs: Type.Optional(Type.Number({ minimum: 50, description: `Hard timeout in milliseconds (default ${DEFAULT_SUBAGENT_TIMEOUT_MS} / 24h, hard cap ${HARD_MAX_SUBAGENT_TIMEOUT_MS}).` })),
 };
 
 export const SubagentParams = Type.Object({
@@ -72,7 +58,12 @@ export const SubagentParams = Type.Object({
   prompt: Type.String({ description: "Scoped task prompt for the isolated subagent." }),
   resume: Type.Optional(
     Type.String({
-      description: "Optional prior subagent run ID from this session to continue its conversation with a fresh turn budget.",
+      description: "Optional prior subagent run ID (from this session or persisted cross-process checkpoint) to continue its conversation with a fresh turn budget.",
+    }),
+  ),
+  allowWriteRecovery: Type.Optional(
+    Type.Boolean({
+      description: "Explicit opt-in required to recover a persisted mutating (shell/write) subagent run across process restarts after inspecting workspace state.",
     }),
   ),
   background: Type.Optional(
@@ -86,26 +77,14 @@ export const SubagentParams = Type.Object({
 
 export const ParallelSubagentTaskItemParams = Type.Object({
   id: Type.Optional(Type.String({ description: "Optional short label for this task in progress and summary output." })),
-  agent: Type.Optional(
-    Type.String({
-      description: "Optional mounted agent role name (readonly and readonly-shell are preserved; shell/write are capped at readonly-shell).",
-    }),
-  ),
+  agent: Type.Optional(Type.String({ description: "Optional mounted agent role name (readonly and readonly-shell are preserved; shell/write are capped at readonly-shell)." })),
   prompt: Type.String({ description: "Read-only research or review task prompt for this parallel worker." }),
   ...CommonTaskBudgetFields,
 });
 
 export const ParallelReadonlySubagentsParams = Type.Object({
-  tasks: Type.Array(ParallelSubagentTaskItemParams, {
-    minItems: 1,
-    description: "Independent read-only subagent tasks to execute in parallel.",
-  }),
-  maxConcurrency: Type.Optional(
-    Type.Number({
-      minimum: 1,
-      description: `Maximum concurrent workers (default ${DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY}).`,
-    }),
-  ),
+  tasks: Type.Array(ParallelSubagentTaskItemParams, { minItems: 1, description: "Independent read-only subagent tasks to execute in parallel." }),
+  maxConcurrency: Type.Optional(Type.Number({ minimum: 1, description: `Maximum concurrent workers (default ${DEFAULT_PARALLEL_SUBAGENT_CONCURRENCY}).` })),
 });
 
 export type CapabilityClampMode = "configured" | "readonly-ceiling";
@@ -114,6 +93,7 @@ export interface SingleTaskInput {
   agent?: string;
   prompt: string;
   resume?: string;
+  allowWriteRecovery?: boolean;
   background?: boolean;
   skills?: string[];
   maxTurns?: number;

@@ -93,6 +93,16 @@ export function lookupToolAnnotations(
   }
 }
 
+function didBatchEditMutateWorkspace(details: unknown, cwd: string, teaHome: string): boolean {
+  const rec = details as { mutated?: unknown; mutatedFiles?: unknown } | undefined;
+  if (rec?.mutated !== true) return false;
+  const files = Array.isArray(rec.mutatedFiles)
+    ? rec.mutatedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+    : [];
+  if (files.length === 0) return true;
+  return files.some((file) => !isManagedPlanArtifactPath({ path: file }, cwd, teaHome));
+}
+
 export function didToolResultMutateWorkspace(
   pi: ExtensionAPI,
   event: { toolName: string; isError?: boolean; input?: unknown; details?: unknown },
@@ -105,6 +115,7 @@ export function didToolResultMutateWorkspace(
     return details?.mutated === true;
   }
   const teaHome = resolveTeaHome(env);
+  if (event.toolName === "batch_edit") return didBatchEditMutateWorkspace(event.details, cwd, teaHome);
   if (event.toolName === "write" || event.toolName === "edit") {
     if (event.isError) return false;
     return !isManagedPlanArtifactPath(event.input as Record<string, unknown> | undefined, cwd, teaHome);
@@ -120,8 +131,7 @@ export function didToolResultMutateWorkspace(
     return isShellMutatingCommand(cmd, 0, { isAllowedRedirTarget: allowRedir });
   }
   const annotations = lookupToolAnnotations(pi, event.toolName);
-  if (annotations?.readOnlyHint === false && !event.isError) return true;
-  return false;
+  return annotations?.readOnlyHint === false && !event.isError;
 }
 
 export const GATE_USAGE =

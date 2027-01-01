@@ -30,6 +30,7 @@ import {
   createSingleActivityUpdater,
   formatSubagentOutput,
   persistRunHistory,
+  readParentSessionId,
   syncActiveSubagentsWidget,
 } from "./subagent-ui.js";
 
@@ -346,6 +347,7 @@ export class BackgroundSubagentManager {
     resumedId?: string; resumeMessages?: ReadonlyArray<unknown>; resumeSessionId?: string;
     ctx: ExtensionContext; pi: ExtensionAPI; env?: NodeJS.ProcessEnv;
     historyStore: SubagentRunHistoryStore; runtimeCache: SessionModelRuntimeCache;
+    parentSessionId?: string; parentToolCallId?: string;
   }): BackgroundLaunchResult | { readonly ok: false; readonly errorText: string } {
     const capability = args.request.capability ?? "readonly";
     if (capability !== "readonly" && capability !== "readonly-shell") {
@@ -359,6 +361,17 @@ export class BackgroundSubagentManager {
       turn: 1, maxTurns: resolveSubagentBudget({ maxTurns: args.request.maxTurns }).maxTurns,
       toolCalls: 0, usage: createEmptySubagentUsage(), steps: [], ctx: args.ctx,
     });
+    const parentSessionId = args.parentSessionId ?? readParentSessionId(args.ctx);
+    const preallocatedRunId = !args.resumedId && parentSessionId && args.parentToolCallId
+      ? args.historyStore.allocateRunId(reg.entry.role)
+      : undefined;
+    if (preallocatedRunId) {
+      args.historyStore.recordDispatchStarted({
+        id: preallocatedRunId, role: reg.entry.role, agent: args.request.agentName, capability,
+        cwd: args.ctx.cwd, model: reg.entry.model, effort: reg.entry.effort, prompt: args.request.prompt,
+        context: { parentSessionId, parentToolCallId: args.parentToolCallId },
+      });
+    }
     const resolvePolicy = args.request.resolvePolicy ?? createBackgroundLivePolicyResolver(args.request.agentDir, args.ctx, args.env ?? process.env);
     const runRequest: SubagentRequest = {
       ...args.request, capability, readonlyModeEnabled: true, resolvePolicy, signal: controller.signal,
@@ -370,7 +383,9 @@ export class BackgroundSubagentManager {
       .then((modelRuntime) => this.runSubagentImpl({ ...runRequest, modelRuntime, resumeMessages: args.resumeMessages, resumeSessionId: args.resumeSessionId }));
     void this.awaitAndFinalizeRun({
       entry: reg.entry, widgetKey: reg.widgetKey, startEpoch: reg.startEpoch, runPromise, request: runRequest,
-      skipped: args.skipped, resumedId: args.resumedId, ctx: args.ctx, pi: args.pi, historyStore: args.historyStore,
+      skipped: args.skipped, resumedId: args.resumedId, runId: preallocatedRunId,
+      parentSessionId, parentToolCallId: args.parentToolCallId,
+      ctx: args.ctx, pi: args.pi, historyStore: args.historyStore,
     });
     return { ok: true, bgId: reg.entry.id, role: reg.entry.role, capability, model: reg.entry.model, effort: reg.entry.effort };
   }
@@ -379,7 +394,8 @@ export class BackgroundSubagentManager {
     runPromise: Promise<SubagentResult>; controller: AbortController;
     snapshot: { readonly turn: number; readonly maxTurns?: number; readonly toolCalls: number; readonly detail: string; readonly usage: SubagentUsageTotals; readonly steps: SubagentStepRecord[]; readonly preview?: string; readonly streamLines?: string[]; readonly lastActivityAt?: number; readonly liveController?: SubagentLiveController | null };
     request: SubagentRequest; skipped: Array<{ name: string; reason: string }>;
-    resumedId?: string; startedAt: number; ctx: ExtensionContext; pi: ExtensionAPI; historyStore: SubagentRunHistoryStore;
+    resumedId?: string; runId?: string; parentSessionId?: string; parentToolCallId?: string;
+    startedAt: number; ctx: ExtensionContext; pi: ExtensionAPI; historyStore: SubagentRunHistoryStore;
   }): PromotedRunAdoptionResult | { readonly ok: false } {
     const capability = args.request.capability ?? "readonly";
     if (capability !== "readonly" && capability !== "readonly-shell") return { ok: false };
@@ -390,7 +406,9 @@ export class BackgroundSubagentManager {
     });
     void this.awaitAndFinalizeRun({
       entry: reg.entry, widgetKey: reg.widgetKey, startEpoch: reg.startEpoch, runPromise: args.runPromise, request: args.request,
-      skipped: args.skipped, resumedId: args.resumedId, ctx: args.ctx, pi: args.pi, historyStore: args.historyStore,
+      skipped: args.skipped, resumedId: args.resumedId, runId: args.runId,
+      parentSessionId: args.parentSessionId ?? readParentSessionId(args.ctx), parentToolCallId: args.parentToolCallId,
+      ctx: args.ctx, pi: args.pi, historyStore: args.historyStore,
     });
     return {
       ok: true,
@@ -409,6 +427,9 @@ export class BackgroundSubagentManager {
     request: SubagentRequest;
     skipped: Array<{ name: string; reason: string }>;
     resumedId?: string;
+    runId?: string;
+    parentSessionId?: string;
+    parentToolCallId?: string;
     ctx: ExtensionContext;
     pi: ExtensionAPI;
     historyStore: SubagentRunHistoryStore;
@@ -416,18 +437,25 @@ export class BackgroundSubagentManager {
     let publicResult: SubagentResult | undefined;
     try {
       const raw = await params.runPromise;
-      if (this.sessionEpoch !== params.startEpoch) return;
+      if (this.sessionEpoch !== params.startEpoch) {
+        if (params.runId) params.historyStore.markPersistedRunTerminal(params.runId, "aborted");
+        return;
+      }
       if (raw.mutated) this.onWorkspaceMutated?.();
       publicResult = persistRunHistory(params.historyStore, raw, {
         prompt: params.request.prompt,
         cwd: params.ctx.cwd,
         resumedId: params.resumedId,
+        runId: params.runId,
+        parentSessionId: params.parentSessionId,
+        parentToolCallId: params.parentToolCallId,
       });
       this.recordCompletedHistoryId(params.entry.id, publicResult.runId);
       recordSubagentUsage(params.pi, publicResult, "subagent");
     } catch (err) {
-      if (this.sessionEpoch !== params.startEpoch) return;
       const message = err instanceof Error ? err.message : String(err);
+      if (params.runId) params.historyStore.markPersistedRunTerminal(params.runId, "error", message);
+      if (this.sessionEpoch !== params.startEpoch) return;
       publicResult = {
         status: "error",
         summary: "",

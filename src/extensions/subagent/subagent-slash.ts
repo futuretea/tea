@@ -26,7 +26,7 @@ import {
 import { type SubagentSteerFn, sanitizeSteerError } from "./subagent-steer.js";
 
 const SUBAGENT_USAGE =
-  "Usage: /agents [dashboard] | [@<agent>] <prompt> | bg [@<agent>] <prompt> | model [...] | effort [...] | resume <run-id> <prompt> | steer <run-id> <message> | stop <run-id> | history [id] | list | help";
+  "Usage: /agents [dashboard] | [@<agent>] <prompt> | bg [@<agent>] <prompt> | model [...] | effort [...] | resume [--allow-write-recovery] <run-id> <prompt> | steer <run-id> <message> | stop <run-id> | history [id] | list | help";
 const MAX_SINGLE_SUBAGENT_SUMMARY_CHARS = 16_000;
 
 const SUBAGENT_SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }> = [
@@ -204,15 +204,38 @@ async function handleHistorySubcommand(
   const targetId = rawArg.trim();
   if (targetId) {
     const entry = historyStore.get(targetId);
-    if (!entry) {
-      ctx.ui.notify(`No subagent run found with id "${targetId}".`, "warning");
+    if (entry) {
+      ctx.ui.notify(formatHistoryEntryDetail(entry), "info");
       return;
     }
-    ctx.ui.notify(formatHistoryEntryDetail(entry), "info");
+    const persisted = historyStore.getPersistedRecord(targetId);
+    if (persisted) {
+      const artifactLines =
+        persisted.artifacts.length > 0
+          ? `\nArtifacts:\n${persisted.artifacts.map((a) => `  - [${a.kind}] ${sanitizeSubagentDisplayText(a.path)}`).join("\n")}`
+          : "";
+      const detail = formatHistoryEntryDetail({
+        id: persisted.id, role: persisted.role, agent: persisted.agent, capability: persisted.capability,
+        cwd: persisted.cwd, model: persisted.model, effort: persisted.effort, prompt: persisted.prompt,
+        status: persisted.status, summary: persisted.summary, turnsUsed: persisted.turnsUsed,
+        durationMs: persisted.durationMs, toolCalls: persisted.toolCalls, usage: persisted.usage,
+        steps: [], mutated: persisted.mutated, resumedCount: persisted.resumedCount,
+        completedAt: persisted.completedAt ?? persisted.updatedAt,
+        messages: persisted.checkpointMessageCount > 0 ? [{}] : [],
+      });
+      ctx.ui.notify(`${detail}${artifactLines}`, "info");
+      return;
+    }
+    ctx.ui.notify(`No subagent run found with id "${targetId}".`, "warning");
     return;
   }
 
-  const entries = historyStore.list();
+  const inMemoryEntries = historyStore.list();
+  const seenIds = new Set(inMemoryEntries.map((e) => e.id.toLowerCase()));
+  const persistedEntries = historyStore
+    .listPersistedRecoverable(ctx.cwd, { readonlyOnly: false })
+    .filter((e) => !seenIds.has(e.id.toLowerCase()));
+  const entries = [...inMemoryEntries, ...persistedEntries];
   if (entries.length === 0) {
     const mountedCount = loadMounted ? loadMounted().agents.length : 0;
     const mountedHint = mountedCount > 0 ? ` (${mountedCount} mounted agents; run /agents list to view)` : "";
@@ -251,11 +274,13 @@ function handleListSubcommand(ctx: ExtensionContext, loadMounted: () => Resolved
   ctx.ui.notify(`Mounted subagents (${mounted.agents.length}):\n${summary}`, "info");
 }
 
+type SlashSubagentTask = { agent?: string; prompt: string; resume?: string; allowWriteRecovery?: boolean };
+
 async function runAndNotifySlashSubagent(
   ctx: ExtensionContext,
   startNotice: string,
-  runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean; stale?: boolean }>,
-  task: { agent?: string; prompt: string; resume?: string },
+  runTask: (task: SlashSubagentTask) => Promise<{ text: string; result?: SubagentResult; isError?: boolean; stale?: boolean }>,
+  task: SlashSubagentTask,
   publishResultCard?: (text: string, result: SubagentResult) => boolean,
 ): Promise<void> {
   ctx.ui.notify(startNotice, "info");
@@ -269,12 +294,18 @@ async function runAndNotifySlashSubagent(
 async function handleResumeSubcommand(
   rawArgs: string,
   ctx: ExtensionContext,
-  runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean; stale?: boolean }>,
+  runTask: (task: SlashSubagentTask) => Promise<{ text: string; result?: SubagentResult; isError?: boolean; stale?: boolean }>,
   publishResultCard?: (text: string, result: SubagentResult) => boolean,
 ): Promise<void> {
-  const match = /^(\S+)\s+([\s\S]+)$/.exec(rawArgs);
+  let rest = rawArgs.trim();
+  let allowWriteRecovery = false;
+  if (/^--allow-write-recovery(?:\s+|$)/.test(rest)) {
+    allowWriteRecovery = true;
+    rest = rest.slice("--allow-write-recovery".length).trim();
+  }
+  const match = /^(\S+)\s+([\s\S]+)$/.exec(rest);
   if (!match?.[1] || !match[2]?.trim()) {
-    ctx.ui.notify("Usage: /agents resume <run-id> <follow-up prompt>", "warning");
+    ctx.ui.notify("Usage: /agents resume [--allow-write-recovery] <run-id> <follow-up prompt>", "warning");
     return;
   }
   const normalizedId = match[1].replace(/^#/, "");
@@ -282,7 +313,7 @@ async function handleResumeSubcommand(
     ctx,
     `Resuming isolated subagent #${normalizedId}...`,
     runTask,
-    { resume: match[1], prompt: match[2].trim() },
+    { resume: match[1], prompt: match[2].trim(), ...(allowWriteRecovery ? { allowWriteRecovery: true } : {}) },
     publishResultCard,
   );
 }
@@ -389,7 +420,7 @@ type SubagentSlashArgs = {
   launchBackground?: (task: { agent?: string; prompt: string }) => { ok: true; bgId: string; role: string; capability: string } | { ok: false; errorText: string };
   publishResultCard?: (text: string, result: SubagentResult) => boolean;
   onOverrideCommand?: (kind: "model" | "effort", rawArgs: string) => Promise<void>;
-  runTask: (task: { agent?: string; prompt: string; resume?: string }) => Promise<{ text: string; result?: SubagentResult; isError?: boolean; stale?: boolean }>;
+  runTask: (task: SlashSubagentTask) => Promise<{ text: string; result?: SubagentResult; isError?: boolean; stale?: boolean }>;
 };
 
 function tryDispatchSyncSubagentSubcommand(trimmed: string, args: SubagentSlashArgs): boolean {

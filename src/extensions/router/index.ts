@@ -25,6 +25,7 @@ import {
   isTeaRouteBranchState,
   readLatestRouteBranchState,
 } from "../../core/config/routing/engine.js";
+import { RouteModelHealthTracker } from "../../core/config/routing/health.js";
 import { adjustContextUsageForShake } from "../../core/guard/shake/context-usage.js";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
@@ -281,6 +282,7 @@ async function executeRouteRequest(
     readonly virtualModelId?: string;
     readonly noEconomy?: boolean;
     readonly childSession?: boolean;
+    readonly healthTracker?: RouteModelHealthTracker;
   },
 ): Promise<ModelRoute<TeaRouteBranchState>> {
   throwIfRouteAborted(request.signal);
@@ -309,6 +311,7 @@ async function executeRouteRequest(
     planPhase: inputs.planPhase, workflowActive: inputs.workflowActive,
     ...(inputs.estimatedContextTokens !== undefined ? { estimatedContextTokens: inputs.estimatedContextTokens } : {}),
     noEconomy, ...(inputs.invokedSkills ? { invokedSkills: inputs.invokedSkills } : {}),
+    ...(options?.healthTracker ? { healthTracker: options.healthTracker } : {}),
     ...(callClassifier ? { callClassifier } : {}), ...(request.signal ? { signal: request.signal } : {}),
   });
   throwIfRouteAborted(request.signal);
@@ -322,6 +325,32 @@ async function executeRouteRequest(
   };
 }
 
+const routerHealthByPi = new WeakMap<ExtensionAPI, RouteModelHealthTracker>();
+const routerRetryConsumedByPi = new WeakMap<ExtensionAPI, () => void>();
+
+function extractAssistantOutcome(event: unknown): {
+  readonly kind: "success" | "error";
+  readonly modelRef: string;
+  readonly errorMessage?: string;
+} | null {
+  const msg = (event as {
+    message?: { role?: unknown; stopReason?: unknown; provider?: unknown; model?: unknown; errorMessage?: unknown };
+  } | undefined)?.message;
+  if (msg?.role !== "assistant" || typeof msg.provider !== "string" || typeof msg.model !== "string" || !msg.provider || !msg.model) {
+    return null;
+  }
+  const modelRef = `${msg.provider}/${msg.model}`;
+  if (msg.stopReason === "error") {
+    return {
+      kind: "error",
+      modelRef,
+      ...(typeof msg.errorMessage === "string" && msg.errorMessage.trim() ? { errorMessage: msg.errorMessage } : {}),
+    };
+  }
+  if (msg.stopReason !== "aborted") return { kind: "success", modelRef };
+  return null;
+}
+
 function registerRouteVirtualModel(
   pi: ExtensionAPI,
   route: RouteDefinitionConfig,
@@ -331,6 +360,8 @@ function registerRouteVirtualModel(
     readonly virtualModelId?: string;
     readonly noEconomy?: boolean;
     readonly childSession?: boolean;
+    readonly healthTracker?: RouteModelHealthTracker;
+    readonly onRetryConsumed?: () => void;
   },
 ): void {
   if (typeof pi.registerVirtualModel !== "function") return;
@@ -341,7 +372,10 @@ function registerRouteVirtualModel(
     id,
     name: route.name,
     thinkingLevels: ["off"],
-    route: (request, ctx) => executeRouteRequest(route, request, ctx, env, options),
+    route: (request, ctx) => {
+      if (request.reason === "retry") options?.onRetryConsumed?.();
+      return executeRouteRequest(route, request, ctx, env, options);
+    },
   });
 }
 
@@ -349,6 +383,7 @@ export function createChildVirtualRouteFactory(env: NodeJS.ProcessEnv = process.
   return ({ route, noEconomy }) => {
     const providerName = noEconomy ? SUBAGENT_NO_ECONOMY_ROUTE_PROVIDER : SUBAGENT_VIRTUAL_ROUTE_PROVIDER;
     const virtualModelId = `${route.id}--${randomUUID().slice(0, 8)}`;
+    const childHealth = new RouteModelHealthTracker();
     return {
       virtualModelTarget: {
         provider: providerName,
@@ -356,18 +391,48 @@ export function createChildVirtualRouteFactory(env: NodeJS.ProcessEnv = process.
         displayRef: `${VIRTUAL_ROUTE_PROVIDER}/${route.id}`,
       },
       extensionFactory: (childPi: ExtensionAPI) => {
+        let lastUnretriedError: { modelRef: string; stopReason?: string; errorMessage?: string } | null = null;
         registerRouteVirtualModel(childPi, route, env, {
           providerName,
           virtualModelId,
           noEconomy,
           childSession: true,
+          healthTracker: childHealth,
+          onRetryConsumed: () => { lastUnretriedError = null; },
+        });
+        childPi.on("message_end", (event) => {
+          const outcome = extractAssistantOutcome(event);
+          if (!outcome) return;
+          if (outcome.kind === "success") {
+            lastUnretriedError = null;
+            childHealth.recordSuccess(outcome.modelRef);
+          } else {
+            lastUnretriedError = { modelRef: outcome.modelRef, stopReason: "error", errorMessage: outcome.errorMessage };
+          }
+        });
+        childPi.on("agent_settled", () => {
+          if (!lastUnretriedError) return;
+          const pending = lastUnretriedError;
+          lastUnretriedError = null;
+          childHealth.recordFailure(pending.modelRef, pending);
+        });
+        childPi.on("session_shutdown", () => {
+          lastUnretriedError = null;
+          childHealth.clear();
         });
       },
     };
   };
 }
 
-export function reconcileRegisteredRoutes(pi: ExtensionAPI, ctx: ExtensionContext, env: NodeJS.ProcessEnv): void {
+export function reconcileRegisteredRoutes(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+  healthTracker?: RouteModelHealthTracker,
+): void {
+  const effectiveTracker = healthTracker ?? routerHealthByPi.get(pi);
+  const onRetryConsumed = routerRetryConsumedByPi.get(pi);
   const latest = resolveGlobalRoutingConfig(resolveTeaHome(env), env);
   const nextIds = new Set(latest.routing.routes.map((r) => r.id));
   const currentModels = typeof ctx.modelRegistry?.getAll === "function" ? ctx.modelRegistry.getAll() : [];
@@ -377,24 +442,64 @@ export function reconcileRegisteredRoutes(pi: ExtensionAPI, ctx: ExtensionContex
       pi.unregisterVirtualModel(VIRTUAL_ROUTE_PROVIDER, model.id);
     }
   }
+  const routeOpts =
+    effectiveTracker || onRetryConsumed
+      ? { ...(effectiveTracker ? { healthTracker: effectiveTracker } : {}), ...(onRetryConsumed ? { onRetryConsumed } : {}) }
+      : undefined;
   for (const route of latest.routing.routes) {
-    registerRouteVirtualModel(pi, route, env);
+    registerRouteVirtualModel(pi, route, env, routeOpts);
   }
 }
 
 export function registerRouterExtension(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+  const healthTracker = new RouteModelHealthTracker();
+  let lastUnretriedError: { modelRef: string; stopReason?: string; errorMessage?: string } | null = null;
+  const onRetryConsumed = () => { lastUnretriedError = null; };
+  routerHealthByPi.set(pi, healthTracker);
+  routerRetryConsumedByPi.set(pi, onRetryConsumed);
+
   const initial = resolveGlobalRoutingConfig(resolveTeaHome(env), env);
   for (const route of initial.routing.routes) {
-    registerRouteVirtualModel(pi, route, env);
+    registerRouteVirtualModel(pi, route, env, { healthTracker, onRetryConsumed });
   }
 
   pi.on("session_start", (_event, ctx) => {
-    reconcileRegisteredRoutes(pi, ctx, env);
+    lastUnretriedError = null;
+    reconcileRegisteredRoutes(pi, ctx, env, healthTracker);
+  });
+
+  pi.on("session_tree", () => {
+    lastUnretriedError = null;
+  });
+
+  pi.on("message_end", (event) => {
+    const outcome = extractAssistantOutcome(event);
+    if (!outcome) return;
+    if (outcome.kind === "success") {
+      lastUnretriedError = null;
+      healthTracker.recordSuccess(outcome.modelRef);
+    } else {
+      lastUnretriedError = { modelRef: outcome.modelRef, stopReason: "error", errorMessage: outcome.errorMessage };
+    }
+  });
+
+  pi.on("agent_settled", (_event, ctx) => {
+    if (!lastUnretriedError) return;
+    const pending = lastUnretriedError;
+    lastUnretriedError = null;
+    if (isTeaVirtualRouteModel(ctx.model)) {
+      healthTracker.recordFailure(pending.modelRef, pending);
+    }
+  });
+
+  pi.on("session_shutdown", () => {
+    lastUnretriedError = null;
+    healthTracker.clear();
   });
 
   pi.on("cache_warming_decision", (_event, ctx) => {
     if (isTeaVirtualRouteModel(ctx.model)) return { action: "stop" };
   });
 
-  registerRouterCommands(pi, env);
+  registerRouterCommands(pi, env, healthTracker);
 }

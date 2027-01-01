@@ -294,7 +294,7 @@ export function resolveSubagentTools(capability: SubagentCapability): {
   if (capability === "shell" || capability === "readonly-shell") {
     return {
       tools: SHELL_SUBAGENT_TOOLS,
-      excludedTools: ["edit", "write", ...SUBAGENT_ALWAYS_EXCLUDED_TOOLS],
+      excludedTools: ["edit", "write", "batch_edit", ...SUBAGENT_ALWAYS_EXCLUDED_TOOLS],
     };
   }
   return {
@@ -454,7 +454,7 @@ export function recordSubagentMutation(
   tracker: { mutated: boolean },
   details?: unknown,
 ): void {
-  if (toolName === "lens") {
+  if (toolName === "lens" || toolName === "batch_edit") {
     if ((details as { mutated?: unknown } | undefined)?.mutated === true) tracker.mutated = true;
     return;
   }

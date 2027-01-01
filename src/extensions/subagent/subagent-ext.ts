@@ -5,7 +5,7 @@ import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { TEA_CONTEXT_REFRESH_EVENT } from "../../core/guard/context/context-refresh.js";
 import { cleanupSpilledOutputs } from "../../core/guard/output-truncation.js";
 import type { ActiveSubagentWidgetEntry } from "../../core/subagent/parallel-render.js";
-import { SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
+import { SubagentPersistenceStore, SubagentRunHistoryStore } from "../../core/subagent/run-history.js";
 import { SessionModelRuntimeCache } from "../../core/guard/session/usage-bridge.js";
 import type { TeaLensRuntimeHandle } from "../session/lens/index.js";
 import { attachAgentAutocompleteProvider } from "./agent-autocomplete.js";
@@ -203,24 +203,12 @@ const SUBAGENT_STEER_QUEUED_EVENT = "tea:subagent-steer-queued";
 
 function safeNotifyPromoted(ctx: ExtensionContext | null, count: number): void {
   if (count <= 0 || !ctx?.hasUI) return;
-  try {
-    ctx.ui.notify(
-      `Moved ${count} foreground read-only subagent${count === 1 ? "" : "s"} to background to answer your steer.`,
-      "info",
-    );
-  } catch (err) {
-    void err;
-  }
+  try { ctx.ui.notify(`Moved ${count} foreground read-only subagent${count === 1 ? "" : "s"} to background to answer your steer.`, "info"); } catch (err) { void err; }
 }
 
 function safeHasPendingMessages(ctx: ExtensionContext): boolean | undefined {
   if (typeof ctx.hasPendingMessages !== "function") return undefined;
-  try {
-    return ctx.hasPendingMessages();
-  } catch (err) {
-    void err;
-    return false;
-  }
+  try { return ctx.hasPendingMessages(); } catch (err) { void err; return false; }
 }
 
 function registerSteerPromotionHook(
@@ -318,26 +306,19 @@ function createSubagentContextRefreshSubscriber(args: {
 }
 
 interface SubagentLifecycleArgs {
-  pi: ExtensionAPI;
-  activeRuns: Map<string, ActiveSubagentWidgetEntry>;
-  historyStore: SubagentRunHistoryStore;
-  completionCache: SubagentCompletionCache;
-  blink: SubagentBlinkController;
-  runtimeCache: SessionModelRuntimeCache;
-  bgManager: BackgroundSubagentManager;
-  foregroundTracker: ForegroundSubagentTracker;
-  onSessionLifecycleChange: () => void;
-  catalogWindow: AgentCatalogWindowState;
-  resetCachedCatalog: () => void;
+  pi: ExtensionAPI; activeRuns: Map<string, ActiveSubagentWidgetEntry>; historyStore: SubagentRunHistoryStore;
+  completionCache: SubagentCompletionCache; blink: SubagentBlinkController; runtimeCache: SessionModelRuntimeCache;
+  bgManager: BackgroundSubagentManager; foregroundTracker: ForegroundSubagentTracker; onSessionLifecycleChange: () => void;
+  catalogWindow: AgentCatalogWindowState; resetCachedCatalog: () => void;
   loadSessionCatalogRuntime: (cwd: string, forceRefresh?: boolean) => ReturnType<typeof loadSubagentRuntimeContext>;
-  onDockActivate: (ctx: ExtensionContext, runId?: string) => void;
+  onDockActivate: (ctx: ExtensionContext, runId?: string) => void; onActiveCwdChange: (cwd: string) => void;
 }
 
 function registerSubagentLifecycleHooks(args: SubagentLifecycleArgs): {
   consumePreQueuedSteer: (ctx: ExtensionContext) => boolean;
   getQueuedTurnToolCalls: () => readonly QueuedAssistantToolCall[];
 } {
-  const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime, onDockActivate } = args;
+  const { pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog, loadSessionCatalogRuntime, onDockActivate, onActiveCwdChange } = args;
 
   const steerPromotion = registerSteerPromotionHook(pi, foregroundTracker);
   const queuedTurnBatch = registerQueuedTurnBatchTracker(pi);
@@ -349,6 +330,7 @@ function registerSubagentLifecycleHooks(args: SubagentLifecycleArgs): {
 
   const resetActiveUiState = (ctx: ExtensionContext, clearHistory: boolean): void => {
     activeCtx = ctx;
+    onActiveCwdChange(ctx.cwd);
     queuedTurnBatch.clear();
     steerPromotion.clearPendingTimer();
     blink.stop();
@@ -377,6 +359,7 @@ function registerSubagentLifecycleHooks(args: SubagentLifecycleArgs): {
   pi.on("session_compact", () => resetAgentCatalogWindow(catalogWindow));
   pi.on("before_agent_start", (event, ctx) => {
     activeCtx = ctx;
+    onActiveCwdChange(ctx.cwd);
     const updateMessage = injectMountedAgentCatalog(event.systemPromptOptions, ctx, loadSessionCatalogRuntime, completionCache, catalogWindow);
     return updateMessage ? { message: updateMessage } : undefined;
   });
@@ -419,12 +402,13 @@ function registerAgentsSlashCommand(args: {
   setOverrideCancel: (cancel: (() => void) | null, expected?: () => void) => void;
   loadRuntime: (cwd: string) => ReturnType<typeof loadSubagentRuntimeContext>;
   loadLiveRuns: () => Pick<ReturnType<typeof buildSubagentDashboardData>, "running" | "history" | "completedIdMap">;
+  getActiveCwd: () => string | undefined;
   onWorkspaceMutated?: () => void; lensHandle?: TeaLensRuntimeHandle;
 }): void {
-  const { pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager, getEpoch, setActiveCloser, setOverrideCancel, loadRuntime, loadLiveRuns, onWorkspaceMutated, lensHandle } = args;
+  const { pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager, getEpoch, setActiveCloser, setOverrideCancel, loadRuntime, loadLiveRuns, getActiveCwd, onWorkspaceMutated, lensHandle } = args;
   pi.registerCommand("agents", {
     description:
-      "Open agents dashboard, switch model/effort, or run/bg/resume/steer/stop: /agents [dashboard | bg [@<agent>] <prompt> | model ... | effort ... | @<agent> <prompt> | resume <id> <prompt> | steer <run-id> <message> | stop <run-id> | history [id] | list]",
+      "Open agents dashboard, switch model/effort, or run/bg/resume/steer/stop: /agents [dashboard | bg [@<agent>] <prompt> | model ... | effort ... | @<agent> <prompt> | resume [--allow-write-recovery] <id> <prompt> | steer <run-id> <message> | stop <run-id> | history [id] | list]",
     getArgumentCompletions: (prefix) =>
       getSubagentArgumentCompletions(prefix, completionCache, {
         listRunning: () => [...bgManager.listRunning(), ...foregroundTracker.listRunning().filter((r) => r.stoppable)],
@@ -433,7 +417,12 @@ function registerAgentsSlashCommand(args: {
           ...foregroundTracker.listRunning().filter((r) => r.steerable),
         ],
         listHistory: () => historyStore.list(),
-        listResumable: () => historyStore.listResumable(),
+        listResumable: () => {
+          const inMemory = historyStore.listResumable();
+          const seen = new Set(inMemory.map((e) => e.id.toLowerCase()));
+          const persisted = historyStore.listPersistedRecoverable(getActiveCwd()).filter((e) => !seen.has(e.id.toLowerCase()));
+          return [...inMemory, ...persisted];
+        },
       }),
     async handler(rawArgs, ctx) {
       await handleSubagentSlashCommand({
@@ -478,12 +467,13 @@ export function registerSubagentExtension(
   lensHandle?: TeaLensRuntimeHandle,
 ): { readonly listRunningBackgroundSubagents: () => Array<{ readonly id: string; readonly label: string }> } {
   const activeRuns = new Map<string, ActiveSubagentWidgetEntry>();
-  const historyStore = new SubagentRunHistoryStore();
+  const historyStore = new SubagentRunHistoryStore({ persistence: new SubagentPersistenceStore(resolveTeaHome(env)) });
   const completionCache = createCompletionCache();
   const blink = createSubagentBlinkController();
   const runtimeCache = new SessionModelRuntimeCache();
   const bgManager = new BackgroundSubagentManager(activeRuns, { pi, ...(onWorkspaceMutated ? { onWorkspaceMutated } : {}) });
   let sessionEpoch = 0;
+  let activeCwd: string | undefined;
   let closeActiveDashboard: (() => void) | null = null;
   let cancelActiveOverride: (() => void) | null = null;
   const setOverrideCancel = (cancel: (() => void) | null, expected?: () => void) => {
@@ -533,14 +523,14 @@ export function registerSubagentExtension(
     });
   };
 
-  const { consumePreQueuedSteer, getQueuedTurnToolCalls } = registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime, onDockActivate });
+  const { consumePreQueuedSteer, getQueuedTurnToolCalls } = registerSubagentLifecycleHooks({ pi, activeRuns, historyStore, completionCache, blink, runtimeCache, bgManager, foregroundTracker, onSessionLifecycleChange, catalogWindow, resetCachedCatalog: () => { cachedCatalog = null; }, loadSessionCatalogRuntime, onDockActivate, onActiveCwdChange: (cwd) => { activeCwd = cwd; } });
   registerBackgroundSubagentRenderer(pi);
   registerSingleSubagentTool(pi, env, foregroundTracker, historyStore, blink, runtimeCache, bgManager, consumePreQueuedSteer, getQueuedTurnToolCalls, loadRuntime, lensHandle);
   registerParallelReadonlySubagentsTool(pi, env, foregroundTracker, historyStore, blink, runtimeCache, lensHandle);
   registerAgentsSlashCommand({
     pi, env, activeRuns, foregroundTracker, historyStore, completionCache, runtimeCache, bgManager,
     getEpoch: () => sessionEpoch, setActiveCloser: (close) => { closeActiveDashboard = close; },
-    setOverrideCancel, loadRuntime, loadLiveRuns, onWorkspaceMutated, lensHandle,
+    setOverrideCancel, loadRuntime, loadLiveRuns, getActiveCwd: () => activeCwd, onWorkspaceMutated, lensHandle,
   });
 
   return {

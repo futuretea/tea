@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext, ToolResultEvent, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
 import { TeaLensClient, TeaLensError } from "../../../core/config/lens/client.js";
 import {
@@ -8,14 +8,13 @@ import {
   hasLocalPythonWorkspaceLspBin,
   hasLocalTsWorkspaceLspBin,
   isLensWorkspaceBinsTrusted,
-  isSupportedLensFilePath,
   resolveTeaLensExecutable,
 } from "../../../core/config/lens/env.js";
 import { type LensFooterState, formatLensFooterBadge } from "../../../core/config/lens/format.js";
-import { extractEditedFilePath, runLensPostEditDiagnostics } from "../../../core/config/lens/tools.js";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
 import { redactHighConfidenceSecrets } from "../../../core/guard/secret-redact.js";
 import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../../../core/guard/terminal-sanitize.js";
+import { createDelayedLensDiagnosticsController } from "./delayed-diagnostics.js";
 import { LENS_TOOL_NAME, createLensToolDefinition } from "./tool.js";
 
 export const TEA_WORKSPACE_REWOUND_EVENT = "tea:workspace-rewound";
@@ -29,6 +28,7 @@ export interface TeaLensRuntimeHandle {
 
 interface LensRuntimeState {
   sessionEpoch: number;
+  branchEpoch: number;
   sessionId: string;
   active: boolean;
   paused: boolean;
@@ -316,51 +316,6 @@ function startBackgroundWarmup(
     });
 }
 
-async function runPostEditDiagnostics(
-  event: ToolResultEvent,
-  filePath: string,
-  ctx: ExtensionContext,
-  state: LensRuntimeState,
-  client: TeaLensClient,
-): Promise<ToolResultEventResult | undefined> {
-  const epoch = state.sessionEpoch;
-  const signal = combineAbortSignals(state.abortController.signal, ctx.signal);
-  const block = await runLensPostEditDiagnostics({
-    client,
-    cwd: ctx.cwd,
-    sessionId: state.sessionId,
-    filePath,
-    signal,
-    onDiagnosticsObserved: (errorCount, backend) => {
-      if (state.sessionEpoch !== epoch || signal.aborted) return;
-      state.lastErrorCount = errorCount;
-      if (backend) state.backendLabel = backend;
-      syncCurrentFooter(state);
-    },
-  });
-  if (state.sessionEpoch !== epoch || signal.aborted || !block) return undefined;
-  const existing = Array.isArray(event.content) ? event.content : [];
-  const structured = (event as { structuredContent?: unknown }).structuredContent;
-  return {
-    content: [...existing, { type: "text", text: block }],
-    ...(structured !== undefined ? { structuredContent: structured } : {}),
-  } as ToolResultEventResult;
-}
-
-function handlePostEditDiagnostics(
-  event: ToolResultEvent,
-  ctx: ExtensionContext,
-  state: LensRuntimeState,
-  client: TeaLensClient,
-): Promise<ToolResultEventResult | undefined> | undefined {
-  if (!state.active || state.paused || event.isError) return undefined;
-  if (event.toolName !== "edit" && event.toolName !== "write") return undefined;
-  const filePath = extractEditedFilePath(event.input);
-  if (!filePath || !isSupportedLensFilePath(filePath)) return undefined;
-  if (state.abortController.signal.aborted) return undefined;
-  return runPostEditDiagnostics(event, filePath, ctx, state, client);
-}
-
 function resetSessionForStart(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -371,6 +326,7 @@ function resetSessionForStart(
   state.abortController.abort();
   state.abortController = new AbortController();
   state.sessionEpoch += 1;
+  state.branchEpoch += 1;
   state.activeCtx = ctx;
   state.activeCwd = ctx.cwd;
   state.sessionId = resolveSessionId(ctx);
@@ -392,6 +348,7 @@ function resetSessionForStart(
 function createInitialLensState(): LensRuntimeState {
   return {
     sessionEpoch: 0,
+    branchEpoch: 0,
     sessionId: "default",
     active: false,
     paused: false,
@@ -421,14 +378,95 @@ function registerLensCommand(
   });
 }
 
+function registerLensLifecycleHooks(args: {
+  readonly pi: ExtensionAPI;
+  readonly env: NodeJS.ProcessEnv;
+  readonly state: LensRuntimeState;
+  readonly delayedDiagnostics: ReturnType<typeof createDelayedLensDiagnosticsController>;
+  readonly getClient: () => TeaLensClient;
+  readonly rebuildClient: () => TeaLensClient;
+}): void {
+  const { pi, env, state, delayedDiagnostics, getClient, rebuildClient } = args;
+  let unsubRewind: (() => void) | null = null;
+  const subscribeRewind = () => {
+    unsubRewind?.();
+    unsubRewind =
+      typeof pi.events?.on === "function"
+        ? pi.events.on(TEA_WORKSPACE_REWOUND_EVENT, () => {
+            if (!state.active) return;
+            delayedDiagnostics.resetBranch();
+            state.branchEpoch += 1;
+            state.lastErrorCount = 0;
+            syncCurrentFooter(state);
+            void getClient().resetBaseline(state.activeCwd, state.sessionId, [], state.abortController.signal);
+          })
+        : null;
+  };
+  subscribeRewind();
+
+  pi.on("session_start", (_event, ctx) => {
+    const nextClient = rebuildClient();
+    subscribeRewind();
+    resetSessionForStart(pi, ctx, state, nextClient, env);
+    delayedDiagnostics.resetSession();
+  });
+  pi.on("session_tree", (_event, ctx) => {
+    state.activeCtx = ctx;
+    state.activeCwd = ctx.cwd;
+    delayedDiagnostics.resetBranch();
+    state.branchEpoch += 1;
+    if (!state.active) return;
+    state.lastErrorCount = 0;
+    syncCurrentFooter(state);
+    void getClient().resetBaseline(ctx.cwd, state.sessionId, [], state.abortController.signal);
+  });
+  pi.on("session_shutdown", (_event, ctx) => {
+    state.abortController.abort();
+    state.sessionEpoch += 1;
+    state.branchEpoch += 1;
+    state.active = false;
+    state.paused = false;
+    state.activeCtx = null;
+    delayedDiagnostics.dispose();
+    unsubRewind?.();
+    unsubRewind = null;
+    syncFooterStatus(ctx, { phase: "off" });
+  });
+  pi.on("tool_result", (event, ctx) => {
+    state.activeCtx = ctx;
+    return delayedDiagnostics.handleToolResult(event, ctx, getClient());
+  });
+  pi.on("agent_before_settle", (event) => delayedDiagnostics.handleBeforeSettle(event));
+}
+
 export function registerTeaLensExtension(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv = process.env,
-  options?: { readonly clientFactory?: (teaHome: string, env: NodeJS.ProcessEnv) => TeaLensClient },
+  options?: {
+    readonly clientFactory?: (teaHome: string, env: NodeJS.ProcessEnv) => TeaLensClient;
+    readonly fastPostEditWaitMs?: number;
+    readonly followUpPostEditWaitMs?: number;
+  },
 ): TeaLensRuntimeHandle {
   const createClient = options?.clientFactory ?? ((home, procEnv) => new TeaLensClient(home, procEnv));
   let client = createClient(resolveTeaHome(env), env);
   const state = createInitialLensState();
+  const delayedDiagnostics = createDelayedLensDiagnosticsController({
+    pi,
+    getSessionId: () => state.sessionId,
+    getBranchKey: () => `b${state.branchEpoch}`,
+    getSessionEpoch: () => state.sessionEpoch,
+    getSessionSignal: () => state.abortController.signal,
+    getActiveCtx: () => state.activeCtx,
+    isActiveAndUnpaused: () => state.active && !state.paused,
+    onDiagnosticsObserved: (errorCount, backend) => {
+      state.lastErrorCount = errorCount;
+      if (backend) state.backendLabel = backend;
+      syncCurrentFooter(state);
+    },
+    ...(options?.fastPostEditWaitMs !== undefined ? { fastWaitMs: options.fastPostEditWaitMs } : {}),
+    ...(options?.followUpPostEditWaitMs !== undefined ? { followUpWaitMs: options.followUpPostEditWaitMs } : {}),
+  });
 
   pi.registerTool(
     createLensToolDefinition({
@@ -445,48 +483,17 @@ export function registerTeaLensExtension(
     }),
   );
 
-  let unsubRewind: (() => void) | null = null;
-  const subscribeRewind = () => {
-    unsubRewind?.();
-    unsubRewind =
-      typeof pi.events?.on === "function"
-        ? pi.events.on(TEA_WORKSPACE_REWOUND_EVENT, () => {
-            if (!state.active) return;
-            state.lastErrorCount = 0;
-            syncCurrentFooter(state);
-            void client.resetBaseline(state.activeCwd, state.sessionId, [], state.abortController.signal);
-          })
-        : null;
-  };
-  subscribeRewind();
-
-  pi.on("session_start", (_event, ctx) => {
-    client = createClient(resolveTeaHome(env), env);
-    subscribeRewind();
-    resetSessionForStart(pi, ctx, state, client, env);
-  });
-  pi.on("session_tree", (_event, ctx) => {
-    state.activeCtx = ctx;
-    state.activeCwd = ctx.cwd;
-    if (!state.active) return;
-    state.lastErrorCount = 0;
-    syncCurrentFooter(state);
-    void client.resetBaseline(ctx.cwd, state.sessionId, [], state.abortController.signal);
-  });
-  pi.on("session_shutdown", (_event, ctx) => {
-    state.abortController.abort();
-    state.sessionEpoch += 1;
-    state.active = false;
-    state.paused = false;
-    state.activeCtx = null;
-    unsubRewind?.();
-    unsubRewind = null;
-    syncFooterStatus(ctx, { phase: "off" });
-  });
-  pi.on("tool_result", (event, ctx) => handlePostEditDiagnostics(event, ctx, state, client));
-  registerLensCommand(pi, state, () => client, env);
-  return {
+  registerLensLifecycleHooks({
+    pi,
+    env,
+    state,
+    delayedDiagnostics,
     getClient: () => client,
-    isPaused: () => state.paused,
-  };
+    rebuildClient: () => {
+      client = createClient(resolveTeaHome(env), env);
+      return client;
+    },
+  });
+  registerLensCommand(pi, state, () => client, env);
+  return { getClient: () => client, isPaused: () => state.paused };
 }

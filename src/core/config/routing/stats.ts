@@ -9,6 +9,7 @@ import {
 import { sanitizeTerminalInlineText } from "../../guard/terminal-sanitize.js";
 import { type RouteDefinitionConfig, type RoutePinMode, type RouteTierName, VIRTUAL_ROUTE_PROVIDER } from "./config.js";
 import type { RouteBranchEntryLike, TeaRouteBranchState } from "./engine.js";
+import type { RouteModelHealthSnapshot } from "./health.js";
 
 export interface RouteModelUsageBreakdown {
   modelRef: string;
@@ -262,7 +263,34 @@ function formatUsd(amount: number): string {
   return `$${amount.toFixed(4)}`;
 }
 
-export function formatRouteStatusText(stats: RouteSessionStats, route: RouteDefinitionConfig): string {
+function formatCoolingModelsLine(
+  route: RouteDefinitionConfig,
+  coolingModels?: readonly RouteModelHealthSnapshot[],
+): string | undefined {
+  if (!coolingModels?.length) return undefined;
+  const routeTargets = buildRouteTargetModelSet(route);
+  const relevant = coolingModels.filter((c) => c.status === "cooling" && routeTargets.has(c.modelRef));
+  if (relevant.length === 0) return undefined;
+  const summary = relevant
+    .map((c) => `${sanitizeTerminalInlineText(c.modelRef)} (${c.kind ?? "failure"}, ${Math.max(1, Math.ceil(c.remainingCooldownMs / 1_000))}s left)`)
+    .join(", ");
+  return `Cooling: ${summary}`;
+}
+
+function formatSavingsStatusLine(stats: RouteSessionStats): string {
+  if (stats.savingsStatus === "estimated" && stats.estimatedPrimaryOnlyCost !== null && stats.estimatedSavings !== null) {
+    return `Estimated primary-only: ${formatUsd(stats.estimatedPrimaryOnlyCost)} | savings: ${formatUsd(stats.estimatedSavings)} (${stats.attributableTurns} attributable turn(s))`;
+  }
+  return stats.savingsUnavailableReason === "no_attributable_turns"
+    ? "Estimated savings: unknown (no attributable route turns)"
+    : "Estimated savings: unknown (primary model pricing unavailable)";
+}
+
+export function formatRouteStatusText(
+  stats: RouteSessionStats,
+  route: RouteDefinitionConfig,
+  coolingModels?: readonly RouteModelHealthSnapshot[],
+): string {
   const safeId = sanitizeTerminalInlineText(stats.routeId || route.id) || "route";
   const safeName = sanitizeTerminalInlineText(route.name) || safeId;
   const safeTier = stats.currentTier ? sanitizeTerminalInlineText(stats.currentTier) : "auto";
@@ -274,16 +302,9 @@ export function formatRouteStatusText(stats: RouteSessionStats, route: RouteDefi
     `Active: ${safeTier} -> ${safeModel}${safeEffort}`,
     `Session: ${stats.totalTurns} turn(s) | total cost: ${formatUsd(stats.totalCost)} (main: ${formatUsd(stats.mainCost)}, subagents: ${formatUsd(stats.subagentCost)}, auxiliary: ${formatUsd(stats.auxiliaryCost)})`,
   ];
-
-  if (stats.savingsStatus === "estimated" && stats.estimatedPrimaryOnlyCost !== null && stats.estimatedSavings !== null) {
-    lines.push(
-      `Estimated primary-only: ${formatUsd(stats.estimatedPrimaryOnlyCost)} | savings: ${formatUsd(stats.estimatedSavings)} (${stats.attributableTurns} attributable turn(s))`,
-    );
-  } else if (stats.savingsUnavailableReason === "no_attributable_turns") {
-    lines.push("Estimated savings: unknown (no attributable route turns)");
-  } else {
-    lines.push("Estimated savings: unknown (primary model pricing unavailable)");
-  }
+  const coolingLine = formatCoolingModelsLine(route, coolingModels);
+  if (coolingLine) lines.push(coolingLine);
+  lines.push(formatSavingsStatusLine(stats));
 
   for (const item of stats.byModel) {
     const ref = sanitizeTerminalInlineText(item.modelRef) || "unknown";

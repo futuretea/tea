@@ -25,6 +25,7 @@ export const READONLY_SUBAGENT_EXCLUDED_TOOLS = [
   "powershell",
   "edit",
   "write",
+  "batch_edit",
   "codemode",
   "tool_search",
   "mcp__*",

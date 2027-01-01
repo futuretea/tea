@@ -9,14 +9,18 @@ import { sanitizeTerminalMultilineText } from "../../guard/terminal-sanitize.js"
 import { TeaLensClient, TeaLensError } from "./client.js";
 import {
   detectSupportedLensWorkspace,
-  isSupportedLensFilePath,
   resolveTeaLensExecutable,
 } from "./env.js";
-import { formatLensToolResult, formatPostEditDeltaBlock } from "./format.js";
+import { formatLensToolResult } from "./format.js";
+
+import {
+  POST_EDIT_LENS_MAX_ITEMS,
+  POST_EDIT_LENS_WAIT_MS,
+  evaluateLensPostEditDiagnostics,
+} from "./post-edit.js";
 
 export const LENS_TOOL_NAME = "lens";
-export const POST_EDIT_LENS_WAIT_MS = 800;
-export const POST_EDIT_LENS_MAX_ITEMS = 10;
+export { POST_EDIT_LENS_MAX_ITEMS, POST_EDIT_LENS_WAIT_MS };
 
 export type LensToolMode = "full" | "readonly-shell" | "readonly";
 
@@ -380,28 +384,8 @@ export async function runLensPostEditDiagnostics(params: {
   readonly signal?: AbortSignal;
   readonly onDiagnosticsObserved?: (errorCount: number, backend?: string) => void;
 }): Promise<string | null> {
-  const trimmed = params.filePath.trim();
-  if (!trimmed || !isSupportedLensFilePath(trimmed) || params.signal?.aborted) return null;
-  try {
-    const res = await params.client.check(
-      params.cwd,
-      {
-        files: [resolve(params.cwd, trimmed)],
-        delta: true,
-        quiet_when_clean: true,
-        wait_ms: POST_EDIT_LENS_WAIT_MS,
-        max_items: POST_EDIT_LENS_MAX_ITEMS,
-        session_id: params.sessionId,
-        autostart: false,
-      },
-      params.signal,
-    );
-    if (params.signal?.aborted) return null;
-    params.onDiagnosticsObserved?.(res.data.error_count, res.backend);
-    return formatPostEditDeltaBlock(res);
-  } catch {
-    return null;
-  }
+  const outcome = await evaluateLensPostEditDiagnostics(params);
+  return outcome.block;
 }
 
 export interface ChildSessionLensArgs {

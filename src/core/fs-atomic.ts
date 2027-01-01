@@ -165,6 +165,85 @@ function readLockedJsonObject(
   }
 }
 
+function acquireFileLockSyncWithBackoff(targetPath: string, maxAttempts = 12): () => void {
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  let delayMs = 10;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return lockfile.lockSync(targetPath, { realpath: false, stale: 10_000 });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ELOCKED" || attempt === maxAttempts) throw err;
+      Atomics.wait(sleepBuf, 0, 0, Math.round(delayMs));
+      delayMs = Math.min(delayMs * 1.5, 50);
+    }
+  }
+  throw new Error(`Failed to acquire lock for ${targetPath}`);
+}
+
+export function updateJsonObjectFileLockedSync<T>(
+  options: LockedJsonUpdateOptions<T>,
+): LockedJsonUpdateResult<T> {
+  const {
+    filePath,
+    initialContent = "{}\n",
+    symlinkPolicy = "refuse",
+    allowEmptyAsObject = true,
+    allowCorruptFallback = false,
+    mutate,
+  } = options;
+
+  if (symlinkPolicy === "refuse") {
+    const dirCheck = ensureParentDirNoSymlink(dirname(filePath), 0o700);
+    if (!dirCheck.ok) return { ok: false, stage: "path", error: dirCheck.error };
+    const preCheck = validateRegularFileNoSymlink(filePath);
+    if (!preCheck.ok) return { ok: false, stage: "path", error: preCheck.error };
+  }
+
+  let release: (() => void) | undefined;
+  try {
+    createIfMissingAtomicWx(filePath, initialContent);
+    if (symlinkPolicy === "refuse") {
+      const postCreateCheck = validateRegularFileNoSymlink(filePath);
+      if (!postCreateCheck.ok) return { ok: false, stage: "path", error: postCreateCheck.error };
+    }
+    release = acquireFileLockSyncWithBackoff(filePath);
+  } catch (err) {
+    return {
+      ok: false,
+      stage: "lock",
+      error: `Failed to lock ${filePath}: ${errorMessage(err)}`,
+      cause: err,
+    };
+  }
+
+  try {
+    if (symlinkPolicy === "refuse") {
+      const lockedCheck = validateRegularFileNoSymlink(filePath);
+      if (!lockedCheck.ok) return { ok: false, stage: "path", error: lockedCheck.error };
+    }
+    const readRes = readLockedJsonObject(filePath, allowEmptyAsObject, allowCorruptFallback);
+    if (!readRes.ok) {
+      return { ok: false, stage: "parse", error: readRes.error, cause: readRes.cause };
+    }
+    const { next, result } = mutate(readRes.data);
+    if (next !== undefined) {
+      atomicWriteJsonFile(filePath, next);
+      return { ok: true, result, wrote: true };
+    }
+    return { ok: true, result, wrote: false };
+  } catch (err) {
+    return {
+      ok: false,
+      stage: "write",
+      error: `Failed to update ${filePath}: ${errorMessage(err)}`,
+      cause: err,
+    };
+  } finally {
+    release?.();
+  }
+}
+
 export async function updateJsonObjectFileLocked<T>(
   options: LockedJsonUpdateOptions<T>,
 ): Promise<LockedJsonUpdateResult<T>> {

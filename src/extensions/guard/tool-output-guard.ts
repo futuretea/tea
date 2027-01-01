@@ -11,6 +11,10 @@ import {
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import {
+  BATCH_EDIT_TOOL_NAME,
+  extractBatchEditFilePaths,
+} from "../../core/guard/tool-call/batch-edit.js";
+import {
   applyCustomToolOutputCap,
   redactStructuredContent,
 } from "../../core/guard/tool-call/structured-redact.js";
@@ -64,25 +68,31 @@ export function evaluateOptionalPreWriteGuard(
   state: OptionalGuardsState,
 ): { block: true; reason: string } | undefined {
   const mode = guardrails.staleWriteCheck ?? "off";
-  if (mode === "off" || (event.toolName !== "write" && event.toolName !== "edit")) return undefined;
-  const targetPath = readPathFromInput(event.input);
-  if (!targetPath) return undefined;
+  if (mode === "off") return undefined;
+  const targetPaths =
+    event.toolName === BATCH_EDIT_TOOL_NAME
+      ? extractBatchEditFilePaths(event.input)
+      : event.toolName === "write" || event.toolName === "edit"
+        ? [readPathFromInput(event.input)].filter(Boolean)
+        : [];
+  if (targetPaths.length === 0) return undefined;
 
-  const check = state.readLedger.checkBeforeWrite(targetPath, ctx.cwd);
-  if (check.status === "ok") return undefined;
-
-  const safePath = sanitizeTerminalInlineText(targetPath);
-  const detail =
-    check.status === "unread"
-      ? `File "${safePath}" has not been read in this session yet.`
-      : `File "${safePath}" changed on disk since it was last read in this session.`;
-  if (mode === "block") {
-    return {
-      block: true,
-      reason: `[guard-stale-write] ${detail} Read the latest file contents before modifying it.`,
-    };
+  for (const targetPath of targetPaths) {
+    const check = state.readLedger.checkBeforeWrite(targetPath, ctx.cwd);
+    if (check.status === "ok") continue;
+    const safePath = sanitizeTerminalInlineText(targetPath);
+    const detail =
+      check.status === "unread"
+        ? `File "${safePath}" has not been read in this session yet.`
+        : `File "${safePath}" changed on disk since it was last read in this session.`;
+    if (mode === "block") {
+      return {
+        block: true,
+        reason: `[guard-stale-write] ${detail} Read the latest file contents before modifying it.`,
+      };
+    }
+    ctx.ui.notify(`[guard-stale-write] Warning: ${detail}`, "warning");
   }
-  ctx.ui.notify(`[guard-stale-write] Warning: ${detail}`, "warning");
   return undefined;
 }
 
@@ -106,20 +116,29 @@ function redactContentBlocks(
   return { changed, next };
 }
 
+function recordMutatedFilesInLedger(details: unknown, cwd: string, state: OptionalGuardsState): void {
+  const mutatedFiles = (details as { mutatedFiles?: unknown } | undefined)?.mutatedFiles;
+  if (!Array.isArray(mutatedFiles)) return;
+  for (const file of mutatedFiles) {
+    if (typeof file === "string" && file.trim()) state.readLedger.recordRead(file, cwd);
+  }
+}
+
 function recordStaleLedgerIfApplicable(
   event: { toolName: string; input?: unknown; isError?: boolean; details?: unknown },
   guardrails: GuardrailsConfig,
   ctx: ExtensionContext,
   state: OptionalGuardsState,
 ): void {
-  if ((guardrails.staleWriteCheck ?? "off") === "off" || event.isError) return;
+  if ((guardrails.staleWriteCheck ?? "off") === "off") return;
+  if (event.toolName === BATCH_EDIT_TOOL_NAME) {
+    // Even on partial write error, refresh ledger for every file actually written to disk.
+    recordMutatedFilesInLedger(event.details, ctx.cwd, state);
+    return;
+  }
+  if (event.isError) return;
   if (event.toolName === "lens") {
-    const mutatedFiles = (event.details as { mutatedFiles?: unknown } | undefined)?.mutatedFiles;
-    if (Array.isArray(mutatedFiles)) {
-      for (const file of mutatedFiles) {
-        if (typeof file === "string" && file.trim()) state.readLedger.recordRead(file, ctx.cwd);
-      }
-    }
+    recordMutatedFilesInLedger(event.details, ctx.cwd, state);
     return;
   }
   if (event.toolName !== "read" && event.toolName !== "write" && event.toolName !== "edit") return;

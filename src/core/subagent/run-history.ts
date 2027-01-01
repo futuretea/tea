@@ -5,12 +5,30 @@ import {
 export {
   DEFAULT_MAX_RESUMABLE_SUBAGENT_ENTRIES,
   DEFAULT_RESUMABLE_SUBAGENT_TTL_MS,
+  type HydratedPersistedRecoveryResult,
   MAX_SUBAGENT_HISTORY_ENTRIES,
   type RecordSubagentRunOptions,
   type SubagentRunHistoryEntry,
   SubagentRunHistoryStore,
   type SubagentRunHistoryStoreOptions,
 } from "./run-history-store.js";
+export {
+  DEFAULT_MAX_PERSISTED_SUBAGENT_RUNS,
+  DEFAULT_PERSISTED_SUBAGENT_TTL_MS,
+  type PersistedRecoveryFailureCode,
+  type PersistedRecoveryResult,
+  type PersistedSubagentCheckpoint,
+  type PersistedSubagentEntrySnapshot,
+  type PersistedSubagentRunRecord,
+  type SubagentArtifactRef,
+  type SubagentPersistenceContext,
+  SubagentPersistenceStore,
+  type SubagentPersistenceStoreOptions,
+  computeSubagentPromptHash,
+  extractSubagentArtifactRefs,
+  formatDuplicateDispatchMessage,
+  isReadonlyPersistedCapability,
+} from "./persistence/store.js";
 
 export function extractPartialAssistantText(message: unknown): string {
   if (typeof message !== "object" || message === null) return "";
