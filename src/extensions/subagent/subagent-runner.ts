@@ -26,7 +26,7 @@ import {
   createBackgroundLivePolicyResolver,
 } from "./background-manager.js";
 import { type ForegroundSubagentTracker, instrumentParallelSpecsForTracker } from "./foreground-tracker.js";
-import { readSessionReadonlyMode } from "./subagent-overrides.js";
+import { readSessionReadonlyMode, recordUnwrappedRouteSubagentHealth } from "./subagent-overrides.js";
 import {
   type CapabilityClampMode,
   type SingleTaskInput,
@@ -48,7 +48,7 @@ import {
 
 export function resolveConfiguredSubagentInput(args: {
   task: SingleTaskInput; mode: CapabilityClampMode; toolLabel: string; historyStore: SubagentRunHistoryStore;
-  signal?: AbortSignal; ctx: ExtensionContext; env: NodeJS.ProcessEnv; lensHandle?: TeaLensRuntimeHandle;
+  signal?: AbortSignal; ctx: ExtensionContext; pi?: ExtensionAPI; env: NodeJS.ProcessEnv; lensHandle?: TeaLensRuntimeHandle;
 }): { ok: true; request: SubagentRequest; skipped: Array<{ name: string; reason: string }>; resumedId?: string; resumeMessages?: ReadonlyArray<unknown>; resumeSessionId?: string } | { ok: false; errorText: string } {
   let effectiveTask = args.task;
   let resumeMessages: ReadonlyArray<unknown> | undefined;
@@ -75,18 +75,9 @@ export function resolveConfiguredSubagentInput(args: {
 
   const { teaHome, effective, configErrors, mounted } = loadSubagentRuntimeContext(args.ctx.cwd, args.env);
   const prepared = prepareSubagentRequest({
-    task: effectiveTask,
-    mode: args.mode,
-    capabilityCeiling: resumeCeiling,
-    teaHome,
-    effective,
-    configErrors,
-    mounted,
-    readonlyModeEnabled: readSessionReadonlyMode(args.ctx),
-    signal: args.signal,
-    ctx: args.ctx,
-    env: args.env,
-    lensHandle: args.lensHandle,
+    task: effectiveTask, mode: args.mode, capabilityCeiling: resumeCeiling, teaHome, effective, configErrors, mounted,
+    readonlyModeEnabled: readSessionReadonlyMode(args.ctx), signal: args.signal, ctx: args.ctx, pi: args.pi,
+    env: args.env, lensHandle: args.lensHandle,
     ...(resumeGlobalRules !== undefined ? { overrideGlobalRules: resumeGlobalRules } : {}),
     ...(resumeDisclosedContextPaths ? { initialDisclosedContextPaths: resumeDisclosedContextPaths } : {}),
   });
@@ -373,6 +364,7 @@ export async function executeConfiguredSubagent(args: {
       const info: PromotedForegroundInfo = { bgId: raceOutcome.bgId, role, capability: capability as "readonly" | "readonly-shell", model, effort: request.thinkingLevel };
       return { text: buildPromotedForegroundText(info), promoted: info };
     }
+    if (scope.isCurrent()) recordUnwrappedRouteSubagentHealth(args.pi, args.ctx, request, raceOutcome.rawResult);
     const finalized = finalizeForegroundSubagentOutcome({
       rawResult: raceOutcome.rawResult, isCurrent: scope.isCurrent(), toolLabel: args.toolLabel, skipped,
       historyStore: args.historyStore, prompt: request.prompt, cwd: args.ctx.cwd, resumedId,
@@ -398,7 +390,7 @@ export async function executeParallelReadonlySubagents(args: {
   lensHandle?: TeaLensRuntimeHandle;
 }): Promise<{ text: string; result?: ParallelReadonlySubagentsResult; isError?: boolean }> {
   const scope = args.foregroundTracker.createScopedSignal(args.signal);
-  const built = buildParallelTaskSpecs(args.tasks, args.ctx, args.env, scope.signal, args.lensHandle);
+  const built = buildParallelTaskSpecs(args.tasks, args.ctx, args.env, scope.signal, args.lensHandle, args.pi);
   if (!built.ok) { scope.dispose(); return { text: built.errorText, isError: true }; }
   const sharedRuntime = built.specs[0]
     ? await args.runtimeCache.get(built.specs[0].request.agentDir).catch(() => undefined)
@@ -424,6 +416,7 @@ export async function executeParallelReadonlySubagents(args: {
       const prepared = prepareParallelSubagentBody(item.result);
       preformattedBodies.push(prepared.body);
       if (!scope.isCurrent()) return { ...item, result: stripInternalSubagentResult(item.result) };
+      if (specs[idx]) recordUnwrappedRouteSubagentHealth(args.pi, args.ctx, specs[idx].request, item.result);
       const saved = persistRunHistory(args.historyStore, item.result, {
         prompt: specs[idx]?.request.prompt ?? "", cwd: args.ctx.cwd,
         ...(batchId ? { batchId } : {}), ...(parentSessionId ? { parentSessionId } : {}),
@@ -500,7 +493,7 @@ export async function executeSubagentToolCall(args: {
   let preResolved: ResolvedSubagentInput | undefined;
   if (args.params.background === true) {
     const resolved = resolveConfiguredSubagentInput({
-      task: args.params, mode: "configured", toolLabel: "subagent", historyStore: args.historyStore, signal: args.signal, ctx: args.ctx, env: args.env, lensHandle: args.lensHandle,
+      task: args.params, mode: "configured", toolLabel: "subagent", historyStore: args.historyStore, signal: args.signal, ctx: args.ctx, pi: args.pi, env: args.env, lensHandle: args.lensHandle,
     });
     if (!resolved.ok) return { content: [{ type: "text", text: resolved.errorText }], details: undefined, isError: true };
     return buildBackgroundLaunchToolResult(resolved, { ...args, parentSessionId, parentToolCallId: args.toolCallId });
@@ -508,7 +501,7 @@ export async function executeSubagentToolCall(args: {
 
   if (!args.signal?.aborted && args.shouldAutoBackground?.(args.toolCallId, args.params, args.ctx.cwd)) {
     const resolved = resolveConfiguredSubagentInput({
-      task: args.params, mode: "configured", toolLabel: "subagent", historyStore: args.historyStore, signal: args.signal, ctx: args.ctx, env: args.env, lensHandle: args.lensHandle,
+      task: args.params, mode: "configured", toolLabel: "subagent", historyStore: args.historyStore, signal: args.signal, ctx: args.ctx, pi: args.pi, env: args.env, lensHandle: args.lensHandle,
     });
     if (!resolved.ok) return { content: [{ type: "text", text: resolved.errorText }], details: undefined, isError: true };
     if (isReadonlySubagentCapability(resolved.request.capability)) {

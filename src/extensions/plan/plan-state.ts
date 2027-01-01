@@ -49,6 +49,7 @@ export interface PlanBranchState {
   readonly handoffMode?: TeamPlanHandoffMode;
   readonly switchedToWorker?: boolean;
   readonly previousMainModel?: PlanPreviousMainModel;
+  readonly deferredLeaderSwitch?: boolean;
 }
 
 const VALID_PHASES = new Set<PlanPhase>(["idle", "planning", "reviewing", "executing"]);
@@ -114,6 +115,7 @@ function parseOptionalPlanFields(raw: Record<string, unknown>): Omit<PlanBranchS
     handoffMode?: TeamPlanHandoffMode;
     switchedToWorker?: boolean;
     previousMainModel?: PlanBranchState["previousMainModel"];
+    deferredLeaderSwitch?: boolean;
   } = {};
   const summary = readOptionalTrimmed(raw.summary);
   if (summary) out.summary = summary;
@@ -127,6 +129,7 @@ function parseOptionalPlanFields(raw: Record<string, unknown>): Omit<PlanBranchS
   if (raw.switchedToWorker === true) out.switchedToWorker = true;
   const previousMainModel = parsePreviousMainModel(raw.previousMainModel);
   if (previousMainModel) out.previousMainModel = previousMainModel;
+  if (raw.deferredLeaderSwitch === true) out.deferredLeaderSwitch = true;
   return out;
 }
 

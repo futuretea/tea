@@ -10,6 +10,7 @@ import { runTwlCommandAsync } from "../../core/workflow/twl-cli.js";
 import { isEffectiveSessionReadonly } from "../plan/plan-state.js";
 import type { TeaLensRuntimeHandle } from "../session/lens/index.js";
 import { type ForegroundSubagentTracker, trackSingleSubagentActivity } from "../subagent/foreground-tracker.js";
+import { recordUnwrappedRouteSubagentHealth } from "../subagent/subagent-overrides.js";
 import { loadSubagentRuntimeContext, precomputeSubagentContext, prepareSubagentRequest } from "../subagent/subagent-request.js";
 import type { WorkflowObserverController } from "./active-run-state.js";
 
@@ -161,6 +162,7 @@ function resolveDelegatedTargetBeforeBegin(
 }
 
 function prepareDelegatedSubagentRequest(
+  pi: ExtensionAPI,
   params: { agent?: string; prompt: string; skills?: string[] },
   target: DelegatedTargetSpec,
   ctx: ExtensionContext,
@@ -186,12 +188,13 @@ function prepareDelegatedSubagentRequest(
     workflowReadonly: target.readonly,
     teaHome, effective, configErrors, mounted,
     readonlyModeEnabled: target.readonly ? true : isEffectiveSessionReadonly(ctx, env),
-    signal, ctx, env, precomputed, lensHandle,
+    signal, ctx, pi, env, precomputed, lensHandle,
   });
   return { teaHome, prepared };
 }
 
 async function prepareAndBindDelegatedAttempt(
+  pi: ExtensionAPI,
   params: { nodeId?: string; agent?: string; prompt: string; skills?: string[] },
   runPath: string,
   snap: WorkflowRunSnapshot,
@@ -206,7 +209,7 @@ async function prepareAndBindDelegatedAttempt(
   const targetRes = resolveDelegatedTargetBeforeBegin(snap, params.nodeId);
   if (!targetRes.ok) return targetRes;
 
-  const { teaHome, prepared } = prepareDelegatedSubagentRequest(params, targetRes.target, ctx, env, signal, lensHandle);
+  const { teaHome, prepared } = prepareDelegatedSubagentRequest(pi, params, targetRes.target, ctx, env, signal, lensHandle);
   if (!prepared.ok) return { ok: false, error: prepared.error };
 
   const ensured = await ensureActiveAttemptForNode(runPath, snap, targetRes.target.nodeId, repoRoot, env, signal);
@@ -310,7 +313,7 @@ export async function handleDispatchDelegated(
   const effectiveSignal = scope?.signal ?? signal;
   let bound: BoundDelegatedAttempt;
   try {
-    bound = await prepareAndBindDelegatedAttempt({ ...params, prompt: params.prompt }, runPath, snap, repoRoot, ctx, env, observer, effectiveSignal, lensHandle);
+    bound = await prepareAndBindDelegatedAttempt(pi, { ...params, prompt: params.prompt }, runPath, snap, repoRoot, ctx, env, observer, effectiveSignal, lensHandle);
   } catch (err) {
     scope?.dispose();
     throw err;
@@ -340,6 +343,7 @@ export async function handleDispatchDelegated(
     tracked?.handle.finish();
   }
   if (scope?.isCurrent() ?? true) {
+    recordUnwrappedRouteSubagentHealth(pi, ctx, request, subResult);
     delegatedStatuses?.set(`${runPath}::${attempt.attemptId}`, subResult.status);
     recordSubagentUsage(pi, subResult, "subagent");
     observer.refreshRun(ctx, { notifyOnTerminal: false, force: true });

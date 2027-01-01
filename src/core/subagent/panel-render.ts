@@ -6,6 +6,7 @@ import {
   sanitizeRedactedMultilineText,
 } from "../guard/redacted-preview.js";
 import { sanitizeSubagentDisplayText, sumSubagentUsageTokens } from "./activity-log.js";
+import { formatSubagentArtifactLine, rewriteExpiredSpillPathsInText } from "./run-history.js";
 import {
   FLOW_RAIL_COLS,
   FLOW_RAIL_MIN_PANEL_WIDTH,
@@ -396,10 +397,17 @@ function buildDetailBodyLines(row: SubagentDashboardRunRow, bodyWidth: number, t
     out.push("");
   }
   out.push(theme.bold(theme.fg("text", "Summary:")));
-  const sanitizedSummary = sanitizeRedactedMultilineText(h.summary || "(no summary returned)");
+  const resolvedSummary = rewriteExpiredSpillPathsInText(h.summary || "(no summary returned)");
+  const sanitizedSummary = sanitizeRedactedMultilineText(resolvedSummary);
   for (const line of sanitizedSummary.split("\n")) {
     const trimmed = line.trimEnd();
     out.push(...(trimmed ? wrapTextWithAnsi(theme.fg("text", trimmed), bodyWidth) : [""]));
+  }
+  if (h.artifacts && h.artifacts.length > 0) {
+    out.push("", theme.bold(theme.fg("text", "Artifacts:")));
+    for (const art of h.artifacts) {
+      out.push(...wrapTextWithAnsi(theme.fg("muted", `  - ${formatSubagentArtifactLine(art)}`), bodyWidth));
+    }
   }
   return out;
 }

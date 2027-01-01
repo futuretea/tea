@@ -8,11 +8,16 @@ import {
   mergeSubagentUsages,
 } from "./activity-log.js";
 import {
+  MAX_PERSISTED_SUBAGENT_PROMPT_CHARS,
+  MAX_PERSISTED_SUBAGENT_SUMMARY_CHARS,
   type PersistedRecoveryFailureCode,
   type PersistedSubagentRunRecord,
+  type SubagentArtifactRef,
   type SubagentPersistenceContext,
   type SubagentPersistenceStore,
+  boundStoredSubagentText,
   buildPersistedRunSnapshot,
+  extractSubagentArtifactRefs,
 } from "./persistence/store.js";
 
 export const MAX_SUBAGENT_HISTORY_ENTRIES = 12;
@@ -41,6 +46,7 @@ export interface SubagentRunHistoryEntry {
   sessionId?: string;
   globalRules?: SubagentGlobalRule[];
   disclosedContextPaths?: string[];
+  artifacts?: SubagentArtifactRef[];
   messages: unknown[];
 }
 
@@ -96,25 +102,32 @@ function cloneHistoryEntry(entry: SubagentRunHistoryEntry): SubagentRunHistoryEn
     steps: entry.steps.map((s) => ({ ...s })),
     ...(entry.globalRules ? { globalRules: entry.globalRules.map((r) => ({ ...r })) } : {}),
     ...(entry.disclosedContextPaths ? { disclosedContextPaths: [...entry.disclosedContextPaths] } : {}),
+    ...(entry.artifacts && entry.artifacts.length > 0 ? { artifacts: entry.artifacts.map((a) => ({ ...a })) } : {}),
     messages: [...entry.messages],
   };
 }
 
 function toUiHistoryRecord(entry: SubagentRunHistoryEntry): SubagentUiHistoryRecord {
   const { sessionId: _s, globalRules: _g, disclosedContextPaths: _d, messages: _m, ...ui } = entry;
-  return { ...ui, usage: { ...ui.usage }, steps: ui.steps.map((s) => ({ ...s })) };
+  return {
+    ...ui,
+    usage: { ...ui.usage },
+    steps: ui.steps.map((s) => ({ ...s })),
+    ...(ui.artifacts && ui.artifacts.length > 0 ? { artifacts: ui.artifacts.map((a) => ({ ...a })) } : {}),
+  };
 }
 
 function applyResumedPatch(
   base: SubagentRunHistoryEntry,
   patch: Omit<SubagentRunHistoryEntry, "id" | "role" | "agent" | "cwd" | "resumedCount">,
+  mergedArtifacts: SubagentArtifactRef[],
 ): void {
   base.capability = patch.capability;
   base.model = patch.model ?? base.model;
   base.effort = patch.effort ?? base.effort;
-  base.prompt = patch.prompt;
+  base.prompt = boundStoredSubagentText(patch.prompt, MAX_PERSISTED_SUBAGENT_PROMPT_CHARS);
   base.status = patch.status;
-  base.summary = patch.summary;
+  base.summary = boundStoredSubagentText(patch.summary, MAX_PERSISTED_SUBAGENT_SUMMARY_CHARS);
   base.turnsUsed += patch.turnsUsed;
   base.durationMs += patch.durationMs;
   base.toolCalls += patch.toolCalls;
@@ -123,6 +136,7 @@ function applyResumedPatch(
   base.mutated = base.mutated || patch.mutated;
   base.resumedCount += 1;
   base.completedAt = patch.completedAt;
+  if (mergedArtifacts.length > 0) base.artifacts = mergedArtifacts;
   if (patch.sessionId) base.sessionId = patch.sessionId;
   if (patch.globalRules && !base.globalRules) base.globalRules = patch.globalRules.map((r) => ({ ...r }));
   if (patch.messages.length > 0) {
@@ -202,6 +216,40 @@ export class SubagentRunHistoryStore {
 
   getPersistedRecord(rawId: string): PersistedSubagentRunRecord | undefined {
     return this.persistence?.getRecord(rawId);
+  }
+
+  getWithPersisted(rawId: string): SubagentRunHistoryEntry | undefined {
+    const inMemory = this.get(rawId);
+    if (inMemory) return inMemory;
+    const persisted = this.persistence?.getRecord(rawId);
+    if (!persisted) return undefined;
+    return {
+      ...buildPersistedRunSnapshot(persisted, persisted.checkpointMessageCount > 0 ? [{}] : []),
+      steps: [],
+    };
+  }
+
+  listWithPersisted(cwd?: string): SubagentRunHistoryEntry[] {
+    const inMemory = this.list();
+    if (!this.persistence) return inMemory;
+    const seen = new Set(inMemory.map((e) => e.id.toLowerCase()));
+    const persisted = this.persistence
+      .listRecords({ cwd, readonlyOnly: false })
+      .filter((rec) => {
+        if (rec.status === "running" || seen.has(rec.id.toLowerCase())) return false;
+        return (
+          rec.checkpointMessageCount > 0 ||
+          rec.turnsUsed > 0 ||
+          rec.toolCalls > 0 ||
+          rec.artifacts.length > 0 ||
+          (rec.status !== "aborted" && rec.summary.trim().length > 0)
+        );
+      })
+      .map((rec) => ({
+        ...buildPersistedRunSnapshot(rec, rec.checkpointMessageCount > 0 ? [{}] : []),
+        steps: [],
+      }));
+    return [...inMemory, ...persisted];
   }
 
   listPersistedRecoverable(cwd?: string, options?: { readonly readonlyOnly?: boolean }): SubagentRunHistoryEntry[] {
@@ -320,7 +368,21 @@ export class SubagentRunHistoryStore {
     const nowMs = this.now();
     this.pruneExpired(nowMs);
     const id = options?.runId?.trim() || this.nextUniqueRunId(input.role);
-    const entry = cloneHistoryEntry({ ...input, id, resumedCount: 0 });
+    const artifacts = extractSubagentArtifactRefs(input.summary, [
+      ...(input.artifacts ?? []),
+      ...(options?.artifacts ?? []),
+    ]);
+    const rawEntry = cloneHistoryEntry({
+      ...input,
+      id,
+      resumedCount: 0,
+      ...(artifacts.length > 0 ? { artifacts } : {}),
+    });
+    const entry: SubagentRunHistoryEntry = {
+      ...rawEntry,
+      prompt: boundStoredSubagentText(rawEntry.prompt, MAX_PERSISTED_SUBAGENT_PROMPT_CHARS),
+      summary: boundStoredSubagentText(rawEntry.summary, MAX_PERSISTED_SUBAGENT_SUMMARY_CHARS),
+    };
     this.upsertRecent(toUiHistoryRecord(entry));
     if (entry.messages.length > 0) {
       const key = id.toLowerCase();
@@ -332,8 +394,25 @@ export class SubagentRunHistoryStore {
       });
       this.evictResumableOverflow(options?.batchId);
     }
-    this.persistence?.saveRun(entry, options);
+    this.persistence?.saveRun(rawEntry, options);
     return cloneHistoryEntry(entry);
+  }
+
+  private resolveResumedBase(
+    id: string,
+    key: string,
+  ): { base: SubagentRunHistoryEntry; batchId?: string } | undefined {
+    const resumableRec = this.resumableEntries.get(key);
+    if (resumableRec) return { base: resumableRec.entry, batchId: resumableRec.batchId };
+    const recentRec = this.recentEntries.find((e) => e.id.toLowerCase() === key);
+    if (recentRec) {
+      return {
+        base: { ...recentRec, usage: { ...recentRec.usage }, steps: recentRec.steps.map((s) => ({ ...s })), messages: [] },
+      };
+    }
+    const persisted = this.persistence?.getRecord(id);
+    if (!persisted) return undefined;
+    return { base: { ...buildPersistedRunSnapshot(persisted, []), steps: [] }, batchId: persisted.batchId };
   }
 
   updateResumed(
@@ -345,26 +424,17 @@ export class SubagentRunHistoryStore {
     if (!key) return undefined;
     const nowMs = this.now();
     this.pruneExpired(nowMs);
-    const resumableRec = this.resumableEntries.get(key);
-    const recentRec = this.recentEntries.find((e) => e.id.toLowerCase() === key);
-    let persistedBatchId: string | undefined;
-    let base: SubagentRunHistoryEntry | undefined = resumableRec
-      ? resumableRec.entry
-      : recentRec
-        ? { ...recentRec, usage: { ...recentRec.usage }, steps: recentRec.steps.map((s) => ({ ...s })), messages: [] }
-        : undefined;
-    if (!base && this.persistence) {
-      const persisted = this.persistence.getRecord(id);
-      if (persisted) {
-        persistedBatchId = persisted.batchId;
-        base = { ...buildPersistedRunSnapshot(persisted, []), steps: [] };
-      }
-    }
-    if (!base) return undefined;
+    const resolved = this.resolveResumedBase(id, key);
+    if (!resolved) return undefined;
+    const { base, batchId: preservedBatchId } = resolved;
 
-    applyResumedPatch(base, patch);
+    const mergedArtifacts = extractSubagentArtifactRefs(patch.summary, [
+      ...(base.artifacts ?? []),
+      ...(patch.artifacts ?? []),
+      ...(context?.artifacts ?? []),
+    ]);
+    applyResumedPatch(base, patch, mergedArtifacts);
     if (base.messages.length > 0) {
-      const preservedBatchId = resumableRec?.batchId ?? persistedBatchId;
       this.resumableEntries.delete(key);
       this.expiredIds.delete(key);
       this.resumableEntries.set(key, {
@@ -375,10 +445,10 @@ export class SubagentRunHistoryStore {
       this.evictResumableOverflow(preservedBatchId);
     }
     this.upsertRecent(toUiHistoryRecord(base));
-    this.persistence?.saveRun(base, {
-      ...context,
-      ...(resumableRec?.batchId && !context?.batchId ? { batchId: resumableRec.batchId } : {}),
-    });
+    this.persistence?.saveRun(
+      { ...base, prompt: patch.prompt, summary: patch.summary },
+      { ...context, ...(preservedBatchId && !context?.batchId ? { batchId: preservedBatchId } : {}) },
+    );
     return cloneHistoryEntry(base);
   }
 

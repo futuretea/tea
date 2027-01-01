@@ -1,8 +1,21 @@
 import { createHash } from "node:crypto";
 import { isVirtualModelLike } from "../config/routing/config.js";
 import type { SubagentCapability } from "../config-schema.js";
+import { abortableDelay } from "./parallel/rate-limiter.js";
 import { type SubagentRequest, buildAppendSections } from "./policy-hooks.js";
 import { resolveSubagentTools } from "./subagent-isolation.js";
+
+export {
+  DEFAULT_PARALLEL_MAX_RATE_LIMIT_RETRIES,
+  DEFAULT_PARALLEL_RETRY_BASE_DELAY_MS,
+  DEFAULT_PARALLEL_RETRY_MAX_DELAY_MS,
+  DEFAULT_RATE_LIMIT_SCOPE,
+  ParallelRateLimitController,
+  abortableDelay,
+  isRateLimitErrorMessage,
+  parseRetryAfterMs,
+  resolveParallelRateLimitScopeKey,
+} from "./parallel/rate-limiter.js";
 
 /**
  * Scheduling primitives for `runParallelReadonlySubagents`:
@@ -10,21 +23,12 @@ import { resolveSubagentTools } from "./subagent-isolation.js";
  *    prompt prefix, and effective toolset) with leader failover on pre-output errors,
  *    bounded warmup timeout, abort hygiene, and immediate pass-through when cache
  *    sharing cannot be confirmed.
- * 2. AIMD 429 rate-limit concurrency throttling + exponential cooldown +
- *    in-place task requeue so transient bursts recover without failing batches.
+ * 2. Per-scope AIMD 429 rate-limit concurrency throttling + exponential cooldown +
+ *    in-place task requeue (in `./parallel/rate-limiter.ts`).
  */
 
 export const DEFAULT_PARALLEL_WARMUP_TIMEOUT_MS = 6_000;
 export const DEFAULT_PARALLEL_STAGGER_MS = 400;
-export const DEFAULT_PARALLEL_RETRY_BASE_DELAY_MS = 2_000;
-export const DEFAULT_PARALLEL_RETRY_MAX_DELAY_MS = 15_000;
-export const DEFAULT_PARALLEL_MAX_RATE_LIMIT_RETRIES = 2;
-const CLEAN_COMPLETIONS_FOR_RECOVERY = 3;
-
-const RATE_LIMIT_ERROR_RE =
-  /(?:\b429\b|rate[\s_-]*limit|too many requests|overloaded|capacity exhausted|requests per minute|tokens per minute)/iu;
-
-const RETRY_AFTER_RE = /retry[\s_-]*after\s*[:=]\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds)?/iu;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -129,22 +133,6 @@ export function computeParallelCacheGroupKey(
   return createHash("sha256").update(payload).digest("hex").slice(0, 24);
 }
 
-export function isRateLimitErrorMessage(error: string | undefined): boolean {
-  if (!error) return false;
-  return RATE_LIMIT_ERROR_RE.test(error);
-}
-
-export function parseRetryAfterMs(error: string | undefined, maxMs = DEFAULT_PARALLEL_RETRY_MAX_DELAY_MS): number | undefined {
-  if (!error) return undefined;
-  const match = RETRY_AFTER_RE.exec(error);
-  if (!match?.[1]) return undefined;
-  const raw = Number(match[1]);
-  if (!Number.isFinite(raw) || raw <= 0) return undefined;
-  const unit = match[2]?.toLowerCase();
-  const ms = unit === "ms" ? raw : raw * 1_000;
-  return Math.max(250, Math.min(maxMs, Math.ceil(ms)));
-}
-
 export function hasSharedParallelCacheGroup(
   groupKeys: ReadonlyArray<string | undefined>,
 ): boolean {
@@ -155,22 +143,6 @@ export function hasSharedParallelCacheGroup(
     seen.add(key);
   }
   return false;
-}
-
-export function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal?.aborted) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    timer.unref?.();
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 async function raceWithCleanDelay(
@@ -398,6 +370,7 @@ export class ParallelTaskQueue {
   async next<TClaim>(
     signal: AbortSignal | undefined,
     tryClaim: (idx: number) => TClaim | undefined,
+    getNextWakeDelayMs?: (pendingIndices: readonly number[]) => number | undefined,
   ): Promise<{ readonly idx: number; readonly claim: TClaim } | undefined> {
     while (this.unfinished > 0) {
       if (signal?.aborted) return undefined;
@@ -409,118 +382,36 @@ export class ParallelTaskQueue {
           return { idx, claim };
         }
       }
+      const wakeDelayMs = getNextWakeDelayMs?.(this.pending);
+      if (wakeDelayMs !== undefined && wakeDelayMs <= 0) continue;
       await new Promise<void>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const cleanup = () => {
+          if (timer !== undefined) clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+        };
+        const onWake = () => {
+          cleanup();
+          resolve();
+        };
         const onAbort = () => {
           const pos = this.waiters.indexOf(onWake);
           if (pos >= 0) this.waiters.splice(pos, 1);
-          resolve();
-        };
-        const onWake = () => {
-          signal?.removeEventListener("abort", onAbort);
+          cleanup();
           resolve();
         };
         this.waiters.push(onWake);
         signal?.addEventListener("abort", onAbort, { once: true });
+        if (wakeDelayMs !== undefined && wakeDelayMs > 0) {
+          timer = setTimeout(() => {
+            const pos = this.waiters.indexOf(onWake);
+            if (pos >= 0) this.waiters.splice(pos, 1);
+            onWake();
+          }, wakeDelayMs);
+          timer.unref?.();
+        }
       });
     }
     return undefined;
-  }
-}
-
-/**
- * AIMD rate-limit concurrency controller for parallel subagent worker pools.
- */
-export class ParallelRateLimitController {
-  private readonly maxConcurrency: number;
-  private readonly retryBaseDelayMs: number;
-  private readonly retryMaxDelayMs: number;
-  private readonly now: () => number;
-  private effectiveConcurrency: number;
-  private activeWorkers = 0;
-  private consecutive429s = 0;
-  private cleanCompletions = 0;
-  private cooldownUntilMs = 0;
-  private readonly waiters: Array<() => void> = [];
-
-  constructor(options: {
-    readonly maxConcurrency: number;
-    readonly retryBaseDelayMs?: number;
-    readonly retryMaxDelayMs?: number;
-    readonly now?: () => number;
-  }) {
-    this.maxConcurrency = Math.max(1, Math.floor(options.maxConcurrency));
-    this.effectiveConcurrency = this.maxConcurrency;
-    this.retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? DEFAULT_PARALLEL_RETRY_BASE_DELAY_MS);
-    this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, options.retryMaxDelayMs ?? DEFAULT_PARALLEL_RETRY_MAX_DELAY_MS);
-    this.now = options.now ?? Date.now;
-  }
-
-  get currentConcurrencyLimit(): number {
-    return this.effectiveConcurrency;
-  }
-
-  private wakeWaiters(): void {
-    while (this.waiters.length > 0 && this.activeWorkers < this.effectiveConcurrency) {
-      const next = this.waiters.shift();
-      next?.();
-    }
-  }
-
-  async acquire(signal?: AbortSignal): Promise<boolean> {
-    while (!signal?.aborted) {
-      const cooldownRemaining = this.cooldownUntilMs - this.now();
-      if (cooldownRemaining > 0) {
-        await abortableDelay(cooldownRemaining, signal);
-        continue;
-      }
-      if (this.activeWorkers < this.effectiveConcurrency) {
-        this.activeWorkers += 1;
-        return true;
-      }
-      await new Promise<void>((resolve) => {
-        const onAbort = () => {
-          const idx = this.waiters.indexOf(onWake);
-          if (idx >= 0) this.waiters.splice(idx, 1);
-          resolve();
-        };
-        const onWake = () => {
-          signal?.removeEventListener("abort", onAbort);
-          resolve();
-        };
-        this.waiters.push(onWake);
-        signal?.addEventListener("abort", onAbort, { once: true });
-      });
-    }
-    return false;
-  }
-
-  release(): void {
-    this.activeWorkers = Math.max(0, this.activeWorkers - 1);
-    this.wakeWaiters();
-  }
-
-  recordRateLimit(errorMessage?: string): number {
-    this.consecutive429s += 1;
-    this.cleanCompletions = 0;
-    const activeAfterRelease = Math.max(1, this.activeWorkers - 1);
-    this.effectiveConcurrency = Math.max(1, Math.min(this.effectiveConcurrency - 1, activeAfterRelease));
-    const parsedRetryAfter = parseRetryAfterMs(errorMessage, this.retryMaxDelayMs);
-    const backoff = Math.min(
-      this.retryMaxDelayMs,
-      this.retryBaseDelayMs * Math.pow(2, Math.min(4, this.consecutive429s - 1)),
-    );
-    const delayMs = parsedRetryAfter ?? backoff;
-    this.cooldownUntilMs = Math.max(this.cooldownUntilMs, this.now() + delayMs);
-    return delayMs;
-  }
-
-  recordCleanCompletion(): void {
-    this.consecutive429s = 0;
-    this.cleanCompletions += 1;
-    if (this.cleanCompletions >= CLEAN_COMPLETIONS_FOR_RECOVERY && this.effectiveConcurrency < this.maxConcurrency) {
-      this.effectiveConcurrency += 1;
-      this.cleanCompletions = 0;
-      this.wakeWaiters();
-    }
   }
 }

@@ -12,6 +12,7 @@ import type { SubagentCapability, TeaEffectiveConfig } from "../../core/config-s
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
 import { TeaLensClient } from "../../core/config/lens/client.js";
 import { isVirtualModelLike } from "../../core/config/routing/config.js";
+import type { RouteModelHealthTracker } from "../../core/config/routing/health.js";
 import type { WebModelLike, WebModelRegistryLike } from "../../core/config/web/auth.js";
 import { createActiveWebToolsForChildSession } from "../../core/config/web/tools.js";
 import {
@@ -30,7 +31,7 @@ import { type ResolvedMounts } from "../../core/mounts.js";
 import { type UnifiedSessionSkills, discoverUnifiedSessionSkills } from "../../core/native-skills.js";
 import type { PlanModeGuardState } from "../../core/guard/plan-guard.js";
 import { readSessionPlanState } from "../plan/plan-state.js";
-import { createChildVirtualRouteFactory } from "../router/index.js";
+import { createChildVirtualRouteFactory, getRouterHealthTracker } from "../router/index.js";
 import { resolveSessionTeam } from "../router/team/session-state.js";
 import type { TeaLensRuntimeHandle } from "../session/lens/index.js";
 import { buildSubagentLensAttachment } from "../session/lens/tool.js";
@@ -201,13 +202,9 @@ export interface PrepareSubagentRequestArgs {
   effective: TeaEffectiveConfig;
   configErrors?: readonly string[];
   mounted: ResolvedAgentCards;
-  readonlyModeEnabled: boolean;
-  signal?: AbortSignal;
-  ctx: ExtensionContext;
-  env?: NodeJS.ProcessEnv;
-  precomputed?: PrecomputedSubagentContext;
-  lensHandle?: TeaLensRuntimeHandle;
-  overrideGlobalRules?: ReadonlyArray<SubagentGlobalRule>;
+  readonlyModeEnabled: boolean; signal?: AbortSignal; ctx: ExtensionContext; pi?: ExtensionAPI;
+  env?: NodeJS.ProcessEnv; precomputed?: PrecomputedSubagentContext; lensHandle?: TeaLensRuntimeHandle;
+  healthTracker?: RouteModelHealthTracker; overrideGlobalRules?: ReadonlyArray<SubagentGlobalRule>;
   initialDisclosedContextPaths?: readonly string[];
 }
 
@@ -294,16 +291,17 @@ export function prepareSubagentRequest(
   const skillRoles = granted
     .map((g) => g.teamRole)
     .filter((role): role is NonNullable<typeof role> => role !== undefined);
+  const sharedHealth = args.healthTracker ?? getRouterHealthTracker(args.pi);
   const activeTeamSlots = resolveSessionTeam(args.ctx, args.effective.team, env).slots;
   const resolvedModel = resolveEffectiveSubagentModel({
-    card, team: activeTeamSlots,
-    skillRoles,
-    workflowReadonly: args.workflowReadonly, overrides: pre.overrides, ctx: args.ctx,
-    capability, routingRoutes: args.effective.routing?.routes,
+    card, team: activeTeamSlots, skillRoles, workflowReadonly: args.workflowReadonly, overrides: pre.overrides,
+    ctx: args.ctx, capability, routingRoutes: args.effective.routing?.routes, healthTracker: sharedHealth,
   });
   if (!resolvedModel.ok) return { ok: false, error: resolvedModel.error };
 
-  const routeAttachment = resolvedModel.routeBinding ? createChildVirtualRouteFactory(env)(resolvedModel.routeBinding) : undefined;
+  const routeAttachment = resolvedModel.routeBinding
+    ? createChildVirtualRouteFactory(env, sharedHealth)(resolvedModel.routeBinding)
+    : undefined;
   const parentThinkingLevel = resolvedModel.thinkingLevel ?? (isVirtualModelLike(args.ctx.model) ? undefined : args.ctx.thinkingLevel);
   const { thinkingLevel, effortPolicy } = resolveEffectiveSubagentEffort({
     card, team: activeTeamSlots, inferredTeamRole: resolvedModel.inferredTeamRole, overrides: pre.overrides, parentThinkingLevel,
@@ -344,6 +342,7 @@ export function buildParallelTaskSpecs(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
   lensHandle?: TeaLensRuntimeHandle,
+  pi?: ExtensionAPI,
 ): { ok: true; specs: ParallelSubagentTaskSpec[] } | { ok: false; errorText: string } {
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return { ok: false, errorText: "[parallel_readonly_subagents] At least 1 task is required." };
@@ -357,17 +356,8 @@ export function buildParallelTaskSpecs(
     if (!raw) continue;
     const id = normalizeTaskId(raw.id, raw.agent, i, usedIds);
     const prepared = prepareSubagentRequest({
-      task: raw,
-      mode: "readonly-ceiling",
-      teaHome,
-      effective,
-      configErrors,
-      mounted,
-      readonlyModeEnabled: true,
-      signal,
-      ctx,
-      env,
-      precomputed,
+      task: raw, mode: "readonly-ceiling", teaHome, effective, configErrors, mounted,
+      readonlyModeEnabled: true, signal, ctx, pi, env, precomputed,
     });
     if (!prepared.ok) {
       return { ok: false, errorText: `[parallel_readonly_subagents] Task "${id}" preflight failed: ${prepared.error}` };

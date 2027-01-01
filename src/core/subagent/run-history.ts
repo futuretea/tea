@@ -15,6 +15,9 @@ export {
 export {
   DEFAULT_MAX_PERSISTED_SUBAGENT_RUNS,
   DEFAULT_PERSISTED_SUBAGENT_TTL_MS,
+  MAX_PERSISTED_SUBAGENT_PROMPT_CHARS,
+  MAX_PERSISTED_SUBAGENT_SUMMARY_CHARS,
+  MAX_SUBAGENT_ARTIFACTS,
   type PersistedRecoveryFailureCode,
   type PersistedRecoveryResult,
   type PersistedSubagentCheckpoint,
@@ -24,10 +27,14 @@ export {
   type SubagentPersistenceContext,
   SubagentPersistenceStore,
   type SubagentPersistenceStoreOptions,
+  boundStoredSubagentText,
   computeSubagentPromptHash,
   extractSubagentArtifactRefs,
   formatDuplicateDispatchMessage,
+  formatSubagentArtifactLine,
   isReadonlyPersistedCapability,
+  isSubagentArtifactAvailable,
+  rewriteExpiredSpillPathsInText,
 } from "./persistence/store.js";
 
 export function extractPartialAssistantText(message: unknown): string {

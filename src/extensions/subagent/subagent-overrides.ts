@@ -17,12 +17,18 @@ import {
   type RoutingModelRegistryLike,
   isTeaVirtualRouteModel,
   isVirtualModelLike,
+  resolvePhysicalRouteModel,
   resolveRouteConsumerTierForSubagent,
   unwrapVirtualRouteTarget,
 } from "../../core/config/routing/config.js";
+import {
+  type RouteModelHealthTracker,
+  selectHealthAwareUnwrappedTarget,
+} from "../../core/config/routing/health.js";
 import { resolveInheritedTeamSlot, resolveTeamTargetModel } from "../../core/config/routing/team-resolver.js";
 import { inferTeamSubagentRole, isReviewTeamRole } from "../../core/config/routing/team-roles.js";
-import type { SubagentEffortPolicy } from "../../core/subagent-policy.js";
+import type { SubagentEffortPolicy, SubagentRequest, SubagentResult } from "../../core/subagent-policy.js";
+import { getRouterHealthTracker } from "../router/index.js";
 import { findLatestBranchCustomEntryData, readSessionReadonlyMode } from "../session/branch-state.js";
 
 export { readSessionReadonlyMode };
@@ -190,25 +196,60 @@ function resolveInheritedParentSubagentModel(args: {
   routes: readonly RouteDefinitionConfig[];
   capability: SubagentCapability;
   inferredRole?: TeamSubagentRole;
+  healthTracker?: RouteModelHealthTracker;
 }): ResolvedSubagentModelSelection | { ok: false; error: string } {
-  const { ctx, routes, capability, inferredRole } = args;
+  const { ctx, routes, capability, inferredRole, healthTracker } = args;
   if (!isVirtualModelLike(ctx.model)) {
     return { ok: true, model: ctx.model, ...(inferredRole ? { inferredTeamRole: inferredRole } : {}) };
   }
   const consumerTier = resolveRouteConsumerTierForSubagent(capability, inferredRole);
+  const registry = ctx.modelRegistry as RoutingModelRegistryLike | undefined;
   const unwrapped = unwrapVirtualRouteTarget({
     sessionModel: ctx.model,
     routes,
     consumerTier,
-    registry: ctx.modelRegistry as RoutingModelRegistryLike | undefined,
+    registry,
   });
   if (!unwrapped.ok) return { ok: false, error: unwrapped.error };
+  const route = routes.find((r) => r.id === unwrapped.routeId);
+  const redirected = route
+    ? selectHealthAwareUnwrappedTarget({
+        route,
+        preferredTier: unwrapped.tier,
+        preferredModel: unwrapped.model,
+        preferredThinkingLevel: unwrapped.thinkingLevel,
+        healthTracker,
+        resolvePhysical: (modelRef, label) => resolvePhysicalRouteModel(modelRef, registry, label),
+      })
+    : undefined;
+  const finalModel = redirected?.model ?? unwrapped.model;
+  const finalThinking = redirected ? redirected.thinkingLevel : unwrapped.thinkingLevel;
   return {
     ok: true,
-    model: unwrapped.model,
-    ...(unwrapped.thinkingLevel !== undefined ? { thinkingLevel: unwrapped.thinkingLevel } : {}),
+    model: finalModel,
+    ...(finalThinking !== undefined ? { thinkingLevel: finalThinking } : {}),
     ...(inferredRole ? { inferredTeamRole: inferredRole } : {}),
   };
+}
+
+/**
+ * Feeds health outcomes from unwrapped inherited-route subagents back into the parent
+ * session's shared RouteModelHealthTracker without double-counting child virtual routes.
+ */
+export function recordUnwrappedRouteSubagentHealth(
+  pi: ExtensionAPI | undefined,
+  ctx: ExtensionContext,
+  request: Pick<SubagentRequest, "virtualModelTarget">,
+  result: Pick<SubagentResult, "status" | "model" | "error">,
+): void {
+  if (request.virtualModelTarget || !result.model || !isTeaVirtualRouteModel(ctx.model)) return;
+  const tracker = getRouterHealthTracker(pi);
+  if (!tracker) return;
+  if (result.status === "completed") {
+    tracker.recordSuccess(result.model);
+  } else if (result.status === "error" && result.error) {
+    tracker.recordFailure(result.model, { stopReason: "error", errorMessage: result.error });
+  }
 }
 
 function resolveSubagentTargetRef(args: {
@@ -237,6 +278,7 @@ export function resolveEffectiveSubagentModel(args: {
   ctx: ExtensionContext;
   capability?: SubagentCapability;
   routingRoutes?: readonly RouteDefinitionConfig[];
+  healthTracker?: RouteModelHealthTracker;
 }): ResolvedSubagentModelSelection | { ok: false; error: string } {
   const routes = args.routingRoutes ?? [];
   const inferredRole = inferTeamSubagentRole({
@@ -246,7 +288,7 @@ export function resolveEffectiveSubagentModel(args: {
   const targetRef = resolveSubagentTargetRef({ card: args.card, team: args.team, inferredRole, overrides: args.overrides });
   if (!targetRef) {
     return resolveInheritedParentSubagentModel({
-      ctx: args.ctx, routes, capability: args.capability ?? "readonly", inferredRole,
+      ctx: args.ctx, routes, capability: args.capability ?? "readonly", inferredRole, healthTracker: args.healthTracker,
     });
   }
 

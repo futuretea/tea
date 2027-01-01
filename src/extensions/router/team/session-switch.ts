@@ -1,13 +1,11 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../../../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../../../core/config/config-cache.js";
-import { readPersistedPiDefaults } from "../../../core/config/default-model-store.js";
 import { resolveTeaHome } from "../../../core/config/paths/tea-paths.js";
-import { VIRTUAL_ROUTE_PROVIDER, isVirtualModelLike } from "../../../core/config/routing/config.js";
+import { isVirtualModelLike } from "../../../core/config/routing/config.js";
 import {
   type ResolvedActiveTeam,
   listConfiguredTeamProfiles,
-  parseTeaRouteIdFromRef,
   resolveActiveTeamProfile,
   resolveDefaultTeamProfile,
 } from "../../../core/config/routing/team-config.js";
@@ -15,10 +13,10 @@ import {
   areModelTargetsEquivalent,
   resolveEffectivePrimarySignature,
   resolveSessionPrimarySignature,
-  resolveTeamTargetModel,
+  type resolveTeamTargetModel,
 } from "../../../core/config/routing/team-resolver.js";
 import { switchMainSessionModelProgrammatically } from "../../plan/plan-handoff.js";
-import { isPlanExtensionEnabled, readSessionPlanState } from "../../plan/plan-state.js";
+import { isPlanExtensionEnabled, persistSessionPlanState, readSessionPlanState } from "../../plan/plan-state.js";
 import {
   readSessionAdvisorOverride,
   resolveEffectiveAdvisorState,
@@ -28,6 +26,7 @@ import {
 import {
   TEAM_SESSION_CHANGED_EVENT,
   persistSessionTeamSelection,
+  resolveTeamLeaderSwitchTarget,
   syncTeamUiStatus,
 } from "./session-state.js";
 
@@ -39,52 +38,24 @@ function readNormalizedEffort(raw: unknown): SubagentEffort | undefined {
   return VALID_EFFORT_SET.has(lowered) ? (lowered as SubagentEffort) : undefined;
 }
 
-function isPlanWorkerActive(ctx: ExtensionContext, env: NodeJS.ProcessEnv): boolean {
+function readActivePlanWorkerState(ctx: ExtensionContext, env: NodeJS.ProcessEnv) {
   try {
-    return Boolean(ctx.cwd && isPlanExtensionEnabled(ctx.cwd, env) && readSessionPlanState(ctx).switchedToWorker);
+    if (!ctx.cwd || !isPlanExtensionEnabled(ctx.cwd, env)) return undefined;
+    const planState = readSessionPlanState(ctx);
+    return planState.switchedToWorker ? planState : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-function findRegistryModel(
-  registry: ExtensionContext["modelRegistry"] | undefined,
-  provider: string,
-  id: string,
-): unknown | undefined {
-  if (!registry) return undefined;
-  if (typeof registry.find === "function") {
-    const direct = registry.find(provider, id);
-    if (direct) return direct;
-  }
-  if (typeof registry.getAll !== "function") return undefined;
-  const lp = provider.toLowerCase();
-  const li = id.toLowerCase();
-  return registry.getAll().find((m) => m.provider.toLowerCase() === lp && m.id.toLowerCase() === li);
-}
-
-export interface SessionLeaderSwitchOutcome {
-  readonly switchedModelRef?: string;
-  readonly switchedEffort?: SubagentEffort;
-  readonly deferredForPlanWorker?: boolean;
-  readonly warning?: string;
-}
-
-function resolveLeaderSlotForSwitch(
-  teaHome: string,
-  activeTeam: ResolvedActiveTeam,
-  fallbackToSettingsDefault: boolean,
-): { readonly model: string; readonly effort?: SubagentEffort } | undefined {
-  if (activeTeam.slots.leader?.model) return activeTeam.slots.leader;
-  if (!fallbackToSettingsDefault) return undefined;
-  const persisted = readPersistedPiDefaults(teaHome);
-  if (!persisted.defaultProvider || !persisted.defaultModel) return undefined;
-  const persistedEffort = readNormalizedEffort(persisted.defaultThinkingLevel);
-  return {
-    model: `${persisted.defaultProvider}/${persisted.defaultModel}`,
-    ...(persistedEffort ? { effort: persistedEffort } : {}),
-  };
-}
+export type SessionLeaderSwitchOutcome =
+  | {
+      readonly ok: true;
+      readonly switchedModelRef?: string;
+      readonly switchedEffort?: SubagentEffort;
+      readonly deferredForPlanWorker?: boolean;
+    }
+  | { readonly ok: false; readonly error: string };
 
 function isSessionAlreadyOnTarget(args: {
   pi: ExtensionAPI;
@@ -120,33 +91,38 @@ export async function applyTeamLeaderToCurrentSession(args: {
 }): Promise<SessionLeaderSwitchOutcome> {
   const { pi, ctx, env, activeTeam, fallbackToSettingsDefault = false } = args;
   const teaHome = resolveTeaHome(env);
-  const leader = resolveLeaderSlotForSwitch(teaHome, activeTeam, fallbackToSettingsDefault);
-  if (!leader) return {};
-  if (isPlanWorkerActive(ctx, env)) return { deferredForPlanWorker: true };
-
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd || process.cwd(), env);
   const routes = effective.routing.routes;
-  const resolved = resolveTeamTargetModel({
-    modelRef: leader.model, effort: leader.effort, role: "leader",
-    routes, registry: ctx.modelRegistry, allowVirtualTeaRoute: true, label: `Team "${activeTeam.key}" leader`,
+  const target = resolveTeamLeaderSwitchTarget({
+    teaHome,
+    activeTeam,
+    routes,
+    registry: ctx.modelRegistry,
+    fallbackToSettingsDefault,
   });
-  if (!resolved.ok) return { warning: resolved.error };
-  if (isSessionAlreadyOnTarget({ pi, ctx, routes, resolved })) return {};
-
-  const isRoute = resolved.kind === "route";
-  const targetRef = isRoute ? resolved.routeRef : resolved.modelRef;
-  const targetEffort = isRoute ? undefined : resolved.effort;
-  const targetModel = isRoute
-    ? findRegistryModel(ctx.modelRegistry, VIRTUAL_ROUTE_PROVIDER, resolved.route.id)
-    : resolved.model;
-  if (!targetModel) {
-    return { warning: `Leader model "${targetRef}" is not registered in the active model registry. Run /reload.` };
+  if (target.kind === "error") return { ok: false, error: target.error };
+  if (readActivePlanWorkerState(ctx, env)) {
+    return { ok: true, ...(target.kind === "target" ? { deferredForPlanWorker: true } : {}) };
   }
-  const ok = await switchMainSessionModelProgrammatically(pi, targetModel, targetEffort);
-  if (!ok) return { warning: `Failed to switch main session model to ${targetRef} (check provider auth).` };
+  if (target.kind === "none") return { ok: true };
+  if (isSessionAlreadyOnTarget({ pi, ctx, routes, resolved: target.resolved })) return { ok: true };
+
+  let ok: boolean;
+  try {
+    ok = await switchMainSessionModelProgrammatically(pi, target.model, target.isRoute ? undefined : target.effort);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Failed to switch main session model to ${target.modelRef}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (!ok) {
+    return { ok: false, error: `Failed to switch main session model to ${target.modelRef} (check provider auth).` };
+  }
   return {
-    switchedModelRef: targetRef,
-    ...(targetEffort && !parseTeaRouteIdFromRef(targetRef) ? { switchedEffort: targetEffort } : {}),
+    ok: true,
+    switchedModelRef: target.modelRef,
+    ...(target.effort && !target.isRoute ? { switchedEffort: target.effort } : {}),
   };
 }
 
@@ -161,6 +137,57 @@ export type SwitchSessionTeamResult =
     }
   | { readonly ok: false; readonly error: string };
 
+function clearSessionAdvisorModelOverride(pi: ExtensionAPI, ctx: ExtensionContext): void {
+  const advisorOverride = readSessionAdvisorOverride(ctx);
+  if (!advisorOverride || (!("model" in advisorOverride) && !("effort" in advisorOverride))) return;
+  updateSessionAdvisorOverride(pi, ctx, { reset: true });
+  if (advisorOverride.enabled !== undefined) {
+    updateSessionAdvisorOverride(pi, ctx, { enabled: advisorOverride.enabled });
+  }
+}
+
+function resolveTargetTeamForSwitch(
+  teamConfig: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["team"],
+  teamId: string | null,
+): { readonly ok: true; readonly activeTeam: ResolvedActiveTeam } | { readonly ok: false; readonly error: string } {
+  if (teamId === null) return { ok: true, activeTeam: resolveDefaultTeamProfile(teamConfig) };
+  const activeTeam = resolveActiveTeamProfile(teamConfig, { teamId, scope: "session" });
+  if (!activeTeam.missingRequestedId) return { ok: true, activeTeam };
+  const available = listConfiguredTeamProfiles(teamConfig).map((t) => t.key).join(", ") || "none";
+  return { ok: false, error: `Unknown team "${teamId}". Configured teams: ${available}.` };
+}
+
+function commitSessionTeamSwitch(args: {
+  readonly pi: ExtensionAPI;
+  readonly ctx: ExtensionContext;
+  readonly env: NodeJS.ProcessEnv;
+  readonly teamId: string | null;
+  readonly activeTeam: ResolvedActiveTeam;
+  readonly teamConfig: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["team"];
+  readonly persistEntry: boolean;
+  readonly skipModelSwitch: boolean;
+}): void {
+  const { pi, ctx, env, teamId, activeTeam, teamConfig, persistEntry, skipModelSwitch } = args;
+  if (persistEntry) {
+    persistSessionTeamSelection(pi, teamId === null ? null : activeTeam.key);
+  }
+  if (!skipModelSwitch) {
+    const activePlanWorker = readActivePlanWorkerState(ctx, env);
+    if (activePlanWorker && !activePlanWorker.deferredLeaderSwitch) {
+      persistSessionPlanState(pi, { ...activePlanWorker, deferredLeaderSwitch: true });
+    }
+  }
+  clearSessionAdvisorModelOverride(pi, ctx);
+  syncTeamUiStatus(ctx, activeTeam, teamConfig);
+  syncAdvisorUiStatus(ctx, resolveEffectiveAdvisorState(ctx, env));
+  const events = pi.events as { emit?: (name: string, payload?: unknown) => void } | undefined;
+  events?.emit?.(TEAM_SESSION_CHANGED_EVENT, {
+    teamId: activeTeam.profileId ?? null,
+    key: activeTeam.key,
+    scope: activeTeam.scope,
+  });
+}
+
 export async function switchSessionToTeamProfile(args: {
   readonly pi: ExtensionAPI;
   readonly ctx: ExtensionContext;
@@ -174,56 +201,22 @@ export async function switchSessionToTeamProfile(args: {
   const teaHome = resolveTeaHome(env);
   const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd || process.cwd(), env);
 
-  let activeTeam: ResolvedActiveTeam;
-  if (teamId === null) {
-    activeTeam = resolveDefaultTeamProfile(effective.team);
-  } else {
-    activeTeam = resolveActiveTeamProfile(effective.team, { teamId, scope: "session" });
-    if (activeTeam.missingRequestedId) {
-      const available = listConfiguredTeamProfiles(effective.team).map((t) => t.key).join(", ") || "none";
-      return {
-        ok: false,
-        error: `Unknown team "${teamId}". Configured teams: ${available}.`,
-      };
-    }
-  }
+  const teamRes = resolveTargetTeamForSwitch(effective.team, teamId);
+  if (!teamRes.ok) return teamRes;
+  const { activeTeam } = teamRes;
 
-  if (persistEntry) {
-    persistSessionTeamSelection(pi, teamId === null ? null : activeTeam.key);
-  }
+  // Validate target and complete model switch BEFORE mutating team state, advisor override, UI, or events.
+  const leaderOutcome: SessionLeaderSwitchOutcome = skipModelSwitch
+    ? { ok: true }
+    : await applyTeamLeaderToCurrentSession({ pi, ctx, env, activeTeam, fallbackToSettingsDefault: true });
+  if (!leaderOutcome.ok) return { ok: false, error: leaderOutcome.error };
 
-  const advisorOverride = readSessionAdvisorOverride(ctx);
-  if (advisorOverride && ("model" in advisorOverride || "effort" in advisorOverride)) {
-    if (advisorOverride.enabled !== undefined) {
-      updateSessionAdvisorOverride(pi, ctx, { reset: true });
-      updateSessionAdvisorOverride(pi, ctx, { enabled: advisorOverride.enabled });
-    } else {
-      updateSessionAdvisorOverride(pi, ctx, { reset: true });
-    }
-  }
-
-  const leaderOutcome = skipModelSwitch
-    ? {}
-    : await applyTeamLeaderToCurrentSession({
-        pi,
-        ctx,
-        env,
-        activeTeam,
-        fallbackToSettingsDefault: true,
-      });
-
-  syncTeamUiStatus(ctx, activeTeam, effective.team);
-  syncAdvisorUiStatus(ctx, resolveEffectiveAdvisorState(ctx, env));
-  const events = pi.events as { emit?: (name: string, payload?: unknown) => void } | undefined;
-  events?.emit?.(TEAM_SESSION_CHANGED_EVENT, {
-    teamId: activeTeam.profileId ?? null,
-    key: activeTeam.key,
-    scope: activeTeam.scope,
-  });
-
+  commitSessionTeamSwitch({ pi, ctx, env, teamId, activeTeam, teamConfig: effective.team, persistEntry, skipModelSwitch });
   return {
     ok: true,
     activeTeam,
-    ...leaderOutcome,
+    ...(leaderOutcome.switchedModelRef ? { switchedModelRef: leaderOutcome.switchedModelRef } : {}),
+    ...(leaderOutcome.switchedEffort ? { switchedEffort: leaderOutcome.switchedEffort } : {}),
+    ...(leaderOutcome.deferredForPlanWorker ? { deferredForPlanWorker: true } : {}),
   };
 }

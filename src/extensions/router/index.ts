@@ -345,6 +345,10 @@ async function executeRouteRequest(
 const routerHealthByPi = new WeakMap<ExtensionAPI, RouteModelHealthTracker>();
 const routerRetryConsumedByPi = new WeakMap<ExtensionAPI, () => void>();
 
+export function getRouterHealthTracker(pi: ExtensionAPI | undefined): RouteModelHealthTracker | undefined {
+  return pi ? routerHealthByPi.get(pi) : undefined;
+}
+
 function extractAssistantOutcome(event: unknown): {
   readonly kind: "success" | "error";
   readonly modelRef: string;
@@ -396,11 +400,14 @@ function registerRouteVirtualModel(
   });
 }
 
-export function createChildVirtualRouteFactory(env: NodeJS.ProcessEnv = process.env): ChildVirtualRouteFactory {
+export function createChildVirtualRouteFactory(
+  env: NodeJS.ProcessEnv = process.env,
+  sharedHealthTracker?: RouteModelHealthTracker,
+): ChildVirtualRouteFactory {
   return ({ route, noEconomy }) => {
     const providerName = noEconomy ? SUBAGENT_NO_ECONOMY_ROUTE_PROVIDER : SUBAGENT_VIRTUAL_ROUTE_PROVIDER;
     const virtualModelId = `${route.id}--${randomUUID().slice(0, 8)}`;
-    const childHealth = new RouteModelHealthTracker();
+    const childHealth = sharedHealthTracker ?? new RouteModelHealthTracker();
     return {
       virtualModelTarget: {
         provider: providerName,
@@ -435,7 +442,7 @@ export function createChildVirtualRouteFactory(env: NodeJS.ProcessEnv = process.
         });
         childPi.on("session_shutdown", () => {
           lastUnretriedError = null;
-          childHealth.clear();
+          if (!sharedHealthTracker) childHealth.clear();
         });
       },
     };

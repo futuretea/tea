@@ -105,7 +105,9 @@ export async function handleTeamResetSubcommand(
   const safeKey = sanitizeTerminalInlineText(res.activeTeam.key);
   const modelNote = res.switchedModelRef
     ? ` · model → ${sanitizeTerminalInlineText(res.switchedModelRef)}${res.switchedEffort ? ` (${res.switchedEffort})` : ""}`
-    : "";
+    : res.deferredForPlanWorker
+      ? " (leader model will apply after /plan exit)"
+      : "";
   if (res.warning) {
     ctx.ui?.notify?.(`Reset session team to default (${safeKey})${modelNote}, but ${sanitizeTerminalInlineText(res.warning)}`, "warning");
     return;
@@ -330,7 +332,11 @@ async function finalizeDeletedProfileCommand(args: {
     if (syncWarn) warnings.push(syncWarn);
   }
   if (wasActive) {
-    await switchSessionToTeamProfile({ pi, ctx, env, teamId: null });
+    const resetRes = await switchSessionToTeamProfile({ pi, ctx, env, teamId: null });
+    if (!resetRes.ok) {
+      warnings.push(resetRes.error);
+      await switchSessionToTeamProfile({ pi, ctx, env, teamId: null, skipModelSwitch: true });
+    }
   } else {
     syncTeamUiStatus(ctx, resolveSessionTeam(ctx, latest.team, env), latest.team);
   }

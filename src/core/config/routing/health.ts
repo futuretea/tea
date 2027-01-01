@@ -490,3 +490,56 @@ export function selectHealthAwareCandidate(
   }
   return { target: earliest, skippedCooling };
 }
+
+/**
+ * Redirects an unwrapped virtual route target away from a cooling model toward
+ * the first healthy candidate in route order (or earliest-expiring if all cool).
+ */
+export function selectHealthAwareUnwrappedTarget<TModel extends { readonly provider: string; readonly id: string }>(args: {
+  readonly route: RouteDefinitionConfig;
+  readonly preferredTier: "economy" | "primary";
+  readonly preferredModel: TModel;
+  readonly preferredThinkingLevel?: SubagentEffort;
+  readonly healthTracker: RouteModelHealthTracker | undefined;
+  readonly resolvePhysical: (
+    modelRef: string,
+    label: string,
+  ) => { readonly ok: true; readonly model: TModel } | { readonly ok: false; readonly error: string };
+  readonly now?: number;
+}): { readonly model: TModel; readonly thinkingLevel?: SubagentEffort; readonly tier: RouteTierName } | undefined {
+  const { route, preferredTier, preferredModel, preferredThinkingLevel, healthTracker, resolvePhysical } = args;
+  if (!healthTracker) return undefined;
+  const nowMs = args.now ?? Date.now();
+  const preferredRef = `${preferredModel.provider}/${preferredModel.id}`;
+  if (!healthTracker.isCooling(preferredRef, nowMs)) return undefined;
+
+  const alternatives = buildOrderedCandidatesAfter(route, preferredTier, undefined);
+  const resolvedAlts: Array<{ readonly cand: RouteCandidateTarget; readonly model: TModel }> = [];
+  for (const cand of alternatives) {
+    const res = resolvePhysical(cand.modelRef, `Route "${route.id}" ${formatRouteTierLabel(cand.tier, cand.fallbackIndex)}`);
+    if (res.ok) {
+      resolvedAlts.push({
+        cand: { ...cand, modelRef: `${res.model.provider}/${res.model.id}` },
+        model: res.model,
+      });
+    }
+  }
+  if (resolvedAlts.length === 0) return undefined;
+
+  const preferredCand: RouteCandidateTarget = {
+    tier: preferredTier,
+    modelRef: preferredRef,
+    thinkingLevel: preferredThinkingLevel ?? "off",
+  };
+  const healthyAlt = resolvedAlts.find((item) => !healthTracker.isCooling(item.cand.modelRef, nowMs));
+  if (healthyAlt) {
+    return { model: healthyAlt.model, thinkingLevel: healthyAlt.cand.thinkingLevel, tier: healthyAlt.cand.tier };
+  }
+  const picked = selectHealthAwareCandidate([preferredCand, ...resolvedAlts.map((x) => x.cand)], healthTracker, nowMs);
+  if (!picked) return undefined;
+  const matched = resolvedAlts.find(
+    (item) => item.cand.tier === picked.target.tier && item.cand.fallbackIndex === picked.target.fallbackIndex,
+  );
+  if (!matched) return undefined;
+  return { model: matched.model, thinkingLevel: matched.cand.thinkingLevel, tier: matched.cand.tier };
+}

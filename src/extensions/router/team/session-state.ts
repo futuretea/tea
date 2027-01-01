@@ -1,5 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { TeamConfig } from "../../../core/config-schema.js";
+import {
+  type RouteDefinitionConfig,
+  type SubagentEffort,
+  type TeamConfig,
+  VALID_SUBAGENT_EFFORTS,
+} from "../../../core/config-schema.js";
+import { readPersistedPiDefaults } from "../../../core/config/default-model-store.js";
+import { VIRTUAL_ROUTE_PROVIDER } from "../../../core/config/routing/config.js";
 import {
   IMPLICIT_BASE_TEAM_KEY,
   type ResolvedActiveTeam,
@@ -8,12 +15,15 @@ import {
   resolveActiveTeamProfile,
   resolveDefaultTeamProfile,
 } from "../../../core/config/routing/team-config.js";
+import { resolveTeamTargetModel } from "../../../core/config/routing/team-resolver.js";
 import { sanitizeTerminalInlineText } from "../../../core/guard/terminal-sanitize.js";
 import {
   findLatestBranchCustomEntryData,
   getSessionBranchEntries,
   isInteractiveTuiMode,
 } from "../../session/branch-state.js";
+
+const VALID_LEADER_EFFORT_SET = new Set<string>(VALID_SUBAGENT_EFFORTS);
 
 export const TEAM_SESSION_ENTRY_TYPE = "tea-team-selection";
 export const TEAM_STATUS_KEY = "tea-team";
@@ -106,4 +116,105 @@ export function syncTeamUiStatus(
   const ui = ctx.ui as { setStatus?: (key: string, text: string | undefined) => void } | undefined;
   if (typeof ui?.setStatus !== "function") return;
   ui.setStatus(TEAM_STATUS_KEY, formatTeamStatusBadge(activeTeam, teamConfig));
+}
+
+function readNormalizedLeaderEffort(raw: unknown): SubagentEffort | undefined {
+  if (typeof raw !== "string") return undefined;
+  const lowered = raw.trim().toLowerCase();
+  return VALID_LEADER_EFFORT_SET.has(lowered) ? (lowered as SubagentEffort) : undefined;
+}
+
+export function findRegistryModelByRef(
+  registry: ExtensionContext["modelRegistry"] | undefined,
+  provider: string,
+  id: string,
+): unknown | undefined {
+  if (!registry) return undefined;
+  if (typeof registry.find === "function") {
+    const direct = registry.find(provider, id);
+    if (direct) return direct;
+  }
+  if (typeof registry.getAll !== "function") return undefined;
+  const lp = provider.toLowerCase();
+  const li = id.toLowerCase();
+  return registry.getAll().find((m) => m.provider.toLowerCase() === lp && m.id.toLowerCase() === li);
+}
+
+export type TeamLeaderSwitchTarget =
+  | { readonly kind: "none" }
+  | { readonly kind: "error"; readonly error: string }
+  | {
+      readonly kind: "target";
+      readonly model: unknown;
+      readonly modelRef: string;
+      readonly effort?: SubagentEffort;
+      readonly isRoute: boolean;
+      readonly label: string;
+      readonly resolved: Extract<ReturnType<typeof resolveTeamTargetModel>, { readonly ok: true }>;
+    };
+
+/**
+ * Single source of truth for resolving a team's effective Leader switch target
+ * across immediate `/team use` switches and deferred `/plan exit` restorations.
+ */
+export function resolveTeamLeaderSwitchTarget(args: {
+  readonly teaHome: string;
+  readonly activeTeam: ResolvedActiveTeam;
+  readonly routes: readonly RouteDefinitionConfig[];
+  readonly registry: ExtensionContext["modelRegistry"] | undefined;
+  readonly fallbackToSettingsDefault: boolean;
+}): TeamLeaderSwitchTarget {
+  let leader = args.activeTeam.slots.leader?.model ? args.activeTeam.slots.leader : undefined;
+  let label = `Team "${args.activeTeam.key}" leader`;
+  if (!leader && args.fallbackToSettingsDefault) {
+    const persisted = readPersistedPiDefaults(args.teaHome);
+    if (persisted.defaultProvider && persisted.defaultModel) {
+      const persistedEffort = readNormalizedLeaderEffort(persisted.defaultThinkingLevel);
+      leader = {
+        model: `${persisted.defaultProvider}/${persisted.defaultModel}`,
+        ...(persistedEffort ? { effort: persistedEffort } : {}),
+      };
+      label = `Team "${args.activeTeam.key}" default model`;
+    }
+  }
+  if (!leader) return { kind: "none" };
+
+  const resolved = resolveTeamTargetModel({
+    modelRef: leader.model,
+    effort: leader.effort,
+    role: "leader",
+    routes: args.routes,
+    registry: args.registry,
+    allowVirtualTeaRoute: true,
+    label,
+  });
+  if (!resolved.ok) return { kind: "error", error: resolved.error };
+
+  if (resolved.kind === "route") {
+    const virtualModel = findRegistryModelByRef(args.registry, VIRTUAL_ROUTE_PROVIDER, resolved.route.id);
+    if (!virtualModel) {
+      return {
+        kind: "error",
+        error: `Leader model "${resolved.routeRef}" is not registered in the active model registry. Run /reload.`,
+      };
+    }
+    return {
+      kind: "target",
+      model: virtualModel,
+      modelRef: resolved.routeRef,
+      isRoute: true,
+      label: resolved.routeRef,
+      resolved,
+    };
+  }
+
+  return {
+    kind: "target",
+    model: resolved.model,
+    modelRef: resolved.modelRef,
+    ...(resolved.effort ? { effort: resolved.effort } : {}),
+    isRoute: false,
+    label: `${resolved.modelRef}${resolved.effort ? ` (${resolved.effort})` : ""}`,
+    resolved,
+  };
 }

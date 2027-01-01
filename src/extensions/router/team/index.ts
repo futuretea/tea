@@ -14,6 +14,7 @@ import {
   TEAM_RESUMED_SESSION_ENV_VAR,
   TEAM_STATUS_KEY,
   hasExistingSessionHistory,
+  persistSessionTeamSelection,
   readSessionTeamSelection,
   resolveSessionTeam,
   syncTeamUiStatus,
@@ -55,6 +56,16 @@ function refreshCompletionTeamIds(runtime: TeamCommandRuntime, env: NodeJS.Proce
   }
 }
 
+function pinFailedStartupTeamToDefaultIfEnvActive(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  env: NodeJS.ProcessEnv,
+): void {
+  if (readSessionTeamSelection(ctx) === undefined && env[TEAM_ENV_VAR]?.trim()) {
+    persistSessionTeamSelection(pi, null);
+  }
+}
+
 async function applyCliStartupTeam(args: {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
@@ -72,6 +83,7 @@ async function applyCliStartupTeam(args: {
       `Unknown team "${sanitizeTerminalInlineText(cliTeam)}" (--team). Configured teams: ${sanitizeTerminalInlineText(available)}.`,
       "error",
     );
+    pinFailedStartupTeamToDefaultIfEnvActive(pi, ctx, env);
     syncTeamUiStatus(ctx, resolveSessionTeam(ctx, teamConfig, env), teamConfig);
     return;
   }
@@ -80,7 +92,13 @@ async function applyCliStartupTeam(args: {
     persistEntry: branchTeamId !== resolved.key,
     skipModelSwitch,
   });
-  if (res.ok && res.warning) ctx.ui?.notify?.(sanitizeTerminalInlineText(res.warning), "warning");
+  if (!res.ok) {
+    ctx.ui?.notify?.(sanitizeTerminalInlineText(res.error), "error");
+    pinFailedStartupTeamToDefaultIfEnvActive(pi, ctx, env);
+    syncTeamUiStatus(ctx, resolveSessionTeam(ctx, teamConfig, env), teamConfig);
+  } else if (res.warning) {
+    ctx.ui?.notify?.(sanitizeTerminalInlineText(res.warning), "warning");
+  }
 }
 
 async function applyNewSessionTeam(args: {
@@ -98,6 +116,7 @@ async function applyNewSessionTeam(args: {
   });
   if (!res.ok) {
     ctx.ui?.notify?.(sanitizeTerminalInlineText(res.error), "warning");
+    pinFailedStartupTeamToDefaultIfEnvActive(pi, ctx, env);
     syncTeamUiStatus(ctx, resolveSessionTeam(ctx, teamConfig, env), teamConfig);
   } else if (res.warning) {
     ctx.ui?.notify?.(sanitizeTerminalInlineText(res.warning), "warning");
@@ -118,10 +137,17 @@ async function applyEnvStartupTeam(args: {
     const res = await switchSessionToTeamProfile({
       pi, ctx, env, teamId: resolved.key, persistEntry: true, skipModelSwitch,
     });
-    if (res.ok && res.warning) ctx.ui?.notify?.(sanitizeTerminalInlineText(res.warning), "warning");
+    if (!res.ok) {
+      ctx.ui?.notify?.(sanitizeTerminalInlineText(res.error), "warning");
+      pinFailedStartupTeamToDefaultIfEnvActive(pi, ctx, env);
+      syncTeamUiStatus(ctx, resolveSessionTeam(ctx, teamConfig, env), teamConfig);
+    } else if (res.warning) {
+      ctx.ui?.notify?.(sanitizeTerminalInlineText(res.warning), "warning");
+    }
     return;
   }
   ctx.ui?.notify?.(`Unknown team "${sanitizeTerminalInlineText(envTeam)}" (${TEAM_ENV_VAR}); using default team.`, "warning");
+  pinFailedStartupTeamToDefaultIfEnvActive(pi, ctx, env);
   syncTeamUiStatus(ctx, resolveSessionTeam(ctx, teamConfig, env), teamConfig);
 }
 

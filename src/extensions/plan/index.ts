@@ -7,6 +7,7 @@ import {
   readManagedPlanFile,
   resolveManagedPlanFilePath,
 } from "../../core/config/plan-store.js";
+import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { makeCachedLinesComponent } from "../../core/tui/action-hint.js";
 import { renderPlanSubmitCallLines, renderPlanSubmitResultLines } from "../../core/tui/plan-panel.js";
 import type { FooterThemeAdapter } from "../../core/tui/tui-primitives.js";
@@ -17,7 +18,7 @@ import {
   applyPlanWorkerSwitchForApproval,
   emitPlanCompactHandoffMarker,
   parsePlanApproveArgs,
-  restorePlanLeaderModelIfNeeded,
+  restorePlanLeaderModel,
   sliceMessagesForPlanCompactHandoff,
 } from "./plan-handoff.js";
 import { presentPlanPanelHost, promptPlanRevisionFeedback, runPlanExportFlow } from "./plan-panel-host.js";
@@ -96,7 +97,10 @@ async function enterPlanningPhase(
   prompt?: string,
 ): Promise<{ ok: true; state: PlanBranchState; planPath: string } | { ok: false; error: string }> {
   const prevState = readSessionPlanState(ctx);
-  await restorePlanLeaderModelIfNeeded(pi, ctx, prevState, env);
+  const restored = await restorePlanLeaderModel(pi, ctx, prevState, env);
+  if (restored.kind === "error") {
+    return { ok: false, error: `Cannot restore Leader model before starting Plan mode: ${sanitizeTerminalInlineText(restored.error)}` };
+  }
   const teaHome = resolveTeaHome(env);
   const planId = createPlanId();
   const prepared = ensureManagedPlanDir(teaHome, planId);
@@ -257,11 +261,21 @@ async function exitPlanMode(
   state: PlanBranchState,
 ): Promise<void> {
   cancelActiveReview(runtime);
-  const restored = await restorePlanLeaderModelIfNeeded(pi, ctx, state, env);
+  const restored = await restorePlanLeaderModel(pi, ctx, state, env);
   const idle: PlanBranchState = { phase: "idle", revision: state.revision };
   persistSessionPlanState(pi, idle);
   syncPlanUiStatus(ctx, idle, true);
-  ctx.ui?.notify?.(restored ? `Exited Plan mode. Restored Leader model: ${restored}.` : "Exited Plan mode.", "info");
+  if (restored.kind === "error") {
+    ctx.ui?.notify?.(
+      `Exited Plan mode, but failed to restore Leader model: ${sanitizeTerminalInlineText(restored.error)}`,
+      "error",
+    );
+    return;
+  }
+  ctx.ui?.notify?.(
+    restored.kind === "restored" ? `Exited Plan mode. Restored Leader model: ${restored.label}.` : "Exited Plan mode.",
+    "info",
+  );
 }
 
 async function startOrReportPlan(

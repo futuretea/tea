@@ -8,7 +8,9 @@ import {
   type SubagentArtifactRef,
   type SubagentRunHistoryEntry,
   type SubagentRunHistoryStore,
+  formatSubagentArtifactLine,
   formatSubagentPartialBody,
+  rewriteExpiredSpillPathsInText,
 } from "../../core/subagent/run-history.js";
 import type { SubagentResult } from "../../core/subagent-policy.js";
 import {
@@ -158,12 +160,11 @@ export function formatHistorySummaryLine(entry: SubagentRunHistoryEntry, nowMs: 
   return `#${entry.id} [${entry.capability}]  ${statusLabel}${badgePart}  ${metrics.join(" ")}  ·  ${preview}`;
 }
 
-export function formatHistoryEntryDetail(entry: SubagentRunHistoryEntry, nowMs: number = Date.now()): string {
+function formatHistoryDetailHeader(entry: SubagentRunHistoryEntry, safeId: string, nowMs: number): string {
   const tok = sumSubagentUsageTokens(entry.usage);
   const statusLabel = formatSubagentStatusMeta(entry.status).label;
-  const safeId = sanitizeSubagentDisplayText(entry.id) || "run";
   const safeRole = sanitizeSubagentDisplayText(entry.role) || "subagent";
-  const header = [
+  return [
     `[subagent history] #${safeId}`,
     `role=${safeRole}`,
     `capability=${entry.capability}`,
@@ -180,20 +181,37 @@ export function formatHistoryEntryDetail(entry: SubagentRunHistoryEntry, nowMs: 
   ]
     .filter(Boolean)
     .join(" ");
+}
 
-  const stepLines =
-    entry.steps.length > 0
-      ? `\nSteps:\n${entry.steps
-          .map((s) => {
-            const safeTool = sanitizeSubagentDisplayText(s.toolName) || "tool";
-            const safeDetail = s.detail ? clipRedactedPreview(s.detail, 160) : "";
-            return `  - ${safeTool}${safeDetail ? ` ${safeDetail}` : ""} [${s.status}]`;
-          })
-          .join("\n")}`
+function formatHistoryStepsSection(steps: SubagentRunHistoryEntry["steps"]): string {
+  if (steps.length === 0) return "";
+  const lines = steps.map((s) => {
+    const safeTool = sanitizeSubagentDisplayText(s.toolName) || "tool";
+    const safeDetail = s.detail ? clipRedactedPreview(s.detail, 160) : "";
+    return `  - ${safeTool}${safeDetail ? ` ${safeDetail}` : ""} [${s.status}]`;
+  });
+  return `\nSteps:\n${lines.join("\n")}`;
+}
+
+export function formatHistoryEntryDetail(
+  entry: SubagentRunHistoryEntry,
+  nowMs: number = Date.now(),
+  options?: { readonly checkArtifactAvailable?: (filePath: string) => boolean },
+): string {
+  const safeId = sanitizeSubagentDisplayText(entry.id) || "run";
+  const header = formatHistoryDetailHeader(entry, safeId, nowMs);
+  const stepLines = formatHistoryStepsSection(entry.steps);
+  const resolvedSummary = rewriteExpiredSpillPathsInText(
+    entry.summary || "(no summary)",
+    options?.checkArtifactAvailable,
+  );
+  const safeSummary = sanitizeRedactedMultilineText(resolvedSummary);
+  const artifactLines =
+    entry.artifacts && entry.artifacts.length > 0
+      ? `\nArtifacts:\n${entry.artifacts.map((a) => `  - ${formatSubagentArtifactLine(a, options?.checkArtifactAvailable)}`).join("\n")}`
       : "";
-  const safeSummary = sanitizeRedactedMultilineText(entry.summary || "(no summary)");
   const resumeHint = entry.messages.length > 0 ? `\nResume: /agents resume ${safeId} <follow-up prompt>` : "";
-  return `${header}${stepLines}\n\n${safeSummary}${resumeHint}`;
+  return `${header}${stepLines}\n\n${safeSummary}${artifactLines}${resumeHint}`;
 }
 
 async function handleHistorySubcommand(
@@ -204,39 +222,16 @@ async function handleHistorySubcommand(
 ): Promise<void> {
   const targetId = rawArg.trim();
   if (targetId) {
-    const entry = historyStore.get(targetId);
+    const entry = historyStore.getWithPersisted(targetId);
     if (entry) {
       ctx.ui.notify(formatHistoryEntryDetail(entry), "info");
-      return;
-    }
-    const persisted = historyStore.getPersistedRecord(targetId);
-    if (persisted) {
-      const artifactLines =
-        persisted.artifacts.length > 0
-          ? `\nArtifacts:\n${persisted.artifacts.map((a) => `  - [${a.kind}] ${sanitizeSubagentDisplayText(a.path)}`).join("\n")}`
-          : "";
-      const detail = formatHistoryEntryDetail({
-        id: persisted.id, role: persisted.role, agent: persisted.agent, capability: persisted.capability,
-        cwd: persisted.cwd, model: persisted.model, effort: persisted.effort, prompt: persisted.prompt,
-        status: persisted.status, summary: persisted.summary, turnsUsed: persisted.turnsUsed,
-        durationMs: persisted.durationMs, toolCalls: persisted.toolCalls, usage: persisted.usage,
-        steps: [], mutated: persisted.mutated, resumedCount: persisted.resumedCount,
-        completedAt: persisted.completedAt ?? persisted.updatedAt,
-        messages: persisted.checkpointMessageCount > 0 ? [{}] : [],
-      });
-      ctx.ui.notify(`${detail}${artifactLines}`, "info");
       return;
     }
     ctx.ui.notify(`No subagent run found with id "${targetId}".`, "warning");
     return;
   }
 
-  const inMemoryEntries = historyStore.list();
-  const seenIds = new Set(inMemoryEntries.map((e) => e.id.toLowerCase()));
-  const persistedEntries = historyStore
-    .listPersistedRecoverable(ctx.cwd, { readonlyOnly: false })
-    .filter((e) => !seenIds.has(e.id.toLowerCase()));
-  const entries = [...inMemoryEntries, ...persistedEntries];
+  const entries = historyStore.listWithPersisted(ctx.cwd);
   if (entries.length === 0) {
     const mountedCount = loadMounted ? loadMounted().agents.length : 0;
     const mountedHint = mountedCount > 0 ? ` (${mountedCount} mounted agents; run /agents list to view)` : "";

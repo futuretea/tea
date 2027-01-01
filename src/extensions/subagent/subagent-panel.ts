@@ -295,7 +295,7 @@ export function buildSubagentDashboardData(params: {
 
   return {
     running: [...params.bgManager.listRunning(), ...(params.foregroundTracker?.listRunning() ?? [])],
-    history: params.historyStore.list(),
+    history: params.historyStore.listWithPersisted(params.ctx.cwd),
     agents: [defaultAgent, ...roleAgents],
     completedIdMap: {
       ...params.bgManager.getCompletedHistoryIdMap(),

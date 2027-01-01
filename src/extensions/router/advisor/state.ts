@@ -141,25 +141,25 @@ function readNormalizedEffort(raw: unknown): SubagentEffort | undefined {
   return VALID_EFFORT_SET.has(lowered as SubagentEffort) ? (lowered as SubagentEffort) : undefined;
 }
 
+function readPlanPreviousLeaderSlot(ctx: ExtensionContext, env: NodeJS.ProcessEnv): TeamSlotConfig | undefined {
+  try {
+    if (!ctx.cwd || !isPlanExtensionEnabled(ctx.cwd, env)) return undefined;
+    const planState = readSessionPlanState(ctx);
+    if (!planState.switchedToWorker || planState.deferredLeaderSwitch || !planState.previousMainModel) return undefined;
+    const pm = planState.previousMainModel;
+    return { model: `${pm.provider}/${pm.id}`, ...(pm.thinkingLevel ? { effort: pm.thinkingLevel } : {}) };
+  } catch {
+    return undefined;
+  }
+}
+
 function resolveLeaderFallbackForAdvisor(
   teaHome: string,
   ctx: ExtensionContext,
   env: NodeJS.ProcessEnv,
 ): TeamSlotConfig | undefined {
-  try {
-    if (ctx.cwd && isPlanExtensionEnabled(ctx.cwd, env)) {
-      const planState = readSessionPlanState(ctx);
-      if (planState.switchedToWorker && planState.previousMainModel) {
-        const pm = planState.previousMainModel;
-        return {
-          model: `${pm.provider}/${pm.id}`,
-          ...(pm.thinkingLevel ? { effort: pm.thinkingLevel } : {}),
-        };
-      }
-    }
-  } catch (err) {
-    void err;
-  }
+  const fromPlan = readPlanPreviousLeaderSlot(ctx, env);
+  if (fromPlan) return fromPlan;
 
   const persisted = readPersistedPiDefaults(teaHome);
   if (persisted.defaultProvider && persisted.defaultModel) {

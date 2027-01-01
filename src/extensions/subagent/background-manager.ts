@@ -26,6 +26,7 @@ import {
   notifyUiSafe,
   registerBackgroundSubagentRenderer,
 } from "./background-delivery.js";
+import { recordUnwrappedRouteSubagentHealth } from "./subagent-overrides.js";
 import { prepareSubagentOutputBody } from "./subagent-slash.js";
 import {
   createSingleActivityUpdater,
@@ -444,6 +445,7 @@ export class BackgroundSubagentManager {
         return;
       }
       if (raw.mutated) this.onWorkspaceMutated?.();
+      recordUnwrappedRouteSubagentHealth(params.pi, params.ctx, params.request, raw);
       const prepared = prepareSubagentOutputBody(raw);
       preparedBody = prepared.body;
       publicResult = persistRunHistory(params.historyStore, raw, {

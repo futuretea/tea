@@ -10,6 +10,9 @@ import { createEmptySubagentUsage } from "../activity-log.js";
 import {
   DEFAULT_MAX_PERSISTED_SUBAGENT_RUNS,
   DEFAULT_PERSISTED_SUBAGENT_TTL_MS,
+  MAX_PERSISTED_SUBAGENT_PROMPT_CHARS,
+  MAX_PERSISTED_SUBAGENT_SUMMARY_CHARS,
+  MAX_SUBAGENT_ARTIFACTS,
   type PersistedRecoveryFailureCode,
   type PersistedRecoveryResult,
   type PersistedSubagentCheckpoint,
@@ -18,17 +21,24 @@ import {
   type SubagentArtifactRef,
   type SubagentPersistenceContext,
   type SubagentPersistenceStoreOptions,
+  boundStoredSubagentText,
   buildPersistedRunSnapshot,
   computeSubagentPromptHash,
   extractSubagentArtifactRefs,
   formatDuplicateDispatchMessage,
+  formatSubagentArtifactLine,
   isReadonlyPersistedCapability,
+  isSubagentArtifactAvailable,
   redactPersistedText,
+  rewriteExpiredSpillPathsInText,
 } from "./types.js";
 
 export {
   DEFAULT_MAX_PERSISTED_SUBAGENT_RUNS,
   DEFAULT_PERSISTED_SUBAGENT_TTL_MS,
+  MAX_PERSISTED_SUBAGENT_PROMPT_CHARS,
+  MAX_PERSISTED_SUBAGENT_SUMMARY_CHARS,
+  MAX_SUBAGENT_ARTIFACTS,
   type PersistedRecoveryFailureCode,
   type PersistedRecoveryResult,
   type PersistedSubagentCheckpoint,
@@ -37,11 +47,15 @@ export {
   type SubagentArtifactRef,
   type SubagentPersistenceContext,
   type SubagentPersistenceStoreOptions,
+  boundStoredSubagentText,
   buildPersistedRunSnapshot,
   computeSubagentPromptHash,
   extractSubagentArtifactRefs,
   formatDuplicateDispatchMessage,
+  formatSubagentArtifactLine,
   isReadonlyPersistedCapability,
+  isSubagentArtifactAvailable,
+  rewriteExpiredSpillPathsInText,
 };
 
 const PERSISTED_STORE_SCHEMA_VERSION = 1;
@@ -192,7 +206,7 @@ function buildSavedRunRecord(args: {
     completedAt: entry.completedAt,
     expiresAt: nowMs + ttlMs,
     checkpointMessageCount: checkpointFile ? entry.messages.length : (existing?.checkpointMessageCount ?? 0),
-    artifacts: artifacts.length > 0 ? artifacts : (existing?.artifacts ?? []),
+    artifacts: extractSubagentArtifactRefs("", [...(existing?.artifacts ?? []), ...artifacts]),
     ...mergeOptionalRunFields(entry, existing, context, checkpointFile),
   };
 }
@@ -332,7 +346,7 @@ export class SubagentPersistenceStore {
   markRunTerminal(runId: string, status: "aborted" | "error", errorSummary?: string): void {
     const key = runId.trim().replace(/^#/, "").toLowerCase();
     if (!key || FORBIDDEN_RUN_KEYS.has(key)) return;
-    const safeSummary = errorSummary ? redactPersistedText(errorSummary) : undefined;
+    const safeSummary = errorSummary ? boundStoredSubagentText(errorSummary, MAX_PERSISTED_SUBAGENT_SUMMARY_CHARS) : undefined;
     this.mutateIndex((runs, _expiredIds, nowMs) => {
       const existing = getOwnRun(runs, key);
       if (!existing || existing.status !== "running") return undefined;
@@ -355,7 +369,7 @@ export class SubagentPersistenceStore {
   }): void {
     const key = args.id.toLowerCase();
     if (!key || FORBIDDEN_RUN_KEYS.has(key)) return;
-    const redactedPrompt = redactPersistedText(args.prompt);
+    const redactedPrompt = boundStoredSubagentText(args.prompt, MAX_PERSISTED_SUBAGENT_PROMPT_CHARS);
     const canonicalCwd = canonicalizePathSafe(args.cwd);
     const promptHash = computeSubagentPromptHash(args.prompt);
     this.mutateIndex((runs, expiredIds, nowMs) => {
@@ -383,10 +397,14 @@ export class SubagentPersistenceStore {
     const key = entry.id.toLowerCase();
     if (!key || FORBIDDEN_RUN_KEYS.has(key)) return;
     const checkpointFile = this.writeCheckpointSafe(entry.id, entry.messages, nowMs);
-    const redactedPrompt = redactPersistedText(entry.prompt);
-    const redactedSummary = redactPersistedText(entry.summary);
+    const rawRedactedSummary = redactPersistedText(entry.summary);
+    const artifacts = extractSubagentArtifactRefs(rawRedactedSummary, [
+      ...(entry.artifacts ?? []),
+      ...(context?.artifacts ?? []),
+    ]);
+    const redactedPrompt = boundStoredSubagentText(entry.prompt, MAX_PERSISTED_SUBAGENT_PROMPT_CHARS);
+    const redactedSummary = boundStoredSubagentText(rawRedactedSummary, MAX_PERSISTED_SUBAGENT_SUMMARY_CHARS, true);
     const canonicalCwd = canonicalizePathSafe(entry.cwd);
-    const artifacts = extractSubagentArtifactRefs(redactedSummary, context?.artifacts);
     this.mutateIndex((runs, expiredIds, currentNow) => {
       const existing = getOwnRun(runs, key);
       const idx = expiredIds.indexOf(key);

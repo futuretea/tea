@@ -6,7 +6,7 @@ import {
   VALID_SUBAGENT_EFFORTS,
 } from "../../core/config-schema.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
-import { isVirtualModelLike } from "../../core/config/routing/config.js";
+import { isTeaVirtualRouteModel, isVirtualModelLike } from "../../core/config/routing/config.js";
 import {
   areModelTargetsEquivalent,
   resolveEffectivePrimarySignature,
@@ -14,8 +14,12 @@ import {
   resolveSessionPrimarySignature,
   resolveTeamTargetModel,
 } from "../../core/config/routing/team-resolver.js";
-import { resolveSessionTeam } from "../router/team/session-state.js";
-import type { PlanBranchState, PlanPreviousMainModel } from "./plan-state.js";
+import {
+  findRegistryModelByRef,
+  resolveSessionTeam,
+  resolveTeamLeaderSwitchTarget,
+} from "../router/team/session-state.js";
+import { type PlanBranchState, type PlanPreviousMainModel, readSessionPlanState } from "./plan-state.js";
 
 export const PLAN_HANDOFF_MESSAGE_TYPE = "tea-plan-handoff";
 export const PROGRAMMATIC_MODEL_SWITCH_EVENT = "tea:programmatic-model-switch";
@@ -154,38 +158,89 @@ export async function switchMainSessionModelProgrammatically(
   }
 }
 
-function resolveActiveTeamLeaderRestoreTarget(
-  ctx: ExtensionContext,
-  env: NodeJS.ProcessEnv,
-): { readonly model: unknown; readonly label: string; readonly effort?: SubagentEffort } | undefined {
+export type PlanLeaderRestoreResult =
+  | { readonly kind: "noop" }
+  | { readonly kind: "restored"; readonly label: string }
+  | { readonly kind: "error"; readonly error: string };
+
+async function trySwitchRestoredLeader(
+  pi: ExtensionAPI,
+  model: unknown,
+  effort: SubagentEffort | undefined,
+  modelRef: string,
+  label: string,
+): Promise<PlanLeaderRestoreResult> {
   try {
-    const teaHome = resolveTeaHome(env);
-    const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd || process.cwd(), env);
-    const activeTeam = resolveSessionTeam(ctx, effective.team, env);
-    const leader = activeTeam.slots.leader;
-    if (!leader?.model) return undefined;
+    const ok = await switchMainSessionModelProgrammatically(pi, model, effort);
+    if (!ok) return { kind: "error", error: `Failed to restore Leader model ${modelRef} (check provider auth).` };
+    return { kind: "restored", label };
+  } catch (err) {
+    return {
+      kind: "error",
+      error: `Failed to restore Leader model ${modelRef}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+async function restorePreviousMainModelTarget(args: {
+  readonly pi: ExtensionAPI;
+  readonly ctx: ExtensionContext;
+  readonly prev: PlanPreviousMainModel;
+  readonly routes: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["routing"]["routes"];
+}): Promise<PlanLeaderRestoreResult> {
+  const { pi, ctx, prev, routes } = args;
+  const prevRef = `${prev.provider}/${prev.id}`;
+  const model = findRegistryModelByRef(ctx.modelRegistry, prev.provider, prev.id);
+  if (!model) {
+    return { kind: "error", error: `Previous leader model "${prevRef}" is not available in the active model registry.` };
+  }
+  if (isTeaVirtualRouteModel(model)) {
     const resolved = resolveTeamTargetModel({
-      modelRef: leader.model,
-      effort: leader.effort,
+      modelRef: prevRef,
       role: "leader",
-      routes: effective.routing.routes,
+      routes,
       registry: ctx.modelRegistry,
       allowVirtualTeaRoute: true,
-      label: `Team "${activeTeam.key}" leader`,
+      label: "Previous leader model",
     });
-    if (!resolved.ok) return undefined;
-    if (resolved.kind === "route") {
-      const virtualModel = findModelInRegistry(ctx.modelRegistry, "tea", resolved.route.id);
-      return virtualModel ? { model: virtualModel, label: resolved.routeRef } : undefined;
+    if (!resolved.ok) return { kind: "error", error: resolved.error };
+  } else if (!isVirtualModelLike(model)) {
+    const reg = ctx.modelRegistry as { hasConfiguredAuth?: (m: unknown) => boolean } | undefined;
+    if (typeof reg?.hasConfiguredAuth === "function" && !reg.hasConfiguredAuth(model)) {
+      return {
+        kind: "error",
+        error: `Previous leader model "${prevRef}" has no configured authentication for provider "${prev.provider}".`,
+      };
     }
-    return {
-      model: resolved.model,
-      label: `${resolved.modelRef}${resolved.effort ? ` (${resolved.effort})` : ""}`,
-      ...(resolved.effort ? { effort: resolved.effort } : {}),
-    };
-  } catch {
-    return undefined;
   }
+  const effort = isVirtualModelLike(model) ? undefined : prev.thinkingLevel;
+  return trySwitchRestoredLeader(pi, model, effort, prevRef, `${prevRef}${effort ? ` (${effort})` : ""}`);
+}
+
+export async function restorePlanLeaderModel(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  state: PlanBranchState,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<PlanLeaderRestoreResult> {
+  if (!state.switchedToWorker) return { kind: "noop" };
+  const teaHome = resolveTeaHome(env);
+  const { effective } = resolveEffectiveConfigCached(teaHome, ctx.cwd || process.cwd(), env);
+  const activeTeam = resolveSessionTeam(ctx, effective.team, env);
+  const deferredSwitch = Boolean(state.deferredLeaderSwitch || readSessionPlanState(ctx).deferredLeaderSwitch);
+  const target = resolveTeamLeaderSwitchTarget({
+    teaHome,
+    activeTeam,
+    routes: effective.routing.routes,
+    registry: ctx.modelRegistry,
+    fallbackToSettingsDefault: deferredSwitch,
+  });
+  if (target.kind === "error") return { kind: "error", error: target.error };
+  if (target.kind === "target") {
+    return trySwitchRestoredLeader(pi, target.model, target.isRoute ? undefined : target.effort, target.modelRef, target.label);
+  }
+  if (!state.previousMainModel) return { kind: "noop" };
+  return restorePreviousMainModelTarget({ pi, ctx, prev: state.previousMainModel, routes: effective.routing.routes });
 }
 
 export async function restorePlanLeaderModelIfNeeded(
@@ -194,18 +249,9 @@ export async function restorePlanLeaderModelIfNeeded(
   state: PlanBranchState,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string | undefined> {
-  if (!state.switchedToWorker) return undefined;
-  const activeLeader = resolveActiveTeamLeaderRestoreTarget(ctx, env);
-  if (activeLeader) {
-    const ok = await switchMainSessionModelProgrammatically(pi, activeLeader.model, activeLeader.effort);
-    if (ok) return activeLeader.label;
-  }
-  if (!state.previousMainModel) return undefined;
-  const prev = state.previousMainModel;
-  const model = findModelInRegistry(ctx.modelRegistry, prev.provider, prev.id);
-  if (!model) return undefined;
-  const ok = await switchMainSessionModelProgrammatically(pi, model, prev.thinkingLevel);
-  return ok ? `${prev.provider}/${prev.id}${prev.thinkingLevel ? ` (${prev.thinkingLevel})` : ""}` : undefined;
+  const res = await restorePlanLeaderModel(pi, ctx, state, env);
+  if (res.kind === "error") throw new Error(res.error);
+  return res.kind === "restored" ? res.label : undefined;
 }
 
 export function emitPlanCompactHandoffMarker(

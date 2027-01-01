@@ -416,7 +416,7 @@ function registerAgentsSlashCommand(args: {
           ...bgManager.listRunning().filter((r) => r.steerable),
           ...foregroundTracker.listRunning().filter((r) => r.steerable),
         ],
-        listHistory: () => historyStore.list(),
+        listHistory: () => historyStore.listWithPersisted(getActiveCwd()),
         listResumable: () => {
           const inMemory = historyStore.listResumable();
           const seen = new Set(inMemory.map((e) => e.id.toLowerCase()));
@@ -442,7 +442,7 @@ function registerAgentsSlashCommand(args: {
         stopBackground: (runId) => bgManager.stop(runId) || foregroundTracker.stop(runId),
         steerRunning: createUnifiedSubagentSteerer(bgManager, foregroundTracker),
         launchBackground: (task) => {
-          const resolved = resolveConfiguredSubagentInput({ task, mode: "configured", toolLabel: "subagent", historyStore, signal: ctx.signal, ctx, env, lensHandle });
+          const resolved = resolveConfiguredSubagentInput({ task, mode: "configured", toolLabel: "subagent", historyStore, signal: ctx.signal, ctx, pi, env, lensHandle });
           return resolved.ok ? bgManager.launch({ ...resolved, ctx, pi, env, historyStore, runtimeCache }) : resolved;
         },
         publishResultCard: (text, result) => publishManualResultCard(pi, text, result),
@@ -501,7 +501,7 @@ export function registerSubagentExtension(
 
   const loadLiveRuns = () => ({
     running: [...bgManager.listRunning(), ...foregroundTracker.listRunning()],
-    history: historyStore.list(),
+    history: historyStore.listWithPersisted(activeCwd),
     completedIdMap: { ...bgManager.getCompletedHistoryIdMap(), ...foregroundTracker.getCompletedHistoryIdMap() },
   });
 

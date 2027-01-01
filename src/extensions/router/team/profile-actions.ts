@@ -172,8 +172,13 @@ async function cleanupDeletedProfileSideEffects(args: {
     if (syncWarn) warnings.push(syncWarn);
   }
   if (host.state.snapshot.activeTeamProfileId === profileId) {
-    await switchSessionToTeamProfile({ pi: host.pi, ctx: host.ctx, env: host.env, teamId: null });
+    const resetRes = await switchSessionToTeamProfile({ pi: host.pi, ctx: host.ctx, env: host.env, teamId: null });
     if (!host.isCurrent()) return undefined;
+    if (!resetRes.ok) {
+      warnings.push(resetRes.error);
+      await switchSessionToTeamProfile({ pi: host.pi, ctx: host.ctx, env: host.env, teamId: null, skipModelSwitch: true });
+      if (!host.isCurrent()) return undefined;
+    }
   } else {
     syncTeamUiStatus(host.ctx, resolveSessionTeam(host.ctx, latest.team, host.env), latest.team);
   }
