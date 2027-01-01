@@ -99,7 +99,7 @@ function completeSubcommandId(
     if (!listResumable) return null;
     const items = listResumable()
       .filter((e) => e.messages.length > 0)
-      .map((e) => ({ value: e.id, label: `#${e.id}`, description: `@${e.role} · ${formatSubagentSummaryPreview(e.summary || e.prompt, 44)}` }));
+      .map((e) => ({ value: e.id, label: `#${e.id}`, description: `@${e.role} · ${formatSubagentSummaryPreview(e.summary || e.prompt, 44, undefined, e.artifacts)}` }));
     return buildIdCompletions("resume", resumeMatch[1] ?? "", items);
   }
   const historyMatch = /^history\s+([\s\S]*)$/i.exec(prefix);
@@ -108,7 +108,7 @@ function completeSubcommandId(
     const items = sources.listHistory().map((e) => ({
       value: e.id,
       label: `#${e.id}`,
-      description: `@${e.role} · ${formatSubagentSummaryPreview(e.summary || e.prompt, 44)}`,
+      description: `@${e.role} · ${formatSubagentSummaryPreview(e.summary || e.prompt, 44, undefined, e.artifacts)}`,
     }));
     return buildIdCompletions("history", historyMatch[1] ?? "", items);
   }
@@ -160,7 +160,7 @@ export function formatHistorySummaryLine(
     formatSubagentDuration(entry.durationMs),
     formatRelativeAge(entry.completedAt, nowMs),
   ].filter(Boolean);
-  const preview = formatSubagentSummaryPreview(entry.summary || entry.prompt, 64, options?.checkArtifactAvailable);
+  const preview = formatSubagentSummaryPreview(entry.summary || entry.prompt, 64, options?.checkArtifactAvailable, entry.artifacts);
   const badgePart = badges.length > 0 ? ` ${badges.join(" ")}` : "";
   return `#${entry.id} [${entry.capability}]  ${statusLabel}${badgePart}  ${metrics.join(" ")}  ·  ${preview}`;
 }
@@ -209,6 +209,7 @@ export function formatHistoryEntryDetail(
   const resolvedSummary = rewriteExpiredSpillPathsInText(
     entry.summary || "(no summary)",
     options?.checkArtifactAvailable,
+    entry.artifacts,
   );
   const safeSummary = sanitizeRedactedMultilineText(resolvedSummary);
   const artifactLines =

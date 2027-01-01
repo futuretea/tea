@@ -145,7 +145,7 @@ function renderRunRow(row: SubagentDashboardRunRow, focused: boolean, width: num
     formatRelativeAge(h.completedAt, nowMs),
   ].filter(Boolean);
   const head = ` ${cursor} ${formatStatusInline(h.status, theme, STATUS_BADGE_WIDTH)} ${theme.bold(theme.fg(focused ? "accent" : "text", `#${h.id}`))} ${theme.fg("muted", `@${h.role}`)}`;
-  const preview = formatSubagentSummaryPreview(h.summary || h.prompt, 44);
+  const preview = formatSubagentSummaryPreview(h.summary || h.prompt, 44, undefined, h.artifacts);
   const left = `${head}  ${theme.fg(focused ? "text" : "muted", preview)}`;
   return clamp(alignRow(left, theme.fg("dim", rightParts.join(" · ")), width), width);
 }
@@ -321,7 +321,8 @@ function buildPinnedDetailHeader(
   theme: FooterThemeAdapter,
   nowMs: number,
 ): string[] {
-  const promptText = formatSubagentSummaryPreview(row.item.prompt, Math.max(20, width - 12)) || "(empty)";
+  const promptArtifacts = row.kind === "history" ? row.item.artifacts : undefined;
+  const promptText = formatSubagentSummaryPreview(row.item.prompt, Math.max(20, width - 12), undefined, promptArtifacts) || "(empty)";
   if (row.kind === "running") {
     const r = row.item;
     const elapsed = formatSubagentDuration(Math.max(0, nowMs - r.startedAt));
@@ -397,7 +398,7 @@ function buildDetailBodyLines(row: SubagentDashboardRunRow, bodyWidth: number, t
     out.push("");
   }
   out.push(theme.bold(theme.fg("text", "Summary:")));
-  const resolvedSummary = rewriteExpiredSpillPathsInText(h.summary || "(no summary returned)");
+  const resolvedSummary = rewriteExpiredSpillPathsInText(h.summary || "(no summary returned)", undefined, h.artifacts);
   const sanitizedSummary = sanitizeRedactedMultilineText(resolvedSummary);
   for (const line of sanitizedSummary.split("\n")) {
     const trimmed = line.trimEnd();

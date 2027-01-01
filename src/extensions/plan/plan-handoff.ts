@@ -143,18 +143,14 @@ export async function switchMainSessionModelProgrammatically(
   pi: ExtensionAPI,
   model: unknown,
   effort?: SubagentEffort,
-  onModelApplied?: () => void,
 ): Promise<boolean> {
   if (typeof pi.setModel !== "function") return false;
   const events = pi.events as { emit?: (name: string, payload?: unknown) => void } | undefined;
   events?.emit?.(PROGRAMMATIC_MODEL_SWITCH_EVENT, { active: true });
   try {
     const ok = await pi.setModel(model as Parameters<ExtensionAPI["setModel"]>[0]);
-    if (ok) {
-      onModelApplied?.();
-      if (effort && !isVirtualModelLike(model) && typeof pi.setThinkingLevel === "function") {
-        pi.setThinkingLevel(effort);
-      }
+    if (ok && effort && !isVirtualModelLike(model) && typeof pi.setThinkingLevel === "function") {
+      pi.setThinkingLevel(effort);
     }
     return ok;
   } finally {

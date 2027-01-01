@@ -67,6 +67,33 @@ function formatModelObjectRef(model: unknown): string {
     : "(none)";
 }
 
+function isSameModelIdentity(a: unknown, b: unknown): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  const refA = formatModelObjectRef(a);
+  const refB = formatModelObjectRef(b);
+  if (refA !== "(none)" && refB !== "(none)") return refA.toLowerCase() === refB.toLowerCase();
+  return a === b;
+}
+
+function isThinkingLevelMatching(expected: SessionModelSnapshot, actual: SessionModelSnapshot): boolean {
+  if (!expected.model || isVirtualModelLike(expected.model) || expected.thinkingLevel === undefined) return true;
+  return actual.thinkingLevel === expected.thinkingLevel;
+}
+
+function areAdvisorOverridesEqual(
+  a: AdvisorBranchOverride | undefined,
+  b: AdvisorBranchOverride | undefined,
+): boolean {
+  return (
+    a?.enabled === b?.enabled &&
+    a?.model === b?.model &&
+    a?.effort === b?.effort &&
+    ("model" in (a ?? {})) === ("model" in (b ?? {})) &&
+    ("effort" in (a ?? {})) === ("effort" in (b ?? {}))
+  );
+}
+
 async function rollbackModelSwitch(
   pi: ExtensionAPI,
   prev: SessionModelSnapshot,
@@ -78,6 +105,46 @@ async function rollbackModelSwitch(
     return ok ? { ok: true } : { ok: false, reason: "setModel returned false while restoring prior model" };
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function compensateModelAndEffort(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  prev: SessionModelSnapshot,
+  failures: string[],
+): Promise<boolean> {
+  const actual = captureSessionModelSnapshot(pi, ctx);
+  const modelChanged = !isSameModelIdentity(actual.model, prev.model);
+  const effortChanged = !isThinkingLevelMatching(prev, actual);
+  if (!modelChanged && !effortChanged) return false;
+  if (modelChanged) {
+    const rb = await rollbackModelSwitch(pi, prev);
+    if (!rb.ok) failures.push(`model rollback failed: ${rb.reason}`);
+    return true;
+  }
+  if (prev.thinkingLevel) {
+    tryRollbackStep("thinking level", () => {
+      if (typeof pi.setThinkingLevel !== "function") throw new Error("setThinkingLevel is unavailable");
+      pi.setThinkingLevel(prev.thinkingLevel!);
+    }, failures);
+  }
+  return true;
+}
+
+function collectModelReadbackMismatches(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  expected: SessionModelSnapshot,
+  unrecovered: string[],
+): void {
+  const after = captureSessionModelSnapshot(pi, ctx);
+  if (!isSameModelIdentity(after.model, expected.model)) {
+    unrecovered.push(`model (expected ${formatModelObjectRef(expected.model)}, actual ${formatModelObjectRef(after.model)})`);
+    return;
+  }
+  if (!isThinkingLevelMatching(expected, after)) {
+    unrecovered.push(`thinkingLevel (expected ${expected.thinkingLevel ?? "(none)"}, actual ${after.thinkingLevel ?? "(none)"})`);
   }
 }
 
@@ -137,6 +204,31 @@ function isSessionAlreadyOnTarget(args: {
   return areModelTargetsEquivalent(currentSig, resolveEffectivePrimarySignature(resolved, currentEffort));
 }
 
+async function handleLeaderSwitchFailure(args: {
+  readonly pi: ExtensionAPI;
+  readonly ctx: ExtensionContext;
+  readonly env: NodeJS.ProcessEnv;
+  readonly teamConfig: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["team"];
+  readonly prevSnapshot: SessionModelSnapshot;
+  readonly baseError: string;
+}): Promise<SessionLeaderSwitchOutcome> {
+  const failures: string[] = [];
+  const diverged = await compensateModelAndEffort(args.pi, args.ctx, args.prevSnapshot, failures);
+  if (!diverged) return { ok: false, error: args.baseError };
+  const { calibrationError } = calibrateSessionTeamUi(args.ctx, args.teamConfig, args.env);
+  if (calibrationError) failures.push(`UI calibration failed: ${calibrationError}`);
+  const unrecovered: string[] = [];
+  collectModelReadbackMismatches(args.pi, args.ctx, args.prevSnapshot, unrecovered);
+  if (failures.length === 0 && unrecovered.length === 0) {
+    return { ok: false, error: `${args.baseError} (reverted to prior model).` };
+  }
+  const details = [...failures, ...unrecovered.map((item) => `unrecovered ${item}`)].join("; ");
+  return {
+    ok: false,
+    error: `${args.baseError}; rollback incomplete (${details}; active model: ${formatModelObjectRef(args.ctx.model)}).`,
+  };
+}
+
 export async function applyTeamLeaderToCurrentSession(args: {
   readonly pi: ExtensionAPI;
   readonly ctx: ExtensionContext;
@@ -163,29 +255,16 @@ export async function applyTeamLeaderToCurrentSession(args: {
   if (isSessionAlreadyOnTarget({ pi, ctx, routes, resolved: target.resolved })) return { ok: true };
 
   const prevSnapshot = captureSessionModelSnapshot(pi, ctx);
-  let modelMutated = false;
   let ok: boolean;
   try {
-    ok = await switchMainSessionModelProgrammatically(
-      pi,
-      target.model,
-      target.isRoute ? undefined : target.effort,
-      () => { modelMutated = true; },
-    );
+    ok = await switchMainSessionModelProgrammatically(pi, target.model, target.isRoute ? undefined : target.effort);
   } catch (err) {
     const baseError = `Failed to switch main session model to ${target.modelRef}: ${err instanceof Error ? err.message : String(err)}`;
-    if (!modelMutated) return { ok: false, error: baseError };
-    const rb = await rollbackModelSwitch(pi, prevSnapshot);
-    calibrateSessionTeamUi(ctx, effective.team, env);
-    return {
-      ok: false,
-      error: rb.ok
-        ? `${baseError} (reverted to prior model).`
-        : `${baseError}; rollback failed: ${rb.reason} (active model: ${formatModelObjectRef(ctx.model)}).`,
-    };
+    return handleLeaderSwitchFailure({ pi, ctx, env, teamConfig: effective.team, prevSnapshot, baseError });
   }
   if (!ok) {
-    return { ok: false, error: `Failed to switch main session model to ${target.modelRef} (check provider auth).` };
+    const baseError = `Failed to switch main session model to ${target.modelRef} (check provider auth).`;
+    return handleLeaderSwitchFailure({ pi, ctx, env, teamConfig: effective.team, prevSnapshot, baseError });
   }
   return {
     ok: true,
@@ -205,14 +284,13 @@ export type SwitchSessionTeamResult =
     }
   | { readonly ok: false; readonly error: string };
 
-function clearSessionAdvisorModelOverride(pi: ExtensionAPI, ctx: ExtensionContext): boolean {
+function clearSessionAdvisorModelOverride(pi: ExtensionAPI, ctx: ExtensionContext): void {
   const advisorOverride = readSessionAdvisorOverride(ctx);
-  if (!advisorOverride || (!("model" in advisorOverride) && !("effort" in advisorOverride))) return false;
+  if (!advisorOverride || (!("model" in advisorOverride) && !("effort" in advisorOverride))) return;
   persistSessionAdvisorOverride(
     pi,
     advisorOverride.enabled !== undefined ? { enabled: advisorOverride.enabled } : { reset: true },
   );
-  return true;
 }
 
 function resolveTargetTeamForSwitch(
@@ -224,12 +302,6 @@ function resolveTargetTeamForSwitch(
   if (!activeTeam.missingRequestedId) return { ok: true, activeTeam };
   const available = listConfiguredTeamProfiles(teamConfig).map((t) => t.key).join(", ") || "none";
   return { ok: false, error: `Unknown team "${teamId}". Configured teams: ${available}.` };
-}
-
-interface CommittedSwitchFlags {
-  teamEntry: boolean;
-  planEntry: boolean;
-  advisorEntry: boolean;
 }
 
 function tryRollbackStep(label: string, fn: () => void, failures: string[]): void {
@@ -248,46 +320,92 @@ function resolveRestoreTeamId(
   return prevActiveTeam.scope === "default" ? null : prevActiveTeam.key;
 }
 
+function hasTeamSelectionDiverged(
+  prevSelection: TeamSessionSelectionEntry | undefined,
+  prevActiveTeam: ResolvedActiveTeam,
+  actualSelection: TeamSessionSelectionEntry | undefined,
+  actualTeam: ResolvedActiveTeam,
+): boolean {
+  if (actualTeam.key !== prevActiveTeam.key) return true;
+  if (prevSelection !== undefined) return actualSelection?.teamId !== prevSelection.teamId;
+  return actualSelection !== undefined && actualSelection.teamId !== resolveRestoreTeamId(prevSelection, prevActiveTeam);
+}
+
+interface PreSwitchSnapshot {
+  readonly modelSnapshot: SessionModelSnapshot;
+  readonly teamSelection: TeamSessionSelectionEntry | undefined;
+  readonly activeTeam: ResolvedActiveTeam;
+  readonly planWorker: PlanBranchState | undefined;
+  readonly advisorOverride: AdvisorBranchOverride | undefined;
+}
+
+function collectPostRollbackMismatches(args: {
+  readonly pi: ExtensionAPI;
+  readonly ctx: ExtensionContext;
+  readonly env: NodeJS.ProcessEnv;
+  readonly prev: PreSwitchSnapshot;
+  readonly afterTeam: ResolvedActiveTeam;
+}): string[] {
+  const unrecovered: string[] = [];
+  collectModelReadbackMismatches(args.pi, args.ctx, args.prev.modelSnapshot, unrecovered);
+  if (hasTeamSelectionDiverged(args.prev.teamSelection, args.prev.activeTeam, readSessionTeamSelection(args.ctx), args.afterTeam)) {
+    unrecovered.push(`team (expected "${args.prev.activeTeam.key}", actual "${args.afterTeam.key}")`);
+  }
+  if (args.prev.planWorker) {
+    const afterPlan = readActivePlanWorkerState(args.ctx, args.env);
+    if (Boolean(afterPlan?.deferredLeaderSwitch) !== Boolean(args.prev.planWorker.deferredLeaderSwitch)) {
+      unrecovered.push("plan state");
+    }
+  }
+  if (!areAdvisorOverridesEqual(readSessionAdvisorOverride(args.ctx), args.prev.advisorOverride)) {
+    unrecovered.push("advisor override");
+  }
+  return unrecovered;
+}
+
 async function rollbackFailedCommit(args: {
   readonly pi: ExtensionAPI;
   readonly ctx: ExtensionContext;
   readonly env: NodeJS.ProcessEnv;
   readonly teamConfig: ReturnType<typeof resolveEffectiveConfigCached>["effective"]["team"];
   readonly activeTeam: ResolvedActiveTeam;
-  readonly prevActiveTeam: ResolvedActiveTeam;
-  readonly prevTeamSelection: TeamSessionSelectionEntry | undefined;
-  readonly prevModelSnapshot: SessionModelSnapshot;
-  readonly prevPlanWorker: PlanBranchState | undefined;
-  readonly prevAdvisorOverride: AdvisorBranchOverride | undefined;
-  readonly modelSwitched: boolean;
-  readonly committed: CommittedSwitchFlags;
+  readonly prev: PreSwitchSnapshot;
   readonly err: unknown;
 }): Promise<string> {
   const failures: string[] = [];
-  if (args.modelSwitched) {
-    const rb = await rollbackModelSwitch(args.pi, args.prevModelSnapshot);
-    if (!rb.ok) failures.push(`model rollback failed: ${rb.reason}`);
-  }
-  if (args.committed.teamEntry) {
-    const restoreId = resolveRestoreTeamId(args.prevTeamSelection, args.prevActiveTeam);
+  await compensateModelAndEffort(args.pi, args.ctx, args.prev.modelSnapshot, failures);
+
+  const actualSelection = readSessionTeamSelection(args.ctx);
+  const actualTeamBeforeRollback = resolveSessionTeam(args.ctx, args.teamConfig, args.env);
+  if (hasTeamSelectionDiverged(args.prev.teamSelection, args.prev.activeTeam, actualSelection, actualTeamBeforeRollback)) {
+    const restoreId = resolveRestoreTeamId(args.prev.teamSelection, args.prev.activeTeam);
     tryRollbackStep("team selection", () => persistSessionTeamSelection(args.pi, restoreId), failures);
   }
-  if (args.committed.planEntry && args.prevPlanWorker) {
-    const prevPlan = args.prevPlanWorker;
-    tryRollbackStep("plan state", () => persistSessionPlanState(args.pi, prevPlan), failures);
+  if (args.prev.planWorker) {
+    const actualPlan = readActivePlanWorkerState(args.ctx, args.env);
+    if (Boolean(actualPlan?.deferredLeaderSwitch) !== Boolean(args.prev.planWorker.deferredLeaderSwitch)) {
+      const prevPlan = args.prev.planWorker;
+      tryRollbackStep("plan state", () => persistSessionPlanState(args.pi, prevPlan), failures);
+    }
   }
-  if (args.committed.advisorEntry) {
-    const prevAdvisor = args.prevAdvisorOverride ?? { reset: true };
+  if (!areAdvisorOverridesEqual(readSessionAdvisorOverride(args.ctx), args.prev.advisorOverride)) {
+    const prevAdvisor = args.prev.advisorOverride ?? { reset: true };
     tryRollbackStep("advisor override", () => persistSessionAdvisorOverride(args.pi, prevAdvisor), failures);
   }
+
   const { actualTeam, calibrationError } = calibrateSessionTeamUi(args.ctx, args.teamConfig, args.env);
   if (calibrationError) failures.push(`UI calibration failed: ${calibrationError}`);
+  const unrecovered = collectPostRollbackMismatches({
+    pi: args.pi, ctx: args.ctx, env: args.env, prev: args.prev, afterTeam: actualTeam,
+  });
+
   const cause = args.err instanceof Error ? args.err.message : String(args.err);
   const base = `Failed to commit team switch to "${args.activeTeam.key}": ${cause}`;
-  if (failures.length === 0) {
+  if (failures.length === 0 && unrecovered.length === 0) {
     return `${base} (reverted to previous team "${actualTeam.key}").`;
   }
-  return `${base}; rollback incomplete (${failures.join("; ")}; active team: "${actualTeam.key}", model: ${formatModelObjectRef(args.ctx.model)}).`;
+  const details = [...failures, ...unrecovered.map((item) => `unrecovered ${item}`)].join("; ");
+  return `${base}; rollback incomplete (${details}; active team: "${actualTeam.key}", model: ${formatModelObjectRef(args.ctx.model)}).`;
 }
 
 function commitSwitchEntriesAndUi(args: {
@@ -301,11 +419,9 @@ function commitSwitchEntriesAndUi(args: {
   readonly skipModelSwitch: boolean;
   readonly markDeferredPlanSwitch: boolean;
   readonly prevPlanWorker: PlanBranchState | undefined;
-  readonly committed: CommittedSwitchFlags;
 }): void {
   if (args.persistEntry) {
     persistSessionTeamSelection(args.pi, args.teamId === null ? null : args.activeTeam.key);
-    args.committed.teamEntry = true;
   }
   if (!args.skipModelSwitch && args.prevPlanWorker) {
     const hadDeferred = Boolean(args.prevPlanWorker.deferredLeaderSwitch);
@@ -315,10 +431,9 @@ function commitSwitchEntriesAndUi(args: {
         args.pi,
         args.markDeferredPlanSwitch ? { ...basePlanState, deferredLeaderSwitch: true } : basePlanState,
       );
-      args.committed.planEntry = true;
     }
   }
-  if (clearSessionAdvisorModelOverride(args.pi, args.ctx)) args.committed.advisorEntry = true;
+  clearSessionAdvisorModelOverride(args.pi, args.ctx);
   syncTeamUiStatus(args.ctx, args.activeTeam, args.teamConfig);
   syncAdvisorUiStatus(args.ctx, resolveEffectiveAdvisorState(args.ctx, args.env));
 }
@@ -340,11 +455,13 @@ export async function switchSessionToTeamProfile(args: {
   if (!teamRes.ok) return teamRes;
   const { activeTeam } = teamRes;
 
-  const prevModelSnapshot = captureSessionModelSnapshot(pi, ctx);
-  const prevTeamSelection = readSessionTeamSelection(ctx);
-  const prevActiveTeam = resolveSessionTeam(ctx, effective.team, env);
-  const prevPlanWorker = readActivePlanWorkerState(ctx, env);
-  const prevAdvisorOverride = readSessionAdvisorOverride(ctx);
+  const prev: PreSwitchSnapshot = {
+    modelSnapshot: captureSessionModelSnapshot(pi, ctx),
+    teamSelection: readSessionTeamSelection(ctx),
+    activeTeam: resolveSessionTeam(ctx, effective.team, env),
+    planWorker: readActivePlanWorkerState(ctx, env),
+    advisorOverride: readSessionAdvisorOverride(ctx),
+  };
 
   // Validate target and complete model switch BEFORE mutating team state, advisor override, UI, or events.
   const leaderOutcome: SessionLeaderSwitchOutcome = skipModelSwitch
@@ -352,18 +469,15 @@ export async function switchSessionToTeamProfile(args: {
     : await applyTeamLeaderToCurrentSession({ pi, ctx, env, activeTeam, fallbackToSettingsDefault: true });
   if (!leaderOutcome.ok) return { ok: false, error: leaderOutcome.error };
 
-  const committed: CommittedSwitchFlags = { teamEntry: false, planEntry: false, advisorEntry: false };
   try {
     commitSwitchEntriesAndUi({
       pi, ctx, env, teamId, activeTeam, teamConfig: effective.team, persistEntry, skipModelSwitch,
       markDeferredPlanSwitch: Boolean(leaderOutcome.deferredForPlanWorker),
-      prevPlanWorker, committed,
+      prevPlanWorker: prev.planWorker,
     });
   } catch (err) {
     const error = await rollbackFailedCommit({
-      pi, ctx, env, teamConfig: effective.team, activeTeam, prevActiveTeam, prevTeamSelection,
-      prevModelSnapshot, prevPlanWorker, prevAdvisorOverride,
-      modelSwitched: Boolean(leaderOutcome.switchedModelRef), committed, err,
+      pi, ctx, env, teamConfig: effective.team, activeTeam, prev, err,
     });
     return { ok: false, error };
   }

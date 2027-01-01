@@ -13,7 +13,7 @@ export const MAX_PERSISTED_SUBAGENT_SUMMARY_CHARS = 16_000;
 export const MAX_PERSISTED_SUBAGENT_PROMPT_CHARS = 8_000;
 export const MAX_SUBAGENT_ARTIFACTS = 16;
 const SPILL_ANCHOR_RE = /tea-subagent-[A-Za-z0-9._-]{1,64}(?:\/output\.log|\.txt)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])/g;
-const SPILL_PREFIX_STOP_RE = /[\r\n\t"'`<>()[\]{},;:=|?!：，。、；！？（）【】《》“”‘’]/;
+const SPILL_PREFIX_STOP_RE = /[\r\n\t"'`<>[\]{},;:=|?!：，。、；！？（）【】《》“”‘’]/;
 const SPILL_CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
 const SPILL_SAVED_PHRASE_PREFIX_RE = /full output saved to\s+$/i;
 const MAX_SPILL_PATH_PREFIX_SCAN_CHARS = 1_024;
@@ -171,9 +171,14 @@ function isPrecededBySlashSegment(text: string, slashIdx: number, minIndex: numb
   for (let j = slashIdx - 1; j >= minIndex; j -= 1) {
     const c = text[j]!;
     if (c === "/") return true;
-    if (SPILL_PREFIX_STOP_RE.test(c)) return false;
+    if (SPILL_PREFIX_STOP_RE.test(c) || c === "(" || c === ")") return false;
     if (/\s/.test(c)) {
-      if (j > minIndex && SPILL_CJK_CHAR_RE.test(text[j - 1]!)) continue;
+      let k = j - 1;
+      while (k >= minIndex && /\s/.test(text[k]!)) k -= 1;
+      if (k >= minIndex && SPILL_CJK_CHAR_RE.test(text[k]!)) {
+        j = k + 1;
+        continue;
+      }
       return false;
     }
   }
@@ -206,15 +211,27 @@ function classifySpillSlash(
 function isSpillPrefixBoundary(text: string, i: number): boolean {
   const ch = text[i]!;
   if (SPILL_PREFIX_STOP_RE.test(ch)) return true;
-  if (/\s/.test(ch)) return text[i + 1] === "/" || /\s/.test(text[i + 1] ?? "");
+  if (/\s/.test(ch)) return text[i + 1] === "/";
   return ch === "." && /\s/.test(text[i + 1] ?? "");
 }
 
 function findSpillPathStart(text: string, slashBeforeAnchor: number, minIndex: number): number {
   const scanFloor = Math.max(minIndex, slashBeforeAnchor - MAX_SPILL_PATH_PREFIX_SCAN_CHARS);
   let bestRootSlash = -1;
+  let parenDepth = 0;
   for (let i = slashBeforeAnchor; i >= scanFloor; i -= 1) {
-    if (text[i] === "/") {
+    const ch = text[i]!;
+    if (ch === ")") {
+      parenDepth += 1;
+      continue;
+    }
+    if (ch === "(") {
+      if (parenDepth === 0) break;
+      parenDepth -= 1;
+      continue;
+    }
+    if (ch === "/") {
+      if (parenDepth > 0) continue;
       const kind = classifySpillSlash(text, i, slashBeforeAnchor, scanFloor);
       if (kind === "skip_url") return -1;
       if (kind === "root_stop") return i;
@@ -224,6 +241,46 @@ function findSpillPathStart(text: string, slashBeforeAnchor: number, minIndex: n
     if (isSpillPrefixBoundary(text, i)) break;
   }
   return bestRootSlash;
+}
+
+function isOverlappingAnySpan(start: number, end: number, spans: readonly SpillPathSpan[]): boolean {
+  return spans.some((s) => start < s.end && end > s.start);
+}
+
+function hasValidKnownPathBoundaries(text: string, start: number, end: number): boolean {
+  if (start > 0) {
+    const prev = text[start - 1]!;
+    const isFileUriRoot = start > 1 && prev === "/" && text[start - 2] === "/";
+    if (!isFileUriRoot && /[A-Za-z0-9._/-]/.test(prev)) return false;
+  }
+  if (end < text.length && /^(?:[A-Za-z0-9_/-]|\.[A-Za-z0-9])/.test(text.slice(end, end + 2))) {
+    return false;
+  }
+  return true;
+}
+
+function findKnownSpillArtifactSpans(
+  text: string,
+  knownArtifacts?: readonly SubagentArtifactRef[],
+): SpillPathSpan[] {
+  if (!text || !knownArtifacts || knownArtifacts.length === 0) return [];
+  const uniquePaths = Array.from(
+    new Set(knownArtifacts.filter((a) => a.kind === "spill").map((a) => a.path.trim()).filter(Boolean)),
+  ).sort((a, b) => b.length - a.length);
+  const spans: SpillPathSpan[] = [];
+  for (const path of uniquePaths) {
+    let from = 0;
+    while (from < text.length) {
+      const idx = text.indexOf(path, from);
+      if (idx < 0) break;
+      const end = idx + path.length;
+      if (hasValidKnownPathBoundaries(text, idx, end) && !isOverlappingAnySpan(idx, end, spans)) {
+        spans.push({ start: idx, end, path });
+      }
+      from = end;
+    }
+  }
+  return spans;
 }
 
 function findSpillPathSpans(text: string): SpillPathSpan[] {
@@ -243,11 +300,23 @@ function findSpillPathSpans(text: string): SpillPathSpan[] {
   return spans;
 }
 
+function collectSpillPathSpans(
+  text: string,
+  knownArtifacts?: readonly SubagentArtifactRef[],
+): SpillPathSpan[] {
+  const known = findKnownSpillArtifactSpans(text, knownArtifacts);
+  const scanned = findSpillPathSpans(text).filter((s) => !isOverlappingAnySpan(s.start, s.end, known));
+  if (known.length === 0) return scanned;
+  if (scanned.length === 0) return known.sort((a, b) => a.start - b.start);
+  return [...known, ...scanned].sort((a, b) => a.start - b.start);
+}
+
 export function rewriteExpiredSpillPathsInText(
   text: string,
   checkAvailable: (filePath: string) => boolean = isSubagentArtifactAvailable,
+  knownArtifacts?: readonly SubagentArtifactRef[],
 ): string {
-  const spans = findSpillPathSpans(text);
+  const spans = collectSpillPathSpans(text, knownArtifacts);
   if (spans.length === 0) return text;
   let out = "";
   let cursor = 0;
@@ -281,8 +350,9 @@ export function formatSubagentSummaryPreview(
   text: string,
   maxChars: number,
   checkAvailable: (filePath: string) => boolean = isSubagentArtifactAvailable,
+  knownArtifacts?: readonly SubagentArtifactRef[],
 ): string {
-  return clipRedactedPreview(rewriteExpiredSpillPathsInText(text, checkAvailable), maxChars);
+  return clipRedactedPreview(rewriteExpiredSpillPathsInText(text, checkAvailable, knownArtifacts), maxChars);
 }
 
 export function extractSubagentArtifactRefs(
@@ -297,7 +367,7 @@ export function extractSubagentArtifactRefs(
     seen.add(cleanPath);
     out.push({ kind: ref.kind, path: cleanPath, ...(ref.label ? { label: redactPersistedText(ref.label) } : {}) });
   }
-  for (const span of findSpillPathSpans(summary)) {
+  for (const span of collectSpillPathSpans(summary, extra)) {
     const path = span.path.trim();
     if (!path || seen.has(path)) continue;
     seen.add(path);
@@ -313,7 +383,9 @@ export function formatDuplicateDispatchMessage(record: PersistedSubagentRunRecor
   if (!isReadonlyPersistedCapability(record.capability) || record.mutated) {
     return `[subagent] Duplicate mutating dispatch prevented for tool call ${toolCallId}: run #${record.id} (@${record.role} [${record.capability}], status=${record.status}) was already dispatched. Inspect workspace state before re-running or resuming explicitly with allowWriteRecovery=true.`;
   }
-  const safeSummary = record.summary ? rewriteExpiredSpillPathsInText(record.summary) : "";
+  const safeSummary = record.summary
+    ? rewriteExpiredSpillPathsInText(record.summary, isSubagentArtifactAvailable, record.artifacts)
+    : "";
   const summaryPart = safeSummary ? `\n\nRecorded summary:\n${safeSummary}` : "";
   return `[subagent] Duplicate read-only dispatch prevented for tool call ${toolCallId}: run #${record.id} (@${record.role} [${record.capability}], status=${record.status}) already completed. Resume explicitly with resume="${record.id}" to continue.${summaryPart}`;
 }

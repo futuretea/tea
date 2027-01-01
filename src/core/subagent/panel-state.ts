@@ -320,6 +320,7 @@ export class SubagentDashboardState {
     const rows = this.buildRunRows();
     if (this.view !== "list" || this.tab !== "runs" || index < 0 || index >= rows.length) return false;
     this.hoveredTab = undefined;
+    this.detailCache = null;
     this.runIndex = index;
     this.detailScroll = 0;
     this.followTail = true;
@@ -405,6 +406,7 @@ export class SubagentDashboardState {
     const current = rows[this.runIndex];
     if (!current) return null;
     if (matchesKey(data, "enter")) {
+      this.detailCache = null;
       this.detailScroll = 0;
       this.followTail = true;
       this.view = "detail";
@@ -463,6 +465,7 @@ export class SubagentDashboardState {
 
   private handleDetailInput(data: string): SubagentDashboardAction | null {
     if (matchesKey(data, "escape") || matchesKey(data, "left") || data === "b") {
+      this.detailCache = null;
       this.view = "list";
       return null;
     }
