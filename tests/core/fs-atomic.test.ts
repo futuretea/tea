@@ -228,4 +228,95 @@ describe("fs-atomic primitives", () => {
     expect(() => fsAtomic.writeFileExclusive(exclPath, "second\n", 0o600)).toThrow(/EEXIST/);
     expect(readFileSync(exclPath, "utf8")).toBe("first\n");
   });
+
+  it("enforces atomic, corrupt-safe, symlink-safe, no-op, and lock-contention guarantees in updateJsonObjectFileLockedSync", async () => {
+    const dir = makeTempDir();
+    const syncPath = join(dir, "nested", "sync-state.json");
+
+    // 1. Creates new JSON file with 0600 mode and skips disk write on next: undefined
+    const created = fsAtomic.updateJsonObjectFileLockedSync({
+      filePath: syncPath,
+      mutate: (cur) => ({ next: { ...cur, count: 1 }, result: "created" }),
+    });
+    expect(created).toEqual({ ok: true, result: "created", wrote: true });
+    expect(JSON.parse(readFileSync(syncPath, "utf8"))).toEqual({ count: 1 });
+    if (process.platform !== "win32") {
+      expect(statSync(syncPath).mode & 0o777).toBe(0o600);
+    }
+
+    const noop = fsAtomic.updateJsonObjectFileLockedSync({
+      filePath: syncPath,
+      mutate: () => ({ result: "unchanged" }),
+    });
+    expect(noop).toEqual({ ok: true, result: "unchanged", wrote: false });
+
+    // 2. Refuses corrupt JSON without overwriting (allowCorruptFallback=false)
+    const corruptPath = join(dir, "corrupt-sync.json");
+    writeFileSync(corruptPath, "{broken", "utf8");
+    const corruptRes = fsAtomic.updateJsonObjectFileLockedSync({
+      filePath: corruptPath,
+      allowCorruptFallback: false,
+      mutate: (cur) => ({ next: { ...cur, ok: true }, result: true }),
+    });
+    expect(corruptRes.ok).toBe(false);
+    if (!corruptRes.ok) expect(corruptRes.stage).toBe("parse");
+    expect(readFileSync(corruptPath, "utf8")).toBe("{broken");
+
+    // 3. Respects allowEmptyAsObject=false vs true
+    const emptyPath = join(dir, "empty-sync.json");
+    writeFileSync(emptyPath, "   \n", "utf8");
+    const rejectEmpty = fsAtomic.updateJsonObjectFileLockedSync({
+      filePath: emptyPath,
+      allowEmptyAsObject: false,
+      mutate: (cur) => ({ next: { ...cur, ok: true }, result: true }),
+    });
+    expect(rejectEmpty.ok).toBe(false);
+    if (!rejectEmpty.ok) expect(rejectEmpty.stage).toBe("parse");
+
+    const allowEmpty = fsAtomic.updateJsonObjectFileLockedSync({
+      filePath: emptyPath,
+      allowEmptyAsObject: true,
+      mutate: (cur) => ({ next: { ...cur, ok: true }, result: true }),
+    });
+    expect(allowEmpty).toEqual({ ok: true, result: true, wrote: true });
+
+    // 4. Refuses symlinked target AND symlinked parent directory
+    const outsideDir = makeTempDir();
+    const outsideFile = join(outsideDir, "outside.json");
+    writeFileSync(outsideFile, '{"keep":true}\n', "utf8");
+    const symTarget = join(dir, "sym-sync.json");
+    symlinkSync(outsideFile, symTarget);
+    const symTargetRes = fsAtomic.updateJsonObjectFileLockedSync({
+      filePath: symTarget,
+      symlinkPolicy: "refuse",
+      mutate: (cur) => ({ next: { ...cur, hacked: true }, result: true }),
+    });
+    expect(symTargetRes.ok).toBe(false);
+    if (!symTargetRes.ok) expect(symTargetRes.stage).toBe("path");
+    expect(readFileSync(outsideFile, "utf8")).toBe('{"keep":true}\n');
+
+    const symParent = join(dir, "sym-parent");
+    symlinkSync(outsideDir, symParent);
+    const symParentRes = fsAtomic.updateJsonObjectFileLockedSync({
+      filePath: join(symParent, "child.json"),
+      symlinkPolicy: "refuse",
+      mutate: (cur) => ({ next: { ...cur, hacked: true }, result: true }),
+    });
+    expect(symParentRes.ok).toBe(false);
+    if (!symParentRes.ok) expect(symParentRes.stage).toBe("path");
+    expect(existsSync(join(outsideDir, "child.json"))).toBe(false);
+
+    // 5. Lock contention exhaustion returns stage: "lock" cleanly
+    const release = await fsAtomic.acquireFileLockWithBackoff(syncPath);
+    try {
+      const contended = fsAtomic.updateJsonObjectFileLockedSync({
+        filePath: syncPath,
+        mutate: (cur) => ({ next: { ...cur, count: 2 }, result: true }),
+      });
+      expect(contended.ok).toBe(false);
+      if (!contended.ok) expect(contended.stage).toBe("lock");
+    } finally {
+      release();
+    }
+  });
 });

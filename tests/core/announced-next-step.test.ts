@@ -170,18 +170,37 @@ describe("registerAnnouncedNextStepExtension lifecycle & config", () => {
     expect(emit("agent_before_settle", makeSettleEvent("Let me check the logs."))).toBeUndefined();
     branchEntries.length = 0;
 
-    // 3. Nudges up to MAX_ANNOUNCED_CONTINUES (2), then stops
+    // 3. Nudges up to MAX_ANNOUNCED_CONTINUES (2) on distinct announcements, then stops at cap
+    const distinctAnnouncements = [
+      "好的，我这就去排查 src/extensions/router/index.ts 的路由逻辑并确认问题。",
+      "我先检查 tests/core/routing-engine.test.ts 中的边界断言并运行单测验证。",
+    ];
     for (let i = 0; i < MAX_ANNOUNCED_CONTINUES; i += 1) {
-      const res = emit("agent_before_settle", makeSettleEvent("好的，我这就去查日志。")) as { continue?: boolean; entries?: Array<{ customType?: string; display?: boolean }> } | undefined;
+      const res = emit("agent_before_settle", makeSettleEvent(distinctAnnouncements[i]!)) as { continue?: boolean; entries?: Array<{ customType?: string; display?: boolean }> } | undefined;
       expect(res?.continue).toBe(true);
       expect(res?.entries?.[0]?.customType).toBe(ANNOUNCED_NEXT_STEP_MESSAGE_TYPE);
       expect(res?.entries?.[0]?.display).toBe(false);
     }
-    expect(emit("agent_before_settle", makeSettleEvent("好的，我这就去查日志。"))).toBeUndefined();
+    expect(emit("agent_before_settle", makeSettleEvent("我再去读取 src/core/fs-atomic.ts 确认锁写语义。"))).toBeUndefined();
 
-    // 4. before_agent_start resets per-run budget
+    // 4. before_agent_start resets per-run budget and lastNudgedReplyText; immediate near-duplicate >=40 chars is suppressed BEFORE hitting the cap
     emit("before_agent_start", {});
-    const afterReset = emit("agent_before_settle", makeSettleEvent("OK, let me check the logs.")) as { continue?: boolean } | undefined;
-    expect(afterReset?.continue).toBe(true);
+    const longAnnounce1 = "我先检查 src/extensions/guard-gate-ext.ts 的实现逻辑，然后补充完整的单元测试用例并运行验证。";
+    const longAnnounceNearDup = "我先检查 src/extensions/guard-gate-ext.ts 的实现逻辑，然后补充完整的单元测试并运行验证。";
+    const firstNudge = emit("agent_before_settle", makeSettleEvent(longAnnounce1)) as { continue?: boolean } | undefined;
+    expect(firstNudge?.continue).toBe(true);
+    // Near-duplicate immediate retry MUST be suppressed even though continuesUsed (1) < MAX_ANNOUNCED_CONTINUES (2)
+    expect(emit("agent_before_settle", makeSettleEvent(longAnnounceNearDup))).toBeUndefined();
+    // A genuinely distinct announcement still nudges cleanly up to the cap
+    const distinctSecond = emit(
+      "agent_before_settle",
+      makeSettleEvent("让我先查看 src/core/subagent/persistence/store.ts 的检查点恢复路径和隔离逻辑。"),
+    ) as { continue?: boolean } | undefined;
+    expect(distinctSecond?.continue).toBe(true);
+
+    // Next fresh user run resets lastNudgedReplyText so the same announcement can nudge again
+    emit("before_agent_start", {});
+    const freshTurnNudge = emit("agent_before_settle", makeSettleEvent(longAnnounce1)) as { continue?: boolean } | undefined;
+    expect(freshTurnNudge?.continue).toBe(true);
   });
 });

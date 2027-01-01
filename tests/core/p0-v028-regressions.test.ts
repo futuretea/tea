@@ -10,7 +10,7 @@ import * as shakeScan from "../../src/core/guard/shake/scan.js";
 import { COLLAPSED_EXCHANGE_STUB_TOKENS, DEFAULT_AUTO_SHAKE_CONFIG } from "../../src/core/guard/shake/types.js";
 import { runParallelReadonlySubagents } from "../../src/core/subagent-parallel.js";
 import type { SubagentRequest, SubagentResult } from "../../src/core/subagent-policy.js";
-import { computeParallelCacheGroupKey } from "../../src/core/subagent/parallel-scheduler.js";
+import { ParallelRateLimitController, computeParallelCacheGroupKey } from "../../src/core/subagent/parallel-scheduler.js";
 import { MAX_SUBAGENT_HISTORY_ENTRIES, SubagentRunHistoryStore } from "../../src/core/subagent/run-history.js";
 import { ContextViewerPanelState } from "../../src/core/tui/context/panel-state.js";
 import { analyzeSessionUsage } from "../../src/core/tui/context/usage-analytics.js";
@@ -31,11 +31,26 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
 });
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+async function flushMicrotasks(turns = 6): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
 
 describe("P0 #1: subagent history & resume", () => {
   it("keeps all 13 and 50 batch runs resumable while capping UI recent list to 12 and never reusing runIds after clear()", () => {
@@ -171,8 +186,13 @@ describe("P0 #2: parallel cache warmup grouping", () => {
   it("does not block B/B tasks behind a slow A task on another model, while B2 waits for B1 first output", async () => {
     const modelA = { provider: "anthropic", id: "model-a", api: "anthropic-messages", baseUrl: "https://api.anthropic.com" };
     const modelB = { provider: "openai", id: "model-b", api: "openai-responses", baseUrl: "https://api.openai.com/v1" };
-    const startTimes: Record<string, number> = {};
-    const t0 = Date.now();
+    const started: string[] = [];
+    const aStarted = createDeferred();
+    const b1Started = createDeferred();
+    const b2Started = createDeferred();
+    const releaseA = createDeferred();
+    const releaseB1Output = createDeferred();
+    const releaseB1Finish = createDeferred();
 
     const makeOk = (req: SubagentRequest): SubagentResult => ({
       status: "completed",
@@ -185,9 +205,9 @@ describe("P0 #2: parallel cache warmup grouping", () => {
       mutated: false,
     });
 
-    const res = await runParallelReadonlySubagents({
+    const runPromise = runParallelReadonlySubagents({
       maxConcurrency: 3,
-      warmupTimeoutMs: 2_000,
+      warmupTimeoutMs: 60_000,
       staggerMs: 0,
       tasks: [
         { id: "A", request: { prompt: "A", cwd: "/tmp", agentDir: "/tmp", model: modelA } },
@@ -195,29 +215,41 @@ describe("P0 #2: parallel cache warmup grouping", () => {
         { id: "B2", request: { prompt: "B2", cwd: "/tmp", agentDir: "/tmp", model: modelB } },
       ],
       runner: async (req) => {
-        startTimes[req.prompt] = Date.now() - t0;
+        started.push(req.prompt);
         if (req.prompt === "A") {
-          await new Promise((r) => setTimeout(r, 250));
+          aStarted.resolve();
+          await releaseA.promise;
           req.onActivity?.({ kind: "text_delta", turn: 1, preview: "A out" });
           return makeOk(req);
         }
         if (req.prompt === "B1") {
-          await new Promise((r) => setTimeout(r, 60));
+          b1Started.resolve();
+          await releaseB1Output.promise;
           req.onActivity?.({ kind: "text_delta", turn: 1, preview: "B1 out" });
-          await new Promise((r) => setTimeout(r, 40));
+          await releaseB1Finish.promise;
           return makeOk(req);
         }
-        await new Promise((r) => setTimeout(r, 20));
+        b2Started.resolve();
         return makeOk(req);
       },
     });
 
+    // B1 starts immediately alongside A while A is still blocked; B2 waits for B1 first output
+    await Promise.all([aStarted.promise, b1Started.promise]);
+    await flushMicrotasks();
+    expect(started).toContain("A");
+    expect(started).toContain("B1");
+    expect(started).not.toContain("B2");
+
+    // Releasing B1 first output immediately unblocks B2 even while A and B1 are still running
+    releaseB1Output.resolve();
+    await b2Started.promise;
+    expect(started).toContain("B2");
+
+    releaseB1Finish.resolve();
+    releaseA.resolve();
+    const res = await runPromise;
     expect(res.completed).toBe(3);
-    // B1 MUST start immediately alongside A (not blocked by A's 250ms delay)
-    expect(startTimes.B1).toBeLessThan(100);
-    // B2 MUST wait for B1's first output (~60ms), NOT for A's 250ms delay
-    expect(startTimes.B2).toBeGreaterThanOrEqual(45);
-    expect(startTimes.B2).toBeLessThan(180);
   });
 
   it("groups by endpoint, stable prompt prefix, and toolset, and passes through immediately when cache sharing cannot be confirmed", () => {
@@ -287,7 +319,7 @@ describe("P0 #2: parallel cache warmup grouping", () => {
     ).toBeUndefined();
   });
 
-  it("handles leader pre-output failure handover, avoids head-of-line blocking under tight concurrency, and respects timeout/abort/429", async () => {
+  it("handles leader pre-output failure handover, avoids head-of-line blocking under tight concurrency, and respects passthrough/abort/429 deterministically", async () => {
     const modelB = { provider: "openai", id: "gpt-5", api: "openai-responses", baseUrl: "https://api.openai.com/v1" };
     const modelC = { provider: "anthropic", id: "claude-4", api: "anthropic-messages", baseUrl: "https://api.anthropic.com" };
     const makeOk = (req: SubagentRequest): SubagentResult => ({
@@ -301,12 +333,16 @@ describe("P0 #2: parallel cache warmup grouping", () => {
       mutated: false,
     });
 
-    // 1. Leader failover: B1 fails before any output -> B2 becomes leader -> B3 waits for B2's first output
-    const failoverStarts: Record<string, number> = {};
-    const tFail = Date.now();
-    const failoverRes = await runParallelReadonlySubagents({
+    // 1. Leader failover: B1 fails before output -> B2 becomes leader -> B3 waits for B2 first output
+    const failoverOrder: string[] = [];
+    const b1Entered = createDeferred();
+    const releaseB1Fail = createDeferred();
+    const b2Entered = createDeferred();
+    const releaseB2Output = createDeferred();
+    const b3Entered = createDeferred();
+    const failoverPromise = runParallelReadonlySubagents({
       maxConcurrency: 3,
-      warmupTimeoutMs: 2_000,
+      warmupTimeoutMs: 60_000,
       staggerMs: 0,
       tasks: [
         { id: "B1", request: { prompt: "B1", cwd: "/tmp", agentDir: "/tmp", model: modelB } },
@@ -314,32 +350,45 @@ describe("P0 #2: parallel cache warmup grouping", () => {
         { id: "B3", request: { prompt: "B3", cwd: "/tmp", agentDir: "/tmp", model: modelB } },
       ],
       runner: async (req) => {
-        failoverStarts[req.prompt] = Date.now() - tFail;
+        failoverOrder.push(req.prompt);
         if (req.prompt === "B1") {
-          await new Promise((r) => setTimeout(r, 30));
+          b1Entered.resolve();
+          await releaseB1Fail.promise;
           return { ...makeOk(req), status: "error", error: "network disconnect" };
         }
         if (req.prompt === "B2") {
-          await new Promise((r) => setTimeout(r, 70));
+          b2Entered.resolve();
+          await releaseB2Output.promise;
           req.onActivity?.({ kind: "text_delta", turn: 1, preview: "B2 warmed" });
-          await new Promise((r) => setTimeout(r, 20));
           return makeOk(req);
         }
+        b3Entered.resolve();
         return makeOk(req);
       },
     });
+    await b1Entered.promise;
+    await flushMicrotasks();
+    expect(failoverOrder).toEqual(["B1"]);
+    releaseB1Fail.resolve();
+    await b2Entered.promise;
+    await flushMicrotasks();
+    expect(failoverOrder).toEqual(["B1", "B2"]);
+    releaseB2Output.resolve();
+    await b3Entered.promise;
+    const failoverRes = await failoverPromise;
     expect(failoverRes.completed).toBe(2);
     expect(failoverRes.failed).toBe(1);
-    expect(failoverStarts.B2).toBeGreaterThanOrEqual(20);
-    // B3 must wait for B2's output (~30 + 70 = 100ms), proving automatic leader failover
-    expect(failoverStarts.B3! - failoverStarts.B2!).toBeGreaterThanOrEqual(50);
+    expect(failoverOrder).toEqual(["B1", "B2", "B3"]);
 
     // 2. Tight maxConcurrency: 2 with [B1(slow), B2(same group), C(other group)] -> C runs immediately alongside B1
-    const holStarts: Record<string, number> = {};
-    const tHol = Date.now();
-    const holRes = await runParallelReadonlySubagents({
+    const holOrder: string[] = [];
+    const holB1Entered = createDeferred();
+    const holCEntered = createDeferred();
+    const holB2Entered = createDeferred();
+    const releaseHolB1 = createDeferred();
+    const holPromise = runParallelReadonlySubagents({
       maxConcurrency: 2,
-      warmupTimeoutMs: 2_000,
+      warmupTimeoutMs: 60_000,
       staggerMs: 0,
       tasks: [
         { id: "B1", request: { prompt: "B1", cwd: "/tmp", agentDir: "/tmp", model: modelB } },
@@ -347,27 +396,36 @@ describe("P0 #2: parallel cache warmup grouping", () => {
         { id: "C", request: { prompt: "C", cwd: "/tmp", agentDir: "/tmp", model: modelC } },
       ],
       runner: async (req) => {
-        holStarts[req.prompt] = Date.now() - tHol;
+        holOrder.push(req.prompt);
         if (req.prompt === "B1") {
-          await new Promise((r) => setTimeout(r, 120));
+          holB1Entered.resolve();
+          await releaseHolB1.promise;
           req.onActivity?.({ kind: "text_delta", turn: 1, preview: "B1 out" });
           return makeOk(req);
         }
-        await new Promise((r) => setTimeout(r, 10));
+        if (req.prompt === "C") {
+          holCEntered.resolve();
+          return makeOk(req);
+        }
+        holB2Entered.resolve();
         return makeOk(req);
       },
     });
+    await Promise.all([holB1Entered.promise, holCEntered.promise]);
+    await flushMicrotasks();
+    expect(holOrder).toEqual(["B1", "C"]);
+    releaseHolB1.resolve();
+    await holB2Entered.promise;
+    const holRes = await holPromise;
     expect(holRes.completed).toBe(3);
-    expect(holStarts.C).toBeLessThan(60);
-    expect(holStarts.B2).toBeGreaterThanOrEqual(100);
 
     // 3. 429 rate-limit on leader requeues cleanly without deadlocking group siblings
     let b1Attempts = 0;
     const rateRes = await runParallelReadonlySubagents({
       maxConcurrency: 2,
-      warmupTimeoutMs: 1_500,
+      warmupTimeoutMs: 60_000,
       staggerMs: 0,
-      retryBaseDelayMs: 20,
+      retryBaseDelayMs: 0,
       tasks: [
         { id: "B1", request: { prompt: "B1", cwd: "/tmp", agentDir: "/tmp", model: modelB } },
         { id: "B2", request: { prompt: "B2", cwd: "/tmp", agentDir: "/tmp", model: modelB } },
@@ -382,11 +440,81 @@ describe("P0 #2: parallel cache warmup grouping", () => {
       },
     });
     expect(rateRes.completed).toBe(2);
+    expect(b1Attempts).toBe(1);
 
-    // 4. Warmup timeout releases waiting sibling when leader stalls past warmupTimeoutMs
-    const timeoutStarts: Record<string, number> = {};
-    const tTimeout = Date.now();
-    const timeoutRes = await runParallelReadonlySubagents({
+    // 4. Unconfirmable cache sharing passes through immediately in parallel without gating
+    const u1Entered = createDeferred();
+    const u2Entered = createDeferred();
+    const releaseU1 = createDeferred();
+    const passthroughPromise = runParallelReadonlySubagents({
+      maxConcurrency: 2,
+      warmupTimeoutMs: 60_000,
+      staggerMs: 0,
+      tasks: [
+        { id: "U1", request: { prompt: "U1", cwd: "/tmp", agentDir: "/tmp" } },
+        { id: "U2", request: { prompt: "U2", cwd: "/tmp", agentDir: "/tmp" } },
+      ],
+      runner: async (req) => {
+        if (req.prompt === "U1") {
+          u1Entered.resolve();
+          await releaseU1.promise;
+          return makeOk(req);
+        }
+        u2Entered.resolve();
+        return makeOk(req);
+      },
+    });
+    await Promise.all([u1Entered.promise, u2Entered.promise]);
+    releaseU1.resolve();
+    const passthroughRes = await passthroughPromise;
+    expect(passthroughRes.completed).toBe(2);
+
+    // 5. AbortSignal cancels waiting siblings cleanly without timers
+    const ac = new AbortController();
+    const abortB1Entered = createDeferred();
+    const abortPromise = runParallelReadonlySubagents({
+      maxConcurrency: 2,
+      warmupTimeoutMs: 60_000,
+      staggerMs: 0,
+      signal: ac.signal,
+      tasks: [
+        { id: "B1", request: { prompt: "B1", cwd: "/tmp", agentDir: "/tmp", model: modelB } },
+        { id: "B2", request: { prompt: "B2", cwd: "/tmp", agentDir: "/tmp", model: modelB } },
+      ],
+      runner: async (req) => {
+        abortB1Entered.resolve();
+        await new Promise<void>((resolve) => {
+          if (req.signal?.aborted) resolve();
+          else req.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { ...makeOk(req), status: "aborted" };
+      },
+    });
+    await abortB1Entered.promise;
+    ac.abort();
+    const abortRes = await abortPromise;
+    expect(abortRes.completed).toBe(0);
+    expect(abortRes.results.every((r) => r.result.status === "aborted")).toBe(true);
+  });
+
+  it("enforces warmupTimeoutMs and bounds stagger strictly to the initial release wave under fake timers", async () => {
+    vi.useFakeTimers();
+    const modelB = { provider: "openai", id: "gpt-5", api: "openai-responses", baseUrl: "https://api.openai.com/v1" };
+    const makeOk = (req: SubagentRequest): SubagentResult => ({
+      status: "completed",
+      summary: `ok:${req.prompt}`,
+      turnsUsed: 1,
+      durationMs: 10,
+      toolsAllowed: ["read"],
+      capability: "readonly",
+      loadedSkills: [],
+      mutated: false,
+    });
+
+    // 1. Warmup timeout releases waiting sibling at exact warmupTimeoutMs (60ms)
+    const timeoutStarted: string[] = [];
+    const releaseB1 = createDeferred();
+    const timeoutPromise = runParallelReadonlySubagents({
       maxConcurrency: 2,
       warmupTimeoutMs: 60,
       staggerMs: 0,
@@ -395,40 +523,23 @@ describe("P0 #2: parallel cache warmup grouping", () => {
         { id: "B2", request: { prompt: "B2", cwd: "/tmp", agentDir: "/tmp", model: modelB } },
       ],
       runner: async (req) => {
-        timeoutStarts[req.prompt] = Date.now() - tTimeout;
-        if (req.prompt === "B1") {
-          await new Promise((r) => setTimeout(r, 180));
-        }
+        timeoutStarted.push(req.prompt);
+        if (req.prompt === "B1") await releaseB1.promise;
         return makeOk(req);
       },
     });
+    await flushMicrotasks();
+    expect(timeoutStarted).toEqual(["B1"]);
+    await vi.advanceTimersByTimeAsync(59);
+    expect(timeoutStarted).toEqual(["B1"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(timeoutStarted).toEqual(["B1", "B2"]);
+    releaseB1.resolve();
+    const timeoutRes = await timeoutPromise;
     expect(timeoutRes.completed).toBe(2);
-    expect(timeoutStarts.B2).toBeGreaterThanOrEqual(45);
-    expect(timeoutStarts.B2).toBeLessThan(150);
 
-    // 5. Unconfirmable cache sharing passes through immediately in parallel without gating
-    const passthroughStarts: Record<string, number> = {};
-    const tPass = Date.now();
-    const passthroughRes = await runParallelReadonlySubagents({
-      maxConcurrency: 2,
-      warmupTimeoutMs: 1_000,
-      staggerMs: 0,
-      tasks: [
-        { id: "U1", request: { prompt: "U1", cwd: "/tmp", agentDir: "/tmp" } },
-        { id: "U2", request: { prompt: "U2", cwd: "/tmp", agentDir: "/tmp" } },
-      ],
-      runner: async (req) => {
-        passthroughStarts[req.prompt] = Date.now() - tPass;
-        if (req.prompt === "U1") await new Promise((r) => setTimeout(r, 120));
-        return makeOk(req);
-      },
-    });
-    expect(passthroughRes.completed).toBe(2);
-    expect(passthroughStarts.U2).toBeLessThan(60);
-
-    // 6. Multi-wave batch with non-zero staggerMs bounds stagger strictly to the initial release wave
-    const tWave = Date.now();
-    const waveRes = await runParallelReadonlySubagents({
+    // 2. Multi-wave batch with staggerMs=60 bounds stagger strictly to initial release wave (maxConcurrency - 1 = 2 followers -> <=60ms total stagger!)
+    const wavePromise = runParallelReadonlySubagents({
       maxConcurrency: 3,
       warmupTimeoutMs: 1_000,
       staggerMs: 60,
@@ -438,33 +549,108 @@ describe("P0 #2: parallel cache warmup grouping", () => {
       })),
       runner: async (req) => {
         req.onActivity?.({ kind: "text_delta", turn: 1, preview: "warm" });
-        await new Promise((r) => setTimeout(r, 10));
         return makeOk(req);
       },
     });
+    // Initial wave has 2 followers: slot 1 runs immediately (0ms), slot 2 waits 1 * 60ms = 60ms; waves 2..4 add 0ms stagger
+    await vi.advanceTimersByTimeAsync(60);
+    const waveRes = await wavePromise;
     expect(waveRes.completed).toBe(10);
-    // Unbounded per-task stagger would have slept up to 9 * 60 = 540ms+ per wave; bounded initial wave finishes fast.
-    expect(Date.now() - tWave).toBeLessThan(350);
+  });
 
-    // 7. AbortSignal cancels waiting siblings cleanly
-    const ac = new AbortController();
-    setTimeout(() => ac.abort(), 40);
-    const abortRes = await runParallelReadonlySubagents({
+  it("verifies ParallelRateLimitController AIMD throttling, additive recovery, cooldown abort cleanup, and maxRateLimitRetries exhaustion", async () => {
+    vi.useFakeTimers();
+    let nowMs = 10_000;
+    const ctrl = new ParallelRateLimitController({
+      maxConcurrency: 4,
+      retryBaseDelayMs: 100,
+      retryMaxDelayMs: 1_000,
+      now: () => nowMs,
+    });
+
+    // Acquire 4 slots, then record consecutive 429s -> AIMD drops concurrency down to 1 with Retry-After and exponential backoff
+    expect(await ctrl.acquire()).toBe(true);
+    expect(await ctrl.acquire()).toBe(true);
+    expect(await ctrl.acquire()).toBe(true);
+    expect(await ctrl.acquire()).toBe(true);
+    expect(ctrl.currentConcurrencyLimit).toBe(4);
+
+    // First 429 with Retry-After: 1s (1000ms) -> drops concurrency from 4 -> 3
+    expect(ctrl.recordRateLimit("HTTP 429 Retry-After: 1")).toBe(1_000);
+    ctrl.release();
+    expect(ctrl.currentConcurrencyLimit).toBe(3);
+
+    // Release remaining active workers and record further 429s down to floor 1
+    ctrl.release();
+    ctrl.release();
+    expect(ctrl.recordRateLimit("HTTP 429 rate limit")).toBe(200);
+    ctrl.release();
+    expect(ctrl.currentConcurrencyLimit).toBe(1);
+
+    // AbortSignal during active cooldown returns false cleanly without leaking timers/waiters
+    const cooldownAc = new AbortController();
+    const abortedDuringCooldown = ctrl.acquire(cooldownAc.signal);
+    cooldownAc.abort();
+    expect(await abortedDuringCooldown).toBe(false);
+
+    // Advance past cooldown (1_000ms) -> acquire 1 slot, second acquire blocks at limit=1; aborting a queued waiter cleans up cleanly
+    nowMs += 1_000;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await ctrl.acquire()).toBe(true);
+    const waiterAc = new AbortController();
+    const abortedWaiter = ctrl.acquire(waiterAc.signal);
+    let waiter2Resolved = false;
+    const liveWaiter = ctrl.acquire().then((ok) => {
+      waiter2Resolved = ok;
+      return ok;
+    });
+    waiterAc.abort();
+    expect(await abortedWaiter).toBe(false);
+    await flushMicrotasks();
+    expect(waiter2Resolved).toBe(false);
+
+    // 3 clean completions recover effectiveConcurrency from 1 -> 2 and immediately wake liveWaiter!
+    ctrl.recordCleanCompletion();
+    expect(ctrl.currentConcurrencyLimit).toBe(1);
+    ctrl.recordCleanCompletion();
+    expect(ctrl.currentConcurrencyLimit).toBe(1);
+    ctrl.recordCleanCompletion();
+    expect(ctrl.currentConcurrencyLimit).toBe(2);
+    expect(await liveWaiter).toBe(true);
+    ctrl.release();
+    ctrl.release();
+
+    // runParallelReadonlySubagents: exhausting maxRateLimitRetries fails terminally while preserving accumulated usage & mutated flag
+    let attempts = 0;
+    const exhausted = await runParallelReadonlySubagents({
       maxConcurrency: 2,
-      warmupTimeoutMs: 2_000,
+      maxRateLimitRetries: 2,
+      retryBaseDelayMs: 0,
       staggerMs: 0,
-      signal: ac.signal,
-      tasks: [
-        { id: "B1", request: { prompt: "B1", cwd: "/tmp", agentDir: "/tmp", model: modelB } },
-        { id: "B2", request: { prompt: "B2", cwd: "/tmp", agentDir: "/tmp", model: modelB } },
-      ],
-      runner: async (req) => {
-        await new Promise((r) => setTimeout(r, 80));
-        return { ...makeOk(req), status: "aborted" };
+      tasks: [{ id: "R1", request: { prompt: "R1", cwd: "/tmp", agentDir: "/tmp" } }],
+      runner: async () => {
+        attempts += 1;
+        return {
+          status: "error",
+          summary: "",
+          error: "HTTP 429 rate_limit_error",
+          turnsUsed: 1,
+          durationMs: 5,
+          toolsAllowed: ["read"],
+          capability: "readonly",
+          loadedSkills: [],
+          mutated: attempts === 1,
+          usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cost: 0.01 },
+        };
       },
     });
-    expect(abortRes.completed).toBe(0);
-    expect(abortRes.results.every((r) => r.result.status === "aborted")).toBe(true);
+    expect(attempts).toBe(3); // 1 initial + 2 retries
+    expect(exhausted.completed).toBe(0);
+    expect(exhausted.failed).toBe(1);
+    expect(exhausted.results[0]?.result.status).toBe("error");
+    expect(exhausted.results[0]?.result.error).toContain("429");
+    expect(exhausted.results[0]?.result.mutated).toBe(true);
+    expect(exhausted.results[0]?.result.usage).toEqual({ input: 300, output: 60, cacheRead: 0, cacheWrite: 0, cost: 0.03 });
   });
 });
 

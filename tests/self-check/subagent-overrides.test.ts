@@ -991,37 +991,44 @@ describe("session & persistent /agents model and /agents effort commands", () =>
 
     const agentsCmd = commands.get("agents")!;
     let capturedAbortSignal: AbortSignal | undefined;
-    let resolveRun!: (res: subagentPolicy.SubagentResult) => void;
+    let resolveRun: ((res: subagentPolicy.SubagentResult) => void) | undefined;
+    let signalRunEntered: (() => void) | undefined;
+    let runEntered = new Promise<void>((r) => { signalRunEntered = r; });
+    const armNextRun = () => {
+      capturedAbortSignal = undefined;
+      resolveRun = undefined;
+      runEntered = new Promise<void>((r) => { signalRunEntered = r; });
+    };
     const spy = vi.spyOn(subagentPolicy, "runSubagent").mockImplementation(async (req) => {
       capturedAbortSignal = req.signal;
+      const makeAborted = (): subagentPolicy.SubagentResult => ({
+        status: "aborted",
+        summary: "",
+        turnsUsed: 1,
+        durationMs: 10,
+        toolsAllowed: ["read", "write"],
+        capability: req.capability ?? "write",
+        agent: req.agentName,
+        loadedSkills: [],
+        mutated: false,
+      });
+      if (req.signal?.aborted) {
+        signalRunEntered?.();
+        return makeAborted();
+      }
       return await new Promise<subagentPolicy.SubagentResult>((resolve) => {
         resolveRun = resolve;
-        req.signal?.addEventListener(
-          "abort",
-          () => {
-            resolve({
-              status: "aborted",
-              summary: "",
-              turnsUsed: 1,
-              durationMs: 10,
-              toolsAllowed: ["read", "write"],
-              capability: req.capability ?? "write",
-              agent: req.agentName,
-              loadedSkills: [],
-              mutated: false,
-            });
-          },
-          { once: true },
-        );
+        signalRunEntered?.();
+        req.signal?.addEventListener("abort", () => resolve(makeAborted()), { once: true });
       });
     });
 
     // 1) Idle manual /agents run is stoppable via /agents dashboard (x) and /agents stop completions
     const ctx1 = makeCtx();
+    armNextRun();
     const firstRunPromise = agentsCmd.handler("@writer slow task", ctx1);
-    await vi.waitFor(() => {
-      expect(foregroundTracker.listRunning()).toHaveLength(1);
-    });
+    await runEntered;
+    expect(foregroundTracker.listRunning()).toHaveLength(1);
     const runningItem = foregroundTracker.listRunning()[0]!;
     expect(runningItem.stoppable).toBe(true);
     expect(mountedWidgets.get("tea-subagents")).toBe(true);
@@ -1037,14 +1044,25 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     expect(workspaceMutatedCount).toBe(0);
 
     // 2) Second idle manual /agents run stopped via `/agents stop <fg-id>`
+    armNextRun();
     const secondRunPromise = agentsCmd.handler("@writer stop by command", ctx1);
-    await vi.waitFor(() => {
-      expect(foregroundTracker.listRunning()).toHaveLength(1);
-    });
+    await runEntered;
+    expect(foregroundTracker.listRunning()).toHaveLength(1);
     const fg2 = foregroundTracker.listRunning()[0]!;
     await agentsCmd.handler(`stop ${fg2.id}`, ctx1);
     await secondRunPromise;
     expect(capturedAbortSignal?.aborted).toBe(true);
+
+    // 2b) Pre-entry abort (stopping immediately upon tracker registration before runSubagent settles) must never deadlock
+    armNextRun();
+    const preAbortRun = agentsCmd.handler("@writer pre-entry abort", ctx1);
+    await vi.waitFor(() => {
+      expect(foregroundTracker.listRunning()).toHaveLength(1);
+    });
+    const fgPre = foregroundTracker.listRunning()[0]!;
+    await agentsCmd.handler(`stop ${fgPre.id}`, ctx1);
+    await preAbortRun;
+    expect(foregroundTracker.listRunning()).toHaveLength(0);
 
     // 3) Mutating manual /agents run in current sessionEpoch propagates to onWorkspaceMutated
     spy.mockImplementationOnce(async (req) => ({
@@ -1065,7 +1083,7 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     // 4) Mutating `/agents resume` run in current sessionEpoch also propagates to onWorkspaceMutated
     const resumeCompletions = agentsCmd.getArgumentCompletions?.("resume ") ?? [];
     const writerResumeToken = resumeCompletions.find((c) => c.value.startsWith("resume writer-"))?.value.slice("resume ".length);
-    expect(writerResumeToken).toMatch(/^writer-3-[0-9a-f]{6}$/);
+    expect(writerResumeToken).toMatch(/^writer-4-[0-9a-f]{6}$/);
     spy.mockImplementationOnce(async (req) => ({
       status: "completed",
       summary: "Resumed edit.",
@@ -1081,14 +1099,15 @@ describe("session & persistent /agents model and /agents effort commands", () =>
     expect(workspaceMutatedCount).toBe(2);
 
     // 5) Stale manual /agents run completing after session_start does NOT mark new session mutated
+    armNextRun();
     const stalePromise = agentsCmd.handler("@writer stale mutation", ctx1);
-    await vi.waitFor(() => {
-      expect(foregroundTracker.listRunning()).toHaveLength(1);
-    });
+    await runEntered;
+    expect(foregroundTracker.listRunning()).toHaveLength(1);
+    const resolveStale = resolveRun!;
     for (const h of handlers.get("session_start") ?? []) {
       await h({}, ctx1);
     }
-    resolveRun({
+    resolveStale({
       status: "completed",
       summary: "Late edit.",
       turnsUsed: 1,
