@@ -2,6 +2,12 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.30.2] - 2027-01-01
+
+- Harden parallel subagent 429 rate-limit cooldowns and queue wakeups: record quota-scoped 429 cooldowns unconditionally even when a task exhausts retries so subsequent same-scope tasks respect `Retry-After` without affecting independent providers, and share per-scan clock snapshots plus one-shot cooldown-expiry tracking between `ParallelTaskQueue.next` and `ParallelRateLimitController` to eliminate lost wakeups across cooldown boundaries while preventing busy-spinning.
+- Complete team-switch exception compensation and `/plan` vanished-default handling: snapshot prior model, thinking level, team selection, plan state, and advisor override before switching so failures in `setThinkingLevel`, `appendEntry`, or UI sync roll back cleanly (or calibrate UI to actual state on incomplete rollback) without emitting false `tea:team-changed` events; sync `deferredLeaderSwitch` bidirectionally across multi-switches during `/plan` Worker execution and explicitly report restore failures on `/plan exit` when a deferred default/leader target disappears mid-flight while still exiting cleanly and preserving originally-targetless and non-switch restoration semantics.
+- Expand expired temporary spill-path detection and unify pre-crop preview validation: replace the spill-path regex with a bounded linear-time scanner supporting adjacent CJK punctuation, trailing English periods, spaces in directory names, and CJK directory segments while skipping URLs and avoiding prose swallowing; apply unified expiry rewriting before redacting and clipping previews across `/agents history` CLI lists, slash completions, `/agents` TUI Runs/Detail views, and duplicate-dispatch messages.
+
 ## [0.30.1] - 2027-01-01
 
 - Fix atomic session team switching and `/plan` exit model restoration: validate target team leader models and complete main-session model switches before committing `tea-team-selection`, badges, advisor overrides, or `tea:team-changed` events so unauthenticated or failing switches leave prior state untouched and report explicit errors (including pinning failed `TEA_TEAM` startups cleanly); unify normal and deferred team leader target resolution, track `deferredLeaderSwitch` on `PlanBranchState`, restore the active team's leader or `settings.json` default model when teams changed during `/plan` Worker execution while preserving prior-model restoration when unchanged, and surface restoration auth/switch errors without trapping `/plan exit`.
