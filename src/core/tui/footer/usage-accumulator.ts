@@ -60,6 +60,7 @@ export interface FooterUsageTotals {
   /** Internal incremental baseline for avoidable miss detection across appends. */
   _prevMainPromptTokens?: number;
   _prevMainModelKey?: string;
+  _turnStartMainRequestCount?: number;
   _cacheReportingModels?: Set<string>;
   _knownInputRateByModel?: Map<string, number>;
   _knownCacheReadRateByModel?: Map<string, number>;
@@ -238,6 +239,10 @@ function applyUsageEntry(totals: FooterUsageTotals, entry: Record<string, unknow
 
 function applyCustomEntry(totals: FooterUsageTotals, entry: Record<string, unknown>): void {
   if (entry.customType !== "tea-turn-timing") return;
+  const startCount = totals._turnStartMainRequestCount ?? 0;
+  const endCount = totals.mainRequestCount ?? 0;
+  totals._turnStartMainRequestCount = endCount;
+  if (startCount >= endCount) return;
   const drift = (entry.data as { prefixDrift?: unknown } | undefined)?.prefixDrift;
   if (drift === "system" || drift === "tools" || drift === "system+tools") {
     totals.latestPrefixDrift = drift;

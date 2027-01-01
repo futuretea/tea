@@ -20,6 +20,7 @@ import {
 } from "../../src/core/tui-footer.js";
 import { findMouseHit } from "../../src/core/tui/action-hint.js";
 import { analyzeSessionUsage } from "../../src/core/tui/context/usage-analytics.js";
+import { readCachedUsageTotals } from "../../src/core/tui/footer-usage.js";
 import { FooterEffectsTracker, STATIC_FOOTER_EFFECT_FRAME } from "../../src/core/tui/footer/effects.js";
 import { registerTuiFooterExtension } from "../../src/extensions/tui-footer-ext.js";
 
@@ -333,11 +334,48 @@ describe("session usage & cache health analytics", () => {
     expect(analytics.recentSteps[1]?.missReason).toBe("prefix changed (tools)");
     expect(analytics.recentSteps[2]?.prefixDrift).toBeUndefined();
     expect(analytics.cacheWaste.latestMissReason).toBe("prefix changed (tools)");
+    // Parity on latestPrefixDrift (zero-step aborted tea-turn-timing must NOT overwrite prior turn drift)
+    expect(analytics.latestPrefixDrift).toBe("tools");
+    expect(footerTotals.latestPrefixDrift).toBe("tools");
+    expect(footerTotals.latestPrefixDrift).toBe(analytics.latestPrefixDrift);
     // Parity on cumulativeCacheHitRate excluding stopReason=error
     expect(analytics.cumulativeCacheHitRate).toBeCloseTo(footerTotals.mainCacheHitRate!, 5);
     expect(analytics.mainCacheTotals.promptTokens).toBe(footerTotals.mainPromptTokens);
     expect(footerTotals.latestCacheHitRate).toBeCloseTo((22_000 / 23_000) * 100, 1);
     expect(analytics.sources.some((s) => s.category === "sidecar" && s.label === "Prompt polish")).toBe(true);
+
+    // Incremental readCachedUsageTotals parity across appended zero-step & subsequent valid-step turn timings
+    const liveEntries: unknown[] = entries.slice(0, 5); // up to Turn 2 timing (prefixDrift: "tools")
+    const sm = {
+      getSessionId: () => "sess-drift-inc",
+      getEntries: () => liveEntries,
+      getEntryCount: () => liveEntries.length,
+      getLeafId: () => `leaf-${liveEntries.length}`,
+    };
+    const snap1 = readCachedUsageTotals(sm, null);
+    expect(snap1.totals.latestPrefixDrift).toBe("tools");
+
+    // Append zero-step aborted timing + errored assistant + zero-step timing -> must stay "tools"
+    liveEntries.push(entries[5]!, entries[6]!, {
+      type: "custom",
+      customType: "tea-turn-timing",
+      data: { durationMs: 50, steps: 0, toolCalls: 0, outcome: "error", prefixDrift: "system+tools" },
+    });
+    const snap2 = readCachedUsageTotals(sm, snap1);
+    expect(snap2.totals.latestPrefixDrift).toBe("tools");
+    expect(snap2.totals.latestPrefixDrift).toBe(analyzeSessionUsage(liveEntries).latestPrefixDrift);
+
+    // Subsequent valid assistant step + timing updates latestPrefixDrift cleanly to "system"
+    liveEntries.push(
+      {
+        type: "message",
+        message: { role: "assistant", provider: "anthropic", model: "claude", timestamp: t0 + 25_000, usage: { input: 1_000, cacheRead: 22_000, cacheWrite: 0, output: 200 } },
+      },
+      { type: "custom", customType: "tea-turn-timing", data: { durationMs: 1200, steps: 1, toolCalls: 0, outcome: "completed", prefixDrift: "system" } },
+    );
+    const snap3 = readCachedUsageTotals(sm, snap2);
+    expect(snap3.totals.latestPrefixDrift).toBe("system");
+    expect(snap3.totals.latestPrefixDrift).toBe(analyzeSessionUsage(liveEntries).latestPrefixDrift);
   });
 });
 
