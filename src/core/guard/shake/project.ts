@@ -270,7 +270,6 @@ function stripThinkingAndResponsesPairing(
 function applyToolExchangeCollapseToAssistant(
   msg: Record<string, unknown>,
   collapsedIds: ReadonlySet<string>,
-  renamedToolCallIds: Map<string, string>,
 ): { msg: Record<string, unknown>; changed: boolean } {
   if (msg.role !== "assistant" || !Array.isArray(msg.content)) return { msg, changed: false };
   let changed = false;
@@ -287,7 +286,7 @@ function applyToolExchangeCollapseToAssistant(
     nextContent.push(part);
   }
   if (!changed) return { msg, changed: false };
-  return { msg: { ...msg, content: stripThinkingAndResponsesPairing(nextContent, renamedToolCallIds) }, changed: true };
+  return { msg: { ...msg, content: nextContent }, changed: true };
 }
 
 function spliceTextSlot(
@@ -312,8 +311,6 @@ function applyTextSplicesToArrayContent(
   msg: Record<string, unknown>,
   content: readonly unknown[],
   bySlot: ReadonlyMap<number, readonly Extract<ShakeDeltaOp, { kind: "block" | "prose" }>[]>,
-  role: string,
-  renamedToolCallIds: Map<string, string>,
 ): { content: unknown[]; changed: boolean } {
   const cloned = content.slice();
   let changed = false;
@@ -326,17 +323,12 @@ function applyTextSplicesToArrayContent(
       changed = true;
     }
   }
-  if (!changed) return { content: cloned, changed: false };
-  return {
-    content: role === "assistant" ? stripThinkingAndResponsesPairing(cloned, renamedToolCallIds) : cloned,
-    changed: true,
-  };
+  return { content: cloned, changed };
 }
 
 function applyTextSplicesToMessage(
   msg: Record<string, unknown>,
   ops: readonly Extract<ShakeDeltaOp, { kind: "block" | "prose" }>[],
-  renamedToolCallIds: Map<string, string>,
 ): { msg: Record<string, unknown>; changed: boolean } {
   const bySlot = new Map<number, Array<Extract<ShakeDeltaOp, { kind: "block" | "prose" }>>>();
   for (const op of ops) {
@@ -351,8 +343,7 @@ function applyTextSplicesToMessage(
     return spliced.changed ? { msg: { ...msg, content: spliced.text }, changed: true } : { msg, changed: false };
   }
   if (!Array.isArray(msg.content)) return { msg, changed: false };
-  const role = typeof msg.role === "string" ? msg.role : "";
-  const arr = applyTextSplicesToArrayContent(msg, msg.content, bySlot, role, renamedToolCallIds);
+  const arr = applyTextSplicesToArrayContent(msg, msg.content, bySlot);
   return arr.changed ? { msg: { ...msg, content: arr.content }, changed: true } : { msg, changed: false };
 }
 
@@ -412,7 +403,7 @@ function applyDeltaToToolResultMessage(
   const callId = typeof cur.toolCallId === "string" ? cur.toolCallId.trim() : "";
   const exOp = callId ? idx.exByCallId.get(callId) : undefined;
   if (exOp) {
-    cur = { ...cur, content: typeof cur.content === "string" ? exOp.note : [{ type: "text", text: exOp.note }] };
+    cur = { ...cur, content: replaceTextPartsPreservingMedia(cur.content, exOp.note) };
     changed = true;
   } else {
     const trOp = callId ? idx.trByCallId.get(callId) : undefined;
@@ -468,18 +459,22 @@ function applyDeltaToRegularMessage(
   const role = typeof cur.role === "string" ? cur.role : "";
 
   if (role === "assistant" && idx.collapsedIds.size > 0) {
-    const col = applyToolExchangeCollapseToAssistant(cur, idx.collapsedIds, renamedToolCallIds);
+    const col = applyToolExchangeCollapseToAssistant(cur, idx.collapsedIds);
     if (col.changed) { cur = col.msg; changed = true; }
   }
   const roleSplices = idx.spliceByRole.get(role);
   if (roleSplices && roleSplices.length > 0) {
-    const spliced = applyTextSplicesToMessage(cur, roleSplices, renamedToolCallIds);
+    const spliced = applyTextSplicesToMessage(cur, roleSplices);
     if (spliced.changed) { cur = spliced.msg; changed = true; }
   }
-  const th = stripMatchedThinking(raw, cur, idx.thinkingFps, renamedToolCallIds);
-  if (th.changed) { cur = th.msg; changed = true; }
   const im = stripMatchedImages(raw, cur, role, idx.imageByRoleFp);
   if (im.changed) { cur = im.msg; changed = true; }
+  if (changed && role === "assistant" && Array.isArray(cur.content)) {
+    cur = { ...cur, content: stripThinkingAndResponsesPairing(cur.content, renamedToolCallIds) };
+  } else {
+    const th = stripMatchedThinking(raw, cur, idx.thinkingFps, renamedToolCallIds);
+    if (th.changed) { cur = th.msg; changed = true; }
+  }
   return { msg: cur, changed };
 }
 

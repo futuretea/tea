@@ -503,4 +503,108 @@ describe("cache-aware break-even economics, redacted 0600 archive & /btw prefix 
     expect(latestUser.content.some((p) => p.type === "image")).toBe(true);
     expect(latestUser.content[0]!.text).toContain("export const value = 12345;");
   });
+
+  it("applies block/prose splices alongside same-delta toolExchange on thinking-bearing assistant messages without index shift", () => {
+    const bigCodeBlock = `Intro\n\`\`\`ts\n${"export const blockItem = 42;\n".repeat(90)}\`\`\``;
+    const bigProse = Array.from({ length: 12 }, (_, i) => `Detailed paragraph ${i}: ${"analysis ".repeat(24)}`).join("\n\n");
+    const bigWriteContent = repeatLines("written payload line", 120);
+
+    const messages = [
+      { role: "user", content: "Old task", timestamp: 100 },
+      {
+        role: "assistant",
+        timestamp: 101,
+        content: [
+          { type: "thinking", thinking: "Reasoning step ".repeat(40) },
+          { type: "text", text: bigCodeBlock, textSignature: "msg_sig_1" },
+          { type: "text", text: bigProse, textSignature: "msg_sig_2" },
+          { type: "toolCall", id: "call_combo_1|fc_77", name: "write", arguments: { path: "src/out.ts", content: bigWriteContent } },
+        ],
+      },
+      makeToolResult("call_combo_1|fc_77", "write", "Wrote 120 lines to src/out.ts"),
+      { role: "user", content: "Follow-up", timestamp: 200 },
+      { role: "assistant", timestamp: 201, content: [{ type: "text", text: "Done" }] },
+      { role: "user", content: "Latest", timestamp: 300 },
+      { role: "assistant", timestamp: 301, content: [{ type: "text", text: "Ready" }] },
+    ];
+
+    const plan = planProgressiveShake(
+      messages,
+      { ...MANUAL_SHAKE_CONFIG, protectTokens: 0, minSavings: 0, targetTokens: 200 },
+      { mode: "auto" },
+    );
+    expect(plan.items.some((i) => i.region.kind === "toolExchange" && i.region.toolCallId === "call_combo_1|fc_77")).toBe(true);
+    expect(plan.items.some((i) => i.region.kind === "block" && i.region.msgIndex === 1)).toBe(true);
+    expect(plan.items.some((i) => i.region.kind === "prose" && i.region.msgIndex === 1)).toBe(true);
+
+    const delta = buildShakeDeltaFromPlan(plan, "manual")!;
+    const projected = applyShakeDeltasToMessages(messages, [delta]).messages;
+    const projectedAssistant = projected[1] as { content: Array<Record<string, unknown>> };
+    const textParts = projectedAssistant.content.filter((p) => p.type === "text");
+    expect(projectedAssistant.content.some((p) => p.type === "thinking")).toBe(false);
+    expect(textParts).toHaveLength(2);
+    expect(String(textParts[0]!.text)).not.toContain("export const blockItem = 42;\n".repeat(20));
+    expect(String(textParts[0]!.text)).toMatch(/\[shaken ~\d+ tok from assistant code\/xml block\]/);
+    expect(String(textParts[1]!.text)).not.toContain("Detailed paragraph 6:");
+    expect(String(textParts[1]!.text)).toMatch(/\[… \d+ lines? compacted \(~\d+ tok\)\]/);
+    expect(textParts[0]!.textSignature).toBeUndefined();
+    expect(textParts[1]!.textSignature).toBeUndefined();
+    expect(projectedAssistant.content.find((p) => p.type === "toolCall")?.id).toBe("call_combo_1");
+    expect((projected[2] as { toolCallId?: string }).toolCallId).toBe("call_combo_1");
+  });
+
+  it("preserves non-selected inline images on toolExchange collapse under /shake tools and strips them only when an image op is present", () => {
+    const bigScript = repeatLines("await page.evaluate(() => document.title);", 90);
+    const messages = [
+      { role: "user", content: "Capture screenshot", timestamp: 100 },
+      makeAssistantCall("mcp_img_1", "mcp_browser_eval", { script: bigScript }, { timestamp: 101 }),
+      {
+        role: "toolResult",
+        toolCallId: "mcp_img_1",
+        toolName: "mcp_browser_eval",
+        isError: false,
+        content: [
+          { type: "text", text: "Captured page screenshot" },
+          { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUg==" },
+        ],
+      },
+      { role: "user", content: "Follow-up", timestamp: 200 },
+      { role: "assistant", timestamp: 201, content: [{ type: "text", text: "Checked" }] },
+      { role: "user", content: "Latest", timestamp: 300 },
+      { role: "assistant", timestamp: 301, content: [{ type: "text", text: "Done" }] },
+    ];
+
+    // 1. /shake tools collapses toolExchange while excluding image regions -> inline image MUST survive
+    const toolsPlan = planProgressiveShake(
+      messages,
+      { ...MANUAL_SHAKE_CONFIG, protectTokens: 0, minSavings: 0 },
+      { mode: "tools" },
+    );
+    expect(toolsPlan.items.some((i) => i.region.kind === "toolExchange" && i.region.toolCallId === "mcp_img_1")).toBe(true);
+    expect(toolsPlan.items.some((i) => i.region.kind === "image")).toBe(false);
+    expect(toolsPlan.imagesDropped).toBe(0);
+
+    const toolsDelta = buildShakeDeltaFromPlan(toolsPlan, "manual")!;
+    const afterTools = applyShakeDeltasToMessages(messages, [toolsDelta]).messages[2] as {
+      content: Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
+    };
+    expect(afterTools.content.some((p) => p.type === "text" && p.text?.includes("collapsed"))).toBe(true);
+    expect(afterTools.content.some((p) => p.type === "image" && p.data === "iVBORw0KGgoAAAANSUhEUg==")).toBe(true);
+
+    // 2. Combined toolExchange + explicit image op strips the image to SHAKE_IMAGE_PLACEHOLDER
+    const autoPlan = planProgressiveShake(
+      messages,
+      { ...MANUAL_SHAKE_CONFIG, protectTokens: 0, minSavings: 0, targetTokens: 200 },
+      { mode: "auto" },
+    );
+    expect(autoPlan.items.some((i) => i.region.kind === "toolExchange" && i.region.toolCallId === "mcp_img_1")).toBe(true);
+    expect(autoPlan.items.some((i) => i.region.kind === "image" && i.region.toolCallId === "mcp_img_1")).toBe(true);
+
+    const autoDelta = buildShakeDeltaFromPlan(autoPlan, "manual")!;
+    const afterAuto = applyShakeDeltasToMessages(messages, [autoDelta]).messages[2] as {
+      content: Array<{ type: string; text?: string }>;
+    };
+    expect(afterAuto.content.some((p) => p.type === "image")).toBe(false);
+    expect(afterAuto.content.some((p) => p.type === "text" && p.text === SHAKE_IMAGE_PLACEHOLDER)).toBe(true);
+  });
 });
