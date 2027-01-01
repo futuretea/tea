@@ -1,4 +1,8 @@
-import type { PromptSuggestionConfig, PromptSuggestionSwitchMode } from "../config-schema.js";
+import type {
+  PromptSuggestionConfig,
+  PromptSuggestionInlineMode,
+  PromptSuggestionSwitchMode,
+} from "../config-schema.js";
 import { updateJsonObjectFileLocked } from "../fs-atomic.js";
 
 export type PromptSuggestionConfigTarget = "shared" | "local";
@@ -8,6 +12,7 @@ export const PROMPT_SUGGESTION_ENV_VAR = "TEA_PROMPT_SUGGESTIONS";
 export interface PromptSuggestionConfigUpdate {
   readonly enabled?: boolean;
   readonly mode?: PromptSuggestionSwitchMode;
+  readonly inline?: PromptSuggestionInlineMode;
   readonly model?: string | null;
 }
 
@@ -42,6 +47,22 @@ export function normalizePromptSuggestionSwitchMode(raw: unknown): PromptSuggest
   if (norm === "manual") return "manual";
   if (norm === "off" || norm === "0" || norm === "false") return "off";
   return undefined;
+}
+
+export function normalizePromptSuggestionInlineMode(raw: unknown): PromptSuggestionInlineMode | undefined {
+  if (typeof raw === "boolean") return raw ? "auto" : "off";
+  if (typeof raw !== "string") return undefined;
+  const norm = raw.trim().toLowerCase();
+  if (norm === "auto" || norm === "on" || norm === "1" || norm === "true") return "auto";
+  if (norm === "local") return "local";
+  if (norm === "off" || norm === "0" || norm === "false") return "off";
+  return undefined;
+}
+
+export function resolveEffectivePromptSuggestionInlineMode(
+  config: Pick<PromptSuggestionConfig, "inline">,
+): PromptSuggestionInlineMode {
+  return normalizePromptSuggestionInlineMode(config.inline) ?? "auto";
 }
 
 export function resolveEffectivePromptSuggestionMode(
@@ -81,6 +102,14 @@ export function mergePromptSuggestionConfig(target: PromptSuggestionConfig, raw:
   } else if (raw.model === null) {
     delete target.model;
   }
+  const rawInline = normalizePromptSuggestionInlineMode(raw.inline);
+  if (rawInline === "auto") {
+    delete target.inline;
+  } else if (rawInline) {
+    target.inline = rawInline;
+  } else if (raw.inline === null) {
+    delete target.inline;
+  }
 }
 
 function applyPromptSuggestionPatch(
@@ -101,6 +130,10 @@ function applyPromptSuggestionPatch(
   } else if (typeof update.enabled === "boolean") {
     existing.enabled = update.enabled;
     delete existing.mode;
+  }
+  if (update.inline !== undefined) {
+    if (update.inline === "auto" && target === "shared") delete existing.inline;
+    else existing.inline = update.inline;
   }
   if (update.model === null) {
     if (target === "local") existing.model = null;

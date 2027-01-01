@@ -14,7 +14,6 @@ import { extractSkillAutocompletePrefix } from "./session/skill-invocation.js";
 import { type ComposerHintController, classifyComposerIntent, resolveComposerChrome } from "./tui/composer-hints.js";
 import { installModelCommandInterceptor } from "./tui/model-picker-host.js";
 import {
-  type PromptSuggestionController,
   type PromptSuggestionEditorBridge,
   type PromptSuggestionPrefixMatch,
   formatInlineGhostLine,
@@ -55,7 +54,7 @@ type MouseEventResult = ReturnType<CustomEditor["handleMouse"]>;
 
 export class TeaPromptEditor extends CustomEditor {
   private readonly getUiTheme: () => PromptUiTheme | undefined;
-  private readonly onDraftChange?: (text: string) => void;
+  private readonly onDraftChange?: (text: string, meta?: { readonly userTyped?: boolean }) => void;
   private readonly suggestionBridge?: PromptSuggestionEditorBridge;
   private readonly isIdleForRewind: () => boolean;
   private readonly now: () => number;
@@ -86,7 +85,7 @@ export class TeaPromptEditor extends CustomEditor {
     editorTheme: CustomEditorConstructorArgs[1],
     keybindings: CustomEditorConstructorArgs[2],
     getUiTheme: () => PromptUiTheme | undefined,
-    onDraftChange?: (text: string) => void,
+    onDraftChange?: (text: string, meta?: { readonly userTyped?: boolean }) => void,
     suggestionBridge?: PromptSuggestionEditorBridge,
     options?: {
       isIdle?: () => boolean; now?: () => number; onModelCommand?: (query?: string) => boolean; onChangelogCommand?: (query?: string) => boolean;
@@ -266,19 +265,24 @@ export class TeaPromptEditor extends CustomEditor {
     return line === 0 && col === text.length;
   }
 
+  private canDisplaySingleLineGhost(text: string, targetInnerWidth?: number): boolean {
+    if (!this.isSingleLineCursorAtEnd(text)) return false;
+    const width = targetInnerWidth ?? (this.lastRenderWidth > 0 ? Math.max(1, this.lastRenderWidth - this.resolveGutterWidth(this.lastRenderWidth)) : 0);
+    if (width <= 0) return true;
+    const maxPad = Math.max(0, Math.floor((Math.max(1, width) - 1) / 2));
+    const contentWidth = Math.max(1, width - Math.min(Math.max(0, this.getPaddingX()), maxPad) * 2);
+    return text.length === 0 || measureVisibleWidth(text) < Math.max(1, contentWidth - 1);
+  }
+
   private getSuggestionCandidates(): readonly string[] {
-    if (typeof this.suggestionBridge?.getVisibleSuggestions === "function") {
-      return this.suggestionBridge.getVisibleSuggestions();
-    }
+    if (typeof this.suggestionBridge?.getVisibleSuggestions === "function") return this.suggestionBridge.getVisibleSuggestions();
     const single = this.suggestionBridge?.getVisibleSuggestion();
     return single ? [single] : [];
   }
 
   private resolvePrefixSuggestionMatch(text: string): PromptSuggestionPrefixMatch | undefined {
-    if (!this.isSingleLineCursorAtEnd(text)) return undefined;
-    if (typeof this.suggestionBridge?.matchPrefixSuggestion === "function") {
-      return this.suggestionBridge.matchPrefixSuggestion(text);
-    }
+    if (!this.canDisplaySingleLineGhost(text)) return undefined;
+    if (typeof this.suggestionBridge?.matchPrefixSuggestion === "function") return this.suggestionBridge.matchPrefixSuggestion(text);
     const single = this.suggestionBridge?.getVisibleSuggestion();
     if (!single) return undefined;
     if (text.length === 0) return { fullText: single, suffix: single, index: 0, total: 1 };
@@ -289,8 +293,7 @@ export class TeaPromptEditor extends CustomEditor {
   }
 
   private syncAcceptedSuggestionState(text: string, candidates: readonly string[]): void {
-    if (!this.acceptedSuggestionState) return;
-    if (text !== this.acceptedSuggestionState.text || candidates.length <= 1) {
+    if (this.acceptedSuggestionState && (text !== this.acceptedSuggestionState.text || candidates.length <= 1)) {
       this.acceptedSuggestionState = null;
     }
   }
@@ -301,17 +304,15 @@ export class TeaPromptEditor extends CustomEditor {
     if (this.matchesEditorAction(data, "tui.input.tab")) {
       const nextIdx = (this.acceptedSuggestionState.index + 1) % candidates.length;
       const nextText = candidates[nextIdx]!;
-      this.lastEmptyEscAt = 0;
-      this.lastEmptyTabAt = null;
+      this.lastEmptyEscAt = 0; this.lastEmptyTabAt = null;
+      this.suggestionBridge?.markAccepted?.(text, nextText);
       this.setText(nextText);
       this.acceptedSuggestionState = { text: nextText, index: nextIdx };
       this.tui.requestRender();
       return true;
     }
     if (matchesKey(data, "escape")) {
-      this.lastEmptyEscAt = 0;
-      this.lastEmptyTabAt = null;
-      this.acceptedSuggestionState = null;
+      this.lastEmptyEscAt = 0; this.lastEmptyTabAt = null; this.acceptedSuggestionState = null;
       this.tui.requestRender();
       return true;
     }
@@ -323,20 +324,18 @@ export class TeaPromptEditor extends CustomEditor {
     const text = this.getText();
     const candidates = this.getSuggestionCandidates();
     if (this.tryHandleAcceptedCycleKey(data, text, candidates)) return true;
+    if (this.acceptedSuggestionState) return false;
     const match = this.resolvePrefixSuggestionMatch(text);
     if (!match) return false;
     if (matchesKey(data, "escape")) {
-      this.lastEmptyEscAt = 0;
-      this.lastEmptyTabAt = null;
-      this.acceptedSuggestionState = null;
-      this.suggestionBridge?.dismiss?.();
+      this.lastEmptyEscAt = 0; this.lastEmptyTabAt = null; this.acceptedSuggestionState = null;
+      this.suggestionBridge?.dismiss?.(text);
       this.tui.requestRender();
       return true;
     }
     if (this.matchesEditorAction(data, "tui.input.tab") || matchesKey(data, "right")) {
-      this.lastEmptyEscAt = 0;
-      this.lastEmptyTabAt = null;
-      this.suggestionBridge?.markAccepted?.();
+      this.lastEmptyEscAt = 0; this.lastEmptyTabAt = null;
+      this.suggestionBridge?.markAccepted?.(text, match.fullText);
       this.setText(match.fullText);
       this.acceptedSuggestionState = match.total > 1 ? { text: match.fullText, index: match.index } : null;
       this.tui.requestRender();
@@ -418,9 +417,11 @@ export class TeaPromptEditor extends CustomEditor {
     this.syncAcceptedSuggestionState(afterText, this.getSuggestionCandidates());
     this.tryTriggerMidMessageSkillAutocomplete(beforeText, insidePaste);
     this.observeTypingEffect(data, beforeText, afterText, insidePaste);
-    this.onDraftChange?.(afterText);
+    this.onDraftChange?.(afterText, { userTyped: this.isForwardUserDraftEdit(beforeText, afterText, insidePaste) });
   }
-
+  private isForwardUserDraftEdit(beforeText: string, afterText: string, insidePaste: boolean): boolean {
+    return !insidePaste && !this.pasteBurst.isBurstActive() && !this.isShowingAutocomplete() && afterText.length > beforeText.length && this.canDisplaySingleLineGhost(afterText);
+  }
   private tryTriggerMidMessageSkillAutocomplete(beforeText: string, insidePaste: boolean): void {
     if (insidePaste || this.isShowingAutocomplete() || this.getText() === beforeText) return;
     const { line, col } = this.getCursor();
@@ -434,10 +435,7 @@ export class TeaPromptEditor extends CustomEditor {
   ): { readonly typed: string; readonly suffix: string; readonly badge?: string; readonly fallbackBadge?: string } | undefined {
     if (this.lastHiddenTop !== 0 || this.isShowingAutocomplete() || renderedLineCount !== 3) return undefined;
     const text = this.getText();
-    if (!this.isSingleLineCursorAtEnd(text)) return undefined;
-    const maxPad = Math.max(0, Math.floor((Math.max(1, targetInnerWidth) - 1) / 2));
-    const contentWidth = Math.max(1, targetInnerWidth - Math.min(Math.max(0, this.getPaddingX()), maxPad) * 2);
-    if (measureVisibleWidth(text) >= contentWidth) return undefined;
+    if (!this.canDisplaySingleLineGhost(text, targetInnerWidth)) return undefined;
 
     const candidates = this.getSuggestionCandidates();
     this.syncAcceptedSuggestionState(text, candidates);
@@ -532,7 +530,7 @@ interface UiWithEditor {
 }
 
 export function installPromptEditor(
-  ctx: ExtensionContext, hints: ComposerHintController, suggestions: PromptSuggestionController,
+  ctx: ExtensionContext, hints: ComposerHintController, suggestions: PromptSuggestionEditorBridge,
   isIdle: () => boolean, onEditorCreated: (editor: TeaPromptEditor) => void, onModelCommand?: (query?: string) => boolean,
   getEffectsState?: () => PromptEffectsState, viewport?: TranscriptViewportController, onChangelogCommand?: (query?: string) => boolean,
 ): boolean {
@@ -540,7 +538,7 @@ export function installPromptEditor(
   const ui = ctx.ui as unknown as UiWithEditor;
   if (typeof ui.setEditorComponent !== "function" || (typeof ui.getEditorComponent === "function" && ui.getEditorComponent() !== undefined)) return false;
   ui.setEditorComponent((tui, editorTheme, keybindings) => {
-    const editor = new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text) => { hints.onDraftChange(text); suggestions.onDraftChange(text); }, suggestions, { isIdle, onModelCommand, onChangelogCommand, getEffectsState, viewport });
+    const editor = new TeaPromptEditor(tui, editorTheme, keybindings, () => ui.theme, (text, meta) => { hints.onDraftChange(text); suggestions.onDraftChange?.(text, meta); }, suggestions, { isIdle, onModelCommand, onChangelogCommand, getEffectsState, viewport });
     onEditorCreated(editor);
     return editor;
   });

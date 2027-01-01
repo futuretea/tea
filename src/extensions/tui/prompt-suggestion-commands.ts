@@ -6,9 +6,14 @@ import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js"
 import {
   PROMPT_SUGGESTION_ENV_VAR,
   persistPromptSuggestionConfig,
+  resolveEffectivePromptSuggestionInlineMode,
   resolveEffectivePromptSuggestionMode,
 } from "../../core/config/prompt-suggestion-config.js";
-import type { PromptSuggestionConfig, PromptSuggestionSwitchMode } from "../../core/config-schema.js";
+import type {
+  PromptSuggestionConfig,
+  PromptSuggestionInlineMode,
+  PromptSuggestionSwitchMode,
+} from "../../core/config-schema.js";
 import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { loadNameListFile } from "../../core/mounts.js";
 import {
@@ -22,12 +27,13 @@ import { readSessionReadonlyMode } from "../session/branch-state.js";
 import { SKILL_INVOCATION_MESSAGE_TYPE } from "../session/skill-invocation.js";
 import { readSessionWorkflowRunPath } from "../workflow/active-run-state.js";
 
-const SUGGESTIONS_USAGE = "Usage: /suggestions [on | manual | off | status | model <provider/model | reset>]";
+const SUGGESTIONS_USAGE = "Usage: /suggestions [on | manual | off | inline [auto|local|off] | status | model <provider/model | reset>]";
 const TURN_HEADER_TYPE = "tea-turn-header";
 const GATE_BLOCKED_TYPE = "tea-gate-blocked";
 const SAFE_SUGGESTION_COMMANDS = new Set(["plan", "readonly", "gate", "rewind", "agents", "wf", "tasks"]);
 const MODEL_RESET_KEYWORDS = new Set(["reset", "default", "clear"]);
 const SWITCH_MODE_ACTIONS = new Set<PromptSuggestionSwitchMode>(["on", "manual", "off"]);
+const INLINE_MODE_ACTIONS = new Set<PromptSuggestionInlineMode>(["auto", "local", "off"]);
 
 export interface SuggestionsCommandControllerLike {
   getLastModelError(): string | undefined;
@@ -35,6 +41,8 @@ export interface SuggestionsCommandControllerLike {
   cancelAndClear(): void;
   resetDismissBackoff?(): void;
   isAutoSnoozed?(): boolean;
+  onInlineModeChanged?(): void;
+  describeInlineStatus?(ctx: ExtensionContext): string | undefined;
 }
 
 interface RawSessionEntry {
@@ -170,7 +178,7 @@ function formatSuggestionStatus(
   cfg: PromptSuggestionConfig,
   env: NodeJS.ProcessEnv,
   ctx: ExtensionContext,
-  controller: Pick<SuggestionsCommandControllerLike, "getLastModelError" | "isAutoSnoozed">,
+  controller: Pick<SuggestionsCommandControllerLike, "getLastModelError" | "isAutoSnoozed" | "describeInlineStatus">,
 ): { message: string; level: "info" | "warning" } {
   const effective = resolveEffectivePromptSuggestionMode(cfg, env);
   const envNote =
@@ -183,6 +191,7 @@ function formatSuggestionStatus(
     : ctx.model
       ? `current session model (${ctx.model.provider}/${ctx.model.id})`
       : "current session model";
+  const inlineLabel = controller.describeInlineStatus?.(ctx) ?? resolveEffectivePromptSuggestionInlineMode(cfg);
   const baseMode = snoozed ? "on (paused for this session after repeated Esc)" : formatModeLabel(effective.mode);
   const modeLabel = `${baseMode}${envNote}`;
   const lastModelError = controller.getLastModelError();
@@ -190,21 +199,57 @@ function formatSuggestionStatus(
     const safeError = sanitizeTerminalInlineText(redactHighConfidenceSecrets(lastModelError).text);
     return {
       level: "warning",
-      message: `Next-message suggestions: ${modeLabel} · model: ${modelLabel} · skipped: ${safeError}`,
+      message: `Next-message suggestions: ${modeLabel} · inline: ${inlineLabel} · model: ${modelLabel} · skipped: ${safeError}`,
     };
   }
   const usageHint =
     snoozed
       ? "Tab×2 or /suggestions on resumes auto · /suggestions manual or /suggestions off to save"
       : effective.mode === "on"
-        ? "Tab/→ accepts · Tab×2 triggers manually · /suggestions manual or /suggestions off"
+        ? "Tab/→ accepts · Tab×2 triggers manually · /suggestions inline [auto|local|off]"
         : effective.mode === "manual"
           ? "double-Tab on empty input triggers on demand · /suggestions on or /suggestions off"
-          : "completely disabled (auto, Tab×2, and /btw) · /suggestions on or /suggestions manual";
+          : "completely disabled (auto, Tab×2, inline, and /btw) · /suggestions on or /suggestions manual";
   return {
     level: "info",
-    message: `Next-message suggestions: ${modeLabel} · model: ${modelLabel} · ${usageHint}`,
+    message: `Next-message suggestions: ${modeLabel} · inline: ${inlineLabel} · model: ${modelLabel} · ${usageHint}`,
   };
+}
+
+function formatInlineSavedMessage(mode: PromptSuggestionInlineMode, fileName: string): string {
+  if (mode === "auto") {
+    return `Inline mid-typing completion set to auto (local 0ms + fast-model AI on pause; saved to ${fileName}).`;
+  }
+  if (mode === "local") {
+    return `Inline mid-typing completion set to local (0ms history + paths/symbols only, zero AI calls; saved to ${fileName}).`;
+  }
+  return `Inline mid-typing completion turned off (retains post-turn prefix match; saved to ${fileName}).`;
+}
+
+async function handleSuggestionsInlineCommand(
+  rest: string,
+  localPath: string,
+  cfg: PromptSuggestionConfig,
+  ctx: ExtensionContext,
+  controller: SuggestionsCommandControllerLike,
+): Promise<void> {
+  if (!rest) {
+    const inlineLabel = controller.describeInlineStatus?.(ctx) ?? resolveEffectivePromptSuggestionInlineMode(cfg);
+    ctx.ui.notify(`Inline mid-typing completion: ${inlineLabel} · Usage: /suggestions inline [auto | local | off]`, "info");
+    return;
+  }
+  const mode = rest.toLowerCase() as PromptSuggestionInlineMode;
+  if (!INLINE_MODE_ACTIONS.has(mode)) {
+    ctx.ui.notify(SUGGESTIONS_USAGE, "warning");
+    return;
+  }
+  const saved = await persistPromptSuggestionConfig(localPath, "local", { inline: mode });
+  if (!saved.ok) {
+    ctx.ui.notify(`Failed to save inline completion setting: ${sanitizeTerminalInlineText(saved.error)}`, "error");
+    return;
+  }
+  controller.onInlineModeChanged?.();
+  ctx.ui.notify(formatInlineSavedMessage(mode, basename(saved.configPath)), "info");
 }
 
 async function handleSuggestionsModelCommand(
@@ -268,61 +313,82 @@ function formatModeSavedMessage(
   return `Next-message suggestions turned off (auto, double-Tab, and /btw disabled; saved to ${fileName})${envSuffix}.`;
 }
 
+const INLINE_COMPLETION_OPTIONS = [
+  { value: "inline auto", label: "inline auto", description: "Local 0ms + fast-model AI completion on pause (default)" },
+  { value: "inline local", label: "inline local", description: "Local 0ms history + paths/symbols only (zero AI calls)" },
+  { value: "inline off", label: "inline off", description: "Disable mid-typing inline completion (keep post-turn prefix match)" },
+];
+
+const SUGGESTION_ROOT_COMPLETIONS = [
+  { value: "on", label: "on", description: "Enable auto + Tab×2 next-message suggestions (saved to tea.local.json)" },
+  { value: "manual", label: "manual", description: "Disable auto; trigger on demand via empty-editor double-Tab (saved to tea.local.json)" },
+  { value: "off", label: "off", description: "Completely disable auto, double-Tab, inline, and /btw suggestions (saved to tea.local.json)" },
+  { value: "inline ", label: "inline <auto|local|off>", description: "Configure mid-typing inline completion (saved to tea.local.json)" },
+  { value: "status", label: "status", description: "Show current input suggestion mode, inline mode, and model" },
+  { value: "model ", label: "model <provider/model|reset>", description: "Set or reset suggestion model (saved to tea.local.json)" },
+];
+
+function getSuggestionsArgumentCompletions(prefix: string) {
+  const normalized = prefix.trimStart().toLowerCase();
+  if (normalized.startsWith("model ")) {
+    const sub = normalized.slice("model ".length).trim();
+    const opts = [{ value: "model reset", label: "model reset", description: "Use current session model" }];
+    const filtered = opts.filter((item) => item.value.startsWith(`model ${sub}`));
+    return filtered.length > 0 ? filtered : null;
+  }
+  if (normalized.startsWith("inline ")) {
+    const sub = normalized.slice("inline ".length).trim();
+    const filtered = INLINE_COMPLETION_OPTIONS.filter((item) => item.value.startsWith(`inline ${sub}`));
+    return filtered.length > 0 ? filtered : null;
+  }
+  const matches = SUGGESTION_ROOT_COMPLETIONS.filter((item) => item.value.startsWith(normalized));
+  return matches.length > 0 ? matches : null;
+}
+
+async function handleSuggestionsCommand(
+  args: string,
+  ctx: ExtensionContext,
+  controller: SuggestionsCommandControllerLike,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  const trimmed = args.trim();
+  const firstSpace = trimmed.search(/\s/u);
+  const action = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase();
+  const rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace + 1).trim();
+  const teaHome = resolveTeaHome(env);
+  const cfg = resolveEffectiveConfigCached(teaHome, ctx.cwd, env).effective.promptSuggestion;
+  if (!action || action === "status") {
+    const status = formatSuggestionStatus(cfg, env, ctx, controller);
+    ctx.ui.notify(status.message, status.level);
+    return;
+  }
+  const localPath = resolveLocalConfigPath(teaHome);
+  if (action === "model") return handleSuggestionsModelCommand(rest, localPath, cfg, env, ctx, controller);
+  if (action === "inline") return handleSuggestionsInlineCommand(rest, localPath, cfg, ctx, controller);
+  if (!SWITCH_MODE_ACTIONS.has(action as PromptSuggestionSwitchMode) || rest.length > 0) {
+    ctx.ui.notify(SUGGESTIONS_USAGE, "warning");
+    return;
+  }
+  const mode = action as PromptSuggestionSwitchMode;
+  const saved = await persistPromptSuggestionConfig(localPath, "local", { mode });
+  if (!saved.ok) {
+    ctx.ui.notify(`Failed to save suggestion setting: ${sanitizeTerminalInlineText(saved.error)}`, "error");
+    return;
+  }
+  if (mode !== "on") controller.cancelAndClear();
+  if (mode !== "off") controller.resetDismissBackoff?.();
+  const effectiveAfter = resolveEffectivePromptSuggestionMode({ enabled: mode === "on", ...(mode === "manual" ? { mode } : {}) }, env);
+  ctx.ui.notify(formatModeSavedMessage(mode, basename(saved.configPath), effectiveAfter), "info");
+}
+
 export function registerSuggestionsCommand(
   pi: ExtensionAPI,
   controller: SuggestionsCommandControllerLike,
   env: NodeJS.ProcessEnv,
 ): void {
   pi.registerCommand("suggestions", {
-    description: "Toggle, set mode, configure model, or inspect next-message suggestions (/suggestions [on|manual|off|status|model])",
-    getArgumentCompletions(prefix: string) {
-      const normalized = prefix.trimStart().toLowerCase();
-      if (normalized.startsWith("model ")) {
-        const sub = normalized.slice("model ".length).trim();
-        const opts = [{ value: "model reset", label: "model reset", description: "Use current session model" }];
-        const filtered = opts.filter((item) => item.value.startsWith(`model ${sub}`));
-        return filtered.length > 0 ? filtered : null;
-      }
-      const matches = [
-        { value: "on", label: "on", description: "Enable auto + Tab×2 next-message suggestions (saved to tea.local.json)" },
-        { value: "manual", label: "manual", description: "Disable auto; trigger on demand via empty-editor double-Tab (saved to tea.local.json)" },
-        { value: "off", label: "off", description: "Completely disable auto, double-Tab, and /btw suggestions (saved to tea.local.json)" },
-        { value: "status", label: "status", description: "Show current input suggestion mode and model" },
-        { value: "model ", label: "model <provider/model|reset>", description: "Set or reset suggestion model (saved to tea.local.json)" },
-      ].filter((item) => item.value.startsWith(normalized));
-      return matches.length > 0 ? matches : null;
-    },
-    async handler(args, ctx) {
-      const trimmed = args.trim();
-      const firstSpace = trimmed.search(/\s/u);
-      const action = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase();
-      const rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace + 1).trim();
-      const teaHome = resolveTeaHome(env);
-      const cfg = resolveEffectiveConfigCached(teaHome, ctx.cwd, env).effective.promptSuggestion;
-      if (!action || action === "status") {
-        const status = formatSuggestionStatus(cfg, env, ctx, controller);
-        ctx.ui.notify(status.message, status.level);
-        return;
-      }
-      const localPath = resolveLocalConfigPath(teaHome);
-      if (action === "model") {
-        await handleSuggestionsModelCommand(rest, localPath, cfg, env, ctx, controller);
-        return;
-      }
-      if (!SWITCH_MODE_ACTIONS.has(action as PromptSuggestionSwitchMode) || rest.length > 0) {
-        ctx.ui.notify(SUGGESTIONS_USAGE, "warning");
-        return;
-      }
-      const mode = action as PromptSuggestionSwitchMode;
-      const saved = await persistPromptSuggestionConfig(localPath, "local", { mode });
-      if (!saved.ok) {
-        ctx.ui.notify(`Failed to save suggestion setting: ${sanitizeTerminalInlineText(saved.error)}`, "error");
-        return;
-      }
-      if (mode !== "on") controller.cancelAndClear();
-      if (mode !== "off") controller.resetDismissBackoff?.();
-      const effectiveAfter = resolveEffectivePromptSuggestionMode({ enabled: mode === "on", ...(mode === "manual" ? { mode } : {}) }, env);
-      ctx.ui.notify(formatModeSavedMessage(mode, basename(saved.configPath), effectiveAfter), "info");
-    },
+    description: "Toggle, set mode, configure inline completion or model, or inspect prompt suggestions (/suggestions [on|manual|off|inline|status|model])",
+    getArgumentCompletions: getSuggestionsArgumentCompletions,
+    handler: (args, ctx) => handleSuggestionsCommand(args, ctx, controller, env),
   });
 }

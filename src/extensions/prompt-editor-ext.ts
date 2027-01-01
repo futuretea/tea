@@ -30,7 +30,12 @@ import {
 import { ComposerHintController } from "./tui/composer-hints.js";
 import { registerRide } from "./tui/terminal-ux/ride.js";
 import { renderAssistantMarkdown } from "./tui/markdown/assistant.js";
-import { PromptSuggestionController, registerSuggestionsCommand } from "./tui/prompt-suggestion-controller.js";
+import {
+  PromptSuggestionController,
+  type PromptSuggestionEditorBridge,
+  registerSuggestionsCommand,
+} from "./tui/prompt-suggestion-controller.js";
+import { InlineCompletionController } from "./tui/suggestion/inline-completion-controller.js";
 import type { TranscriptViewportController } from "./tui/terminal-ux/viewport-scroll.js";
 import type { WireSnapshotReader } from "./session/wire-snapshot-hub.js";
 
@@ -220,6 +225,54 @@ function createPromptEffectsController(
   };
 }
 
+function createCompositeSuggestionBridge(
+  suggestions: PromptSuggestionController,
+  inlineCompletion: InlineCompletionController,
+): PromptSuggestionEditorBridge {
+  return {
+    getVisibleSuggestion: () => suggestions.getVisibleSuggestion(),
+    getVisibleSuggestions: () => suggestions.getVisibleSuggestions(),
+    matchPrefixSuggestion: (typed) =>
+      suggestions.matchPrefixSuggestion(typed) ?? (typed.length > 0 ? inlineCompletion.matchDraft(typed) : undefined),
+    getLoadingPlaceholder: () => suggestions.getLoadingPlaceholder(),
+    shouldShowOffHint: () => suggestions.shouldShowOffHint(),
+    triggerManual: () => suggestions.triggerManual(),
+    markAccepted: (typed, fullText) => {
+      const tier0Hit = typed !== undefined ? Boolean(suggestions.matchPrefixSuggestion(typed)) : true;
+      if (tier0Hit) suggestions.markAccepted();
+      inlineCompletion.markAccepted(fullText ?? typed ?? "");
+    },
+    dismiss: (typed) => {
+      if (typed && typed.length > 0 && !suggestions.matchPrefixSuggestion(typed)) {
+        inlineCompletion.dismiss(typed);
+        return;
+      }
+      suggestions.dismiss();
+      if (typed && typed.length > 0) inlineCompletion.dismiss(typed);
+      else inlineCompletion.cancelPending();
+    },
+    onDraftChange: (text, meta) => {
+      suggestions.onDraftChange(text);
+      inlineCompletion.onDraftChange(text, meta);
+    },
+  };
+}
+
+function createSuggestionCommandAdapter(
+  suggestions: PromptSuggestionController,
+  inlineCompletion: InlineCompletionController,
+) {
+  return {
+    getLastModelError: () => suggestions.getLastModelError(),
+    clearLastModelError: () => suggestions.clearLastModelError(),
+    cancelAndClear: () => { suggestions.cancelAndClear(); inlineCompletion.cancelAndClear(); },
+    resetDismissBackoff: () => suggestions.resetDismissBackoff(),
+    isAutoSnoozed: () => suggestions.isAutoSnoozed(),
+    onInlineModeChanged: () => inlineCompletion.cancelAndClear(),
+    describeInlineStatus: (ctx: ExtensionContext) => inlineCompletion.describeStatus(ctx),
+  };
+}
+
 export function registerPromptEditorExtension(
   pi: ExtensionAPI,
   env: NodeJS.ProcessEnv = process.env,
@@ -242,53 +295,42 @@ export function registerPromptEditorExtension(
     }
     return typeof activeCtx?.isIdle !== "function" || activeCtx.isIdle();
   };
-  const suggestions = new PromptSuggestionController(
-    pi,
-    env,
-    () => { activeEditor?.requestRender(); },
-    () => activeEditor !== undefined,
-    () => (activeEditor ? activeEditor.getText().length === 0 : true),
-    wireSnapshotReader,
-  );
-  registerSuggestionsCommand(pi, suggestions, env);
+  const renderEditor = () => { activeEditor?.requestRender(); };
+  const isMounted = () => activeEditor !== undefined;
+  const suggestions = new PromptSuggestionController(pi, env, renderEditor, isMounted, () => (activeEditor ? activeEditor.getText().length === 0 : true), wireSnapshotReader);
+  const inlineCompletion = new InlineCompletionController(pi, env, renderEditor, isMounted, () => activeEditor?.getText() ?? "", (typed) => Boolean(suggestions.matchPrefixSuggestion(typed)));
+  const suggestionBridge = createCompositeSuggestionBridge(suggestions, inlineCompletion);
+  registerSuggestionsCommand(pi, createSuggestionCommandAdapter(suggestions, inlineCompletion), env);
   effects.subscribe();
   pi.on("session_start", (_event, ctx) => {
-    activeCtx = ctx; isWorking = false; bashStartEntryCount = null; viewport?.clearSession(); suggestions.onSessionStart(ctx);
+    activeCtx = ctx; isWorking = false; bashStartEntryCount = null; viewport?.clearSession(); suggestions.onSessionStart(ctx); inlineCompletion.onSessionStart(ctx);
     effects.onSessionStart(ctx);
     attachSkillAutocompleteProvider(pi, ctx);
     const modelHook = onModelCommand ? (query?: string) => (activeCtx ? onModelCommand(activeCtx, query) : false) : undefined;
-    const changelogHook = onChangelogCommand
-      ? (query?: string) => (activeCtx ? onChangelogCommand(activeCtx, query) : false)
-      : undefined;
-    if (installPromptEditor(ctx, hints, suggestions, isIdleForRewind, (editor) => { activeEditor = editor; }, modelHook, effects.getState, viewport, changelogHook)) hints.mount(ctx);
+    const changelogHook = onChangelogCommand ? (query?: string) => (activeCtx ? onChangelogCommand(activeCtx, query) : false) : undefined;
+    if (installPromptEditor(ctx, hints, suggestionBridge, isIdleForRewind, (editor) => { activeEditor = editor; }, modelHook, effects.getState, viewport, changelogHook)) hints.mount(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
-    activeCtx = ctx; isWorking = false; effects.setWorking(false); bashStartEntryCount = null; viewport?.clearSession(); activeEditor?.resetDoubleEscape(); activeEditor?.disposeEffects(); suggestions.onSessionTree(ctx);
+    activeCtx = ctx; isWorking = false; effects.setWorking(false); bashStartEntryCount = null; viewport?.clearSession(); activeEditor?.resetDoubleEscape(); activeEditor?.disposeEffects(); suggestions.onSessionTree(ctx); inlineCompletion.onSessionTree(ctx);
   });
   pi.on("session_compact", (_event, ctx) => {
-    activeCtx = ctx; bashStartEntryCount = null; viewport?.clearSession(); activeEditor?.resetDoubleEscape(); suggestions.onSessionCompact(ctx);
+    activeCtx = ctx; bashStartEntryCount = null; viewport?.clearSession(); activeEditor?.resetDoubleEscape(); suggestions.onSessionCompact(ctx); inlineCompletion.onSessionCompact(ctx);
   });
   pi.on("user_bash", (_event, ctx) => {
     activeCtx = ctx; bashStartEntryCount = ctx.sessionManager?.getEntries?.().length ?? 0; viewport?.clearLatestReply(); activeEditor?.resetDoubleEscape();
   });
-  pi.on("ui_prompt_start", () => {
-    activeEditor?.resetDoubleEscape(); effects.setPromptActive(true); hints.setPromptActive(true); suggestions.onUiPromptStart();
-  });
-  pi.on("ui_prompt_end", () => { effects.setPromptActive(false); hints.setPromptActive(false); suggestions.onUiPromptEnd(); });
-  pi.on("input", () => { bashStartEntryCount = null; suggestions.onInput(); return { action: "continue" as const }; });
-  pi.on("before_agent_start", (event) => { bashStartEntryCount = null; suggestions.onBeforeAgentStart(event as { messageType?: string; prompt?: string }); });
-  pi.on("agent_start", () => { isWorking = true; effects.setWorking(true); viewport?.clearLatestReply(); activeEditor?.resetDoubleEscape(); hints.setWorking(true); suggestions.onAgentStart(); });
-  pi.on("agent_end", () => { isWorking = false; effects.setWorking(false); hints.setWorking(false); suggestions.onAgentEnd(); });
-  pi.on("agent_settled", (event, ctx) => { activeCtx = ctx; isWorking = false; effects.setWorking(false); suggestions.onAgentSettled(event, ctx); });
+  pi.on("ui_prompt_start", () => { activeEditor?.resetDoubleEscape(); effects.setPromptActive(true); hints.setPromptActive(true); suggestions.onUiPromptStart(); inlineCompletion.onUiPromptStart(); });
+  pi.on("ui_prompt_end", () => { effects.setPromptActive(false); hints.setPromptActive(false); suggestions.onUiPromptEnd(); inlineCompletion.onUiPromptEnd(); });
+  pi.on("input", () => { bashStartEntryCount = null; suggestions.onInput(); inlineCompletion.onInput(); return { action: "continue" as const }; });
+  pi.on("before_agent_start", (event, ctx) => { bashStartEntryCount = null; const e = event as { messageType?: string; prompt?: string }; suggestions.onBeforeAgentStart(e); inlineCompletion.onBeforeAgentStart(e, ctx); });
+  pi.on("agent_start", () => { isWorking = true; effects.setWorking(true); viewport?.clearLatestReply(); activeEditor?.resetDoubleEscape(); hints.setWorking(true); suggestions.onAgentStart(); inlineCompletion.onAgentStart(); });
+  pi.on("agent_end", () => { isWorking = false; effects.setWorking(false); hints.setWorking(false); suggestions.onAgentEnd(); inlineCompletion.onAgentEnd(); });
+  pi.on("agent_settled", (event, ctx) => { activeCtx = ctx; isWorking = false; effects.setWorking(false); suggestions.onAgentSettled(event, ctx); inlineCompletion.onAgentSettled(ctx); });
   pi.on("session_shutdown", (_event, ctx) => {
-    effects.shutdown();
-    viewport?.detach();
-    activeCtx = undefined; isWorking = false; bashStartEntryCount = null; activeEditor = undefined;
-    suggestions.onSessionShutdown(); hints.dispose(ctx);
+    effects.shutdown(); viewport?.detach(); activeCtx = undefined; isWorking = false; bashStartEntryCount = null; activeEditor = undefined;
+    suggestions.onSessionShutdown(); inlineCompletion.onSessionShutdown(); hints.dispose(ctx);
   });
-  return {
-    getComposer: () => activeEditor,
-  };
+  return { getComposer: () => activeEditor };
 }
 
 function readOptionalOutputPad(options: unknown): number | undefined {

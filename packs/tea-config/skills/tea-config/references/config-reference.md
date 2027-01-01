@@ -133,16 +133,21 @@ All keys default to `true`. Set any key to `false` in Layer 2 or 3 to opt out cl
   "promptSuggestion": {
     "enabled": true,
     "mode": "on",
+    "inline": "auto",
     "model": "provider/optional-fast-model"
   }
 }
 ```
 
 - `enabled` (default `true`) / `mode` (`"on" | "manual" | "off"`, overridable via `TEA_PROMPT_SUGGESTIONS=on|manual|off` and surfaced in `tea doctor`): three-state switch for empty-editor ghost-text suggestions (`Tab` or `→` accepts, repeated `Tab` cycles 1–3 high-leverage candidates, 2 consecutive `Esc` dismissals pause auto suggestions for the session):
-  - `"on"` (default, `enabled: true`): auto post-turn suggestions, `/btw` suggestions, and empty-editor double-`Tab` on-demand triggers.
-  - `"manual"` (`enabled: false, mode: "manual"`): disables auto and `/btw` suggestions while allowing empty-editor double-`Tab` on-demand triggers.
-  - `"off"` (`enabled: false`): completely disables auto, `/reload` restore, double-`Tab` triggers, and `/btw` suggestions.
-  Direct physical sessions at low/medium thinking reuse the warm session prefix; high-thinking reasoning sessions (`high`/`xhigh`/`max`), overrides, virtual routes, and standalone fallbacks use compact `reasoning: "minimal"` synthesis (omitted for non-reasoning models) with high-relevance Top-3 skill gating. Manage in-session with `/suggestions [on|manual|off|status|model <provider/model|reset>]` (persists to Layer 3 `tea.local.json`).
+  - `"on"` (default, `enabled: true`): auto post-turn suggestions, mid-typing inline completion (per `inline`), `/btw` suggestions, and empty-editor double-`Tab` on-demand triggers.
+  - `"manual"` (`enabled: false, mode: "manual"`): disables auto post-turn, Tier 2 AI inline calls, and `/btw` suggestions while allowing empty-editor double-`Tab` on-demand triggers and 0ms local inline completion.
+  - `"off"` (`enabled: false`): completely disables auto, `/reload` restore, double-`Tab` triggers, mid-typing inline completion, and `/btw` suggestions.
+  Direct physical sessions at low/medium thinking reuse the warm session prefix; high-thinking reasoning sessions (`high`/`xhigh`/`max`), overrides, virtual routes, and standalone fallbacks use compact `reasoning: "minimal"` synthesis (omitted for non-reasoning models) with high-relevance Top-3 skill gating. Manage in-session with `/suggestions [on|manual|off|inline [auto|local|off]|status|model <provider/model|reset>]` (persists to Layer 3 `tea.local.json`).
+- `inline` (`"auto" | "local" | "off"`, default `"auto"`, Layer 2–3 only, stripped in Layer 4): controls IDE-like mid-typing ghost suffix completion in `TeaPromptEditor` beneath Tier 0 post-turn prefix matching (`Tab`/`→` accepts, `Esc` dismisses without erasing typed text or tripping post-turn 2× `Esc` snooze):
+  - `"auto"` (default): 0ms local completion (recent submitted prompt history prefix + session/workspace file paths & code identifiers) plus debounced (~600ms) AI suffix continuation when a fast/non-reasoning model is resolved (`promptSuggestion.model`, `team.fast`, unwrapped virtual route `economy`, non-reasoning direct model, or `thinkingLevel: "off"`). Heavy reasoning main models without `team.fast` automatically stay on 0ms local completion. Drafts containing high-confidence secrets never trigger AI calls.
+  - `"local"`: 0ms local history + file path/symbol completion only (zero AI calls while typing).
+  - `"off"`: disables mid-typing local & AI completion while keeping Tier 0 post-turn prefix matching intact.
 - `model` (optional): `"<provider>/<modelId>"` or `"<modelId>"`. Fails closed if unresolved or unauthenticated (never silently falls back to the main model). Set `""` or `null` in Layer 3 to clear a Layer 2 override. When omitted (or cleared), inherits `team.fast` if configured, otherwise uses the active session model.
 
 ### `autoUpdate`

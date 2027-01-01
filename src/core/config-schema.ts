@@ -121,10 +121,12 @@ export interface BundledExtensionsConfig {
 }
 
 export type PromptSuggestionSwitchMode = "on" | "manual" | "off";
+export type PromptSuggestionInlineMode = "auto" | "local" | "off";
 
 export interface PromptSuggestionConfig {
   enabled: boolean;
   mode?: PromptSuggestionSwitchMode;
+  inline?: PromptSuggestionInlineMode;
   model?: string;
 }
 

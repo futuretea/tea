@@ -63,9 +63,10 @@ export interface PromptSuggestionEditorBridge {
   matchPrefixSuggestion?(typed: string): PromptSuggestionPrefixMatch | undefined;
   getLoadingPlaceholder?(): string | undefined;
   shouldShowOffHint?(): boolean;
-  markAccepted?(): void;
+  markAccepted?(typed?: string, fullText?: string): void;
   triggerManual?(): boolean;
-  dismiss?(): void;
+  dismiss?(typed?: string): void;
+  onDraftChange?(text: string, meta?: { readonly userTyped?: boolean }): void;
 }
 
 interface GenerationInput {
