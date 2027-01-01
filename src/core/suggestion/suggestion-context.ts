@@ -1,4 +1,4 @@
-import { sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
+import { sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../guard/secret-redact.js";
 
 export type PromptSuggestionMode = "main" | "btw";
@@ -130,10 +130,12 @@ export function sanitizeSuggestionText(raw: string): string {
 }
 
 function sanitizeAndRedactField(raw: string, maxChars: number): string {
-  const clean = sanitizeSuggestionText(raw).replace(/\s+/g, " ");
-  const redacted = redactHighConfidenceSecrets(clean).text.trim();
-  if (redacted.length <= maxChars) return redacted;
-  return `${redacted.slice(0, Math.max(1, maxChars - 1))}…`;
+  const multiline = sanitizeTerminalMultilineText(raw);
+  const redacted = redactHighConfidenceSecrets(multiline).text;
+  const clean = sanitizeTerminalInlineText(redacted);
+  const finalText = redactHighConfidenceSecrets(clean).text;
+  if (finalText.length <= maxChars) return finalText;
+  return `${finalText.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
 function pushUniqueBounded(target: string[], value: string, limit: number): boolean {
@@ -225,7 +227,8 @@ function recordEditCall(call: RecordedToolCall, isError: boolean, acc: Footprint
 
 function recordShellCall(call: RecordedToolCall, isError: boolean, acc: FootprintAccumulator): void {
   const rawCmd = typeof call.args.command === "string" ? call.args.command : "";
-  const firstLine = rawCmd.split(/\r?\n/u).find((line) => line.trim().length > 0) ?? "";
+  const redactedCmd = redactHighConfidenceSecrets(sanitizeTerminalMultilineText(rawCmd)).text;
+  const firstLine = redactedCmd.split(/\r?\n/u).find((line) => line.trim().length > 0) ?? "";
   const cleanCmd = sanitizeAndRedactField(firstLine, MAX_CMD_CHARS);
   const recorded = cleanCmd
     ? pushUniqueBounded(acc.shellCommands, `${cleanCmd} (${isError ? "failed" : "ok"})`, MAX_SHELL_COMMANDS)

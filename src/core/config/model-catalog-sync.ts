@@ -1,5 +1,5 @@
 import { type SubagentEffort, VALID_SUBAGENT_EFFORTS } from "../config-schema.js";
-import { hasUnsafeTerminalChars, sanitizeTerminalInlineText } from "../guard/terminal-sanitize.js";
+import { hasUnsafeTerminalChars, sanitizeTerminalInlineText, sanitizeTerminalMultilineText } from "../guard/terminal-sanitize.js";
 import { redactHighConfidenceSecrets } from "../guard/secret-redact.js";
 
 export {
@@ -70,11 +70,12 @@ function collectSecretTokens(apiKey?: string, headers?: Readonly<Record<string, 
 }
 
 function sanitizeErrorSnippet(raw: string, secrets: readonly string[] = []): string {
-  let cleaned = sanitizeTerminalInlineText(raw);
+  let cleaned = sanitizeTerminalMultilineText(raw);
   for (const secret of secrets) {
     cleaned = cleaned.split(secret).join("[REDACTED]");
   }
   cleaned = redactHighConfidenceSecrets(cleaned).text;
+  cleaned = sanitizeTerminalInlineText(cleaned);
   return cleaned.length > 200 ? `${cleaned.slice(0, 197)}...` : cleaned;
 }
 

@@ -519,6 +519,42 @@ describe("prompt suggestion context builder and validator", () => {
     expect(builtMain.prompt).not.toContain(secret);
     expect(builtMain.prompt).toContain("/plan");
 
+    // Truncated multi-line PEM private keys in tool call arguments MUST be fully redacted before newline flattening
+    const truncatedPem = [
+      ["-----BEGIN", "PRIVATE KEY-----"].join(" "),
+      "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7SUGGESTKEY1A",
+      "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7SUGGESTKEY2B",
+    ].join("\n");
+    const pemEntries: PromptSuggestionEntryLike[] = [
+      { type: "message", message: { role: "user", content: "Check key handling" } },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [
+            { type: "toolCall", id: "p1", name: "edit", arguments: { path: `src/${truncatedPem}` } },
+            { type: "toolCall", id: "p2", name: "bash", arguments: { command: `\n${truncatedPem}\necho ok` } },
+            { type: "toolCall", id: "p3", name: "subagent", arguments: { agent: truncatedPem } },
+          ],
+        },
+      },
+      { type: "message", message: { role: "toolResult", toolCallId: "p1", toolName: "edit", isError: false, content: "" } },
+      { type: "message", message: { role: "toolResult", toolCallId: "p2", toolName: "bash", isError: false, content: "" } },
+      { type: "message", message: { role: "toolResult", toolCallId: "p3", toolName: "subagent", isError: false, content: "" } },
+      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Checked." }] } },
+    ];
+    const pemFootprint = extractLastTurnActionFootprint(pemEntries);
+    const pemBuilt = buildRecentConversationPromptFromEntries(pemEntries, { mode: "main" });
+    const serializedPemFootprint = JSON.stringify(pemFootprint);
+    expect(serializedPemFootprint).not.toContain("MIIEvQIBAD");
+    expect(serializedPemFootprint).not.toContain("SUGGESTKEY1A");
+    expect(serializedPemFootprint).not.toContain("SUGGESTKEY2B");
+    expect(pemBuilt.prompt).not.toContain("MIIEvQIBAD");
+    expect(pemBuilt.prompt).not.toContain("SUGGESTKEY1A");
+    expect(pemBuilt.prompt).not.toContain("SUGGESTKEY2B");
+    expect(pemFootprint?.editedPaths[0]).toBe("src/[REDACTED:secret/pem-private-key]");
+
     // Lexical Top-3 high-threshold skill ranking rescues matching skills and excludes 0-score filler
     const manySkills = [
       ...Array.from({ length: 45 }, (_, i) => ({

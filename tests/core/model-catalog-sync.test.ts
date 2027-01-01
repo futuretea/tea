@@ -159,6 +159,28 @@ describe("model-catalog-sync", () => {
     expect(bigRes.ok).toBe(false);
     expect(cancelled).toBe(true);
     if (!bigRes.ok) expect(bigRes.error).toContain("exceeded");
+
+    // Truncated multi-line PEM private key in HTTP error body MUST be fully redacted before newline flattening
+    const truncatedPem = [
+      ["-----BEGIN", "PRIVATE KEY-----"].join(" "),
+      "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7TESTKEYLINE1",
+      "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7TESTKEYLINE2",
+    ].join("\n");
+    const pemErrorFetch: typeof fetch = (async () =>
+      new Response(`Upstream failed:\n${truncatedPem}\n`, { status: 500 })) as typeof fetch;
+    const pemRes = await fetchProviderRemoteModels({
+      provider: "kimi-coding",
+      baseUrl: "https://api.kimi.com/coding/v1",
+      apiKey: "sk-kimi-secret-token-value",
+      fetchImpl: pemErrorFetch,
+    });
+    expect(pemRes.ok).toBe(false);
+    if (!pemRes.ok) {
+      expect(pemRes.error).toContain("HTTP 500");
+      expect(pemRes.error).toContain("[REDACTED:secret/pem-private-key]");
+      expect(pemRes.error).not.toContain("TESTKEYLINE1");
+      expect(pemRes.error).not.toContain("TESTKEYLINE2");
+    }
   });
 
   it("maps Kimi-style remote metadata, handles edge cases, and inherits template defaults", () => {
