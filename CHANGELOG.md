@@ -2,6 +2,12 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.30.1] - 2027-01-01
+
+- Fix atomic session team switching and `/plan` exit model restoration: validate target team leader models and complete main-session model switches before committing `tea-team-selection`, badges, advisor overrides, or `tea:team-changed` events so unauthenticated or failing switches leave prior state untouched and report explicit errors (including pinning failed `TEA_TEAM` startups cleanly); unify normal and deferred team leader target resolution, track `deferredLeaderSwitch` on `PlanBranchState`, restore the active team's leader or `settings.json` default model when teams changed during `/plan` Worker execution while preserving prior-model restoration when unchanged, and surface restoration auth/switch errors without trapping `/plan exit`.
+- Isolate multi-provider parallel rate limiting and share parent-child route model health: split parallel subagent 429 cooldowns and AIMD concurrency throttling by quota scope (`provider + baseUrl` / route key) while enforcing the global `maxConcurrency` ceiling and preventing head-of-line blocking or waiter deadlocks; share the parent session's `RouteModelHealthTracker` with explicit virtual-route and unwrapped inherited-route subagents so already-cooled models are avoided without cross-parent leakage.
+- Unify in-memory and persisted subagent history display with live spill-artifact validation and bounded storage: validate `output.log` artifacts via `lstatSync` (rejecting deleted files and symlinks), replace cleaned-up or evicted spill paths in both artifact lists and inline summaries with explicit expiry notices while keeping bounded summaries across `/agents history` and the `/agents` TUI dashboard, and enforce secret-redacted-first size bounds on stored prompts, summaries, and artifact lists.
+
 ## [0.30.0] - 2027-01-01
 
 - Harden routing and team profile scheduling: canonicalize bare and mixed-case provider/model references across route validation, health cooldowns, retry escalation, `/route status`, and cost stats; guard dynamic team role alias lookups with `Object.hasOwn`; fall back cleanly to `settings.json` default models when switching to default or leaderless team profiles without mutating global settings; and skip global `team.leader` back-sync when cleared via a local tombstone.
