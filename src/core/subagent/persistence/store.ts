@@ -101,13 +101,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const FORBIDDEN_RUN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function createEmptyRunsMap(): Record<string, PersistedSubagentRunRecord> {
+  return Object.create(null) as Record<string, PersistedSubagentRunRecord>;
+}
+
+function getOwnRun(
+  runs: Record<string, PersistedSubagentRunRecord>,
+  key: string,
+): PersistedSubagentRunRecord | undefined {
+  if (!key || FORBIDDEN_RUN_KEYS.has(key) || !Object.hasOwn(runs, key)) return undefined;
+  return runs[key];
+}
+
 function parsePersistedIndex(raw: Record<string, unknown>): {
   runs: Record<string, PersistedSubagentRunRecord>;
   expiredIds: string[];
 } {
-  const runs: Record<string, PersistedSubagentRunRecord> = {};
+  const runs = createEmptyRunsMap();
   if (isRecord(raw.runs)) {
     for (const [k, v] of Object.entries(raw.runs)) {
+      if (FORBIDDEN_RUN_KEYS.has(k)) continue;
       if (isRecord(v) && typeof v.id === "string" && typeof v.cwd === "string" && typeof v.expiresAt === "number") {
         runs[k] = v as unknown as PersistedSubagentRunRecord;
       }
@@ -218,11 +233,11 @@ export class SubagentPersistenceStore {
 
   private readIndexSafe(): { runs: Record<string, PersistedSubagentRunRecord>; expiredIds: string[] } {
     try {
-      if (!validateRegularFileNoSymlink(this.indexPath).ok) return { runs: {}, expiredIds: [] };
+      if (!validateRegularFileNoSymlink(this.indexPath).ok) return { runs: createEmptyRunsMap(), expiredIds: [] };
       const parsed = JSON.parse(readFileSync(this.indexPath, "utf8")) as unknown;
-      return isRecord(parsed) ? parsePersistedIndex(parsed) : { runs: {}, expiredIds: [] };
+      return isRecord(parsed) ? parsePersistedIndex(parsed) : { runs: createEmptyRunsMap(), expiredIds: [] };
     } catch {
-      return { runs: {}, expiredIds: [] };
+      return { runs: createEmptyRunsMap(), expiredIds: [] };
     }
   }
 
@@ -316,10 +331,10 @@ export class SubagentPersistenceStore {
 
   markRunTerminal(runId: string, status: "aborted" | "error", errorSummary?: string): void {
     const key = runId.trim().replace(/^#/, "").toLowerCase();
-    if (!key) return;
+    if (!key || FORBIDDEN_RUN_KEYS.has(key)) return;
     const safeSummary = errorSummary ? redactPersistedText(errorSummary) : undefined;
     this.mutateIndex((runs, _expiredIds, nowMs) => {
-      const existing = runs[key];
+      const existing = getOwnRun(runs, key);
       if (!existing || existing.status !== "running") return undefined;
       runs[key] = {
         ...existing,
@@ -339,6 +354,7 @@ export class SubagentPersistenceStore {
     readonly context?: SubagentPersistenceContext;
   }): void {
     const key = args.id.toLowerCase();
+    if (!key || FORBIDDEN_RUN_KEYS.has(key)) return;
     const redactedPrompt = redactPersistedText(args.prompt);
     const canonicalCwd = canonicalizePathSafe(args.cwd);
     const promptHash = computeSubagentPromptHash(args.prompt);
@@ -365,13 +381,14 @@ export class SubagentPersistenceStore {
   saveRun(entry: PersistedSubagentEntrySnapshot, context?: SubagentPersistenceContext): void {
     const nowMs = this.now();
     const key = entry.id.toLowerCase();
+    if (!key || FORBIDDEN_RUN_KEYS.has(key)) return;
     const checkpointFile = this.writeCheckpointSafe(entry.id, entry.messages, nowMs);
     const redactedPrompt = redactPersistedText(entry.prompt);
     const redactedSummary = redactPersistedText(entry.summary);
     const canonicalCwd = canonicalizePathSafe(entry.cwd);
     const artifacts = extractSubagentArtifactRefs(redactedSummary, context?.artifacts);
     this.mutateIndex((runs, expiredIds, currentNow) => {
-      const existing = runs[key];
+      const existing = getOwnRun(runs, key);
       const idx = expiredIds.indexOf(key);
       if (idx >= 0) expiredIds.splice(idx, 1);
       const record = buildSavedRunRecord({
@@ -386,7 +403,7 @@ export class SubagentPersistenceStore {
   getRecord(rawId: string): PersistedSubagentRunRecord | undefined {
     const key = rawId.trim().replace(/^#/, "").toLowerCase();
     if (!key) return undefined;
-    const rec = this.readIndexSafe().runs[key];
+    const rec = getOwnRun(this.readIndexSafe().runs, key);
     return rec && this.now() < rec.expiresAt ? rec : undefined;
   }
 
@@ -427,7 +444,7 @@ export class SubagentPersistenceStore {
     if (!key) return { ok: false, code: "not_found", error: `Unknown subagent run "${rawId}".` };
     const nowMs = this.now();
     const { runs, expiredIds } = this.readIndexSafe();
-    const rec = runs[key];
+    const rec = getOwnRun(runs, key);
     if (!rec) {
       return expiredIds.includes(key)
         ? { ok: false, code: "expired", error: `Persisted subagent run "${rawId}" has expired and is no longer recoverable.` }

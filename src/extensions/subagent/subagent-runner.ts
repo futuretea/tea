@@ -5,6 +5,7 @@ import {
   type ParallelReadonlySubagentsResult,
   formatParallelSubagentOutput,
   formatParallelSubagentProgress,
+  prepareParallelSubagentBody,
   runParallelReadonlySubagents,
 } from "../../core/subagent-parallel.js";
 import type { SubagentLiveProgress } from "../../core/subagent/activity-log.js";
@@ -34,6 +35,7 @@ import {
   loadSubagentRuntimeContext,
   prepareSubagentRequest,
 } from "./subagent-request.js";
+import { prepareSubagentOutputBody } from "./subagent-slash.js";
 import {
   createInitialSubagentProgress,
   createSingleActivityUpdater,
@@ -163,18 +165,15 @@ function finalizeForegroundSubagentOutcome(params: {
     const staleResult = stripInternalSubagentResult(params.rawResult);
     return { text: formatSubagentOutput(params.toolLabel, staleResult, params.skipped), result: staleResult, stale: true };
   }
+  const prepared = prepareSubagentOutputBody(params.rawResult);
   const publicResult = persistRunHistory(params.historyStore, params.rawResult, {
-    prompt: params.prompt, cwd: params.cwd, resumedId: params.resumedId,
-    runId: params.runId, parentSessionId: params.parentSessionId, parentToolCallId: params.parentToolCallId,
+    prompt: params.prompt, cwd: params.cwd, resumedId: params.resumedId, runId: params.runId,
+    parentSessionId: params.parentSessionId, parentToolCallId: params.parentToolCallId,
+    ...(prepared.spillArtifact ? { artifacts: [prepared.spillArtifact] } : {}),
   });
   if (params.rawResult.mutated) params.onWorkspaceMutated?.();
   recordSubagentUsage(params.pi, publicResult, "subagent");
-  return {
-    text: formatSubagentOutput(params.toolLabel, publicResult, params.skipped),
-    result: publicResult,
-    completedRunId: publicResult.runId,
-    ...(publicResult.status === "error" ? { isError: true } : {}),
-  };
+  return { text: formatSubagentOutput(params.toolLabel, publicResult, params.skipped, prepared.body), result: publicResult, completedRunId: publicResult.runId, ...(publicResult.status === "error" ? { isError: true } : {}) };
 }
 
 function upsertDockRun(
@@ -420,22 +419,22 @@ export async function executeParallelReadonlySubagents(args: {
     });
     const batchId = scope.isCurrent() ? args.historyStore.beginBatch() : undefined;
     const parentSessionId = readParentSessionId(args.ctx);
+    const preformattedBodies: string[] = [];
     const publicResults = rawResult.results.map((item, idx) => {
+      const prepared = prepareParallelSubagentBody(item.result);
+      preformattedBodies.push(prepared.body);
       if (!scope.isCurrent()) return { ...item, result: stripInternalSubagentResult(item.result) };
       const saved = persistRunHistory(args.historyStore, item.result, {
         prompt: specs[idx]?.request.prompt ?? "", cwd: args.ctx.cwd,
         ...(batchId ? { batchId } : {}), ...(parentSessionId ? { parentSessionId } : {}),
+        ...(prepared.spillArtifact ? { artifacts: [prepared.spillArtifact] } : {}),
       });
       recordSubagentUsage(args.pi, saved, "subagent");
       return { ...item, result: saved };
     });
     savedRunIds = scope.isCurrent() ? publicResults.map((item) => item.result.runId) : undefined;
     const publicSuite: ParallelReadonlySubagentsResult = { ...rawResult, results: publicResults };
-    return {
-      text: formatParallelSubagentOutput(publicSuite),
-      result: publicSuite,
-      ...(publicSuite.completed === 0 ? { isError: true } : {}),
-    };
+    return { text: formatParallelSubagentOutput(publicSuite, preformattedBodies), result: publicSuite, ...(publicSuite.completed === 0 ? { isError: true } : {}) };
   } finally {
     scope.dispose();
     tracked.finishAll(savedRunIds);

@@ -45,7 +45,9 @@ import { reconcileRegisteredRoutes, registerRouterExtension } from "../../src/ex
 import { registerTeaLensExtension, TEA_WORKSPACE_REWOUND_EVENT } from "../../src/extensions/session/lens/index.js";
 import { BackgroundSubagentManager } from "../../src/extensions/subagent/background-manager.js";
 import { ForegroundSubagentTracker } from "../../src/extensions/subagent/foreground-tracker.js";
-import { executeSubagentToolCall } from "../../src/extensions/subagent/subagent-runner.js";
+import { executeParallelReadonlySubagents, executeSubagentToolCall } from "../../src/extensions/subagent/subagent-runner.js";
+import * as subagentPolicy from "../../src/core/subagent-policy.js";
+import { cleanupSpilledOutputs, truncateHeadTail } from "../../src/core/guard/output-truncation.js";
 import { handleSubagentSlashCommand, persistRunHistory, resolveResumeTarget } from "../../src/extensions/subagent/subagent-ui.js";
 import { SessionModelRuntimeCache } from "../../src/core/guard/session/usage-bridge.js";
 
@@ -775,6 +777,213 @@ describe("P1 #3: cross-process subagent persistence, read-only recovery, write o
     const corruptStore = new SubagentPersistenceStore(corruptHome);
     corruptStore.recordDispatchStarted({ id: "c-1", role: "a", capability: "readonly", cwd: repo, prompt: "x" });
     expect(readFileSync(corruptIndex, "utf8")).toBe("{corrupt json");
+  });
+
+  it("extracts real truncateHeadTail output.log spill refs and records artifacts across foreground, parallel, and background subagents without double-spilling", async () => {
+    const teaHome = makeTempDir("tea-p1-spill-home-");
+    const repo = makeTempDir("tea-p1-spill-repo-");
+    const env = { ...process.env, TEA_HOME: teaHome };
+    const oversized = `HEAD_MARKER\n${"x".repeat(20_000)}\nTAIL_MARKER`;
+
+    try {
+      // 1. Unit check: extractSubagentArtifactRefs recognizes real truncateHeadTail output.log paths
+      const truncated = truncateHeadTail(oversized, { maxChars: 1_000, spillPrefix: "tea-subagent" });
+      expect(truncated.truncated).toBe(true);
+      expect(truncated.fullOutputPath).toMatch(/tea-subagent-[A-Za-z0-9._-]+\/output\.log$/);
+      expect(extractSubagentArtifactRefs(truncated.text)).toEqual([
+        { kind: "spill", path: truncated.fullOutputPath!, label: "spilled output" },
+      ]);
+
+      // 2. Foreground, parallel, and background subagents persist exact single spill artifact path
+      const persistence = new SubagentPersistenceStore(teaHome);
+      const historyStore = new SubagentRunHistoryStore({ persistence });
+      const fgTracker = new ForegroundSubagentTracker();
+      const model = { provider: "openai", id: "gpt-5", api: "openai-responses", reasoning: true };
+      const ctx = {
+        cwd: repo,
+        hasUI: false,
+        mode: "print",
+        model,
+        modelRegistry: { getAll: () => [model], hasConfiguredAuth: () => true },
+        sessionManager: { getSessionId: () => "spill-sess", getBranch: () => [], getEntries: () => [] },
+        ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {} },
+      } as unknown as ExtensionContext;
+      const bgDelivered: Array<{ content: string; details?: { runId?: string } }> = [];
+      let resolveBgDone!: () => void;
+      const bgDone = new Promise<void>((r) => { resolveBgDone = r; });
+      const pi = {
+        sendMessage: (msg: { content: string; details?: { runId?: string } }) => {
+          bgDelivered.push(msg);
+          resolveBgDone();
+        },
+        appendUsage: () => {},
+        getThinkingLevel: () => "medium",
+      } as unknown as ExtensionAPI;
+      const runtimeCache = new SessionModelRuntimeCache(() => Promise.resolve({} as never));
+
+      const fakeOversizedRunner = async (req: subagentPolicy.SubagentRequest): Promise<subagentPolicy.SubagentResult> => ({
+        status: "completed",
+        summary: oversized,
+        turnsUsed: 1,
+        durationMs: 25,
+        toolsAllowed: ["read"],
+        capability: req.capability ?? "readonly",
+        agent: req.agentName,
+        loadedSkills: [],
+        mutated: false,
+        messages: [{ role: "user", content: req.prompt }, { role: "assistant", content: [{ type: "text", text: "done" }] }],
+      });
+      const bgManager = new BackgroundSubagentManager(new Map(), { runSubagentImpl: fakeOversizedRunner });
+      const runSpy = vi.spyOn(subagentPolicy, "runSubagent").mockImplementation(fakeOversizedRunner);
+
+      try {
+        // 2a. Foreground single
+        const fgRes = await executeSubagentToolCall({
+          toolCallId: "tc-fg-spill",
+          params: { prompt: "fg huge output" },
+          foregroundTracker: fgTracker,
+          historyStore,
+          ctx,
+          env,
+          pi,
+          runtimeCache,
+          bgManager,
+          consumePreQueuedSteer: () => false,
+        });
+        const fgRunId = (fgRes.details as { runId?: string })?.runId;
+        expect(fgRunId).toBeTruthy();
+        const fgRec = persistence.getRecord(fgRunId!);
+        expect(fgRec?.artifacts).toHaveLength(1);
+        expect(fgRec?.artifacts[0]?.kind).toBe("spill");
+        expect(fgRec?.artifacts[0]?.path).toMatch(/tea-subagent-[A-Za-z0-9._-]+\/output\.log$/);
+        expect(fgRes.content[0]?.text).toContain(fgRec!.artifacts[0]!.path);
+
+        // 2b. Parallel readonly
+        const parRes = await executeParallelReadonlySubagents({
+          tasks: [{ id: "p1", prompt: "parallel huge output" }],
+          foregroundTracker: fgTracker,
+          historyStore,
+          ctx,
+          env,
+          pi,
+          runtimeCache,
+        });
+        const parRunId = parRes.result?.results[0]?.result.runId;
+        expect(parRunId).toBeTruthy();
+        const parRec = persistence.getRecord(parRunId!);
+        expect(parRec?.artifacts).toHaveLength(1);
+        expect(parRec?.artifacts[0]?.path).toMatch(/tea-subagent-[A-Za-z0-9._-]+\/output\.log$/);
+        expect(parRes.text).toContain(parRec!.artifacts[0]!.path);
+
+        // 2c. Background
+        const bgLaunched = bgManager.launch({
+          request: { prompt: "bg huge output", cwd: repo, agentDir: teaHome, capability: "readonly", model },
+          skipped: [],
+          ctx,
+          pi,
+          env,
+          historyStore,
+          runtimeCache,
+          parentSessionId: "spill-sess",
+          parentToolCallId: "tc-bg-spill",
+        });
+        expect(bgLaunched.ok).toBe(true);
+        await bgDone;
+        const bgRunId = bgDelivered[0]?.details?.runId;
+        expect(bgRunId).toBeTruthy();
+        const bgRec = persistence.getRecord(bgRunId!);
+        expect(bgRec?.artifacts).toHaveLength(1);
+        expect(bgRec?.artifacts[0]?.path).toMatch(/tea-subagent-[A-Za-z0-9._-]+\/output\.log$/);
+        expect(bgDelivered[0]?.content).toContain(bgRec!.artifacts[0]!.path);
+      } finally {
+        runSpy.mockRestore();
+      }
+    } finally {
+      cleanupSpilledOutputs();
+    }
+  });
+
+  it("enforces recoverRun cwd_mismatch, agent_mismatch, missing/corrupt/symlinked checkpoint rejections, and allows retry after 0-turn failed dispatch", () => {
+    const teaHome = makeTempDir("tea-p1-sub-iso-home-");
+    const repoA = makeTempDir("tea-p1-sub-iso-a-");
+    const repoB = makeTempDir("tea-p1-sub-iso-b-");
+    const persistence = new SubagentPersistenceStore(teaHome);
+    const store = new SubagentRunHistoryStore({ persistence });
+
+    const saved = persistRunHistory(
+      store,
+      {
+        status: "completed",
+        summary: "ok",
+        turnsUsed: 1,
+        durationMs: 20,
+        toolCalls: 1,
+        toolsAllowed: ["read"],
+        capability: "readonly",
+        agent: "research",
+        loadedSkills: [],
+        mutated: false,
+        messages: [{ role: "user", content: "hi" }, { role: "assistant", content: [{ type: "text", text: "ok" }] }],
+      },
+      { prompt: "inspect", cwd: repoA, parentSessionId: "s-iso", parentToolCallId: "tc-ok" },
+    );
+
+    // Cross-workspace cwd_mismatch rejected
+    const cwdMismatch = persistence.recoverRun(saved.runId!, { cwd: repoB });
+    expect(cwdMismatch.ok).toBe(false);
+    if (!cwdMismatch.ok) expect(cwdMismatch.code).toBe("cwd_mismatch");
+
+    // Cross-role agent_mismatch rejected
+    const agentMismatch = persistence.recoverRun(saved.runId!, { cwd: repoA, requestedAgent: "code-reviewer" });
+    expect(agentMismatch.ok).toBe(false);
+    if (!agentMismatch.ok) expect(agentMismatch.code).toBe("agent_mismatch");
+
+    // Corrupt checkpoint rejected as missing_checkpoint
+    const ckptPath = join(teaHome, "subagent-runs", "checkpoints", `${saved.runId}.json`);
+    writeFileSync(ckptPath, "{not valid json", "utf8");
+    const corruptCkpt = persistence.recoverRun(saved.runId!, { cwd: repoA });
+    expect(corruptCkpt.ok).toBe(false);
+    if (!corruptCkpt.ok) expect(corruptCkpt.code).toBe("missing_checkpoint");
+
+    // Symlinked checkpoint rejected as missing_checkpoint
+    const externalCkpt = join(teaHome, "external-ckpt.json");
+    writeFileSync(externalCkpt, JSON.stringify({ version: 1, id: saved.runId, savedAt: Date.now(), messages: [{ role: "user", content: "evil" }] }), "utf8");
+    rmSync(ckptPath, { force: true });
+    symlinkSync(externalCkpt, ckptPath);
+    const symCkpt = persistence.recoverRun(saved.runId!, { cwd: repoA });
+    expect(symCkpt.ok).toBe(false);
+    if (!symCkpt.ok) expect(symCkpt.code).toBe("missing_checkpoint");
+
+    // Deleted checkpoint rejected as missing_checkpoint
+    rmSync(ckptPath, { force: true });
+    const deletedCkpt = persistence.recoverRun(saved.runId!, { cwd: repoA });
+    expect(deletedCkpt.ok).toBe(false);
+    if (!deletedCkpt.ok) expect(deletedCkpt.code).toBe("missing_checkpoint");
+
+    // 0-turn startup error (didWork === false) must NOT block duplicate-dispatch retry
+    const failedZeroWork = store.allocateRunId("research");
+    store.recordDispatchStarted({
+      id: failedZeroWork,
+      role: "research",
+      agent: "research",
+      capability: "readonly",
+      cwd: repoA,
+      prompt: "retryable startup failure",
+      context: { parentSessionId: "s-iso", parentToolCallId: "tc-zero-work" },
+    });
+    store.markPersistedRunTerminal(failedZeroWork, "error", "model auth transient failure");
+    expect(
+      persistence.findDuplicateDispatch({ parentSessionId: "s-iso", parentToolCallId: "tc-zero-work" }),
+    ).toBeUndefined();
+
+    // Object.prototype keys must return not_found/undefined cleanly without throwing TypeError
+    for (const protoId of ["constructor", "__proto__", "prototype", "toString"]) {
+      expect(persistence.getRecord(protoId)).toBeUndefined();
+      const protoRecover = persistence.recoverRun(protoId, { cwd: repoA });
+      expect(protoRecover.ok).toBe(false);
+      if (!protoRecover.ok) expect(protoRecover.code).toBe("not_found");
+      expect(() => persistence.markRunTerminal(protoId, "aborted")).not.toThrow();
+    }
   });
 });
 

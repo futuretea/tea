@@ -14,7 +14,7 @@ import {
   hasSharedParallelCacheGroup,
   isRateLimitErrorMessage,
 } from "./subagent/parallel-scheduler.js";
-import { formatSubagentPartialBody } from "./subagent/run-history.js";
+import { type SubagentArtifactRef, formatSubagentPartialBody } from "./subagent/run-history.js";
 import {
   type SubagentActivityEvent,
   type SubagentRequest,
@@ -468,9 +468,35 @@ export function formatParallelSubagentProgress(progress: ParallelSubagentsProgre
 
 const MAX_PARALLEL_SUBAGENT_SUMMARY_CHARS = 6_000;
 
-export function formatParallelSubagentOutput(res: ParallelReadonlySubagentsResult): string {
+export function prepareParallelSubagentBody(result: SubagentResult): {
+  readonly body: string;
+  readonly spillArtifact?: SubagentArtifactRef;
+} {
+  const redactedSummary = result.summary ? redactHighConfidenceSecrets(result.summary).text : "";
+  const redactedError = result.error ? redactHighConfidenceSecrets(result.error).text : undefined;
+  const truncated = redactedSummary
+    ? truncateHeadTail(redactedSummary, { maxChars: MAX_PARALLEL_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" })
+    : undefined;
+  const body =
+    formatSubagentPartialBody(result.status, truncated?.text ?? "", redactedError, {
+      turnsUsed: result.turnsUsed,
+      toolCalls: result.toolCalls,
+      steps: result.steps,
+      lastStopReason: result.lastStopReason,
+      mutated: result.mutated,
+    }) || "(no summary returned)";
+  return {
+    body,
+    ...(truncated?.fullOutputPath ? { spillArtifact: { kind: "spill" as const, path: truncated.fullOutputPath, label: "spilled output" } } : {}),
+  };
+}
+
+export function formatParallelSubagentOutput(
+  res: ParallelReadonlySubagentsResult,
+  preformattedBodies?: ReadonlyArray<string>,
+): string {
   const header = `[parallel_readonly_subagents] total=${res.total} completed=${res.completed} failed=${res.failed} concurrency=${res.maxConcurrency} durationMs=${res.durationMs}`;
-  const blocks = res.results.map(({ id, result, skippedSkills }) => {
+  const blocks = res.results.map(({ id, result, skippedSkills }, idx) => {
     const meta = [
       `## [${id}]`,
       result.runId ? `runId=${result.runId}` : undefined,
@@ -489,19 +515,7 @@ export function formatParallelSubagentOutput(res: ParallelReadonlySubagentsResul
       skippedSkills.length > 0
         ? `\nSkipped skills: ${skippedSkills.map((s) => `${s.name} (${s.reason})`).join(", ")}`
         : "";
-    const redactedSummary = result.summary ? redactHighConfidenceSecrets(result.summary).text : "";
-    const redactedError = result.error ? redactHighConfidenceSecrets(result.error).text : undefined;
-    const boundedSummary = redactedSummary
-      ? truncateHeadTail(redactedSummary, { maxChars: MAX_PARALLEL_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" }).text
-      : "";
-    const body =
-      formatSubagentPartialBody(result.status, boundedSummary, redactedError, {
-        turnsUsed: result.turnsUsed,
-        toolCalls: result.toolCalls,
-        steps: result.steps,
-        lastStopReason: result.lastStopReason,
-        mutated: result.mutated,
-      }) || "(no summary returned)";
+    const body = preformattedBodies?.[idx] ?? prepareParallelSubagentBody(result).body;
     return `${meta}${warnings}\n\n${body}`;
   });
   return `${header}\n\n${blocks.join("\n\n---\n\n")}`;

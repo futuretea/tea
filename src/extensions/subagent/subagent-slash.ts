@@ -5,6 +5,7 @@ import { redactHighConfidenceSecrets } from "../../core/guard/secret-redact.js";
 import { clipRedactedPreview, sanitizeRedactedMultilineText } from "../../core/guard/redacted-preview.js";
 import { sanitizeSubagentDisplayText, sumSubagentUsageTokens } from "../../core/subagent/activity-log.js";
 import {
+  type SubagentArtifactRef,
   type SubagentRunHistoryEntry,
   type SubagentRunHistoryStore,
   formatSubagentPartialBody,
@@ -488,27 +489,34 @@ export async function handleSubagentSlashCommand(args: SubagentSlashArgs): Promi
   await runAndNotifySlashSubagent(args.ctx, notice, args.runTask, { agent: parsed.agent, prompt: parsed.prompt }, args.publishResultCard);
 }
 
-function formatSubagentBody(res: SubagentResult): string {
+export function prepareSubagentOutputBody(res: SubagentResult): {
+  readonly body: string;
+  readonly spillArtifact?: SubagentArtifactRef;
+} {
   const redactedSummary = res.summary ? redactHighConfidenceSecrets(res.summary).text : "";
   const redactedError = res.error ? redactHighConfidenceSecrets(res.error).text : undefined;
-  const bounded = redactedSummary
-    ? truncateHeadTail(redactedSummary, { maxChars: MAX_SINGLE_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" }).text
-    : "";
-  return (
-    formatSubagentPartialBody(res.status, bounded, redactedError, {
+  const truncated = redactedSummary
+    ? truncateHeadTail(redactedSummary, { maxChars: MAX_SINGLE_SUBAGENT_SUMMARY_CHARS, spillPrefix: "tea-subagent" })
+    : undefined;
+  const body =
+    formatSubagentPartialBody(res.status, truncated?.text ?? "", redactedError, {
       turnsUsed: res.turnsUsed,
       toolCalls: res.toolCalls,
       steps: res.steps,
       lastStopReason: res.lastStopReason,
       mutated: res.mutated,
-    }) || "(no summary returned)"
-  );
+    }) || "(no summary returned)";
+  return {
+    body,
+    ...(truncated?.fullOutputPath ? { spillArtifact: { kind: "spill" as const, path: truncated.fullOutputPath, label: "spilled output" } } : {}),
+  };
 }
 
 export function formatSubagentOutput(
   toolLabel: string,
   res: SubagentResult,
   skippedSkills: ReadonlyArray<{ name: string; reason: string }> = [],
+  preformattedBody?: string,
 ): string {
   const parts = [
     `[${toolLabel}]`,
@@ -527,6 +535,6 @@ export function formatSubagentOutput(
     skippedSkills.length > 0
       ? `\nSkipped skills: ${skippedSkills.map((s) => `${s.name} (${s.reason})`).join(", ")}`
       : "";
-  const body = formatSubagentBody(res);
+  const body = preformattedBody ?? prepareSubagentOutputBody(res).body;
   return `${parts.join(" ")}${warnings}\n\n${body}`;
 }

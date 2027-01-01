@@ -26,6 +26,7 @@ import {
   notifyUiSafe,
   registerBackgroundSubagentRenderer,
 } from "./background-delivery.js";
+import { prepareSubagentOutputBody } from "./subagent-slash.js";
 import {
   createSingleActivityUpdater,
   formatSubagentOutput,
@@ -435,6 +436,7 @@ export class BackgroundSubagentManager {
     historyStore: SubagentRunHistoryStore;
   }): Promise<void> {
     let publicResult: SubagentResult | undefined;
+    let preparedBody: string | undefined;
     try {
       const raw = await params.runPromise;
       if (this.sessionEpoch !== params.startEpoch) {
@@ -442,6 +444,8 @@ export class BackgroundSubagentManager {
         return;
       }
       if (raw.mutated) this.onWorkspaceMutated?.();
+      const prepared = prepareSubagentOutputBody(raw);
+      preparedBody = prepared.body;
       publicResult = persistRunHistory(params.historyStore, raw, {
         prompt: params.request.prompt,
         cwd: params.ctx.cwd,
@@ -449,6 +453,7 @@ export class BackgroundSubagentManager {
         runId: params.runId,
         parentSessionId: params.parentSessionId,
         parentToolCallId: params.parentToolCallId,
+        ...(prepared.spillArtifact ? { artifacts: [prepared.spillArtifact] } : {}),
       });
       this.recordCompletedHistoryId(params.entry.id, publicResult.runId);
       recordSubagentUsage(params.pi, publicResult, "subagent");
@@ -485,7 +490,7 @@ export class BackgroundSubagentManager {
       notifyUiSafe(params.ctx, `Background subagent #${params.entry.id} stopped.`);
       return;
     }
-    const output = formatSubagentOutput("subagent", publicResult, params.skipped);
+    const output = formatSubagentOutput("subagent", publicResult, params.skipped, preparedBody);
     const content = `[background ${params.entry.id} finished]\n${output}`;
     this.deliveryHost?.notifyReady(
       params.entry.id,

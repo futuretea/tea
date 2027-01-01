@@ -5,7 +5,7 @@ import type { SubagentUsageTotals } from "../activity-log.js";
 
 export const DEFAULT_MAX_PERSISTED_SUBAGENT_RUNS = 128;
 export const DEFAULT_PERSISTED_SUBAGENT_TTL_MS = 24 * 60 * 60 * 1_000;
-const SPILL_PATH_RE = /(?:^|[\s"'`<>()])(\/[^\s"'`<>()]*tea-subagent-[A-Za-z0-9._-]+\.txt)(?=$|[\s"'`<>().,;:])/g;
+const SPILL_PATH_RE = /(?:^|[\s"'`<>()[\]])(\/[^\s"'`<>()[\]]*tea-subagent-[A-Za-z0-9._-]+(?:\/output\.log|\.txt))(?=$|[\s"'`<>()[\].,;:])/g;
 
 export interface SubagentArtifactRef {
   readonly kind: "spill" | "file" | "output";
