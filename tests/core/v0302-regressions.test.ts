@@ -916,10 +916,11 @@ describe("P2-3: unified expired spill-path recognition (CJK punctuation + spaces
     const tuiDetail = renderSubagentDashboard(dashState, 160, PLAIN_THEME, () => Date.now(), { terminalRows: 60 })
       .map(stripAnsi)
       .join("\n");
+    const unwrappedTuiDetail = tuiDetail.replace(/\n\s*/g, "");
     expect(tuiDetail).not.toContain(cjkPath);
     expect(tuiDetail).not.toContain(spacePath);
-    expect(tuiDetail).toContain(livePath);
-    expect(tuiDetail).toContain("正文保留。");
+    expect(unwrappedTuiDetail).toContain(livePath);
+    expect(unwrappedTuiDetail).toContain("正文保留。");
 
     // 6. Duplicate dispatch message also rewrites spaced & CJK-adjacent expired paths
     const dupMsg = formatDuplicateDispatchMessage(persistence.getRecord(entry.id)!, "call-1");
