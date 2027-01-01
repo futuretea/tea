@@ -2,6 +2,11 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.30.4] - 2027-01-01
+
+- Preserve consecutive spaces verbatim in live subagent `[spill]` artifact lines: pass `{ collapseWhitespace: false }` to `sanitizeTerminalInlineText` in `formatSubagentArtifactLine` so temporary paths containing consecutive spaces (e.g. `temp  files`) remain verbatim and copy-accessible across CLI and TUI while continuing to strip terminal escape sequences and unsafe control characters.
+- Report complete multi-field diagnostics on incomplete team-switch rollbacks: remove the early return in `collectModelReadbackMismatches` so both `model` and `thinkingLevel` `expected`/`actual` mismatches are checked and reported independently when a double-fault rollback leaves both unrecovered.
+
 ## [0.30.3] - 2027-01-01
 
 - Harden team-switch rollback against post-side-effect throws: remove post-return `modelMutated` / `committed` gates in `session-switch.ts` and `plan-handoff.ts`; on any failure in `setModel`, `setThinkingLevel`, `appendEntry` (including `entry_appended` subscriber throws after JSONL persistence), or UI sync, re-read actual session model, thinking level, team selection, plan state, and advisor override against the pre-switch snapshot, compensate every diverged field, calibrate UI badges, and verify post-rollback readback before reporting rollback success—explicitly reporting actual state and unrecovered items without emitting `tea:team-changed` when rollback is incomplete.
