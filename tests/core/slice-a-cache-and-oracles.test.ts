@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { createBtwSideSession } from "../../src/core/btw/side-session.js";
 import {
@@ -170,6 +170,176 @@ describe("Slice A: WireSnapshotHub + Same-Prefix Prompt Suggestions", () => {
     ledger.assertClean();
     expect(validateAnthropicPayload({ messages: recordedCalls[0]!.messages })).toEqual([]);
     expect(validateGooglePayload({ messages: recordedCalls[0]!.messages })).toEqual([]);
+  });
+
+  it("converts Mode A wire snapshot AgentMessage entries via convertToLlm so custom/compaction/branch/bash messages stay KV-cache aligned", async () => {
+    const cwd = makeTempDir("tea-slice-a-convert-");
+    const env = { ...process.env, TEA_HOME: makeTempDir("tea-slice-a-convert-home-") };
+    const { pi, emit } = createFakeExtensionPi();
+    const hub = registerWireSnapshotHub(pi);
+
+    const model = { provider: "anthropic", id: "claude-sonnet-4-5", contextWindow: 200_000, reasoning: false };
+    const ledger = new PromptCacheLedger();
+
+    const baseMessages = [
+      {
+        role: "system",
+        content: "You are Tea.",
+        toolsAdded: [{ name: "read", description: "Read file", parameters: { type: "object" } }],
+        timestamp: 0,
+      },
+      {
+        role: "compactionSummary",
+        summary: "Earlier auth refactor completed.",
+        tokensBefore: 12_000,
+        timestamp: 25,
+      },
+      {
+        role: "branchSummary",
+        summary: "Switched from branch A to auth fix branch.",
+        fromId: "leaf-old",
+        timestamp: 50,
+      },
+      {
+        role: "custom",
+        customType: "tea-date-notice",
+        content: "<system-reminder>Current local date: 2027-01-01.</system-reminder>",
+        display: false,
+        timestamp: 75,
+      },
+      {
+        role: "bashExecution",
+        command: "pnpm run typecheck",
+        output: "ok",
+        exitCode: 0,
+        cancelled: false,
+        truncated: false,
+        timestamp: 85,
+        excludeFromContext: false,
+      },
+      {
+        role: "bashExecution",
+        command: "echo excluded-from-context",
+        output: "hidden",
+        exitCode: 0,
+        cancelled: false,
+        truncated: false,
+        timestamp: 90,
+        excludeFromContext: true,
+      },
+      { role: "user", content: "Fix the failing auth test in src/auth.ts", timestamp: 100 },
+    ];
+    const assistantMsg = {
+      role: "assistant",
+      content: [{ type: "text", text: "Updated src/auth.ts. Next we should run pnpm test." }],
+      stopReason: "stop",
+      timestamp: 200,
+    };
+
+    // Match Pi AgentLoop's exact outbound wire prefix: transformContext -> convertToLlm -> streamSimple.
+    const expectedMainTurnWirePrefix = convertToLlm(
+      [...baseMessages, assistantMsg] as Parameters<typeof convertToLlm>[0],
+    );
+    ledger.record({
+      label: "main-turn-1",
+      sessionId: "sess-convert",
+      modelKey: `${model.provider}/${model.id}`,
+      messages: expectedMainTurnWirePrefix,
+    });
+
+    const recordedCalls: Array<{ messages: unknown[]; options: Record<string, unknown> }> = [];
+    let resolveVisible!: () => void;
+    const visibleReady = new Promise<void>((resolve) => {
+      resolveVisible = resolve;
+    });
+
+    class FakeModelRegistry {
+      private readonly target = model;
+
+      getAll() {
+        return [this.target];
+      }
+
+      hasConfiguredAuth() {
+        return true;
+      }
+
+      streamSimple(_m: unknown, context: { messages: unknown[] }, options: Record<string, unknown>) {
+        recordedCalls.push({ messages: context.messages, options });
+        ledger.record({
+          label: "prompt-suggestion-mode-a",
+          sessionId: String(options.sessionId ?? ""),
+          modelKey: `${this.target.provider}/${this.target.id}`,
+          messages: context.messages,
+        });
+        return {
+          result: async () => ({
+            role: "assistant",
+            content: [{ type: "text", text: "pnpm test" }],
+            stopReason: "stop",
+            usage: { input: 10, output: 2, cacheRead: 120, cacheWrite: 0, totalTokens: 132 },
+          }),
+        };
+      }
+    }
+
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      model,
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+      sessionManager: {
+        getSessionId: () => "sess-convert",
+        getLeafId: () => "leaf-convert-2",
+        buildContextEntries: () => [
+          { type: "message", id: "m1", message: baseMessages[baseMessages.length - 1] },
+          { type: "message", id: "m2", message: assistantMsg },
+        ],
+        getBranch: () => [
+          { type: "message", id: "m1", message: baseMessages[baseMessages.length - 1] },
+          { type: "message", id: "m2", message: assistantMsg },
+        ],
+      },
+      modelRegistry: new FakeModelRegistry(),
+    } as unknown as ExtensionContext;
+
+    emit("context_with_system", { messages: baseMessages }, ctx);
+    emit("turn_end", { message: assistantMsg, toolResults: [] }, ctx);
+
+    const controller = new PromptSuggestionController(
+      pi,
+      env,
+      () => {
+        if (controller.getVisibleSuggestion() !== undefined) resolveVisible();
+      },
+      () => true,
+      () => true,
+      hub,
+    );
+
+    controller.onBeforeAgentStart({ messageType: "user", prompt: "Fix the failing auth test in src/auth.ts" });
+    controller.onAgentSettled({ aborted: false }, ctx);
+    await visibleReady;
+
+    expect(recordedCalls).toHaveLength(1);
+    const sentMessages = recordedCalls[0]!.messages as Array<{ role?: string }>;
+    const allowedRoles = new Set(["system", "user", "assistant", "toolResult"]);
+    expect(sentMessages.every((m) => typeof m.role === "string" && allowedRoles.has(m.role))).toBe(true);
+    // Excluded !! bashExecution must be omitted, and all other prefix entries must match AgentLoop byte-for-byte.
+    expect(sentMessages).toHaveLength(expectedMainTurnWirePrefix.length + 1);
+    expect(sentMessages.slice(0, expectedMainTurnWirePrefix.length)).toEqual(expectedMainTurnWirePrefix);
+    expect(JSON.stringify(sentMessages)).not.toContain("excluded-from-context");
+    expect(JSON.stringify(sentMessages)).toContain("Current local date: 2027-01-01.");
+    expect(JSON.stringify(sentMessages)).toContain("Earlier auth refactor completed.");
+    expect(JSON.stringify(sentMessages)).toContain("Switched from branch A to auth fix branch.");
+    expect(JSON.stringify(sentMessages)).toContain("pnpm run typecheck");
+    expect(controller.getVisibleSuggestion()).toBe("pnpm test");
+
+    ledger.assertClean();
+    expect(validateAnthropicPayload({ messages: sentMessages })).toEqual([]);
+    expect(validateOpenAiPayload({ messages: sentMessages })).toEqual([]);
   });
 
   it("falls back transparently to Mode B when Mode A emits a tool call, records BOTH usages, skips fallback on abstention or abort", async () => {

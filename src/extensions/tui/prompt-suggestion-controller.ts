@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sanitizeTerminalInlineText } from "../../core/guard/terminal-sanitize.js";
 import { resolveTeaHome } from "../../core/config/paths/tea-paths.js";
 import { resolveEffectiveConfigCached } from "../../core/config/config-cache.js";
@@ -512,7 +512,7 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
       callStream: async (messages, options) => {
         const stream = input.ctx.modelRegistry.streamSimple(
           input.model,
-          { messages } as Parameters<typeof input.ctx.modelRegistry.streamSimple>[1],
+          { messages: convertToLlm(messages as Parameters<typeof convertToLlm>[0]) },
           options as Parameters<typeof input.ctx.modelRegistry.streamSimple>[2],
         );
         return (await stream.result()) as unknown as import("../../core/suggestion/prompt-suggestion.js").PromptSuggestionMessageLike & {
