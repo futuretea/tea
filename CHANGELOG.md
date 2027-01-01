@@ -2,6 +2,11 @@
 
 All notable changes to `@futuretea/tea` are documented in this file.
 
+## [0.30.3] - 2027-01-01
+
+- Harden team-switch rollback against post-side-effect throws: remove post-return `modelMutated` / `committed` gates in `session-switch.ts` and `plan-handoff.ts`; on any failure in `setModel`, `setThinkingLevel`, `appendEntry` (including `entry_appended` subscriber throws after JSONL persistence), or UI sync, re-read actual session model, thinking level, team selection, plan state, and advisor override against the pre-switch snapshot, compensate every diverged field, calibrate UI badges, and verify post-rollback readback before reporting rollback success—explicitly reporting actual state and unrecovered items without emitting `tea:team-changed` when rollback is incomplete.
+- Improve subagent spill-path matching and TUI detail cache freshness: prioritize matching known full `spill` artifact paths ahead of text scanning across history display, preview cropping, artifact extraction, and duplicate-dispatch notices; support consecutive spaces (e.g. `temp  files`) and balanced parentheses (e.g. `temp (copy)`) in temporary directory paths without misclassifying live files or swallowing prose/URLs; and invalidate `SubagentDashboardState` detail cache when leaving or re-entering detail view (`b`/`Esc`/`Enter`) so deleted `output.log` files update immediately across CLI, TUI, completions, and persisted reloads.
+
 ## [0.30.2] - 2027-01-01
 
 - Harden parallel subagent 429 rate-limit cooldowns and queue wakeups: record quota-scoped 429 cooldowns unconditionally even when a task exhausts retries so subsequent same-scope tasks respect `Retry-After` without affecting independent providers, and share per-scan clock snapshots plus one-shot cooldown-expiry tracking between `ParallelTaskQueue.next` and `ParallelRateLimitController` to eliminate lost wakeups across cooldown boundaries while preventing busy-spinning.
