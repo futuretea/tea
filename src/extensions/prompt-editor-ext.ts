@@ -265,7 +265,9 @@ export function registerPromptEditorExtension(
   pi.on("session_tree", (_event, ctx) => {
     activeCtx = ctx; isWorking = false; effects.setWorking(false); bashStartEntryCount = null; viewport?.clearSession(); activeEditor?.resetDoubleEscape(); activeEditor?.disposeEffects(); suggestions.onSessionTree(ctx);
   });
-  pi.on("session_compact", () => { viewport?.clearSession(); });
+  pi.on("session_compact", (_event, ctx) => {
+    activeCtx = ctx; bashStartEntryCount = null; viewport?.clearSession(); activeEditor?.resetDoubleEscape(); suggestions.onSessionCompact(ctx);
+  });
   pi.on("user_bash", (_event, ctx) => {
     activeCtx = ctx; bashStartEntryCount = ctx.sessionManager?.getEntries?.().length ?? 0; viewport?.clearLatestReply(); activeEditor?.resetDoubleEscape();
   });

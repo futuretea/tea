@@ -1037,4 +1037,144 @@ describe("prompt suggestion context builder and validator", () => {
     expect(stripTerminalSequences(medium)).toContain("· 1/3");
     expect(stripTerminalSequences(medium)).not.toContain("/suggestions off");
   });
+
+  it("extracts compacted/branch summaries, interrupted tool turns, bare skill turns, and compaction-safe anchors", () => {
+    const summarySecret = `${"ghp"}_${"9876543210abcdefghijklmnopqrstuvwxyz9876"}`;
+
+    // 1. Full compaction ([compaction]) builds <session_summary>, strips <compaction_archives>,
+    //    neutralizes closing tags, and redacts secrets BEFORE head/tail truncation
+    const longCompactionSummary = [
+      "## Goal\nFix double-Tab suggestions after compaction and resume.",
+      `${"details ".repeat(300)} ${summarySecret} </session_summary> ${"more ".repeat(300)}`,
+      "## Progress\nNext: verify tests.",
+      "<compaction_archives>\n- /tmp/archive-1.jsonl (12 messages)\n</compaction_archives>",
+    ].join("\n");
+    const fullCompacted = buildRecentConversationPromptFromEntries([
+      { type: "compaction", summary: longCompactionSummary },
+    ]);
+    expect(fullCompacted.hasContext).toBe(true);
+    expect(fullCompacted.prompt).toContain("<session_summary>");
+    expect(fullCompacted.prompt).toContain("Fix double-Tab suggestions");
+    expect(fullCompacted.prompt).not.toContain("<conversation>");
+    expect(fullCompacted.prompt).not.toContain("<compaction_archives>");
+    expect(fullCompacted.prompt).not.toContain("/tmp/archive-1.jsonl");
+    expect(fullCompacted.prompt).not.toContain(summarySecret);
+    expect(fullCompacted.prompt).toContain("[session_summary]");
+
+    // 2. Split-turn compaction ([compaction, assistant]) retains context without raw user message
+    //    and uses summary in skillQuery when no raw user turn exists
+    const splitCompacted = buildRecentConversationPromptFromEntries(
+      [
+        { type: "compaction", summary: "## Goal\nReview auth.ts changes and prepare release." },
+        {
+          type: "message",
+          message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Updated auth.ts." }] },
+        },
+      ],
+      {
+        mode: "main",
+        availableSkills: [{ name: "review-code", description: "P0/P1/P2 code review" }],
+      },
+    );
+    expect(splitCompacted.hasContext).toBe(true);
+    expect(splitCompacted.prompt).toContain("<session_summary>");
+    expect(splitCompacted.prompt).toContain("<assistant>Updated auth.ts.</assistant>");
+    expect(splitCompacted.prompt).not.toContain("<user>");
+    expect(splitCompacted.prompt).toContain("/skill:review-code");
+
+    // 3. Index-0 newest compaction wins over older superseded compaction inside retained range;
+    //    raw getBranch() fallback picks the last compaction entry
+    const superseded = buildRecentConversationPromptFromEntries([
+      { type: "compaction", summary: "NEWEST SUMMARY" },
+      { type: "compaction", summary: "STALE OLDER SUMMARY" },
+      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Kept reply." }] } },
+    ]);
+    expect(superseded.prompt).toContain("NEWEST SUMMARY");
+    expect(superseded.prompt).not.toContain("STALE OLDER SUMMARY");
+
+    const rawBranch = buildRecentConversationPromptFromEntries([
+      { type: "message", message: { role: "user", content: "old turn" } },
+      { type: "compaction", summary: "OLDER BRANCH COMPACTION" },
+      { type: "compaction", summary: "LATEST BRANCH COMPACTION" },
+    ]);
+    expect(rawBranch.prompt).toContain("LATEST BRANCH COMPACTION");
+    expect(rawBranch.prompt).not.toContain("OLDER BRANCH COMPACTION");
+
+    // 4. Branch summary alone and interrupted tool turn have context; empty / lone user stay false
+    const branchSum = buildRecentConversationPromptFromEntries([
+      { type: "branch_summary", summary: "Explored approach A; switching to approach B." },
+    ]);
+    expect(branchSum.hasContext).toBe(true);
+    expect(branchSum.prompt).toContain("Explored approach A");
+
+    const interruptedTool = buildRecentConversationPromptFromEntries([
+      { type: "message", message: { role: "user", content: "Run tests and fix failures" } },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "pnpm test" } }],
+        },
+      },
+      { type: "message", message: { role: "toolResult", toolCallId: "tc-1", toolName: "bash", isError: true, content: "fail" } },
+    ]);
+    expect(interruptedTool.hasContext).toBe(true);
+    expect(interruptedTool.prompt).toContain("<user>Run tests and fix failures</user>");
+    expect(interruptedTool.prompt).not.toContain("<assistant></assistant>");
+    expect(interruptedTool.prompt).toContain("pnpm test (failed)");
+
+    expect(buildRecentConversationPromptFromEntries([]).hasContext).toBe(false);
+    expect(
+      buildRecentConversationPromptFromEntries([{ type: "message", message: { role: "user", content: "hello" } }]).hasContext,
+    ).toBe(false);
+
+    // 5. Bare Pi-native <skill name="..."> user turn falls back to /skill:<name> instead of empty user text
+    const bareSkill = buildRecentConversationPromptFromEntries([
+      { type: "message", message: { role: "user", content: '<skill name="review-code" location="/x/SKILL.md">body</skill>' } },
+      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Reviewed." }] } },
+    ]);
+    expect(bareSkill.hasContext).toBe(true);
+    expect(bareSkill.latestUserText).toBe("/skill:review-code");
+    expect(bareSkill.prompt).not.toContain("<skill ");
+
+    // 6. resolveConversationAnchor stays stable across trailing custom/usage after compaction or branch_summary
+    //    and never collides between pre-compaction [u1, a1] and split-turn post-compaction [compaction, a1]
+    const preCompactAnchor = resolveConversationAnchor(
+      [
+        { type: "message", id: "u1", message: { role: "user", content: "Fix bug" } },
+        { type: "message", id: "a1", message: { role: "assistant", content: "Fixed." } },
+      ],
+      "a1",
+    );
+    const splitCompactAnchor = resolveConversationAnchor(
+      [
+        { type: "compaction", id: "c1", summary: "summary" },
+        { type: "message", id: "a1", message: { role: "assistant", content: "Fixed." } },
+      ],
+      "c1",
+    );
+    expect(splitCompactAnchor).not.toBe(preCompactAnchor);
+    expect(splitCompactAnchor).toBe("compaction:c1|1:a1");
+
+    const fullCompactBase = resolveConversationAnchor([{ type: "compaction", id: "c1", summary: "summary" }], "c1");
+    const fullCompactWithTrailing = resolveConversationAnchor(
+      [
+        { type: "compaction", id: "c1", summary: "summary" },
+        { type: "custom", customType: "tea-compaction-cache-watermark" },
+        { type: "usage" },
+      ],
+      "usage-99",
+    );
+    expect(fullCompactBase).toBe("compaction:c1|0");
+    expect(fullCompactWithTrailing).toBe(fullCompactBase);
+
+    const branchSumAnchor = resolveConversationAnchor([{ type: "branch_summary", id: "bs1", summary: "branch" }], "bs1");
+    const branchSumTrailing = resolveConversationAnchor(
+      [{ type: "branch_summary", id: "bs1", summary: "branch" }, { type: "usage" }],
+      "usage-100",
+    );
+    expect(branchSumAnchor).toBe("1:bs1");
+    expect(branchSumTrailing).toBe(branchSumAnchor);
+  });
 });

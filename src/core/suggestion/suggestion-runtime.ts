@@ -9,7 +9,7 @@ import {
   type SamePrefixSuggestionPlan,
   buildSamePrefixSuggestionStreamOptions,
 } from "./same-prefix-suggestion.js";
-import type { PromptSuggestionContextEntryLike } from "./suggestion-context.js";
+import { type PromptSuggestionContextEntryLike, findActiveCompactionEntry } from "./suggestion-context.js";
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -206,30 +206,58 @@ function summarizeMessageSnippet(content: unknown): string {
   return `${text.length}:${text.slice(0, 48)}`;
 }
 
+function describeAnchorEntry(entry: PromptSuggestionEntryWithId, count: number): string {
+  if (typeof entry.id === "string" && entry.id.trim()) {
+    return `${count}:${entry.id.trim()}`;
+  }
+  if (entry.type === "branch_summary") {
+    const summary = typeof entry.summary === "string" ? entry.summary : "";
+    return `${count}:branch_summary:${summary.length}:${summary.slice(0, 48)}`;
+  }
+  const role = entry.message?.role ?? "msg";
+  return `${count}:${role}:${summarizeMessageSnippet(entry.message?.content)}`;
+}
+
+function formatCompactionAnchorPrefix(entry: PromptSuggestionEntryWithId | undefined): string {
+  if (!entry) return "";
+  const id = typeof entry.id === "string" ? entry.id.trim() : "";
+  if (id) return `compaction:${id}|`;
+  const summary = typeof entry.summary === "string" ? entry.summary : "";
+  return `compaction:${summary.length}:${summary.slice(0, 48)}|`;
+}
+
+function isConversationalAnchorEntry(entry: PromptSuggestionEntryWithId | undefined): boolean {
+  if (entry?.type === "branch_summary") return true;
+  if (entry?.type !== "message" || !entry.message) return false;
+  return entry.message.role === "user" || entry.message.role === "assistant";
+}
+
 /**
- * Anchors prompt-suggestion staleness and caching to the latest conversational
- * `user`/`assistant` message rather than raw `leafId`, so trailing extension
- * custom/usage entries do not falsely invalidate or break restore of a valid suggestion.
+ * Anchors prompt-suggestion staleness and caching to the active compaction
+ * checkpoint and latest conversational `user`/`assistant`/`branch_summary`
+ * entry rather than raw `leafId`, so trailing extension custom/usage entries
+ * do not falsely invalidate or break restore of a valid suggestion.
  */
 export function resolveConversationAnchor(
   entries: readonly PromptSuggestionEntryWithId[],
   fallbackLeafId?: string | null,
 ): string {
+  const activeCompaction = findActiveCompactionEntry(entries);
+  const compactionPrefix = formatCompactionAnchorPrefix(activeCompaction?.entry);
   let conversationalCount = 0;
   let lastConversational: PromptSuggestionEntryWithId | undefined;
-  for (const entry of entries) {
-    if (entry?.type !== "message" || !entry.message) continue;
-    const role = entry.message.role;
-    if (role !== "user" && role !== "assistant") continue;
+  const startIdx = activeCompaction ? activeCompaction.index + 1 : 0;
+  for (let i = startIdx; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!isConversationalAnchorEntry(entry)) continue;
     conversationalCount += 1;
     lastConversational = entry;
   }
-  if (!lastConversational) return fallbackLeafId ? `leaf:${fallbackLeafId}` : "";
-  if (typeof lastConversational.id === "string" && lastConversational.id.trim()) {
-    return `${conversationalCount}:${lastConversational.id.trim()}`;
+  if (!lastConversational) {
+    if (compactionPrefix) return `${compactionPrefix}0`;
+    return fallbackLeafId ? `leaf:${fallbackLeafId}` : "";
   }
-  const role = lastConversational.message?.role ?? "msg";
-  return `${conversationalCount}:${role}:${summarizeMessageSnippet(lastConversational.message?.content)}`;
+  return `${compactionPrefix}${describeAnchorEntry(lastConversational, conversationalCount)}`;
 }
 
 /**

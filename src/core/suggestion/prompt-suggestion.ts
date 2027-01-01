@@ -8,6 +8,7 @@ import {
 } from "../config/routing/config.js";
 import { resolveTeamTargetModel } from "../config/routing/team-resolver.js";
 import {
+  type LastTurnActionFootprint,
   type PromptSuggestionContextEntryLike,
   type PromptSuggestionContextMessageLike,
   type PromptSuggestionMode,
@@ -17,6 +18,7 @@ import {
   PROMPT_SUGGESTION_SKILLS_MAX_CHARS,
   PROMPT_SUGGESTION_SKILLS_TOP_K,
   extractLastTurnActionFootprint,
+  findActiveCompactionEntry,
   formatSessionStateBlock,
   rankSkillsForSuggestion,
   sanitizeSuggestionText,
@@ -50,6 +52,7 @@ export {
 export const PROMPT_SUGGESTION_GOAL_CHARS = 280;
 export const PROMPT_SUGGESTION_RECENT_TURNS = 3;
 export const PROMPT_SUGGESTION_MESSAGE_CHARS = 2_000;
+export const PROMPT_SUGGESTION_SUMMARY_CHARS = 4_000;
 export const PROMPT_SUGGESTION_TRANSCRIPT_CHARS = 24_000;
 export const PROMPT_SUGGESTION_SKILLS_MAX_COUNT = PROMPT_SUGGESTION_SKILLS_TOP_K;
 export const PROMPT_SUGGESTION_MAX_OUTPUT_TOKENS = 220;
@@ -57,6 +60,8 @@ export const PROMPT_SUGGESTION_TIMEOUT_MS = 20_000;
 
 const USER_HEAD_SHARE = 0.75;
 const REPLY_HEAD_SHARE = 0.4;
+const SUMMARY_HEAD_SHARE = 0.5;
+const SKILL_NAME_ATTR_RE = /<skill\s+name="([^"]+)"/gu;
 
 const PREAMBLE =
   "The following is the recent conversation between the user and an AI assistant, in chronological order. Long content has been truncated.";
@@ -132,8 +137,44 @@ function squeezeText(text: string): string {
 function cleanUserText(raw: string): string {
   let text = removeTaggedBlocks(raw, "<system-reminder>", "</system-reminder>");
   text = removeTaggedBlocks(text, "<tea-runaway-hint>", "</tea-runaway-hint>");
-  text = removeTaggedBlocks(text, "<skill ", "</skill>");
-  return squeezeText(text);
+  const stripped = squeezeText(removeTaggedBlocks(text, "<skill ", "</skill>"));
+  if (stripped) return stripped;
+  const skillNames: string[] = [];
+  for (const match of text.matchAll(SKILL_NAME_ATTR_RE)) {
+    const name = sanitizeSuggestionText(match[1] ?? "").replace(/\s+/g, "");
+    if (name && !skillNames.includes(name)) {
+      skillNames.push(name);
+      if (skillNames.length >= 3) break;
+    }
+  }
+  return skillNames.length > 0 ? skillNames.map((n) => `/skill:${n}`).join(" ") : "";
+}
+
+function extractPriorSummaryContext(entries: readonly PromptSuggestionEntryLike[]): string {
+  const activeCompaction = findActiveCompactionEntry(entries);
+  const parts: string[] = [];
+  if (activeCompaction && typeof activeCompaction.entry.summary === "string") {
+    const body = squeezeText(
+      removeTaggedBlocks(activeCompaction.entry.summary, "<compaction_archives>", "</compaction_archives>"),
+    );
+    if (body) parts.push(body);
+  }
+  const branchStart = activeCompaction ? activeCompaction.index + 1 : 0;
+  let latestBranchSummary = "";
+  for (let i = entries.length - 1; i >= branchStart; i -= 1) {
+    const entry = entries[i];
+    if (entry?.type === "branch_summary" && typeof entry.summary === "string") {
+      const cleaned = squeezeText(entry.summary);
+      if (cleaned) {
+        latestBranchSummary = cleaned;
+        break;
+      }
+    }
+  }
+  if (latestBranchSummary) parts.push(latestBranchSummary);
+  if (parts.length === 0) return "";
+  const combined = parts.join("\n\n").replace(/<\/?session_summary\b[^>]*>/gi, "[session_summary]");
+  return headTail(combined, PROMPT_SUGGESTION_SUMMARY_CHARS, SUMMARY_HEAD_SHARE);
 }
 
 function headTail(value: string, limit: number, headShare: number): string {
@@ -181,7 +222,7 @@ function groupRecentTurns(messages: readonly PromptSuggestionMessageLike[]): Rec
 function renderTranscriptWithinBudget(turns: readonly RecentTurn[]): string {
   const blocks = turns.map((turn) => ({
     users: turn.users.map((text) => headTail(text, PROMPT_SUGGESTION_MESSAGE_CHARS, USER_HEAD_SHARE)),
-    reply: headTail(turn.reply, PROMPT_SUGGESTION_MESSAGE_CHARS, REPLY_HEAD_SHARE),
+    reply: turn.reply ? headTail(turn.reply, PROMPT_SUGGESTION_MESSAGE_CHARS, REPLY_HEAD_SHARE) : "",
   }));
   const render = () =>
     blocks
@@ -189,7 +230,7 @@ function renderTranscriptWithinBudget(turns: readonly RecentTurn[]): string {
         [
           "<turn>",
           ...block.users.map((text) => `<user>${text}</user>`),
-          `<assistant>${block.reply}</assistant>`,
+          ...(block.reply ? [`<assistant>${block.reply}</assistant>`] : []),
           "</turn>",
         ].join("\n"),
       )
@@ -234,8 +275,9 @@ export function hasStoppedFinalAssistant(entries: readonly PromptSuggestionEntry
 }
 
 function buildMainContextBlocks(args: {
-  readonly entries: readonly PromptSuggestionEntryLike[];
   readonly allTurns: readonly RecentTurn[];
+  readonly footprint: LastTurnActionFootprint | undefined;
+  readonly priorSummary: string;
   readonly latestUserText: string;
   readonly latestReply: string;
   readonly availableSkills?: readonly PromptSuggestionSkillInfo[];
@@ -253,12 +295,14 @@ function buildMainContextBlocks(args: {
   const firstUserGoal =
     rawGoal.length > PROMPT_SUGGESTION_GOAL_CHARS ? `${rawGoal.slice(0, PROMPT_SUGGESTION_GOAL_CHARS - 1)}…` : rawGoal;
   const taskGoalBlock = firstUserGoal ? `<task_goal>\n${firstUserGoal}\n</task_goal>` : "";
-  const footprint = extractLastTurnActionFootprint(args.entries);
-  const sessionStateBlock = formatSessionStateBlock(args.sessionState, footprint);
-  const footprintText = footprint
-    ? [...footprint.editedPaths, ...footprint.shellCommands, ...footprint.failedTools, ...footprint.subagents].join(" ")
+  const sessionStateBlock = formatSessionStateBlock(args.sessionState, args.footprint);
+  const footprintText = args.footprint
+    ? [...args.footprint.editedPaths, ...args.footprint.shellCommands, ...args.footprint.failedTools, ...args.footprint.subagents].join(" ")
     : "";
-  const skillQuery = [firstUserGoal, args.latestUserText, args.latestReply, footprintText].filter(Boolean).join("\n");
+  const summaryQuery = !args.latestUserText && args.priorSummary ? args.priorSummary : "";
+  const skillQuery = [firstUserGoal, args.latestUserText, args.latestReply, footprintText, summaryQuery]
+    .filter(Boolean)
+    .join("\n");
   const skillsBlock = rankSkillsForSuggestion(args.availableSkills, skillQuery, {
     lastInvokedSkills: args.sessionState?.lastInvokedSkills,
   });
@@ -282,6 +326,7 @@ export function buildRecentConversationPromptFromEntries(
   },
 ): RecentConversationPrompt {
   const mode: PromptSuggestionMode = options?.mode ?? "main";
+  const priorSummary = mode === "main" ? extractPriorSummaryContext(entries) : "";
   const allTurns = groupRecentTurns(extractConversationMessages(entries));
   const turns = allTurns.slice(-PROMPT_SUGGESTION_RECENT_TURNS);
   const latestUserText =
@@ -289,18 +334,22 @@ export function buildRecentConversationPromptFromEntries(
       .reverse()
       .flatMap((turn) => [...turn.users].reverse())
       .find((text) => text.length > 0) ?? "";
+  const hasReply = turns.some((turn) => turn.reply.length > 0);
+  const footprint = mode === "main" ? extractLastTurnActionFootprint(entries) : undefined;
+  const hasContext = Boolean(priorSummary) || (Boolean(latestUserText) && (hasReply || Boolean(footprint)));
 
-  if (!latestUserText || !turns.some((turn) => turn.reply.length > 0)) {
+  if (!hasContext) {
     return { hasContext: false, prompt: "", latestUserText, skillQuery: latestUserText };
   }
 
-  const transcript = renderTranscriptWithinBudget(turns);
+  const transcript = turns.length > 0 ? renderTranscriptWithinBudget(turns) : "";
   const baseInstruction = mode === "btw" ? PROMPT_SUGGESTION_BTW_INSTRUCTION : PROMPT_SUGGESTION_INSTRUCTION;
   const mainContext =
     mode === "main"
       ? buildMainContextBlocks({
-          entries,
           allTurns,
+          footprint,
+          priorSummary,
           latestUserText,
           latestReply: turns.at(-1)?.reply ?? "",
           availableSkills: options?.availableSkills,
@@ -310,7 +359,13 @@ export function buildRecentConversationPromptFromEntries(
       : { extraInstructions: [], blocks: [], skillQuery: latestUserText };
 
   const instruction = [baseInstruction, ...mainContext.extraInstructions].join("\n");
-  const parts = [PREAMBLE, ...mainContext.blocks, `<conversation>\n${transcript}\n</conversation>`, instruction];
+  const parts = [
+    PREAMBLE,
+    ...mainContext.blocks,
+    ...(priorSummary ? [`<session_summary>\n${priorSummary}\n</session_summary>`] : []),
+    ...(transcript ? [`<conversation>\n${transcript}\n</conversation>`] : []),
+    instruction,
+  ];
   return { hasContext: true, prompt: parts.join("\n\n"), latestUserText, skillQuery: mainContext.skillQuery };
 }
 

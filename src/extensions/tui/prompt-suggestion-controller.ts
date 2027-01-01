@@ -228,9 +228,16 @@ export class PromptSuggestionController implements PromptSuggestionEditorBridge 
 
   onSessionTree(ctx?: ExtensionContext): void {
     if (ctx) this.activeCtx = ctx;
+    this.isWorking = false;
     this.resetSessionTracking();
     this.cancelAndClear();
     this.tryRestoreCached(ctx ?? this.activeCtx ?? undefined);
+  }
+
+  onSessionCompact(ctx?: ExtensionContext): void {
+    if (ctx) this.activeCtx = ctx;
+    this.modeACacheTracker.reset();
+    this.cancelAndClear();
   }
 
   onSessionShutdown(): void {

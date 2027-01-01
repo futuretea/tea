@@ -59,6 +59,24 @@ export interface PromptSuggestionContextEntryLike {
   readonly type?: string;
   readonly customType?: string;
   readonly message?: PromptSuggestionContextMessageLike;
+  readonly summary?: string;
+}
+
+/**
+ * Finds the single active compaction checkpoint entry in either Pi's
+ * `buildContextEntries()` output (where the newest compaction sits at index 0
+ * and any later compaction inside the kept range is superseded) or a raw
+ * chronological `getBranch()` slice (where the latest compaction sits last).
+ */
+export function findActiveCompactionEntry<T extends PromptSuggestionContextEntryLike>(
+  entries: readonly T[],
+): { readonly entry: T; readonly index: number } | undefined {
+  if (entries.length === 0) return undefined;
+  if (entries[0]?.type === "compaction") return { entry: entries[0], index: 0 };
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (entries[i]?.type === "compaction") return { entry: entries[i]!, index: i };
+  }
+  return undefined;
 }
 
 export interface PromptSuggestionSkillInfo {

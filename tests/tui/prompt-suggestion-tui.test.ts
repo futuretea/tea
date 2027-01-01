@@ -1132,6 +1132,142 @@ describe("PromptSuggestionController lifecycle and /suggestions command", () => 
     reloadedEditor.setText("");
     expect(stripTerminalSequences(reloadedEditor.render(100)[2] ?? "")).not.toContain("运行 pnpm test");
   });
+
+  it("supports double-Tab and auto suggestions after compaction and compacted-session resume, and clears stale suggestions on session_compact", async () => {
+    vi.useFakeTimers();
+    const teaHome = makeTempDir("tea-sug-compact-home-");
+    const cwd = makeTempDir("tea-sug-compact-cwd-");
+    const env = { TEA_HOME: teaHome };
+    const capturedPrompts: string[] = [];
+
+    let liveEntries: unknown[] = [
+      { type: "message", id: "u1", message: { role: "user", content: "Fix auth validation" } },
+      { type: "message", id: "a1", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Fixed auth validation." }] } },
+    ];
+    let replyText = "Pre-compaction suggestion";
+    let leafId = "a1";
+    let leafSeq = 1;
+    let editorComponent: TeaPromptEditor | undefined;
+    const notifications: Array<{ message: string; level: string }> = [];
+    const fakeTui = { terminal: { rows: 30, columns: 100 }, requestRender: vi.fn() };
+    const fakeTheme = {
+      borderColor: (s: string) => s,
+      selectList: {
+        selectedPrefix: (s: string) => s,
+        selectedText: (s: string) => s,
+        description: (s: string) => s,
+        scrollInfo: (s: string) => s,
+        noMatch: (s: string) => s,
+      },
+    };
+    const model = { provider: "openai", id: "gpt-5" };
+    const streamSpy = vi.fn((_m: unknown, context: { messages: Array<{ content: string }> }) => {
+      capturedPrompts.push(context.messages[0]?.content ?? "");
+      const text = replyText;
+      return {
+        result: async () => ({
+          role: "assistant",
+          stopReason: "stop",
+          content: [{ type: "text", text }],
+          usage: { input: 60, output: 10, totalTokens: 70, cost: { total: 0.0002 } },
+        }),
+      };
+    });
+
+    const ctx = {
+      mode: "tui",
+      hasUI: true,
+      cwd,
+      model,
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+      sessionManager: {
+        getSessionId: () => "sess-compact-1",
+        getLeafId: () => leafId,
+        buildContextEntries: () => liveEntries,
+        getBranch: () => liveEntries,
+      },
+      modelRegistry: {
+        getAll: () => [model],
+        hasConfiguredAuth: () => true,
+        streamSimple: streamSpy,
+      },
+      ui: {
+        theme: ANSI_THEME,
+        notify: (message: string, level = "info") => notifications.push({ message, level }),
+        setWidget: vi.fn(),
+        getEditorComponent: () => editorComponent,
+        setEditorComponent: (factory: ((...args: unknown[]) => TeaPromptEditor) | undefined) => {
+          editorComponent = factory ? factory(fakeTui, fakeTheme, getKeybindings()) : undefined;
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const advanceLeaf = () => {
+      leafSeq += 1;
+      leafId = `leaf-${leafSeq}`;
+    };
+    const harness = createExtensionHarness(env, advanceLeaf);
+    harness.emit("session_start", { reason: "startup" }, ctx);
+
+    // 1. Pre-compaction turn generates visible suggestion; manual session_compact clears it cleanly
+    harness.emit("before_agent_start", { messageType: "user", prompt: "Fix auth validation" }, ctx);
+    harness.emit("agent_settled", { aborted: false }, ctx);
+    await flushMicroAndMacroTasks();
+    expect(stripTerminalSequences(editorComponent!.render(100)[2] ?? "")).toContain("Pre-compaction suggestion");
+
+    liveEntries = [{ type: "compaction", id: "c1", summary: "## Goal\nFix auth validation\n## Progress\nDone. Next: run integration tests." }];
+    leafId = "c1";
+    harness.emit("session_compact", {}, ctx);
+    expect(stripTerminalSequences(editorComponent!.render(100)[2] ?? "")).not.toContain("Pre-compaction suggestion");
+
+    // 2. Double-Tab after full compaction ([compaction]) succeeds even when appendUsage advances leafId
+    replyText = "Run integration tests";
+    editorComponent!.handleInput("\t");
+    await vi.advanceTimersByTimeAsync(100);
+    editorComponent!.handleInput("\t");
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+    expect(capturedPrompts.at(-1)).toContain("<session_summary>");
+    expect(capturedPrompts.at(-1)).toContain("Fix auth validation");
+    expect(stripTerminalSequences(editorComponent!.render(100)[2] ?? "")).toContain("Run integration tests");
+
+    // 3. Resuming a split-turn compacted session ([compaction, assistant]) in a fresh extension instance supports double-Tab
+    editorComponent = undefined;
+    liveEntries = [
+      { type: "compaction", id: "c2", summary: "## Goal\nRefactor parser" },
+      { type: "message", id: "a2", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Parser refactored." }] } },
+    ];
+    leafId = "c2";
+    replyText = "Verify parser edge cases";
+    const resumedHarness = createExtensionHarness(env, advanceLeaf);
+    resumedHarness.emit("session_start", { reason: "resume" }, ctx);
+    editorComponent!.handleInput("\t");
+    await vi.advanceTimersByTimeAsync(100);
+    editorComponent!.handleInput("\t");
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).toHaveBeenCalledTimes(3);
+    expect(capturedPrompts.at(-1)).toContain("<session_summary>");
+    expect(capturedPrompts.at(-1)).toContain("<assistant>Parser refactored.</assistant>");
+    expect(stripTerminalSequences(editorComponent!.render(100)[2] ?? "")).toContain("Verify parser edge cases");
+
+    // 4. Mid-settle threshold auto-compaction preserves lastRunWasUserDriven so auto suggestion still runs on agent_settled
+    replyText = "Add regression test for parser";
+    resumedHarness.emit("before_agent_start", { messageType: "user", prompt: "Refactor parser" }, ctx);
+    resumedHarness.emit("agent_start", {}, ctx);
+    resumedHarness.emit("agent_end", {}, ctx);
+    liveEntries = [
+      { type: "compaction", id: "c3", summary: "## Goal\nRefactor parser" },
+      { type: "message", id: "a3", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Finished refactor." }] } },
+    ];
+    leafId = "c3";
+    resumedHarness.emit("session_compact", {}, ctx);
+    resumedHarness.emit("agent_settled", { aborted: false }, ctx);
+    await flushMicroAndMacroTasks();
+    expect(streamSpy).toHaveBeenCalledTimes(4);
+    expect(stripTerminalSequences(editorComponent!.render(100)[2] ?? "")).toContain("Add regression test for parser");
+    expect(notifications.some((n) => n.message.includes("No conversation context yet"))).toBe(false);
+  });
 });
 
 describe("Subdomain 5 extension lifecycles and terminal sanitization", () => {
